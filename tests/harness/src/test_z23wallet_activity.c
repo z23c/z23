@@ -208,6 +208,22 @@ static void test_helpers(void)
 
 /* ---- legacy node: every kind of row ---- */
 
+static void test_tied_receive_addresses(void)
+{
+    struct zw_tx rows[] = {
+        {.time = 100, .zat = 5, .kind = ZW_TX_RECEIVED, .txid = "aa", .addr = "zcA"},
+        {.time = 100, .zat = 5, .kind = ZW_TX_RECEIVED, .txid = "aa", .addr = "tB"},
+        {.time = 100, .zat = 5, .kind = ZW_TX_RECEIVED, .txid = "aa", .addr = "zsB"},
+        {.time = 100, .zat = 5, .kind = ZW_TX_RECEIVED, .txid = "aa", .addr = "tA"}
+    };
+    struct zw_activity activity = {.rows = rows, .n = sizeof(rows) / sizeof(rows[0])};
+    zw_activity_finish(&activity);
+    CHECK("tied private receipts follow beta15's descending address order",
+          !strcmp(rows[2].addr, "zsB") && !strcmp(rows[3].addr, "zcA"));
+    CHECK("tied transparent receipts retain their address order",
+          !strcmp(rows[0].addr, "tA") && !strcmp(rows[1].addr, "tB"));
+}
+
 static void check_legacy_order(const struct zw_activity *a)
 {
     CHECK("[33] listtransactions + z receives + the sent-z store merge: 11 rows, change left out", a && a->n == 11);
@@ -1476,6 +1492,7 @@ int test_z23wallet_activity(void)
     printf("\n=== z23wallet_activity ===\n");
     g_fail = 0;
     test_helpers();
+    test_tied_receive_addresses();
     test_legacy();
     test_screen_cells();
     test_boxes();

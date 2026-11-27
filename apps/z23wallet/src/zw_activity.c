@@ -84,6 +84,9 @@ static int tx_cmp(const void *pa, const void *pb)
     if (c) return c;
     if (a->kind != b->kind) return a->kind < b->kind ? -1 : 1;
     if (a->zat != b->zat) return a->zat < b->zat ? -1 : 1;
+    /* beta15 prepends received outputs while traversing shielded addresses in ascending order. */
+    if (a->kind == ZW_TX_RECEIVED && a->addr[0] == 'z' && b->addr[0] == 'z')
+        return strcmp(b->addr, a->addr);
     return strcmp(a->addr, b->addr);
 }
 
