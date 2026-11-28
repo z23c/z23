@@ -920,6 +920,20 @@ bool reducer_private_rpc_applied_for_testing(enum reducer_source source, int hei
 }
 #endif
 
+/* On a regtest on-demand (generate/submitblock) REJECT, dump each stage's
+ * log row + cursor for the height so an operator can see exactly which
+ * stage in the synchronous drive recorded the failure. Gated on
+ * fMineBlocksOnDemand — regtest only, zero cost on a live network. */
+static void reducer_log_on_demand_reject(struct chain_activation_controller *ctl,
+                                         int target_h)
+{
+    if (ctl->params && ctl->params->fMineBlocksOnDemand) {
+        char line[512];
+        reducer_format_on_demand_reject_line(target_h, line, sizeof(line));
+        LOG_INFO("reducer", "%s", line);
+    }
+}
+
 bool reducer_ingest_block(struct chain_activation_controller *ctl,
                           struct block *pblock,
                           enum reducer_source source,
@@ -1015,15 +1029,6 @@ bool reducer_ingest_block(struct chain_activation_controller *ctl,
         reducer_pending_body_is_accepted(ctl->ms, ingested, out))
         return true;
 
-    /* On a regtest on-demand (generate/submitblock) REJECT, dump each stage's
-     * log row + cursor for the height so an operator can see exactly which
-     * stage in the synchronous drive recorded the failure. Gated on
-     * fMineBlocksOnDemand — regtest only, zero cost on a live network. */
-    if (ctl->params && ctl->params->fMineBlocksOnDemand) {
-        char line[512];
-        reducer_format_on_demand_reject_line(target_h, line, sizeof(line));
-        LOG_INFO("reducer", "%s", line);
-    }
-
+    reducer_log_on_demand_reject(ctl, target_h);
     return false;
 }
