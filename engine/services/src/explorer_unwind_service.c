@@ -418,16 +418,56 @@ static bool unwind_delete_block_rows(struct node_db *ndb, int fork_height,
     return ok;
 }
 
+/* A displaced-path proof applies to this height only, never to other rows
+ * carrying the same block hash with an inconsistent height. */
+static bool unwind_delete_displaced_rows(struct node_db *ndb, int height,
+                                         const uint8_t hash[32])
+{
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_BOOL(ndb, s,
+        "DELETE FROM transactions WHERE block_hash=? AND block_height=?");
+    AR_BIND_BLOB(s, 1, hash, 32);
+    AR_BIND_INT(s, 2, height);
+    bool ok = false;
+    AR_FINALIZE_STEP_DONE(s, ok);
+    if (!ok)
+        LOG_ERROR("explorer", "unwind: displaced transactions delete failed h=%d",
+                  height);
+    return ok;
+}
+
+static bool unwind_displaced_transactions(
+    struct node_db *ndb, const struct explorer_unwind_chain *chain,
+    const struct unwind_block_ref *refs, size_t n,
+    struct explorer_unwind_report *report)
+{
+    for (size_t i = 0; i < n; i++) {
+        uint8_t displaced[32];
+        if (!chain->displaced_hash(chain->ctx, refs[i].height, displaced) ||
+            memcmp(displaced, refs[i].hash, 32) != 0)
+            continue;
+        if (!unwind_delete_displaced_rows(ndb, refs[i].height, refs[i].hash))
+            return false; /* raw-return-ok:delete logged the error */
+        if (report) report->stale_blocks_in_transactions++;
+    }
+    return true;
+}
+
 static bool unwind_transactions(struct node_db *ndb, int fork_height,
                                 const struct explorer_unwind_chain *chain,
                                 struct explorer_unwind_report *report)
 {
-    if (!chain || !chain->active_hash)
+    if (!chain || (!chain->active_hash && !chain->displaced_hash))
         return true;
     struct unwind_block_ref *refs = NULL;
     size_t n = 0;
     if (!unwind_collect_blocks_above(ndb, fork_height, &refs, &n))
         return false;  // raw-return-ok:the collector logged the failure
+    if (!chain->active_hash) {
+        bool ok = unwind_displaced_transactions(ndb, chain, refs, n, report);
+        free(refs);
+        return ok;
+    }
     bool ok = true;
     for (size_t i = 0; ok && i < n; i++) {
         uint8_t active[32];

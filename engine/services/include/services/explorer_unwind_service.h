@@ -71,6 +71,9 @@ typedef bool (*explorer_active_hash_fn)(void *ctx, int height, uint8_t out[32]);
 struct explorer_unwind_chain {
     explorer_block_reader_fn read;      /* may be NULL */
     explorer_active_hash_fn active_hash; /* may be NULL: transactions kept */
+    /* When active_hash is NULL, delete only rows matching a proven displaced
+     * hash at that height. False means unknown, never evidence of a loser. */
+    explorer_active_hash_fn displaced_hash;
     /* Runs AFTER the unwind commits and BEFORE the fold guards are released,
      * on success only. The catchup cursor (projection tip) must move to the
      * fork inside this window: the zslp backfill is gated by that tip, and
