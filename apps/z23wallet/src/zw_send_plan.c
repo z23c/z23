@@ -426,7 +426,7 @@ const char *zw_send_badge(const struct zw_send_plan *p, enum gui_style *style)
         if (echo.to[echo.n].addr[0]) echo.n++;
     }
     *style = GS_MUTED;
-    if (!echo.n || !p->from[0]) return "Set who you are paying to see if this send is private";
+    if (!echo.n || !p->from[0]) return "Enter who you are paying to see whether this send is private";
     switch (zw_send_category(&echo)) {
     case ZW_CAT_PRIVATE:
         *style = GS_BADGE_PRIVATE;

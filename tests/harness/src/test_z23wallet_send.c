@@ -159,7 +159,7 @@ static void sv_categories(void)
           !strcmp(zw_send_confirm_title(ZW_CAT_DESHIELD), "Confirm DE-SHIELD (public) transaction"));
     enum gui_style st;
     plan1(&p, Z0, "", "", NULL);
-    bool rest = !strcmp(zw_send_badge(&p, &st), "Set who you are paying to see if this send is private");
+    bool rest = !strcmp(zw_send_badge(&p, &st), "Enter who you are paying to see whether this send is private");
     plan1(&p, Z0, T1, "", NULL);
     const char *b = zw_send_badge(&p, &st);
     CHECK("badge: resting text, then the de-shield verdict in red", rest && st == GS_BADGE_DANGER &&
