@@ -1564,6 +1564,7 @@ ZCL_TEST_GROUP(reducer_reconcile_witness)
 ZCL_TEST_GROUP(reducer_step_drain_harness)
 ZCL_TEST_GROUP(reducer_ondemand_genesis_seed)
 ZCL_TEST_GROUP(chain_reorg_adoption)
+/* Includes the projection guard integration source through the group entry. */
 ZCL_TEST_GROUP(chain_reorg_projection_unwind)
 ZCL_TEST_GROUP(mint_fold_livelock)
 ZCL_TEST_GROUP(mint_anchor_fresh_datadir)

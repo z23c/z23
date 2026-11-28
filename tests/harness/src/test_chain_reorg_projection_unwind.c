@@ -70,6 +70,9 @@ struct pu_fixture {
     bool ms_ready, pool_ready, coins_ready, progress_ready;
 };
 
+static bool pgi_live_snapshot(struct pu_fixture *, struct node_db *, char *, size_t);
+static bool pgi_live_unchanged(struct pu_fixture *, struct node_db *, const char *);
+
 static bool pu_body(struct pu_fixture *f, int slot, int height, int salt,
                     struct block_index *parent)
 {
@@ -380,6 +383,10 @@ static int pu_test_busy_retry(void)
  *   (boot_background_workers.c:485-496) relative to hook scheduling.
  *   The one-shot ZSLP backfill writes tokens, transfers and balances
  *   (contexts/market/models/src/explorer_index_zslp.c:128-161).
+ * NOT_PROVEN: quarantine deletion (engine/jobs/src/stage_repair_row_quarantine.c:254-256)
+ *   and hydration quarantine (engine/services/src/block_index_blocks_hydrate.c:122-124)
+ *   call db_block_delete, which deletes transactions (engine/models/src/block.c:768-774);
+ *   their ordering relative to the hook has not been established.
  * NOT_PROVEN: legacy ZSLP balance credit (zslp_service.c:311-330,
  *   zslp.c:366-393), independent of the modern indexer.
  * NOT_ORDERED: address backfill opens its own connection and writes addresses
@@ -529,11 +536,17 @@ static int pu_live_walk_checks(struct pu_fixture *f, struct db_service *service)
     node_db_catchup_lock_guard_test_hold_walk(true);
     bool started = pthread_create(&thread, NULL, pu_live_walk_thread, &walk) == 0;
     bool held = started && pu_wait_live_batch(&walk);
-    bool deferred = held && !utxo_reorg_reconcile_consume(progress_store_db(), false);
+    struct node_db snapshot = {0};
+    char snapshot_path[640] = {0};
+    bool copied = held && pgi_live_snapshot(f, &snapshot, snapshot_path, sizeof(snapshot_path));
+    bool deferred = copied && !utxo_reorg_reconcile_consume(progress_store_db(), false);
     bool pending = false;
     PU_CHECK("in-flight db-service walk defers hook at batch yield",
              deferred && node_db_catchup_service_active() &&
              utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    PU_CHECK("in-flight deferral preserves projection rows and cursor bytes",
+             deferred && pgi_live_unchanged(f, &snapshot, snapshot_path));
+    if (snapshot.open) node_db_close(&snapshot);
     node_db_catchup_lock_guard_test_hold_walk(false);
     if (started) (void)pthread_join(thread, NULL);
     bool old_walk = held && walk.lane_ok && walk.job.indexed == 2 && pu_has_loser(f);
@@ -1449,10 +1462,15 @@ static int pu_test_discovery_cursor_race(void)
     return failures;
 }
 
+#define PGI_INCLUDED 1
+#include "test_chain_reorg_projection_guard.c"
+#undef PGI_INCLUDED
+
 int test_chain_reorg_projection_unwind(void);
 int test_chain_reorg_projection_unwind(void)
 {
-    return pu_test_known_fork_and_import() + pu_test_busy_retry() +
+    return pgi_test_block_comparator() +
+           pu_test_known_fork_and_import() + pu_test_busy_retry() +
             pu_test_active_catchup() + pu_test_active_walk_order() +
             pu_test_live_walk_order() +
             pu_test_queued_projection() +
