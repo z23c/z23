@@ -45,7 +45,7 @@ a5675987b7634bba54c037fe261cbddfc2010100000001000000000000000000
 
 ## Version 6 transaction fixtures
 
-A proposed upstream fixture pins 18 serialized transactions and their expected digests. The file SHA-256 is `b28c107083c3639b8fb6827867e0d08742eecf2c054652cea1d29140cf3e6919`. It uses upstream branch ID `0x37a5165b` and version group ID `0xd884b698`. Use those identifiers when reproducing the upstream results. A ZClassic replay domain needs its own decision and corresponding test cases. [Pinned transaction vectors](https://github.com/valargroup/zcash-test-vectors/blob/5eb4b7eba44485b18bfffd6bf6928343b485540f/test-vectors/json/ironwood_v6_tx_hash.json) · [Upstream review](https://github.com/zcash/zcash-test-vectors/pull/130)
+A proposed upstream fixture pins 18 serialized transactions and their expected digests. The file SHA-256 is `b28c107083c3639b8fb6827867e0d08742eecf2c054652cea1d29140cf3e6919`. It uses upstream branch ID `0x37a5165b` and version group ID `0xd884b698`. Use those identifiers when reproducing the upstream results. The November 29 private release selects its own signing domain below. [Pinned transaction vectors](https://github.com/valargroup/zcash-test-vectors/blob/5eb4b7eba44485b18bfffd6bf6928343b485540f/test-vectors/json/ironwood_v6_tx_hash.json) · [Upstream review](https://github.com/zcash/zcash-test-vectors/pull/130)
 
 Acceptance for the C23 transaction codec requires byte-exact decode and reserialization, then agreement on each applicable transaction ID, authorization digest, pool digest and signature hash. The paired Ironwood anchor cases share a transaction ID. The paired nullifier cases have different transaction IDs, as do the paired flag cases. Shielded proof verification, note scanning and spending require separate fixtures.
 
@@ -71,6 +71,16 @@ Qualification remains open. Before release, verify the 200,000/200,001-byte boun
 The selected [ballot manifest](../../tests/fixtures/ironwood/selected-manifest.json) is 224 bytes including its final newline. Its fork ID is SHA3-256 of the ASCII string `Z23/Ironwood/private-testnet/2026-11-29/release-1`, without a NUL terminator: `def636460fec42410bf914fcc19541b050787dacd3638d2920ad49d64742ed35`. With the fixed genesis above, the independently expected v1 catalog digest is `bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af`. The manifest file SHA3-256 is `2ab8c84b459c331e946a5848f9a84ed9df5e6c908388d170669c683c47c2b8b5`; it is a file checksum, not the catalog digest.
 
 This manifest describes the two ballot slots and their schedule only. It does not bind the pool verifier, proof of work or peer identity. The selected digest still needs authentication as a release pin and does not establish rule enforcement or startup qualification.
+
+## Signing domain for the November 29 private release
+
+The fresh private release-2 chain uses the v6 signing branch ID `0x3011b17a`. Its little-endian encoding on the wire is `7ab11130`. This selection applies only to the private release. The two independent ballot slots keep the selected catalog described above.
+
+To reproduce the ID, hash the ASCII bytes of `Z23/Ironwood/private-testnet/2026-11-29/release-2` with SHA3-256, omitting the NUL terminator. The result is `cddca51a541c1b371d43649db4048c35601d6b711189dcafac189f5576f14e9c`. Hash the ASCII bytes of `Z23/Ironwood/private-branch/v1` followed immediately by those 32 raw digest bytes. The result is `7ab11130cf08b5e1f323cef90524b2ffd863a68c6def23e28241dc4b440f5508`. Read the first four bytes as a little-endian integer.
+
+The two signed withdrawal fixtures exercise the replay boundary without modifying either transaction. Verify each with its own branch ID, then require rejection with the other ID. The private fixture has SHA-256 `531906ee0328047286fd243b6e832b8af75feba11598cefb12c00c75e30575b1`. The upstream fixture has SHA-256 `4f53da1ce9c4017d34959ae363acb3c4e8fe7c4508d8aa821da71ec8fe2c113e`. [Private withdrawal](../../tests/fixtures/ironwood/private-release-2-withdrawal.v6) · [Upstream withdrawal](../../tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6)
+
+Release startup must authenticate the signing domain together with the selected genesis, activation schedule and ballot catalog. Acceptance also requires the private node to enforce the domain at both mempool and block admission, including after restart. The fixture checks cover the transaction authorization component. Integrated release acceptance remains open.
 
 ## Example ballot round (not the release schedule)
 
