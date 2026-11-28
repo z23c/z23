@@ -2872,10 +2872,12 @@ static bool uv_ironwood_rewind_fault(sqlite3 *db, const struct uint256 *hash)
     if (!exec_sql(db, "CREATE TRIGGER uv_rewind_fault BEFORE DELETE ON "
         "utxo_apply_delta BEGIN SELECT RAISE(FAIL,'fixture'); END"))
         return false;
+    bool published_before = uv_dump_has("\"log_rows\":3");
     bool refused = !utxo_apply_delete_rows_above(db, 2, 2);
+    bool published_after = uv_dump_has("\"log_rows\":3");
     bool coverage = uv_ironwood_coverage(db, 2, hash, true);
     bool cleaned = exec_sql(db, "DROP TRIGGER uv_rewind_fault");
-    return refused && coverage && cleaned;
+    return published_before && refused && published_after && coverage && cleaned;
 }
 
 static int uv_ironwood_pool_rewind_cases(void)

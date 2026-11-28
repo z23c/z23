@@ -307,7 +307,8 @@ static bool unwind_pool_totals(sqlite3 *db, int fork_plus1, int last_h)
  * this shared primitive automatically covers the reorg unwind below, the
  * value_overflow repair (utxo_apply_delta_repair.c), and the stale-script
  * replay (stage_repair_reducer_frontier_coin.c). */
-static bool utxo_apply_delete_rows_above_impl(sqlite3 *db, int fork_plus1, int last_h)
+static bool utxo_apply_delete_rows_above_impl(sqlite3 *db, int fork_plus1, int last_h,
+                                              int64_t *deferred_rows)
 {
     if (!nullifier_kv_ironwood_coverage_invalidate(db))
         LOG_RETURN(false, "utxo_apply", "[utxo_apply] coverage invalidation failed");
@@ -357,8 +358,10 @@ static bool utxo_apply_delete_rows_above_impl(sqlite3 *db, int fork_plus1, int l
         }
         /* Keep the published utxo_apply_log row counter honest across the
          * reorg unwind (see jobs/stage_log_rows.h). Only pass 0 is that table. */
-        if (pass == 0)
-            stage_log_rows_note_delete("utxo_apply_log", (int64_t)changed);
+        if (pass == 0) {
+            if (deferred_rows) *deferred_rows = (int64_t)changed;
+            else stage_log_rows_note_delete("utxo_apply_log", (int64_t)changed);
+        }
     }
     if (!anchor_kv_delete_range(db, fork_plus1, last_h)) {
         LOG_WARN("utxo_apply",
@@ -378,11 +381,14 @@ bool utxo_apply_delete_rows_above(sqlite3 *db, int fork_plus1, int last_h)
         progress_store_tx_unlock();
         LOG_RETURN(false, "utxo_apply", "rewind transaction begin failed");
     }
-    bool ok = utxo_apply_delete_rows_above_impl(db, fork_plus1, last_h);
+    int64_t deferred_rows = 0;
+    bool ok = utxo_apply_delete_rows_above_impl(db, fork_plus1, last_h,
+                                                own ? &deferred_rows : NULL);
     if (own && (!ok || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)) {
         (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         ok = false;
     }
+    if (own && ok) stage_log_rows_note_delete("utxo_apply_log", deferred_rows);
     progress_store_tx_unlock();
     return ok;
 }
