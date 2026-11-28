@@ -127,6 +127,35 @@ static struct {
 } g_bmx_wait_probe;
 static struct {
     bool enabled;
+    int64_t now_ms;
+    const clock_iface_t *real;
+    int64_t local_at[2], changed[2], exported[2];
+    int64_t arrival_at, arrived, arrival_beat;
+    char row[2][512];
+    bool write_failed;
+    unsigned replies;
+} g_bmx_clock;
+
+static int64_t bmx_clock_mono(void *self)
+{
+    (void)self;
+    return g_bmx_clock.now_ms * 1000000;
+}
+
+static int64_t bmx_clock_wall(void *self)
+{
+    (void)self;
+    return g_bmx_clock.real->now_wall_ms(g_bmx_clock.real->self);
+}
+
+static const clock_iface_t g_bmx_clock_iface = {
+    .now_monotonic_ns = bmx_clock_mono, .now_wall_ms = bmx_clock_wall
+};
+
+static bool bmx_write(int box, const char *rel, const char *text,
+                      const char *mode);
+static struct {
+    bool enabled;
     char ack[65], result[65];
     unsigned zero_pages, ack_seen, result_seen;
 } g_bmx_replay;
@@ -384,6 +413,10 @@ static void bmx_op_post(const struct json_value *in, struct json_value *out,
     }
     (void)json_push_kv_bool(out, "ok", true);
     (void)json_push_kv_str(out, "id", stored->id);
+    if (g_bmx_clock.enabled && strstr(text, "\"ref\":\"warm-one\""))
+        g_bmx_clock.exported[0] = g_bmx_clock.now_ms;
+    if (g_bmx_clock.enabled && strstr(text, "\"ref\":\"hot-two\""))
+        g_bmx_clock.exported[1] = g_bmx_clock.now_ms;
 }
 
 static void bmx_bad_page(struct bmx_node *n, struct json_value *out, long long after)
@@ -424,6 +457,12 @@ static void bmx_bad_page(struct bmx_node *n, struct json_value *out, long long a
 static void bmx_wait_page(const struct json_value *in, struct json_value *out)
 {
     const struct json_value *wait = json_get(in, "wait_ms");
+    if (g_bmx_clock.enabled && wait && json_get_int(wait) > 0) {
+        g_bmx_clock.replies++;
+        if (json_size(json_get(out, "posts")) == 0)
+            (void)json_push_kv_bool(out, "timed_out", true);
+        return;
+    }
     if (wait && json_get_int(wait) > 0 && json_size(json_get(out, "posts")) == 0) {
         g_bmx_wait_probe.calls++;
         if (g_bmx_wait_probe.mode == 1) {
@@ -451,11 +490,49 @@ static void bmx_wait_page(const struct json_value *in, struct json_value *out)
     }
 }
 
+/* The modeled node advances the harness clock, injecting events at their
+ * instant. A board arrival returns the long poll immediately; local writes
+ * remain queued in the real directory watcher until the slice ends. */
+static void bmx_virtual_page(const struct json_value *in)
+{
+    const struct json_value *wait = json_get(in, "wait_ms");
+    if (!g_bmx_clock.enabled || !wait || json_get_int(wait) <= 0)
+        return;
+    g_bmx_wait_probe.calls++;
+    int64_t end = g_bmx_clock.now_ms + json_get_int(wait);
+    for (int i = 0; i < 2; i++) {
+        if (g_bmx_clock.local_at[i] && !g_bmx_clock.changed[i] &&
+            g_bmx_clock.local_at[i] <= end) {
+            g_bmx_clock.now_ms = g_bmx_clock.local_at[i];
+            g_bmx_clock.changed[i] = g_bmx_clock.now_ms;
+            if (!bmx_write(BMX_B, "mail/outbox.jsonl", g_bmx_clock.row[i], "ab"))
+                g_bmx_clock.write_failed = true;
+        }
+    }
+    if (g_bmx_clock.arrival_at && !g_bmx_clock.arrived &&
+        g_bmx_clock.arrival_at <= end) {
+        g_bmx_clock.now_ms = g_bmx_clock.arrival_at;
+        bmx_carry(BMX_A, BMX_B);
+        g_bmx_clock.arrived = g_bmx_clock.now_ms;
+        return;
+    }
+    g_bmx_clock.now_ms = end;
+}
+
+static void bmx_virtual_beat(const struct json_value *in)
+{
+    if (g_bmx_clock.enabled && g_bmx_clock.arrived &&
+        !json_get(in, "wait_ms") && !g_bmx_clock.arrival_beat)
+        g_bmx_clock.arrival_beat = g_bmx_clock.now_ms;
+}
+
 static void bmx_op_page(const struct json_value *in, struct json_value *out,
                         long long now)
 {
     struct bmx_node *n = &g_bmx_node[g_bmx_active];
     long long after = json_get_int(json_get(in, "after"));
+    bmx_virtual_page(in);
+    bmx_virtual_beat(in);
     if (n->page_fault != BMX_PAGE_OK) {
         bmx_bad_page(n, out, after);
         return;
@@ -911,6 +988,7 @@ static bool bmx_setup(const char *tag)
     (void)snprintf(g_bmx_ws, sizeof(g_bmx_ws), "%s/ws", g_bmx_base);
     memset(g_bmx_node, 0, sizeof(g_bmx_node));
     memset(&g_bmx_wait_probe, 0, sizeof(g_bmx_wait_probe));
+    memset(&g_bmx_clock, 0, sizeof(g_bmx_clock));
     (void)snprintf(g_bmx_node[BMX_A].epoch, 33, "%032d", 1);
     (void)snprintf(g_bmx_node[BMX_B].epoch, 33, "%032d", 2);
     for (int k = 0; k < 4; k++) {
@@ -1360,6 +1438,144 @@ static int bmx_t_epoch_window(void)
     }
 _test_next:;
     zcl_devagent_receive_test_before_wait(NULL, NULL);
+    bmx_teardown();
+    return failures;
+}
+
+static int bmx_t_quiet_thirty_seconds(void)
+{
+    int failures = 0;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    TEST("receiver limits quiet long polls over a 30 second window") {
+        ASSERT(bmx_slice_setup(&opts, &st, "quiet-thirty"));
+        g_bmx_clock.real = clock_default();
+        g_bmx_clock.now_ms = 1000000;
+        g_bmx_clock.enabled = true;
+        clock_set_default(&g_bmx_clock_iface);
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        clock_set_default(g_bmx_clock.real);
+        g_bmx_clock.enabled = false;
+        printf("    quiet 30s polls=%u replies=%u beats=%lld timeout_beats=%lld blocked=%lld\n",
+               g_bmx_wait_probe.calls, g_bmx_clock.replies, beats,
+               st.wakes_by_timeout, st.board_wait_blocked);
+        ASSERT_EQ(beats, 2);
+        ASSERT_EQ(st.wakes_by_timeout, 1);
+        ASSERT_EQ(st.board_wait_blocked, 0);
+        ASSERT_EQ(g_bmx_clock.replies, g_bmx_wait_probe.calls);
+        ASSERT(g_bmx_wait_probe.calls <= 36);
+        PASS();
+    }
+_test_next:;
+    if (g_bmx_clock.enabled) {
+        clock_set_default(g_bmx_clock.real);
+        g_bmx_clock.enabled = false;
+    }
+    bmx_teardown();
+    return failures;
+}
+
+static void bmx_virtual_start(void)
+{
+    g_bmx_clock.real = clock_default();
+    g_bmx_clock.now_ms = 1000000;
+    g_bmx_clock.enabled = true;
+    clock_set_default(&g_bmx_clock_iface);
+}
+
+static void bmx_virtual_stop(void)
+{
+    if (g_bmx_clock.enabled) {
+        clock_set_default(g_bmx_clock.real);
+        g_bmx_clock.enabled = false;
+    }
+}
+
+static void bmx_virtual_row(char *row, size_t cap, const char *ref)
+{
+    char ts[32];
+    bmx_ts((long long)platform_time_wall_time_t(), ts, sizeof(ts));
+    (void)snprintf(row, cap,
+        "{\"seq\":99,\"ts\":\"%s\",\"from\":\"node-b\",\"to\":\"node-a\","
+        "\"kind\":\"note\",\"body\":\"slice\",\"ref\":\"%s\"}\n", ts, ref);
+}
+
+static void bmx_virtual_stop_after_export(void *arg)
+{
+    (void)arg;
+    if (g_bmx_clock.exported[1])
+        (void)raise(SIGTERM);
+}
+
+static int bmx_t_virtual_local(bool second)
+{
+    int failures = 0;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    const char *name = second ? "a second local change is exported in a hot slice"
+                              : "a warm local change is exported within one second";
+    TEST(name) {
+        ASSERT(bmx_slice_setup(&opts, &st, second ? "hot-second" : "warm-local"));
+        bmx_virtual_row(g_bmx_clock.row[0], sizeof(g_bmx_clock.row[0]), "warm-one");
+        bmx_virtual_row(g_bmx_clock.row[1], sizeof(g_bmx_clock.row[1]), "hot-two");
+        bmx_virtual_start();
+        g_bmx_clock.local_at[0] = g_bmx_clock.now_ms + (second ? 20000 : 20500);
+        if (second) {
+            g_bmx_clock.local_at[1] = g_bmx_clock.local_at[0] + 300;
+            opts.max_beats = 12;
+            zcl_devagent_receive_test_before_wait(bmx_virtual_stop_after_export, NULL);
+        }
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        zcl_devagent_receive_test_before_wait(NULL, NULL);
+        bmx_virtual_stop();
+        int64_t first = g_bmx_clock.exported[0] - g_bmx_clock.changed[0];
+        int64_t later = g_bmx_clock.exported[1] - g_bmx_clock.changed[1];
+        printf("    virtual local second=%d first_ms=%lld second_ms=%lld beats=%lld\n",
+               second, (long long)first, (long long)later, beats);
+        ASSERT(!g_bmx_clock.write_failed);
+        ASSERT(g_bmx_clock.changed[0] && g_bmx_clock.exported[0]);
+        ASSERT(first >= 0 && first <= 1000);
+        ASSERT(second ? beats >= 3 && beats <= 12 : beats == 2);
+        if (second) {
+            ASSERT(g_bmx_clock.changed[1] && g_bmx_clock.exported[1]);
+            ASSERT_EQ(g_bmx_clock.changed[1] - g_bmx_clock.changed[0], 300);
+            ASSERT(later >= 0 && later <= 250);
+        }
+        PASS();
+    }
+_test_next:;
+    zcl_devagent_receive_test_before_wait(NULL, NULL);
+    bmx_virtual_stop();
+    bmx_teardown();
+    return failures;
+}
+
+static int bmx_t_virtual_arrival(void)
+{
+    int failures = 0;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    TEST("a board arrival wakes a warm long poll without waiting for its slice") {
+        ASSERT(bmx_slice_setup(&opts, &st, "warm-arrival"));
+        ASSERT(bmx_sent("job-warm-arrival"));
+        bmx_use(BMX_B);
+        g_bmx_active = BMX_B;
+        bmx_virtual_start();
+        g_bmx_clock.arrival_at = g_bmx_clock.now_ms + 20500;
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        bmx_virtual_stop();
+        int64_t latency = g_bmx_clock.arrival_beat - g_bmx_clock.arrived;
+        printf("    virtual warm arrival beat_ms=%lld beats=%lld\n",
+               (long long)latency, beats);
+        ASSERT(g_bmx_clock.arrived && g_bmx_clock.arrival_beat);
+        ASSERT(latency >= 0 && latency <= 20);
+        ASSERT_EQ(beats, 2);
+        ASSERT_EQ(st.admitted, 1);
+        ASSERT_EQ(st.board_wait_blocked, 0);
+        PASS();
+    }
+_test_next:;
+    bmx_virtual_stop();
     bmx_teardown();
     return failures;
 }
@@ -3306,6 +3522,10 @@ int test_devagent_boardmail(void)
     failures += bmx_t_blocked_window(1);
     failures += bmx_t_blocked_window(2);
     failures += bmx_t_epoch_window();
+    failures += bmx_t_quiet_thirty_seconds();
+    failures += bmx_t_virtual_local(false);
+    failures += bmx_t_virtual_local(true);
+    failures += bmx_t_virtual_arrival();
     failures += bmx_t_receive_board_arrival();
     failures += bmx_t_receive_board_slices();
     failures += bmx_t_presence();

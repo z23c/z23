@@ -2786,7 +2786,22 @@ static bool rcv_watch_rearm(struct platform_directory_watcher *w,
     return false;
 }
 
-#define RCV_WAIT_SLICE_MS 250
+#define RCV_WAIT_HOT_SLICE_MS 250
+#define RCV_WAIT_HOT_MS 2000
+#define RCV_WAIT_WARM_SLICE_MS 1000
+
+/* Each wait follows a beat, so its opening is the latest activity. */
+static uint32_t rcv_wait_slice(int64_t now, int64_t hot_until, int64_t deadline)
+{
+    int64_t left = deadline - now;
+    int64_t slice = RCV_WAIT_WARM_SLICE_MS;
+    if (now < hot_until) {
+        slice = hot_until - now;
+        if (slice > RCV_WAIT_HOT_SLICE_MS)
+            slice = RCV_WAIT_HOT_SLICE_MS;
+    }
+    return (uint32_t)(left < slice ? left : slice);
+}
 
 /* Observe a watch result once, not once per quiet slice. */
 static bool rcv_wait_watch_result(enum platform_directory_watch_result r,
@@ -2817,17 +2832,20 @@ static bool rcv_wait(struct platform_directory_watcher *w,
     if (g_rcv_test_watch_loss)
         return rcv_wait_watch_result(PLATFORM_DIRECTORY_WATCH_ERROR, watch_lost, st);
 #endif
-    int64_t deadline = platform_time_monotonic_ms() + wait_ms;
+    int64_t start = platform_time_monotonic_ms();
+    int64_t deadline = start + wait_ms;
+    int64_t hot_until = start + RCV_WAIT_HOT_MS;
     struct zcl_boardmail_ctx board = rcv_board_ctx(c);
     for (;;) {
         enum platform_directory_watch_result r =
             platform_directory_watcher_wait(w, 0, rcv_stop, NULL);
         if (r != PLATFORM_DIRECTORY_WATCH_TIMEOUT)
             return rcv_wait_watch_result(r, watch_lost, st);
-        int64_t left = deadline - platform_time_monotonic_ms();
+        int64_t now = platform_time_monotonic_ms();
+        int64_t left = deadline - now;
         if (left <= 0)
             return rcv_wait_watch_result(PLATFORM_DIRECTORY_WATCH_TIMEOUT, watch_lost, st);
-        uint32_t slice = (uint32_t)(left < RCV_WAIT_SLICE_MS ? left : RCV_WAIT_SLICE_MS);
+        uint32_t slice = rcv_wait_slice(now, hot_until, deadline);
         enum zcl_boardmail_wait b = zcl_devagent_boardmail_wait(&board, slice);
         /* The drive supplies a local stats object even when its caller has none. */
         if (b == ZCL_BOARDMAIL_BLOCKED)
