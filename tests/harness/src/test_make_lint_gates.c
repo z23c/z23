@@ -1030,9 +1030,23 @@ static bool tmpl_build_fixture(const char *root)
             repo_path(paths[i], sizeof paths[i], dirs[i]) != 0) return false;
         snprintf(inc[i], sizeof inc[i], "-I%s", paths[i]);
     }
-    const char *args[] = {cc && *cc ? cc : "cc", "-std=c23", "-O2", "-Wall", "-Wextra",
-        inc[0], inc[1], inc[2], "-o", binary, sources[0], sources[1], sources[2], NULL};
+    char *cc_copy = strdup(cc && *cc ? cc : "cc");
+    if (!cc_copy) {
+        fprintf(stderr, "template fixture compile: cannot copy CC\n");
+        return false;
+    }
+    const char *args[21];
+    size_t words = zcl_argv_split(cc_copy, args, 10);
+    if (words == 0 || words > 8) {
+        fprintf(stderr, "template fixture compile: invalid CC '%s' (expected 1 to 8 words)\n", cc);
+        free(cc_copy);
+        return false;
+    }
+    const char *fixed[] = {"-std=c23", "-O2", "-Wall", "-Wextra", inc[0], inc[1], inc[2],
+        "-o", binary, sources[0], sources[1], sources[2], NULL};
+    for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; i++) args[words + i] = fixed[i];
     int rc = tmpl_capture(args, NULL, out, sizeof out);
+    free(cc_copy);
     if (rc != 0) fprintf(stderr, "template fixture compile rc%d: %s\n", rc, out);
     return rc == 0;
 }
@@ -1108,6 +1122,9 @@ static int t_template_required_root(void)
 {
     int failures = 0;
     char root[PATH_MAX], path[PATH_MAX + 32];
+    char saved_cc[4096], wrapped_cc[4096];
+    const char *prior_cc = getenv("CC");
+    bool had_cc = prior_cc != NULL, cc_changed = false;
     if (!test_mkdtemp(root, sizeof root, "template_root")) return 1;
     TEST("gen_templates actual CLI refuses unavailable roots and selected reads without replacing output or leaking stages") {
         const char *dirs[] = {"build", "build/identity", "templates", "empty", "css"};
@@ -1126,7 +1143,26 @@ static int t_template_required_root(void)
         ASSERT(tmpl_root_case(root, "templates", "css", 0, "TMPL_GOOD[]"));
         ASSERT(tmpl_selected_read_case(root));
         PASS();
+    }
+    TEST("gen_templates fixture compiles with a two-word CC") {
+        ASSERT(!prior_cc || strlen(prior_cc) < sizeof saved_cc);
+        if (prior_cc) memcpy(saved_cc, prior_cc, strlen(prior_cc) + 1);
+        const char *cc = prior_cc && *prior_cc ? prior_cc : "cc";
+        int n = snprintf(wrapped_cc, sizeof wrapped_cc, "%s%s",
+                         strpbrk(cc, " \t\r\n") ? "" : "env ", cc);
+        ASSERT(n >= 0 && (size_t)n < sizeof wrapped_cc);
+        int set_rc = setenv("CC", wrapped_cc, 1);
+        cc_changed = set_rc == 0;
+        ASSERT(set_rc == 0);
+        ASSERT(tmpl_build_fixture(root));
+        ASSERT(tmpl_root_case(root, "templates", NULL, 0, "TMPL_GOOD[]"));
+        int restore_rc = had_cc ? setenv("CC", saved_cc, 1) : unsetenv("CC");
+        if (restore_rc == 0) cc_changed = false;
+        ASSERT(restore_rc == 0);
+        PASS();
     } _test_next:;
+    if (cc_changed && (had_cc ? setenv("CC", saved_cc, 1) : unsetenv("CC")) != 0)
+        failures++;
     if (test_rm_rf_recursive(root) != 0) failures++;
     return failures;
 }
