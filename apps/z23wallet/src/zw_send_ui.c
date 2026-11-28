@@ -127,12 +127,14 @@ static void elide_middle(const char *a, char *out, size_t cap)
 static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_send_view *v)
 {
     char d[40], el[64];
+    char unit[sizeof v->unit];
+    memcpy(unit, v->unit, sizeof unit);
     for (size_t i = 0; m->bal && i < m->bal->n; i++) {
         const struct zw_bal_row *r = &m->bal->rows[i];
         if (v->nfrom == ZW_FROM_ITEMS) { v->from_more++; continue; }
         zw_decimal(r->zat, d, sizeof(d));
         elide_middle(r->addr, el, sizeof(el));
-        snprintf(v->from_items[v->nfrom], sizeof(v->from_items[0]), "%s(%s %s)", el, d, v->unit);
+        snprintf(v->from_items[v->nfrom], sizeof(v->from_items[0]), "%s(%s %s)", el, d, unit);
         snprintf(s->from_addr[v->nfrom], sizeof(s->from_addr[0]), "%s", r->addr);
         if (!strcmp(r->addr, s->form.from)) snprintf(v->from_label, sizeof(v->from_label), "%s", v->from_items[v->nfrom]);
         v->nfrom++;
