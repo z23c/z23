@@ -743,7 +743,7 @@ else ifneq ($(filter $(ZCL_ENGINE_UNIT_GOALS),$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES :=
 else ifneq ($(filter build-only,$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES := build-only
-else ifneq ($(filter zclassic23 z23 z23-package-verify zclassic23-package-verify z23-wiki-runtime,$(ZCL_EPOCH_SINGLE_GOAL)),)
+else ifneq ($(filter zclassic23 z23 z23-package-verify zclassic23-package-verify z23-wiki-runtime z23_ironwood_template_worker $(BIN_DIR)/z23_ironwood_template_worker,$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES := node-c23
 else ifneq ($(filter fast-compile dev-build-only dev rank-pair,$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES := dev
@@ -2453,6 +2453,17 @@ NODE_C23_LINK_RSP = $(NODE_C23_OBJ_DIR)/link-inputs.$(BUILD_INVOCATION_ID).rsp
 NODE_C23_PACKAGE_VERIFY_OBJ = $(NODE_C23_OBJ_DIR)/tools/package_verify.o
 NODE_C23_PACKAGE_VERIFY_NODE_OBJS = $(patsubst %.c,$(NODE_C23_OBJ_DIR)/%.o,$(ALL_SRCS))
 NODE_C23_PACKAGE_VERIFY_LINK_RSP = $(NODE_C23_OBJ_DIR)/package-verify-link-inputs.$(BUILD_INVOCATION_ID).rsp
+IRONWOOD_WORKER_OBJ = $(NODE_C23_OBJ_DIR)/tools/z23_ironwood_template_worker.o
+# Baseline Linux release worker closure, linked with LTO and section GC.
+IRONWOOD_WORKER_SRCS = core/chainparams/src/chainparams.c core/chainparams/src/chainparamsbase.c \
+    core/consensus/src/upgrades.c core/params/src/upgrades.c core/modules/bloom/src/merkle.c \
+    $(addprefix core/math/src/,arith_uint256.c hash.c serialize.c uint256.c) \
+    $(addprefix core/modules/crypto/src/,blake2b.c equihash.c sha256.c) core/modules/mining/src/miner.c \
+    $(addprefix core/modules/primitives/src/,block.c transaction.c transaction_v6_decode.c transaction_v6_digest.c transaction_v6_wire.c) \
+    $(addprefix platform/modules/base/src/,cleanse.c log_level.c result.c safe_alloc.c) \
+    platform/modules/encoding/src/utilstrencodings.c platform/modules/json/src/json.c platform/modules/platform/src/clock.c \
+    $(addprefix platform/modules/util/src/,log_json.c trace.c util.c)
+IRONWOOD_WORKER_NODE_OBJS = $(patsubst %.c,$(NODE_C23_OBJ_DIR)/%.o,$(IRONWOOD_WORKER_SRCS))
 NODE_C23_WIKI_RUNTIME_OBJ = $(NODE_C23_OBJ_DIR)/tools/dev/wiki_runtime_main.o
 NODE_C23_WIKI_RUNTIME_LINK_RSP = $(NODE_C23_OBJ_DIR)/wiki-runtime-link-inputs.$(BUILD_INVOCATION_ID).rsp
 NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED = $(and $(filter Linux,$(ZCL_HOST_OS)),$(if $(ZCL_CC_IS_CLANG),,1))
@@ -2573,7 +2584,7 @@ else ifneq ($(filter $(BIN_DIR)/zcode-package-registry-check zcode-package-regis
 ZCL_DEPFILE_PROFILES :=
 else ifneq ($(filter build-only,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := build-only
-else ifneq ($(filter zclassic23 z23 z23-package-verify zclassic23-package-verify z23-wiki-runtime,$(ZCL_DEPFILE_SINGLE_GOAL)),)
+else ifneq ($(filter zclassic23 z23 z23-package-verify zclassic23-package-verify z23-wiki-runtime z23_ironwood_template_worker $(BIN_DIR)/z23_ironwood_template_worker,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := node-c23
 else ifneq ($(filter fast-compile dev-build-only dev-package-verifier rank-pair,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := dev
@@ -2619,7 +2630,7 @@ ifneq ($(filter build-only,$(ZCL_DEPFILE_PROFILES)),)
 -include $(ALL_OBJS:.o=.d)
 endif
 ifneq ($(filter node-c23,$(ZCL_DEPFILE_PROFILES)),)
--include $(NODE_C23_OBJS:.o=.d) $(NODE_C23_PACKAGE_VERIFY_OBJ:.o=.d) $(NODE_C23_WIKI_RUNTIME_OBJ:.o=.d)
+-include $(NODE_C23_OBJS:.o=.d) $(NODE_C23_PACKAGE_VERIFY_OBJ:.o=.d) $(NODE_C23_WIKI_RUNTIME_OBJ:.o=.d) $(IRONWOOD_WORKER_OBJ:.o=.d)
 endif
 ifneq ($(filter dev,$(ZCL_DEPFILE_PROFILES)),)
 -include $(DEV_OBJS:.o=.d) $(DEV_PACKAGE_VERIFY_OBJ:.o=.d)
@@ -8111,7 +8122,28 @@ $(eval $(call BUILD_NODE_TOOL,spec_zcl,tests/harness/spec_main.c $(SPEC_SRCS) te
 $(eval $(call BUILD_NODE_TOOL,wallet_dump,tools/wallet_dump.c))
 $(eval $(call BUILD_NODE_TOOL,snapshot_from_coinskv,tools/snapshot_from_coinskv.c))
 $(eval $(call BUILD_NODE_TOOL,mint_v2_snapshot,tools/mint_v2_snapshot.c))
+ifneq ($(and $(filter Linux,$(ZCL_HOST_OS)),$(filter -march=x86-64-v3,$(ZCL_ARCH_CFLAGS)),$(filter -flto%,$(NODE_C23_CFLAGS))),)
+.PHONY: z23_ironwood_template_worker
+z23_ironwood_template_worker: $(BIN_DIR)/z23_ironwood_template_worker
+$(BIN_DIR)/z23_ironwood_template_worker: $(VIEW_GEN_HEADERS) $(BUILD_IDENTITY_STAMP) \
+		$(IRONWOOD_WORKER_OBJ) $(IRONWOOD_WORKER_NODE_OBJS) $(COMMAND_CATALOG_DEFS) \
+		$(C23_PORTABLE_RELINK) $(filter %.a,$(NODE_C23_TOR_LIBS) $(NODE_C23_LIBS)) | $(NODE_VENDOR_LIBS)
+	@mkdir -p $(dir $@)
+	@set -eu; \
+	tmp="$$(mktemp "$@.link.XXXXXX")"; \
+	trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	$(CC) $(NODE_C23_CFLAGS) $(filter-out -rdynamic,$(LDFLAGS)) $(ZCL_GC_SECTIONS_LDFLAG) -o "$$tmp" \
+	  $(IRONWOOD_WORKER_OBJ) $(IRONWOOD_WORKER_NODE_OBJS) $(NODE_C23_TOR_LIBS) $(NODE_C23_LIBS); \
+	$(BUILD_EPOCH_SESSION_TOOL) verify "$(NODE_C23_SESSION)" "$(NODE_C23_LEASE)" \
+	  "$(NODE_C23_OBJ_ROOT)" - "$(BUILD_EPOCH_KEEP)" "$(BUILD_SOURCE_ID)" \
+	  "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" "$(BUILD_COMPILER_ID)" \
+	  "$(NODE_C23_COMPILE_EPOCH)" "$(NODE_C23_PROFILE)" "$(NODE_C23_EPOCH_COMPILE_FLAGS)" \
+	  "$(NODE_C23_EPOCH_LINK_FLAGS)" "$(CC)" "$(CXX)" "$$PPID" >/dev/null; \
+	tools/dev/source-identity.sh verify-record "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" >/dev/null; \
+	mv -f -- "$$tmp" "$@"
+else
 $(eval $(call BUILD_NODE_TOOL,z23_ironwood_template_worker,tools/z23_ironwood_template_worker.c))
+endif
 GPU_MINER_SRCS = tools/z23_gpu_miner.c tools/miner/gpu_equihash.c \
 	core/modules/crypto/src/equihash.c \
 	core/modules/crypto/src/blake2b.c core/modules/crypto/src/blake2b_avx2.c \
