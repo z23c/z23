@@ -102,7 +102,7 @@ bool header_admit_adopt_heavier_fork(struct main_state *ms, sqlite3 *db,
     if (!branch_bodies_available(best, fork)) return refuse("fork body missing or failed");
     uint64_t c = 0;
     if (!stage_cursor_read_or_zero(db, "utxo_apply", "header_admit", &c))
-        return false;
+        return false; /* raw-return-ok:stage cursor reader logs the failure */
     if (c > INT_MAX) return refuse("utxo cursor out of range");
     const char *reason = NULL;
     if (!utxo_apply_reorg_gate((int)c, fork->nHeight, &reason))

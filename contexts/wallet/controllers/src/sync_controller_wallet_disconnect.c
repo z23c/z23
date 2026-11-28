@@ -29,8 +29,12 @@ static bool wallet_disconnect_batch_flush_failed(struct node_db *ndb)
 }
 
 static bool wallet_disconnect_outputs_retract_failed(
-    struct node_db *ndb, const struct transaction *tx)
+    struct node_db *ndb, const struct transaction *tx,
+    bool height_only, int height)
 {
+    if (height_only)
+        return !db_wallet_utxo_delete_for_tx_at_height(ndb, tx->hash.data, height) ||
+               !db_sapling_note_delete_for_tx_at_height(ndb, tx->hash.data, height);
     return !db_wallet_utxo_delete_for_tx(ndb, tx->hash.data) ||
            !db_sapling_note_delete_for_tx(ndb, tx->hash.data);
 }
@@ -63,7 +67,8 @@ static bool wallet_disconnect_one(struct node_db *ndb,
         LOG_FAIL("sync", "wallet disconnect lookup failed tx=%zu", i);
     if (ctx->places && ctx->places[i] == DB_WALLET_TX_PLACE_OTHER_BLOCK)
         return true;
-    if (wallet_disconnect_outputs_retract_failed(ndb, tx))
+    bool height_only = ctx->places && ctx->places[i] == DB_WALLET_TX_PLACE_ABSENT;
+    if (wallet_disconnect_outputs_retract_failed(ndb, tx, height_only, ctx->height))
         LOG_FAIL("sync", "wallet disconnect output retract failed tx=%zu", i);
     bool guarded = ctx->places &&
         ctx->places[i] == DB_WALLET_TX_PLACE_THIS_BLOCK;

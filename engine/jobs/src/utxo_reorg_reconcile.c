@@ -1,5 +1,6 @@
 /* purpose: Persist and consume post-commit wallet and mempool reorg work. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+// repair-rung-ok:chain_reorg_adoption
 #include "jobs/utxo_reorg_reconcile.h"
 #include "base/serialize_le.h"
 #include "storage/progress_store.h"
@@ -40,7 +41,7 @@ bool utxo_reorg_record_write(sqlite3 *db, const struct utxo_reorg_record *r)
     struct utxo_reorg_record existing;
     bool found = false;
     if (!record_read(db, &existing, &found))
-        return false;
+        return false; /* raw-return-ok:record_read logs the failure */
     if (found) {
         static struct log_throttle throttle = LOG_THROTTLE_INIT;
         uint64_t repeats = 0;

@@ -1001,6 +1001,30 @@ bool db_sapling_note_delete_for_tx(struct node_db *ndb,
     }
 }
 
+bool db_sapling_note_delete_for_tx_at_height(struct node_db *ndb,
+                                             const uint8_t txid[32], int height)
+{
+    if (!ndb || !ndb->open || !txid || height < 0)
+        LOG_FAIL("sapling_note", "delete for transaction at height: invalid argument");
+    for (;;) {
+        sqlite3_stmt *s = NULL;
+        AR_PREPARE_BOOL(ndb, s,
+            "SELECT output_index FROM wallet_sapling_notes"
+            " WHERE txid=? AND block_height=? LIMIT 1");
+        int rc = AR_BIND_BLOB(s, 1, txid, 32);
+        if (rc == SQLITE_OK) rc = AR_BIND_INT(s, 2, height);
+        if (rc == SQLITE_OK) rc = AR_STEP_ROW_READONLY(s);
+        if (rc != SQLITE_ROW) {
+            AR_FINALIZE(s);
+            return rc == SQLITE_DONE;
+        }
+        uint32_t output_index = (uint32_t)AR_COL_INT(s, 0);
+        AR_FINALIZE(s);
+        if (!db_sapling_note_delete(ndb, txid, output_index))
+            LOG_FAIL("sapling_note", "delete for transaction at height failed");
+    }
+}
+
 bool db_sapling_note_replace_all(struct node_db *ndb,
                                  const struct db_sapling_note *rows,
                                  size_t count)

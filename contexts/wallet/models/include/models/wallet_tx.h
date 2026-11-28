@@ -302,6 +302,8 @@ bool db_wallet_utxo_delete(struct node_db *ndb,
                             const uint8_t txid[32], uint32_t vout);
 bool db_wallet_utxo_delete_for_tx(struct node_db *ndb,
                                   const uint8_t txid[32]);
+bool db_wallet_utxo_delete_for_tx_at_height(struct node_db *ndb,
+                                            const uint8_t txid[32], int height);
 bool db_wallet_utxo_release_spent_by(struct node_db *ndb,
                                      const uint8_t spent_by[32]);
 
@@ -542,6 +544,8 @@ bool db_sapling_note_delete(struct node_db *ndb, const uint8_t txid[32],
                             uint32_t output_index);
 bool db_sapling_note_delete_for_tx(struct node_db *ndb,
                                    const uint8_t txid[32]);
+bool db_sapling_note_delete_for_tx_at_height(struct node_db *ndb,
+                                             const uint8_t txid[32], int height);
 bool db_sapling_note_replace_all(struct node_db *ndb,
                                  const struct db_sapling_note *rows,
                                  size_t count);

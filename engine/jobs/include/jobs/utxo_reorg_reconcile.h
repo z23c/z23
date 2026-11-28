@@ -1,3 +1,4 @@
+/* purpose: Persist and consume displaced-chain reconciliation work. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 #ifndef ZCL_JOBS_UTXO_REORG_RECONCILE_H
 #define ZCL_JOBS_UTXO_REORG_RECONCILE_H

@@ -312,6 +312,23 @@ static void boot_restore_disconnect_transactions(
     free(places);
 }
 
+static bool boot_restore_read_guarded(
+    struct boot_svc_ctx *svc, struct block_index *index, const char *datadir,
+    struct block *blk, struct process_block_mempool_restore_result *out,
+    enum process_block_mempool_segment_action action, bool guarded)
+{
+    if (guarded && !index->phashBlock) {
+        block_init(blk);
+        LOG_FAIL("validation", "reorg reconcile missing block hash h=%d",
+                 index->nHeight);
+    }
+    if (!boot_restore_read_block(svc, index, datadir, blk, out))
+        LOG_FAIL("validation", "%s: cannot read block h=%d for mempool reconciliation",
+                 action == PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED
+                     ? "invalidate" : "reconsider", index->nHeight);
+    return true;
+}
+
 static bool boot_process_block_restore_mempool_impl(
     void *ctx,
     struct block_index *first_disconnected,
@@ -340,20 +357,8 @@ static bool boot_process_block_restore_mempool_impl(
         svc, net_datadir, sizeof(net_datadir));
     for (int i = 0; i < depth; i++) {
         struct block blk;
-        if (guard && !path[i]->phashBlock) {
-            LOG_WARN("validation", "reorg reconcile missing block hash h=%d",
-                     path[i]->nHeight);
-            complete = false;
-            if (durable_ok) *durable_ok = false;
-            break;
-        }
-        if (!boot_restore_read_block(svc, path[i], body_datadir, &blk,
-                                     out)) {
-            LOG_WARN("validation",
-                     "%s: cannot read block h=%d for mempool reconciliation",
-                     action == PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED
-                         ? "invalidate" : "reconsider",
-                     path[i]->nHeight);
+        if (!boot_restore_read_guarded(svc, path[i], body_datadir, &blk,
+                                       out, action, guard != NULL)) {
             block_free(&blk);
             complete = false;
             if (durable_ok) *durable_ok = false;

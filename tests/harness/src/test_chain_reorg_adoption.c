@@ -1111,6 +1111,53 @@ _test_next:
     return failures;
 }
 
+static int cra_no_row_at_height(bool sapling)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    struct transaction tx = {.version = sapling ? 4 : 6};
+    struct block block = {.vtx = &tx, .num_vtx = 1};
+    bool keep[] = {false};
+    uint8_t old[32]; memset(old, 0x33, sizeof(old));
+    memset(tx.hash.data, 0x11, 32);
+    ASSERT(node_db_open(&db, ":memory:"));
+    const char *sql = sapling
+        ? "INSERT INTO wallet_sapling_notes(txid,output_index,value,rcm,ivk,diversifier,pk_d,cm,nullifier,block_height)"
+          " VALUES(" CRA_TX ",0,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'01',2),"
+          "(" CRA_TX ",1,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'02',3)"
+        : "INSERT INTO wallet_utxos(txid,vout,value,address_hash,script,height) VALUES"
+          "(" CRA_TX ",0,1,zeroblob(20),x'01',2),(" CRA_TX ",1,1,zeroblob(20),x'01',3)";
+    ASSERT(sqlite3_exec(db.db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    enum db_wallet_tx_place place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
+    ASSERT(place == DB_WALLET_TX_PLACE_ABSENT);
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(cra_sql_scalar(db.db, sapling
+        ? "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND block_height=2"
+        : "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " AND height=2") == 0);
+    ASSERT(cra_sql_scalar(db.db, sapling
+        ? "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND block_height=3"
+        : "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " AND height=3") == 1);
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(cra_sql_scalar(db.db, sapling
+        ? "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND block_height=3"
+        : "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " AND height=3") == 1);
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int cra_test_no_row_note(void)
+{
+    printf("\n=== chain_reorg_adoption: received note without transaction row is height scoped ===\n");
+    return cra_no_row_at_height(true);
+}
+
+static int cra_test_no_row_v6(void)
+{
+    printf("\n=== chain_reorg_adoption: v6 owned output without transaction row is height scoped ===\n");
+    return cra_no_row_at_height(false);
+}
+
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
 {
@@ -1138,5 +1185,7 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_pending_tip_event();
     failures += cra_test_wallet_remined();
     failures += cra_test_wallet_crash_order();
+    failures += cra_test_no_row_note();
+    failures += cra_test_no_row_v6();
     return failures;
 }

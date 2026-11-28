@@ -99,6 +99,7 @@ static bool tfs_consume_record(const struct utxo_reorg_record *record, void *ctx
 static bool tfs_pending_reconcile_holds_remedy(struct main_state *ms, int tip_h)
 {
     char dir[256];
+    main_state_init(ms);
     test_make_tmpdir(dir, sizeof(dir), "tip_fork_stale", "pending");
     if (!progress_store_open(dir)) return false;
     sqlite3 *db = progress_store_db();
@@ -111,7 +112,6 @@ static bool tfs_pending_reconcile_holds_remedy(struct main_state *ms, int tip_h)
     utxo_reorg_reconcile_bind(tfs_consume_record, NULL);
     condition_engine_reset_for_testing();
     tip_fork_stale_test_reset();
-    main_state_init(ms);
     block_height_census_test_reset();
     struct uint256 hashes[256], canonical_hash, header_hashes[8];
     struct block_index *best = NULL;

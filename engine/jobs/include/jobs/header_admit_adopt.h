@@ -1,3 +1,4 @@
+/* purpose: Select a complete heavier local fork for staged adoption. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 #ifndef ZCL_JOBS_HEADER_ADMIT_ADOPT_H
 #define ZCL_JOBS_HEADER_ADMIT_ADOPT_H

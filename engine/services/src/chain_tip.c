@@ -105,6 +105,25 @@ const char *tip_source_name(enum tip_source src)
     return g_tip_source_names[src] ? g_tip_source_names[src] : "unknown";
 }
 
+static void chain_tip_observe_set(const struct block_index *tip,
+                                  enum tip_source src, const char *reason,
+                                  int from_h)
+{
+    char hex16[33] = "(no-hash)";
+    if (tip->phashBlock) {
+        char full[65];
+        uint256_get_hex(tip->phashBlock, full);
+        memcpy(hex16, full, 32);
+        hex16[32] = '\0';
+    }
+    printf("[tip] h=%d hash=%s src=%s reason=%s\n",
+           tip->nHeight, hex16, tip_source_name(src), reason ? reason : "");
+    event_emitf(EV_TIP_UPDATED, 0, "h=%d hash=%s src=%s",
+                tip->nHeight, hex16, tip_source_name(src));
+    event_emitf(EV_CHAIN_TIP_COMMIT, 0, "from=%d to=%d reason=%s",
+                from_h, tip->nHeight, reason ? reason : "");
+}
+
 struct zcl_result chain_set_active_tip(struct main_state *ms,
                                        struct block_index *new_tip,
                                        enum tip_source src,
@@ -152,26 +171,10 @@ struct zcl_result chain_set_active_tip(struct main_state *ms,
                                                  new_tip->phashBlock->data);
     }
 
-    char hex16[33] = "(no-hash)";
-    if (new_tip->phashBlock) {
-        char full[65];
-        uint256_get_hex(new_tip->phashBlock, full);
-        memcpy(hex16, full, 32);
-        hex16[32] = '\0';
-    }
-    printf("[tip] h=%d hash=%s src=%s reason=%s\n",
-           new_tip->nHeight, hex16, tip_source_name(src),
-           reason ? reason : "");
-
     /* EV_TIP_UPDATED payload: hash[32] + height(i32). The event
      * library has a typed helper, but emitf with a structured string
      * is sufficient for observers that just want a notification. */
-    event_emitf(EV_TIP_UPDATED, 0,
-                "h=%d hash=%s src=%s",
-                new_tip->nHeight, hex16, tip_source_name(src));
-    event_emitf(EV_CHAIN_TIP_COMMIT, 0,
-                "from=%d to=%d reason=%s",
-                from_h, new_tip->nHeight, reason ? reason : "");
+    chain_tip_observe_set(new_tip, src, reason, from_h);
 
     /* Durability barrier: flush the SQLite page cache for the chainstate
      * DB so a kill -9 after this point cannot leave coins ahead of
