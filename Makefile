@@ -5913,7 +5913,7 @@ test-group-list: $(TEST_GROUP_LIST_BIN)
 proof-impact-rules: $(TEST_GROUP_LIST_BIN)
 	@$(TEST_GROUP_LIST_BIN) --check-impact-rules
 
-lint-preflight lint-fast-preflight: proof-impact-rules
+lint-land lint-fast-preflight: proof-impact-rules
 $(TEST_GROUP_LIST_BIN): $(TEST_GROUP_LIST_SRCS) $(TEST_GROUP_LIST_HDRS)
 	$(TEST_GROUP_LIST_BUILD)
 test-group-weights-regen: $(TEST_GROUP_WEIGHTS_BIN)
