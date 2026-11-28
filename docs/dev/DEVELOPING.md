@@ -2285,7 +2285,7 @@ The floor only tightens: raise it in the same commit that improves the metric.
 ### Ironwood replay
 
 Run `devbuild --wait make ironwood-replay` for the source-bound Ironwood
-rehearsal. It builds the node, runs the exact signal, migration and two restart
+rehearsal. It builds the node, runs the exact signal, migration, fixed-rule and two restart
 checks without test-result caching, and prints a unique evidence directory.
 That directory contains `readiness.json`, the build log, and a separate log
 for each check. A failed or unobserved stage leaves its log and returns a

@@ -24,6 +24,8 @@ static struct check checks[] = {
     {"migration", "migration_activation", NULL, "unobserved"},
     {"mixed_restart", "ironwood_node_e2e", "mixed_restart", "unobserved"},
     {"fork_restart", "ironwood_node_e2e", "fork_restart", "unobserved"},
+    {"storage_migration", "db_migration_idempotent", NULL, "unobserved"},
+    {"fixed_rule_gate", "research_rules_gate", NULL, "unobserved"},
 };
 static bool hex_digest(const char *s) {
   if (strlen(s) != 64)
@@ -129,48 +131,59 @@ static int run(char *const argv[], const char *log, const char *mode) {
       return -1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+static bool verdict_pass(const char *line, bool *present) {
+  char mode[32];
+  size_t total, ran, cached, gated;
+  int failures, skips, unobserved, flaky;
+  *present = sscanf(line,
+                    "SUITE VERDICT mode=%31s groups_total=%zu groups_ran=%zu "
+                    "groups_cached=%zu groups_gated=%zu groups_failed=%d "
+                    "self_skips=%d env_unobserved=%d load_flaky=%d",
+                    mode, &total, &ran, &cached, &gated, &failures, &skips,
+                    &unobserved, &flaky) == 9;
+  if (!*present)
+    return true;
+  return !strcmp(mode, "cold") && ran == 1 && !cached && gated + 1 == total &&
+         !failures && !skips && !unobserved && !flaky;
+}
+struct log_counts {
+  int groups, markers, verdicts;
+  bool bad;
+};
+static void inspect_log_line(char *line, const struct check *c,
+                             const char *group, const char *marker,
+                             struct log_counts *counts) {
+  line[strcspn(line, "\r\n")] = 0;
+  if (strstr(line, group))
+    counts->groups++;
+  if (c->mode && !strcmp(line, marker))
+    counts->markers++;
+  if (c->mode && strstr(line, "IRONWOOD_REPLAY ") && strcmp(line, marker))
+    counts->bad = true;
+  if (strstr(line, "SKIP (") || strstr(line, "UNOBSERVED ("))
+    counts->bad = true;
+  bool present;
+  if (!verdict_pass(line, &present))
+    counts->bad = true;
+  if (present)
+    counts->verdicts++;
+}
 static bool log_pass(const char *path, const struct check *c) {
   FILE *f = fopen(path, "r");
   if (!f)
     return false;
-  char line[4096], group[160], marker[160], failed[160];
+  char line[4096], group[160], marker[160];
   snprintf(group, sizeof(group), "test_%s (PASS,", c->group);
   snprintf(marker, sizeof(marker), "IRONWOOD_REPLAY %s passed",
            c->mode ? c->mode : "");
-  snprintf(failed, sizeof(failed), "IRONWOOD_REPLAY %s failed",
-           c->mode ? c->mode : "");
-  int groups = 0, markers = 0, verdicts = 0;
-  bool bad = false;
-  while (fgets(line, sizeof(line), f)) {
-    line[strcspn(line, "\r\n")] = 0;
-    if (strstr(line, group))
-      groups++;
-    if (c->mode && !strcmp(line, marker))
-      markers++;
-    if (c->mode && strstr(line, "IRONWOOD_REPLAY ") && strcmp(line, marker))
-      bad = true;
-    if ((c->mode && strstr(line, failed)) || strstr(line, "SKIP (") ||
-        strstr(line, "UNOBSERVED ("))
-      bad = true;
-    char mode[32];
-    size_t total, ran, cached, gated;
-    int failures, skips, unobserved, flaky;
-    if (sscanf(line,
-               "SUITE VERDICT mode=%31s groups_total=%zu groups_ran=%zu "
-               "groups_cached=%zu groups_gated=%zu groups_failed=%d "
-               "self_skips=%d env_unobserved=%d load_flaky=%d",
-               mode, &total, &ran, &cached, &gated, &failures, &skips,
-               &unobserved, &flaky) == 9) {
-      verdicts++;
-      if (strcmp(mode, "cold") || ran != 1 || cached || gated + 1 != total ||
-          failures || skips || unobserved || flaky)
-        bad = true;
-    }
-  }
+  struct log_counts counts = {0};
+  while (fgets(line, sizeof(line), f))
+    inspect_log_line(line, c, group, marker, &counts);
   if (ferror(f))
-    bad = true;
+    counts.bad = true;
   fclose(f);
-  return !bad && groups == 1 && verdicts == 1 && (!c->mode || markers == 1);
+  return !counts.bad && counts.groups == 1 && counts.verdicts == 1 &&
+         (!c->mode || counts.markers == 1);
 }
 static bool read_line(const char *path, char *out, size_t cap) {
   FILE *f = fopen(path, "r");
@@ -237,8 +250,8 @@ static int selftest(void) {
   }
   fputs("IRONWOOD_REPLAY mixed_restart passed\n", f);
   fclose(f);
-  ok = ok && !log_pass(path, &checks[3]) &&
-       !source_record("unknown 0 unknown") && !source_record("");
+  ok &= !log_pass(path, &checks[3]) && !source_record("unknown 0 unknown") &&
+        !source_record("");
   f = fopen(path, "w");
   if (!f) {
     unlink(path);
@@ -250,7 +263,7 @@ static int selftest(void) {
         "load_flaky=0\nIRONWOOD_REPLAY mixed_restart passed\n",
         f);
   fclose(f);
-  ok = ok && log_pass(path, &checks[3]);
+  ok &= log_pass(path, &checks[3]);
   f = fopen(path, "w");
   if (!f) {
     unlink(path);
@@ -261,15 +274,13 @@ static int selftest(void) {
         "groups_failed=0 self_skips=0 env_unobserved=0 load_flaky=0\n",
         f);
   fclose(f);
-  ok = ok && !log_pass(path, &checks[3]);
-  ok = ok &&
-       source_record(
-           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1 "
-           "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-  ok = ok &&
-       !source_record(
-           "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0 "
-           "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  ok &= !log_pass(path, &checks[3]);
+  ok &= source_record(
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1 "
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  ok &= !source_record(
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0 "
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
   unlink(path);
   puts(ok ? "ironwood readiness selftest passed"
           : "ironwood readiness selftest failed");
@@ -347,8 +358,41 @@ static bool report(const char *dir, const char *head, const char *before,
   }
   return true;
 }
+static bool artifacts_match(const char *runner_path, const char *runner,
+                            const char *initial_node) {
+  char current[65], node[65];
+  return digest(runner_path, current) && !strcmp(runner, current) &&
+         digest("build/bin/z23", node) && !strcmp(initial_node, node);
+}
+static bool run_group(const char *dir, const char *runner_path,
+                      const char *runner, const char *initial_node,
+                      struct check *c) {
+  char path[PATH_CAP], exact[160];
+  snprintf(path, sizeof(path), "%s/%s.log", dir, c->name);
+  snprintf(exact, sizeof(exact), "--exact=test_%s", c->group);
+  char *args[] = {(char *)runner_path, exact, "--no-cache", "--verbose", NULL};
+  int rc = run(args, path, c->mode);
+  if (rc == 0 && artifacts_match(runner_path, runner, initial_node) &&
+      log_pass(path, c))
+    c->status = "passed";
+  else if (log_failed(path, c))
+    c->status = "failed";
+  snprintf(path, sizeof(path), "%s/%s.status", dir, c->name);
+  return write_line(path, c->status) && !strcmp(c->status, "passed");
+}
+static bool invalidate_group_results(const char *dir) {
+  char path[PATH_CAP];
+  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+    if (!strcmp(checks[i].status, "passed"))
+      checks[i].status = "unobserved";
+    snprintf(path, sizeof(path), "%s/%s.status", dir, checks[i].name);
+    if (!write_line(path, checks[i].status))
+      return false;
+  }
+  return true;
+}
 static int run_groups(const char *dir, const char *runner_path) {
-  char path[PATH_CAP], initial_node[65], node[65], runner[65], current[65];
+  char path[PATH_CAP], initial_node[65], node[65], runner[65];
   snprintf(path, sizeof(path), "%s/node.sha256", dir);
   if (!read_line(path, initial_node, sizeof(initial_node)) ||
       !hex_digest(initial_node) || !digest("build/bin/z23", node) ||
@@ -361,48 +405,101 @@ static int run_groups(const char *dir, const char *runner_path) {
   if (!write_line(path, runner))
     return 1;
   bool ok = true;
-  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
-    struct check *c = &checks[i];
-    snprintf(path, sizeof(path), "%s/%s.log", dir, c->name);
-    char exact[160];
-    snprintf(exact, sizeof(exact), "--exact=test_%s", c->group);
-    char *args[] = {(char *)runner_path, exact, "--no-cache", "--verbose",
-                    NULL};
-    int rc = run(args, path, c->mode);
-    bool identity = digest(runner_path, current) && !strcmp(runner, current) &&
-                    digest("build/bin/z23", node) &&
-                    !strcmp(initial_node, node);
-    if (rc == 0 && identity && log_pass(path, c))
-      c->status = "passed";
-    else if (log_failed(path, c))
-      c->status = "failed";
-    if (strcmp(c->status, "passed"))
+  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++)
+    if (!run_group(dir, runner_path, runner, initial_node, &checks[i]))
       ok = false;
-    snprintf(path, sizeof(path), "%s/%s.status", dir, c->name);
-    if (!write_line(path, c->status))
-      return 1;
-  }
-  if (!digest(runner_path, current) || strcmp(runner, current) ||
-      !digest("build/bin/z23", node) || strcmp(initial_node, node)) {
-    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
-      if (!strcmp(checks[i].status, "passed"))
-        checks[i].status = "unobserved";
-      snprintf(path, sizeof(path), "%s/%s.status", dir, checks[i].name);
-      if (!write_line(path, checks[i].status))
-        return 1;
-    }
-    ok = false;
+  if (!artifacts_match(runner_path, runner, initial_node)) {
+    (void)invalidate_group_results(dir);
+    return 1;
   }
   return ok ? 0 : 1;
 }
-int main(int argc, char **argv) {
-  if (argc == 2 && !strcmp(argv[1], "--selftest"))
-    return selftest();
-  if (argc == 4 && !strcmp(argv[1], "--run"))
-    return run_groups(argv[2], argv[3]);
-  if (argc != 1)
-    return 2;
-  const char *make = getenv("IRONWOOD_REPLAY_MAKE");
+struct replay {
+  char dir[PATH_CAP], before[256], after[256], head[64], node[65];
+  char runner[65], runner_path[PATH_CAP];
+  const char *failure;
+};
+static void invalidate_passes(void) {
+  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++)
+    if (!strcmp(checks[i].status, "passed"))
+      checks[i].status = "unobserved";
+}
+static bool read_status(const char *dir, struct check *c) {
+  char path[PATH_CAP], status[32], log_hash[65];
+  snprintf(path, sizeof(path), "%s/%s.status", dir, c->name);
+  bool observed = read_line(path, status, sizeof(status));
+  if (observed && !strcmp(status, "passed"))
+    c->status = "passed";
+  else if (observed && !strcmp(status, "failed"))
+    c->status = "failed";
+  snprintf(path, sizeof(path), "%s/%s.log", dir, c->name);
+  if (!strcmp(c->status, "passed") && !digest(path, log_hash))
+    c->status = "unobserved";
+  return observed;
+}
+static void collect_results(struct replay *r, int test_rc) {
+  char path[PATH_CAP];
+  snprintf(path, sizeof(path), "%s/runner.path", r->dir);
+  (void)read_line(path, r->runner_path, sizeof(r->runner_path));
+  snprintf(path, sizeof(path), "%s/runner.sha256", r->dir);
+  (void)read_line(path, r->runner, sizeof(r->runner));
+  r->failure = "";
+  bool any_status = false;
+  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+    any_status |= read_status(r->dir, &checks[i]);
+    if (strcmp(checks[i].status, "passed") && !*r->failure)
+      r->failure = checks[i].name;
+  }
+  if (test_rc && (!any_status || !*r->failure))
+    r->failure = "runner_setup";
+  if (!hex_digest(r->runner) ||
+      !artifacts_match(r->runner_path, r->runner, r->node)) {
+    r->failure =
+        (test_rc && !any_status) ? "runner_setup" : "artifact_identity";
+    invalidate_passes();
+  }
+}
+static void verify_source(struct replay *r) {
+  char head_after[64];
+  if (!capture_head(head_after, sizeof(head_after)) ||
+      strcmp(r->head, head_after) ||
+      !capture_source(r->after, sizeof(r->after)) || !source_record(r->after) ||
+      strcmp(r->before, r->after)) {
+    r->failure = "source_after";
+    invalidate_passes();
+  }
+}
+static void execute_replay(struct replay *r, const char *make) {
+  char path[PATH_CAP];
+  if (!make || !*make) {
+    r->failure = "make_setup";
+    return;
+  }
+  r->failure = "source_before";
+  if (unsetenv("ZCL_SOURCE_IDENTITY_SESSION") ||
+      !capture_head(r->head, sizeof(r->head)) ||
+      !capture_source(r->before, sizeof(r->before)) ||
+      !source_record(r->before))
+    return;
+  r->failure = "build_node";
+  snprintf(path, sizeof(path), "%s/build.log", r->dir);
+  char *build[] = {(char *)make, "z23", NULL};
+  int build_rc = run(build, path, NULL);
+  bool have_node = digest("build/bin/z23", r->node);
+  if (build_rc || !have_node)
+    return;
+  snprintf(path, sizeof(path), "%s/node.sha256", r->dir);
+  if (!write_line(path, r->node))
+    return;
+  char dirarg[PATH_CAP + 32];
+  snprintf(dirarg, sizeof(dirarg), "IRONWOOD_REPLAY_DIR=%s", r->dir);
+  char *test[] = {(char *)make, "ironwood-replay-runner", dirarg, NULL};
+  snprintf(path, sizeof(path), "%s/runner-build.log", r->dir);
+  int test_rc = run(test, path, NULL);
+  collect_results(r, test_rc);
+  verify_source(r);
+}
+static int replay(void) {
   if (mkdir("build", 0755) && errno != EEXIST) {
     perror("build");
     return 1;
@@ -411,92 +508,31 @@ int main(int argc, char **argv) {
     perror("replay directory");
     return 1;
   }
-  char dir[] = "build/ironwood-replay/run.XXXXXX";
-  if (!mkdtemp(dir)) {
+  struct replay r = {.dir = "build/ironwood-replay/run.XXXXXX",
+                     .failure = "source_before"};
+  if (!mkdtemp(r.dir)) {
     perror("mkdtemp");
     return 1;
   }
-  printf("Ironwood replay evidence: %s\n", dir);
+  printf("Ironwood replay evidence: %s\n", r.dir);
   fflush(stdout);
-  char before[256] = "", after[256] = "", head[64] = "", head_after[64] = "",
-       node[65] = "", runner[65] = "", runner_path[PATH_CAP] = "",
-       path[PATH_CAP];
-  const char *failure = "source_before";
-  if (!make || !*make) {
-    failure = "make_setup";
-    goto done;
-  }
-  if (unsetenv("ZCL_SOURCE_IDENTITY_SESSION") ||
-      !capture_head(head, sizeof(head)) ||
-      !capture_source(before, sizeof(before)) || !source_record(before))
-    goto done;
-  failure = "build_node";
-  snprintf(path, sizeof(path), "%s/build.log", dir);
-  char *build[] = {(char *)make, "z23", NULL};
-  int build_rc = run(build, path, NULL);
-  bool have_node = digest("build/bin/z23", node);
-  if (build_rc != 0 || !have_node)
-    goto done;
-  snprintf(path, sizeof(path), "%s/node.sha256", dir);
-  if (!write_line(path, node))
-    goto done;
-  char dirarg[PATH_CAP + 32];
-  snprintf(dirarg, sizeof(dirarg), "IRONWOOD_REPLAY_DIR=%s", dir);
-  char *test[] = {(char *)make, "ironwood-replay-runner", dirarg, NULL};
-  snprintf(path, sizeof(path), "%s/runner-build.log", dir);
-  int test_rc = run(test, path, NULL);
-  snprintf(path, sizeof(path), "%s/runner.path", dir);
-  (void)read_line(path, runner_path, sizeof(runner_path));
-  snprintf(path, sizeof(path), "%s/runner.sha256", dir);
-  (void)read_line(path, runner, sizeof(runner));
-  failure = "";
-  bool any_status = false;
-  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
-    struct check *c = &checks[i];
-    char status[32];
-    snprintf(path, sizeof(path), "%s/%s.status", dir, c->name);
-    if (read_line(path, status, sizeof(status))) {
-      any_status = true;
-      if (!strcmp(status, "passed"))
-        c->status = "passed";
-      else if (!strcmp(status, "failed"))
-        c->status = "failed";
-    }
-    snprintf(path, sizeof(path), "%s/%s.log", dir, c->name);
-    char log_hash[65];
-    if (!strcmp(c->status, "passed") && !digest(path, log_hash))
-      c->status = "unobserved";
-    if (strcmp(c->status, "passed") && !*failure)
-      failure = c->name;
-  }
-  if (test_rc && (!any_status || !*failure))
-    failure = "runner_setup";
-  char final_hash[65];
-  if (!hex_digest(runner) || !digest(runner_path, final_hash) ||
-      strcmp(runner, final_hash) || !digest("build/bin/z23", final_hash) ||
-      strcmp(node, final_hash)) {
-    failure = "artifact_identity";
-    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++)
-      if (!strcmp(checks[i].status, "passed"))
-        checks[i].status = "unobserved";
-    if (test_rc && !any_status)
-      failure = "runner_setup";
-  }
-  if (!capture_head(head_after, sizeof(head_after)) ||
-      strcmp(head, head_after) || !capture_source(after, sizeof(after)) ||
-      !source_record(after) || strcmp(before, after)) {
-    failure = "source_after";
-    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++)
-      if (!strcmp(checks[i].status, "passed"))
-        checks[i].status = "unobserved";
-  }
-done:
-  if (!*after)
-    (void)capture_source(after, sizeof(after));
-  if (!report(dir, head, before, after, node, runner, runner_path, failure))
+  execute_replay(&r, getenv("IRONWOOD_REPLAY_MAKE"));
+  if (!*r.after)
+    (void)capture_source(r.after, sizeof(r.after));
+  if (!report(r.dir, r.head, r.before, r.after, r.node, r.runner, r.runner_path,
+              r.failure))
     return 1;
-  if (*failure)
+  if (*r.failure)
     fprintf(stderr, "ironwood replay: %s failed or unobserved; inspect %s\n",
-            failure, dir);
-  return *failure ? 1 : 0;
+            r.failure, r.dir);
+  return *r.failure ? 1 : 0;
+}
+int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--selftest"))
+    return selftest();
+  if (argc == 4 && !strcmp(argv[1], "--run"))
+    return run_groups(argv[2], argv[3]);
+  if (argc != 1)
+    return 2;
+  return replay();
 }
