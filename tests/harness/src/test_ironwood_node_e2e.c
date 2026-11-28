@@ -893,9 +893,38 @@ static int iw_test_stop_deadline(void)
     return failures;
 }
 
+#include "ironwood_transition_replay.h"
+
+static int ironwood_transition_requested(const char *mode)
+{
+    bool both = strcmp(mode, "1") == 0;
+    bool mixed = both || strcmp(mode, "mixed_restart") == 0;
+    bool forked = both || strcmp(mode, "fork_restart") == 0;
+    if (!mixed && !forked) {
+        fprintf(stderr, "invalid ZCL_TEST_IRONWOOD_TRANSITION mode: %s\n", mode);
+        return 1;
+    }
+    int failures = 0;
+    if (access(RNF_BIN, X_OK) != 0)
+        fprintf(stderr, "Ironwood replay requires executable %s\n", RNF_BIN);
+    if (mixed) {
+        int rc = access(RNF_BIN, X_OK) == 0 ? ironwood_mixed_restart() : 1;
+        printf("IRONWOOD_REPLAY mixed_restart %s\n", rc ? "failed" : "passed");
+        failures += rc != 0;
+    }
+    if (forked) {
+        int rc = access(RNF_BIN, X_OK) == 0 ? ironwood_fork_restart() : 1;
+        printf("IRONWOOD_REPLAY fork_restart %s\n", rc ? "failed" : "passed");
+        failures += rc != 0;
+    }
+    return failures;
+}
+
 int test_ironwood_node_e2e(void);
 int test_ironwood_node_e2e(void)
 {
+    const char *transition = getenv("ZCL_TEST_IRONWOOD_TRANSITION");
+    if (transition && *transition) return ironwood_transition_requested(transition);
     printf("\n=== Real-node sync and restart ===\n");
     if (access(RNF_BIN, X_OK) != 0) {
         printf("  UNOBSERVED (%s absent - build it with make z23)\n", RNF_BIN);
