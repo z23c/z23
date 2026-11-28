@@ -31,6 +31,9 @@ static bool boundaries(const uint8_t ivk[32], const uint8_t epk[32])
 {
     uint8_t zero[32]={0}, one[32]={1}, p[32]={1,0,0,0,0xed,0x30,0x2d,0x99,0x1b,0xf9,0x4c,0x09,0xfc,0x98,0x46,0x22,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x40};
     uint8_t out[32];
+    uint8_t zero_alias[32] = {0};
+    if (ironwood_research_pallas_agree(zero_alias,epk,zero_alias).ok ||
+        memcmp(zero_alias,zero,sizeof zero)) return false;
     if (!rejected(zero,epk) || !rejected(p,epk) || !rejected(ivk,zero) || !rejected(ivk,p)) return false;
     if (!ironwood_research_pallas_agree(one,epk,out).ok || memcmp(out,epk,32)) return false;
     p[0] = 0;
@@ -61,6 +64,9 @@ static bool fixture(const uint8_t ivk[32], const uint8_t wrong[32], const uint8_
         !zcl_hex_decode("4d00929d6d5400b85d40ac60273c821345d3a19f73a94a897fecf356fcb44729",want,32) ||
         !ironwood_research_pallas_agree(ivk,epk,shared).ok || memcmp(shared,want,32) ||
         !open_note(shared,action,plain) || zcl_read_u64_le(plain+12)!=1249985000) return false;
+    uint8_t alias[32];
+    memcpy(alias, ivk, sizeof alias);
+    if (!ironwood_research_pallas_agree(alias,epk,alias).ok || memcmp(alias,want,32)) return false;
     if (!zcl_hex_decode("95571d4bd22454e7319d836cde4ee1a017eef10a11742dde4a52f10cd48183b3",want,32) ||
         !ironwood_research_pallas_agree(wrong,epk,shared).ok || memcmp(shared,want,32)) return false;
     return !open_note(shared,action,plain);

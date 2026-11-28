@@ -2,6 +2,7 @@
 // one-result-type-ok:total-arithmetic-on-validated-points
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "ironwood_pallas_point.h"
+#include "base/cleanse.h"
 #include <stddef.h>
 /* Equality and selection have fixed source-level work. Compiler and platform
  * qualification is still required before handling secret values. */
@@ -73,13 +74,15 @@ void pallas_point_multiply(struct pallas_point *out, const struct pallas_point *
                            const uint8_t scalar[32])
 {
     struct pallas_point base = *point, acc = identity;
-    uint8_t bits[32];
-    for (size_t i = 0; i < 32; ++i) bits[i] = scalar[i];
+    struct pallas_point doubled, sum;
     for (size_t i = 255; i-- > 0;) {
-        struct pallas_point doubled, sum;
         pallas_point_double(&doubled, &acc);
         pallas_point_add(&sum, &doubled, &base);
-        point_select(&acc, &doubled, &sum, (bits[i / 8] >> (i % 8)) & 1);
+        point_select(&acc, &doubled, &sum, (scalar[i / 8] >> (i % 8)) & 1);
     }
     *out = acc;
+    memory_cleanse(&acc, sizeof acc);
+    memory_cleanse(&base, sizeof base);
+    memory_cleanse(&doubled, sizeof doubled);
+    memory_cleanse(&sum, sizeof sum);
 }
