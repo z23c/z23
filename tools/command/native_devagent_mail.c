@@ -1508,6 +1508,7 @@ static void dvm_post(const struct zcl_command_request *req,
 #define DVM_PAGE_BYTES 16384u
 #define DVM_STREAMS_MAX 16u
 #define DVM_STREAM_NAME_MAX 128u
+#define DVM_SKIPPED_SPANS_MAX 256u
 /* +64 holds the floor and a trailing ",seq.max:<int64>" hint. */
 #define DVM_TOKEN_CAP (DVM_STREAMS_MAX * (DVM_STREAM_NAME_MAX + 24u) + 64u)
 
@@ -1532,9 +1533,16 @@ struct dvm_stream {
     FILE *f;
     long long off;
     long long head_end;
+    long long projection_limit;
     bool has_head;
     bool named; /* the resume token already named this stream */
+    bool partial; /* the last line has not yet been terminated */
     struct dvm_row head;
+};
+
+struct dvm_skipped_span {
+    char stream[DVM_STREAM_NAME_MAX + 1];
+    long long start, end;
 };
 
 struct dvm_pull_state {
@@ -1545,6 +1553,9 @@ struct dvm_pull_state {
     long long cursor;  /* largest seq seen anywhere, or the floor */
     long long seen_max; /* carried max; not a stream and not the floor */
     long long skipped; /* malformed lines this page consumed */
+    struct dvm_skipped_span spans[DVM_SKIPPED_SPANS_MAX];
+    size_t nspans;
+    bool spans_truncated;
     char line[DVM_LINE_CAP];
 };
 
@@ -1905,9 +1916,14 @@ enum dvm_line_kind { DVM_LINE_OK, DVM_LINE_LONG, DVM_LINE_PARTIAL,
 static enum dvm_line_kind dvm_read_line(FILE *f, char *buf, size_t cap)
 {
     size_t len;
+    long start = ftell(f);
     if (!fgets(buf, (int)cap, f))
         return DVM_LINE_EOF;
-    len = strlen(buf);
+    long end = ftell(f);
+    /* strlen stops at an embedded NUL; fgets has already consumed the
+     * newline in that case, and must not eat the following line. */
+    len = start >= 0 && end >= start && (unsigned long)(end - start) < cap
+              ? (size_t)(end - start) : strlen(buf);
     if (len > 0 && buf[len - 1] == '\n')
         return DVM_LINE_OK;
     if (feof(f))
@@ -1959,6 +1975,28 @@ static bool dvm_row_wanted(const char *buf, const struct dvm_pull_filter *filter
     return dvm_row_matches(r, filter);
 }
 
+static void dvm_skip_span(struct dvm_pull_state *ps, const struct dvm_stream *s,
+                          long long start, long long end)
+{
+    for (size_t i = ps->nspans; i > 0; i--) {
+        struct dvm_skipped_span *span = &ps->spans[i - 1];
+        if (strcmp(span->stream, s->name)) continue;
+        if (span->end == start) {
+            span->end = end;
+            return;
+        }
+        break;
+    }
+    if (ps->nspans == DVM_SKIPPED_SPANS_MAX) {
+        ps->spans_truncated = true;
+        return;
+    }
+    struct dvm_skipped_span *span = &ps->spans[ps->nspans++];
+    (void)snprintf(span->stream, sizeof(span->stream), "%s", s->name);
+    span->start = start;
+    span->end = end;
+}
+
 /* Load the stream's next returnable row as its head, consuming every line
  * before it that this pull does not return. */
 static void dvm_stream_next(struct dvm_stream *s,
@@ -1973,12 +2011,17 @@ static void dvm_stream_next(struct dvm_stream *s,
         if (start < 0) { ps->read_failed = true; return; }
         enum dvm_line_kind k = dvm_read_line(s->f, ps->line, sizeof(ps->line));
         long long end;
-        if (k == DVM_LINE_EOF || k == DVM_LINE_PARTIAL)
+        if (k == DVM_LINE_PARTIAL) {
+            s->partial = true;
+            return;
+        }
+        if (k == DVM_LINE_EOF)
             return;
         end = (long long)ftell(s->f);
         if (end < start) { ps->read_failed = true; return; }
         if (k == DVM_LINE_LONG) {
             ps->skipped++;
+            dvm_skip_span(ps, s, start, end);
             s->off = end;
             continue;
         }
@@ -1986,10 +2029,12 @@ static void dvm_stream_next(struct dvm_stream *s,
         size_t raw_len = strlen(ps->line);
         if ((unsigned long long)(end - start) != raw_len) {
             ps->skipped++;
+            dvm_skip_span(ps, s, start, end);
             s->off = end;
             continue;
         }
         if (!dvm_row_wanted(ps->line, filter, &s->head, ps)) {
+            dvm_skip_span(ps, s, start, end);
             s->off = end;
             continue;
         }
@@ -2941,6 +2986,101 @@ bool zcl_devagent_mail_cursor_prefix(const char *resume, const char *end_token,
     return ok;
 }
 
+/* Walk only contiguous returned rows or explicitly consumed spans. */
+static bool dvm_prefix_part(struct dvm_pull_state *ps, const struct json_value *row,
+                            bool *moved)
+{
+    const struct json_value *name = json_get(row, "stream");
+    const struct json_value *start = json_get(row, "row_offset");
+    const struct json_value *end = json_get(row, "row_end");
+    if (!name || name->type != JSON_STR || !start || start->type != JSON_INT ||
+        !end || end->type != JSON_INT) return false;
+    struct dvm_stream *stream = dvm_prefix_find(ps, json_get_str(name));
+    long long from = json_get_int(start), to = json_get_int(end);
+    if (!stream || from < 0 || to <= from || to > stream->head_end) return false;
+    if (from < stream->off && to > stream->off) return false;
+    if (from == stream->off) {
+        stream->off = to;
+        *moved = true;
+    }
+    return true;
+}
+
+static bool dvm_prefix_parts(struct dvm_pull_state *ps, const struct json_value *parts,
+                             bool *moved)
+{
+    for (size_t i = 0; i < json_size(parts); i++)
+        if (!dvm_prefix_part(ps, json_at(parts, i), moved)) return false;
+    return true;
+}
+
+/* At a cut, retain a skipped tail for the next page unless a displayed row
+ * of the same stream actually needs it. */
+static bool dvm_prefix_limits(struct dvm_pull_state *ps, const struct json_value *rows)
+{
+    for (size_t i = 0; i < ps->nstreams; i++)
+        ps->streams[i].projection_limit = -1;
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *row = json_at(rows, i);
+        const char *name = json_get_str(json_get(row, "stream"));
+        const struct json_value *start = json_get(row, "row_offset");
+        if (!name || !start || start->type != JSON_INT) return false;
+        struct dvm_stream *stream = dvm_prefix_find(ps, name);
+        if (!stream) return false;
+        if (json_get_int(start) > stream->projection_limit)
+            stream->projection_limit = json_get_int(start);
+    }
+    return true;
+}
+
+static bool dvm_span_needed(struct dvm_pull_state *ps, const struct json_value *span)
+{
+    const char *name = json_get_str(json_get(span, "stream"));
+    const struct json_value *end = json_get(span, "row_end");
+    if (!name || !end || end->type != JSON_INT) return true;
+    struct dvm_stream *stream = dvm_prefix_find(ps, name);
+    return !stream || json_get_int(end) <= stream->projection_limit;
+}
+
+static bool dvm_prefix_spans(struct dvm_pull_state *ps, const struct json_value *spans,
+                             bool trailing, bool *moved)
+{
+    for (size_t i = 0; i < json_size(spans); i++) {
+        const struct json_value *span = json_at(spans, i);
+        if (!trailing && !dvm_span_needed(ps, span)) continue;
+        if (!dvm_prefix_part(ps, span, moved)) return false;
+    }
+    return true;
+}
+
+bool zcl_devagent_mail_cursor_prefix_spans(const char *resume, const char *end_token,
+    const struct json_value *rows, const struct json_value *spans, bool trailing,
+    char *out, size_t cap)
+{
+    if (!dvm_prefix_input_ok(resume, end_token, rows, out, cap) ||
+        !spans || spans->type != JSON_ARR || json_size(rows) > 256 ||
+        json_size(spans) > DVM_SKIPPED_SPANS_MAX) return false;
+    if (!json_size(spans))
+        return zcl_devagent_mail_cursor_prefix(resume, end_token, rows, out, cap);
+    struct dvm_pull_state ps = {0};
+    ps.streams = zcl_calloc(DVM_STREAMS_MAX, sizeof(*ps.streams), "devagent_mail.span_prefix");
+    if (!ps.streams) return false;
+    long long floor = 0;
+    bool ok = dvm_prefix_streams(&ps, end_token) &&
+              dvm_prefix_base(&ps, resume, &floor) && floor == ps.cursor &&
+              dvm_prefix_limits(&ps, rows);
+    bool moved = true;
+    while (ok && moved) {
+        moved = false;
+        ok = dvm_prefix_parts(&ps, rows, &moved) &&
+             dvm_prefix_spans(&ps, spans, trailing, &moved);
+    }
+    ps.have_seen_max = false;
+    if (ok) ok = dvm_token_build(&ps, floor, out, cap);
+    free(ps.streams);
+    return ok;
+}
+
 /* Per-source completeness: `cursor` is the largest seq seen in ANY stream,
  * which says nothing about whether each peer's file was read to its end.
  * Each source reports the bytes this page consumed against the file's size
@@ -2964,6 +3104,8 @@ static bool dvm_pull_sources(struct zcl_command_reply *reply,
         ok &= json_push_kv_int(&item, "size", size);
         ok &= json_push_kv_bool(&item, "complete",
                                 size >= 0 && st->off == size);
+        if (st->partial && size > st->off)
+            ok &= json_push_kv_bool(&item, "partial", true);
         ok &= json_push_back(&arr, &item);
         json_free(&item);
     }
@@ -2997,6 +3139,26 @@ static bool dvm_projection_row_json(const struct dvm_row *r, struct json_value *
         ok &= json_push_kv_int(item, "observed_offset", r->observed_offset);
         ok &= json_push_kv_int(item, "observed_seq", r->observed_seq);
     }
+    return ok;
+}
+
+static bool dvm_pull_spans(struct zcl_command_reply *reply, const struct dvm_pull_state *ps)
+{
+    struct json_value arr, item;
+    json_init(&arr); json_set_array(&arr);
+    bool ok = true;
+    for (size_t i = 0; i < ps->nspans; i++) {
+        const struct dvm_skipped_span *span = &ps->spans[i];
+        json_init(&item); json_set_object(&item);
+        ok &= json_push_kv_str(&item, "stream", span->stream);
+        ok &= json_push_kv_int(&item, "row_offset", span->start);
+        ok &= json_push_kv_int(&item, "row_end", span->end);
+        ok &= json_push_back(&arr, &item);
+        json_free(&item);
+    }
+    ok &= json_push_kv(&reply->data, "skipped_spans", &arr);
+    ok &= json_push_kv_bool(&reply->data, "skipped_spans_truncated", ps->spans_truncated);
+    json_free(&arr);
     return ok;
 }
 
@@ -3043,6 +3205,7 @@ static void dvm_pull_build_reply(struct zcl_command_reply *reply,
     ok &= json_push_kv_bool(&reply->data, "truncated", pg->truncated);
     ok &= json_push_kv_str(&reply->data, "next_since", token);
     ok &= json_push_kv_int(&reply->data, "skipped", ps->skipped);
+    ok &= dvm_pull_spans(reply, ps);
     ok &= json_push_kv_str(&reply->data, "resumed_from", resumed);
     ok &= dvm_pull_sources(reply, ps);
     if (!ok) {

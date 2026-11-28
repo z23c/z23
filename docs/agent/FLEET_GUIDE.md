@@ -19,6 +19,7 @@ use `build/bin/z23 discover help <path>` and `build/bin/z23 discover schema
 <!-- claim: symbol-present dev.agent.mail engine/composition/commands/dev.def # async agent mail -->
 <!-- claim: symbol-present fleet.wiki.find engine/composition/commands/fleet_board.def # search the wiki first -->
 <!-- claim: symbol-present fleet.steer.wiki-write engine/composition/commands/fleet.def # gateway wiki write -->
+<!-- claim: symbol-present fleet.steer.brief engine/composition/commands/fleet.def # paged fleet changes -->
 
 ## 1. What z23 is, and what you must not cross
 
@@ -116,6 +117,12 @@ build/bin/z23-dev dev agent mail wait   # bounded wait for the next row
 - Who reads what: mail goes to the recipient label and to the lander;
   `steer_brief` shows the fleet; exact mail comes from `steer_evidence` with
   `type=mail` and the four locator fields.
+
+To drain brief changes, call `fleet steer brief` with `changes_only=true`,
+`since="0|seq.max:0"` and a bounded `limit`. Pass each `cursor_token` back
+as `since` until `changes_truncated=false`; each change appears once and
+`changes_dropped` counts rows not shown on that page. Keep polling the final
+token: when nothing is new the response is one small reply.
 
 **Presence.** The fleet brief reports a session as live only from its own
 `presence.v1` note under ref `presence-<ROLE>`, newer than 60 s, and

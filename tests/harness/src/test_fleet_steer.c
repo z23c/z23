@@ -9607,6 +9607,348 @@ static bool fmx_compact_limit(struct fmx_call *call, const char *token, long lon
     return fmx_run(call, zcl_native_handle_fleet_steer_brief) && fmx_ok(call);
 }
 
+static int fmx_t_skipped_cursor(void)
+{
+    int failures = 0;
+    TEST("steer: cursor crosses land rows the mail drain skips") {
+        ASSERT(fmx_forward_setup("skipped_cursor"));
+        fmx_state_file("mail", "outbox.jsonl",
+            "{\"seq\":1,\"ts\":\"2026-09-20T00:00:00Z\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"A\",\"ref\":\"A\"}\n"
+            "{\"seq\":2,\"ts\":\"2026-09-20T00:00:01Z\",\"kind\":\"land\"}\n"
+            "{\"seq\":3,\"ts\":\"2026-09-20T00:00:02Z\",\"kind\":\"land\"}\n"
+            "{\"seq\":4,\"ts\":\"2026-09-20T00:00:03Z\",\"kind\":\"land\"}\n"
+            "{\"seq\":5,\"ts\":\"2026-09-20T00:00:04Z\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"B\",\"ref\":\"B\"}\n"
+            "{\"seq\":6,\"ts\":\"2026-09-20T00:00:05Z\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"C\",\"ref\":\"C\"}\n", false);
+        struct fmx_call raw, first, tail, empty;
+        fmx_begin(&raw, "dev.agent.mail", "zcl.agent_mail.v1");
+        (void)json_push_kv_str(&raw.input, "action", "pull");
+        (void)json_push_kv_str(&raw.input, "since", "0|seq.max:0");
+        ASSERT(fmx_run(&raw, zcl_native_handle_dev_agent_mail) && fmx_ok(&raw));
+        const char *raw_offset = strstr(fmx_str(&raw, "next_since"), "outbox.jsonl:");
+        ASSERT(raw_offset);
+        long long end = -1;
+        ASSERT(sscanf(raw_offset, "outbox.jsonl:%lld", &end) == 1);
+        int64_t start = clock_now_wall_ms();
+        ASSERT(fmx_compact_limit(&first, "0|seq.max:0", 100));
+        int64_t first_ms = clock_now_wall_ms() - start;
+        char token[4096];
+        (void)snprintf(token, sizeof(token), "%s", fmx_str(&first, "cursor_token"));
+        ASSERT(fmx_compact_limit(&tail, token, 100));
+        start = clock_now_wall_ms();
+        ASSERT(fmx_compact_limit(&empty, fmx_str(&raw, "next_since"), 100));
+        int64_t tail_ms = clock_now_wall_ms() - start;
+        printf("[COMM4 fixture first_ms=%lld tail_ms=%lld empty_rows=%lld] ",
+               (long long)first_ms, (long long)tail_ms, fmx_changes_n(&empty));
+        fmx_end(&empty);
+        ASSERT_EQ(fmx_changes_n(&first), 3);
+        ASSERT(fmx_brief_has_mail_ref(&first, "A"));
+        ASSERT(fmx_brief_has_mail_ref(&first, "B"));
+        ASSERT(fmx_brief_has_mail_ref(&first, "C"));
+        const char *brief_offset = strstr(token, "outbox.jsonl:");
+        long long actual = -1;
+        ASSERT(brief_offset && sscanf(brief_offset, "outbox.jsonl:%lld", &actual) == 1);
+        ASSERT_EQ(actual, end);
+        ASSERT_EQ(fmx_changes_n(&tail), 0);
+        ASSERT_STR_EQ(fmx_str(&tail, "cursor_token"), token);
+        fmx_end(&tail); fmx_end(&first); fmx_end(&raw);
+        fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_skipped_filter(void)
+{
+    int failures = 0;
+    TEST("steer: filtered mail pull reports skipped spans") {
+        ASSERT(fmx_forward_setup("skipped_filter"));
+        fmx_seed_inbox("filter", "2026-09-20T00:00:00Z", 1, "a", "b", "note", "a", "one");
+        fmx_seed_inbox("filter", "2026-09-20T00:00:01Z", 2, "a", "c", "note", "b", "two");
+        fmx_seed_inbox("filter", "2026-09-20T00:00:02Z", 3, "a", "c", "note", "c", "three");
+        fmx_seed_inbox("filter", "2026-09-20T00:00:03Z", 4, "a", "b", "note", "d", "four");
+        struct fmx_call pull;
+        fmx_begin(&pull, "dev.agent.mail", "zcl.agent_mail.v1");
+        (void)json_push_kv_str(&pull.input, "action", "pull");
+        (void)json_push_kv_str(&pull.input, "since", "0|seq.max:0");
+        (void)json_push_kv_str(&pull.input, "to", "b");
+        ASSERT(fmx_run(&pull, zcl_native_handle_dev_agent_mail) && fmx_ok(&pull));
+        ASSERT_EQ(fmx_int(&pull, "count"), 2);
+        ASSERT_EQ(json_size(fmx_arr(&pull, "skipped_spans")), 1);
+        const struct json_value *span = json_at(fmx_arr(&pull, "skipped_spans"), 0);
+        ASSERT_STR_EQ(json_get_str(json_get(span, "stream")), "inbox.filter.jsonl");
+        ASSERT(json_get_int(json_get(span, "row_end")) > json_get_int(json_get(span, "row_offset")));
+        fmx_end(&pull);
+        fmx_begin(&pull, "dev.agent.mail", "zcl.agent_mail.v1");
+        (void)json_push_kv_str(&pull.input, "action", "pull");
+        (void)json_push_kv_str(&pull.input, "since", "0|seq.max:0");
+        ASSERT(fmx_run(&pull, zcl_native_handle_dev_agent_mail) && fmx_ok(&pull));
+        ASSERT_EQ(fmx_int(&pull, "count"), 4);
+        ASSERT_EQ(json_size(fmx_arr(&pull, "skipped_spans")), 0);
+        fmx_end(&pull);
+        fmx_begin(&pull, "dev.agent.mail", "zcl.agent_mail.v1");
+        (void)json_push_kv_str(&pull.input, "action", "pull");
+        (void)json_push_kv_str(&pull.input, "since", "0|seq.max:0");
+        (void)json_push_kv_str(&pull.input, "kind", "problem");
+        ASSERT(fmx_run(&pull, zcl_native_handle_dev_agent_mail) && fmx_ok(&pull));
+        ASSERT_EQ(fmx_int(&pull, "count"), 0);
+        ASSERT_EQ(json_size(fmx_arr(&pull, "skipped_spans")), 1);
+        fmx_end(&pull); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_skipped_pages(void)
+{
+    int failures = 0;
+    TEST("steer: three pages cross a land span without repeating changes") {
+        ASSERT(fmx_forward_setup("skipped_pages"));
+        for (unsigned i = 0; i < 250; i++) {
+            char ref[32];
+            (void)snprintf(ref, sizeof(ref), "span-%03u", i);
+            if (i == 100)
+                fmx_state_file("mail", "inbox.span.jsonl", "{\"kind\":\"land\"}\n", true);
+            fmx_seed_inbox("span", "2026-09-20T00:00:00Z", i + 1,
+                           "a", "b", "note", "x", ref);
+        }
+        char token[4096] = "0|seq.max:0";
+        bool seen[250] = {false};
+        for (unsigned page = 0; page < 3; page++) {
+            struct fmx_call call;
+            ASSERT(fmx_compact_limit(&call, token, 100));
+            ASSERT_EQ(fmx_changes_n(&call), page < 2 ? 100 : 50);
+            ASSERT_EQ(fmx_int(&call, "changes_dropped"), page == 0 ? 150 : page == 1 ? 50 : 0);
+            ASSERT_EQ(fmx_bool(&call, "changes_truncated"), page < 2);
+            const struct json_value *changes = fmx_arr(&call, "changes");
+            if (page == 0) {
+                const char *entry = strstr(fmx_str(&call, "cursor_token"), "inbox.span.jsonl:");
+                long long offset = -1;
+                ASSERT(entry && sscanf(entry, "inbox.span.jsonl:%lld", &offset) == 1);
+                ASSERT_EQ(offset, json_get_int(json_get(json_at(changes, 99), "row_end")));
+            }
+            for (size_t i = 0; i < json_size(changes); i++) {
+                const char *ref = json_get_str(json_get(json_at(changes, i), "ref"));
+                unsigned index = 999;
+                ASSERT(ref && sscanf(ref, "span-%u", &index) == 1 && index < 250);
+                ASSERT(!seen[index]);
+                seen[index] = true;
+            }
+            (void)snprintf(token, sizeof(token), "%s", fmx_str(&call, "cursor_token"));
+            fmx_end(&call);
+        }
+        for (unsigned i = 0; i < 250; i++) ASSERT(seen[i]);
+        struct fmx_call tail;
+        ASSERT(fmx_compact_limit(&tail, token, 100));
+        ASSERT_EQ(fmx_changes_n(&tail), 0);
+        ASSERT_STR_EQ(fmx_str(&tail, "cursor_token"), token);
+        fmx_end(&tail); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_clean_pages(void)
+{
+    int failures = 0;
+    TEST("steer: 250 clean changes over two streams appear exactly once") {
+        ASSERT(fmx_forward_setup("clean_pages"));
+        for (unsigned i = 0; i < 250; i++) {
+            char ref[32];
+            (void)snprintf(ref, sizeof(ref), "clean-%03u", i);
+            fmx_seed_inbox(i & 1u ? "clean-b" : "clean-a",
+                           "2026-09-20T00:00:00Z", i + 1,
+                           "a", "b", "note", "x", ref);
+        }
+        char token[4096] = "0|seq.max:0";
+        bool seen[250] = {false};
+        for (unsigned page = 0; page < 3; page++) {
+            struct fmx_call call;
+            ASSERT(fmx_compact_limit(&call, token, 100));
+            ASSERT_EQ(fmx_changes_n(&call), page < 2 ? 100 : 50);
+            ASSERT_EQ(fmx_int(&call, "changes_dropped"), page == 0 ? 150 : page == 1 ? 50 : 0);
+            const struct json_value *rows = fmx_arr(&call, "changes");
+            for (size_t i = 0; i < json_size(rows); i++) {
+                const char *ref = json_get_str(json_get(json_at(rows, i), "ref"));
+                unsigned index = 250;
+                ASSERT(ref && sscanf(ref, "clean-%u", &index) == 1 &&
+                       index < 250 && !seen[index]);
+                seen[index] = true;
+            }
+            (void)snprintf(token, sizeof(token), "%s", fmx_str(&call, "cursor_token"));
+            fmx_end(&call);
+        }
+        for (unsigned i = 0; i < 250; i++) ASSERT(seen[i]);
+        struct fmx_call tail;
+        ASSERT(fmx_compact_limit(&tail, token, 100));
+        ASSERT_EQ(fmx_changes_n(&tail), 0);
+        ASSERT_STR_EQ(fmx_str(&tail, "cursor_token"), token);
+        fmx_end(&tail); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_clean_pull(void)
+{
+    int failures = 0;
+    TEST("steer: clean raw pull preserves rows and next-since") {
+        ASSERT(fmx_forward_setup("clean_pull"));
+        for (unsigned i = 1; i <= 3; i++) {
+            char ref[16];
+            (void)snprintf(ref, sizeof(ref), "clean-%u", i);
+            fmx_seed_inbox("clean", "2026-09-20T00:00:00Z", i,
+                           "a", "b", "note", "x", ref);
+        }
+        char path[1200], expected[256];
+        (void)snprintf(path, sizeof(path), "%s/z23/dev/mail/inbox.clean.jsonl", g_fmx_state);
+        FILE *file = fopen(path, "rb");
+        ASSERT(file && fseek(file, 0, SEEK_END) == 0);
+        long end = ftell(file);
+        ASSERT(end > 0 && fclose(file) == 0);
+        (void)snprintf(expected, sizeof(expected), "0|inbox.clean.jsonl:%ld,seq.max:3", end);
+        struct fmx_call pull;
+        fmx_begin(&pull, "dev.agent.mail", "zcl.agent_mail.v1");
+        (void)json_push_kv_str(&pull.input, "action", "pull");
+        (void)json_push_kv_str(&pull.input, "since", "0|seq.max:0");
+        ASSERT(fmx_run(&pull, zcl_native_handle_dev_agent_mail) && fmx_ok(&pull));
+        ASSERT_STR_EQ(fmx_str(&pull, "next_since"), expected);
+        ASSERT_EQ(fmx_int(&pull, "count"), 3);
+        ASSERT_EQ(fmx_int(&pull, "skipped"), 0);
+        ASSERT_EQ(json_size(fmx_arr(&pull, "skipped_spans")), 0);
+        const struct json_value *rows = fmx_arr(&pull, "rows");
+        long long offset = 0;
+        for (unsigned i = 0; i < 3; i++) {
+            const struct json_value *row = json_at(rows, i);
+            char ref[16]; (void)snprintf(ref, sizeof(ref), "clean-%u", i + 1);
+            ASSERT_EQ(json_get_int(json_get(row, "seq")), i + 1);
+            ASSERT_STR_EQ(json_get_str(json_get(row, "stream")), "inbox.clean.jsonl");
+            ASSERT_STR_EQ(json_get_str(json_get(row, "ref")), ref);
+            ASSERT_EQ(json_get_int(json_get(row, "row_offset")), offset);
+            offset = json_get_int(json_get(row, "row_end"));
+        }
+        ASSERT_EQ(offset, end);
+        fmx_end(&pull); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_skipped_binary(void)
+{
+    int failures = 0;
+    TEST("steer: long and embedded-NUL lines form one skipped span") {
+        ASSERT(fmx_forward_setup("skipped_binary"));
+        fmx_seed_inbox("binary", "2026-09-20T00:00:00Z", 1,
+                       "a", "b", "note", "x", "binary-a");
+        char path[1200], longline[9001];
+        (void)snprintf(path, sizeof(path), "%s/z23/dev/mail/inbox.binary.jsonl", g_fmx_state);
+        FILE *file = fopen(path, "ab");
+        ASSERT(file != NULL);
+        static const char binary[] = {'{', '\0', '}', '\n'};
+        memset(longline, 'x', sizeof(longline));
+        longline[sizeof(longline) - 1] = '\n';
+        ASSERT(fwrite(binary, 1, sizeof(binary), file) == sizeof(binary));
+        ASSERT(fwrite(longline, 1, sizeof(longline), file) == sizeof(longline));
+        ASSERT(fclose(file) == 0);
+        fmx_seed_inbox("binary", "2026-09-20T00:00:01Z", 2,
+                       "a", "b", "note", "x", "binary-b");
+        struct fmx_call pull, brief, tail;
+        fmx_begin(&pull, "dev.agent.mail", "zcl.agent_mail.v1");
+        (void)json_push_kv_str(&pull.input, "action", "pull");
+        (void)json_push_kv_str(&pull.input, "since", "0|seq.max:0");
+        ASSERT(fmx_run(&pull, zcl_native_handle_dev_agent_mail) && fmx_ok(&pull));
+        ASSERT_EQ(fmx_int(&pull, "skipped"), 2);
+        ASSERT_EQ(json_size(fmx_arr(&pull, "skipped_spans")), 1);
+        ASSERT(fmx_compact_limit(&brief, "0|seq.max:0", 100));
+        ASSERT_EQ(fmx_changes_n(&brief), 2);
+        ASSERT(fmx_compact_limit(&tail, fmx_str(&brief, "cursor_token"), 100));
+        ASSERT_EQ(fmx_changes_n(&tail), 0);
+        fmx_end(&tail); fmx_end(&brief); fmx_end(&pull); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_skipped_cap(void)
+{
+    int failures = 0;
+    TEST("steer: a span cap retains a provable prefix") {
+        ASSERT(fmx_forward_setup("skipped_cap"));
+        for (unsigned i = 0; i < 300; i++) {
+            char ref[32];
+            (void)snprintf(ref, sizeof(ref), "cap-%03u", i);
+            fmx_state_file("mail", "inbox.cap.jsonl", "{\"kind\":\"land\"}\n", true);
+            fmx_seed_inbox("cap", "2026-09-20T00:00:00Z", i + 1,
+                           "a", "b", "note", "x", ref);
+        }
+        char token[4096] = "0|seq.max:0";
+        bool seen[300] = {false};
+        for (unsigned page = 0; page < 3; page++) {
+            struct fmx_call call;
+            ASSERT(fmx_compact_limit(&call, token, 100));
+            if (page == 0) ASSERT(fmx_bool(&call, "skipped_spans_truncated"));
+            ASSERT_EQ(fmx_changes_n(&call), 100);
+            const struct json_value *rows = fmx_arr(&call, "changes");
+            for (size_t i = 0; i < json_size(rows); i++) {
+                const char *ref = json_get_str(json_get(json_at(rows, i), "ref"));
+                unsigned index = 300;
+                ASSERT(ref && sscanf(ref, "cap-%u", &index) == 1 &&
+                       index < 300 && !seen[index]);
+                seen[index] = true;
+            }
+            (void)snprintf(token, sizeof(token), "%s", fmx_str(&call, "cursor_token"));
+            fmx_end(&call);
+        }
+        for (unsigned i = 0; i < 300; i++) ASSERT(seen[i]);
+        struct fmx_call tail;
+        ASSERT(fmx_compact_limit(&tail, token, 100));
+        ASSERT_EQ(fmx_changes_n(&tail), 0);
+        ASSERT_STR_EQ(fmx_str(&tail, "cursor_token"), token);
+        fmx_end(&tail); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_skipped_partial(void)
+{
+    int failures = 0;
+    TEST("steer: three streams drain malformed rows and leave a partial line") {
+        ASSERT(fmx_forward_setup("skipped_partial"));
+        for (unsigned stream = 0; stream < 3; stream++) {
+            char peer[8], file[40];
+            (void)snprintf(peer, sizeof(peer), "p%u", stream);
+            (void)snprintf(file, sizeof(file), "inbox.%s.jsonl", peer);
+            for (unsigned i = 0; i < 25; i++) {
+                char ref[32];
+                if (i == 10) fmx_state_file("mail", file, "{\"kind\":\"land\"}\nnot-json\n", true);
+                (void)snprintf(ref, sizeof(ref), "partial-%u-%02u", stream, i);
+                fmx_seed_inbox(peer, "2026-09-20T00:00:00Z", i + 1,
+                               "a", "b", "note", "x", ref);
+            }
+        }
+        fmx_state_file("mail", "inbox.p2.jsonl", "{\"partial\"", true);
+        char token[4096] = "0|seq.max:0";
+        bool seen[75] = {false};
+        for (unsigned page = 0; page < 3; page++) {
+            struct fmx_call call;
+            ASSERT(fmx_compact_limit(&call, token, 25));
+            ASSERT_EQ(fmx_changes_n(&call), 25);
+            ASSERT_EQ(fmx_bool(&call, "changes_truncated"), page < 2);
+            const struct json_value *rows = fmx_arr(&call, "changes");
+            for (size_t i = 0; i < json_size(rows); i++) {
+                const char *ref = json_get_str(json_get(json_at(rows, i), "ref"));
+                unsigned stream = 3, index = 25;
+                ASSERT(ref && sscanf(ref, "partial-%u-%u", &stream, &index) == 2 &&
+                       stream < 3 && index < 25 && !seen[stream * 25 + index]);
+                seen[stream * 25 + index] = true;
+            }
+            (void)snprintf(token, sizeof(token), "%s", fmx_str(&call, "cursor_token"));
+            fmx_end(&call);
+        }
+        for (unsigned i = 0; i < 75; i++) ASSERT(seen[i]);
+        struct fmx_call tail;
+        ASSERT(fmx_compact_limit(&tail, token, 25));
+        ASSERT_EQ(fmx_changes_n(&tail), 0);
+        ASSERT_STR_EQ(fmx_str(&tail, "cursor_token"), token);
+        fmx_end(&tail); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
 static int fmx_compact_backlog(void)
 {
     int failures = 0;
@@ -13004,6 +13346,14 @@ int test_fleet_steer(void)
     failures += fmx_compact_stale();
     failures += fmx_compact_history_failure();
     failures += fmx_compact_multi();
+    failures += fmx_t_skipped_cursor();
+    failures += fmx_t_skipped_filter();
+    failures += fmx_t_skipped_pages();
+    failures += fmx_t_clean_pages();
+    failures += fmx_t_clean_pull();
+    failures += fmx_t_skipped_binary();
+    failures += fmx_t_skipped_cap();
+    failures += fmx_t_skipped_partial();
     failures += fmx_compact_authority();
     failures += fmx_t_forward_prefix();
     failures += fmx_t_forward_budget();

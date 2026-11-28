@@ -43,6 +43,9 @@ bool zcl_devagent_receive_admission(const char *ref, const char *body,
  * stream/start/end provenance; this grants no read or mutation authority. */
 bool zcl_devagent_mail_cursor_prefix(const char *resume, const char *end_token,
     const struct json_value *rows, char *out, size_t cap);
+bool zcl_devagent_mail_cursor_prefix_spans(const char *resume, const char *end_token,
+    const struct json_value *rows, const struct json_value *spans, bool trailing,
+    char *out, size_t cap);
 
 /* Record that `agent` has read through a next_since token. This writes
  * mail/read.<agent> only. It does not move the ack cursor. */

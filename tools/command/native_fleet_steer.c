@@ -1607,6 +1607,8 @@ static bool fmc_verdict_pass(const char *verdict, long long rc)
 struct fmc_mail_view {
     bool forward;
     bool projection_failed;
+    struct json_value skipped_spans;
+    bool skipped_spans_truncated;
     char start_token[FMC_MAIL_SINCE_CAP];
     long long cursor;
     long long count;
@@ -1615,9 +1617,8 @@ struct fmc_mail_view {
      * the drain the caller passes back as `since` to resume exactly where
      * this brief stopped. "" when mail did not answer. */
     char cursor_token[FMC_MAIL_SINCE_CAP];
-    /* The changes cap cut the feed: truncated rows were seen but not shown
-     * (dropped counts them). Re-poll with the PREVIOUS token and dedupe to
-     * recover them; the advanced token moves past. */
+    /* At most limit changes are shown. Dropped rows remain pending at the
+     * returned token; drain until changes_truncated is false. */
     bool truncated;
     long long dropped;
     /* The pass over mail began inside the history, at each stream's newest
@@ -4466,9 +4467,12 @@ static bool fmc_mail_sources_valid(const struct json_value *data, bool more)
     const struct json_value *sources = json_get(data, "sources");
     if (!sources || sources->type != JSON_ARR) return false;
     for (size_t i = 0; i < json_size(sources); i++) {
-        const struct json_value *complete = json_get(json_at(sources, i), "complete");
+        const struct json_value *source = json_at(sources, i);
+        const struct json_value *complete = json_get(source, "complete");
+        const struct json_value *partial = json_get(source, "partial");
         if (!complete || complete->type != JSON_BOOL ||
-            (!more && !json_get_bool(complete))) return false;
+            (!more && !json_get_bool(complete) &&
+             (!partial || partial->type != JSON_BOOL || !json_get_bool(partial)))) return false;
     }
     return true;
 }
@@ -4505,12 +4509,31 @@ static void fmc_mail_invoke(struct fmc_sub *sub, bool brief)
     else zcl_native_handle_dev_agent_mail(&sub->request, &sub->reply);
 }
 
+static bool fmc_mail_spans_collect(struct fmc_mail_view *view, const struct json_value *data)
+{
+    if (!view) return true;
+    const struct json_value *spans = json_get(data, "skipped_spans");
+    const struct json_value *truncated = json_get(data, "skipped_spans_truncated");
+    if (!spans || spans->type != JSON_ARR || !truncated || truncated->type != JSON_BOOL)
+        return false;
+    if (json_get_bool(truncated)) view->skipped_spans_truncated = true;
+    for (size_t i = 0; i < json_size(spans); i++) {
+        if (json_size(&view->skipped_spans) == 256) {
+            view->skipped_spans_truncated = true;
+            break;
+        }
+        if (!json_push_back(&view->skipped_spans, json_at(spans, i))) return false;
+    }
+    return true;
+}
+
 static const char *fmc_mail_page(const struct zcl_command_request *req,
                                  struct json_value *rows, long long *cursor,
                                  char *since, bool *more,
                                  char *why_buf, size_t why_cap,
                                  bool brief_drain, const char *ref,
-                                 zcl_devagent_mail_ref_filter keep, void *ctx)
+                                 zcl_devagent_mail_ref_filter keep, void *ctx,
+                                 struct fmc_mail_view *view)
 {
     struct fmc_sub sub;
     const struct json_value *arr, *tok, *tr;
@@ -4538,6 +4561,10 @@ static const char *fmc_mail_page(const struct zcl_command_request *req,
         const char *why = fmc_mail_page_why(&sub, why_buf, why_cap);
         fmc_sub_end(&sub);
         return why;
+    }
+    if (!fmc_mail_spans_collect(view, &sub.reply.data)) {
+        fmc_sub_end(&sub);
+        return "span_projection_failed";
     }
     *cursor = fmc_sub_int(&sub, "cursor", -1);
     n = json_size(arr);
@@ -4567,7 +4594,8 @@ static const char *fmc_mail_drain_filtered(const struct zcl_command_request *req
                                        char *end_token, size_t end_cap,
                                        char *why_buf, size_t why_cap,
                                        bool brief_drain, const char *ref,
-                                       zcl_devagent_mail_ref_filter keep, void *ctx)
+                                       zcl_devagent_mail_ref_filter keep, void *ctx,
+                                       struct fmc_mail_view *view)
 {
     char since[FMC_MAIL_SINCE_CAP] = "";
     bool more = true;
@@ -4576,7 +4604,7 @@ static const char *fmc_mail_drain_filtered(const struct zcl_command_request *req
     for (int page = 0; page < FMC_MAIL_PAGES_MAX && more; page++) {
         const char *why =
             fmc_mail_page(req, rows, cursor, since, &more, why_buf,
-                          why_cap, brief_drain, ref, keep, ctx);
+                          why_cap, brief_drain, ref, keep, ctx, view);
         if (why)
             return why;
     }
@@ -4589,18 +4617,19 @@ static const char *fmc_mail_drain_from(const struct zcl_command_request *req,
                                        struct json_value *rows, long long *cursor,
                                        const char *since_init, char *end_token,
                                        size_t end_cap, char *why_buf, size_t why_cap,
-                                       bool brief_drain, const char *ref)
+                                       bool brief_drain, const char *ref,
+                                       struct fmc_mail_view *view)
 {
     return fmc_mail_drain_filtered(req, rows, cursor, since_init, end_token,
                                    end_cap, why_buf, why_cap, brief_drain, ref,
-                                   NULL, NULL);
+                                   NULL, NULL, view);
 }
 
 static const char *fmc_mail_drain(const struct zcl_command_request *req,
                                   struct json_value *rows, long long *cursor, const char *ref)
 {
     return fmc_mail_drain_from(req, rows, cursor, "", NULL, 0, NULL, 0,
-                               false, ref);
+                               false, ref, NULL);
 }
 
 /* The pass over mail every brief that is not compact makes, for the
@@ -4627,7 +4656,7 @@ static const char *fmc_mail_pass(const struct zcl_command_request *req,
                                        ZCL_DEVAGENT_MAIL_WINDOW_BYTES,
                                        resumed ? resume : NULL, cut) && *cut) {
         fail = fmc_mail_drain_from(req, rows, cursor, start, end_token,
-                                   end_cap, why_buf, why_cap, true, NULL);
+                                   end_cap, why_buf, why_cap, true, NULL, NULL);
         if (!fail)
             return NULL;
         /* `fail`, not why_buf: only a page the leaf refused writes that
@@ -4643,7 +4672,7 @@ static const char *fmc_mail_pass(const struct zcl_command_request *req,
     *cut = false;
     start[0] = '\0';
     return fmc_mail_drain_from(req, rows, cursor, "", end_token, end_cap,
-                               why_buf, why_cap, true, NULL);
+                               why_buf, why_cap, true, NULL, NULL);
 }
 
 /* ── the reach of a cut pass ─────────────────────────────────────────────
@@ -5362,7 +5391,7 @@ static bool fmc_brief_resume_changes(const struct zcl_command_request *req,
     fail = fmc_mail_drain_from(req, &fresh, &fresh_cursor, resume,
                                view->cursor_token,
                                sizeof(view->cursor_token), why,
-                               sizeof(why), true, NULL);
+                               sizeof(why), true, NULL, view);
     t1 = clock_now_wall_ms();
     if (fail) {
         fmc_note_missing(missing, "dev.agent.mail", fail, t1 - t0);
@@ -5388,7 +5417,7 @@ static int fmc_brief_compact_probe(const struct zcl_command_request *req,
     json_init(fresh_out);
     json_set_array(fresh_out);
     const char *fail = fmc_mail_drain_from(req, fresh_out, &cursor, resume,
-        token, sizeof(token), why, sizeof(why), true, NULL);
+        token, sizeof(token), why, sizeof(why), true, NULL, view);
     t1 = clock_now_wall_ms();
     if (fail) {
         fmc_note_missing(missing, "dev.agent.mail", fail, t1 - t0);
@@ -5524,7 +5553,7 @@ static bool fmc_brief_compact_history(const struct zcl_command_request *req,
         else if (!projected)
             fail = fmc_mail_drain_filtered(req, &history, &cursor, "", NULL, 0,
                                            why, sizeof(why), true, NULL,
-                                           fmc_compact_keep_ref, &refs);
+                                           fmc_compact_keep_ref, &refs, NULL);
     }
     if (fail) {
         fmc_note_missing(missing, "dev.agent.mail", fail, 0);
@@ -6780,7 +6809,10 @@ static int fmc_brief_cursor_finish(struct json_value *data,
         const struct json_value *changes = json_get(data, "changes");
         size_t count = json_size(changes);
         char token[FMC_MAIL_SINCE_CAP];
-        if (!zcl_devagent_mail_cursor_prefix(view->start_token, view->cursor_token, changes, token, sizeof(token)) ||
+        long long cut = json_get_int(json_get(json_get(data, "budget_truncated"), "changes"));
+        bool trailing = !view->truncated && cut == 0;
+        if (!zcl_devagent_mail_cursor_prefix_spans(view->start_token, view->cursor_token,
+                changes, &view->skipped_spans, trailing, token, sizeof(token)) ||
             !fmc_brief_cursor_set(data, token) || !fmc_brief_changes_set(data, view) ||
             (include_tasks && !fmc_brief_counts_update(data, base_tasks_dropped)))
             return 1;
@@ -6831,6 +6863,8 @@ static bool fmc_brief_mail_meta(struct json_value *data, const struct fmc_mail_v
     ok &= json_push_kv_str(data, "cursor_token", token);
     ok &= json_push_kv_bool(data, "changes_truncated", view && view->truncated);
     ok &= json_push_kv_int(data, "changes_dropped", view ? view->dropped : 0);
+    if (view && view->skipped_spans_truncated)
+        ok &= json_push_kv_bool(data, "skipped_spans_truncated", true);
     const struct json_value *value = json_get(data, "cursor_token");
     return ok && value && value->type == JSON_STR && !strcmp(json_get_str(value), token);
 }
@@ -7483,6 +7517,9 @@ static void fmc_do_brief(const struct zcl_command_request *req,
         return;
     }
     fmc_lists_init(&l);
+    memset(&mv, 0, sizeof(mv));
+    json_init(&mv.skipped_spans);
+    json_set_array(&mv.skipped_spans);
     fmc_board_observe(req, observation_deadline_ms, &board);
     memset(&mc, 0, sizeof(mc));
     json_init(&mc.refs);
@@ -7546,6 +7583,7 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     fmc_brief_cost_bytes(reply);
     json_free(&mc.refs);
     json_free(&mc.carriage);
+    json_free(&mv.skipped_spans);
     fmc_lists_free(&l);
     fmc_roster_free(&ro);
 }
