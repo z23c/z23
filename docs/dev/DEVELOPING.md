@@ -2281,3 +2281,13 @@ consolidation can shrink them.
 The `check-kpi-floor` lint gate fails when a metric is worse than its floor and
 prints the metric, floor, current value and the command that shows the rows.
 The floor only tightens: raise it in the same commit that improves the metric.
+
+### Ironwood replay
+
+Run `devbuild --wait make ironwood-replay` for the source-bound Ironwood
+rehearsal. It builds the node, runs the exact signal, migration and two restart
+checks without test-result caching, and prints a unique evidence directory.
+That directory contains `readiness.json`, the build log, and a separate log
+for each check. A failed or unobserved stage leaves its log and returns a
+nonzero status. The report records the source identities and binary hashes
+observed for that invocation; it does not attest to production deployment.

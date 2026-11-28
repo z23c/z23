@@ -768,7 +768,7 @@ else ifneq ($(filter lint lint-preflight lint-fast-preflight,$(ZCL_EPOCH_SINGLE_
 # post-link toolchain-integrity check. lint-preflight shares this because
 # check-capability-closure (one of its gates) reads the same dev-obj epoch.
 ZCL_EPOCH_PROFILES := dev
-else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ff-test-lint proof-compile-changed-locked,$(ZCL_EPOCH_SINGLE_GOAL)),)
+else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ironwood-replay-runner-locked ff-test-lint proof-compile-changed-locked,$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES := $(strip $(if $(filter test-parallel-fast-active-locked ff-test-lint,$(ZCL_EPOCH_SINGLE_GOAL)),dev) test-fast)
 else ifneq ($(filter t test test_parallel test-parallel test-parallel-active test-parallel-active-locked test-parallel-locked t-locked test-locked secure-release-regressions secure-release-regressions-locked,$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES := test-strict
@@ -2233,7 +2233,7 @@ $(TEST_PARALLEL_BIN) $(TEST_PARALLEL_FAST_BIN) $(TEST_ASAN_BIN) $(TEST_TSAN_BIN)
 	$(RETRIEVAL_PAIR_BIN) $(COV_TEST_BIN): $(BUILD_EPOCH_PUBLISH_BIN)
 CHECKOUT_LOCKED_TEST_GOALS := test-parallel-active-locked \
 	test-parallel-fast-active-locked test-parallel-locked t-locked \
-	t-fast-locked t-fast-exact-locked test-locked test-full-locked \
+	t-fast-locked t-fast-exact-locked ironwood-replay-runner-locked test-locked test-full-locked \
 	secure-release-regressions-locked proof-compile-changed-locked
 ifneq ($(filter $(CHECKOUT_LOCKED_TEST_GOALS),$(MAKECMDGOALS)),)
 ifneq ($(ZCL_CHECKOUT_LOCK_HELD),1)
@@ -2602,7 +2602,7 @@ else ifneq ($(filter lint lint-preflight lint-fast-preflight,$(ZCL_DEPFILE_SINGL
 ZCL_DEPFILE_PROFILES := dev
 else ifneq ($(filter dev-proof-bundle ff,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := dev test-fast
-else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ff-test-lint,$(ZCL_DEPFILE_SINGLE_GOAL)),)
+else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ironwood-replay-runner-locked ff-test-lint,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := $(strip $(if $(filter test-parallel-fast-active-locked ff-test-lint,$(ZCL_DEPFILE_SINGLE_GOAL)),dev) test-fast)
 else ifneq ($(filter t test test_parallel test-parallel test-parallel-active test-parallel-active-locked test-parallel-locked t-locked test-locked secure-release-regressions secure-release-regressions-locked,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := test-strict
@@ -19179,3 +19179,29 @@ check-ship-lane-guard: z23-ship-lane-guard
 	$(CC) -std=c2x -Wall -Wextra -Werror -pedantic -O2 -o $(BIN_DIR)/ship-lane-client-selftest tools/dev/ship_lane_guard_client_selftest.c
 	@$(BIN_DIR)/ship-lane-client-selftest
 check-ship-remote-transaction: check-ship-lane-guard
+
+# The report driver keeps each cold exact-group log and binds it to the node,
+# test runner, and source record observed during this invocation.
+.PHONY: ironwood-replay ironwood-readiness-selftest
+$(BIN_DIR)/ironwood-readiness: tools/dev/ironwood_readiness.c
+	@mkdir -p "$(BIN_DIR)"
+	$(CC) $(CFLAGS) $< -o $@
+ironwood-readiness-selftest: $(BIN_DIR)/ironwood-readiness
+	@$(BIN_DIR)/ironwood-readiness --selftest
+ironwood-replay: $(BIN_DIR)/ironwood-readiness
+	+@IRONWOOD_REPLAY_MAKE="$(MAKE)" $(BIN_DIR)/ironwood-readiness
+
+IRONWOOD_REPLAY_GROUPS := test_miner_signal_round,test_miner_signal_catalog,test_migration_activation,test_ironwood_node_e2e
+.PHONY: ironwood-replay-runner ironwood-replay-runner-locked
+ironwood-replay-runner:
+	@mkdir -p "$(BUILD_DIR)"
+	@$(CHECKOUT_LOCK_TOOL) foreground "$(CHECKOUT_LOCK)" -- \
+	  $(MAKE) --no-print-directory $(ZCL_DEFAULT_JOBS) ironwood-replay-runner-locked \
+	    IRONWOOD_REPLAY_DIR="$(IRONWOOD_REPLAY_DIR)" \
+	    BUILD_SOURCE_RECORD="$(BUILD_SOURCE_RECORD)" $(ZCL_FROZEN_TOOLCHAIN_ARGS)
+ironwood-replay-runner-locked: $(TEST_PARALLEL_FAST_CANDIDATE) \
+	$(BIN_DIR)/z23-git-hook$(ZCL_HOST_EXEEXT) $(BIN_DIR)/z23-lint \
+	$(BIN_DIR)/build-epoch-integrity $(BIN_DIR)/ironwood-readiness
+	+@$(call ZCL_TEST_BUILD_NEEDS,$(TEST_PARALLEL_FAST_ACTIVE),--exact=$(IRONWOOD_REPLAY_GROUPS) --no-cache)
+	@$(ZCL_TEST_STACK_SETUP) && $(LINKED_TEST_ENV) $(BIN_DIR)/ironwood-readiness \
+	  --run "$(IRONWOOD_REPLAY_DIR)" "$(TEST_PARALLEL_FAST_ACTIVE)"
