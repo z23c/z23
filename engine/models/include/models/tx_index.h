@@ -32,6 +32,9 @@ void db_tx_test_bound_hook(void (*hook)(const struct db_tx_index *, void *), voi
 bool db_tx_save(struct node_db *ndb, const struct db_tx_index *t);
 bool db_tx_find(struct node_db *ndb, const uint8_t txid[32],
                 struct db_tx_index *out);
+/* A successful lookup reports presence separately from read failure. */
+bool db_tx_find_checked(struct node_db *ndb, const uint8_t txid[32],
+                        struct db_tx_index *out, bool *present);
 bool db_tx_find_native_or_reversed(struct node_db *ndb,
                                    const uint8_t txid[32],
                                    struct db_tx_index *out,

@@ -4,6 +4,7 @@
 #include "controllers/sync_controller.h"
 #include "sync_controller_internal.h"
 #include "models/db_txn.h"
+#include "models/tx_index.h"
 #include "models/wallet_tx.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
@@ -18,7 +19,8 @@ struct wallet_disconnect_block_ctx {
     /* A release pass ends only the transactions the mempool refused for
      * good; every other one stays pending with its reservations. */
     const bool *refused;
-    const enum db_wallet_tx_place *places;
+    enum db_wallet_tx_place *places;
+    const uint8_t *displaced_hash;
     bool ok;
     int height;
 };
@@ -73,7 +75,6 @@ static bool wallet_disconnect_found_tx_delete_failed(
 static bool wallet_disconnect_skipped(
     const struct wallet_disconnect_block_ctx *ctx, size_t i)
 {
-    if (!ctx->places) return false;
     if (ctx->places[i] == DB_WALLET_TX_PLACE_OTHER_BLOCK) return true;
     return ctx->places[i] == DB_WALLET_TX_PLACE_UNCONFIRMED && !ctx->refused;
 }
@@ -83,7 +84,6 @@ static bool wallet_disconnect_skipped(
 static bool wallet_disconnect_height_only(
     const struct wallet_disconnect_block_ctx *ctx, size_t i)
 {
-    if (!ctx->places) return false;
     return ctx->places[i] == DB_WALLET_TX_PLACE_UNCONFIRMED ||
            ctx->places[i] == DB_WALLET_TX_PLACE_ABSENT;
 }
@@ -93,10 +93,18 @@ static bool wallet_disconnect_one(struct node_db *ndb,
 {
     const struct transaction *tx = &ctx->blk->vtx[i];
     bool found = false;
-    if (ctx->places && ctx->places[i] == DB_WALLET_TX_PLACE_ERROR)
-        LOG_FAIL("sync", "wallet disconnect lookup failed tx=%zu", i);
     if (wallet_disconnect_skipped(ctx, i))
         return true;
+    if (ctx->places[i] == DB_WALLET_TX_PLACE_ABSENT) {
+        struct db_tx_index row = {0};
+        bool present = false;
+        if (!db_tx_find_checked(ndb, tx->hash.data, &row, &present))
+            LOG_FAIL("sync", "wallet disconnect projection lookup failed tx=%zu", i);
+        if (present && memcmp(row.block_hash, ctx->displaced_hash, 32) != 0) {
+            LOG_INFO("sync", "wallet disconnect preserves transaction at another block tx=%zu", i);
+            return true;
+        }
+    }
     if (wallet_disconnect_outputs_retract_failed(ndb, tx,
             wallet_disconnect_height_only(ctx, i), ctx->height))
         LOG_FAIL("sync", "wallet disconnect output retract failed tx=%zu", i);
@@ -119,7 +127,6 @@ static int wallet_disconnect_txid_compare(const void *a, const void *b)
 static bool wallet_disconnect_clear_witnesses(
     struct node_db *ndb, struct wallet_disconnect_block_ctx *ctx)
 {
-    if (!ctx->places) return db_sapling_note_clear_witnesses_from(ndb, ctx->height);
     size_t count = 0;
     for (size_t i = 0; i < ctx->blk->num_vtx; i++) {
         if (ctx->places[i] == DB_WALLET_TX_PLACE_ERROR)
@@ -141,6 +148,36 @@ static bool wallet_disconnect_clear_witnesses(
     return ok;
 }
 
+static bool wallet_disconnect_read_places(struct node_db *ndb,
+                                          struct wallet_disconnect_block_ctx *ctx)
+{
+    for (size_t i = 0; i < ctx->blk->num_vtx; i++) {
+        ctx->places[i] = db_wallet_tx_place_at_block(
+            ndb, ctx->blk->vtx[i].hash.data, ctx->displaced_hash);
+        if (ctx->places[i] == DB_WALLET_TX_PLACE_ERROR)
+            LOG_FAIL("sync", "wallet disconnect lookup failed tx=%zu", i);
+    }
+    return true;
+}
+
+static bool wallet_disconnect_block_apply(struct node_db *ndb,
+                                          struct wallet_disconnect_block_ctx *ctx)
+{
+    size_t count = ctx->blk->num_vtx;
+    ctx->places = zcl_calloc(count ? count : 1, sizeof(*ctx->places),
+                             "wallet disconnect transaction placements");
+    if (!ctx->places) return false; /* raw-return-ok:allocation logged */
+    bool ok = wallet_disconnect_read_places(ndb, ctx);
+    if (ok && !ctx->refused) ok = wallet_disconnect_clear_witnesses(ndb, ctx);
+    for (size_t i = 0; ok && i < count; i++) {
+        if (ctx->refused && !ctx->refused[i]) continue;
+        ok = wallet_disconnect_one(ndb, ctx, i);
+    }
+    free(ctx->places);
+    ctx->places = NULL;
+    return ok;
+}
+
 static bool wallet_disconnect_block_write(struct node_db *ndb, void *opaque)
 {
     struct wallet_disconnect_block_ctx *ctx = opaque;
@@ -152,19 +189,8 @@ static bool wallet_disconnect_block_write(struct node_db *ndb, void *opaque)
     if (!txn)
         LOG_FAIL("sync", "wallet disconnect block: transaction begin failed");
 
-    /* Witnesses that already contain this block (or a later one) describe a
-     * chain that no longer exists; the tip path rebuilds them.  A release
-     * pass changes no witness. */
-    if (!ctx->refused && !wallet_disconnect_clear_witnesses(ndb, ctx))
-        LOG_FAIL("sync", "wallet disconnect witness clear failed h=%d",
-                 ctx->height);
-    for (size_t i = 0; i < ctx->blk->num_vtx; i++) {
-        if (ctx->refused && !ctx->refused[i]) continue;
-        /* Outputs from the losing block are no longer confirmed money;
-         * reconnect recreates them idempotently. */
-        if (!wallet_disconnect_one(ndb, ctx, i))
-            return false; /* raw-return-ok:callee logged */
-    }
+    if (!wallet_disconnect_block_apply(ndb, ctx))
+        LOG_FAIL("sync", "wallet disconnect block apply failed h=%d", ctx->height);
     if (!(ctx->ok = db_txn_commit(txn)))
         LOG_FAIL("sync", "wallet disconnect transaction commit failed");
     return true;
@@ -174,13 +200,13 @@ bool node_db_sync_wallet_disconnect_block(struct node_db *ndb,
                                            const struct block *blk,
                                            const bool *keep_pending,
                                            int height,
-                                           const enum db_wallet_tx_place *places)
+                                           const uint8_t displaced_hash[32])
 {
     struct wallet_disconnect_block_ctx ctx = {
         .blk = blk, .keep_pending = keep_pending, .ok = false,
-        .height = height, .places = places,
+        .height = height, .displaced_hash = displaced_hash,
     };
-    if (!ndb || !ndb->open || !blk || !keep_pending)
+    if (!ndb || !ndb->open || !blk || !keep_pending || !displaced_hash)
         LOG_FAIL("sync", "wallet disconnect block: invalid arguments");
     return sync_run_write(ndb, wallet_disconnect_block_write, &ctx) && ctx.ok;
 }
@@ -188,13 +214,13 @@ bool node_db_sync_wallet_disconnect_block(struct node_db *ndb,
 bool node_db_sync_wallet_release_block(struct node_db *ndb,
                                        const struct block *blk,
                                        const bool *refused, int height,
-                                       const enum db_wallet_tx_place *places)
+                                       const uint8_t displaced_hash[32])
 {
     struct wallet_disconnect_block_ctx ctx = {
         .blk = blk, .refused = refused, .ok = false,
-        .height = height, .places = places,
+        .height = height, .displaced_hash = displaced_hash,
     };
-    if (!ndb || !ndb->open || !blk || !refused || !places)
+    if (!ndb || !ndb->open || !blk || !refused || !displaced_hash)
         LOG_FAIL("sync", "wallet release block: invalid arguments");
     return sync_run_write(ndb, wallet_disconnect_block_write, &ctx) && ctx.ok;
 }

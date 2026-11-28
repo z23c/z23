@@ -14,6 +14,7 @@
 #include "models/model_fields.h"
 #include "models/def/tx_index_fields.def"
 #include "util/log_macros.h"
+#include "util/ar_step_readonly.h"
 #include <string.h>
 
 /* ── Column mapping ───────────────────────────────────────────────
@@ -149,6 +150,39 @@ bool db_tx_find(struct node_db *ndb, const uint8_t txid[32],
     tx_index_by_txid_read_row(out, s);
     memcpy(out->txid, txid, 32);
     sqlite3_finalize(s);
+    return true;
+}
+
+bool db_tx_find_checked(struct node_db *ndb, const uint8_t txid[32],
+                        struct db_tx_index *out, bool *present)
+{
+    if (!ndb || !ndb->open || !ndb->db || !txid || !out || !present)
+        LOG_FAIL("tx_index", "checked tx lookup: invalid arguments");
+    *present = false;
+    sqlite3_stmt *s = NULL;
+    bool ok = sqlite3_prepare_v2(ndb->db,
+        "SELECT " TX_INDEX_BY_TXID_COLUMNS " FROM transactions WHERE txid=?",
+        -1, &s, NULL) == SQLITE_OK && s &&
+        sqlite3_bind_blob(s, 1, txid, 32, SQLITE_STATIC) == SQLITE_OK;
+    struct db_tx_index row = {0};
+    bool found = false;
+    if (ok) {
+        int rc = AR_STEP_ROW_READONLY(s);
+        found = rc == SQLITE_ROW;
+        ok = found || rc == SQLITE_DONE;
+        if (found) {
+            ok = sqlite3_column_type(s, 0) == SQLITE_BLOB &&
+                 sqlite3_column_bytes(s, 0) == 32 && sqlite3_column_blob(s, 0);
+            if (ok) {
+                tx_index_by_txid_read_row(&row, s);
+                memcpy(row.txid, txid, 32);
+            }
+        }
+    }
+    if (s && sqlite3_finalize(s) != SQLITE_OK) ok = false;
+    if (!ok) LOG_FAIL("tx_index", "checked tx lookup failed: %s", sqlite3_errmsg(ndb->db));
+    if (found) *out = row;
+    *present = found;
     return true;
 }
 

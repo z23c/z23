@@ -521,14 +521,14 @@ int wallet_advance_confirmations(struct wallet *w, int new_best_height);
  * disconnected.  A non-coinbase transaction accepted back into the mempool
  * remains an owned, unconfirmed transaction (and keeps its input/nullifier
  * reservations); a rejected transaction and every coinbase are removed.
- * Notes created by the disconnected transaction are always removed so a
- * later reconnect can trial-decrypt and witness them at their new position. */
+ * An entry recorded at another block is untouched, including its notes.
+ * Otherwise its disconnected notes are removed for later reconnect. */
 bool wallet_disconnect_transaction(struct wallet *w,
                                    const struct transaction *tx,
-                                   bool keep_pending);
+                                   bool keep_pending, const uint8_t displaced_hash[32]);
 /* As above, but remove only the sorted Sapling output indices supplied. */
 bool wallet_disconnect_transaction_selected(struct wallet *w,
-    const struct transaction *tx, bool keep_pending,
+    const struct transaction *tx, bool keep_pending, const uint8_t displaced_hash[32],
     const uint32_t *indices, size_t count);
 
 /* Lower confirmation depths and publish the exact post-disconnect H*.  Call

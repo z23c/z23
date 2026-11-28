@@ -131,17 +131,22 @@ static void wallet_erase_wallet_tx_entry(struct wallet *w,
 }
 
 static bool wallet_disconnect_transaction_impl(struct wallet *w,
-    const struct transaction *tx, bool keep_pending, bool selected,
+    const struct transaction *tx, bool keep_pending, const uint8_t displaced_hash[32], bool selected,
     const uint32_t *indices, size_t count)
 {
-    if (!w || !tx || (selected && count && !indices))
+    if (!w || !tx || !displaced_hash || (selected && count && !indices))
         LOG_RETURN(false, "wallet",
                    "disconnect_transaction: NULL wallet or tx");
     zcl_mutex_lock(&w->cs);
 
-    wallet_remove_sapling_notes_for_txid(w, &tx->hash, selected, indices, count);
-
     size_t idx = wallet_find_slot_internal(w, &tx->hash);
+    if (idx < MAX_WALLET_TX &&
+        !uint256_is_null(&w->map_wallet[idx].hash_block) &&
+        memcmp(w->map_wallet[idx].hash_block.data, displaced_hash, 32) != 0) {
+        zcl_mutex_unlock(&w->cs);
+        return true;
+    }
+    wallet_remove_sapling_notes_for_txid(w, &tx->hash, selected, indices, count);
     if (idx >= MAX_WALLET_TX) {
         zcl_mutex_unlock(&w->cs);
         return true;
@@ -164,16 +169,16 @@ static bool wallet_disconnect_transaction_impl(struct wallet *w,
 
 bool wallet_disconnect_transaction(struct wallet *w,
                                    const struct transaction *tx,
-                                   bool keep_pending)
+                                   bool keep_pending, const uint8_t displaced_hash[32])
 {
-    return wallet_disconnect_transaction_impl(w, tx, keep_pending, false, NULL, 0);
+    return wallet_disconnect_transaction_impl(w, tx, keep_pending, displaced_hash, false, NULL, 0);
 }
 
 bool wallet_disconnect_transaction_selected(struct wallet *w,
-    const struct transaction *tx, bool keep_pending,
+    const struct transaction *tx, bool keep_pending, const uint8_t displaced_hash[32],
     const uint32_t *indices, size_t count)
 {
-    return wallet_disconnect_transaction_impl(w, tx, keep_pending, true, indices, count);
+    return wallet_disconnect_transaction_impl(w, tx, keep_pending, displaced_hash, true, indices, count);
 }
 
 int wallet_rewind_confirmations(struct wallet *w, int new_best_height)
