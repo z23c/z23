@@ -9801,6 +9801,9 @@ static int fmx_t_clean_pull(void)
         ASSERT(file && fseek(file, 0, SEEK_END) == 0);
         long end = ftell(file);
         ASSERT(end > 0 && fclose(file) == 0);
+        /* Base pull reports an incomplete source without any extra source
+         * key when no row was skipped. The suffix is not a complete row. */
+        fmx_state_file("mail", "inbox.clean.jsonl", "{\"x\":", true);
         (void)snprintf(expected, sizeof(expected), "0|inbox.clean.jsonl:%ld,seq.max:3", end);
         struct fmx_call pull;
         fmx_begin(&pull, "dev.agent.mail", "zcl.agent_mail.v1");
@@ -9823,7 +9826,108 @@ static int fmx_t_clean_pull(void)
             offset = json_get_int(json_get(row, "row_end"));
         }
         ASSERT_EQ(offset, end);
+        static const char base_reply[] =
+            "{\"leaf\":\"dev.agent.mail\",\"rows\":["
+            "{\"seq\":1,\"stream\":\"inbox.clean.jsonl\",\"row_offset\":0,\"row_end\":99,"
+            "\"row_sha3\":\"fdd67ac33de422df8e61c2ed37d37c43b3502e7d9e0d0fecc2e2626c9c539f96\","
+            "\"ts\":\"2026-09-20T00:00:00Z\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\","
+            "\"body\":\"x\",\"ref\":\"clean-1\",\"sender_binding\":\"\",\"board_post\":\"\",\"board_signer\":\"\"},"
+            "{\"seq\":2,\"stream\":\"inbox.clean.jsonl\",\"row_offset\":99,\"row_end\":198,"
+            "\"row_sha3\":\"ac1a0132a2b302349cc9b3196080a0bc0bd99d0d80d76c357403861f4ab59b81\","
+            "\"ts\":\"2026-09-20T00:00:00Z\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\","
+            "\"body\":\"x\",\"ref\":\"clean-2\",\"sender_binding\":\"\",\"board_post\":\"\",\"board_signer\":\"\"},"
+            "{\"seq\":3,\"stream\":\"inbox.clean.jsonl\",\"row_offset\":198,\"row_end\":297,"
+            "\"row_sha3\":\"6bcaf7d4279486bb954d59b0a0ddf3b7acf54e412952fbeb5b3a6defad19ad7f\","
+            "\"ts\":\"2026-09-20T00:00:00Z\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\","
+            "\"body\":\"x\",\"ref\":\"clean-3\",\"sender_binding\":\"\",\"board_post\":\"\",\"board_signer\":\"\"}],"
+            "\"cursor\":3,\"count\":3,\"truncated\":false,"
+            "\"next_since\":\"0|inbox.clean.jsonl:297,seq.max:3\",\"skipped\":0,"
+            "\"skipped_spans\":[],\"skipped_spans_truncated\":false,\"resumed_from\":\"since\","
+            "\"sources\":[{\"stream\":\"inbox.clean.jsonl\",\"consumed\":297,\"size\":302,\"complete\":false}]}";
+        struct json_value reference;
+        json_init(&reference);
+        ASSERT(json_read(&reference, base_reply, strlen(base_reply)));
+        ASSERT(fmx_json_equal(&pull.reply.data, &reference));
+        json_free(&reference);
         fmx_end(&pull); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_span_gap(void)
+{
+    int failures = 0;
+    TEST("steer: an unexplained first-row gap cannot advance a span cursor") {
+        struct json_value rows, row, spans, span;
+        json_init(&rows); json_set_array(&rows);
+        json_init(&row); json_set_object(&row);
+        json_init(&spans); json_set_array(&spans);
+        json_init(&span); json_set_object(&span);
+        ASSERT(json_push_kv_str(&row, "stream", "inbox.a.jsonl"));
+        ASSERT(json_push_kv_int(&row, "row_offset", 20));
+        ASSERT(json_push_kv_int(&row, "row_end", 30));
+        ASSERT(json_push_back(&rows, &row));
+        ASSERT(json_push_kv_str(&span, "stream", "inbox.a.jsonl"));
+        ASSERT(json_push_kv_int(&span, "row_offset", 10));
+        ASSERT(json_push_kv_int(&span, "row_end", 15));
+        ASSERT(json_push_back(&spans, &span));
+        char token[256];
+        ASSERT(zcl_devagent_mail_cursor_prefix_spans(
+            "0|inbox.a.jsonl:0", "0|inbox.a.jsonl:30",
+            &rows, &spans, true, token, sizeof(token)));
+        ASSERT_STR_EQ(token, "0|inbox.a.jsonl:0");
+        json_free(&span); json_free(&spans); json_free(&row); json_free(&rows);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int fmx_t_multistream_span_cap(void)
+{
+    int failures = 0;
+    TEST("steer: truncated spans still prove two streams without losing rows") {
+        ASSERT(fmx_forward_setup("multistream_span_cap"));
+        for (unsigned i = 0; i < 300; i++) {
+            const char *peer = i & 1u ? "cap-b" : "cap-a";
+            char ref[32], file[64];
+            (void)snprintf(ref, sizeof(ref), "multi-cap-%03u", i);
+            (void)snprintf(file, sizeof(file), "inbox.%s.jsonl", peer);
+            fmx_state_file("mail", file, "{\"kind\":\"land\"}\n", true);
+            fmx_seed_inbox(peer, "2026-09-20T00:00:00Z", i + 1,
+                           "a", "b", "note", "x", ref);
+        }
+        char token[4096] = "0|seq.max:0";
+        bool seen[300] = {false};
+        for (unsigned page = 0; page < 3; page++) {
+            struct fmx_call call;
+            ASSERT(fmx_compact_limit(&call, token, 100));
+            if (page == 0) {
+                ASSERT(fmx_bool(&call, "skipped_spans_truncated"));
+                const char *a = strstr(fmx_str(&call, "cursor_token"), "inbox.cap-a.jsonl:");
+                const char *b = strstr(fmx_str(&call, "cursor_token"), "inbox.cap-b.jsonl:");
+                long long oa = -1, ob = -1;
+                ASSERT(a && b && sscanf(a, "inbox.cap-a.jsonl:%lld", &oa) == 1 &&
+                       sscanf(b, "inbox.cap-b.jsonl:%lld", &ob) == 1);
+                ASSERT(oa > 0 && ob > 0);
+            }
+            ASSERT_EQ(fmx_changes_n(&call), 100);
+            const struct json_value *rows = fmx_arr(&call, "changes");
+            for (size_t i = 0; i < json_size(rows); i++) {
+                const char *ref = json_get_str(json_get(json_at(rows, i), "ref"));
+                unsigned index = 300;
+                ASSERT(ref && sscanf(ref, "multi-cap-%u", &index) == 1 &&
+                       index < 300 && !seen[index]);
+                seen[index] = true;
+            }
+            (void)snprintf(token, sizeof(token), "%s", fmx_str(&call, "cursor_token"));
+            fmx_end(&call);
+        }
+        for (unsigned i = 0; i < 300; i++) ASSERT(seen[i]);
+        struct fmx_call tail;
+        ASSERT(fmx_compact_limit(&tail, token, 100));
+        ASSERT_EQ(fmx_changes_n(&tail), 0);
+        ASSERT_STR_EQ(fmx_str(&tail, "cursor_token"), token);
+        fmx_end(&tail); fmx_restore(); PASS();
     } _test_next:;
     fmx_restore(); return failures;
 }
@@ -9945,6 +10049,41 @@ static int fmx_t_skipped_partial(void)
         ASSERT_EQ(fmx_changes_n(&tail), 0);
         ASSERT_STR_EQ(fmx_str(&tail, "cursor_token"), token);
         fmx_end(&tail); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_clean_partial(void)
+{
+    int failures = 0;
+    TEST("steer: clean partial tail waits, then its completed row appears once") {
+        ASSERT(fmx_forward_setup("clean_partial"));
+        fmx_seed_inbox("clean-partial", "2026-09-20T00:00:00Z", 1,
+                       "a", "b", "note", "x", "before-partial");
+        fmx_state_file("mail", "inbox.clean-partial.jsonl", "{\"seq\":2", true);
+        char token[4096];
+        struct fmx_call first, empty, next;
+        ASSERT(fmx_compact_limit(&first, "0|seq.max:0", 25));
+        ASSERT_EQ(fmx_changes_n(&first), 1);
+        ASSERT(fmx_brief_has_mail_ref(&first, "before-partial"));
+        (void)snprintf(token, sizeof(token), "%s", fmx_str(&first, "cursor_token"));
+        fmx_end(&first);
+        ASSERT(fmx_compact_limit(&empty, token, 25));
+        ASSERT_EQ(fmx_changes_n(&empty), 0);
+        ASSERT_STR_EQ(fmx_str(&empty, "cursor_token"), token);
+        fmx_end(&empty);
+        fmx_state_file("mail", "inbox.clean-partial.jsonl",
+            ",\"ts\":\"2026-09-20T00:00:01Z\",\"from\":\"a\",\"to\":\"b\","
+            "\"kind\":\"note\",\"body\":\"x\",\"ref\":\"after-partial\"}\n", true);
+        ASSERT(fmx_compact_limit(&next, token, 25));
+        ASSERT_EQ(fmx_changes_n(&next), 1);
+        ASSERT(fmx_brief_has_mail_ref(&next, "after-partial"));
+        (void)snprintf(token, sizeof(token), "%s", fmx_str(&next, "cursor_token"));
+        fmx_end(&next);
+        ASSERT(fmx_compact_limit(&empty, token, 25));
+        ASSERT_EQ(fmx_changes_n(&empty), 0);
+        ASSERT_STR_EQ(fmx_str(&empty, "cursor_token"), token);
+        fmx_end(&empty); fmx_restore(); PASS();
     } _test_next:;
     fmx_restore(); return failures;
 }
@@ -13733,9 +13872,12 @@ int test_fleet_steer(void)
     failures += fmx_t_skipped_pages();
     failures += fmx_t_clean_pages();
     failures += fmx_t_clean_pull();
+    failures += fmx_t_span_gap();
+    failures += fmx_t_multistream_span_cap();
     failures += fmx_t_skipped_binary();
     failures += fmx_t_skipped_cap();
     failures += fmx_t_skipped_partial();
+    failures += fmx_t_clean_partial();
     failures += fmx_compact_authority();
     failures += fmx_t_forward_prefix();
     failures += fmx_t_forward_budget();

@@ -4570,6 +4570,36 @@ static bool fmc_mail_page_input(struct fmc_sub *sub, const char *since,
         (!ref || json_push_kv_str(&sub->input, "ref", ref));
 }
 
+static bool fmc_mail_source_has_tail(const struct json_value *source)
+{
+    const struct json_value *size = json_get(source, "size");
+    const struct json_value *consumed = json_get(source, "consumed");
+    return size && size->type == JSON_INT && consumed && consumed->type == JSON_INT &&
+           json_get_int(consumed) >= 0 && json_get_int(size) > json_get_int(consumed);
+}
+
+static bool fmc_mail_partial_in_list(const struct json_value *data, const char *name)
+{
+    const struct json_value *names = json_get(data, "partial_streams");
+    if (!names || names->type != JSON_ARR) return false;
+    for (size_t i = 0; i < json_size(names); i++) {
+        const struct json_value *entry = json_at(names, i);
+        if (entry && entry->type == JSON_STR &&
+            !strcmp(json_get_str(entry), name)) return true;
+    }
+    return false;
+}
+
+static bool fmc_mail_partial_named(const struct json_value *data,
+                                   const struct json_value *source)
+{
+    const struct json_value *name = json_get(source, "stream");
+    const struct json_value *partial = json_get(source, "partial");
+    if (!name || name->type != JSON_STR || !fmc_mail_source_has_tail(source)) return false;
+    if (partial && partial->type == JSON_BOOL && json_get_bool(partial)) return true;
+    return fmc_mail_partial_in_list(data, json_get_str(name));
+}
+
 static bool fmc_mail_sources_valid(const struct json_value *data, bool more)
 {
     const struct json_value *sources = json_get(data, "sources");
@@ -4577,10 +4607,8 @@ static bool fmc_mail_sources_valid(const struct json_value *data, bool more)
     for (size_t i = 0; i < json_size(sources); i++) {
         const struct json_value *source = json_at(sources, i);
         const struct json_value *complete = json_get(source, "complete");
-        const struct json_value *partial = json_get(source, "partial");
         if (!complete || complete->type != JSON_BOOL ||
-            (!more && !json_get_bool(complete) &&
-             (!partial || partial->type != JSON_BOOL || !json_get_bool(partial)))) return false;
+            (!more && !json_get_bool(complete) && !fmc_mail_partial_named(data, source))) return false;
     }
     return true;
 }
