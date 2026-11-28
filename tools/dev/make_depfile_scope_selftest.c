@@ -119,6 +119,9 @@ static void setup(void)
     for (size_t i = 0; i < 6; ++i) put(text("%s/%s", work, ready[i]), 1640995200, "");
     FILE *file = fopen(text("%s/probe.mk", work), "wb");
     if (!file) fail("cannot create probe Makefile");
+    /* Make 4.4 exports command-line variables to $(shell). Only an explicit
+     * probe-variable expansion should fire these lazy failure sentinels. */
+    fputs("unexport ZCL_SOURCE_IDENTITY_SESSION ZCL_TOR_READY_PROBE\n", file);
     fprintf(file, "include %s/Makefile\n", make_path(root));
     for (size_t i = 0; i < 5; ++i)
         fprintf(file, "%s/%s.o:\n\t@echo ZCL_DEP_REBUILD=%s\n", make_path(work), profiles[i], profiles[i]);
