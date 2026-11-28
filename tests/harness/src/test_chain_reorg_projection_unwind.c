@@ -485,6 +485,7 @@ struct pu_live_walk {
     struct db_service *service;
     struct pu_walk_job job;
     bool lane_ok;
+    _Atomic bool done;
 };
 
 static void *pu_live_walk_thread(void *opaque)
@@ -492,12 +493,13 @@ static void *pu_live_walk_thread(void *opaque)
     struct pu_live_walk *walk = opaque;
     walk->lane_ok = db_service_run_write(walk->service, pu_run_catchup_write,
                                         &walk->job);
+    atomic_store(&walk->done, true);
     return NULL;
 }
 
-static bool pu_wait_live_batch(void)
+static bool pu_wait_live_batch(struct pu_live_walk *walk)
 {
-    for (int i = 0; i < 2000; i++) {
+    while (!atomic_load(&walk->done)) {
         if (node_db_catchup_lock_guard_test_batch_commits() > 0 &&
             node_db_catchup_service_active())
             return true;
@@ -515,7 +517,7 @@ static int pu_live_walk_checks(struct pu_fixture *f, struct db_service *service)
     node_db_catchup_lock_guard_test_set_batch_size(1);
     node_db_catchup_lock_guard_test_hold_walk(true);
     bool started = pthread_create(&thread, NULL, pu_live_walk_thread, &walk) == 0;
-    bool held = started && pu_wait_live_batch();
+    bool held = started && pu_wait_live_batch(&walk);
     bool deferred = held && !utxo_reorg_reconcile_consume(progress_store_db(), false);
     bool pending = false;
     PU_CHECK("in-flight db-service walk defers hook at batch yield",
