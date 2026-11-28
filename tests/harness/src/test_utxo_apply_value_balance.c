@@ -36,6 +36,9 @@
 #include "test/test_core.h"
 
 #include "chain/chain.h"
+#include "chain/chainparams.h"
+#include "core/serialize.h"
+#include "primitives/transaction_v6_decode.h"
 #include "core/uint256.h"
 #include "jobs/stage_helpers.h"
 #include "jobs/utxo_apply_delta.h"
@@ -1108,11 +1111,53 @@ static int uavb_check_subsidy_ceiling(struct uavb_coin coin)
     return failures;
 }
 
+/* Component-level subsidy check on the public-test-key release-2 coinbase.
+ * The delta check does not authenticate the wire or admit a block. */
+static int uavb_release2_coinbase_subsidy(void)
+{
+    int failures = 0;
+    uint8_t wire[6054];
+    FILE *f = fopen("tests/fixtures/ironwood/direct-reward-note.v6", "rb");
+    if (!f) { UAVB_CHECK("release2 reward fixture opens", false); return failures; }
+    bool ok = fread(wire, 1, sizeof wire, f) == sizeof wire &&
+        fgetc(f) == EOF && !ferror(f);
+    if (fclose(f) != 0) ok = false;
+    struct transaction tx;
+    struct byte_stream stream;
+    stream_init_from_data(&stream, wire, sizeof wire);
+    if (!ok || !transaction_v6_decode_prefix(&tx, &stream, sizeof wire) ||
+        stream_remaining(&stream)) {
+        UAVB_CHECK("release2 reward fixture decodes", false);
+        return failures;
+    }
+    ok = transaction_is_coinbase(&tx) && tx.num_vout == 0 &&
+        tx.ironwood_value_balance == -INT64_C(1250000000) &&
+        transaction_get_value_out(&tx) == INT64_C(1250000000) &&
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+    struct block block;
+    block_init(&block);
+    block.vtx = &tx;
+    block.num_vtx = 1;
+    struct delta_summary out;
+    utxo_apply_compute_block_delta(&block, 1, uavb_lookup, NULL, &out);
+    ok = ok && out.ok;
+    free_delta(&out);
+    --tx.ironwood_value_balance; /* Model-only overpay control, not a signed wire. */
+    utxo_apply_compute_block_delta(&block, 1, uavb_lookup, NULL, &out);
+    ok = ok && !out.ok && out.status && strcmp(out.status, "bad_cb_amount") == 0;
+    free_delta(&out);
+    transaction_free(&tx);
+    chain_params_select(CHAIN_MAIN);
+    UAVB_CHECK("release2 shielded reward obeys H1 subsidy ceiling", ok);
+    return failures;
+}
+
 int test_utxo_apply_value_balance(void);
 int test_utxo_apply_value_balance(void)
 {
     printf("\n=== utxo_apply value-balance money-rule test ===\n");
     int failures = 0;
+    failures += uavb_release2_coinbase_subsidy();
 
     /* The input coin every spend consumes: 500,000,000 zat at vout 0. */
     struct uavb_coin coin;
