@@ -50,6 +50,7 @@ const char *board_carriage_reason_name(enum board_carriage_reason r)
         [BOARD_CARRIAGE_STREAM_OPEN_FAILED] = "stream_open_failed",
         [BOARD_CARRIAGE_ANSWER_REFUSED] = "answer_refused",
         [BOARD_CARRIAGE_NOT_DUE_YET] = "not_due_yet",
+        [BOARD_CARRIAGE_DHT_DISABLED] = "dht_disabled",
     };
     return (unsigned)r < BOARD_CARRIAGE_REASONS ? names[r] : "unknown";
 }

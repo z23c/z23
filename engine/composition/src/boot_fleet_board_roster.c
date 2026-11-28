@@ -190,20 +190,22 @@ bool fleet_board_roster_proof_check(enum fleet_board_roster_side side,
 /* ── the two halves' decisions ───────────────────────────────────────── */
 
 /* A pairing row holds its peer on the pairing path, a revoked row included,
- * so a revoked pairing row always wins. One kind of row holds nothing: an active,
- * unexpired row whose peer has no delegation in the DHT routing table (the only
- * view the lane has: a cache of current contacts, not a record of what was ever
- * anchored) cannot carry a
- * pull or an answer right now (the lane skips it as `no_delegation`). It
- * must not also shut the roster path, which has its own sealed authority.
+ * so a revoked pairing row always wins. An active, unexpired status-read row
+ * holds nothing if the local DHT is disabled or its peer is definitively
+ * absent from the routing table (a cache, not a record of what was anchored).
+ * Such a row cannot carry a pull or answer and must not shut the roster path,
+ * which has its own sealed authority.
  * Fail closed: an unreadable list reads as a row, so the roster path stands
  * aside and the peer gets what it gets today. */
 static bool pairing_row_is_inert(const struct db_mesh_pairing *row,
                                  int64_t now)
 {
-    /* Only a row that would otherwise be fully working (not revoked, not
-     * expired, status-read granted) whose peer is DEFINITIVELY without a
-     * delegation. A failed or ambiguous lookup is not absence. */
+    /* If this node's own delegation expired and its authenticated DHT is off:
+     * every active status-read row is inert because pairing cannot resolve
+     * any peer. The roster still checks sealed membership, session proof and
+     * read role independently.
+     * With DHT enabled, only definitive absence is inert; a failed or
+     * ambiguous scan is not absence. Revoked or expired rows always hold. */
     return now > 0 && mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now) &&
            board_peer_delegation_unheld(row);
 }

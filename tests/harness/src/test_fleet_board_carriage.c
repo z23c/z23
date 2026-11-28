@@ -12,8 +12,10 @@
 #include "config/boot_fleet_board.h"
 #include "config/boot_internal.h"
 #include "config/runtime.h"
+#include "config/boot_zcode_dht.h"
 #include "models/mesh_pairing.h"
 #include "services/mesh_pairing_service.h"
+#include "vcs/zcode_dht_identity.h"
 #include "../../../engine/composition/src/boot_fleet_board_carriage_peers_internal.h"
 #include "../../../engine/composition/src/boot_fleet_board_rpc_internal.h"
 
@@ -239,29 +241,55 @@ static bool fbc_pairing(struct node_db *db, uint8_t master, uint8_t noise,
            db_mesh_pairing_insert(db, &row);
 }
 
+static bool fbc_chain_ok(void *ctx, const struct vcs_zcode_dht_delegation *d)
+{
+    (void)ctx;
+    return d != NULL;
+}
+
+static struct vcs_zcode_dht_service *fbc_enabled_service(void)
+{
+    char dir[PATH_MAX], err[160];
+    uint8_t genesis[32], noise[32], seed[32], pub[32], master[32], beacon[32];
+    struct vcs_zcode_dht_delegation d;
+    if (!test_mkdtemp(dir, sizeof dir, "fleet_carriage_dht"))
+        return NULL;
+    memset(genesis, 1, 32); memset(noise, 0x55, 32);
+    memset(master, 0x66, 32); memset(beacon, 0x44, 32);
+    if (!vcs_zcode_dht_online_key_load_or_create(dir, seed, pub, err, sizeof err) ||
+        vcs_zcode_dht_delegation_sign(&d, genesis, pub, noise, 120, beacon,
+                                      1000, 90000, 1, master) != VCS_ZCODE_DHT_DELEGATION_OK ||
+        !vcs_zcode_dht_delegation_save(dir, &d, err, sizeof err))
+        return NULL;
+    struct vcs_zcode_dht_service_params p = {
+        .datadir = dir, .transport_enabled = true,
+        .now = {.wall_unix = 2000, .monotonic_s = 2000},
+        .transport_verify = fbc_chain_ok, .authority_verify = fbc_chain_ok };
+    memcpy(p.network_genesis, genesis, 32);
+    memcpy(p.local_noise_static, noise, 32);
+    return vcs_zcode_dht_service_create(&p);
+}
+
 /* The real board_peer_due over a store of pairing rows. */
 static int fbc_driven_cases(void)
 {
     int failures = 0;
     struct node_db db = {0};
     bool opened = node_db_open(&db, ":memory:");
+    struct vcs_zcode_dht_service *dht = NULL;
     struct db_service service = {.node_db = &db, .started = true};
     struct app_runtime_context runtime = {.db_service = &service};
     TEST("carriage: the pull gate records why it did not pull, per peer") {
         struct board_carriage_peer p;
-        struct vcs_zcode_dht_delegation other;
-        uint8_t genesis[32];
         ASSERT(opened);
+        dht = fbc_enabled_service();
+        ASSERT(dht && vcs_zcode_dht_service_enabled(dht));
+        boot_zcode_dht_test_adopt(dht, NULL);
         ASSERT(fbc_pairing(&db, 0xA1, 0x11, 1500)); /* window closed at 2000 */
         ASSERT(fbc_pairing(&db, 0xA2, 0x12, 9000)); /* open, no delegation */
-        memset(&other, 0, sizeof other);
-        memset(other.noise_static_pubkey, 0xEE, 32);
-        memset(genesis, 0x01, 32);
         board_carriage_test_reset();
         app_runtime_set_current(&runtime);
-        boot_fleet_board_fleet_test_bind_authority(&other, genesis, 2000);
         boot_fleet_board_fleet_test_pull_paired(2000);
-        boot_fleet_board_fleet_test_bind_authority(NULL, NULL, 0);
         app_runtime_set_current(NULL);
         ASSERT(fbc_reason_is(0xA1, "pairing_window_closed"));
         ASSERT(fbc_reason_is(0xA2, "no_delegation"));
@@ -269,6 +297,9 @@ static int fbc_driven_cases(void)
         ASSERT_EQ(p.pulls, (uint64_t)0);
         PASS();
     } _test_next:;
+    boot_zcode_dht_test_adopt(NULL, NULL);
+    app_runtime_set_current(NULL);
+    vcs_zcode_dht_service_free(dht, (struct vcs_zcode_dht_time){0});
     if (db.open)
         node_db_close(&db);
     return failures;
@@ -495,6 +526,133 @@ static bool frc_plant(struct node_db *a, struct node_db *b, const char *name,
            (!b || fbr_store_row(b, 1, line, now, FBC_TTL));
 }
 
+struct fbc_disabled_fixture {
+    struct node_db db;
+    struct db_service db_service;
+    struct app_runtime_context runtime;
+    struct vcs_zcode_dht_service *dht;
+};
+
+static bool fbc_disabled_open(struct fbc_disabled_fixture *f)
+{
+    struct vcs_zcode_dht_service_params params = {
+        .datadir = ":memory:", .transport_enabled = false };
+    memset(f, 0, sizeof *f);
+    if (!node_db_open(&f->db, ":memory:"))
+        return false;
+    f->db_service = (struct db_service){.node_db = &f->db, .started = true};
+    f->runtime = (struct app_runtime_context){.db_service = &f->db_service};
+    f->dht = vcs_zcode_dht_service_create(&params);
+    if (!f->dht)
+        return false;
+    boot_zcode_dht_test_adopt(f->dht, NULL);
+    app_runtime_set_current(&f->runtime);
+    return fbc_pairing(&f->db, 0xA2, 0x12, 9000);
+}
+
+static void fbc_disabled_close(struct fbc_disabled_fixture *f)
+{
+    boot_fleet_board_fleet_test_bind_authority(NULL, NULL, 0);
+    boot_zcode_dht_test_adopt(NULL, NULL);
+    app_runtime_set_current(NULL);
+    vcs_zcode_dht_service_free(f->dht, (struct vcs_zcode_dht_time){0});
+    if (f->db.open)
+        node_db_close(&f->db);
+    fbr_uninstall();
+    zcl_fleet_role_checker_install_permissive_for_testing();
+    boot_fleet_board_fleet_test_roster_identity(1, NULL, NULL);
+}
+
+static int fbc_disabled_pull(void)
+{
+    int failures = 0;
+    struct fbc_disabled_fixture f;
+    TEST("disabled DHT: paired pull names local cause in status") {
+        struct json_value result;
+        ASSERT(fbc_disabled_open(&f));
+        board_carriage_test_reset();
+        boot_fleet_board_fleet_test_pull_paired(2000);
+        ASSERT(fbc_reason_is(0xA2, "dht_disabled:NOISE_TRANSPORT_DISABLED"));
+        json_init(&result);
+        json_set_object(&result);
+        ASSERT(fb_render_carriage(&result));
+        const struct json_value *peers = json_get(json_get(&result, "carriage"), "peers");
+        ASSERT(peers && peers->num_children == 1);
+        ASSERT_STR_EQ(json_get_str(json_get(&peers->children[0], "last_skip_reason")),
+                      "dht_disabled:NOISE_TRANSPORT_DISABLED");
+        json_free(&result);
+        PASS();
+    } _test_next:;
+    fbc_disabled_close(&f);
+    return failures;
+}
+
+/* A stale test delegation makes the explicit disabled-service rule visible:
+ * it must override even a positive lookup result, not infer absence from it. */
+static bool fbc_disabled_roster_setup(struct fbc_disabled_fixture *f,
+                                      struct fleet_board_roster_bind *bind,
+                                      uint8_t noise[32], uint8_t proof[96])
+{
+    struct vcs_zcode_dht_delegation stale = {0};
+    uint8_t genesis[32];
+    if (!fbc_disabled_open(f))
+        return false;
+    memset(noise, 0x12, 32);
+    memcpy(stale.noise_static_pubkey, noise, 32);
+    memset(genesis, 1, 32);
+    boot_fleet_board_fleet_test_bind_authority(&stale, genesis, 2000);
+    fbr_install(FBR_ROOT, false);
+    zcl_fleet_role_checker_install_permissive_for_testing();
+    if (!frc_plant(&f->db, NULL, "member", FBR_MEMBER, 2000))
+        return false;
+    memset(bind, 0, sizeof *bind);
+    memcpy(bind->network_genesis, genesis, 32);
+    memset(bind->transcript_hash, 0x44, 32);
+    bind->connection_generation = 1;
+    frc_sign_as(FLEET_BOARD_ROSTER_SIDE_ASK, FBR_MEMBER);
+    return fleet_board_roster_proof_make(FLEET_BOARD_ROSTER_SIDE_ASK, bind, proof);
+}
+
+static int fbc_disabled_roster_active(void)
+{
+    int failures = 0;
+    struct fbc_disabled_fixture f;
+    struct fleet_board_roster_bind bind;
+    uint8_t noise[32], proof[96];
+    TEST("disabled DHT: active pairing does not block proven roster member") {
+        ASSERT(fbc_disabled_roster_setup(&f, &bind, noise, proof));
+        ASSERT(fleet_board_roster_admit(&f.db, &f.db, &bind, noise, proof, 2000));
+        boot_fleet_board_fleet_test_bind_authority(NULL, NULL, 0);
+        ASSERT(fleet_board_roster_admit(&f.db, &f.db, &bind, noise, proof, 2000));
+        boot_zcode_dht_test_adopt(NULL, NULL);
+        ASSERT(!fleet_board_roster_admit(&f.db, &f.db, &bind, noise, proof, 2000));
+        boot_zcode_dht_test_adopt(f.dht, NULL);
+        ASSERT(fbc_pairing(&f.db, 0xA3, 0x12, 1500));
+        ASSERT(!fleet_board_roster_admit(&f.db, &f.db, &bind, noise, proof, 2000));
+        PASS();
+    } _test_next:;
+    fbc_disabled_close(&f);
+    return failures;
+}
+
+static int fbc_disabled_roster_revoked(void)
+{
+    int failures = 0;
+    struct fbc_disabled_fixture f;
+    struct fleet_board_roster_bind bind;
+    struct db_mesh_pairing row;
+    uint8_t noise[32], proof[96];
+    TEST("disabled DHT: revoked pairing still blocks proven roster member") {
+        ASSERT(fbc_disabled_roster_setup(&f, &bind, noise, proof));
+        ASSERT(db_mesh_pairing_list(&f.db, &row, 1) == 1);
+        ASSERT(db_mesh_pairing_revoke(&f.db, row.pairing_id, 1900));
+        ASSERT(!fleet_board_roster_admit(&f.db, &f.db, &bind, noise, proof, 2000));
+        PASS();
+    } _test_next:;
+    fbc_disabled_close(&f);
+    return failures;
+}
+
 static void frc_revoke(uint8_t id)
 {
     g_fbr.head.state = ZCL_FLEET_HEAD_OK;
@@ -681,6 +839,9 @@ int test_fleet_board_carriage(void)
                   fbc_record_case3() + fbc_record_case4();
     failures += fbc_status_cases();
     failures += fbc_driven_cases();
+    failures += fbc_disabled_pull();
+    failures += fbc_disabled_roster_active();
+    failures += fbc_disabled_roster_revoked();
     failures += frc_addressed_cases();
     board_carriage_test_reset();
     return failures;

@@ -18,6 +18,7 @@
 #include "boot_mesh_status_internal.h"
 #include "config/boot_fleet_roster.h"
 #include "config/boot_zcode_dht.h"
+#include "config/boot_zcode_dht_access.h"
 #include "config/runtime.h"
 
 #include "base/safe_alloc.h"
@@ -36,6 +37,27 @@
 
 static _Atomic uint64_t g_delegation_refused;
 static _Atomic uint64_t g_role_refused;
+
+static void board_dht_status(struct vcs_zcode_dht_service *service, void *ctx)
+{
+    struct vcs_zcode_dht_service_status *status = ctx;
+    if (vcs_zcode_dht_service_enabled(service))
+        status->enabled = true;
+    else
+        vcs_zcode_dht_service_status(service, status);
+}
+
+/* Absence of a service is not proof that a present service is disabled. */
+static bool board_local_dht_disabled(char *detail, size_t cap)
+{
+    struct vcs_zcode_dht_service_status status = {0};
+    if (!boot_zcode_dht_service_apply(board_dht_status, &status) ||
+        status.enabled)
+        return false;
+    if (detail && cap)
+        (void)snprintf(detail, cap, "%s", status.disabled_reason);
+    return true;
+}
 
 #ifdef ZCL_TESTING
 /* See boot_fleet_board_fleet_test_bind_authority / _bind_second_peer /
@@ -92,9 +114,12 @@ bool board_peer_delegation(const struct db_mesh_pairing *row,
     return boot_mesh_peer_delegation(row, out);
 }
 
-/* True only when the lane definitively holds no delegation for the peer. */
+/* A disabled local service makes the row inert independently of the scan.
+ * Otherwise only definitive absence in the held delegations is inert. */
 bool board_peer_delegation_unheld(const struct db_mesh_pairing *row)
 {
+    if (board_local_dht_disabled(NULL, 0))
+        return true;
 #ifdef ZCL_TESTING
     if (g_test_authority) {
         struct vcs_zcode_dht_delegation unused;
@@ -321,6 +346,23 @@ static bool board_roster_check(const uint8_t online_pubkey[32], bool record)
 bool board_roster_admits(const uint8_t online_pubkey[32])
 {
     return board_roster_check(online_pubkey, true);
+}
+
+int board_peer_gate(struct node_db *ndb, const struct db_mesh_pairing *row,
+                    int64_t now, struct vcs_zcode_dht_delegation *peer,
+                    char *detail, size_t detail_cap)
+{
+    if (!mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now))
+        return FLEET_BOARD_GATE_PAIRING;
+    if (board_local_dht_disabled(detail, detail_cap))
+        return BOARD_PEER_GATE_DHT_DISABLED;
+    if (!board_peer_delegation(row, peer))
+        return FLEET_BOARD_GATE_DELEGATION_UNRESOLVED;
+    if (!board_delegation_current(ndb, row, peer, row->peer_noise_pubkey, now))
+        return FLEET_BOARD_GATE_DELEGATION_REFUSED;
+    if (!board_roster_admits(peer->online_pubkey))
+        return FLEET_BOARD_GATE_ROSTER;
+    return BOARD_PEER_GATE_ELIGIBLE;
 }
 
 /* A pull refusal that names no row's check; with `record` it is counted

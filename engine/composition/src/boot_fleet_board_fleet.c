@@ -1107,20 +1107,18 @@ static bool board_peer_due(struct node_db *ndb,
                            const struct db_mesh_pairing *row, int64_t now,
                            struct vcs_zcode_dht_delegation *peer)
 {
-    enum boot_fleet_board_gate_reason reason;
-    if (!mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now))
-        reason = FLEET_BOARD_GATE_PAIRING;
-    else if (!board_peer_delegation(row, peer))
-        reason = FLEET_BOARD_GATE_DELEGATION_UNRESOLVED;
-    else if (!board_delegation_current(ndb, row, peer, row->peer_noise_pubkey, now))
-        reason = FLEET_BOARD_GATE_DELEGATION_REFUSED;
-    else if (!board_roster_admits(peer->online_pubkey))
-        reason = FLEET_BOARD_GATE_ROSTER;
-    else
+    char detail[BOARD_CARRIAGE_DETAIL_MAX] = {0};
+    int reason = board_peer_gate(ndb, row, now, peer, detail, sizeof detail);
+    if (reason == BOARD_PEER_GATE_ELIGIBLE)
         goto eligible;
-    board_observe(row->peer_master_pubkey, NULL, 0, 0, (int)reason,
+    board_observe(row->peer_master_pubkey, NULL, 0, 0, reason ==
+                  BOARD_PEER_GATE_DHT_DISABLED ? FLEET_BOARD_GATE_DELEGATION_UNRESOLVED : reason,
                   FLEET_BOARD_OBS_GATE, false, false, NULL);
-    board_carriage_gate(row->peer_master_pubkey, reason, now);
+    if (reason == BOARD_PEER_GATE_DHT_DISABLED)
+        board_carriage_skip(row->peer_master_pubkey, BOARD_CARRIAGE_DHT_DISABLED,
+                            detail, now);
+    else
+        board_carriage_gate(row->peer_master_pubkey, (enum boot_fleet_board_gate_reason)reason, now);
     return false;
 eligible:
     struct board_live_probe probe;

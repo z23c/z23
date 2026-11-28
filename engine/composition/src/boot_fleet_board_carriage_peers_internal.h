@@ -28,10 +28,11 @@ enum board_carriage_reason {
     BOARD_CARRIAGE_STREAM_OPEN_FAILED,    /* detail: the stream refusal */
     BOARD_CARRIAGE_ANSWER_REFUSED,        /* detail: the refusal or fault */
     BOARD_CARRIAGE_NOT_DUE_YET,           /* between pulls; the normal wait */
+    BOARD_CARRIAGE_DHT_DISABLED,          /* detail: local disabled reason */
     BOARD_CARRIAGE_REASONS
 };
 
-#define BOARD_CARRIAGE_DETAIL_MAX 32u
+#define BOARD_CARRIAGE_DETAIL_MAX 96u
 
 struct board_carriage_peer {
     uint8_t peer[32];             /* the peer's master key, as the lane names it */

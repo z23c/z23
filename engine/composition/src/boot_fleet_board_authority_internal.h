@@ -41,6 +41,12 @@ bool board_network_genesis(uint8_t out[32]);
 bool board_peer_delegation_unheld(const struct db_mesh_pairing *row);
 bool board_peer_delegation(const struct db_mesh_pairing *row,
                            struct vcs_zcode_dht_delegation *out);
+/* Gate verdict, or BOARD_PEER_GATE_*; detail names the local disabled cause. */
+#define BOARD_PEER_GATE_ELIGIBLE (-1)
+#define BOARD_PEER_GATE_DHT_DISABLED (-2)
+int board_peer_gate(struct node_db *ndb, const struct db_mesh_pairing *row,
+                    int64_t now, struct vcs_zcode_dht_delegation *peer,
+                    char *detail, size_t detail_cap);
 /* The disclosure decision judges at most this many pairing rows for one
  * Noise static: the newest that grant the status capability now (the push's
  * receiving half proves at most as many board keys, PUSH_PUSHER_KEYS_MAX). */
