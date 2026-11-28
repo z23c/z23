@@ -622,6 +622,7 @@ struct rcv_beat_stats {
     long long board_deferred; /* carriage or admission waiting on the node */
     long long wakes_by_event;   /* waits the mail watch ended with an event */
     long long wakes_by_timeout; /* waits that ran to the wait_ms ceiling */
+    long long wakes_by_arrival; /* waits ended by board posts */
 };
 
 /* ── board-carried mail (native_devagent_boardmail.c) ─────────────────────
@@ -634,6 +635,13 @@ struct zcl_boardmail_ctx {
     const char *maildir;  /* <state>/mail: outbox in, inbox.<box> out */
     bool dry;
 };
+
+enum zcl_boardmail_wait {
+    ZCL_BOARDMAIL_NO_PEER, ZCL_BOARDMAIL_QUIET,
+    ZCL_BOARDMAIL_ARRIVAL, ZCL_BOARDMAIL_BEAT
+};
+enum zcl_boardmail_wait zcl_devagent_boardmail_wait(
+    const struct zcl_boardmail_ctx *c, unsigned slice_ms);
 
 /* Before intake: page this node's fleet posts and append each carried row
  * addressed here (or answering a row this box sent) to inbox.<box>.jsonl

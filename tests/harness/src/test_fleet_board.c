@@ -3700,6 +3700,105 @@ static bool fb_rpc_fleet_page(struct fb_rpc_fixture *f, int64_t after,
     return ok;
 }
 
+static bool fb_rpc_page_wait(struct fb_rpc_fixture *f, int64_t wait,
+                             const char *waiter, struct json_value *out)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "op", "fleet_page") &&
+              json_push_kv_int(&input, "wait_ms", wait) &&
+              (!waiter || json_push_kv_str(&input, "waiter", waiter)) &&
+              fb_rpc_call(f, &input, out);
+    json_free(&input);
+    return ok;
+}
+
+struct fb_page_wait_test {
+    struct fb_rpc_fixture *f;
+    const char *waiter;
+    int64_t elapsed;
+    struct json_value out;
+    bool ok;
+};
+
+static void *fb_page_wait_test_run(void *opaque)
+{
+    struct fb_page_wait_test *w = opaque;
+    json_init(&w->out);
+    int64_t start = platform_time_monotonic_ms();
+    w->ok = fb_rpc_page_wait(w->f, 5000, w->waiter, &w->out);
+    w->elapsed = platform_time_monotonic_ms() - start;
+    return NULL;
+}
+
+static int test_fleet_board_page_wait(void)
+{
+    int failures = 0;
+    TEST("fleet page: bounded wait, shared slots and arrival") {
+        struct fb_rpc_fixture f;
+        struct json_value a, b, out;
+        ASSERT(fb_rpc_fixture_open(&f, "page-wait"));
+        json_init(&a); json_init(&b);
+        ASSERT(fb_rpc_fleet_page(&f, 0, &a));
+        ASSERT(fb_rpc_page_wait(&f, 0, NULL, &b));
+        char plain[2048], zero[2048];
+        ASSERT(json_write(&a, plain, sizeof(plain)) < sizeof(plain));
+        ASSERT(json_write(&b, zero, sizeof(zero)) < sizeof(zero));
+        ASSERT_STR_EQ(plain, zero);
+        ASSERT(!json_get(&b, "waited_ms"));
+        json_free(&a); json_free(&b);
+        json_init(&out);
+        ASSERT(fb_rpc_page_wait(&f, 500, "quiet", &out));
+        int64_t quiet_ms = json_get_int(json_get(&out, "waited_ms"));
+        printf("    fleet page quiet waited_ms=%lld\n", (long long)quiet_ms);
+        ASSERT(json_get_bool(json_get(&out, "timed_out")));
+        ASSERT(quiet_ms >= 400 && quiet_ms < 2500);
+        json_free(&out);
+        json_init(&out);
+        ASSERT(fb_rpc_page_wait(&f, 5001, "x", &out));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "code")), "BAD_TIMEOUT");
+        json_free(&out); json_init(&out);
+        ASSERT(fb_rpc_page_wait(&f, 100, NULL, &out));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "code")), "BAD_WAITER");
+        json_free(&out);
+
+        struct fb_page_wait_test wa = {.f = &f, .waiter = "page-a"};
+        struct fb_page_wait_test wb = {.f = &f, .waiter = "page-b"};
+        pthread_t ta, tb;
+        ASSERT_EQ(pthread_create(&ta, NULL, fb_page_wait_test_run, &wa), 0);
+        platform_sleep_ms(100);
+        json_init(&a);
+        bool same_ok = fb_rpc_page_wait(&f, 100, "page-a", &a);
+        ASSERT_EQ(pthread_create(&tb, NULL, fb_page_wait_test_run, &wb), 0);
+        platform_sleep_ms(100);
+        json_init(&b);
+        bool busy_ok = fb_rpc_page_wait(&f, 100, "page-c", &b);
+        json_init(&out);
+        int64_t now = (int64_t)platform_time_wall_time_t();
+        bool posted = fb_rpc_post_at(&f, "page arrival", now, 3600, &out);
+        ASSERT_EQ(pthread_join(ta, NULL), 0);
+        ASSERT_EQ(pthread_join(tb, NULL), 0);
+        printf("    fleet page arrival elapsed_ms=%lld\n", (long long)wa.elapsed);
+        ASSERT(same_ok && json_get_bool(json_get(&a, "wait_busy")));
+        ASSERT(busy_ok && json_get_bool(json_get(&b, "wait_busy")));
+        ASSERT_EQ(json_get_int(json_get(&b, "wait_slots")), 2);
+        ASSERT(json_get_int(json_get(&b, "retry_after_ms")) > 0);
+        ASSERT(posted && json_get_bool(json_get(&out, "ok")));
+        ASSERT(wa.ok && wb.ok);
+        ASSERT(wa.elapsed < 1500);
+        ASSERT_EQ(json_get_int(json_get(&wa.out, "returned")), 1);
+        ASSERT(!json_get(&wa.out, "timed_out"));
+        ASSERT_EQ(json_get_int(json_get(&wb.out, "returned")), 1);
+        json_free(&a); json_free(&b); json_free(&out);
+        json_free(&wa.out); json_free(&wb.out);
+        fb_rpc_fixture_close(&f);
+        ASSERT(test_rm_rf_recursive(f.dir) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static bool fb_page_refusal(const struct json_value *result, const char *stage)
 {
     const char *code = json_get_str(json_get(result, "code"));
@@ -18832,6 +18931,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_rpc_list_exact_room();
     failures += test_fleet_board_rpc_created_at();
     failures += test_fleet_board_rpc_fleet_page();
+    failures += test_fleet_board_page_wait();
     failures += test_fleet_board_peer_lacks_ready_op();
     failures += test_fleet_board_native_busy();
     failures += test_fleet_board_native_status_filters();

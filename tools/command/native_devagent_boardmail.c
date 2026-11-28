@@ -1789,6 +1789,57 @@ static struct bm_beat *bm_beat_open(const struct zcl_boardmail_ctx *c, bool *sta
     return b;
 }
 
+/* One bounded read of the import cursor; never changes the cursor or imports. */
+enum zcl_boardmail_wait zcl_devagent_boardmail_wait(
+    const struct zcl_boardmail_ctx *c, unsigned slice_ms)
+{
+    bool state_failed;
+    struct bm_beat *b = bm_beat_open(c, &state_failed);
+    if (!b)
+        return state_failed ? ZCL_BOARDMAIL_BEAT : ZCL_BOARDMAIL_NO_PEER;
+    struct json_value in, out;
+    json_init(&in);
+    json_init(&out);
+    json_set_object(&in);
+    bool built = json_push_kv_str(&in, "op", "fleet_page");
+    built &= json_push_kv_int(&in, "after", b->s.import_after);
+    built &= json_push_kv_int(&in, "limit", BM_PAGE_LIMIT);
+    built &= json_push_kv_int(&in, "wait_ms", slice_ms);
+    built &= json_push_kv_str(&in, "waiter", c->receiver);
+    size_t n = built ? json_write(&in, NULL, 0) : 0;
+    char *params = built ? zcl_malloc(n + 3, "boardmail.wait.params") : NULL;
+    char *raw = NULL;
+    if (params) {
+        params[0] = '[';
+        (void)json_write(&in, params + 1, n + 1);
+        params[n + 1] = ']';
+        params[n + 2] = '\0';
+        zcl_native_bridge_ensure_rpc();
+        raw = node_rpc_call_deadline("fleet_board", params, slice_ms + 100,
+                                     slice_ms + 100);
+    } else {
+        LOG_WARN(BM_LOG, "cannot construct bounded board page wait");
+    }
+    enum zcl_boardmail_wait answer = ZCL_BOARDMAIL_BEAT;
+    if (raw && json_read(&out, raw, strlen(raw)) && out.type == JSON_OBJ &&
+        json_get_bool(json_get(&out, "ok")) &&
+        !json_get_bool(json_get(&out, "wait_busy")) &&
+        !bm_page_problem(&out, &b->s)) {
+        if (strcmp(bm_str(&out, "epoch"), b->s.import_epoch) != 0)
+            answer = ZCL_BOARDMAIL_BEAT;
+        else if (json_size(json_get(&out, "posts")) > 0)
+            answer = ZCL_BOARDMAIL_ARRIVAL;
+        else if (json_get_bool(json_get(&out, "timed_out")))
+            answer = ZCL_BOARDMAIL_QUIET;
+    }
+    free(raw);
+    free(params);
+    json_free(&out);
+    json_free(&in);
+    free(b);
+    return answer;
+}
+
 bool zcl_devagent_boardmail_import(const struct zcl_boardmail_ctx *c,
                                    struct rcv_beat_stats *st)
 {

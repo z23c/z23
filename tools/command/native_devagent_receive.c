@@ -2786,29 +2786,14 @@ static bool rcv_watch_rearm(struct platform_directory_watcher *w,
     return false;
 }
 
-/* The one place this loop blocks. It parks in the directory-watcher wait for
- * at most wait_ms; a delivered inbox file wakes it early, a quiet window
- * times out and beats anyway. There is no fallback that returns without
- * waiting, because that fallback would be a busy poll. */
-static bool rcv_wait(struct platform_directory_watcher *w,
-                     uint32_t wait_ms, bool *watch_lost,
-                     struct rcv_beat_stats *st)
+#define RCV_WAIT_SLICE_MS 250
+
+/* Observe a watch result once, not once per quiet slice. */
+static bool rcv_wait_watch_result(enum platform_directory_watch_result r,
+                                  bool *watch_lost, struct rcv_beat_stats *st)
 {
-    enum platform_directory_watch_result r;
-#ifdef ZCL_TESTING
-    if (g_rcv_test_before_wait)
-        g_rcv_test_before_wait(g_rcv_test_wait_arg);
-    /* Exercise error propagation without changing the platform watcher or
-     * touching a live receiver. This seam is absent from shipped binaries. */
-    if (g_rcv_test_watch_loss)
-        r = PLATFORM_DIRECTORY_WATCH_ERROR;
-    else
-#endif
-    r = platform_directory_watcher_wait(w, wait_ms, rcv_stop, NULL);
     if (r == PLATFORM_DIRECTORY_WATCH_STOPPED)
         return false;
-    /* Why the wait returned, so a caller can tell an event wake from a wait
-     * that ran to its ceiling. Counting only; no behaviour depends on it. */
     if (st && r == PLATFORM_DIRECTORY_WATCH_TIMEOUT)
         st->wakes_by_timeout++;
     else if (st && (r == PLATFORM_DIRECTORY_WATCH_CHANGED ||
@@ -2817,6 +2802,48 @@ static bool rcv_wait(struct platform_directory_watcher *w,
     if (r == PLATFORM_DIRECTORY_WATCH_ERROR)
         *watch_lost = true;
     return !g_rcv_term;
+}
+
+/* Poll local mail before each bounded board wait. Only a complete quiet
+ * window schedules the next idle beat; individual slices never do. */
+static bool rcv_wait(struct platform_directory_watcher *w,
+                     uint32_t wait_ms, bool *watch_lost,
+                     struct rcv_ctx *c)
+{
+    struct rcv_beat_stats *st = c->st;
+#ifdef ZCL_TESTING
+    if (g_rcv_test_before_wait)
+        g_rcv_test_before_wait(g_rcv_test_wait_arg);
+    if (g_rcv_test_watch_loss)
+        return rcv_wait_watch_result(PLATFORM_DIRECTORY_WATCH_ERROR, watch_lost, st);
+#endif
+    int64_t deadline = platform_time_monotonic_ms() + wait_ms;
+    struct zcl_boardmail_ctx board = rcv_board_ctx(c);
+    for (;;) {
+        enum platform_directory_watch_result r =
+            platform_directory_watcher_wait(w, 0, rcv_stop, NULL);
+        if (r != PLATFORM_DIRECTORY_WATCH_TIMEOUT)
+            return rcv_wait_watch_result(r, watch_lost, st);
+        int64_t left = deadline - platform_time_monotonic_ms();
+        if (left <= 0)
+            return rcv_wait_watch_result(PLATFORM_DIRECTORY_WATCH_TIMEOUT, watch_lost, st);
+        uint32_t slice = (uint32_t)(left < RCV_WAIT_SLICE_MS ? left : RCV_WAIT_SLICE_MS);
+        enum zcl_boardmail_wait b = zcl_devagent_boardmail_wait(&board, slice);
+        if (g_rcv_term)
+            return false;
+        if (b == ZCL_BOARDMAIL_NO_PEER) {
+            left = deadline - platform_time_monotonic_ms();
+            r = platform_directory_watcher_wait(w, left > 0 ? (uint32_t)left : 0,
+                                                rcv_stop, NULL);
+            return rcv_wait_watch_result(r, watch_lost, st);
+        }
+        if (b == ZCL_BOARDMAIL_ARRIVAL) {
+            if (st) st->wakes_by_arrival++;
+            return true;
+        }
+        if (b != ZCL_BOARDMAIL_QUIET)
+            return true;
+    }
 }
 
 static bool rcv_resident_record(const struct rcv_paths *p,
@@ -2878,7 +2905,7 @@ static long long rcv_drive_posix(const struct rcv_drive_opts *opts,
     }
     rcv_beat(&c);
     while (rcv_loop_live(opts, st, t0)) {
-        if (!rcv_wait(&watcher, (uint32_t)opts->wait_ms, &watch_lost, st))
+        if (!rcv_wait(&watcher, (uint32_t)opts->wait_ms, &watch_lost, &c))
             break;
         if (watch_lost) {
             /* Losing the watch removes the only bounded wait this loop has,

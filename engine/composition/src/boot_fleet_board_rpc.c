@@ -540,7 +540,7 @@ static void fb_page_failure(struct json_value *result, const char *stage,
     json_push_kv_str(result, "next_action", "keep_cursor_retry_page");
 }
 
-static void fb_op_fleet_page(struct node_db *ndb, const struct json_value *in,
+void fb_read_fleet_page(struct node_db *ndb, const struct json_value *in,
                              struct json_value *result, int64_t now)
 {
     int64_t after = fb_int(in, "after", 0);

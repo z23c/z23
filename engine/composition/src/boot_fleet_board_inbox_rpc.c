@@ -414,7 +414,7 @@ static void fb_wait_lock_init(void)
 }
 
 /* A free slot, or -1 with *same_agent saying which cap refused. */
-static int fb_wait_acquire(const char *agent, bool *same_agent)
+int fb_wait_acquire(const char *agent, bool *same_agent)
 {
     int slot = -1;
     *same_agent = false;
@@ -437,7 +437,7 @@ static int fb_wait_acquire(const char *agent, bool *same_agent)
     return slot;
 }
 
-static void fb_wait_release(int slot)
+void fb_wait_release(int slot)
 {
     zcl_mutex_lock(&g_wait_lock);
     g_wait_slots[slot].used = false;
@@ -470,7 +470,7 @@ static void fb_wait_busy(struct node_db *ndb, const struct fb_inbox_in *in,
 
 /* Sleep until the arrival counter moves past `seen`, the deadline passes or
  * the node is stopping. True when the counter moved. */
-static bool fb_wait_arrival(uint64_t seen, int64_t deadline_ms)
+bool fb_wait_arrival(uint64_t seen, int64_t deadline_ms)
 {
     for (;;) {
         if (db_fleet_board_arrival_generation() != seen)

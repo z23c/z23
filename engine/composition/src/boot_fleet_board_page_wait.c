@@ -1,0 +1,87 @@
+/* purpose: bounded fleet page waits share the inbox wait's two RPC slots. */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#include "boot_fleet_board_rpc_internal.h"
+#include "config/boot_fleet_board.h"
+#include "json/json.h"
+#include "models/fleet_board_inbox.h"
+#include "platform/time_compat.h"
+
+#include <string.h>
+
+static void fb_page_wait_busy(struct json_value *result, bool same)
+{
+    (void)json_push_kv_bool(result, "wait_busy", true);
+    (void)json_push_kv_str(result, "wait_note",
+        same ? "this agent already has a wait open in the node (1 per agent); "
+               "this is the plain fleet page, read at once. Wait again in retry_after_ms"
+             : "the node already holds its 2 open waits; this is the plain "
+               "fleet page, read at once. Wait again in retry_after_ms");
+    (void)json_push_kv_int(result, "retry_after_ms", FLEET_BOARD_WAIT_RETRY_MS);
+    (void)json_push_kv_int(result, "wait_slots", FLEET_BOARD_WAIT_SLOTS);
+}
+
+static bool fb_page_wait_parse(const struct json_value *in,
+                               struct json_value *result, int64_t *wait,
+                               const char **waiter)
+{
+    const struct json_value *v = json_get(in, "wait_ms");
+    *wait = 0;
+    *waiter = NULL;
+    if (v && v->type != JSON_NULL) {
+        if (v->type != JSON_INT || json_get_int(v) < 0 ||
+            json_get_int(v) > FLEET_BOARD_WAIT_SLICE_MS) {
+            fb_error(result, "BAD_TIMEOUT", "one node-side wait is 0..5000 ms; "
+                     "the CLI's fleet board wait chains them up to 60 s");
+            return false;
+        }
+        *wait = json_get_int(v);
+    }
+    if (!*wait)
+        return true;
+    const struct json_value *wv = json_get(in, "waiter");
+    *waiter = wv && wv->type == JSON_STR ? json_get_str(wv) : NULL;
+    if (!*waiter || !(*waiter)[0] || strnlen(*waiter, FLEET_BOARD_AGENT_MAX + 1) >
+                                   FLEET_BOARD_AGENT_MAX) {
+        fb_error(result, "BAD_WAITER", "waiter must be a string of 1..64 bytes");
+        return false;
+    }
+    return true;
+}
+
+void fb_op_fleet_page(struct node_db *ndb, const struct json_value *in,
+                      struct json_value *result, int64_t now)
+{
+    int64_t wait;
+    const char *waiter;
+    if (!fb_page_wait_parse(in, result, &wait, &waiter))
+        return;
+    if (!wait) {
+        fb_read_fleet_page(ndb, in, result, now);
+        return;
+    }
+    int64_t start = platform_time_monotonic_ms();
+    uint64_t seen = db_fleet_board_arrival_generation();
+    fb_read_fleet_page(ndb, in, result, now);
+    if (!json_get_bool(json_get(result, "ok")))
+        return;
+    if (json_get_int(json_get(result, "returned")) > 0) {
+        (void)json_push_kv_int(result, "waited_ms", platform_time_monotonic_ms() - start);
+        return;
+    }
+    bool same = false;
+    int slot = fb_wait_acquire(waiter, &same);
+    if (slot < 0) {
+        fb_page_wait_busy(result, same);
+        return;
+    }
+    bool arrived = fb_wait_arrival(seen, start + wait);
+    fb_wait_release(slot);
+    json_free(result);
+    json_init(result);
+    fb_read_fleet_page(ndb, in, result, (int64_t)platform_time_wall_time_t());
+    if (!json_get_bool(json_get(result, "ok")))
+        return;
+    if (!arrived && json_get_int(json_get(result, "returned")) == 0)
+        (void)json_push_kv_bool(result, "timed_out", true);
+    (void)json_push_kv_int(result, "waited_ms", platform_time_monotonic_ms() - start);
+}

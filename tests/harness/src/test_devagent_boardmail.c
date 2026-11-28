@@ -49,6 +49,9 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/wait.h>
@@ -57,6 +60,7 @@
 
 int test_devagent_boardmail(void);
 void zcl_devagent_boardmail_test_io(int (*hook)(const char *, int));
+void zcl_devagent_receive_test_before_wait(void (*hook)(void *), void *arg);
 
 #if !defined(_WIN32)
 
@@ -412,6 +416,15 @@ static void bmx_bad_page(struct bmx_node *n, struct json_value *out, long long a
     }
 }
 
+static void bmx_wait_page(const struct json_value *in, struct json_value *out)
+{
+    const struct json_value *wait = json_get(in, "wait_ms");
+    if (wait && json_get_int(wait) > 0 && json_size(json_get(out, "posts")) == 0) {
+        platform_sleep_ms((int)json_get_int(wait));
+        (void)json_push_kv_bool(out, "timed_out", true);
+    }
+}
+
 static void bmx_op_page(const struct json_value *in, struct json_value *out,
                         long long now)
 {
@@ -448,6 +461,7 @@ static void bmx_op_page(const struct json_value *in, struct json_value *out,
     json_free(&arr);
     (void)json_push_kv_int(out, "scanned", scanned);
     (void)json_push_kv_str(out, "epoch", n->epoch);
+    bmx_wait_page(in, out);
 }
 
 static void bmx_op_show(const struct json_value *in, struct json_value *out)
@@ -1120,6 +1134,171 @@ static bool bmx_sent(const char *ref)
     if (!bmx_grant("chatgpt", "node-a", NULL, 0))
         return false;
     return bmx_drive(BMX_A, &st) == 1 && st.board_out == expected;
+}
+
+struct bmx_arrival_probe {
+    atomic_bool done;
+    int64_t stored_ms;
+};
+
+static void bmx_arrival_before_wait(void *arg)
+{
+    struct bmx_arrival_probe *p = arg;
+    bmx_carry(BMX_A, BMX_B);
+    p->stored_ms = platform_time_monotonic_ms();
+}
+
+static void *bmx_arrival_watchdog(void *arg)
+{
+    struct bmx_arrival_probe *p = arg;
+    platform_sleep_ms(2200);
+    if (!atomic_load(&p->done))
+        (void)kill(getpid(), SIGTERM);
+    return NULL;
+}
+
+static int bmx_t_receive_board_arrival(void)
+{
+    int failures = 0;
+    struct bmx_arrival_probe probe = {0};
+    struct rcv_drive_opts opts = {0};
+    struct rcv_beat_stats st = {0};
+    pthread_t watchdog;
+    TEST("receiver imports board arrival without a mail event during a 30s wait") {
+        ASSERT(bmx_setup("receive-arrival"));
+        ASSERT(bmx_sent("job-arrival"));
+        ASSERT_EQ(bmx_drive(BMX_B, &st), 1); /* establish presence and cursor */
+        bmx_use(BMX_B);
+        g_bmx_active = BMX_B;
+        (void)snprintf(opts.receiver, sizeof(opts.receiver), "node-b");
+        (void)snprintf(opts.workspace, sizeof(opts.workspace), "%s", g_bmx_ws);
+        opts.deadline_s = 30;
+        opts.wait_ms = 30000;
+        opts.max_beats = 2;
+        memset(&st, 0, sizeof(st));
+        zcl_devagent_receive_test_before_wait(bmx_arrival_before_wait, &probe);
+        ASSERT_EQ(pthread_create(&watchdog, NULL, bmx_arrival_watchdog, &probe), 0);
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        int64_t elapsed = platform_time_monotonic_ms() - probe.stored_ms;
+        atomic_store(&probe.done, true);
+        ASSERT_EQ(pthread_join(watchdog, NULL), 0);
+        zcl_devagent_receive_test_before_wait(NULL, NULL);
+        printf("    receiver board import latency_ms=%lld\n", (long long)elapsed);
+        ASSERT_EQ(bmx_lines(BMX_B, "mail/inbox.node-a.jsonl",
+                            "\"job-arrival\"", "\"board_signer\""), 1);
+        ASSERT(elapsed < 2000);
+        ASSERT_EQ(beats, 2);
+        ASSERT_EQ(st.admitted, 1);
+        ASSERT_EQ(bmx_queued("job-arrival"), 1);
+        PASS();
+    }
+_test_next:;
+    zcl_devagent_receive_test_before_wait(NULL, NULL);
+    bmx_teardown();
+    return failures;
+}
+
+struct bmx_slice_probe {
+    pthread_t thread;
+    bool stop, started, wrote;
+    int64_t sent_ms;
+    char row[512];
+};
+
+static void bmx_ts(long long unix_s, char *out, size_t cap);
+
+static void *bmx_slice_send(void *arg)
+{
+    struct bmx_slice_probe *p = arg;
+    platform_sleep_ms(100);
+    p->sent_ms = platform_time_monotonic_ms();
+    if (p->stop)
+        (void)kill(getpid(), SIGTERM);
+    else
+        p->wrote = bmx_write(BMX_B, "mail/outbox.jsonl", p->row, "ab");
+    return NULL;
+}
+
+static void bmx_slice_before_wait(void *arg)
+{
+    struct bmx_slice_probe *p = arg;
+    p->started = pthread_create(&p->thread, NULL, bmx_slice_send, p) == 0;
+}
+
+static bool bmx_slice_setup(struct rcv_drive_opts *opts,
+                            struct rcv_beat_stats *st, const char *tag)
+{
+    if (!bmx_setup(tag) || bmx_drive(BMX_B, st) != 1)
+        return false;
+    bmx_use(BMX_B);
+    g_bmx_active = BMX_B;
+    memset(opts, 0, sizeof(*opts));
+    memset(st, 0, sizeof(*st));
+    (void)snprintf(opts->receiver, sizeof(opts->receiver), "node-b");
+    (void)snprintf(opts->workspace, sizeof(opts->workspace), "%s", g_bmx_ws);
+    opts->deadline_s = 30;
+    opts->wait_ms = 30000;
+    opts->max_beats = 2;
+    return true;
+}
+
+static int bmx_t_receive_board_slices(void)
+{
+    int failures = 0;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    struct bmx_slice_probe p = {0};
+    TEST("receiver quiet slices preserve the idle beat cadence") {
+        ASSERT(bmx_slice_setup(&opts, &st, "slice-quiet"));
+        opts.wait_ms = 1000;
+        int64_t start = platform_time_monotonic_ms();
+        ASSERT_EQ(zcl_devagent_receive_drive(&opts, &st), 2);
+        int64_t elapsed = platform_time_monotonic_ms() - start;
+        ASSERT(elapsed >= 900 && elapsed < 2500);
+        ASSERT_EQ(st.beats, 2);
+        ASSERT_EQ(st.wakes_by_timeout, 1);
+        bmx_teardown();
+        PASS();
+    }
+    TEST("receiver exports local mail within one board wait slice") {
+        ASSERT(bmx_slice_setup(&opts, &st, "slice-local"));
+        char ts[32];
+        bmx_ts((long long)platform_time_wall_time_t(), ts, sizeof(ts));
+        (void)snprintf(p.row, sizeof(p.row),
+            "{\"seq\":99,\"ts\":\"%s\",\"from\":\"node-b\",\"to\":\"node-a\","
+            "\"kind\":\"note\",\"body\":\"slice\",\"ref\":\"slice-local\"}\n", ts);
+        zcl_devagent_receive_test_before_wait(bmx_slice_before_wait, &p);
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        int64_t finished = platform_time_monotonic_ms();
+        zcl_devagent_receive_test_before_wait(NULL, NULL);
+        ASSERT(p.started);
+        ASSERT_EQ(pthread_join(p.thread, NULL), 0);
+        ASSERT(p.wrote);
+        ASSERT(finished - p.sent_ms < 1500);
+        ASSERT_EQ(beats, 2);
+        ASSERT_EQ(st.board_out, 1);
+        bmx_teardown();
+        PASS();
+    }
+    TEST("receiver stop during a board slice ends the wait promptly") {
+        memset(&p, 0, sizeof(p));
+        p.stop = true;
+        ASSERT(bmx_slice_setup(&opts, &st, "slice-stop"));
+        zcl_devagent_receive_test_before_wait(bmx_slice_before_wait, &p);
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        int64_t finished = platform_time_monotonic_ms();
+        zcl_devagent_receive_test_before_wait(NULL, NULL);
+        ASSERT(p.started);
+        ASSERT_EQ(pthread_join(p.thread, NULL), 0);
+        ASSERT(finished - p.sent_ms < 250);
+        ASSERT_EQ(beats, 1);
+        bmx_teardown();
+        PASS();
+    }
+_test_next:;
+    zcl_devagent_receive_test_before_wait(NULL, NULL);
+    bmx_teardown();
+    return failures;
 }
 
 static bool bmx_sent_unbound(const char *ref)
@@ -3001,6 +3180,8 @@ int test_devagent_boardmail(void)
 {
     int failures = 0;
 #if !defined(_WIN32)
+    failures += bmx_t_receive_board_arrival();
+    failures += bmx_t_receive_board_slices();
     failures += bmx_t_presence();
     failures += bmx_t_round_trip();
     failures += bmx_t_unbound_operator();

@@ -26,6 +26,13 @@ int64_t fb_int(const struct json_value *in, const char *key, int64_t fallback);
 bool fb_bool(const struct json_value *in, const char *key);
 bool fb_render_post_fields(struct json_value *into,
                            const struct db_fleet_board_post *row, bool include_text);
+void fb_read_fleet_page(struct node_db *ndb, const struct json_value *in,
+                        struct json_value *result, int64_t now);
+void fb_op_fleet_page(struct node_db *ndb, const struct json_value *in,
+                      struct json_value *result, int64_t now);
+int fb_wait_acquire(const char *agent, bool *same_agent);
+void fb_wait_release(int slot);
+bool fb_wait_arrival(uint64_t seen, int64_t deadline_ms);
 bool fb_render_list(struct json_value *result,
                     const struct db_fleet_board_post *rows, int n);
 void fb_op_list(struct node_db *ndb, const struct json_value *in,
