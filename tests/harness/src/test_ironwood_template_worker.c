@@ -15,9 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool read_fixture(char *text, size_t cap)
+static bool read_fixture(const char *path, char *text, size_t cap)
 {
-    FILE *f = fopen("tests/fixtures/ironwood/gbt-coinbase-template.json", "rb");
+    FILE *f = fopen(path, "rb");
     if (!f) return false;
     size_t n = fread(text, 1, cap - 1, f);
     bool ok = !ferror(f) && feof(f);
@@ -83,7 +83,10 @@ static bool check_coinbase(const struct block *b, const char *fixture)
     return ok;
 }
 
-static bool check_block_proof(const struct block *b, const struct uint256 *second)
+static const char coinbase_parent[] = "004a13de2db21655e8ae14b60261046de5eef4e5daca9f80c6532f2079df71a5";
+
+static bool check_block_proof(const struct block *b, const struct uint256 *second,
+                              const char *parent_hash)
 {
     struct uint256 root_hash, prev, block_hash;
     if (!transaction_hash_serialized(&b->vtx[0], &root_hash)) return false;
@@ -92,7 +95,7 @@ static bool check_block_proof(const struct block *b, const struct uint256 *secon
         root_hash = compute_merkle_root(leaves, 2);
     }
     bool ok = uint256_eq(&root_hash, &b->header.hashMerkleRoot);
-    uint256_set_hex(&prev, "004a13de2db21655e8ae14b60261046de5eef4e5daca9f80c6532f2079df71a5");
+    uint256_set_hex(&prev, parent_hash);
     if (ok) ok = uint256_eq(&prev, &b->header.hashPrevBlock) &&
         chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
     bool equihash = false;
@@ -115,7 +118,7 @@ static bool check_block(const char *hex, const char *fixture)
     stream_init_from_data(&s, bytes, n / 2);
     struct block b = {0};
     bool ok = block_deserialize(&b, &s) && !s.error && !stream_remaining(&s) && b.num_vtx == 1 &&
-        check_coinbase(&b, fixture) && check_block_proof(&b, NULL);
+        check_coinbase(&b, fixture) && check_block_proof(&b, NULL, coinbase_parent);
     block_free(&b);
     return ok;
 }
@@ -160,7 +163,7 @@ static bool check_funded_block(const char *hex, const uint8_t wire[9313], const 
     bool ok = block_header_deserialize(&b.header, &s) && stream_read_compact_size(&s, &count) &&
         count == 2 && transaction_deserialize(&cb, &s) && transaction_is_coinbase(&cb) &&
         stream_remaining(&s) == 9313 && !memcmp(s.data + s.read_pos, wire, 9313) &&
-        check_block_proof(&b, &second);
+        check_block_proof(&b, &second, coinbase_parent);
     transaction_free(&cb);
     return ok;
 }
@@ -184,10 +187,36 @@ static bool funded_template(const char *fixture, const char *path)
     return reject_mutation(fixture, "\"transactions\":[]", entry, path);
 }
 
+/* An isolated node admitted this signed spend, issued the template and
+ * confirmed the mined block after restart. Check the transaction identities
+ * and proof independently so alternate valid nonce searches remain usable. */
+static bool funded_v4_template(void)
+{
+    static const char path[] = "tests/fixtures/ironwood/gbt-funded-v4-template.json";
+    static const char parent[] = "06fa8b5bb4d58f587fdbbabcc7c794bff6952ad160b1aba00f11df7f9692a416";
+    char fixture[2048], output[2048];
+    uint8_t bytes[497];
+    if (!read_fixture(path, fixture, sizeof fixture) || run_worker(path, output, sizeof output) ||
+        strlen(output) != 2 * sizeof bytes || !zcl_hex_decode(output, bytes, sizeof bytes))
+        return false;
+    struct byte_stream s;
+    stream_init_from_data(&s, bytes, sizeof bytes);
+    struct block block = {0};
+    struct uint256 txid, expected;
+    uint256_set_hex(&expected, "3553b56a668ee2f387cbdb003372c78f38beb9df6ff39accc822fd04b5f1f21f");
+    bool ok = block_deserialize(&block, &s) && !s.error && !stream_remaining(&s) &&
+        block.num_vtx == 2 && check_coinbase(&block, fixture) &&
+        transaction_hash_serialized(&block.vtx[1], &txid) && uint256_eq(&txid, &expected) &&
+        check_block_proof(&block, &txid, parent);
+    block_free(&block);
+    return ok;
+}
+
 int test_ironwood_template_worker(void)
 {
     char fixture[4096], output[8192], dir[512], path[600];
-    bool ok = read_fixture(fixture, sizeof fixture) &&
+    bool ok = funded_v4_template() &&
+        read_fixture("tests/fixtures/ironwood/gbt-coinbase-template.json", fixture, sizeof fixture) &&
         run_worker("tests/fixtures/ironwood/gbt-coinbase-template.json", output, sizeof output) == 0 &&
         check_block(output, fixture) && test_mkdtemp(dir, sizeof dir, "ironwood_gbt");
     if (ok) {
