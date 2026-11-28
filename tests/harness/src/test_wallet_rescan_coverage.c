@@ -3516,6 +3516,22 @@ static bool wrc_v6_legacy_key_checked(struct node_db *ndb, struct wallet_sqlite 
     return ok;
 }
 
+static int wrc_v6_run_scan(struct node_db *ndb, const struct active_chain *chain, const char *dir)
+{
+    struct wallet *scan_wallet = calloc(1, sizeof(*scan_wallet)); /* raw-alloc-ok:test-fixture */
+    if (!scan_wallet) return -1;
+    wallet_init(scan_wallet);
+    scan_wallet->keystore.num_keys = 1;
+    scan_wallet->keystore.keys[0].used = true;
+    scan_wallet->keystore.keys[0].sealed = true;
+    memset(scan_wallet->keystore.keys[0].keyid.id.data, 0x42, 20);
+    struct wallet_scan_coverage coverage = {0};
+    int found = wallet_scan_blocks_checked(ndb, chain, scan_wallet, dir, 0, 0, &coverage);
+    wallet_free(scan_wallet);
+    free(scan_wallet);
+    return found;
+}
+
 static bool wrc_v6_scan_reopen(const char *dir, const struct disk_block_pos *pos,
                                const struct uint256 *hash, const struct uint256 *txid)
 {
@@ -3526,17 +3542,7 @@ static bool wrc_v6_scan_reopen(const char *dir, const struct disk_block_pos *pos
     struct block_index idx, *slot;
     wrc_fill_chain(&idx, &slot, pos, hash, 1);
     struct active_chain chain = {.chain = &slot, .height = 0, .capacity = 1};
-    struct wallet *scan_wallet = calloc(1, sizeof(*scan_wallet)); /* raw-alloc-ok:test-fixture */
-    if (!scan_wallet) { node_db_close(&ndb); return false; }
-    wallet_init(scan_wallet);
-    scan_wallet->keystore.num_keys = 1;
-    scan_wallet->keystore.keys[0].used = true;
-    scan_wallet->keystore.keys[0].sealed = true;
-    memset(scan_wallet->keystore.keys[0].keyid.id.data, 0x42, 20);
-    struct wallet_scan_coverage coverage = {0};
-    int found = wallet_scan_blocks_checked(&ndb, &chain, scan_wallet, dir, 0, 0, &coverage);
-    wallet_free(scan_wallet);
-    free(scan_wallet);
+    int found = wrc_v6_run_scan(&ndb, &chain, dir);
     node_db_close(&ndb);
     if (found != 1 || !node_db_open(&ndb, dbpath)) return false;
     struct wallet_sqlite ws = {0};
