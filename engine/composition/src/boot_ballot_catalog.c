@@ -99,14 +99,9 @@ bool boot_ballot_catalog_consent(const struct app_context *ctx)
     return true;
 }
 
-/* GetArg uses argv-over-config precedence and distinguishes absent from empty. */
-bool boot_ballot_catalog_load(struct app_context *ctx)
+/* Recheck the early consent and the active chain before loading any rules. */
+static bool boot_ballot_profile_check(const struct app_context *ctx)
 {
-    if (!ctx) {
-        fprintf(stderr, "FATAL: cannot configure ballot catalog without boot context\n");
-        return false;
-    }
-    ctx->ballot_catalog_pin_present = false;
     if (ctx->testnet_profile && !boot_ballot_catalog_consent_profile(ctx->testnet_profile))
         return false;
     const struct chain_research_descriptor *active = chain_research_profile_current();
@@ -116,6 +111,18 @@ bool boot_ballot_catalog_load(struct app_context *ctx)
         fprintf(stderr, "FATAL: release-2 descriptor does not match selected profile\n");
         return false;
     }
+    return true;
+}
+
+/* GetArg uses argv-over-config precedence and distinguishes absent from empty. */
+bool boot_ballot_catalog_load(struct app_context *ctx)
+{
+    if (!ctx) {
+        fprintf(stderr, "FATAL: cannot configure ballot catalog without boot context\n");
+        return false;
+    }
+    ctx->ballot_catalog_pin_present = false;
+    if (!boot_ballot_profile_check(ctx)) return false;
     const char *digest = GetArg("-testballotcatalog", NULL);
     bool research = chain_research_profile_current() != NULL;
     if (!digest) {
