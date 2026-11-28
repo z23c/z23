@@ -238,7 +238,7 @@ bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *t
     const char *unavailable = carriage_text(carriage, "unavailable");
     if (!strcmp(state, "no_receiver")) {
         (void)snprintf(cause, sizeof(cause), "no receiver presence on record since it was sent");
-        next = "fleet.steer.close or start a receiver";
+        next = "dev agent mail post a same-ref closure note or start a receiver";
     } else if (!strcmp(state, "carriage_blocked")) {
         const char *fault = zcl_fmc_carriage_fault(carriage);
         const char *reason = carriage_text(json_get(carriage, "dht"), "disabled_reason");

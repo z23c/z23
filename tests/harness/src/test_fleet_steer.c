@@ -8741,7 +8741,7 @@ static int fmx_t_export_stall(void)
         /* The roster row waits behind the cursor. */
         ASSERT(fmx_blocker_line_has(&b, "directive stall-ref to node-b",
                                     "row sits behind this box's board mail "
-                                    "export; next=fleet.steer.close or start a receiver"));
+                                    "export; next=dev agent mail post a same-ref closure note or start a receiver"));
         /* A name no roster box holds is not one the brief explains: the
          * export may still carry that row, by the ref it answers, which
          * the brief does not evaluate. */
@@ -13092,7 +13092,7 @@ static int fmx_t_observed_boundary(void)
         ASSERT_STR_EQ(fmx_wstr(old, "stale_observation"),
                       "directive older to silent-worker: stale_no_return after 259201 s "
                       "(policy 259200 s); remote state UNKNOWN; a late result still counts "
-                      "(next=fleet.steer.close, or reassign only after a confirmed stop)");
+                      "(next=dev agent mail post a same-ref closure note, or reassign only after a confirmed stop)");
         ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 1);
         ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"), "stale_no_return"), 1);
         ASSERT(fmx_blocker_has(&b, "directive older to silent-worker:"));
@@ -13101,6 +13101,49 @@ static int fmx_t_observed_boundary(void)
         PASS();
     }
 _test_next:;
+    fmx_restore();
+    clock_set_default(ck.saved);
+    return failures;
+}
+
+static int fmx_t_observed_nonworker(bool owner)
+{
+    int failures = 0;
+    struct fmx_reply_clock ck = {clock_default(), INT64_C(1893715201000)};
+    clock_iface_t clock = {fmx_reply_mono, fmx_reply_wall, &ck};
+    clock_set_default(&clock);
+    TEST(owner ? "steer: old owner directive has no stale observation" :
+                 "steer: old broadcast directive has no stale observation") {
+        struct fmx_call b;
+        const struct json_value *r, *counts;
+        fmx_isolate(owner ? "observed_owner" : "observed_broadcast");
+        fmx_owner_names("owner-person");
+        fmx_prime_mail();
+        ASSERT(fmx_brief_ok(&b));
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 0);
+        fmx_end(&b);
+        fmx_sent_directive("2030-01-01T00:00:00Z", 7,
+                           owner ? "owner-person" : "*", "nonworker-ref");
+        ASSERT(fmx_brief_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "nonworker-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "class"), owner ? "owner" : "broadcast");
+        ASSERT_STR_EQ(fmx_wstr(r, "state"), "queued");
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "");
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_remote_state"), "UNKNOWN");
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_observation"), "");
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 0);
+        counts = fmx_get(&b, "stale_counts");
+        ASSERT_EQ(fmx_wint(counts, "stale_no_return"), 0);
+        ASSERT_EQ(fmx_wint(counts, "stale_export_blocked"), 0);
+        ASSERT_EQ(fmx_wint(counts, "stale_admitted_no_result_observed"), 0);
+        ASSERT_EQ(fmx_wint(counts, "stale_refused_no_result_observed"), 0);
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_owner_names(NULL);
     fmx_restore();
     clock_set_default(ck.saved);
     return failures;
@@ -13350,9 +13393,9 @@ static bool fmx_compat_digest(const struct json_value *v, char out[65])
     return true;
 }
 
-/* Hashes were captured from the base with the exact fixture below. They bind
- * every old key and its serialized ordering; only the six measured values in
- * the full reply are normalized. The default hash binds every byte. */
+/* Base fixture hashes with the F2 closure wording corrected in blockers and
+ * screen. They bind every old key and its serialized ordering; only the six
+ * measured values in the full reply are normalized. Default binds every byte. */
 static int fmx_t_observed_compat(void)
 {
     int failures = 0;
@@ -13382,7 +13425,7 @@ static int fmx_t_observed_compat(void)
         ASSERT(strstr(text, "\"stale_observed_worker_directives\":") == NULL);
         ASSERT(strstr(text, "\"stale_counts\":") == NULL);
         ASSERT(fmx_compat_digest(&d.reply.data, digest));
-        ASSERT_STR_EQ(digest, "cba41f0abace40745faf071db731c984c53d59cfdb32dd654c3bf024cd2e837f");
+        ASSERT_STR_EQ(digest, "5cb651aa0a8f3ee29fab0fe09ad5221c786cec865422d0e9834ec59d849f15b6");
         fmx_end(&d);
         ASSERT(fmx_brief_ok(&b));
         ASSERT(fmx_blocker_has(&b, "directive older to silent-worker:"));
@@ -13391,7 +13434,7 @@ static int fmx_t_observed_compat(void)
         ASSERT(fmx_compat_copy(&comparable, &b.reply.data, 0));
         ASSERT(fmx_compat_measurements(&comparable));
         ASSERT(fmx_compat_digest(&comparable, digest));
-        ASSERT_STR_EQ(digest, "a23ba1e0348ff8906a62b57ec98139aa3f5b4afb8a24c63b864b99bfad9be711");
+        ASSERT_STR_EQ(digest, "a87bb4d1c318e8dfa11d1ddd5accb8e9d4bf62349dafae883f1a4def7020ce17");
         json_free(&comparable);
         free(text);
         fmx_end(&b);
@@ -13773,6 +13816,7 @@ int test_fleet_steer(void)
     failures += fmx_t_queued_stale();
     failures += fmx_t_stale_no_receiver();
     failures += fmx_t_observed_boundary() + fmx_t_observed_returns() + fmx_t_observed_export();
+    failures += fmx_t_observed_nonworker(false) + fmx_t_observed_nonworker(true);
     failures += fmx_t_observed_cut() + fmx_t_observed_terminal() + fmx_t_observed_compat();
     failures += fmx_t_stale_emitted_presence();
     failures += fmx_t_stale_carriage_fault();

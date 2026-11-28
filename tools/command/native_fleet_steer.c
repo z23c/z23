@@ -4304,7 +4304,8 @@ static enum fmc_observation fmc_observe_stale(const struct fmc_row *v,
     const struct json_value *rows, const struct fmc_dstatus *st, long long now,
     const struct fmc_export *ex)
 {
-    if (strcmp(st->state, "queued") || fmc_age_s(now, v->ts) <= FMC_STALE_AFTER_S)
+    if (strcmp(st->cls, "worker") || strcmp(st->state, "queued") ||
+        fmc_age_s(now, v->ts) <= FMC_STALE_AFTER_S)
         return FMC_OBS_NONE;
     if (fmc_row_behind_export(ex, v))
         return FMC_OBS_EXPORT;
@@ -4319,7 +4320,7 @@ static bool fmc_observation_emit(struct json_value *o, const struct fmc_row *v,
         int n = snprintf(text, sizeof(text),
                          "directive %s to %s: %s after %lld s (policy %lld s); "
                          "remote state UNKNOWN; a late result still counts "
-                         "(next=fleet.steer.close, or reassign only after a confirmed stop)",
+                         "(next=dev agent mail post a same-ref closure note, or reassign only after a confirmed stop)",
                          v->ref, v->to, fmc_observation_names[obs],
                          fmc_age_s(now, v->ts), FMC_STALE_AFTER_S);
         if (n < 0 || (size_t)n >= sizeof(text))
