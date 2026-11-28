@@ -3130,8 +3130,7 @@ static int nt_check_reorg_disconnect(void)
     for (int id = NT_A4; id <= NT_A6 && up; id++)
         NDC_CHECK("chain A witnessed", nt_tip(&r, id) && nt_current(&r, NT_NOTE, id));
     bool keep[2] = { false, false };
-    struct block lost = f.n[NT_A6].blk;
-    struct uint256 lost_hash; block_get_hash(&lost, &lost_hash);
+    struct block lost = f.n[NT_A6].blk; struct uint256 lost_hash; block_get_hash(&lost, &lost_hash);
     NDC_CHECK("transaction payload read denial installed", up &&
         sqlite3_set_authorizer(ndb.db, nt_deny_wallet_tx_payload, NULL) == SQLITE_OK);
     NDC_CHECK("failed transaction read refuses block disconnect", up &&

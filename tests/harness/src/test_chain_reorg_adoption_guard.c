@@ -5,6 +5,11 @@ typedef int cra_guard_separate_translation_unit;
 #endif
 #if defined(CRA_GUARD_INCLUDED) && defined(ZCL_TESTING)
 #include "models/tx_index.h"
+#include "storage/event_log.h"
+#include "storage/wallet_projection.h"
+
+extern void boot_reorg_trace_reset_for_test(void);
+extern void boot_reorg_trace_read_for_test(size_t *, size_t *, size_t *);
 
 static int cra_guard_live_other(void)
 {
@@ -350,6 +355,14 @@ _test_next:
     return failures;
 }
 
+static void *cra_guard_try_progress_lock(void *opaque)
+{
+    bool *unlocked = opaque;
+    *unlocked = progress_store_tx_trylock();
+    if (*unlocked) progress_store_tx_unlock();
+    return NULL;
+}
+
 static int cra_guard_tick_retry(void)
 {
     int failures = 0;
@@ -370,10 +383,17 @@ static int cra_guard_tick_retry(void)
     ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
     ASSERT(script.calls == 1);
     ASSERT(cra_reserve_inputs(&r) == 0 && cra_reserve_notes_reserved(&r) == 1);
-    script.verdict = MEMPOOL_ACCEPT_OK;
-    ASSERT(utxo_reorg_reconcile_consume(progress_store_db(), true));
-    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && !pending);
+    ASSERT(utxo_apply_stage_drain(1) == 0);
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
     ASSERT(script.calls == 2);
+    bool unlocked = false;
+    pthread_t probe;
+    ASSERT(pthread_create(&probe, NULL, cra_guard_try_progress_lock, &unlocked) == 0);
+    ASSERT(pthread_join(probe, NULL) == 0 && unlocked);
+    script.verdict = MEMPOOL_ACCEPT_OK;
+    (void)utxo_apply_stage_drain(1);
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && !pending);
+    ASSERT(script.calls == 3);
     ASSERT(cra_reserve_inputs(&r) == 0 && cra_reserve_notes_reserved(&r) == 1);
 _test_next:
     cra_reserve_close(&r);
@@ -455,9 +475,14 @@ static int cra_guard_invalidate_unverifiable(void)
     boot_restore_admit_set_for_test(cra_admit_verdict, &script);
     ASSERT(!cra_reserve_consume(&r));
     ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    ASSERT(cra_reset_to_x(&r.c));
+    boot_reorg_trace_reset_for_test();
     process_block_set_activation_controller(boot_activation_controller);
     ASSERT(process_block_invalidate(&r.c.e.ms, &r.c.xh, NULL) == INVALIDATE_OK);
     ASSERT(script.calls >= 2);
+    size_t live_calls, release_calls, unguarded_calls;
+    boot_reorg_trace_read_for_test(&live_calls, &release_calls, &unguarded_calls);
+    ASSERT(unguarded_calls == 1);
     struct block_index *lost = block_map_find(&r.c.e.ms.map_block_index, &r.c.xh);
     struct process_block_mempool_restore_result result = {0};
     ASSERT(lost != NULL);
@@ -638,6 +663,122 @@ static void cra_guard_answers_init(struct cra_guard_multi *m, struct cra_guard_a
     a->answers[0] = first; a->answers[1] = second;
 }
 
+static int cra_guard_unreadable_last(void)
+{
+    int failures = 0;
+    printf("\n=== F4-A2: unreadable last body prevents whole-segment effects ===\n");
+    struct cra_guard_multi m = {0};
+    struct cra_guard_answers answers = {0};
+    struct wallet_tx before = {0}, after = {0};
+    bool pending = false;
+    size_t live = 0, release = 0, unguarded = 0;
+    ASSERT(cra_guard_multi_open(&m, false));
+    cra_guard_answers_init(&m, &answers, MEMPOOL_ACCEPT_OK, MEMPOOL_ACCEPT_OK);
+    boot_restore_admit_set_for_test(cra_guard_answer, &answers);
+    struct block_index *last = block_map_find(&m.e.ms.map_block_index, &m.xh[1]);
+    ASSERT(last != NULL);
+    unsigned int saved_pos = last->nDataPos;
+    ASSERT(wallet_get_tx_copy(m.wallet, &m.x[0].vtx[1].hash, &before));
+    ASSERT(cra_guard_snapshot(&m.db));
+    last->nDataPos = UINT32_MAX;
+    boot_reorg_trace_reset_for_test();
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db(), true));
+    boot_reorg_trace_read_for_test(&live, &release, &unguarded);
+    printf("F4-A2 counters live_retract=%zu node_db_release=%zu admission=%d\n",
+           live, release, answers.calls);
+    ASSERT(live == 0 && release == 0 && answers.calls == 0);
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    ASSERT(cra_guard_unchanged(&m.db));
+    ASSERT(wallet_get_tx_copy(m.wallet, &m.x[0].vtx[1].hash, &after));
+    ASSERT(after.confirms == before.confirms && uint256_eq(&after.hash_block, &before.hash_block));
+    last->nDataPos = saved_pos;
+    (void)utxo_apply_stage_drain(1);
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && !pending);
+    ASSERT(cra_guard_multi_pending(&m, 0, 1) && cra_guard_multi_pending(&m, 1, 1));
+_test_next:
+    transaction_free(&before.tx);
+    transaction_free(&after.tx);
+    cra_guard_multi_close(&m);
+    return failures;
+}
+
+struct cra_guard_event_counts { int tx, utxo; };
+static bool cra_guard_multi_ended(struct cra_guard_multi *, int, int);
+static bool cra_guard_count_events(uint64_t offset, enum event_log_type type,
+    const void *payload, size_t len, void *opaque)
+{
+    (void)offset; (void)payload; (void)len;
+    struct cra_guard_event_counts *counts = opaque;
+    if (type == EV_WALLET_TX_SEEN) counts->tx++;
+    if (type == EV_WALLET_UTXO_SEEN) counts->utxo++;
+    return true;
+}
+
+struct cra_guard_event_script {
+    struct cra_guard_multi *m;
+    event_log_t *log;
+    bool injected, ok;
+};
+
+static enum mempool_accept_result cra_guard_event_answer(
+    const struct transaction *tx, void *opaque)
+{
+    struct cra_guard_event_script *s = opaque;
+    if (!s->injected && uint256_eq(&tx->hash, &s->m->x[1].vtx[1].hash)) {
+        char txid[68], sql[512];
+        cra_hex32(txid, tx->hash.data);
+        snprintf(sql, sizeof(sql),
+            "INSERT INTO transactions(txid,block_hash,block_height,tx_index,file_num,file_pos,is_coinbase)"
+            " VALUES(%s,x'01',3,0,0,0,0)", txid);
+        s->ok = db_wallet_tx_delete(&s->m->db, tx->hash.data) &&
+                sqlite3_exec(s->m->db.db, sql, NULL, NULL, NULL) == SQLITE_OK &&
+                cra_guard_snapshot(&s->m->db);
+        wallet_projection_set_event_log(s->log);
+        s->injected = true;
+    }
+    return s->ok || !s->injected ? MEMPOOL_ACCEPT_CONFLICT : MEMPOOL_ACCEPT_INTERNAL_ERROR;
+}
+
+static int cra_guard_release_preflight_events(void)
+{
+    int failures = 0;
+    printf("\n=== F-E1: later unreadable projection emits no earlier seen events ===\n");
+    struct cra_guard_multi m = {0};
+    event_log_t *log = NULL, *previous = wallet_projection_event_log();
+    struct cra_guard_event_counts events = {0};
+    struct cra_guard_event_script script = {.m = &m};
+    bool pending = false;
+    ASSERT(cra_guard_multi_open(&m, false));
+    char txid[68], hash[68], sql[512], path[512];
+    snprintf(path, sizeof(path), "%s/f-e1.events", m.e.dir);
+    log = event_log_open(path);
+    ASSERT(log != NULL);
+    script.log = log;
+    boot_restore_admit_set_for_test(cra_guard_event_answer, &script);
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db(), true));
+    ASSERT(script.injected && script.ok);
+    ASSERT(cra_guard_unchanged(&m.db));
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    ASSERT(event_log_stream(log, 0, cra_guard_count_events, &events) == 0);
+    printf("F-E1 event_log_stream tx_seen=%d utxo_seen=%d\n", events.tx, events.utxo);
+    ASSERT(events.tx == 0 && events.utxo == 0);
+    cra_hex32(txid, m.x[1].vtx[1].hash.data);
+    cra_hex32(hash, m.xh[1].data);
+    snprintf(sql, sizeof(sql), "UPDATE transactions SET block_hash=%s WHERE txid=%s", hash, txid);
+    ASSERT(sqlite3_exec(m.db.db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    ASSERT(utxo_reorg_reconcile_consume(progress_store_db(), true));
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && !pending);
+    ASSERT(cra_guard_multi_ended(&m, 0, 1) && cra_guard_multi_ended(&m, 1, 1));
+    ASSERT(event_log_stream(log, 0, cra_guard_count_events, &events) == 0);
+    printf("F-E1 retry event_log_stream tx_seen=%d utxo_seen=%d\n", events.tx, events.utxo);
+    ASSERT(events.tx == 1 && events.utxo == 2);
+_test_next:
+    wallet_projection_set_event_log(previous);
+    if (log) event_log_close(log);
+    cra_guard_multi_close(&m);
+    return failures;
+}
+
 static int cra_guard_release_atomic(void)
 {
     int failures = 0;
@@ -727,6 +868,8 @@ static int cra_test_guards(void)
     failures += cra_guard_unbound_fold_reason();
     failures += cra_guard_unreadable_body();
     failures += cra_guard_invalidate_unverifiable();
+    failures += cra_guard_unreadable_last();
+    failures += cra_guard_release_preflight_events();
     failures += cra_guard_release_atomic();
     failures += cra_guard_release_mixed();
     failures += cra_guard_release_indeterminate();

@@ -49,6 +49,7 @@ struct cra_reserve {
     struct coins_view_kv backing;
     struct coins_view_cache coins;
     struct key_id owner;
+    struct boot_svc_ctx svc;
 };
 
 /* Wallet-owned transparent input and note, both reserved by the transaction
@@ -160,10 +161,10 @@ static int cra_reserve_rows_named(struct cra_reserve *r)
 
 static int cra_reserve_consume(struct cra_reserve *r)
 {
-    struct boot_svc_ctx svc = {.state = &r->c.e.ms, .node_db = &r->db,
+    r->svc = (struct boot_svc_ctx){.state = &r->c.e.ms, .node_db = &r->db,
         .wallet = r->wallet, .mempool = &r->pool, .coins_tip = &r->coins,
         .params = r->c.e.cp, .datadir = r->c.e.dir};
-    boot_register_process_block_hooks(&svc);
+    boot_register_process_block_hooks(&r->svc);
     return utxo_reorg_reconcile_consume(progress_store_db(), false);
 }
 
