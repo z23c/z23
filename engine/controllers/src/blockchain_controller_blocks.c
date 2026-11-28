@@ -504,8 +504,8 @@ static bool rpc_getblock_height(const char *s, int *height)
 
 static bool rpc_getblock_private_profile(void)
 {
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    return profile && chain_research_profile_current() == profile && chain_params_get() == profile->chain;
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    return profile && chain_params_get() == profile->chain;
 }
 
 static bool rpc_getblock_push_auth_root(const struct block *block,

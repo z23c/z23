@@ -3,6 +3,7 @@
 
 #include "test/test_core.h"
 #include "test/test_block_map.h"
+#include "controllers/ballot_network.h"
 #include "controllers/mining_controller.h"
 #include "controllers/blockchain_controller.h"
 #include "controllers/sovereignty_controller.h"
@@ -38,6 +39,30 @@ void rpc_mining_test_set_hooks(void (*on_template)(void *),
 bool rpc_mining_test_template_data(const struct transaction *, struct json_value *, struct uint256 *);
 bool rpc_mining_test_v6_parent_allowed(const struct block *, const struct chain_params *,
                                        const struct block_index *);
+
+static int mining_ballot_network_selection(void)
+{
+    int failures = 0;
+    chain_params_select(CHAIN_MAIN);
+    const struct chain_params *main_params = chain_params_get();
+    MT_CHECK("mainnet remains ineligible for ballots", !ballot_network_eligible(main_params));
+    chain_params_select(CHAIN_TESTNET);
+    MT_CHECK("ordinary testnet remains eligible for ballots",
+             ballot_network_eligible(chain_params_get()));
+    chain_params_select(CHAIN_REGTEST);
+    MT_CHECK("ordinary regtest remains eligible for ballots",
+             ballot_network_eligible(chain_params_get()));
+    MT_CHECK("research profile selects for ballot routing",
+             chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD));
+    const struct chain_research_descriptor *selected = chain_research_profile_current();
+    MT_CHECK("selected descriptor and exact chain are ballot eligible",
+             selected && chain_params_get() == selected->chain &&
+             ballot_network_eligible(selected->chain));
+    MT_CHECK("selected descriptor does not authorize a foreign chain",
+             !ballot_network_eligible(main_params) && !ballot_network_eligible(NULL));
+    chain_params_select(CHAIN_MAIN);
+    return failures;
+}
 
 static int mining_legacy_version_six_data(void)
 {
@@ -812,6 +837,7 @@ static int mining_h1_wire_cases(void)
 int test_mining(void)
 {
     int failures = 0;
+    failures += mining_ballot_network_selection();
     failures += mining_legacy_version_six_data();
     failures += mining_private_v6_data();
 

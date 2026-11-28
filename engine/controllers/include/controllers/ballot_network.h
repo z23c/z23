@@ -14,8 +14,7 @@ static inline bool ballot_network_eligible(const struct chain_params *cp)
     if (!strcmp(cp->strNetworkID, "test") || !strcmp(cp->strNetworkID, "regtest"))
         return true;
     const struct chain_research_descriptor *selected = chain_research_profile_current();
-    return selected && selected == chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD) &&
-        cp == selected->chain;
+    return selected && cp == selected->chain;
 }
 
 #endif

@@ -377,10 +377,9 @@ static bool rpc_decoderawtransaction(const struct json_value *params, bool help,
                                       struct json_value *result)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
-    bool ironwood = profile &&
-        profile == chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD) &&
+    bool private_research = profile &&
         chain_params_get() == profile->chain;
-    if (help && ironwood) {
+    if (help && private_research) {
         json_set_str(result,
             "decoderawtransaction \"hexstring\"\n"
             "Return a JSON object representing the serialized transaction.\n"
@@ -401,7 +400,7 @@ static bool rpc_decoderawtransaction(const struct json_value *params, bool help,
     rpc_params_expect(&p, 1, 1);
     const char *hex_str = rpc_require_str(&p, 0, "hexstring");
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
-    if (ironwood && strncmp(hex_str, "06000080", 8) == 0) {
+    if (private_research && strncmp(hex_str, "06000080", 8) == 0) {
         enum v6_rpc_status status = transaction_v6_rpc_decode(hex_str, result);
         if (status == V6_RPC_OK) return true;
         json_set_str(result, status == V6_RPC_RESOURCE ?

@@ -186,8 +186,7 @@ static void mining_announce_accepted_block(const struct uint256 *hash)
 {
     struct connman *cm = rpc_net_get_connman();
     const struct chain_research_descriptor *profile = chain_research_profile_current();
-    if (profile && profile->id == CHAIN_RESEARCH_IRONWOOD &&
-        chain_params_get() == profile->chain) {
+    if (profile && chain_params_get() == profile->chain) {
         (void)private_applied_relay_check(boot_activation_controller(), cm);
     } else if (cm) {
         connman_relay_block(cm, hash);
