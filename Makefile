@@ -768,7 +768,7 @@ else ifneq ($(filter lint lint-preflight lint-fast-preflight,$(ZCL_EPOCH_SINGLE_
 # post-link toolchain-integrity check. lint-preflight shares this because
 # check-capability-closure (one of its gates) reads the same dev-obj epoch.
 ZCL_EPOCH_PROFILES := dev
-else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ironwood-replay-runner-locked ff-test-lint proof-compile-changed-locked,$(ZCL_EPOCH_SINGLE_GOAL)),)
+else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ironwood-replay-runner ironwood-replay-runner-locked ff-test-lint proof-compile-changed-locked,$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES := $(strip $(if $(filter test-parallel-fast-active-locked ff-test-lint,$(ZCL_EPOCH_SINGLE_GOAL)),dev) test-fast)
 else ifneq ($(filter t test test_parallel test-parallel test-parallel-active test-parallel-active-locked test-parallel-locked t-locked test-locked secure-release-regressions secure-release-regressions-locked,$(ZCL_EPOCH_SINGLE_GOAL)),)
 ZCL_EPOCH_PROFILES := test-strict
@@ -2189,7 +2189,7 @@ CHECKOUT_LOCK_TOOL = $(Z23_MAKEFILE_DIR)/build/bin/checkout-lock$(ZCL_HOST_EXEEX
 CHECKOUT_LOCK = $(BUILD_DIR)/.checkout.lock
 CHECKOUT_LOCK_MODE = $(if $(filter 1,$(ZCL_DEV_WATCH_LANE)),watcher,foreground)
 test-parallel-active test-parallel-fast-active test-parallel \
-	zcode-package-asan t t-fast t-fast-exact secure-release-regressions \
+	zcode-package-asan t t-fast t-fast-exact ironwood-replay-runner secure-release-regressions \
 	t-asan asan-ci t-tsan tsan-ci ff verify-change \
 	fast-rebuild rebuild-fast dev-rebuild hot-rebuild super-rebuild \
 	fast-ci agent-fast-ci test test-full pre-push-ci: $(CHECKOUT_LOCK_BIN) \
@@ -2603,7 +2603,7 @@ else ifneq ($(filter lint lint-preflight lint-fast-preflight,$(ZCL_DEPFILE_SINGL
 ZCL_DEPFILE_PROFILES := dev
 else ifneq ($(filter dev-proof-bundle ff,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := dev test-fast
-else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ironwood-replay-runner-locked ff-test-lint,$(ZCL_DEPFILE_SINGLE_GOAL)),)
+else ifneq ($(filter t-fast t-fast-exact t-hotswap hotswap-test-so test_parallel_fast android-snapshot-recovery-build test-parallel-fast-active test-parallel-fast-active-locked t-fast-locked t-fast-exact-locked ironwood-replay-runner ironwood-replay-runner-locked ff-test-lint,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := $(strip $(if $(filter test-parallel-fast-active-locked ff-test-lint,$(ZCL_DEPFILE_SINGLE_GOAL)),dev) test-fast)
 else ifneq ($(filter t test test_parallel test-parallel test-parallel-active test-parallel-active-locked test-parallel-locked t-locked test-locked secure-release-regressions secure-release-regressions-locked,$(ZCL_DEPFILE_SINGLE_GOAL)),)
 ZCL_DEPFILE_PROFILES := test-strict
@@ -6094,7 +6094,7 @@ t-fast-exact-locked: $(TEST_PARALLEL_FAST_CANDIDATE) \
 	  $(LINKED_TEST_ENV) $(TEST_PARALLEL_FAST_ACTIVE) --exact=$(EXACT_ONLY_MATCHED) $(T_FAST_EXACT_ARGS)
 
 ifeq ($(ZCL_HOST_OS),Darwin)
-test_parallel test-parallel t-fast t-fast-exact dev-proof-bundle: process-group-exec
+test_parallel test-parallel t-fast t-fast-exact ironwood-replay-runner dev-proof-bundle: process-group-exec
 endif
 
 # Build every mutable prerequisite of the native proof runner without running
@@ -19204,5 +19204,5 @@ ironwood-replay-runner-locked: $(TEST_PARALLEL_FAST_CANDIDATE) \
 	$(BIN_DIR)/z23-git-hook$(ZCL_HOST_EXEEXT) $(BIN_DIR)/z23-lint \
 	$(BIN_DIR)/build-epoch-integrity $(BIN_DIR)/ironwood-readiness
 	+@$(call ZCL_TEST_BUILD_NEEDS,$(TEST_PARALLEL_FAST_ACTIVE),--exact=$(IRONWOOD_REPLAY_GROUPS) --no-cache)
-	@$(ZCL_TEST_STACK_SETUP) && $(LINKED_TEST_ENV) $(BIN_DIR)/ironwood-readiness \
+	@$(ZCL_TEST_STACK_SETUP) && ZCL_TEST_TMPFS="$(ZCL_TEST_TMPFS)" $(LINKED_TEST_ENV) $(BIN_DIR)/ironwood-readiness \
 	  --run "$(IRONWOOD_REPLAY_DIR)" "$(TEST_PARALLEL_FAST_ACTIVE)"
