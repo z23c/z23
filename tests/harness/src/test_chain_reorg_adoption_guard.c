@@ -322,7 +322,11 @@ static int cra_guard_segment(void)
     ASSERT(script.calls == 3);
     for (int i = 0; i < 3; i++)
         ASSERT(cra_guard_segment_pending(&db, &x[i], xh[i].data));
+    (void)tip_finalize_stage_drain(16);
     cra_drain(&e);
+    printf("chain_reorg_adoption: segment finalizer=%llu blocked=%s\n",
+           (unsigned long long)tip_finalize_stage_cursor(),
+           tip_finalize_stage_last_blocked_reason());
     ASSERT(cra_tip_is(&e, &yh[3], 5));
     /* Both cursors represent the next height to admit/apply on the winner. */
     ASSERT(stage_cursor_persisted(progress_store_db(), "header_admit", "header_admit") == 6);
