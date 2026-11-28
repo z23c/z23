@@ -1428,6 +1428,15 @@ static void test_home_synced(void)
     CHECK("[10] Send primary, Receive secondary, 50 high, gap 8, equal widths, 6 below the hero", actions_ok(&s));
     CHECK("[12] Address Balances: Address centred / Amount right, pill + address, mono amount", table_ok(&s));
     CHECK("[11] no fix-it card without public funds", !node_of(&s, "h_fixit"));
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
+    zw_home_publish(&s.m, s.ui, NOW_S);
+    CHECK("Ironwood Home shows the network and the node's reported tip",
+          strstr(gui_ui_get(s.ui, "home.pill"), "Ironwood testnet") &&
+          strstr(gui_ui_get(s.ui, "home.pill"), "node tip 1,234,567"));
+    s.m.chain.headers += 1000;
+    zw_home_publish(&s.m, s.ui, NOW_S);
+    CHECK("Ironwood catch-up shows node tip while headers are ahead",
+          strstr(gui_ui_get(s.ui, "home.banner"), "Node tip 1,234,567"));
     scene_free(&s);
 }
 

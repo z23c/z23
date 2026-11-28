@@ -196,11 +196,12 @@ void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m)
 
 /* ---- bound text ---- */
 
-struct sync_view { enum zw_sync s; int64_t tip_age; char h[32], age[32]; };
+struct sync_view { enum zw_sync s; bool ironwood; int64_t tip_age; char h[32], age[32]; };
 
 static void pill_text(const struct sync_view *v, char *t, size_t cap)
 {
-    if (v->s == ZW_SYNC_LOCAL) snprintf(t, cap, DOT " Local test network " MID " block %s", v->h);
+    if (v->ironwood) snprintf(t, cap, DOT " Ironwood testnet " MID " node tip %s", v->h);
+    else if (v->s == ZW_SYNC_LOCAL) snprintf(t, cap, DOT " Local test network " MID " block %s", v->h);
     else if (v->tip_age >= 0)
         snprintf(t, cap, DOT NBSP NBSP "Synced  " MID "  block %s  " MID "  last block %s ago", v->h, v->age);
     else snprintf(t, cap, DOT NBSP NBSP "Synced  " MID "  block %s", v->h);
@@ -221,7 +222,8 @@ static void banner_text(const struct zw_model *m, const struct sync_view *v, cha
     bool behind = v->tip_age > 3600;
     switch (v->s) {
     case ZW_SYNC_SYNCING:
-        snprintf(t, cap, "Syncing blockchain\nValidated block %s%s%s%s", v->h, behind ? " " MID " " : "",
+        snprintf(t, cap, "Syncing blockchain\n%s %s%s%s%s", v->ironwood ? "Node tip" : "Validated block",
+                 v->h, behind ? " " MID " " : "",
                  behind ? v->age : "", behind ? " behind" : "");
         break;
     case ZW_SYNC_FINDING: snprintf(t, cap, "Syncing blockchain " DASH " finding the latest blocks" ELLIPSIS); break;
@@ -241,7 +243,8 @@ static void banner_text(const struct zw_model *m, const struct sync_view *v, cha
 static void sync_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
     char t[400];
-    struct sync_view v = { .s = zw_sync_classify(m, now_s) };
+    struct sync_view v = { .s = zw_sync_classify(m, now_s),
+                           .ironwood = m->have_chain && !strcmp(m->chain.chain, "ironwood") };
     v.tip_age = m->chain.tiptime > 0 ? now_s - m->chain.tiptime : -1;
     zw_fmt_int(m->chain.blocks, v.h, sizeof(v.h));
     zw_fmt_age(v.tip_age, v.age, sizeof(v.age));
