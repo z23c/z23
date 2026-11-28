@@ -1,7 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: Advanced (beta13's node-stats page, formerly "Node"): the node
  * line naming its kind and port, Connections, Block height, Network
- * solution rate, the P2P line and the diagnostics copy button. */
+ * solution rate, the P2P line and the diagnostics copy button. The data
+ * folder line is selectable so a click can copy it. */
 #include <stdio.h>
 #include <string.h>
 
@@ -36,7 +37,7 @@ void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m)
     label_row(t, "a_solps", "Network solution rate", "adv.solps");
     gui_text_bind(t, "a_p2p", GS_MUTED, "adv.p2p");
     gui_text_bind(t, "a_datadir", GS_MUTED, "adv.datadir");
-    gui_flag(t, GUI_F_ELLIPSIS);
+    gui_flag(t, GUI_F_ELLIPSIS | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_box(t, "a_btns", GUI_ROW, GS_BODY);
     gui_button(t, "a_copy", GS_BUTTON_SECONDARY, "Copy diagnostics", "node.copy");
     gui_end(t);
