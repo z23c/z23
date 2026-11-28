@@ -48,6 +48,7 @@
  * predates this change and is out of its scope. */
 
 #include "services/explorer_unwind_service.h"
+#include "controllers/sync_controller.h" // shape-layer-ok:projection-cursor-read
 #include "models/explorer_index.h"
 #include "models/database.h"
 #include "models/activerecord.h"
@@ -497,13 +498,20 @@ static bool unwind_body(struct node_db *ndb, int fork_height,
                         const struct explorer_unwind_chain *chain,
                         struct explorer_unwind_report *report)
 {
+    int cursor = -1;
+    if (!node_db_sync_get_tip_height_checked(ndb, &cursor))
+        LOG_FAIL("explorer", "unwind: projection cursor unreadable at fork %d",
+                 fork_height);
+    /* Catchup replays above its cursor; overlay application is not idempotent,
+     * so the rebuilt overlay must not already include those heights. */
+    int overlay_height = cursor < fork_height ? cursor : fork_height;
     struct overlay_registry reg;
     if (!unwind_replay_registry(&reg)) {
         LOG_ERROR("explorer", "unwind: overlay registry is incomplete");
         return false;
     }
     bool touched = false;
-    bool ok = unwind_stale_range_touched(ndb, &reg, fork_height, &touched);
+    bool ok = unwind_stale_range_touched(ndb, &reg, overlay_height, &touched);
 
     /* A replay can only rebuild what the projection holds: it needs the
      * outputs and op_returns of every height up to the fork. A datadir
@@ -511,8 +519,8 @@ static bool unwind_body(struct node_db *ndb, int fork_height,
      * clearing the in-place tables there would destroy state that cannot be
      * re-derived. Such a database gets the stamped deletes only. The probe
      * scans view_integrity, so it runs only when a replay is wanted. */
-    bool complete = !touched || fork_height < 0 ||
-                    db_view_integrity_contiguous_height(ndb) >= fork_height;
+    bool complete = !touched || overlay_height < 0 ||
+                    db_view_integrity_contiguous_height(ndb) >= overlay_height;
 
     /* The derived catalogs read the stamped tables, so they settle first. */
     if (ok)
@@ -525,12 +533,12 @@ static bool unwind_body(struct node_db *ndb, int fork_height,
         LOG_WARN("explorer", "unwind: overlay operations above height %d but "
                  "the projection is not contiguous up to it; ZNAM/ZID/ZDIR "
                  "state is left as is (reindex-explorer rebuilds it)",
-                 fork_height);
+                 overlay_height);
     } else if (ok && touched) {
         LOG_WARN("explorer", "unwind: overlay operations above height %d; "
                  "rebuilding ZNAM/ZID/ZDIR state from the chain",
-                 fork_height);
-        ok = unwind_replay(ndb, &reg, fork_height,
+                 overlay_height);
+        ok = unwind_replay(ndb, &reg, overlay_height,
                            chain ? chain->read : NULL,
                            chain ? chain->ctx : NULL);
     }
