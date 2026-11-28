@@ -642,6 +642,57 @@ static int nk_nullifier_reset_mark_empty_below_pins_cursor(sqlite3 *db)
     return failures;
 }
 
+static bool nk_coverage_read(sqlite3 *db, const uint8_t genesis[32],
+    const uint8_t block[32], int height, bool expected)
+{
+    bool matches = false;
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    bool ok = nullifier_kv_ironwood_coverage_matches(db, genesis, height,
+        block, &matches);
+    return sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK &&
+        ok && matches == expected;
+}
+
+/* The arbitrary hashes are isolated storage vectors, not chain authority. */
+static int nk_coverage_cold_reopen(const char *dir)
+{
+    int failures = 0;
+    uint8_t genesis[32] = {0xa1}, wrong_genesis[32] = {0xa2};
+    uint8_t block[32] = {0xb2}, nf[32] = {0xc3};
+    sqlite3 *db = progress_store_db();
+    NK_CHECK("coverage record committed", sqlite3_exec(db, "BEGIN IMMEDIATE",
+        NULL, NULL, NULL) == SQLITE_OK &&
+        nullifier_kv_ironwood_coverage_write_in_tx(db, genesis, 3, block) &&
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK);
+    progress_store_close();
+    NK_CHECK("coverage store reopens", progress_store_open(dir));
+    db = progress_store_db();
+    NK_CHECK("coverage survives cold reopen", nk_coverage_read(db, genesis,
+        block, 3, true));
+    NK_CHECK("coverage rejects wrong height", nk_coverage_read(db, genesis,
+        block, 4, false));
+    NK_CHECK("coverage rejects wrong genesis", nk_coverage_read(db, wrong_genesis,
+        block, 3, false));
+    int old_limit = sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 16);
+    bool refused = !nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, 4);
+    (void)sqlite3_limit(db, SQLITE_LIMIT_LENGTH, old_limit);
+    bool absent = true;
+    NK_CHECK("failed standalone insertion preserves coverage and set", refused &&
+        nk_coverage_read(db, genesis, block, 3, true) &&
+        nullifier_kv_get(db, nf, NULLIFIER_POOL_IRONWOOD, &absent, NULL) && !absent);
+    NK_CHECK("standalone Ironwood insertion commits", nullifier_kv_add(db, nf,
+        NULLIFIER_POOL_IRONWOOD, 4));
+    progress_store_close();
+    NK_CHECK("mutated store reopens", progress_store_open(dir));
+    db = progress_store_db();
+    bool found = false;
+    NK_CHECK("standalone mutation durably invalidates coverage",
+        nk_coverage_read(db, genesis, block, 3, false) &&
+        nullifier_kv_get(db, nf, NULLIFIER_POOL_IRONWOOD, &found, NULL) && found);
+    return failures;
+}
+
 int test_nullifier_kv(void);
 int test_nullifier_kv(void)
 {
@@ -671,6 +722,7 @@ int test_nullifier_kv(void)
     failures += nk_nullifier_reset_mark_empty_below_pins_cursor(db);
 
     failures += nk_replay_status_cases(db);
+    failures += nk_coverage_cold_reopen(dir);
     progress_store_close();
     test_cleanup_tmpdir(dir);
     return failures;

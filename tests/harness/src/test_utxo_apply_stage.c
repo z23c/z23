@@ -2836,6 +2836,37 @@ static bool uv_install_reward(struct synth_chain_uv *sc, sqlite3 *db, int h)
         seed_script_validate_row(db, h, 1, &sc->hashes[h]);
 }
 
+static bool uv_ironwood_coverage(sqlite3 *db, int height,
+    const struct uint256 *hash, bool expected)
+{
+    const struct chain_research_descriptor *profile =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    bool matches = false;
+    if (!profile || !hash || !exec_sql(db, "BEGIN"))
+        return false;
+    bool ok = nullifier_kv_ironwood_coverage_matches(db,
+        profile->chain->consensus.hashGenesisBlock.data, height, hash->data,
+        &matches);
+    return exec_sql(db, "ROLLBACK") && ok && matches == expected;
+}
+
+static bool uv_ironwood_coverage_rollback(sqlite3 *db, int height,
+    const struct uint256 *hash)
+{
+    const struct chain_research_descriptor *profile =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    uint8_t nf[32] = {0x91};
+    bool covered = true;
+    if (!profile || !hash || !exec_sql(db, "BEGIN IMMEDIATE"))
+        return false;
+    bool ok = nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, height) &&
+        nullifier_kv_ironwood_coverage_matches(db,
+            profile->chain->consensus.hashGenesisBlock.data, height, hash->data,
+            &covered) && !covered;
+    return exec_sql(db, "ROLLBACK") && ok &&
+        uv_ironwood_coverage(db, height, hash, true);
+}
+
 static int uv_ironwood_pool_rewind_cases(void)
 {
     int failures = 0;
@@ -2845,18 +2876,35 @@ static int uv_ironwood_pool_rewind_cases(void)
     sqlite3 *db = progress_store_db();
     UV_CHECK("ironwood pool: apply three zero-delta blocks", utxo_apply_stage_drain(100) == 3);
     UV_CHECK("ironwood pool: durable zero totals", uv_pool_total(db,0,0) && uv_pool_total(db,1,0) && uv_pool_total(db,2,0));
+    UV_CHECK("ironwood coverage: exact applied parent", uv_ironwood_coverage(db,2,&sc.hashes[2],true));
+    UV_CHECK("ironwood coverage: wrong same-height parent", uv_ironwood_coverage(db,2,&sc.hashes[1],false));
+    UV_CHECK("ironwood coverage: mutation rollback", uv_ironwood_coverage_rollback(db,2,&sc.hashes[2]));
     utxo_apply_stage_shutdown();
     UV_CHECK("ironwood pool: restart preserves total", utxo_apply_stage_init(&ms) && uv_pool_total(db,2,0));
+    UV_CHECK("ironwood coverage: survives restart", uv_ironwood_coverage(db,2,&sc.hashes[2],true));
     utxo_apply_stage_set_reader(fake_reader, &sc);
     bool rewound = exec_sql(db,"BEGIN IMMEDIATE") && utxo_apply_emit_inverse_delta(db,2) &&
         utxo_apply_emit_inverse_delta(db,1) && utxo_apply_delete_rows_above(db,1,2) &&
         utxo_apply_unwind_write_cursor(db,1) && coins_kv_set_applied_height_in_tx(db,1) && exec_sql(db,"COMMIT");
     UV_CHECK("ironwood pool: rewind commits", rewound);
     UV_CHECK("ironwood pool: abandoned rows removed", uv_pool_absent(db,2) && uv_pool_total(db,0,0));
+    UV_CHECK("ironwood coverage: rewind invalidates", uv_ironwood_coverage(db,0,&sc.hashes[0],false));
     UV_CHECK("ironwood pool: reconnect restores totals", utxo_apply_stage_drain(100) == 2 && uv_pool_total(db,1,0) && uv_pool_total(db,2,0));
+    UV_CHECK("ironwood coverage: reconnect cannot invent coverage", uv_ironwood_coverage(db,2,&sc.hashes[2],false));
     uv_teardown(dir,&ms,&sc);
     chain_params_select(CHAIN_REGTEST);
     return failures;
+}
+
+static bool uv_ironwood_hold_reason(const char *needle)
+{
+    struct blocker_snapshot snaps[16];
+    int n = blocker_snapshot_all(snaps, 16);
+    for (int i = 0; i < n; ++i)
+        if (!strcmp(snaps[i].id, "utxo_apply.ironwood") &&
+            strstr(snaps[i].reason, needle))
+            return true;
+    return false;
 }
 
 static int uv_ironwood_reject_status_cases(void)
@@ -2870,6 +2918,19 @@ static int uv_ironwood_reject_status_cases(void)
     UV_CHECK("ironwood hold: install genuine v6 reward", uv_install_reward(&sc, db, 2));
     UV_CHECK("ironwood hold: real v6 waits for authorization", utxo_apply_stage_drain(10) == 0 && utxo_apply_stage_cursor() == 2 && blocker_exists("utxo_apply.ironwood"));
     UV_CHECK("ironwood hold: no v6 pool row committed", uv_pool_absent(db,2));
+    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    UV_CHECK("ironwood hold: replace with wrong-parent coverage", profile &&
+        exec_sql(db,"BEGIN IMMEDIATE") && nullifier_kv_ironwood_coverage_write_in_tx(db,
+            profile->chain->consensus.hashGenesisBlock.data,1,sc.hashes[0].data) && exec_sql(db,"COMMIT"));
+    blocker_clear("utxo_apply.ironwood");
+    UV_CHECK("ironwood hold: wrong-parent coverage remains idle",
+        utxo_apply_stage_drain(10) == 0 && utxo_apply_stage_cursor() == 2 &&
+        uv_ironwood_hold_reason("authenticated nullifier pre-state"));
+    UV_CHECK("ironwood hold: remove coverage", exec_sql(db,"BEGIN IMMEDIATE") &&
+        nullifier_kv_ironwood_coverage_invalidate_in_tx(db) && exec_sql(db,"COMMIT"));
+    blocker_clear("utxo_apply.ironwood");
+    UV_CHECK("ironwood hold: missing coverage remains idle", utxo_apply_stage_drain(10) == 0 &&
+        utxo_apply_stage_cursor() == 2 && uv_ironwood_hold_reason("authenticated nullifier pre-state"));
     uv_teardown(dir,&ms,&sc);
     chain_params_select(CHAIN_REGTEST);
     return failures;
@@ -3195,6 +3256,14 @@ static int uv_nf_activation_gap_cases(void)
                  utxo_apply_stage_cursor() == 2);
     UV_CHECK("nf gap: transparent h=1 coins were committed",
              uv_coin_rows_at(db, 1) > 0);
+    const uint8_t iw_tag[1] = { 0x79 };
+    UV_CHECK("nf gap: Ironwood fixture attaches",
+             uv_append_bare_tx(&sc.bodies[1], 1) &&
+             uv_add_ironwood_actions(&sc.bodies[1].vtx[2], iw_tag, 1, 0x86));
+    struct delta_summary iw_gap = { .ok = true };
+    UV_CHECK("nf gap: Ironwood action holds on incomplete history",
+             utxo_apply_shielded_history_gate(db, &sc.bodies[1], 1, &iw_gap) ==
+                 UTXO_SHIELDED_GATE_HOLD && !iw_gap.ok);
     UV_CHECK("nf gap: absent marker simulated",
              progress_meta_delete(db,
                                   "nullifier_kv.activation_cursor"));
@@ -3203,6 +3272,10 @@ static int uv_nf_activation_gap_cases(void)
              utxo_apply_nullifier_gap_snapshot(&nf_cursor, &nf_gap) &&
                  nf_cursor == -1 && nf_gap &&
                  blocker_exists(UTXO_APPLY_NF_GAP_BLOCKER_ID));
+    struct delta_summary iw_absent = { .ok = true };
+    UV_CHECK("nf gap: Ironwood action holds on missing marker",
+             utxo_apply_shielded_history_gate(db, &sc.bodies[1], 1, &iw_absent) ==
+                 UTXO_SHIELDED_GATE_HOLD && !iw_absent.ok);
     UV_CHECK("nf gap: marker reset",
              progress_meta_set(db, "nullifier_kv.activation_cursor",
                                "0", 1));

@@ -188,12 +188,10 @@ bool nullifier_kv_table_exists(struct sqlite3 *db);
  * nullifier_kv_table_exists: a failed probe is not an empty set. */
 int nullifier_kv_table_presence(struct sqlite3 *db);
 
-/* Durable row count of revealed nullifiers in `pool` (0=Sprout, 1=Sapling).
- * Diagnostic-only: an operator/dumper's observable proof of HOW MANY
- * historical nullifiers a completed import
- * (shielded_history_import_service.c) or a from-genesis fold has actually
- * written, independent of and cross-checkable against the activation
- * cursor. Returns false on store error and leaves *count_out at 0. */
+/* Count revealed nullifiers in one pool in the caller-owned database view.
+ * A count alone never proves historical completeness. Authority-bearing callers
+ * must serialize the connection and hold the transaction covering the use.
+ * Returns false on store error and leaves *count_out at 0. */
 bool nullifier_kv_row_count(struct sqlite3 *db, int pool, int64_t *count_out);
 
 /* Point-read one nullifier in one pool. Returns false only on a store error;
@@ -209,5 +207,13 @@ bool nullifier_kv_add(struct sqlite3 *db, const uint8_t nf[32], int pool,
  * the rewind primitive (see the rewind invariant above). */
 bool nullifier_kv_delete_range(struct sqlite3 *db, int64_t first_h,
                                int64_t last_h);
+
+/* Reducer coverage only; caller owns the open transaction and authenticates genesis. */
+bool nullifier_kv_ironwood_coverage_matches(struct sqlite3 *db,
+    const uint8_t genesis[32], int height, const uint8_t block[32], bool *matches);
+bool nullifier_kv_ironwood_coverage_write_in_tx(struct sqlite3 *db,
+    const uint8_t genesis[32], int height, const uint8_t block[32]);
+bool nullifier_kv_ironwood_coverage_invalidate_in_tx(struct sqlite3 *db);
+bool nullifier_kv_ironwood_coverage_invalidate(struct sqlite3 *db);
 
 #endif /* STORAGE_NULLIFIER_KV_H */

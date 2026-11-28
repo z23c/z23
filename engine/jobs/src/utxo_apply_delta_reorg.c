@@ -309,6 +309,8 @@ static bool unwind_pool_totals(sqlite3 *db, int fork_plus1, int last_h)
  * replay (stage_repair_reducer_frontier_coin.c). */
 bool utxo_apply_delete_rows_above(sqlite3 *db, int fork_plus1, int last_h)
 {
+    if (!nullifier_kv_ironwood_coverage_invalidate(db))
+        return false;
     /* Idempotent, transactional DDL: repair paths can reach this primitive
      * on a datadir that predates the nullifiers table (stage init not yet
      * run), where the bare DELETE would fail "no such table". */

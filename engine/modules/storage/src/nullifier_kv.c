@@ -11,6 +11,8 @@
 
 #include "storage/anchor_kv.h"
 #include "storage/progress_store.h"
+#include "base/serialize_le.h"
+#include <string.h>
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
 
@@ -18,6 +20,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <limits.h>
+
+#define IRONWOOD_NF_COVERAGE_KEY "nullifier_kv.ironwood_coverage"
+#define IRONWOOD_NF_COVERAGE_SIZE 69u
+
+static bool ironwood_coverage_delete(sqlite3 *db);
 
 #define NF_ACTIVATION_KEY "nullifier_kv.activation_cursor"
 static bool marker_set_i64_in_tx(sqlite3 *db, const char *key, int64_t value)
@@ -301,6 +308,8 @@ static bool nullifier_kv_reset_impl_in_tx(sqlite3 *db, int64_t activation_cursor
     }
     if (err) sqlite3_free(err);
 
+    if (!nullifier_kv_ironwood_coverage_invalidate_in_tx(db))
+        return false;
     if (!nf_activation_set_in_tx(db, activation_cursor)) {
         LOG_WARN("nullifier_kv",
                  "[nullifier_kv] reset marker write failed cursor=%lld",
@@ -768,7 +777,7 @@ bool nullifier_kv_get(sqlite3 *db, const uint8_t nf[32], int pool,
     return ok;
 }
 
-bool nullifier_kv_add(sqlite3 *db, const uint8_t nf[32], int pool,
+static bool nullifier_kv_add_row(sqlite3 *db, const uint8_t nf[32], int pool,
                       int64_t height)
 {
     if (!db || !nf) {
@@ -801,7 +810,47 @@ bool nullifier_kv_add(sqlite3 *db, const uint8_t nf[32], int pool,
     return true;
 }
 
-bool nullifier_kv_delete_range(sqlite3 *db, int64_t first_h, int64_t last_h)
+/* Preserve standalone callers while keeping the coverage invalidation and
+ * mutation inseparable. The recursive store lock also serializes a caller
+ * already inside the reducer transaction. */
+static bool ironwood_mutation_begin(sqlite3 *db, bool *own)
+{
+    progress_store_tx_lock();
+    *own = sqlite3_get_autocommit(db) != 0;
+    if (*own && sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        progress_store_tx_unlock();
+        return false;
+    }
+    return true;
+}
+
+static bool ironwood_mutation_finish(sqlite3 *db, bool own, bool ok)
+{
+    if (own) {
+        if (!ok || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+            (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            ok = false;
+        }
+    }
+    progress_store_tx_unlock();
+    return ok;
+}
+
+bool nullifier_kv_add(sqlite3 *db, const uint8_t nf[32], int pool, int64_t height)
+{
+    if (!db || !nf)
+        return false;
+    if (pool != NULLIFIER_POOL_IRONWOOD)
+        return nullifier_kv_add_row(db, nf, pool, height);
+    bool own = false;
+    if (!ironwood_mutation_begin(db, &own))
+        return false;
+    bool ok = ironwood_coverage_delete(db) &&
+        nullifier_kv_add_row(db, nf, pool, height);
+    return ironwood_mutation_finish(db, own, ok);
+}
+
+static bool nullifier_kv_delete_range_rows(sqlite3 *db, int64_t first_h, int64_t last_h)
 {
     if (!db) {
         LOG_WARN("nullifier_kv", "[nullifier_kv] delete_range: NULL db");
@@ -830,4 +879,77 @@ bool nullifier_kv_delete_range(sqlite3 *db, int64_t first_h, int64_t last_h)
         return false;
     }
     return true;
+}
+/* Coverage is valid only for the selected genesis and exact applied block.
+ * A version byte allows incompatible future validation changes to hold. */
+
+bool nullifier_kv_ironwood_coverage_matches(sqlite3 *db,
+    const uint8_t genesis[32], int height, const uint8_t block[32], bool *matches)
+{
+    if (!db || !genesis || height < 0 || !block || !matches ||
+        sqlite3_get_autocommit(db) != 0)
+        return false;
+    uint8_t record[IRONWOOD_NF_COVERAGE_SIZE];
+    size_t size = 0;
+    bool found = false;
+    if (!progress_meta_get_blob_exact(db, IRONWOOD_NF_COVERAGE_KEY,
+            record, sizeof record, &size, &found))
+        return false;
+    *matches = found && size == sizeof record && record[0] == 1 &&
+        zcl_read_u32_le(record + 1) == (uint32_t)height &&
+        memcmp(record + 5, genesis, 32) == 0 &&
+        memcmp(record + 37, block, 32) == 0;
+    return true;
+}
+
+bool nullifier_kv_ironwood_coverage_write_in_tx(sqlite3 *db,
+    const uint8_t genesis[32], int height, const uint8_t block[32])
+{
+    if (!db || !genesis || height < 0 || !block ||
+        sqlite3_get_autocommit(db) != 0)
+        return false;
+    uint8_t record[IRONWOOD_NF_COVERAGE_SIZE] = {1};
+    zcl_write_u32_le(record + 1, (uint32_t)height);
+    memcpy(record + 5, genesis, 32);
+    memcpy(record + 37, block, 32);
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db,
+        "INSERT OR REPLACE INTO progress_meta(key,value) VALUES("
+        "'nullifier_kv.ironwood_coverage',?)", -1, &s, NULL) != SQLITE_OK)
+        return false;
+    bool ok = sqlite3_bind_blob(s, 1, record, sizeof record, SQLITE_TRANSIENT)
+        == SQLITE_OK && sqlite3_step(s) == SQLITE_DONE; // raw-sql-ok:progress-kv-kernel-store
+    sqlite3_finalize(s);
+    return ok;
+}
+
+static bool ironwood_coverage_delete(sqlite3 *db)
+{
+    if (!db || !progress_meta_table_ensure(db))
+        return false;
+    return sqlite3_exec(db,
+        "DELETE FROM progress_meta WHERE key='nullifier_kv.ironwood_coverage'",
+        NULL, NULL, NULL) == SQLITE_OK;
+}
+
+bool nullifier_kv_ironwood_coverage_invalidate_in_tx(sqlite3 *db)
+{
+    if (!db || sqlite3_get_autocommit(db) != 0)
+        return false;
+    return ironwood_coverage_delete(db);
+}
+
+bool nullifier_kv_ironwood_coverage_invalidate(sqlite3 *db)
+{
+    return ironwood_coverage_delete(db);
+}
+
+bool nullifier_kv_delete_range(sqlite3 *db, int64_t first_h, int64_t last_h)
+{
+    if (!db) return false;
+    bool own = false;
+    if (!ironwood_mutation_begin(db, &own)) return false;
+    bool ok = ironwood_coverage_delete(db) &&
+        nullifier_kv_delete_range_rows(db, first_h, last_h);
+    return ironwood_mutation_finish(db, own, ok);
 }

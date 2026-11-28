@@ -124,11 +124,16 @@ struct shielded_preflight_scan {
     bool needs_sapling;
 };
 
-static void shielded_preflight_scan_transactions(
+static bool nf_v6_view(const struct transaction *tx, struct v6_wire_view *view);
+
+static bool shielded_preflight_scan_transactions(
     const struct block *blk, struct shielded_preflight_scan *scan)
 {
     for (size_t i = 0; i < blk->num_vtx; i++) {
         const struct transaction *tx = &blk->vtx[i];
+        struct v6_wire_view v6;
+        if (!nf_v6_view(tx, &v6))
+            return false;
         bool sprout = tx->num_joinsplit > 0;
         bool sapling = tx->num_shielded_spend > 0;
         scan->needs_sprout = scan->needs_sprout || sprout;
@@ -137,9 +142,10 @@ static void shielded_preflight_scan_transactions(
             scan->first_sprout = tx;
         if (!scan->first_sapling && sapling)
             scan->first_sapling = tx;
-        if (!scan->first_spend && (sprout || sapling))
+        if (!scan->first_spend && (sprout || sapling || v6.ironwood.count))
             scan->first_spend = tx;
     }
+    return true;
 }
 
 /* Outcome of the anchor-pool completeness probe below. */
@@ -197,7 +203,8 @@ static bool shielded_history_preflight(sqlite3 *db, const struct block *blk,
     }
 
     struct shielded_preflight_scan scan = {0};
-    shielded_preflight_scan_transactions(blk, &scan);
+    if (!shielded_preflight_scan_transactions(blk, &scan))
+        return false;
     if (!scan.first_spend)
         return true;
 
