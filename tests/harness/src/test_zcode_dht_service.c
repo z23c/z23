@@ -6602,6 +6602,53 @@ static bool stop_order_verify(
   return false;
 }
 
+struct stop_visibility_observation {
+  bool enabled_and_stopping, predicate_disabled, empty_queue, outbound_refused;
+};
+
+static struct stop_visibility_observation stop_visibility;
+
+static void stop_visibility_queries(struct vcs_zcode_dht_service *s,
+                                    struct vcs_zcode_dht_time now) {
+  (void)now;
+  uint8_t wire[VCS_ZCODE_DHT_MAX_FRAME_BYTES];
+  uint64_t peer = 0;
+  size_t len = 0;
+  stop_visibility.enabled_and_stopping = s->enabled && s->delegation_stopping;
+  stop_visibility.predicate_disabled = !vcs_zcode_dht_service_enabled(s);
+  stop_visibility.empty_queue = s->outbound_count == 0;
+  stop_visibility.outbound_refused = !vcs_zcode_dht_service_next_outbound(
+      s, 0, &peer, wire, sizeof(wire), &len);
+}
+
+static int test_stopping_service_visibility(void) {
+  int failures = 0;
+  TEST("zcode dht service: stopping is not enabled before disable") {
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "stop_visibility");
+    uint8_t genesis[32], noise[32];
+    memset(genesis, 0x11, sizeof(genesis));
+    memset(noise, 0x22, sizeof(noise));
+    ASSERT(fixture_identity(dir, 0x61, genesis, noise));
+    struct vcs_zcode_dht_service *s = fixture_service(dir, genesis, noise);
+    ASSERT(s != NULL);
+    memset(&stop_visibility, 0, sizeof(stop_visibility));
+    vcs_zcode_dht_service_lifecycle_tick(
+        s, test_time(90000), stop_visibility_queries, stop_order_pending,
+        stop_order_verify);
+    struct stop_visibility_observation seen = stop_visibility;
+    vcs_zcode_dht_service_free(s, test_time(90000));
+    cleanup_fixture(dir);
+    ASSERT(seen.enabled_and_stopping);
+    ASSERT(seen.predicate_disabled);
+    ASSERT(seen.empty_queue);
+    ASSERT(seen.outbound_refused);
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
 static int test_expiry_order_and_assessment_guard(void) {
   int failures = 0;
   TEST("zcode dht service: stop terminates lookup before expiring queries") {
@@ -6846,6 +6893,7 @@ int test_zcode_dht_service(void) {
   failures += test_expiry_prior_response();
   failures += test_expiry_dequeued_frame();
   failures += test_expiry_order_and_assessment_guard();
+  failures += test_stopping_service_visibility();
   failures += test_retry_after_own_expiry();
   failures += test_own_delegation_warnings();
   failures += test_expiry_views_and_identity();

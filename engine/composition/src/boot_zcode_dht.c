@@ -356,9 +356,13 @@ static size_t dht_flush_node(struct msg_processor *mp, struct p2p_node *node) {
       g_test_flush_send(g_test_flush_context);
     else
 #endif
-    /* Socket/message-builder locks stay outside g_dht_lock. A send which
-     * passed the final check before disable can still leave after disable;
-     * peers reject it once the signed delegation has expired. */
+    /* Once stop, replacement or disable is observable under g_dht_lock, no
+     * further frame is dequeued for sending from that service, and every
+     * frame dequeued before that moment is re-checked under the lock
+     * immediately before its send. Socket locks remain outside g_dht_lock.
+     * At most ONE frame per send loop, already past that final check, can
+     * complete its send after the stop begins; peers reject an expired
+     * delegation. The next iteration dequeues and re-checks under the lock. */
     dht_send(mp, node, wire, wire_len);
     sent++;
   }
