@@ -57,7 +57,7 @@ void dlsc_hit_outcome(struct dlsc_hit *hit, const struct dl_row *r);
 enum dlsc_where dlsc_hit_where(const struct dlsc_hit *hit);
 /* True when outcome row `r` is the hit row that the reply lists first. */
 bool dlsc_hit_is_listed(const struct dlsc_hit *hit, const struct dl_row *r);
-/* Append the `mine` object {seq, where, state, hint}; no-op when inactive. */
+/* Append `mine`, including next_action and available in-flight or outcome evidence. */
 bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit);
 /* The brief reply for a poller that only wants the answer: replaces `data`
  * with {leaf, queued_count, in_flight {seq, phase, elapsed_s}, mine}. The

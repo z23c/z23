@@ -9,6 +9,7 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_land_status_compact.h"
 
 #include <dirent.h>
 
@@ -1242,13 +1243,78 @@ _test_next:;
     return failures;
 }
 
-/* (a) true conflict, (b) clean then lands, (c) regenerated artifacts only,
- * (d) tool failure, (e) main moving twice; then main's merge attributes,
- * the uncertain backoff, priority order, the beat deadline, multi-commit
- * chains and merge-bearing tips. */
+static int dlx_mine_poll_actions(void)
+{
+    int failures = 0;
+    struct json_value data, flight;
+    struct dlsc_hit hit = {0};
+    json_init(&data);
+    json_set_object(&data);
+    json_init(&flight);
+    json_set_object(&flight);
+    TEST("land: poll carries queued and failed row action") {
+        hit.active = true;
+        hit.seq = 2;
+        hit.q_found = true;
+        hit.q_seq = 2;
+        snprintf(hit.q_state, sizeof(hit.q_state), "queued");
+        ASSERT(json_push_kv_int(&flight, "seq", 1));
+        ASSERT(json_push_kv_str(&flight, "phase", "proof"));
+        ASSERT(json_push_kv(&data, "in_flight", &flight));
+        ASSERT(dlsc_push_mine(&data, &hit));
+        ASSERT(dlsc_brief_replace(&data));
+        const struct json_value *mine = json_get(&data, "mine");
+        ASSERT_STR_EQ(dlx_jstr(mine, "next_action"), "wait_for_outcome");
+        ASSERT_EQ(json_get_int(json_get(mine, "in_flight_seq")), 1);
+        ASSERT_STR_EQ(dlx_jstr(mine, "in_flight_phase"), "proof");
+        json_free(&data);
+        json_init(&data);
+        json_set_object(&data);
+        hit.q_found = false;
+        hit.o_found = true;
+        hit.o_row.seq = 2;
+        snprintf(hit.o_row.state, sizeof(hit.o_row.state), "failed");
+        snprintf(hit.o_row.log_path, sizeof(hit.o_row.log_path), "logs/proof.log");
+        snprintf(hit.o_row.detail, sizeof(hit.o_row.detail),
+                 "gate lint failed; log: logs/proof.log");
+        ASSERT(dlsc_push_mine(&data, &hit));
+        ASSERT(dlsc_brief_replace(&data));
+        mine = json_get(&data, "mine");
+        ASSERT_STR_EQ(dlx_jstr(mine, "next_action"), "inspect_outcome");
+        ASSERT_STR_EQ(dlx_jstr(mine, "log_path"), "logs/proof.log");
+        ASSERT_STR_EQ(dlx_jstr(mine, "detail"),
+                      "gate lint failed; log: logs/proof.log");
+        ASSERT_STR_EQ(dlx_jstr(mine, "outcome_action"), "z23 dev land status");
+        json_free(&data);
+        json_init(&data);
+        json_set_object(&data);
+        snprintf(hit.o_row.state, sizeof(hit.o_row.state), "landed");
+        snprintf(hit.o_row.pushed, sizeof(hit.o_row.pushed), "abc123");
+        ASSERT(dlsc_push_mine(&data, &hit));
+        ASSERT(dlsc_brief_replace(&data));
+        mine = json_get(&data, "mine");
+        ASSERT_STR_EQ(dlx_jstr(mine, "next_action"), "complete");
+        ASSERT_STR_EQ(dlx_jstr(mine, "tip_pushed"), "abc123");
+        json_free(&data);
+        json_init(&data);
+        json_set_object(&data);
+        hit.o_found = false;
+        ASSERT(dlsc_push_mine(&data, &hit));
+        ASSERT(dlsc_brief_replace(&data));
+        mine = json_get(&data, "mine");
+        ASSERT_STR_EQ(dlx_jstr(mine, "next_action"), "check_submission");
+        PASS();
+    }
+_test_next:;
+    json_free(&flight);
+    json_free(&data);
+    return failures;
+}
+
 int test_dev_land_queued_precheck_cases(void)
 {
     int failures = 0;
+    failures += dlx_mine_poll_actions();
     failures += dlx_qp_equivalent_tree();
     failures += test_dev_land_queued_conflict_detected();
     failures += test_dev_land_queued_conflict_mark_cleared();

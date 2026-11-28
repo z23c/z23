@@ -198,6 +198,41 @@ static const struct json_value *dlsc_train_member(const struct json_value *data,
     return NULL;
 }
 
+static bool dlsc_mine_outcome(struct json_value *obj, const struct dl_row *row)
+{
+    char next[1100];
+    char detail[DLSC_DETAIL_MAX + 4];
+    dlsc_cap_detail(row->detail, detail);
+    return (!row->pushed[0] || json_push_kv_str(obj, "tip_pushed", row->pushed)) &&
+           (!row->log_path[0] || json_push_kv_str(obj, "log_path", row->log_path)) &&
+           (!row->dimension[0] || json_push_kv_str(obj, "dimension", row->dimension)) &&
+           (!detail[0] || json_push_kv_str(obj, "detail", detail)) &&
+           (!dl_row_next_text(row, row->state, next, sizeof(next)) ||
+            json_push_kv_str(obj, "outcome_action", next));
+}
+
+static bool dlsc_mine_action(struct json_value *obj, const struct json_value *data,
+                             const struct dlsc_hit *hit, enum dlsc_where w,
+                             const struct json_value *train)
+{
+    const struct dl_row *row = &hit->o_row;
+    const char *action = "check_submission";
+    if (w == DLSC_QUEUED) action = train ? "wait_for_train" : "wait_for_outcome";
+    else if (w == DLSC_IN_FLIGHT) action = "wait_for_outcome";
+    else if (w == DLSC_OUTCOME)
+        action = strcmp(row->state, "landed") == 0 ? "complete" : "inspect_outcome";
+    if (!json_push_kv_str(obj, "next_action", action)) return false;
+    if (w == DLSC_OUTCOME)
+        return dlsc_mine_outcome(obj, row);
+    /* Context only: this flight is not necessarily blocking the row. */
+    const struct json_value *flight = json_get(data, "in_flight");
+    const struct json_value *seq = flight ? json_get(flight, "seq") : NULL;
+    const struct json_value *phase = flight ? json_get(flight, "phase") : NULL;
+    return (w != DLSC_QUEUED && w != DLSC_IN_FLIGHT) || !seq ||
+           (json_push_kv(obj, "in_flight_seq", seq) &&
+            (!phase || json_push_kv(obj, "in_flight_phase", phase)));
+}
+
 bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
 {
     struct json_value obj;
@@ -224,6 +259,7 @@ bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
          json_push_kv_str(&obj, "hint", train ? "train member: see in_flight for the exact candidate and proof phase" : dlsc_where_hint(hit, w)) &&
          (!train || (json_push_kv_int(&obj, "train_head_seq", json_get_int(json_get(train, "seq"))) &&
                      json_push_kv_str(&obj, "train_phase", json_get_str(json_get(train, "phase"))))) &&
+         dlsc_mine_action(&obj, data, hit, w, train) &&
          json_push_kv(data, "mine", &obj);
     json_free(&obj);
     return ok;
