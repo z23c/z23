@@ -2,6 +2,8 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "../../../engine/services/src/ironwood_pallas_agreement.h"
 #include "primitives/transaction_v6_wire.h"
+#include "services/ironwood_diversify_hash.h"
+#include "services/ironwood_note_commitment.h"
 #include "crypto/blake2b.h"
 #include "crypto/chacha20poly1305.h"
 #include "base/hex.h"
@@ -74,11 +76,16 @@ static bool fixture(const uint8_t ivk[32], const uint8_t wrong[32], const uint8_
 /* Public synthetic H144 direct reward. Upstream Orchard 0.16 opens one
  * Ironwood V3 note for the all-zero test key and rejects the [1;32] key.
  * Transaction SHA256 e5595701e68f6de986cae48161aa05042bf4b1c78b31b8206606934181c44143.
- * This checks agreement and AEAD only; wallet ownership also requires note
- * commitment verification, durable indexing and a custody-safe key path. */
+ * Public-input authentication only; wallet ownership also requires
+ * durable indexing and a custody-safe key path. */
+static bool direct_plain_matches(const uint8_t plain[564], const uint8_t seed[32])
+{
+    return plain[0] == 3 && zcl_read_u64_le(plain + 12) == 1250000000 && !memcmp(plain + 20, seed, 32);
+}
+static bool direct_auth(const uint8_t ivk[32], const uint8_t action[820], const uint8_t plain[564]);
 static bool direct_reward(const uint8_t ivk[32], const uint8_t wrong[32])
 {
-    uint8_t wire[7000], shared[32], plain[564];
+    uint8_t wire[7000], shared[32], plain[564], expected_seed[32];
     FILE *f = fopen("tests/fixtures/ironwood/direct-reward-note.v6", "rb");
     if (!f) return false;
     size_t n = fread(wire, 1, sizeof wire, f);
@@ -88,9 +95,10 @@ static bool direct_reward(const uint8_t ivk[32], const uint8_t wrong[32])
     if (!ok || v6_core_parse(wire,n,&view)!=V6_WIRE_OK || view.ironwood.count!=1 ||
         view.ironwood.actions.size!=820) return false;
     const uint8_t *action = view.ironwood.actions.data;
-    if (!ironwood_research_pallas_agree(ivk,action+128,shared).ok ||
-        !open_note(shared,action,plain) || plain[0]!=3 ||
-        zcl_read_u64_le(plain+12)!=1250000000) return false;
+    if (!zcl_hex_decode("58a30638710c0cf44bfd4ef35de1c01fca398b05b694ea6c46284c55be529e9a",expected_seed,32) ||
+        !ironwood_research_pallas_agree(ivk,action+128,shared).ok ||
+        !open_note(shared,action,plain) || !direct_plain_matches(plain,expected_seed) ||
+        !direct_auth(ivk,action,plain)) return false;
     if (!ironwood_research_pallas_agree(wrong,action+128,shared).ok) return false;
     return !open_note(shared,action,plain);
 }
@@ -101,4 +109,22 @@ int test_ironwood_pallas_agreement(void)
         !zcl_hex_decode("691ab09ae9dc56d92d42d0c9fcc349f03288c3c13acf2de137ef1ba21cc4ee37",wrong,32) ||
         !zcl_hex_decode("54584886e0359da65fb9d846d2f6fb5d6e64869e66b922d02b6c74141004cd2b",epk,32)) return 1;
     return boundaries(ivk,epk) && fixture(ivk,wrong,epk) && direct_reward(ivk,wrong) ? 0 : 1;
+}
+
+/* Decrypt and authenticate this public fixture only. Derive gd and pkd from
+ * the decrypted diversifier and public test IVK before recomputing wire cmx. */
+static bool direct_auth(const uint8_t ivk[32], const uint8_t action[820], const uint8_t plain[564])
+{
+    struct ironwood_note_commitment_public note = {0}, altered;
+    uint8_t expected_pkd[32], cmx[32], changed[32];
+    note.value=zcl_read_u64_le(plain+12);
+    memcpy(note.rho,action+32,32);
+    if (!zcl_hex_decode("a75c17c3a668a97f0d6a8c5ce164a518ea9ba9a50ea75191fd861b0ff10e62b0",expected_pkd,32) ||
+        !ironwood_diversify_hash_public(plain+1,note.gd).ok ||
+        !ironwood_research_pallas_agree(ivk,note.gd,note.pkd).ok || memcmp(note.pkd,expected_pkd,32) ||
+        !ironwood_note_derive_public(&note,plain+20,&note).ok ||
+        !ironwood_note_commitment_compute_public(&note,cmx).ok || memcmp(cmx,action+96,32)) return false;
+    altered=note; ++altered.value;
+    return ironwood_note_derive_public(&altered,plain+20,&altered).ok &&
+        ironwood_note_commitment_compute_public(&altered,changed).ok && memcmp(changed,action+96,32);
 }

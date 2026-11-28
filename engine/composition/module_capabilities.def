@@ -1670,3 +1670,4 @@ ZCL_MODULE_CAPABILITY("engine/services/src/ironwood_ipa.c", CAP_FS_WRITE, "Check
 ZCL_MODULE_CAPABILITY("engine/services/src/ironwood_spend_auth.c", CAP_RANDOM, "OpenSSL point multiplication reaches its random blinding machinery while checking public signatures.")
 
 ZCL_MODULE_CAPABILITY("engine/services/src/ironwood_note_commitment.c", CAP_RANDOM, "OpenSSL point multiplication may use random blinding for public research inputs.")
+ZCL_MODULE_CAPABILITY("engine/services/src/ironwood_diversify_swu.c", CAP_RANDOM, "OpenSSL modular square root may sample randomness for public research inputs.")

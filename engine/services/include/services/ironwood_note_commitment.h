@@ -16,4 +16,9 @@ struct ironwood_note_commitment_public {
 /* On any error out is unchanged. Does not establish note ownership. */
 struct zcl_result ironwood_note_commitment_compute_public(
     const struct ironwood_note_commitment_public *input, uint8_t out[32]);
+/* Derive psi and ZIP 2005 rcm from a synthetic public V3 note seed and the
+ * supplied gd, pkd, rho and value. Other input fields are copied; out remains
+ * unchanged on failure and may alias input. Not qualified for wallet keys. */
+struct zcl_result ironwood_note_derive_public(const struct ironwood_note_commitment_public *input,
+    const uint8_t rseed[32], struct ironwood_note_commitment_public *out);
 #endif
