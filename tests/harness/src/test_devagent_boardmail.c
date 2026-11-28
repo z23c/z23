@@ -40,6 +40,7 @@
 #include "platform/private_file.h"
 #include "platform/time_compat.h"
 #include "session/fleet_board_proto.h"
+#include "../../../engine/composition/src/boot_fleet_board_rpc_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -120,6 +121,10 @@ struct bmx_node {
 
 static struct bmx_node g_bmx_node[2];
 static int g_bmx_active;
+static struct {
+    int mode;
+    unsigned calls, busy, same;
+} g_bmx_wait_probe;
 static struct {
     bool enabled;
     char ack[65], result[65];
@@ -420,6 +425,27 @@ static void bmx_wait_page(const struct json_value *in, struct json_value *out)
 {
     const struct json_value *wait = json_get(in, "wait_ms");
     if (wait && json_get_int(wait) > 0 && json_size(json_get(out, "posts")) == 0) {
+        g_bmx_wait_probe.calls++;
+        if (g_bmx_wait_probe.mode == 1) {
+            bool same = false;
+            int slot = fb_wait_acquire(json_get_str(json_get(in, "waiter")), &same);
+            if (slot < 0) {
+                g_bmx_wait_probe.busy++;
+                if (same) g_bmx_wait_probe.same++;
+                (void)json_push_kv_bool(out, "wait_busy", true);
+                (void)json_push_kv_int(out, "retry_after_ms", 1000);
+                (void)json_push_kv_int(out, "wait_slots", 2);
+                return;
+            }
+            fb_wait_release(slot);
+        }
+        if (g_bmx_wait_probe.mode == 2) {
+            json_free(out);
+            json_init(out);
+            json_set_object(out);
+            (void)json_push_kv_str(out, "error", "fixture transport failure");
+            return;
+        }
         platform_sleep_ms((int)json_get_int(wait));
         (void)json_push_kv_bool(out, "timed_out", true);
     }
@@ -884,6 +910,7 @@ static bool bmx_setup(const char *tag)
     }
     (void)snprintf(g_bmx_ws, sizeof(g_bmx_ws), "%s/ws", g_bmx_base);
     memset(g_bmx_node, 0, sizeof(g_bmx_node));
+    memset(&g_bmx_wait_probe, 0, sizeof(g_bmx_wait_probe));
     (void)snprintf(g_bmx_node[BMX_A].epoch, 33, "%032d", 1);
     (void)snprintf(g_bmx_node[BMX_B].epoch, 33, "%032d", 2);
     for (int k = 0; k < 4; k++) {
@@ -1240,6 +1267,101 @@ static bool bmx_slice_setup(struct rcv_drive_opts *opts,
     opts->wait_ms = 30000;
     opts->max_beats = 2;
     return true;
+}
+
+struct bmx_blocked_window {
+    int64_t start;
+};
+
+static void bmx_blocked_window_hook(void *arg)
+{
+    struct bmx_blocked_window *p = arg;
+    int64_t now = platform_time_monotonic_ms();
+    if (!p->start)
+        p->start = now;
+    else if (now - p->start >= 600)
+        (void)raise(SIGTERM);
+}
+
+static int bmx_t_blocked_window(int scenario)
+{
+    int failures = 0, slot1 = -1, slot2 = -1;
+    bool same = false;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    struct bmx_blocked_window p = {0};
+    const char *name = scenario == 0 ? "receiver holds a full-slot busy window"
+                     : scenario == 1 ? "receiver holds a same-agent busy window"
+                                     : "receiver holds an RPC-failure window";
+    TEST(name) {
+        ASSERT(bmx_slice_setup(&opts, &st, "blocked-window"));
+        opts.wait_ms = 600;
+        opts.max_beats = 0;
+        if (scenario < 2) {
+            slot1 = fb_wait_acquire(scenario == 1 ? "node-b" : "other-a", &same);
+            if (scenario == 0)
+                slot2 = fb_wait_acquire("other-b", &same);
+            ASSERT(slot1 >= 0 && (scenario != 0 || slot2 >= 0));
+            g_bmx_wait_probe.mode = 1;
+        } else {
+            g_bmx_wait_probe.mode = 2;
+        }
+        zcl_devagent_receive_test_before_wait(bmx_blocked_window_hook, &p);
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        int64_t elapsed = platform_time_monotonic_ms() - p.start;
+        zcl_devagent_receive_test_before_wait(NULL, NULL);
+        if (slot1 >= 0) { fb_wait_release(slot1); slot1 = -1; }
+        if (slot2 >= 0) { fb_wait_release(slot2); slot2 = -1; }
+        printf("    blocked scenario=%d beats=%lld polls=%u busy=%u same=%u "
+               "timeouts=%lld blocked=%lld elapsed_ms=%lld\n", scenario, beats,
+               g_bmx_wait_probe.calls, g_bmx_wait_probe.busy, g_bmx_wait_probe.same,
+               st.wakes_by_timeout, st.board_wait_blocked, (long long)elapsed);
+        ASSERT_EQ(beats, 2);
+        ASSERT_EQ(st.wakes_by_timeout, 1);
+        ASSERT_EQ(st.board_wait_blocked, 1);
+        ASSERT(g_bmx_wait_probe.calls <= 2);
+        if (scenario < 2)
+            ASSERT(g_bmx_wait_probe.busy > 0);
+        if (scenario == 1)
+            ASSERT(g_bmx_wait_probe.same > 0);
+        PASS();
+    }
+_test_next:;
+    zcl_devagent_receive_test_before_wait(NULL, NULL);
+    if (slot1 >= 0) fb_wait_release(slot1);
+    if (slot2 >= 0) fb_wait_release(slot2);
+    bmx_teardown();
+    return failures;
+}
+
+static void bmx_epoch_change(void *arg)
+{
+    (void)arg;
+    (void)snprintf(g_bmx_node[BMX_B].epoch, 33, "%032d", 3);
+}
+
+static int bmx_t_epoch_window(void)
+{
+    int failures = 0;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    TEST("receiver beats immediately when the board epoch changes") {
+        ASSERT(bmx_slice_setup(&opts, &st, "epoch-window"));
+        opts.wait_ms = 1000;
+        zcl_devagent_receive_test_before_wait(bmx_epoch_change, NULL);
+        int64_t start = platform_time_monotonic_ms();
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        int64_t elapsed = platform_time_monotonic_ms() - start;
+        zcl_devagent_receive_test_before_wait(NULL, NULL);
+        ASSERT_EQ(beats, 2);
+        ASSERT(elapsed < 900);
+        ASSERT_EQ(st.board_wait_blocked, 0);
+        PASS();
+    }
+_test_next:;
+    zcl_devagent_receive_test_before_wait(NULL, NULL);
+    bmx_teardown();
+    return failures;
 }
 
 static int bmx_t_receive_board_slices(void)
@@ -3180,6 +3302,10 @@ int test_devagent_boardmail(void)
 {
     int failures = 0;
 #if !defined(_WIN32)
+    failures += bmx_t_blocked_window(0);
+    failures += bmx_t_blocked_window(1);
+    failures += bmx_t_blocked_window(2);
+    failures += bmx_t_epoch_window();
     failures += bmx_t_receive_board_arrival();
     failures += bmx_t_receive_board_slices();
     failures += bmx_t_presence();

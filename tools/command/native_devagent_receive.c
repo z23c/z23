@@ -2829,9 +2829,12 @@ static bool rcv_wait(struct platform_directory_watcher *w,
             return rcv_wait_watch_result(PLATFORM_DIRECTORY_WATCH_TIMEOUT, watch_lost, st);
         uint32_t slice = (uint32_t)(left < RCV_WAIT_SLICE_MS ? left : RCV_WAIT_SLICE_MS);
         enum zcl_boardmail_wait b = zcl_devagent_boardmail_wait(&board, slice);
+        /* The drive supplies a local stats object even when its caller has none. */
+        if (b == ZCL_BOARDMAIL_BLOCKED)
+            st->board_wait_blocked++;
         if (g_rcv_term)
             return false;
-        if (b == ZCL_BOARDMAIL_NO_PEER) {
+        if (b == ZCL_BOARDMAIL_NO_PEER || b == ZCL_BOARDMAIL_BLOCKED) {
             left = deadline - platform_time_monotonic_ms();
             r = platform_directory_watcher_wait(w, left > 0 ? (uint32_t)left : 0,
                                                 rcv_stop, NULL);

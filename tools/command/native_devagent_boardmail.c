@@ -1796,7 +1796,7 @@ enum zcl_boardmail_wait zcl_devagent_boardmail_wait(
     bool state_failed;
     struct bm_beat *b = bm_beat_open(c, &state_failed);
     if (!b)
-        return state_failed ? ZCL_BOARDMAIL_BEAT : ZCL_BOARDMAIL_NO_PEER;
+        return state_failed ? ZCL_BOARDMAIL_BLOCKED : ZCL_BOARDMAIL_NO_PEER;
     struct json_value in, out;
     json_init(&in);
     json_init(&out);
@@ -1820,7 +1820,7 @@ enum zcl_boardmail_wait zcl_devagent_boardmail_wait(
     } else {
         LOG_WARN(BM_LOG, "cannot construct bounded board page wait");
     }
-    enum zcl_boardmail_wait answer = ZCL_BOARDMAIL_BEAT;
+    enum zcl_boardmail_wait answer = ZCL_BOARDMAIL_BLOCKED;
     if (raw && json_read(&out, raw, strlen(raw)) && out.type == JSON_OBJ &&
         json_get_bool(json_get(&out, "ok")) &&
         !json_get_bool(json_get(&out, "wait_busy")) &&

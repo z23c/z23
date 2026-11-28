@@ -623,6 +623,7 @@ struct rcv_beat_stats {
     long long wakes_by_event;   /* waits the mail watch ended with an event */
     long long wakes_by_timeout; /* waits that ran to the wait_ms ceiling */
     long long wakes_by_arrival; /* waits ended by board posts */
+    long long board_wait_blocked; /* windows parked after a blocked board wait */
 };
 
 /* ── board-carried mail (native_devagent_boardmail.c) ─────────────────────
@@ -638,7 +639,7 @@ struct zcl_boardmail_ctx {
 
 enum zcl_boardmail_wait {
     ZCL_BOARDMAIL_NO_PEER, ZCL_BOARDMAIL_QUIET,
-    ZCL_BOARDMAIL_ARRIVAL, ZCL_BOARDMAIL_BEAT
+    ZCL_BOARDMAIL_ARRIVAL, ZCL_BOARDMAIL_BEAT, ZCL_BOARDMAIL_BLOCKED
 };
 enum zcl_boardmail_wait zcl_devagent_boardmail_wait(
     const struct zcl_boardmail_ctx *c, unsigned slice_ms);
