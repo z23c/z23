@@ -2313,6 +2313,8 @@ struct fmc_worker {
     char name[FMC_NAME_MAX + 1];
     char host[FMC_NAME_MAX + 1];
     char ts[40];
+    char newest_stream[129];
+    long long newest_offset;
     char ref[FMC_REF_MAX + 1];
     char state[24];
     char stage[24];
@@ -2329,6 +2331,11 @@ struct fmc_worker {
     long long tok_last;
     long long tok_total;
     bool local;
+    char refusal_code[96];
+    char refusal_ts[40];
+    char refusal_ref[FMC_REF_MAX + 1];
+    char refusal_stream[129];
+    long long refusal_offset;
 };
 
 /* Directive backlog over the newest FMC_DIRECTIVE_SCAN directives (see
@@ -2527,6 +2534,8 @@ static void fmc_worker_tokens(struct fmc_worker *e, const struct fmc_row *v)
 static void fmc_worker_newest(struct fmc_worker *e, const struct fmc_row *v)
 {
     (void)snprintf(e->ts, sizeof(e->ts), "%.39s", v->ts);
+    (void)snprintf(e->newest_stream, sizeof(e->newest_stream), "%.128s", v->stream);
+    e->newest_offset = v->row_offset;
     (void)snprintf(e->ref, sizeof(e->ref), "%s", v->ref);
     if (!fmc_body_kv(v->body, "state", e->state, sizeof(e->state)))
         (void)snprintf(e->state, sizeof(e->state), "%s",
@@ -2541,6 +2550,45 @@ static void fmc_worker_newest(struct fmc_worker *e, const struct fmc_row *v)
     e->heartbeat = fmc_body_stamp(v->body, "heartbeat_ts");
 }
 
+/* Equal timestamps are ordered only within the same native mail stream. */
+static bool fmc_observation_newer(const char *ts, const char *stream,
+                                  long long offset, const struct fmc_row *v)
+{
+    if (!ts[0]) return true;
+    int cmp = strcmp(v->ts, ts);
+    if (cmp != 0) return cmp > 0;
+    return stream[0] && v->stream[0] && v->row_offset >= 0 &&
+           strcmp(v->stream, stream) == 0 && v->row_offset > offset;
+}
+
+/* Keep self-reported receiver refusal separate from unrelated worker rows.
+ * These sender labels are not receiver authentication. */
+static void fmc_worker_receiver_event(struct fmc_worker *e, const struct fmc_row *v)
+{
+    char receiver[FMC_NAME_MAX + 1], source[96], state[24], reason[96];
+    if (!fmc_body_kv(v->body, "receiver", receiver, sizeof(receiver)) ||
+        strcmp(receiver, e->name) || strcmp(v->from, receiver) ||
+        !fmc_body_kv(v->body, "state", state, sizeof(state)) ||
+        !fmc_observation_newer(e->refusal_ts, e->refusal_stream,
+                               e->refusal_offset, v))
+        return;
+    if (!strcmp(v->kind, "claim") && !strcmp(state, "accepted")) {
+        e->refusal_code[0] = '\0';
+    } else if (!strcmp(v->kind, "problem") && !strcmp(state, "refused") &&
+               fmc_body_kv(v->body, "src", source, sizeof(source)) &&
+               fmc_is_token(source, sizeof(source) - 1u, false) &&
+               fmc_body_kv(v->body, "reason", reason, sizeof(reason)) &&
+               fmc_is_token(reason, sizeof(reason) - 1u, false)) {
+        (void)snprintf(e->refusal_code, sizeof(e->refusal_code), "%s", reason);
+    } else {
+        return;
+    }
+    (void)snprintf(e->refusal_ts, sizeof(e->refusal_ts), "%.39s", v->ts);
+    (void)snprintf(e->refusal_ref, sizeof(e->refusal_ref), "%s", v->ref);
+    (void)snprintf(e->refusal_stream, sizeof(e->refusal_stream), "%.128s", v->stream);
+    e->refusal_offset = v->row_offset;
+}
+
 /* Fold one pulled row into the roster. */
 static void fmc_roster_note(struct fmc_roster *ro, const struct fmc_row *v)
 {
@@ -2549,8 +2597,8 @@ static void fmc_roster_note(struct fmc_roster *ro, const struct fmc_row *v)
     if (v->observed_disposition[0]) return;
     if (strcmp(v->kind, "result") == 0)
         fmc_roster_done(ro, v->ref);
-    if (!fmc_body_kv(v->body, "receiver", name, sizeof(name)) &&
-        !fmc_body_kv(v->body, "worker", name, sizeof(name)))
+    bool receiver_row = fmc_body_kv(v->body, "receiver", name, sizeof(name));
+    if (!receiver_row && !fmc_body_kv(v->body, "worker", name, sizeof(name)))
         return;
     if (!fmc_is_token(name, 48, false))
         return;
@@ -2558,9 +2606,11 @@ static void fmc_roster_note(struct fmc_roster *ro, const struct fmc_row *v)
     if (!e)
         return;
     fmc_worker_ws(e, v);
+    fmc_worker_receiver_event(e, v);
     fmc_worker_host(e, v);
     fmc_worker_tokens(e, v);
-    if (e->ts[0] && strcmp(v->ts, e->ts) <= 0)
+    if (!fmc_observation_newer(e->ts, e->newest_stream,
+                               e->newest_offset, v))
         return;
     fmc_worker_newest(e, v);
 }
@@ -2957,6 +3007,31 @@ static const char *fmc_local_fill(struct fmc_worker *e,
     return state;
 }
 
+static void fmc_worker_refusal_emit(struct json_value *o,
+                                    const struct fmc_worker *e)
+{
+    fmc_put_str(o, "refusal_code", e->local ? "" : e->refusal_code);
+    bool unconfigured = !e->local &&
+        strcmp(e->refusal_code, "RECEIVE_WORKSPACE_UNCONFIGURED") == 0;
+    bool current = unconfigured && strcmp(e->ts, e->refusal_ts) == 0 &&
+                   strcmp(e->ref, e->refusal_ref) == 0 &&
+                   e->newest_stream[0] && e->refusal_stream[0] &&
+                   strcmp(e->newest_stream, e->refusal_stream) == 0 &&
+                   e->newest_offset == e->refusal_offset &&
+                   strcmp(e->state, "refused") == 0;
+    if (!e->local && e->refusal_code[0]) {
+        (void)json_push_kv_str(o, "refusal_evidence", "self_reported_unverified");
+        fmc_put_str(o, "refusal_last_seen_ts", e->refusal_ts);
+        fmc_put_str(o, "refusal_ref", e->refusal_ref);
+    }
+    if (unconfigured)
+        (void)json_push_kv_bool(o, "workspace_evidence_historical", true);
+    (void)json_push_kv_str(o, "next",
+        e->local ? "dev.agent.queue status" :
+        current ? "verify receiver workspace configuration before retrying this selector"
+                     : "fleet.steer.evidence");
+}
+
 /* One worker as its JSON entry. */
 static void fmc_worker_emit(struct json_value *arr, struct fmc_worker *e,
                             const struct fmc_emit_ctx *c)
@@ -2994,9 +3069,7 @@ static void fmc_worker_emit(struct json_value *arr, struct fmc_worker *e,
     (void)json_push_kv_str(&o, "resources_reason", res_why);
     (void)json_push_kv_str(&o, "state", state);
     (void)json_push_kv_str(&o, "reason", why);
-    (void)json_push_kv_str(&o, "next",
-                           e->local ? "dev.agent.queue status"
-                                    : "fleet.steer.evidence");
+    fmc_worker_refusal_emit(&o, e);
     (void)json_push_back(arr, &o);
     json_free(&o);
 }

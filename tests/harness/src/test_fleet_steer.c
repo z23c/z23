@@ -3452,6 +3452,8 @@ _test_next:;
     return failures;
 }
 
+#include "fleet_steer_unconfigured_test.h"
+
 static int fmx_t_worker_answers(void)
 {
     int failures = 0;
@@ -12899,6 +12901,9 @@ int test_fleet_steer(void)
     failures += fmx_t_capacity_unknown();
     failures += fmx_t_capacity_queue_domain();
     failures += fmx_t_worker_answers();
+    failures += fmx_t_workspace_refusal();
+    failures += fmx_t_workspace_same_second();
+    failures += fmx_t_workspace_same_ref();
     failures += fmx_t_queued_stale();
     failures += fmx_t_stale_no_receiver();
     failures += fmx_t_stale_emitted_presence();
