@@ -125,8 +125,8 @@ enum { FORK_WALK_MAX = 256 };
  * contains: the block a replacement branch extends when the tip sits on an
  * abandoned block. NULL when the tip is on the best-header chain or its
  * ancestry does not reach that chain within FORK_WALK_MAX blocks. */
-static struct block_index *fork_point_below_tip(struct block_index *best_header,
-                                                struct block_index *tip)
+struct block_index *fork_point_below_tip(struct block_index *best_header,
+                                         struct block_index *tip)
 {
     if (!best_header || !tip)
         return NULL;

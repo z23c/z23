@@ -16,6 +16,9 @@
 #include "services/chain_activation_service.h"
 #include "services/reducer_ingest_service.h"
 #include "storage/progress_store.h"
+#include "storage/coins_kv.h"
+#include "jobs/header_admit_adopt.h"
+#include "jobs/reducer_frontier.h"
 #include "jobs/header_admit_stage.h"
 #include "jobs/validate_headers_stage.h"
 #include "jobs/body_fetch_stage.h"
@@ -30,13 +33,14 @@
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 #include "validation/process_block.h"
+#include "validation/main_constants.h"
 
 struct cra_env {
     char dir[256], netdir[512];
     const struct chain_params *cp;
     struct main_state ms;
     struct chain_activation_controller *ctl;
-    bool bodies_accepted;
+    bool initial_accepted, y1_accepted, y2_accepted;
 };
 
 static bool cra_stages(struct main_state *ms)
@@ -72,7 +76,7 @@ static bool cra_open(struct cra_env *e)
     if (!cra_stages(&e->ms)) return false;
     e->ctl = boot_activation_controller();
     activation_controller_init(e->ctl, &e->ms, NULL, e->cp, e->netdir);
-    e->bodies_accepted = true;
+    e->initial_accepted = true;
     return true;
 }
 
@@ -128,7 +132,10 @@ static bool cra_ingest(struct cra_env *e, struct block *b, const char *name)
 {
     struct validation_state vs;
     bool ok = reducer_ingest_block(e->ctl, b, REDUCER_SRC_P2P, false, &vs);
-    e->bodies_accepted = e->bodies_accepted && ok;
+    if (strcmp(name, "P") == 0 || strcmp(name, "X") == 0)
+        e->initial_accepted = e->initial_accepted && ok;
+    if (strcmp(name, "Y1") == 0) e->y1_accepted = ok;
+    if (strcmp(name, "Y2") == 0) e->y2_accepted = ok;
     struct uint256 hash;
     char hex[65];
     block_get_hash(b, &hash);
@@ -257,8 +264,7 @@ static bool cra_fork(struct cra_env *e, struct block *y1, struct block *y2,
     return cra_preconditions(e, ph, xh, y1h, y2h);
 }
 
-int test_chain_reorg_adoption(void);
-int test_chain_reorg_adoption(void)
+static int cra_test_adoption(void)
 {
     int failures = 0;
     printf("\n=== chain_reorg_adoption: heavier local fork is adopted ===\n");
@@ -276,9 +282,282 @@ int test_chain_reorg_adoption(void)
     ASSERT(parent != NULL);
     cra_drain(&e);
     ASSERT(cra_tip_is(&e, &y2h, parent->nHeight + 2));
-    ASSERT(e.bodies_accepted);
+    ASSERT(e.initial_accepted);
+    ASSERT(!e.y1_accepted);
+    ASSERT(e.y2_accepted);
+    ASSERT(!block_has_any_failure(block_map_find(&e.ms.map_block_index, &xh)));
+    ASSERT(!block_has_any_failure(block_map_find(&e.ms.map_block_index, &y1h)));
+    ASSERT(!block_has_any_failure(block_map_find(&e.ms.map_block_index, &y2h)));
 _test_next:
     block_free(&p); block_free(&x); block_free(&y1); block_free(&y2);
     cra_close(&e);
+    return failures;
+}
+
+struct cra_case {
+    struct cra_env e;
+    struct block p, x, y1, y2;
+    struct uint256 ph, xh, y1h, y2h;
+};
+
+static bool cra_case_open(struct cra_case *c)
+{
+    return cra_open(&c->e) &&
+        cra_initial_chain(&c->e, &c->p, &c->x, &c->ph, &c->xh) &&
+        cra_fork(&c->e, &c->y1, &c->y2, &c->ph, &c->xh, &c->y1h, &c->y2h);
+}
+
+static void cra_case_close(struct cra_case *c)
+{
+    block_free(&c->p);
+    block_free(&c->x);
+    block_free(&c->y1);
+    block_free(&c->y2);
+    cra_close(&c->e);
+}
+
+static int cra_test_coins(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: fork coins and cursors follow winner ===\n");
+    struct cra_case c = {0};
+    struct block y3 = {0};
+    ASSERT(cra_case_open(&c));
+    cra_drain(&c.e);
+    sqlite3 *db = progress_store_db();
+    ASSERT(coins_kv_exists_checked(db, c.x.vtx[0].hash.data, 0) == 0);
+    ASSERT(coins_kv_exists_checked(db, c.y1.vtx[0].hash.data, 0) == 1);
+    ASSERT(coins_kv_exists_checked(db, c.y2.vtx[0].hash.data, 0) == 1);
+    ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") > 3);
+    ASSERT(active_chain_cached_tip(&c.e.ms.chain_active)->nHeight == 3);
+    ASSERT(cra_tip_is(&c.e, &c.y2h, 3));
+    printf("chain_reorg_adoption: served height=%d expected=3\n",
+           reducer_frontier_provable_tip_cached());
+    ASSERT(reducer_frontier_provable_tip_cached() == 3);
+    ASSERT(cra_build(&y3, 4, &c.y2h, c.e.cp, 1));
+    ASSERT(cra_header(&c.e, &y3, "Y3"));
+    struct uint256 y3h;
+    block_get_hash(&y3, &y3h);
+    c.e.ms.pindex_best_header = block_map_find(&c.e.ms.map_block_index, &y3h);
+    ASSERT(c.e.ms.pindex_best_header != NULL);
+    cra_drain(&c.e);
+    (void)tip_finalize_stage_drain(1);
+    printf("chain_reorg_adoption: best=%d finalizer=%llu blocked=%s\n",
+           c.e.ms.pindex_best_header ? c.e.ms.pindex_best_header->nHeight : -1,
+           (unsigned long long)tip_finalize_stage_cursor(),
+           tip_finalize_stage_last_blocked_reason());
+    ASSERT(stage_cursor_persisted(db, "tip_finalize", "tip_finalize") > 3);
+    ASSERT(cra_tip_is(&c.e, &c.y2h, 3));
+_test_next:
+    block_free(&y3);
+    cra_case_close(&c);
+    return failures;
+}
+
+static int cra_test_no_repeat(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: adoption is not repeated ===\n");
+    struct cra_case c = {0};
+    uint64_t before = header_admit_adoption_count();
+    ASSERT(cra_case_open(&c));
+    cra_drain(&c.e);
+    ASSERT(header_admit_adoption_count() == before + 1);
+    cra_drain(&c.e);
+    ASSERT(header_admit_adoption_count() == before + 1);
+_test_next:
+    cra_case_close(&c);
+    return failures;
+}
+
+static int cra_test_missing_body(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: missing body prevents adoption until persisted ===\n");
+    struct cra_env e = {0};
+    struct block p = {0}, x = {0}, y1 = {0}, y2 = {0};
+    struct uint256 ph, xh, y1h, y2h;
+    uint64_t before = header_admit_adoption_count();
+    ASSERT(cra_open(&e));
+    ASSERT(cra_initial_chain(&e, &p, &x, &ph, &xh));
+    ASSERT(cra_build(&y1, 2, &ph, e.cp, 1));
+    block_get_hash(&y1, &y1h);
+    ASSERT(cra_build(&y2, 3, &y1h, e.cp, 1));
+    block_get_hash(&y2, &y2h);
+    ASSERT(cra_header(&e, &y1, "Y1"));
+    ASSERT(cra_header(&e, &y2, "Y2"));
+    ASSERT(cra_ingest(&e, &y1, "Y1"));
+    cra_drain(&e);
+    ASSERT(cra_tip_is(&e, &xh, 2));
+    ASSERT(header_admit_adoption_count() == before);
+    ASSERT(cra_ingest(&e, &y2, "Y2"));
+    cra_drain(&e);
+    ASSERT(cra_tip_is(&e, &y2h, 3));
+    ASSERT(header_admit_adoption_count() == before + 1);
+_test_next:
+    block_free(&p); block_free(&x); block_free(&y1); block_free(&y2);
+    cra_close(&e);
+    return failures;
+}
+
+static bool cra_reset_to_x(struct cra_case *c)
+{
+    struct block_index *x = block_map_find(&c->e.ms.map_block_index, &c->xh);
+    struct block_index *y = block_map_find(&c->e.ms.map_block_index, &c->y2h);
+    if (!x || !y || !active_chain_move_window_tip(&c->e.ms.chain_active, x))
+        return false;
+    c->e.ms.pindex_best_header = y;
+    return true;
+}
+
+static int cra_test_work(bool equal)
+{
+    int failures = 0;
+    struct cra_case c = {0};
+    ASSERT(cra_case_open(&c));
+    ASSERT(cra_reset_to_x(&c));
+    struct block_index *x = active_chain_cached_tip(&c.e.ms.chain_active);
+    struct block_index *y = c.e.ms.pindex_best_header;
+    y->nChainWork = equal ? x->nChainWork : x->pprev->nChainWork;
+    uint64_t before = header_admit_adoption_count();
+    ASSERT(header_admit_adopt_heavier_fork(&c.e.ms, progress_store_db(), 4));
+    ASSERT(active_chain_cached_tip(&c.e.ms.chain_active) == x);
+    ASSERT(header_admit_adoption_count() == before);
+_test_next:
+    cra_case_close(&c);
+    return failures;
+}
+
+static int cra_test_equal_work(void)
+{
+    printf("\n=== chain_reorg_adoption: equal work does not adopt ===\n");
+    return cra_test_work(true);
+}
+
+static int cra_test_lower_work(void)
+{
+    printf("\n=== chain_reorg_adoption: lower work does not adopt ===\n");
+    return cra_test_work(false);
+}
+
+static int cra_test_failed_fork(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: failed fork does not adopt ===\n");
+    struct cra_case c = {0};
+    ASSERT(cra_case_open(&c));
+    ASSERT(cra_reset_to_x(&c));
+    struct block_index *x = active_chain_cached_tip(&c.e.ms.chain_active);
+    struct block_index *y = block_map_find(&c.e.ms.map_block_index, &c.y1h);
+    ASSERT(y != NULL);
+    y->nStatus |= BLOCK_FAILED_VALID;
+    uint64_t before = header_admit_adoption_count();
+    ASSERT(header_admit_adopt_heavier_fork(&c.e.ms, progress_store_db(), 4));
+    ASSERT(active_chain_cached_tip(&c.e.ms.chain_active) == x);
+    ASSERT(header_admit_adoption_count() == before);
+_test_next:
+    cra_case_close(&c);
+    return failures;
+}
+
+static bool cra_make_branch(struct cra_env *e, struct block *blocks,
+                            struct uint256 *hashes, int count,
+                            const struct uint256 *parent, uint8_t salt)
+{
+    for (int i = 0; i < count; i++) {
+        const struct uint256 *prev = i ? &hashes[i - 1] : parent;
+        if (!cra_build(&blocks[i], i + 2, prev, e->cp, salt)) return false;
+        block_get_hash(&blocks[i], &hashes[i]);
+    }
+    return true;
+}
+
+static bool cra_ingest_branch(struct cra_env *e, struct block *blocks, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!cra_ingest(e, &blocks[i], "branch")) return false;
+    return true;
+}
+
+static bool cra_headers_branch(struct cra_env *e, struct block *blocks, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!cra_header(e, &blocks[i], "fork")) return false;
+    return true;
+}
+
+static int cra_test_finality(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: below finality does not adopt ===\n");
+    enum { NX = ZCL_FINALITY_DEPTH + 1, NY = NX + 1 };
+    struct cra_env e = {0};
+    struct block p = {0}, x[NX] = {0}, y[NY] = {0};
+    struct uint256 ph, xh[NX], yh[NY];
+    ASSERT(cra_open(&e));
+    ASSERT(cra_build(&p, 1, &e.cp->consensus.hashGenesisBlock, e.cp, 0));
+    block_get_hash(&p, &ph);
+    ASSERT(cra_ingest(&e, &p, "P"));
+    ASSERT(cra_make_branch(&e, x, xh, NX, &ph, 0));
+    ASSERT(cra_ingest_branch(&e, x, NX));
+    cra_drain(&e);
+    ASSERT(cra_tip_is(&e, &xh[NX - 1], NX + 1));
+    ASSERT(cra_make_branch(&e, y, yh, NY, &ph, 1));
+    ASSERT(cra_headers_branch(&e, y, NY));
+    uint64_t before = header_admit_adoption_count();
+    ASSERT(cra_ingest_branch(&e, y, NY));
+    cra_drain(&e);
+    ASSERT(cra_tip_is(&e, &xh[NX - 1], NX + 1));
+    ASSERT(header_admit_adoption_count() == before);
+_test_next:
+    block_free(&p);
+    for (int i = 0; i < NX; i++) block_free(&x[i]);
+    for (int i = 0; i < NY; i++) block_free(&y[i]);
+    cra_close(&e);
+    return failures;
+}
+
+static int cra_test_long_fork(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: four blocks displace three ===\n");
+    struct cra_env e = {0};
+    struct block p = {0}, x[3] = {0}, y[4] = {0};
+    struct uint256 ph, xh[3], yh[4];
+    ASSERT(cra_open(&e));
+    ASSERT(cra_build(&p, 1, &e.cp->consensus.hashGenesisBlock, e.cp, 0));
+    block_get_hash(&p, &ph);
+    ASSERT(cra_ingest(&e, &p, "P"));
+    ASSERT(cra_make_branch(&e, x, xh, 3, &ph, 0));
+    ASSERT(cra_ingest_branch(&e, x, 3));
+    cra_drain(&e);
+    ASSERT(cra_tip_is(&e, &xh[2], 4));
+    ASSERT(cra_make_branch(&e, y, yh, 4, &ph, 1));
+    ASSERT(cra_headers_branch(&e, y, 4));
+    ASSERT(cra_ingest_branch(&e, y, 4));
+    cra_drain(&e);
+    ASSERT(cra_tip_is(&e, &yh[3], 5));
+    ASSERT(stage_cursor_persisted(progress_store_db(), "utxo_apply",
+                                  "utxo_apply") == 6);
+_test_next:
+    block_free(&p);
+    for (int i = 0; i < 3; i++) block_free(&x[i]);
+    for (int i = 0; i < 4; i++) block_free(&y[i]);
+    cra_close(&e);
+    return failures;
+}
+
+int test_chain_reorg_adoption(void);
+int test_chain_reorg_adoption(void)
+{
+    int failures = cra_test_adoption();
+    failures += cra_test_coins();
+    failures += cra_test_no_repeat();
+    failures += cra_test_missing_body();
+    failures += cra_test_equal_work();
+    failures += cra_test_lower_work();
+    failures += cra_test_failed_fork();
+    failures += cra_test_finality();
+    failures += cra_test_long_fork();
     return failures;
 }

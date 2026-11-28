@@ -12,6 +12,8 @@
 #include <stdint.h>
 
 struct main_state;
+struct block_index *fork_point_below_tip(struct block_index *best_header,
+                                         struct block_index *tip);
 
 /* Rewind results below 0: nothing to rewind, or a target at/below a trusted
  * anchor the cursor has passed (logged); on REFUSED the caller ends the pass. */

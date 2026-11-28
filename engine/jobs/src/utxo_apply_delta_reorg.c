@@ -600,6 +600,17 @@ static bool utxo_apply_reorg_island_refuses(int fork, const char **reason)
     return refuse;
 }
 
+bool utxo_apply_reorg_gate(int cursor, int fork, const char **reason)
+{
+    int floor = utxo_apply_reorg_clamped_floor(cursor);
+    if (floor > 0 && fork < floor) {
+        if (reason) *reason = "below finality floor";
+        return false;
+    }
+    return reorg_is_allowed(cursor - 1, fork, reason) &&
+           !utxo_apply_reorg_island_refuses(fork, reason);
+}
+
 /* Emit the shared refusal side effects for a below-finality unwind refusal:
  * the EV_BLOCK_REJECTED event and the typed blocker. */
 static void utxo_apply_reorg_emit_refusal(int tip_h, int fork_h)
@@ -691,8 +702,7 @@ bool utxo_apply_reorg_unwind_if_needed(sqlite3 *db,
      * gated purely on this — there is no external engine to wait on. */
     {
         const char *reason = NULL;
-        if (!reorg_is_allowed(C - 1, fork, &reason) ||
-            utxo_apply_reorg_island_refuses(fork, &reason)) {
+        if (!utxo_apply_reorg_gate(C, fork, &reason)) {
             LOG_WARN("utxo_apply",
                 "[utxo_apply] reorg unwind refused below finality floor "
                 "tip=%d fork=%d depth=%d reason=%s (ZCL_FINALITY_DEPTH=%d)",

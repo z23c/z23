@@ -6,6 +6,7 @@
  * atomic header_admit_log + stage_cursor commit in progress.kv. */
 
 #include "jobs/header_admit_stage.h"
+#include "jobs/header_admit_adopt.h"
 
 #include "chain/chain.h"
 #include "chain/chainparams.h"
@@ -367,6 +368,13 @@ static bool rewind_forward_child_if_stale(sqlite3 *db, uint64_t cursor,
     return true;
 }
 
+static bool adopt_and_rewind_forward_child(sqlite3 *db, uint64_t cursor,
+                                           bool *rewound, bool *halt)
+{
+    return header_admit_adopt_heavier_fork(g_ms, db, cursor) &&
+           rewind_forward_child_if_stale(db, cursor, rewound, halt);
+}
+
 enum rewind_scan_rc {
     REWIND_SCAN_OK = 0,
     REWIND_SCAN_PREPARE_FAILED,
@@ -468,8 +476,8 @@ static bool rewind_cursor_if_active_chain_reorged(sqlite3 *db,
     }
 
     bool rewound_forward = false;
-    if (!rewind_forward_child_if_stale(db, cursor, &rewound_forward,
-                                      out_halt)) {
+    if (!adopt_and_rewind_forward_child(db, cursor, &rewound_forward,
+                                        out_halt)) {
         LOG_WARN("header_admit",
                  "[header_admit] forward-child stale audit failed "
                  "cursor=%llu",

@@ -25,6 +25,8 @@ struct block;
 struct main_state;
 struct stage;
 
+bool utxo_apply_reorg_gate(int cursor, int fork, const char **reason);
+
 /* One created/restored coin in a block delta. */
 struct delta_entry {
     struct uint256 txid;
