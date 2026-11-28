@@ -8,6 +8,7 @@
 #include "services/research_rules.h"
 #include "util/util.h"
 #include <stdio.h>
+#include <string.h>
 
 /* This is a chain parameter of the private research history: every peer build
  * and the release manifest must agree on it. Only the selected runtime copy
@@ -44,16 +45,38 @@ bool boot_ballot_catalog_consent_present(void)
     return digest != NULL;
 }
 
+bool boot_ballot_catalog_consent_profile(const struct chain_research_descriptor *profile)
+{
+    if (!profile || !profile->base || !profile->base->strDataDir) {
+        fprintf(stderr, "FATAL: invalid research profile descriptor\n");
+        return false;
+    }
+    if (strcmp(profile->base->strDataDir, "ironwood-research") &&
+        strcmp(profile->base->strDataDir, "ironwood-release2")) {
+        fprintf(stderr, "FATAL: unknown research profile identity\n");
+        return false;
+    }
+    if (!boot_ballot_catalog_consent_present()) {
+        fprintf(stderr, "%s\n", boot_ballot_catalog_consent_refusal);
+        return false;
+    }
+    if (!strcmp(profile->base->strDataDir, "ironwood-release2") &&
+        strcmp(GetArg("-testballotcatalog", ""),
+               "bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af")) {
+        fprintf(stderr, "FATAL: release-2 requires its selected ballot catalog\n");
+        return false;
+    }
+    return true;
+}
+
 bool boot_ballot_catalog_consent(const struct app_context *ctx)
 {
     if (!ctx) {
         fprintf(stderr, "FATAL: cannot configure ballot catalog without boot context\n");
         return false;
     }
-    if (ctx->testnet_profile && !boot_ballot_catalog_consent_present()) {
-        fprintf(stderr, "%s\n", boot_ballot_catalog_consent_refusal);
+    if (ctx->testnet_profile && !boot_ballot_catalog_consent_profile(ctx->testnet_profile))
         return false;
-    }
     return true;
 }
 
@@ -64,9 +87,18 @@ bool boot_ballot_catalog_load(struct app_context *ctx)
         fprintf(stderr, "FATAL: cannot configure ballot catalog without boot context\n");
         return false;
     }
+    ctx->ballot_catalog_pin_present = false;
+    if (ctx->testnet_profile && !boot_ballot_catalog_consent_profile(ctx->testnet_profile))
+        return false;
+    const struct chain_research_descriptor *active = chain_research_profile_current();
+    if (active && active->base && active->base->strDataDir &&
+        !strcmp(active->base->strDataDir, "ironwood-release2") &&
+        ctx->testnet_profile != active) {
+        fprintf(stderr, "FATAL: release-2 descriptor does not match selected profile\n");
+        return false;
+    }
     const char *digest = GetArg("-testballotcatalog", NULL);
     bool research = chain_research_profile_current() != NULL;
-    ctx->ballot_catalog_pin_present = false;
     if (!digest) {
         if (!research) return true;
         fprintf(stderr, "%s\n", boot_ballot_catalog_consent_refusal);

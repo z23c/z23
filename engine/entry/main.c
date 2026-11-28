@@ -1283,8 +1283,7 @@ static bool main_research_bind(const struct main_research_selection *research,
         fprintf(stderr, "Research profile config contains a conflicting network selector.\n");
         return false;
     }
-    if (research->profile && !boot_ballot_catalog_consent_present()) {
-        fprintf(stderr, "%s\n", boot_ballot_catalog_consent_refusal);
+    if (research->profile && !boot_ballot_catalog_consent_profile(research->profile)) {
         return false;
     }
 #if !defined(_WIN32)

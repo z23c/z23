@@ -117,6 +117,33 @@ static bool refusal_case(const char *dir, const char *arg, const char *cause)
         snapshot_equal(&before, &after);
 }
 
+/* A wrong release catalog must stop the real boot prologue before datadir
+ * or rule binding changes, even if a caller supplies a descriptor directly. */
+static bool release2_prologue_refusal(const char *dir)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        const struct chain_research_descriptor *rehearsal =
+            chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+        if (!rehearsal) _exit(2);
+        struct base_chain_params base = {28023, "ironwood-release2"};
+        struct chain_research_descriptor release = *rehearsal;
+        release.base = &base;
+        struct app_context boot = {0};
+        boot.datadir = dir;
+        boot.testnet_profile = &release;
+        const char *args[] = {"z23",
+            "-testballotcatalog=0000000000000000000000000000000000000000000000000000000000000000"};
+        ParseParameters(2, args);
+        _exit(!app_init(&boot) && !research_rules_binding() ? 0 : 1);
+    }
+    int status;
+    struct snapshot after = {0};
+    return child > 0 && waitpid(child, &status, 0) == child &&
+        WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        snapshot_tree(dir, "", &after) && after.count == 0;
+}
+
 static bool prologue_refusal(const char *dir)
 {
     pid_t child = fork();
@@ -243,9 +270,42 @@ static int binary_consent_case(bool existing, const char *pin)
     return refused && unchanged ? 0 : 1;
 }
 
+/* The production release-2 descriptor is not selected by this test: this
+ * fixture exercises the existing boot consent boundary before any writes. */
+static int release2_catalog_consent_cases(void)
+{
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    CHECK(rehearsal);
+    struct base_chain_params release_base = {28023, "ironwood-release2"};
+    struct chain_research_descriptor release = *rehearsal;
+    release.base = &release_base;
+    struct app_context local = {0};
+    local.testnet_profile = &release;
+    const char *selected[] = {"z23",
+        "-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af"};
+    ParseParameters(2, selected);
+    CHECK(boot_ballot_catalog_consent(&local));
+    const char *wrong[] = {"z23",
+        "-testballotcatalog=0000000000000000000000000000000000000000000000000000000000000000"};
+    ParseParameters(2, wrong);
+    CHECK(!boot_ballot_catalog_consent(&local));
+    local.ballot_catalog_pin_present = true;
+    CHECK(!boot_ballot_catalog_load(&local) && !local.ballot_catalog_pin_present);
+    CHECK(boot_ballot_catalog_consent_profile(rehearsal));
+    const char *missing[] = {"z23"};
+    ParseParameters(1, missing);
+    CHECK(!boot_ballot_catalog_consent(&local));
+    release_base.strDataDir = "unknown";
+    ParseParameters(2, selected);
+    CHECK(!boot_ballot_catalog_consent(&local));
+    return 0;
+}
+
 int test_boot_ballot_catalog(void)
 {
     CHECK(binary_fresh());
+    CHECK(release2_catalog_consent_cases() == 0);
     const char *pins[] = {NULL, "-notestballotcatalog", "-testballotcatalog=",
         "-testballotcatalog", "-testballotcatalog=123",
         "-testballotcatalog=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"};
@@ -287,6 +347,7 @@ int test_boot_ballot_catalog(void)
     char dir[512], ballots[600], path[720], digest[65], arg[96];
     CHECK(test_mkdtemp(dir, sizeof(dir), "boot_ballot"));
     CHECK(prologue_refusal(dir));
+    CHECK(release2_prologue_refusal(dir));
     CHECK(snprintf(ballots, sizeof(ballots), "%s/ballots", dir) > 0);
     CHECK(mkdir(ballots, 0700) == 0);
     ctx.datadir = dir;
