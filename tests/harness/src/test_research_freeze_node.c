@@ -22,6 +22,42 @@ static int rf_refused_ballot_is_prompt(struct rf_fixture *f)
     return 0;
 }
 
+/* Stop only this fixture's child, without allowing a clean SQLite shutdown. */
+static bool rf_unclean_restart(struct rf_fixture *f)
+{
+    pid_t pid = f->node.node;
+    if (pid <= 0 || kill(pid, SIGKILL) != 0) return false;
+    int status = 0;
+    pid_t reaped;
+    do { reaped = waitpid(pid, &status, 0); } while (reaped < 0 && errno == EINTR);
+    if (reaped != pid) return false;
+    f->node.node = 0;
+    rnf_signals_disarm();
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL &&
+        rf_start(f) && rf_ready(f);
+}
+
+static int rf_recover_ballot(struct rf_fixture *f, const char *cap, const char *freeze)
+{
+    const char *const tip[] = {"getbestblockhash", NULL};
+    const char *const ballot[] = {"getballotstatus", NULL};
+    char old_tip[128], old_ballot[RNF_RAW], raw[RNF_RAW];
+    RF_CHECK(rf_rpc(f, tip, old_tip, sizeof(old_tip)) == 0);
+    RF_CHECK(rf_rpc(f, ballot, old_ballot, sizeof(old_ballot)) == 0);
+    RF_CHECK(rf_unclean_restart(f));
+    RF_CHECK(rf_rpc(f, tip, raw, sizeof(raw)) == 0 && !strcmp(raw, old_tip));
+    RF_CHECK(rf_rpc(f, ballot, raw, sizeof(raw)) == 0 && !strcmp(raw, old_ballot));
+    struct json_value doc = {0};
+    RF_CHECK(json_read(&doc, raw, strlen(raw)));
+    const struct json_value *slots = json_get(&doc, "proposals");
+    const char *first = json_get_str(json_get(json_at(slots, 0), "phase_of_next_block"));
+    const char *second = json_get_str(json_get(json_at(slots, 1), "phase_of_next_block"));
+    bool expected = first && second && !strcmp(first, cap) && !strcmp(second, freeze);
+    json_free(&doc);
+    RF_CHECK(expected);
+    return 0;
+}
+
 static int rf_schedule(struct rf_fixture *f)
 {
     RF_CHECK(rf_height(f, 0));
@@ -40,7 +76,11 @@ static int rf_schedule(struct rf_fixture *f)
         RF_CHECK(rf_height(f, h));
         RF_CHECK(rf_status(f, h, h - 120 - (h >= 130), h == 140 ? "locked_in" : "voting"));
     }
-    RF_CHECK(rf_mine(f, 6, false));
+    RF_CHECK(rf_recover_ballot(f, "locked_in", "locked_in") == 0);
+    RF_CHECK(rf_mine(f, 2, false));
+    RF_CHECK(rf_height(f, 142));
+    RF_CHECK(rf_recover_ballot(f, "active", "locked_in") == 0);
+    RF_CHECK(rf_mine(f, 4, false));
     RF_CHECK(rf_height(f, 146));
     RF_CHECK(rf_status(f, 146, 19, "active"));
     return 0;
