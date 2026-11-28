@@ -67,12 +67,21 @@ struct zcl_result ironwood_bundle_authenticate_checked(
         tx->version_group_id != IRONWOOD_VERSION_GROUP_ID ||
         !tx->v6_wire.data || !tx->v6_wire.size)
         return ZCL_ERR(-1, "Missing checked v6 transaction or unauthenticated verification setup");
-    if (tx->num_vin == 1 && tx->vin && transaction_is_coinbase(tx) &&
-        (prevouts || prevout_count))
-        return ZCL_ERR(-1, "Coinbase bundle cannot have prevouts");
     struct v6_wire_view view;
     if (v6_core_parse(tx->v6_wire.data, tx->v6_wire.size, &view) != V6_WIRE_OK)
         return ZCL_ERR(-1, "Invalid complete v6 transaction frame");
+    if (view.inputs == 1 && (prevouts || prevout_count)) {
+        struct v6_wire_cursor cursor;
+        struct v6_span input;
+        static const uint8_t null_prevout[36] = {
+            [32] = 255, [33] = 255, [34] = 255, [35] = 255
+        };
+        if (!v6_core_cursor_init(&view, true, &cursor) ||
+            !v6_core_cursor_next(&cursor, &input) || input.size < sizeof null_prevout)
+            return ZCL_ERR(-1, "Cannot inspect coinbase prevout");
+        if (!memcmp(input.data, null_prevout, sizeof null_prevout))
+            return ZCL_ERR(-1, "Coinbase bundle cannot have prevouts");
+    }
     if (!view.ironwood.count || view.ironwood.count > SIZE_MAX / 32 ||
         view.ironwood.value_balance.size != 8 || view.ironwood.binding_signature.size != 64)
         return ZCL_ERR(-1, "Invalid or absent Ironwood bundle");
