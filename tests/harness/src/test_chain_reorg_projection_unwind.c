@@ -17,6 +17,7 @@
 #include "models/tx_index.h"
 #include "models/wallet_tx.h"
 #include "models/zslp_ledger.h"
+#include "models/zslp_validity.h"
 #include "services/explorer_unwind_service.h"
 #include "services/node_db_catchup_service.h"
 #include "services/state_auditor.h"
@@ -771,18 +772,23 @@ static bool pu_u2_seed(struct pu_fixture *f, struct node_db *ref,
                below ? 1 : 3) && pu_u2_adopt(f) && pu_u2_record(f);
 }
 
-static bool pu_u2_settle(struct pu_fixture *f, bool below)
+static bool pu_u2_catchup(struct pu_fixture *f, bool below)
 {
-    int expected = below ? 1 : 2;
-    if (!utxo_reorg_reconcile_consume(progress_store_db(), false) ||
-        node_db_sync_get_tip_height(&f->ndb) != expected ||
-        !active_chain_move_window_tip(&f->ms.chain_active, f->index[PU_UWIN2]))
+    if (!active_chain_move_window_tip(&f->ms.chain_active, f->index[PU_UWIN2]))
         return false;
     int indexed = node_db_catchup_service_run(&f->ndb, &f->ms.chain_active,
                                                NULL, f->netdir);
     return indexed == (below ? 3 : 2) &&
            pu_u2_fold_winner(&f->ndb, f, PU_UWIN1) &&
            pu_u2_fold_winner(&f->ndb, f, PU_UWIN2);
+}
+
+static bool pu_u2_settle(struct pu_fixture *f, bool below)
+{
+    int expected = below ? 1 : 2;
+    return utxo_reorg_reconcile_consume(progress_store_db(), false) &&
+           node_db_sync_get_tip_height(&f->ndb) == expected &&
+           pu_u2_catchup(f, below);
 }
 
 static bool pu_u2_catalogs_equal(struct node_db *a, struct node_db *b)
@@ -842,6 +848,14 @@ static int pu_u2_complete_case(const char *tag, const char *title,
     PU_CHECK("U2 complete fixture seeds real ZNAM and ZSLP rows",
              ready && pu_u2_expiry(&ref) > 0 &&
              pu_row_count(&ref, "zslp_validity", f.blocks[PU_U2].vtx[1].hash.data) == 1);
+    PU_CHECK("U2 ZSLP send is valid and present in both ledgers",
+             ready &&
+             zslp_validity_get(&ref, f.blocks[PU_U2].vtx[1].hash.data, NULL, 0) ==
+                 ZSLP_VALIDITY_VALID &&
+             zslp_validity_get(&f.ndb, f.blocks[PU_U2].vtx[1].hash.data, NULL, 0) ==
+                 ZSLP_VALIDITY_VALID &&
+             pu_row_count(&ref, "zslp_ledger", f.blocks[PU_U2].vtx[1].hash.data) == 1 &&
+             pu_row_count(&f.ndb, "zslp_ledger", f.blocks[PU_U2].vtx[1].hash.data) == 1);
     bool settled = ready && pu_u2_settle(&f, below);
     bool expiry = settled && pu_u2_expiry_equal(&f.ndb, &ref);
     PU_CHECK(title, expiry);
@@ -881,6 +895,29 @@ static bool pu_u2_winner_rows_equal(struct node_db *db, const char *table,
     return equal;
 }
 
+static bool pu_u2_winners_equal(struct pu_fixture *f)
+{
+    static const char *const tables[] = {
+        "transactions", "tx_outputs", "op_returns", "op_return_index"
+    };
+    for (int i = PU_UWIN1; i <= PU_UWIN2; i++) {
+        const uint8_t *id = f->blocks[i].vtx[0].hash.data;
+        for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]); t++)
+            if (pu_row_count(&f->ndb, tables[t], id) < 1 ||
+                !pu_u2_winner_rows_equal(&f->ndb, tables[t], id))
+                return false;
+    }
+    return true;
+}
+
+static bool pu_u2_loser_absent(struct pu_fixture *f)
+{
+    const uint8_t *id = f->blocks[PU_ULOSER].vtx[0].hash.data;
+    return pu_row_count(&f->ndb, "transactions", id) == 0 &&
+           pu_row_count(&f->ndb, "op_returns", id) == 0 &&
+           pu_row_count(&f->ndb, "op_return_index", id) == 0;
+}
+
 static int pu_u2_incomplete_case(void)
 {
     int failures = 0;
@@ -894,21 +931,32 @@ static int pu_u2_incomplete_case(void)
     bool ready = node_db_open(&ref, refpath) && pu_u2_seed(&f, &ref, true, true) &&
         sqlite3_exec(f.ndb.db, "DELETE FROM view_integrity WHERE height=0",
                      NULL, NULL, NULL) == SQLITE_OK;
-    bool settled = ready && pu_u2_settle(&f, true);
-    const uint8_t *loser = f.blocks[PU_ULOSER].vtx[0].hash.data;
-    const uint8_t *winner = f.blocks[PU_UWIN1].vtx[0].hash.data;
-    bool attached = settled && pu_attach_reference(&f.ndb, refpath);
+    bool unwound = ready && utxo_reorg_reconcile_consume(progress_store_db(), false) &&
+                   node_db_sync_get_tip_height(&f.ndb) == 1;
+    /* Independently indexed winner rows do not move the catchup cursor. */
+    bool winner_indexed = unwound &&
+        pu_index(&f.ndb, &f.blocks[PU_UWIN1], f.index[PU_UWIN1]) &&
+        pu_index(&f.ndb, &f.blocks[PU_UWIN2], f.index[PU_UWIN2]);
+    bool attached = winner_indexed && pu_attach_reference(&f.ndb, refpath);
     /* A prefix hole deliberately leaves mutable overlays unchanged. */
+    PU_CHECK("U2 incomplete prefix boundary rows before reopen",
+             attached && node_db_sync_get_tip_height(&f.ndb) == 1 &&
+             pu_u2_loser_absent(&f) && pu_u2_winners_equal(&f));
+    if (attached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    if (ref.open) node_db_close(&ref);
+    if (f.ndb.open) node_db_close(&f.ndb);
+    bool reopened = node_db_open(&f.ndb, f.dbpath) && node_db_open(&ref, refpath);
+    bool reattached = reopened && pu_attach_reference(&f.ndb, refpath);
+    PU_CHECK("U2 incomplete prefix boundary rows after reopen",
+             reattached && node_db_sync_get_tip_height(&f.ndb) == 1 &&
+             pu_u2_loser_absent(&f) && pu_u2_winners_equal(&f));
+    if (reattached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    bool settled = reattached && pu_u2_catchup(&f, true);
+    attached = settled && pu_attach_reference(&f.ndb, refpath);
     PU_CHECK("U2 incomplete prefix removes loser and preserves cursor",
-             settled && pu_row_count(&f.ndb, "transactions", loser) == 0 &&
-             pu_row_count(&f.ndb, "op_returns", loser) == 0 &&
-             pu_row_count(&f.ndb, "op_return_index", loser) == 0 &&
-             node_db_sync_get_tip_height(&f.ndb) == 4);
+             settled && pu_u2_loser_absent(&f) && node_db_sync_get_tip_height(&f.ndb) == 4);
     PU_CHECK("U2 incomplete prefix winner rows equal reference",
-             attached && pu_u2_winner_rows_equal(&f.ndb, "transactions", winner) &&
-             pu_u2_winner_rows_equal(&f.ndb, "tx_outputs", winner) &&
-             pu_u2_winner_rows_equal(&f.ndb, "op_returns", winner) &&
-             pu_u2_winner_rows_equal(&f.ndb, "op_return_index", winner));
+             attached && pu_u2_winners_equal(&f));
     if (attached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
     if (ref.open) node_db_close(&ref);
     pu_close(&f);
