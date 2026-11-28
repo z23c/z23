@@ -657,10 +657,6 @@ static bool utxo_apply_record_reconcile(sqlite3 *db, struct main_state *ms,
     }
     struct block_index *walk = last;
     while (walk && walk->nHeight > fork) {
-        if (block_has_any_failure(walk)) {
-            LOG_INFO("utxo_apply", "reconcile record skipped failed h=%d", walk->nHeight);
-            return true;
-        }
         if (walk->nHeight == fork + 1) break;
         walk = walk->pprev;
     }

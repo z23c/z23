@@ -261,6 +261,19 @@ static bool full_fold_gap_is_lookahead_only(sqlite3 *pdb, int32_t target,
     return true;
 }
 
+/* Explain why the attempted trailing-drain publication did not advance H*. */
+static void full_fold_log_unpublished(sqlite3 *pdb, int32_t target, int32_t hstar)
+{
+    bool pending = false;
+    progress_store_tx_lock();
+    bool read_ok = utxo_reorg_record_pending(pdb, &pending);
+    progress_store_tx_unlock();
+    fprintf(stderr, "[full-fold] trailing drain: tip was NOT published "
+            "target h=%d H*=%d reason=%s\n", target, hstar,
+            !read_ok ? "reconcile record unreadable" :
+            pending ? "pending reconcile record" : "short gap");
+}
+
 /* Drive the trailing tip_finalize stage to the fold target before the tip
  * bundle export.
  *
@@ -320,14 +333,7 @@ bool boot_full_fold_drain_trailing(struct chain_activation_controller *ctl,
                 "target h=%d as the trusted tip (lookahead-only gap); H*=%d\n",
                 target, hstar);
     } else {
-        bool pending = false;
-        progress_store_tx_lock();
-        bool read_ok = utxo_reorg_record_pending(pdb, &pending);
-        progress_store_tx_unlock();
-        fprintf(stderr, "[full-fold] trailing drain: tip was NOT published "
-                "target h=%d H*=%d reason=%s\n", target, hstar,
-                !read_ok ? "reconcile record unreadable" :
-                pending ? "pending reconcile record" : "short gap");
+        full_fold_log_unpublished(pdb, target, hstar);
     }
     return hstar == target;
 }

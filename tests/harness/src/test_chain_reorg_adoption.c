@@ -686,39 +686,6 @@ _test_next:
     return failures;
 }
 
-static int cra_test_failed_tip_no_reconcile(void)
-{
-    int failures = 0;
-    printf("\n=== chain_reorg_adoption: failed displaced tip is not reconciled ===\n");
-    struct cra_env e = {0};
-    struct block p = {0}, x = {0}, y1 = {0}, y2 = {0};
-    struct uint256 ph, xh, y1h, y2h;
-    struct cra_hook_capture cap = {0};
-    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
-    ASSERT(cra_open(&e));
-    ASSERT(cra_initial_chain(&e, &p, &x, &ph, &xh));
-    ASSERT(cra_build(&y1, 2, &ph, e.cp, 1));
-    block_get_hash(&y1, &y1h);
-    ASSERT(cra_build(&y2, 3, &y1h, e.cp, 1));
-    block_get_hash(&y2, &y2h);
-    ASSERT(cra_header(&e, &y1, "Y1"));
-    ASSERT(cra_header(&e, &y2, "Y2"));
-    ASSERT(cra_ingest(&e, &y1, "Y1"));
-    struct block_index *old = block_map_find(&e.ms.map_block_index, &xh);
-    ASSERT(old != NULL);
-    old->nStatus |= BLOCK_FAILED_VALID;
-    uint64_t before = utxo_apply_stage_reorg_unwound_total();
-    ASSERT(cra_ingest(&e, &y2, "Y2"));
-    cra_drain(&e);
-    ASSERT(utxo_apply_stage_reorg_unwound_total() > before);
-    ASSERT(cap.calls == 0);
-_test_next:
-    utxo_reorg_reconcile_bind(NULL, NULL);
-    block_free(&p); block_free(&x); block_free(&y1); block_free(&y2);
-    cra_close(&e);
-    return failures;
-}
-
 static int cra_test_boot_order(void)
 {
     int failures = 0;
@@ -1472,7 +1439,9 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_reconcile_retry();
     failures += cra_test_entry_gate();
     failures += cra_test_unbound_no_record();
-    failures += cra_test_failed_tip_no_reconcile();
+    failures += cra_test_failed_tip_reconciled();
+    failures += cra_test_failed_descendant_reconciled();
+    failures += cra_test_invalidation_repeat();
     failures += cra_test_boot_order();
     failures += cra_test_write_failure();
     failures += cra_test_short_blob();
