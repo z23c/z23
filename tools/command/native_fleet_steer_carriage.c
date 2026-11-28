@@ -220,7 +220,7 @@ const char *zcl_fmc_presence_value(const char *name, long long last_seen, long l
         last_seen = rec.beat;
     if (last_seen < 0)
         return "none";
-    return now - last_seen <= 120 ? "fresh" : "stale";
+    return now - last_seen < 120 ? "fresh" : "stale";
 }
 
 static const char *carriage_text(const struct json_value *v, const char *key)

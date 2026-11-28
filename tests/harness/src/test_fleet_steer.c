@@ -54,6 +54,7 @@ static bool fmx_projection_prepare(void)
 void zcl_fleet_steer_test_set_before_history_copy(void (*hook)(void));
 #endif
 bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
+const char *zcl_fmc_presence_value(const char *name, long long last_seen, long long now);
 
 #include <limits.h>
 #include <stdio.h>
@@ -4009,6 +4010,8 @@ static int fmx_t_send_presence_records(void)
         char gid[64], signer[65], role[33];
         fmx_isolate("send_presence_records");
         fmx_prime_mail();
+        ASSERT_STR_EQ(zcl_fmc_presence_value("boundary-worker", 880, 1000), "stale");
+        ASSERT_STR_EQ(zcl_fmc_presence_value("boundary-worker", 881, 1000), "fresh");
         ASSERT(fmx_plant_roster(signer));
         ASSERT(fmx_mint("send", gid, sizeof(gid)));
         ASSERT(zcl_presence_receiver_role("local-ready", role, sizeof(role)));
