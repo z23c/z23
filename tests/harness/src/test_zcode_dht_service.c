@@ -6452,6 +6452,195 @@ static unsigned count_log_lines(FILE *file, const char *needle,
   return count;
 }
 
+size_t boot_zcode_dht_test_flush(
+    void (*after_dequeue)(void *), void (*send)(void *), void *context,
+    uint64_t *drops);
+
+struct stop_flush_test {
+  struct vcs_zcode_dht_service *service;
+  unsigned send_calls;
+  bool ticked;
+};
+
+static void stop_after_dequeue(void *context) {
+  struct stop_flush_test *test = context;
+  struct retry_observation observation = {.now = test_time(90000)};
+  test->ticked = boot_zcode_dht_service_apply(retry_tick_service, &observation);
+}
+
+static void stop_count_send(void *context) {
+  struct stop_flush_test *test = context;
+  test->send_calls++;
+}
+
+static int test_expiry_dequeued_frame(void) {
+  int failures = 0;
+  TEST("zcode dht service: dequeued frame is dropped when service stops") {
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "stopped_send");
+    uint8_t genesis[32], noise[32];
+    memset(genesis, 0x11, sizeof(genesis));
+    memset(noise, 0x22, sizeof(noise));
+    ASSERT(fixture_identity(dir, 0x61, genesis, noise));
+    struct vcs_zcode_dht_service *s = fixture_service(dir, genesis, noise);
+    ASSERT(s != NULL);
+    s->outbound[0].used = true;
+    s->outbound[0].peer_id = 7;
+    s->outbound[0].len = 1;
+    s->outbound_count = 1;
+    struct stop_flush_test test = {.service = s};
+    uint64_t drops = 0;
+    boot_zcode_dht_test_adopt(s, NULL);
+    size_t sent = boot_zcode_dht_test_flush(stop_after_dequeue, stop_count_send,
+                                            &test, &drops);
+    struct json_value status = {0};
+    bool status_ok = boot_zcode_dht_dump_state_json(&status, "status");
+    const struct json_value *counter = json_get(&status, "frames_dropped_stopped");
+    int64_t visible_drops = counter && counter->type == JSON_INT
+                                ? json_get_int(counter) : -1;
+    json_free(&status);
+    boot_zcode_dht_test_adopt(NULL, NULL);
+    vcs_zcode_dht_service_free(s, test_time(90000));
+    cleanup_fixture(dir);
+    ASSERT(test.ticked);
+    ASSERT_EQ(test.send_calls, 0);
+    ASSERT_EQ(sent, 0);
+    ASSERT_EQ(drops, 1);
+    ASSERT(status_ok);
+    ASSERT_EQ(visible_drops, 1);
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
+static int test_expiry_prior_response(void) {
+  int failures = 0;
+  TEST("zcode dht service: expiry dominates earlier lookup responses") {
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "stopped_lookup");
+    uint8_t genesis[32], noise[32];
+    memset(genesis, 0x11, sizeof(genesis));
+    memset(noise, 0x22, sizeof(noise));
+    ASSERT(fixture_identity(dir, 0x61, genesis, noise));
+    struct vcs_zcode_dht_service *s = fixture_service(dir, genesis, noise);
+    ASSERT(s != NULL);
+    struct service_lookup *l = &s->lookups[0];
+    l->used = true;
+    l->id = 42;
+    l->queries_pending = 1;
+    memset(l->target, 0x77, 32);
+    memset(l->candidates[0].node_id, 0x55, 32);
+    l->candidates[0].used = true;
+    l->candidates[0].state = VCS_ZCODE_DHT_CANDIDATE_RESPONDED;
+    l->candidate_count = 1;
+    s->queries[0].used = true;
+    s->queries[0].kind = QUERY_LOOKUP;
+    s->queries[0].lookup_id = 42;
+    s->queries[0].deadline_mono = 90099;
+    s->record_operations[0].used = true;
+    s->record_operations[0].id = 44;
+    s->record_operations[0].state = VCS_ZCODE_DHT_RECORD_OPERATION_PENDING;
+    s->queries[1].used = true;
+    s->queries[1].kind = QUERY_RECORD_LOOKUP;
+    s->queries[1].record_operation_id = 44;
+    s->queries[1].deadline_mono = 90099;
+    s->discoveries[0].used = true;
+    s->discoveries[0].id = 45;
+    s->discoveries[0].lookup_id = 42;
+    s->discoveries[0].phase = SERVICE_RECORD_DISCOVERY_ROUTING;
+    s->discoveries[0].state = VCS_ZCODE_DHT_RECORD_OPERATION_PENDING;
+    s->discoveries[0].deadline_mono = 90100;
+    vcs_zcode_dht_service_tick(s, test_time(90000));
+    enum vcs_zcode_dht_lookup_termination termination = l->termination;
+    enum vcs_zcode_dht_record_operation_state record =
+        s->record_operations[0].state;
+    enum vcs_zcode_dht_record_operation_state discovery =
+        s->discoveries[0].state;
+    vcs_zcode_dht_lookup_assess(s, l);
+    enum vcs_zcode_dht_lookup_termination after_callback = l->termination;
+    struct vcs_zcode_dht_record_discovery_result discovery_result;
+    bool polled = vcs_zcode_dht_service_record_discovery_poll(
+        s, 45, test_time(90000), &discovery_result);
+    vcs_zcode_dht_service_free(s, test_time(90000));
+    cleanup_fixture(dir);
+    ASSERT_EQ(termination, VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT);
+    ASSERT_EQ(record, VCS_ZCODE_DHT_RECORD_OPERATION_TIMEOUT);
+    ASSERT_EQ(discovery, VCS_ZCODE_DHT_RECORD_OPERATION_REJECTED);
+    ASSERT_EQ(after_callback, termination);
+    ASSERT(polled);
+    ASSERT_EQ(discovery_result.state, VCS_ZCODE_DHT_RECORD_OPERATION_REJECTED);
+    ASSERT_EQ(discovery_result.routing_termination,
+              VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT);
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
+static bool stop_order_observed;
+static void stop_order_queries(struct vcs_zcode_dht_service *s,
+                               struct vcs_zcode_dht_time now) {
+  (void)now;
+  stop_order_observed = s->delegation_stopping && s->lookups[0].completed &&
+      s->lookups[0].termination ==
+          VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT;
+}
+
+static size_t stop_order_pending(struct vcs_zcode_dht_service *s,
+                                 struct vcs_zcode_dht_time now) {
+  (void)s;
+  (void)now;
+  return 0;
+}
+
+static bool stop_order_verify(
+    struct vcs_zcode_dht_service *s,
+    const struct vcs_zcode_dht_service_params *params) {
+  (void)s;
+  (void)params;
+  return false;
+}
+
+static int test_expiry_order_and_assessment_guard(void) {
+  int failures = 0;
+  TEST("zcode dht service: stop terminates lookup before expiring queries") {
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "stop_order");
+    uint8_t genesis[32], noise[32];
+    memset(genesis, 0x11, sizeof(genesis));
+    memset(noise, 0x22, sizeof(noise));
+    ASSERT(fixture_identity(dir, 0x61, genesis, noise));
+    struct vcs_zcode_dht_service *s = fixture_service(dir, genesis, noise);
+    ASSERT(s != NULL);
+    s->lookups[0].used = true;
+    s->lookups[0].id = 99;
+    s->lookups[0].queries_pending = 1;
+    s->lookups[0].candidate_count = 1;
+    s->lookups[0].candidates[0].state = VCS_ZCODE_DHT_CANDIDATE_RESPONDED;
+    stop_order_observed = false;
+    vcs_zcode_dht_service_lifecycle_tick(
+        s, test_time(90000), stop_order_queries, stop_order_pending,
+        stop_order_verify);
+    bool ordered = stop_order_observed;
+    s->lookups[1].used = true;
+    s->lookups[1].queries_pending = 1;
+    s->lookups[1].candidate_count = 1;
+    s->lookups[1].candidates[0].state = VCS_ZCODE_DHT_CANDIDATE_RESPONDED;
+    vcs_zcode_dht_lookup_assess(s, &s->lookups[1]);
+    bool guarded = s->lookups[1].completed &&
+        s->lookups[1].termination ==
+            VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT;
+    vcs_zcode_dht_service_free(s, test_time(90000));
+    cleanup_fixture(dir);
+    ASSERT(ordered);
+    ASSERT(guarded);
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
 static int test_own_delegation_warnings(void) {
   int failures = 0;
   TEST("zcode dht service: deadline warnings are once per loaded document") {
@@ -6654,6 +6843,9 @@ _test_next:
 int test_zcode_dht_service(void) {
   int failures = test_disabled_diagnostics();
   failures += test_own_delegation_expires_during_tick();
+  failures += test_expiry_prior_response();
+  failures += test_expiry_dequeued_frame();
+  failures += test_expiry_order_and_assessment_guard();
   failures += test_retry_after_own_expiry();
   failures += test_own_delegation_warnings();
   failures += test_expiry_views_and_identity();

@@ -588,7 +588,7 @@ void vcs_zcode_dht_service_free(struct vcs_zcode_dht_service *s,
 }
 
 bool vcs_zcode_dht_service_enabled(const struct vcs_zcode_dht_service *s) {
-  return s && s->enabled;
+  return s && s->enabled && !s->delegation_stopping;
 }
 
 /* Per-frame state shared by the handle_frame steps. Each step keeps the

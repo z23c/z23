@@ -38,10 +38,14 @@ static struct boot_svc_ctx *g_dht_svc;
 static uint64_t g_dht_generation;
 static uint64_t g_last_create_attempt_mono;
 static bool g_create_in_progress;
+static uint64_t g_dht_frames_dropped_stopped;
 #ifdef ZCL_TESTING
 static struct vcs_zcode_dht_service *(*g_test_retry_create)(
     void *, struct vcs_zcode_dht_time);
 static void *g_test_retry_context;
+static void (*g_test_after_dequeue)(void *);
+static void (*g_test_flush_send)(void *);
+static void *g_test_flush_context;
 #endif
 /* Episode flag for NONE-class scoring calls: set while a logged episode is
  * open, cleared by the next accepted frame. */
@@ -328,13 +332,33 @@ static size_t dht_flush_node(struct msg_processor *mp, struct p2p_node *node) {
   size_t wire_len = 0, sent = 0;
   for (;;) {
     dht_lock();
+    uint64_t generation = g_dht_generation;
     bool have = g_dht && vcs_zcode_dht_service_next_outbound(
                              g_dht, (uint64_t)node->id + 1, &peer, wire,
                              sizeof(wire), &wire_len);
     zcl_mutex_unlock(&g_dht_lock);
     if (!have || peer != (uint64_t)node->id + 1)
       break;
-    /* Socket/message-builder locks are strictly outside g_dht_lock. */
+#ifdef ZCL_TESTING
+    if (g_test_after_dequeue)
+      g_test_after_dequeue(g_test_flush_context);
+#endif
+    dht_lock();
+    bool active = g_dht && generation == g_dht_generation &&
+                  vcs_zcode_dht_service_enabled(g_dht);
+    if (!active)
+      g_dht_frames_dropped_stopped++;
+    zcl_mutex_unlock(&g_dht_lock);
+    if (!active)
+      continue;
+#ifdef ZCL_TESTING
+    if (g_test_flush_send)
+      g_test_flush_send(g_test_flush_context);
+    else
+#endif
+    /* Socket/message-builder locks stay outside g_dht_lock. A send which
+     * passed the final check before disable can still leave after disable;
+     * peers reject it once the signed delegation has expired. */
     dht_send(mp, node, wire, wire_len);
     sent++;
   }
@@ -927,6 +951,8 @@ bool boot_zcode_dht_dump_state_json(struct json_value *out, const char *key) {
   }
   dht_lock();
   boot_zcode_dht_status_json(out, g_dht);
+  json_push_kv_int(out, "frames_dropped_stopped",
+                   (int64_t)g_dht_frames_dropped_stopped);
   zcl_mutex_unlock(&g_dht_lock);
   boot_zcode_dht_possession_append_json(
       out, (uint64_t)(platform_time_monotonic_ms() / 1000));
@@ -953,6 +979,22 @@ void boot_zcode_dht_shutdown(void) {
 }
 
 #ifdef ZCL_TESTING
+size_t boot_zcode_dht_test_flush(
+    void (*after_dequeue)(void *), void (*send)(void *), void *context,
+    uint64_t *drops) {
+  struct p2p_node node = {.id = 6};
+  g_test_after_dequeue = after_dequeue;
+  g_test_flush_send = send;
+  g_test_flush_context = context;
+  g_dht_frames_dropped_stopped = 0;
+  size_t sent = dht_flush_node(NULL, &node);
+  *drops = g_dht_frames_dropped_stopped;
+  g_test_after_dequeue = NULL;
+  g_test_flush_send = NULL;
+  g_test_flush_context = NULL;
+  return sent;
+}
+
 void boot_zcode_dht_test_retry(
     struct vcs_zcode_dht_service *(*create)(void *, struct vcs_zcode_dht_time),
     void *context, struct msg_processor *mp, struct boot_svc_ctx *svc,

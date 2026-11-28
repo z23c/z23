@@ -197,6 +197,8 @@ static void discovery_launch_child_queries(
     struct service_record_discovery *discovery,
     struct vcs_zcode_dht_time now)
 {
+  if (!service->enabled || service->delegation_stopping)
+    return;
   while (discovery->active_children < VCS_ZCODE_DHT_ALPHA &&
          discovery->successful_nodes < discovery->target_successes) {
     uint32_t at = discovery->node_count;
@@ -290,6 +292,7 @@ static void discovery_drive(struct vcs_zcode_dht_service *service,
     discovery->xor_progress = lookup->xor_progress;
     if (!lookup->completed)
       return;
+    discovery->routing_termination = lookup->termination;
     if (lookup->termination == VCS_ZCODE_DHT_TERMINATION_TIMEOUT ||
         lookup->termination ==
             VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT)
@@ -378,6 +381,7 @@ bool vcs_zcode_dht_service_record_discovery_poll(
     discovery_normalize_records(discovery);
   memset(out, 0, sizeof(*out));
   out->state = discovery->state;
+  out->routing_termination = discovery->routing_termination;
   out->truncated = discovery->truncated;
   out->incomplete = discovery->incomplete;
   out->routing_rounds = discovery->routing_rounds;

@@ -185,6 +185,12 @@ void vcs_zcode_dht_lookup_assess(struct vcs_zcode_dht_service *s,
                                  struct service_lookup *l) {
   if (!l || l->completed)
     return;
+  if (s && s->delegation_stopping) {
+    if (l->used)
+      vcs_zcode_dht_lookup_terminate(
+          s, l, VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT);
+    return;
+  }
   int target = vcs_zcode_dht_lookup_candidate_index(l, l->target);
   if (target >= 0 &&
       vcs_zcode_dht_lookup_candidate_authenticated(l->candidates[target].state)) {

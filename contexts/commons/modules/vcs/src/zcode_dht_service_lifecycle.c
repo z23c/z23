@@ -32,6 +32,22 @@ static void expire_lookups(struct vcs_zcode_dht_service *s) {
           s, &s->lookups[i], VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT);
 }
 
+static void expire_routing_discoveries(struct vcs_zcode_dht_service *s) {
+  for (size_t i = 0; i < VCS_ZCODE_DHT_SERVICE_MAX_RECORD_OPERATIONS; i++) {
+    struct service_record_discovery *d = &s->discoveries[i];
+    if (!d->used || d->state != VCS_ZCODE_DHT_RECORD_OPERATION_PENDING ||
+        d->phase != SERVICE_RECORD_DISCOVERY_ROUTING)
+      continue;
+    struct service_lookup *lookup = vcs_zcode_dht_lookup_find(s, d->lookup_id);
+    if (!lookup || lookup->termination !=
+                       VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT)
+      continue;
+    d->routing_termination = lookup->termination;
+    d->incomplete = true;
+    d->state = VCS_ZCODE_DHT_RECORD_OPERATION_REJECTED;
+  }
+}
+
 static void warn_deadline(struct vcs_zcode_dht_service *s, uint64_t remaining) {
   if (remaining <= 86400 && !s->delegation_warned_day) {
     s->delegation_warned_day = true;
@@ -63,6 +79,8 @@ void vcs_zcode_dht_service_lifecycle_tick(
     return;
   }
   s->delegation_stopping = true;
+  expire_lookups(s);
+  expire_routing_discoveries(s);
   expire_all_deadlines(s, now);
   expire_queries(s, now);
   if (expire_pending(s, now)) {
@@ -71,13 +89,12 @@ void vcs_zcode_dht_service_lifecycle_tick(
     s->persistence_dirty = true;
     s->persistence_generation++;
   }
-  expire_lookups(s);
+  memset(s->outbound, 0, sizeof(s->outbound));
+  s->outbound_count = 0;
   struct vcs_zcode_dht_service_params params = {.now = now};
   memcpy(params.local_noise_static, s->local_noise_static, 32);
   (void)verify(s, &params);
   s->enabled = false;
-  memset(s->outbound, 0, sizeof(s->outbound));
-  s->outbound_count = 0;
   LOG_WARN("vcs.zcode_dht",
            "delegation expired at %llu; run zcode.network.delegate",
            (unsigned long long)expiry);

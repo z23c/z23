@@ -266,6 +266,8 @@ struct vcs_zcode_dht_record_operation_result {
 
 struct vcs_zcode_dht_record_discovery_result {
   enum vcs_zcode_dht_record_operation_state state;
+  /* Local routing outcome, retained for a stopped in-flight discovery. */
+  enum vcs_zcode_dht_lookup_termination routing_termination;
   bool truncated;
   /* At least one routed responsible-node/page query could not complete.
    * Records remain useful partial evidence, never complete coverage. */

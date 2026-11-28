@@ -145,6 +145,7 @@ struct service_record_discovery {
   bool used, truncated, incomplete;
   uint64_t id, lookup_id, deadline_mono;
   enum vcs_zcode_dht_record_operation_state state;
+  enum vcs_zcode_dht_lookup_termination routing_termination;
   enum service_record_discovery_phase phase;
   struct vcs_zcode_dht_record_selector selector;
   uint32_t routing_rounds, xor_progress;
