@@ -885,7 +885,7 @@ bool db_sapling_note_clear_witness(struct node_db *ndb, const uint8_t txid[32],
     return ok;
 }
 
-struct sapling_witness_cursor {
+struct sapling_witness_cursor { // hardening-ok: SQLite keyset position, not a byte reader
     uint8_t txid[32];
     int64_t output_index;
     bool started;
