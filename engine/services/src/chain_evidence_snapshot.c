@@ -8,6 +8,7 @@
 // The _bounded sibling returns bool only to say "a lock was busy, no view".
 
 #include "services/chain_evidence_authority_service.h"
+#include "chain_evidence_reconstruct.h"
 #include "services/chain_evidence_persistence_service.h"
 
 #include "models/block.h"
@@ -302,6 +303,25 @@ bool chain_evidence_controller_snapshot_bounded(
 }
 
 /* Every node.db read of the snapshot, after the CSR tips are copied. */
+static bool private_genesis_view_incomplete(struct node_db *ndb,
+                                        const struct chain_evidence_controller_view *view)
+{
+    if (!cec_private_coverage_required())
+        return false; // raw-return-ok: private coverage rules apply only to the selected private profile
+    if (view->full_validation_origin == CEC_FULL_VALIDATION_ASSISTED_SNAPSHOT)
+        return cec_private_genesis_claim_stale(ndb);
+    if (view->state != CEC_FULLY_VALIDATED &&
+        view->full_validation_origin == CEC_FULL_VALIDATION_UNKNOWN &&
+        !view->snapshot_evidence.full_validation_complete &&
+        !view->active_tip_evidence.full_validation_complete)
+        return false;
+    return !view->has_active_tip_hash || !view->has_persisted_active_tip_hash ||
+           !cec_served_private_tip_is(view->persisted_active_tip_height, &view->persisted_active_tip_hash) ||
+           view->active_tip_height != view->persisted_active_tip_height ||
+           !u256_equal(&view->active_tip_hash, &view->persisted_active_tip_hash) ||
+           cec_private_genesis_claim_stale(ndb);
+}
+
 static void snapshot_fill_from_ndb(
     struct chain_evidence_controller *authority,
     struct chain_evidence_controller_view *out)
@@ -310,10 +330,16 @@ static void snapshot_fill_from_ndb(
      * mutating loader may clear/backfill stale freeze state and can submit a
      * DB-service write; doing that while a diagnostic holds sqlite3_db_mutex
      * self-deadlocks against the DB worker. Boot init owns those repairs. */
-    out->state = chain_evidence_controller_load_state_readonly(authority);
+    out->state = cec_load_durable_state(authority);
     snapshot_load_persisted_markers(authority->ndb, out);
     snapshot_load_persisted_enums(authority->ndb, out);
     snapshot_load_evidence_records(authority->ndb, out);
+    if (private_genesis_view_incomplete(authority->ndb, out)) {
+        out->active_tip_evidence.full_validation_complete = false;
+        out->snapshot_evidence.full_validation_complete = false;
+        out->full_validation_origin = CEC_FULL_VALIDATION_UNKNOWN;
+        if (out->state == CEC_FULLY_VALIDATED) out->state = CEC_BACKGROUND_VALIDATING;
+    }
     snprintf(out->contradiction_reason, sizeof(out->contradiction_reason),
              "%s", authority->contradiction_reason);
     snapshot_classify_tip_evidence(out);
@@ -336,9 +362,18 @@ static bool snapshot_fill(struct chain_evidence_controller *authority,
     /* Bounded: the whole node.db read section runs under a try-entered
      * connection mutex (recursive, so each read re-enters without waiting);
      * no PS or CSR lock is held here. */
-    if (bounded && !csr_ndb_try_enter(authority->ndb, &ndb_token).ok)
+    if ((bounded || cec_private_coverage_required()) && !csr_ndb_try_enter(authority->ndb, &ndb_token).ok)
         return false;  // raw-return-ok:busy connection mutex is the typed busy answer
     snapshot_fill_from_ndb(authority, out);
     csr_ndb_leave(ndb_token);
+    if (out->state == CEC_FULLY_VALIDATED && cec_private_coverage_required() &&
+        out->full_validation_origin == CEC_FULL_VALIDATION_GENESIS_HISTORY &&
+        !cec_live_tip_matches(authority, out->persisted_active_tip_height, &out->persisted_active_tip_hash)) {
+        out->state = CEC_BACKGROUND_VALIDATING;
+        out->active_tip_evidence.full_validation_complete = false;
+        out->snapshot_evidence.full_validation_complete = false;
+        out->full_validation_origin = CEC_FULL_VALIDATION_UNKNOWN;
+        snapshot_set_health_reason(out);
+    }
     return true;
 }

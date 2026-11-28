@@ -23,8 +23,12 @@
 #include "services/chain_evidence_authority_service.h"
 #include "util/log_macros.h"
 #include "services/chain_evidence_persistence_service.h"
+#include "services/bg_validation_service.h"
+#include "adapters/outbound/persistence/bg_validation_store_sqlite.h"
+#include "chain/chainparams.h"
 #include "chain_evidence_reconstruct.h"
 #include "jobs/reducer_frontier.h"
+#include "jobs/tip_finalize_stage.h"
 
 #include "models/database.h"
 #include "models/db_txn.h"
@@ -178,6 +182,75 @@ static enum chain_evidence_controller_state parse_state(const char *name)
     return CEC_EMPTY;
 }
 
+static bool cec_raw_state_full(struct node_db *ndb)
+{
+    char state[64] = {0};
+    size_t len = 0;
+    return node_db_state_get(ndb, "cec.sync_state", state, sizeof state - 1, &len) &&
+           parse_state(state) == CEC_FULLY_VALIDATED;
+}
+
+/* The key/value API reports the number of bytes copied. Read one byte
+ * beyond the expected width so a longer record cannot pass by its prefix. */
+static bool cec_read_private_marker(struct node_db *ndb, const char *key,
+                                    void *out, size_t width)
+{
+    uint8_t bytes[sizeof(struct uint256) + 1];
+    size_t len = 0;
+    if (width >= sizeof bytes ||
+        !node_db_state_get(ndb, key, bytes, width + 1, &len) || len != width)
+        return false; // raw-return-ok: absent or malformed private publication marker
+    memcpy(out, bytes, width);
+    return true;
+}
+
+static bool cec_clear_full_stamp(struct chain_evidence_controller *a, const char *key)
+{
+    struct chain_evidence_record rec = {0};
+    if (!chain_evidence_store_load(a->ndb, key, &rec).ok) {
+        bool present = true;
+        return node_db_state_contains(a->ndb, key, &present) && !present;
+    }
+    if (!rec.full_validation_complete)
+        return true;
+    rec.full_validation_complete = false;
+    return chain_evidence_store_persist(a, key, &rec).ok;
+}
+
+static bool cec_downgrade_stale_claim_locked(struct chain_evidence_controller *a)
+{
+    struct node_db_status status = {0};
+    node_db_get_status(a->ndb, &status);
+    if (status.tx_open)
+        return false; // raw-return-ok: avoid joining an unrelated transaction
+    __attribute__((cleanup(db_txn_auto_rollback)))
+    struct db_txn *txn = db_txn_begin(a->ndb, "cec.private_genesis_coverage");
+    if (!txn)
+        return false; // raw-return-ok: read projection withholds claim on retry
+    if (!cec_raw_state_full(a->ndb) || !cec_private_genesis_claim_stale(a->ndb))
+        return true;
+    return cec_clear_full_stamp(a, "cec.active_tip_evidence") &&
+           cec_clear_full_stamp(a, "cec.snapshot_evidence") &&
+           persist_i64(a, "cec.snapshot_validated", 0) &&
+           persist_i64(a, "cec.genesis_coverage_version", 0) &&
+           persist_i64(a, "cec.full_validation_origin", CEC_FULL_VALIDATION_UNKNOWN) &&
+           persist_state(a, CEC_BACKGROUND_VALIDATING) &&
+           db_txn_commit(txn);
+}
+
+static void cec_reconcile_private_coverage(struct chain_evidence_controller *a)
+{
+    if (!a->ndb || a->state != CEC_BACKGROUND_VALIDATING ||
+        !cec_raw_state_full(a->ndb) || !cec_private_genesis_claim_stale(a->ndb))
+        return;
+    chain_evidence_write_lock();
+    bool ok = cec_downgrade_stale_claim_locked(a);
+    chain_evidence_write_unlock();
+    if (!ok)
+        LOG_WARN("cec", "private validation coverage downgrade deferred");
+    (void)chain_evidence_controller_load_state_readonly(a);
+}
+
 void chain_evidence_controller_init(struct chain_evidence_controller *authority,
                          struct node_db *ndb,
                          struct chain_state_repository *csr)
@@ -189,6 +262,7 @@ void chain_evidence_controller_init(struct chain_evidence_controller *authority,
     authority->csr = csr ? csr : csr_instance();
     authority->state = CEC_EMPTY;
     (void)chain_evidence_controller_load_state(authority);
+    cec_reconcile_private_coverage(authority);
     cec_reconcile_startup(authority);
 }
 
@@ -218,7 +292,7 @@ void chain_evidence_controller_init_unloaded(
 }
 
 enum chain_evidence_controller_state
-chain_evidence_controller_load_state_readonly(
+cec_load_durable_state(
     struct chain_evidence_controller *authority)
 {
     char mode[64];
@@ -228,10 +302,15 @@ chain_evidence_controller_load_state_readonly(
         return CEC_EMPTY;
 
     memset(mode, 0, sizeof(mode));
+    if (cec_private_coverage_required())
+        authority->state = CEC_EMPTY;
     if (node_db_state_get(authority->ndb, "cec.sync_state",
                           mode, sizeof(mode) - 1, &len)) {
         mode[sizeof(mode) - 1] = '\0';
         authority->state = parse_state(mode);
+        if (authority->state == CEC_FULLY_VALIDATED &&
+            cec_private_genesis_claim_stale(authority->ndb))
+            authority->state = CEC_BACKGROUND_VALIDATING;
     }
 
     memset(authority->contradiction_reason, 0, sizeof(authority->contradiction_reason));
@@ -240,6 +319,53 @@ chain_evidence_controller_load_state_readonly(
                             sizeof(authority->contradiction_reason) - 1, &len);
 
     return authority->state;
+}
+
+/* This check may be called by observers already holding a database mutex.
+ * The bounded CSR snapshot never waits indefinitely for the reducer. */
+/* The reducer publishes height and hash together after durable finalization.
+ * Sample this leaf while the CEC database observation is still protected. */
+bool cec_served_private_tip_is(int64_t height, const struct uint256 *hash)
+{
+    int64_t finalized_height = -1;
+    struct uint256 finalized_hash;
+    return height >= 0 &&
+           tip_finalize_stage_authority_snapshot(&finalized_height, finalized_hash.data) &&
+           finalized_height == height && uint256_eq(&finalized_hash, hash);
+}
+
+bool cec_live_tip_matches(struct chain_evidence_controller *a, int64_t height,
+                          const struct uint256 *hash)
+{
+    struct chain_state_view live;
+    return csr_snapshot_bounded(a->csr, &live).ok && height >= 0 &&
+           live.tip_height == height && uint256_eq(&live.tip_hash, hash);
+}
+
+enum chain_evidence_controller_state chain_evidence_controller_load_state_readonly(
+    struct chain_evidence_controller *a)
+{
+    enum chain_evidence_controller_state state = cec_load_durable_state(a);
+    if (state != CEC_FULLY_VALIDATED || !cec_private_coverage_required())
+        return state;
+    struct uint256 tip = {0};
+    int64_t height = -1, origin = CEC_FULL_VALIDATION_UNKNOWN;
+    void *token = NULL;
+    if (!csr_ndb_try_enter(a->ndb, &token).ok) {
+        a->state = CEC_BACKGROUND_VALIDATING;
+        return a->state;
+    }
+    state = cec_load_durable_state(a);
+    bool genesis = cec_read_private_marker(a->ndb, "cec.full_validation_origin", &origin, sizeof origin) &&
+                   origin == CEC_FULL_VALIDATION_GENESIS_HISTORY;
+    bool has_tip = cec_read_private_marker(a->ndb, "cec.active_tip_height", &height, sizeof height) &&
+                   cec_read_private_marker(a->ndb, "cec.active_tip_hash", tip.data, sizeof tip.data) &&
+                   cec_served_private_tip_is(height, &tip);
+    csr_ndb_leave(token);
+    if (state == CEC_FULLY_VALIDATED && genesis &&
+        (!has_tip || !cec_live_tip_matches(a, height, &tip)))
+        a->state = CEC_BACKGROUND_VALIDATING;
+    return a->state;
 }
 
 enum chain_evidence_controller_state chain_evidence_controller_load_state(
@@ -881,11 +1007,95 @@ static bool cec_genesis_tip_evidence_unusable(
             active_tip_evidence->source_class != CEC_SOURCE_CLASS_LOCAL_IMPORT);
 }
 
+static bool cec_complete_private_cursor(const struct bg_validation_store_port *store,
+                                        int *progress)
+{
+    int64_t skips = -1, version = -1;
+    return store->load_progress(store->self, progress) && *progress >= 0 &&
+           store->load_coverage_version(store->self, &version) &&
+           version == BG_VALIDATION_PRIVATE_COVERAGE_VERSION &&
+           store->load_skips(store->self, &skips) && skips == 0;
+}
+
+/* The background service and CEC publish in separate transactions. Recheck
+ * the stored witness inside the CEC publication transaction. A missing
+ * record (including an interrupted background save) withholds the claim. */
+static bool cec_private_witness_matches_tip(struct node_db *ndb, struct uint256 *tip, bool require_served)
+{
+    struct bg_validation_store_port store;
+    int progress = -1, witness_height = -1;
+    int64_t witness_version = -1, tip_height = -1;
+    uint8_t witness_hash[32];
+    if (!bg_validation_store_sqlite_bind(ndb, &store) ||
+        !cec_complete_private_cursor(&store, &progress) ||
+        !store.load_witness(store.self, &witness_height, witness_hash, &witness_version))
+        return false; // raw-return-ok: missing durable prefix evidence
+    if (!cec_read_private_marker(ndb, "cec.active_tip_height", &tip_height, sizeof tip_height) ||
+        !cec_read_private_marker(ndb, "cec.active_tip_hash", tip->data, sizeof tip->data))
+        return false; // raw-return-ok: missing durable tip identity
+    return progress == witness_height &&
+           tip_height == witness_height &&
+           (!require_served || cec_served_private_tip_is(witness_height, tip)) &&
+           witness_version == BG_VALIDATION_PRIVATE_COVERAGE_VERSION &&
+           memcmp(tip->data, witness_hash, sizeof witness_hash) == 0;
+}
+
+bool cec_private_coverage_required(void)
+{
+    return bg_validation_expected_coverage_version(chain_params_get()) ==
+           BG_VALIDATION_PRIVATE_COVERAGE_VERSION;
+}
+
+static bool cec_nonzero_persisted_hash(struct node_db *ndb, const char *key)
+{
+    struct uint256 hash;
+    return cec_read_private_marker(ndb, key, hash.data, sizeof hash.data) &&
+           u256_nonzero(&hash);
+}
+
+static bool cec_private_assisted_publication_valid(struct node_db *ndb)
+{
+    struct chain_evidence_record rec = {0};
+    int64_t validated = 0, anchor_height = -1;
+    return cec_read_private_marker(ndb, "cec.snapshot_validated", &validated, sizeof validated) &&
+           validated == 1 &&
+           cec_read_private_marker(ndb, "cec.snapshot_anchor_height", &anchor_height, sizeof anchor_height) &&
+           anchor_height >= 0 &&
+           cec_nonzero_persisted_hash(ndb, "cec.snapshot_anchor_hash") &&
+           cec_nonzero_persisted_hash(ndb, "cec.snapshot_utxo_sha3") &&
+           chain_evidence_store_load(ndb, "cec.snapshot_evidence", &rec).ok &&
+           rec.full_validation_complete && chain_evidence_record_has_snapshot_required(&rec);
+}
+
+/* A private genesis claim earns its version in the CEC transaction. A
+ * newer BG cursor alone cannot upgrade a previously published claim. */
+bool cec_private_genesis_claim_stale(struct node_db *ndb)
+{
+    int64_t origin = CEC_FULL_VALIDATION_UNKNOWN;
+    int64_t version = 0;
+    struct uint256 witness_tip, published_tip;
+    if (!cec_private_coverage_required())
+        return false; // raw-return-ok: private coverage rules apply only to the selected private profile
+    if (cec_read_private_marker(ndb, "cec.full_validation_origin", &origin, sizeof origin) &&
+        origin == CEC_FULL_VALIDATION_ASSISTED_SNAPSHOT)
+        return !cec_private_assisted_publication_valid(ndb);
+    return origin != CEC_FULL_VALIDATION_GENESIS_HISTORY ||
+           !cec_read_private_marker(ndb, "cec.genesis_coverage_version", &version, sizeof version) ||
+           version != BG_VALIDATION_PRIVATE_COVERAGE_VERSION ||
+           !cec_private_witness_matches_tip(ndb, &witness_tip, false) ||
+           !cec_read_private_marker(ndb, "cec.genesis_coverage_tip", published_tip.data, sizeof published_tip.data) ||
+           !uint256_eq(&published_tip, &witness_tip);
+}
+
 static bool cec_persist_genesis_fully_validated(
     struct chain_evidence_controller *authority,
-    const struct uint256 *utxo_sha3,
+    const struct uint256 *utxo_sha3, const struct uint256 *private_tip,
     const struct chain_evidence_record *active_tip_evidence)
 {
+    if (private_tip &&
+        (!persist_i64(authority, "cec.genesis_coverage_version", BG_VALIDATION_PRIVATE_COVERAGE_VERSION) ||
+         !persist_blob(authority, "cec.genesis_coverage_tip", private_tip->data, sizeof private_tip->data)))
+        return false; // raw-return-ok: enclosing publication rolls back
     return persist_blob(authority, "cec.full_history_utxo_sha3",
                         utxo_sha3->data, 32) &&
            chain_evidence_store_persist(
@@ -898,6 +1108,7 @@ static bool cec_persist_genesis_fully_validated(
 enum cec_genesis_mark_outcome {
     CEC_GENESIS_MARK_OK,
     CEC_GENESIS_MARK_TIP_MOVED,
+    CEC_GENESIS_MARK_INCOMPLETE,
     CEC_GENESIS_MARK_UNUSABLE,
     CEC_GENESIS_MARK_PERSIST,
 };
@@ -913,6 +1124,21 @@ static bool cec_persisted_tip_is(struct chain_evidence_controller *authority,
            memcmp(persisted, tip_hash->data, sizeof(persisted)) == 0;
 }
 
+static enum cec_genesis_mark_outcome cec_stamp_genesis_tip(
+    struct chain_evidence_controller *authority, const struct uint256 *utxo_sha3,
+    const struct uint256 *private_tip)
+{
+    struct chain_evidence_record rec = {0};
+    struct zcl_result loaded = chain_evidence_store_load(
+        authority->ndb, "cec.active_tip_evidence", &rec);
+    if (cec_genesis_tip_evidence_unusable(&loaded, &rec))
+        return CEC_GENESIS_MARK_UNUSABLE;
+    rec.full_validation_complete = true;
+    if (!cec_persist_genesis_fully_validated(authority, utxo_sha3, private_tip, &rec))
+        return CEC_GENESIS_MARK_PERSIST;
+    return CEC_GENESIS_MARK_OK;
+}
+
 /* The genesis publication read-check-write in ONE transaction, so the record
  * it checks is the record it stamps. With `tip_hash` the persisted active
  * tip must still name it, else TIP_MOVED (retryable: nothing is written and
@@ -926,7 +1152,8 @@ static enum cec_genesis_mark_outcome cec_mark_genesis_locked(
     node_db_get_status(authority->ndb, &st);
     /* Tip-bound publication never joins another writer's transaction (see
      * the evidence write lock order in the header): refuse, retry later. */
-    if (tip_hash && st.tx_open)
+    bool private = cec_private_coverage_required();
+    if ((private || tip_hash) && st.tx_open)
         return CEC_GENESIS_MARK_PERSIST;
     __attribute__((cleanup(db_txn_auto_rollback)))
     struct db_txn *txn = NULL;
@@ -936,15 +1163,12 @@ static enum cec_genesis_mark_outcome cec_mark_genesis_locked(
         return CEC_GENESIS_MARK_PERSIST;
     if (tip_hash && !cec_persisted_tip_is(authority, tip_hash))
         return CEC_GENESIS_MARK_TIP_MOVED;
-    struct chain_evidence_record rec;
-    memset(&rec, 0, sizeof(rec));
-    struct zcl_result loaded = chain_evidence_store_load(
-        authority->ndb, "cec.active_tip_evidence", &rec);
-    if (cec_genesis_tip_evidence_unusable(&loaded, &rec))
-        return CEC_GENESIS_MARK_UNUSABLE;
-    rec.full_validation_complete = true;
-    if (!cec_persist_genesis_fully_validated(authority, utxo_sha3, &rec))
-        return CEC_GENESIS_MARK_PERSIST;
+    struct uint256 witness_tip;
+    if (private && !cec_private_witness_matches_tip(authority->ndb, &witness_tip, true))
+        return CEC_GENESIS_MARK_INCOMPLETE;
+    enum cec_genesis_mark_outcome stamped = cec_stamp_genesis_tip(
+        authority, utxo_sha3, private ? &witness_tip : NULL);
+    if (stamped != CEC_GENESIS_MARK_OK) return stamped;
     if (txn && !db_txn_commit(txn))
         return CEC_GENESIS_MARK_PERSIST;
     return CEC_GENESIS_MARK_OK;
@@ -970,6 +1194,8 @@ static enum chain_evidence_controller_result cec_mark_genesis(
         return CEC_OK;
     case CEC_GENESIS_MARK_TIP_MOVED:
         return CEC_REJECTED_TIP_MOVED;
+    case CEC_GENESIS_MARK_INCOMPLETE:
+        return CEC_REJECTED_BAD_PROOF;
     case CEC_GENESIS_MARK_UNUSABLE:
         chain_evidence_controller_freeze(
             authority,

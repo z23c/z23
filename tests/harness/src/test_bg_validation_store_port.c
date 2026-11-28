@@ -28,6 +28,7 @@
 #include "services/bg_validation_service.h"
 
 #include <string.h>
+#include <limits.h>
 #include <stdio.h>
 
 #define BGV_CHECK(name, expr) do {                          \
@@ -35,6 +36,77 @@
     if ((expr)) { printf("OK\n"); }                         \
     else { printf("FAIL\n"); failures++; }                  \
 } while (0)
+
+static int test_malformed_ints(struct node_db *ndb, struct bg_validation_store_port *store)
+{
+    int failures = 0;
+    uint8_t oversized[sizeof(int64_t) + 1] = {0};
+    int64_t value = 3;
+    int height = 42;
+    memcpy(oversized, &value, sizeof value);
+    BGV_CHECK("oversized progress refused",
+              node_db_state_set(ndb, "bg_validation_height", oversized, sizeof oversized) &&
+              !store->load_progress(store->self, &height) && height == 42);
+    BGV_CHECK("oversized coverage refused",
+              node_db_state_set(ndb, "bg_validation_coverage_version", oversized, sizeof oversized) &&
+              !store->load_coverage_version(store->self, &value) && value == 3);
+    BGV_CHECK("oversized skips refused",
+              node_db_state_set(ndb, "bg_validation_skipped_no_undo", oversized, sizeof oversized) &&
+              !store->load_skips(store->self, &value) && value == 3);
+    return failures;
+}
+
+static int test_out_of_range_ints(struct node_db *ndb, struct bg_validation_store_port *store)
+{
+    int failures = 0;
+    int64_t value = 3;
+    int height = 42;
+    BGV_CHECK("out of range progress refused",
+              node_db_state_set_int(ndb, "bg_validation_height", (int64_t)INT_MAX + 1) &&
+              !store->load_progress(store->self, &height) && height == 42 &&
+              node_db_state_set_int(ndb, "bg_validation_height", -2) &&
+              !store->load_progress(store->self, &height));
+    BGV_CHECK("negative skips and coverage refused",
+              node_db_state_set_int(ndb, "bg_validation_skipped_no_undo", -1) &&
+              !store->load_skips(store->self, &value) && value == 3 &&
+              node_db_state_set_int(ndb, "bg_validation_coverage_version", -1) &&
+              !store->load_coverage_version(store->self, &value) && value == 3);
+    return failures;
+}
+
+static int test_witness_store(struct node_db *ndb, struct bg_validation_store_port *store)
+{
+    int failures = 0;
+    uint8_t witness[32], loaded[32], before[32];
+    memset(witness, 0x29, sizeof witness);
+    memset(loaded, 0x81, sizeof loaded);
+    memcpy(before, loaded, sizeof before);
+    int witness_height = 777;
+    int64_t witness_coverage = -1;
+    BGV_CHECK("missing witness leaves outputs unchanged",
+              !store->load_witness(store->self, &witness_height, loaded, &witness_coverage) &&
+              witness_height == 777 && !memcmp(loaded, before, sizeof loaded));
+    BGV_CHECK("witness round-trips exact height and hash",
+              store->save_witness(store->self, 259, witness, BG_VALIDATION_COVERAGE_VERSION) &&
+              store->load_witness(store->self, &witness_height, loaded, &witness_coverage) &&
+              witness_height == 259 && witness_coverage == BG_VALIDATION_COVERAGE_VERSION && !memcmp(loaded, witness, sizeof loaded));
+    BGV_CHECK("reset invalidates old witness before cursor restart",
+              store->save_progress(store->self, -1) &&
+              !store->load_witness(store->self, &witness_height, loaded, &witness_coverage));
+    uint8_t malformed[49] = {0};
+    malformed[0] = 1;
+    BGV_CHECK("oversized witness is refused",
+              node_db_state_set(ndb, "bg_validation_genesis_witness_v1", malformed, sizeof malformed) &&
+              !store->load_witness(store->self, &witness_height, loaded, &witness_coverage));
+    malformed[0] = 2;
+    BGV_CHECK("unknown witness version is refused",
+              node_db_state_set(ndb, "bg_validation_genesis_witness_v1", malformed, 48) &&
+              !store->load_witness(store->self, &witness_height, loaded, &witness_coverage));
+    BGV_CHECK("negative witness height is refused",
+              !store->save_witness(store->self, -1, witness, BG_VALIDATION_COVERAGE_VERSION));
+
+    return failures;
+}
 
 int test_bg_validation_store_port(void)
 {
@@ -93,6 +165,10 @@ int test_bg_validation_store_port(void)
                   store.save_coverage_version(store.self, 1) &&
                   store.load_coverage_version(store.self, &version) &&
                   version == 1);
+
+        failures += test_witness_store(&ndb, &store);
+        failures += test_malformed_ints(&ndb, &store);
+        failures += test_out_of_range_ints(&ndb, &store);
 
         node_db_close(&ndb);
     }

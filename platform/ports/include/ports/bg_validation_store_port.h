@@ -68,6 +68,10 @@ struct bg_validation_store_port {
      * cannot authorize a resumed full-history claim. */
     bool (*load_coverage_version)(void *self, int64_t *out);
     bool (*save_coverage_version)(void *self, int64_t version);
+
+    /* Atomic versioned witness for a validated genesis prefix. */
+    bool (*load_witness)(void *self, int *height, uint8_t hash[32], int64_t *coverage);
+    bool (*save_witness)(void *self, int height, const uint8_t hash[32], int64_t coverage);
 };
 
 #endif /* ZCL_PORTS_BG_VALIDATION_STORE_PORT_H */

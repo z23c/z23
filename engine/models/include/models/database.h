@@ -326,6 +326,8 @@ bool node_db_state_get(struct node_db *ndb, const char *key,
  * *out_len. *present and *out_len are cleared on every path. */
 bool node_db_state_read(struct node_db *ndb, const char *key, void *value,
                         size_t max_len, size_t *out_len, bool *present);
+/* Report row existence including empty values. A failed lookup returns false. */
+bool node_db_state_contains(struct node_db *ndb, const char *key, bool *present);
 bool node_db_state_set_int(struct node_db *ndb, const char *key, int64_t val);
 bool node_db_state_get_int(struct node_db *ndb, const char *key, int64_t *val);
 /* Delete a node_state key. Returns true when the key is gone afterwards

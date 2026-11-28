@@ -52,6 +52,8 @@ struct block_index;
  *   2 — blocks without a rev record take their spent outputs from the
  *       reducer's utxo_apply_delta row, so a v1 cursor's skips are stale. */
 #define BG_VALIDATION_COVERAGE_VERSION 2
+/* Required coverage version for a private genesis witness. */
+#define BG_VALIDATION_PRIVATE_COVERAGE_VERSION 3
 
 enum bg_validation_state {
     BG_VALIDATION_IDLE = 0,      /* not started */

@@ -21,6 +21,12 @@
  * tip genuinely cannot be proven; lifts a stale persisted freeze when it
  * can — including when a higher persisted tip refuses the rewind
  * persist-update. */
+enum chain_evidence_controller_state cec_load_durable_state(struct chain_evidence_controller *authority);
+bool cec_served_private_tip_is(int64_t height, const struct uint256 *hash);
+bool cec_live_tip_matches(struct chain_evidence_controller *authority, int64_t height, const struct uint256 *hash);
+bool cec_private_coverage_required(void);
+bool cec_private_genesis_claim_stale(struct node_db *ndb);
+
 void cec_reconcile_startup(struct chain_evidence_controller *authority);
 
 /* chain_evidence_request_startup_reconcile (the runtime re-arm of the

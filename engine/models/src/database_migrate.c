@@ -242,8 +242,8 @@ static bool state_read_copy_row(sqlite3_stmt *s, void *value, size_t max_len,
     return true;
 }
 
-bool node_db_state_read(struct node_db *ndb, const char *key, void *value,
-                        size_t max_len, size_t *out_len, bool *present)
+static bool state_key_read(struct node_db *ndb, const char *key, void *value,
+                           size_t max_len, size_t *out_len, bool *present, bool row_only)
 {
     if (present)
         *present = false;
@@ -272,13 +272,25 @@ bool node_db_state_read(struct node_db *ndb, const char *key, void *value,
                               rc == SQLITE_OK ? SQLITE_ERROR : rc);
         return false;  // raw-return-ok:caller-logs-unreadable-state
     }
-    sqlite3_bind_text(s, 1, key, -1, SQLITE_STATIC);
-    rc = sqlite3_step(s);  // raw-sql-ok:kv-state-primitive
+    rc = sqlite3_bind_text(s, 1, key, -1, SQLITE_STATIC);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_step(s);  // raw-sql-ok:kv-state-primitive
     if (rc == SQLITE_ROW)
-        *present = state_read_copy_row(s, value, max_len, out_len);
+        *present = row_only || state_read_copy_row(s, value, max_len, out_len);
     sqlite3_finalize(s);
     node_db_note_activity(ndb, "state_get", rc);
     return rc == SQLITE_ROW || rc == SQLITE_DONE;
+}
+
+bool node_db_state_read(struct node_db *ndb, const char *key, void *value,
+                        size_t max_len, size_t *out_len, bool *present)
+{
+    return state_key_read(ndb, key, value, max_len, out_len, present, false);
+}
+
+bool node_db_state_contains(struct node_db *ndb, const char *key, bool *present)
+{
+    return state_key_read(ndb, key, NULL, 0, NULL, present, true);
 }
 
 bool node_db_state_get(struct node_db *ndb, const char *key,

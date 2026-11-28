@@ -10,25 +10,15 @@
 #include <stdio.h>
 #include <string.h>
 
-struct auth_fixture {
-    struct node_db ndb;
-    struct block_map bm;
-    struct active_chain chain;
-    struct block_index *header_tip;
-    struct coins_view_cache coins_tip;
-    struct chain_state_repository csr;
-    struct chain_evidence_controller authority;
-    struct uint256 hashes[3];
-    struct block_index blocks[3];
-};
+#include "chain_evidence_test_fixture.h"
 
-static bool auth_fixture_init(struct auth_fixture *f)
+bool auth_fixture_init_at(struct auth_fixture *f, const char *path)
 {
     /* The startup reconcile is once-per-process in production; each test
      * case needs its own fresh run. */
     chain_evidence_controller_test_reset_startup_reconcile();
     memset(f, 0, sizeof(*f));
-    if (!node_db_open(&f->ndb, ":memory:"))
+    if (!node_db_open(&f->ndb, path))
         return false;
     block_map_init(&f->bm);
     active_chain_init(&f->chain);
@@ -58,7 +48,12 @@ static bool auth_fixture_init(struct auth_fixture *f)
     return true;
 }
 
-static void auth_fixture_free(struct auth_fixture *f)
+static bool auth_fixture_init(struct auth_fixture *f)
+{
+    return auth_fixture_init_at(f, ":memory:");
+}
+
+void auth_fixture_free(struct auth_fixture *f)
 {
     csr_free(&f->csr);
     coins_view_cache_free(&f->coins_tip);
@@ -67,7 +62,7 @@ static void auth_fixture_free(struct auth_fixture *f)
     node_db_close(&f->ndb);
 }
 
-static struct chain_evidence_controller_snapshot_meta auth_manifest(
+struct chain_evidence_controller_snapshot_meta auth_manifest(
     const struct auth_fixture *f)
 {
     struct chain_evidence_controller_snapshot_meta m;
@@ -1279,6 +1274,7 @@ static int test_request_startup_reconcile_lifts_freeze_after_relink(void)
     return failures;
 }
 
+
 int test_chain_evidence_controller(void)
 {
     int failures = 0;
@@ -1310,5 +1306,8 @@ int test_chain_evidence_controller(void)
     failures += test_startup_reconcile_runs_once_per_process();
     failures += test_reconcile_accepts_prior_reconstructed_evidence();
     failures += test_refused_rewind_still_lifts_freeze_without_downgrade();
+    extern int test_cec_private_witness_authority(void);
+    failures += test_cec_private_witness_authority();
+    failures += test_genesis_full_history_promotes_without_snapshot();
     return failures;
 }
