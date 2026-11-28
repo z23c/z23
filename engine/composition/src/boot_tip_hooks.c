@@ -24,6 +24,7 @@
 #include "services/gap_fill_service.h"
 #include "validation/mirror_consensus.h"
 #include "controllers/sync_controller.h"
+#include "models/wallet_tx.h"
 #include "jobs/tip_finalize_wallet_reconcile.h"
 #include "jobs/utxo_reorg_reconcile.h"
 #include "util/log_macros.h"
@@ -218,11 +219,12 @@ static bool boot_restore_wallet_retract_tx(
 
 /* True when there is no node db or the durable retract succeeded. */
 static bool boot_restore_node_db_retract(
-    struct boot_svc_ctx *svc, struct block *blk, bool *keep_pending, int height)
+    struct boot_svc_ctx *svc, struct block *blk, bool *keep_pending, int height,
+    const enum db_wallet_tx_place *places)
 {
     return !svc->node_db ||
            node_db_sync_wallet_disconnect_block(
-               svc->node_db, blk, keep_pending, height);
+               svc->node_db, blk, keep_pending, height, places);
 }
 
 static void boot_restore_rewind_wallet(
@@ -235,10 +237,25 @@ static void boot_restore_rewind_wallet(
             svc->wallet, first_disconnected->nHeight - 1);
 }
 
-static void boot_restore_disconnect_transactions(
-    struct boot_svc_ctx *svc, struct block *blk, struct block_index *index,
-    bool *keep_pending, struct process_block_mempool_restore_result *out,
-    bool *complete, bool *durable_ok, bool relay)
+static bool boot_restore_places(struct boot_svc_ctx *svc,
+    const struct block *blk, const uint8_t *displaced_hash,
+    enum db_wallet_tx_place **places)
+{
+    *places = NULL;
+    if (!displaced_hash || !blk->num_vtx)
+        return true;
+    *places = zcl_calloc(blk->num_vtx, sizeof(**places),
+                            "reorg wallet transaction decisions");
+    if (!*places) return false; /* raw-return-ok:allocation logged */
+    for (size_t t = 0; t < blk->num_vtx; t++)
+        (*places)[t] = db_wallet_tx_place_at_block(
+            svc->node_db, blk->vtx[t].hash.data, displaced_hash);
+    return true;
+}
+
+static void boot_restore_accept_block(struct boot_svc_ctx *svc,
+    struct block *blk, const struct block_index *index, bool *keep_pending,
+    struct process_block_mempool_restore_result *out, bool *complete, bool relay)
 {
     for (size_t t = 0; t < blk->num_vtx; t++) {
         struct transaction *tx = &blk->vtx[t];
@@ -254,7 +271,31 @@ static void boot_restore_disconnect_transactions(
                  "h=%d txid=%s result=%d detail=%s",
                  index->nHeight, txid, (int)ar, detail[0] ? detail : "none");
     }
+}
+
+static void boot_restore_disconnect_transactions(
+    struct boot_svc_ctx *svc, struct block *blk, struct block_index *index,
+    bool *keep_pending, struct process_block_mempool_restore_result *out,
+    bool *complete, bool *durable_ok, bool relay,
+    const uint8_t *displaced_hash)
+{
+    enum db_wallet_tx_place *places = NULL;
+    if (!boot_restore_places(svc, blk, displaced_hash, &places)) {
+        *complete = false;
+        if (durable_ok) *durable_ok = false;
+        return;
+    }
+    boot_restore_accept_block(svc, blk, index, keep_pending, out, complete, relay);
     for (size_t t = 0; t < blk->num_vtx; t++) {
+        if (places && places[t] == DB_WALLET_TX_PLACE_OTHER_BLOCK)
+            continue;
+        if (places && places[t] == DB_WALLET_TX_PLACE_ERROR) {
+            LOG_WARN("validation", "reorg wallet lookup failed h=%d tx=%zu",
+                     index->nHeight, t);
+            *complete = false;
+            if (durable_ok) *durable_ok = false;
+            continue;
+        }
         if (!boot_restore_wallet_retract_tx(svc, &blk->vtx[t], keep_pending[t])) {
             LOG_WARN("validation", "invalidate: live wallet retract failed h=%d tx=%zu",
                      index->nHeight, t);
@@ -262,12 +303,13 @@ static void boot_restore_disconnect_transactions(
             if (durable_ok) *durable_ok = false;
         }
     }
-    if (!boot_restore_node_db_retract(svc, blk, keep_pending, index->nHeight)) {
+    if (!boot_restore_node_db_retract(svc, blk, keep_pending, index->nHeight, places)) {
         LOG_WARN("validation", "invalidate: durable wallet retract failed h=%d",
                  index->nHeight);
         *complete = false;
         if (durable_ok) *durable_ok = false;
     }
+    free(places);
 }
 
 static bool boot_process_block_restore_mempool_impl(
@@ -276,7 +318,7 @@ static bool boot_process_block_restore_mempool_impl(
     struct block_index *old_active_tip,
     enum process_block_mempool_segment_action action,
     struct process_block_mempool_restore_result *out, bool *durable_ok,
-    bool relay)
+    bool relay, const struct utxo_reorg_record *guard)
 {
     struct boot_svc_ctx *svc = ctx;
     if (durable_ok) *durable_ok = false;
@@ -298,6 +340,13 @@ static bool boot_process_block_restore_mempool_impl(
         svc, net_datadir, sizeof(net_datadir));
     for (int i = 0; i < depth; i++) {
         struct block blk;
+        if (guard && !path[i]->phashBlock) {
+            LOG_WARN("validation", "reorg reconcile missing block hash h=%d",
+                     path[i]->nHeight);
+            complete = false;
+            if (durable_ok) *durable_ok = false;
+            break;
+        }
         if (!boot_restore_read_block(svc, path[i], body_datadir, &blk,
                                      out)) {
             LOG_WARN("validation",
@@ -334,7 +383,8 @@ static bool boot_process_block_restore_mempool_impl(
         }
 
         boot_restore_disconnect_transactions(svc, &blk, path[i], keep_pending,
-                                             out, &complete, durable_ok, relay);
+                                             out, &complete, durable_ok, relay,
+                                             guard ? path[i]->phashBlock->data : NULL);
         free(keep_pending);
         block_free(&blk);
     }
@@ -349,7 +399,7 @@ static bool boot_process_block_restore_mempool(
     struct process_block_mempool_restore_result *out)
 {
     return boot_process_block_restore_mempool_impl(ctx, first, last, action,
-                                                  out, NULL, true);
+                                                   out, NULL, true, NULL);
 }
 
 static bool boot_reconcile_adopted_fork(const struct utxo_reorg_record *record,
@@ -373,7 +423,7 @@ static bool boot_reconcile_adopted_fork(const struct utxo_reorg_record *record,
     bool durable = false;
     (void)boot_process_block_restore_mempool_impl(
         svc, first, last, PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED,
-        &result, &durable, false);
+        &result, &durable, false, record);
     char first_hex[65], last_hex[65];
     uint256_get_hex(&first_hash, first_hex);
     uint256_get_hex(&last_hash, last_hex);

@@ -365,7 +365,8 @@ bool node_db_sync_wallet_tx_delete(struct node_db *ndb,
 bool node_db_sync_wallet_disconnect_block(struct node_db *ndb,
                                            const struct block *blk,
                                            const bool *keep_pending,
-                                           int height);
+                                           int height,
+                                           const enum db_wallet_tx_place *places);
 
 /* Persist a peer address we learned about. */
 bool node_db_sync_peer(struct node_db *ndb,

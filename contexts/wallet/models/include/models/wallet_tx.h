@@ -57,6 +57,14 @@ enum db_wallet_tx_presence {
 enum db_wallet_tx_presence db_wallet_tx_presence_checked(struct node_db *ndb,
                                                        const uint8_t txid[32]);
 
+enum db_wallet_tx_place {
+    DB_WALLET_TX_PLACE_ERROR, DB_WALLET_TX_PLACE_ABSENT,
+    DB_WALLET_TX_PLACE_OTHER_BLOCK, DB_WALLET_TX_PLACE_THIS_BLOCK
+};
+/* Caller serializes this read with other users of the node connection. */
+enum db_wallet_tx_place db_wallet_tx_place_at_block(
+    struct node_db *ndb, const uint8_t txid[32], const uint8_t block_hash[32]);
+
 bool db_wallet_tx_find(struct node_db *ndb, const uint8_t txid[32],
                        struct db_wallet_tx *out);
 bool db_wallet_tx_delete(struct node_db *ndb, const uint8_t txid[32]);

@@ -12,6 +12,7 @@
 struct wallet_disconnect_block_ctx {
     const struct block *blk;
     const bool *keep_pending;
+    const enum db_wallet_tx_place *places;
     bool ok;
     int height;
 };
@@ -53,6 +54,30 @@ static bool wallet_disconnect_found_tx_delete_failed(
     return found && !db_wallet_tx_delete(ndb, tx->hash.data);
 }
 
+static bool wallet_disconnect_one(struct node_db *ndb,
+    struct wallet_disconnect_block_ctx *ctx, size_t i)
+{
+    const struct transaction *tx = &ctx->blk->vtx[i];
+    bool found = false;
+    if (ctx->places && ctx->places[i] == DB_WALLET_TX_PLACE_ERROR)
+        LOG_FAIL("sync", "wallet disconnect lookup failed tx=%zu", i);
+    if (ctx->places && ctx->places[i] == DB_WALLET_TX_PLACE_OTHER_BLOCK)
+        return true;
+    if (wallet_disconnect_outputs_retract_failed(ndb, tx))
+        LOG_FAIL("sync", "wallet disconnect output retract failed tx=%zu", i);
+    bool guarded = ctx->places &&
+        ctx->places[i] == DB_WALLET_TX_PLACE_THIS_BLOCK;
+    bool pending = wallet_disconnect_tx_stays_pending(ctx->keep_pending[i], tx);
+    if ((guarded || !pending) &&
+        wallet_disconnect_reservations_release_failed(ndb, tx))
+        LOG_FAIL("sync", "wallet disconnect reservation release failed tx=%zu", i);
+    if (!db_wallet_tx_mark_unconfirmed(ndb, tx->hash.data, &found))
+        LOG_FAIL("sync", "wallet disconnect unconfirm failed tx=%zu", i);
+    if (!pending && wallet_disconnect_found_tx_delete_failed(ndb, tx, found))
+        LOG_FAIL("sync", "wallet disconnect delete failed tx=%zu", i);
+    return true;
+}
+
 static bool wallet_disconnect_block_write(struct node_db *ndb, void *opaque)
 {
     struct wallet_disconnect_block_ctx *ctx = opaque;
@@ -70,23 +95,10 @@ static bool wallet_disconnect_block_write(struct node_db *ndb, void *opaque)
         LOG_FAIL("sync", "wallet disconnect witness clear failed h=%d",
                  ctx->height);
     for (size_t i = 0; i < ctx->blk->num_vtx; i++) {
-        const struct transaction *tx = &ctx->blk->vtx[i];
-        bool found = false;
         /* Outputs from the losing block are no longer confirmed money;
          * reconnect recreates them idempotently. */
-        if (wallet_disconnect_outputs_retract_failed(ndb, tx))
-            LOG_FAIL("sync", "wallet disconnect output retract failed tx=%zu", i);
-        if (wallet_disconnect_tx_stays_pending(ctx->keep_pending[i], tx)) {
-            if (!db_wallet_tx_mark_unconfirmed(ndb, tx->hash.data, &found))
-                LOG_FAIL("sync", "wallet disconnect unconfirm failed tx=%zu", i);
-            continue;
-        }
-        if (wallet_disconnect_reservations_release_failed(ndb, tx))
-            LOG_FAIL("sync", "wallet disconnect reservation release failed tx=%zu", i);
-        if (!db_wallet_tx_mark_unconfirmed(ndb, tx->hash.data, &found))
-            LOG_FAIL("sync", "wallet disconnect lookup failed tx=%zu", i);
-        if (wallet_disconnect_found_tx_delete_failed(ndb, tx, found))
-            LOG_FAIL("sync", "wallet disconnect delete failed tx=%zu", i);
+        if (!wallet_disconnect_one(ndb, ctx, i))
+            return false; /* raw-return-ok:callee logged */
     }
     if (!(ctx->ok = db_txn_commit(txn)))
         LOG_FAIL("sync", "wallet disconnect transaction commit failed");
@@ -96,11 +108,12 @@ static bool wallet_disconnect_block_write(struct node_db *ndb, void *opaque)
 bool node_db_sync_wallet_disconnect_block(struct node_db *ndb,
                                            const struct block *blk,
                                            const bool *keep_pending,
-                                           int height)
+                                           int height,
+                                           const enum db_wallet_tx_place *places)
 {
     struct wallet_disconnect_block_ctx ctx = {
         .blk = blk, .keep_pending = keep_pending, .ok = false,
-        .height = height,
+        .height = height, .places = places,
     };
     if (!ndb || !ndb->open || !blk || !keep_pending)
         LOG_FAIL("sync", "wallet disconnect block: invalid arguments");

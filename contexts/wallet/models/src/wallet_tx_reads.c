@@ -42,6 +42,21 @@ enum db_wallet_tx_presence wallet_tx_find_checked(struct node_db *ndb,
     return result;
 }
 
+enum db_wallet_tx_place db_wallet_tx_place_at_block(
+    struct node_db *ndb, const uint8_t txid[32], const uint8_t block_hash[32])
+{
+    if (!block_hash) return DB_WALLET_TX_PLACE_ERROR;
+    struct db_wallet_tx row = {0};
+    enum db_wallet_tx_presence presence = wallet_tx_find_checked(ndb, txid, &row);
+    if (presence == DB_WALLET_TX_ERROR) return DB_WALLET_TX_PLACE_ERROR;
+    if (presence == DB_WALLET_TX_ABSENT) return DB_WALLET_TX_PLACE_ABSENT;
+    enum db_wallet_tx_place place = row.has_block &&
+        memcmp(row.block_hash, block_hash, 32) == 0
+        ? DB_WALLET_TX_PLACE_THIS_BLOCK : DB_WALLET_TX_PLACE_OTHER_BLOCK;
+    db_wallet_tx_free(&row);
+    return place;
+}
+
 bool db_wallet_tx_find(struct node_db *ndb, const uint8_t txid[32],
                        struct db_wallet_tx *out)
 {

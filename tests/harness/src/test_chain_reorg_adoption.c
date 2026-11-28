@@ -16,6 +16,8 @@
 #include "script/script.h"
 #include "services/chain_activation_service.h"
 #include "services/chain_tip.h"
+#include "controllers/sync_controller.h"
+#include "models/wallet_tx.h"
 #include "event/event.h"
 #include "services/reducer_ingest_service.h"
 #include "storage/progress_store.h"
@@ -1021,6 +1023,94 @@ _test_next:
     return failures;
 }
 
+#define CRA_TX "x'1111111111111111111111111111111111111111111111111111111111111111'"
+#define CRA_PARENT "x'2222222222222222222222222222222222222222222222222222222222222222'"
+#define CRA_OLD "x'3333333333333333333333333333333333333333333333333333333333333333'"
+#define CRA_NEW "x'4444444444444444444444444444444444444444444444444444444444444444'"
+
+static bool cra_wallet_seed(struct node_db *ndb, const char *hash)
+{
+    char sql[4096];
+    snprintf(sql, sizeof(sql),
+        "INSERT OR REPLACE INTO wallet_transactions(txid,raw_tx,block_hash,block_height,time_received,from_me,fee)"
+        " VALUES(" CRA_TX ",x'01',%s,2,1,0,0);"
+        "INSERT OR REPLACE INTO wallet_utxos(txid,vout,value,address_hash,script,height,spent_txid) VALUES"
+        "(" CRA_TX ",0,1,zeroblob(20),x'01',2,NULL),"
+        "(" CRA_PARENT ",0,1,zeroblob(20),x'01',1," CRA_TX ");"
+        "INSERT OR REPLACE INTO wallet_sapling_notes(txid,output_index,value,rcm,ivk,diversifier,pk_d,cm,nullifier,block_height,spent_txid)"
+        " VALUES(" CRA_TX ",0,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'01',2,NULL),"
+        "(" CRA_PARENT ",0,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'02',1," CRA_TX ");",
+        hash);
+    return sqlite3_exec(ndb->db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static int cra_test_wallet_remined(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: retry preserves transaction re-mined at same height ===\n");
+    struct node_db db = {0};
+    struct transaction tx = {0};
+    struct block block = {.vtx = &tx, .num_vtx = 1};
+    bool keep[] = {false};
+    uint8_t old[32]; memset(old, 0x33, sizeof(old));
+    memset(tx.hash.data, 0x11, 32);
+    ASSERT(node_db_open(&db, ":memory:"));
+    ASSERT(cra_wallet_seed(&db, CRA_OLD));
+    enum db_wallet_tx_place place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
+    ASSERT(place == DB_WALLET_TX_PLACE_THIS_BLOCK);
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(cra_wallet_seed(&db, CRA_NEW));
+    place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE block_hash=" CRA_NEW) == 1);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX) == 1);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX) == 1);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE spent_txid=" CRA_TX) == 1);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE spent_txid=" CRA_TX) == 1);
+    ASSERT(place == DB_WALLET_TX_PLACE_OTHER_BLOCK);
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
+static int cra_test_wallet_crash_order(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: retry after deletes and releases completes ===\n");
+    struct node_db db = {0};
+    struct transaction tx = {0};
+    struct block block = {.vtx = &tx, .num_vtx = 1};
+    bool keep[] = {false};
+    uint8_t old[32]; memset(old, 0x33, sizeof(old));
+    memset(tx.hash.data, 0x11, 32);
+    ASSERT(node_db_open(&db, ":memory:"));
+    ASSERT(cra_wallet_seed(&db, CRA_OLD));
+    ASSERT(sqlite3_exec(db.db,
+        "CREATE TRIGGER cra_release_order BEFORE INSERT ON wallet_utxos "
+        "WHEN NEW.txid=" CRA_PARENT " AND EXISTS "
+        "(SELECT 1 FROM wallet_utxos WHERE txid=NEW.txid AND spent_txid=" CRA_TX ") "
+        "AND NOT EXISTS "
+        "(SELECT 1 FROM wallet_transactions WHERE txid=" CRA_TX " AND block_hash=" CRA_OLD ") "
+        "BEGIN SELECT RAISE(ABORT,'transaction changed before release'); END",
+        NULL, NULL, NULL) == SQLITE_OK);
+    enum db_wallet_tx_place place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(cra_wallet_seed(&db, CRA_OLD));
+    ASSERT(db_wallet_utxo_delete_for_tx(&db, tx.hash.data));
+    ASSERT(db_sapling_note_delete_for_tx(&db, tx.hash.data));
+    ASSERT(db_wallet_utxo_release_spent_by(&db, tx.hash.data));
+    ASSERT(db_sapling_note_release_reservation(&db, tx.hash.data));
+    place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
+    ASSERT(place == DB_WALLET_TX_PLACE_THIS_BLOCK);
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE txid=" CRA_TX) == 0);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " OR spent_txid=" CRA_TX) == 0);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " OR spent_txid=" CRA_TX) == 0);
+_test_next:
+    if (db.open) node_db_close(&db);
+    return failures;
+}
+
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
 {
@@ -1046,5 +1136,7 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_missing_old_tip();
     failures += cra_test_pending_blocks_adoption();
     failures += cra_test_pending_tip_event();
+    failures += cra_test_wallet_remined();
+    failures += cra_test_wallet_crash_order();
     return failures;
 }
