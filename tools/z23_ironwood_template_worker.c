@@ -37,6 +37,18 @@ static bool read_template(const char *path, struct json_value *json)
     return ok;
 }
 
+static bool legacy_template_txid(const struct transaction *tx, uint8_t *raw,
+                                 size_t size, struct uint256 *id)
+{
+    struct byte_stream encoded;
+    stream_init(&encoded, 256);
+    bool ok = transaction_serialize(tx, &encoded) && !encoded.error &&
+              encoded.size == size && !memcmp(encoded.data, raw, size);
+    stream_free(&encoded);
+    if (ok) hash256(raw, size, id->data);
+    return ok;
+}
+
 /* The node owns contextual admission. The solver verifies the advertised txid
  * and carries the exact framed bytes through to its solved result. */
 static bool template_txid(uint8_t *raw, size_t size, bool first, struct uint256 *id)
@@ -50,15 +62,10 @@ static bool template_txid(uint8_t *raw, size_t size, bool first, struct uint256 
     bool ok = v6 ? transaction_v6_decode_prefix(&tx, &in, size) : transaction_deserialize(&tx, &in);
     ok = ok && !in.error && !stream_remaining(&in) && transaction_is_coinbase(&tx) == first;
     if (ok && first) ok = !v6 && tx.num_vout > 0;
-    if (ok && !v6) {
-        struct byte_stream encoded;
-        stream_init(&encoded, 256);
-        ok = transaction_serialize(&tx, &encoded) && !encoded.error &&
-             encoded.size == size && !memcmp(encoded.data, raw, size);
-        stream_free(&encoded);
+    if (ok) {
+        if (v6) *id = tx.hash;
+        else ok = legacy_template_txid(&tx, raw, size, id);
     }
-    if (ok && v6) *id = tx.hash;
-    if (ok && !v6) hash256(raw, size, id->data);
     transaction_free(&tx);
     return ok;
 }
