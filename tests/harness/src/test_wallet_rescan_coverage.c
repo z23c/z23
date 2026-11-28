@@ -3494,6 +3494,28 @@ static bool wrc_v6_wrong_profile_rejected(struct wallet_sqlite *ws)
     return refused && restored;
 }
 
+static bool wrc_v6_legacy_key_checked(struct node_db *ndb, struct wallet_sqlite *ws,
+                                      const struct uint256 *txid)
+{
+    int32_t floor = 0;
+    int reference = -1;
+    if (!node_db_state_set(ndb, "schema_compat_floor", &floor, sizeof floor) ||
+        !node_db_state_delete(ndb, "wallet_height_encoding_v2") ||
+        wallet_sqlite_height_encoding(ws, &reference) != WALLET_HEIGHT_LEGACY)
+        return false;
+    struct wallet *w = calloc(1, sizeof(*w)); /* raw-alloc-ok:test-fixture */
+    if (!w) return false;
+    wallet_init(w);
+    bool ok = wallet_sqlite_read_txs(ws, w) && wrc_v6_wallet_matches(w, txid);
+    wallet_free(w);
+    if (ok) ok = node_db_exec(ndb, "UPDATE wallet_transactions SET txid=zeroblob(32)");
+    wallet_init(w);
+    if (ok) ok = !wallet_sqlite_read_txs(ws, w) && !wrc_only_tx(w);
+    wallet_free(w);
+    free(w);
+    return ok;
+}
+
 static bool wrc_v6_scan_reopen(const char *dir, const struct disk_block_pos *pos,
                                const struct uint256 *hash, const struct uint256 *txid)
 {
@@ -3534,6 +3556,7 @@ static bool wrc_v6_scan_reopen(const char *dir, const struct disk_block_pos *pos
                 wallet_init(w);
                 ok = wallet_sqlite_read_txs(&ws, w) && wrc_v6_wallet_matches(w, txid);
                 wallet_free(w);
+                if (ok) ok = wrc_v6_legacy_key_checked(&ndb, &ws, txid);
             }
         }
     } else ok = false;

@@ -357,7 +357,12 @@ static bool wsql_stage_read_legacy_row(sqlite3_stmt *s, struct wsql_tx_stage *st
     bool is_v6 = transaction_v6_decode_is_prefix(&bs);
     bool decoded = wsql_decode_row_tx(&row.tx, &bs);
     bool ok = !is_v6 || decoded;
-    if (decoded) { row.used = true; ok = wsql_stage_append(stage, &row); }
+    if (is_v6 && decoded) {
+        const void *id = sqlite3_column_blob(s, 0);
+        ok = sqlite3_column_type(s, 0) == SQLITE_BLOB && id &&
+             sqlite3_column_bytes(s, 0) == 32 && !memcmp(id, row.tx.hash.data, 32);
+    }
+    if (decoded && ok) { row.used = true; ok = wsql_stage_append(stage, &row); }
     transaction_free(&row.tx); stream_free(&bs);
     return ok;
 }
