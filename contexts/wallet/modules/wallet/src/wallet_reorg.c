@@ -136,7 +136,7 @@ static bool wallet_disconnect_transaction_impl(struct wallet *w,
 {
     if (!w || !tx || !displaced_hash || (selected && count && !indices))
         LOG_RETURN(false, "wallet",
-                   "disconnect_transaction: NULL wallet or tx");
+                   "disconnect_transaction: NULL wallet, transaction or displaced hash");
     zcl_mutex_lock(&w->cs);
 
     size_t idx = wallet_find_slot_internal(w, &tx->hash);

@@ -33,13 +33,16 @@ static int cra_guard_live_other(void)
     w->sapling_notes[0].used = true;
     w->sapling_notes[0].txid = tx.hash;
     w->sapling_notes[1].used = true;
-    w->sapling_notes[1].spent = true;
     memset(w->sapling_notes[1].nf, 0x44, 32);
+    wallet_mark_sapling_nullifiers_spent(w, &tx);
+    ASSERT(wallet_sapling_nullifier_is_spent(w, tx.v_shielded_spend[0].nullifier.data));
     wallet_mark_outpoint_spent(w, &tx.vin[0].prevout.hash, tx.vin[0].prevout.n);
     struct sapling_received_note before[2];
     memcpy(before, w->sapling_notes, sizeof(before));
     ASSERT(wallet_disconnect_transaction(w, &tx, true, old));
+    ASSERT(wallet_sapling_nullifier_is_spent(w, tx.v_shielded_spend[0].nullifier.data));
     ASSERT(wallet_disconnect_transaction(w, &tx, false, old));
+    ASSERT(wallet_sapling_nullifier_is_spent(w, tx.v_shielded_spend[0].nullifier.data));
     ASSERT(wallet_get_tx_copy(w, &tx.hash, &snapshot));
     ASSERT(snapshot.confirms == 7 && uint256_eq(&snapshot.hash_block, &live.hash_block));
     ASSERT(w->num_sapling_notes == 2 && memcmp(before, w->sapling_notes, sizeof(before)) == 0);
