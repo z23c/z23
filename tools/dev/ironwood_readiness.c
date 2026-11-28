@@ -150,11 +150,30 @@ struct log_counts {
   int groups, markers, verdicts;
   bool bad;
 };
+/* runner_timing_label renders valid elapsed times as seconds.milliseconds. */
+static bool result_banner(const char *line, const char *prefix) {
+  size_t n = strlen(prefix);
+  if (strncmp(line, prefix, n))
+    return false;
+  const char *p = line + n;
+  if (!isdigit((unsigned char)*p))
+    return false;
+  while (isdigit((unsigned char)*p))
+    p++;
+  if (*p++ != '.')
+    return false;
+  for (int i = 0; i < 3; i++) {
+    if (!isdigit((unsigned char)*p))
+      return false;
+    p++;
+  }
+  return !strcmp(p, "s) ====================");
+}
 static void inspect_log_line(char *line, const struct check *c,
                              const char *group, const char *marker,
                              struct log_counts *counts) {
   line[strcspn(line, "\r\n")] = 0;
-  if (strstr(line, group))
+  if (result_banner(line, group))
     counts->groups++;
   if (c->mode && !strcmp(line, marker))
     counts->markers++;
@@ -173,7 +192,8 @@ static bool log_pass(const char *path, const struct check *c) {
   if (!f)
     return false;
   char line[4096], group[160], marker[160];
-  snprintf(group, sizeof(group), "test_%s (PASS,", c->group);
+  snprintf(group, sizeof(group), "==================== test_%s (PASS, ",
+           c->group);
   snprintf(marker, sizeof(marker), "IRONWOOD_REPLAY %s passed",
            c->mode ? c->mode : "");
   struct log_counts counts = {0};
@@ -219,6 +239,52 @@ static bool log_failed(const char *path, const struct check *c) {
   fclose(f);
   return failed;
 }
+static bool banner_selftest(const char *path) {
+  const char *progress =
+      "[done    ] [192] test_ironwood_node_e2e (PASS, 35.067s)\n";
+  const char *banner =
+      "==================== test_ironwood_node_e2e (PASS, 35.067s) "
+      "====================\n";
+  const char *verdict =
+      "IRONWOOD_REPLAY mixed_restart passed\nSUITE VERDICT mode=cold "
+      "groups_total=9 groups_ran=1 groups_cached=0 groups_gated=8 "
+      "groups_failed=0 self_skips=0 env_unobserved=0 load_flaky=0\n";
+  FILE *f = fopen(path, "w");
+  if (!f)
+    return false;
+  fprintf(f, "%s%s", progress, verdict);
+  if (fclose(f))
+    return false;
+  bool ok = !log_pass(path, &checks[3]);
+  f = fopen(path, "a");
+  if (!f)
+    return false;
+  fprintf(f, "%s%s", banner, banner);
+  if (fclose(f))
+    return false;
+  return ok && !log_pass(path, &checks[3]);
+}
+static bool malformed_banner_selftest(const char *path) {
+  const char *times[] = {"",         "1s",
+                         ".067s",    "35.06s",
+                         "35.0670s", "35.067xs",
+                         "unknown",  "35.067s) ==================== trailing"};
+  for (size_t i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+    FILE *f = fopen(path, "w");
+    if (!f)
+      return false;
+    fprintf(f,
+            "==================== test_ironwood_node_e2e (PASS, %s) "
+            "====================\n"
+            "IRONWOOD_REPLAY mixed_restart passed\nSUITE VERDICT mode=cold "
+            "groups_total=9 groups_ran=1 groups_cached=0 groups_gated=8 "
+            "groups_failed=0 self_skips=0 env_unobserved=0 load_flaky=0\n",
+            times[i]);
+    if (fclose(f) || log_pass(path, &checks[3]))
+      return false;
+  }
+  return true;
+}
 static int selftest(void) {
   char path[PATH_CAP];
   const char *tmp = getenv("TMPDIR");
@@ -236,7 +302,9 @@ static int selftest(void) {
     unlink(path);
     return 1;
   }
-  fputs("test_ironwood_node_e2e (PASS, 1s)\nSUITE VERDICT mode=cold "
+  fputs("[done    ] [192] test_ironwood_node_e2e (PASS, "
+        "35.067s)\n==================== test_ironwood_node_e2e (PASS, 35.067s) "
+        "====================\nSUITE VERDICT mode=cold "
         "groups_total=9 groups_ran=1 groups_cached=0 groups_gated=8 "
         "groups_failed=0 self_skips=0 env_unobserved=0 "
         "load_flaky=0\nIRONWOOD_REPLAY fork_restart passed\n",
@@ -257,7 +325,9 @@ static int selftest(void) {
     unlink(path);
     return 1;
   }
-  fputs("test_ironwood_node_e2e (PASS, 1s)\nSUITE VERDICT mode=cold "
+  fputs("[done    ] [192] test_ironwood_node_e2e (PASS, "
+        "35.067s)\n==================== test_ironwood_node_e2e (PASS, 35.067s) "
+        "====================\nSUITE VERDICT mode=cold "
         "groups_total=9 groups_ran=1 groups_cached=0 groups_gated=8 "
         "groups_failed=0 self_skips=0 env_unobserved=0 "
         "load_flaky=0\nIRONWOOD_REPLAY mixed_restart passed\n",
@@ -269,7 +339,9 @@ static int selftest(void) {
     unlink(path);
     return 1;
   }
-  fputs("test_ironwood_node_e2e (PASS, 1s)\nSUITE VERDICT mode=cold "
+  fputs("[done    ] [192] test_ironwood_node_e2e (PASS, "
+        "35.067s)\n==================== test_ironwood_node_e2e (PASS, 35.067s) "
+        "====================\nSUITE VERDICT mode=cold "
         "groups_total=9 groups_ran=1 groups_cached=0 groups_gated=8 "
         "groups_failed=0 self_skips=0 env_unobserved=0 load_flaky=0\n",
         f);
@@ -281,6 +353,8 @@ static int selftest(void) {
   ok &= !source_record(
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0 "
       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+  ok &= banner_selftest(path);
+  ok &= malformed_banner_selftest(path);
   unlink(path);
   puts(ok ? "ironwood readiness selftest passed"
           : "ironwood readiness selftest failed");
