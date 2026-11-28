@@ -50,6 +50,11 @@ z23-wallet --qa-frames=150 --log=run.log      # self-closing check; the log ends
                                               # "exit: screen=... node=... status=..."
 ```
 
+With `--bench=<file>`, `first_balance_ms` measures elapsed milliseconds from
+process startup to the first successful presentation of a live Home balance.
+It remains `-1` if the wallet exits before that frame. The metric records only
+elapsed time and also recognizes a confirmed response with a zero balance.
+
 Node discovery records every folder it looks at with the reason it was
 rejected, so a "not found" screen always lists what was searched.
 

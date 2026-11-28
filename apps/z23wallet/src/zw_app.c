@@ -31,6 +31,7 @@ struct app {
     struct zw_model model;
     struct zw_worker *worker;
     struct zw_bench bench;
+    bool bench_wallet_fresh;
     size_t screen;
     uint32_t key, send_key;
     bool blinking, have_key, running, need_wallet, was_online, bench_data, model_dirty, watchdog_armed;
@@ -79,6 +80,22 @@ static struct zw_send_env send_env(struct app *a)
     return (struct zw_send_env){ a->win, a->ui, &a->model, a->o, wall_s() };
 }
 
+static void bench_balance_frame(struct app *a, const struct gui_rect *dirty, size_t n)
+{
+    const struct zw_model *m = &a->model;
+    if (a->bench.first_balance_ms >= 0 || a->screen != ZW_SCREEN_HOME ||
+        !a->bench_wallet_fresh || !m->wallet.known || m->about_open || m->menu != ZW_MENU_NONE)
+        return;
+    int at = gui_tree_find(a->tree, "h_hero_amount");
+    if (at < 0) return;
+    for (size_t i = 0; i < n; i++) {
+        if (gui_rect_intersect(dirty[i], a->tree->nodes[at].frame, NULL)) {
+            a->bench.first_balance_ms = zw_process_age_ms();
+            return;
+        }
+    }
+}
+
 static void render(struct app *a)
 {
     int32_t w, h;
@@ -105,7 +122,8 @@ static void render(struct app *a)
     if (!gui_cpu_acquire(a->win, &f)) return;
     struct gui_surface s = gui_surface_from_frame(&f);
     gui_ui_paint(a->ui, &s, dirty, n);
-    gui_cpu_present(a->win, dirty, n);
+    bool presented = gui_cpu_present(a->win, dirty, n);
+    if (presented && a->o->bench[0]) bench_balance_frame(a, dirty, n);
     if (a->frames++ == 0) {
         a->bench.first_frame_ms = zw_process_age_ms();
         zw_log("first frame presented");
@@ -171,10 +189,21 @@ static void poll_tick(struct app *a)
 
 static void wallet_handover(struct app *a)
 {
+    a->bench_wallet_fresh = false;
     free(a->model.rcv.list);
     a->model.rcv.list = NULL;
     a->model.rcv.fresh = false;
     zw_send_cancel_review(a->model.send, a->ui);
+}
+
+static void update_wallet_freshness(struct app *a, enum zw_query kind, bool current, bool ok)
+{
+    if (a->model.conn != ZW_CONN_ONLINE) a->bench_wallet_fresh = false;
+    else if (current && kind == ZW_Q_WALLET) a->bench_wallet_fresh = ok;
+    if (current && ok && kind == ZW_Q_BALANCES) {
+        a->model.rcv.fresh = true;
+        (void)shield_snapshot(a);
+    }
 }
 
 static void drain_result(struct app *a, struct zw_result *r)
@@ -194,10 +223,7 @@ static void drain_result(struct app *a, struct zw_result *r)
         strcmp(datadir, a->model.datadir)) {
         wallet_handover(a);
     }
-    if (current && generation == a->model.generation && ok && kind == ZW_Q_BALANCES) {
-        a->model.rcv.fresh = true;
-        (void)shield_snapshot(a);
-    }
+    update_wallet_freshness(a, kind, current && generation == a->model.generation, ok);
     if (!ok) return;
     a->model.last_update_s = wall_s();
     if (kind == ZW_Q_CHAIN && a->model.chain.blocks != before) a->need_wallet = true;
@@ -623,6 +649,7 @@ int zw_app_run(const struct zw_options *o)
 {
     struct app *a = calloc(1, sizeof(*a));
     if (!a) return 3;
+    a->bench.first_balance_ms = -1;
     a->o = o;
     char err[160];
     zw_model_init(&a->model, o->profile);

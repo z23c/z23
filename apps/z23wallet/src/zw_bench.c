@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: the --bench line: first_frame_ms, first_data_ms, rss_kb,
+ * Purpose: the --bench line: first_frame_ms, first_data_ms, first_balance_ms, rss_kb,
  * private_kb, exe_bytes, idle_cpu_ms. Measured from the OS, not estimated.
  * Also the real monotonic clock the HTTP deadlines run on. */
 #include <stdio.h>
@@ -150,7 +150,7 @@ bool zw_bench_write(const char *path, const struct zw_bench *b)
 #endif
     if (!out) return false;
     fprintf(out, "first_frame_ms=%lld first_data_ms=%lld rss_kb=%lld private_kb=%lld exe_bytes=%lld "
-            "idle_cpu_ms_total=%lld\n", (long long)b->first_frame_ms, (long long)b->first_data_ms,
-            rss, priv, exe_bytes(), cpu_ms());
+            "idle_cpu_ms_total=%lld first_balance_ms=%lld\n", (long long)b->first_frame_ms, (long long)b->first_data_ms,
+            rss, priv, exe_bytes(), cpu_ms(), (long long)b->first_balance_ms);
     return fclose(out) == 0;
 }

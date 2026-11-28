@@ -296,7 +296,7 @@ void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m);
 void zw_q_activity_poll(struct zw_worker *w, const struct zw_model *m);
 
 /* ---- bench ---- */
-struct zw_bench { int64_t first_frame_ms, first_data_ms; };
+struct zw_bench { int64_t first_frame_ms, first_data_ms, first_balance_ms; };
 bool zw_bench_write(const char *path, const struct zw_bench *b);
 int64_t zw_process_age_ms(void);
 /* Real monotonic milliseconds for network deadlines: never the UI clock,
