@@ -35,13 +35,14 @@ static bool context_domain_case(const char *path, const char *sha256,
     transaction_free(&tx);
     return ok;
 }
-/* Called only by the owning private-profile fixture group. COMPONENTS_OK is
- * not proof of chain admission, anchor membership, or wallet ownership. */
-bool ironwood_context_domain_matrix_fixture(void)
+/* Components only: not chain admission, anchor membership, or wallet ownership. */
+int test_ironwood_context_domain_matrix(void)
 {
-    return chain_research_profile_current()==chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD) &&
+    bool ok = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
         context_domain_case("tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6",
             "4f53da1ce9c4017d34959ae363acb3c4e8fe7c4508d8aa821da71ec8fe2c113e",UPSTREAM_TEST_BRANCH,PRIVATE_RELEASE2_TEST_BRANCH) &&
         context_domain_case("tests/fixtures/ironwood/private-release-2-withdrawal.v6",
             "531906ee0328047286fd243b6e832b8af75feba11598cefb12c00c75e30575b1",PRIVATE_RELEASE2_TEST_BRANCH,UPSTREAM_TEST_BRANCH);
+    chain_params_select(CHAIN_MAIN);
+    return ok ? 0 : 1;
 }
