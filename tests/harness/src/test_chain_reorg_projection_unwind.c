@@ -850,6 +850,23 @@ static int pu_u2_complete_seed_checks(struct pu_fixture *f, struct node_db *ref,
     return failures;
 }
 
+static int pu_u2_complete_reopen_checks(struct pu_fixture *f,
+                                        struct node_db *ref,
+                                        const char *refpath, bool settled)
+{
+    int failures = 0;
+    if (ref->open) node_db_close(ref);
+    if (f->ndb.open) node_db_close(&f->ndb);
+    bool reopened = node_db_open(&f->ndb, f->dbpath) && node_db_open(ref, refpath);
+    bool reattached = reopened && pu_attach_reference(&f->ndb, refpath);
+    PU_CHECK("U2 reopened projection and catalogs equal reference",
+             settled && reattached && pu_u2_expiry_equal(&f->ndb, ref) &&
+             pu_projection_equal(&f->ndb) && pu_u2_tx_locations_equal(&f->ndb) &&
+             pu_u2_catalogs_equal(&f->ndb, ref));
+    if (reattached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    return failures;
+}
+
 static int pu_u2_complete_projection_checks(struct pu_fixture *f,
                                             struct node_db *ref,
                                             const char *refpath, bool settled)
@@ -860,15 +877,7 @@ static int pu_u2_complete_projection_checks(struct pu_fixture *f,
              attached && pu_projection_equal(&f->ndb) &&
              pu_u2_tx_locations_equal(&f->ndb) && pu_u2_catalogs_equal(&f->ndb, ref));
     if (attached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
-    if (ref->open) node_db_close(ref);
-    if (f->ndb.open) node_db_close(&f->ndb);
-    bool reopened = node_db_open(&f->ndb, f->dbpath) && node_db_open(ref, refpath);
-    bool reattached = reopened && pu_attach_reference(&f->ndb, refpath);
-    PU_CHECK("U2 reopened projection and catalogs equal reference",
-             settled && reattached && pu_u2_expiry_equal(&f->ndb, ref) &&
-             pu_projection_equal(&f->ndb) && pu_u2_tx_locations_equal(&f->ndb) &&
-             pu_u2_catalogs_equal(&f->ndb, ref));
-    if (reattached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    failures += pu_u2_complete_reopen_checks(f, ref, refpath, settled);
     return failures;
 }
 
