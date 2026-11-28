@@ -382,6 +382,17 @@ static int pu_test_busy_retry(void)
  *   (contexts/market/models/src/explorer_index_zslp.c:128-161).
  * NOT_PROVEN: legacy ZSLP balance credit (zslp_service.c:311-330,
  *   zslp.c:366-393), independent of the modern indexer.
+ * NOT_ORDERED: address backfill opens its own connection and writes addresses
+ *   (engine/composition/src/boot_address_backfill.c:77-100); concurrent cache
+ *   updates are not ordered with the hook. UTXO model cache updates and the
+ *   CLI rebuild (engine/models/src/utxo.c:459-461,529-532;
+ *   engine/entry/main_cli_modes.c:3419-3421) are NOT_PROVEN relative to it.
+ * ORDERED: HODL history worker submits its fill to the matching db service
+ *   (engine/composition/src/boot_background_workers.c:132-140,319-326);
+ *   other HODL projection/port writers
+ *   (engine/modules/storage/src/hodl_history_projection.c:142;
+ *   platform/adapters/outbound/persistence/src/hodl_history_sqlite.c:219)
+ *   are NOT_PROVEN. No chain_stats writer was located.
  * NOT_PROVEN: catalog backfills (op_return_backfill_service.c:544 and
  *   zslp_ledger_backfill_service.c:135) hold their fold guards against
  *   unwind, but broader ordering with all writers is not established.
@@ -767,6 +778,8 @@ static bool pu_clone_db(struct node_db *dst, struct node_db *src)
     return rc == SQLITE_DONE && end == SQLITE_OK;
 }
 
+static bool pu_u2_catalogs_equal(struct node_db *a, struct node_db *b);
+
 static bool pu_base_pair_equal(struct pu_fixture *f, struct node_db *base,
                                const char *path)
 {
@@ -774,7 +787,11 @@ static bool pu_base_pair_equal(struct pu_fixture *f, struct node_db *base,
     bool equal = pu_projection_equal(&f->ndb) &&
                  pu_table_equal(&f->ndb, "blocks") &&
                  pu_table_equal(&f->ndb, "zslp_balances") &&
+                 pu_table_equal(&f->ndb, "addresses") &&
+                 pu_table_equal(&f->ndb, "chain_stats") &&
+                 pu_table_equal(&f->ndb, "hodl_history") &&
                  pu_same_cursor(&f->ndb, base) &&
+                 pu_u2_catalogs_equal(&f->ndb, base) &&
                  node_db_sync_get_tip_height(&f->ndb) ==
                      node_db_sync_get_tip_height(base);
     (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
@@ -810,6 +827,11 @@ static bool pu_pair_seed(struct pu_fixture *f, struct node_db *base,
                          const char *path)
 {
     return pu_catalog_init(&f->ndb) &&
+        sqlite3_exec(f->ndb.db,
+            "INSERT INTO addresses(address_hash,balance) VALUES(X'01',7);"
+            "INSERT INTO chain_stats(height,time) VALUES(1,10);"
+            "INSERT INTO hodl_history(height,time) VALUES(1,10);",
+            NULL, NULL, NULL) == SQLITE_OK &&
         pu_index_and_fold(&f->ndb, f, PU_COMMON) &&
         pu_index_and_fold(&f->ndb, f, PU_LOSER1) &&
         pu_index_and_fold(&f->ndb, f, PU_LOSER2) &&
