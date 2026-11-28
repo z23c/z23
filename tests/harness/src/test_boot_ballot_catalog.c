@@ -110,7 +110,9 @@ static bool refusal_case(const char *dir, const char *arg, const char *cause)
     bool ok = dup2(saved, STDERR_FILENO) >= 0 && close(saved) == 0;
     rewind(capture);
     char message[1024] = {0};
-    (void)fread(message, 1, sizeof(message) - 1, capture);
+    size_t captured = fread(message, 1, sizeof(message) - 1, capture);
+    if (ferror(capture)) ok = false;
+    message[captured] = 0;
     if (fclose(capture)) ok = false;
     return ok && refused && strstr(message, cause) && research_rules_binding() == binding &&
         !ctx.ballot_catalog_pin_present && snapshot_tree(dir, "", &after) &&
