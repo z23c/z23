@@ -7,8 +7,9 @@
  * success card and whichever modal dialog is open (Transaction Error, the
  * syncing gate, the confirm dialog, the de-shield acknowledgement, Memo,
  * Discard, Couldn't send). Addresses are shown whole wherever the user
- * verifies them. Built from zw_send_view only, so the structure key covers
- * everything drawn here. */
+ * verifies them. A click focuses a confirm-dialog address, amount, or memo
+ * so it can be copied. Built from zw_send_view only, so the structure key
+ * covers everything drawn here. */
 #include <stdio.h>
 #include <string.h>
 
@@ -216,7 +217,7 @@ static void amount_row(struct gui_tree *t, const char *id, const char *left, con
     snprintf(sub, sizeof(sub), "%.24s_a", id);
     gui_text(t, sub, st, left);
     gui_attr(t, GUI_A_GROW, 1);
-    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     snprintf(sub, sizeof(sub), "%.24s_v", id);
     gui_text(t, sub, st, right);
     gui_flag(t, GUI_F_RIGHT);
@@ -242,7 +243,7 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
         if (trimmed[0] == 'z' && ml) {
             snprintf(id, sizeof(id), "sc_memo%zu", i + 1);
             gui_text(t, id, GS_MUTED, s->pending.to[i].memo);
-            gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
+            gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
         }
     }
     zw_money(s->pending.fee, zw_test_coin_units(m), amt, sizeof(amt));
@@ -301,7 +302,7 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
     zw_group_begin(t, "sc_from", "From", 12, 12, false);
     split_addr(s->pending.from, from, sizeof(from));
     gui_text(t, "sc_from_addr", GS_BODY, from);
-    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     zw_group_end(t, 12, 8);
     zw_group_begin(t, "sc_tobox", "To", 12, 12, false);
     confirm_rows(t, s, m);

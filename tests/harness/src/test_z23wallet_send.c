@@ -8,7 +8,8 @@
  * failed, still executing, connection lost mid-send, warming, a node without
  * the send key, malformed replies, a Z23 node) and the page's state machine
  * (syncing gate default No, confirm default Cancel, no double send, the
- * de-shield acknowledgement, memo, discard). Only the mock node and
+ * de-shield acknowledgement, memo, discard, clicking a confirm address
+ * copies the text on screen). Only the mock node and
  * synthetic addresses (repeated-byte payloads) are used; nothing here can
  * reach a real wallet. Set ZW_SEND_SHOTS to a folder to also write a PNG of
  * every page state. */
@@ -554,6 +555,44 @@ static const char *node_label(const struct page *p, const char *id)
     return at < 0 ? "" : gui_tree_text(p->t, &p->t->nodes[at]);
 }
 
+/* The confirm dialog wraps a z-address into two halves. A t-address stays whole. */
+static void shown_address(const char *addr, char *out, size_t cap)
+{
+    size_t n = strlen(addr), mid = n / 2;
+    if (addr[0] != 'z') snprintf(out, cap, "%s", addr);
+    else snprintf(out, cap, "%.*s\n%s", (int)mid, addr, addr + mid);
+}
+
+/* Click the text the dialog drew and copy it. want is the address as shown. */
+static bool text_copies(struct page *p, const char *id, const char *want)
+{
+    int at = gui_tree_find(p->t, id);
+    struct gui_node *n;
+    struct gui_action hit;
+    struct gui_event click = { .type = GUI_EV_MOUSE_BUTTON };
+    struct gui_event key = { .type = GUI_EV_KEY, .mods = GUI_MOD_CTRL };
+    char clip[2 * ZW_ADDR_MAX];
+    size_t nclip;
+    const char *shown;
+    if (at < 0 || !want) return false;
+    n = &p->t->nodes[at];
+    shown = gui_tree_text(p->t, n);
+    if (!(n->flags & GUI_F_FOCUSABLE) || !(n->flags & GUI_F_SELECTABLE)) return false;
+    if (!shown || strcmp(shown, want) != 0 || n->frame.w < 1 || n->frame.h < 1) return false;
+    click.button.x = n->frame.x + n->frame.w / 2;
+    click.button.y = n->frame.y + n->frame.h / 2;
+    click.button.button = 1;
+    click.button.down = true;
+    click.button.clicks = 1;
+    (void)gui_ui_event(p->ui, &click, &hit);
+    if (strcmp(p->ui->focus, id) != 0) return false;
+    key.key.key = GUI_KEY_C;
+    key.key.down = true;
+    (void)gui_ui_event(p->ui, &key, &hit);
+    nclip = gui_clipboard_get_text(p->win, clip, sizeof(clip));
+    return nclip == strlen(want) && !strcmp(clip, want);
+}
+
 /* Empty page, the first validation, then a filled de-shield form. */
 static void page_review(struct page *p)
 {
@@ -584,6 +623,12 @@ static void page_confirm(struct page *p)
           !strcmp(p->ui->focus, "sc_cancel") && strstr(node_label(p, "sc_send"), "Send 1.5 ZCL") && at >= 0 &&
           !(p->t->nodes[at].flags & GUI_F_DEFAULT));
     CHECK("the From address is shown whole", strstr(node_label(p, "sc_from_addr"), "qpq6d8g") != NULL);
+    char from_shown[2 * ZW_ADDR_MAX], to_shown[2 * ZW_ADDR_MAX];
+    shown_address(Z0, from_shown, sizeof from_shown);
+    shown_address(T1, to_shown, sizeof to_shown);
+    CHECK("clicking the confirm From address copies it", text_copies(p, "sc_from_addr", from_shown));
+    CHECK("clicking the confirm recipient copies it", text_copies(p, "sc_to1_a", to_shown));
+    gui_ui_focus(p->ui, "sc_cancel");
     CHECK("Enter in the confirm dialog cancels; nothing is sent",
           press_enter(p) && p->s->dlg == ZW_DLG_NONE && !p->s->runner);
 }
