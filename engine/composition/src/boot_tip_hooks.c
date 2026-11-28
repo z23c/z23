@@ -617,6 +617,17 @@ static bool boot_restore_preflight_segment(struct boot_svc_ctx *svc,
     return true;
 }
 
+static bool boot_restore_preflight_if_guarded(struct boot_svc_ctx *svc,
+    struct block_index **path, int depth, const char *datadir,
+    enum process_block_mempool_segment_action action,
+    const struct utxo_reorg_record *guard, bool *durable_ok)
+{
+    if (!guard || boot_restore_preflight_segment(svc, path, depth, datadir, action))
+        return true;
+    if (durable_ok) *durable_ok = false;
+    return false; /* raw-return-ok:reader logged */
+}
+
 static bool boot_process_block_restore_mempool_impl(
     void *ctx,
     struct block_index *first_disconnected,
@@ -643,11 +654,10 @@ static bool boot_process_block_restore_mempool_impl(
     char net_datadir[2048] = {0};
     const char *body_datadir = boot_restore_body_datadir(
         svc, net_datadir, sizeof(net_datadir));
-    if (guard && !boot_restore_preflight_segment(svc, path, depth, body_datadir, action)) {
-        if (durable_ok) *durable_ok = false;
-        complete = false;
+    if (!boot_restore_preflight_if_guarded(svc, path, depth, body_datadir,
+                                           action, guard, durable_ok)) {
         free(path);
-        return complete;
+        return false; /* raw-return-ok:reader logged */
     }
     for (int i = 0; i < depth; i++) {
         if (!boot_restore_one_block(svc, path[i], body_datadir, action, out,
