@@ -1139,11 +1139,8 @@ static bool main_research_private(int dirfd, struct stat *st)
     return fstat(dirfd, st) == 0 && (st->st_mode & 0777) == 0700;
 }
 
-static bool main_research_identity(const char *path,
-                                   const struct chain_research_descriptor *profile)
+static bool main_research_identity_open(const char *path, const char *expected)
 {
-    const char *expected = main_research_identity_value(profile);
-    if (!expected) return false;
     if (mkdir(path, 0700) != 0 && errno != EEXIST)
         return false;
     int dirfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -1171,6 +1168,13 @@ static bool main_research_identity(const char *path,
     close(dirfd);
     return ok;
 }
+static bool main_research_identity(const char *path,
+                                   const struct chain_research_descriptor *profile)
+{
+    const char *expected = main_research_identity_value(profile);
+    return expected && main_research_identity_open(path, expected);
+}
+
 #endif
 
 static bool main_research_unselected_ok(int argc, char **argv)

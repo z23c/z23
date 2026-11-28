@@ -880,7 +880,7 @@ const struct chain_research_descriptor *chain_research_profile_current(void)
 bool chain_research_profile_select(enum chain_research_profile id)
 {
     const struct chain_research_descriptor *d = chain_research_profile_get(id);
-    if (!d) return false;
+    if (!d || !d->base) return false;
     SelectResearchBaseParams(d->base);
     pCurrentParams = d->chain;
     currentResearch = d;

@@ -83,7 +83,7 @@ The two signed withdrawal fixtures exercise the replay boundary without modifyin
 Release-2 transport uses message-start bytes `82 cb 0b 93`, the first four raw bytes of SHA3-256 of ASCII `Z23/Ironwood/private-testnet/2026-11-29/release-2/transport/v1` without a terminator. Its base datadir is `ironwood-release2`. Its P2P and RPC ports are 28133 and 28123, exactly 100 above the corresponding rehearsal ports. These testnet-only choices leave production ZClassic, `testnet3`, `regtest`, and `ironwood-research` unchanged.
 
 <!-- claim: symbol-present researchRelease2Params core/chainparams/src/chainparams.c # deterministic release-2 transport -->
-<!-- claim: symbol-present researchRelease2BaseParams core/chainparams/src/chainparamsbase.c # separate release-2 datadir -->
+<!-- claim: symbol-present researchRelease2Params core/chainparams/src/chainparamsbase.c # separate release-2 datadir -->
 
 Select it with `-testnet-profile=ironwood-release2` and the selected ballot catalog digest. Startup requires that exact catalog before creating or privatizing the profile directory, and the directory marker distinguishes release-2 from rehearsal.
 

@@ -507,12 +507,9 @@ static int check_profile_disk_frames(const struct chain_research_descriptor *d,
     return failures;
 }
 
-static int check_research_selection(const struct chain_research_descriptor *d, const struct chain_params *main, const struct base_chain_params *base)
+static int check_release2_reselection(const struct chain_research_descriptor *d)
 {
     int failures = 0;
-    CHECK("research selects chain and base", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
-          chain_research_profile_current() == d && chain_params_get() == d->chain && BaseParams() == d->base);
-    if (chain_research_profile_current() == d) failures += check_profile_disk_frames(d, main);
     const struct chain_research_descriptor *release = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
     CHECK("release2 selects its own chain and base", release &&
           chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
@@ -520,6 +517,16 @@ static int check_research_selection(const struct chain_research_descriptor *d, c
           BaseParams() == release->base);
     CHECK("release2 selection restores rehearsal", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
           chain_research_profile_current() == d && chain_params_get() == d->chain && BaseParams() == d->base);
+    return failures;
+}
+
+static int check_research_selection(const struct chain_research_descriptor *d, const struct chain_params *main, const struct base_chain_params *base)
+{
+    int failures = 0;
+    CHECK("research selects chain and base", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
+          chain_research_profile_current() == d && chain_params_get() == d->chain && BaseParams() == d->base);
+    if (chain_research_profile_current() == d) failures += check_profile_disk_frames(d, main);
+    failures += check_release2_reselection(d);
     CHECK("unknown selection preserves research", !chain_research_profile_select((enum chain_research_profile)99) &&
           chain_research_profile_current() == d && chain_params_get() == d->chain && BaseParams() == d->base);
     chain_params_select(CHAIN_MAIN);

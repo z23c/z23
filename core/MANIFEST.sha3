@@ -38,15 +38,15 @@
 #       pair — the sealed core's identity, mirrored into
 #       hotswap/core_seal_root.h. FROZEN: SECTION/TREE are additive and
 #       do not enter this preimage.
-6ab018847275f2bf7962992743aec4819612bf0cfef054167de5ea6349802ca5  core/UNSEAL.md
-da7380ba8e8860bffe05d10c0f97ef2b2559ddb3d77810bb5d68a8c53083dc01  core/chainparams/include/chain/chainparams.h
-d3db5f8a9dfc8d0218eb2a24c1fb0d330cb39b8996340fcf772bfff9543a45f2  core/chainparams/include/chain/chainparamsbase.h
+008606ec6cbde7d1df216d0d5a84870772395f26b713cecfb01cd2c6d7be3d50  core/UNSEAL.md
+1dd507ed599d26bfb5ab56d38d3807b89e639da763875c97dde85aed45ef48cb  core/chainparams/include/chain/chainparams.h
+f849d770312c24ab809040ea132bc4ea68276118aca67368042e82c9d2067c1f  core/chainparams/include/chain/chainparamsbase.h
 584409e892797a057fd32df1d30ab041852ac243254494b215c81504daeda944  core/chainparams/include/chain/checkpoints.h
 70a619096c7c98fb5bbb315b44916b4641ab50e4938b99e5be0e8a1e0b1306d7  core/chainparams/include/chain/equihash.h
 231e550a1dda11aaeca9778910a9960c1c76a98d602fbb0cee5f9a598f028b4c  core/chainparams/include/chain/pow.h
 3235d5e1c2e14b9533c7016628e5ff89ee6e45456e7ff9b569afb0feb2f15fcc  core/chainparams/include/chain/subsidy.h
-0769579628372e78d71bedf3c841206e8c87c4f59cedfc8ae068a3b224dbcc48  core/chainparams/src/chainparams.c
-4fcb436e98ed165608866c91902851fca915f1f9d7b4b20720cea1fc62153b70  core/chainparams/src/chainparamsbase.c
+c36daa93c4916daab389c342a6d395d0ac7f8fc75bb2f48da1a4326166581d94  core/chainparams/src/chainparams.c
+b0b9080e2272001369c6e6628d81aa95c997debcebcdc76bbae95b48f508f0a1  core/chainparams/src/chainparamsbase.c
 aa3f682b2f84e9f7373cf6789567fa972d25deba38c6b87ec88011e3976d97b2  core/chainparams/src/checkpoints.c
 5edbb212e7fb9a1a559508766bae03d060e79d9b6411c553db108253d440f08c  core/chainparams/src/equihash.c
 2b19cae14188f15fee2e54785a697a205606cce99955e3667c7b5f837fe8e611  core/chainparams/src/pow.c
@@ -628,11 +628,11 @@ e84a4566fb4a01985ccbec9a4d3136a278422e1efe4f00cb8d0cf01480531064  core/params/in
 5ed0e4562789e7ea0bd9ff1238a27172669074b3d26201195aafffe1f863558e  core/params/module.cfg
 4d62b9a9b8824925e2f7efebca536ff924a96c7464067472cb07b9dd57e356dc  core/params/src/params.c
 9907071da9b95e13d236ac70fe8fa95612c7873ff9a88102d988c83ba8492b89  core/params/src/upgrades.c
-SECTION  590  4  5c62c9aa22f29922811f38284cbf3e27374a1b52dab97faecd9b553e068ef3a8  core
-SECTION  12  16  ab1d35a842f07c9eb8cf49193a10ada2094fa6ecabc92468c6673ed4d5498071  core/chainparams
-SECTION  6  24  731488ba3a42cd082ea40a65c4c083f63ed0fdfbcdac39fe392e96e8e0897c33  core/chainparams/include
-SECTION  6  30  9b8708de9d4e643dd7a52423d0479709f1b12df76f30d3f5409b33eda4bc0098  core/chainparams/include/chain
-SECTION  6  20  f5beaf20165e4646178336c24f925cb9fd1d86270e480f9ff644c51b86e9d5ed  core/chainparams/src
+SECTION  590  4  3af94018fe85f0c192eaf73b7893847cfbfb722ad6b6a7d8762009a7ba9271af  core
+SECTION  12  16  6565a4b7492551349aad33da89396d47ede50a1e1622dcdf3d187229b9b2c671  core/chainparams
+SECTION  6  24  50a053c9d097ea6dd68675fd1465110fd0c145bbc1bf13072cae711efe7ca3c5  core/chainparams/include
+SECTION  6  30  15075d7e46c78ed29d871858007cad3175ecfe872580337687123ce9f62afbaf  core/chainparams/include/chain
+SECTION  6  20  757ab226baa143a3a129135937d928693842c3d0417749cb86afd2b52788b964  core/chainparams/src
 SECTION  36  14  777a15c5fccf222eaeaeaba6d34dfb3a794e29ded9010a0b917fa547c9e243d2  core/consensus
 SECTION  17  22  e06b325886db1bb82a7ac0217dc0e361765f3fa5782cfbc37805cac3fcc74778  core/consensus/include
 SECTION  17  29  8d69ce9b20e0501a81c38f8f47bc2ecdf049fab050ffdf62d6ecaeffbdd18b1c  core/consensus/include/domain
@@ -708,5 +708,5 @@ SECTION  7  11  9b023bcd18300a51052f45e69609bb741b2832e3ce6e6a02fd21a12ea94647c0
 SECTION  4  19  e07dc0f2326862830b48105e02648f8d76dfeee9a859b7c56679c461e2cca7f1  core/params/include
 SECTION  4  29  5680a2f2d804163e77f94854ee18838480d785b74b297265f2f8a77db9d02242  core/params/include/consensus
 SECTION  2  15  8fdd673c41b8758e48c6fb225c15d7bbdf79f6816066a1d0c793d4bee2c5f6b1  core/params/src
-TREE  e57c9b7b89d5f7f2f7c3669873e2cc88c8c12333198a095bd964035c08d0403b
-ROOT  521b5b36dea712a6f75858ec23d696cfc3a8c763be3e1d821f55bb36f11f8383
+TREE  cf1802ab7d7080ad4076108461bbbb73671a78ff25b51104128f152b7d3570fc
+ROOT  e034bb38c5d2c033c67d8494d1d6c5890927f61cdb9ad80622ce982c148df619

@@ -54,8 +54,7 @@ const struct base_chain_params *ResearchRelease2BaseParams(void)
 
 void SelectResearchBaseParams(const struct base_chain_params *params)
 {
-    assert(params);
-    pCurrentBaseParams = params;
+    if (params) pCurrentBaseParams = params;
 }
 
 bool AreBaseParamsConfigured(void)
