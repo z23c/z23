@@ -6,6 +6,7 @@
 #include "chain/chainparams.h"
 #include "chain/chainparamsbase.h"
 #include "config/boot_internal.h"
+#include "config/db_service.h"
 #include "controllers/sync_controller.h"
 #include "jobs/utxo_reorg_reconcile.h"
 #include "models/block.h"
@@ -25,6 +26,7 @@
 #include "validation/process_block.h"
 #include <sqlite3.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -83,8 +85,8 @@ static bool pu_body(struct pu_fixture *f, int slot, int height, int salt,
     transaction_compute_hash(b->vtx);
     struct disk_block_pos pos;
     disk_block_pos_init(&pos);
-    static const unsigned char magic[4] = {0xfa, 0xbf, 0xb5, 0xda};
-    if (!write_block_to_disk(b, &pos, f->netdir, magic)) return false;
+    if (!write_block_to_disk(b, &pos, f->netdir,
+                             chain_params_get()->pchMessageStart)) return false;
     struct uint256 hash;
     block_get_hash(b, &hash);
     struct block_index *bi = chainstate_insert_block_index(
@@ -305,6 +307,67 @@ static int pu_test_busy_retry(void)
     return failures;
 }
 
+static int pu_test_active_catchup(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    bool opened = pu_open(&f, "active");
+    PU_CHECK("active catchup fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    bool ready = pu_seed(&f) && pu_put_record(&f);
+    node_db_catchup_test_set_active(true);
+    bool blocked = ready && !utxo_reorg_reconcile_consume(progress_store_db(), false);
+    bool pending = false;
+    PU_CHECK("active catchup defers without consuming record", blocked &&
+             pu_has_loser(&f) && node_db_sync_get_tip_height(&f.ndb) == 3 &&
+             utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    node_db_catchup_test_set_active(false);
+    PU_CHECK("active catchup retry succeeds", ready &&
+             utxo_reorg_reconcile_consume(progress_store_db(), false) &&
+             pu_no_losers(&f));
+    pu_close(&f);
+    return failures;
+}
+
+struct pu_queued_write {
+    struct pu_fixture *f;
+    _Atomic bool ran;
+};
+
+static bool pu_queued_loser(struct node_db *db, void *opaque)
+{
+    struct pu_queued_write *w = opaque;
+    bool ok = pu_index(db, &w->f->blocks[PU_LOSER1], w->f->index[PU_LOSER1]);
+    atomic_store(&w->ran, ok);
+    return ok;
+}
+
+static int pu_test_queued_projection(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    struct db_service service;
+    bool started = false;
+    bool opened = pu_open(&f, "queued");
+    PU_CHECK("queued fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    db_service_init(&service);
+    started = db_service_attach(&service, &f.ndb) && db_service_start_test_worker(&service);
+    f.svc.runtime.db_service = started ? &service : NULL;
+    struct pu_queued_write write = {.f = &f};
+    bool ready = started && pu_index(&f.ndb, &f.blocks[PU_COMMON], f.index[PU_COMMON]) &&
+        node_db_sync_set_tip(&f.ndb, f.index[PU_COMMON]->phashBlock->data, 1) &&
+        pu_put_record(&f) && db_service_enqueue_write(&service, pu_queued_loser,
+                                                       &write, NULL);
+    bool consumed = ready && utxo_reorg_reconcile_consume(progress_store_db(), false);
+    PU_CHECK("queued losing projection completes before known-fork unwind",
+             consumed && atomic_load(&write.ran) && pu_no_losers(&f));
+    f.svc.runtime.db_service = NULL;
+    if (started) db_service_stop(&service);
+    pu_close(&f);
+    return failures;
+}
+
 static int pu_test_discovery_then_hook(void)
 {
     int failures = 0;
@@ -516,10 +579,38 @@ static int pu_test_direct_contract(void)
     return failures;
 }
 
+static bool g_pu_reset_ok;
+static void pu_reset_during_discovery(struct node_db *db)
+{
+    g_pu_reset_ok = node_db_sync_reset_tip(db);
+}
+
+static int pu_test_discovery_cursor_race(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    bool opened = pu_open(&f, "cursor-race");
+    PU_CHECK("discovery cursor fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    bool ready = pu_seed(&f) &&
+        active_chain_move_window_tip(&f.ms.chain_active, f.index[PU_WINNER2]);
+    g_pu_reset_ok = false;
+    node_db_catchup_test_before_fork_unwind(pu_reset_during_discovery);
+    bool healed = ready && node_db_catchup_service_rewind_stale_fork(
+        &f.ndb, &f.ms.chain_active, f.netdir);
+    node_db_catchup_test_before_fork_unwind(NULL);
+    PU_CHECK("discovery does not advance cursor moved below fork",
+             healed && g_pu_reset_ok && node_db_sync_get_tip_height(&f.ndb) < 1);
+    pu_close(&f);
+    return failures;
+}
+
 int test_chain_reorg_projection_unwind(void);
 int test_chain_reorg_projection_unwind(void)
 {
     return pu_test_known_fork_and_import() + pu_test_busy_retry() +
+           pu_test_active_catchup() + pu_test_queued_projection() +
            pu_test_discovery_then_hook() + pu_test_parity_after_winner() +
-           pu_test_nonbusy_failure() + pu_test_direct_contract();
+           pu_test_nonbusy_failure() + pu_test_direct_contract() +
+           pu_test_discovery_cursor_race();
 }

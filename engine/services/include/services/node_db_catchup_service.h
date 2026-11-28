@@ -232,4 +232,9 @@ bool node_db_catchup_unwind_known_fork(struct node_db *ndb, const char *datadir,
                                        struct block_index *const *displaced,
                                        int depth, bool *deferred);
 
+#ifdef ZCL_TESTING
+/* Run once after discovery chooses a fork, before its unwind. */
+void node_db_catchup_test_before_fork_unwind(void (*hook)(struct node_db *));
+#endif
+
 #endif /* ZCL_SERVICES_NODE_DB_CATCHUP_SERVICE_H */

@@ -146,6 +146,14 @@ static_assert(CATCHUP_FORK_SCAN_DEPTH + 1 <= CATALOG_HISTORY_DEPTH,
               "catalog digest history must cover the deepest fork the scan "
               "can rewind to");
 
+#ifdef ZCL_TESTING
+static void (*g_before_fork_unwind)(struct node_db *);
+void node_db_catchup_test_before_fork_unwind(void (*hook)(struct node_db *))
+{
+    g_before_fork_unwind = hook;
+}
+#endif
+
 /* Shared failure policy: busy changes nothing and must be retried. Other
  * failures retain the pre-existing cursor/blocker policy. */
 static bool fork_apply_unwind(struct fork_block_source *source, int fork_h,
@@ -202,6 +210,13 @@ static bool fork_rewind_below(struct node_db *ndb,
         .after_commit = fork_move_cursor,
         .ctx = &source,
     };
+#ifdef ZCL_TESTING
+    if (g_before_fork_unwind) {
+        void (*hook)(struct node_db *) = g_before_fork_unwind;
+        g_before_fork_unwind = NULL;
+        hook(ndb);
+    }
+#endif
     return fork_apply_unwind(&source, fork_h, &src, deferred);
 }
 
