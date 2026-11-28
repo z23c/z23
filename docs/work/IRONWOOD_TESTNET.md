@@ -80,6 +80,19 @@ To reproduce the ID, hash the ASCII bytes of `Z23/Ironwood/private-testnet/2026-
 
 The two signed withdrawal fixtures exercise the replay boundary without modifying either transaction. Verify each with its own branch ID, then require rejection with the other ID. The private fixture has SHA-256 `531906ee0328047286fd243b6e832b8af75feba11598cefb12c00c75e30575b1`. The upstream fixture has SHA-256 `4f53da1ce9c4017d34959ae363acb3c4e8fe7c4508d8aa821da71ec8fe2c113e`. [Private withdrawal](../../tests/fixtures/ironwood/private-release-2-withdrawal.v6) · [Upstream withdrawal](../../tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6)
 
+Release-2 transport uses message-start bytes `82 cb 0b 93`, the first four raw bytes of SHA3-256 of ASCII `Z23/Ironwood/private-testnet/2026-11-29/release-2/transport/v1` without a terminator. Its base datadir is `ironwood-release2`. Its P2P and RPC ports are 28133 and 28123, exactly 100 above the corresponding rehearsal ports. These testnet-only choices leave production ZClassic, `testnet3`, `regtest`, and `ironwood-research` unchanged.
+
+<!-- claim: symbol-present researchRelease2Params core/chainparams/src/chainparams.c # deterministic release-2 transport -->
+<!-- claim: symbol-present researchRelease2BaseParams core/chainparams/src/chainparamsbase.c # separate release-2 datadir -->
+
+Select it with `-testnet-profile=ironwood-release2` and the selected ballot catalog digest. Startup requires that exact catalog before creating or privatizing the profile directory, and the directory marker distinguishes release-2 from rehearsal.
+
+At height 0 the gate and tip report no v6 signing branch. From height 1 they select `0x3011b17a` through the installed release-2 research binding. The existing rehearsal keeps its independent selection and the upstream `0x37a5165b` fixture domain.
+
+<!-- claim: symbol-present research_rules_gate_branch_id engine/services/src/research_rules_gate.c # binding-selected release-2 signing branch -->
+<!-- claim: symbol-present app_testnet_profile_by_name engine/composition/src/boot_node_utilities.c # release-2 startup selector -->
+<!-- claim: symbol-present main_research_identity_value engine/entry/main.c # profile-specific directory identity -->
+
 Release startup must authenticate the signing domain together with the selected genesis, activation schedule and ballot catalog. Acceptance also requires the private node to enforce the domain at both mempool and block admission, including after restart. The fixture checks cover the transaction authorization component. Integrated release acceptance remains open.
 
 ## Example ballot round (not the release schedule)

@@ -93,7 +93,21 @@ struct chain_params {
     size_t nFoundersRewardAddresses;
 };
 
-enum chain_research_profile { CHAIN_RESEARCH_IRONWOOD = 1 };
+enum chain_research_profile {
+    CHAIN_RESEARCH_IRONWOOD = 1,
+    CHAIN_RESEARCH_IRONWOOD_RELEASE2 = 2
+};
+
+#define CHAIN_IRONWOOD_RELEASE2_CATALOG_HEX \
+    "bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af"
+
+/* Descriptive release identity; it never enables transaction admission. */
+struct chain_research_release_identity {
+    const char *release_sha3_hex;
+    const char *catalog_sha3_hex;
+    uint32_t signing_branch_id;
+    int requested_v6_height;
+};
 
 struct chain_research_descriptor {
     enum chain_research_profile id;
@@ -101,6 +115,7 @@ struct chain_research_descriptor {
     const struct base_chain_params *base;
     const uint8_t *genesis_wire;
     size_t genesis_wire_len;
+    const struct chain_research_release_identity *release;
 };
 
 const struct chain_research_descriptor *chain_research_profile_get(enum chain_research_profile id);

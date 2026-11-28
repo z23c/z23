@@ -732,6 +732,12 @@ static void init_regtest_params(void)
 
 static struct chain_params researchParams;
 static struct chain_research_descriptor researchDescriptor;
+static struct chain_params researchRelease2Params;
+static struct chain_research_descriptor researchRelease2Descriptor;
+static const struct chain_research_release_identity researchRelease2Identity = {
+    "cddca51a541c1b371d43649db4048c35601d6b711189dcafac189f5576f14e9c",
+    CHAIN_IRONWOOD_RELEASE2_CATALOG_HEX, 0x3011b17au, 1
+};
 static const struct chain_research_descriptor *currentResearch;
 static const uint8_t researchGenesis[] = {
   0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -785,7 +791,23 @@ static void init_research_params(void)
     for (size_t i = 0; i < BECH32_MAX_TYPES; i++)
         snprintf(p->bech32HRPs[i], sizeof p->bech32HRPs[i], "%s", hrps[i]);
     researchDescriptor = (struct chain_research_descriptor){
-        CHAIN_RESEARCH_IRONWOOD, p, ResearchBaseParams(), researchGenesis, sizeof researchGenesis
+        CHAIN_RESEARCH_IRONWOOD, p, ResearchBaseParams(), researchGenesis, sizeof researchGenesis, NULL
+    };
+
+    researchRelease2Params = researchParams;
+    struct chain_params *r = &researchRelease2Params;
+    snprintf(r->strNetworkID, sizeof r->strNetworkID, "%s", "ironwood-rel2");
+    /* SHA3-256 of Z23/Ironwood/private-testnet/2026-11-29/release-2/transport/v1. */
+    memcpy(r->pchMessageStart, (const uint8_t[]){0x82, 0xcb, 0x0b, 0x93}, 4);
+    r->nDefaultPort = 28133;
+    r->consensus.vUpgrades[UPGRADE_OVERWINTER].nActivationHeight = NETWORK_UPGRADE_ALWAYS_ACTIVE;
+    r->consensus.vUpgrades[UPGRADE_SAPLING].nActivationHeight = NETWORK_UPGRADE_ALWAYS_ACTIVE;
+#ifdef IRONWOOD_BRANCH_ID
+    r->consensus.ironwood_branch_id = 0x3011b17au;
+#endif
+    researchRelease2Descriptor = (struct chain_research_descriptor){
+        CHAIN_RESEARCH_IRONWOOD_RELEASE2, r, ResearchRelease2BaseParams(),
+        researchGenesis, sizeof researchGenesis, &researchRelease2Identity
     };
 }
 
@@ -845,7 +867,9 @@ unsigned int chain_params_equihash_k(const struct chain_params *p, int height)
 const struct chain_research_descriptor *chain_research_profile_get(enum chain_research_profile id)
 {
     ensure_initialized();
-    return id == CHAIN_RESEARCH_IRONWOOD ? &researchDescriptor : NULL;
+    if (id == CHAIN_RESEARCH_IRONWOOD) return &researchDescriptor;
+    if (id == CHAIN_RESEARCH_IRONWOOD_RELEASE2) return &researchRelease2Descriptor;
+    return NULL;
 }
 
 const struct chain_research_descriptor *chain_research_profile_current(void)
@@ -857,7 +881,7 @@ bool chain_research_profile_select(enum chain_research_profile id)
 {
     const struct chain_research_descriptor *d = chain_research_profile_get(id);
     if (!d) return false;
-    SelectResearchBaseParams();
+    SelectResearchBaseParams(d->base);
     pCurrentParams = d->chain;
     currentResearch = d;
     return true;

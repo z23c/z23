@@ -195,6 +195,25 @@ static bool checked_withdrawal_domains(void)
         checked_withdrawal_domain("tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6",
                UINT32_C(0x37a5165b), UINT32_C(0x3011b17a));
 }
+static bool checked_release2_branch(void)
+{
+    const struct chain_research_descriptor *d =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    const struct chain_research_descriptor *r =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (!d || !r || !d->release) return false;
+    struct research_rules_binding binding = { d->chain, NULL };
+    struct research_rules_state rules = {0};
+    struct block_index parent = { .nHeight = 0 };
+    bool ok = research_rules_gate_branch_id(&binding, &rules, NULL) == 0;
+    ok = ok && research_rules_gate_branch_id(&binding, &rules, &parent) ==
+        d->release->signing_branch_id;
+    parent.nHeight = 1;
+    ok = ok && research_rules_gate_branch_id(&binding, &rules, &parent) ==
+        d->release->signing_branch_id;
+    binding.params = r->chain;
+    return ok && research_rules_gate_branch_id(&binding, &rules, &parent) == 0;
+}
 static bool checked_reward_size(void)
 {
     uint8_t wire[9313];
@@ -651,7 +670,7 @@ int test_research_rules_gate(void)
     struct research_gate_decision d = research_rules_gate_for(NULL, NULL, &b, NULL, NULL);
     block_free(&b);
     if (d.verdict != RESEARCH_GATE_PASS || d.rules.active[0] || d.rules.active[1] ||
-        d.rule || d.offender) {
+        d.branch_id || d.rule || d.offender) {
         fprintf(stderr, "research rules gate: unbound pass failed\n");
         return 1;
     }
@@ -660,6 +679,7 @@ int test_research_rules_gate(void)
     const struct research_rules_binding *installed = research_rules_binding();
     const struct miner_signal_catalog_pin *pin = installed ? installed->pin : NULL;
     failures += activation_test();
+    failures += !checked_release2_branch();
     installed = research_rules_binding();
     if (!installed || installed->pin != pin || !pin ||
         pin->start != 103 || pin->window != 20)

@@ -1390,3 +1390,7 @@ later lane flips it HARD.
 - 2026-11-28T14:15:09Z — REASON: Reseal staged checked Ironwood bundle contract with funded context evidence
   old ROOT: 8c04bf2a8da731ec5bbb1d539e12e004e6e644f5cde13d01f4343fa58c17f2c0
   by: owner unseal ritual (make core-unseal)
+
+- 2026-11-28T21:40:29Z — REASON: Add testnet-only Ironwood private release-2 profile without changing production ZClassic
+  old ROOT: 521b5b36dea712a6f75858ec23d696cfc3a8c763be3e1d821f55bb36f11f8383
+  by: owner unseal ritual (make core-unseal)

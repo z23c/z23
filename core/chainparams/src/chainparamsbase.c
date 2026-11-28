@@ -14,6 +14,7 @@ static struct base_chain_params testNetParams = { 18023, "testnet3" };
 static struct base_chain_params regTestParams = { 18023, "regtest" };
 
 static struct base_chain_params researchParams = { 28023, "ironwood-research" };
+static struct base_chain_params researchRelease2Params = { 28123, "ironwood-release2" };
 
 static const struct base_chain_params *pCurrentBaseParams = NULL;
 
@@ -46,9 +47,15 @@ const struct base_chain_params *ResearchBaseParams(void)
     return &researchParams;
 }
 
-void SelectResearchBaseParams(void)
+const struct base_chain_params *ResearchRelease2BaseParams(void)
 {
-    pCurrentBaseParams = &researchParams;
+    return &researchRelease2Params;
+}
+
+void SelectResearchBaseParams(const struct base_chain_params *params)
+{
+    assert(params);
+    pCurrentBaseParams = params;
 }
 
 bool AreBaseParamsConfigured(void)

@@ -11,6 +11,8 @@
 
 #include "test/test_core.h"
 #include "chain/chainparams.h"
+#include "base/serialize_le.h"
+#include "base/hex.h"
 #include "consensus/params.h"
 #include "consensus/upgrades.h"
 #include "core/uint256.h"
@@ -333,6 +335,75 @@ static int check_utxo_sha3_golden_vectors(void)
 static int check_research_values(const struct chain_research_descriptor *d, const struct chain_params *main);
 static int check_research_selection(const struct chain_research_descriptor *d, const struct chain_params *main, const struct base_chain_params *base);
 
+/* Release-2 keeps its own chain, base, transport and signing identity. */
+static int check_release2_identity(const struct chain_research_descriptor *r,
+                                   const struct chain_research_descriptor *d)
+{
+    int failures = 0;
+    static const char release_label[] = "Z23/Ironwood/private-testnet/2026-11-29/release-2";
+    static const char branch_label[] = "Z23/Ironwood/private-branch/v1";
+    static const char magic_label[] = "Z23/Ironwood/private-testnet/2026-11-29/release-2/transport/v1";
+    uint8_t release_hash[32], branch_hash[32], magic_hash[32], expected_release[32];
+    sha3_256((const unsigned char *)release_label, sizeof release_label - 1, release_hash);
+    sha3_256((const unsigned char *)magic_label, sizeof magic_label - 1, magic_hash);
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, (const unsigned char *)branch_label, sizeof branch_label - 1);
+    sha3_256_write(&ctx, release_hash, sizeof release_hash);
+    sha3_256_finalize(&ctx, branch_hash);
+    CHECK("release2 has explicit pinned identity", d->release &&
+        !strcmp(d->release->release_sha3_hex, "cddca51a541c1b371d43649db4048c35601d6b711189dcafac189f5576f14e9c") &&
+        !strcmp(d->release->catalog_sha3_hex, "bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af") &&
+        d->release->signing_branch_id == 0x3011b17au && d->release->requested_v6_height == 1);
+    CHECK("release2 label derives the pinned identity", d->release &&
+        zcl_hex_decode_lower(d->release->release_sha3_hex, expected_release, sizeof expected_release) &&
+        !memcmp(release_hash, expected_release, sizeof release_hash));
+    CHECK("release2 branch derives from release identity", zcl_read_u32_le(branch_hash) == 0x3011b17au);
+    CHECK("release2 magic is distinct and derived", !memcmp(d->chain->pchMessageStart, magic_hash, 4) &&
+        memcmp(d->chain->pchMessageStart, r->chain->pchMessageStart, 4));
+    CHECK("release2 has pinned network, datadir and ports",
+        !strcmp(d->chain->strNetworkID, "ironwood-rel2") &&
+        !strcmp(d->base->strDataDir, "ironwood-release2") &&
+        strcmp(d->base->strDataDir, r->base->strDataDir) &&
+        d->base->nRPCPort == 28123 && d->chain->nDefaultPort == 28133);
+    return failures;
+}
+
+static int check_release2_chain(const struct chain_research_descriptor *r,
+                                const struct chain_research_descriptor *d)
+{
+    int failures = 0;
+    CHECK("release2 uses the fixed genesis exactly", d->genesis_wire_len == 276 &&
+        d->genesis_wire_len == r->genesis_wire_len &&
+        !memcmp(d->genesis_wire, r->genesis_wire, d->genesis_wire_len) &&
+        uint256_eq(&d->chain->consensus.hashGenesisBlock, &r->chain->consensus.hashGenesisBlock));
+    CHECK("release2 shielded schedule starts at H0",
+        d->chain->consensus.vUpgrades[UPGRADE_OVERWINTER].nActivationHeight == 0 &&
+        d->chain->consensus.vUpgrades[UPGRADE_SAPLING].nActivationHeight == 0 &&
+        r->chain->consensus.vUpgrades[UPGRADE_SAPLING].nActivationHeight != 0);
+    CHECK("release2 keeps Equihash 48,5", chain_params_equihash_n(d->chain, 0) == 48 &&
+        chain_params_equihash_k(d->chain, 0) == 5 && chain_params_equihash_n(d->chain, 144) == 48 &&
+        chain_params_equihash_k(d->chain, 144) == 5);
+    return failures;
+}
+
+static int check_release2_descriptor(void)
+{
+    int failures = 0;
+    const struct chain_research_descriptor *r = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    const struct chain_params *before = chain_params_get();
+    const struct base_chain_params *base = BaseParams();
+    CHECK("release2 lookup has no selection side effect", d && r &&
+        chain_params_get() == before && BaseParams() == base);
+    if (!d || !r || !d->chain || !d->base) return failures + 1;
+    CHECK("release2 descriptor is separate from rehearsal",
+        d != r && d->chain != r->chain && d->base != r->base);
+    failures += check_release2_chain(r, d);
+    failures += check_release2_identity(r, d);
+    return failures;
+}
+
 static int check_research_profile(void)
 {
     int failures = 0;
@@ -343,6 +414,7 @@ static int check_research_profile(void)
     CHECK("unknown research profile fails closed", !chain_research_profile_get((enum chain_research_profile)99) &&
           !chain_research_profile_select((enum chain_research_profile)99) && chain_params_get() == main && BaseParams() == base);
     if (!d) return failures + 1;
+    failures += check_release2_descriptor();
     failures += check_research_values(d, main);
     failures += check_research_selection(d, main, base);
     return failures;
@@ -441,6 +513,13 @@ static int check_research_selection(const struct chain_research_descriptor *d, c
     CHECK("research selects chain and base", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
           chain_research_profile_current() == d && chain_params_get() == d->chain && BaseParams() == d->base);
     if (chain_research_profile_current() == d) failures += check_profile_disk_frames(d, main);
+    const struct chain_research_descriptor *release = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    CHECK("release2 selects its own chain and base", release &&
+          chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+          chain_research_profile_current() == release && chain_params_get() == release->chain &&
+          BaseParams() == release->base);
+    CHECK("release2 selection restores rehearsal", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
+          chain_research_profile_current() == d && chain_params_get() == d->chain && BaseParams() == d->base);
     CHECK("unknown selection preserves research", !chain_research_profile_select((enum chain_research_profile)99) &&
           chain_research_profile_current() == d && chain_params_get() == d->chain && BaseParams() == d->base);
     chain_params_select(CHAIN_MAIN);

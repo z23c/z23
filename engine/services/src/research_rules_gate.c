@@ -9,6 +9,26 @@ static bool gate_missing_parent(const struct block *block, const struct block_in
     return block && !parent && !uint256_is_null(&block->header.hashPrevBlock);
 }
 
+uint32_t research_rules_gate_branch_id(const struct research_rules_binding *binding,
+    const struct research_rules_state *rules, const struct block_index *parent)
+{
+    if (!binding || !binding->params) return 0;
+    const struct chain_research_descriptor *release =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    if (release && binding->params == release->chain && release->release) {
+        int64_t height = parent ? (int64_t)parent->nHeight + 1 : 0;
+        if (height >= release->release->requested_v6_height)
+            return release->release->signing_branch_id;
+    }
+#ifdef IRONWOOD_BRANCH_ID
+    if (rules && rules->active[RESEARCH_RULE_V6])
+        return binding->params->consensus.ironwood_branch_id;
+#else
+    (void)rules;
+#endif
+    return 0;
+}
+
 struct research_gate_decision research_rules_gate_for(
     const struct research_rules_binding *binding, const struct chain_params *params,
     const struct block *block, const struct block_index *parent, const char *datadir)
@@ -28,6 +48,7 @@ struct research_gate_decision research_rules_gate_for(
         snprintf(d.detail, sizeof d.detail, "%s", r.message);
         return d;
     }
+    d.branch_id = research_rules_gate_branch_id(binding, &d.rules, parent);
     enum research_block_size_verdict size = research_block_size_check_under(
         block, research_block_size_limit_for(params, &d.rules));
     if (size != RESEARCH_BLOCK_SIZE_OK) {

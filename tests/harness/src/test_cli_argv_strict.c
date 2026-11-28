@@ -1991,6 +1991,44 @@ static int cas_test_research_empty_mode(void)
     return failures;
 }
 
+static int cas_test_release2_profile(void)
+{
+    int failures = 0;
+    TEST("release2 uses selected catalog and separate identity") {
+        char home[PATH_MAX], dir[PATH_MAX + 64], marker[PATH_MAX + 96];
+        char parent[PATH_MAX + 16], out[8192], value[64];
+        ASSERT(test_mkdtemp(home, sizeof(home), "cas_release2") != NULL);
+        ASSERT(snprintf(dir, sizeof(dir), "%s/ironwood-release2", home) > 0);
+        ASSERT(snprintf(marker, sizeof(marker), "%s/.z23-research-profile", dir) > 0);
+        ASSERT(snprintf(parent, sizeof(parent), "-datadir=%s", home) > 0);
+        ASSERT(mkdir(dir, 0755) == 0 && chmod(dir, 0755) == 0);
+        char *wrong[] = {(char *)CAS_BIN, (char *)"-testnet-profile=ironwood-release2",
+            parent, (char *)"-testballotcatalog=0000000000000000000000000000000000000000000000000000000000000000",
+            (char *)"-help", NULL};
+        int wrong_rc = cas_run(wrong, home, out, sizeof(out));
+        struct stat st;
+        bool untouched = stat(dir, &st) == 0 && (st.st_mode & 0777) == 0755 &&
+            access(marker, F_OK) != 0;
+        char *selected[] = {(char *)CAS_BIN, (char *)"-testnet-profile=ironwood-release2",
+            parent, (char *)"-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af",
+            (char *)"-help", NULL};
+        int selected_rc = cas_run(selected, home, out, sizeof(out));
+        FILE *f = fopen(marker, "r");
+        bool marked = f && fread(value, 1, sizeof value, f) ==
+            strlen("z23-research-profile:ironwood-release2:v1\n");
+        if (f) fclose(f);
+        marked = marked && !memcmp(value, "z23-research-profile:ironwood-release2:v1\n",
+            strlen("z23-research-profile:ironwood-release2:v1\n"));
+        f = fopen(marker, "w");
+        ASSERT(f != NULL && fputs("z23-research-profile:ironwood:v1\n", f) >= 0 && fclose(f) == 0);
+        int foreign_rc = cas_run(selected, home, out, sizeof(out));
+        (void)test_rm_rf_recursive(home);
+        ASSERT(wrong_rc != 0 && untouched && selected_rc == 0 && marked && foreign_rc != 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int cas_test_research_concurrent_creation(void)
 {
     int failures = 0;
@@ -2276,6 +2314,7 @@ int test_cli_argv_strict(void)
     failures += cas_test_research_selector_case();
     failures += cas_test_research_marker_guards();
     failures += cas_test_research_empty_mode();
+    failures += cas_test_release2_profile();
     failures += cas_test_research_private_directory();
     failures += cas_test_research_concurrent_creation();
     failures += cas_test_research_import_refusals();

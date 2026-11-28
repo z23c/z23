@@ -405,6 +405,8 @@ const struct chain_research_descriptor *app_testnet_profile_by_name(const char *
 {
     if (name && strcmp(name, "ironwood") == 0)
         return chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (name && strcmp(name, "ironwood-release2") == 0)
+        return chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
     return NULL;
 }
 

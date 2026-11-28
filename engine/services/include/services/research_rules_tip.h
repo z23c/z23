@@ -6,10 +6,12 @@
 #include "primitives/transaction.h"
 
 struct block_index;
-struct research_tip_rules { bool freeze, capped; bool unavailable; };
+#include "services/research_rules_gate.h"
+struct research_tip_rules { bool freeze, capped; bool unavailable; uint32_t branch_id; };
 
 /* Current active tip; unavailable state fails closed. */
 struct research_tip_rules research_rules_tip(void);
+uint32_t research_rules_tip_branch_id(const struct block_index *parent);
 /* The parent of an already assembled template, not a newly sampled tip. */
 struct research_tip_rules research_rules_tip_for_parent(const struct block_index *parent);
 /* Sapling value_balance alone; v6 has no consensus parser on this base. A

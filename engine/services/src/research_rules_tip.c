@@ -32,8 +32,14 @@ struct research_tip_rules research_rules_tip_for_parent(const struct block_index
     return (struct research_tip_rules){
         .freeze = state.active[RESEARCH_RULE_DEPOSIT_FREEZE],
         .capped = state.active[RESEARCH_RULE_BLOCK_CAP],
-        .unavailable = false
+        .unavailable = false,
+        .branch_id = research_rules_gate_branch_id(binding, &state, parent)
     };
+}
+
+uint32_t research_rules_tip_branch_id(const struct block_index *parent)
+{
+    return research_rules_tip_for_parent(parent).branch_id;
 }
 
 struct research_tip_rules research_rules_tip(void)

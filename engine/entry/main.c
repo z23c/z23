@@ -1034,7 +1034,9 @@ static bool main_research_path(int argc, char **argv,
         parent = getenv("HOME");
     }
     if (!parent || !*parent || !selection->profile->base ||
-        strcmp(selection->profile->base->strDataDir, "ironwood-research"))
+        !selection->profile->base->strDataDir ||
+        (selection->profile->id != CHAIN_RESEARCH_IRONWOOD &&
+         selection->profile->id != CHAIN_RESEARCH_IRONWOOD_RELEASE2))
         return false;
     int n = snprintf(arg, capacity, selection->datadir_index
                      ? "-datadir=%s/%s" : "-datadir=%s/.zclassic-c23-%s",
@@ -1054,7 +1056,19 @@ static bool main_research_path(int argc, char **argv,
 #if !defined(_WIN32)
 static const char main_research_marker[] = ".z23-research-profile";
 static const char main_research_pending[] = ".z23-research-profile.pending";
-static const char main_research_identity_value[] = "z23-research-profile:ironwood:v1\n";
+static const char main_research_identity_ironwood[] = "z23-research-profile:ironwood:v1\n";
+static const char main_research_identity_release2[] =
+    "z23-research-profile:ironwood-release2:v1\n";
+
+static const char *main_research_identity_value(const struct chain_research_descriptor *profile)
+{
+    if (!profile) return NULL;
+    if (profile->id == CHAIN_RESEARCH_IRONWOOD)
+        return main_research_identity_ironwood;
+    if (profile->id == CHAIN_RESEARCH_IRONWOOD_RELEASE2)
+        return main_research_identity_release2;
+    return NULL;
+}
 
 static bool main_research_dir_recoverable(int dirfd)
 {
@@ -1077,36 +1091,39 @@ static bool main_research_dir_recoverable(int dirfd)
     return empty;
 }
 
-static bool main_research_value_valid(int dirfd, const char *name)
+static bool main_research_value_valid(int dirfd, const char *name, const char *expected)
 {
+    if (!expected) return false;
+    size_t len = strlen(expected);
+    if (len >= 64) return false;
     int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
-    char value[sizeof(main_research_identity_value)];
+    char value[64];
     ssize_t n = read(fd, value, sizeof(value));
     close(fd);
-    return n == (ssize_t)(sizeof(main_research_identity_value) - 1) &&
-        memcmp(value, main_research_identity_value, (size_t)n) == 0;
+    return n == (ssize_t)len && memcmp(value, expected, (size_t)n) == 0;
 }
 
-static bool main_research_recover(int dirfd)
+static bool main_research_recover(int dirfd, const char *expected)
 {
     if (!main_research_dir_recoverable(dirfd)) return false;
     struct stat pending;
     if (fstatat(dirfd, main_research_pending, &pending, AT_SYMLINK_NOFOLLOW) != 0)
         return errno == ENOENT;
     return S_ISREG(pending.st_mode) &&
-        main_research_value_valid(dirfd, main_research_pending);
+        main_research_value_valid(dirfd, main_research_pending, expected);
 }
 
-static bool main_research_publish(int dirfd)
+static bool main_research_publish(int dirfd, const char *expected)
 {
+    if (!expected) return false;
     int fd = openat(dirfd, main_research_pending,
                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
-    size_t len = sizeof(main_research_identity_value) - 1;
-    bool ok = write(fd, main_research_identity_value, len) == (ssize_t)len &&
+    size_t len = strlen(expected);
+    bool ok = write(fd, expected, len) == (ssize_t)len &&
               fsync(fd) == 0;
     if (close(fd) != 0) ok = false;
     if (ok && linkat(dirfd, main_research_pending, dirfd, main_research_marker, 0) != 0)
@@ -1122,8 +1139,11 @@ static bool main_research_private(int dirfd, struct stat *st)
     return fstat(dirfd, st) == 0 && (st->st_mode & 0777) == 0700;
 }
 
-static bool main_research_identity(const char *path)
+static bool main_research_identity(const char *path,
+                                   const struct chain_research_descriptor *profile)
 {
+    const char *expected = main_research_identity_value(profile);
+    if (!expected) return false;
     if (mkdir(path, 0700) != 0 && errno != EEXIST)
         return false;
     int dirfd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -1135,8 +1155,8 @@ static bool main_research_identity(const char *path)
         return false;
     }
     if (flock(dirfd, LOCK_EX | LOCK_NB) != 0) { close(dirfd); return false; }
-    bool marked = main_research_value_valid(dirfd, main_research_marker);
-    if (!marked && !main_research_recover(dirfd)) { close(dirfd); return false; }
+    bool marked = main_research_value_valid(dirfd, main_research_marker, expected);
+    if (!marked && !main_research_recover(dirfd, expected)) { close(dirfd); return false; }
     if (!main_research_private(dirfd, &private_dir)) {
         close(dirfd);
         return false;
@@ -1147,7 +1167,7 @@ static bool main_research_identity(const char *path)
         return false;
     }
     if (fsync(dirfd) != 0) { close(dirfd); return false; }
-    bool ok = main_research_publish(dirfd);
+    bool ok = main_research_publish(dirfd, expected);
     close(dirfd);
     return ok;
 }
@@ -1287,7 +1307,13 @@ static bool main_research_bind(const struct main_research_selection *research,
         return false;
     }
 #if !defined(_WIN32)
-    if (research->profile && !main_research_identity(path + 9)) {
+    if (research->profile && research->profile->release &&
+        strcmp(GetArg("-testballotcatalog", ""),
+               research->profile->release->catalog_sha3_hex)) {
+        fprintf(stderr, "FATAL: release-2 requires its selected ballot catalog\n");
+        return false;
+    }
+    if (research->profile && !main_research_identity(path + 9, research->profile)) {
         fprintf(stderr, "Research profile directory identity is missing or invalid.\n");
         return false;
     }

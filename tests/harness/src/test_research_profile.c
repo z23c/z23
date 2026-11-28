@@ -5,6 +5,7 @@
 #include "services/miner_signal_catalog.h"
 #include "services/miner_signal_round.h"
 #include "services/miner_ballot_template.h"
+#include "services/research_rules_gate.h"
 
 #include "base/hex.h"
 #include "chain/chainparams.h"
@@ -279,6 +280,24 @@ static int template_case(const struct chain_research_descriptor *d,
     return 0;
 }
 
+static int installed_release2_branch(void)
+{
+    const struct chain_research_descriptor *d =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    RP_CHECK(d && d->release);
+    struct miner_signal_catalog_pin pin = { .start = 121, .window = 20, .count = 2 };
+    memcpy(pin.genesis, d->chain->consensus.hashGenesisBlock.data, 32);
+    RP_CHECK(research_rules_install(d->chain, &pin));
+    const struct research_rules_binding *binding = research_rules_binding();
+    RP_CHECK(binding && binding->params == d->chain && binding->pin == &pin);
+    struct research_rules_state rules = {0};
+    struct block_index parent = { .nHeight = 0 };
+    RP_CHECK(research_rules_gate_branch_id(binding, &rules, NULL) == 0);
+    RP_CHECK(research_rules_gate_branch_id(binding, &rules, &parent) ==
+        d->release->signing_branch_id);
+    return 0;
+}
+
 int test_research_profile(void)
 {
     uint8_t baseline[32];
@@ -294,6 +313,7 @@ int test_research_profile(void)
     if (child_cases(&published, &moved)) return 1;
     if (ballot_cases(&published)) return 1;
     if (template_case(d, &published)) return 1;
+    if (installed_release2_branch()) return 1;
     printf("research_profile: identity and ballot round passed\n");
     return 0;
 }
