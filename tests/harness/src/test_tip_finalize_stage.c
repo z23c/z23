@@ -12,6 +12,7 @@
 #include "jobs/tip_finalize_stage.h"
 #include "jobs/reducer_frontier.h"
 #include "platform/private_directory.h"
+#include "platform/time_compat.h"
 #include "util/boot_scan.h"
 /* src-private: the current-tip-missing observe helper under test (Task A #11). */
 #include "../../../engine/jobs/src/tip_finalize_stage_observe.h"
@@ -30,6 +31,8 @@
 #include "validation/main_state.h"
 
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3246,6 +3249,57 @@ static int tip_finalize_mutant_gap_tests(void)
     return failures;
 }
 
+struct tip_observer_race {
+    _Atomic unsigned reads;
+    _Atomic bool stop;
+    _Atomic bool bad_pair;
+};
+static void *tip_observer_reader(void *arg)
+{
+    struct tip_observer_race *race = arg;
+    uint8_t expected[32]; memset(expected, 0x5a, sizeof expected);
+    while (!atomic_load(&race->stop)) {
+        int64_t height = -1; uint8_t hash[32];
+        if (tip_finalize_stage_authority_snapshot(&height, hash) &&
+            (height != 17 || memcmp(hash, expected, sizeof hash)))
+            atomic_store(&race->bad_pair, true);
+        atomic_fetch_add(&race->reads, 1);
+    }
+    return NULL;
+}
+static int case_observer_lifetime(void)
+{
+    int failures = 0; pthread_t thread;
+    struct tip_observer_race race = {0};
+    uint8_t hash[32]; memset(hash, 0x5a, sizeof hash);
+    tip_finalize_observe_shutdown();
+    tip_finalize_observe_init();
+    int started = pthread_create(&thread, NULL, tip_observer_reader, &race);
+    TF_CHECK("observer: concurrent reader starts", started == 0);
+    if (!started) {
+        for (int i = 0; i < 500 && !atomic_load(&race.reads); ++i) platform_sleep_ms(1);
+        TF_CHECK("observer: reader ran before shutdown", atomic_load(&race.reads) > 0);
+        for (int i = 0; i < 512; ++i) {
+            tip_finalize_observe_update_last_advance(17, hash);
+            tip_finalize_observe_shutdown();
+            tip_finalize_observe_init();
+        }
+        atomic_store(&race.stop, true);
+        TF_CHECK("observer: concurrent reader joins", pthread_join(thread, NULL) == 0);
+        TF_CHECK("observer: pair remains coherent through shutdown", !atomic_load(&race.bad_pair));
+    }
+    tip_finalize_observe_shutdown();
+    int64_t height = 99; uint8_t actual[32];
+    TF_CHECK("observer: shutdown clears authority", !tip_finalize_stage_authority_snapshot(&height, actual));
+    tip_finalize_observe_init();
+    tip_finalize_observe_update_last_advance(17, hash);
+    TF_CHECK("observer: authority works after reinit",
+             tip_finalize_stage_authority_snapshot(&height, actual) && height == 17 &&
+             !memcmp(actual, hash, sizeof hash));
+    tip_finalize_observe_shutdown();
+    return failures;
+}
+
 int test_tip_finalize_stage(void);
 int test_tip_finalize_stage(void)
 {
@@ -3403,6 +3457,7 @@ int test_tip_finalize_stage(void)
      * (height in reason), and the clear helper (called once old_tip resolves)
      * removes it. */
     failures += case_tip_missing();
+    failures += case_observer_lifetime();
 
     /* Differential property KAT: the incremental utxo_apply SUM cache must
      * equal the pure SUM(...) WHERE height<=? AND ok=1 at EVERY finalized

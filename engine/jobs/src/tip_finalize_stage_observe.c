@@ -132,18 +132,11 @@ void tip_finalize_observe_shutdown(void)
      * loses nothing (tests re-init in-process). */
     blocker_clear(TF_CURSOR_GAP_BLOCKER_ID);
     stage_upstream_log_hole_clear(STAGE_NAME);
-    pthread_mutex_lock(&g_lifecycle_lock);
-    if (g_mutexes_ready) {
-        zcl_mutex_lock(&g_block_reason_mu);
-        g_last_precondition_reason[0] = '\0';
-        zcl_mutex_unlock(&g_block_reason_mu);
-        zcl_mutex_destroy(&g_last_advance_hash_mu);
-        zcl_mutex_destroy(&g_block_reason_mu);
-        g_mutexes_ready = false;
-    } else {
-        g_last_precondition_reason[0] = '\0';
-    }
-    pthread_mutex_unlock(&g_lifecycle_lock);
+    /* Observers may outlive stage shutdown. Keep both mutexes alive
+     * for the process lifetime so their readers cannot race destruction. */
+    zcl_mutex_lock(&g_block_reason_mu);
+    g_last_precondition_reason[0] = 0;
+    zcl_mutex_unlock(&g_block_reason_mu);
 }
 
 void tip_finalize_observe_mark_step(void)
