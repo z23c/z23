@@ -5908,6 +5908,12 @@ $(TEST_GROUP_WEIGHTS_BIN): tools/dev/test_group_weights.c \
 # because Make runs it at parse time); the same body is `z23-dev dev test groups`.
 .PHONY: test-group-list
 test-group-list: $(TEST_GROUP_LIST_BIN)
+# Validate the candidate catalog and its impact rules before a full landing proof.
+.PHONY: proof-impact-rules
+proof-impact-rules: $(TEST_GROUP_LIST_BIN)
+	@$(TEST_GROUP_LIST_BIN) --check-impact-rules
+
+lint-preflight lint-fast-preflight: proof-impact-rules
 $(TEST_GROUP_LIST_BIN): $(TEST_GROUP_LIST_SRCS) $(TEST_GROUP_LIST_HDRS)
 	$(TEST_GROUP_LIST_BUILD)
 test-group-weights-regen: $(TEST_GROUP_WEIGHTS_BIN)
