@@ -29,6 +29,7 @@
 #include "validation/process_block.h"
 #include "validation/process_block_invalidate.h"
 #include "znam/znam.h"
+#include "zslp/slp.h"
 #include <sqlite3.h>
 #include <errno.h>
 #include <stdatomic.h>
@@ -48,7 +49,8 @@ extern bool node_db_catchup_unwind_known_fork(
 } while (0)
 
 enum { PU_COMMON, PU_LOSER1, PU_LOSER2, PU_WINNER1, PU_WINNER2,
-       PU_WINNER3, PU_COUNT };
+       PU_WINNER3, PU_U0, PU_U1, PU_U2, PU_ULOSER, PU_UWIN1, PU_UWIN2,
+       PU_COUNT };
 
 struct pu_fixture {
     char dir[256], netdir[512], dbpath[640];
@@ -172,14 +174,18 @@ static void pu_close(struct pu_fixture *f)
 static bool pu_save_tx(struct node_db *ndb, const struct block *b,
                        const struct block_index *bi)
 {
-    struct db_tx_index tx = {0};
-    memcpy(tx.txid, b->vtx[0].hash.data, 32);
-    memcpy(tx.block_hash, bi->phashBlock->data, 32);
-    tx.block_height = bi->nHeight;
-    tx.file_num = bi->nFile;
-    tx.file_pos = (int)bi->nDataPos;
-    tx.is_coinbase = true;
-    return db_tx_save(ndb, &tx);
+    for (size_t i = 0; i < b->num_vtx; i++) {
+        struct db_tx_index tx = {0};
+        memcpy(tx.txid, b->vtx[i].hash.data, 32);
+        memcpy(tx.block_hash, bi->phashBlock->data, 32);
+        tx.block_height = bi->nHeight;
+        tx.tx_index = (int)i;
+        tx.file_num = bi->nFile;
+        tx.file_pos = (int)bi->nDataPos;
+        tx.is_coinbase = (i == 0);
+        if (!db_tx_save(ndb, &tx)) return false;
+    }
+    return true;
 }
 
 static bool pu_index(struct node_db *ndb, const struct block *b,
@@ -547,8 +553,12 @@ static bool pu_projection_equal(struct node_db *db)
         "zanc_anchors", "zid_identities", "onion_directory", "op_return_index",
         "catalog_digest_history"
     };
-    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++)
-        if (!pu_table_equal(db, tables[i])) return false;
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        if (!pu_table_equal(db, tables[i])) {
+            printf("projection table differs: %s\n", tables[i]);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -580,6 +590,329 @@ static bool pu_auditor_clean(struct pu_fixture *f)
     g_state_auditor_test_datadir = NULL;
     state_auditor_reset_for_test();
     return ok;
+}
+
+/* U2 uses a complete common prefix: registration at 1 and renewal at 2.
+ * Both blocks also contain SLP rows so a rewalk below the catalog cursor
+ * tests actual ledger and validity data rather than empty tables. */
+static bool pu_u2_tx(struct transaction *tx, const uint8_t *script, size_t len,
+                     const uint8_t *prev, uint32_t vout, uint8_t owner)
+{
+    transaction_init(tx);
+    if (!transaction_alloc(tx, 1, 3)) return false;
+    if (prev) {
+        memcpy(tx->vin[0].prevout.hash.data, prev, 32);
+        tx->vin[0].prevout.n = vout;
+    } else {
+        memset(tx->vin[0].prevout.hash.data, 0, 32);
+        tx->vin[0].prevout.n = UINT32_MAX;
+    }
+    tx->vout[0].value = 0;
+    memcpy(tx->vout[0].script_pub_key.data, script, len);
+    tx->vout[0].script_pub_key.size = len;
+    for (size_t i = 1; i < 3; i++) {
+        uint8_t *p = tx->vout[i].script_pub_key.data;
+        p[0] = 0x76; p[1] = 0xa9; p[2] = 0x14;
+        memset(p + 3, owner, 20);
+        p[23] = 0x88; p[24] = 0xac;
+        tx->vout[i].script_pub_key.size = 25;
+        tx->vout[i].value = (int64_t)i * 100;
+    }
+    transaction_compute_hash(tx);
+    return true;
+}
+
+static bool pu_u2_append_slp(struct pu_fixture *f, int slot, bool send)
+{
+    struct block *b = &f->blocks[slot];
+    uint8_t script[300];
+    size_t len;
+    const uint8_t *prev;
+    if (send) {
+        const struct transaction *gen = &f->blocks[PU_U1].vtx[1];
+        struct uint256 wire;
+        for (int i = 0; i < 32; i++) wire.data[i] = gen->hash.data[31 - i];
+        const uint64_t amounts[] = { 600 };
+        len = slp_build_send(script, sizeof(script), &wire, amounts, 1);
+        prev = gen->hash.data;
+    } else {
+        len = slp_build_genesis(script, sizeof(script), "PU", "Projection",
+                                "", NULL, 0, 0, 1000);
+        prev = f->blocks[PU_U0].vtx[0].hash.data;
+    }
+    if (!len) return false;
+    struct transaction *v = realloc(b->vtx, 2 * sizeof(*v));
+    if (!v) return false;
+    b->vtx = v;
+    b->num_vtx = 2;
+    return pu_u2_tx(&v[1], script, len, prev, send ? 1 : 2, 0x42);
+}
+
+static bool pu_u2_body(struct pu_fixture *f, int slot, int height, int salt,
+                       struct block_index *parent, bool losing_overlay)
+{
+    if (!pu_body(f, slot, height, salt, parent)) return false;
+    struct block *b = &f->blocks[slot];
+    uint8_t script[300];
+    size_t len = 0;
+    if (slot == PU_U1)
+        len = znam_build_register(script, sizeof(script), "rewindname",
+                                  ZNAM_TYPE_TADDR, "t1target");
+    else if (slot == PU_U2 || (slot == PU_ULOSER && losing_overlay))
+        len = znam_build_renew(script, sizeof(script), "rewindname");
+    else {
+        script[0] = 0x6a; script[1] = 1; script[2] = (uint8_t)(height + salt);
+        len = 3;
+    }
+    if (!len) return false;
+    const uint8_t *prev = slot == PU_U1 ? f->blocks[PU_U0].vtx[0].hash.data :
+                          slot == PU_U2 ? f->blocks[PU_U1].vtx[0].hash.data : NULL;
+    transaction_free(&b->vtx[0]);
+    if (!pu_u2_tx(&b->vtx[0], script, len, prev, 1, 0x31)) return false;
+    if ((slot == PU_U1 || slot == PU_U2) &&
+        !pu_u2_append_slp(f, slot, slot == PU_U2)) return false;
+    struct disk_block_pos pos;
+    disk_block_pos_init(&pos);
+    if (!write_block_to_disk(b, &pos, f->netdir,
+                             chain_params_get()->pchMessageStart)) return false;
+    f->index[slot]->nFile = pos.nFile;
+    f->index[slot]->nDataPos = pos.nPos;
+    return true;
+}
+
+static bool pu_u2_build(struct pu_fixture *f, bool losing_overlay)
+{
+    return pu_u2_body(f, PU_U0, 0, 3, NULL, false) &&
+           pu_u2_body(f, PU_U1, 1, 3, f->index[PU_U0], false) &&
+           pu_u2_body(f, PU_U2, 2, 3, f->index[PU_U1], false) &&
+           pu_u2_body(f, PU_ULOSER, 3, 3, f->index[PU_U2], losing_overlay) &&
+           pu_u2_body(f, PU_UWIN1, 3, 4, f->index[PU_U2], false) &&
+           pu_u2_body(f, PU_UWIN2, 4, 4, f->index[PU_UWIN1], false);
+}
+
+static int64_t pu_u2_expiry(struct node_db *db)
+{
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db->db,
+            "SELECT expiry_height FROM znam_names WHERE name='rewindname'",
+            -1, &s, NULL) != SQLITE_OK) return -1;
+    int64_t expiry = sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s, 0) : -1;
+    sqlite3_finalize(s);
+    return expiry;
+}
+
+static bool pu_u2_fold_zslp(struct node_db *db, int height)
+{
+    int32_t previous;
+    uint8_t digest[32], next[32];
+    return zslp_ledger_get_cursor(db, &previous, digest) &&
+           previous == height - 1 &&
+           zslp_ledger_fold_and_commit(db, previous, digest, height, next);
+}
+
+static bool pu_u2_index_fold(struct node_db *db, struct pu_fixture *f, int slot)
+{
+    return pu_index(db, &f->blocks[slot], f->index[slot]) &&
+           pu_catalog_fold(db, &f->blocks[slot], f->index[slot]) &&
+           pu_u2_fold_zslp(db, f->index[slot]->nHeight);
+}
+
+static bool pu_u2_fold_winner(struct node_db *db, struct pu_fixture *f, int slot)
+{
+    return pu_catalog_fold(db, &f->blocks[slot], f->index[slot]) &&
+           pu_u2_fold_zslp(db, f->index[slot]->nHeight);
+}
+
+static bool pu_u2_record(struct pu_fixture *f)
+{
+    struct utxo_reorg_record record = {
+        .fork_height = 2, .first_height = 3, .last_height = 3
+    };
+    memcpy(record.first_hash, f->index[PU_ULOSER]->phashBlock->data, 32);
+    memcpy(record.last_hash, record.first_hash, 32);
+    sqlite3 *db = progress_store_db();
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    if (!utxo_reorg_record_write(db, &record)) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    return sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static bool pu_u2_adopt(struct pu_fixture *f)
+{
+    sqlite3 *db = progress_store_db();
+    arith_uint256_set_u64(&f->index[PU_ULOSER]->nChainWork, 3);
+    arith_uint256_set_u64(&f->index[PU_UWIN2]->nChainWork, 4);
+    f->ms.pindex_best_header = f->index[PU_UWIN2];
+    uint64_t before = header_admit_adoption_count();
+    return stage_table_ensure(db) && stage_set_named_cursor(db, "utxo_apply", 4) &&
+           active_chain_move_window_tip(&f->ms.chain_active, f->index[PU_ULOSER]) &&
+           header_admit_adopt_heavier_fork(&f->ms, db, 10) &&
+           header_admit_adoption_count() == before + 1 &&
+           active_chain_cached_tip(&f->ms.chain_active) == f->index[PU_U2];
+}
+
+static bool pu_u2_seed(struct pu_fixture *f, struct node_db *ref,
+                       bool losing_overlay, bool below)
+{
+    if (!pu_u2_build(f, losing_overlay)) return false;
+    for (int i = PU_U0; i <= PU_U2; i++) {
+        if (!pu_u2_index_fold(&f->ndb, f, i) || !pu_u2_index_fold(ref, f, i))
+            return false;
+    }
+    return pu_u2_index_fold(&f->ndb, f, PU_ULOSER) &&
+           pu_u2_index_fold(ref, f, PU_UWIN1) &&
+           pu_u2_index_fold(ref, f, PU_UWIN2) &&
+           node_db_sync_set_tip(ref, f->index[PU_UWIN2]->phashBlock->data, 4) &&
+           node_db_sync_set_tip(&f->ndb,
+               f->index[below ? PU_U1 : PU_ULOSER]->phashBlock->data,
+               below ? 1 : 3) && pu_u2_adopt(f) && pu_u2_record(f);
+}
+
+static bool pu_u2_settle(struct pu_fixture *f, bool below)
+{
+    int expected = below ? 1 : 2;
+    if (!utxo_reorg_reconcile_consume(progress_store_db(), false) ||
+        node_db_sync_get_tip_height(&f->ndb) != expected ||
+        !active_chain_move_window_tip(&f->ms.chain_active, f->index[PU_UWIN2]))
+        return false;
+    int indexed = node_db_catchup_service_run(&f->ndb, &f->ms.chain_active,
+                                               NULL, f->netdir);
+    return indexed == (below ? 3 : 2) &&
+           pu_u2_fold_winner(&f->ndb, f, PU_UWIN1) &&
+           pu_u2_fold_winner(&f->ndb, f, PU_UWIN2);
+}
+
+static bool pu_u2_catalogs_equal(struct node_db *a, struct node_db *b)
+{
+    int32_t ah, bh;
+    uint8_t ad[32], bd[32], ax[32], bx[32];
+    return pu_same_cursor(a, b) &&
+           zslp_ledger_get_cursor(a, &ah, ad) &&
+           zslp_ledger_get_cursor(b, &bh, bd) && ah == bh &&
+           memcmp(ad, bd, 32) == 0 &&
+           node_db_sync_get_tip_height(a) == node_db_sync_get_tip_height(b) &&
+           node_db_sync_get_tip_hash(a, ax) && node_db_sync_get_tip_hash(b, bx) &&
+           memcmp(ax, bx, 32) == 0;
+}
+
+static bool pu_u2_tx_locations_equal(struct node_db *db)
+{
+    sqlite3_stmt *s = NULL;
+    const char *sql = "SELECT "
+        "(SELECT count(*) FROM main.sqlite_master WHERE type='table' AND name='tx_locations'),"
+        "(SELECT count(*) FROM ref.sqlite_master WHERE type='table' AND name='tx_locations')";
+    if (sqlite3_prepare_v2(db->db, sql, -1, &s, NULL) != SQLITE_OK) return false;
+    bool row = sqlite3_step(s) == SQLITE_ROW;
+    int main_exists = row ? sqlite3_column_int(s, 0) : -1;
+    int ref_exists = row ? sqlite3_column_int(s, 1) : -1;
+    sqlite3_finalize(s);
+    if (!row || main_exists != ref_exists) return false;
+    if (!main_exists) {
+        printf("tx_locations absent in both node.db schemas\n");
+        return true;
+    }
+    return pu_table_equal(db, "tx_locations");
+}
+
+static bool pu_u2_expiry_equal(struct node_db *a, struct node_db *b)
+{
+    int64_t x = pu_u2_expiry(a), y = pu_u2_expiry(b);
+    if (x != y)
+        printf("row znam_names[rewindname].expiry_height subject=%lld reference=%lld\n",
+               (long long)x, (long long)y);
+    return x > 0 && x == y;
+}
+
+static int pu_u2_complete_case(const char *tag, const char *title,
+                               bool losing_overlay, bool below)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    struct node_db ref = {0};
+    char refpath[640];
+    bool opened = pu_open(&f, tag);
+    PU_CHECK("U2 complete fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    snprintf(refpath, sizeof(refpath), "%s/reference.db", f.dir);
+    bool ready = node_db_open(&ref, refpath) &&
+        pu_u2_seed(&f, &ref, losing_overlay, below);
+    PU_CHECK("U2 complete fixture seeds real ZNAM and ZSLP rows",
+             ready && pu_u2_expiry(&ref) > 0 &&
+             pu_row_count(&ref, "zslp_validity", f.blocks[PU_U2].vtx[1].hash.data) == 1);
+    bool settled = ready && pu_u2_settle(&f, below);
+    bool expiry = settled && pu_u2_expiry_equal(&f.ndb, &ref);
+    PU_CHECK(title, expiry);
+    bool attached = settled && pu_attach_reference(&f.ndb, refpath);
+    PU_CHECK("U2 all projection columns and catalog states equal reference",
+             attached && pu_projection_equal(&f.ndb) &&
+             pu_u2_tx_locations_equal(&f.ndb) && pu_u2_catalogs_equal(&f.ndb, &ref));
+    if (attached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    if (ref.open) node_db_close(&ref);
+    if (f.ndb.open) node_db_close(&f.ndb);
+    bool reopened = node_db_open(&f.ndb, f.dbpath) && node_db_open(&ref, refpath);
+    bool reattached = reopened && pu_attach_reference(&f.ndb, refpath);
+    PU_CHECK("U2 reopened projection and catalogs equal reference",
+             settled && reattached && pu_u2_expiry_equal(&f.ndb, &ref) &&
+             pu_projection_equal(&f.ndb) && pu_u2_tx_locations_equal(&f.ndb) &&
+             pu_u2_catalogs_equal(&f.ndb, &ref));
+    if (reattached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    if (ref.open) node_db_close(&ref);
+    pu_close(&f);
+    return failures;
+}
+
+static bool pu_u2_winner_rows_equal(struct node_db *db, const char *table,
+                                    const uint8_t txid[32])
+{
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+        "SELECT (SELECT count(*) FROM (SELECT * FROM main.%s WHERE txid=?1 "
+        "EXCEPT SELECT * FROM ref.%s WHERE txid=?1))+"
+        "(SELECT count(*) FROM (SELECT * FROM ref.%s WHERE txid=?1 "
+        "EXCEPT SELECT * FROM main.%s WHERE txid=?1))", table, table, table, table);
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db->db, sql, -1, &s, NULL) != SQLITE_OK) return false;
+    sqlite3_bind_blob(s, 1, txid, 32, SQLITE_TRANSIENT);
+    bool equal = sqlite3_step(s) == SQLITE_ROW && sqlite3_column_int64(s, 0) == 0;
+    sqlite3_finalize(s);
+    return equal;
+}
+
+static int pu_u2_incomplete_case(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    struct node_db ref = {0};
+    char refpath[640];
+    bool opened = pu_open(&f, "u2-hole");
+    PU_CHECK("U2 incomplete fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    snprintf(refpath, sizeof(refpath), "%s/reference.db", f.dir);
+    bool ready = node_db_open(&ref, refpath) && pu_u2_seed(&f, &ref, true, true) &&
+        sqlite3_exec(f.ndb.db, "DELETE FROM view_integrity WHERE height=0",
+                     NULL, NULL, NULL) == SQLITE_OK;
+    bool settled = ready && pu_u2_settle(&f, true);
+    const uint8_t *loser = f.blocks[PU_ULOSER].vtx[0].hash.data;
+    const uint8_t *winner = f.blocks[PU_UWIN1].vtx[0].hash.data;
+    bool attached = settled && pu_attach_reference(&f.ndb, refpath);
+    /* A prefix hole deliberately leaves mutable overlays unchanged. */
+    PU_CHECK("U2 incomplete prefix removes loser and preserves cursor",
+             settled && pu_row_count(&f.ndb, "transactions", loser) == 0 &&
+             pu_row_count(&f.ndb, "op_returns", loser) == 0 &&
+             pu_row_count(&f.ndb, "op_return_index", loser) == 0 &&
+             node_db_sync_get_tip_height(&f.ndb) == 4);
+    PU_CHECK("U2 incomplete prefix winner rows equal reference",
+             attached && pu_u2_winner_rows_equal(&f.ndb, "transactions", winner) &&
+             pu_u2_winner_rows_equal(&f.ndb, "tx_outputs", winner) &&
+             pu_u2_winner_rows_equal(&f.ndb, "op_returns", winner) &&
+             pu_u2_winner_rows_equal(&f.ndb, "op_return_index", winner));
+    if (attached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    if (ref.open) node_db_close(&ref);
+    pu_close(&f);
+    return failures;
 }
 
 static int pu_test_parity_after_winner(void)
@@ -708,5 +1041,9 @@ int test_chain_reorg_projection_unwind(void)
            pu_test_window_free_replay() +
            pu_test_parity_after_winner() +
            pu_test_nonbusy_failure() + pu_test_direct_contract() +
-           pu_test_discovery_cursor_race();
+           pu_test_discovery_cursor_race() +
+           pu_u2_complete_case("u2-overlay", "U2 a: ZNAM expiry equals reference", true, true) +
+           pu_u2_complete_case("u2-plain", "U2 b: ZNAM expiry equals reference", false, true) +
+           pu_u2_complete_case("u2-above", "U2 c: ZNAM expiry equals reference", true, false) +
+           pu_u2_incomplete_case();
 }
