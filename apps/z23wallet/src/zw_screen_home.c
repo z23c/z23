@@ -4,7 +4,8 @@
  * the Summary group (private-balance hero with auto-fitting amount, Total,
  * qualifier/helper, Send/Receive, the amber fix-it card, the unconfirmed
  * warning) and the Address Balances group (pill, elided address, right-
- * aligned amount per address). Groups stack under 820 px of content. */
+ * aligned amount per address). A click focuses the private balance so it
+ * can be copied. Groups stack under 820 px of content. */
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -121,7 +122,7 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_GAP, 4);
     gui_text(t, "h_hero_caption", GS_HERO_CAPTION, "PRIVATE BALANCE");
     gui_text_bind(t, "h_hero_amount", hs == HERO_SYNCED ? GS_HERO_AMOUNT_OK : GS_HERO_AMOUNT_WARM, "home.private");
-    gui_flag(t, GUI_F_SELECTABLE);
+    gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "h_hero_total", GS_HERO_TOTAL, "home.total");
     if (hs != HERO_SYNCED) {
         gui_text_bind(t, "h_hero_qualifier", GS_HERO_NOTE, "home.qualifier");
