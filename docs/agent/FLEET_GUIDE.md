@@ -193,6 +193,13 @@ is unavailable, it falls back to overdue and says why.
 `overdue_worker_directives` counts only overdue. Directives carry no deadline.
 `directive_queue[]` groups open directives by recipient and evidence state,
 with the oldest age in `age_s`.
+In the full reply (`all=true`, not `changes_only`), `stale_policy_s` is the
+72-hour planning threshold. `stale_class` and `stale_observation` describe
+only locally observed evidence, with `stale_remote_state` always `UNKNOWN`.
+`stale_observed_worker_directives` and `stale_counts` are separate from the
+existing counts; a late result still counts, and reassignment requires a
+confirmed stop. These observations do not cancel work or prove remote state.
+<!-- claim: symbol-present fmc_observation_emit tools/command/native_fleet_steer.c # full-brief stale observations -->
 
 **Landing convention.** Make a signed commit in a sanctioned lane. Publish a
 lane ref. Post to the lander the tip, the base, and your gate verdict lines,

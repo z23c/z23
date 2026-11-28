@@ -13065,6 +13065,339 @@ static bool fmx_write_read(const char *agent, long long seq)
     return fclose(f) == 0;
 }
 
+/* These cases deliberately inspect the same reply projection as the older
+ * correlation tests; the wall clock makes the policy boundary exact. */
+static int fmx_t_observed_boundary(void)
+{
+    int failures = 0;
+    struct fmx_reply_clock ck = {clock_default(), INT64_C(1893715201000)};
+    clock_iface_t clock = {fmx_reply_mono, fmx_reply_wall, &ck};
+    clock_set_default(&clock);
+    TEST("steer: stale observation policy boundary and wording") {
+        struct fmx_call b;
+        const struct json_value *old, *edge;
+        fmx_isolate("observed_boundary");
+        fmx_prime_mail();
+        fmx_sent_directive("2030-01-01T00:00:00Z", 7, "silent-worker", "older");
+        fmx_sent_directive("2030-01-01T00:00:01Z", 8, "other-worker", "edge");
+        ASSERT(fmx_brief_ok(&b));
+        old = fmx_dir_reply(&b, FMX_SENDER, "older");
+        edge = fmx_dir_reply(&b, FMX_SENDER, "edge");
+        ASSERT(old && edge);
+        ASSERT_EQ(fmx_int(&b, "stale_policy_s"), 259200);
+        ASSERT(json_get(edge, "stale_class") != NULL);
+        ASSERT_STR_EQ(fmx_wstr(edge, "stale_class"), "");
+        ASSERT_STR_EQ(fmx_wstr(old, "stale_class"), "stale_no_return");
+        ASSERT_STR_EQ(fmx_wstr(old, "stale_remote_state"), "UNKNOWN");
+        ASSERT_STR_EQ(fmx_wstr(old, "stale_observation"),
+                      "directive older to silent-worker: stale_no_return after 259201 s "
+                      "(policy 259200 s); remote state UNKNOWN; a late result still counts "
+                      "(next=fleet.steer.close, or reassign only after a confirmed stop)");
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 1);
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"), "stale_no_return"), 1);
+        ASSERT(fmx_blocker_has(&b, "directive older to silent-worker:"));
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    clock_set_default(ck.saved);
+    return failures;
+}
+
+static int fmx_t_observed_returns(void)
+{
+    int failures = 0;
+    struct fmx_reply_clock ck = {clock_default(), INT64_C(1893715201000)};
+    clock_iface_t clock = {fmx_reply_mono, fmx_reply_wall, &ck};
+    clock_set_default(&clock);
+    TEST("steer: authenticated admission and refusal and late result") {
+        struct fmx_call b;
+        char signer[65];
+        unsigned char before[32], after[32];
+        const struct json_value *r;
+        fmx_isolate("observed_returns");
+        fmx_prime_mail();
+        ASSERT(fmx_plant_roster(signer));
+        fmx_sent_directive("2030-01-01T00:00:00Z", 7, "node-b", "accept-ref");
+        fmx_sent_directive("2030-01-01T00:00:00Z", 8, "node-b", "refuse-ref");
+        fmx_sent_directive("2030-01-01T00:00:00Z", 9, "node-b", "unverified-ref");
+        fmx_seed_inbox_signed("node-b", "2030-01-01T00:00:02Z", 1, "node-b",
+                              FMX_SENDER, "claim", "disposition=ACCEPTED\\n",
+                              "accept-ref", signer);
+        fmx_seed_inbox_signed("node-b", "2030-01-01T00:00:03Z", 2, "node-b",
+                              FMX_SENDER, "problem", "disposition=BLOCKED\\n",
+                              "refuse-ref", signer);
+        fmx_seed_inbox("node-b", "2030-01-01T00:00:03Z", 4, "node-b",
+                       FMX_SENDER, "claim", "disposition=ACCEPTED\\n", "unverified-ref");
+        ASSERT(fmx_snapshot(before));
+        ASSERT(fmx_brief_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "accept-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_admitted_no_result_observed");
+        r = fmx_dir_reply(&b, FMX_SENDER, "refuse-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_refused_no_result_observed");
+        r = fmx_dir_reply(&b, FMX_SENDER, "unverified-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "");
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 2);
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"),
+                          "stale_admitted_no_result_observed"), 1);
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"),
+                          "stale_refused_no_result_observed"), 1);
+        fmx_end(&b);
+        ASSERT(fmx_snapshot(after));
+        ASSERT(memcmp(before, after, sizeof(before)) == 0);
+        fmx_seed_inbox_signed("node-b", "2030-01-01T00:00:04Z", 3, "node-b",
+                              FMX_SENDER, "result", "done", "accept-ref", signer);
+        ASSERT(fmx_brief_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "accept-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "state"), "answered");
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "");
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 1);
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"),
+                          "stale_admitted_no_result_observed"), 0);
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    clock_set_default(ck.saved);
+    return failures;
+}
+
+static int fmx_t_observed_export(void)
+{
+    int failures = 0;
+    TEST("steer: stale observation follows exact export cursor") {
+        struct fmx_stall st;
+        struct fmx_call b;
+        const struct json_value *r;
+        fmx_isolate("observed_export");
+        fmx_prime_mail();
+        ASSERT(fmx_stall_fixture(&st));
+        fmx_cursor(st.head);
+        ASSERT(fmx_brief_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "stall-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_export_blocked");
+        fmx_end(&b);
+        fmx_cursor(st.head + st.behind);
+        ASSERT(fmx_brief_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "stall-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_no_return");
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_observed_cut(void)
+{
+    int failures = 0;
+    TEST("steer: a cut window does not classify unresolved directives") {
+        struct fmx_call b;
+        const struct json_value *r;
+        fmx_isolate("observed_cut");
+        fmx_seed_window_directives(true, 700);
+        fmx_brief_all(&b, NULL, 6000);
+        ASSERT(fmx_run(&b, zcl_native_handle_fleet_steer_brief) && fmx_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "old-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "state"), "unresolved");
+        ASSERT(json_get(r, "stale_class") != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "");
+        ASSERT_EQ(fmx_dcount(&b, "unresolved"), 1);
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_observed_terminal(void)
+{
+    int failures = 0;
+    TEST("steer: answered closed acked and ambiguous directives are not stale") {
+        struct fmx_call b;
+        const struct json_value *r;
+        char signer[65];
+        const char *refs[] = {"answered-ref", "closed-ref", "acked-ref", "ambiguous-ref"};
+        const char *states[] = {"answered", "closed", "acked", "ambiguous"};
+        fmx_isolate("observed_terminal");
+        fmx_prime_mail();
+        ASSERT(fmx_plant_roster(signer));
+        fmx_sent_directive("2026-01-01T00:00:00Z", 7, "node-b", refs[0]);
+        fmx_sent_directive("2026-01-01T00:00:00Z", 8, "closed-worker", refs[1]);
+        fmx_sent_directive("2026-01-01T00:00:00Z", 9, "acked-worker", refs[2]);
+        fmx_sent_directive("2026-01-01T00:00:00Z", 10, "node-b", refs[3]);
+        fmx_sent_directive("2026-01-01T00:00:00Z", 11, "node-b", refs[3]);
+        fmx_seed_inbox_signed("node-b", "2026-01-01T00:00:02Z", 1, "node-b",
+                              FMX_SENDER, "result", "done", refs[0], signer);
+        fmx_seed_inbox_signed("node-b", "2026-01-01T00:00:02Z", 2, "node-b",
+                              FMX_SENDER, "result", "done", refs[3], signer);
+        fmx_seed_inbox("self", "2026-01-01T00:00:02Z", 12, FMX_SENDER,
+                       "closed-worker", "note", "closed by sender: withdrawn", refs[1]);
+        ASSERT(fmx_ack("acked-worker", 9));
+        ASSERT(fmx_brief_ok(&b));
+        for (size_t i = 0; i < 4; i++) {
+            r = fmx_dir_reply(&b, FMX_SENDER, refs[i]);
+            ASSERT(r != NULL);
+            ASSERT_STR_EQ(fmx_wstr(r, "state"), states[i]);
+            ASSERT(json_get(r, "stale_class") != NULL);
+            ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "");
+            ASSERT_STR_EQ(fmx_wstr(r, "stale_observation"), "");
+        }
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    return failures;
+}
+
+/* The six per-call values in the full reply, and no other exclusions. */
+static const struct { const char *object, *key; } volatile_keys[] = {
+    {"cost", "cpu_us"},            /* per-call host measurement */
+    {"cost", "latency_us"},        /* per-call host measurement */
+    {"cost", "reply_bytes"},       /* size of the reply it sits in */
+    {"resources", "disk_free_kib"},/* per-call host measurement */
+    {"resources", "load1_centi"},  /* per-call host measurement */
+    {"resources", "mem_avail_kib"} /* per-call host measurement */
+};
+
+/* Normalize only those six measurements, retaining the type. Their baseline
+ * values were all non-negative integers in the captured baseline fixture. */
+static bool fmx_compat_measurements(struct json_value *data)
+{
+    for (size_t i = 0; i < sizeof(volatile_keys) / sizeof(volatile_keys[0]); i++) {
+        struct json_value *obj = (struct json_value *)json_get(data, volatile_keys[i].object);
+        struct json_value *v = (struct json_value *)json_get(obj, volatile_keys[i].key);
+        if (!v || v->type != JSON_INT || json_get_int(v) < 0) return false;
+        json_set_int(v, 0);
+    }
+    return true;
+}
+
+/* Remove only the six added keys, and only at their documented locations. */
+static bool fmx_compat_skip(const char *key, int level)
+{
+    if (level == 0)
+        return !strcmp(key, "stale_policy_s") ||
+               !strcmp(key, "stale_observed_worker_directives") ||
+               !strcmp(key, "stale_counts");
+    if (level == 3)
+        return !strcmp(key, "stale_class") ||
+               !strcmp(key, "stale_remote_state") ||
+               !strcmp(key, "stale_observation");
+    return false;
+}
+
+static bool fmx_compat_copy(struct json_value *dst, const struct json_value *src,
+                            int level)
+{
+    if (src->type != JSON_OBJ && src->type != JSON_ARR)
+        return json_copy_checked(dst, src);
+    if (src->type == JSON_OBJ) json_set_object(dst);
+    else json_set_array(dst);
+    for (size_t i = 0; i < src->num_children; i++) {
+        struct json_value child;
+        const char *key = src->type == JSON_OBJ ? src->keys[i] : NULL;
+        if (key && fmx_compat_skip(key, level)) continue;
+        int next = level == 0 && key && !strcmp(key, "changes") ? 1 :
+                   level == 1 ? 2 :
+                   level == 2 && key && !strcmp(key, "reply") ? 3 : -1;
+        json_init(&child);
+        bool ok = fmx_compat_copy(&child, &src->children[i], next);
+        if (ok) ok = key ? json_push_kv(dst, key, &child) : json_push_back(dst, &child);
+        json_free(&child);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool fmx_compat_digest(const struct json_value *v, char out[65])
+{
+    char *buf;
+    unsigned char digest[32];
+    struct sha3_256_ctx hash;
+    size_t n = json_write(v, NULL, 0);
+    buf = malloc(n + 1);
+    if (!buf) return false;
+    if (json_write(v, buf, n + 1) != n) { free(buf); return false; }
+    sha3_256_init(&hash);
+    sha3_256_write(&hash, (const unsigned char *)buf, n);
+    sha3_256_finalize(&hash, digest);
+    zcl_hex_encode(digest, sizeof(digest), out);
+    free(buf);
+    return true;
+}
+
+/* Hashes were captured from the base with the exact fixture below. They bind
+ * every old key and its serialized ordering; only the six measured values in
+ * the full reply are normalized. The default hash binds every byte. */
+static int fmx_t_observed_compat(void)
+{
+    int failures = 0;
+    struct fmx_reply_clock ck = {clock_default(), INT64_C(1893715201000)};
+    clock_iface_t clock = {fmx_reply_mono, fmx_reply_wall, &ck};
+    clock_set_default(&clock);
+    TEST("steer: mixed-age old output remains comparable") {
+        struct fmx_call b, d;
+        struct json_value comparable;
+        char digest[65], *text = malloc(131072);
+        json_init(&comparable);
+        fmx_isolate("observed_compat");
+        fmx_prime_mail();
+        fmx_sent_directive("2030-01-01T00:00:00Z", 7, "silent-worker", "older");
+        fmx_sent_directive("2030-01-03T23:59:01Z", 8, "other-worker", "fresh");
+        ASSERT(text != NULL);
+        fmx_brief(&d, NULL, 0);
+        ASSERT(fmx_run(&d, zcl_native_handle_fleet_steer_brief) && fmx_ok(&d));
+        ASSERT(fmx_blocker_has(&d, "directive older to silent-worker:"));
+        size_t dn = json_write(&d.reply.data, text, 131072);
+        ASSERT(dn < 131072);
+        text[dn] = '\0';
+        ASSERT(strstr(text, "\"stale_class\":") == NULL);
+        ASSERT(strstr(text, "\"stale_remote_state\":") == NULL);
+        ASSERT(strstr(text, "\"stale_observation\":") == NULL);
+        ASSERT(strstr(text, "\"stale_policy_s\":") == NULL);
+        ASSERT(strstr(text, "\"stale_observed_worker_directives\":") == NULL);
+        ASSERT(strstr(text, "\"stale_counts\":") == NULL);
+        ASSERT(fmx_compat_digest(&d.reply.data, digest));
+        ASSERT_STR_EQ(digest, "cba41f0abace40745faf071db731c984c53d59cfdb32dd654c3bf024cd2e837f");
+        fmx_end(&d);
+        ASSERT(fmx_brief_ok(&b));
+        ASSERT(fmx_blocker_has(&b, "directive older to silent-worker:"));
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "cost"), "reply_bytes"),
+                  (long long)json_write(&b.reply.data, NULL, 0));
+        ASSERT(fmx_compat_copy(&comparable, &b.reply.data, 0));
+        ASSERT(fmx_compat_measurements(&comparable));
+        ASSERT(fmx_compat_digest(&comparable, digest));
+        ASSERT_STR_EQ(digest, "a23ba1e0348ff8906a62b57ec98139aa3f5b4afb8a24c63b864b99bfad9be711");
+        json_free(&comparable);
+        free(text);
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    clock_set_default(ck.saved);
+    return failures;
+}
+
 static int fmx_t_series2(void)
 {
     int failures = 0;
@@ -13433,6 +13766,8 @@ int test_fleet_steer(void)
     failures += fmx_t_workspace_same_ref();
     failures += fmx_t_queued_stale();
     failures += fmx_t_stale_no_receiver();
+    failures += fmx_t_observed_boundary() + fmx_t_observed_returns() + fmx_t_observed_export();
+    failures += fmx_t_observed_cut() + fmx_t_observed_terminal() + fmx_t_observed_compat();
     failures += fmx_t_stale_emitted_presence();
     failures += fmx_t_stale_carriage_fault();
     failures += fmx_t_carriage_case(0);

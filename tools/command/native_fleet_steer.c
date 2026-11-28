@@ -191,6 +191,9 @@
  * invented. directive_queue[] groups open ones by recipient and state (count,
  * oldest age), at most FMC_DQ_CAP (16) recipients; directive_counts holds
  * the other classes and the definition the output states.
+ * With all=true (and not changes_only), separate 72 h planning observations
+ * are shown in stale_class and stale_observation; stale_policy_s names the
+ * threshold. They do not change the backlog counts or assert remote state.
  *
  * WORKERS. `agents` is only the names seen in mail and on the board. The
  * `workers` array is evidence: an identity appears only after it answered
@@ -421,6 +424,17 @@ bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *t
 #define FMC_WORKER_ALIVE_WINDOW_S 900LL
 #define FMC_SESSION_ALIVE_WINDOW_S 60LL
 #define FMC_QUEUED_STALE_S 120LL
+/* Planning observation threshold, not a delivery deadline. */
+#define FMC_STALE_AFTER_S 259200LL
+
+enum fmc_observation {
+    FMC_OBS_NONE, FMC_OBS_EXPORT, FMC_OBS_ADMITTED, FMC_OBS_REFUSED,
+    FMC_OBS_NO_RETURN, FMC_OBS_COUNT
+};
+static const char *const fmc_observation_names[FMC_OBS_COUNT] = {
+    "", "stale_export_blocked", "stale_admitted_no_result_observed",
+    "stale_refused_no_result_observed", "stale_no_return"
+};
 /* Directive backlog: a seen recipient silent this long is gone; at most
  * FMC_DQ_CAP recipients are grouped in directive_queue[]. */
 #define FMC_RECIPIENT_GONE_S (24LL * 60 * 60)
@@ -2353,10 +2367,12 @@ struct fmc_directive_tally {
     long long no_receiver, carriage_blocked;
     long long answered, closed, gone, unresolved;
     long long broadcast, broadcast_open, owner, owner_open;
+    long long observed[FMC_OBS_COUNT];
     struct fmc_dq_entry q[FMC_DQ_CAP];
     size_t nq;
     long long q_untracked;
     bool forward_page;
+    bool observations;
     const struct json_value *carriage;
 };
 
@@ -3646,12 +3662,36 @@ static bool fmc_directive_queue_emit(struct json_value *data,
 /* The directive backlog: one defined number a dashboard reads
  * (open_worker_directives), its overdue part, the other classes apart.
  * Snapshots only; a forward page carries changes. */
+static void fmc_observations_emit(struct json_value *data,
+                                  const struct fmc_directive_tally *t)
+{
+    struct json_value o;
+    if (!t->observations)
+        return;
+    json_init(&o);
+    json_set_object(&o);
+    bool ok = true;
+    long long observed = 0;
+    for (int i = 1; i < FMC_OBS_COUNT; i++) {
+        observed += t->observed[i];
+        ok &= json_push_kv_int(&o, fmc_observation_names[i], t->observed[i]);
+    }
+    ok &= json_push_kv_int(data, "stale_policy_s", FMC_STALE_AFTER_S);
+    ok &= json_push_kv_int(data, "stale_observed_worker_directives", observed);
+    ok &= json_push_kv(data, "stale_counts", &o);
+    json_free(&o);
+    if (!ok)
+        LOG_ERROR(FMC_LOG, "stale observation projection incomplete (%s)", FMC_LEAF);
+}
+
 static void fmc_directives_emit(struct json_value *data,
                                 const struct fmc_directive_tally *t)
 {
     struct json_value o;
-    if (t->forward_page)
+    if (t->forward_page) {
+        fmc_observations_emit(data, t);
         return;
+    }
     json_init(&o);
     json_set_object(&o);
     const struct { const char *key; long long v; } n[] = {
@@ -3683,6 +3723,7 @@ static void fmc_directives_emit(struct json_value *data,
     json_free(&o);
     if (!ok)
         LOG_ERROR(FMC_LOG, "directive backlog projection incomplete (%s)", FMC_LEAF);
+    fmc_observations_emit(data, t);
 }
 
 /* sessions[] plus its bound, after workers[] so the local worker's
@@ -4227,6 +4268,64 @@ static bool fmc_dstate_open(const char *state)
            strcmp(state, "unresolved") != 0;
 }
 
+/* Returned admission/refusal must be the recipient's authenticated inbox
+ * row, compatible with this exact directive. Other returned evidence keeps
+ * absence unknown, including a structurally matching unsigned note. */
+static enum fmc_observation fmc_return_observation(const struct json_value *rows,
+                                                   const struct fmc_row *d)
+{
+    struct fmc_reply_conflicts conflicts = fmc_reply_conflicts(rows, d);
+    enum fmc_observation result = FMC_OBS_NO_RETURN;
+    for (size_t i = 0; rows && i < json_size(rows); i++) {
+        struct fmc_row r;
+        char disposition[32];
+        if (!fmc_rows_at(rows, i, &r) || strcmp(r.from, d->to) ||
+            strcmp(r.from, d->from) == 0 || strcmp(r.ref, d->ref) ||
+            !fmc_reply_addressed(d, &r))
+            continue;
+        if (result == FMC_OBS_NO_RETURN)
+            result = FMC_OBS_NONE;
+        if (!fmc_direct_reply(d, &r, &conflicts) || !fmc_result_authority(d, &r) ||
+            !fmc_body_kv(r.body, "disposition", disposition, sizeof(disposition)))
+            continue;
+        if (!strcmp(r.kind, "claim") && !strcmp(disposition, "ACCEPTED"))
+            return FMC_OBS_ADMITTED;
+        if (!strcmp(r.kind, "problem") && !strcmp(disposition, "BLOCKED"))
+            result = FMC_OBS_REFUSED;
+    }
+    return result;
+}
+
+static enum fmc_observation fmc_observe_stale(const struct fmc_row *v,
+    const struct json_value *rows, const struct fmc_dstatus *st, long long now,
+    const struct fmc_export *ex)
+{
+    if (strcmp(st->state, "queued") || fmc_age_s(now, v->ts) <= FMC_STALE_AFTER_S)
+        return FMC_OBS_NONE;
+    if (fmc_row_behind_export(ex, v))
+        return FMC_OBS_EXPORT;
+    return fmc_return_observation(rows, v);
+}
+
+static bool fmc_observation_emit(struct json_value *o, const struct fmc_row *v,
+                                 enum fmc_observation obs, long long now)
+{
+    char text[512] = "";
+    if (obs != FMC_OBS_NONE) {
+        int n = snprintf(text, sizeof(text),
+                         "directive %s to %s: %s after %lld s (policy %lld s); "
+                         "remote state UNKNOWN; a late result still counts "
+                         "(next=fleet.steer.close, or reassign only after a confirmed stop)",
+                         v->ref, v->to, fmc_observation_names[obs],
+                         fmc_age_s(now, v->ts), FMC_STALE_AFTER_S);
+        if (n < 0 || (size_t)n >= sizeof(text))
+            return false;
+    }
+    return json_push_kv_str(o, "stale_class", fmc_observation_names[obs]) &&
+           json_push_kv_str(o, "stale_remote_state", "UNKNOWN") &&
+           json_push_kv_str(o, "stale_observation", text);
+}
+
 /* The closure and expiry facts beside a directive's reply state. */
 static bool fmc_reply_close_emit(struct json_value *o,
                                  const struct fmc_dstatus *st, long long now)
@@ -4270,7 +4369,8 @@ static const char *fmc_unresolved_action(const struct fmc_row *v, char *buf,
 static bool fmc_reply_emit(struct json_value *item, const struct fmc_row *v,
                            const struct json_value *rows, long long now,
                            const char *typed, bool past,
-                           struct zcl_fleet_typed_index *index)
+                           struct zcl_fleet_typed_index *index,
+                           const struct fmc_export *ex, bool observations)
 {
     struct json_value o;
     struct fmc_dstatus st;
@@ -4283,6 +4383,8 @@ static bool fmc_reply_emit(struct json_value *item, const struct fmc_row *v,
     json_init(&o);
     json_set_object(&o);
     bool ok = json_push_kv_str(&o, "state", st.state);
+    if (observations)
+        ok &= fmc_observation_emit(&o, v, fmc_observe_stale(v, rows, &st, now, ex), now);
     ok &= json_push_kv_bool(&o, "acked", acked);
     ok &= fmc_reply_close_emit(&o, &st, now);
     ok &= fmc_reply_disposition(&o, typed, a);
@@ -4378,7 +4480,8 @@ static bool fmc_change_shape(const struct json_value *item, const struct fmc_row
 static bool fmc_row_change(struct json_value *changes, const struct fmc_row *v,
                            const struct json_value *rows,
                            const char *sent_path, long long now, bool past,
-                           struct zcl_fleet_typed_index *index)
+                           struct zcl_fleet_typed_index *index,
+                           const struct fmc_export *ex, bool observations)
 {
     struct json_value item;
     char lead[FMC_LEAD_MAX + 1];
@@ -4414,7 +4517,7 @@ static bool fmc_row_change(struct json_value *changes, const struct fmc_row *v,
     }
     ok &= fmc_put_int(&item, "queued_age_s", queued ? fmc_age_s(now, v->ts) : -1);
     if (!strcmp(v->kind, "directive"))
-        ok &= fmc_reply_emit(&item, v, rows, now, typed, past, index);
+        ok &= fmc_reply_emit(&item, v, rows, now, typed, past, index, ex, observations);
     ok = ok && fmc_change_shape(&item, v);
     size_t before = json_size(changes);
     if (ok) ok = json_push_back(changes, &item);
@@ -5034,6 +5137,7 @@ static void fmc_landing_note(struct fmc_landings *l,
 /* Everything the mail walk writes into, so each row is one call. */
 struct fmc_mail_ctx {
     bool projection_failed;
+    bool observations;
     struct zcl_fleet_typed_index *typed_index;
     struct json_value *agents;
     struct json_value *work;
@@ -5277,6 +5381,15 @@ static void fmc_directive_scan(struct fmc_mail_ctx *c, const struct fmc_row *v,
                           c->typed_index);
     fmc_directive_window(&st, past);
     bool open = fmc_dstate_open(st.state);
+    if (c->observations && c->ro && open && !strcmp(st.cls, "worker")) {
+        struct fmc_dstatus observed_st = st;
+        if (fmc_typed_read_indexed(rows, v, c->typed_index) &&
+            !strcmp(observed_st.state, "queued"))
+            observed_st.state = "acked";
+        enum fmc_observation obs = fmc_observe_stale(v, rows, &observed_st, c->now, &c->ex);
+        if (obs != FMC_OBS_NONE)
+            c->ro->dt.observed[obs]++;
+    }
     bool stale = fmc_classify_stale(c, v, rows, &st, open, age, &box);
     if (c->ro)
         fmc_tally_note(&c->ro->dt, &st, v, age, open);
@@ -5314,7 +5427,8 @@ static void fmc_mail_row(struct fmc_mail_ctx *c, const struct fmc_row *v,
     if (c->projection_failed || v->seq <= c->since || c->shown >= c->changes_cap)
         return;
     if (fmc_row_change(c->changes, v, rows, c->sent_path, c->now,
-                       fmc_window_past(&c->win, v), c->typed_index)) c->shown++;
+                       fmc_window_past(&c->win, v), c->typed_index, &c->ex,
+                       c->observations)) c->shown++;
     else c->projection_failed = true;
 }
 
@@ -5357,7 +5471,8 @@ static void fmc_brief_token_changes(struct fmc_mail_ctx *c,
         struct fmc_row v;
         if (!fmc_row_parse(json_at(rows_new, i), &v) ||
             !fmc_row_change(c->changes, &v, rows_full, c->sent_path, c->now,
-                            fmc_window_past(&c->win, &v), c->typed_index)) {
+                            fmc_window_past(&c->win, &v), c->typed_index, &c->ex,
+                            c->observations)) {
             c->projection_failed = true;
             break;
         }
@@ -7522,6 +7637,8 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     json_set_array(&mv.skipped_spans);
     fmc_board_observe(req, observation_deadline_ms, &board);
     memset(&mc, 0, sizeof(mc));
+    mc.observations = !changes_only && json_get_bool(json_get(req->input, "all"));
+    ro.dt.observations = mc.observations;
     json_init(&mc.refs);
     json_init(&mc.carriage);
     mc.deadline = observation_deadline_ms;
@@ -10100,7 +10217,8 @@ void zcl_native_handle_fleet_steer_brief(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     fmc_enter_who(request, reply, "brief",
-                  "fleet.steer.brief takes grant,since,limit,json,changes_only,generation,all",
+                  "fleet.steer.brief takes grant,since,limit,json,changes_only,generation,all; "
+                  "all=true shows stale observations, not remote state",
                   fmc_do_brief);
 }
 
