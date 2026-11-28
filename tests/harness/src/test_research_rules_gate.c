@@ -3,7 +3,9 @@
 #include "base/hex.h"
 #include "services/research_block_size.h"
 #include "services/research_block_egress.h"
+#include "controllers/ironwood_bundle_auth.h"
 #include "primitives/block.h"
+#include "services/ironwood_verification_setup.h"
 #include "primitives/transaction_v6_decode.h"
 #include "util/safe_alloc.h"
 #include "storage/disk_block_io.h"
@@ -162,6 +164,36 @@ static bool checked_reward_egress(struct block *b, const uint8_t *wire, size_t w
     ok = ok && checked_reward_egress_refusals(research, b, exactly);
     chain_params_select(CHAIN_MAIN);
     return ok;
+}
+static bool checked_withdrawal_domain(const char *path, uint32_t branch, uint32_t other)
+{
+    uint8_t wire[9200];
+    struct transaction tx;
+    transaction_init(&tx);
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        transaction_free(&tx);
+        return false;
+    }
+    bool read = fread(wire, 1, sizeof wire, f) == sizeof wire && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    struct byte_stream input;
+    stream_init_from_data(&input, wire, sizeof wire);
+    bool ok = read && transaction_v6_decode_prefix(&tx, &input, sizeof wire) &&
+        !stream_remaining(&input) &&
+        ironwood_bundle_authenticate_checked(&tx, branch, NULL, 0,
+            ironwood_postnu63_verification_setup()).ok &&
+        !ironwood_bundle_authenticate_checked(&tx, other, NULL, 0,
+            ironwood_postnu63_verification_setup()).ok;
+    transaction_free(&tx);
+    return ok;
+}
+static bool checked_withdrawal_domains(void)
+{
+    return checked_withdrawal_domain("tests/fixtures/ironwood/private-release-2-withdrawal.v6",
+               UINT32_C(0x3011b17a), UINT32_C(0x37a5165b)) &&
+        checked_withdrawal_domain("tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6",
+               UINT32_C(0x37a5165b), UINT32_C(0x3011b17a));
 }
 static bool checked_reward_size(void)
 {
@@ -624,7 +656,7 @@ int test_research_rules_gate(void)
         return 1;
     }
     int failures = unwalkable_size_test() + ceiling_test() + !checked_reward_size();
-    failures += activation_test();
+    failures += !checked_withdrawal_domains() + activation_test();
     const struct research_rules_binding *installed = research_rules_binding();
     const struct miner_signal_catalog_pin *pin = installed ? installed->pin : NULL;
     failures += activation_test();
