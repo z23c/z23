@@ -482,6 +482,7 @@ AGENT_IMPACT_RULE("tests/harness/src/test_refold_progress_floor.c", "refold_prog
 AGENT_IMPACT_RULE("tests/harness/src/test_refold_retro_validate.c", "refold_retro_validate make_lint_gates")
 AGENT_IMPACT_RULE("tests/harness/src/test_reorg_residue_tipfin_replace.c", "reorg_residue_tipfin_replace make_lint_gates")
 AGENT_IMPACT_RULE("tests/harness/src/chain_reorg_adoption_composition.h", "chain_reorg_adoption make_lint_gates")
+AGENT_IMPACT_RULE("tests/harness/src/test_chain_reorg_projection_unwind.c", "chain_reorg_projection_unwind make_lint_gates")
 AGENT_IMPACT_RULE("tests/harness/src/test_stage_anchor_frontier_cap.c", "stage_anchor_frontier_cap make_lint_gates")
 AGENT_IMPACT_RULE("tests/harness/src/test_validate_script_hash_split_repair.c", "validate_script_hash_split_repair make_lint_gates")
 /* Diagnostics-never-starve sweep: the refold_progress durable peek and the
