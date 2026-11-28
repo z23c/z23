@@ -13,6 +13,7 @@
  * unit that includes the shared test catalog. */
 extern int test_sha512_isa_parity(void);
 extern int test_make_lint_gates_heavy_03(void);
+extern int test_chain_reorg_adoption(void);
 
 /* Same default-datadir containment as test_parallel's child_run: this
  * sequential runner executes the very same groups in one process. */
@@ -1818,6 +1819,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_reducer_ingest_e2e();
     *failures += test_reducer_step_drain_harness();
     *failures += test_reducer_ondemand_genesis_seed();
+    *failures += test_chain_reorg_adoption();
     *failures += test_mint_fold_livelock();
     *failures += test_reducer_drain_spin_contract();
     *failures += test_connect_block_self_write();
