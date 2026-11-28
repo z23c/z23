@@ -20,6 +20,7 @@ struct wallet_disconnect_block_ctx {
      * good; every other one stays pending with its reservations. */
     const bool *refused;
     enum db_wallet_tx_place *places;
+    bool *skips;
     const uint8_t *displaced_hash;
     bool ok;
     int height;
@@ -94,18 +95,8 @@ static bool wallet_disconnect_one(struct node_db *ndb,
     const struct transaction *tx = &ctx->blk->vtx[i];
     bool found = false;
     if (ended) *ended = false;
-    if (wallet_disconnect_skipped(ctx, i))
+    if (ctx->skips[i])
         return true;
-    if (ctx->places[i] == DB_WALLET_TX_PLACE_ABSENT) {
-        struct db_tx_index row = {0};
-        bool present = false;
-        if (!db_tx_find_checked(ndb, tx->hash.data, &row, &present))
-            LOG_FAIL("sync", "wallet disconnect projection lookup failed tx=%zu", i);
-        if (present && memcmp(row.block_hash, ctx->displaced_hash, 32) != 0) {
-            LOG_INFO("sync", "wallet disconnect preserves transaction at another block tx=%zu", i);
-            return true;
-        }
-    }
     if (wallet_disconnect_outputs_retract_failed(ndb, tx,
             wallet_disconnect_height_only(ctx, i), ctx->height))
         LOG_FAIL("sync", "wallet disconnect output retract failed tx=%zu", i);
@@ -150,18 +141,54 @@ static bool wallet_disconnect_clear_witnesses(
     return ok;
 }
 
-static bool wallet_disconnect_read_places(struct node_db *ndb,
-                                          struct wallet_disconnect_block_ctx *ctx)
+static bool wallet_disconnect_plan_error(struct wallet_disconnect_block_ctx *ctx,
+                                          size_t ref, const char *cause)
 {
-    for (size_t i = 0; i < ctx->blk->num_vtx; i++) {
-        ctx->places[i] = db_wallet_tx_place_at_block(
-            ndb, ctx->blk->vtx[i].hash.data, ctx->displaced_hash);
-        if (ctx->places[i] == DB_WALLET_TX_PLACE_ERROR)
-            LOG_FAIL("sync", "wallet disconnect lookup failed tx=%zu", i);
+    struct uint256 hash;
+    memcpy(hash.data, ctx->displaced_hash, 32);
+    char hex[65];
+    uint256_get_hex(&hash, hex);
+    LOG_FAIL("sync", "wallet disconnect block=%s h=%d ref=%zu: %s",
+             hex, ctx->height, ref, cause);
+}
+
+static bool wallet_disconnect_plan_one(struct node_db *ndb,
+    struct wallet_disconnect_block_ctx *ctx, size_t i, size_t ref)
+{
+    const struct transaction *tx = &ctx->blk->vtx[i];
+    ctx->places[i] = db_wallet_tx_place_at_block(
+        ndb, tx->hash.data, ctx->displaced_hash);
+    if (ctx->places[i] == DB_WALLET_TX_PLACE_ERROR)
+        return wallet_disconnect_plan_error(ctx, ref, "placement read failed");
+    ctx->skips[i] = wallet_disconnect_skipped(ctx, i);
+    if (ctx->places[i] == DB_WALLET_TX_PLACE_ABSENT) {
+        struct db_tx_index row = {0};
+        bool present = false;
+        if (!db_tx_find_checked(ndb, tx->hash.data, &row, &present))
+            return wallet_disconnect_plan_error(ctx, ref, "projection read failed");
+        if (present && memcmp(row.block_hash, ctx->displaced_hash, 32) != 0) {
+            ctx->skips[i] = true;
+            LOG_INFO("sync", "wallet disconnect preserves transaction at another block tx=%zu", ref);
+        }
     }
     return true;
 }
 
+static bool wallet_disconnect_read_places(struct node_db *ndb,
+                                          struct wallet_disconnect_block_ctx *ctx)
+{
+    for (size_t i = 0; i < ctx->blk->num_vtx; i++)
+        if (!wallet_disconnect_plan_one(ndb, ctx, i, i))
+            return false; /* raw-return-ok:callee logged */
+    return true;
+}
+
+/* Placement and tx-index decisions precede all writes. Model reads, prepares,
+ * binds and allocations can still fail after saves: node-db rows (and release
+ * ended[]) roll back, but wallet-view seen events do not (EV-1). The derived
+ * view may show a released output or an unconfirmed transaction until retry
+ * re-emits; boot_recover_wallet_projection re-emits UTXOs, not transactions.
+ * Canonical wallet tables remain atomic per call. */
 static bool wallet_disconnect_block_apply(struct node_db *ndb,
                                           struct wallet_disconnect_block_ctx *ctx)
 {
@@ -169,6 +196,13 @@ static bool wallet_disconnect_block_apply(struct node_db *ndb,
     ctx->places = zcl_calloc(count ? count : 1, sizeof(*ctx->places),
                              "wallet disconnect transaction placements");
     if (!ctx->places) return false; /* raw-return-ok:allocation logged */
+    ctx->skips = zcl_calloc(count ? count : 1, sizeof(*ctx->skips),
+                            "wallet disconnect transaction decisions");
+    if (!ctx->skips) {
+        free(ctx->places);
+        ctx->places = NULL;
+        return false; /* raw-return-ok:allocation logged */
+    }
     bool ok = wallet_disconnect_read_places(ndb, ctx);
     if (ok && !ctx->refused) ok = wallet_disconnect_clear_witnesses(ndb, ctx);
     for (size_t i = 0; ok && i < count; i++) {
@@ -176,7 +210,9 @@ static bool wallet_disconnect_block_apply(struct node_db *ndb,
         ok = wallet_disconnect_one(ndb, ctx, i, NULL);
     }
     free(ctx->places);
+    free(ctx->skips);
     ctx->places = NULL;
+    ctx->skips = NULL;
     return ok;
 }
 
@@ -217,34 +253,54 @@ struct wallet_release_segment_ctx {
     const struct wallet_reorg_release_ref *refs;
     size_t count;
     bool *ended;
+    struct wallet_release_plan *plans;
 };
 
-static bool wallet_release_one(struct node_db *ndb,
-    const struct wallet_reorg_release_ref *ref, bool *ended)
+struct wallet_release_plan {
+    enum db_wallet_tx_place place;
+    bool skip;
+};
+
+static bool wallet_release_plan_one(struct node_db *ndb,
+    const struct wallet_reorg_release_ref *ref, size_t index,
+    struct wallet_release_plan *plan)
 {
     struct transaction tx = {0};
     memcpy(tx.hash.data, ref->txid, 32);
     struct block block = {.vtx = &tx, .num_vtx = 1};
     bool refused = true;
-    enum db_wallet_tx_place place = db_wallet_tx_place_at_block(
-        ndb, ref->txid, ref->displaced_hash);
-    struct uint256 hash;
-    memcpy(hash.data, ref->displaced_hash, 32);
-    char hex[65];
-    uint256_get_hex(&hash, hex);
-    if (place == DB_WALLET_TX_PLACE_ERROR)
-        LOG_FAIL("sync", "wallet release block=%s h=%d: placement read failed", hex, ref->height);
     struct wallet_disconnect_block_ctx ctx = {
-        .blk = &block, .refused = &refused, .places = &place,
+        .blk = &block, .refused = &refused, .places = &plan->place, .skips = &plan->skip,
+        .height = ref->height, .displaced_hash = ref->displaced_hash,
+    };
+    return wallet_disconnect_plan_one(ndb, &ctx, 0, index);
+}
+
+static bool wallet_release_one(struct node_db *ndb,
+    const struct wallet_reorg_release_ref *ref, struct wallet_release_plan *plan,
+    bool *ended, size_t index)
+{
+    struct transaction tx = {0};
+    memcpy(tx.hash.data, ref->txid, 32);
+    struct block block = {.vtx = &tx, .num_vtx = 1};
+    bool refused = true;
+    struct wallet_disconnect_block_ctx ctx = {
+        .blk = &block, .refused = &refused, .places = &plan->place, .skips = &plan->skip,
         .height = ref->height, .displaced_hash = ref->displaced_hash,
     };
     if (!wallet_disconnect_one(ndb, &ctx, 0, ended))
-        LOG_FAIL("sync", "wallet release block=%s h=%d: transaction release failed", hex, ref->height);
+        return wallet_disconnect_plan_error(&ctx, index, "transaction release failed");
     return true;
 }
 
 /* A crash after this commit but before record deletion may retry a now-ended
  * transaction; a later admission has the same end state as peer re-relay. */
+/* Placement and tx-index decisions precede all writes. Model reads, prepares,
+ * binds and allocations can still fail after saves: node-db rows and ended[]
+ * roll back, but wallet-view seen events do not (EV-1). The derived view may
+ * show a released output or an unconfirmed transaction until retry re-emits;
+ * boot_recover_wallet_projection re-emits UTXOs, not transaction rows.
+ * Canonical wallet tables remain atomic per call. */
 static bool wallet_release_segment_write(struct node_db *ndb, void *opaque)
 {
     struct wallet_release_segment_ctx *ctx = opaque;
@@ -253,7 +309,10 @@ static bool wallet_release_segment_write(struct node_db *ndb, void *opaque)
     DB_TXN_SCOPE(txn, ndb, "wallet.release_segment");
     if (!txn) LOG_FAIL("sync", "wallet release segment: transaction begin failed");
     for (size_t i = 0; i < ctx->count; i++)
-        if (!wallet_release_one(ndb, &ctx->refs[i], &ctx->ended[i]))
+        if (!wallet_release_plan_one(ndb, &ctx->refs[i], i, &ctx->plans[i]))
+            return false; /* raw-return-ok:callee logged */
+    for (size_t i = 0; i < ctx->count; i++)
+        if (!wallet_release_one(ndb, &ctx->refs[i], &ctx->plans[i], &ctx->ended[i], i))
             return false; /* raw-return-ok:callee logged */
     if (!db_txn_commit(txn))
         LOG_FAIL("sync", "wallet release segment: transaction commit failed");
@@ -269,9 +328,16 @@ bool node_db_sync_wallet_release_segment(struct node_db *ndb,
     memset(ended, 0, count * sizeof(*ended));
     bool *result = zcl_calloc(count, sizeof(*result), "wallet release results");
     if (!result) return false; /* raw-return-ok:allocation logged */
-    struct wallet_release_segment_ctx ctx = {.refs = refs, .count = count, .ended = result};
+    struct wallet_release_plan *plans = zcl_calloc(count, sizeof(*plans), "wallet release plans");
+    if (!plans) {
+        free(result);
+        return false; /* raw-return-ok:allocation logged */
+    }
+    struct wallet_release_segment_ctx ctx = {
+        .refs = refs, .count = count, .ended = result, .plans = plans};
     bool ok = sync_run_write(ndb, wallet_release_segment_write, &ctx);
     if (ok) memcpy(ended, result, count * sizeof(*ended));
+    free(plans);
     free(result);
     return ok;
 }

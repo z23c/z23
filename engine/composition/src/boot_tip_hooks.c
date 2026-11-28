@@ -36,6 +36,17 @@
 #include <stdlib.h>
 
 #ifdef ZCL_TESTING
+static size_t g_test_live_retracts, g_test_segment_releases, g_test_unguarded_restores;
+void boot_reorg_trace_reset_for_test(void)
+{
+    g_test_live_retracts = g_test_segment_releases = g_test_unguarded_restores = 0;
+}
+void boot_reorg_trace_read_for_test(size_t *live, size_t *release, size_t *unguarded)
+{
+    *live = g_test_live_retracts;
+    *release = g_test_segment_releases;
+    *unguarded = g_test_unguarded_restores;
+}
 static void (*g_reorg_observer)(int, bool, void *);
 static void *g_reorg_observer_ctx;
 void boot_reorg_observer_set_for_test(void (*fn)(int, bool, void *), void *ctx)
@@ -260,6 +271,9 @@ static bool boot_restore_wallet_retract_tx(
     enum db_wallet_tx_place place, int height, const uint8_t displaced_hash[32])
 {
     if (!svc->wallet) return true;
+#ifdef ZCL_TESTING
+    g_test_live_retracts++;
+#endif
     if (place != DB_WALLET_TX_PLACE_ABSENT)
         return wallet_disconnect_transaction(svc->wallet, tx, keep_pending, displaced_hash);
     uint32_t *indices = NULL;
@@ -513,6 +527,9 @@ static bool boot_restore_release_refs(struct boot_svc_ctx *svc,
         LOG_FAIL("validation", "reorg release block=%s: node database unavailable", hex);
     bool *ended = zcl_calloc(refs->count, sizeof(*ended), "reorg release results");
     if (!ended) return false; /* raw-return-ok:allocation logged */
+#ifdef ZCL_TESTING
+    g_test_segment_releases++;
+#endif
     bool ok = node_db_sync_wallet_release_segment(svc->node_db, refs->items,
                                                   refs->count, ended);
     for (size_t i = 0; ok && svc->wallet && i < refs->count; i++)
@@ -584,6 +601,22 @@ static bool boot_restore_one_block(
     return true;
 }
 
+/* A body lost after this preflight can leave idempotent partial progress:
+ * already-retracted entries are guarded on retry, and admitted transactions
+ * are duplicates; the record remains pending. */
+static bool boot_restore_preflight_segment(struct boot_svc_ctx *svc,
+    struct block_index **path, int depth, const char *datadir,
+    enum process_block_mempool_segment_action action)
+{
+    for (int i = 0; i < depth; i++) {
+        struct block blk;
+        bool ok = boot_restore_read_guarded(svc, path[i], datadir, &blk, NULL, action, true);
+        block_free(&blk);
+        if (!ok) return false; /* raw-return-ok:reader logged */
+    }
+    return true;
+}
+
 static bool boot_process_block_restore_mempool_impl(
     void *ctx,
     struct block_index *first_disconnected,
@@ -610,6 +643,12 @@ static bool boot_process_block_restore_mempool_impl(
     char net_datadir[2048] = {0};
     const char *body_datadir = boot_restore_body_datadir(
         svc, net_datadir, sizeof(net_datadir));
+    if (guard && !boot_restore_preflight_segment(svc, path, depth, body_datadir, action)) {
+        if (durable_ok) *durable_ok = false;
+        complete = false;
+        free(path);
+        return complete;
+    }
     for (int i = 0; i < depth; i++) {
         if (!boot_restore_one_block(svc, path[i], body_datadir, action, out,
                                     &complete, durable_ok, relay, guard != NULL))
@@ -630,6 +669,9 @@ static bool boot_process_block_restore_mempool(
     enum process_block_mempool_segment_action action,
     struct process_block_mempool_restore_result *out)
 {
+#ifdef ZCL_TESTING
+    g_test_unguarded_restores++;
+#endif
     return boot_process_block_restore_mempool_impl(ctx, first, last, action,
                                                    out, NULL, true, NULL);
 }
