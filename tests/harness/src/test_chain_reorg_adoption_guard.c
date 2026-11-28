@@ -702,6 +702,39 @@ _test_next:
     return failures;
 }
 
+static int cra_guard_legacy_no_preflight(void)
+{
+    int failures = 0;
+    printf("\n=== legacy restore processes readable blocks before an unreadable successor ===\n");
+    struct cra_guard_multi m = {0};
+    struct cra_guard_answers answers = {0};
+    struct process_block_mempool_restore_result result = {0};
+    size_t live = 0, release = 0, unguarded = 0;
+    ASSERT(cra_guard_multi_open(&m, false));
+    cra_guard_answers_init(&m, &answers, MEMPOOL_ACCEPT_OK, MEMPOOL_ACCEPT_OK);
+    boot_restore_admit_set_for_test(cra_guard_answer, &answers);
+    struct block_index *first = block_map_find(&m.e.ms.map_block_index, &m.xh[0]);
+    struct block_index *last = block_map_find(&m.e.ms.map_block_index, &m.xh[1]);
+    ASSERT(first != NULL && last != NULL);
+    unsigned int saved_pos = last->nDataPos;
+    last->nDataPos = UINT32_MAX;
+    boot_reorg_trace_reset_for_test();
+    bool complete = boot_restore_mempool_for_test(&m.svc, first, last, &result);
+    last->nDataPos = saved_pos;
+    boot_reorg_trace_read_for_test(&live, &release, &unguarded);
+    printf("legacy restore blocks=%zu admissions=%d live=%zu unguarded=%zu\n",
+           result.blocks_read, answers.calls, live, unguarded);
+    ASSERT(!complete);
+    ASSERT(result.blocks_read == 1 && answers.calls == 1 && live > 0);
+    ASSERT(unguarded == 1 && release == 0);
+    ASSERT(cra_guard_multi_pending(&m, 0, 1));
+    ASSERT(db_wallet_tx_place_at_block(&m.db, m.x[1].vtx[1].hash.data,
+                                        m.xh[1].data) == DB_WALLET_TX_PLACE_THIS_BLOCK);
+_test_next:
+    cra_guard_multi_close(&m);
+    return failures;
+}
+
 struct cra_guard_event_counts { int tx, utxo; };
 static bool cra_guard_multi_ended(struct cra_guard_multi *, int, int);
 static bool cra_guard_count_events(uint64_t offset, enum event_log_type type,
@@ -869,6 +902,7 @@ static int cra_test_guards(void)
     failures += cra_guard_unreadable_body();
     failures += cra_guard_invalidate_unverifiable();
     failures += cra_guard_unreadable_last();
+    failures += cra_guard_legacy_no_preflight();
     failures += cra_guard_release_preflight_events();
     failures += cra_guard_release_atomic();
     failures += cra_guard_release_mixed();
