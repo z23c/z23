@@ -168,7 +168,8 @@ struct service_record_discovery {
 
 struct vcs_zcode_dht_service {
   bool enabled;
-  bool delegation_stopping, delegation_warned_day, delegation_warned_hour;
+  bool delegation_loaded, delegation_stopping;
+  bool delegation_warned_day, delegation_warned_hour;
   uint64_t record_collect_watermark_mono; /* last expired-row reclaim */
   char disabled_reason[96], last_error[160],
       datadir[VCS_ZCODE_DHT_SERVICE_DATADIR_CAP];
@@ -223,6 +224,9 @@ struct vcs_zcode_dht_service {
 
 void vcs_zcode_dht_service_set_error(struct vcs_zcode_dht_service *service,
                                      const char *message);
+bool vcs_zcode_dht_service_load_delegation(
+    struct vcs_zcode_dht_service *service, const char *datadir,
+    char *error, size_t error_capacity);
 void vcs_zcode_dht_service_lifecycle_tick(
     struct vcs_zcode_dht_service *service, struct vcs_zcode_dht_time now,
     void (*expire_queries)(struct vcs_zcode_dht_service *,

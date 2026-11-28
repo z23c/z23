@@ -416,8 +416,8 @@ dht_service_identity_refusal(struct vcs_zcode_dht_service *s,
                              const struct vcs_zcode_dht_service_params *p) {
   char err[160];
   uint8_t online_pub[32], secret_copy[32];
-  if (!vcs_zcode_dht_delegation_load(p->datadir, &s->delegation, err,
-                                     sizeof(err)) ||
+  if (!vcs_zcode_dht_service_load_delegation(s, p->datadir, err,
+                                             sizeof(err)) ||
       !vcs_zcode_dht_online_key_load(p->datadir, s->online_seed, online_pub,
                                      err, sizeof(err))) {
     vcs_zcode_dht_service_set_error(s, err);

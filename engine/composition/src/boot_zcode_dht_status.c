@@ -8,6 +8,25 @@
 #include "config/boot_zcode_dht_frame_auth.h"
 #include "config/boot_zcode_dht_reachability.h"
 #include "json/json.h"
+#include "platform/time_compat.h"
+
+#include <string.h>
+
+static void status_delegation_json(
+    struct json_value *out, const struct vcs_zcode_dht_service_status *status) {
+  if (!status->has_delegation)
+    return;
+  int64_t wall = platform_time_wall_unix();
+  uint64_t now = wall > 0 ? (uint64_t)wall : 0;
+  uint64_t remaining = status->delegation_expires_at > now &&
+                               strcmp(status->disabled_reason,
+                                      "DELEGATION_expired") != 0
+                           ? status->delegation_expires_at - now
+                           : 0;
+  json_push_kv_int(out, "delegation_expires_at",
+                   (int64_t)status->delegation_expires_at);
+  json_push_kv_int(out, "delegation_expires_in_s", (int64_t)remaining);
+}
 
 void boot_zcode_dht_status_json(
     struct json_value *out, const struct vcs_zcode_dht_service *service) {
@@ -19,6 +38,7 @@ void boot_zcode_dht_status_json(
   json_set_object(out);
   json_push_kv_bool(out, "enabled", status.enabled);
   json_push_kv_str(out, "disabled_reason", status.disabled_reason);
+  status_delegation_json(out, &status);
   json_push_kv_str(out, "local_node_id", node_id);
   json_push_kv_int(out, "k", VCS_ZCODE_DHT_K);
   json_push_kv_int(out, "alpha", VCS_ZCODE_DHT_ALPHA);

@@ -4230,7 +4230,8 @@ ZCL_COMMAND_READY_READ(
     "zcode.network.status", "zcode.network", "", "Inspect ZCODE DHT state; TCP peers are core network status",
     "Reads the live daemon's Noise-bound ZCODE DHT state: enablement or named "
     "disablement, stable local node ID, fixed resource bounds, authenticated "
-    "and cold contact counts, query/probe/frame counters, persistence state, "
+    "and cold contact counts, delegation expiry and remaining seconds, "
+    "query/probe/frame counters, persistence state, "
     "and bounded last error. It returns no keys, delegation document, peer "
     "address, or operator-diversity claim.",
     0, "zcode,network,dht,status,noise,diagnostics",

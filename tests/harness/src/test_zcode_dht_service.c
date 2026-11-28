@@ -15,12 +15,14 @@
 #include "config/boot_zcode_dht_access.h"
 #include "config/boot_zcode_dht_frame_auth.h"
 #include "config/boot_zcode_dht_record_kind.h"
+#include "controllers/diagnostics_internal.h"
 #include "crypto/ed25519.h"
 #include "json/json.h"
 #include "keys/key.h"
 #include "keys/pubkey.h"
 #include "net/net.h"
 #include "net/msgprocessor.h"
+#include "platform/clock.h"
 #include "rpc/server.h"
 #include "services/metaverse_space_scout_service.h"
 #include "services/metaverse_space_service.h"
@@ -6326,8 +6328,8 @@ static bool retry_write_delegation(struct retry_fixture *f, uint64_t now,
 static int test_retry_after_own_expiry(void) {
   int failures = 0;
   TEST("zcode dht service: retry loads renewal after live expiry") {
-    char dir[] = "/tmp/zcl_dht_retry_expiry_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "retry_expiry");
     struct retry_fixture f = {.dir = dir};
     memset(f.genesis, 0x11, sizeof(f.genesis));
     memset(f.noise, 0x22, sizeof(f.noise));
@@ -6366,6 +6368,8 @@ static int test_retry_after_own_expiry(void) {
     ASSERT(!waiting.status.enabled);
     ASSERT_EQ(waiting.expiry, 90000);
     ASSERT(renewed.status.enabled);
+    ASSERT(renewed.status.has_delegation);
+    ASSERT_EQ(renewed.status.delegation_expires_at, 180000);
     ASSERT(memcmp(initial.status.local_node_id, renewed.status.local_node_id,
                   32) == 0);
     ASSERT(!invalid.status.enabled);
@@ -6379,8 +6383,8 @@ _test_next:
 static int test_own_delegation_expires_during_tick(void) {
   int failures = 0;
   TEST("zcode dht service: own delegation expires during tick") {
-    char dir[] = "/tmp/zcl_dht_tick_expiry_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "tick_expiry");
     uint8_t genesis[32], noise[32];
     memset(genesis, 0x11, sizeof(genesis));
     memset(noise, 0x22, sizeof(noise));
@@ -6451,8 +6455,8 @@ static unsigned count_log_lines(FILE *file, const char *needle,
 static int test_own_delegation_warnings(void) {
   int failures = 0;
   TEST("zcode dht service: deadline warnings are once per loaded document") {
-    char dir[] = "/tmp/zcl_dht_warning_XXXXXX";
-    ASSERT(mkdtemp(dir) != NULL);
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "warning");
     uint8_t genesis[32], noise[32];
     memset(genesis, 0x11, sizeof(genesis));
     memset(noise, 0x22, sizeof(noise));
@@ -6510,11 +6514,149 @@ _test_next:
   return failures;
 }
 
+static int64_t expiry_test_wall_ms(void *context) {
+  return *(int64_t *)context * 1000;
+}
+
+static int64_t expiry_test_mono_ns(void *context) {
+  return *(int64_t *)context * INT64_C(1000000000);
+}
+
+static bool expiry_test_array_has(const struct json_value *array,
+                                  const char *name) {
+  if (!array || array->type != JSON_ARR)
+    return false;
+  for (size_t i = 0; i < json_size(array); i++) {
+    const struct json_value *item = json_at(array, i);
+    if (item && item->type == JSON_STR && strcmp(json_get_str(item), name) == 0)
+      return true;
+  }
+  return false;
+}
+
+static int64_t expiry_test_int(const struct json_value *obj, const char *key) {
+  const struct json_value *value = json_get(obj, key);
+  return value && value->type == JSON_INT ? json_get_int(value) : -1;
+}
+
+static int test_expiry_views_and_identity(void) {
+  int failures = 0;
+  TEST("zcode dht service: expiry views and identity blockers") {
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "zcode_dht_service", "views");
+    uint8_t genesis[32], noise[32];
+    memset(genesis, 0x11, sizeof(genesis));
+    memset(noise, 0x22, sizeof(noise));
+    ASSERT(fixture_identity(dir, 0x61, genesis, noise));
+    struct vcs_zcode_dht_service *s = fixture_service(dir, genesis, noise);
+    ASSERT(s != NULL);
+    struct vcs_zcode_dht_service_params empty = {.datadir = dir};
+    struct vcs_zcode_dht_service *none = vcs_zcode_dht_service_create(&empty);
+    ASSERT(none != NULL);
+    int64_t now = 1000;
+    clock_iface_t clock = {.now_wall_ms = expiry_test_wall_ms,
+                           .now_monotonic_ns = expiry_test_mono_ns,
+                           .self = &now};
+    struct json_value absent = {0}, absent_identity = {0}, before = {0},
+                      before_identity = {0}, soon_identity = {0},
+                      after = {0}, after_identity = {0}, backwards = {0},
+                      renewed = {0}, renewed_identity = {0};
+    clock_set_default(&clock);
+    boot_zcode_dht_test_adopt(none, NULL);
+    boot_zcode_dht_status_json(&absent, none);
+    bool absent_ok = machine_identity_dump_state_json(&absent_identity, NULL);
+    boot_zcode_dht_test_adopt(s, NULL);
+    boot_zcode_dht_status_json(&before, s);
+    bool before_ok = machine_identity_dump_state_json(&before_identity, NULL);
+    now = 3600;
+    bool soon_ok = machine_identity_dump_state_json(&soon_identity, NULL);
+    now = 90000;
+    vcs_zcode_dht_service_tick(s, test_time(90000));
+    boot_zcode_dht_status_json(&after, s);
+    bool after_ok = machine_identity_dump_state_json(&after_identity, NULL);
+    now = 1;
+    boot_zcode_dht_status_json(&backwards, s);
+    struct retry_fixture f = {.dir = dir};
+    memcpy(f.genesis, genesis, 32);
+    memcpy(f.noise, noise, 32);
+    bool wrote = retry_write_delegation(&f, 90001, 180000, false);
+    struct vcs_zcode_dht_service *fresh =
+        wrote ? fixture_service_at(dir, genesis, noise, 90001) : NULL;
+    bool fresh_created = fresh != NULL;
+    now = 90001;
+    boot_zcode_dht_test_adopt(fresh, NULL);
+    boot_zcode_dht_status_json(&renewed, fresh);
+    bool renewed_ok = machine_identity_dump_state_json(&renewed_identity, NULL);
+    boot_zcode_dht_test_adopt(NULL, NULL);
+    clock_reset_default();
+    vcs_zcode_dht_service_free(none, test_time(1000));
+    vcs_zcode_dht_service_free(s, test_time(90000));
+    vcs_zcode_dht_service_free(fresh, test_time(90001));
+    cleanup_fixture(dir);
+    const struct json_value *absent_dht =
+        json_get(&absent_identity, "authenticated_dht");
+    const struct json_value *before_dht =
+        json_get(&before_identity, "authenticated_dht");
+    const struct json_value *soon_dht =
+        json_get(&soon_identity, "authenticated_dht");
+    const struct json_value *after_dht =
+        json_get(&after_identity, "authenticated_dht");
+    const struct json_value *renewed_dht =
+        json_get(&renewed_identity, "authenticated_dht");
+    ASSERT(absent_ok && before_ok && soon_ok && after_ok && renewed_ok);
+    ASSERT(wrote && fresh_created);
+    ASSERT(json_get(&absent, "delegation_expires_at") == NULL);
+    ASSERT(json_get(&absent, "delegation_expires_in_s") == NULL);
+    ASSERT(json_get(absent_dht, "delegation_expires_at") == NULL);
+    ASSERT(json_get(absent_dht, "delegation_expires_in_s") == NULL);
+    ASSERT_EQ(expiry_test_int(&before, "delegation_expires_at"), 90000);
+    ASSERT_EQ(expiry_test_int(&before, "delegation_expires_in_s"), 89000);
+    ASSERT_EQ(expiry_test_int(before_dht, "delegation_expires_at"), 90000);
+    ASSERT_EQ(expiry_test_int(before_dht, "delegation_expires_in_s"), 89000);
+    ASSERT_EQ(expiry_test_int(soon_dht, "delegation_expires_in_s"), 86400);
+    ASSERT(expiry_test_array_has(json_get(&soon_identity, "blockers"),
+                                 "ZCODE_DHT_DELEGATION_EXPIRING"));
+    ASSERT(strstr(json_get_str(json_get(&soon_identity, "next_action")),
+                  "zcode.network.delegate") != NULL);
+    ASSERT(strstr(json_get_str(json_get(&soon_identity, "next_action")),
+                  "master seed file") != NULL);
+    ASSERT_EQ(expiry_test_int(&after, "delegation_expires_at"), 90000);
+    ASSERT_EQ(expiry_test_int(&after, "delegation_expires_in_s"), 0);
+    ASSERT_EQ(expiry_test_int(&backwards, "delegation_expires_in_s"), 0);
+    ASSERT_EQ(expiry_test_int(after_dht, "delegation_expires_at"), 90000);
+    ASSERT_EQ(expiry_test_int(after_dht, "delegation_expires_in_s"), 0);
+    ASSERT(expiry_test_array_has(json_get(&after_identity, "blockers"),
+                                 "AUTHENTICATED_DHT_INACTIVE"));
+    ASSERT(strstr(json_get_str(json_get(&after_identity, "next_action")),
+                  "zcode.network.delegate") != NULL);
+    ASSERT(strstr(json_get_str(json_get(&after_identity, "next_action")),
+                  "master seed file") != NULL);
+    ASSERT_EQ(expiry_test_int(&renewed, "delegation_expires_at"), 180000);
+    ASSERT_EQ(expiry_test_int(&renewed, "delegation_expires_in_s"), 89999);
+    ASSERT_EQ(expiry_test_int(renewed_dht, "delegation_expires_at"), 180000);
+    ASSERT_EQ(expiry_test_int(renewed_dht, "delegation_expires_in_s"), 89999);
+    json_free(&absent);
+    json_free(&absent_identity);
+    json_free(&before);
+    json_free(&before_identity);
+    json_free(&soon_identity);
+    json_free(&after);
+    json_free(&after_identity);
+    json_free(&backwards);
+    json_free(&renewed);
+    json_free(&renewed_identity);
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
 int test_zcode_dht_service(void) {
   int failures = test_disabled_diagnostics();
   failures += test_own_delegation_expires_during_tick();
   failures += test_retry_after_own_expiry();
   failures += test_own_delegation_warnings();
+  failures += test_expiry_views_and_identity();
   failures += test_signed_record_storage_denial(VCS_ZCODE_SOVEREIGNTY_STORE);
   failures += test_signed_record_storage_denial(VCS_ZCODE_SOVEREIGNTY_INDEX);
   failures += test_own_delegation_expired_names_blocker();

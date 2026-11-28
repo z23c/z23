@@ -1279,7 +1279,7 @@ ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_commons_projection
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_contributor_binding.c", CAP_WALLET, "signs and derives the public key that binds a contributor identity to their spending material")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_dht_record_store.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_dht_service.c", CAP_FS_WRITE, "")
-ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_dht_service_lifecycle.c", CAP_FS_WRITE, "emits lifecycle warnings using the existing log sink")
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_dht_service_lifecycle.c", CAP_NONE, "delegation lifecycle and load orchestration through existing service helpers")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_dht_service_persistence.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_dht_service_record_query.c", CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/zcode_discovery_projection.c", CAP_FS_WRITE, "")

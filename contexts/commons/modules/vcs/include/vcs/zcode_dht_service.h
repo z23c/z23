@@ -148,6 +148,8 @@ struct vcs_package_store;
 
 struct vcs_zcode_dht_service_status {
   bool enabled;
+  bool has_delegation;
+  uint64_t delegation_expires_at;
   uint8_t local_node_id[32];
   uint32_t contacts;
   uint32_t buckets_used;

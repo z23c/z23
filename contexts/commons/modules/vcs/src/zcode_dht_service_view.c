@@ -17,6 +17,8 @@ static void vcs_zcode_dht_service_status_identity(
     const struct vcs_zcode_dht_service *s,
     struct vcs_zcode_dht_service_status *out) {
   out->enabled = s->enabled;
+  out->has_delegation = s->delegation_loaded;
+  out->delegation_expires_at = s->delegation.doc.expiry;
   memcpy(out->local_node_id, s->self_id, 32);
   (void)snprintf(out->disabled_reason, sizeof(out->disabled_reason), "%s",
                  s->disabled_reason);

@@ -176,6 +176,12 @@ static bool push_dht(struct json_value *out)
     json_push_kv_str(&dht, "disabled_reason",
                      object_str(&raw, "disabled_reason"));
     json_push_kv_str(&dht, "node_id", object_str(&raw, "local_node_id"));
+    if (json_get(&raw, "delegation_expires_at")) {
+        json_push_kv_int(&dht, "delegation_expires_at",
+                         object_int(&raw, "delegation_expires_at"));
+        json_push_kv_int(&dht, "delegation_expires_in_s",
+                         object_int(&raw, "delegation_expires_in_s"));
+    }
     json_push_kv_int(&dht, "connected_authenticated",
                      object_int(&raw, "connected_authenticated"));
     json_push_kv(out, "authenticated_dht", &dht);
@@ -230,6 +236,41 @@ static bool push_pairing(struct json_value *out, bool identity_ready)
     return observed;
 }
 
+static void push_readiness_blockers(
+    struct json_value *out, bool binary_ready, bool noise_ready,
+    bool noise_identity_ready, bool dht_ready, bool pairing_store_ready,
+    bool identity_ready)
+{
+    struct json_value blockers = {0};
+    json_set_array(&blockers);
+    if (!binary_ready)
+        push_string_item(&blockers, "BINARY_IDENTITY_UNAVAILABLE");
+    if (!noise_ready)
+        push_string_item(&blockers, "V2_TRANSPORT_DISABLED");
+    if (!noise_identity_ready)
+        push_string_item(&blockers, "NOISE_IDENTITY_UNAVAILABLE");
+    if (!dht_ready)
+        push_string_item(&blockers, "AUTHENTICATED_DHT_INACTIVE");
+    const struct json_value *dht = json_get(out, "authenticated_dht");
+    int64_t expires_in = object_int(dht, "delegation_expires_in_s");
+    bool expiring = dht_ready && expires_in > 0 && expires_in <= 86400;
+    bool expired = strcmp(object_str(dht, "disabled_reason"),
+                          "DELEGATION_expired") == 0;
+    if (expiring)
+        push_string_item(&blockers, "ZCODE_DHT_DELEGATION_EXPIRING");
+    if (!pairing_store_ready)
+        push_string_item(&blockers, "PAIRING_STORE_UNAVAILABLE");
+    json_push_kv(out, "blockers", &blockers);
+    json_free(&blockers);
+    json_push_kv_str(
+        out, "next_action",
+        (expired || expiring)
+            ? "renew the delegation with zcode.network.delegate using the master seed file"
+        : identity_ready
+            ? "complete owner-confirmed pairing, then request the paired machine's status with ops mesh status"
+            : "enable the Noise transport and authenticated DHT identity before pairing");
+}
+
 bool machine_identity_dump_state_json(struct json_value *out, const char *key)
 {
     if (!out)
@@ -251,25 +292,7 @@ bool machine_identity_dump_state_json(struct json_value *out, const char *key)
     bool identity_ready = binary_ready && noise_ready && noise_identity_ready &&
                           dht_ready;
     bool pairing_store_ready = push_pairing(out, identity_ready);
-
-    struct json_value blockers = {0};
-    json_set_array(&blockers);
-    if (!binary_ready)
-        push_string_item(&blockers, "BINARY_IDENTITY_UNAVAILABLE");
-    if (!noise_ready)
-        push_string_item(&blockers, "V2_TRANSPORT_DISABLED");
-    if (!noise_identity_ready)
-        push_string_item(&blockers, "NOISE_IDENTITY_UNAVAILABLE");
-    if (!dht_ready)
-        push_string_item(&blockers, "AUTHENTICATED_DHT_INACTIVE");
-    if (!pairing_store_ready)
-        push_string_item(&blockers, "PAIRING_STORE_UNAVAILABLE");
-    json_push_kv(out, "blockers", &blockers);
-    json_free(&blockers);
-    json_push_kv_str(
-        out, "next_action",
-        identity_ready
-            ? "complete owner-confirmed pairing, then request the paired machine's status with ops mesh status"
-            : "enable the Noise transport and authenticated DHT identity before pairing");
+    push_readiness_blockers(out, binary_ready, noise_ready, noise_identity_ready,
+                            dht_ready, pairing_store_ready, identity_ready);
     return true;
 }

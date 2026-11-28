@@ -3,8 +3,17 @@
 
 #include "zcode_dht_service_internal.h"
 #include "util/log_macros.h"
+#include "vcs/zcode_dht_identity.h"
 
 #include <string.h>
+
+bool vcs_zcode_dht_service_load_delegation(
+    struct vcs_zcode_dht_service *s, const char *datadir,
+    char *error, size_t error_capacity) {
+  s->delegation_loaded = vcs_zcode_dht_delegation_load(
+      datadir, &s->delegation, error, error_capacity);
+  return s->delegation_loaded;
+}
 
 static void expire_all_deadlines(struct vcs_zcode_dht_service *s,
                                  struct vcs_zcode_dht_time now) {
@@ -46,7 +55,7 @@ void vcs_zcode_dht_service_lifecycle_tick(
                              struct vcs_zcode_dht_time),
     bool (*verify)(struct vcs_zcode_dht_service *,
                    const struct vcs_zcode_dht_service_params *)) {
-  if (!s || !s->enabled)
+  if (!s || !s->enabled || !s->delegation_loaded)
     return;
   uint64_t expiry = s->delegation.doc.expiry;
   if (now.wall_unix < expiry) {
