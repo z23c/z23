@@ -2867,6 +2867,17 @@ static bool uv_ironwood_coverage_rollback(sqlite3 *db, int height,
         uv_ironwood_coverage(db, height, hash, true);
 }
 
+static bool uv_ironwood_rewind_fault(sqlite3 *db, const struct uint256 *hash)
+{
+    if (!exec_sql(db, "CREATE TRIGGER uv_rewind_fault BEFORE DELETE ON "
+        "utxo_apply_delta BEGIN SELECT RAISE(FAIL,'fixture'); END"))
+        return false;
+    bool refused = !utxo_apply_delete_rows_above(db, 2, 2);
+    bool coverage = uv_ironwood_coverage(db, 2, hash, true);
+    bool cleaned = exec_sql(db, "DROP TRIGGER uv_rewind_fault");
+    return refused && coverage && cleaned;
+}
+
 static int uv_ironwood_pool_rewind_cases(void)
 {
     int failures = 0;
@@ -2879,6 +2890,8 @@ static int uv_ironwood_pool_rewind_cases(void)
     UV_CHECK("ironwood coverage: exact applied parent", uv_ironwood_coverage(db,2,&sc.hashes[2],true));
     UV_CHECK("ironwood coverage: wrong same-height parent", uv_ironwood_coverage(db,2,&sc.hashes[1],false));
     UV_CHECK("ironwood coverage: mutation rollback", uv_ironwood_coverage_rollback(db,2,&sc.hashes[2]));
+    UV_CHECK("ironwood coverage: standalone rewind failure rolls back",
+        uv_ironwood_rewind_fault(db, &sc.hashes[2]));
     utxo_apply_stage_shutdown();
     UV_CHECK("ironwood pool: restart preserves total", utxo_apply_stage_init(&ms) && uv_pool_total(db,2,0));
     UV_CHECK("ironwood coverage: survives restart", uv_ironwood_coverage(db,2,&sc.hashes[2],true));
@@ -2905,6 +2918,28 @@ static bool uv_ironwood_hold_reason(const char *needle)
             strstr(snaps[i].reason, needle))
             return true;
     return false;
+}
+
+static int uv_ironwood_nonvirgin_coin_cases(void)
+{
+    int failures = 0;
+    UV_CHECK("ironwood nonvirgin: select research chain",
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD));
+    char dir[256]; struct main_state ms; struct synth_chain_uv sc;
+    UV_CHECK("ironwood nonvirgin: setup",
+        uv_setup("iw_nonvirgin_coins", 1, UV_FAIL_NONE, -1,
+                 dir, sizeof dir, &ms, &sc) == 0);
+    sqlite3 *db = progress_store_db();
+    UV_CHECK("ironwood nonvirgin: seed durable coin row",
+        exec_sql(db, "INSERT INTO coins(txid,vout,value,height,is_coinbase,script) "
+                     "VALUES(zeroblob(32),77,1,0,0,x'51')") &&
+        coins_kv_count_sqlite(db) == 1);
+    UV_CHECK("ironwood nonvirgin: genesis applies without claiming coverage",
+        utxo_apply_stage_drain(1) == 1 &&
+        uv_ironwood_coverage(db, 0, &sc.hashes[0], false));
+    uv_teardown(dir, &ms, &sc);
+    chain_params_select(CHAIN_REGTEST);
+    return failures;
 }
 
 static int uv_ironwood_reject_status_cases(void)
@@ -4361,6 +4396,7 @@ int test_utxo_apply_stage(void)
     failures += uv_nf_ironwood_non_overwintered_cases();
     failures += uv_nf_ironwood_rewind_cases();
     failures += uv_ironwood_pool_rewind_cases();
+    failures += uv_ironwood_nonvirgin_coin_cases();
     failures += uv_ironwood_reject_status_cases();
     failures += uv_ironwood_negative_parent_cases();
     failures += uv_ironwood_v6_turnstile_cases();

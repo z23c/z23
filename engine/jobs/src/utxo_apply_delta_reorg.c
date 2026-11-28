@@ -307,10 +307,10 @@ static bool unwind_pool_totals(sqlite3 *db, int fork_plus1, int last_h)
  * this shared primitive automatically covers the reorg unwind below, the
  * value_overflow repair (utxo_apply_delta_repair.c), and the stale-script
  * replay (stage_repair_reducer_frontier_coin.c). */
-bool utxo_apply_delete_rows_above(sqlite3 *db, int fork_plus1, int last_h)
+static bool utxo_apply_delete_rows_above_impl(sqlite3 *db, int fork_plus1, int last_h)
 {
     if (!nullifier_kv_ironwood_coverage_invalidate(db))
-        return false;
+        LOG_RETURN(false, "utxo_apply", "[utxo_apply] coverage invalidation failed");
     /* Idempotent, transactional DDL: repair paths can reach this primitive
      * on a datadir that predates the nullifiers table (stage init not yet
      * run), where the bare DELETE would fail "no such table". */
@@ -367,6 +367,24 @@ bool utxo_apply_delete_rows_above(sqlite3 *db, int fork_plus1, int last_h)
         return false;
     }
     return unwind_pool_totals(db, fork_plus1, last_h);
+}
+
+bool utxo_apply_delete_rows_above(sqlite3 *db, int fork_plus1, int last_h)
+{
+    if (!db) LOG_RETURN(false, "utxo_apply", "rewind received NULL database");
+    progress_store_tx_lock();
+    bool own = sqlite3_get_autocommit(db) != 0;
+    if (own && sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        progress_store_tx_unlock();
+        LOG_RETURN(false, "utxo_apply", "rewind transaction begin failed");
+    }
+    bool ok = utxo_apply_delete_rows_above_impl(db, fork_plus1, last_h);
+    if (own && (!ok || sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK)) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        ok = false;
+    }
+    progress_store_tx_unlock();
+    return ok;
 }
 
 /* UPSERT the stage cursor row inside the caller's transaction (mirrors

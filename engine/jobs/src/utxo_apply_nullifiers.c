@@ -133,7 +133,7 @@ static bool shielded_preflight_scan_transactions(
         const struct transaction *tx = &blk->vtx[i];
         struct v6_wire_view v6;
         if (!nf_v6_view(tx, &v6))
-            return false;
+            return false; // raw-return-ok:logged-by-callee
         bool sprout = tx->num_joinsplit > 0;
         bool sapling = tx->num_shielded_spend > 0;
         scan->needs_sprout = scan->needs_sprout || sprout;
@@ -204,7 +204,7 @@ static bool shielded_history_preflight(sqlite3 *db, const struct block *blk,
 
     struct shielded_preflight_scan scan = {0};
     if (!shielded_preflight_scan_transactions(blk, &scan))
-        return false;
+        return false; // raw-return-ok:logged-by-callee
     if (!scan.first_spend)
         return true;
 

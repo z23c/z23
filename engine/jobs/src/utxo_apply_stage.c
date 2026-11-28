@@ -637,10 +637,11 @@ static bool ua_ironwood_nullifier_virgin(struct ua_apply_work *w)
         return false;
     enum ironwood_checkpoint_probe_result probe = ironwood_checkpoint_probe(w->db);
     int64_t count = coins_kv_count(w->db);
-    if (probe == IRONWOOD_CHECKPOINT_PROBE_ERROR || count < 0)
+    int64_t durable_count = coins_kv_count_sqlite(w->db);
+    if (probe == IRONWOOD_CHECKPOINT_PROBE_ERROR || count < 0 || durable_count < 0)
         return false;
     w->ironwood_nf_virgin = probe == IRONWOOD_CHECKPOINT_UNINITIALIZED &&
-        count == 0 && (!found || applied == 0);
+        count == 0 && durable_count == 0 && (!found || applied == 0);
     return true;
 }
 
