@@ -18,7 +18,6 @@
 #include "validation/process_block.h"
 #include "validation/process_block_invalidate.h"
 #include "storage/disk_block_io.h"
-#include "storage/progress_store.h"
 #include "services/chain_state_service.h"
 #include "services/chain_evidence_authority_service.h"
 #include "services/chain_tip.h"          /* chain_set_active_tip, TIP_FROM_* (ZCL_TESTING paths) */
@@ -605,11 +604,6 @@ void boot_register_process_block_hooks(struct boot_svc_ctx *svc)
     process_block_set_mempool_restore_hook(
         boot_process_block_restore_mempool, svc);
     utxo_reorg_reconcile_bind(boot_reconcile_adopted_fork, svc);
-    sqlite3 *db = progress_store_db();
-    if (!db || !utxo_reorg_reconcile_consume(db)) {
-        LOG_ERROR("validation", "boot reorg reconciliation failed; refusing to serve");
-        exit(1);
-    }
     process_block_set_tip_publication_hooks(boot_process_block_commit_tip,
                                             boot_process_block_clear_tip,
                                             svc);

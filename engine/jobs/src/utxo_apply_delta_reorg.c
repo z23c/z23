@@ -646,10 +646,15 @@ static bool utxo_apply_record_reconcile(sqlite3 *db, struct main_state *ms,
 {
     if (!utxo_reorg_reconcile_is_bound()) return true;
     struct uint256 hash;
-    if (delta_branch_hash_at(db, C - 1, &hash) != 1)
-        LOG_FAIL("utxo_apply", "reconcile record missing old tip h=%d", C - 1);
+    if (delta_branch_hash_at(db, C - 1, &hash) != 1) {
+        LOG_WARN("utxo_apply", "reconcile record missing old tip h=%d", C - 1);
+        return false;
+    }
     struct block_index *last = block_map_find(&ms->map_block_index, &hash);
-    if (!last) LOG_FAIL("utxo_apply", "reconcile record old tip missing h=%d", C - 1);
+    if (!last) {
+        LOG_WARN("utxo_apply", "reconcile record old tip missing h=%d", C - 1);
+        return false;
+    }
     struct block_index *walk = last;
     while (walk && walk->nHeight > fork) {
         if (block_has_any_failure(walk)) {
@@ -659,8 +664,10 @@ static bool utxo_apply_record_reconcile(sqlite3 *db, struct main_state *ms,
         if (walk->nHeight == fork + 1) break;
         walk = walk->pprev;
     }
-    if (!walk || walk->nHeight != fork + 1 || !walk->phashBlock)
-        LOG_FAIL("utxo_apply", "reconcile record missing first h=%d", fork + 1);
+    if (!walk || walk->nHeight != fork + 1 || !walk->phashBlock) {
+        LOG_WARN("utxo_apply", "reconcile record missing first h=%d", fork + 1);
+        return false;
+    }
     struct utxo_reorg_record r = {
         .fork_height = fork, .first_height = fork + 1, .last_height = C - 1
     };

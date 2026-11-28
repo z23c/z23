@@ -17,6 +17,7 @@ static pthread_mutex_t g_consume_lock = PTHREAD_MUTEX_INITIALIZER;
 static utxo_reorg_reconcile_fn g_hook;
 static void *g_context;
 static _Atomic bool g_gate_logged;
+static bool record_read(sqlite3 *db, struct utxo_reorg_record *r, bool *found);
 
 void utxo_reorg_reconcile_bind(utxo_reorg_reconcile_fn fn, void *ctx)
 {
@@ -36,16 +37,43 @@ bool utxo_reorg_reconcile_is_bound(void)
 
 bool utxo_reorg_record_write(sqlite3 *db, const struct utxo_reorg_record *r)
 {
+    struct utxo_reorg_record existing;
+    bool found = false;
+    if (!record_read(db, &existing, &found))
+        return false;
+    if (found) {
+        static struct log_throttle throttle = LOG_THROTTLE_INIT;
+        uint64_t repeats = 0;
+        if (log_throttle_should_emit(&throttle, 0, platform_time_wall_unix(),
+                                     60, &repeats))
+            LOG_WARN("utxo_apply", "reorg record already pending; refusing fork=%d first=%d last=%d",
+                     r->fork_height, r->first_height, r->last_height);
+        return false;
+    }
     uint8_t data[RECORD_SIZE];
     zcl_write_u32_le(data, (uint32_t)r->fork_height);
     zcl_write_u32_le(data + 4, (uint32_t)r->first_height);
     zcl_write_u32_le(data + 8, (uint32_t)r->last_height);
     memcpy(data + 12, r->first_hash, 32);
     memcpy(data + 44, r->last_hash, 32);
-    if (!progress_meta_set_in_tx(db, REORG_KEY, data, sizeof(data)))
-        LOG_FAIL("utxo_apply", "reorg record write failed fork=%d first=%d last=%d",
+    bool ok = progress_meta_set_in_tx(db, REORG_KEY, data, sizeof(data));
+    if (!ok)
+        LOG_WARN("utxo_apply", "reorg record write failed fork=%d first=%d last=%d",
                  r->fork_height, r->first_height, r->last_height);
-    return true;
+    return ok;
+}
+
+static bool record_refuse(unsigned reason, const char *detail)
+{
+    static struct log_throttle throttles[] = {
+        LOG_THROTTLE_INIT, LOG_THROTTLE_INIT, LOG_THROTTLE_INIT
+    };
+    uint64_t repeats = 0;
+    if (log_throttle_should_emit(&throttles[reason], 0,
+                                 platform_time_wall_unix(), 60, &repeats))
+        LOG_WARN("utxo_apply", "reorg record %s: %s; nothing deleted; report key repeats=%llu",
+                 REORG_KEY, detail, (unsigned long long)repeats);
+    return false;
 }
 
 static bool record_read(sqlite3 *db, struct utxo_reorg_record *r, bool *found)
@@ -53,10 +81,10 @@ static bool record_read(sqlite3 *db, struct utxo_reorg_record *r, bool *found)
     uint8_t data[RECORD_SIZE];
     size_t n = 0;
     if (!progress_meta_get_blob_exact(db, REORG_KEY, data, sizeof(data), &n, found))
-        LOG_FAIL("utxo_apply", "reorg record read failed key=%s", REORG_KEY);
+        return record_refuse(0, "read failed or invalid storage class");
     if (!*found) return true;
     if (n != sizeof(data))
-        LOG_FAIL("utxo_apply", "malformed reorg record key=%s length=%zu", REORG_KEY, n);
+        return record_refuse(1, "invalid length");
     r->fork_height = (int32_t)zcl_read_u32_le(data);
     r->first_height = (int32_t)zcl_read_u32_le(data + 4);
     r->last_height = (int32_t)zcl_read_u32_le(data + 8);
@@ -65,8 +93,7 @@ static bool record_read(sqlite3 *db, struct utxo_reorg_record *r, bool *found)
     if (r->fork_height < -1 || r->fork_height == INT32_MAX ||
         r->first_height != r->fork_height + 1 ||
         r->last_height < r->first_height)
-        LOG_FAIL("utxo_apply", "malformed reorg heights fork=%d first=%d last=%d",
-                 r->fork_height, r->first_height, r->last_height);
+        return record_refuse(2, "invalid heights");
     return true;
 }
 
@@ -99,6 +126,7 @@ bool utxo_reorg_reconcile_consume(sqlite3 *db)
     pthread_mutex_unlock(&g_lock);
     if (ok && found && hook) {
         ok = hook(&r, context);
+        /* A pending record prevents any writer from replacing this one. */
         if (ok) ok = progress_meta_delete(db, REORG_KEY);
         static struct log_throttle throttle = LOG_THROTTLE_INIT;
         uint64_t repeats = 0;

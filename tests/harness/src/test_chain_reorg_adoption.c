@@ -19,6 +19,7 @@
 #include "storage/coins_kv.h"
 #include "jobs/header_admit_adopt.h"
 #include "jobs/utxo_reorg_reconcile.h"
+#include "jobs/utxo_apply_delta.h"
 #include "jobs/reducer_frontier.h"
 #include "jobs/header_admit_stage.h"
 #include "jobs/validate_headers_stage.h"
@@ -729,6 +730,222 @@ _test_next:
     return failures;
 }
 
+struct cra_unwind_fixture {
+    struct cra_env e;
+    struct block p, x, y;
+    struct uint256 ph, xh, yh;
+    stage_t *probe;
+};
+
+static job_result_t cra_noop_step(struct stage_step_ctx *ctx)
+{
+    (void)ctx;
+    return JOB_IDLE;
+}
+
+static bool cra_unwind_open(struct cra_unwind_fixture *f)
+{
+    if (!cra_open(&f->e) ||
+        !cra_initial_chain(&f->e, &f->p, &f->x, &f->ph, &f->xh) ||
+        !cra_build(&f->y, 2, &f->ph, f->e.cp, 1))
+        return false;
+    block_get_hash(&f->y, &f->yh);
+    if (!cra_header(&f->e, &f->y, "Y1") ||
+        !cra_ingest(&f->e, &f->y, "Y1"))
+        return false;
+    struct block_index *y = block_map_find(&f->e.ms.map_block_index, &f->yh);
+    if (!y || !active_chain_move_window_tip(&f->e.ms.chain_active, y))
+        return false;
+    f->probe = stage_create("cra_unwind", cra_noop_step, NULL);
+    return f->probe != NULL;
+}
+
+static void cra_unwind_close(struct cra_unwind_fixture *f)
+{
+    if (f->probe) stage_destroy(f->probe);
+    block_free(&f->p); block_free(&f->x); block_free(&f->y);
+    cra_close(&f->e);
+}
+
+static bool cra_unwind_once(struct cra_unwind_fixture *f)
+{
+    _Atomic uint64_t count = 0;
+    _Atomic int64_t last = 0;
+    progress_store_tx_lock();
+    bool ok = utxo_apply_reorg_unwind_if_needed(
+        progress_store_db(), f->probe, &f->e.ms, &count, &last);
+    progress_store_tx_unlock();
+    return ok;
+}
+
+static int cra_sql_scalar(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int result = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
+    sqlite3_finalize(st);
+    return result;
+}
+
+static int cra_test_write_failure(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: record write failure refuses unwind ===\n");
+    struct cra_unwind_fixture f = {0};
+    struct cra_hook_capture cap = {0};
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    ASSERT(cra_unwind_open(&f));
+    sqlite3 *db = progress_store_db();
+    int deltas = cra_sql_scalar(db, "SELECT count(*) FROM utxo_apply_delta");
+    int rows = cra_sql_scalar(db, "SELECT count(*) FROM utxo_apply_log");
+    uint64_t cursor = stage_cursor_persisted(db, "utxo_apply", "utxo_apply");
+    ASSERT(sqlite3_exec(db, "CREATE TRIGGER cra_refuse_record BEFORE INSERT ON progress_meta "
+                        "WHEN NEW.key='utxo_apply.pending_reconcile.v1' "
+                        "BEGIN SELECT RAISE(ABORT, 'injected'); END",
+                        NULL, NULL, NULL) == SQLITE_OK);
+    ASSERT(!cra_unwind_once(&f));
+    ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") == cursor);
+    ASSERT(cra_sql_scalar(db, "SELECT count(*) FROM utxo_apply_delta") == deltas);
+    ASSERT(cra_sql_scalar(db, "SELECT count(*) FROM utxo_apply_log") == rows);
+    ASSERT(coins_kv_exists_checked(db, f.x.vtx[0].hash.data, 0) == 1);
+_test_next:
+    if (progress_store_db())
+        (void)sqlite3_exec(progress_store_db(), "DROP TRIGGER IF EXISTS cra_refuse_record",
+                           NULL, NULL, NULL);
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    cra_unwind_close(&f);
+    return failures;
+}
+
+static bool cra_finalizer_ready(struct cra_case *c, struct block *y3)
+{
+    if (!cra_case_open(c) || !cra_build(y3, 4, &c->y2h, c->e.cp, 1) ||
+        !cra_header(&c->e, y3, "Y3")) return false;
+    struct uint256 hash;
+    block_get_hash(y3, &hash);
+    c->e.ms.pindex_best_header = block_map_find(&c->e.ms.map_block_index, &hash);
+    return c->e.ms.pindex_best_header != NULL;
+}
+
+static int cra_test_short_blob(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: short record holds finalization ===\n");
+    struct cra_case c = {0};
+    struct block y3 = {0};
+    struct cra_hook_capture cap = {0};
+    ASSERT(cra_finalizer_ready(&c, &y3));
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    const char *sql = "INSERT OR REPLACE INTO progress_meta(key,value) VALUES('utxo_apply.pending_reconcile.v1',zeroblob(20))";
+    ASSERT(sqlite3_exec(progress_store_db(), sql, NULL, NULL, NULL) == SQLITE_OK);
+    uint64_t before = tip_finalize_stage_cursor();
+    ASSERT(tip_finalize_stage_step_once() == JOB_IDLE);
+    ASSERT(tip_finalize_stage_cursor() == before);
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db()));
+    ASSERT(cap.calls == 0);
+    ASSERT(cra_sql_scalar(progress_store_db(), "SELECT count(*) FROM progress_meta WHERE key='utxo_apply.pending_reconcile.v1'") == 1);
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    ASSERT(tip_finalize_stage_step_once() == JOB_ADVANCED);
+_test_next:
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    block_free(&y3);
+    cra_case_close(&c);
+    return failures;
+}
+
+static int cra_test_text_record(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: text record holds finalization ===\n");
+    struct cra_case c = {0};
+    struct block y3 = {0};
+    struct cra_hook_capture cap = {0};
+    ASSERT(cra_finalizer_ready(&c, &y3));
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    const char *sql = "INSERT OR REPLACE INTO progress_meta(key,value) VALUES('utxo_apply.pending_reconcile.v1','bad')";
+    ASSERT(sqlite3_exec(progress_store_db(), sql, NULL, NULL, NULL) == SQLITE_OK);
+    uint64_t before = tip_finalize_stage_cursor();
+    ASSERT(tip_finalize_stage_step_once() == JOB_IDLE);
+    ASSERT(tip_finalize_stage_cursor() == before);
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db()));
+    ASSERT(cap.calls == 0);
+    ASSERT(cra_sql_scalar(progress_store_db(), "SELECT count(*) FROM progress_meta WHERE key='utxo_apply.pending_reconcile.v1'") == 1);
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    ASSERT(tip_finalize_stage_step_once() == JOB_ADVANCED);
+_test_next:
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    block_free(&y3);
+    cra_case_close(&c);
+    return failures;
+}
+
+static bool cra_put_record(sqlite3 *db, const struct utxo_reorg_record *r)
+{
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    if (!utxo_reorg_record_write(db, r)) {
+        (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    return sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static int cra_test_pending_unwind(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: pending record refuses second unwind ===\n");
+    struct cra_unwind_fixture f = {0};
+    struct cra_hook_capture cap = {0};
+    struct utxo_reorg_record old = { .fork_height = 0, .first_height = 1,
+                                    .last_height = 1 };
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    ASSERT(cra_unwind_open(&f));
+    sqlite3 *db = progress_store_db();
+    ASSERT(cra_put_record(db, &old));
+    ASSERT(!cra_unwind_once(&f));
+    ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") == 3);
+    ASSERT(utxo_reorg_reconcile_consume(db));
+    ASSERT(cap.calls == 1 && cap.fork == 0);
+    ASSERT(cra_unwind_once(&f));
+    ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") == 2);
+    ASSERT(utxo_reorg_reconcile_consume(db));
+    ASSERT(cap.calls == 2 && cap.fork == 1);
+    ASSERT(memcmp(cap.first_hash, f.xh.data, 32) == 0);
+_test_next:
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    cra_unwind_close(&f);
+    return failures;
+}
+
+static int cra_test_missing_old_tip(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: missing old tip refuses unwind ===\n");
+    struct cra_unwind_fixture f = {0};
+    struct cra_hook_capture cap = {0};
+    struct block_map_entry *slot = NULL;
+    struct block_index *old = NULL;
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    ASSERT(cra_unwind_open(&f));
+    old = block_map_find(&f.e.ms.map_block_index, &f.xh);
+    ASSERT(old != NULL);
+    for (size_t i = 0; i < f.e.ms.map_block_index.capacity; i++)
+        if (f.e.ms.map_block_index.buckets[i].index == old) {
+            slot = &f.e.ms.map_block_index.buckets[i];
+            break;
+        }
+    ASSERT(slot != NULL);
+    slot->index = NULL;
+    ASSERT(!cra_unwind_once(&f));
+    ASSERT(stage_cursor_persisted(progress_store_db(), "utxo_apply", "utxo_apply") == 3);
+    ASSERT(cap.calls == 0);
+_test_next:
+    if (slot) slot->index = old;
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    cra_unwind_close(&f);
+    return failures;
+}
+
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
 {
@@ -747,5 +964,10 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_unbound_no_record();
     failures += cra_test_failed_tip_no_reconcile();
     failures += cra_test_boot_order();
+    failures += cra_test_write_failure();
+    failures += cra_test_short_blob();
+    failures += cra_test_text_record();
+    failures += cra_test_pending_unwind();
+    failures += cra_test_missing_old_tip();
     return failures;
 }
