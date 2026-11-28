@@ -243,6 +243,26 @@ static int rf_withdraw(struct rf_fixture *f, int height, const char *source)
     return 0;
 }
 
+static int64_t rf_shielded_balance(struct rf_fixture *f, const char *address)
+{
+    char raw[128];
+    const char *const cmd[] = {"z_getbalance", address, NULL};
+    if (rf_rpc(f, cmd, raw, sizeof(raw)) != 0) return -1;
+    return rnf_zats(raw);
+}
+
+/* The first note funded a confirmed withdrawal. The second is still spendable. */
+static int rf_recover_funded_wallet(struct rf_fixture *f)
+{
+    int64_t spent_address = rf_shielded_balance(f, f->shielded);
+    RF_CHECK(spent_address >= 0 && spent_address <= 75000000);
+    RF_CHECK(rf_shielded_balance(f, f->restart_shielded) == 100000000);
+    RF_CHECK(rf_recover_ballot(f, "active", "active") == 0);
+    RF_CHECK(rf_shielded_balance(f, f->shielded) == spent_address);
+    RF_CHECK(rf_shielded_balance(f, f->restart_shielded) == 100000000);
+    return 0;
+}
+
 static int rf_restart(struct rf_fixture *f)
 {
     RF_CHECK(rf_height(f, 147));
@@ -292,6 +312,7 @@ static int rf_wallet_journey(struct rf_fixture *f)
     RF_CHECK(rf_refuse_send(f, 146) == 0);
     RF_CHECK(rf_refuse_shield(f) == 0);
     RF_CHECK(rf_withdraw(f, 146, f->shielded) == 0);
+    RF_CHECK(rf_recover_funded_wallet(f) == 0);
     RF_CHECK(rf_restart(f) == 0);
     return 0;
 }
