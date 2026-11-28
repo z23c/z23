@@ -4,35 +4,32 @@
 #include <limits.h>
 #include <string.h>
 
-static bool valid_rule_edges(const struct migration_activation_rule *const by_id[64],
+static bool valid_rule_edges(const struct migration_activation_rule *rules, size_t count,
                              uint64_t all, uint64_t prior)
 {
     if (prior & ~all) return false;
-    for (unsigned i = 0; i < 64; ++i) {
-        const struct migration_activation_rule *rule = by_id[i];
-        if (!rule) continue;
-        uint64_t bit = UINT64_C(1) << i;
+    for (size_t i = 0; i < count; ++i) {
+        const struct migration_activation_rule *rule = &rules[i];
+        uint64_t bit = UINT64_C(1) << rule->id;
         if ((rule->requires | rule->conflicts) & (~all | bit)) return false;
         if ((prior & bit) && ((rule->requires & ~prior) || (rule->conflicts & prior))) return false;
-        for (unsigned j = 0; j < 64; ++j) {
-            if (!by_id[j]) continue;
-            bool forward = (rule->conflicts & (UINT64_C(1) << j)) != 0;
-            bool reverse = (by_id[j]->conflicts & bit) != 0;
-            if (forward != reverse) return false;
+        if (!rule->conflicts) continue;
+        for (size_t j = 0; j < count; ++j) {
+            uint64_t other = UINT64_C(1) << rules[j].id;
+            if ((rule->conflicts & other) && !(rules[j].conflicts & bit)) return false;
         }
     }
     return true;
 }
 
-static bool rules_acyclic(const struct migration_activation_rule *const by_id[64], uint64_t all)
+static bool rules_acyclic(const struct migration_activation_rule *rules, size_t count, uint64_t all)
 {
     uint64_t remaining = all;
     for (;;) {
         uint64_t remove = 0;
-        for (unsigned i = 0; i < 64; ++i) {
-            uint64_t bit = UINT64_C(1) << i;
-            if (by_id[i] && (remaining & bit) && !(by_id[i]->requires & remaining))
-                remove |= bit;
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t bit = UINT64_C(1) << rules[i].id;
+            if ((remaining & bit) && !(rules[i].requires & remaining)) remove |= bit;
         }
         if (!remove) break;
         remaining &= ~remove;
@@ -44,15 +41,15 @@ static bool validate_rules(const struct migration_activation_rule *rules, size_t
                            uint64_t prior, uint64_t *all_out)
 {
     if (count > 64 || (count && !rules)) return false;
-    const struct migration_activation_rule *by_id[64] = {0};
     uint64_t all = 0;
     for (size_t i = 0; i < count; ++i) {
         unsigned id = rules[i].id;
-        if (id >= 64 || by_id[id]) return false;
-        by_id[id] = &rules[i];
-        all |= UINT64_C(1) << id;
+        if (id >= 64) return false;
+        uint64_t bit = UINT64_C(1) << id;
+        if (all & bit) return false;
+        all |= bit;
     }
-    if (!valid_rule_edges(by_id, all, prior) || !rules_acyclic(by_id, all)) return false;
+    if (!valid_rule_edges(rules, count, all, prior) || !rules_acyclic(rules, count, all)) return false;
     *all_out = all;
     return true;
 }

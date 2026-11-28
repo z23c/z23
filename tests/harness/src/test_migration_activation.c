@@ -137,6 +137,31 @@ static int activation_result_api_cases(void)
     return failures;
 }
 
+static int activation_sparse_rules_cases(void)
+{
+    int failures = 0;
+    const uint64_t high = UINT64_C(1) << 63, low = UINT64_C(1) << 5;
+    struct migration_activation_rule rules[] = {{63, low, 0}, {5, 0, 0}};
+    struct migration_activation_proposal proposal[] = {{{1}, high}};
+    struct migration_activation_qualified qualified[] = {{{1}, 23}};
+    uint64_t active = 99;
+    CHECK(RESOLVE_RESULT(rules, 2, proposal, 1, low, high, qualified, 1, 23, &active) == MIGRATION_ACTIVATION_OK && active == (high | low));
+    active = 99;
+    CHECK(RESOLVE_RESULT(rules, 2, proposal, 1, high, high, qualified, 1, 23, &active) == MIGRATION_ACTIVATION_INVALID && active == 99);
+    rules[1].requires = high;
+    CHECK(RESOLVE_RESULT(rules, 2, proposal, 1, 0, high | low, qualified, 1, 23, &active) == MIGRATION_ACTIVATION_INVALID && active == 99);
+    rules[1].requires = 0; rules[0].requires = 0;
+    rules[1].conflicts = high;
+    CHECK(RESOLVE_RESULT(rules, 2, proposal, 1, 0, high, qualified, 1, 23, &active) == MIGRATION_ACTIVATION_INVALID && active == 99);
+    rules[1].conflicts = 0; rules[0].conflicts = low;
+    CHECK(RESOLVE_RESULT(rules, 2, proposal, 1, 0, high, qualified, 1, 23, &active) == MIGRATION_ACTIVATION_INVALID && active == 99);
+    rules[1].conflicts = high;
+    CHECK(RESOLVE_RESULT(rules, 2, proposal, 1, 0, high, qualified, 1, 23, &active) == MIGRATION_ACTIVATION_OK && active == high);
+    active = 99; rules[0].conflicts = UINT64_C(1) << 62;
+    CHECK(RESOLVE_RESULT(rules, 2, proposal, 1, 0, high, qualified, 1, 23, &active) == MIGRATION_ACTIVATION_INVALID && active == 99);
+    return failures;
+}
+
 int test_migration_activation(void)
 {
     int failures = 0;
@@ -178,5 +203,5 @@ int test_migration_activation(void)
     /* A proposal pruned for an unavailable prerequisite does not need consent. */
     p[1].members = 2;
     CHECK(RESOLVE_RESULT(rules, 4, p, 5, 0, 0, &q[2], 1, 23, &active) == MIGRATION_ACTIVATION_OK && active == 0);
-    return failures + activation_parent_cases() + activation_empty_registry_cases() + activation_result_api_cases();
+    return failures + activation_parent_cases() + activation_empty_registry_cases() + activation_result_api_cases() + activation_sparse_rules_cases();
 }
