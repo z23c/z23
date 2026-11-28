@@ -57,6 +57,22 @@ struct zcl_result ironwood_bundle_authenticate(const uint8_t *wire, size_t size,
     return finish_authentication(wire, size, &view, sighash, NULL);
 }
 
+static bool bundle_prevouts_valid(const struct v6_wire_view *view,
+    const struct transaction_v6_prevout *prevouts, size_t count)
+{
+    if (!prevouts && !count) return true;
+    if (!view->inputs) return false;
+    if (view->inputs != 1) return true;
+    struct v6_wire_cursor cursor;
+    struct v6_span input;
+    static const uint8_t null_prevout[36] = {
+        [32] = 255, [33] = 255, [34] = 255, [35] = 255
+    };
+    return v6_core_cursor_init(view, true, &cursor) &&
+        v6_core_cursor_next(&cursor, &input) && input.size >= sizeof null_prevout &&
+        memcmp(input.data, null_prevout, sizeof null_prevout) != 0;
+}
+
 struct zcl_result ironwood_bundle_authenticate_checked(
     const struct transaction *tx, uint32_t expected_branch_id,
     const struct transaction_v6_prevout *prevouts, size_t prevout_count,
@@ -70,18 +86,8 @@ struct zcl_result ironwood_bundle_authenticate_checked(
     struct v6_wire_view view;
     if (v6_core_parse(tx->v6_wire.data, tx->v6_wire.size, &view) != V6_WIRE_OK)
         return ZCL_ERR(-1, "Invalid complete v6 transaction frame");
-    if (view.inputs == 1 && (prevouts || prevout_count)) {
-        struct v6_wire_cursor cursor;
-        struct v6_span input;
-        static const uint8_t null_prevout[36] = {
-            [32] = 255, [33] = 255, [34] = 255, [35] = 255
-        };
-        if (!v6_core_cursor_init(&view, true, &cursor) ||
-            !v6_core_cursor_next(&cursor, &input) || input.size < sizeof null_prevout)
-            return ZCL_ERR(-1, "Cannot inspect coinbase prevout");
-        if (!memcmp(input.data, null_prevout, sizeof null_prevout))
-            return ZCL_ERR(-1, "Coinbase bundle cannot have prevouts");
-    }
+    if (!bundle_prevouts_valid(&view, prevouts, prevout_count))
+        return ZCL_ERR(-1, "Unexpected shielded bundle prevouts");
     if (!view.ironwood.count || view.ironwood.count > SIZE_MAX / 32 ||
         view.ironwood.value_balance.size != 8 || view.ironwood.binding_signature.size != 64)
         return ZCL_ERR(-1, "Invalid or absent Ironwood bundle");

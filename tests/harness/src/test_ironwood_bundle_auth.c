@@ -42,6 +42,7 @@ static int check_fixture(const char *path, size_t size)
         (const struct ironwood_verification_setup *)&foreign).ok);
     struct transaction_v6_prevout unexpected_checked = {0};
     CHECK(!ironwood_bundle_authenticate_checked(&tx, branch, &unexpected_checked, 1, setup).ok);
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, branch, &unexpected_checked, 0, setup).ok);
     transaction_free(&tx);
 
     struct v6_action_view action;
@@ -128,6 +129,10 @@ static int check_release2_coinbase(void)
     CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x37a5165b), NULL, 0, setup).ok);
     struct transaction_v6_prevout unexpected = {0};
     CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), &unexpected, 1, setup).ok);
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), &unexpected, 0, setup).ok);
+    tx.vin[0].prevout.n = 0; /* The retained wire remains a coinbase. */
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), &unexpected, 1, setup).ok);
+    outpoint_set_null(&tx.vin[0].prevout);
     struct v6_action_view action;
     CHECK(v6_core_bundle_action(&view.ironwood, 0, &action));
     size_t spend = (size_t)(action.signature.data - wire);
