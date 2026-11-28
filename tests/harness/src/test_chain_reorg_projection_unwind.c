@@ -7,6 +7,7 @@
 #include "chain/chainparamsbase.h"
 #include "config/boot_internal.h"
 #include "config/db_service.h"
+#include "config/runtime.h"
 #include "controllers/sync_controller.h"
 #include "jobs/header_admit_adopt.h"
 #include "jobs/utxo_reorg_reconcile.h"
@@ -20,7 +21,9 @@
 #include "models/zslp_validity.h"
 #include "services/explorer_unwind_service.h"
 #include "services/node_db_catchup_service.h"
+#include "services/node_db_catchup_lock_guard.h"
 #include "services/state_auditor.h"
+#include "platform/time_compat.h"
 #include "storage/coins_view_kv.h"
 #include "storage/disk_block_io.h"
 #include "storage/progress_store.h"
@@ -33,6 +36,7 @@
 #include "zslp/slp.h"
 #include <sqlite3.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -471,6 +475,87 @@ static int pu_test_active_walk_order(void)
         active_chain_move_window_tip(&f.ms.chain_active, f.index[PU_LOSER2]) &&
         pu_put_record(&f);
     failures += pu_active_walk_run(&f, &service, ready);
+    f.svc.runtime.db_service = NULL;
+    if (started) db_service_stop(&service);
+    pu_close(&f);
+    return failures;
+}
+
+struct pu_live_walk {
+    struct db_service *service;
+    struct pu_walk_job job;
+    bool lane_ok;
+};
+
+static void *pu_live_walk_thread(void *opaque)
+{
+    struct pu_live_walk *walk = opaque;
+    walk->lane_ok = db_service_run_write(walk->service, pu_run_catchup_write,
+                                        &walk->job);
+    return NULL;
+}
+
+static bool pu_wait_live_batch(void)
+{
+    for (int i = 0; i < 2000; i++) {
+        if (node_db_catchup_lock_guard_test_batch_commits() > 0 &&
+            node_db_catchup_service_active())
+            return true;
+        platform_sleep_ms(5);
+    }
+    return false;
+}
+
+static int pu_live_walk_checks(struct pu_fixture *f, struct db_service *service)
+{
+    int failures = 0;
+    struct pu_live_walk walk = {.service = service, .job = {.f = f, .indexed = -1}};
+    pthread_t thread;
+    node_db_catchup_lock_guard_test_reset();
+    node_db_catchup_lock_guard_test_set_batch_size(1);
+    node_db_catchup_lock_guard_test_hold_walk(true);
+    bool started = pthread_create(&thread, NULL, pu_live_walk_thread, &walk) == 0;
+    bool held = started && pu_wait_live_batch();
+    bool deferred = held && !utxo_reorg_reconcile_consume(progress_store_db(), false);
+    bool pending = false;
+    PU_CHECK("in-flight db-service walk defers hook at batch yield",
+             deferred && node_db_catchup_service_active() &&
+             utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    node_db_catchup_lock_guard_test_hold_walk(false);
+    if (started) (void)pthread_join(thread, NULL);
+    bool old_walk = held && walk.lane_ok && walk.job.indexed == 2 && pu_has_loser(f);
+    bool unwound = old_walk && utxo_reorg_reconcile_consume(progress_store_db(), false);
+    PU_CHECK("in-flight loser writes are removed after the deferred hook retries",
+             unwound && pu_no_losers(f));
+    failures += pu_active_walk_winner(f, service, &walk.job, unwound);
+    node_db_catchup_lock_guard_test_reset();
+    return failures;
+}
+
+static int pu_test_live_walk_order(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    struct db_service service;
+    bool opened = pu_open(&f, "live-walk");
+    PU_CHECK("in-flight walk fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    db_service_init(&service);
+    bool started = db_service_attach(&service, &f.ndb) &&
+                   db_service_start_test_worker(&service);
+    f.svc.runtime.db_service = started ? &service : NULL;
+    bool ready = started &&
+        pu_index(&f.ndb, &f.blocks[PU_COMMON], f.index[PU_COMMON]) &&
+        node_db_sync_set_tip(&f.ndb, f.index[PU_COMMON]->phashBlock->data, 1) &&
+        active_chain_move_window_tip(&f.ms.chain_active, f.index[PU_LOSER2]) &&
+        pu_put_record(&f);
+    if (ready) {
+        app_runtime_set_current(&f.svc.runtime);
+        failures += pu_live_walk_checks(&f, &service);
+        app_runtime_set_current(NULL);
+    } else {
+        PU_CHECK("in-flight walk setup succeeds", ready);
+    }
     f.svc.runtime.db_service = NULL;
     if (started) db_service_stop(&service);
     pu_close(&f);
@@ -1345,6 +1430,7 @@ int test_chain_reorg_projection_unwind(void)
 {
     return pu_test_known_fork_and_import() + pu_test_busy_retry() +
             pu_test_active_catchup() + pu_test_active_walk_order() +
+            pu_test_live_walk_order() +
             pu_test_queued_projection() +
            pu_test_discovery_then_hook() + pu_test_discovery_then_known_same_fork() +
            pu_test_window_free_replay() +
