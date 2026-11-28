@@ -21,6 +21,11 @@
 // -1 on error) so the Controller can return it verbatim.
 
 #include "services/wallet_scan_service.h"
+#include "services/ironwood_checked_wire.h"
+#include "chain/chainparams.h"
+#include "domain/consensus/check_block.h"
+#include "storage/disk_block_io.h"
+#include "validation/main_constants.h"
 #include "platform/read_mapping.h"
 #include "platform/time_compat.h"
 #include "models/wallet_tx.h"
@@ -136,9 +141,16 @@ static void wallet_scan_rollback_best_effort(struct node_db *ndb,
 
 static uint8_t *ser_tx(const struct transaction *tx, size_t *len)
 {
+    if (tx->v6_wire.data || tx->v6_wire.size) {
+        uint8_t *copy = zcl_malloc(tx->v6_wire.size, "wallet scan v6 wire");
+        if (!copy) return NULL;
+        memcpy(copy, tx->v6_wire.data, tx->v6_wire.size);
+        *len = tx->v6_wire.size;
+        return copy;
+    }
     struct byte_stream s;
     stream_init(&s, 512);
-    transaction_serialize(tx, &s);
+    if (!transaction_serialize(tx, &s)) { stream_free(&s); return NULL; }
     *len = s.size;
     return s.data;
 }
@@ -154,7 +166,6 @@ static bool scan_block_txs(const struct block *blk, int height,
                             struct scan_utxo_set *uset,
                             struct scan_wtx_list *wl)
 {
-    bool any_found = false;
 
     for (size_t ti = 0; ti < blk->num_vtx; ti++) {
         struct transaction *tx = &blk->vtx[ti];
@@ -202,11 +213,11 @@ static bool scan_block_txs(const struct block *blk, int height,
         }
 
         if (is_ours) {
-            any_found = true;
             struct scan_mem_wtx wt;
             memset(&wt, 0, sizeof(wt));
             memcpy(wt.txid, tx->hash.data, 32);
             wt.raw = ser_tx(tx, &wt.raw_len);
+            if (!wt.raw || !wt.raw_len) { free(wt.raw); return false; }
             wt.height = height;
             memcpy(wt.block_hash, block_hash, 32);
             wt.time = blk->header.nTime;
@@ -215,10 +226,12 @@ static bool scan_block_txs(const struct block *blk, int height,
                 int64_t vout_total = transaction_get_value_out(tx);
                 wt.fee = debit > vout_total ? debit - vout_total : 0;
             }
+            int old_count = wl->count;
             scan_wl_add(wl, &wt);
+            if (wl->count == old_count) { free(wt.raw); return false; }
         }
     }
-    return any_found;
+    return true;
 }
 
 /* Begin the SQLite write transaction that scopes a result write. */
@@ -627,6 +640,23 @@ static enum wallet_scan_hole_kind wallet_scan_pass2_locate(
     return WALLET_SCAN_HOLE_NONE;
 }
 
+static bool wallet_scan_authenticate_block(struct block *blk)
+{
+    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    for (size_t i = 0; i < blk->num_vtx; ++i) {
+        struct transaction *tx = &blk->vtx[i];
+        if (tx->v6_wire.data || tx->v6_wire.size) {
+            struct v6_wire_view view;
+            if (!profile || chain_research_profile_current() != profile ||
+                chain_params_get() != profile->chain ||
+                !ironwood_checked_wire(tx, MAX_BLOCK_SIZE, &view).ok) return false;
+        } else if (!transaction_hash_serialized(tx, &tx->hash)) {
+            return false;
+        }
+    }
+    return domain_consensus_check_block_merkle_root(blk, NULL, 0, NULL).ok;
+}
+
 /* Read and parse the block of one height whose file Pass 1 matched. `blk` is
  * initialized first on every path. WALLET_SCAN_HOLE_NONE: `blk` holds the
  * block (caller frees it) and `hash` its hash, which equals the hash the
@@ -642,10 +672,11 @@ static enum wallet_scan_hole_kind wallet_scan_pass2_read(
         return WALLET_SCAN_HOLE_NO_FILE;
     if (!f->mapping.data || pi->nDataPos >= f->mapping.size)
         return WALLET_SCAN_HOLE_BEYOND_FILE;
-    struct byte_stream bs;
-    stream_init_from_data(&bs, f->mapping.data + pi->nDataPos,
-                          f->mapping.size - pi->nDataPos);
-    if (!block_deserialize(blk, &bs)) {
+    if (!read_block_from_disk_index(blk, pi, datadir)) {
+        block_free(blk);
+        return WALLET_SCAN_HOLE_UNPARSED;
+    }
+    if (!wallet_scan_authenticate_block(blk)) {
         block_free(blk);
         return WALLET_SCAN_HOLE_UNPARSED;
     }
@@ -710,8 +741,13 @@ static int wallet_scan_pass2_walk(const struct active_chain *chain,
             break;
         }
         blocks_deserialized++;
-        (void)scan_block_txs(&blk, h, block_hash, aht, uset, wl);
+        bool scanned = scan_block_txs(&blk, h, block_hash, aht, uset, wl);
         block_free(&blk);
+        if (!scanned) {
+            *hole = (struct wallet_scan_pass2_hole){.height = h, .file = pi->nFile, .kind = WALLET_SCAN_HOLE_UNPARSED};
+            blocks_deserialized = -1;
+            break;
+        }
     }
     wallet_scan_pass2_file_close(&f);
     return blocks_deserialized;
@@ -807,8 +843,10 @@ static int wallet_scan_pass2_nonempty(struct node_db *ndb,
     /* ========== PASS 2: Selective block deserialization ========== */
     struct scan_utxo_set uset;
     scan_uset_init(&uset);
+    if (!uset.items) return -1;
     struct scan_wtx_list wl;
     scan_wl_init(&wl);
+    if (!wl.items) { scan_uset_free(&uset); return -1; }
 
     /* A delta holding stored unspent coins parses every height (the walk
      * parses every height once uset holds a coin): a block that only spends

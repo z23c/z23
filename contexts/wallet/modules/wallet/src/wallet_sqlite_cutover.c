@@ -2,6 +2,10 @@
  * Purpose: wallet transaction encoding and cutover completion. */
 
 #include "base/serialize_le.h"
+#include "chain/chainparams.h"
+#include "primitives/transaction_v6_decode.h"
+#include "services/ironwood_checked_wire.h"
+#include "validation/main_constants.h"
 #include "core/serialize.h"
 #include "models/activerecord.h"
 #include "models/ar_after_commit.h"
@@ -200,6 +204,18 @@ static bool wsql_tx_reference_invalid(const struct wallet_tx *wtx, bool v2, int 
                   (!confirmed && wtx->confirms != 0));
 }
 
+static bool wsql_write_tx_bytes(const struct transaction *tx, struct byte_stream *bs)
+{
+    if (!tx->v6_wire.data && !tx->v6_wire.size)
+        return transaction_serialize(tx, bs);
+    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    struct v6_wire_view view;
+    return profile && chain_research_profile_current() == profile &&
+        chain_params_get() == profile->chain &&
+        ironwood_checked_wire(tx, MAX_BLOCK_SIZE, &view).ok &&
+        stream_write_bytes(bs, tx->v6_wire.data, tx->v6_wire.size);
+}
+
 bool wsql_write_tx_reference(struct wallet_sqlite *ws,
                               const struct wallet_tx *wtx, bool v2, int reference)
 {
@@ -208,7 +224,7 @@ bool wsql_write_tx_reference(struct wallet_sqlite *ws,
 
     struct byte_stream bs;
     stream_init(&bs, 512);
-    transaction_serialize(&wtx->tx, &bs);
+    if (!wsql_write_tx_bytes(&wtx->tx, &bs)) { stream_free(&bs); return false; }
 
     sqlite3_stmt *s = ws->stmt_tx_write;
     sqlite3_reset(s);
@@ -293,6 +309,18 @@ static bool wsql_stage_append(struct wsql_tx_stage *stage, struct wallet_tx *row
     return true;
 }
 
+static bool wsql_decode_row_tx(struct transaction *tx, struct byte_stream *bs)
+{
+    if (!transaction_v6_decode_is_prefix(bs))
+        return transaction_deserialize(tx, bs);
+    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    struct v6_wire_view view;
+    return profile && chain_research_profile_current() == profile &&
+        chain_params_get() == profile->chain &&
+        transaction_v6_decode_prefix(tx, bs, MAX_BLOCK_SIZE) &&
+        stream_remaining(bs) == 0 && ironwood_checked_wire(tx, MAX_BLOCK_SIZE, &view).ok;
+}
+
 static bool wsql_stage_read_row(sqlite3_stmt *s, int reference, struct wsql_tx_stage *stage)
 {
     struct wallet_tx row = {0};
@@ -305,7 +333,7 @@ static bool wsql_stage_read_row(sqlite3_stmt *s, int reference, struct wsql_tx_s
     row.from_me = sqlite3_column_int(s, 5) != 0;
     struct byte_stream bs; stream_init_from_data(&bs, raw, (size_t)raw_len);
     transaction_init(&row.tx);
-    bool ok = transaction_deserialize(&row.tx, &bs);
+    bool ok = wsql_decode_row_tx(&row.tx, &bs);
     if (ok) ok = !memcmp(id, row.tx.hash.data, 32);
     row.used = true;
     if (ok) ok = wsql_stage_append(stage, &row);
@@ -326,8 +354,9 @@ static bool wsql_stage_read_legacy_row(sqlite3_stmt *s, struct wsql_tx_stage *st
     row.from_me = sqlite3_column_int(s, 5) != 0;
     struct byte_stream bs; stream_init_from_data(&bs, raw, (size_t)raw_len);
     transaction_init(&row.tx);
-    bool decoded = transaction_deserialize(&row.tx, &bs);
-    bool ok = true;
+    bool is_v6 = transaction_v6_decode_is_prefix(&bs);
+    bool decoded = wsql_decode_row_tx(&row.tx, &bs);
+    bool ok = !is_v6 || decoded;
     if (decoded) { row.used = true; ok = wsql_stage_append(stage, &row); }
     transaction_free(&row.tx); stream_free(&bs);
     return ok;
