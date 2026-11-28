@@ -14,6 +14,7 @@
  */
 
 #include "config/boot_internal.h"
+#include "config/db_service.h"
 #include "validation/accept_to_mempool.h"
 #include "validation/process_block.h"
 #include "validation/process_block_invalidate.h"
@@ -688,6 +689,45 @@ static bool boot_process_block_restore_mempool(
                                                    out, NULL, true, NULL);
 }
 
+struct boot_projection_unwind {
+    const char *datadir;
+    const struct block_index *fork;
+    struct block_index **path;
+    int depth;
+    bool deferred;
+    bool ok;
+};
+
+static bool boot_projection_unwind_write(struct node_db *ndb, void *opaque)
+{
+    struct boot_projection_unwind *work = opaque;
+    /* A catchup job may service ordinary queued jobs between batches while
+     * retaining its old walk state. It must finish before this rewind. */
+    if (node_db_catchup_service_active()) {
+        work->deferred = true;
+        return true;
+    }
+    work->ok = node_db_catchup_unwind_known_fork(
+        ndb, work->datadir, work->fork, work->path, work->depth, &work->deferred);
+    return true; /* work->ok and deferred carry the unwind outcome */
+}
+
+static bool boot_projection_run_write(struct boot_svc_ctx *svc,
+                                      struct boot_projection_unwind *work)
+{
+    struct db_service *dbsvc = boot_db_service(svc);
+    if (dbsvc && db_service_is_started(dbsvc) &&
+        db_service_node_db(dbsvc) == svc->node_db) {
+        if (!db_service_run_write(dbsvc, boot_projection_unwind_write, work)) {
+            LOG_WARN("validation", "reorg projection write lane unavailable; retrying");
+            work->deferred = true;
+        }
+    } else {
+        (void)boot_projection_unwind_write(svc->node_db, work);
+    }
+    return !work->deferred;
+}
+
 /* Run the projection unwind synchronously before wallet/mempool work. Only
  * guard/transaction contention defers custody; other errors keep the existing
  * explorer failure policy. No guard remains held after this call returns. */
@@ -709,21 +749,21 @@ static bool boot_reconcile_projection(struct boot_svc_ctx *svc,
         return true;
     }
     const struct block_index *fork = first->pprev;
-    bool deferred = false;
     char net_datadir[2048] = {0};
     const char *datadir = boot_restore_body_datadir(svc, net_datadir,
                                                      sizeof(net_datadir));
+    struct boot_projection_unwind work = {
+        .datadir = datadir, .fork = fork, .path = path, .depth = (int)depth64
+    };
     if ((fork ? fork->nHeight : -1) != record->fork_height) {
         LOG_WARN("validation", "reorg projection parent mismatch fork=%d",
                  record->fork_height);
-    } else if (!node_db_catchup_unwind_known_fork(svc->node_db, datadir, fork,
-                                                   path, (int)depth64, &deferred) &&
-               !deferred) {
+    } else if (boot_projection_run_write(svc, &work) && !work.ok) {
         LOG_WARN("validation", "reorg projection unwind failed fork=%d; custody continues",
                  record->fork_height);
     }
     free(path);
-    return !deferred;
+    return !work.deferred;
 }
 
 static bool boot_reconcile_adopted_fork(const struct utxo_reorg_record *record,
