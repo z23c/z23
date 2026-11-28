@@ -1,6 +1,7 @@
 /* purpose: Fixed-width Pallas base-field arithmetic for isolated research. */
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "ironwood_pallas_field.h"
+#include "base/cleanse.h"
 #include <stddef.h>
 /* Fp from pasta_curves 0.6.0 fields/fp.rs, canonical little-endian limbs. */
 static const uint64_t modulus[4] = {
@@ -61,14 +62,17 @@ void pallas_fp_mul(struct pallas_fp *out, const struct pallas_fp *a, const struc
 {
     /* Binary modular multiplication: 256 fixed rounds; each maintains
      * acc + 2^i * a * (b >> i) = a*b (mod p). */
-    struct pallas_fp acc = {{0}}, base = *a, rhs = *b;
+    struct { struct pallas_fp acc, base, rhs, sum; } scratch = {
+        .base = *a, .rhs = *b
+    };
     for (size_t i = 0; i < 256; ++i) {
-        struct pallas_fp sum;
-        pallas_fp_add(&sum, &acc, &base);
-        select_limbs(acc.limb, acc.limb, sum.limb, (rhs.limb[i / 64] >> (i % 64)) & 1);
-        pallas_fp_add(&base, &base, &base);
+        pallas_fp_add(&scratch.sum, &scratch.acc, &scratch.base);
+        select_limbs(scratch.acc.limb, scratch.acc.limb, scratch.sum.limb,
+            (scratch.rhs.limb[i / 64] >> (i % 64)) & 1);
+        pallas_fp_add(&scratch.base, &scratch.base, &scratch.base);
     }
-    *out = acc;
+    *out = scratch.acc;
+    memory_cleanse(&scratch, sizeof scratch);
 }
 struct zcl_result pallas_fp_invert(struct pallas_fp *out, const struct pallas_fp *a)
 {
