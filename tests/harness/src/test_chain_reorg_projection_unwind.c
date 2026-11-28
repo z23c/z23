@@ -832,6 +832,46 @@ static bool pu_u2_expiry_equal(struct node_db *a, struct node_db *b)
     return x > 0 && x == y;
 }
 
+static int pu_u2_complete_seed_checks(struct pu_fixture *f, struct node_db *ref,
+                                      bool ready)
+{
+    int failures = 0;
+    PU_CHECK("U2 complete fixture seeds real ZNAM and ZSLP rows",
+             ready && pu_u2_expiry(ref) > 0 &&
+             pu_row_count(ref, "zslp_validity", f->blocks[PU_U2].vtx[1].hash.data) == 1);
+    PU_CHECK("U2 ZSLP send is valid and present in both ledgers",
+             ready &&
+             zslp_validity_get(ref, f->blocks[PU_U2].vtx[1].hash.data, NULL, 0) ==
+                 ZSLP_VALIDITY_VALID &&
+             zslp_validity_get(&f->ndb, f->blocks[PU_U2].vtx[1].hash.data, NULL, 0) ==
+                 ZSLP_VALIDITY_VALID &&
+             pu_row_count(ref, "zslp_ledger", f->blocks[PU_U2].vtx[1].hash.data) == 1 &&
+             pu_row_count(&f->ndb, "zslp_ledger", f->blocks[PU_U2].vtx[1].hash.data) == 1);
+    return failures;
+}
+
+static int pu_u2_complete_projection_checks(struct pu_fixture *f,
+                                            struct node_db *ref,
+                                            const char *refpath, bool settled)
+{
+    int failures = 0;
+    bool attached = settled && pu_attach_reference(&f->ndb, refpath);
+    PU_CHECK("U2 all projection columns and catalog states equal reference",
+             attached && pu_projection_equal(&f->ndb) &&
+             pu_u2_tx_locations_equal(&f->ndb) && pu_u2_catalogs_equal(&f->ndb, ref));
+    if (attached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    if (ref->open) node_db_close(ref);
+    if (f->ndb.open) node_db_close(&f->ndb);
+    bool reopened = node_db_open(&f->ndb, f->dbpath) && node_db_open(ref, refpath);
+    bool reattached = reopened && pu_attach_reference(&f->ndb, refpath);
+    PU_CHECK("U2 reopened projection and catalogs equal reference",
+             settled && reattached && pu_u2_expiry_equal(&f->ndb, ref) &&
+             pu_projection_equal(&f->ndb) && pu_u2_tx_locations_equal(&f->ndb) &&
+             pu_u2_catalogs_equal(&f->ndb, ref));
+    if (reattached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    return failures;
+}
+
 static int pu_u2_complete_case(const char *tag, const char *title,
                                bool losing_overlay, bool below)
 {
@@ -845,34 +885,11 @@ static int pu_u2_complete_case(const char *tag, const char *title,
     snprintf(refpath, sizeof(refpath), "%s/reference.db", f.dir);
     bool ready = node_db_open(&ref, refpath) &&
         pu_u2_seed(&f, &ref, losing_overlay, below);
-    PU_CHECK("U2 complete fixture seeds real ZNAM and ZSLP rows",
-             ready && pu_u2_expiry(&ref) > 0 &&
-             pu_row_count(&ref, "zslp_validity", f.blocks[PU_U2].vtx[1].hash.data) == 1);
-    PU_CHECK("U2 ZSLP send is valid and present in both ledgers",
-             ready &&
-             zslp_validity_get(&ref, f.blocks[PU_U2].vtx[1].hash.data, NULL, 0) ==
-                 ZSLP_VALIDITY_VALID &&
-             zslp_validity_get(&f.ndb, f.blocks[PU_U2].vtx[1].hash.data, NULL, 0) ==
-                 ZSLP_VALIDITY_VALID &&
-             pu_row_count(&ref, "zslp_ledger", f.blocks[PU_U2].vtx[1].hash.data) == 1 &&
-             pu_row_count(&f.ndb, "zslp_ledger", f.blocks[PU_U2].vtx[1].hash.data) == 1);
+    failures += pu_u2_complete_seed_checks(&f, &ref, ready);
     bool settled = ready && pu_u2_settle(&f, below);
     bool expiry = settled && pu_u2_expiry_equal(&f.ndb, &ref);
     PU_CHECK(title, expiry);
-    bool attached = settled && pu_attach_reference(&f.ndb, refpath);
-    PU_CHECK("U2 all projection columns and catalog states equal reference",
-             attached && pu_projection_equal(&f.ndb) &&
-             pu_u2_tx_locations_equal(&f.ndb) && pu_u2_catalogs_equal(&f.ndb, &ref));
-    if (attached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
-    if (ref.open) node_db_close(&ref);
-    if (f.ndb.open) node_db_close(&f.ndb);
-    bool reopened = node_db_open(&f.ndb, f.dbpath) && node_db_open(&ref, refpath);
-    bool reattached = reopened && pu_attach_reference(&f.ndb, refpath);
-    PU_CHECK("U2 reopened projection and catalogs equal reference",
-             settled && reattached && pu_u2_expiry_equal(&f.ndb, &ref) &&
-             pu_projection_equal(&f.ndb) && pu_u2_tx_locations_equal(&f.ndb) &&
-             pu_u2_catalogs_equal(&f.ndb, &ref));
-    if (reattached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    failures += pu_u2_complete_projection_checks(&f, &ref, refpath, settled);
     if (ref.open) node_db_close(&ref);
     pu_close(&f);
     return failures;
@@ -918,6 +935,43 @@ static bool pu_u2_loser_absent(struct pu_fixture *f)
            pu_row_count(&f->ndb, "op_return_index", id) == 0;
 }
 
+static int pu_u2_incomplete_boundary_checks(struct pu_fixture *f,
+                                            struct node_db *ref,
+                                            const char *refpath, bool attached,
+                                            bool *reattached_out)
+{
+    int failures = 0;
+    /* A prefix hole deliberately leaves mutable overlays unchanged. */
+    PU_CHECK("U2 incomplete prefix boundary rows before reopen",
+             attached && node_db_sync_get_tip_height(&f->ndb) == 1 &&
+             pu_u2_loser_absent(f) && pu_u2_winners_equal(f));
+    if (attached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    if (ref->open) node_db_close(ref);
+    if (f->ndb.open) node_db_close(&f->ndb);
+    bool reopened = node_db_open(&f->ndb, f->dbpath) && node_db_open(ref, refpath);
+    bool reattached = reopened && pu_attach_reference(&f->ndb, refpath);
+    PU_CHECK("U2 incomplete prefix boundary rows after reopen",
+             reattached && node_db_sync_get_tip_height(&f->ndb) == 1 &&
+             pu_u2_loser_absent(f) && pu_u2_winners_equal(f));
+    if (reattached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    *reattached_out = reattached;
+    return failures;
+}
+
+static int pu_u2_incomplete_final_checks(struct pu_fixture *f,
+                                         const char *refpath, bool reattached)
+{
+    int failures = 0;
+    bool settled = reattached && pu_u2_catchup(f, true);
+    bool attached = settled && pu_attach_reference(&f->ndb, refpath);
+    PU_CHECK("U2 incomplete prefix removes loser and preserves cursor",
+             settled && pu_u2_loser_absent(f) && node_db_sync_get_tip_height(&f->ndb) == 4);
+    PU_CHECK("U2 incomplete prefix winner rows equal reference",
+             attached && pu_u2_winners_equal(f));
+    if (attached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    return failures;
+}
+
 static int pu_u2_incomplete_case(void)
 {
     int failures = 0;
@@ -938,28 +992,47 @@ static int pu_u2_incomplete_case(void)
         pu_index(&f.ndb, &f.blocks[PU_UWIN1], f.index[PU_UWIN1]) &&
         pu_index(&f.ndb, &f.blocks[PU_UWIN2], f.index[PU_UWIN2]);
     bool attached = winner_indexed && pu_attach_reference(&f.ndb, refpath);
-    /* A prefix hole deliberately leaves mutable overlays unchanged. */
-    PU_CHECK("U2 incomplete prefix boundary rows before reopen",
-             attached && node_db_sync_get_tip_height(&f.ndb) == 1 &&
-             pu_u2_loser_absent(&f) && pu_u2_winners_equal(&f));
-    if (attached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
-    if (ref.open) node_db_close(&ref);
-    if (f.ndb.open) node_db_close(&f.ndb);
-    bool reopened = node_db_open(&f.ndb, f.dbpath) && node_db_open(&ref, refpath);
-    bool reattached = reopened && pu_attach_reference(&f.ndb, refpath);
-    PU_CHECK("U2 incomplete prefix boundary rows after reopen",
-             reattached && node_db_sync_get_tip_height(&f.ndb) == 1 &&
-             pu_u2_loser_absent(&f) && pu_u2_winners_equal(&f));
-    if (reattached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
-    bool settled = reattached && pu_u2_catchup(&f, true);
-    attached = settled && pu_attach_reference(&f.ndb, refpath);
-    PU_CHECK("U2 incomplete prefix removes loser and preserves cursor",
-             settled && pu_u2_loser_absent(&f) && node_db_sync_get_tip_height(&f.ndb) == 4);
-    PU_CHECK("U2 incomplete prefix winner rows equal reference",
-             attached && pu_u2_winners_equal(&f));
-    if (attached) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    bool reattached = false;
+    failures += pu_u2_incomplete_boundary_checks(&f, &ref, refpath, attached,
+                                                &reattached);
+    failures += pu_u2_incomplete_final_checks(&f, refpath, reattached);
     if (ref.open) node_db_close(&ref);
     pu_close(&f);
+    return failures;
+}
+
+static bool pu_parity_seed(struct pu_fixture *f, struct node_db *ref,
+                           const char *refpath)
+{
+    return node_db_open(ref, refpath) &&
+        pu_catalog_init(&f->ndb) && pu_catalog_init(ref) &&
+        pu_index_and_fold(&f->ndb, f, PU_COMMON) &&
+        pu_index_and_fold(&f->ndb, f, PU_LOSER1) &&
+        pu_index_and_fold(&f->ndb, f, PU_LOSER2) &&
+        pu_index_and_fold(ref, f, PU_COMMON) &&
+        pu_index_and_fold(ref, f, PU_WINNER1) &&
+        pu_index_and_fold(ref, f, PU_WINNER2) &&
+        node_db_sync_set_tip(&f->ndb, f->index[PU_LOSER2]->phashBlock->data, 3) &&
+        pu_index(&f->ndb, &f->blocks[PU_WINNER1], f->index[PU_WINNER1]) &&
+        pu_put_record(f);
+}
+
+static int pu_parity_projection_checks(struct pu_fixture *f, struct node_db *ref,
+                                       const char *refpath, bool settled)
+{
+    int failures = 0;
+    PU_CHECK("winner replay equals fresh explorer tables and catalog",
+             settled && pu_attach_reference(&f->ndb, refpath) &&
+             pu_projection_equal(&f->ndb) && pu_same_cursor(&f->ndb, ref));
+    PU_CHECK("auditor clears repaired OP_RETURN window", settled && pu_auditor_clean(f));
+    (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    if (ref->open) node_db_close(ref);
+    if (f->ndb.open) node_db_close(&f->ndb);
+    bool reopened = node_db_open(&f->ndb, f->dbpath) && node_db_open(ref, refpath);
+    PU_CHECK("reopened projection equals fresh reference",
+             settled && reopened && pu_attach_reference(&f->ndb, refpath) &&
+             pu_projection_equal(&f->ndb) && pu_same_cursor(&f->ndb, ref));
+    if (f->ndb.open) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
     return failures;
 }
 
@@ -973,34 +1046,13 @@ static int pu_test_parity_after_winner(void)
     PU_CHECK("parity fixture opens", opened);
     if (!opened) { pu_close(&f); return failures; }
     snprintf(refpath, sizeof(refpath), "%s/reference.db", f.dir);
-    bool ready = node_db_open(&ref, refpath) &&
-        pu_catalog_init(&f.ndb) && pu_catalog_init(&ref) &&
-        pu_index_and_fold(&f.ndb, &f, PU_COMMON) &&
-        pu_index_and_fold(&f.ndb, &f, PU_LOSER1) &&
-        pu_index_and_fold(&f.ndb, &f, PU_LOSER2) &&
-        pu_index_and_fold(&ref, &f, PU_COMMON) &&
-        pu_index_and_fold(&ref, &f, PU_WINNER1) &&
-        pu_index_and_fold(&ref, &f, PU_WINNER2) &&
-        node_db_sync_set_tip(&f.ndb, f.index[PU_LOSER2]->phashBlock->data, 3) &&
-        pu_index(&f.ndb, &f.blocks[PU_WINNER1], f.index[PU_WINNER1]) &&
-        pu_put_record(&f);
+    bool ready = pu_parity_seed(&f, &ref, refpath);
     PU_CHECK("winner indexed before hook exposes loser", ready && pu_has_loser(&f));
     bool healed = ready && utxo_reorg_reconcile_consume(progress_store_db(), false);
     bool settled = healed && pu_index_and_fold(&f.ndb, &f, PU_WINNER1) &&
         pu_index_and_fold(&f.ndb, &f, PU_WINNER2) &&
         active_chain_move_window_tip(&f.ms.chain_active, f.index[PU_WINNER2]);
-    PU_CHECK("winner replay equals fresh explorer tables and catalog",
-             settled && pu_attach_reference(&f.ndb, refpath) &&
-             pu_projection_equal(&f.ndb) && pu_same_cursor(&f.ndb, &ref));
-    PU_CHECK("auditor clears repaired OP_RETURN window", settled && pu_auditor_clean(&f));
-    (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
-    if (ref.open) node_db_close(&ref);
-    if (f.ndb.open) node_db_close(&f.ndb);
-    bool reopened = node_db_open(&f.ndb, f.dbpath) && node_db_open(&ref, refpath);
-    PU_CHECK("reopened projection equals fresh reference",
-             settled && reopened && pu_attach_reference(&f.ndb, refpath) &&
-             pu_projection_equal(&f.ndb) && pu_same_cursor(&f.ndb, &ref));
-    if (f.ndb.open) (void)sqlite3_exec(f.ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    failures += pu_parity_projection_checks(&f, &ref, refpath, settled);
     if (ref.open) node_db_close(&ref);
     pu_close(&f);
     return failures;
