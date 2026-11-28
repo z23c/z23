@@ -358,6 +358,31 @@ static int pu_test_busy_retry(void)
     return failures;
 }
 
+/* P1 writer inventory (source paths relative to the repository root):
+ * ORDERED: db-service catchup: node_db_catchup_service.c:299,855-871,1178;
+ *   boot_tip_hooks.c:516-543 defers an active walk on that writer lane. A
+ *   pre-indexed winner (pu_test_parity_after_winner) is a separate case.
+ * ORDERED: regtest tip connect is queued on the matching db service:
+ *   tip_finalize_post_step.c:302-308; sync_controller_blocks.c:726-773,844-882.
+ * NOT_ORDERED: snapshot tx-index builder writes transactions independently:
+ *   boot_services.c:1270-1273, snapshot_controller_txindex.c:164-227,729-750.
+ *   Enabled only by want_snapshot_tx_index; it can reinsert a loser after
+ *   either base or hook unwind. Pre-existing, tracked as follow-up F-U9.
+ * NOT_PROVEN: plain-thread catchup fallback (node_db_catchup_service.c:125-131)
+ *   and synchronous connect fallback (sync_controller.c:170-180,
+ *   sync_controller_blocks.c:821-833) have no proven shared writer lane.
+ * NOT_PROVEN: boot explorer reindex/backfill (boot_index.c:475-505,
+ *   boot.c:3339-3342), and direct stale-fork heal
+ *   (boot_background_workers.c:485-496) relative to hook scheduling.
+ *   The one-shot ZSLP backfill writes tokens, transfers and balances
+ *   (contexts/market/models/src/explorer_index_zslp.c:128-161).
+ * NOT_PROVEN: legacy ZSLP balance credit (zslp_service.c:311-330,
+ *   zslp.c:366-393), independent of the modern indexer.
+ * NOT_PROVEN: catalog backfills (op_return_backfill_service.c:544 and
+ *   zslp_ledger_backfill_service.c:135) hold their fold guards against
+ *   unwind, but broader ordering with all writers is not established.
+ * No RPC caller of explorer_index_block or the row-save functions was found;
+ * direct model calls by other or future writers are not proven ordered. */
 static int pu_test_active_catchup(void)
 {
     int failures = 0;
@@ -376,6 +401,78 @@ static int pu_test_active_catchup(void)
     PU_CHECK("active catchup retry succeeds", ready &&
              utxo_reorg_reconcile_consume(progress_store_db(), false) &&
              pu_no_losers(&f));
+    pu_close(&f);
+    return failures;
+}
+
+struct pu_walk_job {
+    struct pu_fixture *f;
+    int indexed;
+};
+
+static bool pu_run_catchup_write(struct node_db *db, void *opaque)
+{
+    struct pu_walk_job *job = opaque;
+    job->indexed = node_db_catchup_service_run(
+        db, &job->f->ms.chain_active, NULL, job->f->netdir);
+    return job->indexed >= 0;
+}
+
+static int pu_active_walk_winner(struct pu_fixture *f, struct db_service *svc,
+                                 struct pu_walk_job *job, bool unwound)
+{
+    int failures = 0;
+    bool winner = unwound &&
+        active_chain_move_window_tip(&f->ms.chain_active, f->index[PU_WINNER2]) &&
+        db_service_run_write(svc, pu_run_catchup_write, job) && job->indexed == 2;
+    PU_CHECK("winner survives catchup after deferred unwind",
+             winner && pu_no_losers(f) &&
+             pu_row_count(&f->ndb, "transactions", f->blocks[PU_WINNER1].vtx[0].hash.data) == 1 &&
+             pu_row_count(&f->ndb, "op_returns", f->blocks[PU_WINNER1].vtx[0].hash.data) == 1);
+    return failures;
+}
+
+static int pu_active_walk_run(struct pu_fixture *f, struct db_service *svc, bool ready)
+{
+    int failures = 0;
+    node_db_catchup_test_set_active(true);
+    bool deferred = ready && !utxo_reorg_reconcile_consume(progress_store_db(), false);
+    bool pending = false;
+    PU_CHECK("active walk defers hook until its remaining work finishes",
+             deferred && utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    struct pu_walk_job job = {.f = f, .indexed = -1};
+    bool old_walk = ready && db_service_run_write(svc, pu_run_catchup_write, &job) &&
+                    job.indexed == 2 && pu_has_loser(f);
+    node_db_catchup_test_set_active(false);
+    bool unwound = old_walk && utxo_reorg_reconcile_consume(progress_store_db(), false);
+    PU_CHECK("active walk loser is removed by deferred hook", unwound && pu_no_losers(f));
+    failures += pu_active_walk_winner(f, svc, &job, unwound);
+    return failures;
+}
+
+/* Model the yielded in-flight walk with its active-depth test seam, then run
+ * its remaining losing work on the same db-service lane before hook retry.
+ * A fresh winner walk is queued only after the completed unwind. */
+static int pu_test_active_walk_order(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    struct db_service service;
+    bool opened = pu_open(&f, "active-walk");
+    PU_CHECK("active walk fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    db_service_init(&service);
+    bool started = db_service_attach(&service, &f.ndb) &&
+                   db_service_start_test_worker(&service);
+    f.svc.runtime.db_service = started ? &service : NULL;
+    bool ready = started &&
+        pu_index(&f.ndb, &f.blocks[PU_COMMON], f.index[PU_COMMON]) &&
+        node_db_sync_set_tip(&f.ndb, f.index[PU_COMMON]->phashBlock->data, 1) &&
+        active_chain_move_window_tip(&f.ms.chain_active, f.index[PU_LOSER2]) &&
+        pu_put_record(&f);
+    failures += pu_active_walk_run(&f, &service, ready);
+    f.svc.runtime.db_service = NULL;
+    if (started) db_service_stop(&service);
     pu_close(&f);
     return failures;
 }
@@ -544,6 +641,8 @@ static bool pu_table_equal(struct node_db *db, const char *table)
     return same;
 }
 
+/* Winner-only reference comparison; excludes retained historical blocks,
+ * which are compared with the base discovery path in pu_test_base_hook_parity. */
 static bool pu_projection_equal(struct node_db *db)
 {
     static const char *const tables[] = {
@@ -570,6 +669,106 @@ static bool pu_same_cursor(struct node_db *a, struct node_db *b)
            x.height == y.height && x.base_height == y.base_height &&
            memcmp(x.base_digest, y.base_digest, 32) == 0 &&
            memcmp(x.digest, y.digest, 32) == 0;
+}
+
+static bool pu_clone_db(struct node_db *dst, struct node_db *src)
+{
+    sqlite3_backup *backup = sqlite3_backup_init(dst->db, "main", src->db, "main");
+    if (!backup) return false;
+    int rc = sqlite3_backup_step(backup, -1);
+    int end = sqlite3_backup_finish(backup);
+    return rc == SQLITE_DONE && end == SQLITE_OK;
+}
+
+static bool pu_base_pair_equal(struct pu_fixture *f, struct node_db *base,
+                               const char *path)
+{
+    if (!pu_attach_reference(&f->ndb, path)) return false;
+    bool equal = pu_projection_equal(&f->ndb) &&
+                 pu_table_equal(&f->ndb, "blocks") &&
+                 pu_table_equal(&f->ndb, "zslp_balances") &&
+                 pu_same_cursor(&f->ndb, base) &&
+                 node_db_sync_get_tip_height(&f->ndb) ==
+                     node_db_sync_get_tip_height(base);
+    (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
+    return equal;
+}
+
+static bool pu_pair_loser_status(struct pu_fixture *f, struct node_db *base,
+                                 int status)
+{
+    for (int i = PU_LOSER1; i <= PU_LOSER2; i++) {
+        struct db_block a = {0}, b = {0};
+        const uint8_t *hash = f->index[i]->phashBlock->data;
+        if (!db_block_find_by_hash(&f->ndb, hash, &a) ||
+            !db_block_find_by_hash(base, hash, &b) ||
+            a.status != status || b.status != status)
+            return false;
+    }
+    return true;
+}
+
+static bool pu_pair_winner_walk(struct pu_fixture *f, struct node_db *base)
+{
+    int a = node_db_catchup_service_run(&f->ndb, &f->ms.chain_active, NULL, f->netdir);
+    int b = node_db_catchup_service_run(base, &f->ms.chain_active, NULL, f->netdir);
+    return a == 2 && b == 2 &&
+           pu_catalog_fold(&f->ndb, &f->blocks[PU_WINNER1], f->index[PU_WINNER1]) &&
+           pu_catalog_fold(base, &f->blocks[PU_WINNER1], f->index[PU_WINNER1]) &&
+           pu_catalog_fold(&f->ndb, &f->blocks[PU_WINNER2], f->index[PU_WINNER2]) &&
+           pu_catalog_fold(base, &f->blocks[PU_WINNER2], f->index[PU_WINNER2]);
+}
+
+static bool pu_pair_seed(struct pu_fixture *f, struct node_db *base,
+                         const char *path)
+{
+    return pu_catalog_init(&f->ndb) &&
+        pu_index_and_fold(&f->ndb, f, PU_COMMON) &&
+        pu_index_and_fold(&f->ndb, f, PU_LOSER1) &&
+        pu_index_and_fold(&f->ndb, f, PU_LOSER2) &&
+        node_db_sync_set_tip(&f->ndb, f->index[PU_LOSER2]->phashBlock->data, 3) &&
+        node_db_open(base, path) && pu_clone_db(base, &f->ndb) &&
+        active_chain_move_window_tip(&f->ms.chain_active, f->index[PU_WINNER2]);
+}
+
+static int pu_pair_after_unwind(struct pu_fixture *f, struct node_db *base,
+                                const char *path, bool hooked)
+{
+    int failures = 0;
+    PU_CHECK("base discovery and hook unwind identical projection tables including blocks",
+             hooked && pu_no_losers(f) && pu_base_pair_equal(f, base, path));
+    PU_CHECK("both unwinds retain connected historical loser blocks",
+             hooked && pu_pair_loser_status(f, base, f->index[PU_LOSER1]->nStatus));
+    bool walked = hooked && pu_pair_winner_walk(f, base);
+    PU_CHECK("base and hook winner walks retain identical projection tables including blocks",
+             walked && pu_base_pair_equal(f, base, path));
+    PU_CHECK("both winner walks demote rather than delete loser blocks",
+             walked && pu_pair_loser_status(f, base, BLOCK_VALID_TREE));
+    return failures;
+}
+
+/* Both copies start from one pre-fork database. Base discovery and the hook
+ * retain the same connected loser block rows at unwind; winner catchup demotes
+ * those rows to BLOCK_VALID_TREE in both. No historical block row is deleted. */
+static int pu_test_base_hook_parity(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    struct node_db base = {0};
+    char path[640];
+    bool opened = pu_open(&f, "base-parity");
+    PU_CHECK("base parity fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    snprintf(path, sizeof(path), "%s/base.db", f.dir);
+    bool seeded = pu_pair_seed(&f, &base, path);
+    bool discovered = seeded && node_db_catchup_service_rewind_stale_fork(
+        &base, &f.ms.chain_active, f.netdir);
+    bool hooked = discovered && pu_put_record(&f) &&
+        utxo_reorg_reconcile_consume(progress_store_db(), false);
+    failures += pu_pair_after_unwind(&f, &base, path, hooked);
+    if (base.open) node_db_close(&base);
+    pu_close(&f);
+    return failures;
 }
 
 static bool pu_auditor_clean(struct pu_fixture *f)
@@ -873,7 +1072,7 @@ static int pu_u2_complete_projection_checks(struct pu_fixture *f,
 {
     int failures = 0;
     bool attached = settled && pu_attach_reference(&f->ndb, refpath);
-    PU_CHECK("U2 all projection columns and catalog states equal reference",
+    PU_CHECK("U2 listed projection columns and catalog states equal reference",
              attached && pu_projection_equal(&f->ndb) &&
              pu_u2_tx_locations_equal(&f->ndb) && pu_u2_catalogs_equal(&f->ndb, ref));
     if (attached) (void)sqlite3_exec(f->ndb.db, "DETACH DATABASE ref", NULL, NULL, NULL);
@@ -1030,7 +1229,7 @@ static int pu_parity_projection_checks(struct pu_fixture *f, struct node_db *ref
                                        const char *refpath, bool settled)
 {
     int failures = 0;
-    PU_CHECK("winner replay equals fresh explorer tables and catalog",
+    PU_CHECK("winner replay equals listed fresh projection tables and catalog",
              settled && pu_attach_reference(&f->ndb, refpath) &&
              pu_projection_equal(&f->ndb) && pu_same_cursor(&f->ndb, ref));
     PU_CHECK("auditor clears repaired OP_RETURN window", settled && pu_auditor_clean(f));
@@ -1145,10 +1344,11 @@ int test_chain_reorg_projection_unwind(void);
 int test_chain_reorg_projection_unwind(void)
 {
     return pu_test_known_fork_and_import() + pu_test_busy_retry() +
-           pu_test_active_catchup() + pu_test_queued_projection() +
+            pu_test_active_catchup() + pu_test_active_walk_order() +
+            pu_test_queued_projection() +
            pu_test_discovery_then_hook() + pu_test_discovery_then_known_same_fork() +
            pu_test_window_free_replay() +
-           pu_test_parity_after_winner() +
+            pu_test_parity_after_winner() + pu_test_base_hook_parity() +
            pu_test_nonbusy_failure() + pu_test_direct_contract() +
            pu_test_discovery_cursor_race() +
            pu_u2_complete_case("u2-overlay", "U2 a: ZNAM expiry equals reference", true, true) +
