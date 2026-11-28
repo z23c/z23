@@ -9,7 +9,7 @@
  * rows the losing branch wrote stayed behind. Two kinds of damage followed:
  *
  *   1. Height-stamped rows (tx_outputs, tx_inputs, op_returns, zslp_*,
- *      zanc_anchors, view_integrity, ...) of the loser kept describing
+ *      zanc_anchors, integrity receipts, ...) of the loser kept describing
  *      transactions that are not on the chain.
  *   2. Overlay state that is MUTATED in place (a ZNAM name's owner, target
  *      and expiry, its text and address records, ZID identity status, the
@@ -86,7 +86,7 @@ static const char *const k_stamped_deletes[] = {
     "DELETE FROM sapling_outputs WHERE block_height>?",
     "DELETE FROM joinsplits WHERE block_height>?",
     "DELETE FROM sprout_nullifiers WHERE block_height>?",
-    "DELETE FROM view_integrity WHERE height>?",
+    NULL, /* integrity receipts are owned by their model */
     "DELETE FROM zslp_transfers WHERE block_height>?",
     "DELETE FROM zslp_tokens WHERE genesis_height>?",
     "DELETE FROM zanc_anchors WHERE height>?",
@@ -490,8 +490,28 @@ static bool unwind_stamped_deletes(struct node_db *ndb, int fork_height)
     bool ok = true;
     for (size_t i = 0; ok && i < sizeof(k_stamped_deletes) /
                                     sizeof(k_stamped_deletes[0]); i++)
-        ok = unwind_exec_height(ndb, k_stamped_deletes[i], fork_height);
+        ok = k_stamped_deletes[i]
+                 ? unwind_exec_height(ndb, k_stamped_deletes[i], fork_height)
+                 : db_integrity_receipt_delete_above(ndb, fork_height);
     return ok;
+}
+
+static bool unwind_overlay_if_needed(struct node_db *ndb,
+                                     const struct overlay_registry *reg,
+                                     int height, bool touched, bool complete,
+                                     const struct explorer_unwind_chain *chain)
+{
+    if (touched && !complete) {
+        LOG_WARN("explorer", "unwind: overlay operations above height %d but "
+                 "the projection is not contiguous up to it; ZNAM/ZID/ZDIR "
+                 "state is left as is (reindex-explorer rebuilds it)", height);
+    } else if (touched) {
+        LOG_WARN("explorer", "unwind: overlay operations above height %d; "
+                 "rebuilding ZNAM/ZID/ZDIR state from the chain", height);
+        return unwind_replay(ndb, reg, height, chain ? chain->read : NULL,
+                             chain ? chain->ctx : NULL);
+    }
+    return true;
 }
 
 static bool unwind_body(struct node_db *ndb, int fork_height,
@@ -518,9 +538,9 @@ static bool unwind_body(struct node_db *ndb, int fork_height,
      * seeded from a snapshot, or with holes below the fork, lacks them, and
      * clearing the in-place tables there would destroy state that cannot be
      * re-derived. Such a database gets the stamped deletes only. The probe
-     * scans view_integrity, so it runs only when a replay is wanted. */
+     * scans the integrity receipt chain, so it runs only when replay is wanted. */
     bool complete = !touched || overlay_height < 0 ||
-                    db_view_integrity_contiguous_height(ndb) >= overlay_height;
+                    db_integrity_receipt_reaches(ndb, overlay_height);
 
     /* The derived catalogs read the stamped tables, so they settle first. */
     if (ok)
@@ -529,19 +549,9 @@ static bool unwind_body(struct node_db *ndb, int fork_height,
         ok = unwind_stamped_deletes(ndb, fork_height);
     if (ok)
         ok = unwind_transactions(ndb, fork_height, chain, report);
-    if (ok && touched && !complete) {
-        LOG_WARN("explorer", "unwind: overlay operations above height %d but "
-                 "the projection is not contiguous up to it; ZNAM/ZID/ZDIR "
-                 "state is left as is (reindex-explorer rebuilds it)",
-                 overlay_height);
-    } else if (ok && touched) {
-        LOG_WARN("explorer", "unwind: overlay operations above height %d; "
-                 "rebuilding ZNAM/ZID/ZDIR state from the chain",
-                 overlay_height);
-        ok = unwind_replay(ndb, &reg, overlay_height,
-                           chain ? chain->read : NULL,
-                           chain ? chain->ctx : NULL);
-    }
+    if (ok)
+        ok = unwind_overlay_if_needed(ndb, &reg, overlay_height, touched,
+                                      complete, chain);
     return ok;
 }
 

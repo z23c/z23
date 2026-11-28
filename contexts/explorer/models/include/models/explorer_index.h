@@ -120,6 +120,10 @@ int64_t db_view_integrity_max_height(struct node_db *ndb);
  * The summary and walk are separate statements unless the caller holds a read
  * transaction; concurrent changes can therefore be observed between them. */
 int64_t db_view_integrity_contiguous_height(struct node_db *ndb);
+
+/* Delete receipts above height, or test whether the contiguous chain reaches it. */
+bool db_integrity_receipt_delete_above(struct node_db *ndb, int64_t height);
+bool db_integrity_receipt_reaches(struct node_db *ndb, int64_t height);
 #ifdef ZCL_TESTING
 void db_view_integrity_test_step_fail(bool enabled);
 void db_view_integrity_test_step_fail_after(int rows);

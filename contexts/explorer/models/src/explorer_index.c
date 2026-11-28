@@ -403,6 +403,29 @@ int64_t db_view_integrity_contiguous_height(struct node_db *ndb)
     return expected - 1;
 }
 
+bool db_integrity_receipt_delete_above(struct node_db *ndb, int64_t height)
+{
+    if (!ndb || !ndb->open)
+        LOG_FAIL("explorer", "receipt delete above %lld: database not open",
+                 (long long)height);
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_OR(ndb, s, "DELETE FROM view_integrity WHERE height>?",
+                  LOG_FAIL("explorer", "receipt delete above %lld: prepare failed",
+                           (long long)height));
+    int bind_rc = AR_BIND_INT(s, 1, height);
+    bool stepped = bind_rc == SQLITE_OK && AR_STEP_DONE(s);
+    int finalize_rc = sqlite3_finalize(s);
+    if (!stepped || finalize_rc != SQLITE_OK)
+        LOG_FAIL("explorer", "receipt delete above %lld failed (bind=%d step_done=%d finalize=%d)",
+                 (long long)height, bind_rc, stepped, finalize_rc);
+    return true;
+}
+
+bool db_integrity_receipt_reaches(struct node_db *ndb, int64_t height)
+{
+    return db_view_integrity_contiguous_height(ndb) >= height;
+}
+
 /* ── Owner-derivation helper ───────────────────────────────────────── */
 
 bool db_tx_output_addr(struct node_db *ndb, const uint8_t txid[32],

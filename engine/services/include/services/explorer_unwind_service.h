@@ -13,7 +13,7 @@
  * re-walk applies the winners onto the right state.
  *
  *   - rows stamped above fork_height are deleted (tx_outputs, tx_inputs,
- *     op_returns, sapling/joinsplit rows, view_integrity, op_return_index,
+ *     op_returns, sapling/joinsplit rows, integrity receipts, op_return_index,
  *     zslp_transfers / zslp_validity / zslp_ledger / zslp_tokens, zanc);
  *   - ZNAM / ZID / ZDIR rows are mutated in place, so when the stale range
  *     held any such operation (or such a row was last touched above the
