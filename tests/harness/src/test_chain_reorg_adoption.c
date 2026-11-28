@@ -17,6 +17,8 @@
 #include "script/standard.h"
 #include "services/chain_activation_service.h"
 #include "services/chain_tip.h"
+#include "services/chain_restore_executor.h"
+#include "services/block_index_integrity.h"
 #include "controllers/sync_controller.h"
 #include "models/wallet_tx.h"
 #include "wallet/wallet.h"
@@ -1025,6 +1027,37 @@ _test_next:
     return failures;
 }
 
+static int cra_test_pending_restore(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: pending reconcile refuses tip restoration ===\n");
+    struct cra_case c = {0};
+    struct cra_hook_capture cap = {0};
+    struct utxo_reorg_record old = {.fork_height = 0, .first_height = 1,
+                                    .last_height = 1};
+    struct coins_view base = {0};
+    struct coins_view_cache cache;
+    coins_view_cache_init(&cache, &base);
+    ASSERT(cra_case_open(&c));
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    ASSERT(cra_put_record(progress_store_db(), &old));
+    struct block_index *before = active_chain_cached_tip(&c.e.ms.chain_active);
+    struct block_index *p = block_map_find(&c.e.ms.map_block_index, &c.ph);
+    ASSERT(p != NULL);
+    struct zcl_result restored = chain_restore_commit_tip_via_csr(
+        &c.e.ms, p, true, "pending_restore_test");
+    ASSERT(!restored.ok);
+    ASSERT(active_chain_cached_tip(&c.e.ms.chain_active) == before);
+    struct bii_post_activation_result result;
+    ASSERT(bii_repair_post_activation_anchor(&c.e.ms, &cache, c.e.dir, &result) == -1);
+    ASSERT(result.tip_restore_refused && !result.tip_restored);
+_test_next:
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    coins_view_cache_free(&cache);
+    cra_case_close(&c);
+    return failures;
+}
+
 #define CRA_TX "x'1111111111111111111111111111111111111111111111111111111111111111'"
 #define CRA_PARENT "x'2222222222222222222222222222222222222222222222222222222222222222'"
 #define CRA_OLD "x'3333333333333333333333333333333333333333333333333333333333333333'"
@@ -1265,6 +1298,7 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_missing_old_tip();
     failures += cra_test_pending_blocks_adoption();
     failures += cra_test_pending_tip_event();
+    failures += cra_test_pending_restore();
     failures += cra_test_wallet_remined();
     failures += cra_test_wallet_crash_order();
     failures += cra_test_no_row_note();

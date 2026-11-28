@@ -115,6 +115,15 @@ bool utxo_reorg_reconcile_blocks_finalize(sqlite3 *db)
     return blocked;
 }
 
+bool utxo_reorg_reconcile_blocks_restore(sqlite3 *db)
+{
+    if (!utxo_reorg_reconcile_is_bound()) return false;
+    if (!progress_store_tx_trylock()) return true;
+    bool blocked = utxo_reorg_reconcile_blocks_finalize(db);
+    progress_store_tx_unlock();
+    return blocked;
+}
+
 bool utxo_reorg_reconcile_consume(sqlite3 *db)
 {
     struct utxo_reorg_record r;

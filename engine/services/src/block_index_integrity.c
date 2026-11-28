@@ -30,6 +30,8 @@
 #include "services/block_index_integrity.h"
 
 #include "services/chain_state_service.h"
+#include "jobs/utxo_reorg_reconcile.h"
+#include "storage/progress_store.h"
 #include "util/safe_alloc.h"
 #include "event/event.h"
 #include "json/json.h"
@@ -967,10 +969,12 @@ static enum csr_result bii_anchor_commit_tip(
         result->tip_restored = true;
 #ifdef ZCL_TESTING
     } else if (rc == CSR_REJECTED_NOT_INITIALIZED) {
-        (void)chain_set_active_tip(ms, coins_bi, TIP_FROM_P2P_REPAIR,
-                              "bii_anchor_restore_csr_uninit");
-        ms->pindex_best_header = coins_bi;
-        result->tip_restored = true;
+        struct zcl_result tip = chain_set_active_tip(
+            ms, coins_bi, TIP_FROM_P2P_REPAIR, "bii_anchor_restore_csr_uninit");
+        if (tip.ok) {
+            ms->pindex_best_header = coins_bi;
+            result->tip_restored = true;
+        }
 #endif
     }
     return rc;
@@ -989,6 +993,10 @@ int bii_repair_post_activation_anchor(
     result->tip_restore_new_h = -1;
 
     if (!ms || !coins_tip || !datadir) return -1; // raw-return-ok:sentinel
+    if (utxo_reorg_reconcile_blocks_restore(progress_store_db())) {
+        result->tip_restore_refused = true;
+        LOG_RETURN(-1, "bii", "anchor restore held for pending or busy reorg reconcile");
+    }
     struct uint256 coins_hash;
     uint256_set_null(&coins_hash);
     coins_view_cache_get_best_block(coins_tip, &coins_hash);

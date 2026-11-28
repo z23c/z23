@@ -9,6 +9,8 @@
 #include "services/chain_restore_repair.h"
 #include "services/chain_state_service.h"
 #include "services/chain_tip.h"
+#include "jobs/utxo_reorg_reconcile.h"
+#include "storage/progress_store.h"
 #include "net/snapshot_sync_contract.h"
 #include "models/db_txn.h"
 #include "validation/main_state.h"
@@ -31,6 +33,8 @@ struct zcl_result chain_restore_commit_tip_via_csr(struct main_state *ms,
         return ZCL_ERR(-1, "chain_restore: null arg (ms=%p target=%p phash=%p)",
                        (void *)ms, (void *)target,
                        target ? (void *)target->phashBlock : NULL);
+    if (utxo_reorg_reconcile_blocks_restore(progress_store_db()))
+        return ZCL_ERR(-1, "chain_restore: held for pending or busy reorg reconcile");
 
     struct chain_state_rollback_authorization rollback_auth = {
         .source = CSR_ROLLBACK_SOURCE_RESTORE,
@@ -58,8 +62,9 @@ struct zcl_result chain_restore_commit_tip_via_csr(struct main_state *ms,
 
 #ifdef ZCL_TESTING
     if (rc == CSR_REJECTED_NOT_INITIALIZED) {
-        (void)chain_set_active_tip(ms, target, TIP_FROM_RESTORE,
-                             reason ? reason : "csr_uninit_fallback");
+        struct zcl_result tip = chain_set_active_tip(
+            ms, target, TIP_FROM_RESTORE, reason ? reason : "csr_uninit_fallback");
+        if (!tip.ok) return tip;
         if (update_header_tip)
             ms->pindex_best_header = target;
         return ZCL_OK;

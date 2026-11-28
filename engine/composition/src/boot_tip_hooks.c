@@ -545,19 +545,21 @@ boot_commit_tip_rollback_auth(const struct main_state *ms,
 }
 
 #ifdef ZCL_TESTING
-static void boot_commit_tip_uninit_fallback(
+static bool boot_commit_tip_uninit_fallback(
     struct main_state *ms,
     struct coins_view_cache *coins_tip,
     struct block_index *new_tip,
     const char *reason,
     bool update_header_tip)
 {
-    (void)chain_set_active_tip(ms, new_tip, TIP_FROM_CONNECT,
-                               reason ? reason : "csr_uninit_fallback");
+    struct zcl_result result = chain_set_active_tip(
+        ms, new_tip, TIP_FROM_CONNECT, reason ? reason : "csr_uninit_fallback");
+    if (!result.ok) return false;
     if (update_header_tip)
         ms->pindex_best_header = new_tip;
     if (coins_tip)
         coins_view_cache_set_best_block(coins_tip, new_tip->phashBlock);
+    return true;
 }
 #endif
 
@@ -616,9 +618,9 @@ static enum process_block_tip_publish_result boot_process_block_commit_tip(
 
 #ifdef ZCL_TESTING
     if (rc == CSR_REJECTED_NOT_INITIALIZED && ms) {
-        boot_commit_tip_uninit_fallback(ms, coins_tip, new_tip, reason,
-                                        update_header_tip);
-        return PROCESS_BLOCK_TIP_PUBLISH_OK;
+        return boot_commit_tip_uninit_fallback(ms, coins_tip, new_tip, reason,
+                                               update_header_tip)
+            ? PROCESS_BLOCK_TIP_PUBLISH_OK : PROCESS_BLOCK_TIP_PUBLISH_REJECTED;
     }
 #endif
     if (rc != CSR_OK) {
@@ -652,9 +654,11 @@ static enum process_block_tip_publish_result boot_process_block_clear_tip(
 
 #ifdef ZCL_TESTING
     if (rc == CSR_REJECTED_NOT_INITIALIZED && ms) {
-        (void)chain_set_active_tip(ms, NULL, TIP_FROM_DISCONNECT,
-                                   reason ? reason : "disconnect_past_genesis");
-        return PROCESS_BLOCK_TIP_PUBLISH_OK;
+        struct zcl_result result = chain_set_active_tip(
+            ms, NULL, TIP_FROM_DISCONNECT,
+            reason ? reason : "disconnect_past_genesis");
+        return result.ok ? PROCESS_BLOCK_TIP_PUBLISH_OK
+                         : PROCESS_BLOCK_TIP_PUBLISH_REJECTED;
     }
 #endif
     if (rc != CSR_OK)
