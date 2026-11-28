@@ -24,6 +24,7 @@
 #include "platform/time_compat.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
+#include "primitives/transaction_v6_decode.h"
 #include "sapling/bn254.h"
 #include "sapling/params_vk_embedded.h"
 #include "services/bg_validation_authority.h"
@@ -331,6 +332,184 @@ static struct block_index *extend_repair_chain(
     arith_uint256_set_u64(&index->nChainWork, 3);
     active_chain_move_window_tip(&ms->chain_active, index);
     return index;
+}
+
+bool bg_validation_test_private_v6_unavailable(const struct bg_validation_service *, const struct block *);
+static int test_bg_private_v6_hold(void)
+{
+    struct transaction tx = {0};
+    struct block block = {.num_vtx = 1, .vtx = &tx};
+    bool selected = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+    struct bg_validation_service svc = {0};
+    svc.params = chain_params_get();
+    bool ok = selected && !bg_validation_test_private_v6_unavailable(&svc, &block);
+    tx.version = IRONWOOD_TX_VERSION;
+    ok = ok && !bg_validation_test_private_v6_unavailable(&svc, &block);
+    tx.overwintered = true;
+    tx.version_group_id = IRONWOOD_VERSION_GROUP_ID;
+    ok = ok && bg_validation_test_private_v6_unavailable(&svc, &block);
+    tx.version_group_id = 0;
+    tx.v6_wire.size = 1;
+    ok = ok && bg_validation_test_private_v6_unavailable(&svc, &block);
+    chain_params_select(CHAIN_MAIN);
+    ok = ok && !bg_validation_test_private_v6_unavailable(&svc, &block);
+    printf("bg_validation: private v6 coverage hold: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+struct bg_test_witness { bool present; int height; int64_t coverage; uint8_t hash[32]; };
+bool bg_validation_test_restore_private_witness(struct bg_validation_service *, int, int *);
+bool bg_validation_test_private_lineage(struct bg_validation_service *, int, const struct block_index *);
+static bool bg_test_load_witness(void *self, int *height, uint8_t hash[32], int64_t *coverage)
+{
+    struct bg_test_witness *w = self;
+    if (!w || !w->present) return false;
+    *height = w->height;
+    *coverage = w->coverage;
+    memcpy(hash, w->hash, 32);
+    return true;
+}
+int bg_validation_test_private_start_height(struct bg_validation_service *, int);
+struct bg_test_resume {
+    struct bg_test_witness witness;
+    bool skip_readable;
+    bool can_clear;
+    int64_t skips;
+    int saved_progress;
+    int64_t version;
+};
+static bool bg_resume_load_skips(void *p, int64_t *out)
+{
+    struct bg_test_resume *r = p;
+    if (!r->skip_readable) return false;
+    *out = r->skips;
+    return true;
+}
+static bool bg_resume_load_version(void *p, int64_t *out)
+{
+    *out = ((struct bg_test_resume *)p)->version;
+    return true;
+}
+static bool bg_resume_save_progress(void *p, int h)
+{
+    struct bg_test_resume *r = p;
+    if (!r->can_clear) return false;
+    r->saved_progress = h;
+    return true;
+}
+static bool bg_resume_save_skips(void *p, int64_t skips)
+{
+    ((struct bg_test_resume *)p)->skips = skips;
+    return true;
+}
+static bool bg_resume_save_version(void *p, int64_t version)
+{
+    ((struct bg_test_resume *)p)->version = version;
+    return true;
+}
+static bool bg_resume_same_height_cases(struct bg_validation_service *svc, struct bg_test_resume *r)
+{
+    bool ok = bg_validation_test_private_start_height(svc, 1) == 2 && r->saved_progress == 99;
+    r->skips = 1;
+    ok = ok && bg_validation_test_private_start_height(svc, 1) == 0 && r->saved_progress == -1;
+    r->saved_progress = 99;
+    r->skip_readable = false;
+    return ok && bg_validation_test_private_start_height(svc, 1) == 0 && r->saved_progress == -1;
+}
+static bool bg_resume_behind_and_failure(struct bg_validation_service *svc,
+    struct bg_test_resume *r, const struct uint256 *h0, const struct uint256 *h1)
+{
+    r->witness.height = 0;
+    memcpy(r->witness.hash, h0->data, 32);
+    r->skip_readable = true;
+    r->skips = 0;
+    r->saved_progress = 99;
+    bool ok = bg_validation_test_private_start_height(svc, 1) == 1 && r->saved_progress == 99;
+    r->skips = 1;
+    ok = ok && bg_validation_test_private_start_height(svc, 1) == 0 && r->saved_progress == -1;
+    r->witness.height = 1;
+    memcpy(r->witness.hash, h1->data, 32);
+    r->skips = 7;
+    r->saved_progress = 1;
+    r->can_clear = false;
+    ok = ok && bg_validation_test_private_start_height(svc, 1) == -1 &&
+         r->saved_progress == 1 && r->skips == 7 && r->version == BG_VALIDATION_PRIVATE_COVERAGE_VERSION;
+    return ok && bg_validation_test_private_start_height(svc, -1) == -1 &&
+           r->saved_progress == 1 && r->skips == 7;
+}
+
+static int test_bg_private_resume_census(void)
+{
+    int failures = 0;
+    struct main_state ms;
+    main_state_init(&ms);
+    struct uint256 h0 = {0}, h1 = {0};
+    struct block_index *zero = make_repair_index(&ms, &h0);
+    struct block_index *one = zero ? extend_repair_chain(&ms, zero, &h1) : NULL;
+    bool selected = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+    struct bg_test_resume r = {.witness = {.present = true, .height = 1,
+        .coverage = BG_VALIDATION_PRIVATE_COVERAGE_VERSION}, .skip_readable = true, .can_clear = true,
+        .version = BG_VALIDATION_PRIVATE_COVERAGE_VERSION, .saved_progress = 99};
+    memcpy(r.witness.hash, h1.data, 32);
+    struct bg_validation_service svc = {0};
+    svc.ms = &ms;
+    svc.params = chain_params_get();
+    svc.progress_store = (struct bg_validation_store_port){.self = &r,
+        .load_witness = bg_test_load_witness, .load_skips = bg_resume_load_skips,
+        .load_coverage_version = bg_resume_load_version,
+        .save_progress = bg_resume_save_progress, .save_skips = bg_resume_save_skips,
+        .save_coverage_version = bg_resume_save_version};
+    atomic_store(&svc.verified_tip_height, -1);
+    bool ok = selected && one && bg_resume_same_height_cases(&svc, &r) &&
+              bg_resume_behind_and_failure(&svc, &r, &h0, &h1);
+    chain_params_select(CHAIN_MAIN);
+    main_state_free(&ms);
+    printf("bg_validation: private same-height resume requires readable zero skips: %s\n", ok ? "OK" : "FAIL");
+    if (!ok) failures++;
+    return failures;
+}
+
+static int test_bg_validation_private_hash_witness(void)
+{
+    int failures = 0;
+    TEST("bg_validation: private witness binds resume and parent lineage") {
+        struct main_state ms;
+        main_state_init(&ms);
+        struct uint256 hash0, hash1;
+        struct block_index *zero = make_repair_index(&ms, &hash0);
+        ASSERT(zero != NULL);
+        struct block_index *one = extend_repair_chain(&ms, zero, &hash1);
+        ASSERT(one != NULL);
+        struct bg_test_witness witness = { .height = 0, .coverage = BG_VALIDATION_PRIVATE_COVERAGE_VERSION };
+        memcpy(witness.hash, hash0.data, 32);
+        struct bg_validation_service svc = {0};
+        svc.ms = &ms;
+        svc.progress_store.self = &witness;
+        svc.progress_store.load_witness = bg_test_load_witness;
+        atomic_store(&svc.verified_tip_height, -1);
+        int height = 77;
+        ASSERT(!bg_validation_test_restore_private_witness(&svc, 1, &height) && height == 77);
+        witness.present = true;
+        witness.coverage = BG_VALIDATION_COVERAGE_VERSION;
+        ASSERT(!bg_validation_test_restore_private_witness(&svc, 1, &height) && height == 77);
+        witness.coverage = BG_VALIDATION_PRIVATE_COVERAGE_VERSION;
+        ASSERT(bg_validation_test_restore_private_witness(&svc, 1, &height) && height == 0);
+        ASSERT(bg_validation_test_private_lineage(&svc, 1, one));
+        one->pprev = one;
+        ASSERT(!bg_validation_test_private_lineage(&svc, 1, one));
+        one->pprev = zero;
+        witness.height = 1;
+        memcpy(witness.hash, hash1.data, 32);
+        witness.hash[0] ^= 0x80;
+        height = 77;
+        ASSERT(!bg_validation_test_restore_private_witness(&svc, 1, &height) && height == 77);
+        memcpy(witness.hash, hash1.data, 32);
+        ASSERT(!bg_validation_test_restore_private_witness(&svc, 0, &height) && height == 77);
+        ASSERT(bg_validation_test_restore_private_witness(&svc, 1, &height) && height == 1);
+        main_state_free(&ms);
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 static bool find_reverify_blocker(struct blocker_snapshot *out)
@@ -1551,6 +1730,69 @@ static bool catchup_one_block(int64_t stub_skips, bool stub_verdict,
     return reached;
 }
 
+static _Atomic bool g_v6_validator_called;
+static _Atomic bool g_v6_fixture_decoded;
+static bool bg_v6_read_fixture(struct block *block, const struct block_index *index, const char *dir)
+{
+    (void)index; (void)dir;
+    uint8_t wire[10000];
+    FILE *f = fopen("tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6", "rb");
+    if (!f) return false;
+    size_t n = fread(wire, 1, sizeof wire, f);
+    bool ok = n > 0 && feof(f) && !ferror(f);
+    fclose(f);
+    if (!ok) return false;
+    block->vtx = calloc(1, sizeof(*block->vtx)); /* raw-alloc-ok:test-fixture */
+    if (!block->vtx) return false;
+    block->num_vtx = 1;
+    struct byte_stream stream;
+    stream_init_from_data(&stream, wire, n);
+    transaction_init(&block->vtx[0]);
+    bool decoded = transaction_v6_decode_prefix(&block->vtx[0], &stream, n) && !stream_remaining(&stream);
+    atomic_store(&g_v6_fixture_decoded, decoded);
+    return decoded;
+}
+static bool bg_v6_validator_stub(const struct block *block, struct block_index *index,
+    const char *dir, const struct chain_params *params, int workers, size_t batch,
+    int64_t *sigs, int64_t *proofs, int64_t *skips)
+{
+    (void)block; (void)index; (void)dir; (void)params; (void)workers; (void)batch;
+    (void)sigs; (void)proofs; (void)skips;
+    atomic_store(&g_v6_validator_called, true);
+    return true;
+}
+static int test_bg_private_v6_walk_holds(void)
+{
+    struct main_state ms;
+    main_state_init(&ms);
+    struct uint256 h0 = {0}, h1 = {0};
+    struct block_index *zero = make_repair_index(&ms, &h0);
+    bool ok = zero && extend_repair_chain(&ms, zero, &h1) &&
+              chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+    struct bg_validation_service svc;
+    walk_svc_init(&svc, &ms);
+    svc.params = chain_params_get();
+    atomic_store(&svc.progress.verified_height, 0);
+    atomic_store(&svc.progress.chain_height, 0);
+    atomic_store(&svc.progress.state, BG_VALIDATION_COMPLETE);
+    atomic_store(&g_v6_validator_called, false);
+    atomic_store(&g_v6_fixture_decoded, false);
+    bg_validation_test_set_body_repair_stubs(bg_v6_read_fixture, body_repair_no_sleep);
+    bg_validation_test_set_validate_stub(bg_v6_validator_stub);
+    if (ok) ok = !bg_validation_test_catch_up_round(&svc, 1, "unused", svc.params, 1) &&
+                 atomic_load(&svc.progress.verified_height) == 0 &&
+                 atomic_load(&svc.progress.state) != BG_VALIDATION_FAILED &&
+                 atomic_load(&g_v6_fixture_decoded) &&
+                 !atomic_load(&g_v6_validator_called);
+    bg_validation_test_set_validate_stub(NULL);
+    bg_validation_test_set_body_repair_stubs(NULL, NULL);
+    reducer_frontier_body_read_note_reset_for_testing();
+    chain_params_select(CHAIN_MAIN);
+    main_state_free(&ms);
+    printf("bg_validation: actual v6 frame stays unbooked: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static _Atomic int g_genesis_validated;
 
 static bool genesis_validate_stub(
@@ -2102,6 +2344,8 @@ static int test_bg_validation_undo_skip_tally_is_wired(void)
     return failures;
 }
 
+static int test_private_live_reorg_detection(void);
+
 int test_bg_validation_reverify(void)
 {
     int failures = 0;
@@ -2127,6 +2371,10 @@ int test_bg_validation_reverify(void)
     failures += test_bg_validation_reverify_skips_absent_by_design();
     failures += test_bg_validation_reverify_held_unreadable_still_repairs();
     failures += test_bg_validation_reverify_draws_above_seed_floor();
+    failures += test_bg_validation_private_hash_witness();
+    failures += test_bg_private_v6_hold();
+    failures += test_bg_private_v6_walk_holds();
+    failures += test_bg_private_resume_census();
     failures += test_bg_validation_legacy_cursor_restarts_walk();
     failures += test_bg_validation_v1_cursor_drops_skip_census();
     failures += test_bg_validation_current_cursor_keeps_census();
@@ -2135,10 +2383,61 @@ int test_bg_validation_reverify(void)
     failures += test_bg_validation_empty_stop_preserves_cursor();
     failures += test_bg_validation_genesis_missing_body_stays_unverified();
     failures += test_bg_validation_genesis_waits_for_forward_walk();
+    failures += test_private_live_reorg_detection();
     failures += test_bg_validation_published_walk_tracks_growth();
     failures += test_bg_validation_catchup_verifies_new_tip_block();
     failures += test_bg_validation_catchup_notes_the_validated_tip();
     failures += test_bg_validation_catchup_never_forgives_skips_or_gaps();
     failures += test_bg_validation_catchup_block_failure_stays_unverified();
+    return failures;
+}
+
+bool bg_validation_test_private_branch_changed(struct bg_validation_service *svc);
+
+static int test_private_live_reorg_detection(void)
+{
+    int failures = 0;
+    TEST("bg_validation: private verified branch mismatch is positive and bounded") {
+        struct main_state ms;
+        main_state_init(&ms);
+        struct uint256 h0, h1, sibling_hash = {0};
+        struct block_index *zero = make_repair_index(&ms, &h0);
+        struct block_index *old = zero ? extend_repair_chain(&ms, zero, &h1) : NULL;
+        sibling_hash.data[0] = 0x73;
+        struct block_index *sibling = chainstate_insert_block_index(
+            (struct chainstate *)&ms, &sibling_hash);
+        if (sibling) {
+            sibling->nHeight = 1;
+            sibling->pprev = zero;
+        }
+        struct bg_validation_service svc;
+        walk_svc_init(&svc, &ms);
+        svc.private_genesis_lineage = true;
+        if (old) bg_validation_note_verified_tip(&svc, 1, old);
+        bool same = !bg_validation_test_private_branch_changed(&svc);
+        active_chain_move_window_tip(&ms.chain_active, zero);
+        bool prefix = !bg_validation_test_private_branch_changed(&svc);
+        active_chain_move_window_tip(&ms.chain_active, sibling);
+        bool mismatch = bg_validation_test_private_branch_changed(&svc);
+        struct uint256 h2_hash = {0};
+        h2_hash.data[0] = 0x74;
+        struct block_index *h2 = chainstate_insert_block_index(
+            (struct chainstate *)&ms, &h2_hash);
+        if (h2) {
+            h2->nHeight = 2;
+            h2->pprev = old;
+            bg_validation_note_verified_tip(&svc, 2, h2);
+        }
+        bool shorter = bg_validation_test_private_branch_changed(&svc);
+        active_chain_move_window_tip(&ms.chain_active, NULL);
+        bool unavailable = !bg_validation_test_private_branch_changed(&svc);
+        active_chain_move_window_tip(&ms.chain_active, sibling);
+        bool mismatch_restored = bg_validation_test_private_branch_changed(&svc);
+        svc.private_genesis_lineage = false;
+        bool ordinary = !bg_validation_test_private_branch_changed(&svc);
+        main_state_free(&ms);
+        ASSERT(zero && old && sibling && h2 && same && prefix && mismatch && shorter && unavailable && mismatch_restored && ordinary);
+        PASS();
+    } _test_next:;
     return failures;
 }

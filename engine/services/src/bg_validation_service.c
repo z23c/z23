@@ -116,9 +116,9 @@ struct bg_validation_service *g_bg_validation = NULL;
  * verify time. Respects the same stop_requested wake as the main walk. */
 #define BG_REVERIFY_IDLE_SECS  30
 
-static bool bg_validation_coverage_version_current(int64_t version)
+static bool bg_validation_coverage_version_current(const struct bg_validation_service *svc, int64_t version)
 {
-    return version == BG_VALIDATION_COVERAGE_VERSION;
+    return version == bg_validation_expected_coverage_version(svc ? svc->params : chain_params_get());
 }
 
 static _Atomic supervisor_child_id g_bg_validation_supervisor_id =
@@ -477,11 +477,44 @@ static bool bg_validation_row_wait_if_unresolved(
  * starts at the floor (the external-seed floor + 1, else genesis) with a
  * zero census: the skips belong to the campaign that counted them, and a
  * refused cursor's tally must not block the authority of the re-walk. */
+
 struct bg_walk_start {
     int height;
     bool coverage_complete;
     int64_t skips;
 };
+
+static struct bg_walk_start bg_validation_private_start(
+    struct bg_validation_service *svc, int cursor)
+{
+    struct bg_walk_start ws = {0};
+    const struct bg_validation_store_port *store = &svc->progress_store;
+    int witness_height = -1;
+    if (load_skips(store) == 0 &&
+        bg_validation_coverage_version_current(svc, load_coverage_version(store)) &&
+        bg_validation_restore_private_witness(svc, cursor, &witness_height)) {
+        ws.height = witness_height + 1;
+        ws.coverage_complete = true;
+        return ws;
+    }
+    bool cleared = store->save_progress && store->save_progress(store->self, -1);
+    if (!cleared || !save_coverage_version(store, bg_validation_expected_coverage_version(svc->params)) ||
+        !store->save_skips || !store->save_skips(store->self, 0)) {
+        ws.height = -1;
+        LOG_WARN("bg_validation", "private resume reset failed; coverage held");
+        return ws;
+    }
+    ws.coverage_complete = true;
+    LOG_WARN("bg_validation", "private resume has no matching genesis witness; rewalking from genesis");
+    return ws;
+}
+
+#ifdef ZCL_TESTING
+int bg_validation_test_private_start_height(struct bg_validation_service *svc, int cursor)
+{
+    return bg_validation_private_start(svc, cursor).height;
+}
+#endif
 
 static struct bg_walk_start bg_validation_walk_start(
     struct bg_validation_service *svc, bool external_seeded,
@@ -491,8 +524,10 @@ static struct bg_walk_start bg_validation_walk_start(
                                                           : 0 };
     const struct bg_validation_store_port *store = &svc->progress_store;
     int cursor = load_progress(store);
+    if (!external_seeded && bg_validation_private_profile(svc))
+        return bg_validation_private_start(svc, cursor);
     if (cursor >= 0 &&
-        bg_validation_coverage_version_current(load_coverage_version(store))) {
+        bg_validation_coverage_version_current(svc, load_coverage_version(store))) {
         int64_t ls = load_skips(store);
         ws.height = cursor + 1; /* Resume from next unverified block. */
         ws.coverage_complete = true;
@@ -501,7 +536,7 @@ static struct bg_walk_start bg_validation_walk_start(
     }
     if (cursor < 0) {
         ws.coverage_complete = save_coverage_version(
-            store, BG_VALIDATION_COVERAGE_VERSION);
+            store, bg_validation_expected_coverage_version(svc->params));
         if (external_seeded) {
             printf("[bg-valid] seed floor at height %d — starting above "
                    "the checkpoint-certified seeded extent\n", seed_floor);
@@ -512,7 +547,7 @@ static struct bg_walk_start bg_validation_walk_start(
         bool cursor_cleared = store->save_progress &&
             store->save_progress(store->self, -1);
         ws.coverage_complete = cursor_cleared && save_coverage_version(
-            store, BG_VALIDATION_COVERAGE_VERSION);
+            store, bg_validation_expected_coverage_version(svc->params));
         LOG_WARN("bg_validation",
                  "[bg-valid] legacy coverage cursor refused; restarting "
                  "walk from h=%d",
@@ -520,6 +555,12 @@ static struct bg_walk_start bg_validation_walk_start(
     }
     save_skips(store, 0);
     return ws;
+}
+
+static bool bg_validation_booked_lineage(struct bg_validation_service *svc,
+                                         int h, const struct block_index *pindex)
+{
+    return !svc->private_genesis_lineage || bg_validation_private_lineage(svc, h, pindex);
 }
 
 /* ── Sampled re-verify loop (after the genesis→tip walk completes) ──── */
@@ -539,6 +580,13 @@ static struct zcl_result bg_validation_publish_with_catchup(
  * keeps the publisher's coins scan off the per-cycle path. Returns true
  * when the walk has FAILED and the loop must stop. */
 #define BG_PUBLISH_RETRY_CYCLES 10u
+
+#ifdef ZCL_TESTING
+bool bg_validation_test_private_branch_changed(struct bg_validation_service *svc)
+{
+    return bg_validation_private_branch_changed(svc);
+}
+#endif
 static bool bg_validation_reverify_heal_authority(
     struct bg_validation_service *svc, bool external_seeded, bool *published,
     unsigned cycle, const char *datadir, const struct chain_params *params,
@@ -654,14 +702,20 @@ enum bg_validation_reverify_next bg_validation_reverify_take_outcome(
  * (bit-rot / miscompile / memory corruption). A single re-verify FAIL raises a
  * PERMANENT blocker and stops the loop; otherwise it advances reverify_passes
  * forever. Wakes promptly on stop_requested. */
-static void bg_validation_sampled_reverify_loop(
+static void bg_validation_wait_for_sample(struct bg_validation_service *svc)
+{
+    for (int i = 0; i < BG_REVERIFY_IDLE_SECS && !atomic_load(&svc->stop_requested); i++)
+        platform_sleep_ms(1000);
+}
+
+static bool bg_validation_sampled_reverify_loop(
     struct bg_validation_service *svc, int chain_height,
     const char *datadir, const struct chain_params *params, int num_workers,
     bool external_seeded, int32_t seed_floor, bool published)
 {
     struct main_state *ms = svc->ms;
     if (chain_height < 1)
-        return;
+        return false;
 
     unsigned cycle = 1; /* the caller just tried; first retry is later */
     int lo = external_seeded ? seed_floor + 1 : 1;
@@ -673,6 +727,18 @@ static void bg_validation_sampled_reverify_loop(
 
     while (!atomic_load(&svc->stop_requested)) {
         bg_validation_supervisor_heartbeat(svc);
+        if (cycle % BG_PUBLISH_RETRY_CYCLES == 0 &&
+            bg_validation_private_branch_changed(svc)) {
+            struct bg_walk_start reset = bg_validation_private_start(svc, -1);
+            if (reset.height == 0) {
+                atomic_store(&svc->progress.reverify_active, false);
+                LOG_WARN("bg_validation", "private verified branch changed; restarting genesis walk");
+                return true;
+            }
+            cycle++;
+            platform_sleep_ms(1000);
+            continue;
+        }
         if (bg_validation_reverify_heal_authority(svc, external_seeded, &published,
                                                   cycle++, datadir, params,
                                                   num_workers))
@@ -681,9 +747,7 @@ static void bg_validation_sampled_reverify_loop(
         int ceiling = bg_validation_reverify_ceiling(ms, chain_height);
         int h = 0;
         if (ceiling < lo || !bg_validation_reverify_draw(svc, lo, ceiling, &h)) {
-            for (int i = 0; i < BG_REVERIFY_IDLE_SECS &&
-                            !atomic_load(&svc->stop_requested); i++)
-                platform_sleep_ms(1000);
+            bg_validation_wait_for_sample(svc);
             continue;
         }
 
@@ -718,17 +782,16 @@ static void bg_validation_sampled_reverify_loop(
                     if (next == BG_VALIDATION_REVERIFY_STOP) {
                         /* Re-verify FAILED — blocker raised, state FAILED. */
                         atomic_store(&svc->progress.reverify_active, false);
-                        return;
+                        return false;
                     }
         }
 
         /* Idle between samples; wake promptly on stop. */
-        for (int i = 0; i < BG_REVERIFY_IDLE_SECS &&
-                        !atomic_load(&svc->stop_requested); i++)
-            platform_sleep_ms(1000);
+        bg_validation_wait_for_sample(svc);
         sched_yield();
     }
     atomic_store(&svc->progress.reverify_active, false);
+    return false;
 }
 
 enum bg_validation_height_result {
@@ -839,6 +902,12 @@ static enum bg_validation_step bg_validation_walk_step(
             svc, h, datadir, ready_state, &blk, &pindex))
         return BG_VALIDATION_STEP_GAP;
 
+    if (bg_validation_private_v6_unavailable(svc, &blk)) {
+        LOG_WARN("bg_validation", "private v6 contextual validation unavailable at h=%d; coverage held", h);
+        block_free(&blk);
+        return BG_VALIDATION_STEP_GAP;
+    }
+
     enum bg_validation_height_result result = bg_validation_height_validate(
         svc, h, &blk, pindex, datadir, params, num_workers,
         svc->max_script_batch, row_retries, block_sigs, block_proofs,
@@ -888,6 +957,10 @@ static bool bg_validation_catch_up_round(
             continue;
         if (step != BG_VALIDATION_STEP_BOOKED)
             break;
+        if (!bg_validation_booked_lineage(svc, h, validated)) {
+            LOG_WARN("bg_validation", "private catch-up changed branch at h=%d", h);
+            break;
+        }
         atomic_fetch_add(&svc->progress.sigs_verified, sigs);
         atomic_fetch_add(&svc->progress.proofs_verified, proofs);
         atomic_fetch_add(&svc->progress.script_verif_skipped_no_undo, skips);
@@ -1025,7 +1098,7 @@ static bool bg_validation_pause_if_incomplete(
 }
 
 /* Finishes a walk that ran to the end (complete, or stopped early). */
-static void bg_validation_finish_run(struct bg_validation_service *svc,
+static bool bg_validation_finish_run(struct bg_validation_service *svc,
     bool external_seeded, int32_t seed_floor,
     int start_height, int chain_height, int64_t t_start,
     int64_t total_sigs, int64_t total_proofs, int64_t total_skips,
@@ -1035,6 +1108,8 @@ static void bg_validation_finish_run(struct bg_validation_service *svc,
         /* Validation complete — save final progress */
         save_skips(&svc->progress_store, total_skips);
         save_progress(&svc->progress_store, chain_height);
+        if (!external_seeded)
+            bg_validation_save_private_witness(svc, chain_height, total_skips);
         atomic_store(&svc->progress.verified_height, chain_height);
         atomic_store(&svc->progress.state, BG_VALIDATION_COMPLETE);
 
@@ -1067,7 +1142,7 @@ static void bg_validation_finish_run(struct bg_validation_service *svc,
 
         /* Keep the thread alive as the sampled re-verify witness. */
         bg_validation_supervisor_done();
-        bg_validation_sampled_reverify_loop(svc, chain_height, datadir,
+        return bg_validation_sampled_reverify_loop(svc, chain_height, datadir,
                                             params, num_workers,
                                             external_seeded, seed_floor,
                                             authority.ok);
@@ -1079,6 +1154,7 @@ static void bg_validation_finish_run(struct bg_validation_service *svc,
         printf("[bg-valid] Stopped at height %d (will resume next start)\n",
                verified);
     }
+    return false;
 }
 
 /* A genesis-only boot has no forward extent yet. Keep the worker alive
@@ -1099,6 +1175,40 @@ static int bg_validation_wait_for_forward_extent(struct bg_validation_service *s
     return -1; // raw-return-ok:stop-requested-is-normal-shutdown
 }
 
+static bool bg_validation_coverage_after_step(bool complete, enum bg_validation_step step)
+{
+    return complete && step != BG_VALIDATION_STEP_GAP;
+}
+
+static int bg_validation_refresh_height(struct bg_validation_service *svc,
+                                        int h, int current)
+{
+    if (h % 100 != 0) return current;
+    int height = active_chain_height(&svc->ms->chain_active);
+    atomic_store(&svc->progress.chain_height, height);
+    return height;
+}
+
+static bool bg_validation_book_genesis(struct bg_validation_service *svc,
+                                       const struct block_index *pindex)
+{
+    if (svc->private_genesis_lineage) {
+        if (!bg_validation_private_lineage(svc, 0, pindex)) return false;
+        bg_validation_note_verified_tip(svc, 0, pindex);
+    }
+    atomic_store(&svc->progress.verified_height, 0);
+    return true;
+}
+
+static struct bg_walk_start bg_validation_campaign_start(
+    struct bg_validation_service *svc, bool external_seeded, int32_t seed_floor, bool rearmed)
+{
+    svc->private_genesis_lineage = !external_seeded && bg_validation_private_profile(svc);
+    if (rearmed && svc->private_genesis_lineage)
+        return (struct bg_walk_start){ .coverage_complete = true };
+    return bg_validation_walk_start(svc, external_seeded, seed_floor);
+}
+
 static void *bg_validation_thread(void *arg)
 {
     struct bg_validation_service *svc = arg;
@@ -1108,6 +1218,7 @@ static void *bg_validation_thread(void *arg)
     int num_workers = svc->num_workers;
     bool external_seeded = false;
     bool coverage_complete;
+    bool rearmed = false;
 
     /* Genuinely-background bulk walker (full proof/script re-verification
      * of the locally-derived extent) — never the reducer/net/RPC/tip-follow
@@ -1117,6 +1228,7 @@ static void *bg_validation_thread(void *arg)
 
     bg_validation_supervisor_heartbeat(svc);
 
+restart_private_walk: ;
     int chain_height = bg_validation_wait_for_forward_extent(svc);
     if (chain_height < 0) {
         bg_validation_supervisor_done();
@@ -1125,9 +1237,13 @@ static void *bg_validation_thread(void *arg)
 
     int32_t seed_floor = 0;
     external_seeded = bg_validation_external_seed_read(&seed_floor);
-
-    struct bg_walk_start ws =
-        bg_validation_walk_start(svc, external_seeded, seed_floor);
+    struct bg_walk_start ws = bg_validation_campaign_start(svc, external_seeded, seed_floor, rearmed);
+    rearmed = false;
+    if (ws.height < 0) {
+        atomic_store(&svc->progress.state, BG_VALIDATION_PAUSED);
+        bg_validation_supervisor_done();
+        return NULL;
+    }
     int start_height = ws.height;
     coverage_complete = ws.coverage_complete;
 
@@ -1157,10 +1273,7 @@ static void *bg_validation_thread(void *arg)
         bg_validation_supervisor_heartbeat(svc);
 
         /* Refresh chain height periodically (chain may advance) */
-        if (h % 100 == 0) {
-            chain_height = active_chain_height(&ms->chain_active);
-            atomic_store(&svc->progress.chain_height, chain_height);
-        }
+        chain_height = bg_validation_refresh_height(svc, h, chain_height);
 
         struct block_index *pindex = active_chain_at(&ms->chain_active, h);
         if (!pindex) {
@@ -1171,7 +1284,10 @@ static void *bg_validation_thread(void *arg)
 
         /* Genesis is hardcoded; every later body must be readable. */
         if (h == 0) {
-            atomic_store(&svc->progress.verified_height, 0);
+            if (!bg_validation_book_genesis(svc, pindex)) {
+                coverage_complete = false;
+                break;
+            }
             continue;
         }
         /* One shared block step (fold wait, row pre-check with backoff,
@@ -1191,10 +1307,14 @@ static void *bg_validation_thread(void *arg)
             bg_validation_supervisor_done();
             return NULL;
         }
-        if (step == BG_VALIDATION_STEP_GAP)
-            coverage_complete = false;
+        coverage_complete = bg_validation_coverage_after_step(coverage_complete, step);
         if (step != BG_VALIDATION_STEP_BOOKED)
             break;
+        if (!bg_validation_booked_lineage(svc, h, validated)) {
+            LOG_WARN("bg_validation", "private genesis walk changed branch at h=%d", h);
+            coverage_complete = false;
+            break;
+        }
         total_sigs += block_sigs;
         total_proofs += block_proofs;
         total_skips += block_skips;
@@ -1222,10 +1342,14 @@ static void *bg_validation_thread(void *arg)
                                           external_seeded))
         return NULL;
 
-    bg_validation_finish_run(svc, external_seeded, seed_floor,
+    bool rewalk = bg_validation_finish_run(svc, external_seeded, seed_floor,
                              start_height, chain_height,
                              t_start, total_sigs, total_proofs, total_skips,
                              datadir, params, num_workers);
+    if (rewalk) {
+        rearmed = true;
+        goto restart_private_walk;
+    }
     bg_validation_supervisor_done();
     return NULL;
 }
@@ -1302,27 +1426,6 @@ void bg_validation_stop(struct bg_validation_service *svc)
 #endif
 }
 
-struct bg_validation_progress bg_validation_get_progress(
-    const struct bg_validation_service *svc)
-{
-    struct bg_validation_progress p;
-    p.verified_height = atomic_load(&svc->progress.verified_height);
-    p.chain_height = atomic_load(&svc->progress.chain_height);
-    p.sigs_verified = atomic_load(&svc->progress.sigs_verified);
-    p.proofs_verified = atomic_load(&svc->progress.proofs_verified);
-    p.blocks_per_sec = atomic_load(&svc->progress.blocks_per_sec);
-    p.script_verif_skipped_no_undo =
-        atomic_load(&svc->progress.script_verif_skipped_no_undo);
-    p.state = atomic_load(&svc->progress.state);
-    p.reverify_active = atomic_load(&svc->progress.reverify_active);
-    p.reverify_passes = atomic_load(&svc->progress.reverify_passes);
-    p.reverify_fails = atomic_load(&svc->progress.reverify_fails);
-    p.reverify_height = atomic_load(&svc->progress.reverify_height);
-    p.reverify_skipped_no_data =
-        atomic_load(&svc->progress.reverify_skipped_no_data);
-    return p;
-}
-
 bool bg_validation_record_reverify(struct bg_validation_service *svc,
                                    int height, bool verify_ok)
 {
@@ -1365,7 +1468,7 @@ bool bg_validation_record_reverify(struct bg_validation_service *svc,
 #ifdef ZCL_TESTING
 bool bg_validation_test_coverage_version_current(int64_t version)
 {
-    return bg_validation_coverage_version_current(version);
+    return bg_validation_coverage_version_current(NULL, version);
 }
 #endif
 
@@ -1392,16 +1495,4 @@ void bg_validation_reset(struct bg_validation_service *svc)
     atomic_store(&svc->progress.state, BG_VALIDATION_IDLE);
     printf("[bg-valid] Progress reset — will re-verify from block 0\n");
     bg_validation_start(svc);
-}
-
-const char *bg_validation_state_name(enum bg_validation_state state)
-{
-    switch (state) {
-    case BG_VALIDATION_IDLE:     return "idle";
-    case BG_VALIDATION_RUNNING:  return "running";
-    case BG_VALIDATION_PAUSED:   return "paused";
-    case BG_VALIDATION_COMPLETE: return "complete";
-    case BG_VALIDATION_FAILED:   return "failed";
-    }
-    return "unknown";
 }

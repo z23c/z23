@@ -20,6 +20,8 @@ struct block;
 struct block_index;
 struct chain_params;
 
+bool bg_validation_private_branch_changed(struct bg_validation_service *svc);
+
 /* Read one exact active-chain body. `block` is caller-initialized in/out
  * storage: the retry path frees and reinitializes it, while an argument or
  * shutdown refusal leaves its existing ownership unchanged. A torn or falsely

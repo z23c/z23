@@ -54,6 +54,7 @@ struct block_index;
 #define BG_VALIDATION_COVERAGE_VERSION 2
 /* Required coverage version for a private genesis witness. */
 #define BG_VALIDATION_PRIVATE_COVERAGE_VERSION 3
+int64_t bg_validation_expected_coverage_version(const struct chain_params *params);
 
 enum bg_validation_state {
     BG_VALIDATION_IDLE = 0,      /* not started */
@@ -132,6 +133,9 @@ struct bg_validation_service {
 
     /* Progress tracking */
     struct bg_validation_progress progress;
+
+    /* True only for a locally checked private genesis campaign. */
+    bool private_genesis_lineage;
 
     /* The exact block the walk last booked as verified: its height and hash
      * words. Written only where a block body was read, hash-checked against

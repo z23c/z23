@@ -1,4 +1,4 @@
-// one-result-type-ok:json-dump-bool — E2 (one way out): the sole public
+// one-result-type-ok:json-dump-bool — E2 (one way out): the dump
 // function is a best-effort native dump-state JSON view. The convention
 // (CLAUDE.md "Adding state introspection") returns bool (false = couldn't
 // populate), not struct zcl_result; there is no fallible service surface here.
@@ -9,8 +9,8 @@
  * dumper, split out of bg_validation_service.c so that TU stays under the
  * E1 file-size ceiling. See CLAUDE.md "Adding state introspection".
  *
- * Reads only the public surface: the global service handle g_bg_validation,
- * the lock-free progress snapshot accessor, and the state-name helper. It
+ * Exposes the service progress snapshot and state names. The dumper reads
+ * the global service handle g_bg_validation through those accessors. It
  * never changes validation state or advances an authority cursor. */
 
 #include "services/bg_validation_service.h"
@@ -57,4 +57,37 @@ bool bg_validation_dump_state_json(struct json_value *out, const char *key)
     json_push_kv_int (out, "reverify_skipped_no_data",
                       p.reverify_skipped_no_data);
     return true;
+}
+
+struct bg_validation_progress bg_validation_get_progress(
+    const struct bg_validation_service *svc)
+{
+    struct bg_validation_progress p;
+    p.verified_height = atomic_load(&svc->progress.verified_height);
+    p.chain_height = atomic_load(&svc->progress.chain_height);
+    p.sigs_verified = atomic_load(&svc->progress.sigs_verified);
+    p.proofs_verified = atomic_load(&svc->progress.proofs_verified);
+    p.blocks_per_sec = atomic_load(&svc->progress.blocks_per_sec);
+    p.script_verif_skipped_no_undo =
+        atomic_load(&svc->progress.script_verif_skipped_no_undo);
+    p.state = atomic_load(&svc->progress.state);
+    p.reverify_active = atomic_load(&svc->progress.reverify_active);
+    p.reverify_passes = atomic_load(&svc->progress.reverify_passes);
+    p.reverify_fails = atomic_load(&svc->progress.reverify_fails);
+    p.reverify_height = atomic_load(&svc->progress.reverify_height);
+    p.reverify_skipped_no_data =
+        atomic_load(&svc->progress.reverify_skipped_no_data);
+    return p;
+}
+
+const char *bg_validation_state_name(enum bg_validation_state state)
+{
+    switch (state) {
+    case BG_VALIDATION_IDLE:     return "idle";
+    case BG_VALIDATION_RUNNING:  return "running";
+    case BG_VALIDATION_PAUSED:   return "paused";
+    case BG_VALIDATION_COMPLETE: return "complete";
+    case BG_VALIDATION_FAILED:   return "failed";
+    }
+    return "unknown";
 }

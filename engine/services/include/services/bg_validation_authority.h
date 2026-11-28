@@ -64,6 +64,19 @@ void bg_validation_note_verified_tip(struct bg_validation_service *svc,
 bool bg_validation_verified_tip(const struct bg_validation_service *svc,
                                 int *height, uint8_t hash[32]);
 
+struct block;
+/* A private v6 block requires contextual coverage not yet available. */
+bool bg_validation_private_v6_unavailable(const struct bg_validation_service *svc, const struct block *blk);
+
+/* Internal private-genesis witness operations; a false result refuses reuse. */
+bool bg_validation_private_profile(const struct bg_validation_service *svc);
+bool bg_validation_restore_private_witness(struct bg_validation_service *svc,
+                                           int cursor, int *height);
+bool bg_validation_private_lineage(struct bg_validation_service *svc, int height,
+                                    const struct block_index *block);
+void bg_validation_save_private_witness(struct bg_validation_service *svc,
+                                        int height, int64_t skips);
+
 /* The non-publishing result code of bg_validation_authority_publish for a
  * node installed from a checkpoint compiled into this binary
  * (sovereignty_checkpoint_install_locked holds, no snapshot evidence) whose

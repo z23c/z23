@@ -10,8 +10,12 @@
  * evidence. */
 
 #include "services/bg_validation_authority.h"
+#include "bg_validation_internal.h"
 
 #include "services/bg_validation_service.h"
+#include "primitives/block.h"
+#include "primitives/transaction.h"
+#include "chain/chainparams.h"
 #include "services/chain_evidence_authority_service.h"
 #include "services/chain_state_service.h"
 #include "event/event.h"
@@ -25,6 +29,7 @@
 #include "validation/main_state.h"
 #include "validation/process_block.h"
 
+#include <limits.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -131,6 +136,32 @@ bool bg_validation_verified_tip(const struct bg_validation_service *svc,
     memcpy(hash, words, sizeof(words));
     *height = before;
     return true;
+}
+
+bool bg_validation_private_branch_changed(struct bg_validation_service *svc)
+{
+    int verified = -1;
+    struct uint256 hash;
+    if (!svc->private_genesis_lineage || !svc->ms ||
+        !bg_validation_verified_tip(svc, &verified, hash.data))
+        return false;
+    zcl_mutex_lock(&svc->ms->cs_main);
+    struct block_index *tip = active_chain_tip(&svc->ms->chain_active);
+    struct block_index *selected = NULL, *previous = NULL;
+    bool changed = false;
+    if (tip && tip->nHeight >= verified) {
+        selected = block_index_get_ancestor(tip, verified);
+        changed = selected && selected->phashBlock &&
+                  !uint256_eq(selected->phashBlock, &hash);
+    } else if (tip) {
+        struct block_index *old = block_map_find(&svc->ms->map_block_index, &hash);
+        if (old && old->nHeight == verified)
+            previous = block_index_get_ancestor(old, tip->nHeight);
+        changed = tip->phashBlock && previous && previous->phashBlock &&
+                  !uint256_eq(tip->phashBlock, previous->phashBlock);
+    }
+    zcl_mutex_unlock(&svc->ms->cs_main);
+    return changed;
 }
 
 bool bg_validation_checkpoint_check_get(
@@ -385,7 +416,7 @@ static bool bgv_auth_same_tip(const struct bgv_scan_tip *a,
  * keeps the historical height contract; the earn still demands the note. */
 static bool bgv_auth_scan_tip_stable(
     struct bg_validation_service *svc, const struct bgv_scan_tip *before,
-    char reason[192])
+    bool require_note, char reason[192])
 {
     struct bgv_scan_tip after;
     if (!bgv_auth_capture_tip(svc, &after) ||
@@ -395,9 +426,10 @@ static bool bgv_auth_scan_tip_stable(
     }
     int noted_height = -1;
     uint8_t noted[32];
-    if (bg_validation_verified_tip(svc, &noted_height, noted) &&
-        (noted_height != before->height ||
-         memcmp(noted, before->hash.data, sizeof(noted)) != 0)) {
+    bool have_note = bg_validation_verified_tip(svc, &noted_height, noted);
+    if ((require_note && !have_note) ||
+        (have_note && (noted_height != before->height ||
+         memcmp(noted, before->hash.data, sizeof(noted)) != 0))) {
         snprintf(reason, 192,
                  "completed walk's verified block is not the scanned tip");
         return false;
@@ -587,7 +619,10 @@ static struct zcl_result bgv_auth_publish_pass(
     }
     if (!root_ok)
         return bgv_auth_refuse("authoritative coins commitment failed");
-    if (!bgv_auth_scan_tip_stable(svc, &scanned, reason))
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    bool private_genesis = !external_seeded && profile &&
+        profile->id == CHAIN_RESEARCH_IRONWOOD && svc->params == profile->chain;
+    if (!bgv_auth_scan_tip_stable(svc, &scanned, private_genesis, reason))
         return bgv_auth_refuse(reason);
     return bgv_auth_publish_scanned(svc, external_seeded, &scanned,
                                     root_bytes, chain_height);
@@ -661,3 +696,110 @@ struct zcl_result bg_validation_authority_publish(
         atomic_store(&svc->checkpoint_check_tip, 0);
     return r;
 }
+
+int64_t bg_validation_expected_coverage_version(const struct chain_params *params)
+{
+    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    return profile && params == profile->chain ? BG_VALIDATION_PRIVATE_COVERAGE_VERSION :
+        BG_VALIDATION_COVERAGE_VERSION;
+}
+
+bool bg_validation_private_profile(const struct bg_validation_service *svc)
+{
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    return svc && profile && profile->id == CHAIN_RESEARCH_IRONWOOD &&
+           svc->params == profile->chain;
+}
+
+bool bg_validation_private_v6_unavailable(const struct bg_validation_service *svc, const struct block *blk)
+{
+    if (!bg_validation_private_profile(svc)) return false;
+    for (size_t i = 0; i < blk->num_vtx; ++i) {
+        const struct transaction *tx = &blk->vtx[i];
+        if (tx->v6_wire.data || tx->v6_wire.size ||
+            (tx->overwintered && tx->version == IRONWOOD_TX_VERSION &&
+             tx->version_group_id == IRONWOOD_VERSION_GROUP_ID)) return true;
+    }
+    return false;
+}
+
+#ifdef ZCL_TESTING
+bool bg_validation_test_private_v6_unavailable(const struct bg_validation_service *svc, const struct block *blk)
+{
+    return bg_validation_private_v6_unavailable(svc, blk);
+}
+#endif
+
+/* Restore only a complete checked prefix whose exact tip remains an ancestor
+ * of the current selected chain. A later numeric cursor is not authority. */
+bool bg_validation_restore_private_witness(struct bg_validation_service *svc,
+                                                  int cursor, int *height)
+{
+    const struct bg_validation_store_port *store = &svc->progress_store;
+    uint8_t hash[32];
+    int h = -1;
+    int64_t coverage = -1;
+    if (!svc->ms || !store->load_witness ||
+        !store->load_witness(store->self, &h, hash, &coverage) ||
+        coverage != BG_VALIDATION_PRIVATE_COVERAGE_VERSION ||
+        h < 0 || h >= INT_MAX || h > cursor)
+        return false;
+    zcl_mutex_lock(&svc->ms->cs_main);
+    struct block_index *tip = active_chain_tip(&svc->ms->chain_active);
+    struct block_index *ancestor = tip && h <= tip->nHeight
+        ? block_index_get_ancestor(tip, h) : NULL;
+    bool ok = ancestor && ancestor->phashBlock &&
+              !memcmp(ancestor->phashBlock->data, hash, sizeof hash);
+    if (ok) bg_validation_note_verified_tip(svc, h, ancestor);
+    zcl_mutex_unlock(&svc->ms->cs_main);
+    if (ok) *height = h;
+    return ok;
+}
+
+/* Refuse a mixed-branch campaign, even if every individual block verified. */
+bool bg_validation_private_lineage(struct bg_validation_service *svc,
+                                          int height, const struct block_index *block)
+{
+    if (!svc || !svc->ms || !block || !block->phashBlock) return false;
+    if (height == 0)
+        return svc->params && uint256_eq(block->phashBlock, &svc->params->consensus.hashGenesisBlock);
+    int previous = -1;
+    uint8_t hash[32];
+    if (!bg_validation_verified_tip(svc, &previous, hash) || previous != height - 1)
+        return false; // raw-return-ok: lineage mismatch is expected refusal
+    zcl_mutex_lock(&svc->ms->cs_main);
+    bool ok = block->pprev && block->pprev->phashBlock &&
+              !memcmp(block->pprev->phashBlock->data, hash, sizeof hash);
+    zcl_mutex_unlock(&svc->ms->cs_main);
+    return ok;
+}
+
+void bg_validation_save_private_witness(struct bg_validation_service *svc,
+                                               int height, int64_t skips)
+{
+    if (!bg_validation_private_profile(svc) || !svc->ms || skips != 0 ||
+        !svc->progress_store.save_witness) return;
+    int noted = -1;
+    uint8_t hash[32];
+    if (!bg_validation_verified_tip(svc, &noted, hash) || noted != height) return;
+    zcl_mutex_lock(&svc->ms->cs_main);
+    struct block_index *tip = active_chain_tip(&svc->ms->chain_active);
+    bool ok = tip && tip->phashBlock && tip->nHeight == height &&
+              !memcmp(tip->phashBlock->data, hash, sizeof hash);
+    zcl_mutex_unlock(&svc->ms->cs_main);
+    if (ok && !svc->progress_store.save_witness(svc->progress_store.self, height, hash, BG_VALIDATION_PRIVATE_COVERAGE_VERSION))
+        LOG_WARN("bg_validation", "cannot persist hash-bound genesis witness at h=%d", height);
+}
+
+#ifdef ZCL_TESTING
+bool bg_validation_test_restore_private_witness(struct bg_validation_service *svc,
+                                                 int cursor, int *height)
+{
+    return bg_validation_restore_private_witness(svc, cursor, height);
+}
+bool bg_validation_test_private_lineage(struct bg_validation_service *svc,
+                                        int height, const struct block_index *block)
+{
+    return bg_validation_private_lineage(svc, height, block);
+}
+#endif
