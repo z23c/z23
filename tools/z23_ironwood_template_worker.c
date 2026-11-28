@@ -1,12 +1,18 @@
-/* purpose: Solve an unchanged, coinbase-only private Ironwood template. */
+/* purpose: Solve private Ironwood templates while preserving transaction bytes and order. */
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "base/hex.h"
+#include "base/serialize_le.h"
+#include "bloom/merkle.h"
 #include "base/safe_alloc.h"
 #include "chain/chainparams.h"
 #include "core/serialize.h"
+#include "core/hash.h"
+#include "crypto/equihash.h"
 #include "json/json.h"
 #include "mining/miner.h"
 #include "primitives/block.h"
+#include "primitives/transaction_v6_decode.h"
+#include "validation/main_constants.h"
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
@@ -14,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { TEMPLATE_LIMIT = 4000000, TX_HEX_LIMIT = 400000 };
+enum { TEMPLATE_LIMIT = 16000000 };
 volatile sig_atomic_t g_shutdown_requested = 0;
 
 static bool read_template(const char *path, struct json_value *json)
@@ -31,22 +37,29 @@ static bool read_template(const char *path, struct json_value *json)
     return ok;
 }
 
-static bool decode_coinbase(const char *hex, struct transaction *tx)
+/* The node owns contextual admission. The solver verifies the advertised txid
+ * and carries the exact framed bytes through to its solved result. */
+static bool template_txid(uint8_t *raw, size_t size, bool first, struct uint256 *id)
 {
-    if (!hex) return false;
-    size_t n = strlen(hex);
-    if (!n || n % 2 || n > TX_HEX_LIMIT) return false;
-    uint8_t *raw = zcl_malloc(n / 2, "template coinbase");
-    if (!raw) return false;
-    bool ok = zcl_hex_decode(hex, raw, n / 2);
-    struct byte_stream in, out;
-    stream_init_from_data(&in, raw, n / 2);
-    stream_init(&out, 256);
-    if (ok) ok = transaction_deserialize(tx, &in) && !in.error && !stream_remaining(&in);
-    if (ok) ok = transaction_serialize(tx, &out) && !out.error && out.size == n / 2 &&
-        !memcmp(out.data, raw, out.size) && transaction_is_coinbase(tx) && tx->num_vout > 0;
-    stream_free(&out);
-    free(raw);
+    struct transaction tx;
+    transaction_init(&tx);
+    struct byte_stream in;
+    stream_init_from_data(&in, raw, size);
+    bool v6 = size >= 8 && zcl_read_u32_le(raw) == (UINT32_C(0x80000000) | IRONWOOD_TX_VERSION) &&
+              zcl_read_u32_le(raw + 4) == IRONWOOD_VERSION_GROUP_ID;
+    bool ok = v6 ? transaction_v6_decode_prefix(&tx, &in, size) : transaction_deserialize(&tx, &in);
+    ok = ok && !in.error && !stream_remaining(&in) && transaction_is_coinbase(&tx) == first;
+    if (ok && first) ok = !v6 && tx.num_vout > 0;
+    if (ok && !v6) {
+        struct byte_stream encoded;
+        stream_init(&encoded, 256);
+        ok = transaction_serialize(&tx, &encoded) && !encoded.error &&
+             encoded.size == size && !memcmp(encoded.data, raw, size);
+        stream_free(&encoded);
+    }
+    if (ok && v6) *id = tx.hash;
+    if (ok && !v6) hash256(raw, size, id->data);
+    transaction_free(&tx);
     return ok;
 }
 
@@ -89,26 +102,56 @@ static bool template_header(const struct json_value *obj, struct block *block, i
     return true;
 }
 
-static bool template_block(const struct json_value *json, struct block *block, int *height)
+static bool append_entry(const struct json_value *entry, bool first,
+                         struct byte_stream *body, struct uint256 *id)
 {
-    const struct json_value *obj = json_get(json, "result");
-    const struct json_value *txs = json_get(obj, "transactions");
-    const struct json_value *cb = json_get(obj, "coinbasetxn");
-    if (!obj || obj->type != JSON_OBJ || !txs || txs->type != JSON_ARR || json_size(txs) != 0 ||
-        !cb || cb->type != JSON_OBJ || !template_header(obj, block, height)) return false;
-    block->vtx = zcl_calloc(1, sizeof *block->vtx, "template transaction");
-    if (!block->vtx) return false;
-    block->num_vtx = 1;
-    transaction_init(&block->vtx[0]);
-    if (!decode_coinbase(json_get_str(json_get(cb, "data")), &block->vtx[0])) return false;
-    return transaction_hash_serialized(&block->vtx[0], &block->header.hashMerkleRoot);
+    const char *hex = json_get_str(json_get(entry, "data"));
+    if (!hex) return false;
+    size_t chars = strlen(hex);
+    size_t size = chars / 2;
+    if (!size || chars % 2 || size > body->capacity - body->size) return false;
+    uint8_t *raw = body->data + body->size;
+    if (!zcl_hex_decode(hex, raw, size) || !template_txid(raw, size, first, id)) return false;
+    const struct json_value *hash = json_get(entry, "hash");
+    if (!first || hash) {
+        struct uint256 claimed;
+        if (!hex_hash(json_get_str(hash), &claimed) || !uint256_eq(&claimed, id)) return false;
+    }
+    body->size += size;
+    return true;
 }
 
-static bool write_block(const struct block *block, int height)
+static bool template_body(const struct json_value *obj, size_t limit,
+                          struct byte_stream *body, struct uint256 *root)
+{
+    const struct json_value *txs = json_get(obj, "transactions");
+    const struct json_value *cb = json_get(obj, "coinbasetxn");
+    if (!txs || txs->type != JSON_ARR || !cb || cb->type != JSON_OBJ) return false;
+    size_t extra = json_size(txs);
+    /* Even an empty legacy transaction requires ten wire bytes. */
+    if (extra >= limit / 10) return false;
+    size_t count = extra + 1;
+    struct uint256 *ids = zcl_calloc(count, sizeof *ids, "template Merkle leaves");
+    if (!ids) return false;
+    bool ok = stream_write_compact_size(body, count) && append_entry(cb, true, body, ids);
+    for (size_t i = 0; ok && i < extra; ++i)
+        ok = append_entry(json_at(txs, i), false, body, &ids[i + 1]);
+    if (ok) {
+        bool mutated = false;
+        *root = merkle_root_mutated_in_place(ids, count, &mutated);
+        ok = !mutated;
+    }
+    free(ids);
+    return ok;
+}
+
+static bool write_block(const struct block *block, int height, const struct byte_stream *body,
+                        size_t limit)
 {
     struct byte_stream out;
-    stream_init(&out, 1024);
-    bool ok = block_serialize(block, &out) && !out.error;
+    stream_init(&out, 256);
+    bool ok = block_header_serialize(&block->header, &out) && out.size <= limit &&
+              body->size <= limit - out.size && stream_write(&out, body->data, body->size);
     if (ok) {
         for (size_t i = 0; i < out.size; ++i) if (printf("%02x", out.data[i]) < 0) { ok = false; break; }
         if (putchar('\n') == EOF || fflush(stdout)) ok = false;
@@ -124,18 +167,38 @@ static bool write_block(const struct block *block, int height)
     return ok;
 }
 
+static bool solve_template(const struct json_value *json)
+{
+    const struct json_value *obj = json_get(json, "result");
+    int64_t limit = MAX_BLOCK_SIZE;
+    if (json_get(obj, "sizelimit") && !integer(obj, "sizelimit", 1, MAX_BLOCK_SIZE, &limit)) return false;
+    struct block block;
+    block_init(&block);
+    int height = 0;
+    if (!template_header(obj, &block, &height)) return false;
+    const struct chain_params *params = chain_params_get();
+    struct equihash_params pow;
+    equihash_params_init(&pow, chain_params_equihash_n(params, height), chain_params_equihash_k(params, height));
+    size_t header_size = BLOCK_HEADER_SIZE + compact_size_sizeof(pow.solution_width) + pow.solution_width;
+    if (header_size >= (size_t)limit) return false;
+    size_t room = (size_t)limit - header_size;
+    struct byte_stream body;
+    stream_init(&body, room);
+    bool ok = body.data && template_body(obj, room, &body, &block.header.hashMerkleRoot) &&
+              mine_block_pow(&block, height, chain_params_get(), 0) &&
+              write_block(&block, height, &body, (size_t)limit);
+    stream_free(&body);
+    block_free(&block);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) { fprintf(stderr, "usage: z23_ironwood_template_worker TEMPLATE.json\n"); return 2; }
     struct json_value json = {0};
-    struct block block;
-    block_init(&block);
-    int height = 0;
-    bool ok = read_template(argv[1], &json) && template_block(&json, &block, &height) &&
-        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
-        mine_block_pow(&block, height, chain_params_get(), 0) && write_block(&block, height);
+    bool ok = read_template(argv[1], &json) && chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
+              solve_template(&json);
     if (!ok) fprintf(stderr, "Ironwood template worker: invalid template or solve failed\n");
-    block_free(&block);
     json_free(&json);
     return ok ? 0 : 1;
 }

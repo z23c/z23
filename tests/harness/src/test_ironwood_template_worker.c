@@ -3,6 +3,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "test/test_core.h"
 #include "base/hex.h"
+#include "bloom/merkle.h"
 #include "chain/chainparams.h"
 #include "chain/pow.h"
 #include "core/serialize.h"
@@ -82,11 +83,15 @@ static bool check_coinbase(const struct block *b, const char *fixture)
     return ok;
 }
 
-static bool check_block_proof(const struct block *b)
+static bool check_block_proof(const struct block *b, const struct uint256 *second)
 {
     struct uint256 root_hash, prev, block_hash;
-    bool ok = transaction_hash_serialized(&b->vtx[0], &root_hash) &&
-        uint256_eq(&root_hash, &b->header.hashMerkleRoot);
+    if (!transaction_hash_serialized(&b->vtx[0], &root_hash)) return false;
+    if (second) {
+        struct uint256 leaves[] = {root_hash, *second};
+        root_hash = compute_merkle_root(leaves, 2);
+    }
+    bool ok = uint256_eq(&root_hash, &b->header.hashMerkleRoot);
     uint256_set_hex(&prev, "004a13de2db21655e8ae14b60261046de5eef4e5daca9f80c6532f2079df71a5");
     if (ok) ok = uint256_eq(&prev, &b->header.hashPrevBlock) &&
         chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
@@ -110,12 +115,12 @@ static bool check_block(const char *hex, const char *fixture)
     stream_init_from_data(&s, bytes, n / 2);
     struct block b = {0};
     bool ok = block_deserialize(&b, &s) && !s.error && !stream_remaining(&s) && b.num_vtx == 1 &&
-        check_coinbase(&b, fixture) && check_block_proof(&b);
+        check_coinbase(&b, fixture) && check_block_proof(&b, NULL);
     block_free(&b);
     return ok;
 }
 
-static bool reject_mutation(const char *text, const char *needle, const char *replacement,
+static bool write_mutation(const char *text, const char *needle, const char *replacement,
                             const char *path)
 {
     const char *p = strstr(text, needle);
@@ -125,9 +130,58 @@ static bool reject_mutation(const char *text, const char *needle, const char *re
     bool ok = fwrite(text, 1, (size_t)(p - text), f) == (size_t)(p - text) &&
         fputs(replacement, f) >= 0 && fputs(p + strlen(needle), f) >= 0;
     if (fclose(f)) ok = false;
-    char output[8192];
-    if (ok) ok = run_worker(path, output, sizeof output) == 1 && output[0] == '\0';
     return ok;
+}
+
+static bool reject_mutation(const char *text, const char *needle, const char *replacement,
+                            const char *path)
+{
+    char output[8192];
+    return write_mutation(text, needle, replacement, path) &&
+           run_worker(path, output, sizeof output) == 1 && !output[0];
+}
+
+/* Validate the result independently from the worker. The second transaction
+ * is opaque to legacy block_deserialize, so read its original bytes directly. */
+static bool check_funded_block(const char *hex, const uint8_t wire[9313], const char *id)
+{
+    uint8_t bytes[11000];
+    size_t len = strlen(hex);
+    if (!len || len % 2 || len / 2 > sizeof bytes || !zcl_hex_decode(hex, bytes, len / 2)) return false;
+    struct byte_stream s;
+    stream_init_from_data(&s, bytes, len / 2);
+    struct block b = {0};
+    struct transaction cb;
+    transaction_init(&cb);
+    struct uint256 second;
+    uint256_set_hex(&second, id);
+    uint64_t count;
+    b.vtx = &cb;
+    bool ok = block_header_deserialize(&b.header, &s) && stream_read_compact_size(&s, &count) &&
+        count == 2 && transaction_deserialize(&cb, &s) && transaction_is_coinbase(&cb) &&
+        stream_remaining(&s) == 9313 && !memcmp(s.data + s.read_pos, wire, 9313) &&
+        check_block_proof(&b, &second);
+    transaction_free(&cb);
+    return ok;
+}
+
+static bool funded_template(const char *fixture, const char *path)
+{
+    static const char id[] = "9b9eac775e6a0f7b5eef6d946dbb1ca9dcc338124b507c9ef53729b6ab41545a";
+    uint8_t wire[9313];
+    FILE *f = fopen("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", "rb");
+    if (!f) return false;
+    bool ok = fread(wire, 1, sizeof wire, f) == sizeof wire && fgetc(f) == EOF && !ferror(f);
+    if (fclose(f) || !ok) return false;
+    char hex[sizeof wire * 2 + 1], entry[19000], output[22001];
+    zcl_hex_encode(wire, sizeof wire, hex);
+    int n = snprintf(entry, sizeof entry, "\"transactions\":[{\"hash\":\"%s\",\"data\":\"%s\"}]", id, hex);
+    if (n <= 0 || (size_t)n >= sizeof entry || !write_mutation(fixture, "\"transactions\":[]", entry, path)) return false;
+    if (run_worker(path, output, sizeof output) || !check_funded_block(output, wire, id)) return false;
+    char *hash = strstr(entry, id);
+    if (!hash) return false;
+    *hash = '0';
+    return reject_mutation(fixture, "\"transactions\":[]", entry, path);
 }
 
 int test_ironwood_template_worker(void)
@@ -138,7 +192,8 @@ int test_ironwood_template_worker(void)
         check_block(output, fixture) && test_mkdtemp(dir, sizeof dir, "ironwood_gbt");
     if (ok) {
         snprintf(path, sizeof path, "%s/with'quote.json", dir);
-        ok = reject_mutation(fixture, "\"transactions\":[]", "\"transactions\":[{}]", path) &&
+        ok = funded_template(fixture, path) &&
+             reject_mutation(fixture, "\"transactions\":[]", "\"transactions\":[{}]", path) &&
              reject_mutation(fixture, "\"version\":4", "\"version\":5", path) &&
              reject_mutation(fixture, "200f0f0f", "200f0f0g", path) &&
              reject_mutation(fixture, "\"height\":216", "\"height\":0", path);
