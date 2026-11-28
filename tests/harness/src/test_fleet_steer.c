@@ -467,7 +467,9 @@ static void fmx_note_unanswered(const char *src, const struct json_value *age,
                                bool *proof, bool *board, bool *cand)
 {
     bool unknown = age && age->type == JSON_NULL;
-    if (!src || !unknown)
+    /* A failed board observation can have a measured attempt duration.
+     * Proof and candidate absence remain unknown rather than measured. */
+    if (!src || (!unknown && strcmp(src, "fleet.board")))
         return;
     if (strcmp(src, "dev.proof.status") == 0)
         *proof = true;
@@ -499,6 +501,19 @@ static bool fmx_missing_ages_honest(const struct json_value *missing)
         fmx_note_unanswered(src, age, &proof, &board, &cand);
     }
     return proof && board && cand;
+}
+
+static bool fmx_missing_board_timed(const struct json_value *missing)
+{
+    for (size_t i = 0; missing && i < json_size(missing); i++) {
+        const struct json_value *row = json_at(missing, i);
+        const struct json_value *source = json_get(row, "source");
+        const struct json_value *age = json_get(row, "age_ms");
+        if (source && source->type == JSON_STR &&
+            !strcmp(json_get_str(source), "fleet.board"))
+            return age && age->type == JSON_INT && json_get_int(age) > 0;
+    }
+    return false;
 }
 
 /* Missing reason for a source, or "" when the source is not missing. */
@@ -3905,6 +3920,41 @@ static int fmx_t_carriage_case(int mode)
         fmx_end(&b);
         node_rpc_client_set_test_hook(fmx_no_node);
         fmx_restore();
+        PASS();
+    }
+_test_next:;
+    node_rpc_client_set_test_hook(fmx_no_node);
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_carriage_dht_unavailable(void)
+{
+    int failures = 0;
+    TEST("steer: failed DHT read with healthy board is unavailable, not a fault") {
+        struct fmx_call b;
+        fmx_isolate("carriage_dht_unavailable");
+        fmx_prime_mail();
+        fmx_sent_directive("2026-01-01T00:00:00Z", 7, "remote-box", "dht-missing-ref");
+        fmx_state_file("receive", "boardmail.refs", "out dht-missing-ref remote-box\n", true);
+        g_fmx_carriage_board =
+            "{\"ok\":true,\"carriage\":{\"peers\":[{\"peer\":\"457e56ca88d9\","
+            "\"last_skip_reason\":\"none\",\"pulls\":0}],\"push_out\":{\"skipped\":{}}}}";
+        g_fmx_carriage_identity = NULL;
+        g_fmx_carriage_calls = g_fmx_identity_calls = 0;
+        node_rpc_client_set_test_hook(fmx_carriage_fault_rpc);
+        ASSERT(fmx_brief_ok(&b));
+        const struct json_value *q = fmx_arr(&b, "directive_queue");
+        ASSERT(q && json_size(q) == 1);
+        ASSERT_STR_EQ(fmx_wstr(json_at(q, 0), "state"), "overdue");
+        ASSERT_EQ(fmx_dcount(&b, "carriage_blocked"), 0);
+        ASSERT_EQ(fmx_dcount(&b, "overdue"), 1);
+        ASSERT_STR_EQ(fmx_wstr(fmx_get(&b, "carriage"), "unavailable"),
+                      "DHT state read failed");
+        ASSERT(fmx_blocker_has(&b, "carriage evidence unavailable: DHT state read failed"));
+        ASSERT_EQ(g_fmx_carriage_calls, 1);
+        ASSERT_EQ(g_fmx_identity_calls, 1);
+        fmx_end(&b);
         PASS();
     }
 _test_next:;
@@ -9233,6 +9283,9 @@ static int fmx_compact_backlog(void)
 static int fmx_compact_long_refs(void)
 {
     int failures = 0;
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t fixed = {fmx_activity_monotonic_ns, fmx_activity_wall_ms, (void *)saved};
+    clock_set_default(&fixed);
     TEST("steer: compact history distinguishes long imported refs") {
         ASSERT(fmx_forward_setup("compact_long_refs"));
         char a[131], b[131];
@@ -9249,12 +9302,15 @@ static int fmx_compact_long_refs(void)
         ASSERT_STR_EQ(fmx_str(&full, "cursor_token"), fmx_str(&compact, "cursor_token"));
         fmx_end(&full); fmx_end(&compact); fmx_restore(); PASS();
     } _test_next:;
-    fmx_restore(); return failures;
+    clock_set_default(saved); fmx_restore(); return failures;
 }
 
 static int fmx_compact_result_variants(void)
 {
     int failures = 0;
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t fixed = {fmx_activity_monotonic_ns, fmx_activity_wall_ms, (void *)saved};
+    clock_set_default(&fixed);
     TEST("steer: compact pages retain result-ref variants and ignore collisions") {
         ASSERT(fmx_forward_setup("compact_result_variants"));
         fmx_seed_inbox("variant", "2026-09-20T00:00:00Z", 1, "a", "b", "directive", "work", "foo");
@@ -9277,7 +9333,7 @@ static int fmx_compact_result_variants(void)
         }
         fmx_restore(); PASS();
     } _test_next:;
-    fmx_restore(); return failures;
+    clock_set_default(saved); fmx_restore(); return failures;
 }
 
 static int fmx_compact_variant_budget(void)
@@ -9323,6 +9379,9 @@ static int fmx_compact_variant_budget(void)
 static int fmx_compact_variant_conflict(void)
 {
     int failures = 0;
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t fixed = {fmx_activity_monotonic_ns, fmx_activity_wall_ms, (void *)saved};
+    clock_set_default(&fixed);
     TEST("steer: compact variant replies retain historical conflicts") {
         ASSERT(fmx_forward_setup("compact_variant_conflict"));
         fmx_seed_inbox("old", "2026-09-20T00:00:00Z", 1, "a", "b", "directive", "attempt=1", "duel");
@@ -9341,7 +9400,7 @@ static int fmx_compact_variant_conflict(void)
         ASSERT_STR_EQ(fmx_str(&full, "cursor_token"), fmx_str(&compact, "cursor_token"));
         fmx_end(&full); fmx_end(&compact); fmx_restore(); PASS();
     } _test_next:;
-    fmx_restore(); return failures;
+    clock_set_default(saved); fmx_restore(); return failures;
 }
 
 #ifdef ZCL_TESTING
@@ -9357,6 +9416,9 @@ static int fmx_compact_empty_ref(void)
 {
     int failures = 0;
 #ifdef ZCL_TESTING
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t fixed = {fmx_activity_monotonic_ns, fmx_activity_wall_ms, (void *)saved};
+    clock_set_default(&fixed);
     TEST("steer: compact empty-ref directive hydrates matching history") {
         ASSERT(fmx_forward_setup("compact_empty_ref"));
         fmx_seed_inbox("empty", "2026-09-20T00:00:00Z", 1, "a", "b",
@@ -9375,6 +9437,7 @@ static int fmx_compact_empty_ref(void)
         fmx_end(&full); fmx_end(&compact); fmx_restore(); PASS();
     } _test_next:;
     zcl_fleet_steer_test_set_before_history_copy(NULL);
+    clock_set_default(saved);
 #endif
     fmx_restore(); return failures;
 }
@@ -9437,10 +9500,24 @@ static bool fmx_json_equal(const struct json_value *a, const struct json_value *
     return x && x < sizeof(left) && x == y && y < sizeof(right) && !strcmp(left, right);
 }
 
+#if defined(ZCL_TESTING) && defined(__linux__)
+static int64_t g_fmx_projection_wall_ms;
+static int64_t fmx_projection_wall_ms(void *self)
+{
+    (void)self;
+    return g_fmx_projection_wall_ms;
+}
+#endif
+
 static int fmx_compact_projection_warm(void)
 {
     int failures=0;
 #if defined(ZCL_TESTING) && defined(__linux__)
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t fixed = {fmx_activity_monotonic_ns, fmx_projection_wall_ms,
+                           (void *)saved};
+    g_fmx_projection_wall_ms = INT64_C(1789905600000);
+    clock_set_default(&fixed);
     TEST("steer: warm mail projection matches the native forward result") {
         ASSERT(fmx_forward_setup("projection_warm"));
         fmx_seed_inbox("warm","2026-09-20T00:00:00Z",1,"sender","agent","directive","one","warm-ref");
@@ -9448,12 +9525,21 @@ static int fmx_compact_projection_warm(void)
         char path[1200];
         ASSERT(snprintf(path,sizeof(path),"%s/z23/dev/mail/inbox.warm.jsonl",g_fmx_state)>0);
         ASSERT_EQ(chmod(path,0600),0);
-        struct fmx_call full,first,warm;
+        struct fmx_call full,first,warm,later;
         (void)dvm_projection_test_warm_hits(true);
         ASSERT(fmx_forward_page(&full,"0|",8,65536));
         ASSERT(fmx_compact_page(&first,"0|",65536));
         ASSERT_EQ(dvm_projection_test_warm_hits(false),0);
         ASSERT(fmx_projection_prepare());
+        /* A later observation has a later age even with identical mail.
+         * Compare paths only after returning to the same wall instant. */
+        g_fmx_projection_wall_ms += 1000;
+        ASSERT(fmx_compact_page(&later,"0|",65536));
+        ASSERT_EQ(fmx_wint(fmx_dir_reply(&later,"sender","warm-ref"),"sent_age_s"),
+                  fmx_wint(fmx_dir_reply(&full,"sender","warm-ref"),"sent_age_s") + 1);
+        ASSERT(!fmx_json_equal(fmx_get(&full,"changes"),fmx_get(&later,"changes")));
+        fmx_end(&later);
+        g_fmx_projection_wall_ms -= 1000;
         ASSERT(fmx_compact_page(&warm,"0|",65536));
         ASSERT(dvm_projection_test_warm_hits(false)>0);
         ASSERT(fmx_json_equal(fmx_get(&full,"changes"),fmx_get(&warm,"changes")));
@@ -9470,6 +9556,7 @@ static int fmx_compact_projection_warm(void)
         fmx_end(&full); fmx_end(&first); fmx_end(&warm); fmx_restore(); PASS();
     } _test_next:;
     zcl_alloc_fault_clear(); zcl_fleet_steer_test_set_before_history_copy(NULL);
+    clock_set_default(saved);
     fmx_restore();
 #endif
     return failures;
@@ -9626,6 +9713,9 @@ static int fmx_compact_equivalence(void)
 static int fmx_compact_lifecycle(void)
 {
     int failures = 0;
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t fixed = {fmx_activity_monotonic_ns, fmx_activity_wall_ms, (void *)saved};
+    clock_set_default(&fixed);
     TEST("steer: compact nonzero pages preserve historical conflicts") {
         ASSERT(fmx_forward_setup("compact_historical_conflict"));
         fmx_seed_inbox("history", "2026-09-20T00:00:00Z", 1, "oauth", "worker-b",
@@ -9651,6 +9741,7 @@ static int fmx_compact_lifecycle(void)
         fmx_end(&full); fmx_end(&compact);
         fmx_restore(); PASS();
     } _test_next:;
+    clock_set_default(saved);
     fmx_restore();
     return failures;
 }
@@ -9658,6 +9749,9 @@ static int fmx_compact_lifecycle(void)
 static int fmx_compact_cross_stream(void)
 {
     int failures = 0;
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t fixed = {fmx_activity_monotonic_ns, fmx_activity_wall_ms, (void *)saved};
+    clock_set_default(&fixed);
     TEST("steer: compact nonzero pages retain covered cross-stream replies") {
         ASSERT(fmx_forward_setup("compact_cross_stream_reply"));
         fmx_seed_inbox("a", "2026-09-20T00:00:02Z", 7, "worker-a", "oauth",
@@ -9679,6 +9773,7 @@ static int fmx_compact_cross_stream(void)
         fmx_end(&full); fmx_end(&compact);
         fmx_restore(); PASS();
     } _test_next:;
+    clock_set_default(saved);
     fmx_restore();
     return failures;
 }
@@ -11434,6 +11529,7 @@ static int fmx_reconcile_rows(struct fmx_call *b, const char *hist, const char *
     ASSERT_STR_EQ(fmx_wstr(task, "reason"), "exact_attempt_owner_dead");
     ASSERT(fmx_hist_bool(task, false));
     ASSERT(fmx_wnull(task, "attempt_age_s"));
+    ASSERT(fmx_missing_board_timed(fmx_arr(b, "missing")));
     ASSERT(fmx_missing_ages_honest(fmx_arr(b, "missing")));
     ASSERT_STR_EQ(fmx_wstr(task, "next_safe_command"), "fleet.steer.evidence");
     task = fmx_task_ref(b, "gated");
@@ -11593,9 +11689,30 @@ _test_next:
     return failures ? failures : 1;
 }
 
+static int64_t g_fmx_slow_offset;
+static int64_t fmx_slow_mono(void *self)
+{
+    const clock_iface_t *saved = self;
+    return saved->now_monotonic_ns(saved->self) + g_fmx_slow_offset;
+}
+
+static int64_t fmx_slow_wall(void *self)
+{
+    const clock_iface_t *saved = self;
+    return saved->now_wall_ms(saved->self);
+}
+
+static char *fmx_slow_no_node(const char *method, const char *params)
+{
+    g_fmx_slow_offset += INT64_C(10000000);
+    return fmx_no_node(method, params);
+}
+
 static int fmx_t_brief_reconcile(void)
 {
     int failures = 0;
+    const clock_iface_t *saved = clock_default();
+    clock_iface_t slow = {fmx_slow_mono, fmx_slow_wall, (void *)saved};
     static const char hist[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     static const char live[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -11656,6 +11773,9 @@ static int fmx_t_brief_reconcile(void)
         fmx_seed_inbox("peer", "2026-11-26T00:00:02Z", 12, "peer", "*",
                        "note", "cursor two", "cursor-two");
         fmx_seed_presence("A", "box-a.lan", 30, 13);
+        g_fmx_slow_offset = 0;
+        clock_set_default(&slow);
+        node_rpc_client_set_test_hook(fmx_slow_no_node);
         for (pass = 0; pass < 2; pass++) {
             failures += fmx_reconcile_once(hist, live);
             if (failures)
@@ -11711,6 +11831,8 @@ static int fmx_t_brief_reconcile(void)
     }
 
 _test_next:;
+    node_rpc_client_set_test_hook(fmx_no_node);
+    clock_set_default(saved);
     fmx_restore();
     return failures;
 }
@@ -12601,6 +12723,7 @@ int test_fleet_steer(void)
     failures += fmx_t_carriage_case(1);
     failures += fmx_t_carriage_case(2);
     failures += fmx_t_carriage_case(3);
+    failures += fmx_t_carriage_dht_unavailable();
     failures += fmx_t_carriage_full_board();
     failures += fmx_t_send_presence_default();
     failures += fmx_t_send_require_ready();
