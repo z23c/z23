@@ -8,12 +8,14 @@
 #include "config/boot_internal.h"
 #include "config/db_service.h"
 #include "controllers/sync_controller.h"
+#include "jobs/header_admit_adopt.h"
 #include "jobs/utxo_reorg_reconcile.h"
 #include "models/block.h"
 #include "models/database.h"
 #include "models/explorer_index.h"
 #include "models/op_return_index.h"
 #include "models/tx_index.h"
+#include "models/wallet_tx.h"
 #include "models/zslp_ledger.h"
 #include "services/explorer_unwind_service.h"
 #include "services/node_db_catchup_service.h"
@@ -22,8 +24,11 @@
 #include "storage/disk_block_io.h"
 #include "storage/progress_store.h"
 #include "util/util.h"
+#include "util/stage.h"
 #include "validation/main_state.h"
 #include "validation/process_block.h"
+#include "validation/process_block_invalidate.h"
+#include "znam/znam.h"
 #include <sqlite3.h>
 #include <errno.h>
 #include <stdatomic.h>
@@ -42,7 +47,8 @@ extern bool node_db_catchup_unwind_known_fork(
     else { printf("FAIL\n"); failures++; } \
 } while (0)
 
-enum { PU_COMMON, PU_LOSER1, PU_LOSER2, PU_WINNER1, PU_WINNER2, PU_COUNT };
+enum { PU_COMMON, PU_LOSER1, PU_LOSER2, PU_WINNER1, PU_WINNER2,
+       PU_WINNER3, PU_COUNT };
 
 struct pu_fixture {
     char dir[256], netdir[512], dbpath[640];
@@ -108,7 +114,8 @@ static bool pu_make_bodies(struct pu_fixture *f)
            pu_body(f, PU_LOSER1, 2, 1, f->index[PU_COMMON]) &&
            pu_body(f, PU_LOSER2, 3, 1, f->index[PU_LOSER1]) &&
            pu_body(f, PU_WINNER1, 2, 2, f->index[PU_COMMON]) &&
-           pu_body(f, PU_WINNER2, 3, 2, f->index[PU_WINNER1]);
+           pu_body(f, PU_WINNER2, 3, 2, f->index[PU_WINNER1]) &&
+           pu_body(f, PU_WINNER3, 4, 2, f->index[PU_WINNER2]);
 }
 
 static bool pu_open(struct pu_fixture *f, const char *tag)
@@ -158,7 +165,8 @@ static void pu_close(struct pu_fixture *f)
     SetDataDir("");
     ClearDataDirCache();
     chain_params_select(CHAIN_MAIN);
-    test_cleanup_tmpdir(f->dir);
+    if (f->dir[0] && test_rm_rf_recursive(f->dir) != 0)
+        fprintf(stderr, "projection unwind: fixture cleanup failed: %s\n", f->dir);
 }
 
 static bool pu_save_tx(struct node_db *ndb, const struct block *b,
@@ -256,6 +264,20 @@ static bool pu_no_losers(struct pu_fixture *f)
     return true;
 }
 
+static bool pu_adopt_heavier(struct pu_fixture *f)
+{
+    sqlite3 *db = progress_store_db();
+    arith_uint256_set_u64(&f->index[PU_LOSER2]->nChainWork, 3);
+    arith_uint256_set_u64(&f->index[PU_WINNER3]->nChainWork, 4);
+    f->ms.pindex_best_header = f->index[PU_WINNER3];
+    uint64_t before = header_admit_adoption_count();
+    return stage_table_ensure(db) && stage_set_named_cursor(db, "utxo_apply", 4) &&
+           active_chain_move_window_tip(&f->ms.chain_active, f->index[PU_LOSER2]) &&
+           header_admit_adopt_heavier_fork(&f->ms, db, 10) &&
+           header_admit_adoption_count() == before + 1 &&
+           active_chain_cached_tip(&f->ms.chain_active) == f->index[PU_COMMON];
+}
+
 static int pu_test_known_fork_and_import(void)
 {
     int failures = 0;
@@ -265,6 +287,7 @@ static int pu_test_known_fork_and_import(void)
     if (!opened) { pu_close(&f); return failures; }
     bool seeded = pu_seed(&f) &&
         pu_save_tx(&f.ndb, &f.blocks[PU_WINNER1], f.index[PU_WINNER1]) &&
+        pu_adopt_heavier(&f) &&
         pu_put_record(&f);
     struct db_tx_index before = {0}, after = {0};
     bool saved = seeded && db_tx_find(&f.ndb, f.blocks[PU_WINNER1].vtx[0].hash.data, &before);
@@ -283,6 +306,26 @@ static int pu_test_known_fork_and_import(void)
     return failures;
 }
 
+static bool pu_seed_wallet_tx(struct pu_fixture *f)
+{
+    uint8_t raw[] = {1};
+    struct db_wallet_tx tx = {.raw_tx = raw, .raw_tx_len = sizeof(raw),
+                              .has_block = true, .block_height = 2,
+                              .time_received = 1};
+    memcpy(tx.txid, f->blocks[PU_LOSER1].vtx[0].hash.data, 32);
+    memcpy(tx.block_hash, f->index[PU_LOSER1]->phashBlock->data, 32);
+    return db_wallet_tx_save(&f->ndb, &tx);
+}
+
+static bool pu_wallet_tx_still_confirmed(struct pu_fixture *f)
+{
+    struct db_wallet_tx tx = {0};
+    bool found = db_wallet_tx_find(&f->ndb, f->blocks[PU_LOSER1].vtx[0].hash.data, &tx);
+    bool confirmed = found && tx.has_block && tx.block_height == 2;
+    db_wallet_tx_free(&tx);
+    return confirmed;
+}
+
 static int pu_test_busy_retry(void)
 {
     int failures = 0;
@@ -290,13 +333,14 @@ static int pu_test_busy_retry(void)
     bool opened = pu_open(&f, "busy");
     PU_CHECK("busy fixture opens", opened);
     if (!opened) { pu_close(&f); return failures; }
-    bool ready = pu_seed(&f) && pu_put_record(&f);
+    bool ready = pu_seed(&f) && pu_seed_wallet_tx(&f) && pu_put_record(&f);
     explorer_unwind_test_set_guard_wait_ms(20);
     bool held = zslp_ledger_fold_try_begin();
     bool deferred = ready && held && !utxo_reorg_reconcile_consume(progress_store_db(), false);
     bool pending = false;
     PU_CHECK("busy preserves rows cursor and pending record", deferred &&
              pu_has_loser(&f) && node_db_sync_get_tip_height(&f.ndb) == 3 &&
+             pu_wallet_tx_still_confirmed(&f) &&
              utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
     if (held) zslp_ledger_fold_end();
     explorer_unwind_test_set_guard_wait_ms(-1);
@@ -386,6 +430,56 @@ static int pu_test_discovery_then_hook(void)
         utxo_reorg_reconcile_consume(progress_store_db(), false);
     PU_CHECK("known fork removes loser after discovery",
              consumed && pu_no_losers(&f) && node_db_sync_get_tip_height(&f.ndb) <= 1);
+    pu_close(&f);
+    return failures;
+}
+
+static int pu_test_discovery_then_known_same_fork(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    bool opened = pu_open(&f, "repeat-discovery");
+    PU_CHECK("repeat discovery fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    bool ready = pu_seed(&f) &&
+        active_chain_move_window_tip(&f.ms.chain_active, f.index[PU_WINNER2]);
+    bool healed = ready && node_db_catchup_service_rewind_stale_fork(
+        &f.ndb, &f.ms.chain_active, f.netdir);
+    PU_CHECK("discovery already unwound to real fork",
+             healed && pu_no_losers(&f) && node_db_sync_get_tip_height(&f.ndb) == 1);
+    bool consumed = healed && pu_put_record(&f) &&
+        utxo_reorg_reconcile_consume(progress_store_db(), false);
+    PU_CHECK("known-fork hook after discovery remains harmless",
+             consumed && pu_no_losers(&f) && node_db_sync_get_tip_height(&f.ndb) == 1);
+    pu_close(&f);
+    return failures;
+}
+
+static int pu_test_window_free_replay(void)
+{
+    int failures = 0;
+    struct pu_fixture f = {0};
+    bool opened = pu_open(&f, "replay");
+    PU_CHECK("window-free replay fixture opens", opened);
+    if (!opened) { pu_close(&f); return failures; }
+    uint8_t common_script[256], loser_script[256], zero[32] = {0};
+    size_t common_len = znam_build_register(common_script, sizeof(common_script),
+                                              "pucommon", ZNAM_TYPE_TADDR, "t1target");
+    size_t loser_len = znam_build_register(loser_script, sizeof(loser_script),
+                                             "pulosing", ZNAM_TYPE_TADDR, "t1target");
+    bool ready = common_len && loser_len && pu_seed(&f) &&
+        db_view_integrity_save(&f.ndb, 0, zero) &&
+        db_op_return_save(&f.ndb, f.blocks[PU_COMMON].vtx[0].hash.data, 1,
+                          common_script, common_len, false) &&
+        db_op_return_save(&f.ndb, f.blocks[PU_LOSER1].vtx[0].hash.data, 2,
+                          loser_script, loser_len, false) &&
+        active_chain_move_window_tip(&f.ms.chain_active, NULL) &&
+        pu_put_record(&f);
+    PU_CHECK("replay begins with common ancestor outside window",
+             ready && active_chain_cached_height(&f.ms.chain_active) == -1);
+    bool consumed = ready && utxo_reorg_reconcile_consume(progress_store_db(), false);
+    PU_CHECK("parent-linked common-prefix replay removes loser without window",
+             consumed && pu_no_losers(&f));
     pu_close(&f);
     return failures;
 }
@@ -610,7 +704,9 @@ int test_chain_reorg_projection_unwind(void)
 {
     return pu_test_known_fork_and_import() + pu_test_busy_retry() +
            pu_test_active_catchup() + pu_test_queued_projection() +
-           pu_test_discovery_then_hook() + pu_test_parity_after_winner() +
+           pu_test_discovery_then_hook() + pu_test_discovery_then_known_same_fork() +
+           pu_test_window_free_replay() +
+           pu_test_parity_after_winner() +
            pu_test_nonbusy_failure() + pu_test_direct_contract() +
            pu_test_discovery_cursor_race();
 }
