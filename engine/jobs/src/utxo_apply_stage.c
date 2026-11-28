@@ -687,8 +687,16 @@ static job_result_t ua_ironwood_wait_auth(struct ua_apply_work *w)
 static enum ua_apply_flow ua_prepare_ironwood(struct ua_apply_work *w, job_result_t *result)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
-    w->ironwood_active = profile && profile->id == CHAIN_RESEARCH_IRONWOOD;
-    if (!w->ironwood_active) return UA_APPLY_CONTINUE;
+    w->ironwood_active = false;
+    if (!profile) return UA_APPLY_CONTINUE;
+    enum utxo_ironwood_profile_route route = utxo_ironwood_profile_route(
+        profile, chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD), chain_params_get());
+    if (route != UTXO_IRONWOOD_PROFILE_REHEARSAL) {
+        *result = ua_ironwood_wait(w->next_h, "supported research profile");
+        stage_release_block_view(&w->owned, &w->handle, w->borrowed);
+        return UA_APPLY_DONE;
+    }
+    w->ironwood_active = true;
     memcpy(w->ironwood_genesis, profile->chain->consensus.hashGenesisBlock.data,
            sizeof w->ironwood_genesis);
     if (!w->blk->num_vtx || w->blk->num_vtx > MAX_BLOCK_TRANSACTIONS || !w->blk->vtx) {

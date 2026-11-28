@@ -135,10 +135,26 @@ static bool refusals(struct ironwood_fixture *f)
     f->parent.root[0] ^= 1;
     return r == UTXO_IRONWOOD_HISTORY_INCOMPLETE && !memcmp(&p, &saved, sizeof p);
 }
+static bool profile_route_cases(void)
+{
+    const struct chain_research_descriptor *r =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (!r || !r->chain) return false;
+    struct chain_research_descriptor unknown = *r;
+    unknown.id = (enum chain_research_profile)99;
+    struct chain_research_descriptor forged = *r;
+    return utxo_ironwood_profile_route(NULL, r, r->chain) == UTXO_IRONWOOD_PROFILE_PUBLIC &&
+        utxo_ironwood_profile_route(r, r, r->chain) == UTXO_IRONWOOD_PROFILE_REHEARSAL &&
+        utxo_ironwood_profile_route(&unknown, &unknown, unknown.chain) == UTXO_IRONWOOD_PROFILE_HOLD &&
+        utxo_ironwood_profile_route(&forged, r, forged.chain) == UTXO_IRONWOOD_PROFILE_HOLD &&
+        utxo_ironwood_profile_route(r, r, NULL) == UTXO_IRONWOOD_PROFILE_HOLD &&
+        utxo_ironwood_profile_route(r, NULL, r->chain) == UTXO_IRONWOOD_PROFILE_HOLD;
+}
+
 int test_utxo_apply_ironwood(void)
 {
-    struct ironwood_fixture f;
-    bool ok = fixture_init(&f) && initial_cases(&f) && payment_and_withdrawal(&f) && refusals(&f);
+    struct ironwood_fixture f = {0};
+    bool ok = profile_route_cases() && fixture_init(&f) && initial_cases(&f) && payment_and_withdrawal(&f) && refusals(&f);
     if (f.db && sqlite3_close(f.db) != SQLITE_OK) ok = false;
     return ok ? 0 : 1;
 }

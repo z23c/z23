@@ -3,6 +3,26 @@
 #ifndef ZCL_JOBS_UTXO_APPLY_IRONWOOD_H
 #define ZCL_JOBS_UTXO_APPLY_IRONWOOD_H
 #include "storage/ironwood_frontier_store.h"
+#include "chain/chainparams.h"
+/* Every non-NULL research profile enters the guarded reducer path.
+ * Unknown, forged or mismatched descriptors must hold before any fold. */
+enum utxo_ironwood_profile_route {
+    UTXO_IRONWOOD_PROFILE_PUBLIC,
+    UTXO_IRONWOOD_PROFILE_REHEARSAL,
+    UTXO_IRONWOOD_PROFILE_HOLD
+};
+static inline enum utxo_ironwood_profile_route utxo_ironwood_profile_route(
+    const struct chain_research_descriptor *selected,
+    const struct chain_research_descriptor *registered,
+    const struct chain_params *params)
+{
+    if (!selected) return UTXO_IRONWOOD_PROFILE_PUBLIC;
+    if (selected->id != CHAIN_RESEARCH_IRONWOOD || selected != registered ||
+        !selected->chain || selected->chain != params)
+        return UTXO_IRONWOOD_PROFILE_HOLD;
+    return UTXO_IRONWOOD_PROFILE_REHEARSAL;
+}
+
 struct block;
 struct block_index;
 /* The parent expectation must be carried from a previously committed fold,
