@@ -3,7 +3,8 @@
  * STARTING ("Looking for your node..."), NOT_FOUND (every searched folder
  * with its reason, never an empty list), REFUSED (host:port), AUTH (names
  * the credential source, never its value), WARMING and BAD_REPLY. Wording
- * names the node kind the user asked for. */
+ * names the node kind the user asked for. The status line is selectable
+ * so a click can copy it. */
 #include <stdio.h>
 #include <string.h>
 
@@ -67,7 +68,7 @@ void zw_screen_connect_build(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_PAD, 16);
     gui_attr(t, GUI_A_GAP, 12);
     gui_text_bind(t, "c_text", GS_BODY, "connect.text");
-    gui_flag(t, GUI_F_WRAP);
+    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     if (m->conn == ZW_CONN_WARMING && m->warm_percent >= 0) gui_progress(t, "c_progress", "connect.progress");
     if (m->conn != ZW_CONN_STARTING) {
         gui_box(t, "c_btns", GUI_ROW, GS_BODY);
