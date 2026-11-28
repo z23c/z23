@@ -1259,6 +1259,7 @@ DEVLOOP_INCLUDES = -Itools/dev
 # DEV_ONLY_SRCS split, because DEV_ONLY_SRCS is still linked (into the dev
 # binary) — filtering there would only move the duplicate-`main` link error.
 DEV_STANDALONE_SRCS = tools/dev/vendor_compiler_selftest.c \
+	tools/dev/ironwood_readiness.c \
 	tools/dev/ship_lane_guard.c \
 	tools/dev/ship_lane_guard_main.c \
 	tools/dev/ship_lane_guard_selftest.c \
