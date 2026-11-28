@@ -1469,7 +1469,7 @@ static int pu_test_discovery_cursor_race(void)
 int test_chain_reorg_projection_unwind(void);
 int test_chain_reorg_projection_unwind(void)
 {
-    return pgi_test_block_comparator() +
+    return pgi_test_block_comparator() + pgi_test_integration() +
            pu_test_known_fork_and_import() + pu_test_busy_retry() +
             pu_test_active_catchup() + pu_test_active_walk_order() +
             pu_test_live_walk_order() +
