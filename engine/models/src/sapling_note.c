@@ -885,6 +885,94 @@ bool db_sapling_note_clear_witness(struct node_db *ndb, const uint8_t txid[32],
     return ok;
 }
 
+struct sapling_witness_cursor {
+    uint8_t txid[32];
+    int64_t output_index;
+    bool started;
+};
+
+static bool sapling_witness_cursor_read(
+    sqlite3_stmt *s, struct sapling_witness_cursor *cursor)
+{
+    if (sqlite3_column_type(s, 0) != SQLITE_BLOB ||
+        sqlite3_column_bytes(s, 0) != 32 || !sqlite3_column_blob(s, 0) ||
+        sqlite3_column_type(s, 1) != SQLITE_INTEGER ||
+        sqlite3_column_int64(s, 1) < 0 ||
+        sqlite3_column_int64(s, 1) > UINT32_MAX)
+        return false;
+    memcpy(cursor->txid, sqlite3_column_blob(s, 0), 32);
+    cursor->output_index = sqlite3_column_int64(s, 1);
+    cursor->started = true;
+    return true;
+}
+
+static int sapling_next_witness(struct node_db *ndb, int height,
+                                struct sapling_witness_cursor *cursor)
+{
+    sqlite3_stmt *s = NULL;
+    const char *sql = cursor->started
+        ? "SELECT txid,output_index FROM wallet_sapling_notes"
+          " WHERE spent_txid IS NULL AND witness_data IS NOT NULL"
+          " AND witness_height>=?1 AND (txid,output_index)>(?2,?3)"
+          " ORDER BY txid,output_index LIMIT 1"
+        : "SELECT txid,output_index FROM wallet_sapling_notes"
+          " WHERE spent_txid IS NULL AND witness_data IS NOT NULL"
+          " AND witness_height>=?1 ORDER BY txid,output_index LIMIT 1";
+    int rc = sqlite3_prepare_v2(ndb->db, sql, -1, &s, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int(s, 1, height);
+    if (rc == SQLITE_OK && cursor->started)
+        rc = sqlite3_bind_blob(s, 2, cursor->txid, 32, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK && cursor->started)
+        rc = sqlite3_bind_int64(s, 3, cursor->output_index);
+    if (rc == SQLITE_OK) rc = AR_STEP_ROW_READONLY(s);
+    int result = -1;
+    if (rc == SQLITE_DONE) result = 0;
+    else if (rc == SQLITE_ROW && sapling_witness_cursor_read(s, cursor))
+        result = 1;
+    if (sqlite3_finalize(s) != SQLITE_OK) result = -1;
+    return result;
+}
+
+static int sapling_witness_txid_compare(const void *key, const void *item)
+{
+    const struct db_wallet_txid_ref *ref = item;
+    return memcmp(key, ref->txid, 32);
+}
+
+static bool sapling_clear_cursor_witness(
+    struct node_db *ndb, const struct sapling_witness_cursor *cursor)
+{
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_BOOL(ndb, s,
+        "UPDATE wallet_sapling_notes SET witness_data=NULL,witness_height=0"
+        " WHERE txid=? AND output_index=?");
+    bool bound = AR_BIND_BLOB(s, 1, cursor->txid, 32) == SQLITE_OK &&
+                 AR_BIND_INT(s, 2, cursor->output_index) == SQLITE_OK;
+    bool ok = bound && AR_STEP_DONE(s);
+    if (sqlite3_finalize(s) != SQLITE_OK) ok = false;
+    return ok;
+}
+
+bool db_sapling_note_clear_witnesses_from_except(
+    struct node_db *ndb, int from_height,
+    const struct db_wallet_txid_ref *excluded, size_t count)
+{
+    if (!ndb || !ndb->open || !ndb->db || (count && !excluded))
+        LOG_FAIL("sapling_note", "clear witnesses: invalid exclusions");
+    struct sapling_witness_cursor cursor = {0};
+    for (;;) {
+        int next = sapling_next_witness(ndb, from_height, &cursor);
+        if (next < 0)
+            LOG_FAIL("sapling_note", "clear witnesses: reading next note failed");
+        if (!next) return true;
+        if (count && bsearch(cursor.txid, excluded, count, sizeof(*excluded),
+                             sapling_witness_txid_compare))
+            continue;
+        if (!sapling_clear_cursor_witness(ndb, &cursor))
+            LOG_FAIL("sapling_note", "clear witnesses: update failed");
+    }
+}
+
 bool db_sapling_note_save_witness_and_nullifier(
     struct node_db *ndb, const uint8_t txid[32], uint32_t output_index,
     const uint8_t *witness_blob, size_t blob_len, int height,
@@ -1022,7 +1110,64 @@ bool db_sapling_note_delete_for_tx_at_height(struct node_db *ndb,
         AR_FINALIZE(s);
         if (!db_sapling_note_delete(ndb, txid, output_index))
             LOG_FAIL("sapling_note", "delete for transaction at height failed");
+        if (sqlite3_changes(ndb->db) == 0)
+            LOG_FAIL("sapling_note", "delete for transaction at height made no progress");
     }
+}
+
+static bool sapling_indices_grow(uint32_t **rows, size_t *capacity)
+{
+    size_t next = *capacity ? *capacity * 2 : 8;
+    if (next < *capacity || next > SIZE_MAX / sizeof(**rows)) return false;
+    void *grown = zcl_realloc(*rows, next * sizeof(**rows), "sapling note indices");
+    if (!grown) return false;
+    *rows = grown;
+    *capacity = next;
+    return true;
+}
+
+static bool sapling_indices_collect(sqlite3_stmt *s, uint32_t **rows,
+                                    size_t *used)
+{
+    size_t capacity = 0;
+    int rc;
+    while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW) {
+        int64_t value = sqlite3_column_int64(s, 0);
+        if (sqlite3_column_type(s, 0) != SQLITE_INTEGER ||
+            value < 0 || value > UINT32_MAX ||
+            (*used == capacity && !sapling_indices_grow(rows, &capacity)))
+            return false;
+        (*rows)[(*used)++] = (uint32_t)value;
+    }
+    return rc == SQLITE_DONE;
+}
+
+bool db_sapling_note_indices_at_height(struct node_db *ndb,
+    const uint8_t txid[32], int height, uint32_t **indices, size_t *count)
+{
+    if (!indices || !count)
+        LOG_FAIL("sapling_note", "note indices: missing outputs");
+    *indices = NULL;
+    *count = 0;
+    if (!ndb || !ndb->open || !ndb->db || !txid || height < 0)
+        LOG_FAIL("sapling_note", "note indices: invalid arguments");
+    sqlite3_stmt *s = NULL;
+    int rc = sqlite3_prepare_v2(ndb->db,
+        "SELECT output_index FROM wallet_sapling_notes"
+        " WHERE txid=? AND block_height=? ORDER BY output_index", -1, &s, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_blob(s, 1, txid, 32, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int(s, 2, height);
+    uint32_t *rows = NULL;
+    size_t used = 0;
+    bool ok = rc == SQLITE_OK && sapling_indices_collect(s, &rows, &used);
+    int final_rc = sqlite3_finalize(s);
+    if (!ok || final_rc != SQLITE_OK) {
+        free(rows);
+        LOG_FAIL("sapling_note", "note indices: read failed h=%d", height);
+    }
+    *indices = rows;
+    *count = used;
+    return true;
 }
 
 bool db_sapling_note_replace_all(struct node_db *ndb,

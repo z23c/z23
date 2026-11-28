@@ -14,10 +14,12 @@
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "script/script.h"
+#include "script/standard.h"
 #include "services/chain_activation_service.h"
 #include "services/chain_tip.h"
 #include "controllers/sync_controller.h"
 #include "models/wallet_tx.h"
+#include "wallet/wallet.h"
 #include "event/event.h"
 #include "services/reducer_ingest_service.h"
 #include "storage/progress_store.h"
@@ -1027,6 +1029,7 @@ _test_next:
 #define CRA_PARENT "x'2222222222222222222222222222222222222222222222222222222222222222'"
 #define CRA_OLD "x'3333333333333333333333333333333333333333333333333333333333333333'"
 #define CRA_NEW "x'4444444444444444444444444444444444444444444444444444444444444444'"
+#define CRA_OTHER "x'5555555555555555555555555555555555555555555555555555555555555555'"
 
 static bool cra_wallet_seed(struct node_db *ndb, const char *hash)
 {
@@ -1060,11 +1063,19 @@ static int cra_test_wallet_remined(void)
     ASSERT(place == DB_WALLET_TX_PLACE_THIS_BLOCK);
     ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
     ASSERT(cra_wallet_seed(&db, CRA_NEW));
+    const uint8_t witness[] = {1};
+    ASSERT(db_sapling_note_save_witness(&db, tx.hash.data, 0, witness, sizeof(witness), 2));
+    ASSERT(sqlite3_exec(db.db,
+        "INSERT INTO wallet_sapling_notes(txid,output_index,value,rcm,ivk,diversifier,pk_d,cm,nullifier,block_height,witness_data,witness_height)"
+        " VALUES(" CRA_OTHER ",0,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'03',1,x'01',2)",
+        NULL, NULL, NULL) == SQLITE_OK);
     place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE block_hash=" CRA_NEW) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX) == 1);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND witness_height=2 AND witness_data=x'01'") == 1);
+    ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_OTHER " AND witness_data IS NULL AND witness_height=0") == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE spent_txid=" CRA_TX) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE spent_txid=" CRA_TX) == 1);
     ASSERT(place == DB_WALLET_TX_PLACE_OTHER_BLOCK);
@@ -1111,23 +1122,83 @@ _test_next:
     return failures;
 }
 
-static int cra_no_row_at_height(bool sapling)
+static bool cra_seed_v6_owned_output(struct node_db *db, struct transaction *tx,
+                                     struct tx_out *output)
 {
-    int failures = 0;
-    struct node_db db = {0};
-    struct transaction tx = {.version = sapling ? 4 : 6};
-    struct block block = {.vtx = &tx, .num_vtx = 1};
-    bool keep[] = {false};
-    uint8_t old[32]; memset(old, 0x33, sizeof(old));
-    memset(tx.hash.data, 0x11, 32);
-    ASSERT(node_db_open(&db, ":memory:"));
+    struct wallet *wallet = calloc(1, sizeof(*wallet));
+    if (!wallet) return false;
+    wallet_init_zeroed(wallet);
+    struct privkey key;
+    struct pubkey pub = {0};
+    privkey_make_new(&key, true);
+    bool ok = privkey_get_pubkey(&key, &pub) &&
+              keystore_add_key(&wallet->keystore, &key);
+    struct tx_destination dest = {.type = DEST_KEY_ID};
+    dest.id.key = pubkey_get_id(&pub);
+    tx_out_set_null(output);
+    output->value = 1;
+    script_for_destination(&output->script_pub_key, &dest);
+    tx->overwintered = true;
+    tx->version_group_id = IRONWOOD_VERSION_GROUP_ID;
+    tx->vout = output;
+    tx->num_vout = 1;
+    bool ours = ok && wallet_is_mine(wallet, output);
+    if (ours)
+        (void)node_db_sync_wallet_tx(db, tx, wallet, 2);
+    ok = ours && db_wallet_utxo_count_for_tx(db, tx->hash.data) == 1;
+    wallet_free(wallet);
+    free(wallet);
+    return ok;
+}
+
+static bool cra_no_row_seed(struct node_db *db, struct transaction *tx,
+                            struct tx_out *output, bool sapling)
+{
+    if (!sapling && !cra_seed_v6_owned_output(db, tx, output)) return false;
     const char *sql = sapling
         ? "INSERT INTO wallet_sapling_notes(txid,output_index,value,rcm,ivk,diversifier,pk_d,cm,nullifier,block_height)"
           " VALUES(" CRA_TX ",0,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'01',2),"
           "(" CRA_TX ",1,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'02',3)"
         : "INSERT INTO wallet_utxos(txid,vout,value,address_hash,script,height) VALUES"
-          "(" CRA_TX ",0,1,zeroblob(20),x'01',2),(" CRA_TX ",1,1,zeroblob(20),x'01',3)";
-    ASSERT(sqlite3_exec(db.db, sql, NULL, NULL, NULL) == SQLITE_OK);
+          "(" CRA_TX ",1,1,zeroblob(20),x'01',3)";
+    return sqlite3_exec(db->db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static int cra_no_row_at_height(bool sapling)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    struct transaction tx = {.version = sapling ? 4 : 6};
+    struct tx_out output = {0};
+    struct block block = {.vtx = &tx, .num_vtx = 1};
+    struct wallet *wallet = NULL;
+    uint32_t *indices = NULL;
+    size_t count = 0;
+    bool keep[] = {false};
+    uint8_t old[32]; memset(old, 0x33, sizeof(old));
+    memset(tx.hash.data, 0x11, 32);
+    ASSERT(node_db_open(&db, ":memory:"));
+    ASSERT(cra_no_row_seed(&db, &tx, &output, sapling));
+    const uint8_t witness[] = {1};
+    if (sapling) {
+        ASSERT(db_sapling_note_save_witness(&db, tx.hash.data, 1, witness, sizeof(witness), 3));
+        wallet = calloc(1, sizeof(*wallet));
+        ASSERT(wallet != NULL);
+        wallet_init_zeroed(wallet);
+        wallet->sapling_notes = calloc(2, sizeof(*wallet->sapling_notes));
+        ASSERT(wallet->sapling_notes != NULL);
+        wallet->num_sapling_notes = wallet->sapling_notes_cap = 2;
+        for (size_t i = 0; i < 2; i++) {
+            wallet->sapling_notes[i].used = true;
+            wallet->sapling_notes[i].txid = tx.hash;
+            wallet->sapling_notes[i].output_index = (uint32_t)i;
+        }
+        ASSERT(db_sapling_note_indices_at_height(&db, tx.hash.data, 2, &indices, &count));
+        ASSERT(count == 1 && indices[0] == 0);
+        ASSERT(wallet_disconnect_transaction_selected(wallet, &tx, false, indices, count));
+        ASSERT(wallet->num_sapling_notes == 1 && wallet->sapling_notes[0].output_index == 1);
+        free(indices); indices = NULL;
+    }
     enum db_wallet_tx_place place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(place == DB_WALLET_TX_PLACE_ABSENT);
     ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
@@ -1137,11 +1208,22 @@ static int cra_no_row_at_height(bool sapling)
     ASSERT(cra_sql_scalar(db.db, sapling
         ? "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND block_height=3"
         : "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " AND height=3") == 1);
+    if (sapling)
+        ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND witness_height=3 AND witness_data=x'01'") == 1);
     ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    if (sapling) {
+        ASSERT(db_sapling_note_indices_at_height(&db, tx.hash.data, 2, &indices, &count));
+        ASSERT(count == 0);
+        ASSERT(wallet_disconnect_transaction_selected(wallet, &tx, false, indices, count));
+        ASSERT(wallet->num_sapling_notes == 1 && wallet->sapling_notes[0].output_index == 1);
+        ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND witness_height=3 AND witness_data=x'01'") == 1);
+    }
     ASSERT(cra_sql_scalar(db.db, sapling
         ? "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND block_height=3"
         : "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " AND height=3") == 1);
 _test_next:
+    free(indices);
+    if (wallet) { wallet_free(wallet); free(wallet); }
     if (db.open) node_db_close(&db);
     return failures;
 }

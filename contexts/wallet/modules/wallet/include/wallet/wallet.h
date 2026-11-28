@@ -526,6 +526,10 @@ int wallet_advance_confirmations(struct wallet *w, int new_best_height);
 bool wallet_disconnect_transaction(struct wallet *w,
                                    const struct transaction *tx,
                                    bool keep_pending);
+/* As above, but remove only the sorted Sapling output indices supplied. */
+bool wallet_disconnect_transaction_selected(struct wallet *w,
+    const struct transaction *tx, bool keep_pending,
+    const uint32_t *indices, size_t count);
 
 /* Lower confirmation depths and publish the exact post-disconnect H*.  Call
  * after every transaction in the disconnected segment has been handled. */

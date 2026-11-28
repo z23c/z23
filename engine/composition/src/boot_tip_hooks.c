@@ -211,10 +211,21 @@ static bool boot_restore_accept_tx(
 
 /* True when there is no live wallet or the retract succeeded. */
 static bool boot_restore_wallet_retract_tx(
-    struct boot_svc_ctx *svc, struct transaction *tx, bool keep_pending)
+    struct boot_svc_ctx *svc, struct transaction *tx, bool keep_pending,
+    enum db_wallet_tx_place place, int height)
 {
-    return !svc->wallet ||
-           wallet_disconnect_transaction(svc->wallet, tx, keep_pending);
+    if (!svc->wallet) return true;
+    if (place != DB_WALLET_TX_PLACE_ABSENT)
+        return wallet_disconnect_transaction(svc->wallet, tx, keep_pending);
+    uint32_t *indices = NULL;
+    size_t count = 0;
+    if (!db_sapling_note_indices_at_height(svc->node_db, tx->hash.data,
+                                            height, &indices, &count))
+        return false; /* raw-return-ok:model logs the failure */
+    bool ok = wallet_disconnect_transaction_selected(svc->wallet, tx, keep_pending,
+                                                      indices, count);
+    free(indices);
+    return ok;
 }
 
 /* True when there is no node db or the durable retract succeeded. */
@@ -296,11 +307,14 @@ static void boot_restore_disconnect_transactions(
             if (durable_ok) *durable_ok = false;
             continue;
         }
-        if (!boot_restore_wallet_retract_tx(svc, &blk->vtx[t], keep_pending[t])) {
+        enum db_wallet_tx_place place = places ? places[t] : DB_WALLET_TX_PLACE_THIS_BLOCK;
+        if (!boot_restore_wallet_retract_tx(svc, &blk->vtx[t], keep_pending[t],
+                                             place, index->nHeight)) {
             LOG_WARN("validation", "invalidate: live wallet retract failed h=%d tx=%zu",
                      index->nHeight, t);
             *complete = false;
             if (durable_ok) *durable_ok = false;
+            if (places) places[t] = DB_WALLET_TX_PLACE_ERROR;
         }
     }
     if (!boot_restore_node_db_retract(svc, blk, keep_pending, index->nHeight, places)) {

@@ -523,6 +523,11 @@ bool db_sapling_note_advance_witness_height(struct node_db *ndb,
  * from_height: it contains outputs of a block that is no longer on the chain.
  * Returns false on a database error. */
 bool db_sapling_note_clear_witnesses_from(struct node_db *ndb, int from_height);
+/* Leave notes of the sorted txid set untouched; the caller owns the write
+ * transaction and the stable set for the duration of this operation. */
+bool db_sapling_note_clear_witnesses_from_except(
+    struct node_db *ndb, int from_height,
+    const struct db_wallet_txid_ref *excluded, size_t count);
 /* Drop one note witness. */
 bool db_sapling_note_clear_witness(struct node_db *ndb, const uint8_t txid[32],
                                    uint32_t output_index);
@@ -546,6 +551,9 @@ bool db_sapling_note_delete_for_tx(struct node_db *ndb,
                                    const uint8_t txid[32]);
 bool db_sapling_note_delete_for_tx_at_height(struct node_db *ndb,
                                              const uint8_t txid[32], int height);
+/* Caller frees the sorted output indices; false leaves both outputs empty. */
+bool db_sapling_note_indices_at_height(struct node_db *ndb,
+    const uint8_t txid[32], int height, uint32_t **indices, size_t *count);
 bool db_sapling_note_replace_all(struct node_db *ndb,
                                  const struct db_sapling_note *rows,
                                  size_t count);

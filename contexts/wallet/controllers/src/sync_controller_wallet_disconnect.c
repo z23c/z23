@@ -8,6 +8,9 @@
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "util/log_macros.h"
+#include "util/safe_alloc.h"
+#include <stdlib.h>
+#include <string.h>
 
 struct wallet_disconnect_block_ctx {
     const struct block *blk;
@@ -83,6 +86,37 @@ static bool wallet_disconnect_one(struct node_db *ndb,
     return true;
 }
 
+static int wallet_disconnect_txid_compare(const void *a, const void *b)
+{
+    return memcmp(((const struct db_wallet_txid_ref *)a)->txid,
+                  ((const struct db_wallet_txid_ref *)b)->txid, 32);
+}
+
+static bool wallet_disconnect_clear_witnesses(
+    struct node_db *ndb, struct wallet_disconnect_block_ctx *ctx)
+{
+    if (!ctx->places) return db_sapling_note_clear_witnesses_from(ndb, ctx->height);
+    size_t count = 0;
+    for (size_t i = 0; i < ctx->blk->num_vtx; i++) {
+        if (ctx->places[i] == DB_WALLET_TX_PLACE_ERROR)
+            LOG_FAIL("sync", "wallet disconnect witness guard failed tx=%zu", i);
+        if (ctx->places[i] != DB_WALLET_TX_PLACE_THIS_BLOCK) count++;
+    }
+    if (!count) return db_sapling_note_clear_witnesses_from(ndb, ctx->height);
+    struct db_wallet_txid_ref *excluded = zcl_calloc(
+        count, sizeof(*excluded), "wallet disconnect witness exclusions");
+    if (!excluded) return false; /* raw-return-ok:allocation logged */
+    size_t n = 0;
+    for (size_t i = 0; i < ctx->blk->num_vtx; i++)
+        if (ctx->places[i] != DB_WALLET_TX_PLACE_THIS_BLOCK)
+            memcpy(excluded[n++].txid, ctx->blk->vtx[i].hash.data, 32);
+    qsort(excluded, count, sizeof(*excluded), wallet_disconnect_txid_compare);
+    bool ok = db_sapling_note_clear_witnesses_from_except(
+        ndb, ctx->height, excluded, count);
+    free(excluded);
+    return ok;
+}
+
 static bool wallet_disconnect_block_write(struct node_db *ndb, void *opaque)
 {
     struct wallet_disconnect_block_ctx *ctx = opaque;
@@ -96,7 +130,7 @@ static bool wallet_disconnect_block_write(struct node_db *ndb, void *opaque)
 
     /* Witnesses that already contain this block (or a later one) describe a
      * chain that no longer exists; the tip path rebuilds them. */
-    if (!db_sapling_note_clear_witnesses_from(ndb, ctx->height))
+    if (!wallet_disconnect_clear_witnesses(ndb, ctx))
         LOG_FAIL("sync", "wallet disconnect witness clear failed h=%d",
                  ctx->height);
     for (size_t i = 0; i < ctx->blk->num_vtx; i++) {

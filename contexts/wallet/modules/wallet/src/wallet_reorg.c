@@ -68,13 +68,26 @@ bool wallet_get_tx_copy(const struct wallet *w, const struct uint256 *hash,
     return true;
 }
 
-static void wallet_remove_sapling_notes_for_txid(struct wallet *w,
-                                                 const struct uint256 *txid)
+static bool wallet_note_index_selected(uint32_t index,
+                                       const uint32_t *indices, size_t count)
+{
+    size_t lo = 0, hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (indices[mid] < index) lo = mid + 1; else hi = mid;
+    }
+    return lo < count && indices[lo] == index;
+}
+
+static void wallet_remove_sapling_notes_for_txid(
+    struct wallet *w, const struct uint256 *txid, bool selected,
+    const uint32_t *indices, size_t count)
 {
     size_t ni = 0;
     while (ni < w->num_sapling_notes) {
         struct sapling_received_note *note = &w->sapling_notes[ni];
-        if (!note->used || !uint256_eq(&note->txid, txid)) {
+        if (!note->used || !uint256_eq(&note->txid, txid) ||
+            (selected && !wallet_note_index_selected(note->output_index, indices, count))) {
             ni++;
             continue;
         }
@@ -117,16 +130,16 @@ static void wallet_erase_wallet_tx_entry(struct wallet *w,
         w->num_wallet_tx--;
 }
 
-bool wallet_disconnect_transaction(struct wallet *w,
-                                   const struct transaction *tx,
-                                   bool keep_pending)
+static bool wallet_disconnect_transaction_impl(struct wallet *w,
+    const struct transaction *tx, bool keep_pending, bool selected,
+    const uint32_t *indices, size_t count)
 {
-    if (!w || !tx)
+    if (!w || !tx || (selected && count && !indices))
         LOG_RETURN(false, "wallet",
                    "disconnect_transaction: NULL wallet or tx");
     zcl_mutex_lock(&w->cs);
 
-    wallet_remove_sapling_notes_for_txid(w, &tx->hash);
+    wallet_remove_sapling_notes_for_txid(w, &tx->hash, selected, indices, count);
 
     size_t idx = wallet_find_slot_internal(w, &tx->hash);
     if (idx >= MAX_WALLET_TX) {
@@ -147,6 +160,20 @@ bool wallet_disconnect_transaction(struct wallet *w,
     wallet_erase_wallet_tx_entry(w, wtx);
     zcl_mutex_unlock(&w->cs);
     return true;
+}
+
+bool wallet_disconnect_transaction(struct wallet *w,
+                                   const struct transaction *tx,
+                                   bool keep_pending)
+{
+    return wallet_disconnect_transaction_impl(w, tx, keep_pending, false, NULL, 0);
+}
+
+bool wallet_disconnect_transaction_selected(struct wallet *w,
+    const struct transaction *tx, bool keep_pending,
+    const uint32_t *indices, size_t count)
+{
+    return wallet_disconnect_transaction_impl(w, tx, keep_pending, true, indices, count);
 }
 
 int wallet_rewind_confirmations(struct wallet *w, int new_best_height)
