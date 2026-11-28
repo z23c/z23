@@ -38,6 +38,11 @@ static struct boot_svc_ctx *g_dht_svc;
 static uint64_t g_dht_generation;
 static uint64_t g_last_create_attempt_mono;
 static bool g_create_in_progress;
+#ifdef ZCL_TESTING
+static struct vcs_zcode_dht_service *(*g_test_retry_create)(
+    void *, struct vcs_zcode_dht_time);
+static void *g_test_retry_context;
+#endif
 /* Episode flag for NONE-class scoring calls: set while a logged episode is
  * open, cleared by the next accepted frame. */
 static _Atomic bool dht_score_none_logged;
@@ -220,7 +225,13 @@ static void dht_ensure_periodic(struct msg_processor *mp,
 
   /* Identity files, contacts.v2, database checks, and ancestry validation all
    * execute here with the global DHT mutex released. */
-  struct vcs_zcode_dht_service *created = dht_create(mp, svc, now);
+  struct vcs_zcode_dht_service *created;
+#ifdef ZCL_TESTING
+  if (g_test_retry_create)
+    created = g_test_retry_create(g_test_retry_context, now);
+  else
+#endif
+    created = dht_create(mp, svc, now);
   struct vcs_zcode_dht_service *retired = NULL;
   dht_lock();
   if (created && g_dht_generation == expected_generation) {
@@ -942,6 +953,17 @@ void boot_zcode_dht_shutdown(void) {
 }
 
 #ifdef ZCL_TESTING
+void boot_zcode_dht_test_retry(
+    struct vcs_zcode_dht_service *(*create)(void *, struct vcs_zcode_dht_time),
+    void *context, struct msg_processor *mp, struct boot_svc_ctx *svc,
+    struct vcs_zcode_dht_time now) {
+  g_test_retry_create = create;
+  g_test_retry_context = context;
+  dht_ensure_periodic(mp, svc, now);
+  g_test_retry_create = NULL;
+  g_test_retry_context = NULL;
+}
+
 /* Lend a caller-owned service to the composition wrappers without a
  * msg_processor, and capture the outbound wake instead of ticking the
  * supervisor. NULL/NULL detaches both; the caller still frees the service. */

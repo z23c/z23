@@ -1023,6 +1023,9 @@ static void tick_start_probes(struct vcs_zcode_dht_service *s,
 
 void vcs_zcode_dht_service_tick(struct vcs_zcode_dht_service *s,
                                 struct vcs_zcode_dht_time now) {
+  vcs_zcode_dht_service_lifecycle_tick(s, now, tick_expire_queries,
+                                       tick_expire_pending,
+                                       dht_service_delegation_verified);
   if (!s || !s->enabled)
     return;
   vcs_zcode_dht_service_expire_unauthenticated(s, now);

@@ -9,8 +9,10 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "chain/chain.h"
+#include "chain/chainparams.h"
 #include "core/uint256.h"
 #include "config/boot_zcode_dht.h"
+#include "config/boot_zcode_dht_access.h"
 #include "config/boot_zcode_dht_frame_auth.h"
 #include "config/boot_zcode_dht_record_kind.h"
 #include "crypto/ed25519.h"
@@ -18,6 +20,7 @@
 #include "keys/key.h"
 #include "keys/pubkey.h"
 #include "net/net.h"
+#include "net/msgprocessor.h"
 #include "rpc/server.h"
 #include "services/metaverse_space_scout_service.h"
 #include "services/metaverse_space_service.h"
@@ -1309,9 +1312,10 @@ static int test_publication_monotonic_retry(void) {
     vcs_zcode_dht_service_status(service, &status);
     ASSERT_EQ(status.active_publications, 0);
 
-    /* Delegation expiry makes renewal fail and arms a 30-second monotonic
-     * retry. Neither a huge forward wall jump nor a backward jump may make
-     * that queue run early. */
+    /* The near-expiry delegation makes renewal fail and arms a 30-second
+     * monotonic retry. Jump backward and then far forward while remaining
+     * before expiry: neither wall jump may run that queue early. Crossing
+     * expiry itself disables the service and is tested separately. */
     now.wall_unix = 89999;
     now.monotonic_s = 1100;
     vcs_zcode_dht_service_tick(service, now);
@@ -1321,7 +1325,7 @@ static int test_publication_monotonic_retry(void) {
     ASSERT_EQ(retry_view.next_attempt_mono, 1130);
     vcs_zcode_dht_service_status(service, &status);
     ASSERT_EQ(status.active_publications, 0);
-    now.wall_unix = 900000;
+    now.wall_unix = 1;
     now.monotonic_s = 1101;
     vcs_zcode_dht_service_tick(service, now);
     ASSERT(vcs_zcode_dht_service_test_publication_retry(
@@ -1329,7 +1333,7 @@ static int test_publication_monotonic_retry(void) {
     ASSERT_EQ(retry_view.next_attempt_mono, 1130);
     vcs_zcode_dht_service_status(service, &status);
     ASSERT_EQ(status.active_publications, 0);
-    now.wall_unix = 1;
+    now.wall_unix = 89999;
     now.monotonic_s = 1129;
     vcs_zcode_dht_service_tick(service, now);
     ASSERT(vcs_zcode_dht_service_test_publication_retry(
@@ -1337,6 +1341,7 @@ static int test_publication_monotonic_retry(void) {
     ASSERT_EQ(retry_view.next_attempt_mono, 1130);
     vcs_zcode_dht_service_status(service, &status);
     ASSERT_EQ(status.active_publications, 0);
+    now.wall_unix = 1;
     now.monotonic_s = 1130;
     vcs_zcode_dht_service_tick(service, now);
     ASSERT(vcs_zcode_dht_service_test_publication_retry(
@@ -6263,8 +6268,253 @@ _test_next:
   return failures;
 }
 
+struct retry_fixture {
+  const char *dir;
+  uint8_t genesis[32], noise[32];
+};
+
+void boot_zcode_dht_test_retry(
+    struct vcs_zcode_dht_service *(*create)(void *, struct vcs_zcode_dht_time),
+    void *context, struct msg_processor *mp, struct boot_svc_ctx *svc,
+    struct vcs_zcode_dht_time now);
+
+static struct vcs_zcode_dht_service *retry_fixture_create(
+    void *context, struct vcs_zcode_dht_time now) {
+  struct retry_fixture *f = context;
+  return fixture_service_at(f->dir, f->genesis, f->noise, now.wall_unix);
+}
+
+struct retry_observation {
+  struct vcs_zcode_dht_time now;
+  struct vcs_zcode_dht_service_status status;
+  uint64_t expiry;
+};
+
+static void retry_tick_service(struct vcs_zcode_dht_service *s, void *context) {
+  struct retry_observation *o = context;
+  vcs_zcode_dht_service_tick(s, o->now);
+}
+
+static void retry_observe(struct vcs_zcode_dht_service *s, void *context) {
+  struct retry_observation *o = context;
+  vcs_zcode_dht_service_status(s, &o->status);
+  o->expiry = s->delegation.doc.expiry;
+}
+
+static bool retry_write_delegation(struct retry_fixture *f, uint64_t now,
+                                   uint64_t expiry, bool wrong_network) {
+  uint8_t seed[32], online[32], master[32], beacon[32], genesis[32];
+  char error[160];
+  memset(master, 0x61, sizeof(master));
+  memset(beacon, 0x44, sizeof(beacon));
+  memcpy(genesis, f->genesis, sizeof(genesis));
+  if (wrong_network)
+    genesis[0] ^= 1;
+  if (!vcs_zcode_dht_online_key_load(f->dir, seed, online, error,
+                                     sizeof(error)))
+    return false;
+  struct vcs_zcode_dht_delegation d;
+  bool ok = vcs_zcode_dht_delegation_sign(
+                &d, genesis, online, f->noise, 120, beacon, now, expiry, 2,
+                master) == VCS_ZCODE_DHT_DELEGATION_OK &&
+            vcs_zcode_dht_delegation_save(f->dir, &d, error, sizeof(error));
+  memory_cleanse(seed, sizeof(seed));
+  memory_cleanse(master, sizeof(master));
+  return ok;
+}
+
+static int test_retry_after_own_expiry(void) {
+  int failures = 0;
+  TEST("zcode dht service: retry loads renewal after live expiry") {
+    char dir[] = "/tmp/zcl_dht_retry_expiry_XXXXXX";
+    ASSERT(mkdtemp(dir) != NULL);
+    struct retry_fixture f = {.dir = dir};
+    memset(f.genesis, 0x11, sizeof(f.genesis));
+    memset(f.noise, 0x22, sizeof(f.noise));
+    ASSERT(fixture_identity(dir, 0x61, f.genesis, f.noise));
+    struct chain_params params = {0};
+    memcpy(params.consensus.hashGenesisBlock.data, f.genesis, 32);
+    struct msg_processor mp = {.params = &params};
+    struct retry_observation initial = {.now = test_time(90000)}, expired = {0},
+                             waiting = {0},
+                             renewed = {.now = test_time(180000)}, invalid = {0};
+    boot_zcode_dht_shutdown();
+    boot_zcode_dht_test_retry(retry_fixture_create, &f, &mp, NULL,
+                              test_time(1000));
+    ASSERT(boot_zcode_dht_service_apply(retry_observe, &initial));
+    ASSERT(boot_zcode_dht_service_apply(retry_tick_service, &initial));
+    boot_zcode_dht_test_retry(retry_fixture_create, &f, &mp, NULL,
+                              test_time(90000));
+    ASSERT(boot_zcode_dht_service_apply(retry_observe, &expired));
+    ASSERT(retry_write_delegation(&f, 90000, 180000, false));
+    boot_zcode_dht_test_retry(retry_fixture_create, &f, &mp, NULL,
+                              test_time(90004));
+    ASSERT(boot_zcode_dht_service_apply(retry_observe, &waiting));
+    boot_zcode_dht_test_retry(retry_fixture_create, &f, &mp, NULL,
+                              test_time(90005));
+    ASSERT(boot_zcode_dht_service_apply(retry_observe, &renewed));
+    ASSERT(boot_zcode_dht_service_apply(retry_tick_service, &renewed));
+    ASSERT(retry_write_delegation(&f, 180000, 270000, true));
+    boot_zcode_dht_test_retry(retry_fixture_create, &f, &mp, NULL,
+                              test_time(180005));
+    ASSERT(boot_zcode_dht_service_apply(retry_observe, &invalid));
+    boot_zcode_dht_shutdown();
+    cleanup_fixture(dir);
+    ASSERT_EQ(renewed.expiry, 180000);
+    ASSERT(!expired.status.enabled);
+    ASSERT_STR_EQ(expired.status.disabled_reason, "DELEGATION_expired");
+    ASSERT(!waiting.status.enabled);
+    ASSERT_EQ(waiting.expiry, 90000);
+    ASSERT(renewed.status.enabled);
+    ASSERT(memcmp(initial.status.local_node_id, renewed.status.local_node_id,
+                  32) == 0);
+    ASSERT(!invalid.status.enabled);
+    ASSERT_STR_EQ(invalid.status.disabled_reason, "DELEGATION_wrong-network");
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
+static int test_own_delegation_expires_during_tick(void) {
+  int failures = 0;
+  TEST("zcode dht service: own delegation expires during tick") {
+    char dir[] = "/tmp/zcl_dht_tick_expiry_XXXXXX";
+    ASSERT(mkdtemp(dir) != NULL);
+    uint8_t genesis[32], noise[32];
+    memset(genesis, 0x11, sizeof(genesis));
+    memset(noise, 0x22, sizeof(noise));
+    ASSERT(fixture_identity(dir, 0x61, genesis, noise));
+    struct vcs_zcode_dht_service *s = fixture_service(dir, genesis, noise);
+    ASSERT(s != NULL);
+    vcs_zcode_dht_service_tick(s, test_time(1001));
+    ASSERT(vcs_zcode_dht_service_enabled(s));
+    s->lookups[0].used = true;
+    s->lookups[0].id = 42;
+    s->lookups[0].queries_pending = 1;
+    s->queries[0].used = true;
+    s->queries[0].kind = QUERY_LOOKUP;
+    s->queries[0].lookup_id = 42;
+    s->queries[0].deadline_mono = 90099;
+    s->table->pending[0].active = true;
+    s->table->pending[0].state = VCS_ZCODE_DHT_PROBE_IN_FLIGHT;
+    s->table->pending[0].deadline_mono = 90099;
+    memset(s->table->pending[0].victim_node_id, 0x33, 32);
+    s->table->pending_count = 1;
+    s->queries[1].used = true;
+    s->queries[1].kind = QUERY_PROBE;
+    s->queries[1].deadline_mono = 90099;
+    memcpy(s->queries[1].victim, s->table->pending[0].victim_node_id, 32);
+    s->outbound[0].used = true;
+    s->outbound[0].len = 1;
+    s->outbound_count = 1;
+    vcs_zcode_dht_service_tick(s, test_time(90000));
+    ASSERT(!vcs_zcode_dht_service_enabled(s));
+    struct vcs_zcode_dht_service_status status;
+    vcs_zcode_dht_service_status(s, &status);
+    ASSERT_STR_EQ(status.disabled_reason, "DELEGATION_expired");
+    ASSERT_STR_EQ(status.last_error, "local delegation verification failed");
+    ASSERT(!s->queries[0].used);
+    ASSERT(!s->queries[1].used);
+    ASSERT_EQ(vcs_zcode_dht_table_probe_transition_count(
+                  s->table, VCS_ZCODE_DHT_PROBE_EXPIRED), 1);
+    struct vcs_zcode_dht_lookup_result lookup;
+    ASSERT(vcs_zcode_dht_service_lookup_poll(s, 42, test_time(90000), &lookup));
+    ASSERT_EQ(lookup.termination,
+              VCS_ZCODE_DHT_TERMINATION_NO_AUTHENTICATED_RESULT);
+    uint8_t wire[VCS_ZCODE_DHT_MAX_FRAME_BYTES];
+    size_t len = 0;
+    uint64_t peer = 0;
+    ASSERT(!vcs_zcode_dht_service_next_outbound(
+        s, 0, &peer, wire, sizeof(wire), &len));
+    vcs_zcode_dht_service_free(s, test_time(90000));
+    cleanup_fixture(dir);
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
+static unsigned count_log_lines(FILE *file, const char *needle,
+                                const char *expiry) {
+  char line[1024];
+  unsigned count = 0;
+  fflush(file);
+  rewind(file);
+  while (fgets(line, sizeof(line), file))
+    if (strstr(line, " WARN ") && strstr(line, needle) &&
+        strstr(line, expiry) && strstr(line, "zcode.network.delegate"))
+      count++;
+  return count;
+}
+
+static int test_own_delegation_warnings(void) {
+  int failures = 0;
+  TEST("zcode dht service: deadline warnings are once per loaded document") {
+    char dir[] = "/tmp/zcl_dht_warning_XXXXXX";
+    ASSERT(mkdtemp(dir) != NULL);
+    uint8_t genesis[32], noise[32];
+    memset(genesis, 0x11, sizeof(genesis));
+    memset(noise, 0x22, sizeof(noise));
+    ASSERT(fixture_identity(dir, 0x61, genesis, noise));
+    struct vcs_zcode_dht_service *s = fixture_service(dir, genesis, noise);
+    ASSERT(s != NULL);
+    FILE *capture = tmpfile();
+    ASSERT(capture != NULL);
+    int saved = dup(STDERR_FILENO);
+    ASSERT(saved >= 0);
+    ASSERT(dup2(fileno(capture), STDERR_FILENO) >= 0);
+    vcs_zcode_dht_service_tick(s, test_time(3599));
+    unsigned before = count_log_lines(capture, "within 24h", "90000");
+    fseek(capture, 0, SEEK_END);
+    vcs_zcode_dht_service_tick(s, test_time(3600));
+    vcs_zcode_dht_service_tick(s, test_time(3601));
+    unsigned day = count_log_lines(capture, "within 24h", "90000");
+    fseek(capture, 0, SEEK_END);
+    vcs_zcode_dht_service_tick(s, test_time(86400));
+    vcs_zcode_dht_service_tick(s, test_time(86401));
+    unsigned hour = count_log_lines(capture, "within 1h", "90000");
+    fseek(capture, 0, SEEK_END);
+    vcs_zcode_dht_service_tick(s, test_time(90000));
+    vcs_zcode_dht_service_tick(s, test_time(90001));
+    unsigned expired = count_log_lines(capture, "delegation expired at",
+                                       "90000");
+    vcs_zcode_dht_service_free(s, test_time(90001));
+    struct retry_fixture f = {.dir = dir};
+    memcpy(f.genesis, genesis, 32);
+    memcpy(f.noise, noise, 32);
+    bool wrote = retry_write_delegation(&f, 90001, 180000, false);
+    s = wrote ? fixture_service_at(dir, genesis, noise, 90001) : NULL;
+    fseek(capture, 0, SEEK_END);
+    if (s) {
+      vcs_zcode_dht_service_tick(s, test_time(93600));
+      vcs_zcode_dht_service_tick(s, test_time(93601));
+    }
+    unsigned renewed_day = count_log_lines(capture, "within 24h", "180000");
+    fflush(stderr);
+    int restored = dup2(saved, STDERR_FILENO);
+    close(saved);
+    fclose(capture);
+    vcs_zcode_dht_service_free(s, test_time(93601));
+    cleanup_fixture(dir);
+    ASSERT(restored >= 0);
+    ASSERT_EQ(before, 0);
+    ASSERT_EQ(day, 1);
+    ASSERT_EQ(hour, 1);
+    ASSERT_EQ(expired, 1);
+    ASSERT(wrote);
+    ASSERT_EQ(renewed_day, 1);
+    PASS();
+  }
+_test_next:
+  return failures;
+}
+
 int test_zcode_dht_service(void) {
   int failures = test_disabled_diagnostics();
+  failures += test_own_delegation_expires_during_tick();
+  failures += test_retry_after_own_expiry();
+  failures += test_own_delegation_warnings();
   failures += test_signed_record_storage_denial(VCS_ZCODE_SOVEREIGNTY_STORE);
   failures += test_signed_record_storage_denial(VCS_ZCODE_SOVEREIGNTY_INDEX);
   failures += test_own_delegation_expired_names_blocker();

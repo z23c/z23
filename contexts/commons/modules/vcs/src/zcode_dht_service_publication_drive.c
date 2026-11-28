@@ -441,7 +441,7 @@ void publication_drive(struct vcs_zcode_dht_service *service,
 void vcs_zcode_dht_service_publication_schedule(
     struct vcs_zcode_dht_service *service, struct vcs_zcode_dht_time now)
 {
-  if (!service || !service->enabled)
+  if (!service || !service->enabled || service->delegation_stopping)
     return;
   for (size_t i = 0; i < VCS_ZCODE_DHT_SERVICE_MAX_PUBLICATIONS; i++)
     if (service->publications[i].used)

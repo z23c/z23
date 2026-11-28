@@ -255,7 +255,7 @@ static bool lookup_launch_ready_query(struct vcs_zcode_dht_service *s,
 
 void vcs_zcode_dht_lookup_schedule(struct vcs_zcode_dht_service *s,
                                    struct vcs_zcode_dht_time now) {
-  if (!s || !s->enabled)
+  if (!s || !s->enabled || s->delegation_stopping)
     return;
   while (active_query_count(s) < VCS_ZCODE_DHT_SERVICE_MAX_ACTIVE_QUERIES) {
     bool launched = false;
