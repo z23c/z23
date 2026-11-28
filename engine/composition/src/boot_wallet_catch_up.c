@@ -11,6 +11,8 @@
 #include "util/log_macros.h"
 #include "util/util.h"
 #include "core/utiltime.h"
+#include "jobs/utxo_reorg_reconcile.h"
+#include "storage/progress_store.h"
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -268,6 +270,13 @@ static bool boot_wallet_birthday_prepare(struct wallet *w,
 int boot_wallet_boot_catch_up(struct wallet *w, const struct active_chain *chain,
                               const char *datadir, struct node_db *ndb)
 {
+    if (utxo_reorg_reconcile_blocks_finalize(progress_store_db())) {
+        zcl_mutex_lock(&w->cs);
+        (void)wallet_note_scan_gap_locked(w, w->best_block_height);
+        zcl_mutex_unlock(&w->cs);
+        LOG_WARN("wallet", "boot catch-up deferred while reorg reconciliation is pending");
+        return -1;
+    }
     if (!boot_wallet_birthday_prepare(w, chain, ndb))
         return -1;
     return boot_wallet_catch_up(w, chain, datadir, NULL);

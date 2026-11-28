@@ -124,7 +124,7 @@ bool utxo_reorg_reconcile_blocks_restore(sqlite3 *db)
     return blocked;
 }
 
-bool utxo_reorg_reconcile_consume(sqlite3 *db)
+bool utxo_reorg_reconcile_consume(sqlite3 *db, bool relay)
 {
     struct utxo_reorg_record r;
     bool found = false;
@@ -135,7 +135,7 @@ bool utxo_reorg_reconcile_consume(sqlite3 *db)
     void *context = g_context;
     pthread_mutex_unlock(&g_lock);
     if (ok && found && hook) {
-        ok = hook(&r, context);
+        ok = hook(&r, context, relay);
         /* A pending record prevents any writer from replacing this one. */
         if (ok) ok = progress_meta_delete(db, REORG_KEY);
         static struct log_throttle throttle = LOG_THROTTLE_INIT;

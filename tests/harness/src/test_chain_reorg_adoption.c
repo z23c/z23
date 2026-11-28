@@ -21,6 +21,10 @@
 #include "services/block_index_integrity.h"
 #include "controllers/sync_controller.h"
 #include "models/wallet_tx.h"
+#include "config/boot_internal.h"
+#include "storage/coins_view_kv.h"
+#include "validation/process_block_invalidate.h"
+#include "validation/accept_to_mempool.h"
 #include "wallet/wallet.h"
 #include "event/event.h"
 #include "services/reducer_ingest_service.h"
@@ -45,6 +49,12 @@
 #include "validation/main_state.h"
 #include "validation/process_block.h"
 #include "validation/main_constants.h"
+
+#ifdef ZCL_TESTING
+extern int64_t boot_wallet_restore_for_test(struct boot_svc_ctx *,
+    struct app_context *, int64_t, bool);
+extern void boot_reorg_observer_set_for_test(void (*)(int, bool, void *), void *);
+#endif
 
 struct cra_env {
     char dir[256], netdir[512];
@@ -568,8 +578,9 @@ struct cra_hook_capture {
 };
 
 static bool cra_capture_reconcile(const struct utxo_reorg_record *record,
-                                  void *opaque)
+                                  void *opaque, bool relay)
 {
+    (void)relay;
     struct cra_hook_capture *cap = opaque;
     cap->calls++;
     cap->first = record->first_height;
@@ -730,7 +741,7 @@ static int cra_test_boot_order(void)
     tip_finalize_stage_set_authoritative_tip(3, c.xh.data);
     ASSERT(tip_finalize_stage_cursor() == anchored);
     cap.fail = false;
-    ASSERT(utxo_reorg_reconcile_consume(progress_store_db()));
+    ASSERT(utxo_reorg_reconcile_consume(progress_store_db(), true));
     ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending));
     ASSERT(!pending);
 _test_next:
@@ -850,7 +861,7 @@ static int cra_test_short_blob(void)
     uint64_t before = tip_finalize_stage_cursor();
     ASSERT(tip_finalize_stage_step_once() == JOB_IDLE);
     ASSERT(tip_finalize_stage_cursor() == before);
-    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db()));
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db(), true));
     ASSERT(cap.calls == 0);
     ASSERT(cra_sql_scalar(progress_store_db(), "SELECT count(*) FROM progress_meta WHERE key='utxo_apply.pending_reconcile.v1'") == 1);
     utxo_reorg_reconcile_bind(NULL, NULL);
@@ -876,7 +887,7 @@ static int cra_test_text_record(void)
     uint64_t before = tip_finalize_stage_cursor();
     ASSERT(tip_finalize_stage_step_once() == JOB_IDLE);
     ASSERT(tip_finalize_stage_cursor() == before);
-    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db()));
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db(), true));
     ASSERT(cap.calls == 0);
     ASSERT(cra_sql_scalar(progress_store_db(), "SELECT count(*) FROM progress_meta WHERE key='utxo_apply.pending_reconcile.v1'") == 1);
     utxo_reorg_reconcile_bind(NULL, NULL);
@@ -913,11 +924,11 @@ static int cra_test_pending_unwind(void)
     ASSERT(cra_put_record(db, &old));
     ASSERT(!cra_unwind_once(&f));
     ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") == 3);
-    ASSERT(utxo_reorg_reconcile_consume(db));
+    ASSERT(utxo_reorg_reconcile_consume(db, true));
     ASSERT(cap.calls == 1 && cap.fork == 0);
     ASSERT(cra_unwind_once(&f));
     ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") == 2);
-    ASSERT(utxo_reorg_reconcile_consume(db));
+    ASSERT(utxo_reorg_reconcile_consume(db, true));
     ASSERT(cap.calls == 2 && cap.fork == 1);
     ASSERT(memcmp(cap.first_hash, f.xh.data, 32) == 0);
 _test_next:
@@ -977,7 +988,7 @@ static int cra_test_pending_blocks_adoption(void)
     ASSERT(stage_cursor_persisted(db, "header_admit", "header_admit") == header);
     ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") == coins);
     ASSERT(header_admit_adoption_count() == before);
-    ASSERT(utxo_reorg_reconcile_consume(db));
+    ASSERT(utxo_reorg_reconcile_consume(db, true));
     ASSERT(header_admit_adopt_heavier_fork(&c.e.ms, db, header));
     ASSERT(active_chain_cached_tip(&c.e.ms.chain_active)->nHeight == 1);
     ASSERT(header_admit_adoption_count() == before + 1);
@@ -1057,6 +1068,172 @@ _test_next:
     cra_case_close(&c);
     return failures;
 }
+
+#ifdef ZCL_TESTING
+struct cra_boot_observation { int count, events[4]; bool relay[4]; };
+static void cra_boot_observe(int event, bool relay, void *opaque)
+{
+    struct cra_boot_observation *o = opaque;
+    if (o->count < 4) {
+        o->events[o->count] = event;
+        o->relay[o->count] = relay;
+    }
+    o->count++;
+}
+
+static int cra_test_boot_consume(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: boot consumes once without relay before wallet catch-up ===\n");
+    struct cra_case c = {0};
+    struct cra_hook_capture cap = {.fail = true};
+    struct cra_boot_observation observed = {0};
+    struct node_db db = {0};
+    struct wallet *wallet = NULL;
+    struct tx_mempool pool;
+    tx_mempool_init(&pool, 0);
+    struct coins_view_kv backing;
+    struct coins_view_cache coins;
+    coins_view_kv_init(&backing);
+    coins_view_cache_init(&coins, &backing.view);
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    ASSERT(cra_case_open(&c));
+    ASSERT(node_db_open(&db, ":memory:"));
+    wallet = calloc(1, sizeof(*wallet));
+    ASSERT(wallet != NULL);
+    wallet_init_zeroed(wallet);
+    struct boot_svc_ctx svc = {.state = &c.e.ms, .node_db = &db,
+        .wallet = wallet, .mempool = &pool, .coins_tip = &coins,
+        .params = c.e.cp, .datadir = c.e.dir};
+    struct app_context ctx = {.datadir = c.e.dir};
+    boot_register_process_block_hooks(&svc);
+    boot_reorg_observer_set_for_test(cra_boot_observe, &observed);
+    (void)boot_wallet_restore_for_test(&svc, &ctx, 0, false);
+    bool pending = true;
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending));
+    ASSERT(!pending);
+    ASSERT(observed.count == 2);
+    ASSERT(observed.events[0] == 1 && !observed.relay[0]);
+    ASSERT(observed.events[1] == 2);
+    struct utxo_reorg_record again = {.fork_height = 1, .first_height = 2,
+                                      .last_height = 2};
+    memcpy(again.first_hash, c.xh.data, 32);
+    memcpy(again.last_hash, c.xh.data, 32);
+    ASSERT(cra_put_record(progress_store_db(), &again));
+    (void)boot_wallet_restore_for_test(&svc, &ctx, 0, true);
+    ASSERT(observed.count == 3);
+    ASSERT(observed.events[2] == 1 && !observed.relay[2]);
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending));
+    ASSERT(!pending);
+    ASSERT(cra_put_record(progress_store_db(), &again));
+    (void)utxo_apply_stage_drain(1);
+    ASSERT(observed.count == 4);
+    ASSERT(observed.events[3] == 1 && observed.relay[3]);
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending));
+    ASSERT(!pending);
+_test_next:
+    boot_reorg_observer_set_for_test(NULL, NULL);
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    process_block_set_mempool_restore_hook(NULL, NULL);
+    process_block_set_tip_publication_hooks(NULL, NULL, NULL);
+    process_block_set_gap_fill_kick(NULL, NULL);
+    if (wallet) { wallet_free(wallet); free(wallet); }
+    if (db.open) node_db_close(&db);
+    coins_view_cache_free(&coins);
+    tx_mempool_free(&pool);
+    cra_case_close(&c);
+    return failures;
+}
+
+/* Only the consumer is under test here: append an unverifiable synthetic
+ * transaction to a locally written body without claiming block validity. */
+static bool cra_unverifiable_body(struct cra_case *c)
+{
+    struct transaction *v = realloc(c->x.vtx, 2 * sizeof(*v));
+    if (!v) return false;
+    c->x.vtx = v;
+    c->x.num_vtx = 2;
+    struct transaction *tx = &v[1];
+    transaction_init(tx);
+    if (!transaction_alloc(tx, 1, 1)) return false;
+    tx->version = 2;
+    memset(tx->vin[0].prevout.hash.data, 0x31, 32);
+    tx->vin[0].prevout.n = 0;
+    tx->vout[0].value = 1;
+    const uint8_t script[] = {0x51};
+    script_set(&tx->vout[0].script_pub_key, script, sizeof(script));
+    tx->v_joinsplit = calloc(1, sizeof(*tx->v_joinsplit));
+    if (!tx->v_joinsplit) return false;
+    tx->num_joinsplit = 1;
+    memset(tx->v_joinsplit[0].nullifiers[0].data, 0x4e, 32);
+    memset(tx->v_joinsplit[0].nullifiers[1].data, 0x4f, 32);
+    memset(tx->v_joinsplit[0].commitments[0].data, 0xc0, 32);
+    memset(tx->v_joinsplit[0].commitments[1].data, 0xc1, 32);
+    transaction_compute_hash(tx);
+    struct disk_block_pos pos;
+    disk_block_pos_init(&pos);
+    if (!write_block_to_disk(&c->x, &pos, c->e.netdir, c->e.cp->pchMessageStart))
+        return false;
+    struct block_index *bi = block_map_find(&c->e.ms.map_block_index, &c->xh);
+    if (!bi) return false;
+    bi->nFile = pos.nFile;
+    bi->nDataPos = pos.nPos;
+    return true;
+}
+
+static int cra_test_unverifiable(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: unverifiable admission keeps reconcile pending after wallet retract ===\n");
+    struct cra_case c = {0};
+    struct cra_hook_capture cap = {.fail = true};
+    struct node_db db = {0};
+    struct tx_mempool pool;
+    tx_mempool_init(&pool, 0);
+    struct coins_view_kv backing;
+    struct coins_view_cache coins;
+    coins_view_kv_init(&backing);
+    coins_view_cache_init(&coins, &backing.view);
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    ASSERT(cra_case_open(&c));
+    ASSERT(cra_unverifiable_body(&c));
+    ASSERT(node_db_open(&db, ":memory:"));
+    struct transaction *tx = &c.x.vtx[1];
+    uint8_t raw[] = {1};
+    struct db_wallet_tx row = {.raw_tx = raw, .raw_tx_len = 1,
+        .has_block = true, .block_height = 2, .time_received = 1};
+    memcpy(row.txid, tx->hash.data, 32);
+    memcpy(row.block_hash, c.xh.data, 32);
+    ASSERT(db_wallet_tx_save(&db, &row));
+    char detail[96] = {0};
+    ASSERT(accept_to_mempool_detailed(&pool, &coins, &c.e.ms, c.e.cp, tx,
+        detail, sizeof(detail)) == MEMPOOL_ACCEPT_UNVERIFIABLE);
+    struct boot_svc_ctx svc = {.state = &c.e.ms, .node_db = &db,
+        .mempool = &pool, .coins_tip = &coins, .params = c.e.cp,
+        .datadir = c.e.dir};
+    boot_register_process_block_hooks(&svc);
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db(), false));
+    bool pending = false;
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+    struct db_wallet_tx found = {0};
+    ASSERT(db_wallet_tx_find(&db, tx->hash.data, &found));
+    ASSERT(!found.has_block);
+    db_wallet_tx_free(&found);
+    ASSERT(tx_mempool_size(&pool) == 0);
+    ASSERT(!utxo_reorg_reconcile_consume(progress_store_db(), true));
+    ASSERT(utxo_reorg_record_pending(progress_store_db(), &pending) && pending);
+_test_next:
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    process_block_set_mempool_restore_hook(NULL, NULL);
+    process_block_set_tip_publication_hooks(NULL, NULL, NULL);
+    process_block_set_gap_fill_kick(NULL, NULL);
+    if (db.open) node_db_close(&db);
+    coins_view_cache_free(&coins);
+    tx_mempool_free(&pool);
+    cra_case_close(&c);
+    return failures;
+}
+#endif
 
 #define CRA_TX "x'1111111111111111111111111111111111111111111111111111111111111111'"
 #define CRA_PARENT "x'2222222222222222222222222222222222222222222222222222222222222222'"
@@ -1299,6 +1476,10 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_pending_blocks_adoption();
     failures += cra_test_pending_tip_event();
     failures += cra_test_pending_restore();
+#ifdef ZCL_TESTING
+    failures += cra_test_boot_consume();
+    failures += cra_test_unverifiable();
+#endif
     failures += cra_test_wallet_remined();
     failures += cra_test_wallet_crash_order();
     failures += cra_test_no_row_note();

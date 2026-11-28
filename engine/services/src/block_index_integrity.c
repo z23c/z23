@@ -980,6 +980,17 @@ static enum csr_result bii_anchor_commit_tip(
     return rc;
 }
 
+static bool bii_anchor_invalid_or_held(struct main_state *ms,
+    struct coins_view_cache *coins_tip, const char *datadir,
+    struct bii_post_activation_result *result)
+{
+    if (!ms || !coins_tip || !datadir) return true;
+    if (!utxo_reorg_reconcile_blocks_restore(progress_store_db())) return false;
+    result->tip_restore_refused = true;
+    LOG_WARN("bii", "anchor restore held for pending or busy reorg reconcile");
+    return true;
+}
+
 int bii_repair_post_activation_anchor(
     struct main_state            *ms,
     struct coins_view_cache      *coins_tip,
@@ -992,11 +1003,8 @@ int bii_repair_post_activation_anchor(
     result->tip_restore_old_h = -1;
     result->tip_restore_new_h = -1;
 
-    if (!ms || !coins_tip || !datadir) return -1; // raw-return-ok:sentinel
-    if (utxo_reorg_reconcile_blocks_restore(progress_store_db())) {
-        result->tip_restore_refused = true;
-        LOG_RETURN(-1, "bii", "anchor restore held for pending or busy reorg reconcile");
-    }
+    if (bii_anchor_invalid_or_held(ms, coins_tip, datadir, result))
+        return -1; // raw-return-ok:invalid or pending; pending is logged
     struct uint256 coins_hash;
     uint256_set_null(&coins_hash);
     coins_view_cache_get_best_block(coins_tip, &coins_hash);

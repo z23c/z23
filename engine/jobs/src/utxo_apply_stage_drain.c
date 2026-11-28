@@ -110,7 +110,7 @@ int utxo_apply_stage_drain(int max_steps)
     }
 
     if (batch_db)
-        (void)utxo_reorg_reconcile_consume(batch_db);
+        (void)utxo_reorg_reconcile_consume(batch_db, true);
 
     if (committed)
         utxo_apply_batch_commit_record(h_before_batch, advanced, commit_us);

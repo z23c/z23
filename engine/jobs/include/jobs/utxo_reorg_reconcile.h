@@ -11,7 +11,7 @@ struct utxo_reorg_record {
     uint8_t first_hash[32], last_hash[32];
 };
 typedef bool (*utxo_reorg_reconcile_fn)(const struct utxo_reorg_record *,
-                                        void *);
+                                        void *, bool relay);
 void utxo_reorg_reconcile_bind(utxo_reorg_reconcile_fn fn, void *ctx);
 bool utxo_reorg_reconcile_is_bound(void);
 bool utxo_reorg_record_write(sqlite3 *db, const struct utxo_reorg_record *r);
@@ -20,5 +20,5 @@ bool utxo_reorg_reconcile_blocks_finalize(sqlite3 *db);
 /* Restore callers can already hold cs_main: refuse rather than wait for the
  * progress lock, and otherwise consult the same pending predicate. */
 bool utxo_reorg_reconcile_blocks_restore(sqlite3 *db);
-bool utxo_reorg_reconcile_consume(sqlite3 *db);
+bool utxo_reorg_reconcile_consume(sqlite3 *db, bool relay);
 #endif

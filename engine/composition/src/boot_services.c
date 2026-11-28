@@ -39,6 +39,10 @@
  * through supervisors/staged_sync_supervisor.h now. */
 #include "jobs/node_pace.h"
 #include "jobs/refold_progress.h"      /* refold_from_anchor_active (-load-verify-boot skip) */
+#include "jobs/utxo_reorg_reconcile.h"
+#ifdef ZCL_TESTING
+void boot_reorg_observe_for_test(int event, bool relay);
+#endif
 #include "config/boot_fast_restart.h"  /* boot_fast_restart_capture_shutdown_facts (P2) */
 #include "services/chain_tip_watchdog.h"
 #include "services/address_index_service.h"
@@ -215,7 +219,6 @@ bool boot_profile_has_store(const struct app_context *ctx)
         return true;
     return app_runtime_profile_has_store(ctx->runtime_profile);
 }
-
 /* Tor is the DEFAULT on a real-Tor build, so this no longer asks whether the
  * operator opted in with -tor or -profile=onion-node — both still parse, and
  * both are now redundant. It asks the two questions that can still answer no:
@@ -227,7 +230,6 @@ bool boot_profile_has_onion(const struct app_context *ctx)
     return ctx && app_tor_should_start(app_tor_real_build_linked(),
                                        ctx->no_tor);
 }
-
 /* FIX 1 seam (see boot_internal.h). PURE: no side effects. */
 bool boot_loader_owns_seed(const struct app_context *ctx)
 {
@@ -265,14 +267,12 @@ static bool boot_connman_start(void *ctx)
     struct boot_svc_ctx *svc = ctx;
     return svc && svc->connman && connman_start(svc->connman);
 }
-
 static void boot_connman_stop(void *ctx)
 {
     struct boot_svc_ctx *svc = ctx;
     if (svc && svc->connman)
         connman_signal_stop(svc->connman);
 }
-
 static int boot_known_zcl23_peers(void *ctx,
                                   struct connman_known_peer *out,
                                   size_t max)
@@ -294,7 +294,6 @@ static int boot_known_zcl23_peers(void *ctx,
     }
     return n;
 }
-
 static bool boot_register_network_services(struct boot_svc_ctx *svc)
 {
     const struct zcl_service_spec connman_spec = {
@@ -1307,20 +1306,31 @@ static int64_t boot_wallet_restore_if_ready(struct boot_svc_ctx *svc,
     if (!unready && boot_node_db(svc))
         node_db_sync_mempool_load(boot_node_db(svc), svc->mempool,
                                   svc->coins_tip, svc->state, svc->params);
+    (void)utxo_reorg_reconcile_consume(progress_store_db(), false);
     t = svc_init_wallet_submark(t, "svc.init_wallet.mempool_load",
                                 "svc.init_wallet.wallet_catch_up");
-    if (!unready)
+    if (!unready) {
+#ifdef ZCL_TESTING
+        boot_reorg_observe_for_test(2, false);
+#endif
         (void)boot_wallet_boot_catch_up(svc->wallet, &svc->state->chain_active,
                                         ctx->datadir, boot_node_db(svc));
+    }
     t = svc_init_wallet_submark(t, "svc.init_wallet.wallet_catch_up",
                                 "svc.init_wallet.verify_utxos");
-    if (!unready) wallet_verify_utxos(svc->wallet, svc->coins_tip);
+    if (!unready && !utxo_reorg_reconcile_blocks_finalize(progress_store_db()))
+        wallet_verify_utxos(svc->wallet, svc->coins_tip);
     t = svc_init_wallet_submark(t, "svc.init_wallet.verify_utxos",
                                 "svc.init_wallet.utxo_probe");
-    if (!unready) boot_wallet_ground_truth_check(svc);
+    if (!unready && !utxo_reorg_reconcile_blocks_finalize(progress_store_db()))
+        boot_wallet_ground_truth_check(svc);
     return svc_init_wallet_submark(t, "svc.init_wallet.utxo_probe",
                                    "svc.init_wallet.scrub_plaintext");
 }
+#ifdef ZCL_TESTING
+int64_t boot_wallet_restore_for_test(struct boot_svc_ctx *svc, struct app_context *ctx,
+    int64_t t, bool unready) { return boot_wallet_restore_if_ready(svc, ctx, t, unready); }
+#endif
 
 #if defined(_WIN32) && defined(__clang__)
     __attribute__((optnone)) /* Bound the Windows startup coordinator frame. */
@@ -1332,9 +1342,7 @@ bool app_init_services(struct app_context *ctx, const struct chain_params *param
 {
     /* Report synchronous service sub-stage timing on the monotonic clock. */
     int64_t t_svc = svc_clock_ms();
-    /* Every step below names itself on the way IN (boot_mark_step), so one
-     * that never returns still reports; a node once wedged here four hours
-     * and the log named only the step BEFORE it. */
+    /* Name each step on entry so a hung step still reports itself. */
     boot_step_enter("svc.init_wallet");
     /* Evidence scoped to THIS thread; the process probe would mask a wedge. */
     boot_step_set_thread_io_evidence_probe();
@@ -1464,17 +1472,9 @@ bool app_init_services(struct app_context *ctx, const struct chain_params *param
     printf("ZClassic C23 node initialized.\n");
     boot_start_catchup_and_backfill(svc, ctx);
     (void)boot_mark_step(t_svc, "svc.runtime_and_catchup", NULL);
-    /* Booted successfully — every runtime service started (or degraded
-     * loudly), EV_NODE_READY emitted, catchup/backfill spun up. Only NOW
-     * tell the binary-A/B launcher: reset the boot-failure streak and,
-     * unless we are the fallback slot, promote current -> last-good. Any
-     * earlier and a binary that crashes later in boot would promote itself
-     * before dying, disarming the fallback. No-op when launched directly
-     * (launcher env unset). The frontend start runs on its own thread, so
-     * wait for it first: a crash in frontend start must still block promotion
-     * (a degraded frontend still promotes, as before). The promote waits for
-     * the WHOLE frontend start, but off this thread: holding it here put the
-     * explorer, Tor and package-store start (~30 s on r1) in front of READY. */
+    /* Promote only after boot and frontend start complete, asynchronously:
+     * earlier promotion could mark a binary that crashes during startup good.
+     * A degraded frontend still promotes; a direct launch is a no-op. */
     boot_frontend_async_after_done(binary_ab_promote_on_ready_env);
     return true;
 }

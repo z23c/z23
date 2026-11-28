@@ -89,10 +89,11 @@ static struct block_index *tfs_build_incident_shape(
     struct uint256 *hdr_hashes, int tip_h, int salt,
     struct block_index **out_best_header);
 
-static bool tfs_consume_record(const struct utxo_reorg_record *record, void *ctx)
+static bool tfs_consume_record(const struct utxo_reorg_record *record, void *ctx, bool relay)
 {
     (void)record;
     (void)ctx;
+    (void)relay;
     return true;
 }
 
@@ -126,7 +127,7 @@ static bool tfs_pending_reconcile_holds_remedy(struct main_state *ms, int tip_h)
     ok = ok && tip && best && tip_fork_stale_test_invalidate_calls() == 0 &&
          tip_fork_stale_test_rebuild_calls() == 0 &&
          tip_fork_stale_test_queue_body_calls() == 0;
-    ok = utxo_reorg_reconcile_consume(db) && ok;
+    ok = utxo_reorg_reconcile_consume(db, true) && ok;
     condition_engine_reset_for_testing();
     tip_fork_stale_test_reset();
     condition_engine_set_main_state(ms);
