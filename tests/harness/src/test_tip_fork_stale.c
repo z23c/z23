@@ -30,6 +30,8 @@
 #include "core/arith_uint256.h"
 #include "core/uint256.h"
 #include "framework/condition.h"
+#include "jobs/utxo_reorg_reconcile.h"
+#include "storage/progress_store.h"
 #include "util/result.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
@@ -80,6 +82,67 @@ static struct zcl_result stub_queue_body(int height, const char *reason)
     (void)height;
     (void)reason;
     return ZCL_OK;
+}
+
+static struct block_index *tfs_build_incident_shape(
+    struct main_state *ms, struct uint256 *hashes, struct uint256 *canon_hash,
+    struct uint256 *hdr_hashes, int tip_h, int salt,
+    struct block_index **out_best_header);
+
+static bool tfs_consume_record(const struct utxo_reorg_record *record, void *ctx)
+{
+    (void)record;
+    (void)ctx;
+    return true;
+}
+
+static bool tfs_pending_reconcile_holds_remedy(struct main_state *ms, int tip_h)
+{
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "tip_fork_stale", "pending");
+    if (!progress_store_open(dir)) return false;
+    sqlite3 *db = progress_store_db();
+    struct utxo_reorg_record record = {
+        .fork_height = 0, .first_height = 1, .last_height = 1
+    };
+    bool ok = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK &&
+              utxo_reorg_record_write(db, &record) &&
+              sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    utxo_reorg_reconcile_bind(tfs_consume_record, NULL);
+    condition_engine_reset_for_testing();
+    tip_fork_stale_test_reset();
+    main_state_init(ms);
+    block_height_census_test_reset();
+    struct uint256 hashes[256], canonical_hash, header_hashes[8];
+    struct block_index *best = NULL;
+    struct block_index *tip = tfs_build_incident_shape(
+        ms, hashes, &canonical_hash, header_hashes, tip_h, 61, &best);
+    condition_engine_set_main_state(ms);
+    register_tip_fork_stale();
+    tip_fork_stale_test_set_remedy_stubs(stub_invalidate, stub_rebuild);
+    tip_fork_stale_test_set_queue_body_stub(stub_queue_body);
+    tip_fork_stale_test_force_stall(tip_h, 400);
+    condition_engine_tick();
+    ok = ok && tip && best && tip_fork_stale_test_invalidate_calls() == 0 &&
+         tip_fork_stale_test_rebuild_calls() == 0 &&
+         tip_fork_stale_test_queue_body_calls() == 0;
+    ok = utxo_reorg_reconcile_consume(db) && ok;
+    condition_engine_reset_for_testing();
+    tip_fork_stale_test_reset();
+    condition_engine_set_main_state(ms);
+    register_tip_fork_stale();
+    tip_fork_stale_test_set_remedy_stubs(stub_invalidate, stub_rebuild);
+    tip_fork_stale_test_set_queue_body_stub(stub_queue_body);
+    tip_fork_stale_test_force_stall(tip_h, 400);
+    condition_engine_tick();
+    ok = ok && tip_fork_stale_test_invalidate_calls() == 1;
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    condition_engine_set_main_state(NULL);
+    condition_engine_reset_for_testing();
+    tip_fork_stale_test_reset();
+    progress_store_close();
+    test_rm_rf(dir);
+    return ok;
 }
 
 /* Stands in for utxo_apply_stage_candidate_anomaly_hold_height(): the height the
@@ -893,5 +956,11 @@ int test_tip_fork_stale(void)
         main_state_free(&ms);
     }
 
+    {
+        struct main_state ms;
+        bool ok = tfs_pending_reconcile_holds_remedy(&ms, TIP_H);
+        TFS_CHECK("pending reconcile holds stale remedy until consumed", ok);
+        main_state_free(&ms);
+    }
     return failures;
 }

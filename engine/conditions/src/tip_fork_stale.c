@@ -61,8 +61,11 @@
 #include "core/arith_uint256.h"
 #include "core/uint256.h"
 #include "jobs/utxo_apply_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "platform/time_compat.h"
 #include "services/sync_monitor.h"
+#include "storage/progress_store.h"
+#include "util/log_throttle.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
 #include "validation/process_block_invalidate.h"
@@ -367,6 +370,18 @@ static enum condition_remedy_result remedy_tip_fork_stale(void)
     const char *kind_name = kind == STALE_TARGET_ACTIVE_TIP ? "active_tip" :
         (kind == STALE_TARGET_TIP_CHILD ? "tip_child" : "unknown");
     struct uint256 stale = g_stale_target_hash;
+
+    /* Two writers on displaced blocks are not proven safe. A pending
+     * reconcile is already held, so automated repair waits with the rest. */
+    if (utxo_reorg_reconcile_blocks_finalize(progress_store_db())) {
+        static struct log_throttle throttle = LOG_THROTTLE_INIT;
+        uint64_t repeats = 0;
+        if (log_throttle_should_emit(&throttle, 0, platform_time_wall_unix(),
+                                     60, &repeats))
+            LOG_WARN("tip_fork_stale",
+                     "repair held for utxo_apply.pending_reconcile.v1");
+        return COND_REMEDY_SKIP;
+    }
 
     /* (1) Invalidate the confirmed-stale frontier target so
      * find_most_work_chain stops selecting it. Reuses the validated
