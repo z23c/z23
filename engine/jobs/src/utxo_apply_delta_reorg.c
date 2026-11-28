@@ -16,6 +16,7 @@
 #include "jobs/stage_helpers.h"
 #include "jobs/stage_log_rows.h"
 #include "jobs/utxo_apply_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "services/island_anchor.h"   /* FlySync rung floor */
 #include "chain/chain.h"
 #include "core/uint256.h"
@@ -640,6 +641,34 @@ static void utxo_apply_reorg_note_unwound(bool ua_batched,
     atomic_store(last_blocked_unix, wall_now_s());
 }
 
+static bool utxo_apply_record_reconcile(sqlite3 *db, struct main_state *ms,
+                                        int C, int fork)
+{
+    if (!utxo_reorg_reconcile_is_bound()) return true;
+    struct uint256 hash;
+    if (delta_branch_hash_at(db, C - 1, &hash) != 1)
+        LOG_FAIL("utxo_apply", "reconcile record missing old tip h=%d", C - 1);
+    struct block_index *last = block_map_find(&ms->map_block_index, &hash);
+    if (!last) LOG_FAIL("utxo_apply", "reconcile record old tip missing h=%d", C - 1);
+    struct block_index *walk = last;
+    while (walk && walk->nHeight > fork) {
+        if (block_has_any_failure(walk)) {
+            LOG_INFO("utxo_apply", "reconcile record skipped failed h=%d", walk->nHeight);
+            return true;
+        }
+        if (walk->nHeight == fork + 1) break;
+        walk = walk->pprev;
+    }
+    if (!walk || walk->nHeight != fork + 1 || !walk->phashBlock)
+        LOG_FAIL("utxo_apply", "reconcile record missing first h=%d", fork + 1);
+    struct utxo_reorg_record r = {
+        .fork_height = fork, .first_height = fork + 1, .last_height = C - 1
+    };
+    memcpy(r.first_hash, walk->phashBlock->data, 32);
+    memcpy(r.last_hash, hash.data, 32);
+    return utxo_reorg_record_write(db, &r);
+}
+
 bool utxo_apply_reorg_unwind_if_needed(sqlite3 *db,
                                        struct stage *stage,
                                        struct main_state *ms,
@@ -739,7 +768,8 @@ bool utxo_apply_reorg_unwind_if_needed(sqlite3 *db,
         if (err) sqlite3_free(err);
         return false;
     }
-    if (!utxo_apply_reorg_unwind_writes(db, C, fork_plus1)) {
+    if (!utxo_apply_record_reconcile(db, ms, C, fork) ||
+        !utxo_apply_reorg_unwind_writes(db, C, fork_plus1)) {
         sqlite3_exec(db, ua_undo, NULL, NULL, NULL);
         return false;
     }

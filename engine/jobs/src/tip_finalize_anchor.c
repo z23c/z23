@@ -13,6 +13,7 @@
  * can never be true (see stage_anchor.h, prong 2). */
 
 #include "jobs/tip_finalize_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "jobs/reducer_frontier.h"
 #include "jobs/stage_anchor.h"
 #include "jobs/stage_helpers.h"
@@ -229,8 +230,12 @@ void tip_finalize_stage_set_authoritative_tip(int height,
                                               const uint8_t hash[32])
 {
     sqlite3 *db = progress_store_db();
+    if (db) progress_store_tx_lock();
+    if (utxo_reorg_reconcile_blocks_finalize(db)) {
+        if (db) progress_store_tx_unlock();
+        return;
+    }
     if (db && tip_finalize_stage_handle()) {
-        progress_store_tx_lock();
         bool anchored = tip_finalize_anchor_cursor_to_authority(
             db, height, hash, false, false, "trusted_tip");
         if (anchored) {
@@ -260,6 +265,7 @@ void tip_finalize_stage_set_authoritative_tip(int height,
         progress_store_tx_unlock();
         return;
     }
+    if (db) progress_store_tx_unlock();
     tip_finalize_publish_last_advance(height, hash);
 }
 

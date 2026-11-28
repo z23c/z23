@@ -47,6 +47,7 @@
 #include "jobs/script_validate_stage.h"
 #include "jobs/proof_validate_stage.h"
 #include "jobs/utxo_apply_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "jobs/tip_finalize_stage.h"
 #include "jobs/refold_cadence.h"   /* refold_cadence_drain_batch (mint/refold) */
 #include "jobs/node_pace.h"
@@ -396,6 +397,22 @@ static bool reducer_drain_stage_is_producer(int idx)
     return idx == 0 || idx == 2;  /* header_admit, body_fetch */
 }
 
+static bool reducer_stage_has_reconcile_work(int idx)
+{
+    if (idx != 6) return false;
+    sqlite3 *db = progress_store_db();
+    bool pending = false;
+    return db && (!utxo_reorg_record_pending(db, &pending) || pending);
+}
+
+static bool reducer_stage_should_skip(bool quiescent, bool advanced, int idx,
+                                      bool *reconcile_work)
+{
+    *reconcile_work = quiescent && reducer_stage_has_reconcile_work(idx);
+    return quiescent && !advanced && !reducer_drain_stage_is_producer(idx) &&
+           !*reconcile_work;
+}
+
 /* Drain the eight stage step bodies once, in pipeline order — the SAME
  * *_stage_drain functions the per-stage supervisor children tick
  * (staged_sync_supervisor.c). One pass; caller loops to convergence. Fills
@@ -420,8 +437,9 @@ static int reducer_drain_all_stages(int max_steps_per_stage,
     }
     bool advanced_this_round = false;
     for (int i = 0; i < REDUCER_DRAIN_NUM_STAGES; i++) {
-        if (quiescent && !advanced_this_round &&
-            !reducer_drain_stage_is_producer(i)) {
+        bool reconcile_work = false;
+        if (reducer_stage_should_skip(quiescent, advanced_this_round, i,
+                                      &reconcile_work)) {
             atomic_fetch_add(&g_quiescent_skips[i], 1u);
             atomic_fetch_add(&g_quiescent_skips_total, 1u);
             if (adv_per_stage)
@@ -430,6 +448,8 @@ static int reducer_drain_all_stages(int max_steps_per_stage,
         }
         int64_t started_us = GetTimeMicros();
         int a = g_drain_stages[i].drain(max_steps_per_stage);
+        if (reconcile_work)
+            quiescent = false;
         int64_t elapsed_us = GetTimeMicros() - started_us;
         atomic_store(&g_drain_last_stage_us[i], elapsed_us);
         /* CUMULATIVE alongside the overwritten last-round value — three

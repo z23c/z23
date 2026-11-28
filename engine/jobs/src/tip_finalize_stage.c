@@ -3,6 +3,7 @@
 
 #include "platform/time_compat.h"
 #include "jobs/tip_finalize_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "jobs/tip_finalize_stage_hooks.h"
 #include "jobs/stage_helpers.h"
 #include "jobs/refold_progress.h"
@@ -886,6 +887,10 @@ job_result_t tip_finalize_stage_step_once(void)
     sqlite3 *db = progress_store_db();
     if (!db) return JOB_IDLE;
     progress_store_tx_lock();
+    if (utxo_reorg_reconcile_blocks_finalize(db)) {
+        progress_store_tx_unlock();
+        return JOB_IDLE;
+    }
     /* Re-widen chain[] INSIDE the lock so the extend, reorg-check, read
      * (active_chain_at), and write (active_chain_move_window_tip) are
      * atomic from this thread's perspective — closing the race where a

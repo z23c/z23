@@ -11,6 +11,7 @@
 
 #include "jobs/utxo_apply_batch_commit.h"
 #include "jobs/utxo_apply_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "jobs/utxo_apply_turnstile_seed.h"
 #include "jobs/utxo_apply_ironwood_bootstrap.h"
 #include "jobs/reducer_commit_invariants.h"
@@ -107,6 +108,9 @@ int utxo_apply_stage_drain(int max_steps)
         utxo_apply_lookup_batch_end();
         progress_store_tx_unlock();
     }
+
+    if (batch_db)
+        (void)utxo_reorg_reconcile_consume(batch_db);
 
     if (committed)
         utxo_apply_batch_commit_record(h_before_batch, advanced, commit_us);
