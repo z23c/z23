@@ -3,6 +3,7 @@
 
 #include "command/native_command.h"
 #include "command/native_devagent.h"
+#include "command/native_fleet_presence.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
 #include "platform/state_root.h"
@@ -17,6 +18,8 @@ const char *zcl_fmc_export_box(const struct json_value *refs, const char *ref);
 void zcl_fmc_carriage_read(struct json_value *out, int64_t deadline);
 const char *zcl_fmc_carriage_fault(const struct json_value *out);
 const char *zcl_fmc_stale_class(bool exported, const struct json_value *carriage, bool live);
+bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
+const char *zcl_fmc_presence_value(const char *name, long long last_seen, long long now);
 bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *to,
                            long long age, const char *state,
                            const struct json_value *carriage, bool behind);
@@ -206,6 +209,18 @@ const char *zcl_fmc_stale_class(bool exported, const struct json_value *carriage
     if (live || (exported && json_get(carriage, "unavailable")))
         return "overdue";
     return "no_receiver";
+}
+
+const char *zcl_fmc_presence_value(const char *name, long long last_seen, long long now)
+{
+    char role[33];
+    struct zcl_presence_rec rec;
+    if (name && zcl_presence_receiver_role(name, role, sizeof(role)) &&
+        zcl_presence_rec_load(role, &rec) && rec.beat > last_seen)
+        last_seen = rec.beat;
+    if (last_seen < 0)
+        return "none";
+    return now - last_seen <= 120 ? "fresh" : "stale";
 }
 
 bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *to,

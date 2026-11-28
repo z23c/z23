@@ -377,6 +377,7 @@ const char *zcl_fmc_export_box(const struct json_value *refs, const char *ref);
 void zcl_fmc_carriage_read(struct json_value *out, int64_t deadline);
 const char *zcl_fmc_carriage_fault(const struct json_value *out);
 const char *zcl_fmc_stale_class(bool exported, const struct json_value *carriage, bool live);
+const char *zcl_fmc_presence_value(const char *name, long long last_seen, long long now);
 bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *to,
                            long long age, const char *state,
                            const struct json_value *carriage, bool behind);
@@ -8224,7 +8225,8 @@ static bool fmc_send_fresh_ok(struct json_value *items, size_t index,
 static bool fmc_send_item(const struct zcl_command_request *req,
                           const struct json_value *it, size_t index,
                           const struct fmc_sender *s, const char *sent_path,
-                          const char *grant, struct json_value *items)
+                          const char *grant, struct json_value *items,
+                          bool require_ready, const char *presence)
 {
     struct fmc_item_fields f;
     long long seq = -1;
@@ -8241,6 +8243,10 @@ static bool fmc_send_item(const struct zcl_command_request *req,
         .wire = disposition_wire, .index = index, .seq = -1
     };
     if (!fmc_send_preflight(it, &c, &f, s)) return false;
+    if (require_ready && strcmp(presence, "fresh")) {
+        fmc_send_item_refused(items, index, f.to, "RECIPIENT_NOT_READY");
+        return false;
+    }
     int verdict = fmc_send_reconcile_receipt(&c);
     if (verdict != 2) return verdict == 1;
     if (disposition) {
@@ -8279,7 +8285,8 @@ static bool fmc_send_item_locked(const struct zcl_command_request *req,
                                  const struct json_value *it, size_t index,
                                  const struct fmc_sender *sender,
                                  const char *sent_path, const char *grant,
-                                 struct json_value *items)
+                                 struct json_value *items,
+                                 bool require_ready, const char *presence)
 {
     char path[4096 + 64];
     int n = snprintf(path, sizeof(path), "%s.lock", sent_path);
@@ -8291,9 +8298,51 @@ static bool fmc_send_item_locked(const struct zcl_command_request *req,
         platform_private_file_close(&lock);
         return false;
     }
-    bool ok = fmc_send_item(req, it, index, sender, sent_path, grant, items);
+    bool ok = fmc_send_item(req, it, index, sender, sent_path, grant, items,
+                            require_ready, presence);
     platform_private_file_close(&lock);
     return ok;
+}
+
+static bool fmc_send_ready_input(const struct zcl_command_request *req,
+                                 struct zcl_command_reply *reply, bool *required)
+{
+    const struct json_value *v = json_get(req->input, "require_ready");
+    *required = false;
+    if (!v)
+        return true;
+    if (v->type != JSON_BOOL) {
+        fmc_fail(reply, "BAD_INPUT", "require_ready must be boolean", "require_ready");
+        return false;
+    }
+    *required = json_get_bool(v);
+    return true;
+}
+
+/* Observe mail once for the whole batch; failures do not change the default
+ * append path and never establish readiness. */
+static void fmc_send_presence_rows(const struct zcl_command_request *req,
+                                   struct json_value *rows)
+{
+    long long cursor = -1;
+    json_init(rows);
+    json_set_array(rows);
+    const char *why = fmc_mail_drain(req, rows, &cursor, NULL);
+    if (why) {
+        LOG_WARN(FMC_LOG, "recipient presence mail read unavailable: %s", why);
+        json_set_array(rows);
+    }
+}
+
+static const char *fmc_send_presence(const struct json_value *rows, const char *name,
+                                     long long now)
+{
+    if (!name || !name[0])
+        return "none";
+    struct fmc_row d = {.to = name, .ref = ""};
+    struct fmc_close seen;
+    fmc_close_find(rows, &d, &seen);
+    return zcl_fmc_presence_value(name, seen.last_receiver, now);
 }
 
 static void fmc_do_send(const struct zcl_command_request *req,
@@ -8306,6 +8355,8 @@ static void fmc_do_send(const struct zcl_command_request *req,
     struct fmc_sender sender;
     char steerdir[4096], sent_path[4096 + 32];
     struct json_value items;
+    struct json_value presence_rows;
+    bool require_ready;
     size_t n, i;
     int n2;
     v = json_get(req->input, "items");
@@ -8321,6 +8372,8 @@ static void fmc_do_send(const struct zcl_command_request *req,
                  "batch bound");
         return;
     }
+    if (!fmc_send_ready_input(req, reply, &require_ready))
+        return;
     /* Identity first, before a single item is read: it decides who this
      * call is, and every per-item answer below — including the recorded
      * accept a reconcile would return — is attributed to the name it
@@ -8347,13 +8400,22 @@ static void fmc_do_send(const struct zcl_command_request *req,
     }
     {
         long long accepted = 0;
+        fmc_send_presence_rows(req, &presence_rows);
+        long long now = (long long)platform_time_wall_unix();
         json_init(&items);
         json_set_array(&items);
         for (i = 0; i < n; i++) {
+            const struct json_value *item = json_at(arr, i);
+            const char *presence = fmc_send_presence(&presence_rows,
+                                                      fmc_item_str(item, "to"), now);
             if (fmc_send_item_locked(req, json_at(arr, i), i, &sender, sent_path,
-                              grant, &items))
+                              grant, &items, require_ready, presence))
                 accepted++;
+            struct json_value *out = (struct json_value *)json_at(&items, i);
+            if (!out || !json_push_kv_str(out, "recipient_presence", presence))
+                LOG_ERROR(FMC_LOG, "cannot append recipient presence for send item %zu", i);
         }
+        json_free(&presence_rows);
         (void)json_push_kv_str(&reply->data, "leaf", FMC_LEAF);
         (void)json_push_kv(&reply->data, "items", &items);
         /* `accepted` counts only items whose result state is not

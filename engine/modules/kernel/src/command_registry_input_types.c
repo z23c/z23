@@ -99,7 +99,7 @@ static bool cr_bool_key(const char *key)
         "enabled",           "relink_generation", "wait_for_edit",
         "all",               "allow_high_fees",   "exact",
         "restore",           "release",           "once",
-        "dry_run",           "require_existing_watcher", "allow_external",
+        "dry_run",           "require_existing_watcher", "require_ready", "allow_external",
         "runner_ok_only",    "dedupe",            "route_only",
         "route-only",        "explain",
         "shielded_only", "observations_only", "vitals",

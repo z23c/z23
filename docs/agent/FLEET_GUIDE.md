@@ -92,6 +92,9 @@ grant into a prompt, a mail or a wiki page. Detail:
 
 Mail is a local, append-only, cursor-based log under the owner-private state
 root. It never waits and touches no network itself.
+`fleet steer send` reports `recipient_presence` as `fresh`, `stale` or
+`none`. Optional `require_ready=true` refuses non-fresh recipients per item;
+without it, sending keeps the ordinary append behavior.
 
 ```sh
 build/bin/z23-dev dev agent mail post --to=<box-or-*> --kind=note --body="<text>" --ref=<ref>

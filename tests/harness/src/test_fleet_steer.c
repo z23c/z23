@@ -53,6 +53,7 @@ static bool fmx_projection_prepare(void)
 #ifdef ZCL_TESTING
 void zcl_fleet_steer_test_set_before_history_copy(void (*hook)(void));
 #endif
+bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
 
 #include <limits.h>
 #include <stdio.h>
@@ -3903,6 +3904,140 @@ static int fmx_t_carriage_case(int mode)
     }
 _test_next:;
     node_rpc_client_set_test_hook(fmx_no_node);
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_send_presence_default(void)
+{
+    int failures = 0;
+    struct json_value items, item;
+    json_init(&items);
+    json_set_array(&items);
+    TEST("steer: default send appends without receiver presence") {
+        struct fmx_call s;
+        char gid[64];
+        fmx_isolate("send_presence_default");
+        ASSERT(fmx_mint("send", gid, sizeof(gid)));
+        fmx_item(&item, "silent-worker", "do it", "default-ref", "default-key");
+        ASSERT(json_push_back(&items, &item));
+        json_free(&item);
+        ASSERT(fmx_send(&s, gid, &items));
+        ASSERT(fmx_ok(&s));
+        ASSERT_EQ(fmx_int(&s, "accepted"), 1);
+        ASSERT_EQ(fmx_mail_count(), 1);
+        const struct json_value *results = fmx_arr(&s, "items");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 0), "recipient_presence"), "none");
+        fmx_end(&s);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    json_free(&items);
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_send_require_ready(void)
+{
+    int failures = 0;
+    struct json_value items, item;
+    json_init(&items);
+    json_set_array(&items);
+    TEST("steer: require_ready rejects only the recipient without presence") {
+        struct fmx_call s;
+        char gid[64], signer[65], now[40];
+        fmx_isolate("send_require_ready");
+        fmx_prime_mail();
+        ASSERT(fmx_plant_roster(signer));
+        ASSERT(fmx_mint("send", gid, sizeof(gid)));
+        fmx_now_ts(now, sizeof(now));
+        fmx_seed_inbox("live-worker", now, 1, "live-worker", "*", "note",
+                       "here", "live-note");
+        long long before = fmx_mail_count();
+        fmx_item(&item, "silent-worker", "do it", "not-ready-ref", "not-ready-key");
+        ASSERT(json_push_back(&items, &item));
+        json_free(&item);
+        fmx_item(&item, "live-worker", "do it", "ready-ref", "ready-key");
+        ASSERT(json_push_back(&items, &item));
+        json_free(&item);
+        fmx_begin(&s, FMX_SEND_PATH, "zcl.fleet_steer_send.v1");
+        ASSERT(json_push_kv_str(&s.input, "grant", gid));
+        ASSERT(json_push_kv_str(&s.input, "from", FMX_SENDER));
+        ASSERT(json_push_kv_bool(&s.input, "require_ready", true));
+        ASSERT(json_push_kv(&s.input, "items", &items));
+        ASSERT(fmx_run(&s, zcl_native_handle_fleet_steer_send));
+        ASSERT(fmx_ok(&s));
+        ASSERT_EQ(fmx_int(&s, "accepted"), 1);
+        ASSERT_EQ(fmx_mail_count(), before + 1);
+        const struct json_value *results = fmx_arr(&s, "items");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 0), "error"), "RECIPIENT_NOT_READY");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 0), "recipient_presence"), "none");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 1), "recipient_presence"), "fresh");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 1), "state"), "queued");
+        fmx_end(&s);
+        fmx_begin(&s, FMX_SEND_PATH, "zcl.fleet_steer_send.v1");
+        ASSERT(json_push_kv_str(&s.input, "grant", gid));
+        ASSERT(json_push_kv_str(&s.input, "from", FMX_SENDER));
+        ASSERT(json_push_kv_str(&s.input, "require_ready", "true"));
+        ASSERT(json_push_kv(&s.input, "items", &items));
+        ASSERT(!fmx_run(&s, zcl_native_handle_fleet_steer_send));
+        ASSERT_EQ(fmx_mail_count(), before + 1);
+        fmx_end(&s);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    json_free(&items);
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_send_presence_records(void)
+{
+    int failures = 0;
+    struct json_value items, item;
+    json_init(&items);
+    json_set_array(&items);
+    TEST("steer: readiness uses local receiver record and reports stale mail") {
+        struct fmx_call s;
+        struct zcl_presence_rec rec = {0};
+        char gid[64], signer[65], role[33];
+        fmx_isolate("send_presence_records");
+        fmx_prime_mail();
+        ASSERT(fmx_plant_roster(signer));
+        ASSERT(fmx_mint("send", gid, sizeof(gid)));
+        ASSERT(zcl_presence_receiver_role("local-ready", role, sizeof(role)));
+        rec.beat = (long long)platform_time_wall_unix();
+        (void)snprintf(rec.phase, sizeof(rec.phase), "active");
+        ASSERT(zcl_presence_rec_store(role, &rec));
+        fmx_seed_inbox("old-worker", "2026-01-01T00:00:00Z", 1,
+                       "old-worker", "*", "note", "here", "old-note");
+        long long before = fmx_mail_count();
+        fmx_item(&item, "local-ready", "do it", "local-ref", "local-key");
+        ASSERT(json_push_back(&items, &item));
+        json_free(&item);
+        fmx_item(&item, "old-worker", "do it", "old-ref", "old-key");
+        ASSERT(json_push_back(&items, &item));
+        json_free(&item);
+        fmx_begin(&s, FMX_SEND_PATH, "zcl.fleet_steer_send.v1");
+        ASSERT(json_push_kv_str(&s.input, "grant", gid));
+        ASSERT(json_push_kv_str(&s.input, "from", FMX_SENDER));
+        ASSERT(json_push_kv_bool(&s.input, "require_ready", true));
+        ASSERT(json_push_kv(&s.input, "items", &items));
+        ASSERT(fmx_run(&s, zcl_native_handle_fleet_steer_send) && fmx_ok(&s));
+        ASSERT_EQ(fmx_int(&s, "accepted"), 1);
+        ASSERT_EQ(fmx_mail_count(), before + 1);
+        const struct json_value *results = fmx_arr(&s, "items");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 0), "recipient_presence"), "fresh");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 1), "recipient_presence"), "stale");
+        ASSERT_STR_EQ(fmx_wstr(json_at(results, 1), "error"), "RECIPIENT_NOT_READY");
+        fmx_end(&s);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    json_free(&items);
     fmx_restore();
     return failures;
 }
@@ -12459,6 +12594,9 @@ int test_fleet_steer(void)
     failures += fmx_t_carriage_case(2);
     failures += fmx_t_carriage_case(3);
     failures += fmx_t_carriage_full_board();
+    failures += fmx_t_send_presence_default();
+    failures += fmx_t_send_require_ready();
+    failures += fmx_t_send_presence_records();
     failures += fmx_t_directive_close_expiry();
     failures += fmx_t_receiver_identity();
     failures += fmx_t_receiver_down();

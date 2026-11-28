@@ -773,10 +773,13 @@ ZCL_COMMAND_READY_COMMAND(
     "fails outright "
     "only on bad batch input or a bad grant. Explicit result dispositions verify "
     "a full read against exact evidence; acceptance is not execution. "
-    "It contacts no peer and never waits.", 65536,
+    "recipient_presence is fresh/stale/none from local mail or receiver records. "
+    "require_ready=true refuses non-fresh recipients per item with "
+    "RECIPIENT_NOT_READY; omitted or false preserves normal append behavior. "
+    "It contacts no peer.", 65536,
     "fleet,steer,send,steering,chatgpt,directive,idempotent",
     "zcl.fleet_steer_send.input.v1", "zcl.fleet_steer_send.v1",
-    "grant,items,from", "items",
+    "grant,items,from,require_ready", "items",
     "z23 fleet steer send --items=[...]",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,
