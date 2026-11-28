@@ -14,6 +14,7 @@
 #include "controllers/strong_params.h"
 #include "chain/chain.h"
 #include "core/uint256.h"
+#include "core/core_io.h"
 #include "json/json.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
@@ -51,13 +52,15 @@ bool rpc_invalidateblock(const struct json_value *params, bool help,
         rpc_params_error(&p, result);
         LOG_FAIL("blockchain", "invalidateblock: invalid params");
     }
+    struct uint256 hash;
+    if (!parse_hash_str(hash_str, &hash)) {
+        json_set_str(result, "Invalid block hash format");
+        return false;
+    }
     if (!ctx->main_state) {
         json_set_str(result, "Not initialized");
         LOG_FAIL("blockchain", "invalidateblock: main_state not initialized");
     }
-
-    struct uint256 hash;
-    uint256_set_hex(&hash, hash_str);
 
     int tip_before = active_chain_height(&ctx->main_state->chain_active);
 
@@ -115,13 +118,15 @@ bool rpc_reconsiderblock(const struct json_value *params, bool help,
         rpc_params_error(&p, result);
         LOG_FAIL("blockchain", "reconsiderblock: invalid params");
     }
+    struct uint256 hash;
+    if (!parse_hash_str(hash_str, &hash)) {
+        json_set_str(result, "Invalid block hash format");
+        return false;
+    }
     if (!ctx->main_state) {
         json_set_str(result, "Not initialized");
         LOG_FAIL("blockchain", "reconsiderblock: main_state not initialized");
     }
-
-    struct uint256 hash;
-    uint256_set_hex(&hash, hash_str);
 
     struct uint256 out_hash;
     enum reconsider_result r =

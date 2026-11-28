@@ -2767,6 +2767,63 @@ static int rs_case_p2sh_2of2(void)
 
 int scs_run_tests(void);
 int wrc_run_tests(void);
+/* Unknown valid hashes cannot mutate the empty isolated index; distinguish
+ * parser refusal from the normal block-not-found response. */
+static bool rs_recovery_hash_call(struct rpc_table *tbl, const char *method,
+                                  const char *hash, bool valid)
+{
+    struct json_value params = {0}, value = {0}, result = {0};
+    json_set_array(&params);
+    json_set_str(&value, hash);
+    bool built = json_push_back(&params, &value);
+    bool accepted = built && rpc_table_execute(tbl, method, &params, &result);
+    const char *message = json_get_str(&result);
+    bool ok = built && !accepted && message &&
+        (valid ? strstr(message, "block_not_found") != NULL
+               : strcmp(message, "Invalid block hash format") == 0);
+    printf("rpc_safety: %s %s hash: %s (result: %s)\n",
+           method, valid ? "unknown" : "invalid", ok ? "OK" : "FAIL",
+           message ? message : "(none)");
+    json_free(&params);
+    json_free(&value);
+    json_free(&result);
+    return ok;
+}
+
+static int rs_recovery_hash_inputs(void)
+{
+    static const char *bad[] = {
+        "", "0", "0x1234", " 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+    };
+    static const char *good =
+        "0123456789aBcDeF0123456789AbCdEf0123456789aBcDeF0123456789AbCdEf";
+    static const char *methods[] = {"invalidateblock", "reconsiderblock"};
+    struct main_state ms;
+    struct rpc_table table;
+    main_state_init(&ms);
+    rpc_table_init(&table);
+    rpc_blockchain_set_state(&ms, NULL, NULL);
+    register_blockchain_rpc_commands(&table);
+    ensure_rpc_warmup_finished_once();
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        for (size_t j = 0; j < sizeof(bad) / sizeof(bad[0]); j++)
+            ok = rs_recovery_hash_call(&table, methods[i], bad[j], false) && ok;
+        ok = rs_recovery_hash_call(&table, methods[i], good, true) && ok;
+    }
+    static const char nul[] =
+        "[\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\u0000ff\"]";
+    struct json_value parsed = {0};
+    ok = !json_read(&parsed, nul, sizeof(nul) - 1u) && ok;
+    json_free(&parsed);
+    rpc_blockchain_set_state(NULL, NULL, NULL);
+    main_state_free(&ms);
+    printf("rpc_safety: recovery hash input validation... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_rpc_safety(void);
 int test_rpc_safety(void)
 {
@@ -2795,6 +2852,7 @@ int test_rpc_safety(void)
     failures += rs_case_sparse_getblockhash();
     failures += rs_case_txoutsetinfo();
     failures += rs_case_summary_tip();
+    failures += rs_recovery_hash_inputs();
 
     failures += rs_case_chainstate_guard(&aborted);
     if (aborted)
