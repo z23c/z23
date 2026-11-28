@@ -1,10 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: the Send page's actions and send results (beta13 sendButton,
  * confirmTx, cancelButton, memoButtonClicked, showSendSuccess and the
- * executeTransaction callbacks). Every path that sends goes through
- * commit(), which only runs from the confirm dialog (or the de-shield
- * acknowledgement after it) and closes that dialog before it does anything
- * else. Nothing is sent when any validation fails. */
+ * executeTransaction callbacks). An Address Book click fills that recipient
+ * with the next other address this wallet already holds. Every path that
+ * sends goes through commit(), which only runs from the confirm dialog (or
+ * the de-shield acknowledgement after it) and closes that dialog before it
+ * does anything else. Nothing is sent when any validation fails. */
 #if defined(_WIN32)
 #include <windows.h>
 #include <shellapi.h>
@@ -445,6 +446,53 @@ static void cancel(struct zw_send *s, const struct zw_send_env *env)
     }
 }
 
+/* A balance row the recipient box can take: present, checksum-valid, not the
+ * pay-from address, and not the text already in the box. */
+static bool book_row_pays(const struct zw_bal_row *r, const char *from, const char *cur)
+{
+    return r->addr[0] && zw_addr_check(r->addr) != ZW_AT_INVALID &&
+           strcmp(r->addr, from) != 0 && strcmp(r->addr, cur) != 0;
+}
+
+/* The next balance row after cur. Text that is not one of those rows starts
+ * at row 0, so the first address is not skipped. */
+static const char *book_pick(const struct zw_balances *bal, const char *from, const char *cur)
+{
+    size_t n, begin, k, at;
+    if (!bal || !bal->n || !from || !cur) return NULL;
+    n = bal->n;
+    begin = 0;
+    for (k = 0; k < n; k++) {
+        if (strcmp(bal->rows[k].addr, cur) != 0) continue;
+        begin = k + 1;
+        if (begin == n) begin = 0;
+        break;
+    }
+    for (k = 0; k < n; k++) {
+        at = begin + k;
+        if (at >= n) at -= n;
+        if (book_row_pays(&bal->rows[at], from, cur)) return bal->rows[at].addr;
+    }
+    return NULL;
+}
+
+static void act_book(struct zw_send *s, const struct zw_send_env *env, size_t i,
+                     struct zw_send_out *out)
+{
+    const struct zw_balances *bal = env->m ? env->m->bal : NULL;
+    const char *pick;
+    char id[GUI_ID_MAX];
+    if (i >= s->shown) return;
+    pick = book_pick(bal, s->form.from, s->form.to[i].addr);
+    if (!pick) {
+        say(out, "This wallet has no other address to pay.", 3000);
+        return;
+    }
+    snprintf(id, sizeof(id), "s_addr%zu", i + 1);
+    gui_ui_input_set(env->ui, id, pick);
+    zw_copy(s->form.to[i].addr, sizeof(s->form.to[i].addr), pick);
+}
+
 static bool act_from(struct zw_send *s, const char *a)
 {
     size_t i;
@@ -471,8 +519,8 @@ static void act_page(struct zw_send *s, const struct zw_send_env *env, const cha
         snprintf(id, sizeof(id), "s_addr%zu", ++s->shown);
         gui_ui_focus(env->ui, id);
     } else if ((i = index_of(a, "send.memo.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX) open_memo(s, env, i);
-    else if (index_of(a, "send.book.", ZW_SEND_RCPT_MAX) < ZW_SEND_RCPT_MAX)
-        say(out, "The address book opens in a later version.", 3000);
+    else if ((i = index_of(a, "send.book.", ZW_SEND_RCPT_MAX)) < ZW_SEND_RCPT_MAX)
+        act_book(s, env, i, out);
 }
 
 void zw_send_action(struct zw_send *s, const struct zw_send_env *env, const char *name, struct zw_send_out *out)
