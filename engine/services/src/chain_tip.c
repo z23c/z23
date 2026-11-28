@@ -12,6 +12,8 @@
 #include "models/database.h"
 #include "config/runtime.h"
 #include "jobs/tip_finalize_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
+#include "storage/progress_store.h"
 
 #include <sqlite3.h>
 #include <stdatomic.h>
@@ -111,6 +113,8 @@ struct zcl_result chain_set_active_tip(struct main_state *ms,
     if (!ms)
         return ZCL_ERR(-1, "chain_set_active_tip: NULL main_state src=%s reason=%s",
                        tip_source_name(src), reason ? reason : "");
+    if (utxo_reorg_reconcile_blocks_finalize(progress_store_db()))
+        return ZCL_ERR(-4, "chain_set_active_tip: held for pending reorg reconcile");
 
     int from_h = active_chain_height(&ms->chain_active);
 

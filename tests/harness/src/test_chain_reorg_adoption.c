@@ -15,6 +15,8 @@
 #include "primitives/transaction.h"
 #include "script/script.h"
 #include "services/chain_activation_service.h"
+#include "services/chain_tip.h"
+#include "event/event.h"
 #include "services/reducer_ingest_service.h"
 #include "storage/progress_store.h"
 #include "storage/coins_kv.h"
@@ -979,6 +981,46 @@ _test_next:
     return failures;
 }
 
+struct cra_tip_events { int updated, committed; };
+static void cra_tip_event(enum event_type type, uint32_t peer,
+                          const void *payload, uint32_t length, void *opaque)
+{
+    (void)peer; (void)payload; (void)length;
+    struct cra_tip_events *events = opaque;
+    if (type == EV_TIP_UPDATED) events->updated++;
+    if (type == EV_CHAIN_TIP_COMMIT) events->committed++;
+}
+
+static int cra_test_pending_tip_event(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: pending reconcile holds chain tip events ===\n");
+    struct cra_case c = {0};
+    struct cra_hook_capture cap = {0};
+    struct cra_tip_events events = {0};
+    struct utxo_reorg_record old = { .fork_height = 0, .first_height = 1,
+                                    .last_height = 1 };
+    ASSERT(cra_case_open(&c));
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    ASSERT(cra_put_record(progress_store_db(), &old));
+    ASSERT(event_observe(EV_TIP_UPDATED, cra_tip_event, &events));
+    ASSERT(event_observe(EV_CHAIN_TIP_COMMIT, cra_tip_event, &events));
+    struct block_index *before = active_chain_cached_tip(&c.e.ms.chain_active);
+    struct block_index *p = block_map_find(&c.e.ms.map_block_index, &c.ph);
+    ASSERT(p != NULL);
+    struct zcl_result r = chain_set_active_tip(&c.e.ms, p, TIP_FROM_TEST, "pending");
+    ASSERT(!r.ok);
+    ASSERT(active_chain_cached_tip(&c.e.ms.chain_active) == before);
+    ASSERT(events.updated == 0);
+    ASSERT(events.committed == 0);
+_test_next:
+    event_clear_observers(EV_TIP_UPDATED);
+    event_clear_observers(EV_CHAIN_TIP_COMMIT);
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    cra_case_close(&c);
+    return failures;
+}
+
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
 {
@@ -1003,5 +1045,6 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_pending_unwind();
     failures += cra_test_missing_old_tip();
     failures += cra_test_pending_blocks_adoption();
+    failures += cra_test_pending_tip_event();
     return failures;
 }
