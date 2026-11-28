@@ -13304,6 +13304,14 @@ static bool fmx_compat_skip(const char *key, int level)
     return false;
 }
 
+static int fmx_compat_level(int level, const char *key)
+{
+    if (level == 0 && key && !strcmp(key, "changes")) return 1;
+    if (level == 1) return 2;
+    if (level == 2 && key && !strcmp(key, "reply")) return 3;
+    return -1;
+}
+
 static bool fmx_compat_copy(struct json_value *dst, const struct json_value *src,
                             int level)
 {
@@ -13315,9 +13323,7 @@ static bool fmx_compat_copy(struct json_value *dst, const struct json_value *src
         struct json_value child;
         const char *key = src->type == JSON_OBJ ? src->keys[i] : NULL;
         if (key && fmx_compat_skip(key, level)) continue;
-        int next = level == 0 && key && !strcmp(key, "changes") ? 1 :
-                   level == 1 ? 2 :
-                   level == 2 && key && !strcmp(key, "reply") ? 3 : -1;
+        int next = fmx_compat_level(level, key);
         json_init(&child);
         bool ok = fmx_compat_copy(&child, &src->children[i], next);
         if (ok) ok = key ? json_push_kv(dst, key, &child) : json_push_back(dst, &child);

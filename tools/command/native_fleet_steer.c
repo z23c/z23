@@ -4271,6 +4271,12 @@ static bool fmc_dstate_open(const char *state)
 /* Returned admission/refusal must be the recipient's authenticated inbox
  * row, compatible with this exact directive. Other returned evidence keeps
  * absence unknown, including a structurally matching unsigned note. */
+static bool fmc_return_shape(const struct fmc_row *d, const struct fmc_row *r)
+{
+    return !strcmp(r->from, d->to) && strcmp(r->from, d->from) &&
+           !strcmp(r->ref, d->ref) && fmc_reply_addressed(d, r);
+}
+
 static enum fmc_observation fmc_return_observation(const struct json_value *rows,
                                                    const struct fmc_row *d)
 {
@@ -4279,9 +4285,7 @@ static enum fmc_observation fmc_return_observation(const struct json_value *rows
     for (size_t i = 0; rows && i < json_size(rows); i++) {
         struct fmc_row r;
         char disposition[32];
-        if (!fmc_rows_at(rows, i, &r) || strcmp(r.from, d->to) ||
-            strcmp(r.from, d->from) == 0 || strcmp(r.ref, d->ref) ||
-            !fmc_reply_addressed(d, &r))
+        if (!fmc_rows_at(rows, i, &r) || !fmc_return_shape(d, &r))
             continue;
         if (result == FMC_OBS_NO_RETURN)
             result = FMC_OBS_NONE;
@@ -7605,6 +7609,12 @@ static void fmc_brief_screen(const struct zcl_command_request *req,
              "required brief metadata exceeds the response budget", "budget_bytes");
 }
 
+static bool fmc_full_observations(const struct zcl_command_request *req,
+                                  bool changes_only)
+{
+    return !changes_only && json_get_bool(json_get(req->input, "all"));
+}
+
 static void fmc_do_brief(const struct zcl_command_request *req,
                          struct zcl_command_reply *reply,
                          const struct fmc_caller *who)
@@ -7637,7 +7647,7 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     json_set_array(&mv.skipped_spans);
     fmc_board_observe(req, observation_deadline_ms, &board);
     memset(&mc, 0, sizeof(mc));
-    mc.observations = !changes_only && json_get_bool(json_get(req->input, "all"));
+    mc.observations = fmc_full_observations(req, changes_only);
     ro.dt.observations = mc.observations;
     json_init(&mc.refs);
     json_init(&mc.carriage);
