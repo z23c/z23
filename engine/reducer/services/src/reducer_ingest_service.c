@@ -60,6 +60,7 @@
 #include "jobs/script_validate_stage.h"
 #include "jobs/proof_validate_stage.h"
 #include "jobs/utxo_apply_stage.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "jobs/tip_finalize_stage.h"
 #include "jobs/stage_helpers.h"
 #include "jobs/stage_repair.h"  /* header-solution repair-table backfill */
@@ -1010,6 +1011,7 @@ bool reducer_ingest_block(struct chain_activation_controller *ctl,
     /* Pending fallback: accept ONLY the live active tip (ingested == tip,
      * snapshotted under the lock) — a fork can't borrow another block's row. */
     if (applied && ingested && ingested == tip &&
+        !utxo_reorg_reconcile_blocks_finalize(progress_store_db()) &&
         reducer_pending_body_is_accepted(ctl->ms, ingested, out))
         return true;
 

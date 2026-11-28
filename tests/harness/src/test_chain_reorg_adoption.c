@@ -1450,6 +1450,8 @@ static int cra_test_no_row_v6(void)
     return cra_no_row_at_height(false);
 }
 
+#include "chain_reorg_adoption_composition.h"
+
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
 {
@@ -1484,5 +1486,7 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_wallet_crash_order();
     failures += cra_test_no_row_note();
     failures += cra_test_no_row_v6();
+    failures += cra_test_real_consumer();
+    failures += cra_test_pending_ingest();
     return failures;
 }
