@@ -46,6 +46,37 @@ static bool fork_int(const struct json_value *obj, const char *key, int64_t valu
     return v && v->type == JSON_INT && json_get_int(v) == value;
 }
 
+static bool fork_status_window(const struct json_value *doc, int height)
+{
+    return doc->type == JSON_OBJ && fork_int(doc, "parent_height", height) &&
+        fork_int(doc, "next_height", height + 1) && fork_int(doc, "start", 121) &&
+        fork_int(doc, "window", 20) && fork_int(doc, "required_votes", 19);
+}
+
+static bool fork_status_identity(const struct json_value *doc, const char *tip)
+{
+    const struct json_value *bound = json_get(doc, "rules_bound");
+    const char *hash = json_get_str(json_get(doc, "parent_hash"));
+    const char *catalog = json_get_str(json_get(doc, "catalog"));
+    return catalog && !strcmp(catalog, IW_BALLOT) && bound &&
+        bound->type == JSON_BOOL && json_get_bool(bound) && hash && !strcmp(hash, tip);
+}
+
+static bool fork_status_slot(const struct json_value *p, const char *name, int height,
+                             const char *tip, size_t i, int votes)
+{
+    const struct json_value *row = json_at(p, i);
+    const char *phase = row ? json_get_str(json_get(row, "phase_of_next_block")) : NULL;
+    const char *want = votes < 19 ? "expired" :
+        height + 1 >= 143 + (int)i ? "active" : "locked_in";
+    bool ok = row && row->type == JSON_OBJ && fork_int(row, "slot", (int64_t)i) &&
+        fork_int(row, "activation", 143 + (int64_t)i) &&
+        fork_int(row, "votes", votes) && phase && !strcmp(phase, want);
+    if (ok) printf("STATUS node=%s parent=%d hash=%s next=%d slot=%zu votes=%d phase=%s\n",
+                   name, height, tip, height + 1, i, votes, phase);
+    return ok;
+}
+
 static bool fork_status(struct rnf *n, const char *name, int height,
                         const char *tip, int a, int b)
 {
@@ -53,28 +84,11 @@ static bool fork_status(struct rnf *n, const char *name, int height,
     struct json_value doc = {0};
     int rc = iw_call(n, words);
     bool parsed = iw_clean_reply(rc) && json_read(&doc, iw.raw, strlen(iw.raw));
-    bool ok = parsed && doc.type == JSON_OBJ && fork_int(&doc, "parent_height", height) &&
-        fork_int(&doc, "next_height", height + 1) && fork_int(&doc, "start", 121) &&
-        fork_int(&doc, "window", 20) && fork_int(&doc, "required_votes", 19);
-    const struct json_value *bound = parsed ? json_get(&doc, "rules_bound") : NULL;
-    const char *hash = parsed ? json_get_str(json_get(&doc, "parent_hash")) : NULL;
-    const char *catalog = parsed ? json_get_str(json_get(&doc, "catalog")) : NULL;
-    ok = ok && catalog && !strcmp(catalog, IW_BALLOT);
-    ok = ok && bound && bound->type == JSON_BOOL && json_get_bool(bound) && hash && !strcmp(hash, tip);
     const struct json_value *p = parsed ? json_get(&doc, "proposals") : NULL;
-    ok = ok && p && p->type == JSON_ARR && json_size(p) == 2;
-    int votes[] = {a, b};
-    for (size_t i = 0; ok && i < 2; ++i) {
-        const struct json_value *row = json_at(p, i);
-        const char *phase = row ? json_get_str(json_get(row, "phase_of_next_block")) : NULL;
-        const char *want = votes[i] < 19 ? "expired" :
-            height + 1 >= 143 + (int)i ? "active" : "locked_in";
-        ok = row && row->type == JSON_OBJ && fork_int(row, "slot", (int64_t)i) &&
-            fork_int(row, "activation", 143 + (int64_t)i) &&
-            fork_int(row, "votes", votes[i]) && phase && !strcmp(phase, want);
-        if (ok) printf("STATUS node=%s parent=%d hash=%s next=%d slot=%zu votes=%d phase=%s\n",
-                       name, height, tip, height + 1, i, votes[i], phase);
-    }
+    bool ok = parsed && fork_status_window(&doc, height) &&
+        fork_status_identity(&doc, tip) && p && p->type == JSON_ARR &&
+        json_size(p) == 2 && fork_status_slot(p, name, height, tip, 0, a) &&
+        fork_status_slot(p, name, height, tip, 1, b);
     if (!ok) fprintf(stderr, "bad ballot status node=%s rc=%d raw=%s\n", name, rc, iw.raw);
     json_free(&doc);
     return ok;
@@ -154,69 +168,101 @@ static void fork_diagnostics(struct rnf *n, const char *name)
     fprintf(stderr, "LAST node=%s ballot_rc=%d ballot=%s\n", name, rc, iw.raw);
 }
 
-#define FORK_CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line=%d: %s\n", __LINE__, #x); goto fail; } } while (0)
-static int ironwood_fork_restart(void)
-{
-    memset(&iw, 0, sizeof(iw));
-    iw.research = true;
-    iw_arm();
-    iw_title_begin("branch switch", 1800000L);
+struct fork_run {
     char addr_a[256], addr_b[256], h138[80], a138[80], b138[80];
-    char a139[80] = {0}, b139[80] = {0}, atip[80], btip[80], peer[64];
+    char a139[80], b139[80], atip[80], btip[80], peer[64];
     char awork[65], bwork[65];
     int height;
+};
+
+#define FORK_CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line=%d: %s\n", __LINE__, #x); return false; } } while (0)
+static bool fork_common(struct fork_run *run)
+{
     FORK_CHECK(iw_prepare(&iw.miner, "fork_a") && iw_prepare(&iw.follower, "fork_b"));
     FORK_CHECK(iw_ports());
     FORK_CHECK(iw_start(&iw.miner, 0, &iw_miner_pid) && iw_wait_up(&iw.miner));
-    FORK_CHECK(fork_address(&iw.miner, addr_a));
-    FORK_CHECK(fork_batches(&iw.miner, addr_a, 120, NULL));
-    FORK_CHECK(fork_batches(&iw.miner, addr_a, 18, "0,1"));
-    FORK_CHECK(iw_chain(&iw.miner, &height, h138, sizeof(h138)) && height == 138);
+    FORK_CHECK(fork_address(&iw.miner, run->addr_a));
+    FORK_CHECK(fork_batches(&iw.miner, run->addr_a, 120, NULL));
+    FORK_CHECK(fork_batches(&iw.miner, run->addr_a, 18, "0,1"));
+    FORK_CHECK(iw_chain(&iw.miner, &run->height, run->h138, sizeof(run->h138)) && run->height == 138);
     FORK_CHECK(iw_start(&iw.follower, iw.miner.port[0], &iw_follower_pid) && iw_wait_up(&iw.follower));
     iw_title_begin("shared-tip sync", 90000L);
-    FORK_CHECK(iw_agree(138, h138));
+    FORK_CHECK(iw_agree(138, run->h138));
+    return true;
+}
+
+static bool fork_old_branch(struct fork_run *run)
+{
     iw_title_begin("isolated branches", 900000L);
     FORK_CHECK(iw_stop(&iw.follower, &iw_follower_pid));
     /* A has no persistent connection to B. Require its peer table empty. */
     iw_title_begin("peer disconnect", 15000L);
     FORK_CHECK(fork_isolated(&iw.miner));
     iw_title_begin("isolated branches", 900000L);
-    FORK_CHECK(fork_mine(&iw.miner, addr_a, 1, "0"));
-    FORK_CHECK(fork_hash(&iw.miner, 138, a138) && fork_hash(&iw.miner, 139, a139));
-    FORK_CHECK(fork_mine(&iw.miner, addr_a, 3, NULL));
-    FORK_CHECK(iw_chain(&iw.miner, &height, atip, sizeof(atip)) && height == 142);
-    FORK_CHECK(fork_status(&iw.miner, "A-old", 142, atip, 19, 18));
+    FORK_CHECK(fork_mine(&iw.miner, run->addr_a, 1, "0"));
+    FORK_CHECK(fork_hash(&iw.miner, 138, run->a138) && fork_hash(&iw.miner, 139, run->a139));
+    FORK_CHECK(fork_mine(&iw.miner, run->addr_a, 3, NULL));
+    FORK_CHECK(iw_chain(&iw.miner, &run->height, run->atip, sizeof(run->atip)) && run->height == 142);
+    FORK_CHECK(fork_status(&iw.miner, "A-old", 142, run->atip, 19, 18));
+    return true;
+}
+
+static bool fork_new_branch(struct fork_run *run)
+{
     /* Restart B with the dead sink, not A's port: no implicit reconnection. */
     FORK_CHECK(iw_start(&iw.follower, 0, &iw_follower_pid) && iw_wait_up(&iw.follower));
     FORK_CHECK(fork_isolated(&iw.follower) && fork_isolated(&iw.miner));
-    FORK_CHECK(iw_chain(&iw.follower, &height, b138, sizeof(b138)) && height == 138 && !strcmp(b138, h138));
-    FORK_CHECK(fork_address(&iw.follower, addr_b));
-    FORK_CHECK(fork_mine(&iw.follower, addr_b, 1, "1"));
-    FORK_CHECK(fork_hash(&iw.follower, 138, b138) && fork_hash(&iw.follower, 139, b139));
-    FORK_CHECK(!strcmp(a138, h138) && !strcmp(b138, h138) && strcmp(a139, b139));
-    printf("FORK parent138=%s A139=%s B139=%s\n", h138, a139, b139);
-    FORK_CHECK(fork_mine(&iw.follower, addr_b, 4, NULL));
-    FORK_CHECK(iw_chain(&iw.follower, &height, btip, sizeof(btip)) && height == 143);
-    FORK_CHECK(fork_status(&iw.follower, "B", 143, btip, 18, 19));
-    FORK_CHECK(fork_work(&iw.miner, awork) && fork_work(&iw.follower, bwork));
-    printf("CHAINWORK A=%s B=%s\n", awork, bwork);
-    FORK_CHECK(strcmp(bwork, awork) > 0);
-    snprintf(peer, sizeof(peer), "127.0.0.1:%u", iw.follower.port[0]);
-    const char *const connect[] = {"addnode", peer, "onetry", NULL};
+    FORK_CHECK(iw_chain(&iw.follower, &run->height, run->b138, sizeof(run->b138)) && run->height == 138 && !strcmp(run->b138, run->h138));
+    FORK_CHECK(fork_address(&iw.follower, run->addr_b));
+    FORK_CHECK(fork_mine(&iw.follower, run->addr_b, 1, "1"));
+    FORK_CHECK(fork_hash(&iw.follower, 138, run->b138) && fork_hash(&iw.follower, 139, run->b139));
+    FORK_CHECK(!strcmp(run->a138, run->h138) && !strcmp(run->b138, run->h138) && strcmp(run->a139, run->b139));
+    printf("FORK parent138=%s A139=%s B139=%s\n", run->h138, run->a139, run->b139);
+    FORK_CHECK(fork_mine(&iw.follower, run->addr_b, 4, NULL));
+    FORK_CHECK(iw_chain(&iw.follower, &run->height, run->btip, sizeof(run->btip)) && run->height == 143);
+    FORK_CHECK(fork_status(&iw.follower, "B", 143, run->btip, 18, 19));
+    FORK_CHECK(fork_work(&iw.miner, run->awork) && fork_work(&iw.follower, run->bwork));
+    printf("CHAINWORK A=%s B=%s\n", run->awork, run->bwork);
+    FORK_CHECK(strcmp(run->bwork, run->awork) > 0);
+    return true;
+}
+
+static bool fork_reconnect(struct fork_run *run)
+{
+    snprintf(run->peer, sizeof(run->peer), "127.0.0.1:%u", iw.follower.port[0]);
+    const char *const connect[] = {"addnode", run->peer, "onetry", NULL};
     FORK_CHECK(iw_clean_reply(iw_call(&iw.miner, connect)));
     iw_title_begin("post-reconnect convergence", 90000L);
-    FORK_CHECK(fork_a_outbound(peer));
-    FORK_CHECK(iw_agree(143, btip));
-    FORK_CHECK(fork_status(&iw.miner, "A-reorg", 143, btip, 18, 19));
-    FORK_CHECK(fork_status(&iw.follower, "B-winner", 143, btip, 18, 19));
+    FORK_CHECK(fork_a_outbound(run->peer));
+    FORK_CHECK(iw_agree(143, run->btip));
+    FORK_CHECK(fork_status(&iw.miner, "A-reorg", 143, run->btip, 18, 19));
+    FORK_CHECK(fork_status(&iw.follower, "B-winner", 143, run->btip, 18, 19));
+    return true;
+}
+
+static bool fork_restart_nodes(struct fork_run *run)
+{
     iw_title_begin("restart", 90000L);
     FORK_CHECK(iw_stop(&iw.follower, &iw_follower_pid) && iw_stop(&iw.miner, &iw_miner_pid));
     FORK_CHECK(iw_start(&iw.miner, 0, &iw_miner_pid) && iw_wait_up(&iw.miner));
     FORK_CHECK(iw_start(&iw.follower, 0, &iw_follower_pid) && iw_wait_up(&iw.follower));
     FORK_CHECK(fork_isolated(&iw.miner) && fork_isolated(&iw.follower));
-    FORK_CHECK(iw_agree(143, btip));
-    FORK_CHECK(fork_status(&iw.miner, "A-restart", 143, btip, 18, 19));
-    FORK_CHECK(fork_status(&iw.follower, "B-restart", 143, btip, 18, 19));
+    FORK_CHECK(iw_agree(143, run->btip));
+    FORK_CHECK(fork_status(&iw.miner, "A-restart", 143, run->btip, 18, 19));
+    FORK_CHECK(fork_status(&iw.follower, "B-restart", 143, run->btip, 18, 19));
+    return true;
+}
+
+#undef FORK_CHECK
+static int ironwood_fork_restart(void)
+{
+    struct fork_run run = {0};
+    memset(&iw, 0, sizeof(iw));
+    iw.research = true;
+    iw_arm();
+    iw_title_begin("branch switch", 1800000L);
+    if (!fork_common(&run) || !fork_old_branch(&run) || !fork_new_branch(&run) ||
+        !fork_reconnect(&run) || !fork_restart_nodes(&run)) goto fail;
     iw_cleanup();
     if (iw_cleanup_failed) return 1;
     puts("PASS: higher-work branch ballot switch survives restart");
