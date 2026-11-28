@@ -129,6 +129,7 @@ static struct {
     bool enabled;
     int64_t now_ms;
     const clock_iface_t *real;
+    int64_t last_wait_ms, total_wait_ms;
     int64_t local_at[2], changed[2], exported[2];
     int64_t arrival_at, arrived, arrival_beat;
     char row[2][512];
@@ -499,6 +500,8 @@ static void bmx_virtual_page(const struct json_value *in)
     if (!g_bmx_clock.enabled || !wait || json_get_int(wait) <= 0)
         return;
     g_bmx_wait_probe.calls++;
+    g_bmx_clock.last_wait_ms = json_get_int(wait);
+    g_bmx_clock.total_wait_ms += g_bmx_clock.last_wait_ms;
     int64_t end = g_bmx_clock.now_ms + json_get_int(wait);
     for (int i = 0; i < 2; i++) {
         if (g_bmx_clock.local_at[i] && !g_bmx_clock.changed[i] &&
@@ -1489,6 +1492,38 @@ static void bmx_virtual_stop(void)
         clock_set_default(g_bmx_clock.real);
         g_bmx_clock.enabled = false;
     }
+}
+
+static int bmx_t_uneven_window(void)
+{
+    int failures = 0;
+    struct rcv_drive_opts opts;
+    struct rcv_beat_stats st;
+    TEST("receiver clamps the last warm wait to the uneven window remainder") {
+        ASSERT(bmx_slice_setup(&opts, &st, "uneven-window"));
+        opts.wait_ms = 3273;
+        bmx_virtual_start();
+        int64_t start = g_bmx_clock.now_ms;
+        long long beats = zcl_devagent_receive_drive(&opts, &st);
+        int64_t elapsed = g_bmx_clock.now_ms - start;
+        bmx_virtual_stop();
+        printf("    uneven window last_ms=%lld total_ms=%lld elapsed_ms=%lld polls=%u\n",
+               (long long)g_bmx_clock.last_wait_ms,
+               (long long)g_bmx_clock.total_wait_ms, (long long)elapsed,
+               g_bmx_wait_probe.calls);
+        ASSERT_EQ(g_bmx_clock.last_wait_ms, 273);
+        ASSERT_EQ(g_bmx_clock.total_wait_ms, 3273);
+        ASSERT_EQ(elapsed, 3273);
+        ASSERT_EQ(g_bmx_wait_probe.calls, 10);
+        ASSERT_EQ(beats, 2);
+        ASSERT_EQ(st.wakes_by_timeout, 1);
+        ASSERT_EQ(st.board_wait_blocked, 0);
+        PASS();
+    }
+_test_next:;
+    bmx_virtual_stop();
+    bmx_teardown();
+    return failures;
 }
 
 static void bmx_virtual_row(char *row, size_t cap, const char *ref)
@@ -3523,6 +3558,7 @@ int test_devagent_boardmail(void)
     failures += bmx_t_blocked_window(2);
     failures += bmx_t_epoch_window();
     failures += bmx_t_quiet_thirty_seconds();
+    failures += bmx_t_uneven_window();
     failures += bmx_t_virtual_local(false);
     failures += bmx_t_virtual_local(true);
     failures += bmx_t_virtual_arrival();
