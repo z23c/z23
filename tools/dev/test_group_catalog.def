@@ -88,6 +88,7 @@ ZCL_TEST_GROUP(research_digest)
 ZCL_TEST_GROUP(wallet_book)
 ZCL_TEST_GROUP(netbase_split_host_port)
 ZCL_TEST_GROUP(research_policy)
+ZCL_TEST_GROUP(wallet_menu)
 ZCL_TEST_GROUP(portfwd)
 /* The install front door's release-pin judgement (platform/modules/install), which used to
  * live twice in shell and PowerShell and so was proved by neither runner. */

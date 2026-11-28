@@ -193,6 +193,10 @@ struct zw_send_out {
 /* Mirror the page's fields into the state; true when the page must rebuild. */
 bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env);
 void zw_send_action(struct zw_send *s, const struct zw_send_env *env, const char *name, struct zw_send_out *out);
+/* Edit > Address book: rebuild Send and run the first recipient's fill. */
+bool zw_send_menu_book(struct zw_model *m, struct gui_tree *t, struct gui_ui *ui,
+                       struct gui_window *win, const struct zw_options *o,
+                       const char *action, struct zw_send_out *out);
 void zw_send_wake(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out);
 void zw_send_show_failure(struct zw_send *s, struct gui_ui *ui); /* the "Couldn't send" box */
 void zw_send_seed(struct gui_ui *ui, const char *id, const char *text, size_t cap);

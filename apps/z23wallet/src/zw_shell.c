@@ -3,7 +3,8 @@
  * Help) with drop-down menus, the navigation rail (screens from
  * zw_screens.def, Advanced pinned to the bottom behind the gear), the page,
  * and the status bar (transient message left; node label and a 16x16
- * status icon right). Also the group-box helpers every screen uses. */
+ * status icon right). Edit's Address book is enabled and names menu.book.
+ * Also the group-box helpers every screen uses. */
 #include <stdio.h>
 #include <string.h>
 
@@ -109,7 +110,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
         break;
     case ZW_MENU_EDIT:
         gui_dialog(t, "menu_edit_pop", "", "menu.close");
-        menu_item(t, "me_book", "Address book (coming)", "menu.none", false);
+        menu_item(t, "me_book", "Address book", "menu.book", true);
         menu_item(t, "me_settings", "Settings\xE2\x80\xA6 (coming)", "menu.none", false);
         gui_end(t);
         break;

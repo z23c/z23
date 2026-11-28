@@ -2,8 +2,9 @@
  * Purpose: the Send page state (beta13 sendtab.cpp): the fields are mirrored
  * after every event and the view (badge, pay-from list and default,
  * available-to-send, totals, field borders, memo buttons, look-alike
- * warnings, "Send all") is derived from them and the model. The actions
- * and send results are in zw_send_act.c. */
+ * warnings, "Send all") is derived from them and the model. Edit's Address
+ * book opens this page and runs the Send button's fill. The actions and
+ * send results are in zw_send_act.c. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -254,4 +255,25 @@ bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env)
     if (s->fail_pending && s->dlg == ZW_DLG_NONE) zw_send_show_failure(s, env->ui);
     make_view(s, env->m);
     return s->key != old;
+}
+
+/* The Edit menu names menu.book. Rebuild Send, then the button's own fill. */
+bool zw_send_menu_book(struct zw_model *m, struct gui_tree *t, struct gui_ui *ui,
+                       struct gui_window *win, const struct zw_options *o,
+                       const char *action, struct zw_send_out *out)
+{
+    char err[96];
+    struct zw_send_env env;
+    if (!m || !t || !ui || !out || !action) return false;
+    if (strcmp(action, "menu.book") != 0) return false;
+    m->menu = ZW_MENU_NONE;
+    if (!m->send) return false;
+    env = (struct zw_send_env){ win, ui, m, o, m->now_s };
+    zw_send_sync(m->send, &env);
+    zw_shell_build(t, m, ZW_SCREEN_SEND);
+    if (!gui_tree_end(t, err, sizeof err)) return false;
+    gui_ui_rebind(ui);
+    zw_model_publish(m, ui, m->now_s);
+    zw_send_action(m->send, &env, "send.book.1", out);
+    return true;
 }

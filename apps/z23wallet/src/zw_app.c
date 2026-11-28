@@ -1,8 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: window open, the event loop, result drain, action dispatch,
  * poll scheduling, the first-result watchdog, menus, scripted headless
- * sessions, --shot and --bench. The UI thread never blocks on node I/O: it
- * waits on the window with deadlines. */
+ * sessions, --shot and --bench. Edit's Address book switches to Send and
+ * runs the fill. The UI thread never blocks on node I/O: it waits on the
+ * window with deadlines. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -416,7 +417,15 @@ static bool dispatch_menu(struct app *a, const char *name)
     else if (!strcmp(name, "app.exit")) a->running = false;
     else if (!strcmp(name, "help.about")) { a->model.menu = ZW_MENU_NONE; a->model.about_open = true; a->model_dirty = true; }
     else if (!strcmp(name, "about.close")) { a->model.about_open = false; a->model_dirty = true; }
-    else return false;
+    else if (!strcmp(name, "menu.book")) {
+        struct zw_send_out out;
+        memset(&out, 0, sizeof out);
+        if (a->screen != ZW_SCREEN_SEND) set_screen(a, ZW_SCREEN_SEND);
+        a->have_key = false;
+        if (!zw_send_menu_book(&a->model, a->tree, a->ui, a->win, a->o, name, &out))
+            a->model_dirty = true;
+        else send_apply(a, &out);
+    } else return false;
     return true;
 }
 
