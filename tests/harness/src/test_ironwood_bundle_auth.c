@@ -49,15 +49,15 @@ static int check_fixture(const char *path, size_t size)
     size_t spend = (size_t)(action.signature.data - wire);
     size_t binding = (size_t)(view.ironwood.binding_signature.data - wire);
     size_t proof = (size_t)(view.ironwood.proof.data - wire) + view.ironwood.proof.size - 32;
-    wire[spend] ^= 1;
+    tx.v6_wire.data[spend] ^= 1;
     CHECK(!ironwood_bundle_authenticate(wire, size, NULL, 0).ok);
-    wire[spend] ^= 1;
-    wire[binding] ^= 1;
+    tx.v6_wire.data[spend] ^= 1;
+    tx.v6_wire.data[binding] ^= 1;
     CHECK(!ironwood_bundle_authenticate(wire, size, NULL, 0).ok);
-    wire[binding] ^= 1;
-    wire[proof] ^= 1;
+    tx.v6_wire.data[binding] ^= 1;
+    tx.v6_wire.data[proof] ^= 1;
     CHECK(!ironwood_bundle_authenticate(wire, size, NULL, 0).ok);
-    wire[proof] ^= 1;
+    tx.v6_wire.data[proof] ^= 1;
     CHECK(!ironwood_bundle_authenticate(wire, size - 1, NULL, 0).ok);
     struct v6_prevout unexpected = {0};
     CHECK(!ironwood_bundle_authenticate(wire, size, &unexpected, 1).ok);
@@ -103,10 +103,54 @@ static int check_funded_prevout(void)
     return 0;
 }
 
+/* Public test-key fixture: bundle cryptography only, not coinbase admission. */
+static int check_release2_coinbase(void)
+{
+    uint8_t wire[6054];
+    FILE *f = fopen("tests/fixtures/ironwood/direct-reward-note.v6", "rb");
+    CHECK(f);
+    bool loaded = fread(wire, 1, sizeof wire, f) == sizeof wire &&
+        fgetc(f) == EOF && !ferror(f);
+    CHECK(fclose(f) == 0 && loaded);
+    struct v6_wire_view view;
+    CHECK(v6_core_parse(wire, sizeof wire, &view) == V6_WIRE_OK);
+    CHECK(view.inputs == 1 && view.outputs == 0 && view.ironwood.count == 1);
+    CHECK(zcl_read_u32_le(view.header.data + 8) == UINT32_C(0x3011b17a));
+    struct transaction tx;
+    struct byte_stream stream;
+    stream_init_from_data(&stream, wire, sizeof wire);
+    CHECK(transaction_v6_decode_prefix(&tx, &stream, sizeof wire) &&
+        !stream_remaining(&stream) && tx.num_vin == 1 && outpoint_is_null(&tx.vin[0].prevout));
+    const struct ironwood_verification_setup *setup = ironwood_postnu63_verification_setup();
+    struct zcl_result r = ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), NULL, 0, setup);
+    if (!r.ok) fprintf(stderr, "release-2 coinbase bundle refused: %s\n", r.message);
+    CHECK(r.ok);
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x37a5165b), NULL, 0, setup).ok);
+    struct transaction_v6_prevout unexpected = {0};
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), &unexpected, 1, setup).ok);
+    struct v6_action_view action;
+    CHECK(v6_core_bundle_action(&view.ironwood, 0, &action));
+    size_t spend = (size_t)(action.signature.data - wire);
+    size_t binding = (size_t)(view.ironwood.binding_signature.data - wire);
+    size_t proof = (size_t)(view.ironwood.proof.data - wire) + view.ironwood.proof.size - 32;
+    tx.v6_wire.data[spend] ^= 1;
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), NULL, 0, setup).ok);
+    tx.v6_wire.data[spend] ^= 1;
+    tx.v6_wire.data[binding] ^= 1;
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), NULL, 0, setup).ok);
+    tx.v6_wire.data[binding] ^= 1;
+    tx.v6_wire.data[proof] ^= 1;
+    CHECK(!ironwood_bundle_authenticate_checked(&tx, UINT32_C(0x3011b17a), NULL, 0, setup).ok);
+    tx.v6_wire.data[proof] ^= 1;
+    transaction_free(&tx);
+    return 0;
+}
+
 int test_ironwood_bundle_auth(void)
 {
     CHECK(check_fixture("tests/fixtures/ironwood/postnu63-two-action-payment.bin", 11518) == 0);
     CHECK(check_fixture("tests/fixtures/ironwood/postnu63-ballot-v6.bin", 9622) == 0);
     CHECK(check_funded_prevout() == 0);
+    CHECK(check_release2_coinbase() == 0);
     return 0;
 }
