@@ -29,6 +29,7 @@
 
 struct node_db;
 struct active_chain;
+struct block_index;
 struct wallet;
 
 /* ── Post-commit reopen retry ────────────────────────────────────────
@@ -223,5 +224,12 @@ int node_db_catchup_service_run(struct node_db *ndb,
 bool node_db_catchup_service_rewind_stale_fork(struct node_db *ndb,
                                                const struct active_chain *chain,
                                                const char *datadir);
+
+/* Unwind a proven displaced branch without consulting the chain window.
+ * A busy fold guard or connection sets *deferred. */
+bool node_db_catchup_unwind_known_fork(struct node_db *ndb, const char *datadir,
+                                       const struct block_index *fork,
+                                       struct block_index *const *displaced,
+                                       int depth, bool *deferred);
 
 #endif /* ZCL_SERVICES_NODE_DB_CATCHUP_SERVICE_H */

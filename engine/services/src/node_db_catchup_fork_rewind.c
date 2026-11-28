@@ -27,8 +27,11 @@
 #include "primitives/block.h"
 #include "storage/disk_block_io.h"
 #include "util/log_macros.h"
+#include "util/safe_alloc.h"
 #include "validation/chainstate.h"
 
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Maximum heights below the cursor inspected for a reorged-away row; a reorg
@@ -119,6 +122,13 @@ static bool fork_active_hash(void *ctx, int height, uint8_t out[32])
 static bool fork_move_cursor(void *ctx, int fork_h)
 {
     struct fork_block_source *r = ctx;
+    int current = -1;
+    if (!node_db_sync_get_tip_height_checked(r->ndb, &current))
+        return false; /* raw-return-ok:checked reader logs the error */
+    if (current < fork_h) {
+        r->cursor_moved = true; /* already below the fork: preserve the gap */
+        return true;
+    }
     if (fork_h < 0)
         r->cursor_moved = node_db_sync_reset_tip(r->ndb);
     else
@@ -135,6 +145,30 @@ static bool fork_move_cursor(void *ctx, int fork_h)
 static_assert(CATCHUP_FORK_SCAN_DEPTH + 1 <= CATALOG_HISTORY_DEPTH,
               "catalog digest history must cover the deepest fork the scan "
               "can rewind to");
+
+/* Shared failure policy: busy changes nothing and must be retried. Other
+ * failures retain the pre-existing cursor/blocker policy. */
+static bool fork_apply_unwind(struct fork_block_source *source, int fork_h,
+                              struct explorer_unwind_chain *src, bool *deferred)
+{
+    struct explorer_unwind_report report;
+    struct zcl_result unwound =
+        explorer_index_unwind_above_chain(source->ndb, fork_h, src, &report);
+    if (!unwound.ok && unwound.code == EXPLORER_UNWIND_ERR_BUSY) {
+        *deferred = true;
+        LOG_WARN("catchup", "reorg unwind to height %d deferred: %s", fork_h,
+                 unwound.message);
+        return false;
+    }
+    if (!unwound.ok)
+        LOG_ERROR("catchup", "reorg unwind to height %d failed (%s): ZNAM/"
+                  "ZID/ZDIR and token tables may still hold the losing "
+                  "branch; run a reindex-explorer to rebuild them", fork_h,
+                  unwound.message);
+    if (!source->cursor_moved && unwound.code != EXPLORER_UNWIND_ERR_HOOK)
+        (void)fork_move_cursor(source, fork_h);
+    return source->cursor_moved;
+}
 
 /* Rewind the cursor to the highest height below `stale_h` that has an
  * active-chain slot (a sparse chain may lack the slot right below); none ->
@@ -168,23 +202,97 @@ static bool fork_rewind_below(struct node_db *ndb,
         .after_commit = fork_move_cursor,
         .ctx = &source,
     };
-    struct explorer_unwind_report report;
-    struct zcl_result unwound =
-        explorer_index_unwind_above_chain(ndb, fork_h, &src, &report);
-    if (!unwound.ok && unwound.code == EXPLORER_UNWIND_ERR_BUSY) {
-        *deferred = true;
-        LOG_WARN("catchup", "reorg unwind to height %d deferred: %s", fork_h,
-                 unwound.message);
-        return false;
+    return fork_apply_unwind(&source, fork_h, &src, deferred);
+}
+
+struct known_fork_source {
+    struct fork_block_source base; /* callbacks may use the shared prefix */
+    struct block_index *const *displaced;
+    int depth;
+    const struct block_index **ancestors;
+};
+
+/* Replay requests ascending heights but pprev only goes down. Cache the
+ * ancestor path in one walk so all subsequent lookups are constant time. */
+static bool known_cache_ancestors(struct known_fork_source *r)
+{
+    const struct block_index *fork = r->base.fork;
+    if (!fork || fork->nHeight < 0) return false;
+    size_t n = (size_t)fork->nHeight + 1;
+    r->ancestors = zcl_calloc(n, sizeof(*r->ancestors),
+                              "known fork ancestors");
+    if (!r->ancestors) return false; /* raw-return-ok:allocation logged */
+    const struct block_index *p = fork;
+    while (p && p->nHeight >= 0 && p->nHeight <= fork->nHeight) {
+        r->ancestors[p->nHeight] = p;
+        if (p->pprev && p->pprev->nHeight >= p->nHeight) break;
+        p = p->pprev;
     }
-    if (!unwound.ok)
-        LOG_ERROR("catchup", "reorg unwind to height %d failed (%s): ZNAM/"
-                  "ZID/ZDIR and token tables may still hold the losing "
-                  "branch; run a reindex-explorer to rebuild them", fork_h,
-                  unwound.message);
-    if (!source.cursor_moved && unwound.code != EXPLORER_UNWIND_ERR_HOOK)
-        (void)fork_move_cursor(&source, fork_h);
-    return source.cursor_moved;
+    return true;
+}
+
+static bool known_read_block(void *ctx, int height, struct block *out)
+{
+    struct known_fork_source *r = ctx;
+    if (!r->base.fork || height < 0 || height > r->base.fork->nHeight)
+        return false;
+    if (!r->ancestors && !known_cache_ancestors(r))
+        return false;
+    const struct block_index *p = r->ancestors[height];
+    if (!p || !(p->nStatus & BLOCK_HAVE_DATA)) return false;
+    return read_block_from_disk_index(out, p, r->base.datadir);
+}
+
+static bool known_displaced_hash(void *ctx, int height, uint8_t out[32])
+{
+    const struct known_fork_source *r = ctx;
+    int fork_h = r->base.fork ? r->base.fork->nHeight : -1;
+    int64_t i = (int64_t)height - fork_h - 1;
+    if (i < 0 || i >= r->depth || !r->displaced[i]->phashBlock) return false;
+    memcpy(out, r->displaced[i]->phashBlock->data, 32);
+    return true;
+}
+
+static bool known_path_valid(const struct block_index *fork,
+                             struct block_index *const *path, int depth)
+{
+    if (!path || depth < 1 || (fork && (fork->nHeight < 0 || !fork->phashBlock)))
+        return false;
+    const struct block_index *prev = fork;
+    int64_t expected = fork ? (int64_t)fork->nHeight + 1 : 0;
+    for (int i = 0; i < depth; i++, expected++) {
+        if (!path[i] || !path[i]->phashBlock || path[i]->pprev != prev ||
+            expected > INT_MAX || path[i]->nHeight != expected)
+            return false;
+        prev = path[i];
+    }
+    return true;
+}
+
+bool node_db_catchup_unwind_known_fork(struct node_db *ndb, const char *datadir,
+                                       const struct block_index *fork,
+                                       struct block_index *const *displaced,
+                                       int depth, bool *deferred)
+{
+    if (!deferred) LOG_FAIL("catchup", "known fork unwind: missing deferred output");
+    *deferred = false;
+    if (!ndb || !ndb->open || !known_path_valid(fork, displaced, depth))
+        LOG_FAIL("catchup", "known fork unwind: invalid db or displaced path "
+                 "(fork=%d depth=%d)", fork ? fork->nHeight : -1, depth);
+    int fork_h = fork ? fork->nHeight : -1;
+    struct known_fork_source source = {
+        .base = {.ndb = ndb, .datadir = datadir, .fork = fork},
+        .displaced = displaced, .depth = depth,
+    };
+    struct explorer_unwind_chain src = {
+        .read = datadir ? known_read_block : NULL,
+        .displaced_hash = known_displaced_hash,
+        .after_commit = fork_move_cursor,
+        .ctx = &source,
+    };
+    bool ok = fork_apply_unwind(&source.base, fork_h, &src, deferred);
+    free(source.ancestors);
+    return ok;
 }
 
 int node_db_catchup_fork_rewind_at(struct node_db *ndb,
