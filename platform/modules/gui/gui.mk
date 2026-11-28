@@ -16,4 +16,7 @@ endif
 GUI_DEP_SRCS := platform/modules/base/src/safe_alloc.c platform/modules/base/src/cleanse.c \
 	platform/modules/json/src/json.c platform/modules/util/src/png_writer.c \
 	platform/modules/sha3/src/sha3.c
+ifneq ($(ZCL_HOST_WINDOWS),)
+GUI_DEP_SRCS += platform/modules/platform/src/clock.c
+endif
 GUI_TEST_SRCS := $(GUI_SRCS)
