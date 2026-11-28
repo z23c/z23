@@ -1792,12 +1792,73 @@ static int test_mail_exact_nul(void)
         dvx_pull(&p, 0, NULL, NULL);
         ASSERT(dvx_run(&p) && dvx_ok(&p));
         ASSERT_EQ(dvx_int(&p, "count"), 0);
+        ASSERT_EQ(dvx_int(&p, "skipped"), 1);
+        const char *entry = strstr(dvx_str(&p, "next_since"), "inbox.a.jsonl:");
+        long long off = -1;
+        ASSERT(entry && sscanf(entry, "inbox.a.jsonl:%lld", &off) == 1);
+        ASSERT_EQ(off, sizeof(bytes) - 1);
         dvx_end(&p);
         dvx_restore();
         PASS();
     } _test_next:;
     dvx_restore();
     return failures;
+}
+
+static int test_mail_nul_line_reader(void)
+{
+    int failures = 0;
+    TEST("mail: complete NUL lines are LONG; incomplete lines remain PARTIAL") {
+        dvx_isolate("nul_line_reader");
+        dvx_import_stream("inbox.a", "");
+        char dir[1024], path[1200], line[256];
+        dvx_maildir(dir, sizeof(dir));
+        (void)snprintf(path, sizeof(path), "%s/inbox.a.jsonl", dir);
+        FILE *f = fopen(path, "wb+");
+        ASSERT(f != NULL);
+        static const char data[] = {'{','\0','}','\n','{','}','\n','x','\0','y'};
+        ASSERT_EQ(fwrite(data, 1, sizeof(data), f), sizeof(data));
+        ASSERT_EQ(fseek(f, 0, SEEK_SET), 0);
+        ASSERT_EQ(dvm_projection_read_line(f, line, sizeof(line)), DVM_PROJECTION_LONG);
+        ASSERT_EQ(dvm_projection_read_line(f, line, sizeof(line)), DVM_PROJECTION_OK);
+        ASSERT_STR_EQ(line, "{}\n");
+        ASSERT_EQ(dvm_projection_read_line(f, line, sizeof(line)), DVM_PROJECTION_PARTIAL);
+        ASSERT_EQ(fseek(f, 0, SEEK_END), 0);
+        ASSERT(fputc('\n', f) != EOF && fflush(f) == 0);
+        ASSERT_EQ(fseek(f, 7, SEEK_SET), 0);
+        ASSERT_EQ(dvm_projection_read_line(f, line, sizeof(line)), DVM_PROJECTION_LONG);
+        ASSERT_EQ(dvm_projection_read_line(f, line, sizeof(line)), DVM_PROJECTION_EOF);
+        ASSERT_EQ(fclose(f), 0);
+        dvx_restore(); PASS();
+    } _test_next:;
+    dvx_restore(); return failures;
+}
+
+static int test_mail_partial_sources(void)
+{
+    int failures = 0;
+    TEST("mail: partial source marker requires a withheld row in that stream") {
+        dvx_isolate("partial_sources");
+        dvx_import_stream("inbox.a",
+            "{\"seq\":1,\"ts\":\"t\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"x\",\"ref\":\"a\"}\n{\"partial\"");
+        dvx_import_stream("inbox.b", "{\"kind\":\"land\"}\n{\"partial\"");
+        struct dvx_call p;
+        dvx_pull_token(&p, "0|", NULL);
+        ASSERT(dvx_run(&p) && dvx_ok(&p));
+        ASSERT_EQ(dvx_int(&p, "count"), 1);
+        const struct json_value *sources = dvx_arr(&p, "sources");
+        ASSERT_EQ(json_size(sources), 2);
+        const struct json_value *a = json_at(sources, 0);
+        const struct json_value *b = json_at(sources, 1);
+        ASSERT_STR_EQ(json_get_str(json_get(a, "stream")), "inbox.a.jsonl");
+        ASSERT_STR_EQ(json_get_str(json_get(b, "stream")), "inbox.b.jsonl");
+        ASSERT(!json_get_bool(json_get(a, "complete")));
+        ASSERT(!json_get_bool(json_get(b, "complete")));
+        ASSERT(json_get(a, "partial") == NULL);
+        ASSERT(json_get_bool(json_get(b, "partial")));
+        dvx_end(&p); dvx_restore(); PASS();
+    } _test_next:;
+    dvx_restore(); return failures;
 }
 
 static int test_mail_prefix_cursor(void)
@@ -2899,6 +2960,8 @@ static int test_mail_read_side_checks(void)
     failures += test_mail_exact_maximum();
     failures += test_mail_exact_malformed();
     failures += test_mail_exact_nul();
+    failures += test_mail_nul_line_reader();
+    failures += test_mail_partial_sources();
     failures += test_mail_prefix_cursor();
     failures += test_mail_paging();
     failures += test_mail_brief_drain();

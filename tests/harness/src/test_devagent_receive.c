@@ -1178,6 +1178,84 @@ static long long rtx_beat_once(struct rcv_beat_stats *st)
     return zcl_devagent_receive_drive(&o, st);
 }
 
+/* Convert the just-delivered fixture directive to one with an embedded NUL.
+ * It remains syntactically valid before the NUL, including sender binding. */
+static bool rtx_corrupt_last_directive(bool complete)
+{
+    char path[1400];
+    rtx_path(path, sizeof(path), "mail/inbox.chatgpt.jsonl");
+    FILE *f = fopen(path, "r+b");
+    if (!f) return false;
+    bool ok = fseek(f, -1, SEEK_END) == 0 && fputc('\0', f) != EOF;
+    if (complete) ok = ok && fputc('\n', f) != EOF;
+    return fclose(f) == 0 && ok;
+}
+
+static int test_receive_nul_then_directive(void)
+{
+    int failures = 0;
+    TEST("receiver: directive after NUL line survives, NUL is never acted on") {
+        struct rcv_beat_stats st;
+        char body[4096];
+        rtx_isolate("nul-followed");
+        ASSERT(rtx_mint("chatgpt", "send", 3600, NULL, 0));
+        rtx_direction(body, sizeof(body), "hex_codec", "NUL directive.");
+        ASSERT(rtx_deliver("chatgpt", "box-a", "job-nul", body, 1));
+        ASSERT(rtx_corrupt_last_directive(true));
+        ASSERT(rtx_deliver("chatgpt", "box-a", "job-after-nul", body, 2));
+        ASSERT_EQ(rtx_beat_once(&st), 1);
+        ASSERT_EQ(st.intake_failed, 0);
+        ASSERT_EQ(st.seen, 1);
+        ASSERT_EQ(st.admitted, 1);
+        ASSERT_EQ(rtx_queue_count("queued", "job-nul"), 0);
+        ASSERT_EQ(rtx_queue_count("queued", "job-after-nul"), 1);
+        ASSERT_EQ(rtx_answers("job-nul", "state="), 0);
+        ASSERT_EQ(rtx_answers("job-after-nul", "state=accepted"), 1);
+        PASS();
+    } _test_next:;
+    rtx_restore(); return failures;
+}
+
+static int test_receive_nul_tail(void)
+{
+    int failures = 0;
+    TEST("receiver: complete trailing NUL line advances intake, partial waits") {
+        struct rcv_beat_stats st;
+        char body[4096], path[1400], state[8192];
+        struct stat sb;
+        rtx_isolate("nul-tail");
+        ASSERT(rtx_mint("chatgpt", "send", 3600, NULL, 0));
+        rtx_direction(body, sizeof(body), "hex_codec", "Never admit this.");
+        ASSERT(rtx_deliver("chatgpt", "box-a", "job-nul-tail", body, 1));
+        ASSERT(rtx_corrupt_last_directive(false));
+        ASSERT_EQ(rtx_beat_once(&st), 1);
+        ASSERT_EQ(st.seen, 0);
+        ASSERT_EQ(st.admitted, 0);
+        ASSERT(rtx_read("receive/intake.state", state, sizeof(state)));
+        const char *entry = strstr(state, "inbox.chatgpt.jsonl:");
+        long long off = -1;
+        ASSERT(entry && sscanf(entry, "inbox.chatgpt.jsonl:%lld", &off) == 1);
+        ASSERT_EQ(off, 0);
+        rtx_path(path, sizeof(path), "mail/inbox.chatgpt.jsonl");
+        FILE *file = fopen(path, "ab");
+        ASSERT(file && fputc('\n', file) != EOF && fclose(file) == 0);
+        ASSERT_EQ(stat(path, &sb), 0);
+        ASSERT_EQ(rtx_beat_once(&st), 1);
+        ASSERT_EQ(st.intake_failed, 0);
+        ASSERT_EQ(st.seen, 0);
+        ASSERT_EQ(st.admitted, 0);
+        ASSERT(rtx_read("receive/intake.state", state, sizeof(state)));
+        entry = strstr(state, "inbox.chatgpt.jsonl:");
+        off = -1;
+        ASSERT(entry && sscanf(entry, "inbox.chatgpt.jsonl:%lld", &off) == 1);
+        ASSERT_EQ(off, (long long)sb.st_size);
+        ASSERT_EQ(rtx_queue_count("queued", "job-nul-tail"), 0);
+        ASSERT_EQ(rtx_answers("job-nul-tail", "state="), 0);
+        PASS();
+    } _test_next:;
+    rtx_restore(); return failures;
+}
+
 /* Run filesystem mutations at an actual armed-watch boundary. No sleeping
  * thread can accidentally replace the directory before the watch opens. */
 struct rtx_mailbox_probe {
@@ -3251,6 +3329,8 @@ int test_devagent_receive(void)
     failures += test_receive_marker_retry(0);
     failures += test_receive_marker_retry(2);
     failures += test_receive_intake_paging();
+    failures += test_receive_nul_then_directive();
+    failures += test_receive_nul_tail();
     failures += test_receive_page_hole();
     failures += test_receive_intake_tail();
     failures += test_receive_answer_fields();

@@ -1537,6 +1537,7 @@ struct dvm_stream {
     bool has_head;
     bool named; /* the resume token already named this stream */
     bool partial; /* the last line has not yet been terminated */
+    bool withheld; /* this page consumed a line it did not return */
     struct dvm_row head;
 };
 
@@ -1920,12 +1921,11 @@ static enum dvm_line_kind dvm_read_line(FILE *f, char *buf, size_t cap)
     if (!fgets(buf, (int)cap, f))
         return DVM_LINE_EOF;
     long end = ftell(f);
-    /* strlen stops at an embedded NUL; fgets has already consumed the
-     * newline in that case, and must not eat the following line. */
+    /* An embedded NUL must not hide the newline fgets already consumed. */
     len = start >= 0 && end >= start && (unsigned long)(end - start) < cap
               ? (size_t)(end - start) : strlen(buf);
     if (len > 0 && buf[len - 1] == '\n')
-        return DVM_LINE_OK;
+        return memchr(buf, '\0', len) ? DVM_LINE_LONG : DVM_LINE_OK;
     if (feof(f))
         return DVM_LINE_PARTIAL;
     for (;;) {
@@ -1975,9 +1975,10 @@ static bool dvm_row_wanted(const char *buf, const struct dvm_pull_filter *filter
     return dvm_row_matches(r, filter);
 }
 
-static void dvm_skip_span(struct dvm_pull_state *ps, const struct dvm_stream *s,
+static void dvm_skip_span(struct dvm_pull_state *ps, struct dvm_stream *s,
                           long long start, long long end)
 {
+    s->withheld = true;
     for (size_t i = ps->nspans; i > 0; i--) {
         struct dvm_skipped_span *span = &ps->spans[i - 1];
         if (strcmp(span->stream, s->name)) continue;
@@ -3104,7 +3105,7 @@ static bool dvm_pull_sources(struct zcl_command_reply *reply,
         ok &= json_push_kv_int(&item, "size", size);
         ok &= json_push_kv_bool(&item, "complete",
                                 size >= 0 && st->off == size);
-        if (st->partial && size > st->off)
+        if (st->partial && st->withheld && size > st->off)
             ok &= json_push_kv_bool(&item, "partial", true);
         ok &= json_push_back(&arr, &item);
         json_free(&item);
