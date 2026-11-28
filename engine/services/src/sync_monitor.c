@@ -743,6 +743,22 @@ static bool sync_monitor_is_next_child(const struct block_index *bi,
            bi->phashBlock && !(bi->nStatus & BLOCK_FAILED_MASK);
 }
 
+/* Bound work under cs_main when sparse or partially restored indexes lack skips. */
+static struct block_index *sync_monitor_near_ancestor(struct block_index *bi,
+                                                       int height)
+{
+    for (unsigned steps = 0; bi && bi->nHeight > height && steps < 64; steps++) {
+        struct block_index *skip = bi->pskip;
+        if (skip && skip->nHeight >= height && skip->nHeight < bi->nHeight)
+            bi = skip;
+        else if (bi->pprev && bi->pprev->nHeight == bi->nHeight - 1)
+            bi = bi->pprev;
+        else
+            return NULL;
+    }
+    return bi && bi->nHeight == height ? bi : NULL;
+}
+
 bool sync_monitor_active_next_child_exists(struct main_state *ms,
                                            struct block_index *tip,
                                            int next_h)
@@ -754,6 +770,13 @@ bool sync_monitor_active_next_child_exists(struct main_state *ms,
     if (sync_monitor_is_next_child(best, tip, next_h) &&
         block_map_find(&ms->map_block_index, best->phashBlock) == best)
         return true;
+
+    if (best && best->nHeight > next_h) {
+        struct block_index *child = sync_monitor_near_ancestor(best, next_h);
+        if (sync_monitor_is_next_child(child, tip, next_h) &&
+            block_map_find(&ms->map_block_index, child->phashBlock) == child)
+            return true;
+    }
 
     size_t iter = 0;
     struct block_index *bi = NULL;

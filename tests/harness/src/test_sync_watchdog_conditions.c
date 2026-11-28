@@ -1376,6 +1376,29 @@ static int sync_watchdog_case_mapped_next_child(void)
         child->phashBlock = saved_hash;
         SYNC_WATCHDOG_CHECK("failed, wrong height, wrong parent and null hash", ok);
 
+        /* A higher best header can reach the mapped child through a skip. */
+        struct block_index higher = {0};
+        higher.nHeight = 1000;
+        higher.pskip = child;
+        ms.pindex_best_header = &higher;
+        ok = sync_monitor_active_next_child_exists(&ms, tip, 11);
+        child->nStatus = BLOCK_FAILED_VALID;
+        ok = ok && !sync_monitor_active_next_child_exists(&ms, tip, 11);
+        child->nStatus = 0;
+        higher.pskip = &unregistered;
+        unregistered.nStatus = 0;
+        ok = ok && sync_monitor_active_next_child_exists(&ms, tip, 11);
+        higher.pskip = NULL; /* Sparse ancestry must fall back to the map. */
+        ok = ok && sync_monitor_active_next_child_exists(&ms, tip, 11);
+        struct block_index sparse[65] = {0};
+        for (int i = 0; i < 65; i++) {
+            sparse[i].nHeight = 12 + i;
+            sparse[i].pprev = i ? &sparse[i - 1] : child;
+        }
+        ms.pindex_best_header = &sparse[64];
+        ok = ok && sync_monitor_active_next_child_exists(&ms, tip, 11);
+        SYNC_WATCHDOG_CHECK("higher best child and conservative fallback", ok);
+
         unregistered.nStatus = BLOCK_FAILED_VALID;
         ms.pindex_best_header = &unregistered;
         ok = sync_monitor_active_next_child_exists(&ms, tip, 11);
