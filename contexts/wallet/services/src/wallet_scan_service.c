@@ -651,7 +651,7 @@ static bool wallet_scan_authenticate_block(struct block *blk)
                 chain_params_get() != profile->chain ||
                 !ironwood_checked_wire(tx, MAX_BLOCK_SIZE, &view).ok) return false;
         } else if (!transaction_hash_serialized(tx, &tx->hash)) {
-            return false;
+            return false; // raw-return-ok:transaction-hash-failure-already-logged
         }
     }
     return domain_consensus_check_block_merkle_root(blk, NULL, 0, NULL).ok;

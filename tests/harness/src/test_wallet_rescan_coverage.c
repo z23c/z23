@@ -3389,6 +3389,7 @@ static int wrc_u_unreadable_holes(const struct wallet *w,
 /* Public synthetic withdrawal: exercise the actual framed Pass 2 and cold row reader. */
 static bool wrc_v6_read_withdrawal(struct transaction *tx)
 {
+    transaction_init(tx);
     uint8_t wire[10000];
     FILE *f = fopen("tests/fixtures/ironwood/postnu63-h1-reward-withdrawal.v6", "rb");
     if (!f) return false;
@@ -3398,7 +3399,6 @@ static bool wrc_v6_read_withdrawal(struct transaction *tx)
     if (!ok) return false;
     struct byte_stream s;
     stream_init_from_data(&s, wire, n);
-    transaction_init(tx);
     return transaction_v6_decode_prefix(tx, &s, n) && !stream_remaining(&s);
 }
 
