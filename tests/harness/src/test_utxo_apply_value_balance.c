@@ -1125,15 +1125,26 @@ static int uavb_release2_coinbase_subsidy(void)
     struct transaction tx;
     struct byte_stream stream;
     stream_init_from_data(&stream, wire, sizeof wire);
-    if (!ok || !transaction_v6_decode_prefix(&tx, &stream, sizeof wire) ||
-        stream_remaining(&stream)) {
+    if (!ok || !transaction_v6_decode_prefix(&tx, &stream, sizeof wire)) {
         UAVB_CHECK("release2 reward fixture decodes", false);
         return failures;
     }
-    ok = transaction_is_coinbase(&tx) && tx.num_vout == 0 &&
-        tx.ironwood_value_balance == -INT64_C(1250000000) &&
+    ok = !stream_remaining(&stream) && transaction_is_coinbase(&tx) &&
+        tx.num_vout == 0 && tx.ironwood_value_balance == -INT64_C(1250000000) &&
         transaction_get_value_out(&tx) == INT64_C(1250000000) &&
-        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+        !chain_research_profile_current() && chain_params_get() &&
+        strcmp(chain_params_get()->strNetworkID, "main") == 0;
+    if (!ok) {
+        transaction_free(&tx);
+        UAVB_CHECK("release2 reward fixture preconditions", false);
+        return failures;
+    }
+    if (!chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD)) {
+        transaction_free(&tx);
+        chain_params_select(CHAIN_MAIN);
+        UAVB_CHECK("release2 profile selected", false);
+        return failures;
+    }
     struct block block;
     block_init(&block);
     block.vtx = &tx;
