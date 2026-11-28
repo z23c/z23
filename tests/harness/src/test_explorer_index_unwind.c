@@ -19,6 +19,7 @@
 
 #include "test/test_core.h"
 #include "models/database.h"
+#include "controllers/sync_controller.h"
 #include "services/explorer_unwind_service.h"
 #include "models/explorer_index.h"
 #include "models/op_return_index.h"
@@ -377,6 +378,16 @@ static struct node_db *uw_open(void)
     if (!ndb)
         return NULL;
     if (!node_db_open(ndb, ":memory:") || !ndb->open) {
+        free(ndb);
+        return NULL;
+    }
+    /* The fixture's common prefix is indexed through UW_FORK before any
+     * unwind. Publish that same projection boundary for the replay rule. */
+    uint8_t fork_hash[32];
+    memset(fork_hash, 0x50, sizeof(fork_hash));
+    fork_hash[0] = UW_FORK;
+    if (!node_db_sync_set_tip(ndb, fork_hash, UW_FORK)) {
+        node_db_close(ndb);
         free(ndb);
         return NULL;
     }
