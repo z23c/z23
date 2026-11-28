@@ -3769,6 +3769,8 @@ static int fmx_t_stale_emitted_presence(void)
         ASSERT_EQ(fmx_dcount(&b, "overdue"), 1);
         ASSERT_EQ(fmx_int(&b, "stale_worker_directives"), 1);
         ASSERT_EQ(fmx_int(&b, "overdue_worker_directives"), 1);
+        ASSERT(fmx_blocker_has(&b, "receiver showed liveness but has not answered"));
+        ASSERT(!fmx_blocker_has(&b, "no receiver evidence after"));
         fmx_end(&b);
         fmx_restore();
         PASS();
@@ -3831,11 +3833,12 @@ static int fmx_t_carriage_full_board(void)
             fmx_state_file("receive", "boardmail.refs", marker, true);
         }
         used = (size_t)snprintf(board, sizeof(board),
-                                "{\"ok\":true,\"has_more\":false,\"posts\":[");
+                                "{\"ok\":true,\"has_more\":true,\"posts\":[");
         for (int i = 0; i < 20; i++) {
             int n = snprintf(board + used, sizeof(board) - used,
-                             "%s{\"id\":\"post-%d\",\"kind\":\"note\",\"agent\":\"board-agent\",\"text\":\"hello\"}",
-                             i ? "," : "", i);
+                             "%s{\"id\":\"%064x\",\"created_at\":%d,"
+                             "\"kind\":\"note\",\"agent\":\"board-agent\",\"text\":\"hello\"}",
+                             i ? "," : "", i + 1, 1800000000 - i);
             ASSERT(n > 0 && (size_t)n < sizeof(board) - used);
             used += (size_t)n;
         }
@@ -3851,6 +3854,7 @@ static int fmx_t_carriage_full_board(void)
         int64_t elapsed = platform_time_monotonic_ms() - t0;
         printf("carriage_full_board elapsed_ms=%lld\n", (long long)elapsed);
         ASSERT(elapsed >= 0 && elapsed < 750);
+        ASSERT_STR_EQ(fmx_missing_reason(&b, "fleet.board"), "more_open_posts");
         ASSERT_EQ(fmx_dcount(&b, "carriage_blocked"), 64);
         ASSERT_EQ(fmx_int(&b, "stale_worker_directives"), 64);
         ASSERT_EQ(g_fmx_carriage_calls, 1);
@@ -4157,7 +4161,8 @@ static int fmx_t_directive_close_expiry(void)
         ASSERT(fmx_blocker_has(&b, "quiet-ref"));
         ASSERT(fmx_dcount(&b, "recipient_gone") == 2);
         ASSERT(json_get_int(fmx_get(&b, "open_worker_directives")) == 2);
-        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 1);
+        /* A legacy session role is not the hashed receiver role. */
+        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 0);
         ASSERT(json_get_int(fmx_get(&b, "stale_worker_directives")) == 2);
         fmx_end(&b);
         fmx_restore();

@@ -223,19 +223,25 @@ const char *zcl_fmc_presence_value(const char *name, long long last_seen, long l
     return now - last_seen <= 120 ? "fresh" : "stale";
 }
 
+static const char *carriage_text(const struct json_value *v, const char *key)
+{
+    const char *s = json_get_str(json_get(v, key));
+    return s && s[0] ? s : NULL;
+}
+
 bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *to,
                            long long age, const char *state,
                            const struct json_value *carriage, bool behind)
 {
     char cause[192];
     const char *next = "fleet.steer.evidence";
-    const char *unavailable = json_get_str(json_get(carriage, "unavailable"));
+    const char *unavailable = carriage_text(carriage, "unavailable");
     if (!strcmp(state, "no_receiver")) {
         (void)snprintf(cause, sizeof(cause), "no receiver presence on record since it was sent");
         next = "fleet.steer.close or start a receiver";
     } else if (!strcmp(state, "carriage_blocked")) {
         const char *fault = zcl_fmc_carriage_fault(carriage);
-        const char *reason = json_get_str(json_get(json_get(carriage, "dht"), "disabled_reason"));
+        const char *reason = carriage_text(json_get(carriage, "dht"), "disabled_reason");
         if (fault && !strcmp(fault, "local dht disabled")) {
             (void)snprintf(cause, sizeof(cause),
                            "exported to the board, this box cannot carry to it: local dht disabled (%.96s)",
@@ -245,6 +251,9 @@ bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *t
             (void)snprintf(cause, sizeof(cause),
                            "exported to the board, this box cannot carry to it: all peers blocked (%.96s)",
                            fault ? fault : "unknown");
+    } else if (!unavailable && !strcmp(state, "overdue")) {
+        (void)snprintf(cause, sizeof(cause),
+                       "receiver showed liveness but has not answered after %lld s", age);
     } else {
         (void)snprintf(cause, sizeof(cause),
                        "no receiver evidence after %lld s (threshold 120 s)%s%.80s",

@@ -112,9 +112,8 @@
  * "completed" is resolved for either kind from a retained queue outcome
  * naming the ref with an explicit pass verdict and rc 0. A change row
  * still "queued" carries queued_age_s, and a directive this host sent
- * with no receiver evidence past FMC_QUEUED_STALE_S (120 s) becomes the
- * blocker "directive <ref> to <to>: no receiver evidence after N s" — the
- * visible form of "send said QUEUED but the target never read it". The
+ * still queued past FMC_QUEUED_STALE_S (120 s) gets an evidence-classified
+ * blocker: no receiver, blocked carriage, or a live recipient without an answer. The
  * newest FMC_STALE_BLOCKER_CAP (8) are spelled out and one more line
  * counts the rest, so they never crowd every other blocker out.
  *
@@ -181,8 +180,8 @@
  * over it. `class` sorts every directive: broadcast (to `*`), owner (to a
  * name in ZCL_FLEET_OWNER_NAMES, comma-separated, default the host $USER), else
  * worker. An answered, closed, recipient_gone or unresolved directive, a
- * broadcast and an owner-addressed row are never "no receiver evidence"
- * blockers (unresolved exists only on a cut pass).
+ * broadcast and an owner-addressed row never get stale directive blockers
+ * (unresolved exists only on a cut pass).
  *
  * DIRECTIVE BACKLOG. Over the newest FMC_DIRECTIVE_SCAN (64) directives,
  * open_worker_directives counts worker directives that are not answered,
@@ -410,8 +409,8 @@ bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *t
 /* Worker roster: at most FMC_WORKER_TRACK distinct identities are tracked
  * per brief and FMC_WORKER_CAP are emitted, newest first; the rest are
  * counted in workers_total. Evidence newer than FMC_WORKER_ALIVE_WINDOW_S counts
- * as alive; a directive this host sent that is still queued with no
- * receiver evidence after FMC_QUEUED_STALE_S becomes a blocker. The reply
+ * as alive; a directive this host sent that is still queued after
+ * FMC_QUEUED_STALE_S becomes an evidence-classified blocker. The reply
  * data is held under FMC_REPLY_SOFT_BUDGET so the leaf's 64 KiB response
  * budget (envelope included) can never refuse the whole brief. */
 #define FMC_WORKER_CAP 16u
@@ -4059,7 +4058,7 @@ static void fmc_recipient_seen(const struct fmc_row *d, const struct fmc_row *r,
     if (!presence && !receiver && !own)
         return;
     long long t = fmc_ts_unix(r->ts);
-    if ((presence || receiver || own) && t > c->last_receiver)
+    if ((receiver || own) && t > c->last_receiver)
         c->last_receiver = t;
     if (t > c->last_seen)
         c->last_seen = t;
