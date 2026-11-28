@@ -4,6 +4,7 @@
 #include "header_admit_forward_rewind.h"
 #include "jobs/stage_helpers.h"
 #include "jobs/utxo_apply_delta.h"
+#include "jobs/utxo_reorg_reconcile.h"
 #include "core/arith_uint256.h"
 #include "event/event.h"
 #include "platform/time_compat.h"
@@ -90,6 +91,8 @@ bool header_admit_adopt_heavier_fork(struct main_state *ms, sqlite3 *db,
                                      uint64_t cursor)
 {
     if (!ms || !db) return refuse("missing state or database");
+    if (utxo_reorg_reconcile_blocks_finalize(db))
+        return refuse("reconcile pending");
     struct block_index *best = ms->pindex_best_header;
     struct block_index *tip = active_chain_cached_tip(&ms->chain_active);
     const char *early = adoption_early_refusal(best, tip);

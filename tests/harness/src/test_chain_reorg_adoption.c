@@ -1,3 +1,4 @@
+/* purpose: Exercise local fork adoption, unwind, and reconciliation. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 #include "test/test_core.h"
 #include "bloom/merkle.h"
@@ -946,6 +947,38 @@ _test_next:
     return failures;
 }
 
+static int cra_test_pending_blocks_adoption(void)
+{
+    int failures = 0;
+    printf("\n=== chain_reorg_adoption: pending reconcile holds adoption ===\n");
+    struct cra_case c = {0};
+    struct cra_hook_capture cap = {0};
+    struct utxo_reorg_record old = { .fork_height = 0, .first_height = 1,
+                                    .last_height = 1 };
+    ASSERT(cra_case_open(&c));
+    ASSERT(cra_reset_to_x(&c));
+    utxo_reorg_reconcile_bind(cra_capture_reconcile, &cap);
+    sqlite3 *db = progress_store_db();
+    ASSERT(cra_put_record(db, &old));
+    struct block_index *tip = active_chain_cached_tip(&c.e.ms.chain_active);
+    uint64_t header = stage_cursor_persisted(db, "header_admit", "header_admit");
+    uint64_t coins = stage_cursor_persisted(db, "utxo_apply", "utxo_apply");
+    uint64_t before = header_admit_adoption_count();
+    ASSERT(header_admit_adopt_heavier_fork(&c.e.ms, db, header));
+    ASSERT(active_chain_cached_tip(&c.e.ms.chain_active) == tip);
+    ASSERT(stage_cursor_persisted(db, "header_admit", "header_admit") == header);
+    ASSERT(stage_cursor_persisted(db, "utxo_apply", "utxo_apply") == coins);
+    ASSERT(header_admit_adoption_count() == before);
+    ASSERT(utxo_reorg_reconcile_consume(db));
+    ASSERT(header_admit_adopt_heavier_fork(&c.e.ms, db, header));
+    ASSERT(active_chain_cached_tip(&c.e.ms.chain_active)->nHeight == 1);
+    ASSERT(header_admit_adoption_count() == before + 1);
+_test_next:
+    utxo_reorg_reconcile_bind(NULL, NULL);
+    cra_case_close(&c);
+    return failures;
+}
+
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
 {
@@ -969,5 +1002,6 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_text_record();
     failures += cra_test_pending_unwind();
     failures += cra_test_missing_old_tip();
+    failures += cra_test_pending_blocks_adoption();
     return failures;
 }
