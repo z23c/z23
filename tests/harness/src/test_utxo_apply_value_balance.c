@@ -1111,25 +1111,32 @@ static int uavb_check_subsidy_ceiling(struct uavb_coin coin)
     return failures;
 }
 
+static bool uavb_load_release2_coinbase(struct transaction *tx)
+{
+    uint8_t wire[6054];
+    FILE *f = fopen("tests/fixtures/ironwood/direct-reward-note.v6", "rb");
+    if (!f) return false;
+    bool ok = fread(wire, 1, sizeof wire, f) == sizeof wire &&
+        fgetc(f) == EOF && !ferror(f);
+    if (fclose(f) != 0 || !ok) return false;
+    struct byte_stream stream;
+    stream_init_from_data(&stream, wire, sizeof wire);
+    if (!transaction_v6_decode_prefix(tx, &stream, sizeof wire)) { transaction_free(tx); return false; }
+    if (stream_remaining(&stream)) { transaction_free(tx); return false; }
+    return true;
+}
+
 /* Component-level subsidy check on the public-test-key release-2 coinbase.
  * The delta check does not authenticate the wire or admit a block. */
 static int uavb_release2_coinbase_subsidy(void)
 {
     int failures = 0;
-    uint8_t wire[6054];
-    FILE *f = fopen("tests/fixtures/ironwood/direct-reward-note.v6", "rb");
-    if (!f) { UAVB_CHECK("release2 reward fixture opens", false); return failures; }
-    bool ok = fread(wire, 1, sizeof wire, f) == sizeof wire &&
-        fgetc(f) == EOF && !ferror(f);
-    if (fclose(f) != 0) ok = false;
     struct transaction tx;
-    struct byte_stream stream;
-    stream_init_from_data(&stream, wire, sizeof wire);
-    if (!ok || !transaction_v6_decode_prefix(&tx, &stream, sizeof wire)) {
+    if (!uavb_load_release2_coinbase(&tx)) {
         UAVB_CHECK("release2 reward fixture decodes", false);
         return failures;
     }
-    ok = !stream_remaining(&stream) && transaction_is_coinbase(&tx) &&
+    bool ok = transaction_is_coinbase(&tx) &&
         tx.num_vout == 0 && tx.ironwood_value_balance == -INT64_C(1250000000) &&
         transaction_get_value_out(&tx) == INT64_C(1250000000) &&
         !chain_research_profile_current() && chain_params_get() &&
