@@ -170,13 +170,19 @@ from the recipient still wins. `steer_brief` reports
 `open_worker_directives`: among the newest 64 directives, the ones to a
 worker (not `*`, not an owner) that are not answered, closed or
 `recipient_gone`. A directive is `recipient_gone` when no ack or read covers
-it and its recipient posted a `presence-<name>` note here but no presence
+it and its recipient posted a `presence-<name>` or derived receiver-role note here but no presence
 note or row whose `from` is that name has appeared for 24 h (a session that
 posts as its Unix user does not refresh this; refresh presence). A name that never posted presence
 does not expire.
-`overdue_worker_directives` counts the open ones sent from this host with no
-receiver evidence after 120 s. Directives carry no deadline.
-`directive_queue[]` groups the open ones by recipient.
+`stale_worker_directives` counts this host's queued open directives older
+than 120 s. `no_receiver` means no later recipient liveness;
+`carriage_blocked` means an exported directive faces a disabled local DHT
+or all reported carriage peers have hard faults. `overdue` means later
+recipient liveness with no hard carriage fault; if exported carriage evidence
+is unavailable, it falls back to overdue and says why.
+`overdue_worker_directives` counts only overdue. Directives carry no deadline.
+`directive_queue[]` groups open directives by recipient and evidence state,
+with the oldest age in `age_s`.
 
 **Landing convention.** Make a signed commit in a sanctioned lane. Publish a
 lane ref. Post to the lander the tip, the base, and your gate verdict lines,

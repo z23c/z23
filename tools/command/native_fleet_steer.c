@@ -186,10 +186,10 @@
  *
  * DIRECTIVE BACKLOG. Over the newest FMC_DIRECTIVE_SCAN (64) directives,
  * open_worker_directives counts worker directives that are not answered,
- * closed or recipient_gone; overdue_worker_directives counts the open ones
- * this host sent that have no receiver evidence (no ack, read or reply)
- * after FMC_QUEUED_STALE_S, exactly the stale blockers. No deadline is
- * invented. directive_queue[] groups the open ones by recipient (count,
+ * closed or recipient_gone; stale_worker_directives counts the queued ones
+ * this host sent over FMC_QUEUED_STALE_S. Their evidence class is
+ * no_receiver, carriage_blocked or overdue. No deadline is
+ * invented. directive_queue[] groups open ones by recipient and state (count,
  * oldest age), at most FMC_DQ_CAP (16) recipients; directive_counts holds
  * the other classes and the definition the output states.
  *
@@ -370,6 +370,16 @@
 #if !defined(_WIN32)
 #include <sys/file.h>
 #endif
+
+bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
+bool zcl_fmc_export_refs(struct json_value *refs);
+const char *zcl_fmc_export_box(const struct json_value *refs, const char *ref);
+void zcl_fmc_carriage_read(struct json_value *out, int64_t deadline);
+const char *zcl_fmc_carriage_fault(const struct json_value *out);
+const char *zcl_fmc_stale_class(bool exported, const struct json_value *carriage, bool live);
+bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *to,
+                           long long age, const char *state,
+                           const struct json_value *carriage, bool behind);
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -2325,18 +2335,21 @@ struct fmc_worker {
  * DIRECTIVE BACKLOG at the top of this file). */
 struct fmc_dq_entry {
     char to[FMC_NAME_MAX + 1];
+    const char *state;
     long long open;
     long long oldest_age_s;
 };
 
 struct fmc_directive_tally {
-    long long scanned, open_worker, overdue_worker;
+    long long scanned, open_worker, overdue_worker, stale_worker;
+    long long no_receiver, carriage_blocked;
     long long answered, closed, gone, unresolved;
     long long broadcast, broadcast_open, owner, owner_open;
     struct fmc_dq_entry q[FMC_DQ_CAP];
     size_t nq;
     long long q_untracked;
     bool forward_page;
+    const struct json_value *carriage;
 };
 
 /* True when name is one comma-separated entry of list. */
@@ -3342,11 +3355,11 @@ static const char *fmc_session_state(const struct fmc_session *s,
         (void)snprintf(why, cap, "%s",
                        "presence row carries no parseable ts");
     else if (age <= FMC_SESSION_ALIVE_WINDOW_S)
-        (void)snprintf(why, cap, "presence row %llds old, within the "
-                       "%llds window", age, FMC_SESSION_ALIVE_WINDOW_S);
+        (void)snprintf(why, cap, "presence age %llds; live window %llds",
+                       age, FMC_SESSION_ALIVE_WINDOW_S);
     else
-        (void)snprintf(why, cap, "presence row %llds old, older than the "
-                       "%llds window", age, FMC_SESSION_ALIVE_WINDOW_S);
+        (void)snprintf(why, cap, "presence %llds old, older than %llds",
+                       age, FMC_SESSION_ALIVE_WINDOW_S);
     if (s->seen && age >= 0)
         state = age <= FMC_SESSION_ALIVE_WINDOW_S ? "live" : "stale";
     if (s->seen && !s->parsed) {
@@ -3501,8 +3514,7 @@ static void fmc_spend_emit(struct json_value *data,
     (void)json_push_kv_int(&o, "workers_without_receipt", unknown);
     (void)json_push_kv_str(&o, "reservations", "UNKNOWN");
     (void)json_push_kv_str(&o, "reason",
-                           "sum of workers[] tokens_total from run receipts; "
-                           "no existing source records Muse reservations");
+                           "receipt tokens; reservations unrecorded");
     (void)json_push_kv(data, "muse_spend", &o);
     json_free(&o);
 }
@@ -3516,10 +3528,14 @@ static void fmc_spend_emit(struct json_value *data,
     "later result from the addressee or back to the origin, no later " \
     "'closed by sender:' note or result from the origin or an owner, and not " \
     "recipient_gone (no ack or read covers it, the recipient posted a " \
-    "presence-<name> note here, and its newest presence note or row whose " \
+    "presence-<name> or derived receiver-role note here, and its newest presence note or row whose " \
     "from is that name is older " \
-    "than 86400 s). overdue_worker_directives: the open ones this host sent " \
-    "with no receiver evidence after 120 s. Directives carry no deadline. " \
+    "than 86400 s). stale_worker_directives counts this host's queued open " \
+    "ones older than 120 s. They are no_receiver without later recipient " \
+    "liveness, carriage_blocked on a hard local carriage fault, or overdue " \
+    "with later liveness and no fault; unavailable carriage falls back to " \
+    "overdue. overdue_worker_directives counts overdue only. " \
+    "Directives carry no deadline. " \
     "On a brief whose mail pass was cut (evidence.mail_window_cut), a " \
     "directive stamped at or before evidence.mail_window_reach_ts (any " \
     "such directive, when no reach is known) that nothing read answers, " \
@@ -3540,6 +3556,8 @@ static bool fmc_directive_queue_emit(struct json_value *data,
         json_init(&e);
         json_set_object(&e);
         ok = json_push_kv_str(&e, "to", t->q[i].to) &&
+             json_push_kv_str(&e, "state", t->q[i].state) &&
+             fmc_put_known_int(&e, "age_s", t->q[i].oldest_age_s) &&
              json_push_kv_int(&e, "open", t->q[i].open) &&
              fmc_put_known_int(&e, "oldest_age_s", t->q[i].oldest_age_s) &&
              json_push_back(&q, &e);
@@ -3565,6 +3583,8 @@ static void fmc_directives_emit(struct json_value *data,
     const struct { const char *key; long long v; } n[] = {
         {"scanned", t->scanned}, {"answered", t->answered},
         {"closed", t->closed}, {"recipient_gone", t->gone},
+        {"no_receiver", t->no_receiver}, {"carriage_blocked", t->carriage_blocked},
+        {"overdue", t->overdue_worker},
         {"broadcast", t->broadcast}, {"broadcast_open", t->broadcast_open},
         {"owner", t->owner}, {"owner_open", t->owner_open},
         {"scan_window", FMC_DIRECTIVE_SCAN},
@@ -3582,6 +3602,7 @@ static void fmc_directives_emit(struct json_value *data,
     ok &= json_push_kv_str(&o, "owner_names", owners);
     ok = ok && json_push_kv_int(data, "open_worker_directives", t->open_worker) &&
          json_push_kv_int(data, "overdue_worker_directives", t->overdue_worker) &&
+         json_push_kv_int(data, "stale_worker_directives", t->stale_worker) &&
          json_push_kv_str(data, "directive_definition", FMC_DIRECTIVE_DEFINITION) &&
          json_push_kv(data, "directive_counts", &o) &&
          fmc_directive_queue_emit(data, t);
@@ -3690,19 +3711,17 @@ static bool fmc_row_behind_export(const struct fmc_export *ex,
     return fmc_export_box(ex, v->to);
 }
 
-/* A directive this host sent that is still "queued" (no receiver evidence
- * at all) past FMC_QUEUED_STALE_S: exactly "steer send said QUEUED but
- * the target never read it". True when the row is stale; only the first
+/* A directive this host sent that remains queued past FMC_QUEUED_STALE_S.
+ * True when the row is stale; only the first
  * FMC_STALE_BLOCKER_CAP are spelled out, so they cannot crowd every other
  * blocker out, and fmc_stale_summary counts the rest. A spelled row that
  * waits behind this box's export cursor says so. */
 static bool fmc_stale_blocker(struct json_value *blockers,
                               const struct fmc_row *v, long long age,
-                              bool spell, struct fmc_export *ex)
+                              bool spell, struct fmc_export *ex,
+                              const char *state, const struct json_value *carriage)
 {
-    static const char why[] = "; row sits behind this box's board mail export";
-    char b[256];
-    int wlen;
+    char b[384];
     if (age <= FMC_QUEUED_STALE_S)
         return false;
     bool behind = fmc_row_behind_export(ex, v);
@@ -3710,15 +3729,9 @@ static bool fmc_stale_blocker(struct json_value *blockers,
         ex->stale_behind++;
     if (!spell)
         return true;
-    wlen = snprintf(b, sizeof(b),
-                    "directive %.64s to %.48s: no receiver evidence after "
-                    "%lld s (threshold %lld s)",
-                    v->ref, v->to, age, FMC_QUEUED_STALE_S);
-    /* The cause joins the line only when it fits whole. */
-    if (behind && wlen > 0 && (size_t)wlen + sizeof(why) <= sizeof(b))
-        memcpy(b + wlen, why, sizeof(why));
-    if (wlen > 0 && (size_t)wlen < sizeof(b))
-        fmc_push_blocker(blockers, b);
+    if (zcl_fmc_stale_message(b, sizeof(b), v->ref, v->to, age, state,
+                              carriage, behind))
+        (void)fmc_push_distinct(blockers, b, FMC_BLOCKER_CAP);
     return true;
 }
 
@@ -3732,8 +3745,8 @@ static void fmc_stale_summary(struct json_value *blockers, int stale,
     if (stale <= FMC_STALE_BLOCKER_CAP)
         return;
     n = snprintf(b, sizeof(b),
-                 "%d more directives sent from here have no receiver "
-                 "evidence after %lld s (among the newest %d directives)",
+                 "%d more directives sent from here remain queued after "
+                 "%lld s (among the newest %d directives)",
                  stale - FMC_STALE_BLOCKER_CAP, FMC_QUEUED_STALE_S,
                  FMC_DIRECTIVE_SCAN);
     if (n <= 0 || (size_t)n >= sizeof(b))
@@ -3968,6 +3981,7 @@ struct fmc_close {
     bool found;
     long long last_seen;
     long long last_presence;
+    long long last_receiver;
 };
 
 struct fmc_dstatus {
@@ -4035,16 +4049,20 @@ static bool fmc_close_match(const struct fmc_row *d, const struct fmc_row *r)
 
 /* Fold r into the recipient's newest presence note and newest own row. */
 static void fmc_recipient_seen(const struct fmc_row *d, const struct fmc_row *r,
-                               struct fmc_close *c)
+                               struct fmc_close *c, const char *receiver_role)
 {
     const char *role = fmc_presence_role(r);
     bool presence = role && strcmp(role, d->to) == 0;
-    if (!presence && strcmp(r->from, d->to) != 0)
+    bool receiver = role && receiver_role[0] && !strcmp(role, receiver_role);
+    bool own = strcmp(r->from, d->to) == 0;
+    if (!presence && !receiver && !own)
         return;
     long long t = fmc_ts_unix(r->ts);
+    if ((presence || receiver || own) && t > c->last_receiver)
+        c->last_receiver = t;
     if (t > c->last_seen)
         c->last_seen = t;
-    if (presence && t > c->last_presence)
+    if ((presence || receiver) && t > c->last_presence)
         c->last_presence = t;
 }
 
@@ -4056,11 +4074,14 @@ static void fmc_close_find(const struct json_value *rows,
     c->found = false;
     c->last_seen = -1;
     c->last_presence = -1;
+    c->last_receiver = -1;
+    char receiver_role[33] = "";
+    (void)zcl_presence_receiver_role(d->to, receiver_role, sizeof(receiver_role));
     for (size_t i = 0; i < n; i++) {
         struct fmc_row r;
         if (!fmc_rows_at(rows, i, &r))
             continue;
-        fmc_recipient_seen(d, &r, c);
+        fmc_recipient_seen(d, &r, c, receiver_role);
         if (fmc_close_match(d, &r) && (!c->found || strcmp(r.ts, c->keep.ts) > 0)) {
             c->keep = r;
             c->found = true;
@@ -4098,6 +4119,7 @@ static void fmc_directive_resolve(const struct json_value *rows,
     st->c.found = false;
     st->c.last_seen = -1;
     st->c.last_presence = -1;
+    st->c.last_receiver = -1;
     if (fmc_answer_find(rows, d, &st->a)) {
         st->state = "answered";
         return;
@@ -4928,6 +4950,9 @@ struct fmc_mail_ctx {
     int stale;
     /* This box's own board mail export cursor: what explains a stale row. */
     struct fmc_export ex;
+    struct json_value refs, carriage;
+    bool refs_loaded, carriage_read;
+    int64_t deadline;
     /* Where the pass began when it was cut: what makes an absence unknowable. */
     struct fmc_window win;
     char sent_path[4096 + 32];
@@ -5056,10 +5081,10 @@ static void fmc_cand_from_outcomes(struct zcl_fmc_cand_reg *cand,
 
 /* One open directive into directive_queue[], grouped by recipient. */
 static void fmc_dq_note(struct fmc_directive_tally *t, const char *to,
-                        long long age)
+                        const char *state, long long age)
 {
     for (size_t i = 0; i < t->nq; i++) {
-        if (strcmp(t->q[i].to, to) != 0)
+        if (strcmp(t->q[i].to, to) != 0 || strcmp(t->q[i].state, state) != 0)
             continue;
         t->q[i].open++;
         if (age > t->q[i].oldest_age_s)
@@ -5072,6 +5097,7 @@ static void fmc_dq_note(struct fmc_directive_tally *t, const char *to,
     }
     struct fmc_dq_entry *e = &t->q[t->nq++];
     (void)snprintf(e->to, sizeof(e->to), "%s", to);
+    e->state = state;
     e->open = 1;
     e->oldest_age_s = age;
 }
@@ -5095,7 +5121,10 @@ static void fmc_tally_note(struct fmc_directive_tally *t,
         t->owner_open += open;
     } else if (open) {
         t->open_worker++;
-        fmc_dq_note(t, v->to, age);
+        const char *state = !strcmp(st->state, "no_receiver") ||
+                            !strcmp(st->state, "carriage_blocked") ||
+                            !strcmp(st->state, "overdue") ? st->state : "queued";
+        fmc_dq_note(t, v->to, state, age);
     }
 }
 
@@ -5108,13 +5137,36 @@ static void fmc_open_work_note(struct fmc_mail_ctx *c, const struct fmc_row *v,
         (void)fmc_push_distinct(c->open_work, w, FMC_LIST_CAP);
 }
 
-/* One scanned directive: its class and state into the tally, and — open,
- * a worker's, sent from here with no receiver evidence past
- * FMC_QUEUED_STALE_S — one stale blocker (overdue_worker_directives). */
+/* Observe an exported open row once per brief, then classify only stale
+ * locally sent queued worker directives. */
+static bool fmc_classify_stale(struct fmc_mail_ctx *c, const struct fmc_row *v,
+                               const struct json_value *rows, struct fmc_dstatus *st,
+                               bool open, long long age, const char **box)
+{
+    if (open && !c->refs_loaded) {
+        (void)zcl_fmc_export_refs(&c->refs);
+        c->refs_loaded = true;
+    }
+    *box = open ? zcl_fmc_export_box(&c->refs, v->ref) : NULL;
+    if (*box && !c->carriage_read) {
+        zcl_fmc_carriage_read(&c->carriage, c->deadline);
+        c->carriage_read = true;
+    }
+    bool stale = open && !strcmp(st->cls, "worker") && age > FMC_QUEUED_STALE_S &&
+        !strcmp(fmc_row_state_with_read(v, rows, c->sent_path,
+                fmc_typed_read_indexed(rows, v, c->typed_index)), "queued");
+    if (stale && !strcmp(st->state, "queued"))
+        st->state = zcl_fmc_stale_class(*box != NULL, &c->carriage,
+                                        st->c.last_receiver > fmc_ts_unix(v->ts));
+    return stale;
+}
+
+/* One scanned directive, its evidence class, tally and bounded blocker. */
 static void fmc_directive_scan(struct fmc_mail_ctx *c, const struct fmc_row *v,
                                const struct json_value *rows)
 {
     struct fmc_dstatus st;
+    const char *box;
     long long age = fmc_age_s(c->now, v->ts);
     /* At or before a cut pass's reach, a directive nothing read resolves
      * is unresolved: tallied apart, never open, never a blocker. */
@@ -5123,18 +5175,21 @@ static void fmc_directive_scan(struct fmc_mail_ctx *c, const struct fmc_row *v,
                           c->typed_index);
     fmc_directive_window(&st, past);
     bool open = fmc_dstate_open(st.state);
+    bool stale = fmc_classify_stale(c, v, rows, &st, open, age, &box);
     if (c->ro)
         fmc_tally_note(&c->ro->dt, &st, v, age, open);
     fmc_open_work_note(c, v, open);
-    if (!open || strcmp(st.cls, "worker") != 0 ||
-        strcmp(fmc_row_state_with_read(v, rows, c->sent_path,
-               fmc_typed_read_indexed(rows, v, c->typed_index)), "queued") != 0 ||
+    if (!stale ||
         !fmc_stale_blocker(c->blockers, v, age, c->stale < FMC_STALE_BLOCKER_CAP,
-                           &c->ex))
+                           &c->ex, st.state, box ? &c->carriage : NULL))
         return;
     c->stale++;
-    if (c->ro)
-        c->ro->dt.overdue_worker++;
+    if (c->ro) {
+        c->ro->dt.stale_worker++;
+        c->ro->dt.overdue_worker += !strcmp(st.state, "overdue");
+        c->ro->dt.no_receiver += !strcmp(st.state, "no_receiver");
+        c->ro->dt.carriage_blocked += !strcmp(st.state, "carriage_blocked");
+    }
 }
 
 /* One pulled row: roster, tallies, a landing observation when it is a typed
@@ -6988,6 +7043,8 @@ static bool fmc_brief_view(struct zcl_command_reply *reply, struct fmc_brief_lis
     }
     if (!changes_only) {
         (void)json_push_kv(&reply->data, "agents", &l->agents);
+        if (ro->dt.carriage && json_size(ro->dt.carriage))
+            (void)json_push_kv(&reply->data, "carriage", ro->dt.carriage);
         fmc_workers_emit(&reply->data, ro, ec);
         fmc_sessions_emit(&reply->data, ro, ec->now,
                           ec->compact ? FMC_SESSION_TRACK : FMC_SESSION_CAP);
@@ -7355,6 +7412,9 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     fmc_lists_init(&l);
     fmc_board_observe(req, observation_deadline_ms, &board);
     memset(&mc, 0, sizeof(mc));
+    json_init(&mc.refs);
+    json_init(&mc.carriage);
+    mc.deadline = observation_deadline_ms;
     mc.agents = &l.agents;
     mc.work = &l.work;
     mc.open_work = &l.open_work;
@@ -7377,6 +7437,7 @@ static void fmc_do_brief(const struct zcl_command_request *req,
      * read before the walk, so each row is held against that cursor. */
     fmc_export_incident(&l.blockers, &mc.ex, fmc_routes_allowed(who));
     mail_cursor = fmc_brief_mail(req, &mc, &l.missing, &mv, changes_only);
+    ro.dt.carriage = &mc.carriage;
     ro.dt.forward_page = mv.forward;
     ro.window_cut = mv.window_cut;
     fmc_brief_queue(req, &l.work, &l.cand, &l.missing,
@@ -7410,6 +7471,8 @@ static void fmc_do_brief(const struct zcl_command_request *req,
         fmc_brief_screen(req,reply);
     }
     fmc_brief_cost_bytes(reply);
+    json_free(&mc.refs);
+    json_free(&mc.carriage);
     fmc_lists_free(&l);
     fmc_roster_free(&ro);
 }

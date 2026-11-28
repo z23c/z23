@@ -27,6 +27,7 @@
 #include "fleetledger/fleet_ledger.h"
 #include "command/native_devagent.h"
 #include "command/native_fleet.h"
+#include "command/native_fleet_presence.h"
 #include "config/command_catalog.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
@@ -3569,7 +3570,7 @@ static int fmx_t_queued_stale(void)
         ASSERT(ch != NULL);
         ASSERT(fmx_wint(ch, "queued_age_s") > 120);
         ASSERT(fmx_blocker_has(&b, "stale-ref"));
-        ASSERT(fmx_blocker_has(&b, "no receiver evidence after"));
+        ASSERT(fmx_blocker_has(&b, "no receiver presence on record since it was sent"));
         ev = fmx_get(&b, "evidence");
         ASSERT(fmx_wint(ev, "queued_stale_after_s") == 120);
         /* The silent recipient never answered, so it is no worker. */
@@ -3698,6 +3699,214 @@ static long long fmx_dcount(const struct fmx_call *b, const char *key)
     return fmx_wint(fmx_get(b, "directive_counts"), key);
 }
 
+static int fmx_t_stale_no_receiver(void)
+{
+    int failures = 0;
+    TEST("steer: stale directive without receiver is not overdue") {
+        struct fmx_call b;
+        fmx_isolate("stale_no_receiver");
+        fmx_prime_mail();
+        fmx_sent_directive("2026-01-01T00:00:00Z", 7, "silent-worker", "silent-ref");
+        ASSERT(fmx_brief_ok(&b));
+        const struct json_value *q = fmx_arr(&b, "directive_queue");
+        ASSERT(q && json_size(q) == 1);
+        ASSERT_STR_EQ(fmx_wstr(json_at(q, 0), "state"), "no_receiver");
+        ASSERT(fmx_wint(json_at(q, 0), "age_s") > 120);
+        ASSERT_EQ(fmx_dcount(&b, "no_receiver"), 1);
+        ASSERT_EQ(fmx_int(&b, "stale_worker_directives"), 1);
+        ASSERT_EQ(fmx_int(&b, "overdue_worker_directives"), 0);
+        ASSERT_EQ(fmx_int(&b, "open_worker_directives"), 1);
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    return failures;
+}
+
+static const char *g_fmx_carriage_board;
+static const char *g_fmx_carriage_identity;
+static const char *g_fmx_carriage_list;
+static int g_fmx_carriage_calls, g_fmx_identity_calls;
+
+static char *fmx_carriage_fault_rpc(const char *method, const char *params)
+{
+    if (!strcmp(method, "fleet_board") && params && strstr(params, "\"status\"")) {
+        g_fmx_carriage_calls++;
+        return g_fmx_carriage_board ? strdup(g_fmx_carriage_board) : NULL;
+    }
+    if (!strcmp(method, "dumpstate") && params && strstr(params, "machine_identity")) {
+        g_fmx_identity_calls++;
+        return g_fmx_carriage_identity ? strdup(g_fmx_carriage_identity) : NULL;
+    }
+    if (!strcmp(method, "fleet_board") && params && strstr(params, "\"list\""))
+        return g_fmx_carriage_list ? strdup(g_fmx_carriage_list) : NULL;
+    return NULL;
+}
+
+#define FMX_DHT_ON "{\"state\":{\"authenticated_dht\":{\"observed\":true,\"enabled\":true,\"disabled_reason\":\"\"}}}"
+#define FMX_FAULT_BOARD "{\"ok\":true,\"carriage\":{\"peers\":[{\"peer\":\"457e56ca88d9\",\"last_skip_reason\":\"no_delegation\",\"pulls\":0}],\"push_out\":{\"skipped\":{\"delegation\":3,\"pairing\":0}}}}"
+
+static int fmx_t_stale_emitted_presence(void)
+{
+    int failures = 0;
+    TEST("steer: real receiver presence after a directive means overdue") {
+        struct fmx_call p, b;
+        fmx_isolate("stale_emitted_presence");
+        fmx_prime_mail();
+        fmx_sent_directive("2026-01-01T00:00:00Z", 7, "live-worker", "live-ref");
+        fmx_begin(&p, "fleet.steer.presence", "zcl.fleet_steer_presence.v1");
+        zcl_presence_emit_receiver(&p.request, &p.reply, "live-worker");
+        ASSERT(fmx_ok(&p));
+        ASSERT(strncmp(fmx_str(&p, "role"), "r-", 2) == 0);
+        fmx_end(&p);
+        ASSERT(fmx_brief_ok(&b));
+        const struct json_value *q = fmx_arr(&b, "directive_queue");
+        ASSERT(q && json_size(q) == 1);
+        ASSERT_STR_EQ(fmx_wstr(json_at(q, 0), "state"), "overdue");
+        ASSERT_EQ(fmx_dcount(&b, "overdue"), 1);
+        ASSERT_EQ(fmx_int(&b, "stale_worker_directives"), 1);
+        ASSERT_EQ(fmx_int(&b, "overdue_worker_directives"), 1);
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_stale_carriage_fault(void)
+{
+    int failures = 0;
+    TEST("steer: exported directive reports the all-peer carriage fault") {
+        struct fmx_call b;
+        fmx_isolate("stale_carriage_fault");
+        fmx_prime_mail();
+        fmx_sent_directive("2026-01-01T00:00:00Z", 7, "remote-box", "blocked-ref");
+        fmx_state_file("receive", "boardmail.refs", "out blocked-ref remote-box\n", true);
+        g_fmx_carriage_board = FMX_FAULT_BOARD;
+        g_fmx_carriage_identity = FMX_DHT_ON;
+        g_fmx_carriage_calls = g_fmx_identity_calls = 0;
+        node_rpc_client_set_test_hook(fmx_carriage_fault_rpc);
+        ASSERT(fmx_brief_ok(&b));
+        const struct json_value *q = fmx_arr(&b, "directive_queue");
+        ASSERT(q && json_size(q) == 1);
+        ASSERT_STR_EQ(fmx_wstr(json_at(q, 0), "state"), "carriage_blocked");
+        ASSERT_EQ(fmx_dcount(&b, "carriage_blocked"), 1);
+        ASSERT(fmx_blocker_has(&b, "no_delegation"));
+        ASSERT(fmx_get(&b, "carriage") != NULL);
+        const struct json_value *skips =
+            json_get(json_get(fmx_get(&b, "carriage"), "push_out"), "skipped");
+        ASSERT_EQ(fmx_wint(skips, "delegation"), 3);
+        ASSERT(json_get(skips, "pairing") == NULL);
+        ASSERT_EQ(g_fmx_carriage_calls, 1);
+        ASSERT_EQ(g_fmx_identity_calls, 1);
+        fmx_end(&b);
+        node_rpc_client_set_test_hook(fmx_no_node);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    node_rpc_client_set_test_hook(fmx_no_node);
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_carriage_full_board(void)
+{
+    int failures = 0;
+    TEST("steer: full board and 64 exported directives stay within budget") {
+        struct fmx_call b;
+        char ref[32], marker[96], board[4096];
+        size_t used = 0;
+        fmx_isolate("carriage_full_board");
+        fmx_prime_mail();
+        for (int i = 0; i < 64; i++) {
+            (void)snprintf(ref, sizeof(ref), "full-%02d", i);
+            fmx_sent_directive("2026-01-01T00:00:00Z", 10 + i, "remote-box", ref);
+            (void)snprintf(marker, sizeof(marker), "out %s remote-box\n", ref);
+            fmx_state_file("receive", "boardmail.refs", marker, true);
+        }
+        used = (size_t)snprintf(board, sizeof(board),
+                                "{\"ok\":true,\"has_more\":false,\"posts\":[");
+        for (int i = 0; i < 20; i++) {
+            int n = snprintf(board + used, sizeof(board) - used,
+                             "%s{\"id\":\"post-%d\",\"kind\":\"note\",\"agent\":\"board-agent\",\"text\":\"hello\"}",
+                             i ? "," : "", i);
+            ASSERT(n > 0 && (size_t)n < sizeof(board) - used);
+            used += (size_t)n;
+        }
+        ASSERT(used + 3 < sizeof(board));
+        memcpy(board + used, "]}", 3);
+        g_fmx_carriage_board = FMX_FAULT_BOARD;
+        g_fmx_carriage_identity = FMX_DHT_ON;
+        g_fmx_carriage_list = board;
+        g_fmx_carriage_calls = g_fmx_identity_calls = 0;
+        node_rpc_client_set_test_hook(fmx_carriage_fault_rpc);
+        int64_t t0 = platform_time_monotonic_ms();
+        ASSERT(fmx_brief_ok(&b));
+        int64_t elapsed = platform_time_monotonic_ms() - t0;
+        printf("carriage_full_board elapsed_ms=%lld\n", (long long)elapsed);
+        ASSERT(elapsed >= 0 && elapsed < 750);
+        ASSERT_EQ(fmx_dcount(&b, "carriage_blocked"), 64);
+        ASSERT_EQ(fmx_int(&b, "stale_worker_directives"), 64);
+        ASSERT_EQ(g_fmx_carriage_calls, 1);
+        ASSERT_EQ(g_fmx_identity_calls, 1);
+        fmx_end(&b);
+        g_fmx_carriage_list = NULL;
+        node_rpc_client_set_test_hook(fmx_no_node);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    g_fmx_carriage_list = NULL;
+    node_rpc_client_set_test_hook(fmx_no_node);
+    fmx_restore();
+    return failures;
+}
+
+static int fmx_t_carriage_case(int mode)
+{
+    int failures = 0;
+    TEST("steer: DHT fault, unavailable carriage and mixed peers are distinguished") {
+        struct fmx_call b;
+        fmx_isolate("carriage_case");
+        fmx_prime_mail();
+        fmx_sent_directive("2026-01-01T00:00:00Z", 7, "remote-box", "case-ref");
+        fmx_state_file("receive", "boardmail.refs", "out case-ref remote-box\n", true);
+        g_fmx_carriage_identity = mode == 0
+            ? "{\"state\":{\"authenticated_dht\":{\"observed\":true,\"enabled\":false,\"disabled_reason\":\"DELEGATION_expired\"}}}"
+            : FMX_DHT_ON;
+        g_fmx_carriage_board = mode == 1 ? NULL :
+            mode == 2 ? "{\"ok\":true}" :
+            mode == 3 ? "{\"ok\":true,\"carriage\":{\"peers\":[{\"peer\":\"a\",\"last_skip_reason\":\"none\"},{\"peer\":\"b\",\"last_skip_reason\":\"no_delegation\"}]}}" :
+            FMX_FAULT_BOARD;
+        node_rpc_client_set_test_hook(fmx_carriage_fault_rpc);
+        ASSERT(fmx_brief_ok(&b));
+        const struct json_value *q = fmx_arr(&b, "directive_queue");
+        ASSERT(q && json_size(q) == 1);
+        const char *state = mode == 0 ? "carriage_blocked" :
+                            mode == 3 ? "no_receiver" : "overdue";
+        ASSERT_STR_EQ(fmx_wstr(json_at(q, 0), "state"), state);
+        if (mode == 0)
+            ASSERT(fmx_blocker_has(&b, "DELEGATION_expired"));
+        if (mode == 1 || mode == 2)
+            ASSERT(fmx_blocker_has(&b, "carriage evidence unavailable"));
+        if (mode == 3)
+            ASSERT_EQ(fmx_dcount(&b, "carriage_blocked"), 0);
+        fmx_end(&b);
+        node_rpc_client_set_test_hook(fmx_no_node);
+        fmx_restore();
+        PASS();
+    }
+_test_next:;
+    node_rpc_client_set_test_hook(fmx_no_node);
+    fmx_restore();
+    return failures;
+}
+
 static int fmx_t_directive_close_expiry(void)
 {
     int failures = 0;
@@ -3714,7 +3923,8 @@ static int fmx_t_directive_close_expiry(void)
         ASSERT(fmx_blocker_has(&b, "close-ref"));
         ASSERT(fmx_get(&b, "open_worker_directives") != NULL);
         ASSERT(json_get_int(fmx_get(&b, "open_worker_directives")) == 1);
-        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 1);
+        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 0);
+        ASSERT(json_get_int(fmx_get(&b, "stale_worker_directives")) == 1);
         ASSERT(fmx_get(&b, "directive_definition") == NULL);
         fmx_end(&b);
         ASSERT(fmx_brief_ok(&b));
@@ -3812,7 +4022,8 @@ static int fmx_t_directive_close_expiry(void)
         ASSERT(fmx_blocker_has(&b, "quiet-ref"));
         ASSERT(fmx_dcount(&b, "recipient_gone") == 2);
         ASSERT(json_get_int(fmx_get(&b, "open_worker_directives")) == 2);
-        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 2);
+        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 1);
+        ASSERT(json_get_int(fmx_get(&b, "stale_worker_directives")) == 2);
         fmx_end(&b);
         fmx_restore();
         PASS();
@@ -3837,7 +4048,8 @@ static int fmx_t_directive_close_expiry(void)
         ASSERT_STR_EQ(fmx_wstr(fmx_dir_reply(&b, FMX_SENDER, "owner-ref"),
                                "class"), "owner");
         ASSERT(json_get_int(fmx_get(&b, "open_worker_directives")) == 2);
-        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 2);
+        ASSERT(json_get_int(fmx_get(&b, "overdue_worker_directives")) == 0);
+        ASSERT(json_get_int(fmx_get(&b, "stale_worker_directives")) == 2);
         ASSERT(fmx_dcount(&b, "broadcast") == 1);
         ASSERT(fmx_dcount(&b, "owner") == 1);
         ASSERT(fmx_dcount(&b, "owner_open") == 1);
@@ -5715,7 +5927,8 @@ static int fmx_t_brief_window_unresolved(void)
         ASSERT(fmx_get(&b, "open_worker_directives") &&
                json_get_int(fmx_get(&b, "open_worker_directives")) == 1);
         ASSERT(fmx_get(&b, "overdue_worker_directives") &&
-               json_get_int(fmx_get(&b, "overdue_worker_directives")) == 1);
+               json_get_int(fmx_get(&b, "overdue_worker_directives")) == 0);
+        ASSERT_EQ(fmx_int(&b, "stale_worker_directives"), 1);
         ASSERT(fmx_dcount_has(&b, "unresolved"));
         ASSERT_EQ(fmx_dcount(&b, "unresolved"), 1);
         ASSERT_EQ(fmx_dcount(&b, "answered"), 0);
@@ -5785,7 +5998,8 @@ static int fmx_t_brief_window_unresolved(void)
         ASSERT(fmx_get(&o, "open_worker_directives") &&
                json_get_int(fmx_get(&o, "open_worker_directives")) == 2);
         ASSERT(fmx_get(&o, "overdue_worker_directives") &&
-               json_get_int(fmx_get(&o, "overdue_worker_directives")) == 2);
+               json_get_int(fmx_get(&o, "overdue_worker_directives")) == 1);
+        ASSERT_EQ(fmx_int(&o, "stale_worker_directives"), 2);
         ASSERT_EQ(fmx_dcount(&o, "scanned"), 2);
         ASSERT_EQ(fmx_dcount(&o, "answered"), 0);
         ASSERT(!fmx_dcount_has(&o, "unresolved"));
@@ -7994,7 +8208,7 @@ static int fmx_t_export_stall(void)
         ASSERT(fmx_ok(&b));
         ASSERT(!fmx_blocker_has(&b, "board mail export"));
         ASSERT(fmx_blocker_has(&b, "directive stall-ref to node-b: no receiver "
-                                   "evidence after"));
+                                   "presence on record since it was sent"));
         ASSERT(!fmx_blocker_has(&b, "behind this box's board mail export"));
         fmx_end(&b);
         /* The cursor sits before both directives: every row after it waits. */
@@ -8020,12 +8234,12 @@ static int fmx_t_export_stall(void)
         /* The roster row waits behind the cursor. */
         ASSERT(fmx_blocker_line_has(&b, "directive stall-ref to node-b",
                                     "row sits behind this box's board mail "
-                                    "export; next=fleet.steer.evidence"));
+                                    "export; next=fleet.steer.close or start a receiver"));
         /* A name no roster box holds is not one the brief explains: the
          * export may still carry that row, by the ref it answers, which
          * the brief does not evaluate. */
         ASSERT(fmx_blocker_line_has(&b, "directive local-ref to local-crew",
-                                    "no receiver evidence after"));
+                                    "no receiver presence on record since it was sent"));
         ASSERT(!fmx_blocker_line_has(&b, "local-crew", "behind this box"));
         fmx_end(&b);
         /* A brief-only grant learns the incident, which names no route,
@@ -8036,7 +8250,7 @@ static int fmx_t_export_stall(void)
         ASSERT(fmx_ok(&g));
         ASSERT(fmx_blocker_has(&g, expect));
         ASSERT(fmx_blocker_has(&g, "directive stall-ref to node-b: no receiver "
-                                   "evidence after"));
+                                   "presence on record since it was sent"));
         ASSERT(!fmx_blocker_has(&g, "behind this box's board mail export"));
         fmx_end(&g);
         /* The cursor past every row: nothing waits and nothing is said. */
@@ -8046,7 +8260,7 @@ static int fmx_t_export_stall(void)
         ASSERT(fmx_ok(&b));
         ASSERT(!fmx_blocker_has(&b, "board mail export"));
         ASSERT(fmx_blocker_has(&b, "directive stall-ref to node-b: no receiver "
-                                   "evidence after"));
+                                   "presence on record since it was sent"));
         ASSERT(!fmx_blocker_has(&b, "behind this box's board mail export"));
         fmx_end(&b);
         /* Only the row just posted waits: a cursor that has only just
@@ -8100,10 +8314,10 @@ static int fmx_t_export_stall(void)
                                     "row sits behind this box's board mail "
                                     "export"));
         ASSERT(fmx_blocker_line_has(&b, "directive wait-09 to local-crew",
-                                    "no receiver evidence after"));
+                                    "no receiver presence on record since it was sent"));
         ASSERT(!fmx_blocker_line_has(&b, "local-crew", "behind this box"));
-        ASSERT(fmx_blocker_has(&b, "2 more directives sent from here have no "
-                                   "receiver evidence after 120 s (among the "
+        ASSERT(fmx_blocker_has(&b, "2 more directives sent from here remain queued "
+                                   "after 120 s (among the "
                                    "newest 64 directives); 9 of the 10 stale "
                                    "ones sit behind this box's board mail "
                                    "export; next=fleet.steer.evidence"));
@@ -8131,7 +8345,7 @@ static int fmx_t_export_stall(void)
             ASSERT(fmx_ok(&b));
             ASSERT(!fmx_blocker_has(&b, "board mail export"));
             ASSERT(fmx_blocker_has(&b, "directive stall-ref to node-b: no receiver "
-                                       "evidence after"));
+                                       "presence on record since it was sent"));
             ASSERT(!fmx_blocker_has(&b, "behind this box's board mail export"));
             fmx_end(&b);
         }
@@ -8158,7 +8372,7 @@ static int fmx_t_export_stall(void)
         ASSERT(fmx_ok(&b));
         ASSERT(!fmx_blocker_has(&b, "board mail export"));
         ASSERT(fmx_blocker_has(&b, "directive stall-ref to node-b: no receiver "
-                                   "evidence after"));
+                                   "presence on record since it was sent"));
         ASSERT(!fmx_blocker_has(&b, "behind this box's board mail export"));
         fmx_end(&b);
         ASSERT(rmdir(path) == 0);
@@ -11111,7 +11325,7 @@ static int fmx_reconcile_rows(struct fmx_call *b, const char *hist, const char *
     ASSERT(fmx_blocker_has(b, "local receiver down: receive.lock free; "
                               "next=fleet.steer.evidence"));
     ASSERT(fmx_blocker_has(b, "stale-ref"));
-    ASSERT(fmx_blocker_has(b, "no receiver evidence after"));
+    ASSERT(fmx_blocker_has(b, "no receiver presence on record since it was sent"));
     ASSERT(fmx_blocker_has(b, "next=fleet.steer.evidence"));
     ASSERT(!fmx_blocker_has(b, "outcome "));
     ASSERT(!fmx_blocker_has(b, hist));
@@ -12237,6 +12451,14 @@ int test_fleet_steer(void)
     failures += fmx_t_capacity_queue_domain();
     failures += fmx_t_worker_answers();
     failures += fmx_t_queued_stale();
+    failures += fmx_t_stale_no_receiver();
+    failures += fmx_t_stale_emitted_presence();
+    failures += fmx_t_stale_carriage_fault();
+    failures += fmx_t_carriage_case(0);
+    failures += fmx_t_carriage_case(1);
+    failures += fmx_t_carriage_case(2);
+    failures += fmx_t_carriage_case(3);
+    failures += fmx_t_carriage_full_board();
     failures += fmx_t_directive_close_expiry();
     failures += fmx_t_receiver_identity();
     failures += fmx_t_receiver_down();

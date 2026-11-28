@@ -474,20 +474,34 @@ void zcl_presence_emit(const struct zcl_command_request *req,
     reply->exit_code = 0;
 }
 
+bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
+
+bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap)
+{
+    unsigned char digest[32];
+    char hex[29];
+    if (!receiver || !role || cap < 33)
+        return false;
+    zcl_sha3_256((const unsigned char *)receiver, strlen(receiver), digest);
+    zcl_hex_encode(digest, 14, hex);
+    return snprintf(role, cap, "r-%.14s-%.14s", hex, hex + 14) == 31;
+}
+
 void zcl_presence_emit_receiver(const struct zcl_command_request *req,
                                 struct zcl_command_reply *reply,
                                 const char *receiver)
 {
     struct zcl_presence_in in;
-    unsigned char digest[32];
     void (*emit)(const struct zcl_command_request *,
                  struct zcl_command_reply *,
                  const struct zcl_presence_in *) = zcl_presence_emit;
-    char hex[29], role[33];
+    char role[33];
     memset(&in, 0, sizeof(in));
-    zcl_sha3_256((const unsigned char *)receiver, strlen(receiver), digest);
-    zcl_hex_encode(digest, 14, hex);
-    (void)snprintf(role, sizeof(role), "r-%.14s-%.14s", hex, hex + 14);
+    if (!zcl_presence_receiver_role(receiver, role, sizeof(role))) {
+        zcl_presence_fail(reply, "PRESENCE_BAD_FIELD",
+                          "receiver role could not be derived", "receiver");
+        return;
+    }
     in.role = role;
     in.owner = role;
     in.session = role;
