@@ -1,6 +1,9 @@
 /* purpose: exercise real-node regtest and Ironwood sync and restart. */
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 #include "test/regtest_node_fixture.h"
+#include "base/hex.h"
+#include "chain/chainparams.h"
+#include "services/research_frame.h"
 
 #define IW_BALLOT "bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af"
 #define IW_FIXTURE "tests/fixtures/ironwood/selected-manifest.json"
@@ -9,6 +12,7 @@
 #define IW_MINE_MS 50000L
 #define IW_SYNC_MS 25000L
 #define IW_RESTART_MS 40000L
+#define IW_FOREIGN_MS 10000L
 
 struct iw_state {
     struct rnf miner, follower;
@@ -516,6 +520,8 @@ static int iw_mine(void)
     return failures;
 }
 
+static bool iw_reconnected(const char *peer);
+
 static int iw_sync(void)
 {
     int failures = 0;
@@ -524,20 +530,27 @@ static int iw_sync(void)
         ASSERT(iw_start(&iw.follower, iw.miner.port[0], &iw_follower_pid));
         ASSERT(iw_wait_up(&iw.follower));
         ASSERT(iw_agree(101, iw.tip));
-        printf("SYNC height=101 hash=%s\n", iw.tip);
+        char peer[64];
+        snprintf(peer, sizeof(peer), "127.0.0.1:%u", iw.miner.port[0]);
+        ASSERT(iw_reconnected(peer));
+        printf("SYNC height=101 hash=%s peers=1/1\n", iw.tip);
         ASSERT(iw_remaining("sync complete", 1) > 0);
         PASS();
     } _test_next:;
     return failures;
 }
 
-static bool iw_recovered(struct rnf *node)
+static bool iw_no_peers(struct rnf *node)
 {
     const char *const peers[] = { "getpeerinfo", NULL };
+    return iw_clean_reply(iw_call(node, peers)) && strcmp(iw.raw, "[]\n") == 0;
+}
+
+static bool iw_recovered(struct rnf *node)
+{
     int height = -1;
     char hash[80];
-    if (!iw_clean_reply(iw_call(node, peers)) || strcmp(iw.raw, "[]\n") != 0)
-        return false;
+    if (!iw_no_peers(node)) return false;
     if (!iw_chain(node, &height, hash, sizeof(hash)))
         return false;
     printf("ISOLATED_RECOVERY height=%d hash=%s expected=%s\n", height, hash, iw.tip);
@@ -610,11 +623,92 @@ static int iw_restart(void)
     return failures;
 }
 
+static bool iw_foreign_ping(uint8_t frame[32])
+{
+    static const char ping[] =
+        "d41483fa70696e670000000000000000080000002502fa940102030405060708";
+    const struct chain_research_descriptor *d;
+    uint8_t foreign[4];
+    char command[16];
+    struct zcl_result r;
+    d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (!d || !d->chain || !zcl_hex_decode(ping, frame, 32) ||
+        memcmp(frame, d->chain->pchMessageStart, 4) != 0)
+        return false;
+    r = research_frame_accept(frame, 32, d->chain->pchMessageStart, command,
+                              sizeof(command));
+    if (!r.ok || strcmp(command, "ping") != 0) return false;
+    frame[0] = (uint8_t)(frame[0] ^ 0x01u);
+    memcpy(foreign, frame, sizeof(foreign));
+    r = research_frame_accept(frame, 32, d->chain->pchMessageStart, command,
+                              sizeof(command));
+    if (r.ok || strcmp(r.message, "Foreign network frame refused") != 0)
+        return false;
+    r = research_frame_accept(frame, 32, foreign, command, sizeof(command));
+    return r.ok && strcmp(command, "ping") == 0;
+}
+
+static bool iw_socket_closed(platform_socket_t fd)
+{
+    long deadline = rnf_now_ms() + iw_remaining("foreign socket close", 5000);
+    for (;;) {
+        long left = deadline - rnf_now_ms();
+        if (left <= 0) return false;
+        struct pollfd p = { .fd = fd, .events = POLLIN };
+        int ready = poll(&p, 1, (int)left);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) return false;
+        uint8_t buf[256];
+        int n = platform_socket_receive(fd, buf, sizeof(buf));
+        if (n == 0) return true;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return true;
+        }
+    }
+}
+
+static bool iw_foreign_socket(const uint8_t frame[32], uint16_t port)
+{
+    platform_socket_t fd = platform_socket_open(AF_INET, SOCK_STREAM, 0,
+                                                true, false);
+    if (fd == PLATFORM_SOCKET_INVALID) return false;
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    bool connected = platform_socket_connect(
+        fd, (struct sockaddr *)&address, sizeof(address)) == 0;
+    bool sent = connected && platform_socket_send_all(fd, frame, 32);
+    bool rejected = sent && iw_socket_closed(fd);
+    return platform_socket_close(fd) == 0 && connected && sent && rejected;
+}
+
+static int iw_foreign_magic(void)
+{
+    int failures = 0;
+    iw_title_begin("foreign magic", IW_FOREIGN_MS);
+    TEST("research live socket rejects foreign magic") {
+        uint8_t frame[32];
+        ASSERT(iw_no_peers(&iw.miner));
+        ASSERT(iw_foreign_ping(frame));
+        ASSERT(iw_foreign_socket(frame, iw.miner.port[0]));
+        ASSERT(iw_no_peers(&iw.miner));
+        printf("FOREIGN_MAGIC transport_rejected=1 peers=0 valid_checksum=1\n");
+        ASSERT(iw_remaining("foreign magic complete", 1) > 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int iw_run_profile(bool research)
 {
     memset(&iw, 0, sizeof(iw));
     iw.research = research;
     int failures = iw_boot();
+    if (!failures && research) failures += iw_foreign_magic();
     if (!failures) failures += iw_mine();
     if (!failures) failures += iw_sync();
     if (!failures) failures += iw_restart();
