@@ -602,9 +602,13 @@ static bool bg_validation_reverify_heal_authority(
     if (*published) {
         int verified = atomic_load(&svc->progress.verified_height);
         int tip = active_chain_height(&svc->ms->chain_active);
-        if (bg_validation_authority_catchup_wanted(verified, tip, 0, true))
+        if (!bg_validation_authority_catchup_wanted(verified, tip, 0, true))
+            return atomic_load(&svc->progress.state) == BG_VALIDATION_FAILED;
+        if (!svc->private_genesis_lineage || external_seeded) {
             (void)bg_validation_catch_up_round(svc, tip, datadir, params, num_workers);
-        return atomic_load(&svc->progress.state) == BG_VALIDATION_FAILED;
+            return atomic_load(&svc->progress.state) == BG_VALIDATION_FAILED;
+        }
+        /* The private witness and publication name a particular tip. */
     }
     struct zcl_result r = bg_validation_publish_with_catchup(
         svc, external_seeded, datadir, params, num_workers);
@@ -1010,6 +1014,9 @@ static struct zcl_result bg_validation_publish_with_catchup(
                                           num_workers))
             break;
     }
+    if (svc->private_genesis_lineage && !external_seeded && !atomic_load(&svc->stop_requested))
+        bg_validation_save_private_witness(svc, atomic_load(&svc->progress.verified_height),
+            atomic_load(&svc->progress.script_verif_skipped_no_undo));
     return bg_validation_authority_publish(svc, external_seeded, true);
 }
 
@@ -1108,8 +1115,6 @@ static bool bg_validation_finish_run(struct bg_validation_service *svc,
         /* Validation complete — save final progress */
         save_skips(&svc->progress_store, total_skips);
         save_progress(&svc->progress_store, chain_height);
-        if (!external_seeded)
-            bg_validation_save_private_witness(svc, chain_height, total_skips);
         atomic_store(&svc->progress.verified_height, chain_height);
         atomic_store(&svc->progress.state, BG_VALIDATION_COMPLETE);
 

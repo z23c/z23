@@ -1934,10 +1934,21 @@ static int test_bg_validation_genesis_waits_for_forward_walk(void)
 bool bg_validation_test_reverify_heal(struct bg_validation_service *svc,
                                       bool *published);
 
-static int test_bg_validation_published_walk_tracks_growth(void)
+static bool bg_test_save_witness(void *self, int height, const uint8_t hash[32], int64_t coverage)
+{
+    struct bg_test_witness *w = self;
+    w->height = height;
+    w->coverage = coverage;
+    w->present = true;
+    memcpy(w->hash, hash, sizeof(w->hash));
+    return true;
+}
+
+static int test_bg_validation_published_walk_tracks_growth(bool private_chain)
 {
     int failures = 0;
-    TEST("bg_validation: a published forward walk catches subsequent growth") {
+    TEST(private_chain ? "bg_validation: private growth refreshes its verified tip witness" :
+                         "bg_validation: a published forward walk catches subsequent growth") {
         struct main_state ms;
         main_state_init(&ms);
         struct uint256 h0_hash, h1_hash, h2_hash;
@@ -1947,6 +1958,15 @@ static int test_bg_validation_published_walk_tracks_growth(void)
         ASSERT(h1 != NULL);
         struct bg_validation_service svc;
         walk_svc_init(&svc, &ms);
+        struct bg_test_witness witness = {0};
+        svc.progress_store.self = &witness;
+        svc.progress_store.save_witness = bg_test_save_witness;
+        if (private_chain) {
+            ASSERT(chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD));
+            svc.params = chain_params_get();
+            svc.private_genesis_lineage = true;
+            bg_validation_note_verified_tip(&svc, 1, h1);
+        }
         atomic_store(&svc.progress.verified_height, 1);
         atomic_store(&svc.progress.chain_height, 1);
         atomic_store(&svc.progress.state, BG_VALIDATION_COMPLETE);
@@ -1979,7 +1999,15 @@ static int test_bg_validation_published_walk_tracks_growth(void)
         bg_validation_test_set_body_repair_stubs(NULL, NULL);
         reducer_frontier_body_read_note_reset_for_testing();
         main_state_free(&ms);
+        if (private_chain) chain_params_select(CHAIN_MAIN);
         ASSERT(unchanged && h2 != NULL);
+        ASSERT(witness.present == private_chain);
+        if (private_chain) {
+            ASSERT_EQ(witness.height, 2);
+            ASSERT_EQ(witness.coverage, BG_VALIDATION_PRIVATE_COVERAGE_VERSION);
+            ASSERT(memcmp(witness.hash, h2_hash.data, sizeof(witness.hash)) == 0);
+            ASSERT(!published); /* This unit fixture has no evidence database. */
+        }
         ASSERT_EQ(validated, 2);
         ASSERT_EQ(verified, 2);
         PASS();
@@ -2384,7 +2412,8 @@ int test_bg_validation_reverify(void)
     failures += test_bg_validation_genesis_missing_body_stays_unverified();
     failures += test_bg_validation_genesis_waits_for_forward_walk();
     failures += test_private_live_reorg_detection();
-    failures += test_bg_validation_published_walk_tracks_growth();
+    failures += test_bg_validation_published_walk_tracks_growth(false);
+    failures += test_bg_validation_published_walk_tracks_growth(true);
     failures += test_bg_validation_catchup_verifies_new_tip_block();
     failures += test_bg_validation_catchup_notes_the_validated_tip();
     failures += test_bg_validation_catchup_never_forgives_skips_or_gaps();
