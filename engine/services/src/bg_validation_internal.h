@@ -40,6 +40,8 @@ enum bg_validation_block_outcome bg_validation_validate_canonical_block(
     const struct chain_params *params, int num_workers,
     size_t max_script_batch, int64_t *sigs_out, int64_t *proofs_out,
     int64_t *skips_out);
+bool bg_validation_book_genesis(struct bg_validation_service *svc,
+                                       const struct block_index *pindex);
 void bg_validation_supervisor_heartbeat(
     const struct bg_validation_service *svc);
 

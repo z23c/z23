@@ -774,6 +774,17 @@ bool bg_validation_private_lineage(struct bg_validation_service *svc,
     return ok;
 }
 
+bool bg_validation_book_genesis(struct bg_validation_service *svc,
+                                       const struct block_index *pindex)
+{
+    if (svc->private_genesis_lineage) {
+        if (!bg_validation_private_lineage(svc, 0, pindex)) return false;
+        bg_validation_note_verified_tip(svc, 0, pindex);
+    }
+    atomic_store(&svc->progress.verified_height, 0);
+    return true;
+}
+
 void bg_validation_save_private_witness(struct bg_validation_service *svc,
                                                int height, int64_t skips)
 {

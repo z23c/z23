@@ -1194,17 +1194,6 @@ static int bg_validation_refresh_height(struct bg_validation_service *svc,
     return height;
 }
 
-static bool bg_validation_book_genesis(struct bg_validation_service *svc,
-                                       const struct block_index *pindex)
-{
-    if (svc->private_genesis_lineage) {
-        if (!bg_validation_private_lineage(svc, 0, pindex)) return false;
-        bg_validation_note_verified_tip(svc, 0, pindex);
-    }
-    atomic_store(&svc->progress.verified_height, 0);
-    return true;
-}
-
 static struct bg_walk_start bg_validation_campaign_start(
     struct bg_validation_service *svc, bool external_seeded, int32_t seed_floor, bool rearmed)
 {
