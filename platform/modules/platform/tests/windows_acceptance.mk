@@ -194,6 +194,7 @@ ZCL_WINDOWS_ACCEPTANCE_consensus_state_publication_cas_refusal_SOURCES := \
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/platform/tests/datadir_privacy_windows_acceptance.c \
 	platform/modules/util/src/util.c \
+	platform/modules/platform/src/file_stream.c \
 	core/chainparams/src/chainparamsbase.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
@@ -379,6 +380,7 @@ ZCL_WINDOWS_ACCEPTANCE_devagent_worker_confine_SOURCES := \
 	platform/modules/platform/src/clock.c \
 	platform/modules/platform/src/state_root.c \
 	platform/modules/util/src/util.c \
+	platform/modules/platform/src/file_stream.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
 	core/chainparams/src/chainparamsbase.c \
@@ -579,6 +581,7 @@ ZCL_WINDOWS_ACCEPTANCE_nat_gateway_SOURCES := \
 	core/modules/net/src/nat.c \
 	platform/modules/util/src/log_json.c \
 	platform/modules/util/src/util.c \
+	platform/modules/platform/src/file_stream.c \
 	core/chainparams/src/chainparamsbase.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \

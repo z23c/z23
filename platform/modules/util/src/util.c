@@ -8,6 +8,7 @@
 #include "util/parse_num.h"
 #include "chain/chainparamsbase.h"
 #include "chain/chainparams.h"
+#include "platform/file_stream.h"
 #include "platform/private_directory.h"
 #include <ctype.h>
 #include <errno.h>
@@ -209,7 +210,8 @@ static bool config_read_line(FILE *f, char line[MAX_ARG_LEN * 2])
 int ConfigFileHasKey(const char *path, const char *wanted)
 {
     if (!path || !wanted) return -1;
-    FILE *f = fopen(path, "re");
+    if (!*path) return 0;
+    FILE *f = platform_file_stream_open_read(path);
     if (!f) return errno == ENOENT ? 0 : -1;
     int found = 0;
     char line[MAX_ARG_LEN * 2];
@@ -232,7 +234,7 @@ int ReadConfigFile(const char *path)
 {
     if (!path || !path[0])
         return -1;
-    FILE *f = fopen(path, "re");
+    FILE *f = platform_file_stream_open_read(path);
     if (!f)
         return -1;
 

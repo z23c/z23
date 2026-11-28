@@ -25,6 +25,7 @@
 
 #include "util/util.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -610,6 +611,10 @@ static int test_profile_lookup(void)
         ASSERT(ncf_write_conf(dir, "# testnet-profile=ignored\n--testnet-profile = profile\n"));
         ASSERT_EQ(ConfigFileHasKey(path, "-testnet-profile"), 1);
         ASSERT_EQ(ConfigFileHasKey(path, "-regtest"), 0);
+        errno = EACCES;
+        ASSERT_EQ(ConfigFileHasKey("", "-regtest"), 0);
+        errno = ENOENT;
+        ASSERT_EQ(ConfigFileHasKey("", "-regtest"), 0);
         ASSERT_STR_EQ(GetArg("-testnet", ""), "1");
         ASSERT(GetArg("-testnet-profile", NULL) == NULL);
         ASSERT(ncf_write_conf(dir, "testnet-profile-other=ignored\n-testnet-profile=value\n"));
