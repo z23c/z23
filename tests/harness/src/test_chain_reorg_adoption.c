@@ -1451,6 +1451,8 @@ static int cra_test_no_row_v6(void)
 }
 
 #include "chain_reorg_adoption_composition.h"
+#define CRA_RECONCILE_INCLUDED
+#include "test_chain_reorg_adoption_reconcile.c"
 #define CRA_RESERVATION_INCLUDED 1
 #include "test_chain_reorg_adoption_reservation.c"
 
@@ -1491,5 +1493,7 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_no_row_v6();
     failures += cra_test_real_consumer();
     failures += cra_test_pending_ingest();
+    failures += cra_test_fold_pending_log();
+    failures += cra_test_fold_published_log();
     return failures;
 }

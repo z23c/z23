@@ -48,6 +48,7 @@
 #include "jobs/reducer_frontier.h"       /* reducer_frontier_compute_hstar */
 #include "jobs/tip_finalize_stage.h"     /* tip_finalize_stage_set_authoritative_tip */
 #include "jobs/utxo_apply_stage.h"       /* utxo_apply_stage_succeeded_at */
+#include "jobs/utxo_reorg_reconcile.h"
 #include "jobs/stage_helpers.h"          /* stage_cursor_persisted */
 #include "services/chain_activation_service.h" /* reducer_kick_unbudgeted */
 #include "storage/coins_ram.h"           /* coins_ram_flush_final */
@@ -313,10 +314,21 @@ bool boot_full_fold_drain_trailing(struct chain_activation_controller *ctl,
     tip_finalize_stage_set_authoritative_tip(target, target_hash);
     if (!full_fold_read_hstar(pdb, &hstar))
         LOG_FAIL("full_fold", "[full-fold] drain trailing: H* re-read failed");
-    fprintf(stderr,
-            "[full-fold] trailing drain: tip_finalize published the fold "
-            "target h=%d as the trusted tip (lookahead-only gap); H*=%d\n",
-            target, hstar);
+    if (hstar == target) {
+        fprintf(stderr,
+                "[full-fold] trailing drain: tip_finalize published the fold "
+                "target h=%d as the trusted tip (lookahead-only gap); H*=%d\n",
+                target, hstar);
+    } else {
+        bool pending = false;
+        progress_store_tx_lock();
+        bool read_ok = utxo_reorg_record_pending(pdb, &pending);
+        progress_store_tx_unlock();
+        fprintf(stderr, "[full-fold] trailing drain: tip was NOT published "
+                "target h=%d H*=%d reason=%s\n", target, hstar,
+                !read_ok ? "reconcile record unreadable" :
+                pending ? "pending reconcile record" : "short gap");
+    }
     return hstar == target;
 }
 
