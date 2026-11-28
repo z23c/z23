@@ -21,6 +21,7 @@
 #include "services/chain_state_service.h"
 #include "services/chain_evidence_authority_service.h"
 #include "services/chain_tip.h"          /* chain_set_active_tip, TIP_FROM_* (ZCL_TESTING paths) */
+#include "services/node_db_catchup_service.h"
 #include "services/gap_fill_service.h"
 #include "validation/mirror_consensus.h"
 #include "controllers/sync_controller.h"
@@ -34,6 +35,7 @@
 #include "platform/time_compat.h"
 
 #include <stdlib.h>
+#include <limits.h>
 
 #ifdef ZCL_TESTING
 static size_t g_test_live_retracts, g_test_segment_releases, g_test_unguarded_restores;
@@ -686,15 +688,43 @@ static bool boot_process_block_restore_mempool(
                                                    out, NULL, true, NULL);
 }
 
-#ifdef ZCL_TESTING
-bool boot_restore_mempool_for_test(
-    void *ctx, struct block_index *first, struct block_index *last,
-    struct process_block_mempool_restore_result *out)
+/* Run the projection unwind synchronously before wallet/mempool work. Only
+ * guard/transaction contention defers custody; other errors keep the existing
+ * explorer failure policy. No guard remains held after this call returns. */
+static bool boot_reconcile_projection(struct boot_svc_ctx *svc,
+                                      const struct utxo_reorg_record *record,
+                                      struct block_index *first,
+                                      struct block_index *last)
 {
-    return boot_process_block_restore_mempool(ctx, first, last,
-        PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED, out);
+    int64_t depth64 = (int64_t)record->last_height - record->first_height + 1;
+    if (depth64 < 1 || depth64 > INT_MAX) {
+        LOG_WARN("validation", "reorg projection path invalid fork=%d depth=%lld",
+                 record->fork_height, (long long)depth64);
+        return true;
+    }
+    struct block_index **path = boot_restore_build_path(first, last, (int)depth64);
+    if (!path) {
+        LOG_WARN("validation", "reorg projection path unavailable fork=%d depth=%lld",
+                 record->fork_height, (long long)depth64);
+        return true;
+    }
+    const struct block_index *fork = first->pprev;
+    bool deferred = false;
+    char net_datadir[2048] = {0};
+    const char *datadir = boot_restore_body_datadir(svc, net_datadir,
+                                                     sizeof(net_datadir));
+    if ((fork ? fork->nHeight : -1) != record->fork_height) {
+        LOG_WARN("validation", "reorg projection parent mismatch fork=%d",
+                 record->fork_height);
+    } else if (!node_db_catchup_unwind_known_fork(svc->node_db, datadir, fork,
+                                                   path, (int)depth64, &deferred) &&
+               !deferred) {
+        LOG_WARN("validation", "reorg projection unwind failed fork=%d; custody continues",
+                 record->fork_height);
+    }
+    free(path);
+    return !deferred;
 }
-#endif
 
 static bool boot_reconcile_adopted_fork(const struct utxo_reorg_record *record,
                                          void *ctx, bool relay)
@@ -723,6 +753,8 @@ static bool boot_reconcile_adopted_fork(const struct utxo_reorg_record *record,
                  record->first_height, record->last_height);
         return false;
     }
+    if (!boot_reconcile_projection(svc, record, first, last))
+        return false;
     struct process_block_mempool_restore_result result;
     bool durable = false;
     (void)boot_process_block_restore_mempool_impl(
@@ -737,6 +769,16 @@ static bool boot_reconcile_adopted_fork(const struct utxo_reorg_record *record,
                  record->last_height, last_hex, durable, result.txs_rejected);
     return durable;
 }
+
+#ifdef ZCL_TESTING
+bool boot_restore_mempool_for_test(
+    void *ctx, struct block_index *first, struct block_index *last,
+    struct process_block_mempool_restore_result *out)
+{
+    return boot_process_block_restore_mempool(ctx, first, last,
+        PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED, out);
+}
+#endif
 
 static enum process_block_tip_publish_result
 boot_process_block_result_from_csr(enum csr_result rc)
