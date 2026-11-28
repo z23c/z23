@@ -13245,6 +13245,97 @@ _test_next:;
     return failures;
 }
 
+static bool fmx_stale_source_gap_write(FILE *f, int kind)
+{
+    bool ok = fprintf(f, "{\"seq\":1,\"ts\":\"2030-01-01T00:00:02Z\","
+                         "\"from\":\"silent-worker\",\"to\":\"%s\","
+                         "\"kind\":\"result\",\"ref\":\"source-gap\",\"body\":\"",
+                      FMX_SENDER) > 0;
+    if (kind == 0) {
+        for (size_t i = 0; i < 9000; i++) ok = fputc('x', f) != EOF && ok;
+    } else {
+        ok = fputs("done", f) != EOF && ok;
+    }
+    ok = fputs("\"}", f) != EOF && ok;
+    if (kind == 1) ok = fputc('\0', f) != EOF && ok;
+    if (kind != 2) ok = fputc('\n', f) != EOF && ok;
+    return ok;
+}
+
+/* A would-be return in the receiver's stream, too long, NUL-bearing, or
+ * still being written. No network or operator state is used. */
+static void fmx_stale_source_gap(const char *peer, int kind)
+{
+    char dir[1024], path[1200];
+    int n = snprintf(dir, sizeof(dir), "%s/z23/dev/mail", g_fmx_state);
+    if (n <= 0 || (size_t)n >= sizeof(dir) || !platform_private_directory_ensure(dir))
+        fmx_fixture_fail("cannot create stale source fixture");
+    n = snprintf(path, sizeof(path), "%s/inbox.%s.jsonl", dir, peer);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        fmx_fixture_fail("stale source path exceeds bound");
+    FILE *f = fopen(path, "ab");
+    if (!f) fmx_fixture_fail("cannot open stale source fixture");
+    bool ok = fmx_stale_source_gap_write(f, kind);
+    if (fclose(f) != 0 || !ok) fmx_fixture_fail("cannot write stale source fixture");
+}
+
+/* More than the aggregate span cap precedes the target source's bad row. */
+static void fmx_stale_source_after_cap(void)
+{
+    for (int i = 0; i < 300; i++) {
+        char ref[32];
+        (void)snprintf(ref, sizeof(ref), "other-note-%03d", i);
+        fmx_state_file("mail", "inbox.other-worker.jsonl", "{\"kind\":\"land\"}\n", true);
+        fmx_seed_inbox("other-worker", "2020-01-01T00:00:00Z", i + 1,
+                       "other-worker", FMX_SENDER, "note", "x", ref);
+    }
+    fmx_seed_inbox("silent-worker", "2030-01-01T00:00:01Z", 1,
+                   "silent-worker", FMX_SENDER, "note", "x", "other-ref");
+    fmx_stale_source_gap("silent-worker", 0);
+}
+
+static int fmx_t_observed_source_gap(int kind)
+{
+    int failures = 0;
+    struct fmx_reply_clock ck = {clock_default(), INT64_C(1893715201000)};
+    clock_iface_t clock = {fmx_reply_mono, fmx_reply_wall, &ck};
+    static const char *const names[] = {
+        "steer: over-long return withholds stale no-return",
+        "steer: NUL return withholds stale no-return",
+        "steer: partial return withholds stale no-return",
+        "steer: complete source keeps stale no-return",
+        "steer: another incomplete source does not hide stale no-return",
+        "steer: a target gap after the span cap withholds stale no-return"
+    };
+    clock_set_default(&clock);
+    TEST(names[kind]) {
+        struct fmx_call b;
+        fmx_isolate("observed_source_gap");
+        fmx_prime_mail();
+        fmx_sent_directive("2030-01-01T00:00:00Z", 7, "silent-worker", "source-gap");
+        fmx_state_file("mail", "inbox.silent-worker.jsonl", "", false);
+        if (kind < 3) fmx_stale_source_gap("silent-worker", kind);
+        if (kind == 4) fmx_stale_source_gap("other-worker", 0);
+        if (kind == 5) fmx_stale_source_after_cap();
+        ASSERT(fmx_brief_ok(&b));
+        const struct json_value *r = fmx_dir_reply(&b, FMX_SENDER, "source-gap");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "state"), "queued");
+        bool incomplete = kind < 3 || kind == 5;
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), incomplete ? "" : "stale_no_return");
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_remote_state"), "UNKNOWN");
+        if (incomplete) ASSERT_STR_EQ(fmx_wstr(r, "stale_observation"), "");
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), incomplete ? 0 : 1);
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"), "stale_no_return"), incomplete ? 0 : 1);
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    } _test_next:;
+    fmx_restore();
+    clock_set_default(ck.saved);
+    return failures;
+}
+
 static int fmx_t_observed_nonworker(bool owner)
 {
     int failures = 0;
@@ -13958,6 +14049,7 @@ int test_fleet_steer(void)
     failures += fmx_t_queued_stale();
     failures += fmx_t_stale_no_receiver();
     failures += fmx_t_observed_boundary() + fmx_t_observed_returns() + fmx_t_observed_export();
+    for (int kind = 0; kind < 6; kind++) failures += fmx_t_observed_source_gap(kind);
     failures += fmx_t_observed_nonworker(false) + fmx_t_observed_nonworker(true);
     failures += fmx_t_observed_cut() + fmx_t_observed_terminal() + fmx_t_observed_compat();
     failures += fmx_t_stale_emitted_presence();

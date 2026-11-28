@@ -1618,9 +1618,16 @@ static bool fmc_verdict_pass(const char *verdict, long long rc)
  * for 16 streams), so 4 KiB carries any watermark with room to spare. */
 #define FMC_MAIL_SINCE_CAP 4096
 
+/* Request-local index of native skipped-span and partial-tail evidence. */
+struct fmc_scan_completeness {
+    struct json_value gaps;
+    bool unknown;
+};
+
 struct fmc_mail_view {
     bool forward;
     bool projection_failed;
+    struct fmc_scan_completeness *scan;
     struct json_value skipped_spans;
     bool skipped_spans_truncated;
     char start_token[FMC_MAIL_SINCE_CAP];
@@ -4300,16 +4307,34 @@ static enum fmc_observation fmc_return_observation(const struct json_value *rows
     return result;
 }
 
+static bool fmc_scan_source_complete(const struct fmc_scan_completeness *scan,
+                                     const char *recipient)
+{
+    char name[FMC_NAME_MAX + 16];
+    if (!scan || scan->unknown) return false;
+    int n = snprintf(name, sizeof(name), "inbox.%s.jsonl", recipient);
+    if (n <= 0 || (size_t)n >= sizeof(name)) return false;
+    for (size_t i = 0; i < json_size(&scan->gaps); i++) {
+        const struct json_value *v = json_at(&scan->gaps, i);
+        const char *value = v && v->type == JSON_STR ? json_get_str(v) : NULL;
+        if (!value || !strcmp(value, name)) return false;
+    }
+    return true;
+}
+
 static enum fmc_observation fmc_observe_stale(const struct fmc_row *v,
     const struct json_value *rows, const struct fmc_dstatus *st, long long now,
-    const struct fmc_export *ex)
+    const struct fmc_export *ex, const struct fmc_scan_completeness *scan)
 {
     if (strcmp(st->cls, "worker") || strcmp(st->state, "queued") ||
         fmc_age_s(now, v->ts) <= FMC_STALE_AFTER_S)
         return FMC_OBS_NONE;
     if (fmc_row_behind_export(ex, v))
         return FMC_OBS_EXPORT;
-    return fmc_return_observation(rows, v);
+    enum fmc_observation obs = fmc_return_observation(rows, v);
+    if (obs == FMC_OBS_NO_RETURN && !fmc_scan_source_complete(scan, v->to))
+        return FMC_OBS_NONE;
+    return obs;
 }
 
 static bool fmc_observation_emit(struct json_value *o, const struct fmc_row *v,
@@ -4375,7 +4400,8 @@ static bool fmc_reply_emit(struct json_value *item, const struct fmc_row *v,
                            const struct json_value *rows, long long now,
                            const char *typed, bool past,
                            struct zcl_fleet_typed_index *index,
-                           const struct fmc_export *ex, bool observations)
+                           const struct fmc_export *ex, bool observations,
+                           const struct fmc_scan_completeness *scan)
 {
     struct json_value o;
     struct fmc_dstatus st;
@@ -4389,7 +4415,7 @@ static bool fmc_reply_emit(struct json_value *item, const struct fmc_row *v,
     json_set_object(&o);
     bool ok = json_push_kv_str(&o, "state", st.state);
     if (observations)
-        ok &= fmc_observation_emit(&o, v, fmc_observe_stale(v, rows, &st, now, ex), now);
+        ok &= fmc_observation_emit(&o, v, fmc_observe_stale(v, rows, &st, now, ex, scan), now);
     ok &= json_push_kv_bool(&o, "acked", acked);
     ok &= fmc_reply_close_emit(&o, &st, now);
     ok &= fmc_reply_disposition(&o, typed, a);
@@ -4486,7 +4512,8 @@ static bool fmc_row_change(struct json_value *changes, const struct fmc_row *v,
                            const struct json_value *rows,
                            const char *sent_path, long long now, bool past,
                            struct zcl_fleet_typed_index *index,
-                           const struct fmc_export *ex, bool observations)
+                           const struct fmc_export *ex, bool observations,
+                           const struct fmc_scan_completeness *scan)
 {
     struct json_value item;
     char lead[FMC_LEAD_MAX + 1];
@@ -4522,7 +4549,7 @@ static bool fmc_row_change(struct json_value *changes, const struct fmc_row *v,
     }
     ok &= fmc_put_int(&item, "queued_age_s", queued ? fmc_age_s(now, v->ts) : -1);
     if (!strcmp(v->kind, "directive"))
-        ok &= fmc_reply_emit(&item, v, rows, now, typed, past, index, ex, observations);
+        ok &= fmc_reply_emit(&item, v, rows, now, typed, past, index, ex, observations, scan);
     ok = ok && fmc_change_shape(&item, v);
     size_t before = json_size(changes);
     if (ok) ok = json_push_back(changes, &item);
@@ -4645,6 +4672,54 @@ static void fmc_mail_invoke(struct fmc_sub *sub, bool brief)
     else zcl_native_handle_dev_agent_mail(&sub->request, &sub->reply);
 }
 
+/* Index the stream names from native evidence; the index itself is not a
+ * separate completeness authority. The mail pull admits at most 16 streams. */
+static bool fmc_scan_gap_add(struct fmc_scan_completeness *scan, const char *name)
+{
+    if (!name || !name[0]) return false;
+    for (size_t i = 0; i < json_size(&scan->gaps); i++) {
+        const struct json_value *v = json_at(&scan->gaps, i);
+        const char *value = v && v->type == JSON_STR ? json_get_str(v) : NULL;
+        if (!value) return false;
+        if (!strcmp(value, name)) return true;
+    }
+    if (json_size(&scan->gaps) >= 16) {
+        scan->unknown = true;
+        return true;
+    }
+    struct json_value value;
+    json_init(&value); json_set_str(&value, name);
+    bool ok = value.type == JSON_STR && json_push_back(&scan->gaps, &value);
+    json_free(&value);
+    return ok;
+}
+
+static bool fmc_scan_gaps_add(struct fmc_scan_completeness *scan,
+                              const struct json_value *items, bool spans)
+{
+    if (!items || items->type != JSON_ARR) return false;
+    for (size_t i = 0; i < json_size(items); i++) {
+        const struct json_value *v = json_at(items, i);
+        if (spans) v = json_get(v, "stream");
+        if (!v || v->type != JSON_STR || !fmc_scan_gap_add(scan, json_get_str(v)))
+            return false;
+    }
+    return true;
+}
+
+static bool fmc_scan_evidence(struct fmc_scan_completeness *scan,
+                              const struct json_value *data)
+{
+    if (!scan) return true;
+    const struct json_value *spans = json_get(data, "skipped_spans");
+    const struct json_value *cut = json_get(data, "skipped_spans_truncated");
+    const struct json_value *partials = json_get(data, "partial_streams");
+    if (!cut || cut->type != JSON_BOOL || !fmc_scan_gaps_add(scan, spans, true))
+        return false;
+    if (json_get_bool(cut)) scan->unknown = true;
+    return !partials || fmc_scan_gaps_add(scan, partials, false);
+}
+
 static bool fmc_mail_spans_collect(struct fmc_mail_view *view, const struct json_value *data)
 {
     if (!view) return true;
@@ -4698,7 +4773,8 @@ static const char *fmc_mail_page(const struct zcl_command_request *req,
         fmc_sub_end(&sub);
         return why;
     }
-    if (!fmc_mail_spans_collect(view, &sub.reply.data)) {
+    if (!fmc_scan_evidence(view ? view->scan : NULL, &sub.reply.data) ||
+        !fmc_mail_spans_collect(view, &sub.reply.data)) {
         fmc_sub_end(&sub);
         return "span_projection_failed";
     }
@@ -4784,7 +4860,8 @@ static const char *fmc_mail_pass(const struct zcl_command_request *req,
                                  const char *resume, bool resumed,
                                  char *end_token, size_t end_cap,
                                  char *why_buf, size_t why_cap, bool *cut,
-                                 char *start, size_t start_cap)
+                                 char *start, size_t start_cap,
+                                 struct fmc_mail_view *scan_view)
 {
     const char *fail = NULL;
     start[0] = '\0';
@@ -4792,7 +4869,7 @@ static const char *fmc_mail_pass(const struct zcl_command_request *req,
                                        ZCL_DEVAGENT_MAIL_WINDOW_BYTES,
                                        resumed ? resume : NULL, cut) && *cut) {
         fail = fmc_mail_drain_from(req, rows, cursor, start, end_token,
-                                   end_cap, why_buf, why_cap, true, NULL, NULL);
+                                   end_cap, why_buf, why_cap, true, NULL, scan_view);
         if (!fail)
             return NULL;
         /* `fail`, not why_buf: only a page the leaf refused writes that
@@ -4804,11 +4881,19 @@ static const char *fmc_mail_pass(const struct zcl_command_request *req,
         json_set_array(rows);
         *cursor = -1;
         end_token[0] = '\0';
+        json_free(&scan_view->skipped_spans);
+        json_init(&scan_view->skipped_spans);
+        json_set_array(&scan_view->skipped_spans);
+        scan_view->skipped_spans_truncated = false;
+        json_free(&scan_view->scan->gaps);
+        json_init(&scan_view->scan->gaps);
+        json_set_array(&scan_view->scan->gaps);
+        scan_view->scan->unknown = false;
     }
     *cut = false;
     start[0] = '\0';
     return fmc_mail_drain_from(req, rows, cursor, "", end_token, end_cap,
-                               why_buf, why_cap, true, NULL, NULL);
+                               why_buf, why_cap, true, NULL, scan_view);
 }
 
 /* ── the reach of a cut pass ─────────────────────────────────────────────
@@ -5171,6 +5256,7 @@ static void fmc_landing_note(struct fmc_landings *l,
 struct fmc_mail_ctx {
     bool projection_failed;
     bool observations;
+    struct fmc_scan_completeness scan;
     struct zcl_fleet_typed_index *typed_index;
     struct json_value *agents;
     struct json_value *work;
@@ -5419,7 +5505,8 @@ static void fmc_directive_scan(struct fmc_mail_ctx *c, const struct fmc_row *v,
         if (fmc_typed_read_indexed(rows, v, c->typed_index) &&
             !strcmp(observed_st.state, "queued"))
             observed_st.state = "acked";
-        enum fmc_observation obs = fmc_observe_stale(v, rows, &observed_st, c->now, &c->ex);
+        enum fmc_observation obs = fmc_observe_stale(v, rows, &observed_st, c->now,
+                                                     &c->ex, &c->scan);
         if (obs != FMC_OBS_NONE)
             c->ro->dt.observed[obs]++;
     }
@@ -5461,7 +5548,7 @@ static void fmc_mail_row(struct fmc_mail_ctx *c, const struct fmc_row *v,
         return;
     if (fmc_row_change(c->changes, v, rows, c->sent_path, c->now,
                        fmc_window_past(&c->win, v), c->typed_index, &c->ex,
-                       c->observations)) c->shown++;
+                       c->observations, &c->scan)) c->shown++;
     else c->projection_failed = true;
 }
 
@@ -5505,7 +5592,7 @@ static void fmc_brief_token_changes(struct fmc_mail_ctx *c,
         if (!fmc_row_parse(json_at(rows_new, i), &v) ||
             !fmc_row_change(c->changes, &v, rows_full, c->sent_path, c->now,
                             fmc_window_past(&c->win, &v), c->typed_index, &c->ex,
-                            c->observations)) {
+                            c->observations, &c->scan)) {
             c->projection_failed = true;
             break;
         }
@@ -5794,6 +5881,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
                                 struct fmc_mail_view *view, bool compact)
 {
     struct json_value rows;
+    struct fmc_mail_view scan_view = {0};
     char resume[FMC_MAIL_SINCE_CAP];
     char window_start[FMC_MAIL_SINCE_CAP];
     char why[128];
@@ -5837,13 +5925,17 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
         json_free(&rows);
         return view->cursor;
     }
+    json_init(&scan_view.skipped_spans);
+    json_set_array(&scan_view.skipped_spans);
+    scan_view.scan = &c->scan;
     t0 = clock_now_wall_ms();
     fail = fmc_mail_pass(req, &rows, &view->cursor, resume,
                          resume_state > 0, view->cursor_token,
                          sizeof(view->cursor_token), why, sizeof(why),
                          &view->window_cut, window_start,
-                         sizeof(window_start));
+                         sizeof(window_start), &scan_view);
     t1 = clock_now_wall_ms();
+    json_free(&scan_view.skipped_spans);
     if (fail) {
         fmc_note_missing(missing, "dev.agent.mail", fail, t1 - t0);
         json_free(&rows);
@@ -7680,6 +7772,8 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     ro.dt.observations = mc.observations;
     json_init(&mc.refs);
     json_init(&mc.carriage);
+    json_init(&mc.scan.gaps);
+    json_set_array(&mc.scan.gaps);
     mc.deadline = observation_deadline_ms;
     mc.agents = &l.agents;
     mc.work = &l.work;
@@ -7739,6 +7833,7 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     fmc_brief_cost_bytes(reply);
     json_free(&mc.refs);
     json_free(&mc.carriage);
+    json_free(&mc.scan.gaps);
     json_free(&mv.skipped_spans);
     fmc_lists_free(&l);
     fmc_roster_free(&ro);
