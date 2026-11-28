@@ -5,6 +5,7 @@
 #include "core/serialize.h"
 #include "crypto/sha256.h"
 #include "base/hex.h"
+#include "primitives/transaction.h"
 #include "primitives/transaction_v6_decode.h"
 #include "script/script_flags.h"
 #include <stdio.h>
