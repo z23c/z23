@@ -368,14 +368,16 @@ bool node_db_sync_wallet_disconnect_block(struct node_db *ndb,
                                            int height,
                                            const uint8_t displaced_hash[32]);
 
-/* End the non-coinbase transactions of an exact disconnected block whose
- * re-admission the mempool refused for good (refused[t] true): release the
- * inputs and notes they reserved and remove their rows.  A transaction that
- * is still pending keeps both.  Changes no witness. */
-bool node_db_sync_wallet_release_block(struct node_db *ndb,
-                                       const struct block *blk,
-                                       const bool *refused, int height,
-                                        const uint8_t displaced_hash[32]);
+struct wallet_reorg_release_ref {
+    uint8_t txid[32];
+    uint8_t displaced_hash[32];
+    int height;
+};
+
+/* End all refused references atomically. On success ended[i] identifies
+ * those not protected by a different placement; failures publish no ends. */
+bool node_db_sync_wallet_release_segment(struct node_db *ndb,
+    const struct wallet_reorg_release_ref *refs, size_t count, bool *ended);
 
 /* Persist a peer address we learned about. */
 bool node_db_sync_peer(struct node_db *ndb,

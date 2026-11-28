@@ -268,11 +268,20 @@ static void full_fold_log_unpublished(sqlite3 *pdb, int32_t target, int32_t hsta
     progress_store_tx_lock();
     bool read_ok = utxo_reorg_record_pending(pdb, &pending);
     progress_store_tx_unlock();
+    /* This diagnostic follows the setter; binding can change between them. */
+    bool held = utxo_reorg_reconcile_is_bound();
     fprintf(stderr, "[full-fold] trailing drain: tip was NOT published "
             "target h=%d H*=%d reason=%s\n", target, hstar,
-            !read_ok ? "reconcile record unreadable" :
-            pending ? "pending reconcile record" : "short gap");
+            held && !read_ok ? "reconcile record unreadable" :
+            held && pending ? "pending reconcile record" : "tip authority refused publication");
 }
+
+#ifdef ZCL_TESTING
+void boot_full_fold_log_unpublished_for_test(sqlite3 *pdb, int32_t target, int32_t hstar)
+{
+    full_fold_log_unpublished(pdb, target, hstar);
+}
+#endif
 
 /* Drive the trailing tip_finalize stage to the fold target before the tip
  * bundle export.

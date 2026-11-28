@@ -153,6 +153,20 @@ bool db_tx_find(struct node_db *ndb, const uint8_t txid[32],
     return true;
 }
 
+static bool tx_index_checked_read(sqlite3_stmt *s, const uint8_t txid[32],
+                                  struct db_tx_index *row, bool *found)
+{
+    int rc = AR_STEP_ROW_READONLY(s);
+    if (rc == SQLITE_DONE) return true;
+    if (rc != SQLITE_ROW || sqlite3_column_type(s, 0) != SQLITE_BLOB ||
+        sqlite3_column_bytes(s, 0) != 32 || !sqlite3_column_blob(s, 0))
+        return false;
+    tx_index_by_txid_read_row(row, s);
+    memcpy(row->txid, txid, 32);
+    *found = true;
+    return true;
+}
+
 bool db_tx_find_checked(struct node_db *ndb, const uint8_t txid[32],
                         struct db_tx_index *out, bool *present)
 {
@@ -166,19 +180,7 @@ bool db_tx_find_checked(struct node_db *ndb, const uint8_t txid[32],
         sqlite3_bind_blob(s, 1, txid, 32, SQLITE_STATIC) == SQLITE_OK;
     struct db_tx_index row = {0};
     bool found = false;
-    if (ok) {
-        int rc = AR_STEP_ROW_READONLY(s);
-        found = rc == SQLITE_ROW;
-        ok = found || rc == SQLITE_DONE;
-        if (found) {
-            ok = sqlite3_column_type(s, 0) == SQLITE_BLOB &&
-                 sqlite3_column_bytes(s, 0) == 32 && sqlite3_column_blob(s, 0);
-            if (ok) {
-                tx_index_by_txid_read_row(&row, s);
-                memcpy(row.txid, txid, 32);
-            }
-        }
-    }
+    if (ok) ok = tx_index_checked_read(s, txid, &row, &found);
     if (s && sqlite3_finalize(s) != SQLITE_OK) ok = false;
     if (!ok) LOG_FAIL("tx_index", "checked tx lookup failed: %s", sqlite3_errmsg(ndb->db));
     if (found) *out = row;

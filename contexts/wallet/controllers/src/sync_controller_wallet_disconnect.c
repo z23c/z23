@@ -89,10 +89,11 @@ static bool wallet_disconnect_height_only(
 }
 
 static bool wallet_disconnect_one(struct node_db *ndb,
-    struct wallet_disconnect_block_ctx *ctx, size_t i)
+    struct wallet_disconnect_block_ctx *ctx, size_t i, bool *ended)
 {
     const struct transaction *tx = &ctx->blk->vtx[i];
     bool found = false;
+    if (ended) *ended = false;
     if (wallet_disconnect_skipped(ctx, i))
         return true;
     if (ctx->places[i] == DB_WALLET_TX_PLACE_ABSENT) {
@@ -116,6 +117,7 @@ static bool wallet_disconnect_one(struct node_db *ndb,
         LOG_FAIL("sync", "wallet disconnect unconfirm failed tx=%zu", i);
     if (!pending && wallet_disconnect_found_tx_delete_failed(ndb, tx, found))
         LOG_FAIL("sync", "wallet disconnect delete failed tx=%zu", i);
+    if (ended) *ended = true;
     return true;
 }
 static int wallet_disconnect_txid_compare(const void *a, const void *b)
@@ -171,7 +173,7 @@ static bool wallet_disconnect_block_apply(struct node_db *ndb,
     if (ok && !ctx->refused) ok = wallet_disconnect_clear_witnesses(ndb, ctx);
     for (size_t i = 0; ok && i < count; i++) {
         if (ctx->refused && !ctx->refused[i]) continue;
-        ok = wallet_disconnect_one(ndb, ctx, i);
+        ok = wallet_disconnect_one(ndb, ctx, i, NULL);
     }
     free(ctx->places);
     ctx->places = NULL;
@@ -211,16 +213,65 @@ bool node_db_sync_wallet_disconnect_block(struct node_db *ndb,
     return sync_run_write(ndb, wallet_disconnect_block_write, &ctx) && ctx.ok;
 }
 
-bool node_db_sync_wallet_release_block(struct node_db *ndb,
-                                       const struct block *blk,
-                                       const bool *refused, int height,
-                                       const uint8_t displaced_hash[32])
+struct wallet_release_segment_ctx {
+    const struct wallet_reorg_release_ref *refs;
+    size_t count;
+    bool *ended;
+};
+
+static bool wallet_release_one(struct node_db *ndb,
+    const struct wallet_reorg_release_ref *ref, bool *ended)
 {
+    struct transaction tx = {0};
+    memcpy(tx.hash.data, ref->txid, 32);
+    struct block block = {.vtx = &tx, .num_vtx = 1};
+    bool refused = true;
+    enum db_wallet_tx_place place = db_wallet_tx_place_at_block(
+        ndb, ref->txid, ref->displaced_hash);
+    struct uint256 hash;
+    memcpy(hash.data, ref->displaced_hash, 32);
+    char hex[65];
+    uint256_get_hex(&hash, hex);
+    if (place == DB_WALLET_TX_PLACE_ERROR)
+        LOG_FAIL("sync", "wallet release block=%s h=%d: placement read failed", hex, ref->height);
     struct wallet_disconnect_block_ctx ctx = {
-        .blk = blk, .refused = refused, .ok = false,
-        .height = height, .displaced_hash = displaced_hash,
+        .blk = &block, .refused = &refused, .places = &place,
+        .height = ref->height, .displaced_hash = ref->displaced_hash,
     };
-    if (!ndb || !ndb->open || !blk || !refused || !displaced_hash)
-        LOG_FAIL("sync", "wallet release block: invalid arguments");
-    return sync_run_write(ndb, wallet_disconnect_block_write, &ctx) && ctx.ok;
+    if (!wallet_disconnect_one(ndb, &ctx, 0, ended))
+        LOG_FAIL("sync", "wallet release block=%s h=%d: transaction release failed", hex, ref->height);
+    return true;
+}
+
+/* A crash after this commit but before record deletion may retry a now-ended
+ * transaction; a later admission has the same end state as peer re-relay. */
+static bool wallet_release_segment_write(struct node_db *ndb, void *opaque)
+{
+    struct wallet_release_segment_ctx *ctx = opaque;
+    if (wallet_disconnect_batch_flush_failed(ndb))
+        LOG_FAIL("sync", "wallet release segment: batch flush failed");
+    DB_TXN_SCOPE(txn, ndb, "wallet.release_segment");
+    if (!txn) LOG_FAIL("sync", "wallet release segment: transaction begin failed");
+    for (size_t i = 0; i < ctx->count; i++)
+        if (!wallet_release_one(ndb, &ctx->refs[i], &ctx->ended[i]))
+            return false; /* raw-return-ok:callee logged */
+    if (!db_txn_commit(txn))
+        LOG_FAIL("sync", "wallet release segment: transaction commit failed");
+    return true;
+}
+
+bool node_db_sync_wallet_release_segment(struct node_db *ndb,
+    const struct wallet_reorg_release_ref *refs, size_t count, bool *ended)
+{
+    if (!ndb || !ndb->open || (count && (!refs || !ended)))
+        LOG_FAIL("sync", "wallet release segment: invalid arguments");
+    if (!count) return true;
+    memset(ended, 0, count * sizeof(*ended));
+    bool *result = zcl_calloc(count, sizeof(*result), "wallet release results");
+    if (!result) return false; /* raw-return-ok:allocation logged */
+    struct wallet_release_segment_ctx ctx = {.refs = refs, .count = count, .ended = result};
+    bool ok = sync_run_write(ndb, wallet_release_segment_write, &ctx);
+    if (ok) memcpy(ended, result, count * sizeof(*ended));
+    free(result);
+    return ok;
 }

@@ -55,7 +55,6 @@ extern int64_t boot_wallet_restore_for_test(struct boot_svc_ctx *,
     struct app_context *, int64_t, bool);
 extern void boot_reorg_observer_set_for_test(void (*)(int, bool, void *), void *);
 #endif
-
 struct cra_env {
     char dir[256], netdir[512];
     const struct chain_params *cp;
@@ -63,7 +62,6 @@ struct cra_env {
     struct chain_activation_controller *ctl;
     bool initial_accepted, y1_accepted, y2_accepted;
 };
-
 static bool cra_stages(struct main_state *ms)
 {
     return header_admit_stage_init(ms) && validate_headers_stage_init(ms) &&
@@ -71,7 +69,6 @@ static bool cra_stages(struct main_state *ms)
         script_validate_stage_init(ms) && proof_validate_stage_init(ms) &&
         utxo_apply_stage_init(ms) && tip_finalize_stage_init(ms);
 }
-
 static bool cra_open(struct cra_env *e)
 {
     test_make_tmpdir(e->dir, sizeof(e->dir), "chain_reorg_adoption", "node");

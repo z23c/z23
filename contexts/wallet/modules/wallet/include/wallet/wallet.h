@@ -530,6 +530,9 @@ bool wallet_disconnect_transaction(struct wallet *w,
 bool wallet_disconnect_transaction_selected(struct wallet *w,
     const struct transaction *tx, bool keep_pending, const uint8_t displaced_hash[32],
     const uint32_t *indices, size_t count);
+/* End a durably released transaction by identity; an absent entry is a no-op. */
+bool wallet_disconnect_transaction_by_id(struct wallet *w, const uint8_t txid[32],
+                                         const uint8_t displaced_hash[32]);
 
 /* Lower confirmation depths and publish the exact post-disconnect H*.  Call
  * after every transaction in the disconnected segment has been handled. */
