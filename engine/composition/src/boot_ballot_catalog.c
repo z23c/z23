@@ -45,6 +45,25 @@ bool boot_ballot_catalog_consent_present(void)
     return digest != NULL;
 }
 
+static bool boot_release2_profile(const struct chain_research_descriptor *profile)
+{
+    return profile && profile->base && profile->base->strDataDir &&
+        !strcmp(profile->base->strDataDir, "ironwood-release2");
+}
+
+/* When either side names release-2, the boot context and currently selected
+ * chain must be the same authenticated descriptor. */
+bool boot_ballot_catalog_profiles_consistent(
+    const struct chain_research_descriptor *context,
+    const struct chain_research_descriptor *active,
+    const struct chain_params *params)
+{
+    if (!boot_release2_profile(context) && !boot_release2_profile(active))
+        return true;
+    return context && context == active && active->chain &&
+        params == active->chain;
+}
+
 bool boot_ballot_catalog_consent_profile(const struct chain_research_descriptor *profile)
 {
     if (!profile || !profile->base || !profile->base->strDataDir) {
@@ -60,7 +79,7 @@ bool boot_ballot_catalog_consent_profile(const struct chain_research_descriptor 
         fprintf(stderr, "%s\n", boot_ballot_catalog_consent_refusal);
         return false;
     }
-    if (!strcmp(profile->base->strDataDir, "ironwood-release2") &&
+    if (boot_release2_profile(profile) &&
         strcmp(GetArg("-testballotcatalog", ""),
                "bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af")) {
         fprintf(stderr, "FATAL: release-2 requires its selected ballot catalog\n");
@@ -91,9 +110,9 @@ bool boot_ballot_catalog_load(struct app_context *ctx)
     if (ctx->testnet_profile && !boot_ballot_catalog_consent_profile(ctx->testnet_profile))
         return false;
     const struct chain_research_descriptor *active = chain_research_profile_current();
-    if (active && active->base && active->base->strDataDir &&
-        !strcmp(active->base->strDataDir, "ironwood-release2") &&
-        ctx->testnet_profile != active) {
+    const struct chain_params *selected = active && active == ctx->testnet_profile && active->chain
+        ? chain_params_get() : NULL;
+    if (!boot_ballot_catalog_profiles_consistent(ctx->testnet_profile, active, selected)) {
         fprintf(stderr, "FATAL: release-2 descriptor does not match selected profile\n");
         return false;
     }

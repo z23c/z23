@@ -280,12 +280,22 @@ static int release2_catalog_consent_cases(void)
     struct base_chain_params release_base = {28023, "ironwood-release2"};
     struct chain_research_descriptor release = *rehearsal;
     release.base = &release_base;
+    CHECK(!boot_ballot_catalog_profiles_consistent(&release, rehearsal, rehearsal->chain));
+    CHECK(!boot_ballot_catalog_profiles_consistent(rehearsal, &release, release.chain));
+    CHECK(!boot_ballot_catalog_profiles_consistent(&release, NULL, NULL));
+    CHECK(!boot_ballot_catalog_profiles_consistent(NULL, &release, release.chain));
+    CHECK(!boot_ballot_catalog_profiles_consistent(&release, &release, NULL));
+    CHECK(boot_ballot_catalog_profiles_consistent(&release, &release, release.chain));
     struct app_context local = {0};
     local.testnet_profile = &release;
     const char *selected[] = {"z23",
         "-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af"};
     ParseParameters(2, selected);
     CHECK(boot_ballot_catalog_consent(&local));
+    CHECK(chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD));
+    CHECK(!boot_ballot_catalog_load(&local));
+    chain_params_select(CHAIN_MAIN);
+    CHECK(!boot_ballot_catalog_load(&local));
     const char *wrong[] = {"z23",
         "-testballotcatalog=0000000000000000000000000000000000000000000000000000000000000000"};
     ParseParameters(2, wrong);
