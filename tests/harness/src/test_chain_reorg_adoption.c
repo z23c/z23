@@ -1451,6 +1451,8 @@ static int cra_test_no_row_v6(void)
 }
 
 #include "chain_reorg_adoption_composition.h"
+#define CRA_RESERVATION_INCLUDED 1
+#include "test_chain_reorg_adoption_reservation.c"
 
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
@@ -1481,6 +1483,7 @@ int test_chain_reorg_adoption(void)
 #ifdef ZCL_TESTING
     failures += cra_test_boot_consume();
     failures += cra_test_unverifiable();
+    failures += cra_test_reservations();
 #endif
     failures += cra_test_wallet_remined();
     failures += cra_test_wallet_crash_order();

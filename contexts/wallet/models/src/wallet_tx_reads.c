@@ -50,7 +50,11 @@ enum db_wallet_tx_place db_wallet_tx_place_at_block(
     enum db_wallet_tx_presence presence = wallet_tx_find_checked(ndb, txid, &row);
     if (presence == DB_WALLET_TX_ERROR) return DB_WALLET_TX_PLACE_ERROR;
     if (presence == DB_WALLET_TX_ABSENT) return DB_WALLET_TX_PLACE_ABSENT;
-    enum db_wallet_tx_place place = row.has_block &&
+    if (!row.has_block) {
+        db_wallet_tx_free(&row);
+        return DB_WALLET_TX_PLACE_UNCONFIRMED;
+    }
+    enum db_wallet_tx_place place =
         memcmp(row.block_hash, block_hash, 32) == 0
         ? DB_WALLET_TX_PLACE_THIS_BLOCK : DB_WALLET_TX_PLACE_OTHER_BLOCK;
     db_wallet_tx_free(&row);

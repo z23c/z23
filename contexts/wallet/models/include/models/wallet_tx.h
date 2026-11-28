@@ -57,9 +57,14 @@ enum db_wallet_tx_presence {
 enum db_wallet_tx_presence db_wallet_tx_presence_checked(struct node_db *ndb,
                                                        const uint8_t txid[32]);
 
+/* Where the wallet transaction row of a transaction in a disconnected block
+ * stands towards that block.  A row without a block is a transaction an
+ * earlier retract already unconfirmed: it is neither absent nor recorded at
+ * another block, because a release pass may still have to end it. */
 enum db_wallet_tx_place {
     DB_WALLET_TX_PLACE_ERROR, DB_WALLET_TX_PLACE_ABSENT,
-    DB_WALLET_TX_PLACE_OTHER_BLOCK, DB_WALLET_TX_PLACE_THIS_BLOCK
+    DB_WALLET_TX_PLACE_OTHER_BLOCK, DB_WALLET_TX_PLACE_THIS_BLOCK,
+    DB_WALLET_TX_PLACE_UNCONFIRMED
 };
 /* Caller serializes this read with other users of the node connection. */
 enum db_wallet_tx_place db_wallet_tx_place_at_block(

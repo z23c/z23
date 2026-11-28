@@ -47,6 +47,19 @@ void boot_reorg_observe_for_test(int event, bool relay)
 {
     if (g_reorg_observer) g_reorg_observer(event, relay, g_reorg_observer_ctx);
 }
+
+/* Tests script the re-admission verdict to reach the admitted and the
+ * refused end states without a consensus-valid block body. */
+static enum mempool_accept_result (*g_admit_for_test)(
+    const struct transaction *tx, void *ctx);
+static void *g_admit_for_test_ctx;
+void boot_restore_admit_set_for_test(
+    enum mempool_accept_result (*fn)(const struct transaction *, void *),
+    void *ctx)
+{
+    g_admit_for_test = fn;
+    g_admit_for_test_ctx = ctx;
+}
 #endif
 
 static void boot_gap_fill_kick(void *ctx)
@@ -182,13 +195,26 @@ static bool boot_restore_wallet_reconcile(
     return !svc->wallet || tip_finalize_run_wallet_reconcile(path_index);
 }
 
-static bool boot_restore_alloc_keep_pending(
-    const struct block *blk, bool **keep_pending)
+static bool boot_restore_alloc_flags(
+    const struct block *blk, bool **flags, const char *what)
 {
-    *keep_pending = zcl_calloc(
-        blk->num_vtx, sizeof(**keep_pending),
-        "invalidate wallet pending decisions");
-    return !(blk->num_vtx > 0 && !*keep_pending);
+    *flags = zcl_calloc(blk->num_vtx, sizeof(**flags), what);
+    return !(blk->num_vtx > 0 && !*flags);
+}
+
+static enum mempool_accept_result boot_restore_admit(
+    struct boot_svc_ctx *svc, struct transaction *tx,
+    char *detail, size_t detail_size)
+{
+#ifdef ZCL_TESTING
+    if (g_admit_for_test) {
+        memset(detail, 0, detail_size);
+        return g_admit_for_test(tx, g_admit_for_test_ctx);
+    }
+#endif
+    return accept_to_mempool_detailed(svc->mempool, svc->coins_tip,
+                                      svc->state, svc->params, tx,
+                                      detail, detail_size);
 }
 
 /* Try to re-admit one disconnected tx.  Returns true only when the mempool
@@ -205,9 +231,8 @@ static bool boot_restore_accept_tx(
         return false;
     if (out)
         out->txs_attempted++;
-    enum mempool_accept_result ar = accept_to_mempool_detailed(
-        svc->mempool, svc->coins_tip, svc->state, svc->params, tx,
-        detail, detail_size);
+    enum mempool_accept_result ar = boot_restore_admit(svc, tx,
+                                                      detail, detail_size);
     *ar_out = ar;
     if (ar == MEMPOOL_ACCEPT_OK || ar == MEMPOOL_ACCEPT_DUPLICATE) {
         *keep_pending = true;
@@ -284,7 +309,7 @@ static bool boot_restore_places(struct boot_svc_ctx *svc,
 static void boot_restore_accept_block(struct boot_svc_ctx *svc,
     struct block *blk, const struct block_index *index, bool *keep_pending,
     struct process_block_mempool_restore_result *out, bool *complete, bool relay,
-    bool *durable_ok)
+    bool *durable_ok, bool *refused)
 {
     for (size_t t = 0; t < blk->num_vtx; t++) {
         struct transaction *tx = &blk->vtx[t];
@@ -309,6 +334,7 @@ static void boot_restore_accept_block(struct boot_svc_ctx *svc,
         char txid[65];
         uint256_get_hex(&tx->hash, txid);
         *complete = false;
+        if (refused) refused[t] = true;
         LOG_WARN("validation", "invalidate: disconnected tx mempool restore refused "
                  "h=%d txid=%s result=%d detail=%s",
                  index->nHeight, txid, (int)ar, detail[0] ? detail : "none");
@@ -321,7 +347,9 @@ static void boot_restore_live_retract(
     bool *complete, bool *durable_ok)
 {
     for (size_t t = 0; t < blk->num_vtx; t++) {
-        if (places && places[t] == DB_WALLET_TX_PLACE_OTHER_BLOCK)
+        /* Recorded elsewhere, or already unconfirmed by an earlier pass. */
+        if (places && (places[t] == DB_WALLET_TX_PLACE_OTHER_BLOCK ||
+                       places[t] == DB_WALLET_TX_PLACE_UNCONFIRMED))
             continue;
         if (places && places[t] == DB_WALLET_TX_PLACE_ERROR) {
             LOG_WARN("validation", "reorg wallet lookup failed h=%d tx=%zu",
@@ -358,7 +386,8 @@ static void boot_restore_disconnect_transactions(
         for (size_t t = 0; t < blk->num_vtx; t++)
             keep_pending[t] = true;
     } else {
-        boot_restore_accept_block(svc, blk, index, keep_pending, out, complete, relay, NULL);
+        boot_restore_accept_block(svc, blk, index, keep_pending, out,
+                                  complete, relay, NULL, NULL);
     }
     boot_restore_live_retract(svc, blk, index, keep_pending, places, complete, durable_ok);
     if (!boot_restore_node_db_retract(svc, blk, keep_pending, index->nHeight, places)) {
@@ -387,33 +416,126 @@ static bool boot_restore_read_guarded(
     return true;
 }
 
-/* Only after the complete wallet/node-db pass may re-admission begin. */
+/* End the transactions the mempool refused for good: the end state the
+ * operator invalidate path gives them.  False leaves the record pending. */
+static bool boot_restore_release_refused(
+    struct boot_svc_ctx *svc, struct block *blk, struct block_index *index,
+    const bool *refused)
+{
+    const uint8_t *displaced =
+        index->phashBlock ? index->phashBlock->data : NULL;
+    enum db_wallet_tx_place *places = NULL;
+    if (!boot_restore_places(svc, blk, displaced, &places)) return false;
+    if (!places) return true; /* nothing is placed at this block */
+    bool durable = true;
+    for (size_t t = 0; t < blk->num_vtx; t++) {
+        if (!refused[t] || places[t] == DB_WALLET_TX_PLACE_OTHER_BLOCK)
+            continue;
+        if (places[t] == DB_WALLET_TX_PLACE_ERROR ||
+            (svc->wallet &&
+             !wallet_disconnect_transaction(svc->wallet, &blk->vtx[t], false)))
+            durable = false;
+    }
+    if (durable && svc->node_db &&
+        !node_db_sync_wallet_release_block(svc->node_db, blk, refused,
+                                           index->nHeight, places))
+        durable = false;
+    free(places);
+    if (!durable)
+        LOG_WARN("validation", "reorg reconcile: refused transaction release "
+                 "failed h=%d", index->nHeight);
+    return durable;
+}
+
+static bool boot_restore_any_flag(const bool *flags, size_t count)
+{
+    for (size_t t = 0; t < count; t++)
+        if (flags[t]) return true;
+    return false;
+}
+
+/* Admit the transactions of one displaced block.  Returns false when the
+ * block could not be read or its decisions could not be allocated, in which
+ * case admission stops for the whole segment.  *any_refused tells that at
+ * least one transaction received a final refusal. */
+static bool boot_restore_admit_block(
+    struct boot_svc_ctx *svc, struct block_index *index, const char *datadir,
+    struct process_block_mempool_restore_result *out, bool *complete,
+    bool relay, bool *durable, bool *any_refused, bool **refused_out)
+{
+    struct block blk;
+    bool *keep_pending = NULL;
+    *refused_out = NULL;
+    *any_refused = false;
+    bool read = boot_restore_read_guarded(svc, index, datadir, &blk, NULL,
+            PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED, true) &&
+        boot_restore_alloc_flags(&blk, refused_out, "reorg refused transactions");
+    bool allocated = read &&
+        boot_restore_alloc_flags(&blk, &keep_pending,
+                                 "reorg wallet pending decisions");
+    if (allocated) {
+        boot_restore_accept_block(svc, &blk, index, keep_pending, out,
+                                  complete, relay, durable, *refused_out);
+        *any_refused = boot_restore_any_flag(*refused_out, blk.num_vtx);
+    }
+    free(keep_pending);
+    block_free(&blk);
+    return allocated; /* raw-return-ok:reader and allocator log the failure */
+}
+
+/* Release the refused transactions of one displaced block.  False leaves the
+ * reconcile record pending. */
+static bool boot_restore_release_block(
+    struct boot_svc_ctx *svc, struct block_index *index, const char *datadir,
+    const bool *refused)
+{
+    struct block blk;
+    if (!boot_restore_read_guarded(svc, index, datadir, &blk, NULL,
+            PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED, true)) {
+        block_free(&blk);
+        return false; /* raw-return-ok:reader logs the failure */
+    }
+    bool durable = boot_restore_release_refused(svc, &blk, index, refused);
+    block_free(&blk);
+    return durable;
+}
+
+/* Only after the complete wallet/node-db pass may re-admission begin.  A
+ * disconnected transaction keeps its reservations while it is pending; only
+ * a final refusal ends it, and only once every admission in this pass has a
+ * final answer (a retry admits again whatever is still pending). */
 static bool boot_restore_adopted_mempool(
     struct boot_svc_ctx *svc, struct block_index **path, int depth,
     const char *datadir, struct process_block_mempool_restore_result *out,
     bool *complete, bool relay)
 {
     bool durable = true;
-    for (int i = 0; i < depth; i++) {
-        struct block blk;
-        if (!boot_restore_read_guarded(svc, path[i], datadir, &blk, NULL,
-                PROCESS_BLOCK_MEMPOOL_RESTORE_DISCONNECTED, true)) {
-            block_free(&blk);
-            return false; /* raw-return-ok:reader logs the failure */
-        }
-        bool *keep_pending;
-        if (!boot_restore_alloc_keep_pending(&blk, &keep_pending)) {
-            block_free(&blk);
-            return false; /* raw-return-ok:allocation logs the failure */
-        }
-        boot_restore_accept_block(svc, &blk, path[i], keep_pending, out,
-                                  complete, relay, &durable);
-        free(keep_pending);
-        block_free(&blk);
+    bool *release = zcl_calloc((size_t)depth, sizeof(*release),
+                               "reorg refused block decisions");
+    bool **refused = zcl_calloc((size_t)depth, sizeof(*refused),
+                                "reorg refused transactions");
+    if (!release || !refused) {
+        free(release);
+        free(refused);
+        return false; /* raw-return-ok:allocation logged */
     }
+    for (int i = 0; i < depth; i++) {
+        if (!boot_restore_admit_block(svc, path[i], datadir, out, complete,
+                                      relay, &durable, &release[i],
+                                      &refused[i])) {
+            durable = false;
+            break;
+        }
+    }
+    for (int i = 0; durable && i < depth; i++)
+        if (release[i])
+            durable = boot_restore_release_block(svc, path[i], datadir,
+                                                 refused[i]);
+    for (int i = 0; i < depth; i++) free(refused[i]);
+    free(refused);
+    free(release);
     return durable;
 }
-
 static bool boot_restore_one_block(
     struct boot_svc_ctx *svc, struct block_index *index, const char *datadir,
     enum process_block_mempool_segment_action action,
@@ -437,7 +559,8 @@ static bool boot_restore_one_block(
         }
     } else {
         bool *keep_pending;
-        if (!boot_restore_alloc_keep_pending(&blk, &keep_pending)) {
+        if (!boot_restore_alloc_flags(&blk, &keep_pending,
+                                      "invalidate wallet pending decisions")) {
             block_free(&blk);
             *complete = false;
             if (durable_ok) *durable_ok = false;
