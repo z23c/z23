@@ -3131,17 +3131,18 @@ static int nt_check_reorg_disconnect(void)
         NDC_CHECK("chain A witnessed", nt_tip(&r, id) && nt_current(&r, NT_NOTE, id));
     bool keep[2] = { false, false };
     struct block lost = f.n[NT_A6].blk;
+    struct uint256 lost_hash; block_get_hash(&lost, &lost_hash);
     NDC_CHECK("transaction payload read denial installed", up &&
         sqlite3_set_authorizer(ndb.db, nt_deny_wallet_tx_payload, NULL) == SQLITE_OK);
     NDC_CHECK("failed transaction read refuses block disconnect", up &&
-        !node_db_sync_wallet_disconnect_block(&ndb, &lost, keep, 6, NULL));
+        !node_db_sync_wallet_disconnect_block(&ndb, &lost, keep, 6, lost_hash.data));
     NDC_CHECK("transaction payload read denial removed", up &&
         sqlite3_set_authorizer(ndb.db, NULL, NULL) == SQLITE_OK);
     NDC_CHECK("failed block disconnect preserves Sapling witness", up &&
         nt_current(&r, NT_NOTE, NT_A6));
     NDC_CHECK("disconnect succeeds",
 
-              up && node_db_sync_wallet_disconnect_block(&ndb, &lost, keep, 6, NULL));
+              up && node_db_sync_wallet_disconnect_block(&ndb, &lost, keep, 6, lost_hash.data));
     NDC_CHECK("the witness at the disconnected height is gone",
               up && nt_summary(&r, NT_A6, 0, 1, 0));
     NDC_CHECK("chain B block succeeds", up && nt_tip(&r, NT_B7));

@@ -83,8 +83,8 @@ static void txi_run(struct txi_fixture *f, struct wallet *w, unsigned steps)
     for (unsigned s = 0; s < steps; s++) {
         unsigned id = txi_rand(f) % UNIVERSE, op = txi_rand(f) % 5;
         if (op <= 1) txi_add(f, w, id);
-        else if (op == 2) (void)wallet_disconnect_transaction(w, &f->txs[id], false);
-        else if (op == 3) (void)wallet_disconnect_transaction(w, &f->txs[id], true);
+        else if (op == 2) (void)wallet_disconnect_transaction(w, &f->txs[id], false, f->txs[id].hash.data);
+        else if (op == 3) (void)wallet_disconnect_transaction(w, &f->txs[id], true, f->txs[id].hash.data);
         txi_same(f, w, id);
         txi_same(f, w, txi_rand(f) % UNIVERSE);
         if (s % 97 == 0) txi_sweep(f, w);

@@ -262,7 +262,7 @@ static int wr_transparent(void)
     /* (1) The losing receive was accepted back into the mempool. It remains
      * visible as pending money but immediately leaves confirmed balance. */
     WR_CHECK("transparent: (1) losing receive becomes pending",
-             wallet_disconnect_transaction(w, &prl, true));
+             wallet_disconnect_transaction(w, &prl, true, hl.data));
     WR_CHECK("transparent: (1) pending receive excluded from confirmed",
              wallet_get_balance(w) == 0);
     WR_CHECK("transparent: (1) pending receive remains discoverable",
@@ -271,7 +271,7 @@ static int wr_transparent(void)
     /* (2) Model a conflicting losing spend that ordinary mempool admission
      * refused. Its reservation is released, so P0 becomes spendable again. */
     WR_CHECK("transparent: (2) refused losing spend retracts cleanly",
-             wallet_disconnect_transaction(w, &psl, false));
+             wallet_disconnect_transaction(w, &psl, false, hl2.data));
     WR_CHECK("transparent: (2) P0 coin unspent again -> balance == V0",
              wallet_get_balance(w) == V0);
     WR_CHECK("transparent: reorg lowers stored confirmation depths",
@@ -391,13 +391,13 @@ static int wr_shielded(void)
 
     /* REORG (a): a refused losing spend releases NK's reservation. */
     WR_CHECK("shielded: losing spend retracts cleanly",
-             wallet_disconnect_transaction(w, &ts, false));
+             wallet_disconnect_transaction(w, &ts, false, ts.hash.data));
     WR_CHECK("shielded: (a) NK nullifier un-marked -> z-balance == VK+VL",
              wallet_get_sapling_balance(w) == (int64_t)(VK + VL));
 
     /* REORG (b): the note received on the losing branch is removed. */
     WR_CHECK("shielded: exact losing receive retract succeeds",
-             wallet_disconnect_transaction(w, &tr, true));
+             wallet_disconnect_transaction(w, &tr, true, tr.hash.data));
     WR_CHECK("shielded: (b) losing-branch note removed -> z-balance == VK",
              wallet_get_sapling_balance(w) == (int64_t)VK);
     WR_CHECK("shielded: z-balance non-negative after full reconcile",

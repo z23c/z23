@@ -328,18 +328,18 @@ static int cra_test_release_block_model(void)
         NULL, NULL, NULL) == SQLITE_OK);
     place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(place == DB_WALLET_TX_PLACE_THIS_BLOCK);
-    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, pending, 2, &place));
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, pending, 2, old));
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE txid=" CRA_TX) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE spent_txid=" CRA_TX) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE spent_txid=" CRA_TX) == 1);
     ASSERT(db_sapling_note_save_witness(&db, other, 0, witness, sizeof(witness), 2));
     place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(place == DB_WALLET_TX_PLACE_UNCONFIRMED);
-    ASSERT(node_db_sync_wallet_release_block(&db, &block, kept, 2, &place));
+    ASSERT(node_db_sync_wallet_release_block(&db, &block, kept, 2, old));
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE txid=" CRA_TX) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE spent_txid=" CRA_TX) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE spent_txid=" CRA_TX) == 1);
-    ASSERT(node_db_sync_wallet_release_block(&db, &block, refused, 2, &place));
+    ASSERT(node_db_sync_wallet_release_block(&db, &block, refused, 2, old));
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE txid=" CRA_TX) == 0);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " OR spent_txid=" CRA_TX) == 0);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " OR spent_txid=" CRA_TX) == 0);
@@ -347,7 +347,7 @@ static int cra_test_release_block_model(void)
     ASSERT(cra_wallet_seed(&db, CRA_NEW));
     place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(place == DB_WALLET_TX_PLACE_OTHER_BLOCK);
-    ASSERT(node_db_sync_wallet_release_block(&db, &block, refused, 2, &place));
+    ASSERT(node_db_sync_wallet_release_block(&db, &block, refused, 2, old));
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE block_hash=" CRA_NEW) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE spent_txid=" CRA_TX) == 1);
 _test_next:

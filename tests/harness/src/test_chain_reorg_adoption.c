@@ -1238,7 +1238,7 @@ static int cra_test_wallet_remined(void)
     ASSERT(cra_wallet_seed(&db, CRA_OLD));
     enum db_wallet_tx_place place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(place == DB_WALLET_TX_PLACE_THIS_BLOCK);
-    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, old));
     ASSERT(cra_wallet_seed(&db, CRA_NEW));
     const uint8_t witness[] = {1};
     ASSERT(db_sapling_note_save_witness(&db, tx.hash.data, 0, witness, sizeof(witness), 2));
@@ -1247,7 +1247,7 @@ static int cra_test_wallet_remined(void)
         " VALUES(" CRA_OTHER ",0,1,zeroblob(32),zeroblob(32),zeroblob(11),zeroblob(32),zeroblob(32),x'03',1,x'01',2)",
         NULL, NULL, NULL) == SQLITE_OK);
     place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
-    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, old));
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE block_hash=" CRA_NEW) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX) == 1);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX) == 1);
@@ -1282,7 +1282,7 @@ static int cra_test_wallet_crash_order(void)
         "BEGIN SELECT RAISE(ABORT,'transaction changed before release'); END",
         NULL, NULL, NULL) == SQLITE_OK);
     enum db_wallet_tx_place place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
-    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, old));
     ASSERT(cra_wallet_seed(&db, CRA_OLD));
     ASSERT(db_wallet_utxo_delete_for_tx(&db, tx.hash.data));
     ASSERT(db_sapling_note_delete_for_tx(&db, tx.hash.data));
@@ -1290,7 +1290,7 @@ static int cra_test_wallet_crash_order(void)
     ASSERT(db_sapling_note_release_reservation(&db, tx.hash.data));
     place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(place == DB_WALLET_TX_PLACE_THIS_BLOCK);
-    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, old));
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_transactions WHERE txid=" CRA_TX) == 0);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " OR spent_txid=" CRA_TX) == 0);
     ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " OR spent_txid=" CRA_TX) == 0);
@@ -1372,13 +1372,13 @@ static int cra_no_row_at_height(bool sapling)
         }
         ASSERT(db_sapling_note_indices_at_height(&db, tx.hash.data, 2, &indices, &count));
         ASSERT(count == 1 && indices[0] == 0);
-        ASSERT(wallet_disconnect_transaction_selected(wallet, &tx, false, indices, count));
+        ASSERT(wallet_disconnect_transaction_selected(wallet, &tx, false, old, indices, count));
         ASSERT(wallet->num_sapling_notes == 1 && wallet->sapling_notes[0].output_index == 1);
         free(indices); indices = NULL;
     }
     enum db_wallet_tx_place place = db_wallet_tx_place_at_block(&db, tx.hash.data, old);
     ASSERT(place == DB_WALLET_TX_PLACE_ABSENT);
-    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, old));
     ASSERT(cra_sql_scalar(db.db, sapling
         ? "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND block_height=2"
         : "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " AND height=2") == 0);
@@ -1387,11 +1387,11 @@ static int cra_no_row_at_height(bool sapling)
         : "SELECT count(*) FROM wallet_utxos WHERE txid=" CRA_TX " AND height=3") == 1);
     if (sapling)
         ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND witness_height=3 AND witness_data=x'01'") == 1);
-    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, &place));
+    ASSERT(node_db_sync_wallet_disconnect_block(&db, &block, keep, 2, old));
     if (sapling) {
         ASSERT(db_sapling_note_indices_at_height(&db, tx.hash.data, 2, &indices, &count));
         ASSERT(count == 0);
-        ASSERT(wallet_disconnect_transaction_selected(wallet, &tx, false, indices, count));
+        ASSERT(wallet_disconnect_transaction_selected(wallet, &tx, false, old, indices, count));
         ASSERT(wallet->num_sapling_notes == 1 && wallet->sapling_notes[0].output_index == 1);
         ASSERT(cra_sql_scalar(db.db, "SELECT count(*) FROM wallet_sapling_notes WHERE txid=" CRA_TX " AND witness_height=3 AND witness_data=x'01'") == 1);
     }
@@ -1422,6 +1422,8 @@ static int cra_test_no_row_v6(void)
 #include "test_chain_reorg_adoption_reconcile.c"
 #define CRA_RESERVATION_INCLUDED 1
 #include "test_chain_reorg_adoption_reservation.c"
+#define CRA_GUARD_INCLUDED 1
+#include "test_chain_reorg_adoption_guard.c"
 
 int test_chain_reorg_adoption(void);
 int test_chain_reorg_adoption(void)
@@ -1455,6 +1457,7 @@ int test_chain_reorg_adoption(void)
     failures += cra_test_boot_consume();
     failures += cra_test_unverifiable();
     failures += cra_test_reservations();
+    failures += cra_test_guards();
 #endif
     failures += cra_test_wallet_remined();
     failures += cra_test_wallet_crash_order();
