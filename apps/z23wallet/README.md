@@ -27,7 +27,7 @@ Screenshots are generated, not committed: the golden tests write them to
 ```sh
 make z23-wallet            # build/bin/z23-wallet (.exe on Windows) + z23-wallet.debug, release profile
 make z23-wallet-check      # compile-only
-make z23-wallet-windows    # mingw cross build (ZCL_TARGET=windows-x86_64)
+make z23-wallet-windows    # native on MSYS2 Windows, MinGW cross-build elsewhere
 make check-z23-wallet-size # release build against size/budget.tsv
 make t-fast ONLY=gui
 make t-fast ONLY=z23wallet

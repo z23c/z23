@@ -5,7 +5,7 @@
 #                                release profile, debug info split to z23-wallet.debug
 #   make z23-wallet Z23WALLET_PROFILE=dev   uniform -O2, no LTO, no split (quick rebuilds)
 #   make z23-wallet-check        compiles every wallet and gui unit, links nothing
-#   make z23-wallet-windows      mingw cross-build (ZCL_TARGET=windows-x86_64)
+#   make z23-wallet-windows      native MSYS2 wallet, or MinGW cross-build on other hosts
 #   make check-z23-wallet-size   builds the wallet and fails past its size budget
 # The program links neither core/ nor engine/: platform modules only.
 Z23WALLET_DIR := apps/z23wallet
@@ -15,7 +15,9 @@ Z23WALLET_SRCS := $(Z23WALLET_APP_SRCS) $(GUI_SRCS) $(GUI_DEP_SRCS)
 Z23WALLET_TEST_SRCS := $(filter-out $(Z23WALLET_DIR)/src/main.c,$(Z23WALLET_APP_SRCS))
 Z23WALLET_TEST_INCLUDES = -I$(Z23WALLET_DIR)/src
 Z23WALLET_PROFILE ?= release
-Z23WALLET_OBJ_DIR := $(BUILD_DIR)/z23wallet$(if $(ZCL_HOST_WINDOWS),-win,)-$(Z23WALLET_PROFILE)
+# Native GCC and cross Clang LTO objects cannot be linked interchangeably.
+Z23WALLET_WIN_TOOLCHAIN := $(if $(ZCL_HOST_WINDOWS),-win-$(ZCL_TARGET)-$(if $(ZCL_CC_IS_CLANG),clang,gcc))
+Z23WALLET_OBJ_DIR := $(BUILD_DIR)/z23wallet$(Z23WALLET_WIN_TOOLCHAIN)-$(Z23WALLET_PROFILE)
 Z23WALLET_OBJS := $(patsubst %.c,$(Z23WALLET_OBJ_DIR)/%.o,$(Z23WALLET_SRCS))
 Z23WALLET_BIN := $(BIN_DIR)/z23-wallet$(ZCL_HOST_EXEEXT)
 Z23WALLET_DEBUG := $(BIN_DIR)/z23-wallet.debug
@@ -121,16 +123,12 @@ $(Z23WALLET_OBJ_DIR)/z23wallet_res.o: $(Z23WALLET_DIR)/z23wallet.rc $(Z23WALLET_
 	@mkdir -p $(dir $@)
 	$(Z23WALLET_WINDRES) -O coff -I$(Z23WALLET_DIR) -i $< -o $@
 
-# Both profiles link the same path. A build whose profile did not link it last
-# removes it first (decided when make reads this file, because timestamps can
-# tie), so a profile switch always relinks; the link records its profile, per
-# target, so the host and the ZCL_TARGET=windows-x86_64 builds never share one.
-Z23WALLET_STAMP_BASE := $(BUILD_DIR)/z23wallet-linked-$(ZCL_TARGET)
-Z23WALLET_PROFILE_STAMP := $(Z23WALLET_STAMP_BASE).$(Z23WALLET_PROFILE)
-ifneq ($(filter z23-wallet check-z23-wallet-size z23-wallet-release-goldens $(Z23WALLET_BIN),$(MAKECMDGOALS)),)
+# The public binary is shared by all profiles/toolchains targeting that filename.
+# Switching back to already-built objects still requires a new link.
+Z23WALLET_STAMP_BASE := $(BUILD_DIR)/z23wallet-$(notdir $(Z23WALLET_BIN))-linked
+Z23WALLET_PROFILE_STAMP := $(Z23WALLET_STAMP_BASE).$(Z23WALLET_PROFILE)$(Z23WALLET_WIN_TOOLCHAIN)
 ifeq ($(wildcard $(Z23WALLET_PROFILE_STAMP)),)
-$(shell rm -f $(Z23WALLET_BIN) $(Z23WALLET_STAMP_BASE).*)
-endif
+$(Z23WALLET_BIN): FORCE
 endif
 
 # The release link keeps its debug information beside the binary
@@ -152,6 +150,7 @@ else
 	@rm -rf $(Z23WALLET_DEBUG) $@.dSYM
 	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_OBJS) $(Z23WALLET_RES) $(Z23WALLET_LIBS) -o $@
 endif
+	@rm -f $(Z23WALLET_STAMP_BASE).*
 	@touch $(Z23WALLET_PROFILE_STAMP)
 
 .PHONY: z23-wallet z23-wallet-check z23-wallet-windows check-z23-wallet-size
@@ -163,8 +162,12 @@ z23-wallet-check: $(Z23WALLET_OBJS)
 	@test $(words $(Z23WALLET_APP_SRCS)) -ge 12 || { echo "z23-wallet-check: only $(words $(Z23WALLET_APP_SRCS)) wallet sources found" >&2; exit 2; }
 	@echo "z23-wallet-check: compiled $(words $(Z23WALLET_SRCS)) translation units, no link"
 
+ifneq ($(filter MINGW% MSYS%,$(ZCL_BUILD_OS)),)
+z23-wallet-windows: z23-wallet
+else
 z23-wallet-windows:
 	@$(MAKE) ZCL_TARGET=windows-x86_64 z23-wallet
+endif
 
 # The registered gui and z23wallet test groups build these sources with the
 # test harness's flags. This opt-in target runs the same suites (every golden
