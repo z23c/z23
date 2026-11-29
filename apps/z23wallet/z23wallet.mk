@@ -70,8 +70,8 @@ ifneq ($(ZCL_HOST_WINDOWS),)
 # ASLR with high entropy (relocations kept) and DEP. Control Flow Guard needs
 # -mguard=cf, which gcc does not offer for mingw-w64; -fcf-protection only adds
 # endbr64 bytes Windows never checks, so it stays off here.
-Z23WALLET_PROFILE_CFLAGS += -flto=auto
-Z23WALLET_PROFILE_LDFLAGS += -flto=auto -Wl,--gc-sections -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--nxcompat
+Z23WALLET_PROFILE_CFLAGS += $(ZCL_LTO_FLAG)
+Z23WALLET_PROFILE_LDFLAGS += $(ZCL_LTO_FLAG) -Wl,--gc-sections -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--nxcompat
 else ifneq ($(Z23WALLET_DARWIN),)
 # Apple clang and ld64: PIE and a non-executable stack are the platform
 # default, -fcf-protection does not exist on arm64 and -dead_strip is ld64's
@@ -97,10 +97,14 @@ Z23WALLET_CFLAGS = -std=$(ZCL_C_STD) $(Z23WALLET_OPT) -Wall -Wextra -Werror -ped
 	-Wstrict-prototypes -Wdouble-promotion -Wshift-overflow -Walloca -Wvla -ffp-contract=off \
 	-ffile-prefix-map=$(CURDIR)=/zclassic23 -gno-record-gcc-switches $(Z23WALLET_PROFILE_CFLAGS) $(Z23WALLET_INC)
 ifneq ($(ZCL_HOST_WINDOWS),)
+# The cross Clang driver targets MinGW in both compilation and linking.
+Z23WALLET_TARGET_FLAGS := $(filter --target=%,$(ZCL_PLATFORM_CPPFLAGS))
+Z23WALLET_CFLAGS += $(Z23WALLET_TARGET_FLAGS)
+Z23WALLET_PROFILE_LDFLAGS += $(Z23WALLET_TARGET_FLAGS) $(ZCL_WINDOWS_CLANG_LINKER)
 # On a UCRT toolchain the system CRT already has C99 printf/scanf/strtod, so the
 # static mingw copies (64 KB) are not linked; msvcrt toolchains still need them.
 # Asked once, on first use (never for goals that do not compile the wallet).
-Z23WALLET_UCRT = $(eval Z23WALLET_UCRT := $(shell $(CC) -dM -E -include stdio.h -x c /dev/null 2>/dev/null | grep -c '^.define _UCRT$$\|^.define _UCRT '))$(Z23WALLET_UCRT)
+Z23WALLET_UCRT = $(eval Z23WALLET_UCRT := $(shell $(CC) $(Z23WALLET_TARGET_FLAGS) -dM -E -include stdio.h -x c /dev/null 2>/dev/null | grep -c '^.define _UCRT$$\|^.define _UCRT '))$(Z23WALLET_UCRT)
 Z23WALLET_CFLAGS += -D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE \
 	$(if $(filter-out 0,$(Z23WALLET_UCRT)),,-D__USE_MINGW_ANSI_STDIO=1)
 Z23WALLET_LIBS = -mwindows -static -luser32 -lgdi32 -lshell32 -lws2_32 -lpthread
@@ -223,7 +227,7 @@ endif
 # with the bytes over and the sections that grew; another toolchain is reported
 # only. The checker is a host program (it reads PE and ELF itself).
 Z23WALLET_SIZE_CHECK := $(BUILD_DIR)/z23wallet-tools/z23-wallet-size-check$(if $(ZCL_CROSS_TRIPLE),,$(ZCL_HOST_EXEEXT))
-Z23WALLET_TOOLCHAIN = $(shell $(CC) -dumpmachine)$(if $(filter-out 0,$(Z23WALLET_UCRT)),-ucrt,)-$(if $(filter-out 0,$(shell $(CC) -dM -E -x c /dev/null 2>/dev/null | grep -c __clang__)),clang,gcc)$(firstword $(subst ., ,$(shell $(CC) -dumpversion)))
+Z23WALLET_TOOLCHAIN = $(shell $(CC) $(Z23WALLET_TARGET_FLAGS) -dumpmachine)$(if $(filter-out 0,$(Z23WALLET_UCRT)),-ucrt,)-$(if $(filter-out 0,$(shell $(CC) -dM -E -x c /dev/null 2>/dev/null | grep -c __clang__)),clang,gcc)$(firstword $(subst ., ,$(shell $(CC) -dumpversion)))
 
 $(Z23WALLET_SIZE_CHECK): $(Z23WALLET_DIR)/size/size_check.c $(Z23WALLET_DIR)/z23wallet.mk
 	@mkdir -p $(dir $@)
