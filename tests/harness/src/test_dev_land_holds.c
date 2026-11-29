@@ -2575,6 +2575,16 @@ static void dlx_train_solo_arrival(struct dlx_rig *rig, const char *tip,
     _exit(ok ? 0 : 1);
 }
 
+static void dlx_train_solo_cleanup(int ready[2], int release[2], pid_t child)
+{
+    zcl_native_dev_land_test_pick_barrier(-1, -1);
+    for (size_t i = 0; i < 2; i++) {
+        if (ready[i] >= 0) (void)close(ready[i]);
+        if (release[i] >= 0) (void)close(release[i]);
+    }
+    if (child > 0) (void)waitpid(child, NULL, 0);
+}
+
 static int dlx_train_held_solo_case(void)
 {
     int failures = 0;
@@ -2617,12 +2627,14 @@ static int dlx_train_held_solo_case(void)
         const struct json_value *members = flight ? json_get(flight, "train_members") : NULL;
         ASSERT(flight && json_get_int(json_get(flight, "seq")) == 1);
         ASSERT(json_get_bool(json_get(flight, "publication_hold")));
-        ASSERT(!members || members->num_children == 0);
+        ASSERT(members == NULL);
         const struct json_value *queued = dlx_arr(&c, "queued");
         ASSERT(queued && queued->num_children == 1);
         const struct json_value *joinable = &queued->children[0];
         ASSERT_EQ(json_get_int(json_get(joinable, "seq")), 2);
-        ASSERT(!json_get_bool(json_get(joinable, "publication_hold")));
+        const struct json_value *hold = json_get(joinable, "publication_hold");
+        ASSERT(hold && hold->type == JSON_BOOL);
+        ASSERT(!json_get_bool(hold));
         const struct json_value *intent = json_get(joinable, "train_intent");
         const struct json_value *commit = json_get(joinable, "train_commit");
         ASSERT(intent && intent->type == JSON_STR);
@@ -2632,12 +2644,7 @@ static int dlx_train_held_solo_case(void)
         dlx_end(&c);
         PASS();
     } _test_next:;
-    zcl_native_dev_land_test_pick_barrier(-1, -1);
-    for (size_t i = 0; i < 2; i++) {
-        if (ready[i] >= 0) (void)close(ready[i]);
-        if (release[i] >= 0) (void)close(release[i]);
-    }
-    if (child > 0) (void)waitpid(child, NULL, 0);
+    dlx_train_solo_cleanup(ready, release, child);
     dlx_restore();
     return failures;
 }
