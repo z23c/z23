@@ -106,6 +106,7 @@ static bool add_shielded_fields(struct json_value *result, const struct v6_wire_
     char anchor[65];
     HexStr(view->ironwood.anchor.data, view->ironwood.anchor.size, false, anchor, sizeof anchor);
     return json_push_kv_str(result, "ironwood_anchor", anchor) &&
+        json_push_kv_int(result, "ironwood_flags", view->ironwood.flags.data[0]) &&
         add_pool_balance(result, "ironwood_value_balance_zat", view->ironwood.value_balance);
 }
 

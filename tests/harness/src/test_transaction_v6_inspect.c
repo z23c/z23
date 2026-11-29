@@ -141,7 +141,8 @@ static bool check_empty_rpc(void)
     struct json_value result;
     json_init(&result);
     bool ok = transaction_v6_rpc_decode(hex, &result) == V6_RPC_OK &&
-        !json_get(&result, "ironwood_anchor") && !json_get(&result, "ironwood_value_balance_zat") &&
+        !json_get(&result, "ironwood_flags") && !json_get(&result, "ironwood_anchor") &&
+        !json_get(&result, "ironwood_value_balance_zat") &&
         !json_get(&result, "sapling_value_balance_zat");
     json_free(&result);
     return ok;
@@ -150,7 +151,7 @@ static bool check_empty_rpc(void)
 enum { BALLOT_V6_BYTES = 9622 };
 
 static bool rpc_balance_pair(rpc_fn decode, const uint8_t wire[BALLOT_V6_BYTES],
-                             int64_t sapling, int64_t ironwood)
+                             int64_t sapling, int64_t ironwood, uint8_t flags)
 {
     char hex[2 * BALLOT_V6_BYTES + 1];
     HexStr(wire, BALLOT_V6_BYTES, false, hex, sizeof hex);
@@ -160,7 +161,9 @@ static bool rpc_balance_pair(rpc_fn decode, const uint8_t wire[BALLOT_V6_BYTES],
     bool ok = json_push_back(&params, &arg) && decode(&params, false, &result);
     const struct json_value *s = json_get(&result, "sapling_value_balance_zat");
     const struct json_value *i = json_get(&result, "ironwood_value_balance_zat");
-    ok = ok && s && s->type == JSON_INT && s->val.i == sapling &&
+    const struct json_value *f = json_get(&result, "ironwood_flags");
+    ok = ok && f && f->type == JSON_INT && f->val.i == flags &&
+        s && s->type == JSON_INT && s->val.i == sapling &&
         i && i->type == JSON_INT && i->val.i == ironwood;
     json_free(&result); json_free(&params); json_free(&arg);
     return ok;
@@ -187,7 +190,7 @@ static bool check_mixed_rpc_balances(void)
     register_rawtransaction_rpc_commands(&table);
     const struct rpc_command *cmd = rpc_table_find(&table, "decoderawtransaction");
     if (!cmd || !chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD)) return false;
-    bool ok = rpc_balance_pair(cmd->actor, wire, 200000, -200000);
+    bool ok = rpc_balance_pair(cmd->actor, wire, 200000, -200000, 7);
     /* Structural release-2 decoder control, with only outputs enabled in Ironwood.
      * Changing the signed fixture invalidates its authorizations. */
     uint8_t *sapling = wire + (view.sapling_tail.data - wire);
@@ -196,11 +199,11 @@ static bool check_mixed_rpc_balances(void)
     wire[view.ironwood.flags.data - wire] = 2;
     zcl_write_i64_le(sapling, 500000000);
     zcl_write_i64_le(ironwood, -500000000);
-    ok = ok && rpc_balance_pair(cmd->actor, wire, 500000000, -500000000);
+    ok = ok && rpc_balance_pair(cmd->actor, wire, 500000000, -500000000, 2);
     zcl_write_i64_le(sapling, -1);
-    ok = ok && rpc_balance_pair(cmd->actor, wire, -1, -500000000);
+    ok = ok && rpc_balance_pair(cmd->actor, wire, -1, -500000000, 2);
     zcl_write_i64_le(sapling, 0);
-    ok = ok && rpc_balance_pair(cmd->actor, wire, 0, -500000000);
+    ok = ok && rpc_balance_pair(cmd->actor, wire, 0, -500000000, 2);
     chain_params_select(CHAIN_MAIN);
     return ok;
 }
