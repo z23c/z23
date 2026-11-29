@@ -16,11 +16,11 @@
 /* Verify the other side of the public mixed-pool fixtures using the same v6
  * signing digest as Ironwood. Chain anchors and unspentness require a node. */
 static int check_sapling_bundle(const struct transaction *tx, uint32_t branch,
-                                int64_t ironwood_balance, bool negative)
+                                int64_t sapling_balance, int64_t ironwood_balance, bool negative)
 {
     struct uint256 digest;
     struct sighash_type all = {.raw = SIGHASH_ALL};
-    CHECK(tx->num_shielded_spend == 1 && tx->value_balance == 200000 &&
+    CHECK(tx->num_shielded_spend == 1 && tx->value_balance == sapling_balance &&
           tx->ironwood_value_balance == ironwood_balance && !tx->num_vin && !tx->num_vout);
     CHECK(transaction_v6_sighash(tx, NULL, 0, NOT_AN_INPUT, all, NULL, 0, branch, &digest));
     struct sapling_verification_ctx ctx;
@@ -41,7 +41,8 @@ static int check_sapling_bundle(const struct transaction *tx, uint32_t branch,
     return 0;
 }
 
-static int check_fixture(const char *path, size_t size)
+static int check_fixture(const char *path, size_t size, int64_t amount,
+                         uint64_t sapling_outputs, uint8_t flags, uint32_t branch)
 {
     uint8_t wire[11518];
     CHECK(size <= sizeof wire);
@@ -52,6 +53,8 @@ static int check_fixture(const char *path, size_t size)
     struct v6_wire_view view;
     CHECK(v6_core_parse(wire, size, &view) == V6_WIRE_OK);
     CHECK(view.ironwood.count == 2 && view.inputs == 0);
+    CHECK(view.outputs == 0 && view.orchard.count == 0 && view.sapling_outputs.count == sapling_outputs);
+    CHECK(view.ironwood.flags.size == 1 && view.ironwood.flags.data[0] == flags);
     struct zcl_result r = ironwood_bundle_authenticate(wire, size, NULL, 0);
     if (!r.ok) fprintf(stderr, "valid Ironwood bundle refused: %s\n", r.message);
     CHECK(r.ok);
@@ -60,8 +63,8 @@ static int check_fixture(const char *path, size_t size)
     struct byte_stream stream;
     stream_init_from_data(&stream, wire, size);
     CHECK(transaction_v6_decode_prefix(&tx, &stream, size) && !stream_remaining(&stream));
-    uint32_t branch = zcl_read_u32_le(view.header.data + 8);
-    CHECK(check_sapling_bundle(&tx, branch, -200000, true) == 0);
+    CHECK(zcl_read_u32_le(view.header.data + 8) == branch);
+    CHECK(check_sapling_bundle(&tx, branch, amount, -amount, true) == 0);
     const struct ironwood_verification_setup *setup = ironwood_postnu63_verification_setup();
     r = ironwood_bundle_authenticate_checked(&tx, branch, NULL, 0, setup);
     if (!r.ok) fprintf(stderr, "checked Ironwood bundle refused: %s\n", r.message);
@@ -208,7 +211,7 @@ static int check_reference_fixture(const char *path, size_t size, bool payment)
     stream_init_from_data(&stream, wire, size);
     CHECK(transaction_v6_decode_prefix(&tx, &stream, size) && !stream_remaining(&stream));
     CHECK(tx.version == 6);
-    if (payment) CHECK(check_sapling_bundle(&tx, UINT32_C(0x3011b17a), -180000, false) == 0);
+    if (payment) CHECK(check_sapling_bundle(&tx, UINT32_C(0x3011b17a), 200000, -180000, false) == 0);
     const struct ironwood_verification_setup *setup = ironwood_postnu63_verification_setup();
     struct zcl_result r = ironwood_bundle_authenticate_checked(
         &tx, UINT32_C(0x3011b17a), NULL, 0, setup);
@@ -223,8 +226,12 @@ int test_ironwood_bundle_auth(void)
     CHECK(sapling_install_embedded_vks());
     CHECK(check_reference_fixture("tests/fixtures/ironwood/release2-reference-migration.v6", 11518, true) == 0);
     CHECK(check_reference_fixture("tests/fixtures/ironwood/release2-reference-recipient-spend.v6", 9166, false) == 0);
-    CHECK(check_fixture("tests/fixtures/ironwood/postnu63-two-action-payment.bin", 11518) == 0);
-    CHECK(check_fixture("tests/fixtures/ironwood/postnu63-ballot-v6.bin", 9622) == 0);
+    CHECK(check_fixture("tests/fixtures/ironwood/postnu63-two-action-payment.bin", 11518,
+        200000, 2, 7, UINT32_C(0x37a5165b)) == 0);
+    CHECK(check_fixture("tests/fixtures/ironwood/postnu63-ballot-v6.bin", 9622,
+        200000, 0, 7, UINT32_C(0x37a5165b)) == 0);
+    CHECK(check_fixture("tests/fixtures/ironwood/holder-five-output-only.v6", 9622,
+        500000000, 0, 6, UINT32_C(0x3011b17a)) == 0);
     CHECK(check_funded_prevout() == 0);
     CHECK(check_release2_coinbase() == 0);
     return 0;
