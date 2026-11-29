@@ -350,8 +350,8 @@ static bool reducer_persist_ingested_body_locked(
 
     struct disk_block_pos pos;
     disk_block_pos_init(&pos);
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    bool research = profile && chain_research_profile_current() == profile && ctl->params == profile->chain;
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    bool research = profile && ctl->params == profile->chain && chain_params_get() == profile->chain;
     bool written = research && reducer_body_has_v6(pblock) ? write_research_block_to_disk(pblock, &pos, bdir, research_block_write_for_size) :
         write_block_to_disk(pblock, &pos, bdir, ctl->params->pchMessageStart);
     if (!written) {

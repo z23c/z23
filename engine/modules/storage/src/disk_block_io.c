@@ -830,7 +830,7 @@ static bool research_writer_valid(const struct chain_research_descriptor *d,
 bool write_research_block_to_disk(struct block *b, struct disk_block_pos *pos,
     const char *datadir, block_encoder_fn encoder)
 {
-    const struct chain_research_descriptor *d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *d = chain_research_profile_current();
     if (!research_writer_valid(d, b, pos, datadir, encoder)) return false;
     unsigned char *bytes = zcl_malloc(MAX_BLOCK_SIZE, "research block encoding");
     if (!bytes) return false;

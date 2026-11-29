@@ -1489,19 +1489,19 @@ static int test_restore_padded_frames(void)
 
 #include "disk_block_io_scan_network_test.h"
 
-static bool research_disk_fixture(struct block *b)
+static bool research_disk_fixture(struct block *b, const char *fixture, size_t size)
 {
     build_test_block(b, 777);
     struct transaction *v = realloc(b->vtx, 2 * sizeof *v); // raw-alloc-ok:test-fixture
     if (!v) return false;
     b->vtx = v; transaction_init(&v[1]); b->num_vtx = 2;
-    FILE *f = fopen("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", "rb");
+    FILE *f = fopen(fixture, "rb");
     if (!f) return false;
     uint8_t wire[9313];
-    bool ok = fread(wire, 1, sizeof wire, f) == sizeof wire && fgetc(f) == EOF && !ferror(f);
+    bool ok = size <= sizeof wire && fread(wire, 1, size, f) == size && fgetc(f) == EOF && !ferror(f);
     if (fclose(f) || !ok) return false;
-    struct byte_stream input; stream_init_from_data(&input, wire, sizeof wire);
-    return transaction_v6_decode_prefix(&v[1], &input, sizeof wire) && !stream_remaining(&input);
+    struct byte_stream input; stream_init_from_data(&input, wire, size);
+    return transaction_v6_decode_prefix(&v[1], &input, size) && !stream_remaining(&input);
 }
 
 static bool research_disk_readback(struct block *b, struct disk_block_pos *pos, const char *dir)
@@ -1515,6 +1515,10 @@ static bool research_disk_readback(struct block *b, struct disk_block_pos *pos, 
     char path[512]; get_block_pos_filename(path, sizeof path, dir, pos, "blk");
     FILE *f = ok ? fopen(path, "rb") : NULL;
     uint8_t *actual = f ? malloc(expected.size) : NULL; // raw-alloc-ok:test-fixture
+    uint8_t magic[4];
+    if (f && (pos->nPos < 8 || fseek(f, pos->nPos - 8, SEEK_SET) ||
+        fread(magic, 1, sizeof magic, f) != sizeof magic ||
+        memcmp(magic, chain_params_get()->pchMessageStart, sizeof magic))) ok = false;
     if (!actual || fseek(f, pos->nPos, SEEK_SET) ||
         fread(actual, 1, expected.size, f) != expected.size || memcmp(actual, expected.data, expected.size)) ok = false;
     if (f && fclose(f)) ok = false;
@@ -1528,12 +1532,12 @@ static bool oversized_encoder(const struct block *b, struct byte_stream *s)
 }
 
 static bool research_disk_refusals(struct block *b, struct disk_block_pos *pos,
-                                   const char *dir, const char *path)
+                                   const char *dir, const char *path, enum chain_research_profile profile)
 {
     chain_params_select(CHAIN_MAIN);
     if (write_research_block_to_disk(b, pos, dir, research_block_write_for_size) ||
         write_block_to_disk(b, pos, dir, TEST_MSG_START) || pos->nFile >= 0 || access(path, F_OK) == 0 ||
-        !chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD)) return false;
+        !chain_research_profile_select(profile)) return false;
     if (write_research_block_to_disk(b, pos, dir, oversized_encoder) ||
         pos->nFile >= 0 || access(path, F_OK) == 0) return false;
     b->vtx[1].ironwood_value_balance ^= 1;
@@ -1543,13 +1547,13 @@ static bool research_disk_refusals(struct block *b, struct disk_block_pos *pos,
     return refused;
 }
 
-static int test_research_v6_disk(void)
+static int test_research_v6_disk(enum chain_research_profile profile, const char *fixture, size_t size)
 {
     char dir[256], path[512]; make_test_dir(dir, sizeof dir);
-    struct block b; bool ok = research_disk_fixture(&b);
+    struct block b; bool ok = research_disk_fixture(&b, fixture, size);
     struct disk_block_pos pos; disk_block_pos_init(&pos);
     if (snprintf(path, sizeof path, "%s/blocks/blk00000.dat", dir) < 0) ok = false;
-    if (ok) ok = research_disk_refusals(&b, &pos, dir, path);
+    if (ok) ok = research_disk_refusals(&b, &pos, dir, path, profile);
     if (ok) ok = write_research_block_to_disk(&b, &pos, dir, research_block_write_for_size) &&
         research_disk_readback(&b, &pos, dir);
     block_free(&b); chain_params_select(CHAIN_MAIN); cleanup_test_dir(dir);
@@ -1560,7 +1564,10 @@ static int test_research_v6_disk(void)
 int test_disk_block_io(void)
 {
     printf("\n=== disk_block_io (pread thread safety) ===\n");
-    int research_failures = test_research_v6_disk();
+    int research_failures = test_research_v6_disk(CHAIN_RESEARCH_IRONWOOD,
+        "tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", 9313);
+    research_failures += test_research_v6_disk(CHAIN_RESEARCH_IRONWOOD_RELEASE2,
+        "tests/fixtures/ironwood/private-release-2-withdrawal.v6", 9200);
     if (research_failures) return research_failures;
     int failures = 0;
     failures += test_open_missing_file();
