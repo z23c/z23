@@ -245,6 +245,22 @@ static bool tsc_survivors(const struct tsc_fixture *f)
            !tsc_exists(f->parent, "bbbbbbb2.EXPIRE");
 }
 
+static bool tsc_released_roots_absent(const struct tsc_fixture *f, int rc,
+                                      const struct tsr_report *r)
+{
+    bool live = tsc_exists(f->parent, "33333333.LIVE00");
+    bool dirlock = tsc_exists(f->parent, "44444444.DIRLCK");
+    bool busy = tsc_exists(f->parent, "77777777.BUSY00");
+    bool absent = !live && !dirlock && !busy;
+    if (rc != 0 || r->reaped != 3 || !absent)
+        fprintf(stderr, "scratch reap after holder release: rc=%d dead=%zu reaped=%zu failed=%zu "
+                "live=%zu kept=%zu young=%zu foreign=%zu evicted=%zu; "
+                "surviving LIVE00=%d DIRLCK=%d BUSY00=%d\n", rc, r->dead, r->reaped,
+                r->failed, r->live, r->kept, r->young, r->foreign, r->evicted,
+                live, dirlock, busy);
+    return absent;
+}
+
 static int test_tsr_classify(void)
 {
     int failures = 0;
@@ -265,11 +281,11 @@ static int test_tsr_classify(void)
         ASSERT(applied.failed == 0 && tsc_survivors(&f));
         /* Once the holders exit, the next sweep reaps what they protected. */
         tsc_close_holders(&f);
-        ASSERT(tsr_reap_parent(f.parent, geteuid(), now, true, &applied) == 0);
+        int rc = tsr_reap_parent(f.parent, geteuid(), now, true, &applied);
+        bool absent = tsc_released_roots_absent(&f, rc, &applied);
+        ASSERT(rc == 0);
         ASSERT(applied.reaped == 3);
-        ASSERT(!tsc_exists(f.parent, "33333333.LIVE00") &&
-               !tsc_exists(f.parent, "44444444.DIRLCK") &&
-               !tsc_exists(f.parent, "77777777.BUSY00"));
+        ASSERT(absent);
         PASS();
     } _test_next:;
     tsc_close_holders(&f);
