@@ -553,7 +553,7 @@ ZCL_MODULE_CAPABILITY("engine/services/src/utxo_mirror_sync_service.c", CAP_CLOC
 ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_backfill.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_cleanup.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_frontier_gate.c", CAP_FS_WRITE|CAP_FS_READ, "")
-ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_ldb_copy.c", CAP_FS_READ|CAP_CLOCK, "")
+ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_ldb_copy.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK, "checked allocation reports failure to stderr")
 ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_mirror_walk.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_restore.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_service.c", CAP_FS_WRITE|CAP_FS_READ, "")

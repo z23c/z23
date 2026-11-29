@@ -177,11 +177,23 @@ static bool urs_census_setup(const char *root, char *a, char *b, char *copy,
     return ok;
 }
 
+static int urs_census_missing_wal(const char *b, uint64_t expected)
+{
+    int failures = 0;
+    char wal[700];
+    int wn = snprintf(wal, sizeof wal, "%s/000003.log", b);
+    bool ok = wn > 0 && (size_t)wn < sizeof wal && unlink(wal) == 0;
+    uint64_t actual = 0;
+    struct zcl_result cb = utxo_recovery_chainstate_signature_for_test(b, &actual);
+    URS_CHECK("urs: missing WAL changes the census", ok && cb.ok && expected != actual);
+    return failures;
+}
+
 static int urs_chainstate_order_case(void)
 {
     static const char *const names[] = { "CURRENT", "MANIFEST-000001", "000002.ldb", "000003.log" };
     int failures = 0;
-    char root[512] = {0}, a[640] = {0}, b[640] = {0}, copy[640] = {0}, wal[700];
+    char root[512] = {0}, a[640] = {0}, b[640] = {0}, copy[640] = {0};
     bool made_root = test_mkdtemp(root, sizeof root, "urs_order") != NULL;
     bool ok = made_root && urs_census_setup(root, a, b, copy, names);
     if (!ok) {
@@ -204,10 +216,7 @@ static int urs_chainstate_order_case(void)
     URS_CHECK("urs: stable native copy preserves bytes and file metadata",
               copy_equal && cc.ok && sa == sc);
     failures += urs_census_fault_cases(a);
-    int wn = snprintf(wal, sizeof wal, "%s/000003.log", b);
-    ok = wn > 0 && (size_t)wn < sizeof wal && unlink(wal) == 0;
-    cb = utxo_recovery_chainstate_signature_for_test(b, &sb);
-    URS_CHECK("urs: missing WAL changes the census", ok && cb.ok && sa != sb);
+    failures += urs_census_missing_wal(b, sa);
     if (made_root) (void)zcl_tree_remove(root);
     return failures;
 }
