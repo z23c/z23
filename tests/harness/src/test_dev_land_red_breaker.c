@@ -73,14 +73,106 @@ static int dlrb_t_no_trip_pure(void)
         dlrb_t_fail(&c[0], 8, "lane-b", "same.c\n");
         dlrb_t_fail(&c[1], 7, "lane-c", "same.c\nother.c\n");
         ASSERT_EQ(dlrb_trip_pick(c, 2, &cur, 2, &since, &since_at), (size_t)1);
-        /* A candidate overlapping the failing row itself never counts. */
+        /* The disjoint candidate anchors a set including the overlapping row. */
         dlrb_t_fail(&c[0], 8, "lane-b", "a3.txt\n");
         dlrb_t_fail(&c[1], 7, "lane-c", "c.txt\n");
-        ASSERT_EQ(dlrb_trip_pick(c, 2, &cur, 2, &since, &since_at), (size_t)1);
+        ASSERT_EQ(dlrb_trip_pick(c, 2, &cur, 2, &since, &since_at), (size_t)2);
         /* An unreadable change set is never disjoint. */
         dlrb_t_fail(&c[0], 8, "lane-b", "b.txt\n");
         cur.files.known = false;
         ASSERT_EQ(dlrb_trip_pick(c, 2, &cur, 2, &since, &since_at), (size_t)0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlrb_t_anchor_overlap(void)
+{
+    int failures = 0;
+    TEST("land red main: one disjoint anchor suffices") {
+        struct dlrb_fail cur, c[2];
+        long long since = -1, since_at = -1;
+        dlrb_t_fail(&cur, 9, "lane-c", "x.c\nshared.def\n");
+        dlrb_t_fail(&c[0], 8, "lane-b", "shared.def\n");
+        dlrb_t_fail(&c[1], 7, "lane-a", "a.txt\n");
+        ASSERT_EQ(dlrb_trip_pick(c, 2, &cur, 2, &since, &since_at), (size_t)2);
+        ASSERT_EQ(since, 7LL);
+        ASSERT_EQ(since_at, 1007LL);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlrb_t_no_anchor(void)
+{
+    int failures = 0;
+    TEST("land red main: no anchor when every candidate overlaps") {
+        struct dlrb_fail cur, c[2];
+        long long since = -1, since_at = -1;
+        dlrb_t_fail(&cur, 9, "lane-c", "shared.def\n");
+        dlrb_t_fail(&c[0], 8, "lane-b", "shared.def\n");
+        dlrb_t_fail(&c[1], 7, "lane-a", "shared.def\nother.c\n");
+        ASSERT_EQ(dlrb_trip_pick(c, 2, &cur, 2, &since, &since_at), (size_t)0);
+        ASSERT_EQ(since, -1LL);
+        ASSERT_EQ(since_at, -1LL);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlrb_t_anchor_search(void)
+{
+    int failures = 0;
+    TEST("land red main: newer overlapping candidate cannot block the anchor") {
+        struct dlrb_fail cur, c[3];
+        long long since = -1, since_at = -1;
+        dlrb_t_fail(&cur, 9, "lane-d", "s.def\nx.c\n");
+        dlrb_t_fail(&c[0], 8, "lane-c", "s.def\nk.c\n");
+        dlrb_t_fail(&c[1], 7, "lane-b", "k.c\n");
+        dlrb_t_fail(&c[2], 6, "lane-a", "m.c\n");
+        ASSERT_EQ(dlrb_trip_pick(c, 3, &cur, 2, &since, &since_at), (size_t)2);
+        ASSERT_EQ(since, 6LL);
+        ASSERT_EQ(since_at, 1006LL);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlrb_t_anchor_disjoint(void)
+{
+    int failures = 0;
+    TEST("land red main: anchor must be disjoint from every counted row") {
+        struct dlrb_fail cur, c[3];
+        long long since = -1, since_at = -1;
+        dlrb_t_fail(&cur, 9, "lane-d", "x.c\n");
+        dlrb_t_fail(&c[0], 8, "lane-c", "x.c\np.c\nq.c\n");
+        dlrb_t_fail(&c[1], 7, "lane-b", "p.c\nq.c\n");
+        dlrb_t_fail(&c[2], 6, "lane-a", "q.c\n");
+        ASSERT_EQ(dlrb_trip_pick(c, 3, &cur, 2, &since, &since_at), (size_t)1);
+        ASSERT_EQ(since, -1LL);
+        ASSERT_EQ(since_at, -1LL);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlrb_t_anchor_lane(void)
+{
+    int failures = 0;
+    TEST("land red main: failing lane cannot anchor or count") {
+        struct dlrb_fail cur, c[2];
+        long long since = -1, since_at = -1;
+        dlrb_t_fail(&cur, 9, "lane-a", "x.c\n");
+        dlrb_t_fail(&c[0], 8, "lane-a", "a.c\n");
+        dlrb_t_fail(&c[1], 7, "lane-b", "b.c\n");
+        ASSERT_EQ(dlrb_trip_pick(c, 2, &cur, 2, &since, &since_at), (size_t)1);
+        ASSERT_EQ(since, -1LL);
+        ASSERT_EQ(since_at, -1LL);
         PASS();
     }
 _test_next:;
@@ -355,6 +447,42 @@ static int dlrb_t_trip_and_park(void)
         ASSERT(dlrb_t_trip(&rig, "red_trip"));
         ASSERT(dlrb_t_status(DLRB_T_GROUP, 1, 1));
         ASSERT(dlrb_t_step("empty", -1)); /* a parked row is not picked */
+        ASSERT(dlrb_t_ledger(text, sizeof(text)));
+        ASSERT_EQ(dlrb_t_count(text, "\"state\":\"failed\""), (size_t)2);
+        ASSERT_EQ(dlrb_t_count(text, "\"seq\":3,"), (size_t)0);
+        PASS();
+    }
+_test_next:;
+    dlrb_t_unenv();
+    return failures;
+}
+
+static int dlrb_t_shared_file_park(void)
+{
+    int failures = 0;
+    TEST("land red main: third failure sharing only the second row parks") {
+        struct dlx_rig rig;
+        char t1[64], t2[64], t3[64];
+        static char text[262144], queue[262144];
+        size_t len = 0;
+        dlx_isolate("red_anchor");
+        dlrb_t_env();
+        ASSERT(dlx_rig_make(&rig, "red_anchor_rig"));
+        ASSERT(dlrb_t_branch(&rig, "a1", "f1.txt", t1));
+        ASSERT(dlrb_t_branch(&rig, "a2", "shared.def", t2));
+        ASSERT(dlx_qp_branch(&rig, "a3", "shared.def", "third\n",
+                             "f3.txt", "third\n", t3));
+        ASSERT(dlrb_t_submit(&rig, t1, "lane-one", 1));
+        ASSERT(dlrb_t_submit(&rig, t2, "lane-two", 2));
+        ASSERT(dlrb_t_submit(&rig, t3, "lane-three", 3));
+        ASSERT(dlrb_t_prove("failed", -1));
+        ASSERT(dlrb_t_prove("failed", -1));
+        ASSERT(dlrb_t_prove("parked", 1));
+        ASSERT(dlrb_t_status(DLRB_T_GROUP, 1, 1));
+        ASSERT(dlx_queue_bytes(queue, sizeof(queue), &len));
+        ASSERT(dlx_has(queue, "\"seq\":3,"));
+        ASSERT(dlx_has(queue, "\"state\":\"queued\""));
+        ASSERT(dlx_has(queue, "\"phase\":\"parked\""));
         ASSERT(dlrb_t_ledger(text, sizeof(text)));
         ASSERT_EQ(dlrb_t_count(text, "\"state\":\"failed\""), (size_t)2);
         ASSERT_EQ(dlrb_t_count(text, "\"seq\":3,"), (size_t)0);
@@ -672,8 +800,12 @@ _test_next:;
 
 int test_dev_land_red_breaker_cases(void)
 {
-    return dlrb_t_trip_pure() + dlrb_t_no_trip_pure() + dlrb_t_age_pure() +
+    return dlrb_t_trip_pure() + dlrb_t_no_trip_pure() +
+           dlrb_t_anchor_overlap() + dlrb_t_no_anchor() +
+           dlrb_t_anchor_search() + dlrb_t_anchor_disjoint() +
+           dlrb_t_anchor_lane() + dlrb_t_age_pure() +
            dlrb_t_only_group() + dlrb_t_trip_and_park() + dlrb_t_same_lane() +
+           dlrb_t_shared_file_park() +
            dlrb_t_no_bisect_then_clear() + dlrb_t_age_out() + dlrb_t_off() +
            dlrb_t_attempt_logs() + dlrb_t_cleared_list() +
            dlrb_t_fix_before_trip() + dlrb_t_skip_clears_nothing() +

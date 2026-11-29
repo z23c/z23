@@ -13,9 +13,10 @@
  * failed rows naming G, recorded within the age bound
  * (ZCL_LAND_RED_MAIN_AGE_S, default 7200 s) and after the last landing that
  * cleared G, whose lanes (worktree plus note) differ from each other and
- * from the failing row, and whose changed-file sets are disjoint from each
- * other and from the failing row's. A lane failing its own change again, or
- * two rows touching the same file, never counts. A failure on G also parks
+ * from the failing row, and whose changed-file sets are mutually disjoint.
+ * At least one of these rows (the anchor) is also disjoint from the failing
+ * row. A lane failing its own change again, or two evidence rows touching
+ * the same file, never both count. A failure on G also parks
  * while G is already red (a parked row on G was parked within the age
  * bound) or when the row itself was parked on G before and released by an
  * age-out within ZCL_LAND_RED_MAIN_MAX_S (default 43200 s) of the episode's

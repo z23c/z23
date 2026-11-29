@@ -222,7 +222,7 @@ static bool dlrb_qualifies(const struct dlrb_fail *f,
                            const struct dlrb_fail *cur,
                            const struct dlrb_fail *const *chosen, size_t got)
 {
-    if (f->lane == cur->lane || !dlrb_files_disjoint(&f->files, &cur->files))
+    if (f->lane == cur->lane)
         return false;
     for (size_t j = 0; j < got; j++)
         if (f->lane == chosen[j]->lane ||
@@ -231,22 +231,46 @@ static bool dlrb_qualifies(const struct dlrb_fail *f,
     return true;
 }
 
+static size_t dlrb_anchor_pick(const struct dlrb_fail *cands, size_t n,
+                               const struct dlrb_fail *cur, unsigned k,
+                               const struct dlrb_fail *anchor,
+                               const struct dlrb_fail **oldest)
+{
+    const struct dlrb_fail *chosen[8] = { anchor };
+    size_t got = 1;
+    *oldest = anchor;
+    for (size_t i = 0; i < n && got < k && got < 8; i++) {
+        if (!dlrb_qualifies(&cands[i], cur, chosen, got))
+            continue;
+        chosen[got++] = &cands[i];
+        if (&cands[i] > *oldest)
+            *oldest = &cands[i];
+    }
+    return got;
+}
+
 size_t dlrb_trip_pick(const struct dlrb_fail *cands, size_t n,
                       const struct dlrb_fail *cur, unsigned k,
                       long long *since, long long *since_at)
 {
-    const struct dlrb_fail *chosen[8];
-    size_t got = 0;
-    if (!cur->files.known)
+    size_t best = 0;
+    if (!cur->files.known || !k)
         return 0;
-    for (size_t i = 0; i < n && got < k && got < 8; i++)
-        if (dlrb_qualifies(&cands[i], cur, chosen, got))
-            chosen[got++] = &cands[i];
-    if (got) {
-        *since = chosen[got - 1]->seq;
-        *since_at = chosen[got - 1]->at;
+    for (size_t i = 0; i < n; i++) {
+        const struct dlrb_fail *anchor = &cands[i], *oldest;
+        if (anchor->lane == cur->lane ||
+            !dlrb_files_disjoint(&anchor->files, &cur->files))
+            continue;
+        size_t got = dlrb_anchor_pick(cands, n, cur, k, anchor, &oldest);
+        if (got >= k) {
+            *since = oldest->seq;
+            *since_at = oldest->at;
+            return got;
+        }
+        if (got > best)
+            best = got;
     }
-    return got;
+    return best;
 }
 
 bool dlrb_is_parked(const struct dl_row *r)
