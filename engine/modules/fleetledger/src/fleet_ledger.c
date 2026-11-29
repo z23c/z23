@@ -43,6 +43,7 @@
  * apart from a key no row ever carried. */
 struct fleet_cell {
     bool used;
+    bool incomplete_usage_tokens;
     uint8_t box;      /* index into ledger->box[] */
     uint8_t kind;
     uint16_t subject;
@@ -185,6 +186,59 @@ static struct fleet_series *series_for(struct zcl_fleet_ledger *l, uint8_t box,
     return free_slot;
 }
 
+static void counter_add(int64_t *value, uint8_t *state, int64_t add)
+{
+    if (*state == ZCL_FLEET_FIELD_OVERFLOW) return;
+    if (*state == ZCL_FLEET_FIELD_PRESENT &&
+        ((add > 0 && *value > INT64_MAX - add) ||
+         (add < 0 && *value < INT64_MIN - add))) {
+        *state = ZCL_FLEET_FIELD_OVERFLOW;
+        return;
+    }
+    *value = *state == ZCL_FLEET_FIELD_PRESENT ? *value + add : add;
+    *state = ZCL_FLEET_FIELD_PRESENT;
+}
+
+static bool usage_token_counter(uint8_t kind, uint8_t key)
+{
+    return kind == ZCL_FLEET_KIND_USAGE &&
+           (key == ZCL_FLEET_PAIR_TOKENS_IN || key == ZCL_FLEET_PAIR_TOKENS_OUT);
+}
+
+bool zcl_fleet_usage_quota_bp(const struct zcl_fleet_bucket *bucket,
+                              int64_t limit, int64_t *out)
+{
+    if (!bucket || !out || limit <= 0 || bucket->incomplete_usage_tokens ||
+        bucket->state[ZCL_FLEET_PAIR_TOKENS_IN] != ZCL_FLEET_FIELD_PRESENT ||
+        bucket->state[ZCL_FLEET_PAIR_TOKENS_OUT] != ZCL_FLEET_FIELD_PRESENT)
+        return false;
+    int64_t in = bucket->value[ZCL_FLEET_PAIR_TOKENS_IN];
+    int64_t used = bucket->value[ZCL_FLEET_PAIR_TOKENS_OUT];
+    if (in < 0 || used < 0) return false;
+    /* Two nonnegative int64 values fit together in uint64. Compute the
+     * fractional part with binary long multiplication, reducing after each
+     * addition; each intermediate is below twice INT64_MAX. */
+    uint64_t total = (uint64_t)in + (uint64_t)used;
+    uint64_t divisor = (uint64_t)limit;
+    uint64_t whole = total / divisor, remainder = total % divisor;
+    if (whole > (uint64_t)INT64_MAX / 10000u) return false;
+    uint64_t fraction = 0, rem = 0;
+    for (unsigned bit = 8192; bit; bit >>= 1) {
+        uint64_t step = rem * 2;
+        fraction = fraction * 2 + (step >= divisor);
+        rem = step >= divisor ? step - divisor : step;
+        if (10000u & bit) {
+            step = rem + remainder;
+            fraction += step >= divisor;
+            rem = step >= divisor ? step - divisor : step;
+        }
+    }
+    uint64_t scaled = whole * 10000u;
+    if (fraction > (uint64_t)INT64_MAX - scaled) return false;
+    *out = (int64_t)(scaled + fraction);
+    return true;
+}
+
 /* Apply one row's pairs by their declared merge class. A COUNTER adds; an
  * LWW or OWNER_ONLY key takes the latest statement. "Latest" is the row
  * that arrives last, and rows only ever arrive in chain order — load walks
@@ -197,12 +251,15 @@ static void accumulate(int64_t *value, uint8_t *state,
         uint8_t key = row->pair[i].key;
         enum zcl_fleet_merge merge =
             zcl_fleet_pair_merge(row->kind, row->subject, key);
-        if (merge == ZCL_FLEET_MERGE_COUNTER &&
-            state[key] == ZCL_FLEET_FIELD_PRESENT)
+        if (merge == ZCL_FLEET_MERGE_COUNTER && usage_token_counter(row->kind, key)) {
+            counter_add(&value[key], &state[key], row->pair[i].value);
+        } else if (merge == ZCL_FLEET_MERGE_COUNTER &&
+                   state[key] == ZCL_FLEET_FIELD_PRESENT) {
             value[key] += row->pair[i].value;
-        else
+        } else {
             value[key] = row->pair[i].value;
-        state[key] = ZCL_FLEET_FIELD_PRESENT;
+            state[key] = ZCL_FLEET_FIELD_PRESENT;
+        }
     }
 }
 
@@ -218,17 +275,22 @@ static void cell_fold(struct zcl_fleet_ledger *l, struct fleet_cell *c)
         if (newer)
             s->last_ts = c->last_ts;
         for (size_t k = 0; k <= ZCL_FLEET_PAIR_KEY_MAX; k++) {
-            if (c->state[k] != ZCL_FLEET_FIELD_PRESENT)
+            if (c->state[k] == ZCL_FLEET_FIELD_ABSENT)
                 continue;
             enum zcl_fleet_merge merge =
                 zcl_fleet_pair_merge(c->kind, c->subject, (uint8_t)k);
-            if (merge == ZCL_FLEET_MERGE_COUNTER &&
-                s->state[k] == ZCL_FLEET_FIELD_PRESENT)
+            if (merge == ZCL_FLEET_MERGE_COUNTER && usage_token_counter(c->kind, (uint8_t)k)) {
+                if (c->state[k] == ZCL_FLEET_FIELD_OVERFLOW)
+                    s->state[k] = ZCL_FLEET_FIELD_OVERFLOW;
+                else
+                    counter_add(&s->value[k], &s->state[k], c->value[k]);
+            } else if (merge == ZCL_FLEET_MERGE_COUNTER &&
+                       s->state[k] == ZCL_FLEET_FIELD_PRESENT) {
                 s->value[k] += c->value[k];
-            else if (merge == ZCL_FLEET_MERGE_COUNTER ||
-                     s->state[k] != ZCL_FLEET_FIELD_PRESENT || newer)
+            } else if (s->state[k] != ZCL_FLEET_FIELD_PRESENT || newer) {
                 s->value[k] = c->value[k];
-            s->state[k] = ZCL_FLEET_FIELD_PRESENT;
+                s->state[k] = ZCL_FLEET_FIELD_PRESENT;
+            }
         }
     }
     memset(c, 0, sizeof(*c));
@@ -272,6 +334,14 @@ static void latest_index_row(struct zcl_fleet_ledger *l, uint8_t box,
 static void cell_touch(struct fleet_cell *c, const struct zcl_fleet_row *row)
 {
     c->rows++;
+    if (row->kind == ZCL_FLEET_KIND_USAGE) {
+        bool in = false, out = false;
+        for (size_t i = 0; i < row->pair_count; i++) {
+            in |= row->pair[i].key == ZCL_FLEET_PAIR_TOKENS_IN;
+            out |= row->pair[i].key == ZCL_FLEET_PAIR_TOKENS_OUT;
+        }
+        c->incomplete_usage_tokens |= !in || !out;
+    }
     if (row->ts_unix > c->last_ts)
         c->last_ts = row->ts_unix;
     accumulate(c->value, c->state, row);
@@ -1193,6 +1263,7 @@ static bool query_cell_selected(const struct zcl_fleet_ledger *ledger,
 static void query_add_cell(struct zcl_fleet_bucket *b, const struct fleet_cell *c)
 {
     b->rows += c->rows;
+    b->incomplete_usage_tokens |= c->incomplete_usage_tokens;
     /* Cells are visited in pool order, not day order, so an LWW key
      * takes the cell with the newest timestamp rather than the last one
      * the walk happened to reach. Within a cell the chain's order
@@ -1201,17 +1272,22 @@ static void query_add_cell(struct zcl_fleet_bucket *b, const struct fleet_cell *
     if (newer)
         b->last_ts = c->last_ts;
     for (size_t k = 0; k <= ZCL_FLEET_PAIR_KEY_MAX; k++) {
-        if (c->state[k] != ZCL_FLEET_FIELD_PRESENT)
+        if (c->state[k] == ZCL_FLEET_FIELD_ABSENT)
             continue;
         enum zcl_fleet_merge merge =
             zcl_fleet_pair_merge(c->kind, c->subject, (uint8_t)k);
-        if (merge == ZCL_FLEET_MERGE_COUNTER &&
-            b->state[k] == ZCL_FLEET_FIELD_PRESENT)
+        if (merge == ZCL_FLEET_MERGE_COUNTER && usage_token_counter(c->kind, (uint8_t)k)) {
+            if (c->state[k] == ZCL_FLEET_FIELD_OVERFLOW)
+                b->state[k] = ZCL_FLEET_FIELD_OVERFLOW;
+            else
+                counter_add(&b->value[k], &b->state[k], c->value[k]);
+        } else if (merge == ZCL_FLEET_MERGE_COUNTER &&
+                   b->state[k] == ZCL_FLEET_FIELD_PRESENT) {
             b->value[k] += c->value[k];
-        else if (merge == ZCL_FLEET_MERGE_COUNTER ||
-                 b->state[k] != ZCL_FLEET_FIELD_PRESENT || newer)
+        } else if (b->state[k] != ZCL_FLEET_FIELD_PRESENT || newer) {
             b->value[k] = c->value[k];
-        b->state[k] = ZCL_FLEET_FIELD_PRESENT;
+            b->state[k] = ZCL_FLEET_FIELD_PRESENT;
+        }
     }
 }
 

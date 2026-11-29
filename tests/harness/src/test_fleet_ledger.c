@@ -322,6 +322,63 @@ static bool fl_usage_bucket(struct zcl_fleet_ledger *ledger, uint16_t provider,
     return true;
 }
 
+static int fl_usage_coverage(const char *root)
+{
+    int failures = 0;
+    struct fl_box b = {0};
+    bool open = false;
+    TEST("fleet ledger: usage coverage preserves zero, partial and overflow") {
+        ASSERT(fl_box_open(&b, root, "usage-coverage", 0x79));
+        open = true;
+        struct zcl_fleet_bucket bucket;
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_MUSE, 0, 0, "zero"), ZCL_FLEET_OK);
+        ASSERT(fl_usage_bucket(b.ledger, ZCL_FLEET_PROVIDER_MUSE, b.box_id, &bucket, NULL));
+        ASSERT(!bucket.incomplete_usage_tokens);
+        int64_t percentage = -1;
+        ASSERT(zcl_fleet_usage_quota_bp(&bucket, 100, &percentage));
+        ASSERT_EQ(percentage, 0);
+        ASSERT_EQ(bucket.value[ZCL_FLEET_PAIR_TOKENS_IN], 0);
+        ASSERT_EQ(bucket.value[ZCL_FLEET_PAIR_TOKENS_OUT], 0);
+        struct zcl_fleet_pair only = { ZCL_FLEET_PAIR_TOKENS_IN, 7 };
+        ASSERT_EQ(zcl_fleet_ledger_append(b.ledger, ZCL_FLEET_KIND_USAGE,
+            ZCL_FLEET_PROVIDER_MUSE, &only, 1, "partial", NULL, b.seed, NULL), ZCL_FLEET_OK);
+        ASSERT(fl_usage_bucket(b.ledger, ZCL_FLEET_PROVIDER_MUSE, b.box_id, &bucket, NULL));
+        ASSERT(bucket.incomplete_usage_tokens);
+        ASSERT(!zcl_fleet_usage_quota_bp(&bucket, 100, &percentage));
+        ASSERT_EQ(bucket.value[ZCL_FLEET_PAIR_TOKENS_IN], 7);
+        ASSERT_EQ(bucket.value[ZCL_FLEET_PAIR_TOKENS_OUT], 0);
+        ASSERT_EQ(zcl_fleet_ledger_append(b.ledger, ZCL_FLEET_KIND_USAGE,
+            ZCL_FLEET_PROVIDER_GLM, &only, 1, "single", NULL, b.seed, NULL), ZCL_FLEET_OK);
+        ASSERT(fl_usage_bucket(b.ledger, ZCL_FLEET_PROVIDER_GLM, b.box_id, &bucket, NULL));
+        ASSERT(bucket.incomplete_usage_tokens);
+        ASSERT(!zcl_fleet_usage_quota_bp(&bucket, 100, &percentage));
+        ASSERT_EQ(bucket.state[ZCL_FLEET_PAIR_TOKENS_OUT], ZCL_FLEET_FIELD_ABSENT);
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GROK, INT64_MAX, 0, "max"), ZCL_FLEET_OK);
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GROK, 1, 0, "overflow"), ZCL_FLEET_OK);
+        ASSERT(fl_usage_bucket(b.ledger, ZCL_FLEET_PROVIDER_GROK, b.box_id, &bucket, NULL));
+        ASSERT_EQ(bucket.state[ZCL_FLEET_PAIR_TOKENS_IN], ZCL_FLEET_FIELD_OVERFLOW);
+        ASSERT(!zcl_fleet_usage_quota_bp(&bucket, 100, &percentage));
+        bucket.incomplete_usage_tokens = false;
+        bucket.state[ZCL_FLEET_PAIR_TOKENS_IN] = ZCL_FLEET_FIELD_PRESENT;
+        bucket.state[ZCL_FLEET_PAIR_TOKENS_OUT] = ZCL_FLEET_FIELD_PRESENT;
+        bucket.value[ZCL_FLEET_PAIR_TOKENS_IN] = INT64_MAX;
+        bucket.value[ZCL_FLEET_PAIR_TOKENS_OUT] = 0;
+        ASSERT(zcl_fleet_usage_quota_bp(&bucket, INT64_MAX, &percentage));
+        ASSERT_EQ(percentage, 10000);
+        bucket.value[ZCL_FLEET_PAIR_TOKENS_OUT] = INT64_MAX;
+        ASSERT(zcl_fleet_usage_quota_bp(&bucket, INT64_MAX, &percentage));
+        ASSERT_EQ(percentage, 20000);
+        ASSERT(!zcl_fleet_usage_quota_bp(&bucket, 1, &percentage));
+        bucket.value[ZCL_FLEET_PAIR_TOKENS_IN] = 1;
+        bucket.value[ZCL_FLEET_PAIR_TOKENS_OUT] = 2;
+        ASSERT(zcl_fleet_usage_quota_bp(&bucket, 7, &percentage));
+        ASSERT_EQ(percentage, 4285);
+        PASS();
+    } _test_next:;
+    if (open) fl_box_close(&b);
+    return failures;
+}
+
 /* Every row a box holds for itself, encoded as the wire carries them. */
 static size_t fl_rows_of(struct fl_box *b, uint8_t *out, size_t cap)
 {
@@ -1611,6 +1668,7 @@ int test_fleet_ledger(void)
     zcl_fleet_role_checker_install_permissive_for_testing();
     test_make_tmpdir(root, sizeof(root), "fleet_ledger", "store");
     test_make_tmpdir(wire_dir, sizeof(wire_dir), "fleet_ledger", "wire");
+    failures += fl_usage_coverage(root);
 
     struct fl_box ma, mb, ta, wa, wb, ex;
     bool ma_open = false, mb_open = false, ta_open = false;

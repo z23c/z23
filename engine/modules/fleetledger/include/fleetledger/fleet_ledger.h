@@ -340,7 +340,8 @@ enum zcl_fleet_pair_key {
  * being rendered. */
 enum zcl_fleet_field_state {
     ZCL_FLEET_FIELD_ABSENT = 0,  /* no row ever carried this key */
-    ZCL_FLEET_FIELD_PRESENT = 1  /* at least one did; the value is real */
+    ZCL_FLEET_FIELD_PRESENT = 1, /* at least one did; the value is real */
+    ZCL_FLEET_FIELD_OVERFLOW = 2 /* counter sum cannot be represented */
 };
 
 /* How two statements about the same (box, kind, subject, day) combine. It
@@ -628,11 +629,16 @@ struct zcl_fleet_query {
 struct zcl_fleet_bucket {
     uint8_t box_id[ZCL_FLEET_ID_BYTES];
     uint16_t subject;
+    bool incomplete_usage_tokens; /* a usage row omitted either token field */
     uint64_t rows;
     int64_t last_ts;
     int64_t value[ZCL_FLEET_PAIR_KEY_MAX + 1];
     uint8_t state[ZCL_FLEET_PAIR_KEY_MAX + 1]; /* enum zcl_fleet_field_state */
 };
+
+/* A quota percentage is defined only for complete, representable totals. */
+bool zcl_fleet_usage_quota_bp(const struct zcl_fleet_bucket *bucket,
+                              int64_t limit, int64_t *out);
 
 /* Answer from the in-memory index alone: no file is opened, no lock is
  * taken and no peer is asked. `*index_us` receives what the walk cost, so

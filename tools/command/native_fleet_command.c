@@ -523,17 +523,12 @@ static void fleet_usage_row(const struct zcl_fleet_ledger *ledger,
             (void)json_push_kv_int(&row, name, bucket->value[k]);
     }
     int64_t limit = 0;
+    int64_t percentage = 0;
     if (fleet_quota_for(ledger, bucket->subject, now, &limit) &&
-        bucket->state[ZCL_FLEET_PAIR_TOKENS_IN] == ZCL_FLEET_FIELD_PRESENT) {
-        int64_t spent = bucket->value[ZCL_FLEET_PAIR_TOKENS_IN] +
-                        (bucket->state[ZCL_FLEET_PAIR_TOKENS_OUT] ==
-                                 ZCL_FLEET_FIELD_PRESENT
-                             ? bucket->value[ZCL_FLEET_PAIR_TOKENS_OUT]
-                             : 0);
+        zcl_fleet_usage_quota_bp(bucket, limit, &percentage)) {
         /* Basis points, not a float: this tree keeps no floating point
          * on a path a second machine has to agree with. */
-        (void)json_push_kv_int(&row, "week_pct_bp",
-                               (spent * 10000) / limit);
+        (void)json_push_kv_int(&row, "week_pct_bp", percentage);
     }
     (void)json_push_back(rows, &row);
     json_free(&row);
