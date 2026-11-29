@@ -11,9 +11,10 @@ bool dlhg_is_parked(const struct dl_row *r);
 bool dlhg_park(const struct dl_dirs *d, long long seq, const char *local,
                const char *base, struct dl_row *out);
 void dlhg_release(struct dl_row *r);
+typedef bool (*dlhg_proof_fn)(const struct dl_dirs *, const struct dl_row *,
+                              char digest[65]);
 bool dlhg_reuse(const struct dl_dirs *d, struct dl_row *r, const char *main,
-                bool (*proof)(const struct dl_dirs *, const struct dl_row *,
-                              char digest[65]));
+                dlhg_proof_fn proof);
 const char *dlhg_batch_outcome(int done, int landed, int parked, bool idle);
 
 #endif

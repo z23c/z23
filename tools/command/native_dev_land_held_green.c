@@ -58,8 +58,7 @@ void dlhg_release(struct dl_row *r)
 }
 
 bool dlhg_reuse(const struct dl_dirs *d, struct dl_row *r, const char *main,
-                bool (*proof)(const struct dl_dirs *, const struct dl_row *,
-                              char digest[65]))
+                dlhg_proof_fn proof)
 {
     char digest[65];
     if (strcmp(r->detail, DLHG_RELEASED) != 0 || r->publication_hold ||
