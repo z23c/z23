@@ -2759,6 +2759,27 @@ static bool hg_row(long long seq, struct dl_row *out)
     return found;
 }
 
+/* Exactly one outcome row for `seq`: state landed, tip `tip`. */
+static bool hg_landed_outcome(long long seq, const char *tip)
+{
+    struct dlx_call c;
+    dlx_begin_status(&c);
+    bool ok = dlx_run(&c) && dlx_ok(&c);
+    const struct json_value *rows = dlx_arr(&c, "outcomes");
+    unsigned count = 0;
+    if (!rows) ok = false;
+    for (size_t i = 0; ok && i < rows->num_children; ++i) {
+        const struct json_value *row = &rows->children[i];
+        if (json_get_int(json_get(row, "seq")) != seq) continue;
+        const char *state = json_get_str(json_get(row, "state"));
+        const char *got = json_get_str(json_get(row, "tip"));
+        ok = state && strcmp(state, "landed") == 0 && tip && got && strcmp(got, tip) == 0;
+        ++count;
+    }
+    dlx_end(&c);
+    return ok && count == 1;
+}
+
 static bool hg_action(const char *action, long long seq)
 {
     struct dlx_call c;
@@ -3032,7 +3053,7 @@ static int hg_held_train_head_case(void)
         struct dlx_rig rig;
         struct dlx_call c;
         struct dl_row head, member, after_head, after_member;
-        char second[64], detail[512];
+        char second[64];
         dlx_isolate("held_green_train_head");
         ASSERT(dlx_rig_make(&rig, "held_green_train_head_rig"));
         ASSERT(dlx_qp_branch(&rig, "held-head-member", "member.txt", "member\n",
@@ -3068,8 +3089,8 @@ static int hg_held_train_head_case(void)
         ASSERT(dlx_run(&c) && dlx_ok(&c));
         ASSERT_EQ(dlx_int(&c, "rows_landed"), 2);
         ASSERT_STR_EQ(dlx_str(&c, "outcome"), "landed"); dlx_end(&c);
-        ASSERT(dlx_qp_outcome(rig.tip, "landed", detail, sizeof(detail)));
-        ASSERT(dlx_qp_outcome(second, "landed", detail, sizeof(detail)));
+        ASSERT(hg_landed_outcome(1, head.tip));
+        ASSERT(hg_landed_outcome(2, member.tip));
         PASS();
     } _test_next:;
     dlx_restore();
