@@ -71,11 +71,10 @@ struct zcl_result ironwood_postnu63_pinned_h(const struct ironwood_postnu63_stag
     r = copy_program(work, &programs->custom, CUSTOM_SIZE, program_hashes[0]);
     if (r.ok) r = copy_program(work + CUSTOM_SIZE, &programs->permutation, PERM_SIZE, program_hashes[1]);
     if (r.ok) r = copy_program(work + CUSTOM_SIZE + PERM_SIZE, &programs->lookup, LOOKUP_SIZE, program_hashes[2]);
-    uint8_t *terms = work + PROGRAM_SIZE, value[32];
+    uint8_t *terms = work + PROGRAM_SIZE;
     for (uint64_t action = 0; r.ok && action < stage->actions; ++action)
         r = evaluate_action(stage, action, work, terms + (size_t)action * TERMS_PER_ACTION);
-    if (r.ok) r = ironwood_postnu63_expected_h(stage, terms, terms_size, value);
-    if (r.ok) memcpy(out, value, sizeof value);
+    if (r.ok) r = ironwood_postnu63_expected_h(stage, terms, terms_size, out);
     free(work);
     return r;
 }
