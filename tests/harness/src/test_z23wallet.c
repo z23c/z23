@@ -1699,6 +1699,14 @@ static void test_home_no_node(void)
     const struct gui_node *icon = node_of(&s, "status_icon");
     CHECK("[4] no node: critical icon and \"No Connection\"", icon && icon->style == GS_ICON_CRIT &&
           !strcmp(gui_ui_get(s.ui, "status.label"), "No Connection"));
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.have_chain = true;
+    s.m.chain.blocks = 0;
+    zw_home_publish(&s.m, s.ui, s.m.now_s);
+    CHECK("Connected genesis node with no wallet summary shows an unavailable balance",
+          !strcmp(gui_ui_get(s.ui, "home.private"), "\xE2\x80\x94") &&
+          !strcmp(gui_ui_get(s.ui, "home.total"), "Wallet balance unavailable") &&
+          !strcmp(gui_ui_get(s.ui, "home.qualifier"), "The connected node has not reported a wallet balance."));
     scene_free(&s);
 }
 

@@ -323,6 +323,11 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     enum hero_state hs = hero_state(m, now_s);
     if (hs == HERO_UNAVAILABLE) {
         gui_ui_set(ui, "home.private", DASH);
+        if (m->conn == ZW_CONN_ONLINE) {
+            gui_ui_set(ui, "home.total", "Wallet balance unavailable");
+            gui_ui_set(ui, "home.qualifier", "The connected node has not reported a wallet balance.");
+            return;
+        }
         gui_ui_set(ui, "home.total", "Balance unavailable until the node is connected");
         gui_ui_set(ui, "home.qualifier", "Your funds are not affected. The balance is shown once the wallet is "
                    "connected to its node.");
