@@ -61,6 +61,16 @@ Exercise a branch with 19 signals and a branch with 18 over the same 20 heights.
 
 A profile that activates the Sapling net-deposit freeze needs an available exit path for existing holders. Require the Ironwood verifier before activating a mixed-pool migration. Pre-fund test notes before the switch. The per-transaction balance rule, change handling and protected miner rewards are specified in the [Sapling deposit proposal](SAPLING_DEPOSIT_UPGRADE.md).
 
+## Qualifying the block header for public v6 mining
+
+ZClassic beta15 verifies that the header's final Sapling root equals the root computed from the block. Zcash ZIP 244 commits to a light-client history root and a transaction authorizing-data root in its header. ZIP 229 carries v6 authorizing data, including the applicable shielded anchors, into that commitment. The txid Merkle root alone cannot distinguish every change to those bytes. [Beta15 block validation](https://github.com/ZClassicCommunity/zclassic/blob/c003d1a77c0b42294e817dc436813f5880a190a4/src/main.cpp#L2861) · [ZIP 244 block header changes](https://zips.z.cash/zip-0244#block-header-changes) · [ZIP 229 block commitments](https://zips.z.cash/zip-0229#block-commitments)
+
+Before enabling public v6 mining, pin how the trial commits to authorizing data and preserves Sapling frontier verification. Specify the header field or commitment location, encoding, activation boundary and treatment of legacy transactions in mixed blocks. A private fixture or a root returned by RPC establishes no public activation rule. The native authorizing-data root routine can supply the digest for comparison.
+
+<!-- claim: symbol-present ironwood_auth_data_root engine/services/include/services/ironwood_auth_data_root.h # native root for the qualification vector -->
+
+Publish a mixed v4/v6 block and its independently computed Sapling root, txid Merkle root, authorizing-data root and serialized header. Include a second fully authorized transaction encoding with the same txid and different authorizing data if the chosen profile permits one. With the original header retained, both reference clients must reject the mismatched commitment even when transaction proofs and signatures verify. Exercise template production, block admission, replay and a reorganization across activation. Historical blocks must continue to satisfy the beta15 Sapling check.
+
 ## C23 implementation and verification sequence
 
 - **Dedicated network profile.** Extend network selection, bootstrap, storage isolation and node status. Land the profile with readiness gating until it can actually validate Ironwood. Run existing mainnet, testnet and regtest goldens and explicit cross-network refusal tests.
