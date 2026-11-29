@@ -70,6 +70,11 @@ static enum zw_err parse_envelope(const char *method, struct zw_buf *reply, stru
         const struct json_value *c = json_get(err, "code"), *m = json_get(err, "message");
         set_err(e, ZW_ERR_RPC, c ? (int)json_get_int(c) : 0,
                 m && m->type == JSON_STR ? json_get_str(m) : "");
+        if (e->code == -32601) {
+            size_t len = strspn(method, "abcdefghijklmnopqrstuvwxyz0123456789_");
+            const char *name = len && len < 48 && !method[len] ? method : "the requested method";
+            snprintf(e->message, sizeof(e->message), "RPC -32601: the node does not support %s.", name);
+        }
         out = ZW_ERR_RPC;
     } else if (!res) {
         set_err(e, ZW_ERR_BAD_REPLY, 0, method);

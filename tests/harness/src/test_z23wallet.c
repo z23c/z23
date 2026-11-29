@@ -421,6 +421,9 @@ static void test_rpc_conf(void)
     CHECK("[27] getwalletsummary [0] is asked first and parsed", zw_query_run(n.rpc, ZW_Q_WALLET, &res) == ZW_OK &&
           res.wallet.spendable == 1250000000 && res.wallet.total == 1590000000 && zw_mock_saw(n.mock, "\"getwalletsummary\",\"params\":[0]"));
     json_init(&r);
+    CHECK("A missing status method names the unsupported RPC",
+          zw_rpc_call(n.rpc, "z_getoperationstatus", "[]", &r, &e) == ZW_ERR_RPC &&
+          e.code == -32601 && !strcmp(e.message, "RPC -32601: the node does not support z_getoperationstatus."));
     unsigned before = zw_mock_request_count(n.mock);
     /* z_sendmany is on the allowlist for the Send runner (z23wallet_send); a
      * call off the list, such as sendtoaddress, is refused here. */
