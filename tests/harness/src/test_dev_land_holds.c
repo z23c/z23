@@ -2546,7 +2546,12 @@ static int dlx_train_unheld_head_case(void)
             if (json_get_int(json_get(&queued->children[i], "seq")) == 1)
                 held = &queued->children[i];
         ASSERT(held && json_get_bool(json_get(held, "publication_hold")));
-        ASSERT_STR_EQ(dlx_jstr(held, "train_intent"), "");
+        const struct json_value *intent = json_get(held, "train_intent");
+        const struct json_value *commit = json_get(held, "train_commit");
+        ASSERT(intent && intent->type == JSON_STR);
+        ASSERT_STR_EQ(json_get_str(intent), "");
+        ASSERT(commit && commit->type == JSON_STR);
+        ASSERT_STR_EQ(json_get_str(commit), "");
         dlx_end(&c);
         PASS();
     } _test_next:;
@@ -2554,22 +2559,56 @@ static int dlx_train_unheld_head_case(void)
     return failures;
 }
 
+/* Submit the joinable row after the held head was picked, but before its
+ * train is formed. This makes both picker precedence and the guard observable. */
+static void dlx_train_solo_arrival(struct dlx_rig *rig, const char *tip,
+                                   int ready[2], int release[2])
+{
+    char marker = 0;
+    (void)alarm(120);
+    (void)close(ready[1]);
+    (void)close(release[0]);
+    bool ok = read(ready[0], &marker, 1) == 1 && marker == 'R';
+    zcl_native_dev_land_test_pick_barrier(-1, -1);
+    if (ok) ok = dlx_qp_submit(rig, tip, 2);
+    if (write(release[1], "G", 1) != 1) ok = false;
+    _exit(ok ? 0 : 1);
+}
+
 static int dlx_train_held_solo_case(void)
 {
     int failures = 0;
-    TEST("land: enabled train proves the only held row solo") {
+    int ready[2] = {-1, -1}, release[2] = {-1, -1}, status = 0;
+    pid_t child = -1;
+    TEST("land: the only held row starts solo although a joinable row is queued") {
         struct dlx_rig rig;
         struct dlx_call c;
+        char later[64];
         dlx_isolate("picker_train_held_solo");
         ASSERT(dlx_rig_make(&rig, "picker_train_held_solo_rig"));
+        ASSERT(dlx_qp_branch(&rig, "picker-solo-b", "b.txt", "b\n", NULL, NULL, later));
         ASSERT(setenv("ZCL_LAND_PROOF_STUB", "running", 1) == 0);
         ASSERT(setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1) == 0);
         ASSERT(setenv("ZCL_LAND_TRAIN_WIDTH", "3", 1) == 0);
         ASSERT(dlx_qp_submit(&rig, rig.tip, 1));
         dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 1);
         ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        ASSERT(dlx_pick_barrier_open(ready, release));
+        zcl_native_dev_land_test_pick_barrier(ready[1], release[0]);
+        child = fork();
+        ASSERT(child >= 0);
+        if (child == 0) dlx_train_solo_arrival(&rig, later, ready, release);
+        (void)close(ready[0]); ready[0] = -1;
+        (void)close(release[1]); release[1] = -1;
         dlx_begin(&c, "step");
-        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        bool ran = dlx_run(&c) && dlx_ok(&c);
+        zcl_native_dev_land_test_pick_barrier(-1, -1);
+        (void)close(ready[1]); ready[1] = -1;
+        (void)close(release[0]); release[0] = -1;
+        pid_t waited = dlx_wait_child(child, &status);
+        child = -1;
+        ASSERT(waited > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        ASSERT(ran);
         ASSERT_STR_EQ(dlx_str(&c, "state"), "started");
         ASSERT_EQ(dlx_int(&c, "seq"), 1);
         ASSERT(json_get(&c.reply.data, "train_members") == NULL); dlx_end(&c);
@@ -2579,9 +2618,26 @@ static int dlx_train_held_solo_case(void)
         ASSERT(flight && json_get_int(json_get(flight, "seq")) == 1);
         ASSERT(json_get_bool(json_get(flight, "publication_hold")));
         ASSERT(!members || members->num_children == 0);
+        const struct json_value *queued = dlx_arr(&c, "queued");
+        ASSERT(queued && queued->num_children == 1);
+        const struct json_value *joinable = &queued->children[0];
+        ASSERT_EQ(json_get_int(json_get(joinable, "seq")), 2);
+        ASSERT(!json_get_bool(json_get(joinable, "publication_hold")));
+        const struct json_value *intent = json_get(joinable, "train_intent");
+        const struct json_value *commit = json_get(joinable, "train_commit");
+        ASSERT(intent && intent->type == JSON_STR);
+        ASSERT_STR_EQ(json_get_str(intent), "");
+        ASSERT(commit && commit->type == JSON_STR);
+        ASSERT_STR_EQ(json_get_str(commit), "");
         dlx_end(&c);
         PASS();
     } _test_next:;
+    zcl_native_dev_land_test_pick_barrier(-1, -1);
+    for (size_t i = 0; i < 2; i++) {
+        if (ready[i] >= 0) (void)close(ready[i]);
+        if (release[i] >= 0) (void)close(release[i]);
+    }
+    if (child > 0) (void)waitpid(child, NULL, 0);
     dlx_restore();
     return failures;
 }
