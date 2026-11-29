@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Purpose: silent deterministic AudioQueue adapter lifecycle and PCM test. */
 #include "audio/playback.h"
+#include "base/safe_alloc.h"
 #include "platform/clock.h"
 #include "audioqueue_fake.h"
 #include <Block.h>
@@ -37,7 +38,7 @@ OSStatus aq_fake_new(AudioQueueRef *out, const AudioStreamBasicDescription *fmt,
 {
     (void)flags;
     if (fmt->mChannelsPerFrame != 1 || fmt->mBitsPerChannel != 16 || !serial || !callback) return -1;
-    struct fake_queue *q = calloc(1, sizeof(*q));
+    struct fake_queue *q = zcl_calloc(1, sizeof(*q), "audio.fake.queue");
     if (!q) return -1;
     q->serial = serial; q->callback = Block_copy(callback); current = q; *out = (AudioQueueRef)q;
     return noErr;
@@ -46,9 +47,9 @@ OSStatus aq_fake_allocate(AudioQueueRef queue, UInt32 size, AudioQueueBufferRef 
 {
     struct fake_queue *q = (void *)queue;
     if (q->allocated_count == 3) return -1;
-    AudioQueueBufferRef b = calloc(1, sizeof(*b));
+    AudioQueueBufferRef b = zcl_calloc(1, sizeof(*b), "audio.fake.buffer");
     if (!b) return -1;
-    void *data = calloc(1, size);
+    void *data = zcl_calloc(1, size, "audio.fake.data");
     if (!data) { free(b); return -1; }
     const AudioQueueBuffer initial = {.mAudioData = data, .mAudioDataBytesCapacity = size};
     memcpy(b, &initial, sizeof(initial));
@@ -137,7 +138,7 @@ static int test_bulk_and_drain(void)
     CHECK(!zapp_player_open(&p, 15999, error, sizeof(error)));
     CHECK(zapp_player_open(&p, 16000, error, sizeof(error)) && zapp_player_rate(p) == 16000);
     size_t count = 16000u * 20u;
-    int16_t *samples = malloc(count * sizeof(*samples));
+    int16_t *samples = zcl_malloc(count * sizeof(*samples), "audio.fake.samples");
     CHECK(samples != NULL);
     for (size_t i = 0; i < count; ++i) samples[i] = (int16_t)(i % 127);
     CHECK(zapp_player_write(p, samples, count, NULL, error, sizeof(error)));
@@ -151,10 +152,13 @@ static int test_bulk_and_drain(void)
     CHECK(strcmp(error, "Playback cancelled.") == 0);
     struct fake_queue *q = current;
     struct worker w = {.player = p, .drain = true};
-    pthread_t thread;
-    CHECK(pthread_create(&thread, NULL, finish, &w) == 0);
+    dispatch_group_t group = dispatch_group_create();
+    CHECK(group != NULL);
+    struct worker *worker = &w;
+    dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ (void)finish(worker); });
     for (unsigned i = 0; i < 625; ++i) CHECK(pump(q));
-    CHECK(pthread_join(thread, NULL) == 0 && w.ok);
+    CHECK(dispatch_group_wait(group, DISPATCH_TIME_FOREVER) == 0 && w.ok);
+    dispatch_release(group);
     CHECK(frames_seen == count && mismatch_seen == 0);
     free(samples);
     return 0;
@@ -210,22 +214,39 @@ static int test_refill_at_last_completion(void)
     wrote = dispatch_semaphore_create(0);
     CHECK(entered && proceed && wrote);
     atomic_store(&block_callback, true);
-    pthread_t pump_worker, producer;
-    CHECK(pthread_create(&pump_worker, NULL, pump_thread, q) == 0);
+    dispatch_group_t group = dispatch_group_create();
+    CHECK(group != NULL);
+    dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ (void)pump_thread(q); });
     CHECK(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2000000000)) == 0);
     struct refill_worker w = {.player = p};
     atomic_store(&signal_writes, true);
-    CHECK(pthread_create(&producer, NULL, refill, &w) == 0);
+    struct refill_worker *worker = &w;
+    dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ (void)refill(worker); });
     CHECK(dispatch_semaphore_wait(wrote, dispatch_time(DISPATCH_TIME_NOW, 2000000000)) == 0);
     dispatch_semaphore_signal(proceed);
-    CHECK(pthread_join(pump_worker, NULL) == 0);
-    CHECK(pthread_join(producer, NULL) == 0 && w.ok);
+    CHECK(dispatch_group_wait(group, DISPATCH_TIME_FOREVER) == 0 && w.ok);
+    dispatch_release(group);
     CHECK(q->starts == 2 && q->count == 1);
     atomic_store(&signal_writes, false);
     atomic_store(&block_callback, false);
     CHECK(pump(q));
     CHECK(zapp_player_close(p, false, NULL, error, sizeof(error)));
     dispatch_release(entered); dispatch_release(proceed); dispatch_release(wrote);
+    return 0;
+}
+
+static int test_allocation_failures(void)
+{
+    struct zapp_player *p = NULL;
+    char error[128];
+    zcl_alloc_fault_fail_next("audio.player");
+    bool opened = zapp_player_open(&p, 16000, error, sizeof(error));
+    zcl_alloc_fault_clear();
+    CHECK(!opened && p == NULL && current == NULL);
+    zcl_alloc_fault_fail_next("audio.ring");
+    opened = zapp_player_open(&p, 16000, error, sizeof(error));
+    zcl_alloc_fault_clear();
+    CHECK(!opened && p == NULL && current == NULL);
     return 0;
 }
 
@@ -262,17 +283,19 @@ static int test_close_waits_for_callback(void)
     entered = dispatch_semaphore_create(0); proceed = dispatch_semaphore_create(0);
     CHECK(entered && proceed);
     atomic_store(&block_callback, true);
-    pthread_t pump_worker, close_worker;
-    CHECK(pthread_create(&pump_worker, NULL, pump_thread, q) == 0);
+    dispatch_group_t group = dispatch_group_create();
+    CHECK(group != NULL);
+    dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ (void)pump_thread(q); });
     CHECK(dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 2000000000)) == 0);
     struct worker w = {.player = p, .drain = false};
     atomic_store(&stop_calls, 0);
-    CHECK(pthread_create(&close_worker, NULL, finish, &w) == 0);
+    struct worker *worker = &w;
+    dispatch_group_async(group, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{ (void)finish(worker); });
     struct timespec delay = {.tv_nsec = 100000000}; nanosleep(&delay, NULL);
     CHECK(atomic_load(&stop_calls) == 0);
     dispatch_semaphore_signal(proceed);
-    CHECK(pthread_join(pump_worker, NULL) == 0);
-    CHECK(pthread_join(close_worker, NULL) == 0 && w.ok);
+    CHECK(dispatch_group_wait(group, DISPATCH_TIME_FOREVER) == 0 && w.ok);
+    dispatch_release(group);
     CHECK(atomic_load(&stop_calls) == 1);
     CHECK(!atomic_load(&stop_during_callback));
     atomic_store(&block_callback, false);
@@ -283,7 +306,8 @@ static int test_close_waits_for_callback(void)
 int main(void)
 {
     if (test_bulk_and_drain() || test_delayed_start_refill() ||
-        test_refill_at_last_completion() || test_failures_and_empty_close() ||
+        test_refill_at_last_completion() || test_allocation_failures() ||
+        test_failures_and_empty_close() ||
         test_close_waits_for_callback())
         return 1;
     puts("macOS playback fake: PASS");

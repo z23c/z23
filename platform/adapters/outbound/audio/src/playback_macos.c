@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Purpose: worker-owned AudioQueue implementation of bounded PCM playback. */
 #include "audio/playback.h"
+#include "base/safe_alloc.h"
 #include "platform/clock.h"
 
 #include <AudioToolbox/AudioToolbox.h>
@@ -155,7 +156,7 @@ bool zapp_player_open(struct zapp_player **player, int sample_rate,
     if (!player || sample_rate < 16000 || sample_rate > 48000)
         return notice(error, error_cap, "Audio is not available right now. Try again.");
     *player = NULL;
-    struct zapp_player *p = calloc(1, sizeof(*p));
+    struct zapp_player *p = zcl_calloc(1, sizeof(*p), "audio.player");
     if (!p) return notice(error, error_cap, "Audio is not available right now. Try again.");
     atomic_init(&p->head, 0);
     atomic_init(&p->tail, 0);
@@ -166,7 +167,7 @@ bool zapp_player_open(struct zapp_player **player, int sample_rate,
 
     p->rate = sample_rate;
     p->capacity = (size_t)sample_rate * QUEUE_SECONDS;
-    p->ring = calloc(p->capacity, sizeof(*p->ring));
+    p->ring = zcl_calloc(p->capacity, sizeof(*p->ring), "audio.ring");
     if (!p->ring) goto fail;
     AudioStreamBasicDescription format = {
         .mSampleRate = sample_rate, .mFormatID = kAudioFormatLinearPCM,

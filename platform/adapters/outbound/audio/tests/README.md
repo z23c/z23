@@ -14,6 +14,7 @@ devbuild --wait sh -c '
     platform/adapters/outbound/audio/src/playback_macos.c \
     platform/adapters/outbound/audio/tests/playback_macos_fake.c \
     platform/modules/platform/src/clock.c \
+    platform/modules/base/src/safe_alloc.c \
     -o "$1" && "$1"
 ' sh /absolute/path/to/disposable-test-binary
 ```
@@ -26,6 +27,6 @@ It does not prove behavior with a physical output device.
 For an app-owned macOS build, add `platform/adapters/outbound/audio/src/playback_macos.c`
 to the app's own source list, add `-Iplatform/adapters/outbound/audio/include -fblocks`
 to its compile flags, include `platform/modules/platform/include` and
-`platform/modules/util/include`, `platform/modules/base/include`, compile `platform/modules/platform/src/clock.c`,
+`platform/modules/util/include`, `platform/modules/base/include`, compile `platform/modules/platform/src/clock.c` and `platform/modules/base/src/safe_alloc.c`,
 and link with `-framework AudioToolbox`. This optional
 backend adds no node or app registry entry.
