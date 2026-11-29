@@ -1530,7 +1530,7 @@ static void test_reported_coin_units(void)
     scene_free(&s);
 }
 
-static void test_home_states(void)
+static void test_home_public_funds(void)
 {
     struct scene s = {0};
     model_from(&s.m, "home_public_funds", "hpub", ZW_PROFILE_AUTO);
@@ -1550,7 +1550,12 @@ static void test_home_states(void)
           before != zw_structure_key(&s.m, ZW_SCREEN_HOME) && node_of(&s, "h_fixit_text") &&
           !node_of(&s, "h_shield"));
     scene_free(&s);
-    memset(&s, 0, sizeof(s));
+}
+
+static void test_home_states(void)
+{
+    struct scene s = {0};
+    test_home_public_funds();
     model_from(&s.m, "home_empty", "hempty", ZW_PROFILE_AUTO);
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
     const struct gui_node *helper = node_of(&s, "h_hero_helper");
