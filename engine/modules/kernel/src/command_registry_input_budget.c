@@ -33,7 +33,7 @@
  * calls it to size the read frame, so validator and reader cannot drift
  * apart. */
 
-#include "kernel/command_registry.h"
+#include "command_registry_internal.h"
 
 /* Included for the *_MAX_WIRE_BYTES constants only — no contexts/commons/modules/vcs symbol is
  * referenced, so this adds no link edge. The include is what makes the
@@ -107,6 +107,47 @@ static size_t input_member_budget(const char *key, size_t key_len)
     return key_len + 4u + value_max;
 }
 
+/* Mirror the resident manifest wire bounds without importing service-layer code. */
+bool command_registry_confined_descriptor(const struct zcl_command_spec *spec,
+    const char *key, struct zcl_command_input_descriptor *out)
+{
+    static const char *const limits[] = {
+        "as_bytes", "cpu_seconds", "nproc", "nofile", "fsize_bytes"
+    };
+    if (strcmp(spec->path, "app.run.confined")) return false;
+    bool args = !strcmp(key, "args");
+    if (args || !strcmp(key, "read_paths") || !strcmp(key, "write_paths")) {
+        out->type = JSON_ARR;
+        out->max_items = 8;
+        out->item_max_bytes = args ? ZCL_COMMAND_INPUT_STR_MAX : 1023;
+        out->allows_empty_items = args;
+        return true;
+    }
+    bool timeout = !strcmp(key, "timeout_ms");
+    if (!timeout && !command_registry_key_in_set(key, limits, sizeof(limits) / sizeof(limits[0])))
+        return false;
+    out->type = JSON_INT;
+    out->minimum = timeout ? 1 : 0;
+    out->maximum = timeout ? 600000 : INT64_MAX;
+    return true;
+}
+
+/* Account for JSON escaping when a confined manifest carries full argv and
+ * filesystem grants. The descriptor also governs discovery and validation. */
+static size_t confined_member_budget(const struct zcl_command_spec *spec,
+                                     const char *key, size_t key_len)
+{
+    struct zcl_command_input_descriptor d;
+    size_t bytes = 2u + 6u * zcl_command_registry_input_str_max(key);
+    if (zcl_command_registry_input_descriptor(spec, key, &d)) {
+        if (d.type == JSON_ARR)
+            bytes = 2u + d.max_items * (6u * d.item_max_bytes + 3u);
+        else if (d.type == JSON_INT || d.type == JSON_BOOL)
+            bytes = 20u;
+    }
+    return key_len + 4u + bytes;
+}
+
 static size_t input_special_budget(
     const struct zcl_command_spec *spec)
 {
@@ -132,6 +173,7 @@ size_t zcl_command_registry_input_budget_bytes(
 {
     size_t special = input_special_budget(spec);
     if (special) return special;
+    bool confined = spec && spec->path && !strcmp(spec->path, "app.run.confined");
     size_t total = 3; /* '{', '}', NUL */
     const char *csv = spec ? spec->input_keys : NULL;
     char token[128];
@@ -141,7 +183,7 @@ size_t zcl_command_registry_input_budget_bytes(
         if (len > 0 && len < sizeof(token)) {
             memcpy(token, csv, len);
             token[len] = 0;
-            total += input_member_budget(token, len);
+            total += confined ? confined_member_budget(spec, token, len) : input_member_budget(token, len);
         }
         if (!end)
             break;

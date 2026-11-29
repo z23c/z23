@@ -504,6 +504,7 @@ struct zcl_command_input_descriptor {
     size_t min_items;
     size_t max_items;
     size_t item_max_bytes;
+    bool allows_empty_items;
     bool object_items;
     bool allows_string;
     const char *enum_values;

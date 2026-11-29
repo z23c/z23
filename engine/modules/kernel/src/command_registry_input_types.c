@@ -34,14 +34,14 @@ static bool cr_nonempty_str(const struct json_value *value, size_t max_len)
 }
 
 static bool cr_str_array(const struct json_value *value, size_t max_items,
-                         size_t max_len)
+                         size_t max_len, bool allow_empty)
 {
     if (value->type != JSON_ARR || value->num_children > max_items)
         return false;
     for (size_t j = 0; j < value->num_children; j++) {
         const struct json_value *item = &value->children[j];
         const char *text = json_get_str(item);
-        if (item->type != JSON_STR || !text || !text[0] || strlen(text) > max_len)
+        if (item->type != JSON_STR || !text || (!allow_empty && !text[0]) || strlen(text) > max_len)
             return false;
     }
     return true;
@@ -71,7 +71,7 @@ static bool cr_match_files(const char *key, const struct json_value *value,
         return false;
     *type_ok = value->type == JSON_STR && d.allows_string
         ? cr_nonempty_str(value, d.max_bytes)
-        : cr_str_array(value, d.max_items, d.item_max_bytes);
+        : cr_str_array(value, d.max_items, d.item_max_bytes, false);
     return true;
 }
 
@@ -131,7 +131,7 @@ static bool cr_match_arrays(const char *key, const struct json_value *value,
         return true;
     }
     if (command_registry_key_in_set(key, root_sets, sizeof(root_sets) / sizeof(root_sets[0]))) {
-        *type_ok = cr_str_array(value, 64u, 64u);
+        *type_ok = cr_str_array(value, 64u, 64u, false);
         return true;
     }
     return false;
@@ -1359,6 +1359,7 @@ bool zcl_command_registry_input_descriptor(
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!cr_descriptor_declared(spec, key)) return false;
+    if (command_registry_confined_descriptor(spec, key, out)) return true;
     if (cr_leaf_special_descriptor(spec, key, out)) return true;
     if (command_registry_dev_control_descriptor(spec, key, out)) return true;
     if (!strcmp(spec->path, "fleet.board.list") && !strcmp(key, "before_created_at")) {
@@ -1404,12 +1405,13 @@ static bool cr_object_array_ok(const struct zcl_command_input_descriptor *d,
     return true;
 }
 
-static bool cr_descriptor_array_ok(const char *key, const struct json_value *value,
+static bool cr_descriptor_array_ok(const struct json_value *value,
                                    const struct zcl_command_input_descriptor *d)
 {
     if (d->object_items) return cr_object_array_ok(d, value);
-    bool ok = false;
-    return cr_match_files(key, value, &ok) && ok;
+    if (value->type == JSON_STR && d->allows_string)
+        return cr_nonempty_str(value, d->max_bytes);
+    return cr_str_array(value, d->max_items, d->item_max_bytes, d->allows_empty_items);
 }
 
 static bool cr_descriptor_value_ok(const char *key,
@@ -1428,7 +1430,7 @@ static bool cr_descriptor_value_ok(const char *key,
     if (d->type == JSON_BOOL)
         return value->type == JSON_BOOL;
     if (d->type == JSON_ARR)
-        return cr_descriptor_array_ok(key, value, d);
+        return cr_descriptor_array_ok(value, d);
     return cr_default_string(key, value);
 }
 

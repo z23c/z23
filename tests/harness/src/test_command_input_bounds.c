@@ -1710,6 +1710,61 @@ static bool cib_json_shape(const char *path, const char *text)
     return ok;
 }
 
+static bool cib_confined_frame(void)
+{
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), "app.run.confined", NULL);
+    if (!spec) return false;
+    size_t cap = zcl_command_registry_input_budget_bytes(spec);
+    char *wire = malloc(cap), *arg = cib_fill(ZCL_COMMAND_INPUT_STR_MAX);
+    struct json_value array, input, parsed, item;
+    json_init(&item);
+    json_init(&array);
+    json_init(&input);
+    json_init(&parsed);
+    json_set_array(&array);
+    json_set_object(&input);
+    bool ok = wire && arg;
+    if (arg) memset(arg, 1, ZCL_COMMAND_INPUT_STR_MAX);
+    if (ok) json_set_str(&item, arg);
+    for (size_t i = 0; ok && i < 8; ++i) ok = json_push_back(&array, &item);
+    ok = ok && json_push_kv(&input, "args", &array);
+    size_t n = ok ? json_write(&input, wire, cap) : 0;
+    ok = n >= 8u * 6u * ZCL_COMMAND_INPUT_STR_MAX && n < cap &&
+         json_read(&parsed, wire, n) &&
+         zcl_command_registry_input_validate(spec, &parsed, NULL, 0);
+    json_free(&parsed);
+    json_free(&input);
+    json_free(&array);
+    json_free(&item);
+    free(arg);
+    free(wire);
+    return ok;
+}
+
+static int t_confined_manifest_inputs(void)
+{
+    int failures = 0;
+    const char *path = "app.run.confined";
+    CIB_CHECK("confined full escaped argument frame round trips", cib_confined_frame());
+    const char *valid[] = {
+        "{\"args\":[\"\",\"a b\"],\"read_paths\":[\"/input\"],\"write_paths\":[]}",
+        "{\"timeout_ms\":600000,\"as_bytes\":9223372036854775807,\"nproc\":0}",
+        "{\"cpu_seconds\":1,\"nofile\":3,\"fsize_bytes\":0}"
+    };
+    const char *invalid[] = {
+        "{\"args\":\"one\"}", "{\"read_paths\":[3]}", "{\"write_paths\":[\"\"]}",
+        "{\"args\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]}",
+        "{\"timeout_ms\":600001}", "{\"timeout_ms\":0}", "{\"as_bytes\":-1}",
+        "{\"nofile\":\"2\"}"
+    };
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i)
+        CIB_CHECK("confined manifest admitted", cib_json_shape(path, valid[i]));
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        CIB_CHECK("malformed confined manifest refused", !cib_json_shape(path, invalid[i]));
+    return failures;
+}
+
 static int t_discovery_transport_shapes(void)
 {
     int failures = 0;
@@ -2353,6 +2408,7 @@ int test_command_input_bounds(void)
     failures += t_moved_max_lines_bounds();
     failures += t_moved_required_discovery();
     failures += t_adopt_tasks_generation();
+    failures += t_confined_manifest_inputs();
     failures += t_resident_execution_grant();
     failures += t_execution_consent_scopes();
     failures += t_local_acceptance_boolean();

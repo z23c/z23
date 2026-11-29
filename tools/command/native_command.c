@@ -505,10 +505,10 @@ void zcl_native_handle_discover_search(
                             query ? query : "");
 }
 
-static bool schema_string_shape(struct json_value *shape, size_t max_bytes)
+static bool schema_string_shape(struct json_value *shape, size_t min_bytes, size_t max_bytes)
 {
     return json_push_kv_str(shape, "type", "string") &&
-           json_push_kv_int(shape, "min_bytes", 1) &&
+           json_push_kv_int(shape, "min_bytes", (int64_t)min_bytes) &&
            json_push_kv_int(shape, "max_bytes", (int64_t)max_bytes);
 }
 
@@ -522,14 +522,14 @@ static bool schema_array_shape(struct json_value *shape,
         json_push_kv_int(shape, "min_items", (int64_t)d->min_items) &&
         json_push_kv_int(shape, "max_items", (int64_t)d->max_items) &&
         (d->object_items ? json_push_kv_str(&item, "type", "object")
-                         : schema_string_shape(&item, d->item_max_bytes)) &&
+                         : schema_string_shape(&item, d->allows_empty_items ? 0 : 1, d->item_max_bytes)) &&
         json_push_kv(shape, "items", &item);
     json_free(&item);
     if (!ok || !d->allows_string)
         return ok;
     json_init(&item);
     json_set_object(&item);
-    ok = schema_string_shape(&item, d->max_bytes) &&
+    ok = schema_string_shape(&item, 1, d->max_bytes) &&
          json_push_kv(shape, "also_accepts", &item);
     json_free(&item);
     return ok;
@@ -550,7 +550,7 @@ static bool schema_known_shape(struct json_value *shape,
     case JSON_ARR:
         return schema_array_shape(shape, d);
     case JSON_STR:
-        return schema_string_shape(shape, d->max_bytes) &&
+        return schema_string_shape(shape, 1, d->max_bytes) &&
                (!d->enum_values || json_push_kv_str(shape, "enum_values_csv",
                                                     d->enum_values));
     default:

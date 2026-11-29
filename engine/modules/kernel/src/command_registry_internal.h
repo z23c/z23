@@ -21,6 +21,10 @@
 extern "C" {
 #endif
 
+/* Defined in command_registry_input_budget.c. */
+bool command_registry_confined_descriptor(const struct zcl_command_spec *spec,
+    const char *key, struct zcl_command_input_descriptor *out);
+
 /* ── command_registry_devagent_input.c ─────────────────────────────────
  * The dev-agent arm of zcl_command_registry_input_validate()'s per-key
  * type rules. */
