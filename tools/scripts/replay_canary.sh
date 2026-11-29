@@ -1075,70 +1075,8 @@ run_live() {
     local deadline=$(( START_TS + budget ))
     wait_for_bg "$deadline"
 
-    # Tip-convergence wait (live tracks): bg COMPLETE only proves the
-    # re-verification walk finished over the locally-derived extent — with a
-    # live oracle peer dialed, the node can still be folding post-seed
-    # bodies when the walk ends (2026-08-01 anchor run: bg started at the
-    # seed floor 3202072 while the oracle tip was ~3204600; the walk
-    # completed over a ~2-block extent and the verdict would have FAILed
-    # crossnode_height had the UC-probe watchdog not fired first). The
-    # crossnode gate demands EXACT tip equality, so wait until the node has
-    # caught the oracle's tip before probing. node_tip >= zd_tip (not ==):
-    # the oracle keeps mining and the node chases via P2P within seconds,
-    # so "caught up at sample time" is the achievable condition. Same hard
-    # budget as the bg wait; a node that never converges pages
-    # budget_exceeded, never a silent pass.
-    #
-    # BOTH sides are sampled via gettxoutsetinfo height, NOT getblockcount:
-    # the node's public tip is finalize-lagged — it reports exactly one
-    # block below its coins tip PERSISTENTLY (a block is only exposed after
-    # the next block's finalize), so getblockcount(node) >=
-    # getblockcount(zd) is structurally impossible against a still-mining
-    # oracle (2026-08-02 anchor run: node getblockcount=3202299 vs
-    # zd=3202300 held for 60+s while gettxoutsetinfo on BOTH reported
-    # height=3202300 with identical bestblock — the node WAS at tip, the
-    # probe was lying). gettxoutsetinfo height is the coins tip (==
-    # reducer_frontier hstar) and the commitment is cached: ~1 s per call
-    # on both sides, cheap enough to poll.
-    while :; do
-        if [ -n "${ISO_NODE_PID:-}" ] && ! kill -0 "$ISO_NODE_PID" 2>/dev/null; then
-            ELAPSED=$(( $(date +%s) - START_TS ))
-            R_BGSTATE="exited"; fail "node_exited_unexpectedly"
-        fi
-        local n_tip z_raw z_tip
-        n_tip="$(json_num "$(iso_rpc gettxoutsetinfo)" height)"
-        z_raw="$(ZCL_DATADIR="$SRC_DATADIR" ZCL_RPCPORT="$ZD_RPC" "$ISO_RPC_BIN" gettxoutsetinfo 2>/dev/null || true)"
-        # Both RPCs return the gettxoutsetinfo object; "height" is unique
-        # enough to grep flat in both.
-        z_tip="$(json_num "$z_raw" height)"
-        if [ -n "$n_tip" ] && [ -n "$z_tip" ] && [ "$n_tip" -ge "$z_tip" ]; then
-            break
-        fi
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            R_BGSTATE="timeout"
-            SD="$(timeout_sd "$(iso_rpc validationstatus)")"
-            DIAG="$(iso_rpc getsyncdiag)"; UC="$(iso_rpc getutxocommitment)"
-            TX="$(iso_rpc gettxoutsetinfo)"
-            ZD_DATADIR="$SRC_DATADIR" ZD="$(ZCL_DATADIR="$SRC_DATADIR" ZCL_RPCPORT="$ZD_RPC" "$ISO_RPC_BIN" gettxoutsetinfo 2>/dev/null || true)"
-            evaluate_verdict
-        fi
-        sleep 15
-    done
-
-    # Terminal state reached — collect every probe blob, then evaluate.
-    # Probe binding: the verdict's crossnode tier compares TX (node
-    # gettxoutsetinfo) against ZD (oracle gettxoutsetinfo) and the exact
-    # tier compares UC (node commitment) against LEG (oracle chainstate
-    # hashed through this binary's frozen fold) — so TX, ZD and UC must be
-    # sampled at the SAME tip. The old fixed order (SD,DIAG,UC,TX,ZD,LEG)
-    # spread them ~5+ s apart; with a live oracle mining 36-137 s blocks a
-    # fresh block could land between UC and TX/ZD and false-FAIL the
-    # height binds. Sample TX→ZD→UC→LEG back-to-back (~1 s each,
-    # commitment-cached) in a retry loop until the three heights agree —
-    # that window fits inside any single block gap. LEG skew (its best
-    # block lags the live tip between compactions) remains a SKIP of the
-    # exact tier by design, not a FAIL. SD/DIAG are diagnostic-only and
-    # unbound — taken once, after the loop.
+    # Bind both coin tips and the node commitment to the same height.
+    # The reference fold may still report skew; the exact gate handles it.
     while :; do
         if [ -n "${ISO_NODE_PID:-}" ] && ! kill -0 "$ISO_NODE_PID" 2>/dev/null; then
             ELAPSED=$(( $(date +%s) - START_TS ))
