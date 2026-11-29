@@ -460,32 +460,6 @@ static void fb_op_wiki_write(struct node_db *ndb, const struct json_value *in,
         fb_error(result, "WIKI_OUTCOME_UNKNOWN", "mutation committed but receipt projection failed; reconcile the same request key");
 }
 
-static void fb_op_show(struct node_db *ndb, const struct json_value *in,
-                       struct json_value *result)
-{
-    uint8_t id[32];
-    const char *hex = fb_str(in, "id", NULL);
-    if (!hex || !fleet_board_id_from_hex(hex, id)) {
-        fb_error(result, "BAD_ID", "id must be a 64-character post id");
-        return;
-    }
-    struct db_fleet_board_post row;
-    enum fleet_board_lookup_status lookup = db_fleet_board_post_lookup_checked(ndb, id, &row);
-    if (lookup == FLEET_BOARD_LOOKUP_ERROR) {
-        fb_error(result, "BOARD_READ_FAILED", "the local board post could not be read; inspect node storage logs");
-        return;
-    }
-    if (lookup == FLEET_BOARD_LOOKUP_ABSENT) {
-        fb_error(result, "NOT_FOUND", "no post with that id is held here");
-        return;
-    }
-    json_set_object(result);
-    if (!json_push_kv_bool(result, "ok", true) ||
-        !fb_render_post_fields(result, &row, true))
-        fb_error(result, "READ_PROJECTION_FAILED",
-                 "cannot faithfully construct the post; retry the read");
-}
-
 /* ── fleet_page: FLEET-scope posts in this store's arrival order ─────────
  *
  * The local reader's twin of the paired pull: the same arrival-ordered page

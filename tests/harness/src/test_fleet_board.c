@@ -3557,6 +3557,47 @@ static int test_fleet_board_rpc_show_projection(void)
     return failures;
 }
 
+static int test_fleet_board_rpc_show_store_offset(void)
+{
+    int failures = 0;
+    TEST("fleet board: show reports signed-to-local-store clock differences") {
+        struct fb_rpc_fixture f;
+        struct fleet_board_post post;
+        struct json_value input, out;
+        uint8_t seed[32], pk[32];
+        int64_t now = 1000000;
+        ASSERT(fb_rpc_fixture_open(&f, "rpc-show-store-offset"));
+        fb_test_identity(7, seed, pk);
+        for (int i = 0; i < 3; ++i) {
+            char text[40], id[65];
+            (void)snprintf(text, sizeof(text), "clock witness %d", i);
+            fb_test_compose(&post, FLEET_BOARD_KIND_NOTE, "clock", text,
+                            (uint64_t)now, 3600);
+            ASSERT_EQ(fleet_board_post_sign(&post, seed, pk), FLEET_BOARD_OK);
+            int64_t stored = i == 0 ? now + 25 : i == 1 ? now - 25 : now;
+            ASSERT_EQ(db_fleet_board_post_ingest(&f.db, &post, stored, NULL), FLEET_BOARD_OK);
+            if (i == 2)
+                ASSERT(node_db_exec(&f.db, "UPDATE fleet_board_posts SET received_at=0 "
+                                           "WHERE text='clock witness 2'"));
+            fleet_board_id_to_hex(post.id, id);
+            json_init(&input); json_set_object(&input); json_init(&out);
+            ASSERT(json_push_kv_str(&input, "op", "show"));
+            ASSERT(json_push_kv_str(&input, "id", id));
+            ASSERT(fb_rpc_call(&f, &input, &out));
+            ASSERT(json_get_bool(json_get(&out, "ok")));
+            const struct json_value *offset = json_get(&out, "created_to_local_store_s");
+            ASSERT(offset != NULL);
+            if (i == 2) ASSERT(offset->type == JSON_NULL);
+            else { ASSERT(offset->type == JSON_INT); ASSERT_EQ(json_get_int(offset), i == 0 ? 25 : -25); }
+            json_free(&out); json_free(&input);
+        }
+        fb_rpc_fixture_close(&f);
+        ASSERT(test_rm_rf_recursive(f.dir) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_fleet_board_rpc_scope_default(void)
 {
     int failures = 0;
@@ -18923,6 +18964,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_list_budget();
     failures += test_fleet_board_rpc_scope_default();
     failures += test_fleet_board_rpc_show_projection();
+    failures += test_fleet_board_rpc_show_store_offset();
     failures += test_fleet_board_rpc_incomplete_list();
     failures += test_fleet_board_rpc_show_read_failure();
     failures += test_fleet_board_keyset_pages();

@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: Bounded resident fleet board list RPC and page rendering. */
+ * purpose: Resident fleet board list and exact-post read RPCs. */
 #include "boot_fleet_board_rpc_internal.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -8,6 +8,50 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Signed creation is supplied by the author; storage time is this node's
+ * clock. The difference is descriptive and may be negative under clock skew. */
+static bool fb_show_store_offset(struct json_value *result,
+                                 const struct db_fleet_board_post *row)
+{
+    struct json_value offset;
+    json_init(&offset);
+    if (row->post.created_at > 0 && row->post.created_at <= INT64_MAX &&
+        row->received_at > 0)
+        json_set_int(&offset, row->received_at - (int64_t)row->post.created_at);
+    else
+        json_set_null(&offset);
+    bool ok = json_push_kv(result, "created_to_local_store_s", &offset);
+    json_free(&offset);
+    return ok;
+}
+
+void fb_op_show(struct node_db *ndb, const struct json_value *in,
+                struct json_value *result)
+{
+    uint8_t id[32];
+    const char *hex = fb_str(in, "id", NULL);
+    if (!hex || !fleet_board_id_from_hex(hex, id)) {
+        fb_error(result, "BAD_ID", "id must be a 64-character post id");
+        return;
+    }
+    struct db_fleet_board_post row;
+    enum fleet_board_lookup_status lookup = db_fleet_board_post_lookup_checked(ndb, id, &row);
+    if (lookup == FLEET_BOARD_LOOKUP_ERROR) {
+        fb_error(result, "BOARD_READ_FAILED", "the local board post could not be read; inspect node storage logs");
+        return;
+    }
+    if (lookup == FLEET_BOARD_LOOKUP_ABSENT) {
+        fb_error(result, "NOT_FOUND", "no post with that id is held here");
+        return;
+    }
+    json_set_object(result);
+    if (!json_push_kv_bool(result, "ok", true) ||
+        !fb_render_post_fields(result, &row, true) ||
+        !fb_show_store_offset(result, &row))
+        fb_error(result, "READ_PROJECTION_FAILED",
+                 "cannot faithfully construct the post; retry the read");
+}
 bool fb_render_list(struct json_value *result,
                            const struct db_fleet_board_post *rows, int n)
 {

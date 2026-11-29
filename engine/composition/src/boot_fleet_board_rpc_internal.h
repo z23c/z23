@@ -9,6 +9,8 @@ struct node_db;
 struct db_fleet_board_post;
 struct boot_fleet_board_observation;
 void fb_error(struct json_value *result, const char *code, const char *message);
+void fb_op_show(struct node_db *ndb, const struct json_value *in,
+                struct json_value *result);
 void fb_unknown_op(struct json_value *result, const char *op);
 /* The op names rpc_fleet_board dispatches (boot_fleet_board_ops.c). */
 bool boot_fleet_board_op_known(const char *op);

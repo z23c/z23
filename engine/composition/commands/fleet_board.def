@@ -161,7 +161,11 @@ ZCL_COMMAND_READY_READ(
     "fleet.board.show", "fleet.board", "",
     "Show one post by id",
     "One whole post — its kind, host, agent, text, any ref or receipt it "
-    "carries, and this node's local arrival order for it. An id this node has "
+    "carries, and this node's local arrival order for it. created_to_local_store_s "
+    "is this node's storage time minus the author's signed creation time, or "
+    "null if either is unavailable. Clocks can differ and the author may supply "
+    "the creation time, so it is not sender-store latency or an agent ACK. "
+    "An id this node has "
     "never received is reported as not held here, which is a statement about "
     "this node, not about the post.", 0,
     "board,show,post,id",
