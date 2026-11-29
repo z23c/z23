@@ -564,6 +564,45 @@ static void relay_reorg_before_recheck(void *ctx)
     zcl_mutex_unlock(&f->ms->cs_main);
 }
 
+static bool check_private_relay_binding(struct connman *cm,
+    struct chain_activation_controller *ctl, struct p2p_node *peer,
+    enum chain_research_profile profile)
+{
+    const struct chain_research_descriptor *other = chain_research_profile_get(
+        profile == CHAIN_RESEARCH_IRONWOOD ? CHAIN_RESEARCH_IRONWOOD_RELEASE2 : CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_params *selected = ctl->params;
+    private_applied_relay_test_evidence(true);
+    ctl->params = other ? other->chain : NULL;
+    bool mismatched = other && peer && private_applied_relay_check(ctl, cm) &&
+                      peer->inventory_to_send_count == 0;
+    ctl->params = selected;
+    const struct chain_params *network = cm->params;
+    cm->params = other ? other->chain : NULL;
+    mismatched = mismatched && !private_applied_relay_check(ctl, cm) &&
+                 peer->inventory_to_send_count == 0;
+    cm->params = network;
+    return mismatched;
+}
+
+static bool check_private_relay_profile(struct connman *cm,
+    struct chain_activation_controller *ctl, struct p2p_node *peer,
+    struct relay_reorg_fixture *f, enum chain_research_profile profile)
+{
+    bool mismatched = check_private_relay_binding(cm, ctl, peer, profile);
+    private_applied_relay_test_evidence(false);
+    bool withheld = mismatched && !private_applied_relay_check(ctl, cm) &&
+                    peer->inventory_to_send_count == 0;
+    private_applied_relay_test_evidence(true);
+    private_applied_relay_test_before_recheck(relay_reorg_before_recheck, f);
+    bool ok = withheld && !private_applied_relay_check(ctl, cm) && f->moved &&
+              peer->inventory_to_send_count == 0;
+    private_applied_relay_test_before_recheck(NULL, NULL);
+    return ok && private_applied_relay_check(ctl, cm) &&
+           peer->inventory_to_send_count == 1 &&
+           uint256_eq(&peer->inventory_to_send[0].hash, &f->replacement->hashBlock) &&
+           private_applied_relay_check(ctl, cm) && peer->inventory_to_send_count == 1;
+}
+
 static bool check_private_relay_reorg_child(enum chain_research_profile profile)
 {
     const struct active_chain_authority authority = {
@@ -596,32 +635,8 @@ static bool check_private_relay_reorg_child(enum chain_research_profile profile)
         struct p2p_node *peer = add_test_peer(&cm, 203, 0, 113, 9,
                                                PEER_HANDSHAKE_COMPLETE,
                                                false, false);
-        const struct chain_research_descriptor *other = chain_research_profile_get(
-            profile == CHAIN_RESEARCH_IRONWOOD ? CHAIN_RESEARCH_IRONWOOD_RELEASE2 : CHAIN_RESEARCH_IRONWOOD);
-        const struct chain_params *selected = ctl.params;
-        private_applied_relay_test_evidence(true);
-        ctl.params = other ? other->chain : NULL;
-        bool mismatched = other && private_applied_relay_check(&ctl, &cm) &&
-                          peer && peer->inventory_to_send_count == 0;
-        ctl.params = selected;
-        const struct chain_params *network = cm.params;
-        cm.params = other ? other->chain : NULL;
-        mismatched = mismatched && !private_applied_relay_check(&ctl, &cm) &&
-                     peer->inventory_to_send_count == 0;
-        cm.params = network;
-        private_applied_relay_test_evidence(false);
-        bool withheld = mismatched && !private_applied_relay_check(&ctl, &cm) &&
-                        peer->inventory_to_send_count == 0;
         struct relay_reorg_fixture f = { &ms, &replacement, false };
-        private_applied_relay_test_evidence(true);
-        private_applied_relay_test_before_recheck(relay_reorg_before_recheck, &f);
-        ok = withheld && !private_applied_relay_check(&ctl, &cm) && f.moved &&
-             peer->inventory_to_send_count == 0;
-        private_applied_relay_test_before_recheck(NULL, NULL);
-        ok = ok && private_applied_relay_check(&ctl, &cm) &&
-             peer->inventory_to_send_count == 1 &&
-             uint256_eq(&peer->inventory_to_send[0].hash, &replacement.hashBlock) &&
-             private_applied_relay_check(&ctl, &cm) && peer->inventory_to_send_count == 1;
+        ok = check_private_relay_profile(&cm, &ctl, peer, &f, profile);
         private_applied_relay_reset();
         connman_free(&cm);
     }
