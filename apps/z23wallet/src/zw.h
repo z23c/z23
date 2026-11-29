@@ -139,10 +139,12 @@ struct zw_chain {
 };
 struct zw_net { int64_t connections, inbound, outbound, version; char subversion[64]; };
 struct zw_info { int64_t connections, version, solps; bool has_solps; };
+enum zw_ownership_coverage { ZW_OWNERSHIP_UNKNOWN, ZW_OWNERSHIP_UNOBSERVED, ZW_OWNERSHIP_OBSERVED };
 struct zw_wallet {
     int64_t spendable, pending, publicf, immature, total, scanned, behind;
     int64_t private_reported; /* -1 for an incomplete ownership report */
     int pending_blocks;
+    enum zw_ownership_coverage ironwood_ownership;
     bool send_allowed, current, locked, encrypted, known, legacy;
     char reason[112];
 };
@@ -254,6 +256,7 @@ bool zw_test_coin_units(const struct zw_model *m);
 bool zw_home_send_limit_visible(const struct zw_model *m);
 bool zw_ironwood_chain(const struct zw_model *m);
 /* Display and Sapling availability on reported research networks. */
+bool zw_ironwood_release2_chain(const struct zw_model *m);
 const char *zw_ironwood_network_name(const struct zw_model *m);
 uint32_t zw_structure_key(const struct zw_model *m, size_t screen);
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap);

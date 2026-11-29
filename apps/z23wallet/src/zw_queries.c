@@ -101,9 +101,20 @@ static void native_holdings(const struct json_value *r, struct zw_wallet *w)
     if (pending > 0 && blocks > 0 && blocks <= INT32_MAX) w->pending_blocks = (int)blocks;
 }
 
+static enum zw_ownership_coverage ironwood_ownership(const struct json_value *summary)
+{
+    const struct json_value *schema = json_get(summary, "schema");
+    const struct json_value *seen = json_get(summary, "ironwood_ownership_observed");
+    if (!schema || schema->type != JSON_STR || strcmp(json_get_str(schema), "zcl.wallet_summary.v1"))
+        return ZW_OWNERSHIP_UNKNOWN;
+    if (!seen || seen->type != JSON_BOOL) return ZW_OWNERSHIP_UNKNOWN;
+    return seen->val.b ? ZW_OWNERSHIP_OBSERVED : ZW_OWNERSHIP_UNOBSERVED;
+}
+
 static bool parse_summary(const struct json_value *r, struct zw_wallet *w)
 {
     if (r->type != JSON_OBJ || !json_get(r, "schema")) return false;
+    w->ironwood_ownership = ironwood_ownership(r);
     const struct json_value *ba = json_get(r, "balance_available");
     w->known = !ba || (ba->type == JSON_BOOL && ba->val.b);
     w->spendable = zatoshi_or(r, "spendable_zat", -1);
@@ -146,6 +157,7 @@ static bool parse_legacy_total(const struct json_value *r, struct zw_wallet *w)
     if (!json_get(r, "total") && !json_get(r, "encumbered")) total = balance_sum(p, t);
     else if (!legacy_coin_key(r, "total", &total)) total = -1;
     w->private_reported = p;
+    w->ironwood_ownership = ZW_OWNERSHIP_UNKNOWN;
     w->spendable = p;
     w->publicf = t;
     w->total = total;

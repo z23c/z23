@@ -120,10 +120,15 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
     gui_box(t, "h_hero", GUI_COL, GS_HERO_CARD);
     gui_attr(t, GUI_A_PAD, 16);
     gui_attr(t, GUI_A_GAP, 4);
-    gui_text(t, "h_hero_caption", GS_HERO_CAPTION, "PRIVATE BALANCE");
+    bool release2 = zw_ironwood_release2_chain(m);
+    gui_text_bind(t, "h_hero_caption", GS_HERO_CAPTION, "home.caption");
     gui_text_bind(t, "h_hero_amount", hs == HERO_SYNCED ? GS_HERO_AMOUNT_OK : GS_HERO_AMOUNT_WARM, "home.private");
     gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "h_hero_total", GS_HERO_TOTAL, "home.total");
+    if (release2) {
+        gui_text_bind(t, "h_ironwood_coverage", GS_HERO_NOTE, "home.ironwood_coverage");
+        gui_flag(t, GUI_F_WRAP);
+    }
     if (zw_home_send_limit_visible(m)) {
         gui_text_bind(t, "h_send_limit", GS_HERO_NOTE, "home.send_limit");
         gui_flag(t, GUI_F_WRAP);
@@ -132,7 +137,7 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
         gui_text_bind(t, "h_hero_qualifier", GS_HERO_NOTE, "home.qualifier");
         gui_flag(t, GUI_F_WRAP);
     }
-    if (empty_wallet(m)) {
+    if (!release2 && empty_wallet(m)) {
         gui_text(t, "h_hero_helper", GS_MUTED, "Your private balance " DASH " receive ZCL to get started.");
         gui_flag(t, GUI_F_WRAP);
     }
@@ -291,9 +296,29 @@ static void publish_send_limit(const struct zw_model *m, struct gui_ui *ui)
     gui_ui_set(ui, "home.send_limit", limit);
 }
 
+static const char *publish_pool_scope(const struct zw_model *m, struct gui_ui *ui)
+{
+    if (!zw_ironwood_release2_chain(m)) {
+        gui_ui_set(ui, "home.caption", "PRIVATE BALANCE");
+        return "Total";
+    }
+    enum zw_ownership_coverage coverage = m->wallet_cached ? ZW_OWNERSHIP_UNKNOWN : m->wallet.ironwood_ownership;
+    if (coverage == ZW_OWNERSHIP_UNOBSERVED) {
+        gui_ui_set(ui, "home.caption", "SAPLING BALANCE");
+        gui_ui_set(ui, "home.ironwood_coverage", "Ironwood balance unavailable. This node tracks Sapling funds here.");
+        return "Sapling + public";
+    }
+    gui_ui_set(ui, "home.caption", "REPORTED PRIVATE BALANCE");
+    gui_ui_set(ui, "home.ironwood_coverage", coverage == ZW_OWNERSHIP_OBSERVED
+               ? "Ironwood notes included. Separate pool balances unavailable."
+               : "Ironwood balance unavailable. The node has not reported pool coverage.");
+    return "Reported total";
+}
+
 static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
     char a[64], t[200];
+    const char *total_label = publish_pool_scope(m, ui);
     enum hero_state hs = hero_state(m, now_s);
     if (hs == HERO_UNAVAILABLE) {
         gui_ui_set(ui, "home.private", DASH);
@@ -307,8 +332,8 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     gui_ui_set(ui, "home.private", m->wallet.private_reported >= 0 ? a : DASH);
     if (m->wallet.total >= 0) {
         zw_amount_format_net(m->wallet.total, a, sizeof(a), zw_test_coin_units(m));
-        snprintf(t, sizeof(t), "Total: %s", a);
-    } else snprintf(t, sizeof(t), "Total unavailable");
+        snprintf(t, sizeof(t), "%s: %s", total_label, a);
+    } else snprintf(t, sizeof(t), "%s unavailable", total_label);
     gui_ui_set(ui, "home.total", t);
     if (zw_home_send_limit_visible(m)) publish_send_limit(m, ui);
     if (m->conn == ZW_CONN_ONLINE && !m->wallet_cached) snprintf(t, sizeof(t), "Updating" ELLIPSIS " not final yet");

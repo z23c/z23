@@ -183,10 +183,15 @@ bool zw_ironwood_chain(const struct zw_model *m)
     return m->have_chain && !strcmp(m->chain.chain, "ironwood");
 }
 
+bool zw_ironwood_release2_chain(const struct zw_model *m)
+{
+    return m->have_chain && !strcmp(m->chain.chain, "ironwood-rel2");
+}
+
 const char *zw_ironwood_network_name(const struct zw_model *m)
 {
     if (zw_ironwood_chain(m)) return "Ironwood testnet";
-    if (m->have_chain && !strcmp(m->chain.chain, "ironwood-rel2")) return "Ironwood Release2 testnet";
+    if (zw_ironwood_release2_chain(m)) return "Ironwood Release2 testnet";
     return NULL;
 }
 
@@ -260,7 +265,8 @@ uint32_t zw_structure_key(const struct zw_model *m, size_t screen)
     k |= bit(peers_of(m) == 0, 22) | bit(m->have_info && m->info.has_solps, 23);
     k |= (uint32_t)(zw_sync_classify(m, m->now_s) & 7u) << 24;
     return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
-           bit(screen == ZW_SCREEN_HOME && zw_ironwood_network_name(m), 29);
+           bit(screen == ZW_SCREEN_HOME && zw_ironwood_network_name(m), 29) |
+           bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

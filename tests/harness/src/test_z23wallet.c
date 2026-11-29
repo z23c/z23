@@ -1496,6 +1496,65 @@ static void test_home_synced(void)
     scene_free(&s);
 }
 
+static void check_pool_summary(struct node *n, struct scene *s, const char *schema, const char *suffix,
+                               const char *caption, const char *coverage)
+{
+    char body[512];
+    snprintf(body, sizeof(body),
+             "{\"schema\":\"%s\",\"spendable_zat\":0,\"spendable_total_zat\":0,\"unready_zat\":0,"
+             "\"pending_zat\":500000000,\"public_zat\":100000000%s}", schema, suffix);
+    write_file(n->dir, "walletsummary.json", body);
+    struct zw_result r = {0};
+    bool read = zw_query_run(n->rpc, ZW_Q_WALLET, &r) == ZW_OK;
+    zw_model_apply(&s->m, &r);
+    scene_render(s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("Home preserves the five reported private coins and labels their scope",
+          read && s->built && !strcmp(gui_ui_get(s->ui, "home.private"), "5 ZCT") &&
+          !strcmp(gui_ui_get(s->ui, "home.caption"), caption));
+    CHECK("Home displays Ironwood coverage from the exact Release2 reply",
+          node_of(s, "h_ironwood_coverage") && strstr(gui_ui_get(s->ui, "home.ironwood_coverage"), coverage));
+}
+
+static void check_zero_sapling(struct node *n, struct scene *s)
+{
+    write_file(n->dir, "walletsummary.json",
+               "{\"schema\":\"zcl.wallet_summary.v1\",\"spendable_zat\":0,\"spendable_total_zat\":0,"
+               "\"pending_zat\":0,\"unready_zat\":0,\"public_zat\":0,\"ironwood_ownership_observed\":false}");
+    struct zw_result r = {0};
+    bool read = zw_query_run(n->rpc, ZW_Q_WALLET, &r) == ZW_OK;
+    zw_model_apply(&s->m, &r);
+    scene_render(s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("zero known Sapling keeps Ironwood unavailable and does not claim an empty wallet",
+          read && !strcmp(gui_ui_get(s->ui, "home.caption"), "SAPLING BALANCE") &&
+          !strcmp(gui_ui_get(s->ui, "home.private"), "0 ZCT") && !node_of(s, "h_hero_helper") &&
+          strstr(gui_ui_get(s->ui, "home.ironwood_coverage"), "Ironwood balance unavailable"));
+}
+
+static void test_pool_reports(struct node *n, struct scene *s)
+{
+    const char *schema = "zcl.wallet_summary.v1";
+    const char *unobserved = ",\"ironwood_ownership_observed\":false";
+    const char *unknown = "not reported pool coverage";
+    check_zero_sapling(n, s);
+    check_pool_summary(n, s, schema, unobserved, "SAPLING BALANCE", "Ironwood balance unavailable");
+    CHECK("Release2 subtotal includes Sapling and public funds",
+          !strcmp(gui_ui_get(s->ui, "home.total"), "Sapling + public: 6 ZCT"));
+    check_pool_summary(n, s, schema, "", "REPORTED PRIVATE BALANCE", unknown);
+    check_pool_summary(n, s, schema, ",\"ironwood_ownership_observed\":0", "REPORTED PRIVATE BALANCE", unknown);
+    check_pool_summary(n, s, "other", unobserved, "REPORTED PRIVATE BALANCE", unknown);
+    check_pool_summary(n, s, schema, ",\"ironwood_ownership_observed\":true", "REPORTED PRIVATE BALANCE",
+                       "Separate pool balances unavailable");
+    CHECK("Release2 combined report has a scoped subtotal",
+          !strcmp(gui_ui_get(s->ui, "home.total"), "Reported total: 6 ZCT"));
+    uint32_t release_key = zw_structure_key(&s->m, ZW_SCREEN_HOME);
+    snprintf(s->m.chain.chain, sizeof(s->m.chain.chain), "ironwood");
+    CHECK("Home tree shape changes between the two reported Ironwood chains",
+          release_key != zw_structure_key(&s->m, ZW_SCREEN_HOME));
+    scene_render(s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("original Ironwood retains its private balance presentation",
+          !node_of(s, "h_ironwood_coverage") && !strcmp(gui_ui_get(s->ui, "home.caption"), "PRIVATE BALANCE"));
+}
+
 /* A standard Z23 endpoint reports the Release2 chain in its normal RPC reply. */
 static void test_release2_home(void)
 {
@@ -1534,6 +1593,7 @@ static void test_release2_home(void)
     scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
     CHECK("Release2 Receive withholds the cached Sapling address",
           !strcmp(gui_ui_get(s.ui, "receive.address"), "") && strstr(gui_ui_get(s.ui, "receive.note"), "unavailable"));
+    test_pool_reports(&n, &s);
     scene_free(&s);
     node_stop(&n);
 }
