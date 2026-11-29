@@ -1509,7 +1509,7 @@ static void test_release2_home(void)
     write_file(n.dir, "getblockchaininfo.json",
                "{\"chain\":\"ironwood-rel2\",\"blocks\":107,\"headers\":112,\"tiptime\":1700000000}");
     write_file(n.dir, "walletsummary.json",
-               "{\"spendable_zat\":0,\"spendable_total_zat\":0,\"unready_zat\":0,"
+               "{\"schema\":\"zcl.wallet_summary.v1\",\"spendable_zat\":0,\"spendable_total_zat\":0,\"unready_zat\":0,"
                "\"pending_zat\":500000000,\"sending_zat\":0,\"public_zat\":100000000}");
     struct scene s = {0};
     zw_model_init(&s.m, ZW_PROFILE_Z23);
