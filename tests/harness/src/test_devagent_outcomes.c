@@ -1080,6 +1080,62 @@ static void dvx_run_line(char *buf, size_t cap, const char *session,
                     side, id, model, out, cread);
 }
 
+static bool dvx_replica_result(const char *ledger, const char *dir, bool conflict)
+{
+    struct dvx_call c;
+    dvx_usage_call(&c, ledger, dir, NULL);
+    bool ok = dvx_run(&c);
+    if (conflict) {
+        ok = ok && !dvx_ok(&c) && !strcmp(c.reply.error.code, "USAGE_CONFLICT") &&
+             c.reply.data.num_children == 0;
+    } else {
+        const struct json_value *model = dvx_usage_model(&c, "claude", "m");
+        const struct json_value *other = dvx_usage_model(&c, "claude", "m2");
+        ok = ok && dvx_ok(&c) && model && dvx_entry_int(model, "requests") == 1 &&
+             dvx_entry_int(model, "output_tokens") == 3 && other &&
+             dvx_entry_int(other, "output_tokens") == 7;
+    }
+    dvx_end(&c);
+    return ok;
+}
+
+static int dvx_replica_histories(const char *root, const char *ledger)
+{
+    int failures = 0;
+    char dir[1024], prefix[512] = "", full[1024], foreign[1024] = "", other[512] = "";
+    (void)snprintf(dir, sizeof(dir), "%s/replica-histories", root);
+    dvx_run_line(prefix, sizeof(prefix), "s", NULL, NULL, false, "id", "m", 13, 4);
+    (void)snprintf(full, sizeof(full), "%s", prefix);
+    dvx_run_line(full, sizeof(full), "s", NULL, NULL, false, "id", "m", 3, 4);
+    dvx_run_line(foreign, sizeof(foreign), "s", "other", NULL, true, "id", "m", 3, 4);
+    dvx_run_line(other, sizeof(other), "s", NULL, NULL, false, "id2", "m2", 7, 4);
+    TEST("usage: an older transcript prefix cannot replace the final Claude observation") {
+        ASSERT(dvx_mkdir(dir));
+        ASSERT(dvx_write(dir, "other.jsonl", other));
+        ASSERT(dvx_write(dir, "a.jsonl", full));
+        ASSERT(dvx_write(dir, "b.jsonl", prefix));
+        ASSERT(dvx_replica_result(ledger, dir, false));
+        ASSERT(dvx_write(dir, "a.jsonl", prefix));
+        ASSERT(dvx_write(dir, "b.jsonl", full));
+        ASSERT(dvx_replica_result(ledger, dir, false));
+        ASSERT(dvx_write(dir, "a.jsonl", full));
+        ASSERT(dvx_replica_result(ledger, dir, false));
+        ASSERT(dvx_write(dir, "a.jsonl", foreign));
+        ASSERT(dvx_replica_result(ledger, dir, true));
+        /* Different histories agree on the complete final observation. */
+        dvx_run_line(foreign, sizeof(foreign), "s", NULL, NULL, false, "id", "m", 3, 4);
+        ASSERT(dvx_write(dir, "a.jsonl", foreign));
+        ASSERT(dvx_replica_result(ledger, dir, false));
+        /* Equal lengths and a shared prefix cannot resolve different ends. */
+        (void)snprintf(foreign, sizeof(foreign), "%s", prefix);
+        dvx_run_line(foreign, sizeof(foreign), "s", NULL, NULL, false, "id", "m", 9, 4);
+        ASSERT(dvx_write(dir, "a.jsonl", foreign));
+        ASSERT(dvx_replica_result(ledger, dir, true));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static bool dvx_bool_is(const struct json_value *o, const char *key, bool want)
 {
     const struct json_value *v = json_get(o, key);
@@ -1908,6 +1964,7 @@ int test_devagent_outcomes(void)
     failures += dvx_runs_wall_dedup(root, ledger);
     failures += dvx_runs_wall_partial(root, ledger);
     failures += dvx_runs_wall_by_model(root, ledger);
+    failures += dvx_replica_histories(root, ledger);
     failures += dvx_usage_path_floor();
     failures += dvx_sort_boundaries(root, ledger);
     failures += dvx_byte_boundaries(root, ledger);

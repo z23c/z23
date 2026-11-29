@@ -25,7 +25,9 @@
  *           reasoning_tokens.
  *   claude  type == "assistant" with message.usage. Event id = message.id;
  *           the transcript repeats one message on several lines, and the
- *           LAST line for an id wins (its counters replace, never add).
+ *           LAST line for an id in a transcript wins. Across copies, use
+ *           the longest matching history for that id. Divergent histories
+ *           with different final observations refuse with USAGE_CONFLICT.
  *           Hour from timestamp. Counters: input_tokens (EXCLUDES cache
  *           reads), output_tokens, cache_read_input_tokens,
  *           cache_creation_input_tokens, output_tokens_details
@@ -191,7 +193,10 @@ struct dvu_event {
     enum dvu_format format;
     size_t seq; /* input order: the latest line for an id wins */
     int64_t v[DVU_NF];
-    int64_t ordinal;
+    union {
+        int64_t ordinal; /* Codex cumulative checkpoint */
+        int64_t transcript; /* Claude input file number */
+    };
 };
 
 struct dvu_scan {
@@ -517,7 +522,10 @@ static void dvu_keep(struct dvu_scan *s, const struct dvu_fields *f)
     memcpy(e->v, f->v, sizeof(e->v));
     e->format = f->format;
     e->seq = s->seq++;
-    e->ordinal = f->ordinal;
+    if (f->format == DVU_CLAUDE)
+        e->transcript = s->files;
+    else
+        e->ordinal = f->ordinal;
     s->n++;
 }
 
@@ -741,6 +749,48 @@ static bool dvu_codex_filtered(const struct dvu_scan *s, const struct dvu_event 
     return dvu_filtered_out(s, &f);
 }
 
+static int dvu_cmp_run_key(const struct dvu_event *x, const struct dvu_event *y);
+
+static bool dvu_same_observation(const struct dvu_event *a, const struct dvu_event *b)
+{
+    return !dvu_cmp_run_key(a, b) && a->ts == b->ts && !strcmp(a->hour, b->hour) &&
+           !memcmp(a->v, b->v, sizeof(a->v));
+}
+
+static size_t dvu_transcript_end(const struct dvu_event *ev, size_t start, size_t end)
+{
+    size_t i = start + 1;
+    while (i < end && ev[i].transcript == ev[start].transcript) i++;
+    return i;
+}
+
+/* Within one message, seq order groups each file's observations. A later
+ * directory entry can be an older prefix. Compare observed histories, never
+ * directory order, wall-clock order or the numerical size of a counter. */
+static bool dvu_select_transcript(struct dvu_event *ev, size_t n)
+{
+    size_t longest = 0, count = 0, end;
+    bool same_final = true;
+    for (size_t i = 0; i < n; i = end) {
+        end = dvu_transcript_end(ev, i, n);
+        if (!dvu_same_observation(&ev[end - 1], &ev[n - 1])) same_final = false;
+        if (end - i > count) {
+            longest = i;
+            count = end - i;
+        }
+    }
+    if (same_final) return true;
+    for (size_t i = 0; i < n; i = end) {
+        end = dvu_transcript_end(ev, i, n);
+        for (size_t j = 0; j < end - i; j++)
+            if (!dvu_same_observation(&ev[i + j], &ev[longest + j])) return false;
+    }
+    struct dvu_event winner = ev[longest + count - 1];
+    ev[longest + count - 1] = ev[n - 1];
+    ev[n - 1] = winner;
+    return true;
+}
+
 /* Keep the latest line for each id; returns the number of dropped lines. */
 static int64_t dvu_dedup(struct dvu_scan *s)
 {
@@ -749,8 +799,16 @@ static int64_t dvu_dedup(struct dvu_scan *s)
     qsort(s->ev, s->n, sizeof(*s->ev), dvu_cmp_id);
     size_t out = 0;
     int64_t dropped = 0;
-    for (size_t i = 0; i < s->n; i++) {
-        bool last = i + 1 == s->n || !dvu_same_id(&s->ev[i], &s->ev[i + 1]);
+    for (size_t i = 0, end = 0; i < s->n; i++) {
+        if (i == end) {
+            end = i + 1;
+            while (end < s->n && dvu_same_id(&s->ev[i], &s->ev[end])) end++;
+            if (s->ev[i].format == DVU_CLAUDE &&
+                s->ev[i].transcript != s->ev[end - 1].transcript &&
+                !dvu_select_transcript(s->ev + i, end - i))
+                s->conflict = true;
+        }
+        bool last = i + 1 == end;
         if (!last && dvu_codex_conflict(&s->ev[i], &s->ev[i + 1]))
             s->conflict = true;
         if (last && !dvu_codex_filtered(s, &s->ev[i])) {
@@ -1195,7 +1253,7 @@ void dvu_push_usage(const struct json_value *input, const char *model,
         json_free(&reply->data);
         json_set_object(&reply->data);
         dvu_fail(reply, ZCL_COMMAND_EXIT_INVALID, "USAGE_CONFLICT",
-                 "usage_log Codex lineage, namespace or cumulative checkpoints conflict");
+                 "usage_log has conflicting Claude transcripts or Codex lineage, namespace or checkpoints");
         return;
     }
     struct json_value usage;
