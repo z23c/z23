@@ -690,13 +690,21 @@ static void compute_view_receipt(const uint8_t prev_receipt[32],
 
 /* ── Single per-block hook ─────────────────────────────────────────── */
 
-bool explorer_index_block(struct node_db *ndb, const struct block *blk,
+static bool explorer_index_args_valid(struct node_db *ndb, const struct block *blk,
+                                      const struct block_index *pindex)
+{
+    return ndb && ndb->open && blk && pindex && pindex->phashBlock;
+}
+
+bool explorer_index_block_checked(struct node_db *ndb, const struct block *blk,
                           const struct block_index *pindex,
                           const uint8_t prev_receipt[32],
                           uint8_t out_receipt[32],
-                          int64_t *out_sprout, int64_t *out_sapling)
+                          int64_t *out_sprout, int64_t *out_sapling,
+                          bool *receipt_stored)
 {
-    if (!ndb || !ndb->open || !blk || !pindex || !pindex->phashBlock)
+    if (receipt_stored) *receipt_stored = false;
+    if (!explorer_index_args_valid(ndb, blk, pindex))
         LOG_FAIL("explorer", "explorer_index_block: invalid args (ndb=%p)",
                  (void *)ndb);
 
@@ -718,22 +726,29 @@ bool explorer_index_block(struct node_db *ndb, const struct block *blk,
                                            NULL, 0, NULL);
 
     uint8_t zero_prev[32] = {0};
-    const uint8_t *prev = (pindex->nHeight == 0 || !prev_receipt)
-                          ? zero_prev : prev_receipt;
+    const uint8_t *prev = pindex->nHeight == 0 ? zero_prev : prev_receipt;
     uint8_t receipt[32];
-    compute_view_receipt(prev, pindex->nHeight, pindex->phashBlock->data,
+    if (prev) compute_view_receipt(prev, pindex->nHeight, pindex->phashBlock->data,
                          sprout_val, sapling_val, (uint32_t)blk->num_vtx,
                          njs, nss, nso, receipt);
-
-    if (!db_view_integrity_save(ndb, pindex->nHeight, receipt))
-        LOG_WARN("explorer", "explorer_index_block: view_integrity save "
-                 "failed at h=%d", pindex->nHeight);
-
-    if (out_receipt)
+    bool stored = prev && db_view_integrity_save(ndb, pindex->nHeight, receipt);
+    if (receipt_stored) *receipt_stored = stored;
+    if (stored && out_receipt)
         memcpy(out_receipt, receipt, 32);
     if (out_sprout)
         *out_sprout = sprout_val;
     if (out_sapling)
         *out_sapling = sapling_val;
     return true;
+}
+
+bool explorer_index_block(struct node_db *ndb, const struct block *blk,
+                          const struct block_index *pindex,
+                          const uint8_t prev_receipt[32], uint8_t out_receipt[32],
+                          int64_t *out_sprout, int64_t *out_sapling)
+{
+    bool stored = false;
+    bool ok = explorer_index_block_checked(ndb, blk, pindex, prev_receipt,
+                                           out_receipt, out_sprout, out_sapling, &stored);
+    return ok && (!out_receipt || stored);
 }

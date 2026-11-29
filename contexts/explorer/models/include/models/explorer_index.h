@@ -49,14 +49,25 @@ struct slp_message;
  *   out_sprout     receives Σ(vpub_old - vpub_new) for the block.
  *   out_sapling    receives Σ value_balance for the block.
  *
- * Returns false only on a catastrophic argument error (logged). An
- * individual projection save failure is logged and skipped (a degraded
- * explorer row) — it never aborts the block or gates acceptance. */
+ * Returns false on invalid arguments or when a requested out_receipt could
+ * not be stored. With no out_receipt, a receipt failure stays fail-soft and
+ * other projections remain available; it never gates block acceptance. */
 bool explorer_index_block(struct node_db *ndb, const struct block *blk,
                           const struct block_index *pindex,
                           const uint8_t prev_receipt[32],
                           uint8_t out_receipt[32],
                           int64_t *out_sprout, int64_t *out_sapling);
+
+/* As above, and report whether this height's chained receipt was stored.
+ * A NULL predecessor above genesis suppresses the receipt. Existing receipts
+ * are preserved on unknown predecessors and failed writes. The output buffer
+ * is unchanged when *receipt_stored is false. */
+bool explorer_index_block_checked(struct node_db *ndb, const struct block *blk,
+                                  const struct block_index *pindex,
+                                  const uint8_t prev_receipt[32],
+                                  uint8_t out_receipt[32],
+                                  int64_t *out_sprout, int64_t *out_sapling,
+                                  bool *receipt_stored);
 
 /* Transparent output: txid/vout PK, value, script_type (enum script_type),
  * optional 20-byte address hash (NULL → SQL NULL), block height. */

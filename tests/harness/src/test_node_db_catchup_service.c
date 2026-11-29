@@ -566,6 +566,14 @@ struct ndc_fix_ctx {
     int maxA;
 };
 
+/* These fixtures start with synthetic block 1; pin their synthetic h0
+ * projection cursor and receipt explicitly instead of inventing one on read. */
+static bool ndc_seed_genesis(struct node_db *db)
+{
+    const uint8_t zero[32] = {0};
+    return db_view_integrity_save(db, 0, zero) && node_db_sync_set_tip(db, zero, 0);
+}
+
 static int ndc_prepare_five_block_fixture(struct ndc_fix_ctx *fx)
 {
     int failures = 0;
@@ -637,6 +645,8 @@ static int ndc_check_batch_cap_two(struct ndc_fix_ctx *fx)
      * the final commit — multiple transactions, never one unbounded
      * batch. */
     fx->openA = fx->built && node_db_open(&fx->ndbA, fx->pathA);
+    /* Synthetic fixture begins at height 1, so supply its height-0 seed. */
+    NDC_CHECK("synthetic genesis receipt seeded", fx->openA && ndc_seed_genesis(&fx->ndbA));
     node_db_catchup_lock_guard_test_reset();
     node_db_catchup_lock_guard_test_set_batch_size(2);
     int resA = fx->openA
@@ -893,6 +903,7 @@ static int ndc_restart_abort_and_reopen(struct ndc_fix_ctx *fx,struct ndc_restar
 {
     int failures=0;
     r->opened=fx->built && node_db_open(&r->ndb,r->path);
+    NDC_CHECK("restart fixture genesis receipt seeded", r->opened && ndc_seed_genesis(&r->ndb));
     node_db_catchup_test_force_reopen_busy(NODE_DB_CATCHUP_REOPEN_MAX_ATTEMPTS);
     int first=r->opened?node_db_catchup_service_run(&r->ndb,&fx->ac,NULL,fx->dirF):-99;
     NDC_CHECK("restart fixture aborts after committed batch",first==-1 && node_db_catchup_test_reopen_attempts()==NODE_DB_CATCHUP_REOPEN_MAX_ATTEMPTS);
@@ -911,6 +922,7 @@ static int ndc_restart_resume(struct ndc_fix_ctx *fx,struct ndc_restart_ctx *r)
     NDC_CHECK("resumed success resets streak before reference",walked==NDC_FIX_N-2 && node_db_catchup_lock_guard_test_abort_streak()==0);
     NDC_CHECK("resumed walk immediately leaves depth zero",!node_db_catchup_service_active() && node_db_catchup_test_active_depth()==0);
     r->ref_open=fx->built && node_db_open(&r->reference,r->refpath);
+    NDC_CHECK("reference fixture genesis receipt seeded", r->ref_open && ndc_seed_genesis(&r->reference));
     int fresh=r->ref_open?node_db_catchup_service_run(&r->reference,&fx->ac,NULL,fx->dirF):-1;
     if(r->opened && r->ref_open) failures+=ndc_restart_check_result(&r->ndb,&r->reference,walked,fresh);
     else { NDC_CHECK("restart and reference databases open",false); }
@@ -1063,6 +1075,7 @@ static int ndc_check_resumed_matches_continuous(struct ndc_fix_ctx *fx)
     node_db_catchup_lock_guard_test_reset();
     struct node_db ndbD;
     bool openD = fx->sixth && node_db_open(&ndbD, fx->pathD);
+    NDC_CHECK("continuous fixture genesis receipt seeded", openD && ndc_seed_genesis(&ndbD));
     int res_continuous = openD
         ? node_db_catchup_service_run(&ndbD, &fx->ac, NULL, fx->dirF) : -1;
     uint8_t resumed_receipt[32] = {0};
@@ -2302,10 +2315,11 @@ static int ndc_check_shielded_values(int64_t balance, const char *label)
     int64_t expected_sprout = 0, expected_sapling = 0;
     connect_block_shielded_values(&blk, &expected_sprout, &expected_sapling, NULL);
     uint8_t direct_receipt[32] = {0}, saved_receipt[32] = {0};
+    uint8_t prev_receipt[32] = {0};
     int64_t explorer_sprout = 0, explorer_sapling = 0;
     bool saved = node_db_catchup_test_sync_block_lean(&ndb, &blk, &index);
     bool receipt_found = db_view_integrity_get(&ndb, 1, saved_receipt);
-    bool projected = explorer_index_block(&ndb, &blk, &index, NULL, direct_receipt,
+    bool projected = explorer_index_block(&ndb, &blk, &index, prev_receipt, direct_receipt,
                                           &explorer_sprout, &explorer_sapling);
     printf("shielded receipt %s ", label);
     for (size_t i = 0; i < sizeof(saved_receipt); i++) printf("%02x", saved_receipt[i]);
@@ -6175,6 +6189,7 @@ static bool ndc_pace_open(struct ndc_fix_ctx *fx, struct ndc_pace_fixture *p)
     p->wallet = ndc_pace_wallet(); p->ref_wallet = ndc_pace_wallet();
     p->opened = p->wallet && p->ref_wallet && fx->built &&
         node_db_open(&p->db, path) && node_db_open(&p->ref, refpath);
+    p->opened = p->opened && ndc_seed_genesis(&p->db) && ndc_seed_genesis(&p->ref);
     node_pace_set_datadir(NULL); node_db_catchup_lock_guard_test_reset();
     return p->opened;
 }
@@ -6356,7 +6371,7 @@ static bool ndc_pause_receipts_equal(struct node_db *a, struct node_db *b, bool 
     for (int h = 1; h <= NDC_FIX_N; h++) {
         uint8_t x[32], y[32];
         bool ax = db_view_integrity_get(a, h, x), by = db_view_integrity_get(b, h, y);
-        if (ax != !(hole && h == 4) || by != ax || (ax && memcmp(x, y, 32))) return false;
+        if (ax != !(hole && h >= 4) || by != ax || (ax && memcmp(x, y, 32))) return false;
     }
     return true;
 }

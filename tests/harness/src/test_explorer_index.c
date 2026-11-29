@@ -514,6 +514,87 @@ static int check_reindex_idempotent(struct node_db *ndb, struct block *blk,
 }
 
 /* The integrity receipt must be deterministic + non-zero. */
+static int deny_receipt_read(void *ctx, int action, const char *table,
+                             const char *column, const char *db, const char *source)
+{
+    (void)ctx; (void)column; (void)db; (void)source;
+    return action == SQLITE_READ && table && strcmp(table, "view_integrity") == 0
+           ? SQLITE_DENY : SQLITE_OK;
+}
+
+static bool retry_receipt_write(struct node_db *db, struct block *blk,
+                                struct block_index *pindex, uint8_t prev[32],
+                                uint8_t out[32], bool *stored)
+{
+    return node_db_begin(db) && db_view_integrity_get(db, 0, prev) &&
+        explorer_index_block_checked(db, blk, pindex, prev, out, NULL, NULL, stored) &&
+        *stored && node_db_commit(db);
+}
+
+static int check_receipt_lookup_retry(struct block *blk, struct block_index *pindex)
+{
+    struct node_db db;
+    if (!explorer_fixture_db_open(&db)) return 1;
+    uint8_t seed[32] = {7}, prev[32] = {0}, out[32] = {0};
+    bool stored = true;
+    bool setup = db_view_integrity_save(&db, 0, seed) &&
+                 db_view_integrity_save(&db, 2, seed) && node_db_begin(&db);
+    bool armed = setup && sqlite3_set_authorizer(db.db, deny_receipt_read, NULL) == SQLITE_OK;
+    bool read_failed = armed && !db_view_integrity_get(&db, 0, prev);
+    if (armed) sqlite3_set_authorizer(db.db, NULL, NULL);
+    bool skipped = read_failed && explorer_index_block_checked(&db, blk, pindex,
+        NULL, out, NULL, NULL, &stored) && !stored;
+    bool rolled_back = setup && node_db_rollback(&db);
+    bool preserved = db_view_integrity_get(&db, 2, out) && out[0] == 7 &&
+                     !db_view_integrity_get(&db, 1, out);
+    bool retried = retry_receipt_write(&db, blk, pindex, prev, out, &stored);
+    bool pass = armed;
+    pass &= skipped; pass &= rolled_back; pass &= preserved; pass &= retried;
+    printf("explorer_index: failed predecessor lookup preserves rows through rollback and retry... %s\n",
+           pass ? "OK" : "FAIL");
+    node_db_close(&db);
+    return pass ? 0 : 1;
+}
+
+static int check_receipt_refusal(struct block *blk, struct block_index *pindex)
+{
+    struct node_db db;
+    if (!explorer_fixture_db_open(&db)) return 1;
+    uint8_t seed[32] = {1}, out[32], sentinel[32];
+    memset(out, 0x6c, sizeof(out));
+    memcpy(sentinel, out, sizeof(out));
+    bool seeded = db_view_integrity_save(&db, 1, seed) &&
+                  db_view_integrity_save(&db, 2, seed);
+    bool stored = true;
+    bool ok = explorer_index_block_checked(&db, blk, pindex, NULL, out,
+                                            NULL, NULL, &stored);
+    bool preserved = !stored && db_view_integrity_get(&db, 1, seed) && seed[0] == 1 &&
+                     db_view_integrity_get(&db, 2, seed) && seed[0] == 1;
+    bool projections = count_rows(&db, "SELECT COUNT(*) FROM tx_outputs") == 2;
+    bool untouched = memcmp(out, sentinel, sizeof(out)) == 0;
+    bool legacy_refused = !explorer_index_block(&db, blk, pindex, NULL, out,
+                                                 NULL, NULL) &&
+                          memcmp(out, sentinel, sizeof(out)) == 0;
+    bool legacy_soft = explorer_index_block(&db, blk, pindex, NULL, NULL, NULL, NULL);
+    bool reseeded = db_view_integrity_save(&db, 2, seed);
+    bool trigger = node_db_exec(&db, "CREATE TRIGGER fail_receipt BEFORE INSERT ON view_integrity "
+                                    "BEGIN SELECT RAISE(FAIL, 'injected'); END");
+    stored = true;
+    uint8_t prev[32] = {0};
+    bool failed_save = explorer_index_block_checked(&db, blk, pindex, prev, out,
+                                                    NULL, NULL, &stored);
+    bool suffix_preserved = db_view_integrity_get(&db, 2, seed) && seed[0] == 1;
+    bool pass = seeded;
+    pass &= ok; pass &= preserved; pass &= projections; pass &= untouched;
+    pass &= legacy_refused; pass &= legacy_soft; pass &= reseeded; pass &= trigger;
+    pass &= failed_save; pass &= !stored; pass &= suffix_preserved;
+    pass &= memcmp(out, sentinel, sizeof(out)) == 0;
+    printf("explorer_index: missing predecessor and failed save preserve receipts... %s\n",
+           pass ? "OK" : "FAIL");
+    node_db_close(&db);
+    return pass ? 0 : 1;
+}
+
 static int check_receipt_deterministic(struct node_db *ndb, struct block *blk,
                                        struct block_index *pindex,
                                        uint8_t prev_receipt[32],
@@ -909,6 +990,8 @@ int test_explorer_index(void)
                                             out_receipt);
     failures += check_adjacent_height_reads(&ndb, out_receipt);
     failures += check_malformed_receipt_lengths(&ndb);
+    failures += check_receipt_refusal(&blk, &pindex);
+    failures += check_receipt_lookup_retry(&blk, &pindex);
 
     blk.vtx = NULL;   /* tx is stack-local; don't let block_free touch it */
     blk.num_vtx = 0;

@@ -761,17 +761,15 @@ static bool node_db_sync_connect_block_async_write(struct node_db *ndb,
      * the live hot path. The hook is fail-soft and row-idempotent; db
      * service serializes these jobs in enqueue (= chain) order and the
      * contiguity rule above refuses any job past a dropped height, so h-1's
-     * receipt exists when h folds — a fail-soft miss at h-1 yields a
-     * zeros-prev receipt at h, a LOUD chain break on a derived, rebuildable
-     * projection, never silent corruption. */
+     * receipt exists when h folds. A missing predecessor suppresses the
+     * receipt while other projections and existing receipts are preserved. */
     if (ok) {
         uint8_t prev_receipt[32] = {0};
-        if (async->pindex.nHeight > 0)
-            (void)db_view_integrity_get(ndb, async->pindex.nHeight - 1,
-                                        prev_receipt);
+        bool have_prev = async->pindex.nHeight == 0 ||
+            db_view_integrity_get(ndb, async->pindex.nHeight - 1, prev_receipt);
         int64_t sprout_val = 0, sapling_val = 0;
         if (!explorer_index_block(ndb, &async->blk, &async->pindex,
-                                  prev_receipt, NULL,
+                                  have_prev ? prev_receipt : NULL, NULL,
                                   &sprout_val, &sapling_val)) {
             LOG_WARN("sync",
                      "async projection: explorer_index_block failed at "

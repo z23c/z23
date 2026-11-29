@@ -239,14 +239,12 @@ static bool catchup_reopen_batch_txn(struct node_db *ndb, int h,
  * forward across the ascending catchup walk (NULL/zeros at genesis);
  * out_receipt receives this height's receipt for the next iteration.
  *
- * The explorer hook never gates this path: it touches node.db only and a
- * projection save failure is a degraded explorer row, logged and skipped,
- * never an abort. */
+ * A receipt failure is a degraded explorer row, not a block failure. */
 static bool sync_block_lean(struct node_db *ndb,
                             const struct block *blk,
                             const struct block_index *pindex,
                             const uint8_t prev_receipt[32],
-                            uint8_t out_receipt[32])
+                            uint8_t out_receipt[32], bool *receipt_stored)
 {
     if (!ndb || !ndb->open || !blk || !pindex || !pindex->phashBlock)
         LOG_FAIL("sync", "sync_block_lean: invalid args (ndb=%p, blk=%p, pindex=%p, hash=%p)",
@@ -296,10 +294,9 @@ static bool sync_block_lean(struct node_db *ndb,
     }
 
     /* Explorer receipt values retain their existing sign convention. */
-    if (!explorer_index_block(ndb, blk, pindex, prev_receipt, out_receipt,
-                              NULL, NULL))
-        LOG_WARN("catchup", "sync_block_lean: explorer projections failed at "
-                 "height %d (continuing — degraded explorer row, not fatal)",
+    if (!explorer_index_block_checked(ndb, blk, pindex, prev_receipt, out_receipt,
+                                      NULL, NULL, receipt_stored))
+        LOG_FAIL("catchup", "sync_block_lean: explorer projection failed at height %d",
                  pindex->nHeight);
     connect_block_shielded_values(blk, &db_blk.sprout_value,
                                   &db_blk.sapling_value, NULL);
@@ -695,11 +692,10 @@ static int catchup_start_height(int db_tip)
     return start;
 }
 
-static void catchup_seed_receipt(struct node_db *ndb, int start,
+static bool catchup_seed_receipt(struct node_db *ndb, int start,
                                  uint8_t prev_receipt[32])
 {
-    if (start > 0)
-        (void)db_view_integrity_get(ndb, start - 1, prev_receipt);
+    return start == 0 || db_view_integrity_get(ndb, start - 1, prev_receipt);
 }
 
 static void catchup_pump_watchdog(int h)
@@ -850,6 +846,7 @@ struct catchup_pass {
     struct catchup_sapling_tree sapling_tree;
     struct catchup_holes holes;
     uint8_t prev_receipt[32];
+    bool receipt_valid;
 };
 
 static void catchup_pass_init(struct catchup_pass *ps, struct node_db *ndb,
@@ -971,11 +968,7 @@ static enum catchup_open catchup_open_pass(struct catchup_pass *ps)
     ps->cb.tx_open = true;
     catchup_sapling_tree_persist_dirty(ps->ndb, &ps->sapling_tree);
 
-    /* Integrity-receipt chain carry. Seed from the receipt at start-1
-     * (zeros at a genesis start). Updated after each indexed block and
-     * threaded into sync_block_lean so the per-height SHA3 receipt chains
-     * across the whole ascending walk without a per-block SELECT. */
-    catchup_seed_receipt(ps->ndb, ps->start, ps->prev_receipt);
+    ps->receipt_valid = catchup_seed_receipt(ps->ndb, ps->start, ps->prev_receipt);
     return CATCHUP_OPEN_READY;
 }
 
@@ -1098,16 +1091,18 @@ static enum catchup_step catchup_walk_block(struct catchup_pass *ps,
         return CATCHUP_STEP_NEXT;
     }
 
-    /* Lean index: block header + txid index + explorer projections */
     uint8_t this_receipt[32];
-    if (!sync_block_lean(ps->ndb, &blk, pindex, ps->prev_receipt, this_receipt)) {
+    bool stored = false;
+    if (!sync_block_lean(ps->ndb, &blk, pindex,
+                         ps->receipt_valid ? ps->prev_receipt : NULL,
+                         this_receipt, &stored)) {
         LOG_WARN_IN("node_db_catchup_service_run", "catchup", "catchup: lean index failed at height %d (sqlite=%s)", h, sqlite3_errmsg(ndb->db));
         block_free(&blk);
         return CATCHUP_STEP_FAIL;
     }
-    memcpy(ps->prev_receipt, this_receipt, 32);
+    ps->receipt_valid = stored;
+    if (stored) memcpy(ps->prev_receipt, this_receipt, 32);
 
-    /* Wallet scan */
     size_t i = 0;
     size_t si = 0;
     enum catchup_wallet_scan scan = catchup_scan_wallet_block(
@@ -1364,6 +1359,8 @@ static void catchup_walk_heights(struct catchup_pass *ps)
         enum catchup_step st = catchup_walk_locate(ps, h, &pindex);
         if (st == CATCHUP_STEP_GO)
             st = catchup_walk_block(ps, pindex, h);
+        if (st == CATCHUP_STEP_NEXT)
+            ps->receipt_valid = false;
         if (st == CATCHUP_STEP_GO)
             st = catchup_walk_post(ps, pindex, h);
         if (st >= CATCHUP_STEP_STOP) {
@@ -1495,6 +1492,6 @@ bool node_db_catchup_test_sync_block_lean(struct node_db *ndb,
 {
     uint8_t prev[32] = {0};
     uint8_t out[32] = {0};
-    return sync_block_lean(ndb, blk, pindex, prev, out);
+    return sync_block_lean(ndb, blk, pindex, prev, out, NULL);
 }
 #endif
