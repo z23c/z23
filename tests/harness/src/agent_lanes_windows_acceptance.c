@@ -25,6 +25,32 @@ static bool fixture_meta(const char *root, const char *name, const char *label,
     return fclose(f) == 0 && ok;
 }
 
+/* The normal Windows environment supplies USERPROFILE and can omit HOME. */
+static int check_default_root(const char *root)
+{
+    char claude[1024], projects[1024], meta[1024];
+    int n = snprintf(claude, sizeof claude, "%s/.claude", root);
+    REQUIRE(n > 0 && (size_t)n < sizeof claude && CreateDirectoryA(claude, NULL));
+    n = snprintf(projects, sizeof projects, "%s/projects", claude);
+    REQUIRE(n > 0 && (size_t)n < sizeof projects && CreateDirectoryA(projects, NULL));
+    REQUIRE(fixture_meta(projects, "agent-profile.meta.json", "review:profile", false));
+    REQUIRE(_putenv_s("Z23_AGENT_META_ROOT", "") == 0);
+    REQUIRE(_putenv_s("HOME", "") == 0 && _putenv_s("USERPROFILE", root) == 0);
+    struct zcl_agent_index ix;
+    REQUIRE(zcl_objectives_agent_index_build(&ix));
+    const char *lane = zcl_objectives_agent_lane(&ix, "profile");
+    REQUIRE(ix.n == 1 && lane && !strcmp(lane, "profile"));
+    zcl_objectives_agent_index_free(&ix);
+    REQUIRE(_putenv_s("HOME", projects) == 0);
+    REQUIRE(zcl_objectives_agent_index_build(&ix));
+    REQUIRE(ix.n == 0 && ix.files == 0);
+    zcl_objectives_agent_index_free(&ix);
+    n = snprintf(meta, sizeof meta, "%s/agent-profile.meta.json", projects);
+    REQUIRE(n > 0 && (size_t)n < sizeof meta && DeleteFileA(meta));
+    REQUIRE(RemoveDirectoryA(projects) && RemoveDirectoryA(claude));
+    return 0;
+}
+
 int main(void)
 {
     char temp[MAX_PATH], root[MAX_PATH], nested[1024], hidden[1024], path[1024];
@@ -62,6 +88,7 @@ int main(void)
     REQUIRE(zcl_objectives_agent_lane(&ix, "hidden") != NULL);
     REQUIRE(!strcmp(zcl_objectives_agent_lane(&ix, "hidden"), "hidden"));
     zcl_objectives_agent_index_free(&ix);
+    REQUIRE(check_default_root(root) == 0);
     REQUIRE(_putenv_s("Z23_AGENT_META_ROOT", root) == 0);
     const char *names[] = {"agent-writer.meta.json", "agent-research.meta.json",
                           "agent-large.meta.json", ".hidden/agent-hidden.meta.json",

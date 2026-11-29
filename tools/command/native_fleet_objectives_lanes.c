@@ -171,6 +171,10 @@ bool zcl_objectives_agent_index_build(struct zcl_agent_index *ix)
 {
     const char *root = getenv("Z23_AGENT_META_ROOT");
     const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0])
+        home = getenv("USERPROFILE");
+#endif
     char buf[LANES_PATH_MAX];
     memset(ix, 0, sizeof(*ix));
     if (root && root[0]) {
