@@ -146,6 +146,9 @@ static bool verdict_pass(const char *line, bool *present) {
                     &unobserved, &flaky) == 9;
   if (!*present)
     return true;
+  /* The replay receipt binds the linked runner. */
+  if (strstr(line, " hotswap_module="))
+    return false;
   return !strcmp(mode, "cold") && ran == 1 && !cached && gated + 1 == total &&
          !failures && !skips && !unobserved && !flaky;
 }
@@ -329,6 +332,16 @@ static bool fresh_sync_selftest(const char *path) {
   fputs("UNOBSERVED (missing node)\n", f);
   return !fclose(f) && ok && !log_pass(path, check);
 }
+static bool linked_verdict_selftest(void) {
+  const char linked[] = "SUITE VERDICT mode=cold groups_total=1 groups_ran=1 "
+      "groups_cached=0 groups_gated=0 groups_failed=0 self_skips=0 "
+      "env_unobserved=0 load_flaky=0 toolkey=123456789abc";
+  char module[sizeof(linked) + 96];
+  snprintf(module, sizeof(module), "%s hotswap_module=123456789abc hotswap_source=fixture.c", linked);
+  bool present;
+  return verdict_pass(linked, &present) && present &&
+         !verdict_pass(module, &present) && present;
+}
 static int selftest(void) {
   char path[PATH_CAP];
   const char *tmp = getenv("TMPDIR");
@@ -398,6 +411,7 @@ static int selftest(void) {
       "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0 "
       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
   ok &= banner_selftest(path);
+  ok &= linked_verdict_selftest();
   ok &= malformed_banner_selftest(path);
   ok &= fresh_sync_selftest(path);
   unlink(path);
