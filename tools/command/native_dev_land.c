@@ -4706,6 +4706,19 @@ bool dl_queued_precedes(const struct dl_row *row,
            (row->priority_seq == best->priority_seq && row->seq < best->seq);
 }
 
+/* Which queued row starts next: an unheld row precedes a held one (a
+ * publication hold defers its own row, never the rows queued behind it),
+ * then the queue order. Train membership and splitting use
+ * dl_queued_precedes alone: a cohort keeps its sequence order and its head
+ * stays first, held or not. */
+bool dl_pick_precedes(const struct dl_row *row, const struct dl_row *best)
+{
+    if (!best) return true;
+    if (row->publication_hold != best->publication_hold)
+        return best->publication_hold;
+    return dl_queued_precedes(row, best);
+}
+
 static const struct dl_row *dl_pick_steer(const struct dl_row *rows, size_t n)
 {
     size_t i;
@@ -4718,7 +4731,7 @@ static const struct dl_row *dl_pick_steer(const struct dl_row *rows, size_t n)
     }
     for (i = 0; i < n; i++)
         if (strcmp(rows[i].state, "queued") == 0 && !dlrb_is_parked(&rows[i]) &&
-            dl_queued_precedes(&rows[i], best))
+            dl_pick_precedes(&rows[i], best))
             best = &rows[i];
     return best;
 }
@@ -11821,7 +11834,7 @@ static struct dl_row *dl_precheck_next(struct dl_row *rows, size_t n,
         if (!dl_precheck_due(&rows[i], observed_main) ||
             (after && !dl_queued_precedes(after, &rows[i])))
             continue;
-        if (dl_queued_precedes(&rows[i], best))
+        if (dl_pick_precedes(&rows[i], best))
             best = &rows[i];
     }
     return best;
@@ -12070,7 +12083,7 @@ bool dl_step_pick_row(const struct dl_row *rows,
     }
     for (size_t i = 0; i < nrows; i++)
         if (strcmp(rows[i].state, "queued") == 0 && !dlrb_is_parked(&rows[i]) &&
-            dl_queued_precedes(&rows[i], best))
+            dl_pick_precedes(&rows[i], best))
             best = &rows[i];
     if (!best)
         return false;

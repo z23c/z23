@@ -232,7 +232,8 @@ int dl_rebase(const struct dl_dirs *d, struct dl_row *row,
 int dl_rebase_pair(const struct dl_dirs *d, struct dl_row *row,
                    const char *observed_main, char *why, size_t why_cap);
 /* The row dl_step_pick_row's queue order starts next: the in-flight row, else
- * the first queued row by priority then seq. False when there is none. */
+ * the first unparked queued row by hold (unheld first), priority, then seq.
+ * False when there is none. */
 bool dl_step_pick_row(const struct dl_row *rows, size_t nrows,
                       struct dl_row *pick, bool *inflight);
 /* A wall-clock deadline (monotonic ms, 0 none) for every dl_git spawn of the
@@ -258,6 +259,8 @@ int zcl_dev_land_lint_test(const char *const argv[], const char *log,
                            int64_t timeout_ms);
 #endif
 bool dl_queued_precedes(const struct dl_row *row, const struct dl_row *best);
+/* Hold-aware order for choosing the next queued row. */
+bool dl_pick_precedes(const struct dl_row *row, const struct dl_row *best);
 int dl_rows_lock(const char *landdir);
 void dl_unlock(int fd);
 bool dl_load_rows(const char *qpath, struct dl_row **rows_out, size_t *n_out,

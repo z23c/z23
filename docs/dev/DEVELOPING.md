@@ -1799,6 +1799,10 @@ rebase and lint against the shared landing worktree.
 `hold` and `release` do not take that lock: they rewrite the row's
 `publication_hold` atomically under the queue file lock, so a hold is admissible
 while a step runs, and the step re-reads it before its push checkpoint.
+The picker starts an unheld queued row before a held one; a held queued row
+can start only when no unheld row is pickable, is proven alone, and never joins
+a train. It cannot be sealed or published until released; an already in-flight
+train head can be held and remains in flight.
 
 The queue codec reserves a strict, exact predecessor tuple and an internal
 classifier distinguishes pending anchors from divergence. Submit and scheduler

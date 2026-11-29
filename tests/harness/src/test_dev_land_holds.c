@@ -9,8 +9,206 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_land_red_breaker.h"
 #include "platform/clock.h"
 
+static int dlx_picker_pass_held(void)
+{
+    int failures = 0;
+    TEST("land: the picker passes a held queued row when an unheld queued row exists") {
+        struct dl_row rows[] = {
+            {.seq = 410, .priority_seq = 410, .state = "queued", .publication_hold = true},
+            {.seq = 411, .priority_seq = 411, .state = "queued"}
+        }, pick;
+        bool inflight = false;
+        ASSERT(dl_step_pick_row(rows, 2, &pick, &inflight));
+        ASSERT_EQ(pick.seq, 411);
+        ASSERT(!inflight);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_picker_held_alone(void)
+{
+    int failures = 0;
+    TEST("land: a held queued row is picked when it is the only pickable row") {
+        struct dl_row rows[] = {
+            {.seq = 410, .priority_seq = 410, .state = "queued", .publication_hold = true},
+            {.seq = 411, .priority_seq = 411, .state = "queued", .publication_hold = true}
+        }, pick;
+        bool inflight = false;
+        ASSERT(dl_step_pick_row(rows, 1, &pick, &inflight));
+        ASSERT_EQ(pick.seq, 410); ASSERT(!inflight);
+        ASSERT(dl_step_pick_row(rows, 2, &pick, &inflight));
+        ASSERT_EQ(pick.seq, 410); ASSERT(!inflight);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_picker_inflight(void)
+{
+    int failures = 0;
+    TEST("land: the in-flight row is returned before any queued row, held or not") {
+        struct dl_row rows[] = {
+            {.seq = 409, .priority_seq = 409, .state = "inflight"},
+            {.seq = 410, .priority_seq = 410, .state = "queued"}
+        }, pick;
+        bool inflight = false;
+        ASSERT(dl_step_pick_row(rows, 2, &pick, &inflight));
+        ASSERT_EQ(pick.seq, 409); ASSERT(inflight);
+        rows[0].publication_hold = true; inflight = false;
+        ASSERT(dl_step_pick_row(rows, 2, &pick, &inflight));
+        ASSERT_EQ(pick.seq, 409); ASSERT(inflight);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_picker_parked(void)
+{
+    int failures = 0;
+    TEST("land: a parked queued row is still passed over") {
+        struct dl_row rows[] = {
+            {.seq = 409, .priority_seq = 409, .state = "queued", .phase = DLRB_PHASE},
+            {.seq = 410, .priority_seq = 410, .state = "queued", .publication_hold = true}
+        }, pick;
+        bool inflight = false;
+        ASSERT(dl_step_pick_row(rows, 2, &pick, &inflight));
+        ASSERT_EQ(pick.seq, 410); ASSERT(!inflight);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_picker_priority(void)
+{
+    int failures = 0;
+    TEST("land: within held rows and within unheld rows the order stays priority then seq") {
+        struct dl_row rows[] = {
+            {.seq = 411, .priority_seq = 9, .state = "queued"},
+            {.seq = 412, .priority_seq = 5, .state = "queued"}
+        }, pick;
+        bool inflight = false;
+        for (int held = 0; held < 2; held++) {
+            rows[0].publication_hold = held; rows[1].publication_hold = held;
+            ASSERT(dl_step_pick_row(rows, 2, &pick, &inflight));
+            ASSERT_EQ(pick.seq, 412); ASSERT(!inflight);
+            rows[0].priority_seq = 5;
+            ASSERT(dl_step_pick_row(rows, 2, &pick, &inflight));
+            ASSERT_EQ(pick.seq, 411); ASSERT(!inflight);
+            rows[0].priority_seq = 9;
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_picker_order(void)
+{
+    int failures = 0;
+    TEST("land: an unheld row precedes a held one whatever their sequences") {
+        struct dl_row rows[] = {
+            {.seq = 411, .priority_seq = 411},
+            {.seq = 409, .priority_seq = 409, .publication_hold = true},
+            {.seq = 410, .priority_seq = 410}
+        };
+        struct dl_row held = {.seq = 410, .priority_seq = 410, .publication_hold = true};
+        struct dl_row equal = held;
+        ASSERT(dl_pick_precedes(&rows[0], &held));
+        ASSERT(!dl_pick_precedes(&held, &rows[0]));
+        ASSERT(!dl_pick_precedes(&held, &held));
+        ASSERT(!dl_pick_precedes(&held, &equal));
+        ASSERT(!dl_pick_precedes(&equal, &held));
+        for (size_t i = 0; i < 3; i++)
+            for (size_t j = 0; j < 3; j++)
+                for (size_t k = 0; k < 3; k++)
+                    if (dl_pick_precedes(&rows[i], &rows[j]) &&
+                        dl_pick_precedes(&rows[j], &rows[k]))
+                        ASSERT(dl_pick_precedes(&rows[i], &rows[k]));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_picker_step_held(void)
+{
+    int failures = 0;
+    TEST("land: step starts an unheld row ahead of a held queued row") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char second[64];
+        dlx_isolate("picker_pass_held");
+        ASSERT(dlx_rig_make(&rig, "picker_pass_held_rig"));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        dlx_submit(&c, &rig, rig.tip);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        ASSERT(dlx_commit(rig.clone, "second.txt", "second\n", second));
+        dlx_submit(&c, &rig, second);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 1);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "seq"), 2);
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "started"); dlx_end(&c);
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_picker_cohort_order(void)
+{
+    int failures = 0;
+    TEST("land: cohort order remains priority then seq regardless of holds") {
+        struct dl_row held = {.seq = 410, .priority_seq = 410, .publication_hold = true};
+        struct dl_row later = {.seq = 411, .priority_seq = 411};
+        ASSERT(!dl_queued_precedes(&later, &held));
+        ASSERT(dl_queued_precedes(&held, &later));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_picker_held_flight(void)
+{
+    int failures = 0;
+    TEST("land: a held in-flight head precedes queued rows in step and status") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char second[64];
+        dlx_isolate("picker_held_flight");
+        ASSERT(dlx_rig_make(&rig, "picker_held_flight_rig"));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        dlx_submit(&c, &rig, rig.tip);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "seq"), 1); dlx_end(&c);
+        dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 1);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        ASSERT(dlx_commit(rig.clone, "second.txt", "second\n", second));
+        dlx_submit(&c, &rig, second);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        ASSERT(dlx_status_json(&c));
+        const struct json_value *flight = json_get(&c.reply.data, "in_flight");
+        const struct json_value *steer = json_get(&c.reply.data, "steer");
+        ASSERT(flight && steer);
+        ASSERT_EQ(json_get_int(json_get(flight, "seq")), 1);
+        ASSERT(json_get_bool(json_get(flight, "publication_hold")));
+        ASSERT_EQ(json_get_int(json_get(steer, "seq")), 1); dlx_end(&c);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "seq"), 1); dlx_end(&c);
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
 
 /* Change the native fixture's one empty pushed-tip field, without adding
  * a duplicate key or changing any publication/signature field. */
@@ -299,7 +497,15 @@ static bool dlx_hold_upgrade_duplicate(struct dlx_rig *rig)
 
 int dlx_publication_hold_cases(void)
 {
-    int failures = 0;
+    int failures = dlx_picker_pass_held();
+    failures += dlx_picker_held_alone();
+    failures += dlx_picker_inflight();
+    failures += dlx_picker_parked();
+    failures += dlx_picker_priority();
+    failures += dlx_picker_order();
+    failures += dlx_picker_step_held();
+    failures += dlx_picker_cohort_order();
+    failures += dlx_picker_held_flight();
     TEST("land: retained hold permits proof but refuses step/drive publication; release restores flow") {
         struct dlx_rig rig;
         struct dlx_call c;
