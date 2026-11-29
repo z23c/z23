@@ -19,6 +19,7 @@
  */
 
 #include "native_fleet_objectives.h"
+#include "command/native_devagent_usage_internal.h"
 
 #include "base/safe_alloc.h"
 #include "json/json.h"
@@ -592,20 +593,13 @@ struct zcl_objective_value zcl_objectives_tokens_per_landed_commit(
 #define TPV_LEAF "fleet.objectives.value"
 #define TPV_SCREEN_MAX 8192u
 
-/* The lead's own spend: its Claude Code transcript (one JSON object per
- * line). A line over TPL_LINE_CAP is skipped and counted, as is a line that
- * does not parse; an assistant line with a usage object is one call. */
-#define TPL_LINE_CAP ((size_t)8u * 1024u * 1024u)
 #define TPL_PATH_CAP 1024u
 
-struct tpl_sum {
-    int64_t calls, input, creation, cache, output, skipped;
-};
 
 struct tpv_lead {
-    bool measured;
+    bool observed, measured;
     char reason[ZCL_OBJECTIVES_REASON_MAX];
-    struct tpl_sum sum;
+    struct dvu_lead_usage sum;
 };
 
 /* ~/.claude/projects/ plus the checkout's absolute path with every '/'
@@ -678,72 +672,6 @@ static bool tpl_path(const struct zcl_objectives_options *options, char *buf,
     return true;
 }
 
-static void tpl_usage(const struct json_value *usage, struct tpl_sum *s)
-{
-    s->calls++;
-    s->input = tpc_add(s->input, json_get_int(json_get(usage, "input_tokens")));
-    s->creation = tpc_add(s->creation,
-                          json_get_int(json_get(usage,
-                                                "cache_creation_input_tokens")));
-    s->cache = tpc_add(s->cache,
-                       json_get_int(json_get(usage,
-                                             "cache_read_input_tokens")));
-    s->output = tpc_add(s->output,
-                        json_get_int(json_get(usage, "output_tokens")));
-}
-
-/* One transcript line: an assistant message with a usage object is one call;
- * any other line is ignored; a line that does not parse is skipped. */
-static void tpl_line(char *line, size_t len, struct tpl_sum *s)
-{
-    struct json_value v;
-    const struct json_value *usage;
-    json_init(&v);
-    if (!json_read(&v, line, len)) {
-        s->skipped++;
-        json_free(&v);
-        return;
-    }
-    usage = json_get(json_get(&v, "message"), "usage");
-    if (usage && json_size(usage) > 0 &&
-        strcmp(json_get_str(json_get(&v, "type")), "assistant") == 0)
-        tpl_usage(usage, s);
-    json_free(&v);
-}
-
-/* Walks the transcript one bounded line at a time. False, with reason set,
- * when the file is missing or unreadable. */
-static bool tpl_scan(const char *path, struct tpl_sum *s, char *reason,
-                     size_t cap)
-{
-    char *line = zcl_malloc(TPL_LINE_CAP, "tpl_line");
-    size_t len = 0;
-    int status = 0;
-    FILE *f;
-    if (!line) {
-        (void)snprintf(reason, cap, "out of memory reading the lead transcript");
-        return false;
-    }
-    f = fopen(path, "rb");
-    if (!f) {
-        free(line);
-        (void)snprintf(reason, cap, "missing lead transcript");
-        return false;
-    }
-    while ((status = tpc_read_line(f, line, TPL_LINE_CAP, &len)) > 0) {
-        if (status == 2)
-            s->skipped++;
-        else
-            tpl_line(line, len, s);
-    }
-    free(line);
-    if (fclose(f) != 0 || status < 0) {
-        (void)snprintf(reason, cap, "unreadable lead transcript");
-        return false;
-    }
-    return true;
-}
-
 /* Reads the lead's usage into lead. Never fails the report: an unreadable
  * transcript leaves the row unmeasured with the reason. */
 static void tpv_lead_read(const struct zcl_objectives_options *options,
@@ -751,7 +679,7 @@ static void tpv_lead_read(const struct zcl_objectives_options *options,
 {
     char buf[TPL_PATH_CAP];
     const char *path = NULL;
-    struct tpl_sum s;
+    struct dvu_lead_usage s;
     memset(&s, 0, sizeof(s));
     lead->measured = false;
     if (!tpl_path(options, buf, sizeof(buf), &path)) {
@@ -759,10 +687,23 @@ static void tpv_lead_read(const struct zcl_objectives_options *options,
                        "no lead transcript in this checkout's Claude project");
         return;
     }
-    if (!tpl_scan(path, &s, lead->reason, sizeof(lead->reason)))
+    if (!dvu_read_lead_usage(path, &s, lead->reason, sizeof(lead->reason)))
         return;
-    lead->measured = true;
+    lead->observed = true;
     lead->sum = s;
+    const char *reason = NULL;
+    if (s.unkeyed || s.unattributed || s.skipped)
+        reason = "incomplete lead transcript identity or record coverage";
+    else if (!s.calls)
+        reason = "no keyed root assistant usage in lead transcript";
+    else if (s.input < 0 || s.creation < 0 || s.cache < 0 || s.output < 0)
+        reason = "lead transcript omits one or more token counters";
+    else if (s.input > INT64_MAX - s.creation || s.input + s.creation > INT64_MAX - s.output)
+        reason = "lead transcript fresh tokens exceed INT64_MAX";
+    if (reason)
+        (void)snprintf(lead->reason, sizeof(lead->reason), "%s", reason);
+    else
+        lead->measured = true;
 }
 
 /* Everything the report reads: the landed lanes, the agent index, the joined
@@ -969,7 +910,7 @@ static void tpv_screen_roles(char *out, size_t cap, size_t *used,
     }
 }
 
-static int64_t tpv_lead_fresh(const struct tpl_sum *s)
+static int64_t tpv_lead_fresh(const struct dvu_lead_usage *s)
 {
     return tpc_add(tpc_add(s->input, s->creation), s->output);
 }
@@ -979,7 +920,7 @@ static int64_t tpv_lead_fresh(const struct tpl_sum *s)
 static void tpv_screen_lead(char *out, size_t cap, size_t *used,
                             const struct tpv_read *rd)
 {
-    const struct tpl_sum *s = &rd->lead.sum;
+    const struct dvu_lead_usage *s = &rd->lead.sum;
     if (!rd->lead.measured) {
         tpv_add(out, cap, used, "lead unmeasured: %s\n", rd->lead.reason);
         return;
@@ -1090,22 +1031,21 @@ static bool tpv_push_totals(struct json_value *data, const struct tpv_read *rd,
 /* The lead object's counts: calls, the four token columns, the fresh total
  * (uncached input with cache creation, plus output, as the ledger counts it)
  * and the skipped lines. */
-static bool tpv_push_lead_counts(struct json_value *o, const struct tpl_sum *s)
+static bool tpv_push_lead_counts(struct json_value *o, const struct dvu_lead_usage *s)
 {
     return json_push_kv_int(o, "calls", s->calls) &&
            json_push_kv_int(o, "input_tokens", s->input) &&
            json_push_kv_int(o, "cache_creation_tokens", s->creation) &&
            json_push_kv_int(o, "cache_read_tokens", s->cache) &&
            json_push_kv_int(o, "output_tokens", s->output) &&
-           json_push_kv_int(o, "fresh_total", tpv_lead_fresh(s)) &&
-           json_push_kv_int(o, "skipped", s->skipped);
+           json_push_kv_int(o, "fresh_total", tpv_lead_fresh(s));
 }
 
 /* The lead's share of the worker cache reads and of the worker outputs. */
 static bool tpv_push_lead_shares(struct json_value *o,
                                  const struct tpv_read *rd)
 {
-    const struct tpl_sum *s = &rd->lead.sum;
+    const struct dvu_lead_usage *s = &rd->lead.sum;
     return json_push_kv_int(o, "share_cache_read_pct",
                             tpv_share(s->cache,
                                       tpc_add(s->cache, rd->worker_cache))) &&
@@ -1123,6 +1063,15 @@ static bool tpv_push_lead(struct json_value *data, const struct tpv_read *rd)
     json_init(&o);
     json_set_object(&o);
     ok = json_push_kv_bool(&o, "measured", rd->lead.measured);
+    if (rd->lead.observed) {
+        const struct dvu_lead_usage *s = &rd->lead.sum;
+        ok = ok && json_push_kv_int(&o, "observed_calls", s->calls) &&
+             json_push_kv_int(&o, "duplicate_lines", s->duplicates) &&
+             json_push_kv_int(&o, "unkeyed", s->unkeyed) &&
+             json_push_kv_int(&o, "unattributed", s->unattributed) &&
+             json_push_kv_int(&o, "sidechain_lines", s->sidechain) &&
+             json_push_kv_int(&o, "skipped", s->skipped);
+    }
     if (!rd->lead.measured)
         ok = ok && json_push_kv_str(&o, "reason", rd->lead.reason);
     else

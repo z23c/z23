@@ -465,31 +465,26 @@ static bool fox_val_write_meta(const char *root)
            fox_tok_meta(root, "r1", "Fix inbound body re-fetch gap");
 }
 
-/* A lead transcript: two assistant lines with usage (input 2+3, creation
- * 100+200, cache read 1000+3000, output 50+70), a user line and a line that
- * does not parse. */
+/* One repeated root message, a second message and an unrelated user turn. */
 static bool fox_lead_write(const char *path)
 {
+    static const char first[] =
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"id\":\"first\","
+        "\"usage\":{\"input_tokens\":2,\"cache_creation_input_tokens\":100,"
+        "\"cache_read_input_tokens\":1000,\"output_tokens\":50}}}\n";
+    static const char second[] =
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"id\":\"second\","
+        "\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":200,"
+        "\"cache_read_input_tokens\":3000,\"output_tokens\":70}}}\n";
     FILE *f = fopen(path, "wb");
-    bool ok;
     if (!f)
         return false;
-    ok = fputs("{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":2,"
-               "\"cache_creation_input_tokens\":100,"
-               "\"cache_read_input_tokens\":1000,\"output_tokens\":50}}}\n",
-               f) >= 0 &&
-         fputs("{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n", f) >= 0 &&
-         fputs("{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":3,"
-               "\"cache_creation_input_tokens\":200,"
-               "\"cache_read_input_tokens\":3000,\"output_tokens\":70}}}\n",
-               f) >= 0 &&
-         fputs("{\"type\":\"assistant\",\"message\":{\"usage\"\n", f) >= 0;
+    bool ok = fputs(first, f) >= 0 && fputs(first, f) >= 0 &&
+              fputs("{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n", f) >= 0 &&
+              fputs(second, f) >= 0;
     return fclose(f) == 0 && ok;
 }
 
-/* The lead row on the fixture: 2 calls, fresh 5 + 300 + 120 = 425, cache
- * reads 4000 of 4000 + 5450 worker reads (42 percent), outputs 120 of
- * 120 + 1800 (6 percent), one line skipped. */
 static bool fox_lead_is(const struct json_value *data)
 {
     const struct json_value *l = json_get(data, "lead");
@@ -500,7 +495,8 @@ static bool fox_lead_is(const struct json_value *data)
            json_get_int(json_get(l, "cache_read_tokens")) == 4000 &&
            json_get_int(json_get(l, "output_tokens")) == 120 &&
            json_get_int(json_get(l, "fresh_total")) == 425 &&
-           json_get_int(json_get(l, "skipped")) == 1 &&
+           json_get_int(json_get(l, "skipped")) == 0 &&
+           json_get_int(json_get(l, "duplicate_lines")) == 1 &&
            json_get_int(json_get(l, "share_cache_read_pct")) == 42 &&
            json_get_int(json_get(l, "share_output_pct")) == 6;
 }
@@ -601,6 +597,28 @@ static bool fox_val_check(const struct json_value *data)
            strstr(json_get_str(json_get(data, "screen")), "fix") != NULL;
 }
 
+static bool fox_lead_incomplete(const char *ledger, const char *outcomes, const char *path,
+                                const char *row, const char *coverage)
+{
+    if (!fox_lead_write(path))
+        return false;
+    FILE *f = fopen(path, "ab");
+    if (!f)
+        return false;
+    bool wrote = fputs(row, f) >= 0;
+    if (fclose(f) != 0 || !wrote)
+        return false;
+    struct json_value data;
+    char reason[ZCL_OBJECTIVES_REASON_MAX] = "";
+    bool ok = fox_val_run(ledger, outcomes, path, &data, reason, sizeof(reason));
+    const struct json_value *lead = json_get(&data, "lead");
+    ok = ok && !json_get_bool(json_get(lead, "measured")) &&
+         json_get_str(json_get(lead, "reason"))[0] && !json_get(lead, "fresh_total") &&
+         !json_get(lead, "share_output_pct") && (!coverage || json_get_int(json_get(lead, coverage)) == 1);
+    json_free(&data);
+    return ok;
+}
+
 static bool fox_val_model_families(const char *ledger, const char *outcomes,
                                    const char *session)
 {
@@ -659,7 +677,7 @@ static int fox_case_value(const char *root)
         PASS();
     }
     TEST("objectives: fleet.objectives.value reads the lead's usage from the "
-         "session transcript, skipping the malformed line") {
+         "session transcript by distinct root message ID") {
         ASSERT(fox_val_write_ledger(ledger));
         ASSERT(fox_tok_write_outcomes(outcomes));
         ASSERT(fox_val_write_meta(root));
@@ -669,6 +687,12 @@ static int fox_case_value(const char *root)
                          sizeof(reason));
         if (ok)
             ok = fox_lead_is(&data);
+        if (ok)
+            ok = fox_lead_incomplete(ledger, outcomes, session, "{\"message\":{\"usage\":\n", "skipped") &&
+                 fox_lead_incomplete(ledger, outcomes, session,
+                     "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"usage\":{}}}\n", "unkeyed") &&
+                 fox_lead_incomplete(ledger, outcomes, session,
+                     "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"id\":\"missing\",\"usage\":{}}}\n", NULL);
         json_free(&data);
         ASSERT(ok);
         PASS();
