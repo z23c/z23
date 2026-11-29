@@ -1491,7 +1491,7 @@ static bool dlx_engine_refs_observed(const struct dlx_call *c, const struct dlx_
 static bool dlx_engine_optional_corruption(const struct dlx_rig *rig)
 {
     struct dlx_call c;
-    if (!dlx_queue_field_once(rig->tip, "\"seq\":1,", "\"engine_attempts_json\":{\"seq\":99},\"seq\":1,")) return false;
+    if (!dlx_queue_field_once(rig->tip, "\"seq\":1,", "\"engine_\\u0061ttempts_json\":{\"seq\":99},\"seq\":1,")) return false;
     dlx_engine_offer(&c, rig, 3, false, NULL);
     bool ok = dlx_ok(&c) && dlx_int(&c, "seq") == 1 && !json_get(&c.reply.data, "engine_attempts");
     dlx_end(&c);

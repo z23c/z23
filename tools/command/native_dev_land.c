@@ -793,24 +793,24 @@ static bool dl_held_priority(const struct json_value *field, bool hold, long lon
     return true;
 }
 
-static bool dl_row_json_ok(const char *line, long long *priority,
-                           bool *has_priority, bool *hold)
+struct dl_row_prefix {
+    long long priority;
+    bool has_priority, hold;
+};
+
+static bool dl_row_json_ok(const struct json_value *doc, struct dl_row_prefix *prefix)
 {
-    struct json_value doc;
     const struct json_value *field;
-    json_init(&doc);
-    bool ok = json_read(&doc, line, strlen(line)) && doc.type == JSON_OBJ &&
-              dl_row_members_ok(&doc);
-    if (ok) ok = dl_hold_field(&doc, hold);
-    field = ok ? json_get(&doc, "priority_seq") : NULL;
-    *has_priority = field != NULL;
-    if (field) ok = dl_held_priority(field, *hold, priority);
-    field = ok ? json_get(&doc, "push_diagnostic_pending") : NULL;
+    bool ok = dl_row_members_ok(doc);
+    if (ok) ok = dl_hold_field(doc, &prefix->hold);
+    field = ok ? json_get(doc, "priority_seq") : NULL;
+    prefix->has_priority = field != NULL;
+    if (field) ok = dl_held_priority(field, prefix->hold, &prefix->priority);
+    field = ok ? json_get(doc, "push_diagnostic_pending") : NULL;
     if (field)
         ok = field->type == JSON_INT && json_get_int(field) >= 0 && json_get_int(field) <= 1;
-    field = ok ? json_get(&doc, "fence_peer") : NULL;
+    field = ok ? json_get(doc, "fence_peer") : NULL;
     if (field) ok = field->type == JSON_INT && json_get_int(field) >= 0;
-    json_free(&doc);
     return ok;
 }
 
@@ -1129,20 +1129,14 @@ static bool dl_parse_dispatch_fields(const char *line, struct dl_row *r)
         (strcmp(r->state, "fenced") != 0 || r->fence_peer > 0);
 }
 
-static bool dl_parse_row_fields(const char *line, struct dl_row *r)
+static bool dl_parse_row_fields(const char *line, struct dl_row *r,
+                                const struct dl_row_prefix *prefix)
 {
-    long long priority = 0;
-    bool has_priority = false;
-    bool hold = false;
-    if (!line || !line[0] || !r)
-        return false;
-    if (!dl_row_json_ok(line, &priority, &has_priority, &hold))
-        return false;
     memset(r, 0, sizeof(*r));
-    r->publication_hold = hold;
+    r->publication_hold = prefix->hold;
     if (!dl_line_int(line, "seq", &r->seq) || r->seq < 1)
         return false;
-    if (!dl_priority_parse(r, priority, has_priority))
+    if (!dl_priority_parse(r, prefix->priority, prefix->has_priority))
         return false;
     if (!dl_row_strings(line, r)) return false;
     if (!dl_worktree_shape_ok(r->worktree))
@@ -1161,32 +1155,38 @@ static bool dl_parse_row_fields(const char *line, struct dl_row *r)
 
 /* Interpret admission references separately from the authoritative queue
  * fields. A nested malformed value must not shadow the legacy scalar scanner. */
-static bool dl_parse_engine_row(const char *line, struct dl_row *r)
+static bool dl_parse_engine_row(struct json_value *doc, struct dl_row *r,
+                                const struct dl_row_prefix *prefix)
 {
-    struct json_value doc = {0};
     char refs[DL_ENGINE_REFS_CAP] = "", clean[DL_LINE_CAP];
-    if (!json_read(&doc, line, strlen(line))) return false;
     size_t seen = 0;
-    if (doc.type != JSON_OBJ) { json_free(&doc); return false; }
-    for (size_t i = 0; i < doc.num_children; i++) {
-        if (strcmp(doc.keys[i], "engine_attempts_json")) continue;
-        struct json_value *v = &doc.children[i];
+    for (size_t i = 0; i < doc->num_children; i++) {
+        if (strcmp(doc->keys[i], "engine_attempts_json")) continue;
+        struct json_value *v = &doc->children[i];
         seen++;
         if (v->type == JSON_STR && !dl_engine_refs_pack(v, refs)) refs[0] = 0;
         json_set_null(v);
     }
-    bool complete = json_write(&doc, clean, sizeof(clean)) < sizeof(clean);
-    json_free(&doc);
-    if (!complete || !dl_parse_row_fields(clean, r)) return false;
-    if (seen == 1 && !strstr(line, "\\u0000"))
+    if (json_write(doc, clean, sizeof(clean)) >= sizeof(clean) ||
+        !dl_parse_row_fields(clean, r, prefix)) return false;
+    if (seen == 1)
         memcpy(r->engine_refs, refs, sizeof(refs));
     return true;
 }
 
 static bool dl_parse_row(const char *line, struct dl_row *r)
 {
-    return line && strstr(line, "\"engine_attempts_json\"")
-        ? dl_parse_engine_row(line, r) : dl_parse_row_fields(line, r);
+    if (!line || !*line || !r) return false;
+    struct json_value doc = {0};
+    struct dl_row_prefix prefix = {0};
+    bool ok = json_read(&doc, line, strlen(line)) && dl_row_json_ok(&doc, &prefix);
+    if (ok && json_get(&doc, "engine_attempts_json")) {
+        ok = dl_parse_engine_row(&doc, r, &prefix);
+        json_free(&doc);
+        return ok;
+    }
+    json_free(&doc);
+    return ok && dl_parse_row_fields(line, r, &prefix);
 }
 
 static bool dl_escape_proof_fields(const struct dl_row *r,
