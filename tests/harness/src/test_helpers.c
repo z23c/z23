@@ -906,6 +906,82 @@ void test_evidence_reset(void)
     evidence_unlock();
 }
 
+static char g_case_filter[129];
+static bool g_case_filter_read, g_case_filter_active;
+static unsigned g_case_ran, g_case_skipped;
+static atomic_flag g_case_lock = ATOMIC_FLAG_INIT;
+
+static void case_lock(void)
+{
+    while (atomic_flag_test_and_set_explicit(&g_case_lock, memory_order_acquire)) {
+    }
+}
+
+static void case_unlock(void)
+{
+    atomic_flag_clear_explicit(&g_case_lock, memory_order_release);
+}
+
+/* Caller holds the lock: capture the environment once, not a getenv pointer
+ * that a later environment change could invalidate. */
+static void case_filter_init(void)
+{
+    if (!g_case_filter_read) {
+        const char *filter = getenv("ZCL_TEST_CASE");
+        g_case_filter_active = filter != NULL;
+        if (filter) (void)snprintf(g_case_filter, sizeof g_case_filter, "%s", filter);
+        g_case_filter_read = true;
+    }
+}
+
+int test_case_begin(const char *name)
+{
+    test_evidence_reset();
+    case_lock();
+    case_filter_init();
+    bool skip = g_case_filter_active && !strstr(name, g_case_filter);
+    if (skip) g_case_skipped++;
+    else g_case_ran++;
+    case_unlock();
+    if (skip) {
+        printf("%s... SKIP (case filter)\n", name);
+        return 0;
+    }
+    printf("%s... ", name);
+    return 1;
+}
+
+void test_case_summary(void)
+{
+    case_lock();
+    case_filter_init();
+    if (g_case_filter_active)
+        printf("case filter: \"%s\" ran=%u skipped=%u\n",
+               g_case_filter, g_case_ran, g_case_skipped);
+    case_unlock();
+}
+
+#if defined(ZCL_TESTING)
+void test_case_filter_seam(const char *filter)
+{
+    case_lock();
+    g_case_filter_active = filter != NULL;
+    if (filter) (void)snprintf(g_case_filter, sizeof g_case_filter, "%s", filter);
+    g_case_filter_read = true;
+    g_case_ran = 0;
+    g_case_skipped = 0;
+    case_unlock();
+}
+
+void test_case_counts(unsigned *ran, unsigned *skipped)
+{
+    case_lock();
+    *ran = g_case_ran;
+    *skipped = g_case_skipped;
+    case_unlock();
+}
+#endif
+
 void test_note(const char *fmt, ...)
 {
     char line[TEST_EVIDENCE_NOTE];

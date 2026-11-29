@@ -3670,6 +3670,147 @@ static int test_runner_diagnostic_once(void)
     return failures;
 }
 
+static bool tgs_case_lines_match(const char *baseline, const char *filtered)
+{
+    unsigned count = 0;
+    const char *p = baseline;
+    while ((p = strstr(p, "zcl_hex_")) != NULL) {
+        const char *end = strstr(p, "... OK\n");
+        if (!end || end - p > 250 || strchr(p, '\n') < end) return false;
+        char line[320];
+        int n = snprintf(line, sizeof line, "%.*s... %s\n", (int)(end - p), p,
+                         strstr(p, "NUL-terminates") &&
+                         strstr(p, "NUL-terminates") < end ? "OK" : "SKIP (case filter)");
+        if (n < 0 || (size_t)n >= sizeof line || !strstr(filtered, line)) return false;
+        count++;
+        p = end + 7;
+    }
+    return count == 25;
+}
+
+static int test_runner_case_filter(void)
+{
+    int failures = 0;
+    TEST("runner: case-filter diagnostic selects exactly one without evidence") {
+        static char out[1024 * 1024], baseline[1024 * 1024];
+        char root[PATH_MAX], exe[PATH_MAX], command[8 * PATH_MAX], path[PATH_MAX + 64];
+        test_make_tmpdir(root, sizeof root, "tgs_case", "filter");
+        ASSERT(os_proc_exe_path(exe, sizeof exe));
+        int n = snprintf(command, sizeof command,
+            "cd '%s' && env -u ZCL_TEST_CASE '%s' --diagnostic-once --exact=test_hex_codec 2>&1", root, exe);
+        ASSERT(n > 0 && (size_t)n < sizeof command);
+        ASSERT_EQ(capture_command(command, baseline, sizeof baseline), 3);
+        n = snprintf(command, sizeof command,
+            "cd '%s' && ZCL_TEST_CACHE=1 ZCL_TESTCACHE_STORE_ROOT='%s/cache' ZCL_TEST_TIMING_DIR='%s/timing' ZCL_DEV_OBSERVATION_STORE='%s/observations' env -u ZCL_TEST_CASE '%s' --diagnostic-once --no-cache --exact=test_hex_codec '--case=NUL-terminates' 2>&1",
+            root, root, root, root, exe);
+        ASSERT(n > 0 && (size_t)n < sizeof command);
+        ASSERT_EQ(capture_command(command, out, sizeof out), 3);
+        ASSERT(tgs_case_lines_match(baseline, out));
+        ASSERT(strstr(out, "case filter: \"NUL-terminates\" ran=1 skipped=24\n") != NULL);
+        ASSERT(strstr(out, "DIAGNOSTIC ONLY: group=test_hex_codec case=NUL-terminates failed=0; not acceptance evidence\n") != NULL);
+        ASSERT(strstr(out, "SUITE VERDICT") == NULL);
+        const char *absent[] = {"cache", "timing", "observations", "build/test-verdict.json"};
+        for (size_t i = 0; i < sizeof absent / sizeof absent[0]; i++) {
+            (void)snprintf(path, sizeof path, "%s/%s", root, absent[i]);
+            ASSERT(access(path, F_OK) != 0);
+        }
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_runner_case_refusals(void)
+{
+    int failures = 0;
+    TEST("runner: case-filter refuses acceptance and invalid text") {
+        char exe[PATH_MAX], command[3 * PATH_MAX], out[65536], long_case[130];
+        ASSERT(os_proc_exe_path(exe, sizeof exe));
+        int n = snprintf(command, sizeof command, "env -u ZCL_TEST_CASE '%s' --exact=test_hex_codec '--case=NUL-terminates' 2>&1", exe);
+        ASSERT(n > 0 && (size_t)n < sizeof command);
+        ASSERT_EQ(capture_command(command, out, sizeof out), 2);
+        n = snprintf(command, sizeof command, "ZCL_TEST_CASE=NUL-terminates '%s' --exact=test_hex_codec 2>&1", exe);
+        ASSERT(n > 0 && (size_t)n < sizeof command);
+        ASSERT_EQ(capture_command(command, out, sizeof out), 2);
+        ASSERT(strstr(out, "zcl_hex_encode:") == NULL);
+        ASSERT(strstr(out, "SUITE VERDICT") == NULL);
+        memset(long_case, 'x', 129);
+        long_case[129] = 0;
+        const char *bad[] = {"", long_case, "bad\ntext"};
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            n = snprintf(command, sizeof command, "env -u ZCL_TEST_CASE '%s' --diagnostic-once --exact=test_hex_codec '--case=%s' 2>&1", exe, bad[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof command);
+            ASSERT_EQ(capture_command(command, out, sizeof out), 2);
+        }
+        n = snprintf(command, sizeof command, "env -u ZCL_TEST_CASE '%s' --diagnostic-once --exact=test_hex_codec '--case=no-such-case-text-1129' 2>&1", exe);
+        ASSERT(n > 0 && (size_t)n < sizeof command);
+        ASSERT_EQ(capture_command(command, out, sizeof out), 3);
+        ASSERT(strstr(out, "case filter: \"no-such-case-text-1129\" ran=0 skipped=25\n") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+static int tgs_case_seam_child(void)
+{
+    int failures = 0;
+    unsigned ran, skipped;
+    test_case_filter_seam("match");
+    if (test_case_begin("matching") != 1 || test_case_begin("other") != 0) return 1;
+    test_case_counts(&ran, &skipped);
+    if (ran != 1 || skipped != 1) return 2;
+    test_case_filter_seam(NULL);
+    if (test_case_begin("matching") != 1 || test_case_begin("other") != 1) return 3;
+    test_case_counts(&ran, &skipped);
+    if (ran != 2 || skipped != 0) return 4;
+    test_case_filter_seam("not-selected");
+    TEST("unreachable skipped body") {
+        ASSERT(false);
+        PASS();
+    } _test_next:;
+    test_case_counts(&ran, &skipped);
+    test_case_summary();
+    return failures || ran != 0 || skipped != 1;
+}
+
+static int test_runner_case_seam(void)
+{
+    int failures = 0;
+    TEST("runner: case-filter seam counts and skipped body is unreachable") {
+        int fds[2], status = 0;
+        char out[4096];
+        ASSERT(pipe(fds) == 0);
+        fflush(stdout);
+        pid_t pid = fork();
+        ASSERT(pid >= 0);
+        if (pid == 0) {
+            close(fds[0]);
+            if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(10);
+            close(fds[1]);
+            if (unsetenv("ZCL_TEST_CASE") != 0) _exit(11);
+            int rc = tgs_case_seam_child();
+            fflush(stdout);
+            _exit(rc);
+        }
+        close(fds[1]);
+        size_t used = 0;
+        ssize_t n;
+        while (used < sizeof out - 1 &&
+               (n = read(fds[0], out + used, sizeof out - 1 - used)) > 0)
+            used += (size_t)n;
+        out[used] = 0;
+        close(fds[0]);
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        ASSERT(strstr(out, "unreachable skipped body... SKIP (case filter)") != NULL);
+        ASSERT(strstr(out, "case filter: \"not-selected\" ran=0 skipped=1") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
+
 static int test_runner_retry_probe_bounds(void)
 {
     int failures = 0;
@@ -4517,6 +4658,11 @@ int test_test_group_selector(void)
     failures += test_runner_private_state();
     failures += test_runner_retry_evidence();
     failures += test_runner_diagnostic_once();
+    failures += test_runner_case_filter();
+    failures += test_runner_case_refusals();
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+    failures += test_runner_case_seam();
+#endif
 #if !defined(_WIN32)
     failures += test_runner_signal_diagnostic();
 #endif

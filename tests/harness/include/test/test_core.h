@@ -462,6 +462,12 @@ long long test_forked_exec_data_mb(long long budget_mb);
  * the caller's buffer. NULL or empty notes nothing. */
 #define TEST_EVIDENCE_CAP 4096
 void test_evidence_reset(void);
+int test_case_begin(const char *name);
+void test_case_summary(void);
+#if defined(ZCL_TESTING)
+void test_case_filter_seam(const char *filter);
+void test_case_counts(unsigned *ran, unsigned *skipped);
+#endif
 void test_note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void test_note_bytes(const char *label, const void *buf, size_t len);
 void test_note_child(const char *label, int rc, const char *out);
@@ -1270,7 +1276,7 @@ int spec_consensus_compat(void);
  * Requires `int failures = 0;` in scope. */
 
 #define TEST(name) \
-    for (int _t_once = (test_evidence_reset(), printf("%s... ", name), 1); \
+    for (int _t_once = test_case_begin(name); \
          _t_once; _t_once = 0)
 
 /* ── Assertion failure reporting ──────────────────────────────────

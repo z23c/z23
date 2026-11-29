@@ -1478,6 +1478,7 @@ static void child_run(size_t idx, const char *out_path, const char *state_path,
     ecc_stop();
     failures = child_leak_check(failures, g_groups[idx].name);
 
+    test_case_summary();
     fflush(stdout);
     fflush(stderr);
     _exit(failures ? 1 : 0);
@@ -3730,6 +3731,7 @@ struct run_opts {
     const char *changed_sources[32];
     size_t changed_source_count;
     bool diagnostic_once;
+    const char *case_filter;
 };
 
 /* The state the stages of main hand to one another. */
@@ -3946,6 +3948,14 @@ static bool cli_parse_cache_flag(const char *a, struct run_opts *o)
 static int cli_parse_arg(const char *a, struct run_opts *o)
 {
     if (cli_parse_numeric(a, o) || cli_parse_mode(a, o)) return 1;
+    if (strncmp(a, "--case=", 7) == 0) {
+        if (o->case_filter) {
+            fprintf(stderr, "test_parallel: pass only one --case\n");
+            return -1;
+        }
+        o->case_filter = a + 7;
+        return 1;
+    }
     if (strncmp(a, "--failure-priority=", 19) == 0) {
         o->failure_priority = o->failure_priority ? "," : a + 19;
         return 1;
@@ -3967,7 +3977,7 @@ static void cli_usage(const char *argv0)
             "[--cache-snapshot --changed-source=PATH] "
             "[--cold-audit] [--emit-observations|--collect-observations] "
             "[--activate-proof-contracts] "
-            "[--diagnostic-once] "
+            "[--diagnostic-once [--case=TEXT]] "
             "[--cache-probe-only [--cache-seed-pass]] "
             "[--write-capsule=PATH|--use-capsule=PATH "
             "--capsule-source-id=ID --capsule-mutation-id=ID "
@@ -3998,6 +4008,7 @@ static int cli_parse(int argc, char **argv, struct run_opts *o)
 static bool cli_diagnostic_arg(const char *a)
 {
     return strncmp(a, "--exact=", 8) == 0 || strncmp(a, "--jobs=", 7) == 0 ||
+        strncmp(a, "--case=", 7) == 0 ||
         (strncmp(a, "-j", 2) == 0 && a[2]) || strncmp(a, "--timeout=", 10) == 0 ||
         strcmp(a, "--verbose") == 0 || strcmp(a, "-v") == 0 ||
         strcmp(a, "--no-cache") == 0 || strcmp(a, "--list-build-needs") == 0 ||
@@ -4025,8 +4036,32 @@ static bool cli_diagnostic_options(int argc, char **argv, struct run_opts *o)
     return diagnostic == 1;
 }
 
+static bool cli_case_filter_valid(const struct run_opts *o)
+{
+    if (!o->diagnostic_once && (o->case_filter || getenv("ZCL_TEST_CASE"))) {
+        fprintf(stderr, "test_parallel: case filter requires --diagnostic-once and one exact group\n");
+        return false;
+    }
+    if (o->case_filter) {
+        size_t n = strlen(o->case_filter);
+        if (!n || n > 128) {
+            fprintf(stderr, "test_parallel: --case must contain 1 to 128 bytes\n");
+            return false;
+        }
+        for (size_t i = 0; i < n; i++) {
+            unsigned char ch = (unsigned char)o->case_filter[i];
+            if (ch < 32 || ch == 127) {
+                fprintf(stderr, "test_parallel: --case cannot contain control characters\n");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static int cli_validate(int argc, char **argv, struct run_opts *o)
 {
+    if (!cli_case_filter_valid(o)) return 2;
     if (o->diagnostic_once && !cli_diagnostic_options(argc, argv, o)) {
         fprintf(stderr, "test_parallel: diagnostic once requires one exact group and no proof/cache/observation options\n");
         return 2;
@@ -4612,8 +4647,12 @@ static int run_report(struct run_ctx *c)
     report_tally(c);
     if (c->o.diagnostic_once) {
         retry_signal_report(c->results);
-        printf("DIAGNOSTIC ONLY: group=%s failed=%d; not acceptance evidence\n",
-               c->o.only, c->failed_groups);
+        if (c->o.case_filter)
+            printf("DIAGNOSTIC ONLY: group=%s case=%s failed=%d; not acceptance evidence\n",
+                   c->o.only, c->o.case_filter, c->failed_groups);
+        else
+            printf("DIAGNOSTIC ONLY: group=%s failed=%d; not acceptance evidence\n",
+                   c->o.only, c->failed_groups);
         free(c->slots);
         free(c->results);
         return 3;
@@ -4674,7 +4713,30 @@ int main(int argc, char **argv)
 
     rc = run_prepare(argc, argv, &c);
     if (rc != RUN_CONTINUE) return rc;
+    if (c.o.diagnostic_once) {
+#if defined(_WIN32)
+        int env_rc = _putenv_s("ZCL_TEST_CASE", c.o.case_filter ? c.o.case_filter : "");
+#else
+        int env_rc = c.o.case_filter ? setenv("ZCL_TEST_CASE", c.o.case_filter, 1)
+                                     : unsetenv("ZCL_TEST_CASE");
+#endif
+        if (env_rc != 0) {
+            fprintf(stderr, "test_parallel: cannot set case filter environment\n");
+            return 2;
+        }
+    }
     rc = run_execute(&c);
+    if (c.o.diagnostic_once) {
+#if defined(_WIN32)
+        int env_rc = _putenv_s("ZCL_TEST_CASE", "");
+#else
+        int env_rc = unsetenv("ZCL_TEST_CASE");
+#endif
+        if (env_rc != 0) {
+            fprintf(stderr, "test_parallel: cannot clear case filter environment\n");
+            return 2;
+        }
+    }
     if (rc != RUN_CONTINUE) return rc;
     int exit_code = run_report(&c);
 #if defined(__linux__)
