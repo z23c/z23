@@ -100,6 +100,8 @@ struct dl_spec {
     const char *tip_status, *tip_reason;
     char merged_tree[80];
     char forecast_merge_base[41];
+    const char *cumulative_status, *cumulative_reason;
+    char cumulative_detail[512];
     struct json_value conflicts;
 };
 
@@ -300,7 +302,7 @@ static void dl_spec_scratch(struct dl_spec *s)
 
 /* A detached, empty scratch worktree in the repository the landing worktree
  * belongs to: its own checkout, index and rebase state, no ref. */
-static bool dl_spec_open(struct dl_spec *s)
+static bool dl_spec_open(struct dl_spec *s, const char *base)
 {
     s->d = *s->landing;
     if (!s->dir[0] ||
@@ -312,7 +314,7 @@ static bool dl_spec_open(struct dl_spec *s)
     }
     const char *add[] = { "-c", "core.hooksPath=/dev/null", "worktree", "add",
                           "--quiet", "--detach", "--no-checkout", s->d.wt,
-                          s->flight.local, NULL };
+                          base, NULL };
     s->opened = dl_git(s->landing->wt, add, NULL, 0, DL_GIT_TIMEOUT_MS) == 0;
     if (!s->opened)
         dl_spec_none(s, "scratch_unavailable",
@@ -667,6 +669,104 @@ static const char *dl_forecast_merge(struct dl_spec *s, const char *target,
     return !ok ? "unknown" : e.exit_code == 0 ? "clean_overlap" : "conflict";
 }
 
+static bool dl_forecast_bound(const struct dl_row *row);
+
+/* The queue snapshot is the input to the advisory. Do not report a result
+ * after the rows have moved while its scratch rebases were running. */
+static bool dl_forecast_still_current(struct dl_spec *s, const char *snapshot)
+{
+    struct dl_row *rows = NULL;
+    size_t n = 0;
+    char path[4096 + 32], current[65];
+    bool ok = snprintf(path, sizeof path, "%s/queue.jsonl", s->landing->land) <
+                  (int)sizeof path &&
+              dl_load_rows(path, &rows, &n, NULL, 0) &&
+              dl_forecast_snapshot(rows, n, s, current) &&
+              !strcmp(snapshot, current);
+    free(rows);
+    return ok;
+}
+
+static bool dl_forecast_has_commit(struct dl_spec *s, const char *tip)
+{
+    char out[64];
+    struct zcl_spawn_evidence e = {0};
+    const char *args[] = { "cat-file", "-t", tip, NULL };
+    return dl_sha_ok(tip) && dl_spec_git_observe(s, args, out, sizeof out, &e) &&
+        e.exit_code == 0 && e.stdout_observed == 7 && !memcmp(out, "commit\n", 7);
+}
+
+/* One exact driver rebase on an owned detached scratch; never fetch a
+ * missing candidate or change a queue row. */
+static int dl_forecast_rebase(struct dl_spec *s, const struct dl_row *input,
+                              const char *onto, char next[80], char why[512])
+{
+    if (!dl_forecast_has_commit(s, input->tip))
+        return -1;
+    struct dl_row *row = zcl_malloc(sizeof(*row), "land forecast rebase row");
+    if (!row) return -1;
+    *row = *input;
+    int rc = dl_rebase_pair(&s->d, row, onto, why, 512);
+    if (rc == 1)
+        (void)snprintf(next, 80, "%s", row->local);
+    free(row);
+    return rc;
+}
+
+static bool dl_forecast_prefix_bounded(const struct dl_row *rows, size_t n,
+                                       const struct dl_row *target)
+{
+    const struct dl_row *after = NULL;
+    for (size_t i = 0; i <= DL_FORECAST_PAGE; i++) {
+        after = dl_forecast_next(rows, n, target, after);
+        if (!after) return true;
+    }
+    return false;
+}
+
+static void dl_forecast_cumulative(struct dl_spec *s, const struct dl_row *rows,
+                                   size_t n, const struct dl_row *target,
+                                   const char *snapshot)
+{
+    s->cumulative_status = "unknown";
+    s->cumulative_reason = "scratch_unavailable";
+    if (!dl_forecast_prefix_bounded(rows, n, target)) {
+        s->cumulative_reason = "predecessor_limit";
+        return;
+    }
+    if (!dl_spec_open(s, s->args.forecast_base)) {
+        if (dl_budget_ms(1) == 0) s->cumulative_reason = "budget_exhausted";
+        return;
+    }
+    char onto[80], next[80], why[512] = "";
+    (void)snprintf(onto, sizeof onto, "%s", s->args.forecast_base);
+    const struct dl_row *after = NULL, *row = NULL;
+    while ((row = dl_forecast_next(rows, n, target, after)) != NULL) {
+        if (dl_forecast_bound(row)) { s->cumulative_reason = "bound_or_split"; return; }
+        if (dl_forecast_rebase(s, row, onto, next, why) != 1) {
+            s->cumulative_reason = dl_budget_ms(1) == 0 ? "budget_exhausted" :
+                                   "predecessor_unavailable_or_conflict";
+            return;
+        }
+        (void)snprintf(onto, sizeof onto, "%s", next);
+        after = row;
+    }
+    int rc = dl_forecast_rebase(s, target, onto, next, why);
+    if (dl_budget_ms(1) == 0) { s->cumulative_reason = "budget_exhausted"; return; }
+    if (!dl_forecast_still_current(s, snapshot)) {
+        s->cumulative_reason = dl_budget_ms(1) == 0 ? "budget_exhausted" : "queue_moved";
+        return;
+    }
+    if (dl_budget_ms(1) == 0) { s->cumulative_reason = "budget_exhausted"; return; }
+    if (rc == 1) { s->cumulative_status = "clean"; s->cumulative_reason = "ordered_rebase_clean"; }
+    else if (rc == 0 && why[0] && strncmp(why, DL_CONFLICT_NO_PATHS,
+                                            strlen(DL_CONFLICT_NO_PATHS))) {
+        s->cumulative_status = "conflict";
+        s->cumulative_reason = "ordered_rebase_conflict";
+        (void)snprintf(s->cumulative_detail, sizeof s->cumulative_detail, "%s", why);
+    } else s->cumulative_reason = "target_unavailable_or_rebase_failed";
+}
+
 static bool dl_forecast_bound(const struct dl_row *row)
 {
     return strcmp(row->state, "queued") || row->proof_intent[0] ||
@@ -762,6 +862,14 @@ static bool dl_forecast_append(struct dl_spec *s, struct json_value *items,
     return ok;
 }
 
+static bool dl_forecast_cumulative_header(struct dl_spec *s, struct json_value *page)
+{
+    return json_push_kv_str(page, "cumulative_scope", "ordered_queue_prefix_at_snapshot") &&
+        json_push_kv_str(page, "cumulative_status", s->cumulative_status ? s->cumulative_status : "unknown") &&
+        json_push_kv_str(page, "cumulative_reason", s->cumulative_reason ? s->cumulative_reason : "invalid_snapshot") &&
+        (!s->cumulative_detail[0] || json_push_kv_str(page, "cumulative_detail", s->cumulative_detail));
+}
+
 static bool dl_forecast_header(struct dl_spec *s, struct json_value *page,
     const char *snapshot, const char *base_compatibility, bool valid, bool more,
     size_t unknown)
@@ -775,7 +883,7 @@ static bool dl_forecast_header(struct dl_spec *s, struct json_value *page,
         json_push_kv_str(page, "status_scope", "page_and_remaining_suffix") &&
         json_push_kv_str(page, "status", !valid ? "unknown" :
                          (more || unknown) ? "partial" : "complete") &&
-        json_push_kv_str(page, "cumulative_status", "unknown") &&
+        dl_forecast_cumulative_header(s, page) &&
         json_push_kv_str(page, "predecessor_base_compatibility", "unknown");
 }
 
@@ -823,6 +931,7 @@ static void dl_forecast_run(struct dl_spec *s, const struct dl_row *rows, size_t
         after = r; count++;
     }
     bool more = valid && dl_forecast_next(rows, n, target, after) != NULL;
+    if (valid) dl_forecast_cumulative(s, rows, n, target, snapshot);
     bool encoded = dl_forecast_encode(s, out, &items, target, after, snapshot,
                                       base_compatibility, valid, more, unknown);
     if (!encoded) {
@@ -899,7 +1008,7 @@ static void dl_spec_run(struct dl_spec *s, const struct dl_row *rows, size_t n)
         return;
     }
     if (dl_spec_head(s, after, count) && dl_spec_width(s) &&
-        dl_spec_open(s) && dl_spec_rebase(s))
+        dl_spec_open(s, s->flight.local) && dl_spec_rebase(s))
         dl_spec_build(s, after, count);
     free(after);
 }
@@ -1024,9 +1133,8 @@ void dl_train_speculate(const struct dl_dirs *d, const struct dl_row *rows,
     /* Unsigned and hookless for every git child of this call, then the
      * budget: the sweep of a crashed call's scratch has its own. */
     dl_unsigned_scratch_set(true);
-    if (!args->forecast_seq)
-        dl_spec_scratch(s);
-    else
+    dl_spec_scratch(s);
+    if (args->forecast_seq)
         s->d = *d;
     dl_deadline_set(platform_time_monotonic_ms() +
                     (args->budget_ms > 0 ? args->budget_ms

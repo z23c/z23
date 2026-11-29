@@ -2185,13 +2185,14 @@ static bool dlx_sp_tip_call(struct dlx_call *c, const char *tip)
     return dlx_ok(c);
 }
 
-static bool dlx_sp_forecast_call(struct dlx_call *c, const char *base,
-                                  long long target, long long cursor, const char *snapshot)
+static bool dlx_sp_forecast_budget(struct dlx_call *c, const char *base,
+    long long target, long long cursor, const char *snapshot, int64_t budget)
 {
     char why[256] = "";
     dlx_begin(c, "speculate");
     if (!json_push_kv_int(&c->input, "forecast_seq", target) ||
         !json_push_kv_str(&c->input, "forecast_base", base) ||
+        (budget && !json_push_kv_int(&c->input, "budget_ms", budget)) ||
         (cursor && !json_push_kv_int(&c->input, "forecast_cursor", cursor)) ||
         (snapshot && !json_push_kv_str(&c->input, "forecast_snapshot", snapshot)) ||
         !c->request.spec ||
@@ -2202,6 +2203,12 @@ static bool dlx_sp_forecast_call(struct dlx_call *c, const char *base,
     zcl_native_handle_dev_land_speculate(&c->request, &c->reply);
     if (!dlx_ok(c)) printf("forecast failed: %s %s\n", c->reply.error.code, c->reply.error.message);
     return dlx_ok(c);
+}
+
+static bool dlx_sp_forecast_call(struct dlx_call *c, const char *base,
+                                  long long target, long long cursor, const char *snapshot)
+{
+    return dlx_sp_forecast_budget(c, base, target, cursor, snapshot, 0);
 }
 
 static int test_dev_land_forecast_schema(void)
@@ -2295,6 +2302,8 @@ static int test_dev_land_forecast_order(void)
         const struct json_value *rows = json_get(page, "rows");
         ASSERT_STR_EQ(dlx_jstr(page, "status"), "partial");
         ASSERT_STR_EQ(dlx_jstr(page, "base_compatibility"), "clean");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_status"), "unknown");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_reason"), "bound_or_split");
         ASSERT_EQ(json_size(rows), 5);
         ASSERT_EQ(json_get_int(json_get(json_at(rows, 0), "seq")), 1);
         ASSERT_STR_EQ(dlx_jstr(json_at(rows, 0), "status"), "unknown");
@@ -2345,6 +2354,42 @@ _test_next:;
     return failures;
 }
 
+static int test_dev_land_forecast_cumulative(bool conflict)
+{
+    int failures = 0;
+    TEST("land: ordered forecast rebases queued predecessor before target") {
+        struct dlx_rig rig;
+        struct dlx_call call;
+        char base[64], prior[64], target[64];
+        dlx_isolate(conflict ? "forecast_cumulative_conflict" : "forecast_cumulative_clean");
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        ASSERT(dlx_rig_make(&rig, conflict ? "forecast_cumulative_conflict" : "forecast_cumulative_clean"));
+        ASSERT(dlx_qp_push_main(&rig, "shared.txt", "old\n", base));
+        ASSERT(dlx_qp_branch(&rig, "cumulative-target", "shared.txt", "right\n",
+                             NULL, NULL, target));
+        ASSERT(dlx_qp_push_main(&rig, "unrelated.txt", "moved\n", base));
+        ASSERT(dlx_qp_branch(&rig, "cumulative-prior", conflict ? "shared.txt" : "other.txt",
+                             "left\n", NULL, NULL, prior));
+        ASSERT(dlx_qp_submit(&rig, prior, 1) && dlx_qp_submit(&rig, target, 2));
+        ASSERT(dlx_sp_forecast_call(&call, base, 2, 0, NULL));
+        const struct json_value *page = json_get(json_get(&call.reply.data,
+            "speculative_pair"), "pending_forecast");
+        const struct json_value *pair = json_at(json_get(page, "rows"), 0);
+        ASSERT_STR_EQ(dlx_jstr(pair, "status"), "unknown");
+        ASSERT_STR_EQ(dlx_jstr(pair, "reason"), "different_merge_bases");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_status"), conflict ? "conflict" : "clean");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_reason"),
+                      conflict ? "ordered_rebase_conflict" : "ordered_rebase_clean");
+        if (conflict)
+            ASSERT(strstr(dlx_jstr(page, "cumulative_detail"), "shared.txt") != NULL);
+        dlx_end(&call);
+        PASS();
+    }
+_test_next:;
+    dlx_sp_env_end();
+    return failures;
+}
+
 static int test_dev_land_forecast_page(void)
 {
     int failures = 0;
@@ -2367,6 +2412,8 @@ static int test_dev_land_forecast_page(void)
         ASSERT(dlx_sp_forecast_call(&c, base, 11, 0, NULL));
         const struct json_value *page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
         ASSERT_STR_EQ(dlx_jstr(page, "status"), "partial");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_status"), "unknown");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_reason"), "predecessor_limit");
         ASSERT_EQ(json_size(json_get(page, "rows")), 8);
         ASSERT_EQ(json_get_int(json_get(page, "cursor")), 8);
         ASSERT(snprintf(snapshot, sizeof(snapshot), "%s", dlx_jstr(page, "snapshot")) == 64);
@@ -2730,22 +2777,32 @@ static int test_dev_land_speculative_budget(void)
         struct dlx_rig rig;
         struct dlx_call c;
         struct dlx_sp_pair p;
-        char b[64], c3[64], d[64], tmp[1200];
+        char b[64], c3[64], d[64], tmp[1200], base[80];
         static char before[200000], after[200000];
         dlx_isolate("spec_budget");
         ASSERT(dlx_sp_tmpdir(tmp));
         ASSERT(dlx_sp_rig(&rig, "spec_budget_rig", false, b, c3, d));
         ASSERT(dlx_sp_state(&rig, before, sizeof(before)));
+        ASSERT(dlx_tr_file_field("queue.jsonl", 1, "base", base, sizeof base));
         ASSERT(dlx_sp_slow_git(&saved));
         int64_t started = platform_time_monotonic_us();
         ASSERT(dlx_sp_decide(&c, DLX_SP_SOLO, NULL, 1000, true) && dlx_ok(&c));
         int64_t took_ms = (platform_time_monotonic_us() - started) / 1000;
         dlx_sp_read(&c, &p);
         dlx_end(&c);
-        dlx_sp_shim_end(&saved);
         ASSERT_STR_EQ(p.status, "none");
         ASSERT_STR_EQ(p.reason, "budget_exhausted");
         ASSERT(took_ms < 15000);
+        started = platform_time_monotonic_us();
+        ASSERT(dlx_sp_forecast_budget(&c, base, 2, 0, NULL, 1000));
+        took_ms = (platform_time_monotonic_us() - started) / 1000;
+        const struct json_value *page = json_get(json_get(&c.reply.data,
+            "speculative_pair"), "pending_forecast");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_status"), "unknown");
+        ASSERT_STR_EQ(dlx_jstr(page, "cumulative_reason"), "budget_exhausted");
+        ASSERT(took_ms < 15000);
+        dlx_end(&c);
+        dlx_sp_shim_end(&saved);
         ASSERT(dlx_sp_state(&rig, after, sizeof(after)));
         ASSERT_STR_EQ(before, after);
         ASSERT(dlx_sp_dir_empty(tmp));
@@ -3221,6 +3278,8 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_speculative_next_pair();
     failures += test_dev_land_speculative_author_tip();
     failures += test_dev_land_forecast_order();
+    failures += test_dev_land_forecast_cumulative(false);
+    failures += test_dev_land_forecast_cumulative(true);
     failures += test_dev_land_forecast_page();
     failures += test_dev_land_forecast_work_cap();
     failures += test_dev_land_forecast_schema();

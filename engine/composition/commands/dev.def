@@ -2473,8 +2473,11 @@ ZCL_COMMAND_DEV_COMMAND(
     "using its forecast_cursor and forecast_snapshot. Each page names its "
     "after_seq; its status covers that page and remaining suffix only. Missing "
     "objects, changed "
-    "snapshots and bound or split rows are unknown; pairwise results never "
-    "prove a cumulative train. Advisory only: no queue, ledger, log or ref "
+    "snapshots and bound or split rows are unknown. A separate cumulative "
+    "result replays up to eight preceding rows in order against the pinned "
+    "base; more, unavailable, conflicting or bound predecessors yield unknown. "
+    "The result is advisory, conditional on that exact queue snapshot. "
+    "No queue, ledger, log or ref "
     "is written. Prediction writes unreferenced Git objects and a temporary "
     "worktree, removing old scratch over 20 minutes; bundle_out creates its "
     "bundle and offer exclusively and refuses existing paths.", 65536,
