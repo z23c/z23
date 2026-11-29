@@ -2208,11 +2208,12 @@ $(BUILD_EPOCH_LOCK_WAIT_BIN): tools/dev/build_epoch_lock_wait.c \
 $(CHECKOUT_LOCK_BIN): tools/dev/checkout_lock.c tools/dev/checkout_lock_main.c \
 		tools/dev/checkout_lock.h
 	@mkdir -p "$(dir $@)"
+	@set -eu; tmp="$$(mktemp "$@.tmp.XXXXXX")"; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
-	    -Itools/dev -o "$@.tmp" tools/dev/checkout_lock.c \
-	    tools/dev/checkout_lock_main.c && mv -f "$@.tmp" "$@"
+	    -Itools/dev -o "$$tmp" tools/dev/checkout_lock.c \
+	    tools/dev/checkout_lock_main.c; mv -f "$$tmp" "$@"; trap - EXIT HUP INT TERM
 $(BUILD_EPOCH_PUBLISH_BIN): tools/dev/publish_build_alias.c \
 		tools/dev/publish_build_alias_main.c tools/dev/publish_build_alias.h \
 		tools/dev/build_epoch_lock_wait.c tools/dev/build_epoch_lock_wait.h
@@ -18605,6 +18606,7 @@ proof-compile-changed:
 	 [ -n "$$base" ] || base=$$(git merge-base origin/main HEAD 2>/dev/null) || { echo "proof-compile-changed: no merge-base with origin/main; nothing compared" >&2; exit 0; }; \
 	 files=$$(git diff --name-only --diff-filter=AMR "$$base" HEAD -- "*.c" | tr "\n" " "); \
 	 if [ -z "$$files" ]; then echo "proof-compile-changed: no changed C sources"; exit 0; fi; \
+	 if [ -n "$(ZCL_MAKE_NO_EXEC)" ]; then echo "proof-compile-changed: dry run; changed C sources not compiled"; exit 0; fi; \
 	 $(MAKE) --no-print-directory BUILD_DIR=build BIN_DIR=build/bin build/bin/checkout-lock$(ZCL_HOST_EXEEXT) || exit $$?; \
 	 log=build/scratch/proof-compile-changed.log; mkdir -p build/scratch; \
 	 if $(CHECKOUT_LOCK_TOOL) foreground "$(CHECKOUT_LOCK)" -- \
