@@ -571,6 +571,12 @@ st_collect_identity() {
         bash "$SELF" collect >/dev/null
 }
 
+st_collect_case() {
+    ZCL_SOAK_EVIDENCE_DIR="$1" ZCL_SOAK_RPC_CMD="$2" ZCL_ZD_RPC_CMD="$3" \
+    ZCL_SOAK_SECURITY_CMD="$4" ZCL_SOAK_SHOW_CMD="$5" ZCL_SOAK_RSS_CMD="$6" \
+    ZCL_SOAK_EXE_SHA_CMD="${7:-false}" bash "$SELF" collect >/dev/null 2>&1
+}
+
 # Use collector output as judge input, so the two halves cannot silently
 # disagree on string encoding while their separate fixtures both pass.
 st_identity_roundtrip() {
@@ -608,15 +614,16 @@ st_identity_roundtrip() {
 }
 
 st_running_identity() (
-    local tmp="$1" image="$1/running image" pid="" expected actual attempt
+    local tmp="$1" image="$1/running image/sleep" pid="" expected actual attempt
     trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi' EXIT
     if [ ! -r "/proc/$$/exe" ]; then
         echo "selftest: SKIP case=running-image requires Linux procfs"
         return
     fi
+    mkdir -p "$tmp/running image"
     cp "$(command -v sleep)" "$image"
     expected="$(sha256sum -- "$image")"; expected="${expected%% *}"
-    "$image" 60 & pid=$!
+    (exec -a sleep "$image" 60) & pid=$!
     for attempt in $(seq 1 50); do
         actual="$(evidence_exe_sha256 "$pid")"
         [ "$actual" = "$expected" ] && break
@@ -624,6 +631,9 @@ st_running_identity() (
     done
     [ "$actual" = "$expected" ] || st_fail "case=running-image initial identity"
     cp "$(type -P true)" "$tmp/replacement"
+    printf '\0' >> "$tmp/replacement"
+    [ "$(sha256sum -- "$tmp/replacement" | cut -d' ' -f1)" != "$expected" ] \
+        || st_fail "case=running-image replacement must differ"
     mv "$tmp/replacement" "$image"
     [ "$(evidence_exe_sha256 "$pid")" = "$expected" ] \
         || st_fail "case=running-image replacement changed observed image"
@@ -642,7 +652,7 @@ cmd_selftest() {
     ST_TMP="$(mktemp -d /tmp/zcl-soak-evidence-selftest.XXXXXX)"
     trap 'rm -rf "$ST_TMP"' EXIT
     local tmp="$ST_TMP"
-    local base=1700000000 aet=$((1700000000 - 500)) i ts f
+    local base=1700000000 aet=$((1700000000 - 500)) i ts f kind fields verdict reason rc
     # The fixtures end at base + 168 h; "fresh" is one minute after that
     # (injected via the ZCL_SOAK_NOW seam — the staleness rung must never
     # depend on the real wall clock inside the hermetic selftest).
@@ -778,55 +788,25 @@ cmd_selftest() {
     st_judge "$tmp/green" 168 $((last_ts + 2592000)) INSUFFICIENT "stale_evidence_age_2592000s" 2 stale-green
     st_judge "$tmp/green" 168 $((last_ts + 2592000)) MET "" 0 stale-green-allow-stale --allow-stale
 
-    # M) One explicit review-required sample breaks the clean window even
-    #    though every height, gap, cadence, and restart fact is green.
-    f="$tmp/security-review"; mkdir -p "$f"
-    for ((i = 0; i <= 168; i++)); do
-        ts=$((base + i * 3600))
-        if [ "$i" -eq 80 ]; then
-            printf '{"ts":%d,"soak_height":3000000,"zd_height":3000000,"gap":0,"nrestarts":1,"active_enter_ts":%d,"rss_kb":1500000,"security_review_required":true,"security_posture_ok":false,"window_eligible":false,"ok":true}\n' \
-                "$ts" "$aet" >> "$f/evidence.jsonl"
-        else
-            st_line "$f/evidence.jsonl" "$ts" 0 1 "$aet" 1500000
-        fi
+    # One explicit review, unknown, or inconsistent sample breaks a window.
+    for kind in review unknown gap; do
+        f="$tmp/security-$kind"; mkdir -p "$f"
+        case "$kind" in
+            review) fields=',"security_review_required":true,"security_posture_ok":false,"window_eligible":false'; verdict=NOT_MET; reason=security_review_required; rc=1 ;;
+            unknown) fields=''; verdict=INSUFFICIENT; reason=security_posture_unknown; rc=2 ;;
+            gap) fields=',"security_review_required":false,"security_posture_ok":false,"window_eligible":false'; verdict=NOT_MET; reason=security_posture_gap; rc=1 ;;
+        esac
+        for ((i = 0; i <= 168; i++)); do
+            ts=$((base + i * 3600))
+            if [ "$i" -eq 80 ]; then
+                printf '{"ts":%d,"soak_height":3000000,"zd_height":3000000,"gap":0,"nrestarts":1,"active_enter_ts":%d,"rss_kb":1500000%s,"ok":true}\n' \
+                    "$ts" "$aet" "$fields" >> "$f/evidence.jsonl"
+            else
+                st_line "$f/evidence.jsonl" "$ts" 0 1 "$aet" 1500000
+            fi
+        done
+        st_judge "$f" 168 "$fresh" "$verdict" "${reason}_in_1_of_169_samples" "$rc" "security-$kind-breaks-window"
     done
-    st_judge "$f" 168 "$fresh" NOT_MET \
-        "security_review_required_in_1_of_169_samples" 1 \
-        security-review-breaks-window
-
-    # N) A legacy/unknown posture sample also cannot bridge a green window.
-    #    Unknown evidence is not a demonstrated failure, so it is
-    #    INSUFFICIENT rather than NOT_MET, but it can never earn MET.
-    f="$tmp/security-unknown"; mkdir -p "$f"
-    for ((i = 0; i <= 168; i++)); do
-        ts=$((base + i * 3600))
-        if [ "$i" -eq 80 ]; then
-            printf '{"ts":%d,"soak_height":3000000,"zd_height":3000000,"gap":0,"nrestarts":1,"active_enter_ts":%d,"rss_kb":1500000,"ok":true}\n' \
-                "$ts" "$aet" >> "$f/evidence.jsonl"
-        else
-            st_line "$f/evidence.jsonl" "$ts" 0 1 "$aet" 1500000
-        fi
-    done
-    st_judge "$f" 168 "$fresh" INSUFFICIENT \
-        "security_posture_unknown_in_1_of_169_samples" 2 \
-        security-unknown-breaks-window
-
-    # P) A known but internally ineligible posture pair also breaks the
-    #    window. This catches corrupt/inconsistent evidence independently of
-    #    the explicit review-required spelling.
-    f="$tmp/security-gap"; mkdir -p "$f"
-    for ((i = 0; i <= 168; i++)); do
-        ts=$((base + i * 3600))
-        if [ "$i" -eq 80 ]; then
-            printf '{"ts":%d,"soak_height":3000000,"zd_height":3000000,"gap":0,"nrestarts":1,"active_enter_ts":%d,"rss_kb":1500000,"security_review_required":false,"security_posture_ok":false,"window_eligible":false,"ok":true}\n' \
-                "$ts" "$aet" >> "$f/evidence.jsonl"
-        else
-            st_line "$f/evidence.jsonl" "$ts" 0 1 "$aet" 1500000
-        fi
-    done
-    st_judge "$f" 168 "$fresh" NOT_MET \
-        "security_posture_gap_in_1_of_169_samples" 1 \
-        security-gap-breaks-window
 
     # L) reset-then-climb ambiguity: NRestarts 5 -> 7 with an AET jump at
     #    i=100 (could be 2 autonomous recycles OR a manual reset + 8
@@ -850,16 +830,12 @@ cmd_selftest() {
     # G) collect with INJECTED commands (no live nodes): both fake RPCs
     #    answer => ok:true line with the computed gap and systemd fields.
     f="$tmp/collect-up"; mkdir -p "$f"
-    (
-        export ZCL_SOAK_EVIDENCE_DIR="$f"
-        export ZCL_SOAK_RPC_CMD="echo '{\"result\":105,\"error\":null,\"id\":1}'"
-        export ZCL_ZD_RPC_CMD="echo '{\"result\":107,\"error\":null,\"id\":1}'"
-        export ZCL_SOAK_SECURITY_CMD="echo '{\"result\":{\"security_review_required\":false,\"security_posture_ok\":true,\"security_posture\":{\"status\":\"ok\"}}}'"
-        export ZCL_SOAK_SHOW_CMD="printf 'MainPID=4242\nNRestarts=3\nActiveEnterTimestamp=Fri 2026-06-12 23:25:11 UTC\n'"
-        export ZCL_SOAK_RSS_CMD="echo 'VmRSS:    123456 kB'"
-        export ZCL_SOAK_EXE_SHA_CMD="echo a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e"
-        bash "$SELF" collect > /dev/null
-    ) || st_fail "case=collect-up collect exited non-zero"
+    st_collect_case "$f" "echo '{\"result\":105,\"error\":null,\"id\":1}'" \
+        "echo '{\"result\":107,\"error\":null,\"id\":1}'" \
+        "echo '{\"result\":{\"security_review_required\":false,\"security_posture_ok\":true,\"security_posture\":{\"status\":\"ok\"}}}'" \
+        "printf 'MainPID=4242\nNRestarts=3\nActiveEnterTimestamp=Fri 2026-06-12 23:25:11 UTC\n'" \
+        "echo 'VmRSS:    123456 kB'" "echo a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e" \
+        || st_fail "case=collect-up collect exited non-zero"
     grep -q '"soak_height":105,"zd_height":107,"gap":2,"nrestarts":3,' "$f/evidence.jsonl" \
         || { cat "$f/evidence.jsonl" >&2; st_fail "case=collect-up wrong fields"; }
     grep -q '"rss_kb":123456,"mainpid":4242,"binary_sha256":"a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e","security_review_required":false,"security_posture_ok":true,"window_eligible":true,"ok":true}' "$f/evidence.jsonl" \
@@ -869,15 +845,8 @@ cmd_selftest() {
     # H) collect with BOTH nodes down (commands fail): still appends an
     #    ok:false line with nulls, exits 0 (the hole IS the evidence).
     f="$tmp/collect-down"; mkdir -p "$f"
-    (
-        export ZCL_SOAK_EVIDENCE_DIR="$f"
-        export ZCL_SOAK_RPC_CMD="false"
-        export ZCL_ZD_RPC_CMD="false"
-        export ZCL_SOAK_SECURITY_CMD="false"
-        export ZCL_SOAK_SHOW_CMD="false"
-        export ZCL_SOAK_RSS_CMD="false"
-        bash "$SELF" collect > /dev/null 2>&1
-    ) || st_fail "case=collect-down collect must exit 0 on unreachable nodes"
+    st_collect_case "$f" false false false false false \
+        || st_fail "case=collect-down collect must exit 0 on unreachable nodes"
     grep -q '"soak_height":null,"zd_height":null,"gap":null,"nrestarts":null,"active_enter_ts":null,"rss_kb":null,"mainpid":null,"binary_sha256":null,"security_review_required":null,"security_posture_ok":false,"window_eligible":false,"ok":false}' \
         "$f/evidence.jsonl" \
         || { cat "$f/evidence.jsonl" >&2; st_fail "case=collect-down wrong null line"; }
@@ -886,15 +855,10 @@ cmd_selftest() {
     # O) A reachable, perfectly aligned node with review_required still
     #    records a non-accruing sample.
     f="$tmp/collect-review"; mkdir -p "$f"
-    (
-        export ZCL_SOAK_EVIDENCE_DIR="$f"
-        export ZCL_SOAK_RPC_CMD="echo '{\"result\":105}'"
-        export ZCL_ZD_RPC_CMD="echo '{\"result\":105}'"
-        export ZCL_SOAK_SECURITY_CMD="echo '{\"result\":{\"security_review_required\":true}}'"
-        export ZCL_SOAK_SHOW_CMD="printf 'MainPID=4242\nNRestarts=0\nActiveEnterTimestamp=Fri 2026-06-12 23:25:11 UTC\n'"
-        export ZCL_SOAK_RSS_CMD="echo 'VmRSS: 123456 kB'"
-        bash "$SELF" collect > /dev/null 2>&1
-    ) || st_fail "case=collect-review collect exited non-zero"
+    st_collect_case "$f" "echo '{\"result\":105}'" "echo '{\"result\":105}'" \
+        "echo '{\"result\":{\"security_review_required\":true}}'" \
+        "printf 'MainPID=4242\nNRestarts=0\nActiveEnterTimestamp=Fri 2026-06-12 23:25:11 UTC\n'" \
+        "echo 'VmRSS: 123456 kB'" || st_fail "case=collect-review collect exited non-zero"
     grep -q '"security_review_required":true,"security_posture_ok":false,"window_eligible":false,"ok":true}' \
         "$f/evidence.jsonl" \
         || { cat "$f/evidence.jsonl" >&2; st_fail "case=collect-review accrued"; }
