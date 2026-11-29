@@ -13,9 +13,10 @@
  * failure rate; days[] gives per UTC day the proof slot's busy time; the
  * failures_by[] rows give the slot time each phase/dimension burned;
  * landed_duration{} the median and p90; queue_wait{} the submit-to-start
- * percentiles (null without samples); proof_steps[] sums each distinct attempt
- * once; attempts{} separates physical attempts from attributed and unknown rows,
- * with bounded pair bindings to the newest phases file (mtime; ties unknown).
+ * percentiles (null without samples); proof_steps[] sums uniquely attributable
+ * attempts once; attempts{} separates physical attempts from attributed and
+ * unknown rows, with bounded pair bindings. A binding is ambiguous when its
+ * pair has more than one attempt directory, regardless of timestamps.
  * trains{} counts distinct train_commit members (or seq for solo rows) per
  * known proof pair; missing or mixed member identities remain unmeasured.
  * notes{} counts repeated note chains;
@@ -42,7 +43,7 @@
 
 #include "base/safe_alloc.h"
 #include "json/json.h"
-#include "platform/file_metadata.h"
+#include "platform/directory_compat.h"
 #include "platform/state_root.h"
 #include "platform/time_compat.h"
 
@@ -95,6 +96,7 @@ struct ls_pair_row {
     char *key;
     char *member;
     int64_t seq;
+    bool unique_attempt;
 };
 
 struct ls_binding {
@@ -132,6 +134,8 @@ struct ls_stats {
     size_t nbindings;
     int64_t bindings_omitted;
     int64_t attempts_found, attempts_missing;
+    int64_t attributed_attempts, proof_pairs_retried, proof_rows_unattributed_retried;
+    int64_t train_unattributed;
     int64_t train_proofs, train_measured, train_unknown, train_median, train_max;
     int64_t notes_distinct, notes_repeated, notes_repeated_rows;
     bool attempts_readable, attempt_error;
@@ -556,39 +560,25 @@ static void ls_read_phases(struct ls_stats *s, const char *path)
         s->attempt_error = true;
 }
 
-struct ls_newest {
-    char name[LS_PATH];
-    int64_t seconds;
-    uint32_t nanos;
-    bool present, ambiguous;
-};
-
-static void ls_attempt_entry(struct ls_stats *s, const char *root, const char *name,
-                             struct ls_newest *newest)
+static void ls_attempt_entry(struct ls_stats *s, const char *root, const char *name)
 {
     char path[LS_PATH];
-    struct platform_file_metadata meta;
-    if (snprintf(path, sizeof(path), "%s/%s/phases.txt", root, name) >= (int)sizeof(path) ||
-        platform_file_metadata_read(path, &meta) != PLATFORM_FILE_METADATA_OK) {
+    if (snprintf(path, sizeof(path), "%s/%s/phases.txt", root, name) >= (int)sizeof(path)) {
         s->attempt_error = true;
         return;
     }
     ls_read_phases(s, path);
-    if (!newest->present || meta.modified_seconds > newest->seconds ||
-        (meta.modified_seconds == newest->seconds && meta.modified_nanoseconds > newest->nanos)) {
-        (void)snprintf(newest->name, sizeof(newest->name), "%s", name);
-        newest->seconds = meta.modified_seconds;
-        newest->nanos = meta.modified_nanoseconds;
-        newest->present = true;
-        newest->ambiguous = false;
-    } else if (meta.modified_seconds == newest->seconds &&
-               meta.modified_nanoseconds == newest->nanos) {
-        newest->ambiguous = true;
-    }
+}
+
+static bool ls_attempt_is_directory(const char *root, const char *name)
+{
+    char path[LS_PATH];
+    return snprintf(path, sizeof(path), "%s/%s", root, name) < (int)sizeof(path) &&
+           platform_directory_probe_real(path) == PLATFORM_DIRECTORY_PROBE_OK;
 }
 
 static void ls_save_binding(struct ls_stats *s, const char *prefix, int64_t rows,
-                            int64_t attempts, const struct ls_newest *newest)
+                            int64_t attempts, const char *sole)
 {
     if (s->nbindings >= LS_DETAIL_MAX) {
         s->bindings_omitted++;
@@ -598,14 +588,14 @@ static void ls_save_binding(struct ls_stats *s, const char *prefix, int64_t rows
     b->key = prefix;
     b->rows = rows;
     b->attempts = attempts;
-    b->ambiguous = newest->ambiguous;
-    if (newest->present && !newest->ambiguous) {
-        size_t len = strlen(newest->name) + 1;
+    b->ambiguous = attempts > 1;
+    if (attempts == 1) {
+        size_t len = strlen(sole) + 1;
         b->newest = zcl_malloc(len, "dev_land_stats_newest");
         if (!b->newest)
             s->oom = true;
         else
-            memcpy(b->newest, newest->name, len);
+            memcpy(b->newest, sole, len);
     }
 }
 
@@ -616,13 +606,19 @@ static void ls_attempt_group(struct ls_stats *s, DIR *dir, const char *root,
     const char *prefix = s->pairs[first].key;
     size_t len = strlen(prefix);
     int64_t count = 0, rows = (int64_t)(end - first);
-    struct ls_newest newest = {0};
+    char sole[LS_PATH] = {0};
     rewinddir(dir);
     errno = 0;
     while ((entry = readdir(dir)) != NULL) {
         if (strncmp(entry->d_name, prefix, len) != 0 || strlen(entry->d_name) != len + 6)
             continue;
-        ls_attempt_entry(s, root, entry->d_name, &newest);
+        if (!ls_attempt_is_directory(root, entry->d_name)) {
+            s->attempt_error = true;
+            errno = 0;
+            continue;
+        }
+        if (!count)
+            (void)snprintf(sole, sizeof(sole), "%s", entry->d_name);
         count++;
         errno = 0;
     }
@@ -631,15 +627,24 @@ static void ls_attempt_group(struct ls_stats *s, DIR *dir, const char *root,
     s->attempts_found += count;
     if (count > s->max_per_pair)
         s->max_per_pair = count;
-    if (count && newest.present && !newest.ambiguous)
+    /* A future proof_attempt_id will bind rows to physical attempts directly.
+     * Until then only a unique pair is attributable; retries stay unknown. */
+    if (count == 1) {
+        ls_attempt_entry(s, root, sole);
+        s->pairs[first].unique_attempt = true;
+        s->attributed_attempts++;
         s->attributed += rows;
-    else {
+    } else {
         if (!count)
             s->attempts_missing += rows;
+        else {
+            s->proof_pairs_retried++;
+            s->proof_rows_unattributed_retried += rows;
+        }
         for (size_t i = first; i < end; i++)
             ls_unknown(s, s->pairs[i].seq);
     }
-    ls_save_binding(s, prefix, rows, count, &newest);
+    ls_save_binding(s, prefix, rows, count, sole);
 }
 
 static void ls_attempts(struct ls_stats *s, const char *root)
@@ -724,6 +729,11 @@ static void ls_train_groups(struct ls_stats *s)
         size_t end = i + 1;
         while (end < s->npairs && strcmp(s->pairs[i].key, s->pairs[end].key) == 0)
             end++;
+        if (!s->pairs[i].unique_attempt) {
+            s->train_unattributed += (int64_t)(end - i);
+            i = end;
+            continue;
+        }
         int64_t count = ls_train_size(s->pairs, i, end);
         s->train_proofs++;
         if (count < 0)
@@ -873,6 +883,14 @@ static void ls_attempt_json(const struct ls_stats *s, struct json_value *out)
     (void)json_push_kv_int(&v, "landed_rows", s->rows[LS_LANDED]);
     (void)json_push_kv_int(&v, "rows_attributed", s->attributed);
     (void)json_push_kv_int(&v, "rows_unattributed", s->unattributed);
+    if (s->attempts_readable) {
+        (void)json_push_kv_int(&v, "proof_pairs_retried", s->proof_pairs_retried);
+        (void)json_push_kv_int(&v, "proof_rows_unattributed_retried",
+                               s->proof_rows_unattributed_retried);
+    } else {
+        ls_push_null(&v, "proof_pairs_retried");
+        ls_push_null(&v, "proof_rows_unattributed_retried");
+    }
     (void)json_push_kv_int(&v, "unattributed_seqs_omitted", s->unknown_seqs_omitted);
     json_init(&list);
     json_set_array(&list);
@@ -960,7 +978,8 @@ static void ls_groups_json(const struct ls_stats *s, struct json_value *out)
     ls_new_obj(&v);
     (void)json_push_kv_int(&v, "proofs", s->train_proofs);
     (void)json_push_kv_int(&v, "rows", s->rows[LS_LANDED]);
-    (void)json_push_kv_int(&v, "rows_unattributed", s->unidentified_rows);
+    (void)json_push_kv_int(&v, "rows_unattributed",
+                           s->unidentified_rows + s->train_unattributed);
     (void)json_push_kv_int(&v, "measured_proofs", s->train_measured);
     (void)json_push_kv_int(&v, "membership_unknown_proofs", s->train_unknown);
     if (s->train_measured) {
@@ -1039,14 +1058,15 @@ static void ls_screen_head(struct ls_buf *b, const struct ls_stats *s,
 
 static void ls_screen_trains(struct ls_buf *b, const struct ls_stats *s)
 {
+    int64_t unknown = s->unidentified_rows + s->train_unattributed;
     if (!s->train_measured)
         ls_put(b, "trains: %lld known proofs, %lld rows, member count unknown\n",
                (long long)s->train_proofs, (long long)s->rows[LS_LANDED]);
-    else if (s->unidentified_rows || s->train_unknown)
+    else if (unknown || s->train_unknown)
         ls_put(b, "trains: %lld known proofs, %lld rows, measured max %lld; "
                   "%lld rows and %lld proof memberships unknown\n",
                (long long)s->train_proofs, (long long)s->rows[LS_LANDED],
-               (long long)s->train_max, (long long)s->unidentified_rows,
+               (long long)s->train_max, (long long)unknown,
                (long long)s->train_unknown);
     else
         ls_put(b, "trains: %lld proofs, %lld rows, max %lld per proof\n",
@@ -1068,8 +1088,8 @@ static void ls_screen_extra(struct ls_buf *b, const struct ls_stats *s)
         ls_put(b, "proof steps:");
         for (size_t i = 0; i < s->nsteps && i < 3; i++)
             ls_put(b, " %s %.3f s/attempt", s->steps[i].name,
-                   s->attempts_found ? (double)s->steps[i].elapsed_ms /
-                                           (1000.0 * (double)s->attempts_found) : 0.0);
+                   s->attributed_attempts ? (double)s->steps[i].elapsed_ms /
+                                                (1000.0 * (double)s->attributed_attempts) : 0.0);
         ls_put(b, "; attempts missing: %lld\n", (long long)s->attempts_missing);
     }
     ls_put(b, "attempt coverage: %lld landed, %lld attributed, %lld unknown\n",
@@ -1260,8 +1280,8 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
         ls_note_groups(s);
         if (s->npairs)
             qsort(s->pairs, s->npairs, sizeof(*s->pairs), ls_cmp_pair);
-        ls_train_groups(s);
         ls_attempts(s, attempts);
+        ls_train_groups(s);
         if (s->oom)
             ls_invalid(reply, "out of memory collecting stats", "oom");
         else if (s->attempt_error)

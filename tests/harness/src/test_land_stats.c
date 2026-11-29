@@ -495,6 +495,8 @@ static int dls_v2_unreadable(const char *ledger, const char *dir)
         ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "landed_rows"), 6);
         ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "rows_attributed"), 0);
         ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "rows_unattributed"), 6);
+        const struct json_value *retried = json_get(dls_sub(&c, "attempts"), "proof_pairs_retried");
+        ASSERT(retried && retried->type == JSON_NULL);
         const struct json_value *bindings = json_get(dls_sub(&c, "attempts"), "bindings");
         ASSERT(bindings && bindings->type == JSON_NULL);
         ASSERT(dls_sub(&c, "proof_steps") != NULL);
@@ -508,10 +510,74 @@ _test_next:;
     return failures;
 }
 
+static void dls_repair_seed_shared(FILE *f, const char *kind)
+{
+    (void)fputs("{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                "\"started\":1794704410,\"ts\":\"2026-11-15T01:00:00Z\","
+                "\"local\":\"a\",\"base\":\"base\",\"train_group\":\"\","
+                "\"train_commit\":\"a1\",\"note\":\"n1\"}\n"
+                "{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                "\"local\":\"a\",\"base\":\"base\",\"train_group\":\"\","
+                "\"train_commit\":\"a2\",\"note\":\"n2\"}\n"
+                "{\"state\":\"failed\",\"terminal_recorded_at\":1794744000,"
+                "\"local\":\"a\",\"base\":\"base\",\"note\":\"n3\"}\n"
+                "{\"seq\":4,\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                "\"note\":\"n4\"}\n", f);
+    if (strcmp(kind, "repeat") == 0)
+        (void)fputs("{\"seq\":8,\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                    "\"local\":\"a\",\"base\":\"base\",\"train_commit\":\"a2\"}\n", f);
+    dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
+                        "step=alpha elapsed_ms=1500 cpu_user_us=300000 cpu_system_us=200000\n");
+    if (strcmp(kind, "train_retry") == 0)
+        dls_attempt_fixture(dls_attempts, "a-base.BBBBBB",
+                            "step=alpha elapsed_ms=9000 cpu_user_us=0 cpu_system_us=0\n");
+}
+
+static void dls_repair_seed_retry(FILE *f, const char *kind)
+{
+    char phase[900];
+    struct utimbuf stamp = {1794743999, 1794743999};
+    dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
+                        "step=alpha elapsed_ms=1000 cpu_user_us=0 cpu_system_us=0\n");
+    dls_attempt_fixture(dls_attempts, "a-base.BBBBBB",
+                        "step=alpha elapsed_ms=9000 cpu_user_us=0 cpu_system_us=0\n");
+    (void)snprintf(phase, sizeof(phase), "%s/a-base.AAAAAA/phases.txt", dls_attempts);
+    if (utime(phase, &stamp) != 0)
+        abort();
+    if (strcmp(kind, "mixed") == 0) {
+        (void)fputs("{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                    "\"local\":\"b\",\"base\":\"base\",\"note\":\"n2\"}\n", f);
+        dls_attempt_fixture(dls_attempts, "b-base.CCCCCC",
+                            "step=alpha elapsed_ms=4000 cpu_user_us=1000000 "
+                            "cpu_system_us=1000000\n");
+    }
+    stamp.actime = stamp.modtime =
+        strcmp(kind, "duplicate_tie") == 0 ? 1794743999 : 1794744100;
+    (void)snprintf(phase, sizeof(phase), "%s/a-base.BBBBBB/phases.txt", dls_attempts);
+    if (utime(phase, &stamp) != 0)
+        abort();
+}
+
+static void dls_repair_seed_single(FILE *f, const char *kind)
+{
+    (void)fputs("{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                "\"local\":\"a\",\"base\":\"base\",\"note\":\"n1\"}\n", f);
+    if (strcmp(kind, "ambiguous") == 0)
+        (void)fputs("{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
+                    "\"local\":\"a\",\"base\":\"base\",\"note\":\"n2\"}\n", f);
+    if (strcmp(kind, "duplicates") == 0 || strcmp(kind, "duplicate_tie") == 0 ||
+        strcmp(kind, "mixed") == 0)
+        dls_repair_seed_retry(f, kind);
+    else
+        dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
+                            "step=epsilon elapsed_ms=300 cpu_user_us=300000 cpu_system_us=0\n"
+                            "step=delta elapsed_ms=300 cpu_user_us=300000 cpu_system_us=0\n");
+}
+
 /* Copies of the independent review's three isolated ledgers and phase files. */
 static void dls_repair_setup(const char *dir, const char *kind)
 {
-    char root[600], ledger[700], phase[900];
+    char root[600], ledger[700];
     (void)snprintf(root, sizeof(root), "%s/%s", dir, kind);
     if (platform_directory_create(root, 0700) != 0)
         abort();
@@ -522,48 +588,11 @@ static void dls_repair_setup(const char *dir, const char *kind)
     FILE *f = fopen(ledger, "wb");
     if (!f)
         abort();
-    if (strcmp(kind, "shared") == 0 || strcmp(kind, "repeat") == 0) {
-        (void)fputs("{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
-                    "\"started\":1794704410,\"ts\":\"2026-11-15T01:00:00Z\","
-                    "\"local\":\"a\",\"base\":\"base\",\"train_group\":\"\","
-                    "\"train_commit\":\"a1\",\"note\":\"n1\"}\n"
-                    "{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
-                    "\"local\":\"a\",\"base\":\"base\",\"train_group\":\"\","
-                    "\"train_commit\":\"a2\",\"note\":\"n2\"}\n"
-                    "{\"state\":\"failed\",\"terminal_recorded_at\":1794744000,"
-                    "\"local\":\"a\",\"base\":\"base\",\"note\":\"n3\"}\n"
-                    "{\"seq\":4,\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
-                    "\"note\":\"n4\"}\n", f);
-        if (strcmp(kind, "repeat") == 0)
-            (void)fputs("{\"seq\":8,\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
-                        "\"local\":\"a\",\"base\":\"base\",\"train_commit\":\"a2\"}\n", f);
-        dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
-                            "step=alpha elapsed_ms=1500 cpu_user_us=300000 cpu_system_us=200000\n");
-    } else {
-        (void)fputs("{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
-                    "\"local\":\"a\",\"base\":\"base\",\"note\":\"n1\"}\n", f);
-        if (strcmp(kind, "ambiguous") == 0)
-            (void)fputs("{\"state\":\"landed\",\"terminal_recorded_at\":1794744000,"
-                        "\"local\":\"a\",\"base\":\"base\",\"note\":\"n2\"}\n", f);
-        if (strcmp(kind, "duplicates") == 0 || strcmp(kind, "duplicate_tie") == 0) {
-            dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
-                                "step=alpha elapsed_ms=1000 cpu_user_us=0 cpu_system_us=0\n");
-            dls_attempt_fixture(dls_attempts, "a-base.BBBBBB",
-                                "step=alpha elapsed_ms=9000 cpu_user_us=0 cpu_system_us=0\n");
-            struct utimbuf stamp = {100, 100};
-            (void)snprintf(phase, sizeof(phase), "%s/a-base.AAAAAA/phases.txt", dls_attempts);
-            if (utime(phase, &stamp) != 0)
-                abort();
-            stamp.actime = stamp.modtime = strcmp(kind, "duplicate_tie") == 0 ? 100 : 200;
-            (void)snprintf(phase, sizeof(phase), "%s/a-base.BBBBBB/phases.txt", dls_attempts);
-            if (utime(phase, &stamp) != 0)
-                abort();
-        } else {
-            dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
-                                "step=epsilon elapsed_ms=300 cpu_user_us=300000 cpu_system_us=0\n"
-                                "step=delta elapsed_ms=300 cpu_user_us=300000 cpu_system_us=0\n");
-        }
-    }
+    if (strcmp(kind, "shared") == 0 || strcmp(kind, "repeat") == 0 ||
+        strcmp(kind, "train_retry") == 0)
+        dls_repair_seed_shared(f, kind);
+    else
+        dls_repair_seed_single(f, kind);
     if (fclose(f) != 0)
         abort();
 }
@@ -586,6 +615,8 @@ static int dls_repair_shared(const char *dir)
         const struct json_value *p = json_at(dls_sub(&c, "proof_steps"), 0);
         ASSERT_EQ(dls_int(a, "found"), 1);
         ASSERT_EQ(dls_int(a, "rows_attributed"), 2);
+        ASSERT_EQ(dls_int(a, "proof_pairs_retried"), 0);
+        ASSERT_EQ(dls_int(a, "proof_rows_unattributed_retried"), 0);
         ASSERT_EQ(dls_int(p, "rows"), 1);
         ASSERT(json_get_real(json_get(p, "elapsed_s")) == 1.5);
         ASSERT(json_get_real(json_get(p, "cpu_s")) == 0.5);
@@ -639,18 +670,21 @@ static int dls_repair_duplicates(const char *dir)
 {
     int failures = 0;
     struct dls_call c;
-    TEST("land.stats: all attempts count once and newest binds rows") {
+    TEST("land.stats: retried pair has unknown proof cost and attribution") {
         dls_repair_run(&c, dir, "duplicates");
         const struct json_value *a = dls_sub(&c, "attempts");
         const struct json_value *b = json_at(json_get(a, "bindings"), 0);
-        const struct json_value *p = json_at(dls_sub(&c, "proof_steps"), 0);
+        const struct json_value *p = dls_sub(&c, "proof_steps");
         ASSERT_EQ(dls_int(a, "found"), 2);
-        ASSERT_EQ(dls_int(a, "rows_attributed"), 1);
+        ASSERT_EQ(dls_int(a, "rows_attributed"), 0);
+        ASSERT_EQ(dls_int(a, "rows_unattributed"), 1);
+        ASSERT_EQ(dls_int(a, "proof_pairs_retried"), 1);
+        ASSERT_EQ(dls_int(a, "proof_rows_unattributed_retried"), 1);
         ASSERT_EQ(dls_int(a, "max_per_pair"), 2);
         ASSERT_EQ(dls_int(b, "attempts"), 2);
-        ASSERT_STR_EQ(json_get_str(json_get(b, "newest")), "a-base.BBBBBB");
-        ASSERT_EQ(dls_int(p, "rows"), 2);
-        ASSERT(json_get_real(json_get(p, "elapsed_s")) == 10.0);
+        ASSERT(dls_flag(b, "ambiguous"));
+        ASSERT(json_get(b, "newest") && json_get(b, "newest")->type == JSON_NULL);
+        ASSERT_EQ((int)json_size(p), 0);
         dls_end(&c);
         PASS();
     }
@@ -681,17 +715,73 @@ static int dls_repair_duplicate_tie(const char *dir)
 {
     int failures = 0;
     struct dls_call c;
-    TEST("land.stats: tied newest attempt times leave row attribution unknown") {
+    TEST("land.stats: tied retry times leave row attribution and cost unknown") {
         dls_repair_run(&c, dir, "duplicate_tie");
         const struct json_value *a = dls_sub(&c, "attempts");
         const struct json_value *b = json_at(json_get(a, "bindings"), 0);
-        const struct json_value *p = json_at(dls_sub(&c, "proof_steps"), 0);
+        const struct json_value *p = dls_sub(&c, "proof_steps");
         ASSERT_EQ(dls_int(a, "found"), 2);
         ASSERT_EQ(dls_int(a, "rows_attributed"), 0);
         ASSERT_EQ(dls_int(a, "rows_unattributed"), 1);
         ASSERT(dls_flag(b, "ambiguous"));
         ASSERT(json_get(b, "newest") && json_get(b, "newest")->type == JSON_NULL);
-        ASSERT(json_get_real(json_get(p, "elapsed_s")) == 10.0);
+        ASSERT_EQ(dls_int(a, "proof_pairs_retried"), 1);
+        ASSERT_EQ(dls_int(a, "proof_rows_unattributed_retried"), 1);
+        ASSERT_EQ((int)json_size(p), 0);
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dls_repair_train_retry(const char *dir)
+{
+    int failures = 0;
+    struct dls_call c;
+    TEST("land.stats: every member of a retried train is unattributed") {
+        dls_repair_run(&c, dir, "train_retry");
+        const struct json_value *a = dls_sub(&c, "attempts");
+        const struct json_value *b = json_at(json_get(a, "bindings"), 0);
+        const struct json_value *t = dls_sub(&c, "trains");
+        ASSERT_EQ(dls_int(a, "found"), 2);
+        ASSERT_EQ(dls_int(a, "rows_attributed"), 0);
+        ASSERT_EQ(dls_int(a, "rows_unattributed"), 3);
+        ASSERT_EQ(dls_int(a, "proof_pairs_retried"), 1);
+        ASSERT_EQ(dls_int(a, "proof_rows_unattributed_retried"), 2);
+        ASSERT_EQ(dls_int(b, "attempts"), 2);
+        ASSERT(dls_flag(b, "ambiguous"));
+        ASSERT_EQ((int)json_size(dls_sub(&c, "proof_steps")), 0);
+        ASSERT_EQ(dls_int(t, "proofs"), 0);
+        ASSERT_EQ(dls_int(t, "rows_unattributed"), 3);
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dls_repair_mixed_retry(const char *dir)
+{
+    int failures = 0;
+    struct dls_call c;
+    TEST("land.stats: retried pair does not pollute unique proof costs") {
+        dls_repair_run(&c, dir, "mixed");
+        const struct json_value *a = dls_sub(&c, "attempts");
+        const struct json_value *p = dls_sub(&c, "proof_steps");
+        ASSERT_EQ(dls_int(a, "found"), 3);
+        ASSERT_EQ(dls_int(a, "rows_attributed"), 1);
+        ASSERT_EQ(dls_int(a, "rows_unattributed"), 1);
+        ASSERT_EQ(dls_int(a, "proof_pairs_retried"), 1);
+        ASSERT_EQ(dls_int(a, "proof_rows_unattributed_retried"), 1);
+        ASSERT_EQ((int)json_size(p), 1);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(p, 0), "step")), "alpha");
+        ASSERT_EQ(dls_int(json_at(p, 0), "rows"), 1);
+        ASSERT(json_get_real(json_get(json_at(p, 0), "elapsed_s")) == 4.0);
+        ASSERT(json_get_real(json_get(json_at(p, 0), "cpu_s")) == 2.0);
+        ASSERT(strstr(json_get_str(dls_sub(&c, "screen")), "alpha 4.000 s/attempt") != NULL);
+        ASSERT_EQ(dls_int(dls_sub(&c, "trains"), "proofs"), 1);
+        ASSERT_EQ(dls_int(dls_sub(&c, "trains"), "rows_unattributed"), 1);
         dls_end(&c);
         PASS();
     }
@@ -793,6 +883,8 @@ int test_land_stats(void)
     failures += dls_v2_unreadable(v2, dir);
     dls_repair_setup(dir, "shared");
     dls_repair_setup(dir, "duplicates");
+    dls_repair_setup(dir, "train_retry");
+    dls_repair_setup(dir, "mixed");
     dls_repair_setup(dir, "duplicate_tie");
     dls_repair_setup(dir, "tie");
     dls_repair_setup(dir, "repeat");
@@ -801,6 +893,8 @@ int test_land_stats(void)
     failures += dls_repair_identity(dir);
     failures += dls_repair_train(dir);
     failures += dls_repair_duplicates(dir);
+    failures += dls_repair_train_retry(dir);
+    failures += dls_repair_mixed_retry(dir);
     failures += dls_repair_duplicate_tie(dir);
     failures += dls_repair_repeat_member(dir);
     failures += dls_repair_ambiguous_member(dir);
