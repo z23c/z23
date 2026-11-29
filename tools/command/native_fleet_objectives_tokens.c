@@ -100,12 +100,22 @@ static int64_t tpc_now(const struct zcl_objectives_options *options)
                                        : platform_time_wall_unix();
 }
 
+static const char *tpc_home(void)
+{
+    const char *home = getenv("HOME");
+#ifdef _WIN32
+    if (!home || !home[0])
+        home = getenv("USERPROFILE");
+#endif
+    return home;
+}
+
 /* $XDG_STATE_HOME/zclassic23/experiments/rows.tsv, else the same path under
  * ~/.local/state. The state root of the rest of z23 is not this one. */
 static bool tpc_default_ledger(char *out, size_t cap)
 {
     const char *xdg = getenv("XDG_STATE_HOME");
-    const char *home = getenv("HOME");
+    const char *home = tpc_home();
     int n;
     if (xdg && xdg[0])
         n = snprintf(out, cap, "%s/zclassic23/experiments/rows.tsv", xdg);
@@ -604,22 +614,22 @@ struct tpv_lead {
     struct dvu_lead_usage sum;
 };
 
-/* ~/.claude/projects/ plus the checkout's absolute path with every '/'
- * written as '-'. False when HOME or the working directory is unavailable. */
+/* The project directory encodes separators in the absolute checkout path.
+ * A Windows drive prefix contributes two dashes, as in C--Users. */
 static bool tpl_project_dir(char *out, size_t cap)
 {
-    char cwd[TPL_PATH_CAP], name[TPL_PATH_CAP];
-    const char *home = getenv("HOME");
-    size_t i;
-    int n;
+    char cwd[TPL_PATH_CAP];
+    const char *home = tpc_home();
+#ifdef _WIN32
+    const char *separators = ":/\\";
+#else
+    const char *separators = "/";
+#endif
     if (!home || !home[0] || !getcwd(cwd, sizeof(cwd)))
         return false;
-    for (i = 0; cwd[i] && i + 1u < sizeof(name); i++)
-        name[i] = cwd[i] == '/' ? '-' : cwd[i];
-    if (cwd[i])
-        return false;
-    name[i] = '\0';
-    n = snprintf(out, cap, "%s/.claude/projects/%s", home, name);
+    for (char *p = cwd; (p = strpbrk(p, separators)) != NULL; ++p)
+        *p = '-';
+    int n = snprintf(out, cap, "%s/.claude/projects/%s", home, cwd);
     return n > 0 && (size_t)n < cap;
 }
 
