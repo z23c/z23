@@ -605,7 +605,12 @@ static int liv_case_steer(void)
         ASSERT(liv_run(&b, zcl_native_handle_fleet_steer_brief));
         ASSERT(liv_ok(&b));
         ASSERT(liv_blocker_has(&b.reply.data, "stale-ref"));
-        ASSERT(liv_blocker_has(&b.reply.data, "no receiver evidence after"));
+        /* silent-box has no presence on record: the stale blocker names that
+         * evidence class and the next action (fleet steer brief contract). */
+        ASSERT(liv_blocker_has(&b.reply.data,
+                               "no receiver presence on record since it was sent"));
+        ASSERT(liv_blocker_has(&b.reply.data,
+                               "next=fleet.steer.close or start a receiver"));
         liv_end(&b);
         liv_restore();
         PASS();
