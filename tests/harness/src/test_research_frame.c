@@ -5,6 +5,7 @@
 
 #include "base/hex.h"
 #include "chain/chainparams.h"
+#include "net/net.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -93,6 +94,56 @@ static int refuse_checksum(const uint8_t magic[4], const uint8_t frame[32])
     return 0;
 }
 
+/* This is the header parser used by the live peer receive path. */
+static bool parser_accepts(const uint8_t frame[32], const uint8_t magic[4], bool accept)
+{
+    struct net_message msg;
+    net_message_init(&msg, magic);
+    int first = net_message_read_header(&msg, (const char *)frame, 3);
+    int rest = net_message_read_header(&msg, (const char *)frame + 3, MSG_HEADER_SIZE - 3);
+    bool ok = first == 3 && (accept ? rest == MSG_HEADER_SIZE - 3 && msg.in_data :
+                                      rest == -1 && !msg.in_data);
+    if (ok && accept) {
+        char command[COMMAND_SIZE + 1];
+        msg_header_get_command(&msg.hdr, command, sizeof(command));
+        ok = strcmp(command, "ping") == 0 && msg.hdr.nMessageSize == 8;
+    }
+    net_message_free(&msg);
+    return ok;
+}
+
+static int cross_profile_frames(const uint8_t rehearsal_frame[32])
+{
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *release =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    static const uint8_t release_magic[4] = {0x82, 0xcb, 0x0b, 0x93};
+    RF_CHECK(rehearsal && rehearsal->chain && release && release->chain);
+    RF_CHECK(memcmp(release->chain->pchMessageStart, release_magic, 4) == 0);
+    uint8_t release_frame[32];
+    memcpy(release_frame, rehearsal_frame, sizeof(release_frame));
+    memcpy(release_frame, release->chain->pchMessageStart, 4);
+    RF_CHECK(parser_accepts(rehearsal_frame, rehearsal->chain->pchMessageStart, true));
+    RF_CHECK(parser_accepts(release_frame, release->chain->pchMessageStart, true));
+    RF_CHECK(parser_accepts(rehearsal_frame, release->chain->pchMessageStart, false));
+    RF_CHECK(parser_accepts(release_frame, rehearsal->chain->pchMessageStart, false));
+    char command[16], sentinel[16];
+    memset(sentinel, 'X', sizeof(sentinel));
+    memcpy(command, sentinel, sizeof(command));
+    struct zcl_result r = research_frame_accept(release_frame, sizeof(release_frame),
+        rehearsal->chain->pchMessageStart, command, sizeof(command));
+    RF_CHECK(!r.ok && strcmp(r.message, "Foreign network frame refused") == 0 &&
+             memcmp(command, sentinel, sizeof(command)) == 0);
+    memcpy(command, sentinel, sizeof(command));
+    r = research_frame_accept(rehearsal_frame, 32,
+        release->chain->pchMessageStart, command, sizeof(command));
+    RF_CHECK(!r.ok && strcmp(r.message, "Foreign network frame refused") == 0 &&
+             memcmp(command, sentinel, sizeof(command)) == 0);
+    printf("release2_rehearsal_cross_profile_frames_refused=1\n");
+    return 0;
+}
+
 int test_research_frame(void)
 {
     const struct chain_research_descriptor *d;
@@ -111,6 +162,8 @@ int test_research_frame(void)
     if (refuse_foreign(d->chain->pchMessageStart, frame))
         return 1;
     if (refuse_checksum(d->chain->pchMessageStart, frame))
+        return 1;
+    if (cross_profile_frames(frame))
         return 1;
     printf("research_frame: published ping accepted\n");
     return 0;
