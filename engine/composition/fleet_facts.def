@@ -97,6 +97,7 @@ FLEET_TERM("cross-filesystem-hardlink")
 FLEET_TERM("ctime-bump")
 FLEET_TERM("dependency-unavailable")
 FLEET_TERM("dev-describe-branch")
+FLEET_TERM("dev-only-symbol-unguarded")
 FLEET_TERM("docs/agent/TRAIN_PROTOCOL.md")
 FLEET_TERM("engine/composition/fleet_facts.def")
 FLEET_TERM("executor-routing")
@@ -120,6 +121,7 @@ FLEET_TERM("haiku")
 FLEET_TERM("hard-implementation")
 FLEET_TERM("identity-refusal")
 FLEET_TERM("impact-planner-refusal")
+FLEET_TERM("impact-rule-per-source")
 FLEET_TERM("landing-failure")
 FLEET_TERM("landing-worktree")
 FLEET_TERM("lane")
@@ -161,6 +163,7 @@ FLEET_TERM("signature")
 FLEET_TERM("single-file-pinned-test")
 FLEET_TERM("sonnet")
 FLEET_TERM("source-identity")
+FLEET_TERM("stale-base-pinned-test")
 FLEET_TERM("stale-generation")
 FLEET_TERM("stale-installed-hook")
 FLEET_TERM("stale-seal-fixture")
@@ -304,6 +307,12 @@ FLEET_FACT("full-lint", "trap_signature", "standalone-tools-cold-build", "lane_s
            "14-min silent gap in a proof generation's full lint is check-standalone-tools-link, the only lint gate that runs make, cold-building every standalone tool in a fresh generation; not check-onion-pair-watch (selftest 1/40 s)")
 FLEET_FACT("full-lint", "refuses_when", "generation-flavour-mismatch", "lane_state:proof", "DOCTRINE",
            "full lint disagrees on check-doc-no-false-deleted (dev 1.5x release) and check-generated-artifact-contradictions (stale inventory, no package epoch); carry root flavour, epoch and standalone tools, or report unobserved")
+FLEET_FACT("proof", "trap_signature", "dev-only-symbol-unguarded", "lane_state:proof", "DOCTRINE",
+           "bundle fails with undefined reference to zcl_devloop_ or zcl_dev_proof_: tools/command code calls a dev-only function outside the ZCL_DEV_BUILD or ZCL_TESTING guard; guard its calls and helpers, run make -j8 z23 (row 4699)")
+FLEET_FACT("train", "trap_signature", "stale-base-pinned-test", "lane_state:train", "DOCTRINE",
+           "a queued member fails a digest-pinned test it never touched: main changed the pin after its merge-base; diff from merge-base, not two-dot; rerun its routed groups on the rebased tree first (row 4722, test_fleet_steer)")
+FLEET_FACT("proof", "requires", "impact-rule-per-source", "lane_state:proof", "DOCTRINE",
+           "each changed tool or harness source needs an AGENT_IMPACT_RULE line: a source no rule names selects no group and the proof is green; add the rule beside the test and prove it with test-group-list --check-impact-rules")
 
 /* ── where the rest of the doctrine is written down ────────────────────── */
 FLEET_FACT("executor-routing", "lives_at", "engine/composition/fleet_facts.def", "doctrine", "DOCTRINE",

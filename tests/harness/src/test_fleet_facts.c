@@ -326,6 +326,27 @@ _test_next:;
     return failures;
 }
 
+static int fft_expect_fact(const char *subject, const char *relation,
+                           const char *object)
+{
+    int failures = 0;
+    struct zcl_fleet_facts_answer_v1 answer;
+    bool found = false;
+
+    ASSERT(zcl_fleet_facts_query(subject, relation, NULL,
+                                 ZCL_FLEET_FACTS_MAX_ROWS, &answer));
+    for (size_t i = 0; i < answer.row_count; i++) {
+        if (strcmp(answer.rows[i].relation, relation) == 0 &&
+            strcmp(answer.rows[i].object, object) == 0)
+            found = true;
+    }
+    if (!found)
+        printf("[missing %s %s %s] ", subject, relation, object);
+    ASSERT(found);
+_test_next:;
+    return failures;
+}
+
 static int test_fleet_facts_traps(void)
 {
     int failures = 0;
@@ -353,6 +374,17 @@ static int test_fleet_facts_traps(void)
                 saw_hook = true;
         }
         ASSERT(saw_hook);
+        PASS();
+    }
+
+    TEST("fleet_facts: measured train and proof traps resolve") {
+        int missing = fft_expect_fact("train", "trap_signature",
+                                      "stale-base-pinned-test");
+        missing += fft_expect_fact("proof", "trap_signature",
+                                   "dev-only-symbol-unguarded");
+        missing += fft_expect_fact("proof", "requires",
+                                   "impact-rule-per-source");
+        ASSERT_EQ(missing, 0);
         PASS();
     }
 
