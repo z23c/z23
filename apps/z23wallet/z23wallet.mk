@@ -136,6 +136,7 @@ endif
 # on macOS) and ships the stripped image: crashes stay diagnosable, the release
 # carries no symbols. A dev link removes a stale debug file of a release link.
 $(Z23WALLET_BIN): $(Z23WALLET_OBJS) $(Z23WALLET_RES)
+	@rm -f $(Z23WALLET_STAMP_BASE).*
 	@mkdir -p $(dir $@)
 ifneq ($(Z23WALLET_SPLIT_DEBUG),)
 	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_OBJS) $(Z23WALLET_RES) $(Z23WALLET_LIBS) -o $@.full
@@ -150,7 +151,6 @@ else
 	@rm -rf $(Z23WALLET_DEBUG) $@.dSYM
 	$(CC) $(Z23WALLET_PROFILE_LDFLAGS) $(Z23WALLET_OBJS) $(Z23WALLET_RES) $(Z23WALLET_LIBS) -o $@
 endif
-	@rm -f $(Z23WALLET_STAMP_BASE).*
 	@touch $(Z23WALLET_PROFILE_STAMP)
 
 .PHONY: z23-wallet z23-wallet-check z23-wallet-windows check-z23-wallet-size
