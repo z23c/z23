@@ -282,6 +282,13 @@ static void seed_fixtures(const char *fx, const char *mode)
  * process exit code via *exit_code, and the sentinel verdict + reason via
  * out_verdict / out_reason (each may be empty if no sentinel was written).
  * `from` selects anchor|genesis (sentinel name differs). */
+static void seed_missing_bg_fixture(const char *fx, const char *mode)
+{
+    if (strcmp(mode, "fail-missing-bg-fields") == 0)
+        write_file(fx, "getsyncdetail.json",
+            "{\"state\":\"complete\",\"verified_height\":3145329}\n");
+}
+
 static char g_last_sentinel[2048];
 static int run_canary_selftest(const char *mode, const char *from,
                                char *out_verdict, size_t vsz,
@@ -296,6 +303,7 @@ static int run_canary_selftest(const char *mode, const char *from,
     mkdir(fx, 0755);
     mkdir(vd, 0755);
     seed_fixtures(fx, mode);
+    seed_missing_bg_fixture(fx, mode);
     if (!write_identity_fixture_binary(fx, identity_bin,
                                        sizeof(identity_bin))) {
         char rm_failed[PATH_MAX * 2 + 32];
@@ -342,6 +350,70 @@ static int run_canary_selftest(const char *mode, const char *from,
 }
 
 /* ── Tests ──────────────────────────────────────────────────────── */
+
+static int test_bg_target_sequence(void)
+{
+    int failures = 0;
+    TEST("replay-canary: early completion is not completion at target") {
+        char verdict[16], reason[64];
+        int ec = run_canary_selftest("bg-target-sequence", "anchor",
+                                     verdict, sizeof(verdict),
+                                     reason, sizeof(reason));
+        if (ec == -999) { printf("SKIP (repo root not found)\n"); break; }
+        ASSERT_EQ(ec, 0);
+        ASSERT_STR_EQ(verdict, "PASS");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bg_target_failed(void)
+{
+    int failures = 0;
+    TEST("replay-canary: polling reports background failure") {
+        char verdict[16], reason[64];
+        int ec = run_canary_selftest("bg-target-failed", "anchor",
+                                     verdict, sizeof(verdict), reason, sizeof(reason));
+        if (ec == -999) { printf("SKIP (repo root not found)\n"); break; }
+        ASSERT_EQ(ec, 1);
+        ASSERT_STR_EQ(verdict, "FAIL");
+        ASSERT_STR_EQ(reason, "bg_validation_failed");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bg_target_budget(void)
+{
+    int failures = 0;
+    TEST("replay-canary: polling reports exhausted budget") {
+        char verdict[16], reason[64];
+        int ec = run_canary_selftest("bg-target-timeout", "anchor",
+                                     verdict, sizeof(verdict), reason, sizeof(reason));
+        if (ec == -999) { printf("SKIP (repo root not found)\n"); break; }
+        ASSERT_EQ(ec, 2);
+        ASSERT_STR_EQ(verdict, "BLOCKED");
+        ASSERT_STR_EQ(reason, "budget_exceeded_incomplete_no_parity_evidence");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bg_missing_fields(void)
+{
+    int failures = 0;
+    TEST("replay-canary: missing background coverage fields block") {
+        char verdict[16], reason[64];
+        int ec = run_canary_selftest("fail-missing-bg-fields", "anchor",
+                                     verdict, sizeof(verdict), reason, sizeof(reason));
+        if (ec == -999) { printf("SKIP (repo root not found)\n"); break; }
+        ASSERT_EQ(ec, 2);
+        ASSERT_STR_EQ(verdict, "BLOCKED");
+        ASSERT_STR_EQ(reason, "bg_validation_fields_missing_no_parity_evidence");
+        PASS();
+    } _test_next:;
+    return failures;
+}
 
 static int test_pass_writes_pass_sentinel(void)
 {
@@ -1936,6 +2008,10 @@ static int test_replay_canary_verdict_platform_arm(void)
     failures += test_native_canary_durability();
     failures += test_canary_does_not_flush_unrelated_filesystems();
     failures += test_pass_writes_pass_sentinel();
+    failures += test_bg_target_sequence();
+    failures += test_bg_target_failed();
+    failures += test_bg_target_budget();
+    failures += test_bg_missing_fields();
     failures += test_mvp_canary_freshness();
     failures += test_source_guard_mvp_binds_c3_stopwatch_to_running_binary();
     failures += test_fail_rejects_fires();

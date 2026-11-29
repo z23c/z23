@@ -410,6 +410,15 @@ json_str() {  # $1=json $2=key
     printf '%s' "$1" | grep -o "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
         | head -1 | sed 's/.*:[[:space:]]*"\([^"]*\)"/\1/' || true
 }
+# A terminal walk over an early, short extent is not completion at the
+# oracle tip. Missing fields are never interpreted as a completed walk.
+bg_at_target() {
+    local sd="$1" target="$2" state verified
+    state="$(json_str "$sd" state)"
+    verified="$(json_num "$sd" verified_height)"
+    case "$state" in complete|COMPLETE) : ;; *) return 1 ;; esac
+    [ -n "$target" ] && [ -n "$verified" ] && [ "$verified" -ge "$target" ]
+}
 # total_amount tolerance: zclassic23 emits it QUOTED ("10364137.94674881")
 # but zclassicd emits it UNQUOTED as a JSON number (10395235.80748115).
 # Extract either form as a bare token so the two can be string-compared
@@ -549,6 +558,9 @@ evaluate_verdict() {
         failed|FAILED) fail "bg_validation_failed" ;;
         *) fail "bg_state_${R_BGSTATE:-empty}" ;;
     esac
+    if [ "$R_INCOMPLETE" = unknown ] || [ -z "$(json_num "$SD" verified_height)" ] || [ -z "$(json_num "$SD" script_verif_skipped_no_undo)" ]; then
+        blocked "bg_validation_fields_missing_no_parity_evidence"
+    fi
 
     # (a cont.) COMPLETE alone is not proof: the walk reports COMPLETE at
     #     boot over a one-block extent. The node must also have verified up
@@ -655,6 +667,71 @@ evaluate_verdict() {
     pass
 }
 
+oracle_info() {
+    ZCL_DATADIR="$SRC_DATADIR" ZCL_RPCPORT="$ZD_RPC" "$ISO_RPC_BIN" gettxoutsetinfo 2>/dev/null || true
+}
+
+wait_for_bg() {
+    # Poll until bg_validation reaches a terminal state or the budget blows.
+    local deadline="$1"
+    while :; do
+        # Node-death check FIRST. A node that CRASHED (e.g. a SIGSEGV in a
+        # recovery/boot path) answers every RPC empty, so without this the loop
+        # would poll until the budget blows and then mislabel a crash as
+        # rpc_unreachable_getsyncdiag / bg_state=timeout (observed 2026-06-13,
+        # masking a real signal 11 in chain_restore_finalize). Detect the dead
+        # PID and FAIL FAST with the actual signal from node.log.
+        if [ -n "${ISO_NODE_PID:-}" ] && ! kill -0 "$ISO_NODE_PID" 2>/dev/null; then
+            ELAPSED=$(( $(date +%s) - START_TS ))
+            local sig=""
+            if [ -f "$ISO_DD/node.log" ]; then
+                sig="$(grep -aoE 'signal[^0-9]*[0-9]+' "$ISO_DD/node.log" \
+                        | grep -oE '[0-9]+' | tail -1)"
+            fi
+            if [ -n "$sig" ]; then
+                R_BGSTATE="crashed"; fail "node_crashed_signal_${sig}"
+            else
+                R_BGSTATE="exited"; fail "node_exited_unexpectedly"
+            fi
+        fi
+        local sd; sd="$(iso_rpc validationstatus)"
+        local st; st="$(json_str "$sd" state)"
+        case "$st" in
+            failed|FAILED)
+                SD="$sd"; DIAG="$(iso_rpc getsyncdiag)"
+                UC="$(iso_rpc getutxocommitment)"; TX="$(iso_rpc gettxoutsetinfo)"
+                ZD="$(oracle_info)"
+                evaluate_verdict ;;
+            complete|COMPLETE)
+                local bg_oracle bg_target
+                bg_oracle="$(oracle_info)"
+                bg_target="$(json_num "$bg_oracle" height)"
+                if bg_at_target "$sd" "$bg_target"; then break; fi ;;
+        esac
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            # Record a synthetic timeout bg_state so evaluate_verdict pages
+            # budget_exceeded — never silently pass on a stuck RUNNING.
+            # evaluate_verdict's leading "every blob present" gate checks ALL
+            # FIVE of SD/DIAG/UC/TX/ZD unconditionally (it runs before the
+            # bg_state case statement gets a chance to short-circuit on
+            # "timeout"), so every one of them must be populated here even
+            # though only SD/DIAG/TX/ZD are otherwise meaningful for a
+            # timeout verdict — UC was missing here (a real defect: it
+            # crashed the harness with an unbound-variable error instead of
+            # reaching fail("budget_exceeded"); see the SD="" ... default
+            # block above for the general-case fix).
+            R_BGSTATE="timeout"
+            SD="$(timeout_sd "$sd")"
+            DIAG="$(iso_rpc getsyncdiag)"; UC="$(iso_rpc getutxocommitment)"
+            TX="$(iso_rpc gettxoutsetinfo)"
+            ZD="$(oracle_info)"
+            evaluate_verdict
+        fi
+        sleep 30
+    done
+
+}
+
 # ── Self-test mode: feed fixture JSON, run the SAME verdict logic ──
 # Drives the hermetic test_replay_canary_verdict gate. Reads fixture
 # blobs from $ZCL_CANARY_SELFTEST_DIR. No node, no zclassicd, no network.
@@ -681,6 +758,28 @@ run_self_test() {
     fi
     read_fixture() { [ -f "$dir/$1.json" ] && cat "$dir/$1.json" || printf ''; }
     SD="$(read_fixture getsyncdetail)"
+    case "$SELFTEST" in bg-target-sequence|bg-target-failed|bg-target-timeout)
+        # Drive the production poll loop with deterministic RPC observations.
+        printf '0' > "$dir/polls"
+        iso_rpc() {
+            if [ "$1" != validationstatus ]; then read_fixture "$1"; return; fi
+            local n; n="$(cat "$dir/polls")"
+            case "$SELFTEST:$n" in
+                bg-target-failed:*) printf '{"state":"failed","verified_height":1}' ;;
+                bg-target-sequence:0) printf '{"state":"complete","verified_height":1}' ;;
+                bg-target-sequence:1) printf '{"state":"running","verified_height":3145329}' ;;
+                bg-target-timeout:*) printf '{"state":"running","verified_height":1}' ;;
+                *) printf '{"state":"complete","verified_height":3145329}' ;;
+            esac
+        }
+        oracle_info() { read_fixture zd_gettxoutsetinfo; }
+        sleep() { local n; n="$(cat "$dir/polls")"; printf '%s' "$((n + 1))" > "$dir/polls"; }
+        if [ "$SELFTEST" = bg-target-timeout ]; then wait_for_bg 0
+        else wait_for_bg $(( $(date +%s) + 60 )); fi
+        [ "$(cat "$dir/polls")" -eq 2 ] || exit 1
+        unset -f iso_rpc oracle_info sleep
+        ;;
+    esac
     # timeout-last-observed: run the live timeout wrap over the fixture's
     # last real getsyncdetail, as the budget-overrun branches do.
     if [ "$SELFTEST" = "timeout-last-observed" ]; then SD="$(timeout_sd "$SD")"; fi
@@ -973,54 +1072,8 @@ run_live() {
         fi
     fi
 
-    # Poll until bg_validation reaches a terminal state or the budget blows.
     local deadline=$(( START_TS + budget ))
-    while :; do
-        # Node-death check FIRST. A node that CRASHED (e.g. a SIGSEGV in a
-        # recovery/boot path) answers every RPC empty, so without this the loop
-        # would poll until the budget blows and then mislabel a crash as
-        # rpc_unreachable_getsyncdiag / bg_state=timeout (observed 2026-06-13,
-        # masking a real signal 11 in chain_restore_finalize). Detect the dead
-        # PID and FAIL FAST with the actual signal from node.log.
-        if [ -n "${ISO_NODE_PID:-}" ] && ! kill -0 "$ISO_NODE_PID" 2>/dev/null; then
-            ELAPSED=$(( $(date +%s) - START_TS ))
-            local sig=""
-            if [ -f "$ISO_DD/node.log" ]; then
-                sig="$(grep -aoE 'signal[^0-9]*[0-9]+' "$ISO_DD/node.log" \
-                        | grep -oE '[0-9]+' | tail -1)"
-            fi
-            if [ -n "$sig" ]; then
-                R_BGSTATE="crashed"; fail "node_crashed_signal_${sig}"
-            else
-                R_BGSTATE="exited"; fail "node_exited_unexpectedly"
-            fi
-        fi
-        local sd; sd="$(iso_rpc getsyncdetail)"
-        local st; st="$(json_str "$sd" state)"
-        case "$st" in
-            complete|COMPLETE|failed|FAILED) break ;;
-        esac
-        if [ "$(date +%s)" -ge "$deadline" ]; then
-            # Record a synthetic timeout bg_state so evaluate_verdict pages
-            # budget_exceeded — never silently pass on a stuck RUNNING.
-            # evaluate_verdict's leading "every blob present" gate checks ALL
-            # FIVE of SD/DIAG/UC/TX/ZD unconditionally (it runs before the
-            # bg_state case statement gets a chance to short-circuit on
-            # "timeout"), so every one of them must be populated here even
-            # though only SD/DIAG/TX/ZD are otherwise meaningful for a
-            # timeout verdict — UC was missing here (a real defect: it
-            # crashed the harness with an unbound-variable error instead of
-            # reaching fail("budget_exceeded"); see the SD="" ... default
-            # block above for the general-case fix).
-            R_BGSTATE="timeout"
-            SD="$(timeout_sd "$sd")"
-            DIAG="$(iso_rpc getsyncdiag)"; UC="$(iso_rpc getutxocommitment)"
-            TX="$(iso_rpc gettxoutsetinfo)"
-            ZD_DATADIR="$SRC_DATADIR" ZD="$(ZCL_DATADIR="$SRC_DATADIR" ZCL_RPCPORT="$ZD_RPC" "$ISO_RPC_BIN" gettxoutsetinfo 2>/dev/null || true)"
-            evaluate_verdict
-        fi
-        sleep 30
-    done
+    wait_for_bg "$deadline"
 
     # Tip-convergence wait (live tracks): bg COMPLETE only proves the
     # re-verification walk finished over the locally-derived extent — with a
@@ -1063,7 +1116,7 @@ run_live() {
         fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
             R_BGSTATE="timeout"
-            SD="$(timeout_sd "$(iso_rpc getsyncdetail)")"
+            SD="$(timeout_sd "$(iso_rpc validationstatus)")"
             DIAG="$(iso_rpc getsyncdiag)"; UC="$(iso_rpc getutxocommitment)"
             TX="$(iso_rpc gettxoutsetinfo)"
             ZD_DATADIR="$SRC_DATADIR" ZD="$(ZCL_DATADIR="$SRC_DATADIR" ZCL_RPCPORT="$ZD_RPC" "$ISO_RPC_BIN" gettxoutsetinfo 2>/dev/null || true)"
@@ -1095,35 +1148,43 @@ run_live() {
         # zclassicd is read-only: gettxoutsetinfo only, never stop/generate.
         ZD="$(ZCL_DATADIR="$SRC_DATADIR" ZCL_RPCPORT="$ZD_RPC" "$ISO_RPC_BIN" gettxoutsetinfo 2>/dev/null || true)"
         UC="$(iso_rpc getutxocommitment)"
+        local tx_h zd_h uc_h st
+        tx_h="$(json_num "$TX" height)"
+        zd_h="$(json_num "$ZD" height)"
+        uc_h="$(json_num "$UC" height)"
+        SD="$(iso_rpc validationstatus)"
+        st="$(json_str "$SD" state)"
+        DIAG="$(iso_rpc getsyncdiag)"
+        case "$st" in failed|FAILED) evaluate_verdict ;; esac
+        if [ -z "$tx_h" ] || [ "$tx_h" != "$zd_h" ] || [ "$tx_h" != "$uc_h" ] || ! bg_at_target "$SD" "$tx_h"; then
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                R_BGSTATE="timeout"; SD="$(timeout_sd "$SD")"
+                evaluate_verdict
+            fi
+            sleep 10
+            continue
+        fi
         # Byte-exact tier: hash the oracle's OWN chainstate through the
         # frozen binary's canonical SHA3 fold (read-only WAL-inclusive
         # stable copy; the daemon keeps running). stderr is preserved for
         # post-mortem, stdout is the JSON blob.
         LEG="$("$ISO_NODE_BIN" --legacy-utxo-commitment "$SRC_DATADIR" \
             2>"$ISO_DD/legacy_utxo_commitment.stderr" || true)"
-        local tx_h zd_h uc_h
-        tx_h="$(json_num "$TX" height)"
-        zd_h="$(json_num "$ZD" height)"
-        uc_h="$(json_num "$UC" height)"
-        if [ -n "$tx_h" ] && [ "$tx_h" = "$zd_h" ] && [ "$tx_h" = "$uc_h" ]; then
-            break
-        fi
+        SD="$(iso_rpc validationstatus)"
+        st="$(json_str "$SD" state)"
+        DIAG="$(iso_rpc getsyncdiag)"
+        case "$st" in failed|FAILED) evaluate_verdict ;; esac
+        if bg_at_target "$SD" "$tx_h"; then break; fi
         if [ "$(date +%s)" -ge "$deadline" ]; then
             # Same synthetic-timeout shape as the wait loops above:
             # evaluate_verdict pages budget_exceeded, never a silent pass.
             R_BGSTATE="timeout"
-            SD="$(timeout_sd "$(iso_rpc getsyncdetail)")"
+            SD="$(timeout_sd "$(iso_rpc validationstatus)")"
             DIAG="$(iso_rpc getsyncdiag)"
             evaluate_verdict
         fi
         sleep 10
     done
-    # The bg_validation section is nested in getsyncdetail under
-    # "bg_validation"; evaluate_verdict reads state/verified_height/
-    # script_verif_skipped_no_undo which are unique enough to grep flat.
-    SD="$(iso_rpc getsyncdetail)"
-    DIAG="$(iso_rpc getsyncdiag)"
-
     evaluate_verdict
 }
 
