@@ -306,23 +306,24 @@ want() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
 
 # Move into quarantine instead of deleting. Returns the bytes moved.
 quarantine_path() {
-    local src="$1" cat="$2" dest bytes
+    local src="$1" cat="$2" dest target bytes
     refuse_if_protected "$src" || return 1
-    bytes="$(dir_bytes "$src")"
     dest="$QUARANTINE/$(date -u +%Y-%m-%d)/$cat"
+    target="$dest/${src##*/}"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        log_line "quarantine-failed" "$src" 0 "destination already exists"
+        return 1
+    fi
+    bytes="$(dir_bytes "$src")"
     if [ "$APPLY" = 1 ]; then
         ensure_state
-        mkdir -p -- "$dest" 2>/dev/null || true
-        if mv -f -- "$src" "$dest/" 2>/dev/null; then
-            log_line "quarantine" "$src" "$bytes" "-> $dest"
-        else
+        if ! mkdir -p -- "$dest" 2>/dev/null || ! mv -n -- "$src" "$dest/" 2>/dev/null ||
+           [ -e "$src" ] || [ -L "$src" ]; then
             log_line "quarantine-failed" "$src" 0 "mv refused"
-            printf '%s' 0
-            return 0
+            return 1
         fi
-    else
-        log_line "quarantine" "$src" "$bytes" "-> $dest"
     fi
+    log_line "quarantine" "$src" "$bytes" "-> $dest"
     printf '%s' "$bytes"
 }
 

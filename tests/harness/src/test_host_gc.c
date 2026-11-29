@@ -811,6 +811,69 @@ static bool hgt_warning_program(const char *dir, const char *name, const char *b
     return n > 0 && (size_t)n < sizeof path && hgt_write(path, body) && chmod(path, 0700) == 0;
 }
 
+/* A new rollback pin can reuse an already archived basename. */
+static bool hgt_pin_run(const char *root, const char *mode, unsigned count)
+{
+    char home[HGT_PATH + 8], state[HGT_PATH + 24], path[HGT_PATH + 32];
+    snprintf(home, sizeof home, "HOME=%s", root);
+    snprintf(state, sizeof state, "ZCL_HOST_GC_STATE=%s/state", root);
+    snprintf(path, sizeof path, "PATH=%s/bin:/usr/bin:/bin", root);
+    const char *argv[] = {"env", "-i", home, state, path, "LC_ALL=C",
+        "ZCL_HOST_GC_PROC=/nonexistent", "ZCL_HOST_GC_Z23_BIN=/nonexistent",
+        "ZCL_HOST_GC_LANDED_REPORT=0", "ZCL_HOST_GC_BINBAK_MIN_AGE_D=0",
+        "ZCL_HOST_GC_PRESSURE_MIN_FREE_PCT=0", "ZCL_HOST_GC_PRESSURE_CRITICAL_FREE_PCT=0",
+        "tools/scripts/host_gc.sh", "--only", "binbak", mode, NULL};
+    char out[HGT_OUT], expected[64];
+    snprintf(expected, sizeof expected, "binbak: %u pins quarantined,", count);
+    int rc = zcl_spawn_capture(argv, out, sizeof out, 30000);
+    if (rc == 0 && strstr(out, expected)) return true;
+    fprintf(stderr, "host gc rollback pin %s expected %s (rc=%d): %s\n", mode, expected, rc, out);
+    return false;
+}
+
+static bool hgt_pin_content(const char *path, const char *expected)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    char bytes[32];
+    size_t size = fread(bytes, 1, sizeof bytes, file);
+    bool ok = feof(file) && !ferror(file) && size == strlen(expected) &&
+              memcmp(bytes, expected, size) == 0;
+    return fclose(file) == 0 && ok;
+}
+
+static bool hgt_pin_quarantine(const char *tmp)
+{
+    char root[HGT_PATH], bin[HGT_PATH + 8], pin[HGT_PATH + 24];
+    char state[HGT_PATH + 8], blocked[HGT_PATH + 24], archived[HGT_PATH + 64];
+    if (snprintf(root, sizeof root, "%s/rollback-pins", tmp) >= (int)sizeof root) return false;
+    snprintf(bin, sizeof bin, "%s/bin", root);
+    snprintf(pin, sizeof pin, "%s/bin/test.bak-pin", root);
+    snprintf(state, sizeof state, "%s/state", root);
+    snprintf(blocked, sizeof blocked, "%s/quarantine", state);
+    snprintf(archived, sizeof archived, "%s/quarantine/2001-02-03/binbak/test.bak-pin", state);
+    static const char date[] = "#!/bin/sh\nif [ \"$*\" = '-u +%Y-%m-%d' ]; then echo 2001-02-03; "
+        "else exec /bin/date \"$@\"; fi\n";
+    static const char df[] = "#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nfixture 2000000000 1000 1999999000 1%% /\\n'\n";
+    if (mkdir(root, 0700) || mkdir(bin, 0700) || mkdir(state, 0700) || !hgt_warning_program(bin, "date", date) ||
+        !hgt_warning_program(bin, "df", df) || !hgt_write(pin, "original\n") ||
+        !hgt_write(blocked, "")) return false;
+
+    bool ok = hgt_pin_run(root, "--apply", 0);
+    ok &= hgt_pin_content(pin, "original\n");
+    if (unlink(blocked) != 0) return false;
+    ok &= hgt_pin_run(root, "--dry-run", 1);
+    ok &= hgt_pin_content(pin, "original\n") && !hgt_exists(archived);
+    ok &= hgt_pin_run(root, "--apply", 1);
+    ok &= !hgt_exists(pin) && hgt_pin_content(archived, "original\n");
+    if (!hgt_write(pin, "replacement\n")) return false;
+    ok &= hgt_pin_run(root, "--dry-run", 0);
+    ok &= hgt_pin_content(pin, "replacement\n") && hgt_pin_content(archived, "original\n");
+    ok &= hgt_pin_run(root, "--apply", 0);
+    ok &= hgt_pin_content(pin, "replacement\n") && hgt_pin_content(archived, "original\n");
+    return ok;
+}
+
 static bool hgt_warning_paths(struct hgt_warning_fixture *f, const char *tmp)
 {
     if (snprintf(f->root, sizeof f->root, "%s/warning", tmp) >= (int)sizeof f->root ||
@@ -1842,6 +1905,29 @@ static int hgt_epoch_tests(const char *tmp)
 static int hgt_epoch_tests(const char *tmp) { (void)tmp; return 0; }
 #endif
 
+static int hgt_script_tests(const char *tmp)
+{
+    int failures = 0;
+    if (!hgt_pin_quarantine(tmp)) {
+        fprintf(stderr, "host gc: rollback pin quarantine fixture failed\n");
+        ++failures;
+    }
+    if (!hgt_warning_test(tmp)) {
+        fprintf(stderr, "host gc: warning fixture failed\n");
+        ++failures;
+    }
+    if (!hgt_script_isolated(tmp)) {
+        fprintf(stderr, "host gc: selftest escaped isolated Git environment\n");
+        ++failures;
+    }
+    if (!hgt_shell_floor(tmp)) {
+        fprintf(stderr, "host gc: pressured shell age-floor fixture failed\n");
+        ++failures;
+    }
+
+    return failures;
+}
+
 int test_host_gc(void)
 {
     struct hgt_env saved_env;
@@ -2137,19 +2223,8 @@ int test_host_gc(void)
     failures += hgt_archive_tests(tmp);
     failures += hgt_disposable_tests(tmp);
     failures += hgt_route_tests();
-    if (!hgt_warning_test(tmp)) {
-        fprintf(stderr, "host gc: warning fixture failed\n");
-        ++failures;
-    }
-    if (!hgt_script_isolated(tmp)) {
-        fprintf(stderr, "host gc: selftest escaped isolated Git environment\n");
-        ++failures;
-    }
+    failures += hgt_script_tests(tmp);
     failures += !hgt_spaced_worktree(tmp);
-    if (!hgt_shell_floor(tmp)) {
-        fprintf(stderr, "host gc: pressured shell age-floor fixture failed\n");
-        ++failures;
-    }
 
 _test_next:;
     /* Restore both read-only fixture directories so the recursive cleanup can run. */
