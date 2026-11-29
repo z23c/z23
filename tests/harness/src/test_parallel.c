@@ -1238,7 +1238,24 @@ static bool activate_proof_contract(size_t idx)
 
 static bool g_state_isolation_probe;
 static unsigned g_retry_evidence_probe;
+static bool g_case_exit_probe;
+static pid_t g_case_summary_owner;
 extern void zcl_test_group_selector_state_probe(bool enabled);
+
+static void child_case_summary_on_exit(void)
+{
+    if (getpid() == g_case_summary_owner) {
+        printf("\n");
+        test_case_summary();
+    }
+}
+
+static int case_exit_probe(void)
+{
+    TEST("case exit fixture skipped") { }
+    TEST("case exit fixture target") { exit(1); }
+    return 0;
+}
 
 static bool retry_probe_parse(const char *arg)
 {
@@ -1470,9 +1487,17 @@ static void child_run(size_t idx, const char *out_path, const char *state_path,
     ecc_verify_init();
     event_log_init();
 
+    if (getenv("ZCL_TEST_CASE")) {
+        g_case_summary_owner = getpid();
+        if (atexit(child_case_summary_on_exit) != 0) {
+            fprintf(stderr, "test_parallel: cannot register case summary handler\n");
+            _exit(2);
+        }
+    }
     int failures = g_retry_evidence_probe &&
         strcmp(g_groups[idx].name, "test_hex_codec") == 0
-        ? retry_evidence_probe(out_path) : g_groups[idx].fn();
+        ? retry_evidence_probe(out_path) :
+        g_case_exit_probe ? case_exit_probe() : g_groups[idx].fn();
 
     ecc_verify_destroy();
     ecc_stop();
@@ -1510,6 +1535,8 @@ static bool child_dispatch(int argc, char **argv)
             g_retry_evidence_probe = 3;
         else if (strcmp(argv[i], "--retry-evidence-always-fail") == 0)
             g_retry_evidence_probe = 4;
+        else if (strcmp(argv[i], "--case-filter-exit-probe") == 0)
+            g_case_exit_probe = true;
     }
     if (idx < 0) return false;
     if (!out || !state || (unsigned long)idx >= (unsigned long)g_num_groups) {
@@ -1601,14 +1628,15 @@ static int child_spawn(size_t idx, const char *out_path,
     char cmd[3 * PATH_MAX + 320];
     int len = snprintf(cmd, sizeof(cmd),
                        "\"%s\" --child-run=%zu \"--child-out=%s\" "
-                       "\"--child-state=%s\"%s%s%s",
+                       "\"--child-state=%s\"%s%s%s%s",
                        exe, idx, out_path, state_path,
                        activate_proof_contracts ? " --child-proof" : "",
                        g_state_isolation_probe ? " --state-isolation-probe" : "",
                        g_retry_evidence_probe == 1 ? " --retry-evidence-probe" :
                        g_retry_evidence_probe == 2 ? " --retry-evidence-unobserved" :
                        g_retry_evidence_probe == 3 ? " --retry-evidence-rename-failure" :
-                       g_retry_evidence_probe == 4 ? " --retry-evidence-always-fail" : "");
+                       g_retry_evidence_probe == 4 ? " --retry-evidence-always-fail" : "",
+                       g_case_exit_probe ? " --case-filter-exit-probe" : "");
     if (len < 0 || (size_t)len >= sizeof(cmd)) {
         fprintf(stderr, "test_parallel: child command line too long\n");
         return -1;
@@ -3799,6 +3827,13 @@ static bool main_fork_role(int *rc)
  * *rc now. */
 static bool main_early_modes(int argc, char **argv, int *rc)
 {
+    if (argc == 2 && getenv("ZCL_TEST_CASE") &&
+        (strcmp(argv[1], "--source-id") == 0 ||
+         strcmp(argv[1], "--source-record") == 0)) {
+        fprintf(stderr, "test_parallel: inherited case filter requires diagnostic mode\n");
+        *rc = 2;
+        return true;
+    }
     /* The confined-agent boundary re-execs THIS binary as the untrusted child
      * (session/agent_broker.h). It is dispatched before any test setup for the
      * same reason main.c dispatches it before node boot: the child arrives
@@ -3878,6 +3913,8 @@ static bool cli_parse_mode(const char *a, struct run_opts *o)
         o->list_build_needs = true;
     } else if (strcmp(a, "--diagnostic-once") == 0) {
         o->diagnostic_once = true;
+    } else if (strcmp(a, "--case-filter-exit-probe") == 0) {
+        g_case_exit_probe = true;
     } else {
         return false;
     }
@@ -4012,6 +4049,7 @@ static bool cli_diagnostic_arg(const char *a)
         (strncmp(a, "-j", 2) == 0 && a[2]) || strncmp(a, "--timeout=", 10) == 0 ||
         strcmp(a, "--verbose") == 0 || strcmp(a, "-v") == 0 ||
         strcmp(a, "--no-cache") == 0 || strcmp(a, "--list-build-needs") == 0 ||
+        strcmp(a, "--case-filter-exit-probe") == 0 ||
         strcmp(a, "--retry-evidence-probe") == 0 ||
         strcmp(a, "--retry-evidence-signal") == 0;
 }
@@ -4038,7 +4076,8 @@ static bool cli_diagnostic_options(int argc, char **argv, struct run_opts *o)
 
 static bool cli_case_filter_valid(const struct run_opts *o)
 {
-    if (!o->diagnostic_once && (o->case_filter || getenv("ZCL_TEST_CASE"))) {
+    if (!o->diagnostic_once && (o->case_filter ||
+        (!o->list_build_needs && getenv("ZCL_TEST_CASE")))) {
         fprintf(stderr, "test_parallel: case filter requires --diagnostic-once and one exact group\n");
         return false;
     }
@@ -4059,6 +4098,16 @@ static bool cli_case_filter_valid(const struct run_opts *o)
     return true;
 }
 
+static bool cli_case_fixture_valid(const struct run_opts *o)
+{
+    if (!g_case_exit_probe) return true;
+    if (o->diagnostic_once && o->case_filter && o->only &&
+        strcmp(o->only, "test_hex_codec") == 0 && !g_retry_evidence_probe)
+        return true;
+    fprintf(stderr, "test_parallel: case exit fixture requires filtered diagnostic test_hex_codec\n");
+    return false;
+}
+
 static int cli_validate(int argc, char **argv, struct run_opts *o)
 {
     if (!cli_case_filter_valid(o)) return 2;
@@ -4066,6 +4115,7 @@ static int cli_validate(int argc, char **argv, struct run_opts *o)
         fprintf(stderr, "test_parallel: diagnostic once requires one exact group and no proof/cache/observation options\n");
         return 2;
     }
+    if (!cli_case_fixture_valid(o)) return 2;
     if (!retry_probe_admit(argc, argv)) return 2;
     if (o->list_build_needs) return build_needs_list(o->only, o->only_exact);
     if (!cache_snapshot_selection_valid(o->cache_snapshot,
@@ -4642,13 +4692,43 @@ static void retry_signal_report(const struct group_result *results)
     }
 }
 
+/* Read the worker's own summary before tally_group unlinks a passing log.
+ * A crash can leave no summary; never invent zero counts in that case. */
+static bool diagnostic_case_counts(const struct run_ctx *c,
+                                   unsigned *ran, unsigned *skipped)
+{
+    char prefix[180], line[4096];
+    int n = snprintf(prefix, sizeof prefix, "case filter: \"%s\" ran=", c->o.case_filter);
+    if (n < 0 || (size_t)n >= sizeof prefix) return false;
+    for (size_t i = 0; i < g_num_groups; i++) {
+        if (c->results[i].skipped || !c->results[i].out_path[0]) continue;
+        FILE *fp = fopen(c->results[i].out_path, "r");
+        if (!fp) return false;
+        bool found = false;
+        while (fgets(line, sizeof line, fp)) {
+            char *at = strstr(line, prefix);
+            if (at && sscanf(at + n, "%u skipped=%u", ran, skipped) == 2)
+                found = true;
+        }
+        fclose(fp);
+        return found;
+    }
+    return false;
+}
+
 static int run_report(struct run_ctx *c)
 {
+    unsigned ran = 0, skipped = 0;
+    bool have_counts = c->o.case_filter &&
+        diagnostic_case_counts(c, &ran, &skipped);
     report_tally(c);
     if (c->o.diagnostic_once) {
         retry_signal_report(c->results);
-        if (c->o.case_filter)
-            printf("DIAGNOSTIC ONLY: group=%s case=%s failed=%d; not acceptance evidence\n",
+        if (c->o.case_filter && have_counts)
+            printf("DIAGNOSTIC ONLY: group=%s case=%s failed=%d ran=%u skipped=%u; not acceptance evidence\n",
+                   c->o.only, c->o.case_filter, c->failed_groups, ran, skipped);
+        else if (c->o.case_filter)
+            printf("DIAGNOSTIC ONLY: group=%s case=%s failed=%d ran=unknown skipped=unknown; not acceptance evidence\n",
                    c->o.only, c->o.case_filter, c->failed_groups);
         else
             printf("DIAGNOSTIC ONLY: group=%s failed=%d; not acceptance evidence\n",

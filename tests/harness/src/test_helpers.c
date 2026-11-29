@@ -936,7 +936,6 @@ static void case_filter_init(void)
 
 int test_case_begin(const char *name)
 {
-    test_evidence_reset();
     case_lock();
     case_filter_init();
     bool skip = g_case_filter_active && !strstr(name, g_case_filter);
@@ -956,8 +955,9 @@ void test_case_summary(void)
     case_lock();
     case_filter_init();
     if (g_case_filter_active)
-        printf("case filter: \"%s\" ran=%u skipped=%u\n",
-               g_case_filter, g_case_ran, g_case_skipped);
+        printf("case filter: \"%s\" ran=%u skipped=%u; %s\n",
+               g_case_filter, g_case_ran, g_case_skipped,
+               g_case_ran ? "group tallies include skipped cases" : "no case matched");
     case_unlock();
 }
 

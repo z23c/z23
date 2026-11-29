@@ -1276,7 +1276,7 @@ int spec_consensus_compat(void);
  * Requires `int failures = 0;` in scope. */
 
 #define TEST(name) \
-    for (int _t_once = test_case_begin(name); \
+    for (int _t_once = (test_evidence_reset(), test_case_begin(name)); \
          _t_once; _t_once = 0)
 
 /* ── Assertion failure reporting ──────────────────────────────────
