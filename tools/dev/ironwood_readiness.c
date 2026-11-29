@@ -26,6 +26,8 @@ static struct check checks[] = {
     {"fork_restart", "ironwood_node_e2e", "fork_restart", "unobserved"},
     {"storage_migration", "db_migration_idempotent", NULL, "unobserved"},
     {"fixed_rule_gate", "research_rules_gate", NULL, "unobserved"},
+    {"sapling_wallet_restart", "research_freeze_node", NULL, "unobserved"},
+    {"withdrawal_domains", "ironwood_context_domain_matrix", NULL, "unobserved"},
 };
 static bool hex_digest(const char *s) {
   if (strlen(s) != 64)

@@ -2291,3 +2291,11 @@ That directory contains `readiness.json`, the build log, and a separate log
 for each check. A failed or unobserved stage leaves its log and returns a
 nonzero status. The report records the source identities and binary hashes
 observed for that invocation; it does not attest to production deployment.
+The funded Sapling stage rejects deposits after activation, confirms withdrawals
+and repeats a withdrawal after restart on a disposable node. Its fixture passes
+`-paramsdir=$HOME/.zcash-params` to the node; that directory must contain the
+local Sapling spend and output proving parameters. The withdrawal-domain stage
+checks component authorization for pinned v6 withdrawals under their expected
+and opposite synthetic branch IDs. Chain admission and wallet ownership are
+separate checks. Wallet-created Ironwood payments, recipient note recovery and
+spend-back require a separate end-to-end rehearsal.

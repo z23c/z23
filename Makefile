@@ -19192,7 +19192,7 @@ ironwood-readiness-selftest: $(BIN_DIR)/ironwood-readiness
 ironwood-replay: $(BIN_DIR)/ironwood-readiness
 	+@IRONWOOD_REPLAY_MAKE="$(MAKE)" $(BIN_DIR)/ironwood-readiness
 
-IRONWOOD_REPLAY_GROUPS := test_miner_signal_round,test_miner_signal_catalog,test_migration_activation,test_ironwood_node_e2e,test_db_migration_idempotent,test_research_rules_gate
+IRONWOOD_REPLAY_GROUPS := test_miner_signal_round,test_miner_signal_catalog,test_migration_activation,test_ironwood_node_e2e,test_db_migration_idempotent,test_research_rules_gate,test_research_freeze_node,test_ironwood_context_domain_matrix
 .PHONY: ironwood-replay-runner ironwood-replay-runner-locked
 ironwood-replay-runner:
 	@mkdir -p "$(BUILD_DIR)"
