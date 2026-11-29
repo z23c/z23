@@ -48,6 +48,19 @@ void lab_proc_reset(struct lab_proc *p)
         err[0] = '\0';
 }
 
+void lab_proc_capture(struct lab_proc *p, bool stderr_stream, const char *data, size_t count)
+{
+    char *buf = stderr_stream ? p->err : p->out;
+    size_t *len = stderr_stream ? &p->err_len : &p->out_len;
+    bool *cut = stderr_stream ? &p->err_cut : &p->out_cut;
+    size_t room = LAB_CAPTURE_MAX - *len;
+    size_t take = count < room ? count : room;
+    if (take) memcpy(buf + *len, data, take);
+    *len += take;
+    buf[*len] = 0;
+    if (take < count) *cut = true;
+}
+
 #if defined(__linux__)
 
 #include "platform/clock.h"
@@ -339,7 +352,7 @@ struct lab_drain {
     uint64_t watch_max;
 };
 
-static void lab_capture(int *fd, char *buf, size_t *len, bool *cut)
+static void lab_capture(int *fd, struct lab_proc *p, bool stderr_stream)
 {
     char chunk[8192];
     ssize_t n = read(*fd, chunk, sizeof(chunk));
@@ -349,13 +362,7 @@ static void lab_capture(int *fd, char *buf, size_t *len, bool *cut)
         lab_close_fd(fd);
         return;
     }
-    size_t room = LAB_CAPTURE_MAX - *len;
-    size_t take = (size_t)n < room ? (size_t)n : room;
-    memcpy(buf + *len, chunk, take);
-    *len += take;
-    buf[*len] = '\0';
-    if (take < (size_t)n)
-        *cut = true;
+    lab_proc_capture(p, stderr_stream, chunk, (size_t)n);
 }
 
 static void lab_feed(struct lab_drain *d)
@@ -467,9 +474,9 @@ static bool lab_drain_round(struct lab_drain *d, struct lab_proc *out,
     if (d->in_fd >= 0 && pfd[2].revents)
         lab_feed(d);
     if (d->out_fd >= 0 && pfd[0].revents)
-        lab_capture(&d->out_fd, out->out, &out->out_len, &out->out_cut);
+        lab_capture(&d->out_fd, out, false);
     if (d->err_fd >= 0 && pfd[1].revents)
-        lab_capture(&d->err_fd, out->err, &out->err_len, &out->err_cut);
+        lab_capture(&d->err_fd, out, true);
     return true;
 }
 

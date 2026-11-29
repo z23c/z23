@@ -67,6 +67,8 @@ bool lab_proc_init(struct lab_proc *p);
 void lab_proc_free(struct lab_proc *p);
 /* Clear results between runs, keeping the capture buffers. */
 void lab_proc_reset(struct lab_proc *p);
+/* Append to an initialized result stream, retaining its bounded prefix and truncation flag. */
+void lab_proc_capture(struct lab_proc *p, bool stderr_stream, const char *data, size_t count);
 
 /* Run one confined child to completion or deadline. */
 void lab_spawn_run(const struct lab_spawn *spawn, struct lab_proc *out);
