@@ -705,6 +705,29 @@ static bool dlx_seed_refused(const struct dlx_rig *rig, const char *source, cons
     return dl_rebase(&dirs, &row, rig->tip, why, sizeof(why)) == -1 && strstr(why, reason) != NULL;
 }
 
+/* A separate process observes the private queue as a driver outside the
+ * submitting checkout. Its cwd and HOME cannot affect the calling suite. */
+static bool dlx_seed_scope_recorded(struct dlx_rig *rig)
+{
+    char tip[64], detail[256];
+    if (!dlx_commit(rig->clone, "second.txt", "two\n", tip) || !dlx_qp_submit(rig, tip, 2)) return false;
+    pid_t child = fork();
+    if (child < 0) return false;
+    if (!child) {
+        struct dlx_call c;
+        unsetenv("ZCL_LAND_PROOF_STUB");
+        if (chdir("/") != 0 || setenv("HOME", rig->bare, 1) != 0) _exit(1);
+        dlx_begin(&c, "step");
+        bool ok = dlx_run(&c) && dlx_ok(&c);
+        dlx_end(&c);
+        _exit(ok ? 0 : 1);
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) return false;
+    return dlx_qp_outcome(tip, "failed", detail, sizeof detail) &&
+           strstr(detail, "landing_source_worktree_outside_receiver_scope:") != NULL;
+}
+
 static bool dlx_tor_seed_reasons(const struct dlx_rig *rig)
 {
     const char *home = getenv("HOME");
@@ -788,6 +811,7 @@ int dlx_case_tor_gitlink(void)
                        wt);
         ASSERT(!dlx_file_exists(check));
         dlx_end(&c);
+        ASSERT(dlx_seed_scope_recorded(&rig));
         ASSERT(dlx_tor_seed_reasons(&rig));
         unsetenv("ZCL_LAND_DEPS_TEST_FORCE");
         dlx_restore();
