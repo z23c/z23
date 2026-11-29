@@ -18605,6 +18605,7 @@ proof-compile-changed:
 	 [ -n "$$base" ] || base=$$(git merge-base origin/main HEAD 2>/dev/null) || { echo "proof-compile-changed: no merge-base with origin/main; nothing compared" >&2; exit 0; }; \
 	 files=$$(git diff --name-only --diff-filter=AMR "$$base" HEAD -- "*.c" | tr "\n" " "); \
 	 if [ -z "$$files" ]; then echo "proof-compile-changed: no changed C sources"; exit 0; fi; \
+	 $(MAKE) --no-print-directory BUILD_DIR=build BIN_DIR=build/bin build/bin/checkout-lock$(ZCL_HOST_EXEEXT) || exit $$?; \
 	 log=build/scratch/proof-compile-changed.log; mkdir -p build/scratch; \
 	 if $(CHECKOUT_LOCK_TOOL) foreground "$(CHECKOUT_LOCK)" -- \
 	   $(MAKE) --no-print-directory $(ZCL_DEFAULT_JOBS) proof-compile-changed-locked \
