@@ -3091,6 +3091,41 @@ static bool observation_root(struct observation_fixture *fixture, uint8_t root[3
     return ok;
 }
 
+/* The wrapper bytes stay fixed; only an unrelated entry in an ancestor of
+ * its own directory appears and disappears during the actual compile. */
+static void observation_ancestor_churn(struct observation_fixture *fixture)
+{
+    char driver[PATH_MAX], script[4 * PATH_MAX + 512];
+    int path_n = snprintf(driver, sizeof(driver), "%s/compiler-parent/bin/cc",
+                          fixture->root);
+    int script_n = snprintf(script, sizeof(script),
+        "#!/bin/sh\n"
+        "case \" $* \" in *' -c '*)\n"
+        "  if [ -f '%s/churn.enable' ]; then\n"
+        "    : > '%s/compiler-parent/unrelated' && "
+        "rm '%s/compiler-parent/unrelated' || exit 1\n"
+        "  fi;; esac\n"
+        "exec '%s' \"$@\"\n", fixture->root, fixture->root, fixture->root,
+        fixture->compiler);
+    bool prepared = path_n > 0 && path_n < (int)sizeof(driver) &&
+        script_n > 0 && script_n < (int)sizeof(script) &&
+        fx_write(fixture->root, "compiler-parent/bin/cc", script) &&
+        chmod(driver, 0700) == 0;
+    AR_CHECK("observation ancestor churn compiler fixture", prepared);
+    if (!prepared)
+        return;
+    const char *original = fixture->argv[0];
+    fixture->argv[0] = driver;
+    uint8_t baseline[32], churned[32];
+    bool control = observation_root(fixture, baseline);
+    bool churn = fx_write(fixture->root, "churn.enable", "") &&
+                 observation_root(fixture, churned);
+    AR_CHECK("observation ancestor entry churn preserves the action root",
+             control && churn && memcmp(baseline, churned, 32) == 0);
+    fixture->argv[0] = original;
+    (void)fx_remove(fixture->root, "churn.enable");
+}
+
 static void observation_refusals(struct observation_fixture *fixture)
 {
     const char *refused[] = { "-MMD", "-shared", "-Wl,-z,now",
@@ -3454,6 +3489,7 @@ static void test_compile_observation(void)
     observation_window_refusals(&fixture);
     observation_driver_refusals(&fixture);
     observation_driver_chain(&fixture);
+    observation_ancestor_churn(&fixture);
     test_rm_rf_recursive(fixture.root);
 }
 #endif

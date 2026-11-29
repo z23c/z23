@@ -2032,6 +2032,14 @@ static bool ars_exec_stamp_stable(const struct stat *st,
            (sec == t0->sec && nsec != 0 && nsec < t0->nsec);
 }
 
+/* Every component must exist; directories are exempt from the compile-start
+ * stamp rule because unrelated entries can churn, while files and symlinks
+ * retain it. On the cold key path, the compile runs before key derivation, so
+ * an ancestor directory that is a different directory after the compile than
+ * before it is no longer refused there. The observation path covers it only
+ * through its existing before/after toolchain identity. A program file
+ * replaced during the compile, a changed toolchain symlink, and every closure
+ * file remain subject to refusal. */
 static bool ars_exec_path_stable(const char *word,
                                  const struct zcl_action_root_t0 *t0,
                                  struct sha3_256_ctx *sha)
@@ -2051,7 +2059,7 @@ static bool ars_exec_path_stable(const char *word,
         path[i] = saved;
         if (!ok)
             return false;
-        if (!ars_exec_stamp_stable(&st, t0))
+        if (!S_ISDIR(st.st_mode) && !ars_exec_stamp_stable(&st, t0))
             return false;
         if (S_ISLNK(st.st_mode)) {
             if (++links > 40 || !ars_exec_follow_link(path, i, sha))
