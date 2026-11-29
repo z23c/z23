@@ -378,7 +378,7 @@ static bool listunspent_db_utxo_eligible(struct db_wallet_utxo *u, int confs,
 {
     if (confs < min_conf || confs > max_conf)
         return false;
-    if (u->is_coinbase && confs < 100)
+    if (u->is_coinbase && confs <= WALLET_COINBASE_MATURITY)
         return false;
     return true;
 }

@@ -5,6 +5,7 @@
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 
 #include "wallet/wallet.h"
+#include <limits.h>
 #include "wallet/wallet_transparent_replay.h"
 #include "wallet_internal.h"
 #include "wallet/bip44.h"
@@ -1358,8 +1359,10 @@ int wallet_tx_get_blocks_to_maturity(const struct wallet_tx *wtx)
 {
     if (!transaction_is_coinbase(&wtx->tx))
         return 0;
-    int maturity = COINBASE_MATURITY - wtx->confirms;
-    return maturity > 0 ? maturity : 0;
+    /* beta15 counts the containing block as the first confirmation. */
+    int64_t remaining = (int64_t)COINBASE_MATURITY + 1 - wtx->confirms;
+    if (remaining <= 0) return 0;
+    return remaining > INT_MAX ? INT_MAX : (int)remaining;
 }
 
 /* Scan raw block files for wallet transactions — no index needed */

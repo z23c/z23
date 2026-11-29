@@ -1072,6 +1072,32 @@ static int wrc_listunspent_agreeing_row_same(void)
     return failures;
 }
 
+static int wrc_listunspent_maturity_boundary(void)
+{
+    int failures = 0;
+    struct wrc_fx fx;
+    TEST("wallet_rows_coins: beta15 lists mined outputs after 101 confirmations") {
+        struct wrc_row rows[] = {{WRC_AGREE, 1, 100, 100, true},
+                                 {WRC_AGREE, 2, 101, 101, true},
+                                 {WRC_AGREE, 3, 101, 101, false}};
+        ASSERT(wrc_open(&fx, true));
+        ASSERT(wrc_seed_utxos(&fx, rows, 3));
+        for (size_t i = 0; i < 3; i++)
+            ASSERT(wrc_seed_wallet_row(&fx, &rows[i], 0, rows[i].coinbase));
+        struct json_value result;
+        ASSERT(wrc_listunspent_min(&fx, &result, 0));
+        int64_t confs = 0;
+        ASSERT(json_size(&result) == 2);
+        ASSERT(wrc_listed(&result, 1, &confs) && confs == 101);
+        ASSERT(!wrc_listed(&result, 2, &confs));
+        ASSERT(wrc_listed(&result, 3, &confs) && confs == 100);
+        json_free(&result);
+        wrc_close(&fx);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* The stale utxos row says height 1; the coin says 150. */
 static int wrc_listunspent_coinbase_height_from_coin(void)
 {
@@ -1571,6 +1597,7 @@ int wrc_run_tests(void)
     failures += wrc_diagnostic_complete();
     failures += wrc_diagnostic_cap();
     failures += wrc_listunspent_complete();
+    failures += wrc_listunspent_maturity_boundary();
     failures += wrc_import_agreeing_row_kept();
     failures += wrc_import_disagreeing_rows_skipped();
     failures += wrc_import_height_comes_from_coin();

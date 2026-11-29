@@ -951,6 +951,18 @@ static int wrc_f2_partial(struct wrc_f *f)
     return failures;
 }
 
+static int wrc_expect_reward(struct wallet *w, const char *label, int depth,
+                             int remaining, size_t available, int64_t balance)
+{
+    const struct wallet_tx *wtx = wrc_only_tx(w);
+    struct coin_entry coins[4];
+    size_t count = 9;
+    wallet_available_coins(w, coins, &count, 4, true, false);
+    return wrc_expect(label, wtx && wtx->confirms == depth &&
+                      wallet_tx_get_blocks_to_maturity(wtx) == remaining &&
+                      count == available && wallet_get_balance(w) == balance);
+}
+
 /* F2 across a restart: the coinbase found at 149 must mature exactly 100
  * blocks later. Had the reboot measured its stored depth from the durable
  * scan height (49) instead of the marker's depth height (199), the first
@@ -966,18 +978,17 @@ static int wrc_f2_restart_maturity(struct wrc_f *f, struct wallet *w)
                            wallet_scanned_through_height(w) == WRC_F_PREV);
     const int almost = WRC_F_FOUND_AT + COINBASE_MATURITY - 2;
     (void)wallet_advance_confirmations(w, almost);
-    struct coin_entry coins[4];
-    size_t ncoins = 9;
-    wallet_available_coins(w, coins, &ncoins, 4, true, false);
-    failures += wrc_expect("F2: one block short of maturity it is not spendable",
-                           wtx && wtx->confirms == COINBASE_MATURITY - 1 &&
-                           wallet_tx_get_blocks_to_maturity(wtx) == 1 &&
-                           ncoins == 0 && wallet_get_balance(w) == 0);
+    failures += wrc_expect_reward(w, "F2: at 99 confirmations two blocks remain",
+                                  COINBASE_MATURITY - 1, 2, 0, 0);
     (void)wallet_advance_confirmations(w, almost + 1);
-    wallet_available_coins(w, coins, &ncoins, 4, true, false);
-    failures += wrc_expect("F2: it matures on its 100th confirmation, not before",
-                           wtx && wtx->confirms == COINBASE_MATURITY &&
-                           ncoins == 1 && wallet_get_balance(w) == WRC_F_VALUE);
+    failures += wrc_expect_reward(w, "F2: at 100 confirmations the reward is still immature",
+                                  COINBASE_MATURITY, 1, 0, 0);
+    (void)wallet_advance_confirmations(w, almost + 2);
+    failures += wrc_expect_reward(w, "F2: beta15 makes the reward available at 101 confirmations",
+                                  COINBASE_MATURITY + 1, 0, 1, WRC_F_VALUE);
+    (void)wallet_rewind_confirmations(w, almost + 1);
+    failures += wrc_expect_reward(w, "F2: a one-block rewind makes the reward immature again",
+                                  COINBASE_MATURITY, 1, 0, 0);
     (void)wallet_rewind_confirmations(w, WRC_F_LAST);
     failures += wrc_expect("F2: rewinding to the tip restores the depth",
                            wtx && wtx->confirms == WRC_F_LAST - WRC_F_FOUND_AT + 1);
