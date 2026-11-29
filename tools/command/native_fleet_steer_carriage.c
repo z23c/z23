@@ -18,7 +18,7 @@ const char *zcl_fmc_export_box(const struct json_value *refs, const char *ref);
 void zcl_fmc_carriage_read(struct json_value *out, int64_t deadline);
 const char *zcl_fmc_carriage_fault(const struct json_value *out);
 const char *zcl_fmc_stale_class(bool exported, const struct json_value *carriage, bool live);
-bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
+extern bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
 const char *zcl_fmc_presence_value(const char *name, long long last_seen, long long now);
 bool zcl_fmc_stale_message(char *out, size_t cap, const char *ref, const char *to,
                            long long age, const char *state,
