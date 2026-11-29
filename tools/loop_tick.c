@@ -915,13 +915,17 @@ static int stage_lane(struct tick *t)
 /* ── steps 3-4: the model edits; the scope check ─────────────────────── */
 
 /* A fresh 64-lowercase-hex attempt id from the platform entropy source, the
- * correlation key of one engine_unit receipt row. */
-static bool attempt_id(char out[LT_ATTEMPT_ID])
+ * correlation key of one engine_unit receipt row. Log the dispatch intent
+ * while its lane and stage are known. The receipt records actual execution. */
+static bool attempt_id(const struct tick *t, const char *stage,
+                       char out[LT_ATTEMPT_ID])
 {
     uint8_t raw[32];
     if (!rng_fill(raw, sizeof(raw)))
         return false;
     zcl_hex_encode(raw, sizeof(raw), out);
+    say(t, "engine dispatch intent lane=%s stage=%s attempt_id=%s",
+        t->lane, stage, out);
     return true;
 }
 
@@ -938,7 +942,7 @@ static int engine_run(struct tick *t, const char *taskname, const char *statenam
     (void)fmt(state, sizeof(state), "%s/%s", t->unit, statename);
     (void)fmt(log, sizeof(log), "%s/%s", t->unit, logname);
     (void)fmt(secs, sizeof(secs), "%ld", oint(t, LT_O_ENGINE_TIMEOUT));
-    if (!attempt_id(id))
+    if (!attempt_id(t, statename, id))
         return 2;
     const char *const eu[] = { O(t, LT_O_ENGINE_UNIT), "--engine", "claude-haiku",
                                "--kind", "build", "--model", LT_MODEL,
@@ -1963,7 +1967,7 @@ static bool review_call(struct tick *t, const char *prompt_path)
                                "--no-group", "--worktree", t->dir, "--yes-dispatch",
                                "--rounds", "1", "--state-dir", state,
                                "--timeout", secs, NULL };
-    if (attempt_id(id))
+    if (attempt_id(t, "review-eu", id))
         (void)run_logged(t, NULL, eu,
                          oms(t, LT_O_REVIEW_TIMEOUT) + LT_SHORT_TIMEOUT_MS,
                          log);

@@ -1518,11 +1518,27 @@ static int lt_attempt_ids(const struct lt_env *e, char ids[][65], int max)
     return n;
 }
 
+static bool lt_attempts_logged(const struct lt_env *e, char ids[][65], int n)
+{
+    static const char *const stages[] = {"eu", "eu2", "review-eu"};
+    if (n != 3 || lt_count(e, "state/tick.log", "engine dispatch intent ") != n)
+        return false;
+    for (int i = 0; i < n; i++) {
+        char line[160];
+        (void)snprintf(line, sizeof(line),
+                       "engine dispatch intent lane=loop-t1 stage=%s attempt_id=%s\n",
+                       stages[i], ids[i]);
+        if (lt_count(e, "state/tick.log", line) != 1)
+            return false;
+    }
+    return true;
+}
+
 /* Every model call leaves a receipt: the writer rounds carry --kind build,
  * --model and a fresh 64-hex --attempt-id, and the review runs through
  * engine_unit as a --kind review unit in the lane worktree, never through a
  * direct claude spawn (the tool has no claude option). The fake engine writes
- * no receipt rows, so this asserts on its argv only. */
+ * no receipt rows, so compare its argv with the logged dispatch intents. */
 static int case_model_call_receipts(void)
 {
     int failures = 0;
@@ -1545,6 +1561,8 @@ static int case_model_call_receipts(void)
     const int n = lt_attempt_ids(&e, ids, 4);
     LT_CHECK("three engine calls (two writer rounds, one review) each carry a 64-hex attempt id",
              n == 3);
+    LT_CHECK("the tick log binds each dispatched id to its own lane and stage",
+             lt_attempts_logged(&e, ids, n));
     LT_CHECK("the attempt ids differ per call",
              n == 3 && strcmp(ids[0], ids[1]) != 0 && strcmp(ids[0], ids[2]) != 0 &&
              strcmp(ids[1], ids[2]) != 0);
