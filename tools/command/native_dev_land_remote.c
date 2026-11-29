@@ -1326,6 +1326,15 @@ static bool dlr_precheck_fields(struct json_value *facts,
     return true;
 }
 
+static bool dlr_existing_facts(struct json_value *facts,
+                               const struct json_value *existing)
+{
+    if (existing)
+        return json_copy_checked(facts, existing);
+    json_set_object(facts);
+    return facts->type == JSON_OBJ;
+}
+
 static void dlr_precheck_failure_facts(struct zcl_command_reply *reply,
                                        const char *commit)
 {
@@ -1337,23 +1346,15 @@ static void dlr_precheck_failure_facts(struct zcl_command_reply *reply,
         if (!strcmp(reply->data.keys[i], "failure_facts"))
             existing = &reply->data.children[i];
     struct json_value facts = {0};
-    if (existing) {
-        if (!json_copy_checked(&facts, existing))
-            return;
-    } else {
-        json_set_object(&facts);
-    }
+    if (!dlr_existing_facts(&facts, existing))
+        return;
     bool ok = json_push_kv_str(&facts, "commit", commit) &&
               dlr_precheck_fields(&facts, &reply->data);
     /* The receiver diagnostic already has half the error envelope. */
     if (!ok || json_write(&facts, NULL, 0) > ZCL_COMMAND_ERROR_BUDGET * 2u / 3u) {
         json_free(&facts);
-        if (existing) {
-            if (!json_copy_checked(&facts, existing))
-                return;
-        } else {
-            json_set_object(&facts);
-        }
+        if (!dlr_existing_facts(&facts, existing))
+            return;
         ok = json_push_kv_str(&facts, "commit", commit) &&
              json_push_kv_bool(&facts, "precheck_details_omitted", true);
     }
