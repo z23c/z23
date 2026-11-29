@@ -629,22 +629,23 @@ static bool worktree_prepare(const struct unit_opts *o, char *out, size_t out_le
  * Git resolved the supplied directory as the worktree root. */
 static bool worktree_start_head(const char *dir, char head[41])
 {
-    const char *const argv[] = { "git", "-C", dir, "rev-parse", "--show-prefix",
+    const char *const argv[] = { "git", "-C", dir, "rev-parse", "--is-inside-work-tree", "--show-prefix",
                                  "--verify", "HEAD^{commit}", NULL };
-    char buf[48] = {0};
+    char buf[56] = {0};
     struct zcl_spawn_binary_observation ob = {0};
     struct zcl_result r = zcl_spawn_capture_binary(argv, buf, sizeof(buf) - 1, 10000, &ob);
     if (!r.ok || !ob.eof || !ob.exit_observed || ob.exit_code || ob.timed_out || ob.overflow)
         return false;
-    size_t eol = (buf[0] == '\r') ? 2 : 1;
-    if (ob.output_len != 40 + 2 * eol || buf[eol - 1] != '\n' ||
-        memcmp(buf, buf + eol + 40, eol) != 0)
+    const char *prefix = buf[4] == '\r' ? "true\r\n\r\n" : "true\n\n";
+    size_t n = strlen(prefix), eol = (n - 4) / 2;
+    if (ob.output_len != n + 40 + eol || memcmp(buf, prefix, n) ||
+        memcmp(buf + n + 40, prefix + 4, eol))
         return false;
-    buf[eol + 40] = '\0';
+    buf[n + 40] = '\0';
     uint8_t oid[20];
-    if (!zcl_hex_decode_lower(buf + eol, oid, sizeof oid))
+    if (!zcl_hex_decode_lower(buf + n, oid, sizeof oid))
         return false;
-    memcpy(head, buf + eol, 41);
+    memcpy(head, buf + n, 41);
     return true;
 }
 
