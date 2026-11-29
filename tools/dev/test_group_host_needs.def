@@ -711,3 +711,6 @@ ZCL_TEST_GROUP_BUILD_NEED("test_lint_precheck", "build/bin/z23-lint",
                           "build/bin/z23-lint")
 
 ZCL_TEST_GROUP_BUILD_NEED("test_ironwood_template_worker", "build/bin/z23_ironwood_template_worker", "z23_ironwood_template_worker")
+
+/* Exact fleet evidence exercises proof status through the real dev binary. */
+ZCL_TEST_GROUP_BUILD_NEED("test_fleet_steer", "build/bin/z23-dev", "dev-bin")

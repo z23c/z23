@@ -31,6 +31,7 @@
 #include "config/command_catalog.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
+#include "util/spawn.h"
 #include "command/native_devagent_mail_projection.h"
 #include <sqlite3.h>
 #if defined(ZCL_TESTING) && defined(__linux__)
@@ -7815,7 +7816,8 @@ static bool fmx_receiver_view_check(const struct json_value *obj,
     const char *action = !disposition ? "reconcile_receiver" :
         !strcmp(disposition, "ACCEPTED") ? "complete" : "inspect_disposition";
     const char *const keys[] = {"relationship", "verdict", "phase", "receiver_next_action", "next_action"};
-    const char *const vals[] = {"caller_selected", verdict, phase, action, action};
+    const char *visible_phase = !strcmp(state, "queued") && phase[0] ? phase : "unknown";
+    const char *const vals[] = {"caller_selected", verdict, visible_phase, action, action};
     for (size_t i = 0; i < 5; ++i)
         if (strcmp(fmx_wstr(obj, keys[i]), vals[i])) return false;
     if (json_get(obj, "body") || json_get(obj, "raw_line")) return false;
@@ -7845,6 +7847,13 @@ static bool fmx_receiver_land_view(const char *grant, const char *work_ref,
         (!receipt || json_push_kv(&e.input, "owner_receipt", receipt)) &&
         fmx_run(&e, zcl_native_handle_fleet_steer_evidence) && fmx_ok(&e);
     if (ok) ok = fmx_receiver_view_check(fmx_get(&e, "object"), state, phase, verdict, disposition, saved);
+    if (!ok) {
+        const struct json_value *obj = fmx_get(&e, "object");
+        fprintf(stderr, "receiver case failed state=%s owner=%s expected=%s observed_state=%s phase=%s verdict=%s receiver=%s next=%s\n",
+            state, expected_owner, disposition ? disposition : "unavailable", fmx_wstr(obj, "state"),
+            fmx_wstr(obj, "phase"), fmx_wstr(obj, "verdict"),
+            fmx_wstr(obj, "receiver_evidence_state"), fmx_wstr(obj, "next_action"));
+    }
     fmx_end(&e);
     return ok;
 }
@@ -7855,7 +7864,7 @@ static bool fmx_receiver_cases(const char *grant, const char *foreign,
 {
     if (!fmx_receiver_land_view(grant, "work-1", "landed", "push", "published", "alice", "BLOCKED", NULL, receipt)) return false;
     if (!fmx_receiver_land_view(grant, "missing-work", "failed", "rebase", "unknown", "alice", NULL, NULL, NULL)) return false;
-    if (!fmx_receiver_land_view(grant, "work-1", "failed", "prove", "proof_phase_failed", "alice", "BLOCKED", receipt, NULL)) return false;
+    if (!fmx_receiver_land_view(grant, "work-1", "failed", "prove", "unknown", "alice", "BLOCKED", receipt, NULL)) return false;
     if (!fmx_receiver_land_view(grant, "work-1", "queued", "", "unknown", "alice", "BLOCKED", receipt, NULL)) return false;
     if (!fmx_receiver_land_view(grant, "work-1", "landed", "push", "published", "bob", NULL, receipt, NULL)) return false;
     if (!fmx_receiver_land_view(foreign, "work-1", "landed", "push", "published", "alice", NULL, receipt, NULL)) return false;
@@ -9068,6 +9077,29 @@ static bool fmx_receiver_proof_view(const char *tip, const char *expected)
     return ok;
 }
 
+static bool fmx_receiver_dev_proof_view(const char *tip, const char *expected)
+{
+    char cwd[PATH_MAX], executable[PATH_MAX + 32], input[512], raw[8192];
+    if (!getcwd(cwd, sizeof(cwd))) return false;
+    int n = snprintf(executable, sizeof(executable), "%s/build/bin/z23-dev", cwd);
+    if (n <= 0 || (size_t)n >= sizeof(executable)) return false;
+    n = snprintf(input, sizeof(input),
+        "--input={\"type\":\"land\",\"ref\":\"%s\",\"seq\":390,\"attempt\":2,\"work_ref\":\"proof-test\",\"owner\":\"alice\"}", tip);
+    if (n <= 0 || (size_t)n >= sizeof(input)) return false;
+    const char *const args[] = {executable, "fleet", "steer", "evidence", input, NULL};
+    struct zcl_spawn_evidence evidence = {0};
+    int rc = zcl_spawn_capture_evidence(args, raw, sizeof(raw), 30000, &evidence);
+    struct json_value doc = {0};
+    bool ok = rc == 0 && !evidence.timed_out && !evidence.stdout_truncated &&
+        json_read(&doc, raw, strlen(raw));
+    const struct json_value *data = ok ? json_get(&doc, "data") : NULL;
+    const struct json_value *object = data ? json_get(data, "object") : NULL;
+    ok = ok && object && !strcmp(fmx_wstr(object, "proof_verdict"), expected);
+    if (!ok) fprintf(stderr, "dev proof view failed rc=%d expected=%s\n", rc, expected);
+    json_free(&doc);
+    return ok;
+}
+
 static int fmx_t_proof_transitions(void)
 {
     int failures = 0;
@@ -9155,7 +9187,8 @@ static int fmx_t_proof_transitions(void)
             fmx_end(&brief);
             ASSERT(fmx_snapshot(after) && memcmp(before, after, 32) == 0);
         }
-        ASSERT(fmx_receiver_proof_view(head, "passed"));
+        ASSERT(fmx_receiver_proof_view(head, "unknown"));
+        ASSERT(fmx_receiver_dev_proof_view(head, "passed"));
         (void)snprintf(text, sizeof(text),
             "{\"seq\":390,\"attempt\":2,\"tip\":\"%s\","
             "\"state\":\"inflight\",\"phase\":\"prove\",\"local\":\"%s\","
@@ -9163,6 +9196,7 @@ static int fmx_t_proof_transitions(void)
             head, head, g_fmx_state);
         fmx_state_file("land", "queue.jsonl", text, false);
         ASSERT(fmx_receiver_proof_view(head, "unknown"));
+        ASSERT(fmx_receiver_dev_proof_view(head, "unknown"));
         printf("steer transition fixture=%s\n", g_fmx_state);
         fmx_restore();
         PASS();

@@ -1359,6 +1359,9 @@ static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
                                        const char *key,
                                        struct zcl_command_input_descriptor *out)
 {
+    if (!strcmp(spec->path, "fleet.steer.evidence") && !strcmp(key, "owner_receipt")) {
+        out->type = JSON_OBJ; return true;
+    }
     if ((!strcmp(spec->path, "app.library") && !strcmp(key, "datadir")) ||
         (!strcmp(spec->path, "ops.host.gc") && !strcmp(key, "epoch"))) {
         out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
@@ -1457,14 +1460,19 @@ static bool cr_descriptor_value_ok(const char *key,
     return cr_default_string(key, value);
 }
 
-bool command_registry_input_value_type_ok(const struct zcl_command_spec *spec,
-                                          const char *key,
-                                          const struct json_value *value,
-                                          bool *type_ok)
+static bool cr_owner_receipt_input(const struct zcl_command_spec *spec,
+                                   const char *key, const struct json_value *value,
+                                   bool *type_ok)
 {
-    if (!type_ok || !key || !value)
+    if (!spec || strcmp(spec->path, "fleet.steer.evidence") || strcmp(key, "owner_receipt"))
         return false;
-    *type_ok = false;
+    *type_ok = value->type == JSON_OBJ && value->num_children == 4;
+    return true;
+}
+
+static bool cr_special_text_input(const struct zcl_command_spec *spec, const char *key,
+                                  const struct json_value *value, bool *type_ok)
+{
     if (cr_app_customize_query(spec, key)) {
         *type_ok = cr_app_customize_query_ok(value);
         return true;
@@ -1473,6 +1481,21 @@ bool command_registry_input_value_type_ok(const struct zcl_command_spec *spec,
         *type_ok = cr_app_edit_text_ok(value);
         return true;
     }
+    return false;
+}
+
+bool command_registry_input_value_type_ok(const struct zcl_command_spec *spec,
+                                          const char *key,
+                                          const struct json_value *value,
+                                          bool *type_ok)
+{
+    if (!type_ok || !key || !value)
+        return false;
+    *type_ok = false;
+    if (cr_owner_receipt_input(spec, key, value, type_ok))
+        return true;
+    if (cr_special_text_input(spec, key, value, type_ok))
+        return true;
     struct zcl_command_input_descriptor descriptor;
     if (zcl_command_registry_input_descriptor(spec, key, &descriptor)) {
         *type_ok = cr_descriptor_value_ok(key, value, &descriptor);

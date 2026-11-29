@@ -8878,7 +8878,10 @@ static bool fmc_receiver_disposition(const struct zcl_command_request *req,
     struct fmc_sub sub;
     fmc_sub_begin(&sub, "zcl.agent_mail.v1", req, "dev.agent.mail");
     bool ready = fmc_receiver_exact_input(&sub, ref, locator);
-    if (ready) fmc_mail_invoke(&sub, false);
+    if (ready) {
+        fmc_mail_invoke(&sub, false);
+        sub.ran = true;
+    }
     struct zcl_command_reply projected;
     zcl_command_reply_init(&projected, "zcl.fleet_steer_evidence.v1");
     bool ok = ready && fmc_sub_ok(&sub) &&
@@ -8892,7 +8895,7 @@ static bool fmc_receiver_disposition(const struct zcl_command_request *req,
 }
 
 struct fmc_receiver_land_state {
-    const char *state, *phase, *proof, *verdict, *proof_verdict;
+    const char *state, *phase, *dimension, *proof, *verdict, *proof_verdict;
     const char *landing_next, *receiver_next, *next;
 };
 
@@ -8907,12 +8910,28 @@ static const char *fmc_receiver_proof(const struct json_value *hit,
     return fmc_row_field(proof, "status");
 }
 
+static void fmc_receiver_actions(struct fmc_receiver_land_state *s,
+    bool inflight, bool have_owner, const struct json_value *owner)
+{
+    s->landing_next = inflight ? "observe_proof" : "observe_landing";
+    if (!strcmp(s->verdict, "published")) s->landing_next = "complete";
+    else if (!strcmp(s->proof_verdict, "failed")) s->landing_next = "inspect_proof_failure";
+    else if (!strcmp(s->verdict, "proof_phase_failed")) s->landing_next = "inspect_proof_phase";
+    else if (!strcmp(s->state, "failed") || !strcmp(s->state, "conflict")) s->landing_next = "inspect_outcome";
+    s->receiver_next = !have_owner ? "reconcile_receiver" :
+        strcmp(fmc_row_field(owner, "disposition"), "ACCEPTED") ? "inspect_disposition" : "complete";
+    s->next = strcmp(s->receiver_next, "complete") ? s->receiver_next : s->landing_next;
+}
+
 static void fmc_receiver_classify(struct fmc_receiver_land_state *s,
     const struct json_value *hit, const struct json_value *flight,
-    const struct json_value *proof, bool have_owner, const struct json_value *owner)
+    const struct json_value *proof, bool queued, bool have_owner, const struct json_value *owner)
 {
     s->state = fmc_row_field(hit, "state");
     s->phase = fmc_row_field(hit, "phase");
+    if (!s->state[0]) s->state = hit == flight ? "inflight" : queued ? "queued" : "unknown";
+    if (!s->phase[0]) s->phase = "unknown";
+    s->dimension = fmc_row_field(hit, "dimension");
     s->proof = fmc_receiver_proof(hit, proof);
     s->verdict = "unknown";
     if (!strcmp(s->state, "landed")) s->verdict = "published";
@@ -8921,13 +8940,7 @@ static void fmc_receiver_classify(struct fmc_receiver_land_state *s,
     s->proof_verdict = "unknown";
     if (!strcmp(s->proof, "passed")) s->proof_verdict = "passed";
     else if (!strcmp(s->proof, "failed")) s->proof_verdict = "failed";
-    s->landing_next = hit == flight ? "observe_proof" : "observe_landing";
-    if (!strcmp(s->verdict, "published")) s->landing_next = "complete";
-    else if (!strcmp(s->proof_verdict, "failed")) s->landing_next = "inspect_proof_failure";
-    else if (!strcmp(s->verdict, "proof_phase_failed")) s->landing_next = "inspect_proof_phase";
-    s->receiver_next = !have_owner ? "reconcile_receiver" :
-        strcmp(fmc_row_field(owner, "disposition"), "ACCEPTED") ? "inspect_disposition" : "complete";
-    s->next = strcmp(s->receiver_next, "complete") ? s->receiver_next : s->landing_next;
+    fmc_receiver_actions(s, hit == flight, have_owner, owner);
 }
 
 static bool fmc_receiver_land_identity(struct json_value *obj,
@@ -8946,6 +8959,7 @@ static bool fmc_receiver_land_status(struct json_value *obj,
 {
     return json_push_kv_str(obj, "state", s->state) &&
         json_push_kv_str(obj, "phase", s->phase) &&
+        json_push_kv_str(obj, "dimension", s->dimension[0] ? s->dimension : "unknown") &&
         json_push_kv_str(obj, "proof_observation", s->proof[0] ? s->proof : "unavailable") &&
         json_push_kv_str(obj, "verdict", s->verdict) &&
         json_push_kv_str(obj, "proof_verdict", s->proof_verdict) &&
@@ -8957,7 +8971,7 @@ static bool fmc_receiver_land_status(struct json_value *obj,
 static void fmc_evidence_land_receiver(const struct zcl_command_request *req,
     struct zcl_command_reply *reply, const struct json_value *hit,
     const struct json_value *flight, const struct json_value *proof,
-    const char *work_ref)
+    const char *work_ref, bool queued)
 {
     struct json_value owner, obj;
     json_init(&owner);
@@ -8966,7 +8980,7 @@ static void fmc_evidence_land_receiver(const struct zcl_command_request *req,
     json_set_object(&obj);
     bool have_owner = fmc_receiver_disposition(req, work_ref, fmc_str(req, "owner"), &owner);
     struct fmc_receiver_land_state state;
-    fmc_receiver_classify(&state, hit, flight, proof, have_owner, &owner);
+    fmc_receiver_classify(&state, hit, flight, proof, queued, have_owner, &owner);
     /* Missing, foreign, invalid, revoked and incomplete history intentionally
      * share one value so this view cannot disclose another participant's row. */
     bool ok = fmc_receiver_land_identity(&obj, hit, work_ref) &&
@@ -8992,6 +9006,7 @@ static void fmc_evidence_land(const struct zcl_command_request *req,
         goto done;
     }
     const struct json_value *hit = NULL;
+    bool queued = false;
     const struct json_value *flight = json_get(&sub.reply.data, "in_flight");
     if (strcmp(fmc_row_field(flight, "tip"), ref) == 0 &&
         fmc_evidence_exact(req, flight)) hit = flight;
@@ -9002,7 +9017,7 @@ static void fmc_evidence_land(const struct zcl_command_request *req,
         for (size_t i = 0; i < json_size(arr); i++) {
             const struct json_value *row = json_at(arr, i);
             if (strcmp(fmc_row_field(row, "tip"), ref) == 0 &&
-                fmc_evidence_exact(req, row)) hit = row;
+                fmc_evidence_exact(req, row)) { hit = row; queued = s == 0; }
         }
     }
     if (!hit) {
@@ -9011,7 +9026,7 @@ static void fmc_evidence_land(const struct zcl_command_request *req,
     }
     if (hit == flight) fmc_land_proof(req, flight, &proof, &missing);
     const char *work_ref = fmc_str(req, "work_ref");
-    if (work_ref) fmc_evidence_land_receiver(req, reply, hit, flight, &proof, work_ref);
+    if (work_ref) fmc_evidence_land_receiver(req, reply, hit, flight, &proof, work_ref, queued);
     else {
         fmc_emit_object(reply, "land", hit);
         (void)json_push_kv(&reply->data, "proof_observation", &proof);

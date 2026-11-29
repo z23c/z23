@@ -4609,7 +4609,7 @@ static int gw_t_receiver_gateway(const char *gid)
         "{\"grant\":\"%s\",\"type\":\"land\",\"ref\":\"1111111111111111111111111111111111111111\",\"seq\":703,\"attempt\":2,\"work_ref\":\"work-1\",\"owner\":\"alice\",\"owner_receipt\":{\"stream\":\"outbox.jsonl\",\"row_offset\":42,\"seq\":7,\"row_sha3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"unexpected\":true}}", gid);
     if (n <= 0 || (size_t)n >= sizeof(args)) return 1;
     body = gw_tool("steer_evidence", args, 706, &st);
-    ok = ok && body && st == 200 && gw_body_has(body, "BAD_INPUT") &&
+    ok = ok && body && st == 200 && gw_body_has(body, "INVALID_INPUT") &&
         gw_body_has(body, "owner_receipt");
     free(body);
     return ok ? 0 : 1;
