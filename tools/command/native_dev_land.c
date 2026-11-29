@@ -1217,9 +1217,10 @@ static const char *dl_hold_literal(bool hold)
 }
 
 static bool dl_row_encoding_start(const struct dl_row *r, char *row, size_t cap,
-                                   char out[40])
+                                   char out[40], char *engine_member, size_t engine_cap)
 {
     if (!r || !row || cap == 0) return false;
+    if (!dl_engine_refs_member(r->engine_refs, engine_member, engine_cap)) return false;
     int n = r->publication_hold
         ? snprintf(out, 40, "\"held:%lld\"", r->priority_seq)
         : snprintf(out, 40, "%lld", r->priority_seq);
@@ -1265,7 +1266,6 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     char e_intent[352], e_pushed[160];
     char dependency[512] = "";
     char engine_member[2 * DL_ENGINE_REFS_CAP + 40];
-    if (!dl_engine_refs_member(r->engine_refs, engine_member, sizeof(engine_member))) return false;
     struct dl_publication_escapes p;
     /* r->detail is char[1024]; dl_escape() can expand a raw control byte
      * (anything but \n/\r/\t) into a 6-byte "\u00XX" sequence, so an
@@ -1279,7 +1279,7 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     int w;
     char landed_at[40];
     char priority[40];
-    if (!dl_row_encoding_start(r, out, cap, priority) ||
+    if (!dl_row_encoding_start(r, out, cap, priority, engine_member, sizeof(engine_member)) ||
         !dl_landed_at_member(r, landed_at, sizeof(landed_at)))
         return false;
     if (!dl_escape_start_fields(r, e_ts, e_tip, e_wt, e_note, e_state,
@@ -5240,7 +5240,7 @@ static bool dl_push_failed_next(struct json_value *item, const struct dl_row *r)
 static bool dl_push_outcome_detail(struct json_value *item, const struct dl_row *r)
 {
     return json_push_kv_str(item, "detail", r->detail) &&
-           dl_push_failed_next(item, r);
+           dl_engine_refs_render(item, r->engine_refs) && dl_push_failed_next(item, r);
 }
 
 static bool dl_push_outcome_row(struct json_value *arr,
@@ -5252,7 +5252,6 @@ static bool dl_push_outcome_row(struct json_value *arr,
     json_set_object(&item);
     ok = json_push_kv_int(&item, "seq", r->seq) &&
          dl_push_outcome_times(&item, r) &&
-         dl_engine_refs_render(&item, r->engine_refs) &&
          json_push_kv_str(&item, "tip", r->tip) &&
          json_push_kv_str(&item, "state", r->state) &&
          dl_push_fence_disposition(&item, r) &&

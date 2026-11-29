@@ -2362,8 +2362,10 @@ ZCL_COMMAND_READY_COMMAND(
     "names stay ungrouped. precheck_budget_ms sets a "
     "180000..720000 ms floor and requires precheck=run without qualify. "
     "MCP first returns a plan; repeat with its plan_id and confirm:true to enqueue. "
-    "A moved HEAD or changed input "
-    "refuses PLAN_MISMATCH. The CLI queues at once.", 65536,
+    "A moved HEAD or changed input refuses PLAN_MISMATCH. The CLI queues at once. "
+    "Optional engine_attempts binds up to three role/attempt_id references to the "
+    "offered tip. task_sha3 and receipt_sha3 are both null for unobserved receipts. "
+    "A retry returns the original admission evidence.", 65536,
     "land,submit,queue,lane,tip",
     "zcl.land_submit_input.v1", "zcl.land.v1",
     "tip,worktree,note,json,qualify,precheck,precheck_budget_ms,plan_id,confirm,engine_attempts", "",
