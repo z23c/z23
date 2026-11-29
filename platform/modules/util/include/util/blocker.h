@@ -300,6 +300,9 @@ struct blocker_snapshot {
 /* Copy up to `max` snapshots into `out`. Returns count actually written. */
 int blocker_snapshot_all(struct blocker_snapshot *out, int max);
 
+/* Copy the active blocker with this exact ID; leaves out untouched on a miss. */
+bool blocker_find_by_id(const char *id, struct blocker_snapshot *out);
+
 /* Read-only lookup: the first active blocker whose id starts with
  * `id_prefix` (registry scan order — stable within a generation, not
  * insertion-order guaranteed across clears/re-inserts). Copies into `out`.

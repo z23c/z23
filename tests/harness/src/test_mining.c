@@ -25,6 +25,7 @@
 #include "storage/coins_view_kv.h"
 #include "storage/progress_store.h"
 #include "util/timedata.h"
+#include "util/blocker.h"
 #include "consensus/validation.h"
 #include "rpc/client.h"
 #include <sqlite3.h>
@@ -153,6 +154,7 @@ struct mining_failure_fixture {
     struct block_index *next;
     int built, submitted;
     char accepted_hash[65];
+    const char *reason, *debug;
 };
 
 static void mining_count_template(void *ctx)
@@ -170,6 +172,8 @@ static bool mining_fail_second_submit(struct block *block,
         uint256_get_hex(&hash, f->accepted_hash);
         return active_chain_move_window_tip(&f->ms->chain_active, f->next);
     }
+    if (f->reason)
+        return validation_state_invalid(state, false, REJECT_INVALID, f->reason, f->debug);
     return validation_state_error(state, "fixture-second-submit");
 }
 
@@ -225,6 +229,67 @@ static int mining_partial_failure(struct rpc_table *table, struct main_state *ms
     json_free(&params);
     json_free(&out);
     active_chain_move_window_tip(&ms->chain_active, &ancestors[11]);
+    return failures;
+}
+
+static bool mining_frontier_case(struct rpc_table *table, struct main_state *ms,
+                                 struct block_index *ancestors, const char *debug,
+                                 bool expect_blocker)
+{
+    struct mining_failure_fixture f = { .ms = ms, .next = &ancestors[12],
+        .reason = "block-not-finalized-by-reducer", .debug = debug };
+    struct json_value params = {0}, out = {0};
+    const char *raw = "[3,\"tmQMh5UwwJGfi53XvgjVZjTGo6SzZGVz6Q6\"]";
+    bool ready = json_read(&params, raw, strlen(raw));
+    rpc_mining_test_set_hooks(mining_count_template, mining_fail_second_submit, &f);
+    bool ok = ready && rpc_table_execute(table, "generatetoaddress", &params, &out);
+    rpc_mining_test_set_hooks(NULL, NULL, NULL);
+    const char *message = json_get_str(json_get(&out, "message"));
+    const struct json_value *hashes = json_get(&out, "hashes");
+    bool included = message && strstr(message, "utxo_apply.ironwood: Ironwood at height 12 awaits supported research profile");
+    bool result = !ok && message && strstr(message, "block-not-finalized-by-reducer") &&
+        json_get_int(json_get(&out, "code")) == -1 &&
+        json_get_int(json_get(&out, "height")) == 13 && hashes && json_size(hashes) == 1 &&
+        f.accepted_hash[0] && strstr(message, f.accepted_hash) && included == expect_blocker;
+    json_free(&params); json_free(&out);
+    active_chain_move_window_tip(&ms->chain_active, &ancestors[11]);
+    return result;
+}
+
+static int mining_ironwood_failure(struct rpc_table *table, struct main_state *ms,
+                                   struct block_index *ancestors)
+{
+    int failures = 0;
+    const char *debug = "h=13 tf_cursor=12 tf_published=12 ua_cursor=12 ua_ok=0 tf_hash_witness=0 tf_blocked=at_utxo_frontier";
+    struct blocker_record blocker;
+    blocker_clear("utxo_apply.ironwood");
+    MT_CHECK("absent Ironwood blocker preserves normal failure",
+             mining_frontier_case(table, ms, ancestors, debug, false));
+    blocker_clear("utxo_apply.ironwood_bootstrap");
+    bool alias = blocker_init(&blocker, "utxo_apply.ironwood_bootstrap", "utxo_apply", BLOCKER_TRANSIENT,
+                              "unrelated bootstrap") && blocker_set(&blocker) >= 0;
+    bool set = blocker_init(&blocker, "utxo_apply.ironwood", "utxo_apply", BLOCKER_TRANSIENT,
+                            "Ironwood at height 12 awaits supported research profile") &&
+               blocker_set(&blocker) >= 0;
+    MT_CHECK("active matching Ironwood blocker reaches mining RPC with prefix collision", alias && set &&
+             mining_frontier_case(table, ms, ancestors, debug, true));
+    MT_CHECK("other finalization cause stays unchanged", set &&
+             mining_frontier_case(table, ms, ancestors,
+                "h=13 ua_cursor=12 tf_blocked=successor_pending", false));
+    MT_CHECK("unrelated frontier height stays unchanged", set &&
+             mining_frontier_case(table, ms, ancestors,
+                "h=13 ua_cursor=11 tf_blocked=at_utxo_frontier", false));
+    MT_CHECK("prefixed debug token stays unchanged", set &&
+             mining_frontier_case(table, ms, ancestors,
+                "h=13 bad_ua_cursor=12 tf_blocked=at_utxo_frontier", false));
+    MT_CHECK("suffixed frontier token stays unchanged", set &&
+             mining_frontier_case(table, ms, ancestors,
+                "h=13 ua_cursor=12 tf_blocked=at_utxo_frontier_extra", false));
+    MT_CHECK("ambiguous cursor stays unchanged", set &&
+             mining_frontier_case(table, ms, ancestors,
+                "h=13 ua_cursor=12 ua_cursor=11 tf_blocked=at_utxo_frontier", false));
+    blocker_clear("utxo_apply.ironwood");
+    blocker_clear("utxo_apply.ironwood_bootstrap");
     return failures;
 }
 
@@ -595,6 +660,7 @@ static int mining_slots_cases(struct rpc_table *table, struct main_state *ms,
     reducer_frontier_provable_tip_set(11);
     MT_CHECK("ballot mint authority", mining_test_authority(progress_store_db(), 11));
     failures += mining_partial_failure(table, ms, ancestors);
+    failures += mining_ironwood_failure(table, ms, ancestors);
     failures += mining_slots_inside(table, &pin);
     failures += mining_payout_cases(table, &pin);
     failures += mining_guarded_slots(table, &pin);

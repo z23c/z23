@@ -1210,12 +1210,30 @@ static int check_module_lifecycle_idempotency(void)
     return failures;
 }
 
+static int check_exact_lookup(void)
+{
+    int failures = 0;
+    struct blocker_record b;
+    struct blocker_snapshot out;
+    blocker_reset_for_testing();
+    bool a = blocker_init(&b, "exact.extra", "test", BLOCKER_TRANSIENT, "other") && blocker_set(&b) >= 0;
+    bool c = blocker_init(&b, "exact", "test", BLOCKER_TRANSIENT, "wanted") && blocker_set(&b) >= 0;
+    BCK_CHECK("exact lookup ignores longer prefix", a && c &&
+              blocker_find_by_id("exact", &out) && !strcmp(out.reason, "wanted"));
+    snprintf(out.id, sizeof(out.id), "sentinel");
+    BCK_CHECK("exact lookup miss leaves output untouched",
+              !blocker_find_by_id("missing", &out) && !strcmp(out.id, "sentinel"));
+    blocker_reset_for_testing();
+    return failures;
+}
+
 int test_blocker(void)
 {
     printf("\n=== blocker tests ===\n");
     int failures = 0;
 
     blocker_module_init();
+    failures += check_exact_lookup();
 #if defined(__linux__) && !defined(__ANDROID__)
     BCK_CHECK("publication completes while diagnostic sink is paused", check_paused_diagnostic());
 #elif defined(__ANDROID__)

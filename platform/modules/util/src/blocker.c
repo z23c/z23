@@ -329,6 +329,16 @@ int blocker_set_with_cause(const struct blocker_record *r,
     return blocker_set(&local);
 }
 
+bool blocker_find_by_id(const char *id, struct blocker_snapshot *out)
+{
+    if (!id || !id[0] || !out) return false;
+    pthread_mutex_lock(&g_lock);
+    int slot = find_slot_locked(id);
+    if (slot >= 0) fill_snapshot(out, &g_slots[slot], mono_us());
+    pthread_mutex_unlock(&g_lock);
+    return slot >= 0;
+}
+
 /* Read-only registry scan by id prefix. See blocker.h. */
 bool blocker_find_by_id_prefix(const char *id_prefix, struct blocker_snapshot *out)
 {
