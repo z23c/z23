@@ -35,11 +35,14 @@ static bool json_flag(const struct json_value *r, const char *k)
     return b && b->type == JSON_BOOL && b->val.b;
 }
 
-/* An explicit false (absent means true: z_listunspent has "spendable" too). */
-static bool json_flag_false(const struct json_value *r, const char *k)
+/* A positive integral RPC count is required before the send screen uses a row. */
+static bool has_confirmations(const struct json_value *row)
 {
-    const struct json_value *b = json_get(r, k);
-    return b && b->type == JSON_BOOL && !b->val.b;
+    const struct json_value *v = json_get(row, "confirmations");
+    if (!v) return false;
+    if (v->type == JSON_INT) return v->val.i > 0 && v->val.i <= INT32_MAX;
+    return v->type == JSON_REAL && v->val.d >= 1 && v->val.d <= INT32_MAX &&
+           v->val.d == trunc(v->val.d);
 }
 
 static bool parse_chain(const struct json_value *r, struct zw_chain *c)
@@ -231,7 +234,9 @@ struct bal_acc { struct zw_bal_row *rows; size_t n, cap; };
 /* The confirmed, spendable part of one unspent output (beta13 confirmedSpendableZat). */
 static int64_t confirmed_part(const struct json_value *u, int64_t zat, bool unconfirmed)
 {
-    return unconfirmed || json_flag_false(u, "spendable") ? 0 : zat;
+    const struct json_value *spendable = json_get(u, "spendable");
+    if (unconfirmed || (spendable && (spendable->type != JSON_BOOL || !spendable->val.b))) return 0;
+    return zat;
 }
 
 static bool acc_unspent(struct bal_acc *acc, const struct json_value *arr)
@@ -257,7 +262,7 @@ static bool acc_unspent(struct bal_acc *acc, const struct json_value *arr)
         struct zw_bal_row *r = &acc->rows[acc->n++];
         snprintf(r->addr, sizeof(r->addr), "%s", s);
         r->zat = zat;
-        r->unconfirmed = geti(u, "confirmations", 1) <= 0;
+        r->unconfirmed = !has_confirmations(u);
         r->confirmed_zat = confirmed_part(u, zat, r->unconfirmed);
         r->kind = (uint8_t)zw_addr_kind_of(s);
     }

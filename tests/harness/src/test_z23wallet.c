@@ -548,6 +548,33 @@ static void test_rpc_balances_sum(void)
     node_stop(&n);
 }
 
+static void test_unspent_evidence(void)
+{
+    struct node n;
+    bool ready = node_start(&n, NULL, "unspent_evidence");
+    CHECK("unspent evidence fixture starts", ready);
+    if (!ready) { node_stop(&n); return; }
+
+    write_file(n.dir, "listunspent.json",
+        "[{\"address\":\"" TA "\",\"amount\":1},"
+        "{\"address\":\"" TA "\",\"amount\":2,\"confirmations\":1.5},"
+        "{\"address\":\"" TA "\",\"amount\":3,\"confirmations\":2.0,\"spendable\":true}]");
+    write_file(n.dir, "z_listunspent.json",
+        "[{\"address\":\"" ZA "\",\"amount\":1,\"confirmations\":\"1\"},"
+        "{\"address\":\"" ZA "\",\"amount\":2,\"confirmations\":2,\"spendable\":\"false\"},"
+        "{\"address\":\"" ZA "\",\"amount\":4,\"confirmations\":1}]");
+    struct zw_result res = {0};
+    bool ok = zw_query_run(n.rpc, ZW_Q_BALANCES, &res) == ZW_OK && res.bal && res.bal->n == 2;
+    CHECK("only positive integral confirmations contribute to the transparent send balance",
+          ok && res.bal->rows[0].unconfirmed && res.bal->rows[0].zat == 600000000 &&
+          res.bal->rows[0].confirmed_zat == 300000000);
+    CHECK("Sapling rows preserve totals and require a valid spendable flag when supplied",
+          ok && res.bal->rows[1].unconfirmed && res.bal->rows[1].zat == 700000000 &&
+          res.bal->rows[1].confirmed_zat == 400000000);
+    zw_result_release(&res);
+    node_stop(&n);
+}
+
 static void test_rpc_balances_partial(void)
 {
     struct node n;
@@ -858,6 +885,7 @@ static void test_rpc(void)
     test_rpc_conf();
     test_rpc_cookie_legacy();
     test_rpc_balances_sum();
+    test_unspent_evidence();
     test_rpc_balances_partial();
     test_rpc_stalled();
     test_silent_hold_stops();
