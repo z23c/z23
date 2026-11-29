@@ -46,10 +46,20 @@ target's scope: `CROSS_SCOPE_REVISION` / `CROSS_SCOPE_REVIEW` refuse it. An
 exact-id read without `--scope` is public like the other ops; name
 `--scope=fleet` to read a fleet revision. The cross-scope check runs before
 signing and only against a target this node already holds, so a target that
-arrives later is not checked. Only the operator role signs fleet-scope wiki
-pages: a worker-role key's fleet wiki row is refused (its fleet.board.post
-grant omits `wiki`); workers and observers read. Public pages are open to any
-node key.
+arrives later is not checked. The local operator signs with the local node key;
+that does not grant the author permission on a receiving node. A receiver
+checks its own role store for the author of a fleet-scope wiki post: `scribe`
+(or the receiver's own operator key) permits `fleet.board.post` kind `wiki`,
+and the `worker` grant covers other post kinds. Workers and observers can read. Public pages
+are open to any node key.
+
+A successful write returns a locally stored revision id. Check a peer's copy
+by exact id for receipt, and use `fleet board delivery --id=<id>` on the
+author node for available push receipts. On the receiver, use
+`fleet roles check --fp=<author-role-fingerprint> --leaf=fleet.board.post
+--kind=wiki` to check its current author-role policy without changing it.
+The author node's `fleet board status` reports its `host_role_fp`; a role
+check alone does not establish delivery or pairing.
 
 Reviews are ordinary revisions whose body is a
 `zcl.fleet_wiki_review.v1` object naming one exact revision id:
