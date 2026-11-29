@@ -1201,6 +1201,17 @@ static void pc_capability_advisory(struct pc_run *r, const char *gate, struct zc
     (void)json_push_kv_str(&reply->data, "precheck_advisory", advisory);
 }
 
+static void pc_unknown_gate(struct pc_run *r, const char *gate)
+{
+    if (!strcmp(gate, "check-core-seal")) {
+        (void)snprintf(r->out, PC_OUT_CAP,
+                       "absent from the captured gate list; seal was not checked");
+        pc_note_unproven(r, gate);
+    } else {
+        r->skipped[r->nskipped++] = gate;
+    }
+}
+
 static enum pc_gate_state pc_gate_one(struct pc_run *r, const char *gate,
                                       const char *list,
                                       struct zcl_command_reply *reply)
@@ -1215,7 +1226,7 @@ static enum pc_gate_state pc_gate_one(struct pc_run *r, const char *gate,
         return PC_GATE_SKIPPED;
     }
     if (!script && !size && !pc_known(list, gate)) {
-        r->skipped[r->nskipped++] = gate;
+        pc_unknown_gate(r, gate);
         return PC_GATE_SKIPPED;
     }
     if (pc_missing_need(r, gate)) {

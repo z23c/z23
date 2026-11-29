@@ -1946,7 +1946,7 @@ bool dlx_pc_unproven_gate_skipped(void)
     bool ok;
     if (!dlx_pc_rig(&rig, "precheck_unproven", true,
                     "check-file-size-ceiling\ncheck-cyclomatic-complexity\n"
-                    "check-core-seal\ncheck-arm-symbol-single\n") ||
+                    "check-arm-symbol-single\n") ||
         !dlx_pc_file(&rig, "precheck-unproven", "check-cyclomatic-complexity"))
         return false;
     dlx_pc_submit(&c, &rig, NULL, "u");
@@ -1956,10 +1956,13 @@ bool dlx_pc_unproven_gate_skipped(void)
          !dlx_pc_has(dlx_arr(&c, "precheck_ran"),
                      "check-cyclomatic-complexity") &&
          dlx_pc_has(dlx_arr(&c, "precheck_ran"), "check-arm-symbol-single") &&
+         dlx_pc_has(dlx_arr(&c, "precheck_skipped"), "check-core-seal") &&
+         strstr(dlx_str(&c, "precheck_unproven"),
+                "check-core-seal: absent from the captured gate list; seal was not checked") != NULL &&
          strstr(dlx_str(&c, "precheck_unproven"),
                 "check-cyclomatic-complexity: cannot decide") != NULL;
     dlx_end(&c);
-    ok = ok && dlx_queue_has_one() && dlx_pc_ran(&rig, "check-core-seal") &&
+    ok = ok && dlx_queue_has_one() && !dlx_pc_ran(&rig, "check-core-seal") &&
          dlx_pc_ran(&rig, "check-arm-symbol-single");
     dlx_restore();
     return ok;
