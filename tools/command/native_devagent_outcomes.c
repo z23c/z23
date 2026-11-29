@@ -34,6 +34,8 @@
  *   leaf        "dev.agent.outcomes"
  *   ledger      the ledger path as given
  *   rows        well-formed rows read (before model/since filtering)
+ *   unattributed_rows  rows with a missing, empty or non-string model,
+ *               counted over the whole file before model/since filtering
  *   malformed   lines skipped for not being one JSON object
  *   by_model    first-seen order: {model, attempts, pass, fail, unverified,
  *               no_receipt, timeout, pass_rate (pass/attempts, 0 when none),
@@ -264,9 +266,8 @@ static bool dvo_tally_tokens(struct dvo_table *table, struct dvo_model *m,
 
 /* Adds one ledger row to the per-model table; false on allocation failure or overflow. */
 static bool dvo_tally_row(struct dvo_table *table, const struct json_value *row,
-                          const char *filter, const char *since)
+                          const char *mname, const char *filter, const char *since)
 {
-    const char *mname = json_get_str(json_get(row, "model"));
     bool keep = mname[0] != '\0' && (!filter || strcmp(mname, filter) == 0);
     if (keep && since) {
         const char *ts = json_get_str(json_get(row, "ts"));
@@ -290,7 +291,7 @@ static bool dvo_tally_row(struct dvo_table *table, const struct json_value *row,
 }
 
 struct dvo_scan {
-    int64_t rows, malformed;
+    int64_t rows, malformed, unattributed_rows;
     bool alloc_ok, read_ok;
 };
 
@@ -319,7 +320,10 @@ static void dvo_scan_ledger(FILE *fp, const char *filter, const char *since,
             continue;
         }
         scan->rows++;
-        bool tallied = dvo_tally_row(table, &row, filter, since);
+        const char *mname = json_get_str(json_get(&row, "model"));
+        if (!mname[0])
+            scan->unattributed_rows++;
+        bool tallied = dvo_tally_row(table, &row, mname, filter, since);
         json_free(&row);
         if (!tallied) {
             scan->alloc_ok = false;
@@ -533,6 +537,14 @@ void zcl_native_handle_dev_agent_outcomes(
     (void)json_push_kv_str(&reply->data, "ledger", ledger);
     (void)json_push_kv_int(&reply->data, "rows", scan.rows);
     (void)json_push_kv_int(&reply->data, "malformed", scan.malformed);
+    if (!json_push_kv_int(&reply->data, "unattributed_rows", scan.unattributed_rows)) {
+        dvo_table_free(&table);
+        dvo_refuse(reply, ZCL_COMMAND_EXIT_INTERNAL, "ALLOC", "aggregate",
+                   "out of memory while reporting unattributed rows",
+                   "dev.agent.outcomes ledger coverage",
+                   "retry with a smaller ledger", false);
+        return;
+    }
 
     struct json_value by_model;
     json_init(&by_model);

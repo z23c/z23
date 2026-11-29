@@ -287,6 +287,43 @@ static void dvx_usage_call(struct dvx_call *c, const char *ledger,
     (void)json_push_kv_str(&c->input, "usage_log", usage_log);
 }
 
+static int dvx_unattributed_rows(const char *root)
+{
+    int failures = 0;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/unattributed.jsonl", root);
+    static const char rows[] =
+        "{\"ts\":\"2026-09-04T00:00:00Z\",\"model\":\"alpha\",\"verdict\":\"PASS\"}\n"
+        "{\"ts\":\"2026-09-04T00:00:00Z\",\"model\":\"beta\",\"verdict\":\"FAIL\"}\n"
+        "{\"name\":\"legacy\",\"attempt\":1,\"verdict\":\"refused\"}\n"
+        "{\"model\":\"\",\"verdict\":\"NO_RECEIPT\"}\n"
+        "{\"model\":null,\"verdict\":\"FAIL\"}\n"
+        "{\"model\":17,\"verdict\":\"TIMEOUT\"}\n"
+        "not json\n\n";
+    TEST("outcomes: unattributed rows describe the whole ledger") {
+        ASSERT(dvx_write(root, "unattributed.jsonl", rows));
+        struct dvx_call c;
+        dvx_call_on(&c, path, NULL, NULL);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT(json_get(&c.reply.data, "unattributed_rows") != NULL);
+        ASSERT_EQ(dvx_int(&c, "rows"), 6);
+        ASSERT_EQ(dvx_int(&c, "malformed"), 1);
+        ASSERT_EQ(dvx_int(&c, "unattributed_rows"), 4);
+        ASSERT(dvx_model(&c, "alpha") != NULL && dvx_model(&c, "beta") != NULL);
+        ASSERT_EQ(dvx_entry_int(dvx_model(&c, "alpha"), "attempts"), 1);
+        ASSERT_EQ(dvx_entry_int(dvx_model(&c, "beta"), "attempts"), 1);
+        dvx_end(&c);
+        dvx_call_on(&c, path, "alpha", "2026-09-05T00:00:00Z");
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT_EQ(dvx_int(&c, "rows"), 6);
+        ASSERT_EQ(dvx_int(&c, "unattributed_rows"), 4);
+        ASSERT(dvx_model(&c, "alpha") == NULL);
+        dvx_end(&c);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int dvx_sort_boundaries(const char *root, const char *ledger)
 {
     int failures = 0;
@@ -1792,6 +1829,7 @@ int test_devagent_outcomes(void)
     (void)snprintf(ledger, sizeof(ledger), "%s/outcomes.jsonl", root);
     (void)snprintf(ledger_b, sizeof(ledger_b), "%s/docs.jsonl", root);
     (void)snprintf(absent, sizeof(absent), "%s/absent.jsonl", root);
+    failures += dvx_unattributed_rows(root);
 
     static const char *const rows_main =
         "{\"ts\":\"2026-09-04T02:25:37Z\",\"unit\":\"pace/a1\",\"model\":\"flash\","
