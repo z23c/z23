@@ -7,6 +7,7 @@
  *   AGENT_IMPACT_RULE("path-pattern|other-pattern", "group other_group")
  *
  * Patterns use shell/fnmatch syntax. Keep groups space-separated. */
+AGENT_IMPACT_RULE("tests/harness/src/test_dandelion_mutants.c", "dandelion")
 AGENT_IMPACT_RULE("tests/harness/src/test_app_host_intent.c", "boot_shutdown_marker make_lint_gates models test_group_selector test_test_group_selector")
 AGENT_IMPACT_RULE("tests/harness/src/test_binary_ab_fallback_edges.c", "binary_ab_fallback boot_flight_recorder boot_shutdown_marker make_lint_gates self_backtrace test_group_selector test_test_group_selector")
 AGENT_IMPACT_RULE("tests/harness/src/test_block_index_parity_dump.c", "boot_shutdown_marker make_lint_gates test_block_index_parity_dump test_group_selector test_test_group_selector")
