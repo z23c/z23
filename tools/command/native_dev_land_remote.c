@@ -1316,7 +1316,8 @@ static bool dlr_precheck_fields(struct json_value *facts,
 {
     static const char *const keys[] = {
         "precheck_ran", "precheck_skipped", "precheck_deferred",
-        "precheck_unproven", "precheck_timings", "precheck_timings_unavailable"
+        "precheck_unproven", "precheck_timings", "precheck_timings_unavailable",
+        "precheck_failed", "precheck_failed_unavailable"
     };
     for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
         const struct json_value *v = json_get(data, keys[i]);

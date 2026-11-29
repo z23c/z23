@@ -1142,7 +1142,7 @@ static int pc_gate_timed(struct pc_run *r, const char *gate, bool ship, bool siz
     int64_t start = clock_now_monotonic_raw_us();
     int rc = pc_gate_exec(r, gate, ship, size);
     int64_t end = clock_now_monotonic_raw_us();
-    if (rc == 0 && r->nran < ZCL_LAND_PRECHECK_MAX_GATES)
+    if (r->nran < ZCL_LAND_PRECHECK_MAX_GATES)
         r->elapsed_ms[r->nran] = start > 0 && end >= start ? (end - start) / 1000 : -1;
     return rc;
 }
@@ -1167,7 +1167,7 @@ static bool pc_timing_capture(const struct pc_run *r, const char *gate,
     return json_push_kv(item, "capture", &r->windows_capture);
 }
 
-/* Passing-gate observations on successful submissions; unavailable clocks are null. */
+/* Passing-gate observations; unavailable clocks are null. */
 static bool pc_push_timings(struct pc_run *r, struct zcl_command_reply *reply)
 {
     struct json_value list; json_init(&list); json_set_array(&list);
@@ -1185,6 +1185,23 @@ static bool pc_push_timings(struct pc_run *r, struct zcl_command_reply *reply)
     if (ok) ok = json_push_kv(&reply->data, "precheck_timings", &list);
     json_free(&list);
     return ok;
+}
+
+static void pc_push_failed_timing(struct pc_run *r, const char *gate,
+                                  struct zcl_command_reply *reply)
+{
+    struct json_value item, elapsed;
+    json_init(&item); json_set_object(&item);
+    json_init(&elapsed);
+    if (r->nran < ZCL_LAND_PRECHECK_MAX_GATES && r->elapsed_ms[r->nran] >= 0)
+        json_set_int(&elapsed, r->elapsed_ms[r->nran]);
+    else
+        json_set_null(&elapsed);
+    bool ok = item.type == JSON_OBJ && json_push_kv_str(&item, "gate", gate) &&
+        json_push_kv(&item, "elapsed_ms", &elapsed) &&
+        json_push_kv(&reply->data, "precheck_failed", &item);
+    if (!ok) (void)json_push_kv_bool(&reply->data, "precheck_failed_unavailable", true);
+    json_free(&elapsed); json_free(&item);
 }
 
 /* One gate: skipped (unknown or unproven), refused, or ran clean. */
@@ -1246,6 +1263,7 @@ static enum pc_gate_state pc_gate_one(struct pc_run *r, const char *gate,
         return PC_GATE_SKIPPED;
     }
     if (rc != 0) {
+        pc_push_failed_timing(r, gate, reply);
         pc_gate_failed(r, gate, rc, reply);
         return PC_GATE_REFUSED;
     }
@@ -1454,16 +1472,16 @@ static bool pc_run_gates(const char *leaf, const char *wt,
     pc_prioritize_gate(g, "check-no-new-bash", "check-windows-cross-syntax");
     pc_prioritize_gate(g, "check-no-new-bash", "check-zcc-cache");
     ok = pc_gates_run(r, g, reply);
+    pc_push_names(reply, "precheck_ran", r->ran, r->nran);
+    if (!pc_push_timings(r, reply))
+        (void)json_push_kv_bool(&reply->data, "precheck_timings_unavailable", true);
     if (ok) {
-        pc_push_names(reply, "precheck_ran", r->ran, r->nran);
         pc_push_names(reply, "precheck_skipped", r->skipped, r->nskipped);
         if (!zcl_land_precheck_deferred_report(&reply->data, r->deferred, r->ndeferred)) {
             pc_fail(reply, leaf, "PRECHECK_UNAVAILABLE", "cannot report deferred gates", "allocation failed");
             ok = false;
         }
         pc_push_unproven(r, reply);
-        if (!pc_push_timings(r, reply))
-            (void)json_push_kv_bool(&reply->data, "precheck_timings_unavailable", true);
     }
     free(r->out);
     free(g);
