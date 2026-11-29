@@ -190,7 +190,8 @@ static bool ts_prepare_parent(sqlite3 *db, int64_t height, const struct block *b
 {
     if (height != 1 || !blk) return true;
     const struct chain_research_descriptor *profile = chain_research_profile_current();
-    if (!profile || profile->id != CHAIN_RESEARCH_IRONWOOD) return true;
+    if (!profile || (profile->id != CHAIN_RESEARCH_IRONWOOD &&
+                     profile->id != CHAIN_RESEARCH_IRONWOOD_RELEASE2)) return true;
     const struct uint256 *parent = &blk->header.hashPrevBlock;
     if (!uint256_eq(parent, &profile->chain->consensus.hashGenesisBlock)) return true;
     return ts_research_genesis_pools(db, profile, parent);
