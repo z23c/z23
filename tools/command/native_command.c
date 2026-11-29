@@ -541,6 +541,8 @@ static bool schema_known_shape(struct json_value *shape,
                json_push_kv_int(shape, "maximum", d->maximum);
     case JSON_BOOL:
         return json_push_kv_str(shape, "type", "boolean");
+    case JSON_OBJ:
+        return json_push_kv_str(shape, "type", "object");
     case JSON_ARR:
         return schema_array_shape(shape, d);
     case JSON_STR:
@@ -551,6 +553,16 @@ static bool schema_known_shape(struct json_value *shape,
         return false;
     }
 }
+
+#ifdef ZCL_TESTING
+/* Exercise an object descriptor even when the public catalog has none. */
+bool zcl_native_test_schema_object(struct json_value *shape);
+bool zcl_native_test_schema_object(struct json_value *shape)
+{
+    const struct zcl_command_input_descriptor d = { .type = JSON_OBJ };
+    return schema_known_shape(shape, &d);
+}
+#endif
 
 static bool schema_field(struct json_value *fields,
                           const struct zcl_command_spec *spec, const char *key)

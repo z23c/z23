@@ -4757,10 +4757,33 @@ static bool api_schema_legacy_output(void)
     return ok;
 }
 
+#ifdef ZCL_TESTING
+bool zcl_native_test_schema_object(struct json_value *shape);
+static bool api_schema_object_fixture(void)
+{
+    struct json_value shape;
+    json_init(&shape);
+    json_set_object(&shape);
+    bool ok = zcl_native_test_schema_object(&shape) &&
+        json_get_str(json_get(&shape, "type")) &&
+        strcmp(json_get_str(json_get(&shape, "type")), "object") == 0 &&
+        shape.num_children == 1;
+    json_free(&shape);
+    return ok;
+}
+#endif
+
 static int test_discover_transport_projection(void)
 {
     int failures = 0;
     TEST("schema: claim files exposes validator array without handler acceptance") {
+#ifdef ZCL_TESTING
+        ASSERT(api_schema_object_fixture());
+#endif
+        const struct zcl_command_spec *evidence = zcl_command_registry_find(
+            zcl_command_catalog(), "fleet.steer.evidence", NULL);
+        if (evidence && evidence->input_keys && strstr(evidence->input_keys, "owner_receipt"))
+            ASSERT(api_schema_projection("fleet.steer.evidence", "owner_receipt", "object"));
         ASSERT(api_schema_projection("dev.agent.claim", "files", "array"));
         ASSERT(api_schema_projection("dev.agent.claim", "release", "boolean"));
         ASSERT(api_schema_projection("dev.land.drive", "seq", "integer"));
