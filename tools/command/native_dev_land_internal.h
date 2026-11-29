@@ -319,6 +319,26 @@ struct dl_culprit {
 size_t dl_train_culprits(const char *wt, char *detail, const char *const from[],
                          const char *const to[], size_t n,
                          struct dl_culprit *out);
+/* Advisory test-group partition; zero means retain ordinary halving. */
+#define DL_GROUP_MAX 16
+struct dl_group_member {
+    long long seq;
+    char commit[80], tip[80];
+};
+size_t dl_group_parse(const char *detail, char groups[][128], size_t cap);
+bool dl_group_hit(const char *selected, char groups[][128], size_t count);
+size_t dl_group_partition(size_t n, size_t groups, const bool suspect[],
+                          size_t order[]);
+bool dl_group_select(const char *wt, const char *base,
+                     const struct dl_group_member members[], size_t n,
+                     char groups[][128], size_t count, bool suspect[],
+                     const struct dl_row *head);
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+bool dl_group_test_timeout(const char *pidfile);
+bool dl_group_test_split(struct dl_row *rows, size_t n, const bool suspect[]);
+bool dl_group_test_hard(long pid, char *line, size_t cap);
+bool dl_group_test_guard(long pid, uint64_t start, long group, char *line, size_t cap);
+#endif
 /* The row heads a formed train (train_commit and the stacked proof_intent
  * persist together); false for every plain row, which no train code reads
  * the queue or the outcome history for. */

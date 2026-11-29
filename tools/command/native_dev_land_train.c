@@ -375,7 +375,10 @@ void dl_train_forget_group(struct dl_row *rows, size_t n, const struct dl_row *h
 struct dl_split_edit {
     const struct dl_row *head;
     struct dl_row result;
-    bool updated;
+    struct dl_group_member members[DL_CULPRIT_MAX];
+    bool suspect[DL_CULPRIT_MAX];
+    size_t planned, first, count;
+    bool updated, group_named, cleanup_failed;
 };
 
 static bool dl_split_descriptor(char *out, size_t cap, const char *intent,
@@ -468,6 +471,52 @@ static void dl_split_order(struct dl_row **members, size_t count)
             }
 }
 
+/* Snapshot under the queue lock; planning itself must not hold the lock. */
+static int dl_split_snapshot(struct dl_row *rows, size_t n, void *context)
+{
+    struct dl_split_edit *e = context;
+    struct dl_row *members[DL_TRAIN_MAX];
+    int collected = dl_split_collect(rows, n, e->head, members);
+    if (collected < 2)
+        return -1;
+    size_t count = (size_t)collected;
+    dl_split_order(members, count);
+    if (members[0]->seq != e->head->seq ||
+        strcmp(members[0]->tip, e->head->tip) ||
+        !dl_split_matches_group(e->head, members, count))
+        return -1;
+    for (size_t i = 0; i < count; i++) {
+        e->members[i].seq = members[i]->seq;
+        (void)snprintf(e->members[i].commit, sizeof(e->members[i].commit),
+                       "%s", members[i]->train_commit);
+        (void)snprintf(e->members[i].tip, sizeof(e->members[i].tip),
+                       "%s", members[i]->tip);
+    }
+    e->planned = count;
+    return 0;
+}
+
+static size_t dl_split_group_order(struct dl_split_edit *e,
+                                   struct dl_row **members, size_t count)
+{
+    size_t order[DL_CULPRIT_MAX];
+    struct dl_row *sorted[DL_CULPRIT_MAX];
+    if (e->planned != count)
+        return 0;
+    for (size_t i = 0; i < count; i++)
+        if (members[i]->seq != e->members[i].seq ||
+            strcmp(members[i]->train_commit, e->members[i].commit) ||
+            strcmp(members[i]->tip, e->members[i].tip))
+            return 0;
+    size_t first = dl_group_partition(count, 1, e->suspect, order);
+    if (!first)
+        return 0;
+    for (size_t i = 0; i < count; i++)
+        sorted[i] = members[order[i]];
+    memcpy(members, sorted, count * sizeof(*members));
+    return first;
+}
+
 static int dl_split_edit_rows(struct dl_row *rows, size_t n, void *context)
 {
     struct dl_split_edit *e = context;
@@ -478,7 +527,10 @@ static int dl_split_edit_rows(struct dl_row *rows, size_t n, void *context)
     dl_split_order(members, count);
     if (members[0]->seq != e->head->seq || strcmp(members[0]->tip, e->head->tip) ||
         !dl_split_matches_group(e->head, members, count)) return -1;
-    size_t first = (count + 1) / 2;
+    struct dl_row *head = members[0];
+    size_t first = dl_split_group_order(e, members, count);
+    if (!first) first = (count + 1) / 2;
+    e->first = first; e->count = count;
     char group[2][768] = {{0}};
     if ((first > 1 && !dl_split_descriptor(group[0], sizeof(group[0]), e->head->proof_intent, members, first, 0)) ||
         (count - first > 1 && !dl_split_descriptor(group[1], sizeof(group[1]), e->head->proof_intent, members + first, count - first, 1))) return -1;
@@ -486,15 +538,42 @@ static int dl_split_edit_rows(struct dl_row *rows, size_t n, void *context)
     if (getenv("ZCL_LAND_TEST_DIE_BEFORE_TRAIN_SPLIT")) _exit(85);
 #endif
     for (size_t i = 0; i < count; i++) dl_split_clear(members[i], group[i >= first]);
-    e->result = *members[0];
+    if (e->cleanup_failed)
+        (void)snprintf(head->detail, sizeof(head->detail),
+                       "train group culprit helper cleanup unconfirmed");
+    e->result = *head;
     e->updated = true;
     return 1;
 }
 
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+bool dl_group_test_split(struct dl_row *rows, size_t n, const bool suspect[])
+{
+    if (n < 2 || n > DL_CULPRIT_MAX)
+        return false;
+    struct dl_split_edit e = { .head = &rows[0], .planned = n };
+    for (size_t i = 0; i < n; i++) {
+        e.members[i].seq = rows[i].seq;
+        (void)snprintf(e.members[i].commit, sizeof(e.members[i].commit),
+                       "%s", rows[i].train_commit);
+        (void)snprintf(e.members[i].tip, sizeof(e.members[i].tip), "%s", rows[i].tip);
+        e.suspect[i] = suspect[i];
+    }
+    return dl_split_edit_rows(rows, n, &e) == 1;
+}
+#endif
+
 static bool dl_train_split(const struct dl_dirs *d, struct dl_row *row,
-                           struct zcl_command_reply *reply)
+                           const char *detail, struct zcl_command_reply *reply)
 {
     struct dl_split_edit edit = { .head = row };
+    char groups[DL_GROUP_MAX][128] = {{0}};
+    size_t count = dl_group_parse(detail, groups, DL_GROUP_MAX);
+    edit.group_named = count != 0;
+    if (count && dl_rows_edit(d, dl_split_snapshot, &edit) && edit.planned)
+        edit.cleanup_failed = !dl_group_select(d->wt, row->base, edit.members,
+                                              edit.planned, groups, count,
+                                              edit.suspect, row);
     if (!dl_rows_edit(d, dl_split_edit_rows, &edit) || !edit.updated) {
         dl_fail(reply, "TRAIN_SPLIT_FAILED", "proof", "cannot atomically split the exact train", "queue changed or is unreadable");
         return false;
@@ -503,7 +582,15 @@ static bool dl_train_split(const struct dl_dirs *d, struct dl_row *row,
     if (getenv("ZCL_LAND_TEST_DIE_AFTER_TRAIN_SPLIT")) _exit(84);
 #endif
     *row = edit.result;
+    if (edit.group_named) {
+        char line[96];
+        (void)snprintf(line, sizeof(line), "train: group culprit split %zu+%zu\n",
+                       edit.first, edit.count - edit.first);
+        dl_log(row, line);
+    }
     dl_step_reply(reply, row, "rebased");
+    if (edit.cleanup_failed)
+        (void)json_push_kv_str(&reply->data, "group_cleanup", "unconfirmed");
     return true;
 }
 
@@ -549,7 +636,7 @@ bool dl_train_fallback(const struct dl_dirs *d, struct dl_row *row,
     (void)snprintf(why, sizeof(why), "proof failed: %.600s", detail);
     const char *bisect = getenv("ZCL_LAND_TRAIN_BISECT");
     if (!confirmed || (bisect && strcmp(bisect, "0") == 0)) dl_train_requeue(d, row, why, reply);
-    else (void)dl_train_split(d, row, reply);
+    else (void)dl_train_split(d, row, detail, reply);
     return true;
 }
 

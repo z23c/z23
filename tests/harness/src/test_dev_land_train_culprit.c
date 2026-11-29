@@ -11,11 +11,257 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_land_internal.h"
+#if defined(__linux__)
+#include <poll.h>
+#include <sys/prctl.h>
+#endif
 
 #if !defined(_WIN32)
 
 extern unsigned zcl_dev_land_train_preparations(void);
 extern void zcl_dev_land_lint_helper_for_test(const char *);
+
+extern size_t dl_group_parse(const char *, char groups[][128], size_t);
+extern bool dl_group_hit(const char *, char groups[][128], size_t);
+extern size_t dl_group_partition(size_t, size_t, const bool [], size_t []);
+
+static int test_dev_land_group_parser(void)
+{
+    int failures = 0;
+    char groups[8][128] = {{0}};
+    TEST("land: failing group parser only accepts complete test lines") {
+        ASSERT(dl_group_parse("child_proof_failed_exit_1\ntest test_wallet_home: "
+                              "clicking the private balance copies it... FAIL\n"
+                              "test test_other: FAIL\nlogs: ...", groups, 8) == 2);
+        ASSERT(strcmp(groups[0], "test_wallet_home") == 0);
+        ASSERT(strcmp(groups[1], "test_other") == 0);
+        ASSERT(dl_group_hit("test_alpha,test_wallet_home,test_other", groups, 2));
+        ASSERT(!dl_group_hit("test_wallet_home_extra,test_otherwise", groups, 2));
+        bool exact[] = {false, dl_group_hit("test_wallet_home", groups, 2)};
+        size_t order[2];
+        ASSERT(dl_group_partition(2, 2, exact, order) == 1);
+        ASSERT(order[0] == 0 && order[1] == 1);
+        ASSERT(dl_group_parse("FAIL check-x: something failed", groups, 8) == 0);
+        ASSERT(dl_group_parse("test test_fake_not_a_verdict\n", groups, 8) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_group_partition(void)
+{
+    int failures = 0;
+    size_t order[4];
+    TEST("land: group partition preserves queue order and bounds suspect count") {
+        const bool one[] = {false, false, true, false};
+        const bool most[] = {true, false, true, true};
+        const bool pair[] = {false, true};
+        const bool none[] = {false, false, false};
+        const bool two[] = {false, true, false, true};
+        ASSERT(dl_group_partition(4, 1, one, order) == 3);
+        ASSERT(order[0] == 0 && order[1] == 1 && order[2] == 3 && order[3] == 2);
+        printf("[4600: 4598,4599,4601 + 4600] ");
+        ASSERT(dl_group_partition(4, 1, most, order) == 0);
+        printf("[4598,4600,4601: halve] ");
+        ASSERT(dl_group_partition(2, 1, pair, order) == 1);
+        ASSERT(order[0] == 0 && order[1] == 1);
+        printf("[second of two: 1+1] ");
+        ASSERT(dl_group_partition(3, 1, none, order) == 0);
+        printf("[none of three: halve] ");
+        ASSERT(dl_group_partition(4, 1, two, order) == 2);
+        ASSERT(order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3);
+        printf("[4599,4601: 4598,4600 + 4599,4601] ");
+        ASSERT(dl_group_partition(4, 0, two, order) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static void dlx_group_rows(struct dl_row *rows, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        rows[i].seq = rows[i].priority_seq = 4598 + (long long)i;
+        (void)snprintf(rows[i].state, sizeof(rows[i].state), "%s", i ? "queued" : "inflight");
+        (void)snprintf(rows[i].tip, sizeof(rows[i].tip), "%040zu", i + 1);
+        (void)snprintf(rows[i].train_commit, sizeof(rows[i].train_commit), "%040zu", i + 5);
+        (void)snprintf(rows[i].base, sizeof(rows[i].base), "%040d", 10);
+        (void)snprintf(rows[i].local, sizeof(rows[i].local), "%040d", 11);
+        (void)snprintf(rows[i].tree, sizeof(rows[i].tree), "%040d", 12);
+        (void)snprintf(rows[i].proof_intent, sizeof(rows[i].proof_intent), "fixture");
+    }
+}
+
+static bool dlx_group_before(const char *group, const char *a, const char *b)
+{
+    const char *left = strstr(group, a), *right = strstr(group, b);
+    return left && right && left < right;
+}
+
+static int test_dev_land_group_queue_order(void)
+{
+    int failures = 0;
+    struct dl_row *rows = calloc(4, sizeof(*rows));
+    TEST("land: descriptor order follows the actual priority-selected head") {
+        const bool head[] = {true, false, false, false};
+        const bool alternating[] = {false, true, false, true};
+        ASSERT(rows != NULL);
+        dlx_group_rows(rows, 4);
+        ASSERT(dl_group_test_split(rows, 4, head));
+        ASSERT(rows[0].train_solo && !rows[0].train_group[0]);
+        ASSERT(dl_queued_precedes(&rows[0], &rows[1]));
+        ASSERT(rows[1].train_group[0] && strcmp(rows[1].train_group, rows[2].train_group) == 0);
+        ASSERT(strcmp(rows[1].train_group, rows[3].train_group) == 0);
+        ASSERT(dlx_group_before(rows[1].train_group, "4599=", "4600="));
+        memset(rows, 0, 4 * sizeof(*rows));
+        dlx_group_rows(rows, 4);
+        ASSERT(dl_group_test_split(rows, 4, alternating));
+        ASSERT(strcmp(rows[0].train_group, rows[2].train_group) == 0);
+        ASSERT(strcmp(rows[1].train_group, rows[3].train_group) == 0);
+        ASSERT(strcmp(rows[0].train_group, rows[1].train_group) != 0);
+        ASSERT(dlx_group_before(rows[0].train_group, "4598=", "4600="));
+        ASSERT(dlx_group_before(rows[1].train_group, "4599=", "4601="));
+        PASS();
+    }
+_test_next:;
+    free(rows);
+    return failures;
+}
+
+static int test_dev_land_group_timeout_cleanup(void)
+{
+    int failures = 0;
+    char pidfile[1300];
+    dlx_isolate("group_timeout");
+    const char *prior = getenv("ZCL_DEVLOOP_TEST_PROCESS");
+    char *saved = prior ? strdup(prior) : NULL;
+    bool enabled = false;
+    TEST("land: planner cancellation reaps a TERM-ignoring detached session") {
+        ASSERT(!prior || saved);
+        ASSERT(mkdir(g_dlx_state, 0700) == 0);
+        ASSERT(snprintf(pidfile, sizeof(pidfile), "%s/group-timeout-pid", g_dlx_state) < (int)sizeof(pidfile));
+        ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
+        enabled = true;
+        ASSERT(dl_group_test_timeout(pidfile));
+        PASS();
+    }
+_test_next:;
+    if (enabled && (saved ? setenv("ZCL_DEVLOOP_TEST_PROCESS", saved, 1)
+                          : unsetenv("ZCL_DEVLOOP_TEST_PROCESS")) != 0) {
+        fprintf(stderr, "land: cannot restore isolated process fixture setting\n");
+        failures++;
+    }
+    free(saved);
+    dlx_restore();
+    return failures;
+}
+
+#if defined(__linux__)
+static void dlx_group_hard_planner(int read_fd, int write_fd)
+{
+    (void)close(read_fd);
+    if (setpgid(0, 0) != 0 || signal(SIGTERM, SIG_IGN) == SIG_ERR)
+        _exit(2);
+    pid_t child = fork();
+    if (child < 0)
+        _exit(2);
+    if (child == 0) {
+        if (setsid() < 0 || signal(SIGTERM, SIG_IGN) == SIG_ERR)
+            _exit(2);
+        pid_t me = getpid();
+        if (write(write_fd, &me, sizeof(me)) != (ssize_t)sizeof(me))
+            _exit(2);
+        for (;;) pause();
+    }
+    for (;;) pause();
+}
+
+static bool dlx_group_hard_cleanup(pid_t planner, pid_t helper, int fds[2],
+                                   bool custody, int old)
+{
+    if (planner > 1) {
+        char line[256];
+        (void)dl_group_test_hard(planner, line, sizeof(line));
+    }
+    if (helper > 1 && waitpid(helper, NULL, WNOHANG) == 0) {
+        (void)kill(helper, SIGKILL);
+        (void)waitpid(helper, NULL, 0);
+    }
+    if (fds[0] >= 0) (void)close(fds[0]);
+    if (fds[1] >= 0) (void)close(fds[1]);
+    return !custody || prctl(PR_SET_CHILD_SUBREAPER, old) == 0;
+}
+
+static int test_dev_land_group_hard_cleanup(void)
+{
+    int failures = 0, old = 0, fds[2] = {-1, -1};
+    bool custody = false;
+    pid_t planner = -1, helper = -1;
+    char line[256];
+    TEST("land: hard planner timeout kills and reaps its detached helper") {
+        ASSERT(prctl(PR_GET_CHILD_SUBREAPER, &old) == 0);
+        ASSERT(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+        custody = true;
+        ASSERT(pipe(fds) == 0);
+        planner = fork();
+        ASSERT(planner >= 0);
+        if (planner == 0)
+            dlx_group_hard_planner(fds[0], fds[1]);
+        (void)close(fds[1]); fds[1] = -1;
+        struct pollfd ready = {.fd = fds[0], .events = POLLIN};
+        ASSERT(poll(&ready, 1, 10000) > 0);
+        ASSERT(read(fds[0], &helper, sizeof(helper)) == (ssize_t)sizeof(helper));
+        bool cleaned = dl_group_test_hard(planner, line, sizeof(line));
+        planner = -1;
+        printf("[%s] ", line);
+        ASSERT(cleaned);
+        ASSERT(strcmp(line, "helper_after_hard_kill=gone n=1") == 0);
+        ASSERT(kill(helper, 0) < 0 && errno == ESRCH);
+        helper = -1;
+        PASS();
+    }
+_test_next:;
+    if (!dlx_group_hard_cleanup(planner, helper, fds, custody, old))
+        failures++;
+    return failures;
+}
+
+static int test_dev_land_group_identity_guard(void)
+{
+    int failures = 0;
+    char line[128];
+    TEST("land: wrong helper start time refuses to signal") {
+        ASSERT(!dl_group_test_guard((long)getpid(), UINT64_MAX, (long)getpgrp(),
+                                    line, sizeof(line)));
+        ASSERT(strstr(line, "helper_identity_refused pid=") == line);
+        printf("[%s] ", line);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_group_untracked(void)
+{
+    int failures = 0;
+    char line[128];
+    TEST("land: an already reaped planner is untracked, not gone") {
+        pid_t planner = fork();
+        ASSERT(planner >= 0);
+        if (planner == 0)
+            _exit(1);
+        ASSERT(waitpid(planner, NULL, 0) == planner);
+        ASSERT(!dl_group_test_hard(planner, line, sizeof(line)));
+        ASSERT(strcmp(line, "helper_after_hard_kill=untracked") == 0);
+        printf("[%s] ", line);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif
 
 #define DLX_CU_ROWS 8
 
@@ -307,6 +553,15 @@ _test_next:;
 int test_dev_land_train_culprit_cases(void)
 {
     int failures = 0;
+    failures += test_dev_land_group_parser();
+    failures += test_dev_land_group_partition();
+    failures += test_dev_land_group_queue_order();
+    failures += test_dev_land_group_timeout_cleanup();
+#if defined(__linux__)
+    failures += test_dev_land_group_hard_cleanup();
+    failures += test_dev_land_group_identity_guard();
+    failures += test_dev_land_group_untracked();
+#endif
     failures += test_dev_land_train_culprit_drops_named_rows();
     failures += test_dev_land_train_culprit_halves_when_unnamed();
     failures += test_dev_land_train_culprit_unowned_with_owner();
