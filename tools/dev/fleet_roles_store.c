@@ -211,8 +211,24 @@ static void store_stream(uint8_t out[32])
 
 static enum zcl_role_status head_bind(struct zcl_role_store *s);
 
-struct zcl_role_store *zcl_role_store_open(const char *datadir,
-                                           struct zcl_role_report *report)
+static struct zcl_chainlog *role_store_log_open(const char *dir, bool readonly)
+{
+    char chain_path[640];
+    if (!readonly)
+        (void)platform_private_directory_create(dir);
+    if ((size_t)snprintf(chain_path, sizeof chain_path, "%s/roles.chain", dir) >=
+        sizeof chain_path)
+        return NULL;
+    uint8_t stream[32];
+    struct zcl_chainlog_report report;
+    store_stream(stream);
+    return readonly ? zcl_chainlog_open_readonly(chain_path, stream, &report)
+                    : zcl_chainlog_open(chain_path, stream, &report);
+}
+
+static struct zcl_role_store *role_store_open(const char *datadir,
+                                             struct zcl_role_report *report,
+                                             bool readonly)
 {
     struct zcl_role_report local;
     if (!report)
@@ -228,20 +244,7 @@ struct zcl_role_store *zcl_role_store_open(const char *datadir,
         report->status = ZCL_ROLE_ARGUMENT;
         return NULL;
     }
-    /* Best-effort: the chainlog open below fails loudly if the directory
-     * truly cannot be created, so a stray mkdir failure here is not a
-     * second refusal path to keep in sync with that one. */
-    (void)platform_private_directory_create(path);
-    char chain_path[640];
-    if ((size_t)snprintf(chain_path, sizeof chain_path, "%s/roles.chain",
-                        path) >= sizeof chain_path) {
-        report->status = ZCL_ROLE_ARGUMENT;
-        return NULL;
-    }
-    uint8_t stream[32];
-    store_stream(stream);
-    struct zcl_chainlog_report crep;
-    struct zcl_chainlog *log = zcl_chainlog_open(chain_path, stream, &crep);
+    struct zcl_chainlog *log = role_store_log_open(path, readonly);
     if (!log) {
         report->status = ZCL_ROLE_IO;
         return NULL;
@@ -301,6 +304,18 @@ struct zcl_role_store *zcl_role_store_open(const char *datadir,
     report->status = ZCL_ROLE_OK;
     report->rows = count;
     return s;
+}
+
+struct zcl_role_store *zcl_role_store_open(const char *datadir,
+                                           struct zcl_role_report *report)
+{
+    return role_store_open(datadir, report, false);
+}
+
+struct zcl_role_store *zcl_role_store_open_readonly(
+    const char *datadir, struct zcl_role_report *report)
+{
+    return role_store_open(datadir, report, true);
 }
 
 void zcl_role_store_close(struct zcl_role_store *store)

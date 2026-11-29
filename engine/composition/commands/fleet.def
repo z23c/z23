@@ -647,10 +647,14 @@ ZCL_COMMAND_READY_READ(
     "a board post. `fp` equal to this node's own operator fingerprint is "
     "always allowed, matching that every unsigned local CLI use by this "
     "node's operator is unaffected by roles. A refusal names the exact "
-    "typed reason a caller would have seen. It contacts no peer.", 4096,
+    "typed reason a caller would have seen. Alternatively, `machine` "
+    "resolves a unique signing key in this receiver's verified local roster; "
+    "unknown or ambiguous signers refuse. Machine checks only read existing "
+    "role state. This local role decision does not check roster revocation "
+    "or full transport admission. It contacts no peer.", 4096,
     "fleet,roles,check,access,permissions",
     "zcl.fleet_roles_check.input.v1", "zcl.fleet_roles_check.v1",
-    "fp,leaf,kind", "fp,leaf",
+    "fp,machine,leaf,kind", "fp,leaf",
     "z23 fleet roles check --fp=<64-hex> --leaf=fleet.board.post "
     "--kind=result",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,

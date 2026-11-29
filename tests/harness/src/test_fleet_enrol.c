@@ -21,6 +21,8 @@
 #include "test/test_core.h"
 
 #include "command/native_command.h"
+#include "chain/chainparams.h"
+#include "dev/fleet_roles.h"
 #include "config/boot_fleet_roster.h"
 #include "config/command_catalog.h"
 #include "controllers/fleet_status_controller.h"
@@ -1244,6 +1246,43 @@ static bool fe_machines_call(const char *body, struct zcl_command_reply *reply,
 
 static const struct fleet_signing_key *g_fe_signer;
 
+static bool fe_roles_cli_args(const char *root, const char *const *args,
+                              int count, struct json_value *out)
+{
+    FILE *capture = tmpfile();
+    int saved = dup(fileno(stdout));
+    bool ok = false;
+    if (!capture || saved < 0 || fflush(stdout) != 0 ||
+        dup2(fileno(capture), fileno(stdout)) < 0)
+        goto done;
+    (void)zcl_native_command_main("fleet", args, count, root, 0, CHAIN_MAIN, false);
+    if (fflush(stdout) != 0 || fseek(capture, 0, SEEK_SET) != 0)
+        goto done;
+    char wire[8193];
+    size_t len = fread(wire, 1, sizeof wire - 1, capture);
+    wire[len] = '\0';
+    ok = !ferror(capture) && len < sizeof wire - 1 && json_read(out, wire, len);
+done:
+    if (saved >= 0) {
+        if (dup2(saved, fileno(stdout)) < 0) ok = false;
+        close(saved);
+    }
+    if (capture) fclose(capture);
+    return ok;
+}
+
+static bool fe_roles_cli(const char *root, const char *name,
+                         struct json_value *out)
+{
+    char machine[96];
+    int n = snprintf(machine, sizeof machine, "--machine=%s", name);
+    if (n < 0 || (size_t)n >= sizeof machine)
+        return false;
+    const char *args[] = {"roles", "check", machine,
+                          "--leaf=fleet.board.post", "--kind=note"};
+    return fe_roles_cli_args(root, args, 5, out);
+}
+
 static bool fe_row_at(const char *name, uint8_t op_byte, uint8_t box_byte,
                       uint16_t port, const char *onion, int64_t now,
                       char *out, size_t cap)
@@ -1271,6 +1310,100 @@ static bool fe_row_at(const char *name, uint8_t op_byte, uint8_t box_byte,
                                sizeof(receipt_wire), &receipt_len, &why) &&
            fleet_machine_mint(receipt_wire, receipt_len, now, port, op_seed,
                               op_pub, out, cap, &why);
+}
+
+static int test_fe_roles_machine(void)
+{
+    int failures = 0;
+    TEST("fleet roles: machine check uses the verified signer and local roles") {
+        char root[256], row[FLEET_ENROL_MACHINE_TEXT_MAX], fp_hex[65];
+        uint8_t op_seed[32], op_pub[32], fp[32];
+        struct fleet_signing_key signer;
+        struct zcl_role_report report;
+        struct zcl_role_store *store;
+        struct json_value out;
+        const char *why = NULL;
+        test_make_tmpdir(root, sizeof root, "fleet_enrol", "roles-machine");
+        fe_isolate("roles-machine");
+        fe_key(0xa1, op_seed, op_pub);
+        fe_key(0x73, signer.seed, signer.pubkey);
+        ASSERT(fleet_enrol_operator_write(op_pub, &why));
+        g_fe_signer = &signer;
+        ASSERT(fe_row_at("studio", 0xa1, 0x61, FLEET_ENROL_PORT_FIRST,
+                         FE_ONION, FE_NOW, row, sizeof row));
+        ASSERT(fleet_roster_append(row, &why));
+        g_fe_signer = NULL;
+        zcl_role_fingerprint(signer.pubkey, fp);
+        zcl_hex_encode(fp, sizeof fp, fp_hex);
+        store = zcl_role_store_open(root, &report);
+        ASSERT(store != NULL);
+        ASSERT_EQ(zcl_role_store_grant(store, fp, ZCL_ROLE_worker, op_pub,
+                                       op_seed, FE_NOW, NULL), ZCL_ROLE_OK);
+        zcl_role_store_close(store);
+        json_init(&out);
+        ASSERT(fe_roles_cli(root, "studio", &out));
+        ASSERT(json_get_bool(json_get(&out, "ok")));
+        ASSERT(json_get_bool(json_get(json_get(&out, "data"), "allowed")));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&out, "data"),
+                                            "roster_source")), "local_verified");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&out, "data"),
+                                            "fingerprint")), fp_hex);
+        json_free(&out);
+        const char *legacy[] = {"roles", "check", fp_hex,
+                                "fleet.board.post", "--kind=note"};
+        json_init(&out);
+        ASSERT(fe_roles_cli_args(root, legacy, 5, &out));
+        ASSERT(json_get_bool(json_get(&out, "ok")));
+        ASSERT(json_get_bool(json_get(json_get(&out, "data"), "allowed")));
+        json_free(&out);
+        char fp_flag[70];
+        ASSERT(snprintf(fp_flag, sizeof fp_flag, "--fp=%s", fp_hex) > 0);
+        const char *both[] = {"roles", "check", fp_flag, "--machine=studio",
+                              "--leaf=fleet.board.post", "--kind=note"};
+        json_init(&out);
+        ASSERT(fe_roles_cli_args(root, both, 6, &out));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&out, "error"), "code")),
+                      "AMBIGUOUS_IDENTITY");
+        json_free(&out);
+        store = zcl_role_store_open(root, &report);
+        ASSERT(store != NULL);
+        ASSERT_EQ(zcl_role_store_revoke(store, fp, ZCL_ROLE_worker, op_pub,
+                                        op_seed, FE_NOW + 1, NULL), ZCL_ROLE_OK);
+        zcl_role_store_close(store);
+        json_init(&out);
+        ASSERT(fe_roles_cli(root, "studio", &out));
+        ASSERT(json_get_bool(json_get(&out, "ok")));
+        ASSERT(!json_get_bool(json_get(json_get(&out, "data"), "allowed")));
+        json_free(&out);
+        json_init(&out);
+        ASSERT(fe_roles_cli(root, "absent", &out));
+        ASSERT(!json_get_bool(json_get(&out, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&out, "error"), "code")),
+                      "MACHINE_SIGNER_UNRESOLVED");
+        json_free(&out);
+        ASSERT(fe_row_at("legacy", 0xa1, 0x62, FLEET_ENROL_PORT_FIRST + 1,
+                         FE_ONION, FE_NOW, row, sizeof row));
+        ASSERT(fleet_roster_append(row, &why));
+        json_init(&out);
+        ASSERT(fe_roles_cli(root, "legacy", &out));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&out, "error"), "code")),
+                      "MACHINE_SIGNER_UNRESOLVED");
+        json_free(&out);
+        g_fe_signer = &signer;
+        ASSERT(fe_row_at("studio", 0xa1, 0x63, FLEET_ENROL_PORT_FIRST + 2,
+                         FE_ONION, FE_NOW + 2, row, sizeof row));
+        ASSERT(fleet_roster_append(row, &why));
+        g_fe_signer = NULL;
+        json_init(&out);
+        ASSERT(fe_roles_cli(root, "studio", &out));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&out, "error"), "code")),
+                      "MACHINE_SIGNER_UNRESOLVED");
+        json_free(&out);
+        test_rm_rf_recursive(root);
+        PASS();
+    } _test_next:;
+    g_fe_signer = NULL;
+    return failures;
 }
 
 static int test_fe_roster_import_refresh(void)
@@ -4899,6 +5032,7 @@ int test_fleet_enrol(void)
     failures += test_fe_phone_state_root();
     failures += test_fe_machines_collapse();
     failures += test_fe_roster_import_refresh();
+    failures += test_fe_roles_machine();
     failures += test_fe_machines_page();
     failures += test_fe_render();
     failures += test_fd_empty_datadir();

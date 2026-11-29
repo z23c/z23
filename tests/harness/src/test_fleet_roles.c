@@ -317,11 +317,21 @@ int test_fleet_roles(void)
         store = NULL;
 
         struct zcl_role_report report;
-        struct zcl_role_store *reopened = zcl_role_store_open(root, &report);
+        struct zcl_role_store *reopened = zcl_role_store_open_readonly(root, &report);
         ASSERT(reopened != NULL);
         ASSERT_EQ((int)report.rows, 3);
         ASSERT(zcl_role_store_has_role(reopened, worker_fp, ZCL_ROLE_worker));
         zcl_role_store_close(reopened);
+    }
+
+    TEST("fleet roles: read-only open does not create a missing store") {
+        char missing[320], dir[360];
+        struct zcl_role_report report;
+        struct stat st;
+        ASSERT(snprintf(missing, sizeof missing, "%s/missing", root) > 0);
+        ASSERT(snprintf(dir, sizeof dir, "%s/fleet_roles", missing) > 0);
+        ASSERT(zcl_role_store_open_readonly(missing, &report) == NULL);
+        ASSERT(stat(dir, &st) != 0);
     }
 
 _test_next:

@@ -117,6 +117,9 @@ struct zcl_role_store;
  * first head. */
 struct zcl_role_store *zcl_role_store_open(const char *datadir,
                                            struct zcl_role_report *report);
+/* Opens existing committed state without creating or repairing files. */
+struct zcl_role_store *zcl_role_store_open_readonly(
+    const char *datadir, struct zcl_role_report *report);
 void zcl_role_store_close(struct zcl_role_store *store);
 
 /* Appends a grant or revoke row, signed by (seed, operator_pub) — this

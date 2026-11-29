@@ -16,6 +16,7 @@
 #include "vcs/zcode_dht_identity.h"
 
 #include "dev/fleet_roles.h"
+#include "dev/fleet_enrol.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -217,6 +218,124 @@ void zcl_native_handle_fleet_roles_revoke(
 
 /* ── fleet roles check ───────────────────────────────────────────────── */
 
+struct roles_machine_match {
+    const char *name;
+    uint8_t signer[32];
+    uint8_t box[32];
+    bool found;
+    bool ambiguous;
+    bool signerless;
+};
+
+static void roles_machine_visit(const struct fleet_machine *machine, void *ctx)
+{
+    struct roles_machine_match *match = ctx;
+    static const uint8_t zero[32] = {0};
+    if (strcmp(machine->receipt.invite.name, match->name) != 0)
+        return;
+    const uint8_t *signer = machine->receipt.signer_pubkey;
+    if (memcmp(signer, zero, sizeof zero) == 0) {
+        match->signerless = true;
+        return;
+    }
+    if (match->found && (memcmp(match->signer, signer, 32) != 0 ||
+                         memcmp(match->box, machine->receipt.box_pubkey, 32) != 0))
+        match->ambiguous = true;
+    memcpy(match->signer, signer, 32);
+    memcpy(match->box, machine->receipt.box_pubkey, 32);
+    match->found = true;
+}
+
+static bool roles_machine_fingerprint(const char *name, uint8_t fp[32],
+                                      struct zcl_command_reply *reply)
+{
+    uint8_t authority[32], seed[32];
+    bool present = false;
+    const char *why = NULL;
+    struct fleet_roster_scan scan = {0};
+    struct roles_machine_match match = {.name = name};
+    if (!fleet_enrol_operator_read_existing(authority, &present, &why))
+        goto unavailable;
+    if (!present) {
+        bool ok = fleet_enrol_key_read_existing(seed, authority, &present, &why);
+        memset(seed, 0, sizeof seed);
+        if (!ok || !present)
+            goto unavailable;
+    }
+    if (!fleet_roster_each_existing(authority, roles_machine_visit, &match,
+                                    &scan, &why) || scan.unverifiable)
+        goto unavailable;
+    if (!match.found || match.ambiguous || match.signerless) {
+        roles_refuse(reply, "MACHINE_SIGNER_UNRESOLVED",
+                     "verified local roster does not identify one signer for this machine",
+                     name);
+        return false;
+    }
+    zcl_role_fingerprint(match.signer, fp);
+    return true;
+unavailable:
+    roles_refuse(reply, "MACHINE_ROSTER_UNAVAILABLE",
+                 "verified local roster is unavailable", why ? why : "roster");
+    return false;
+}
+
+static bool roles_target(const char *machine, const char *fp_hex,
+                         uint8_t fp[32], struct zcl_command_reply *reply)
+{
+    if (machine[0] && fp_hex[0]) {
+        roles_refuse(reply, "AMBIGUOUS_IDENTITY", "choose fp or machine", "machine");
+        return false;
+    }
+    if (machine[0])
+        return roles_machine_fingerprint(machine, fp, reply);
+    if (roles_parse_fp(fp_hex, fp))
+        return true;
+    roles_refuse(reply, "BAD_FINGERPRINT",
+                 "fp must be a 64-character hex fingerprint", "fp");
+    return false;
+}
+
+static bool roles_render_machine(struct zcl_command_reply *reply,
+                                 const char *machine, const uint8_t fp[32])
+{
+    if (!machine[0])
+        return true;
+    char hex[65];
+    zcl_hex_encode(fp, 32, hex);
+    if (json_push_kv_str(&reply->data, "machine", machine) &&
+        json_push_kv_str(&reply->data, "roster_source", "local_verified") &&
+        json_push_kv_str(&reply->data, "fingerprint", hex))
+        return true;
+    roles_refuse(reply, "OUT_OF_MEMORY", "cannot render machine identity", "machine");
+    return false;
+}
+
+static bool roles_target_is_operator(const uint8_t fp[32])
+{
+    uint8_t operator_pub[32], seed[32], operator_fp[32];
+    const char *why = "";
+    if (!roles_operator_identity(operator_pub, seed, &why))
+        return false;
+    memset(seed, 0, sizeof seed);
+    zcl_role_fingerprint(operator_pub, operator_fp);
+    return memcmp(operator_fp, fp, sizeof operator_fp) == 0;
+}
+
+static bool roles_open_check_store(const char *datadir, bool readonly,
+                                   bool is_operator,
+                                   struct zcl_role_store **store,
+                                   struct zcl_command_reply *reply)
+{
+    struct zcl_role_report report;
+    *store = readonly ? zcl_role_store_open_readonly(datadir, &report)
+                      : zcl_role_store_open(datadir, &report);
+    if (*store || is_operator)
+        return true;
+    roles_refuse(reply, "ROLE_STORE_UNAVAILABLE",
+                 zcl_role_status_label(report.status), "fleet_roles");
+    return false;
+}
+
 void zcl_native_handle_fleet_roles_check(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
@@ -230,14 +349,12 @@ void zcl_native_handle_fleet_roles_check(
         return;
     }
     const char *fp_hex = json_get_str(json_get(request->input, "fp"));
+    const char *machine = json_get_str(json_get(request->input, "machine"));
     const char *leaf = json_get_str(json_get(request->input, "leaf"));
     const char *kind = json_get_str(json_get(request->input, "kind"));
     uint8_t fp[ZCL_ROLE_FP_BYTES];
-    if (!roles_parse_fp(fp_hex, fp)) {
-        roles_refuse(reply, "BAD_FINGERPRINT",
-                    "fp must be a 64-character hex fingerprint", "fp");
+    if (!roles_target(machine, fp_hex, fp, reply))
         return;
-    }
     if (!leaf || !leaf[0]) {
         roles_refuse(reply, "MISSING_LEAF", "leaf is required", "leaf");
         return;
@@ -248,23 +365,11 @@ void zcl_native_handle_fleet_roles_check(
                     "the datadir must be an absolute path", "datadir");
         return;
     }
-    uint8_t operator_pub[32];
-    uint8_t seed[32];
-    const char *why = "";
-    bool is_operator = false;
-    if (roles_operator_identity(operator_pub, seed, &why)) {
-        memset(seed, 0, sizeof seed);
-        uint8_t op_fp[ZCL_ROLE_FP_BYTES];
-        zcl_role_fingerprint(operator_pub, op_fp);
-        is_operator = memcmp(op_fp, fp, ZCL_ROLE_FP_BYTES) == 0;
-    }
-    struct zcl_role_report report;
-    struct zcl_role_store *store = zcl_role_store_open(datadir, &report);
-    if (!store && !is_operator) {
-        roles_refuse(reply, "ROLE_STORE_UNAVAILABLE",
-                    zcl_role_status_label(report.status), "fleet_roles");
+    bool is_operator = roles_target_is_operator(fp);
+    struct zcl_role_store *store;
+    if (!roles_open_check_store(datadir, machine[0] != '\0', is_operator,
+                                &store, reply))
         return;
-    }
     char why_buf[ZCL_ROLE_LEAF_MAX];
     bool allowed = zcl_role_check(store, fp, is_operator, leaf, kind,
                                   why_buf, sizeof why_buf);
@@ -272,6 +377,8 @@ void zcl_native_handle_fleet_roles_check(
         zcl_role_store_close(store);
     (void)json_push_kv_bool(&reply->data, "allowed", allowed);
     (void)json_push_kv_str(&reply->data, "leaf", leaf);
+    if (!roles_render_machine(reply, machine, fp))
+        return;
     if (kind)
         (void)json_push_kv_str(&reply->data, "kind", kind);
     if (allowed)
