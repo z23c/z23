@@ -91,7 +91,7 @@ At height 0 the gate and tip report no v6 signing branch. From height 1 they sel
 
 <!-- claim: symbol-present research_rules_gate_branch_id engine/services/src/research_rules_gate.c # binding-selected release-2 signing branch -->
 <!-- claim: symbol-present app_testnet_profile_by_name engine/composition/src/boot_node_utilities.c # release-2 startup selector -->
-<!-- claim: symbol-present main_research_identity_value engine/entry/main.c # profile-specific directory identity -->
+<!-- claim: symbol-present main_research_identity_value engine/entry/main_research.c # profile-specific directory identity -->
 
 Release startup must authenticate the signing domain together with the selected genesis, activation schedule and ballot catalog. Acceptance also requires the private node to enforce the domain at both mempool and block admission, including after restart. The fixture checks cover the transaction authorization component. Integrated release acceptance remains open.
 

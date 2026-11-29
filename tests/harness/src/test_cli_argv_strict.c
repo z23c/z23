@@ -79,6 +79,7 @@ static long cas_file_mtime(const char *path)
  * classification policy. */
 static const char *const cas_stale_witnesses[] = {
     "engine/entry/main.c",
+    "engine/entry/main_research.c",
     "engine/entry/main_cli_modes.c",
     "engine/composition/include/config/cli_lane_defaults.h",
     "engine/composition/src/args.c",
