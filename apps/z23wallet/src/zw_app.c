@@ -208,6 +208,7 @@ static void update_wallet_freshness(struct app *a, enum zw_query kind, bool curr
     if (a->model.conn != ZW_CONN_ONLINE) a->bench_wallet_fresh = false;
     else if (current && kind == ZW_Q_WALLET) a->bench_wallet_fresh = ok;
     if (current && ok && kind == ZW_Q_BALANCES) {
+        if (a->ui && a->screen == ZW_SCREEN_HOME) gui_ui_mark_node(a->ui, "h_balances");
         a->model.rcv.fresh = true;
         (void)shield_snapshot(a);
     }

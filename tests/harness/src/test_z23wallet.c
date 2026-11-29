@@ -1757,11 +1757,29 @@ static void test_home_no_node(void)
     scene_free(&s);
 }
 
+static void check_home_balance_repaint(struct scene *s)
+{
+    struct app a = { .ui = s->ui, .screen = ZW_SCREEN_HOME };
+    struct gui_rect damage[8];
+    (void)gui_ui_take_dirty(s->ui, damage, 8);
+    update_wallet_freshness(&a, ZW_Q_BALANCES, false, true);
+    update_wallet_freshness(&a, ZW_Q_BALANCES, true, false);
+    CHECK("Discarded or failed balance replies leave the table alone", gui_ui_take_dirty(s->ui, damage, 8) == 0);
+    update_wallet_freshness(&a, ZW_Q_BALANCES, true, true);
+    const struct gui_node *table = node_of(s, "h_balances");
+    size_t count = gui_ui_take_dirty(s->ui, damage, 8);
+    CHECK("A complete balance refresh repaints the address table", count == 1 && table &&
+          damage[0].x <= table->frame.x && damage[0].y <= table->frame.y &&
+          damage[0].x + damage[0].w >= table->frame.x + table->frame.w &&
+          damage[0].y + damage[0].h >= table->frame.y + table->frame.h && damage[0].w < s->ui->w);
+}
+
 static void test_home_layout(void)
 {
     struct scene s = {0};
     model_from(&s.m, "home_synced", "hlay", ZW_PROFILE_AUTO);
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    check_home_balance_repaint(&s);
     const struct gui_node *a = node_of(&s, "h_summary"), *b = node_of(&s, "h_addrs");
     CHECK("[17] wide: the groups sit side by side with equal widths", a && b && a->frame.y == b->frame.y &&
           abs(a->frame.w - b->frame.w) <= 1 && b->frame.x - (a->frame.x + a->frame.w) == 7);
