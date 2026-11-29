@@ -383,8 +383,11 @@ static bool prepare_apply_programs(struct prepare_walk *walk,
                        VCS_PACKAGE_RECIPE_MAX_PROGRAMS);
         return false;
     }
-    return prepare_programs_entries(walk, programs) &&
-           prepare_programs_collide(walk, name);
+    if (!prepare_programs_entries(walk, programs) ||
+        !prepare_programs_collide(walk, name)) return false;
+    if (json_get(meta, "program_link") &&
+        !vcs_package_recipe_set_static_pie(&walk->out->recipe)) return false;
+    return true;
 }
 
 /* The C23 v1 layout strings, read once from the parsed metadata. The pointers

@@ -47,9 +47,10 @@
  * The schema version is DERIVED from the content so every recipe still has
  * exactly one legal encoding: a recipe without programs is schema 1 and its
  * wire — and therefore its root — is byte-identical to what it was before
- * schema 2 existed; a recipe with one or more programs is schema 2 and
- * carries the trailing program list. A schema-1 wire followed by a program
- * list, or a schema-2 wire with an empty one, is not a legal encoding
+ * schema 2 existed. Ordinary program recipes use schema 2 and carry a
+ * trailing program list; static-PIE recipes use schema 3 with the same
+ * list layout. A schema-1 wire followed by a program list, or a schema-2
+ * or schema-3 wire with an empty one, is not a legal encoding
  * (VCS_PACKAGE_RECIPE_ERR_PROGRAM). The root domain string is unchanged;
  * the version inside the wire distinguishes the grammar, exactly as the
  * build receipt ladder (vcs/package_build.h) does.
@@ -90,9 +91,10 @@
 #include <stdint.h>
 
 /* Schema 1 is the library-only recipe and the version init() starts at;
- * adding a program raises a recipe to schema 2. The parser accepts both. */
+ * adding a program raises a recipe to schema 2; static PIE uses schema 3. */
 #define VCS_PACKAGE_RECIPE_VERSION 1u
 #define VCS_PACKAGE_RECIPE_VERSION_PROGRAMS 2u
+#define VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE 3u
 #define VCS_PACKAGE_RECIPE_ROOT_DOMAIN "zcl.zcode_recipe.v1"
 #define VCS_PACKAGE_RECIPE_WIRE_MAGIC_BYTES 8u
 #define VCS_PACKAGE_RECIPE_MAX_PATHS_PER_LIST 256u
@@ -195,10 +197,13 @@ bool vcs_package_recipe_add_library(struct vcs_package_recipe *r,
                                     uint8_t library_id,
                                     enum vcs_package_recipe_error *err_out);
 /* Add one program (`app/<stem>.c`, see the grammar above). Raises the
- * recipe to schema 2; a recipe with a program has no schema-1 encoding. */
+ * recipe to schema 2 unless static PIE was already selected. */
 bool vcs_package_recipe_add_program(struct vcs_package_recipe *r,
                                     const char *path,
                                     enum vcs_package_recipe_error *err_out);
+
+/* Opt in all declared programs to Linux static PIE; requires a program. */
+bool vcs_package_recipe_set_static_pie(struct vcs_package_recipe *r);
 
 /* True iff `path` has the program grammar (`app/<stem>.c`). Pure. */
 bool vcs_package_recipe_program_path_valid(const char *path);

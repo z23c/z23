@@ -108,6 +108,10 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#if defined(__linux__)
+#include <elf.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1254,8 +1258,8 @@ static bool zv_fixture_write_files(const char *store, const char *src_content,
     return ok;
 }
 
-static bool zv_fixture_write_recipe(const char *store,
-                                    const char *program_content,
+static bool zv_fixture_write_recipe_mode(const char *store,
+                                    const char *program_content, bool static_pie,
                                     uint8_t recipe_root_out[32])
 {
     struct vcs_package_recipe r;
@@ -1270,6 +1274,7 @@ static bool zv_fixture_write_recipe(const char *store,
                                              NULL) &&
               (!program_content ||
                vcs_package_recipe_add_program(&r, "app/main.c", NULL));
+    if (ok && static_pie) ok = vcs_package_recipe_set_static_pie(&r);
     vcs_package_recipe_set_test_limits(&r, 0, 60,
                                        UINT64_C(64) * 1024u * 1024u);
     uint8_t *rwire = NULL;
@@ -1289,6 +1294,12 @@ static bool zv_fixture_write_recipe(const char *store,
     ok = zv_write_file(path, rwire, rwire_len, 0600);
     free(rwire);
     return ok;
+}
+
+static bool zv_fixture_write_recipe(const char *store, const char *program_content,
+                                    uint8_t recipe_root_out[32])
+{
+    return zv_fixture_write_recipe_mode(store, program_content, false, recipe_root_out);
 }
 
 static bool zv_fixture_write_release(const char *store,
@@ -4726,6 +4737,57 @@ static int zpr_reproduce(const char *root_hex, const char *store,
     return failures;
 }
 
+#if defined(__linux__)
+/* Inspect the actual verifier output, including every program header. */
+static bool zpr_static_pie_image(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    Elf64_Ehdr eh;
+    bool ok = fread(&eh, 1, sizeof(eh), f) == sizeof(eh) &&
+        memcmp(eh.e_ident, ELFMAG, SELFMAG) == 0 &&
+        eh.e_ident[EI_CLASS] == ELFCLASS64 && eh.e_type == ET_DYN &&
+        eh.e_phentsize == sizeof(Elf64_Phdr) && eh.e_phnum > 0 && eh.e_phnum <= 128 &&
+        eh.e_phoff <= LONG_MAX && fseek(f, (long)eh.e_phoff, SEEK_SET) == 0;
+    for (unsigned i = 0; ok && i < eh.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        ok = fread(&ph, 1, sizeof(ph), f) == sizeof(ph) && ph.p_type != PT_INTERP;
+    }
+    fclose(f);
+    return ok;
+}
+
+static int zpr_static_pie_emit(const char *base, const char *lock_hex,
+                               const char *work, char *out, size_t out_sz)
+{
+    int failures = 0;
+    char store[4400], emit[4400], path[4500], root_hex[65];
+    snprintf(store, sizeof(store), "%s/store_pie", base);
+    snprintf(emit, sizeof(emit), "%s/emit_pie", base);
+    uint8_t root[32], release[32], recipe[32];
+    const char *src = "#include \"add.h\"\nint add(int a,int b){return a+b;}\n";
+    const char *test = "#include \"add.h\"\nint main(void){return add(2,3)!=5;}\n";
+    const char *program = "#include \"add.h\"\nint main(void){return add(2,3)!=5;}\n";
+    bool fixture = zv_fixture_make_dirs(store) &&
+        zv_fixture_write_files(store, src, test, program, root) &&
+        zv_fixture_write_recipe_mode(store, program, true, recipe) &&
+        zv_fixture_write_release(store, root, recipe, release);
+    ZV_CHECK("static PIE: signed recipe fixture is valid", fixture);
+    if (!fixture) return failures;
+    zv_hex_enc(root, 32, root_hex);
+    int rc = zv_run_emit(root_hex, store, emit, lock_hex, NULL, work, out, out_sz);
+    struct vcs_package_build_receipt receipt;
+    bool built = rc == 0 && zv_read_receipt(emit, &receipt) &&
+        receipt.result_class == VCS_PACKAGE_BUILD_RESULT_TEST_PASS &&
+        zv_output_named(&receipt, "bin/addpkg") != NULL;
+    ZV_CHECK("static PIE: full verifier builds and tests", built);
+    snprintf(path, sizeof(path), "%s/bin/addpkg", emit);
+    ZV_CHECK("static PIE: emitted ELF is ET_DYN without PT_INTERP",
+             built && zpr_static_pie_image(path));
+    return failures;
+}
+#endif
+
 static int zpr_progfail(const char *base, const char *lock_hex,
                         const char *work1, char *out, size_t out_sz)
 {
@@ -4861,6 +4923,9 @@ static int t_verifier_programs(void)
                                 sizeof(out), &rec1);
     failures += zpr_reproduce(root_hex, store, emit1, emit3, lock_hex, work2,
                               out, sizeof(out));
+#if defined(__linux__)
+    failures += zpr_static_pie_emit(base, lock_hex, work1, out, sizeof(out));
+#endif
     failures += zpr_progfail(base, lock_hex, work1, out, sizeof(out));
     failures += zpr_live_providers(base, lock_hex, work1);
     failures += ze_pass(base, package_root, recipe_root, release_id, root_hex, store);

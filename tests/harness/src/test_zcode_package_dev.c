@@ -1391,6 +1391,20 @@ static bool zpd_meta_programs(const char *root, const char *programs)
     return zpd_write(path, meta);
 }
 
+static bool zpd_meta_program_link(const char *root, const char *link, bool program)
+{
+    char path[512], meta[1024];
+    int n = snprintf(meta, sizeof(meta),
+        "{\"schema\":1,\"name\":\"zclassic23/fixture\","
+        "\"semver\":\"0.1.0-dev.1\",\"language\":\"c23\",\"license\":\"MIT\","
+        "\"include_dir\":\"include\",\"source_dir\":\"src\",\"dependencies\":[],"
+        "\"programs\":[%s],\"program_link\":%s}\n",
+        program ? "\"app/main.c\"" : "", link);
+    if (n <= 0 || (size_t)n >= sizeof(meta)) return false;
+    (void)snprintf(path, sizeof(path), "%s/zcode-package.json", root);
+    return zpd_write(path, meta);
+}
+
 static bool zpd_reuse_package_fixture(const char *root, const char *license,
                                       const char *license_text)
 {
@@ -3046,6 +3060,18 @@ static int zpd_test_prepare_programs(const uint8_t pubkey[33])
                                                  output, sizeof(output)) &&
                strcmp(output, "bin/fixture") == 0);
         vcs_package_prepared_free(&declared);
+
+        ASSERT(zpd_meta_program_link(root, "\"static-pie\"", true));
+        struct vcs_package_prepared pie;
+        ASSERT(vcs_package_prepare(&options, &pie, detail, sizeof(detail)) == VCS_PACKAGE_PREPARE_OK);
+        ASSERT(pie.recipe.schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE);
+        vcs_package_prepared_free(&pie);
+        ASSERT(zpd_meta_program_link(root, "\"static-pie\"", false));
+        ASSERT(vcs_package_prepare(&options, &pie, detail, sizeof(detail)) == VCS_PACKAGE_PREPARE_ERR_META);
+        ASSERT(zpd_meta_program_link(root, "\"dynamic\"", true));
+        ASSERT(vcs_package_prepare(&options, &pie, detail, sizeof(detail)) == VCS_PACKAGE_PREPARE_ERR_META);
+        ASSERT(zpd_meta_program_link(root, "true", true));
+        ASSERT(vcs_package_prepare(&options, &pie, detail, sizeof(detail)) == VCS_PACKAGE_PREPARE_ERR_META);
 
         /* A nested app/util/helper.c is not a program: undeclared it stays
          * an ordinary package file and the recipe stays schema 1. */

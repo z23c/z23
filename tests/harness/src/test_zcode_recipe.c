@@ -1539,12 +1539,51 @@ static int t_wordcount_cli(void)
     return failures;
 }
 
+static bool zr_pie_same_fields(const uint8_t *legacy, size_t legacy_len,
+                               const uint8_t *pie, size_t pie_len)
+{
+    return legacy && pie && pie_len == legacy_len && pie_len > 10 &&
+           pie[8] == 3 && legacy[8] == 2 &&
+           memcmp(pie, legacy, 8) == 0 && memcmp(pie + 9, legacy + 9, pie_len - 9) == 0;
+}
+
+/* The new opt-in keeps schema-2 field bytes and changes only its version. */
+static int t_static_pie_recipe(void)
+{
+    int failures = 0;
+    struct vcs_package_recipe r, back;
+    uint8_t *legacy = NULL, *pie = NULL;
+    size_t legacy_len = 0, pie_len = 0;
+    ZR_CHECK("static PIE needs a declared program", zr_recipe(&r) &&
+             !vcs_package_recipe_set_static_pie(&r));
+    ZR_CHECK("static PIE starts from schema 2",
+             vcs_package_recipe_add_program(&r, "app/main.c", NULL) &&
+             vcs_package_recipe_serialize(&r, &legacy, &legacy_len) == VCS_PACKAGE_RECIPE_OK);
+    ZR_CHECK("static PIE selects schema 3",
+             vcs_package_recipe_set_static_pie(&r) &&
+             r.schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE &&
+             vcs_package_recipe_serialize(&r, &pie, &pie_len) == VCS_PACKAGE_RECIPE_OK);
+    ZR_CHECK("static PIE wire only changes the version",
+             zr_pie_same_fields(legacy, legacy_len, pie, pie_len));
+    vcs_package_recipe_init(&back);
+    bool parsed = pie && vcs_package_recipe_parse(pie, pie_len, &back) == VCS_PACKAGE_RECIPE_OK;
+    ZR_CHECK("static PIE roundtrips as schema 3", parsed &&
+             back.schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE && back.programs.count == 1);
+    ZR_CHECK("adding another program preserves opt-in", parsed &&
+             vcs_package_recipe_add_program(&back, "app/tool.c", NULL) &&
+             back.schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE);
+    vcs_package_recipe_free(&back);
+    free(legacy); free(pie); vcs_package_recipe_free(&r);
+    return failures;
+}
+
 int test_zcode_recipe(void)
 {
     printf("\n=== zcode_recipe: declarative C23 build recipe ===\n");
     int failures = 0;
     failures += t_codec();
     failures += t_programs();
+    failures += t_static_pie_recipe();
     failures += t_bounds();
     failures += t_publish();
     failures += t_command();

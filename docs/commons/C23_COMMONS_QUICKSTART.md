@@ -267,6 +267,12 @@ same build receipt as the library, so reproduction covers the executable
 too. `z23 zcode project init plan` proposes the key when it finds
 `app/<stem>.c`; the plan is the reviewed step.
 
+For a Linux application that needs the confined runner, add
+`"program_link": "static-pie"` alongside `programs`. This opts every
+declared program into a static PIE; unsupported hosts or toolchains refuse
+the build. The option selects a new recipe version; older readers refuse
+it and existing recipes retain their previous bytes and link behavior.
+
 1. Create a package-only key. It is not a wallet or node identity:
 
    ```bash

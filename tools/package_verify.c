@@ -1497,7 +1497,7 @@ static void pv_san_detail_from_stderr(const char *prefix,
 /* The fixed operands include NULL. Each architecture token needs at least
  * one byte plus a separator or terminator in the architecture buffer. */
 #define PV_COMPILE_ARGV_CAP \
-    (20u + PV_COMPILE_ARCH_BYTES / 2u + \
+    (21u + PV_COMPILE_ARCH_BYTES / 2u + \
      VCS_PACKAGE_RECIPE_MAX_PATHS_PER_LIST + PV_EMIT_MAX_DEPS + \
      VCS_PACKAGE_RECIPE_MAX_DEFINES)
 #define PV_PROBE_ARGV_CAP (PV_COMPILE_ARGV_CAP + 4u)
@@ -1506,7 +1506,7 @@ static void pv_san_detail_from_stderr(const char *prefix,
  * pairs and NULL. */
 #define PV_LINK_ARGV_CAP \
     (2u * VCS_PACKAGE_RECIPE_MAX_PATHS_PER_LIST + PV_EMIT_MAX_DEPS * 4u + \
-     VCS_PACKAGE_RECIPE_MAX_LIBRARIES + 10u)
+     VCS_PACKAGE_RECIPE_MAX_LIBRARIES + 11u)
 
 struct pv_compile_args {
     const char *argv[PV_COMPILE_ARGV_CAP];
@@ -1656,6 +1656,10 @@ static size_t pv_compile_argv(struct pv_compile_args *store,
     store->argv[n++] = cc;
     store->argv[n++] = "-std=c23";
     store->argv[n++] = "-O1";
+#if defined(__linux__)
+    if (!sanitize && recipe->schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE)
+        store->argv[n++] = "-fPIE";
+#endif
     if (!pv_compile_platform_argv(store, &n) ||
         !pv_compile_options_argv(store, &n, sanitize, warning_fatal, src_root) ||
         !pv_compile_recipe_argv(store, &n, recipe, src_root, deps, dep_count))
@@ -5733,6 +5737,17 @@ static void pv_append_dep_archives_and_libs(
     }
 }
 
+static void pv_append_program_link_mode(const struct vcs_package_recipe *recipe,
+                                        const char *argv[], size_t *n)
+{
+#if defined(__linux__)
+    if (recipe->schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE)
+        argv[(*n)++] = "-static-pie";
+#else
+    (void)recipe; (void)argv; (void)n;
+#endif
+}
+
 static int pv_build_one_program(
     size_t pi, const char *cc, const char *cc_id, int variant,
     struct vcs_package_recipe *recipe, const char *src_root,
@@ -5797,6 +5812,7 @@ static int pv_build_one_program(
     snprintf(prog_bin, sizeof(prog_bin), "%s_%d_prog_%zu.bin",
              cc_id, variant, pi);
     largv[ln++] = cc;
+    pv_append_program_link_mode(recipe, largv, &ln);
     largv[ln++] = prog_obj;
     for (size_t o = 0; o < recipe->sources.count &&
                        o < sizeof(lobjs) / sizeof(lobjs[0]);
@@ -7123,6 +7139,14 @@ static int pv_main_run_pipeline(
     bool standard_profile, const uint8_t emit_lock_root[32],
     bool allow_testless_standard, bool emit_mode, struct pv_pipeline_out *po)
 {
+#if !defined(__linux__)
+    if (recipe->schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE) {
+        fprintf(stderr, "%s: static PIE programs require Linux\n", PV_LOG);
+        vcs_package_recipe_free(recipe);
+        vcs_package_manifest_free(manifest);
+        return 5;
+    }
+#endif
     const char *fast_cache_dir = *fast_cache_dir_io;
     int rc;
 

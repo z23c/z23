@@ -386,7 +386,15 @@ bool vcs_package_recipe_add_program(struct vcs_package_recipe *r,
     if (!recipe_strings_insert(&r->programs, path,
                                VCS_PACKAGE_RECIPE_MAX_PROGRAMS, err_out))
         return false;
-    r->schema_version = VCS_PACKAGE_RECIPE_VERSION_PROGRAMS;
+    if (r->schema_version != VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE)
+        r->schema_version = VCS_PACKAGE_RECIPE_VERSION_PROGRAMS;
+    return true;
+}
+
+bool vcs_package_recipe_set_static_pie(struct vcs_package_recipe *r)
+{
+    if (!r || !r->programs.count) return false;
+    r->schema_version = VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE;
     return true;
 }
 
@@ -404,16 +412,17 @@ void vcs_package_recipe_set_test_limits(struct vcs_package_recipe *r,
 
 /* ── validation ─────────────────────────────────────────────────────── */
 
-/* Schema version, the program list and its schema-2 coupling. */
+/* Schema version, the program list and its schema coupling. */
 static enum vcs_package_recipe_error recipe_validate_program_list(
     const struct vcs_package_recipe *recipe)
 {
     if (recipe->schema_version != VCS_PACKAGE_RECIPE_VERSION &&
-        recipe->schema_version != VCS_PACKAGE_RECIPE_VERSION_PROGRAMS)
+        recipe->schema_version != VCS_PACKAGE_RECIPE_VERSION_PROGRAMS &&
+        recipe->schema_version != VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE)
         return VCS_PACKAGE_RECIPE_ERR_SCHEMA_VERSION;
     /* One legal encoding per recipe: the program list exists exactly on
-     * schema 2, and schema 2 exists exactly for recipes with a program. */
-    if ((recipe->schema_version == VCS_PACKAGE_RECIPE_VERSION_PROGRAMS) !=
+     * schemas 2 or 3, and both require at least one program. */
+    if ((recipe->schema_version != VCS_PACKAGE_RECIPE_VERSION) !=
         (recipe->programs.count > 0))
         return VCS_PACKAGE_RECIPE_ERR_PROGRAM;
     if (recipe->programs.count > VCS_PACKAGE_RECIPE_MAX_PROGRAMS)
@@ -540,7 +549,7 @@ static size_t recipe_wire_bytes(const struct vcs_package_recipe *r)
            recipe_strings_wire_bytes(&r->include_dirs) +
            recipe_strings_wire_bytes(&r->defines) +
            2u + r->library_count + 1u + 4u + 8u +
-           (r->schema_version == VCS_PACKAGE_RECIPE_VERSION_PROGRAMS
+           (r->schema_version != VCS_PACKAGE_RECIPE_VERSION
                 ? recipe_strings_wire_bytes(&r->programs) : 0u);
 }
 
@@ -557,7 +566,7 @@ static bool recipe_strings_write(
 }
 
 /* Magic through the scalars, in wire order; the program list is written by
- * the caller only on schema 2. */
+ * the caller for schemas 2 and 3. */
 static bool recipe_write_fields(struct zcl_codec_writer *writer,
                                 const struct vcs_package_recipe *recipe)
 {
@@ -599,7 +608,7 @@ enum vcs_package_recipe_error vcs_package_recipe_serialize(
     struct zcl_codec_writer writer;
     zcl_codec_writer_init(&writer, wire, len);
     bool ok = recipe_write_fields(&writer, recipe);
-    if (ok && recipe->schema_version == VCS_PACKAGE_RECIPE_VERSION_PROGRAMS)
+    if (ok && recipe->schema_version != VCS_PACKAGE_RECIPE_VERSION)
         ok = recipe_strings_write(&writer, &recipe->programs);
     size_t written = 0;
     ok = ok && zcl_codec_writer_finish(&writer, &written) && written == len;
@@ -691,7 +700,8 @@ static enum vcs_package_recipe_error recipe_parse_header(
     if (!zcl_codec_read_u16le(reader, &version))
         return VCS_PACKAGE_RECIPE_ERR_WIRE_TRUNCATED;
     if (version != VCS_PACKAGE_RECIPE_VERSION &&
-        version != VCS_PACKAGE_RECIPE_VERSION_PROGRAMS)
+        version != VCS_PACKAGE_RECIPE_VERSION_PROGRAMS &&
+        version != VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE)
         return VCS_PACKAGE_RECIPE_ERR_SCHEMA_VERSION;
     *version_out = version;
     return VCS_PACKAGE_RECIPE_OK;
@@ -772,11 +782,11 @@ static enum vcs_package_recipe_error recipe_parse_fields(
         err = recipe_parse_libraries(reader, out);
     if (err == VCS_PACKAGE_RECIPE_OK)
         err = recipe_parse_scalars(reader, out);
-    /* Schema 2 carries its program list last; the entry grammar is checked
+    /* Schemas 2 and 3 carry their program list last; the entry grammar is checked
      * again by validate() below (the `app/` prefix rule is stricter than
      * the generic ".c" path rule the list reader applies). */
     if (err == VCS_PACKAGE_RECIPE_OK &&
-        version == VCS_PACKAGE_RECIPE_VERSION_PROGRAMS)
+        version != VCS_PACKAGE_RECIPE_VERSION)
         err = recipe_parse_strings(reader, &out->programs,
                                    VCS_PACKAGE_RECIPE_MAX_PROGRAMS, ".c",
                                    false);

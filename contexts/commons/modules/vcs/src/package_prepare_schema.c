@@ -137,7 +137,7 @@ bool prepare_meta_closed(const struct json_value *meta,
     static const char *const top_keys[] = {
         "schema", "name", "semver", "language", "license",
         "include_dir", "source_dir", "dependencies", "files",
-        "capabilities", "programs",
+        "capabilities", "programs", "program_link",
     };
     const char *unknown = prepare_first_unknown_key(
         meta, top_keys, sizeof(top_keys) / sizeof(top_keys[0]));
@@ -168,6 +168,11 @@ bool prepare_meta_closed(const struct json_value *meta,
      * the package name this shape check does not. */
     const struct json_value *programs = json_get(meta, "programs");
     if (!prepare_str_array_closed(programs))
+        return false;
+    const struct json_value *link = json_get(meta, "program_link");
+    if (link && (link->type != JSON_STR ||
+                 strcmp(json_get_str(link), "static-pie") != 0 ||
+                 !programs || !programs->num_children))
         return false;
     return true;
 }
