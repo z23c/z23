@@ -652,8 +652,13 @@ bool zcl_dev_proof_test_settle_child(const char *repo_root, const char *local,
  * Tests may arrange archive/metadata I/O boundary fixtures between the calls. */
 bool zcl_dev_proof_test_failure_attempt_prepare(const char *root,
     const char *local, const char *base, char *out, size_t out_len);
-bool zcl_dev_proof_test_worker_reset(const char *root, const char *local,
-    const char *base, const char *directory);
+enum zcl_dev_proof_test_identity { ZCL_TEST_ID_REFUSED = -1, ZCL_TEST_ID_UNKNOWN, ZCL_TEST_ID_BOUND };
+int zcl_dev_proof_test_worker_reset(const char *root, const char *local,
+    const char *base, const char *directory, const char *id);
+bool zcl_dev_proof_test_worker_publish(const char *root, const char *local,
+    const char *base, const char *directory, const char *id, bool break_binding,
+    struct zcl_dev_acceptance_receipt_v1 *receipt, int *state, unsigned *writes);
+void zcl_dev_proof_test_disappear_on_read(const char *attempt);
 bool zcl_dev_proof_test_evidence_phases(const char *phases, char *step, size_t len);
 bool zcl_dev_proof_test_receipt_binding(const char *root, const char *local,
     const char *base, const char *directory, const uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES]);

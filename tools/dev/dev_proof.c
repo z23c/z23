@@ -100,6 +100,8 @@
 static const char *proof_clang_runtime_path(void);
 #endif
 
+enum proof_worker_identity { PROOF_IDENTITY_REFUSED = -1, PROOF_IDENTITY_UNKNOWN, PROOF_IDENTITY_BOUND };
+
 struct proof_paths {
     char root[PATH_MAX];
     char cache[PATH_MAX];
@@ -124,6 +126,7 @@ struct proof_paths {
     char attempt[PATH_MAX];
     char attempt_token[192];
     char proof_attempt_id[65];
+    enum proof_worker_identity identity;
     char phases[PATH_MAX];
     int64_t attempt_worker;
     char warmstart[PATH_MAX];
@@ -1439,12 +1442,14 @@ static FILE *proof_attempt_phases_open(const struct proof_paths *paths, const ch
     return f;
 }
 
-static bool proof_receipt_binding_matches(const struct proof_paths *paths,
+enum proof_receipt_match { PROOF_RECEIPT_UNREADABLE = -1, PROOF_RECEIPT_DIFFERENT, PROOF_RECEIPT_MATCH };
+
+static enum proof_receipt_match proof_receipt_binding_matches(const struct proof_paths *paths,
     const char *leaf, const char *digest, char id[65])
 {
     char line[512];
     FILE *f = proof_attempt_phases_open(paths, leaf);
-    if (!f) return false;
+    if (!f) return PROOF_RECEIPT_UNREADABLE;
     bool first_ok = fgets(line, sizeof(line), f) &&
                     proof_attempt_id_parse(paths, leaf, line, id);
     unsigned matches = 0;
@@ -1453,15 +1458,35 @@ static bool proof_receipt_binding_matches(const struct proof_paths *paths,
         if (start && strncmp(line, "proof_receipt_sha3=", 19) == 0) {
             char expected[96];
             (void)snprintf(expected, sizeof(expected), "proof_receipt_sha3=%s\n", digest);
-            if (strcmp(line, expected)) { matches = 2; break; }
-            matches++;
+            if (strcmp(line, expected) || matches) matches = 2;
+            else matches = 1;
         }
         start = strchr(line, '\n') != NULL;
     }
-    bool ok = first_ok && !ferror(f) && matches == 1;
-    if (fclose(f) != 0) ok = false;
-    return ok;
+    bool readable = !ferror(f);
+    if (fclose(f) != 0) readable = false;
+    if (!readable) return PROOF_RECEIPT_UNREADABLE;
+    return first_ok && matches == 1 ? PROOF_RECEIPT_MATCH : PROOF_RECEIPT_DIFFERENT;
 }
+
+#if defined(ZCL_TESTING)
+static char dp_test_disappear_attempt[PATH_MAX];
+void zcl_dev_proof_test_disappear_on_read(const char *attempt)
+{
+    (void)snprintf(dp_test_disappear_attempt, sizeof(dp_test_disappear_attempt), "%s",
+                   attempt ? attempt : "");
+}
+
+static void dp_test_disappear(const struct proof_paths *paths, const char *leaf)
+{
+    char attempt[PATH_MAX], phases[PATH_MAX];
+    if (snprintf(attempt, sizeof(attempt), "%s/%s", paths->attempts, leaf) >= (int)sizeof(attempt) ||
+        strcmp(attempt, dp_test_disappear_attempt)) return;
+    dp_test_disappear_attempt[0] = 0;
+    if (snprintf(phases, sizeof(phases), "%s/phases.txt", attempt) < (int)sizeof(phases))
+        (void)unlink(phases);
+}
+#endif
 
 static void proof_passed_attempt_id(const struct proof_paths *paths,
     const struct zcl_dev_acceptance_receipt_v1 *receipt, char id[65])
@@ -1480,8 +1505,14 @@ static void proof_passed_attempt_id(const struct proof_paths *paths,
         struct dirent *entry = readdir(dir);
         if (!entry) { if (errno) ambiguous = true; break; }
         char candidate[65];
-        if (!proof_live_token_valid(paths, entry->d_name) ||
-            !proof_receipt_binding_matches(paths, entry->d_name, digest, candidate)) continue;
+        if (!proof_live_token_valid(paths, entry->d_name)) continue;
+#if defined(ZCL_TESTING)
+        dp_test_disappear(paths, entry->d_name);
+#endif
+        enum proof_receipt_match match =
+            proof_receipt_binding_matches(paths, entry->d_name, digest, candidate);
+        if (match == PROOF_RECEIPT_UNREADABLE) { ambiguous = true; break; }
+        if (match == PROOF_RECEIPT_DIFFERENT) continue;
         if (found[0]) { ambiguous = true; break; }
         memcpy(found, candidate, sizeof(found));
     }
@@ -1704,35 +1735,69 @@ static bool write_atomic(const char *path, const void *data, size_t size,
     return ok;
 }
 
-static bool proof_worker_reset_phases_try(const struct proof_paths *paths)
+static bool proof_attempt_record_write(const struct proof_paths *paths)
 {
-    if (!paths->phases[0]) return true;
+    const char *dash = strchr(paths->key, '-');
+    if (!dash || !proof_attempt_id_valid(paths->proof_attempt_id)) return false;
+    char line[512];
+    int n = snprintf(line, sizeof(line),
+        "step=attempt proof_attempt_id=%s attempt=%s local=%.*s base=%s\n",
+        paths->proof_attempt_id, paths->attempt_token, (int)(dash - paths->key),
+        paths->key, dash + 1);
+    return n > 0 && n < (int)sizeof(line) &&
+        write_atomic(paths->phases, line, (size_t)n, 0600) &&
+        platform_private_parent_flush(paths->attempt);
+}
+
+static enum proof_worker_identity proof_identity_unknown(const struct proof_paths *paths,
+                                                           const char *reason)
+{
+    fprintf(stderr, "proof worker: identity unknown for %s: %s errno=%d\n",
+            paths->phases, reason, errno);
+    return PROOF_IDENTITY_UNKNOWN;
+}
+
+static enum proof_worker_identity proof_identity_rewrite(const struct proof_paths *paths,
+                                                          const char *line, const char *reason)
+{
+    char id[65];
+    bool wrote = line ? write_atomic(paths->phases, line, strlen(line), 0600) &&
+                        platform_private_parent_flush(paths->attempt)
+                      : proof_attempt_record_write(paths);
+    if (!wrote || !proof_attempt_id_read(paths, paths->attempt_token, id) ||
+        strcmp(id, paths->proof_attempt_id))
+        return proof_identity_unknown(paths, reason);
+    return PROOF_IDENTITY_BOUND;
+}
+
+static enum proof_worker_identity proof_worker_reset_phases(const struct proof_paths *paths)
+{
+    if (!paths->phases[0]) return proof_identity_unknown(paths, "missing_path");
     int fd = open(paths->phases, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return errno == ENOENT;
-    if (!proof_private_regular(paths->phases)) { close(fd); errno = EACCES; return false; }
+    if (fd < 0)
+        return errno == ENOENT ? proof_identity_rewrite(paths, NULL, "missing") :
+                                 proof_identity_unknown(paths, "unreadable");
+    if (!proof_private_regular(paths->phases)) {
+        close(fd); errno = EACCES; return proof_identity_unknown(paths, "unsafe_record");
+    }
     FILE *f = fdopen(fd, "r");
-    if (!f) { close(fd); return false; }
+    if (!f) { close(fd); return proof_identity_unknown(paths, "unreadable"); }
     char line[512] = {0}, id[65];
     bool got = fgets(line, sizeof(line), f) != NULL;
     bool ok = !ferror(f);
     if (fclose(f) != 0) ok = false;
-    if (!ok) return false;
+    if (!ok) return proof_identity_unknown(paths, "read_failed");
     if (!got || strncmp(line, "step=attempt", 12) != 0)
-        return remove(paths->phases) == 0;
+        return proof_identity_rewrite(paths, NULL, "legacy");
     enum proof_attempt_binding binding =
         proof_attempt_id_parse_kind(paths, paths->attempt_token, line, id);
-    if (binding == PROOF_BINDING_INVALID) { errno = EINVAL; return false; }
-    if (binding == PROOF_BINDING_FOREIGN) return remove(paths->phases) == 0;
-    return write_atomic(paths->phases, line, strlen(line), 0600) &&
-           platform_private_parent_flush(paths->attempt);
-}
-
-static bool proof_worker_reset_phases(const struct proof_paths *paths)
-{
-    if (proof_worker_reset_phases_try(paths)) return true;
-    fprintf(stderr, "proof worker: phases reset failed for %s: errno=%d\n",
-            paths->phases, errno);
-    return false;
+    if (binding == PROOF_BINDING_INVALID) {
+        fprintf(stderr, "proof worker: corrupt identity record for %s\n", paths->phases);
+        return PROOF_IDENTITY_REFUSED;
+    }
+    if (binding == PROOF_BINDING_FOREIGN) return proof_identity_unknown(paths, "foreign");
+    if (strcmp(id, paths->proof_attempt_id)) return proof_identity_unknown(paths, "identity_mismatch");
+    return proof_identity_rewrite(paths, line, "rewrite_or_readback_failed");
 }
 
 static bool proof_request_body(const char *local, const char *base,
@@ -1767,22 +1832,14 @@ static bool proof_attempt_log_paths(struct proof_paths *attempt)
 static bool proof_attempt_id_create(struct proof_paths *paths)
 {
     uint8_t secret[16], digest[32];
-    const char *dash = strchr(paths->key, '-');
-    if (!dash || !zcl_random_secret_bytes(secret, sizeof(secret), "proof_attempt_id")) {
+    if (!zcl_random_secret_bytes(secret, sizeof(secret), "proof_attempt_id")) {
         fprintf(stderr, "proof attempt: entropy unavailable for %s\n", paths->attempt);
         return false;
     }
     hash_text("zcl.dev_proof.attempt.v1", secret, sizeof(secret), digest);
     memset(secret, 0, sizeof(secret));
     zcl_hex_encode(digest, sizeof(digest), paths->proof_attempt_id);
-    char line[512];
-    int n = snprintf(line, sizeof(line),
-        "step=attempt proof_attempt_id=%s attempt=%s local=%.*s base=%s\n",
-        paths->proof_attempt_id, paths->attempt_token, (int)(dash - paths->key),
-        paths->key, dash + 1);
-    if (n <= 0 || n >= (int)sizeof(line) ||
-        !write_atomic(paths->phases, line, (size_t)n, 0600) ||
-        !platform_private_parent_flush(paths->attempt)) {
+    if (!proof_attempt_record_write(paths)) {
         fprintf(stderr, "proof attempt: identity record write failed for %s\n", paths->attempt);
         return false;
     }
@@ -11494,6 +11551,10 @@ static void test_receipt_bind_helpers(
 static bool proof_receipt_binding_write(const struct proof_paths *paths,
                                         const uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES])
 {
+#if defined(ZCL_TESTING)
+    extern unsigned zcl_dev_proof_test_binding_write_count;
+    zcl_dev_proof_test_binding_write_count++;
+#endif
     char id[65], digest[65], line[96];
     uint8_t hash[32];
     if (!proof_attempt_id_read(paths, paths->attempt_token, id) ||
@@ -11502,28 +11563,49 @@ static bool proof_receipt_binding_write(const struct proof_paths *paths,
     zcl_hex_encode(hash, sizeof(hash), digest);
     int n = snprintf(line, sizeof(line), "proof_receipt_sha3=%s\n", digest);
     if (n <= 0 || n >= (int)sizeof(line)) return false;
-    int fd = open(paths->phases, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
     struct stat st;
-    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-        !(st.st_mode & (S_IWGRP | S_IWOTH)) &&
-        write_all(fd, line, (size_t)n) && fsync(fd) == 0;
-    if (close(fd) != 0) ok = false;
-    if (!ok) fprintf(stderr, "proof attempt: receipt binding write failed for %s: errno=%d\n",
-                     paths->phases, errno);
+    if (lstat(paths->phases, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) || st.st_size < 0 ||
+        st.st_size > 16 * 1024 * 1024) return false;
+    size_t size = (size_t)st.st_size;
+    uint8_t *body = zcl_malloc(size + (size_t)n, "proof receipt binding");
+    if (!body) return false;
+    bool ok = read_exact_file(paths->phases, body, size);
+    if (ok) {
+        memcpy(body + size, line, (size_t)n);
+        /* A failed write, fsync or close leaves the original unbound file. */
+        ok = write_atomic(paths->phases, body, size + (size_t)n, 0600);
+    }
+    free(body);
     return ok;
+}
+
+#if defined(ZCL_TESTING)
+unsigned zcl_dev_proof_test_binding_write_count;
+#endif
+
+static void proof_receipt_binding_advisory(const struct proof_paths *paths,
+                                           const uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES])
+{
+    if (paths->identity == PROOF_IDENTITY_BOUND) {
+        if (proof_receipt_binding_write(paths, wire)) return;
+        fprintf(stderr, "proof attempt: receipt identity unknown for %s: binding_write_failed errno=%d\n",
+                paths->phases, errno);
+        return;
+    }
+    fprintf(stderr, "proof attempt: receipt identity unknown for %s: worker_unbound\n", paths->phases);
 }
 
 static bool proof_receipt_publish(const struct proof_paths *paths,
                                   struct zcl_dev_acceptance_receipt_v1 *receipt)
 {
     uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
-    return proof_lease_current(paths) &&
-           zcl_dev_proof_receipt_child_set_root(receipt, receipt->child_set_root) &&
-           zcl_dev_proof_receipt_seal(receipt) &&
-           zcl_dev_proof_receipt_serialize(receipt, wire) &&
-           proof_receipt_binding_write(paths, wire) &&
-           proof_write_if_current(paths, paths->receipt, wire, sizeof(wire), 0400);
+    if (!proof_lease_current(paths) ||
+        !zcl_dev_proof_receipt_child_set_root(receipt, receipt->child_set_root) ||
+        !zcl_dev_proof_receipt_seal(receipt) ||
+        !zcl_dev_proof_receipt_serialize(receipt, wire)) return false;
+    proof_receipt_binding_advisory(paths, wire);
+    return proof_write_if_current(paths, paths->receipt, wire, sizeof(wire), 0400);
 }
 
 static bool receipt_store(const struct proof_paths *paths,
@@ -15530,13 +15612,14 @@ static bool proof_worker_generation(const struct proof_paths *paths,
                                     struct dp_docs_fresh_run *docs,
                                     char *why, size_t why_len);
 
-static bool proof_worker(const struct proof_paths *paths,
+static bool proof_worker(struct proof_paths *paths,
                          const char *local, const char *base,
                          struct platform_ram_scratch_lease *ram_lease,
                          int64_t queue_lock_wait_ms,
                          char *why, size_t why_len)
 {
-    if (!proof_worker_reset_phases(paths)) {
+    paths->identity = proof_worker_reset_phases(paths);
+    if (paths->identity == PROOF_IDENTITY_REFUSED) {
         proof_why(why, why_len, "proof_phases_reset_failed");
         return false;
     }
@@ -16391,12 +16474,37 @@ static bool dp_test_failure_attempt_fill(const char *root, const char *local,
            proof_attempt_log_paths(paths);
 }
 
-bool zcl_dev_proof_test_worker_reset(const char *root, const char *local,
-    const char *base, const char *directory)
+int zcl_dev_proof_test_worker_reset(const char *root, const char *local,
+    const char *base, const char *directory, const char *id)
 {
     struct proof_paths paths;
-    return dp_test_failure_attempt_fill(root, local, base, directory, &paths) &&
-           proof_worker_reset_phases(&paths);
+    if (!id || !dp_test_failure_attempt_fill(root, local, base, directory, &paths))
+        return PROOF_IDENTITY_REFUSED;
+    (void)snprintf(paths.proof_attempt_id, sizeof(paths.proof_attempt_id), "%s", id);
+    return proof_worker_reset_phases(&paths);
+}
+
+bool zcl_dev_proof_test_worker_publish(const char *root, const char *local,
+    const char *base, const char *directory, const char *id, bool break_binding,
+    struct zcl_dev_acceptance_receipt_v1 *receipt, int *state, unsigned *writes)
+{
+    struct proof_paths paths;
+    if (!id || !receipt || !state || !writes ||
+        !dp_test_failure_attempt_fill(root, local, base, directory, &paths)) return false;
+    (void)snprintf(paths.proof_attempt_id, sizeof(paths.proof_attempt_id), "%s", id);
+    paths.identity = proof_worker_reset_phases(&paths);
+    *state = paths.identity;
+    if (paths.identity == PROOF_IDENTITY_REFUSED || !proof_lease_publish(&paths)) return false;
+    if (break_binding && chmod(paths.phases, 0660) != 0) {
+        proof_lease_release(&paths);
+        return false;
+    }
+    zcl_dev_proof_test_binding_write_count = 0;
+    bool ok = receipt_store(&paths, receipt);
+    *writes = zcl_dev_proof_test_binding_write_count;
+    if (break_binding && chmod(paths.phases, 0600) != 0) ok = false;
+    proof_lease_release(&paths);
+    return ok;
 }
 
 bool zcl_dev_proof_test_receipt_binding(const char *root, const char *local,
@@ -16457,7 +16565,7 @@ bool zcl_dev_proof_test_settle_child(const char *repo_root, const char *local,
 }
 #endif
 
-static bool proof_worker_run(const struct proof_paths *paths,
+static bool proof_worker_run(struct proof_paths *paths,
                              const char *local, const char *base,
                              int64_t queue_lock_wait_ms,
                              char *why, size_t why_len)
