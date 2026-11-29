@@ -3024,6 +3024,57 @@ static int hg_manual_case(void)
     dlx_restore();
     return failures;
 }
+
+static int hg_held_train_head_case(void)
+{
+    int failures = 0;
+    TEST("held-green 10: a held formed train head stays in flight until release") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        struct dl_row head, member, after_head, after_member;
+        char second[64], detail[512];
+        dlx_isolate("held_green_train_head");
+        ASSERT(dlx_rig_make(&rig, "held_green_train_head_rig"));
+        ASSERT(dlx_qp_branch(&rig, "held-head-member", "member.txt", "member\n",
+                             NULL, NULL, second));
+        ASSERT(setenv("ZCL_LAND_TRAIN_WIDTH", "2", 1) == 0);
+        ASSERT(setenv("ZCL_LAND_PROOF_STUB", "running", 1) == 0);
+        ASSERT(setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1) == 0);
+        ASSERT(dlx_qp_submit(&rig, rig.tip, 1)); ASSERT(dlx_qp_submit(&rig, second, 2));
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "started");
+        ASSERT_EQ(dlx_int(&c, "seq"), 1); ASSERT_EQ(dlx_int(&c, "train_members"), 1);
+        dlx_end(&c);
+        ASSERT(hg_row(1, &head)); ASSERT(hg_row(2, &member));
+        ASSERT_STR_EQ(head.state, "inflight"); ASSERT_STR_EQ(head.phase, "prove");
+        ASSERT_STR_EQ(head.train_group, ""); ASSERT(head.train_commit[0]);
+        ASSERT_STR_EQ(member.state, "queued"); ASSERT(member.train_commit[0]);
+        ASSERT_STR_EQ(member.proof_intent, head.proof_intent);
+        ASSERT(hg_action("hold", 1)); setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
+        ASSERT(dlx_drive_seq(&c, 1));
+        ASSERT_STR_EQ(dlx_str(&c, "outcome"), "refused");
+        ASSERT(!dlx_ok(&c)); ASSERT_STR_EQ(dlx_err_code(&c), "DRIVE_REFUSED");
+        ASSERT(strstr(dlx_str(&c, "reason"), "PUBLICATION_HELD") != NULL);
+        dlx_end(&c);
+        ASSERT(hg_row(1, &after_head)); ASSERT(hg_row(2, &after_member));
+        ASSERT_STR_EQ(after_head.state, "inflight"); ASSERT_STR_EQ(after_head.phase, head.phase);
+        ASSERT(after_head.publication_hold); ASSERT_STR_EQ(after_head.proof_intent, head.proof_intent);
+        ASSERT_STR_EQ(after_member.state, "queued"); ASSERT(after_member.train_commit[0]);
+        ASSERT_STR_EQ(after_member.proof_intent, head.proof_intent);
+        ASSERT_STR_EQ(after_member.train_commit, member.train_commit);
+        ASSERT(hg_action("release", 1));
+        dlx_begin(&c, "drive"); (void)json_push_kv_int(&c.input, "max_rows", 2);
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "rows_landed"), 2);
+        ASSERT_STR_EQ(dlx_str(&c, "outcome"), "landed"); dlx_end(&c);
+        ASSERT(dlx_qp_outcome(rig.tip, "landed", detail, sizeof(detail)));
+        ASSERT(dlx_qp_outcome(second, "landed", detail, sizeof(detail)));
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
 #endif
 
 static int dlx_held_green_cases(void)
@@ -3031,7 +3082,8 @@ static int dlx_held_green_cases(void)
 #if !defined(_WIN32)
     return hg_batch_park_case() + hg_idle_case() + hg_release_same_case() +
         hg_release_moved_case() + hg_cancel_case() + hg_train_case() +
-        hg_idempotent_case() + hg_release_race_case() + hg_manual_case();
+        hg_idempotent_case() + hg_release_race_case() + hg_manual_case() +
+        hg_held_train_head_case();
 #else
     return 0;
 #endif

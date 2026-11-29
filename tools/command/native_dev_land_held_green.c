@@ -20,6 +20,8 @@ struct dlhg_request {
     bool found;
 };
 
+/* A formed train's members remain bound to the head's proof pair.
+ * Parking its head would free the slot while those members are still bound. */
 static int dlhg_park_rows(struct dl_row *rows, size_t n, void *context)
 {
     struct dlhg_request *req = context;
@@ -27,7 +29,8 @@ static int dlhg_park_rows(struct dl_row *rows, size_t n, void *context)
         struct dl_row *r = &rows[i];
         if (r->seq != req->seq || strcmp(r->state, "inflight") != 0 ||
             strcmp(r->phase, "prove") != 0 || !r->publication_hold ||
-            strcmp(r->local, req->local) != 0 || strcmp(r->base, req->base) != 0)
+            strcmp(r->local, req->local) != 0 || strcmp(r->base, req->base) != 0 ||
+            dl_train_formed(r))
             continue;
         (void)snprintf(r->state, sizeof(r->state), "queued");
         (void)snprintf(r->phase, sizeof(r->phase), "%s", DLHG_PHASE);

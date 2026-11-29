@@ -1811,6 +1811,8 @@ When a driven held row's exact proof passes, it is parked as `held_green`
 and skipped while other rows proceed. Release returns it to `rebase` in queue
 order: the existing proof is reused if main is unchanged, otherwise the row
 is rebased and proven again.
+A train head with recorded members is not parked and holds the in-flight slot
+until released or cancelled.
 <!-- claim: symbol-present dlhg_park tools/command/native_dev_land_held_green.c # park a held row after its exact proof passes -->
 The steer object names the row the next step would pick in that same order.
 Hold changes are reflected in the next status, subject to in-flight precedence.
