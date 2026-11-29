@@ -2426,12 +2426,15 @@ ZCL_COMMAND_READY_READ(
     "screen. With seq (what submit returned), else tip (the submitted commit, "
     "at least 12 hex), else note, the reply adds mine {seq, where: "
     "queued|in_flight|outcome|unknown, state, hint} and lists that outcome "
-    "row first, however many rows landed since. With poll=true the reply is "
+    "row first, however many rows landed since. With seq and details=true, "
+    "queued_ancestors lists other live rows whose submitted tips are ancestors, "
+    "using at most 64 per-row comparisons and 500 ms; missing objects, "
+    "timeouts and exhausted budgets report unknown. With poll=true the reply is "
     "only {leaf, queued_count, in_flight {seq, phase, elapsed_s}, mine, "
     "incident}, a few hundred bytes for a poller. With seq and unit_dir, mine.attempt_usage "
     "reads the retained engine receipts for that landed sequence. Unreported counters are null.", 65536,
     "land,status,queue,proof,hold",
-    "zcl.land_status_input.v1", "zcl.land.v1", "json,seq,tip,note,poll,unit_dir", "",
+    "zcl.land_status_input.v1", "zcl.land.v1", "json,seq,tip,note,poll,unit_dir,details", "",
     "z23-dev dev land status",
     ZCL_COMMAND_LAYER_DEV, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_PERSISTENT,

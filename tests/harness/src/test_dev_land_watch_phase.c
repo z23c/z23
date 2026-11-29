@@ -1952,6 +1952,123 @@ int test_dev_land_gate_diagnostic_window(void)
 #endif
 
 #if !defined(_WIN32)
+/* Real Git ancestry, including an unrelated sibling and unavailable objects. */
+static int dlx_status_ancestor_bound_case(const char *land)
+{
+    int failures = 0;
+    struct dlx_call c;
+    const struct json_value *result;
+    TEST("land status: non-live target and bounded comparisons") {
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 999));
+        ASSERT(json_push_kv_bool(&c.input, "details", true));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        result = json_get(&c.reply.data, "queued_ancestors");
+        ASSERT(result && strcmp(json_get_str(json_get(result, "reason")), "target not live") == 0);
+        dlx_end(&c);
+        char path[1200], row[16384];
+        size_t row_len = 0;
+        ASSERT(snprintf(path, sizeof(path), "%s/queue.jsonl", land) > 0);
+        ASSERT(dlx_slurp(path, row, sizeof(row) - 1, &row_len));
+        row[row_len] = '\0';
+        char *end = strchr(row, '\n');
+        char *seq = strstr(row, "\"seq\":1");
+        ASSERT(end && seq && seq < end);
+        end[1] = '\0';
+        FILE *queue = fopen(path, "a");
+        ASSERT(queue);
+        for (int i = 4; i < 70; ++i)
+            ASSERT(fprintf(queue, "%.*s\"seq\":%d%s", (int)(seq - row), row, i, seq + 7) > 0);
+        ASSERT(fclose(queue) == 0);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 2));
+        ASSERT(json_push_kv_bool(&c.input, "details", true));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        result = json_get(&c.reply.data, "queued_ancestors");
+        ASSERT(result && strcmp(json_get_str(json_get(result, "status")), "unknown") == 0);
+        ASSERT(strcmp(json_get_str(json_get(result, "reason")), "comparison budget exhausted") == 0);
+        dlx_end(&c);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int dlx_status_ancestor_case(void)
+{
+    int failures = 0;
+    struct dlx_rig rig;
+    struct dlx_call c;
+    char later[64], sibling[64], land[1100], wt[1200];
+    TEST("land status: only an explicit seq gets checked queued ancestors") {
+        dlx_isolate("status_ancestors");
+        ASSERT(dlx_rig_make(&rig, "status_ancestors_rig"));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        dlx_submit(&c, &rig, rig.tip);
+        ASSERT(dlx_run(&c));
+        ASSERT(dlx_ok(&c));
+        ASSERT(dlx_int(&c, "seq") == 1);
+        dlx_end(&c);
+        ASSERT(dlx_commit(rig.clone, "later.txt", "later\n", later));
+        dlx_submit(&c, &rig, later);
+        ASSERT(dlx_run(&c) && dlx_ok(&c) && dlx_int(&c, "seq") == 2);
+        dlx_end(&c);
+        const char *branch[] = { "checkout", "--quiet", "-B", "sibling", "origin/main", NULL };
+        ASSERT(dlx_git(rig.clone, branch) == 0);
+        ASSERT(dlx_commit(rig.clone, "sibling.txt", "sibling\n", sibling));
+        dlx_submit(&c, &rig, sibling);
+        ASSERT(dlx_run(&c) && dlx_ok(&c) && dlx_int(&c, "seq") == 3);
+        dlx_end(&c);
+        dlx_landdir(land, sizeof(land));
+        ASSERT(snprintf(wt, sizeof(wt), "%s/wt", land) > 0);
+        ASSERT(symlink(rig.clone, wt) == 0);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 2));
+        ASSERT(dlx_run(&c));
+        ASSERT(dlx_ok(&c));
+        ASSERT(json_get(&c.reply.data, "queued_ancestors") == NULL);
+        dlx_end(&c);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 2));
+        ASSERT(json_push_kv_bool(&c.input, "details", true));
+        ASSERT(dlx_run(&c));
+        ASSERT(dlx_ok(&c));
+        const struct json_value *result = json_get(&c.reply.data, "queued_ancestors");
+        const struct json_value *found = json_get(result, "rows");
+        ASSERT(result && strcmp(json_get_str(json_get(result, "status")), "complete") == 0);
+        ASSERT(found && json_size(found) == 1 && json_get_int(json_get(json_at(found, 0), "seq")) == 1);
+        dlx_end(&c);
+        ASSERT(unlink(wt) == 0);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 2));
+        ASSERT(json_push_kv_bool(&c.input, "details", true));
+        ASSERT(dlx_run(&c));
+        ASSERT(dlx_ok(&c));
+        result = json_get(&c.reply.data, "queued_ancestors");
+        ASSERT(result && strcmp(json_get_str(json_get(result, "status")), "unknown") == 0);
+        ASSERT(strcmp(json_get_str(json_get(result, "reason")), "repository unavailable") == 0);
+        dlx_end(&c);
+        ASSERT(symlink(rig.clone, wt) == 0);
+        dlx_begin_status(&c);
+        ASSERT(json_push_kv_int(&c.input, "seq", 2));
+        ASSERT(json_push_kv_bool(&c.input, "details", true));
+        ASSERT(dlx_run(&c));
+        ASSERT(dlx_ok(&c));
+        result = json_get(&c.reply.data, "queued_ancestors");
+        ASSERT(result && strcmp(json_get_str(json_get(result, "status")), "complete") == 0);
+        dlx_end(&c);
+        failures += dlx_status_ancestor_bound_case(land);
+        dlx_begin_status(&c);
+        ASSERT(dlx_run(&c));
+        ASSERT(dlx_ok(&c));
+        ASSERT(json_get(&c.reply.data, "queued_ancestors") == NULL);
+        dlx_end(&c);
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
 int test_dev_land_status_observation(void)
 {
     int failures = 0;
@@ -1991,6 +2108,7 @@ int test_dev_land_status_observation(void)
     } _test_next:;
     if (opened) dlx_end(&call);
     dlx_restore();
+    failures += dlx_status_ancestor_case();
     return failures;
 }
 #endif

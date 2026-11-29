@@ -5591,6 +5591,107 @@ static void dl_status_read_failure(struct zcl_command_reply *reply,
     }
 }
 
+/* One bounded, read-only comparison in the existing landing object store. */
+static int dl_status_ancestor_probe(const struct dl_dirs *d,
+                                    const struct dl_row *row,
+                                    const struct dl_row *target,
+                                    int timeout_ms)
+{
+    const char *args[] = { "--no-replace-objects", "merge-base", "--is-ancestor",
+                           row->tip, target->tip, NULL };
+    return dl_git(d->wt, args, NULL, 0, timeout_ms);
+}
+
+static bool dl_status_ancestor_record(struct json_value *rows,
+                                      const struct dl_row *row)
+{
+    struct json_value item;
+    json_init(&item);
+    json_set_object(&item);
+    if (!json_push_kv_int(&item, "seq", row->seq) ||
+        !json_push_kv_str(&item, "tip", row->tip) ||
+        !json_push_kv_str(&item, "state", row->state)) {
+        json_free(&item);
+        return false;
+    }
+    bool added = json_push_back(rows, &item);
+    json_free(&item);
+    return added;
+}
+
+static const struct dl_row *dl_status_ancestor_target(const struct dl_row *rows,
+    size_t nrows, const struct dlsc_hit *hit)
+{
+    enum dlsc_where where = dlsc_hit_where(hit);
+    if (where != DLSC_QUEUED && where != DLSC_IN_FLIGHT) return NULL;
+    for (size_t i = 0; i < nrows; ++i)
+        if (rows[i].seq == hit->seq &&
+            (!strcmp(rows[i].state, "queued") || !strcmp(rows[i].state, "inflight")))
+            return &rows[i];
+    return NULL;
+}
+
+static const char *dl_status_ancestor_scan(const struct dl_dirs *d,
+    const struct dl_row *rows, size_t nrows, const struct dl_row *target,
+    struct json_value *found, size_t *checked, int64_t start, bool *ok)
+{
+    for (size_t i = 0; i < nrows; ++i) {
+        const struct dl_row *row = &rows[i];
+        if (row->seq == target->seq ||
+            (strcmp(row->state, "queued") && strcmp(row->state, "inflight")) ||
+            !strcmp(row->tip, target->tip)) continue;
+        int64_t now = platform_time_monotonic_ms();
+        if (now < start) return "clock unavailable";
+        int64_t remaining = 500 - (now - start);
+        if (*checked == 64 || remaining <= 0) return "comparison budget exhausted";
+        if (!dl_sha_ok(row->tip)) return "queued tip unavailable";
+        int rc = dl_status_ancestor_probe(d, row, target, remaining < 100 ? (int)remaining : 100);
+        ++*checked;
+        if (rc == 0 && !dl_status_ancestor_record(found, row)) { *ok = false; return ""; }
+        if (rc != 0 && rc != 1) return "ancestry unavailable";
+    }
+    return "";
+}
+
+static const char *dl_status_ancestor_ready(const struct dl_dirs *d,
+    const struct dl_row *target, int64_t start)
+{
+    struct stat st;
+    if (!target) return "target not live";
+    if (!dl_sha_ok(target->tip)) return "target tip unavailable";
+    if (stat(d->wt, &st) != 0 || !S_ISDIR(st.st_mode)) return "repository unavailable";
+    if (start <= 0) return "clock unavailable";
+    if (dl_status_ancestor_probe(d, target, target, 100) != 0)
+        return "target object or repository unavailable";
+    return "";
+}
+
+/* Extra ancestry comparisons are opt-in; incomplete work stays unknown. */
+static bool dl_status_ancestors(struct json_value *data, const struct dl_dirs *d,
+    const struct dl_row *rows, size_t nrows, const struct dlsc_hit *hit,
+    const struct zcl_command_request *req)
+{
+    const struct json_value *details = req && req->input ? json_get(req->input, "details") : NULL;
+    if (!hit->seq || !details || details->type != JSON_BOOL || !json_get_bool(details)) return true;
+    const struct dl_row *target = dl_status_ancestor_target(rows, nrows, hit);
+    struct json_value object, found;
+    json_init(&object); json_set_object(&object);
+    json_init(&found); json_set_array(&found);
+    const char *reason = "";
+    size_t checked = 0;
+    bool ok = true;
+    int64_t start = platform_time_monotonic_ms();
+    reason = dl_status_ancestor_ready(d, target, start);
+    if (!reason[0]) reason = dl_status_ancestor_scan(d, rows, nrows, target, &found, &checked, start, &ok);
+    ok = ok && json_push_kv_str(&object, "status", reason[0] ? "unknown" : "complete") &&
+         json_push_kv_str(&object, "reason", reason) &&
+         json_push_kv_int(&object, "comparisons", (int64_t)checked) &&
+         json_push_kv(&object, "rows", &found) &&
+         json_push_kv(data, "queued_ancestors", &object);
+    json_free(&found); json_free(&object);
+    return ok;
+}
+
 static void dl_status_hit_begin(struct dlsc_hit *hit,
                                  const struct zcl_command_request *req,
                                  const struct dl_row *rows, size_t nrows)
@@ -5670,6 +5771,8 @@ render_done:
         !dl_status_push_result(reply, &queued, &inflight, &outcomes,
                                have_inflight, want_json, main_red, n_red, nlast, screen, &hit,
                                rows, nrows, want_brief))
+        goto fail;
+    if (!dl_status_ancestors(&reply->data, &d, rows, nrows, &hit, req))
         goto fail;
     free(rows);
     json_free(&queued);
