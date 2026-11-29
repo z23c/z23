@@ -41,7 +41,7 @@ Before publishing a joinable beta16 network, qualify zero-fee relay, block appli
 From a build-ready checkout, run the registered groups for signal counting, rule selection and shielded authorization. The signed five-coin vector exercises the cryptography independently of live wallet funding. [Five-coin vector](../../tests/fixtures/ironwood/holder-five-output-only.v6)
 
 ```sh
-make t-fast ONLY=miner_signal_round,miner_signal_catalog,research_rules,research_rules_gate,ironwood_bundle_auth
+make t-fast-exact ONLY=miner_signal_round,miner_signal_catalog,research_rules,research_rules_gate,ironwood_bundle_auth
 ```
 
 <!-- claim: symbol-present ironwood_bundle_auth tools/dev/test_group_catalog.def # registered mixed-pool authorization check -->
