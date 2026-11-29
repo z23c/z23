@@ -11,6 +11,7 @@
 #include "test/test_dev_land_common.h"
 #include "platform/private_file.h"
 #include "command/native_submit_claim_guard.h"
+#include "command/native_dev_land_internal.h"
 
 #if !defined(_WIN32)
 #include <poll.h>
@@ -691,6 +692,36 @@ _test_next:;
     return failures;
 }
 
+/* Run the non-stub prepare against a disposable clone. Using its own tip as
+ * base keeps the pair identical and isolates the real Tor seeding step. */
+static bool dlx_seed_refused(const struct dlx_rig *rig, const char *source, const char *reason)
+{
+    struct dl_dirs dirs = {0};
+    struct dl_row row = {0};
+    char why[256] = "";
+    snprintf(dirs.wt, sizeof(dirs.wt), "%s", rig->clone);
+    snprintf(row.tip, sizeof(row.tip), "%s", rig->tip);
+    snprintf(row.worktree, sizeof(row.worktree), "%s", source);
+    return dl_rebase(&dirs, &row, rig->tip, why, sizeof(why)) == -1 && strstr(why, reason) != NULL;
+}
+
+static bool dlx_tor_seed_reasons(const struct dlx_rig *rig)
+{
+    const char *home = getenv("HOME");
+    char *saved = home ? strdup(home) : NULL;
+    char missing[720];
+    snprintf(missing, sizeof(missing), "%s/missing-source", rig->clone);
+    if (home && !saved) return false;
+    unsetenv("ZCL_LAND_PROOF_STUB");
+    bool ok = setenv("HOME", rig->clone, 1) == 0 &&
+        dlx_seed_refused(rig, "/", "landing_source_worktree_outside_receiver_scope:") &&
+        dlx_seed_refused(rig, missing, "landing_source_worktree_unavailable:") &&
+        dlx_seed_refused(rig, rig->clone, "landing_worktree_gitlink_failed:");
+    if (saved) { setenv("HOME", saved, 1); free(saved); }
+    else unsetenv("HOME");
+    return ok;
+}
+
 int dlx_case_tor_gitlink(void)
 {
     int failures = 0;
@@ -757,6 +788,7 @@ int dlx_case_tor_gitlink(void)
                        wt);
         ASSERT(!dlx_file_exists(check));
         dlx_end(&c);
+        ASSERT(dlx_tor_seed_reasons(&rig));
         unsetenv("ZCL_LAND_DEPS_TEST_FORCE");
         dlx_restore();
         PASS();

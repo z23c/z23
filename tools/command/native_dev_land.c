@@ -722,18 +722,21 @@ static bool dl_worktree_under_checkout(const char *wt)
 
 /* Availability and local path authority are execution preconditions, not
  * reasons to forget an admitted request when another checkout reads it. */
-static bool dl_worktree_ok(const char *wt)
+static const char *dl_worktree_source_error(const char *wt)
 {
     struct stat st;
-    if (!dl_worktree_shape_ok(wt))
-        return false;
-    if (!wt || !wt[0])
-        return true;
+    if (!wt || !wt[0] || !dl_worktree_shape_ok(wt))
+        return "landing_source_worktree_invalid: supply an absolute checkout path";
     if (stat(wt, &st) != 0 || !S_ISDIR(st.st_mode))
-        return false;
-    if (dl_worktree_under_home(wt))
-        return true;
-    return dl_worktree_under_checkout(wt);
+        return "landing_source_worktree_unavailable: the checkout directory is missing or inaccessible";
+    if (!dl_worktree_under_home(wt) && !dl_worktree_under_checkout(wt))
+        return "landing_source_worktree_outside_receiver_scope: use a checkout under the receiver's HOME or its checkout parent";
+    return NULL;
+}
+
+static bool dl_worktree_ok(const char *wt)
+{
+    return !wt || !wt[0] || !dl_worktree_source_error(wt);
 }
 
 static bool dl_worktree_present(const char *wt)
@@ -751,14 +754,6 @@ static bool dl_worktree_file(const char *wt, const char *relative,
     return n >= 0 && (size_t)n < cap;
 }
 #endif
-
-static bool dl_tor_source_config(const char *wt, char *out, size_t cap)
-{
-    if (!dl_worktree_present(wt))
-        return false;
-    int n = snprintf(out, cap, "submodule.vendor/tor.url=%s/vendor/tor", wt);
-    return n >= 0 && (size_t)n < cap;
-}
 
 static bool dl_hold_field(const struct json_value *doc, bool *hold)
 {
@@ -6521,10 +6516,16 @@ int dl_rebase(const struct dl_dirs *d, struct dl_row *row,
             "submodule", "update", "--init", "--no-fetch", "--",
             "vendor/tor", NULL
         };
-        if (!dl_tor_source_config(row->worktree, cfg, sizeof(cfg)) ||
-            dl_git(d->wt, gl, buf, sizeof(buf), DL_GIT_TIMEOUT_MS) != 0) {
-            (void)snprintf(why, why_cap, "%s",
-                           "landing_worktree_gitlink_failed");
+        const char *reason = dl_worktree_source_error(row->worktree);
+        if (reason) {
+            (void)snprintf(why, why_cap, "%s", reason);
+            return -1;
+        }
+        /* row->worktree is bounded to 4096 bytes by its storage. */
+        (void)snprintf(cfg, sizeof(cfg), "submodule.vendor/tor.url=%s/vendor/tor", row->worktree);
+        if (dl_git(d->wt, gl, buf, sizeof(buf), DL_GIT_TIMEOUT_MS) != 0) {
+            (void)snprintf(why, why_cap, "%s", "landing_worktree_gitlink_failed: "
+                           "verify the submitting checkout has the pinned vendor/tor submodule initialized");
             return -1;
         }
     }
