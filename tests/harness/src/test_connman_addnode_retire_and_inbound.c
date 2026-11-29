@@ -564,14 +564,14 @@ static void relay_reorg_before_recheck(void *ctx)
     zcl_mutex_unlock(&f->ms->cs_main);
 }
 
-static bool check_private_relay_reorg_child(void)
+static bool check_private_relay_reorg_child(enum chain_research_profile profile)
 {
     const struct active_chain_authority authority = {
         .get_height = relay_test_authority_height,
         .is_authoritative = relay_test_authoritative,
     };
     active_chain_register_authority(&authority);
-    if (!chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD)) return false;
+    if (!chain_research_profile_select(profile)) return false;
     struct main_state ms;
     main_state_init(&ms);
     struct chain_activation_controller ctl = { .ms = &ms, .params = chain_params_get() };
@@ -596,13 +596,32 @@ static bool check_private_relay_reorg_child(void)
         struct p2p_node *peer = add_test_peer(&cm, 203, 0, 113, 9,
                                                PEER_HANDSHAKE_COMPLETE,
                                                false, false);
-        bool withheld = peer && !private_applied_relay_check(&ctl, &cm) &&
+        const struct chain_research_descriptor *other = chain_research_profile_get(
+            profile == CHAIN_RESEARCH_IRONWOOD ? CHAIN_RESEARCH_IRONWOOD_RELEASE2 : CHAIN_RESEARCH_IRONWOOD);
+        const struct chain_params *selected = ctl.params;
+        private_applied_relay_test_evidence(true);
+        ctl.params = other ? other->chain : NULL;
+        bool mismatched = other && private_applied_relay_check(&ctl, &cm) &&
+                          peer && peer->inventory_to_send_count == 0;
+        ctl.params = selected;
+        const struct chain_params *network = cm.params;
+        cm.params = other ? other->chain : NULL;
+        mismatched = mismatched && !private_applied_relay_check(&ctl, &cm) &&
+                     peer->inventory_to_send_count == 0;
+        cm.params = network;
+        private_applied_relay_test_evidence(false);
+        bool withheld = mismatched && !private_applied_relay_check(&ctl, &cm) &&
                         peer->inventory_to_send_count == 0;
         struct relay_reorg_fixture f = { &ms, &replacement, false };
         private_applied_relay_test_evidence(true);
         private_applied_relay_test_before_recheck(relay_reorg_before_recheck, &f);
         ok = withheld && !private_applied_relay_check(&ctl, &cm) && f.moved &&
              peer->inventory_to_send_count == 0;
+        private_applied_relay_test_before_recheck(NULL, NULL);
+        ok = ok && private_applied_relay_check(&ctl, &cm) &&
+             peer->inventory_to_send_count == 1 &&
+             uint256_eq(&peer->inventory_to_send[0].hash, &replacement.hashBlock) &&
+             private_applied_relay_check(&ctl, &cm) && peer->inventory_to_send_count == 1;
         private_applied_relay_reset();
         connman_free(&cm);
     }
@@ -611,11 +630,11 @@ static bool check_private_relay_reorg_child(void)
     return ok;
 }
 
-static bool check_private_relay_reorg(void)
+static bool check_private_relay_reorg(enum chain_research_profile profile)
 {
     pid_t child = fork();
     if (child < 0) return false;
-    if (child == 0) _exit(check_private_relay_reorg_child() ? 0 : 1);
+    if (child == 0) _exit(check_private_relay_reorg_child(profile) ? 0 : 1);
     int status = 0;
     return waitpid(child, &status, 0) == child && WIFEXITED(status) &&
            WEXITSTATUS(status) == 0;
@@ -630,7 +649,8 @@ static int check_private_relay_controls(void)
     else { printf("FAIL\n"); failures++; }
 #ifndef _WIN32
     printf("connman_addnode_fallback: reorg before private relay selection... ");
-    if (check_private_relay_reorg()) printf("OK\n");
+    if (check_private_relay_reorg(CHAIN_RESEARCH_IRONWOOD) &&
+        check_private_relay_reorg(CHAIN_RESEARCH_IRONWOOD_RELEASE2)) printf("OK\n");
     else { printf("FAIL\n"); failures++; }
 #endif
     return failures;

@@ -214,9 +214,11 @@ bool private_applied_relay_check(struct chain_activation_controller *ctl,
                                  struct connman *cm)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
-    if (!profile || profile->id != CHAIN_RESEARCH_IRONWOOD ||
+    if (!profile || (profile->id != CHAIN_RESEARCH_IRONWOOD &&
+                     profile->id != CHAIN_RESEARCH_IRONWOOD_RELEASE2) ||
         !ctl || ctl->params != profile->chain) return true;
     if (!cm || !zcl_once_call(&g_once, private_relay_init)) return false;
+    if (cm->params != profile->chain) return false;
     zcl_mutex_lock(&g_relay_lock);
     struct uint256 hash;
     if (!private_relay_select(ctl, &hash, false)) {
