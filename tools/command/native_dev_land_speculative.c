@@ -724,6 +724,21 @@ static bool dl_forecast_prefix_bounded(const struct dl_row *rows, size_t n,
     return false;
 }
 
+static void dl_forecast_record(struct dl_spec *s, int rc, const char *why)
+{
+    if (rc == 1) {
+        s->cumulative_status = "clean";
+        s->cumulative_reason = "ordered_rebase_clean";
+    } else if (rc == 0 && why[0] && strncmp(why, DL_CONFLICT_NO_PATHS,
+                                            strlen(DL_CONFLICT_NO_PATHS))) {
+        s->cumulative_status = "conflict";
+        s->cumulative_reason = "ordered_rebase_conflict";
+        (void)snprintf(s->cumulative_detail, sizeof s->cumulative_detail, "%s", why);
+    } else {
+        s->cumulative_reason = "target_unavailable_or_rebase_failed";
+    }
+}
+
 static void dl_forecast_cumulative(struct dl_spec *s, const struct dl_row *rows,
                                    size_t n, const struct dl_row *target,
                                    const char *snapshot)
@@ -758,13 +773,7 @@ static void dl_forecast_cumulative(struct dl_spec *s, const struct dl_row *rows,
         return;
     }
     if (dl_budget_ms(1) == 0) { s->cumulative_reason = "budget_exhausted"; return; }
-    if (rc == 1) { s->cumulative_status = "clean"; s->cumulative_reason = "ordered_rebase_clean"; }
-    else if (rc == 0 && why[0] && strncmp(why, DL_CONFLICT_NO_PATHS,
-                                            strlen(DL_CONFLICT_NO_PATHS))) {
-        s->cumulative_status = "conflict";
-        s->cumulative_reason = "ordered_rebase_conflict";
-        (void)snprintf(s->cumulative_detail, sizeof s->cumulative_detail, "%s", why);
-    } else s->cumulative_reason = "target_unavailable_or_rebase_failed";
+    dl_forecast_record(s, rc, why);
 }
 
 static bool dl_forecast_bound(const struct dl_row *row)
