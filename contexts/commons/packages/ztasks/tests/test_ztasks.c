@@ -40,9 +40,16 @@ static bool changes(void)
     CHECK(ta_state_encode(&state, bytes, &size) && ta_state_decode(bytes, size, &reopened));
     CHECK(reopened.tasks[1].id == 3 && reopened.tasks[1].done == 0 &&
           strcmp(reopened.tasks[1].title, "Review draft") == 0);
+    return true;
+}
+
+static bool refuses_capacity_and_overflow(void)
+{
     struct ta_state full = {0};
     for (unsigned i = 0; i < TA_MAX_TASKS; ++i) CHECK(ta_add(&full, "Item"));
     CHECK(!ta_add(&full, "Extra") && full.count == TA_MAX_TASKS && full.revision == TA_MAX_TASKS);
+    struct ta_state state = {.count = 2, .last_write = 3,
+        .tasks = {{.id = 2, .title = "Existing"}, {.id = 3, .title = "Review draft"}}};
     state.revision = UINT64_MAX;
     CHECK(!ta_add(&state, "Overflow") && !ta_toggle(&state, 3) && state.last_write == 3);
     state.revision = 3;
@@ -53,7 +60,7 @@ static bool changes(void)
 }
 int main(void) {
     if (ta_title_valid(NULL) || ta_title_valid("") || ta_title_valid("   ") || ta_title_valid("bad\nline")) return 1;
-    if (!round_trip() || !refuses_loss() || !changes()) return 1;
+    if (!round_trip() || !refuses_loss() || !changes() || !refuses_capacity_and_overflow()) return 1;
     puts("ztasks PASS: exact reload; empty title, duplicate ID and lossy schema refused; prior state retained");
     return 0;
 }

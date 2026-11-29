@@ -210,30 +210,38 @@ static uint32_t checkbox_pixel(struct desktop *app)
     return frame.pixels[(ROW_Y + 10) * frame.stride_px + 26];
 }
 
+static bool enter_test_title(struct desktop *app, const char *title)
+{
+    for (size_t i = 0; title[i]; ++i) {
+        struct gui_event event = {.type = GUI_EV_TEXT};
+        event.text.codepoint = (uint32_t)(unsigned char)title[i];
+        if (!gui_headless_inject(app->window, &event))
+            return false;
+    }
+    return inject_key(app, GUI_KEY_ENTER, 0) && drain(app) &&
+           app->tasks.count == 1 && strcmp(app->tasks.tasks[0].title, title) == 0;
+}
+
+static bool toggle_and_undo_test_task(struct desktop *app)
+{
+    uint32_t open_pixel = checkbox_pixel(app);
+    struct gui_event click = {.type = GUI_EV_MOUSE_BUTTON};
+    click.button.x = 28; click.button.y = ROW_Y + 10;
+    click.button.button = 1; click.button.down = true;
+    return gui_headless_inject(app->window, &click) && drain(app) &&
+           app->tasks.tasks[0].done == 1 && checkbox_pixel(app) != open_pixel &&
+           inject_key(app, GUI_KEY_Z, GUI_MOD_CTRL) && drain(app) &&
+           app->tasks.tasks[0].done == 0 && checkbox_pixel(app) == open_pixel;
+}
+
 static int self_test(void)
 {
     struct desktop app = {0};
     if (!open_window(&app, GUI_BACKEND_HEADLESS))
         return 1;
-    bool ok = draw(&app);
-    const char *title = "Buy milk";
-    for (size_t i = 0; ok && title[i]; ++i) {
-        struct gui_event event = {.type = GUI_EV_TEXT};
-        event.text.codepoint = (uint32_t)(unsigned char)title[i];
-        ok = gui_headless_inject(app.window, &event);
-    }
-    ok = ok && inject_key(&app, GUI_KEY_ENTER, 0) && drain(&app);
-    ok = ok && app.tasks.count == 1 && strcmp(app.tasks.tasks[0].title, title) == 0;
-    uint32_t open_pixel = checkbox_pixel(&app);
-    struct gui_event click = {.type = GUI_EV_MOUSE_BUTTON};
-    click.button.x = 28; click.button.y = ROW_Y + 10;
-    click.button.button = 1; click.button.down = true;
-    ok = ok && gui_headless_inject(app.window, &click) && drain(&app);
-    ok = ok && app.tasks.tasks[0].done == 1 && checkbox_pixel(&app) != open_pixel;
-    ok = ok && inject_key(&app, GUI_KEY_Z, GUI_MOD_CTRL) && drain(&app);
-    ok = ok && app.tasks.tasks[0].done == 0 && checkbox_pixel(&app) == open_pixel;
-    ok = ok && app.tasks.revision == 3 && app.tasks.last_write == 3;
-    ok = ok && gui_headless_present_count(app.window) >= 4;
+    bool ok = draw(&app) && enter_test_title(&app, "Buy milk") &&
+              toggle_and_undo_test_task(&app) && app.tasks.revision == 3 &&
+              app.tasks.last_write == 3 && gui_headless_present_count(app.window) >= 4;
     gui_window_close(app.window);
     puts(ok ? "tasks desktop self-test: PASS" : "tasks desktop self-test: FAIL");
     return ok ? 0 : 1;
