@@ -64,8 +64,7 @@ SYSTEM_JOURNAL_CAP="${ZCL_HOST_GC_SYSTEM_JOURNAL_CAP:-1G}"
 Z23P_MIN_AGE_H="${ZCL_HOST_GC_Z23P_MIN_AGE_H:-6}"
 # The tmpfs TWIN of that pool (RAM generations once reached 34 GB unseen).
 Z23P_RAM="${ZCL_HOST_GC_RAM_ROOT:-/dev/shm/z23p}"
-# The node binary: the timer runs from ~/.local/lib/z23/tools, so the
-# installed z23 is that directory's sibling; else PATH; else the classifier.
+# Prefer the configured binary, then PATH, then the managed user install.
 Z23_BIN="${ZCL_HOST_GC_Z23_BIN:-$SCRIPT_DIR/../z23}"
 TMP_MIN_AGE_D="${ZCL_HOST_GC_TMP_MIN_AGE_D:-2}"
 # tmplitter: unregistered /tmp entries (no worktree of any kind, not one of
@@ -656,19 +655,16 @@ z23p_sweep_pool() {
     return 0
 }
 
-# The node binary: $Z23_BIN (the installed sibling unless the flag says
-# otherwise), then PATH. Prints the path and returns 0, or prints nothing
-# and returns 1 so the caller can fall back to classifying the pool itself.
+# User systemd services may omit the managed installation from PATH.
 z23p_native_bin() {
-    local c="$Z23_BIN"
-    if [ ! -x "$c" ]; then c="$(command -v z23 2>/dev/null || true)"; fi
-    if [ -n "$c" ] && [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+    local c
+    for c in "$Z23_BIN" "$(command -v z23 2>/dev/null)" "$GC_HOME/.local/bin/z23"; do
+        if [ -f "$c" ] && [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+    done
     return 1
 }
 
-# bytes_reclaimed out of a zcl.host_gc.v1 report. `totals` is emitted after
-# the per-class rows, so the LAST occurrence is the whole-run figure. An
-# unparsable report reads as 0 rather than aborting the sweep.
+# In a full report the final occurrence belongs to the totals row.
 z23p_native_bytes() {
     local n=""
     n="$(printf '%s' "$1" \
@@ -679,32 +675,38 @@ z23p_native_bytes() {
 }
 
 # The tmpfs twin, swept by the native verb when one is available and by this
-# script's own classification when it is not. HOME and the RAM scratch root
-# are handed to the binary explicitly so the pools it anchors are exactly
-# the pools this run is configured for — that is what keeps the fixture in
-# tools/scripts/host_gc_selftest.sh off the real host. ONE log line per run,
-# carrying the byte total the report itself gave.
+# script's own classification when it is not. Give the native verb just the
+# configured RAM pool; its default request also scans disk and land pools.
 z23p_sweep_ram() {
-    local bin out bytes floor apply_arg
+    local bin out bytes apply_arg root
     [ -d "$Z23P_RAM" ] || { say "z23p: no tmpfs pool at $Z23P_RAM — skipped"; return 0; }
     if ! bin="$(z23p_native_bin)"; then
         say "z23p: no z23 binary (checked $Z23_BIN and PATH) — classifying $Z23P_RAM from this script instead"
         z23p_sweep_pool "$Z23P_RAM"
         return 0
     fi
-    floor="$Z23P_MIN_AGE_H"; [ "$floor" -ge 1 ] || floor=1
+    [[ $Z23P_RAM = /* ]] || { say "SKIP z23p: native tmpfs pool path must be absolute"; return 0; }
+    case "$Z23P_RAM" in *[[:cntrl:]]*) say "SKIP z23p: control character in tmpfs pool path"; return 0 ;; esac
+    root="$(printf '%s' "$Z23P_RAM" | sed 's/\\/\\\\/g; s/"/\\"/g')"
     apply_arg=false; [ "$APPLY" = 1 ] && apply_arg=true
-    out="$(env HOME="$GC_HOME" ZCL_RAM_SCRATCH_ROOT="$(dirname -- "$Z23P_RAM")" \
-        "$bin" ops host gc "--apply=$apply_arg" "--floor_hours=$floor" 2>&1)" || true
-    bytes="$(z23p_native_bytes "$out")"
+    if ! out="$(env HOME="$GC_HOME" "$bin" ops host gc \
+        "--input={\"roots\":[\"$root\"],\"apply\":$apply_arg,\"floor_hours\":$Z23P_MIN_AGE_H}" --field=totals 2>/dev/null)"; then
+        say "SKIP z23p: native sweep failed for $Z23P_RAM"; return 0
+    fi
+    bytes="$(printf '%s\n' "$out" | sed -n 's/^totals={[^{}]*"bytes_reclaimed":\([0-9][0-9]*\)[,}].*$/\1/p')"
+    case "$bytes" in ''|*[!0-9]*) say "SKIP z23p: native sweep returned no byte total for $Z23P_RAM"; return 0 ;; esac
     say "z23p: tmpfs pool $Z23P_RAM — $(human "$bytes") reclaimed via $bin"
     add_result z23p "$bytes" 1
-    log_line "z23p-ram" "$Z23P_RAM" "$bytes" "native ops.host.gc floor=${floor}h"
+    log_line "z23p-ram" "$Z23P_RAM" "$bytes" "native ops.host.gc floor=${Z23P_MIN_AGE_H}h"
     return 0
 }
 
 sweep_z23p() {
     want z23p || return 0
+    case "$Z23P_MIN_AGE_H" in *[!0-9]*) say "SKIP z23p: invalid age floor"; return 0 ;; esac
+    # Both JSON numbers and the shell's age arithmetic need plain decimal.
+    Z23P_MIN_AGE_H="$(printf '%s' "$Z23P_MIN_AGE_H" | sed 's/^0*//')"
+    Z23P_MIN_AGE_H="${Z23P_MIN_AGE_H:-1}"
     hdr "dev-proof generations (.z23p, older than ${Z23P_MIN_AGE_H}h)"
     build_cwd_set
     z23p_sweep_pool "${ZCL_HOST_GC_Z23P:-$GC_HOME/github/.z23p}"
@@ -2021,14 +2023,8 @@ print_status() {
 }
 
 # =========================================================== CATEGORY pressure
-# Not a sweep of its own — a REPORT on how hard the other sweeps should push
-# this run, computed once and read by every age check above via $LOW_DISK.
-# Below PRESSURE_MIN_FREE_PCT free (percentage, not absolute — a floor in GB
-# alone does not scale from a 200 GB box to a 2 TB one) every age floor in
-# this run is already halved by the individual sweeps that check $LOW_DISK;
-# this function's job is only to SAY so once, loudly, and — below the
-# critical percentage — name the ten largest directories under $GC_HOME so
-# the next agent does not have to go hunting for what is actually full.
+# Measure pressure before cleanup. Directory inventory can wait until every
+# cleanup category has had a chance to run.
 free_pct() {
     df -P -- "${1:-$GC_HOME}" 2>/dev/null | awk 'NR==2{u=$3+$4; if (u>0) printf "%d", $4*100/u; else print 0}'
 }
@@ -2043,14 +2039,20 @@ report_pressure() {
         log_line "pressure" "$GC_HOME" 0 "free_pct=$pct floor=${PRESSURE_MIN_FREE_PCT}%"
     fi
     if [ "$pct" -lt "$PRESSURE_CRITICAL_FREE_PCT" ]; then
-        say "host-gc: *** CRITICAL (below ${PRESSURE_CRITICAL_FREE_PCT}%) — ten largest dirs under $GC_HOME ***"
-        find "$GC_HOME" -mindepth 1 -maxdepth 1 -type d \
-            ! -name '.zclassic*' 2>/dev/null \
-            | while IFS= read -r d; do printf '%s\t%s\n' "$(dir_bytes "$d")" "$d"; done \
-            | sort -rn | sed -n "1,10p" \
-            | while IFS=$'\t' read -r b d; do say "  $(human "$b")  $d"; done
+        CRITICAL_AT_START=1
+        say "host-gc: *** CRITICAL (below ${PRESSURE_CRITICAL_FREE_PCT}%) ***"
         log_line "pressure-critical" "$GC_HOME" 0 "free_pct=$pct floor=${PRESSURE_CRITICAL_FREE_PCT}%"
     fi
+}
+
+critical_inventory() {
+    local timer rows rc=0
+    say "host-gc: largest dirs under $GC_HOME after cleanup (allocated KiB, up to ten)"
+    timer="$(command -v timeout || command -v gtimeout)" || { say "inventory skipped: timeout unavailable"; return 0; }
+    rows="$("$timer" "$LOWDISK_DU_BUDGET_S" find "$GC_HOME" -mindepth 1 -maxdepth 1 -type d \
+        ! -name '.zclassic*' -exec du -skx -- {} + 2>/dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then say "inventory incomplete: scan exited $rc; listing completed measurements"; fi
+    printf '%s\n' "$rows" | sort -rn | awk '/^[0-9]+[[:space:]]/ && ++shown <= 10'
 }
 
 # ------------------------------------------------------------------ options
@@ -2092,6 +2094,7 @@ if [ "$CACHE_FREEZE" = 1 ]; then
     log_line "cache-freeze" "$GC_HOME" "$FREE_AT_START" "threshold=${CACHE_FREEZE_GB}G"
 fi
 
+CRITICAL_AT_START=0
 report_pressure
 
 # sweep_zcc runs LAST among the sweeps (see the ZCC_TRIM_BUDGET_S comment
@@ -2139,4 +2142,5 @@ if [ "$APPLY" = 0 ]; then
 fi
 log_line "sweep-complete" "$GC_HOME" "$TOTAL" "free_before=$FREE_AT_START free_after=$FREE_AT_END"
 warn_low_disk "${FREE_AT_END:-}"
+if [ "$CRITICAL_AT_START" = 1 ]; then critical_inventory; fi
 exit 0

@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
 # Copyright 2026 Rhett Creighton - Apache License 2.0
-#
-# Executable regression for tools/scripts/host_gc.sh. Every check runs the
-# real script against a throwaway fixture tree built under ./test-tmp — NEVER
-# against $HOME, the real /proc, or the real repo checkout — by overriding
-# every ZCL_HOST_GC_* indirection seam the script reads. --apply is exercised
-# ONLY against this fixture tree; a bare `host_gc.sh --dry-run` against the
-# live host (no overrides) is the caller's job, not this selftest's.
+# Exercise the real collector in dry-run and apply modes with a disposable
+# home, proc tree, Git repository and command fixtures.
 set -euo pipefail
 
 # All Git operations, including host_gc's children, must use the fixture repo.
@@ -16,10 +11,7 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE \
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOSTGC="$SELF_DIR/host_gc.sh"
 mkdir -p -- "${TMPDIR:-./test-tmp}"
-# pwd -P, not pwd: on macOS TMPDIR usually sits behind a symlink (/tmp ->
-# /private/tmp, /var -> /private/var), and git registers worktree paths
-# physically — a logical WORK path makes every `case "$wt" in "$pool"/*`
-# filter in host_gc.sh see zero worktrees on a Mac and pass on a Linux box.
+# Git registers physical paths, including under symlinked macOS temp roots.
 WORK="$(cd "${TMPDIR:-./test-tmp}" && pwd -P)/host_gc_selftest.$$"
 mkdir -p -- "$WORK"
 FAIL=0
@@ -44,10 +36,7 @@ SCRATCH_FX="$HOME_FX/.local/state/zclassic23/scratch"
 DEVSCRATCH_FX="$HOME_FX/.cache/development-scratch/z23"
 ZCCDIR_FX="$HOME_FX/.cache/zcc"
 Z23P_FX="$HOME_FX/github/.z23p"
-# The tmpfs twin of the proof pool, and the node binary the z23p sweep
-# prefers for it. BOTH are pinned to the fixture here on purpose: left at
-# their production defaults this selftest would point a real `z23 ops host
-# gc --apply` at the real /dev/shm/z23p of whatever box it runs on.
+# Pin the RAM pool and native binary so apply runs only against this fixture.
 RAM_FX="$WORK/shm/z23p"
 RAMSCR_FX="$WORK/shm/z23-scratch"
 Z23_STUB="$WORK/z23-stub"
@@ -128,25 +117,23 @@ cat > "$Z23_STUB" <<'STUBEOF'
 set -euo pipefail
 : "${Z23_STUB_CALL_LOG:?}"
 printf '%s\n' "$*" >> "$Z23_STUB_CALL_LOG"
-printf '{"schema":"zcl.host_gc.v1","status":"passed","data":{"apply":true,'
-printf '"classes":[{"class":"z23p","bytes_reclaimed":7},'
-printf '{"class":"z23p-ram","bytes_reclaimed":40953}],'
-printf '"totals":{"registered":2,"bytes_reclaimed":40960},"refusals":[]}}\n'
+if [ "${5:-}" = --field=totals ]; then
+    total='totals={"registered":2,"bytes_reclaimed":40960}'
+    printf '%s\n' "${HGT_RAM_TOTAL:-$total}"
+    exit "${HGT_RAM_RC:-0}"
+fi
+printf '%s\n' '{"data":{"classes":[],"totals":{"reapable":0,"bytes_reclaimable":0,"bytes_reclaimed":0}}}'
 STUBEOF
 chmod +x "$Z23_STUB"
 : > "$Z23_STUB_CALLS"
 
-# A real git repo stands in for GC_REPO so `git cherry`, `worktree add` and
-# `worktree remove` behave exactly as they do on the live host.
+# Create real Git registrations so the fixture exercises the production classifier.
 git -C "$WORK" init -q -b main "$REPO_FX"
 git -C "$REPO_FX" config user.email "selftest@example.invalid"
 git -C "$REPO_FX" config user.name "host_gc_selftest"
 echo base > "$REPO_FX/base.txt"
-# *.pid/*.lock are gitignored so a z23p creator marker (an untracked file a
-# real dev-proof generation drops next to its content) never makes
-# worktree_clean() see a provably-dead generation as dirty.
-# build/ and test-tmp/ are ignored exactly as in the real repository, so a
-# fixture worktree carrying build output and test scratch is still clean.
+# Ignore proof creator markers and locks so dead registrations still classify as clean.
+# Match production ignore rules for worktree build output and test scratch.
 printf '*.pid\n*.lock\nbuild/\ntest-tmp/\n' > "$REPO_FX/.gitignore"
 git -C "$REPO_FX" add base.txt .gitignore
 git -C "$REPO_FX" commit -q -m base
@@ -248,31 +235,49 @@ assert_gone "$Z23P_FX/gen-dead" "z23p apply left a dead-creator generation behin
 [ -e "$Z23P_FX/gen-alive" ] || fail "z23p apply removed a live-creator generation"
 
 # ------------------------------------------------------------- z23p (tmpfs)
-# The tmpfs twin of the pool is the half nobody swept: it grew to 34 GB of
-# RAM in one unattended day while this category reported the disk pool
-# clean. The sweep must reach it every run, hand the native verb the apply
-# flag and the age floor THIS run is using, and log one row carrying the
-# byte total the report itself gave — not a number this script invented.
+# Each run targets the single RAM pool and logs the native reclaimed total.
+mkdir -p -- "$HOME_FX/.local/bin"
+ln -s -- "$Z23_STUB" "$HOME_FX/.local/bin/z23"
+out="$(run_hostgc z23p dry-run ZCL_HOST_GC_Z23_BIN="$WORK/missing-z23" PATH=/usr/bin:/bin)"
+assert_contains "$out" "via $HOME_FX/.local/bin/z23" "the timer finds the managed user binary outside PATH"
+ln -s -- "$Z23_STUB" "$DF_STUB_DIR/z23"
+out="$(run_hostgc z23p dry-run ZCL_HOST_GC_Z23_BIN="$WORK/missing-z23" PATH="$DF_STUB_DIR:/usr/bin:/bin")"
+assert_contains "$out" "via $DF_STUB_DIR/z23" "an existing PATH selection takes precedence over the user install"
+out="$(run_hostgc z23p dry-run ZCL_HOST_GC_Z23_BIN="$Z23_STUB" PATH="$DF_STUB_DIR:/usr/bin:/bin")"
+assert_contains "$out" "via $Z23_STUB" "the explicitly configured binary takes precedence"
+rm -- "$HOME_FX/.local/bin/z23" "$DF_STUB_DIR/z23"
 log_lines_before="$(wc -l < "$STATE_FX/host_gc.log" 2>/dev/null || echo 0)"
 : > "$Z23_STUB_CALLS"
 out="$(run_hostgc z23p dry-run)"
-assert_contains "$(cat -- "$Z23_STUB_CALLS")" "ops host gc --apply=false --floor_hours=1" \
+assert_contains "$(cat -- "$Z23_STUB_CALLS")" "ops host gc --input={\"roots\":[\"$RAM_FX\"],\"apply\":false,\"floor_hours\":1} --field=totals" \
     "z23p dry-run asks the native sweep for a dry run at this run's age floor"
 : > "$Z23_STUB_CALLS"
 out="$(run_hostgc z23p apply)"
 new_log="$(tail -n "+$(( log_lines_before + 1 ))" -- "$STATE_FX/host_gc.log" 2>/dev/null || true)"
-assert_contains "$(cat -- "$Z23_STUB_CALLS")" "ops host gc --apply=true --floor_hours=1" \
+assert_contains "$(cat -- "$Z23_STUB_CALLS")" "ops host gc --input={\"roots\":[\"$RAM_FX\"],\"apply\":true,\"floor_hours\":1} --field=totals" \
     "z23p apply asks the native sweep to apply"
 assert_contains "$out" "$RAM_FX" "z23p apply names the tmpfs pool it swept"
 assert_contains "$new_log" "z23p-ram" "z23p apply logs one z23p-ram row"
-assert_contains "$new_log" "40960" \
-    "the z23p-ram row carries bytes_reclaimed straight from the report's totals"
+assert_contains "$new_log" "40960" "the z23p-ram row carries the reclaimed total"
 calls="$(wc -l < "$Z23_STUB_CALLS" | tr -d '[:space:]')"
 [ "$calls" = 1 ] || fail "z23p apply invoked the native sweep $calls time(s), expected exactly 1"
 
-# No binary anywhere: the sweep must still LOOK at the tmpfs pool, using
-# this script's own classifier, rather than skip the half of the pool it
-# cannot reach the preferred way.
+out="$(run_hostgc z23p dry-run HGT_RAM_RC=1)"
+assert_contains "$out" "SKIP z23p: native sweep failed" "a native refusal is reported"
+assert_not_contains "$out" "reclaimed via" "a refused native sweep publishes no reclaimed byte count"
+out="$(run_hostgc z23p dry-run 'HGT_RAM_TOTAL=totals={"registered":0}')"
+assert_contains "$out" "SKIP z23p: native sweep returned no byte total" "a missing native total is unavailable"
+out="$(run_hostgc z23p dry-run 'HGT_RAM_TOTAL=totals={"bytes_reclaimed":0}')"
+assert_contains "$out" "reclaimed via" "an explicit zero is a successful native sweep"
+special="$WORK/shm/"'quoted "pool" \ $HOME; space'
+mkdir -p -- "$special"
+: > "$Z23_STUB_CALLS"
+out="$(run_hostgc z23p dry-run "ZCL_HOST_GC_RAM_ROOT=$special" ZCL_HOST_GC_Z23P_MIN_AGE_H=08)"
+assert_contains "$(cat -- "$Z23_STUB_CALLS")" 'quoted \"pool\" \\ $HOME; space' \
+    "the RAM pool reaches the JSON request with its literal shell metacharacters"
+assert_contains "$(cat -- "$Z23_STUB_CALLS")" '"floor_hours":8}' "a zero-padded age remains decimal"
+
+# Without a binary the script classifies the same tmpfs pool itself.
 git -C "$REPO_FX" worktree add -q --detach "$RAM_FX/gen-ram-dead" main >/dev/null
 touch_old "$RAM_FX/gen-ram-dead"
 printf '999999999\n' > "$RAM_FX/gen-ram-dead/creator.pid"
@@ -323,20 +328,15 @@ printf '0\t%s\n' "\${*: -1}"
 DUEOF
 chmod +x "$DU_SHADOW_DIR/du"
 
-# A stand-in for GNU `timeout` on a box that ships none (stock macOS has no
-# coreutils). Its directory is APPENDED to PATH below, so a real GNU timeout
-# always wins where one exists and this stub only serves boxes that would
-# otherwise have no budget mechanism to assert against at all. It implements
-# exactly the form host_gc.sh uses — timeout --foreground SECS CMD... —
-# exiting 124 when the budget expires and the child's own status otherwise,
-# the two outcomes the assertions distinguish.
+# Exercise a partial inventory and provide a foreground trim timeout on hosts
+# without coreutils. The trim tests prefer the system timeout when present.
 TIMEOUT_STUB_DIR="$WORK/timeout-stub"
 mkdir -p -- "$TIMEOUT_STUB_DIR"
 cat > "$TIMEOUT_STUB_DIR/timeout" <<'TIMEOUTEOF'
 #!/usr/bin/env bash
-# Poll, do not orphan a watcher: a `( sleep N && kill ) &` watcher holds this
-# stub's captured stdout pipe open after its subshell dies, and the caller's
-# command substitution then blocks for the whole budget.
+# A timed-out directory scan can still have completed measurements.
+if [ "$2" = find ]; then printf '13\tfixture-measured\n'; exit 124; fi
+# Poll so no orphaned watcher holds the trim's captured stdout pipe open.
 secs="$2"
 shift 2
 "$@" &
@@ -874,8 +874,13 @@ out="$(ZCL_HOST_GC_PRESSURE_MIN_FREE_PCT=101 ZCL_HOST_GC_PRESSURE_CRITICAL_FREE_
 assert_contains "$out" "PRESSURE" "an impossible pressure floor is always reported"
 assert_contains "$out" "CRITICAL" "an impossible critical floor is always reported"
 assert_contains "$out" "largest dirs under" "critical pressure names the largest directories"
+case "$out" in *"after sweep"*"largest dirs under"*) pass "cleanup finishes before critical inventory" ;;
+    *) fail "critical inventory ran before cleanup finished" ;; esac
 [ "$(cat -- "$WORKTREE_CALLS")" = "0:" ] && pass "worktree dry-run delegates once without arguments" \
     || fail "worktree dry-run did not delegate exactly once without arguments"
+partial="$(ZCL_HOST_GC_PRESSURE_CRITICAL_FREE_PCT=101 PATH="$TIMEOUT_STUB_DIR:$PATH" run_hostgc worktree dry-run)"
+assert_contains "$partial" "inventory incomplete: scan exited 124" "critical inventory reports its timeout"
+assert_contains "$partial" "fixture-measured" "an inventory timeout preserves completed measurements"
 : > "$WORKTREE_CALLS"
 out="$(run_hostgc worktree apply)"
 [ "$(cat -- "$WORKTREE_CALLS")" = "1:--apply" ] && pass "worktree apply delegates once with apply" \

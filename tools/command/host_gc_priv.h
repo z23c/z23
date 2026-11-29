@@ -54,6 +54,8 @@ uint64_t hg_remove_siblings(const char *wt);
  * shape: a .git FILE naming a missing .../.git/worktrees/<n> and a sibling
  * regular <dir>.lock. */
 bool hg_orphan_shape(const char *dir);
+/* Resolve the complete .git file against the worktree, including relative registrations. */
+bool hg_gitdir(const char *dir, char *out, size_t cap);
 
 /* True when <procdir>/status names only uids that are neither root nor ours
  * (real, effective, saved, fs). Unreadable or malformed reads as false. */

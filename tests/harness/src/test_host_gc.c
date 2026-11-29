@@ -1469,6 +1469,36 @@ _test_next:;
     return failures;
 }
 
+static int hgt_disp_relative(struct hgt_disp *d)
+{
+    char wt[HGT_PATH], precious[HGT_PATH + 32];
+    const char *lock[] = {"worktree", "lock", wt, NULL};
+    const char *head[] = {"rev-parse", "--verify", "HEAD", NULL};
+    struct host_gc_request req;
+    struct host_gc_report report;
+    const struct host_gc_class *cls;
+    int failures = 0;
+    TEST("host gc disposable: a relative gitfile resolves to the locked registration in dry run and apply") {
+        ASSERT(hgt_add_gen(d->a.repo, d->a.pool, "relative", wt, sizeof(wt)));
+        ASSERT(hgt_git(d->a.repo, lock));
+        ASSERT(hgt_sibling(wt, "/.git", "gitdir: ../../repo/.git/worktrees/relative\n"));
+        ASSERT(hgt_git(wt, head));
+        ASSERT(hgt_sibling(wt, ".lock", ""));
+        (void)snprintf(precious, sizeof(precious), "%s/local-work", wt);
+        ASSERT(hgt_write(precious, "uncommitted work\n") && hgt_backdate(wt, HGT_OLD_HOURS));
+        hgt_disp_request(d, &req, false);
+        ASSERT(host_gc_run(&req, &report));
+        cls = hgt_class(&report, "gate");
+        ASSERT(cls != NULL && cls->orphaned == 0);
+        req.apply = true;
+        ASSERT(host_gc_run(&req, &report));
+        ASSERT(hgt_exists(precious) && hgt_sibling_exists(wt, ".lock") && hgt_git(wt, head));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int hgt_disposable_tests(const char *tmp)
 {
     struct hgt_disp d;
@@ -1483,6 +1513,7 @@ static int hgt_disposable_tests(const char *tmp)
     failures += hgt_disp_dry(&d);
     failures += hgt_disp_inventory(&d);
     failures += hgt_disp_apply(&d);
+    failures += hgt_disp_relative(&d);
 _test_next:;
     if (d.holder > 0) {
         (void)kill(d.holder, SIGKILL);

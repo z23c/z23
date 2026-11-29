@@ -25,6 +25,7 @@
 #include "util/path_util.h"
 #include "platform/directory_compat.h"
 #include "platform/file_metadata.h"
+#include "platform/path_compat.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -111,7 +112,7 @@ static bool hg_regular_sibling(const char *dir, const char *suffix)
 
 /* The gitdir a linked worktree's .git FILE names, or false when .git is not
  * a regular file or does not start with "gitdir: ". */
-static bool hg_dotgit_target(const char *dir, char *out, size_t cap)
+bool hg_gitdir(const char *dir, char *out, size_t cap)
 {
     char dotgit[HG_SIB_CAP], line[HOST_GC_PATH_CAP + 16];
     struct platform_file_metadata metadata;
@@ -122,11 +123,17 @@ static bool hg_dotgit_target(const char *dir, char *out, size_t cap)
     f = fopen(dotgit, "r");
     if (!f)
         return false;
-    if (!fgets(line, (int)sizeof(line), f))
-        line[0] = '\0';
+    size_t n = fread(line, 1, sizeof(line), f);
+    bool complete = n < sizeof(line) && !ferror(f) && !memchr(line, '\0', n);
     (void)fclose(f);
-    hg_strip(line);
-    return strncmp(line, "gitdir: ", 8) == 0 && hg_copy(out, cap, line + 8);
+    if (!complete) return false;
+    while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+    line[n] = '\0';
+    if (n <= 8 || memcmp(line, "gitdir: ", 8) || memchr(line, '\n', n)) return false;
+    const char *target = line + 8;
+    /* Git resolves a relative gitfile against its containing worktree. */
+    return platform_path_is_absolute(target) ? hg_copy(out, cap, target) :
+           zcl_path_join(out, cap, dir, target);
 }
 
 bool hg_orphan_shape(const char *dir)
@@ -135,7 +142,7 @@ bool hg_orphan_shape(const char *dir)
     struct stat st;
     if (platform_directory_probe_real(dir) != PLATFORM_DIRECTORY_PROBE_OK ||
         !hg_regular_sibling(dir, ".lock") ||
-        !hg_dotgit_target(dir, target, sizeof(target)))
+        !hg_gitdir(dir, target, sizeof(target)))
         return false;
     if (!strstr(target, "/.git/worktrees/"))
         return false;

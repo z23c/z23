@@ -210,26 +210,6 @@ static bool hg_pool_repo(const char *pool, char *buf, size_t cap, char *repo,
     return found;
 }
 
-/* The administrative directory a linked worktree's .git file names. */
-static bool hg_gitdir(const char *wt, char *out, size_t cap)
-{
-    char dotgit[HOST_GC_PATH_CAP];
-    char line[HOST_GC_PATH_CAP];
-    FILE *f;
-    if (!zcl_path_join(dotgit, sizeof(dotgit), wt, ".git"))
-        return false;
-    f = fopen(dotgit, "r");
-    if (!f)
-        return false;
-    if (!fgets(line, (int)sizeof(line), f))
-        line[0] = '\0';
-    (void)fclose(f);
-    hg_strip(line);
-    if (strncmp(line, "gitdir: ", 8) != 0)
-        return false;
-    return hg_copy(out, cap, line + 8);
-}
-
 /* git prints `locked` in the porcelain listing; the on-disk marker is read
  * as well so a git too old to print it still cannot lose a lock. Either
  * source saying "locked" keeps the worktree. */
