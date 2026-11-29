@@ -937,6 +937,7 @@ ZCL_CAPABILITY_SYMBOL("BN_CTX_start", CAP_HARMLESS, "Starts a temporary integer 
 ZCL_CAPABILITY_SYMBOL("BN_cmp", CAP_HARMLESS, "Compares caller-owned integers.")
 ZCL_CAPABILITY_SYMBOL("BN_bn2lebinpad", CAP_HARMLESS, "Serializes an integer into the caller's little-endian buffer.")
 ZCL_CAPABILITY_SYMBOL("BN_free", CAP_HARMLESS, "")
+ZCL_CAPABILITY_SYMBOL("BN_clear_free", CAP_HARMLESS, "Clears and releases the in-memory integer.")
 ZCL_CAPABILITY_SYMBOL("BN_kronecker", CAP_HARMLESS, "Evaluates the Kronecker symbol for caller-owned integers.")
 ZCL_CAPABILITY_SYMBOL("BN_mod_sqrt", CAP_RANDOM, "Computes a modular square root and may sample randomness internally.")
 ZCL_CAPABILITY_SYMBOL("BN_is_zero", CAP_HARMLESS, "Tests whether a caller-owned integer is zero.")
