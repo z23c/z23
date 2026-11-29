@@ -536,6 +536,16 @@ static bool dlx_stack_two_cuts(struct dlx_stack_rig *r, bool overlap)
     return dlx_write_dep(r->land, "outcomes.jsonl", rows);
 }
 
+static bool dlx_stack_second_fold(const struct dlx_stack_rig *r, const char *base)
+{
+    char spec[96], content[128];
+    if (snprintf(spec, sizeof(spec), "%s:q.c", base) >= (int)sizeof(spec))
+        return false;
+    const char *show[] = { "show", spec, NULL };
+    return dlx_git_out(r->wt, show, content, sizeof(content)) == 0 &&
+           strcmp(content, "landed q") == 0;
+}
+
 static int dlx_stack_multi_control(bool overlap)
 {
     int failures = 0;
@@ -563,6 +573,7 @@ static int dlx_stack_multi_control(bool overlap)
             (void)snprintf(range, sizeof(range), "%s..HEAD", r.main);
             ASSERT(dlx_git_out(r.wt, count_args, count, sizeof(count)) == 0);
             ASSERT_STR_EQ(count, "1");
+            ASSERT(dlx_stack_second_fold(&r, row.stack_base));
         }
         PASS();
     }
