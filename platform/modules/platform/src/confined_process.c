@@ -345,11 +345,11 @@ static LPPROC_THREAD_ATTRIBUTE_LIST cf_handle_list(HANDLE *nul)
 {
     SIZE_T size = 0;
     LPPROC_THREAD_ATTRIBUTE_LIST attrs;
-    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+    (void)InitializeProcThreadAttributeList(NULL, 2, 0, &size);
     attrs = zcl_malloc(size, "confine-attribute-list");
     if (!attrs)
         return NULL;
-    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &size)) {
+    if (!InitializeProcThreadAttributeList(attrs, 2, 0, &size)) {
         free(attrs);
         return NULL;
     }
@@ -381,6 +381,7 @@ static bool cf_create(HANDLE token, HANDLE job, struct cf_launch_text *t,
     DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED |
                   CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     UINT previous;
+    BOOL in_job = FALSE;
     bool started, assigned, resumed;
     memset(&startup, 0, sizeof(startup));
     startup.StartupInfo.cb = sizeof(startup);
@@ -401,13 +402,9 @@ static bool cf_create(HANDLE token, HANDLE job, struct cf_launch_text *t,
                   "launch refused: api=CreateProcessAsUserW win32=%lu",
                   (unsigned long)error);
     }
-    assigned = started && AssignProcessToJobObject(job, pi->hProcess) != 0;
-    if (started && !assigned) {
-        DWORD error = GetLastError();
-        LOG_ERROR("confined_process",
-                  "launch refused: api=AssignProcessToJobObject win32=%lu",
-                  (unsigned long)error);
-    }
+    assigned = started && IsProcessInJob(pi->hProcess, job, &in_job) && in_job;
+    if (started && !assigned)
+        LOG_ERROR("confined_process", "launch refused: job membership unverified");
     resumed = assigned && ResumeThread(pi->hThread) != (DWORD)-1;
     if (assigned && !resumed) {
         DWORD error = GetLastError();
@@ -443,6 +440,9 @@ cf_launch(struct platform_process *process,
         attrs = cf_handle_list(&nul);
     if (!attrs)
         m = PLATFORM_CONFINE_MISSING_HANDLE_LIST;
+    else if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                        &job, sizeof(job), NULL, NULL))
+        m = PLATFORM_CONFINE_MISSING_JOB_OBJECT;
     else if (cf_create(token, job, &text, nul, attrs, &pi)) {
         CloseHandle(pi.hThread);
         process->native = (uintptr_t)pi.hProcess;
