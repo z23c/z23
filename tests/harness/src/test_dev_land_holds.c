@@ -210,6 +210,67 @@ static int dlx_picker_held_flight(void)
     return failures;
 }
 
+static int dlx_picker_precheck_order(void)
+{
+    int failures = 0;
+    struct dl_row *rows = NULL;
+    TEST("land: queued precheck visits unheld rows then the held row in one beat") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char a[64], b[64], later[64], main[64], land[1200], path[1400];
+        char log[16384], why[512];
+        size_t nrows = 0, len = 0;
+        const struct dl_row *picked[3] = {NULL, NULL, NULL};
+        dlx_isolate("picker_precheck_order");
+        ASSERT(dlx_rig_make(&rig, "picker_precheck_order_rig"));
+        ASSERT(dlx_origin_main(&rig, main));
+        ASSERT(dlx_qp_branch(&rig, "qp-a", "a.txt", "a\n", NULL, NULL, a));
+        ASSERT(dlx_qp_branch(&rig, "qp-b", "b.txt", "b\n", NULL, NULL, b));
+        ASSERT(dlx_qp_branch(&rig, "qp-c", "c.txt", "c\n", NULL, NULL, later));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        ASSERT(dlx_qp_submit(&rig, rig.tip, 1));
+        ASSERT(dlx_qp_submit(&rig, a, 2));
+        ASSERT(dlx_qp_submit(&rig, b, 3));
+        ASSERT(dlx_qp_submit(&rig, later, 4));
+        dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 3);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "started");
+        long long checked = dlx_int(&c, "queued_prechecked");
+        long long unchecked = dlx_int(&c, "queued_unchecked");
+        printf("[queued_prechecked=%lld queued_unchecked=%lld] ", checked, unchecked);
+        dlx_end(&c);
+        dlx_landdir(land, sizeof(land));
+        ASSERT(snprintf(path, sizeof(path), "%s/queue.jsonl", land) < (int)sizeof(path));
+        ASSERT(dl_load_rows(path, &rows, &nrows, why, sizeof(why)));
+        for (size_t i = 0; i < nrows; i++)
+            if (rows[i].seq >= 2 && rows[i].seq <= 4)
+                picked[rows[i].seq - 2] = &rows[i];
+        ASSERT(picked[0] && picked[1] && picked[2]);
+        ASSERT_STR_EQ(picked[0]->prechecked, main);
+        ASSERT_STR_EQ(picked[1]->prechecked, main);
+        ASSERT_STR_EQ(picked[2]->prechecked, main);
+        ASSERT_EQ(unchecked, 0);
+        ASSERT_EQ(checked, 3);
+        ASSERT(snprintf(path, sizeof(path), "%s/logs/precheck.log", land) < (int)sizeof(path));
+        ASSERT(dlx_slurp(path, log, sizeof(log) - 1, &len));
+        log[len] = '\0';
+        const char *first = strstr(log, " seq=2 ");
+        const char *second = strstr(log, " seq=4 ");
+        const char *third = strstr(log, " seq=3 ");
+        ASSERT(first && second && third && first < second && second < third);
+        ASSERT(!strstr(first + 1, " seq=2 "));
+        ASSERT(!strstr(second + 1, " seq=4 "));
+        ASSERT(!strstr(third + 1, " seq=3 "));
+        PASS();
+    } _test_next:;
+    free(rows);
+    dlx_restore();
+    return failures;
+}
+
 /* Change the native fixture's one empty pushed-tip field, without adding
  * a duplicate key or changing any publication/signature field. */
 static bool dlx_hold_pushed_fixture(const char *tip)
@@ -506,6 +567,7 @@ int dlx_publication_hold_cases(void)
     failures += dlx_picker_step_held();
     failures += dlx_picker_cohort_order();
     failures += dlx_picker_held_flight();
+    failures += dlx_picker_precheck_order();
     TEST("land: retained hold permits proof but refuses step/drive publication; release restores flow") {
         struct dlx_rig rig;
         struct dlx_call c;

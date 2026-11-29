@@ -1803,6 +1803,8 @@ The picker starts an unheld queued row before a held one; a held queued row
 can start only when no unheld row is pickable, is proven alone, and never joins
 a train. It cannot be sealed or published until released; an already in-flight
 train head can be held and remains in flight.
+The queued precheck walk follows the same order, replaying held rows after
+unheld due rows reached in the same beat.
 
 The queue codec reserves a strict, exact predecessor tuple and an internal
 classifier distinguishes pending anchors from divergence. Submit and scheduler

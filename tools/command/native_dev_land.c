@@ -11823,8 +11823,8 @@ static bool dl_precheck_due(const struct dl_row *row, const char *observed_main)
            row->uncertain_tries < DL_PRECHECK_TRIES;
 }
 
-/* The due row that lands first after `after` (NULL: the first of all), in
- * the order dl_step_pick_row() picks queued rows. */
+/* Follow pick order exactly: the bound and selection share dl_pick_precedes,
+ * so held rows are replayed after unheld due rows reached in the same beat. */
 static struct dl_row *dl_precheck_next(struct dl_row *rows, size_t n,
                                        const char *observed_main,
                                        const struct dl_row *after)
@@ -11832,7 +11832,7 @@ static struct dl_row *dl_precheck_next(struct dl_row *rows, size_t n,
     struct dl_row *best = NULL;
     for (size_t i = 0; i < n; i++) {
         if (!dl_precheck_due(&rows[i], observed_main) ||
-            (after && !dl_queued_precedes(after, &rows[i])))
+            (after && !dl_pick_precedes(after, &rows[i])))
             continue;
         if (dl_pick_precedes(&rows[i], best))
             best = &rows[i];
