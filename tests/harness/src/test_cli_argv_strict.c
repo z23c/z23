@@ -2286,6 +2286,31 @@ static int cas_test_research_datadir(void)
 }
 #endif
 
+static int cas_test_unselected_marker_names(void)
+{
+    int failures = 0;
+    TEST("unselected node refuses both research marker names; client remains usable") {
+        char home[PATH_MAX], flag[PATH_MAX + 16], path[PATH_MAX + 64], out[8192];
+        ASSERT(test_mkdtemp(home, sizeof(home), "cas_unselected_markers") != NULL);
+        snprintf(flag, sizeof(flag), "-datadir=%s", home);
+        char *node[] = {(char *)CAS_BIN, flag, (char *)"-help", NULL};
+        char *client[] = {(char *)CAS_BIN, flag, (char *)"discover", (char *)"help", NULL};
+        ASSERT_EQ(cas_run(node, home, out, sizeof(out)), 0);
+        const char *names[] = { ".z23-research-profile", ".z23-research-profile.pending" };
+        for (size_t i = 0; i < 2; i++) {
+            snprintf(path, sizeof(path), "%s/%s", home, names[i]);
+            FILE *marker = fopen(path, "wb");
+            ASSERT(marker != NULL && fclose(marker) == 0);
+            ASSERT(cas_run(node, home, out, sizeof(out)) != 0 && strstr(out, "requires its selector"));
+            ASSERT_EQ(cas_run(client, home, out, sizeof(out)), 0);
+            ASSERT(unlink(path) == 0);
+        }
+        test_cleanup_tmpdir(home);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_cli_argv_strict(void)
 {
     int failures = 0;
@@ -2341,6 +2366,7 @@ int test_cli_argv_strict(void)
     failures += cas_test_research_import_refusals();
     failures += cas_test_research_datadir();
 #endif
+    failures += cas_test_unselected_marker_names();
     failures += cas_test_observed_incident_refuses();
     failures += cas_test_double_dash_datadir_refuses();
 #if !defined(_WIN32)

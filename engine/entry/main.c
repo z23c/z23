@@ -1114,6 +1114,13 @@ static bool main_research_bind(const struct main_research_selection *research,
 {
     (void)path;
     if (is_cli_mode(argc, argv)) return true;
+#if defined(_WIN32)
+    /* The parsed argument table bounds values independently of the argv scan. */
+    if (!research->profile && !main_research_unselected_dir_ok(GetArg("-datadir", ""))) {
+        fprintf(stderr, "Research profile directory requires its selector.\n");
+        return false;
+    }
+#endif
     if (GetArg("-testnet-profile", NULL) || (research->profile &&
         (GetArg("-testnet", NULL) || GetArg("-regtest", NULL) ||
          GetArg("-regtestshielded", NULL)))) {

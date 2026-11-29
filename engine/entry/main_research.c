@@ -9,7 +9,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include "platform/file_metadata.h"
+#else
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -48,9 +50,9 @@ bool main_research_path(int argc, char **argv,
 #endif
 }
 
-#if !defined(_WIN32)
 static const char main_research_marker[] = ".z23-research-profile";
 static const char main_research_pending[] = ".z23-research-profile.pending";
+#if !defined(_WIN32)
 static const char main_research_identity_ironwood[] = "z23-research-profile:ironwood:v1\n";
 static const char main_research_identity_release2[] =
     "z23-research-profile:ironwood-release2:v1\n";
@@ -172,11 +174,35 @@ bool main_research_identity(const char *path,
 }
 #endif
 
+#if defined(_WIN32)
+static bool main_research_marker_absent(const char *dir, const char *name)
+{
+    char path[4200];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    struct platform_file_metadata metadata;
+    return n > 0 && (size_t)n < sizeof(path) &&
+        platform_file_metadata_read(path, &metadata) == PLATFORM_FILE_METADATA_MISSING;
+}
+
+bool main_research_unselected_dir_ok(const char *dir)
+{
+    char fallback[4096];
+    if (!dir || !*dir) {
+        GetDefaultDataDir(fallback, sizeof(fallback));
+        dir = fallback;
+    }
+    return *dir && main_research_marker_absent(dir, main_research_marker) &&
+        main_research_marker_absent(dir, main_research_pending);
+}
+#endif
+
 bool main_research_unselected_ok(int argc, char **argv)
 {
     if (is_cli_mode(argc, argv)) return true;
 #if defined(_WIN32)
-    return true;
+    char dir[4096];
+    (void)ArgvDataDir(argc, (const char *const *)argv, dir, sizeof(dir));
+    return main_research_unselected_dir_ok(dir);
 #else
     char dir[4096], marker[4200];
     if (!ArgvDataDir(argc, (const char *const *)argv, dir, sizeof(dir)))

@@ -17,7 +17,9 @@ struct main_research_selection {
 bool main_research_path(int argc, char **argv,
     const struct main_research_selection *selection, char *arg, size_t capacity);
 bool main_research_unselected_ok(int argc, char **argv);
-#if !defined(_WIN32)
+#if defined(_WIN32)
+bool main_research_unselected_dir_ok(const char *dir);
+#else
 bool main_research_identity(const char *path,
     const struct chain_research_descriptor *profile);
 #endif
