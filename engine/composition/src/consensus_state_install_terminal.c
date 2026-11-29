@@ -501,8 +501,10 @@ static struct zcl_result icb_terminal_stage_bound(const char *bundle_path, const
         consensus_state_artifact_evidence_file_digest(source, stage->whole) &&
         consensus_state_artifact_evidence_digest(source, stage->logical);
     const char *refusal = ok ? icb_terminal_source_refusal(source, stage->whole, observation) : NULL;
-    ok = ok && !refusal && consensus_state_install_stage(datadir, source, stage->retained, sizeof(stage->retained), &stage->staged) &&
+    const char *stage_reason = NULL;
+    ok = ok && !refusal && consensus_state_install_stage_reason(datadir, source, stage->retained, sizeof(stage->retained), &stage->staged, &stage_reason) &&
         (!observation || consensus_state_stage_evidence_matches(stage->staged, stage->whole, stage->logical));
+    if (!refusal) refusal = stage_reason;
     if (!consensus_state_artifact_evidence_close(&source)) ok = false;
     if (!ok) {
         (void)consensus_state_artifact_evidence_close(&stage->staged);

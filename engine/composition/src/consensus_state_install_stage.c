@@ -23,10 +23,15 @@
 
 static _Atomic unsigned g_stage_nonce;
 
-static bool cis_private_dir(int fd)
+static bool cis_private_dir(int fd, const char **reason, const char *label)
 {
     struct stat st;
-    return !fstat(fd, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0077);
+    if (fstat(fd, &st) || !S_ISDIR(st.st_mode)) return false;
+    if (st.st_uid != geteuid() || (st.st_mode & 0077)) {
+        if (reason) *reason = label;
+        return false;
+    }
+    return true;
 }
 static bool cis_named_identity(int dir, const char *name, int fd)
 {
@@ -118,10 +123,10 @@ static bool cis_prepare_names(const char *datadir, const struct consensus_state_
     if (n < 0 || (size_t)n >= cap) { out[0] = 0; return false; }
     return true;
 }
-static bool cis_open_dirs(const char *datadir, int *root_out, int *dir_out)
+static bool cis_open_dirs(const char *datadir, int *root_out, int *dir_out, const char **reason)
 {
     int root = open(datadir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (root < 0 || !cis_private_dir(root) || !boot_datadir_lock_matches_fd(root)) {
+    if (root < 0 || !cis_private_dir(root, reason, "datadir must be owned by the node user and private (no group or other permissions)") || !boot_datadir_lock_matches_fd(root)) {
         if (root >= 0) close(root);
         return false;
     }
@@ -133,9 +138,10 @@ static bool cis_open_dirs(const char *datadir, int *root_out, int *dir_out)
 }
 static bool cis_finish_opened(int root, int dir, const char *datadir,
     const struct consensus_state_artifact_evidence *source, const char *final, const char *temp,
-    const uint8_t whole[32], const uint8_t logical[32], struct consensus_state_artifact_evidence **staged)
+    const uint8_t whole[32], const uint8_t logical[32], struct consensus_state_artifact_evidence **staged,
+    const char **reason)
 {
-    bool ok = dir >= 0 && cis_private_dir(dir) && !fsync(root) &&
+    bool ok = dir >= 0 && cis_private_dir(dir, reason, "bundles directory must be owned by the node user and private (no group or other permissions)") && !fsync(root) &&
         (cis_verify(dir, final, whole, logical) || cis_copy_publish(dir, temp, final, source, whole, logical)) &&
         cis_admit(dir, final, whole, logical, staged) && !fsync(dir);
     if (ok) ok = cis_directories_unchanged(root, dir, datadir);
@@ -145,16 +151,17 @@ static bool cis_finish_opened(int root, int dir, const char *datadir,
 }
 static bool cis_stage_platform_arm(const char *datadir,
     const struct consensus_state_artifact_evidence *source, char *out, size_t cap,
-    struct consensus_state_artifact_evidence **staged)
+    struct consensus_state_artifact_evidence **staged, const char **reason)
 {
+    if (reason) *reason = NULL;
     if (out && cap) out[0] = 0;
     if (staged) *staged = NULL;
     if (!datadir || !source || !out || !cap || !staged) return false;
     uint8_t whole[32], logical[32]; char final[160], temp[96];
     if (!cis_prepare_names(datadir, source, out, cap, final, temp, whole, logical)) return false;
     int root, dir;
-    if (!cis_open_dirs(datadir, &root, &dir)) { out[0] = 0; return false; }
-    bool ok = cis_finish_opened(root, dir, datadir, source, final, temp, whole, logical, staged);
+    if (!cis_open_dirs(datadir, &root, &dir, reason)) { out[0] = 0; return false; }
+    bool ok = cis_finish_opened(root, dir, datadir, source, final, temp, whole, logical, staged, reason);
     if (!ok) { out[0] = 0; if (*staged) (void)consensus_state_artifact_evidence_close(staged); }
     return ok;
 }
@@ -203,14 +210,18 @@ static char *cis_old_find_platform_arm(const char *datadir, const struct wallet_
 { (void)datadir; (void)expected; return NULL; }
 static bool cis_stage_platform_arm(const char *datadir,
     const struct consensus_state_artifact_evidence *source, char *out, size_t cap,
-    struct consensus_state_artifact_evidence **staged)
-{ (void)datadir; (void)source; if (out && cap) out[0] = 0; if (staged) *staged = NULL; return false; }
+    struct consensus_state_artifact_evidence **staged, const char **reason)
+{ (void)datadir; (void)source; if (out && cap) out[0] = 0; if (staged) *staged = NULL; if (reason) *reason = NULL; return false; }
 #endif
 
 bool consensus_state_install_stage(const char *datadir,
     const struct consensus_state_artifact_evidence *source, char *out, size_t cap,
     struct consensus_state_artifact_evidence **staged)
-{ return cis_stage_platform_arm(datadir, source, out, cap, staged); }
+{ return cis_stage_platform_arm(datadir, source, out, cap, staged, NULL); }
+bool consensus_state_install_stage_reason(const char *datadir,
+    const struct consensus_state_artifact_evidence *source, char *out, size_t cap,
+    struct consensus_state_artifact_evidence **staged, const char **reason)
+{ return cis_stage_platform_arm(datadir, source, out, cap, staged, reason); }
 bool consensus_state_old_artifact_matches(const char *path,
     const struct wallet_cutover_binding *expected)
 { return cis_old_matches_platform_arm(path, expected); }

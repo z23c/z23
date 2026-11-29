@@ -7079,11 +7079,26 @@ static bool csi_stage_swap_replacement(const char *original, const char *replace
     if (!consensus_state_artifact_evidence_close(&b)) ok = false;
     return ok;
 }
+static bool csi_stage_mode_refusal(struct rung_act_ctx *c, struct node_db *node,
+                                   struct wallet_sqlite *ws, struct main_state *main)
+{
+    char bundles[512];
+    int size = snprintf(bundles, sizeof(bundles), "%s/bundles", c->rdir);
+    if (size < 0 || (size_t)size >= sizeof(bundles) || mkdir(bundles, 0700) || chmod(bundles, 0775)) return false;
+    struct consensus_state_install_runtime_result refused = {0};
+    struct zcl_result mode_result = boot_install_terminal_bundle(node, main, c->kb.path, c->rdir, &refused);
+    struct wallet_cutover_binding before;
+    bool private_refusal = !mode_result.ok && strstr(refused.reason, "bundles directory must be owned") &&
+        strstr(mode_result.message, "no group or other permissions") && !refused.state_installed &&
+        wallet_sqlite_cutover_read(ws, &before) == WALLET_CUTOVER_ABSENT && !boot_consensus_bundle_marker_exists(c->rdir);
+    return chmod(bundles, 0700) == 0 && private_refusal;
+}
 static bool csi_stage_swap_child(const char *root)
 {
     struct rung_act_ctx c; struct node_db *node = NULL; struct wallet_sqlite *ws = NULL;
     struct wallet *wallet = NULL; struct main_state *main = NULL; struct coins_view_cache cache;
-    if (!csi_guarded_child_setup(&c, root, &node, &ws, &wallet, &main, &cache)) return false;
+    if (!csi_guarded_child_setup(&c, root, &node, &ws, &wallet, &main, &cache) ||
+        !csi_stage_mode_refusal(&c, node, ws, main)) return false;
     char replacement[512];
     int n = snprintf(replacement, sizeof(replacement), "%s/stage-other.sqlite", root);
     if (n < 0 || (size_t)n >= sizeof(replacement) ||
