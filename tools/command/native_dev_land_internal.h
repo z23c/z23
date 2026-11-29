@@ -125,6 +125,9 @@ struct dl_row {
      * the new main. Both "" when nothing was re-derived. Optional on disk. */
     char seal_old_root[65];
     char seal_new_root[65];
+    /* Advisory identity of the synthetic stack base used for this replay. */
+    char stack_base[80];
+    long long stack_cuts;
     /* The red-main breaker mark (native_dev_land_red_breaker.c): "" or
      * "parked:<group>:<since seq>:<since unix>:<at unix>" on a queued row,
      * "cleared:..." on the row whose passing proof cleared the group.
@@ -231,6 +234,31 @@ int dl_rebase(const struct dl_dirs *d, struct dl_row *row,
  * and the same (local, base), for a scratch worktree that proves nothing. */
 int dl_rebase_pair(const struct dl_dirs *d, struct dl_row *row,
                    const char *observed_main, char *why, size_t why_cap);
+typedef int (*dl_stack_git_fn)(void *, const char *const *, char *, size_t);
+typedef bool (*dl_stack_commit_fn)(void *, const char *, const char *const *,
+                                   size_t, char [80]);
+typedef char dl_stack_oid_t[80];
+struct dl_stack_writer {
+    dl_stack_git_fn run;
+    void *ctx;
+    bool sign;
+    bool fixture_identity;
+    const char *message;
+};
+int dl_stack_cuts(dl_stack_git_fn run, void *ctx, const char *land_dir,
+                  const char *mb, const char *tip, char cuts[][80],
+                  size_t max, size_t *n);
+int dl_stack_base(dl_stack_git_fn run, void *ctx, dl_stack_commit_fn commit,
+                  void *commit_ctx, const char *mb, const dl_stack_oid_t cuts[],
+                  size_t n, char base[80], char *why, size_t why_cap);
+bool dl_stack_write(void *ctx, const char *tree, const char *const *parents,
+                    size_t count, char out[80]);
+int dl_stack_origin(dl_stack_git_fn run, void *ctx, const char *land_dir,
+                    const char *mb, const char *tip, struct dl_stack_writer *writer,
+                    char base[80], size_t *count, char *why, size_t why_cap);
+size_t dl_stack_append(const char *base, long long count, char *out,
+                       size_t cap, size_t size);
+bool dl_stack_status(struct json_value *obj, const char *base, long long count);
 /* The row dl_step_pick_row's queue order starts next: the in-flight row, else
  * the first unparked queued row by hold (unheld first), priority, then seq.
  * False when there is none. */

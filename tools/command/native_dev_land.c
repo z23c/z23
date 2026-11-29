@@ -1099,6 +1099,7 @@ static bool dl_row_strings(const char *line, struct dl_row *r)
         { "detail", r->detail, sizeof(r->detail) },
         { "seal_old_root", r->seal_old_root, sizeof(r->seal_old_root) },
         { "seal_new_root", r->seal_new_root, sizeof(r->seal_new_root) },
+        { "stack_base", r->stack_base, sizeof(r->stack_base) },
         { "red_main", r->red_main, sizeof(r->red_main) }
     };
     struct json_value doc;
@@ -1123,6 +1124,10 @@ static bool dl_parse_dispatch_fields(const char *line, struct dl_row *r)
     /* Absent, non-integer or out-of-range (ERANGE) text stays 0; any other non-zero integer (or "1x") is spent. */
     r->producer_recovered = r->producer_recovered != 0;
     (void)dl_line_int(line, "train_solo", &r->train_solo);
+    (void)dl_line_int(line, "stack_cuts", &r->stack_cuts);
+    if (!dl_sha_ok(r->stack_base) || r->stack_cuts < 1 || r->stack_cuts > 32) {
+        r->stack_base[0] = '\0'; r->stack_cuts = 0;
+    }
     r->train_solo = r->train_solo != 0;
     if (!dl_sha_ok(r->train_commit))
         r->train_commit[0] = '\0';
@@ -1365,6 +1370,7 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     size_t size = dl_failure_append(r, out, cap, (size_t)w);
     size = dl_terminal_time_append(r, out, cap, size);
     size = dl_seal_append(r, out, cap, size);
+    size = dl_stack_append(r->stack_base, r->stack_cuts, out, cap, size);
     size = dlrb_append(r, out, cap, size);
     if (len_out)
         *len_out = size;
@@ -1911,7 +1917,7 @@ int dl_budget_ms(int limit_ms)
 int dl_git(const char *dir, const char *const *args, char *out,
                   size_t cap, int timeout_ms)
 {
-    const char *argv[32];
+    const char *argv[96];
     size_t n = 0;
     if (out && cap)
         out[0] = '\0';
@@ -5200,6 +5206,7 @@ static bool dl_push_queued(struct json_value *arr, const struct dl_row *r)
          json_push_kv_str(&item, "train_intent", r->proof_intent) &&
          json_push_kv_str(&item, "train_commit", r->train_commit) &&
          json_push_kv_str(&item, "phase", r->phase) &&
+         dl_stack_status(&item, r->stack_base, r->stack_cuts) &&
          json_push_back(arr, &item);
     json_free(&item);
     return ok;
@@ -5267,6 +5274,7 @@ static bool dl_push_inflight(struct json_value *obj, const struct dl_row *r,
            json_push_kv_str(obj, "local", r->local) &&
            json_push_kv_str(obj, "tree", r->tree) &&
            json_push_kv_str(obj, "proof_intent", r->proof_intent) &&
+           dl_stack_status(obj, r->stack_base, r->stack_cuts) &&
            dl_push_inflight_evidence(obj, r) &&
            dl_push_publication_fields(obj, r) &&
            dl_push_proof_action(obj, r, proof_root);
@@ -5331,6 +5339,7 @@ static bool dl_push_failed_next(struct json_value *item, const struct dl_row *r)
 static bool dl_push_outcome_detail(struct json_value *item, const struct dl_row *r)
 {
     return json_push_kv_str(item, "detail", r->detail) &&
+           dl_stack_status(item, r->stack_base, r->stack_cuts) &&
            dl_engine_refs_render(item, r->engine_refs) && dl_push_failed_next(item, r);
 }
 
@@ -6280,6 +6289,8 @@ bool dl_fixture_unsigned(void)
     return allow && strcmp(allow, "1") == 0 && dl_stub() != NULL;
 }
 
+static int dl_tree_git(void *ctx, const char *const *args, char *out, size_t cap);
+
 /* Preserve the resolved source while giving the integrated proposal a linear
  * publication identity. The queue retains the original submitted tip.
  * `replay` marks a commit dl_rebase() will replay onto a newer main, where
@@ -6298,21 +6309,11 @@ static bool dl_linear_commit(const struct dl_dirs *d, struct dl_row *row,
             "Prepare integrated candidate for linear publication\n\n"
             "Original-Candidate: %s\nIntegrated-Base: %s\nSource-Tree: %s",
             row->tip, base, tree);
-    const char *args[11];
-    size_t n = 0;
-    args[n++] = "--no-replace-objects";
-    args[n++] = "commit-tree";
-    if (dl_commit_unsigned())
-        args[n++] = "--no-gpg-sign";
-    else if (!dl_fixture_unsigned())
-        args[n++] = "-S";
-    args[n++] = tree;
-    args[n++] = "-p"; args[n++] = base;
-    args[n++] = "-m"; args[n++] = message;
-    args[n] = NULL;
-    if (dl_git(d->wt, args, commit, 80, DL_GIT_TIMEOUT_MS) != 0)
+    struct dl_stack_writer writer = { dl_tree_git, (void *)d->wt,
+        !dl_commit_unsigned() && !dl_fixture_unsigned(), false, message };
+    const char *parents[] = { base };
+    if (!dl_stack_write(&writer, tree, parents, 1, commit))
         return false;
-    dl_trim(commit);
     char checked[80];
     return dl_rev_parse(d->wt, commit, checked) && strcmp(commit, checked) == 0;
 }
@@ -6473,7 +6474,16 @@ static bool dl_linearize_for_rebase(const struct dl_dirs *d,
     int equal = dl_equal_tree_ancestor(dl_tree_git, (void *)d->wt, observed_main, row->tip, mb);
     if (equal < 0) { (void)snprintf(why, why_cap, "cannot verify equivalent-base ancestry"); return false; }
     if (equal > 0) return dl_linearize_equal_tree(d, row, observed_main, why, why_cap);
-    return !mb[0] || dl_linearize(d, row, mb, true, why, why_cap);
+    if (!mb[0]) return true;
+    char decline[256] = ""; size_t cuts = 0;
+    struct dl_stack_writer writer = { dl_tree_git, (void *)d->wt,
+        !dl_commit_unsigned() && !dl_fixture_unsigned(), false, NULL };
+    int stack = dl_stack_origin(dl_tree_git, (void *)d->wt, d->land, mb,
+                                row->tip, &writer, row->stack_base, &cuts,
+                                decline, sizeof(decline));
+    row->stack_cuts = (long long)cuts;
+    if (stack != 1 && decline[0]) { dl_log(row, "stack declined: "); dl_log(row, decline); dl_log(row, "\n"); }
+    return dl_linearize(d, row, stack == 1 ? row->stack_base : mb, true, why, why_cap);
 }
 
 /* Resolve and check out the exact submitted tip in the private worktree. */
@@ -6588,10 +6598,10 @@ static bool dl_rebase_signs(void)
     return !dl_commit_unsigned() && !dl_fixture_unsigned();
 }
 
-static int dl_rebase_replay(const struct dl_dirs *d, const char *onto,
+static int dl_rebase_replay(const struct dl_dirs *d, const char *onto, const char *base,
                             char *buf, size_t cap)
 {
-    const char *args[8];
+    const char *args[10];
     size_t n = 0;
     args[n++] = "--no-replace-objects";
     args[n++] = "-c";
@@ -6599,7 +6609,9 @@ static int dl_rebase_replay(const struct dl_dirs *d, const char *onto,
     args[n++] = "rebase";
     if (dl_rebase_signs())
         args[n++] = "--gpg-sign";
+    if (base[0]) args[n++] = "--onto";
     args[n++] = onto;
+    if (base[0]) args[n++] = base;
     args[n] = NULL;
     return dl_git(d->wt, args, buf, cap, DL_GIT_TIMEOUT_MS);
 }
@@ -6642,6 +6654,7 @@ int dl_rebase_pair(const struct dl_dirs *d, struct dl_row *row,
     bool integrated = false;
     const char *unmerged_args[] = { "diff", "--name-only", "--diff-filter=U", NULL };
     struct dl_seal_gate gate = { DL_SEAL_NO, "" };
+    row->stack_base[0] = '\0'; row->stack_cuts = 0;
     if (!dl_rebase_clear_leftover(d)) {
         (void)snprintf(why, why_cap, "%s", "cannot abort a rebase left in the "
                                            "landing worktree");
@@ -6658,7 +6671,7 @@ int dl_rebase_pair(const struct dl_dirs *d, struct dl_row *row,
      * can reintroduce conflicts from previously published work. Skip only
      * that replay; preparation and exact proof below remain mandatory. */
     if (!integrated &&
-        dl_rebase_replay(d, observed_main, buf, sizeof(buf)) != 0) {
+        dl_rebase_replay(d, observed_main, row->stack_base, buf, sizeof(buf)) != 0) {
         char paths[DL_GIT_CAP], seal_why[400];
         (void)dl_git(d->wt, unmerged_args, paths, sizeof(paths),
                      DL_GIT_TIMEOUT_MS);
@@ -11403,6 +11416,8 @@ struct dl_pc {
     char cwd[4096 + 32]; /* scratch cwd every spawn runs in, off the worktree */
     char *buf;
     size_t cap;
+    char stack_base[80];
+    size_t stack_cuts;
     char why[1152];
 };
 
@@ -11491,7 +11506,7 @@ static bool dl_pc_expired(struct dl_pc *pc)
 static int dl_pc_spawn(const struct dl_pc *pc, const char *const *args,
                        char *out, size_t cap, int timeout_ms)
 {
-    const char *argv[24];
+    const char *argv[96];
     char gd[4096 + 16];
     size_t n = 0;
     char sink[2];
@@ -11638,6 +11653,7 @@ static enum dl_precheck dl_precheck_head(struct dl_pc *pc,
     bool merges = false;
     const char *anc_args[] = { "--no-replace-objects", "merge-base",
                                "--is-ancestor", pc->main, tip, NULL };
+    pc->stack_base[0] = '\0'; pc->stack_cuts = 0;
     if (!dl_pc_rev(pc, row->tip, tip))
         return dl_precheck_uncertain(pc, "tip not in the landing object "
                                          "store");
@@ -11655,12 +11671,22 @@ static enum dl_precheck dl_precheck_head(struct dl_pc *pc,
         *replay = true;
         return DL_PRECHECK_CLEAN;
     }
-    if (!dl_precheck_base(pc, tip, mb, &merges))
+    char decline[256] = "";
+    struct dl_stack_writer writer = { dl_pc_tree_git, pc, false, true, NULL };
+    (void)dl_stack_origin(dl_pc_tree_git, pc, pc->d->land, mb, tip, &writer,
+                          pc->stack_base, &pc->stack_cuts, decline, sizeof(decline));
+    if (decline[0]) {
+        char note[300];
+        (void)snprintf(note, sizeof(note), "stack declined: %s\n", decline);
+        dl_precheck_log(pc->d, note);
+    }
+    const char *origin = pc->stack_base[0] ? pc->stack_base : mb;
+    if (!dl_precheck_base(pc, tip, origin, &merges))
         return dl_precheck_uncertain(pc, "no merge base or merge list with "
                                          "main");
     (void)snprintf(head, 80, "%s", tip);
     (void)snprintf(tree, sizeof(tree), "%s^{tree}", tip);
-    if (merges && !dl_precheck_commit(pc, tree, mb, head))
+    if (merges && !dl_precheck_commit(pc, tree, origin, head))
         return dl_precheck_uncertain(pc, "cannot cut the linear candidate "
                                          "commit");
     *replay = true;
@@ -11678,7 +11704,8 @@ static int dl_precheck_list(struct dl_pc *pc, const char *head)
     const char *args[] = { "--no-replace-objects", "rev-list",
                            "--cherry-pick", "--right-only", "--no-merges",
                            "--topo-order", "--reverse", range, NULL };
-    (void)snprintf(range, sizeof(range), "%s...%s", pc->main, head);
+    (void)snprintf(range, sizeof(range), "%s...%s",
+                   pc->stack_base[0] ? pc->stack_base : pc->main, head);
     if (dl_pc_git(pc, args, pc->buf, pc->cap) != 0 ||
         strlen(pc->buf) + 1 >= pc->cap)
         return -1;
@@ -11798,11 +11825,13 @@ static enum dl_precheck dl_precheck_replay(struct dl_pc *pc, char *list,
 }
 
 static enum dl_precheck dl_precheck_row(struct dl_pc *pc,
-                                        const struct dl_row *row)
+                                        struct dl_row *row)
 {
     char head[80];
     bool replay = false;
     enum dl_precheck shape = dl_precheck_head(pc, row, head, &replay);
+    (void)snprintf(row->stack_base, sizeof(row->stack_base), "%s", pc->stack_base);
+    row->stack_cuts = (long long)pc->stack_cuts;
     if (shape != DL_PRECHECK_CLEAN || !replay)
         return shape;
     int count = dl_precheck_list(pc, head);
@@ -11813,6 +11842,7 @@ static enum dl_precheck dl_precheck_row(struct dl_pc *pc,
                        "%d commits to replay, over the bound", count);
         return DL_PRECHECK_DEFERRED;
     }
+    (void)snprintf(pc->why, sizeof(pc->why), "replayed_commits=%d", count);
     if (count == 0)
         return DL_PRECHECK_CLEAN;
     /* The list moves out of the capture, which each merge below reuses. */
@@ -11843,6 +11873,8 @@ static bool dl_precheck_end(const struct dl_dirs *d, struct dl_row *row,
 struct dl_precheck_seen {
     long long seq;
     char tip[80];
+    char stack_base[80];
+    long long stack_cuts;
     bool settled;
 };
 
@@ -11855,7 +11887,10 @@ static void dl_precheck_record(const struct dl_dirs *d, struct dl_row *row,
                                const char *observed_main)
 {
     char why[160];
+    row->stack_base[0] = '\0'; row->stack_cuts = 0;
     if (s->settled) {
+        (void)snprintf(row->stack_base, sizeof(row->stack_base), "%s", s->stack_base);
+        row->stack_cuts = s->stack_cuts;
         (void)snprintf(row->prechecked, sizeof(row->prechecked), "%s",
                        observed_main);
         row->uncertain_main[0] = '\0';
@@ -11967,6 +12002,8 @@ static void dl_precheck_see(struct dl_precheck_tally *t,
     struct dl_precheck_seen *s = &t->seen[t->nseen++];
     s->seq = row->seq;
     (void)snprintf(s->tip, sizeof(s->tip), "%s", row->tip);
+    (void)snprintf(s->stack_base, sizeof(s->stack_base), "%s", row->stack_base);
+    s->stack_cuts = row->stack_cuts;
     s->settled = settled;
 }
 

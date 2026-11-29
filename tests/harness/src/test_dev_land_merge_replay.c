@@ -226,6 +226,534 @@ static bool dlx_mark_is(const char *dir, const char *fmt, const char *want)
            strcmp(out, want) == 0;
 }
 
+struct dlx_stack_rig {
+    char wt[1200], land[1300], main[64], tip[64], cut[64], merge[64];
+};
+
+static bool dlx_stack_step(const char *wt, const char *path, const char *body,
+                           const char *msg, char out[64])
+{
+    return dlx_write_dep(wt, path, body) && dlx_commit_tree(wt, msg, out);
+}
+
+static bool dlx_stack_switch(const char *wt, const char *branch, const char *start)
+{
+    const char *args[] = { "checkout", "--quiet", "-b", branch, start, NULL };
+    return dlx_git(wt, args) == 0;
+}
+
+static bool dlx_stack_merge(const char *wt, const char *commit)
+{
+    const char *args[] = { "merge", "--quiet", "--no-ff", "--no-gpg-sign",
+                           "-m", "merge fixture", commit, NULL };
+    return dlx_git(wt, args) == 0;
+}
+
+static bool dlx_stack_init(struct dlx_stack_rig *r, int shape, char base[64],
+                           char modified[64])
+{
+    char tag[32];
+    const char *init[] = { "init", "--quiet", "--initial-branch=main", NULL };
+    const char *base_f = "inc1\ninc2\ninc3\ninc4\n";
+    const char *main_f = "inc1\ninc2x\ninc3x\ninc4\n";
+    (void)snprintf(tag, sizeof(tag), "stack_rebase_%d", shape);
+    test_make_tmpdir(r->wt, sizeof(r->wt), "dev_land_stack", tag);
+    return dlx_git(r->wt, init) == 0 &&
+        dlx_stack_step(r->wt, "f.c", base_f, "base", base) &&
+        dlx_stack_step(r->wt, "f.c", main_f, "main context", modified);
+}
+
+static bool dlx_stack_cut_before_merge(struct dlx_stack_rig *r, int shape,
+                                       const char *base, const char *modified)
+{
+    char ignored[64];
+    const char *cut_f = "inc1\ninc2\ninc_new\ninc3\ninc4\n";
+    const char *main_f = "inc1\ninc2x\ninc_new\ninc3x\ninc4\n";
+    const char *checkout[] = { "checkout", "--quiet", "main", NULL };
+    if (!dlx_stack_switch(r->wt, "parent", base) ||
+        !dlx_stack_step(r->wt, "f.c", cut_f, "landed parent", r->cut) ||
+        dlx_git(r->wt, checkout) != 0 ||
+        !dlx_stack_step(r->wt, "f.c", main_f, "landed form", r->main))
+        return false;
+    if (!dlx_stack_switch(r->wt, "lane", shape == 0 ? base : r->cut))
+        return false;
+    if (shape == 0 &&
+        (!dlx_stack_step(r->wt, "h.c", "own h\n", "lane h", ignored) ||
+         !dlx_stack_merge(r->wt, r->cut)))
+        return false;
+    (void)modified;
+    return dlx_stack_step(r->wt, "k.c", "own k\n", "lane k", r->tip);
+}
+
+static bool dlx_stack_cut_after_merge(struct dlx_stack_rig *r,
+                                      const char *base, const char *modified)
+{
+    char ignored[64];
+    const char *cut_f = "inc1\ninc2x\ninc_new\ninc3x\ninc4\n";
+    const char *main_f = "inc1\ninc2xx\ninc_new\ninc3xx\ninc4\n";
+    const char *checkout[] = { "checkout", "--quiet", "main", NULL };
+    if (!dlx_stack_switch(r->wt, "lane", base) ||
+        !dlx_stack_step(r->wt, "h.c", "own h\n", "lane h", ignored) ||
+        !dlx_stack_merge(r->wt, modified) ||
+        !dlx_stack_step(r->wt, "f.c", cut_f, "landed parent", r->cut) ||
+        !dlx_stack_step(r->wt, "k.c", "own k\n", "lane k", ignored) ||
+        !dlx_stack_step(r->wt, "k2.c", "own k2\n", "lane k2", r->tip) ||
+        dlx_git(r->wt, checkout) != 0 ||
+        !dlx_write_dep(r->wt, "h.c", "own h\n") ||
+        !dlx_stack_step(r->wt, "f.c", cut_f, "landed form", ignored))
+        return false;
+    return dlx_stack_step(r->wt, "f.c", main_f, "main later", r->main);
+}
+
+static bool dlx_stack_fixture(struct dlx_stack_rig *r, int shape)
+{
+    char base[64], modified[64], path[1400], line[256];
+    if (!dlx_stack_init(r, shape, base, modified) ||
+        !(shape % 10 == 2 ? dlx_stack_cut_after_merge(r, base, modified) :
+                       dlx_stack_cut_before_merge(r, shape % 10, base, modified)))
+        return false;
+    (void)snprintf(r->land, sizeof(r->land), "%s/land-fixture", r->wt);
+    (void)snprintf(path, sizeof(path), "%s/outcomes.jsonl", r->land);
+    (void)snprintf(line, sizeof(line), "{\"state\":\"landed\",\"tip\":\"%s\"}\n", r->cut);
+    return dlx_mkdir_p(r->land) && dlx_write(path, line);
+}
+
+bool dlx_stack_precheck_fixture(int shape, char *wt, size_t wt_cap,
+                                char main[64], char tip[64], char cut[64]);
+bool dlx_stack_precheck_fixture(int shape, char *wt, size_t wt_cap,
+                                char main[64], char tip[64], char cut[64])
+{
+    struct dlx_stack_rig r = {0};
+    if (!dlx_stack_fixture(&r, shape + 10) ||
+        snprintf(wt, wt_cap, "%s", r.wt) >= (int)wt_cap)
+        return false;
+    (void)snprintf(main, 64, "%s", r.main);
+    (void)snprintf(tip, 64, "%s", r.tip);
+    (void)snprintf(cut, 64, "%s", r.cut);
+    return true;
+}
+
+int dlx_stack_history_fixture(int shape, bool queued, char *wt, size_t wt_cap,
+                              char main[64], char tip[64], char cut[64]);
+int dlx_stack_history_fixture(int shape, bool queued, char *wt, size_t wt_cap,
+                              char main[64], char tip[64], char cut[64])
+{
+    static const char main_oid[] = "a31ab628ed01ffb759b254abaa022bfed83b3939";
+    static const char cut_oid[] = "3871693c5cc32a4317c247c9cd9426621bcbef81";
+    const char *tip_oid = shape ? "a3184c40064b" : "3312bcbaf1d440bc6c6faf3d8f3c79680137444d";
+    char source[4096], root[1200], tag[64], out[8192];
+    const char *rev[] = { "rev-parse", "--verify", tip_oid, NULL };
+    const char *has_main[] = { "cat-file", "-e", main_oid, NULL };
+    const char *has_cut[] = { "cat-file", "-e", cut_oid, NULL };
+    if (!getcwd(source, sizeof(source))) return -1;
+    if (dlx_git(source, has_main) != 0 || dlx_git(source, has_cut) != 0 ||
+        dlx_git_out(source, rev, tip, 64) != 0) return 0;
+    (void)snprintf(main, 64, "%s", main_oid);
+    (void)snprintf(cut, 64, "%s", cut_oid);
+    (void)snprintf(tag, sizeof(tag), "history_%d_%d", queued, shape);
+    test_make_tmpdir(root, sizeof(root), "dev_land_stack", tag);
+    if (snprintf(wt, wt_cap, "%s/clone", root) >= (int)wt_cap) return -1;
+    const char *clone[] = { "git", "clone", "--shared", "--no-checkout",
+                            "--quiet", source, wt, NULL };
+    return zcl_spawn_capture(clone, out, sizeof(out), 120000) == 0 ? 1 : -1;
+}
+
+static int dlx_stack_history_case(int shape)
+{
+    int failures = 0;
+    struct dl_dirs d = {0};
+    struct dl_row row = {0};
+    char main[64], tip[64], cut[64], why[512] = "", range[160], count[64];
+    const char *count_args[] = { "rev-list", "--count", range, NULL };
+    dlx_isolate(shape ? "stack_history_second" : "stack_history_first");
+    int setup = dlx_stack_history_fixture(shape, false, d.wt, sizeof(d.wt),
+                                          main, tip, cut);
+    if (setup == 0) {
+        printf("SKIP stack history %d: required Git objects unavailable\n", shape);
+        dlx_restore();
+        return 0;
+    }
+    TEST("land: real landed stack parent replays cleanly") {
+        ASSERT_EQ(setup, 1);
+        dlx_landdir(d.land, sizeof(d.land));
+        char line[256];
+        (void)snprintf(line, sizeof(line),
+                       "{\"state\":\"landed\",\"tip\":\"%s\"}\n", cut);
+        ASSERT(dlx_mkdir_p(d.land));
+        ASSERT(dlx_write_dep(d.land, "outcomes.jsonl", line));
+        (void)snprintf(row.tip, sizeof(row.tip), "%s", tip);
+        (void)snprintf(row.worktree, sizeof(row.worktree), "%s", d.wt);
+        dl_unsigned_scratch_set(true);
+        ASSERT_EQ(dl_rebase_pair(&d, &row, main, why, sizeof(why)), 1);
+        (void)snprintf(range, sizeof(range), "%s..HEAD", main);
+        ASSERT(dlx_git_out(d.wt, count_args, count, sizeof(count)) == 0);
+        ASSERT_STR_EQ(count, "1");
+        PASS();
+    }
+_test_next:;
+    dl_unsigned_scratch_set(false);
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_stack_rebase_case(int shape)
+{
+    int failures = 0;
+    struct dlx_stack_rig r = {0};
+    struct dl_dirs d = {0};
+    struct dl_row row = {0};
+    char why[512] = "", range[160], count[64], subject[128], paths[256], base_arg[96];
+    char expected[80], actual[80];
+    const char *count_args[] = { "rev-list", "--count", range, NULL };
+    const char *subject_args[] = { "log", "-1", "--format=%s", NULL };
+    const char *paths_args[] = { "diff", "--name-only", r.main, "HEAD", NULL };
+    const char *tree_args[] = { "rev-parse", "HEAD^{tree}", NULL };
+    const char *expect_args[] = { "merge-tree", "--write-tree", "--no-messages",
+                                  base_arg, r.main, r.tip, NULL };
+    dlx_isolate(shape == 0 ? "stack_merge_after" :
+                shape == 1 ? "stack_linear" : "stack_merge_before");
+    TEST("land: a landed stack parent is excluded from rebase") {
+        ASSERT(dlx_stack_fixture(&r, shape));
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", r.wt);
+        (void)snprintf(d.land, sizeof(d.land), "%s", r.land);
+        (void)snprintf(row.tip, sizeof(row.tip), "%s", r.tip);
+        (void)snprintf(row.worktree, sizeof(row.worktree), "%s", r.wt);
+        dl_unsigned_scratch_set(true);
+        int rc = dl_rebase_pair(&d, &row, r.main, why, sizeof(why));
+        if (rc != 1) fprintf(stderr, "stack shape=%d rebase rc=%d why=%s\n", shape, rc, why);
+        ASSERT_EQ(rc, 1);
+        ASSERT(row.stack_base[0] != '\0');
+        (void)snprintf(base_arg, sizeof(base_arg), "--merge-base=%s", row.stack_base);
+        ASSERT(dlx_git_out(r.wt, expect_args, expected, sizeof(expected)) == 0);
+        ASSERT(dlx_git_out(r.wt, tree_args, actual, sizeof(actual)) == 0);
+        ASSERT_STR_EQ(actual, expected);
+        (void)snprintf(range, sizeof(range), "%s..HEAD", r.main);
+        ASSERT(dlx_git_out(r.wt, count_args, count, sizeof(count)) == 0);
+        ASSERT_STR_EQ(count, shape == 2 ? "2" : "1");
+        ASSERT(dlx_git_out(r.wt, paths_args, paths, sizeof(paths)) == 0);
+        ASSERT_STR_EQ(paths, shape == 0 ? "h.c\nk.c" :
+                             shape == 1 ? "k.c" : "k.c\nk2.c");
+        if (shape == 2) {
+            ASSERT(dlx_git_out(r.wt, subject_args, subject, sizeof(subject)) == 0);
+            ASSERT_STR_EQ(subject, "lane k2");
+        }
+        PASS();
+    }
+_test_next:;
+    dl_unsigned_scratch_set(false);
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_stack_ledger_control(int mode)
+{
+    int failures = 0;
+    struct dlx_stack_rig r = {0};
+    struct dl_dirs d = {0};
+    struct dl_row row = {0};
+    char why[512] = "", line[256];
+    dlx_isolate("stack_ledger_control");
+    TEST("land: non-landed, malformed, absent and duplicate stack tips keep old replay") {
+        ASSERT(dlx_stack_fixture(&r, 1));
+        const char *state = mode == 0 ? "failed" : "conflict";
+        (void)snprintf(line, sizeof(line), "{\"state\":\"%s\",\"tip\":\"%s\"}\n", state, r.cut);
+        if (mode == 2) (void)snprintf(line, sizeof(line), "{broken\n");
+        if (mode != 3) ASSERT(dlx_write_dep(r.land, "outcomes.jsonl", line));
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", r.wt);
+        if (mode != 3) (void)snprintf(d.land, sizeof(d.land), "%s", r.land);
+        (void)snprintf(row.tip, sizeof(row.tip), "%s", mode == 4 ? r.cut : r.tip);
+        (void)snprintf(row.worktree, sizeof(row.worktree), "%s", r.wt);
+        (void)snprintf(row.log_path, sizeof(row.log_path), "%s/attempt.log", r.land);
+        if (mode == 4) {
+            (void)snprintf(line, sizeof(line), "{\"state\":\"landed\",\"tip\":\"%s\"}\n", r.cut);
+            ASSERT(dlx_write_dep(r.land, "outcomes.jsonl", line));
+        }
+        dl_unsigned_scratch_set(true);
+        ASSERT_EQ(dl_rebase_pair(&d, &row, r.main, why, sizeof(why)), 0);
+        ASSERT(strstr(why, "f.c") != NULL);
+        ASSERT(!row.stack_base[0] && row.stack_cuts == 0);
+        if (mode == 2) ASSERT(dlx_qp_file_has(row.log_path, "stack declined:"));
+        PASS();
+    }
+_test_next:;
+    dl_unsigned_scratch_set(false);
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_stack_overlap_control(int shape)
+{
+    int failures = 0;
+    struct dlx_stack_rig r = {0};
+    struct dl_dirs d = {0};
+    struct dl_row row = {0};
+    char why[512] = "", changed[64];
+    dlx_isolate("stack_real_overlap");
+    TEST("land: a real overlap after a landed parent still conflicts") {
+        ASSERT(dlx_stack_fixture(&r, shape));
+        const char *checkout[] = { "checkout", "--quiet", "--detach", r.tip, NULL };
+        const char *body = shape == 2 ? "inc1\nmine\ninc_new\ninc3x\ninc4\n" :
+                                        "inc1\nmine\ninc_new\ninc3\ninc4\n";
+        ASSERT(dlx_git(r.wt, checkout) == 0);
+        ASSERT(dlx_stack_step(r.wt, "f.c", body, "real overlap", changed));
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", r.wt);
+        (void)snprintf(d.land, sizeof(d.land), "%s", r.land);
+        (void)snprintf(row.tip, sizeof(row.tip), "%s", changed);
+        (void)snprintf(row.worktree, sizeof(row.worktree), "%s", r.wt);
+        dl_unsigned_scratch_set(true);
+        ASSERT_EQ(dl_rebase_pair(&d, &row, r.main, why, sizeof(why)), 0);
+        ASSERT(strstr(why, "f.c") != NULL);
+        PASS();
+    }
+_test_next:;
+    dl_unsigned_scratch_set(false);
+    dlx_restore();
+    return failures;
+}
+
+static bool dlx_stack_two_cuts(struct dlx_stack_rig *r, bool overlap)
+{
+    char second[64], ignored[64], rows[512];
+    const char *checkout_cut[] = { "checkout", "--quiet", "--detach", r->cut, NULL };
+    const char *checkout_main[] = { "checkout", "--quiet", "--detach", r->main, NULL };
+    if (!dlx_stack_fixture(r, 1) ||
+        !dlx_write_dep(r->wt, ".git/info/exclude", "land-fixture/\n") ||
+        dlx_git(r->wt, checkout_cut) != 0)
+        return false;
+    const char *file = overlap ? "f.c" : "q.c";
+    const char *body = overlap ? "inc1\nchanged\ninc_new\ninc3\ninc4\n" : "landed q\n";
+    if (!dlx_stack_step(r->wt, file, body, "landed q", second) ||
+        !dlx_stack_step(r->wt, "k.c", "own k\n", "lane k", r->tip) ||
+        dlx_git(r->wt, checkout_main) != 0)
+        return false;
+    const char *main_body = overlap ? "inc1\nchanged\ninc_new\ninc3x\ninc4\n" : body;
+    if (!dlx_stack_step(r->wt, file, main_body, "landed q form", ignored))
+        return false;
+    (void)snprintf(r->main, sizeof(r->main), "%s", ignored);
+    (void)snprintf(rows, sizeof(rows),
+        "{\"state\":\"landed\",\"tip\":\"%s\"}\n"
+        "{\"state\":\"landed\",\"tip\":\"%s\"}\n", r->cut, second);
+    return dlx_write_dep(r->land, "outcomes.jsonl", rows);
+}
+
+static int dlx_stack_multi_control(bool overlap)
+{
+    int failures = 0;
+    struct dlx_stack_rig r = {0};
+    struct dl_dirs d = {0};
+    struct dl_row row = {0};
+    char why[512] = "", range[160], count[64];
+    const char *count_args[] = { "rev-list", "--count", range, NULL };
+    dlx_isolate(overlap ? "stack_fold_conflict" : "stack_two_cuts");
+    TEST("land: multiple landed cuts fold, or a conflicting fold declines") {
+        ASSERT(dlx_stack_two_cuts(&r, overlap));
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", r.wt);
+        (void)snprintf(d.land, sizeof(d.land), "%s", r.land);
+        (void)snprintf(row.tip, sizeof(row.tip), "%s", r.tip);
+        (void)snprintf(row.worktree, sizeof(row.worktree), "%s", r.wt);
+        (void)snprintf(row.log_path, sizeof(row.log_path), "%s/attempt.log", r.land);
+        dl_unsigned_scratch_set(true);
+        int rc = dl_rebase_pair(&d, &row, r.main, why, sizeof(why));
+        ASSERT_EQ(rc, overlap ? 0 : 1);
+        if (overlap) {
+            ASSERT(!row.stack_base[0]);
+            ASSERT(dlx_qp_file_has(row.log_path, "stack declined: stack fold conflicts"));
+        } else {
+            ASSERT_EQ(row.stack_cuts, 2);
+            (void)snprintf(range, sizeof(range), "%s..HEAD", r.main);
+            ASSERT(dlx_git_out(r.wt, count_args, count, sizeof(count)) == 0);
+            ASSERT_STR_EQ(count, "1");
+        }
+        PASS();
+    }
+_test_next:;
+    dl_unsigned_scratch_set(false);
+    dlx_restore();
+    return failures;
+}
+
+static bool dlx_stack_equal_main(struct dlx_stack_rig *r)
+{
+    char parent[64], ignored[64], spec[96];
+    (void)snprintf(spec, sizeof(spec), "%s^", r->cut);
+    const char *parent_args[] = { "rev-parse", spec, NULL };
+    const char *checkout[] = { "checkout", "--quiet", "--detach", parent, NULL };
+    const char *pick[] = { "cherry-pick", "--quiet", "--no-gpg-sign", r->cut, NULL };
+    const char *head[] = { "rev-parse", "HEAD", NULL };
+    return dlx_git_out(r->wt, parent_args, parent, sizeof(parent)) == 0 &&
+        dlx_git(r->wt, checkout) == 0 &&
+        dlx_stack_step(r->wt, "other.c", "other\n", "main other", ignored) &&
+        dlx_git(r->wt, pick) == 0 &&
+        dlx_git_out(r->wt, head, r->main, sizeof(r->main)) == 0;
+}
+
+static int dlx_stack_equal_control(void)
+{
+    int failures = 0;
+    struct dlx_stack_rig r = {0};
+    struct dl_dirs d = {0};
+    struct dl_row row = {0};
+    char why[512] = "", with[80], without[80];
+    const char *tree[] = { "rev-parse", "HEAD^{tree}", NULL };
+    dlx_isolate("stack_equal_patch");
+    TEST("land: patch-equivalent parent has the same result with and without a cut") {
+        ASSERT(dlx_stack_fixture(&r, 1));
+        ASSERT(dlx_write_dep(r.wt, ".git/info/exclude", "land-fixture/\n"));
+        ASSERT(dlx_stack_equal_main(&r));
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", r.wt);
+        (void)snprintf(d.land, sizeof(d.land), "%s", r.land);
+        (void)snprintf(row.tip, sizeof(row.tip), "%s", r.tip);
+        (void)snprintf(row.worktree, sizeof(row.worktree), "%s", r.wt);
+        dl_unsigned_scratch_set(true);
+        ASSERT_EQ(dl_rebase_pair(&d, &row, r.main, why, sizeof(why)), 1);
+        ASSERT(dlx_git_out(r.wt, tree, with, sizeof(with)) == 0);
+        d.land[0] = '\0';
+        ASSERT_EQ(dl_rebase_pair(&d, &row, r.main, why, sizeof(why)), 1);
+        ASSERT(dlx_git_out(r.wt, tree, without, sizeof(without)) == 0);
+        ASSERT_STR_EQ(with, without);
+        PASS();
+    }
+_test_next:;
+    dl_unsigned_scratch_set(false);
+    dlx_restore();
+    return failures;
+}
+
+static bool dlx_stack_window_init(struct dlx_stack_rig *r, char base[64], char window[64])
+{
+    char ignored[64];
+    const char *init[] = { "init", "--quiet", "--initial-branch=main", NULL };
+    const char *checkout[] = { "checkout", "--quiet", "main", NULL };
+    test_make_tmpdir(r->wt, sizeof(r->wt), "dev_land_stack", "window");
+    return dlx_git(r->wt, init) == 0 &&
+        dlx_stack_step(r->wt, "f.c", "inc1\ninc2\ninc3\ninc4\n", "base", base) &&
+        dlx_stack_switch(r->wt, "parent", base) &&
+        dlx_stack_step(r->wt, "f.c", "inc1\ninc2\ninc_new\ninc3\ninc4\n", "parent", r->cut) &&
+        dlx_git(r->wt, checkout) == 0 &&
+        dlx_stack_step(r->wt, "w.c", "v1\n", "window", window) &&
+        dlx_stack_step(r->wt, "f.c", "inc1\ninc2\ninc_new\ninc3\ninc4\n", "landed form", ignored) &&
+        dlx_stack_step(r->wt, "w.c", "v1x\n", "main window", r->main);
+}
+
+static bool dlx_stack_window_fixture(struct dlx_stack_rig *r)
+{
+    char base[64], window[64], ignored[64], line[256], path[1400];
+    if (!dlx_stack_window_init(r, base, window) ||
+        !dlx_stack_switch(r->wt, "lane", base) ||
+        !dlx_stack_step(r->wt, "h.c", "h\n", "lane h", ignored) ||
+        !dlx_stack_merge(r->wt, r->cut) || !dlx_stack_merge(r->wt, window) ||
+        !dlx_stack_step(r->wt, "k.c", "k\n", "lane k", r->tip))
+        return false;
+    (void)snprintf(r->land, sizeof(r->land), "%s/land-fixture", r->wt);
+    (void)snprintf(path, sizeof(path), "%s/outcomes.jsonl", r->land);
+    (void)snprintf(line, sizeof(line), "{\"state\":\"landed\",\"tip\":\"%s\"}\n", r->cut);
+    return dlx_mkdir_p(r->land) && dlx_write(path, line);
+}
+
+static int dlx_stack_window_control(void)
+{
+    int failures = 0;
+    struct dlx_stack_rig r = {0};
+    struct dl_dirs d = {0};
+    struct dl_row row = {0};
+    char why[512] = "", spec[96], paths[256], old[1024];
+    dlx_isolate("stack_window");
+    TEST("land: stack base retains the main window that the cut alone lacks") {
+        ASSERT(dlx_stack_window_fixture(&r));
+        (void)snprintf(spec, sizeof(spec), "--merge-base=%s", r.cut);
+        const char *old_args[] = { "merge-tree", "--write-tree", "--name-only",
+                                   "--no-messages", spec, r.main, r.tip, NULL };
+        ASSERT_EQ(dlx_git_out(r.wt, old_args, old, sizeof(old)), 1);
+        ASSERT(strstr(old, "w.c") != NULL);
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", r.wt);
+        (void)snprintf(d.land, sizeof(d.land), "%s", r.land);
+        (void)snprintf(row.tip, sizeof(row.tip), "%s", r.tip);
+        (void)snprintf(row.worktree, sizeof(row.worktree), "%s", r.wt);
+        dl_unsigned_scratch_set(true);
+        ASSERT_EQ(dl_rebase_pair(&d, &row, r.main, why, sizeof(why)), 1);
+        const char *diff[] = { "diff", "--name-only", r.main, "HEAD", NULL };
+        ASSERT(dlx_git_out(r.wt, diff, paths, sizeof(paths)) == 0);
+        ASSERT_STR_EQ(paths, "h.c\nk.c");
+        PASS();
+    }
+_test_next:;
+    dl_unsigned_scratch_set(false);
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_stack_train_main(void)
+{
+    int failures = 0;
+    struct dlx_rig rig;
+    struct dlx_call call;
+    char second[64], moved[64], intent[176];
+    dlx_isolate("stack_train_main");
+    TEST("land: a train on moved main binds its proof to the observed main") {
+        ASSERT(dlx_rig_make(&rig, "stack_train_main_rig"));
+        ASSERT(dlx_qp_branch(&rig, "stack-train-second", "second.c", "second\n",
+                             NULL, NULL, second));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        setenv("ZCL_LAND_TRAIN_WIDTH", "2", 1);
+        ASSERT(dlx_qp_submit(&rig, rig.tip, 1));
+        ASSERT(dlx_qp_submit(&rig, second, 2));
+        ASSERT(dlx_qp_push_main(&rig, "moved.c", "main\n", moved));
+        dlx_begin(&call, "step");
+        ASSERT(dlx_run(&call) && dlx_ok(&call));
+        ASSERT_STR_EQ(dlx_str(&call, "state"), "started");
+        ASSERT_EQ(dlx_int(&call, "train_members"), 1);
+        dlx_end(&call);
+        ASSERT(dlx_status_json(&call));
+        const struct json_value *flight = json_get(&call.reply.data, "in_flight");
+        ASSERT_STR_EQ(dlx_jstr(flight, "base"), moved);
+        (void)snprintf(intent, sizeof(intent), "%s@%s",
+                       dlx_jstr(flight, "local"), moved);
+        ASSERT_STR_EQ(dlx_jstr(flight, "proof_intent"), intent);
+        dlx_end(&call);
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_stack_writer_git(void *ctx, const char *const *args, char *out, size_t cap)
+{
+    return dl_git(ctx, args, out, cap, DL_GIT_TIMEOUT_MS);
+}
+
+static int dlx_stack_parent_bound(void)
+{
+    int failures = 0;
+    char dir[1200], ids[33][64], text[32], tree[80], commit[80], parents[2048];
+    const char *refs[33];
+    const char *init[] = { "init", "--quiet", NULL };
+    const char *tree_args[] = { "rev-parse", "HEAD^{tree}", NULL };
+    const char *parent_args[] = { "show", "-s", "--format=%P", commit, NULL };
+    dlx_isolate("stack_32_cuts");
+    TEST("land: stack commit runner supports the full 32-cut parent bound") {
+        test_make_tmpdir(dir, sizeof(dir), "dev_land_stack", "parents");
+        ASSERT(dlx_git(dir, init) == 0);
+        for (size_t i = 0; i < 33; i++) {
+            (void)snprintf(text, sizeof(text), "line %zu\n", i);
+            ASSERT(dlx_stack_step(dir, "f.c", text, "fixture", ids[i]));
+            refs[i] = ids[i];
+        }
+        ASSERT(dlx_git_out(dir, tree_args, tree, sizeof(tree)) == 0);
+        struct dl_stack_writer writer = { dlx_stack_writer_git, dir, false, true, NULL };
+        ASSERT(dl_stack_write(&writer, tree, refs, 33, commit));
+        ASSERT(dlx_git_out(dir, parent_args, parents, sizeof(parents)) == 0);
+        size_t count = 1;
+        for (const char *p = parents; *p; p++) count += *p == ' ';
+        ASSERT_EQ(count, 33u);
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
 int test_dev_land_rebase_signs(void)
 {
     int failures = 0;
@@ -256,6 +784,21 @@ int test_dev_land_rebase_signs(void)
     }
 _test_next:;
     dl_unsigned_scratch_set(false);
+    failures += dlx_stack_rebase_case(0);
+    failures += dlx_stack_rebase_case(1);
+    failures += dlx_stack_rebase_case(2);
+    failures += dlx_stack_history_case(0);
+    failures += dlx_stack_history_case(1);
+    for (int mode = 0; mode < 5; mode++)
+        failures += dlx_stack_ledger_control(mode);
+    for (int shape = 0; shape < 3; shape++)
+        failures += dlx_stack_overlap_control(shape);
+    failures += dlx_stack_multi_control(false);
+    failures += dlx_stack_multi_control(true);
+    failures += dlx_stack_equal_control();
+    failures += dlx_stack_window_control();
+    failures += dlx_stack_train_main();
+    failures += dlx_stack_parent_bound();
     return failures;
 }
 #endif

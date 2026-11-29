@@ -9,12 +9,253 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_land_internal.h"
 #include "platform/state_root.h"
 #include "platform/logical_cpu.h"
 
 #if !defined(_WIN32)
 #include <poll.h>
 
+bool dlx_stack_precheck_fixture(int shape, char *wt, size_t wt_cap,
+                                char main[64], char tip[64], char cut[64]);
+int dlx_stack_history_fixture(int shape, bool queued, char *wt, size_t wt_cap,
+                              char main[64], char tip[64], char cut[64]);
+
+static bool dlx_stack_pc_remote(struct dlx_rig *rig, const char *main)
+{
+    char parent[512];
+    test_make_tmpdir(parent, sizeof(parent), "dev_land_stack", "precheck_remote");
+    if (snprintf(rig->bare, sizeof(rig->bare), "%s/origin.git", parent) >=
+        (int)sizeof(rig->bare))
+        return false;
+    const char *clone[] = { "clone", "--bare", "--shared", "--quiet",
+                            rig->clone, rig->bare, NULL };
+    const char *update[] = { "update-ref", "refs/heads/main", main, NULL };
+    const char *get[] = { "remote", "get-url", "origin", NULL };
+    const char *add[] = { "remote", "add", "origin", rig->bare, NULL };
+    const char *set[] = { "remote", "set-url", "origin", rig->bare, NULL };
+    const char *fetch[] = { "fetch", "--quiet", "origin", NULL };
+    const char *checkout[] = { "checkout", "--quiet", "--detach", main, NULL };
+    if (dlx_git(NULL, clone) != 0 || dlx_git(rig->bare, update) != 0) return false;
+    const char *const *remote = dlx_git(rig->clone, get) == 0 ? set : add;
+    return dlx_git(rig->clone, remote) == 0 && dlx_git(rig->clone, fetch) == 0 &&
+        dlx_git(rig->clone, checkout) == 0 &&
+        dlx_write_dep(rig->clone, "flight.txt", "flight\n") &&
+        dlx_commit_tree(rig->clone, "flight", rig->tip);
+}
+
+static bool dlx_stack_pc_submit(struct dlx_rig *rig, const char *tip,
+                                int64_t seq, int shape)
+{
+    struct dlx_call call;
+    dlx_submit(&call, rig, tip);
+    (void)json_push_kv_str(&call.input, "precheck", "skip");
+    bool ok = dlx_run(&call) && dlx_ok(&call) && dlx_int(&call, "seq") == seq;
+    if (!ok) fprintf(stderr, "stack precheck shape=%d submit=%lld code=%s detail=%s\n",
+                     shape, (long long)seq, dlx_err_code(&call), dlx_err_evidence(&call));
+    dlx_end(&call);
+    return ok;
+}
+
+static bool dlx_stack_pc_count(int shape)
+{
+    char land[1200], path[1400], wanted[80];
+    dlx_landdir(land, sizeof(land));
+    if (snprintf(path, sizeof(path), "%s/logs/precheck.log", land) >= (int)sizeof(path))
+        return false;
+    (void)snprintf(wanted, sizeof(wanted), "clean: replayed_commits=%d", shape == 2 ? 2 : 1);
+    return dlx_qp_file_has(path, wanted);
+}
+
+static bool dlx_stack_pc_status(const char *tip)
+{
+    struct dlx_call call;
+    if (!dlx_status_json(&call)) return false;
+    const struct json_value *rows = dlx_arr(&call, "queued");
+    bool found = false;
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *row = json_at(rows, i);
+        const char *got = dlx_jstr(row, "tip");
+        const char *base = dlx_jstr(row, "stack_base");
+        if (got && !strcmp(got, tip) && base && strlen(base) == 40 &&
+            json_get_int(json_get(row, "stack_cuts")) == 1) found = true;
+    }
+    dlx_end(&call);
+    return found;
+}
+
+static bool dlx_stack_pc_step(int shape, const char *tip)
+{
+    struct dlx_call call;
+    char detail[512];
+    dlx_begin(&call, "step");
+    bool stepped = dlx_run(&call) && dlx_ok(&call);
+    if (!stepped) fprintf(stderr, "stack precheck shape=%d step code=%s detail=%s\n",
+                          shape, dlx_err_code(&call), dlx_err_evidence(&call));
+    int64_t conflicts = dlx_int(&call, "queued_conflicts");
+    if (conflicts != 0)
+        fprintf(stderr, "stack precheck shape=%d conflicts=%lld\n", shape, (long long)conflicts);
+    dlx_end(&call);
+    if (dlx_qp_outcome(tip, "conflict", detail, sizeof(detail)))
+        fprintf(stderr, "stack precheck shape=%d detail=%s\n", shape, detail);
+    return stepped && conflicts == 0 && dlx_stack_pc_count(shape) &&
+           dlx_stack_pc_status(tip);
+}
+
+static bool dlx_stack_pc_check(struct dlx_rig *rig, const char *main,
+                               const char *tip, const char *cut, int shape)
+{
+    char row[512];
+    if (!dlx_stack_pc_remote(rig, main)) return false;
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    bool ok = dlx_stack_pc_submit(rig, rig->tip, 1, shape) &&
+              dlx_stack_pc_submit(rig, tip, 2, shape);
+    (void)snprintf(row, sizeof(row),
+        "{\"seq\":99,\"ts\":\"2026-01-01T00:00:00Z\",\"state\":\"landed\","
+        "\"tip\":\"%s\",\"attempt\":1,\"dimension\":\"\",\"detail\":\"\",\"note\":\"\"}\n", cut);
+    return ok && dlx_pc_outcomes(row) && dlx_stack_pc_step(shape, tip);
+}
+
+static bool dlx_stack_pc_run(int shape)
+{
+    struct dlx_rig rig = {0};
+    char main[64], tip[64], cut[64];
+    dlx_isolate(shape == 0 ? "stack_pc_after" :
+                shape == 1 ? "stack_pc_linear" : "stack_pc_before");
+    bool ok = dlx_stack_precheck_fixture(shape, rig.clone, sizeof(rig.clone),
+                                         main, tip, cut) &&
+              dlx_stack_pc_check(&rig, main, tip, cut, shape);
+    dlx_restore();
+    return ok;
+}
+
+static int dlx_stack_pc_case(int shape)
+{
+    int failures = 0;
+    TEST("land: queued precheck excludes a landed stack parent") {
+        ASSERT(dlx_stack_pc_run(shape));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlx_stack_pc_history(int shape)
+{
+    int failures = 0;
+    struct dlx_rig rig = {0};
+    char main[64], tip[64], cut[64];
+    dlx_isolate(shape ? "stack_pc_history_second" : "stack_pc_history_first");
+    int setup = dlx_stack_history_fixture(shape, true, rig.clone, sizeof(rig.clone),
+                                          main, tip, cut);
+    if (setup == 0) {
+        printf("SKIP stack precheck history %d: required Git objects unavailable\n", shape);
+        dlx_restore();
+        return 0;
+    }
+    TEST("land: real queued landed stack parent prechecks cleanly") {
+        ASSERT_EQ(setup, 1);
+        ASSERT(dlx_stack_pc_check(&rig, main, tip, cut, shape + 3));
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static bool dlx_stack_pc_overlap(struct dlx_rig *rig, char tip[64], int shape)
+{
+    const char *checkout[] = { "checkout", "--quiet", "--detach", tip, NULL };
+    const char *body = shape == 2 ? "inc1\nmine\ninc_new\ninc3x\ninc4\n" :
+                                    "inc1\nmine\ninc_new\ninc3\ninc4\n";
+    return dlx_git(rig->clone, checkout) == 0 &&
+        dlx_write_dep(rig->clone, "f.c", body) &&
+        dlx_commit_tree(rig->clone, "real overlap", tip);
+}
+
+static bool dlx_stack_pc_seed(int mode, const char *cut)
+{
+    char row[512];
+    const char *state = mode == 0 ? "failed" : mode == 1 ? "conflict" : "landed";
+    (void)snprintf(row, sizeof(row),
+        "{\"seq\":99,\"ts\":\"2026-01-01T00:00:00Z\",\"state\":\"%s\","
+        "\"tip\":\"%s\",\"attempt\":1,\"dimension\":\"\",\"detail\":\"\",\"note\":\"\"}\n",
+        state, cut);
+    return dlx_pc_outcomes(row);
+}
+
+static bool dlx_stack_pc_conflict(int mode, int shape)
+{
+    struct dlx_rig rig = {0};
+    struct dlx_call call;
+    char main[64], tip[64], cut[64], detail[1024];
+    dlx_isolate("stack_pc_control");
+    bool ok = dlx_stack_precheck_fixture(shape, rig.clone, sizeof(rig.clone),
+                                         main, tip, cut);
+    if (mode == 3) ok = ok && dlx_stack_pc_overlap(&rig, tip, shape);
+    ok = ok && dlx_stack_pc_remote(&rig, main);
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    ok = ok && dlx_stack_pc_submit(&rig, rig.tip, 1, shape) &&
+         dlx_stack_pc_submit(&rig, tip, 2, shape);
+    ok = ok && dlx_stack_pc_seed(mode, cut);
+    dlx_begin(&call, "step");
+    bool stepped = dlx_run(&call) && dlx_ok(&call) &&
+                   dlx_int(&call, "queued_conflicts") == 1;
+    if (!stepped) fprintf(stderr, "stack control step mode=%d code=%s state=%s conflicts=%lld\n",
+                          mode, dlx_err_code(&call), dlx_str(&call, "state"),
+                          (long long)dlx_int(&call, "queued_conflicts"));
+    dlx_end(&call);
+    ok = ok && stepped;
+    ok = ok && dlx_qp_outcome(tip, "conflict", detail, sizeof(detail)) &&
+         strstr(detail, "f.c") != NULL;
+    if (!ok) fprintf(stderr, "stack precheck control mode=%d shape=%d stepped=%d\n",
+                     mode, shape, stepped);
+    dlx_restore();
+    return ok;
+}
+
+static int dlx_stack_pc_control_case(int mode, int shape)
+{
+    int failures = 0;
+    TEST("land: queued real overlap and declined cuts keep the conflict") {
+        ASSERT(dlx_stack_pc_conflict(mode, shape));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dlx_stack_pc_git(void *ctx, const char *const *args, char *out, size_t cap)
+{
+    return dl_git(ctx, args, out, cap, DL_GIT_TIMEOUT_MS);
+}
+
+static int dlx_stack_pc_malformed(void)
+{
+    int failures = 0;
+    struct dlx_rig rig = {0};
+    char main[64], tip[64], cut[64], mb[80], base[80], land[800], why[256] = "";
+    size_t count = 0;
+    dlx_isolate("stack_pc_bad_ledger");
+    TEST("land: malformed stack history declines through the shared selector") {
+        ASSERT(dlx_stack_precheck_fixture(1, rig.clone, sizeof(rig.clone), main, tip, cut));
+        (void)snprintf(land, sizeof(land), "%s/land-fixture", rig.clone);
+        ASSERT(dlx_write_dep(land, "outcomes.jsonl", "{broken\n"));
+        const char *merge_base[] = { "merge-base", main, tip, NULL };
+        ASSERT(dlx_git_out(rig.clone, merge_base, mb, sizeof(mb)) == 0);
+        struct dl_stack_writer writer = { dlx_stack_pc_git, rig.clone, false, true, NULL };
+        ASSERT_EQ(dl_stack_origin(dlx_stack_pc_git, rig.clone, land, mb, tip,
+                                  &writer, base, &count, why, sizeof(why)), -1);
+        ASSERT(!base[0] && count == 0);
+        ASSERT_STR_EQ(why, "stack cut scan unavailable");
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
 
 /* The actual checker stays a real child; only unrelated core gates use the
  * existing fixture's checker. The canonical table is copied unchanged. */
@@ -1559,6 +1800,16 @@ int dlx_case_precheck(void)
 {
     int failures = dlx_case_history_precheck() + dlx_pc_mode_cases() +
                    dlx_pc_ratchet_cases();
+    failures += dlx_stack_pc_case(0);
+    failures += dlx_stack_pc_case(1);
+    failures += dlx_stack_pc_case(2);
+    failures += dlx_stack_pc_history(0);
+    failures += dlx_stack_pc_history(1);
+    for (int mode = 0; mode < 2; mode++)
+        failures += dlx_stack_pc_control_case(mode, 1);
+    for (int shape = 0; shape < 3; shape++)
+        failures += dlx_stack_pc_control_case(3, shape);
+    failures += dlx_stack_pc_malformed();
     TEST("land: passing Windows precheck retains bounded private evidence best-effort") {
         ASSERT(dlx_pc_success_capture_case(false, false));
         ASSERT(dlx_pc_success_capture_case(true, false));
