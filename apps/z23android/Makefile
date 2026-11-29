@@ -111,7 +111,7 @@ test-bridge: bridge
 	  trap 'rmdir "$$scratch"' 0; '$(BUILD_DIR)/relay-test' "$$scratch"
 
 SPEECH_JSON := ../../platform/modules/json/src/json.c ../../platform/modules/base/src/cleanse.c ../../platform/modules/base/src/safe_alloc.c
-SPEECH_INCLUDES := -I. -Ibridge -I../../platform/modules/json/include -I../../platform/modules/platform/include -I../../platform/modules/base/include -I../../contexts/commons/packages/zutf8/include -I../../contexts/commons/packages/zsha256/include -I../../platform/modules/encoding/include -I../../platform/modules/sha3/include
+SPEECH_INCLUDES := -I. -Ibridge -I../../platform/adapters/outbound/audio/include -I../../platform/modules/json/include -I../../platform/modules/platform/include -I../../platform/modules/base/include -I../../contexts/commons/packages/zutf8/include -I../../contexts/commons/packages/zsha256/include -I../../platform/modules/encoding/include -I../../platform/modules/sha3/include
 HOST_SOURCES := bridge_auth.c bridge/assistant.c bridge/http.c bridge/fleet_probe.c private.c bridge/host_ops.c bridge/host.c bridge/game_host.c bridge/relay.c hosts.c pairing.c voice.c \
   ../../contexts/commons/packages/zsha256/src/zsha256.c \
   ../../platform/modules/sha3/src/sha3.c \

@@ -39,6 +39,7 @@ target_include_directories(z23android PRIVATE
     "${Z23_QUIRC_DIR}"
     "${Z23_ROOT}/vendor/qrcodegen"
     "${Z23_ROOT}/platform/domain/encoding/include"
+    "${Z23_ROOT}/platform/adapters/outbound/audio/include"
     "${Z23_ROOT}/platform/modules/json/include"
     "${Z23_ROOT}/platform/modules/base/include"
     "${Z23_ROOT}/platform/modules/platform/include"
