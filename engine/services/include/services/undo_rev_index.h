@@ -79,11 +79,13 @@ typedef bool (*undo_rev_accept_fn)(const struct block_undo *undo, void *ctx);
  * rev file than the match is not looked for). On UNDO_REV_FOUND *out owns its
  * allocations (block_undo_free); on any other status *out is empty.
  *
- * Cost: the 8 records either side of the last hit (and the next file's head)
+ * Cost: the 16 records either side of the last hit (and the next file's head)
  * are tried first. Only a miss there triggers a whole-file scan, metered by a
  * token bucket (one per 10 s, burst of 8, always refilling), so absent blocks
- * slow the scan down but never switch it off. The lookup holds the locator
- * lock, including through a whole-file scan; concurrent callers wait. */
+ * slow the scan down but never switch it off. A record beyond the window can
+ * still report NOT_FOUND while full-scan credit is exhausted. The lookup holds
+ * the locator lock, including through a whole-file scan; concurrent callers
+ * wait. */
 enum undo_rev_status undo_rev_locator_read(struct undo_rev_locator *loc,
                                            const struct uint256 *parent,
                                            int hint_file,

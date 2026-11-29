@@ -386,6 +386,56 @@ static int test_scan_bucket_refills(void)
     return check(ok, "bucket: credit returns one scan per 10 s, not faster");
 }
 
+/* A sequence of coinbase-only blocks still occupies rev slots, although
+ * the validation caller does not look them up. Exhaust the scan budget to
+ * prove the next spending record is reached by the bounded window alone. */
+static bool write_sparse_window(const char *dir, const struct uint256 *first,
+                                const struct uint256 *target, bool duplicate,
+                                int padding)
+{
+    struct uint256 filler = make_hash(0x73);
+    FILE *f = open_rev(dir, 0);
+    bool wrote = f && append_record(f, first, 1, 1, FLAW_NONE);
+    for (int i = 0; wrote && i < padding; i++)
+        wrote = append_record(f, &filler, 2, 1, FLAW_NONE);
+    wrote = wrote && append_record(f, target, 3, 2, FLAW_NONE);
+    if (duplicate)
+        wrote = wrote && append_record(f, target, 4, 2, FLAW_NONE);
+    if (f)
+        fclose(f);
+    return wrote;
+}
+
+static int test_sparse_window(bool duplicate, int padding)
+{
+    char dir[512];
+    if (!make_datadir(dir, sizeof(dir)))
+        return check(false, "sparse window: temp datadir");
+    struct uint256 first = make_hash(0x71), target = make_hash(0x72);
+    struct undo_rev_locator loc;
+    bool init = write_sparse_window(dir, &first, &target, duplicate, padding) &&
+                undo_rev_locator_init(&loc, dir, TEST_MAGIC);
+    bool ok = init && found_value(&loc, &first, 0) == 1;
+    if (ok) {
+        loc.scan_credit_ms = 0;
+        loc.scan_stamp_ms = platform_time_monotonic_ms();
+        struct block_undo u;
+        enum undo_rev_status st = undo_rev_locator_read(&loc, &target, 0,
+                                                        two_input_shape, NULL, &u);
+        enum undo_rev_status expected = padding >= 16 ? UNDO_REV_NOT_FOUND :
+            (duplicate ? UNDO_REV_AMBIGUOUS : UNDO_REV_FOUND);
+        ok = st == expected;
+        if (st == UNDO_REV_FOUND)
+            block_undo_free(&u);
+    }
+    if (init)
+        undo_rev_locator_free(&loc);
+    remove_datadir(dir);
+    return check(ok, padding >= 16 ? "outside window remains throttled" :
+                 duplicate ? "sparse window rejects ambiguous siblings" :
+                             "sparse window finds target with empty scan budget");
+}
+
 int test_undo_rev_index(void)
 {
     printf("\n=== undo rev index ===\n");
@@ -397,5 +447,9 @@ int test_undo_rev_index(void)
     failures += test_misses_do_not_disable();
     failures += test_scan_bucket_burst();
     failures += test_scan_bucket_refills();
+    failures += test_sparse_window(false, 12);
+    failures += test_sparse_window(true, 7);
+    failures += test_sparse_window(true, 12);
+    failures += test_sparse_window(false, 16);
     return failures;
 }
