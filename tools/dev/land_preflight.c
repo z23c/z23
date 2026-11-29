@@ -570,14 +570,16 @@ static int lp_resolve_paths(const struct zcl_land_preflight_opts *opts,
 /* Slurp the dep table into buf. Returns the byte count, or negative. */
 static long lp_read_def(const char *def, char *buf, size_t cap, FILE *err)
 {
-    FILE *f = fopen(def, "r");
+    FILE *f = fopen(def, "rb");
     if (!f) {
         fprintf(err, "land-preflight: cannot open dep table %s: %s\n", def,
                 strerror(errno));
         return -1;
     }
     size_t got = fread(buf, 1, cap - 1, f);
-    bool bad = ferror(f) || got == 0;
+    int extra = got == cap - 1 ? fgetc(f) : EOF;
+    bool bad = ferror(f) || got == 0 || extra != EOF
+        || memchr(buf, '\0', got) != NULL;
     (void)fclose(f);
     if (bad) {
         fprintf(err, "land-preflight: cannot read dep table %s\n", def);

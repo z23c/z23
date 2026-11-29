@@ -173,6 +173,44 @@ static bool lp_selftest_miss_ok(const char *fx, char **miss_out, int *miss_rc)
         && lp_contains(*miss_out, "fix: make vendor");
 }
 
+/* Check the complete input boundary, including bytes hidden by a NUL. */
+static bool lp_selftest_input_ok(const char *fx)
+{
+    static const char hidden[] =
+        "ZCL_DEP(\"vendor/hidden\", ZCL_DEP_ALL, ZCL_DEP_HOST_ANY, 0, ZCL_DEP_COPY)\n";
+    char path[1024];
+    char bytes[65535 + sizeof hidden];
+    snprintf(path, sizeof path, "%s/tools/dev/proof_dependencies.def", fx);
+    for (int variant = 0; variant < 3; variant++) {
+        memset(bytes, ' ', sizeof bytes);
+        memcpy(bytes, k_selftest_def, sizeof k_selftest_def - 1);
+        size_t len = 65535;
+        if (variant == 2) {
+            len = sizeof k_selftest_def - 1;
+            bytes[len++] = '\0';
+        }
+        if (variant != 0) {
+            memcpy(bytes + len, hidden, sizeof hidden - 1);
+            len += sizeof hidden - 1;
+        }
+        FILE *f = fopen(path, "wb");
+        if (!f)
+            return false;
+        bool ok = fwrite(bytes, 1, len, f) == len;
+        if (fclose(f) != 0 || !ok)
+            return false;
+        char *out = NULL;
+        int rc = -2;
+        if (lp_selftest_run(fx, k_selftest_mk_rule, &out, &rc) != 0)
+            return false;
+        ok = out != NULL && (variant == 0 ? rc == 0 : rc < 0);
+        free(out);
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
 /* The simulated MISS must name the fix command and exit nonzero; adding the
  * fix's rule to the fixture makefile must flip the same run to green, so the
  * check discriminates absence from buildability. */
@@ -193,6 +231,8 @@ static int lp_selftest(void)
         if (!lp_selftest_pass_ok(fx, &pass_out, &pass_rc))
             break;
         if (!lp_selftest_miss_ok(fx, &miss_out, &miss_rc))
+            break;
+        if (!lp_selftest_input_ok(fx))
             break;
         printf("land-preflight --selftest: PASS\n");
         status = 0;
