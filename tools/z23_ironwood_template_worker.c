@@ -61,7 +61,7 @@ static bool template_txid(uint8_t *raw, size_t size, bool first, struct uint256 
               zcl_read_u32_le(raw + 4) == IRONWOOD_VERSION_GROUP_ID;
     bool ok = v6 ? transaction_v6_decode_prefix(&tx, &in, size) : transaction_deserialize(&tx, &in);
     ok = ok && !in.error && !stream_remaining(&in) && transaction_is_coinbase(&tx) == first;
-    if (ok && first) ok = !v6 && tx.num_vout > 0;
+    if (ok && first && !v6) ok = tx.num_vout > 0;
     if (ok) {
         if (v6) *id = tx.hash;
         else ok = legacy_template_txid(&tx, raw, size, id);

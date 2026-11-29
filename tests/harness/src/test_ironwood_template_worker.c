@@ -10,6 +10,7 @@
 #include "domain/consensus/equihash.h"
 #include "json/json.h"
 #include "primitives/block.h"
+#include "primitives/transaction_v6_decode.h"
 #include "util/spawn.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,7 +90,8 @@ static bool check_block_proof(const struct block *b, const struct uint256 *secon
                               const char *parent_hash)
 {
     struct uint256 root_hash, prev, block_hash;
-    if (!transaction_hash_serialized(&b->vtx[0], &root_hash)) return false;
+    if (b->vtx[0].version == IRONWOOD_TX_VERSION) root_hash = b->vtx[0].hash;
+    else if (!transaction_hash_serialized(&b->vtx[0], &root_hash)) return false;
     if (second) {
         struct uint256 leaves[] = {root_hash, *second};
         root_hash = compute_merkle_root(leaves, 2);
@@ -168,6 +170,73 @@ static bool check_funded_block(const char *hex, const uint8_t wire[9313], const 
     return ok;
 }
 
+enum { V6_COINBASE_WIRE_SIZE = 6054 };
+static bool write_v6_coinbase_template(const char *fixture, const char *path,
+                                       uint8_t *wire)
+{
+    FILE *f = fopen("tests/fixtures/ironwood/direct-reward-note.v6", "rb");
+    bool ok = f && fread(wire, 1, V6_COINBASE_WIRE_SIZE, f) == V6_COINBASE_WIRE_SIZE &&
+        fgetc(f) == EOF && !ferror(f);
+    if (f && fclose(f) != 0) ok = false;
+    const char *marker = strstr(fixture, "\"coinbasetxn\":{\"data\":\"");
+    size_t marker_len = strlen("\"coinbasetxn\":{\"data\":\"");
+    const char *suffix = marker ? strchr(marker + marker_len, '\"') : NULL;
+    if (!ok || !suffix) return false;
+    char data[V6_COINBASE_WIRE_SIZE * 2 + 1];
+    zcl_hex_encode(wire, V6_COINBASE_WIRE_SIZE, data);
+    f = fopen(path, "wb");
+    size_t prefix = (size_t)(marker - fixture) + marker_len;
+    ok = f && fwrite(fixture, 1, prefix, f) == prefix &&
+        fwrite(data, 1, sizeof data - 1, f) == sizeof data - 1 &&
+        fwrite(suffix, 1, strlen(suffix), f) == strlen(suffix);
+    if (f && fclose(f) != 0) ok = false;
+    return ok;
+}
+
+static bool check_v6_coinbase_block(const char *output, const uint8_t wire[6054])
+{
+    uint8_t bytes[8192];
+    size_t size = strlen(output);
+    if (!size || size % 2 || size / 2 > sizeof bytes ||
+        !zcl_hex_decode(output, bytes, size / 2)) return false;
+    struct byte_stream input;
+    stream_init_from_data(&input, bytes, size / 2);
+    struct block block = {0};
+    struct transaction cb;
+    transaction_init(&cb);
+    block.vtx = &cb;
+    uint64_t count = 0;
+    bool ok = block_header_deserialize(&block.header, &input) &&
+        stream_read_compact_size(&input, &count) && count == 1 &&
+        stream_remaining(&input) == 6054;
+    const uint8_t *emitted = input.data + input.read_pos;
+    ok = ok && transaction_v6_decode_prefix(&cb, &input, 6054) &&
+        !input.error && !stream_remaining(&input) && transaction_is_coinbase(&cb) &&
+        !memcmp(emitted, wire, 6054) && check_block_proof(&block, NULL, coinbase_parent);
+    transaction_free(&cb);
+    return ok;
+}
+
+static bool v6_coinbase_template(const char *fixture, const char *path)
+{
+    char output[16384];
+    uint8_t wire[6054];
+    if (!write_v6_coinbase_template(fixture, path, wire)) {
+        fprintf(stderr, "v6 template creation failed\n");
+        return false;
+    }
+    int status = run_worker(path, output, sizeof output);
+    if (status) {
+        fprintf(stderr, "v6 template worker status=%d\n", status);
+        return false;
+    }
+    if (!check_v6_coinbase_block(output, wire)) {
+        fprintf(stderr, "v6 emitted block verification failed bytes=%zu\n", strlen(output) / 2);
+        return false;
+    }
+    return true;
+}
+
 static bool funded_template(const char *fixture, const char *path)
 {
     static const char id[] = "9b9eac775e6a0f7b5eef6d946dbb1ca9dcc338124b507c9ef53729b6ab41545a";
@@ -221,7 +290,8 @@ int test_ironwood_template_worker(void)
         check_block(output, fixture) && test_mkdtemp(dir, sizeof dir, "ironwood_gbt");
     if (ok) {
         snprintf(path, sizeof path, "%s/with'quote.json", dir);
-        ok = funded_template(fixture, path) &&
+        ok = v6_coinbase_template(fixture, path) &&
+             funded_template(fixture, path) &&
              reject_mutation(fixture, "\"transactions\":[]", "\"transactions\":[{}]", path) &&
              reject_mutation(fixture, "\"version\":4", "\"version\":5", path) &&
              reject_mutation(fixture, "200f0f0f", "200f0f0g", path) &&
