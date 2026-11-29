@@ -59,6 +59,10 @@ bool bg_validation_validate_block_proofs(const struct block *block,
                                          int64_t *sigs_out,
                                          int64_t *proofs_out,
                                          int64_t *skips_out);
+bool bg_validation_validate_block_proofs_deferred(const struct block *block,
+    struct block_index *pindex, const char *datadir,
+    const struct chain_params *params, int num_workers, size_t max_script_batch,
+    int64_t *sigs_out, int64_t *proofs_out, int64_t *skips_out, bool *deferred);
 
 /* Tally one verified block's undo-missing script skips and report whether
  * this block is the RISING EDGE of a suppression streak (the one block that

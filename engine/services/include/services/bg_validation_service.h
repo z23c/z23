@@ -69,6 +69,7 @@ enum bg_validation_block_outcome {
     BG_VALIDATION_BLOCK_INVALID,
     BG_VALIDATION_BLOCK_ORPHAN,
     BG_VALIDATION_BLOCK_LOCAL_FAILURE, /* out of memory: no verdict, retry */
+    BG_VALIDATION_BLOCK_DEFERRED, /* scan budget unavailable: no verdict */
 };
 
 /* What the sampled re-verify loop does after one outcome. */
@@ -256,7 +257,7 @@ void bg_validation_test_set_body_repair_stubs(
 typedef bool (*bg_validation_test_validate_fn)(
     const struct block *, struct block_index *, const char *,
     const struct chain_params *, int, size_t,
-    int64_t *, int64_t *, int64_t *);
+    int64_t *, int64_t *, int64_t *, bool *);
 void bg_validation_test_set_validate_stub(
     bg_validation_test_validate_fn validate_fn);
 enum bg_validation_block_outcome bg_validation_validate_canonical_block(

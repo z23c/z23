@@ -895,8 +895,9 @@ static bool wk_validate(const struct block *block, struct block_index *index,
                         const char *datadir, const struct chain_params *params,
                         int num_workers, size_t max_script_batch,
                         int64_t *sigs_out, int64_t *proofs_out,
-                        int64_t *skips_out)
+                        int64_t *skips_out, bool *deferred)
 {
+    (void)deferred;
     /* Count only the forward walk's own validations, not the sampled
      * re-verify loop's. */
     if (!g_wk_svc || !atomic_load(&g_wk_svc->progress.reverify_active))

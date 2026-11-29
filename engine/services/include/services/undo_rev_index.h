@@ -33,6 +33,7 @@
 enum undo_rev_status {
     UNDO_REV_FOUND = 0,   /* verified record deserialized into *out */
     UNDO_REV_NOT_FOUND,   /* rev files read, no record binds this parent and shape */
+    UNDO_REV_DEFERRED,    /* full scan awaits budget; absence is not established */
     UNDO_REV_AMBIGUOUS,   /* two records pass checksum and shape: neither is returned */
     UNDO_REV_NO_FILE,     /* no rev file could be opened */
     UNDO_REV_ERROR,       /* bad arguments or allocation failure */
@@ -82,8 +83,8 @@ typedef bool (*undo_rev_accept_fn)(const struct block_undo *undo, void *ctx);
  * Cost: the 16 records either side of the last hit (and the next file's head)
  * are tried first. Only a miss there triggers a whole-file scan, metered by a
  * token bucket (one per 10 s, burst of 8, always refilling), so absent blocks
- * slow the scan down but never switch it off. A record beyond the window can
- * still report NOT_FOUND while full-scan credit is exhausted. The lookup holds
+ * slow the scan down but never switch it off. An exhausted budget returns
+ * DEFERRED without asserting absence. The lookup holds
  * the locator lock, including through a whole-file scan; concurrent callers
  * wait. */
 enum undo_rev_status undo_rev_locator_read(struct undo_rev_locator *loc,

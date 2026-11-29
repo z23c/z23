@@ -394,6 +394,15 @@ void bg_validation_test_set_row_backoff_stubs(
 }
 #endif
 
+static void bg_validation_retry_sleep(void)
+{
+#ifdef ZCL_TESTING
+    g_row_backoff_sleep_fn(1000);
+#else
+    platform_sleep_ms(1000);
+#endif
+}
+
 static void bg_validation_row_backoff(struct bg_validation_service *svc,
                                       int h, const char *reason,
                                       unsigned attempt)
@@ -434,11 +443,7 @@ static void bg_validation_row_backoff(struct bg_validation_service *svc,
     for (uint64_t slept = 0; slept < wait_ms && !atomic_load(&svc->stop_requested);
          slept += 1000) {
         bg_validation_supervisor_heartbeat(svc);
-#ifdef ZCL_TESTING
-        g_row_backoff_sleep_fn(1000);
-#else
-        platform_sleep_ms(1000);
-#endif
+        bg_validation_retry_sleep();
     }
 }
 
@@ -683,6 +688,8 @@ enum bg_validation_reverify_next bg_validation_reverify_take_outcome(
 {
     if (outcome == BG_VALIDATION_BLOCK_ORPHAN)
         return BG_VALIDATION_REVERIFY_DRAW_AGAIN;
+    if (outcome == BG_VALIDATION_BLOCK_DEFERRED)
+        return BG_VALIDATION_REVERIFY_IDLE;
     if (outcome == BG_VALIDATION_BLOCK_LOCAL_FAILURE) {
         static struct log_throttle throttle = LOG_THROTTLE_INIT;
         uint64_t reps = 0;
@@ -825,11 +832,7 @@ static enum bg_validation_height_result bg_validation_hold_out_of_memory(
                                "out-of-memory", &named) == JOB_BLOCKED)
         (void)blocker_set(&named);
     block_free(blk);
-#ifdef ZCL_TESTING
-    g_row_backoff_sleep_fn(1000);
-#else
-    platform_sleep_ms(1000);
-#endif
+    bg_validation_retry_sleep();
     return BG_VALIDATION_HEIGHT_RETRY;
 }
 
@@ -860,6 +863,11 @@ static enum bg_validation_height_result bg_validation_height_validate(
     }
     if (outcome == BG_VALIDATION_BLOCK_LOCAL_FAILURE)
         return bg_validation_hold_out_of_memory(h, blk);
+    if (outcome == BG_VALIDATION_BLOCK_DEFERRED) {
+        block_free(blk);
+        bg_validation_retry_sleep();
+        return BG_VALIDATION_HEIGHT_RETRY;
+    }
     stage_memory_hold_clear(&g_bg_memory_hold, BG_MEMORY_HOLD_NAME);
     if (outcome == BG_VALIDATION_BLOCK_INVALID) {
         fprintf(stderr, "[bg-valid] VALIDATION FAILURE at height %d\n", h);

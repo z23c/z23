@@ -143,8 +143,9 @@ static bool validation_reorgs_then_fails(
     const struct block *block, struct block_index *index, const char *datadir,
     const struct chain_params *params, int num_workers,
     size_t max_script_batch, int64_t *sigs_out, int64_t *proofs_out,
-    int64_t *skips_out)
+    int64_t *skips_out, bool *deferred)
 {
+    (void)deferred;
     (void)block;
     (void)index;
     (void)datadir;
@@ -1250,8 +1251,9 @@ static bool validation_fails_out_of_memory(
     const struct block *block, struct block_index *index, const char *datadir,
     const struct chain_params *params, int num_workers,
     size_t max_script_batch, int64_t *sigs_out, int64_t *proofs_out,
-    int64_t *skips_out)
+    int64_t *skips_out, bool *deferred)
 {
+    (void)deferred;
     (void)block;
     (void)index;
     (void)datadir;
@@ -1269,8 +1271,9 @@ static bool validation_fails_on_its_merits(
     const struct block *block, struct block_index *index, const char *datadir,
     const struct chain_params *params, int num_workers,
     size_t max_script_batch, int64_t *sigs_out, int64_t *proofs_out,
-    int64_t *skips_out)
+    int64_t *skips_out, bool *deferred)
 {
+    (void)deferred;
     (void)block;
     (void)index;
     (void)datadir;
@@ -1301,6 +1304,11 @@ static int test_bg_validation_memory_failure_consumers(void)
 
         ASSERT(bg_validation_reverify_take_outcome(
                    &svc, 5, BG_VALIDATION_BLOCK_LOCAL_FAILURE) ==
+               BG_VALIDATION_REVERIFY_IDLE);
+        ASSERT(!blocker_exists("bg_validation.reverify_failed"));
+        ASSERT_EQ(atomic_load(&svc.progress.reverify_passes), (uint64_t)0);
+        ASSERT(bg_validation_reverify_take_outcome(
+                   &svc, 5, BG_VALIDATION_BLOCK_DEFERRED) ==
                BG_VALIDATION_REVERIFY_IDLE);
         ASSERT(!blocker_exists("bg_validation.reverify_failed"));
         ASSERT_EQ(atomic_load(&svc.progress.reverify_passes), (uint64_t)0);
@@ -1570,8 +1578,9 @@ static bool validate_stub_passes(
     const struct block *block, struct block_index *index, const char *datadir,
     const struct chain_params *params, int num_workers,
     size_t max_script_batch, int64_t *sigs_out, int64_t *proofs_out,
-    int64_t *skips_out)
+    int64_t *skips_out, bool *deferred)
 {
+    (void)deferred;
     (void)block; (void)index; (void)datadir; (void)params;
     (void)num_workers; (void)max_script_batch;
     *sigs_out = *proofs_out = *skips_out = 0;
@@ -1717,13 +1726,15 @@ static bool body_read_always_succeeds(
 
 static int64_t g_catchup_stub_skips;
 static bool g_catchup_stub_verdict;
+static bool g_catchup_stub_deferred;
 
 static bool catchup_validate_stub(
     const struct block *block, struct block_index *index, const char *datadir,
     const struct chain_params *params, int num_workers,
     size_t max_script_batch, int64_t *sigs_out, int64_t *proofs_out,
-    int64_t *skips_out)
+    int64_t *skips_out, bool *deferred)
 {
+    *deferred = g_catchup_stub_deferred;
     (void)block;
     (void)index;
     (void)datadir;
@@ -1733,7 +1744,7 @@ static bool catchup_validate_stub(
     *sigs_out = 3;
     *proofs_out = 4;
     *skips_out = g_catchup_stub_skips;
-    return g_catchup_stub_verdict;
+    return !*deferred && g_catchup_stub_verdict;
 }
 
 /* Runs one catch-up round over a one-block gap (verified=0, tip=1) with the
@@ -1789,10 +1800,10 @@ static bool bg_v6_read_fixture(struct block *block, const struct block_index *in
 }
 static bool bg_v6_validator_stub(const struct block *block, struct block_index *index,
     const char *dir, const struct chain_params *params, int workers, size_t batch,
-    int64_t *sigs, int64_t *proofs, int64_t *skips)
+    int64_t *sigs, int64_t *proofs, int64_t *skips, bool *deferred)
 {
     (void)block; (void)index; (void)dir; (void)params; (void)workers; (void)batch;
-    (void)sigs; (void)proofs; (void)skips;
+    (void)sigs; (void)proofs; (void)skips; (void)deferred;
     atomic_store(&g_v6_validator_called, true);
     return true;
 }
@@ -1833,11 +1844,11 @@ static _Atomic int g_genesis_validated;
 static bool genesis_validate_stub(
     const struct block *block, struct block_index *index, const char *datadir,
     const struct chain_params *params, int workers, size_t batch,
-    int64_t *sigs, int64_t *proofs, int64_t *skips)
+    int64_t *sigs, int64_t *proofs, int64_t *skips, bool *deferred)
 {
     atomic_store(&g_genesis_validated, index->nHeight);
     return catchup_validate_stub(block, index, datadir, params, workers, batch,
-                                 sigs, proofs, skips);
+                                 sigs, proofs, skips, deferred);
 }
 
 static bool genesis_read_stub(struct block *block, const struct block_index *index,
@@ -2208,6 +2219,28 @@ static int test_bg_validation_catchup_block_failure_stays_unverified(void)
     return failures;
 }
 
+static int test_bg_validation_catchup_deferred_stays_unverified(void)
+{
+    int failures = 0;
+    TEST("bg_validation: deferred undo keeps catch-up unbooked") {
+        struct bg_validation_service svc;
+        struct main_state ms;
+        g_catchup_stub_deferred = true;
+        bg_validation_test_set_row_backoff_stubs(NULL, body_repair_no_sleep);
+        bool reached = catchup_one_block(2, true, &svc, &ms);
+        bg_validation_test_set_row_backoff_stubs(NULL, NULL);
+        g_catchup_stub_deferred = false;
+        ASSERT(!reached);
+        ASSERT_EQ(atomic_load(&svc.progress.verified_height), 0);
+        ASSERT_EQ(atomic_load(&svc.progress.script_verif_skipped_no_undo), 0);
+        ASSERT_EQ((int)atomic_load(&svc.progress.state), (int)BG_VALIDATION_COMPLETE);
+        main_state_free(&ms);
+        g_restart_progress = 1;
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_bg_validation_authority_requires_complete_coverage(void)
 {
     int failures = 0;
@@ -2428,6 +2461,7 @@ int test_bg_validation_reverify(void)
     failures += test_bg_validation_post_verify_reorg_is_orphan();
     failures += test_bg_validation_memory_failure_is_no_verdict();
     failures += test_bg_validation_memory_failure_consumers();
+    failures += test_bg_validation_catchup_deferred_stays_unverified();
     failures += test_bg_validation_walk_memory_failure_not_booked();
     failures += test_bg_validation_worker_memory_failure_reaches_caller();
     failures += test_bg_validation_restart_keeps_reverify_worker();

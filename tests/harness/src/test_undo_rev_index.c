@@ -419,12 +419,20 @@ static int test_sparse_window(bool duplicate, int padding)
     if (ok) {
         loc.scan_credit_ms = 0;
         loc.scan_stamp_ms = platform_time_monotonic_ms();
+        int cursor_file = loc.cursor_file;
+        size_t cursor_slot = loc.cursor_slot;
         struct block_undo u;
         enum undo_rev_status st = undo_rev_locator_read(&loc, &target, 0,
                                                         two_input_shape, NULL, &u);
-        enum undo_rev_status expected = padding >= 16 ? UNDO_REV_NOT_FOUND :
+        enum undo_rev_status expected = padding >= 16 ? UNDO_REV_DEFERRED :
             (duplicate ? UNDO_REV_AMBIGUOUS : UNDO_REV_FOUND);
         ok = st == expected;
+        if (ok && padding >= 16) {
+            ok = loc.cursor_file == cursor_file && loc.cursor_slot == cursor_slot;
+            loc.scan_stamp_ms = platform_time_monotonic_ms() - BUCKET_SCAN_COST_MS;
+            st = undo_rev_locator_read(&loc, &target, 0, two_input_shape, NULL, &u);
+            ok = ok && st == UNDO_REV_FOUND;
+        }
         if (st == UNDO_REV_FOUND)
             block_undo_free(&u);
     }

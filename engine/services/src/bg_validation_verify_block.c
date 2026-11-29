@@ -197,7 +197,7 @@ static bool read_rev_scan_undo(struct block_undo *undo,
                                const struct block *block,
                                const struct block_index *pindex,
                                const char *datadir,
-                               const struct chain_params *params)
+                               const struct chain_params *params, bool *deferred)
 {
     block_undo_init(undo);
     if (!pindex->pprev || !pindex->pprev->phashBlock)
@@ -206,6 +206,8 @@ static bool read_rev_scan_undo(struct block_undo *undo,
         datadir, params->pchMessageStart, pindex->pprev->phashBlock,
         block_index_file_load(pindex), rev_scan_shape_fits, (void *)block,
         undo);
+    if (st == UNDO_REV_DEFERRED)
+        *deferred = true;
     if (st == UNDO_REV_AMBIGUOUS)
         LOG_WARN("bg_validation", "read_rev_scan_undo: h=%d has two rev "
                  "records matching its parent and shape; neither is used",
@@ -223,7 +225,7 @@ static bool read_undo_rev_or_delta(struct block_undo *undo,
                                    const struct block_index *pindex,
                                    const char *datadir,
                                    const struct chain_params *params,
-                                   bool *out_of_memory)
+                                   bool *out_of_memory, bool *deferred)
 {
     if (read_block_undo(undo, pindex, datadir, out_of_memory))
         return true;
@@ -232,7 +234,7 @@ static bool read_undo_rev_or_delta(struct block_undo *undo,
     if (read_delta_undo(undo, block, pindex))
         return true;
     block_undo_free(undo);
-    return read_rev_scan_undo(undo, block, pindex, datadir, params);
+    return read_rev_scan_undo(undo, block, pindex, datadir, params, deferred);
 }
 
 /* ── Undo-missing script-skip suppression ─────────────────────
@@ -479,7 +481,7 @@ static enum bg_valid_tx_scan_status verify_block_tx_proofs(
  * Verifies: Equihash, Merkle root, all script sigs, all shielded proofs.
  * Uses undo data (revXXXXX.dat) to recover spent outputs for sig verification.
  * max_script_batch: cap on script_check_item allocation (0 = unlimited). */
-bool bg_validation_validate_block_proofs(const struct block *block,
+bool bg_validation_validate_block_proofs_deferred(const struct block *block,
                                   struct block_index *pindex,
                                   const char *datadir,
                                   const struct chain_params *params,
@@ -487,8 +489,9 @@ bool bg_validation_validate_block_proofs(const struct block *block,
                                   size_t max_script_batch,
                                   int64_t *sigs_out,
                                   int64_t *proofs_out,
-                                  int64_t *skips_out)
+                                  int64_t *skips_out, bool *deferred)
 {
+    *deferred = false;
     bool ok = false;
     struct validation_state state;
     validation_state_init(&state);
@@ -528,7 +531,8 @@ bool bg_validation_validate_block_proofs(const struct block *block,
         bool undo_out_of_memory = false;
         uint64_t alloc_failures = zcl_alloc_failure_count();
         have_undo = read_undo_rev_or_delta(&blockundo, block, pindex,
-                                           datadir, params, &undo_out_of_memory);
+                                           datadir, params, &undo_out_of_memory,
+                                           deferred);
         /* Undo that could not be read for lack of memory (the read buffer, or
          * any smaller allocation while parsing or loading it) is not missing
          * undo: a persisted script skip would block publishing until a
@@ -536,7 +540,8 @@ bool bg_validation_validate_block_proofs(const struct block *block,
          * retry. A record that fails to parse without an allocation failure
          * is missing undo, as before. */
         if (!have_undo &&
-            (undo_out_of_memory || zcl_alloc_failure_count() != alloc_failures))
+            (*deferred || undo_out_of_memory ||
+             zcl_alloc_failure_count() != alloc_failures))
             goto out;
     }
 
@@ -593,4 +598,15 @@ out:
     if (have_undo)
         block_undo_free(&blockundo);
     return ok;
+}
+
+bool bg_validation_validate_block_proofs(const struct block *block,
+    struct block_index *pindex, const char *datadir,
+    const struct chain_params *params, int num_workers, size_t max_script_batch,
+    int64_t *sigs_out, int64_t *proofs_out, int64_t *skips_out)
+{
+    bool deferred = false;
+    return bg_validation_validate_block_proofs_deferred(
+        block, pindex, datadir, params, num_workers, max_script_batch,
+        sigs_out, proofs_out, skips_out, &deferred);
 }

@@ -412,9 +412,13 @@ enum undo_rev_status undo_rev_locator_read(struct undo_rev_locator *loc,
                                 .accept_ctx = accept_ctx, .out = out };
     zcl_mutex_lock(&loc->lock);
     enum undo_rev_status st = try_window(loc, &sc);
-    if (st == UNDO_REV_NOT_FOUND && scan_credit_take(loc)) {
-        struct undo_rev_scan full = sc;
-        st = full_scan(loc, hint_file, &full);
+    if (st == UNDO_REV_NOT_FOUND) {
+        if (scan_credit_take(loc)) {
+            struct undo_rev_scan full = sc;
+            st = full_scan(loc, hint_file, &full);
+        } else {
+            st = UNDO_REV_DEFERRED;
+        }
     }
     zcl_mutex_unlock(&loc->lock);
     return st;

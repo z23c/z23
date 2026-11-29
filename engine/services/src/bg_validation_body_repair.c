@@ -34,7 +34,7 @@ static bg_validation_test_body_read_fn g_body_read_fn =
     read_block_from_disk_index_pread;
 static bg_validation_test_sleep_fn g_sleep_fn = platform_sleep_ms;
 static bg_validation_test_validate_fn g_validate_fn =
-    bg_validation_validate_block_proofs;
+    bg_validation_validate_block_proofs_deferred;
 #endif
 
 bool bg_validation_index_is_active(
@@ -59,17 +59,20 @@ enum bg_validation_block_outcome bg_validation_validate_canonical_block(
     int64_t *skips_out)
 {
     uint64_t alloc_failures = zcl_alloc_failure_count();
+    bool deferred = false;
 #ifdef ZCL_TESTING
     bool valid = g_validate_fn(
 #else
-    bool valid = bg_validation_validate_block_proofs(
+    bool valid = bg_validation_validate_block_proofs_deferred(
 #endif
         block, index, datadir, params, num_workers, max_script_batch,
-        sigs_out, proofs_out, skips_out);
+        sigs_out, proofs_out, skips_out, &deferred);
     if (!bg_validation_index_is_active(ms, height, index))
         return BG_VALIDATION_BLOCK_ORPHAN;
     if (!valid && zcl_alloc_failure_count() != alloc_failures)
         return BG_VALIDATION_BLOCK_LOCAL_FAILURE;
+    if (!valid && deferred)
+        return BG_VALIDATION_BLOCK_DEFERRED;
     return valid ? BG_VALIDATION_BLOCK_VALID : BG_VALIDATION_BLOCK_INVALID;
 }
 
@@ -287,7 +290,7 @@ void bg_validation_test_set_validate_stub(
     bg_validation_test_validate_fn validate_fn)
 {
     g_validate_fn = validate_fn
-        ? validate_fn : bg_validation_validate_block_proofs;
+        ? validate_fn : bg_validation_validate_block_proofs_deferred;
 }
 
 unsigned bg_validation_test_body_report_count(void)
