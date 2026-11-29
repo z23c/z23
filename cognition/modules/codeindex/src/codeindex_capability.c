@@ -735,11 +735,15 @@ static bool cap_scan_symbols(struct ci_store *st, struct cap_scan *s,
     if (!cap_where(where, sizeof(where), cols, 3, s->ss.term_count))
         LOG_FAIL("codeindex", "capability symbol predicate overflow");
     char sql[4400];
-    /* Infix predicates inspect every symbol. Read in table order and sort matches. */
+    /* Both index generations order by name and path. The newer index adds
+     * def_line before the rowid tie-break. Keep the original order on both. */
     if (snprintf(sql, sizeof(sql),
                  "SELECT name,def_path,decl_path,\"group\",doc,signature,kind"
                  " FROM symbols NOT INDEXED WHERE %s"
-                 " ORDER BY name ASC,def_path ASC,def_line ASC,id ASC",
+                 " ORDER BY name ASC,def_path ASC,"
+                 " CASE WHEN EXISTS (SELECT 1 FROM sqlite_schema"
+                 " WHERE type='index' AND name='idx_symbols_name_ordered')"
+                 " THEN def_line END,id",
                  where) >= (int)sizeof(sql))
         LOG_FAIL("codeindex", "capability symbol sql overflow");
 
