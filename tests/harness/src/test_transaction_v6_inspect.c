@@ -3,6 +3,7 @@
 #include "controllers/transaction_v6_digest.h"
 #include "controllers/transaction_v6_rpc.h"
 #include "controllers/transaction_controller.h"
+#include "primitives/transaction_v6_decode.h"
 #include "base/serialize_le.h"
 #include "chain/chainparams.h"
 #include "services/ironwood_instance.h"
@@ -205,6 +206,72 @@ static bool check_mixed_rpc_balances(void)
     zcl_write_i64_le(sapling, 0);
     ok = ok && rpc_balance_pair(cmd->actor, wire, 0, -500000000, 2);
     chain_params_select(CHAIN_MAIN);
+    return ok;
+}
+
+static bool lookup_matches(const struct json_value *result, const char *txid, const char *encoded)
+{
+    const struct json_value *net = json_get(result, "ironwood_value_balance_zat");
+    const struct json_value *conf = json_get(result, "confirmations");
+    return !strcmp(json_get_str(json_get(result, "txid")), txid) &&
+           !strcmp(json_get_str(json_get(result, "hex")), encoded) &&
+           net && net->type == JSON_INT && net->val.i == -200000 &&
+           conf && conf->type == JSON_INT && conf->val.i == 0 && !json_get(result, "blockhash");
+}
+
+static bool lookup_public_wire(rpc_fn lookup, const struct transaction *tx)
+{
+    char txid[65], encoded[2 * BALLOT_V6_BYTES + 1];
+    uint256_get_hex(&tx->hash, txid);
+    HexStr(tx->v6_wire.data, tx->v6_wire.size, false, encoded, sizeof(encoded));
+    struct json_value arg = {0}, params = {0}, result = {0};
+    json_set_array(&params);
+    json_set_str(&arg, txid);
+    bool ok = json_push_back(&params, &arg) && lookup(&params, false, &result) &&
+              !strcmp(json_get_str(&result), encoded);
+    json_set_int(&arg, 1);
+    ok = ok && json_push_back(&params, &arg) && lookup(&params, false, &result);
+    ok = ok && lookup_matches(&result, txid, encoded);
+    chain_params_select(CHAIN_MAIN);
+    ok = ok && !lookup(&params, false, &result) && result.type == JSON_STR;
+    json_free(&result); json_free(&params); json_free(&arg);
+    return ok;
+}
+
+static bool check_located_v6_rpc(void)
+{
+    uint8_t wire[BALLOT_V6_BYTES];
+    struct v6_wire_view view;
+    if (!load_mixed_rpc_fixture(wire, &view)) return false;
+    struct transaction tx;
+    struct byte_stream input;
+    stream_init_from_data(&input, wire, sizeof(wire));
+    if (!transaction_v6_decode_prefix(&tx, &input, sizeof(wire))) { transaction_free(&tx); return false; }
+    struct tx_mempool pool;
+    tx_mempool_init(&pool, 16);
+    struct mempool_entry entry = {0};
+    /* Insert an already decoded public fixture solely as a lookup source. */
+    mempool_entry_init(&entry, &tx, 0, 1, 0, 1, true, false, 0);
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_rawtransaction_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "getrawtransaction");
+    rpc_rawtx_set_state(NULL, &pool, NULL, NULL);
+    bool ok = cmd && tx_mempool_add_unchecked(&pool, &tx.hash, &entry) &&
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) && lookup_public_wire(cmd->actor, &tx);
+    struct uint256 other = tx.hash;
+    other.data[0] ^= 1;
+    struct json_value result = {0};
+    if (!chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) ||
+        transaction_v6_rpc_lookup(&tx, &other, &other, 1, false, &result)) ok = false;
+    tx.v6_wire.data[12] ^= 1;
+    if (transaction_v6_rpc_lookup(&tx, &tx.hash, &other, 1, true, &result)) ok = false;
+    json_free(&result);
+    chain_params_select(CHAIN_MAIN);
+    rpc_rawtx_set_state(NULL, NULL, NULL, NULL);
+    mempool_entry_free(&entry);
+    tx_mempool_free(&pool);
+    transaction_free(&tx);
     return ok;
 }
 
@@ -1381,6 +1448,7 @@ static int check_v6_rpc_cases(void)
     if (!check_empty_rpc()) ++failures;
     if (!check_balance_cases()) ++failures;
     if (!check_mixed_rpc_balances()) ++failures;
+    if (!check_located_v6_rpc()) ++failures;
     return failures;
 }
 

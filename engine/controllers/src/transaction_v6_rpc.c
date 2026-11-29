@@ -3,6 +3,8 @@
  */
 #include "controllers/transaction_v6_rpc.h"
 #include "controllers/transaction_v6_inspect.h"
+#include "chain/chainparams.h"
+#include "services/ironwood_checked_wire.h"
 #include "core/core_io.h"
 #include "base/serialize_le.h"
 #include "util/safe_alloc.h"
@@ -138,6 +140,19 @@ static bool add_fields(const char *hex, const struct v6_wire_view *view,
         json_push_kv_str(result, "hex", hex) && add_pool_counts(result, view) &&
         add_shielded_fields(result, view);
 }
+static enum v6_rpc_status render_wire(const char *hex, const struct v6_wire_view *view,
+                                      struct json_value *result)
+{
+    struct v6_digests digests;
+    if (!v6_wire_digests(view, &digests)) return V6_RPC_INVALID;
+    if (!within_render_budget(view)) return V6_RPC_RESOURCE;
+    struct json_value transparent;
+    json_init(&transparent);
+    bool ok = render_transparent(view, &transparent) && add_fields(hex, view, &digests, &transparent, result);
+    json_free(&transparent);
+    return ok ? V6_RPC_OK : V6_RPC_RESOURCE;
+}
+
 enum v6_rpc_status transaction_v6_rpc_decode(const char *hex, struct json_value *result)
 {
     if (!hex || !result) return V6_RPC_INVALID;
@@ -148,23 +163,49 @@ enum v6_rpc_status transaction_v6_rpc_decode(const char *hex, struct json_value 
     uint8_t *bytes = zcl_malloc(size, "v6_rpc_wire");
     if (!bytes) return V6_RPC_RESOURCE;
     struct v6_wire_view view;
-    struct v6_digests digests;
     bool ok = ParseHex(hex, bytes, size) == size &&
-        v6_wire_parse(bytes, size, &view) == V6_WIRE_OK &&
-        v6_wire_digests(&view, &digests);
-    if (!ok) {
-        free(bytes);
-        return V6_RPC_INVALID;
-    }
-    if (!within_render_budget(&view)) {
-        free(bytes);
-        return V6_RPC_RESOURCE;
-    }
-    struct json_value transparent;
-    json_init(&transparent);
-    if (ok) ok = render_transparent(&view, &transparent);
-    if (ok) ok = add_fields(hex, &view, &digests, &transparent, result);
-    json_free(&transparent);
+        v6_wire_parse(bytes, size, &view) == V6_WIRE_OK;
+    enum v6_rpc_status status = ok ? render_wire(hex, &view, result) : V6_RPC_INVALID;
     free(bytes);
-    return ok ? V6_RPC_OK : V6_RPC_RESOURCE;
+    return status;
+}
+
+static bool lookup_fields(const char *hex, const struct v6_wire_view *view,
+                          const struct uint256 *block, int64_t confirmations,
+                          struct json_value *result)
+{
+    if (render_wire(hex, view, result) != V6_RPC_OK) return false;
+    if (!uint256_is_null(block)) {
+        char hash[65];
+        uint256_get_hex(block, hash);
+        if (!json_push_kv_str(result, "blockhash", hash)) return false;
+    }
+    return json_push_kv_int(result, "confirmations", confirmations);
+}
+
+bool transaction_v6_rpc_lookup(const struct transaction *tx, const struct uint256 *requested,
+                               const struct uint256 *block, int64_t confirmations, bool verbose,
+                               struct json_value *result)
+{
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    struct v6_wire_view view;
+    if (!profile || chain_params_get() != profile->chain || uint256_cmp(&tx->hash, requested) ||
+        !ironwood_checked_wire(tx, V6_WIRE_LIMIT, &view).ok) {
+        json_set_str(result, "Research transaction identity or wire unavailable");
+        return false;
+    }
+    size_t size = 2 * tx->v6_wire.size + 1;
+    char *hex = zcl_malloc(size, "research transaction lookup hex");
+    bool ok = false;
+    if (hex) {
+        HexStr(tx->v6_wire.data, tx->v6_wire.size, false, hex, size);
+        if (verbose) ok = lookup_fields(hex, &view, block, confirmations, result);
+        else {
+            json_set_str(result, hex);
+            ok = result->type == JSON_STR;
+        }
+        free(hex);
+    }
+    if (!ok) json_set_str(result, "Research transaction could not be rendered");
+    return ok;
 }

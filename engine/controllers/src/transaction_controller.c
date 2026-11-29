@@ -287,6 +287,41 @@ static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *b
     return true;
 }
 
+static bool render_located_tx(struct rawtx_context *ctx, const struct transaction *tx,
+                              const struct uint256 *hash, const struct uint256 *hash_block,
+                              int verbose, struct json_value *result)
+{
+    if (tx->version == IRONWOOD_TX_VERSION || tx->v6_wire.data || tx->v6_wire.size) {
+        return transaction_v6_rpc_lookup(tx, hash, hash_block,
+            verbose ? rawtx_confirmations(ctx, hash_block) : 0, verbose != 0, result);
+    }
+    if (verbose == 0) {
+        char *hex = zcl_malloc(2 * 1024 * 1024, "tx_hex_buf");
+        if (!hex) {
+            json_set_str(result, "Out of memory");
+            LOG_FAIL("tx", "getrawtransaction: malloc failed for hex buffer");
+            return false;
+        }
+        size_t hex_len = encode_hex_tx(tx, hex, 2 * 1024 * 1024);
+        if (!hex_len || hex_len >= 2 * 1024 * 1024) {
+            free(hex);
+            json_set_str(result, "Transaction hex unavailable or over the response limit");
+            return false;
+        }
+        json_set_str(result, hex);
+        free(hex);
+    } else {
+        if (!rpc_tx_to_json(tx, hash_block, result)) {
+            json_set_str(result, "TX rendering failed");
+            return false;
+        }
+        json_push_kv_int(result, "confirmations",
+                         rawtx_confirmations(ctx, hash_block));
+    }
+
+    return true;
+}
+
 static bool rpc_getrawtransaction(const struct json_value *params, bool help,
                                    struct json_value *result)
 {
@@ -366,30 +401,9 @@ static bool rpc_getrawtransaction(const struct json_value *params, bool help,
         return false;
     }
 
-    if (verbose == 0) {
-        char *hex = zcl_malloc(2 * 1024 * 1024, "tx_hex_buf");
-        if (!hex) {
-            transaction_free(&tx);
-            json_set_str(result, "Out of memory");
-            LOG_FAIL("tx", "getrawtransaction: malloc failed for hex buffer");
-            return false;
-        }
-        size_t hex_len = encode_hex_tx(&tx, hex, 2 * 1024 * 1024);
-        hex[hex_len] = '\0';
-        json_set_str(result, hex);
-        free(hex);
-    } else {
-        if (!rpc_tx_to_json(&tx, &hash_block, result)) {
-            transaction_free(&tx);
-            json_set_str(result, "TX rendering failed");
-            return false;
-        }
-        json_push_kv_int(result, "confirmations",
-                         rawtx_confirmations(ctx, &hash_block));
-    }
-
+    bool ok = render_located_tx(ctx, &tx, &hash, &hash_block, verbose, result);
     transaction_free(&tx);
-    return true;
+    return ok;
 }
 
 static bool rpc_decoderawtransaction(const struct json_value *params, bool help,
