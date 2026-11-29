@@ -485,6 +485,13 @@ struct dvu_codex_state {
     bool child, child_checkpoint, child_response;
 };
 
+static bool dvu_response_bound(const struct dvu_codex_state *state,
+                               const char *session, const char *thread)
+{
+    return state->id[0] && session && thread &&
+           !strcmp(state->session, session) && !strcmp(state->thread, thread);
+}
+
 static bool dvu_parse_codex_response(const struct json_value *row,
                                      const struct dvu_codex_state *state,
                                      struct dvu_fields *f)
@@ -496,8 +503,7 @@ static bool dvu_parse_codex_response(const struct json_value *row,
     const char *id = dvu_str(p, "response_id");
     const char *session = dvu_str(p, "session_id");
     const char *thread = dvu_str(p, "thread_id");
-    bool bound = state->id[0] && session && thread &&
-                 !strcmp(state->session, session) && !strcmp(state->thread, thread);
+    bool bound = dvu_response_bound(state, session, thread);
     f->invalid_lineage = state->id[0] && !bound;
     f->format = DVU_CODEX_RESPONSE;
     f->codex_namespace = state->id;
@@ -595,6 +601,18 @@ static bool dvu_filter_after_dedup(enum dvu_format format)
            format == DVU_KIMI || format == DVU_OPENCODE;
 }
 
+static bool dvu_event_keys(struct dvu_event *e, const struct dvu_fields *f)
+{
+    e->id = zcl_strdup(f->id, "devagent_usage_id");
+    e->model = zcl_strdup(f->model ? f->model : "", "devagent_usage_model");
+    e->codex_namespace = zcl_strdup(f->codex_namespace ? f->codex_namespace : "", "devagent_usage_namespace");
+    e->codex_scope = zcl_strdup(f->codex_scope ? f->codex_scope : "", "devagent_usage_scope");
+    if (e->id && e->model && e->codex_namespace && e->codex_scope && dvu_keep_run(e, f))
+        return true;
+    free(e->id); free(e->model); free(e->codex_namespace); free(e->codex_scope);
+    return false;
+}
+
 static void dvu_keep(struct dvu_scan *s, const struct dvu_fields *f)
 {
     if (!f->id || !f->id[0]) {
@@ -619,15 +637,7 @@ static void dvu_keep(struct dvu_scan *s, const struct dvu_fields *f)
         s->cap = ncap;
     }
     struct dvu_event *e = &s->ev[s->n];
-    e->id = zcl_strdup(f->id, "devagent_usage_id");
-    e->model = zcl_strdup(f->model ? f->model : "", "devagent_usage_model");
-    e->codex_namespace = zcl_strdup(f->codex_namespace ? f->codex_namespace : "", "devagent_usage_namespace");
-    e->codex_scope = zcl_strdup(f->codex_scope ? f->codex_scope : "", "devagent_usage_scope");
-    if (!e->id || !e->model || !e->codex_namespace || !e->codex_scope || !dvu_keep_run(e, f)) {
-        free(e->id);
-        free(e->model);
-        free(e->codex_namespace);
-        free(e->codex_scope);
+    if (!dvu_event_keys(e, f)) {
         s->alloc_failed = true;
         return;
     }
@@ -643,6 +653,25 @@ static void dvu_keep(struct dvu_scan *s, const struct dvu_fields *f)
     s->n++;
 }
 
+static int dvu_codex_lineage(const char *generation, const char *session,
+                             const struct json_value *parent)
+{
+    if (!generation || !session || strlen(session) > 128) return -1;
+    if (!strcmp(generation, session))
+        return !parent || parent->type == JSON_NULL ? 0 : -1;
+    const char *parent_id = parent && parent->type == JSON_STR ? json_get_str(parent) : NULL;
+    return parent_id && !strcmp(parent_id, session) ? 1 : -1;
+}
+
+static bool dvu_codex_scope(struct dvu_codex_state *state,
+                            const char *account, const char *session)
+{
+    if (!account || !session) return false;
+    int n = snprintf(state->scope, sizeof(state->scope), "%zu:%s%zu:%s",
+                     strlen(account), account, strlen(session), session);
+    return n > 0 && (size_t)n < sizeof(state->scope);
+}
+
 static void dvu_codex_meta(struct dvu_scan *s, struct dvu_codex_state *state,
                            const struct json_value *row)
 {
@@ -655,14 +684,9 @@ static void dvu_codex_meta(struct dvu_scan *s, struct dvu_codex_state *state,
     const char *generation = dvu_str(p, "id");
     const char *session = dvu_str(p, "session_id");
     const char *account = dvu_str(p, "creator_account_id");
-    const struct json_value *parent = dvu_get(p, "parent_thread_id");
-    const char *parent_id = parent && parent->type == JSON_STR ? json_get_str(parent) : NULL;
-    bool root = generation && session && !strcmp(generation, session) &&
-                (!parent || parent->type == JSON_NULL);
-    bool child = generation && session && strcmp(generation, session) &&
-                 parent_id && !strcmp(parent_id, session);
-    if (!id[0] || !generation || !session || strlen(session) > 128 ||
-        !(root || child)) {
+    int lineage = dvu_codex_lineage(generation, session, dvu_get(p, "parent_thread_id"));
+    bool child = lineage == 1;
+    if (!id[0] || lineage < 0) {
         s->conflict = true;
         id[0] = 0;
     }
@@ -670,9 +694,7 @@ static void dvu_codex_meta(struct dvu_scan *s, struct dvu_codex_state *state,
         strcmp(state->session, session ? session : "") || state->child != child))
         s->conflict = true;
     memcpy(state->id, id, sizeof(id));
-    int scope_len = account && session ? snprintf(state->scope, sizeof(state->scope),
-        "%zu:%s%zu:%s", strlen(account), account, strlen(session), session) : -1;
-    if (scope_len <= 0 || (size_t)scope_len >= sizeof(state->scope)) {
+    if (!dvu_codex_scope(state, account, session)) {
         s->conflict = true;
         state->scope[0] = 0;
     }
@@ -904,17 +926,9 @@ static bool dvu_same_id(const struct dvu_event *a, const struct dvu_event *b)
     return a->format == b->format && strcmp(a->id, b->id) == 0;
 }
 
-static bool dvu_snapshot_conflict(const struct dvu_event *a, const struct dvu_event *b)
+static bool dvu_codex_checkpoint_conflict(const struct dvu_event *a,
+                                           const struct dvu_event *b)
 {
-    if (a->format == DVU_OPENCODE && strcmp(a->model, b->model))
-        return true;
-    if (a->format == DVU_CODEX_RESPONSE)
-        return strcmp(a->codex_namespace, b->codex_namespace) || a->ts != b->ts ||
-               memcmp(a->v, b->v, sizeof(a->v));
-    if (a->format == DVU_KIMI || a->format == DVU_OPENCODE)
-        return a->ordinal != b->ordinal || memcmp(a->v, b->v, sizeof(a->v)) != 0;
-    if (a->format != DVU_CODEX)
-        return false;
     if (a->ordinal == b->ordinal && strcmp(a->hour, b->hour) != 0)
         return true;
     /* A reset, changed coverage, or conflicting checkpoint cannot be folded. */
@@ -924,6 +938,17 @@ static bool dvu_snapshot_conflict(const struct dvu_event *a, const struct dvu_ev
             return true;
     }
     return false;
+}
+
+static bool dvu_snapshot_conflict(const struct dvu_event *a, const struct dvu_event *b)
+{
+    if (a->format == DVU_OPENCODE && strcmp(a->model, b->model)) return true;
+    if (a->format == DVU_CODEX_RESPONSE)
+        return strcmp(a->codex_namespace, b->codex_namespace) || a->ts != b->ts ||
+               memcmp(a->v, b->v, sizeof(a->v));
+    if (a->format == DVU_KIMI || a->format == DVU_OPENCODE)
+        return a->ordinal != b->ordinal || memcmp(a->v, b->v, sizeof(a->v)) != 0;
+    return a->format == DVU_CODEX && dvu_codex_checkpoint_conflict(a, b);
 }
 
 static bool dvu_snapshot_filtered(const struct dvu_scan *s, const struct dvu_event *e)
@@ -1009,17 +1034,21 @@ static bool dvu_select_transcript(struct dvu_event *ev, size_t n)
     return true;
 }
 
+static void dvu_check_codex_checkpoints(struct dvu_scan *s)
+{
+    if (s->n < 2) return;
+    qsort(s->ev, s->n, sizeof(*s->ev), dvu_cmp_id);
+    for (size_t i = 1; i < s->n; i++)
+        if (s->ev[i].format == DVU_CODEX &&
+            dvu_same_id(&s->ev[i - 1], &s->ev[i]) &&
+            dvu_snapshot_conflict(&s->ev[i - 1], &s->ev[i]))
+            s->conflict = true;
+}
+
 /* Keep the latest line for each id; returns the number of dropped lines. */
 static int64_t dvu_dedup(struct dvu_scan *s)
 {
-    if (s->n > 1) {
-        qsort(s->ev, s->n, sizeof(*s->ev), dvu_cmp_id);
-        for (size_t i = 1; i < s->n; i++)
-            if (s->ev[i].format == DVU_CODEX &&
-                dvu_same_id(&s->ev[i - 1], &s->ev[i]) &&
-                dvu_snapshot_conflict(&s->ev[i - 1], &s->ev[i]))
-                s->conflict = true;
-    }
+    dvu_check_codex_checkpoints(s);
     dvu_codex_prefer_responses(s);
     if (s->n == 0)
         return 0;
