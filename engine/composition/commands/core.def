@@ -119,6 +119,21 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_CHAIN_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
 
+ZCL_COMMAND_READY_READ(
+    "core.chain.ballot", "core.chain", "",
+    "Show the pinned Ironwood ballot round",
+    "Read the existing pinned catalog ballot status at the durable provable "
+    "tip, including every proposal and its votes. Available only on testnet "
+    "or regtest with a catalog pinned at startup; never changes a vote.", 65536,
+    "ironwood,ballot,votes,proposals,round,signal",
+    "zcl.command.empty_input.v1", "zcl.ballot_status.v1", "", "",
+    "z23 core chain ballot",
+    ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_PUBLIC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_CHAIN_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_bridge_command)
+
 ZCL_COMMAND_BRANCH("core.chain.block", "core.chain", "Block by height or hash",
                    ZCL_COMMAND_LAYER_CORE)
 ZCL_COMMAND_READY_READ(

@@ -22,6 +22,7 @@ void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_co
 void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_core_sync_frontier_offline(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_core_anchor_compose(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_core_anchor_inspect(const struct zcl_command_request *, struct zcl_command_reply *);

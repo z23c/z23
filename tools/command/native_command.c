@@ -214,6 +214,9 @@ static const struct {
 static const struct bridge_rpc_binding g_bridge_rpc_direct[] = {
     { "app.oprindex.status", "oprindex_status", JSON_OBJ,
       {{"wired", JSON_BOOL}}, BRIDGE_RPC_ARRAY_NONE },
+    { "core.chain.ballot", "getballotstatus", JSON_OBJ,
+      {{"schedule_source", JSON_STR}, {"catalog", JSON_STR},
+       {"parent_height", JSON_INT}, {"parent_hash", JSON_STR}, {"proposals", JSON_ARR}}, BRIDGE_RPC_ARRAY_NONE },
     { "core.chain.tip", "getchaintip", JSON_OBJ,
       {{"hash", JSON_STR}, {"height", JSON_INT}}, BRIDGE_RPC_ARRAY_NONE },
     { "core.chain.mempool.status", "getmempoolinfo", JSON_OBJ,

@@ -1148,9 +1148,10 @@ static int test_common_intent_search(void)
     int failures = 0;
     const struct zcl_command_registry *reg = zcl_command_catalog();
     const char *queries[] = {"receiving funds", "checking sync",
-                             "diagnosing peers", "using C23 packages"};
+                             "diagnosing peers", "using C23 packages", "ironwood", "ballot"};
     const char *paths[] = {"core.wallet.address.new", "core.sync.status",
-                           "core.network.peers.list", "zcode.package.dev.use"};
+                           "core.network.peers.list", "zcode.package.dev.use",
+                           "core.chain.ballot", "core.chain.ballot"};
     char out[ZCL_COMMAND_LIST_BUDGET + 1];
     TEST("common user intents select the appropriate command first") {
         for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
@@ -2276,6 +2277,62 @@ static int test_raw_transaction_error_string(void)
  * which do not carry z23 schema labels. Prove each binding instead
  * checks its stable minimum field/type shape, and prove the three legitimate
  * top-level arrays accept empty/valid lists while rejecting mixed elements. */
+static const char *g_ballot_full_fixture;
+static bool g_ballot_called_no_args;
+
+static char *ballot_full_rpc_mock(const char *method, const char *params)
+{
+    g_ballot_called_no_args = strcmp(method, "getballotstatus") == 0 && params == NULL;
+    return g_ballot_called_no_args && g_ballot_full_fixture ? strdup(g_ballot_full_fixture) : NULL;
+}
+
+static int test_ballot_full_round_bridge(void)
+{
+    int failures = 0;
+    TEST("ballot CLI routes the full pinned round without truncation") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        const struct zcl_command_spec *spec = find_spec(reg, "core.chain.ballot");
+        ASSERT(spec != NULL);
+        ASSERT_STR_EQ(zcl_native_bridge_rpc_for_path(spec->path), "getballotstatus");
+        ASSERT_EQ(spec->budget_bytes, 65536);
+        char fixture[60000];
+        int n = snprintf(fixture, sizeof(fixture),
+            "{\"schedule_source\":\"pinned_catalog\",\"catalog\":\"abc\","
+            "\"parent_height\":3,\"parent_hash\":\"abc\",\"proposals\":[");
+        ASSERT(n > 0);
+        size_t used = (size_t)n;
+        for (int i = 0; i < 256; i++) {
+            n = snprintf(fixture + used, sizeof(fixture) - used,
+                "%s{\"rule_revision\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\","
+                "\"slot\":%d,\"activation\":100,\"votes\":2,\"phase_of_next_block\":\"scheduled\"}",
+                i ? "," : "", i);
+            ASSERT(n > 0 && (size_t)n < sizeof(fixture) - used);
+            used += (size_t)n;
+        }
+        ASSERT(used > 4096 && used + 3 < sizeof(fixture));
+        memcpy(fixture + used, "]}", 3);
+        g_ballot_full_fixture = fixture;
+        g_ballot_called_no_args = false;
+        node_rpc_client_set_test_hook(ballot_full_rpc_mock);
+        char out[65537];
+        enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+        bool executed = exec_leaf(reg, spec, out, sizeof(out), &code);
+        node_rpc_client_set_test_hook(NULL);
+        g_ballot_full_fixture = NULL;
+        ASSERT(executed && code == ZCL_COMMAND_EXIT_OK && g_ballot_called_no_args);
+        struct json_value doc;
+        ASSERT(json_read(&doc, out, strlen(out)));
+        const struct json_value *data = json_get(&doc, "data");
+        const struct json_value *proposals = json_get(data, "proposals");
+        ASSERT(proposals && proposals->type == JSON_ARR && proposals->num_children == 256);
+        json_free(&doc);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    g_ballot_full_fixture = NULL;
+    return failures;
+}
+
 static int test_bridge_rpc_success_shapes_fail_closed(void)
 {
     int failures = 0;
@@ -2285,6 +2342,9 @@ static int test_bridge_rpc_success_shapes_fail_closed(void)
         const char *valid;
         const char *invalid;
     } cases[] = {
+        { "core.chain.ballot",
+          "{\"schedule_source\":\"pinned_catalog\",\"catalog\":\"abc\",\"parent_height\":3,\"parent_hash\":\"abc\",\"proposals\":[]}",
+          "{\"schedule_source\":\"pinned_catalog\",\"catalog\":\"abc\",\"parent_height\":3,\"proposals\":[]}" },
         { "core.chain.tip",
           "{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"height\":1}",
           "{\"hash\":1,\"height\":\"1\"}" },
@@ -8524,6 +8584,7 @@ int test_command_registry_catalog(void)
     failures += test_raw_transaction_verbose_bool();
     failures += test_raw_transaction_error_string();
     failures += test_bridge_rpc_success_shapes_fail_closed();
+    failures += test_ballot_full_round_bridge();
     failures += test_ops_health_body_fails_closed();
     failures += test_status_brief_flat_lean_envelope();
     failures += test_status_journey_safe_money_frontdoor();

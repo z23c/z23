@@ -529,6 +529,11 @@ static size_t nc_project_fields_data_budget(
     const struct zcl_command_request *request)
 {
     size_t contract = ZCL_COMMAND_RESULT_BUDGET;
+    /* A pinned ballot round is one atomic object; never drop its proposal array
+     * merely because it exceeds the default object field budget. */
+    if (request->spec && strcmp(request->spec->path, "core.chain.ballot") == 0 &&
+        request->spec->budget_bytes > (int)contract)
+        contract = (size_t)request->spec->budget_bytes;
     if (request->budget_bytes > 0 && request->budget_bytes < contract)
         contract = request->budget_bytes;
     return contract > NC_ENVELOPE_RESERVE ? contract - NC_ENVELOPE_RESERVE
