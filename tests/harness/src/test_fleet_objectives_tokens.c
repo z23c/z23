@@ -601,6 +601,37 @@ static bool fox_val_check(const struct json_value *data)
            strstr(json_get_str(json_get(data, "screen")), "fix") != NULL;
 }
 
+static bool fox_val_model_families(const char *ledger, const char *outcomes,
+                                   const char *session)
+{
+    static const struct fox_val_want want[] = {
+        {"write", "other", 2, 9, 4, 0, 60},
+        {"write", "glm", 1, 3, 3, 0, 20},
+        {"write", "kimi", 1, 2, 2, 0, 13},
+        {"write", "gpt", 1, 1, 1, 0, 6},
+    };
+    FILE *f = fopen(ledger, "wb");
+    if (!f)
+        return false;
+    bool ok = fputs(FOX_TOK_HEAD, f) >= 0 &&
+              fox_val_row(f, "a1", "openai/gpt-5", "1", "0", "0") &&
+              fox_val_row(f, "a1", "kimi", "2", "0", "0") &&
+              fox_val_row(f, "a1", "glm-5.3", "3", "0", "0") &&
+              fox_val_row(f, "a1", "codex", "4", "0", "0") &&
+              fox_val_row(f, "a1", "gptish", "5", "0", "0");
+    if (fclose(f) != 0 || !ok)
+        return false;
+    struct json_value data;
+    char reason[ZCL_OBJECTIVES_REASON_MAX] = "";
+    ok = fox_val_run(ledger, outcomes, session, &data, reason, sizeof(reason));
+    const struct json_value *rows = json_get(&data, "rows");
+    ok = ok && json_size(rows) == 4u;
+    for (size_t i = 0; ok && i < 4u; i++)
+        ok = fox_val_row_is(rows, i, &want[i]);
+    json_free(&data);
+    return ok;
+}
+
 static int fox_case_value(const char *root)
 {
     int failures = 0;
@@ -624,6 +655,7 @@ static int fox_case_value(const char *root)
             ok = fox_val_check(&data);
         json_free(&data);
         ASSERT(ok);
+        ASSERT(fox_val_model_families(ledger, outcomes, none));
         PASS();
     }
     TEST("objectives: fleet.objectives.value reads the lead's usage from the "

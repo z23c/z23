@@ -227,15 +227,15 @@ static int64_t tpc_add(int64_t a, int64_t b)
 }
 
 /* The per-role report's buckets: nine roles (the eight job labels, then
- * "other") by four model families (haiku, sonnet, opus, other). */
+ * "other") by the recorded model family. */
 #define TPC_ROLES 9u
-#define TPC_MODELS 4u
+#define TPC_MODELS 7u
 #define TPC_BUCKETS (TPC_ROLES * TPC_MODELS)
 static const char *const tpc_roles[TPC_ROLES] = {
     "write", "cx", "review", "review1", "review2", "fix", "design", "check",
     "other"};
-static const char *const tpc_models[TPC_MODELS] = {"haiku", "sonnet", "opus",
-                                                   "other"};
+static const char *const tpc_models[TPC_MODELS] = {
+    "haiku", "sonnet", "opus", "gpt", "kimi", "glm", "other"};
 
 /* The role index of an agent's job kind (the label text before ':'). */
 static size_t tpc_role_index(const char *kind)
@@ -246,14 +246,22 @@ static size_t tpc_role_index(const char *kind)
     return TPC_ROLES - 1u;
 }
 
-/* The model family of a ledger model string: haiku, sonnet or opus, found
- * as a substring (claude-haiku-5-5 is haiku); anything else is other. */
+/* Use the ledger model label. A harness name alone supplies no model family. */
 static size_t tpc_model_index(const char *model)
 {
-    static const char *const keys[] = {"haiku", "sonnet", "opus"};
-    for (size_t i = 0; model && i < 3u; i++)
-        if (strstr(model, keys[i]))
+    if (!model)
+        return TPC_MODELS - 1u;
+    for (size_t i = 0; i < 3u; i++)
+        if (strstr(model, tpc_models[i]))
             return i;
+    const char *slash = strrchr(model, '/');
+    const char *name = slash ? slash + 1 : model;
+    for (size_t i = 3u; i + 1u < TPC_MODELS; i++) {
+        size_t n = strlen(tpc_models[i]);
+        if (strncmp(name, tpc_models[i], n) == 0 &&
+            (name[n] == '\0' || name[n] == '-'))
+            return i;
+    }
     return TPC_MODELS - 1u;
 }
 
