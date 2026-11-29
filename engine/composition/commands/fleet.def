@@ -291,7 +291,8 @@ ZCL_COMMAND_READY_READ(
     "median fresh and cache-read tokens per agent and the whole-percent share "
     "of fresh tokens, largest first. lead is the lead's own transcript usage "
     "(session, else the newest in this checkout's Claude project), with its "
-    "share of worker cache reads and outputs, or unmeasured. totals count the "
+    "share of observed lead plus joined worker cache reads and outputs. Shares "
+    "are omitted without joined workers or a positive denominator. totals count the "
     "landed lanes, the lanes that joined an agent, the agents and the fresh "
     "tokens. skipped counts malformed ledger lines. outcomes, experiments and "
     "session point the reader at a fixture. Writes nothing; asks no node.",

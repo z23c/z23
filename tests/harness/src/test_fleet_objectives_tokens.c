@@ -700,6 +700,24 @@ static int fox_case_value(const char *root)
         ASSERT(ok);
         PASS();
     }
+    TEST("objectives: measured lead counts survive zero joined workers without a fabricated share") {
+        ASSERT(fox_val_write_ledger(ledger));
+        ASSERT(fox_tok_write_outcomes(outcomes));
+        ASSERT(fox_lead_write(session));
+        ASSERT(setenv("Z23_AGENT_META_ROOT", none, 1) == 0);
+        ok = fox_val_run(ledger, outcomes, session, &data, reason, sizeof(reason));
+        const struct json_value *lead = json_get(&data, "lead");
+        const struct json_value *totals = json_get(&data, "totals");
+        ok = ok && json_get_bool(json_get(lead, "measured")) &&
+             json_get_int(json_get(lead, "output_tokens")) == 120 &&
+             json_get_int(json_get(totals, "lanes_joined")) == 0 &&
+             !json_get(lead, "share_cache_read_pct") && !json_get(lead, "share_output_pct") &&
+             strstr(json_get_str(json_get(&data, "screen")), "share unmeasured");
+        json_free(&data);
+        ASSERT(setenv("Z23_AGENT_META_ROOT", root, 1) == 0);
+        ASSERT(ok);
+        PASS();
+    }
     TEST("objectives: fleet.objectives.value marks the lead unmeasured, naming "
          "the cause, when the session transcript is missing") {
         const struct json_value *l;

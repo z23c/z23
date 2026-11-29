@@ -915,8 +915,23 @@ static int64_t tpv_lead_fresh(const struct dvu_lead_usage *s)
     return tpc_add(tpc_add(s->input, s->creation), s->output);
 }
 
-/* The lead row: its calls and fresh total, and its share of the worker cache
- * reads and outputs; or unmeasured, with the reason. */
+/* A share compares the measured lead with observed, joined workers. */
+static int64_t tpv_lead_share(const struct tpv_read *rd, int64_t lead, int64_t workers)
+{
+    if (!rd->n || (!lead && !workers)) return -1;
+    return tpv_share(lead, tpc_add(lead, workers));
+}
+
+static void tpv_screen_share(char *out, size_t cap, size_t *used, const char *label,
+                             int64_t count, int64_t share)
+{
+    tpv_add(out, cap, used, ", %s %lld", label, (long long)count);
+    if (share >= 0)
+        tpv_add(out, cap, used, " (%lld%% of observed lead + worker total)", (long long)share);
+    else
+        tpv_add(out, cap, used, " (share unmeasured)");
+}
+
 static void tpv_screen_lead(char *out, size_t cap, size_t *used,
                             const struct tpv_read *rd)
 {
@@ -925,16 +940,11 @@ static void tpv_screen_lead(char *out, size_t cap, size_t *used,
         tpv_add(out, cap, used, "lead unmeasured: %s\n", rd->lead.reason);
         return;
     }
-    tpv_add(out, cap, used,
-            "lead %lld calls, fresh %lld, cache_read %lld (%lld%% of worker "
-            "cache reads), output %lld (%lld%% of worker outputs), %lld "
-            "transcript lines skipped\n",
-            (long long)s->calls, (long long)tpv_lead_fresh(s),
-            (long long)s->cache,
-            (long long)tpv_share(s->cache, tpc_add(s->cache, rd->worker_cache)),
-            (long long)s->output,
-            (long long)tpv_share(s->output, tpc_add(s->output, rd->worker_out)),
-            (long long)s->skipped);
+    tpv_add(out, cap, used, "lead %lld calls, fresh %lld",
+            (long long)s->calls, (long long)tpv_lead_fresh(s));
+    tpv_screen_share(out, cap, used, "cache_read", s->cache, tpv_lead_share(rd, s->cache, rd->worker_cache));
+    tpv_screen_share(out, cap, used, "output", s->output, tpv_lead_share(rd, s->output, rd->worker_out));
+    tpv_add(out, cap, used, ", %lld transcript lines skipped\n", (long long)s->skipped);
 }
 
 /* The plain-text table: one line per group, the role summary, then the
@@ -1041,17 +1051,14 @@ static bool tpv_push_lead_counts(struct json_value *o, const struct dvu_lead_usa
            json_push_kv_int(o, "fresh_total", tpv_lead_fresh(s));
 }
 
-/* The lead's share of the worker cache reads and of the worker outputs. */
-static bool tpv_push_lead_shares(struct json_value *o,
-                                 const struct tpv_read *rd)
+/* Omit undefined percentages, preserving the measured token counts. */
+static bool tpv_push_lead_shares(struct json_value *o, const struct tpv_read *rd)
 {
     const struct dvu_lead_usage *s = &rd->lead.sum;
-    return json_push_kv_int(o, "share_cache_read_pct",
-                            tpv_share(s->cache,
-                                      tpc_add(s->cache, rd->worker_cache))) &&
-           json_push_kv_int(o, "share_output_pct",
-                            tpv_share(s->output,
-                                      tpc_add(s->output, rd->worker_out)));
+    int64_t cache = tpv_lead_share(rd, s->cache, rd->worker_cache);
+    int64_t output = tpv_lead_share(rd, s->output, rd->worker_out);
+    return (cache < 0 || json_push_kv_int(o, "share_cache_read_pct", cache)) &&
+           (output < 0 || json_push_kv_int(o, "share_output_pct", output));
 }
 
 /* The `lead` object: measured with its counts and shares, or unmeasured
