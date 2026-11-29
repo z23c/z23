@@ -898,6 +898,42 @@ C23 Commons acceptance requires it. Architecture and measured evidence live in
 [`dev/REFLEX_REACTOR.md`](REFLEX_REACTOR.md) and
 [`dev/C23_DEV_LOOP_PERFORMANCE.md`](C23_DEV_LOOP_PERFORMANCE.md).
 
+### Check an unsubmitted tip against the next projected landing
+
+Before an expensive build, a lane author can check whether the committed
+tip merges with the tree the lander expects to build next. On the land
+host, run `z23-dev dev land speculate --train_width="$width"` with the
+driver's actual width. Use a reply with `data.speculative_pair.status` equal
+to `pair`. Record the in-flight sequence, attempt, local and base, and the
+projected `pair.base` and `pair.tree`. Use `pair.local` to access the
+unsigned projection in the shared Git object store.
+
+From the author's worktree in that repository, set `local`, `base` and
+`tree` to those three full pair IDs. This example uses GNU `timeout`:
+
+```sh
+tip=$(git rev-parse --verify 'HEAD^{commit}') &&
+observed=$(git --no-replace-objects rev-parse --verify "$local^{tree}") &&
+test "$observed" = "$tree" &&
+git --no-replace-objects merge-base --is-ancestor "$base" "$local" &&
+timeout 30 git --no-replace-objects merge-tree --write-tree --name-only "$local" "$tip"
+```
+
+Interpret only the final command's status, after every identity check
+succeeds. Exit 0 means the endpoint trees merge cleanly. Exit 1 with a
+result tree and listed unmerged paths identifies an endpoint conflict.
+A missing pair, failed identity check, timeout, or incomplete diagnostic
+leaves the result unknown. Run speculation again before acting. Discard
+the observation if the in-flight identity or projected base/tree changed.
+The lander still replays individual commits where applicable, runs its
+exact proof and checks the expected base before publication.
+
+For example, the projection for row 4598 had tree
+`52151b43ee35aecf14155058904ca264733fd6c1`. Against that tree, the
+author of row 4602 could already see a conflict in
+`tests/harness/src/test_transaction_v6_inspect.c`. Checking against the
+original row 4598 tip returned a clean endpoint merge.
+
 ## 5. Build and focused proof
 
 For a small real-binary CLI test, specify the behavior, registered group, test
