@@ -1793,6 +1793,7 @@ static int test_fd_transport_and_warning(void)
         ASSERT(fd_run(soon, &reply));
         ASSERT_EQ(json_get_int(json_get(&reply.data, "connected_peers")), 5);
         ASSERT_EQ(json_get_int(json_get(&reply.data, "hybrid_peers")), 2);
+        ASSERT(json_get(&reply.data, "board_push") == NULL);
         ASSERT_STR_EQ(fd_cstr(&reply.data, "noise_fingerprint_sha3"), FD_FP);
         row = fd_check_row(&reply, "transport");
         ASSERT_STR_EQ(fd_cstr(row, "state"), "ok");
@@ -1817,13 +1818,29 @@ static int test_fd_transport_and_warning(void)
                                       "informational")));
         zcl_command_reply_free(&reply);
 
-        g_fd_carriage = "{\"ok\":true,\"carriage\":{\"totals\":{},\"wake\":{\"no_target\":3}}}";
+        g_fd_carriage = "{\"ok\":true,\"carriage\":{\"totals\":{},\"wake\":{\"no_target\":3},"
+                        "\"push_out\":{\"queued\":9,\"opened\":2,\"receipt\":{\"committed\":0}}}}";
         ASSERT(fd_run(far, &reply));
         g_fd_carriage = NULL;
+        const struct json_value *push = json_get(&reply.data, "board_push");
+        ASSERT(push && push->type == JSON_OBJ);
+        ASSERT_EQ(json_get_int(json_get(push, "queued")), 9);
+        ASSERT_EQ(json_get_int(json_get(push, "opened")), 2);
+        ASSERT(json_get(push, "committed_receipts") && json_get(push, "committed_receipts")->type == JSON_INT);
+        ASSERT_EQ(json_get_int(json_get(push, "committed_receipts")), 0);
         ASSERT(strstr(fd_cstr(fd_check_row(&reply, "board_carriage"), "warning"),
                       "3 board wake rounds found no eligible roster session") != NULL);
         ASSERT_STR_EQ(fd_cstr(&reply.data, "state"), "ok");
         ASSERT(json_get(fd_check_row(&reply, "delegation"), "warning") == NULL);
+        zcl_command_reply_free(&reply);
+        g_fd_carriage = "{\"ok\":true,\"carriage\":{\"push_out\":{\"opened\":-1,\"queued\":\"9\"}}}";
+        ASSERT(fd_run(far, &reply));
+        g_fd_carriage = NULL;
+        push = json_get(&reply.data, "board_push");
+        ASSERT(push && push->type == JSON_OBJ);
+        ASSERT(json_get(push, "queued") && json_get(push, "queued")->type == JSON_NULL);
+        ASSERT(json_get(push, "opened") && json_get(push, "opened")->type == JSON_NULL);
+        ASSERT(json_get(push, "committed_receipts") && json_get(push, "committed_receipts")->type == JSON_NULL);
         zcl_command_reply_free(&reply);
         PASS();
     } _test_next:;

@@ -82,6 +82,8 @@ struct fd_ctx {
     int64_t wiki_pages;
     bool wiki_ok;
     bool carriage_ok;
+    bool have_board_push;
+    int64_t push_queued, push_opened, push_committed;
     int64_t roster_wakes_without_target;
     char carriage[FD_TEXT]; /* the board pull lane, one line */
     int worst;
@@ -242,6 +244,13 @@ static void fd_gather_carriage(struct fd_ctx *ctx)
         return;
     const struct json_value *c = json_get(&body, "carriage");
     const struct json_value *t = c ? json_get(c, "totals") : NULL;
+    const struct json_value *push = c ? json_get(c, "push_out") : NULL;
+    if (fd_bool(&body, "ok") && push && push->type == JSON_OBJ) {
+        ctx->have_board_push = true;
+        ctx->push_queued = fd_int(push, "queued", -1);
+        ctx->push_opened = fd_int(push, "opened", -1);
+        ctx->push_committed = fd_int(json_get(push, "receipt"), "committed", -1);
+    }
     if (fd_bool(&body, "ok") && t && t->type == JSON_OBJ) {
         ctx->carriage_ok = true;
         ctx->roster_wakes_without_target = fd_int(json_get(c, "wake"), "no_target", 0);
@@ -684,6 +693,16 @@ static void fd_emit(struct fd_ctx *ctx, struct json_value *checks,
     (void)json_push_kv_str(out, "state", states[ctx->worst]);
     (void)json_push_kv_str(out, "next", ctx->next);
     (void)json_push_kv(out, "checks", checks);
+    if (ctx->have_board_push) {
+        struct json_value push;
+        json_init(&push);
+        json_set_object(&push);
+        (void)json_push_kv_int_or_null(&push, "queued", ctx->push_queued >= 0, ctx->push_queued);
+        (void)json_push_kv_int_or_null(&push, "opened", ctx->push_opened >= 0, ctx->push_opened);
+        (void)json_push_kv_int_or_null(&push, "committed_receipts", ctx->push_committed >= 0, ctx->push_committed);
+        (void)json_push_kv(out, "board_push", &push);
+        json_free(&push);
+    }
     (void)json_push_kv_int(out, "connected_peers", ctx->peers);
     (void)json_push_kv_int(out, "hybrid_peers", ctx->hybrid);
     (void)json_push_kv_int(out, "machines_total", fd_int(m, "total", 0));
