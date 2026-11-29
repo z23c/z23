@@ -1,0 +1,2 @@
+/* Checked allocation reports failure to stderr. */
+ZCL_MODULE_CAPABILITY("engine/services/src/utxo_recovery_ldb_copy.c", CAP_FS_WRITE, "checked allocation reports failure to stderr")

@@ -121,23 +121,60 @@ static bool urs_census_file(const char *dir, const char *name)
     return ok && utimensat(AT_FDCWD, path, times, 0) == 0;
 }
 
+static bool urs_census_content_equal(const char *pa, const char *pb, size_t size)
+{
+    char ab[128], bb[128];
+    FILE *af = fopen(pa, "rb"), *bf = fopen(pb, "rb");
+    if (!af || !bf) { if (af) fclose(af); if (bf) fclose(bf); return false; }
+    size_t an = fread(ab, 1, sizeof ab, af), bn = fread(bb, 1, sizeof bb, bf);
+    bool same = an == bn && an == size && !memcmp(ab, bb, an) &&
+                !ferror(af) && !ferror(bf);
+    int arc = fclose(af), brc = fclose(bf);
+    if (arc || brc) return false;
+    return same;
+}
+
 static bool urs_census_files_equal(const char *a, const char *b, const char *name)
 {
-    char pa[640], pb[640], ab[128], bb[128];
+    char pa[640], pb[640];
     if (snprintf(pa, sizeof pa, "%s/%s", a, name) >= (int)sizeof pa ||
         snprintf(pb, sizeof pb, "%s/%s", b, name) >= (int)sizeof pb) return false;
     struct stat as, bs;
     if (stat(pa, &as) || stat(pb, &bs) || as.st_size != bs.st_size || as.st_mode != bs.st_mode ||
         as.st_mtim.tv_sec != bs.st_mtim.tv_sec || as.st_mtim.tv_nsec != bs.st_mtim.tv_nsec)
         return false;
-    FILE *af = fopen(pa, "rb"), *bf = fopen(pb, "rb");
-    if (!af || !bf) { if (af) fclose(af); if (bf) fclose(bf); return false; }
-    size_t an = fread(ab, 1, sizeof ab, af), bn = fread(bb, 1, sizeof bb, bf);
-    bool same = an == bn && an == (size_t)as.st_size && !memcmp(ab, bb, an) &&
-                !ferror(af) && !ferror(bf);
-    int arc = fclose(af), brc = fclose(bf);
-    if (arc || brc) return false;
-    return same;
+    return urs_census_content_equal(pa, pb, (size_t)as.st_size);
+}
+
+static int urs_census_fault_cases(const char *a)
+{
+    int failures = 0;
+    uint64_t refused = UINT64_C(0x12345678);
+    zcl_alloc_fault_fail_next("chainstate_census_entries");
+    struct zcl_result cc = utxo_recovery_chainstate_signature_for_test(a, &refused);
+    zcl_alloc_fault_clear();
+    URS_CHECK("urs: census allocation failure refuses without a signature",
+              !cc.ok && refused == UINT64_C(0x12345678));
+    zcl_alloc_fault_fail_next("chainstate_census_name");
+    cc = utxo_recovery_chainstate_signature_for_test(a, &refused);
+    zcl_alloc_fault_clear();
+    URS_CHECK("urs: census name failure refuses without a signature",
+              !cc.ok && refused == UINT64_C(0x12345678));
+    return failures;
+}
+
+static bool urs_census_setup(const char *root, char *a, char *b, char *copy,
+                             const char *const *names)
+{
+    bool ok = snprintf(a, 640, "%s/a", root) < 640 &&
+        snprintf(b, 640, "%s/b", root) < 640 &&
+        snprintf(copy, 640, "%s/copy", root) < 640 &&
+        mkdir(a, 0700) == 0 && mkdir(b, 0700) == 0;
+    for (size_t i = 0; ok && i < 4; i++)
+        ok = urs_census_file(a, names[i]) && urs_census_file(b, names[3 - i]);
+    for (size_t i = 0; ok && i < 4; i++)
+        ok = urs_census_files_equal(a, b, names[i]);
+    return ok;
 }
 
 static int urs_chainstate_order_case(void)
@@ -146,15 +183,7 @@ static int urs_chainstate_order_case(void)
     int failures = 0;
     char root[512] = {0}, a[640] = {0}, b[640] = {0}, copy[640] = {0}, wal[700];
     bool made_root = test_mkdtemp(root, sizeof root, "urs_order") != NULL;
-    bool ok = made_root;
-    ok = ok && snprintf(a, sizeof a, "%s/a", root) < (int)sizeof a &&
-        snprintf(b, sizeof b, "%s/b", root) < (int)sizeof b &&
-        snprintf(copy, sizeof copy, "%s/copy", root) < (int)sizeof copy &&
-        mkdir(a, 0700) == 0 && mkdir(b, 0700) == 0;
-    for (size_t i = 0; ok && i < 4; i++)
-        ok = urs_census_file(a, names[i]) && urs_census_file(b, names[3 - i]);
-    for (size_t i = 0; ok && i < 4; i++)
-        ok = urs_census_files_equal(a, b, names[i]);
+    bool ok = made_root && urs_census_setup(root, a, b, copy, names);
     if (!ok) {
         URS_CHECK("urs: chainstate order fixture setup", false);
         if (made_root) (void)zcl_tree_remove(root);
@@ -174,17 +203,7 @@ static int urs_chainstate_order_case(void)
         copy_equal = urs_census_files_equal(a, copy, names[i]);
     URS_CHECK("urs: stable native copy preserves bytes and file metadata",
               copy_equal && cc.ok && sa == sc);
-    uint64_t refused = UINT64_C(0x12345678);
-    zcl_alloc_fault_fail_next("chainstate_census_entries");
-    cc = utxo_recovery_chainstate_signature_for_test(a, &refused);
-    zcl_alloc_fault_clear();
-    URS_CHECK("urs: census allocation failure refuses without a signature",
-              !cc.ok && refused == UINT64_C(0x12345678));
-    zcl_alloc_fault_fail_next("chainstate_census_name");
-    cc = utxo_recovery_chainstate_signature_for_test(a, &refused);
-    zcl_alloc_fault_clear();
-    URS_CHECK("urs: census name failure refuses without a signature",
-              !cc.ok && refused == UINT64_C(0x12345678));
+    failures += urs_census_fault_cases(a);
     int wn = snprintf(wal, sizeof wal, "%s/000003.log", b);
     ok = wn > 0 && (size_t)wn < sizeof wal && unlink(wal) == 0;
     cb = utxo_recovery_chainstate_signature_for_test(b, &sb);
