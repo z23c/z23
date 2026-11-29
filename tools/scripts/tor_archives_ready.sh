@@ -165,7 +165,7 @@ link_from() {
     # and it is right to refuse. Initialize first (objects are already in the
     # shared git dir, so this is offline).
     case "$(git submodule status "$TOR_TREE" 2>/dev/null)" in
-        -*) git submodule update --init "$TOR_TREE" >/dev/null 2>&1 || return 1 ;;
+        -*) git -c core.autocrlf=false submodule update --init "$TOR_TREE" >/dev/null 2>&1 || return 1 ;;
     esac
     for a in "${ARCHIVES[@]}"; do
         [ -s "$ROOT/$a" ] && continue
