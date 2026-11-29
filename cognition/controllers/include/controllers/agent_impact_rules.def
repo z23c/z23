@@ -7,6 +7,11 @@
  *   AGENT_IMPACT_RULE("path-pattern|other-pattern", "group other_group")
  *
  * Patterns use shell/fnmatch syntax. Keep groups space-separated. */
+AGENT_IMPACT_RULE("tests/fixtures/ironwood/release2-reference-migration.v6", "ironwood_bundle_auth")
+AGENT_IMPACT_RULE("tests/fixtures/ironwood/release2-reference-recipient-spend.v6", "ironwood_bundle_auth")
+AGENT_IMPACT_RULE("tests/fixtures/ironwood/pasta-wide-reduction.txt", "ironwood_pallas_field")
+AGENT_IMPACT_RULE("engine/modules/kernel/src/command_registry_internal.h", "command_input_bounds command_registry_catalog native_api_contract command_handler_snapshot hotswap_module dev_platform make_lint_gates command_registry_latency code_capsule command_authority")
+AGENT_IMPACT_RULE("engine/services/src/ironwood_pasta_internal.h", "consensus_parity ironwood_halo2_transcript ironwood_merkle_crh ironwood_multiopen ironwood_multiopen_commitment ironwood_note_commitment ironwood_note_frontier ironwood_pallas_agreement ironwood_postnu63_quotient ironwood_postnu63_wire_commitment ironwood_spend_auth make_lint_gates pallas_constant_time transaction_v6_inspect")
 AGENT_IMPACT_RULE("engine/services/src/research_profile.c|engine/services/include/services/research_profile.h|tests/harness/src/test_research_profile.c", "research_profile")
 AGENT_IMPACT_RULE("tools/command/native_fleet_objectives_lanes.c|tests/harness/src/agent_lanes_windows_acceptance.c", "fleet_objectives_tokens make_lint_gates")
 AGENT_IMPACT_RULE("platform/adapters/outbound/persistence/src/block_log_legacy.c|platform/adapters/outbound/persistence/include/adapters/outbound/persistence/block_log_legacy.h|tests/harness/src/test_block_log_legacy.c", "block_log_legacy make_lint_gates")
