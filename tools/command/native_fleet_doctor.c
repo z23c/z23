@@ -499,6 +499,12 @@ static void fd_check_delegation(struct fd_ctx *ctx, struct json_value *checks)
         return;
     }
     if (!ctx->dht_enabled) {
+        if (strcmp(ctx->dht_reason, "DELEGATION_expired") == 0) {
+            fd_check(ctx, checks, "delegation", "missing",
+                     "The node reports that its ZID delegation has expired.",
+                     FD_NEXT_DELEGATE, NULL);
+            return;
+        }
         (void)snprintf(detail, sizeof(detail),
                        "No ZID delegation is loaded (%s).",
                        ctx->dht_reason[0] ? ctx->dht_reason : "DHT is off");

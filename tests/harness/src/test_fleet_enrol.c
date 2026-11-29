@@ -1770,6 +1770,36 @@ static int test_fd_empty_datadir(void)
     return failures;
 }
 
+static char *fd_expired_delegation_rpc(const char *method, const char *params)
+{
+    if (!strcmp(method, "dumpstate"))
+        return strdup("{\"state\":{\"authenticated_dht\":{\"observed\":true,"
+                      "\"enabled\":false,\"disabled_reason\":\"DELEGATION_expired\"}}}");
+    return fd_rpc_hook(method, params);
+}
+
+static int test_fd_expired_delegation(void)
+{
+    int failures = 0;
+    TEST("fleet doctor: an expired delegation calls for renewal") {
+        char dir[PATH_MAX];
+        struct zcl_command_reply reply;
+        fe_isolate("doctor-expired-delegation");
+        ASSERT(fd_make_datadir("doctor-expired-delegation", 0, 0, dir, sizeof(dir)));
+        g_fd_node_up = true;
+        node_rpc_client_set_test_hook(fd_expired_delegation_rpc);
+        ASSERT(fd_run(dir, &reply));
+        const struct json_value *row = fd_check_row(&reply, "delegation");
+        ASSERT_STR_EQ(fd_cstr(row, "state"), "missing");
+        ASSERT(strstr(fd_cstr(row, "detail"), "expired") != NULL);
+        ASSERT_STR_EQ(fd_cstr(row, "next"), "z23 zcode network delegate");
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    return failures;
+}
+
 static int test_fd_transport_and_warning(void)
 {
     int failures = 0;
@@ -4873,6 +4903,7 @@ int test_fleet_enrol(void)
     failures += test_fe_render();
     failures += test_fd_empty_datadir();
     failures += test_fd_transport_and_warning();
+    failures += test_fd_expired_delegation();
     failures += test_fd_bounded();
     failures += test_fd_no_secret_material();
     failures += test_fd_unreadable_store();
