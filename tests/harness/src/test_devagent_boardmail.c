@@ -885,6 +885,11 @@ static void bmx_forget(int box, const char *rel)
 }
 
 /* One receiver beat on `box`, with that box's node answering the RPC. */
+#ifdef ZCL_TESTING
+bool zcl_test_receive_line_fixture(const char *maildir);
+size_t zcl_test_receive_line_files(void);
+size_t zcl_test_receive_line_unreadable(void);
+#endif
 static long long bmx_drive(int box, struct rcv_beat_stats *st)
 {
     struct rcv_drive_opts o;
@@ -898,8 +903,34 @@ static long long bmx_drive(int box, struct rcv_beat_stats *st)
     o.max_beats = 1;
     bmx_use(box);
     g_bmx_active = box;
-    return zcl_devagent_receive_drive(&o, st);
+#ifdef ZCL_TESTING
+    char maildir[1400];
+    int n = snprintf(maildir, sizeof(maildir), "%s/z23/dev/mail", g_bmx_state[box]);
+    if (n <= 0 || (size_t)n >= sizeof(maildir) ||
+        !zcl_test_receive_line_fixture(maildir)) return -1;
+#endif
+    long long result = zcl_devagent_receive_drive(&o, st);
+#ifdef ZCL_TESTING
+    if (!zcl_test_receive_line_fixture(maildir)) return -1;
+#endif
+    return result;
 }
+
+#ifdef ZCL_TESTING
+static int bmx_t_reader_fixture_coverage(void)
+{
+    int failures = 0;
+    TEST("boardmail: receiver mail fixtures reach the reader differential") {
+        size_t files = zcl_test_receive_line_files();
+        printf("[reader fixture snapshots=%zu unreadable=%zu] ",
+               files, zcl_test_receive_line_unreadable());
+        ASSERT(files > 0);
+        ASSERT_EQ(zcl_test_receive_line_unreadable(), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
 
 /* ── a checkout for B's receiver to resolve the selector against ───────── */
 
@@ -3596,6 +3627,9 @@ int test_devagent_boardmail(void)
     failures += bmx_t_refs_invalid_successor();
     failures += bmx_t_export_rpc_down();
     failures += bmx_t_transport_observation();
+#ifdef ZCL_TESTING
+    failures += bmx_t_reader_fixture_coverage();
+#endif
 #endif
     if (failures == 0)
         printf("test_devagent_boardmail: all passed\n");

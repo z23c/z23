@@ -69,6 +69,63 @@ static bool rtx_route_ready(void);
  * could stop a 20-beat drive short. Nothing asserts on elapsed time. */
 #define RTX_BEATS_DEADLINE_S 900
 
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+/* Verbatim from 91e8f3eac416, native_devagent_mail.c:1899-1922. */
+enum dvm_line_kind { DVM_LINE_OK, DVM_LINE_LONG, DVM_LINE_PARTIAL,
+                     DVM_LINE_EOF };
+
+/* Read one line. A last line with no newline yet is PARTIAL: a writer may
+ * still be appending it, so it is not consumed. A line longer than the
+ * buffer is read through to its newline and reported LONG. */
+static enum dvm_line_kind dvm_read_line(FILE *f, char *buf, size_t cap)
+{
+    size_t len;
+    if (!fgets(buf, (int)cap, f))
+        return DVM_LINE_EOF;
+    len = strlen(buf);
+    if (len > 0 && buf[len - 1] == '\n')
+        return DVM_LINE_OK;
+    if (feof(f))
+        return DVM_LINE_PARTIAL;
+    for (;;) {
+        int c = fgetc(f);
+        if (c == '\n')
+            return DVM_LINE_LONG;
+        if (c == EOF)
+            return DVM_LINE_PARTIAL;
+    }
+}
+
+static void rtx_reader_capture_mail(void);
+static void rtx_reader_capture_file(const char *path);
+static long long rtx_reader_drive(const struct rcv_drive_opts *opts,
+                                  struct rcv_beat_stats *stats)
+{
+    rtx_reader_capture_mail();
+    long long result = zcl_devagent_receive_drive(opts, stats);
+    rtx_reader_capture_mail();
+    return result;
+}
+static long long rtx_reader_survey(const char *receiver, const char *workspace,
+                                   struct rcv_beat_stats *stats)
+{
+    rtx_reader_capture_mail();
+    long long result = zcl_devagent_receive_survey(receiver, workspace, stats);
+    rtx_reader_capture_mail();
+    return result;
+}
+static void rtx_reader_handle(const struct zcl_command_request *req,
+                              struct zcl_command_reply *reply)
+{
+    rtx_reader_capture_mail();
+    zcl_native_handle_dev_agent_receive(req, reply);
+    rtx_reader_capture_mail();
+}
+#define zcl_devagent_receive_drive rtx_reader_drive
+#define zcl_devagent_receive_survey rtx_reader_survey
+#define zcl_native_handle_dev_agent_receive rtx_reader_handle
+#endif
+
 /* ── who the rig's senders are ─────────────────────────────────────
  * Rows carry the stamp of the credential that sent them, and the receiver
  * admits on that stamp. Each minted grant's binding is remembered by label;
@@ -144,6 +201,9 @@ static void rtx_isolate(const char *tag)
 
 static void rtx_restore(void)
 {
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+    rtx_reader_capture_mail();
+#endif
     if (g_rtx_had_xdg)
         setenv("XDG_STATE_HOME", g_rtx_saved_xdg, 1);
     else
@@ -540,7 +600,11 @@ static bool rtx_deliver_bound(const char *stream, const char *peer,
     if (binding && binding[0])
         (void)fprintf(f, ",\"sender_binding\":\"%s\"", binding);
     (void)fprintf(f, "}\n");
-    return fclose(f) == 0;
+    bool closed = fclose(f) == 0;
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+    if (closed) rtx_reader_capture_file(path);
+#endif
+    return closed;
 }
 
 /* One peer's row, stamped the way that peer's own credential stamps it. */
@@ -1145,7 +1209,13 @@ static bool rtx_write(const char *tail, const char *text)
     if (!f)
         return false;
     (void)fputs(text, f);
-    return fclose(f) == 0;
+    bool closed = fclose(f) == 0;
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+    size_t len = strlen(tail);
+    if (closed && !strncmp(tail, "mail/", 5) && len >= 6 &&
+        !strcmp(tail + len - 6, ".jsonl")) rtx_reader_capture_file(path);
+#endif
+    return closed;
 }
 
 /* The receiver's status action: its durable intake record. */
@@ -1177,6 +1247,276 @@ static long long rtx_beat_once(struct rcv_beat_stats *st)
     memset(st, 0, sizeof(*st));
     return zcl_devagent_receive_drive(&o, st);
 }
+
+#if defined(ZCL_TESTING) && !defined(_WIN32)
+#define RTX_READER_CAP 8192u
+struct rtx_reader_result {
+    int kind;
+    long offset;
+    unsigned char bytes[RTX_READER_CAP];
+};
+static size_t g_rtx_reader_files, g_rtx_reader_lines, g_rtx_reader_unreadable;
+static size_t g_rtx_reader_errors;
+static size_t g_rtx_reader_follow_errors, g_rtx_reader_tail_errors;
+
+static FILE *rtx_reader_stream(const unsigned char *bytes, size_t len)
+{
+    FILE *f = tmpfile();
+    if (!f) return NULL;
+    if (fwrite(bytes, 1, len, f) != len || fflush(f) || fseek(f, 0, SEEK_SET)) {
+        fclose(f); return NULL;
+    }
+    return f;
+}
+
+static bool rtx_reader_one(FILE *f, bool tip, struct rtx_reader_result *r)
+{
+    memset(r->bytes, 0xa5, sizeof(r->bytes));
+    r->kind = tip ? zcl_devagent_mail_test_read_line(f, (char *)r->bytes, sizeof(r->bytes))
+                  : (int)dvm_read_line(f, (char *)r->bytes, sizeof(r->bytes));
+    r->offset = ftell(f);
+    return r->offset >= 0 && !ferror(f);
+}
+
+static bool rtx_reader_same(const struct rtx_reader_result *a,
+                            const struct rtx_reader_result *b)
+{
+    return a->kind == b->kind && a->offset == b->offset &&
+           !memcmp(a->bytes, b->bytes, sizeof(a->bytes));
+}
+
+static bool rtx_reader_complete_nul(const unsigned char *data, size_t len, size_t start)
+{
+    const unsigned char *nl = memchr(data + start, '\n', len - start);
+    if (!nl) return false;
+    size_t first_end = (size_t)(nl - data) + 1;
+    return first_end - start < RTX_READER_CAP &&
+           memchr(data + start, '\0', first_end - start) != NULL;
+}
+
+/* A complete NUL line read by fgets is the only documented difference. */
+static bool rtx_reader_named(const unsigned char *data, size_t len, size_t start,
+                             const struct rtx_reader_result *a,
+                             const struct rtx_reader_result *b)
+{
+    const unsigned char *nl = memchr(data + start, '\n', len - start);
+    if (!nl) return false;
+    size_t first_end = (size_t)(nl - data) + 1;
+    if (first_end - start >= RTX_READER_CAP ||
+        !memchr(data + start, '\0', first_end - start)) return false;
+    if (memcmp(a->bytes, b->bytes, sizeof(a->bytes))) return false;
+    if (b->kind != DVM_LINE_LONG || b->offset != (long)first_end) return false;
+    const unsigned char *next = memchr(data + first_end, '\n', len - first_end);
+    int old_kind = next ? DVM_LINE_LONG : DVM_LINE_PARTIAL;
+    long old_end = next ? (long)(next - data + 1) : (long)len;
+    return a->kind == old_kind && a->offset == old_end;
+}
+
+static void rtx_reader_note_named_failure(const unsigned char *data, size_t len, size_t start)
+{
+    const unsigned char *first = memchr(data + start, '\n', len - start);
+    size_t after = (size_t)(first - data) + 1;
+    if (memchr(data + after, '\n', len - after)) g_rtx_reader_follow_errors++;
+    else g_rtx_reader_tail_errors++;
+}
+
+static bool rtx_reader_step(FILE *base, FILE *tip, const unsigned char *data,
+                            size_t len, bool enforce, size_t *offset, bool *done)
+{
+    struct rtx_reader_result a, b;
+    if (fseek(base, (long)*offset, SEEK_SET) || fseek(tip, (long)*offset, SEEK_SET) ||
+        !rtx_reader_one(base, false, &a) || !rtx_reader_one(tip, true, &b)) return false;
+    g_rtx_reader_lines++;
+    if (rtx_reader_complete_nul(data, len, *offset)) {
+        if (!rtx_reader_named(data, len, *offset, &a, &b)) {
+            if (enforce) return false;
+            rtx_reader_note_named_failure(data, len, *offset);
+        }
+    } else if (!rtx_reader_same(&a, &b)) return false;
+    if (b.kind == DVM_LINE_EOF || b.kind == DVM_LINE_PARTIAL) {
+        *done = true;
+        return true;
+    }
+    if (b.offset <= (long)*offset || (size_t)b.offset > len) return false;
+    *offset = (size_t)b.offset;
+    return true;
+}
+
+static bool rtx_reader_compare(const unsigned char *data, size_t len, bool enforce)
+{
+    FILE *base = rtx_reader_stream(data, len);
+    FILE *tip = rtx_reader_stream(data, len);
+    if (!base || !tip) {
+        if (base) fclose(base);
+        if (tip) fclose(tip);
+        return false;
+    }
+    bool ok = true, done = false;
+    size_t offset = 0;
+    while (ok && !done && offset < len)
+        ok = rtx_reader_step(base, tip, data, len, enforce, &offset, &done);
+    int base_closed = fclose(base), tip_closed = fclose(tip);
+    if (base_closed || tip_closed) ok = false;
+    return ok;
+}
+
+static void rtx_reader_capture_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { g_rtx_reader_unreadable++; return; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); g_rtx_reader_errors++; return; }
+    long size = ftell(f);
+    if (size < 0 || size > 32L * 1024L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f); g_rtx_reader_errors++; return;
+    }
+    unsigned char *data = malloc((size_t)size + 1u);
+    if (!data) { fclose(f); g_rtx_reader_errors++; return; }
+    bool ok = fread(data, 1, (size_t)size, f) == (size_t)size;
+    if (fclose(f) != 0) ok = false;
+    if (ok) ok = rtx_reader_compare(data, (size_t)size, false);
+    free(data);
+    g_rtx_reader_files++;
+    if (!ok) g_rtx_reader_errors++;
+}
+
+static void rtx_reader_scan_directory(const char *dir)
+{
+    char path[1800];
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *entry;
+    while ((entry = readdir(d)) != NULL) {
+        size_t len = strlen(entry->d_name);
+        if (len < 6 || strcmp(entry->d_name + len - 6, ".jsonl")) continue;
+        int n = snprintf(path, sizeof(path), "%s/%s", dir, entry->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(path)) { g_rtx_reader_errors++; continue; }
+        struct stat st;
+        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode))
+            rtx_reader_capture_file(path);
+    }
+    (void)closedir(d);
+}
+
+static void rtx_reader_capture_mail(void)
+{
+    char dir[1400];
+    if (!g_rtx_state[0]) return;
+    int n = snprintf(dir, sizeof(dir), "%s/z23/dev/mail", g_rtx_state);
+    if (n <= 0 || (size_t)n >= sizeof(dir)) { g_rtx_reader_errors++; return; }
+    rtx_reader_scan_directory(dir);
+}
+
+bool zcl_test_receive_line_fixture(const char *maildir);
+bool zcl_test_receive_line_fixture(const char *maildir)
+{
+    size_t before = g_rtx_reader_errors;
+    rtx_reader_scan_directory(maildir);
+    return before == g_rtx_reader_errors;
+}
+size_t zcl_test_receive_line_files(void);
+size_t zcl_test_receive_line_files(void) { return g_rtx_reader_files; }
+size_t zcl_test_receive_line_unreadable(void);
+size_t zcl_test_receive_line_unreadable(void) { return g_rtx_reader_unreadable; }
+
+static int test_receive_reader_equal(void)
+{
+    int failures = 0;
+    TEST("receiver: base and tip readers agree on ordinary and unfinished lines") {
+        static const unsigned char complete[] = "{\"seq\":1}\n";
+        static const unsigned char unfinished[] = "{\"seq\":1}";
+        static const unsigned char unfinished_nul[] = {'{','\0','}'};
+        static const unsigned char empty[] = "\n";
+        static const unsigned char crlf[] = "{}\r\n";
+        static const unsigned char spaces[] = "  \t\n";
+        static const unsigned char utf8[] = {0xff, '\n'};
+        const unsigned char *inputs[] = {complete, unfinished, unfinished_nul,
+                                         empty, crlf, spaces, utf8};
+        const size_t sizes[] = {sizeof(complete)-1, sizeof(unfinished)-1, sizeof(unfinished_nul),
+                                sizeof(empty)-1, sizeof(crlf)-1, sizeof(spaces)-1, sizeof(utf8)};
+        for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++)
+            ASSERT(rtx_reader_compare(inputs[i], sizes[i], false));
+        unsigned char cap[RTX_READER_CAP + 1];
+        memset(cap, 'x', sizeof(cap));
+        cap[RTX_READER_CAP - 1] = '\n';
+        ASSERT(rtx_reader_compare(cap, RTX_READER_CAP, false));
+        cap[RTX_READER_CAP - 1] = 'x';
+        cap[RTX_READER_CAP] = '\n';
+        ASSERT(rtx_reader_compare(cap, sizeof(cap), false));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_receive_reader_nul_follow(void)
+{
+    int failures = 0;
+    TEST("receiver: differential NUL line preserves the next complete line") {
+        static const unsigned char data[] = {'{','\0','}','\n','{','}','\n'};
+        static const unsigned char first[] = {'\0','{','}','\n','{','}','\n'};
+        static const unsigned char twice[] = {'{','\0','x','\0','}','\n','{','}','\n'};
+        FILE *base = rtx_reader_stream(data, sizeof(data));
+        FILE *tip = rtx_reader_stream(data, sizeof(data));
+        ASSERT(base && tip);
+        struct rtx_reader_result a, b;
+        ASSERT(rtx_reader_one(base, false, &a) && rtx_reader_one(tip, true, &b));
+        ASSERT_EQ(a.kind, DVM_LINE_LONG);
+        ASSERT_EQ(b.kind, DVM_LINE_LONG);
+        ASSERT_EQ(a.offset, (long)sizeof(data));
+        ASSERT_EQ(b.offset, 4);
+        ASSERT(memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0);
+        ASSERT(rtx_reader_one(base, false, &a) && rtx_reader_one(tip, true, &b));
+        ASSERT_EQ(a.kind, DVM_LINE_EOF);
+        ASSERT_EQ(b.kind, DVM_LINE_OK);
+        ASSERT_STR_EQ((const char *)b.bytes, "{}\n");
+        ASSERT_EQ(fclose(base), 0);
+        ASSERT_EQ(fclose(tip), 0);
+        ASSERT(rtx_reader_compare(first, sizeof(first), true));
+        ASSERT(rtx_reader_compare(twice, sizeof(twice), true));
+        ASSERT_EQ(g_rtx_reader_follow_errors, 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_receive_reader_nul_tail(void)
+{
+    int failures = 0;
+    TEST("receiver: differential complete NUL tail advances the cursor") {
+        static const unsigned char data[] = {'{','\0','}','\n'};
+        FILE *base = rtx_reader_stream(data, sizeof(data));
+        FILE *tip = rtx_reader_stream(data, sizeof(data));
+        ASSERT(base && tip);
+        struct rtx_reader_result a, b;
+        ASSERT(rtx_reader_one(base, false, &a) && rtx_reader_one(tip, true, &b));
+        ASSERT_EQ(a.kind, DVM_LINE_PARTIAL);
+        ASSERT_EQ(b.kind, DVM_LINE_LONG);
+        ASSERT_EQ(a.offset, (long)sizeof(data));
+        ASSERT_EQ(b.offset, (long)sizeof(data));
+        ASSERT(memcmp(a.bytes, b.bytes, sizeof(a.bytes)) == 0);
+        ASSERT_EQ(a.kind == DVM_LINE_PARTIAL ? 0 : a.offset, 0);
+        ASSERT_EQ(b.kind == DVM_LINE_PARTIAL ? 0 : b.offset, (long)sizeof(data));
+        ASSERT_EQ(g_rtx_reader_tail_errors, 0);
+        ASSERT_EQ(fclose(base), 0);
+        ASSERT_EQ(fclose(tip), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_receive_reader_fixtures(void)
+{
+    int failures = 0;
+    TEST("receiver: every captured mail fixture agrees outside the named NUL cases") {
+        printf("[reader fixture snapshots=%zu lines=%zu unreadable=%zu] ",
+               g_rtx_reader_files, g_rtx_reader_lines, g_rtx_reader_unreadable);
+        ASSERT(g_rtx_reader_files > 0 && g_rtx_reader_lines > 0);
+        ASSERT_EQ(g_rtx_reader_errors, 0);
+        ASSERT_EQ(g_rtx_reader_unreadable, 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+#endif
 
 /* Convert the just-delivered fixture directive to one with an embedded NUL.
  * It remains syntactically valid before the NUL, including sender binding. */
@@ -4628,6 +4968,12 @@ int test_devagent_receive(void)
         rtx_restore();
         PASS();
     }
+#ifdef ZCL_TESTING
+    failures += test_receive_reader_equal();
+    failures += test_receive_reader_nul_follow();
+    failures += test_receive_reader_nul_tail();
+    failures += test_receive_reader_fixtures();
+#endif
 #endif /* !defined(_WIN32) */
 
 _test_next:;

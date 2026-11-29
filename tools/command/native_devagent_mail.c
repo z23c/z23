@@ -1937,6 +1937,13 @@ static enum dvm_line_kind dvm_read_line(FILE *f, char *buf, size_t cap)
     }
 }
 
+#ifdef ZCL_TESTING
+int zcl_devagent_mail_test_read_line(FILE *f, char *buf, size_t cap)
+{
+    return (int)dvm_read_line(f, buf, cap);
+}
+#endif
+
 enum dvm_projection_line dvm_projection_read_line(FILE *f, char *buf, size_t cap)
 {
     switch (dvm_read_line(f,buf,cap)) {

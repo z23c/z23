@@ -12,6 +12,11 @@
 #include <stddef.h>
 #include <string.h>
 
+#ifdef ZCL_TESTING
+#include <stdio.h>
+int zcl_devagent_mail_test_read_line(FILE *f, char *buf, size_t cap);
+#endif
+
 struct zcl_command_request;
 struct zcl_command_reply;
 struct json_value;
