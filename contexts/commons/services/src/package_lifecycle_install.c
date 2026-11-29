@@ -482,36 +482,37 @@ static struct zcl_result pkgl_run_worker(const struct pkgl_ctx *ctx,
     return ZCL_OK;
 }
 
-/* The first line beginning with the worker's test-failure-detail marker, or
- * NULL: the worker prints it beside its verdict, and a failing test deserves
- * its own words in the operator's detail. */
-static const char *pkgl_test_failure_detail(const char *worker_out)
+/* Find the diagnostic for this verdict at the start of a worker output line. */
+static const char *pkgl_failure_detail(const char *worker_out, const char *marker)
 {
-    const char marker[] = "test-failure-detail=";
-    if (!worker_out)
-        return NULL;
-    const char *at = strstr(worker_out, marker);
-    if (!at)
-        return NULL;
-    at += sizeof marker - 1;
-    return at[0] ? at : NULL;
+    size_t len = strlen(marker);
+    const char *line = worker_out;
+    while (line) {
+        if (strncmp(line, marker, len) == 0)
+            return line + len;
+        const char *newline = strchr(line, '\n');
+        line = newline ? newline + 1 : NULL;
+    }
+    return NULL;
 }
 
-/* "verdict <class> (test exit <n>)[: <the worker's own failure line>]" for a
- * receipt whose build did not pass. */
 static void pkgl_not_installable_detail(
     const struct vcs_package_build_receipt *receipt, const char *worker_out,
     char *detail, size_t cap)
 {
     char why_line[192];
-    const char *why = pkgl_test_failure_detail(worker_out);
-    if (why) {
+    bool build_failed = receipt->result_class == VCS_PACKAGE_BUILD_RESULT_BUILD_FAIL;
+    const char *why = pkgl_failure_detail(worker_out, build_failed ?
+        "build-failure-detail=" : "test-failure-detail=");
+    if (why && *why && *why != '\n' && *why != '\r') {
         snprintf(why_line, sizeof(why_line), ": %s", why);
-        char *nl = strchr(why_line, '\n');
-        if (nl)
-            *nl = '\0';
+        why_line[strcspn(why_line, "\r\n")] = '\0';
     } else {
         why_line[0] = '\0';
+    }
+    if (build_failed) {
+        snprintf(detail, cap, "verdict build-fail%s", why_line);
+        return;
     }
     snprintf(detail, cap, "verdict %s (test exit %u)%s",
              vcs_package_build_result_string(

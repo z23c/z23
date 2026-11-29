@@ -4687,6 +4687,31 @@ static int za_default_rollback_incomplete_census(void)
     ZA_CHECK("incomplete-census fixture is removed", za_rm_rf(base));
     return failures;
 }
+static int za_worker_failure_diagnostics(void)
+{
+    int failures = 0;
+    struct vcs_package_build_receipt receipt = {
+        .result_class = VCS_PACKAGE_BUILD_RESULT_BUILD_FAIL
+    };
+    char detail[192];
+    const char *output = "emit=/path/build-failure-detail=irrelevant\n"
+                         "test-failure-detail=wrong stage\n"
+                         "build-failure-detail=gcc: missing declaration\r\n"
+                         "trailing text\n";
+    pkgl_not_installable_detail(&receipt, output, detail, sizeof(detail));
+    ZA_CHECK("build refusal includes the worker compiler diagnostic",
+             strcmp(detail, "verdict build-fail: gcc: missing declaration") == 0);
+    pkgl_not_installable_detail(&receipt, "build-failure-detail=\nnext line", detail,
+                                sizeof(detail));
+    ZA_CHECK("empty build detail keeps only the verdict",
+             strcmp(detail, "verdict build-fail") == 0);
+    receipt.result_class = VCS_PACKAGE_BUILD_RESULT_TEST_FAIL;
+    receipt.test_exit_code = 7;
+    pkgl_not_installable_detail(&receipt, output, detail, sizeof(detail));
+    ZA_CHECK("test refusal retains its own exit and diagnostic",
+             strcmp(detail, "verdict test-fail (test exit 7): wrong stage") == 0);
+    return failures;
+}
 #endif /* !_WIN32 */
 
 int test_zcode_add(void)
@@ -4711,6 +4736,7 @@ int test_zcode_add(void)
     failures += t_active_wrong_pointer();
     failures += t_active_missing_install();
 #if !defined(_WIN32)
+    failures += za_worker_failure_diagnostics();
     failures += za_nofollow_plain_link();
     failures += za_nofollow_trailing_sep();
     failures += za_default_rollback_incomplete_census();
