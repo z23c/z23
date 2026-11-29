@@ -8069,6 +8069,61 @@ static bool fmx_receiver_revoked(const char *grant, const char *reverse,
                                          "published", "alice", NULL, receipt, NULL);
 }
 
+static bool fmx_receiver_hold_check(const struct json_value *obj, int expected,
+                                    const char *landing_action)
+{
+    const struct json_value *hold = json_get(obj, "effective_publication_hold");
+    if (!hold) return false;
+    bool matches = expected < 0 ? hold->type == JSON_NULL :
+        hold->type == JSON_BOOL && json_get_bool(hold) == (expected != 0);
+    return matches && !strcmp(fmx_wstr(obj, "landing_next_action"), landing_action) &&
+        !strcmp(fmx_wstr(obj, "receiver_next_action"), "inspect_disposition") &&
+        !strcmp(fmx_wstr(obj, "next_action"), "inspect_disposition");
+}
+
+static bool fmx_receiver_hold_case(const char *grant, const struct json_value *receipt,
+                                   const char *state, const char *hold_field,
+                                   int expected_hold, const char *landing_action)
+{
+    static const char *tip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    char row[1024];
+    snprintf(row, sizeof row, "{\"seq\":9,\"tip\":\"%s\",\"worktree\":\"/w/hist\","
+        "\"state\":\"%s\",\"phase\":\"prove\",\"attempt\":1,"
+        "\"local\":\"%s\",\"base\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"%s}\n",
+        tip, state, tip, hold_field);
+    bool pending = !strcmp(state, "queued") || !strcmp(state, "inflight");
+    fmx_state_file("land", "queue.jsonl", pending ? row : "", false);
+    fmx_state_file("land", "outcomes.jsonl", pending ? "" : row, false);
+    struct fmx_call e;
+    fmx_evidence(&e, grant, "land", tip);
+    bool ok = json_push_kv_int(&e.input, "seq", 9) &&
+        json_push_kv_int(&e.input, "attempt", 1) &&
+        json_push_kv_str(&e.input, "work_ref", "work-1") &&
+        json_push_kv_str(&e.input, "owner", "alice") &&
+        json_push_kv(&e.input, "owner_receipt", receipt) &&
+        fmx_run(&e, zcl_native_handle_fleet_steer_evidence) && fmx_ok(&e);
+    const struct json_value *obj = fmx_get(&e, "object");
+    ok = ok && fmx_receiver_hold_check(obj, expected_hold, landing_action);
+    if (!ok) fprintf(stderr, "hold case failed state=%s field=%s action=%s observed=%s\n",
+                     state, hold_field, landing_action, fmx_wstr(obj, "landing_next_action"));
+    fmx_end(&e);
+    return ok;
+}
+
+static bool fmx_receiver_hold_cases(const char *grant, const struct json_value *receipt)
+{
+    return fmx_receiver_hold_case(grant, receipt, "queued", ",\"publication_hold\":true", 1,
+                                  "reconcile_publication_hold") &&
+        fmx_receiver_hold_case(grant, receipt, "queued", ",\"publication_hold\":false", 0,
+                               "observe_landing") &&
+        /* The producer supplies an effective false even for an older absent field. */
+        fmx_receiver_hold_case(grant, receipt, "queued", "", 0, "observe_landing") &&
+        fmx_receiver_hold_case(grant, receipt, "inflight", ",\"publication_hold\":true", 1,
+                               "reconcile_publication_hold") &&
+        fmx_receiver_hold_case(grant, receipt, "landed", "", -1, "complete") &&
+        fmx_receiver_hold_case(grant, receipt, "failed", "", -1, "inspect_outcome");
+}
+
 static int fmx_t_receiver_view(void)
 {
     int failures = 0;
@@ -8097,6 +8152,7 @@ static int fmx_t_receiver_view(void)
         ASSERT(fmx_mint_as("evidence", "mallory", foreign, sizeof(foreign)));
         ASSERT(fmx_mint_as("evidence", "bob", reverse, sizeof(reverse)));
         ASSERT(fmx_receiver_cases(grant, foreign, reverse, &receipt));
+        ASSERT(fmx_receiver_hold_cases(grant, &receipt));
         fmx_end(&sent);
         ASSERT(fmx_receiver_revoked(grant, reverse, &receipt));
         PASS();
@@ -9257,6 +9313,14 @@ static bool fmx_receiver_proof_view(const char *tip, const char *expected)
     return ok;
 }
 
+static bool fmx_receiver_dev_proof_check(const struct json_value *object, const char *expected)
+{
+    if (!object || strcmp(fmx_wstr(object, "proof_verdict"), expected)) return false;
+    if (strcmp(expected, "passed")) return true;
+    return json_get_bool(json_get(object, "effective_publication_hold")) &&
+        !strcmp(fmx_wstr(object, "landing_next_action"), "reconcile_publication_hold");
+}
+
 static bool fmx_receiver_dev_proof_view(const char *tip, const char *expected)
 {
     char cwd[PATH_MAX], executable[PATH_MAX + 32], input[512], raw[8192];
@@ -9274,7 +9338,7 @@ static bool fmx_receiver_dev_proof_view(const char *tip, const char *expected)
         json_read(&doc, raw, strlen(raw));
     const struct json_value *data = ok ? json_get(&doc, "data") : NULL;
     const struct json_value *object = data ? json_get(data, "object") : NULL;
-    ok = ok && object && !strcmp(fmx_wstr(object, "proof_verdict"), expected);
+    ok = ok && fmx_receiver_dev_proof_check(object, expected);
     if (!ok) fprintf(stderr, "dev proof view failed rc=%d expected=%s\n", rc, expected);
     json_free(&doc);
     return ok;
@@ -9295,7 +9359,8 @@ static int fmx_t_proof_transitions(void)
         (void)snprintf(text, sizeof(text),
             "{\"seq\":390,\"attempt\":2,\"tip\":\"%s\","
             "\"state\":\"inflight\",\"phase\":\"prove\",\"local\":\"%s\","
-            "\"base\":\"%s\",\"worktree\":\"%s\",\"started\":1}\n",
+            "\"base\":\"%s\",\"worktree\":\"%s\",\"started\":1,"
+            "\"publication_hold\":true}\n",
             head, head, base, g_fmx_state);
         fmx_state_file("land", "queue.jsonl", text, false);
         (void)snprintf(leaf, sizeof(leaf), "%s.request", pair);

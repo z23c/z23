@@ -9238,6 +9238,7 @@ static bool fmc_receiver_disposition(const struct zcl_command_request *req,
 struct fmc_receiver_land_state {
     const char *state, *phase, *dimension, *proof, *verdict, *proof_verdict;
     const char *landing_next, *receiver_next, *next;
+    const struct json_value *effective_hold;
 };
 
 static const char *fmc_receiver_proof(const struct json_value *hit,
@@ -9252,13 +9253,16 @@ static const char *fmc_receiver_proof(const struct json_value *hit,
 }
 
 static void fmc_receiver_actions(struct fmc_receiver_land_state *s,
-    bool inflight, bool have_owner, const struct json_value *owner)
+    bool inflight, bool queued, bool have_owner, const struct json_value *owner)
 {
     s->landing_next = inflight ? "observe_proof" : "observe_landing";
     if (!strcmp(s->verdict, "published")) s->landing_next = "complete";
     else if (!strcmp(s->proof_verdict, "failed")) s->landing_next = "inspect_proof_failure";
     else if (!strcmp(s->verdict, "proof_phase_failed")) s->landing_next = "inspect_proof_phase";
     else if (!strcmp(s->state, "failed") || !strcmp(s->state, "conflict")) s->landing_next = "inspect_outcome";
+    else if ((inflight || queued) && s->effective_hold &&
+             s->effective_hold->type == JSON_BOOL && json_get_bool(s->effective_hold))
+        s->landing_next = "reconcile_publication_hold";
     s->receiver_next = !have_owner ? "reconcile_receiver" :
         strcmp(fmc_row_field(owner, "disposition"), "ACCEPTED") ? "inspect_disposition" : "complete";
     s->next = strcmp(s->receiver_next, "complete") ? s->receiver_next : s->landing_next;
@@ -9278,10 +9282,13 @@ static void fmc_receiver_classify(struct fmc_receiver_land_state *s,
     if (!strcmp(s->state, "landed")) s->verdict = "published";
     else if (!strcmp(s->state, "failed") && !strcmp(s->phase, "prove"))
         s->verdict = "proof_phase_failed";
+    /* Native status reports the effective value, including its legacy default;
+     * a missing or non-boolean status field remains unobserved here. */
+    s->effective_hold = json_get(hit, "publication_hold");
     s->proof_verdict = "unknown";
     if (!strcmp(s->proof, "passed")) s->proof_verdict = "passed";
     else if (!strcmp(s->proof, "failed")) s->proof_verdict = "failed";
-    fmc_receiver_actions(s, hit == flight, have_owner, owner);
+    fmc_receiver_actions(s, hit == flight, queued, have_owner, owner);
 }
 
 static bool fmc_receiver_land_identity(struct json_value *obj,
@@ -9295,6 +9302,16 @@ static bool fmc_receiver_land_identity(struct json_value *obj,
         json_push_kv(obj, "attempt", json_get(hit, "attempt"));
 }
 
+static bool fmc_receiver_effective_hold(struct json_value *obj,
+                                        const struct fmc_receiver_land_state *s)
+{
+    if (s->effective_hold && s->effective_hold->type == JSON_BOOL)
+        return json_push_kv(obj, "effective_publication_hold", s->effective_hold);
+    struct json_value unknown = {0};
+    json_set_null(&unknown);
+    return json_push_kv(obj, "effective_publication_hold", &unknown);
+}
+
 static bool fmc_receiver_land_status(struct json_value *obj,
                                       const struct fmc_receiver_land_state *s)
 {
@@ -9304,6 +9321,7 @@ static bool fmc_receiver_land_status(struct json_value *obj,
         json_push_kv_str(obj, "proof_observation", s->proof[0] ? s->proof : "unavailable") &&
         json_push_kv_str(obj, "verdict", s->verdict) &&
         json_push_kv_str(obj, "proof_verdict", s->proof_verdict) &&
+        fmc_receiver_effective_hold(obj, s) &&
         json_push_kv_str(obj, "landing_next_action", s->landing_next) &&
         json_push_kv_str(obj, "receiver_next_action", s->receiver_next) &&
         json_push_kv_str(obj, "next_action", s->next);
