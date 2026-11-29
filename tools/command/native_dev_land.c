@@ -81,7 +81,8 @@
  * train_intent and train_commit. See native_dev_land_train.c.
  *
  * STEER. status fills one steer object for the row step would pick
- * (in-flight first, else pickable queued rows in picker order, else none):
+ * (in-flight first, else unparked queued rows, else none). Among queued
+ * rows, unheld precedes held, then priority order and queue sequence:
  * candidate, seq, phase, owner, lease, proof_state, receiver_driver,
  * first_missing_transition, wake_command, remote_state. remote_state is
  * the cached origin/main ref in the submitting checkout, never a fetch.
