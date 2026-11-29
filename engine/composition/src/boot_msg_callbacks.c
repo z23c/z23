@@ -634,6 +634,16 @@ bool boot_save_file_service(const uint8_t ip[16],
         return false;
     }
 
+    static const uint8_t zero_ip[16] = {0};
+    if (memcmp(ip, zero_ip, sizeof(zero_ip)) == 0) {
+        static _Atomic bool logged = false;
+        if (!atomic_exchange(&logged, true))
+            LOG_INFO("boot", "file service announce carries no IP (onion peer); "
+                     "not stored port=%u p2p_port=%u is_zcl23=%d",
+                     (unsigned)port, (unsigned)p2p_port, (int)is_zcl23);
+        return false;
+    }
+
     memset(&fs, 0, sizeof(fs));
     memcpy(fs.ip, ip, sizeof(fs.ip));
     fs.port = port;

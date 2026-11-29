@@ -8,6 +8,7 @@
 #include "config/boot_msg_callbacks.h"
 #include "crypto/ed25519.h"
 #include "models/file_offer.h"
+#include "models/file_service.h"
 #include "models/market_payment_claim.h"
 #include "models/wallet_tx.h"
 #include "net/file_market.h"
@@ -712,6 +713,97 @@ static int payment_test_check_offer_expiry(
     return failures;
 }
 
+static bool payment_capture_service_save(const char *dir, const uint8_t *ip,
+                                         void *ctx, bool *saved,
+                                         char *output, size_t output_size)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/service-stderr.log", dir);
+    fflush(stderr);
+    int original = dup(STDERR_FILENO);
+    FILE *capture = original >= 0 ? fopen(path, "w+") : NULL;
+    if (!capture) {
+        if (original >= 0) close(original);
+        return false;
+    }
+    if (dup2(fileno(capture), STDERR_FILENO) < 0) {
+        close(original);
+        fclose(capture);
+        unlink(path);
+        return false;
+    }
+    *saved = boot_save_file_service(ip, 18034, 8033, 1234, true, ctx);
+    fflush(stderr);
+    bool restored = dup2(original, STDERR_FILENO) >= 0;
+    close(original);
+    rewind(capture);
+    size_t n = fread(output, 1, output_size - 1, capture);
+    output[n] = '\0';
+    bool complete = !ferror(capture) && feof(capture);
+    fclose(capture);
+    unlink(path);
+    return restored && complete;
+}
+
+static int payment_test_zero_service_ip(struct node_db *ndb, const char *dir)
+{
+    int failures = 0;
+    TEST_CASE("zero-IP file service is refused without validation failure") {
+        const uint8_t ip[16] = {0};
+        struct boot_svc_ctx svc = {.node_db = ndb};
+        struct db_file_service rows[1];
+        char output[4096];
+        bool saved = true;
+        ASSERT(payment_capture_service_save(dir, ip, &svc, &saved,
+                                            output, sizeof(output)));
+        ASSERT(!saved);
+        ASSERT(db_file_service_recent(ndb, rows, 1) == 0);
+        ASSERT(strstr(output, "validation FAILED") == NULL);
+        ASSERT(payment_capture_service_save(dir, ip, &svc, &saved,
+                                            output, sizeof(output)));
+        ASSERT(!saved && strstr(output, "validation FAILED") == NULL);
+        ASSERT(strstr(output, "file service announce carries no IP") == NULL);
+        ASSERT(db_file_service_recent(ndb, rows, 1) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int payment_test_nonzero_service_ip(struct node_db *ndb)
+{
+    int failures = 0;
+    TEST_CASE("nonzero-IP file service persists unchanged") {
+        uint8_t ip[16] = {0};
+        ip[15] = 1;
+        struct boot_svc_ctx svc = {.node_db = ndb};
+        struct db_file_service rows[1];
+        ASSERT(boot_save_file_service(ip, 18034, 8033, 1234, true, &svc));
+        ASSERT(db_file_service_recent(ndb, rows, 1) == 1);
+        ASSERT(memcmp(rows[0].ip, ip, sizeof(ip)) == 0);
+        ASSERT(rows[0].port == 18034 && rows[0].p2p_port == 8033);
+        ASSERT(rows[0].last_seen == 1234 && rows[0].is_zcl23);
+    } TEST_END
+    return failures;
+}
+
+static int payment_test_missing_service_args(struct node_db *ndb,
+                                             const char *dir)
+{
+    int failures = 0;
+    TEST_CASE("missing file service arguments do not cause validation failure") {
+        const uint8_t ip[16] = {0};
+        struct boot_svc_ctx svc = {.node_db = ndb};
+        char output[4096];
+        bool saved = true;
+        ASSERT(payment_capture_service_save(dir, ip, NULL, &saved,
+                                            output, sizeof(output)));
+        ASSERT(!saved && strstr(output, "validation FAILED") == NULL);
+        ASSERT(payment_capture_service_save(dir, NULL, &svc, &saved,
+                                            output, sizeof(output)));
+        ASSERT(!saved && strstr(output, "validation FAILED") == NULL);
+    } TEST_END
+    return failures;
+}
+
 int file_market_payment_tests(void)
 {
     int failures = 0;
@@ -748,6 +840,10 @@ int file_market_payment_tests(void)
                                            &tip, &offer, &stop);
     if (stop)
         return failures;
+
+    failures += payment_test_zero_service_ip(&ndb, dir);
+    failures += payment_test_nonzero_service_ip(&ndb);
+    failures += payment_test_missing_service_args(&ndb, dir);
 
     failures += payment_test_check_stale_unknown(&ndb, &main_state, &payment,
                                                  now_unix);
