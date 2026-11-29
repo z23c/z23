@@ -11686,8 +11686,8 @@ soak-evidence-report: $(Z23_DEV_BIN) $(JSONQ_BIN)
 	 exit "$${rc:-1}"'
 
 .PHONY: soak-evidence-selftest
-soak-evidence-selftest:
-	@bash -c 'set -uo pipefail; \
+soak-evidence-selftest: $(JSONQ_BIN)
+	@ZCL_JSONQ="$(abspath $(JSONQ_BIN))" bash -c 'set -uo pipefail; \
 	 set +e; out=$$(bash tools/scripts/soak_evidence.sh --selftest 2>&1); rc=$$?; set -e; \
 	 echo "$$out"; \
 	 if [ "$$rc" != "0" ] || ! echo "$$out" | grep -q "^selftest: PASS"; then \

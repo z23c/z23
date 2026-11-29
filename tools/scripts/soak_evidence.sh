@@ -154,15 +154,34 @@ rpc_height() {
     printf '%s' "$out" | sed -n 's/.*"result":\([0-9][0-9]*\).*/\1/p' | head -n1
 }
 
+soak_jsonq() {
+    if [ -n "${ZCL_JSONQ:-}" ] || [ -x "$REPO_ROOT/build/bin/jsonq" ]; then
+        "${ZCL_JSONQ:-$REPO_ROOT/build/bin/jsonq}" "$@"
+    elif [ -x "$REPO_ROOT/build/bin/z23" ]; then
+        "$REPO_ROOT/build/bin/z23" jsonq "$@"
+    elif [ -x "${HOME:-}/.local/bin/z23" ]; then
+        "$HOME/.local/bin/z23" jsonq "$@"
+    else
+        z23 jsonq "$@"
+    fi
+}
+
 # rpc_security_review_required <cmd>: print true|false only when the target
 # emits the exact operator-snapshot gate. Missing/invalid output is empty and
 # therefore window-ineligible; an old target can never inherit a green soak.
 rpc_security_review_required() {
-    local out
-    out="$(bash -c "$1" 2>/dev/null || true)"
-    printf '%s' "$out" |
-        grep -oE '"security_review_required"[[:space:]]*:[[:space:]]*(true|false)' |
-        head -n1 | sed -E 's/.*:[[:space:]]*//' || true
+    local snapshot review
+    snapshot="$(bash -c "$1" 2>/dev/null | soak_jsonq unwrap)" || return 0
+    review=$(soak_jsonq raw security_review_required <<<"$snapshot") || return 0
+    case "$review" in
+        true) echo true ;;
+        false)
+            # A busy database can leave review_required false on a partial snapshot.
+            if [ "$(soak_jsonq raw security_posture_ok <<<"$snapshot")" = true ] &&
+               [ "$(soak_jsonq raw security_posture.status <<<"$snapshot")" = '"ok"' ]; then
+                echo false
+            fi ;;
+    esac
 }
 
 # ── collect ────────────────────────────────────────────────────────
@@ -545,7 +564,7 @@ st_collect_identity() {
     ZCL_SOAK_EVIDENCE_DIR="$1" \
     ZCL_SOAK_RPC_CMD="echo '{\"result\":3000000}'" \
     ZCL_ZD_RPC_CMD="echo '{\"result\":3000000}'" \
-    ZCL_SOAK_SECURITY_CMD="echo '{\"security_review_required\":false}'" \
+    ZCL_SOAK_SECURITY_CMD="echo '{\"security_review_required\":false,\"security_posture_ok\":true,\"security_posture\":{\"status\":\"ok\"}}'" \
     ZCL_SOAK_SHOW_CMD="printf 'MainPID=4242\nNRestarts=0\nActiveEnterTimestamp=Tue 2023-11-14 22:05:00 UTC\n'" \
     ZCL_SOAK_RSS_CMD="echo 'VmRSS: 1500000 kB'" \
     ZCL_SOAK_EXE_SHA_CMD="printf '%s\n' '$2'" \
@@ -835,7 +854,7 @@ cmd_selftest() {
         export ZCL_SOAK_EVIDENCE_DIR="$f"
         export ZCL_SOAK_RPC_CMD="echo '{\"result\":105,\"error\":null,\"id\":1}'"
         export ZCL_ZD_RPC_CMD="echo '{\"result\":107,\"error\":null,\"id\":1}'"
-        export ZCL_SOAK_SECURITY_CMD="echo '{\"result\":{\"security_review_required\":false}}'"
+        export ZCL_SOAK_SECURITY_CMD="echo '{\"result\":{\"security_review_required\":false,\"security_posture_ok\":true,\"security_posture\":{\"status\":\"ok\"}}}'"
         export ZCL_SOAK_SHOW_CMD="printf 'MainPID=4242\nNRestarts=3\nActiveEnterTimestamp=Fri 2026-06-12 23:25:11 UTC\n'"
         export ZCL_SOAK_RSS_CMD="echo 'VmRSS:    123456 kB'"
         export ZCL_SOAK_EXE_SHA_CMD="echo a1b2c3d4e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e"
@@ -880,6 +899,15 @@ cmd_selftest() {
         "$f/evidence.jsonl" \
         || { cat "$f/evidence.jsonl" >&2; st_fail "case=collect-review accrued"; }
     echo "selftest: ok case=collect-review"
+
+    f="$tmp/collect-busy"
+    ZCL_SOAK_EVIDENCE_DIR="$f" ZCL_SOAK_RPC_CMD="echo '{\"result\":105}'" \
+        ZCL_ZD_RPC_CMD="echo '{\"result\":105}'" ZCL_SOAK_SHOW_CMD=true \
+        ZCL_SOAK_SECURITY_CMD="echo '{\"result\":{\"verdict_complete\":false,\"security_review_required\":false,\"security_posture_ok\":true,\"security_posture\":{\"status\":\"posture_unavailable_busy\"}}}'" \
+        bash "$SELF" collect >/dev/null || st_fail "case=collect-busy collect failed"
+    grep -q '"security_review_required":null,"security_posture_ok":false,"window_eligible":false,"ok":true}' "$f/evidence.jsonl" \
+        || st_fail "case=collect-busy unavailable posture accrued"
+    echo "selftest: ok case=collect-busy"
 
     # K) binary identity continuity: the same green window, but one
     # mid-window sample names a DIFFERENT running binary — the judge
