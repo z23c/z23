@@ -217,15 +217,15 @@ while IFS=$'\t' read -r path head branch locked; do
             continue
             ;;
     esac
+    if [ "$locked" = "yes" ]; then
+        n_locked=$((n_locked + 1))
+        add_row LOCKED skip - "$disp" "$branch_short" "git worktree lock — a live lane; never touched"
+        continue
+    fi
     if [ ! -d "$path" ]; then
         n_prunable=$((n_prunable + 1))
         PRUNE_NEEDED=1
         add_row PRUNABLE prune - "$disp" "$branch_short" "registered but directory is gone — git worktree prune"
-        continue
-    fi
-    if [ "$locked" = "yes" ]; then
-        n_locked=$((n_locked + 1))
-        add_row LOCKED skip - "$disp" "$branch_short" "git worktree lock — a live lane; never touched"
         continue
     fi
     if git -C "$MAIN_ROOT" merge-base --is-ancestor "$head" "$MAIN_REF" 2>/dev/null; then

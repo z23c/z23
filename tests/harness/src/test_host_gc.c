@@ -727,21 +727,46 @@ static bool hgt_spaced_prepare(const struct hgt_spaced_paths *p)
            hgt_add_gen(p->repo, p->pool, "locked lane", lane, sizeof lane) && hgt_git(p->repo, lock);
 }
 
-/* Run the real collector from a disposable checkout with a spaced worktree. */
+static bool hgt_spaced_row(const char *out, const char *verdict, const char *path)
+{
+    for (const char *line = out; *line;) {
+        size_t len = strcspn(line, "\n");
+        const char *match = strstr(line, path);
+        if (!strncmp(line, verdict, strlen(verdict)) && match && match < line + len)
+            return true;
+        line += len;
+        if (*line) ++line;
+    }
+    return false;
+}
+
+static bool hgt_offline_lanes(const struct hgt_spaced_paths *p)
+{
+    char locked[HGT_PATH], unlocked[HGT_PATH], parked[HGT_PATH], control[HGT_PATH];
+    return zcl_path_join(locked, sizeof locked, p->pool, "locked lane") &&
+           hgt_add_gen(p->repo, p->pool, "unlocked lane", unlocked, sizeof unlocked) &&
+           zcl_path_join(parked, sizeof parked, p->repo, "parked-locked") &&
+           zcl_path_join(control, sizeof control, p->repo, "parked-unlocked") &&
+           rename(locked, parked) == 0 && rename(unlocked, control) == 0;
+}
+
+/* The lock protects a portable worktree even while its volume is offline. */
 static bool hgt_spaced_worktree(const char *tmp)
 {
     struct hgt_spaced_paths p;
     char out[HGT_OUT];
     const char *run[] = {"env", "ZCL_GC_MAIN_REF=main", "bash", p.script, "--dry-run", NULL};
+    const char *locked = ".claude/worktrees/locked lane ";
     if (!hgt_spaced_paths(&p, tmp) || !hgt_spaced_prepare(&p) ||
-        zcl_spawn_capture(run, out, sizeof out, 60000) != 0)
+        zcl_spawn_capture(run, out, sizeof out, 60000) != 0 ||
+        !hgt_spaced_row(out, "LOCKED ", locked))
         return false;
-    char *save = NULL;
-    for (char *line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
-        if (!strncmp(line, "LOCKED ", 7) && strstr(line, ".claude/worktrees/locked lane "))
-            return true;
-    fprintf(stderr, "host gc: locked worktree path containing a space was lost\n");
-    return false;
+    if (!hgt_offline_lanes(&p) || zcl_spawn_capture(run, out, sizeof out, 60000) != 0)
+        return false;
+    bool ok = hgt_spaced_row(out, "LOCKED ", locked) &&
+              hgt_spaced_row(out, "PRUNABLE ", ".claude/worktrees/unlocked lane ");
+    if (!ok) fprintf(stderr, "host gc: incorrect offline worktree registration verdict\n");
+    return ok;
 }
 
 /* Exercise the actual shell fallback with only private fixture paths. */
