@@ -226,7 +226,10 @@
 
 /* Bounded budgets: every file this leaf reads or writes is capped, so a
  * hostile state dir cannot grow the process without bound. */
-#define DL_LINE_CAP  32768u
+/* Keep the full historical row budget available to its original fields. */
+#define DL_LEGACY_LINE_CAP 32768u
+#define DL_ENGINE_MEMBER_CAP (2u * DL_ENGINE_REFS_CAP + 40u)
+#define DL_LINE_CAP (DL_LEGACY_LINE_CAP + DL_ENGINE_MEMBER_CAP)
 #define DL_FILE_CAP  (1024u * 1024u)
 #define DL_GIT_CAP   (256u * 1024u)
 
@@ -530,7 +533,7 @@ static bool dl_optional_evidence_key(const char *key)
 {
     return strcmp(key, "failed_proof_root") == 0 || strcmp(key, "failed_proof_attempt") == 0 ||
         strcmp(key, "failed_proof_request_sha3") == 0 || strcmp(key, "failed_proof_archive_sha3") == 0 ||
-        strcmp(key, "terminal_recorded_at") == 0;
+        strcmp(key, "terminal_recorded_at") == 0 || strcmp(key, "engine_attempts_json") == 0;
 }
 
 static bool dl_row_members_ok(const struct json_value *doc)
@@ -1102,9 +1105,6 @@ static bool dl_row_strings(const char *line, struct dl_row *r)
             fields[i].out, fields[i].cap);
         ok = value.state != DL_STRING_INVALID;
     }
-    /* Optional diagnostic evidence can never strand an otherwise valid row. */
-    if (!dl_engine_refs_pack(json_get(&doc, "engine_attempts_json"), r->engine_refs))
-        r->engine_refs[0] = 0;
     json_free(&doc);
     return ok;
 }
@@ -1129,7 +1129,7 @@ static bool dl_parse_dispatch_fields(const char *line, struct dl_row *r)
         (strcmp(r->state, "fenced") != 0 || r->fence_peer > 0);
 }
 
-static bool dl_parse_row(const char *line, struct dl_row *r)
+static bool dl_parse_row_fields(const char *line, struct dl_row *r)
 {
     long long priority = 0;
     bool has_priority = false;
@@ -1157,6 +1157,36 @@ static bool dl_parse_row(const char *line, struct dl_row *r)
         r->red_main[0] = 0;
     return dl_prechecked_parse(line, r) && dl_parse_dispatch_fields(line, r) &&
            dl_row_semantics_ok(r);
+}
+
+/* Interpret admission references separately from the authoritative queue
+ * fields. A nested malformed value must not shadow the legacy scalar scanner. */
+static bool dl_parse_engine_row(const char *line, struct dl_row *r)
+{
+    struct json_value doc = {0};
+    char refs[DL_ENGINE_REFS_CAP] = "", clean[DL_LINE_CAP];
+    if (!json_read(&doc, line, strlen(line))) return false;
+    size_t seen = 0;
+    if (doc.type != JSON_OBJ) { json_free(&doc); return false; }
+    for (size_t i = 0; i < doc.num_children; i++) {
+        if (strcmp(doc.keys[i], "engine_attempts_json")) continue;
+        struct json_value *v = &doc.children[i];
+        seen++;
+        if (v->type == JSON_STR && !dl_engine_refs_pack(v, refs)) refs[0] = 0;
+        json_set_null(v);
+    }
+    bool complete = json_write(&doc, clean, sizeof(clean)) < sizeof(clean);
+    json_free(&doc);
+    if (!complete || !dl_parse_row_fields(clean, r)) return false;
+    if (seen == 1 && !strstr(line, "\\u0000"))
+        memcpy(r->engine_refs, refs, sizeof(refs));
+    return true;
+}
+
+static bool dl_parse_row(const char *line, struct dl_row *r)
+{
+    return line && strstr(line, "\"engine_attempts_json\"")
+        ? dl_parse_engine_row(line, r) : dl_parse_row_fields(line, r);
 }
 
 static bool dl_escape_proof_fields(const struct dl_row *r,
@@ -1265,7 +1295,7 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     char e_phase[64], e_base[160], e_local[160], e_tree[160];
     char e_intent[352], e_pushed[160];
     char dependency[512] = "";
-    char engine_member[2 * DL_ENGINE_REFS_CAP + 40];
+    char engine_member[DL_ENGINE_MEMBER_CAP];
     struct dl_publication_escapes p;
     /* r->detail is char[1024]; dl_escape() can expand a raw control byte
      * (anything but \n/\r/\t) into a 6-byte "\u00XX" sequence, so an
@@ -1350,6 +1380,41 @@ bool zcl_native_dev_land_test_encode_text(const char *text, bool detail,
         return false;
     memcpy(field, text, len + 1);
     return dl_encode_row(&row, out, cap, len_out);
+}
+#endif
+
+#if defined(ZCL_TESTING)
+/* A maximal legacy line plus three complete receipt references must retain
+ * its old evidence too. Exercise the actual writer, head pin and row reader. */
+bool zcl_native_dev_land_test_max_engine_row(const char *packed)
+{
+    struct dl_row row = { .seq = 1, .priority_seq = 1, .attempt = 1 }, decoded;
+    char out[DL_LINE_CAP];
+    size_t len = 0;
+    memcpy(row.state, "failed", 7);
+    memset(row.tip, 'a', 40);
+    memcpy(row.base, row.tip, 41);
+    memcpy(row.local, row.tip, 41);
+    snprintf(row.failed_proof.attempt, sizeof(row.failed_proof.attempt), "%s-%s.aaaaaa", row.tip, row.tip);
+    memset(row.failed_proof.request, '1', 64);
+    memset(row.failed_proof.archive, '2', 64);
+    memset(row.note, '"', sizeof(row.note) - 1);
+    memset(row.detail, 1, sizeof(row.detail) - 1);
+    memset(row.log_path, '"', sizeof(row.log_path) - 1);
+    memset(row.worktree, '"', sizeof(row.worktree) - 1);
+    row.worktree[0] = '/';
+    memcpy(row.failed_proof.root, "/x", 3);
+    if (!dl_encode_row(&row, out, sizeof(out), &len) || len >= DL_LEGACY_LINE_CAP - 1) return false;
+    size_t need = DL_LEGACY_LINE_CAP - 1 - len;
+    if (2 + (need + 1) / 2 >= sizeof(row.failed_proof.root)) return false;
+    memset(row.failed_proof.root + 2, '"', need / 2);
+    if (need % 2) row.failed_proof.root[2 + need / 2] = 'x';
+    if (!dl_encode_row(&row, out, DL_LEGACY_LINE_CAP, &len) || len != DL_LEGACY_LINE_CAP - 1) return false;
+    if (strlen(packed) >= sizeof(row.engine_refs)) return false;
+    memcpy(row.engine_refs, packed, strlen(packed) + 1);
+    return dl_encode_row(&row, out, sizeof(out), &len) && len >= DL_LEGACY_LINE_CAP &&
+        dl_parse_row(out, &decoded) && !strcmp(decoded.engine_refs, packed) &&
+        !strcmp(decoded.failed_proof.root, row.failed_proof.root) && !strcmp(decoded.detail, row.detail);
 }
 #endif
 

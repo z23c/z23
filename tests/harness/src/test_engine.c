@@ -68,9 +68,11 @@ static int pin_sync(int fd)
 #define platform_file_sync pin_sync
 #define engine_receipt_append pin_test_append
 #define engine_receipt_fits pin_test_fits
+#define engine_receipt_find_attempt pin_test_find_attempt
 #define engine_receipt_verify_chain pin_test_verify
 #include "../../../engine/modules/engine/src/engine_receipt.c"
 #undef engine_receipt_verify_chain
+#undef engine_receipt_find_attempt
 #undef engine_receipt_fits
 #undef engine_receipt_append
 #undef platform_file_sync

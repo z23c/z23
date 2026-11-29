@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_land_engine.c", CAP_NONE, "Validates and formats bounded in-memory engine attempt references for landing receipts")

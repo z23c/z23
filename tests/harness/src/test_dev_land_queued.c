@@ -1488,6 +1488,37 @@ static bool dlx_engine_refs_observed(const struct dlx_call *c, const struct dlx_
            dlx_int(c, "seq") == 1;
 }
 
+static bool dlx_engine_optional_corruption(const struct dlx_rig *rig)
+{
+    struct dlx_call c;
+    if (!dlx_queue_field_once(rig->tip, "\"seq\":1,", "\"engine_attempts_json\":{\"seq\":99},\"seq\":1,")) return false;
+    dlx_engine_offer(&c, rig, 3, false, NULL);
+    bool ok = dlx_ok(&c) && dlx_int(&c, "seq") == 1 && !json_get(&c.reply.data, "engine_attempts");
+    dlx_end(&c);
+    if (!ok || !dlx_queue_field_once(rig->tip, "\"engine_attempts_json\":\"", "\"ignored_refs\":\"")) return false;
+    dlx_engine_offer(&c, rig, 3, false, NULL);
+    ok = dlx_ok(&c) && dlx_int(&c, "seq") == 1 && !json_get(&c.reply.data, "engine_attempts");
+    dlx_end(&c);
+    return ok;
+}
+
+extern bool zcl_native_dev_land_test_max_engine_row(const char *packed);
+
+static bool dlx_engine_max_row(void)
+{
+    char text[1024] = "[";
+    size_t used = 1;
+    for (unsigned i = 1; i <= 3; i++) {
+        int n = snprintf(text + used, sizeof(text) - used,
+            "%s{\"role\":\"review\",\"attempt_id\":\"%064x\",\"task_sha3\":\"%064x\",\"receipt_sha3\":\"%064x\"}",
+            i == 1 ? "" : ",", i, i + 3, i + 6);
+        if (n <= 0 || (size_t)n + 2 >= sizeof(text) - used) return false;
+        used += (size_t)n;
+    }
+    memcpy(text + used, "]", 2);
+    return zcl_native_dev_land_test_max_engine_row(text);
+}
+
 static int dlx_engine_offer_case(void)
 {
     int failures = 0;
@@ -1516,6 +1547,8 @@ static int dlx_engine_offer_case(void)
         ASSERT(json_get_bool(json_get(&c.reply.data, "deduplicated")));
         ASSERT(dlx_engine_refs_observed(&c, &rig));
         dlx_end(&c);
+        ASSERT(dlx_engine_optional_corruption(&rig));
+        ASSERT(dlx_engine_max_row());
         PASS();
     }
 _test_next:;
