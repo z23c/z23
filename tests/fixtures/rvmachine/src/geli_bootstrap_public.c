@@ -1,8 +1,12 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Fixed PUBLIC bootstrap fixture. Never accepts private credential material. */
 #if !defined(__FreeBSD__)
+#if !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE 1
+#endif
+#if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
+#endif
 #endif
 #include <errno.h>
 #include <fcntl.h>
