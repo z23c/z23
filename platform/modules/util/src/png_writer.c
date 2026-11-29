@@ -55,9 +55,18 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len)
 static uint32_t png_adler32(const uint8_t *data, size_t len)
 {
     uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < len; i++) {
-        a = (a + data[i]) % 65521;
-        b = (b + a) % 65521;
+    /* Starting below 65521, 4096 bytes of 0xff keep both sums in uint32_t.
+     * Reduce once per chunk so each pixel byte needs only two additions. */
+    while (len > 0) {
+        size_t count = len < 4096u ? len : 4096u;
+        for (size_t i = 0; i < count; i++) {
+            a += data[i];
+            b += a;
+        }
+        a %= 65521u;
+        b %= 65521u;
+        data += count;
+        len -= count;
     }
     return (b << 16) | a;
 }
