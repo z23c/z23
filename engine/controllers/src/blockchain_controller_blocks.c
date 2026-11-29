@@ -12,12 +12,15 @@
 #include "platform/time_compat.h"
 #include "controllers/blockchain_controller.h"
 #include "blockchain_controller_internal.h"
+#include "blockchain_genesis_mainnet.h"
 #include "controllers/strong_params.h"
 #include "chain/chain.h"
+#include "chain/chainparams.h"
 #include "chain/pow.h"
 #include "core/arith_uint256.h"
 #include "core/serialize.h"
 #include "core/uint256.h"
+#include "domain/consensus/check_block.h"
 #include "encoding/utilstrencodings.h"
 #include "jobs/reducer_frontier.h"
 #include "jobs/tip_finalize_stage.h"
@@ -470,6 +473,39 @@ static bool rpc_getblock_body_hash_matches(const struct block_index *bi,
     return bi->phashBlock && uint256_cmp(body_hash, bi->phashBlock) == 0;
 }
 
+static bool rpc_getblock_genesis_decode(struct block *block, const uint8_t *wire,
+                                        size_t len)
+{
+    if (!wire || !len) return false;
+    struct byte_stream in;
+    stream_init_from_data(&in, wire, len);
+    return block_deserialize(block, &in) && stream_remaining(&in) == 0 &&
+           block->num_vtx == 1 && uint256_is_null(&block->header.hashPrevBlock) &&
+           domain_consensus_check_block_merkle_root(block, NULL, 0, NULL).ok;
+}
+
+/* Only a missing selected genesis may use immutable network-specific bytes.
+ * A readable but mismatched disk body still follows the usual refusal path. */
+static bool rpc_getblock_genesis_fallback(struct block *block,
+                                          const struct block_index *bi)
+{
+    const struct chain_params *cp = chain_params_get();
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    if (!cp || !bi || bi->nHeight != 0 || bi->pprev || !bi->phashBlock ||
+        !uint256_eq(bi->phashBlock, &cp->consensus.hashGenesisBlock))
+        return false;
+    const uint8_t *wire = NULL;
+    size_t len = 0;
+    if (profile && profile->chain == cp) {
+        wire = profile->genesis_wire;
+        len = profile->genesis_wire_len;
+    } else if (!profile && strcmp(cp->strNetworkID, "main") == 0) {
+        wire = k_mainnet_genesis_wire;
+        len = sizeof(k_mainnet_genesis_wire);
+    }
+    return rpc_getblock_genesis_decode(block, wire, len);
+}
+
 static void rpc_getblock_push_txids(const struct block *block,
                                     struct json_value *result)
 {
@@ -607,9 +643,13 @@ bool rpc_getblock(const struct json_value *params, bool help,
     block_init(&block);
     if (!read_block_from_disk_index(&block, bi, ctx->datadir)) {
         block_free(&block);
-        json_set_str(result, "Block body unavailable");
-        LOG_FAIL("blockchain", "getblock: body unavailable for block %s "
-                 "at height %d", hash_str, bi->nHeight);
+        block_init(&block);
+        if (!rpc_getblock_genesis_fallback(&block, bi)) {
+            block_free(&block);
+            json_set_str(result, "Block body unavailable");
+            LOG_FAIL("blockchain", "getblock: body unavailable for block %s "
+                     "at height %d", hash_str, bi->nHeight);
+        }
     }
 
     struct uint256 body_hash;

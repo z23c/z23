@@ -18,7 +18,9 @@
 #include "controllers/wallet_rescan_controller.h"
 #include "controllers/vault_intent_controller.h"
 #include "base/hex.h"
+#include "chain/chainparams.h"
 #include "core/core_io.h"
+#include "crypto/sha256.h"
 #include "encoding/utilstrencodings.h"
 #include "jobs/reducer_frontier.h"
 #include "json/json.h"
@@ -2824,6 +2826,157 @@ static int rs_recovery_hash_inputs(void)
     return ok ? 0 : 1;
 }
 
+static bool rs_genesis_rpc(struct rpc_table *tbl, const char *id, int verbosity,
+                           struct json_value *out)
+{
+    struct json_value params = {0}, arg = {0}, flag = {0};
+    json_set_array(&params);
+    json_set_str(&arg, id);
+    json_set_int(&flag, verbosity);
+    bool ok = json_push_back(&params, &arg) && json_push_back(&params, &flag) &&
+              rpc_table_execute(tbl, "getblock", &params, out);
+    json_free(&params); json_free(&arg); json_free(&flag);
+    return ok;
+}
+
+static bool rs_genesis_raw_matches(struct rpc_table *tbl, const char *id,
+                                   const uint8_t *expected, size_t len,
+                                   const char *sha256_hex)
+{
+    struct json_value out = {0};
+    bool ok = rs_genesis_rpc(tbl, id, 0, &out);
+    const char *hex = json_get_str(&out);
+    uint8_t bytes[2048], digest[32];
+    char actual[65];
+    ok = ok && hex && len <= sizeof(bytes) && zcl_hex_decode(hex, bytes, len);
+    if (ok && expected) ok = memcmp(bytes, expected, len) == 0;
+    if (ok && sha256_hex) {
+        struct sha256_ctx ctx;
+        sha256_init(&ctx); sha256_write(&ctx, bytes, len); sha256_finalize(&ctx, digest);
+        zcl_hex_encode(digest, sizeof(digest), actual);
+        ok = strcmp(actual, sha256_hex) == 0;
+    }
+    json_free(&out);
+    return ok;
+}
+
+static bool rs_genesis_missing(struct rpc_table *tbl, const char *id)
+{
+    struct json_value out = {0};
+    bool called = rs_genesis_rpc(tbl, id, 0, &out);
+    const char *error = json_get_str(&out);
+    bool ok = !called && error && strcmp(error, "Block body unavailable") == 0;
+    json_free(&out);
+    return ok;
+}
+
+static bool rs_genesis_verbose(struct rpc_table *tbl, const char *id)
+{
+    struct json_value out = {0};
+    bool ok = rs_genesis_rpc(tbl, id, 1, &out) &&
+              json_get_int(json_get(&out, "size")) == 1695 &&
+              json_get_int(json_get(&out, "tx_count")) == 1 &&
+              json_size(json_get(&out, "tx")) == 1;
+    json_free(&out);
+    return ok;
+}
+
+static bool rs_genesis_main_case(struct rpc_table *tbl, const char *dir)
+{
+    char hash_hex[65];
+    struct main_state ms;
+    main_state_init(&ms);
+    chain_params_select(CHAIN_MAIN);
+    const struct chain_params *cp = chain_params_get();
+    struct block_index *genesis = chainstate_insert_block_index(
+        (struct chainstate *)&ms, &cp->consensus.hashGenesisBlock);
+    bool ok = genesis != NULL;
+    if (ok) {
+        genesis->nHeight = 0;
+        ok = active_chain_move_window_tip(&ms.chain_active, genesis);
+    }
+    rpc_blockchain_set_state(&ms, NULL, dir);
+    uint256_get_hex(&cp->consensus.hashGenesisBlock, hash_hex);
+    static const char oracle_sha256[] =
+        "70e85cc4f3c10d469e0e55a4c7536d4c5096737e48ea2afad3a6aad7d394e5f0";
+    ok = ok && rs_genesis_raw_matches(tbl, hash_hex, NULL, 1695, oracle_sha256) &&
+         rs_genesis_raw_matches(tbl, "0", NULL, 1695, oracle_sha256) &&
+         rs_genesis_verbose(tbl, hash_hex);
+    struct uint256 other = {{0}};
+    other.data[0] = 0x42;
+    struct block_index *foreign = chainstate_insert_block_index((struct chainstate *)&ms, &other);
+    if (foreign) foreign->nHeight = 0;
+    uint256_get_hex(&other, hash_hex);
+    ok = ok && foreign && rs_genesis_missing(tbl, hash_hex);
+    other.data[0] = 0x43;
+    struct block_index *later = chainstate_insert_block_index((struct chainstate *)&ms, &other);
+    if (later) later->nHeight = 1;
+    uint256_get_hex(&other, hash_hex);
+    ok = ok && later && rs_genesis_missing(tbl, hash_hex);
+    main_state_free(&ms);
+    return ok;
+}
+
+static bool rs_genesis_public_missing(struct rpc_table *tbl, const char *dir,
+                                      enum chain_network network)
+{
+    char hash_hex[65];
+    struct main_state ms;
+    chain_params_select(network);
+    const struct chain_params *cp = chain_params_get();
+    main_state_init(&ms);
+    struct block_index *genesis = chainstate_insert_block_index(
+        (struct chainstate *)&ms, &cp->consensus.hashGenesisBlock);
+    if (genesis) genesis->nHeight = 0;
+    rpc_blockchain_set_state(&ms, NULL, dir);
+    uint256_get_hex(&cp->consensus.hashGenesisBlock, hash_hex);
+    bool ok = genesis && rs_genesis_missing(tbl, hash_hex);
+    main_state_free(&ms);
+    return ok;
+}
+
+static bool rs_genesis_research_case(struct rpc_table *tbl, const char *dir,
+                                     enum chain_research_profile id)
+{
+    char hash_hex[65];
+    struct main_state ms;
+    bool ok = chain_research_profile_select(id);
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    main_state_init(&ms);
+    struct block_index *genesis = profile ? chainstate_insert_block_index((struct chainstate *)&ms,
+        &profile->chain->consensus.hashGenesisBlock) : NULL;
+    if (genesis) genesis->nHeight = 0;
+    rpc_blockchain_set_state(&ms, NULL, dir);
+    if (genesis) uint256_get_hex(genesis->phashBlock, hash_hex);
+    ok = ok && genesis && rs_genesis_raw_matches(tbl, hash_hex, profile->genesis_wire,
+                                                  profile->genesis_wire_len, NULL);
+    main_state_free(&ms);
+    return ok;
+}
+
+static int rs_case_genesis_body_fallback(void)
+{
+    char dir[256];
+    struct rpc_table tbl;
+    test_reset_shared_globals();
+    ensure_rpc_warmup_finished_once();
+    test_make_tmpdir(dir, sizeof dir, "rpc_safety", "genesis_fallback");
+    reducer_frontier_provable_tip_set(1);
+    rpc_table_init(&tbl); register_blockchain_rpc_commands(&tbl);
+    bool ok = rs_genesis_main_case(&tbl, dir);
+    ok &= rs_genesis_public_missing(&tbl, dir, CHAIN_TESTNET);
+    ok &= rs_genesis_public_missing(&tbl, dir, CHAIN_REGTEST);
+    ok &= rs_genesis_research_case(&tbl, dir, CHAIN_RESEARCH_IRONWOOD);
+    ok &= rs_genesis_research_case(&tbl, dir, CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    rpc_blockchain_set_state(NULL, NULL, NULL);
+    reducer_frontier_provable_tip_reset();
+    chain_params_select(CHAIN_MAIN);
+    test_cleanup_tmpdir(dir);
+    printf("rpc_safety: selected genesis fallback preserves network and body checks... %s\n",
+           ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_rpc_safety(void);
 int test_rpc_safety(void)
 {
@@ -2849,6 +3002,7 @@ int test_rpc_safety(void)
 
     failures += rs_case_rawtx_locator();
     failures += rs_case_getbestblockhash();
+    failures += rs_case_genesis_body_fallback();
     failures += rs_case_sparse_getblockhash();
     failures += rs_case_txoutsetinfo();
     failures += rs_case_summary_tip();
