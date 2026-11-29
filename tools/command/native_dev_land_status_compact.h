@@ -35,6 +35,7 @@ bool dlsc_push_notes(struct json_value *data, size_t nrows);
 enum dlsc_where { DLSC_UNKNOWN, DLSC_QUEUED, DLSC_IN_FLIGHT, DLSC_OUTCOME };
 
 struct dlsc_hit {
+    const char *unit_dir; /* optional borrowed input for this exact sequence */
     bool active;
     long long seq;      /* by-seq lookup, 0 when absent */
     char tip[65];       /* by-tip lookup prefix, "" when absent */

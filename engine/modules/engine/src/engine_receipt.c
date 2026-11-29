@@ -776,15 +776,40 @@ static struct engine_attempt_usage unknown_attempt_usage(void)
     return (struct engine_attempt_usage){-1, -1, -1, -1, -1, -1};
 }
 
+/* Count matching keys without letting an earlier duplicate hide a conflicting
+ * attempt. The legacy reference lookup keeps its historical parsing rules. */
+static size_t receipt_key_count(const struct json_value *doc, const char *key)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < doc->num_children; i++)
+        count += strcmp(doc->keys[i], key) == 0;
+    return count;
+}
+
+static bool ambiguous_attempt_id(const struct json_value *doc, const char *id)
+{
+    if (receipt_key_count(doc, "attempt_id") <= 1) return false;
+    for (size_t i = 0; i < doc->num_children; i++)
+        if (!strcmp(doc->keys[i], "attempt_id") && doc->children[i].type == JSON_STR &&
+            !strcmp(json_get_str(&doc->children[i]), id)) return true;
+    return false;
+}
+
+static bool ambiguous_identity(const struct json_value *doc)
+{
+    return receipt_key_count(doc, "schema") != 1 || receipt_key_count(doc, "kind") != 1 ||
+           receipt_key_count(doc, "task_sha3") != 1 || receipt_key_count(doc, "worktree_head") > 1;
+}
+
 static int64_t checked_usage_counter(const struct json_value *doc, const char *key)
 {
     const struct json_value *v = json_get(doc, key);
-    return v && v->type == JSON_INT && json_get_int(v) >= 0 ? json_get_int(v) : -1;
+    return receipt_key_count(doc, key) == 1 && v && v->type == JSON_INT && json_get_int(v) >= 0 ? json_get_int(v) : -1;
 }
 
 static struct engine_attempt_usage read_attempt_usage(const struct json_value *doc)
 {
-    if (strcmp(receipt_text(doc, "usage_scope"), "terminal_dispatch") != 0)
+    if (receipt_key_count(doc, "usage_scope") != 1 || strcmp(receipt_text(doc, "usage_scope"), "terminal_dispatch") != 0)
         return unknown_attempt_usage();
     return (struct engine_attempt_usage){
         .prompt_tokens = checked_usage_counter(doc, "total_prompt_tokens"),
@@ -799,8 +824,13 @@ static struct engine_attempt_usage read_attempt_usage(const struct json_value *d
 static void match_attempt(struct attempt_lookup *lookup, const struct json_value *doc,
                           const char *hash)
 {
+    if (lookup && lookup->project_usage && ambiguous_attempt_id(doc, lookup->id)) {
+        lookup->hits = 2;
+        return;
+    }
     if (!lookup || strcmp(receipt_text(doc, "attempt_id"), lookup->id)) return;
     if (lookup->hits < 2) lookup->hits++;
+    if (lookup->project_usage && ambiguous_identity(doc)) return;
     const char *task = receipt_text(doc, "task_sha3");
     if (strcmp(receipt_text(doc, "schema"), ENGINE_RECEIPT_SCHEMA) ||
         strcmp(receipt_text(doc, "kind"), lookup->kind) ||

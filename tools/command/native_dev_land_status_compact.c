@@ -2,6 +2,7 @@
  * purpose: the compact outcome projection of `dev land status`; see the header. */
 
 #include "command/native_dev_land_status_compact.h"
+#include "engine/engine_receipt.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -105,6 +106,7 @@ void dlsc_hit_init(struct dlsc_hit *hit, const struct json_value *input)
     v = json_get(input, "seq");
     if (v && v->type == JSON_INT && json_get_int(v) >= 1)
         hit->seq = json_get_int(v);
+    hit->unit_dir = hit->seq ? dlsc_str_in(input, "unit_dir") : NULL;
     tip = hit->seq ? NULL : dlsc_str_in(input, "tip");
     note = hit->seq || tip ? NULL : dlsc_str_in(input, "note");
     if (tip && dlsc_hex_prefix(tip))
@@ -245,6 +247,49 @@ static bool dlsc_mine_action(struct json_value *obj, const struct json_value *da
             (!phase || json_push_kv(obj, "in_flight_phase", phase)));
 }
 
+static bool dlsc_token_fields(struct json_value *item, const struct engine_attempt_usage *u)
+{
+    return json_push_kv_int_or_null(item, "total_prompt_tokens", u->prompt_tokens >= 0, u->prompt_tokens) &&
+           json_push_kv_int_or_null(item, "total_completion_tokens", u->completion_tokens >= 0, u->completion_tokens) &&
+           json_push_kv_int_or_null(item, "total_cache_read_input_tokens", u->cache_read_input_tokens >= 0, u->cache_read_input_tokens) &&
+           json_push_kv_int_or_null(item, "total_cache_creation_input_tokens", u->cache_creation_input_tokens >= 0, u->cache_creation_input_tokens) &&
+           json_push_kv_int_or_null(item, "total_reasoning_tokens", u->reasoning_tokens >= 0, u->reasoning_tokens) &&
+           json_push_kv_int_or_null(item, "total_reported_tokens", u->total_reported_tokens >= 0, u->total_reported_tokens);
+}
+
+static bool dlsc_attempt_fields(struct json_value *item, const char *dir, const char *tip)
+{
+    const char *task = json_get_str(json_get(item, "task_sha3"));
+    const char *hash = json_get_str(json_get(item, "receipt_sha3"));
+    struct engine_attempt_ref ref = {0};
+    if (strlen(task) == 64 && strlen(hash) == 64) {
+        memcpy(ref.task_sha3, task, sizeof(ref.task_sha3));
+        memcpy(ref.receipt_sha3, hash, sizeof(ref.receipt_sha3));
+    }
+    struct engine_attempt_usage usage;
+    bool verified = engine_receipt_attempt_usage(dir, json_get_str(json_get(item, "role")),
+        json_get_str(json_get(item, "attempt_id")), tip, &ref, &usage);
+    return json_push_kv_bool(item, "receipt_verified", verified) && dlsc_token_fields(item, &usage);
+}
+
+/* Only an exact landed selection supplies a candidate identity and refs.
+ * Repeated inspections observe the same receipt; no totals are accumulated. */
+static bool dlsc_attempts(struct json_value *mine, const struct dlsc_hit *hit, enum dlsc_where where)
+{
+    if (!hit->unit_dir) return true;
+    struct json_value refs = {0};
+    bool ok = true;
+    if (where == DLSC_OUTCOME && !strcmp(hit->o_row.state, "landed") && hit->o_row.engine_refs[0]) {
+        const char *packed = hit->o_row.engine_refs;
+        ok = json_read(&refs, packed, strlen(packed)) && refs.type == JSON_ARR;
+        for (size_t i = 0; ok && i < refs.num_children; i++)
+            ok = dlsc_attempt_fields(&refs.children[i], hit->unit_dir, hit->o_row.tip);
+    }
+    ok = ok && json_push_kv(mine, "attempt_usage", &refs);
+    json_free(&refs);
+    return ok;
+}
+
 bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
 {
     struct json_value obj;
@@ -272,6 +317,7 @@ bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
          (!train || (json_push_kv_int(&obj, "train_head_seq", json_get_int(json_get(train, "seq"))) &&
                      json_push_kv_str(&obj, "train_phase", json_get_str(json_get(train, "phase"))))) &&
          dlsc_mine_action(&obj, data, hit, w, train) &&
+         dlsc_attempts(&obj, hit, w) &&
          json_push_kv(data, "mine", &obj);
     json_free(&obj);
     return ok;

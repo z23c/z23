@@ -4871,6 +4871,49 @@ static int receipt_cost_stage(const char *root, const char *stage, const char *r
     return failures;
 }
 
+static bool receipt_ambiguous_raw(const char *path, const char *extra, struct engine_attempt_ref *ref)
+{
+    char line[2048], pin[PATH_MAX + 8], hex[66];
+    int n = snprintf(line, sizeof(line),
+        "{\"schema\":\"%s\",\"prev_sha3\":\"%064d\",\"attempt_id\":\"%s\",\"kind\":\"build\","
+        "\"task_sha3\":\"%s\",\"worktree_head\":\"\",\"usage_scope\":\"terminal_dispatch\","
+        "\"total_prompt_tokens\":7,\"total_completion_tokens\":0,%s}", ENGINE_RECEIPT_SCHEMA,
+        0, attempt_a, attempt_b, extra);
+    if (n < 0 || (size_t)n + 2 > sizeof(line)) return false;
+    uint8_t digest[32];
+    zcl_sha3_256((const unsigned char *)line, (size_t)n, digest);
+    zcl_hex_encode(digest, sizeof(digest), ref->receipt_sha3);
+    memcpy(ref->task_sha3, attempt_b, sizeof(ref->task_sha3));
+    line[n] = '\n'; line[n + 1] = 0;
+    snprintf(hex, sizeof(hex), "%s\n", ref->receipt_sha3);
+    receipt_head_path(path, pin, sizeof(pin));
+    return write_whole_file(path, line) && write_whole_file(pin, hex);
+}
+
+static int receipt_cost_duplicates(const char *root)
+{
+    static const char tip[] = "1234567890123456789012345678901234567890";
+    static const struct { const char *extra; bool verified; int prompt, completion; } cases[] = {
+        {"\"total_prompt_tokens\":17", true, -1, 0},
+        {"\"usage_scope\":\"terminal_dispatch\"", true, -1, -1},
+        {"\"worktree_head\":\"\"", false, -1, -1}, {"\"task_sha3\":null", false, -1, -1},
+        {"\"attempt_id\":null", false, -1, -1}, {"\"kind\":\"review\"", false, -1, -1}
+    };
+    char path[PATH_MAX];
+    if (!receipt_stage_path(root, "eu", path, sizeof(path))) return 1;
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct engine_attempt_ref ref;
+        struct engine_attempt_usage u;
+        EN_CHECK("pinned ambiguous receipt fields preserve each independent measurement",
+                 receipt_ambiguous_raw(path, cases[i].extra, &ref) &&
+                 engine_receipt_attempt_usage(root, "write", attempt_a, tip, &ref, &u) == cases[i].verified &&
+                 u.prompt_tokens == cases[i].prompt && u.completion_tokens == cases[i].completion);
+    }
+    receipt_unlink(path);
+    return failures;
+}
+
 static int case_receipt_attempt_cost(void)
 {
     char root[PATH_MAX];
@@ -4878,6 +4921,7 @@ static int case_receipt_attempt_cost(void)
     int failures = receipt_cost_stage(root, "eu", "write", false);
     failures += receipt_cost_stage(root, "eu2", "repair", false);
     failures += receipt_cost_stage(root, "review-eu", "review", true);
+    failures += receipt_cost_duplicates(root);
     return failures;
 }
 

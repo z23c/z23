@@ -10,6 +10,7 @@
 
 #include "test/test_dev_land_common.h"
 #include "command/native_dev_land_status_compact.h"
+#include "engine/engine_receipt.h"
 
 #include <dirent.h>
 
@@ -1519,6 +1520,71 @@ static bool dlx_engine_max_row(void)
     return zcl_native_dev_land_test_max_engine_row(text);
 }
 
+static bool dlx_attempt_usage_fixture(const char *unit)
+{
+    static const char id[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static const char task[] = "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+    char stage[768], chain[832], out[832], digest[65], rows[1100];
+    snprintf(stage, sizeof(stage), "%s/eu2", unit);
+    if (!dlx_mkdir_p(stage)) return false;
+    snprintf(chain, sizeof(chain), "%s/%s", stage, ENGINE_RECEIPT_FILENAME);
+    struct engine_receipt_invocation inv = {.phase = "dispatch", .result = "ok",
+        .prompt_tokens = 0, .completion_tokens = 7, .total_tokens = -1};
+    struct engine_receipt r = {.ts = 1000, .engine = "fixture", .attempt_id = id, .kind = "build",
+        .task_sha3 = task, .invocations = &inv, .invocations_count = 1};
+    if (!engine_receipt_append(chain, &r, digest)) return false;
+    snprintf(stage, sizeof(stage), "%s/land", unit);
+    if (!dlx_mkdir_p(stage)) return false;
+    snprintf(out, sizeof(out), "%s/outcomes.jsonl", stage);
+    int n = snprintf(rows, sizeof(rows),
+        "{\"seq\":1,\"ts\":\"2026-11-29T00:00:00Z\",\"state\":\"landed\",\"tip\":\"%040x\",\"attempt\":1,"
+        "\"engine_attempts_json\":\"[{\\\"role\\\":\\\"repair\\\",\\\"attempt_id\\\":\\\"%s\\\","
+        "\\\"task_sha3\\\":\\\"%s\\\",\\\"receipt_sha3\\\":\\\"%s\\\"}]\"}\n", 1, id, task, digest);
+    return n > 0 && (size_t)n < sizeof(rows) && dlx_write(out, rows);
+}
+
+static bool dlx_observe_attempt_cost(const char *dir, int seq, bool request_usage)
+{
+    struct dlx_call c;
+    dlx_begin(&c, "status");
+    json_push_kv_int(&c.input, "seq", seq);
+    if (request_usage) json_push_kv_str(&c.input, "unit_dir", dir);
+    zcl_native_handle_dev_land_status(&c.request, &c.reply);
+    const struct json_value *mine = json_get(&c.reply.data, "mine");
+    const struct json_value *usage = json_get(mine, "attempt_usage");
+    bool ok = dlx_ok(&c);
+    if (!request_usage) ok = ok && !usage;
+    else if (seq != 1) ok = ok && usage && json_is_null(usage);
+    else {
+        const struct json_value *r = json_at(usage, 0);
+        const struct json_value *prompt = json_get(r, "total_prompt_tokens");
+        ok = ok && json_size(usage) == 1 && !strcmp(json_get_str(json_get(r, "role")), "repair") &&
+             json_get_bool(json_get(r, "receipt_verified")) && prompt && prompt->type == JSON_INT &&
+             json_get_int(prompt) == 0 && json_get_int(json_get(r, "total_completion_tokens")) == 7 &&
+             json_is_null(json_get(r, "total_reported_tokens"));
+    }
+    dlx_end(&c);
+    return ok;
+}
+
+static int dlx_attempt_cost_status(void)
+{
+    int failures = 0;
+    char dir[512];
+    TEST("land: exact landed sequence projects only its verified per-role engine costs") {
+        dlx_isolate("attempt_cost_status");
+        ASSERT(platform_state_root(dir, sizeof(dir)) && dlx_attempt_usage_fixture(dir));
+        ASSERT(dlx_observe_attempt_cost(dir, 1, false));
+        ASSERT(dlx_observe_attempt_cost(dir, 1, true));
+        ASSERT(dlx_observe_attempt_cost(dir, 2, true));
+        dlx_restore();
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
 static int dlx_engine_offer_case(void)
 {
     int failures = 0;
@@ -1619,7 +1685,7 @@ int test_dev_land_submit_plan_flow(void)
     }
 _test_next:;
     dlx_restore();
-    return failures + dlx_engine_offer_case();
+    return failures + dlx_engine_offer_case() + dlx_attempt_cost_status();
 }
 #endif
 #endif /* !defined(_WIN32) */
