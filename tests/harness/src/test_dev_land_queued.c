@@ -1311,9 +1311,63 @@ _test_next:;
     return failures;
 }
 
+static bool dlx_conflict_historical(const struct json_value *mine, bool historic)
+{
+    if (!historic) return !json_get(mine, "base") && !json_get(mine, "prechecked_main");
+    return !strcmp(dlx_jstr(mine, "base"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") &&
+        !strcmp(dlx_jstr(mine, "prechecked_main"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+}
+
+static bool dlx_conflict_poll(const char *tip, long long seq, bool historic, bool conflict)
+{
+    struct dlsc_hit hit = {0};
+    struct json_value data;
+    json_init(&data);
+    json_set_object(&data);
+    hit.active = true;
+    hit.o_found = true;
+    hit.o_row.seq = seq;
+    hit.o_row.attempt = 1;
+    snprintf(hit.o_row.state, sizeof(hit.o_row.state), "%s", conflict ? "conflict" : "failed");
+    snprintf(hit.o_row.tip, sizeof(hit.o_row.tip), "%s", tip);
+    if (historic) {
+        snprintf(hit.o_row.base, sizeof(hit.o_row.base), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        snprintf(hit.o_row.prechecked, sizeof(hit.o_row.prechecked), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    }
+    bool ok = dlsc_push_mine(&data, &hit) && dlsc_brief_replace(&data);
+    const struct json_value *mine = json_get(&data, "mine");
+    if (ok && conflict) {
+        ok = !strcmp(dlx_jstr(mine, "submitted_tip"), tip) &&
+             json_get_int(json_get(mine, "attempt")) == 1 &&
+             json_get_int(json_get(mine, "seq")) == seq;
+        ok = ok && dlx_conflict_historical(mine, historic);
+    } else if (ok) {
+        ok = !json_get(mine, "submitted_tip") && !json_get(mine, "base") &&
+             !json_get(mine, "prechecked_main") && !json_get(mine, "attempt");
+    }
+    json_free(&data);
+    return ok;
+}
+
+static int dlx_conflict_poll_cases(void)
+{
+    int failures = 0;
+    const char *tip = "cccccccccccccccccccccccccccccccccccccccc";
+    TEST("land: exact conflict poll preserves terminal source identities") {
+        ASSERT(dlx_conflict_poll(tip, 7, true, true));
+        ASSERT(dlx_conflict_poll(tip, 7, false, true));
+        ASSERT(dlx_conflict_poll(tip, 7, true, false));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+
 int test_dev_land_queued_precheck_cases(void)
 {
     int failures = 0;
+    failures += dlx_conflict_poll_cases();
     failures += dlx_mine_poll_actions();
     failures += dlx_qp_equivalent_tree();
     failures += test_dev_land_queued_conflict_detected();

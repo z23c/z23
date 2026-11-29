@@ -198,12 +198,24 @@ static const struct json_value *dlsc_train_member(const struct json_value *data,
     return NULL;
 }
 
+/* Optional historical identifiers are facts from this terminal row, not proof. */
+static bool dlsc_conflict_identity(struct json_value *obj, const struct dl_row *row)
+{
+    if (strcmp(row->state, "conflict")) return true;
+    return (!row->tip[0] || json_push_kv_str(obj, "submitted_tip", row->tip)) &&
+           (row->attempt <= 0 || json_push_kv_int(obj, "attempt", row->attempt)) &&
+           (!row->base[0] || json_push_kv_str(obj, "base", row->base)) &&
+           (!dl_sha_ok(row->prechecked) ||
+            json_push_kv_str(obj, "prechecked_main", row->prechecked));
+}
+
 static bool dlsc_mine_outcome(struct json_value *obj, const struct dl_row *row)
 {
     char next[1100];
     char detail[DLSC_DETAIL_MAX + 4];
     dlsc_cap_detail(row->detail, detail);
-    return (!row->pushed[0] || json_push_kv_str(obj, "tip_pushed", row->pushed)) &&
+    return dlsc_conflict_identity(obj, row) &&
+           (!row->pushed[0] || json_push_kv_str(obj, "tip_pushed", row->pushed)) &&
            (!row->log_path[0] || json_push_kv_str(obj, "log_path", row->log_path)) &&
            (!row->dimension[0] || json_push_kv_str(obj, "dimension", row->dimension)) &&
            (!detail[0] || json_push_kv_str(obj, "detail", detail)) &&
