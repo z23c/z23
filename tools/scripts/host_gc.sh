@@ -225,14 +225,14 @@ human() {
     fi
 }
 
-# du that never aborts the sweep. A directory being written by a live build
-# makes du exit non-zero with a partial (still useful) total; a missing path
-# is 0. Neither is a reason to stop cleaning.
+# Preserve a partial total from a changing directory and report zero for
+# a missing path. A single du operand has one byte count on its first line.
 dir_bytes() {
-    local out
-    out="$(du -sb -- "$1" 2>/dev/null | awk 'NR==1{print $1}')" || true
-    [ -n "$out" ] || out=0
-    printf '%s' "$out"
+    local bytes remainder
+    read -r bytes remainder <<EOF
+$(du -sb -- "$1" 2>/dev/null || :)
+EOF
+    printf '%s' "${bytes:-0}"
 }
 
 free_bytes() {
@@ -898,7 +898,7 @@ recent_under() {
 }
 
 wtbuild_keeps_child() {
-    case "$(basename -- "$1")" in
+    case "${1##*/}" in
         .*) return 0 ;;
         scratch|handoff|devverify|clang-facts) return 0 ;;
         *stopwatch*|*acceptance*|*evidence*|*receipt*) return 0 ;;
