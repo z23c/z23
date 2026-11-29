@@ -184,7 +184,7 @@ static bool main_research_marker_absent(const char *dir, const char *name)
         platform_file_metadata_read(path, &metadata) == PLATFORM_FILE_METADATA_MISSING;
 }
 
-bool main_research_unselected_dir_ok(const char *dir)
+static bool main_research_unselected_dir_ok(const char *dir)
 {
     char fallback[4096];
     if (!dir || !*dir) {
@@ -193,6 +193,11 @@ bool main_research_unselected_dir_ok(const char *dir)
     }
     return *dir && main_research_marker_absent(dir, main_research_marker) &&
         main_research_marker_absent(dir, main_research_pending);
+}
+
+bool main_research_parsed_dir_ok(const struct main_research_selection *selection)
+{
+    return selection->profile || main_research_unselected_dir_ok(GetArg("-datadir", ""));
 }
 #endif
 

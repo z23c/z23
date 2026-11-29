@@ -1116,7 +1116,7 @@ static bool main_research_bind(const struct main_research_selection *research,
     if (is_cli_mode(argc, argv)) return true;
 #if defined(_WIN32)
     /* The parsed argument table bounds values independently of the argv scan. */
-    if (!research->profile && !main_research_unselected_dir_ok(GetArg("-datadir", ""))) {
+    if (!main_research_parsed_dir_ok(research)) {
         fprintf(stderr, "Research profile directory requires its selector.\n");
         return false;
     }
