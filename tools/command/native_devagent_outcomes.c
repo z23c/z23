@@ -37,7 +37,9 @@
  *   malformed   lines skipped for not being one JSON object
  *   by_model    first-seen order: {model, attempts, pass, fail, unverified,
  *               no_receipt, timeout, pass_rate (pass/attempts, 0 when none),
- *               completion_tokens_total, why:[{why, count}] by count desc}
+ *               completion_tokens_total (null when none reported),
+ *               completion_tokens_reported, completion_tokens_unreported,
+ *               why:[{why, count}] by count desc}
  *   recommendation  one "<model>: route <kind>" string per model with
  *               attempts >= 3 — "one-file units with a pinned test" when
  *               pass_rate >= 0.5, "doc-only units" when unverified > pass,
@@ -91,6 +93,8 @@ struct dvo_model {
     int64_t no_receipt;
     int64_t timeout;
     int64_t tokens;
+    int64_t tokens_reported;
+    int64_t tokens_unreported;
     struct dvo_why *whys;
     size_t nwhy;
     size_t capwhy;
@@ -100,6 +104,7 @@ struct dvo_table {
     struct dvo_model *items;
     size_t n;
     size_t cap;
+    bool overflow;
 };
 
 static void dvo_table_free(struct dvo_table *t)
@@ -249,9 +254,16 @@ static bool dvo_tally_row(struct dvo_table *table, const struct json_value *row,
     struct dvo_model *m = dvo_find_or_add(table, mname);
     const char *verdict = json_get_str(json_get(row, "verdict"));
     const char *why = json_get_str(json_get(row, "why"));
-    int64_t tokens = json_get_int(json_get(row, "completion_tokens"));
+    const struct json_value *token_value = json_get(row, "completion_tokens");
+    bool token_known = token_value && token_value->type == JSON_INT &&
+                       token_value->val.i >= 0;
+    int64_t tokens = token_known ? token_value->val.i : 0;
     if (!m || !dvo_add_why(m, why))
         return false;
+    if (token_known && tokens > INT64_MAX - m->tokens) {
+        table->overflow = true;
+        return false;
+    }
     m->attempts++;
     if (strcmp(verdict, "PASS") == 0)
         m->pass++;
@@ -263,8 +275,12 @@ static bool dvo_tally_row(struct dvo_table *table, const struct json_value *row,
         m->no_receipt++;
     else if (strcmp(verdict, "TIMEOUT") == 0)
         m->timeout++;
-    if (tokens > 0)
+    if (token_known) {
         m->tokens += tokens;
+        m->tokens_reported++;
+    } else {
+        m->tokens_unreported++;
+    }
     return true;
 }
 
@@ -327,7 +343,7 @@ static void dvo_sort_whys(struct dvo_model *m)
     }
 }
 
-static void dvo_push_model(struct json_value *by_model,
+static bool dvo_push_model(struct json_value *by_model,
                            const struct dvo_model *m, double rate)
 {
     struct json_value entry;
@@ -341,7 +357,12 @@ static void dvo_push_model(struct json_value *by_model,
     (void)json_push_kv_int(&entry, "no_receipt", m->no_receipt);
     (void)json_push_kv_int(&entry, "timeout", m->timeout);
     (void)json_push_kv_real(&entry, "pass_rate", rate);
-    (void)json_push_kv_int(&entry, "completion_tokens_total", m->tokens);
+    bool ok = json_push_kv_int_or_null(&entry, "completion_tokens_total",
+                                       m->tokens_reported > 0, m->tokens) &&
+              json_push_kv_int(&entry, "completion_tokens_reported",
+                               m->tokens_reported) &&
+              json_push_kv_int(&entry, "completion_tokens_unreported",
+                               m->tokens_unreported);
     struct json_value whys;
     json_init(&whys);
     json_set_array(&whys);
@@ -356,8 +377,10 @@ static void dvo_push_model(struct json_value *by_model,
     }
     (void)json_push_kv(&entry, "why", &whys);
     json_free(&whys);
-    (void)json_push_back(by_model, &entry);
+    if (ok)
+        ok = json_push_back(by_model, &entry);
     json_free(&entry);
+    return ok;
 }
 
 static const char *dvo_route_kind(const struct dvo_model *m, double rate)
@@ -401,7 +424,8 @@ static bool dvo_render_table(struct dvo_table *table,
         dvo_sort_whys(m);
         double rate = m->attempts > 0 ? (double)m->pass / (double)m->attempts
                                       : 0.0;
-        dvo_push_model(by_model, m, rate);
+        if (!dvo_push_model(by_model, m, rate))
+            return false;
         if (m->attempts >= DVO_MIN_ATTEMPTS &&
             !dvo_push_recommendation(recommendation, m, rate))
             return false;
@@ -449,6 +473,16 @@ void zcl_native_handle_dev_agent_outcomes(
     memset(&table, 0, sizeof(table));
     struct dvo_scan scan = {0};
     dvo_scan_ledger(fp, filter, since, &table, &scan);
+    if (table.overflow) {
+        dvo_table_free(&table);
+        json_free(&reply->data);
+        json_set_object(&reply->data);
+        dvo_refuse(reply, ZCL_COMMAND_EXIT_INTERNAL, "OUTCOMES_OVERFLOW",
+                   "aggregate", "completion token total exceeds INT64_MAX",
+                   "dev.agent.outcomes per-model token total",
+                   "inspect the ledger token counters", false);
+        return;
+    }
     if (!scan.read_ok) {
         char msg[512];
         (void)snprintf(msg, sizeof(msg),

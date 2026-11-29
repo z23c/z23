@@ -1730,11 +1730,66 @@ int test_devagent_outcomes(void)
         double rate = dvx_entry_real(flash, "pass_rate");
         ASSERT(rate > 0.74 && rate < 0.76);
         ASSERT_EQ(dvx_entry_int(flash, "completion_tokens_total"), 22994);
+        ASSERT_EQ(dvx_entry_int(flash, "completion_tokens_reported"), 4);
+        ASSERT_EQ(dvx_entry_int(flash, "completion_tokens_unreported"), 0);
         const struct json_value *glm = dvx_model(&c, "glm-5.3");
         ASSERT(glm != NULL);
         ASSERT_EQ(dvx_entry_int(glm, "attempts"), 2);
         ASSERT_EQ(dvx_entry_int(glm, "unverified"), 2);
         ASSERT_EQ(dvx_entry_int(glm, "pass"), 0);
+        dvx_end(&c);
+        PASS();
+    }
+
+    TEST("outcomes: missing and invalid completion counters remain unknown") {
+        const char *rows =
+            "{\"model\":\"mixed\",\"completion_tokens\":0}\n"
+            "{\"model\":\"mixed\",\"completion_tokens\":7}\n"
+            "{\"model\":\"mixed\"}\n"
+            "{\"model\":\"mixed\",\"completion_tokens\":-1}\n"
+            "{\"model\":\"mixed\",\"completion_tokens\":1.5}\n"
+            "{\"model\":\"mixed\",\"completion_tokens\":\"4\"}\n"
+            "{\"model\":\"zero\",\"completion_tokens\":0}\n"
+            "{\"model\":\"unknown\",\"completion_tokens\":null}\n";
+        ASSERT(dvx_write(root, "coverage.jsonl", rows));
+        char path[1024];
+        (void)snprintf(path, sizeof(path), "%s/coverage.jsonl", root);
+        struct dvx_call c;
+        dvx_call_on(&c, path, NULL, NULL);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        const struct json_value *mixed = dvx_model(&c, "mixed");
+        const struct json_value *zero = dvx_model(&c, "zero");
+        const struct json_value *unknown = dvx_model(&c, "unknown");
+        ASSERT(mixed != NULL && zero != NULL && unknown != NULL);
+        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_total"), 7);
+        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_reported"), 2);
+        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_unreported"), 4);
+        const struct json_value *zero_total = json_get(zero, "completion_tokens_total");
+        ASSERT(zero_total != NULL && zero_total->type == JSON_INT);
+        ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_total"), 0);
+        ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_reported"), 1);
+        const struct json_value *total = json_get(unknown, "completion_tokens_total");
+        ASSERT(total != NULL && total->type == JSON_NULL);
+        ASSERT_EQ(dvx_entry_int(unknown, "completion_tokens_reported"), 0);
+        ASSERT_EQ(dvx_entry_int(unknown, "completion_tokens_unreported"), 1);
+        dvx_end(&c);
+        PASS();
+    }
+
+    TEST("outcomes: completion counter overflow refuses partial data") {
+        const char *rows =
+            "{\"model\":\"m\",\"completion_tokens\":9223372036854775807}\n"
+            "{\"model\":\"m\",\"completion_tokens\":1}\n";
+        ASSERT(dvx_write(root, "overflow.jsonl", rows));
+        char path[1024];
+        (void)snprintf(path, sizeof(path), "%s/overflow.jsonl", root);
+        struct dvx_call c;
+        dvx_call_on(&c, path, NULL, NULL);
+        ASSERT(dvx_run(&c));
+        ASSERT(!dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "OUTCOMES_OVERFLOW");
+        ASSERT_EQ(c.reply.data.type, JSON_OBJ);
+        ASSERT_EQ(c.reply.data.num_children, 0);
         dvx_end(&c);
         PASS();
     }
