@@ -10,6 +10,7 @@
 
 #include "test/test_dev_land_common.h"
 #include "command/native_dev_land_status_compact.h"
+#include "engine/engine.h"
 #include "engine/engine_receipt.h"
 
 #include <dirent.h>
@@ -1528,10 +1529,11 @@ static bool dlx_attempt_usage_fixture(const char *unit)
     snprintf(stage, sizeof(stage), "%s/eu2", unit);
     if (!dlx_mkdir_p(stage)) return false;
     snprintf(chain, sizeof(chain), "%s/%s", stage, ENGINE_RECEIPT_FILENAME);
-    struct engine_receipt_invocation inv = {.phase = "dispatch", .result = "ok",
-        .prompt_tokens = 0, .completion_tokens = 7, .total_tokens = -1};
+    struct engine_receipt_invocation inv = {.ordinal = 1, .phase = "turn", .result = "ok",
+        .prompt_tokens = 0, .completion_tokens = 7, .cache_read_input_tokens = -1,
+        .cache_creation_input_tokens = -1, .reasoning_tokens = -1, .total_tokens = -1};
     struct engine_receipt r = {.ts = 1000, .engine = "fixture", .requested_model = "fixture",
-        .attempt_id = id, .kind = "build",
+        .reasoning_effort = ENGINE_REASONING_EFFORT_PROVIDER_DEFAULT, .attempt_id = id, .kind = "build",
         .task_sha3 = task, .invocations = &inv, .invocations_count = 1};
     if (!engine_receipt_append(chain, &r, digest)) return false;
     snprintf(stage, sizeof(stage), "%s/land", unit);
