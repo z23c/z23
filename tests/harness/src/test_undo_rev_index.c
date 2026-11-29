@@ -444,6 +444,87 @@ static int test_sparse_window(bool duplicate, int padding)
                              "sparse window finds target with empty scan budget");
 }
 
+/* Alternating rev files retain independent cursors. The remembered window
+ * can overlap the ordinary next-file head; a shared slot is visited once,
+ * but matching distinct slots must still be rejected as ambiguous. */
+static bool write_bookmark_windows(const char *dir, bool duplicate,
+                                   const struct uint256 *a,
+                                   const struct uint256 *b,
+                                   const struct uint256 *target)
+{
+    FILE *f = open_rev(dir, 0);
+    if (!f) return false;
+    bool ok = append_record(f, b, 2, 1, FLAW_NONE);
+    if (ok && duplicate)
+        ok = append_record(f, target, 4, 1, FLAW_NONE);
+    fclose(f);
+    if (!ok || !(f = open_rev(dir, 1))) return false;
+    struct uint256 filler = make_hash(9);
+    for (int i = 0; ok && duplicate && i < 18; ++i)
+        ok = append_record(f, &filler, 9, 1, FLAW_NONE);
+    ok = ok && append_record(f, a, 1, 1, FLAW_NONE) &&
+         append_record(f, target, 4, 1, FLAW_NONE);
+    fclose(f);
+    return ok;
+}
+
+static int test_bookmark_windows(bool duplicate)
+{
+    char dir[512];
+    if (!make_datadir(dir, sizeof(dir)))
+        return check(false, "bookmark: temp datadir");
+    struct uint256 a = make_hash(1), b = make_hash(2), target = make_hash(4);
+    bool wrote = write_bookmark_windows(dir, duplicate, &a, &b, &target);
+    struct undo_rev_locator loc;
+    bool init = wrote && undo_rev_locator_init(&loc, dir, TEST_MAGIC);
+    bool ok = init && found_value(&loc, &a, 1) == 1 &&
+              found_value(&loc, &b, 0) == 2;
+    if (ok) {
+        loc.scan_credit_ms = 0;
+        loc.scan_stamp_ms = platform_time_monotonic_ms();
+        struct block_undo u;
+        enum undo_rev_status st = undo_rev_locator_read(&loc, &target, 1,
+                                                        NULL, NULL, &u);
+        ok = st == (duplicate ? UNDO_REV_AMBIGUOUS : UNDO_REV_FOUND);
+        if (st == UNDO_REV_FOUND) block_undo_free(&u);
+    }
+    if (init) undo_rev_locator_free(&loc);
+    remove_datadir(dir);
+    return check(ok, duplicate ? "bookmark detects distinct matches" :
+                                 "bookmark overlap visits one slot once");
+}
+
+static int test_bookmark_reopens_evicted_file(void)
+{
+    char dir[512];
+    if (!make_datadir(dir, sizeof(dir)))
+        return check(false, "bookmark eviction: temp datadir");
+    struct uint256 a = make_hash(1), b = make_hash(2), c = make_hash(3);
+    struct uint256 *parents[] = { &b, &a, &c };
+    bool wrote = true;
+    for (int i = 0; i < 3; ++i) {
+        FILE *f = open_rev(dir, i);
+        if (!f) { wrote = false; break; }
+        wrote = wrote && append_record(f, parents[i], i + 1, 1, FLAW_NONE);
+        fclose(f);
+    }
+    struct undo_rev_locator loc;
+    bool init = wrote && undo_rev_locator_init(&loc, dir, TEST_MAGIC);
+    bool ok = init && found_value(&loc, &a, 1) == 2 &&
+              found_value(&loc, &b, 0) == 1 && found_value(&loc, &c, 2) == 3;
+    if (ok) {
+        for (int i = 0; i < UNDO_REV_CACHE_FILES; ++i)
+            ok = ok && loc.cache[i].file_no != 0;
+        ok = ok && loc.bookmark_file == 0;
+        loc.scan_credit_ms = 0;
+        loc.scan_stamp_ms = platform_time_monotonic_ms();
+        ok = ok && found_value(&loc, &b, 0) == 1;
+    }
+    if (init) undo_rev_locator_free(&loc);
+    remove_datadir(dir);
+    return check(ok, "bookmark reopens an evicted file without scan credit");
+}
+
 int test_undo_rev_index(void)
 {
     printf("\n=== undo rev index ===\n");
@@ -459,5 +540,8 @@ int test_undo_rev_index(void)
     failures += test_sparse_window(true, 7);
     failures += test_sparse_window(true, 12);
     failures += test_sparse_window(false, 16);
+    failures += test_bookmark_windows(false);
+    failures += test_bookmark_windows(true);
+    failures += test_bookmark_reopens_evicted_file();
     return failures;
 }

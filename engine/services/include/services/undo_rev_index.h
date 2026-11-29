@@ -59,6 +59,8 @@ struct undo_rev_locator {
     int mru;              /* cache index used last; the other is evicted */
     int cursor_file;      /* file of the last hit, -1 when cold */
     size_t cursor_slot;   /* the record expected next in that file */
+    int bookmark_file;    /* previous file, or -1 when none */
+    size_t bookmark_slot; /* next expected record in that file */
     int64_t scan_credit_ms; /* token bucket metering whole-file scans */
     int64_t scan_stamp_ms;  /* monotonic time of the last refill */
     zcl_mutex_t lock;
@@ -81,7 +83,8 @@ typedef bool (*undo_rev_accept_fn)(const struct block_undo *undo, void *ctx);
  * allocations (block_undo_free); on any other status *out is empty.
  *
  * Cost: the 16 records either side of the last hit (and the next file's head)
- * are tried first. Only a miss there triggers a whole-file scan, metered by a
+ * are tried first, together with the remembered window of a different hinted
+ * file when available. Only a miss there triggers a whole-file scan, metered by a
  * token bucket (one per 10 s, burst of 8, always refilling), so absent blocks
  * slow the scan down but never switch it off. An exhausted budget returns
  * DEFERRED without asserting absence. The lookup holds

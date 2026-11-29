@@ -264,6 +264,10 @@ static enum undo_rev_status scan_finish(struct undo_rev_locator *loc,
     }
     if (!sc->found)
         return UNDO_REV_NOT_FOUND;
+    if (loc->cursor_file != sc->file) {
+        loc->bookmark_file = loc->cursor_file;
+        loc->bookmark_slot = loc->cursor_slot;
+    }
     loc->cursor_file = sc->file;
     loc->cursor_slot = sc->slot + 1;
     return UNDO_REV_FOUND;
@@ -274,8 +278,27 @@ static enum undo_rev_status scan_finish(struct undo_rev_locator *loc,
 /* Records are written in connect order, so the block is almost always near
  * the last hit: a window around the cursor (a stale sibling is written before
  * the winner, so it looks back too) and the head of the next file. */
+static void try_bookmark(struct undo_rev_locator *loc, struct undo_rev_scan *sc,
+                         int file, int hint_file, bool scanned_next)
+{
+    if (hint_file != loc->bookmark_file || hint_file < 0 || hint_file == file ||
+        sc->ambiguous || sc->error)
+        return;
+    struct undo_rev_cached_file *e = cache_get(loc, hint_file);
+    if (!e)
+        return;
+    size_t pos = loc->bookmark_slot;
+    size_t start = pos > UNDO_REV_WINDOW ? pos - UNDO_REV_WINDOW : 0;
+    /* The next-file head can overlap this window. Visit each slot once, so
+     * one record is not mistaken for two ambiguous matches. */
+    if (scanned_next && hint_file == file + 1 && start < UNDO_REV_WINDOW)
+        start = UNDO_REV_WINDOW;
+    sc->any_file = true;
+    try_slots(e, start, pos + UNDO_REV_WINDOW, sc);
+}
+
 static enum undo_rev_status try_window(struct undo_rev_locator *loc,
-                                       struct undo_rev_scan *sc)
+                                       struct undo_rev_scan *sc, int hint_file)
 {
     if (loc->cursor_file < 0)
         return UNDO_REV_NOT_FOUND;
@@ -288,11 +311,14 @@ static enum undo_rev_status try_window(struct undo_rev_locator *loc,
         try_slots(e, cur > UNDO_REV_WINDOW ? cur - UNDO_REV_WINDOW : 0,
                   cur + UNDO_REV_WINDOW, sc);
     }
+    bool scanned_next = false;
     if (near_end && !sc->ambiguous && !sc->error &&
         (e = cache_get(loc, file + 1)) != NULL) {
         sc->any_file = true;
         try_slots(e, 0, UNDO_REV_WINDOW, sc);
+        scanned_next = true;
     }
+    try_bookmark(loc, sc, file, hint_file, scanned_next);
     return scan_finish(loc, sc);
 }
 
@@ -382,6 +408,7 @@ bool undo_rev_locator_init(struct undo_rev_locator *loc, const char *datadir,
         platform_positioned_file_init(&loc->cache[i].file);
     }
     loc->cursor_file = -1;
+    loc->bookmark_file = -1;
     loc->scan_credit_ms = UNDO_REV_SCAN_CAP_MS;
     loc->scan_stamp_ms = platform_time_monotonic_ms();
     zcl_mutex_init(&loc->lock);
@@ -411,7 +438,7 @@ enum undo_rev_status undo_rev_locator_read(struct undo_rev_locator *loc,
     struct undo_rev_scan sc = { .parent = parent, .accept = accept,
                                 .accept_ctx = accept_ctx, .out = out };
     zcl_mutex_lock(&loc->lock);
-    enum undo_rev_status st = try_window(loc, &sc);
+    enum undo_rev_status st = try_window(loc, &sc, hint_file);
     if (st == UNDO_REV_NOT_FOUND) {
         if (scan_credit_take(loc)) {
             struct undo_rev_scan full = sc;
