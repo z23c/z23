@@ -452,6 +452,62 @@ static bool dlt_relay_describe_fits(void)
     return ok;
 }
 
+static int dlt_precheck_failure_cases(const struct dlt_rig *rig)
+{
+    int failures = 0;
+    struct dlt_call call;
+    TEST("land.send: a failed precheck keeps the candidate and gate timings") {
+        char fail[900], tip[100];
+        ASSERT(DLT_GIT(tip, sizeof tip, rig->sender, "rev-parse", "HEAD") == 0);
+        tip[40] = '\0';
+        (void)snprintf(fail, sizeof fail, "%s/build/precheck-fail", rig->sender);
+        ASSERT(dlt_write(fail, "check-core-seal\n", 0644));
+        zcl_dev_land_precheck_test_force(true);
+        dlt_send_pc(&call, rig, NULL, NULL);
+        struct json_value doc = {0};
+        enum zcl_command_exit exit_code;
+        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
+        const struct json_value *error = json_get(&doc, "error");
+        const struct json_value *facts = json_get(error, "facts");
+        ASSERT_STR_EQ(json_get_str(json_get(error, "code")), "PRECHECK_FAILED");
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "commit")), tip);
+        const struct json_value *ran = json_get(facts, "precheck_ran");
+        const struct json_value *timings = json_get(facts, "precheck_timings");
+        const struct json_value *failed = json_get(facts, "precheck_failed");
+        ASSERT(ran && ran->type == JSON_ARR && json_size(ran) > 0);
+        ASSERT(timings && timings->type == JSON_ARR && json_size(timings) == json_size(ran));
+        ASSERT_STR_EQ(json_get_str(json_get(failed, "gate")), "check-core-seal");
+        const struct json_value *elapsed = json_get(failed, "elapsed_ms");
+        ASSERT(elapsed && (elapsed->type == JSON_NULL ||
+                           (elapsed->type == JSON_INT && json_get_int(elapsed) >= 0)));
+        json_free(&doc);
+        dlt_end(&call);
+        ASSERT(dlt_write(fail, "check-file-size-ceiling\n", 0644));
+        dlt_send_pc(&call, rig, NULL, NULL);
+        json_init(&doc);
+        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
+        error = json_get(&doc, "error");
+        facts = json_get(error, "facts");
+        ASSERT_STR_EQ(json_get_str(json_get(error, "code")), "PRECHECK_FAILED");
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "commit")), tip);
+        ran = json_get(facts, "precheck_ran");
+        timings = json_get(facts, "precheck_timings");
+        failed = json_get(facts, "precheck_failed");
+        ASSERT(ran && ran->type == JSON_ARR && json_size(ran) == 0);
+        ASSERT(timings && timings->type == JSON_ARR && json_size(timings) == 0);
+        ASSERT_STR_EQ(json_get_str(json_get(failed, "gate")), "check-file-size-ceiling");
+        ASSERT(json_get(failed, "elapsed_ms"));
+        json_free(&doc);
+        dlt_end(&call);
+        ASSERT_EQ(remove(fail), 0);
+        zcl_dev_land_precheck_test_force(false);
+        PASS();
+    }
+_test_next:;
+    zcl_dev_land_precheck_test_force(false);
+    return failures;
+}
+
 static int dlt_relay_cases(void)
 {
     int failures = 0;
@@ -544,53 +600,7 @@ static int dlt_relay_cases(void)
         zcl_dev_land_precheck_test_force(false);
         PASS();
     }
-    TEST("land.send: a failed precheck keeps the candidate and gate timings") {
-        char fail[900], tip[100];
-        ASSERT(DLT_GIT(tip, sizeof tip, rig.sender, "rev-parse", "HEAD") == 0);
-        tip[40] = '\0';
-        (void)snprintf(fail, sizeof fail, "%s/build/precheck-fail", rig.sender);
-        ASSERT(dlt_write(fail, "check-core-seal\n", 0644));
-        zcl_dev_land_precheck_test_force(true);
-        dlt_send_pc(&call, &rig, NULL, NULL);
-        struct json_value doc = {0};
-        enum zcl_command_exit exit_code;
-        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
-        const struct json_value *error = json_get(&doc, "error");
-        const struct json_value *facts = json_get(error, "facts");
-        ASSERT_STR_EQ(json_get_str(json_get(error, "code")), "PRECHECK_FAILED");
-        ASSERT_STR_EQ(json_get_str(json_get(facts, "commit")), tip);
-        const struct json_value *ran = json_get(facts, "precheck_ran");
-        const struct json_value *timings = json_get(facts, "precheck_timings");
-        const struct json_value *failed = json_get(facts, "precheck_failed");
-        ASSERT(ran && ran->type == JSON_ARR && json_size(ran) > 0);
-        ASSERT(timings && timings->type == JSON_ARR && json_size(timings) == json_size(ran));
-        ASSERT_STR_EQ(json_get_str(json_get(failed, "gate")), "check-core-seal");
-        const struct json_value *elapsed = json_get(failed, "elapsed_ms");
-        ASSERT(elapsed && (elapsed->type == JSON_NULL ||
-                           (elapsed->type == JSON_INT && json_get_int(elapsed) >= 0)));
-        json_free(&doc);
-        dlt_end(&call);
-        ASSERT(dlt_write(fail, "check-file-size-ceiling\n", 0644));
-        dlt_send_pc(&call, &rig, NULL, NULL);
-        json_init(&doc);
-        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
-        error = json_get(&doc, "error");
-        facts = json_get(error, "facts");
-        ASSERT_STR_EQ(json_get_str(json_get(error, "code")), "PRECHECK_FAILED");
-        ASSERT_STR_EQ(json_get_str(json_get(facts, "commit")), tip);
-        ran = json_get(facts, "precheck_ran");
-        timings = json_get(facts, "precheck_timings");
-        failed = json_get(facts, "precheck_failed");
-        ASSERT(ran && ran->type == JSON_ARR && json_size(ran) == 0);
-        ASSERT(timings && timings->type == JSON_ARR && json_size(timings) == 0);
-        ASSERT_STR_EQ(json_get_str(json_get(failed, "gate")), "check-file-size-ceiling");
-        ASSERT(json_get(failed, "elapsed_ms"));
-        json_free(&doc);
-        dlt_end(&call);
-        ASSERT_EQ(remove(fail), 0);
-        zcl_dev_land_precheck_test_force(false);
-        PASS();
-    }
+    failures += dlt_precheck_failure_cases(&rig);
     TEST("land.send: serialized non-JSON refusal retains raw diagnostics") {
         ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "raw", 1), 0);
         dlt_send(&call, &rig, NULL);
