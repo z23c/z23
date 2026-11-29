@@ -604,17 +604,25 @@ static enum vcs_package_prepare_error prepare_finish_release(
                            sizeof(out->release.reward_address), reward) &&
         prepare_copy_field(out->release.chain_id,
                            sizeof(out->release.chain_id), chain);
-    if (!fields_ok || vcs_package_release_validate(&out->release) !=
-                          VCS_PACKAGE_RELEASE_OK ||
-        vcs_package_release_id(&out->release, out->signing_digest) !=
-                          VCS_PACKAGE_RELEASE_OK)
+    if (!fields_ok) {
+        prepare_detail(walk, "release field exceeds its size limit");
         return VCS_PACKAGE_PREPARE_ERR_RELEASE;
+    }
+    enum vcs_package_release_error relerr = vcs_package_release_validate(&out->release);
+    if (relerr == VCS_PACKAGE_RELEASE_OK)
+        relerr = vcs_package_release_id(&out->release, out->signing_digest);
+    if (relerr != VCS_PACKAGE_RELEASE_OK) {
+        prepare_detail(walk, "%s", vcs_package_release_error_string(relerr));
+        return VCS_PACKAGE_PREPARE_ERR_RELEASE;
+    }
     uint8_t *release_wire = NULL;
     size_t release_wire_len = 0;
-    enum vcs_package_release_error relerr = vcs_package_release_serialize(
+    relerr = vcs_package_release_serialize(
         &out->release, &release_wire, &release_wire_len);
     if (relerr != VCS_PACKAGE_RELEASE_OK ||
         release_wire_len < VCS_PACKAGE_RELEASE_SIGNATURE_BYTES) {
+        prepare_detail(walk, "%s", relerr == VCS_PACKAGE_RELEASE_OK ? "short release wire" :
+                       vcs_package_release_error_string(relerr));
         free(release_wire);
         return VCS_PACKAGE_PREPARE_ERR_RELEASE;
     }

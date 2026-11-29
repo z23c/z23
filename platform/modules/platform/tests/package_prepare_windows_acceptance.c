@@ -87,6 +87,12 @@ enum vcs_package_capsule_error vcs_package_capsule_root(
     return VCS_PACKAGE_CAPSULE_ERR_NULL;
 }
 
+const char *vcs_package_release_error_string(enum vcs_package_release_error error)
+{
+    (void)error;
+    return "unused";
+}
+
 enum vcs_package_release_error vcs_package_release_validate(
     const struct vcs_package_release *release)
 {

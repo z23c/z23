@@ -194,7 +194,8 @@ static bool zpb_content_parity(const char *root, const struct vcs_package_prepar
     vcs_package_prepared_free(&full);
     memset(options.publisher_pubkey, 0, sizeof(options.publisher_pubkey));
     if (ok) ok = vcs_package_prepare(&options, &full, detail, sizeof(detail)) ==
-        VCS_PACKAGE_PREPARE_ERR_RELEASE && zpb_no_release(&full);
+        VCS_PACKAGE_PREPARE_ERR_RELEASE && zpb_no_release(&full) &&
+        strcmp(detail, vcs_package_release_error_string(VCS_PACKAGE_RELEASE_ERR_PUBKEY)) == 0;
     vcs_package_prepared_free(&full);
     return ok;
 }
