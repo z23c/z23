@@ -113,6 +113,13 @@ void reducer_body_fsync_scope_snapshot(unsigned *depth,
 
 struct chain_activation_controller;
 struct block_index;
+struct block;
+struct chain_params;
+struct disk_block_pos;
+
+/* Persist a body using the controller network. Called after ingest preflight. */
+bool reducer_write_ingested_body(const struct chain_params *params, struct block *block,
+                                 struct disk_block_pos *pos, const char *datadir);
 struct uint256;
 
 /* Caller holds the controller mutex. Publication requires successful,

@@ -282,6 +282,18 @@ static bool reducer_body_has_v6(const struct block *block)
     return false;
 }
 
+bool reducer_write_ingested_body(const struct chain_params *params, struct block *block,
+                                 struct disk_block_pos *pos, const char *datadir)
+{
+    if (!params || !block || !pos || !datadir)
+        LOG_FAIL("reducer", "body writer missing network, block, position or directory");
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    if (profile && params == profile->chain && chain_params_get() == profile->chain &&
+        reducer_body_has_v6(block))
+        return write_research_block_to_disk(block, pos, datadir, research_block_write_for_size);
+    return write_block_to_disk(block, pos, datadir, params->pchMessageStart);
+}
+
 static bool reducer_persist_ingested_body_locked(
         struct chain_activation_controller *ctl,
         const struct uint256 *block_hash,
@@ -350,10 +362,7 @@ static bool reducer_persist_ingested_body_locked(
 
     struct disk_block_pos pos;
     disk_block_pos_init(&pos);
-    const struct chain_research_descriptor *profile = chain_research_profile_current();
-    bool research = profile && ctl->params == profile->chain && chain_params_get() == profile->chain;
-    bool written = research && reducer_body_has_v6(pblock) ? write_research_block_to_disk(pblock, &pos, bdir, research_block_write_for_size) :
-        write_block_to_disk(pblock, &pos, bdir, ctl->params->pchMessageStart);
+    bool written = reducer_write_ingested_body(ctl->params, pblock, &pos, bdir);
     if (!written) {
         LOG_WARN("reducer", "body persist write failed h=%d", bi->nHeight);
         return validation_state_error(out, "reducer-body-write-failed");

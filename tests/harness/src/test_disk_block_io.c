@@ -4,6 +4,7 @@
 #include "test/test_core.h"
 #include "storage/disk_block_io.h"
 #include "services/research_block_size.h"
+#include "services/reducer_ingest_service.h"
 #include "primitives/transaction_v6_decode.h"
 #include "chain/chainparams.h"
 #include "primitives/block.h"
@@ -1535,10 +1536,12 @@ static bool research_disk_refusals(struct block *b, struct disk_block_pos *pos,
                                    const char *dir, const char *path, enum chain_research_profile profile)
 {
     chain_params_select(CHAIN_MAIN);
+    const struct chain_params *ordinary = chain_params_get();
     if (write_research_block_to_disk(b, pos, dir, research_block_write_for_size) ||
         write_block_to_disk(b, pos, dir, TEST_MSG_START) || pos->nFile >= 0 || access(path, F_OK) == 0 ||
         !chain_research_profile_select(profile)) return false;
-    if (write_research_block_to_disk(b, pos, dir, oversized_encoder) ||
+    if (reducer_write_ingested_body(ordinary, b, pos, dir) ||
+        write_research_block_to_disk(b, pos, dir, oversized_encoder) ||
         pos->nFile >= 0 || access(path, F_OK) == 0) return false;
     b->vtx[1].ironwood_value_balance ^= 1;
     bool refused = !write_research_block_to_disk(b, pos, dir, research_block_write_for_size) &&
@@ -1554,7 +1557,7 @@ static int test_research_v6_disk(enum chain_research_profile profile, const char
     struct disk_block_pos pos; disk_block_pos_init(&pos);
     if (snprintf(path, sizeof path, "%s/blocks/blk00000.dat", dir) < 0) ok = false;
     if (ok) ok = research_disk_refusals(&b, &pos, dir, path, profile);
-    if (ok) ok = write_research_block_to_disk(&b, &pos, dir, research_block_write_for_size) &&
+    if (ok) ok = reducer_write_ingested_body(chain_params_get(), &b, &pos, dir) &&
         research_disk_readback(&b, &pos, dir);
     block_free(&b); chain_params_select(CHAIN_MAIN); cleanup_test_dir(dir);
     if (!ok) fprintf(stderr, "FAIL: private v6 block disk round-trip\n");
