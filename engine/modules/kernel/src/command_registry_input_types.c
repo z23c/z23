@@ -1341,6 +1341,15 @@ static bool cr_dev_control_descriptor(const struct zcl_command_spec *spec, const
     if (!strcmp(spec->path, "dev.land.submit") && !strcmp(key, "precheck_budget_ms")) {
         out->type = JSON_INT; out->minimum = 180000; out->maximum = 720000; return true;
     }
+    if (!strcmp(spec->path, "dev.land.submit") && !strcmp(key, "engine_attempts")) {
+        out->type = JSON_ARR;
+        out->object_items = true;
+        out->allows_string = true;
+        out->min_items = 1;
+        out->max_items = 3;
+        out->max_bytes = 1023;
+        return true;
+    }
     return command_registry_land_decision_descriptor(spec, key, out);
 }
 
@@ -1412,6 +1421,17 @@ static bool cr_match_shaped(const struct zcl_command_spec *spec,
     return cr_match_blocker_items(spec ? spec->path : "", key, value, type_ok);
 }
 
+static bool cr_object_array_ok(const struct zcl_command_input_descriptor *d,
+                               const struct json_value *value)
+{
+    if (d->allows_string && value->type == JSON_STR) return cr_nonempty_str(value, d->max_bytes);
+    if (value->type != JSON_ARR || value->num_children < d->min_items ||
+        value->num_children > d->max_items) return false;
+    for (size_t i = 0; i < value->num_children; i++)
+        if (value->children[i].type != JSON_OBJ) return false;
+    return true;
+}
+
 static bool cr_descriptor_value_ok(const char *key,
                                     const struct json_value *value,
                                     const struct zcl_command_input_descriptor *d)
@@ -1428,6 +1448,7 @@ static bool cr_descriptor_value_ok(const char *key,
     if (d->type == JSON_BOOL)
         return value->type == JSON_BOOL;
     if (d->type == JSON_ARR) {
+        if (d->object_items) return cr_object_array_ok(d, value);
         bool ok = false;
         return cr_match_files(key, value, &ok) && ok;
     }

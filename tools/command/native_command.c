@@ -516,9 +516,10 @@ static bool schema_array_shape(struct json_value *shape,
     json_init(&item);
     json_set_object(&item);
     bool ok = json_push_kv_str(shape, "type", "array") &&
-        json_push_kv_int(shape, "min_items", 0) &&
+        json_push_kv_int(shape, "min_items", (int64_t)d->min_items) &&
         json_push_kv_int(shape, "max_items", (int64_t)d->max_items) &&
-        schema_string_shape(&item, d->item_max_bytes) &&
+        (d->object_items ? json_push_kv_str(&item, "type", "object")
+                         : schema_string_shape(&item, d->item_max_bytes)) &&
         json_push_kv(shape, "items", &item);
     json_free(&item);
     if (!ok || !d->allows_string)

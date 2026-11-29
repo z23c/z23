@@ -501,8 +501,10 @@ struct zcl_command_input_descriptor {
     int64_t maximum;
     size_t max_bytes;
     bool required;
+    size_t min_items;
     size_t max_items;
     size_t item_max_bytes;
+    bool object_items;
     bool allows_string;
     const char *enum_values;
 };
