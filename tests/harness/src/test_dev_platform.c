@@ -4172,6 +4172,29 @@ static bool dp_probe_fixture_init(const char *root, char canonical[PATH_MAX])
            dp_mk_write(root, "build/hotswap-fast/flags.env", flags);
 }
 
+/* Keep the refusal and compiler output together, bounded to one log line. */
+static void dp_probe_build_failure(
+    const struct zcl_command_reply *reply,
+    const struct zcl_devloop_hotswap_build_receipt *receipt)
+{
+    const char *stage = json_get_str(json_get(&reply->data, "stage"));
+    const char *output = json_get_str(json_get(&reply->data, "build_output"));
+    const char *message = reply->error.message;
+    char error[301];
+    (void)snprintf(error, sizeof(error), "%s%s%s",
+                   message[0] ? message : "incomplete receipt",
+                   output[0] ? ": " : "", output);
+    for (size_t i = 0; error[i]; i++)
+        if (error[i] == '\n' || error[i] == '\r')
+            error[i] = ' ';
+    fprintf(stderr,
+            "dev_platform: hotswap probe build step 'case_builds' failed: "
+            "stage=%s error=%s compile_us=%lld link_us=%lld artifact_len=%zu source_tu=%s\n",
+            stage[0] ? stage : "receipt", error,
+            (long long)receipt->compile_us, (long long)receipt->link_us,
+            strlen(receipt->artifact_sha256), receipt->source_tu);
+}
+
 /* A body that compiles: the receipt carries the digest and the costs. */
 static bool dp_probe_case_builds(const char *canonical)
 {
@@ -4180,6 +4203,10 @@ static bool dp_probe_case_builds(const char *canonical)
     zcl_command_reply_init(&reply, "zcl.test.probe_build.v1");
     bool built = zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE,
                                                  &receipt, &reply);
+    if (!(built && strlen(receipt.artifact_sha256) == 64 &&
+          receipt.compile_us > 0 && receipt.link_us > 0 &&
+          strcmp(receipt.source_tu, DP_PROBE_SERVICE) == 0))
+        dp_probe_build_failure(&reply, &receipt);
     zcl_command_reply_free(&reply);
     return built && strlen(receipt.artifact_sha256) == 64 &&
            receipt.compile_us > 0 && receipt.link_us > 0 &&
