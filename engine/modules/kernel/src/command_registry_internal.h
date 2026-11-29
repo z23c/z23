@@ -32,7 +32,7 @@ bool command_registry_board_list_text_key(const char *path, const char *key);
 bool command_registry_devagent_integer_descriptor(
     const char *key, struct zcl_command_input_descriptor *out);
 /* dev.land.speculate train_width and budget_ms keys. */
-bool command_registry_land_decision_descriptor(
+bool command_registry_dev_control_descriptor(
     const struct zcl_command_spec *spec, const char *key,
     struct zcl_command_input_descriptor *out);
 bool zcl_command_registry_devagent_input_ok(const char *path, const char *key,

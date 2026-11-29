@@ -87,10 +87,19 @@ bool command_registry_devagent_integer_descriptor(
     return true;
 }
 
+bool command_registry_key_in_set(const char *key, const char *const *keys,
+                                 size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(key, keys[i]) == 0)
+            return true;
+    return false;
+}
+
 /* dev.land.speculate's options: two bounded
  * integers, the width a train would be formed at and the time budget. Every
  * other key of the leaf (seq, bundle_out) types as it always has. */
-bool command_registry_land_decision_descriptor(
+static bool command_registry_land_decision_descriptor(
     const struct zcl_command_spec *spec, const char *key,
     struct zcl_command_input_descriptor *out)
 {
@@ -104,6 +113,28 @@ bool command_registry_land_decision_descriptor(
     out->maximum = width ? 8 : 600000;
     return true;
 }
+
+bool command_registry_dev_control_descriptor(const struct zcl_command_spec *spec, const char *key,
+                                  struct zcl_command_input_descriptor *out)
+{
+    if (!strcmp(spec->path, "dev.fleet.job") && !strcmp(key, "no_cache")) {
+        out->type = JSON_BOOL; return true;
+    }
+    if (!strcmp(spec->path, "dev.land.submit") && !strcmp(key, "precheck_budget_ms")) {
+        out->type = JSON_INT; out->minimum = 180000; out->maximum = 720000; return true;
+    }
+    if (!strcmp(spec->path, "dev.land.submit") && !strcmp(key, "engine_attempts")) {
+        out->type = JSON_ARR;
+        out->object_items = true;
+        out->allows_string = true;
+        out->min_items = 1;
+        out->max_items = 3;
+        out->max_bytes = 1023;
+        return true;
+    }
+    return command_registry_land_decision_descriptor(spec, key, out);
+}
+
 
 static bool devagent_bounded_positive_int(const char *key,
                                           const struct json_value *value,

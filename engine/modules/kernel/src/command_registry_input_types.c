@@ -20,15 +20,6 @@
 #include <stdio.h>
 #include <string.h>
 
-bool command_registry_key_in_set(const char *key, const char *const *keys,
-                                 size_t count)
-{
-    for (size_t i = 0; i < count; i++)
-        if (strcmp(key, keys[i]) == 0)
-            return true;
-    return false;
-}
-
 static bool cr_int_range(const struct json_value *value, int64_t lo, int64_t hi)
 {
     return value->type == JSON_INT && json_get_int(value) >= lo &&
@@ -1332,27 +1323,6 @@ static bool cr_general_descriptor(
     return true;
 }
 
-static bool cr_dev_control_descriptor(const struct zcl_command_spec *spec, const char *key,
-                                  struct zcl_command_input_descriptor *out)
-{
-    if (!strcmp(spec->path, "dev.fleet.job") && !strcmp(key, "no_cache")) {
-        out->type = JSON_BOOL; return true;
-    }
-    if (!strcmp(spec->path, "dev.land.submit") && !strcmp(key, "precheck_budget_ms")) {
-        out->type = JSON_INT; out->minimum = 180000; out->maximum = 720000; return true;
-    }
-    if (!strcmp(spec->path, "dev.land.submit") && !strcmp(key, "engine_attempts")) {
-        out->type = JSON_ARR;
-        out->object_items = true;
-        out->allows_string = true;
-        out->min_items = 1;
-        out->max_items = 3;
-        out->max_bytes = 1023;
-        return true;
-    }
-    return command_registry_land_decision_descriptor(spec, key, out);
-}
-
 /* Leaf-scoped descriptor specials that predate the general tables below. */
 static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
                                        const char *key,
@@ -1388,7 +1358,7 @@ bool zcl_command_registry_input_descriptor(
     memset(out, 0, sizeof(*out));
     if (!cr_descriptor_declared(spec, key)) return false;
     if (cr_leaf_special_descriptor(spec, key, out)) return true;
-    if (cr_dev_control_descriptor(spec, key, out)) return true;
+    if (command_registry_dev_control_descriptor(spec, key, out)) return true;
     if (!strcmp(spec->path, "fleet.board.list") && !strcmp(key, "before_created_at")) {
         out->type = JSON_INT; out->minimum = 1; out->maximum = INT64_MAX; return true;
     }
