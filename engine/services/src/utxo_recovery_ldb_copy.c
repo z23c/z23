@@ -12,6 +12,7 @@
 
 #include "utxo_recovery_internal.h"
 #if !defined(_WIN32)
+#include "base/safe_alloc.h"
 #include "util/log_macros.h"
 #include "util/file_tree_ops.h"
 
@@ -27,20 +28,70 @@
 #include <unistd.h>
 #endif
 
-/* FNV-1a signature over (name, size, mtime_ns) of every entry in a
- * LevelDB directory. Two equal signatures taken around a copy prove no
- * file changed while the copy ran — i.e. the copy is a point-in-time
- * image. A partial census is never a signature: every path and stat must be
- * representable, and the directory stream must reach a clean EOF. */
+/* FNV-1a signature over sorted (name, size, mtime_ns) entries. A partial
+ * census is never a signature: every path, stat and allocation must succeed,
+ * and the directory stream must reach a clean EOF. */
 #if !defined(_WIN32)
+struct chainstate_entry {
+    char *name;
+    uint64_t fields[3];
+};
+
+static bool chainstate_add_entry(struct chainstate_entry **entries, size_t *count,
+                                 size_t *capacity, const char *path, const char *name)
+{
+    char fp[1400];
+    int n = snprintf(fp, sizeof fp, "%s/%s", path, name);
+    struct stat st;
+    if (n <= 0 || (size_t)n >= sizeof fp || stat(fp, &st) != 0)
+        return false;
+    if (*count == *capacity) {
+        if (*capacity > SIZE_MAX / 2 / sizeof(**entries)) return false;
+        size_t next_capacity = *capacity ? *capacity * 2 : 16;
+        struct chainstate_entry *next = zcl_realloc(*entries,
+            next_capacity * sizeof(**entries), "chainstate_census_entries");
+        if (!next) return false;
+        *entries = next;
+        *capacity = next_capacity;
+    }
+    struct chainstate_entry *e = &(*entries)[*count];
+    e->name = zcl_strdup(name, "chainstate_census_name");
+    if (!e->name) return false;
+    e->fields[0] = (uint64_t)st.st_size;
+    e->fields[1] = (uint64_t)st.st_mtim.tv_sec;
+    e->fields[2] = (uint64_t)st.st_mtim.tv_nsec;
+    (*count)++;
+    return true;
+}
+
+static int chainstate_entry_cmp(const void *a, const void *b)
+{
+    const struct chainstate_entry *x = a, *y = b;
+    return strcmp(x->name, y->name);
+}
+
+static uint64_t chainstate_hash_entries(const struct chainstate_entry *entries, size_t count)
+{
+    uint64_t sig = 14695981039346656037ULL;
+    for (size_t j = 0; j < count; j++) {
+        const char *c = entries[j].name;
+        while (*c) { sig ^= (uint8_t)*c++; sig *= 1099511628211ULL; }
+        const uint8_t *b = (const uint8_t *)entries[j].fields;
+        for (size_t i = 0; i < sizeof(entries[j].fields); i++) {
+            sig ^= b[i];
+            sig *= 1099511628211ULL;
+        }
+    }
+    return sig;
+}
+
 static bool chainstate_dir_signature(const char *path, uint64_t *out)
 {
-    if (!out)
-        return false;
+    if (!out) return false;
     DIR *d = opendir(path);
-    if (!d)
-        return false;
-    uint64_t sig = 14695981039346656037ULL;
+    if (!d) return false;
+    struct chainstate_entry *entries = NULL;
+    size_t count = 0, capacity = 0;
     bool ok = true;
     for (;;) {
         errno = 0;
@@ -51,32 +102,19 @@ static bool chainstate_dir_signature(const char *path, uint64_t *out)
         }
         if (e->d_name[0] == '.')
             continue;
-        char fp[1400];
-        int n = snprintf(fp, sizeof(fp), "%s/%s", path, e->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(fp)) {
+        if (!chainstate_add_entry(&entries, &count, &capacity, path, e->d_name)) {
             ok = false;
             break;
-        }
-        struct stat st;
-        if (stat(fp, &st) != 0) {
-            ok = false;
-            break;
-        }
-        const char *c = e->d_name;
-        while (*c) { sig ^= (uint8_t)*c++; sig *= 1099511628211ULL; }
-        uint64_t fields[3] = { (uint64_t)st.st_size,
-                               (uint64_t)st.st_mtim.tv_sec,
-                               (uint64_t)st.st_mtim.tv_nsec };
-        const uint8_t *b = (const uint8_t *)fields;
-        for (size_t i = 0; i < sizeof(fields); i++) {
-            sig ^= b[i];
-            sig *= 1099511628211ULL;
         }
     }
     if (closedir(d) != 0)
         ok = false;
-    if (ok)
-        *out = sig;
+    if (ok) {
+        if (count > 1) qsort(entries, count, sizeof(*entries), chainstate_entry_cmp);
+        *out = chainstate_hash_entries(entries, count);
+    }
+    for (size_t i = 0; i < count; i++) free(entries[i].name);
+    free(entries);
     return ok;
 }
 
@@ -142,7 +180,7 @@ struct zcl_result utxo_recovery_copy_chainstate_stable(const char *cs_path,
          * return code — (1) the source did not change during the copy
          * (point-in-time, which no copy return can attest), and (2) the
          * destination is a COMPLETE image of it. chainstate_dir_signature
-         * folds (name,size,mtime_ns) over every entry, so dest_sig == source
+         * folds sorted (name,size,mtime_ns) over every entry, so dest_sig == source
          * sig only when the copy preserved mtime_ns exactly (what PRESERVE_TIMES
          * guarantees, matching the old `cp -a`); a torn/failed copy (vanished
          * SST, disk-full) does not match. The copy's own error return is still
