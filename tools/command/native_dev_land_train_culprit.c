@@ -4,10 +4,10 @@
  *          (cp_log_paths, the same filters drop_culprit() applies: no
  *          compiler command lines, no selftest lines, no shared ratchet
  *          files); each path is then mapped to the members whose own commits
- *          changed it. A mapping is returned only when it is unambiguous;
- *          every other failure (no path, a path no member touched, a
- *          truncated body, a printed fix, more than half the train) answers
- *          zero and the caller keeps halving the stack as before. */
+ *          changed it. Paths no member touched are skipped: a failure can
+ *          name an unchanged registry alongside the offending file. No named
+ *          member, a truncated body, a printed fix or more than half the
+ *          train named answers zero and the caller halves the stack as before. */
 
 #include "command/native_dev_land_internal.h"
 #include "command/native_dev_batch_culprit.h"
@@ -77,7 +77,7 @@ size_t dl_train_culprits(const char *wt, char *detail, const char *const from[],
     ok = cp_log_paths(&body, false, &paths) && paths.n > 0 &&
          paths.n <= DL_CULPRIT_PATHS;
     for (size_t i = 0; ok && i < paths.n; i++)
-        ok = dl_culprit_mark(wt, from, to, n, paths.v[i], out);
+        (void)dl_culprit_mark(wt, from, to, n, paths.v[i], out);
     cp_set_free(&paths);
     for (size_t i = 0; ok && i < n; i++)
         count += out->hit[i];

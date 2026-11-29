@@ -236,11 +236,83 @@ _test_next:;
     return failures;
 }
 
+static int test_dev_land_train_culprit_unowned_with_owner(void)
+{
+    static const struct dlx_cu_case k = {
+        "cu_mixed", "has \"$1\" f2.txt && note \"a_registry.def lacks f2.txt\"",
+        "started", 6, 2, "2", -1, 0
+    };
+    int failures = 0;
+    TEST("land: an unowned path does not hide the named member") {
+        char land[1200], path[1400], text[262144];
+        size_t len = 0;
+        ASSERT(dlx_cu_case_run(&k));
+        dlx_landdir(land, sizeof(land));
+        (void)snprintf(path, sizeof(path), "%s/queue.jsonl", land);
+        ASSERT(dlx_slurp(path, text, sizeof(text) - 1, &len));
+        text[len] = '\0';
+        ASSERT(strstr(text, "dropped from the train: lint gate lint-fixture names f2.txt; proves alone next"));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_train_culprit_only_unowned(void)
+{
+    static const struct dlx_cu_case k = {
+        "cu_only_unowned", "has \"$1\" f4.txt && note \"a_registry.def is wrong\"",
+        "started", 1, 3, "", -1, 0
+    };
+    int failures = 0;
+    TEST("land: only an unowned path still halves the stack") {
+        ASSERT(dlx_cu_case_run(&k));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_train_culprit_one_owner(void)
+{
+    static const struct dlx_cu_case k = {
+        "cu_one_owner", "has \"$1\" f2.txt && note \"f2.txt is wrong\"",
+        "started", 6, 2, "2", -1, 0
+    };
+    int failures = 0;
+    TEST("land: one owned path still drops exactly its member") {
+        ASSERT(dlx_cu_case_run(&k));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_dev_land_train_culprit_most_with_unowned(void)
+{
+    static const struct dlx_cu_case k = {
+        "cu_most_unowned", "has \"$1\" f6.txt && note \"a_registry.def is wrong\"\n"
+        "for n in 2 3 4 5 6; do has \"$1\" f$n.txt && note \"f$n.txt is wrong\"; done",
+        "started", 0, 4, "2", -1, 0
+    };
+    int failures = 0;
+    TEST("land: unowned paths do not bypass the more-than-half guard") {
+        ASSERT(dlx_cu_case_run(&k));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_dev_land_train_culprit_cases(void)
 {
     int failures = 0;
     failures += test_dev_land_train_culprit_drops_named_rows();
     failures += test_dev_land_train_culprit_halves_when_unnamed();
+    failures += test_dev_land_train_culprit_unowned_with_owner();
+    failures += test_dev_land_train_culprit_only_unowned();
+    failures += test_dev_land_train_culprit_one_owner();
+    failures += test_dev_land_train_culprit_most_with_unowned();
     return failures;
 }
 
