@@ -803,6 +803,11 @@ static int gw_t_handshake(void)
             ASSERT(strstr(credential, "caller.sender") != NULL);
             ASSERT(strstr(credential, "agent label") != NULL);
         }
+        const struct json_value *send_schema = json_get(json_at(tools, 1), "inputSchema");
+        const struct json_value *ready = json_get(json_get(send_schema, "properties"), "require_ready");
+        ASSERT_STR_EQ(json_get_str(json_get(ready, "type")), "boolean");
+        ASSERT_EQ(json_size(json_get(send_schema, "required")), 1);
+        ASSERT_STR_EQ(json_get_str(json_at(json_get(send_schema, "required"), 0)), "items");
         const struct json_value *mailbox = json_at(tools, 7);
         const struct json_value *mb_schema = json_get(mailbox, "inputSchema");
         ASSERT_EQ(json_size(json_get(mb_schema, "required")), 1);
@@ -2838,6 +2843,28 @@ _test_next:;
     return failures;
 }
 
+/* Exercise the real gateway and node using an unseen isolated recipient. */
+static bool gw_ready_send_cases(const char *grant)
+{
+    static const char *const fields[] = {",\"require_ready\":true", ",\"require_ready\":false", ""};
+    static const char *const expected[] = {"RECIPIENT_NOT_READY", "queued", "queued"};
+    char args[1024];
+    for (size_t i = 0; i < 3; ++i) {
+        int n = snprintf(args, sizeof(args),
+            "{\"grant\":\"%s\",\"from\":\"" GW_LIFE_FROM "\"%s,\"items\":[{\"to\":\"gw-ready-unseen\",\"body\":\"local fixture\",\"ref\":\"gw-ready-%zu\",\"idempotency_key\":\"gw-ready-key-%zu\"}]}",
+            grant, fields[i], i, i);
+        if (n <= 0 || (size_t)n >= sizeof(args)) return false;
+        int status = 0;
+        char *body = gw_tool("steer_send", args, 840 + (int)i, &status);
+        bool ok = body && status == 200 && gw_body_has(body, "\"isError\":false") &&
+            gw_body_has(body, expected[i]) &&
+            gw_body_has(body, i == 0 ? "accepted\\\":0" : "accepted\\\":1");
+        free(body);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static int gw_t_life_send_ack(void)
 {
     int failures = 0;
@@ -2848,6 +2875,7 @@ static int gw_t_life_send_ack(void)
         int st = 0, sn;
         long long seq;
         ASSERT(gw_mint(node, "brief,send,evidence", g_life_gid));
+        ASSERT(gw_ready_send_cases(g_life_gid));
         sn = snprintf(args, sizeof(args),
             "{\"grant\":\"%s\",\"from\":\"" GW_LIFE_FROM "\",\"items\":[{\"to\":\"" GW_LIFE_TO "\",\"body\":\"receipt\",\"ref\":\"" GW_LIFE_REF "\",\"kind\":\"result\",\"idempotency_key\":\"bad-disposition\",\"disposition\":{\"read\":true,\"state\":\"DEFERRED\"}}]}",
             g_life_gid);
