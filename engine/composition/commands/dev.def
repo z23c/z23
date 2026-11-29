@@ -2690,7 +2690,7 @@ ZCL_COMMAND_DEV_READ(
     "outcomes overrides the ledger path and now the clock, for fixtures. "
     "It reads only and writes nothing.", 32768,
     "land,stats,throughput,slot,failure,percentile,measure",
-    "zcl.land_stats_input.v1", "zcl.land_stats.v1", "hours,now,outcomes", "",
+    "zcl.land_stats_input.v1", "zcl.land_stats.v1", "hours,now,outcomes,attempts", "",
     "z23-dev dev land stats --hours=168", ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
     ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,

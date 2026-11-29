@@ -10,6 +10,7 @@
 #include "config/command_catalog.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
+#include "platform/directory_compat.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,8 @@
 #define DLS_D1 1794614400LL  /* 2026-11-14T00:00:00Z */
 #define DLS_D2 1794700800LL  /* 2026-11-15T00:00:00Z */
 #define DLS_NOW 1794744000LL /* 2026-11-15T12:00:00Z */
+
+static char dls_attempts[600];
 
 struct dls_call {
     struct json_value input;
@@ -31,6 +34,7 @@ static void dls_run(struct dls_call *c, const char *ledger, long long hours)
     json_init(&c->input);
     json_set_object(&c->input);
     (void)json_push_kv_str(&c->input, "outcomes", ledger);
+    (void)json_push_kv_str(&c->input, "attempts", dls_attempts);
     (void)json_push_kv_int(&c->input, "now", DLS_NOW);
     if (hours > 0)
         (void)json_push_kv_int(&c->input, "hours", hours);
@@ -347,13 +351,176 @@ _test_next:;
     return failures;
 }
 
+static void dls_attempt_fixture(const char *root, const char *name, const char *phases)
+{
+    char dir[800], path[900];
+    (void)snprintf(dir, sizeof(dir), "%s/%s", root, name);
+    if (platform_directory_create(dir, 0700) != 0)
+        abort();
+    (void)snprintf(path, sizeof(path), "%s/phases.txt", dir);
+    FILE *f = fopen(path, "wb");
+    if (!f || fputs(phases, f) < 0 || fclose(f) != 0)
+        abort();
+}
+
+static void dls_v2_fixture(const char *path, bool missing)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        abort();
+    for (int i = 0; i < 5; i++) {
+        const char *notes[] = {"retry", "solo1", "solo2", "solo3", "solo4"};
+        const char *ts = i == 3 ? "2026-11-15T02:00:00Z" : "2026-11-15T01:00:00Z";
+        const char *local = i < 3 ? "a" : i == 3 ? "b" : "c";
+        (void)fputs("{\"state\":\"landed\",", f);
+        if (i != 4)
+            (void)fprintf(f, "\"ts\":\"%s\",", ts);
+        (void)fprintf(f, "\"started\":%lld,"
+                      "\"terminal_recorded_at\":%lld,\"local\":\"%s\",\"base\":\"base\","
+                      "\"train_group\":\"%s\",\"note\":\"%s\"}\n",
+                      DLS_D2 + 3610 + 10 * i, DLS_NOW, local,
+                      i < 3 ? "train" : "", notes[i]);
+    }
+    (void)fprintf(f, "{\"state\":\"failed\",\"terminal_recorded_at\":%lld,"
+                  "\"note\":\"retry\"}\n", DLS_NOW);
+    if (missing)
+        (void)fprintf(f, "{\"state\":\"landed\",\"terminal_recorded_at\":%lld,"
+                      "\"local\":\"absent\",\"base\":\"base\"}\n", DLS_NOW);
+    if (fclose(f) != 0)
+        abort();
+}
+
+static int dls_v2_happy(const char *ledger)
+{
+    int failures = 0;
+    struct dls_call c;
+    TEST("land.stats: queue wait, proof cost, trains and retry notes") {
+        dls_run(&c, ledger, 24);
+        const struct json_value *q = dls_sub(&c, "queue_wait");
+        const struct json_value *a = dls_sub(&c, "attempts");
+        const struct json_value *p = dls_sub(&c, "proof_steps");
+        const struct json_value *t = dls_sub(&c, "trains");
+        const struct json_value *n = dls_sub(&c, "notes");
+        ASSERT_EQ(dls_int(q, "rows"), 3);
+        ASSERT_EQ(dls_int(q, "median_s"), 20);
+        ASSERT_EQ(dls_int(q, "p90_s"), 30);
+        ASSERT(dls_flag(a, "readable"));
+        ASSERT_EQ(dls_int(a, "found"), 5);
+        ASSERT_EQ(dls_int(a, "missing"), 0);
+        ASSERT_EQ((int)json_size(p), 5);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(p, 0), "step")), "alpha");
+        ASSERT_EQ(dls_int(json_at(p, 0), "rows"), 4);
+        ASSERT(json_get_real(json_get(json_at(p, 0), "elapsed_s")) == 6.5);
+        ASSERT(json_get_real(json_get(json_at(p, 0), "cpu_s")) == 2.5);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(p, 1), "step")), "beta");
+        ASSERT_EQ(dls_int(json_at(p, 1), "rows"), 5);
+        ASSERT(json_get_real(json_get(json_at(p, 1), "elapsed_s")) == 4.0);
+        ASSERT(json_get_real(json_get(json_at(p, 1), "cpu_s")) == 1.5);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(p, 2), "step")), "gamma");
+        ASSERT_EQ(dls_int(json_at(p, 2), "rows"), 1);
+        ASSERT(json_get_real(json_get(json_at(p, 2), "elapsed_s")) == 3.0);
+        ASSERT(json_get_real(json_get(json_at(p, 2), "cpu_s")) == 2.0);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(p, 3), "step")), "delta");
+        ASSERT_EQ(dls_int(json_at(p, 3), "rows"), 3);
+        ASSERT(json_get_real(json_get(json_at(p, 3), "elapsed_s")) == 0.3);
+        ASSERT(json_get_real(json_get(json_at(p, 3), "cpu_s")) == 0.3);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(p, 4), "step")), "epsilon");
+        ASSERT_EQ(dls_int(json_at(p, 4), "rows"), 2);
+        ASSERT(json_get_real(json_get(json_at(p, 4), "elapsed_s")) == 0.3);
+        ASSERT(json_get_real(json_get(json_at(p, 4), "cpu_s")) == 0.3);
+        ASSERT_EQ(dls_int(t, "proofs"), 3);
+        ASSERT_EQ(dls_int(t, "rows"), 5);
+        ASSERT_EQ(dls_int(t, "median_rows_per_proof"), 1);
+        ASSERT_EQ(dls_int(t, "max_rows_per_proof"), 3);
+        ASSERT_EQ(dls_int(n, "distinct"), 5);
+        ASSERT_EQ(dls_int(n, "repeated"), 1);
+        ASSERT_EQ(dls_int(n, "rows_in_repeated"), 2);
+        const char *screen = json_get_str(dls_sub(&c, "screen"));
+        ASSERT(strstr(screen, "queue wait: median 20 s, p90 30 s, 3 row(s)\n") != NULL);
+        ASSERT(strstr(screen, "proof steps: alpha 1.300 s/attempt beta 0.800 s/attempt "
+                      "gamma 0.600 s/attempt; attempts missing: 0\n") != NULL);
+        ASSERT(strstr(screen, "trains: 3 proofs, 5 rows, max 3 per proof\n") != NULL);
+        ASSERT(strstr(screen, "resubmits: 1 repeated notes, 2 rows\n") != NULL);
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dls_v2_registry(const char *ledger)
+{
+    int failures = 0;
+    struct dls_call c;
+    TEST("land.stats: fixture attempts override is accepted by the registry") {
+        char why[256];
+        dls_run(&c, ledger, 24);
+        ASSERT(zcl_command_registry_input_validate(c.request.spec, &c.input, why, sizeof(why)));
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dls_v2_missing(const char *ledger)
+{
+    int failures = 0;
+    struct dls_call c;
+    TEST("land.stats: missing attempt excluded from proof costs") {
+        dls_run(&c, ledger, 24);
+        ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "found"), 5);
+        ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "missing"), 1);
+        ASSERT_EQ(dls_int(json_at(dls_sub(&c, "proof_steps"), 0), "rows"), 4);
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int dls_v2_unreadable(const char *ledger, const char *dir)
+{
+    int failures = 0;
+    struct dls_call c;
+    TEST("land.stats: unreadable attempts are unknown, not zero cost") {
+        (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s/absent", dir);
+        dls_run(&c, ledger, 24);
+        ASSERT(!dls_flag(dls_sub(&c, "attempts"), "readable"));
+        ASSERT(dls_sub(&c, "proof_steps") != NULL);
+        ASSERT_EQ((int)dls_sub(&c, "proof_steps")->type, (int)JSON_NULL);
+        ASSERT(strstr(json_get_str(dls_sub(&c, "screen")),
+                      "proof steps: attempts directory unreadable") != NULL);
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_land_stats(void);
 int test_land_stats(void)
 {
     int failures = 0;
-    char dir[512], ledger[600];
+    char dir[512], ledger[600], v2[600];
     test_make_tmpdir(dir, sizeof(dir), "land_stats", "rig");
+    (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s/attempts", dir);
+    if (platform_directory_create(dls_attempts, 0700) != 0)
+        abort();
+    dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
+                        "step=alpha elapsed_ms=1500 cpu_user_us=300000 cpu_system_us=200000\n"
+                        "step=beta elapsed_ms=1000 cpu_user_us=200000 cpu_system_us=50000\n"
+                        "step=delta elapsed_ms=100 cpu_user_us=100000 cpu_system_us=0\n");
+    dls_attempt_fixture(dls_attempts, "b-base.BBBBBB",
+                        "step=alpha elapsed_ms=2000 cpu_user_us=500000 cpu_system_us=500000\n"
+                        "step=beta elapsed_ms=500 cpu_user_us=300000 cpu_system_us=200000\n"
+                        "step=epsilon elapsed_ms=100 cpu_user_us=100000 cpu_system_us=0\n");
+    dls_attempt_fixture(dls_attempts, "c-base.CCCCCC",
+                        "step=gamma elapsed_ms=3000 cpu_user_us=1000000 cpu_system_us=1000000\n"
+                        "step=beta elapsed_ms=500 cpu_user_us=200000 cpu_system_us=50000\n"
+                        "step=epsilon elapsed_ms=200 cpu_user_us=200000 cpu_system_us=0\n");
     (void)snprintf(ledger, sizeof(ledger), "%s/outcomes.jsonl", dir);
+    (void)snprintf(v2, sizeof(v2), "%s/v2.jsonl", dir);
     dls_fixture(ledger);
     failures += dls_totals_case(ledger);
     failures += dls_window_case(ledger);
@@ -361,6 +528,12 @@ int test_land_stats(void)
     failures += dls_boundaries_case(dir);
     failures += dls_rows_cap_case(dir);
     failures += dls_cap_case(dir, ledger);
+    dls_v2_fixture(v2, false);
+    failures += dls_v2_happy(v2);
+    failures += dls_v2_registry(v2);
+    dls_v2_fixture(v2, true);
+    failures += dls_v2_missing(v2);
+    failures += dls_v2_unreadable(v2, dir);
     if (failures == 0)
         printf("test_land_stats: all passed\n");
     else
