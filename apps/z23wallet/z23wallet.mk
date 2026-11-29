@@ -80,7 +80,7 @@ Z23WALLET_LTO_OBJECT_FLAG := -Wl,-object_path_lto,$(Z23WALLET_OBJ_DIR)/lto.o
 Z23WALLET_PROFILE_LDFLAGS += -flto -Wl,-dead_strip $(Z23WALLET_LTO_OBJECT_FLAG)
 else
 Z23WALLET_PROFILE_CFLAGS += -flto=auto -fPIE -fstack-clash-protection -fcf-protection=full
-Z23WALLET_PROFILE_LDFLAGS += -flto=auto -Wl,--gc-sections -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
+Z23WALLET_PROFILE_LDFLAGS += $(ZCL_LINUX_CLANG_LINKER) -flto=auto -Wl,--gc-sections -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
 endif
 else ifeq ($(Z23WALLET_PROFILE),dev)
 Z23WALLET_OPT := -O2
