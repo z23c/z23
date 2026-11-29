@@ -61,6 +61,7 @@ struct pmt_world {
     int64_t true_ms;
     int64_t offset[2];
     int64_t peer_clock_step;
+    int64_t sender_rtt_delay;
     int side;
     bool with_board;
     int board_shape;        /* 0 well-formed, 1 short post, 2 upper-case post,
@@ -293,7 +294,7 @@ static void pmt_pump(void *ctx)
     if (g_w.use_since)
         pmt_keep_cursor(&c);
     pmt_end(&c);
-    g_w.true_ms += 20; /* B -> A */
+    g_w.true_ms += 20 + g_w.sender_rtt_delay; /* B -> A */
     const char *saved_alias = g_w.alias_from;
     if (idx == g_w.invalid_index) g_w.alias_from = "wrongx";
     pmt_carry(PMT_SIDE_B, PMT_SIDE_A, "node-a",
@@ -558,6 +559,35 @@ static void pmt_run_full(struct pmt_call *c, const char *tag, int64_t offset_b,
     pmt_send(c, probes, 0, timeout_ms);
 }
 
+static int pmt_round_trip_threshold(void)
+{
+    int failures = 0;
+    struct pmt_call a;
+    TEST("probe: sender round-trip threshold counts valid echoes") {
+        pmt_run_full(&a, "rtt-baseline", 0, true, true, -1, 1, 2000);
+        ASSERT(pmt_ok(&a));
+        int64_t baseline = pmt_sample_int(&a, 0, "round_trip_ms");
+        ASSERT(baseline >= 0 && baseline < 4999);
+        pmt_end(&a);
+        for (int i = 0; i < 3; i++) {
+            pmt_world("rtt-boundary", 0, true, true, -1);
+            pmt_prime_echo();
+            g_w.sender_rtt_delay = 4999 + i - baseline;
+            pmt_send(&a, 1, 0, 2000);
+            ASSERT(pmt_ok(&a));
+            ASSERT_EQ(pmt_sample_int(&a, 0, "round_trip_ms"), 4999 + i);
+            ASSERT_EQ(pmt_int(&a, "round_trip_under_5000ms"), i == 0 ? 1 : 0);
+            ASSERT_EQ(pmt_int(&a, "round_trip_at_least_5000ms"), i == 0 ? 0 : 1);
+            ASSERT_STR_EQ(pmt_pct_overall(&a), "refused");
+            pmt_end(&a);
+        }
+        PASS();
+    }
+
+_test_next:;
+    return failures;
+}
+
 int test_agent_mail_latency_probe(void);
 int test_agent_mail_latency_probe(void)
 {
@@ -668,6 +698,8 @@ int test_agent_mail_latency_probe(void)
         ASSERT_EQ(pmt_int(&a, "missing"), (int64_t)1);
         ASSERT_EQ(pmt_int(&a, "invalid"), (int64_t)1);
         ASSERT_EQ(pmt_int(&a, "valid"), (int64_t)18);
+        ASSERT_EQ(pmt_int(&a, "round_trip_under_5000ms") +
+                  pmt_int(&a, "round_trip_at_least_5000ms"), (int64_t)18);
         ASSERT_STR_EQ(pmt_pct_status(&a, "p90"), "ok");
         ASSERT_STR_EQ(pmt_pct_status(&a, "p95"), "missing");
         ASSERT_STR_EQ(pmt_pct_status(&a, "p95_round_trip"), "missing");
@@ -996,6 +1028,7 @@ int test_agent_mail_latency_probe(void)
 
 _test_next:;
     json_free(&envelope);
+    failures += pmt_round_trip_threshold();
     pmt_isolate_end();
     if (failures == 0)
         printf("test_agent_mail_latency_probe: all passed\n");

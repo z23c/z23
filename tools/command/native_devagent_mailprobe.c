@@ -69,7 +69,8 @@
  * no valid sample.
  *
  * REPORT. Every sample (ref, t1..t4, state, reason, legs), counts sent,
- * echoed, valid, missing, invalid, and p50, p90, p95, p99 and max of one_way_ms.
+ * echoed, valid, missing, invalid, sender round trips under/at least 5000 ms,
+ * and p50, p90, p95, p99 and max of one_way_ms.
  * The percentile rule is nearest-rank over the SENT population with missing
  * and invalid samples sorted last: a percentile whose rank falls past the
  * valid samples is the string "missing", never dropped from the population
@@ -1136,8 +1137,17 @@ static const char *pm_transport(const struct pm_send *st)
     return "mixed";
 }
 
+/* The sorted sender-clock round trips contain only valid echoed samples. */
+static bool pm_rtt_threshold_json(struct json_value *data, const int64_t *rtt, unsigned nvalid)
+{
+    unsigned under = 0;
+    while (under < nvalid && rtt[under] < 5000) under++;
+    return json_push_kv_int(data, "round_trip_under_5000ms", under) &&
+           json_push_kv_int(data, "round_trip_at_least_5000ms", nvalid - under);
+}
+
 static bool pm_counts_json(struct json_value *data, const struct pm_send *st,
-                           unsigned nvalid, unsigned over_1s)
+                           unsigned nvalid, unsigned over_1s, const int64_t *rtt)
 {
     unsigned invalid = st->seen - nvalid;
     return json_push_kv_int(data, "sent", st->posted) &&
@@ -1149,7 +1159,8 @@ static bool pm_counts_json(struct json_value *data, const struct pm_send *st,
            json_push_kv_int(data, "echo_from_not_peer", st->name_mismatch) &&
            json_push_kv_int(data, "echo_wrong_stream", st->wrong_stream) &&
            json_push_kv_int(data, "one_way_over_1000ms", over_1s) &&
-           json_push_kv_int(data, "min_samples", PM_MIN_SAMPLES);
+           json_push_kv_int(data, "min_samples", PM_MIN_SAMPLES) &&
+           pm_rtt_threshold_json(data, rtt, nvalid);
 }
 
 /* The fixed explanatory strings of the report. */
@@ -1238,7 +1249,7 @@ static bool pm_send_report(struct pm_send *st, struct zcl_command_reply *reply)
          json_push_kv_str(&reply->data, "transport", pm_transport(st)) &&
          json_push_kv_str(&reply->data, "first_post_delivery", st->delivery) &&
          pm_report_notes(&reply->data) &&
-         pm_counts_json(&reply->data, st, nvalid, over_1s) &&
+         pm_counts_json(&reply->data, st, nvalid, over_1s, rtt) &&
          pm_percentiles_json(&reply->data, sorted, rtt, nvalid, st->posted) &&
          json_push_kv(&reply->data, "samples", &arr);
     json_free(&arr);
