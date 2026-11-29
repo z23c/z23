@@ -111,9 +111,25 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
     case ZW_MENU_EDIT:
         gui_dialog(t, "menu_edit_pop", "", "menu.close");
         menu_item(t, "me_book", "Address book", "menu.book", true);
-        menu_item(t, "me_settings", "Settings\xE2\x80\xA6 (coming)", "menu.none", false);
+        menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
         gui_end(t);
         break;
+    case ZW_MENU_CONNECTION: {
+        bool research = m->requested == ZW_PROFILE_RELEASE2;
+        gui_dialog(t, "connection", "Wallet connection", "menu.close");
+        gui_attr(t, GUI_A_W, 480);
+        gui_text(t, "connection_current", GS_BODY, research ? "Current connection: Ironwood Release2 testnet"
+                                                            : "Current connection: ordinary wallet");
+        gui_text(t, "connection_info", GS_MUTED, "Ironwood Release2 is read-only. Sending and Sapling migration are unavailable.");
+        gui_flag(t, GUI_F_WRAP);
+        gui_text(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
+        gui_flag(t, GUI_F_WRAP);
+        gui_button(t, "connection_switch", GS_BUTTON_PRIMARY, research ? "Return to ordinary wallet"
+                                                                       : "Try Ironwood Release2 testnet", "connection.switch");
+        gui_button(t, "connection_cancel", GS_BUTTON, "Cancel", "menu.close");
+        gui_end(t);
+        break;
+    }
     case ZW_MENU_HELP:
         gui_dialog(t, "menu_help_pop", "", "menu.close");
         menu_item(t, "mh_about", "About", "help.about", true);
@@ -193,6 +209,8 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_W, 2);
     if (m->msg[0]) gui_text_bind(t, "status_msg", GS_STATUS_MSG, "status.msg");
     gui_spacer(t, 1);
+    if (m->requested == ZW_PROFILE_RELEASE2)
+        gui_text(t, "status_release2", GS_STATUS_LABEL, "Selected: Ironwood Release2 testnet (read-only)");
     gui_text_bind(t, "status_label", GS_STATUS_LABEL, "status.label");
     gui_box(t, "status_icon", GUI_COL, status_icon(m));
     gui_attr(t, GUI_A_W, 16);

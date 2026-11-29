@@ -29,6 +29,7 @@ struct zw_mock {
     volatile bool stop;
     unsigned count;
     char stop_method[48];
+    struct { char name[48]; unsigned n; } calls[32]; /* requests per method, never capped by seen */
     char seen[SEEN_CAP];
     pthread_mutex_t mu;
     pthread_cond_t hold_cv;
@@ -244,6 +245,17 @@ static void reply_method(struct zw_mock *m, platform_socket_t c, const char *met
     if (!strcmp(method, m->stop_method)) stop_listening(m);
 }
 
+static void count_call(struct zw_mock *m, const char *method)
+{
+    if (!method[0]) return;
+    pthread_mutex_lock(&m->mu);
+    for (size_t i = 0; i < sizeof(m->calls) / sizeof(m->calls[0]); i++) {
+        if (!m->calls[i].name[0]) snprintf(m->calls[i].name, sizeof(m->calls[i].name), "%s", method);
+        if (!strcmp(m->calls[i].name, method)) { m->calls[i].n++; break; }
+    }
+    pthread_mutex_unlock(&m->mu);
+}
+
 static void serve_one(struct zw_mock *m, platform_socket_t c)
 {
     char req[16384]; /* a send with three memos is about 4 KiB */
@@ -271,6 +283,7 @@ static void serve_one(struct zw_mock *m, platform_socket_t c)
     const char *mk = strstr(req, "\"method\":\"");
     char method[64] = "";
     if (mk) sscanf(mk + 10, "%63[^\"]", method);
+    count_call(m, method);
     reply_method(m, c, method);
 }
 
@@ -349,6 +362,16 @@ void zw_mock_stop_after(struct zw_mock *m, const char *method)
 unsigned zw_mock_request_count(const struct zw_mock *m) { return m->count; }
 
 bool zw_mock_saw(const struct zw_mock *m, const char *needle) { return strstr(m->seen, needle) != NULL; }
+
+unsigned zw_mock_calls(struct zw_mock *m, const char *method)
+{
+    unsigned n = 0;
+    pthread_mutex_lock(&m->mu);
+    for (size_t i = 0; i < sizeof(m->calls) / sizeof(m->calls[0]); i++)
+        if (!strcmp(m->calls[i].name, method)) n = m->calls[i].n;
+    pthread_mutex_unlock(&m->mu);
+    return n;
+}
 
 void zw_mock_set_auth(struct zw_mock *m, const char *userpass)
 {

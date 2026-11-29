@@ -10,14 +10,12 @@
 
 #include "zw.h"
 
-/* R5: the only calls ever sent to a legacy zclassicd: the reads, plus exactly
- * the three calls beta13's Send makes (z_sendmany, sent only by the send
- * runner after the confirm dialog, and its two status reads). */
+/* Read-only calls permitted on legacy nodes. */
 static const char *const k_legacy_allow[] = {
     "getinfo", "getblockchaininfo", "getnetworkinfo", "getpeerinfo", "getnetworksolps",
     "getwalletinfo", "getwalletsummary", "z_gettotalbalance", "listunspent", "z_listunspent",
     "z_listaddresses", "getaddressesbyaccount", "listtransactions", "z_listreceivedbyaddress",
-    "gettransaction", "z_sendmany", "z_getoperationstatus", "z_listsendjournal",
+    "gettransaction",
 };
 
 bool zw_rpc_legacy_allowed(const char *method)
@@ -29,11 +27,32 @@ bool zw_rpc_legacy_allowed(const char *method)
 
 void zw_rpc_progress(struct zw_rpc *r) { atomic_store(&r->progress_ms, (long long)zw_monotonic_ms()); }
 
+static const char *const k_send_flow[] = { "z_sendmany", "z_getoperationstatus", "z_listsendjournal",
+                                           "getrawmempool" };
+
+bool zw_rpc_send_flow_method(const char *method)
+{
+    for (size_t i = 0; i < sizeof(k_send_flow) / sizeof(k_send_flow[0]); i++)
+        if (!strcmp(method, k_send_flow[i])) return true;
+    return false;
+}
+
+bool zw_rpc_send_flow_allowed(const char *method, bool may_send, bool send_flow)
+{
+    if (!strcmp(method, "z_sendmany")) return may_send;
+    return send_flow && zw_rpc_send_flow_method(method);
+}
+
 static void set_err(struct zw_rpc_error *e, enum zw_err kind, int code, const char *msg)
 {
     e->kind = kind;
     e->code = code;
     snprintf(e->message, sizeof(e->message), "%s", msg ? msg : "");
+}
+
+static bool release2_requested(const struct zw_rpc *r)
+{
+    return r->opt && r->opt->profile == ZW_PROFILE_RELEASE2;
 }
 
 /* One POST; a 401 re-reads the cookie once, but only when the cookie supplied
@@ -44,7 +63,7 @@ static enum zw_err post_with_auth_retry(struct zw_rpc *r, const char *body, size
     enum zw_err e = zw_http_post(&r->ep, body, len, reply, r->deadline_ms, status, &r->phase, r->cancel);
     zw_rpc_progress(r);
     if (e != ZW_OK || *status != 401) return e;
-    if (r->ep.cred_src != ZW_CRED_COOKIE) return ZW_ERR_AUTH;
+    if (release2_requested(r) || r->ep.cred_src != ZW_CRED_COOKIE) return ZW_ERR_AUTH;
     zw_log("rpc: 401, re-reading the cookie once");
     zw_buf_free(reply);
     if (zw_cookie_load(&r->ep))
@@ -121,13 +140,27 @@ static bool after_failure(struct zw_rpc *r, enum zw_err err, int fail_phase)
     return handover;
 }
 
+static bool release2_read_allowed(const char *method)
+{
+    return zw_rpc_legacy_allowed(method) || !strcmp(method, "walletsummary") ||
+           !strcmp(method, "wallethistory") || !strcmp(method, "getblockhash");
+}
+
 /* SEARCHING, a z_sendmany outside the send runner, or the client-side
  * refusal of a non-allowlisted zclassicd call. */
 static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_error *e)
 {
-    if (!strcmp(method, "z_sendmany") && !r->may_send) { /* only the send runner sends */
-        zw_log("rpc: refused z_sendmany outside the send runner");
-        set_err(e, ZW_ERR_RPC, 0, "z_sendmany is only sent from the confirm dialog");
+    if (release2_requested(r) && !release2_read_allowed(method)) {
+        set_err(e, ZW_ERR_RPC, 0, "The Release2 wallet connection supports reads only");
+        return ZW_ERR_RPC;
+    }
+    bool send_call = zw_rpc_send_flow_method(method);
+    if (send_call && !zw_rpc_send_flow_allowed(method, r->may_send, r->send_flow)) { /* no bytes leave */
+        char m[150];
+        snprintf(m, sizeof(m), "%.24s is not allowed against zclassicd (or any node) outside a payment confirmed in Send",
+                 method);
+        zw_log("rpc: refused %s outside the confirmed send flow", method);
+        set_err(e, ZW_ERR_RPC, 0, m);
         return ZW_ERR_RPC;
     }
     bool found = zw_rpc_ensure(r);
@@ -137,7 +170,16 @@ static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_
         set_err(e, ZW_ERR_SEARCHING, 0, "no node found");
         return ZW_ERR_SEARCHING;
     }
-    if (r->ep.profile == ZW_PROFILE_ZCLASSICD && !zw_rpc_legacy_allowed(method)) {
+    if (r->send_flow && (r->ep.profile != r->opt->profile || !r->opt->rpcport ||
+                         r->ep.port != r->opt->rpcport || !r->opt->datadir[0] ||
+                         strcmp(r->ep.datadir, r->opt->datadir))) {
+        zw_endpoint_wipe(&r->ep);
+        r->ep.valid = false;
+        atomic_store(&r->phase, ZW_PHASE_IDLE);
+        set_err(e, ZW_ERR_SEARCHING, 0, "the original payment endpoint is unavailable");
+        return ZW_ERR_SEARCHING;
+    }
+    if (r->ep.profile == ZW_PROFILE_ZCLASSICD && !send_call && !zw_rpc_legacy_allowed(method)) {
         char m[160];
         snprintf(m, sizeof(m), "%.64s is not allowed against zclassicd", method);
         zw_log("rpc: refused %s (not on the zclassicd allowlist)", method);
@@ -147,12 +189,9 @@ static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_
     return ZW_OK;
 }
 
-static enum zw_err rpc_call_once(struct zw_rpc *r, const char *method, const char *params_json,
-                             struct json_value *result, struct zw_rpc_error *e, bool *handover)
+static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *params_json,
+                            struct json_value *result, struct zw_rpc_error *e)
 {
-    set_err(e, ZW_OK, 0, "");
-    enum zw_err err = precheck(r, method, e);
-    if (err != ZW_OK) return err;
     const char *params = params_json ? params_json : "[]";
     size_t cap = strlen(params) + strlen(method) + 96; /* a send with memos is a few KiB */
     char *body = cap <= 65536 ? malloc(cap) : NULL;
@@ -164,13 +203,53 @@ static enum zw_err rpc_call_once(struct zw_rpc *r, const char *method, const cha
                      (unsigned)++r->next_id, method, params);
     struct zw_buf reply = {0};
     int status = 0;
-    err = post_with_auth_retry(r, body, (size_t)n, &reply, &status);
+    enum zw_err err = post_with_auth_retry(r, body, (size_t)n, &reply, &status);
     free(body);
     if (err == ZW_OK) {
         err = parse_envelope(method, &reply, result, e);
         if (err == ZW_ERR_BAD_REPLY && status == 403) err = ZW_ERR_AUTH;
     }
     zw_buf_free(&reply);
+    return err;
+}
+
+/* The release shares genesis with original Ironwood. Require both facts before
+ * each read, including after the authenticated loopback service restarts. */
+static enum zw_err verify_release2(struct zw_rpc *r, struct json_value *chain_result,
+                                   struct zw_rpc_error *e)
+{
+    static const char genesis[] = "0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7";
+    struct json_value info = {0}, hash = {0};
+    enum zw_err err = exchange(r, "getblockchaininfo", "[]", &info, e);
+    const struct json_value *chain = json_get(&info, "chain");
+    if (err == ZW_OK && (!chain || chain->type != JSON_STR || strcmp(json_get_str(chain), "ironwood-rel2")))
+        err = ZW_ERR_BAD_REPLY;
+    if (err == ZW_OK) {
+        err = exchange(r, "getblockhash", "[0]", &hash, e);
+        if (err == ZW_OK && (hash.type != JSON_STR || strcmp(json_get_str(&hash), genesis)))
+            err = ZW_ERR_BAD_REPLY;
+    }
+    if (err == ZW_ERR_BAD_REPLY) set_err(e, err, 0, "Expected the Ironwood Release2 chain and genesis");
+    if (err == ZW_OK && chain_result) {
+        json_free(chain_result);
+        *chain_result = info;
+        json_init(&info);
+    }
+    json_free(&hash);
+    json_free(&info);
+    return err;
+}
+
+static enum zw_err rpc_call_once(struct zw_rpc *r, const char *method, const char *params_json,
+                             struct json_value *result, struct zw_rpc_error *e, bool *handover)
+{
+    set_err(e, ZW_OK, 0, "");
+    enum zw_err err = precheck(r, method, e);
+    if (err != ZW_OK) return err;
+    bool release2 = release2_requested(r);
+    bool chain = release2 && !strcmp(method, "getblockchaininfo");
+    if (release2) err = verify_release2(r, chain ? result : NULL, e);
+    if (err == ZW_OK && !chain) err = exchange(r, method, params_json, result, e);
     int fail_phase = atomic_exchange(&r->phase, ZW_PHASE_IDLE);
     if (err != ZW_OK && e->kind == ZW_OK) set_err(e, err, 0, method);
     *handover = after_failure(r, err, fail_phase);

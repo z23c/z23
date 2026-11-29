@@ -23,6 +23,8 @@ void zw_mock_stop_after(struct zw_mock *m, const char *method);
 unsigned zw_mock_request_count(const struct zw_mock *m);
 /* Request bodies seen so far contain this text? */
 bool zw_mock_saw(const struct zw_mock *m, const char *needle);
+/* Requests received for one JSON-RPC method (z_sendmany: the sends). */
+unsigned zw_mock_calls(struct zw_mock *m, const char *method);
 /* Test helper: create datadir with a fixture cookie; returns false on failure. */
 bool zw_mock_write_cookie(const char *datadir, const char *cookie_body);
 /* Accept Basic "user:pass" (zclassic.conf credentials) instead of the cookie;

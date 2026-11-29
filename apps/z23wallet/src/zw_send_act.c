@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "base/safe_alloc.h"
 #include "zw_send.h"
 
 #define PARAMS_CAP 8192
@@ -81,12 +82,11 @@ static bool local_net(const struct zw_model *m)
     return !strcmp(m->chain.chain, "regtest") || zw_sync_classify(m, m->now_s) == ZW_SYNC_LOCAL;
 }
 
-static bool is_syncing(const struct zw_model *m, int64_t now_s)
+bool zw_send_syncing(const struct zw_model *m, int64_t now_s)
 {
     if (!zw_model_synced(m, now_s)) return true;
     return m->profile == ZW_PROFILE_Z23 && m->have_wallet && m->wallet.known && !m->wallet.current;
 }
-
 static struct zw_funds funds_of(const struct zw_model *m, const char *addr)
 {
     struct zw_funds f = { .known = false };
@@ -114,6 +114,117 @@ void zw_send_clear_form(struct zw_send *s, struct gui_ui *ui)
     s->shown = s->form.n = 1;
     s->form.fee = ZW_DEFAULT_FEE;
     s->max_on = false;
+}
+
+/* ---- the UNKNOWN OUTCOME state ---- */
+
+/* One state owned by the UI thread: pend.active from the confirm until the
+ * payment is resolved, pend.finished once the runner's end was handled. The
+ * runner's own "finished" flag is never consulted for this, so there is no
+ * moment between the runner's end and its wake when a payment is neither
+ * being sent nor unknown. */
+bool zw_send_unknown(const struct zw_send *s)
+{
+    return s && s->pend.active && s->pend.finished;
+}
+
+static bool unresolved(const struct zw_send *s) { return s->pend.active; } /* being sent, or of unknown outcome */
+
+/* What the wallet knows about the payment, shown whole in the dialog. */
+static void unknown_detail(const struct zw_send *s, bool testnet, char *buf, size_t cap)
+{
+    const struct zw_pending *p = &s->pend;
+    char amt[48];
+    size_t at = 0;
+    at += (size_t)snprintf(buf, cap, "From: %s", p->from[0] ? p->from : "(not recorded)");
+    for (size_t i = 0; i < p->n && i < ZW_PENDING_RCPT_MAX && at < cap; i++) {
+        zw_money(p->amount[i], testnet, amt, sizeof(amt));
+        at += (size_t)snprintf(buf + at, cap - at, "\nTo: %s  %s", p->to[i], amt);
+    }
+    if (at < cap && p->opid[0]) at += (size_t)snprintf(buf + at, cap - at, "\nOperation id: %s", p->opid);
+    if (at < cap && p->txid[0]) at += (size_t)snprintf(buf + at, cap - at, "\nTransaction id: %s", p->txid);
+    if (at < cap && p->key[0]) snprintf(buf + at, cap - at, "\nPayment key: %s", p->key);
+}
+
+void zw_send_unknown_text(struct zw_send *s, bool testnet)
+{
+    char body[sizeof(s->dlg_body)];
+    snprintf(body, sizeof(body), "This payment may have been sent. The wallet will not send it again, and it will "
+             "not start a new payment until you have checked.\n\n%s\n\n\"Check again\" asks the node for "
+             "evidence for this operation. Choose \"It was not sent\" only when you are sure.", s->pend.reason);
+    open_dlg(s, ZW_DLG_UNKNOWN, "Payment may have been sent", body);
+    unknown_detail(s, testnet, s->dlg_detail, sizeof(s->dlg_detail));
+}
+
+void zw_send_show_unknown(struct zw_send *s, const struct zw_send_env *env)
+{
+    zw_send_unknown_text(s, zw_test_coin_units(env->m));
+    gui_ui_focus(env->ui, "su_close");
+}
+
+static const char k_locked_out[] =
+    "Another z23-wallet window is using this node's payment record, so this window does not send, check or "
+    "forget payments (two windows could otherwise overwrite each other's record and pay twice). Use the other "
+    "window, or close it and reopen this one.";
+
+static bool save_update(struct zw_send *s, struct zw_send_out *out)
+{
+    s->pending_save_failed = !zw_pending_save(&s->pend, s->store);
+    if (s->pending_save_failed) {
+        snprintf(s->pend.reason, sizeof(s->pend.reason),
+                 "Could not save the updated payment record. Copy the operation and transaction IDs before closing.");
+        char message[320];
+        snprintf(message, sizeof(message), "Could not save the payment update. Copy before closing: %s %s",
+                 s->pend.opid, s->pend.txid);
+        say(out, message, 0);
+    }
+    return !s->pending_save_failed;
+}
+
+/* A runner or check result that leaves the payment UNKNOWN: kept on disk. */
+static void pend_unknown(struct zw_send *s, const struct zw_send_status *st, struct zw_send_out *out)
+{
+    struct zw_pending *p = &s->pend;
+    p->active = p->finished = true;
+    p->keyed = st->keyed;
+    if (st->opid[0]) zw_copy(p->opid, sizeof(p->opid), st->opid);
+    if (zw_txid_ok(st->txid)) zw_copy(p->txid, sizeof(p->txid), st->txid);
+    if (st->text[0]) zw_copy(p->reason, sizeof(p->reason), st->text);
+    save_update(s, out);
+}
+
+static void check_again(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
+    if (!zw_send_unknown(s) || s->checker) return;
+    if (s->lock == -1 && !s->locked_out) {
+        say(out, "The payment record is unlocked. Reopen the wallet on the original node to check it.", 5000);
+        return;
+    }
+    if (s->locked_out) {
+        open_dlg(s, ZW_DLG_INFO, "Another wallet window is open", k_locked_out);
+        gui_ui_focus(env->ui, "se_ok");
+        return;
+    }
+    char id[ZW_NODE_ID_MAX];
+    zw_send_node_identity(env->m, id, sizeof(id));
+    if (env->m->conn != ZW_CONN_ONLINE || strcmp(id, s->bound) || (s->pend.node[0] && strcmp(s->pend.node, id))) {
+        say(out, "Checking needs the node this payment went through: wait until the wallet is connected to it.",
+            5000);
+        return;
+    }
+    if (!s->pend.endpoint[0]) {
+        say(out, "This older payment record does not identify the full node endpoint. Check its operation and "
+                 "transaction details on the original node before clearing it.", 8000);
+        return;
+    }
+    char endpoint[65];
+    zw_send_endpoint_identity(env->m, endpoint);
+    if (strcmp(s->pend.endpoint, endpoint)) {
+        say(out, "Reconnect to the original node and RPC port to check this payment.", 5000);
+        return;
+    }
+    s->checker = zw_sender_check(env->win, env->o, env->m, &s->pend);
+    say(out, s->checker ? "Checking what happened to the payment..." : "Couldn't start the check. Try again.", 0);
 }
 
 /* ---- review, gate, confirm, commit ---- */
@@ -161,11 +272,38 @@ static bool validate_form(struct zw_send *s, const struct zw_send_env *env)
 {
     char err[400];
     struct zw_funds f = funds_of(env->m, s->form.from);
-    if (zw_send_validate(&s->form, &f, is_syncing(env->m, env->now_s), zw_test_coin_units(env->m), err, sizeof(err)))
+    if (zw_send_validate(&s->form, &f, zw_send_syncing(env->m, env->now_s), zw_test_coin_units(env->m), err, sizeof(err)))
         return true;
     open_dlg(s, ZW_DLG_ERROR, "Transaction Error", err);
     gui_ui_focus(env->ui, "se_ok");
     return false;
+}
+
+static const char k_still_sending[] =
+    "Wait until the payment in progress has finished (the status bar shows how it is going), then send the next "
+    "one.";
+
+/* Shield your mined funds first: a t-address that holds only confirmed
+ * coinbase cannot pay from the Send page (beta13's own message). */
+/* A reason the page may not start a payment now, opened as a box; false
+ * when it may. */
+static bool review_refused(struct zw_send *s, const struct zw_send_env *env)
+{
+    if (s->pend.active && s->pend.finished) { /* never a fresh send while a payment's outcome is unknown */
+        zw_send_show_unknown(s, env);
+        return true;
+    }
+    if (s->pend.active) open_dlg(s, ZW_DLG_INFO, "A payment is still being sent", k_still_sending);
+    else if (env->m->conn != ZW_CONN_ONLINE) open_dlg(s, ZW_DLG_INFO, "Not connected yet", k_not_connected);
+    else if (s->locked_out) open_dlg(s, ZW_DLG_INFO, "Another wallet window is open", k_locked_out);
+    else if (!s->form.from[0])
+        open_dlg(s, ZW_DLG_INFO, "Nothing to send from yet",
+                 "There is no \"Pay from\" address available yet. ZClassic is still starting or loading your "
+                 "wallet. Wait until the status bar shows that the wallet is connected and your balance has "
+                 "appeared, then try again.");
+    else return false;
+    gui_ui_focus(env->ui, "se_ok");
+    return true;
 }
 
 static void review(struct zw_send *s, const struct zw_send_env *env)
@@ -173,28 +311,117 @@ static void review(struct zw_send *s, const struct zw_send_env *env)
     char body[600];
     bind_review(s, env->m);
     s->from_open = false;
-    if (env->m->conn != ZW_CONN_ONLINE) {
-        open_dlg(s, ZW_DLG_INFO, "Not connected yet", k_not_connected);
-    } else if (zw_send_busy(s)) {
-        open_dlg(s, ZW_DLG_INFO, "A payment is still being sent",
-                 "Wait until the payment in progress has finished (the status bar shows how it is going), then "
-                 "send the next one.");
-    } else if (!s->form.from[0]) {
-        open_dlg(s, ZW_DLG_INFO, "Nothing to send from yet",
-                 "There is no \"Pay from\" address available yet. ZClassic is still starting or loading your "
-                 "wallet. Wait until the status bar shows that the wallet is connected and your balance has "
-                 "appeared, then try again.");
-    } else if (validate_form(s, env)) {
-        if (is_syncing(env->m, env->now_s)) {
-            gate_text(env->m, env->now_s, body, sizeof(body));
-            open_dlg(s, ZW_DLG_SYNC_GATE, "Wallet still syncing", body);
-            gui_ui_focus(env->ui, "sg_no");
-            return;
-        }
-        open_confirm(s, env);
+    if (review_refused(s, env) || !validate_form(s, env)) return;
+    if (zw_send_syncing(env->m, env->now_s)) {
+        gate_text(env->m, env->now_s, body, sizeof(body));
+        open_dlg(s, ZW_DLG_SYNC_GATE, "Wallet still syncing", body);
+        gui_ui_focus(env->ui, "sg_no");
         return;
     }
-    if (s->dlg == ZW_DLG_INFO) gui_ui_focus(env->ui, "se_ok");
+    open_confirm(s, env);
+}
+
+/* The record of the payment being sent, on disk before the first byte goes
+ * out and kept until the node resolves it. False (and nothing kept) when it
+ * could not be written: then nothing may be sent. */
+static bool pend_begin(struct zw_send *s, const struct zw_send_env *env, const char *key)
+{
+    struct zw_pending *p = &s->pend;
+    memset(p, 0, sizeof(*p));
+    p->active = p->keyed = true;
+    zw_copy(p->chain, sizeof(p->chain), env->m->chain.chain);
+    zw_copy(p->node, sizeof(p->node), s->bound);
+    zw_copy(p->endpoint, sizeof(p->endpoint), s->bound_endpoint);
+    if (!p->endpoint[0]) { memset(p, 0, sizeof(*p)); return false; }
+    zw_copy(p->key, sizeof(p->key), key);
+    zw_copy(p->from, sizeof(p->from), s->pending.from);
+    p->fee = s->pending.fee;
+    p->started_s = env->now_s;
+    for (size_t i = 0; i < s->pending.n && i < ZW_SEND_RCPT_MAX; i++) {
+        const char *a;
+        size_t n = zw_trimmed(s->pending.to[i].addr, &a);
+        snprintf(p->to[i], sizeof(p->to[i]), "%.*s", (int)(n < sizeof(p->to[i]) ? n : sizeof(p->to[i]) - 1), a);
+        zw_amount_text(s->pending.to[i].amount, &p->amount[i]);
+        p->n = i + 1;
+    }
+    snprintf(p->reason, sizeof(p->reason), "The wallet was still sending this payment when it stopped. It may have "
+             "been sent: check your transactions before sending again.");
+    if (zw_pending_save(p, s->store)) return true;
+    memset(p, 0, sizeof(*p));
+    return false;
+}
+
+static bool pend_clear(struct zw_send *s)
+{
+    if (!zw_pending_erase(s->store)) {
+        s->pend.active = s->pend.finished = true;
+        zw_copy(s->pend.reason, sizeof(s->pend.reason), "The wallet could not clear the saved payment record.");
+        zw_log("send: could not clear the saved payment record");
+        return false;
+    }
+    memset(&s->pend, 0, sizeof(s->pend));
+    return true;
+}
+
+static const char k_no_lock[] =
+    "The wallet could not write the lock file that keeps a second wallet window from using this node's payment "
+    "record (the folder may not support locks, or an earlier window's lock is still being removed). Without it "
+    "two windows could overwrite each other's record and pay twice, so nothing was sent. Try again in a moment.";
+
+/* Why the payment's record cannot be written yet; NULL when it can be tried.
+ * Sending needs this window to hold the node's lock: a lock that could not be
+ * taken is tried once more here, and refuses when it still fails. */
+static const char *record_blocked(struct zw_send *s)
+{
+    if (!s->store_open || !s->store_dir[0])
+        return "The wallet keeps a record of every payment on disk before it sends it, so that a closed window or "
+               "a crash can never lead to paying twice. It has no folder to keep that record in (the user's "
+               "LOCALAPPDATA or HOME is not set), so nothing was sent.";
+    if (!s->store[0])
+        return "The wallet does not know yet which node and network this payment would go through, so it cannot "
+               "record it. Nothing was sent: wait until the wallet is connected, then try again.";
+    if (s->locked_out) return k_locked_out;
+    bool elsewhere = false;
+    if (s->lock == -1 && !zw_send_lock_take(s->store, &s->lock, &elsewhere)) s->locked_out = elsewhere;
+    if (s->locked_out) return k_locked_out;
+    return s->lock == -1 ? k_no_lock : NULL;
+}
+
+/* Runs only from the confirm (or de-shield) dialog. One payment at a time:
+ * an unresolved one (being sent or of unknown outcome) refuses a second. */
+static bool commit_allowed(struct zw_send *s)
+{
+    if (unresolved(s)) {
+        zw_log("send: a second confirm while a payment is unresolved; nothing sent");
+        open_dlg(s, ZW_DLG_INFO, "A payment is still being sent", k_still_sending);
+        return false;
+    }
+    const char *blocked = record_blocked(s);
+    if (!blocked) return true;
+    zw_log("send: not sent: the payment cannot be recorded first");
+    open_dlg(s, ZW_DLG_ERROR, "Couldn't send", blocked);
+    return false;
+}
+
+static bool start_runner(struct zw_send *s, const struct zw_send_env *env, const char *key, const char *keyed,
+                         const char *plain)
+{
+    if (!pend_begin(s, env, key)) { /* on disk before the first byte goes out, or nothing goes out */
+        char why[sizeof(s->dlg_body)];
+        snprintf(why, sizeof(why), "The wallet keeps a record of every payment on disk before it sends it, so that "
+                 "a closed window or a crash can never lead to paying twice. It could not write that record to "
+                 "%.300s (the folder may be read-only or the disk full), so nothing was sent.", s->store);
+        zw_log("send: not sent: the payment record could not be written");
+        open_dlg(s, ZW_DLG_ERROR, "Couldn't send", why);
+        return false;
+    }
+    zw_sender_free(s->runner);
+    s->runner = zw_sender_start(env->win, env->o, env->m, keyed, plain);
+    if (s->runner) return true;
+    pend_clear(s); /* nothing was sent */
+    open_dlg(s, ZW_DLG_ERROR, "Couldn't send", "The wallet could not start sending this payment (out of memory). "
+             "Nothing was sent.");
+    return false;
 }
 
 static void commit(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
@@ -202,25 +429,23 @@ static void commit(struct zw_send *s, const struct zw_send_env *env, struct zw_s
     if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return; }
     close_dlg(s); /* first: a repeated activation finds no confirm dialog */
     s->review_bound = false;
+    if (!commit_allowed(s)) { memset(&s->pending, 0, sizeof(s->pending)); return; }
     char key[ZW_SEND_KEY_MAX];
-    char *keyed = malloc(PARAMS_CAP), *plain = malloc(PARAMS_CAP);
-    bool ok = keyed && plain && zw_flow_new_key(key) && zw_send_params(&s->pending, key, keyed, PARAMS_CAP) &&
-              zw_send_params(&s->pending, NULL, plain, PARAMS_CAP);
-    if (ok) {
-        zw_sender_free(s->runner);
-        s->runner = zw_sender_start(env->win, env->o, env->m, keyed, plain);
-        ok = s->runner != NULL;
-    }
+    char *keyed = zcl_malloc(PARAMS_CAP, "zw_send_params"), *plain = zcl_malloc(PARAMS_CAP, "zw_send_params");
+    bool built = keyed && plain && zw_flow_new_key(key) && zw_send_params(&s->pending, key, keyed, PARAMS_CAP) &&
+                 zw_send_params(&s->pending, NULL, plain, PARAMS_CAP);
+    bool ok = built && start_runner(s, env, key, keyed, plain);
     free(keyed);
     free(plain);
     memset(key, 0, sizeof(key));
     memset(&s->pending, 0, sizeof(s->pending));
-    if (!ok) {
+    if (!built)
         open_dlg(s, ZW_DLG_ERROR, "Couldn't send", "The wallet could not prepare this payment (out of memory or "
                  "no secure random numbers). Nothing was sent.");
-        return;
-    }
+    if (!ok) return;
     zw_log("send: confirmed by the user; sending");
+    s->sent_form = s->form; /* put back if the node proves it was not sent */
+    s->sent_shown = s->shown;
     zw_send_clear_form(s, env->ui);
     s->card = false;
     say(out, ZW_TXT_SENDING, 0);
@@ -247,37 +472,43 @@ static void open_memo(struct zw_send *s, const struct zw_send_env *env, size_t i
     /* The editor opens on the current memo; its node exists only after the
      * rebuild, so the field state is seeded directly. */
     gui_ui_input_clear(env->ui, "s_memo_edit");
-    zw_send_seed(env->ui, "s_memo_edit", s->form.to[i].memo, ZW_MEMO_MAX);
+    zw_send_seed(env->ui, "s_memo_edit", s->form.to[i].memo, ZW_MEMO_EDIT_MAX);
     gui_ui_focus(env->ui, "s_memo_edit");
 }
 
 static void memo_ok(struct zw_send *s, const struct zw_send_env *env)
 {
-    char text[ZW_MEMO_MAX + 1];
-    if (!gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) text[0] = 0;
-    if (strlen(text) > ZW_MEMO_MAX) return; /* Ok is disabled above 512 bytes */
+    char text[ZW_MEMO_EDIT_MAX + 1];
+    if (!gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) return; /* never a cut memo */
+    if (strlen(text) > ZW_MEMO_MAX) return; /* OK is disabled above 512 bytes; the counter is red */
     snprintf(s->form.to[s->memo_for].memo, sizeof(s->form.to[0].memo), "%s", text);
     gui_ui_input_clear(env->ui, "s_memo_edit");
     close_dlg(s);
 }
 
-/* fnAddReplyTo: the pay-from z-address, else the first Sapling address. */
-static void memo_reply(struct zw_send *s, const struct zw_send_env *env)
+/* fnAddReplyTo: the pay-from z-address, else the first Sapling address. The
+ * text is never cut: past 512 bytes the counter turns red and OK is off, as
+ * in beta13, so the user shortens the memo and the reply address stays whole. */
+static void memo_reply(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
 {
-    char reply[ZW_ADDR_MAX] = "", text[ZW_MEMO_MAX + 1], next[ZW_MEMO_MAX + 160];
+    char reply[ZW_ADDR_MAX] = "", text[ZW_MEMO_EDIT_MAX + 1], next[ZW_MEMO_EDIT_MAX + 160];
     if (zw_addr_is_z(s->form.from)) snprintf(reply, sizeof(reply), "%s", s->form.from);
     for (size_t i = 0; !reply[0] && env->m->bal && i < env->m->bal->n; i++)
         if (env->m->bal->rows[i].kind == ZW_ADDR_SAPLING) snprintf(reply, sizeof(reply), "%s", env->m->bal->rows[i].addr);
-    if (!reply[0]) return;
-    if (!gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) text[0] = 0;
+    if (!reply[0] || !gui_ui_input_text(env->ui, "s_memo_edit", text, sizeof(text))) return;
     size_t tl = strlen(text), rl = strlen(reply);
     if (tl >= rl && !strcmp(text + tl - rl, reply)) return;
-    snprintf(next, sizeof(next), "%s\nReply to:\n%s", text, reply);
+    int n = snprintf(next, sizeof(next), "%s\nReply to:\n%s", text, reply);
+    if (n < 0 || (size_t)n > ZW_MEMO_EDIT_MAX) {
+        say(out, "The memo is too long to add the reply address. Shorten it first.", 5000);
+        return;
+    }
     gui_ui_input_set(env->ui, "s_memo_edit", next);
 }
 
 /* ---- results of the runner ---- */
 
+/* Only for FAILED: the node proved nothing was sent. */
 void zw_send_show_failure(struct zw_send *s, struct gui_ui *ui)
 {
     char detail[700];
@@ -289,10 +520,10 @@ void zw_send_show_failure(struct zw_send *s, struct gui_ui *ui)
     gui_ui_focus(ui, "sf_ok");
 }
 
-static void sent_card(struct zw_send *s, const struct zw_model *m)
+static void sent_card(struct zw_send *s, const struct zw_model *m, const char *txid)
 {
     s->card = true;
-    snprintf(s->card_txid, sizeof(s->card_txid), "%s", s->st.txid);
+    snprintf(s->card_txid, sizeof(s->card_txid), "%s", zw_txid_ok(txid) ? txid : "");
     if (local_net(m)) {
         snprintf(s->card_title, sizeof(s->card_title), "Transaction created");
         snprintf(s->card_text, sizeof(s->card_text), "Transaction created on the local test network");
@@ -311,27 +542,139 @@ static void sent_card(struct zw_send *s, const struct zw_model *m)
     }
 }
 
-void zw_send_wake(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+static void announce_sent(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out, const char *txid)
 {
-    if (!s || !s->runner || !zw_sender_poll(s->runner, &s->st)) return;
-    char msg[160];
+    char msg[120], el[40];
+    /* The status bar has room for a short txid only; the card holds it whole and copies it. */
+    zw_send_elide(zw_txid_ok(txid) ? txid : "", 8, el, sizeof(el));
+    snprintf(msg, sizeof(msg), "Tx submitted, txid %s (Copy txid on the Send page)", el);
+    say(out, msg, 0);
+    sent_card(s, env->m, txid);
+    out->refresh = true;
+    pend_clear(s);
+}
+
+/* The fields of a payment the node proved was not sent come back, unless
+ * the user has started typing another one. */
+static void restore_form(struct zw_send *s, struct gui_ui *ui)
+{
+    char id[GUI_ID_MAX];
+    if (!s->sent_shown || s->form.to[0].addr[0] || s->form.to[0].amount[0]) return;
+    for (size_t i = 0; i < s->sent_shown && i < ZW_SEND_RCPT_MAX; i++) {
+        snprintf(id, sizeof(id), "s_addr%zu", i + 1);
+        gui_ui_input_set(ui, id, s->sent_form.to[i].addr);
+        snprintf(id, sizeof(id), "s_amt%zu", i + 1);
+        gui_ui_input_set(ui, id, s->sent_form.to[i].amount);
+        s->form.to[i] = s->sent_form.to[i];
+    }
+    s->shown = s->form.n = s->sent_shown;
+    s->sent_shown = 0;
+}
+
+/* The close warning follows the payment: gone once it is resolved, and
+ * reworded once it is of unknown outcome. */
+static void quit_dialog(struct zw_send *s, const struct zw_send_env *env)
+{
+    bool busy = zw_send_busy(s);
+    open_dlg(s, ZW_DLG_QUIT, busy ? "A payment is still being sent" : "A payment's outcome is unknown",
+             busy ? "The wallet is still sending a payment. If you close it now, the wallet stops following this "
+                    "payment and cannot tell you whether it went out. It will show it as of unknown outcome the "
+                    "next time it starts.\n\nKeep the wallet open until the payment has finished?"
+                  : "A payment may have been sent and has not been checked yet. It stays recorded, and the wallet "
+                    "shows it again the next time it starts.\n\nKeep the wallet open?");
+    gui_ui_focus(env->ui, "sq_keep");
+}
+
+static void runner_failed(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
+    pend_clear(s);
+    if (s->dlg == ZW_DLG_QUIT) close_dlg(s);
+    restore_form(s, env->ui);
+    say(out, "Transaction couldn't be sent", 15000);
+    s->fail_pending = true; /* shown now, or as soon as the open dialog closes */
+    if (s->dlg == ZW_DLG_NONE) zw_send_show_failure(s, env->ui);
+}
+
+static void runner_progress(struct zw_send *s, struct zw_send_out *out)
+{
+    if (s->pending_save_failed || (s->st.opid[0] && strcmp(s->st.opid, s->pend.opid)) ||
+        (zw_txid_ok(s->st.txid) && !s->pend.txid[0])) {
+        if (s->st.opid[0]) zw_copy(s->pend.opid, sizeof(s->pend.opid), s->st.opid);
+        if (zw_txid_ok(s->st.txid) && !s->pend.txid[0])
+            zw_copy(s->pend.txid, sizeof(s->pend.txid), s->st.txid);
+        if (!save_update(s, out)) return;
+    }
+    say(out, s->st.text, 0);
+}
+
+/* The send runner: progress keeps the record current; the end resolves it. */
+static void runner_wake(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
     out->dirty = true;
     switch (s->st.phase) {
     case ZW_SP_SENT:
-        snprintf(msg, sizeof(msg), "Tx submitted (right click to copy) txid: %s", s->st.txid);
-        say(out, msg, 0);
-        sent_card(s, env->m);
-        out->refresh = true;
+        if (s->dlg == ZW_DLG_QUIT) close_dlg(s);
+        s->sent_shown = 0;
+        announce_sent(s, env, out, s->st.txid);
         break;
-    case ZW_SP_FAILED:
-        say(out, "Transaction couldn't be sent", 15000);
-        s->fail_pending = true; /* shown now, or as soon as the open dialog closes */
-        if (s->dlg == ZW_DLG_NONE) zw_send_show_failure(s, env->ui);
+    case ZW_SP_FAILED: runner_failed(s, env, out); break;
+    case ZW_SP_UNKNOWN:
+        pend_unknown(s, &s->st, out);
+        s->sent_shown = 0;
+        if (!s->pending_save_failed) say(out, "Payment may have been sent: outcome unknown (see the Send page)", 0);
+        if (s->dlg == ZW_DLG_QUIT) quit_dialog(s, env);
+        else if (s->dlg == ZW_DLG_NONE || s->dlg == ZW_DLG_UNKNOWN) zw_send_show_unknown(s, env);
         break;
     default:
-        say(out, s->st.text, 0);
+        runner_progress(s, out);
         break;
     }
+}
+
+/* "Check again": SENT and FAILED resolve the payment; UNKNOWN keeps it. */
+static void checker_wake(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
+    out->dirty = true;
+    struct zw_send_status c = s->chk;
+    zw_sender_free(s->checker);
+    s->checker = NULL;
+    if (c.phase == ZW_SP_SENT) {
+        zw_log("send: the check found the payment; it was sent");
+        if (s->dlg == ZW_DLG_UNKNOWN || s->dlg == ZW_DLG_ACK || s->dlg == ZW_DLG_QUIT) close_dlg(s);
+        announce_sent(s, env, out, c.txid);
+        return;
+    }
+    if (c.phase == ZW_SP_FAILED) {
+        zw_log("send: the node proved the payment was not sent");
+        pend_clear(s);
+        open_dlg(s, ZW_DLG_INFO, "This payment was not sent", c.text);
+        gui_ui_focus(env->ui, "se_ok");
+        say(out, "The payment was not sent", 8000);
+        return;
+    }
+    if (zw_txid_ok(c.txid) && !s->pend.txid[0]) zw_copy(s->pend.txid, sizeof(s->pend.txid), c.txid);
+    if (c.text[0]) zw_copy(s->pend.reason, sizeof(s->pend.reason), c.text);
+    if (save_update(s, out))
+        say(out, "Still unknown: see the Send page for the node's latest result", 8000);
+    if (s->dlg == ZW_DLG_UNKNOWN) zw_send_show_unknown(s, env);
+}
+
+void zw_send_wake(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
+    if (!s) return;
+    if (s->runner && zw_sender_poll(s->runner, &s->st)) runner_wake(s, env, out);
+    if (s->checker && zw_sender_poll(s->checker, &s->chk) && zw_sender_finished(s->checker))
+        checker_wake(s, env, out);
+}
+
+bool zw_send_close_requested(struct zw_send *s, const struct zw_send_env *env)
+{
+    if (!s || s->dlg == ZW_DLG_QUIT) return false; /* asked twice: close */
+    if (!unresolved(s)) return false;
+    zw_log("send: close requested while a payment is %s; asking first",
+           s->pend.finished ? "of unknown outcome" : "being sent");
+    quit_dialog(s, env);
+    return true;
 }
 
 /* ---- explorer link ---- */
@@ -339,6 +682,7 @@ void zw_send_wake(struct zw_send *s, const struct zw_send_env *env, struct zw_se
 static void open_explorer(const struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
 {
     char url[160];
+    if (!zw_txid_ok(s->card_txid)) { say(out, "There is no transaction id to look up.", 3000); return; }
     snprintf(url, sizeof(url), "https://explorer.zcl.zelcore.io/tx/%s", s->card_txid);
 #if defined(_WIN32)
     wchar_t w[160];
@@ -386,18 +730,71 @@ static bool act_steps(struct zw_send *s, const struct zw_send_env *env, const ch
     return true;
 }
 
-static bool act_memo(struct zw_send *s, const struct zw_send_env *env, const char *a)
+static bool can_acknowledge(const struct zw_send *s)
+{
+    return zw_send_unknown(s) && !s->checker && !s->locked_out && s->lock != -1;
+}
+
+static void clear_acknowledged(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
+    char endpoint[65];
+    zw_send_endpoint_identity(env->m, endpoint);
+    if (s->locked_out || s->lock == -1 || !zw_send_unknown(s) || strcmp(s->bound_endpoint, endpoint) ||
+        (s->pend.endpoint[0] && strcmp(s->pend.endpoint, endpoint))) {
+        close_dlg(s);
+        say(out, "Reconnect to the original node and RPC port before clearing this payment.", 5000);
+        return;
+    }
+    zw_log("send: the user confirmed that the payment of unknown outcome was not sent");
+    if (!pend_clear(s)) {
+        zw_send_show_unknown(s, env);
+        return;
+    }
+    close_dlg(s);
+}
+
+/* The UNKNOWN OUTCOME state and the close warning. "It was not sent" is a
+ * separate, deliberate step (default No) that ends the state. */
+static bool act_unknown(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
+{
+    if (!strcmp(a, "send.unknown.check")) {
+        check_again(s, env, out);
+    } else if (!strcmp(a, "send.unknown.show") && zw_send_unknown(s)) {
+        zw_send_show_unknown(s, env);
+    } else if (!strcmp(a, "send.unknown.ack") && can_acknowledge(s)) {
+        if (s->pend.endpoint[0] && strcmp(s->pend.endpoint, s->bound_endpoint)) {
+            say(out, "Reconnect to the original node and RPC port before clearing this payment.", 5000);
+            return true;
+        }
+        open_dlg(s, ZW_DLG_ACK, "Are you sure this payment was not sent?",
+                 "Only continue if you checked your transactions and this payment is not there. If it was sent "
+                 "and you send it again, you pay twice.\n\nForget this payment and allow a new one?");
+        gui_ui_focus(env->ui, "sk_no");
+    } else if (!strcmp(a, "send.ack.yes") && s->dlg == ZW_DLG_ACK) {
+        clear_acknowledged(s, env, out);
+    } else if (!strcmp(a, "send.quit.yes") && s->dlg == ZW_DLG_QUIT) {
+        zw_log("send: closing; %s", s->pend.active ? "the unresolved payment's record stays for the next start"
+                                                   : "no payment is pending");
+        close_dlg(s);
+        out->quit = true;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool act_memo(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
 {
     bool memo = s->dlg == ZW_DLG_MEMO;
     if (!strcmp(a, "send.memo.ok") && memo) {
         memo_ok(s, env);
     } else if (!strcmp(a, "send.memo.reply") && memo) {
-        if (s->reply_warned) memo_reply(s, env);
+        if (s->reply_warned) memo_reply(s, env, out);
         else s->reveal_open = true; /* "Reveal your address to the recipient?" first */
     } else if (!strcmp(a, "send.reveal.yes") && s->reveal_open) {
         s->reveal_open = false;
         s->reply_warned = true;
-        memo_reply(s, env);
+        memo_reply(s, env, out);
     } else if (!strcmp(a, "send.reveal.no")) {
         s->reveal_open = false;
     } else {
@@ -423,7 +820,7 @@ static bool act_close(struct zw_send *s, const struct zw_send_env *env, const ch
 static bool act_card(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
 {
     if (!strcmp(a, "send.card.copy")) {
-        bool ok = gui_clipboard_set_text(env->win, s->card_txid, strlen(s->card_txid));
+        bool ok = zw_txid_ok(s->card_txid) && gui_clipboard_set_text(env->win, s->card_txid, strlen(s->card_txid));
         say(out, ok ? "Copied to clipboard" : "Couldn't copy. Try again.", 3000);
     } else if (!strcmp(a, "send.card.explorer")) {
         open_explorer(s, env, out);
@@ -528,9 +925,11 @@ void zw_send_action(struct zw_send *s, const struct zw_send_env *env, const char
     memset(out, 0, sizeof(*out));
     if (!s) return;
     out->dirty = true;
-    if (act_steps(s, env, name, out) || act_memo(s, env, name) || act_close(s, env, name) ||
-        act_card(s, env, name, out))
+    bool read_only = env->m->requested == ZW_PROFILE_RELEASE2;
+    if (read_only) zw_send_cancel_review(s, env->ui);
+    if (act_steps(s, env, name, out) || act_unknown(s, env, name, out) || act_memo(s, env, name, out) ||
+        act_close(s, env, name) || act_card(s, env, name, out))
         return;
-    if (s->dlg != ZW_DLG_NONE) return; /* the page is behind a modal dialog */
+    if (s->dlg != ZW_DLG_NONE || read_only) return;
     act_page(s, env, name, out);
 }

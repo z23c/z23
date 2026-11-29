@@ -55,6 +55,15 @@ process startup to the first successful presentation of a live Home balance.
 It remains `-1` if the wallet exits before that frame. The metric records only
 elapsed time and also recognizes a confirmed response with a zero balance.
 
+Choose **Edit → Wallet connection → Try Ironwood Release2 testnet** to switch
+this session to a private Release2 node. The wallet looks for its cookie and
+`.rpcport` in `~/.zclassic-c23-ironwood-release2`; the default port is 28123.
+Release2 verifies the chain name and genesis before reading wallet data.
+Sending and Sapling migration are unavailable on this connection.
+Choose **Return to ordinary wallet** in the same dialog to switch back.
+Launch-time node folders and ports are restored when returning to that
+connection. Resolve any pending payment before switching.
+
 Node discovery records every folder it looks at with the reason it was
 rejected, so a "not found" screen always lists what was searched.
 
@@ -263,13 +272,21 @@ Measured follow-ups, largest first (not in this profile):
   the way beta13 does: `z_sendmany [from, [{address, amount, memo}], 1, 0.0001,
   "zq-<key>"]` with one idempotency key per confirmation, the same key again
   after an unanswered call, the unkeyed form only for a node that rejects the
-  key, then `z_getoperationstatus` (and `z_listsendjournal`) polling; a Z23
-  node answers the keyed call synchronously. The legacy allowlist gained
-  exactly those three calls, and only the send runner's client may call
-  `z_sendmany`. Developed and tested against the mock node only
-  (`tests/fixtures/z23wallet/rpc/send_*`, group `z23wallet_send`). Not yet:
-  auto-shielding of transparent change, the address book, custom fees, USD,
-  more than three recipients, the status-bar right-click menu.
+  key on the first call, then `z_getoperationstatus` and `z_listsendjournal`
+  polling. A Z23 node answers the keyed call synchronously.
+  The wallet records the payment before submission and retains the operation
+  ID when a status method is unavailable. “Check again” only reads the
+  original node. It can confirm an uncertain payment when its transaction ID
+  is tied to the operation and appears in a block or the mempool. Older
+  records without a full endpoint fingerprint remain available for manual
+  inspection. A second window on the same node cannot submit a payment
+  while the first holds the payment record.
+  The ordinary RPC reader excludes the send, status, journal and mempool
+  calls. The send runner and recovery checker have separate permissions.
+  Tests use the mock nodes in `tests/fixtures/z23wallet/rpc/send_*` and
+  the `z23wallet_send` group. Remaining work includes auto-shielding of
+  transparent change, the address book, custom fees, USD, more than three
+  recipients and the status-bar right-click menu.
 * Later lanes: P2 Receive and QR, P3 Activity, P5
   Advanced, menus, settings and backup, A agent dump/diff tools, X X11 and M
   macOS backends, M6a `.zui` markup, M7 GPU surface. See

@@ -110,7 +110,7 @@ static void recipient_second_row(struct gui_tree *t, const struct zw_send_view *
     gui_end(t);
     if (v->memo_preview[i][0]) {
         snprintf(id, sizeof(id), "s_r%zu_memo", i + 1);
-        gui_text(t, id, GS_BODY, v->memo_preview[i]);
+        gui_text(t, id, v->memo_dropped[i] ? GS_WARN_TEXT : GS_BODY, v->memo_preview[i]);
         gui_flag(t, GUI_F_WRAP);
     }
 }
@@ -172,12 +172,39 @@ static void sent_card(struct gui_tree *t, const struct zw_send *s, const struct 
     gui_spacer(t, 1);
     gui_button(t, "s_card_copy", GS_BUTTON_SECONDARY, "Copy txid", "send.card.copy");
     gui_attr(t, GUI_A_H, 32);
+    if (!s->card_txid[0]) gui_flag(t, GUI_F_DISABLED); /* only a 64-hex txid is ever kept */
     if (!m->testnet) { /* there is no testnet explorer */
         gui_button(t, "s_card_view", GS_BUTTON_SECONDARY, "View on explorer", "send.card.explorer");
         gui_attr(t, GUI_A_H, 32);
+        if (!s->card_txid[0]) gui_flag(t, GUI_F_DISABLED);
     }
     gui_button(t, "s_card_close", GS_BUTTON_SECONDARY, "Close", "send.card.close");
     gui_attr(t, GUI_A_H, 32);
+    gui_end(t);
+    gui_end(t);
+}
+
+/* The UNKNOWN OUTCOME banner: stays on the page until the payment is
+ * resolved by "Check again" or the deliberate "It was not sent" step. */
+static void unknown_banner(struct gui_tree *t, const struct zw_send *s)
+{
+    gui_box(t, "s_unknown", GUI_COL, GS_CARD_WARN);
+    gui_attr(t, GUI_A_PAD, 12);
+    gui_attr(t, GUI_A_GAP, 6);
+    gui_text(t, "s_unknown_title", GS_TITLE, "Payment may have been sent: outcome unknown");
+    gui_text(t, "s_unknown_text", GS_BODY, s->pend.reason);
+    gui_flag(t, GUI_F_WRAP);
+    row_begin(t, "s_unknown_btns");
+    gui_spacer(t, 1);
+    gui_button(t, "s_unknown_check", GS_BUTTON_PRIMARY, s->view.checking ? "Checking..." : "Check again",
+               "send.unknown.check");
+    gui_attr(t, GUI_A_H, 32);
+    if (s->view.checking) gui_flag(t, GUI_F_DISABLED);
+    gui_button(t, "s_unknown_show", GS_BUTTON_SECONDARY, "Details", "send.unknown.show");
+    gui_attr(t, GUI_A_H, 32);
+    gui_button(t, "s_unknown_ack", GS_BUTTON_SECONDARY, "It was not sent...", "send.unknown.ack");
+    gui_attr(t, GUI_A_H, 32);
+    if (s->view.checking) gui_flag(t, GUI_F_DISABLED);
     gui_end(t);
     gui_end(t);
 }
@@ -224,6 +251,7 @@ static void amount_row(struct gui_tree *t, const char *id, const char *left, con
     gui_end(t);
 }
 
+/* The recipients a payment pays, without the auto-shielded change output. */
 static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
 {
     char id[GUI_ID_MAX], addr[2 * ZW_ADDR_MAX], amt[48];
@@ -319,13 +347,18 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
 
 static void memo_dialog(struct gui_tree *t, const struct zw_send *s)
 {
+    char count[32];
+    bool over = s->view.memo_over;
     gui_dialog_open(t, "s_memo", "Memo", "send.close.memo", 560);
     gui_text(t, "sm_label", GS_DIALOG, "Memo");
-    gui_input(t, "s_memo_edit", GUI_IN_MEMO, "", "", ZW_MEMO_MAX);
+    gui_input(t, "s_memo_edit", GUI_IN_MEMO, "", "", ZW_MEMO_EDIT_MAX);
     gui_attr(t, GUI_A_H, 120);
+    snprintf(count, sizeof(count), "%u / %d", (unsigned)s->view.memo_len, ZW_MEMO_MAX); /* memoDialog's counter */
+    gui_text(t, "sm_count", over ? GS_WARN_TEXT : GS_MUTED, count);
+    gui_flag(t, GUI_F_RIGHT);
     const struct gui_dialog_button b[3] = {
         { "sm_reply", "Include Reply Address", "send.memo.reply", GS_BUTTON_SECONDARY, false, false },
-        { "sm_ok", "OK", "send.memo.ok", GS_BUTTON_PRIMARY, false, false },
+        { "sm_ok", "OK", "send.memo.ok", GS_BUTTON_PRIMARY, false, over },
         { "sm_cancel", "Cancel", "send.close.memo", GS_BUTTON_SECONDARY, false, false },
     };
     gui_dialog_buttons(t, "sm_btns", b, 3);
@@ -362,6 +395,32 @@ static void failed_dialog(struct gui_tree *t, const struct zw_send *s)
                520);
 }
 
+/* The unknown-outcome box (Close is the default), the "It was not sent"
+ * acknowledgement (default No) and the close warning (default Keep). */
+static void unknown_dialogs(struct gui_tree *t, const struct zw_send *s)
+{
+    const struct gui_dialog_button u[3] = {
+        { "su_check", s->view.checking ? "Checking..." : "Check again", "send.unknown.check", GS_BUTTON_PRIMARY,
+          false, s->view.checking },
+        { "su_ack", "It was not sent...", "send.unknown.ack", GS_BUTTON_SECONDARY, false, s->view.checking },
+        { "su_close", "Close", "send.close", GS_BUTTON_SECONDARY, true, false },
+    };
+    const struct gui_dialog_button k[2] = {
+        { "sk_yes", "Yes, it was not sent", "send.ack.yes", GS_BUTTON_DANGER, false, false },
+        { "sk_no", "No", "send.close", GS_BUTTON_SECONDARY, true, false },
+    };
+    const struct gui_dialog_button q[2] = {
+        { "sq_quit", "Close anyway", "send.quit.yes", GS_BUTTON_DANGER, false, false },
+        { "sq_keep", "Keep the wallet open", "send.close", GS_BUTTON_PRIMARY, true, false },
+    };
+    if (s->dlg == ZW_DLG_UNKNOWN)
+        gui_msgbox(t, "s_unk", s->dlg_title, s->dlg_body, s->dlg_detail, u, 3, "send.close", 560);
+    else if (s->dlg == ZW_DLG_ACK)
+        gui_msgbox(t, "s_ack", s->dlg_title, s->dlg_body, NULL, k, 2, "send.close", 480);
+    else if (s->dlg == ZW_DLG_QUIT)
+        gui_msgbox(t, "s_quit", s->dlg_title, s->dlg_body, NULL, q, 2, "send.close", 480);
+}
+
 static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
 {
     static const char deshield_body[] =
@@ -385,7 +444,7 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
         break;
     case ZW_DLG_MEMO: memo_dialog(t, s); break;
     case ZW_DLG_FAILED: failed_dialog(t, s); break;
-    default: break;
+    default: unknown_dialogs(t, s); break;
     }
 }
 
@@ -395,13 +454,24 @@ void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw
     gui_box(t, "s_page", GUI_COL, GS_PAGE);
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_GAP, 8);
+    gui_flag(t, GUI_F_SCROLL_Y); /* three recipients and their memos outgrow a 720 px window */
+    if (v->unknown) unknown_banner(t, s);
+    if (v->other[0]) {
+        gui_text(t, "s_other", GS_WARN_TEXT, v->other);
+        gui_flag(t, GUI_F_WRAP);
+    }
     if (v->card) sent_card(t, s, m);
-    gui_text(t, "s_badge", (enum gui_style)v->badge_style, v->badge);
-    pay_from(t, v);
-    send_to(t, v);
-    fee_and_buttons(t, v);
-    gui_spacer(t, 1);
-    if (v->from_open && v->nfrom) from_popup(t, v);
+    if (m->requested == ZW_PROFILE_RELEASE2) {
+        gui_text(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood Release2 connection.");
+        gui_flag(t, GUI_F_WRAP);
+    } else {
+        gui_text(t, "s_badge", (enum gui_style)v->badge_style, v->badge);
+        pay_from(t, v);
+        send_to(t, v);
+        fee_and_buttons(t, v);
+        gui_spacer(t, 1);
+        if (v->from_open && v->nfrom) from_popup(t, v);
+    }
     dialogs(t, s, m);
     gui_end(t);
 }

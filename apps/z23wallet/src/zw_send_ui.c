@@ -19,18 +19,107 @@ struct zw_send *zw_send_new(void)
     s->shown = 1;
     s->form.n = 1;
     s->form.fee = ZW_DEFAULT_FEE;
+    s->lock = -1;
     return s;
 }
 
 void zw_send_free(struct zw_send *s)
 {
     if (!s) return;
+    if (zw_send_busy(s)) /* a payment is only ever sent after its record is on disk */
+        zw_log("send: WARNING: the wallet is closing while a payment is being sent; its record stays and the "
+               "next start shows it as of unknown outcome");
     zw_sender_free(s->runner);
+    zw_sender_free(s->checker);
+    zw_send_lock_drop(&s->lock, s->store);
+    memset(&s->pend, 0, sizeof(s->pend));
     free(s);
 }
 
+/* ---- binding the record store to the node ---- */
+
+/* The node changed: an unresolved payment of the old node stays in that
+ * node's record and is shown again when the wallet is back on it. */
+static void leave_node(struct zw_send *s)
+{
+    if (s->pend.active) zw_log("send: the node changed; the unresolved payment stays recorded for its own node");
+    memset(&s->pend, 0, sizeof(s->pend));
+    if (s->dlg == ZW_DLG_UNKNOWN || s->dlg == ZW_DLG_ACK || s->dlg == ZW_DLG_QUIT) {
+        s->dlg = ZW_DLG_NONE;
+        s->dlg_title[0] = s->dlg_body[0] = s->dlg_detail[0] = 0;
+    }
+    zw_send_lock_drop(&s->lock, s->store);
+    s->store[0] = s->bound[0] = s->other_note[0] = s->held_note[0] = 0;
+    s->locked_out = false;
+}
+
+/* The node changed while a payment is being sent: the binding and the record
+ * stay with the node it went through until its end is handled. */
+static void hold_node(struct zw_send *s)
+{
+    if (s->held_note[0]) return;
+    snprintf(s->held_note, sizeof(s->held_note), "The wallet is now connected to another node. The payment being "
+             "sent stays with the node it went through, and this page moves to the new node once that payment "
+             "has finished.");
+    zw_log("send: the node changed while a payment is being sent; its record stays bound to its own node");
+}
+
+/* Take the node's lock; a second window on the same node may only look. */
+static void lock_node(struct zw_send *s)
+{
+    bool elsewhere = false;
+    if (zw_send_lock_take(s->store, &s->lock, &elsewhere)) return;
+    s->locked_out = elsewhere;
+    zw_log(elsewhere ? "send: another wallet window holds this node's payment record; this one will not send"
+                     : "send: cannot create the payment record lock; sending stops if the record cannot be written");
+}
+
+static bool can_leave_node(struct zw_send *s)
+{
+    if (s->pending_save_failed && s->pend.active) {
+        snprintf(s->held_note, sizeof(s->held_note), "Copy the payment identifiers before changing nodes. "
+                 "The latest payment record could not be saved.");
+        if (!zw_pending_save(&s->pend, s->store)) return false;
+        s->pending_save_failed = false;
+    }
+    if (zw_send_busy(s)) { hold_node(s); return false; } /* UI-thread state: a runner stays with its node */
+    if (s->checker) return false;                          /* cleared only by its own handled wake */
+    return true;
+}
+
+bool zw_send_bind(struct zw_send *s, const struct zw_send_env *env)
+{
+    const struct zw_model *m = env->m;
+    if (!s || !s->store_open || m->conn != ZW_CONN_ONLINE || !m->have_chain || !m->chain.chain[0]) return false;
+    char id[ZW_NODE_ID_MAX];
+    zw_send_node_identity(m, id, sizeof(id));
+    if (!strcmp(id, s->bound) && s->bound_port == m->port && !strcmp(s->bound_datadir, m->datadir)) {
+        s->held_note[0] = 0;
+        return false;
+    }
+    if (!can_leave_node(s)) return false;
+    if (s->bound[0]) leave_node(s);
+    snprintf(s->bound, sizeof(s->bound), "%s", id);
+    s->bound_port = m->port;
+    zw_copy(s->bound_datadir, sizeof(s->bound_datadir), m->datadir);
+    zw_send_endpoint_identity(m, s->bound_endpoint);
+    if (!zw_send_store_path(s->store_dir, id, s->store, sizeof(s->store))) return false;
+    lock_node(s);
+    zw_send_other_records(s->store_dir, s->store, s->other_note, sizeof(s->other_note));
+    if (s->other_note[0]) zw_log("send: a payment record of another node is kept and left alone");
+    struct zw_pending p;
+    if (!zw_pending_load(&p, s->store)) return false;
+    s->pend = p;
+    if (s->dlg == ZW_DLG_NONE) { /* shown, with its text, when the Send page opens */
+        zw_send_unknown_text(s, zw_test_coin_units(m));
+        s->focus_unknown = true;
+    }
+    zw_log("send: a payment of unknown outcome through this node waits on the Send page");
+    return true;
+}
+
 const struct zw_send_plan *zw_send_form(const struct zw_send *s) { return &s->form; }
-bool zw_send_busy(const struct zw_send *s) { return s->runner && !zw_sender_finished(s->runner); }
+bool zw_send_busy(const struct zw_send *s) { return s && s->pend.active && !s->pend.finished; }
 
 const char *zw_send_dialog_title(const struct zw_send *s)
 {
@@ -117,11 +206,11 @@ static void apply_max(struct zw_send *s, const struct zw_send_env *env)
 
 /* ---- the view ---- */
 
-static void elide_middle(const char *a, char *out, size_t cap)
+void zw_send_elide(const char *a, size_t keep, char *out, size_t cap)
 {
     size_t n = strlen(a);
-    if (n <= 34) snprintf(out, cap, "%s", a);
-    else snprintf(out, cap, "%.16s\xE2\x80\xA6%s", a, a + n - 16);
+    if (n <= 2 * keep + 2) snprintf(out, cap, "%s", a);
+    else snprintf(out, cap, "%.*s\xE2\x80\xA6%s", (int)keep, a, a + n - keep);
 }
 
 static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_send_view *v)
@@ -133,13 +222,13 @@ static void view_from(struct zw_send *s, const struct zw_model *m, struct zw_sen
         const struct zw_bal_row *r = &m->bal->rows[i];
         if (v->nfrom == ZW_FROM_ITEMS) { v->from_more++; continue; }
         zw_decimal(r->zat, d, sizeof(d));
-        elide_middle(r->addr, el, sizeof(el));
+        zw_send_elide(r->addr, 16, el, sizeof(el));
         snprintf(v->from_items[v->nfrom], sizeof(v->from_items[0]), "%s(%s %s)", el, d, unit);
         snprintf(s->from_addr[v->nfrom], sizeof(s->from_addr[0]), "%s", r->addr);
         if (!strcmp(r->addr, s->form.from)) snprintf(v->from_label, sizeof(v->from_label), "%s", v->from_items[v->nfrom]);
         v->nfrom++;
     }
-    if (!v->from_label[0] && s->form.from[0]) elide_middle(s->form.from, v->from_label, sizeof(v->from_label));
+    if (!v->from_label[0] && s->form.from[0]) zw_send_elide(s->form.from, 16, v->from_label, sizeof(v->from_label));
 }
 
 static void view_avail(const struct zw_send *s, const struct zw_model *m, struct zw_send_view *v)
@@ -165,6 +254,17 @@ static void view_lookalike(const struct zw_model *m, const char *addr, char *out
                      "address.", m->bal->rows[i].addr);
 }
 
+/* The memo whole, or cut before a UTF-8 lead byte with "..." when long. */
+static void memo_preview(const char *memo, char *out, size_t cap)
+{
+    size_t n = strlen(memo);
+    if (n < cap) { memcpy(out, memo, n + 1); return; }
+    size_t cut = cap - 4;
+    while (cut > 0 && ((unsigned char)memo[cut] & 0xC0) == 0x80) cut--;
+    memcpy(out, memo, cut);
+    memcpy(out + cut, "...", 4);
+}
+
 static void view_recipient(const struct zw_send *s, const struct zw_model *m, size_t i, struct zw_send_view *v)
 {
     const struct zw_rcpt *r = &s->form.to[i];
@@ -177,9 +277,13 @@ static void view_recipient(const struct zw_send *s, const struct zw_model *m, si
     enum zw_amt k = zw_amount_text(r->amount, &z);
     v->amt_state[i] = k == ZW_AMT_EMPTY ? ZW_FIELD_EMPTY : k == ZW_AMT_OK ? ZW_FIELD_VALID : ZW_FIELD_INVALID;
     v->memo_on[i] = addr[0] == 'z';
-    snprintf(v->memo_preview[i], sizeof(v->memo_preview[i]), "%s", r->memo);
-    if (strlen(r->memo) >= sizeof(v->memo_preview[i]))
-        memcpy(v->memo_preview[i] + sizeof(v->memo_preview[i]) - 4, "...", 4);
+    /* A memo typed for a z-address stays in the field when the address
+     * becomes a t-address, but it is not sent: say so instead of hiding it. */
+    v->memo_dropped[i] = r->memo[0] && !v->memo_on[i];
+    char preview[96];
+    memo_preview(r->memo, preview, sizeof(preview));
+    snprintf(v->memo_preview[i], sizeof(v->memo_preview[i]), "%s%s",
+             v->memo_dropped[i] ? "Not sent: memos only go to z-addresses. Memo: " : "", preview);
     if (n) view_lookalike(m, addr, v->look[i], sizeof(v->look[i]));
 }
 
@@ -198,10 +302,20 @@ static uint32_t compute_key(const struct zw_send *s)
     h = fnv(h, s->dlg_title, strlen(s->dlg_title));
     h = fnv(h, s->dlg_body, strlen(s->dlg_body));
     h = fnv(h, s->card_txid, strlen(s->card_txid));
+    h = fnv(h, s->pend.reason, strlen(s->pend.reason));
     return fnv(h, s->dlg_detail, strlen(s->dlg_detail));
 }
 
-static void make_view(struct zw_send *s, const struct zw_model *m)
+/* The memo editor's byte count: the N / 512 counter, red and OK off above. */
+static void view_memo(const struct zw_send *s, struct gui_ui *ui, struct zw_send_view *v)
+{
+    const struct gui_input_state *st = s->dlg == ZW_DLG_MEMO ? gui_ui_input_find(ui, "s_memo_edit", false, 0) : NULL;
+    size_t len = st ? st->len : 0;
+    v->memo_len = (uint16_t)(len < UINT16_MAX ? len : UINT16_MAX);
+    v->memo_over = len > ZW_MEMO_MAX;
+}
+
+static void make_view(struct zw_send *s, const struct zw_model *m, struct gui_ui *ui)
 {
     struct zw_send_view *v = &s->view;
     memset(v, 0, sizeof(*v));
@@ -209,6 +323,7 @@ static void make_view(struct zw_send *s, const struct zw_model *m)
     enum gui_style bs;
     snprintf(v->badge, sizeof(v->badge), "%s", zw_send_badge(&s->form, &bs));
     v->badge_style = (uint8_t)bs;
+    snprintf(v->other, sizeof(v->other), "%s", s->held_note[0] ? s->held_note : s->other_note);
     view_from(s, m, v);
     view_avail(s, m, v);
     zw_send_totals(&s->form, zw_test_coin_units(m), v->totals, sizeof(v->totals));
@@ -220,6 +335,9 @@ static void make_view(struct zw_send *s, const struct zw_model *m)
     v->can_add = s->shown < ZW_SEND_RCPT_MAX;
     v->card = s->card;
     v->connected = m->conn == ZW_CONN_ONLINE;
+    v->unknown = zw_send_unknown(s);
+    v->checking = s->checker != NULL;
+    view_memo(s, ui, v);
     s->key = compute_key(s);
 }
 
@@ -242,11 +360,11 @@ bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env)
     if (!s) return false;
     uint32_t old = s->key;
     if (!zw_send_review_current(s, env->m)) zw_send_cancel_review(s, env->ui);
-    s->pend.active = zw_send_busy(s);
     if (s->shield_draft && env->m->bal && !row_of(env->m, s->form.from)) {
         zw_send_clear_form(s, env->ui);
         s->from_user = false;
     }
+    zw_send_bind(s, env);
     read_fields(s, env->ui);
     if (s->from_user && env->m->bal && !row_of(env->m, s->form.from)) s->from_user = false;
     if (!s->from_user) default_from(s, env->m);
@@ -255,7 +373,9 @@ bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env)
     zw_decimal(s->form.fee, fee, sizeof(fee));
     zw_send_seed(env->ui, "s_fee", fee, ZW_AMOUNT_TEXT - 6);
     if (s->fail_pending && s->dlg == ZW_DLG_NONE) zw_send_show_failure(s, env->ui);
-    make_view(s, env->m);
+    if (s->focus_unknown && s->dlg == ZW_DLG_UNKNOWN) gui_ui_focus(env->ui, "su_close"); /* loaded by zw_send_bind */
+    s->focus_unknown = false;
+    make_view(s, env->m, env->ui);
     return s->key != old;
 }
 

@@ -24,7 +24,7 @@ enum zw_err {
     ZW_ERR_RPC, ZW_ERR_NOMEM, ZW_ERR_IO, ZW_ERR_SEARCHING
 };
 
-enum zw_profile { ZW_PROFILE_AUTO, ZW_PROFILE_Z23, ZW_PROFILE_ZCLASSICD };
+enum zw_profile { ZW_PROFILE_AUTO, ZW_PROFILE_Z23, ZW_PROFILE_ZCLASSICD, ZW_PROFILE_RELEASE2 };
 
 struct zw_options {
     char datadir[ZW_PATH];
@@ -62,6 +62,8 @@ void zw_fmt_age(int64_t seconds, char *buf, size_t cap); /* "16 s", "3 min", "2 
 /* ---- locate ---- */
 FILE *zw_fopen_read(const char *path_utf8);
 FILE *zw_fopen_append_private(const char *path_utf8);
+/* Environment variable as UTF-8; empty string when unset or too long. */
+const char *zw_env_utf8(const char *name, char *buf, size_t cap);
 enum zw_cred { ZW_CRED_NONE, ZW_CRED_COOKIE, ZW_CRED_CONF };
 struct zw_endpoint {
     char host[16];
@@ -110,15 +112,21 @@ struct zw_rpc {
     struct zw_cancel *cancel; /* may be NULL */
     struct zw_locate_report report;
     bool missing_walletsummary, missing_getwalletsummary, z23_refused;
-    bool may_send; /* only the Send runner's client may call z_sendmany */
+    bool may_send;  /* only the Send runner's client may call z_sendmany */
+    bool send_flow; /* the Send runner and its "Check again": the send's status reads */
     uint32_t next_id;
     uint32_t deadline_ms; /* 0 = 5000 */
     atomic_int phase;
     atomic_llong progress_ms; /* monotonic ms of the last finished node call (the watchdog measures from it) */
 };
-/* Against zclassicd only the allowlisted calls are sent (R5): the reads and
- * the Send page's z_sendmany and its status reads. */
+/* Against zclassicd only the allowlisted reads are sent (R5). */
 bool zw_rpc_legacy_allowed(const char *method);
+/* The Send page's own calls, outside the read allowlist and refused to any
+ * other client on any node: z_sendmany only with may_send (the runner of a
+ * payment confirmed in its dialog), its status, journal and mempool reads
+ * only with send_flow (that runner and its "Check again"). */
+bool zw_rpc_send_flow_method(const char *method);
+bool zw_rpc_send_flow_allowed(const char *method, bool may_send, bool send_flow);
 /* Locate the node now if needed; false when none was found. */
 bool zw_rpc_ensure(struct zw_rpc *r);
 /* REFUSED, or a TIMEOUT while connecting: nothing listens on the port. */
@@ -202,7 +210,7 @@ enum zw_conn { ZW_CONN_STARTING, ZW_CONN_NOT_FOUND, ZW_CONN_REFUSED, ZW_CONN_WAR
                ZW_CONN_AUTH, ZW_CONN_BAD_REPLY, ZW_CONN_ONLINE };
 enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FINDING,
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL };
-enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW };
+enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW, ZW_MENU_CONNECTION };
 
 struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */

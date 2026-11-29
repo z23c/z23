@@ -25,6 +25,7 @@ enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG };
 
 struct app {
     const struct zw_options *o;
+    const struct zw_options *alternate;
     struct gui_window *win;
     struct gui_tree *tree;
     struct gui_ui *ui;
@@ -45,6 +46,7 @@ static int64_t wall_s(void) { return (int64_t)time(NULL); }
 static void home_shield(struct app *a, const char *issued);
 static void set_screen(struct app *a, size_t s);
 static bool shield_snapshot(struct app *a);
+static bool switch_connection(struct app *a);
 
 static bool rebuild(struct app *a)
 {
@@ -102,6 +104,11 @@ static void render(struct app *a)
     float sc;
     gui_window_size(a->win, &w, &h, &sc);
     update_narrow(a, w, sc);
+    struct zw_send_env benv = send_env(a);
+    if (zw_send_bind(a->model.send, &benv)) { /* a payment of unknown outcome through this node */
+        snprintf(a->model.msg, sizeof(a->model.msg), "A payment's outcome is unknown: see the Send page");
+        a->model_dirty = true;
+    }
     if (a->screen == ZW_SCREEN_SEND && a->model.send) { /* mirror the fields; derive the page */
         struct zw_send_env env = send_env(a);
         a->model.now_s = env.now_s;
@@ -308,6 +315,7 @@ static void send_apply(struct app *a, const struct zw_send_out *out)
         enqueue(a, ZW_Q_WALLET);
         enqueue(a, ZW_Q_BALANCES);
     }
+    if (out->quit) a->running = false; /* "Close anyway" */
 }
 
 static void send_action(struct app *a, const char *name)
@@ -387,6 +395,17 @@ static void set_screen(struct app *a, size_t s)
     page_poll(a);
 }
 
+/* The close button while a payment is being sent or of unknown outcome:
+ * the Send page asks first (a second close closes). */
+static bool close_guarded(struct app *a)
+{
+    struct zw_send_env env = send_env(a);
+    if (!zw_send_close_requested(a->model.send, &env)) return false;
+    set_screen(a, ZW_SCREEN_SEND);
+    a->model_dirty = true;
+    return true;
+}
+
 static void refresh_now(struct app *a)
 {
     a->model.generation++;
@@ -461,7 +480,10 @@ static bool dispatch_menu(struct app *a, const char *name)
 static void dispatch(struct app *a, const struct gui_action *act)
 {
     char buf[1200];
-    if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
+    if (!strcmp(act->name, "connection.open")) set_menu(a, ZW_MENU_CONNECTION);
+    else if (!strcmp(act->name, "connection.switch")) {
+        if (a->model.menu == ZW_MENU_CONNECTION) (void)switch_connection(a);
+    } else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act)) return;
     else if (!strcmp(act->name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
@@ -531,7 +553,7 @@ static void handle_event(struct app *a, const struct gui_event *ev)
 {
     struct gui_action act;
     switch (ev->type) {
-    case GUI_EV_CLOSE: a->running = false; return;
+    case GUI_EV_CLOSE: a->running = close_guarded(a); return;
     case GUI_EV_TIMER: on_timer(a, ev->timer.id); return;
     case GUI_EV_WAKE: drain(a); send_wake(a); return;
     case GUI_EV_KEY: on_key(a, ev); break;
@@ -648,31 +670,21 @@ static void log_exit(const struct app *a)
     }
 }
 
-int zw_app_run(const struct zw_options *o)
+static bool prepare_session(struct app *a)
 {
-    struct app *a = calloc(1, sizeof(*a));
-    if (!a) return 3;
-    a->bench.first_balance_ms = -1;
-    a->o = o;
-    char err[160];
-    zw_model_init(&a->model, o->profile);
-    a->model.send = zw_send_new(); /* NULL: the Send page says it is unavailable */
-    if (!open_window(a, err, sizeof(err))) {
-        zw_log("cannot open a window: %s", err);
-        free(a);
-        return 3;
-    }
+    zw_model_init(&a->model, a->o->profile);
     a->tree = gui_tree_new();
     a->ui = a->tree ? gui_ui_new(a->tree) : NULL;
-    a->worker = a->ui ? zw_worker_start(a->win, o) : NULL;
-    if (!a->worker) {
-        zw_log("cannot start (out of memory or thread failure)");
-        gui_ui_free(a->ui);
-        gui_tree_free(a->tree);
-        gui_window_close(a->win);
-        free(a);
-        return 3;
-    }
+    a->worker = a->ui ? zw_worker_start(a->win, a->o) : NULL;
+    return a->worker != NULL;
+}
+
+static void start_session(struct app *a)
+{
+    const struct zw_options *o = a->o;
+    a->model.send = zw_send_new(); /* NULL: the Send page says it is unavailable */
+    if (!o->script[0] && !o->shot[0] && !o->bench[0] && o->qa_frames <= 0) /* fixture runs record nothing, so never send */
+        zw_send_open_store(a->model.send, NULL);
     gui_ui_set_window(a->ui, a->win);
     gui_window_set_live_hook(a->win, live_tick, a);
     zw_home_sources(a->ui, &a->model);
@@ -680,19 +692,93 @@ int zw_app_run(const struct zw_options *o)
     render(a);
     enqueue_all(a);
     gui_window_timer_set(a->win, T_POLL, POLL_SYNCED_MS, false);
-    int rc = o->script[0] ? run_script(a) : loop(a);
-    if (o->bench[0]) zw_bench_write(o->bench, &a->bench);
-    log_exit(a);
-    gui_window_set_live_hook(a->win, NULL, NULL);
+}
+
+static void release_session(struct app *a)
+{
     zw_worker_stop(a->worker); /* joins: nothing touches the window after this line */
     zw_send_free(a->model.send); /* joins a send runner the same way */
     a->model.send = NULL;
     gui_ui_free(a->ui);
     gui_tree_free(a->tree);
-    gui_window_close(a->win);
     free(a->model.rcv.list);
     a->model.rcv.list = NULL;
     zw_model_free(&a->model);
+}
+
+static bool switch_connection(struct app *a)
+{
+    const struct zw_send *s = a->model.send;
+    if (s && (s->pend.active || s->runner || s->checker)) {
+        set_menu(a, ZW_MENU_NONE);
+        set_screen(a, ZW_SCREEN_SEND);
+        show_msg(a, "Resolve the existing payment on this connection before switching.");
+        return false;
+    }
+    struct app *next = calloc(1, sizeof(*next));
+    if (!next) {
+        show_msg(a, "Could not open the selected connection.");
+        return false;
+    }
+    next->win = a->win;
+    next->o = a->alternate;
+    next->alternate = a->o;
+    next->running = a->running;
+    next->frames = a->frames;
+    next->bench = a->bench;
+    if (!prepare_session(next)) {
+        release_session(next);
+        free(next);
+        show_msg(a, "Could not start the selected connection.");
+        return false;
+    }
+    next->model.generation = a->model.generation + 1;
+    gui_window_set_live_hook(a->win, NULL, NULL);
+    gui_window_timer_cancel(a->win, T_POLL);
+    gui_window_timer_cancel(a->win, T_WATCHDOG);
+    gui_window_timer_cancel(a->win, T_MSG);
+    gui_window_timer_cancel(a->win, T_BLINK);
+    release_session(a); /* cancel and join before the new worker receives its first request */
+    *a = *next;
+    free(next);
+    start_session(a);
+    return true;
+}
+
+/* Launch overrides belong to the network the operator specified. Both
+ * option objects outlive both workers, including a switch back. */
+static void alternate_options(const struct zw_options *launch, struct zw_options *alternate)
+{
+    *alternate = *launch;
+    alternate->profile = launch->profile == ZW_PROFILE_RELEASE2 ? ZW_PROFILE_AUTO : ZW_PROFILE_RELEASE2;
+    alternate->datadir[0] = 0;
+    alternate->rpcport = 0;
+}
+
+int zw_app_run(const struct zw_options *o)
+{
+    struct app *a = calloc(1, sizeof(*a));
+    if (!a) return 3;
+    struct zw_options alternate;
+    alternate_options(o, &alternate);
+    a->bench.first_balance_ms = -1;
+    a->o = o;
+    a->alternate = &alternate;
+    char err[160];
+    int rc = 3;
+    if (!open_window(a, err, sizeof(err))) {
+        zw_log("cannot open a window: %s", err);
+    } else if (prepare_session(a)) {
+        start_session(a);
+        rc = o->script[0] ? run_script(a) : loop(a);
+        if (o->bench[0]) zw_bench_write(o->bench, &a->bench);
+        log_exit(a);
+        gui_window_set_live_hook(a->win, NULL, NULL);
+    } else {
+        zw_log("cannot start (out of memory or thread failure)");
+    }
+    release_session(a);
+    if (a->win) gui_window_close(a->win);
     free(a);
     return rc;
 }

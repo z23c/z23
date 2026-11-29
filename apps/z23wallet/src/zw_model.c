@@ -141,8 +141,15 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
     }
     struct zw_model before = *m;
     bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
+    bool chain_now = r->kind == ZW_Q_CHAIN && r->err == ZW_OK;
     if (r->err != ZW_OK) apply_error(m, r);
     else apply_ok(m, r);
+    /* The chain shown always comes from the node the model now names (the
+     * Send page's record identity is built from both): after a handover to
+     * another node the previous node's chain is dropped until the new one
+     * reports its own. The endpoint is its port and data folder: the profile
+     * alone can be refined by one query (the wallet probe) on the same node. */
+    if (!chain_now && (m->port != before.port || strcmp(m->datadir, before.datadir))) m->have_chain = false;
     if (m->conn != ZW_CONN_ONLINE) m->wallet_cached = m->have_wallet;
     zw_result_release(r);
     before.bal = m->bal; /* the table pointer alone is compared by bal_changed */

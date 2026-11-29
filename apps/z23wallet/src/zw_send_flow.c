@@ -28,11 +28,44 @@ static const char k_interrupted[] = "The send was interrupted before the transac
 static const char k_gave_up[] =
     "The wallet could not reach the node to confirm this payment. It may or may not have been queued. "
     "This wallet will not send it again: check your transactions before sending again.";
+static const char k_still_working[] =
+    "The node answered every time that it was still working on this payment, and the wallet stopped waiting "
+    "for it. It may have been sent. This wallet will not send it again: check your transactions before sending "
+    "again.";
 static const char k_old_node[] =
     "The connection was lost while sending, and this node is too old to tell whether the payment was queued. "
     "Check your transactions before sending again.";
 static const char k_refused_prefix[] =
     "The node refused a repeat of this payment, and an earlier attempt may already have been queued.";
+static const char k_not_understood[] =
+    "The node's answer to this payment was not understood, so the wallet cannot tell whether it was sent. "
+    "It may have been sent. This wallet will not send it again: check your transactions before sending again.";
+static const char k_z23_unknown[] =
+    "The node built this payment but cannot yet say whether it reached the network, so it may have been sent. "
+    "The node will not send it twice, and neither will this wallet: check your transactions before sending again.";
+
+const char *zw_flow_not_understood_text(void) { return k_not_understood; }
+const char *zw_flow_z23_unknown_text(void) { return k_z23_unknown; }
+
+bool zw_txid_ok(const char *s)
+{
+    size_t n = 0;
+    for (; s[n]; n++)
+        if (!((s[n] >= '0' && s[n] <= '9') || (s[n] >= 'a' && s[n] <= 'f') || (s[n] >= 'A' && s[n] <= 'F')))
+            return false;
+    return n == 64;
+}
+
+bool zw_opid_ok(const char *s)
+{
+    size_t n = 0;
+    for (; s[n]; n++) {
+        char c = s[n];
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || strchr("._:-", c);
+        if (!ok) return false;
+    }
+    return n > 0 && n < 120;
+}
 
 const char *zw_flow_text(enum zw_flow_state s)
 {
@@ -47,6 +80,7 @@ const char *zw_flow_text(enum zw_flow_state s)
 }
 
 const char *zw_flow_gave_up_text(void) { return k_gave_up; }
+const char *zw_flow_still_working_text(void) { return k_still_working; }
 const char *zw_flow_old_node_text(void) { return k_old_node; }
 
 void zw_flow_retry_refused(const char *reason, char *buf, size_t cap)
@@ -59,6 +93,7 @@ bool zw_flow_is_flow_text(const char *s)
 {
     return !strcmp(s, ZW_TXT_UNKNOWN) || !strcmp(s, k_expired) || !strcmp(s, k_lost) ||
            !strcmp(s, k_interrupted) || !strcmp(s, k_gave_up) || !strcmp(s, k_old_node) ||
+           !strcmp(s, k_not_understood) || !strcmp(s, k_z23_unknown) ||
            !strncmp(s, k_refused_prefix, strlen(k_refused_prefix));
 }
 
@@ -71,7 +106,10 @@ enum zw_call_class zw_flow_classify(enum zw_err err, const struct zw_rpc_error *
     if (err == ZW_ERR_RPC) { /* a JSON-RPC answer: nothing was queued, unless warming */
         snprintf(msg, cap, "%s", e->message);
         if (keyed && e->code == -28) return ZW_CALL_AMBIGUOUS;
-        if (keyed && !strncmp(e->message, "z_sendmany", 10) && !strstr(e->message, "idempotency_key"))
+        /* Only on the first call: after an unanswered keyed call that may be
+         * queued, a usage text (an older binary on the same port) must not
+         * make the runner send the unkeyed form, a second transaction. */
+        if (keyed && first && !strncmp(e->message, "z_sendmany", 10) && !strstr(e->message, "idempotency_key"))
             return ZW_CALL_KEY_UNSUPPORTED;
         return ZW_CALL_DEFINITIVE;
     }
@@ -103,14 +141,21 @@ static void copy_field(char *dst, size_t cap, const struct json_value *o, const 
     if (v && v->type == JSON_STR) snprintf(dst, cap, "%s", json_get_str(v));
 }
 
+/* A txid field: kept only when it is 64 hex characters. */
+static void copy_txid(char *dst, size_t cap, const struct json_value *o, const char *k)
+{
+    copy_field(dst, cap, o, k);
+    if (!zw_txid_ok(dst)) dst[0] = 0;
+}
+
 static void parse_queue_entry(const struct json_value *it, struct zw_queue_entry *q)
 {
     memset(q, 0, sizeof(*q));
     q->present = true;
     copy_field(q->status, sizeof(q->status), it, "status");
     const struct json_value *r = json_get(it, "result");
-    if (r && r->type == JSON_OBJ) copy_field(q->txid, sizeof(q->txid), r, "txid");
-    if (!q->txid[0]) copy_field(q->txid, sizeof(q->txid), it, "txid");
+    if (r && r->type == JSON_OBJ) copy_txid(q->txid, sizeof(q->txid), r, "txid");
+    if (!q->txid[0]) copy_txid(q->txid, sizeof(q->txid), it, "txid");
     const struct json_value *e = json_get(it, "error");
     if (e && e->type == JSON_OBJ) copy_field(q->error, sizeof(q->error), e, "message");
     q->has_last_error = json_get(it, "last_error") != NULL;
@@ -143,7 +188,7 @@ bool zw_flow_journal_find(const struct json_value *reply, const char *opid, stru
     if (!it) return true;
     j->present = true;
     copy_field(j->state, sizeof(j->state), it, "state");
-    copy_field(j->txid, sizeof(j->txid), it, "txid");
+    copy_txid(j->txid, sizeof(j->txid), it, "txid");
     return true;
 }
 
@@ -161,52 +206,111 @@ static void verdict(struct zw_verdict *v, enum zw_flow_state s, const char *txid
     snprintf(v->text, sizeof(v->text), "%s", text ? text : zw_flow_text(s));
 }
 
-static bool resolve_journal(const struct zw_queue_entry *q, const struct zw_journal_entry *j, struct zw_verdict *v)
+/* SENT needs a txid the wallet can show; "done" without one is a final
+ * unknown outcome (LOST: nothing later will make it clearer). */
+static void sent_or_unknown(struct zw_verdict *v, const char *txid)
 {
-    if (!strcmp(j->state, "committed")) verdict(v, ZW_FLOW_SENT, j->txid[0] ? j->txid : q->txid, "");
+    if (zw_txid_ok(txid)) verdict(v, ZW_FLOW_SENT, txid, "");
+    else verdict(v, ZW_FLOW_LOST, "", "The node reported this payment as done but gave no valid transaction id, so "
+                 "the wallet cannot confirm it. It may have been sent: check your transactions before sending again.");
+}
+
+static void resolve_journal(const struct zw_queue_entry *q, const struct zw_journal_entry *j, struct zw_verdict *v)
+{
+    if (!strcmp(j->state, "committed")) sent_or_unknown(v, j->txid[0] ? j->txid : q->txid);
     else if (!strcmp(j->state, "expired")) verdict(v, ZW_FLOW_EXPIRED, "", NULL);
     else if (!strcmp(j->state, "outcome_unknown")) verdict(v, ZW_FLOW_UNKNOWN, j->txid, NULL);
     else if (!strcmp(j->state, "released")) verdict(v, ZW_FLOW_FAILED, "", q->error[0] ? q->error : k_interrupted);
-    else verdict(v, ZW_FLOW_SENDING, "", NULL); /* started: the operation is live */
-    return true;
+    else if (!strcmp(j->state, "started")) verdict(v, ZW_FLOW_SENDING, "", NULL); /* the operation is live */
+    else verdict(v, ZW_FLOW_UNKNOWN, "", NULL); /* a journal state this wallet does not know */
 }
 
-static void resolve_queue(const struct zw_queue_entry *q, struct zw_verdict *v)
+static const char *const k_before_broadcast[] = {
+    "insufficient", "not enough", "no utxo", "no unspent", "could not find", "coinbase", "wallet is locked",
+    "walletpassphrase", "invalid parameter", "invalid amount", "invalid address", "invalid from address",
+    "invalid zaddr", "invalid taddr", "invalid memo", "amount out of range", "too small", "dust", "too many",
+    "too large", "larger than", "failed to build", "failed to sign", "failed to construct", "token-bearing", "zslp",
+    "mint baton",
+};
+
+bool zw_flow_error_before_broadcast(const char *raw)
 {
-    if (!strcmp(q->status, "success")) verdict(v, ZW_FLOW_SENT, q->txid, "");
-    else if (!strcmp(q->status, "failed") || !strcmp(q->status, "cancelled"))
-        verdict(v, ZW_FLOW_FAILED, "", q->error[0] ? q->error : "The send failed.");
+    char e[256];
+    size_t i = 0;
+    for (; raw[i] && i + 1 < sizeof(e); i++) e[i] = raw[i] >= 'A' && raw[i] <= 'Z' ? (char)(raw[i] + 32) : raw[i];
+    e[i] = 0;
+    for (size_t k = 0; e[0] && k < sizeof(k_before_broadcast) / sizeof(k_before_broadcast[0]); k++)
+        if (strstr(e, k_before_broadcast[k])) return true;
+    return false;
+}
+
+/* A failed operation: "not sent" only with proof (the journal has no record
+ * of a keyed send, or the error comes before broadcast); otherwise the
+ * wallet cannot tell, which ends as LOST (an unknown outcome). */
+static void resolve_failed(const struct zw_queue_entry *q, bool no_record, struct zw_verdict *v)
+{
+    if (no_record || !strcmp(q->status, "cancelled") || zw_flow_error_before_broadcast(q->error)) {
+        verdict(v, ZW_FLOW_FAILED, "", q->error[0] ? q->error : "The send failed before anything was built.");
+        return;
+    }
+    v->state = ZW_FLOW_LOST;
+    v->txid[0] = 0;
+    snprintf(v->text, sizeof(v->text), "The node reported this payment as failed, but its error does not show whether "
+             "the transaction was already built and broadcast, so it may have been sent. Check your transactions "
+             "before sending again. (%.160s)", q->error[0] ? q->error : "no error text");
+}
+
+static void resolve_queue(const struct zw_queue_entry *q, bool no_record, struct zw_verdict *v)
+{
+    if (!strcmp(q->status, "success")) sent_or_unknown(v, q->txid);
+    else if (!strcmp(q->status, "failed") || !strcmp(q->status, "cancelled")) resolve_failed(q, no_record, v);
     else if (q->txid[0] || q->has_last_error) verdict(v, ZW_FLOW_UNKNOWN, q->txid, NULL);
-    else verdict(v, ZW_FLOW_SENDING, "", NULL); /* queued / executing */
+    else if (!q->status[0] || !strcmp(q->status, "queued") || !strcmp(q->status, "executing"))
+        verdict(v, ZW_FLOW_SENDING, "", NULL);
+    else verdict(v, ZW_FLOW_UNKNOWN, "", NULL); /* a queue status this wallet does not know */
+}
+
+/* absence_proves: inside the runner, against the node that took the send, a
+ * keyed send with no journal row was never built (beta13 sendflow.h). */
+static void resolve(bool keyed, const struct zw_queue_entry *q, bool journal_known, const struct zw_journal_entry *j,
+                    bool absence_proves, struct zw_verdict *v)
+{
+    bool no_record = absence_proves && keyed && journal_known && !j->present;
+    if (keyed && journal_known && j->present) resolve_journal(q, j, v);
+    else if (q->present) resolve_queue(q, no_record, v);
+    else if (no_record) verdict(v, ZW_FLOW_FAILED, "", k_interrupted);
+    else verdict(v, ZW_FLOW_LOST, "", NULL);
 }
 
 void zw_flow_resolve(bool keyed, const struct zw_queue_entry *q, bool journal_known,
                      const struct zw_journal_entry *j, struct zw_verdict *v)
 {
-    if (keyed && journal_known && j->present) resolve_journal(q, j, v);
-    else if (q->present) resolve_queue(q, v);
-    else if (keyed && journal_known) verdict(v, ZW_FLOW_FAILED, "", k_interrupted);
-    else verdict(v, ZW_FLOW_LOST, "", NULL);
+    resolve(keyed, q, journal_known, j, true, v);
+}
+
+void zw_flow_resolve_check(const struct zw_queue_entry *q, bool journal_known, const struct zw_journal_entry *j,
+                           struct zw_verdict *v)
+{
+    resolve(true, q, journal_known, j, false, v);
 }
 
 /* A keyed Z23 z_sendmany: {"state":"committed","txid","replayed"} and its
- * refusals (released, in_progress, fee_changed, outcome_unknown, key_conflict). */
+ * refusals (released, in_progress, fee_changed, outcome_unknown, key_conflict).
+ * Only released and fee_changed prove nothing was sent (the key is free). */
 void zw_flow_z23_state(const struct json_value *body, struct zw_verdict *v)
 {
     char state[32], txid[80], msg[256];
     copy_field(state, sizeof(state), body, "state");
-    copy_field(txid, sizeof(txid), body, "txid");
+    copy_txid(txid, sizeof(txid), body, "txid");
     copy_field(msg, sizeof(msg), body, "message");
-    if (!strcmp(state, "committed") && strlen(txid) == 64) verdict(v, ZW_FLOW_SENT, txid, "");
+    if (!strcmp(state, "committed")) sent_or_unknown(v, txid);
     else if (!strcmp(state, "in_progress")) verdict(v, ZW_FLOW_SENDING, "", NULL);
-    else if (!strcmp(state, "outcome_unknown")) verdict(v, ZW_FLOW_UNKNOWN, txid, NULL);
     else if (!strcmp(state, "released"))
         verdict(v, ZW_FLOW_FAILED, "", msg[0] ? msg : "The node refused the send before recording it. Nothing was sent.");
     else if (!strcmp(state, "fee_changed"))
         verdict(v, ZW_FLOW_FAILED, "", "The wallet fee changed since you reviewed this payment. Nothing was sent.");
-    else if (!strcmp(state, "key_conflict"))
-        verdict(v, ZW_FLOW_FAILED, "", "The node already used this payment's key for a different request.");
-    else verdict(v, ZW_FLOW_FAILED, "", "The node's answer to the send was not understood.");
+    else if (!strcmp(state, "outcome_unknown")) verdict(v, ZW_FLOW_UNKNOWN, txid, k_z23_unknown);
+    else verdict(v, ZW_FLOW_UNKNOWN, txid, k_not_understood); /* key_conflict, or a state this wallet does not know */
 }
 
 /* ---- humaneSendError: the most specific cause first ---- */

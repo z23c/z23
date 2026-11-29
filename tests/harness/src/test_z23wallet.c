@@ -192,6 +192,15 @@ static void test_locate_z23(void)
     struct zw_locate_report rep = {0};
     CHECK("datadir with cookie and .rpcport is found", zw_locate(&o, &ep, &rep) && ep.port == 19999 &&
           ep.profile == ZW_PROFILE_Z23 && ep.cred_src == ZW_CRED_COOKIE && !strncmp(ep.auth, "Basic ", 6));
+    mkdirs(TMP "/release2_port");
+    zw_mock_write_cookie(TMP "/release2_port", COOKIE);
+    remove(TMP "/release2_port/.rpcport");
+    struct zw_options rel2 = { .datadir = TMP "/release2_port", .profile = ZW_PROFILE_RELEASE2 };
+    CHECK("the dedicated Release2 cookie uses loopback 28123 by default",
+          zw_locate(&rel2, &ep, &rep) && !strcmp(ep.host, "127.0.0.1") && ep.port == 28123);
+    write_file(TMP "/release2_port", ".rpcport", "28123extra");
+    CHECK("Release2 refuses malformed port without ordinary discovery or retained credentials",
+          !zw_locate(&rel2, &ep, &rep) && rep.ntried == 1 && !ep.valid && !ep.auth[0]);
     o.rpcport = 7;
     CHECK("--rpcport wins over .rpcport", zw_locate(&o, &ep, &rep) && ep.port == 7);
     mkdirs(TMP "/emptydd");
@@ -318,8 +327,7 @@ static bool node_start(struct node *n, const char *scenario, const char *tag)
     zw_mock_write_cookie(n->dir, COOKIE);
     char sc[256];
     if (scenario) snprintf(sc, sizeof(sc), FIX "%s", scenario);
-    else snprintf(sc, sizeof(sc), "%s", n->dir); /* per-test mutable RPC replies */
-    n->mock = zw_mock_start(sc, n->dir, &n->port);
+    n->mock = zw_mock_start(scenario ? sc : n->dir, n->dir, &n->port);
     if (!n->mock) return false;
     snprintf(n->opt.datadir, sizeof(n->opt.datadir), "%s", n->dir);
     n->opt.rpcport = n->port;
@@ -473,9 +481,14 @@ static void test_rpc_conf(void)
     CHECK("[27] getwalletsummary [0] is asked first and parsed", zw_query_run(n.rpc, ZW_Q_WALLET, &res) == ZW_OK &&
           res.wallet.spendable == 1250000000 && res.wallet.total == 1590000000 && zw_mock_saw(n.mock, "\"getwalletsummary\",\"params\":[0]"));
     json_init(&r);
-    CHECK("A missing status method names the unsupported RPC",
+    unsigned status_before = zw_mock_request_count(n.mock);
+    CHECK("Ordinary wallet reads cannot poll a payment operation",
           zw_rpc_call(n.rpc, "z_getoperationstatus", "[]", &r, &e) == ZW_ERR_RPC &&
-          e.code == -32601 && !strcmp(e.message, "RPC -32601: the node does not support z_getoperationstatus."));
+          e.code == 0 && strstr(e.message, "outside a payment confirmed in Send") &&
+          zw_mock_request_count(n.mock) == status_before);
+    CHECK("A missing read-only method names the unsupported RPC",
+          zw_rpc_call(n.rpc, "getnetworksolps", "[17]", &r, &e) == ZW_ERR_RPC &&
+          e.code == -32601 && !strcmp(e.message, "RPC -32601: the node does not support getnetworksolps."));
     unsigned before = zw_mock_request_count(n.mock);
     /* z_sendmany is on the allowlist for the Send runner (z23wallet_send); a
      * call off the list, such as sendtoaddress, is refused here. */
@@ -797,8 +810,42 @@ static void test_mock_clock_shift(void)
     node_stop(&n);
 }
 
+static void test_release2_profile(void)
+{
+    struct node n;
+    bool started = node_start(&n, NULL, "release2_profile");
+    CHECK("Release2 loopback fixture opens", started);
+    if (!started) { node_stop(&n); return; }
+    n.opt.profile = ZW_PROFILE_RELEASE2;
+    struct json_value v = {0};
+    struct zw_rpc_error e = {0};
+    write_file(n.dir, "getblockhash.json", "\"0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7\"");
+    write_file(n.dir, "walletsummary.json", "{\"spendable_zat\":500000000}");
+    static const char *const ids[] = {"ironwood-rel2", "main", "ironwood", "ironwood-rel2-extra"};
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        char chain[100];
+        snprintf(chain, sizeof(chain), "{\"chain\":\"%s\"}", ids[i]);
+        write_file(n.dir, "getblockchaininfo.json", chain);
+        CHECK("only the exact Release2 identity reads the wallet",
+              zw_rpc_call(n.rpc, "walletsummary", "[]", &v, &e) == (i ? ZW_ERR_BAD_REPLY : ZW_OK) &&
+              zw_mock_calls(n.mock, "walletsummary") == 1);
+    }
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\"}");
+    write_file(n.dir, "getblockhash.json", "\"different genesis\"");
+    CHECK("wrong genesis cannot reveal balances", zw_rpc_call(n.rpc, "walletsummary", "[]", &v, &e) == ZW_ERR_BAD_REPLY &&
+          zw_mock_calls(n.mock, "walletsummary") == 1);
+    n.rpc->send_flow = n.rpc->may_send = true;
+    CHECK("the experimental connection refuses submissions and address creation locally",
+          zw_rpc_call(n.rpc, "z_sendmany", "[]", &v, &e) == ZW_ERR_RPC &&
+          zw_rpc_call(n.rpc, "z_getreceiveaddress", "[]", &v, &e) == ZW_ERR_RPC &&
+          !zw_mock_calls(n.mock, "z_sendmany") && !zw_mock_calls(n.mock, "z_getreceiveaddress"));
+    json_free(&v);
+    node_stop(&n);
+}
+
 static void test_rpc(void)
 {
+    test_release2_profile();
     hermetic_env();
     remove(TMP "/session.log");
     zw_log_open(TMP "/session.log");
@@ -1893,6 +1940,123 @@ static bool app_balance_reply(struct app *a)
     return true;
 }
 
+static void chooser_open(struct app *a)
+{
+    dispatch(a, &(struct gui_action){ .name = "menu.edit" });
+    render(a);
+    CHECK("Edit exposes the wallet connection chooser", gui_tree_find(a->tree, "me_settings") >= 0);
+    dispatch(a, &(struct gui_action){ .name = "connection.open" });
+    render(a);
+    CHECK("the connection chooser explains its scope", gui_tree_find(a->tree, "connection_info") >= 0);
+}
+
+static void chooser_apply(struct app *a)
+{
+    chooser_open(a);
+    dispatch(a, &(struct gui_action){ .name = "connection.switch" });
+}
+
+static void chooser_refuses_pending(struct app *a)
+{
+    a->model.send->pend.active = true;
+    a->model.send->pend.finished = true;
+    snprintf(a->model.send->pend.opid, sizeof(a->model.send->pend.opid), "opid-keep");
+    const struct zw_options *before = a->o;
+    chooser_apply(a);
+    CHECK("unresolved operation stays on its sender and remains visible",
+          a->o == before && a->screen == ZW_SCREEN_SEND && a->model.send->pend.active &&
+          !strcmp(a->model.send->pend.opid, "opid-keep"));
+    memset(&a->model.send->pend, 0, sizeof(a->model.send->pend));
+}
+
+static void chooser_research_fixture(struct node *n)
+{
+    const char *dir = TMP "/chooser-home/.zclassic-c23-ironwood-release2";
+    char port[16];
+    snprintf(port, sizeof(port), "%u", (unsigned)n->port);
+    mkdirs(dir);
+    set_env("HOME", TMP "/chooser-home");
+    zw_mock_write_cookie(dir, COOKIE);
+    write_file(dir, ".rpcport", port);
+    write_file(n->dir, "getblockhash.json", "\"0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7\"");
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":29,\"headers\":29}");
+    write_file(n->dir, "walletsummary.json", "{\"schema\":\"zcl.wallet_summary.v1\",\"spendable_zat\":700000000}");
+    write_file(n->dir, "getnetworkinfo.json", "{\"connections\":1}");
+    write_file(n->dir, "getinfo.json", "{}");
+    write_file(n->dir, "listunspent.json", "[]");
+    write_file(n->dir, "z_listunspent.json", "[]");
+}
+
+static void chooser_check_round_trip(struct app *a, struct node *research)
+{
+    const struct zw_options *ordinary = a->o;
+    uint32_t generation = a->model.generation;
+    snprintf(a->model.rcv.fresh_z, sizeof(a->model.rcv.fresh_z), "previous-session");
+    chooser_apply(a);
+    CHECK("fresh Release2 session clears addresses and balances before reading",
+          a->o->profile == ZW_PROFILE_RELEASE2 && a->model.generation != generation &&
+          !a->model.have_wallet && !a->model.rcv.fresh_z[0] && !a->model.bal);
+    struct zw_result stale = { .kind = ZW_Q_WALLET, .generation = generation, .err = ZW_OK };
+    drain_result(a, &stale);
+    CHECK("retired wallet result cannot restore the old balance", !a->model.have_wallet);
+    CHECK("selected read-only profile is visible before the first response",
+          gui_tree_find(a->tree, "status_release2") >= 0);
+    settle(a);
+    CHECK("verified Release2 wallet and height come from the new loopback node",
+          a->model.port == research->port && a->model.have_chain && a->model.chain.blocks == 29 &&
+          !strcmp(a->model.chain.chain, "ironwood-rel2") && a->model.have_wallet &&
+          a->model.wallet.spendable == 700000000);
+    chooser_apply(a);
+    CHECK("switch back clears Release2 readings and restores the exact ordinary launch options",
+          a->o == ordinary && !a->model.have_wallet && !a->model.have_chain);
+    CHECK("ordinary status bar returns to its original layout", gui_tree_find(a->tree, "status_release2") < 0);
+    settle(a);
+    CHECK("ordinary wallet reconnects to its own authenticated endpoint",
+          a->model.port == ordinary->rpcport && a->model.have_wallet &&
+          a->model.profile == ZW_PROFILE_ZCLASSICD);
+}
+
+static void chooser_wrong_network(struct app *a, struct node *research)
+{
+    size_t calls = zw_mock_calls(research->mock, "walletsummary");
+    write_file(research->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood\",\"blocks\":30}");
+    chooser_apply(a);
+    settle(a);
+    CHECK("original Ironwood cannot expose either wallet's balance through Release2",
+          !a->model.have_wallet && !a->model.have_chain &&
+          zw_mock_calls(research->mock, "walletsummary") == calls);
+    chooser_apply(a);
+    settle(a);
+    CHECK("an identity failure still permits returning to the original wallet",
+          a->model.profile == ZW_PROFILE_ZCLASSICD && a->model.have_wallet);
+}
+
+static void test_connection_chooser(void)
+{
+    struct app a;
+    struct node ordinary, research;
+    bool ready = app_case_up(&a, &ordinary, "chooser_ordinary");
+    CHECK("ordinary chooser control starts", ready);
+    if (!ready) { app_case_down(&a, &ordinary); return; }
+    ready = node_start(&research, NULL, "chooser_research");
+    CHECK("independent research node starts", ready);
+    if (ready) {
+        struct zw_options alternate;
+        ordinary.opt.qa_frames = 1; /* widget fixtures do not open an operator's payment store */
+        alternate_options(a.o, &alternate);
+        a.alternate = &alternate;
+        chooser_research_fixture(&research);
+        chooser_refuses_pending(&a);
+        chooser_check_round_trip(&a, &research);
+        chooser_wrong_network(&a, &research);
+        CHECK("switching sends no payment or new address request",
+              !zw_mock_calls(research.mock, "z_sendmany") && !zw_mock_calls(research.mock, "getnewaddress"));
+    }
+    node_stop(&research);
+    app_case_down(&a, &ordinary);
+    hermetic_env();
+}
+
 static bool app_replacement_reply(struct app *a)
 {
     struct zw_result r = { .kind = ZW_Q_BALANCES, .generation = a->model.generation, .err = ZW_OK,
@@ -2161,6 +2325,7 @@ int test_z23wallet(void)
     test_goldens();
     test_app_review_handover();
     test_app_home_handover();
+    test_connection_chooser();
     test_node_line_send_wording();
     return g_fail;
 }

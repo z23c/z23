@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -20,6 +21,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 #define Z23_DEFAULT_PORT 18232
@@ -68,7 +71,7 @@ static bool dir_exists(const char *path)
 }
 
 /* Environment variable as UTF-8; empty string when unset or too long. */
-static const char *env_utf8(const char *name, char *buf, size_t cap)
+const char *zw_env_utf8(const char *name, char *buf, size_t cap)
 {
     buf[0] = 0;
 #if defined(_WIN32)
@@ -241,13 +244,13 @@ static bool legacy_dir(const struct zw_options *o, char *out, size_t cap, struct
         return true;
     }
 #if defined(_WIN32)
-    if (!env_utf8("APPDATA", a, sizeof(a))[0]) { tried(rep, "%APPDATA%\\ZClassic", "APPDATA is not set"); return false; }
+    if (!zw_env_utf8("APPDATA", a, sizeof(a))[0]) { tried(rep, "%APPDATA%\\ZClassic", "APPDATA is not set"); return false; }
     snprintf(out, cap, "%s/ZClassic", a);
 #elif defined(__APPLE__)
-    if (!env_utf8("HOME", a, sizeof(a))[0]) { tried(rep, "~/Library/Application Support/ZClassic", "HOME is not set"); return false; }
+    if (!zw_env_utf8("HOME", a, sizeof(a))[0]) { tried(rep, "~/Library/Application Support/ZClassic", "HOME is not set"); return false; }
     snprintf(out, cap, "%s/Library/Application Support/ZClassic", a);
 #else
-    if (!env_utf8("HOME", a, sizeof(a))[0]) { tried(rep, "~/.zclassic", "HOME is not set"); return false; }
+    if (!zw_env_utf8("HOME", a, sizeof(a))[0]) { tried(rep, "~/.zclassic", "HOME is not set"); return false; }
     snprintf(out, cap, "%s/.zclassic", a);
 #endif
     return true;
@@ -324,22 +327,119 @@ static void add_candidates(const struct zw_options *o, char c[6][ZW_PATH], size_
     char e[ZW_PATH - 48], t[ZW_PATH];
     *n = 0;
     if (o->datadir[0]) add_unique(c, n, o->datadir);
+    if (o->profile == ZW_PROFILE_RELEASE2) {
+        if (*n) return;
+        const char *home = zw_env_utf8("HOME", e, sizeof(e));
 #if defined(_WIN32)
-    if (env_utf8("LOCALAPPDATA", e, sizeof(e))[0]) {
+        if (!*home) home = zw_env_utf8("USERPROFILE", e, sizeof(e));
+#endif
+        if (*home) {
+            snprintf(t, sizeof(t), "%s/.zclassic-c23-ironwood-release2", home);
+            add_unique(c, n, t);
+        }
+        return;
+    }
+#if defined(_WIN32)
+    if (zw_env_utf8("LOCALAPPDATA", e, sizeof(e))[0]) {
         snprintf(t, sizeof(t), "%s/Z23/data", e); /* make windows-service-install */
         add_unique(c, n, t);
         snprintf(t, sizeof(t), "%s/Z23Node/data", e); /* the per-user scheduled-task install */
         add_unique(c, n, t);
     }
-    if (env_utf8("USERPROFILE", e, sizeof(e))[0]) {
+    if (zw_env_utf8("USERPROFILE", e, sizeof(e))[0]) {
         snprintf(t, sizeof(t), "%s/.zclassic-c23", e);
         add_unique(c, n, t);
     }
 #endif
-    if (env_utf8("HOME", e, sizeof(e))[0]) {
+    if (zw_env_utf8("HOME", e, sizeof(e))[0]) {
         snprintf(t, sizeof(t), "%s/.zclassic-c23", e);
         add_unique(c, n, t);
     }
+}
+
+#if defined(_WIN32)
+static bool missing_regular_path(const wchar_t *path, bool follow_links, DWORD error)
+{
+    if (error == ERROR_PATH_NOT_FOUND) return !follow_links;
+    if (error != ERROR_FILE_NOT_FOUND) return false;
+    return !follow_links || (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES &&
+                             GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
+static FILE *regular_stream(HANDLE h, bool follow_links)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD refuse = FILE_ATTRIBUTE_DIRECTORY | (follow_links ? 0u : FILE_ATTRIBUTE_REPARSE_POINT);
+    if (GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) &&
+        !(info.dwFileAttributes & refuse)) {
+        int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
+        if (fd >= 0) {
+            FILE *stream = _fdopen(fd, "rb");
+            if (!stream) _close(fd);
+            return stream;
+        }
+    }
+    CloseHandle(h);
+    return NULL;
+}
+#endif
+
+/* Distinguish a missing directory entry from a dangling link. Open without
+ * waiting for a writer on POSIX, then inspect the actual opened object. */
+static FILE *zw_fopen_regular(const char *path, bool follow_links, bool *absent)
+{
+    *absent = false;
+#if defined(_WIN32)
+    wchar_t w[1024];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 1024) <= 0) return NULL;
+    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, follow_links ? 0u : FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h != INVALID_HANDLE_VALUE) return regular_stream(h, follow_links);
+    *absent = missing_regular_path(w, follow_links, GetLastError());
+    return NULL;
+#else
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | (follow_links ? 0 : O_NOFOLLOW));
+    if (fd < 0) {
+        if (!follow_links) *absent = errno == ENOENT || errno == ENOTDIR;
+        else *absent = errno == ENOENT && lstat(path, &st) < 0 && errno == ENOENT;
+        return NULL;
+    }
+    FILE *f = NULL;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) f = fdopen(fd, "rb");
+    if (!f) close(fd);
+    return f;
+#endif
+}
+
+static bool zw_read_text(FILE *stream, char *buf, size_t cap)
+{
+    size_t n = buf ? fread(buf, 1, cap, stream) : 0;
+    bool ok = buf && n < cap && !ferror(stream) && !memchr(buf, 0, n);
+    fclose(stream);
+    if (ok) buf[n] = 0;
+    return ok;
+}
+
+/* The cookie identifies the selected node. An unusable port file for that
+ * node must leave it disconnected until the operator fixes or overrides it. */
+static bool read_z23_port(const char *dir, uint16_t default_port, uint16_t *port)
+{
+    char path[ZW_PATH + 16], buf[32];
+    snprintf(path, sizeof(path), "%s/.rpcport", dir);
+    bool absent;
+    FILE *f = zw_fopen_regular(path, true, &absent);
+    if (!f) {
+        if (!absent) return false;
+        *port = default_port;
+        return true;
+    }
+    if (!zw_read_text(f, buf, sizeof(buf))) return false;
+    char *value = trim(buf), *end;
+    long number = strtol(value, &end, 10);
+    if (*end || number < 1 || number > 65535) return false;
+    *port = (uint16_t)number;
+    return true;
 }
 
 static bool try_z23(const struct zw_options *o, const char *dir, struct zw_endpoint *ep,
@@ -356,7 +456,14 @@ static bool try_z23(const struct zw_options *o, const char *dir, struct zw_endpo
     ep->testnet = ep->regtest = false;
     ep->port = Z23_DEFAULT_PORT;
     if (o->rpcport) ep->port = o->rpcport;
-    else if (read_small(dir, ".rpcport", buf, sizeof(buf), &len)) {
+    else if (o->profile == ZW_PROFILE_RELEASE2) {
+        if (!read_z23_port(dir, 28123, &ep->port)) {
+            tried(rep, dir, "invalid .rpcport: fix file or set --rpcport");
+            zw_endpoint_wipe(ep);
+            ep->cred_src = ZW_CRED_NONE;
+            return false;
+        }
+    } else if (read_small(dir, ".rpcport", buf, sizeof(buf), &len)) {
         long p = strtol(buf, NULL, 10);
         if (p > 0 && p < 65536) ep->port = (uint16_t)p;
     }
@@ -377,7 +484,7 @@ bool zw_locate(const struct zw_options *o, struct zw_endpoint *ep, struct zw_loc
         add_candidates(o, cand, &n);
         for (size_t i = 0; i < n && !ep->valid; i++) ep->valid = try_z23(o, cand[i], ep, rep);
     }
-    if (!ep->valid && o->profile != ZW_PROFILE_Z23) ep->valid = locate_legacy(o, ep, rep);
+    if (!ep->valid && (o->profile == ZW_PROFILE_AUTO || o->profile == ZW_PROFILE_ZCLASSICD)) ep->valid = locate_legacy(o, ep, rep);
     if (ep->valid)
         zw_log("locate: using %s port %u creds=%s", ep->profile == ZW_PROFILE_Z23 ? "z23" : "zclassicd",
                (unsigned)ep->port, cred_name(ep->cred_src));
