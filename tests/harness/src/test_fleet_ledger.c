@@ -322,6 +322,8 @@ static bool fl_usage_bucket(struct zcl_fleet_ledger *ledger, uint16_t provider,
     return true;
 }
 
+static size_t fl_rows_of(struct fl_box *b, uint8_t *out, size_t cap);
+
 static const struct json_value *fl_usage_native_provider(const struct json_value *rows,
                                                           const char *provider)
 {
@@ -336,11 +338,14 @@ static int fl_usage_native_coverage(const char *root)
 {
     int failures = 0;
     struct fl_box b = {0};
+    struct fl_box target = {0};
     struct zcl_command_reply reply = {0};
-    bool open = false;
+    bool open = false, target_open = false;
     TEST("fleet usage: native output marks complete, partial and overflow totals") {
-        ASSERT(fl_box_open(&b, root, "fleet_ledger", 0x7a));
+        ASSERT(fl_box_open(&b, root, "usage-native-source", 0x7a));
         open = true;
+        ASSERT(fl_box_open(&target, root, "fleet_ledger", 0x7b));
+        target_open = true;
         ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_MUSE, 0, 0, "zero"), ZCL_FLEET_OK);
         ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GLM, 0, 0, "zero"), ZCL_FLEET_OK);
         struct zcl_fleet_pair only = { ZCL_FLEET_PAIR_TOKENS_IN, 7 };
@@ -348,7 +353,14 @@ static int fl_usage_native_coverage(const char *root)
             ZCL_FLEET_PROVIDER_GLM, &only, 1, "partial", NULL, b.seed, NULL), ZCL_FLEET_OK);
         ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GROK, INT64_MAX, 0, "max"), ZCL_FLEET_OK);
         ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GROK, 1, 0, "overflow"), ZCL_FLEET_OK);
+        uint8_t wire[8192];
+        size_t len = fl_rows_of(&b, wire, sizeof wire), accepted = 0;
+        ASSERT(len > 0);
+        ASSERT_EQ(zcl_fleet_ledger_replicate(target.ledger, b.box_id, b.signer,
+                                              wire, len, &accepted), ZCL_FLEET_OK);
+        ASSERT_EQ(accepted, (size_t)5);
         fl_box_close(&b); open = false;
+        fl_box_close(&target); target_open = false;
         zcl_native_bridge_bind_rpc(root, 0);
         struct zcl_command_request req = {0};
         zcl_native_handle_fleet_usage(&req, &reply);
@@ -374,6 +386,7 @@ static int fl_usage_native_coverage(const char *root)
     } _test_next:;
     zcl_command_reply_free(&reply);
     if (open) fl_box_close(&b);
+    if (target_open) fl_box_close(&target);
     zcl_native_bridge_bind_rpc("", 0);
     return failures;
 }
