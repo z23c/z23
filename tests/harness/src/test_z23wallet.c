@@ -16,6 +16,7 @@
 #define zw_app_run zw_app_run_for_test
 #include "../../../apps/z23wallet/src/zw_app.c"
 #undef zw_app_run
+#include "gui_golden_png.h"
 #include "z23wallet_mock_node.h"
 #include "platform/time_compat.h"
 
@@ -1600,10 +1601,9 @@ static bool golden_ok(const char *name, const struct gui_cpu_frame *f)
     gui_frame_sha3(f, h);
     char hex[65];
     for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
-    mkdirs("build/test-artifacts/z23wallet");
     char png[256];
     snprintf(png, sizeof(png), "build/test-artifacts/z23wallet/%s.png", name);
-    gui_frame_write_png(f, png);
+    if (!golden_write_png(f, "build/test-artifacts/z23wallet", png)) return false;
     FILE *g = fopen("tests/fixtures/z23wallet/golden.tsv", "r");
     char line[256], want[65] = "";
     while (g && fgets(line, sizeof(line), g)) {

@@ -479,7 +479,7 @@ static void page_frame(struct page *p, const char *shot)
     if (dir && dir[0] && shot) {
         char path[600];
         snprintf(path, sizeof(path), "%s/%02d_%s.png", dir, ++p->shots, shot);
-        gui_frame_write_png(&f, path);
+        CHECK(path, gui_frame_write_png(&f, path));
     }
 }
 

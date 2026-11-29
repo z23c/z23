@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "gui_golden_png.h"
 #include "gui/draw.h"
 #include "gui/ui.h"
 #include "gui/window.h"
@@ -574,7 +575,7 @@ static bool golden_check(const char *name, const struct gui_cpu_frame *f)
     for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     char png[256];
     snprintf(png, sizeof(png), "build/test-artifacts/gui/%s.png", name);
-    gui_frame_write_png(f, png);
+    if (!golden_write_png(f, "build/test-artifacts/gui", png)) return false;
     FILE *g = fopen("tests/fixtures/gui/golden.tsv", "r");
     char line[256], want[65] = "";
     while (g && fgets(line, sizeof(line), g)) {

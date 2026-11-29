@@ -191,6 +191,8 @@ $(Z23WALLET_GOLDEN_DIR)/%.o: tests/harness/src/%.c $(Z23WALLET_HEADERS) $(Z23WAL
 	@mkdir -p $(dir $@)
 	$(CC) $(Z23WALLET_CFLAGS) -Itests/harness/src -c $< -o $@
 
+$(Z23WALLET_GOLDEN_DIR)/test_gui.o $(Z23WALLET_GOLDEN_DIR)/test_z23wallet.o: tests/harness/src/gui_golden_png.h
+
 $(Z23WALLET_GOLDEN_DIR)/main.o: $(Z23WALLET_GOLDEN_DIR)/main.c
 	$(CC) $(Z23WALLET_CFLAGS) -c $< -o $@
 
@@ -199,6 +201,13 @@ $(Z23WALLET_GOLDEN_BIN): $(Z23WALLET_GOLDEN_OBJS) $(filter-out %/src/main.o,$(Z2
 
 .PHONY: z23-wallet-release-goldens
 z23-wallet-release-goldens: $(Z23WALLET_GOLDEN_BIN)
+ifeq ($(ZCL_HOST_WINDOWS),1)
+	@mkdir -p build/test-artifacts || :; for dir in build/test-artifacts/gui build/test-artifacts/z23wallet; do \
+	    if mkdir "$$dir" 2>/dev/null; then \
+	        MSYS2_ARG_CONV_EXCL='*' compact.exe /C /Q "$$dir" >/dev/null 2>&1 || :; \
+	    fi; \
+	done
+endif
 	@$(Z23WALLET_GOLDEN_BIN) > $(Z23WALLET_GOLDEN_DIR)/run.log 2>&1; rc=$$?; \
 	  ok=$$(grep -c '\.\.\. OK$$' $(Z23WALLET_GOLDEN_DIR)/run.log); bad=$$(grep -c '\.\.\. FAIL' $(Z23WALLET_GOLDEN_DIR)/run.log); \
 	  gold=$$(grep -c 'golden\.\.\. OK$$' $(Z23WALLET_GOLDEN_DIR)/run.log); \
