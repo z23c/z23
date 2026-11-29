@@ -155,7 +155,7 @@ WT_BASE="$MAIN_ROOT/.claude/worktrees"
 REGISTERED="$(
     git -C "$MAIN_ROOT" worktree list --porcelain | awk '
         /^worktree /{ if (path != "") print path "\t" head "\t" branch "\t" locked;
-                      path=$2; head=""; branch=""; locked="no"; next }
+                      sub(/^worktree /, ""); path=$0; head=""; branch=""; locked="no"; next }
         /^HEAD /{ head=$2 }
         /^branch /{ branch=$2 }
         /^locked/{ locked="yes" }

@@ -29,6 +29,7 @@
 #include "command/native_command.h"
 #include "util/spawn.h"
 #include "util/file_tree_ops.h"
+#include "util/path_util.h"
 #include "platform/os_proc.h"
 
 #include <fcntl.h>
@@ -700,6 +701,47 @@ static bool hgt_script_isolated(const char *tmp)
     bool ok = hgt_script_redirected(&f);
     bool intact = hgt_script_intact(&f);
     return ok && intact;
+}
+
+struct hgt_spaced_paths {
+    char repo[HGT_PATH], script[HGT_PATH], lib[HGT_PATH], evidence[HGT_PATH], pool[HGT_PATH];
+};
+
+static bool hgt_spaced_paths(struct hgt_spaced_paths *p, const char *tmp)
+{
+    return zcl_path_join(p->repo, sizeof p->repo, tmp, "spaces-repo") &&
+           zcl_path_join(p->script, sizeof p->script, p->repo, "tools/scripts/worktree_gc.sh") &&
+           zcl_path_join(p->lib, sizeof p->lib, p->repo, "tools/scripts/lib") &&
+           zcl_path_join(p->evidence, sizeof p->evidence, p->lib, "evidence_sources.sh") &&
+           zcl_path_join(p->pool, sizeof p->pool, p->repo, ".claude/worktrees");
+}
+
+static bool hgt_spaced_prepare(const struct hgt_spaced_paths *p)
+{
+    char lane[HGT_PATH];
+    const char *lock[] = {"worktree", "lock", lane, NULL};
+    return hgt_make_repo(p->repo) && zcl_mkdir_p(p->lib, 0700).ok &&
+           zcl_tree_copy("tools/scripts/worktree_gc.sh", p->script, 0, NULL, NULL).ok &&
+           zcl_tree_copy("tools/scripts/lib/evidence_sources.sh", p->evidence, 0, NULL, NULL).ok &&
+           zcl_mkdir_p(p->pool, 0700).ok &&
+           hgt_add_gen(p->repo, p->pool, "locked lane", lane, sizeof lane) && hgt_git(p->repo, lock);
+}
+
+/* Run the real collector from a disposable checkout with a spaced worktree. */
+static bool hgt_spaced_worktree(const char *tmp)
+{
+    struct hgt_spaced_paths p;
+    char out[HGT_OUT];
+    const char *run[] = {"env", "ZCL_GC_MAIN_REF=main", "bash", p.script, "--dry-run", NULL};
+    if (!hgt_spaced_paths(&p, tmp) || !hgt_spaced_prepare(&p) ||
+        zcl_spawn_capture(run, out, sizeof out, 60000) != 0)
+        return false;
+    char *save = NULL;
+    for (char *line = strtok_r(out, "\n", &save); line; line = strtok_r(NULL, "\n", &save))
+        if (!strncmp(line, "LOCKED ", 7) && strstr(line, ".claude/worktrees/locked lane "))
+            return true;
+    fprintf(stderr, "host gc: locked worktree path containing a space was lost\n");
+    return false;
 }
 
 /* Exercise the actual shell fallback with only private fixture paths. */
@@ -2103,6 +2145,7 @@ int test_host_gc(void)
         fprintf(stderr, "host gc: selftest escaped isolated Git environment\n");
         ++failures;
     }
+    failures += !hgt_spaced_worktree(tmp);
     if (!hgt_shell_floor(tmp)) {
         fprintf(stderr, "host gc: pressured shell age-floor fixture failed\n");
         ++failures;
