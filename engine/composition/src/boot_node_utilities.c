@@ -45,6 +45,7 @@
 #include "jobs/script_validate_stage.h"
 #include "jobs/proof_validate_stage.h"
 #include "jobs/utxo_apply_stage.h"
+#include "jobs/utxo_apply_ironwood.h"
 #include "jobs/tip_finalize_stage.h"
 #include "chain/chainparams.h"
 #include "metrics/prometheus_metrics.h"
@@ -427,6 +428,14 @@ int args_apply_research_defaults(struct app_context *ctx)
             return 1;
         }
     }
+    const struct chain_research_descriptor *profile = ctx->testnet_profile;
+    enum utxo_ironwood_profile_route route = utxo_ironwood_profile_route(
+        profile, chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD), profile->chain);
+    bool rehearsal = route == UTXO_IRONWOOD_PROFILE_REHEARSAL;
+    fprintf(stderr, "Ironwood profile %s: projected reducer route=%s; %s\n",
+            profile->base->strDataDir, rehearsal ? "rehearsal" : "hold",
+            rehearsal ? "this profile uses rehearsal block application" :
+                        "this build will hold block application for this profile");
     ctx->no_legacy_utxo_import = true;
     ctx->p2p_port = ctx->testnet_profile->chain->nDefaultPort;
     ctx->rpc_port = ctx->testnet_profile->base->nRPCPort;

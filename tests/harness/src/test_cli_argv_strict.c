@@ -2007,6 +2007,7 @@ static int cas_test_release2_profile(void)
             parent, (char *)"-testballotcatalog=0000000000000000000000000000000000000000000000000000000000000000",
             (char *)"-help", NULL};
         int wrong_rc = cas_run(wrong, home, out, sizeof(out));
+        bool wrong_no_route = !strstr(out, "projected reducer route=");
         struct stat st;
         bool untouched = stat(dir, &st) == 0 && (st.st_mode & 0777) == 0755 &&
             access(marker, F_OK) != 0;
@@ -2014,6 +2015,17 @@ static int cas_test_release2_profile(void)
             parent, (char *)"-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af",
             (char *)"-help", NULL};
         int selected_rc = cas_run(selected, home, out, sizeof(out));
+        bool release_hold = strstr(out, "Ironwood profile ironwood-release2: projected reducer route=hold; "
+                                   "this build will hold block application for this profile") != NULL;
+        char *rehearsal[] = {(char *)CAS_BIN, (char *)"-testnet-profile=ironwood",
+            parent, (char *)"-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af",
+            (char *)"-help", NULL};
+        int rehearsal_rc = cas_run(rehearsal, home, out, sizeof(out));
+        bool rehearsal_route = strstr(out, "Ironwood profile ironwood-research: projected reducer route=rehearsal; "
+                                      "this profile uses rehearsal block application") != NULL;
+        char *plain[] = {(char *)CAS_BIN, parent, (char *)"-help", NULL};
+        int plain_rc = cas_run(plain, home, out, sizeof(out));
+        bool plain_no_route = !strstr(out, "projected reducer route=");
         FILE *f = fopen(marker, "r");
         bool marked = f && fread(value, 1, sizeof value, f) ==
             strlen("z23-research-profile:ironwood-release2:v1\n");
@@ -2024,7 +2036,9 @@ static int cas_test_release2_profile(void)
         ASSERT(f != NULL && fputs("z23-research-profile:ironwood:v1\n", f) >= 0 && fclose(f) == 0);
         int foreign_rc = cas_run(selected, home, out, sizeof(out));
         (void)test_rm_rf_recursive(home);
-        ASSERT(wrong_rc != 0 && untouched && selected_rc == 0 && marked && foreign_rc != 0);
+        ASSERT(wrong_rc != 0 && untouched && wrong_no_route && selected_rc == 0 &&
+               release_hold && rehearsal_rc == 0 && rehearsal_route &&
+               plain_rc == 0 && plain_no_route && marked && foreign_rc != 0);
         PASS();
     } _test_next:;
     return failures;
