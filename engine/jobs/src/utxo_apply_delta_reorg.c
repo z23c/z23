@@ -314,20 +314,36 @@ static const struct chain_research_descriptor *ironwood_rewind_profile(void)
 static bool ironwood_rewind_delta_schema(sqlite3 *db, bool *ready)
 {
     *ready = false;
-    int branch = sqlite3_table_column_metadata(db, NULL, "utxo_apply_delta",
-        "branch_hash", NULL, NULL, NULL, NULL, NULL);
-    int covered = sqlite3_table_column_metadata(db, NULL, "utxo_apply_delta",
-        "ironwood_nf_covered", NULL, NULL, NULL, NULL, NULL);
-    if (branch == SQLITE_ERROR || covered == SQLITE_ERROR)
-        return true;
-    if (branch != SQLITE_OK || covered != SQLITE_OK) {
-        LOG_WARN("utxo_apply",
-                 "[utxo_apply] coverage rewind schema probe failed branch=%d covered=%d",
-                 branch, covered);
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(utxo_apply_delta)",
+                           -1, &st, NULL) != SQLITE_OK) {
+        LOG_WARN("utxo_apply", "[utxo_apply] coverage schema prepare failed: %s",
+                 sqlite3_errmsg(db));
         return false;  // raw-return-ok:logged-above
     }
-    *ready = true;
-    return true;
+    bool branch = false, covered = false, ok = true;
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {  // raw-sql-ok:progress-kv-kernel-store
+        const unsigned char *name = sqlite3_column_text(st, 1);
+        if (!name) {
+            ok = false;
+            break;
+        }
+        branch |= !strcmp((const char *)name, "branch_hash");
+        covered |= !strcmp((const char *)name, "ironwood_nf_covered");
+    }
+    if (rc != SQLITE_DONE) {
+        LOG_WARN("utxo_apply", "[utxo_apply] coverage schema step rc=%d", rc);
+        ok = false;
+    }
+    int finish = sqlite3_finalize(st);
+    if (finish != SQLITE_OK) {
+        LOG_WARN("utxo_apply", "[utxo_apply] coverage schema finalize rc=%d",
+                 finish);
+        ok = false;
+    }
+    *ready = ok && branch && covered;
+    return ok;
 }
 
 static bool ironwood_rewind_future_rows(sqlite3 *db, int parent,

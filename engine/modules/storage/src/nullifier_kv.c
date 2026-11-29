@@ -839,18 +839,49 @@ static bool ironwood_mutation_finish(sqlite3 *db, bool own, bool ok)
     return ok;
 }
 
+static bool ironwood_delta_coverage_column_exists(sqlite3 *db, bool *exists)
+{
+    *exists = false;
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA table_info(utxo_apply_delta)",
+                           -1, &s, NULL) != SQLITE_OK) {
+        LOG_WARN("nullifier_kv", "[nullifier_kv] delta schema probe prepare: %s",
+                 sqlite3_errmsg(db));
+        return false;  // raw-return-ok:logged-above
+    }
+    bool ok = true;
+    int rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {  // raw-sql-ok:progress-kv-kernel-store
+        const unsigned char *name = sqlite3_column_text(s, 1);
+        if (!name) {
+            ok = false;
+            break;
+        }
+        if (!strcmp((const char *)name, "ironwood_nf_covered"))
+            *exists = true;
+    }
+    if (rc != SQLITE_DONE) {
+        LOG_WARN("nullifier_kv", "[nullifier_kv] delta schema probe step rc=%d",
+                 rc);
+        ok = false;
+    }
+    int finish = sqlite3_finalize(s);
+    if (finish != SQLITE_OK) {
+        LOG_WARN("nullifier_kv", "[nullifier_kv] delta schema probe finalize rc=%d",
+                 finish);
+        ok = false;
+    }
+    return ok;
+}
+
 static bool ironwood_delta_coverage_invalidate(sqlite3 *db, int64_t first_h,
                                                bool all)
 {
-    int meta = sqlite3_table_column_metadata(db, NULL, "utxo_apply_delta",
-        "ironwood_nf_covered", NULL, NULL, NULL, NULL, NULL);
-    if (meta == SQLITE_ERROR)
+    bool present = false;
+    if (!ironwood_delta_coverage_column_exists(db, &present))
+        return false;  // raw-return-ok:logged-by-callee
+    if (!present)
         return true;
-    if (meta != SQLITE_OK) {
-        LOG_WARN("nullifier_kv",
-                 "[nullifier_kv] delta coverage schema probe rc=%d", meta);
-        return false;
-    }
     sqlite3_stmt *s = NULL;
     const char *sql = all
         ? "UPDATE utxo_apply_delta SET ironwood_nf_covered=NULL "

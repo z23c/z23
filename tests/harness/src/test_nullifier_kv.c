@@ -1028,6 +1028,44 @@ static int nk_rewind_rollback(sqlite3 *db, const uint8_t genesis[32])
     return failures;
 }
 
+static int nk_deny_pragma(void *user, int action, const char *arg1,
+    const char *arg2, const char *arg3, const char *arg4)
+{
+    (void)user;
+    (void)arg1;
+    (void)arg2;
+    (void)arg3;
+    (void)arg4;
+    return action == SQLITE_PRAGMA ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int nk_rewind_schema_probe_failure(sqlite3 *db,
+    const uint8_t genesis[32])
+{
+    int failures = 0;
+    uint8_t nf[32];
+    nk_nf(nf, 0xa0);
+    NK_CHECK("schema probe fault fixture seeds future row",
+        nk_delta_fixture(db) && nk_rewind_seed(db, 12, true, genesis));
+    NK_CHECK("schema probe fault installs",
+        sqlite3_set_authorizer(db, nk_deny_pragma, NULL) == SQLITE_OK);
+    NK_CHECK("schema probe failure rolls back direct mutation",
+        !nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, 10) &&
+        nk_ironwood_tag_absent(db, 0xa0) &&
+        nk_delta_coverage_is(db, 10, 1) &&
+        nk_delta_coverage_is(db, 11, 1) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){12}, 12, true));
+    NK_CHECK("schema probe fault clears",
+        sqlite3_set_authorizer(db, NULL, NULL) == SQLITE_OK);
+    NK_CHECK("healthy rewind keeps future-row restoration forbidden",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_ironwood_tag_absent(db, 0x8b) &&
+        nk_ironwood_tag_present(db, 0x8c) &&
+        nk_delta_coverage_is(db, 10, 1) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, false));
+    return failures;
+}
+
 static int nk_rewind_profiles_and_rollback(sqlite3 *db,
     const uint8_t genesis[32])
 {
@@ -1083,6 +1121,7 @@ static int nk_delta_rewind_restoration(void)
     failures += nk_rewind_parent_and_mutation(db, genesis);
     failures += nk_rewind_future_and_reset(db, genesis);
     failures += nk_rewind_profiles_and_rollback(db, genesis);
+    failures += nk_rewind_schema_probe_failure(db, genesis);
     NK_CHECK("rewind fixture closes", sqlite3_close(db) == SQLITE_OK);
     chain_params_select(CHAIN_REGTEST);
     return failures;
