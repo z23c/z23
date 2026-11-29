@@ -26,6 +26,14 @@ The public trial is pending. The following observations used disposable wallets 
 | Wallet display | The read-only chooser displayed 6.25 test coins in Sapling at height 107, with a separate 5-coin ordinary single-send limit. Switching back to the ordinary profile and reselecting Release2 restored the funded view. |
 | Zero-fee migration | A reference signer spent a funded one-zatoshi test note entirely into Ironwood. Native decoding yielded Sapling +1 and Ironwood −1. Relay returned “insufficient fee”. In a mined candidate at height 104, the script and proof stages recorded success. The reducer remained at height 103. Transaction `31f3185c36a079840c295521e7a9fa17c7ef2f90e7692ec225c5ede0df9e18b4` has no confirmed receipt from that run. |
 
+On separate Linux hosts, a fresh R6 node connected to R2 through an SSH tunnel with host-key verification. Using an explicit peer, it synchronized from genesis to height 145 in 2.038 seconds and verified the withdrawal in block `05927e723af6691f5199bdc07790e37f59d46184f899924bb8c070f17abe51e4`. Public seed discovery remains unqualified.
+
+For a private Release2 rehearsal, let the node initialize its empty profile directory before staging the [selected ballot manifest](../../tests/fixtures/ironwood/selected-manifest.json). Starting with only a ballots directory already present triggers the profile identity refusal. With the pinned selector and an empty directory, the node writes its identity and reports the missing catalog. Install the exact manifest under `ballots/<catalog-digest>.json` in that profile and restart with the same pin. The public wallet installer still needs to perform and verify this sequence for its own release identity.
+
+The native recipient separately recovered exactly one zatoshi and five test ZCL from two funded v6 wires. A changed note commitment failed both checks. Ordinary relay rejected both zero-fee payments. An independent replay identified the height-104 blocker as missing authenticated Ironwood nullifier history. In the five-coin run, the node retained applied height 108 after receiving header 109.
+
+An ordinary withdrawal also survived a rollback test. Disconnecting height 145 returned the withdrawal to the mempool and removed its confirmed payment and change. A wallet restart preserved that pending state at height 144. Reconsidering the block restored the original tip and both confirmed wallet amounts.
+
 Before publishing a joinable beta16 network, qualify zero-fee relay, block application, wallet authorization and recipient recovery together. Check the public profile’s 75-second target, discovery and isolation on two clean installations. Private Release2 uses a 150-second target. If a short-lived trial is replaced, publish the replacement generation and its identity, give it a separate wallet and datadir, and have testers select it explicitly.
 
 ### Reproducing the checks
