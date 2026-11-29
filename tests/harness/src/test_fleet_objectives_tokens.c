@@ -481,6 +481,7 @@ static bool fox_lead_write(const char *path)
         return false;
     bool ok = fputs(first, f) >= 0 && fputs(first, f) >= 0 &&
               fputs("{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n", f) >= 0 &&
+              fputs("{\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"usage\":null}}\n", f) >= 0 &&
               fputs(second, f) >= 0;
     return fclose(f) == 0 && ok;
 }
@@ -688,7 +689,9 @@ static int fox_case_value(const char *root)
         if (ok)
             ok = fox_lead_is(&data);
         if (ok)
-            ok = fox_lead_incomplete(ledger, outcomes, session, "{\"message\":{\"usage\":\n", "skipped") &&
+            ok = fox_lead_incomplete(ledger, outcomes, session,
+                     "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"usage\":\"bad\"}}\n", "skipped") &&
+                 fox_lead_incomplete(ledger, outcomes, session, "{\"message\":{\"usage\":\n", "skipped") &&
                  fox_lead_incomplete(ledger, outcomes, session,
                      "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"usage\":{}}}\n", "unkeyed") &&
                  fox_lead_incomplete(ledger, outcomes, session,

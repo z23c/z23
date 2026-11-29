@@ -569,9 +569,11 @@ static bool dvu_empty_agent(const struct json_value *v)
 
 static void dvu_lead_line(struct dvu_scan *s, const struct json_value *row)
 {
-    struct dvu_fields f = {0};
-    if (!dvu_parse_claude(row, &f))
+    const char *type = dvu_str(row, "type");
+    const struct json_value *usage = dvu_get(dvu_get(row, "message"), "usage");
+    if (!type || strcmp(type, "assistant") != 0 || !usage)
         return;
+    struct dvu_fields f = {0};
     const struct json_value *side = dvu_get(row, "isSidechain");
     const struct json_value *agent = dvu_get(row, "agentId");
     const struct json_value *attribution = dvu_get(row, "attributionAgent");
@@ -581,6 +583,8 @@ static void dvu_lead_line(struct dvu_scan *s, const struct json_value *row)
     } else if (!side || side->type != JSON_BOOL ||
                !dvu_empty_agent(attribution) || !dvu_empty_agent(agent)) {
         s->lead->unattributed++;
+    } else if (!dvu_parse_claude(row, &f)) {
+        s->malformed++;
     } else {
         dvu_keep(s, &f);
     }
