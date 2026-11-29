@@ -445,6 +445,10 @@ struct dl_spec_args {
     size_t width;
     int64_t budget_ms;
     const char *bundle_out;
+    const char *tip;
+    const char *forecast_base;
+    const char *forecast_snapshot;
+    long long forecast_seq, forecast_cursor;
 };
 /* `rows` is a queue snapshot the caller read under the decision's shared
  * locks and has released; the prediction takes no lock and writes no queue,

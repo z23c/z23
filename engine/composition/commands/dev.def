@@ -2462,30 +2462,25 @@ ZCL_COMMAND_READY_READ(
 ZCL_COMMAND_DEV_COMMAND(
     "dev.land.speculate", "dev.land", "",
     "Predict next pair",
-    "Takes the decision's coherent snapshot, releases its locks, then builds "
-    "data.speculative_pair: the pair the queue will prove next, predicted "
-    "while a row is in flight, as {local, base, tree, rows[]} with the "
-    "in-flight (local, base) it came from, or a reason when none exists "
-    "(nothing_in_flight, in_flight_pair_not_final, nothing_queued, "
-    "next_row_not_joinable, width_unknown, rebase_conflict, queue_moved, "
-    "scratch_unavailable, budget_exhausted). It holds only if the in-flight "
-    "row lands unchanged. Advisory: it writes no queue row, ledger, log or "
-    "ref and takes no lock after the snapshot, but it is not read-only: it "
-    "writes unreferenced git objects into the landing repository, registers "
-    "and removes a temporary worktree there under the OS temp directory, "
-    "clears a crashed call's scratch (prefix z23-land-spec-, older than 20 "
-    "minutes), and with bundle_out=<absolute path> creates the pair's git "
-    "bundle and offer exclusively (an existing path is refused, never "
-    "replaced). The commits are unsigned predictions made with signing and "
-    "hooks off; base and tree equal what the driver builds, commit ids do "
-    "not, so key on (base, tree). train_width (1 solo, 2..8) is the driver's "
-    "width: the lander service's ZCL_LAND_TRAIN_WIDTH is not visible to this "
-    "process, so pass it (or export it); the reply names the width assumed "
-    "and its source, and with neither there is no pair (width_unknown). "
-    "budget_ms bounds the whole prediction.", 65536,
+    "Snapshots the queue, then predicts the next proof pair (local, base, "
+    "tree, rows) conditional on the in-flight pair landing unchanged. "
+    "The commits are unsigned; compare base and tree, not commit IDs. "
+    "Pass train_width (1 solo, 2..8), or export the lander's width; absent "
+    "width reports unknown. budget_ms limits the prediction. Optional tip "
+    "checks a full lowercase commit against the predicted pair. "
+    "forecast_seq and forecast_base instead compare up to eight preceding "
+    "rows separately with the selected queued tip. Continue a partial page "
+    "using its forecast_cursor and forecast_snapshot. Each page names its "
+    "after_seq; its status covers that page and remaining suffix only. Missing "
+    "objects, changed "
+    "snapshots and bound or split rows are unknown; pairwise results never "
+    "prove a cumulative train. Advisory only: no queue, ledger, log or ref "
+    "is written. Prediction writes unreferenced Git objects and a temporary "
+    "worktree, removing old scratch over 20 minutes; bundle_out creates its "
+    "bundle and offer exclusively and refuses existing paths.", 65536,
     "land,speculate,queue,prediction,bundle",
     "zcl.land_speculate_input.v1", "zcl.land.v1",
-    "seq,bundle_out,train_width,budget_ms", "",
+    "seq,bundle_out,train_width,budget_ms,tip,forecast_seq,forecast_cursor,forecast_base,forecast_snapshot", "",
     "z23-dev dev land speculate --train_width=8",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,

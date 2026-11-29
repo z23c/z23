@@ -57,11 +57,15 @@
 #include "command/native_dev_land_remote_shared.h"
 
 #include "base/safe_alloc.h"
+#include "base/hex.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "platform/private_directory.h"
 #include "platform/temp_directory.h"
 #include "platform/time_compat.h"
+#include "sha3/sha3.h"
+#include "util/spawn.h"
+#include "zutf8/zutf8.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,6 +97,10 @@ struct dl_spec {
     char local[80], base[80], tree[80];
     bool pair;
     struct json_value bundle;
+    const char *tip_status, *tip_reason;
+    char merged_tree[80];
+    char forecast_merge_base[41];
+    struct json_value conflicts;
 };
 
 /* The first reason wins. A failure after the deadline passed is the budget's,
@@ -407,6 +415,424 @@ static bool dl_spec_pair(struct dl_spec *s)
     return false;
 }
 
+/* Evidence capture preserves NUL-delimited paths and detects incomplete output. */
+static bool dl_spec_git_observe(const struct dl_spec *s, const char *const *args,
+                                char *out, size_t cap, struct zcl_spawn_evidence *e)
+{
+    const char *argv[20] = { "git", "--no-replace-objects", "-C", s->d.wt,
+        "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null" };
+    size_t n = 8;
+    for (size_t i = 0; args[i]; i++) {
+        if (n + 1 >= sizeof(argv) / sizeof(argv[0])) return false;
+        argv[n++] = args[i];
+    }
+    argv[n] = NULL;
+    int limit = dl_budget_ms(DL_GIT_TIMEOUT_MS);
+    if (limit <= 0) return false;
+    int rc = zcl_spawn_capture_evidence(argv, out, cap, limit, e);
+    return rc >= 0 && e->exit_observed && !e->timed_out &&
+        e->stdout_complete && e->stderr_complete && !e->stdout_truncated;
+}
+
+static bool dl_spec_tip_commit(struct dl_spec *s)
+{
+    char out[64];
+    struct zcl_spawn_evidence e = {0};
+    const char *args[] = { "cat-file", "-t", s->args.tip, NULL };
+    return dl_spec_git_observe(s, args, out, sizeof(out), &e) &&
+        e.exit_code == 0 && e.stdout_observed == 7 && !memcmp(out, "commit\n", 7);
+}
+
+/* The complete path list must fit and contain valid UTF-8. */
+static bool dl_spec_conflict_paths(struct dl_spec *s, char *out, size_t n)
+{
+    size_t pos = 41, count = 0;
+    while (pos < n) {
+        size_t end = pos;
+        while (end < n && out[end]) {
+            unsigned char c = (unsigned char)out[end];
+            if (c < 32 || c == 127) return false;
+            end++;
+        }
+        if (end == n || end == pos || end - pos > 4096 || ++count > 64 ||
+            !zutf8_validate_n(out + pos, end - pos)) return false;
+        struct json_value item;
+        json_init(&item);
+        json_set_str(&item, out + pos);
+        bool ok = item.type == JSON_STR && json_get_str(&item) &&
+                  json_push_back(&s->conflicts, &item);
+        json_free(&item);
+        if (!ok) return false;
+        pos = end + 1;
+    }
+    return count > 0;
+}
+
+/* An incomplete tree or path list is unknown, never a partial verdict. */
+static bool dl_spec_merge_output(struct dl_spec *s, char *out, size_t n, int rc)
+{
+    if (n < 41 || out[40] != '\0') return false;
+    char tree[41];
+    memcpy(tree, out, 40); tree[40] = '\0';
+    if (!dl_sha_ok(tree)) return false;
+    if (rc == 0) {
+        if (n != 41) return false;
+        (void)snprintf(s->merged_tree, sizeof(s->merged_tree), "%s", tree);
+        return true;
+    }
+    return rc == 1 && dl_spec_conflict_paths(s, out, n);
+}
+
+/* Bind the returned pair to the exact endpoint used by merge-tree. */
+static bool dl_spec_tip_pair_bound(struct dl_spec *s)
+{
+    char spec[96], out[128];
+    struct zcl_spawn_evidence e = {0};
+    if (snprintf(spec, sizeof(spec), "%s^{tree}", s->local) >= (int)sizeof(spec))
+        return false;
+    const char *tree_args[] = { "rev-parse", "--verify", spec, NULL };
+    if (!dl_spec_git_observe(s, tree_args, out, sizeof(out), &e) ||
+        e.exit_code != 0 || e.stdout_observed != 41 || out[40] != 10 ||
+        memcmp(out, s->tree, 40)) return false;
+    const char *ancestor_args[] = { "merge-base", "--is-ancestor", s->base,
+                                    s->local, NULL };
+    memset(&e, 0, sizeof(e));
+    return dl_spec_git_observe(s, ancestor_args, out, sizeof(out), &e) &&
+           e.exit_code == 0 && e.stdout_observed == 0;
+}
+
+static void dl_spec_tip_probe(struct dl_spec *s)
+{
+    s->tip_status = "unknown";
+    s->tip_reason = "projected_pair_unbound";
+    if (!dl_spec_tip_pair_bound(s)) return;
+    s->tip_reason = "tip_not_commit_or_unavailable";
+    if (!dl_spec_tip_commit(s)) return;
+    char *out = zcl_malloc(16384, "dev.land.spec.tip.merge");
+    if (!out) { s->tip_reason = "out_of_memory"; return; }
+    const char *args[] = { "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                           "-z", s->local, s->args.tip, NULL };
+    struct zcl_spawn_evidence e = {0};
+    bool captured = dl_spec_git_observe(s, args, out, 16384, &e);
+    if (captured && dl_spec_merge_output(s, out, (size_t)e.stdout_observed, e.exit_code)) {
+        s->tip_status = e.exit_code == 0 ? "clean" : "conflict";
+        s->tip_reason = e.exit_code == 0 ? "merge_clean" : "merge_conflicts";
+    } else {
+        json_free(&s->conflicts);
+        json_init(&s->conflicts);
+        json_set_array(&s->conflicts);
+        s->tip_reason = dl_budget_ms(1) == 0 ? "budget_exhausted" : "merge_unavailable_or_incomplete";
+    }
+    free(out);
+}
+
+/* This is an ordered page of pairwise observations, not a cumulative train
+ * projection. Every uncertain Git result stays unknown. */
+#define DL_FORECAST_PAGE 8u
+#define DL_FORECAST_PATHS 65536u
+#define DL_FORECAST_PATH_LIMIT 512u
+#define DL_FORECAST_COMPARISONS 65536u
+
+static bool dl_forecast_path_list(const char *out, size_t n)
+{
+    size_t count = 0;
+    for (size_t i = 0; i < n;) {
+        const char *end = memchr(out + i, '\0', n - i);
+        if (!end || end == out + i || ++count > DL_FORECAST_PATH_LIMIT)
+            return false;
+        i = (size_t)(end - out) + 1;
+    }
+    return true;
+}
+
+static const struct dl_row *dl_forecast_row(const struct dl_row *rows, size_t n,
+                                             long long seq)
+{
+    for (size_t i = 0; i < n; i++)
+        if (rows[i].seq == seq) return &rows[i];
+    return NULL;
+}
+
+static bool dl_forecast_snapshot(const struct dl_row *rows, size_t n,
+                                 const struct dl_spec *s, char hex[65])
+{
+    struct sha3_256_ctx hash;
+    unsigned char digest[32];
+    char line[512];
+    sha3_256_init(&hash);
+    int len = snprintf(line, sizeof(line), "forecast-v1 %s %lld\n",
+                       s->args.forecast_base, s->args.forecast_seq);
+    if (len < 0 || (size_t)len >= sizeof(line)) return false;
+    sha3_256_write(&hash, (const unsigned char *)line, (size_t)len);
+    for (size_t i = 0; i < n; i++) {
+        len = snprintf(line, sizeof(line), "%lld %lld %s %s %d %lld %lld %s %d %d %d\n",
+                       rows[i].seq, rows[i].priority_seq, rows[i].state,
+                       rows[i].tip, rows[i].publication_hold, rows[i].predecessor_seq,
+                       rows[i].fence_peer, rows[i].proof_intent,
+                       rows[i].publication_signature[0] != '\0',
+                       rows[i].pushed[0] != '\0', rows[i].push_diagnostic_pending);
+        if (len < 0 || (size_t)len >= sizeof(line)) return false;
+        sha3_256_write(&hash, (const unsigned char *)line, (size_t)len);
+    }
+    sha3_256_finalize(&hash, digest);
+    zcl_hex_encode(digest, sizeof(digest), hex);
+    return true;
+}
+
+static bool dl_forecast_merge_base(struct dl_spec *s, const char *tip, char base[41])
+{
+    char out[128];
+    struct zcl_spawn_evidence e = {0};
+    const char *args[] = { "merge-base", "--all", s->args.forecast_base, tip, NULL };
+    if (!dl_spec_git_observe(s, args, out, sizeof(out), &e) ||
+        e.exit_code != 0 || e.stdout_observed != 41 || out[40] != '\n')
+        return false;
+    memcpy(base, out, 40); base[40] = '\0';
+    return dl_sha_ok(base);
+}
+
+static bool dl_forecast_paths(struct dl_spec *s, const char *tip, char *out,
+                              size_t *len, char base[41])
+{
+    struct zcl_spawn_evidence e = {0};
+    const char *args[] = { "diff", "--no-ext-diff", "--no-renames", "--name-only",
+                           "-z", base, tip, "--", NULL };
+    if (!dl_forecast_merge_base(s, tip, base) ||
+        !dl_spec_git_observe(s, args, out, DL_FORECAST_PATHS, &e) ||
+        e.exit_code != 0) return false;
+    *len = (size_t)e.stdout_observed;
+    return dl_forecast_path_list(out, *len);
+}
+
+static bool dl_forecast_path_overlap(const char *a, const char *b)
+{
+    size_t al = strlen(a), bl = strlen(b);
+    return !strcmp(a, b) || (al < bl && !memcmp(a, b, al) && b[al] == '/') ||
+           (bl < al && !memcmp(a, b, bl) && a[bl] == '/');
+}
+
+/* -1 means unknown: never turn a budget or work-cap stop into disjoint. */
+static int dl_forecast_overlap(const char *a, size_t an, const char *b, size_t bn)
+{
+    size_t comparisons = 0;
+    for (size_t i = 0; i < an; i += strlen(a + i) + 1) {
+        for (size_t j = 0; j < bn; j += strlen(b + j) + 1) {
+            if (++comparisons > DL_FORECAST_COMPARISONS ||
+                (comparisons % 64 == 0 && dl_budget_ms(1) == 0)) return -1;
+            if (dl_forecast_path_overlap(a + i, b + j)) return 1;
+        }
+    }
+    return dl_budget_ms(1) == 0 ? -1 : 0;
+}
+
+#if defined(ZCL_TESTING)
+int zcl_dev_land_forecast_overlap_test(const char *a, size_t an, const char *b,
+                                       size_t bn, bool expired)
+{
+    dl_deadline_set(expired ? platform_time_monotonic_ms() - 1 : 0);
+    int result = dl_forecast_overlap(a, an, b, bn);
+    dl_deadline_set(0);
+    return result;
+}
+#endif
+
+static const struct dl_row *dl_forecast_next(const struct dl_row *rows, size_t n,
+    const struct dl_row *target, const struct dl_row *after)
+{
+    const struct dl_row *best = NULL;
+    for (size_t i = 0; i < n; i++) {
+        const struct dl_row *r = &rows[i];
+        if ((strcmp(r->state, "queued") && strcmp(r->state, "inflight")) ||
+            !dl_queued_precedes(r, target) ||
+            (after && !dl_queued_precedes(after, r))) continue;
+        if (!best || dl_queued_precedes(r, best)) best = r;
+    }
+    return best;
+}
+
+static const char *dl_forecast_merge(struct dl_spec *s, const char *target,
+                                      const char *prior)
+{
+    char *out = zcl_malloc(16384, "land forecast merge");
+    if (!out) return "unknown";
+    const char *args[] = { "merge-tree", "--write-tree", "--name-only",
+                           "--no-messages", "-z", prior, target, NULL };
+    struct zcl_spawn_evidence e = {0};
+    json_free(&s->conflicts);
+    json_init(&s->conflicts);
+    json_set_array(&s->conflicts);
+    bool ok = dl_spec_git_observe(s, args, out, 16384, &e) &&
+              dl_spec_merge_output(s, out, (size_t)e.stdout_observed, e.exit_code);
+    free(out);
+    return !ok ? "unknown" : e.exit_code == 0 ? "clean_overlap" : "conflict";
+}
+
+static bool dl_forecast_bound(const struct dl_row *row)
+{
+    return strcmp(row->state, "queued") || row->proof_intent[0] ||
+           row->predecessor_seq || row->fence_peer || row->publication_hold ||
+           row->publication_signature[0] || row->pushed[0] ||
+           row->push_diagnostic_pending;
+}
+
+#if defined(ZCL_TESTING)
+static void dl_forecast_set_test_flag(struct dl_row *row, unsigned flag)
+{
+    if (flag == 1) row->publication_signature[0] = 'a';
+    if (flag == 2) row->pushed[0] = 'a';
+    if (flag == 3) row->push_diagnostic_pending = true;
+}
+
+bool zcl_dev_land_forecast_bound_test(unsigned flag)
+{
+    struct dl_row *row = zcl_calloc(1, sizeof(*row), "land forecast bound test");
+    if (!row) return false;
+    (void)snprintf(row->state, sizeof(row->state), "queued");
+    dl_forecast_set_test_flag(row, flag);
+    bool result = dl_forecast_bound(row);
+    free(row);
+    return result;
+}
+
+bool zcl_dev_land_forecast_snapshot_flag_test(unsigned flag)
+{
+    struct dl_row *row = zcl_calloc(1, sizeof(*row), "land forecast snapshot test row");
+    struct dl_spec *s = zcl_calloc(1, sizeof(*s), "land forecast snapshot test spec");
+    char before[65], after[65];
+    if (!row || !s) { free(row); free(s); return false; }
+    s->args.forecast_base = "0000000000000000000000000000000000000000";
+    s->args.forecast_seq = 1;
+    bool ok = dl_forecast_snapshot(row, 1, s, before);
+    dl_forecast_set_test_flag(row, flag);
+    ok = ok && dl_forecast_snapshot(row, 1, s, after) && strcmp(before, after);
+    free(s); free(row);
+    return ok;
+}
+#endif
+
+static bool dl_forecast_valid(struct dl_spec *s, const struct dl_row *rows, size_t n,
+                              const struct dl_row *target, const struct dl_row *after,
+                              char *a, char *b, size_t *an, char snapshot[65])
+{
+    return dl_forecast_snapshot(rows, n, s, snapshot) &&
+        (!s->args.forecast_snapshot || !strcmp(snapshot, s->args.forecast_snapshot)) &&
+        target && !dl_forecast_bound(target) &&
+        a && b &&
+        (!s->args.forecast_cursor || (after && dl_queued_precedes(after, target))) &&
+        dl_forecast_paths(s, target->tip, a, an, s->forecast_merge_base);
+}
+
+static const char *dl_forecast_row_status(struct dl_spec *s,
+    const struct dl_row *target, const struct dl_row *row,
+    const char *a, size_t an, char *b, const char **reason)
+{
+    size_t bn = 0;
+    char base[41];
+    const char *status = "unknown";
+    bool split = dl_forecast_bound(row);
+    *reason = split ? "bound_or_split" : "unavailable_or_incomplete";
+    if (!split && dl_forecast_paths(s, row->tip, b, &bn, base)) {
+        if (strcmp(base, s->forecast_merge_base)) {
+            *reason = "different_merge_bases";
+            return status;
+        }
+        int overlap = dl_forecast_overlap(a, an, b, bn);
+        if (overlap >= 0)
+            status = overlap ? dl_forecast_merge(s, target->tip, row->tip) : "disjoint";
+    }
+    return status;
+}
+
+static bool dl_forecast_append(struct dl_spec *s, struct json_value *items,
+                               const struct dl_row *target, const struct dl_row *row,
+                               const char *a, size_t an, char *b, size_t *unknown)
+{
+    const char *reason = NULL;
+    const char *status = dl_forecast_row_status(s, target, row, a, an, b, &reason);
+    if (!strcmp(status, "unknown")) (*unknown)++;
+    struct json_value item;
+    json_init(&item); json_set_object(&item);
+    bool ok = json_push_kv_int(&item, "seq", row->seq) &&
+        json_push_kv_str(&item, "tip", row->tip) &&
+        json_push_kv_str(&item, "status", status) &&
+        (strcmp(status, "unknown") || json_push_kv_str(&item, "reason", reason)) &&
+        (strcmp(status, "conflict") || json_push_kv(&item, "conflicts", &s->conflicts)) &&
+        json_push_back(items, &item);
+    json_free(&item);
+    return ok;
+}
+
+static bool dl_forecast_header(struct dl_spec *s, struct json_value *page,
+    const char *snapshot, const char *base_compatibility, bool valid, bool more,
+    size_t unknown)
+{
+    return json_push_kv_str(page, "scope", "pairwise_snapshot_not_cumulative") &&
+        json_push_kv_str(page, "base", s->args.forecast_base) &&
+        json_push_kv_str(page, "base_compatibility", base_compatibility) &&
+        json_push_kv_str(page, "snapshot", snapshot) &&
+        json_push_kv_int(page, "target_seq", s->args.forecast_seq) &&
+        json_push_kv_int(page, "after_seq", s->args.forecast_cursor) &&
+        json_push_kv_str(page, "status_scope", "page_and_remaining_suffix") &&
+        json_push_kv_str(page, "status", !valid ? "unknown" :
+                         (more || unknown) ? "partial" : "complete") &&
+        json_push_kv_str(page, "cumulative_status", "unknown") &&
+        json_push_kv_str(page, "predecessor_base_compatibility", "unknown");
+}
+
+static bool dl_forecast_encode(struct dl_spec *s, struct json_value *out,
+    struct json_value *items, const struct dl_row *target, const struct dl_row *after,
+    const char *snapshot, const char *base_compatibility, bool valid, bool more,
+    size_t unknown)
+{
+    struct json_value page;
+    json_init(&page); json_set_object(&page);
+    bool encoded = dl_forecast_header(s, &page, snapshot, base_compatibility,
+                                      valid, more, unknown) &&
+        (!target || json_push_kv_str(&page, "target_tip", target->tip)) &&
+        (!more || !after || json_push_kv_int(&page, "cursor", after->seq)) &&
+        json_push_kv(&page, "rows", items) &&
+        json_push_kv(out, "pending_forecast", &page);
+    json_free(&page);
+    return encoded;
+}
+
+static void dl_forecast_run(struct dl_spec *s, const struct dl_row *rows, size_t n,
+                            struct json_value *out)
+{
+    struct json_value items;
+    json_init(&items); json_set_array(&items);
+    const struct dl_row *target = dl_forecast_row(rows, n, s->args.forecast_seq);
+    const struct dl_row *after = s->args.forecast_cursor ?
+        dl_forecast_row(rows, n, s->args.forecast_cursor) : NULL;
+    char *a = zcl_malloc(DL_FORECAST_PATHS, "land forecast target paths");
+    char *b = zcl_malloc(DL_FORECAST_PATHS, "land forecast row paths");
+    size_t an = 0, count = 0, unknown = 0;
+    char snapshot[65] = "";
+    const char *base_compatibility = target ?
+        dl_forecast_merge(s, target->tip, s->args.forecast_base) : "unknown";
+    bool valid = !strcmp(base_compatibility, "clean_overlap") &&
+        dl_forecast_valid(s, rows, n, target, after, a, b, &an, snapshot);
+    if (!strcmp(base_compatibility, "clean_overlap")) base_compatibility = "clean";
+    const struct dl_row *r = NULL;
+    while (valid && count < DL_FORECAST_PAGE &&
+           (r = dl_forecast_next(rows, n, target, after)) != NULL) {
+        if (!dl_forecast_append(s, &items, target, r, a, an, b, &unknown)) {
+            valid = false;
+            break;
+        }
+        after = r; count++;
+    }
+    bool more = valid && dl_forecast_next(rows, n, target, after) != NULL;
+    bool encoded = dl_forecast_encode(s, out, &items, target, after, snapshot,
+                                      base_compatibility, valid, more, unknown);
+    if (!encoded) {
+        json_free(out);
+        json_init(out); json_set_object(out);
+        (void)json_push_kv_str(out, "status", "unknown");
+    }
+    json_free(&items); free(a); free(b);
+}
+
 static void dl_spec_bundle(struct dl_spec *s)
 {
     static const char *const keys[] = { "bundle", "bundle_sha256", "offer" };
@@ -449,6 +875,8 @@ static void dl_spec_build(struct dl_spec *s, const struct dl_row *after,
         return;
     }
     s->pair = dl_spec_pair(s);
+    if (s->pair && s->args.tip)
+        dl_spec_tip_probe(s);
     if (s->pair && !dl_spec_current(s)) {
         s->pair = false;
         dl_spec_none(s, "queue_moved",
@@ -519,6 +947,24 @@ static void dl_spec_encode_pair(const struct dl_spec *s,
     json_free(&pair);
 }
 
+static void dl_spec_encode_tip(const struct dl_spec *s, struct json_value *out)
+{
+    struct json_value tip;
+    json_init(&tip);
+    json_set_object(&tip);
+    (void)json_push_kv_str(&tip, "tip", s->args.tip);
+    (void)json_push_kv_str(&tip, "base", s->base);
+    (void)json_push_kv_str(&tip, "tree", s->tree);
+    (void)json_push_kv_str(&tip, "status", s->tip_status);
+    (void)json_push_kv_str(&tip, "reason", s->tip_reason);
+    if (!strcmp(s->tip_status, "clean"))
+        (void)json_push_kv_str(&tip, "merged_tree", s->merged_tree);
+    if (!strcmp(s->tip_status, "conflict"))
+        (void)json_push_kv(&tip, "conflicts", &s->conflicts);
+    (void)json_push_kv(out, "tip_compatibility", &tip);
+    json_free(&tip);
+}
+
 static void dl_spec_encode_flight(const struct dl_spec *s,
                                   struct json_value *out)
 {
@@ -548,9 +994,10 @@ static void dl_spec_encode(const struct dl_spec *s, struct json_value *out)
                            s->width_source ? s->width_source : "none");
     if (s->flight_seen)
         dl_spec_encode_flight(s, out);
-    if (s->pair)
+    if (s->pair) {
         dl_spec_encode_pair(s, out);
-    else {
+        if (s->args.tip) dl_spec_encode_tip(s, out);
+    } else {
         (void)json_push_kv_str(out, "reason", s->reason);
         (void)json_push_kv_str(out, "detail", s->detail);
     }
@@ -572,18 +1019,28 @@ void dl_train_speculate(const struct dl_dirs *d, const struct dl_row *rows,
     s->landing = d;
     s->args = *args;
     json_init(&s->bundle);
+    json_init(&s->conflicts);
+    json_set_array(&s->conflicts);
     /* Unsigned and hookless for every git child of this call, then the
      * budget: the sweep of a crashed call's scratch has its own. */
     dl_unsigned_scratch_set(true);
-    dl_spec_scratch(s);
+    if (!args->forecast_seq)
+        dl_spec_scratch(s);
+    else
+        s->d = *d;
     dl_deadline_set(platform_time_monotonic_ms() +
                     (args->budget_ms > 0 ? args->budget_ms
                                          : DL_SPEC_BUDGET_MS));
-    dl_spec_run(s, rows, n);
+    if (args->forecast_seq)
+        dl_forecast_run(s, rows, n, out);
+    else
+        dl_spec_run(s, rows, n);
     dl_deadline_set(0);
     dl_spec_close(s);
     dl_unsigned_scratch_set(false);
-    dl_spec_encode(s, out);
+    if (!args->forecast_seq)
+        dl_spec_encode(s, out);
     json_free(&s->bundle);
+    json_free(&s->conflicts);
     free(s);
 }

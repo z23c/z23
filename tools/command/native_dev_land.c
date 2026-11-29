@@ -13297,7 +13297,6 @@ static bool dl_decision_row_identity(struct zcl_command_reply *reply,
         json_push_kv_str(&reply->data, "local", pick->local);
 }
 
-#if !defined(_WIN32)
 /* The speculative pair is the `dev land speculate` leaf's alone, never the
  * read-only decision's: it writes git objects into the landing repository,
  * registers a temporary worktree there and, with bundle_out, creates a file,
@@ -13309,6 +13308,7 @@ struct dl_decision_spec {
     size_t nrows;
 };
 
+#if !defined(_WIN32)
 static bool dl_decision_int_in(const struct zcl_command_request *req,
                                const char *key, long long lo, long long hi,
                                long long *out, bool *given)
@@ -13351,6 +13351,70 @@ static bool dl_decision_bundle_in(const struct zcl_command_request *req,
     return ok;
 }
 
+static bool dl_decision_tip_in(const struct zcl_command_request *req,
+                               struct dl_decision_spec *spec,
+                               struct zcl_command_reply *reply)
+{
+    const struct json_value *tip = json_get(req->input, "tip");
+    if (tip) {
+        const char *value = tip->type == JSON_STR ? json_get_str(tip) : NULL;
+        if (!dl_sha_ok(value)) {
+            dl_fail(reply, "BAD_INPUT", "speculate", "tip must be a full commit object ID", "input.tip");
+            return false;
+        }
+        for (const char *p = value; *p; p++)
+            if (*p >= 'A' && *p <= 'F') {
+                dl_fail(reply, "BAD_INPUT", "speculate", "tip must use lowercase hex", "input.tip");
+                return false;
+            }
+        spec->args.tip = value;
+    }
+    return true;
+}
+
+static bool dl_forecast_cursor_valid(const struct json_value *cursor,
+                                     const struct json_value *snapshot,
+                                     const char *snap)
+{
+    if (!cursor) return !snapshot;
+    return cursor->type == JSON_INT && json_get_int(cursor) > 0 &&
+           snap && strlen(snap) == 64;
+}
+
+static bool dl_forecast_target_valid(const struct json_value *forecast,
+                                     const char *base)
+{
+    return forecast && forecast->type == JSON_INT &&
+           json_get_int(forecast) > 0 && dl_sha_ok(base);
+}
+
+static bool dl_decision_forecast_in(const struct zcl_command_request *req,
+                                    struct dl_decision_spec *spec,
+                                    struct zcl_command_reply *reply)
+{
+    const struct json_value *forecast = json_get(req->input, "forecast_seq");
+    const struct json_value *cursor = json_get(req->input, "forecast_cursor");
+    const struct json_value *base = json_get(req->input, "forecast_base");
+    const struct json_value *snapshot = json_get(req->input, "forecast_snapshot");
+    if (!forecast && !cursor && !base && !snapshot) return true;
+    const char *value = base && base->type == JSON_STR ? json_get_str(base) : NULL;
+    const char *snap = snapshot && snapshot->type == JSON_STR ? json_get_str(snapshot) : NULL;
+    if (!dl_forecast_target_valid(forecast, value) ||
+        !dl_forecast_cursor_valid(cursor, snapshot, snap)) {
+        dl_fail(reply, "BAD_INPUT", "speculate", "forecast requires a positive forecast_seq and full forecast_base; forecast_cursor requires its snapshot", "input.forecast_seq or input.forecast_base");
+        return false;
+    }
+    spec->args.forecast_seq = json_get_int(forecast);
+    spec->args.forecast_cursor = cursor ? json_get_int(cursor) : 0;
+    spec->args.forecast_base = value;
+    spec->args.forecast_snapshot = snap;
+    if (json_get(req->input, "tip") || json_get(req->input, "seq")) {
+        dl_fail(reply, "BAD_INPUT", "speculate", "forecast cannot be combined with pair prediction inputs", "input.forecast_seq");
+        return false;
+    }
+    return true;
+}
+
 static bool dl_decision_spec_in(const struct zcl_command_request *req,
                                 struct dl_decision_spec *spec,
                                 struct zcl_command_reply *reply)
@@ -13358,6 +13422,8 @@ static bool dl_decision_spec_in(const struct zcl_command_request *req,
     long long width = 0, budget = 0;
     bool given_width, given_budget;
     spec->want = true;
+    if (!dl_decision_tip_in(req, spec, reply) ||
+        !dl_decision_forecast_in(req, spec, reply)) return false;
     /* 1 is a stated solo width; the driver's own width is the lander
      * service's ZCL_LAND_TRAIN_WIDTH, which this process only sees if the
      * caller exported it (dl_train_speculate names which it used). */
@@ -13371,7 +13437,12 @@ static bool dl_decision_spec_in(const struct zcl_command_request *req,
     }
     spec->args.width = (size_t)width;
     spec->args.budget_ms = budget;
-    return dl_decision_bundle_in(req, spec, reply);
+    if (!dl_decision_bundle_in(req, spec, reply)) return false;
+    if (spec->args.forecast_seq && (spec->args.bundle_out || spec->args.width)) {
+        dl_fail(reply, "BAD_INPUT", "speculate", "forecast cannot be combined with pair prediction inputs", "input.forecast_seq");
+        return false;
+    }
+    return true;
 }
 
 static bool dl_decision_rows(const struct dl_dirs *d,
@@ -13392,7 +13463,7 @@ static void dl_decision_speculate(const struct dl_dirs *d,
     struct json_value out;
     json_init(&out);
     json_set_object(&out);
-    if (kind == DL_DISPATCH_RESUME) {
+    if (kind == DL_DISPATCH_RESUME || spec->args.forecast_seq) {
         dl_train_speculate(d, spec->rows, spec->nrows, &spec->args, &out);
     } else {
         bool idle = kind == DL_DISPATCH_EMPTY || kind == DL_DISPATCH_PREPARE;
@@ -13411,7 +13482,6 @@ static void dl_decision_speculate(const struct dl_dirs *d,
 /* The decision's inputs, refused before any lock is taken. A request with no
  * input object is the snapshot's to report unavailable, as it always was. */
 static bool dl_decision_input(const struct zcl_command_request *req,
-                              bool speculate, struct dl_decision_spec *spec,
                               struct zcl_command_reply *reply)
 {
     long long requested = 0;
@@ -13421,7 +13491,7 @@ static bool dl_decision_input(const struct zcl_command_request *req,
         dl_fail(reply, "BAD_INPUT", "decision", "seq must be a positive integer", "input.seq");
         return false;
     }
-    return !speculate || dl_decision_spec_in(req, spec, reply);
+    return true;
 }
 
 /* One coherent snapshot under the shared locks, which are released before it
@@ -13455,34 +13525,33 @@ out:
 
 /* `speculate` is the dev.land.speculate leaf: the same snapshot, then the
  * advisory pair. The read-only decision leaf never asks for it. */
-static void dl_decision(const struct zcl_command_request *req, bool speculate,
+static void dl_decision(const struct zcl_command_request *req, struct dl_decision_spec *spec,
                         struct zcl_command_reply *reply)
 {
 #if defined(_WIN32)
     (void)req;
-    (void)speculate;
+    (void)spec;
     dl_fail(reply, "DECISION_UNAVAILABLE", "decision", "snapshot requires POSIX locks", "step.lock");
 #else
     struct dl_dirs d;
-    struct dl_decision_spec spec = {0};
     enum dl_dispatch_kind kind = DL_DISPATCH_OUTCOME_ERROR;
-    if (!dl_decision_input(req, speculate, &spec, reply))
+    if (!dl_decision_input(req, reply))
         return;
-    if (dl_decision_observe(req, &d, &spec, reply, &kind)) {
+    if (dl_decision_observe(req, &d, spec, reply, &kind)) {
         reply->status = ZCL_COMMAND_STATUS_PASSED;
         reply->exit_code = 0;
         /* The snapshot is complete and the locks are gone: the driver's beats
          * are not held up by the prediction, which reads only the rows copied
          * under them. */
-        if (spec.want)
-            dl_decision_speculate(&d, kind, &spec, reply);
+        if (spec->want)
+            dl_decision_speculate(&d, kind, spec, reply);
     } else {
         json_free(&reply->data);
         json_set_object(&reply->data);
         dl_fail(reply, "DECISION_UNAVAILABLE", "decision",
                 "cannot obtain a coherent landing snapshot", "state, lock, fence or outcome unavailable");
     }
-    free(spec.rows);
+    free(spec->rows);
 #endif
 }
 
@@ -14932,12 +15001,13 @@ static bool dl_su_row_snapshot(const struct zcl_command_request *req,
 {
     struct json_value input = {0};
     struct zcl_command_reply observed;
+    struct dl_decision_spec spec = {0};
     struct zcl_command_request scoped = *req;
     json_set_object(&input);
     if (!json_push_kv_int(&input, "seq", seq)) { json_free(&input); return false; }
     scoped.input = &input;
     zcl_command_reply_init(&observed, "zcl.land.v1");
-    dl_decision(&scoped, false, &observed);
+    dl_decision(&scoped, &spec, &observed);
     const char *sha = json_get_str(json_get(&observed.data, "row_sha3"));
     bool ok = observed.status == ZCL_COMMAND_STATUS_PASSED && dl_hex_ok(sha, 64);
     if (ok) memcpy(row, sha, 65);
@@ -17023,7 +17093,8 @@ void zcl_native_handle_dev_land_decision(const struct zcl_command_request *reque
         dl_fail(reply, "BAD_INPUT", "decision", "decision is read-only", "input.action");
         return;
     }
-    dl_decision(request, false, reply);
+    struct dl_decision_spec spec = {0};
+    dl_decision(request, &spec, reply);
 }
 
 /* The advisory speculative pair: the decision's snapshot, then the pair the
@@ -17039,7 +17110,12 @@ void zcl_native_handle_dev_land_speculate(const struct zcl_command_request *requ
         dl_fail(reply, "BAD_INPUT", "speculate", "speculate only predicts the next pair", "input.action");
         return;
     }
-    dl_decision(request, true, reply);
+    struct dl_decision_spec spec = {0};
+#if !defined(_WIN32)
+    if (request && request->input && !dl_decision_spec_in(request, &spec, reply))
+        return;
+#endif
+    dl_decision(request, &spec, reply);
 }
 
 /* Narrow in-process entries for tools/command/native_dev_land_remote.c: the

@@ -103,6 +103,13 @@ static bool command_registry_land_decision_descriptor(
     const struct zcl_command_spec *spec, const char *key,
     struct zcl_command_input_descriptor *out)
 {
+    bool forecast = !strcmp(key, "forecast_seq") || !strcmp(key, "forecast_cursor");
+    if (forecast && !strcmp(spec->path, "dev.land.speculate")) {
+        out->type = JSON_INT;
+        out->minimum = 1;
+        out->maximum = 1000000000;
+        return true;
+    }
     if (strcmp(spec->path, "dev.land.speculate") != 0)
         return false;
     bool width = strcmp(key, "train_width") == 0;

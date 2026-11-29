@@ -2136,6 +2136,7 @@ static int test_dev_land_speculative_next_pair(void)
         dlx_end(&c);
         ASSERT(dlx_sp_state(&rig, before, sizeof(before)));
         ASSERT(dlx_sp_decide(&c, DLX_SP_SOLO, NULL, 0, true) && dlx_ok(&c));
+        ASSERT(json_get(json_get(&c.reply.data, "speculative_pair"), "tip_compatibility") == NULL);
         dlx_sp_read(&c, &p);
         dlx_end(&c);
         ASSERT(dlx_sp_state(&rig, after, sizeof(after)));
@@ -2165,6 +2166,307 @@ static int test_dev_land_speculative_next_pair(void)
          * signed and carry their own time, so (base, tree) is the identity. */
         ASSERT_STR_EQ(real, p.local);
         ASSERT_STR_EQ(real, p.commit[0]);
+        PASS();
+    }
+_test_next:;
+    dlx_sp_env_end();
+    return failures;
+}
+
+static bool dlx_sp_tip_call(struct dlx_call *c, const char *tip)
+{
+    char why[256] = "";
+    dlx_begin(c, "speculate");
+    if (!json_push_kv_int(&c->input, "train_width", 1) ||
+        !json_push_kv_str(&c->input, "tip", tip) || !c->request.spec ||
+        !zcl_command_registry_input_validate(c->request.spec, &c->input, why, sizeof(why)))
+        return false;
+    zcl_native_handle_dev_land_speculate(&c->request, &c->reply);
+    return dlx_ok(c);
+}
+
+static bool dlx_sp_forecast_call(struct dlx_call *c, const char *base,
+                                  long long target, long long cursor, const char *snapshot)
+{
+    char why[256] = "";
+    dlx_begin(c, "speculate");
+    if (!json_push_kv_int(&c->input, "forecast_seq", target) ||
+        !json_push_kv_str(&c->input, "forecast_base", base) ||
+        (cursor && !json_push_kv_int(&c->input, "forecast_cursor", cursor)) ||
+        (snapshot && !json_push_kv_str(&c->input, "forecast_snapshot", snapshot)) ||
+        !c->request.spec ||
+        !zcl_command_registry_input_validate(c->request.spec, &c->input, why, sizeof(why))) {
+        printf("forecast input refused: %s\n", why);
+        return false;
+    }
+    zcl_native_handle_dev_land_speculate(&c->request, &c->reply);
+    if (!dlx_ok(c)) printf("forecast failed: %s %s\n", c->reply.error.code, c->reply.error.message);
+    return dlx_ok(c);
+}
+
+static int test_dev_land_forecast_schema(void)
+{
+    int failures = 0;
+    TEST("land: decision advertises only seq and rejects forecast inputs") {
+        struct dlx_call c;
+        char why[256] = "";
+        dlx_begin(&c, "decision");
+        ASSERT(c.request.spec != NULL);
+        ASSERT_STR_EQ(c.request.spec->input_keys, "seq");
+        ASSERT(json_push_kv_int(&c.input, "forecast_seq", 1));
+        ASSERT(!zcl_command_registry_input_validate(c.request.spec, &c.input, why, sizeof(why)));
+        dlx_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+extern int zcl_dev_land_forecast_overlap_test(const char *, size_t, const char *,
+                                              size_t, bool);
+extern bool zcl_dev_land_forecast_bound_test(unsigned);
+extern bool zcl_dev_land_forecast_snapshot_flag_test(unsigned);
+
+static int test_dev_land_forecast_work_cap(void)
+{
+    int failures = 0;
+    TEST("land: forecast path comparison stops at its work cap and deadline") {
+        char a[4096], b[4096];
+        size_t an = 0, bn = 0;
+        for (int i = 0; i < 300; i++) {
+            int x = snprintf(a + an, sizeof(a) - an, "a%03d", i);
+            int y = snprintf(b + bn, sizeof(b) - bn, "b%03d", i);
+            ASSERT(x == 4 && y == 4);
+            an += (size_t)x + 1; bn += (size_t)y + 1;
+        }
+        ASSERT_EQ(zcl_dev_land_forecast_overlap_test(a, an, b, bn, false), -1);
+        ASSERT_EQ(zcl_dev_land_forecast_overlap_test(a, 5, b, 5, true), -1);
+        ASSERT_EQ(zcl_dev_land_forecast_overlap_test("dir\0", 4, "dir/file\0", 9, false), 1);
+        ASSERT(!zcl_dev_land_forecast_bound_test(0));
+        for (unsigned flag = 1; flag <= 3; flag++) {
+            ASSERT(zcl_dev_land_forecast_bound_test(flag));
+            ASSERT(zcl_dev_land_forecast_snapshot_flag_test(flag));
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static bool dlx_forecast_missing_tip(const char *tip)
+{
+    char land[1200], path[1400], text[200000];
+    size_t n = 0;
+    dlx_landdir(land, sizeof(land));
+    if (snprintf(path, sizeof(path), "%s/queue.jsonl", land) >= (int)sizeof(path) ||
+        !dlx_slurp(path, text, sizeof(text) - 1, &n)) return false;
+    text[n] = '\0';
+    char *p = strstr(text, tip);
+    if (!p || strlen(tip) != 40) return false;
+    memset(p, 'a', 40);
+    return dlx_write(path, text);
+}
+
+static int test_dev_land_forecast_order(void)
+{
+    int failures = 0;
+    TEST("land: forecast observes conflicting second predecessor after clean first") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char base[64], flight[64], clean[64], conflict[64], overlap[64], target[64], late[64], snapshot[65], moved[64];
+        dlx_isolate("forecast_order");
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        ASSERT(dlx_rig_make(&rig, "forecast_order_rig"));
+        ASSERT(dlx_qp_push_main(&rig, "shared.txt", "original\n", base));
+        ASSERT(dlx_qp_branch(&rig, "forecast-flight", "flight.txt", "flight\n", NULL, NULL, flight));
+        ASSERT(dlx_qp_branch(&rig, "forecast-clean", "other.txt", "ok\n", NULL, NULL, clean));
+        ASSERT(dlx_qp_branch(&rig, "forecast-conflict", "shared.txt", "left\n", NULL, NULL, conflict));
+        ASSERT(dlx_qp_branch(&rig, "forecast-overlap", "shared.txt", "right\n", NULL, NULL, overlap));
+        ASSERT(dlx_qp_branch(&rig, "forecast-target", "shared.txt", "right\n", NULL, NULL, target));
+        ASSERT(dlx_qp_push_main(&rig, "moved-main.txt", "unrelated\n", base));
+        ASSERT(dlx_qp_branch(&rig, "forecast-late", "late.txt", "late\n", NULL, NULL, late));
+        ASSERT(dlx_qp_submit(&rig, flight, 1) && dlx_qp_submit(&rig, clean, 2) &&
+               dlx_qp_submit(&rig, conflict, 3) && dlx_qp_submit(&rig, overlap, 4) &&
+               dlx_qp_submit(&rig, late, 5) && dlx_qp_submit(&rig, target, 6));
+        ASSERT(dlx_tr_beat("started", 0, 1));
+        ASSERT(dlx_sp_forecast_call(&c, base, 6, 0, NULL));
+        const struct json_value *page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        const struct json_value *rows = json_get(page, "rows");
+        ASSERT_STR_EQ(dlx_jstr(page, "status"), "partial");
+        ASSERT_STR_EQ(dlx_jstr(page, "base_compatibility"), "clean");
+        ASSERT_EQ(json_size(rows), 5);
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 0), "seq")), 1);
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 0), "status"), "unknown");
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 1), "seq")), 2);
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 1), "status"), "disjoint");
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 2), "seq")), 3);
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 2), "status"), "conflict");
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 3), "seq")), 4);
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 3), "status"), "clean_overlap");
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 4), "seq")), 5);
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 4), "status"), "unknown");
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 4), "reason"), "different_merge_bases");
+        ASSERT(snprintf(snapshot, sizeof(snapshot), "%s", dlx_jstr(page, "snapshot")) == 64);
+        dlx_end(&c);
+        ASSERT(dlx_sp_forecast_call(&c, base, 6, 2, snapshot));
+        page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        rows = json_get(page, "rows");
+        ASSERT_EQ(json_size(rows), 3);
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 0), "seq")), 3);
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 0), "status"), "conflict");
+        dlx_end(&c);
+        snapshot[0] = snapshot[0] == '0' ? '1' : '0';
+        ASSERT(dlx_sp_forecast_call(&c, base, 6, 2, snapshot));
+        page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        ASSERT_STR_EQ(dlx_jstr(page, "status"), "unknown");
+        dlx_end(&c);
+        ASSERT(dlx_sp_forecast_call(&c, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 6, 0, NULL));
+        page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        ASSERT_STR_EQ(dlx_jstr(page, "status"), "unknown");
+        dlx_end(&c);
+        ASSERT(dlx_forecast_missing_tip(conflict));
+        ASSERT(dlx_sp_forecast_call(&c, base, 6, 0, NULL));
+        page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        rows = json_get(page, "rows");
+        ASSERT_STR_EQ(dlx_jstr(page, "status"), "partial");
+        ASSERT_STR_EQ(dlx_jstr(json_at(rows, 2), "status"), "unknown");
+        dlx_end(&c);
+        ASSERT(dlx_qp_push_main(&rig, "shared.txt", "main-conflict\n", moved));
+        ASSERT(dlx_sp_forecast_call(&c, moved, 6, 0, NULL));
+        page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        ASSERT_STR_EQ(dlx_jstr(page, "base_compatibility"), "conflict");
+        ASSERT_STR_EQ(dlx_jstr(page, "status"), "unknown");
+        dlx_end(&c);
+        PASS();
+    }
+_test_next:;
+    dlx_sp_env_end();
+    return failures;
+}
+
+static int test_dev_land_forecast_page(void)
+{
+    int failures = 0;
+    TEST("land: forecast pages keep a stable snapshot and continue after eight rows") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char base[64], tip[64], name[64], path[64], snapshot[65];
+        dlx_isolate("forecast_page");
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        ASSERT(dlx_rig_make(&rig, "forecast_page_rig"));
+        ASSERT(dlx_qp_push_main(&rig, "anchor.txt", "base\n", base));
+        for (int i = 1; i <= 11; i++) {
+            snprintf(name, sizeof(name), "forecast-page-%d", i);
+            snprintf(path, sizeof(path), "forecast-%d.txt", i);
+            ASSERT(dlx_qp_branch(&rig, name, path, "value\n", NULL, NULL, tip));
+            ASSERT(dlx_qp_submit(&rig, tip, i));
+        }
+        ASSERT(dlx_tr_beat("started", 0, 1));
+        ASSERT(dlx_sp_forecast_call(&c, base, 11, 0, NULL));
+        const struct json_value *page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        ASSERT_STR_EQ(dlx_jstr(page, "status"), "partial");
+        ASSERT_EQ(json_size(json_get(page, "rows")), 8);
+        ASSERT_EQ(json_get_int(json_get(page, "cursor")), 8);
+        ASSERT(snprintf(snapshot, sizeof(snapshot), "%s", dlx_jstr(page, "snapshot")) == 64);
+        dlx_end(&c);
+        ASSERT(dlx_sp_forecast_call(&c, base, 11, 8, snapshot));
+        page = json_get(json_get(&c.reply.data, "speculative_pair"), "pending_forecast");
+        ASSERT_STR_EQ(dlx_jstr(page, "status"), "complete");
+        ASSERT_EQ(json_get_int(json_get(page, "after_seq")), 8);
+        ASSERT_STR_EQ(dlx_jstr(page, "status_scope"), "page_and_remaining_suffix");
+        const struct json_value *rows = json_get(page, "rows");
+        ASSERT_EQ(json_size(rows), 2);
+        ASSERT_EQ(json_get_int(json_get(json_at(rows, 0), "seq")), 9);
+        dlx_end(&c);
+        PASS();
+    }
+_test_next:;
+    dlx_sp_env_end();
+    return failures;
+}
+
+static bool dlx_sp_fetch_tip(const struct dlx_rig *rig, const char *tip)
+{
+    char land[1200], wt[1400];
+    dlx_landdir(land, sizeof(land));
+    if (snprintf(wt, sizeof(wt), "%s/wt", land) >= (int)sizeof(wt)) return false;
+    const char *args[] = { "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                           rig->clone, tip, NULL };
+    return dlx_git(wt, args) == 0;
+}
+
+static bool dlx_sp_tip_status(const struct dlx_call *c, const char *tip,
+                               const char *status, bool expect_path)
+{
+    const struct json_value *outer = json_get(&c->reply.data, "speculative_pair");
+    const struct json_value *pair = json_get(outer, "pair");
+    const struct json_value *check = json_get(outer, "tip_compatibility");
+    if (!pair || !check || strcmp(dlx_jstr(check, "tip"), tip) ||
+        strcmp(dlx_jstr(check, "base"), dlx_jstr(pair, "base")) ||
+        strcmp(dlx_jstr(check, "tree"), dlx_jstr(pair, "tree")) ||
+        strcmp(dlx_jstr(check, "status"), status)) return false;
+    if (!expect_path) return true;
+    const struct json_value *paths = json_get(check, "conflicts");
+    const struct json_value *path = paths ? json_at(paths, 0) : NULL;
+    return paths && json_size(paths) == 1 && path && path->type == JSON_STR &&
+           !strcmp(json_get_str(path), "semilla-ñ.txt");
+}
+
+static int test_dev_land_speculative_author_tip(void)
+{
+    int failures = 0;
+    TEST("land: author tip checks endpoint trees, including same-file disjoint changes") {
+        struct dlx_rig rig;
+        struct dlx_call call;
+        char b[64], clean[64], conflict[64], base[64], tmp[1200];
+        const char *missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const char *common = "one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n";
+        const char *left = "LEFT\n2\n3\n4\n5\n6\n7\n8\n9\nten\n";
+        const char *right = "one\n2\n3\n4\n5\n6\n7\n8\n9\nRIGHT\n";
+        const char *bad = "OTHER\n2\n3\n4\n5\n6\n7\n8\n9\nten\n";
+        dlx_isolate("spec_author_tip");
+        ASSERT(dlx_sp_tmpdir(tmp));
+        ASSERT(dlx_rig_make(&rig, "spec_author_tip_rig"));
+        ASSERT(dlx_qp_push_main(&rig, "semilla-ñ.txt", common, base));
+        ASSERT(dlx_qp_branch(&rig, "tip-b", "semilla-ñ.txt", left, NULL, NULL, b));
+        ASSERT(dlx_qp_branch(&rig, "tip-clean", "semilla-ñ.txt", right, NULL, NULL, clean));
+        ASSERT(dlx_qp_branch(&rig, "tip-conflict", "semilla-ñ.txt", bad, NULL, NULL, conflict));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        ASSERT(dlx_qp_submit(&rig, rig.tip, 1) && dlx_qp_submit(&rig, b, 2));
+        setenv("GIT_COMMITTER_DATE", DLX_SP_DATE, 1);
+        ASSERT(dlx_tr_beat("started", 0, 1));
+        ASSERT(dlx_sp_fetch_tip(&rig, clean) && dlx_sp_fetch_tip(&rig, conflict));
+        char land[1200], wt[1400], local[80];
+        dlx_landdir(land, sizeof(land));
+        ASSERT(snprintf(wt, sizeof(wt), "%s/wt", land) < (int)sizeof(wt));
+        ASSERT(dlx_sp_tip_call(&call, clean));
+        ASSERT(dlx_sp_tip_status(&call, clean, "clean", false));
+        const struct json_value *outer = json_get(&call.reply.data, "speculative_pair");
+        const struct json_value *pair = json_get(outer, "pair");
+        ASSERT(snprintf(local, sizeof(local), "%s", dlx_jstr(pair, "local")) == 40);
+        dlx_end(&call);
+        const char *replace_pair[] = { "replace", local, conflict, NULL };
+        const char *unreplace_pair[] = { "replace", "-d", local, NULL };
+        ASSERT(dlx_git(wt, replace_pair) == 0);
+        ASSERT(dlx_sp_tip_call(&call, clean));
+        ASSERT(dlx_sp_tip_status(&call, clean, "unknown", false));
+        dlx_end(&call);
+        ASSERT(dlx_git(wt, unreplace_pair) == 0);
+        const char *replace[] = { "replace", clean, conflict, NULL };
+        ASSERT(dlx_git(wt, replace) == 0);
+        ASSERT(dlx_sp_tip_call(&call, clean));
+        ASSERT(dlx_sp_tip_status(&call, clean, "clean", false));
+        dlx_end(&call);
+        ASSERT(dlx_sp_tip_call(&call, conflict));
+        ASSERT(dlx_sp_tip_status(&call, conflict, "conflict", true));
+        dlx_end(&call);
+        ASSERT(dlx_sp_tip_call(&call, missing));
+        ASSERT(dlx_sp_tip_status(&call, missing, "unknown", false));
+        dlx_end(&call);
+        ASSERT(dlx_sp_dir_empty(tmp));
         PASS();
     }
 _test_next:;
@@ -2917,6 +3219,11 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_train_unset_unreadable_outcomes();
     failures += test_dev_land_train_crash_after_bind();
     failures += test_dev_land_speculative_next_pair();
+    failures += test_dev_land_speculative_author_tip();
+    failures += test_dev_land_forecast_order();
+    failures += test_dev_land_forecast_page();
+    failures += test_dev_land_forecast_work_cap();
+    failures += test_dev_land_forecast_schema();
     failures += test_dev_land_speculative_train_pair();
     failures += test_dev_land_speculative_no_pair();
     failures += test_dev_land_speculative_budget();
