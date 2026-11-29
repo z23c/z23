@@ -8799,6 +8799,188 @@ static void fmc_evidence_board(const struct zcl_command_request *req,
     fmc_sub_end(&sub);
 }
 
+/* Ref-only lookup is bounded; an incomplete scan never establishes a read. */
+static const struct json_value *fmc_receiver_find(const struct zcl_command_request *req,
+    const char *ref, const char *owner, struct json_value *rows)
+{
+    long long cursor = -1;
+    const struct json_value *hit = NULL;
+    if (fmc_mail_drain(req, rows, &cursor, ref)) return NULL;
+    for (size_t i = 0; i < json_size(rows); ++i) {
+        const struct json_value *row = json_at(rows, i);
+        if (strcmp(fmc_row_field(row, "ref"), ref)) continue;
+        if (strcmp(fmc_row_field(row, "stream"), "outbox.jsonl")) continue;
+        if (strcmp(fmc_row_field(row, "kind"), "result")) continue;
+        if (!strcmp(fmc_row_field(row, "from"), owner)) hit = row;
+    }
+    return hit;
+}
+
+static bool fmc_receiver_exact_input(struct fmc_sub *sub, const char *ref,
+                                     const struct json_value *locator)
+{
+    static const char *const keys[] = {"stream", "row_offset", "seq", "row_sha3"};
+    if (!sub->valid || !locator || !json_push_kv_str(&sub->input, "action", "exact") ||
+        !json_push_kv_str(&sub->input, "ref", ref)) return false;
+    for (size_t i = 0; i < 4; ++i) {
+        const struct json_value *v = json_get(locator, keys[i]);
+        if (!v || !json_push_kv(&sub->input, keys[i], v)) return false;
+    }
+    return true;
+}
+
+static bool fmc_receiver_matches(const struct json_value *object,
+                                  const char *owner, const char *ref)
+{
+    struct json_value raw;
+    json_init(&raw);
+    bool ok = fmc_disposition_project_raw(object, &raw) &&
+        !strcmp(fmc_row_field(&raw, "from"), owner) &&
+        !strcmp(fmc_row_field(&raw, "ref"), ref) &&
+        !strcmp(fmc_row_field(&raw, "kind"), "result");
+    json_free(&raw);
+    return ok;
+}
+
+static bool fmc_receiver_output(struct json_value *out,
+    const struct json_value *locator, const struct json_value *data)
+{
+    static const char *const keys[] = {"stream", "row_offset", "seq", "row_sha3"};
+    const struct json_value *verified = json_get(data, "verified_read");
+    const struct json_value *disposition = json_get(data, "disposition");
+    const char *state = disposition ? fmc_item_str(disposition, "state") : NULL;
+    if (!verified || verified->type != JSON_BOOL || !json_get_bool(verified) || !state)
+        return false;
+    struct json_value provenance;
+    json_init(&provenance);
+    json_set_object(&provenance);
+    bool ok = true;
+    for (size_t i = 0; i < 4; ++i) {
+        const struct json_value *v = json_get(locator, keys[i]);
+        if (!v || !json_push_kv(&provenance, keys[i], v)) ok = false;
+    }
+    ok = ok && json_push_kv_str(out, "source", "receiver_local_verified_outbox") &&
+        json_push_kv_bool(out, "owner_read", true) &&
+        json_push_kv_str(out, "disposition", state) &&
+        json_push_kv(out, "receipt", &provenance);
+    json_free(&provenance);
+    return ok;
+}
+
+static bool fmc_receiver_disposition(const struct zcl_command_request *req,
+    const char *ref, const char *owner, struct json_value *out)
+{
+    struct json_value rows;
+    json_init(&rows);
+    json_set_array(&rows);
+    const struct json_value *locator = json_get(req->input, "owner_receipt");
+    if (!locator) locator = fmc_receiver_find(req, ref, owner, &rows);
+    struct fmc_sub sub;
+    fmc_sub_begin(&sub, "zcl.agent_mail.v1", req, "dev.agent.mail");
+    bool ready = fmc_receiver_exact_input(&sub, ref, locator);
+    if (ready) fmc_mail_invoke(&sub, false);
+    struct zcl_command_reply projected;
+    zcl_command_reply_init(&projected, "zcl.fleet_steer_evidence.v1");
+    bool ok = ready && fmc_sub_ok(&sub) &&
+        fmc_receiver_matches(&sub.reply.data, owner, ref) &&
+        fmc_disposition_project(req, &sub.reply.data, &projected) > 0 &&
+        fmc_receiver_output(out, locator, &projected.data);
+    zcl_command_reply_free(&projected);
+    fmc_sub_end(&sub);
+    json_free(&rows);
+    return ok;
+}
+
+struct fmc_receiver_land_state {
+    const char *state, *phase, *proof, *verdict, *proof_verdict;
+    const char *landing_next, *receiver_next, *next;
+};
+
+static const char *fmc_receiver_proof(const struct json_value *hit,
+                                       const struct json_value *proof)
+{
+    const char *local = fmc_row_field(hit, "local");
+    const char *base = fmc_row_field(hit, "base");
+    if (!local[0] || !base[0]) return "";
+    if (strcmp(local, fmc_row_field(proof, "local_commit"))) return "";
+    if (strcmp(base, fmc_row_field(proof, "remote_base"))) return "";
+    return fmc_row_field(proof, "status");
+}
+
+static void fmc_receiver_classify(struct fmc_receiver_land_state *s,
+    const struct json_value *hit, const struct json_value *flight,
+    const struct json_value *proof, bool have_owner, const struct json_value *owner)
+{
+    s->state = fmc_row_field(hit, "state");
+    s->phase = fmc_row_field(hit, "phase");
+    s->proof = fmc_receiver_proof(hit, proof);
+    s->verdict = "unknown";
+    if (!strcmp(s->state, "landed")) s->verdict = "published";
+    else if (!strcmp(s->state, "failed") && !strcmp(s->phase, "prove"))
+        s->verdict = "proof_phase_failed";
+    s->proof_verdict = "unknown";
+    if (!strcmp(s->proof, "passed")) s->proof_verdict = "passed";
+    else if (!strcmp(s->proof, "failed")) s->proof_verdict = "failed";
+    s->landing_next = hit == flight ? "observe_proof" : "observe_landing";
+    if (!strcmp(s->verdict, "published")) s->landing_next = "complete";
+    else if (!strcmp(s->proof_verdict, "failed")) s->landing_next = "inspect_proof_failure";
+    else if (!strcmp(s->verdict, "proof_phase_failed")) s->landing_next = "inspect_proof_phase";
+    s->receiver_next = !have_owner ? "reconcile_receiver" :
+        strcmp(fmc_row_field(owner, "disposition"), "ACCEPTED") ? "inspect_disposition" : "complete";
+    s->next = strcmp(s->receiver_next, "complete") ? s->receiver_next : s->landing_next;
+}
+
+static bool fmc_receiver_land_identity(struct json_value *obj,
+    const struct json_value *hit, const char *ref)
+{
+    return json_push_kv_str(obj, "source", "local_land_status") &&
+        json_push_kv_str(obj, "relationship", "caller_selected") &&
+        json_push_kv_str(obj, "work_ref", ref) &&
+        json_push_kv_str(obj, "tip", fmc_row_field(hit, "tip")) &&
+        json_push_kv(obj, "seq", json_get(hit, "seq")) &&
+        json_push_kv(obj, "attempt", json_get(hit, "attempt"));
+}
+
+static bool fmc_receiver_land_status(struct json_value *obj,
+                                      const struct fmc_receiver_land_state *s)
+{
+    return json_push_kv_str(obj, "state", s->state) &&
+        json_push_kv_str(obj, "phase", s->phase) &&
+        json_push_kv_str(obj, "proof_observation", s->proof[0] ? s->proof : "unavailable") &&
+        json_push_kv_str(obj, "verdict", s->verdict) &&
+        json_push_kv_str(obj, "proof_verdict", s->proof_verdict) &&
+        json_push_kv_str(obj, "landing_next_action", s->landing_next) &&
+        json_push_kv_str(obj, "receiver_next_action", s->receiver_next) &&
+        json_push_kv_str(obj, "next_action", s->next);
+}
+
+static void fmc_evidence_land_receiver(const struct zcl_command_request *req,
+    struct zcl_command_reply *reply, const struct json_value *hit,
+    const struct json_value *flight, const struct json_value *proof,
+    const char *work_ref)
+{
+    struct json_value owner, obj;
+    json_init(&owner);
+    json_set_object(&owner);
+    json_init(&obj);
+    json_set_object(&obj);
+    bool have_owner = fmc_receiver_disposition(req, work_ref, fmc_str(req, "owner"), &owner);
+    struct fmc_receiver_land_state state;
+    fmc_receiver_classify(&state, hit, flight, proof, have_owner, &owner);
+    /* Missing, foreign, invalid, revoked and incomplete history intentionally
+     * share one value so this view cannot disclose another participant's row. */
+    bool ok = fmc_receiver_land_identity(&obj, hit, work_ref) &&
+        fmc_receiver_land_status(&obj, &state) &&
+        (have_owner || json_push_kv_str(&obj, "receiver_evidence_state", "unavailable_or_withheld")) &&
+        (have_owner ? json_push_kv(&obj, "receiver", &owner) :
+                      json_push_kv_str(&obj, "receiver", "unavailable"));
+    if (!ok) fmc_fail(reply, "EVIDENCE_UNAVAILABLE", "cannot project scoped evidence", "allocation");
+    else fmc_emit_object(reply, "land", &obj);
+    json_free(&obj);
+    json_free(&owner);
+}
+
+
 static void fmc_evidence_land(const struct zcl_command_request *req,
     struct zcl_command_reply *reply, const char *ref)
 {
@@ -8828,9 +9010,13 @@ static void fmc_evidence_land(const struct zcl_command_request *req,
         goto done;
     }
     if (hit == flight) fmc_land_proof(req, flight, &proof, &missing);
-    fmc_emit_object(reply, "land", hit);
-    (void)json_push_kv(&reply->data, "proof_observation", &proof);
-    (void)json_push_kv(&reply->data, "missing", &missing);
+    const char *work_ref = fmc_str(req, "work_ref");
+    if (work_ref) fmc_evidence_land_receiver(req, reply, hit, flight, &proof, work_ref);
+    else {
+        fmc_emit_object(reply, "land", hit);
+        (void)json_push_kv(&reply->data, "proof_observation", &proof);
+        (void)json_push_kv(&reply->data, "missing", &missing);
+    }
 done:
     json_free(&proof);
     json_free(&missing);
@@ -8867,25 +9053,55 @@ static bool fmc_evidence_selectors(const struct zcl_command_request *req,
         attempt && attempt->type == JSON_INT && json_get_int(attempt) > 0;
 }
 
+static bool fmc_receiver_receipt_valid(const struct json_value *receipt)
+{
+    if (!receipt) return true;
+    if (receipt->type != JSON_OBJ || receipt->num_children != 4 ||
+        !fmc_object_unique(receipt)) return false;
+    return fmc_evidence_mail_selectors(receipt) &&
+        !strcmp(fmc_row_field(receipt, "stream"), "outbox.jsonl");
+}
+
+static bool fmc_receiver_input_valid(const struct zcl_command_request *req,
+                                     const char *type)
+{
+    const struct json_value *work = json_get(req->input, "work_ref");
+    const struct json_value *owner = json_get(req->input, "owner");
+    const struct json_value *receipt = json_get(req->input, "owner_receipt");
+    if (!work && !owner && !receipt) return true;
+    if (!work || !owner || strcmp(type, "land")) return false;
+    if (work->type != JSON_STR || owner->type != JSON_STR) return false;
+    if (!zcl_devagent_name_ok(json_get_str(work)) ||
+        !zcl_devagent_name_ok(json_get_str(owner))) return false;
+    return fmc_receiver_receipt_valid(receipt);
+}
+
+static bool fmc_evidence_kind_valid(const struct zcl_command_request *req,
+                                     const char *type)
+{
+    const struct json_value *v = json_get(req->input, "kind");
+    if (!v) return true;
+    return v->type == JSON_STR && json_get_str(v)[0] &&
+        !strcmp(type, "mail") && zcl_devagent_name_ok(json_get_str(v));
+}
+
 static void fmc_do_evidence(const struct zcl_command_request *req,
                             struct zcl_command_reply *reply)
 {
-    const char *type;
-    const char *ref;
-    type = fmc_str(req, "type");
-    ref = fmc_str(req, "ref");
+    const char *type = fmc_str(req, "type");
+    const char *ref = fmc_str(req, "ref");
     if (!type || !ref || !ref[0] || strlen(ref) > FMC_REF_MAX) {
         fmc_fail(reply, "BAD_INPUT", "evidence needs type and ref",
                  "type in {mail,queue,board,land}, ref exact");
         return;
     }
-    const struct json_value *kind_value = json_get(req->input, "kind");
-    if (kind_value &&
-        (kind_value->type != JSON_STR || !json_get_str(kind_value)[0] ||
-         strcmp(type, "mail") != 0 ||
-         !zcl_devagent_name_ok(json_get_str(kind_value)))) {
+    if (!fmc_receiver_input_valid(req, type)) {
+        fmc_fail(reply, "BAD_INPUT", "invalid owner or receipt selectors", "owner_receipt");
+        return;
+    }
+    if (!fmc_evidence_kind_valid(req, type)) {
         fmc_fail(reply, "BAD_INPUT", "evidence kind must be a mail row kind",
-                 "mail: kind is optional and uses the row's exact kind");
+                 "mail: kind is optional and uses the row\x27s exact kind");
         return;
     }
     if (!fmc_evidence_selectors(req, type)) {
@@ -8893,18 +9109,14 @@ static void fmc_do_evidence(const struct zcl_command_request *req,
             "mail: stream,row_offset,seq,row_sha3 together; queue: seq,attempt together; land requires seq,attempt; board has no selectors");
         return;
     }
-    if (strcmp(type, "land") == 0)
-        fmc_evidence_land(req, reply, ref);
-    else if (strcmp(type, "mail") == 0)
-        fmc_evidence_mail(req, reply, ref);
-    else if (strcmp(type, "queue") == 0)
-        fmc_evidence_queue(req, reply, ref);
-    else if (strcmp(type, "board") == 0)
-        fmc_evidence_board(req, reply, ref);
-    else
-        fmc_fail(reply, "BAD_INPUT", "unknown evidence type",
-                 "type in {mail,queue,board,land}");
+    if (!strcmp(type, "land")) fmc_evidence_land(req, reply, ref);
+    else if (!strcmp(type, "mail")) fmc_evidence_mail(req, reply, ref);
+    else if (!strcmp(type, "queue")) fmc_evidence_queue(req, reply, ref);
+    else if (!strcmp(type, "board")) fmc_evidence_board(req, reply, ref);
+    else fmc_fail(reply, "BAD_INPUT", "unknown evidence type",
+                  "type in {mail,queue,board,land}");
 }
+
 
 /* ── grants ──────────────────────────────────────────────────────────────
  *

@@ -7796,6 +7796,131 @@ static bool fmx_disposition_compact(const char *grant, bool expected_verified)
 }
 #endif
 
+static bool fmx_receiver_view_disposition(const struct json_value *obj,
+    const struct json_value *receiver, const char *disposition, struct json_value *saved)
+{
+    if (!disposition) return receiver && receiver->type == JSON_STR &&
+        !strcmp(json_get_str(receiver), "unavailable") &&
+        !strcmp(fmx_wstr(obj, "receiver_evidence_state"), "unavailable_or_withheld");
+    if (!receiver || receiver->type != JSON_OBJ || !json_get_bool(json_get(receiver, "owner_read"))) return false;
+    if (strcmp(fmx_wstr(receiver, "disposition"), disposition)) return false;
+    return !saved || json_copy_checked(saved, json_get(receiver, "receipt"));
+}
+
+static bool fmx_receiver_view_check(const struct json_value *obj,
+    const char *state, const char *phase, const char *verdict,
+    const char *disposition, struct json_value *saved)
+{
+    const struct json_value *receiver = obj ? json_get(obj, "receiver") : NULL;
+    const char *action = !disposition ? "reconcile_receiver" :
+        !strcmp(disposition, "ACCEPTED") ? "complete" : "inspect_disposition";
+    const char *const keys[] = {"relationship", "verdict", "phase", "receiver_next_action", "next_action"};
+    const char *const vals[] = {"caller_selected", verdict, phase, action, action};
+    for (size_t i = 0; i < 5; ++i)
+        if (strcmp(fmx_wstr(obj, keys[i]), vals[i])) return false;
+    if (json_get(obj, "body") || json_get(obj, "raw_line")) return false;
+    if (!strcmp(state, "landed") && strcmp(fmx_wstr(obj, "landing_next_action"), "complete")) return false;
+    return fmx_receiver_view_disposition(obj, receiver, disposition, saved);
+}
+
+static bool fmx_receiver_land_view(const char *grant, const char *work_ref,
+                                   const char *state, const char *phase,
+                                   const char *verdict, const char *expected_owner,
+                                   const char *disposition, const struct json_value *receipt,
+                                   struct json_value *saved)
+{
+    static const char *tip = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    char row[1024];
+    snprintf(row, sizeof(row), "{\"seq\":9,\"tip\":\"%s\",\"worktree\":\"/w/hist\","
+             "\"state\":\"%s\",\"phase\":\"%s\",\"attempt\":1}\n", tip, state, phase);
+    bool queued = !strcmp(state, "queued");
+    fmx_state_file("land", "queue.jsonl", queued ? row : "", false);
+    fmx_state_file("land", "outcomes.jsonl", queued ? "" : row, false);
+    struct fmx_call e;
+    fmx_evidence(&e, grant, "land", tip);
+    bool ok = json_push_kv_int(&e.input, "seq", 9) &&
+        json_push_kv_int(&e.input, "attempt", 1) &&
+        json_push_kv_str(&e.input, "work_ref", work_ref) &&
+        json_push_kv_str(&e.input, "owner", expected_owner) &&
+        (!receipt || json_push_kv(&e.input, "owner_receipt", receipt)) &&
+        fmx_run(&e, zcl_native_handle_fleet_steer_evidence) && fmx_ok(&e);
+    if (ok) ok = fmx_receiver_view_check(fmx_get(&e, "object"), state, phase, verdict, disposition, saved);
+    fmx_end(&e);
+    return ok;
+}
+
+
+static bool fmx_receiver_cases(const char *grant, const char *foreign,
+                               const char *reverse, struct json_value *receipt)
+{
+    if (!fmx_receiver_land_view(grant, "work-1", "landed", "push", "published", "alice", "BLOCKED", NULL, receipt)) return false;
+    if (!fmx_receiver_land_view(grant, "missing-work", "failed", "rebase", "unknown", "alice", NULL, NULL, NULL)) return false;
+    if (!fmx_receiver_land_view(grant, "work-1", "failed", "prove", "proof_phase_failed", "alice", "BLOCKED", receipt, NULL)) return false;
+    if (!fmx_receiver_land_view(grant, "work-1", "queued", "", "unknown", "alice", "BLOCKED", receipt, NULL)) return false;
+    if (!fmx_receiver_land_view(grant, "work-1", "landed", "push", "published", "bob", NULL, receipt, NULL)) return false;
+    if (!fmx_receiver_land_view(foreign, "work-1", "landed", "push", "published", "alice", NULL, receipt, NULL)) return false;
+    if (!fmx_receiver_land_view(reverse, "work-1", "landed", "push", "published", "alice", "BLOCKED", receipt, NULL)) return false;
+    fmx_state_file("mail", "outbox.jsonl",
+        "{\"seq\":9999,\"ts\":\"2026-11-28T00:00:00Z\",\"from\":\"alice\",\"to\":\"bob\",\"kind\":\"result\",\"ref\":\"work-1\",\"body\":\"later unrelated\"}\n", true);
+    if (!fmx_receiver_land_view(grant, "work-1", "landed", "push", "published", "alice", NULL, NULL, NULL)) return false;
+    return fmx_receiver_land_view(grant, "work-1", "landed", "push", "published", "alice", "BLOCKED", receipt, NULL);
+}
+
+
+static bool fmx_receiver_revoked(const char *grant, const char *reverse,
+                                 const struct json_value *receipt)
+{
+    struct fmx_call call;
+    fmx_begin(&call, FMX_GRANT_PATH, "zcl.fleet_steer_grant.v1");
+    bool ok = json_push_kv_str(&call.input, "action", "revoke") &&
+        json_push_kv_str(&call.input, "id", grant) &&
+        fmx_run(&call, zcl_native_handle_fleet_steer_grant) && fmx_ok(&call);
+    fmx_end(&call);
+    return ok && fmx_receiver_land_view(reverse, "work-1", "landed", "push",
+                                         "published", "alice", NULL, receipt, NULL);
+}
+
+static int fmx_t_receiver_view(void)
+{
+    int failures = 0;
+    struct fmx_call box = {0}, sent = {0};
+    struct json_value item, items, receipt;
+    char grant[64], foreign[64], reverse[64], hash[65];
+    unsigned char digest[32];
+    const char *body = "receiver directive";
+    json_init(&item);
+    json_init(&items);
+    json_init(&receipt);
+    TEST("steer: receiver view binds owner and exact receipt") {
+        fmx_isolate("receiver_view");
+        sha3_256((const unsigned char *)body, strlen(body), digest);
+        zcl_hex_encode(digest, sizeof(digest), hash);
+        ASSERT(fmx_mint_as("brief,send,evidence", "alice", grant, sizeof(grant)));
+        fmx_seed_inbox("peer", "2026-09-20T00:00:00Z", 7, "bob", "alice", "directive", body, "work-1");
+        fmx_mbox_call(&box, grant, "alice", NULL, 20);
+        ASSERT(fmx_run(&box, zcl_native_handle_fleet_steer_mailbox) && fmx_ok(&box));
+        const struct json_value *row = json_at(fmx_arr(&box, "rows"), 0);
+        json_set_array(&items);
+        ASSERT(fmx_disposition_item(&item, row, "BLOCKED", "receiver-view", hash, (long long)strlen(body)));
+        ASSERT(json_push_back(&items, &item));
+        ASSERT(fmx_send_from(&sent, grant, "alice", &items) && fmx_ok(&sent));
+        ASSERT_EQ(fmx_int(&sent, "accepted"), 1);
+        ASSERT(fmx_mint_as("evidence", "mallory", foreign, sizeof(foreign)));
+        ASSERT(fmx_mint_as("evidence", "bob", reverse, sizeof(reverse)));
+        ASSERT(fmx_receiver_cases(grant, foreign, reverse, &receipt));
+        fmx_end(&sent);
+        ASSERT(fmx_receiver_revoked(grant, reverse, &receipt));
+        PASS();
+    }
+_test_next:;
+    fmx_end(&box);
+    json_free(&item);
+    json_free(&items);
+    json_free(&receipt);
+    fmx_restore();
+    return failures;
+}
+
 static int fmx_t_disposition_verified(void)
 {
     int failures = 0;
@@ -7895,6 +8020,7 @@ _test_next:;
     json_free(&item); json_free(&items); fmx_end(&sent); fmx_end(&box); fmx_restore();
     return failures;
 }
+
 
 static int fmx_t_disposition_hint(void)
 {
@@ -8927,6 +9053,21 @@ _test_next:;
     return failures;
 }
 
+static bool fmx_receiver_proof_view(const char *tip, const char *expected)
+{
+    struct fmx_call c;
+    fmx_evidence(&c, NULL, "land", tip);
+    bool ok = json_push_kv_int(&c.input, "seq", 390) &&
+        json_push_kv_int(&c.input, "attempt", 2) &&
+        json_push_kv_str(&c.input, "work_ref", "proof-test") &&
+        json_push_kv_str(&c.input, "owner", "alice") &&
+        fmx_run(&c, zcl_native_handle_fleet_steer_evidence) && fmx_ok(&c);
+    const struct json_value *object = ok ? fmx_get(&c, "object") : NULL;
+    ok = ok && object && !strcmp(fmx_wstr(object, "proof_verdict"), expected);
+    fmx_end(&c);
+    return ok;
+}
+
 static int fmx_t_proof_transitions(void)
 {
     int failures = 0;
@@ -9014,6 +9155,14 @@ static int fmx_t_proof_transitions(void)
             fmx_end(&brief);
             ASSERT(fmx_snapshot(after) && memcmp(before, after, 32) == 0);
         }
+        ASSERT(fmx_receiver_proof_view(head, "passed"));
+        (void)snprintf(text, sizeof(text),
+            "{\"seq\":390,\"attempt\":2,\"tip\":\"%s\","
+            "\"state\":\"inflight\",\"phase\":\"prove\",\"local\":\"%s\","
+            "\"base\":\"3333333333333333333333333333333333333333\",\"worktree\":\"%s\",\"started\":1}\n",
+            head, head, g_fmx_state);
+        fmx_state_file("land", "queue.jsonl", text, false);
+        ASSERT(fmx_receiver_proof_view(head, "unknown"));
         printf("steer transition fixture=%s\n", g_fmx_state);
         fmx_restore();
         PASS();
@@ -12698,6 +12847,7 @@ int test_fleet_steer(void)
     failures += fmx_t_grant_list();
     failures += fmx_t_grant_list_full();
     failures += fmx_t_grant_list_paged();
+    failures += fmx_t_receiver_view();
     failures += fmx_t_disposition_verified();
     failures += fmx_t_disposition_hint();
     failures += fmx_t_disposition_invalid();

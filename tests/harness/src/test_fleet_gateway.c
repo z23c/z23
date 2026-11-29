@@ -863,6 +863,11 @@ static int gw_t_handshake(void)
         ASSERT_STR_EQ(json_get_str(json_get(json_get(properties, "stream"), "type")), "string");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(properties, "row_sha3"), "pattern")), "^[0-9a-f]{64}$");
         ASSERT_EQ(json_get_int(json_get(json_get(properties, "row_offset"), "minimum")), 0);
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(properties, "work_ref"), "type")), "string");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(properties, "owner"), "type")), "string");
+        const struct json_value *receipt = json_get(properties, "owner_receipt");
+        ASSERT_STR_EQ(json_get_str(json_get(receipt, "type")), "object");
+        ASSERT_EQ(json_size(json_get(receipt, "required")), 4);
         ASSERT(json_get(evidence, "oneOf") == NULL);
         const struct json_value *required = json_get(evidence, "required");
         ASSERT_EQ(json_size(required), 2);
@@ -4589,6 +4594,28 @@ static bool gw_wiki_probe(const char *gid, const char *fields, const char *expec
     free(body);
     return ok;
 }
+static int gw_t_receiver_gateway(const char *gid)
+{
+    char args[1024];
+    int st = 0;
+    int n = snprintf(args, sizeof(args),
+        "{\"grant\":\"%s\",\"type\":\"land\",\"ref\":\"1111111111111111111111111111111111111111\",\"seq\":703,\"attempt\":2,\"work_ref\":\"work-1\",\"owner\":\"alice\",\"owner_receipt\":{\"stream\":\"outbox.jsonl\",\"row_offset\":42,\"seq\":7,\"row_sha3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}", gid);
+    if (n <= 0 || (size_t)n >= sizeof(args)) return 1;
+    char *body = gw_tool("steer_evidence", args, 705, &st);
+    bool ok = body && st == 200 && gw_body_has(body, "caller_selected") &&
+        gw_body_has(body, "unavailable_or_withheld");
+    free(body);
+    n = snprintf(args, sizeof(args),
+        "{\"grant\":\"%s\",\"type\":\"land\",\"ref\":\"1111111111111111111111111111111111111111\",\"seq\":703,\"attempt\":2,\"work_ref\":\"work-1\",\"owner\":\"alice\",\"owner_receipt\":{\"stream\":\"outbox.jsonl\",\"row_offset\":42,\"seq\":7,\"row_sha3\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"unexpected\":true}}", gid);
+    if (n <= 0 || (size_t)n >= sizeof(args)) return 1;
+    body = gw_tool("steer_evidence", args, 706, &st);
+    ok = ok && body && st == 200 && gw_body_has(body, "BAD_INPUT") &&
+        gw_body_has(body, "owner_receipt");
+    free(body);
+    return ok ? 0 : 1;
+}
+
+
 static int gw_t_wiki_inputs(void)
 {
     int failures = 0;
@@ -4657,7 +4684,7 @@ static int gw_t_evidence_selectors(void)
         char gid[64], args[1024];
         int st = 0, sn;
         ASSERT(gw_mint(node, "evidence", gid));
-        ASSERT_EQ(gw_t_evidence_exact(gid), 0);
+        ASSERT_EQ(gw_t_evidence_exact(gid) + gw_t_receiver_gateway(gid), 0);
         const struct { const char *type; const char *selectors; } bad[] = {
             {"queue", ",\"seq\":701"}, {"queue", ",\"attempt\":1"},
             {"queue", ",\"seq\":0,\"attempt\":1"},
