@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for held green land rows. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_land_held_green.c", CAP_FS_READ|CAP_FS_WRITE, "reads and rewrites the land queue only through the locked row editor; checks out a previously proven pair through the land leaf's git seam")

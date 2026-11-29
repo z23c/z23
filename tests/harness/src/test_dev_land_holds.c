@@ -702,6 +702,8 @@ _test_next:;
     return failures;
 }
 
+static int dlx_held_green_cases(void);
+
 static bool dlx_hold_upgrade_duplicate(struct dlx_rig *rig)
 {
     struct dlx_call c;
@@ -738,6 +740,7 @@ int dlx_publication_hold_cases(void)
     failures += dlx_picker_cohort_order();
     failures += dlx_picker_held_flight();
     failures += dlx_picker_precheck_order();
+    failures += dlx_held_green_cases();
     TEST("land: retained hold permits proof but refuses step/drive publication; release restores flow") {
         struct dlx_rig rig;
         struct dlx_call c;
@@ -2734,3 +2737,302 @@ static int dlx_precheck_next_beat_case(void)
 }
 
 #endif /* !defined(_WIN32) */
+
+#if !defined(_WIN32)
+/* Weak on the base: the red run must compile before the helper exists. */
+extern bool dlhg_park(const struct dl_dirs *, long long, const char *,
+                      const char *, struct dl_row *) __attribute__((weak));
+
+static bool hg_row(long long seq, struct dl_row *out)
+{
+    char dir[1200], path[1400];
+    struct dl_row *rows = NULL;
+    size_t n = 0;
+    bool found = false;
+    dlx_landdir(dir, sizeof(dir));
+    if (snprintf(path, sizeof(path), "%s/queue.jsonl", dir) >= (int)sizeof(path) ||
+        !dl_load_rows(path, &rows, &n, NULL, 0))
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (rows[i].seq == seq) { *out = rows[i]; found = true; break; }
+    free(rows);
+    return found;
+}
+
+static bool hg_action(const char *action, long long seq)
+{
+    struct dlx_call c;
+    dlx_begin(&c, action);
+    (void)json_push_kv_int(&c.input, "seq", seq);
+    bool ok = dlx_run(&c) && dlx_ok(&c);
+    dlx_end(&c);
+    return ok;
+}
+
+static bool hg_start(void)
+{
+    struct dlx_call c;
+    setenv("ZCL_LAND_TRAIN_WIDTH", "1", 1);
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+    dlx_begin(&c, "step");
+    bool ok = dlx_run(&c) && dlx_ok(&c) && dlx_int(&c, "seq") == 1 &&
+              strcmp(dlx_str(&c, "state"), "started") == 0;
+    dlx_end(&c);
+    setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
+    return ok && hg_action("hold", 1);
+}
+
+static bool hg_setup(struct dlx_prove_rig *p, const char *tag)
+{
+    return dlx_prove_rig(p, tag, DLX_PRODUCER_OK) && hg_start();
+}
+
+/* Keep the producer counter out of a later fixture commit and checkout. */
+static bool hg_ignore_counter(const struct dlx_prove_rig *p)
+{
+    char path[1400];
+    return snprintf(path, sizeof(path), "%s/.git/info/exclude", p->rig.clone) <
+           (int)sizeof(path) && dlx_write(path, "producer-runs\nproducer-runs.env\n");
+}
+
+static bool hg_setup_rebased(struct dlx_prove_rig *p)
+{
+    char main[64];
+    return dlx_prove_rig(p, "held_green_same_rig", DLX_PRODUCER_OK) &&
+        hg_ignore_counter(p) &&
+        dlx_qp_push_main(&p->rig, "prior.txt", "prior\n", main) &&
+        setenv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z", 1) == 0 &&
+        hg_start();
+}
+
+static bool hg_park(void)
+{
+    struct dlx_call c;
+    bool ok = dlx_drive_seq(&c, 1) && dlx_ok(&c) &&
+              strcmp(dlx_str(&c, "outcome"), "parked") == 0 &&
+              c.reply.exit_code == 0;
+    dlx_end(&c);
+    return ok;
+}
+
+static bool hg_prove_and_park(const struct dlx_prove_rig *p)
+{
+    struct dlx_call c;
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+    bool ok = dlx_prove_drive(&c, 1) &&
+              strcmp(dlx_err_code(&c), "DRIVE_STOPPED") == 0;
+    dlx_end(&c);
+    setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
+    return ok && dlx_runs(p->count) == 1 && hg_park();
+}
+
+static int hg_batch_park_case(void)
+{
+    int failures = 0;
+    TEST("held-green 1: park the proven pair and start the next row in one drive") {
+        struct dlx_prove_rig p;
+        struct dl_row before, after;
+        struct dlx_call c;
+        dlx_isolate("held_green_batch");
+        ASSERT(hg_setup(&p, "held_green_batch_rig"));
+        ASSERT(hg_row(1, &before));
+        ASSERT(dlx_prove_drive(&c, 2) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "rows_parked"), 1);
+        const struct json_value *rows = dlx_arr(&c, "rows");
+        ASSERT(rows && rows->num_children == 2);
+        ASSERT_EQ(json_get_int(json_get(&rows->children[1], "seq")), 2);
+        dlx_end(&c);
+        ASSERT(hg_row(1, &after));
+        ASSERT_STR_EQ(after.state, "queued"); ASSERT_STR_EQ(after.phase, "held_green");
+        ASSERT(after.publication_hold); ASSERT_EQ(before.priority_seq, after.priority_seq);
+        ASSERT_STR_EQ(before.local, after.local); ASSERT_STR_EQ(before.base, after.base);
+        ASSERT_STR_EQ(before.tree, after.tree); ASSERT_STR_EQ(before.proof_intent, after.proof_intent);
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int hg_idle_case(void)
+{
+    int failures = 0;
+    TEST("held-green 2: an only parked row leaves the batch idle") {
+        struct dlx_prove_rig p; struct dlx_call c;
+        dlx_isolate("held_green_idle");
+        ASSERT(hg_setup(&p, "held_green_idle_rig"));
+        ASSERT(hg_action("cancel", 2)); ASSERT(hg_park());
+        ASSERT(dlx_prove_drive(&c, 2) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "outcome"), "idle");
+        ASSERT_EQ(c.reply.exit_code, 0); ASSERT_EQ(dlx_int(&c, "rows_parked"), 0);
+        dlx_end(&c); PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int hg_release_same_case(void)
+{
+    int failures = 0;
+    TEST("held-green 3: release on unchanged main reuses the exact proof") {
+        struct dlx_prove_rig p; struct dlx_call c; struct dl_row row, parked;
+        dlx_isolate("held_green_same");
+        ASSERT(hg_setup_rebased(&p));
+        ASSERT(hg_action("cancel", 2)); ASSERT(hg_prove_and_park(&p));
+        ASSERT(hg_row(1, &parked)); ASSERT(strcmp(parked.local, parked.tip) != 0);
+        size_t runs = dlx_runs(p.count);
+        ASSERT_EQ(runs, 1);
+        ASSERT(setenv("GIT_COMMITTER_DATE", "2002-01-01T00:00:00Z", 1) == 0);
+        ASSERT(hg_action("release", 1)); ASSERT(hg_row(1, &row));
+        ASSERT_STR_EQ(row.phase, "rebase"); ASSERT(!row.publication_hold);
+        ASSERT(dlx_prove_drive(&c, 1) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "rows_landed"), 1);
+        const struct json_value *rows = dlx_arr(&c, "rows");
+        ASSERT(rows && rows->num_children == 1);
+        ASSERT_STR_EQ(json_get_str(json_get(&rows->children[0], "head")), parked.local);
+        ASSERT_STR_EQ(json_get_str(json_get(&rows->children[0], "base")), parked.base);
+        dlx_end(&c);
+        ASSERT_EQ(dlx_runs(p.count), runs); PASS();
+    } _test_next:;
+    unsetenv("GIT_COMMITTER_DATE");
+    dlx_restore();
+    return failures;
+}
+
+static int hg_release_moved_case(void)
+{
+    int failures = 0;
+    TEST("held-green 4: release after main moves rebases and proves again") {
+        struct dlx_prove_rig p; struct dlx_call c; char main[64];
+        dlx_isolate("held_green_moved");
+        ASSERT(hg_setup(&p, "held_green_moved_rig"));
+        ASSERT(hg_ignore_counter(&p));
+        ASSERT(hg_action("cancel", 2)); ASSERT(hg_prove_and_park(&p));
+        size_t runs = dlx_runs(p.count);
+        ASSERT_EQ(runs, 1);
+        ASSERT(dlx_qp_push_main(&p.rig, "moved.txt", "moved\n", main));
+        ASSERT(hg_action("release", 1));
+        ASSERT(dlx_prove_drive(&c, 1) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "rows_landed"), 1); dlx_end(&c);
+        ASSERT_EQ(dlx_runs(p.count), runs + 1); PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int hg_cancel_case(void)
+{
+    int failures = 0;
+    TEST("held-green 5: cancel accepts the parked row") {
+        struct dlx_prove_rig p; struct dl_row row;
+        dlx_isolate("held_green_cancel");
+        ASSERT(hg_setup(&p, "held_green_cancel_rig")); ASSERT(hg_park());
+        ASSERT(hg_action("cancel", 1)); ASSERT(!hg_row(1, &row)); PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int hg_train_case(void)
+{
+    int failures = 0;
+    TEST("held-green 6: a parked row never joins the next train") {
+        struct dlx_prove_rig p; struct dl_row before, after; struct dlx_call c;
+        char third[64];
+        dlx_isolate("held_green_train");
+        ASSERT(hg_setup(&p, "held_green_train_rig")); ASSERT(hg_park());
+        ASSERT(hg_row(1, &before));
+        ASSERT(dlx_qp_branch(&p.rig, "held-green-third", "third.txt", "third\n",
+                             NULL, NULL, third));
+        ASSERT(dlx_qp_submit(&p.rig, third, 3));
+        setenv("ZCL_LAND_TRAIN_WIDTH", "4", 1);
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "seq"), 2);
+        ASSERT_EQ(dlx_int(&c, "train_members"), 1); dlx_end(&c);
+        ASSERT(dlx_status_json(&c));
+        const struct json_value *flight = json_get(&c.reply.data, "in_flight");
+        const struct json_value *members = flight ? json_get(flight, "train_members") : NULL;
+        ASSERT(members && members->num_children == 1);
+        ASSERT_EQ(json_get_int(&members->children[0]), 3); dlx_end(&c);
+        ASSERT(hg_row(1, &after)); ASSERT_STR_EQ(after.phase, "held_green");
+        ASSERT_STR_EQ(after.proof_intent, before.proof_intent);
+        ASSERT_STR_EQ(after.train_commit, before.train_commit); PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int hg_idempotent_case(void)
+{
+    int failures = 0;
+    TEST("held-green 7: later drives do not count or rewrite an already parked row") {
+        struct dlx_prove_rig p; struct dlx_call c; char before[16384], after[16384];
+        size_t n = 0, m = 0;
+        dlx_isolate("held_green_idempotent");
+        ASSERT(hg_setup(&p, "held_green_idempotent_rig"));
+        ASSERT(hg_action("cancel", 2)); ASSERT(hg_park());
+        ASSERT(dlx_queue_bytes(before, sizeof(before), &n));
+        ASSERT(hg_action("hold", 1));
+        ASSERT(dlx_prove_drive(&c, 2) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "rows_parked"), 0); dlx_end(&c);
+        ASSERT(dlx_queue_bytes(after, sizeof(after), &m));
+        ASSERT(n == m && memcmp(before, after, n) == 0); PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int hg_release_race_case(void)
+{
+    int failures = 0;
+    TEST("held-green 8: release before the locked decision refuses parking and permits attach") {
+        struct dlx_prove_rig p; struct dlx_call c; struct dl_row row, out;
+        struct dl_dirs d = {0};
+        char before[16384], after[16384]; size_t n = 0, m = 0;
+        dlx_isolate("held_green_race");
+        ASSERT(hg_setup(&p, "held_green_race_rig"));
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && !dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_err_code(&c), "PUBLICATION_HELD"); dlx_end(&c);
+        ASSERT(hg_row(1, &row));
+        ASSERT(hg_action("release", 1));
+        ASSERT(dlx_queue_bytes(before, sizeof(before), &n));
+        dlx_landdir(d.land, sizeof(d.land));
+        ASSERT(dlhg_park != NULL);
+        ASSERT(!dlhg_park(&d, 1, row.local, row.base, &out));
+        ASSERT(dlx_queue_bytes(after, sizeof(after), &m));
+        ASSERT(n == m && memcmp(before, after, n) == 0);
+        dlx_begin(&c, "attach"); (void)json_push_kv_int(&c.input, "seq", 1);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c); PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int hg_manual_case(void)
+{
+    int failures = 0;
+    TEST("held-green 9: manual attach still refuses an in-flight held row") {
+        struct dlx_prove_rig p; struct dlx_call c;
+        dlx_isolate("held_green_manual");
+        ASSERT(hg_setup(&p, "held_green_manual_rig"));
+        dlx_begin(&c, "attach"); (void)json_push_kv_int(&c.input, "seq", 1);
+        ASSERT(dlx_run(&c) && !dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_err_code(&c), "PUBLICATION_HELD"); dlx_end(&c); PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+#endif
+
+static int dlx_held_green_cases(void)
+{
+#if !defined(_WIN32)
+    return hg_batch_park_case() + hg_idle_case() + hg_release_same_case() +
+        hg_release_moved_case() + hg_cancel_case() + hg_train_case() +
+        hg_idempotent_case() + hg_release_race_case() + hg_manual_case();
+#else
+    return 0;
+#endif
+}

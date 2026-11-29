@@ -149,6 +149,7 @@
 #include "command/native_dev_land_main_red.h"
 #include "command/native_dev_land_observation.h"
 #include "command/native_dev_land_red_breaker.h"
+#include "command/native_dev_land_held_green.h"
 #include "command/native_dev_land_status_compact.h"
 #include "command/native_dev_land_prepare.h"
 #include "command/native_dev_land_qualify.h"
@@ -836,7 +837,8 @@ static bool dl_row_phase_ok(const struct dl_row *r)
            strcmp(r->phase, "prebuild") == 0 ||
            strcmp(r->phase, "prove") == 0 ||
            strcmp(r->phase, "push") == 0 ||
-           strcmp(r->phase, DLRB_PHASE) == 0;
+           strcmp(r->phase, DLRB_PHASE) == 0 ||
+           strcmp(r->phase, DLHG_PHASE) == 0;
 }
 
 static bool dl_row_pair_ok(const struct dl_row *r)
@@ -4733,6 +4735,7 @@ static const struct dl_row *dl_pick_steer(const struct dl_row *rows, size_t n)
     }
     for (i = 0; i < n; i++)
         if (strcmp(rows[i].state, "queued") == 0 && !dlrb_is_parked(&rows[i]) &&
+            !dlhg_is_parked(&rows[i]) &&
             dl_pick_precedes(&rows[i], best))
             best = &rows[i];
     return best;
@@ -5524,6 +5527,7 @@ static bool dl_status_screen_queued(struct dl_row *rows, size_t nrows,
         w = snprintf(screen + *used, cap - *used,
                      "  #%lld %.12s %s priority #%lld%s\n",
                      rows[i].seq, rows[i].tip,
+                     dlhg_is_parked(&rows[i]) ? DLHG_PHASE :
                      dlrb_is_parked(&rows[i]) ? "parked" : "queued",
                      rows[i].priority_seq, dl_hold_display(&rows[i]));
         if (w <= 0 || (size_t)w >= cap - *used)
@@ -9368,6 +9372,9 @@ static void dl_step_prepare_candidate(const struct dl_dirs *d, struct dl_row *ro
     dl_start_proof(d, row, reply, members);
 }
 
+static bool dl_publication_proof_digest(const struct dl_dirs *d,
+                                        const struct dl_row *row, char digest[65]);
+
 static void dl_step_start(const struct dl_dirs *d, struct dl_row *row,
                           struct zcl_command_reply *reply,
                           char observed_main[80])
@@ -9397,6 +9404,10 @@ static void dl_step_start(const struct dl_dirs *d, struct dl_row *row,
     }
     if (dl_reconcile_landing(d, row, observed_main, true, reply))
         return;
+    if (dlhg_reuse(d, row, observed_main, dl_publication_proof_digest)) {
+        dl_start_proof(d, row, reply, 0);
+        return;
+    }
     rebased = dl_train_rebase(d, row, observed_main, why, sizeof(why));
     if (rebased == 0) {
         (void)snprintf(row->state, sizeof(row->state), "conflict");
@@ -9704,10 +9715,6 @@ static bool dl_publication_message(const struct dl_row *row,
         row->proof_intent);
     return n > 0 && (size_t)n < cap;
 }
-
-static bool dl_publication_proof_digest(const struct dl_dirs *d,
-                                         const struct dl_row *row,
-                                         char digest[65]);
 
 static bool dl_publication_verify(const struct dl_dirs *d,
                                    const struct dl_row *row)
@@ -12093,6 +12100,7 @@ bool dl_step_pick_row(const struct dl_row *rows,
     }
     for (size_t i = 0; i < nrows; i++)
         if (strcmp(rows[i].state, "queued") == 0 && !dlrb_is_parked(&rows[i]) &&
+            !dlhg_is_parked(&rows[i]) &&
             dl_pick_precedes(&rows[i], best))
             best = &rows[i];
     if (!best)
@@ -14213,7 +14221,8 @@ enum dl_drive_kind {
     DL_DRIVE_ATTACH,
     DL_DRIVE_LANDED,
     DL_DRIVE_PROOF_FAILED,
-    DL_DRIVE_REFUSED
+    DL_DRIVE_REFUSED,
+    DL_DRIVE_PARKED
 };
 
 struct dl_drive_verdict {
@@ -14259,6 +14268,8 @@ static void dl_drive_judge_row(const struct dl_row *row, const char *wt,
     v->row = *row;
     if (strcmp(row->state, "landed") == 0) {
         v->kind = DL_DRIVE_LANDED;
+    } else if (dlhg_is_parked(row)) {
+        v->kind = DL_DRIVE_PARKED;
     } else if (strcmp(row->state, "queued") == 0 ||
                strcmp(row->state, "inflight") == 0) {
         v->kind = DL_DRIVE_CONTINUE;
@@ -14318,7 +14329,16 @@ static void dl_drive_round(const struct zcl_command_request *req,
         return;
     dl_drive_session(req, reply);
     dl_drive_judge_reply(reply, v);
-    if (v->kind == DL_DRIVE_ATTACH) {
+    if (v->kind == DL_DRIVE_ATTACH ||
+        strcmp(reply->error.code, "PUBLICATION_HELD") == 0) {
+        struct dl_dirs d;
+        char proof[65];
+        if (dl_drive_row(seq, &row, wt) && dl_dirs_make(&d) &&
+            dl_publication_proof_digest(&d, &row, proof) &&
+            dlhg_park(&d, seq, row.local, row.base, &v->row)) {
+            v->kind = DL_DRIVE_PARKED;
+            return;
+        }
         dl_drive_reply_reset(reply);
         dl_attach(req, reply, false);
         dl_drive_judge_reply(reply, v);
@@ -14407,7 +14427,7 @@ static void dl_drive_outcome(struct zcl_command_reply *reply, long long seq,
                              int rounds, const struct dl_drive_verdict *v)
 {
     static const char *const names[] = { "stopped", "stopped", "landed",
-                                         "proof_failed", "refused" };
+                                         "proof_failed", "refused", "parked" };
     dl_drive_reply_reset(reply);
     (void)json_push_kv_str(&reply->data, "outcome", names[v->kind]);
     (void)json_push_kv_int(&reply->data, "rounds", rounds);
@@ -14419,6 +14439,11 @@ static void dl_drive_outcome(struct zcl_command_reply *reply, long long seq,
         return;
     }
     (void)json_push_kv_int(&reply->data, "seq", seq);
+    if (v->kind == DL_DRIVE_PARKED) {
+        reply->status = ZCL_COMMAND_STATUS_PASSED;
+        reply->exit_code = 0;
+        return;
+    }
     if (v->kind == DL_DRIVE_PROOF_FAILED)
         (void)json_push_kv_str(&reply->data, "failed_path", v->detail);
     if (v->kind == DL_DRIVE_REFUSED)
@@ -15006,6 +15031,8 @@ static void dl_su_trial_outcome(const struct dl_su_trial_evidence *e,
     if (e->landed) {
         dl_drive_judge_row(&e->settled, e->wt, v);
         if (!e->finished) dl_log(&e->settled, "selfupgrade_finish_uncertain: landing retained; recovery required");
+    } else if (e->finished && e->same && dlhg_is_parked(&e->settled)) {
+        dl_drive_judge_row(&e->settled, e->wt, v);
     } else {
         v->kind = DL_DRIVE_REFUSED;
         (void)snprintf(v->detail, sizeof(v->detail), "%s",
@@ -15275,7 +15302,7 @@ static void dl_drive_row_report(struct json_value *out, long long seq,
                                 int rounds, const struct dl_drive_verdict *v)
 {
     static const char *const names[] = { "stopped", "stopped", "landed",
-                                         "proof_failed", "refused" };
+                                         "proof_failed", "refused", "parked" };
     struct json_value item;
     const char *head = dl_sha_ok(g_dl_prove.local) ? g_dl_prove.local
                                                    : v->row.local;
@@ -15296,13 +15323,29 @@ static void dl_drive_row_report(struct json_value *out, long long seq,
     json_free(&item);
 }
 
+static bool dl_drive_next(long long *seq)
+{
+    struct dl_dirs d;
+    struct dl_row *rows = NULL;
+    size_t count = 0;
+    char path[4096 + 32];
+    bool loaded = dl_dirs_make(&d) &&
+        snprintf(path, sizeof(path), "%s/queue.jsonl", d.land) < (int)sizeof(path) &&
+        dl_load_rows(path, &rows, &count, NULL, 0);
+    const struct dl_row *pick = loaded ? dl_pick_steer(rows, count) : NULL;
+    *seq = pick ? pick->seq : 0;
+    free(rows);
+    return loaded;
+}
+
 static void dl_drive_rows(const struct zcl_command_request *req,
                           struct zcl_command_reply *reply, int max_rows,
                           bool prove)
 {
     struct json_value report;
     struct dl_drive_verdict v = { .kind = DL_DRIVE_LANDED };
-    int done = 0, landed = 0;
+    int done = 0, landed = 0, parked = 0;
+    bool idle = false;
     int64_t deadline = dl_drain_deadline_ms();
     long long last_seq = 0;
     json_init(&report);
@@ -15310,29 +15353,19 @@ static void dl_drive_rows(const struct zcl_command_request *req,
     g_dl_prove_mode = prove;
     while (dl_drain_more(done, max_rows, deadline)) {
         struct dl_drive_verdict row_v = { .kind = DL_DRIVE_CONTINUE };
-        struct dl_dirs d;
-        struct dl_row *rows = NULL;
-        size_t count = 0;
-        char path[4096 + 32];
         long long seq = 0;
         int rounds;
-        bool loaded = dl_dirs_make(&d) &&
-            snprintf(path, sizeof(path), "%s/queue.jsonl", d.land) <
-                (int)sizeof(path) &&
-            dl_load_rows(path, &rows, &count, NULL, 0);
-        const struct dl_row *pick = loaded ? dl_pick_steer(rows, count) : NULL;
-        if (pick)
-            seq = pick->seq;
-        free(rows);
-        if (!loaded) {
+        if (!dl_drive_next(&seq)) {
             row_v.kind = DL_DRIVE_REFUSED;
             (void)snprintf(row_v.detail, sizeof(row_v.detail), "%s",
                            "queue_unreadable");
             v = row_v;
             break;
         }
-        if (!pick)
+        if (!seq) {
+            idle = true;
             break;
+        }
         g_dl_prove = (struct dl_prove_run){0};
         rounds = dl_drive_run_row(req, reply, seq, &row_v);
         dl_drive_row_report(&report, seq, rounds, &row_v);
@@ -15340,17 +15373,20 @@ static void dl_drive_rows(const struct zcl_command_request *req,
         last_seq = seq;
         done++;
         if (row_v.kind == DL_DRIVE_LANDED) landed++;
-        if (row_v.kind != DL_DRIVE_LANDED || row_v.recovery_required)
+        if (row_v.kind == DL_DRIVE_PARKED) parked++;
+        if ((row_v.kind != DL_DRIVE_LANDED && row_v.kind != DL_DRIVE_PARKED) ||
+            row_v.recovery_required)
             break;
     }
     g_dl_prove_mode = false;
     dl_drive_judged();
-    if (v.kind == DL_DRIVE_LANDED) {
+    if (v.kind == DL_DRIVE_LANDED || v.kind == DL_DRIVE_PARKED) {
         dl_drive_reply_reset(reply);
         (void)json_push_kv_str(&reply->data, "leaf", DL_LEAF);
         (void)json_push_kv_str(&reply->data, "outcome",
-                               done ? "landed" : "idle");
-        (void)json_push_kv_int(&reply->data, "rows_landed", done);
+                               dlhg_batch_outcome(done, landed, parked, idle));
+        (void)json_push_kv_int(&reply->data, "rows_landed", landed);
+        (void)json_push_kv_int(&reply->data, "rows_parked", parked);
         reply->status = ZCL_COMMAND_STATUS_PASSED;
         reply->exit_code = 0;
     } else {
@@ -16519,7 +16555,12 @@ done:
     }
     struct dl_row *hit = dl_hold_pick(d, rows, count, seq, reply);
     if (!hit) goto done;
+    if (hold && dlhg_is_parked(hit)) {
+        dl_step_reply(reply, hit, "held");
+        goto done;
+    }
     if (hold) dl_train_forget_group(rows, count, hit);
+    if (!hold && dlhg_is_parked(hit)) dlhg_release(hit);
     hit->publication_hold = hold;
     if (!dl_rewrite_rows(d->land, path, rows, count)) {
         dl_fail(reply, "QUEUE_WRITE_FAILED", "hold", "cannot durably retain publication hold", path);

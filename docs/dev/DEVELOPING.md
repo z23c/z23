@@ -1806,7 +1806,12 @@ while a step runs, and the step re-reads it before its push checkpoint.
 The picker starts an unheld queued row before a held one; a held queued row
 can start only when no unheld row is pickable, is proven alone, and never joins
 a train. It cannot be sealed or published until released; an already in-flight
-train head can be held and remains in flight.
+train head can be held.
+When a driven held row's exact proof passes, it is parked as `held_green`
+and skipped while other rows proceed. Release returns it to `rebase` in queue
+order: the existing proof is reused if main is unchanged, otherwise the row
+is rebased and proven again.
+<!-- claim: symbol-present dlhg_park tools/command/native_dev_land_held_green.c # park a held row after its exact proof passes -->
 The steer object names the row the next step would pick in that same order.
 Hold changes are reflected in the next status, subject to in-flight precedence.
 The queued precheck walk follows the same order, replaying held rows after
