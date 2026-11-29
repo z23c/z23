@@ -261,6 +261,9 @@ int zcl_dev_land_lint_test(const char *const argv[], const char *log,
 bool dl_queued_precedes(const struct dl_row *row, const struct dl_row *best);
 /* Hold-aware order for choosing the next queued row. */
 bool dl_pick_precedes(const struct dl_row *row, const struct dl_row *best);
+/* Plan at most cap due rows in the pick order observed at entry. */
+size_t dl_precheck_plan(struct dl_row *rows, size_t n, const char *observed_main,
+                        struct dl_row **order, size_t cap);
 int dl_rows_lock(const char *landdir);
 void dl_unlock(int fd);
 bool dl_load_rows(const char *qpath, struct dl_row **rows_out, size_t *n_out,

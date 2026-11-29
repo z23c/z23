@@ -11823,21 +11823,27 @@ static bool dl_precheck_due(const struct dl_row *row, const char *observed_main)
            row->uncertain_tries < DL_PRECHECK_TRIES;
 }
 
-/* Follow pick order exactly: the bound and selection share dl_pick_precedes,
- * so held rows are replayed after unheld due rows reached in the same beat. */
-static struct dl_row *dl_precheck_next(struct dl_row *rows, size_t n,
-                                       const char *observed_main,
-                                       const struct dl_row *after)
+/* Plan the beat once in pick order. Conflict commits can copy a changed live
+ * hold into a snapshot row, so recomputing the order could revisit or skip it. */
+size_t dl_precheck_plan(struct dl_row *rows, size_t n, const char *observed_main,
+                        struct dl_row **order, size_t cap)
 {
-    struct dl_row *best = NULL;
+    size_t count = 0;
     for (size_t i = 0; i < n; i++) {
-        if (!dl_precheck_due(&rows[i], observed_main) ||
-            (after && !dl_pick_precedes(after, &rows[i])))
+        if (!dl_precheck_due(&rows[i], observed_main))
             continue;
-        if (dl_pick_precedes(&rows[i], best))
-            best = &rows[i];
+        size_t pos = 0;
+        while (pos < count && !dl_pick_precedes(&rows[i], order[pos]))
+            pos++;
+        if (pos >= cap)
+            continue;
+        if (count < cap)
+            count++;
+        for (size_t j = count - 1; j > pos; j--)
+            order[j] = order[j - 1];
+        order[pos] = &rows[i];
     }
-    return best;
+    return count;
 }
 
 static void dl_precheck_see(struct dl_precheck_tally *t,
@@ -11881,18 +11887,17 @@ static void dl_precheck_one(struct dl_pc *pc, struct dl_row *row,
 static void dl_precheck_walk(struct dl_pc *pc, struct dl_row *rows,
                              size_t nrows, struct dl_precheck_tally *t)
 {
-    const struct dl_row *after = NULL;
+    struct dl_row *order[DL_PRECHECK_ROWS];
     size_t due = 0;
     char line[256];
     for (size_t i = 0; i < nrows; i++)
         due += dl_precheck_due(&rows[i], pc->main);
-    while (t->replayed < DL_PRECHECK_ROWS) {
-        struct dl_row *row = dl_precheck_next(rows, nrows, pc->main, after);
-        if (!row || dl_pc_expired(pc))
+    size_t planned = dl_precheck_plan(rows, nrows, pc->main, order, DL_PRECHECK_ROWS);
+    for (size_t i = 0; i < planned; i++) {
+        if (dl_pc_expired(pc))
             break;
         t->replayed++;
-        dl_precheck_one(pc, row, t);
-        after = row;
+        dl_precheck_one(pc, order[i], t);
     }
     t->unchecked = due - t->replayed;
     if (!pc->expired || t->unchecked == 0)

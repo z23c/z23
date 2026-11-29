@@ -12,6 +12,165 @@
 #include "command/native_dev_land_red_breaker.h"
 #include "platform/clock.h"
 
+#if !defined(_WIN32)
+#if defined(__APPLE__)
+extern size_t dl_precheck_plan(struct dl_row *, size_t, const char *,
+                               struct dl_row **, size_t) __attribute__((weak_import));
+#else
+extern size_t dl_precheck_plan(struct dl_row *, size_t, const char *,
+                               struct dl_row **, size_t) __attribute__((weak));
+#endif
+
+static int dlx_precheck_plan_case(void)
+{
+    int failures = 0;
+    TEST("land: precheck plans due rows once in pick order with a bounded cap") {
+        const char *main = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        struct dl_row rows[] = {
+            {.seq = 2, .priority_seq = 2, .state = "queued"},
+            {.seq = 3, .priority_seq = 3, .state = "queued", .publication_hold = true},
+            {.seq = 4, .priority_seq = 4, .state = "queued"},
+            {.seq = 1, .priority_seq = 1, .state = "queued",
+             .prechecked = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {.seq = 5, .priority_seq = 5, .state = "inflight"}
+        };
+        struct dl_row *order[3], *next[3];
+        ASSERT(dl_precheck_plan != NULL);
+        ASSERT_EQ(dl_precheck_plan(rows, 5, main, order, 3), 3);
+        ASSERT_EQ(order[0]->seq, 2); ASSERT_EQ(order[1]->seq, 4);
+        ASSERT_EQ(order[2]->seq, 3);
+        rows[1].publication_hold = false;
+        ASSERT(order[0] == &rows[0] && order[1] == &rows[2] && order[2] == &rows[1]);
+        ASSERT_EQ(dl_precheck_plan(rows, 5, main, next, 3), 3);
+        ASSERT_EQ(next[0]->seq, 2); ASSERT_EQ(next[1]->seq, 3);
+        ASSERT_EQ(next[2]->seq, 4);
+        rows[1].publication_hold = true;
+        ASSERT_EQ(dl_precheck_plan(rows, 5, main, next, 2), 2);
+        ASSERT_EQ(next[0]->seq, 2); ASSERT_EQ(next[1]->seq, 4);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+struct dlx_precheck_hold_race {
+    struct dlx_rig rig;
+    char a[64], b[64], c[64], main[64], land[1200], ready[1400], done[1400];
+};
+
+/* A private merge driver pauses the conflicting replay until a child releases
+ * the fixture hold; no timing assumption decides which queue edit wins. */
+static bool dlx_precheck_hold_race_driver(struct dlx_precheck_hold_race *r)
+{
+    char wt[1400], script[1400], body[6000], driver[1600];
+    dlx_landdir(r->land, sizeof(r->land));
+    dlx_land_wt(wt, sizeof(wt));
+    if (snprintf(r->ready, sizeof(r->ready), "%s/precheck-ready", r->land) >= (int)sizeof(r->ready) ||
+        snprintf(r->done, sizeof(r->done), "%s/precheck-release", r->land) >= (int)sizeof(r->done) ||
+        snprintf(script, sizeof(script), "%s/precheck-driver", r->land) >= (int)sizeof(script))
+        return false;
+    int n = snprintf(body, sizeof(body), "#!/bin/sh\n: > '%s'\ni=0\n"
+                     "while [ ! -f '%s' ]; do i=$((i+1)); "
+                     "[ \"$i\" -lt 300 ] || exit 2; sleep 0.05; done\nexit 1\n",
+                     r->ready, r->done);
+    if (n <= 0 || (size_t)n >= sizeof(body) || !dlx_write(script, body) ||
+        snprintf(driver, sizeof(driver), "sh %s", script) >= (int)sizeof(driver))
+        return false;
+    const char *cfg[] = {"config", "merge.heldrace.driver", driver, NULL};
+    return dlx_git(wt, cfg) == 0;
+}
+
+static bool dlx_precheck_hold_race_branches(struct dlx_precheck_hold_race *r)
+{
+    char attrs[64];
+    return dlx_rig_make(&r->rig, "picker_plan_race_rig") &&
+        dlx_qp_branch(&r->rig, "plan-a", "a.txt", "a\n", NULL, NULL, r->a) &&
+        dlx_qp_branch(&r->rig, "plan-b", "seed.txt", "mine\n", NULL, NULL, r->b) &&
+        dlx_qp_branch(&r->rig, "plan-c", "c.txt", "c\n", NULL, NULL, r->c) &&
+        dlx_qp_push_main(&r->rig, ".gitattributes", "seed.txt merge=heldrace\n", attrs) &&
+        dlx_qp_push_main(&r->rig, "seed.txt", "theirs\n", r->main);
+}
+
+static bool dlx_precheck_hold_race_setup(struct dlx_precheck_hold_race *r)
+{
+    struct dlx_call call;
+    if (!dlx_precheck_hold_race_branches(r)) return false;
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    if (!dlx_qp_submit(&r->rig, r->rig.tip, 1)) return false;
+    dlx_begin(&call, "step");
+    bool ok = dlx_run(&call) && dlx_ok(&call) && !strcmp(dlx_str(&call, "state"), "started");
+    dlx_end(&call);
+    if (!ok || !dlx_precheck_hold_race_driver(r) ||
+        !dlx_qp_submit(&r->rig, r->a, 2) || !dlx_qp_submit(&r->rig, r->b, 3) ||
+        !dlx_qp_submit(&r->rig, r->c, 4))
+        return false;
+    dlx_begin(&call, "hold"); (void)json_push_kv_int(&call.input, "seq", 3);
+    ok = dlx_run(&call) && dlx_ok(&call);
+    dlx_end(&call);
+    return ok;
+}
+
+static void dlx_precheck_hold_race_release(const struct dlx_precheck_hold_race *r)
+{
+    for (int i = 0; i < 1500 && !dlx_file_exists(r->ready); i++)
+        platform_sleep_ms(10); /* fixture driver signals the active replay */
+    if (!dlx_file_exists(r->ready)) _exit(1);
+    struct dlx_call call;
+    dlx_begin(&call, "release"); (void)json_push_kv_int(&call.input, "seq", 3);
+    bool ok = dlx_run(&call) && dlx_ok(&call);
+    dlx_end(&call);
+    if (!dlx_write(r->done, "released\n")) ok = false;
+    _exit(ok ? 0 : 1);
+}
+
+static bool dlx_precheck_hold_race_log(const struct dlx_precheck_hold_race *r)
+{
+    char path[1400], log[16384];
+    size_t len = 0;
+    if (snprintf(path, sizeof(path), "%s/logs/precheck.log", r->land) >= (int)sizeof(path) ||
+        !dlx_slurp(path, log, sizeof(log) - 1, &len))
+        return false;
+    log[len] = '\0';
+    const char *a = strstr(log, " seq=2 "), *c = strstr(log, " seq=4 ");
+    const char *b = strstr(log, " seq=3 ");
+    return a && b && c && a < c && c < b &&
+           !strstr(a + 1, " seq=2 ") && !strstr(b + 1, " seq=3 ") &&
+           !strstr(c + 1, " seq=4 ");
+}
+
+static int dlx_precheck_hold_race_case(void)
+{
+    int failures = 0;
+    TEST("land: precheck keeps its planned order when a held conflict is released") {
+        struct dlx_precheck_hold_race r;
+        struct dlx_call call;
+        char detail[512];
+        int status = 0;
+        dlx_isolate("picker_plan_race");
+        ASSERT(dlx_precheck_hold_race_setup(&r));
+        pid_t child = fork();
+        ASSERT(child >= 0);
+        if (child == 0) dlx_precheck_hold_race_release(&r);
+        dlx_begin(&call, "step");
+        bool ran = dlx_run(&call) && dlx_ok(&call);
+        long long checked = dlx_int(&call, "queued_prechecked");
+        long long unchecked = dlx_int(&call, "queued_unchecked");
+        dlx_end(&call);
+        pid_t waited = dlx_wait_child(child, &status);
+        printf("[queued_prechecked=%lld queued_unchecked=%lld] ", checked, unchecked);
+        ASSERT(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        ASSERT(ran);
+        ASSERT_EQ(unchecked, 0);
+        ASSERT_EQ(checked, 3);
+        ASSERT(dlx_qp_outcome(r.b, "conflict", detail, sizeof(detail)));
+        ASSERT(dlx_precheck_hold_race_log(&r));
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+#endif
+
 static int dlx_picker_pass_held(void)
 {
     int failures = 0;
@@ -559,6 +718,10 @@ static bool dlx_hold_upgrade_duplicate(struct dlx_rig *rig)
 int dlx_publication_hold_cases(void)
 {
     int failures = dlx_picker_pass_held();
+#if !defined(_WIN32)
+    failures += dlx_precheck_plan_case();
+    failures += dlx_precheck_hold_race_case();
+#endif
     failures += dlx_picker_held_alone();
     failures += dlx_picker_inflight();
     failures += dlx_picker_parked();
