@@ -146,6 +146,7 @@
 #include "command/native_submit_claim_guard.h"
 #include "command/native_dev_land_drain.h"
 #include "command/native_dev_land_main_red.h"
+#include "command/native_dev_land_observation.h"
 #include "command/native_dev_land_red_breaker.h"
 #include "command/native_dev_land_status_compact.h"
 #include "command/native_dev_land_prepare.h"
@@ -8600,8 +8601,10 @@ static bool dl_reconcile_signed_landing(const struct dl_dirs *d,
             return true;
         }
         if (!row->remote_signature[0]) {
-            if (!dl_publication_remote_observe(d, row, row->remote_tip,
-                                                row->remote_source) ||
+            if ((!dl_observation_take(d, row, row->remote_tip,
+                                      row->remote_source) &&
+                 !dl_publication_remote_observe(d, row, row->remote_tip,
+                                                 row->remote_source)) ||
                 !dl_publication_receipt_seal(row) ||
                 !dl_commit_row(d, row, false)) {
                 dl_fail(reply, "REMOTE_RECEIPT_UNAVAILABLE", "observe_remote",
@@ -9923,6 +9926,7 @@ done:
     if (!zcl_tree_remove(scratch).ok) ok = false;
     dl_beat(row, "fresh_observation", started);
     if (!ok) { tip[0] = '\0'; source[0] = '\0'; }
+    if (ok) dl_observation_remember(row, tip, source);
     return ok;
 #endif
 }

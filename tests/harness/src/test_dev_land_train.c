@@ -9,6 +9,7 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_land_observation.h"
 #include <utime.h>
 
 #if !defined(_WIN32)
@@ -1188,6 +1189,49 @@ _test_next:;
     return failures;
 }
 
+static int dlx_tr_observation_count(void)
+{
+    int count = 0;
+    char path[1400], line[2048];
+    for (long long seq = 1; seq <= 3; seq++) {
+        if (!dlx_tr_outcome_field(seq, "log_path", path, sizeof(path)))
+            return -1;
+        FILE *f = fopen(path, "r");
+        if (!f)
+            return -1;
+        while (fgets(line, sizeof(line), f))
+            count += strstr(line, "beat=fresh_observation ") != NULL;
+        if (fclose(f) != 0)
+            return -1;
+    }
+    return count;
+}
+
+static bool dlx_tr_receipt_verifies(long long seq)
+{
+    const char *fields[] = { "publication_target", "publication_signature",
+        "base", "local", "tree", "remote_tip", "remote_source" };
+    char v[7][160], signer_hex[65], sig_hex[129], message[1024];
+    uint8_t signer[32], sig[64];
+    const char *why = NULL;
+    for (size_t i = 0; i < 7; i++)
+        if (!dlx_tr_outcome_field(seq, fields[i], v[i], sizeof(v[i])))
+            return false;
+    if (!dlx_tr_outcome_field(seq, "remote_signer", signer_hex,
+                              sizeof(signer_hex)) ||
+        !dlx_tr_outcome_field(seq, "remote_signature", sig_hex,
+                              sizeof(sig_hex)) ||
+        !zcl_hex_decode_lower(signer_hex, signer, sizeof(signer)) ||
+        !zcl_hex_decode_lower(sig_hex, sig, sizeof(sig)))
+        return false;
+    int n = snprintf(message, sizeof(message),
+        "zcl.dev_land.remote_receipt.v1\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+    return n > 0 && (size_t)n < sizeof(message) &&
+           zcl_dev_proof_signer_verify((const uint8_t *)message, (size_t)n,
+                                       signer, sig, &why);
+}
+
 static int test_dev_land_train_signed_drive(void)
 {
     int failures = 0;
@@ -1222,6 +1266,131 @@ static int test_dev_land_train_signed_drive(void)
         PASS();
     }
 _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int test_dev_land_train_observe_once(void)
+{
+    int failures = 0;
+    TEST("land: one signed train drive observes the pushed head once") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char b[64], c_tip[64], main_tip[64], remote[65], signature[160];
+        dlx_isolate("train_observe_once");
+        dl_observation_test_clear();
+        unsigned before = dl_observation_test_count();
+        ASSERT(dlx_tr_rig(&rig, "train_observe_once_rig", "running", "b.txt",
+                          b, c_tip));
+        setenv("ZCL_LAND_TRAIN_WIDTH", "3", 1);
+        ASSERT(dlx_tr_beat("started", 2, 1));
+        unsetenv("ZCL_LAND_ALLOW_UNSIGNED");
+        setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
+        dlx_begin(&c, "drive");
+        ASSERT(json_push_kv_int(&c.input, "max_rows", 3));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "outcome"), "landed");
+        ASSERT_EQ(dlx_int(&c, "rows_landed"), 3);
+        dlx_end(&c);
+        ASSERT(dlx_tr_all_landed(&rig, true));
+        ASSERT(dlx_origin_main(&rig, main_tip));
+        for (long long seq = 1; seq <= 3; seq++) {
+            ASSERT(dlx_tr_outcome_field(seq, "remote_tip", remote,
+                                        sizeof(remote)));
+            ASSERT_STR_EQ(remote, main_tip);
+            ASSERT(dlx_tr_outcome_field(seq, "remote_signature", signature,
+                                        sizeof(signature)));
+            ASSERT_EQ(strlen(signature), 128);
+            ASSERT(dlx_tr_receipt_verifies(seq));
+        }
+        int observations = dlx_tr_observation_count();
+        printf("[fresh_observations=%d] ", observations);
+        ASSERT_EQ(observations, 1);
+        ASSERT_EQ(dl_observation_test_count() - before, 1);
+        PASS();
+    }
+_test_next:;
+    dl_observation_test_clear();
+    dlx_restore();
+    return failures;
+}
+
+/* Start a signed train and land its head. Mutate only the process-local
+ * observation before landing the first member. */
+static bool dlx_tr_drive_landed(int seq)
+{
+    struct dlx_call c;
+    bool ok = dlx_drive_seq(&c, seq) && dlx_ok(&c) &&
+              strcmp(dlx_str(&c, "outcome"), "landed") == 0;
+    dlx_end(&c);
+    return ok;
+}
+
+static bool dlx_tr_observation_inject(const struct dlx_rig *rig, int mode)
+{
+    struct dl_row row = {0};
+    char base[65], tip[65], tree[65], rev[96];
+    if (!dlx_tr_outcome_field(1, "base", base, sizeof(base)) ||
+        !dlx_tr_outcome_field(1, "publication_target",
+                              row.publication_target,
+                              sizeof(row.publication_target)))
+        return false;
+    if (mode >= 3 && !dlx_origin_main(rig, tip))
+        return false;
+    if (snprintf(rev, sizeof(rev), "%s^{tree}",
+                 mode == 4 ? tip : base) >= (int)sizeof(rev))
+        return false;
+    const char *args[] = { "rev-parse", "--verify", rev, NULL };
+    if (dlx_git_out(rig->bare, args, tree, sizeof(tree)) != 0)
+        return false;
+    if (mode == 4)
+        row.publication_target[0] = row.publication_target[0] == 'a' ? 'b' : 'a';
+    dl_observation_remember(&row, mode == 2 ? base : tip, tree);
+    return true;
+}
+
+static bool dlx_tr_observation_fallback(int mode)
+{
+    struct dlx_rig rig;
+    char b[64], c[64];
+    dl_observation_test_clear();
+    if (!dlx_tr_rig(&rig, "train_observation_fallback_rig", "running",
+                    "b.txt", b, c))
+        return false;
+    setenv("ZCL_LAND_TRAIN_WIDTH", "3", 1);
+    if (!dlx_tr_beat("started", 2, 1))
+        return false;
+    unsetenv("ZCL_LAND_ALLOW_UNSIGNED");
+    setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
+    if (!dlx_tr_drive_landed(1))
+        return false;
+    if (mode == 0)
+        dl_observation_test_clear();
+    else if (mode == 1)
+        dl_observation_test_expire();
+    else if (!dlx_tr_observation_inject(&rig, mode))
+        return false;
+    unsigned before = dl_observation_test_count();
+    return dlx_tr_drive_landed(2) &&
+           dl_observation_test_count() == before + 1;
+}
+
+static int test_dev_land_train_observation_fallback(void)
+{
+    int failures = 0;
+    TEST("land: an unusable observation fetches again") {
+        for (int mode = 0; mode < 5; mode++) {
+            dlx_isolate(mode == 0 ? "observe_clear" :
+                        mode == 1 ? "observe_old" :
+                        mode == 2 ? "observe_nonancestor" :
+                        mode == 3 ? "observe_tree" : "observe_target");
+            ASSERT(dlx_tr_observation_fallback(mode));
+            dlx_restore();
+        }
+        PASS();
+    }
+_test_next:;
+    dl_observation_test_clear();
     dlx_restore();
     return failures;
 }
@@ -2692,6 +2861,8 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_train_cancelled_row_skipped();
     failures += test_dev_land_train_member_bound();
     failures += test_dev_land_train_signed_drive();
+    failures += test_dev_land_train_observe_once();
+    failures += test_dev_land_train_observation_fallback();
     failures += test_dev_land_train_unset_resubmitted_tip();
     failures += test_dev_land_train_unset_unreadable_outcomes();
     failures += test_dev_land_train_crash_after_bind();

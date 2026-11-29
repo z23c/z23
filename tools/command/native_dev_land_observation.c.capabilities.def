@@ -1,0 +1,3 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Source-owned capability declaration for remote observation reuse. */
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_land_observation.c", CAP_CLOCK, "reads the monotonic clock and checks ancestry and tree through the land leaf's git seam; keeps only process-local observation state")

@@ -1720,6 +1720,10 @@ it across retries so landing latency and attempt metrics identify that train.
 With `ZCL_LAND_TRAIN_WIDTH` set (the lander service sets 8) it stacks up to
 that many queued rows behind one exact proof. A red lint-land on the stacked
 tip halves the stack, keeping its leading rows; the rows left out stay queued.
+After a train push the remote is observed once in a fresh object store, and
+each member's receipt records that observation. A row reconciled by a new
+process observes the remote for itself.
+<!-- claim: symbol-present dl_observation_take tools/command/native_dev_land_observation.c # bounded reuse of a fresh independent observation -->
 The steps below and the native
 queue notes after them give the details. No manual stack or refresh script
 exists. The capability inventory and API reference are build output under
