@@ -2554,13 +2554,16 @@ static int t_secure_release_host_support_rebuild(void)
 
 static int t_registry_query_scope(void)
 {
+    /* GNU Make 4.4 exports command-line variables to $(shell); keep the lazy
+     * sentinel out of that environment until the Makefile explicitly uses it. */
     static const char setup[] =
         "set -eu; root=$1; work=$2; cd \"$root\"\n"
         "mkdir -p \"$work/tmp\"; TMPDIR=$work/tmp; export TMPDIR\n"
         "fail() { echo \"registry-query: $1\" >&2; exit 1; }\n"
+        "printf '%s\\n' 'unexport ZCL_TOR_READY_PROBE' > \"$work/unexport.mk\"\n"
         "printf '%s\\n' '$(info EPOCH=[$(ZCL_EPOCH_PROFILES)])' '$(info DEP=[$(ZCL_DEPFILE_PROFILES)])' '.PHONY: fixture-expected fixture-unknown' 'fixture-expected:' '\t@printf \"%s\\n\" $(LIB_SRCS)' 'fixture-unknown:' '\t@:' > \"$work/probe.mk\"\n"
         "printf '%s\\n' '$(error VENDOR_SENTINEL)' > \"$work/vendor.mk\"\n"
-        "make_probe() { make --no-print-directory -s -f \"$root/Makefile\" -f \"$work/probe.mk\" -o /dev/null -o z23 -o contexts/explorer/views/include/views/site_css.h \"BUILD_DIR=$work/build\" \"BIN_DIR=$work/build/bin\" VIEW_BOOTSTRAP_MK=/dev/null VIEW_GEN_HEADERS= VIEW_GEN_HEADERS_EARLY= 'BUILD_SOURCE_RECORD=0000000000000000000000000000000000000000000000000000000000000000 1 0000000000000000000000000000000000000000000000000000000000000000' BUILD_COMPILER_ID=0000000000000000000000000000000000000000000000000000000000000000 BUILD_SYSTEM_ID=0000000000000000000000000000000000000000000000000000000000000000 zcl_compile_epoch=0000000000000000000000000000000000000000000000000000000000000000 \"$@\"; }\n";
+        "make_probe() { make --no-print-directory -s -f \"$work/unexport.mk\" -f \"$root/Makefile\" -f \"$work/probe.mk\" -o /dev/null -o z23 -o contexts/explorer/views/include/views/site_css.h \"BUILD_DIR=$work/build\" \"BIN_DIR=$work/build/bin\" VIEW_BOOTSTRAP_MK=/dev/null VIEW_GEN_HEADERS= VIEW_GEN_HEADERS_EARLY= 'BUILD_SOURCE_RECORD=0000000000000000000000000000000000000000000000000000000000000000 1 0000000000000000000000000000000000000000000000000000000000000000' BUILD_COMPILER_ID=0000000000000000000000000000000000000000000000000000000000000000 BUILD_SYSTEM_ID=0000000000000000000000000000000000000000000000000000000000000000 zcl_compile_epoch=0000000000000000000000000000000000000000000000000000000000000000 \"$@\"; }\n";
     static const char checks[] =
         "make_probe VENDOR_LIBS= ZCL_TOR=stub print-zcode-monolith-lib-sources > \"$work/query\" 2>\"$work/query.err\" || fail query\n"
         "grep -Fx 'EPOCH=[]' \"$work/query\" >/dev/null || fail query-epoch\n"
