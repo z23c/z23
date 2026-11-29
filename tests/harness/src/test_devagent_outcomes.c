@@ -748,6 +748,27 @@ static bool dvx_usage_fixture(const char *dir)
     return ok;
 }
 
+/* Distinct root usage, explicit unknown coverage, and sidechain collisions. */
+static bool dvx_lead_usage(const char *root)
+{
+    char path[1024], reason[256] = "";
+    (void)snprintf(path, sizeof(path), "%s/lead.jsonl", root);
+    static const char rows[] =
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"id\":\"a\",\"usage\":{\"input_tokens\":3}}}\n"
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"id\":\"a\",\"usage\":{\"input_tokens\":3}}}\n"
+        "{\"type\":\"assistant\",\"isSidechain\":true,\"message\":{\"id\":\"a\",\"usage\":{\"input_tokens\":80}}}\n"
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"agentId\":\"sub\",\"message\":{\"id\":\"b\",\"usage\":{\"input_tokens\":90}}}\n"
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"c\",\"usage\":{\"input_tokens\":70}}}\n"
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"usage\":{\"input_tokens\":6}}}\n"
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"id\":\"b\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n";
+    struct dvu_lead_usage lead;
+    return dvx_write(root, "lead.jsonl", rows) &&
+           dvu_read_lead_usage(path, &lead, reason, sizeof(reason)) &&
+           lead.calls == 2 && lead.duplicates == 1 && lead.input == 3 &&
+           lead.output == -1 && lead.cache == -1 && lead.creation == -1 &&
+           lead.unkeyed == 1 && lead.unattributed == 1 && lead.sidechain == 2;
+}
+
 static int dvx_usage_checks(const char *root, const char *ledger)
 {
     int failures = 0;
@@ -756,6 +777,10 @@ static int dvx_usage_checks(const char *root, const char *ledger)
     (void)snprintf(dir, sizeof(dir), "%s/usage", root);
     (void)snprintf(absent, sizeof(absent), "%s/no-such-usage", root);
 
+    TEST("lead usage deduplicates root messages and preserves unknown counters") {
+        ASSERT(dvx_lead_usage(root));
+        PASS();
+    }
     TEST("usage: fixture builds") {
         ASSERT(dvx_mkdir(dir));
         ASSERT(dvx_usage_fixture(dir));

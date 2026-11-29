@@ -200,6 +200,7 @@ struct dvu_event {
 };
 
 struct dvu_scan {
+    struct dvu_lead_usage *lead; /* Non-NULL when scanning only root Claude messages. */
     struct dvu_event *ev;
     size_t n;
     size_t cap;
@@ -561,6 +562,27 @@ static void dvu_skipped(struct dvu_scan *s, char codex_id[300], int64_t *count)
     codex_id[0] = 0;
 }
 
+static void dvu_lead_line(struct dvu_scan *s, const struct json_value *row)
+{
+    struct dvu_fields f = {0};
+    if (!dvu_parse_claude(row, &f))
+        return;
+    const struct json_value *side = dvu_get(row, "isSidechain");
+    const struct json_value *agent = dvu_get(row, "agentId");
+    const struct json_value *attribution = dvu_get(row, "attributionAgent");
+    if ((side && side->type == JSON_BOOL && side->val.b) ||
+        (agent && agent->type == JSON_STR && json_get_str(agent)[0])) {
+        s->lead->sidechain++;
+    } else if (!side || side->type != JSON_BOOL ||
+               (attribution && attribution->type != JSON_NULL &&
+                (attribution->type != JSON_STR || json_get_str(attribution)[0])) ||
+               (agent && agent->type != JSON_NULL && agent->type != JSON_STR)) {
+        s->lead->unattributed++;
+    } else {
+        dvu_keep(s, &f);
+    }
+}
+
 static void dvu_line(struct dvu_scan *s, char codex_id[300], const char *line,
                      size_t len, bool oversized)
 {
@@ -573,7 +595,7 @@ static void dvu_line(struct dvu_scan *s, char codex_id[300], const char *line,
         dvu_skipped(s, codex_id, &s->malformed);
         return;
     }
-    if (!codex_id[0] && !strstr(line, "\"usage\"") && !strstr(line, "\"token_count\"") &&
+    if (!s->lead && !codex_id[0] && !strstr(line, "\"usage\"") && !strstr(line, "\"token_count\"") &&
         !strstr(line, "\"session_meta\""))
         return;
     struct json_value row;
@@ -586,6 +608,11 @@ static void dvu_line(struct dvu_scan *s, char codex_id[300], const char *line,
     struct dvu_fields f;
     memset(&f, 0, sizeof(f));
     f.ts = -1;
+    if (s->lead) {
+        dvu_lead_line(s, &row);
+        json_free(&row);
+        return;
+    }
     dvu_codex_meta(s, codex_id, &row);
     if (dvu_parse_muse(&row, &f) || dvu_parse_claude(&row, &f) ||
         dvu_parse_codex(&row, codex_id, &f)) {
@@ -655,10 +682,10 @@ static void dvu_read_file(struct dvu_scan *s, const char *path)
     char codex_id[300] = {0};
     while (!s->alloc_failed && dvu_next_line(fp, &lb, &s->alloc_failed))
         dvu_line(s, codex_id, lb.buf, lb.len, lb.over);
-    if (ferror(fp))
+    bool failed = ferror(fp) != 0;
+    if (fclose(fp) != 0 || failed)
         s->unreadable++;
     free(lb.buf);
-    (void)fclose(fp);
 }
 
 static bool dvu_is_jsonl(const char *name)
@@ -1174,6 +1201,48 @@ static void dvu_scan_free(struct dvu_scan *s)
     for (size_t i = 0; i < s->n; i++)
         dvu_event_free(&s->ev[i]);
     free(s->ev);
+}
+
+bool dvu_read_lead_usage(const char *path, struct dvu_lead_usage *out,
+                         char *reason, size_t cap)
+{
+    if (!path || !out || !reason || !cap)
+        return false;
+    struct dvu_lead_usage lead = {0};
+    struct dvu_scan scan = {.lead = &lead};
+    struct dvu_sum sum = {.ts_min = -1, .ts_max = -1};
+    const char *failure = NULL;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)snprintf(reason, cap, "missing lead transcript or not a regular file");
+        return false;
+    }
+    dvu_read_file(&scan, path);
+    if (scan.unreadable || scan.alloc_failed || scan.truncated)
+        failure = "unreadable or incomplete lead transcript";
+    if (!failure) {
+        lead.duplicates = dvu_dedup(&scan);
+        for (size_t i = 0; i < scan.n; ++i) {
+            if (!dvu_sum_add(&sum, &scan.ev[i])) {
+                failure = "lead transcript token sum exceeds INT64_MAX";
+                break;
+            }
+        }
+    }
+    dvu_scan_free(&scan);
+    if (failure) {
+        (void)snprintf(reason, cap, "%s", failure);
+        return false;
+    }
+    lead.calls = sum.events;
+    lead.unkeyed = scan.unkeyed;
+    lead.skipped = scan.malformed + scan.oversized;
+    lead.input = sum.unreported[DVU_IN] ? -1 : sum.v[DVU_IN];
+    lead.creation = sum.unreported[DVU_CWRITE] ? -1 : sum.v[DVU_CWRITE];
+    lead.cache = sum.unreported[DVU_CREAD] ? -1 : sum.v[DVU_CREAD];
+    lead.output = sum.unreported[DVU_OUT] ? -1 : sum.v[DVU_OUT];
+    *out = lead;
+    return true;
 }
 
 static bool dvu_push_counts(struct json_value *usage, const struct dvu_scan *s,

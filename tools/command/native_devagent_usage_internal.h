@@ -27,6 +27,17 @@
 void dvu_push_usage(const struct json_value *input, const char *model,
                     const char *since, struct zcl_command_reply *reply);
 
+/* Lead totals for one explicitly selected Claude transcript. Counters missing
+ * from any retained event are unknown (-1). Only explicit root messages are
+ * attributed; unkeyed and unattributed usage cannot establish a total. */
+struct dvu_lead_usage {
+    int64_t calls, input, creation, cache, output, skipped;
+    int64_t duplicates, unkeyed, unattributed, sidechain;
+};
+
+bool dvu_read_lead_usage(const char *path, struct dvu_lead_usage *out,
+                         char *reason, size_t cap);
+
 #ifdef ZCL_TESTING
 /* Thread-local observation of the linked reader only. NULL restores normal
  * calls; fixtures and the outcomes handler retain their normal JSON calls. */
