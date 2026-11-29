@@ -1216,7 +1216,11 @@ static int dlx_tr_proof_count(void)
     if (!d)
         return -1;
     struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        e = readdir(d);
+        if (!e)
+            break;
         int used = 0;
         if (sscanf(e->d_name, "land-%lld-a%lld.log%n", &seq, &attempt,
                    &used) != 2 || !used || e->d_name[used])
@@ -1227,7 +1231,9 @@ static int dlx_tr_proof_count(void)
         if (n < 0) { count = -1; break; }
         count += n;
     }
-    return closedir(d) == 0 ? count : -1;
+    /* readdir reports a read error through errno, not through its result. */
+    bool ok = errno == 0 && count >= 0;
+    return closedir(d) == 0 && ok ? count : -1;
 }
 
 static int dlx_tr_observation_count(void)
@@ -1242,7 +1248,8 @@ static int dlx_tr_observation_count(void)
             return -1;
         while (fgets(line, sizeof(line), f))
             count += strstr(line, "beat=fresh_observation ") != NULL;
-        if (fclose(f) != 0)
+        bool ok = !ferror(f);
+        if (fclose(f) != 0 || !ok)
             return -1;
     }
     return count;
