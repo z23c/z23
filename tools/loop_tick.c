@@ -58,6 +58,7 @@
 #endif
 
 #include "base/hex.h"
+#include "engine/engine_receipt.h"
 #include "base/safe_alloc.h"
 #include "json/json.h"
 #include "loop_tick_gate.h"
@@ -150,7 +151,14 @@ static const char *const k_defaults[LT_O_COUNT] = {
 #undef X
 };
 
+struct lt_attempt {
+    const char *stage;
+    char id[LT_ATTEMPT_ID];
+};
+
 struct tick {
+    struct lt_attempt attempts[3];
+    size_t attempt_count;
     const char *opt[LT_O_COUNT];
     char dflt[LT_O_COUNT][LT_PATH];
     char *buf; /* shared capture buffer, LT_BUF bytes */
@@ -917,13 +925,17 @@ static int stage_lane(struct tick *t)
 /* A fresh 64-lowercase-hex attempt id from the platform entropy source, the
  * correlation key of one engine_unit receipt row. Log the dispatch intent
  * while its lane and stage are known. The receipt records actual execution. */
-static bool attempt_id(const struct tick *t, const char *stage,
+static bool attempt_id(struct tick *t, const char *stage,
                        char out[LT_ATTEMPT_ID])
 {
     uint8_t raw[32];
-    if (!rng_fill(raw, sizeof(raw)))
+    if (t->attempt_count >= sizeof(t->attempts) / sizeof(t->attempts[0]) ||
+        !rng_fill(raw, sizeof(raw)))
         return false;
     zcl_hex_encode(raw, sizeof(raw), out);
+    struct lt_attempt *attempt = &t->attempts[t->attempt_count++];
+    attempt->stage = stage;
+    memcpy(attempt->id, out, sizeof(attempt->id));
     say(t, "engine dispatch intent lane=%s stage=%s attempt_id=%s",
         t->lane, stage, out);
     return true;
@@ -2178,16 +2190,48 @@ static bool land_note(const struct tick *t, const char *base, char *note, size_t
     return n >= 0 && (size_t)n <= LT_NOTE_MAX;
 }
 
+/* Emit only verified receipt data. A missing, ambiguous or wrong-role record
+ * preserves its dispatch identity with explicit nulls for unobserved fields. */
+static int attempt_member(const struct tick *t, const struct lt_attempt *a, char *out, size_t cap)
+{
+    bool review = !strcmp(a->stage, "review-eu");
+    const char *role = review ? "review" : !strcmp(a->stage, "eu2") ? "repair" : "write";
+    char path[LT_PATH * 2], task[68] = "null", receipt[68] = "null";
+    struct engine_attempt_ref ref;
+    if (fmt(path, sizeof(path), "%s/%s/%s", t->unit, a->stage, ENGINE_RECEIPT_FILENAME) &&
+        engine_receipt_find_attempt(path, a->id, review ? "review" : "build",
+                                    review ? t->sha : NULL, &ref)) {
+        (void)snprintf(task, sizeof(task), "\"%s\"", ref.task_sha3);
+        (void)snprintf(receipt, sizeof(receipt), "\"%s\"", ref.receipt_sha3);
+    }
+    return snprintf(out, cap, "{\"role\":\"%s\",\"attempt_id\":\"%s\","
+                    "\"task_sha3\":%s,\"receipt_sha3\":%s}", role, a->id, task, receipt);
+}
+
+static bool attempt_flag(const struct tick *t, char *out, size_t cap)
+{
+    int start = snprintf(out, cap, "--engine_attempts=[");
+    if (start < 0 || (size_t)start >= cap) return false;
+    size_t pos = (size_t)start;
+    for (size_t i = 0; i < t->attempt_count; i++) {
+        if (i) out[pos++] = ',';
+        int n = attempt_member(t, &t->attempts[i], out + pos, cap - pos);
+        if (n < 0 || (size_t)n + 2 >= cap - pos) return false;
+        pos += (size_t)n;
+    }
+    return t->attempt_count && fmt(out + pos, cap - pos, "]");
+}
+
 /* The sequence data.seq of the submit reply; false when it names none. */
 static bool submit_seq(const struct tick *t, char *seq, size_t cap)
 {
     struct json_value doc;
     json_init(&doc);
-    bool have = false;
-    if (json_read(&doc, t->buf, strlen(t->buf)) && jpath(&doc, "data.seq")) {
-        (void)fmt(seq, cap, "%lld", (long long)json_get_int(jpath(&doc, "data.seq")));
-        have = true;
-    }
+    bool have = json_read(&doc, t->buf, strlen(t->buf));
+    const struct json_value *n = jpath(&doc, "data.seq");
+    have = have && json_get_bool(json_get(&doc, "ok")) && n && n->type == JSON_INT &&
+           json_get_int(n) > 0 && !strcmp(json_get_str(jpath(&doc, "data.tip")), t->sha);
+    if (have) have = fmt(seq, cap, "%lld", (long long)json_get_int(n));
     json_free(&doc);
     return have;
 }
@@ -2212,12 +2256,15 @@ static int stage_submit(struct tick *t)
     (void)fmt(flag_wt, sizeof(flag_wt), "--worktree=%s", t->dir);
     if (!fmt(flag_note, sizeof(flag_note), "--note=%s", note))
         return hold(t, t->lane, "the land note flag was cut");
+    char refs[1024], tip[96];
+    if (!attempt_flag(t, refs, sizeof(refs)) || !fmt(tip, sizeof(tip), "--tip=%s", t->sha))
+        return hold(t, t->lane, "cannot encode engine attempt references");
     const char *const submit[] = { O(t, LT_O_DEV), "dev", "land", "submit",
-                                   flag_wt, flag_note, NULL };
-    (void)run(t, NULL, submit, LT_SHORT_TIMEOUT_MS);
+                                   flag_wt, tip, refs, flag_note, NULL };
+    int submitted = run(t, NULL, submit, LT_SHORT_TIMEOUT_MS);
     char seq[32] = "?";
-    if (!submit_seq(t, seq, sizeof(seq)))
-        return hold(t, t->lane, "submit gave no sequence");
+    if (submitted != 0 || !submit_seq(t, seq, sizeof(seq)))
+        return hold(t, t->lane, "submit gave no sequence confirmed against the offered tip; inspect the queue");
     say(t, "submitted %s as #%s", t->lane, seq);
     if (t->finish)
         finish_line(t, "finish %s submitted seq=%s", t->lane, seq);

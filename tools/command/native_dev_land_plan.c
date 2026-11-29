@@ -17,7 +17,7 @@
 
 /* The plan binds every input the submit forwards plus the worktree HEAD, so
  * a moved HEAD or any changed input makes an old plan_id stale. */
-static void dlp_plan_id(const struct json_value *in, const char *head,
+static void dlp_plan_id(const struct json_value *in, const char *head, const char *refs,
                         char out[65])
 {
     static const char tag[] = "z23.dev_land_submit.plan.v1";
@@ -41,6 +41,7 @@ static void dlp_plan_id(const struct json_value *in, const char *head,
         (void)snprintf(text, sizeof(text), "budget:%lld", (long long)json_get_int(budget));
         sha3_256_write(&ctx, (const unsigned char *)text, strlen(text) + 1);
     }
+    if (refs[0]) sha3_256_write(&ctx, (const unsigned char *)refs, strlen(refs) + 1);
     sha3_256_write(&ctx, (const unsigned char *)head, strlen(head) + 1);
     sha3_256_finalize(&ctx, d);
     for (size_t i = 0; i < 32; i++)
@@ -87,7 +88,7 @@ static void dlp_report(const struct json_value *in, const char *wt,
 }
 
 /* MCP only. Returns true when the submit may proceed. */
-static bool dlp_authorised(const struct zcl_command_request *request,
+static bool dlp_authorised(const struct zcl_command_request *request, const char *refs,
                            struct zcl_command_reply *reply)
 {
     const struct json_value *in = request->input;
@@ -103,7 +104,7 @@ static bool dlp_authorised(const struct zcl_command_request *request,
                 "input.worktree missing or has no HEAD");
         return false;
     }
-    dlp_plan_id(in, head, want);
+    dlp_plan_id(in, head, refs, want);
     if (!json_get_bool(json_get(in, "confirm"))) {
         if (given[0]) {
             dl_fail(reply, "CONFIRM_REQUIRED", "submit",
@@ -112,6 +113,7 @@ static bool dlp_authorised(const struct zcl_command_request *request,
             return false;
         }
         dlp_report(in, wt, head, want, reply);
+        (void)dl_engine_refs_render(&reply->data, refs);
         return false;
     }
     if (strcmp(given, want) != 0) {
@@ -136,8 +138,16 @@ void zcl_native_handle_dev_land_submit(const struct zcl_command_request *request
                 "request.input was missing");
         return;
     }
-    if (!zcl_dev_land_precheck_input_valid(request->input, false, reply) ||
-        !dlp_authorised(request, reply))
+    char refs[DL_ENGINE_REFS_CAP];
+    const struct json_value *field = json_get(request->input, "engine_attempts");
+    if (!dl_engine_refs_pack(field, refs) ||
+        (field && !dl_sha_ok(json_get_str(json_get(request->input, "tip"))))) {
+        dl_fail(reply, "BAD_INPUT", "submit", "engine_attempts needs an exact offered tip and valid receipt references",
+                "input.engine_attempts");
         return;
-    zcl_native_dev_land_submit_local(request, reply);
+    }
+    if (!zcl_dev_land_precheck_input_valid(request->input, false, reply) ||
+        !dlp_authorised(request, refs, reply))
+        return;
+    zcl_native_dev_land_submit_local(request, refs, reply);
 }

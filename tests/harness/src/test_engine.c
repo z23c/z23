@@ -4806,6 +4806,23 @@ static int case_engine_tiers(void)
     return failures;
 }
 
+static int case_receipt_reference(const char *path, struct engine_receipt *r,
+                                  const char *first_digest)
+{
+    int failures = 0;
+    struct engine_attempt_ref ref;
+    EN_CHECK("a non-tail attempt resolves to its own task and receipt digest",
+             engine_receipt_find_attempt(path, attempt_a, "build", NULL, &ref) &&
+             strcmp(ref.task_sha3, attempt_a) == 0 && strcmp(ref.receipt_sha3, first_digest) == 0);
+    EN_CHECK("a role mismatch returns no usable reference",
+             !engine_receipt_find_attempt(path, attempt_a, "review", NULL, &ref) && !ref.receipt_sha3[0]);
+    r->attempt_id = attempt_a;
+    EN_CHECK("a repeated owner id is ambiguous even when both records are valid",
+             engine_receipt_append(path, r, NULL) &&
+             !engine_receipt_find_attempt(path, attempt_a, "build", NULL, &ref) && !ref.receipt_sha3[0]);
+    return failures;
+}
+
 static int case_receipt_attempt_binding(void)
 {
     int failures = 0;
@@ -4817,9 +4834,11 @@ static int case_receipt_attempt_binding(void)
     r.task_sha3 = attempt_a; /* same exact task bytes for both attempts */
     EN_CHECK("absent attempt remains valid", engine_receipt_fits(&r));
     failures += case_receipt_attempt_refusals(path, &r);
+    char first_digest[65];
+    r.kind = "build";
     r.attempt_id = attempt_a;
     EN_CHECK("valid attempt fits and appends", engine_receipt_fits(&r) &&
-             engine_receipt_append(path, &r, NULL));
+             engine_receipt_append(path, &r, first_digest));
     r.attempt_id = attempt_b;
     EN_CHECK("same-second second attempt appends",
              engine_receipt_append(path, &r, NULL));
@@ -4827,6 +4846,7 @@ static int case_receipt_attempt_binding(void)
     struct engine_receipt_chain_report report;
     EN_CHECK("bound attempts verify with ordinary chain semantics",
              engine_receipt_verify_chain(path, &report) && report.records == 2);
+    failures += case_receipt_reference(path, &r, first_digest);
     receipt_unlink(path);
     return failures;
 }

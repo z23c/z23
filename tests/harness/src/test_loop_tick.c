@@ -391,7 +391,9 @@ static bool lt_fakes(const struct lt_env *e, const struct lt_cfg *c)
                "  echo '{\"ok\":true}'\n"
                " else echo \"$@\" > '%s/submit.txt';\n"
                " if [ -e \"$d/submit.no_seq\" ]; then echo '{\"data\":{}}';"
-               " else echo '{\"data\":{\"seq\":7}}'; fi; fi ;;\nesac",
+               " else for a in \"$@\"; do case \"$a\" in --tip=*) tip=${a#--tip=} ;; esac; done; "
+               "[ ! -f \"$d/submit.wrong_tip\" ] || tip=wrong; "
+               "printf '{\"ok\":true,\"data\":{\"seq\":7,\"tip\":\"%%s\"}}\\n' \"$tip\"; fi; fi ;;\nesac",
                e->d, e->d, e->d, e->d, e->d, e->d, e->d, e->d) &&
            lt_script(e, "eu",
                "echo \"$@\" >> '%s/eu_args.txt'\n"
@@ -1329,6 +1331,22 @@ static int case_tick_no_sequence(void)
     return failures;
 }
 
+static int case_tick_wrong_submit_tip(void)
+{
+    int failures = 0;
+    struct lt_env e;
+    const struct lt_cfg c = { "owned.c", "shrink", "VERDICT: LAND", "rc=0", NULL, NULL };
+    char fault[900];
+    if (!lt_setup(&e, "twrongtip", &c, "run", "claude-haiku")) return 1;
+    snprintf(fault, sizeof(fault), "%s/submit.wrong_tip", e.d);
+    if (!lt_wf(fault, "1")) return 1;
+    LT_CHECK("an admitted sequence with another offered tip stays unconfirmed",
+             lt_tick(&e, NULL, NULL, NULL, 0) == 1 &&
+             lt_file_has(&e, "state/loop-t1.HOLD", "inspect the queue") &&
+             !lt_file_has(&e, "state/tick.log", "submitted loop-t1 as #7"));
+    return failures;
+}
+
 static int case_finish_note_cannot_fit(void)
 {
     int failures = 0;
@@ -1563,6 +1581,10 @@ static int case_model_call_receipts(void)
              n == 3);
     LT_CHECK("the tick log binds each dispatched id to its own lane and stage",
              lt_attempts_logged(&e, ids, n));
+    LT_CHECK("unobserved receipts retain all three dispatch IDs with null digests",
+             n == 3 && lt_file_has(&e, "submit.txt", ids[0]) &&
+             lt_file_has(&e, "submit.txt", ids[1]) && lt_file_has(&e, "submit.txt", ids[2]) &&
+             lt_count(&e, "submit.txt", "\"task_sha3\":null,\"receipt_sha3\":null") == 3);
     LT_CHECK("the attempt ids differ per call",
              n == 3 && strcmp(ids[0], ids[1]) != 0 && strcmp(ids[0], ids[2]) != 0 &&
              strcmp(ids[1], ids[2]) != 0);
@@ -1906,6 +1928,7 @@ int test_loop_tick(void)
     failures += case_tick_long_pins();
     failures += case_tick_note_cannot_fit();
     failures += case_tick_no_sequence();
+    failures += case_tick_wrong_submit_tip();
     failures += case_finish_note_cannot_fit();
     failures += case_finish_claims();
     failures += case_claim_released_on_hold();

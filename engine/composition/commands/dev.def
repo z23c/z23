@@ -2366,7 +2366,7 @@ ZCL_COMMAND_READY_COMMAND(
     "refuses PLAN_MISMATCH. The CLI queues at once.", 65536,
     "land,submit,queue,lane,tip",
     "zcl.land_submit_input.v1", "zcl.land.v1",
-    "tip,worktree,note,json,qualify,precheck,precheck_budget_ms,plan_id,confirm", "",
+    "tip,worktree,note,json,qualify,precheck,precheck_budget_ms,plan_id,confirm,engine_attempts", "",
     "z23 dev land submit --worktree=PATH",
     ZCL_COMMAND_LAYER_DEV,
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,

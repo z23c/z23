@@ -1102,6 +1102,9 @@ static bool dl_row_strings(const char *line, struct dl_row *r)
             fields[i].out, fields[i].cap);
         ok = value.state != DL_STRING_INVALID;
     }
+    /* Optional diagnostic evidence can never strand an otherwise valid row. */
+    if (!dl_engine_refs_pack(json_get(&doc, "engine_attempts_json"), r->engine_refs))
+        r->engine_refs[0] = 0;
     json_free(&doc);
     return ok;
 }
@@ -1261,6 +1264,8 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     char e_phase[64], e_base[160], e_local[160], e_tree[160];
     char e_intent[352], e_pushed[160];
     char dependency[512] = "";
+    char engine_member[2 * DL_ENGINE_REFS_CAP + 40];
+    if (!dl_engine_refs_member(r->engine_refs, engine_member, sizeof(engine_member))) return false;
     struct dl_publication_escapes p;
     /* r->detail is char[1024]; dl_escape() can expand a raw control byte
      * (anything but \n/\r/\t) into a 6-byte "\u00XX" sequence, so an
@@ -1304,7 +1309,7 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
                  "\"phase_mail\":%lld,\"train_solo\":%lld,"
                  "\"train_commit\":\"%s\",\"train_group\":\"%s\",\"detail\":\"%s\","
                  "\"push_diagnostic_pending\":%d,\"fence_peer\":%lld,"
-                 "\"publication_hold\":%s%s}\n",
+                 "\"publication_hold\":%s%s%s}\n",
                  r->seq, priority, e_ts, e_tip, e_wt, e_note, e_state, e_phase,
                  r->attempt, r->started, landed_at, e_base, e_local, e_tree, e_intent,
                  e_pushed, p.target, p.proof, p.bundle, p.signer, p.signature,
@@ -1317,7 +1322,7 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
                  r->train_solo, dl_sha_ok(r->train_commit) ? r->train_commit : "", r->train_group,
                  e_detail,
                  r->push_diagnostic_pending ? 1 : 0,
-                 r->fence_peer, dl_hold_literal(r->publication_hold), dependency);
+                 r->fence_peer, dl_hold_literal(r->publication_hold), dependency, engine_member);
     if (w <= 0 || (size_t)w >= cap)
         return false;
     size_t size = dl_failure_append(r, out, cap, (size_t)w);
@@ -3573,6 +3578,7 @@ static bool dl_submit_live_duplicate(const struct dl_dirs *d,
         (void)json_push_kv_str(&reply->data, "tip", rows[i].tip);
         (void)json_push_kv_str(&reply->data, "state", rows[i].state);
         (void)json_push_kv_str(&reply->data, "phase", rows[i].phase);
+        (void)dl_engine_refs_render(&reply->data, rows[i].engine_refs);
         (void)json_push_kv_bool(&reply->data, "deduplicated", true);
         reply->status = ZCL_COMMAND_STATUS_PASSED;
         reply->exit_code = 0;
@@ -3633,6 +3639,7 @@ static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
     (void)json_push_kv_int(&reply->data, "seq", r->seq);
     (void)json_push_kv_str(&reply->data, "tip", r->tip);
     (void)json_push_kv_str(&reply->data, "state", "queued");
+    (void)dl_engine_refs_render(&reply->data, r->engine_refs);
     reply->status = ZCL_COMMAND_STATUS_PASSED;
     reply->exit_code = 0;
 }
@@ -4129,6 +4136,7 @@ struct dl_submission {
     char qpath[4096 + 32];
     char root[4096], top[4096], common[4096], full[80], tip[64];
     char note[DL_NOTE_MAX + 1];
+    char engine_refs[DL_ENGINE_REFS_CAP];
 };
 
 
@@ -4220,6 +4228,7 @@ static void dl_submit_enqueue(struct dl_submission *s,
     (void)snprintf(row.tip, sizeof(row.tip), "%s", s->full);
     (void)snprintf(row.worktree, sizeof(row.worktree), "%s", s->root);
     (void)snprintf(row.note, sizeof(row.note), "%s", s->note);
+    memcpy(row.engine_refs, s->engine_refs, sizeof(row.engine_refs));
     (void)snprintf(row.state, sizeof(row.state), "queued");
     char ts[64];
     dl_now_iso(ts);
@@ -4254,10 +4263,11 @@ static void dl_submit_enqueue(struct dl_submission *s,
 }
 
 static void dl_submit(const struct zcl_command_request *req,
-                      bool sender_checked,
+                      bool sender_checked, const char *refs,
                       struct zcl_command_reply *reply)
 {
     struct dl_submission s = {0};
+    if (refs) (void)snprintf(s.engine_refs, sizeof(s.engine_refs), "%s", refs);
     const struct json_value *flag = json_get(req->input, "qualify");
     bool qualify = flag && flag->type == JSON_BOOL && flag->val.b;
     if (!dl_submit_initial(req, sender_checked, qualify, &s, reply)) return;
@@ -5242,6 +5252,7 @@ static bool dl_push_outcome_row(struct json_value *arr,
     json_set_object(&item);
     ok = json_push_kv_int(&item, "seq", r->seq) &&
          dl_push_outcome_times(&item, r) &&
+         dl_engine_refs_render(&item, r->engine_refs) &&
          json_push_kv_str(&item, "tip", r->tip) &&
          json_push_kv_str(&item, "state", r->state) &&
          dl_push_fence_disposition(&item, r) &&
@@ -16660,7 +16671,7 @@ static void dl_handle(const struct zcl_command_request *request,
     }
     if (dl_hold_action(action, request, reply)) return;
     if (strcmp(action, "submit") == 0) {
-        dl_submit(request, false, reply);
+        dl_submit(request, false, NULL, reply);
         return;
     }
     if (strcmp(action, "fence_replace") == 0) {
@@ -16769,18 +16780,18 @@ void zcl_native_dev_land_submit_received(const struct zcl_command_request *reque
                 "request.input was missing");
         return;
     }
-    dl_submit(request, true, reply);
+    dl_submit(request, true, NULL, reply);
 }
 
 /* The CLI-equivalent submit for tools/command/native_dev_land_plan.c: the same
  * checks and the same precheck as `dev land submit`, with the next step named
  * on a refusal, reached without the verb dispatch of the shared handler. */
 void zcl_native_dev_land_submit_local(const struct zcl_command_request *request,
-                                      struct zcl_command_reply *reply)
+                                      const char *refs, struct zcl_command_reply *reply)
 {
     if (!reply)
         return;
-    dl_submit(request, false, reply);
+    dl_submit(request, false, refs, reply);
     if (reply->exit_code != ZCL_COMMAND_EXIT_OK && reply->error.code[0] &&
         !reply->error.next_action[0]) {
         char step[sizeof(reply->error.next_action)];

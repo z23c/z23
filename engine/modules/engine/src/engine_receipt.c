@@ -757,12 +757,40 @@ static bool verify_orphan_head_pin(const char *path,
     return true;              /* no file is an empty chain, not a broken one */
 }
 
+struct attempt_lookup {
+    const char *id, *kind, *review_head;
+    unsigned hits;
+    struct engine_attempt_ref ref;
+};
+
+static const char *receipt_text(const struct json_value *doc, const char *key)
+{
+    const struct json_value *value = json_get(doc, key);
+    return value && value->type == JSON_STR ? json_get_str(value) : "";
+}
+
+static void match_attempt(struct attempt_lookup *lookup, const struct json_value *doc,
+                          const char *hash)
+{
+    if (!lookup || strcmp(receipt_text(doc, "attempt_id"), lookup->id)) return;
+    if (lookup->hits < 2) lookup->hits++;
+    const char *task = receipt_text(doc, "task_sha3");
+    if (strcmp(receipt_text(doc, "schema"), ENGINE_RECEIPT_SCHEMA) ||
+        strcmp(receipt_text(doc, "kind"), lookup->kind) ||
+        !engine_receipt_attempt_id_valid(task)) return;
+    if (lookup->review_head && strcmp(receipt_text(doc, "worktree_head"), lookup->review_head))
+        return;
+    memcpy(lookup->ref.task_sha3, task, 65);
+    memcpy(lookup->ref.receipt_sha3, hash, 65);
+}
+
 /* One chainlog line: newline-terminated, a JSON object, and carrying the
  * prev_sha3 the previous line hashed to. Returns false with the report's
  * first_bad_line/why filled the first time a line does not hold, and
  * otherwise advances `expect` and the record count. */
 static bool verify_chain_line(char *line, uint64_t lineno, char *expect,
-                              struct engine_receipt_chain_report *report)
+                              struct engine_receipt_chain_report *report,
+                              struct attempt_lookup *lookup)
 {
     size_t n = strlen(line);
     if (n == 0 || line[n - 1] != '\n') {
@@ -787,8 +815,8 @@ static bool verify_chain_line(char *line, uint64_t lineno, char *expect,
     const struct json_value *pv = json_get(&doc, "prev_sha3");
     const char *ps = (pv && pv->type == JSON_STR) ? json_get_str(pv) : NULL;
     const bool linked = ps && strcmp(ps, expect) == 0;
-    json_free(&doc);
     if (!linked) {
+        json_free(&doc);
         report->first_bad_line = lineno;
         (void)snprintf(report->why, sizeof(report->why),
                        "line %llu carries the wrong prev_sha3: an earlier "
@@ -797,6 +825,8 @@ static bool verify_chain_line(char *line, uint64_t lineno, char *expect,
         return false;
     }
     sha3_hex(line, n, expect);
+    match_attempt(lookup, &doc, expect);
+    json_free(&doc);
     (void)snprintf(report->head_sha3, sizeof(report->head_sha3), "%s", expect);
     report->records++;
     return true;
@@ -839,8 +869,8 @@ static bool verify_pinned_head(const char *path,
     return ok;
 }
 
-bool engine_receipt_verify_chain(const char *path,
-                                 struct engine_receipt_chain_report *report)
+static bool verify_chain(const char *path, struct engine_receipt_chain_report *report,
+                         struct attempt_lookup *lookup)
 {
     if (!report)
         LOG_FAIL("engine_receipt", "verify needs a report to fill");
@@ -875,7 +905,7 @@ bool engine_receipt_verify_chain(const char *path,
     bool ok = true;
     while (ok && fgets(line, (int)sizeof(line), f)) {
         lineno++;
-        ok = verify_chain_line(line, lineno, expect, report);
+        ok = verify_chain_line(line, lineno, expect, report, lookup);
     }
     if (ok && ferror(f)) {
         report->first_bad_line = lineno + 1u;
@@ -895,4 +925,23 @@ bool engine_receipt_verify_chain(const char *path,
         LOG_WARN("engine_receipt", "cannot close %s after verify: %s", path,
                  strerror(errno));
     return ok;
+}
+
+bool engine_receipt_verify_chain(const char *path, struct engine_receipt_chain_report *report)
+{
+    return verify_chain(path, report, NULL);
+}
+
+bool engine_receipt_find_attempt(const char *path, const char *id, const char *kind,
+                                 const char *review_head, struct engine_attempt_ref *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!id || !engine_receipt_attempt_id_valid(id) || !kind) return false;
+    struct engine_receipt_chain_report report;
+    struct attempt_lookup lookup = { .id = id, .kind = kind, .review_head = review_head };
+    if (!verify_chain(path, &report, &lookup) || lookup.hits != 1 ||
+        !lookup.ref.receipt_sha3[0]) return false;
+    *out = lookup.ref;
+    return true;
 }

@@ -252,4 +252,13 @@ struct engine_receipt_chain_report {
 bool engine_receipt_verify_chain(const char *path,
                                  struct engine_receipt_chain_report *report);
 
+/* Resolve exactly one owner attempt in a verified pinned chain. The record
+ * must match kind and, when given, the review's starting commit. */
+struct engine_attempt_ref {
+    char task_sha3[65];
+    char receipt_sha3[65];
+};
+bool engine_receipt_find_attempt(const char *path, const char *id, const char *kind,
+                                 const char *review_head, struct engine_attempt_ref *out);
+
 #endif /* ZCL_ENGINE_RECEIPT_H */

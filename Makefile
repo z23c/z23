@@ -15310,6 +15310,13 @@ ifeq ($(ZCL_HOST_WINDOWS),)
 LOOP_TICK_BIN = $(BIN_DIR)/z23-loop-tick
 LOOP_TICK_SRCS = tools/loop_tick.c tools/loop_tick_gate.c 	platform/modules/json/src/json.c 	platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c 	platform/modules/base/src/cleanse.c 	platform/modules/base/src/log_level.c 	platform/modules/base/src/result.c 	platform/modules/base/src/safe_alloc.c 	platform/modules/platform/src/clock.c 	platform/modules/platform/src/os_proc.c	platform/modules/platform/src/rng.c
 LOOP_TICK_INCLUDES = -Iplatform/modules/base/include -Iplatform/modules/json/include 	-Iplatform/modules/platform/include -Iplatform/modules/util/include
+LOOP_TICK_SRCS += engine/modules/engine/src/engine_receipt.c \
+    engine/modules/engine/src/engine_cli.c contexts/commons/packages/zutf8/src/zutf8.c \
+    platform/modules/sha3/src/sha3.c platform/modules/platform/src/private_file.c \
+    platform/modules/platform/src/private_destination.c platform/modules/platform/src/file_metadata.c \
+    platform/modules/platform/src/private_directory.c platform/modules/platform/src/private_acl_internal.c \
+    platform/modules/platform/src/directory_compat.c
+LOOP_TICK_INCLUDES += -Iengine/modules/engine/include -Icontexts/commons/packages/zutf8/include -Iplatform/modules/sha3/include
 .PHONY: loop-tick
 loop-tick: $(LOOP_TICK_BIN)
 $(LOOP_TICK_BIN): $(LOOP_TICK_SRCS) $(SPAWN_BINARY_HEADERS)

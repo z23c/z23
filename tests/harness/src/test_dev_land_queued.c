@@ -1456,6 +1456,73 @@ static bool dlx_plan_refused(const struct dlx_rig *rig, const char *plan_id,
     return ok;
 }
 
+static void dlx_engine_offer(struct dlx_call *c, const struct dlx_rig *rig,
+                             int id, bool plan_first, const char *plan)
+{
+    static struct zcl_command_context ctx;
+    ctx.plan_first = plan_first;
+    char refs[700];
+    snprintf(refs, sizeof(refs), "[{\"role\":\"write\",\"attempt_id\":\"%064x\","
+             "\"task_sha3\":\"%064x\",\"receipt_sha3\":\"%064x\"},"
+             "{\"role\":\"write\",\"attempt_id\":\"%064x\",\"task_sha3\":null,\"receipt_sha3\":null}]",
+             id, 11, 12, 2);
+    dlx_submit(c, rig, rig->tip);
+    c->request.context = &ctx;
+    (void)json_push_kv_str(&c->input, "engine_attempts", refs);
+    if (plan) {
+        (void)json_push_kv_str(&c->input, "plan_id", plan);
+        (void)json_push_kv_bool(&c->input, "confirm", true);
+    }
+    zcl_native_handle_dev_land_submit(&c->request, &c->reply);
+}
+
+static bool dlx_engine_refs_observed(const struct dlx_call *c, const struct dlx_rig *rig)
+{
+    const struct json_value *refs = json_get(&c->reply.data, "engine_attempts");
+    if (!refs || refs->type != JSON_ARR || refs->num_children != 2) return false;
+    const struct json_value *a = json_at(refs, 0), *b = json_at(refs, 1);
+    char original[65];
+    snprintf(original, sizeof(original), "%064x", 1);
+    return !strcmp(dlx_jstr(a, "attempt_id"), original) && !strcmp(dlx_jstr(b, "role"), "write") &&
+           json_is_null(json_get(b, "receipt_sha3")) && !strcmp(dlx_str(c, "tip"), rig->tip) &&
+           dlx_int(c, "seq") == 1;
+}
+
+static int dlx_engine_offer_case(void)
+{
+    int failures = 0;
+    struct dlx_rig rig;
+    struct dlx_call c;
+    char plan[65];
+    TEST("land: exact attempt references survive restart and a competing duplicate") {
+        dlx_isolate("engine_offer");
+        ASSERT(dlx_rig_make(&rig, "engine_offer_rig"));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        dlx_engine_offer(&c, &rig, 2, false, NULL);
+        ASSERT_STR_EQ(dlx_err_code(&c), "BAD_INPUT");
+        dlx_end(&c);
+        dlx_engine_offer(&c, &rig, 1, true, NULL);
+        ASSERT(dlx_ok(&c));
+        snprintf(plan, sizeof(plan), "%s", dlx_str(&c, "plan_id"));
+        dlx_end(&c);
+        dlx_engine_offer(&c, &rig, 3, true, plan);
+        ASSERT_STR_EQ(dlx_err_code(&c), "PLAN_MISMATCH");
+        dlx_end(&c);
+        dlx_engine_offer(&c, &rig, 1, true, plan);
+        ASSERT(dlx_ok(&c) && dlx_engine_refs_observed(&c, &rig));
+        dlx_end(&c);
+        dlx_engine_offer(&c, &rig, 3, false, NULL);
+        ASSERT(json_get_bool(json_get(&c.reply.data, "deduplicated")));
+        ASSERT(dlx_engine_refs_observed(&c, &rig));
+        dlx_end(&c);
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
 int test_dev_land_submit_plan_flow(void)
 {
     int failures = 0;
@@ -1519,7 +1586,7 @@ int test_dev_land_submit_plan_flow(void)
     }
 _test_next:;
     dlx_restore();
-    return failures;
+    return failures + dlx_engine_offer_case();
 }
 #endif
 #endif /* !defined(_WIN32) */

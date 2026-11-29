@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "command/native_command.h"
+#include "native_dev_land_engine.h"
 
 /* Bounded budgets shared with the train module. */
 #define DL_LOG_CAP   (2u * 1024u * 1024u)
@@ -48,6 +49,7 @@ struct dl_row {
     char tip[80];
     char worktree[4096];
     char note[DL_NOTE_MAX + 1];
+    char engine_refs[DL_ENGINE_REFS_CAP];
     char state[16];
     char phase[16];
     long long attempt;
@@ -221,7 +223,7 @@ int dl_git(const char *dir, const char *const *args, char *out, size_t cap,
            int timeout_ms);
 
 /* Queue one tip exactly as the CLI does (native_dev_land.c). */
-void zcl_native_dev_land_submit_local(const struct zcl_command_request *request,
+void zcl_native_dev_land_submit_local(const struct zcl_command_request *request, const char *refs,
                                       struct zcl_command_reply *reply);
 int dl_rebase(const struct dl_dirs *d, struct dl_row *row,
               const char *observed_main, char *why, size_t why_cap);
