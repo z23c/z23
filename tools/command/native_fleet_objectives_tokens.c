@@ -230,13 +230,13 @@ static int64_t tpc_add(int64_t a, int64_t b)
 /* The per-role report's buckets: nine roles (the eight job labels, then
  * "other") by the recorded model family. */
 #define TPC_ROLES 9u
-#define TPC_MODELS 7u
+#define TPC_MODELS 8u
 #define TPC_BUCKETS (TPC_ROLES * TPC_MODELS)
 static const char *const tpc_roles[TPC_ROLES] = {
     "write", "cx", "review", "review1", "review2", "fix", "design", "check",
     "other"};
 static const char *const tpc_models[TPC_MODELS] = {
-    "haiku", "sonnet", "opus", "gpt", "kimi", "glm", "other"};
+    "haiku", "sonnet", "opus", "gpt", "kimi", "glm", "fable", "other"};
 
 /* The role index of an agent's job kind (the label text before ':'). */
 static size_t tpc_role_index(const char *kind)
@@ -257,6 +257,8 @@ static size_t tpc_model_index(const char *model)
             return i;
     const char *slash = strrchr(model, '/');
     const char *name = slash ? slash + 1 : model;
+    if (strncmp(name, "claude-fable", sizeof("claude-fable") - 1u) == 0)
+        name += sizeof("claude-") - 1u;
     for (size_t i = 3u; i + 1u < TPC_MODELS; i++) {
         size_t n = strlen(tpc_models[i]);
         if (strncmp(name, tpc_models[i], n) == 0 &&
