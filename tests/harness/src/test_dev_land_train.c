@@ -1189,6 +1189,47 @@ _test_next:;
     return failures;
 }
 
+/* A started proof request writes its stub detail to that attempt's log
+ * before the step returns "started" (the count used by dlx_tr_drain). */
+static int dlx_tr_proof_log_count(const char *path)
+{
+    char line[2048];
+    int count = 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f))
+        count += strncmp(line, "proof stub: ", 12) == 0;
+    bool ok = !ferror(f);
+    return fclose(f) == 0 && ok ? count : -1;
+}
+
+static int dlx_tr_proof_count(void)
+{
+    char land[1200], dir[1400], path[1700];
+    long long seq, attempt;
+    int count = 0;
+    dlx_landdir(land, sizeof(land));
+    if (snprintf(dir, sizeof(dir), "%s/logs", land) >= (int)sizeof(dir))
+        return -1;
+    DIR *d = opendir(dir);
+    if (!d)
+        return -1;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        int used = 0;
+        if (sscanf(e->d_name, "land-%lld-a%lld.log%n", &seq, &attempt,
+                   &used) != 2 || !used || e->d_name[used])
+            continue;
+        if (snprintf(path, sizeof(path), "%s/%s", dir, e->d_name) >=
+            (int)sizeof(path)) { count = -1; break; }
+        int n = dlx_tr_proof_log_count(path);
+        if (n < 0) { count = -1; break; }
+        count += n;
+    }
+    return closedir(d) == 0 ? count : -1;
+}
+
 static int dlx_tr_observation_count(void)
 {
     int count = 0;
@@ -1303,8 +1344,10 @@ static int test_dev_land_train_observe_once(void)
             ASSERT_EQ(strlen(signature), 128);
             ASSERT(dlx_tr_receipt_verifies(seq));
         }
+        int proofs = dlx_tr_proof_count();
         int observations = dlx_tr_observation_count();
-        printf("[fresh_observations=%d] ", observations);
+        printf("[proofs=%d] [fresh_observations=%d] ", proofs, observations);
+        ASSERT_EQ(proofs, 1);
         ASSERT_EQ(observations, 1);
         ASSERT_EQ(dl_observation_test_count() - before, 1);
         PASS();
