@@ -938,6 +938,132 @@ _test_next:;
     "\"input_tokens\":200,\"cached_input_tokens\":160,\"output_tokens\":20," \
     "\"reasoning_output_tokens\":4"
 
+#define DVX_CODEX_RESPONSE(id, counters) \
+    "{\"timestamp\":\"2026-10-08T07:48:57.820Z\",\"type\":\"token_usage_record\"," \
+    "\"payload\":{\"thread_id\":\"generation-a\",\"session_id\":\"generation-a\",\"response_id\":\"" id "\"," \
+    "\"usage\":{" counters "},\"turn_token_usage\":{\"input_tokens\":999999}}}\n"
+
+static int dvx_codex_responses(const char *root, const char *ledger)
+{
+    int failures = 0;
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s/codex-response.jsonl", root);
+    struct dvx_call c;
+    dvx_usage_call(&c, ledger, path, NULL);
+    TEST("usage: Codex responses count once and replace overlapping checkpoints") {
+        ASSERT(dvx_write(root, "codex-response.jsonl",
+            DVX_CODEX_META("account-a", "generation-a")
+            DVX_CODEX_COUNT("20", DVX_CODEX_TWO)
+            DVX_CODEX_RESPONSE("response-a", DVX_CODEX_ONE)
+            DVX_CODEX_RESPONSE("response-a", DVX_CODEX_ONE)
+            DVX_CODEX_RESPONSE("response-b", DVX_CODEX_ONE)));
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        const struct json_value *m = dvx_usage_model(&c, "codex", "");
+        ASSERT(m != NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(m, "counter_semantics")), "response_usage");
+        ASSERT_EQ(dvx_entry_int(m, "requests"), 2);
+        ASSERT_EQ(dvx_entry_int(m, "input_tokens"), 200);
+        ASSERT_EQ(dvx_entry_int(m, "cache_read_tokens"), 160);
+        ASSERT_EQ(dvx_entry_int(m, "uncached_input_tokens"), 40);
+        ASSERT_EQ(dvx_entry_int(m, "output_tokens"), 20);
+        ASSERT_EQ(dvx_entry_int(dvx_usage(&c), "duplicate_lines"), 1);
+        ASSERT_EQ(dvx_entry_int(dvx_usage(&c), "codex_snapshots_suppressed"), 1);
+        dvx_end(&c);
+        dvx_usage_call(&c, ledger, path, NULL);
+        ASSERT(dvx_write(root, "codex-response.jsonl",
+            DVX_CODEX_META("account-a", "generation-a")
+            DVX_CODEX_RESPONSE("response-a", DVX_CODEX_ONE)
+            DVX_CODEX_RESPONSE("response-a", DVX_CODEX_TWO)));
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "USAGE_CONFLICT");
+        PASS();
+    } _test_next:;
+    dvx_end(&c);
+    return failures;
+}
+
+static int dvx_codex_child_responses(const char *root, const char *ledger)
+{
+    int failures = 0;
+    char path[1024];
+    (void)snprintf(path, sizeof(path), "%s/codex-child-response.jsonl", root);
+    struct dvx_call c;
+    dvx_usage_call(&c, ledger, path, NULL);
+    TEST("usage: Codex child response is counted only with matching lineage") {
+        static const char meta[] =
+            "{\"type\":\"session_meta\",\"payload\":{\"creator_account_id\":\"a\","
+            "\"id\":\"child\",\"session_id\":\"parent\",\"parent_thread_id\":\"parent\"}}\n";
+        static const char record[] =
+            "{\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"child\","
+            "\"session_id\":\"parent\",\"response_id\":\"r1\",\"usage\":{" DVX_CODEX_ONE "}}}\n";
+        char text[2048];
+        (void)snprintf(text, sizeof(text), "%s%s%s%s", meta,
+                       DVX_CODEX_COUNT("20", DVX_CODEX_TWO), record, record);
+        ASSERT(dvx_write(root, "codex-child-response.jsonl", text));
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        const struct json_value *m = dvx_usage_model(&c, "codex", "");
+        ASSERT(m != NULL);
+        ASSERT_EQ(dvx_entry_int(m, "requests"), 1);
+        ASSERT_EQ(dvx_entry_int(m, "input_tokens"), 100);
+        ASSERT_EQ(dvx_entry_int(dvx_usage(&c), "codex_snapshots_suppressed"), 1);
+        dvx_end(&c);
+        dvx_usage_call(&c, ledger, path, NULL);
+        (void)snprintf(text, sizeof(text), "%s%s", meta,
+            "{\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"wrong\","
+            "\"session_id\":\"parent\",\"response_id\":\"r1\",\"usage\":{" DVX_CODEX_ONE "}}}\n");
+        ASSERT(dvx_write(root, "codex-child-response.jsonl", text));
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "USAGE_CONFLICT");
+        dvx_end(&c);
+        dvx_usage_call(&c, ledger, path, NULL);
+        (void)snprintf(text, sizeof(text), "%s%s",
+            "{\"type\":\"session_meta\",\"payload\":{\"creator_account_id\":\"a\","
+            "\"id\":\"child\",\"session_id\":\"parent\",\"parent_thread_id\":\"other\"}}\n",
+            record);
+        ASSERT(dvx_write(root, "codex-child-response.jsonl", text));
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "USAGE_CONFLICT");
+        PASS();
+    } _test_next:;
+    dvx_end(&c);
+    return failures;
+}
+
+static int dvx_codex_mixed_scope(const char *root, const char *ledger)
+{
+    int failures = 0;
+    char dir[1024];
+    (void)snprintf(dir, sizeof(dir), "%s/codex-mixed-scope", root);
+    struct dvx_call c;
+    dvx_usage_call(&c, ledger, dir, NULL);
+    TEST("usage: child responses suppress parent cumulative scope but not conflicts") {
+        ASSERT(dvx_mkdir(dir));
+        ASSERT(dvx_write(dir, "parent.jsonl", DVX_CODEX_META("a", "parent")
+                         DVX_CODEX_COUNT("20", DVX_CODEX_TWO)));
+        ASSERT(dvx_write(dir, "child.jsonl",
+            "{\"type\":\"session_meta\",\"payload\":{\"creator_account_id\":\"a\","
+            "\"id\":\"child\",\"session_id\":\"parent\",\"parent_thread_id\":\"parent\"}}\n"
+            "{\"type\":\"token_usage_record\",\"payload\":{\"thread_id\":\"child\","
+            "\"session_id\":\"parent\",\"response_id\":\"r1\",\"usage\":{" DVX_CODEX_ONE "}}}\n"));
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        const struct json_value *m = dvx_usage_model(&c, "codex", "");
+        ASSERT(m != NULL);
+        ASSERT_EQ(dvx_entry_int(m, "requests"), 1);
+        ASSERT_EQ(dvx_entry_int(m, "input_tokens"), 100);
+        ASSERT_EQ(dvx_entry_int(dvx_usage(&c), "codex_snapshots_suppressed"), 1);
+        dvx_end(&c);
+        dvx_usage_call(&c, ledger, dir, NULL);
+        ASSERT(dvx_write(dir, "parent.jsonl", DVX_CODEX_META("a", "parent")
+            DVX_CODEX_COUNT("20", DVX_CODEX_TWO)
+            DVX_CODEX_COUNT("20", DVX_CODEX_ONE)));
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "USAGE_CONFLICT");
+        PASS();
+    } _test_next:;
+    dvx_end(&c);
+    return failures;
+}
+
 static int dvx_codex_snapshots(const char *root, const char *ledger)
 {
     int failures = 0;
@@ -2186,6 +2312,9 @@ int test_devagent_outcomes(void)
 
     failures += dvx_usage_checks(root, ledger);
     failures += dvx_codex_snapshots(root, ledger);
+    failures += dvx_codex_responses(root, ledger);
+    failures += dvx_codex_child_responses(root, ledger);
+    failures += dvx_codex_mixed_scope(root, ledger);
     failures += dvx_codex_namespaces(root, ledger);
     failures += dvx_codex_refusals(root, ledger);
     failures += dvx_codex_nul_metadata(root, ledger);
