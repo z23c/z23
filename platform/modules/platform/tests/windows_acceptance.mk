@@ -535,6 +535,7 @@ ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_LIBS := -luser32 -lgdi32 -lshell32 -lw
 ZCL_WINDOWS_ACCEPTANCE_headless_run_SOURCES := \
 	tools/dev/windows_headless_run.c \
 	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_headless_run_LIBDEPS := tools/dev/windows_tool_argv.h
 ZCL_WINDOWS_ACCEPTANCE_headless_run_FLAGS := -municode
 ZCL_WINDOWS_ACCEPTANCE_hotswap_elf_probe_refusal_SOURCES := \
 	tests/harness/src/hotswap_elf_probe_refusal_acceptance.c \
