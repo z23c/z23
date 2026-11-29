@@ -1824,9 +1824,9 @@ int test_devagent_outcomes(void)
 
     TEST("outcomes: missing and invalid completion counters remain unknown") {
         const char *rows =
-            "{\"model\":\"mixed\",\"completion_tokens\":0}\n"
-            "{\"model\":\"mixed\",\"completion_tokens\":7}\n"
-            "{\"model\":\"mixed\"}\n"
+            "{\"model\":\"mixed\",\"verdict\":\"PASS\",\"completion_tokens\":0}\n"
+            "{\"model\":\"mixed\",\"verdict\":\"FAIL\",\"completion_tokens\":7}\n"
+            "{\"model\":\"mixed\",\"verdict\":\"TIMEOUT\"}\n"
             "{\"model\":\"mixed\",\"completion_tokens\":-1}\n"
             "{\"model\":\"mixed\",\"completion_tokens\":1.5}\n"
             "{\"model\":\"mixed\",\"completion_tokens\":\"4\"}\n"
@@ -1849,6 +1849,19 @@ int test_devagent_outcomes(void)
         ASSERT(zero_total != NULL && zero_total->type == JSON_INT);
         ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_total"), 0);
         ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_reported"), 1);
+        const struct json_value *costs = json_get(mixed, "receipt_cost_by_verdict");
+        ASSERT(costs != NULL && costs->type == JSON_OBJ);
+        const struct json_value *pass = json_get(costs, "PASS");
+        const struct json_value *fail = json_get(costs, "FAIL");
+        const struct json_value *timeout = json_get(costs, "TIMEOUT");
+        ASSERT(pass && fail && timeout);
+        ASSERT_EQ(dvx_entry_int(pass, "attempts_reporting_tokens"), 1);
+        ASSERT_EQ(dvx_entry_int(pass, "reported_completion_tokens"), 0);
+        ASSERT_EQ(dvx_entry_int(fail, "reported_completion_tokens"), 7);
+        ASSERT_EQ(dvx_entry_int(timeout, "attempts"), 1);
+        ASSERT_EQ(dvx_entry_int(timeout, "attempts_reporting_tokens"), 0);
+        const struct json_value *missing_cost = json_get(timeout, "reported_completion_tokens");
+        ASSERT(missing_cost && missing_cost->type == JSON_NULL);
         const struct json_value *total = json_get(unknown, "completion_tokens_total");
         ASSERT(total != NULL && total->type == JSON_NULL);
         ASSERT_EQ(dvx_entry_int(unknown, "completion_tokens_reported"), 0);
