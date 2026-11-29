@@ -15,8 +15,8 @@ static inline bool research_block_egress(const struct chain_params *params,
                                          struct byte_stream *out)
 {
     const struct chain_research_descriptor *profile =
-        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    if (!profile || chain_research_profile_current() != profile ||
+        chain_research_profile_current();
+    if (!profile || !params ||
         params != profile->chain || !block || !out ||
         block->header.nSolutionSize > MAX_SOLUTION_SIZE ||
         block->num_vtx > MAX_BLOCK_TRANSACTIONS ||
