@@ -29,10 +29,17 @@ $(desktop_image): $(app_objects) $(APP_OUT)/libz23gui.a
 	$(CC) $(LDFLAGS) $^ $(desktop_libs) $(LDLIBS) -o $@
 
 # Link only the modules the application references, including transitive dependencies.
-$(APP_OUT)/libz23gui.a: $(desktop_objects) $(GUI_DIR)/gui.mk
+$(APP_OUT)/libz23gui.a: $(desktop_objects) $(APP_OUT)/gui-sources.list
 	$(RM) $@.tmp
 	$(AR) rcs $@.tmp $(desktop_objects)
 	mv $@.tmp $@
+
+# Removing a wildcard-matched source must also evict its member from the archive.
+.PHONY: check-gui-sources
+$(APP_OUT)/gui-sources.list: check-gui-sources
+	@mkdir -p $(dir $@)
+	@printf '%s\n' $(desktop_sources) >$@.tmp
+	@if cmp -s $@.tmp $@; then $(RM) $@.tmp; else mv $@.tmp $@; fi
 
 $(APP_OUT)/obj/%.o: %.c $(MAKEFILE_LIST)
 	@mkdir -p $(dir $@)
