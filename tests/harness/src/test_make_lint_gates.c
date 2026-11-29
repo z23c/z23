@@ -124,15 +124,16 @@ static const char build_needs_fixture_setup[] =
     "\t@PROFILE=$(profile) sh ./helper $@\n"
     "dev-proof-producer z23-dev zclassic23-dev: shared\n"
     "\t@PROFILE=$(profile) sh ./helper $@\n"
-    ".PHONY: z23 zclassic23\n"
+    ".PHONY: z23 zclassic23 z23_ironwood_template_worker\n"
     "z23: shared\n\t@PROFILE=$(profile) sh ./helper z23\n"
     "zclassic23: z23\n"
+    "z23_ironwood_template_worker: shared\n\t@PROFILE=$(profile) sh ./helper $@\n"
     "MAKE\n"
     "cat > runner <<'RUNNER'\n"
     "set -eu\n"
     "[ \"$1\" = --list-build-needs ] && [ \"$2\" = --exact=fixture ] || exit 2\n"
     "if [ \"$BUILD_NEEDS_FIXTURE_MODE\" = fanout ]; then for name in a b c d e f; do printf 'fixture-%s path-%s\\n' \"$name\" \"$name\"; done; exit 0; fi\n"
-    "case $BUILD_NEEDS_FIXTURE_MODE in empty) exit 0;; selector) exit 2;; covered*) printf 'dev-bin path-node\\ndev-package-verifier-ensure path-verifier\\n'; exit 0;; ensure-only) printf 'dev-package-verifier-ensure path-verifier\\n'; exit 0;; dev-proof-only) printf 'dev-proof-producer path-proof\\ndev-package-verifier-ensure path-verifier\\n'; exit 0;; dev-*) printf 'dev-proof-producer path-proof\\nz23-dev path-zdev\\nzclassic23-dev path-zclassicdev\\ndev-bin path-node\\ndev-package-verifier-ensure path-verifier\\n'; exit 0;; node-*) printf 'z23 path-public\\nzclassic23 path-alias\\nfixture-a path-a\\n'; exit 0;; overlap|failed|absent|missing-result) ;; *) exit 2;; esac\n"
+    "case $BUILD_NEEDS_FIXTURE_MODE in empty) exit 0;; selector) exit 2;; covered*) printf 'dev-bin path-node\\ndev-package-verifier-ensure path-verifier\\n'; exit 0;; ensure-only) printf 'dev-package-verifier-ensure path-verifier\\n'; exit 0;; dev-proof-only) printf 'dev-proof-producer path-proof\\ndev-package-verifier-ensure path-verifier\\n'; exit 0;; dev-*) printf 'dev-proof-producer path-proof\\nz23-dev path-zdev\\nzclassic23-dev path-zclassicdev\\ndev-bin path-node\\ndev-package-verifier-ensure path-verifier\\n'; exit 0;; worker-only) printf 'z23_ironwood_template_worker path-worker\\n'; exit 0;; worker-overlap) printf 'z23_ironwood_template_worker path-worker\\nfixture-a path-a\\n'; exit 0;; node-fixture*) printf 'z23_ironwood_template_worker path-worker\\nz23 path-public\\nfixture-a path-a\\n'; exit 0;; node-*) printf 'z23 path-public\\nzclassic23 path-alias\\nfixture-a path-a\\n'; exit 0;; overlap|failed|absent|missing-result) ;; *) exit 2;; esac\n"
     "printf 'fixture-a path-a\\nfixture-b path-b\\n'\n"
     "RUNNER\n";
 
@@ -141,16 +142,20 @@ static const char build_needs_fixture_helper[] =
     "set -eu\n"
     "[ \"${ZCL_CHECKOUT_LOCK_HELD:-}\" = 1 ]\n"
     "case ${BUILD_NEEDS_EXPECT_JOBS:-}:$MAKEFLAGS in 1:*|*jobserver*) ;; *) echo missing-jobserver >&2; exit 3;; esac\n"
-    "case $1:$PROFILE in fixture-a:a) path=path-a;; fixture-b:b) path=path-b;; fixture-[cdef]:none) path=path-${1#fixture-};; dev-bin:none) path=path-node;; dev-proof-producer:none) path=path-proof;; z23-dev:none) path=path-zdev;; zclassic23-dev:none) path=path-zclassicdev;; dev-package-verifier-ensure:none) path=path-verifier;; z23:none) path=path-public;; *) echo wrong-profile >&2; exit 3;; esac\n"
+    "case $1:$PROFILE in fixture-a:a) path=path-a;; fixture-b:b) path=path-b;; fixture-[cdef]:none) path=path-${1#fixture-};; dev-bin:none) path=path-node;; dev-proof-producer:none) path=path-proof;; z23-dev:none) path=path-zdev;; zclassic23-dev:none) path=path-zclassicdev;; dev-package-verifier-ensure:none) path=path-verifier;; z23:none) path=path-public;; z23_ironwood_template_worker:none) path=path-worker;; *) echo wrong-profile >&2; exit 3;; esac\n"
     "echo \"$1\" >> count; touch \"$1\"\n"
     "case $1 in dev-bin|dev-proof-producer|z23-dev|zclassic23-dev) echo \"$1\" >> dev-producers; case $BUILD_NEEDS_FIXTURE_MODE in dev-producer-fail) exit 5;; esac;; esac\n"
     "case $1:$BUILD_NEEDS_FIXTURE_MODE in dev-bin:dev-*) touch path-proof path-zdev; [ \"$BUILD_NEEDS_FIXTURE_MODE\" = dev-missing ] || touch path-zclassicdev; touch restart-done;; esac\n"
     "if [ \"$1\" = z23 ]; then\n"
     "  exec 8>node-lock; flock -n 8 || { echo overlapping-node-producer >&2; exit 9; }\n"
     "  echo node >> node-producers\n"
+    "  case $BUILD_NEEDS_FIXTURE_MODE in node-fixture*) for i in $(seq 1 100); do [ ! -e other-start ] || break; sleep 0.05; done; [ -e other-start ] || exit 9;; esac\n"
     "  case $BUILD_NEEDS_FIXTURE_MODE in node-producer-fail) exit 5;; node-public-absent) touch path-alias; exit 0;; node-alias-absent) touch path-public; exit 0;; esac\n"
-    "  touch path-public path-alias; exit 0\n"
+    "  touch path-public path-alias node-done; exit 0\n"
     "fi\n"
+    "if [ \"$1\" = z23_ironwood_template_worker ]; then case $BUILD_NEEDS_FIXTURE_MODE in node-fixture*) [ -e node-done ] || exit 9;; esac; exec 8>node-lock; flock -n 8 || exit 9; [ \"$BUILD_NEEDS_FIXTURE_MODE\" != node-fixture-fail ] || exit 5; fi\n"
+    "if [ \"$BUILD_NEEDS_FIXTURE_MODE\" = worker-overlap ]; then case $1 in z23_ironwood_template_worker) touch worker-start; other=other-start;; fixture-a) touch other-start; other=worker-start;; *) other=;; esac; if [ -n \"$other\" ]; then for i in $(seq 1 100); do [ ! -e \"$other\" ] || break; sleep 0.05; done; [ -e \"$other\" ] || exit 9; fi; fi\n"
+    "case $BUILD_NEEDS_FIXTURE_MODE:$1 in node-fixture*:fixture-a) touch other-start;; esac\n"
     "case $BUILD_NEEDS_FIXTURE_MODE:$1 in covered-dev-fail:dev-bin) exit 5;; covered-fail:dev-package-verifier-ensure) exit 5;; covered-absent:dev-package-verifier-ensure) exit 0;; esac\n"
     "case $1 in dev-bin|dev-proof-producer) touch producer-done;; dev-package-verifier-ensure) case $BUILD_NEEDS_FIXTURE_MODE in covered*|dev-*) [ -e producer-done ];; esac;; esac\n"
     "case $BUILD_NEEDS_FIXTURE_MODE:$1 in failed:fixture-a) exit 5;; absent:fixture-a) exit 0;; esac\n"
@@ -178,9 +183,9 @@ static const char build_needs_fixture_wrapper[] =
     "chmod +x build_need\n";
 
 static const char build_needs_fixture_cases[] =
-    "for mode in overlap failed absent empty selector covered covered-fail covered-absent covered-dev-fail ensure-only node-aliases node-producer-fail node-public-absent node-alias-absent missing-result dev-proof-only dev-mixed dev-missing dev-producer-fail; do\n"
+    "for mode in overlap failed absent empty selector covered covered-fail covered-absent covered-dev-fail ensure-only worker-only worker-overlap node-fixture node-fixture-fail node-aliases node-producer-fail node-public-absent node-alias-absent missing-result dev-proof-only dev-mixed dev-missing dev-producer-fail; do\n"
     "  stage=reset\n"
-    "  rm -f count shared fixture-a fixture-b path-a path-b dispatchers phases dev-bin dev-package-verifier-ensure path-node path-verifier producer-done z23 path-public path-alias node-producers node-lock dev-proof-producer z23-dev zclassic23-dev path-proof path-zdev path-zclassicdev dev-producers restart-done\n"
+    "  rm -f count shared fixture-a fixture-b path-a path-b dispatchers phases dev-bin dev-package-verifier-ensure path-node path-verifier producer-done z23 path-public path-alias node-producers node-lock dev-proof-producer z23-dev zclassic23-dev path-proof path-zdev path-zclassicdev dev-producers restart-done path-worker node-done worker-start other-start z23_ironwood_template_worker\n"
     "  case $mode in node-producer-fail) touch path-public path-alias;; dev-producer-fail) touch path-proof path-zdev path-zclassicdev path-node;; esac\n"
     "  rc=0; stage=dispatch\n"
     "  BUILD_NEEDS_FIXTURE_MODE=\"$mode\" \"$1/build/bin/checkout-lock\" foreground \"$2/lock\" -- make -j2 --no-print-directory run > log 2>&1 || rc=$?\n"
@@ -196,17 +201,24 @@ static const char build_needs_fixture_cases[] =
     "    covered-fail|covered-absent) [ \"$rc\" != 0 ]; grep -q 'FAIL test_need_unbuildable_dev-package-verifier-ensure' log; [ -e path-node ];;\n"
     "    covered-dev-fail) [ \"$rc\" != 0 ]; grep -q 'FAIL test_need_unbuildable_dev-bin' log; [ ! -e dev-package-verifier-ensure ];;\n"
     "    ensure-only) [ \"$rc\" = 0 ]; [ -e path-verifier ]; [ ! -e dev-bin ];;\n"
+    "    worker-only) [ \"$rc\" = 0 ]; [ -e path-worker ];;\n"
+    "    worker-overlap) [ \"$rc\" = 0 ]; [ -e worker-start ] && [ -e other-start ];;\n"
+    "    node-fixture) [ \"$rc\" = 0 ]; [ -e path-worker ] && [ -e node-done ];;\n"
+    "    node-fixture-fail) [ \"$rc\" != 0 ]; grep -q 'FAIL test_need_unbuildable_z23_ironwood_template_worker' log; [ -e node-done ];;\n"
     "    node-aliases) [ \"$rc\" = 0 ]; [ -e path-public ] && [ -e path-alias ];;\n"
     "    node-producer-fail) [ \"$rc\" != 0 ]; grep -q 'FAIL test_need_unbuildable_z23:' log; grep -q 'FAIL test_need_unbuildable_zclassic23:' log;;\n"
     "    node-public-absent) [ \"$rc\" != 0 ]; grep -q 'FAIL test_need_unbuildable_z23:' log; [ -e path-alias ];;\n"
     "    node-alias-absent) [ \"$rc\" != 0 ]; grep -q 'FAIL test_need_unbuildable_zclassic23:' log; [ -e path-public ];;\n"
+;
+
+static const char build_needs_fixture_cases_rest[] =
     "    dev-proof-only) [ \"$rc\" = 0 ]; grep -qx dev-proof-producer dev-producers; [ ! -e restart-done ]; [ -e path-verifier ];;\n"
     "    dev-mixed) [ \"$rc\" = 0 ]; grep -qx dev-bin dev-producers; [ -e restart-done ] && [ -e path-verifier ];;\n"
     "    dev-missing) [ \"$rc\" != 0 ]; grep -q 'FAIL test_need_unbuildable_zclassic23-dev:' log; [ ! -e path-verifier ];;\n"
     "    dev-producer-fail) [ \"$rc\" != 0 ]; for alias in dev-proof-producer z23-dev zclassic23-dev dev-bin; do grep -q \"FAIL test_need_unbuildable_$alias:\" log; done; [ ! -e path-verifier ];;\n"
     "  esac\n"
     "  case $mode in dev-*) stage=single-dev-producer; [ \"$(wc -l < dev-producers)\" -eq 1 ];; esac\n"
-    "  case $mode in node-*)\n"
+    "  case $mode in node-fixture*) stage=node-fixture; [ -e path-a ]; grep -qx z23_ironwood_template_worker phases;; node-*)\n"
     "    stage=single-node-producer; [ \"$(wc -l < node-producers)\" -eq 1 ]\n"
     "    [ -e path-a ]; [ \"$(wc -l < dispatchers)\" -eq 2 ]\n"
     "    [ \"$(sort -u dispatchers | wc -l)\" -eq 2 ]\n"
@@ -246,6 +258,7 @@ static const char build_needs_fixture_parallel[] =
 static_assert(sizeof(build_needs_fixture_setup) <= 4096);
 static_assert(sizeof(build_needs_fixture_helper) <= 4096);
 static_assert(sizeof(build_needs_fixture_cases) <= 4096);
+static_assert(sizeof(build_needs_fixture_cases_rest) <= 4096);
 static_assert(sizeof(build_needs_fixture_wrapper) <= 4096);
 static_assert(sizeof(build_needs_fixture_parallel) <= 4096);
 
@@ -298,7 +311,8 @@ static int t_build_needs_overlap(void)
                 sizeof(build_needs_fixture_helper) +
                 sizeof(build_needs_fixture_wrapper) +
                 sizeof(build_needs_fixture_cases) +
-                sizeof(build_needs_fixture_parallel) - 4];
+                sizeof(build_needs_fixture_cases_rest) +
+                sizeof(build_needs_fixture_parallel) - 5];
     memcpy(script, build_needs_fixture_setup, sizeof(build_needs_fixture_setup) - 1);
     memcpy(script + sizeof(build_needs_fixture_setup) - 1,
            build_needs_fixture_helper, sizeof(build_needs_fixture_helper) - 1);
@@ -307,6 +321,8 @@ static int t_build_needs_overlap(void)
     memcpy(script + sizeof(build_needs_fixture_setup) + sizeof(build_needs_fixture_helper) + sizeof(build_needs_fixture_wrapper) - 3,
            build_needs_fixture_cases, sizeof(build_needs_fixture_cases) - 1);
     memcpy(script + sizeof(build_needs_fixture_setup) + sizeof(build_needs_fixture_helper) + sizeof(build_needs_fixture_wrapper) + sizeof(build_needs_fixture_cases) - 4,
+           build_needs_fixture_cases_rest, sizeof(build_needs_fixture_cases_rest) - 1);
+    memcpy(script + sizeof(build_needs_fixture_setup) + sizeof(build_needs_fixture_helper) + sizeof(build_needs_fixture_wrapper) + sizeof(build_needs_fixture_cases) + sizeof(build_needs_fixture_cases_rest) - 5,
            build_needs_fixture_parallel, sizeof(build_needs_fixture_parallel));
     char fixture[PATH_MAX] = {0};
     struct stat st;

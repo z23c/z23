@@ -5211,13 +5211,14 @@ $(TEST_TSAN_LINK_RSP): $(TEST_TSAN_OBJS)
 # two recursive writers cannot acquire the same unverified compile epoch.
 # z23 and zclassic23 are the same public producer. Dispatch that producer
 # once, concurrently with independent targets, then check every named output.
+# The Ironwood worker waits only for the public node sharing its epoch.
 ZCL_TEST_BUILD_NEEDS = $(if $(ZCL_MAKE_NO_EXEC),: test build needs not listed in a dry run,$(ZCL_TEST_BUILD_NEEDS_RUN))
 ZCL_TEST_BUILD_NEEDS_RUN = needs="$$($(1) --list-build-needs $(2))" || exit 2; \
 	dev_needs="$$(printf '%s\n' "$$needs" | awk '$$1 == "dev-bin" || $$1 == "z23-dev" || $$1 == "zclassic23-dev" || $$1 == "dev-proof-producer"')" || exit 2; \
 	dev_restart="$$(printf '%s\n' "$$dev_needs" | awk '$$1 != "dev-proof-producer" { print 1 }')" || exit 2; \
 	node_needs="$$(printf '%s\n' "$$needs" | awk '$$1 == "z23" || $$1 == "zclassic23"')" || exit 2; \
 	[ -n "$$needs" ] || exit 0; \
-	printf '%s\n' "$$needs" | { ids=; count=0; deferred_path=; node_started=; dev_started=; \
+	printf '%s\n' "$$needs" | { ids=; count=0; deferred_path=; node_started=; dev_started=; node_id=; worker_id=; \
 	mkdir -p build/scratch || exit 2; \
 	work="$$(mktemp -d "$(CURDIR)/build/scratch/test-needs.XXXXXX")" || exit 2; \
 	trap 'status=$$?; rm -rf "$$work"; exit "$$status"' 0; \
@@ -5238,11 +5239,13 @@ ZCL_TEST_BUILD_NEEDS_RUN = needs="$$($(1) --list-build-needs $(2))" || exit 2; \
 	    if [ -n "$$dev_restart" ]; then target=dev-bin; else target=dev-proof-producer; fi; outputs="$$dev_needs";; \
 	    *) outputs="$$target $$path";; esac; \
 	  id="need_$$count"; count=$$((count + 1)); ids="$$ids $$id"; \
+	  case "$$target" in z23) node_id="$$id";; z23_ironwood_template_worker) worker_id="$$id";; esac; \
 	  printf '%s\n' "$$target" > "$$work/$$id.target" && \
 	  printf '%s\n' "$$outputs" > "$$work/$$id.outputs" || exit 2; \
 	done; failed=0; \
 	if [ -n "$$ids" ]; then \
 	  ZCL_TEST_NEED_DIR="$$work" ZCL_TEST_NEED_IDS="$$ids" \
+	  ZCL_TEST_NODE_ID="$$node_id" ZCL_TEST_NODE_WORKER_ID="$$worker_id" \
 	  ZCL_TEST_NEED_MAKEFILE="$(CURDIR)/Makefile" \
 	    $(MAKE) --no-print-directory -f "$(CURDIR)/tools/dev/test-build-needs.mk" MAKE="$(MAKE)" all || failed=1; \
 	  for id in $$ids; do \

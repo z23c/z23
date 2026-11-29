@@ -10,6 +10,13 @@
 .IGNORE: $(ZCL_TEST_NEED_IDS)
 all: $(ZCL_TEST_NEED_IDS)
 
+# These two fixture goals share the node epoch; unrelated goals stay parallel.
+ifneq ($(strip $(ZCL_TEST_NODE_ID)),)
+ifneq ($(strip $(ZCL_TEST_NODE_WORKER_ID)),)
+$(ZCL_TEST_NODE_WORKER_ID): $(ZCL_TEST_NODE_ID)
+endif
+endif
+
 $(ZCL_TEST_NEED_IDS):
 	+@target=$$(cat "$${ZCL_TEST_NEED_DIR}/$@.target") || exit 2; \
 	build_failed=0; \
