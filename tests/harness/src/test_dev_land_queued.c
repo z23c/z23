@@ -1530,7 +1530,8 @@ static bool dlx_attempt_usage_fixture(const char *unit)
     snprintf(chain, sizeof(chain), "%s/%s", stage, ENGINE_RECEIPT_FILENAME);
     struct engine_receipt_invocation inv = {.phase = "dispatch", .result = "ok",
         .prompt_tokens = 0, .completion_tokens = 7, .total_tokens = -1};
-    struct engine_receipt r = {.ts = 1000, .engine = "fixture", .attempt_id = id, .kind = "build",
+    struct engine_receipt r = {.ts = 1000, .engine = "fixture", .requested_model = "fixture",
+        .attempt_id = id, .kind = "build",
         .task_sha3 = task, .invocations = &inv, .invocations_count = 1};
     if (!engine_receipt_append(chain, &r, digest)) return false;
     snprintf(stage, sizeof(stage), "%s/land", unit);
