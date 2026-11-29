@@ -6,6 +6,8 @@
 #include "base/serialize_le.h"
 #include "chain/chainparams.h"
 #include "services/ironwood_instance.h"
+#include "services/ironwood_public_recipient.h"
+#include "base/serialize_le.h"
 #include "services/ironwood_halo2_transcript.h"
 #include "services/ironwood_postnu63.h"
 #include "services/ironwood_ipa.h"
@@ -1205,6 +1207,59 @@ static bool check_recipient_tamper(uint8_t shared[32], const uint8_t *action, ui
     shared[0] ^= 1;
     return !recipient_kdf_open(shared, action, plain);
 }
+static bool check_recipient_construction(const uint8_t shared[32], const uint8_t *action,
+                                         const uint8_t d[11], const uint8_t rseed[32])
+{
+    struct ironwood_public_recipient_note note = {.value = 599985000, .memo = {0xf6}};
+    memcpy(note.diversifier, d, sizeof note.diversifier);
+    memcpy(note.rseed, rseed, sizeof note.rseed);
+    uint8_t ciphertext[580];
+    return ironwood_public_recipient_encrypt(&note, shared, action + 128, ciphertext).ok &&
+           !memcmp(ciphertext, action + 160, sizeof ciphertext);
+}
+
+/* Independent libsodium 1.0.18 oracle: BLAKE2b salt/personal and IETF AEAD,
+ * then SHA-256 over the complete 564-byte ciphertext and 16-byte tag. */
+static bool five_coin_ciphertext_matches(const uint8_t ciphertext[580])
+{
+    struct sha256_ctx hash;
+    uint8_t digest[32];
+    sha256_init(&hash);
+    sha256_write(&hash, ciphertext, 580);
+    sha256_finalize(&hash, digest);
+    return digest_matches(digest, "a53e5943101981102f1a9c5510e306aa00eeff15f416498feae6cf909b2a55d1");
+}
+
+/* Public agreement inputs from orchard 0.16.0 note_encryption test vector 0.
+ * This distinct context is used for the synthetic five-coin plaintext. */
+static bool check_recipient_five_coin_ciphertext(void)
+{
+    uint8_t shared[32], action[820] = {0}, plain[564];
+    struct ironwood_public_recipient_note note = {.value = 500000000, .memo = {0xf6}};
+    note.memo[511] = 0x39;
+    if (!zcl_hex_decode("303c1c3f2bcbb9d8497015a6dfca954ece0d3b6cf10ab9f719eb89199edfe989", shared, 32) ||
+        !zcl_hex_decode("addb47b6ac5dfc16558923d3a8f376095c695c047c4e3266ae676987f7e31381", action + 128, 32) ||
+        !zcl_hex_decode("56e84b1adc9423c3676c04", note.diversifier, sizeof note.diversifier) ||
+        !zcl_hex_decode("bf69b8250c18ef41294ca97993db546c1fe01f7e9c8e36d6a5e29d4e30a73594", note.rseed, 32))
+        return false;
+    if (!ironwood_public_recipient_encrypt(&note, shared, action + 128, action + 160).ok ||
+        !check_recipient_note(shared, action, note.diversifier, note.rseed, plain)) return false;
+    return five_coin_ciphertext_matches(action + 160) && zcl_read_u64_le(plain + 12) == note.value &&
+           !memcmp(plain + 52, note.memo, sizeof note.memo) &&
+           check_recipient_tamper(shared, action, plain);
+}
+
+static bool check_recipient_no_partial_output(void)
+{
+    uint8_t ciphertext[580] = {1}, expected[580] = {1}, shared[32] = {0}, epk[32] = {0};
+    struct ironwood_public_recipient_note note = {0};
+    return !ironwood_public_recipient_encrypt(NULL, shared, epk, ciphertext).ok &&
+           !ironwood_public_recipient_encrypt(&note, NULL, epk, ciphertext).ok &&
+           !ironwood_public_recipient_encrypt(&note, shared, NULL, ciphertext).ok &&
+           !ironwood_public_recipient_encrypt(&note, shared, epk, NULL).ok &&
+           !memcmp(expected, ciphertext, sizeof expected);
+}
+
 static bool check_recipient_fixture(void)
 {
     static const char shared_hex[] = "734a260f5d6989c881b5eafaa3f0ca6c631905bf5e25faf6380d9aa27604de38";
@@ -1220,7 +1275,7 @@ static bool check_recipient_fixture(void)
         !zcl_hex_decode(diversifier_hex, d, sizeof d) || !zcl_hex_decode(rseed_hex, rseed, sizeof rseed) ||
         !check_recipient_wire(&v, &checked)) return false;
     const uint8_t *action = v.ironwood.actions.data + 820;
-    return check_recipient_action(action, epk, cmx, &checked) &&
+    return check_recipient_action(action, epk, cmx, &checked) && check_recipient_construction(shared, action, d, rseed) &&
         check_recipient_note(shared, action, d, rseed, plain) && check_recipient_value(plain) &&
         check_recipient_tamper(shared, action, plain);
 }
@@ -1330,6 +1385,8 @@ static int check_recipient_auth_cases(void)
 {
     int failures = 0;
     if (!check_recipient_fixture()) ++failures;
+    if (!check_recipient_five_coin_ciphertext()) ++failures;
+    if (!check_recipient_no_partial_output()) ++failures;
     if (!check_auth_views()) ++failures;
     return failures;
 }
