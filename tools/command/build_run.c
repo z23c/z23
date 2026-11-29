@@ -182,7 +182,8 @@ static void ba_make_writable(const char *path, int depth)
     DIR *d;
     if (depth > 64 || lstat(path, &sb) != 0 || !S_ISDIR(sb.st_mode))
         return;
-    (void)chmod(path, (sb.st_mode & 07777) | S_IRWXU);
+    if ((sb.st_mode & S_IRWXU) != S_IRWXU)
+        (void)chmod(path, (sb.st_mode & 07777) | S_IRWXU);
     d = opendir(path);
     for (struct dirent *e = d ? readdir(d) : NULL; e; e = readdir(d)) {
         char child[BA_PATH_MAX];

@@ -215,7 +215,9 @@ static int hbt_scope_tests(const struct ba_config *cfg, const char *tmp)
     char job[HBT_PATH];
 
     TEST("host build: a passing job uses the wrapper's scope properties and releases its scratch") {
-        const char *const cmd[] = { "/bin/true", NULL };
+        const char *const cmd[] = { "/bin/sh", "-c",
+            "cd \"$TMPDIR\" && mkdir -p work/package && touch work/package/manifest "
+            "&& chmod 0444 work/package/manifest && chmod 0555 work/package", NULL };
         ASSERT_EQ(hbt_run(cfg, cmd), 0);
         (void)snprintf(path, sizeof(path), "%s/stub.args", tmp);
         ASSERT(hbt_slurp(path, args, sizeof(args)));
