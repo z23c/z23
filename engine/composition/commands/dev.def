@@ -2121,12 +2121,16 @@ ZCL_COMMAND_READY_READ(
     "closing line stating verdicts come from receipts. A malformed ledger "
     "line is counted and skipped, never fatal. With usage_log (a JSONL "
     "file or directory) it also folds per-event model token usage from Muse "
-    "host session logs and Claude Code transcripts, deduplicated by event "
-    "id, keeping unreported counters explicit. It reads only the named "
+    "host logs, Claude transcripts, Codex checkpoints and Kimi SDK step "
+    "completions. A Kimi step UUID deduplicates wire copies; steps carry "
+    "no request count, verified model or billed cost. Unreported counters "
+    "remain explicit. opencode_db reads up to the newest 2048 inserted SQLite "
+    "messages and keeps assistant counters, including unfinished attempts. "
+    "Recorded modelID establishes neither effective model nor request count. It reads only the named "
     "paths and writes nothing.", 32768,
     "agent,outcomes,ledger,model,route,executor,receipt",
     "zcl.agent_outcomes_input.v1", "zcl.agent_outcomes.v1",
-    "ledger,model,since,usage_log", "ledger",
+    "ledger,model,since,usage_log,opencode_db", "ledger",
     "z23 dev agent outcomes --ledger=build/scratch/outcomes.jsonl",
     ZCL_COMMAND_LAYER_DEV, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,

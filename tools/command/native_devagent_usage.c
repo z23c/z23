@@ -45,6 +45,11 @@
  *           are session_cumulative_latest; events count generations and by_hour
  *           assigns the whole snapshot to its observation hour. This is not
  *           interval usage, billed cost, or task attribution.
+ *   kimi    context.append_loop_event carrying step.end with a usage object.
+ *           The SDK event UUID identifies a step completion across wire copies.
+ *           inputOther, output, inputCacheRead and inputCacheCreation stay
+ *           separate. An accompanying usage.record has no event identity and
+ *           repeats these counters. Model, requests and billing are unknown.
  *   uncached_input_tokens is derived per event so both formats compare:
  *   muse/codex input - cache_read, claude input.
  *
@@ -97,6 +102,7 @@
  */
 
 #include "command/native_devagent_usage_internal.h"
+#include "command/native_devagent_opencode.h"
 
 #include "base/safe_alloc.h"
 #include "zutf8/zutf8.h"
@@ -162,9 +168,20 @@ static const char *const dvu_field_names[DVU_NF] = {
     "cache_write_tokens", "reasoning_tokens", "uncached_input_tokens",
 };
 
-enum dvu_format { DVU_MUSE, DVU_CLAUDE, DVU_CODEX };
+enum dvu_format { DVU_MUSE, DVU_CLAUDE, DVU_CODEX, DVU_KIMI, DVU_OPENCODE };
 
-static const char *const dvu_format_names[] = {"muse", "claude", "codex"};
+static const struct {
+    const char *name;
+    const char *counter_semantics;
+    bool input_includes_cache_read;
+    bool reports_requests;
+} dvu_formats[] = {
+    [DVU_MUSE] = {"muse", "event_latest", true, true},
+    [DVU_CLAUDE] = {"claude", "event_latest", false, true},
+    [DVU_CODEX] = {"codex", "session_cumulative_latest", true, false},
+    [DVU_KIMI] = {"kimi", "sdk_step_usage", false, false},
+    [DVU_OPENCODE] = {"opencode", "assistant_message_raw", false, false},
+};
 
 /* One parsed line: pointers into the parsed row, copied on keep. */
 struct dvu_fields {
@@ -448,6 +465,41 @@ static bool dvu_parse_codex(const struct json_value *row, const char *id,
     return true;
 }
 
+/* Kimi Wire emits both a usage.record and a step.end for the same observation.
+ * Only the latter has a stable, copy-independent identifier. */
+static bool dvu_kimi_uuid(const char *id)
+{
+    if (!id || strlen(id) != 36) return false;
+    const char *hex = "0123456789abcdef";
+    return strspn(id, hex) == 8 && id[8] == '-' &&
+           strspn(id + 9, hex) == 4 && id[13] == '-' &&
+           strspn(id + 14, hex) == 4 && id[18] == '-' &&
+           strspn(id + 19, hex) == 4 && id[23] == '-' &&
+           strspn(id + 24, hex) == 12 && strcmp(id, "00000000-0000-0000-0000-000000000000");
+}
+
+static bool dvu_parse_kimi(const struct json_value *row, struct dvu_fields *f)
+{
+    const char *type = dvu_str(row, "type");
+    const struct json_value *ev = dvu_get(row, "event");
+    const char *kind = dvu_str(ev, "type");
+    const struct json_value *u = dvu_get(ev, "usage");
+    if (!type || strcmp(type, "context.append_loop_event") || !kind ||
+        strcmp(kind, "step.end") || !u || u->type != JSON_OBJ) return false;
+    f->format = DVU_KIMI;
+    const char *uuid = dvu_str(ev, "uuid");
+    f->id = dvu_kimi_uuid(uuid) ? uuid : NULL;
+    int64_t ms = dvu_counter(row, "time");
+    f->ordinal = ms;
+    dvu_hour_from_us(ms > 0 && ms <= INT64_MAX / 1000 ? ms * 1000 : 0, f->hour);
+    f->v[DVU_IN] = f->v[DVU_UNCACHED] = dvu_counter(u, "inputOther");
+    f->v[DVU_OUT] = dvu_counter(u, "output");
+    f->v[DVU_CREAD] = dvu_counter(u, "inputCacheRead");
+    f->v[DVU_CWRITE] = dvu_counter(u, "inputCacheCreation");
+    f->v[DVU_REASON] = -1;
+    return true;
+}
+
 /* ── collection ──────────────────────────────────────────────────────── */
 
 static bool dvu_filtered_out(const struct dvu_scan *s, const struct dvu_fields *f)
@@ -486,13 +538,18 @@ static bool dvu_keep_run(struct dvu_event *e, const struct dvu_fields *f)
     return false;
 }
 
+static bool dvu_filter_after_dedup(enum dvu_format format)
+{
+    return format == DVU_CODEX || format == DVU_KIMI || format == DVU_OPENCODE;
+}
+
 static void dvu_keep(struct dvu_scan *s, const struct dvu_fields *f)
 {
     if (!f->id || !f->id[0]) {
         s->unkeyed++;
         return;
     }
-    if (f->format != DVU_CODEX && dvu_filtered_out(s, f))
+    if (!dvu_filter_after_dedup(f->format) && dvu_filtered_out(s, f))
         return;
     if (s->n >= DVU_MAX_EVENTS) {
         s->truncated = true;
@@ -590,6 +647,18 @@ static void dvu_lead_line(struct dvu_scan *s, const struct json_value *row)
     }
 }
 
+static void dvu_usage_row(struct dvu_scan *s, char codex_id[300],
+                          const struct json_value *row)
+{
+    struct dvu_fields f = { .ts = -1 };
+    dvu_codex_meta(s, codex_id, row);
+    if (dvu_parse_muse(row, &f) || dvu_parse_claude(row, &f) ||
+        dvu_parse_codex(row, codex_id, &f) || dvu_parse_kimi(row, &f)) {
+        s->usage_lines++;
+        dvu_keep(s, &f);
+    }
+}
+
 static void dvu_line(struct dvu_scan *s, char codex_id[300], const char *line,
                      size_t len, bool oversized)
 {
@@ -612,20 +681,10 @@ static void dvu_line(struct dvu_scan *s, char codex_id[300], const char *line,
         json_free(&row);
         return;
     }
-    struct dvu_fields f;
-    memset(&f, 0, sizeof(f));
-    f.ts = -1;
-    if (s->lead) {
+    if (s->lead)
         dvu_lead_line(s, &row);
-        json_free(&row);
-        return;
-    }
-    dvu_codex_meta(s, codex_id, &row);
-    if (dvu_parse_muse(&row, &f) || dvu_parse_claude(&row, &f) ||
-        dvu_parse_codex(&row, codex_id, &f)) {
-        s->usage_lines++;
-        dvu_keep(s, &f);
-    }
+    else
+        dvu_usage_row(s, codex_id, &row);
     json_free(&row);
 }
 
@@ -759,8 +818,12 @@ static bool dvu_same_id(const struct dvu_event *a, const struct dvu_event *b)
     return a->format == b->format && strcmp(a->id, b->id) == 0;
 }
 
-static bool dvu_codex_conflict(const struct dvu_event *a, const struct dvu_event *b)
+static bool dvu_snapshot_conflict(const struct dvu_event *a, const struct dvu_event *b)
 {
+    if (a->format == DVU_OPENCODE && strcmp(a->model, b->model))
+        return true;
+    if (a->format == DVU_KIMI || a->format == DVU_OPENCODE)
+        return a->ordinal != b->ordinal || memcmp(a->v, b->v, sizeof(a->v)) != 0;
     if (a->format != DVU_CODEX)
         return false;
     if (a->ordinal == b->ordinal && strcmp(a->hour, b->hour) != 0)
@@ -774,9 +837,9 @@ static bool dvu_codex_conflict(const struct dvu_event *a, const struct dvu_event
     return false;
 }
 
-static bool dvu_codex_filtered(const struct dvu_scan *s, const struct dvu_event *e)
+static bool dvu_snapshot_filtered(const struct dvu_scan *s, const struct dvu_event *e)
 {
-    if (e->format != DVU_CODEX)
+    if (!dvu_filter_after_dedup(e->format))
         return false;
     struct dvu_fields f = {.model = e->model};
     memcpy(f.hour, e->hour, sizeof(f.hour));
@@ -843,9 +906,9 @@ static int64_t dvu_dedup(struct dvu_scan *s)
                 s->conflict = true;
         }
         bool last = i + 1 == end;
-        if (!last && dvu_codex_conflict(&s->ev[i], &s->ev[i + 1]))
+        if (!last && dvu_snapshot_conflict(&s->ev[i], &s->ev[i + 1]))
             s->conflict = true;
-        if (last && !dvu_codex_filtered(s, &s->ev[i])) {
+        if (last && !dvu_snapshot_filtered(s, &s->ev[i])) {
             s->ev[out++] = s->ev[i];
         } else {
             if (!last)
@@ -984,12 +1047,20 @@ static bool dvu_push_sum(struct json_value *row, const struct dvu_sum *t,
     return ok;
 }
 
+static bool dvu_model_input(struct json_value *row, const struct dvu_event *e)
+{
+    if (e->format == DVU_OPENCODE)
+        return true; /* OpenCode does not establish input/cache overlap. */
+    return json_push_kv_bool(row, "input_includes_cache_read",
+                             dvu_formats[e->format].input_includes_cache_read);
+}
+
 static bool dvu_push_group_head(struct json_value *row, const struct dvu_event *e)
 {
-    return dvu_json_str(row, "format", dvu_format_names[e->format]) &&
+    return dvu_json_str(row, "format", dvu_formats[e->format].name) &&
            dvu_json_str(row, "model", e->model) &&
-           dvu_json_str(row, "counter_semantics", e->format == DVU_CODEX
-                           ? "session_cumulative_latest" : "event_latest");
+           dvu_json_str(row, "counter_semantics", dvu_formats[e->format].counter_semantics) &&
+           (e->format != DVU_OPENCODE || dvu_json_str(row, "model_provenance", "opencode_message_modelID"));
 }
 
 /* Whether one more row fits the byte budget; counts the array comma. */
@@ -1025,10 +1096,9 @@ static bool dvu_push_by_model(struct json_value *usage, struct dvu_scan *s)
         json_init(&row);
         json_set_object(&row);
         ok = dvu_push_group_head(&row, &s->ev[i]) &&
-             json_push_kv_bool(&row, "input_includes_cache_read",
-                               s->ev[i].format != DVU_CLAUDE) &&
+             dvu_model_input(&row, &s->ev[i]) &&
              dvu_push_sum(&row, &t, true) &&
-             (s->ev[i].format == DVU_CODEX ||
+             (!dvu_formats[s->ev[i].format].reports_requests ||
               json_push_kv_int(&row, "requests", t.events)) &&
              dvu_json_back(&arr, &row);
         json_free(&row);
@@ -1138,7 +1208,7 @@ static bool dvu_push_run_row(struct json_value *arr, const struct dvu_event *e,
     struct json_value row;
     json_init(&row);
     json_set_object(&row);
-    bool ok = dvu_json_str(&row, "format", dvu_format_names[e->format]) &&
+    bool ok = dvu_json_str(&row, "format", dvu_formats[e->format].name) &&
               dvu_json_str(&row, "session", e->session) &&
               dvu_json_str(&row, "agent", e->agent) &&
               dvu_json_str(&row, "agent_type", e->agent_type) &&
@@ -1308,20 +1378,72 @@ static const char *dvu_path(const struct json_value *input,
     return path;
 }
 
+static void dvu_oc_keep(void *ctx, const struct dvu_oc_message *m)
+{
+    struct dvu_fields f = {.format = DVU_OPENCODE, .id = m->key, .model = m->model,
+        .ordinal = m->created_ms, .ts = m->created_ms < 0 ? -1 : m->created_ms / 1000,
+        .v = {m->input, m->output, m->cache_read, m->cache_write, m->reasoning, -1}};
+    dvu_hour_from_us(m->created_ms > 0 && m->created_ms <= INT64_MAX / 1000
+                     ? m->created_ms * 1000 : 0, f.hour);
+    dvu_keep(ctx, &f);
+}
+
+static bool dvu_oc_scan(struct dvu_scan *s, const char *path, struct zcl_command_reply *reply)
+{
+    struct dvu_oc_counts c = {0};
+    if (!path || !path[0] || !zutf8_validate(path) ||
+        !dvu_oc_read(path, dvu_oc_keep, s, &c)) {
+        json_free(&reply->data);
+        json_set_object(&reply->data);
+        dvu_fail(reply, ZCL_COMMAND_EXIT_INVALID, "USAGE_DB_UNREADABLE",
+                 "opencode_db requires a readable OpenCode SQLite message table");
+        return false;
+    }
+    s->files++;
+    s->lines += c.rows;
+    s->usage_lines += c.assistants;
+    s->unkeyed += c.unkeyed;
+    s->truncated |= c.truncated;
+    return true;
+}
+
+static bool dvu_render(struct dvu_scan *scan, int64_t duplicates, const char *path,
+                       const struct json_value *oc, struct zcl_command_reply *reply)
+{
+    struct json_value usage;
+    json_init(&usage);
+    json_set_object(&usage);
+    bool ok = (!path || dvu_json_str(&usage, "usage_log", path)) &&
+              (!oc || dvu_json_str(&usage, "opencode_db", json_get_str(oc))) &&
+              dvu_push_counts(&usage, scan, duplicates) &&
+              dvu_push_by_model(&usage, scan) &&
+              dvu_push_by_hour(&usage, scan) &&
+              dvu_push_by_run(&usage, scan) &&
+              dvu_json_kv(&reply->data, "usage", &usage);
+    json_free(&usage);
+    return ok;
+}
+
 void dvu_push_usage(const struct json_value *input, const char *model,
                     const char *since, struct zcl_command_reply *reply)
 {
-    struct stat st;
-    const char *path = reply ? dvu_path(input, reply, &st) : NULL;
-    if (!path)
+    if (!reply) return;
+    struct stat st = {0};
+    const char *path = dvu_path(input, reply, &st);
+    const struct json_value *oc = dvu_get(input, "opencode_db");
+    if (!path && (!oc || dvu_get(input, "usage_log")))
         return;
     struct dvu_scan s;
     memset(&s, 0, sizeof(s));
     s.model = model;
     s.since = since;
+    if (oc && !dvu_oc_scan(&s, json_get_str(oc), reply)) {
+        dvu_scan_free(&s);
+        return;
+    }
     if (S_ISDIR(st.st_mode))
         dvu_walk(&s, path, 0);
-    else
+    else if (path)
         dvu_read_file(&s, path);
     if (s.alloc_failed) {
         dvu_scan_free(&s);
@@ -1335,19 +1457,10 @@ void dvu_push_usage(const struct json_value *input, const char *model,
         json_free(&reply->data);
         json_set_object(&reply->data);
         dvu_fail(reply, ZCL_COMMAND_EXIT_INVALID, "USAGE_CONFLICT",
-                 "usage_log has conflicting Claude transcripts or Codex lineage, namespace or checkpoints");
+                 "usage_log has conflicting Claude transcripts, Codex checkpoints, Kimi steps, or OpenCode message observations");
         return;
     }
-    struct json_value usage;
-    json_init(&usage);
-    json_set_object(&usage);
-    bool ok = dvu_json_str(&usage, "usage_log", path) &&
-              dvu_push_counts(&usage, &s, duplicates) &&
-              dvu_push_by_model(&usage, &s) &&
-              dvu_push_by_hour(&usage, &s) &&
-              dvu_push_by_run(&usage, &s) &&
-              dvu_json_kv(&reply->data, "usage", &usage);
-    json_free(&usage);
+    bool ok = dvu_render(&s, duplicates, path, oc, reply);
     dvu_scan_free(&s);
     if (!ok) {
         json_free(&reply->data);

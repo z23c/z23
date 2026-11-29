@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/native_devagent_opencode.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PRIVILEGE, "SQLite open and exec primitives open only SQLITE_OPEN_READONLY and BEGIN a read transaction; connection configuration disables trusted schema before the bounded accounting projection")

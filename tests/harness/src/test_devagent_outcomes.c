@@ -18,6 +18,7 @@
 #include "kernel/command_registry.h"
 
 #include <errno.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1142,6 +1143,162 @@ static void dvx_run_line(char *buf, size_t cap, const char *session,
                     side, id, model, out, cread);
 }
 
+#define DVX_KIMI_STEP(id, counters) \
+    "{\"type\":\"context.append_loop_event\",\"agentId\":\"main\",\"time\":1795953600000," \
+    "\"event\":{\"type\":\"step.end\",\"turnId\":\"1\",\"step\":1,\"uuid\":\"" id \
+    "\",\"usage\":{" counters "}}}\n"
+#define DVX_KIMI_ID "01234567-89ab-4cde-8fed-0123456789ab"
+#define DVX_KIMI_COUNTS "\"inputOther\":7,\"output\":3,\"inputCacheRead\":41,\"inputCacheCreation\":0"
+
+static bool dvx_oc_fixture(const char *path)
+{
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open(path, &db);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_exec(db,
+            "CREATE TABLE message(id TEXT,session_id TEXT,time_created INTEGER,data TEXT);"
+            "INSERT INTO message VALUES"
+            "('m0','s',1,'{\"role\":\"user\",\"modelID\":\"glm-5.3\",\"tokens\":{\"input\":999}}'),"
+            "('m1','s',1000,'{\"role\":\"assistant\",\"modelID\":\"glm-5.3\",\"finish\":\"stop\","
+            "\"tokens\":{\"input\":7,\"cache\":{\"read\":40,\"write\":0},\"output\":3,\"reasoning\":2}}'),"
+            "('m2','s',2000,'{\"role\":\"assistant\",\"modelID\":\"glm-5.3\",\"error\":{},"
+            "\"tokens\":{\"input\":1,\"output\":2,\"reasoning\":true}}'),"
+            "('m1','other',3000,'{\"role\":\"assistant\",\"modelID\":\"glm-5.3\","
+            "\"tokens\":{\"output\":5}}');", NULL, NULL, NULL);
+    return sqlite3_close(db) == SQLITE_OK && rc == SQLITE_OK;
+}
+
+static bool dvx_oc_sql(const char *path, const char *sql)
+{
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open(path, &db);
+    if (rc == SQLITE_OK) rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+    return sqlite3_close(db) == SQLITE_OK && rc == SQLITE_OK;
+}
+
+static bool dvx_oc_conflict(const char *ledger, const char *path, const char *model)
+{
+    struct dvx_call c;
+    dvx_call_on(&c, ledger, model, NULL);
+    bool ok = json_push_kv_str(&c.input, "opencode_db", path) && dvx_run(&c) &&
+              !dvx_ok(&c) && !strcmp(c.reply.error.code, "USAGE_CONFLICT") &&
+              c.reply.data.num_children == 0;
+    dvx_end(&c);
+    return ok;
+}
+
+static int dvx_oc_copies(const char *root, const char *ledger)
+{
+    int failures = 0;
+    char path[1024], log[1024];
+    snprintf(path, sizeof(path), "%s/oc-copies.db", root);
+    snprintf(log, sizeof(log), "%s/oc-mixed.jsonl", root);
+    struct dvx_call c;
+    dvx_usage_call(&c, ledger, log, NULL);
+    TEST("usage: OpenCode exact copies coalesce and conflicting records refuse before filtering") {
+        ASSERT(dvx_oc_fixture(path));
+        ASSERT(dvx_write(root, "oc-mixed.jsonl",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"a\",\"model\":\"claude\","
+            "\"usage\":{\"output_tokens\":12}}}\n"));
+        ASSERT(dvx_oc_sql(path, "INSERT INTO message SELECT * FROM message WHERE id='m2'"));
+        ASSERT(json_push_kv_str(&c.input, "opencode_db", path));
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        ASSERT_EQ(dvx_entry_int(dvx_usage(&c), "duplicate_lines"), 1);
+        ASSERT_EQ(dvx_entry_int(dvx_usage(&c), "events"), 4);
+        ASSERT_EQ(dvx_entry_int(dvx_usage_model(&c,"claude","claude"), "output_tokens"), 12);
+        ASSERT_EQ(dvx_entry_int(dvx_usage_model(&c,"opencode","glm-5.3"), "output_tokens"), 10);
+        ASSERT(dvx_oc_sql(path, "UPDATE message SET data=json_set(data,'$.tokens.output',9)"
+                                " WHERE rowid=(SELECT max(rowid) FROM message)"));
+        ASSERT(dvx_oc_conflict(ledger, path, NULL));
+        ASSERT(dvx_oc_conflict(ledger, path, "unrelated"));
+        ASSERT(dvx_oc_sql(path, "UPDATE message SET data=json_set(data,'$.tokens.output',2,"
+                                "'$.modelID','glm-other') WHERE rowid=(SELECT max(rowid) FROM message)"));
+        ASSERT(dvx_oc_conflict(ledger, path, "glm-5.3"));
+        PASS();
+    } _test_next:;
+    dvx_end(&c);
+    return failures;
+}
+
+static int dvx_opencode(const char *root, const char *ledger)
+{
+    int failures = 0;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/opencode.db", root);
+    struct dvx_call c;
+    dvx_call_on(&c, ledger, NULL, NULL);
+    TEST("usage: OpenCode reads reported message counters across finished, failed and open attempts") {
+        ASSERT(json_push_kv_str(&c.input, "opencode_db", path));
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "USAGE_DB_UNREADABLE");
+        dvx_end(&c);
+        ASSERT(dvx_oc_fixture(path));
+        dvx_call_on(&c, ledger, NULL, NULL);
+        ASSERT(json_push_kv_str(&c.input, "opencode_db", path));
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        const struct json_value *m = dvx_usage_model(&c, "opencode", "glm-5.3");
+        ASSERT(m != NULL);
+        ASSERT_EQ(dvx_entry_int(m, "events"), 3);
+        ASSERT_EQ(dvx_entry_int(m, "input_tokens"), 8);
+        ASSERT_EQ(dvx_entry_int(m, "output_tokens"), 10);
+        ASSERT_EQ(dvx_entry_int(m, "cache_read_tokens"), 40);
+        ASSERT_EQ(dvx_entry_int(m, "reasoning_tokens"), 2);
+        ASSERT_EQ(dvx_unreported(m, "reasoning_tokens"), 2);
+        ASSERT_EQ(dvx_unreported(m, "uncached_input_tokens"), 3);
+        ASSERT(json_get(m, "requests") == NULL);
+        ASSERT(json_get(m, "input_includes_cache_read") == NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(m, "model_provenance")), "opencode_message_modelID");
+        PASS();
+    } _test_next:;
+    dvx_end(&c);
+    return failures;
+}
+
+static int dvx_kimi_steps(const char *root, const char *ledger)
+{
+    int failures = 0;
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s/kimi-steps", root);
+    struct dvx_call c;
+    dvx_usage_call(&c, ledger, dir, NULL);
+    TEST("usage: Kimi wire step completions preserve SDK counters once per copied UUID") {
+        ASSERT(dvx_mkdir(dir));
+        ASSERT(dvx_write(dir, "first.jsonl",
+            "{\"type\":\"usage.record\",\"model\":\"requested\",\"usageScope\":\"turn\","
+            "\"usage\":{" DVX_KIMI_COUNTS "}}\n"
+            DVX_KIMI_STEP(DVX_KIMI_ID, DVX_KIMI_COUNTS)
+            DVX_KIMI_STEP("82222222-2222-4222-8222-222222222222", "\"output\":2")
+            DVX_KIMI_STEP("unknown", DVX_KIMI_COUNTS)));
+        ASSERT(dvx_write(dir, "copy.jsonl", DVX_KIMI_STEP(DVX_KIMI_ID, DVX_KIMI_COUNTS)));
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        const struct json_value *u = dvx_usage(&c);
+        const struct json_value *m = dvx_usage_model(&c, "kimi", "");
+        ASSERT(m != NULL);
+        ASSERT_EQ(dvx_entry_int(u, "events"), 2);
+        ASSERT_EQ(dvx_entry_int(u, "duplicate_lines"), 1);
+        ASSERT_EQ(dvx_entry_int(u, "unkeyed"), 1);
+        ASSERT_EQ(dvx_entry_int(u, "runs_total"), 0);
+        ASSERT_EQ(dvx_entry_int(m, "input_tokens"), 7);
+        ASSERT_EQ(dvx_entry_int(m, "uncached_input_tokens"), 7);
+        ASSERT_EQ(dvx_entry_int(m, "output_tokens"), 5);
+        ASSERT_EQ(dvx_entry_int(m, "cache_read_tokens"), 41);
+        ASSERT_EQ(dvx_entry_int(m, "cache_write_tokens"), 0);
+        ASSERT_EQ(dvx_unreported(m, "cache_write_tokens"), 1);
+        ASSERT_EQ(dvx_unreported(m, "reasoning_tokens"), 2);
+        ASSERT(json_get(m, "requests") == NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(m, "counter_semantics")), "sdk_step_usage");
+        dvx_end(&c);
+        ASSERT(dvx_write(dir, "copy.jsonl", DVX_KIMI_STEP(DVX_KIMI_ID, "\"output\":4")));
+        dvx_usage_call(&c, ledger, dir, NULL);
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "USAGE_CONFLICT");
+        ASSERT_EQ(c.reply.data.num_children, 0);
+        PASS();
+    } _test_next:;
+    dvx_end(&c);
+    return failures;
+}
+
 static bool dvx_replica_result(const char *ledger, const char *dir, bool conflict)
 {
     struct dvx_call c;
@@ -2048,6 +2205,9 @@ int test_devagent_outcomes(void)
     failures += dvx_runs_wall_dedup(root, ledger);
     failures += dvx_runs_wall_partial(root, ledger);
     failures += dvx_runs_wall_by_model(root, ledger);
+    failures += dvx_kimi_steps(root, ledger);
+    failures += dvx_opencode(root, ledger);
+    failures += dvx_oc_copies(root, ledger);
     failures += dvx_replica_histories(root, ledger);
     failures += dvx_usage_path_floor();
     failures += dvx_sort_boundaries(root, ledger);
