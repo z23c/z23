@@ -179,6 +179,8 @@ bool tsr_keep_mark(const char *root)
 /* ---- who is inside a root ------------------------------------------- */
 
 struct tsr_busy {
+    const char *parent;
+    size_t parent_len;
     char **path;
     size_t n, cap;
 };
@@ -190,9 +192,17 @@ static void tsr_busy_free(struct tsr_busy *b)
     memset(b, 0, sizeof(*b));
 }
 
+/* Canonical roots use a component boundary, including the filesystem root. */
+static bool tsr_path_under(const char *path, const char *root, size_t len)
+{
+    return !strncmp(path, root, len) &&
+           (root[len - 1] == '/' || path[len] == '/' || path[len] == '\0');
+}
+
 static bool tsr_busy_add(struct tsr_busy *b, const char *target)
 {
-    if (target[0] != '/' || b->n >= TSR_MAX_BUSY) return true;
+    if (!tsr_path_under(target, b->parent, b->parent_len)) return true;
+    if (b->n >= TSR_MAX_BUSY) { errno = EOVERFLOW; return false; }
     if (b->n == b->cap) {
         size_t cap = b->cap ? b->cap * 2 : 256;
         char **grown = realloc(b->path, cap * sizeof(*grown));
@@ -248,8 +258,7 @@ static bool tsr_busy_under(const struct tsr_busy *b, const char *root)
 {
     size_t len = strlen(root);
     for (size_t i = 0; i < b->n; i++)
-        if (!strncmp(b->path[i], root, len) &&
-            (b->path[i][len] == '\0' || b->path[i][len] == '/'))
+        if (tsr_path_under(b->path[i], root, len))
             return true;
     return false;
 }
@@ -460,11 +469,11 @@ int tsr_reap_parent_policy(const char *parent, uid_t uid, int64_t now, bool appl
     struct tsr_kept_set kept = {0};
     struct tsr_report none;
     char canonical[PATH_MAX];
-    struct tsr_busy busy = {0};
     if (!report) report = &none;
     memset(report, 0, sizeof(*report));
     int pfd = tsr_open_parent(parent, canonical, sizeof(canonical));
     if (pfd < 0) return errno == ENOENT ? 0 : -1;
+    struct tsr_busy busy = {.parent = canonical, .parent_len = strlen(canonical)};
     int dupfd = dup(pfd);
     DIR *dir = dupfd >= 0 ? fdopendir(dupfd) : NULL;
     if (!dir || !tsr_busy_scan(&busy)) {
