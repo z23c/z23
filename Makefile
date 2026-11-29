@@ -16538,8 +16538,8 @@ check-network-tool-hardening: $(LINTC_TOOL) $(NETWORK_TOOL_HARDENING_BINS)
 # before its --report-only argument is removed.
 check-object-reproducible: $(LINTC_TOOL)
 	@echo "══ LINT: objects do not depend on the checkout path ══"
-	@CC='$(or $(ZCL_CC_PROGRAM),cc)' ./build/bin/z23-lint check-object-reproducible --selftest && \
-	CC='$(or $(ZCL_CC_PROGRAM),cc)' ./build/bin/z23-lint check-object-reproducible --tree-root '$(CURDIR)' \
+	@CC='$(or $(ZCL_CC_PROGRAM),cc)' "$(LINTC_TOOL)" check-object-reproducible --selftest && \
+	CC='$(or $(ZCL_CC_PROGRAM),cc)' "$(LINTC_TOOL)" check-object-reproducible --tree-root '$(CURDIR)' \
 		--repro-cflags '$(REPRO_CFLAGS)' --base-cflags '$(REPRO_GATE_BASE_CFLAGS) $(if $(ZCL_CC_IS_CLANG),-ffat-lto-objects)' \
 		--shipped-cflags '$(NODE_C23_OBJECT_CFLAGS) $(if $(ZCL_CC_IS_CLANG),-ffat-lto-objects)' \
 		--link-flags '$(LDFLAGS) -Wl,--build-id=none' --link-libs '$(REPRO_GATE_LINK_LIBS)' \
@@ -16568,8 +16568,8 @@ riscv64-universal: $(LINTC_TOOL)
 # (REPRO_GATE_HOST_SKIP, the same argument check-object-reproducible takes).
 check-riscv64-universal: $(LINTC_TOOL)
 	@echo "══ LINT: riscv64 universal copy is reproducible ══"
-	@$(LINTC_TOOL) riscv64-universal --selftest && \
-	$(LINTC_TOOL) riscv64-universal $(UNIVERSAL_RV64_ARGS) --allow-missing --twice $(REPRO_GATE_HOST_SKIP)
+	@"$(LINTC_TOOL)" riscv64-universal --selftest && \
+	"$(LINTC_TOOL)" riscv64-universal $(UNIVERSAL_RV64_ARGS) --allow-missing --twice $(REPRO_GATE_HOST_SKIP)
 
 # Gate — sqlite cursor lifetime. A stepped sqlite3_stmt must be
 # sqlite3_finalize/sqlite3_reset'd BEFORE any returning error macro
