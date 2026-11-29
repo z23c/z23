@@ -166,7 +166,7 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
         gui_attr(t, GUI_A_GAP, 8);
         gui_text_bind(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
         gui_flag(t, GUI_F_WRAP);
-        if (!zw_ironwood_chain(m)) {
+        if (!zw_ironwood_network_name(m)) {
             gui_box(t, "h_fixit_row", GUI_ROW, GS_BODY);
             gui_button(t, "h_shield", GS_BUTTON_AMBER, "Shield my funds", "home.shield");
             gui_end(t);
@@ -202,11 +202,11 @@ void zw_screen_home_build(struct gui_tree *t, const struct zw_model *m)
 
 /* ---- bound text ---- */
 
-struct sync_view { enum zw_sync s; bool ironwood; int64_t tip_age; char h[32], age[32]; };
+struct sync_view { enum zw_sync s; const char *ironwood; int64_t tip_age; char h[32], age[32]; };
 
 static void pill_text(const struct sync_view *v, char *t, size_t cap)
 {
-    if (v->ironwood) snprintf(t, cap, DOT " Ironwood testnet " MID " node tip %s", v->h);
+    if (v->ironwood) snprintf(t, cap, DOT " %s " MID " node tip %s", v->ironwood, v->h);
     else if (v->s == ZW_SYNC_LOCAL) snprintf(t, cap, DOT " Local test network " MID " block %s", v->h);
     else if (v->tip_age >= 0)
         snprintf(t, cap, DOT NBSP NBSP "Synced  " MID "  block %s  " MID "  last block %s ago", v->h, v->age);
@@ -250,7 +250,7 @@ static void sync_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
 {
     char t[400];
     struct sync_view v = { .s = zw_sync_classify(m, now_s),
-                           .ironwood = zw_ironwood_chain(m) };
+                           .ironwood = zw_ironwood_network_name(m) };
     v.tip_age = m->chain.tiptime > 0 ? now_s - m->chain.tiptime : -1;
     zw_fmt_int(m->chain.blocks, v.h, sizeof(v.h));
     zw_fmt_age(v.tip_age, v.age, sizeof(v.age));

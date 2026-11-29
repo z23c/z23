@@ -1496,6 +1496,48 @@ static void test_home_synced(void)
     scene_free(&s);
 }
 
+/* A standard Z23 endpoint reports the Release2 chain in its normal RPC reply. */
+static void test_release2_home(void)
+{
+    struct node n;
+    if (!node_start(&n, NULL, "reported_release2")) {
+        CHECK("Release2 fixture starts", false);
+        node_stop(&n);
+        return;
+    }
+    n.opt.profile = ZW_PROFILE_Z23;
+    write_file(n.dir, "getblockchaininfo.json",
+               "{\"chain\":\"ironwood-rel2\",\"blocks\":107,\"headers\":112,\"tiptime\":1700000000}");
+    write_file(n.dir, "walletsummary.json",
+               "{\"spendable_zat\":0,\"spendable_total_zat\":0,\"unready_zat\":0,"
+               "\"pending_zat\":500000000,\"sending_zat\":0,\"public_zat\":100000000}");
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    struct zw_result r = {0};
+    bool chain_ok = zw_query_run(n.rpc, ZW_Q_CHAIN, &r) == ZW_OK;
+    zw_model_apply(&s.m, &r);
+    bool wallet_ok = zw_query_run(n.rpc, ZW_Q_WALLET, &r) == ZW_OK;
+    zw_model_apply(&s.m, &r);
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("ordinary Z23 preserves the Release2 network ID and endpoint",
+          chain_ok && wallet_ok && !s.m.testnet && s.m.port == n.port &&
+          s.m.profile == ZW_PROFILE_Z23 && !strcmp(s.m.chain.chain, "ironwood-rel2") && !zw_ironwood_chain(&s.m));
+    CHECK("Release2 Home labels the node tip and reported ZCT while catching up",
+          strstr(gui_ui_get(s.ui, "home.pill"), "Ironwood Release2 testnet") &&
+          strstr(gui_ui_get(s.ui, "home.banner"), "Node tip 107") &&
+          !strcmp(gui_ui_get(s.ui, "home.private"), "5 ZCT"));
+    struct zw_send_env env = {.m = &s.m};
+    CHECK("Release2 Home keeps its public notice and refuses the Sapling shortcut",
+          node_of(&s, "h_fixit_text") && !node_of(&s, "h_shield") &&
+          zw_send_home_shield(NULL, &env, NULL) == ZW_SHIELD_UNAVAILABLE);
+    snprintf(s.m.rcv.fresh_z, sizeof(s.m.rcv.fresh_z), "%s", SEND_Z0);
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
+    CHECK("Release2 Receive withholds the cached Sapling address",
+          !strcmp(gui_ui_get(s.ui, "receive.address"), "") && strstr(gui_ui_get(s.ui, "receive.note"), "unavailable"));
+    scene_free(&s);
+    node_stop(&n);
+}
+
 static void test_reported_coin_units(void)
 {
     static const struct { const char *chain, *amount; bool locator_testnet; } cases[] = {
@@ -2043,6 +2085,7 @@ int test_z23wallet(void)
     test_wallet_balance_reports();
     test_home_synced();
     test_reported_coin_units();
+    test_release2_home();
     test_home_states();
     test_home_no_node();
     test_home_layout();
