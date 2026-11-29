@@ -865,12 +865,12 @@ windows-headless-run: $(WINDOWS_HEADLESS_RUN_BIN)
 # the #include, and nothing on a POSIX host would notice, because there is no
 # rule here to run. platform/modules/platform/tests/windows_acceptance.mk carries the same
 # two inputs so a Linux box cross-links the same program.
-$(WINDOWS_HEADLESS_RUN_BIN): tools/dev/windows_headless_run.c \
+$(WINDOWS_HEADLESS_RUN_BIN): tools/dev/windows_headless_run.c tools/dev/windows_tool_argv.h \
 		platform/modules/base/src/safe_alloc.c
 	@mkdir -p $(dir $@)
 	$(CC) -std=c23 -Wall -Wextra -Werror -pedantic \
 		-Iplatform/modules/base/include \
-		-D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -municode $^ -o $@
+		-D_WIN32_WINNT=0x0A00 -DWIN32_LEAN_AND_MEAN -municode $(filter %.c,$^) -o $@
 
 windows-headless-run-selftest: $(WINDOWS_HEADLESS_RUN_BIN)
 	@root="$$(cygpath -aw .)"; runner="$$(cygpath -aw $<)"; \
@@ -5866,12 +5866,12 @@ Z23_BOUNDED_RUN_PLATFORM_FLAGS = -D_WIN32_WINNT=0x0A00 \
 else
 Z23_BOUNDED_RUN_PLATFORM_FLAGS = -D_POSIX_C_SOURCE=200809L
 endif
-$(BIN_DIR)/z23_bounded_run: tools/dev/z23_bounded_run.c \
+$(BIN_DIR)/z23_bounded_run: tools/dev/z23_bounded_run.c tools/dev/windows_tool_argv.h \
 		platform/modules/base/src/safe_alloc.c
 	@mkdir -p $(dir $@)
 	$(if $(ZCL_HOST_WINDOWS),$(or $(HOST_CC),cc),$(CC)) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -Iplatform/modules/base/include \
-	    $(Z23_BOUNDED_RUN_PLATFORM_FLAGS) -o $@ $^
+	    $(Z23_BOUNDED_RUN_PLATFORM_FLAGS) -o $@ $(filter %.c,$^)
 
 # z23-fleet-observe: generates engine/composition/fleet_observations.def from
 # the experiment ledger. tools/dev/fleet_observe.c carries no main() (so the
