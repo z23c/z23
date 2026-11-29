@@ -87,8 +87,10 @@ LINT_ROW("check-stage-advances-or-blocks", "./build/bin/z23-lint check-stage-adv
 LINT_ROW("check-honest-witness", "ZCL_LINT_MODE=FAIL ./build/bin/z23-lint check-honest-witness")
 LINT_ROW("check-consensus-parity", "./build/bin/z23-lint check-consensus-parity --selftest && ./build/bin/z23-lint check-consensus-parity")
 LINT_ROW("check-no-new-repair-rung", "./build/bin/z23-lint check-no-new-repair-rung --selftest && ./build/bin/z23-lint check-no-new-repair-rung")
-LINT_ROW("check-object-reproducible", "make --no-print-directory check-object-reproducible")
-LINT_ROW("check-riscv64-universal", "make check-riscv64-universal")
+// Both nested makes run gates with the prepared lint driver. Rebuilding it here
+// lets parallel gates replace each other's linker inputs mid-link.
+LINT_ROW("check-object-reproducible", "make --no-print-directory --old-file=build/bin/z23-lint check-object-reproducible")
+LINT_ROW("check-riscv64-universal", "make --old-file=build/bin/z23-lint check-riscv64-universal")
 LINT_ROW("check-lint-gate-wiring", "./build/bin/z23-lint check-lint-gate-wiring --selftest && ./build/bin/z23-lint check-lint-gate-wiring")
 LINT_ROW("check-no-new-borrowed-seed", "./build/bin/z23-lint check-no-new-borrowed-seed .")
 LINT_ROW("check-no-new-coin-backfill-caller", "./build/bin/z23-lint check-no-new-coin-backfill-caller .")
