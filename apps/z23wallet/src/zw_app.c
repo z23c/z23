@@ -84,7 +84,7 @@ static void bench_balance_frame(struct app *a, const struct gui_rect *dirty, siz
 {
     const struct zw_model *m = &a->model;
     if (a->bench.first_balance_ms >= 0 || a->screen != ZW_SCREEN_HOME ||
-        !a->bench_wallet_fresh || !m->wallet.known || m->about_open || m->menu != ZW_MENU_NONE)
+        !a->bench_wallet_fresh || !m->wallet.known || m->wallet.private_reported < 0 || m->about_open || m->menu != ZW_MENU_NONE)
         return;
     int at = gui_tree_find(a->tree, "h_hero_amount");
     if (at < 0) return;

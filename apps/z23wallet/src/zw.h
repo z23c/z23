@@ -141,6 +141,8 @@ struct zw_net { int64_t connections, inbound, outbound, version; char subversion
 struct zw_info { int64_t connections, version, solps; bool has_solps; };
 struct zw_wallet {
     int64_t spendable, pending, publicf, immature, total, scanned, behind;
+    int64_t private_reported; /* -1 for an incomplete ownership report */
+    int pending_blocks;
     bool send_allowed, current, locked, encrypted, known, legacy;
     char reason[112];
 };
@@ -215,7 +217,7 @@ struct zw_model {
     char conn_msg[160];
     int fail_count;
     uint32_t generation;
-    bool have_chain, have_net, have_wallet, have_info;
+    bool have_chain, have_net, have_wallet, have_info, wallet_cached;
     struct zw_chain chain;
     struct zw_net net;
     struct zw_info info;
@@ -249,6 +251,7 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r);
 void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s);
 uint32_t zw_backoff_s(int fail_count);
 bool zw_test_coin_units(const struct zw_model *m);
+bool zw_home_send_limit_visible(const struct zw_model *m);
 uint32_t zw_structure_key(const struct zw_model *m, size_t screen);
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap);
 enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s);

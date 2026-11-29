@@ -25,7 +25,7 @@ static bool known(const struct zw_model *m) { return m->have_wallet && m->wallet
 static enum hero_state hero_state(const struct zw_model *m, int64_t now_s)
 {
     if (!known(m)) return HERO_UNAVAILABLE;
-    if (m->conn != ZW_CONN_ONLINE || !zw_model_synced(m, now_s)) return HERO_WARMING;
+    if (m->conn != ZW_CONN_ONLINE || m->wallet_cached || !zw_model_synced(m, now_s)) return HERO_WARMING;
     return HERO_SYNCED;
 }
 
@@ -124,6 +124,10 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
     gui_text_bind(t, "h_hero_amount", hs == HERO_SYNCED ? GS_HERO_AMOUNT_OK : GS_HERO_AMOUNT_WARM, "home.private");
     gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "h_hero_total", GS_HERO_TOTAL, "home.total");
+    if (zw_home_send_limit_visible(m)) {
+        gui_text_bind(t, "h_send_limit", GS_HERO_NOTE, "home.send_limit");
+        gui_flag(t, GUI_F_WRAP);
+    }
     if (hs != HERO_SYNCED) {
         gui_text_bind(t, "h_hero_qualifier", GS_HERO_NOTE, "home.qualifier");
         gui_flag(t, GUI_F_WRAP);
@@ -273,6 +277,18 @@ static void updated_at(int64_t when, char *buf, size_t cap)
              tmv.tm_min, tmv.tm_hour < 12 ? "AM" : "PM");
 }
 
+static void publish_send_limit(const struct zw_model *m, struct gui_ui *ui)
+{
+    char amount[64], limit[144];
+    const struct zw_wallet *w = &m->wallet;
+    zw_amount_format_net(w->spendable, amount, sizeof(amount), zw_test_coin_units(m));
+    if (w->pending_blocks > 0)
+        snprintf(limit, sizeof(limit), "Single-send limit: %s. Next note threshold in %d block%s.",
+                 amount, w->pending_blocks, w->pending_blocks == 1 ? "" : "s");
+    else snprintf(limit, sizeof(limit), "Single-send limit: %s", amount);
+    gui_ui_set(ui, "home.send_limit", limit);
+}
+
 static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
     char a[64], t[200];
@@ -284,12 +300,16 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
                    "connected to its node.");
         return;
     }
-    zw_amount_format_net(m->wallet.spendable, a, sizeof(a), zw_test_coin_units(m));
-    gui_ui_set(ui, "home.private", a);
-    zw_amount_format_net(m->wallet.total, a, sizeof(a), zw_test_coin_units(m));
-    snprintf(t, sizeof(t), "Total: %s", a);
+    if (m->wallet.private_reported >= 0)
+        zw_amount_format_net(m->wallet.private_reported, a, sizeof(a), zw_test_coin_units(m));
+    gui_ui_set(ui, "home.private", m->wallet.private_reported >= 0 ? a : DASH);
+    if (m->wallet.total >= 0) {
+        zw_amount_format_net(m->wallet.total, a, sizeof(a), zw_test_coin_units(m));
+        snprintf(t, sizeof(t), "Total: %s", a);
+    } else snprintf(t, sizeof(t), "Total unavailable");
     gui_ui_set(ui, "home.total", t);
-    if (m->conn == ZW_CONN_ONLINE) snprintf(t, sizeof(t), "Updating" ELLIPSIS " not final yet");
+    if (zw_home_send_limit_visible(m)) publish_send_limit(m, ui);
+    if (m->conn == ZW_CONN_ONLINE && !m->wallet_cached) snprintf(t, sizeof(t), "Updating" ELLIPSIS " not final yet");
     else updated_at(m->last_update_s, t, sizeof(t));
     gui_ui_set(ui, "home.qualifier", t);
 }

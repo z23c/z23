@@ -317,7 +317,8 @@ static bool node_start(struct node *n, const char *scenario, const char *tag)
     mkdirs(n->dir);
     zw_mock_write_cookie(n->dir, COOKIE);
     char sc[256];
-    snprintf(sc, sizeof(sc), FIX "%s", scenario);
+    if (scenario) snprintf(sc, sizeof(sc), FIX "%s", scenario);
+    else snprintf(sc, sizeof(sc), "%s", n->dir); /* per-test mutable RPC replies */
     n->mock = zw_mock_start(sc, n->dir, &n->port);
     if (!n->mock) return false;
     snprintf(n->opt.datadir, sizeof(n->opt.datadir), "%s", n->dir);
@@ -342,6 +343,57 @@ static bool legacy_start(struct node *n, const char *scenario, const char *tag, 
     zw_mock_set_auth(n->mock, userpass);
     n->opt.profile = ZW_PROFILE_ZCLASSICD;
     return true;
+}
+
+static struct zw_wallet reported_holdings(struct node *n, const char *fields)
+{
+    char summary[480];
+    snprintf(summary, sizeof(summary), "{\"schema\":\"zcl.wallet_summary.v1\",%s}", fields);
+    write_file(n->dir, "walletsummary.json", summary);
+    struct zw_result r = {0};
+    CHECK("the wallet summary fixture answers", zw_query_run(n->rpc, ZW_Q_WALLET, &r) == ZW_OK);
+    return r.wallet;
+}
+
+static void test_reported_holdings(struct node *n)
+{
+    struct zw_wallet w = reported_holdings(n, "\"spendable_zat\":3,\"spendable_total_zat\":6,\"pending_zat\":5,"
+        "\"pending_min_confirmations_needed\":4,\"unready_zat\":2,\"public_zat\":10,"
+        "\"immature_zat\":8,\"sending_zat\":9,\"reconciling_notes\":1");
+    CHECK("single-send cap is separate from ready, pending and unready private funds",
+          w.known && w.spendable == 3 && w.private_reported == 13 && w.total == 23 && w.pending_blocks == 4);
+    w = reported_holdings(n, "\"spendable_zat\":3,\"public_zat\":7");
+    CHECK("a cap without complete private buckets cannot stand in for holdings",
+          w.known && w.spendable == 3 && w.private_reported < 0 && w.total < 0);
+    w = reported_holdings(n, "\"spendable_zat\":0,\"spendable_total_zat\":0,\"pending_zat\":5,\"unready_zat\":0");
+    CHECK("missing public funds leave the valid private report visible and the total unavailable",
+          w.private_reported == 5 && w.total < 0);
+    w = reported_holdings(n, "\"spendable_zat\":0,\"spendable_total_zat\":2100000000000000,"
+        "\"pending_zat\":1,\"unready_zat\":0,\"public_zat\":0");
+    CHECK("the private bucket sum must fit the monetary range", w.private_reported < 0 && w.total < 0);
+}
+
+static void test_wallet_balance_reports(void)
+{
+    struct node n;
+    bool ready = node_start(&n, NULL, "balance_reports");
+    CHECK("an isolated mutable balance fixture starts", ready);
+    if (!ready) { node_stop(&n); return; }
+    test_reported_holdings(&n);
+    remove_file(n.dir, "walletsummary.json");
+    struct zw_result res = {0};
+    write_file(n.dir, "z_gettotalbalance.json", "{\"private\":5,\"transparent\":\"2.00000000\"}");
+    CHECK("legacy ownership without an explicit total keeps the checked two-component sum",
+          zw_query_run(n.rpc, ZW_Q_WALLET, &res) == ZW_OK && res.wallet.legacy &&
+          res.wallet.private_reported == 500000000 && res.wallet.total == 700000000 && !res.wallet.send_allowed);
+    write_file(n.dir, "z_gettotalbalance.json", "{\"private\":\"5\",\"transparent\":\"2\",\"total\":null}");
+    CHECK("a malformed explicit legacy total keeps the private amount but hides the total",
+          zw_query_run(n.rpc, ZW_Q_WALLET, &res) == ZW_OK && res.wallet.private_reported == 500000000 &&
+          res.wallet.total < 0);
+    write_file(n.dir, "z_gettotalbalance.json", "{\"private\":21000001,\"transparent\":0}");
+    CHECK("legacy coin integers above the supply cap are unavailable",
+          zw_query_run(n.rpc, ZW_Q_WALLET, &res) == ZW_ERR_BAD_REPLY);
+    node_stop(&n);
 }
 
 static void test_rpc_basic(struct node *n)
@@ -1483,6 +1535,9 @@ static void test_home_states(void)
     struct scene s = {0};
     model_from(&s.m, "home_public_funds", "hpub", ZW_PROFILE_AUTO);
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("holds pending private value above the single-send limit",
+          !strcmp(gui_ui_get(s.ui, "home.private"), "12.75 ZCL") &&
+          !strcmp(gui_ui_get(s.ui, "home.send_limit"), "Single-send limit: 12.5 ZCL"));
     const struct gui_node *sh = node_of(&s, "h_shield");
     CHECK("[11] the amber card text and \"Shield my funds\"", node_of(&s, "h_fixit") && sh &&
           !strcmp(gui_tree_text(s.t, sh), "Shield my funds") &&
@@ -1546,7 +1601,7 @@ static void test_home_layout(void)
     b = node_of(&s, "h_addrs");
     CHECK("[17] under 820 px of content the groups stack, Summary first", a && b && a->frame.x == b->frame.x &&
           b->frame.y > a->frame.y);
-    s.m.wallet.spendable = INT64_C(2099999999999999);
+    s.m.wallet.private_reported = s.m.wallet.spendable = INT64_C(2099999999999999);
     s.m.wallet.total = s.m.wallet.spendable;
     scene_render(&s, ZW_SCREEN_HOME, 640, 720, 1.0f);
     const struct gui_node *amt = node_of(&s, "h_hero_amount");
@@ -1948,6 +2003,7 @@ int test_z23wallet(void)
     test_sync_texts();
     test_worker();
     test_shell();
+    test_wallet_balance_reports();
     test_home_synced();
     test_reported_coin_units();
     test_home_states();

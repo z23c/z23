@@ -38,6 +38,7 @@ void zw_model_watchdog(struct zw_model *m, uint16_t port)
         m->port = port;
         m->fail_count++;
     }
+    m->wallet_cached = m->have_wallet;
     m->generation++;
 }
 
@@ -128,7 +129,7 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
         m->bal = r->bal;
         r->bal = NULL;
         break;
-    default: m->wallet = r->wallet; m->have_wallet = true; break;
+    default: m->wallet_cached = false; m->wallet = r->wallet; m->have_wallet = true; break;
     }
 }
 
@@ -142,6 +143,7 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
     bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
     if (r->err != ZW_OK) apply_error(m, r);
     else apply_ok(m, r);
+    if (m->conn != ZW_CONN_ONLINE) m->wallet_cached = m->have_wallet;
     zw_result_release(r);
     before.bal = m->bal; /* the table pointer alone is compared by bal_changed */
     return bal_changed || memcmp(&before, m, sizeof(*m)) != 0;
@@ -220,11 +222,17 @@ void zw_node_line(const struct zw_model *m, char *buf, size_t cap)
 
 static uint32_t bit(bool v, unsigned n) { return v ? 1u << n : 0u; }
 
+bool zw_home_send_limit_visible(const struct zw_model *m)
+{
+    return m->conn == ZW_CONN_ONLINE && !m->wallet_cached && m->have_wallet && m->wallet.known &&
+           !m->wallet.legacy && (strcmp(m->chain.chain, "ironwood") == 0 || m->wallet.spendable != m->wallet.private_reported);
+}
+
 static uint32_t home_bits(const struct zw_model *m)
 {
     const struct zw_wallet *w = &m->wallet;
     bool known = m->have_wallet && w->known;
-    bool synced = m->conn == ZW_CONN_ONLINE && zw_model_synced(m, m->now_s);
+    bool synced = m->conn == ZW_CONN_ONLINE && !m->wallet_cached && zw_model_synced(m, m->now_s);
     return bit(known, 10) | bit(known && w->total == 0, 11) | bit(known && w->publicf > 10, 12) |
            bit(m->bal && m->bal->any_unconfirmed, 13) | bit(synced, 14) |
            bit(m->have_wallet && m->have_chain, 15);
@@ -239,7 +247,7 @@ uint32_t zw_structure_key(const struct zw_model *m, size_t screen)
     k |= bit(m->narrow, 19) | bit(m->about_open, 20) | bit(m->msg[0] != 0, 21);
     k |= bit(peers_of(m) == 0, 22) | bit(m->have_info && m->info.has_solps, 23);
     k |= (uint32_t)(zw_sync_classify(m, m->now_s) & 7u) << 24;
-    return k | bit(zw_test_coin_units(m), 27);
+    return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

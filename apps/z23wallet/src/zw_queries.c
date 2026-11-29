@@ -76,17 +76,45 @@ static bool amount_key(const struct json_value *r, const char *k, int64_t *out)
     return v && !json_is_null(v) && zw_amount_from_json(v, out);
 }
 
+static int64_t zatoshi_or(const struct json_value *r, const char *k, int64_t fallback)
+{
+    const struct json_value *v = json_get(r, k);
+    return v && v->type == JSON_INT && v->val.i >= 0 && v->val.i <= ZW_MAX_MONEY ? v->val.i : fallback;
+}
+
+static int64_t balance_sum(int64_t a, int64_t b)
+{
+    return a >= 0 && b >= 0 && b <= ZW_MAX_MONEY - a ? a + b : -1;
+}
+
+/* The native classifier counts each unspent note once. Reconciled spends
+ * and funds already used by a pending transaction belong to none of these
+ * three buckets. spendable_zat is a per-send cap, not a balance bucket. */
+static void native_holdings(const struct json_value *r, struct zw_wallet *w)
+{
+    int64_t ready = zatoshi_or(r, "spendable_total_zat", -1);
+    int64_t pending = zatoshi_or(r, "pending_zat", -1);
+    int64_t unready = zatoshi_or(r, "unready_zat", -1);
+    w->private_reported = ready < w->spendable ? -1 : balance_sum(balance_sum(ready, pending), unready);
+    w->total = balance_sum(w->private_reported, zatoshi_or(r, "public_zat", -1));
+    int64_t blocks = zatoshi_or(r, "pending_min_confirmations_needed", -1);
+    if (pending > 0 && blocks > 0 && blocks <= INT32_MAX) w->pending_blocks = (int)blocks;
+}
+
 static bool parse_summary(const struct json_value *r, struct zw_wallet *w)
 {
     if (r->type != JSON_OBJ || !json_get(r, "schema")) return false;
     const struct json_value *ba = json_get(r, "balance_available");
     w->known = !ba || (ba->type == JSON_BOOL && ba->val.b);
-    bool ok = amount_key(r, "spendable_zat", &w->spendable);
-    if (!amount_key(r, "pending_zat", &w->pending)) w->pending = 0;
-    if (!amount_key(r, "public_zat", &w->publicf)) w->publicf = 0;
-    if (!amount_key(r, "immature_zat", &w->immature)) w->immature = 0;
-    if (!ok) w->known = false;
-    w->total = w->spendable + w->pending + w->publicf;
+    w->spendable = zatoshi_or(r, "spendable_zat", -1);
+    if (w->spendable < 0) {
+        w->known = false;
+        w->spendable = 0;
+    }
+    w->pending = zatoshi_or(r, "pending_zat", 0);
+    w->publicf = zatoshi_or(r, "public_zat", 0);
+    w->immature = zatoshi_or(r, "immature_zat", 0);
+    native_holdings(r, w);
     w->scanned = geti(r, "scanned_through_height", -1);
     w->behind = geti(r, "blocks_behind", 0);
     w->current = json_flag(r, "current");
@@ -97,13 +125,27 @@ static bool parse_summary(const struct json_value *r, struct zw_wallet *w)
     return true;
 }
 
+/* Legacy totals are in coins, even when JSON serializes an integral value. */
+static bool legacy_coin_key(const struct json_value *r, const char *key, int64_t *out)
+{
+    const struct json_value *v = json_get(r, key);
+    if (v && v->type == JSON_INT) {
+        if (v->val.i < 0 || v->val.i > ZW_MAX_MONEY / 100000000) return false;
+        *out = v->val.i * 100000000;
+        return true;
+    }
+    return zw_amount_from_json(v, out);
+}
+
 /* getwalletsummary [0] and z_gettotalbalance [0] share these three fields. */
 static bool parse_legacy_total(const struct json_value *r, struct zw_wallet *w)
 {
     if (r->type != JSON_OBJ) return false;
     int64_t t = 0, p = 0, total = 0;
-    if (!amount_key(r, "private", &p) || !amount_key(r, "transparent", &t)) return false;
-    if (!amount_key(r, "total", &total)) total = p + t;
+    if (!legacy_coin_key(r, "private", &p) || !legacy_coin_key(r, "transparent", &t)) return false;
+    if (!json_get(r, "total") && !json_get(r, "encumbered")) total = balance_sum(p, t);
+    else if (!legacy_coin_key(r, "total", &total)) total = -1;
+    w->private_reported = p;
     w->spendable = p;
     w->publicf = t;
     w->total = total;

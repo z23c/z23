@@ -89,9 +89,14 @@ Exit codes: 0 ok, 2 bad arguments, 3 window or backend unavailable, 4 shot faile
 ## Node facts used
 
 * Z23 `walletsummary` (`contexts/wallet/controllers/src/wallet_shielded_activity_rpc.c`):
-  `spendable_zat`, `pending_zat`, `public_zat`, `immature_zat`,
+  `spendable_zat`, `spendable_total_zat`, `pending_zat`, `unready_zat`, `public_zat`, `immature_zat`,
   `scanned_through_height`, `blocks_behind`, `current`, `locked`, `encrypted`,
-  `send_allowed`, `send_blocked_reason`, `balance_available`.
+  `send_allowed`, `send_blocked_reason`, `balance_available`. Home adds ready notes across all keys,
+  pending notes and unready notes for the reported private balance. Total adds confirmed public funds.
+  The summary counts chain-spent notes awaiting reconciliation, in-flight spends and immature public
+  rewards separately and excludes their value from these balances. Incomplete amounts display as
+  unavailable. The single-send limit comes from the node's per-key and per-input cap. The next
+  confirmation threshold is the smallest remaining wait among pending notes.
 * zclassicd beta13 `getwalletsummary [0]` (src/wallet/rpcwallet.cpp at
   v2.1.2-beta13) returns `transparent`, `private` and `total` as FormatMoney
   strings, the same fields as `z_gettotalbalance [0]`; a -32601 latches
