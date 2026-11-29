@@ -270,22 +270,6 @@ static int mcd_line(const char *line)
     return 0;
 }
 
-/* Pass 1: is this file binary to grep? A NUL anywhere flags it (grep's
- * per-buffer rule, exact for files under one 32 KiB buffer). Leaves the
- * stream rewound for pass 2. */
-static int mcd_has_nul(FILE *f, int *out)
-{
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    int found = 0;
-    while (!found && (n = getline(&line, &cap, f)) >= 0)
-        found = memchr(line, '\0', (size_t)n) != NULL;
-    free(line);
-    rewind(f);
-    *out = found;
-    return 0;
-}
 
 /* Pass 2 for a binary file: grep -vE "matches" (and notes it on stderr)
  * when at least one line is SELECTED, i.e. does not contain the exception;
@@ -325,7 +309,7 @@ static int mcd_count_file(const char *path, int *out_n)
         return 0;
     }
     int binary = 0;
-    int rc = mcd_has_nul(f, &binary);
+    int rc = lint_stream_has_nul(f, &binary);
     if (rc == 0 && binary) {
         rc = mcd_binary_note(path, f);
         (void)fclose(f);

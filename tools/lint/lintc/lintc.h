@@ -56,6 +56,8 @@ extern char g_auth[RS_AUTH][RS_PATH];
 int die(const char *msg, const char *arg);
 /* The gate table main.c dispatches on; precheck.c reads it through this. */
 const struct lint_gate *lint_gate_table(size_t *n);
+/* Detect a NUL byte and rewind the stream for the text or binary pass. */
+int lint_stream_has_nul(FILE *f, int *out);
 int fin(FILE *f, char *line, const char *path, int rc);
 int reg_fail(regex_t *re, int err);
 int ovf(int n, size_t cap);

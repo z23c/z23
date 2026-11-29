@@ -427,22 +427,6 @@ static int cphs_edge_add(const char *path, const char *include)
                      &g_cphs_edges[g_cphs_nedges++]);
 }
 
-/* Pass 1: is this file binary to grep? A NUL anywhere flags it (grep's
- * per-buffer rule, exact for files under one 32 KiB buffer). Leaves the
- * stream rewound for pass 2. */
-static int cphs_has_nul(FILE *f, int *out)
-{
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    int found = 0;
-    while (!found && (n = getline(&line, &cap, f)) >= 0)
-        found = memchr(line, '\0', (size_t)n) != NULL;
-    free(line);
-    rewind(f);
-    *out = found;
-    return 0;
-}
 
 /* Pass 2 for a binary file: grep matches the ERE against the raw buffer,
  * NULs included; testing each NUL-separated segment is exact because the
@@ -506,7 +490,7 @@ static int cphs_scan_file(const char *file, const char *root)
         return 0;
     }
     int binary = 0;
-    int rc = cphs_has_nul(f, &binary);
+    int rc = lint_stream_has_nul(f, &binary);
     if (rc == 0 && binary) {
         rc = cphs_binary_note(file, f);
         (void)fclose(f);

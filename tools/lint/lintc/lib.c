@@ -1436,3 +1436,17 @@ int cic_invoke(const char *gate, int merge_err, char *out, size_t cap,
         return 2;
     return capture_cmd(cmd, out, cap, code);
 }
+
+int lint_stream_has_nul(FILE *f, int *out)
+{
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    int found = 0;
+    while (!found && (n = getline(&line, &cap, f)) >= 0)
+        found = memchr(line, '\0', (size_t)n) != NULL;
+    free(line);
+    rewind(f);
+    *out = found;
+    return 0;
+}

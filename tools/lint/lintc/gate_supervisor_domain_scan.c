@@ -145,22 +145,6 @@ static int sd_emit(const char *path, long lno, const char *line, size_t len)
     return 0;
 }
 
-/* Pass 1: is this file binary to grep? A NUL anywhere flags it (grep's
- * per-buffer rule, exact for files under one 32 KiB buffer). Leaves the
- * stream rewound for pass 2. */
-static int sd_has_nul(FILE *f, int *out)
-{
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    int found = 0;
-    while (!found && (n = getline(&line, &cap, f)) >= 0)
-        found = memchr(line, '\0', (size_t)n) != NULL;
-    free(line);
-    rewind(f);
-    *out = found;
-    return 0;
-}
 
 /* Pass 2 for a binary file: grep matches the ERE against the raw buffer,
  * NULs included; testing each NUL-separated segment is exact because the
@@ -214,7 +198,7 @@ static int sd_scan_file(const char *path)
         return 0;
     }
     int binary = 0;
-    int rc = sd_has_nul(f, &binary);
+    int rc = lint_stream_has_nul(f, &binary);
     if (rc == 0)
         rc = binary ? sd_binary_note(path, f) : sd_text_lines(path, f);
     if (ferror(f))

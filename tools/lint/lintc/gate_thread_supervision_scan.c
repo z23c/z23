@@ -189,22 +189,6 @@ static void tss_grep_diag(const char *path, int errnum)
     fprintf(stderr, "grep: %s: %s\n", path, strerror(errnum));
 }
 
-/* Pass 1: is this file binary to grep? A NUL anywhere flags it (grep's
- * per-buffer rule, exact for files under one 32 KiB buffer). Leaves the
- * stream rewound for the next pass. */
-static int tss_has_nul(FILE *f, int *out)
-{
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
-    int found = 0;
-    while (!found && (n = getline(&line, &cap, f)) >= 0)
-        found = memchr(line, '\0', (size_t)n) != NULL;
-    free(line);
-    rewind(f);
-    *out = found;
-    return 0;
-}
 
 /* An ERE over one buffer, NUL-segment-wise: exact because the ERE itself
  * contains no NUL, so no match can span a NUL. */
@@ -361,7 +345,7 @@ static int tss_scan_file(const char *path)
         return 0;
     }
     int binary = 0;
-    int rc = tss_has_nul(f, &binary);
+    int rc = lint_stream_has_nul(f, &binary);
     if (rc == 0 && binary) {
         (void)tss_cover_binary(f);
         tss_rows_binary(path, f);
