@@ -21,6 +21,10 @@ extern size_t dl_precheck_plan(struct dl_row *, size_t, const char *,
                                struct dl_row **, size_t) __attribute__((weak));
 #endif
 
+static int dlx_train_unheld_head_case(void);
+static int dlx_train_held_solo_case(void);
+static int dlx_precheck_next_beat_case(void);
+
 static int dlx_precheck_plan_case(void)
 {
     int failures = 0;
@@ -721,6 +725,9 @@ int dlx_publication_hold_cases(void)
 #if !defined(_WIN32)
     failures += dlx_precheck_plan_case();
     failures += dlx_precheck_hold_race_case();
+    failures += dlx_train_unheld_head_case();
+    failures += dlx_train_held_solo_case();
+    failures += dlx_precheck_next_beat_case();
 #endif
     failures += dlx_picker_held_alone();
     failures += dlx_picker_inflight();
@@ -2500,6 +2507,167 @@ bool dlx_pc_skip_marks_note(void)
          !dlx_pc_ran(&rig, "check-core-seal");
     dlx_restore();
     return ok;
+}
+
+static int dlx_train_unheld_head_case(void)
+{
+    int failures = 0;
+    TEST("land: enabled train picks an unheld head and excludes the earlier held row") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char b[64], later[64];
+        dlx_isolate("picker_train_unheld");
+        ASSERT(dlx_rig_make(&rig, "picker_train_unheld_rig"));
+        ASSERT(dlx_qp_branch(&rig, "picker-tr-b", "b.txt", "b\n", NULL, NULL, b));
+        ASSERT(dlx_qp_branch(&rig, "picker-tr-c", "c.txt", "c\n", NULL, NULL, later));
+        ASSERT(setenv("ZCL_LAND_PROOF_STUB", "running", 1) == 0);
+        ASSERT(setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1) == 0);
+        ASSERT(setenv("ZCL_LAND_TRAIN_WIDTH", "3", 1) == 0);
+        ASSERT(dlx_qp_submit(&rig, rig.tip, 1));
+        ASSERT(dlx_qp_submit(&rig, b, 2));
+        ASSERT(dlx_qp_submit(&rig, later, 3));
+        dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 1);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "started");
+        ASSERT_EQ(dlx_int(&c, "seq"), 2);
+        ASSERT_EQ(dlx_int(&c, "train_members"), 1); dlx_end(&c);
+        ASSERT(dlx_status_json(&c));
+        const struct json_value *flight = json_get(&c.reply.data, "in_flight");
+        const struct json_value *members = flight ? json_get(flight, "train_members") : NULL;
+        const struct json_value *queued = dlx_arr(&c, "queued");
+        ASSERT(flight && json_get_int(json_get(flight, "seq")) == 2);
+        ASSERT(members && members->num_children == 1);
+        ASSERT_EQ(json_get_int(&members->children[0]), 3);
+        ASSERT(queued && queued->num_children == 2);
+        const struct json_value *held = NULL;
+        for (size_t i = 0; i < queued->num_children; i++)
+            if (json_get_int(json_get(&queued->children[i], "seq")) == 1)
+                held = &queued->children[i];
+        ASSERT(held && json_get_bool(json_get(held, "publication_hold")));
+        ASSERT_STR_EQ(dlx_jstr(held, "train_intent"), "");
+        dlx_end(&c);
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_train_held_solo_case(void)
+{
+    int failures = 0;
+    TEST("land: enabled train proves the only held row solo") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        dlx_isolate("picker_train_held_solo");
+        ASSERT(dlx_rig_make(&rig, "picker_train_held_solo_rig"));
+        ASSERT(setenv("ZCL_LAND_PROOF_STUB", "running", 1) == 0);
+        ASSERT(setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1) == 0);
+        ASSERT(setenv("ZCL_LAND_TRAIN_WIDTH", "3", 1) == 0);
+        ASSERT(dlx_qp_submit(&rig, rig.tip, 1));
+        dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 1);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "started");
+        ASSERT_EQ(dlx_int(&c, "seq"), 1);
+        ASSERT(json_get(&c.reply.data, "train_members") == NULL); dlx_end(&c);
+        ASSERT(dlx_status_json(&c));
+        const struct json_value *flight = json_get(&c.reply.data, "in_flight");
+        const struct json_value *members = flight ? json_get(flight, "train_members") : NULL;
+        ASSERT(flight && json_get_int(json_get(flight, "seq")) == 1);
+        ASSERT(json_get_bool(json_get(flight, "publication_hold")));
+        ASSERT(!members || members->num_children == 0);
+        dlx_end(&c);
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static bool dlx_precheck_next_beat_setup(struct dlx_precheck_hold_race *r)
+{
+    struct dlx_call c;
+    if (!dlx_precheck_hold_race_branches(r)) return false;
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    if (!dlx_qp_submit(&r->rig, r->rig.tip, 1)) return false;
+    dlx_begin(&c, "step");
+    bool ok = dlx_run(&c) && dlx_ok(&c) && !strcmp(dlx_str(&c, "state"), "started");
+    dlx_end(&c);
+    if (!ok || !dlx_precheck_hold_race_driver(r) ||
+        !dlx_qp_submit(&r->rig, r->b, 2) || !dlx_qp_submit(&r->rig, r->a, 3) ||
+        !dlx_qp_submit(&r->rig, r->c, 4)) return false;
+    dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 3);
+    ok = dlx_run(&c) && dlx_ok(&c);
+    dlx_end(&c);
+    return ok;
+}
+
+/* Make the same two fixture rows due again on the same main, without moving
+ * main and thereby requeuing the in-flight row before the next precheck. */
+static bool dlx_precheck_next_beat_due(const struct dlx_precheck_hold_race *r)
+{
+    char body[16384], path[1400], anchor[32];
+    size_t len = 0;
+    if (!dlx_queue_bytes(body, sizeof(body), &len)) return false;
+    body[len] = '\0';
+    for (int seq = 3; seq <= 4; seq++) {
+        (void)snprintf(anchor, sizeof(anchor), "{\"seq\":%d,", seq);
+        char *row = strstr(body, anchor), *end = row ? strchr(row, '\n') : NULL;
+        char *field = row ? strstr(row, "\"prechecked_main\":\"") : NULL;
+        if (!end || !field || field >= end) return false;
+        field += strlen("\"prechecked_main\":\"");
+        if (field + 40 >= end || field[40] != '"' || strncmp(field, r->main, 40))
+            return false;
+        memset(field, '0', 40);
+    }
+    return snprintf(path, sizeof(path), "%s/queue.jsonl", r->land) < (int)sizeof(path) &&
+           dlx_write(path, body);
+}
+
+static int dlx_precheck_next_beat_case(void)
+{
+    int failures = 0;
+    TEST("land: a hold released after planning changes only the next beat's order") {
+        struct dlx_precheck_hold_race r;
+        struct dlx_call c;
+        char path[1400], log[16384];
+        size_t first_len = 0, next_len = 0;
+        int status = 0;
+        dlx_isolate("picker_next_beat");
+        ASSERT(dlx_precheck_next_beat_setup(&r));
+        pid_t child = fork();
+        ASSERT(child >= 0);
+        if (child == 0) dlx_precheck_hold_race_release(&r);
+        dlx_begin(&c, "step");
+        bool ran = dlx_run(&c) && dlx_ok(&c);
+        long long checked = dlx_int(&c, "queued_prechecked");
+        dlx_end(&c);
+        pid_t waited = dlx_wait_child(child, &status);
+        ASSERT(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        ASSERT(ran);
+        ASSERT_EQ(checked, 3);
+        ASSERT(dlx_precheck_hold_race_log(&r));
+        ASSERT(snprintf(path, sizeof(path), "%s/logs/precheck.log", r.land) < (int)sizeof(path));
+        ASSERT(dlx_slurp(path, log, sizeof(log) - 1, &first_len));
+        ASSERT(dlx_precheck_next_beat_due(&r));
+        dlx_begin(&c, "step");
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        ASSERT_EQ(dlx_int(&c, "queued_prechecked"), 2); dlx_end(&c);
+        ASSERT(dlx_slurp(path, log, sizeof(log) - 1, &next_len));
+        ASSERT(next_len > first_len);
+        log[next_len] = '\0';
+        const char *released = strstr(log + first_len, " seq=3 ");
+        const char *later = strstr(log + first_len, " seq=4 ");
+        ASSERT(released && later && released < later);
+        ASSERT(!strstr(released + 1, " seq=3 "));
+        ASSERT(!strstr(later + 1, " seq=4 "));
+        PASS();
+    } _test_next:;
+    dlx_restore();
+    return failures;
 }
 
 #endif /* !defined(_WIN32) */

@@ -1804,7 +1804,9 @@ can start only when no unheld row is pickable, is proven alone, and never joins
 a train. It cannot be sealed or published until released; an already in-flight
 train head can be held and remains in flight.
 The queued precheck walk follows the same order, replaying held rows after
-unheld due rows reached in the same beat.
+unheld due rows reached in the same beat. Its order is fixed when the beat
+starts and persists if holds change during that beat; the next beat reflects
+the changed holds.
 
 The queue codec reserves a strict, exact predecessor tuple and an internal
 classifier distinguishes pending anchors from divergence. Submit and scheduler
