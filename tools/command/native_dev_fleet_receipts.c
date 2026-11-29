@@ -10,7 +10,6 @@
 #include "sha3/sha3.h"
 #include "util/path_util.h"
 
-#include <ctype.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -94,15 +93,6 @@ static bool fleet_suffix(const char *text, const char *suffix)
 {
     size_t a = strlen(text), b = strlen(suffix);
     return a >= b && strcmp(text + a - b, suffix) == 0;
-}
-
-static bool fleet_lower_hex(const char *text, size_t length)
-{
-    if (!text || strlen(text) != length) return false;
-    for (size_t i = 0; i < length; i++)
-        if (!isdigit((unsigned char)text[i]) &&
-            !(text[i] >= 'a' && text[i] <= 'f')) return false;
-    return true;
 }
 
 static bool fleet_field(const char *body, const char *key,
@@ -198,7 +188,7 @@ static bool fleet_receipt_seal_digest_ok(const char *raw, const char *seal)
     char body_sha[65];
     bool declared_ok = fleet_field(seal, "receipt_sha3", declared,
                                    sizeof(declared)) &&
-                       fleet_lower_hex(declared, 64);
+                       zcl_is_lower_hex(declared, 64);
     if (!declared_ok) return false;
     fleet_hash(raw, (size_t)(seal - raw), body_sha);
     return strcmp(body_sha, declared) == 0;
@@ -259,10 +249,10 @@ static bool fleet_receipt_parse_numbers(const char *index_text,
  * either GENESIS or a full digest. */
 static bool fleet_receipt_head_shapes_ok(const struct fleet_receipt *receipt)
 {
-    bool head_ok = fleet_lower_hex(receipt->head, 40) ||
-                   fleet_lower_hex(receipt->head, 64);
+    bool head_ok = zcl_is_lower_hex(receipt->head, 40) ||
+                   zcl_is_lower_hex(receipt->head, 64);
     bool prev_ok = strcmp(receipt->prev_sha, "GENESIS") == 0 ||
-                   fleet_lower_hex(receipt->prev_sha, 64);
+                   zcl_is_lower_hex(receipt->prev_sha, 64);
     return head_ok && prev_ok;
 }
 
@@ -271,7 +261,7 @@ static bool fleet_receipt_output_ok(const struct fleet_receipt *receipt)
 {
     return !strchr(receipt->output, '/') &&
            !strchr(receipt->output, '\\') &&
-           fleet_lower_hex(receipt->output_sha, 64);
+           zcl_is_lower_hex(receipt->output_sha, 64);
 }
 
 /* The numbers parsed, head_sha equals head_sha_after, every digest field is
@@ -283,8 +273,8 @@ static bool fleet_receipt_fields_consistent(const struct fleet_receipt *receipt,
     return numbers_ok &&
            strcmp(receipt->head, receipt->head_after) == 0 &&
            shapes_ok &&
-           fleet_lower_hex(receipt->status_sha, 64) &&
-           fleet_lower_hex(receipt->diff_sha, 64) && receipt->branch[0] &&
+           zcl_is_lower_hex(receipt->status_sha, 64) &&
+           zcl_is_lower_hex(receipt->diff_sha, 64) && receipt->branch[0] &&
            fleet_receipt_output_ok(receipt);
 }
 
