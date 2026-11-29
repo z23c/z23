@@ -1726,6 +1726,60 @@ static int dvx_usage_path_floor(void)
     return failures;
 }
 
+static int dvx_verdict_token_coverage(const char *root)
+{
+    int failures = 0;
+    TEST("outcomes: missing and invalid completion counters remain unknown") {
+        const char *rows =
+            "{\"model\":\"mixed\",\"verdict\":\"PASS\",\"completion_tokens\":0}\n"
+            "{\"model\":\"mixed\",\"verdict\":\"FAIL\",\"completion_tokens\":7}\n"
+            "{\"model\":\"mixed\",\"verdict\":\"TIMEOUT\"}\n"
+            "{\"model\":\"mixed\",\"completion_tokens\":-1}\n"
+            "{\"model\":\"mixed\",\"completion_tokens\":1.5}\n"
+            "{\"model\":\"mixed\",\"completion_tokens\":\"4\"}\n"
+            "{\"model\":\"zero\",\"completion_tokens\":0}\n"
+            "{\"model\":\"unknown\",\"completion_tokens\":null}\n";
+        ASSERT(dvx_write(root, "coverage.jsonl", rows));
+        char path[1024];
+        (void)snprintf(path, sizeof(path), "%s/coverage.jsonl", root);
+        struct dvx_call c;
+        dvx_call_on(&c, path, NULL, NULL);
+        ASSERT(dvx_run(&c) && dvx_ok(&c));
+        const struct json_value *mixed = dvx_model(&c, "mixed");
+        const struct json_value *zero = dvx_model(&c, "zero");
+        const struct json_value *unknown = dvx_model(&c, "unknown");
+        ASSERT(mixed != NULL && zero != NULL && unknown != NULL);
+        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_total"), 7);
+        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_reported"), 2);
+        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_unreported"), 4);
+        const struct json_value *zero_total = json_get(zero, "completion_tokens_total");
+        ASSERT(zero_total != NULL && zero_total->type == JSON_INT);
+        ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_total"), 0);
+        ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_reported"), 1);
+        const struct json_value *costs = json_get(mixed, "receipt_cost_by_verdict");
+        ASSERT(costs != NULL && costs->type == JSON_OBJ);
+        const struct json_value *pass = json_get(costs, "PASS");
+        const struct json_value *fail = json_get(costs, "FAIL");
+        const struct json_value *timeout = json_get(costs, "TIMEOUT");
+        ASSERT(pass && fail && timeout);
+        ASSERT_EQ(dvx_entry_int(pass, "attempts_reporting_tokens"), 1);
+        ASSERT_EQ(dvx_entry_int(pass, "reported_completion_tokens"), 0);
+        ASSERT_EQ(dvx_entry_int(fail, "reported_completion_tokens"), 7);
+        ASSERT_EQ(dvx_entry_int(timeout, "attempts"), 1);
+        ASSERT_EQ(dvx_entry_int(timeout, "attempts_reporting_tokens"), 0);
+        const struct json_value *missing_cost = json_get(timeout, "reported_completion_tokens");
+        ASSERT(missing_cost && missing_cost->type == JSON_NULL);
+        const struct json_value *total = json_get(unknown, "completion_tokens_total");
+        ASSERT(total != NULL && total->type == JSON_NULL);
+        ASSERT_EQ(dvx_entry_int(unknown, "completion_tokens_reported"), 0);
+        ASSERT_EQ(dvx_entry_int(unknown, "completion_tokens_unreported"), 1);
+        dvx_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_devagent_outcomes(void);
 int test_devagent_outcomes(void)
 {
@@ -1822,53 +1876,7 @@ int test_devagent_outcomes(void)
         PASS();
     }
 
-    TEST("outcomes: missing and invalid completion counters remain unknown") {
-        const char *rows =
-            "{\"model\":\"mixed\",\"verdict\":\"PASS\",\"completion_tokens\":0}\n"
-            "{\"model\":\"mixed\",\"verdict\":\"FAIL\",\"completion_tokens\":7}\n"
-            "{\"model\":\"mixed\",\"verdict\":\"TIMEOUT\"}\n"
-            "{\"model\":\"mixed\",\"completion_tokens\":-1}\n"
-            "{\"model\":\"mixed\",\"completion_tokens\":1.5}\n"
-            "{\"model\":\"mixed\",\"completion_tokens\":\"4\"}\n"
-            "{\"model\":\"zero\",\"completion_tokens\":0}\n"
-            "{\"model\":\"unknown\",\"completion_tokens\":null}\n";
-        ASSERT(dvx_write(root, "coverage.jsonl", rows));
-        char path[1024];
-        (void)snprintf(path, sizeof(path), "%s/coverage.jsonl", root);
-        struct dvx_call c;
-        dvx_call_on(&c, path, NULL, NULL);
-        ASSERT(dvx_run(&c) && dvx_ok(&c));
-        const struct json_value *mixed = dvx_model(&c, "mixed");
-        const struct json_value *zero = dvx_model(&c, "zero");
-        const struct json_value *unknown = dvx_model(&c, "unknown");
-        ASSERT(mixed != NULL && zero != NULL && unknown != NULL);
-        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_total"), 7);
-        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_reported"), 2);
-        ASSERT_EQ(dvx_entry_int(mixed, "completion_tokens_unreported"), 4);
-        const struct json_value *zero_total = json_get(zero, "completion_tokens_total");
-        ASSERT(zero_total != NULL && zero_total->type == JSON_INT);
-        ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_total"), 0);
-        ASSERT_EQ(dvx_entry_int(zero, "completion_tokens_reported"), 1);
-        const struct json_value *costs = json_get(mixed, "receipt_cost_by_verdict");
-        ASSERT(costs != NULL && costs->type == JSON_OBJ);
-        const struct json_value *pass = json_get(costs, "PASS");
-        const struct json_value *fail = json_get(costs, "FAIL");
-        const struct json_value *timeout = json_get(costs, "TIMEOUT");
-        ASSERT(pass && fail && timeout);
-        ASSERT_EQ(dvx_entry_int(pass, "attempts_reporting_tokens"), 1);
-        ASSERT_EQ(dvx_entry_int(pass, "reported_completion_tokens"), 0);
-        ASSERT_EQ(dvx_entry_int(fail, "reported_completion_tokens"), 7);
-        ASSERT_EQ(dvx_entry_int(timeout, "attempts"), 1);
-        ASSERT_EQ(dvx_entry_int(timeout, "attempts_reporting_tokens"), 0);
-        const struct json_value *missing_cost = json_get(timeout, "reported_completion_tokens");
-        ASSERT(missing_cost && missing_cost->type == JSON_NULL);
-        const struct json_value *total = json_get(unknown, "completion_tokens_total");
-        ASSERT(total != NULL && total->type == JSON_NULL);
-        ASSERT_EQ(dvx_entry_int(unknown, "completion_tokens_reported"), 0);
-        ASSERT_EQ(dvx_entry_int(unknown, "completion_tokens_unreported"), 1);
-        dvx_end(&c);
-        PASS();
-    }
+    failures += dvx_verdict_token_coverage(root);
 
     TEST("outcomes: completion counter overflow refuses partial data") {
         const char *rows =
