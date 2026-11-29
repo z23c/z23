@@ -62,6 +62,8 @@ struct agent_security_posture {
 
 void agent_security_posture_collect(struct agent_security_posture *out,
                                     struct node_db *ndb);
+/* Reporting only: status explicitly supports public or checkpoint-local readiness. */
+bool agent_security_posture_status_ready(const char *status, bool allow_checkpoint);
 bool agent_security_posture_allows_public_serving(
     const struct agent_security_posture *posture);
 /* The posture rung of the status ladders: review is needed unless the only

@@ -13,4 +13,10 @@ struct json_value;
 bool rpc_operator_snapshot(const struct json_value *params, bool help,
                            struct json_value *result);
 
+#ifdef ZCL_TESTING
+struct operator_capture;
+void operator_snapshot_render_for_test(struct json_value *result,
+                                       const struct operator_capture *capture);
+#endif
+
 #endif

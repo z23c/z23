@@ -26,6 +26,7 @@
 #include "test/test_core.h"
 
 #include "controllers/agent_security_posture.h"
+#include "json/json.h"
 #include "models/database.h"
 #include "platform/clock.h"
 #include "storage/progress_store.h"
@@ -166,6 +167,18 @@ struct ap_collector {
     struct agent_security_posture posture;
 };
 
+static bool ap_reported_permission(const struct agent_security_posture *p,
+                                   const char *key, bool expected)
+{
+    struct json_value out = {0};
+    json_set_object(&out);
+    agent_push_security_posture_snapshot_json(&out, "security_posture", p);
+    const struct json_value *field = json_get(json_get(&out, "security_posture"), key);
+    bool ok = field && field->type == JSON_BOOL && json_get_bool(field) == expected;
+    json_free(&out);
+    return ok;
+}
+
 static void *ap_collect(void *arg)
 {
     struct ap_collector *c = arg;
@@ -210,6 +223,23 @@ static int ap_check_cold_busy(struct node_db *ndb, struct ap_locker *lk)
     AP_CHECK("cold busy: node_db_available is false", !c.posture.node_db_available);
     AP_CHECK("cold busy: no prior snapshot -> cache_age_ms is the sentinel",
              c.posture.cache_age_ms == -1);
+    AP_CHECK("cold busy: public eligibility is not reported as observed",
+             ap_reported_permission(&c.posture, "public_serving_allowed", false));
+    AP_CHECK("cold busy: local readiness is not reported as observed",
+             ap_reported_permission(&c.posture, "local_ready_allowed", false));
+    snprintf(c.posture.status, sizeof(c.posture.status), "db_maintenance_in_progress");
+    AP_CHECK("cold maintenance: public eligibility is not reported as observed",
+             ap_reported_permission(&c.posture, "public_serving_allowed", false));
+    snprintf(c.posture.status, sizeof(c.posture.status), "future_unknown_status");
+    AP_CHECK("unknown future status cannot report public eligibility",
+             ap_reported_permission(&c.posture, "public_serving_allowed", false));
+    snprintf(c.posture.status, sizeof(c.posture.status), "checkpoint_verified");
+    c.posture.review_required = true;
+    c.posture.checkpoint_verified = true;
+    AP_CHECK("checkpoint permits local readiness report",
+             ap_reported_permission(&c.posture, "local_ready_allowed", true));
+    AP_CHECK("checkpoint does not permit public eligibility report",
+             ap_reported_permission(&c.posture, "public_serving_allowed", false));
     return failures;
 }
 
@@ -253,6 +283,8 @@ static int case_collect_nonblocking_scenario(void)
              strcmp(still_busy.status, "posture_unavailable_busy") == 0);
     AP_CHECK("still busy: cache_age_ms is now a real, non-sentinel age",
              still_busy.cache_age_ms >= 0);
+    AP_CHECK("still busy: cached placeholder cannot report public eligibility",
+             ap_reported_permission(&still_busy, "public_serving_allowed", false));
 
     /* 3. Release; the SAME connection now serves a fresh, full collect. */
     ap_unlock_connection(&lk, th);
@@ -281,6 +313,12 @@ static int case_collect_nonblocking_scenario(void)
              warm_busy.node_db_available == live.node_db_available);
     AP_CHECK("warm busy: upgrades to the real status, not the busy marker",
              strcmp(warm_busy.status, live.status) == 0);
+    AP_CHECK("warm busy: reports the cached public eligibility",
+             ap_reported_permission(&warm_busy, "public_serving_allowed",
+                                    agent_security_posture_allows_public_serving(&live)));
+    AP_CHECK("warm busy: reports the cached local readiness",
+             ap_reported_permission(&warm_busy, "local_ready_allowed",
+                                    agent_security_posture_allows_local_ready(&live)));
 
     ap_unlock_connection(&lk, th);
 
@@ -501,6 +539,13 @@ static int case_progress_contention_preserves_bootstrap(void)
              live.full_history_validation_complete && live.anchor_history_complete &&
              live.nullifier_history_complete && !live.review_required &&
              agent_security_posture_allows_public_serving(&live));
+    AP_CHECK("progress busy: observed good posture reports public eligibility",
+             ap_reported_permission(&live, "public_serving_allowed", true));
+    struct agent_security_posture cached_good = live;
+    cached_good.served_from_cache = true;
+    cached_good.cache_age_ms = 100;
+    AP_CHECK("progress busy: cached good posture keeps public eligibility",
+             ap_reported_permission(&cached_good, "public_serving_allowed", true));
     AP_CHECK("progress busy: persisted bootstrap now requires review",
              node_db_state_set(&ndb, "cec.sync_state", "empty", sizeof "empty"));
     AP_CHECK("progress busy: change only live bootstrap evidence",

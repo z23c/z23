@@ -5,6 +5,46 @@
 
 #include "test/syncdiag_rpc_fixture.h"
 #include "test/test_block_map.h"
+#include "controllers/event_operator_snapshot_controller.h"
+
+static bool operator_posture_fields_match(const struct json_value *out,
+                                          bool expected, bool review)
+{
+    const struct json_value *posture = json_get(out, "security_posture");
+    const struct json_value *summary = json_get(out, "summary");
+    const struct json_value *inv = json_get(json_get(out, "invariants"), "security_posture");
+    const struct json_value *root_ok = json_get(out, "security_posture_ok");
+    const struct json_value *summary_ok = json_get(summary, "security_posture_ok");
+    const struct json_value *allowed = json_get(posture, "public_serving_allowed");
+    const char *status = json_get_str(json_get(inv, "status"));
+    return root_ok && root_ok->type == JSON_BOOL && json_get_bool(root_ok) == expected &&
+           summary_ok && summary_ok->type == JSON_BOOL && json_get_bool(summary_ok) == expected &&
+           allowed && allowed->type == JSON_BOOL && json_get_bool(allowed) == expected &&
+           status && strcmp(status, review ? "fail" : expected ? "pass" : "unknown") == 0;
+}
+
+static int test_operator_snapshot_busy_posture_reporting(void)
+{
+    const char *statuses[] = { "posture_unavailable_busy", "db_maintenance_in_progress",
+                               "", "future_unknown_status", "checkpoint_verified", "ok",
+                               "posture_unavailable_busy" };
+    int failures = 0;
+    printf("api: operator snapshot reports unknown posture conservatively... ");
+    for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); ++i) {
+        struct operator_capture capture = {0};
+        struct json_value out = {0};
+        snprintf(capture.security_posture_status, sizeof(capture.security_posture_status),
+                 "%s", statuses[i]);
+        capture.security_review_required = i == 6;
+        operator_snapshot_render_for_test(&out, &capture);
+        bool expected = i == 5;
+        if (!operator_posture_fields_match(&out, expected, i == 6))
+            failures++;
+        json_free(&out);
+    }
+    if (failures) printf("FAIL\n"); else printf("OK\n");
+    return failures;
+}
 
 static int test_operator_snapshot_unavailable_capture(void)
 {
@@ -1367,6 +1407,7 @@ int syncdiag_cases_agent_status(void)
     failures += syncdiag_cases_agent_status_mirror_cache();
     failures += syncdiag_cases_agent_status_status_alias();
     failures += syncdiag_cases_agent_status_operator_snapshot();
+    failures += test_operator_snapshot_busy_posture_reporting();
     failures += test_operator_snapshot_unavailable_capture();
     failures += syncdiag_cases_agent_status_edge_states();
     failures += syncdiag_cases_agent_status_capability_blocker();

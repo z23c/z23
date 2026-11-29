@@ -494,6 +494,12 @@ void agent_security_posture_collect(struct agent_security_posture *out,
 #endif
 }
 
+bool agent_security_posture_status_ready(const char *status, bool allow_checkpoint)
+{
+    return status && (strcmp(status, "ok") == 0 ||
+        (allow_checkpoint && strcmp(status, "checkpoint_verified") == 0));
+}
+
 bool agent_security_posture_allows_public_serving(
     const struct agent_security_posture *posture)
 {
@@ -534,7 +540,10 @@ void agent_push_security_posture_snapshot_json(
     json_push_kv_int(&obj, "schema_version", 1);
     json_push_kv_str(&obj, "status", posture->status);
     json_push_kv_bool(&obj, "review_required", posture->review_required);
+    /* Only known good statuses support a green report. This does not change
+     * the serving or checkpoint-local trust predicates. */
     json_push_kv_bool(&obj, "public_serving_allowed",
+        agent_security_posture_status_ready(posture->status, false) &&
         agent_security_posture_allows_public_serving(posture));
     /* Never serve stale/partial posture silently: a busy-partial or
      * last-known-good snapshot always carries served_from_cache=true plus
@@ -596,6 +605,7 @@ void agent_push_security_posture_snapshot_json(
                       posture->checkpoint_verified);
     json_push_kv_int(&obj, "checkpoint_height", posture->checkpoint_height);
     json_push_kv_bool(&obj, "local_ready_allowed",
+                      agent_security_posture_status_ready(posture->status, true) &&
                       agent_security_posture_allows_local_ready(posture));
     json_push_kv_str(&obj, "next_action", posture->next_action);
     json_push_kv_str(&obj, "semantics",

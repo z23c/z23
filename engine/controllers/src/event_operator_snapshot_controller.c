@@ -12,6 +12,7 @@
 #include "controllers/event_operator_snapshot_controller.h"
 
 #include "controllers/agent_controller.h"
+#include "controllers/agent_security_posture.h"
 #include "controllers/network_controller.h"
 #include "controllers/strong_params.h"
 #include "chain/chainparams.h"
@@ -243,6 +244,7 @@ static void operator_push_security_posture(
     json_push_kv_bool(&posture, "review_required",
                       capture->security_review_required);
     json_push_kv_bool(&posture, "public_serving_allowed",
+                      agent_security_posture_status_ready(capture->security_posture_status, false) &&
                       !capture->security_review_required);
     json_push_kv_str(&posture, "next_action",
                      capture->security_posture_next_action[0]
@@ -300,6 +302,7 @@ static void operator_build_summary(struct json_value *summary,
     json_push_kv_bool(summary, "security_review_required",
                       capture->security_review_required);
     json_push_kv_bool(summary, "security_posture_ok",
+                      agent_security_posture_status_ready(capture->security_posture_status, false) &&
                       !capture->security_review_required);
     json_push_kv_str(summary, "security_posture_status",
                      capture->security_posture_status[0]
@@ -563,7 +566,9 @@ static void operator_push_invariant_report(
         "per-class counts are derived from one locked blocker entry copy");
     operator_push_invariant(
         &invariants, "security_posture",
-        capture->security_review_required ? "fail" : "pass",
+        capture->security_review_required ? "fail" :
+        agent_security_posture_status_ready(capture->security_posture_status, false)
+            ? "pass" : "unknown",
         "healthy and serving require a review-free security posture");
     const char *peer_direction_status =
         operator_peer_direction_status(capture);
@@ -608,6 +613,7 @@ static void operator_build_snapshot(struct json_value *result,
     json_push_kv_bool(result, "security_review_required",
                       capture->security_review_required);
     json_push_kv_bool(result, "security_posture_ok",
+                      agent_security_posture_status_ready(capture->security_posture_status, false) &&
                       !capture->security_review_required);
     json_push_kv_str(result, "primary_blocker", verdict.primary);
     json_push_kv_str(result, "next_action", verdict.next_action);
@@ -691,6 +697,14 @@ static void operator_build_snapshot(struct json_value *result,
     json_push_kv(result, "summary", &summary);
     json_free(&summary);
 }
+
+#ifdef ZCL_TESTING
+void operator_snapshot_render_for_test(struct json_value *result,
+                                       const struct operator_capture *capture)
+{
+    operator_build_snapshot(result, capture);
+}
+#endif
 
 bool rpc_operator_snapshot(const struct json_value *params, bool help,
                            struct json_value *result)
