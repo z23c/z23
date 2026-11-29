@@ -148,6 +148,7 @@ static int dlt_send_cases(void)
         ASSERT(dlt_write(p, "dirty\n", 0644));
         dlt_send(&c, &r, NULL);
         ASSERT(dlt_refused(&c, "SEND_DIRTY_TREE"));
+        ASSERT(!json_get(json_get(&c.reply.data, "failure_facts"), "commit"));
         ASSERT(access(r.log, F_OK) != 0);
         dlt_end(&c);
         ASSERT(DLT_GIT(NULL, 0, r.sender, "checkout", "--quiet", "--",
@@ -307,9 +308,10 @@ static bool dlt_relay_transport(const struct dlt_rig *rig, char binary[900])
         "    int receive = 0;\n"
         "    for (int i = 2; i < argc; i++)\n"
         "        if (strcmp(argv[i], \"receive\") == 0) receive = 1;\n"
-        "    if (argc < 2 || strcmp(argv[1], \"ssh\") || !receive) return 0;\n"
         "    const char *mode = getenv(\"ZCL_DLT_RELAY_MODE\");\n"
         "    if (!mode) return 70;\n"
+        "    if (argc >= 2 && !strcmp(argv[1], \"scp\") && !strcmp(mode, \"copy\")) return 2;\n"
+        "    if (argc < 2 || strcmp(argv[1], \"ssh\") || !receive) return 0;\n"
         "    if (strcmp(mode, \"success\") == 0) {\n"
         "        puts(\"{\\\"ok\\\":true,\\\"seq\\\":7}\");\n"
         "        return 0;\n    }\n"
@@ -477,6 +479,71 @@ static int dlt_relay_cases(void)
         dlt_end(&call);
         PASS();
     }
+    TEST("land.send: failed receiver retains the passing precheck observations") {
+        char dir[900], lint[900], tip[100];
+        ASSERT(DLT_GIT(tip, sizeof tip, rig.sender, "rev-parse", "HEAD") == 0);
+        ASSERT(strlen(tip) >= 40);
+        tip[40] = '\0';
+        (void)snprintf(dir, sizeof dir, "%s/build", rig.sender);
+        ASSERT(mkdir(dir, 0755) == 0);
+        (void)snprintf(dir, sizeof dir, "%s/build/bin", rig.sender);
+        ASSERT(mkdir(dir, 0755) == 0);
+        (void)snprintf(lint, sizeof lint, "%s/build/bin/z23-lint", rig.sender);
+        ASSERT(dlt_write(lint, DLT_PC_LINT, 0755));
+        zcl_dev_land_precheck_test_force(true);
+        ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "json", 1), 0);
+        dlt_send_pc(&call, &rig, NULL, NULL);
+        struct json_value doc = {0};
+        enum zcl_command_exit exit_code;
+        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
+        ASSERT(dlt_relay_refusal(&doc, exit_code));
+        const struct json_value *facts = json_get(json_get(&doc, "error"), "facts");
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "commit")), tip);
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(json_get(facts, "remote"),
+                                                    "error"), "code")),
+                      "COMMAND_COMPAT_ONLY");
+        const struct json_value *ran = json_get(facts, "precheck_ran");
+        const struct json_value *timings = json_get(facts, "precheck_timings");
+        ASSERT(ran && ran->type == JSON_ARR && json_size(ran) > 0);
+        ASSERT(timings && timings->type == JSON_ARR && json_size(timings) == json_size(ran));
+        json_free(&doc);
+        dlt_end(&call);
+        ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "copy", 1), 0);
+        dlt_send_pc(&call, &rig, NULL, NULL);
+        json_init(&doc);
+        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&doc, "error"), "code")),
+                      "SEND_COPY_FAILED");
+        facts = json_get(json_get(&doc, "error"), "facts");
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "commit")), tip);
+        ASSERT(json_get(facts, "precheck_ran"));
+        ASSERT(json_get(facts, "precheck_timings"));
+        json_free(&doc);
+        dlt_end(&call);
+        ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "boundary", 1), 0);
+        ASSERT_EQ(setenv("ZCL_DLT_RELAY_SIZE", "1516", 1), 0);
+        dlt_send_pc(&call, &rig, NULL, NULL);
+        json_init(&doc);
+        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
+        facts = json_get(json_get(&doc, "error"), "facts");
+        ASSERT_STR_EQ(json_get_str(json_get(facts, "commit")), tip);
+        ASSERT_EQ(strlen(json_get_str(json_get(facts, "remote_output"))), 1516u);
+        ASSERT(json_get_bool(json_get(facts, "precheck_details_omitted")));
+        ASSERT(!json_get(facts, "precheck_timings"));
+        json_free(&doc);
+        dlt_end(&call);
+        ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "json", 1), 0);
+        dlt_send_pc(&call, &rig, NULL, "skip");
+        json_init(&doc);
+        ASSERT(dlt_relay_wire(&call, &doc, &exit_code));
+        facts = json_get(json_get(&doc, "error"), "facts");
+        ASSERT(!json_get(facts, "precheck_ran"));
+        ASSERT(!json_get(facts, "precheck_timings"));
+        json_free(&doc);
+        dlt_end(&call);
+        zcl_dev_land_precheck_test_force(false);
+        PASS();
+    }
     TEST("land.send: serialized non-JSON refusal retains raw diagnostics") {
         ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "raw", 1), 0);
         dlt_send(&call, &rig, NULL);
@@ -545,6 +612,7 @@ static int dlt_relay_cases(void)
         PASS();
     }
 _test_next:;
+    zcl_dev_land_precheck_test_force(false);
     zcl_alloc_fault_clear();
     (void)unsetenv("ZCL_DLT_RELAY_MODE");
     (void)unsetenv("ZCL_DLT_RELAY_SIZE");

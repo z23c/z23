@@ -1309,6 +1309,64 @@ static void dlr_send_receive(const struct dlr_send *s,
     free(out);
 }
 
+/* Failure serialization exposes only failure_facts, not successful partial
+ * data. Preserve the observed precheck alongside any receiver diagnostic. */
+static bool dlr_precheck_fields(struct json_value *facts,
+                                const struct json_value *data)
+{
+    static const char *const keys[] = {
+        "precheck_ran", "precheck_skipped", "precheck_deferred",
+        "precheck_unproven", "precheck_timings", "precheck_timings_unavailable"
+    };
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        const struct json_value *v = json_get(data, keys[i]);
+        if (v && !json_push_kv(facts, keys[i], v))
+            return false;
+    }
+    return true;
+}
+
+static void dlr_precheck_failure_facts(struct zcl_command_reply *reply,
+                                       const char *commit)
+{
+    if (!reply->error.code[0] || !json_get(&reply->data, "precheck_ran") ||
+        !dlr_hex40_ok(commit))
+        return;
+    struct json_value *existing = NULL;
+    for (size_t i = 0; i < reply->data.num_children; i++)
+        if (!strcmp(reply->data.keys[i], "failure_facts"))
+            existing = &reply->data.children[i];
+    struct json_value facts = {0};
+    if (existing) {
+        if (!json_copy_checked(&facts, existing))
+            return;
+    } else {
+        json_set_object(&facts);
+    }
+    bool ok = json_push_kv_str(&facts, "commit", commit) &&
+              dlr_precheck_fields(&facts, &reply->data);
+    /* The receiver diagnostic already has half the error envelope. */
+    if (!ok || json_write(&facts, NULL, 0) > ZCL_COMMAND_ERROR_BUDGET * 2u / 3u) {
+        json_free(&facts);
+        if (existing) {
+            if (!json_copy_checked(&facts, existing))
+                return;
+        } else {
+            json_set_object(&facts);
+        }
+        ok = json_push_kv_str(&facts, "commit", commit) &&
+             json_push_kv_bool(&facts, "precheck_details_omitted", true);
+    }
+    if (ok && existing) {
+        json_free(existing);
+        *existing = facts;
+        return;
+    }
+    if (ok)
+        (void)json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+}
+
 static void dlr_send(const struct zcl_command_request *req,
                      struct zcl_command_reply *reply)
 {
@@ -1326,6 +1384,7 @@ static void dlr_send(const struct zcl_command_request *req,
         (void)platform_private_directory_remove_empty(s->tmpdir);
     if (s->tmpref[0])
         dlr_send_unpin(s);
+    dlr_precheck_failure_facts(reply, s->sha);
     free(s);
 }
 
