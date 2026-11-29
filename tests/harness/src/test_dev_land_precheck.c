@@ -20,6 +20,10 @@ bool dlx_stack_precheck_fixture(int shape, char *wt, size_t wt_cap,
                                 char main[64], char tip[64], char cut[64]);
 int dlx_stack_history_fixture(int shape, bool queued, char *wt, size_t wt_cap,
                               char main[64], char tip[64], char cut[64]);
+bool dlx_stack_pc_equal_fixture(char *wt, size_t wt_cap, char main[64],
+                                char tip[64], char cut[64]);
+bool dlx_stack_pc_window_fixture(char *wt, size_t wt_cap, char main[64],
+                                 char tip[64], char cut[64]);
 
 static bool dlx_stack_pc_remote(struct dlx_rig *rig, const char *main)
 {
@@ -157,6 +161,88 @@ static int dlx_stack_pc_history(int shape)
     TEST("land: real queued landed stack parent prechecks cleanly") {
         ASSERT_EQ(setup, 1);
         ASSERT(dlx_stack_pc_check(&rig, main, tip, cut, shape + 3));
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static bool dlx_stack_pc_count_value(const char *tip, char out[64])
+{
+    char land[1200], path[1400], text[65536], *save = NULL;
+    size_t len = 0;
+    dlx_landdir(land, sizeof(land));
+    if (snprintf(path, sizeof(path), "%s/logs/precheck.log", land) >= (int)sizeof(path) ||
+        !dlx_slurp(path, text, sizeof(text) - 1, &len)) return false;
+    text[len] = '\0';
+    for (char *line = strtok_r(text, "\n", &save); line;
+         line = strtok_r(NULL, "\n", &save)) {
+        const char *count = strstr(line, "clean: replayed_commits=");
+        if (!count || !strstr(line, tip)) continue;
+        count += strlen("clean: replayed_commits=");
+        char *end = NULL;
+        long n = strtol(count, &end, 10);
+        if (end == count || *end || n < 0) return false;
+        return snprintf(out, 64, "%ld", n) < 64;
+    }
+    return false;
+}
+
+static bool dlx_stack_pc_equal_one(bool with_cut, char count[64])
+{
+    struct dlx_rig rig = {0};
+    struct dlx_call call;
+    char main[64], tip[64], cut[64], row[512];
+    dlx_isolate(with_cut ? "stack_pc_equal_cut" : "stack_pc_equal_plain");
+    bool ok = dlx_stack_pc_equal_fixture(rig.clone, sizeof(rig.clone), main, tip, cut) &&
+              dlx_stack_pc_remote(&rig, main);
+    if (!ok) { dlx_restore(); return false; }
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    ok = dlx_stack_pc_submit(&rig, rig.tip, 1, 6) &&
+         dlx_stack_pc_submit(&rig, tip, 2, 6);
+    (void)snprintf(row, sizeof(row),
+        "{\"seq\":99,\"ts\":\"2026-01-01T00:00:00Z\",\"state\":\"landed\","
+        "\"tip\":\"%s\",\"attempt\":1,\"dimension\":\"\",\"detail\":\"\",\"note\":\"\"}\n", cut);
+    ok = ok && dlx_pc_outcomes(with_cut ? row : "");
+    dlx_begin(&call, "step");
+    bool stepped = dlx_run(&call) && dlx_ok(&call) &&
+        dlx_int(&call, "queued_prechecked") == 1 && dlx_int(&call, "queued_conflicts") == 0;
+    dlx_end(&call);
+    ok = ok && stepped && dlx_stack_pc_count_value(tip, count);
+    dlx_restore();
+    return ok;
+}
+
+static int dlx_stack_pc_equal_case(void)
+{
+    int failures = 0;
+    char with_count[64], without_count[64];
+    TEST("land: patch-equivalent parent has equal queued replay counts") {
+        ASSERT(dlx_stack_pc_equal_one(true, with_count));
+        ASSERT(dlx_stack_pc_equal_one(false, without_count));
+        ASSERT_STR_EQ(with_count, "1");
+        ASSERT_STR_EQ(without_count, "1");
+        ASSERT_STR_EQ(with_count, without_count);
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int dlx_stack_pc_window_case(void)
+{
+    int failures = 0;
+    struct dlx_rig rig = {0};
+    char main[64], tip[64], cut[64], count[64];
+    dlx_isolate("stack_pc_window");
+    TEST("land: queued precheck preserves the main window") {
+        ASSERT(dlx_stack_pc_window_fixture(rig.clone, sizeof(rig.clone), main, tip, cut));
+        ASSERT(dlx_stack_pc_check(&rig, main, tip, cut, 7));
+        ASSERT(dlx_stack_pc_count_value(tip, count));
+        ASSERT_STR_EQ(count, "1");
         PASS();
     }
 _test_next:;
@@ -1897,6 +1983,8 @@ int dlx_case_precheck(void)
     failures += dlx_stack_pc_case(2);
     failures += dlx_stack_pc_history(0);
     failures += dlx_stack_pc_history(1);
+    failures += dlx_stack_pc_equal_case();
+    failures += dlx_stack_pc_window_case();
     failures += dlx_stack_pc_two_cuts();
     for (int mode = 0; mode < 2; mode++)
         failures += dlx_stack_pc_control_case(mode, 1);

@@ -598,6 +598,23 @@ static bool dlx_stack_equal_main(struct dlx_stack_rig *r)
         dlx_git_out(r->wt, head, r->main, sizeof(r->main)) == 0;
 }
 
+bool dlx_stack_pc_equal_fixture(char *wt, size_t wt_cap, char main[64],
+                                char tip[64], char cut[64]);
+bool dlx_stack_pc_equal_fixture(char *wt, size_t wt_cap, char main[64],
+                                char tip[64], char cut[64])
+{
+    struct dlx_stack_rig r = {0};
+    if (!dlx_stack_fixture(&r, 11) ||
+        !dlx_write_dep(r.wt, ".git/info/exclude", "land-fixture/\n") ||
+        !dlx_stack_equal_main(&r) ||
+        snprintf(wt, wt_cap, "%s", r.wt) >= (int)wt_cap)
+        return false;
+    (void)snprintf(main, 64, "%s", r.main);
+    (void)snprintf(tip, 64, "%s", r.tip);
+    (void)snprintf(cut, 64, "%s", r.cut);
+    return true;
+}
+
 static int dlx_stack_equal_control(void)
 {
     int failures = 0;
@@ -605,7 +622,9 @@ static int dlx_stack_equal_control(void)
     struct dl_dirs d = {0};
     struct dl_row row = {0};
     char why[512] = "", with[80], without[80];
+    char range[160], with_count[64], without_count[64];
     const char *tree[] = { "rev-parse", "HEAD^{tree}", NULL };
+    const char *count_args[] = { "rev-list", "--count", range, NULL };
     dlx_isolate("stack_equal_patch");
     TEST("land: patch-equivalent parent has the same result with and without a cut") {
         ASSERT(dlx_stack_fixture(&r, 1));
@@ -618,10 +637,16 @@ static int dlx_stack_equal_control(void)
         dl_unsigned_scratch_set(true);
         ASSERT_EQ(dl_rebase_pair(&d, &row, r.main, why, sizeof(why)), 1);
         ASSERT(dlx_git_out(r.wt, tree, with, sizeof(with)) == 0);
+        (void)snprintf(range, sizeof(range), "%s..HEAD", r.main);
+        ASSERT(dlx_git_out(r.wt, count_args, with_count, sizeof(with_count)) == 0);
+        ASSERT_STR_EQ(with_count, "1");
         d.land[0] = '\0';
         ASSERT_EQ(dl_rebase_pair(&d, &row, r.main, why, sizeof(why)), 1);
         ASSERT(dlx_git_out(r.wt, tree, without, sizeof(without)) == 0);
         ASSERT_STR_EQ(with, without);
+        ASSERT(dlx_git_out(r.wt, count_args, without_count, sizeof(without_count)) == 0);
+        ASSERT_STR_EQ(without_count, "1");
+        ASSERT_STR_EQ(with_count, without_count);
         PASS();
     }
 _test_next:;
@@ -661,6 +686,21 @@ static bool dlx_stack_window_fixture(struct dlx_stack_rig *r)
     return dlx_mkdir_p(r->land) && dlx_write(path, line);
 }
 
+bool dlx_stack_pc_window_fixture(char *wt, size_t wt_cap, char main[64],
+                                 char tip[64], char cut[64]);
+bool dlx_stack_pc_window_fixture(char *wt, size_t wt_cap, char main[64],
+                                 char tip[64], char cut[64])
+{
+    struct dlx_stack_rig r = {0};
+    if (!dlx_stack_window_fixture(&r) ||
+        snprintf(wt, wt_cap, "%s", r.wt) >= (int)wt_cap)
+        return false;
+    (void)snprintf(main, 64, "%s", r.main);
+    (void)snprintf(tip, 64, "%s", r.tip);
+    (void)snprintf(cut, 64, "%s", r.cut);
+    return true;
+}
+
 static int dlx_stack_window_control(void)
 {
     int failures = 0;
@@ -668,6 +708,7 @@ static int dlx_stack_window_control(void)
     struct dl_dirs d = {0};
     struct dl_row row = {0};
     char why[512] = "", spec[96], paths[256], old[1024];
+    char head_range[160], local_range[160], head_count[64], local_count[64];
     dlx_isolate("stack_window");
     TEST("land: stack base retains the main window that the cut alone lacks") {
         ASSERT(dlx_stack_window_fixture(&r));
@@ -685,6 +726,14 @@ static int dlx_stack_window_control(void)
         const char *diff[] = { "diff", "--name-only", r.main, "HEAD", NULL };
         ASSERT(dlx_git_out(r.wt, diff, paths, sizeof(paths)) == 0);
         ASSERT_STR_EQ(paths, "h.c\nk.c");
+        (void)snprintf(head_range, sizeof(head_range), "%s..HEAD", r.main);
+        (void)snprintf(local_range, sizeof(local_range), "%s..%s", r.main, row.local);
+        const char *head_count_args[] = { "rev-list", "--count", head_range, NULL };
+        const char *local_count_args[] = { "rev-list", "--count", local_range, NULL };
+        ASSERT(dlx_git_out(r.wt, head_count_args, head_count, sizeof(head_count)) == 0);
+        ASSERT(dlx_git_out(r.wt, local_count_args, local_count, sizeof(local_count)) == 0);
+        ASSERT_STR_EQ(head_count, "1");
+        ASSERT_STR_EQ(local_count, "1");
         PASS();
     }
 _test_next:;
