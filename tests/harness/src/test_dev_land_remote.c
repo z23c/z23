@@ -773,6 +773,39 @@ static bool dlt_flip(const char *src, const char *dst)
     return fclose(f) == 0 && ok;
 }
 
+static int dlt_stack_offer_case(void)
+{
+    int failures = 0;
+    struct dlt_rig r;
+    struct dlt_call c;
+    char bundle[900], offer[900], tip[64];
+    if (!dlt_rig(&r, "stack-offer") ||
+        !dlt_commit(r.sender, "a.txt", "a\n") ||
+        !dlt_commit(r.sender, "b.txt", "b\n") ||
+        DLT_GIT(tip, sizeof(tip), r.sender, "rev-parse", "HEAD") != 0) {
+        printf("rig setup FAILED\n");
+        return 1;
+    }
+    tip[strcspn(tip, "\n")] = '\0';
+    (void)snprintf(bundle, sizeof(bundle), "%s/stack.bundle", r.base);
+    (void)snprintf(offer, sizeof(offer), "%s/stack.bundle.offer.json", r.base);
+    TEST("land.send: a stacked bundle offer names its actual prerequisite") {
+        dlt_send_x(&c, &r, NULL, bundle, false);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "commit")), tip);
+        dlt_end(&c);
+        dlt_check(&c, r.queue, bundle, offer, NULL);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "base")), r.base_sha);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "commit")), tip);
+        dlt_end(&c);
+        PASS();
+    }
+_test_next:;
+    dlt_done(&r);
+    return failures;
+}
+
 static int dlt_offer_cases(void)
 {
     int failures = 0;
@@ -1872,7 +1905,7 @@ int test_dev_land_remote(void);
 int test_dev_land_remote(void)
 {
     int failures = dlt_receive_cases() + dlt_send_cases() + dlt_relay_cases() + dlt_single_cases() +
-                   dlt_offer_cases() + dlt_prereq_cases() +
+                   dlt_stack_offer_case() + dlt_offer_cases() + dlt_prereq_cases() +
                    dlt_receipt_cases() +
                    dlt_reverify_cases() + dlq_remote_cases();
     if (failures == 0)

@@ -43,6 +43,8 @@ bool zcl_dlr_bundle_verify_ok(const struct dlr_recv *r);
 bool zcl_dlr_head_parse(struct dlr_recv *r);
 bool zcl_dlr_file_sha256(const char *path,
                          char hex[SHA256_OUTPUT_SIZE * 2 + 1]);
+/* Count prerequisites in a bundle header and return the first. */
+bool zcl_dlr_offer_prereq(const char *bundle, char out[48], int *count);
 /* One JSON object plus a newline, created exclusively at path. */
 bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path);
 /* --bundle_out's refusals before any work (SEND_BAD_ARGUMENT, SEND_BUNDLE_EXISTS,

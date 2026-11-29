@@ -214,7 +214,7 @@ static bool dlr_offer_read(const char *path, struct dlr_offer *o,
 /* The bundle's prerequisites from its header ("-<sha> <subject>" lines
  * before the blank line that ends it): how many, and the first. A chunk
  * that continues an overlong line is never a header line. */
-static bool dlr_offer_prereq(const char *bundle, char out[48], int *count)
+bool zcl_dlr_offer_prereq(const char *bundle, char out[48], int *count)
 {
     char line[512];
     FILE *f = fopen(bundle, "rb");
@@ -255,7 +255,7 @@ static bool dlr_offer_bundle(struct dlr_offer *o,
                        "the bundle must carry exactly one head, and it must "
                        "be the offered commit",
                        o->commit);
-    else if (!dlr_offer_prereq(o->r.bundle, o->prereq, &count) ||
+    else if (!zcl_dlr_offer_prereq(o->r.bundle, o->prereq, &count) ||
              count != 1 || strcmp(o->prereq, o->base) != 0)
         dlr_offer_fail(o->leaf, reply, "OFFER_BASE_MISMATCH", "base",
                        "the bundle must have exactly one prerequisite, and "

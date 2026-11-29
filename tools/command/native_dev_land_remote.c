@@ -29,7 +29,7 @@
  *          It also writes <bundle_out>.offer.json (SEND_OFFER_EXISTS when
  *          that exists; reported as data.offer), a flat manifest
  *          {schema "zcl.dev_land_offer.v1", commit, base (the bundle's
- *          prerequisite: the commit's parent), bundle_sha256, lane} that the
+ *          prerequisite from the bundle), bundle_sha256, lane} that the
  *          receiver checks with check_offer before it trusts the bundle.
  * check_offer, attest_offer, verify_offer_receipt: see
  *          native_dev_land_offer.c (their handler is reached from here).
@@ -945,28 +945,29 @@ bool zcl_dlr_json_write_new(const struct json_value *doc, const char *path)
     return ok;
 }
 
-/* Writes <bundle_out>.offer.json, the flat manifest a receiver checks with
- * dev.land.check_offer: schema, commit, the bundle's prerequisite (the
- * commit's parent), the bundle's sha256 and the lane. Created exclusively. */
+/* A full 40-hex commit id and nothing after it. */
+static bool dlr_hex40_ok(const char *s)
+{
+    size_t n = 0;
+    return s && zcl_dlr_sha_ok(s, &n) && n == 40 && !s[n];
+}
+
+/* Writes the manifest for the bundle, including a stack's prerequisite. */
 static bool dlr_send_offer(struct dlr_send *s, struct zcl_command_reply *reply)
 {
-    char spec[64];
-    const char *rp[] = {"rev-parse", "--verify", "--quiet", spec, NULL};
+    char prerequisite[48];
+    int count = 0;
     struct json_value doc;
     bool ok = false;
-    /* The base is the bundle's prerequisite, the parent of the one included
-     * commit, not the origin/main tip, which may have moved past it. An exact
-     * pair names its prerequisite itself: its commits may be several. */
-    if (s->range_base) {
-        (void)snprintf(s->base, sizeof(s->base), "%s", s->range_base);
-    } else {
-        if (snprintf(spec, sizeof(spec), "%.40s^", s->sha) >=
-            (int)sizeof(spec))
-            return false;
-        if (!dlr_send_git(s, rp, s->base, sizeof(s->base), "SEND_GIT_FAILED",
-                          reply))
-            return false;
+    /* Bind the manifest to the bundle actually written, including stacks. */
+    if (!zcl_dlr_offer_prereq(s->out, prerequisite, &count) || count != 1 ||
+        !dlr_hex40_ok(prerequisite) ||
+        (s->range_base && strcmp(prerequisite, s->range_base) != 0)) {
+        dlr_send_fail(reply, "SEND_OFFER_FAILED", "offer",
+                      "the bundle must have exactly one valid prerequisite", s->out);
+        return false;
     }
+    (void)snprintf(s->base, sizeof(s->base), "%s", prerequisite);
     json_init(&doc);
     json_set_object(&doc);
     ok = json_push_kv_str(&doc, "schema", "zcl.dev_land_offer.v1") &&
@@ -1122,13 +1123,6 @@ bool zcl_dlr_bundle_out_free(const char *out, struct zcl_command_reply *reply)
         ok = dlr_send_out_free(s, reply);
     free(s);
     return ok;
-}
-
-/* A full 40-hex commit id and nothing after it. */
-static bool dlr_hex40_ok(const char *s)
-{
-    size_t n = 0;
-    return s && zcl_dlr_sha_ok(s, &n) && n == 40 && !s[n];
 }
 
 /* The exact pair's names, into s: a checkout, two commit ids, a lane. */
