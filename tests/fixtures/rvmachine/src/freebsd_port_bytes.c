@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton. Licensed under Apache-2.0.
  * Disposable PUBLIC byte fixture; neither a relay nor an SSH launcher. */
 /* FreeBSD's native termios extensions are required by the raw-FD contract. */
-#if !defined(__FreeBSD__)
+#if !defined(__FreeBSD__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <errno.h>
