@@ -1416,6 +1416,22 @@ static int child_leak_check(int failures, const char *group)
 }
 #endif
 
+static bool child_case_summary_prepare(void)
+{
+    if (!getenv("ZCL_TEST_CASE")) return true;
+    g_case_summary_owner = getpid();
+    if (atexit(child_case_summary_on_exit) == 0) return true;
+    fprintf(stderr, "test_parallel: cannot register case summary handler\n");
+    return false;
+}
+
+static int child_group_execute(size_t idx, const char *out_path)
+{
+    if (g_retry_evidence_probe && strcmp(g_groups[idx].name, "test_hex_codec") == 0)
+        return retry_evidence_probe(out_path);
+    return g_case_exit_probe ? case_exit_probe() : g_groups[idx].fn();
+}
+
 static void child_run(size_t idx, const char *out_path, const char *state_path,
                       bool activate_proof_contracts)
 {
@@ -1487,17 +1503,8 @@ static void child_run(size_t idx, const char *out_path, const char *state_path,
     ecc_verify_init();
     event_log_init();
 
-    if (getenv("ZCL_TEST_CASE")) {
-        g_case_summary_owner = getpid();
-        if (atexit(child_case_summary_on_exit) != 0) {
-            fprintf(stderr, "test_parallel: cannot register case summary handler\n");
-            _exit(2);
-        }
-    }
-    int failures = g_retry_evidence_probe &&
-        strcmp(g_groups[idx].name, "test_hex_codec") == 0
-        ? retry_evidence_probe(out_path) :
-        g_case_exit_probe ? case_exit_probe() : g_groups[idx].fn();
+    if (!child_case_summary_prepare()) _exit(2);
+    int failures = child_group_execute(idx, out_path);
 
     ecc_verify_destroy();
     ecc_stop();
@@ -1510,6 +1517,22 @@ static void child_run(size_t idx, const char *out_path, const char *state_path,
 }
 
 #if defined(_WIN32)
+static void child_dispatch_fixture_arg(const char *arg)
+{
+    if (strcmp(arg, "--state-isolation-probe") == 0)
+        g_state_isolation_probe = true;
+    else if (strcmp(arg, "--retry-evidence-probe") == 0)
+        g_retry_evidence_probe = 1;
+    else if (strcmp(arg, "--retry-evidence-unobserved") == 0)
+        g_retry_evidence_probe = 2;
+    else if (strcmp(arg, "--retry-evidence-rename-failure") == 0)
+        g_retry_evidence_probe = 3;
+    else if (strcmp(arg, "--retry-evidence-always-fail") == 0)
+        g_retry_evidence_probe = 4;
+    else if (strcmp(arg, "--case-filter-exit-probe") == 0)
+        g_case_exit_probe = true;
+}
+
 /* Return true only when an internal worker dispatch was requested. */
 static bool child_dispatch(int argc, char **argv)
 {
@@ -1525,18 +1548,8 @@ static bool child_dispatch(int argc, char **argv)
             state = argv[i] + 14;
         else if (strcmp(argv[i], "--child-proof") == 0)
             proof = true;
-        else if (strcmp(argv[i], "--state-isolation-probe") == 0)
-            g_state_isolation_probe = true;
-        else if (strcmp(argv[i], "--retry-evidence-probe") == 0)
-            g_retry_evidence_probe = 1;
-        else if (strcmp(argv[i], "--retry-evidence-unobserved") == 0)
-            g_retry_evidence_probe = 2;
-        else if (strcmp(argv[i], "--retry-evidence-rename-failure") == 0)
-            g_retry_evidence_probe = 3;
-        else if (strcmp(argv[i], "--retry-evidence-always-fail") == 0)
-            g_retry_evidence_probe = 4;
-        else if (strcmp(argv[i], "--case-filter-exit-probe") == 0)
-            g_case_exit_probe = true;
+        else
+            child_dispatch_fixture_arg(argv[i]);
     }
     if (idx < 0) return false;
     if (!out || !state || (unsigned long)idx >= (unsigned long)g_num_groups) {
@@ -1545,6 +1558,17 @@ static bool child_dispatch(int argc, char **argv)
     }
     child_run((size_t)idx, out, state, proof);
     return true;
+}
+
+static const char *child_retry_probe_option(void)
+{
+    switch (g_retry_evidence_probe) {
+    case 1: return " --retry-evidence-probe";
+    case 2: return " --retry-evidence-unobserved";
+    case 3: return " --retry-evidence-rename-failure";
+    case 4: return " --retry-evidence-always-fail";
+    default: return "";
+    }
 }
 #endif
 
@@ -1632,10 +1656,7 @@ static int child_spawn(size_t idx, const char *out_path,
                        exe, idx, out_path, state_path,
                        activate_proof_contracts ? " --child-proof" : "",
                        g_state_isolation_probe ? " --state-isolation-probe" : "",
-                       g_retry_evidence_probe == 1 ? " --retry-evidence-probe" :
-                       g_retry_evidence_probe == 2 ? " --retry-evidence-unobserved" :
-                       g_retry_evidence_probe == 3 ? " --retry-evidence-rename-failure" :
-                       g_retry_evidence_probe == 4 ? " --retry-evidence-always-fail" : "",
+                       child_retry_probe_option(),
                        g_case_exit_probe ? " --case-filter-exit-probe" : "");
     if (len < 0 || (size_t)len >= sizeof(cmd)) {
         fprintf(stderr, "test_parallel: child command line too long\n");
