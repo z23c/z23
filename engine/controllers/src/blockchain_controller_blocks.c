@@ -309,50 +309,50 @@ static void rpc_block_membership_to_json(const struct block_index *bi, struct js
     json_push_kv_int(result, "confirmations", confirmations);
 }
 
-static void block_header_to_json(const struct block_index *bi, struct json_value *result,
-                                 bool include_next)
+/* Header-only requests may have just a slim index entry. */
+static void rpc_index_display_header(const struct block_index *bi,
+                                     struct block_header *header)
+{
+    block_header_init(header);
+    header->nVersion = bi->nVersion;
+    header->nTime = bi->nTime;
+    header->nBits = bi->nBits;
+    header->hashMerkleRoot = block_index_merkle_root(bi);
+    header->nNonce = block_index_nonce(bi);
+    if (bi->pprev && bi->pprev->phashBlock)
+        header->hashPrevBlock = *bi->pprev->phashBlock;
+    if (uint256_is_null(&header->hashMerkleRoot)) {
+        struct block_header durable;
+        if (node_db_runtime_load_header_by_hash_height(
+                bi->nHeight, bi->phashBlock->data, &durable)) {
+            header->hashMerkleRoot = durable.hashMerkleRoot;
+            header->nNonce = durable.nNonce;
+        }
+    }
+}
+
+static void block_header_to_json(const struct block_index *bi,
+                                 const struct block_header *header,
+                                 struct json_value *result, bool include_next)
 {
     json_set_object(result);
-    if (!bi || !bi->phashBlock)
-        return;
-
     char hex[65];
     uint256_get_hex(bi->phashBlock, hex);
     json_push_kv_str(result, "hash", hex);
     rpc_block_membership_to_json(bi, result, include_next);
     json_push_kv_int(result, "height", bi->nHeight);
-    json_push_kv_int(result, "version", bi->nVersion);
-
-    /* Slim flat-cache entries carry no merkle root or nonce (zero-filled on
-     * load). Hydrate from the durable header authority — the same port the
-     * P2P header-serve path uses — so the RPC never renders zeros for a
-     * block the node can prove. The port hash-binds its bytes to phashBlock;
-     * when no authority answers, fall back to the index values as before. */
-    struct uint256 merkle_root = block_index_merkle_root(bi);
-    struct uint256 nonce = block_index_nonce(bi);
-    if (uint256_is_null(&merkle_root)) {
-        struct block_header hdr;
-        if (node_db_runtime_load_header_by_hash_height(
-                bi->nHeight, bi->phashBlock->data, &hdr)) {
-            merkle_root = hdr.hashMerkleRoot;
-            nonce = hdr.nNonce;
-        }
-    }
-    uint256_get_hex(&merkle_root, hex);
+    json_push_kv_int(result, "version", header->nVersion);
+    uint256_get_hex(&header->hashMerkleRoot, hex);
     json_push_kv_str(result, "merkleroot", hex);
-
-    json_push_kv_int(result, "time", (int64_t)bi->nTime);
-    uint256_get_hex(&nonce, hex);
+    json_push_kv_int(result, "time", (int64_t)header->nTime);
+    uint256_get_hex(&header->nNonce, hex);
     json_push_kv_str(result, "nonce", hex);
-
     char bits_hex[9];
-    snprintf(bits_hex, sizeof(bits_hex), "%08x", bi->nBits);
+    snprintf(bits_hex, sizeof(bits_hex), "%08x", header->nBits);
     json_push_kv_str(result, "bits", bits_hex);
-
-    json_push_kv_real(result, "difficulty", difficulty_from_index(bi));
-
-    if (bi->pprev && bi->pprev->phashBlock) {
-        uint256_get_hex(bi->pprev->phashBlock, hex);
+    json_push_kv_real(result, "difficulty", difficulty_from_bits(header->nBits));
+    if (!uint256_is_null(&header->hashPrevBlock)) {
+        uint256_get_hex(&header->hashPrevBlock, hex);
         json_push_kv_str(result, "previousblockhash", hex);
     }
 }
@@ -434,7 +434,7 @@ bool rpc_getblockheader(const struct json_value *params, bool help,
     uint256_set_hex(&hash, hash_str);
 
     struct block_index *bi = block_map_find(&ctx->main_state->map_block_index, &hash);
-    if (!bi) {
+    if (!bi || !bi->phashBlock) {
         json_set_str(result, "Block not found");
         LOG_FAIL("blockchain", "getblockheader: block %s not found", hash_str);
     }
@@ -448,7 +448,9 @@ bool rpc_getblockheader(const struct json_value *params, bool help,
 
     if (!verbose)
         return rpc_raw_header(ctx, bi, result);
-    block_header_to_json(bi, result, false);
+    struct block_header header;
+    rpc_index_display_header(bi, &header);
+    block_header_to_json(bi, &header, result, false);
     return true;
 }
 
@@ -585,6 +587,26 @@ static bool rpc_getblock_serialize(const struct block *block, struct byte_stream
     return research_block_egress(chain_params_get(), block, out);
 }
 
+static bool rpc_getblock_verbose_body(const struct block_index *bi, const struct block *block,
+                                      size_t size, const char *hash_str, struct json_value *result)
+{
+    if (bi->pprev && bi->pprev->phashBlock &&
+        !uint256_eq(bi->pprev->phashBlock, &block->header.hashPrevBlock)) {
+        json_set_str(result, "Block index parent conflicts with verified header");
+        LOG_FAIL("blockchain", "getblock: indexed parent disagrees with verified header for %s", hash_str);
+    }
+    block_header_to_json(bi, &block->header, result, true);
+    if (!rpc_getblock_push_auth_root(block, result)) {
+        json_set_str(result, "Block authorization data root unavailable");
+        LOG_FAIL("blockchain", "getblock: authorization data root unavailable for %s", hash_str);
+    }
+
+    json_push_kv_int(result, "size", (int64_t)size);
+    json_push_kv_int(result, "tx_count", (int64_t)block->num_vtx);
+    rpc_getblock_push_txids(block, result);
+    return true;
+}
+
 bool rpc_getblock(const struct json_value *params, bool help,
                           struct json_value *result)
 {
@@ -677,20 +699,8 @@ bool rpc_getblock(const struct json_value *params, bool help,
         return ok;
     }
 
-    block_header_to_json(bi, result, true);
-    if (!rpc_getblock_push_auth_root(&block, result)) {
-        stream_free(&serialized);
-        block_free(&block);
-        json_set_str(result, "Block authorization data root unavailable");
-        LOG_FAIL("blockchain", "getblock: authorization data root unavailable for %s", hash_str);
-    }
-
-    json_push_kv_int(result, "size", (int64_t)serialized.size);
-    json_push_kv_int(result, "tx_count", (int64_t)block.num_vtx);
-    rpc_getblock_push_txids(&block, result);
-
+    bool ok = rpc_getblock_verbose_body(bi, &block, serialized.size, hash_str, result);
     stream_free(&serialized);
     block_free(&block);
-
-    return true;
+    return ok;
 }

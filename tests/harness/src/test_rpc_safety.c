@@ -1729,6 +1729,25 @@ static void rs_rawtx_height_cases(struct rs_rawtx_fx *fx)
     reducer_frontier_provable_tip_reset();
 }
 
+static void rs_rawtx_parent_conflict(struct rs_rawtx_fx *fx)
+{
+    struct block_index *bi = block_map_find(&fx->ms.map_block_index, &fx->body_hash);
+    if (!bi) { fx->ok = false; return; }
+    struct uint256 wrong_hash = fx->body.header.hashPrevBlock;
+    wrong_hash.data[0] ^= 1;
+    struct block_index wrong_parent = { .phashBlock = &wrong_hash };
+    struct block_index *saved = bi->pprev;
+    bi->pprev = &wrong_parent;
+    struct json_value params = {0}, result = {0};
+    init_single_str_param(&params, fx->block_hex);
+    bool called = rpc_table_execute(&fx->tbl, "getblock", &params, &result);
+    bi->pprev = saved;
+    fx->ok = fx->ok && !called &&
+             strcmp(json_get_str(&result), "Block index parent conflicts with verified header") == 0;
+    json_free(&result);
+    json_free(&params);
+}
+
 static void rs_rawtx_verbose_cases(struct rs_rawtx_fx *fx)
 {
     struct json_value params, result, txid_arg, verbose_arg;
@@ -1898,6 +1917,7 @@ static int rs_case_rawtx_locator(void)
     rs_rawtx_block_txids(&fx);
     rs_rawtx_height_cases(&fx);
     rs_rawtx_verbose_cases(&fx);
+    rs_rawtx_parent_conflict(&fx);
     rs_rawtx_header_cases(&fx);
     rs_rawtx_cleanup(&fx);
 
@@ -2875,6 +2895,13 @@ static bool rs_genesis_verbose(struct rpc_table *tbl, const char *id)
     struct json_value out = {0};
     bool ok = rs_genesis_rpc(tbl, id, 1, &out) &&
               json_get_int(json_get(&out, "size")) == 1695 &&
+              json_get_int(json_get(&out, "version")) == 4 &&
+              json_get_int(json_get(&out, "time")) == 1478403829 &&
+              strcmp(json_get_str(json_get(&out, "merkleroot")),
+                     "19612bcf00ea7611d315d7f43554fa983c6e8c30cba17e52c679e0e80abf7d42") == 0 &&
+              strcmp(json_get_str(json_get(&out, "bits")), "1f07ffff") == 0 &&
+              strcmp(json_get_str(json_get(&out, "nonce")),
+                     "000000000000000000000000000000000000000000000000000000000000021d") == 0 &&
               json_get_int(json_get(&out, "tx_count")) == 1 &&
               json_size(json_get(&out, "tx")) == 1;
     json_free(&out);
