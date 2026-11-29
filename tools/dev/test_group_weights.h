@@ -48,8 +48,10 @@ void zcl_test_group_order_failure_first(const unsigned *weights,
  * (.cache/test-timing/last-run.json). Refuses, writing nothing, unless the
  * artifact is a cold run that measured at least half of the catalog, so a
  * focused run can never silently drop the weights of groups it did not run.
- * Rows are emitted in catalog order for stable diffs: registered, measured,
- * uncached, rc 0, rounded to at least ZCL_TEST_GROUP_WEIGHT_MIN_SECONDS.
+ * Rows are emitted in catalog order for stable diffs. Measured, uncached,
+ * passing rows replace prior values (including dropping values below the
+ * threshold); registered non-umbrella groups without a usable measurement
+ * retain their previous value from out_path. Unknown and umbrella IDs drop.
  * On refusal `why` names the reason. */
 bool zcl_test_group_weights_render(const char *timing_path,
                                    const char *out_path, size_t *rows_out,

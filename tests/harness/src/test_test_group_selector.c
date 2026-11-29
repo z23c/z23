@@ -2393,6 +2393,88 @@ static int test_failure_priority_history(void)
     return failures;
 }
 
+static bool tgs_write_weight_timing(const char *path)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = fprintf(fp, "{\"schema\":\"zcl.test_timing.v1\",\"groups_cached\":0,\"groups\":[") > 0;
+    size_t n = zcl_test_group_catalog_count();
+    bool first = true;
+    for (size_t i = 0; ok && i < n; i++) {
+        const char *name = zcl_test_group_catalog_at(i);
+        if (!strcmp(name, "test_onion_pair_watch_live") || !strcmp(name, "test_dev_land")) continue;
+        int ms = !strcmp(name, "test_hex_codec") ? 20000 : 1000;
+        int rc = !strcmp(name, "test_native_tunnel_export") ? 1 : 0;
+        ok = fprintf(fp, "%s{\"name\":\"%s\",\"ms\":%d,\"rc\":%d,\"measured\":true,\"cached\":false}",
+                     first ? "" : ",", name, ms, rc) > 0;
+        first = false;
+    }
+    if (ok) ok = fputs("]}", fp) >= 0;
+    if (fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+static bool tgs_write_duplicate_timing(const char *path, size_t n)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return false;
+    bool ok = fprintf(fp, "{\"schema\":\"zcl.test_timing.v1\",\"groups_cached\":0,\"groups\":[") > 0;
+    for (size_t i = 0; ok && i < n; i++)
+        ok = fprintf(fp, "%s{\"name\":\"test_hex_codec\",\"ms\":1000,\"rc\":0,\"measured\":true,\"cached\":false}",
+                     i ? "," : "") > 0;
+    if (ok) ok = fputs("]}", fp) >= 0;
+    if (fclose(fp) != 0) ok = false;
+    return ok;
+}
+
+static bool tgs_file_equals(const char *path, const char *expected)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    bool ok = !ferror(fp) && feof(fp);
+    if (fclose(fp) != 0) ok = false;
+    buf[n] = '\0';
+    return ok && !strcmp(buf, expected);
+}
+
+static int test_dispatch_weights_regenerate(void)
+{
+    int failures = 0;
+    TEST("dispatch weights: retain unobserved but replace measured and omit umbrellas") {
+        char root[PATH_MAX], timing[PATH_MAX + 32], weights[PATH_MAX + 32], why[256];
+        static unsigned w[TGS_WEIGHT_ROWS];
+        test_make_tmpdir(root, sizeof(root), "tgs_weights", "regen");
+        ASSERT(snprintf(timing, sizeof timing, "%s/timing.json", root) > 0);
+        ASSERT(snprintf(weights, sizeof weights, "%s/weights.tsv", root) > 0);
+        ASSERT(tgs_write_weight_timing(timing));
+        ASSERT(tgs_write_file(weights, "test_hex_codec\t200\ntest_build_profile\t200\n"
+               "test_onion_pair_watch_live\t28\ntest_native_tunnel_export\t77\n"
+               "test_dev_land\t418\ntest_retired_example\t55\n"));
+        size_t rows = 0, n = zcl_test_group_catalog_count();
+        ASSERT(n <= TGS_WEIGHT_ROWS);
+        ASSERT(zcl_test_group_weights_render(timing, weights, &rows, why, sizeof why));
+        ASSERT_EQ(zcl_test_group_weights_read(weights, w, n), rows);
+        ASSERT_EQ(w[tgs_catalog_index("test_hex_codec")], 20u);
+        ASSERT_EQ(w[tgs_catalog_index("test_build_profile")], 0u);
+        ASSERT_EQ(w[tgs_catalog_index("test_onion_pair_watch_live")], 28u);
+        ASSERT_EQ(w[tgs_catalog_index("test_native_tunnel_export")], 77u);
+        ASSERT_EQ(w[tgs_catalog_index("test_dev_land")], 0u);
+        ASSERT(!zcl_test_group_weights_render(timing, root, &rows, why, sizeof why));
+        ASSERT_STR_EQ(why, "previous weights cannot be read");
+        const char *prior = "test_onion_pair_watch_live\t28\n";
+        ASSERT(tgs_write_file(weights, prior));
+        ASSERT(tgs_write_duplicate_timing(timing, n));
+        ASSERT(!zcl_test_group_weights_render(timing, weights, &rows, why, sizeof why));
+        ASSERT_STR_EQ(why, "run measured under half the distinct catalog; need a full run");
+        ASSERT(tgs_file_equals(weights, prior));
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_dispatch_weights_framing(void)
 {
     int failures = 0;
@@ -4830,6 +4912,7 @@ int test_test_group_selector(void)
 #endif
     failures += test_dispatch_weights_read();
     failures += test_dispatch_weights_framing();
+    failures += test_dispatch_weights_regenerate();
     failures += test_runner_dispatches_longest_first();
     failures += test_failure_priority_phase_barrier();
     failures += test_failure_priority_cached_groups();
