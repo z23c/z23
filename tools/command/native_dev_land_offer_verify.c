@@ -30,10 +30,9 @@
  * worktree (build/scratch/agent-verify.rc, truncated at its start, ending in
  * `agent-verify: OK` or `FAILED (...)`), not from a head-truncated capture:
  * a pass needs that last line, and a failure's evidence is that file's tail.
- * `ONLY=@changed` selects against the merge-base of HEAD with origin/main, so
- * the verdict file's selection line must show at least one group and the
- * offered base as its base: REVERIFY_EMPTY_SELECTION or
- * REVERIFY_SELECTION_BASE otherwise, never a pass.
+ * The offered base pins selection and changed-file compilation. The verdict
+ * selection line must show at least one group and the offered base; otherwise
+ * REVERIFY_EMPTY_SELECTION or REVERIFY_SELECTION_BASE refuses the run.
  *
  * --check=gate (additive; verify and cx are untouched) makes the proof the one
  * the land queue's gate runs: after the cherry-pick, through the same rail and
@@ -410,8 +409,8 @@ static int dlrv_spawn(const char *const argv[], const char *wt, char *buf,
 /* The child argv: the rail, then `make -jN goal [extra]`, optionally under
  * ZCL_LINT_TU_CACHE=0 (the land proof's cold per-TU lint cache). `av` holds
  * DLRV_ARGV_MAX entries. */
-#define DLRV_ARGV_MAX 12u
-static void dlrv_argv(const struct dlrv_run *r, bool cold_lint,
+#define DLRV_ARGV_MAX 14u
+static size_t dlrv_argv(const struct dlrv_run *r, bool cold_lint,
                       const char *goal, const char *extra, const char **av)
 {
     size_t n = 0;
@@ -429,6 +428,7 @@ static void dlrv_argv(const struct dlrv_run *r, bool cold_lint,
     if (extra)
         av[n++] = extra;
     av[n] = NULL;
+    return n;
 }
 
 /* A gate step that hit the shared time bound. */
@@ -534,7 +534,7 @@ static bool dlrv_child(const struct dlrv_run *r, const char *base)
     const char *argv[DLRV_ARGV_MAX];
     bool timed_out = false, pass;
     int rc, left = dlrv_left_s(r);
-    char path[1100];
+    char path[1100], selection_base[128], compile_base[128];
     char *text, *verdict;
     text = zcl_calloc(1, DLRV_OUT_MAX, "dev_land_verify.out");
     verdict = zcl_calloc(1, DLRV_RC_MAX, "dev_land_verify.rc");
@@ -545,7 +545,23 @@ static bool dlrv_child(const struct dlrv_run *r, const char *base)
                      "could not allocate the verification buffers", "calloc");
         return false;
     }
-    dlrv_argv(r, false, "agent-verify", "ONLY=@changed", argv);
+    size_t argc = dlrv_argv(r, false, "agent-verify", "ONLY=@changed", argv);
+    int selection_len = snprintf(selection_base, sizeof(selection_base),
+                                 "AGENT_VERIFY_BASE=%s", base);
+    int compile_len = snprintf(compile_base, sizeof(compile_base),
+                               "PROOF_COMPILE_BASE=%s", base);
+    if (selection_len < 0 || (size_t)selection_len >= sizeof(selection_base) ||
+        compile_len < 0 || (size_t)compile_len >= sizeof(compile_base)) {
+        free(verdict);
+        free(text);
+        zcl_dlr_fail(r->reply, r->leaf, "REVERIFY_SETUP", "agent_verify",
+                     "could not bind the offered base for verification", "base");
+        return false;
+    }
+    argv[argc++] = selection_base;
+    argv[argc++] = compile_base;
+    argv[argc] = NULL;
+
     (void)snprintf(path, sizeof(path), "%s/%s", r->wt, DLRV_RC);
     (void)unlink(path); /* never trust a verdict this run did not write */
     if (left < 1) {

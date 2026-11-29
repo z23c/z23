@@ -1490,7 +1490,8 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
                    "%s --wait --project z23 env ZCL_LINT_TU_CACHE=0 make %s "
                    "lint \n",
                    rail, gjobs);
-    (void)snprintf(av, sizeof(av), "%s agent-verify ONLY=@changed \n", pre);
+    (void)snprintf(av, sizeof(av), "%s agent-verify ONLY=@changed AGENT_VERIFY_BASE=%s "
+                   "PROOF_COMPILE_BASE=%s \n", pre, base, base);
 
 
     TEST("land.reverify_offer --check=verify: a non-split commit through the "
@@ -1512,9 +1513,10 @@ static int dlt_rv_verify_cases(const struct dlt_rig *r, const char *tmp,
         (void)platform_build_jobs_arg(jobs);
         (void)snprintf(want, sizeof(want),
                        "%s --wait --project z23 make %s agent-verify "
-                       "ONLY=@changed n=1 changed=" DLT_RV_BASELINE
+                       "ONLY=@changed AGENT_VERIFY_BASE=%s PROOF_COMPILE_BASE=%s "
+                       "n=1 changed=" DLT_RV_BASELINE
                        ",tools/x.c,tools/y.c, dirty=0",
-                       rail, jobs);
+                       rail, jobs, base, base);
         ASSERT_STR_EQ(g_rvf.seen, want);
         dlt_vfy(&c, rc, o2);
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
