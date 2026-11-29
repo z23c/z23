@@ -71,7 +71,7 @@ static bool plg_begin(const struct zcl_command_request *request,
     if (!request || !reply)
         return false;
     if (!zcl_native_plugin_root(root, cap)) {
-        plg_refuse(reply, PLUGIN_ERR_ARGUMENT, what, "HOME is not absolute");
+        plg_refuse(reply, PLUGIN_ERR_ARGUMENT, what, "Plugin store requires an absolute home directory and a path within the size limit");
         return false;
     }
     return true;
