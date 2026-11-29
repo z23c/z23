@@ -480,8 +480,8 @@ void boot_test_bind_app_context(const struct app_context *ctx);
 
 /* Capture stdout+stderr around a gate call. The export wrapper greps the
  * combined stream for REFUSED/EXPORTED; PARKED is on stderr. */
-static bool bp_capture_gate(const char *datadir, char *out, size_t cap,
-                            bool *fn_rc)
+static bool bp_capture_call(bool (*call)(void *), void *arg, char *out,
+                            size_t cap, bool *fn_rc)
 {
     FILE *capture = tmpfile();
     if (!capture)
@@ -505,7 +505,7 @@ static bool bp_capture_gate(const char *datadir, char *out, size_t cap,
         fclose(capture);
         return false;
     }
-    *fn_rc = boot_node_db_open_failed_gate(datadir);
+    *fn_rc = call(arg);
     fflush(stdout);
     fflush(stderr);
     (void)dup2(saved_out, STDOUT_FILENO);
@@ -519,6 +519,17 @@ static bool bp_capture_gate(const char *datadir, char *out, size_t cap,
     if (fclose(capture) != 0)
         ok = false;
     return ok;
+}
+
+static bool bp_gate_call(void *arg)
+{
+    const char *const *datadir = arg;
+    return boot_node_db_open_failed_gate(*datadir);
+}
+
+static bool bp_capture_gate(const char *datadir, char *out, size_t cap, bool *fn_rc)
+{
+    return bp_capture_call(bp_gate_call, &datadir, out, cap, fn_rc);
 }
 
 static struct app_context g_bp_park_ctx;
@@ -2431,16 +2442,32 @@ static bool bp_pending_stores_case(bool block_second_open)
 bool boot_test_pending_history_open(const struct app_context *,
     const struct wallet_witness_endpoint *);
 
+struct bp_pending_history_call {
+    const struct app_context *ctx;
+    const struct wallet_witness_endpoint *endpoint;
+};
+
+static bool bp_pending_history_call(void *arg)
+{
+    const struct bp_pending_history_call *call = arg;
+    return boot_test_pending_history_open(call->ctx, call->endpoint);
+}
+
 static bool bp_pending_history_refusals(void)
 {
-    char dir[256], archive[320];
+    char dir[256], archive[320], missing[2048], invalid[2048];
     test_make_tmpdir(dir, sizeof(dir), "boot_phase", "pending-history");
     snprintf(archive, sizeof(archive), "%s/wallet-history", dir);
     struct app_context ctx = {.datadir = dir};
     struct wallet_witness_endpoint endpoint = {.height = 28};
     endpoint.hash.data[0] = 1;
-    bool ok = !boot_test_pending_history_open(&ctx, &endpoint) &&
-        mkdir(archive, 0700) == 0 && !boot_test_pending_history_open(&ctx, &endpoint);
+    struct bp_pending_history_call call = {&ctx, &endpoint};
+    bool opened = true;
+    bool ok = bp_capture_call(bp_pending_history_call, &call, missing, sizeof(missing), &opened) && !opened &&
+        strstr(missing, "pending replay wallet-history directory unavailable or invalid at endpoint height 28") &&
+        mkdir(archive, 0700) == 0 &&
+        bp_capture_call(bp_pending_history_call, &call, invalid, sizeof(invalid), &opened) && !opened &&
+        strstr(invalid, "wallet history archive refused at endpoint height 28:");
     return test_rm_rf_recursive(dir) == 0 && ok;
 }
 

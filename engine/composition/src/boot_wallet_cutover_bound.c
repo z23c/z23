@@ -17,6 +17,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+bool boot_pending_replay_initialized(bool ready, const char *stage)
+{
+    if (!ready) LOG_ERROR("wallet", "pending replay %s initialization failed", stage);
+    return ready;
+}
+
 #if !defined(_WIN32) || defined(ZCL_TESTING)
 static bool boot_prebinding_restore_view(struct boot_cutover_env *e,
     struct chain_state_repository *csr, int datadir_fd)

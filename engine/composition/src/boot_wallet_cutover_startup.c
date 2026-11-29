@@ -632,14 +632,17 @@ static bool boot_pending_history_open(struct boot_pending_history *history,
         if (n <= 0 || (size_t)n >= sizeof(history->path) - sizeof("/blocks/blk00000.dat")) return false;
     } else {
         if (n <= 0 || (size_t)n >= sizeof(history->path) - sizeof("/blocks/blk00000.dat") ||
-            !platform_private_directory_open_validated_traverse(history->path, &history->directory)) return false;
+            !platform_private_directory_open_validated_traverse(history->path, &history->directory)) {
+            LOG_ERROR("wallet", "pending replay wallet-history directory unavailable or invalid at endpoint height %d", endpoint->height);
+            return false;
+        }
         history->directory_open = true;
     }
     history->state = zcl_calloc(1, sizeof(*history->state), "wallet history archive state");
     if (!history->state) return false;
     main_state_init(history->state);
     struct zcl_result loaded = boot_pending_history_load(history->state, history->path, endpoint, &history->arena);
-    if (!loaded.ok) LOG_WARN("wallet", "wallet history archive refused: %s", loaded.message);
+    if (!loaded.ok) LOG_WARN("wallet", "wallet history archive refused at endpoint height %d: %s", endpoint->height, loaded.message);
     return loaded.ok;
 }
 
@@ -660,12 +663,6 @@ static enum boot_pending_replay_result boot_pending_bound_history_result(
 {
     if (status == BOOT_PENDING_FAILED) LOG_ERROR("wallet", "pending replay bound history unavailable");
     return status;
-}
-
-static bool boot_pending_replay_initialized(bool ready, const char *stage)
-{
-    if (!ready) LOG_ERROR("wallet", "pending replay %s initialization failed", stage);
-    return ready;
 }
 
 /* Runs before network, reducer and wallet services can mutate the reference. */

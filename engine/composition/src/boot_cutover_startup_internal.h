@@ -101,6 +101,7 @@ bool boot_cutover_load_old_chain(struct boot_cutover_env *env, struct app_contex
 bool boot_cutover_load_prebinding_chain(struct boot_cutover_env *env, struct app_context *ctx,
     const struct chain_params *params, struct block_index **tip);
 enum boot_pending_replay_result { BOOT_PENDING_FAILED, BOOT_PENDING_STOPPED, BOOT_PENDING_COMPLETE };
+bool boot_pending_replay_initialized(bool ready, const char *stage);
 /* Caller passes an initialized empty capability and retains it on COMPLETE.
  * The request is compared before and after acquisition, including attempts.
  * The caller must still recheck the request at any later mutation boundary. */
