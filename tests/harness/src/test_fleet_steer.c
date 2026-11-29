@@ -53,6 +53,7 @@ static bool fmx_projection_prepare(void)
 
 #ifdef ZCL_TESTING
 void zcl_fleet_steer_test_set_before_history_copy(void (*hook)(void));
+void zcl_fleet_steer_test_set_brief_page(void (*hook)(struct json_value *));
 #endif
 bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
 const char *zcl_fmc_presence_value(const char *name, long long last_seen, long long now);
@@ -9843,7 +9844,8 @@ static int fmx_t_clean_pull(void)
             "\"cursor\":3,\"count\":3,\"truncated\":false,"
             "\"next_since\":\"0|inbox.clean.jsonl:297,seq.max:3\",\"skipped\":0,"
             "\"skipped_spans\":[],\"skipped_spans_truncated\":false,\"resumed_from\":\"since\","
-            "\"sources\":[{\"stream\":\"inbox.clean.jsonl\",\"consumed\":297,\"size\":302,\"complete\":false}]}";
+            "\"sources\":[{\"stream\":\"inbox.clean.jsonl\",\"consumed\":297,\"size\":302,\"complete\":false}],"
+            "\"partial_streams\":[\"inbox.clean.jsonl\"]}";
         struct json_value reference;
         json_init(&reference);
         ASSERT(json_read(&reference, base_reply, strlen(base_reply)));
@@ -13279,21 +13281,6 @@ static void fmx_stale_source_gap(const char *peer, int kind)
     if (fclose(f) != 0 || !ok) fmx_fixture_fail("cannot write stale source fixture");
 }
 
-/* More than the aggregate span cap precedes the target source's bad row. */
-static void fmx_stale_source_after_cap(void)
-{
-    for (int i = 0; i < 300; i++) {
-        char ref[32];
-        (void)snprintf(ref, sizeof(ref), "other-note-%03d", i);
-        fmx_state_file("mail", "inbox.other-worker.jsonl", "{\"kind\":\"land\"}\n", true);
-        fmx_seed_inbox("other-worker", "2020-01-01T00:00:00Z", i + 1,
-                       "other-worker", FMX_SENDER, "note", "x", ref);
-    }
-    fmx_seed_inbox("silent-worker", "2030-01-01T00:00:01Z", 1,
-                   "silent-worker", FMX_SENDER, "note", "x", "other-ref");
-    fmx_stale_source_gap("silent-worker", 0);
-}
-
 static int fmx_t_observed_source_gap(int kind)
 {
     int failures = 0;
@@ -13304,8 +13291,8 @@ static int fmx_t_observed_source_gap(int kind)
         "steer: NUL return withholds stale no-return",
         "steer: partial return withholds stale no-return",
         "steer: complete source keeps stale no-return",
-        "steer: another incomplete source does not hide stale no-return",
-        "steer: a target gap after the span cap withholds stale no-return"
+        "steer: another incomplete source withholds stale no-return",
+        "steer: malformed source line withholds stale no-return"
     };
     clock_set_default(&clock);
     TEST(names[kind]) {
@@ -13316,12 +13303,12 @@ static int fmx_t_observed_source_gap(int kind)
         fmx_state_file("mail", "inbox.silent-worker.jsonl", "", false);
         if (kind < 3) fmx_stale_source_gap("silent-worker", kind);
         if (kind == 4) fmx_stale_source_gap("other-worker", 0);
-        if (kind == 5) fmx_stale_source_after_cap();
+        if (kind == 5) fmx_state_file("mail", "inbox.silent-worker.jsonl", "not-json\n", true);
         ASSERT(fmx_brief_ok(&b));
         const struct json_value *r = fmx_dir_reply(&b, FMX_SENDER, "source-gap");
         ASSERT(r != NULL);
         ASSERT_STR_EQ(fmx_wstr(r, "state"), "queued");
-        bool incomplete = kind < 3 || kind == 5;
+        bool incomplete = kind < 3 || kind == 4 || kind == 5;
         ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), incomplete ? "" : "stale_no_return");
         ASSERT_STR_EQ(fmx_wstr(r, "stale_remote_state"), "UNKNOWN");
         if (incomplete) ASSERT_STR_EQ(fmx_wstr(r, "stale_observation"), "");
@@ -13335,6 +13322,131 @@ static int fmx_t_observed_source_gap(int kind)
     clock_set_default(ck.saved);
     return failures;
 }
+
+static int fmx_t_any_incomplete_source(void)
+{
+    int failures = 0;
+    struct fmx_reply_clock ck = {clock_default(), INT64_C(1893715201000)};
+    clock_iface_t clock = {fmx_reply_mono, fmx_reply_wall, &ck};
+    clock_set_default(&clock);
+    TEST("steer: any incomplete source withholds no-return for every directive") {
+        struct fmx_call b;
+        fmx_isolate("any_incomplete");
+        fmx_prime_mail();
+        fmx_sent_directive("2030-01-01T00:00:00Z", 7, "silent-worker", "source-gap");
+        fmx_sent_directive("2030-01-01T00:00:00Z", 8, "other-worker", "source-gap-2");
+        fmx_state_file("mail", "inbox.silent-worker.jsonl", "", false);
+        fmx_state_file("mail", "inbox.other-worker.jsonl", "", false);
+        fmx_stale_source_gap("peer-signer", 1);
+        ASSERT(fmx_brief_ok(&b));
+        const char *refs[] = {"source-gap", "source-gap-2"};
+        for (size_t i = 0; i < 2; i++) {
+            const struct json_value *r = fmx_dir_reply(&b, FMX_SENDER, refs[i]);
+            ASSERT(r != NULL);
+            ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "");
+            ASSERT_STR_EQ(fmx_wstr(r, "stale_remote_state"), "UNKNOWN");
+            ASSERT_STR_EQ(fmx_wstr(r, "stale_observation"), "");
+        }
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 0);
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"), "stale_no_return"), 0);
+        fmx_end(&b); fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); clock_set_default(ck.saved); return failures;
+}
+
+#ifdef ZCL_TESTING
+static int g_fmx_partial_field_mode;
+static void fmx_partial_field_fault(struct json_value *data)
+{
+    struct json_value copy;
+    json_init(&copy); json_set_object(&copy);
+    for (size_t i = 0; i < data->num_children; i++) {
+        if (!strcmp(data->keys[i], "partial_streams")) continue;
+        if (!json_push_kv(&copy, data->keys[i], &data->children[i]))
+            fmx_fixture_fail("cannot copy test mail reply");
+    }
+    if (g_fmx_partial_field_mode && !json_push_kv_int(&copy, "partial_streams", 1))
+        fmx_fixture_fail("cannot corrupt test mail reply");
+    json_free(data); *data = copy;
+}
+
+static int fmx_t_partial_field_required(bool wrong_type)
+{
+    int failures = 0;
+    TEST(wrong_type ? "steer: wrong-type partial evidence refuses full scan" :
+                      "steer: missing partial evidence refuses full scan") {
+        struct fmx_call b;
+        fmx_isolate(wrong_type ? "partial_wrong" : "partial_missing");
+        fmx_prime_mail();
+        g_fmx_partial_field_mode = wrong_type;
+        zcl_fleet_steer_test_set_brief_page(fmx_partial_field_fault);
+        ASSERT(fmx_brief_ok(&b));
+        zcl_fleet_steer_test_set_brief_page(NULL);
+        ASSERT_STR_EQ(fmx_missing_reason(&b, "dev.agent.mail"), "span_projection_failed");
+        fmx_end(&b); fmx_restore(); PASS();
+    } _test_next:;
+    zcl_fleet_steer_test_set_brief_page(NULL);
+    fmx_restore(); return failures;
+}
+
+static int fmx_t_partial_empty_reply(void)
+{
+    int failures = 0;
+    TEST("steer: clean public and internal pulls report an empty partial array") {
+        fmx_isolate("partial_empty_reply");
+        fmx_prime_mail();
+        fmx_seed_inbox("clean", "2026-09-20T00:00:00Z", 1,
+                       "a", "b", "note", "x", "empty-partials");
+        for (int internal = 0; internal < 2; internal++) {
+            struct fmx_call p;
+            fmx_begin(&p, "dev.agent.mail", "zcl.agent_mail.v1");
+            ASSERT(json_push_kv_str(&p.input, "action", "pull"));
+            ASSERT(json_push_kv_str(&p.input, "since", "0|seq.max:0"));
+            if (internal) zcl_native_handle_dev_agent_mail_brief_drain(&p.request, &p.reply);
+            else zcl_native_handle_dev_agent_mail(&p.request, &p.reply);
+            ASSERT(fmx_ok(&p));
+            const struct json_value *partials = fmx_get(&p, "partial_streams");
+            ASSERT(partials && partials->type == JSON_ARR);
+            ASSERT_EQ(json_size(partials), 0);
+            fmx_end(&p);
+        }
+        fmx_restore(); PASS();
+    } _test_next:;
+    fmx_restore(); return failures;
+}
+
+static void fmx_truncated_span_evidence(struct json_value *data)
+{
+    struct json_value *cut = (struct json_value *)json_get(data, "skipped_spans_truncated");
+    if (!cut || cut->type != JSON_BOOL) fmx_fixture_fail("missing span truncation field");
+    json_set_bool(cut, true);
+}
+
+static int fmx_t_truncated_scan_unknown(void)
+{
+    int failures = 0;
+    struct fmx_reply_clock ck = {clock_default(), INT64_C(1893715201000)};
+    clock_iface_t clock = {fmx_reply_mono, fmx_reply_wall, &ck};
+    clock_set_default(&clock);
+    TEST("steer: truncated scan evidence withholds stale no-return") {
+        struct fmx_call b;
+        fmx_isolate("truncated_scan_unknown");
+        fmx_prime_mail();
+        fmx_sent_directive("2030-01-01T00:00:00Z", 7, "silent-worker", "truncated-ref");
+        zcl_fleet_steer_test_set_brief_page(fmx_truncated_span_evidence);
+        ASSERT(fmx_brief_ok(&b));
+        zcl_fleet_steer_test_set_brief_page(NULL);
+        const struct json_value *r = fmx_dir_reply(&b, FMX_SENDER, "truncated-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "");
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 0);
+        ASSERT_EQ(fmx_wint(fmx_get(&b, "stale_counts"), "stale_no_return"), 0);
+        fmx_end(&b); fmx_restore(); PASS();
+    } _test_next:;
+    zcl_fleet_steer_test_set_brief_page(NULL);
+    fmx_restore(); clock_set_default(ck.saved); return failures;
+}
+#endif
 
 static int fmx_t_observed_nonworker(bool owner)
 {
@@ -13423,6 +13535,17 @@ static int fmx_t_observed_returns(void)
         fmx_end(&b);
         ASSERT(fmx_snapshot(after));
         ASSERT(memcmp(before, after, sizeof(before)) == 0);
+        fmx_state_file("mail", "inbox.peer-signer.jsonl", "not-json\n", false);
+        ASSERT(fmx_brief_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "accept-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_admitted_no_result_observed");
+        r = fmx_dir_reply(&b, FMX_SENDER, "refuse-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_refused_no_result_observed");
+        ASSERT_EQ(fmx_int(&b, "stale_observed_worker_directives"), 2);
+        fmx_end(&b);
+        fmx_state_file("mail", "inbox.peer-signer.jsonl", "", false);
         fmx_seed_inbox_signed("node-b", "2030-01-01T00:00:04Z", 3, "node-b",
                               FMX_SENDER, "result", "done", "accept-ref", signer);
         ASSERT(fmx_brief_ok(&b));
@@ -13459,6 +13582,13 @@ static int fmx_t_observed_export(void)
         ASSERT(r != NULL);
         ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_export_blocked");
         fmx_end(&b);
+        fmx_state_file("mail", "inbox.peer-signer.jsonl", "not-json\n", false);
+        ASSERT(fmx_brief_ok(&b));
+        r = fmx_dir_reply(&b, FMX_SENDER, "stall-ref");
+        ASSERT(r != NULL);
+        ASSERT_STR_EQ(fmx_wstr(r, "stale_class"), "stale_export_blocked");
+        fmx_end(&b);
+        fmx_state_file("mail", "inbox.peer-signer.jsonl", "", false);
         fmx_cursor(st.head + st.behind);
         ASSERT(fmx_brief_ok(&b));
         r = fmx_dir_reply(&b, FMX_SENDER, "stall-ref");
@@ -14050,6 +14180,13 @@ int test_fleet_steer(void)
     failures += fmx_t_stale_no_receiver();
     failures += fmx_t_observed_boundary() + fmx_t_observed_returns() + fmx_t_observed_export();
     for (int kind = 0; kind < 6; kind++) failures += fmx_t_observed_source_gap(kind);
+    failures += fmx_t_any_incomplete_source();
+#ifdef ZCL_TESTING
+    failures += fmx_t_partial_field_required(false);
+    failures += fmx_t_partial_field_required(true);
+    failures += fmx_t_partial_empty_reply();
+    failures += fmx_t_truncated_scan_unknown();
+#endif
     failures += fmx_t_observed_nonworker(false) + fmx_t_observed_nonworker(true);
     failures += fmx_t_observed_cut() + fmx_t_observed_terminal() + fmx_t_observed_compat();
     failures += fmx_t_stale_emitted_presence();

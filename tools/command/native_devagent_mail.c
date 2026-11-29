@@ -3163,8 +3163,7 @@ static bool dvm_pull_spans(struct zcl_command_reply *reply, const struct dvm_pul
     return ok;
 }
 
-/* Internal brief drains need to distinguish a partial final line even when
- * public sources deliberately carries no new key for a clean stream. */
+/* Every pull explicitly reports partial tails, including an empty list. */
 static bool dvm_pull_partials(struct zcl_command_reply *reply, const struct dvm_pull_state *ps)
 {
     struct json_value arr, name;
@@ -3176,7 +3175,7 @@ static bool dvm_pull_partials(struct zcl_command_reply *reply, const struct dvm_
         ok &= name.type == JSON_STR && json_push_back(&arr, &name);
         json_free(&name);
     }
-    if (json_size(&arr)) ok &= json_push_kv(&reply->data, "partial_streams", &arr);
+    ok &= json_push_kv(&reply->data, "partial_streams", &arr);
     json_free(&arr);
     return ok;
 }
@@ -3201,8 +3200,7 @@ bool dvm_projection_parse(const char *raw, size_t len, const char *stream,
 static void dvm_pull_build_reply(struct zcl_command_reply *reply,
                                  const struct dvm_page *pg,
                                  const struct dvm_pull_state *ps,
-                                 const char *token, const char *resumed,
-                                 bool report_partials)
+                                 const char *token, const char *resumed)
 {
     if (ps->read_failed) {
         dvm_fail(reply, "MAIL_READ_FAILED", "mail stream position could not be observed", "ftell");
@@ -3228,7 +3226,7 @@ static void dvm_pull_build_reply(struct zcl_command_reply *reply,
     ok &= dvm_pull_spans(reply, ps);
     ok &= json_push_kv_str(&reply->data, "resumed_from", resumed);
     ok &= dvm_pull_sources(reply, ps);
-    if (report_partials) ok &= dvm_pull_partials(reply, ps);
+    ok &= dvm_pull_partials(reply, ps);
     if (!ok) {
         json_free(&reply->data); json_init(&reply->data); json_set_object(&reply->data);
         dvm_fail(reply, "MAIL_READ_FAILED", "mail locator projection failed", "json");
@@ -3357,8 +3355,7 @@ static bool dvm_pull_resume_agent(const struct zcl_command_request *req,
 
 static void dvm_pull(const struct zcl_command_request *req,
                      struct zcl_command_reply *reply, const char *maildir,
-                     bool brief_drain, bool report_partials,
-                     zcl_devagent_mail_ref_filter keep,
+                     bool brief_drain, zcl_devagent_mail_ref_filter keep,
                      void *keep_ctx)
 {
     struct dvm_pull_filter filter;
@@ -3399,7 +3396,7 @@ static void dvm_pull(const struct zcl_command_request *req,
             dvm_streams_close(ps);
             free(ps);
             free(pg.rows);
-            dvm_pull(req, reply, maildir, false, report_partials, keep, keep_ctx);
+            dvm_pull(req, reply, maildir, false, keep, keep_ctx);
             return;
         }
         /* Keep the merge's per-stream byte order: a later append may have
@@ -3410,7 +3407,7 @@ static void dvm_pull(const struct zcl_command_request *req,
             ps->seen_max = ps->cursor;
         }
         if (dvm_token_build(ps, filter.since, token, sizeof(token)))
-            dvm_pull_build_reply(reply, &pg, ps, token, filter.resumed, report_partials);
+            dvm_pull_build_reply(reply, &pg, ps, token, filter.resumed);
         else
             dvm_fail(reply, "MAIL_READ_FAILED",
                      "the resume token exceeds its bound", maildir);
@@ -3843,7 +3840,7 @@ static void dvm_handle(const struct zcl_command_request *request,
         return;
     }
     if (strcmp(action, "pull") == 0) {
-        dvm_pull(request, reply, maildir, brief_drain, brief_drain, keep, keep_ctx);
+        dvm_pull(request, reply, maildir, brief_drain, keep, keep_ctx);
         return;
     }
     if (strcmp(action, "ack") == 0) {
