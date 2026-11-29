@@ -2473,6 +2473,7 @@ NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED = $(and $(filter Linux,$(ZCL_HOST_OS)),$(i
 WIKI_RUNTIME_ARCHIVE_SRCS = tools/dev/wiki_runtime.c \
     cognition/modules/session/src/fleet_board_proto.c engine/models/src/database_lifetime.c \
     core/chainparams/src/chainparams.c core/chainparams/src/chainparamsbase.c core/modules/core/src/random.c \
+    core/consensus/src/upgrades.c core/params/src/upgrades.c core/math/src/uint256.c \
     $(addprefix core/modules/crypto/src/,ed25519.c random_secret.c sha512.c) \
     $(addprefix platform/modules/base/src/,cleanse.c log_level.c result.c safe_alloc.c) \
     platform/modules/encoding/src/utilstrencodings.c platform/modules/json/src/json.c \
