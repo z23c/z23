@@ -4273,13 +4273,23 @@ static int test_ic_proof_attempt_id(void)
         ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
             ic_failure_record_base, attempt, sizeof(attempt)));
         ASSERT(ic_attempt_record(attempt, line, id));
-        printf("proof-attempt-ID record: %s", line);
         ASSERT(snprintf(lease, sizeof(lease), ".cache/zcl-dev-proof/leases/%s-%s.lease",
             ic_failure_record_local, ic_failure_record_base) < (int)sizeof(lease));
         ASSERT(snprintf(body, sizeof(body), "%s %ld %lld %s\n",
             strrchr(attempt, '/') + 1, (long)getpid(), (long long)time(NULL), id) < (int)sizeof(body));
         ASSERT(ic_proof_private_write(root, lease, body));
         ASSERT(ic_attempt_status_id(root, id));
+        char wrong[65]; memcpy(wrong, id, sizeof(wrong));
+        wrong[0] = wrong[0] == '0' ? '1' : '0';
+        ASSERT(snprintf(body, sizeof(body), "%s %ld %lld %s\n",
+            strrchr(attempt, '/') + 1, (long)getpid(), (long long)time(NULL), wrong) < (int)sizeof(body));
+        ASSERT(ic_proof_private_write(root, lease, body));
+        ASSERT(ic_attempt_status_id(root, "unknown"));
+        wrong[0] = 'A';
+        ASSERT(snprintf(body, sizeof(body), "%s %ld %lld %s\n",
+            strrchr(attempt, '/') + 1, (long)getpid(), (long long)time(NULL), wrong) < (int)sizeof(body));
+        ASSERT(ic_proof_private_write(root, lease, body));
+        ASSERT(ic_attempt_status_id(root, "unknown"));
         ASSERT(snprintf(path, sizeof(path), "%s/%s", root, lease) < (int)sizeof(path));
         ASSERT(unlink(path) == 0);
         ASSERT(zcl_dev_proof_test_failure_attempt_settle(root, ic_failure_record_local,
@@ -4342,6 +4352,62 @@ static int test_ic_proof_attempt_format(void)
         id[0] = 'A'; ASSERT(!zcl_dev_proof_test_attempt_id_valid(id));
         id[0] = 'g'; ASSERT(!zcl_dev_proof_test_attempt_id_valid(id));
         id[0] = 'a'; id[63] = 0; ASSERT(!zcl_dev_proof_test_attempt_id_valid(id));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_proof_attempt_worker_reset(void)
+{
+    int failures = 0;
+    TEST("proof attempt reset: worker keeps binding, clears legacy, refuses corrupt") {
+        char root[4096], attempt[4096], foreign[4096], line[512], id[65], path[4300], other[4300];
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "attempt_reset");
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, sizeof(attempt)));
+        ASSERT(ic_attempt_record(attempt, line, id));
+        ASSERT(snprintf(path, sizeof(path), "%s/phases.txt", attempt) < (int)sizeof(path));
+        FILE *f = fopen(path, "a"); ASSERT(f != NULL);
+        ASSERT(fputs("step=old cause=none exit=0\n", f) >= 0);
+        ASSERT(fclose(f) == 0);
+        ASSERT(zcl_dev_proof_test_worker_reset(root, ic_failure_record_local, ic_failure_record_base, attempt));
+        ASSERT(ic_bytes_equal(path, line, strlen(line)));
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, foreign, sizeof(foreign)));
+        ASSERT(ic_proof_private_write(foreign, "phases.txt", line));
+        ASSERT(zcl_dev_proof_test_worker_reset(root, ic_failure_record_local, ic_failure_record_base, foreign));
+        ASSERT(snprintf(other, sizeof(other), "%s/phases.txt", foreign) < (int)sizeof(other));
+        ASSERT(access(other, F_OK) != 0);
+        ASSERT(ic_proof_private_write(attempt, "phases.txt", "step=old cause=none exit=0\n"));
+        ASSERT(zcl_dev_proof_test_worker_reset(root, ic_failure_record_local, ic_failure_record_base, attempt));
+        ASSERT(access(path, F_OK) != 0);
+        ASSERT(zcl_dev_proof_test_worker_reset(root, ic_failure_record_local, ic_failure_record_base, attempt));
+        ASSERT(ic_proof_private_write(attempt, "phases.txt", "step=attempt proof_attempt_id=bad\n"));
+        ASSERT(!zcl_dev_proof_test_worker_reset(root, ic_failure_record_local, ic_failure_record_base, attempt));
+        ASSERT(ic_bytes_equal(path, "step=attempt proof_attempt_id=bad\n",
+                              sizeof("step=attempt proof_attempt_id=bad\n") - 1));
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_proof_attempt_evidence(void)
+{
+    int failures = 0;
+    TEST("proof attempt evidence: identity does not consume a step slot") {
+        char root[4096], attempt[4096], path[4300], step[48] = {0};
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "attempt_evidence");
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, sizeof(attempt)));
+        ASSERT(snprintf(path, sizeof(path), "%s/phases.txt", attempt) < (int)sizeof(path));
+        FILE *f = fopen(path, "a"); ASSERT(f != NULL);
+        for (unsigned i = 0; i < 63; ++i) ASSERT(fputs("step=padding cause=none exit=0\n", f) >= 0);
+        ASSERT(fputs("step=test cause=failed exit=1\nstep=overflow cause=none exit=0\n", f) >= 0);
+        ASSERT(fclose(f) == 0);
+        ASSERT(zcl_dev_proof_test_evidence_phases(path, step, sizeof(step)));
+        ASSERT_STR_EQ(step, "test");
+        ASSERT(test_rm_rf_recursive(root) == 0);
         PASS();
     } _test_next:;
     return failures;
@@ -5220,6 +5286,39 @@ static bool ic_plant_passing_receipt(const char *state, const char *key)
     if (!file) return false;
     bool written = fwrite(wire, 1, sizeof(wire), file) == sizeof(wire);
     return fclose(file) == 0 && written && chmod(path, 0600) == 0;
+}
+
+static int test_ic_proof_attempt_passed(void)
+{
+    int failures = 0;
+    TEST("proof attempt passed: exact receipt binding is unique or unknown") {
+        char root[4096], state[4096], key[160], a[4096], b[4096], line[512], id[65], path[4300];
+        uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES];
+        struct zcl_dev_acceptance_receipt_v1 receipt = ic_valid_dev_proof_receipt();
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "attempt_passed");
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, a, sizeof(a)));
+        ASSERT(ic_attempt_record(a, line, id));
+        ASSERT(zcl_dev_proof_receipt_serialize(&receipt, wire));
+        ASSERT(zcl_dev_proof_test_receipt_binding(root, ic_failure_record_local, ic_failure_record_base, a, wire));
+        ASSERT(snprintf(state, sizeof(state), "%s/.cache/zcl-dev-proof", root) < (int)sizeof(state));
+        ASSERT(snprintf(key, sizeof(key), "%s-%s", ic_failure_record_local, ic_failure_record_base) < (int)sizeof(key));
+        ASSERT(ic_plant_passing_receipt(state, key));
+        ASSERT(ic_attempt_status_id(root, id));
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, b, sizeof(b)));
+        ASSERT(zcl_dev_proof_test_receipt_binding(root, ic_failure_record_local, ic_failure_record_base, b, wire));
+        ASSERT(ic_attempt_status_id(root, "unknown"));
+        ASSERT(snprintf(path, sizeof(path), "%s/phases.txt", b) < (int)sizeof(path));
+        ASSERT(unlink(path) == 0);
+        ASSERT(ic_attempt_status_id(root, id));
+        ASSERT(snprintf(path, sizeof(path), "%s/phases.txt", a) < (int)sizeof(path));
+        ASSERT(unlink(path) == 0);
+        ASSERT(ic_attempt_status_id(root, "unknown"));
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 static int test_ic_proof_ensure_passed_writes_no_request(void)
@@ -18904,6 +19003,9 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_proof_attempt_retry();
     failures += test_ic_proof_attempt_legacy();
     failures += test_ic_proof_attempt_format();
+    failures += test_ic_proof_attempt_worker_reset();
+    failures += test_ic_proof_attempt_evidence();
+    failures += test_ic_proof_attempt_passed();
     failures += test_ic_proof_binding_attempts();
     failures += test_ic_proof_binding_refusals();
     failures += test_ic_proof_binding_shape();

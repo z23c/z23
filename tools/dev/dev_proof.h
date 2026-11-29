@@ -652,6 +652,11 @@ bool zcl_dev_proof_test_settle_child(const char *repo_root, const char *local,
  * Tests may arrange archive/metadata I/O boundary fixtures between the calls. */
 bool zcl_dev_proof_test_failure_attempt_prepare(const char *root,
     const char *local, const char *base, char *out, size_t out_len);
+bool zcl_dev_proof_test_worker_reset(const char *root, const char *local,
+    const char *base, const char *directory);
+bool zcl_dev_proof_test_evidence_phases(const char *phases, char *step, size_t len);
+bool zcl_dev_proof_test_receipt_binding(const char *root, const char *local,
+    const char *base, const char *directory, const uint8_t wire[ZCL_DEV_PROOF_WIRE_BYTES]);
 bool zcl_dev_proof_test_failure_attempt_settle(const char *root,
     const char *local, const char *base, const char *directory, const char *reason);
 #endif
