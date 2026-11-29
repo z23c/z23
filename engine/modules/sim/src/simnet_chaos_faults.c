@@ -683,6 +683,17 @@ static bool chaos_mid_recovery_pinned(const struct chaos_frontier_probe *mid,
            mid->coins == hole && after->coins == hole;
 }
 
+static bool chaos_seed_applied_frontier(sqlite3 *db, int32_t height)
+{
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    if (utxo_apply_frontier_set_in_tx(db, height) &&
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+        return true;
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
 bool chaos_fault_kill_restart_mid_recovery(struct chaos_fault_result *out)
 {
     chaos_result_init(out);
@@ -701,7 +712,8 @@ bool chaos_fault_kill_restart_mid_recovery(struct chaos_fault_result *out)
         return false;
     }
     sqlite3 *db = progress_store_db();
-    if (!db || !chaos_stamp_prefix(db, N)) {
+    if (!db || !chaos_stamp_prefix(db, N) ||
+        !chaos_seed_applied_frontier(db, N + 1)) {
         chaos_note(out, "fixture stamp failed");
         progress_store_close();
         test_cleanup_tmpdir(dir);

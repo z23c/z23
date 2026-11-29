@@ -49,6 +49,7 @@ struct stage_rederive_range_result {
     bool coins_rewound;      /* the inverse-delta coins rewind fired */
     bool refused_no_inverse; /* LCC refusal: an applied height lacked its
                               * inverse delta — escalate to refold-from-anchor */
+    bool refused_coin_frontier; /* missing or disagrees with utxo_apply cursor */
     int from_height;
     int to_height;
     int cursors_rewound;         /* count of stage cursors lowered to from_height */
@@ -72,7 +73,7 @@ struct stage_rederive_range_result {
  *
  * Returns false ONLY on a hard store error (BEGIN/COMMIT/SQL failure or invalid
  * args). A committed rewind AND a clean LCC refusal both return true; inspect
- * `out->ok` / `out->refused_no_inverse` to distinguish. `out` may be NULL.
+ * `out->ok` and refusal fields to distinguish. `out` may be NULL.
  *
  * The caller MUST NOT already hold an open progress-store transaction (this
  * function opens its own BEGIN IMMEDIATE); the recursive progress_store lock is

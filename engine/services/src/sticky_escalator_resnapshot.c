@@ -91,20 +91,22 @@ enum sticky_rung_result sticky_escalator_resnapshot_run(
     }
 
     if (stage_rederive_range) {
-        /* A clean LCC refusal also returns true (res.refused_no_inverse, !ok):
+        /* A clean refusal also returns true (!ok):
          * nothing was rewound, so it must NOT hold the rung as PROGRESSING. */
         struct stage_rederive_range_result res = {0};
         bool ran = stage_rederive_range(db, ms, base_h, observed_tip, &res);
         LOG_WARN("sticky_escalator",
                  "[sticky_escalator] resnapshot: in-process re-derive from %s "
-                 "base_h=%d ran=%d ok=%d refused=%d rewound=%d",
+                 "base_h=%d ran=%d ok=%d refused=%d refused_frontier=%d rewound=%d",
                  base_kind, base_h, (int)ran, (int)res.ok,
-                 (int)res.refused_no_inverse, (int)res.rewound);
+                 (int)(res.refused_no_inverse || res.refused_coin_frontier),
+                 (int)res.refused_coin_frontier, (int)res.rewound);
         event_emitf(EV_RECOVERY_ACTION, 0,
                     "action=sticky-resnapshot-rederive base=%s base_h=%d "
-                    "ran=%d ok=%d refused=%d rewound=%d",
+                    "ran=%d ok=%d refused=%d refused_frontier=%d rewound=%d",
                     base_kind, base_h, (int)ran, (int)res.ok,
-                    (int)res.refused_no_inverse, (int)res.rewound);
+                    (int)(res.refused_no_inverse || res.refused_coin_frontier),
+                    (int)res.refused_coin_frontier, (int)res.rewound);
         return ran && res.ok ? STICKY_RUNG_PROGRESSING : STICKY_RUNG_FAILED;
     }
 

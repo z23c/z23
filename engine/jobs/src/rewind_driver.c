@@ -213,7 +213,9 @@ bool rewind_to_nearest_self_verified_base(int32_t at_or_below,
                  "refold-from-anchor / operator", why, (int)rederive_from,
                  (int)hstar, base.kind,
                  rr.refused_no_inverse ? "LCC: applied height lacks inverse "
-                                         "delta" : "rewind did not commit");
+                                         "delta" :
+                 rr.refused_coin_frontier ? "coins frontier missing or mismatched" :
+                                            "rewind did not commit");
         escalate_named_blocker(blocker_id, reason_text);
         event_emitf(EV_RECOVERY_ACTION, 0,
                     "action=rewind-driver-refused reason=%s base=%s base_h=%d "

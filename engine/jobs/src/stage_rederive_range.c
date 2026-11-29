@@ -120,6 +120,42 @@ static bool rederive_snapshot_all_cursors(sqlite3 *db, int *utxo_cursor,
     return read_ok;
 }
 
+static bool rederive_has_work(int from_height, int utxo_cursor, int tip_cursor,
+                              const int *scur)
+{
+    if (utxo_cursor > from_height || tip_cursor > from_height) return true;
+    for (size_t i = 0; i < sizeof(k_rederive_stages) / sizeof(k_rederive_stages[0]); i++)
+        if (scur[i] > from_height) return true;
+    return false;
+}
+
+/* Return 1 if safe, 0 for unknown/mismatch, -1 for a store read error. */
+static int rederive_frontier_check(sqlite3 *db, int cursor, bool has_work)
+{
+    if (!has_work) return 1;
+    int32_t applied = -1;
+    bool found = false;
+    if (!coins_kv_get_applied_height(db, &applied, &found))
+        return -1;  // raw-return-ok:caller-logs-error
+    if (found && applied == cursor) return 1;
+    LOG_WARN("stage_rederive", "[stage_rederive] coins frontier refusal: "
+             "utxo_cursor=%d coins_applied=%d found=%d", cursor, applied, (int)found);
+    return 0;
+}
+
+static bool rederive_frontier_refusal(sqlite3 *db, int frontier,
+                                      struct stage_rederive_range_result *out)
+{
+    int rc = sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    progress_store_tx_unlock();
+    if (rc != SQLITE_OK)
+        LOG_FAIL("stage_rederive", "stage_rederive_range: frontier refusal rollback failed");
+    if (frontier < 0)
+        LOG_FAIL("stage_rederive", "stage_rederive_range: coins frontier read failed");
+    if (out) out->refused_coin_frontier = true;
+    return true; /* clean refusal; no mutation */
+}
+
 /* Outcome of the coins-side rewind step inside the rederive txn. */
 enum rederive_coins_status {
     REDERIVE_COINS_OK,      /* nothing to rewind, or rewound cleanly */
@@ -205,23 +241,6 @@ bool stage_rederive_range(sqlite3 *db, struct main_state *ms,
 
     progress_store_tx_lock();
 
-    /* Snapshot every cursor we may lower (all reads want the lock held). */
-    int utxo_cursor = -1, tip_cursor = -1;
-    int scur[sizeof(k_rederive_stages) / sizeof(k_rederive_stages[0])];
-    if (!rederive_snapshot_all_cursors(db, &utxo_cursor, &tip_cursor,
-                                       scur)) {
-        progress_store_tx_unlock();
-        LOG_FAIL("stage_rederive",
-                 "stage_rederive_range: cursor snapshot failed from=%d",
-                 from_height);
-    }
-
-    /* Below the coin frontier ⇒ the applied coins in [from_height, utxo_cursor)
-     * must be inverse-rewound in the same txn (LCC). Never lower the utxo_apply
-     * cursor UP: only act when it sits strictly above from_height. */
-    bool rewind_coins = utxo_cursor > from_height;
-    rederive_result_note_coins_frontier(out, utxo_cursor);
-
     char *err = NULL;
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &err) != SQLITE_OK) {
         LOG_WARN("stage_rederive",
@@ -231,6 +250,29 @@ bool stage_rederive_range(sqlite3 *db, struct main_state *ms,
         progress_store_tx_unlock();
         return false;  // raw-return-ok:logged-above
     }
+
+    /* Snapshot every cursor we may lower (all reads want the lock held). */
+    int utxo_cursor = -1, tip_cursor = -1;
+    int scur[sizeof(k_rederive_stages) / sizeof(k_rederive_stages[0])];
+    if (!rederive_snapshot_all_cursors(db, &utxo_cursor, &tip_cursor,
+                                       scur)) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        progress_store_tx_unlock();
+        LOG_FAIL("stage_rederive",
+                 "stage_rederive_range: cursor snapshot failed from=%d",
+                 from_height);
+    }
+
+    int frontier = rederive_frontier_check(db, utxo_cursor,
+        rederive_has_work(from_height, utxo_cursor, tip_cursor, scur));
+    if (frontier != 1)
+        return rederive_frontier_refusal(db, frontier, out);
+
+    /* Below the coin frontier ⇒ the applied coins in [from_height, utxo_cursor)
+     * must be inverse-rewound in the same txn (LCC). Never lower the utxo_apply
+     * cursor UP: only act when it sits strictly above from_height. */
+    bool rewind_coins = utxo_cursor > from_height;
+    rederive_result_note_coins_frontier(out, utxo_cursor);
 
     int cursors_rewound = 0;
     bool coins_rewound = false;

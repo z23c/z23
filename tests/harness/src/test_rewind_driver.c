@@ -29,6 +29,7 @@
 #include "jobs/reducer_frontier.h"
 #include "jobs/rewind_driver.h"
 #include "models/database.h"
+#include "storage/coins_kv.h"
 #include "storage/progress_store.h"
 #include "util/blocker.h"
 
@@ -166,7 +167,8 @@ static bool rd_set_all_cursors(sqlite3 *db, int64_t c)
         && rd_set_cursor(db, "proof_validate", c)
         && rd_set_cursor(db, "script_validate", c)
         && rd_set_cursor(db, "utxo_apply", c)
-        && rd_set_cursor(db, "tip_finalize", c);
+        && rd_set_cursor(db, "tip_finalize", c)
+        && coins_kv_set_applied_height_in_tx(db, (int32_t)c);
 }
 
 static void rd_synth_hash(uint8_t out[32], int32_t h, uint8_t tag)

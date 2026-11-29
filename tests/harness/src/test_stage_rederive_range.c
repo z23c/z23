@@ -592,6 +592,48 @@ static int sr_check_rederive_first(sqlite3 *db, struct main_state *ms)
     return failures;
 }
 
+static int sr_check_missing_frontier(sqlite3 *db, struct main_state *ms)
+{
+    int failures = 0;
+    struct stage_rederive_range_result rr;
+    bool removed = progress_meta_delete(db, COINS_APPLIED_HEIGHT_KEY);
+    SR_CHECK("missing frontier: fixture removed authority", removed);
+    if (removed) {
+        bool called = stage_rederive_range(db, ms, 2, 3, &rr);
+        SR_CHECK("missing frontier: clean refusal", called && !rr.ok && rr.refused_coin_frontier);
+        SR_CHECK("missing frontier: body verdict preserved",
+                 sr_has_row(db, "script_validate_log", 2) &&
+                 sr_cursor(db, "script_validate") == SR_TIP + 1);
+        called = stage_rederive_range(db, ms, SR_TIP + 1, SR_TIP + 1, &rr);
+        SR_CHECK("missing frontier: genuine no-op remains available",
+                 called && rr.ok && !rr.rewound && !rr.refused_coin_frontier);
+    }
+    return failures;
+}
+
+/* A split cursor/frontier must not discard body verdicts; absence is unknown. */
+static int sr_check_frontier_refusals(sqlite3 *db, struct main_state *ms)
+{
+    int failures = 0;
+    bool seeded = exec_sql(db, "UPDATE stage_cursor SET cursor=2 WHERE name='utxo_apply'");
+    SR_CHECK("split frontier: fixture cursor moved independently", seeded);
+    if (!seeded) return failures;
+    struct stage_rederive_range_result rr;
+    bool called = stage_rederive_range(db, ms, 2, 3, &rr);
+    SR_CHECK("split frontier: clean refusal", called && !rr.ok && rr.refused_coin_frontier);
+    SR_CHECK("split frontier: body verdict and cursor preserved",
+             sr_has_row(db, "script_validate_log", 2) &&
+             sr_cursor(db, "script_validate") == SR_TIP + 1 &&
+             sr_coins_applied(db) == SR_TIP + 1);
+    failures += sr_check_missing_frontier(db, ms);
+    bool restored = exec_sql(db, "BEGIN IMMEDIATE") &&
+        coins_kv_set_applied_height_in_tx(db, SR_TIP + 1) &&
+        exec_sql(db, "COMMIT") &&
+        exec_sql(db, "UPDATE stage_cursor SET cursor=4 WHERE name='utxo_apply'");
+    SR_CHECK("frontier: fixture restored for matching control", restored);
+    return failures;
+}
+
 static int sr_check_idempotent(sqlite3 *db, struct main_state *ms)
 {
     int failures = 0;
@@ -762,6 +804,8 @@ int test_stage_rederive_range(void)
     /* ── Damage a mid-chain RANGE [2,3]: a STALE verdict + a ROWLESS hole ── */
     sr_damage_mid_chain(db);
     failures += sr_check_damage_preconditions(db);
+
+    failures += sr_check_frontier_refusals(db, &ms);
 
     /* ── (1) Re-derive the range [2,3] ────────────────────────────────── */
     failures += sr_check_rederive_first(db, &ms);
