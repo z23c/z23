@@ -16,7 +16,7 @@ desktop_libs := -lm -lpthread -ldl
 desktop_image := $(APP_OUT)/$(APP)
 ifneq ($(ZCL_HOST_WINDOWS),)
 desktop_defines := -D_WIN32_WINNT=0x0A00 -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN
-desktop_libs := -lgdi32 -luser32 -lshell32 -lws2_32 -lpthread
+desktop_libs := -static -lgdi32 -luser32 -lshell32 -lws2_32 -lpthread
 desktop_image := $(desktop_image).exe
 else ifeq ($(ZCL_HOST_OS),Darwin)
 desktop_defines += -D_DARWIN_C_SOURCE
