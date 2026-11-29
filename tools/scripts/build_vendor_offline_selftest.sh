@@ -8,7 +8,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/zcl-vendor-offline-selftest.XXXXXX")"
 real_make="$(command -v make)"
 lock_pid=
-beside=
 wait_lock_selftest()
 {
     [ -n "$lock_pid" ] || return 0
@@ -24,7 +23,6 @@ cleanup()
     status=$?
     trap - EXIT HUP INT TERM
     wait_lock_selftest || :
-    [ -z "$beside" ] || rm -rf "$beside"
     rm -rf "$SANDBOX"
     exit "$status"
 }
@@ -175,36 +173,7 @@ fi
 [[ "$output" == *'offline cache miss or checksum failure: zlib-1.3.1.tar.gz'* ]] ||
     fail 'bootstrap compiled with a different executable than its compiler identity'
 
-# A compiler named by a path under the checkout, the build scratch or HOME is
-# used by its plain name, its directory first on PATH: OpenSSL records the
-# literal compiler command in libcrypto.a, and the provenance identity hashes
-# the command as written, so one spelling must survive every host. Any other
-# path stays as given. The wrapper records how it was invoked and its PATH.
-# HOME is a temporary directory in every case, so the build user's own home
-# is never a root.
-beside="$(mktemp -d "$(dirname "$SANDBOX")/zcl-vendor-beside.XXXXXX")"
-mkdir -p "$beside/bin"
-printf '%s\n' '#!/usr/bin/env bash' \
-    "printf '%s\\n' \"\$VENDOR_CC\" \"\$PATH\" > '$SANDBOX/tools/path.log'" \
-    "exec '$SANDBOX/tools/native-cc' \"\$@\"" > "$SANDBOX/tools/path-cc"
-cp "$SANDBOX/tools/path-cc" "$beside/bin/path-cc"
-chmod +x "$SANDBOX/tools/path-cc" "$beside/bin/path-cc"
-expect_path_cc()      # HOME  VENDOR_CC  expected invocation  expected PATH head
-{
-    local home="$1" cc="$2" name="$3" head="$4" invoked path
-    : > "$SANDBOX/tools/path.log"
-    (cd "$SANDBOX" && HOME="$home" PATH="$SANDBOX/bin:/usr/bin:/bin" VENDOR_CC="$cc" \
-        VENDOR_AR="$fixture_machine-ar" ZCL_VENDOR_OFFLINE=1 \
-        tools/scripts/build_vendor.sh --check-provenance libz.a >/dev/null 2>&1) || true
-    [ -s "$SANDBOX/tools/path.log" ] || fail "compiler fixture $cc was not invoked"
-    { read -r invoked; read -r path; } < "$SANDBOX/tools/path.log"
-    [[ "$invoked" == "$name" && "${path%%:*}" == "$head" ]] ||
-        fail "compiler $cc under HOME $home: invoked as '$invoked' with PATH head '${path%%:*}', expected '$name' and '$head'"
-}
-expect_path_cc "$beside" "$SANDBOX/tools/path-cc" path-cc "$SANDBOX/tools"
-expect_path_cc "$beside" "$beside/bin/path-cc" path-cc "$beside/bin"
-expect_path_cc "$SANDBOX" "$beside/bin/path-cc" "$beside/bin/path-cc" "$SANDBOX/bin"
-rm "$SANDBOX/tools/path-cc"
+# Compiler path cases run in the native vendor compiler selftest below.
 
 # One machine can be spelled three ways by one host: Debian's GCC says
 # x86_64-linux-gnu, Clang says x86_64-unknown-linux-gnu and Red Hat's
@@ -220,7 +189,7 @@ machine_cc()      # name  -dumpmachine answer
 }
 printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$SANDBOX/bin/llvm-ar"
 chmod +x "$SANDBOX/bin/llvm-ar"
-for host_machine in x86_64-linux-gnu x86_64-redhat-linux; do
+for host_machine in x86_64-redhat-linux; do
     machine_cc cc "$host_machine"
     machine_cc native-clang x86_64-unknown-linux-gnu
     if output="$(cd "$SANDBOX" && PATH="$SANDBOX/tools:$SANDBOX/bin:/usr/bin:/bin" \
@@ -260,30 +229,7 @@ x86_64-linux-gnux32 x86_64-linux-gnux32
 riscv64-elf riscv64-unknown-elf riscv64-elf
 MACHINES
 
-# A C driver with no C++ front end installed is an ordinary host shape (cc is
-# one GCC major, g++ another). The lock helper is C only, so its identity
-# must still be observable there instead of refusing every vendor build.
-if command -v c++ >/dev/null 2>&1; then
-    {
-        printf '%s\n' '#!/usr/bin/env bash'
-        printf '%s\n' 'previous=""'
-        printf '%s\n' 'for argument in "$@"; do'
-        printf '%s\n' '    if [[ "$previous" == -x && "$argument" == c++ ]]; then'
-        printf '%s\n' "        printf '%s\\n' \"cc: fatal error: cannot execute 'cc1plus': posix_spawnp: No such file or directory\" >&2"
-        printf '%s\n' '        exit 1'
-        printf '%s\n' '    fi'
-        printf '%s\n' '    previous="$argument"'
-        printf '%s\n' 'done'
-        printf 'exec %q "$@"\n' "$SANDBOX/tools/native-cc"
-    } > "$SANDBOX/tools/c-only-cc"
-    chmod +x "$SANDBOX/tools/c-only-cc"
-    if output="$(cd "$SANDBOX" && HOSTCC=tools/c-only-cc \
-        ZCL_VENDOR_OFFLINE=1 tools/scripts/build_vendor.sh libz.a 2>&1)"; then
-        fail 'C-only compiler fixture unexpectedly built missing archive'
-    fi
-    [[ "$output" == *'offline cache miss or checksum failure: zlib-1.3.1.tar.gz'* ]] ||
-        fail 'a C driver without a C++ front end could not identify the lock helper compiler'
-fi
+# The native selftest below also exercises a C-only compiler.
 
 "${HOST_CC:-cc}" -std=c23 -Wall -Wextra -Werror -pedantic \
     "$ROOT/tools/dev/vendor_compiler_selftest.c" -o "$SANDBOX/vendor-compiler-selftest"

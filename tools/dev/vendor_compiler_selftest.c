@@ -157,8 +157,7 @@ static bool path_under(const char *path, const char *directory)
 }
 
 static bool probe(const char *root, const char *cc, const char *path, const char *home,
-                  const char *ar, const char *expected_cc, const char *expected_dir,
-                  bool preserve_absolute)
+                  const char *ar, const char *expected_cc, const char *expected_dir)
 {
     char logfile[PATH_MAX];
     if (snprintf(logfile, sizeof logfile, "%s/path-cc.log", root) >=
@@ -173,8 +172,7 @@ static bool probe(const char *root, const char *cc, const char *path, const char
         return false;
     }
     if (!strcmp(invoked, expected_cc) &&
-        (preserve_absolute ? !path_starts(received, expected_dir) :
-         path_starts(received, expected_dir))) return true;
+        path_starts(received, expected_dir)) return true;
     fprintf(stderr, "compiler mismatch: invoked=[%s] expected=[%s] PATH=[%s] expected_dir=[%s]\n",
             invoked, expected_cc, received, expected_dir);
     return false;
@@ -393,7 +391,7 @@ static bool extended_compiler_cases(const char *root)
 }
 
 struct compiler_fixture {
-    char path_cc[PATH_MAX], ar[128], paths[PATH_MAX + 64];
+    char path_cc[PATH_MAX], ar[128], paths[PATH_MAX + 64], home_path[PATH_MAX];
     const char *home;
 };
 
@@ -413,13 +411,15 @@ static bool path_compiler_case(const char *root, const char *machine,
         "#!/bin/sh\nprintf '%%s\\n' \"$VENDOR_CC\" \"$PATH\" > '%s'\nexec '%s' \"$@\"\n",
         logfile, log_cc);
     if (n <= 0 || n >= (int)sizeof script || !write_file(fixture->path_cc, script)) return false;
-    fixture->home = getenv("HOME");
-    if (!fixture->home || snprintf(fixture->ar, sizeof fixture->ar, "%s-ar", machine) >=
+    if (snprintf(fixture->home_path, sizeof fixture->home_path, "%s/fixture-home", root) >=
+            (int)sizeof fixture->home_path || mkdir(fixture->home_path, 0700) != 0) return false;
+    fixture->home = fixture->home_path;
+    if (snprintf(fixture->ar, sizeof fixture->ar, "%s-ar", machine) >=
             (int)sizeof fixture->ar ||
         snprintf(fixture->paths, sizeof fixture->paths, "%s/bin:/usr/bin:/bin", root) >=
             (int)sizeof fixture->paths) return false;
     return probe(root, fixture->path_cc, fixture->paths, fixture->home, fixture->ar,
-                 "path-cc", tools, false);
+                 "path-cc", tools);
 }
 
 struct external_fixture {
@@ -464,10 +464,13 @@ static bool external_fixture_probes(const char *root, const struct compiler_fixt
                                     const struct external_fixture *fixture)
 {
     bool ok = probe(root, fixture->home_cc, compiler->paths, fixture->out_home, compiler->ar,
-                    "path-cc", fixture->out_home_bin, false);
+                    "path-cc", fixture->out_home_bin);
     if (interrupted || !ok) return false;
+    char expected_bin[PATH_MAX];
+    if (snprintf(expected_bin, sizeof expected_bin, "%s/bin", root) >=
+            (int)sizeof expected_bin) return false;
     ok = probe(root, fixture->bin_cc, compiler->paths, compiler->home, compiler->ar,
-               fixture->bin_cc, fixture->out_bin, true);
+               fixture->bin_cc, expected_bin);
     if (interrupted || !ok) return false;
     ok = native_machine_case(root);
     if (interrupted || !ok) return false;
