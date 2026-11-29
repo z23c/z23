@@ -178,6 +178,11 @@ bool zw_model_synced(const struct zw_model *m, int64_t now_s)
     return s == ZW_SYNC_SYNCED || s == ZW_SYNC_LOCAL;
 }
 
+bool zw_ironwood_chain(const struct zw_model *m)
+{
+    return m->have_chain && !strcmp(m->chain.chain, "ironwood");
+}
+
 bool zw_test_coin_units(const struct zw_model *m)
 {
     /* Legacy getinfo.testnet is false for main and regtest, true for test. */
@@ -225,7 +230,7 @@ static uint32_t bit(bool v, unsigned n) { return v ? 1u << n : 0u; }
 bool zw_home_send_limit_visible(const struct zw_model *m)
 {
     return m->conn == ZW_CONN_ONLINE && !m->wallet_cached && m->have_wallet && m->wallet.known &&
-           !m->wallet.legacy && (strcmp(m->chain.chain, "ironwood") == 0 || m->wallet.spendable != m->wallet.private_reported);
+           !m->wallet.legacy && (zw_ironwood_chain(m) || m->wallet.spendable != m->wallet.private_reported);
 }
 
 static uint32_t home_bits(const struct zw_model *m)
@@ -247,7 +252,8 @@ uint32_t zw_structure_key(const struct zw_model *m, size_t screen)
     k |= bit(m->narrow, 19) | bit(m->about_open, 20) | bit(m->msg[0] != 0, 21);
     k |= bit(peers_of(m) == 0, 22) | bit(m->have_info && m->info.has_solps, 23);
     k |= (uint32_t)(zw_sync_classify(m, m->now_s) & 7u) << 24;
-    return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28);
+    return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
+           bit(screen == ZW_SCREEN_HOME && zw_ironwood_chain(m), 29);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

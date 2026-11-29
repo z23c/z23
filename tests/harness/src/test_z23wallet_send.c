@@ -782,6 +782,16 @@ static bool home_shield_discovery(struct page *p)
           zw_send_home_shield(p->s, &p->env, NULL) == ZW_SHIELD_EMPTY &&
           zw_mock_request_count(p->n.mock) == rpc_before);
     m->bal->n = funded_rows;
+    struct zw_chain previous = m->chain;
+    bool had_chain = m->have_chain;
+    m->have_chain = true;
+    snprintf(m->chain.chain, sizeof(m->chain.chain), "ironwood");
+    CHECK("an old Home shield action cannot prepare a Sapling deposit on Ironwood",
+          zw_send_home_shield(p->s, &p->env, NULL) == ZW_SHIELD_UNAVAILABLE &&
+          zw_send_home_shield(p->s, &p->env, Z0) == ZW_SHIELD_UNAVAILABLE &&
+          !p->s->shield_draft && zw_mock_request_count(p->n.mock) == rpc_before);
+    m->chain = previous;
+    m->have_chain = had_chain;
     CHECK("funded Home asks for a read-only address list", zw_send_home_shield(p->s, &p->env, NULL) == ZW_SHIELD_READ &&
           zw_mock_request_count(p->n.mock) == rpc_before);
     ++m->generation;

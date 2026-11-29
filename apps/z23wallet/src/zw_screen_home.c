@@ -166,9 +166,11 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
         gui_attr(t, GUI_A_GAP, 8);
         gui_text_bind(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
         gui_flag(t, GUI_F_WRAP);
-        gui_box(t, "h_fixit_row", GUI_ROW, GS_BODY);
-        gui_button(t, "h_shield", GS_BUTTON_AMBER, "Shield my funds", "home.shield");
-        gui_end(t);
+        if (!zw_ironwood_chain(m)) {
+            gui_box(t, "h_fixit_row", GUI_ROW, GS_BODY);
+            gui_button(t, "h_shield", GS_BUTTON_AMBER, "Shield my funds", "home.shield");
+            gui_end(t);
+        }
         gui_end(t);
     }
     if (m->bal && m->bal->any_unconfirmed)
@@ -248,7 +250,7 @@ static void sync_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
 {
     char t[400];
     struct sync_view v = { .s = zw_sync_classify(m, now_s),
-                           .ironwood = m->have_chain && !strcmp(m->chain.chain, "ironwood") };
+                           .ironwood = zw_ironwood_chain(m) };
     v.tip_age = m->chain.tiptime > 0 ? now_s - m->chain.tiptime : -1;
     zw_fmt_int(m->chain.blocks, v.h, sizeof(v.h));
     zw_fmt_age(v.tip_age, v.age, sizeof(v.age));

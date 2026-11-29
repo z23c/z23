@@ -1542,6 +1542,13 @@ static void test_home_states(void)
     CHECK("[11] the amber card text and \"Shield my funds\"", node_of(&s, "h_fixit") && sh &&
           !strcmp(gui_tree_text(s.t, sh), "Shield my funds") &&
           !strcmp(gui_ui_get(s.ui, "home.fixit"), "3.4 ZCL is PUBLIC and visible to everyone."));
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "test");
+    uint32_t before = zw_structure_key(&s.m, ZW_SCREEN_HOME);
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("Ironwood retains the public balance notice and removes the Sapling deposit action",
+          before != zw_structure_key(&s.m, ZW_SCREEN_HOME) && node_of(&s, "h_fixit_text") &&
+          !node_of(&s, "h_shield"));
     scene_free(&s);
     memset(&s, 0, sizeof(s));
     model_from(&s.m, "home_empty", "hempty", ZW_PROFILE_AUTO);

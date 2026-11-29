@@ -41,6 +41,7 @@ static bool payment_occupied(const struct zw_send *s)
 enum zw_shield_choice zw_send_home_shield(struct zw_send *s, const struct zw_send_env *env, const char *issued)
 {
     const struct zw_model *m = env->m;
+    if (zw_ironwood_chain(m)) return ZW_SHIELD_UNAVAILABLE;
     if (!s || m->conn != ZW_CONN_ONLINE || !m->bal || m->rcv.creating)
         return ZW_SHIELD_WAIT;
     if (payment_occupied(s)) return ZW_SHIELD_BUSY;

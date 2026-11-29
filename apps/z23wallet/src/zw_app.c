@@ -351,6 +351,9 @@ static void home_shield(struct app *a, const char *issued)
     (void)shield_snapshot(a);
     struct zw_send_env env = send_env(a);
     switch (zw_send_home_shield(a->model.send, &env, issued)) {
+    case ZW_SHIELD_UNAVAILABLE:
+        show_msg(a, "Sapling deposits are unavailable here on Ironwood testnet.");
+        break;
     case ZW_SHIELD_READ:
         enqueue(a, ZW_Q_BALANCES);
         show_msg(a, "Loading your shielded addresses. Try shielding again in a moment.");
