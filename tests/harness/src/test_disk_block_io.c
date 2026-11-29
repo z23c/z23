@@ -1505,6 +1505,14 @@ static bool research_disk_fixture(struct block *b, const char *fixture, size_t s
     return transaction_v6_decode_prefix(&v[1], &input, size) && !stream_remaining(&input);
 }
 
+static bool research_disk_magic_matches(FILE *f, const struct disk_block_pos *pos)
+{
+    uint8_t magic[4];
+    return pos->nPos >= 8 && fseek(f, pos->nPos - 8, SEEK_SET) == 0 &&
+        fread(magic, 1, sizeof magic, f) == sizeof magic &&
+        memcmp(magic, chain_params_get()->pchMessageStart, sizeof magic) == 0;
+}
+
 static bool research_disk_readback(struct block *b, struct disk_block_pos *pos, const char *dir)
 {
     struct byte_stream expected; stream_init(&expected, 1024);
@@ -1516,10 +1524,7 @@ static bool research_disk_readback(struct block *b, struct disk_block_pos *pos, 
     char path[512]; get_block_pos_filename(path, sizeof path, dir, pos, "blk");
     FILE *f = ok ? fopen(path, "rb") : NULL;
     uint8_t *actual = f ? malloc(expected.size) : NULL; // raw-alloc-ok:test-fixture
-    uint8_t magic[4];
-    if (f && (pos->nPos < 8 || fseek(f, pos->nPos - 8, SEEK_SET) ||
-        fread(magic, 1, sizeof magic, f) != sizeof magic ||
-        memcmp(magic, chain_params_get()->pchMessageStart, sizeof magic))) ok = false;
+    if (f && !research_disk_magic_matches(f, pos)) ok = false;
     if (!actual || fseek(f, pos->nPos, SEEK_SET) ||
         fread(actual, 1, expected.size, f) != expected.size || memcmp(actual, expected.data, expected.size)) ok = false;
     if (f && fclose(f)) ok = false;
