@@ -335,11 +335,11 @@ static struct block_index *extend_repair_chain(
 }
 
 bool bg_validation_test_private_v6_unavailable(const struct bg_validation_service *, const struct block *);
-static int test_bg_private_v6_hold(void)
+static int test_bg_private_v6_hold(enum chain_research_profile profile)
 {
     struct transaction tx = {0};
     struct block block = {.num_vtx = 1, .vtx = &tx};
-    bool selected = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+    bool selected = chain_research_profile_select(profile);
     struct bg_validation_service svc = {0};
     svc.params = chain_params_get();
     bool ok = selected && !bg_validation_test_private_v6_unavailable(&svc, &block);
@@ -351,6 +351,11 @@ static int test_bg_private_v6_hold(void)
     tx.version_group_id = 0;
     tx.v6_wire.size = 1;
     ok = ok && bg_validation_test_private_v6_unavailable(&svc, &block);
+    const struct chain_research_descriptor *other = chain_research_profile_get(
+        profile == CHAIN_RESEARCH_IRONWOOD ? CHAIN_RESEARCH_IRONWOOD_RELEASE2 : CHAIN_RESEARCH_IRONWOOD);
+    svc.params = other ? other->chain : NULL;
+    ok = ok && other && !bg_validation_private_profile(&svc) &&
+         !bg_validation_test_private_v6_unavailable(&svc, &block);
     chain_params_select(CHAIN_MAIN);
     ok = ok && !bg_validation_test_private_v6_unavailable(&svc, &block);
     printf("bg_validation: private v6 coverage hold: %s\n", ok ? "OK" : "FAIL");
@@ -438,7 +443,32 @@ static bool bg_resume_behind_and_failure(struct bg_validation_service *svc,
            r->saved_progress == 1 && r->skips == 7;
 }
 
-static int test_bg_private_resume_census(void)
+static bool bg_resume_missing_and_stale(struct bg_validation_service *svc,
+                                        struct bg_test_resume *r)
+{
+    r->can_clear = true;
+    r->skip_readable = true;
+    r->skips = 0;
+    r->version = BG_VALIDATION_COVERAGE_VERSION;
+    r->witness.present = false;
+    r->saved_progress = 99;
+    bool ok = bg_validation_test_private_start_height(svc, 1) == 0 &&
+              r->saved_progress == -1 && r->version == BG_VALIDATION_PRIVATE_COVERAGE_VERSION;
+    r->saved_progress = 99;
+    ok = ok && bg_validation_test_private_start_height(svc, 1) == 0 && r->saved_progress == -1;
+    r->witness.present = true;
+    r->version = BG_VALIDATION_COVERAGE_VERSION;
+    r->saved_progress = 99;
+    ok = ok && bg_validation_test_private_start_height(svc, 1) == 0 &&
+         r->saved_progress == -1 && r->version == BG_VALIDATION_PRIVATE_COVERAGE_VERSION;
+    r->witness.hash[0] ^= 0x80;
+    r->saved_progress = 99;
+    ok = ok && bg_validation_test_private_start_height(svc, 1) == 0 && r->saved_progress == -1;
+    r->witness.hash[0] ^= 0x80;
+    return ok;
+}
+
+static int test_bg_private_resume_census(enum chain_research_profile profile)
 {
     int failures = 0;
     struct main_state ms;
@@ -446,7 +476,7 @@ static int test_bg_private_resume_census(void)
     struct uint256 h0 = {0}, h1 = {0};
     struct block_index *zero = make_repair_index(&ms, &h0);
     struct block_index *one = zero ? extend_repair_chain(&ms, zero, &h1) : NULL;
-    bool selected = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+    bool selected = chain_research_profile_select(profile);
     struct bg_test_resume r = {.witness = {.present = true, .height = 1,
         .coverage = BG_VALIDATION_PRIVATE_COVERAGE_VERSION}, .skip_readable = true, .can_clear = true,
         .version = BG_VALIDATION_PRIVATE_COVERAGE_VERSION, .saved_progress = 99};
@@ -460,9 +490,14 @@ static int test_bg_private_resume_census(void)
         .save_progress = bg_resume_save_progress, .save_skips = bg_resume_save_skips,
         .save_coverage_version = bg_resume_save_version};
     atomic_store(&svc.verified_tip_height, -1);
-    bool ok = selected && one && bg_resume_same_height_cases(&svc, &r) &&
-              bg_resume_behind_and_failure(&svc, &r, &h0, &h1);
+    bool ok = selected && one && bg_validation_private_profile(&svc) &&
+              bg_validation_expected_coverage_version(svc.params) == BG_VALIDATION_PRIVATE_COVERAGE_VERSION &&
+              bg_resume_same_height_cases(&svc, &r) &&
+              bg_resume_behind_and_failure(&svc, &r, &h0, &h1) &&
+              bg_resume_missing_and_stale(&svc, &r);
     chain_params_select(CHAIN_MAIN);
+    ok = ok && !bg_validation_private_profile(&svc) &&
+         bg_validation_expected_coverage_version(chain_params_get()) == BG_VALIDATION_COVERAGE_VERSION;
     main_state_free(&ms);
     printf("bg_validation: private same-height resume requires readable zero skips: %s\n", ok ? "OK" : "FAIL");
     if (!ok) failures++;
@@ -1761,14 +1796,14 @@ static bool bg_v6_validator_stub(const struct block *block, struct block_index *
     atomic_store(&g_v6_validator_called, true);
     return true;
 }
-static int test_bg_private_v6_walk_holds(void)
+static int test_bg_private_v6_walk_holds(enum chain_research_profile profile)
 {
     struct main_state ms;
     main_state_init(&ms);
     struct uint256 h0 = {0}, h1 = {0};
     struct block_index *zero = make_repair_index(&ms, &h0);
     bool ok = zero && extend_repair_chain(&ms, zero, &h1) &&
-              chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+              chain_research_profile_select(profile);
     struct bg_validation_service svc;
     walk_svc_init(&svc, &ms);
     svc.params = chain_params_get();
@@ -2400,9 +2435,12 @@ int test_bg_validation_reverify(void)
     failures += test_bg_validation_reverify_held_unreadable_still_repairs();
     failures += test_bg_validation_reverify_draws_above_seed_floor();
     failures += test_bg_validation_private_hash_witness();
-    failures += test_bg_private_v6_hold();
-    failures += test_bg_private_v6_walk_holds();
-    failures += test_bg_private_resume_census();
+    failures += test_bg_private_v6_hold(CHAIN_RESEARCH_IRONWOOD);
+    failures += test_bg_private_v6_hold(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    failures += test_bg_private_v6_walk_holds(CHAIN_RESEARCH_IRONWOOD);
+    failures += test_bg_private_v6_walk_holds(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    failures += test_bg_private_resume_census(CHAIN_RESEARCH_IRONWOOD);
+    failures += test_bg_private_resume_census(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
     failures += test_bg_validation_legacy_cursor_restarts_walk();
     failures += test_bg_validation_v1_cursor_drops_skip_census();
     failures += test_bg_validation_current_cursor_keeps_census();

@@ -619,9 +619,7 @@ static struct zcl_result bgv_auth_publish_pass(
     }
     if (!root_ok)
         return bgv_auth_refuse("authoritative coins commitment failed");
-    const struct chain_research_descriptor *profile = chain_research_profile_current();
-    bool private_genesis = !external_seeded && profile &&
-        profile->id == CHAIN_RESEARCH_IRONWOOD && svc->params == profile->chain;
+    bool private_genesis = !external_seeded && bg_validation_private_profile(svc);
     if (!bgv_auth_scan_tip_stable(svc, &scanned, private_genesis, reason))
         return bgv_auth_refuse(reason);
     return bgv_auth_publish_scanned(svc, external_seeded, &scanned,
@@ -699,15 +697,17 @@ struct zcl_result bg_validation_authority_publish(
 
 int64_t bg_validation_expected_coverage_version(const struct chain_params *params)
 {
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    return profile && params == profile->chain ? BG_VALIDATION_PRIVATE_COVERAGE_VERSION :
-        BG_VALIDATION_COVERAGE_VERSION;
+    const struct chain_research_descriptor *rehearsal = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *release2 = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    return ((rehearsal && params == rehearsal->chain) || (release2 && params == release2->chain))
+        ? BG_VALIDATION_PRIVATE_COVERAGE_VERSION : BG_VALIDATION_COVERAGE_VERSION;
 }
 
 bool bg_validation_private_profile(const struct bg_validation_service *svc)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
-    return svc && profile && profile->id == CHAIN_RESEARCH_IRONWOOD &&
+    return svc && profile && (profile->id == CHAIN_RESEARCH_IRONWOOD ||
+           profile->id == CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
            svc->params == profile->chain;
 }
 
