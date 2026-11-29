@@ -726,6 +726,15 @@ static bool zdev_improve_agent_context(
     return false;
 }
 
+static bool zdev_improve_prepare_context(
+    const struct zcl_command_request *request, struct zdev_improve_ctx *ctx,
+    struct zcl_command_reply *reply)
+{
+    if (!zdev_improve_agent_context(request, ctx, reply)) return false;
+    /* Capture can be slow; recheck for work published while it ran. */
+    return !ctx->agent_context_ready || zdev_improve_coordinate(ctx, reply);
+}
+
 /* ── phase 5: render the plan-only response ─────────────────────────────── */
 
 static void zdev_improve_render_plan(
@@ -1349,8 +1358,8 @@ void zcl_native_handle_zcode_improve(
     if (!zdev_improve_parse_request(request, reply, &ctx)) return;
     if (!zdev_improve_build_task(request, &ctx, reply)) return;
     if (!zdev_improve_coordinate(&ctx, reply)) return;
+    if (!zdev_improve_prepare_context(request, &ctx, reply)) return;
     if (!zdev_improve_store_task_objects(&ctx, reply)) return;
-    if (!zdev_improve_agent_context(request, &ctx, reply)) return;
     if (ctx.plan_only) {
         zdev_improve_render_plan(reply, &ctx);
         return;

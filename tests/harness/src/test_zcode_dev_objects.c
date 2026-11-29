@@ -4334,6 +4334,21 @@ static int test_zd_improve_command(void)
                                "context_widget");
         (void)json_push_kv_int(&plan_input, "expires_unix", expires);
         struct zcl_command_request plan_request = { .input = &plan_input };
+        /* A refused context must not leave an active task that blocks retry. */
+        json_set_str((struct json_value *)json_get(&plan_input, "context_symbol"),
+                     "missing_context_symbol");
+        json_set_str((struct json_value *)json_get(&plan_input, "model_policy_root"),
+                     roots[5]);
+        struct zcl_command_reply refused_context_reply;
+        zcl_command_reply_init(&refused_context_reply, "zcl.zcode_improve.v1");
+        zcl_native_handle_zcode_improve(&plan_request, &refused_context_reply);
+        ASSERT_EQ(refused_context_reply.exit_code, ZCL_COMMAND_EXIT_INVALID);
+        ASSERT_STR_EQ(refused_context_reply.error.code, "AGENT_CONTEXT_FAILED");
+        zcl_command_reply_free(&refused_context_reply);
+        json_set_str((struct json_value *)json_get(&plan_input, "context_symbol"),
+                     "context_widget");
+        json_set_str((struct json_value *)json_get(&plan_input, "model_policy_root"),
+                     roots[4]);
         struct zcl_command_reply plan_reply;
         zcl_command_reply_init(&plan_reply, "zcl.zcode_improve.v1");
         zcl_native_handle_zcode_improve(&plan_request, &plan_reply);
