@@ -3748,7 +3748,7 @@ static int test_runner_case_refusals(void)
         n = snprintf(command, sizeof command, "env -u ZCL_TEST_CASE '%s' --diagnostic-once --exact=test_hex_codec '--case=no-such-case-text-1129' 2>&1", exe);
         ASSERT(n > 0 && (size_t)n < sizeof command);
         ASSERT_EQ(capture_command(command, out, sizeof out), 3);
-        ASSERT(strstr(out, "case filter: \"no-such-case-text-1129\" ran=0 skipped=25; no case matched\n") != NULL);
+        ASSERT(strstr(out, "case filter: \"no-such-case-text-1129\" ran=0 skipped=25; no case matched; group tallies include skipped cases\n") != NULL);
         ASSERT(strstr(out, "DIAGNOSTIC ONLY: group=test_hex_codec case=no-such-case-text-1129 failed=0 ran=0 skipped=25; not acceptance evidence\n") != NULL);
         PASS();
     } _test_next:;
@@ -3808,7 +3808,7 @@ static int test_runner_case_seam(void)
         ASSERT_EQ(waitpid(pid, &status, 0), pid);
         ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
         ASSERT(strstr(out, "unreachable skipped body... SKIP (case filter)") != NULL);
-        ASSERT(strstr(out, "case filter: \"not-selected\" ran=0 skipped=1; no case matched") != NULL);
+        ASSERT(strstr(out, "case filter: \"not-selected\" ran=0 skipped=1; no case matched; group tallies include skipped cases\n") != NULL);
         PASS();
     } _test_next:;
     return failures;
@@ -3914,6 +3914,10 @@ static int test_runner_case_source_refusal(void)
         ASSERT(n > 0 && (size_t)n < sizeof command);
         ASSERT_EQ(capture_command(command, out, sizeof out), 2);
         ASSERT(tgs_case_inspection_only(out));
+        n = snprintf(command, sizeof command,
+            "env -u ZCL_TEST_CASE '%s' --source-id 2>&1", exe);
+        ASSERT(n > 0 && (size_t)n < sizeof command);
+        ASSERT_EQ(capture_command(command, out, sizeof out), 0);
         PASS();
     } _test_next:;
     return failures;

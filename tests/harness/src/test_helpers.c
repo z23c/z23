@@ -308,8 +308,10 @@ void *test_spawn_self_with_role(const char *group, const char *role,
         return NULL;
     }
 
-    char cmd[PATH_MAX + 4];
-    int len = snprintf(cmd, sizeof(cmd), "\"%s\"", exe);
+    char cmd[PATH_MAX + 256];
+    int len = getenv("ZCL_TEST_CASE")
+        ? snprintf(cmd, sizeof(cmd), "\"%s\" --diagnostic-once \"--exact=%s\"", exe, group)
+        : snprintf(cmd, sizeof(cmd), "\"%s\"", exe);
     if (len < 0 || (size_t)len >= sizeof(cmd)) {
         fprintf(stderr, "test_spawn_self_with_role: path too long\n");
         CloseHandle(log);
@@ -957,7 +959,8 @@ void test_case_summary(void)
     if (g_case_filter_active)
         printf("case filter: \"%s\" ran=%u skipped=%u; %s\n",
                g_case_filter, g_case_ran, g_case_skipped,
-               g_case_ran ? "group tallies include skipped cases" : "no case matched");
+               g_case_ran ? "group tallies include skipped cases" :
+               "no case matched; group tallies include skipped cases");
     case_unlock();
 }
 

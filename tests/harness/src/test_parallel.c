@@ -3807,6 +3807,17 @@ struct run_ctx {
     struct suite_verdict verdict;
 };
 
+/* Shared by source-identity and Windows fork-role dispatch; worker
+ * --child-run dispatch is deliberately separate and exempt. */
+static bool inherited_case_filter_refused(int argc, char **argv)
+{
+    if (!getenv("ZCL_TEST_CASE")) return false;
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--diagnostic-once") == 0) return false;
+    fprintf(stderr, "test_parallel: inherited case filter requires diagnostic mode\n");
+    return true;
+}
+
 #if defined(_WIN32)
 /* Fork-role dispatch: tests with a cross-process leg (SQLite owner lease,
  * kill -9 recovery, ...) re-exec this binary through
@@ -3815,12 +3826,13 @@ struct run_ctx {
  * a proxy between the parent and the worker and break the hard-kill
  * tests. The group entry branches on the role and runs only the child
  * body. Same chain/ecc/event setup as child_run. */
-static bool main_fork_role(int *rc)
+static bool main_fork_role(int argc, char **argv, int *rc)
 {
     const char *role = getenv("ZCL_TEST_FORK_ROLE");
     const char *gname = getenv("ZCL_TEST_FORK_GROUP");
     if (!(role && role[0])) return false;
     *rc = 2;
+    if (inherited_case_filter_refused(argc, argv)) return true;
     if (!gname || !gname[0]) {
         fprintf(stderr, "test_parallel: ZCL_TEST_FORK_ROLE without "
                         "ZCL_TEST_FORK_GROUP\n");
@@ -3848,10 +3860,9 @@ static bool main_fork_role(int *rc)
  * *rc now. */
 static bool main_early_modes(int argc, char **argv, int *rc)
 {
-    if (argc == 2 && getenv("ZCL_TEST_CASE") &&
-        (strcmp(argv[1], "--source-id") == 0 ||
-         strcmp(argv[1], "--source-record") == 0)) {
-        fprintf(stderr, "test_parallel: inherited case filter requires diagnostic mode\n");
+    if (argc == 2 && (strcmp(argv[1], "--source-id") == 0 ||
+        strcmp(argv[1], "--source-record") == 0) &&
+        inherited_case_filter_refused(argc, argv)) {
         *rc = 2;
         return true;
     }
@@ -3880,7 +3891,7 @@ static bool main_early_modes(int argc, char **argv, int *rc)
         *rc = 2;
         return true;
     }
-    if (main_fork_role(rc)) return true;
+    if (main_fork_role(argc, argv, rc)) return true;
 #endif
     if (argc == 2 && strcmp(argv[1], "--source-id") == 0) {
         printf("%s\n", zcl_build_source_id_sha256());
