@@ -1153,16 +1153,6 @@ bool command_registry_input_type_why(const char *key,
     return false;
 }
 
-static const char *cr_required_discovery_key(const char *path)
-{
-    if (strcmp(path, "discover.search") == 0)
-        return "query";
-    if (strcmp(path, "discover.describe") == 0 ||
-        strcmp(path, "discover.schema") == 0)
-        return "path";
-    return NULL;
-}
-
 static bool cr_shape_descriptor(const char *key,
                                  struct zcl_command_input_descriptor *out)
 {
@@ -1337,7 +1327,7 @@ static bool cr_general_descriptor(
                !command_registry_devagent_integer_descriptor(key, out)) {
         return false;
     }
-    const char *required = cr_required_discovery_key(spec->path);
+    const char *required = command_registry_required_discovery_key(spec->path);
     out->required = required && strcmp(required, key) == 0;
     return true;
 }
@@ -1403,22 +1393,6 @@ bool zcl_command_registry_input_descriptor(
     if (cr_app_host_descriptor(spec, key, out) || cr_soak_descriptor(spec, key, out) ||
         cr_execution_choice_descriptor(spec, key, out)) return true;
     return cr_general_descriptor(spec, key, out);
-}
-
-bool command_registry_input_required_discovery(
-    const struct zcl_command_spec *spec, const struct json_value *input,
-    char *why, size_t why_size)
-{
-    const char *required_key = cr_required_discovery_key(spec->path);
-    if (!required_key)
-        return true;
-    const char *value = json_get_str(json_get(input, required_key));
-    if (value && value[0])
-        return true;
-    if (why)
-        snprintf(why, why_size, "missing required input key '%s'",
-                 required_key);
-    return false;
 }
 
 static bool cr_match_shaped(const struct zcl_command_spec *spec,

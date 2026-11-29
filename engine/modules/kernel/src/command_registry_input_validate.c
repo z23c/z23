@@ -20,6 +20,32 @@
 #include <stdio.h>
 #include <string.h>
 
+const char *command_registry_required_discovery_key(const char *path)
+{
+    if (strcmp(path, "discover.search") == 0)
+        return "query";
+    if (strcmp(path, "discover.describe") == 0 ||
+        strcmp(path, "discover.schema") == 0)
+        return "path";
+    return NULL;
+}
+
+bool command_registry_input_required_discovery(
+    const struct zcl_command_spec *spec, const struct json_value *input,
+    char *why, size_t why_size)
+{
+    const char *required_key = command_registry_required_discovery_key(spec->path);
+    if (!required_key)
+        return true;
+    const char *value = json_get_str(json_get(input, required_key));
+    if (value && value[0])
+        return true;
+    if (why)
+        snprintf(why, why_size, "missing required input key '%s'",
+                 required_key);
+    return false;
+}
+
 static bool cr_input_failure(const struct zcl_command_spec *spec,
     const char *key, const struct json_value *value, char *why, size_t why_size)
 {

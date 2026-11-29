@@ -55,6 +55,9 @@ bool command_registry_input_key_declared(const struct zcl_command_spec *spec,
 bool command_registry_input_type_why(const char *key,
                                      const struct json_value *value, char *why,
                                      size_t why_size);
+
+/* ── command_registry_input_validate.c ──────────────────────────────── */
+const char *command_registry_required_discovery_key(const char *path);
 bool command_registry_input_required_discovery(
     const struct zcl_command_spec *spec, const struct json_value *input,
     char *why, size_t why_size);
