@@ -961,6 +961,45 @@ static int test_summary_readiness(void)
     return failures;
 }
 
+static bool summary_coverage_matches(bool release2, bool available, int64_t spendable)
+{
+    struct json_value j;
+    bool ok;
+    call_summary(&j, &ok);
+    const struct json_value *observed = json_get(&j, "ironwood_ownership_observed");
+    bool coverage = release2 ? (observed && observed->type == JSON_BOOL && !observed->val.b) : !observed;
+    const struct json_value *amount = json_get(&j, "spendable_zat");
+    bool value = available ? (amount && amount->type == JSON_INT && amount->val.i == spendable) :
+                             is_null(&j, "spendable_zat");
+    ok = ok && coverage && value && json_get_bool(json_get(&j, "balance_available")) == available;
+    json_free(&j);
+    return ok;
+}
+
+static int test_ironwood_ownership_coverage(void)
+{
+    int failures = 0;
+    TEST_CASE("walletsummary: Release2 reports Ironwood ownership coverage independently of Sapling") {
+        struct rig r;
+        ASSERT(rig_open_state(&r, true, false));
+        bool ok = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+        ok = ok && summary_coverage_matches(true, false, 0);
+        ok = ok && wallet_readiness_initialize(r.wallet, WALLET_READINESS_READY, false, 0);
+        ok = ok && summary_coverage_matches(true, true, 0);
+        ok = ok && rig_notes(&r) && summary_coverage_matches(true, true, 5 * ZCL1);
+        bool rehearsal = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
+        ok = rehearsal && summary_coverage_matches(false, true, 5 * ZCL1) && ok;
+        const enum chain_network ordinary[] = {CHAIN_REGTEST, CHAIN_TESTNET, CHAIN_MAIN};
+        for (size_t i = 0; i < sizeof ordinary / sizeof ordinary[0]; i++) {
+            chain_params_select(ordinary[i]);
+            ok = summary_coverage_matches(false, true, 5 * ZCL1) && ok;
+        }
+        rig_close(&r);
+        ASSERT(ok);
+    } TEST_END
+    return failures;
+}
+
 static int run_rig_tests(void)
 {
     struct rig r;
@@ -977,6 +1016,7 @@ static int run_rig_tests(void)
     failures += test_received_privacy_from_stored_tx(&r);
     rig_close(&r);
     failures += test_summary_readiness();
+    failures += test_ironwood_ownership_coverage();
     failures += test_unknown_tip();
     failures += test_unlock_window();
     failures += test_send_skips_unready_note();

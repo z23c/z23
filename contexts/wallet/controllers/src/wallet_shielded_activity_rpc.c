@@ -422,6 +422,15 @@ static bool wa_state_load(struct wallet_rpc_context *ctx, struct wa_state *st,
     return true;
 }
 
+/* The summary's owned note facts come from wallet_sapling_notes. Release2
+ * has no Ironwood owned-note reader yet, even when Sapling keys are loaded. */
+static void wa_ironwood_coverage(struct json_value *out)
+{
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    if (profile && profile->id == CHAIN_RESEARCH_IRONWOOD_RELEASE2 && profile->chain == chain_params_get())
+        json_push_kv_bool(out, "ironwood_ownership_observed", false);
+}
+
 static void wa_summary_unavailable(struct wallet_rpc_context *ctx,
                                    enum wallet_readiness_state readiness,
                                    struct json_value *out)
@@ -459,13 +468,15 @@ bool rpc_walletsummary(const struct json_value *params, bool help,
 {
     struct wallet_rpc_context *ctx = wallet_ctx();
     RPC_HELP(help, result, "walletsummary\n"
-        "\nReturns spendable, pending and public funds with sync state.\n");
+        "\nReturns spendable, pending and public funds with sync state. On Ironwood Release2, "
+        "ironwood_ownership_observed reports whether owned Ironwood notes contribute to the summary.\n");
     (void)params;
     if (!wa_ready(ctx, result))
         return false; // raw-return-ok:callee-logged
     enum wallet_readiness_state readiness = wallet_readiness_get(ctx->wallet).state;
     if (readiness != WALLET_READINESS_READY) {
         wa_summary_unavailable(ctx, readiness, result);
+        wa_ironwood_coverage(result);
         return true;
     }
 
@@ -486,6 +497,7 @@ bool rpc_walletsummary(const struct json_value *params, bool help,
     bool allowed = wallet_send_gate(reason, sizeof(reason));
     wa_holdings(ctx, &st.view);
     wallet_summary_to_json(&sum, &st.view, allowed, reason, result);
+    wa_ironwood_coverage(result);
     json_push_kv_bool(result, "balance_available", true);
     json_push_kv_str(result, "wallet_readiness", "ready");
     wa_state_free(&st);
