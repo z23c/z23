@@ -2149,29 +2149,62 @@ _test_next:;
     return failures;
 }
 
-/* A `git` ahead of the real one that stalls only `worktree add`. */
-static bool dlx_sp_slow_git(char saved[4096])
+/* Save the caller's PATH and prepend the shim directory without a size limit. */
+static bool dlx_sp_path_begin(const char *dir, char **saved)
 {
-    char dir[1200], path[1400], body[1600];
     const char *old = getenv("PATH");
+    if (!old)
+        return false;
+    *saved = strdup(old);
+    if (!*saved)
+        return false;
+    int n = snprintf(NULL, 0, "%s:%s", dir, *saved);
+    char *path = n >= 0 ? malloc((size_t)n + 1) : NULL;
+    if (!path) {
+        free(*saved);
+        *saved = NULL;
+        return false;
+    }
+    (void)snprintf(path, (size_t)n + 1, "%s:%s", dir, *saved);
+    bool ok = setenv("PATH", path, 1) == 0;
+    free(path);
+    if (!ok) {
+        free(*saved);
+        *saved = NULL;
+    }
+    return ok;
+}
+
+static void dlx_sp_shim_end(char **saved)
+{
+    if (*saved) {
+        (void)setenv("PATH", *saved, 1);
+        free(*saved);
+        *saved = NULL;
+    }
+    unsetenv("DLX_SP_QUEUE");
+}
+
+/* A `git` ahead of the real one that stalls only `worktree add`. */
+static bool dlx_sp_slow_git(char **saved)
+{
+    char dir[1200], path[1400];
+    const char *body =
+        "#!/bin/sh\ncase \"$*\" in *'worktree add'*) exec sleep 30;; esac\n"
+        "PATH=\"${PATH#*:}\"\nexport PATH\nexec git \"$@\"\n";
     (void)snprintf(dir, sizeof(dir), "%s/slow-git", g_dlx_state);
-    if (!old || mkdir(dir, 0700) != 0 ||
+    if (mkdir(dir, 0700) != 0 ||
         snprintf(path, sizeof(path), "%s/git", dir) >= (int)sizeof(path) ||
-        snprintf(body, sizeof(body),
-                 "#!/bin/sh\ncase \"$*\" in *'worktree add'*) exec sleep 30;; esac\n"
-                 "PATH='%s'\nexec git \"$@\"\n", old) >= (int)sizeof(body) ||
-        snprintf(saved, 4096, "%s", old) >= 4096 || !dlx_write(path, body) ||
+        !dlx_write(path, body) ||
         chmod(path, 0700) != 0)
         return false;
-    (void)snprintf(body, sizeof(body), "%s:%s", dir, old);
-    setenv("PATH", body, 1);
-    return true;
+    return dlx_sp_path_begin(dir, saved);
 }
 
 static int test_dev_land_speculative_budget(void)
 {
     int failures = 0;
-    char saved[4096] = "";
+    char *saved = NULL;
     TEST("land: the speculative pair stops at its time budget and leaves nothing behind") {
         struct dlx_rig rig;
         struct dlx_call c;
@@ -2182,14 +2215,13 @@ static int test_dev_land_speculative_budget(void)
         ASSERT(dlx_sp_tmpdir(tmp));
         ASSERT(dlx_sp_rig(&rig, "spec_budget_rig", false, b, c3, d));
         ASSERT(dlx_sp_state(&rig, before, sizeof(before)));
-        ASSERT(dlx_sp_slow_git(saved));
+        ASSERT(dlx_sp_slow_git(&saved));
         int64_t started = platform_time_monotonic_us();
         ASSERT(dlx_sp_decide(&c, DLX_SP_SOLO, NULL, 1000, true) && dlx_ok(&c));
         int64_t took_ms = (platform_time_monotonic_us() - started) / 1000;
         dlx_sp_read(&c, &p);
         dlx_end(&c);
-        setenv("PATH", saved, 1);
-        saved[0] = '\0';
+        dlx_sp_shim_end(&saved);
         ASSERT_STR_EQ(p.status, "none");
         ASSERT_STR_EQ(p.reason, "budget_exhausted");
         ASSERT(took_ms < 15000);
@@ -2199,8 +2231,7 @@ static int test_dev_land_speculative_budget(void)
         PASS();
     }
 _test_next:;
-    if (saved[0])
-        setenv("PATH", saved, 1);
+    dlx_sp_shim_end(&saved);
     dlx_sp_env_end();
     return failures;
 }
@@ -2273,32 +2304,21 @@ _test_next:;
 
 /* A `git` ahead of the real one that runs `action` (shell) first for any call
  * whose arguments contain the word `match`, then the real git. */
-static bool dlx_sp_shim_git(char saved[4096], const char *match,
+static bool dlx_sp_shim_git(char **saved, const char *match,
                             const char *action)
 {
     char dir[1200], path[1400], body[2400];
-    const char *old = getenv("PATH");
     (void)snprintf(dir, sizeof(dir), "%s/shim-git", g_dlx_state);
-    if (!old || (mkdir(dir, 0700) != 0 && errno != EEXIST) ||
+    if ((mkdir(dir, 0700) != 0 && errno != EEXIST) ||
         snprintf(path, sizeof(path), "%s/git", dir) >= (int)sizeof(path) ||
         snprintf(body, sizeof(body),
                  "#!/bin/sh\ncase \" $* \" in *' %s '*) %s;; esac\n"
-                 "PATH='%s'\nexec git \"$@\"\n", match, action, old) >=
+                 "PATH=\"${PATH#*:}\"\nexport PATH\nexec git \"$@\"\n", match, action) >=
             (int)sizeof(body) ||
-        snprintf(saved, 4096, "%s", old) >= 4096 || !dlx_write(path, body) ||
+        !dlx_write(path, body) ||
         chmod(path, 0700) != 0)
         return false;
-    (void)snprintf(body, sizeof(body), "%s:%s", dir, old);
-    setenv("PATH", body, 1);
-    return true;
-}
-
-static void dlx_sp_shim_end(char saved[4096])
-{
-    if (saved[0])
-        setenv("PATH", saved, 1);
-    saved[0] = '\0';
-    unsetenv("DLX_SP_QUEUE");
+    return dlx_sp_path_begin(dir, saved);
 }
 
 /* The queue file's path, in DLX_SP_QUEUE for a shim to edit. */
@@ -2316,7 +2336,7 @@ static void dlx_sp_queue_env(void)
 static int test_dev_land_speculative_budget_in_rebase(void)
 {
     int failures = 0;
-    char saved[4096] = "";
+    char *saved = NULL;
     TEST("land: a budget that runs out inside the head's rebase is no conflict") {
         struct dlx_rig rig;
         struct dlx_call c;
@@ -2325,13 +2345,13 @@ static int test_dev_land_speculative_budget_in_rebase(void)
         dlx_isolate("spec_budget_rebase");
         ASSERT(dlx_sp_tmpdir(tmp));
         ASSERT(dlx_sp_rig(&rig, "spec_budget_rebase_rig", false, b, c3, d));
-        ASSERT(dlx_sp_shim_git(saved, "rebase", "exec sleep 30"));
+        ASSERT(dlx_sp_shim_git(&saved, "rebase", "exec sleep 30"));
         int64_t started = platform_time_monotonic_us();
         ASSERT(dlx_sp_decide(&c, DLX_SP_SOLO, NULL, 4000, true) && dlx_ok(&c));
         int64_t took_ms = (platform_time_monotonic_us() - started) / 1000;
         dlx_sp_read(&c, &p);
         dlx_end(&c);
-        dlx_sp_shim_end(saved);
+        dlx_sp_shim_end(&saved);
         if (strcmp(p.reason, "budget_exhausted") != 0)
             printf("[want none/budget_exhausted got %s/%s: %s] ", p.status,
                    p.reason, p.detail);
@@ -2342,7 +2362,7 @@ static int test_dev_land_speculative_budget_in_rebase(void)
         PASS();
     }
 _test_next:;
-    dlx_sp_shim_end(saved);
+    dlx_sp_shim_end(&saved);
     dlx_sp_env_end();
     return failures;
 }
@@ -2352,7 +2372,7 @@ _test_next:;
 static int test_dev_land_speculative_row_leaves(void)
 {
     int failures = 0;
-    char saved[4096] = "";
+    char *saved = NULL;
     TEST("land: a pair is dropped when the in-flight row or the next row leaves the queue") {
         struct dlx_rig rig;
         struct dlx_call c;
@@ -2367,11 +2387,11 @@ static int test_dev_land_speculative_row_leaves(void)
             ASSERT(dlx_sp_tmpdir(tmp));
             ASSERT(dlx_sp_rig(&rig, i ? "spec_leave_head_rig" : "spec_leave_flight_rig", false, b, c3, d));
             dlx_sp_queue_env();
-            ASSERT(dlx_sp_shim_git(saved, "rebase", drops[i]));
+            ASSERT(dlx_sp_shim_git(&saved, "rebase", drops[i]));
             ASSERT(dlx_sp_decide(&c, DLX_SP_SOLO, NULL, 0, true) && dlx_ok(&c));
             dlx_sp_read(&c, &p);
             dlx_end(&c);
-            dlx_sp_shim_end(saved);
+            dlx_sp_shim_end(&saved);
             if (strcmp(p.reason, "queue_moved") != 0)
                 printf("[want none/queue_moved got %s/%s] ", p.status, p.reason);
             ASSERT_STR_EQ(p.status, "none");
@@ -2383,7 +2403,7 @@ static int test_dev_land_speculative_row_leaves(void)
         PASS();
     }
 _test_next:;
-    dlx_sp_shim_end(saved);
+    dlx_sp_shim_end(&saved);
     dlx_sp_env_end();
     return failures;
 }
@@ -2590,7 +2610,7 @@ _test_next:;
 static int test_dev_land_speculative_bundle_exclusive(void)
 {
     int failures = 0;
-    char saved[4096] = "";
+    char *saved = NULL;
     TEST("land: bundle_out never replaces or removes a file it did not create") {
         struct dlx_rig rig;
         struct dlx_call c;
@@ -2605,13 +2625,13 @@ static int test_dev_land_speculative_bundle_exclusive(void)
         (void)snprintf(offer, sizeof(offer), "%s.offer.json", out);
         /* The file appears after the up-front check, before git writes. */
         (void)snprintf(action, sizeof(action), "echo precious > '%s'", out);
-        ASSERT(dlx_sp_shim_git(saved, "bundle", action));
+        ASSERT(dlx_sp_shim_git(&saved, "bundle", action));
         ASSERT(dlx_sp_decide(&c, DLX_SP_SOLO, out, 0, true) && dlx_ok(&c));
         dlx_sp_read(&c, &p);
         const struct json_value *bundle = json_get(json_get(&c.reply.data, "speculative_pair"), "bundle");
         ASSERT(bundle && json_get(bundle, "error") != NULL);
         dlx_end(&c);
-        dlx_sp_shim_end(saved);
+        dlx_sp_shim_end(&saved);
         ASSERT(dlx_slurp(out, text, sizeof(text) - 1, &len));
         text[len] = '\0';
         if (strcmp(text, "precious\n") != 0)
@@ -2621,19 +2641,19 @@ static int test_dev_land_speculative_bundle_exclusive(void)
         ASSERT(dlx_sp_dir_empty(tmp));
         /* A stalled bundle step is stopped by the budget. */
         ASSERT(remove(out) == 0);
-        ASSERT(dlx_sp_shim_git(saved, "bundle", "exec sleep 30"));
+        ASSERT(dlx_sp_shim_git(&saved, "bundle", "exec sleep 30"));
         int64_t started = platform_time_monotonic_us();
         ASSERT(dlx_sp_decide(&c, DLX_SP_SOLO, out, 4000, true) && dlx_ok(&c));
         int64_t took_ms = (platform_time_monotonic_us() - started) / 1000;
         dlx_end(&c);
-        dlx_sp_shim_end(saved);
+        dlx_sp_shim_end(&saved);
         ASSERT(took_ms < 15000);
         ASSERT(access(out, F_OK) != 0 && access(offer, F_OK) != 0);
         ASSERT(dlx_sp_dir_empty(tmp));
         PASS();
     }
 _test_next:;
-    dlx_sp_shim_end(saved);
+    dlx_sp_shim_end(&saved);
     dlx_sp_env_end();
     return failures;
 }
