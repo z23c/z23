@@ -4848,7 +4848,7 @@ static void dp_ar_report(const struct dp_ar_fx *fx, const char *step,
 {
     printf("    cache: step=%s hit=%d attempts=%d keyed=%d cc=%u ld=%u "
            "key_us=%lld build_us=%lld wall_us=%lld cpu_us=%lld "
-           "reused_bytes=%llu\n",
+           "reused_bytes=%llu miss=%s\n",
            step, r->artifact_cache_hit ? 1 : 0, attempts,
            r->cache_key_action_root[0] ? 1 : 0, r->compiler_processes,
            r->linker_processes, (long long)r->cache_key_us,
@@ -4856,7 +4856,8 @@ static void dp_ar_report(const struct dp_ar_fx *fx, const char *step,
            (unsigned long long)(r->artifact_cache_hit
                                     ? dp_ar_reused_bytes(fx,
                                                          r->artifact_cache_key)
-                                    : 0));
+                                     : 0),
+           r->cache_key_miss[0] ? r->cache_key_miss : "-");
 }
 
 static bool dp_ar_measured_save(struct dp_ar_fx *fx, const char *root,
@@ -4961,16 +4962,25 @@ static bool dp_ar_cold_then_unchanged(struct dp_ar_fx *fx)
 {
     struct zcl_devloop_hotswap_build_receipt r = {0};
     bool hit = false;
-    if (!dp_ar_measured_save(fx, fx->root_a, "cold", &r, &hit) || hit ||
-        !r.cache_key_action_root[0] || r.compiler_processes != 2)
+    bool saved = dp_ar_measured_save(fx, fx->root_a, "cold", &r, &hit);
+    if (!saved || hit || !r.cache_key_action_root[0] ||
+        r.compiler_processes != 2) {
+        fprintf(stderr, "hotswap action-root key: cold save=%d hit=%d keyed=%d cc=%u miss=%s\n",
+                saved, hit, !!r.cache_key_action_root[0], r.compiler_processes,
+                r.cache_key_miss[0] ? r.cache_key_miss : "-");
         return false;
+    }
     (void)snprintf(fx->base_key, sizeof(fx->base_key), "%s",
                    r.artifact_cache_key);
     (void)snprintf(fx->base_object, sizeof(fx->base_object), "%s",
                    r.candidate_object_sha256);
-    return dp_ar_measured_save(fx, fx->root_a, "unchanged", &r, &hit) &&
-           r.artifact_cache_hit && r.compiler_processes == 0 &&
-           r.linker_processes == 0;
+    bool ok = dp_ar_measured_save(fx, fx->root_a, "unchanged", &r, &hit) &&
+              r.artifact_cache_hit && r.compiler_processes == 0 &&
+              r.linker_processes == 0;
+    if (!ok)
+        fprintf(stderr, "hotswap action-root key: unchanged hit=%d cc=%u ld=%u\n",
+                r.artifact_cache_hit, r.compiler_processes, r.linker_processes);
+    return ok;
 }
 
 /* A private-body edit misses; reverted to identical bytes it hits. */
