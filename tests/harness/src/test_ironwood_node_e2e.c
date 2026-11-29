@@ -712,6 +712,7 @@ static int iw_run_profile(bool research)
     if (!failures) failures += iw_mine();
     if (!failures) failures += iw_sync();
     if (!failures) failures += iw_restart();
+    if (!failures) printf("IRONWOOD_PROFILE %s passed\n", research ? "research" : "regtest");
     if (failures) { rnf_log_tail(&iw.miner); rnf_log_tail(&iw.follower); }
     iw_cleanup();
     return failures;

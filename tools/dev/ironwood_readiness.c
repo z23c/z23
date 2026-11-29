@@ -24,6 +24,7 @@ static struct check checks[] = {
     {"migration", "migration_activation", NULL, "unobserved"},
     {"mixed_restart", "ironwood_node_e2e", "mixed_restart", "unobserved"},
     {"fork_restart", "ironwood_node_e2e", "fork_restart", "unobserved"},
+    {"fresh_genesis_sync", "ironwood_node_e2e", NULL, "unobserved"},
     {"storage_migration", "db_migration_idempotent", NULL, "unobserved"},
     {"fixed_rule_gate", "research_rules_gate", NULL, "unobserved"},
     {"sapling_wallet_restart", "research_freeze_node", NULL, "unobserved"},
@@ -150,6 +151,7 @@ static bool verdict_pass(const char *line, bool *present) {
 }
 struct log_counts {
   int groups, markers, verdicts;
+  int research, regtest;
   bool bad;
 };
 /* runner_timing_label renders valid elapsed times as seconds.milliseconds. */
@@ -181,6 +183,10 @@ static void inspect_log_line(char *line, const struct check *c,
     counts->markers++;
   if (c->mode && strstr(line, "IRONWOOD_REPLAY ") && strcmp(line, marker))
     counts->bad = true;
+  if (!strcmp(c->name, "fresh_genesis_sync")) {
+    if (!strcmp(line, "IRONWOOD_PROFILE research passed")) counts->research++;
+    if (!strcmp(line, "IRONWOOD_PROFILE regtest passed")) counts->regtest++;
+  }
   if (strstr(line, "SKIP (") || strstr(line, "UNOBSERVED ("))
     counts->bad = true;
   bool present;
@@ -205,7 +211,9 @@ static bool log_pass(const char *path, const struct check *c) {
     counts.bad = true;
   fclose(f);
   return !counts.bad && counts.groups == 1 && counts.verdicts == 1 &&
-         (!c->mode || counts.markers == 1);
+         (!c->mode || counts.markers == 1) &&
+         (strcmp(c->name, "fresh_genesis_sync") ||
+          (counts.research == 1 && counts.regtest == 1));
 }
 static bool read_line(const char *path, char *out, size_t cap) {
   FILE *f = fopen(path, "r");
@@ -287,6 +295,40 @@ static bool malformed_banner_selftest(const char *path) {
   }
   return true;
 }
+static bool fresh_sync_selftest(const char *path) {
+  const struct check *check = NULL;
+  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+    if (strcmp(checks[i].name, "fresh_genesis_sync") == 0) {
+      check = &checks[i];
+      break;
+    }
+  }
+  if (!check) return false;
+  FILE *f = fopen(path, "w");
+  if (!f) return false;
+  fputs("==================== test_ironwood_node_e2e (PASS, 35.067s) ====================\n"
+        "SUITE VERDICT mode=cold groups_total=9 groups_ran=1 groups_cached=0 "
+        "groups_gated=8 groups_failed=0 self_skips=0 env_unobserved=0 load_flaky=0\n", f);
+  if (fclose(f)) return false;
+  bool ok = !log_pass(path, check);
+  f = fopen(path, "a");
+  if (!f) return false;
+  fputs("IRONWOOD_PROFILE regtest passed\nIRONWOOD_PROFILE regtest passed\n", f);
+  if (fclose(f)) return false;
+  ok &= !log_pass(path, check);
+  f = fopen(path, "w");
+  if (!f) return false;
+  fputs("==================== test_ironwood_node_e2e (PASS, 35.067s) ====================\n"
+        "SUITE VERDICT mode=cold groups_total=9 groups_ran=1 groups_cached=0 "
+        "groups_gated=8 groups_failed=0 self_skips=0 env_unobserved=0 load_flaky=0\n"
+        "IRONWOOD_PROFILE regtest passed\nIRONWOOD_PROFILE research passed\n", f);
+  if (fclose(f)) return false;
+  ok &= log_pass(path, check);
+  f = fopen(path, "a");
+  if (!f) return false;
+  fputs("UNOBSERVED (missing node)\n", f);
+  return !fclose(f) && ok && !log_pass(path, check);
+}
 static int selftest(void) {
   char path[PATH_CAP];
   const char *tmp = getenv("TMPDIR");
@@ -357,6 +399,7 @@ static int selftest(void) {
       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
   ok &= banner_selftest(path);
   ok &= malformed_banner_selftest(path);
+  ok &= fresh_sync_selftest(path);
   unlink(path);
   puts(ok ? "ironwood readiness selftest passed"
           : "ironwood readiness selftest failed");
@@ -386,7 +429,9 @@ static bool report(const char *dir, const char *head, const char *before,
     perror("readiness report");
     return false;
   }
-  fputs("{\n  \"schema\": \"ironwood-readiness-v1\",\n  \"status\": ", f);
+  fputs("{\n  \"schema\": \"ironwood-readiness-v1\",\n"
+        "  \"scope\": \"research_rehearsal\",\n"
+        "  \"status\": ", f);
   json_string(f, *failure ? "not_ready" : "passed");
   fputs(",\n  \"git_head\": ", f);
   json_string(f, head);
