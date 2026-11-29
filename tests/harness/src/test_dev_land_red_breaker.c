@@ -132,7 +132,9 @@ static int dlrb_t_anchor_search(void)
         dlrb_t_fail(&cur, 9, "lane-d", "s.def\nx.c\n");
         dlrb_t_fail(&c[0], 8, "lane-c", "s.def\nk.c\n");
         dlrb_t_fail(&c[1], 7, "lane-b", "k.c\n");
-        dlrb_t_fail(&c[2], 6, "lane-a", "m.c\n");
+        dlrb_t_fail(&c[2], 6, "lane-a", "m.c\nx.c\n");
+        /* Plain greedy takes c[0] and c[2] without an anchor; the old
+         * current-disjointness predicate counts only c[1]. */
         ASSERT_EQ(dlrb_trip_pick(c, 3, &cur, 2, &since, &since_at), (size_t)2);
         ASSERT_EQ(since, 6LL);
         ASSERT_EQ(since_at, 1006LL);
