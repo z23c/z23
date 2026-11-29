@@ -417,11 +417,11 @@ static bool pt_genesis_matches(sqlite3 *db)
            found && known && ironwood == 0;
 }
 
-static int pt_research_genesis_anchor(void)
+static int pt_research_genesis_anchor(enum chain_research_profile profile)
 {
     int failures = 0;
     sqlite3 *db = NULL;
-    if (!chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD)) return 1;
+    if (!chain_research_profile_select(profile)) return 1;
     const struct uint256 *genesis = &chain_params_get()->consensus.hashGenesisBlock;
     bool accepted = false, known = false, found = false;
     int64_t total = -1;
@@ -448,5 +448,7 @@ static int pt_research_genesis_anchor(void)
 
 int parity_lockin_turnstile_stage_cases(void)
 {
-    return pt_enforce_case() + pt_shadow_case() + pt_research_genesis_anchor();
+    return pt_enforce_case() + pt_shadow_case() +
+           pt_research_genesis_anchor(CHAIN_RESEARCH_IRONWOOD) +
+           pt_research_genesis_anchor(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
 }
