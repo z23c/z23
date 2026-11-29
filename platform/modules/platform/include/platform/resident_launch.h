@@ -24,15 +24,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "platform/resident_wire.h"
 #include "platform/positioned_file.h"
 #include "platform/os_sandbox.h"
 
-#define RESIDENT_LAUNCH_NONCE_HEX 64u
 #define RESIDENT_LAUNCH_DIGEST_HEX 64u
 #define RESIDENT_LAUNCH_ERROR_MAX 256u
-/* The one descriptor the resident child receives: the IPC socket, dup2'd to
- * this fixed number before exec so an app never has to discover it. */
-#define RESIDENT_LAUNCH_CHILD_FD 3
 /* Most extra descriptors a confined child can be handed; see
  * resident_launch.extra_fds. */
 #define RESIDENT_LAUNCH_EXTRA_FD_MAX 8u
@@ -89,15 +86,6 @@ struct resident_receipt {
     uint64_t start_token;
     uint64_t image_volume, image_low, image_high, image_size;
     char mapped_proof[24];
-};
-
-/* Every frame on the IPC socket starts with this wire header. The child
- * echoes the launch nonce it received; the parent accepts a frame only
- * while that nonce is the current launch's. */
-struct resident_result_header {
-    char magic[16]; /* "z23-res-run-v1\0" */
-    char nonce[RESIDENT_LAUNCH_NONCE_HEX + 1u];
-    uint32_t payload_len;
 };
 
 struct resident_launch {

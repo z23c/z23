@@ -280,8 +280,7 @@ SKYCOMBAT_SUPPORT_HEADERS := platform/modules/base/include/base/safe_alloc.h \
 	platform/modules/platform/include/platform/positioned_file.h \
 	platform/modules/platform/include/platform/windows_path.h \
 	platform/modules/platform/src/windows_path_internal.h \
-	platform/modules/platform/include/platform/resident_launch.h \
-	platform/modules/platform/include/platform/os_sandbox.h \
+	platform/modules/platform/include/platform/resident_wire.h \
 	platform/modules/util/include/util/png_writer.h platform/modules/util/include/util/safe_alloc.h \
 	platform/modules/util/include/util/result.h \
 	contexts/commons/packages/zbase64/include/zbase64/zbase64.h \

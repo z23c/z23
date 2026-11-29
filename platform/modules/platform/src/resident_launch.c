@@ -56,8 +56,6 @@
 #include <sys/prctl.h>
 #endif
 
-#define RESIDENT_FRAME_MAGIC_RESULT "z23-res-run-v1"
-#define RESIDENT_FRAME_MAGIC_STOP "z23-res-stop-v1"
 
 #if defined(_WIN32)
 #define RESIDENT_WIN_REFUSAL                                                  \

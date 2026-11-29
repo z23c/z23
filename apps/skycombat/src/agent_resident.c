@@ -14,8 +14,8 @@
 #endif
 
 #if !defined(_WIN32)
-static const char sky_run_magic[16] = "z23-res-run-v1";
-static const char sky_stop_magic[16] = "z23-res-stop-v1";
+static const char sky_run_magic[16] = RESIDENT_FRAME_MAGIC_RESULT;
+static const char sky_stop_magic[16] = RESIDENT_FRAME_MAGIC_STOP;
 static volatile sig_atomic_t sky_raise_pending;
 static struct sigaction sky_raise_previous;
 static bool sky_raise_installed;

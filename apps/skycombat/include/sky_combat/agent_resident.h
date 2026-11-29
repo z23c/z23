@@ -2,7 +2,10 @@
 #ifndef SKY_COMBAT_AGENT_RESIDENT_H
 #define SKY_COMBAT_AGENT_RESIDENT_H
 
-#include "platform/resident_launch.h"
+#include "platform/resident_wire.h"
+
+#include <stdbool.h>
+#include <stddef.h>
 
 /* Child transport only. The parent owns launch/image acceptance and deadlines. */
 struct sky_resident_channel {
