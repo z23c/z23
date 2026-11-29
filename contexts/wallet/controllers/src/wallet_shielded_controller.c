@@ -12,6 +12,7 @@
 #include "controllers/wallet_shielded_internal.h"
 #include "controllers/wallet_shield_address.h"
 #include "wallet/wallet_lock.h"
+#include "jobs/reducer_frontier.h"
 
 /* Decode a 512-byte Sapling memo into a JSON field on `entry`, matching the
  * three former inline copies in z_listunspent / z_listreceivedbyaddress /
@@ -359,17 +360,12 @@ bool rpc_z_listunspent(const struct json_value *params, bool help,
         const char *z_hrp = cp
             ? cp->bech32HRPs[BECH32_SAPLING_PAYMENT_ADDRESS]
             : "zs";
-        int chain_h = ctx->wallet->best_block_height;
-        if (chain_h == 0 && ctx->main_state)
-            chain_h = active_chain_height(&ctx->main_state->chain_active);
-        if (chain_h == 0 && wallet_ctx_db_ready(ctx)) {
-            int db_height = db_block_max_height_any_status(ctx->node_db);
-            if (db_height >= 0)
-                chain_h = db_height;
-        }
+        /* Wallet scans can observe a block before the reducer proves it. */
+        int verified_height = reducer_frontier_provable_tip_cached();
         for (int i = 0; i < count; i++) {
             struct db_sapling_note *n = &db_notes[i];
-            int confirms = chain_h - n->block_height + 1;
+            int64_t confirms = n->block_height > 0 && n->block_height <= verified_height
+                ? (int64_t)verified_height - n->block_height + 1 : 0;
             if (confirms < minconf)
                 continue;
 

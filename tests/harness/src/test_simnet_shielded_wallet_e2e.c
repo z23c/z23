@@ -696,6 +696,29 @@ static bool part_b_unready_balance(struct rpc_table *tbl, const char *zaddr)
     return !ok && strcmp(message, "Wallet balance unavailable during cutover") == 0;
 }
 
+/* Drive the published frontier independently of the wallet's scan height. */
+static bool part_b_note_depth(struct rpc_table *tbl, int minconf, size_t count, int depth)
+{
+    struct json_value p, r;
+    json_init(&p);
+    json_init(&r);
+    json_set_array(&p);
+    struct json_value filter;
+    json_init(&filter);
+    json_set_int(&filter, minconf);
+    json_push_back(&p, &filter);
+    json_free(&filter);
+    bool ok = rpc_table_execute(tbl, "z_listunspent", &p, &r) &&
+              r.type == JSON_ARR && json_size(&r) == count;
+    if (ok && count) {
+        const struct json_value *v = json_get(json_at(&r, 0), "confirmations");
+        ok = v && v->type == JSON_INT && v->val.i == depth;
+    }
+    json_free(&p);
+    json_free(&r);
+    return ok;
+}
+
 /* Part B receive views: z_getbalance, z_gettotalbalance and z_listunspent. */
 static int part_b_receive_views(struct rpc_table *tbl, const char *zaddr)
 {
@@ -980,6 +1003,12 @@ static int part_b_wallet_rpc(void)
     WE_CHECK("Part B: initialize pending readiness", wallet_readiness_initialize(wallet, WALLET_READINESS_PENDING, false, 0));
     WE_CHECK("Part B: pending readiness refuses balance", part_b_unready_balance(&tbl, zaddr));
     WE_CHECK("Part B: synthetic wallet scan is ready", wallet_readiness_complete(wallet, false, 0));
+    reducer_frontier_provable_tip_set(TIP_H - 6);
+    WE_CHECK("Part B: note ahead of verified tip is pending", part_b_note_depth(&tbl, 0, 1, 0));
+    WE_CHECK("Part B: pending note excluded at minconf one", part_b_note_depth(&tbl, 1, 0, 0));
+    reducer_frontier_provable_tip_set(TIP_H - 5);
+    WE_CHECK("Part B: verified funding block gives one confirmation", part_b_note_depth(&tbl, 1, 1, 1));
+    reducer_frontier_provable_tip_reset();
     failures += part_b_receive_views(&tbl, zaddr);
     failures += part_b_memo_check(&tbl, note_saved);
     failures += part_b_keyless_tz(&ndb, &tbl, zaddr, TIP_H);
