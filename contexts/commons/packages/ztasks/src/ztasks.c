@@ -25,6 +25,48 @@ bool ta_title_valid(const char *s) {
     }
     return false;
 }
+static bool ta_can_change(const struct ta_state *state)
+{
+    return state && state->count <= TA_MAX_TASKS &&
+           state->revision < UINT64_MAX && state->last_write < UINT64_MAX;
+}
+
+static struct ta_task *ta_find(struct ta_state *state, uint64_t id)
+{
+    for (uint32_t i = 0; i < state->count; ++i)
+        if (state->tasks[i].id == id)
+            return &state->tasks[i];
+    return NULL;
+}
+
+bool ta_add(struct ta_state *state, const char *title)
+{
+    if (!ta_can_change(state) || state->count == TA_MAX_TASKS || !ta_title_valid(title))
+        return false;
+    uint64_t id = (uint64_t)state->count + 1u;
+    while (ta_find(state, id))
+        ++id;
+    struct ta_task task = {.id = id};
+    memcpy(task.title, title, strlen(title) + 1u);
+    state->tasks[state->count++] = task;
+    ++state->revision;
+    ++state->last_write;
+    return true;
+}
+
+bool ta_toggle(struct ta_state *state, uint64_t id)
+{
+    if (!ta_can_change(state))
+        return false;
+    struct ta_task *task = ta_find(state, id);
+    if (!task)
+        return false;
+    task->done = !task->done;
+    ++state->revision;
+    ++state->last_write;
+    return true;
+}
+
 bool ta_state_encode(const struct ta_state *s, unsigned char *b, uint32_t *length) {
     if (s->count>TA_MAX_TASKS) return state_refuse("task count");
     memset(b,0,TA_PAYLOAD); put32(b,TA_SCHEMA); put32(b+4,s->count);

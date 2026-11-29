@@ -25,9 +25,35 @@ static bool round_trip(void) {
     a.tasks[1].id=1; CHECK(!ta_state_encode(&a,wire,&n));
     return true;
 }
+static bool changes(void)
+{
+    struct ta_state state = {.count = 1, .tasks = {{.id = 2, .title = "Existing"}}};
+    CHECK(ta_add(&state, "Review draft") && state.tasks[1].id == 3);
+    CHECK(ta_toggle(&state, 3) && state.tasks[1].done == 1);
+    CHECK(ta_toggle(&state, 3) && state.tasks[1].done == 0);
+    CHECK(state.revision == 3 && state.last_write == 3);
+    CHECK(!ta_toggle(&state, 9) && !ta_add(&state, " "));
+    CHECK(state.count == 2 && state.revision == 3 && state.last_write == 3);
+    struct ta_state reopened;
+    unsigned char bytes[TA_PAYLOAD];
+    uint32_t size;
+    CHECK(ta_state_encode(&state, bytes, &size) && ta_state_decode(bytes, size, &reopened));
+    CHECK(reopened.tasks[1].id == 3 && reopened.tasks[1].done == 0 &&
+          strcmp(reopened.tasks[1].title, "Review draft") == 0);
+    struct ta_state full = {0};
+    for (unsigned i = 0; i < TA_MAX_TASKS; ++i) CHECK(ta_add(&full, "Item"));
+    CHECK(!ta_add(&full, "Extra") && full.count == TA_MAX_TASKS && full.revision == TA_MAX_TASKS);
+    state.revision = UINT64_MAX;
+    CHECK(!ta_add(&state, "Overflow") && !ta_toggle(&state, 3) && state.last_write == 3);
+    state.revision = 3;
+    state.last_write = UINT64_MAX;
+    CHECK(!ta_add(&state, "Overflow") && !ta_toggle(&state, 3));
+    CHECK(state.count == 2 && state.revision == 3 && state.tasks[1].done == 0);
+    return true;
+}
 int main(void) {
     if (ta_title_valid(NULL) || ta_title_valid("") || ta_title_valid("   ") || ta_title_valid("bad\nline")) return 1;
-    if (!round_trip() || !refuses_loss()) return 1;
+    if (!round_trip() || !refuses_loss() || !changes()) return 1;
     puts("ztasks PASS: exact reload; empty title, duplicate ID and lossy schema refused; prior state retained");
     return 0;
 }

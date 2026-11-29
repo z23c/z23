@@ -16,6 +16,32 @@ view. The node never links it (the Makefile filters this module out of
 | `gui/draw.h` | XRGB8888 primitives, clip stack, UTF-8 helpers, Inter text (stb_truetype) with a bounded glyph cache |
 | `gui/ui.h` | the widget tree, builder, layout, painting, input, theme, bound data |
 
+## Building an application
+
+An app-owned makefile can set `APP`, `APP_SRCS` and optional `APP_CPPFLAGS`,
+then include `platform/modules/gui/desktop.mk`. Invoke it from the checkout
+root. The include uses the GUI module's existing source and backend selection.
+The Tasks example combines this module with the versioned, value-only
+`ztasks` state codec. Adding an application this way requires no node
+registration. To build and exercise it on a Unix host:
+
+```sh
+make -f apps/tasks/desktop/Makefile app
+build/desktop/tasks-desktop/"$(uname -s)"/tasks-desktop --self-test
+```
+
+For a Windows cross-build, set `ZCL_HOST_OS=Windows_NT` and the matching
+`CC` and `AR`. Use `APP_OUT` for a separate output directory per toolchain.
+Run the executable without arguments to open the native window on a host with
+a display backend. The self-test uses the same input and rendering code on
+a memory framebuffer. Tasks edits stay in process memory for this example.
+
+This target builds a local developer executable. Installed application
+execution, persistent state, network messages and capability grants belong
+to the existing package host. The build target supplies none of those grants.
+The resident worker's v1 IPC, package sandbox and restricted host operations
+retain their own platform acceptance tests.
+
 ## Backends
 
 * **Win32** (`window_win32.c`): user32 + gdi32 only. Per-monitor DPI v2,
@@ -31,6 +57,7 @@ view. The node never links it (the Makefile filters this module out of
   starved, so the backend ticks the hook set with `gui_window_set_live_hook`
   on `WM_SIZE` and every 16 ms (`WM_TIMER`): the hook drains events and renders, so
   the window never shows stale or garbage pixels and app timers keep firing.
+* **Cocoa** (`window_cocoa.c`) presents a CPU framebuffer and translates native input on macOS.
 * **Headless** (`window_headless.c`): a memory framebuffer on a virtual clock,
   event injection and a line script (`size`, `scale`, `move`, `click`, `dclick`,
   `wheel`, `key`, `text`, `paste`, `wait`, `until-idle`, `shot`). Deterministic;
