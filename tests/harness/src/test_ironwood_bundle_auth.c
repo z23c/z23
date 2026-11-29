@@ -15,12 +15,13 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "bundle auth line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 /* Verify the other side of the public mixed-pool fixtures using the same v6
  * signing digest as Ironwood. Chain anchors and unspentness require a node. */
-static int check_sapling_bundle(const struct transaction *tx, uint32_t branch)
+static int check_sapling_bundle(const struct transaction *tx, uint32_t branch,
+                                int64_t ironwood_balance, bool negative)
 {
     struct uint256 digest;
     struct sighash_type all = {.raw = SIGHASH_ALL};
     CHECK(tx->num_shielded_spend == 1 && tx->value_balance == 200000 &&
-          tx->ironwood_value_balance == -200000 && !tx->num_vin && !tx->num_vout);
+          tx->ironwood_value_balance == ironwood_balance && !tx->num_vin && !tx->num_vout);
     CHECK(transaction_v6_sighash(tx, NULL, 0, NOT_AN_INPUT, all, NULL, 0, branch, &digest));
     struct sapling_verification_ctx ctx;
     sapling_verification_ctx_init(&ctx);
@@ -33,8 +34,10 @@ static int check_sapling_bundle(const struct transaction *tx, uint32_t branch)
             output->ephemeral_key.data, output->zkproof));
     }
     CHECK(sapling_final_check(&ctx, tx->value_balance, tx->binding_sig, digest.data));
-    digest.data[0] ^= 1;
-    CHECK(!sapling_final_check(&ctx, tx->value_balance, tx->binding_sig, digest.data));
+    if (negative) {
+        digest.data[0] ^= 1;
+        CHECK(!sapling_final_check(&ctx, tx->value_balance, tx->binding_sig, digest.data));
+    }
     return 0;
 }
 
@@ -58,7 +61,7 @@ static int check_fixture(const char *path, size_t size)
     stream_init_from_data(&stream, wire, size);
     CHECK(transaction_v6_decode_prefix(&tx, &stream, size) && !stream_remaining(&stream));
     uint32_t branch = zcl_read_u32_le(view.header.data + 8);
-    CHECK(check_sapling_bundle(&tx, branch) == 0);
+    CHECK(check_sapling_bundle(&tx, branch, -200000, true) == 0);
     const struct ironwood_verification_setup *setup = ironwood_postnu63_verification_setup();
     r = ironwood_bundle_authenticate_checked(&tx, branch, NULL, 0, setup);
     if (!r.ok) fprintf(stderr, "checked Ironwood bundle refused: %s\n", r.message);
@@ -179,9 +182,47 @@ static int check_release2_coinbase(void)
     return 0;
 }
 
+/* Public reference wires from librustzcash 84ce70bda7502efb09d978f95c0da007d168efa6
+ * with a private Release2 domain fixture adaptation. Alice used synthetic
+ * 200000-zatoshi Sapling funding to pay 180000 zatoshis into Ironwood; Bob
+ * reopened his file-backed wallet and constructed the recipient spend.
+ * Component checks do not establish note linkage, chain state, or admission. */
+static int check_reference_fixture(const char *path, size_t size, bool payment)
+{
+    uint8_t wire[11518];
+    CHECK(size <= sizeof wire);
+    FILE *f = fopen(path, "rb");
+    CHECK(f);
+    bool loaded = fread(wire, 1, size, f) == size && fgetc(f) == EOF && !ferror(f);
+    CHECK(fclose(f) == 0 && loaded);
+    struct v6_wire_view view;
+    CHECK(v6_core_parse(wire, size, &view) == V6_WIRE_OK);
+    CHECK(zcl_read_u32_le(view.header.data + 8) == UINT32_C(0x3011b17a));
+    CHECK(view.inputs == 0 && view.outputs == 0 && view.orchard.count == 0);
+    CHECK(view.ironwood.count == 2);
+    CHECK(view.sapling_spends.count == (payment ? 1U : 0U));
+    CHECK(view.sapling_outputs.count == (payment ? 2U : 0U));
+    CHECK(zcl_read_i64_le(view.ironwood.value_balance.data) == (payment ? -180000 : 10000));
+    struct transaction tx;
+    struct byte_stream stream;
+    stream_init_from_data(&stream, wire, size);
+    CHECK(transaction_v6_decode_prefix(&tx, &stream, size) && !stream_remaining(&stream));
+    CHECK(tx.version == 6);
+    if (payment) CHECK(check_sapling_bundle(&tx, UINT32_C(0x3011b17a), -180000, false) == 0);
+    const struct ironwood_verification_setup *setup = ironwood_postnu63_verification_setup();
+    struct zcl_result r = ironwood_bundle_authenticate_checked(
+        &tx, UINT32_C(0x3011b17a), NULL, 0, setup);
+    if (!r.ok) fprintf(stderr, "reference Ironwood bundle refused: %s\n", r.message);
+    CHECK(r.ok);
+    transaction_free(&tx);
+    return 0;
+}
+
 int test_ironwood_bundle_auth(void)
 {
     CHECK(sapling_install_embedded_vks());
+    CHECK(check_reference_fixture("tests/fixtures/ironwood/release2-reference-migration.v6", 11518, true) == 0);
+    CHECK(check_reference_fixture("tests/fixtures/ironwood/release2-reference-recipient-spend.v6", 9166, false) == 0);
     CHECK(check_fixture("tests/fixtures/ironwood/postnu63-two-action-payment.bin", 11518) == 0);
     CHECK(check_fixture("tests/fixtures/ironwood/postnu63-ballot-v6.bin", 9622) == 0);
     CHECK(check_funded_prevout() == 0);
