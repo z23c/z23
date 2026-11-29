@@ -1773,7 +1773,7 @@ static int test_fd_empty_datadir(void)
 static char *fd_expired_delegation_rpc(const char *method, const char *params)
 {
     if (!strcmp(method, "dumpstate"))
-        return strdup("{\"state\":{\"authenticated_dht\":{\"observed\":true,"
+        return strdup("{\"state\":{\"transport\":{\"observed\":true},\"authenticated_dht\":{\"observed\":true,"
                       "\"enabled\":false,\"disabled_reason\":\"DELEGATION_expired\"}}}");
     return fd_rpc_hook(method, params);
 }
