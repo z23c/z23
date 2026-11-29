@@ -176,6 +176,55 @@ static bool direct_output_body(const uint8_t action[820])
            invalid_output_preserves_destination(&note, pk_d, rho);
 }
 
+static bool recover_five_coins(struct ironwood_public_recipient_note note, const uint8_t ivk[32],
+    const uint8_t rho[32], const uint8_t old_epk[32])
+{
+    uint8_t pk_d[32], shared[32];
+    struct ironwood_public_recipient_output output;
+    struct ironwood_public_recipient_note opened;
+    note.value = UINT64_C(500000000);
+    note.rseed[0] ^= 1;
+    if (!zcl_hex_decode("a75c17c3a668a97f0d6a8c5ce164a518ea9ba9a50ea75191fd861b0ff10e62b0", pk_d, 32) ||
+        !ironwood_public_recipient_output_build(&note, pk_d, rho, &output).ok ||
+        !ironwood_public_recipient_recover(&output, ivk, rho, &opened).ok ||
+        opened.value != note.value || memcmp(opened.rseed, note.rseed, 32) ||
+        !memcmp(output.epk, old_epk, 32)) return false;
+    /* The AEAD and note commitment still match, but this key came from a
+     * different seed. Recovery must check the derived ephemeral key too. */
+    memcpy(output.epk, old_epk, 32);
+    return ironwood_research_pallas_agree(ivk, old_epk, shared).ok &&
+        ironwood_public_recipient_encrypt(&note, shared, old_epk, output.enc_ciphertext).ok &&
+        !ironwood_public_recipient_recover(&output, ivk, rho, &opened).ok;
+}
+
+static bool recover_direct_output(const uint8_t action[820], const uint8_t ivk[32],
+    const uint8_t wrong[32], const uint8_t plain[564])
+{
+    struct ironwood_public_recipient_output output;
+    memcpy(output.cmx, action + 96, sizeof output.cmx);
+    memcpy(output.epk, action + 128, sizeof output.epk);
+    memcpy(output.enc_ciphertext, action + 160, sizeof output.enc_ciphertext);
+    struct ironwood_public_recipient_note note;
+    uint8_t rho[32];
+    memcpy(rho, action + 32, sizeof rho);
+    if (!ironwood_public_recipient_recover(&output, ivk, rho, &note).ok ||
+        note.value != UINT64_C(1250000000) || memcmp(note.diversifier, plain + 1, 11) ||
+        memcmp(note.rseed, plain + 20, 32) || memcmp(note.memo, plain + 52, 512) ||
+        !recover_five_coins(note, ivk, rho, output.epk)) return false;
+    uint8_t before[sizeof note];
+    memcpy(before, &note, sizeof before);
+    if (ironwood_public_recipient_recover(&output, wrong, rho, &note).ok) return false;
+    rho[0] ^= 1;
+    if (ironwood_public_recipient_recover(&output, ivk, rho, &note).ok) return false;
+    rho[0] ^= 1;
+    output.cmx[0] ^= 1;
+    if (ironwood_public_recipient_recover(&output, ivk, rho, &note).ok) return false;
+    output.cmx[0] ^= 1;
+    output.enc_ciphertext[579] ^= 1;
+    return !ironwood_public_recipient_recover(&output, ivk, rho, &note).ok &&
+        !memcmp(before, &note, sizeof before);
+}
+
 static bool direct_reward(const uint8_t ivk[32], const uint8_t wrong[32])
 {
     uint8_t wire[7000], shared[32], plain[564], expected_seed[32];
@@ -189,7 +238,7 @@ static bool direct_reward(const uint8_t ivk[32], const uint8_t wrong[32])
         !ironwood_research_pallas_agree(ivk,action+128,shared).ok ||
         !open_note(shared,action,plain) || !direct_plain_matches(plain,expected_seed) ||
         !direct_auth(ivk,action,plain)) return false;
-    if (!direct_sender(action, plain, shared)) return false;
+    if (!direct_sender(action, plain, shared) || !recover_direct_output(action, ivk, wrong, plain)) return false;
     if (!ironwood_research_pallas_agree(wrong,action+128,shared).ok) return false;
     return !open_note(shared,action,plain);
 }

@@ -29,4 +29,11 @@ struct ironwood_public_recipient_output {
 struct zcl_result ironwood_public_recipient_output_build(
     const struct ironwood_public_recipient_note *note, const uint8_t pk_d[32],
     const uint8_t rho[32], struct ironwood_public_recipient_output *out);
+
+/* Recover a public V3 test note with its fixture IVK. Bind the opened note
+ * to the supplied action nullifier, commitment and ephemeral key. Failure
+ * preserves out. Qualification is limited to public fixtures. */
+struct zcl_result ironwood_public_recipient_recover(
+    const struct ironwood_public_recipient_output *output, const uint8_t ivk[32],
+    const uint8_t rho[32], struct ironwood_public_recipient_note *out);
 #endif
