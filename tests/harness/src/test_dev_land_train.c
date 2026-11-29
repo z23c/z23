@@ -2383,6 +2383,28 @@ static int test_dev_land_forecast_cumulative(bool conflict)
         if (conflict)
             ASSERT(strstr(dlx_jstr(page, "cumulative_detail"), "shared.txt") != NULL);
         dlx_end(&call);
+        if (conflict) {
+            ASSERT(dlx_qp_push_main(&rig, "shared.txt", "on-main\n", base));
+            ASSERT(dlx_sp_forecast_call(&call, base, 1, 0, NULL));
+            page = json_get(json_get(&call.reply.data, "speculative_pair"), "pending_forecast");
+            ASSERT_STR_EQ(dlx_jstr(page, "base_compatibility"), "conflict");
+            ASSERT_STR_EQ(dlx_jstr(page, "status"), "unknown");
+            ASSERT_STR_EQ(dlx_jstr(page, "cumulative_reason"), "ordered_rebase_conflict");
+            ASSERT(strstr(dlx_jstr(page, "cumulative_detail"), "shared.txt") != NULL);
+            dlx_end(&call);
+            /* Main later incorporated the queued patch and edited it again.
+             * A direct merge conflicts, while rebase skips the applied patch. */
+            ASSERT(dlx_qp_push_main(&rig, "shared.txt", "old\n", base));
+            ASSERT(dlx_qp_push_main(&rig, "shared.txt", "left\n", base));
+            ASSERT(dlx_qp_push_main(&rig, "shared.txt", "after-left\n", base));
+            ASSERT(dlx_sp_forecast_call(&call, base, 1, 0, NULL));
+            page = json_get(json_get(&call.reply.data, "speculative_pair"), "pending_forecast");
+            ASSERT_STR_EQ(dlx_jstr(page, "base_compatibility"), "conflict");
+            ASSERT_STR_EQ(dlx_jstr(page, "status"), "unknown");
+            ASSERT_STR_EQ(dlx_jstr(page, "cumulative_status"), "clean");
+            ASSERT_STR_EQ(dlx_jstr(page, "cumulative_reason"), "ordered_rebase_clean");
+            dlx_end(&call);
+        }
         PASS();
     }
 _test_next:;

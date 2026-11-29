@@ -927,8 +927,11 @@ static void dl_forecast_run(struct dl_spec *s, const struct dl_row *rows, size_t
     char snapshot[65] = "";
     const char *base_compatibility = target ?
         dl_forecast_merge(s, target->tip, s->args.forecast_base) : "unknown";
-    bool valid = !strcmp(base_compatibility, "clean_overlap") &&
+    /* A conflicting direct merge still has a valid queue snapshot. The
+     * landing driver rebases commits in order and can give a different result. */
+    bool snapshot_valid = strcmp(base_compatibility, "unknown") != 0 &&
         dl_forecast_valid(s, rows, n, target, after, a, b, &an, snapshot);
+    bool valid = snapshot_valid && !strcmp(base_compatibility, "clean_overlap");
     if (!strcmp(base_compatibility, "clean_overlap")) base_compatibility = "clean";
     const struct dl_row *r = NULL;
     while (valid && count < DL_FORECAST_PAGE &&
@@ -940,7 +943,7 @@ static void dl_forecast_run(struct dl_spec *s, const struct dl_row *rows, size_t
         after = r; count++;
     }
     bool more = valid && dl_forecast_next(rows, n, target, after) != NULL;
-    if (valid) dl_forecast_cumulative(s, rows, n, target, snapshot);
+    if (snapshot_valid) dl_forecast_cumulative(s, rows, n, target, snapshot);
     bool encoded = dl_forecast_encode(s, out, &items, target, after, snapshot,
                                       base_compatibility, valid, more, unknown);
     if (!encoded) {
