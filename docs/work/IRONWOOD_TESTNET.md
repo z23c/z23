@@ -4,6 +4,16 @@
 
 These public vectors describe an isolated test network starting at height zero. This fresh genesis contains no existing user balances. A migration preserving ZClassic notes needs an agreed source chain and transition. A deployable Ironwood profile, activation rules and peer discovery remain pending.
 
+## Public wallet trial requirements
+
+Beta16 should offer **Ironwood testnet** from the wallet network chooser and an equivalent node startup mode. From a clean installation, a tester should be able to select the network, discover a public peer, sync and see test funds. Show the network name while receiving, reviewing a migration and viewing its confirmation. Switching back should reopen the original wallet and network. Keep peer discovery, network traffic, node data and wallet storage separate for each testnet generation.
+
+A public trial may start from a published mainnet block. Publish its height and hash and verify the inherited chain state, including Sapling commitments and spent nullifiers. Before enabling sends, demonstrate with disposable keys that a signed post-fork payment is rejected on the other network in both directions. Keep existing mainnet wallets and backups out of the trial. Provide faucet-funded test notes so participation requires no production seed. Publish any replacement network's identity and let testers explicitly select it.
+
+The proposed fork keeps normal ZClassic block timing, caps serialized blocks at **200,000 bytes**, and stops new net Sapling deposits while preserving withdrawals and Sapling change. Qualify the exact size boundary with 200,000-byte and 200,001-byte blocks. For beta17, bind miner support to the exact rules. For beta18, publish the threshold, counting window and activation height before voting, and qualify both the threshold-met and threshold-missed outcomes.
+
+The wallet's **Migrate Sapling to Ironwood** action should accept a chosen amount or the full spendable Sapling balance. Before ordinary wallet authorization, show the network, amount leaving Sapling, zero fee, identical amount arriving in the user's Ironwood wallet, and remaining Sapling balance. Track pending and verified status separately. Verify the recipient can recognize the note after reopening the wallet and a second synced node independently confirms its transaction. Exercise one zatoshi, a partial balance with change, and a full balance spanning multiple notes. Five test ZCL is the demonstration amount.
+
 ## Network identity
 
 The sealed research descriptor selects Ironwood by its 276-byte genesis below. Its P2P port is 28033, its RPC port is 28023, and its data directory is named `ironwood-research`. It specifies no discovery seeds. Its inherited Overwinter and Sapling activation heights are both disabled. Testing a Sapling withdrawal on this chain requires an agreed activation schedule and spendable notes before the deposit freeze takes effect. A fresh-chain rehearsal must also allow 100 blocks for coinbase maturity before funding those notes.
