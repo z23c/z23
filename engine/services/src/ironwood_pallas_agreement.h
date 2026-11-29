@@ -16,4 +16,8 @@ struct ironwood_public_sender_agreement { uint8_t epk[32], shared[32]; };
  * point must be canonical and nonidentity. Output is unchanged on failure. */
 struct zcl_result ironwood_research_sender_agree(const uint8_t esk[32],
     const uint8_t d[11], const uint8_t pk_d[32], struct ironwood_public_sender_agreement *out);
+/* The same public calculation with a precomputed, validated DiversifyHash.
+ * Both compressed points are checked again before multiplication. */
+struct zcl_result ironwood_research_sender_agree_gd(const uint8_t esk[32],
+    const uint8_t gd[32], const uint8_t pk_d[32], struct ironwood_public_sender_agreement *out);
 #endif

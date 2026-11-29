@@ -140,6 +140,42 @@ static bool sender_boundaries(const uint8_t pk_d[32])
     return !memcmp(result.epk, gd, sizeof gd) && !memcmp(result.shared, neg_pk, sizeof neg_pk);
 }
 
+static bool invalid_output_preserves_destination(const struct ironwood_public_recipient_note *note,
+                                                const uint8_t pk_d[32], const uint8_t rho[32])
+{
+    struct ironwood_public_recipient_output result, before;
+    uint8_t identity[32] = {0}, noncanonical[32];
+    memset(noncanonical, 0xff, sizeof noncanonical);
+    memset(&result, 0xa5, sizeof result);
+    before = result;
+    return !ironwood_public_recipient_output_build(note, identity, rho, &result).ok &&
+           !ironwood_public_recipient_output_build(note, pk_d, noncanonical, &result).ok &&
+           !ironwood_public_recipient_output_build(NULL, pk_d, rho, &result).ok &&
+           !memcmp(&before, &result, sizeof result);
+}
+
+/* Public Orchard H144 recovery pins pk_d, rho and rseed. Opening the archived
+ * recipient body independently with libsodium 1.0.18 pins d and the entire
+ * memo (f6 then 511 zeros); oracle SHA256 0f8b8e87724f528721f5fe8ca58ee2a9dad82a85a5bbf1999a689653f694e881.
+ * No ESK, shared point, outgoing ciphertext or recipient-side decryption is
+ * supplied to construction. Compare each output field to the same wire action. */
+static bool direct_output_body(const uint8_t action[820])
+{
+    uint8_t pk_d[32], rho[32];
+    struct ironwood_public_recipient_note note = {.value = 1250000000, .memo = {0xf6}};
+    struct ironwood_public_recipient_output output;
+    if (!zcl_hex_decode("cc36601959213b6b0cdb96", note.diversifier, sizeof note.diversifier) ||
+        !zcl_hex_decode("a75c17c3a668a97f0d6a8c5ce164a518ea9ba9a50ea75191fd861b0ff10e62b0", pk_d, 32) ||
+        !zcl_hex_decode("d786245b3ebf8c0664562a12274c524fca17555847dccd9c808430dfb0d4a905", rho, 32) ||
+        !zcl_hex_decode("58a30638710c0cf44bfd4ef35de1c01fca398b05b694ea6c46284c55be529e9a", note.rseed, 32))
+        return false;
+    return ironwood_public_recipient_output_build(&note, pk_d, rho, &output).ok &&
+           !memcmp(output.cmx, action + 96, sizeof output.cmx) &&
+           !memcmp(output.epk, action + 128, sizeof output.epk) &&
+           !memcmp(output.enc_ciphertext, action + 160, sizeof output.enc_ciphertext) &&
+           invalid_output_preserves_destination(&note, pk_d, rho);
+}
+
 static bool direct_reward(const uint8_t ivk[32], const uint8_t wrong[32])
 {
     uint8_t wire[7000], shared[32], plain[564], expected_seed[32];
@@ -148,6 +184,7 @@ static bool direct_reward(const uint8_t ivk[32], const uint8_t wrong[32])
     if (n != 6054 || v6_core_parse(wire,n,&view)!=V6_WIRE_OK || view.ironwood.count!=1 ||
         view.ironwood.actions.size!=820) return false;
     const uint8_t *action = view.ironwood.actions.data;
+    if (!direct_output_body(action)) return false;
     if (!zcl_hex_decode("58a30638710c0cf44bfd4ef35de1c01fca398b05b694ea6c46284c55be529e9a",expected_seed,32) ||
         !ironwood_research_pallas_agree(ivk,action+128,shared).ok ||
         !open_note(shared,action,plain) || !direct_plain_matches(plain,expected_seed) ||

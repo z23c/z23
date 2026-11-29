@@ -51,20 +51,27 @@ struct zcl_result ironwood_research_pallas_agree(const uint8_t ivk[32],
     return multiply_encoded(ivk, epk, out);
 }
 
-struct zcl_result ironwood_research_sender_agree(const uint8_t esk[32],
-    const uint8_t d[11], const uint8_t pk_d[32], struct ironwood_public_sender_agreement *out)
+struct zcl_result ironwood_research_sender_agree_gd(const uint8_t esk[32],
+    const uint8_t gd[32], const uint8_t pk_d[32], struct ironwood_public_sender_agreement *out)
 {
     static const uint8_t zero[32] = {0};
-    if (!esk || !d || !pk_d || !out) return ZCL_ERR(-1, "Missing public sender agreement input");
+    if (!esk || !gd || !pk_d || !out) return ZCL_ERR(-1, "Missing public sender agreement input");
     if (!memcmp(esk, zero, sizeof zero)) return ZCL_ERR(-1, "Invalid zero public sender scalar");
     struct zcl_result result = ironwood_pasta_fq_canonical(esk);
     if (!result.ok) return result;
-    uint8_t gd[32];
     struct ironwood_public_sender_agreement next;
-    result = ironwood_diversify_hash_public(d, gd);
-    if (result.ok) result = multiply_encoded(esk, gd, next.epk);
+    result = multiply_encoded(esk, gd, next.epk);
     if (result.ok) result = multiply_encoded(esk, pk_d, next.shared);
     if (result.ok) *out = next;
     memory_cleanse(&next, sizeof next);
     return result;
+}
+
+struct zcl_result ironwood_research_sender_agree(const uint8_t esk[32],
+    const uint8_t d[11], const uint8_t pk_d[32], struct ironwood_public_sender_agreement *out)
+{
+    if (!esk || !d || !pk_d || !out) return ZCL_ERR(-1, "Missing public sender agreement input");
+    uint8_t gd[32];
+    struct zcl_result result = ironwood_diversify_hash_public(d, gd);
+    return result.ok ? ironwood_research_sender_agree_gd(esk, gd, pk_d, out) : result;
 }
