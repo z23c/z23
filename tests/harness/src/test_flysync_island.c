@@ -599,11 +599,40 @@ static bool fsi_append_post_rung(struct fsi_node *n, struct uint256 *hash)
     return ok;
 }
 
+static int fsi_case_root_body_header(struct fsi_node *n)
+{
+    int failures = 0;
+    struct block_index *root = n->rows[0];
+    struct block_header wrong = n->is.w[FSI_W - 1];
+    wrong.hashPrevBlock.data[0] ^= 1;
+    FSI_CHECK("unbound body header is refused",
+              !block_index_emit_header_event_with_header(root, &wrong, "flysync-test", NULL, NULL));
+    unsigned old_time = root->nTime;
+    root->nTime ^= 1; /* cached immutable field may be incomplete or stale */
+    root->nStatus |= BLOCK_HAVE_DATA;
+    root->nFile = 7; root->nDataPos = 123; root->nUndoPos = 45; root->nTx = 9;
+    FSI_CHECK("body metadata retains the root's hash-bound parent",
+              !root->pprev && block_index_emit_header_event_with_header(
+                  root, &n->is.w[FSI_W - 1], "flysync-test", NULL, NULL) &&
+              event_log_flush(g_fsi_log) &&
+              block_index_projection_catch_up(g_fsi_projection) != UINT64_MAX);
+    struct disk_block_index disk;
+    FSI_CHECK("root projection preserves parent and body metadata",
+              block_index_projection_get_strict(g_fsi_projection, n->is.hash[FSI_W - 1].data, &disk) &&
+              uint256_eq(&disk.hashPrev, &n->is.w[FSI_W - 1].hashPrevBlock) &&
+              (disk.nStatus & BLOCK_HAVE_DATA) && disk.nFile == 7 &&
+              disk.nDataPos == 123 && disk.nUndoPos == 45 && disk.nTx == 9 &&
+              disk.nTime == n->is.w[FSI_W - 1].nTime);
+    root->nTime = old_time;
+    return failures;
+}
+
 static int fsi_case_ladder_restart(struct fsi_node *n)
 {
     int failures = 0;
     struct uint256 post_hash;
     FSI_CHECK("post-rung header is durable", fsi_append_post_rung(n, &post_hash));
+    failures += fsi_case_root_body_header(n);
     struct main_state restarted;
     main_state_init(&restarted);
     FSI_CHECK("restart begins with genesis only", fsi_add_genesis(&restarted));

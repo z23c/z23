@@ -374,7 +374,8 @@ static bool reducer_persist_ingested_body_locked(
         return validation_state_error(out, "reducer-body-verify-failed");
     }
 
-    block_index_emit_header_event(bi, "reducer_ingest", NULL, NULL);
+    block_index_emit_header_event_with_header(bi, &pblock->header,
+                                             "reducer_ingest", NULL, NULL);
     boot_progress_tick("reducer_body_persist");
     if (reducer_should_log_body_persist(bi->nHeight))
         LOG_INFO("reducer", "persisted ingested block bodies through h=%d "
