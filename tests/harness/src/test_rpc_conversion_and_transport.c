@@ -592,6 +592,14 @@ static bool rpc_sapling_fields(const struct json_value *json, const struct trans
         rpc_json_int_is(balance, tx->value_balance) : !spends && !outputs && !balance;
 }
 
+static bool rpc_expiry_fields(const struct json_value *json, const struct transaction *tx)
+{
+    const struct json_value *expiry = json_get(json, "expiryheight");
+    bool present = tx->overwintered &&
+        (tx->version == OVERWINTER_TX_VERSION || tx->version == SAPLING_TX_VERSION);
+    return present ? rpc_json_int_is(expiry, (int64_t)tx->expiry_height) : !expiry;
+}
+
 static bool rpc_sapling_decode_case(const struct transaction *tx, bool present)
 {
     struct rpc_table table;
@@ -604,7 +612,8 @@ static bool rpc_sapling_decode_case(const struct transaction *tx, bool present)
     json_set_array(&params);
     json_set_str(&arg, hex);
     bool ok = cmd && length > 0 && length < sizeof hex && json_push_back(&params, &arg) &&
-        cmd->actor(&params, false, &result) && rpc_sapling_fields(&result, tx, present);
+        cmd->actor(&params, false, &result) && rpc_sapling_fields(&result, tx, present) &&
+        rpc_expiry_fields(&result, tx);
     struct transaction decoded;
     transaction_init(&decoded);
     const struct json_value *returned = json_get(&result, "hex");
@@ -621,7 +630,7 @@ static bool rpc_sapling_decode_case(const struct transaction *tx, bool present)
     return ok;
 }
 
-static bool rpc_sapling_getraw_case(struct transaction *tx)
+static bool rpc_sapling_getraw_case(struct transaction *tx, bool sapling_present)
 {
     struct tx_mempool pool;
     tx_mempool_init(&pool, 1000);
@@ -641,7 +650,8 @@ static bool rpc_sapling_getraw_case(struct transaction *tx)
     json_set_str(&arg, hash);
     json_set_int(&verbose, 1);
     ok = ok && cmd && json_push_back(&params, &arg) && json_push_back(&params, &verbose) &&
-        cmd->actor(&params, false, &result) && rpc_sapling_fields(&result, tx, true);
+        cmd->actor(&params, false, &result) && rpc_sapling_fields(&result, tx, sapling_present) &&
+        rpc_expiry_fields(&result, tx);
     json_free(&result);
     json_free(&verbose);
     json_free(&arg);
@@ -665,8 +675,8 @@ static bool rpc_sapling_write_failures(const struct transaction *tx)
     json_set_str(&arg, hex);
     bool ok = cmd && length > 0 && length < sizeof hex && json_push_back(&params, &arg);
     /* With no transparent inputs or outputs, tx_to_json writes six keys
-     * before the three Sapling keys. Fail each added write in turn. */
-    for (unsigned n = 7; ok && n <= 9; n++) {
+     * before the expiry and three Sapling keys. Fail each added write in turn. */
+    for (unsigned n = 7; ok && n <= 10; n++) {
         struct json_value result = {0};
         zcl_alloc_fault_fail_nth("json_push_kv_key", n);
         bool accepted = cmd->actor(&params, false, &result);
@@ -693,7 +703,7 @@ static bool rpc_sapling_json_cases(void)
     tx.v_shielded_spend = &spend;
     tx.num_shielded_output = 2;
     tx.value_balance = -200000;
-    bool ok = rpc_sapling_decode_case(&tx, true) && rpc_sapling_getraw_case(&tx) &&
+    bool ok = rpc_sapling_decode_case(&tx, true) && rpc_sapling_getraw_case(&tx, true) &&
         rpc_sapling_write_failures(&tx);
     tx.num_shielded_output = 0;
     tx.num_shielded_spend = 1;
@@ -707,6 +717,56 @@ static bool rpc_sapling_json_cases(void)
     tx.version_group_id = 0;
     ok = ok && rpc_sapling_decode_case(&tx, false);
     return ok;
+}
+
+static bool rpc_expiry_funded_case(void)
+{
+    static const char raw[] =
+        "0400008085202f89018a63489308d285ee1da4d36d343e30b460f4a0fb92ee69bbc4dd4a"
+        "f4993b3b39000000006b483045022100a2578689f171c3ad79db5e56930fb71ceb15bf8c"
+        "9e044bebbec7817b025d580c02202ca6208e300b3be6c6ee3e1193f7a0d88078a17fab4e"
+        "d7a1d175491b16116f400121031b84c5567b126440995d3ed5aaba0565d71e1834604819"
+        "ff9c17f5e9d5dd078fffffffff017055814a000000001976a91442424242424242424242"
+        "4242424242424242424288ac00000000080100000000000000000000000000";
+    static const char txid[] = "3553b56a668ee2f387cbdb003372c78f38beb9df6ff39accc822fd04b5f1f21f";
+    struct transaction tx;
+    transaction_init(&tx);
+    bool ok = decode_hex_tx(&tx, raw);
+    char encoded[sizeof raw], actual[65];
+    if (ok) {
+        size_t length = encode_hex_tx(&tx, encoded, sizeof encoded);
+        transaction_compute_hash(&tx);
+        uint256_get_hex(&tx.hash, actual);
+        ok = length == sizeof raw - 1 && !strcmp(encoded, raw) &&
+            !strcmp(actual, txid) && tx.expiry_height == 264 &&
+            rpc_sapling_decode_case(&tx, false);
+    }
+    transaction_free(&tx);
+    return ok;
+}
+
+static bool rpc_expiry_json_cases(void)
+{
+    struct transaction tx;
+    transaction_init(&tx);
+    tx.version = 1;
+    bool ok = rpc_sapling_decode_case(&tx, false) && rpc_sapling_getraw_case(&tx, false);
+    tx.version = 2;
+    ok = ok && rpc_sapling_decode_case(&tx, false) && rpc_sapling_getraw_case(&tx, false);
+    tx.overwintered = true;
+    tx.version = OVERWINTER_TX_VERSION;
+    tx.version_group_id = OVERWINTER_VERSION_GROUP_ID;
+    for (int version = OVERWINTER_TX_VERSION; version <= SAPLING_TX_VERSION; version++) {
+        tx.version = version;
+        tx.version_group_id = version == OVERWINTER_TX_VERSION ?
+            OVERWINTER_VERSION_GROUP_ID : SAPLING_VERSION_GROUP_ID;
+        const uint32_t heights[] = {0, 264, UINT32_MAX};
+        for (size_t i = 0; i < sizeof heights / sizeof heights[0]; i++) {
+            tx.expiry_height = heights[i];
+            ok = ok && rpc_sapling_decode_case(&tx, false) && rpc_sapling_getraw_case(&tx, false);
+        }
+    }
+    return ok && rpc_expiry_funded_case();
 }
 
 int check_rpc_tx_to_json(void)
@@ -748,6 +808,10 @@ int check_rpc_tx_to_json(void)
         transaction_free(&tx);
     }
 
+    if (!rpc_expiry_json_cases()) {
+        printf("FAIL (expiry RPC fields)\n");
+        failures++;
+    }
     if (!rpc_sapling_json_cases()) {
         printf("FAIL (Sapling RPC fields)\n");
         failures++;

@@ -277,6 +277,10 @@ static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *b
                            struct json_value *result)
 {
     tx_to_json(tx, block, result);
+    if (tx->overwintered && (tx->version == OVERWINTER_TX_VERSION ||
+                            tx->version == SAPLING_TX_VERSION) &&
+        !json_push_kv_int(result, "expiryheight", (int64_t)tx->expiry_height))
+        return false;
     if (tx->overwintered && tx->version == SAPLING_TX_VERSION &&
         tx->version_group_id == SAPLING_VERSION_GROUP_ID &&
         (tx->num_shielded_spend || tx->num_shielded_output)) {
