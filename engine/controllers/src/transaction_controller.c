@@ -272,6 +272,21 @@ static bool rpc_getrawtransaction_find_in_coin_block(struct rawtx_context *ctx,
     return found;
 }
 
+/* Public v4 Sapling amounts are signed zatoshis; omit absent bundles. */
+static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *block,
+                           struct json_value *result)
+{
+    tx_to_json(tx, block, result);
+    if (tx->overwintered && tx->version == SAPLING_TX_VERSION &&
+        tx->version_group_id == SAPLING_VERSION_GROUP_ID &&
+        (tx->num_shielded_spend || tx->num_shielded_output)) {
+        return json_push_kv_int(result, "sapling_spends", (int64_t)tx->num_shielded_spend) &&
+            json_push_kv_int(result, "sapling_outputs", (int64_t)tx->num_shielded_output) &&
+            json_push_kv_int(result, "sapling_value_balance_zat", tx->value_balance);
+    }
+    return true;
+}
+
 static bool rpc_getrawtransaction(const struct json_value *params, bool help,
                                    struct json_value *result)
 {
@@ -364,7 +379,11 @@ static bool rpc_getrawtransaction(const struct json_value *params, bool help,
         json_set_str(result, hex);
         free(hex);
     } else {
-        tx_to_json(&tx, &hash_block, result);
+        if (!rpc_tx_to_json(&tx, &hash_block, result)) {
+            transaction_free(&tx);
+            json_set_str(result, "TX rendering failed");
+            return false;
+        }
         json_push_kv_int(result, "confirmations",
                          rawtx_confirmations(ctx, &hash_block));
     }
@@ -416,9 +435,10 @@ static bool rpc_decoderawtransaction(const struct json_value *params, bool help,
     }
     struct uint256 null_hash;
     uint256_set_null(&null_hash);
-    tx_to_json(&tx, &null_hash, result);
+    bool ok = rpc_tx_to_json(&tx, &null_hash, result);
     transaction_free(&tx);
-    return true;
+    if (!ok) json_set_str(result, "TX rendering failed");
+    return ok;
 }
 
 static const char *rpc_sendrawtransaction_reject_msg(

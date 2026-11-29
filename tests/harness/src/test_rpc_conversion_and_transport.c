@@ -11,6 +11,8 @@
 #include "keys/key.h"
 #include "storage/dbwrapper.h"
 #include "core/core_io.h"
+#include "base/safe_alloc.h"
+#include "controllers/transaction_controller.h"
 #include "rpc/async_rpc_queue.h"
 #include "validation/main_state.h"
 #include "controllers/diagnostics_controller.h"
@@ -574,6 +576,139 @@ int check_rpc_decode_hex_tx_and_parse_hash(void)
     return failures;
 }
 
+static bool rpc_json_int_is(const struct json_value *v, int64_t expected)
+{
+    return v && v->type == JSON_INT && json_get_int(v) == expected;
+}
+
+static bool rpc_sapling_fields(const struct json_value *json, const struct transaction *tx, bool present)
+{
+    const struct json_value *spends = json_get(json, "sapling_spends");
+    const struct json_value *outputs = json_get(json, "sapling_outputs");
+    const struct json_value *balance = json_get(json, "sapling_value_balance_zat");
+    return present ?
+        rpc_json_int_is(spends, (int64_t)tx->num_shielded_spend) &&
+        rpc_json_int_is(outputs, (int64_t)tx->num_shielded_output) &&
+        rpc_json_int_is(balance, tx->value_balance) : !spends && !outputs && !balance;
+}
+
+static bool rpc_sapling_decode_case(const struct transaction *tx, bool present)
+{
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_rawtransaction_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "decoderawtransaction");
+    char hex[8192];
+    size_t length = encode_hex_tx(tx, hex, sizeof hex);
+    struct json_value params = {0}, arg = {0}, result = {0};
+    json_set_array(&params);
+    json_set_str(&arg, hex);
+    bool ok = cmd && length > 0 && length < sizeof hex && json_push_back(&params, &arg) &&
+        cmd->actor(&params, false, &result) && rpc_sapling_fields(&result, tx, present);
+    struct transaction decoded;
+    transaction_init(&decoded);
+    const struct json_value *returned = json_get(&result, "hex");
+    ok = ok && returned && returned->type == JSON_STR &&
+        decode_hex_tx(&decoded, json_get_str(returned)) &&
+        decoded.version == tx->version &&
+        decoded.num_shielded_spend == tx->num_shielded_spend &&
+        decoded.num_shielded_output == tx->num_shielded_output &&
+        decoded.value_balance == tx->value_balance;
+    transaction_free(&decoded);
+    json_free(&result);
+    json_free(&params);
+    json_free(&arg);
+    return ok;
+}
+
+static bool rpc_sapling_getraw_case(struct transaction *tx)
+{
+    struct tx_mempool pool;
+    tx_mempool_init(&pool, 1000);
+    transaction_compute_hash(tx);
+    struct mempool_entry entry;
+    mempool_entry_init(&entry, tx, 0, 1, 0, 1, true, false, 0);
+    bool ok = tx_mempool_add_unchecked(&pool, &tx->hash, &entry);
+    rpc_rawtx_set_state(NULL, &pool, NULL, NULL);
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_rawtransaction_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "getrawtransaction");
+    char hash[65];
+    uint256_get_hex(&tx->hash, hash);
+    struct json_value params = {0}, arg = {0}, verbose = {0}, result = {0};
+    json_set_array(&params);
+    json_set_str(&arg, hash);
+    json_set_int(&verbose, 1);
+    ok = ok && cmd && json_push_back(&params, &arg) && json_push_back(&params, &verbose) &&
+        cmd->actor(&params, false, &result) && rpc_sapling_fields(&result, tx, true);
+    json_free(&result);
+    json_free(&verbose);
+    json_free(&arg);
+    json_free(&params);
+    rpc_rawtx_set_state(NULL, NULL, NULL, NULL);
+    mempool_entry_free(&entry);
+    tx_mempool_free(&pool);
+    return ok;
+}
+
+static bool rpc_sapling_write_failures(const struct transaction *tx)
+{
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_rawtransaction_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "decoderawtransaction");
+    char hex[8192];
+    size_t length = encode_hex_tx(tx, hex, sizeof hex);
+    struct json_value params = {0}, arg = {0};
+    json_set_array(&params);
+    json_set_str(&arg, hex);
+    bool ok = cmd && length > 0 && length < sizeof hex && json_push_back(&params, &arg);
+    /* With no transparent inputs or outputs, tx_to_json writes six keys
+     * before the three Sapling keys. Fail each added write in turn. */
+    for (unsigned n = 7; ok && n <= 9; n++) {
+        struct json_value result = {0};
+        zcl_alloc_fault_fail_nth("json_push_kv_key", n);
+        bool accepted = cmd->actor(&params, false, &result);
+        zcl_alloc_fault_clear();
+        ok = !accepted && result.type == JSON_STR &&
+            !strcmp(json_get_str(&result), "TX rendering failed");
+        json_free(&result);
+    }
+    json_free(&params);
+    json_free(&arg);
+    return ok;
+}
+
+static bool rpc_sapling_json_cases(void)
+{
+    struct transaction tx;
+    transaction_init(&tx);
+    tx.overwintered = true;
+    tx.version = SAPLING_TX_VERSION;
+    tx.version_group_id = SAPLING_VERSION_GROUP_ID;
+    struct output_description outputs[2] = {0};
+    struct spend_description spend = {0};
+    tx.v_shielded_output = outputs;
+    tx.v_shielded_spend = &spend;
+    tx.num_shielded_output = 2;
+    tx.value_balance = -200000;
+    bool ok = rpc_sapling_decode_case(&tx, true) && rpc_sapling_getraw_case(&tx) &&
+        rpc_sapling_write_failures(&tx);
+    tx.num_shielded_output = 0;
+    tx.num_shielded_spend = 1;
+    tx.value_balance = 200000;
+    ok = ok && rpc_sapling_decode_case(&tx, true);
+    tx.num_shielded_spend = 0;
+    tx.value_balance = 0;
+    ok = ok && rpc_sapling_decode_case(&tx, false);
+    tx.overwintered = false;
+    tx.version = 1;
+    tx.version_group_id = 0;
+    ok = ok && rpc_sapling_decode_case(&tx, false);
+    return ok;
+}
+
 int check_rpc_tx_to_json(void)
 {
     int failures = 0;
@@ -613,6 +748,10 @@ int check_rpc_tx_to_json(void)
         transaction_free(&tx);
     }
 
+    if (!rpc_sapling_json_cases()) {
+        printf("FAIL (Sapling RPC fields)\n");
+        failures++;
+    }
     return failures;
 }
 
