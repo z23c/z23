@@ -133,6 +133,8 @@ static void proof_emit_status(struct zcl_command_reply *reply,
                            "zcl.dev_proof_status.v1");
     (void)json_push_kv_str(&reply->data, "status",
                            zcl_dev_proof_state_name(status->state));
+    (void)json_push_kv_str(&reply->data, "proof_attempt_id",
+                           status->proof_attempt_id[0] ? status->proof_attempt_id : "unknown");
     if (status->root[0])
         (void)json_push_kv_str(&reply->data, "root", status->root);
     if (status->local_commit[0])

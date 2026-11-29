@@ -4230,6 +4230,123 @@ static bool ic_binding_settle(const char *root, char attempt[4096])
         ic_failure_record_base, attempt, ic_failure_record_reason);
 }
 
+extern bool zcl_dev_proof_test_attempt_id_valid(const char *id);
+
+static bool ic_attempt_record(const char *attempt, char line[512], char id[65])
+{
+    char path[4300], leaf[192], local[65], base[65];
+    if (snprintf(path, sizeof(path), "%s/phases.txt", attempt) >= (int)sizeof(path))
+        return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fgets(line, 512, f) != NULL;
+    if (fclose(f) != 0) ok = false;
+    int end = 0;
+    return ok && sscanf(line, "step=attempt proof_attempt_id=%64s attempt=%191s local=%64s base=%64s%n",
+        id, leaf, local, base, &end) == 4 && strcmp(line + end, "\n") == 0 &&
+        zcl_dev_proof_test_attempt_id_valid(id) && strrchr(attempt, '/') &&
+        strcmp(leaf, strrchr(attempt, '/') + 1) == 0 &&
+        strcmp(local, ic_failure_record_local) == 0 &&
+        strcmp(base, ic_failure_record_base) == 0;
+}
+
+static bool ic_attempt_status_id(const char *root, const char *expected)
+{
+    struct zcl_dev_proof_status status = {0};
+    if (!zcl_dev_proof_status_read(root, ic_failure_record_local, ic_failure_record_base, &status))
+        return false;
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.dev_proof_status.v1");
+    zcl_dev_proof_status_conclude(&reply, &status);
+    const char *got = json_get_str(json_get(&reply.data, "proof_attempt_id"));
+    bool ok = got && strcmp(got, expected) == 0;
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
+static int test_ic_proof_attempt_id(void)
+{
+    int failures = 0;
+    TEST("proof attempt ID: first record binds pair and settled status") {
+        char root[4096], attempt[4096], line[512], id[65], lease[512], body[512], path[4096];
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "attempt_id");
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, sizeof(attempt)));
+        ASSERT(ic_attempt_record(attempt, line, id));
+        printf("proof-attempt-ID record: %s", line);
+        ASSERT(snprintf(lease, sizeof(lease), ".cache/zcl-dev-proof/leases/%s-%s.lease",
+            ic_failure_record_local, ic_failure_record_base) < (int)sizeof(lease));
+        ASSERT(snprintf(body, sizeof(body), "%s %ld %lld %s\n",
+            strrchr(attempt, '/') + 1, (long)getpid(), (long long)time(NULL), id) < (int)sizeof(body));
+        ASSERT(ic_proof_private_write(root, lease, body));
+        ASSERT(ic_attempt_status_id(root, id));
+        ASSERT(snprintf(path, sizeof(path), "%s/%s", root, lease) < (int)sizeof(path));
+        ASSERT(unlink(path) == 0);
+        ASSERT(zcl_dev_proof_test_failure_attempt_settle(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, ic_failure_record_reason));
+        ASSERT(ic_attempt_status_id(root, id));
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, sizeof(attempt)));
+        ASSERT(ic_attempt_record(attempt, line, id));
+        ASSERT(zcl_dev_proof_test_failure_attempt_settle(root, ic_failure_record_local,
+            ic_failure_record_base, attempt, "proof_producer_source_mismatch"));
+        ASSERT(ic_attempt_status_id(root, id));
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_proof_attempt_retry(void)
+{
+    int failures = 0;
+    TEST("proof attempt RETRY: same pair gets distinct identities") {
+        char root[4096], a[4096], b[4096], line[512], first[65], second[65];
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "attempt_retry");
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, a, sizeof(a)));
+        ASSERT(zcl_dev_proof_test_failure_attempt_prepare(root, ic_failure_record_local,
+            ic_failure_record_base, b, sizeof(b)));
+        ASSERT(ic_attempt_record(a, line, first) && ic_attempt_record(b, line, second));
+        ASSERT(strcmp(a, b) != 0 && strcmp(first, second) != 0);
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_proof_attempt_legacy(void)
+{
+    int failures = 0;
+    TEST("proof attempt LEGACY: unbound archive reports unknown") {
+        char root[4096], attempt[4096];
+        test_make_tmpdir(root, sizeof(root), "impact_composition", "attempt_legacy");
+        ASSERT(ic_history_fixture(root, "legacy", "child_proof_failed_exit_2", attempt));
+        ASSERT(ic_proof_private_write(root,
+            ".cache/zcl-dev-proof/1111111111111111111111111111111111111111-2222222222222222222222222222222222222222.failed",
+            "child_proof_failed_exit_2"));
+        ASSERT(ic_attempt_status_id(root, "unknown"));
+        ASSERT(test_rm_rf_recursive(root) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ic_proof_attempt_format(void)
+{
+    int failures = 0;
+    TEST("proof attempt FORMAT: uppercase short and nonhex are rejected") {
+        char id[65];
+        memset(id, 'a', 64); id[64] = 0;
+        ASSERT(zcl_dev_proof_test_attempt_id_valid(id));
+        id[0] = 'A'; ASSERT(!zcl_dev_proof_test_attempt_id_valid(id));
+        id[0] = 'g'; ASSERT(!zcl_dev_proof_test_attempt_id_valid(id));
+        id[0] = 'a'; id[63] = 0; ASSERT(!zcl_dev_proof_test_attempt_id_valid(id));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_ic_proof_binding_attempts(void)
 {
     int failures = 0;
@@ -18783,6 +18900,10 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_proof_failure_history();
     failures += test_ic_proof_failure_history_refusals();
     failures += test_ic_proof_failure_history_classes();
+    failures += test_ic_proof_attempt_id();
+    failures += test_ic_proof_attempt_retry();
+    failures += test_ic_proof_attempt_legacy();
+    failures += test_ic_proof_attempt_format();
     failures += test_ic_proof_binding_attempts();
     failures += test_ic_proof_binding_refusals();
     failures += test_ic_proof_binding_shape();

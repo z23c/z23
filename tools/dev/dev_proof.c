@@ -31,6 +31,7 @@
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "codeindex/codeindex.h"
+#include "crypto/random_secret.h"
 #include "json/json.h"
 #include "platform/directory_compat.h"
 #include "platform/disk_space.h"
@@ -122,6 +123,7 @@ struct proof_paths {
     char test_needs_log[PATH_MAX];
     char attempt[PATH_MAX];
     char attempt_token[192];
+    char proof_attempt_id[65];
     char phases[PATH_MAX];
     int64_t attempt_worker;
     char warmstart[PATH_MAX];
@@ -718,6 +720,8 @@ static bool dp_paths_log_files(struct proof_paths *out)
 static bool proof_paths_fill(const char *repo_root, const char *local,
                              const char *base, struct proof_paths *out)
 {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
     return dp_paths_root(repo_root, local, base, out) &&
            dp_paths_state_dirs(out) &&
            dp_paths_pair_files(out, local, base) &&
@@ -1033,6 +1037,57 @@ static bool proof_private_regular(const char *path)
            !S_ISLNK(st.st_mode) && (st.st_mode & (S_IWGRP | S_IWOTH)) == 0;
 }
 
+static bool proof_live_private_dir(const char *path);
+
+static bool proof_attempt_id_valid(const char *id)
+{
+    if (!id || strlen(id) != 64) return false;
+    for (size_t i = 0; i < 64; ++i)
+        if (!((id[i] >= '0' && id[i] <= '9') ||
+              (id[i] >= 'a' && id[i] <= 'f'))) return false;
+    return true;
+}
+
+#if defined(ZCL_TESTING)
+bool zcl_dev_proof_test_attempt_id_valid(const char *id)
+{
+    return proof_attempt_id_valid(id);
+}
+#endif
+
+static bool proof_attempt_id_parse(const struct proof_paths *paths, const char *leaf,
+                                   const char *line, char id[65])
+{
+    char got_id[65], got_leaf[192], local[65], base[65], key[132];
+    int end = 0;
+    if (sscanf(line, "step=attempt proof_attempt_id=%64s attempt=%191s local=%64s base=%64s%n",
+               got_id, got_leaf, local, base, &end) != 4 ||
+        strcmp(line + end, "\n") || !proof_attempt_id_valid(got_id) ||
+        strcmp(got_leaf, leaf) || !proof_oid_text(local) || !proof_oid_text(base) ||
+        snprintf(key, sizeof(key), "%s-%s", local, base) >= (int)sizeof(key) ||
+        strcmp(key, paths->key)) return false;
+    memcpy(id, got_id, 65);
+    return true;
+}
+
+/* The first line binds the identity to the actual leaf and pair, not a
+ * copied directory or a legacy phases file. */
+static bool proof_attempt_id_read(const struct proof_paths *paths,
+                                  const char *leaf, char id[65])
+{
+    char path[PATH_MAX], line[512];
+    if (!proof_live_private_dir(paths->attempts) ||
+        snprintf(path, sizeof(path), "%s/%s", paths->attempts, leaf) >= (int)sizeof(path) ||
+        !proof_live_private_dir(path) ||
+        snprintf(path, sizeof(path), "%s/%s/phases.txt", paths->attempts, leaf) >= (int)sizeof(path) ||
+        !proof_private_regular(path)) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    bool ok = fgets(line, sizeof(line), f) != NULL;
+    if (fclose(f) != 0) ok = false;
+    return ok && proof_attempt_id_parse(paths, leaf, line, id);
+}
+
 static bool proof_lease_read(const char *path, char *token, size_t token_len,
                              int64_t *pid_out, int64_t *started_out)
 {
@@ -1092,10 +1147,26 @@ static bool proof_live_log_path(const struct proof_paths *paths, const char *tok
         proof_live_private_dir(logs);
 }
 
+static bool proof_lease_attempt_id(const struct proof_paths *paths, const char *token,
+                                   int64_t pid, int64_t started, char id[65])
+{
+    char text[384], parsed[192], candidate[65], extra;
+    long long read_pid, read_started;
+    if (!proof_private_regular(paths->lease) ||
+        !proof_read_text(paths->lease, text, sizeof(text)) ||
+        sscanf(text, "%191s %lld %lld %64s %c", parsed, &read_pid, &read_started,
+               candidate, &extra) != 4 || strcmp(parsed, token) ||
+        read_pid != pid || read_started != started || !proof_attempt_id_valid(candidate))
+        return false;
+    memcpy(id, candidate, 65);
+    return true;
+}
+
 static void proof_live_logs(const struct proof_paths *paths, bool leased, int64_t pid,
-                            int64_t started, char *out, size_t out_len)
+                            int64_t started, char *out, size_t out_len, char id[65])
 {
     char token[192], again[192], logs[PATH_MAX];
+    char first_id[65] = {0}, second_id[65] = {0};
     int64_t current_pid, current_started, next_pid, next_started;
     if (!leased || !proof_lease_read(paths->lease, token, sizeof(token), &current_pid, &current_started) ||
         current_pid != pid || current_started != started || !proof_live_log_path(paths, token, logs) ||
@@ -1103,6 +1174,10 @@ static void proof_live_logs(const struct proof_paths *paths, bool leased, int64_
         next_pid != pid || next_started != started || strcmp(token, again) ||
         strlen(logs) >= out_len) return;
     (void)snprintf(out, out_len, "%s", logs);
+    if (proof_lease_attempt_id(paths, token, pid, started, first_id) &&
+        proof_lease_attempt_id(paths, token, pid, started, second_id) &&
+        strcmp(first_id, second_id) == 0)
+        memcpy(id, first_id, 65);
 }
 
 /* A request file is exactly five lines: the schema, the two commit ids, and
@@ -1330,7 +1405,7 @@ static void hash_text(const char *domain, const void *text, size_t text_len,
                        uint8_t out[32]);
 
 static void dp_failure_identity_read(const struct proof_paths *paths, const uint8_t *bytes, size_t size,
-    struct zcl_dev_proof_failure_identity *out)
+    struct zcl_dev_proof_failure_identity *out, bool no_verdict)
 {
     uint8_t digest[32]; size_t payload;
     char leaf[144], request[65], archive[65], canonical[4096], key[132];
@@ -1338,7 +1413,8 @@ static void dp_failure_identity_read(const struct proof_paths *paths, const uint
     if (zcl_dev_proof_failure_binding_decode((const char *)bytes, size, leaf, request, &payload) != 1 ||
         !platform_directory_canonical_real(paths->root, canonical, sizeof(canonical)) ||
         !zcl_dev_proof_history_failure_read(canonical, leaf, &row) || !row.attempt_binding_valid ||
-        row.classification != ZCL_PROOF_HISTORY_FAILURE) return;
+        row.classification != (no_verdict ? ZCL_PROOF_HISTORY_NO_VERDICT :
+                                          ZCL_PROOF_HISTORY_FAILURE)) return;
     (void)snprintf(key, sizeof(key), "%s-%s", row.local, row.base);
     if (strcmp(key, paths->key) || strcmp(request, row.request_sha3)) return;
     hash_text("zcl.dev_proof_failure_recorded.failure.v1", bytes, size, digest);
@@ -1373,8 +1449,12 @@ static bool dp_failure_status_read(const struct proof_paths *paths,
     if (!dp_failure_snapshot_parse(record, size, out)) return false;
     out->state = dp_failure_no_verdict(out->detail)
         ? ZCL_DEV_PROOF_STATE_NO_VERDICT : ZCL_DEV_PROOF_STATE_FAILED;
-    if (out->state == ZCL_DEV_PROOF_STATE_FAILED)
-        dp_failure_identity_read(paths, bytes, size, &out->failure_identity);
+    struct zcl_dev_proof_failure_identity identity = {0};
+    dp_failure_identity_read(paths, bytes, size, &identity,
+                             out->state == ZCL_DEV_PROOF_STATE_NO_VERDICT);
+    if (out->state == ZCL_DEV_PROOF_STATE_FAILED) out->failure_identity = identity;
+    if (identity.valid)
+        (void)proof_attempt_id_read(paths, identity.attempt, out->proof_attempt_id);
     (void)proof_failure_attempt_logs(paths, out->log_dir,
                                      sizeof(out->log_dir), NULL);
     return true;
@@ -1437,7 +1517,8 @@ static bool proof_status_read_platform(const char *repo_root,
         out->eta_ms = elapsed_ms < ceiling_ms ? ceiling_ms - elapsed_ms : 0;
         (void)snprintf(out->detail, sizeof(out->detail), "%s",
                        "background_verification_running");
-        proof_live_logs(&paths, leased, pid, started, out->log_dir, sizeof(out->log_dir));
+        proof_live_logs(&paths, leased, pid, started, out->log_dir, sizeof(out->log_dir),
+                        out->proof_attempt_id);
         return true;
     }
     if (proof_request_matches_pair(paths.request, local, base)) {
@@ -1566,6 +1647,31 @@ static bool proof_attempt_log_paths(struct proof_paths *attempt)
                (int)sizeof(attempt->test_needs_log);
 }
 
+static bool proof_attempt_id_create(struct proof_paths *paths)
+{
+    uint8_t secret[16], digest[32];
+    const char *dash = strchr(paths->key, '-');
+    if (!dash || !zcl_random_secret_bytes(secret, sizeof(secret), "proof_attempt_id")) {
+        fprintf(stderr, "proof attempt: entropy unavailable for %s\n", paths->attempt);
+        return false;
+    }
+    hash_text("zcl.dev_proof.attempt.v1", secret, sizeof(secret), digest);
+    memset(secret, 0, sizeof(secret));
+    zcl_hex_encode(digest, sizeof(digest), paths->proof_attempt_id);
+    char line[512];
+    int n = snprintf(line, sizeof(line),
+        "step=attempt proof_attempt_id=%s attempt=%s local=%.*s base=%s\n",
+        paths->proof_attempt_id, paths->attempt_token, (int)(dash - paths->key),
+        paths->key, dash + 1);
+    if (n <= 0 || n >= (int)sizeof(line) ||
+        !write_atomic(paths->phases, line, (size_t)n, 0600) ||
+        !platform_private_parent_flush(paths->attempt)) {
+        fprintf(stderr, "proof attempt: identity record write failed for %s\n", paths->attempt);
+        return false;
+    }
+    return true;
+}
+
 static bool proof_attempt_paths_prepare(const struct proof_paths *pair,
                                         struct proof_paths *attempt)
 {
@@ -1594,16 +1700,18 @@ static bool proof_attempt_paths_prepare(const struct proof_paths *pair,
                  attempt->attempt) >= (int)sizeof(attempt->phases) ||
         !platform_private_directory_ensure(attempt->logs))
         return false;
-    return true;
+    return proof_attempt_id_create(attempt);
 }
 
 static bool proof_lease_publish(const struct proof_paths *paths)
 {
     char body[320];
     int n = paths
-        ? snprintf(body, sizeof(body), "%s %ld %lld\n",
+        ? snprintf(body, sizeof(body), "%s %ld %lld%s%s\n",
                    paths->attempt_token, (long)paths->attempt_worker,
-                   (long long)platform_time_wall_unix())
+                   (long long)platform_time_wall_unix(),
+                   proof_attempt_id_valid(paths->proof_attempt_id) ? " " : "",
+                   proof_attempt_id_valid(paths->proof_attempt_id) ? paths->proof_attempt_id : "")
         : -1;
     return n > 0 && n < (int)sizeof(body) &&
            write_atomic(paths->lease, body, (size_t)n, 0600);
@@ -16120,6 +16228,7 @@ static bool dp_test_failure_attempt_fill(const char *root, const char *local,
     const char *leaf = strrchr(directory, '/') + 1;
     (void)snprintf(paths->attempt_token, sizeof(paths->attempt_token), "%s", leaf);
     paths->attempt_worker = (int64_t)getpid();
+    (void)proof_attempt_id_read(paths, paths->attempt_token, paths->proof_attempt_id);
     return snprintf(paths->logs, sizeof(paths->logs), "%s/logs", directory) < (int)sizeof(paths->logs) &&
            snprintf(paths->phases, sizeof(paths->phases), "%s/phases.txt", directory) < (int)sizeof(paths->phases) &&
            proof_attempt_log_paths(paths);

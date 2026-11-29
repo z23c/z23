@@ -128,6 +128,7 @@ struct zcl_dev_proof_status {
     char root[4096];
     char local_commit[65];
     char remote_base[65];
+    char proof_attempt_id[65];
     char receipt_path[4096];
     char log_dir[4096];
     char detail[256];
