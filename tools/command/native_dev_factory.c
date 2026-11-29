@@ -1552,22 +1552,37 @@ struct fac_att {
     char key[64];
     bool real;
     bool early_failure;
-    int64_t test_ms, cpu_ms, lock_ms;
+    bool cpu_known;
+    int64_t test_ms, lock_ms;
+    double cpu_ms;
 };
 
 struct fac_group {
     char key[64];
-    int64_t n, test_ms, cpu_ms, lock_max, lock_sum;
+    int64_t n, cpu_unknown, test_ms, lock_max, lock_sum;
+    double cpu_ms;
 };
 
 struct fac_phase_ctx {
     bool saw_test, saw_lint;
-    int64_t test_ms, cpu_ms, lock_ms;
+    bool self_known, children_known;
+    int64_t test_ms, self_ms, children_ms, lock_ms;
 };
 
 static int64_t fac_token_int(const char *tok)
 {
     return (int64_t)strtoll(tok, NULL, 10);
+}
+
+static bool fac_cpu_token(const char *tok, int64_t *out)
+{
+    char *end;
+    errno = 0;
+    long long value = strtoll(tok, &end, 10);
+    if (end == tok || *end != '\0' || errno == ERANGE || value < 0)
+        return false;
+    *out = (int64_t)value;
+    return true;
 }
 
 /* One key=value token of a phases line. */
@@ -1578,8 +1593,10 @@ static void fac_phase_token(const char *tok, bool is_test,
         p->test_ms = fac_token_int(tok + 11);
     else if (strncmp(tok, "lint_wall_ms=", 13) == 0)
         p->saw_lint = true;
+    else if (strncmp(tok, "proof_cpu_self_ms=", 18) == 0)
+        p->self_known = fac_cpu_token(tok + 18, &p->self_ms);
     else if (strncmp(tok, "proof_cpu_children_ms=", 22) == 0)
-        p->cpu_ms = fac_token_int(tok + 22);
+        p->children_known = fac_cpu_token(tok + 22, &p->children_ms);
     else if (strncmp(tok, "queue_lock_wait_ms=", 19) == 0)
         p->lock_ms = fac_token_int(tok + 19);
 }
@@ -1690,7 +1707,8 @@ static void fac_read_attempt(const char *dir, const char *name,
             failure.classification == ZCL_PROOF_HISTORY_FAILURE;
     }
     a->test_ms = p.test_ms;
-    a->cpu_ms = p.cpu_ms;
+    a->cpu_known = p.self_known && p.children_known;
+    a->cpu_ms = (double)p.self_ms + (double)p.children_ms;
     a->lock_ms = p.lock_ms;
     if (a->real)
         fac_selection(adir, a->key);
@@ -1777,8 +1795,13 @@ static void fac_group_emit(const struct fac_group *g, struct json_value *arr)
     (void)json_push_kv_int(&row, "n", g->n);
     (void)json_push_kv_real(&row, "avg_test_s",
                             (double)g->test_ms / 1000.0 / (double)g->n);
-    (void)json_push_kv_real(&row, "avg_cpu_h",
-                            (double)g->cpu_ms / 3600000.0 / (double)g->n);
+    if (g->n > g->cpu_unknown)
+        (void)json_push_kv_real(&row, "avg_cpu_h", g->cpu_ms / 3600000.0 /
+                                (double)(g->n - g->cpu_unknown));
+    else
+        fac_push_null(&row, "avg_cpu_h");
+    (void)json_push_kv_int(&row, "cpu_unknown_attempts", g->cpu_unknown);
+    (void)json_push_kv_str(&row, "cpu_scope", "self+children");
     (void)json_push_kv_int(&row, "lock_wait_max_ms", g->lock_max);
     (void)json_push_kv_int(&row, "lock_wait_sum_ms", g->lock_sum);
     (void)json_push_back(arr, &row);
@@ -1801,7 +1824,10 @@ static void fac_attempts_report(struct fac_atts *as, struct json_value *out)
             real++;
             g->n++;
             g->test_ms += a->test_ms;
-            g->cpu_ms += a->cpu_ms;
+            if (a->cpu_known)
+                g->cpu_ms += a->cpu_ms;
+            else
+                g->cpu_unknown++;
             g->lock_sum += a->lock_ms;
             g->lock_max = a->lock_ms > g->lock_max ? a->lock_ms : g->lock_max;
         }

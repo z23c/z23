@@ -269,7 +269,8 @@ static bool dfx_attempts_fixture(const char *root, const char *dir)
         "step=test_shadow_seed elapsed_ms=83432\n"
         "detail=step=test elapsed_ms=19\n"
         "lint_wall_ms=5000\n"
-        "proof_cpu_children_ms=3600000\n"
+        "proof_cpu_self_ms=600000\n"
+        "proof_cpu_children_ms=3000000\n"
         "queue_lock_wait_ms=7000\n";
     dfx_mkdirs(dir);
     dfx_attempt(dir, DFX_NAME_40A "-" DFX_NAME_40B ".s1", real,
@@ -683,6 +684,58 @@ _test_next:;
     return failures;
 }
 
+static int dfx_case_malformed_cpu(const char *base, const char *jobs,
+                                  const char *land, const char *att,
+                                  const char *proc)
+{
+    int failures = 0;
+    struct dfx_call c;
+    TEST("factory: MALFORMED CPU counters are unknown") {
+        char dir[700];
+        const struct json_value *by;
+        (void)snprintf(dir, sizeof(dir), "%s/cpu_malformed", base);
+        dfx_attempt(dir, "known", "step=test\nproof_cpu_self_ms=600000\n"
+                    "proof_cpu_children_ms=3000000\n",
+                    "test_selection=exact\n", 0);
+        dfx_attempt(dir, "negative", "step=test\nproof_cpu_self_ms=-1\n"
+                    "proof_cpu_children_ms=7200000\n",
+                    "test_selection=exact\n", 0);
+        dfx_attempt(dir, "fraction", "step=test\nproof_cpu_self_ms=1.5\n"
+                    "proof_cpu_children_ms=100\n",
+                    "test_selection=universal reason=malformed\n", 0);
+        dfx_env(jobs, land, dir, proc);
+        dfx_run(&c, 48);
+        ASSERT(dfx_ok(&c));
+        by = dfx_at(&c, "proof_attempts.by_selection");
+        ASSERT(by && json_size(by) == 2);
+        for (size_t i = 0; i < json_size(by); i++) {
+            const struct json_value *row = json_at(by, i);
+            const struct json_value *unknown = json_get(row, "cpu_unknown_attempts");
+            const char *key = json_get_str(json_get(row, "key"));
+            ASSERT(key != NULL);
+            ASSERT(unknown && unknown->type == JSON_INT);
+            ASSERT_EQ((int)json_get_int(unknown), 1);
+            ASSERT_STR_EQ(json_get_str(json_get(row, "cpu_scope")), "self+children");
+            if (strcmp(key, "exact") == 0) {
+                ASSERT_EQ((int)json_get_int(json_get(row, "n")), 2);
+                ASSERT(json_get_real(json_get(row, "avg_cpu_h")) > 0.99);
+                ASSERT(json_get_real(json_get(row, "avg_cpu_h")) < 1.01);
+            } else {
+                ASSERT_STR_EQ(key, "universal:malformed");
+                ASSERT_EQ((int)json_get_int(json_get(row, "n")), 1);
+                ASSERT(json_get(row, "avg_cpu_h") &&
+                       json_get(row, "avg_cpu_h")->type == JSON_NULL);
+            }
+        }
+        dfx_end(&c);
+        dfx_env(jobs, land, att, proc);
+        PASS();
+    }
+
+_test_next:;
+    return failures;
+}
+
 int test_dev_factory(void);
 int test_dev_factory(void)
 {
@@ -816,8 +869,39 @@ int test_dev_factory(void)
             ASSERT(json_get_real(json_get(row, "avg_test_s")) < 120.01);
             ASSERT(json_get_real(json_get(row, "avg_cpu_h")) > 0.99);
             ASSERT(json_get_real(json_get(row, "avg_cpu_h")) < 1.01);
+            ASSERT_EQ((int)json_get_int(json_get(row, "cpu_unknown_attempts")), 0);
+            ASSERT_STR_EQ(json_get_str(json_get(row, "cpu_scope")), "self+children");
         }
         dfx_end(&c);
+        PASS();
+    }
+
+    TEST("factory: UNKNOWN CPU attempt is excluded from the mean") {
+        char dir[700];
+        const struct json_value *by, *row, *unknown;
+        (void)snprintf(dir, sizeof(dir), "%s/cpu_missing", base);
+        dfx_attempt(dir, "known", "step=test\nproof_cpu_self_ms=600000\n"
+                    "proof_cpu_children_ms=3000000\n",
+                    "test_selection=exact\n", 0);
+        dfx_attempt(dir, "missing", "step=test\nproof_cpu_children_ms=7200000\n",
+                    "test_selection=exact\n", 0);
+        dfx_env(jobs, land, dir, proc);
+        dfx_run(&c, 48);
+        ASSERT(dfx_ok(&c));
+        by = dfx_at(&c, "proof_attempts.by_selection");
+        ASSERT(by && json_size(by) == 1);
+        row = json_at(by, 0);
+        ASSERT_EQ((int)json_get_int(json_get(row, "n")), 2);
+        unknown = json_get(row, "cpu_unknown_attempts");
+        ASSERT(unknown && unknown->type == JSON_INT);
+        ASSERT_EQ((int)json_get_int(unknown), 1);
+        ASSERT_STR_EQ(json_get_str(json_get(row, "cpu_scope")), "self+children");
+        ASSERT(json_get(row, "avg_cpu_h") &&
+               json_get(row, "avg_cpu_h")->type == JSON_REAL);
+        ASSERT(json_get_real(json_get(row, "avg_cpu_h")) > 0.99);
+        ASSERT(json_get_real(json_get(row, "avg_cpu_h")) < 1.01);
+        dfx_end(&c);
+        dfx_env(jobs, land, att, proc);
         PASS();
     }
 
@@ -1117,6 +1201,7 @@ int test_dev_factory(void)
         PASS();
     }
 
+    failures += dfx_case_malformed_cpu(base, jobs, land, att, proc);
     failures += dfx_case_capability_details(base, jobs, land, att, proc, now);
     failures += dfx_case_dispatch_cpu(base, jobs, land, proc);
     failures += dfx_case_dispatch_sources(base, jobs, land, proc);
