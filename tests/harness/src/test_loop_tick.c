@@ -1340,8 +1340,8 @@ static int case_tick_wrong_submit_tip(void)
     if (!lt_setup(&e, "twrongtip", &c, "run", "claude-haiku")) return 1;
     snprintf(fault, sizeof(fault), "%s/submit.wrong_tip", e.d);
     if (!lt_wf(fault, "1")) return 1;
-    LT_CHECK("an admitted sequence with another offered tip stays unconfirmed",
-             lt_tick(&e, NULL, NULL, NULL, 0) == 1 &&
+    LT_CHECK("a scheduled tick holds when the admitted sequence names another tip",
+             lt_tick(&e, NULL, NULL, NULL, 0) == 0 &&
              lt_file_has(&e, "state/loop-t1.HOLD", "inspect the queue") &&
              !lt_file_has(&e, "state/tick.log", "submitted loop-t1 as #7"));
     return failures;

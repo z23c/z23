@@ -1179,14 +1179,15 @@ static bool dl_parse_row(const char *line, struct dl_row *r)
     if (!line || !*line || !r) return false;
     struct json_value doc = {0};
     struct dl_row_prefix prefix = {0};
-    bool ok = json_read(&doc, line, strlen(line)) && dl_row_json_ok(&doc, &prefix);
+    size_t length = strlen(line);
+    bool ok = json_read(&doc, line, length) && dl_row_json_ok(&doc, &prefix);
     if (ok && json_get(&doc, "engine_attempts_json")) {
         ok = dl_parse_engine_row(&doc, r, &prefix);
         json_free(&doc);
         return ok;
     }
     json_free(&doc);
-    return ok && dl_parse_row_fields(line, r, &prefix);
+    return ok && length < DL_LEGACY_LINE_CAP && dl_parse_row_fields(line, r, &prefix);
 }
 
 static bool dl_escape_proof_fields(const struct dl_row *r,
@@ -1246,11 +1247,13 @@ static const char *dl_hold_literal(bool hold)
     return hold ? "true" : "false";
 }
 
-static bool dl_row_encoding_start(const struct dl_row *r, char *row, size_t cap,
+static bool dl_row_encoding_start(const struct dl_row *r, char *row, size_t *cap,
                                    char out[40], char *engine_member, size_t engine_cap)
 {
-    if (!r || !row || cap == 0) return false;
+    if (!r || !row || *cap == 0) return false;
     if (!dl_engine_refs_member(r->engine_refs, engine_member, engine_cap)) return false;
+    size_t row_cap = DL_LEGACY_LINE_CAP + strlen(engine_member);
+    if (*cap > row_cap) *cap = row_cap;
     int n = r->publication_hold
         ? snprintf(out, 40, "\"held:%lld\"", r->priority_seq)
         : snprintf(out, 40, "%lld", r->priority_seq);
@@ -1309,7 +1312,7 @@ static bool dl_encode_row(const struct dl_row *r, char *out, size_t cap,
     int w;
     char landed_at[40];
     char priority[40];
-    if (!dl_row_encoding_start(r, out, cap, priority, engine_member, sizeof(engine_member)) ||
+    if (!dl_row_encoding_start(r, out, &cap, priority, engine_member, sizeof(engine_member)) ||
         !dl_landed_at_member(r, landed_at, sizeof(landed_at)))
         return false;
     if (!dl_escape_start_fields(r, e_ts, e_tip, e_wt, e_note, e_state,
@@ -2164,15 +2167,20 @@ struct dl_history_reader {
 static bool dl_history_record(struct dl_history_reader *r)
 {
     if (!r->used) return true;
-    r->line[r->used] = '\0';
+    size_t length = r->used;
+    r->line[length] = '\0';
     r->used = 0;
     if (++r->record > DL_HISTORY_RECORDS_MAX) {
         errno = EFBIG;
         return false;
     }
     struct dl_row row;
-    if (!dl_parse_row(r->line, &row) ||
-        strcmp(row.state, "queued") == 0 ||
+    bool parsed = dl_parse_row(r->line, &row);
+    if (length >= DL_LEGACY_LINE_CAP && !parsed) {
+        errno = EFBIG;
+        return false;
+    }
+    if (!parsed || strcmp(row.state, "queued") == 0 ||
         strcmp(row.state, "inflight") == 0) {
         errno = EINVAL;
         return false;
@@ -2271,7 +2279,7 @@ static enum dl_history_result dl_history_stream(
     }
     if (reader->used) {
         reader->record++;
-        errno = EINVAL;
+        errno = reader->used >= DL_LEGACY_LINE_CAP ? EFBIG : EINVAL;
         return DL_HISTORY_FAILED;
     }
     return dl_history_snapshot_result(file, &before);

@@ -1432,6 +1432,14 @@ static bool cr_object_array_ok(const struct zcl_command_input_descriptor *d,
     return true;
 }
 
+static bool cr_descriptor_array_ok(const char *key, const struct json_value *value,
+                                   const struct zcl_command_input_descriptor *d)
+{
+    if (d->object_items) return cr_object_array_ok(d, value);
+    bool ok = false;
+    return cr_match_files(key, value, &ok) && ok;
+}
+
 static bool cr_descriptor_value_ok(const char *key,
                                     const struct json_value *value,
                                     const struct zcl_command_input_descriptor *d)
@@ -1447,11 +1455,8 @@ static bool cr_descriptor_value_ok(const char *key,
         return cr_int_range(value, d->minimum, d->maximum);
     if (d->type == JSON_BOOL)
         return value->type == JSON_BOOL;
-    if (d->type == JSON_ARR) {
-        if (d->object_items) return cr_object_array_ok(d, value);
-        bool ok = false;
-        return cr_match_files(key, value, &ok) && ok;
-    }
+    if (d->type == JSON_ARR)
+        return cr_descriptor_array_ok(key, value, d);
     return cr_default_string(key, value);
 }
 
