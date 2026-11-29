@@ -625,6 +625,29 @@ static bool worktree_prepare(const struct unit_opts *o, char *out, size_t out_le
     return true;
 }
 
+/* Record the committed base before dispatch. An empty prefix proves that
+ * Git resolved the supplied directory as the worktree root. */
+static bool worktree_start_head(const char *dir, char head[41])
+{
+    const char *const argv[] = { "git", "-C", dir, "rev-parse", "--show-prefix",
+                                 "--verify", "HEAD^{commit}", NULL };
+    char buf[48] = {0};
+    struct zcl_spawn_binary_observation ob = {0};
+    struct zcl_result r = zcl_spawn_capture_binary(argv, buf, sizeof(buf) - 1, 10000, &ob);
+    if (!r.ok || !ob.eof || !ob.exit_observed || ob.exit_code || ob.timed_out || ob.overflow)
+        return false;
+    size_t eol = (buf[0] == '\r') ? 2 : 1;
+    if (ob.output_len != 40 + 2 * eol || buf[eol - 1] != '\n' ||
+        memcmp(buf, buf + eol + 40, eol) != 0)
+        return false;
+    buf[eol + 40] = '\0';
+    uint8_t oid[20];
+    if (!zcl_hex_decode_lower(buf + eol, oid, sizeof oid))
+        return false;
+    memcpy(head, buf + eol, 41);
+    return true;
+}
+
 /* How many changed paths the unit actually changed. This is measured from the
  * worktree, not claimed by the engine; status failure is unknown, not zero. */
 static bool worktree_changed_files(const char *dir, size_t *count_out)
@@ -2639,6 +2662,7 @@ static bool append_unit_receipt(const struct unit_opts *o,
                                 int http_status,
                                 enum engine_verdict verdict,
                                 const char *task_sha3,
+                                const char *start_head,
                                 const struct invocation_log *invocations)
 {
     if (!o->state_dir || !o->state_dir[0])
@@ -2676,7 +2700,7 @@ static bool append_unit_receipt(const struct unit_opts *o,
         .proof_ms = proof_latency_ms,
         .wall_ms = dispatch_latency_ms + proof_latency_ms,
         .http_status = http_status,
-        .worktree_head = NULL,
+        .worktree_head = start_head[0] ? start_head : NULL,
         .outcome = unit_receipt_outcome(g, verdict, attempts, files_changed,
                                         files_changed_known),
     };
@@ -2717,6 +2741,7 @@ static bool receipt_plan_fits(const struct unit_opts *o,
     }
     const struct engine_receipt plan = {
         .ts = INT64_MAX,
+        .worktree_head = "ffffffffffffffffffffffffffffffffffffffff",
         .engine = v->id,
         .attempt_id = o->attempt_id,
         .requested_model = o->model ? o->model
@@ -3196,6 +3221,7 @@ struct unit_run {
     char carried_preamble[2u * ENGINE_STATE_MAX_BYTES + 512u];
     char *prompt;
     char workdir[1024];
+    char start_head[41];
     char turn_state[ENGINE_STATE_MAX_BYTES];
     bool have_turn_state;
     bool state_updated_last;
@@ -3531,6 +3557,8 @@ static int unit_preflight_workspace(struct unit_run *u)
         engine_secret_clear();
         return 2;
     }
+    if (u->o.state_dir && u->o.state_dir[0] && !worktree_start_head(u->workdir, u->start_head))
+        LOG_WARN("engine_unit", "worktree start commit unavailable for the attempt receipt");
     return -1;
 }
 
@@ -4175,7 +4203,7 @@ static int unit_finish(struct unit_run *u)
         u->dr.dispatch_latency_ms,
         u->proof_latency_ms,
         u->cumulative_proof_ms, unit_elapsed_ms, u->dr.http_status,
-        u->verdict, u->task_sha3_hex, &u->invocations);
+        u->verdict, u->task_sha3_hex, u->start_head, &u->invocations);
     if (!durable_receipt)
         engine_emit(stderr,
                     "engine_unit: authoritative invocation receipt was "
