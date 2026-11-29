@@ -21,6 +21,7 @@
 #include "test/test_core.h"
 
 #include "storage/ldb_reader.h"
+#include "../../../engine/modules/storage/src/ldb_reader_internal.h"
 #include "util/file_tree_ops.h"
 #include "util/safe_alloc.h"
 
@@ -33,6 +34,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
 
 /* Large enough to spill past the default 4 MB write buffer, so the
  * fixture ends up with real SSTables AND a populated write-ahead log. */
@@ -858,6 +863,77 @@ static int lr_test_damaged_input(const char *src, const char *dmg)
     return failures;
 }
 
+#if !defined(_WIN32)
+static bool lr_open_mapping(const char *path, struct ldb_file_mapping *mapped)
+{
+    char *err = NULL;
+    bool ok = ldb_map_file(path, mapped, &err);
+    free(err);
+    return ok;
+}
+
+static bool lr_close_mappings(struct ldb_file_mapping *maps, size_t count,
+                              uint8_t first)
+{
+    bool ok = true;
+    for (size_t i = 0; i < count; i++) {
+        if (!maps[i].mapping.data || !maps[i].mapping.size ||
+            maps[i].mapping.data[0] != first) ok = false;
+        ldb_unmap_file(&maps[i]);
+    }
+    return ok;
+}
+
+static bool lr_set_fd_budget(void)
+{
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_max < 32) return false;
+    limit.rlim_cur = 32;
+    return setrlimit(RLIMIT_NOFILE, &limit) == 0;
+}
+
+/* Keep many validated mappings alive with fewer descriptors than mappings. */
+static bool lr_mapping_budget_child(const char *table, const char *empty_path)
+{
+    if (!lr_set_fd_budget()) return false;
+    struct ldb_file_mapping maps[80], empty[80];
+    size_t count = 0, empty_count = 0;
+    bool ok = true;
+    uint8_t first = 0;
+    for (size_t i = 0; i < 80 && ok; i++) {
+        if (!lr_open_mapping(table, &maps[count])) { ok = false; break; }
+        const struct platform_read_mapping *mapped = &maps[count++].mapping;
+        if (!mapped->data || !mapped->size) { ok = false; break; }
+        if (i == 0) first = mapped->data[0];
+        if (!lr_open_mapping(empty_path, &empty[empty_count])) { ok = false; break; }
+        ok = !empty[empty_count].mapping.data && empty[empty_count].mapping.size == 0;
+        empty_count++;
+    }
+    if (!lr_close_mappings(maps, count, first)) ok = false;
+    for (size_t i = 0; i < empty_count; i++) ldb_unmap_file(&empty[i]);
+    return ok && count == 80 && empty_count == 80;
+}
+
+static int lr_test_mapping_budget(const char *dir)
+{
+    char table[600], empty[600];
+    if (!lr_first_with_suffix(dir, ".ldb", table, sizeof(table)) ||
+        snprintf(empty, sizeof(empty), "%s/empty-map-test", dir) >= (int)sizeof(empty))
+        return 1;
+    int fd = open(empty, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) return 1;
+    if (close(fd) != 0) { unlink(empty); return 1; }
+    pid_t pid = fork();
+    if (pid == 0) _exit(lr_mapping_budget_child(table, empty) ? 0 : 1);
+    int status = 0;
+    bool ok = pid > 0 && waitpid(pid, &status, 0) == pid &&
+              WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (unlink(empty) != 0) ok = false;
+    printf("ldb_reader: mappings survive source close under fd budget... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+#endif
+
 int test_ldb_reader(void)
 {
     int failures = lr_test_internal_key_size_bounds();
@@ -884,6 +960,10 @@ int test_ldb_reader(void)
         return failures + 1;
     }
     printf("OK\n");
+
+#if !defined(_WIN32)
+    failures += lr_test_mapping_budget(src);
+#endif
 
     printf("ldb_reader: fixture has both SSTables and a write-ahead log... ");
     {

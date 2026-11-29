@@ -89,6 +89,7 @@ bool ldb_map_file(const char *path, struct ldb_file_mapping *out, char **err)
     if (before.size == 0) {
         /* An empty file maps to nothing; callers treat size 0 explicitly
          * rather than dereferencing a zero-length mapping. */
+        platform_positioned_file_close(&out->file);
         return true;
     }
     if (map_if_stable(out, &before) != 0) {
@@ -97,6 +98,8 @@ bool ldb_map_file(const char *path, struct ldb_file_mapping *out, char **err)
         ldb_unmap_file(out);
         return false;
     }
+    /* The mapped view owns its backing independently of the source handle. */
+    platform_positioned_file_close(&out->file);
     return true;
 }
 
