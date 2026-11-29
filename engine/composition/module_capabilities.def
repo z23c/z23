@@ -260,7 +260,7 @@ ZCL_MODULE_CAPABILITY("engine/jobs/src/tip_finalize_stage_durable.c", CAP_FS_REA
 ZCL_MODULE_CAPABILITY("engine/jobs/src/tip_finalize_stage_observe.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/jobs/src/txindex_projection.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/jobs/src/utxo_apply_created_outputs_prune.c", CAP_FS_READ|CAP_FS_WRITE, "")
-ZCL_MODULE_CAPABILITY("engine/jobs/src/utxo_apply_delta.c", CAP_FS_WRITE, "")
+ZCL_MODULE_CAPABILITY("engine/jobs/src/utxo_apply_delta.c", CAP_FS_READ|CAP_FS_WRITE, "reads delta schema metadata for safe Ironwood coverage invalidation/restoration and writes durable delta state")
 ZCL_MODULE_CAPABILITY("engine/jobs/src/utxo_apply_delta_reorg.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/jobs/src/utxo_apply_delta_repair.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("engine/jobs/src/utxo_apply_delta_undo.c", CAP_FS_READ|CAP_FS_WRITE, "")
