@@ -12,6 +12,7 @@
 
 #include "test/test_dev_land_common.h"
 #include "command/native_dev_land_internal.h"
+#include "platform/time_compat.h"
 #if defined(__linux__)
 #include <poll.h>
 #include <sys/prctl.h>
@@ -25,6 +26,7 @@ extern void zcl_dev_land_lint_helper_for_test(const char *);
 extern size_t dl_group_parse(const char *, char groups[][128], size_t);
 extern bool dl_group_hit(const char *, char groups[][128], size_t);
 extern size_t dl_group_partition(size_t, size_t, const bool [], size_t []);
+extern bool dl_group_test_reap_deadline(long, char *, size_t);
 
 static int test_dev_land_group_parser(void)
 {
@@ -259,6 +261,87 @@ static int test_dev_land_group_untracked(void)
         PASS();
     }
 _test_next:;
+    return failures;
+}
+
+static void dlx_group_fixture_process(int read_fd, int write_fd, pid_t group, char ready)
+{
+    (void)close(read_fd);
+    if (setpgid(0, group) != 0 ||
+        (ready == 'p' && signal(SIGTERM, SIG_IGN) == SIG_ERR) ||
+        write(write_fd, &ready, 1) != 1)
+        _exit(2);
+    for (;;) pause();
+}
+
+static void dlx_group_fixture_reap(pid_t pid)
+{
+    if (pid > 1) {
+        (void)kill(pid, SIGKILL);
+        (void)waitpid(pid, NULL, 0);
+    }
+}
+
+static int test_dev_land_group_unsnapshotted(void)
+{
+    int failures = 0, fds[2] = {-1, -1};
+    pid_t planner = -1, outsider = -1;
+    char line[256], ready;
+    TEST("land: hard cleanup does not signal an unsnapshotted group member") {
+        ASSERT(pipe(fds) == 0);
+        planner = fork();
+        ASSERT(planner >= 0);
+        if (planner == 0)
+            dlx_group_fixture_process(fds[0], fds[1], 0, 'p');
+        struct pollfd p = {.fd = fds[0], .events = POLLIN};
+        ASSERT(poll(&p, 1, 10000) > 0 && read(fds[0], &ready, 1) == 1 && ready == 'p');
+        outsider = fork();
+        ASSERT(outsider >= 0);
+        if (outsider == 0)
+            dlx_group_fixture_process(fds[0], fds[1], planner, 'o');
+        ASSERT(poll(&p, 1, 10000) > 0 && read(fds[0], &ready, 1) == 1 && ready == 'o');
+        (void)dl_group_test_hard(planner, line, sizeof(line));
+        planner = -1;
+        (void)poll(NULL, 0, 200);
+        pid_t seen = waitpid(outsider, NULL, WNOHANG);
+        if (seen == outsider)
+            outsider = -1;
+        ASSERT(seen == 0);
+        PASS();
+    }
+_test_next:;
+    dlx_group_fixture_reap(planner);
+    dlx_group_fixture_reap(outsider);
+    if (fds[0] >= 0) (void)close(fds[0]);
+    if (fds[1] >= 0) (void)close(fds[1]);
+    return failures;
+}
+
+static int test_dev_land_group_reap_deadline(void)
+{
+    int failures = 0, fds[2] = {-1, -1};
+    pid_t planner = -1;
+    char line[256], ready;
+    TEST("land: unreapable planner returns a typed reap timeout") {
+        ASSERT(pipe(fds) == 0);
+        planner = fork();
+        ASSERT(planner >= 0);
+        if (planner == 0)
+            dlx_group_fixture_process(fds[0], fds[1], 0, 'p');
+        struct pollfd p = {.fd = fds[0], .events = POLLIN};
+        ASSERT(poll(&p, 1, 10000) > 0 && read(fds[0], &ready, 1) == 1 && ready == 'p');
+        int64_t start = platform_time_monotonic_us();
+        ASSERT(!dl_group_test_reap_deadline(planner, line, sizeof(line)));
+        int64_t elapsed = platform_time_monotonic_us() - start;
+        printf("[%s elapsed_us=%lld] ", line, (long long)elapsed);
+        ASSERT(strstr(line, "reap_timeout pid=") == line);
+        ASSERT(elapsed >= 50000 && elapsed < 5000000);
+        PASS();
+    }
+_test_next:;
+    dlx_group_fixture_reap(planner);
+    if (fds[0] >= 0) (void)close(fds[0]);
+    if (fds[1] >= 0) (void)close(fds[1]);
     return failures;
 }
 #endif
@@ -561,6 +644,8 @@ int test_dev_land_train_culprit_cases(void)
     failures += test_dev_land_group_hard_cleanup();
     failures += test_dev_land_group_identity_guard();
     failures += test_dev_land_group_untracked();
+    failures += test_dev_land_group_unsnapshotted();
+    failures += test_dev_land_group_reap_deadline();
 #endif
     failures += test_dev_land_train_culprit_drops_named_rows();
     failures += test_dev_land_train_culprit_halves_when_unnamed();

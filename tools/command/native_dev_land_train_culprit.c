@@ -14,6 +14,7 @@
 #include "command/native_dev_land_internal.h"
 #include "command/native_dev_batch_culprit.h"
 #include "command/native_dev_land_main_red.h"
+#include "base/safe_alloc.h"
 #include "dev/dev_proof.h"
 #include "dev/devloop.h"
 #include "platform/time_compat.h"
@@ -200,7 +201,7 @@ static void dl_group_plan_one(int fd, const char *wt, const char *from,
 {
     int64_t start = platform_time_monotonic_us();
     size_t cap = zcl_dev_proof_select_groups_capacity();
-    char *selected = malloc(cap);
+    char *selected = zcl_malloc(cap, "land.group.selector");
     char why[256] = {0};
     struct zcl_dev_proof_range_selection sel = {
         .groups = selected, .groups_size = cap, .route_only = route
@@ -320,7 +321,7 @@ static bool dl_group_guard_kill(const struct dl_group_proc *saved, char *line, s
         (void)snprintf(line, cap, "helper_identity_refused pid=%ld", (long)saved->pid);
         return false;
     }
-    if (kill(saved->group == saved->pid ? -saved->pid : saved->pid, SIGKILL) != 0 &&
+    if (kill(saved->pid, SIGKILL) != 0 &&
         errno != ESRCH) {
         (void)snprintf(line, cap, "helper_signal_failed pid=%ld", (long)saved->pid);
         return false;
@@ -384,26 +385,30 @@ static bool dl_group_wait_children(const struct dl_group_proc children[], size_t
 static bool dl_group_hard(pid_t pid, int wait_ms, char *line, size_t cap)
 {
     struct dl_group_proc children[DL_GROUP_CHILD_MAX];
+    struct dl_group_proc planner;
     size_t n = 0;
+    bool planner_known = dl_group_proc_read(pid, &planner);
     int stopped = dl_group_stop(pid);
     if (stopped < 0) {
         (void)snprintf(line, cap, "helper_after_hard_kill=untracked");
         return false;
     }
-    bool observed = dl_group_children(pid, children, &n);
-    (void)kill(-pid, SIGKILL);
-    (void)kill(pid, SIGKILL);
-    if (!observed) {
-        (void)snprintf(line, cap, "helper_after_hard_kill=untracked");
-        return false;
-    }
-    bool ok = true;
+    bool observed = stopped == 1 && dl_group_children(pid, children, &n);
+    bool ok = observed && planner_known;
     char refused[128] = {0};
     for (size_t i = 0; i < n; i++)
         if (!dl_group_guard_kill(&children[i], refused, sizeof(refused))) {
             fprintf(stderr, "%s\n", refused);
             ok = false;
         }
+    if (planner_known && !dl_group_guard_kill(&planner, refused, sizeof(refused))) {
+        fprintf(stderr, "%s\n", refused);
+        ok = false;
+    }
+    if (!observed) {
+        (void)snprintf(line, cap, "helper_after_hard_kill=untracked");
+        return false;
+    }
     bool gone = dl_group_wait_children(children, n, wait_ms, line, cap);
     if ((!ok || stopped == 0) && gone)
         (void)snprintf(line, cap, "helper_after_hard_kill=untracked");
@@ -413,7 +418,6 @@ static bool dl_group_hard(pid_t pid, int wait_ms, char *line, size_t cap)
 static bool dl_group_hard(pid_t pid, int wait_ms, char *line, size_t cap)
 {
     (void)wait_ms;
-    (void)kill(-pid, SIGKILL);
     (void)kill(pid, SIGKILL);
     (void)snprintf(line, cap, "helper_after_hard_kill=untracked");
     return false;
@@ -447,6 +451,36 @@ static int dl_group_cooperative(pid_t pid, int64_t deadline)
     }
 }
 
+#if defined(ZCL_TESTING)
+static bool dl_group_test_stuck_reap;
+#endif
+
+/* A killed child may remain in kernel sleep. Never turn cleanup into an
+ * unbounded wait; a later owner must handle an unreaped child. */
+static bool dl_group_reap(pid_t pid, int64_t deadline, char *line, size_t cap)
+{
+    for (;;) {
+        pid_t got;
+#if defined(ZCL_TESTING)
+        got = dl_group_test_stuck_reap ? 0 : waitpid(pid, NULL, WNOHANG);
+#else
+        got = waitpid(pid, NULL, WNOHANG);
+#endif
+        if (got == pid || (got < 0 && errno == ECHILD))
+            return true;
+        if (got < 0 && errno != EINTR) {
+            (void)snprintf(line, cap, "reap_failed pid=%ld errno=%d", (long)pid, errno);
+            return false;
+        }
+        int64_t now = platform_time_monotonic_us();
+        if (now <= 0 || now >= deadline) {
+            (void)snprintf(line, cap, "reap_timeout pid=%ld", (long)pid);
+            return false;
+        }
+        (void)poll(NULL, 0, 10);
+    }
+}
+
 static bool dl_group_finish(pid_t pid, int64_t deadline, int wait_ms,
                             char *line, size_t cap)
 {
@@ -459,8 +493,10 @@ static bool dl_group_finish(pid_t pid, int64_t deadline, int wait_ms,
         return false;
     }
     bool cleaned = dl_group_hard(pid, wait_ms, line, cap);
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-    return cleaned;
+    int64_t now = platform_time_monotonic_us();
+    bool reaped = dl_group_reap(pid, now > 0 ? now + (int64_t)wait_ms * 1000 : 0,
+                                line, cap);
+    return cleaned && reaped;
 }
 
 #if defined(ZCL_TESTING)
@@ -504,6 +540,16 @@ bool dl_group_test_hard(long pid, char *line, size_t cap)
 {
     return dl_group_finish((pid_t)pid, platform_time_monotonic_us() + 100000,
                            3000, line, cap);
+}
+
+bool dl_group_test_reap_deadline(long pid, char *line, size_t cap);
+bool dl_group_test_reap_deadline(long pid, char *line, size_t cap)
+{
+    dl_group_test_stuck_reap = true;
+    bool result = dl_group_finish((pid_t)pid, platform_time_monotonic_us(),
+                                  50, line, cap);
+    dl_group_test_stuck_reap = false;
+    return result;
 }
 
 bool dl_group_test_guard(long pid, uint64_t start, long group, char *line, size_t cap)
