@@ -61,7 +61,7 @@ static const char k_cks_dev[] =
     "  while :; do sleep 1; done;;\n"
     "orphan) ( trap '' INT TERM HUP; echo \"$$\" >&\"$CKS_READY_FD\"; while :; do sleep 1; done ) &\n"
     "  wait;;\n"
-    "cold) if [ ! -f cold.marker ]; then : > cold.marker; sleep 3; fi;;\n"
+    "cold) if [ \"$1 $2\" = 'code impact' ] && [ ! -f cold.marker ]; then : > cold.marker; sleep 3; fi;;\n"
     "timeout) exec sleep 3;;\n"
     "esac\n"
     "echo \"answer: $*\"\n";
@@ -282,11 +282,9 @@ static int cks_cases(const struct cks_fx *fx)
     return unlink(path) != 0 || cks_case(fx, &none);
 }
 
-/* The first RUN command of a checkout whose index is stale takes longer than
- * a recipe limit. The fixture sleeps past a 1 second recipe limit on its first
- * call only; the warm-up absorbs that call, so the document is still
- * generated and the gate is clean. Without the warm-up the first recipe times
- * out and the gate fails. */
+/* A source-only first recipe can be warm while the full index is cold.
+ * The first full-view call costs three seconds. Its timed recipe still
+ * has one second and must finish after the warm-up. */
 static int cks_warm(const struct cks_fx *fx)
 {
     char marker[CK_PATH * 2], out[CKS_BUF], what[CKS_BUF + 256];
@@ -294,7 +292,10 @@ static int cks_warm(const struct cks_fx *fx)
     snprintf(marker, sizeof marker, "%s/cold.marker", fx->root);
     struct ck_cfg cfg = cks_cfg(fx, 1, "1", CKS_GRACE_MS);
     cfg.timeout = "1";
-    if (cks_put(fx, "engine/composition/cookbook.def", k_cks_def, 0600) != 0
+    static const char rows[] =
+        "RECIPE_RUN(\"source\", \"How?\", Z23_DEV, \"code have retrieval\", \"answer: code have\")\n"
+        "RECIPE_RUN(\"full\", \"Where?\", Z23_DEV, \"code impact Makefile\", \"answer: code impact\")\n";
+    if (cks_put(fx, "engine/composition/cookbook.def", rows, 0600) != 0
         || (unlink(marker) != 0 && errno != ENOENT))
         return cks_fail("cannot prepare the cold-index case");
     pid_t pid = cks_fork(fx, &cfg, "cold", NULL);

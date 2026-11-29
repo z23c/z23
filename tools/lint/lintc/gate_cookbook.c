@@ -302,10 +302,10 @@ static void ck_check_rows(struct ck_run *g, const struct ck_recs *recs)
     }
 }
 
-/* The first RUN recipe runs once with its output discarded, under the
- * warm-up limit, so a codeindex that is stale for this checkout is rebuilt
- * before the timed recipes start. The rebuild is a one-time cost of the
- * checkout, not of any recipe; the recipe limit still applies to every row. */
+/* Open the full index under the warm-up limit before timing RUN recipes.
+ * Source-only queries can reuse an index whose compiler depfiles changed;
+ * impact opens both source and depfile data. The registry is already a
+ * known checkout path. Every recipe still runs with its normal deadline. */
 static void ck_warm(struct ck_run *g, const struct ck_recs *recs)
 {
     for (size_t i = 0; i < recs->n && !lsc_pending(); i++) {
@@ -314,14 +314,13 @@ static void ck_warm(struct ck_run *g, const struct ck_recs *recs)
             return;
         ck_split(copy, f);
         if (strcmp(f[0], "RECIPE_RUN") == 0) {
-            char *args = strdup(f[3]);
             char **argv = NULL;
-            if (args && ck_args_safe(f[3]))
-                argv = ck_argv(g, g->cfg->warm_timeout, NULL, NULL, args, NULL);
+            if (ck_args_safe(f[3]))
+                argv = ck_argv(g, g->cfg->warm_timeout, "code", "impact", NULL,
+                               (char *)g->cfg->def);
             if (argv)
                 (void)ck_status(g->cfg, argv);
             free(argv);
-            free(args);
             free(copy);
             return;
         }
