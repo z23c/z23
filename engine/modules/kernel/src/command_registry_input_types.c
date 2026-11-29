@@ -13,6 +13,7 @@
 
 #include "json/json.h"
 #include "session/fleet_board_proto.h"
+#include "vcs/zcode_dev.h"
 #include "zutf8/zutf8.h"
 
 #include <ctype.h>
@@ -268,6 +269,7 @@ static const struct cr_int_bound *cr_find_int_bound(const char *key)
         { "timeout_ms", 1, 300000 },
         { "heartbeat_ms", 100, 60000 },
         { "max_cpu_seconds", 1, 600 },
+        { "max_context_bytes", 1, VCS_ZCODE_TASK_MAX_CONTEXT_BYTES },
         { "verbosity", 0, 2 },
         { "max_items", 1, 100 },
         { "since_secs", 0, 31536000 },

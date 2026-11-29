@@ -33,6 +33,7 @@
 #include "vcs/package_recipe.h"
 #include "vcs/package_release.h"
 #include "vcs/zcode_c23_corpus.h"
+#include "vcs/zcode_dev.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -304,6 +305,18 @@ static int t_key_edges(void)
               !cib_accepts_int("zcode.work.start", "max_cpu_seconds", 0));
     CIB_CHECK("zcode work CPU overflow is refused at transport",
               !cib_accepts_int("zcode.work.start", "max_cpu_seconds", 601));
+    CIB_CHECK("zcode improve accepts the work context budget",
+              cib_accepts_int("zcode.package.dev.improve", "max_context_bytes", 262144));
+    CIB_CHECK("zcode improve accepts the task context ceiling",
+              cib_accepts_int("zcode.package.dev.improve", "max_context_bytes",
+                              VCS_ZCODE_TASK_MAX_CONTEXT_BYTES));
+    CIB_CHECK("zcode improve refuses zero context budget",
+              !cib_accepts_int("zcode.package.dev.improve", "max_context_bytes", 0));
+    CIB_CHECK("zcode improve refuses excessive context budget",
+              !cib_accepts_int("zcode.package.dev.improve", "max_context_bytes",
+                               VCS_ZCODE_TASK_MAX_CONTEXT_BYTES + 1));
+    CIB_CHECK("zcode improve refuses a string context budget",
+              !cib_accepts("zcode.package.dev.improve", "max_context_bytes", 6, NULL, 0));
 
     /* The package bounds must stay DERIVED. If someone edits a wire's own
      * maximum, the input bound has to move with it in the same build; a
