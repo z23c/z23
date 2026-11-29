@@ -1012,6 +1012,20 @@ static const char *attempt_stage(const char *role)
     return NULL;
 }
 
+static bool same_attempt_reference(const struct engine_attempt_ref *expected,
+                                   const struct engine_attempt_ref *resolved)
+{
+    return resolved->receipt_sha3[0] &&
+           !memcmp(expected->task_sha3, resolved->task_sha3, sizeof(expected->task_sha3)) &&
+           !memcmp(expected->receipt_sha3, resolved->receipt_sha3, sizeof(expected->receipt_sha3));
+}
+
+static bool attempt_identifiers_valid(const char *id, const char *tip)
+{
+    uint8_t commit[20];
+    return id && engine_receipt_attempt_id_valid(id) && tip && zcl_hex_decode_lower(tip, commit, sizeof(commit));
+}
+
 bool engine_receipt_attempt_usage(const char *unit_dir, const char *role,
                                   const char *id, const char *offered_tip,
                                   const struct engine_attempt_ref *expected,
@@ -1020,10 +1034,8 @@ bool engine_receipt_attempt_usage(const char *unit_dir, const char *role,
     if (!out) return false;
     *out = unknown_attempt_usage();
     const char *stage = attempt_stage(role);
-    uint8_t commit[20];
-    if (!unit_dir || !*unit_dir || !stage || !expected || !id ||
-        !engine_receipt_attempt_id_valid(id) || !offered_tip ||
-        !zcl_hex_decode_lower(offered_tip, commit, sizeof(commit))) return false;
+    if (!unit_dir || !*unit_dir || !stage || !expected ||
+        !attempt_identifiers_valid(id, offered_tip)) return false;
 
     char path[4096];
     int n = snprintf(path, sizeof(path), "%s/%s/%s", unit_dir, stage, ENGINE_RECEIPT_FILENAME);
@@ -1035,9 +1047,7 @@ bool engine_receipt_attempt_usage(const char *unit_dir, const char *role,
     };
     struct engine_receipt_chain_report report;
     if (!verify_chain(path, &report, &lookup) || lookup.hits != 1 ||
-        !lookup.ref.receipt_sha3[0] ||
-        memcmp(expected->task_sha3, lookup.ref.task_sha3, sizeof(expected->task_sha3)) ||
-        memcmp(expected->receipt_sha3, lookup.ref.receipt_sha3, sizeof(expected->receipt_sha3)))
+        !same_attempt_reference(expected, &lookup.ref))
         return false;
     *out = lookup.usage;
     return true;

@@ -104,9 +104,10 @@ void dlsc_hit_init(struct dlsc_hit *hit, const struct json_value *input)
     if (!input)
         return;
     v = json_get(input, "seq");
-    if (v && v->type == JSON_INT && json_get_int(v) >= 1)
+    if (v && v->type == JSON_INT && json_get_int(v) >= 1) {
         hit->seq = json_get_int(v);
-    hit->unit_dir = hit->seq ? dlsc_str_in(input, "unit_dir") : NULL;
+        hit->unit_dir = dlsc_str_in(input, "unit_dir");
+    }
     tip = hit->seq ? NULL : dlsc_str_in(input, "tip");
     note = hit->seq || tip ? NULL : dlsc_str_in(input, "note");
     if (tip && dlsc_hex_prefix(tip))
@@ -290,6 +291,12 @@ static bool dlsc_attempts(struct json_value *mine, const struct dlsc_hit *hit, e
     return ok;
 }
 
+static bool dlsc_mine_train(struct json_value *obj, const struct json_value *train)
+{
+    return !train || (json_push_kv_int(obj, "train_head_seq", json_get_int(json_get(train, "seq"))) &&
+                      json_push_kv_str(obj, "train_phase", json_get_str(json_get(train, "phase"))));
+}
+
 bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
 {
     struct json_value obj;
@@ -314,8 +321,7 @@ bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
          json_push_kv_str(&obj, "where", dlsc_where_name(w)) &&
          json_push_kv_str(&obj, "state", state) &&
          json_push_kv_str(&obj, "hint", train ? "train member: see in_flight for the exact candidate and proof phase" : dlsc_where_hint(hit, w)) &&
-         (!train || (json_push_kv_int(&obj, "train_head_seq", json_get_int(json_get(train, "seq"))) &&
-                     json_push_kv_str(&obj, "train_phase", json_get_str(json_get(train, "phase"))))) &&
+         dlsc_mine_train(&obj, train) &&
          dlsc_mine_action(&obj, data, hit, w, train) &&
          dlsc_attempts(&obj, hit, w) &&
          json_push_kv(data, "mine", &obj);

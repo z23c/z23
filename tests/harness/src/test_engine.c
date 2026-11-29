@@ -4821,6 +4821,12 @@ static bool receipt_stage_path(const char *root, const char *stage, char *path, 
     return n >= 0 && (size_t)n < cap;
 }
 
+static bool partial_attempt_usage(const struct engine_attempt_usage *u)
+{
+    return u->prompt_tokens == 0 && u->completion_tokens == 8 && u->cache_read_input_tokens == -1 &&
+           u->cache_creation_input_tokens == 3 && u->reasoning_tokens == 1 && u->total_reported_tokens == -1;
+}
+
 static int receipt_cost_stage(const char *root, const char *stage, const char *role,
                               bool review)
 {
@@ -4843,8 +4849,7 @@ static int receipt_cost_stage(const char *root, const char *stage, const char *r
     struct engine_attempt_usage u;
     EN_CHECK("exact stage with missing and measured-zero counters", engine_receipt_append(path, &r, ref.receipt_sha3) &&
              engine_receipt_attempt_usage(root, role, attempt_a, offered, &ref, &u) &&
-             u.prompt_tokens == 0 && u.completion_tokens == 8 && u.cache_read_input_tokens == -1 &&
-             u.cache_creation_input_tokens == 3 && u.reasoning_tokens == 1 && u.total_reported_tokens == -1);
+             partial_attempt_usage(&u));
     const char *wrong = !strcmp(role, "repair") ? "write" : "repair";
     EN_CHECK("write and repair cannot borrow one another's file",
              !engine_receipt_attempt_usage(root, wrong, attempt_a, offered, &ref, &u));
