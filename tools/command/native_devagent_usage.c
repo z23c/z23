@@ -562,6 +562,11 @@ static void dvu_skipped(struct dvu_scan *s, char codex_id[300], int64_t *count)
     codex_id[0] = 0;
 }
 
+static bool dvu_empty_agent(const struct json_value *v)
+{
+    return !v || v->type == JSON_NULL || (v->type == JSON_STR && !json_get_str(v)[0]);
+}
+
 static void dvu_lead_line(struct dvu_scan *s, const struct json_value *row)
 {
     struct dvu_fields f = {0};
@@ -574,9 +579,7 @@ static void dvu_lead_line(struct dvu_scan *s, const struct json_value *row)
         (agent && agent->type == JSON_STR && json_get_str(agent)[0])) {
         s->lead->sidechain++;
     } else if (!side || side->type != JSON_BOOL ||
-               (attribution && attribution->type != JSON_NULL &&
-                (attribution->type != JSON_STR || json_get_str(attribution)[0])) ||
-               (agent && agent->type != JSON_NULL && agent->type != JSON_STR)) {
+               !dvu_empty_agent(attribution) || !dvu_empty_agent(agent)) {
         s->lead->unattributed++;
     } else {
         dvu_keep(s, &f);
@@ -1203,6 +1206,12 @@ static void dvu_scan_free(struct dvu_scan *s)
     free(s->ev);
 }
 
+/* A sum with any unreported operand is unknown. */
+static int64_t dvu_lead_counter(const struct dvu_sum *sum, enum dvu_field field)
+{
+    return sum->unreported[field] ? -1 : sum->v[field];
+}
+
 bool dvu_read_lead_usage(const char *path, struct dvu_lead_usage *out,
                          char *reason, size_t cap)
 {
@@ -1237,10 +1246,10 @@ bool dvu_read_lead_usage(const char *path, struct dvu_lead_usage *out,
     lead.calls = sum.events;
     lead.unkeyed = scan.unkeyed;
     lead.skipped = scan.malformed + scan.oversized;
-    lead.input = sum.unreported[DVU_IN] ? -1 : sum.v[DVU_IN];
-    lead.creation = sum.unreported[DVU_CWRITE] ? -1 : sum.v[DVU_CWRITE];
-    lead.cache = sum.unreported[DVU_CREAD] ? -1 : sum.v[DVU_CREAD];
-    lead.output = sum.unreported[DVU_OUT] ? -1 : sum.v[DVU_OUT];
+    lead.input = dvu_lead_counter(&sum, DVU_IN);
+    lead.creation = dvu_lead_counter(&sum, DVU_CWRITE);
+    lead.cache = dvu_lead_counter(&sum, DVU_CREAD);
+    lead.output = dvu_lead_counter(&sum, DVU_OUT);
     *out = lead;
     return true;
 }
