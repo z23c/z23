@@ -262,6 +262,7 @@ static bool devagent_scoped_bool(const char *path, const char *key,
         { "app.run.copy", "accept_execution" },
         { "ops.mesh.device.host.package.run", "accept_execution" },
         { "zcode.package.add.plan", "local_only" },
+        { "zcode.package.dev.use", "local_only" },
         /* dev.fleet.ship (alias dev.ship): reuse a banked gate stamp, and
          * accept a persistent-schema change. */
         { "dev.fleet.ship", "skip_gate" },

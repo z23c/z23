@@ -1433,11 +1433,11 @@ static int t_execution_consent_scopes(void)
     return failures;
 }
 
-static int t_local_acceptance_boolean(void)
+static int t_local_acceptance_boolean(const char *path)
 {
     int failures = 0;
     const struct zcl_command_spec *spec = zcl_command_registry_find(
-        zcl_command_catalog(), "zcode.package.add.plan", NULL);
+        zcl_command_catalog(), path, NULL);
     CIB_CHECK("local plan leaf resolves", spec != NULL);
     if (!spec) return failures;
     const char *wires[] = {"{\"local_only\":true}", "{\"local_only\":false}",
@@ -2411,7 +2411,8 @@ int test_command_input_bounds(void)
     failures += t_confined_manifest_inputs();
     failures += t_resident_execution_grant();
     failures += t_execution_consent_scopes();
-    failures += t_local_acceptance_boolean();
+    failures += t_local_acceptance_boolean("zcode.package.add.plan");
+    failures += t_local_acceptance_boolean("zcode.package.dev.use");
     failures += t_resident_binding_types();
     failures += t_policy_fact_types();
     failures += t_offline_compare_limit_bounds();
