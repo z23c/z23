@@ -610,7 +610,8 @@ static int liv_case_steer(void)
         ASSERT(liv_blocker_has(&b.reply.data,
                                "no receiver presence on record since it was sent"));
         ASSERT(liv_blocker_has(&b.reply.data,
-                               "next=fleet.steer.close or start a receiver"));
+                               "next=dev agent mail post a same-ref closure note "
+                               "or start a receiver"));
         liv_end(&b);
         liv_restore();
         PASS();
