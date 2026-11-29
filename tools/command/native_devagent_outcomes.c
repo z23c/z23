@@ -238,7 +238,25 @@ static void dvo_refuse_open(struct zcl_command_reply *reply, const char *ledger)
     }
 }
 
-/* Adds one ledger row to the per-model table; false on allocation failure. */
+/* Count only nonnegative integer tokens; refuse a sum that cannot fit. */
+static bool dvo_tally_tokens(struct dvo_table *table, struct dvo_model *m,
+                             const struct json_value *row)
+{
+    const struct json_value *value = json_get(row, "completion_tokens");
+    if (!value || value->type != JSON_INT || value->val.i < 0) {
+        m->tokens_unreported++;
+        return true;
+    }
+    if (value->val.i > INT64_MAX - m->tokens) {
+        table->overflow = true;
+        return false;
+    }
+    m->tokens += value->val.i;
+    m->tokens_reported++;
+    return true;
+}
+
+/* Adds one ledger row to the per-model table; false on allocation or overflow. */
 static bool dvo_tally_row(struct dvo_table *table, const struct json_value *row,
                           const char *filter, const char *since)
 {
@@ -254,16 +272,8 @@ static bool dvo_tally_row(struct dvo_table *table, const struct json_value *row,
     struct dvo_model *m = dvo_find_or_add(table, mname);
     const char *verdict = json_get_str(json_get(row, "verdict"));
     const char *why = json_get_str(json_get(row, "why"));
-    const struct json_value *token_value = json_get(row, "completion_tokens");
-    bool token_known = token_value && token_value->type == JSON_INT &&
-                       token_value->val.i >= 0;
-    int64_t tokens = token_known ? token_value->val.i : 0;
-    if (!m || !dvo_add_why(m, why))
+    if (!m || !dvo_add_why(m, why) || !dvo_tally_tokens(table, m, row))
         return false;
-    if (token_known && tokens > INT64_MAX - m->tokens) {
-        table->overflow = true;
-        return false;
-    }
     m->attempts++;
     if (strcmp(verdict, "PASS") == 0)
         m->pass++;
@@ -275,12 +285,6 @@ static bool dvo_tally_row(struct dvo_table *table, const struct json_value *row,
         m->no_receipt++;
     else if (strcmp(verdict, "TIMEOUT") == 0)
         m->timeout++;
-    if (token_known) {
-        m->tokens += tokens;
-        m->tokens_reported++;
-    } else {
-        m->tokens_unreported++;
-    }
     return true;
 }
 
