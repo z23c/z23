@@ -13,6 +13,7 @@
 #include "platform/time_compat.h"
 #include "services/utxo_mirror_sync_service.h"
 #include "services/utxo_mirror_delta.h"
+#include "support/log_throttle.h"
 
 #include "coins/utxo_commitment.h"
 #include "crypto/sha3.h"
@@ -962,6 +963,29 @@ static void mirror_sync_schedule_rewind(struct utxo_mirror_sync_service *svc)
         LOG_WARN("utxo_mirror", "%s", result.message);
 }
 
+/* A rebuild stamps the authority snapshot tip, so certify that tip rather
+ * than requiring old mirror history that may already have been pruned. */
+static bool mirror_sync_has_frontier_branch(int32_t frontier)
+{
+    const uint8_t zero_hash[32] = {0};
+    return frontier > 0 && utxo_mirror_branch_check(
+        progress_store_db(), frontier, zero_hash) != UTXO_MIRROR_BRANCH_HISTORY_MISSING;
+}
+
+static void mirror_sync_retry_unstamped(struct utxo_mirror_sync_service *svc)
+{
+    int32_t frontier = -1;
+    int64_t count = -1;
+    struct mirror_node_state_ctx state = {0};
+    if (!read_coins_kv_state(&frontier, &count) ||
+        !utxo_mirror_sync_run_db_lane(svc->ndb, mirror_read_node_state_lane, &state) ||
+        !state.ok || state.has_branch_hash || state.cursor <= 0 || !state.mirror_has_rows)
+        return;
+    if (mirror_sync_has_frontier_branch(frontier))
+        mirror_sync_schedule_rewind(svc);
+}
+
+
 static bool mirror_sync_pass_suspended(
     struct utxo_mirror_sync_service *svc)
 {
@@ -969,6 +993,9 @@ static bool mirror_sync_pass_suspended(
         if ((atomic_load(&svc->quarantine_cause_state) & UINT64_C(3)) ==
             UTXO_MIRROR_CAUSE_AUTHORITY_REWIND)
             mirror_sync_schedule_rewind(svc);
+        else if ((atomic_load(&svc->quarantine_cause_state) & UINT64_C(3)) ==
+                 UTXO_MIRROR_CAUSE_MISSING_DELTA)
+            mirror_sync_retry_unstamped(svc);
         return true;
     }
     /* During a from-genesis refold the coins_kv frontier climbs every pass, so
@@ -1067,6 +1094,63 @@ static void mirror_sync_request_changed_branch(
         mirror_sync_schedule_rewind(svc);
 }
 
+enum mirror_identity_result {
+    MIRROR_IDENTITY_CONTINUE, MIRROR_IDENTITY_WAIT, MIRROR_IDENTITY_ERROR
+};
+
+/* A legacy nonempty mirror without a branch stamp has not proved which
+ * history produced its rows. Preserve snapshot reads when no frontier hash
+ * exists, but never use incremental deltas before certification. */
+static enum mirror_identity_result mirror_sync_check_identity(
+    struct utxo_mirror_sync_service *svc,
+    const struct mirror_node_state_ctx *state, int32_t frontier)
+{
+    if (!state->has_branch_hash && state->cursor > 0 && state->mirror_has_rows) {
+        bool have_history = mirror_sync_has_frontier_branch(frontier);
+        if (!have_history && state->cursor == (int64_t)frontier) {
+            static struct log_throttle throttle = LOG_THROTTLE_INIT;
+            uint64_t reps = 0;
+            if (log_throttle_should_emit(&throttle, (uint64_t)frontier,
+                                         platform_time_wall_unix(), 60, &reps))
+                LOG_WARN("utxo_mirror", "mirror branch identity unknown at cursor=%lld; "
+                         "snapshot reads continue, incremental updates require certification "
+                         "(%llu suppressed)", (long long)state->cursor, (unsigned long long)reps);
+            atomic_store(&svc->last_mirror_height, state->cursor);
+            atomic_store(&svc->last_pass_unix, platform_time_wall_unix());
+            return MIRROR_IDENTITY_WAIT;
+        }
+        mirror_record_cause(svc, UTXO_MIRROR_CAUSE_MISSING_DELTA);
+        atomic_store(&svc->mirror_health, UTXO_MIRROR_QUARANTINED);
+        atomic_fetch_add(&svc->quarantines_total, 1);
+        atomic_store(&svc->last_quarantine_unix, platform_time_wall_unix());
+        if (have_history)
+            mirror_sync_schedule_rewind(svc);
+        LOG_WARN("utxo_mirror", "unstamped nonempty mirror at cursor=%lld; "
+                 "quarantined pending verified rebuild", (long long)state->cursor);
+        return MIRROR_IDENTITY_ERROR;
+    }
+
+    enum utxo_mirror_branch_verdict branch = state->has_branch_hash
+        ? utxo_mirror_branch_check(progress_store_db(), state->cursor,
+                                   state->branch_hash)
+        : UTXO_MIRROR_BRANCH_OK;
+    if (branch != UTXO_MIRROR_BRANCH_OK) {
+        bool changed = branch == UTXO_MIRROR_BRANCH_MISMATCH;
+        mirror_record_cause(svc, changed ? UTXO_MIRROR_CAUSE_AUTHORITY_REWIND
+                                         : UTXO_MIRROR_CAUSE_MISSING_DELTA);
+        atomic_store(&svc->mirror_health, UTXO_MIRROR_QUARANTINED);
+        atomic_fetch_add(&svc->quarantines_total, 1);
+        atomic_store(&svc->last_quarantine_unix, platform_time_wall_unix());
+        mirror_sync_request_changed_branch(svc, changed);
+        LOG_WARN("utxo_mirror", "mirror branch identity at cursor=%lld: %s; "
+                 "quarantined without changing rows or cursor", (long long)state->cursor,
+                 changed ? "authority hash changed" : "authority history missing");
+        return MIRROR_IDENTITY_ERROR;
+    }
+    return MIRROR_IDENTITY_CONTINUE;
+}
+
+
 int64_t utxo_mirror_sync_run_once(struct utxo_mirror_sync_service *svc)
 {
     if (mirror_sync_ndb_unavailable(svc))
@@ -1110,25 +1194,9 @@ int64_t utxo_mirror_sync_run_once(struct utxo_mirror_sync_service *svc)
                    (long long)state.cursor, frontier);
     }
 
-    enum utxo_mirror_branch_verdict branch = state.has_branch_hash
-        ? utxo_mirror_branch_check(progress_store_db(), state.cursor,
-                                   state.branch_hash)
-        : UTXO_MIRROR_BRANCH_OK;
-    if (branch != UTXO_MIRROR_BRANCH_OK) {
-        bool changed = branch == UTXO_MIRROR_BRANCH_MISMATCH;
-        mirror_record_cause(svc, changed ? UTXO_MIRROR_CAUSE_AUTHORITY_REWIND
-                                         : UTXO_MIRROR_CAUSE_MISSING_DELTA);
-        atomic_store(&svc->mirror_health, UTXO_MIRROR_QUARANTINED);
-        atomic_fetch_add(&svc->quarantines_total, 1);
-        atomic_store(&svc->last_quarantine_unix,
-                     platform_time_wall_unix());
-        mirror_sync_request_changed_branch(svc, changed);
-        LOG_RETURN(-1, "utxo_mirror",
-                   "mirror branch identity at cursor=%lld: %s; "
-                   "quarantined without changing rows or cursor",
-                   (long long)state.cursor,
-                   changed ? "authority hash changed" : "authority history missing");
-    }
+    enum mirror_identity_result identity = mirror_sync_check_identity(svc, &state, frontier);
+    if (identity != MIRROR_IDENTITY_CONTINUE)
+        return identity == MIRROR_IDENTITY_WAIT ? 0 : -1;
 
     /* Catch-up deferral must not hide a rewind: the frontier may rebound
      * before the next pass, making a stale mirror look like forward drift. */
@@ -1267,64 +1335,6 @@ int64_t utxo_mirror_rebuild_now_reason(struct utxo_mirror_sync_service *svc,
     mirror_log_pass_done("operator_rebuild", rebuild.cursor,
                          rebuild.applied_through, rebuild.written, t0_ms, true);
     return rebuild.written;
-}
-
-/* ── Operator rebuild job (runs on the mirror thread) ──────── */
-
-int utxo_mirror_rebuild_request(struct utxo_mirror_sync_service *svc,
-                                uint64_t *id_out)
-{
-    if (!svc || !atomic_load(&svc->thread_started) ||
-        atomic_load(&svc->stop_requested))
-        LOG_RETURN(-1, "utxo_mirror",
-                   "rebuild_request: no running mirror thread to serve it");
-    int rc = 0;
-    pthread_mutex_lock(&svc->job_mutex);
-    if (svc->job.state == UTXO_MIRROR_JOB_PENDING ||
-        svc->job.state == UTXO_MIRROR_JOB_RUNNING) {
-        rc = 1;
-    } else {
-        svc->job.id++;
-        svc->job.state = UTXO_MIRROR_JOB_PENDING;
-        svc->job.result = 0;
-        svc->job.reason[0] = '\0';
-    }
-    if (id_out)
-        *id_out = svc->job.id;
-    pthread_mutex_unlock(&svc->job_mutex);
-    return rc;
-}
-
-void utxo_mirror_rebuild_job_snapshot(struct utxo_mirror_sync_service *svc,
-                                      struct utxo_mirror_rebuild_job *out)
-{
-    pthread_mutex_lock(&svc->job_mutex);
-    *out = svc->job;
-    pthread_mutex_unlock(&svc->job_mutex);
-}
-
-int utxo_mirror_rebuild_job_service(struct utxo_mirror_sync_service *svc)
-{
-    pthread_mutex_lock(&svc->job_mutex);
-    bool pending = svc->job.state == UTXO_MIRROR_JOB_PENDING;
-    if (pending)
-        svc->job.state = UTXO_MIRROR_JOB_RUNNING;
-    pthread_mutex_unlock(&svc->job_mutex);
-    if (!pending)
-        return 0;
-
-    char reason[sizeof(svc->job.reason)] = "";
-    int64_t rows = utxo_mirror_rebuild_now_reason(svc, reason, sizeof(reason));
-
-    pthread_mutex_lock(&svc->job_mutex);
-    svc->job.result = rows;
-    memcpy(svc->job.reason, reason, sizeof(reason));
-    svc->job.quarantined =
-        atomic_load(&svc->mirror_health) == UTXO_MIRROR_QUARANTINED;
-    svc->job.mirror_height = atomic_load(&svc->last_mirror_height);
-    svc->job.state = UTXO_MIRROR_JOB_DONE;
-    pthread_mutex_unlock(&svc->job_mutex);
-    return 1;
 }
 
 /* ── Background thread ─────────────────────────────────────── */

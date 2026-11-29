@@ -309,6 +309,7 @@ static void ums_race_hook(void *p)
 {
     struct ums_race_ctx *c = p;
     c->ok = ums_add_coin(c->pdb, 0x53, 3000, 102) &&
+            ums_write_branch_delta_row(c->pdb, 102, 0x52) &&
             ums_set_frontier(c->pdb, 103);
 }
 
@@ -803,6 +804,7 @@ static void ums_fx_open(struct ums_fx *fx, const char *name)
     ok = ok && fx->pdb && coins_kv_ensure_schema(fx->pdb);
     ok = ok && ums_add_coin(fx->pdb, 0x51, 1000, 100);
     ok = ok && ums_add_coin(fx->pdb, 0x52, 2000, 101);
+    ok = ok && ums_write_branch_delta_row(fx->pdb, 101, 0x51);
     ok = ok && ums_set_frontier(fx->pdb, 102) &&
          coins_kv_mark_migration_complete(fx->pdb);
     db_service_init(&fx->dbsvc);
@@ -1730,6 +1732,7 @@ static int ums_test_seed_frozen_fixture(struct node_db *ndb, sqlite3 *pdb)
     UMS_CHECK("coin 0x44 (post-freeze)", ums_add_coin(pdb, 0x44, 3333, 104));
     UMS_CHECK("coins_kv count == 4", coins_kv_count(pdb) == 4);
     UMS_CHECK("set frontier 105", ums_set_frontier(pdb, 105));
+    UMS_CHECK("seed frontier branch identity", ums_write_branch_delta_row(pdb, 104, 0x51));
     return failures;
 }
 
@@ -2393,6 +2396,144 @@ static bool ums_branch_hash_is(struct node_db *ndb, uint8_t branch)
            memcmp(got, expected, sizeof(expected)) == 0;
 }
 
+static int ums_test_unstamped_stale_coin(void)
+{
+    int failures = 0;
+    struct ums_fx fx;
+    ums_fx_open(&fx, "unstamped_stale_coin");
+    UMS_CHECK("unstamped: fixture opens", fx.ok);
+    if (!fx.ok) { ums_fx_close(&fx); return 1; }
+    UMS_CHECK("unstamped: initial branch history", ums_write_branch_delta_row(fx.pdb, 101, 0x51));
+    UMS_CHECK("unstamped: build certified mirror", utxo_mirror_sync_run_once(&fx.svc) == 2);
+    UMS_CHECK("unstamped: simulate legacy stale coinbase",
+              ums_seed_mirror_row(&fx.ndb, 0xd1, 100) &&
+              node_db_state_delete(&fx.ndb, UTXO_MIRROR_BRANCH_HASH_KEY));
+    uint8_t stale[32]; ums_txid(stale, 0xd1);
+    UMS_CHECK("unstamped: contaminated mirror differs", db_utxo_count(&fx.ndb) == 3 &&
+              db_utxo_exists(&fx.ndb, stale, 0) && coins_kv_count(fx.pdb) == 2);
+    UMS_CHECK("unstamped: next authority delta exists", ums_write_branch_delta_row(fx.pdb, 102, 0x52));
+    int32_t applied = -1; int64_t changed = -1;
+    UMS_CHECK("unstamped: direct delta refuses without stamping branch",
+              utxo_mirror_delta_apply(&fx.ndb, 102, 103, 0,
+                  UTXO_MIRROR_SYNC_CURSOR_KEY, &applied, &changed) == UTXO_MIRROR_DELTA_FALLBACK &&
+              applied == -1 && changed == -1);
+    UMS_CHECK("unstamped: equal cursor quarantines before certification",
+              utxo_mirror_sync_run_once(&fx.svc) == -1 &&
+              atomic_load(&fx.svc.mirror_health) == UTXO_MIRROR_QUARANTINED);
+    UMS_CHECK("unstamped: stale mirror remains frozen until verified rebuild",
+              db_utxo_count(&fx.ndb) == 3 && db_utxo_exists(&fx.ndb, stale, 0));
+    UMS_CHECK("unstamped: verified rebuild removes stale coinbase",
+              utxo_mirror_rebuild_now(&fx.svc) == 2 &&
+              !db_utxo_exists(&fx.ndb, stale, 0) && ums_roots_equal(&fx.ndb, fx.pdb) &&
+              ums_branch_hash_is(&fx.ndb, 0x51));
+    UMS_CHECK("unstamped: verified mirror resumes steady state",
+              utxo_mirror_sync_run_once(&fx.svc) == 0 &&
+              atomic_load(&fx.svc.mirror_health) == UTXO_MIRROR_HEALTHY);
+    ums_fx_close(&fx);
+    return failures;
+}
+
+static int ums_test_unstamped_frontier_history(bool delayed)
+{
+    int failures = 0;
+    struct ums_fx fx;
+    ums_fx_open(&fx, delayed ? "unstamped_delayed" : "unstamped_ahead");
+    UMS_CHECK("unstamped frontier: fixture opens", fx.ok);
+    if (!fx.ok) { ums_fx_close(&fx); return 1; }
+    UMS_CHECK("unstamped frontier: certify initial mirror",
+              ums_write_branch_delta_row(fx.pdb, 101, 0x51) &&
+              utxo_mirror_sync_run_once(&fx.svc) == 2);
+    UMS_CHECK("unstamped frontier: simulate old cursor and pruned history",
+              ums_seed_mirror_row(&fx.ndb, 0xd2, 100) &&
+              node_db_state_delete(&fx.ndb, UTXO_MIRROR_BRANCH_HASH_KEY) &&
+              sqlite3_exec(fx.pdb, "DELETE FROM utxo_apply_delta", NULL, NULL, NULL) == SQLITE_OK &&
+              ums_set_frontier(fx.pdb, 103));
+    if (!delayed)
+        UMS_CHECK("unstamped frontier: new tip history exists", ums_write_branch_delta_row(fx.pdb, 102, 0x52));
+    atomic_store(&fx.svc.thread_started, true);
+    UMS_CHECK("unstamped frontier: uncertified mirror quarantines",
+              utxo_mirror_sync_run_once(&fx.svc) == -1 &&
+              ums_quarantined_with_cause(&fx.svc, "missing_delta"));
+    struct utxo_mirror_rebuild_job job;
+    utxo_mirror_rebuild_job_snapshot(&fx.svc, &job);
+    UMS_CHECK("unstamped frontier: job depends on frontier history",
+              job.state == (delayed ? UTXO_MIRROR_JOB_IDLE : UTXO_MIRROR_JOB_PENDING));
+    if (delayed) {
+        UMS_CHECK("unstamped frontier: history later appears", ums_write_branch_delta_row(fx.pdb, 102, 0x52));
+        UMS_CHECK("unstamped frontier: quarantined pass retries", utxo_mirror_sync_run_once(&fx.svc) == 0);
+        utxo_mirror_rebuild_job_snapshot(&fx.svc, &job);
+        UMS_CHECK("unstamped frontier: retry schedules verified rebuild", job.state == UTXO_MIRROR_JOB_PENDING);
+    }
+    atomic_store(&fx.svc.thread_started, false);
+    ums_fx_close(&fx);
+    return failures;
+}
+
+/* A fresh snapshot can initially lack tip history. It must not be blessed as
+ * branch-bound; when the tip record arrives, certification can be retried. */
+static int ums_test_bootstrap_without_tip_history(void)
+{
+    int failures = 0;
+    struct ums_fx fx;
+    ums_fx_open(&fx, "bootstrap_no_tip");
+    UMS_CHECK("bootstrap: fixture opens", fx.ok);
+    if (!fx.ok) { ums_fx_close(&fx); return 1; }
+    UMS_CHECK("bootstrap: remove unavailable tip history",
+              sqlite3_exec(fx.pdb, "DELETE FROM utxo_apply_delta", NULL, NULL, NULL) == SQLITE_OK);
+    UMS_CHECK("bootstrap: fresh empty mirror can be populated",
+              utxo_mirror_sync_run_once(&fx.svc) == 2 && ums_roots_equal(&fx.ndb, fx.pdb));
+    atomic_store(&fx.svc.thread_started, true);
+    UMS_CHECK("bootstrap: unstamped snapshot remains readable while identity is unknown",
+              utxo_mirror_sync_run_once(&fx.svc) == 0 && db_utxo_count(&fx.ndb) == 2 &&
+              ums_roots_equal(&fx.ndb, fx.pdb) &&
+              atomic_load(&fx.svc.mirror_health) == UTXO_MIRROR_HEALTHY);
+    struct utxo_mirror_rebuild_job job;
+    utxo_mirror_rebuild_job_snapshot(&fx.svc, &job);
+    UMS_CHECK("bootstrap: absent history schedules no repeated rebuild", job.state == UTXO_MIRROR_JOB_IDLE);
+    UMS_CHECK("bootstrap: tip history later arrives", ums_write_branch_delta_row(fx.pdb, 101, 0x51));
+    UMS_CHECK("bootstrap: tip availability triggers certification",
+              utxo_mirror_sync_run_once(&fx.svc) == -1 &&
+              ums_quarantined_with_cause(&fx.svc, "missing_delta"));
+    utxo_mirror_rebuild_job_snapshot(&fx.svc, &job);
+    UMS_CHECK("bootstrap: available tip permits certification", job.state == UTXO_MIRROR_JOB_PENDING);
+    atomic_store(&fx.svc.thread_started, false);
+    ums_fx_close(&fx);
+    return failures;
+}
+
+static int ums_test_empty_genesis_delta(void)
+{
+    int failures = 0;
+    struct ums_fx fx;
+    ums_fx_open(&fx, "empty_genesis_delta");
+    UMS_CHECK("genesis delta: fixture opens", fx.ok);
+    if (!fx.ok) { ums_fx_close(&fx); return 1; }
+    struct utxo_commitment empty;
+    utxo_commitment_init(&empty);
+    UMS_CHECK("genesis delta: empty initial checkpoint and history",
+              db_utxo_count(&fx.ndb) == 0 &&
+              utxo_commitment_save_checkpoint_at_height(fx.ndb.db, &empty, 0) &&
+              ums_write_branch_delta_row(fx.pdb, 0, 0x44));
+    int32_t applied = -1; int64_t changed = -1;
+    UMS_CHECK("genesis delta: negative cursor is rejected",
+              utxo_mirror_delta_apply(&fx.ndb, -1, 1, 0, UTXO_MIRROR_SYNC_CURSOR_KEY,
+                                      &applied, &changed) == UTXO_MIRROR_DELTA_ERROR &&
+              applied == -1 && changed == -1);
+    UMS_CHECK("genesis delta: seed an uncertified stale coin", ums_seed_mirror_row(&fx.ndb, 0xd3, 0));
+    uint8_t stale[32]; ums_txid(stale, 0xd3);
+    UMS_CHECK("genesis delta: nonempty cursor zero is refused unchanged",
+              utxo_mirror_delta_apply(&fx.ndb, 0, 1, 0, UTXO_MIRROR_SYNC_CURSOR_KEY,
+                                      &applied, &changed) == UTXO_MIRROR_DELTA_FALLBACK &&
+              applied == -1 && changed == -1 && db_utxo_exists(&fx.ndb, stale, 0));
+    UMS_CHECK("genesis delta: remove the unverified row", db_utxo_delete(&fx.ndb, stale, 0));
+    UMS_CHECK("genesis delta: empty initial mirror can advance",
+              utxo_mirror_delta_apply(&fx.ndb, 0, 1, 0, UTXO_MIRROR_SYNC_CURSOR_KEY,
+                                      &applied, &changed) == UTXO_MIRROR_DELTA_OK &&
+              applied == 1 && changed == 0 && ums_branch_hash_is(&fx.ndb, 0x44));
+    ums_fx_close(&fx);
+    return failures;
+}
+
 static int ums_test_branch_replacement(void)
 {
     int failures = 0;
@@ -2673,6 +2814,11 @@ int test_utxo_mirror_sync(void)
     failures += ums_test_snapshot_race();
     failures += ums_test_header_deferred_rewind();
     failures += ums_test_branch_replacement();
+    failures += ums_test_unstamped_stale_coin();
+    failures += ums_test_unstamped_frontier_history(false);
+    failures += ums_test_unstamped_frontier_history(true);
+    failures += ums_test_bootstrap_without_tip_history();
+    failures += ums_test_empty_genesis_delta();
     failures += ums_test_oversize_branch_state();
     failures += ums_test_delta_branch_continuity();
     failures += ums_test_rebuild_now();

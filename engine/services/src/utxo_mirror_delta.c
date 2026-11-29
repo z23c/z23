@@ -400,7 +400,7 @@ static bool mirror_delta_args_ok(const struct node_db *ndb, int32_t cursor,
                                  const int32_t *out_applied_through,
                                  const int64_t *out_rows_changed)
 {
-    if (!ndb || !ndb->open || !cursor_key || !cursor_key[0] ||
+    if (cursor < 0 || !ndb || !ndb->open || !cursor_key || !cursor_key[0] ||
         !out_applied_through || !out_rows_changed)
         return false;
     return frontier > cursor;
@@ -607,6 +607,12 @@ static sqlite3 *mirror_delta_snapshot_open(const char *pkv_path,
         LOG_RETURN(NULL, "utxo_mirror",
                    "delta: stored branch identity is unreadable or malformed");
     }
+    if (!has_start_hash && cursor > 0) {
+        sqlite3_close(rdb);
+        *status = UTXO_MIRROR_DELTA_FALLBACK;
+        LOG_RETURN(NULL, "utxo_mirror",
+                   "delta: mirror has no certified starting branch at height=%d", cursor - 1);
+    }
     bool replay = has_start_hash && memcmp(start_hash, branch_hash, 32) == 0;
     if (has_start_hash && !replay &&
         utxo_mirror_branch_check(rdb, cursor, start_hash) != UTXO_MIRROR_BRANCH_OK) {
@@ -621,6 +627,14 @@ static sqlite3 *mirror_delta_snapshot_open(const char *pkv_path,
 }
 
 /* ── The delta pass ──────────────────────────────────────────────────── */
+
+/* Cursor zero is a valid direct bootstrap only for an actually empty mirror.
+ * Read inside the caller-owned transaction so no stale row is certified. */
+static bool mirror_initial_state_empty(struct node_db *ndb)
+{
+    int64_t count = -1;
+    return node_db_utxo_count_checked(ndb, &count) && count == 0;
+}
 
 int utxo_mirror_delta_apply(struct node_db *ndb,
                             int32_t cursor, int32_t frontier,
@@ -650,6 +664,13 @@ int utxo_mirror_delta_apply(struct node_db *ndb,
     if (!node_db_begin(ndb)) {
         sqlite3_close(rdb);
         LOG_RETURN(UTXO_MIRROR_DELTA_ERROR, "utxo_mirror", "delta: node.db BEGIN failed");
+    }
+
+    if (cursor == 0 && !mirror_initial_state_empty(ndb)) {
+        sqlite3_close(rdb);
+        mirror_rollback_warn(ndb, MIRROR_ROLLBACK_CHECKPOINT_GAP);
+        LOG_RETURN(UTXO_MIRROR_DELTA_FALLBACK, "utxo_mirror",
+                   "delta: cursor zero requires an empty mirror");
     }
 
     /* Height-tracked XOR checkpoint maintenance, atomic with this same

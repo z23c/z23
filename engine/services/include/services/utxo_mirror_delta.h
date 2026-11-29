@@ -65,12 +65,13 @@ enum utxo_mirror_delta_status {
  * *out_applied_through is the next-height cursor the mirror now covers and
  * *out_rows_changed is the number of add+delete row ops performed.
  *
- * Preconditions the caller must have checked: cursor >= 0, frontier > cursor,
- * mirror non-empty. `max_heights` bounds the per-pass work so a large post-
- * outage gap never holds the write lock too long (<=0 means no cap).
- * Returns UTXO_MIRROR_DELTA_FALLBACK when a required utxo_apply_delta row is
- * missing. The caller must quarantine the derived mirror; a missing causal
- * delta must never trigger an automatic whole-table rebuild loop. */
+ * Requires cursor >= 0 and frontier > cursor. A positive cursor requires a
+ * certified mirror branch identity; cursor zero requires an empty mirror and
+ * permits genesis bootstrap. The function checks these conditions before any
+ * mutation. `max_heights` bounds per-pass work (<=0 means no cap).
+ * Returns UTXO_MIRROR_DELTA_FALLBACK for absent causal history or uncertified
+ * starting state. The caller must quarantine the derived mirror; missing
+ * history must never trigger an automatic whole-table rebuild loop. */
 int utxo_mirror_delta_apply(struct node_db *ndb,
                             int32_t cursor, int32_t frontier,
                             int32_t max_heights,
