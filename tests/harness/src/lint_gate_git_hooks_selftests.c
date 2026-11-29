@@ -848,7 +848,7 @@ static int hooks_quiet_held_ready(struct hooks_fx *fx)
     "agent-verify agent-verify-evidence:\n\t@touch wrapper-ran\n" \
     "git-hook git-hook-selftest install-hooks:\n\t@touch hook-ran\n" \
     BOOT_GUEST ":\n\t@touch guest-ran\n" \
-    "rvmachine-public-fixtures-testbin test-rvmachine-public-fixtures:\n\t@touch fixture-ran\n" \
+    "rvmachine-public-fixtures-testbin test-rvmachine-public-fixtures z23-wallet-release-goldens:\n\t@touch fixture-ran\n" \
     "z23 unknown-goal:\n\t@touch node-ran\n" \
     "vendor-ready.mk: vendor-ready\n\t@touch vendor-ran\n\t@printf '# established\\n' > $@\n" \
     "tor-ready.mk:\n\t@touch tor-ran\n\t@printf '# established\\n' > $@\n"
@@ -1114,6 +1114,8 @@ static int hooks_boot_checks(struct hooks_fx *fx)
         {{BOOT_GUEST, "Z23_GUEST_KERNEL=fixture-kernel"}, 1, "guest-ran"},
         {{BOOT_GUEST, "Z23_GUEST_KERNEL=$(UNDEFINED_KERNEL)"}, 1, "guest-ran"},
         {{"rvmachine-public-fixtures-testbin"}, 0, "fixture-ran"},
+        {{"z23-wallet-release-goldens"}, 0, "fixture-ran"},
+        {{"z23-wallet-release-goldens", "z23"}, 1, "node-ran"},
         {{"test-rvmachine-public-fixtures"}, 0, "fixture-ran"},
         {{"rvmachine-public-fixtures-testbin", "test-rvmachine-public-fixtures"}, 0, "fixture-ran"},
         {{"rvmachine-public-fixtures-testbin", "z23"}, 1, "node-ran"},
