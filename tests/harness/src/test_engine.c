@@ -31,6 +31,7 @@
 #include "vcs/vcs_object.h"
 #include "platform/private_file.h"
 #include "util/spawn.h"
+#include "util/file_tree_ops.h"
 #if defined(_WIN32)
 #include "platform/windows_path.h"
 #endif
@@ -68,11 +69,13 @@ static int pin_sync(int fd)
 #define platform_file_sync pin_sync
 #define engine_receipt_append pin_test_append
 #define engine_receipt_fits pin_test_fits
+#define engine_receipt_attempt_usage pin_test_attempt_usage
 #define engine_receipt_find_attempt pin_test_find_attempt
 #define engine_receipt_verify_chain pin_test_verify
 #include "../../../engine/modules/engine/src/engine_receipt.c"
 #undef engine_receipt_verify_chain
 #undef engine_receipt_find_attempt
+#undef engine_receipt_attempt_usage
 #undef engine_receipt_fits
 #undef engine_receipt_append
 #undef platform_file_sync
@@ -4808,6 +4811,76 @@ static int case_engine_tiers(void)
     return failures;
 }
 
+static bool receipt_stage_path(const char *root, const char *stage, char *path, size_t cap)
+{
+    char directory[PATH_MAX];
+    int n = snprintf(directory, sizeof(directory), "%s/%s", root, stage);
+    if (n < 0 || (size_t)n >= sizeof(directory) || !zcl_mkdir_p(directory, 0700).ok)
+        return false;
+    n = snprintf(path, cap, "%s/%s", directory, ENGINE_RECEIPT_FILENAME);
+    return n >= 0 && (size_t)n < cap;
+}
+
+static int receipt_cost_stage(const char *root, const char *stage, const char *role,
+                              bool review)
+{
+    static const char offered[] = "1234567890123456789012345678901234567890";
+    static const char other[] = "0123456789012345678901234567890123456789";
+    int failures = 0;
+    char path[PATH_MAX];
+    if (!receipt_stage_path(root, stage, path, sizeof(path))) return 1;
+    receipt_unlink(path);
+    struct engine_receipt r = receipt_fixture("fixture", 1200);
+    r.task_sha3 = attempt_b;
+    r.kind = review ? "review" : "build";
+    r.worktree_head = review ? offered : other;
+    r.attempt_id = attempt_a;
+    struct engine_receipt_invocation inv = receipt_invocation(0, "initial", "ok", 0, 8, -1, 3, 1, -1);
+    r.invocations = &inv;
+    r.invocations_count = 1;
+    struct engine_attempt_ref ref = {0};
+    memcpy(ref.task_sha3, attempt_b, sizeof(ref.task_sha3));
+    struct engine_attempt_usage u;
+    EN_CHECK("exact stage with missing and measured-zero counters", engine_receipt_append(path, &r, ref.receipt_sha3) &&
+             engine_receipt_attempt_usage(root, role, attempt_a, offered, &ref, &u) &&
+             u.prompt_tokens == 0 && u.completion_tokens == 8 && u.cache_read_input_tokens == -1 &&
+             u.cache_creation_input_tokens == 3 && u.reasoning_tokens == 1 && u.total_reported_tokens == -1);
+    const char *wrong = !strcmp(role, "repair") ? "write" : "repair";
+    EN_CHECK("write and repair cannot borrow one another's file",
+             !engine_receipt_attempt_usage(root, wrong, attempt_a, offered, &ref, &u));
+    if (review)
+        EN_CHECK("review must have started on this offered tip",
+                 !engine_receipt_attempt_usage(root, role, attempt_a, other, &ref, &u));
+    struct engine_attempt_ref changed = ref;
+    memcpy(changed.task_sha3, attempt_a, sizeof(changed.task_sha3));
+    EN_CHECK("a different admitted task refuses usage",
+             !engine_receipt_attempt_usage(root, role, attempt_a, offered, &changed, &u));
+    changed = ref;
+    memcpy(changed.receipt_sha3, attempt_b, sizeof(changed.receipt_sha3));
+    EN_CHECK("a different admitted receipt refuses usage",
+             !engine_receipt_attempt_usage(root, role, attempt_a, offered, &changed, &u));
+    r.invocation_totals_ambiguous = true;
+    r.attempt_id = attempt_b;
+    EN_CHECK("resumed non-additive usage stays unknown", engine_receipt_append(path, &r, changed.receipt_sha3) &&
+             engine_receipt_attempt_usage(root, role, attempt_b, offered, &changed, &u) &&
+             u.prompt_tokens == -1 && u.completion_tokens == -1 && u.total_reported_tokens == -1);
+    r.attempt_id = attempt_a;
+    EN_CHECK("a conflicting attempt refuses even the first valid receipt", engine_receipt_append(path, &r, NULL) &&
+             !engine_receipt_attempt_usage(root, role, attempt_a, offered, &ref, &u) && u.reasoning_tokens == -1);
+    receipt_unlink(path);
+    return failures;
+}
+
+static int case_receipt_attempt_cost(void)
+{
+    char root[PATH_MAX];
+    test_fmt_tmpdir(root, sizeof(root), "engine_attempt_usage", "unit");
+    int failures = receipt_cost_stage(root, "eu", "write", false);
+    failures += receipt_cost_stage(root, "eu2", "repair", false);
+    failures += receipt_cost_stage(root, "review-eu", "review", true);
+    return failures;
+}
+
 static int case_receipt_reference(const char *path, struct engine_receipt *r,
                                   const char *first_digest)
 {
@@ -7008,6 +7081,7 @@ int test_engine(void)
     failures += case_default_engine();
     failures += case_engine_tiers();
     failures += case_receipt_attempt_binding();
+    failures += case_receipt_attempt_cost();
     failures += case_receipt_chain();
     failures += case_receipt_text();
 #if !defined(_WIN32)

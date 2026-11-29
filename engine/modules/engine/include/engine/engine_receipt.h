@@ -261,4 +261,19 @@ struct engine_attempt_ref {
 bool engine_receipt_find_attempt(const char *path, const char *id, const char *kind,
                                  const char *review_head, struct engine_attempt_ref *out);
 
+/* Verified per-attempt usage from the six checked receipt totals. Each
+ * unavailable field is ENGINE_RECEIPT_UNREPORTED, including on failure.
+ * The caller supplies the retained unit directory and the exact admitted
+ * reference. Role selects eu (write), eu2 (repair), or review-eu; a review
+ * additionally requires the offered commit. This lookup does not aggregate. */
+struct engine_attempt_usage {
+    int64_t prompt_tokens, completion_tokens;
+    int64_t cache_read_input_tokens, cache_creation_input_tokens;
+    int64_t reasoning_tokens, total_reported_tokens;
+};
+bool engine_receipt_attempt_usage(const char *unit_dir, const char *role,
+                                  const char *id, const char *offered_tip,
+                                  const struct engine_attempt_ref *expected,
+                                  struct engine_attempt_usage *out);
+
 #endif /* ZCL_ENGINE_RECEIPT_H */

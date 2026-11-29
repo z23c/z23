@@ -761,12 +761,39 @@ struct attempt_lookup {
     const char *id, *kind, *review_head;
     unsigned hits;
     struct engine_attempt_ref ref;
+    bool project_usage;
+    struct engine_attempt_usage usage;
 };
 
 static const char *receipt_text(const struct json_value *doc, const char *key)
 {
     const struct json_value *value = json_get(doc, key);
     return value && value->type == JSON_STR ? json_get_str(value) : "";
+}
+
+static struct engine_attempt_usage unknown_attempt_usage(void)
+{
+    return (struct engine_attempt_usage){-1, -1, -1, -1, -1, -1};
+}
+
+static int64_t checked_usage_counter(const struct json_value *doc, const char *key)
+{
+    const struct json_value *v = json_get(doc, key);
+    return v && v->type == JSON_INT && json_get_int(v) >= 0 ? json_get_int(v) : -1;
+}
+
+static struct engine_attempt_usage read_attempt_usage(const struct json_value *doc)
+{
+    if (strcmp(receipt_text(doc, "usage_scope"), "terminal_dispatch") != 0)
+        return unknown_attempt_usage();
+    return (struct engine_attempt_usage){
+        .prompt_tokens = checked_usage_counter(doc, "total_prompt_tokens"),
+        .completion_tokens = checked_usage_counter(doc, "total_completion_tokens"),
+        .cache_read_input_tokens = checked_usage_counter(doc, "total_cache_read_input_tokens"),
+        .cache_creation_input_tokens = checked_usage_counter(doc, "total_cache_creation_input_tokens"),
+        .reasoning_tokens = checked_usage_counter(doc, "total_reasoning_tokens"),
+        .total_reported_tokens = checked_usage_counter(doc, "total_reported_tokens")
+    };
 }
 
 static void match_attempt(struct attempt_lookup *lookup, const struct json_value *doc,
@@ -782,6 +809,7 @@ static void match_attempt(struct attempt_lookup *lookup, const struct json_value
         return;
     memcpy(lookup->ref.task_sha3, task, 65);
     memcpy(lookup->ref.receipt_sha3, hash, 65);
+    if (lookup->project_usage) lookup->usage = read_attempt_usage(doc);
 }
 
 /* One chainlog line: newline-terminated, a JSON object, and carrying the
@@ -943,5 +971,44 @@ bool engine_receipt_find_attempt(const char *path, const char *id, const char *k
     if (!verify_chain(path, &report, &lookup) || lookup.hits != 1 ||
         !lookup.ref.receipt_sha3[0]) return false;
     *out = lookup.ref;
+    return true;
+}
+static const char *attempt_stage(const char *role)
+{
+    if (!role) return NULL;
+    if (strcmp(role, "write") == 0) return "eu";
+    if (strcmp(role, "repair") == 0) return "eu2";
+    if (strcmp(role, "review") == 0) return "review-eu";
+    return NULL;
+}
+
+bool engine_receipt_attempt_usage(const char *unit_dir, const char *role,
+                                  const char *id, const char *offered_tip,
+                                  const struct engine_attempt_ref *expected,
+                                  struct engine_attempt_usage *out)
+{
+    if (!out) return false;
+    *out = unknown_attempt_usage();
+    const char *stage = attempt_stage(role);
+    uint8_t commit[20];
+    if (!unit_dir || !*unit_dir || !stage || !expected || !id ||
+        !engine_receipt_attempt_id_valid(id) || !offered_tip ||
+        !zcl_hex_decode_lower(offered_tip, commit, sizeof(commit))) return false;
+
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/%s/%s", unit_dir, stage, ENGINE_RECEIPT_FILENAME);
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
+    bool review = strcmp(role, "review") == 0;
+    struct attempt_lookup lookup = {
+        .id = id, .kind = review ? "review" : "build",
+        .review_head = review ? offered_tip : NULL, .project_usage = true
+    };
+    struct engine_receipt_chain_report report;
+    if (!verify_chain(path, &report, &lookup) || lookup.hits != 1 ||
+        !lookup.ref.receipt_sha3[0] ||
+        memcmp(expected->task_sha3, lookup.ref.task_sha3, sizeof(expected->task_sha3)) ||
+        memcmp(expected->receipt_sha3, lookup.ref.receipt_sha3, sizeof(expected->receipt_sha3)))
+        return false;
+    *out = lookup.usage;
     return true;
 }
