@@ -739,12 +739,12 @@ static bool dl_worktree_ok(const char *wt)
     return !wt || !wt[0] || !dl_worktree_source_error(wt);
 }
 
+#if !defined(_WIN32)
 static bool dl_worktree_present(const char *wt)
 {
     return wt && wt[0] && dl_worktree_ok(wt);
 }
 
-#if !defined(_WIN32)
 static bool dl_worktree_file(const char *wt, const char *relative,
                              char *out, size_t cap)
 {
