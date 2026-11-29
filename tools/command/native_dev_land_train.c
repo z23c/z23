@@ -378,7 +378,7 @@ struct dl_split_edit {
     struct dl_group_member members[DL_CULPRIT_MAX];
     bool suspect[DL_CULPRIT_MAX];
     size_t planned, first, count;
-    bool updated, group_named, cleanup_failed;
+    bool updated, group_named;
 };
 
 static bool dl_split_descriptor(char *out, size_t cap, const char *intent,
@@ -538,9 +538,6 @@ static int dl_split_edit_rows(struct dl_row *rows, size_t n, void *context)
     if (getenv("ZCL_LAND_TEST_DIE_BEFORE_TRAIN_SPLIT")) _exit(85);
 #endif
     for (size_t i = 0; i < count; i++) dl_split_clear(members[i], group[i >= first]);
-    if (e->cleanup_failed)
-        (void)snprintf(head->detail, sizeof(head->detail),
-                       "train group culprit helper cleanup unconfirmed");
     e->result = *head;
     e->updated = true;
     return 1;
@@ -571,9 +568,8 @@ static bool dl_train_split(const struct dl_dirs *d, struct dl_row *row,
     size_t count = dl_group_parse(detail, groups, DL_GROUP_MAX);
     edit.group_named = count != 0;
     if (count && dl_rows_edit(d, dl_split_snapshot, &edit) && edit.planned)
-        edit.cleanup_failed = !dl_group_select(d->wt, row->base, edit.members,
-                                              edit.planned, groups, count,
-                                              edit.suspect, row);
+        (void)dl_group_select(d->wt, row->base, edit.members, edit.planned,
+                              groups, count, edit.suspect, row);
     if (!dl_rows_edit(d, dl_split_edit_rows, &edit) || !edit.updated) {
         dl_fail(reply, "TRAIN_SPLIT_FAILED", "proof", "cannot atomically split the exact train", "queue changed or is unreadable");
         return false;
@@ -589,8 +585,6 @@ static bool dl_train_split(const struct dl_dirs *d, struct dl_row *row,
         dl_log(row, line);
     }
     dl_step_reply(reply, row, "rebased");
-    if (edit.cleanup_failed)
-        (void)json_push_kv_str(&reply->data, "group_cleanup", "unconfirmed");
     return true;
 }
 

@@ -1,3 +1,3 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Source-owned capability declaration for the land train culprit mapper. */
-ZCL_MODULE_CAPABILITY("tools/command/native_dev_land_train_culprit.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "reads proc identities, writes planner answers and diagnostics, and bounds and reaps the advisory selection child and its helpers; clock reads use the unclassified platform clock seam")
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_land_train_culprit.c", CAP_FS_WRITE|CAP_CLOCK, "the checked allocator reports failures and monotonic clock reads bound in-process advisory planning between calls")

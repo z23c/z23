@@ -334,10 +334,12 @@ bool dl_group_select(const char *wt, const char *base,
                      char groups[][128], size_t count, bool suspect[],
                      const struct dl_row *head);
 #if defined(ZCL_TESTING) && !defined(_WIN32)
-bool dl_group_test_timeout(const char *pidfile);
 bool dl_group_test_split(struct dl_row *rows, size_t n, const bool suspect[]);
-bool dl_group_test_hard(long pid, char *line, size_t cap);
-bool dl_group_test_guard(long pid, uint64_t start, long group, char *line, size_t cap);
+#endif
+#if defined(ZCL_TESTING)
+bool dl_group_test_budget(const int64_t times[], size_t ntimes, size_t n,
+                          const bool route_hits[], const bool exact_hits[],
+                          bool hits[], bool exact[], size_t *calls);
 #endif
 /* The row heads a formed train (train_commit and the stacked proof_intent
  * persist together); false for every plain row, which no train code reads

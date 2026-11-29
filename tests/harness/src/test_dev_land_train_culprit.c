@@ -12,11 +12,7 @@
 
 #include "test/test_dev_land_common.h"
 #include "command/native_dev_land_internal.h"
-#include "platform/time_compat.h"
-#if defined(__linux__)
-#include <poll.h>
-#include <sys/prctl.h>
-#endif
+#include "dev/devloop.h"
 
 #if !defined(_WIN32)
 
@@ -26,7 +22,6 @@ extern void zcl_dev_land_lint_helper_for_test(const char *);
 extern size_t dl_group_parse(const char *, char groups[][128], size_t);
 extern bool dl_group_hit(const char *, char groups[][128], size_t);
 extern size_t dl_group_partition(size_t, size_t, const bool [], size_t []);
-extern bool dl_group_test_reap_deadline(long, char *, size_t);
 
 static int test_dev_land_group_parser(void)
 {
@@ -132,219 +127,83 @@ _test_next:;
     return failures;
 }
 
-static int test_dev_land_group_timeout_cleanup(void)
+static int test_dev_land_group_budget_spent(void)
 {
     int failures = 0;
-    char pidfile[1300];
-    dlx_isolate("group_timeout");
-    const char *prior = getenv("ZCL_DEVLOOP_TEST_PROCESS");
-    char *saved = prior ? strdup(prior) : NULL;
-    bool enabled = false;
-    TEST("land: planner cancellation reaps a TERM-ignoring detached session") {
-        ASSERT(!prior || saved);
-        ASSERT(mkdir(g_dlx_state, 0700) == 0);
-        ASSERT(snprintf(pidfile, sizeof(pidfile), "%s/group-timeout-pid", g_dlx_state) < (int)sizeof(pidfile));
-        ASSERT(setenv("ZCL_DEVLOOP_TEST_PROCESS", "1", 1) == 0);
-        enabled = true;
-        ASSERT(dl_group_test_timeout(pidfile));
+    const int64_t times[] = {1, 1, 1, 1, 1, 120000001};
+    const bool route[] = {true, true, true, true}, exact_in[] = {false, false, false, false};
+    bool hits[4] = {0}, exact[4] = {0};
+    size_t calls = 0;
+    TEST("land: group budget stops before the next member") {
+        ASSERT(dl_group_test_budget(times, sizeof(times) / sizeof(times[0]), 4,
+                                    route, exact_in, hits, exact, &calls));
+        ASSERT(calls == 2);
+        ASSERT(hits[0] && hits[1] && !hits[2] && !hits[3]);
+        ASSERT(!exact[0] && !exact[1] && !exact[2] && !exact[3]);
         PASS();
     }
 _test_next:;
-    if (enabled && (saved ? setenv("ZCL_DEVLOOP_TEST_PROCESS", saved, 1)
-                          : unsetenv("ZCL_DEVLOOP_TEST_PROCESS")) != 0) {
-        fprintf(stderr, "land: cannot restore isolated process fixture setting\n");
-        failures++;
-    }
-    free(saved);
-    dlx_restore();
     return failures;
 }
 
-#if defined(__linux__)
-static void dlx_group_hard_planner(int read_fd, int write_fd)
-{
-    (void)close(read_fd);
-    if (setpgid(0, 0) != 0 || signal(SIGTERM, SIG_IGN) == SIG_ERR)
-        _exit(2);
-    pid_t child = fork();
-    if (child < 0)
-        _exit(2);
-    if (child == 0) {
-        if (setsid() < 0 || signal(SIGTERM, SIG_IGN) == SIG_ERR)
-            _exit(2);
-        pid_t me = getpid();
-        if (write(write_fd, &me, sizeof(me)) != (ssize_t)sizeof(me))
-            _exit(2);
-        for (;;) pause();
-    }
-    for (;;) pause();
-}
-
-static bool dlx_group_hard_cleanup(pid_t planner, pid_t helper, int fds[2],
-                                   bool custody, int old)
-{
-    if (planner > 1) {
-        char line[256];
-        (void)dl_group_test_hard(planner, line, sizeof(line));
-    }
-    if (helper > 1 && waitpid(helper, NULL, WNOHANG) == 0) {
-        (void)kill(helper, SIGKILL);
-        (void)waitpid(helper, NULL, 0);
-    }
-    if (fds[0] >= 0) (void)close(fds[0]);
-    if (fds[1] >= 0) (void)close(fds[1]);
-    return !custody || prctl(PR_SET_CHILD_SUBREAPER, old) == 0;
-}
-
-static int test_dev_land_group_hard_cleanup(void)
-{
-    int failures = 0, old = 0, fds[2] = {-1, -1};
-    bool custody = false;
-    pid_t planner = -1, helper = -1;
-    char line[256];
-    TEST("land: hard planner timeout kills and reaps its detached helper") {
-        ASSERT(prctl(PR_GET_CHILD_SUBREAPER, &old) == 0);
-        ASSERT(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
-        custody = true;
-        ASSERT(pipe(fds) == 0);
-        planner = fork();
-        ASSERT(planner >= 0);
-        if (planner == 0)
-            dlx_group_hard_planner(fds[0], fds[1]);
-        (void)close(fds[1]); fds[1] = -1;
-        struct pollfd ready = {.fd = fds[0], .events = POLLIN};
-        ASSERT(poll(&ready, 1, 10000) > 0);
-        ASSERT(read(fds[0], &helper, sizeof(helper)) == (ssize_t)sizeof(helper));
-        bool cleaned = dl_group_test_hard(planner, line, sizeof(line));
-        planner = -1;
-        printf("[%s] ", line);
-        ASSERT(cleaned);
-        ASSERT(strcmp(line, "helper_after_hard_kill=gone n=1") == 0);
-        ASSERT(kill(helper, 0) < 0 && errno == ESRCH);
-        helper = -1;
-        PASS();
-    }
-_test_next:;
-    if (!dlx_group_hard_cleanup(planner, helper, fds, custody, old))
-        failures++;
-    return failures;
-}
-
-static int test_dev_land_group_identity_guard(void)
+static int test_dev_land_group_clock_failure(void)
 {
     int failures = 0;
-    char line[128];
-    TEST("land: wrong helper start time refuses to signal") {
-        ASSERT(!dl_group_test_guard((long)getpid(), UINT64_MAX, (long)getpgrp(),
-                                    line, sizeof(line)));
-        ASSERT(strstr(line, "helper_identity_refused pid=") == line);
-        printf("[%s] ", line);
+    const int64_t times[] = {1, 1, 1, 0};
+    const bool route[] = {true, true, true}, exact_in[] = {false, false, false};
+    bool hits[3] = {0}, exact[3] = {0};
+    size_t calls = 0;
+    TEST("land: failed group clock stops later planner calls") {
+        ASSERT(dl_group_test_budget(times, sizeof(times) / sizeof(times[0]), 3,
+                                    route, exact_in, hits, exact, &calls));
+        ASSERT(calls == 1);
+        ASSERT(hits[0] && !hits[1] && !hits[2]);
+        ASSERT(!exact[0] && !exact[1] && !exact[2]);
         PASS();
     }
 _test_next:;
     return failures;
 }
 
-static int test_dev_land_group_untracked(void)
+static int test_dev_land_group_route_fallback(void)
 {
     int failures = 0;
-    char line[128];
-    TEST("land: an already reaped planner is untracked, not gone") {
-        pid_t planner = fork();
-        ASSERT(planner >= 0);
-        if (planner == 0)
-            _exit(1);
-        ASSERT(waitpid(planner, NULL, 0) == planner);
-        ASSERT(!dl_group_test_hard(planner, line, sizeof(line)));
-        ASSERT(strcmp(line, "helper_after_hard_kill=untracked") == 0);
-        printf("[%s] ", line);
+    const int64_t times[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 120000001};
+    const bool route[] = {true, true, true}, exact_in[] = {false, false, false};
+    bool hits[3] = {0}, exact[3] = {0};
+    size_t calls = 0;
+    TEST("land: interrupted exact pass keeps route answers") {
+        ASSERT(dl_group_test_budget(times, sizeof(times) / sizeof(times[0]), 3,
+                                    route, exact_in, hits, exact, &calls));
+        ASSERT(calls == 4);
+        ASSERT(!hits[0] && hits[1] && hits[2]);
+        ASSERT(exact[0] && !exact[1] && !exact[2]);
         PASS();
     }
 _test_next:;
     return failures;
 }
 
-static void dlx_group_fixture_process(int read_fd, int write_fd, pid_t group, char ready)
+static int test_dev_land_group_cancelled(void)
 {
-    (void)close(read_fd);
-    if (setpgid(0, group) != 0 ||
-        (ready == 'p' && signal(SIGTERM, SIG_IGN) == SIG_ERR) ||
-        write(write_fd, &ready, 1) != 1)
-        _exit(2);
-    for (;;) pause();
-}
-
-static void dlx_group_fixture_reap(pid_t pid)
-{
-    if (pid > 1) {
-        (void)kill(pid, SIGKILL);
-        (void)waitpid(pid, NULL, 0);
-    }
-}
-
-static int test_dev_land_group_unsnapshotted(void)
-{
-    int failures = 0, fds[2] = {-1, -1};
-    pid_t planner = -1, outsider = -1;
-    char line[256], ready;
-    TEST("land: hard cleanup does not signal an unsnapshotted group member") {
-        ASSERT(pipe(fds) == 0);
-        planner = fork();
-        ASSERT(planner >= 0);
-        if (planner == 0)
-            dlx_group_fixture_process(fds[0], fds[1], 0, 'p');
-        struct pollfd p = {.fd = fds[0], .events = POLLIN};
-        ASSERT(poll(&p, 1, 10000) > 0 && read(fds[0], &ready, 1) == 1 && ready == 'p');
-        outsider = fork();
-        ASSERT(outsider >= 0);
-        if (outsider == 0)
-            dlx_group_fixture_process(fds[0], fds[1], planner, 'o');
-        ASSERT(poll(&p, 1, 10000) > 0 && read(fds[0], &ready, 1) == 1 && ready == 'o');
-        (void)dl_group_test_hard(planner, line, sizeof(line));
-        planner = -1;
-        (void)poll(NULL, 0, 200);
-        pid_t seen = waitpid(outsider, NULL, WNOHANG);
-        if (seen == outsider)
-            outsider = -1;
-        ASSERT(seen == 0);
+    int failures = 0;
+    const int64_t times[] = {1, 1};
+    const bool route[] = {true}, exact_in[] = {true};
+    bool hits[1] = {0}, exact[1] = {0};
+    size_t calls = 0;
+    bool prior = zcl_devloop_process_cancel_requested();
+    zcl_devloop_process_cancel_request();
+    TEST("land: already cancelled group planner makes no calls") {
+        ASSERT(dl_group_test_budget(times, sizeof(times) / sizeof(times[0]), 1,
+                                    route, exact_in, hits, exact, &calls));
+        ASSERT(calls == 0 && !hits[0] && !exact[0]);
         PASS();
     }
 _test_next:;
-    dlx_group_fixture_reap(planner);
-    dlx_group_fixture_reap(outsider);
-    if (fds[0] >= 0) (void)close(fds[0]);
-    if (fds[1] >= 0) (void)close(fds[1]);
+    if (!prior)
+        zcl_devloop_process_cancel_clear();
     return failures;
 }
-
-static int test_dev_land_group_reap_deadline(void)
-{
-    int failures = 0, fds[2] = {-1, -1};
-    pid_t planner = -1;
-    char line[256], ready;
-    TEST("land: unreapable planner returns a typed reap timeout") {
-        ASSERT(pipe(fds) == 0);
-        planner = fork();
-        ASSERT(planner >= 0);
-        if (planner == 0)
-            dlx_group_fixture_process(fds[0], fds[1], 0, 'p');
-        struct pollfd p = {.fd = fds[0], .events = POLLIN};
-        ASSERT(poll(&p, 1, 10000) > 0 && read(fds[0], &ready, 1) == 1 && ready == 'p');
-        int64_t start = platform_time_monotonic_us();
-        ASSERT(!dl_group_test_reap_deadline(planner, line, sizeof(line)));
-        int64_t elapsed = platform_time_monotonic_us() - start;
-        printf("[%s elapsed_us=%lld] ", line, (long long)elapsed);
-        ASSERT(strstr(line, "reap_timeout pid=") == line);
-        ASSERT(elapsed >= 50000 && elapsed < 5000000);
-        PASS();
-    }
-_test_next:;
-    dlx_group_fixture_reap(planner);
-    if (fds[0] >= 0) (void)close(fds[0]);
-    if (fds[1] >= 0) (void)close(fds[1]);
-    return failures;
-}
-#endif
 
 #define DLX_CU_ROWS 8
 
@@ -639,14 +498,10 @@ int test_dev_land_train_culprit_cases(void)
     failures += test_dev_land_group_parser();
     failures += test_dev_land_group_partition();
     failures += test_dev_land_group_queue_order();
-    failures += test_dev_land_group_timeout_cleanup();
-#if defined(__linux__)
-    failures += test_dev_land_group_hard_cleanup();
-    failures += test_dev_land_group_identity_guard();
-    failures += test_dev_land_group_untracked();
-    failures += test_dev_land_group_unsnapshotted();
-    failures += test_dev_land_group_reap_deadline();
-#endif
+    failures += test_dev_land_group_budget_spent();
+    failures += test_dev_land_group_clock_failure();
+    failures += test_dev_land_group_route_fallback();
+    failures += test_dev_land_group_cancelled();
     failures += test_dev_land_train_culprit_drops_named_rows();
     failures += test_dev_land_train_culprit_halves_when_unnamed();
     failures += test_dev_land_train_culprit_unowned_with_owner();
