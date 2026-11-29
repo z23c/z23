@@ -121,7 +121,8 @@ static void hero(struct gui_tree *t, const struct zw_model *m)
     gui_attr(t, GUI_A_PAD, 16);
     gui_attr(t, GUI_A_GAP, 4);
     bool release2 = zw_ironwood_release2_chain(m);
-    gui_text_bind(t, "h_hero_caption", GS_HERO_CAPTION, "home.caption");
+    if (release2) gui_text_bind(t, "h_hero_caption", GS_HERO_CAPTION, "home.caption");
+    else gui_text(t, "h_hero_caption", GS_HERO_CAPTION, "PRIVATE BALANCE");
     gui_text_bind(t, "h_hero_amount", hs == HERO_SYNCED ? GS_HERO_AMOUNT_OK : GS_HERO_AMOUNT_WARM, "home.private");
     gui_flag(t, GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     gui_text_bind(t, "h_hero_total", GS_HERO_TOTAL, "home.total");
