@@ -37,7 +37,8 @@ static struct lr_table g_table;
 
 /* The serial prologue, serial epilogue and long-pole-first gate sets. */
 static const char k_serial_pro[] = " check-git-hooks-installed check-build-epoch-integrity ";
-static const char k_serial_epi[] = " check-codeindex-coverage check-cookbook ";
+/* Indexed readers need a stable depfile set after the build-producing gates. */
+static const char k_serial_epi[] = " check-codeindex-coverage check-cookbook check-hotswap-candidates-ledger ";
 static const char k_poles[] =
     " check-windows-cross-syntax check-standalone-tools-link check-clang-portability"
     " check-vcs-no-sha1 check-windows-acceptance check-outparam-init-before-return"
