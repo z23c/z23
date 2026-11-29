@@ -177,9 +177,10 @@ static void bel_scan_proc(const char *lock, char *out, size_t cap)
 
 static void bel_holders(const char *lock, char *out, size_t cap)
 {
+    char resolved[PATH_MAX];
     (void)snprintf(out, cap, "%s", " ");
     if (lock && lock[0] && access(lock, F_OK) == 0)
-        bel_scan_proc(lock, out, cap);
+        bel_scan_proc(realpath(lock, resolved) ? resolved : lock, out, cap);
     if (out[0] == ' ' && out[1] == '\0')
         (void)snprintf(out, cap, "%s",
                        "unknown (no matching open file descriptor found)");

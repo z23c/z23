@@ -185,6 +185,64 @@ static int test_build_epoch_lock_wait_cases(const char *root)
     return failures;
 }
 
+static int test_build_epoch_lock_wait_relative(const char *root)
+{
+    int failures = 0;
+    int cwd = -1, fd = -1, readyfd[2] = {-1, -1};
+    char err[1024], pid_text[32], ready = 0;
+    pid_t holder;
+    bel_env_clear();
+    TEST("epoch lock: relative path names the holder") {
+        cwd = open(".", O_RDONLY | O_CLOEXEC);
+        ASSERT(cwd >= 0);
+        ASSERT(chdir(root) == 0);
+        ASSERT(pipe(readyfd) == 0);
+        holder = fork();
+        ASSERT(holder >= 0);
+        if (holder == 0) {
+            int held = open("epoch.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            (void)close(readyfd[0]);
+            if (held < 0 || flock(held, LOCK_EX) != 0)
+                _exit(2);
+            ready = 1;
+            if (write(readyfd[1], &ready, 1) != 1)
+                _exit(2);
+            for (;;)
+                pause();
+        }
+        g_bel_holder = holder;
+        (void)close(readyfd[1]);
+        readyfd[1] = -1;
+        ASSERT(read(readyfd[0], &ready, 1) == 1);
+        (void)snprintf(pid_text, sizeof pid_text, "%ld", (long)holder);
+        (void)setenv("ZCL_BUILD_EPOCH_LOCK_TIMEOUT", "1", 1);
+        fd = open("epoch.lock", O_RDWR | O_CLOEXEC);
+        ASSERT(fd >= 0);
+        ASSERT(bel_capture("epoch-wait", fd, "epoch.lock", "epoch admission",
+                           err, sizeof err) == 1);
+        ASSERT(strstr(err, "lock epoch.lock (held by pid(s): ") != NULL);
+        ASSERT(strstr(err, pid_text) != NULL);
+        ASSERT(strstr(err, "unknown") == NULL);
+        PASS();
+    } _test_next:;
+    bel_holder_stop();
+    if (fd >= 0)
+        (void)close(fd);
+    if (readyfd[0] >= 0)
+        (void)close(readyfd[0]);
+    if (readyfd[1] >= 0)
+        (void)close(readyfd[1]);
+    if (cwd >= 0) {
+        if (fchdir(cwd) != 0) {
+            (void)fprintf(stderr, "failed to restore cwd: %s\n", strerror(errno));
+            failures++;
+        }
+        (void)close(cwd);
+    }
+    bel_env_restore();
+    return failures;
+}
+
 int test_build_epoch_lock_wait(void);
 int test_build_epoch_lock_wait(void)
 {
@@ -192,6 +250,7 @@ int test_build_epoch_lock_wait(void)
     int failures;
     test_make_tmpdir(root, sizeof root, "epoch_lock", "root");
     failures = test_build_epoch_lock_wait_cases(root);
+    failures += test_build_epoch_lock_wait_relative(root);
     (void)test_rm_rf_recursive(root);
     if (failures == 0)
         printf("test_build_epoch_lock_wait: all passed\n");
