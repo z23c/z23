@@ -119,6 +119,7 @@ exact packages without a central registry.
   reaches the chain.
 - [`OVERLAY.md`](node/OVERLAY.md) — FlyClient, SHA3 swarm, file-service overlay,
   and onion marketplace; consensus hashes stay SHA-256d.
+- [Ironwood testnet and wallet qualification](work/IRONWOOD_TESTNET.md) — proposed fork rules, private test results, and public trial requirements.
 - [`CUSTODY_MODEL.md`](node/CUSTODY_MODEL.md) — wallet ownership and spend
   authority.
 

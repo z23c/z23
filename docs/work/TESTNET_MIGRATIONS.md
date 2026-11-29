@@ -2,15 +2,11 @@
 
 # Configurable Z23 test networks and opt-in consensus migrations
 
-Design for review against Z23 main at `7e4b79a01147736d564bbc545b8d1ca7fc2a99a2`. Command names, heights, thresholds and signal encoding below are proposals. No deployment has been scheduled.
-
-## What a tester should be able to do
-
-Start two nodes with an explicit test-network profile containing the Ironwood migration, fund a disposable wallet with mined test coins, signal for an upgrade, and observe the transition. Before activation, shield test coins into Sapling. After activation, create a shielded address, send to a second wallet using Ironwood, mine the transaction, restart the recipient, detect the note and spend it again. Also migrate a pre-activation Sapling balance. Record both peers' block hashes, transaction IDs and balances at each step.
+This design records the general migration framework proposed against revision `7e4b79a01147736d564bbc545b8d1ca7fc2a99a2`. For the selected Ironwood trial, wallet behavior, profile selector and measured results, use the [Ironwood testnet guide](IRONWOOD_TESTNET.md).
 
 ## Isolate the network first
 
-Use a generic profile selector, provisionally `z23 --testnet-profile=<manifest>`. Keep the existing testnet selector compatible. A profile may have a display label, but its canonical genesis configuration and initial consensus manifest identify the chain. There is no Ironwood-specific network type, flag, port convention, directory name or special case in the migration engine. A profile can exercise one migration, three together or different combinations over several heights. The same C23 binary can run multiple profiles in separate processes with independent stores.
+A configurable profile identifies its genesis and initial consensus manifest. Independent profiles can exercise different rule combinations and activation heights in separate node processes and stores.
 
 A genesis profile fixes reproducible genesis bytes and hash, initial active migration IDs, protocol version, network and address domain parameters, replay protection, and a commitment to the genesis-independent initial deployment manifest. Separate profiles with incompatible genesis rules need distinct chain identities, peer discovery, datadirs, wallets and address domains. Agree on collision-checked network magic and transaction branch IDs before launch. Port numbers are configurable and do not establish chain identity. Never import spendable production state or keys. Record genesis reconstruction vectors and require a handshake mismatch test even if two profiles share a display name. Local rehearsal uses explicit peers, disposable keys and test-only funding.
 
@@ -63,19 +59,7 @@ Exercise a branch with 19 signals and a branch with 18 over the same 20 heights.
 
 ## Pool policy at activation
 
-A first profile can stage (A) v6 plus Ironwood, (B) the Sapling deposit freeze, and (C) an additional independent consensus migration. A profile intended for Sapling-to-Ironwood migration should require A for B, or put A and B in one atomic proposal. Wallet receiver selection is client policy tied to the active pool and user choice; it does not require a third consensus change. Pre-fund Sapling notes on this dedicated chain before activating B so withdrawal and migration are testable.
-
-**Proposed deposit rule:** for each transaction accepted from H onward, require Sapling value balance ≥ 0, where the balance is Sapling spends minus Sapling outputs. Apply independently to every applicable transaction version, coinbase included, after normal range, proof and signature checks. A transaction without a Sapling bundle has zero Sapling balance. Per-transaction enforcement prevents one depositor from using another transaction's withdrawal in the same block. A coinbase must not create Sapling value after activation. Validate rewards under a separately specified coinbase destination rule.
-
-| Movement at or after H | Expected result |
-|---|---|
-| Transparent or Ironwood value enters Sapling with negative Sapling balance | Reject |
-| Existing Sapling note pays an Ironwood recipient and optionally returns Sapling change | Allow with a supported mixed-pool transaction, valid proofs and conservation |
-| Existing Sapling note withdraws to transparent | Allow under the applicable transaction rules |
-| Sapling spends and outputs balance exactly | Allow under the proposed net-deposit freeze |
-| New default shielded receive address and wallet-selected shielded destination/change | Prefer an Ironwood receiver after activation. For explicit recipients with no eligible receiver, return a clear error |
-
-The balance rule freezes net deposits. It cannot identify individual users' deposits inside an otherwise balanced private transfer. Forbidding every new Sapling output would also forbid ordinary Sapling change and would need a different proposal. Preserve scanning, balances, spending keys and witnesses for legacy Sapling notes. Give wallets an explicit migration operation with fee preview and confirmation. Do not silently migrate funds or reinterpret a Sapling address as Ironwood. Re-evaluate wallet defaults at the selected tip and validate mempool transactions for the next block, including expiry and reorgs.
+A profile that activates the Sapling net-deposit freeze needs an available exit path for existing holders. Require the Ironwood verifier before activating a mixed-pool migration. Pre-fund test notes before the switch. The per-transaction balance rule, change handling and protected miner rewards are specified in the [Sapling deposit proposal](SAPLING_DEPOSIT_UPGRADE.md).
 
 ## C23 implementation and verification sequence
 

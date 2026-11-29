@@ -1,8 +1,8 @@
 <!-- Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 -->
 
-# Ironwood standalone testnet candidate
+# Ironwood testnet and wallet qualification
 
-These public vectors describe an isolated test network starting at height zero. This fresh genesis contains no existing user balances. A migration preserving ZClassic notes needs an agreed source chain and transition. A deployable Ironwood profile, activation rules and peer discovery remain pending.
+Start here for the proposed public wallet trial and the evidence from its private rehearsals. Beta16 public discovery and a confirmed wallet migration remain open. The standalone test chain starts at genesis with disposable funds.
 
 ## Public wallet trial requirements
 
@@ -14,7 +14,34 @@ The proposed fork keeps normal ZClassic block timing, caps serialized blocks at 
 
 The wallet's **Migrate Sapling to Ironwood** action should accept a chosen amount or the full spendable Sapling balance. Before ordinary wallet authorization, show the network, amount leaving Sapling, zero fee, identical amount arriving in the user's Ironwood wallet, and remaining Sapling balance. Track pending and verified status separately. Verify the recipient can recognize the note after reopening the wallet and a second synced node independently confirms its transaction. Exercise one zatoshi, a partial balance with change, and a full balance spanning multiple notes. Five test ZCL is the demonstration amount.
 
-## Network identity
+## Private Release2 qualification on 2026-11-29
+
+The public trial is pending. The following observations used disposable wallets and the private Release2 node binary with SHA-256 `952599d3884d925c97ba3d31e6734e60153ced379476f8b4755fe6a4c3e4cab4`, except for the separately qualified size boundary. Heights below belong to individual test histories.
+
+| Check | Observed result |
+| --- | --- |
+| Serialized size | A private cap-active branch accepted 200,000 bytes and refused 200,001. |
+| Holder withdrawal after the vote | With 19 of 20 signals for each slot, a holder withdrew 1 test ZCL from 1.25 at height 145. The ordinary withdrawal paid 100 zatoshis and returned 0.24999900 to Sapling. A second node synced from genesis and found transaction `33ce4a169cbb773c89da61cedaab31439d68745fc48fed962357ddde70930653` in the same block. |
+| Freeze at equal parent heights | An inactive branch mined a 0.01 test ZCL deposit at height 146. At height 145 the active branch still held the input and rejected the same signed deposit at relay. It also rejected a solved block carrying the deposit and accepted its empty sibling. |
+| Wallet display | The read-only chooser displayed 6.25 test coins in Sapling at height 107, with a separate 5-coin ordinary single-send limit. Switching back to the ordinary profile and reselecting Release2 restored the funded view. |
+| Zero-fee migration | A reference signer spent a funded one-zatoshi test note entirely into Ironwood. Native decoding yielded Sapling +1 and Ironwood −1. Relay returned “insufficient fee”. In a mined candidate at height 104, the script and proof stages recorded success. The reducer remained at height 103. Transaction `31f3185c36a079840c295521e7a9fa17c7ef2f90e7692ec225c5ede0df9e18b4` has no confirmed receipt from that run. |
+
+Before publishing a joinable beta16 network, qualify zero-fee relay, block application, wallet authorization and recipient recovery together. Check the public profile’s 75-second target, discovery and isolation on two clean installations. Private Release2 uses a 150-second target. If a short-lived trial is replaced, publish the replacement generation and its identity, give it a separate wallet and datadir, and have testers select it explicitly.
+
+### Reproducing the checks
+
+From a build-ready checkout, run the registered groups for signal counting, rule selection and shielded authorization. The signed five-coin vector exercises the cryptography independently of live wallet funding. [Five-coin vector](../../tests/fixtures/ironwood/holder-five-output-only.v6)
+
+```sh
+make t-fast ONLY=miner_signal_round,miner_signal_catalog,research_rules,research_rules_gate,ironwood_bundle_auth
+```
+
+<!-- claim: symbol-present ironwood_bundle_auth tools/dev/test_group_catalog.def # registered mixed-pool authorization check -->
+<!-- claim: symbol-present research_rules_gate tools/dev/test_group_catalog.def # registered parent-rule checks -->
+
+For the live trial, fund notes before activation, record their commitments and the proven parent, and compare branches at the same height. Confirm the identical signed deposit still has an unspent input on both. Submit it to the mempool and in a solved block, then submit an empty sibling as a control. For migration, record the native fee, both signed pool balances, the second node’s applied inclusion hash and the amount recognized by the reopened recipient wallet.
+
+## Standalone rehearsal network identity
 
 The sealed research descriptor selects Ironwood by its 276-byte genesis below. Its P2P port is 28033, its RPC port is 28023, and its data directory is named `ironwood-research`. It specifies no discovery seeds. Its inherited Overwinter and Sapling activation heights are both disabled. Testing a Sapling withdrawal on this chain requires an agreed activation schedule and spendable notes before the deposit freeze takes effect. A fresh-chain rehearsal must also allow 100 blocks for coinbase maturity before funding those notes.
 
@@ -70,13 +97,12 @@ A node profile needs an explicit startup selector, a separate base datadir and w
 
 ## First private ballot selection
 
-Miners on the private research network continue mining with Equihash (48,5). Slot 0 proposes an inclusive 200,000-byte limit on the serialized block. Slot 1 proposes freezing new net deposits into Sapling. Miners signal each proposal separately in the coinbase. In the 20-block qualification window, a slot needs at least 19 votes. Test both 19/18 and 18/19 outcomes.
+Private miners signal the block-size cap in slot 0 and the Sapling net-deposit freeze in slot 1 through the coinbase. Qualify competing branches with 19 and 18 votes in opposite slots. [Block-size rule](BLOCK_SIZE_UPGRADE.md) · [Deposit rule](SAPLING_DEPOSIT_UPGRADE.md) · [Signal encoding](MINER_SIGNALING.md)
 
 The selected release history is a fresh private chain with the fixed genesis above, a separate release identity and data directory. Preserve the existing rehearsal history. The selected schedule activates Overwinter and Sapling at height 0. The sealed rehearsal descriptor retains its historical settings. Start the Ironwood v6 shielded pool at height 1 only after the full verifier is ready. During heights 1–120, mature a protected mining reward, fund Sapling notes, and exercise v6 deposit and spend paths.
 
 The ballot window is inclusive at heights 121–140, with at least 19 of 20 votes required independently for each slot. If slot 0 locks in, its block-size cap activates at height 143. If slot 1 locks in, its Sapling deposit freeze activates at height 144. Equihash (48,5) remains the mining algorithm.
 
-Qualification remains open. Before release, verify the 200,000/200,001-byte boundary with mined blocks, spend a mature protected mining reward, confirm withdrawals during the freeze, and replay a fork that changes the decisive vote. Verify a clean sync from genesis through height 28 via normal startup, where the old history diverged. Use a separately authenticated release catalog for the selected heights. The example catalog below is not the release pin.
 
 The selected [ballot manifest](../../tests/fixtures/ironwood/selected-manifest.json) is 224 bytes including its final newline. Its fork ID is SHA3-256 of the ASCII string `Z23/Ironwood/private-testnet/2026-11-29/release-1`, without a NUL terminator: `def636460fec42410bf914fcc19541b050787dacd3638d2920ad49d64742ed35`. With the fixed genesis above, the independently expected v1 catalog digest is `bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af`. The manifest file SHA3-256 is `2ab8c84b459c331e946a5848f9a84ed9df5e6c908388d170669c683c47c2b8b5`; it is a file checksum, not the catalog digest.
 
