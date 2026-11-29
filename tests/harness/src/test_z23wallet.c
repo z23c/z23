@@ -572,6 +572,12 @@ static void test_unspent_evidence(void)
           ok && res.bal->rows[1].unconfirmed && res.bal->rows[1].zat == 700000000 &&
           res.bal->rows[1].confirmed_zat == 400000000);
     zw_result_release(&res);
+    write_file(n.dir, "listunspent.json",
+        "[{\"address\":\"" TA "\",\"amount\":21000001,\"confirmations\":1}]");
+    struct zw_result invalid = {0};
+    CHECK("out-of-range whole coin amount invalidates the unspent report",
+          zw_query_run(n.rpc, ZW_Q_BALANCES, &invalid) == ZW_ERR_BAD_REPLY && !invalid.bal);
+    zw_result_release(&invalid);
     node_stop(&n);
 }
 

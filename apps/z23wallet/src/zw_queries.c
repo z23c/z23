@@ -73,12 +73,6 @@ static bool parse_net(const struct json_value *r, struct zw_net *n)
     return true;
 }
 
-static bool amount_key(const struct json_value *r, const char *k, int64_t *out)
-{
-    const struct json_value *v = json_get(r, k);
-    return v && !json_is_null(v) && zw_amount_from_json(v, out);
-}
-
 static int64_t zatoshi_or(const struct json_value *r, const char *k, int64_t fallback)
 {
     const struct json_value *v = json_get(r, k);
@@ -139,8 +133,8 @@ static bool parse_summary(const struct json_value *r, struct zw_wallet *w)
     return true;
 }
 
-/* Legacy totals are in coins, even when JSON serializes an integral value. */
-static bool legacy_coin_key(const struct json_value *r, const char *key, int64_t *out)
+/* Legacy totals and unspent amounts are in coins, including integral JSON values. */
+static bool coin_amount_key(const struct json_value *r, const char *key, int64_t *out)
 {
     const struct json_value *v = json_get(r, key);
     if (v && v->type == JSON_INT) {
@@ -156,9 +150,9 @@ static bool parse_legacy_total(const struct json_value *r, struct zw_wallet *w)
 {
     if (r->type != JSON_OBJ) return false;
     int64_t t = 0, p = 0, total = 0;
-    if (!legacy_coin_key(r, "private", &p) || !legacy_coin_key(r, "transparent", &t)) return false;
+    if (!coin_amount_key(r, "private", &p) || !coin_amount_key(r, "transparent", &t)) return false;
     if (!json_get(r, "total") && !json_get(r, "encumbered")) total = balance_sum(p, t);
-    else if (!legacy_coin_key(r, "total", &total)) total = -1;
+    else if (!coin_amount_key(r, "total", &total)) total = -1;
     w->private_reported = p;
     w->ironwood_ownership = ZW_OWNERSHIP_UNKNOWN;
     w->spendable = p;
@@ -246,7 +240,7 @@ static bool acc_unspent(struct bal_acc *acc, const struct json_value *arr)
     for (size_t i = 0; i < n; i++) {
         const struct json_value *u = json_at(arr, i), *a = u ? json_get(u, "address") : NULL;
         int64_t zat = 0;
-        if (!u || !amount_key(u, "amount", &zat)) return false;
+        if (!u || !coin_amount_key(u, "amount", &zat)) return false;
         /* listunspent leaves "address" out when the script has no single
          * destination (multisig, nonstandard): that row has nothing to show. */
         if (!a || a->type != JSON_STR) continue;
