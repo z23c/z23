@@ -55,8 +55,10 @@ static bool chainstate_add_entry(struct chainstate_entry **entries, size_t *coun
         *capacity = next_capacity;
     }
     struct chainstate_entry *e = &(*entries)[*count];
-    e->name = zcl_strdup(name, "chainstate_census_name");
+    size_t name_size = strlen(name) + 1;
+    e->name = zcl_malloc(name_size, "chainstate_census_name");
     if (!e->name) return false;
+    memcpy(e->name, name, name_size);
     e->fields[0] = (uint64_t)st.st_size;
     e->fields[1] = (uint64_t)st.st_mtim.tv_sec;
     e->fields[2] = (uint64_t)st.st_mtim.tv_nsec;
