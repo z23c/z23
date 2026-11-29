@@ -13,6 +13,8 @@
 
 #include "json/json.h"
 #include "platform/os_proc.h"
+#include "platform/path_compat.h"
+#include "util/path_util.h"
 #include "platform/time_compat.h"
 #include "plugin/plugin_pack.h"
 #include "plugin/plugin_attest.h"
@@ -56,10 +58,10 @@ const char *plg_str(const struct zcl_command_request *request,
 bool zcl_native_plugin_root(char *out, size_t cap)
 {
     const char *home = getenv("HOME");
-    if (!home || home[0] != '/')
-        return false;
-    int n = snprintf(out, cap, "%s/.z23/plugins", home);
-    return n > 0 && (size_t)n < cap;
+#ifdef _WIN32
+    if (!home || !*home) home = getenv("USERPROFILE");
+#endif
+    return platform_path_is_absolute(home) && zcl_path_join(out, cap, home, ".z23/plugins");
 }
 
 static bool plg_begin(const struct zcl_command_request *request,

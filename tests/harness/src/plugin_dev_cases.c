@@ -6,6 +6,7 @@
  *          ~/.z23 is never read. */
 
 #include "test/plugin_dev_cases.h"
+#include "test/fixture_environment.h"
 #include "test/test_core.h"
 
 #include "command/native_command.h"
@@ -451,9 +452,41 @@ static int pdc_case_key_step(struct pdc_env *e)
     return failures;
 }
 
+static bool pdc_root_matches(const char *home, const char *expected)
+{
+    char root[256];
+    if ((home ? setenv("HOME", home, 1) : unsetenv("HOME")) != 0) return false;
+    bool resolved = zcl_native_plugin_root(root, sizeof root);
+    if (!expected) return !resolved;
+    return resolved && strcmp(root, expected) == 0 && !zcl_native_plugin_root(root, 3);
+}
+
+static int pdc_store_home_cases(void)
+{
+    struct fixture_env home = {0}, profile = {0};
+    bool ok = fixture_env_save(&home, "HOME") && fixture_env_save(&profile, "USERPROFILE");
+    if (ok) {
+        ok = setenv("USERPROFILE", "D:/fallback", 1) == 0 &&
+            pdc_root_matches("relative", NULL);
+#ifdef _WIN32
+        ok = ok && pdc_root_matches("C:/chosen", "C:/chosen/.z23/plugins") &&
+            pdc_root_matches("//server/share", "//server/share/.z23/plugins") &&
+            pdc_root_matches("C:relative", NULL) && pdc_root_matches("/rooted", NULL) &&
+            pdc_root_matches("//?/C:/device", NULL) && pdc_root_matches(NULL, "D:/fallback/.z23/plugins");
+#else
+        ok = ok && pdc_root_matches("/chosen", "/chosen/.z23/plugins") && pdc_root_matches(NULL, NULL);
+#endif
+    }
+    bool profile_restored = fixture_env_restore(&profile);
+    bool home_restored = fixture_env_restore(&home);
+    if (ok && profile_restored && home_restored) return 0;
+    fputs("plugin store home selection or path bounds failed\n", stderr);
+    return 1;
+}
+
 int plugin_dev_cases(void)
 {
-    int failures = 0;
+    int failures = pdc_store_home_cases();
     struct pdc_env e;
     const char *old_home = getenv("HOME");
     char saved[PATH_MAX] = "";
