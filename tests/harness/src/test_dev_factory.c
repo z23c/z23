@@ -732,6 +732,33 @@ static int dfx_case_malformed_cpu(const char *base, const char *jobs,
         PASS();
     }
 
+    TEST("factory: malformed duplicate CPU counter stays unknown") {
+        char dir[700];
+        const struct json_value *by, *row, *unknown;
+        (void)snprintf(dir, sizeof(dir), "%s/cpu_duplicate", base);
+        dfx_attempt(dir, "known", "step=test proof_cpu_self_ms=600000 "
+                    "proof_cpu_children_ms=3000000\n",
+                    "test_selection=exact\n", 0);
+        dfx_attempt(dir, "duplicate", "step=test proof_cpu_self_ms=bad "
+                    "proof_cpu_self_ms=0 proof_cpu_children_ms=0\n",
+                    "test_selection=exact\n", 0);
+        dfx_env(jobs, land, dir, proc);
+        dfx_run(&c, 48);
+        ASSERT(dfx_ok(&c));
+        by = dfx_at(&c, "proof_attempts.by_selection");
+        ASSERT(by && json_size(by) == 1);
+        row = json_at(by, 0);
+        ASSERT_EQ((int)json_get_int(json_get(row, "n")), 2);
+        unknown = json_get(row, "cpu_unknown_attempts");
+        ASSERT(unknown && unknown->type == JSON_INT);
+        ASSERT_EQ((int)json_get_int(unknown), 1);
+        ASSERT(json_get_real(json_get(row, "avg_cpu_h")) > 0.99);
+        ASSERT(json_get_real(json_get(row, "avg_cpu_h")) < 1.01);
+        dfx_end(&c);
+        dfx_env(jobs, land, att, proc);
+        PASS();
+    }
+
 _test_next:;
     return failures;
 }

@@ -1565,7 +1565,7 @@ struct fac_group {
 
 struct fac_phase_ctx {
     bool saw_test, saw_lint;
-    bool self_known, children_known;
+    bool self_known, children_known, self_bad, children_bad;
     int64_t test_ms, self_ms, children_ms, lock_ms;
 };
 
@@ -1593,11 +1593,13 @@ static void fac_phase_token(const char *tok, bool is_test,
         p->test_ms = fac_token_int(tok + 11);
     else if (strncmp(tok, "lint_wall_ms=", 13) == 0)
         p->saw_lint = true;
-    else if (strncmp(tok, "proof_cpu_self_ms=", 18) == 0)
+    else if (strncmp(tok, "proof_cpu_self_ms=", 18) == 0) {
         p->self_known = fac_cpu_token(tok + 18, &p->self_ms);
-    else if (strncmp(tok, "proof_cpu_children_ms=", 22) == 0)
+        p->self_bad |= !p->self_known;
+    } else if (strncmp(tok, "proof_cpu_children_ms=", 22) == 0) {
         p->children_known = fac_cpu_token(tok + 22, &p->children_ms);
-    else if (strncmp(tok, "queue_lock_wait_ms=", 19) == 0)
+        p->children_bad |= !p->children_known;
+    } else if (strncmp(tok, "queue_lock_wait_ms=", 19) == 0)
         p->lock_ms = fac_token_int(tok + 19);
 }
 
@@ -1707,7 +1709,8 @@ static void fac_read_attempt(const char *dir, const char *name,
             failure.classification == ZCL_PROOF_HISTORY_FAILURE;
     }
     a->test_ms = p.test_ms;
-    a->cpu_known = p.self_known && p.children_known;
+    a->cpu_known = p.self_known && p.children_known &&
+                   !p.self_bad && !p.children_bad;
     a->cpu_ms = (double)p.self_ms + (double)p.children_ms;
     a->lock_ms = p.lock_ms;
     if (a->real)
