@@ -2593,6 +2593,12 @@ Z23_FLAG("ZCL_TEST_REAL_INSTALL_BUNDLE", "env_test", "-", "-",
           "public bundle for the opt-in post-commit interruption fixture; first use tests/harness/src/consensus_state_real_postcommit_test.h:auto")
 Z23_FLAG("ZCL_TEST_REAL_INSTALL_HISTORY", "env_test", "-", "-",
           "public history archive copied by the opt-in post-commit interruption fixture; first use tests/harness/src/consensus_state_real_postcommit_test.h:auto")
+Z23_FLAG("ZCL_TEST_BG_UNDO_REQUIRED", "env_test", "-", "-",
+          "require the pinned external background undo retry fixture; first use tests/harness/src/test_bg_validation_credit_retry.c:auto")
+Z23_FLAG("ZCL_TEST_BG_UNDO_HISTORY", "env_test", "-", "-",
+          "pinned public history archive for background undo retry; first use tests/harness/src/test_bg_validation_credit_retry.c:auto")
+Z23_FLAG("ZCL_TEST_BG_UNDO_VIEW", "env_test", "-", "-",
+          "read-only public blk and rev files for background undo retry; first use tests/harness/src/test_bg_validation_credit_retry.c:auto")
 Z23_FLAG("ZCL_TEST_REAL_INSTALL_SCRATCH", "env_test", "-", "-",
           "private scratch root for the opt-in post-commit interruption fixture; first use tests/harness/src/consensus_state_real_postcommit_test.h:auto")
 Z23_FLAG("ZCL_TEST_REAL_INSTALL_PARAMS", "env_test", "-", "-",
