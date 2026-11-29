@@ -20,7 +20,7 @@ static const char *listed_sapling(const struct zw_balances *list)
 const char *zw_receive_address(const struct zw_model *m)
 {
     const char *listed;
-    if (!m || m->conn != ZW_CONN_ONLINE) return NULL;
+    if (!m || m->conn != ZW_CONN_ONLINE || zw_ironwood_chain(m)) return NULL;
     if (zw_addr_check(m->rcv.fresh_z) == ZW_AT_SAPLING) return m->rcv.fresh_z;
     listed = listed_sapling(m->rcv.list);
     return listed ? listed : listed_sapling(m->bal);
@@ -32,6 +32,8 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
         return "Share this private address. A payment to it does not reveal your other funds.";
     if (!m || m->conn != ZW_CONN_ONLINE)
         return "Connect to your node to see a receive address.";
+    if (zw_ironwood_chain(m))
+        return "An Ironwood private receive address is unavailable in this wallet.";
     if (!m->bal && !m->rcv.list && m->rcv.fresh_z[0] == '\0')
         return "Looking up your receive address.";
     return "This wallet has no private receive address yet.";

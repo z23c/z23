@@ -1959,6 +1959,30 @@ static bool receive_copied(struct scene *s, const char *want)
     return nclip == strlen(want) && !strcmp(clip, want);
 }
 
+static void test_receive_network_switch(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.have_chain = true;
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
+    snprintf(s.m.rcv.fresh_z, sizeof(s.m.rcv.fresh_z), "%s", SEND_Z0);
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
+    CHECK("mainnet publishes the cached receive address",
+          !strcmp(gui_ui_get(s.ui, "receive.address"), SEND_Z0));
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
+    zw_receive_publish(&s.m, s.ui);
+    CHECK("switch to Ironwood clears the selectable Sapling address",
+          !strcmp(gui_ui_get(s.ui, "receive.address"), ""));
+    CHECK("Ironwood explains private receive availability",
+          strstr(gui_ui_get(s.ui, "receive.note"), "Ironwood") != NULL);
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
+    zw_receive_publish(&s.m, s.ui);
+    CHECK("switch back restores the mainnet receive address",
+          !strcmp(gui_ui_get(s.ui, "receive.address"), SEND_Z0));
+    scene_free(&s);
+}
+
 static void test_receive_screen(void)
 {
     struct scene s = {0};
@@ -1991,6 +2015,7 @@ int test_z23wallet(void)
     printf("\n=== z23wallet ===\n");
     g_fail = 0;
     test_receive_refuses();
+    test_receive_network_switch();
     test_receive_screen();
     test_bench_host_memory();
     test_amount();
