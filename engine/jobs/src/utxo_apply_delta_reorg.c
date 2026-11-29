@@ -19,6 +19,7 @@
 #include "jobs/utxo_reorg_reconcile.h"
 #include "services/island_anchor.h"   /* FlySync rung floor */
 #include "chain/chain.h"
+#include "chain/chainparams.h"
 #include "core/uint256.h"
 #include "event/event.h"
 #include "coins/coins.h"
@@ -299,6 +300,119 @@ static bool unwind_pool_totals(sqlite3 *db, int fork_plus1, int last_h)
     return true;
 }
 
+static const struct chain_research_descriptor *ironwood_rewind_profile(void)
+{
+    const struct chain_research_descriptor *d = chain_research_profile_current();
+    if (!d || (d->id != CHAIN_RESEARCH_IRONWOOD &&
+               d->id != CHAIN_RESEARCH_IRONWOOD_RELEASE2) ||
+        d != chain_research_profile_get(d->id) || !d->chain ||
+        chain_params_get() != d->chain || !d->base || !d->base->strDataDir)
+        return NULL;
+    return d;
+}
+
+static bool ironwood_rewind_delta_schema(sqlite3 *db, bool *ready)
+{
+    *ready = false;
+    int branch = sqlite3_table_column_metadata(db, NULL, "utxo_apply_delta",
+        "branch_hash", NULL, NULL, NULL, NULL, NULL);
+    int covered = sqlite3_table_column_metadata(db, NULL, "utxo_apply_delta",
+        "ironwood_nf_covered", NULL, NULL, NULL, NULL, NULL);
+    if (branch == SQLITE_ERROR || covered == SQLITE_ERROR)
+        return true;
+    if (branch != SQLITE_OK || covered != SQLITE_OK) {
+        LOG_WARN("utxo_apply",
+                 "[utxo_apply] coverage rewind schema probe failed branch=%d covered=%d",
+                 branch, covered);
+        return false;  // raw-return-ok:logged-above
+    }
+    *ready = true;
+    return true;
+}
+
+static bool ironwood_rewind_future_rows(sqlite3 *db, int parent,
+                                        bool *found)
+{
+    *found = false;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT 1 FROM nullifiers WHERE pool=2 AND height>? LIMIT 1",
+            -1, &st, NULL) != SQLITE_OK) {
+        LOG_WARN("utxo_apply",
+                 "[utxo_apply] coverage future-nullifier prepare failed: %s",
+                 sqlite3_errmsg(db));
+        return false;  // raw-return-ok:logged-above
+    }
+    bool ok = sqlite3_bind_int(st, 1, parent) == SQLITE_OK;
+    int rc = ok ? sqlite3_step(st) : SQLITE_ERROR;  // raw-sql-ok:progress-kv-kernel-store
+    if (rc == SQLITE_ROW)
+        *found = true;
+    else if (rc != SQLITE_DONE) {
+        LOG_WARN("utxo_apply",
+                 "[utxo_apply] coverage future-nullifier step rc=%d", rc);
+        ok = false;
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static bool ironwood_rewind_restore_parent(sqlite3 *db,
+    const struct chain_research_descriptor *d, int parent)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT branch_hash,ironwood_nf_covered FROM utxo_apply_delta "
+            "WHERE height=?",
+            -1, &st, NULL) != SQLITE_OK) {
+        LOG_WARN("utxo_apply",
+                 "[utxo_apply] coverage parent prepare failed: %s",
+                 sqlite3_errmsg(db));
+        return false;  // raw-return-ok:logged-above
+    }
+    bool ok = sqlite3_bind_int(st, 1, parent) == SQLITE_OK;
+    int rc = ok ? sqlite3_step(st) : SQLITE_ERROR;  // raw-sql-ok:progress-kv-kernel-store
+    if (rc == SQLITE_ROW) {
+        const void *hash = sqlite3_column_blob(st, 0);
+        if (hash && sqlite3_column_bytes(st, 0) == 32 &&
+            sqlite3_column_type(st, 1) == SQLITE_INTEGER &&
+            sqlite3_column_int64(st, 1) == 1 &&
+            !nullifier_kv_ironwood_coverage_write_in_tx(db,
+                d->chain->consensus.hashGenesisBlock.data, parent, hash)) {
+            LOG_WARN("utxo_apply",
+                     "[utxo_apply] coverage parent marker write failed h=%d",
+                     parent);
+            ok = false;
+        }
+    } else if (rc != SQLITE_DONE) {
+        LOG_WARN("utxo_apply", "[utxo_apply] coverage parent step rc=%d", rc);
+        ok = false;
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static bool ironwood_rewind_restore_coverage(sqlite3 *db, int first_h,
+                                             int last_h)
+{
+    if (first_h <= 0 || last_h < first_h)
+        return true;
+    const struct chain_research_descriptor *d = ironwood_rewind_profile();
+    if (!d)
+        return true;
+    bool ready = false;
+    if (!ironwood_rewind_delta_schema(db, &ready))
+        return false;  // raw-return-ok:logged-by-callee
+    if (!ready)
+        return true;
+    int parent = first_h - 1;
+    bool future = false;
+    if (!ironwood_rewind_future_rows(db, parent, &future))
+        return false;  // raw-return-ok:logged-by-callee
+    if (future)
+        return true;
+    return ironwood_rewind_restore_parent(db, d, parent);  // raw-return-ok:logged-by-callee
+}
+
 /* Delete the log + delta + nullifier rows for heights in
  * [fork_plus1 .. last_h]. The nullifier pass enforces the rewind invariant
  * (storage/nullifier_kv.h): every cursor rewind deletes the nullifiers
@@ -363,6 +477,8 @@ static bool utxo_apply_delete_rows_above_impl(sqlite3 *db, int fork_plus1, int l
             else stage_log_rows_note_delete("utxo_apply_log", (int64_t)changed);
         }
     }
+    if (!ironwood_rewind_restore_coverage(db, fork_plus1, last_h))
+        return false;  // raw-return-ok:logged-by-callee
     if (!anchor_kv_delete_range(db, fork_plus1, last_h)) {
         LOG_WARN("utxo_apply",
                  "[utxo_apply] unwind anchor delete failed range=[%d,%d]",

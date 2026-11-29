@@ -18,6 +18,7 @@
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 #include "script/script.h"  /* script_is_unspendable — UTXO-set exclusion */
+#include "storage/nullifier_kv.h"
 #include "util/log_macros.h"
 #include "util/reducer_stage_profile.h"
 #include "util/safe_alloc.h"
@@ -816,13 +817,26 @@ bool utxo_apply_ensure_delta_schema(sqlite3 *db)
         "  height       INTEGER PRIMARY KEY,"
         "  branch_hash  BLOB    NOT NULL,"
         "  spent_blob   BLOB    NOT NULL,"
-        "  added_blob   BLOB    NOT NULL"
+        "  added_blob   BLOB    NOT NULL,"
+        "  ironwood_nf_covered INTEGER"
         ")";
     char *err = NULL;
     if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
         LOG_WARN("utxo_apply", "[utxo_apply] delta schema ensure failed: %s", err ? err : "(no message)");
         if (err) sqlite3_free(err);
-        return false;
+        return false;  // raw-return-ok:logged-above
+    }
+    bool covered_present = sqlite3_table_column_metadata(db, NULL,
+        "utxo_apply_delta", "ironwood_nf_covered", NULL, NULL, NULL, NULL,
+        NULL) == SQLITE_OK;
+    if (!covered_present && sqlite3_exec(db,
+            "ALTER TABLE utxo_apply_delta "
+            "ADD COLUMN ironwood_nf_covered INTEGER",
+            NULL, NULL, &err) != SQLITE_OK) {
+        LOG_WARN("utxo_apply", "[utxo_apply] delta coverage migration failed: %s",
+                 err ? err : "(no message)");
+        if (err) sqlite3_free(err);
+        return false;  // raw-return-ok:logged-above
     }
     return true;
 }
@@ -906,7 +920,8 @@ static bool delta_persist_impl(sqlite3 *db, int height,
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(db,
         "INSERT OR REPLACE INTO utxo_apply_delta "
-        "(height, branch_hash, spent_blob, added_blob) VALUES (?,?,?,?)",
+        "(height, branch_hash, spent_blob, added_blob, ironwood_nf_covered) "
+        "VALUES (?,?,?,?,?)",
         -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         LOG_WARN("utxo_apply", "[utxo_apply] delta prepare failed: %s", sqlite3_errmsg(db));
@@ -918,6 +933,7 @@ static bool delta_persist_impl(sqlite3 *db, int height,
                        branch_hash ? 32 : 0, SQLITE_STATIC);
     sqlite3_bind_blob (stmt, 3, spent_blob, (int)spent_len, SQLITE_STATIC);
     sqlite3_bind_blob (stmt, 4, added_blob, (int)added_len, SQLITE_STATIC);
+    sqlite3_bind_null(stmt, 5);
     rc = sqlite3_step(stmt);  // raw-sql-ok:progress-kv-kernel-store
     sqlite3_finalize(stmt);
     free(spent_blob); free(added_blob);
@@ -939,4 +955,36 @@ bool utxo_apply_delta_persist(sqlite3 *db, int height,
         REDUCER_PROFILE_UTXO_APPLY, RPF_UA_DELTA_PERSIST_US,
         (uint64_t)(platform_time_monotonic_us() - t0));
     return ok;
+}
+
+bool utxo_apply_delta_ironwood_cover_in_tx(sqlite3 *db,
+    const uint8_t genesis[32], int height, const struct uint256 *branch_hash)
+{
+    if (!db || !genesis || height < 0 || !branch_hash ||
+        sqlite3_get_autocommit(db) != 0)
+        return false;
+    if (!utxo_apply_ensure_delta_schema(db))
+        return false;  // raw-return-ok:logged-by-callee
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+            "UPDATE utxo_apply_delta SET ironwood_nf_covered=1 "
+            "WHERE height=? AND branch_hash=?",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        LOG_WARN("utxo_apply", "[utxo_apply] delta coverage prepare failed: %s",
+                 sqlite3_errmsg(db));
+        return false;
+    }
+    bool bound = sqlite3_bind_int(stmt, 1, height) == SQLITE_OK &&
+        sqlite3_bind_blob(stmt, 2, branch_hash->data, 32,
+                          SQLITE_TRANSIENT) == SQLITE_OK;
+    int rc = bound ? sqlite3_step(stmt) : SQLITE_ERROR;  // raw-sql-ok:progress-kv-kernel-store
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE || sqlite3_changes(db) != 1) {
+        LOG_WARN("utxo_apply",
+                 "[utxo_apply] exact delta coverage row missing h=%d rc=%d",
+                 height, rc);
+        return false;
+    }
+    return nullifier_kv_ironwood_coverage_write_in_tx(db, genesis, height,
+                                                       branch_hash->data);
 }

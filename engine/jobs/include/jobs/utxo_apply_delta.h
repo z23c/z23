@@ -142,6 +142,13 @@ bool utxo_apply_delta_persist(sqlite3 *db, int height,
                               const struct uint256 *branch_hash,
                               const struct delta_summary *s);
 
+/* Authorize coverage only on an exact persisted height+branch delta. The
+ * per-height flag and global tip marker commit or roll back with the caller's
+ * transaction. A replacement delta always starts with NULL coverage. */
+bool utxo_apply_delta_ironwood_cover_in_tx(sqlite3 *db,
+    const uint8_t genesis[32], int height,
+    const struct uint256 *branch_hash);
+
 /* The stage-side disconnect path. Detects an active-chain reorg below
  * the persisted cursor, walks down to the fork point, emits inverse
  * UTXO events for the abandoned blocks (when author==STAGE), deletes the

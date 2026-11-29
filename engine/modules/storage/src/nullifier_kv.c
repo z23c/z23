@@ -25,6 +25,8 @@
 #define IRONWOOD_NF_COVERAGE_SIZE 69u
 
 static bool ironwood_coverage_delete(sqlite3 *db);
+static bool ironwood_delta_coverage_invalidate(sqlite3 *db, int64_t first_h,
+                                               bool all);
 
 #define NF_ACTIVATION_KEY "nullifier_kv.activation_cursor"
 static bool marker_set_i64_in_tx(sqlite3 *db, const char *key, int64_t value)
@@ -308,7 +310,8 @@ static bool nullifier_kv_reset_impl_in_tx(sqlite3 *db, int64_t activation_cursor
     }
     if (err) sqlite3_free(err);
 
-    if (!nullifier_kv_ironwood_coverage_invalidate_in_tx(db))
+    if (!nullifier_kv_ironwood_coverage_invalidate_in_tx(db) ||
+        !ironwood_delta_coverage_invalidate(db, 0, true))
         return false;
     if (!nf_activation_set_in_tx(db, activation_cursor)) {
         LOG_WARN("nullifier_kv",
@@ -836,6 +839,41 @@ static bool ironwood_mutation_finish(sqlite3 *db, bool own, bool ok)
     return ok;
 }
 
+static bool ironwood_delta_coverage_invalidate(sqlite3 *db, int64_t first_h,
+                                               bool all)
+{
+    int meta = sqlite3_table_column_metadata(db, NULL, "utxo_apply_delta",
+        "ironwood_nf_covered", NULL, NULL, NULL, NULL, NULL);
+    if (meta == SQLITE_ERROR)
+        return true;
+    if (meta != SQLITE_OK) {
+        LOG_WARN("nullifier_kv",
+                 "[nullifier_kv] delta coverage schema probe rc=%d", meta);
+        return false;
+    }
+    sqlite3_stmt *s = NULL;
+    const char *sql = all
+        ? "UPDATE utxo_apply_delta SET ironwood_nf_covered=NULL "
+          "WHERE ironwood_nf_covered IS NOT NULL"
+        : "UPDATE utxo_apply_delta SET ironwood_nf_covered=NULL "
+          "WHERE height>=? AND ironwood_nf_covered IS NOT NULL";
+    if (sqlite3_prepare_v2(db, sql, -1, &s, NULL) != SQLITE_OK) {
+        LOG_WARN("nullifier_kv",
+                 "[nullifier_kv] delta coverage invalidate prepare: %s",
+                 sqlite3_errmsg(db));
+        return false;
+    }
+    bool ok = all || sqlite3_bind_int64(s, 1, first_h) == SQLITE_OK;
+    int rc = ok ? sqlite3_step(s) : SQLITE_ERROR;  // raw-sql-ok:progress-kv-kernel-store
+    sqlite3_finalize(s);
+    if (rc != SQLITE_DONE) {
+        LOG_WARN("nullifier_kv",
+                 "[nullifier_kv] delta coverage invalidate step rc=%d", rc);
+        return false;
+    }
+    return true;
+}
+
 bool nullifier_kv_add(sqlite3 *db, const uint8_t nf[32], int pool, int64_t height)
 {
     if (!db || !nf)
@@ -846,6 +884,7 @@ bool nullifier_kv_add(sqlite3 *db, const uint8_t nf[32], int pool, int64_t heigh
     if (!ironwood_mutation_begin(db, &own))
         return false;
     bool ok = ironwood_coverage_delete(db) &&
+        ironwood_delta_coverage_invalidate(db, height, false) &&
         nullifier_kv_add_row(db, nf, pool, height);
     return ironwood_mutation_finish(db, own, ok);
 }
@@ -950,6 +989,7 @@ bool nullifier_kv_delete_range(sqlite3 *db, int64_t first_h, int64_t last_h)
     bool own = false;
     if (!ironwood_mutation_begin(db, &own)) return false;
     bool ok = ironwood_coverage_delete(db) &&
+        ironwood_delta_coverage_invalidate(db, first_h, false) &&
         nullifier_kv_delete_range_rows(db, first_h, last_h);
     return ironwood_mutation_finish(db, own, ok);
 }

@@ -102,8 +102,9 @@ bool nullifier_kv_initialize_history(struct sqlite3 *db,
 bool nullifier_kv_activation_cursor(struct sqlite3 *db,
                                     int64_t *cursor_out, bool *found_out);
 
-/* Reset primitives — clear the complete nullifier set and stamp its adoption
- * cursor in the caller's ALREADY-OPEN transaction (autocommit is refused).
+/* Reset primitives — clear the complete nullifier set, all per-height and
+ * global Ironwood coverage, and stamp its adoption cursor in the caller's
+ * ALREADY-OPEN transaction (autocommit is refused).
  * The cursor value selects one of two OPPOSITE completeness semantics, so the
  * choice is named at the call site rather than encoded in a bare integer.
  * Co-writing the marker with the DELETE in one txn is load-bearing: a DELETE
@@ -199,12 +200,15 @@ bool nullifier_kv_row_count(struct sqlite3 *db, int pool, int64_t *count_out);
 bool nullifier_kv_get(struct sqlite3 *db, const uint8_t nf[32], int pool,
                       bool *found, int64_t *height_out);
 
-/* INSERT OR REPLACE one revealed nullifier at `height`. */
+/* INSERT OR REPLACE one revealed nullifier at `height`. Ironwood insertion
+ * also clears global and dependent per-height coverage in the same transaction. */
 bool nullifier_kv_add(struct sqlite3 *db, const uint8_t nf[32], int pool,
                       int64_t height);
 
-/* DELETE every nullifier revealed in [first_h .. last_h] (both pools) —
- * the rewind primitive (see the rewind invariant above). */
+/* DELETE every nullifier revealed in [first_h .. last_h] (all pools) —
+ * the rewind primitive (see the rewind invariant above). It also clears global
+ * coverage and per-height coverage at or above first_h. Raw reducer rewind uses
+ * its own suffix deletion so it can conditionally restore the retained parent. */
 bool nullifier_kv_delete_range(struct sqlite3 *db, int64_t first_h,
                                int64_t last_h);
 

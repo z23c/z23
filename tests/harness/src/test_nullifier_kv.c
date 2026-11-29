@@ -10,6 +10,8 @@
 
 #include "test/test_core.h"
 
+#include "chain/chainparams.h"
+#include "jobs/utxo_apply_delta.h"
 #include "storage/anchor_kv.h"
 #include "storage/nullifier_kv.h"
 #include "storage/progress_store.h"
@@ -693,6 +695,399 @@ static int nk_coverage_cold_reopen(const char *dir)
     return failures;
 }
 
+static bool nk_exec(sqlite3 *db, const char *sql)
+{
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static void nk_delta_hash(struct uint256 *hash, uint8_t tag)
+{
+    memset(hash, 0, sizeof(*hash));
+    hash->data[0] = tag;
+}
+
+static bool nk_delta_persist(sqlite3 *db, int height, uint8_t tag)
+{
+    struct uint256 hash;
+    struct delta_summary summary = {0};
+    nk_delta_hash(&hash, tag);
+    return utxo_apply_delta_persist(db, height, &hash, &summary);
+}
+
+static bool nk_delta_coverage_is(sqlite3 *db, int height, int expected)
+{
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT ironwood_nf_covered FROM utxo_apply_delta WHERE height=?",
+            -1, &s, NULL) != SQLITE_OK)
+        return false;
+    sqlite3_bind_int(s, 1, height);
+    bool ok = sqlite3_step(s) == SQLITE_ROW;
+    if (ok) {
+        int type = sqlite3_column_type(s, 0);
+        ok = expected < 0 ? type == SQLITE_NULL
+            : type == SQLITE_INTEGER && sqlite3_column_int64(s, 0) == expected;
+    }
+    sqlite3_finalize(s);
+    return ok;
+}
+
+static bool nk_delta_cover_tx(sqlite3 *db, const uint8_t genesis[32],
+                              int height, uint8_t tag)
+{
+    struct uint256 hash;
+    nk_delta_hash(&hash, tag);
+    bool ok = nk_exec(db, "BEGIN IMMEDIATE") &&
+        utxo_apply_delta_ironwood_cover_in_tx(db, genesis, height, &hash) &&
+        nk_exec(db, "COMMIT");
+    if (!sqlite3_get_autocommit(db))
+        (void)nk_exec(db, "ROLLBACK");
+    return ok;
+}
+
+static bool nk_coverage_write_tx(sqlite3 *db, const uint8_t genesis[32],
+                                 int height, uint8_t tag)
+{
+    struct uint256 hash;
+    nk_delta_hash(&hash, tag);
+    bool ok = nk_exec(db, "BEGIN IMMEDIATE") &&
+        nullifier_kv_ironwood_coverage_write_in_tx(db, genesis, height,
+                                                   hash.data) &&
+        nk_exec(db, "COMMIT");
+    if (!sqlite3_get_autocommit(db))
+        (void)nk_exec(db, "ROLLBACK");
+    return ok;
+}
+
+static bool nk_delta_fixture(sqlite3 *db)
+{
+    return nk_exec(db, "DROP TABLE IF EXISTS utxo_apply_log;"
+                       "DROP TABLE IF EXISTS utxo_apply_delta;"
+                       "DELETE FROM nullifiers;"
+                       "CREATE TABLE utxo_apply_log("
+                       "height INTEGER PRIMARY KEY,ok INTEGER);") &&
+        progress_meta_delete(db, "nullifier_kv.ironwood_coverage") &&
+        utxo_apply_ensure_delta_schema(db);
+}
+
+static bool nk_delta_fixture_open(sqlite3 **db)
+{
+    *db = NULL;
+    return sqlite3_open(":memory:", db) == SQLITE_OK &&
+        progress_meta_table_ensure(*db) && nullifier_kv_ensure_schema(*db) &&
+        nk_delta_fixture(*db);
+}
+
+static int nk_delta_migration_and_replacement(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    uint8_t genesis[32] = {0x61};
+    struct uint256 zero = {0}, wrong;
+    nk_delta_hash(&wrong, 0x62);
+    NK_CHECK("delta coverage fixture opens", sqlite3_open(":memory:", &db) ==
+        SQLITE_OK && progress_meta_table_ensure(db) &&
+        nullifier_kv_ensure_schema(db));
+    NK_CHECK("old delta schema installs", nk_exec(db,
+        "CREATE TABLE utxo_apply_delta(height INTEGER PRIMARY KEY,"
+        "branch_hash BLOB NOT NULL,spent_blob BLOB NOT NULL,"
+        "added_blob BLOB NOT NULL);"
+        "INSERT INTO utxo_apply_delta VALUES(10,zeroblob(32),x'',x'');"));
+    NK_CHECK("delta migration is idempotent",
+        utxo_apply_ensure_delta_schema(db) &&
+        utxo_apply_ensure_delta_schema(db));
+    NK_CHECK("old delta row gains no authorization",
+        nk_delta_coverage_is(db, 10, -1));
+    NK_CHECK("replacement control gains coverage", nk_exec(db,
+        "UPDATE utxo_apply_delta SET ironwood_nf_covered=1 WHERE height=10"));
+    NK_CHECK("replacement delta persists", nk_delta_persist(db, 10, 0));
+    NK_CHECK("replacement explicitly clears inherited coverage",
+        nk_delta_coverage_is(db, 10, -1));
+    NK_CHECK("wrong branch cannot acquire coverage",
+        nk_exec(db, "BEGIN IMMEDIATE") &&
+        !utxo_apply_delta_ironwood_cover_in_tx(db, genesis, 10, &wrong) &&
+        nk_exec(db, "ROLLBACK") &&
+        nk_coverage_read(db, genesis, zero.data, 10, false));
+    NK_CHECK("missing delta cannot acquire coverage",
+        !nk_delta_cover_tx(db, genesis, 11, 0) &&
+        nk_delta_coverage_is(db, 10, -1));
+    NK_CHECK("exact delta acquires per-height and global coverage",
+        nk_delta_cover_tx(db, genesis, 10, 0) &&
+        nk_delta_coverage_is(db, 10, 1) &&
+        nk_coverage_read(db, genesis, zero.data, 10, true));
+    NK_CHECK("clear coverage before injected failure", nk_exec(db,
+        "UPDATE utxo_apply_delta SET ironwood_nf_covered=NULL WHERE height=10") &&
+        progress_meta_delete(db, "nullifier_kv.ironwood_coverage"));
+    NK_CHECK("coverage failure trigger installs", nk_exec(db,
+        "CREATE TRIGGER fail_delta_coverage BEFORE INSERT ON progress_meta "
+        "WHEN NEW.key='nullifier_kv.ironwood_coverage' BEGIN "
+        "SELECT RAISE(ABORT,'coverage refused'); END"));
+    NK_CHECK("marker failure is rolled back with per-height coverage",
+        nk_exec(db, "BEGIN IMMEDIATE") &&
+        !utxo_apply_delta_ironwood_cover_in_tx(db, genesis, 10, &zero) &&
+        nk_exec(db, "ROLLBACK") && nk_delta_coverage_is(db, 10, -1) &&
+        nk_coverage_read(db, genesis, zero.data, 10, false));
+    NK_CHECK("coverage failure trigger drops",
+        nk_exec(db, "DROP TRIGGER fail_delta_coverage"));
+    NK_CHECK("delta migration fixture closes", sqlite3_close(db) == SQLITE_OK);
+    return failures;
+}
+
+static int nk_delta_legacy_mutation(sqlite3 *db)
+{
+    int failures = 0;
+    uint8_t nf[32];
+    nk_nf(nf, 0x72);
+    NK_CHECK("drop delta history for legacy mutation", nk_exec(db,
+        "DROP TABLE utxo_apply_delta"));
+    NK_CHECK("missing delta table does not fail Ironwood add",
+        nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, 4));
+    NK_CHECK("missing delta table does not fail range delete",
+        nullifier_kv_delete_range(db, 4, 4));
+    NK_CHECK("missing delta table does not fail reset",
+        nk_reset_complete_tx(db));
+    NK_CHECK("old delta schema installs for direct mutation", nk_exec(db,
+        "CREATE TABLE utxo_apply_delta(height INTEGER PRIMARY KEY,"
+        "branch_hash BLOB NOT NULL,spent_blob BLOB NOT NULL,"
+        "added_blob BLOB NOT NULL)"));
+    NK_CHECK("old delta column absence does not fail Ironwood add",
+        nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, 5));
+    NK_CHECK("old delta column absence does not fail range delete",
+        nullifier_kv_delete_range(db, 5, 5));
+    NK_CHECK("old delta column absence does not fail reset",
+        nk_reset_complete_tx(db));
+    return failures;
+}
+
+static int nk_delta_full_reset(sqlite3 *db, const uint8_t genesis[32])
+{
+    int failures = 0;
+    NK_CHECK("reset coverage reseeds",
+        nk_delta_cover_tx(db, genesis, 9, 9) &&
+        nk_delta_cover_tx(db, genesis, 10, 10) &&
+        nk_delta_cover_tx(db, genesis, 12, 12));
+    NK_CHECK("full reset clears every per-height authorization",
+        nk_reset_complete_tx(db) && nk_delta_coverage_is(db, 9, -1) &&
+        nk_delta_coverage_is(db, 10, -1) &&
+        nk_delta_coverage_is(db, 12, -1));
+    return failures;
+}
+
+static int nk_delta_direct_mutation(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    uint8_t genesis[32] = {0x71}, nf[32];
+    NK_CHECK("direct mutation fixture opens", nk_delta_fixture_open(&db));
+    for (int h = 9; h <= 12; h += h == 10 ? 2 : 1)
+        NK_CHECK("direct mutation delta persists", nk_delta_persist(db, h,
+            (uint8_t)h));
+    NK_CHECK("direct mutation coverage seeds",
+        nk_delta_cover_tx(db, genesis, 9, 9) &&
+        nk_delta_cover_tx(db, genesis, 10, 10) &&
+        nk_delta_cover_tx(db, genesis, 12, 12));
+    nk_nf(nf, 0x72);
+    NK_CHECK("direct add invalidates at and above its height",
+        nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, 10) &&
+        nk_delta_coverage_is(db, 9, 1) &&
+        nk_delta_coverage_is(db, 10, -1) &&
+        nk_delta_coverage_is(db, 12, -1) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){12}, 12, false));
+    NK_CHECK("delete-range coverage reseeds",
+        nk_delta_cover_tx(db, genesis, 10, 10) &&
+        nk_delta_cover_tx(db, genesis, 12, 12));
+    NK_CHECK("delete range invalidates at and above first height",
+        nullifier_kv_delete_range(db, 10, 10) &&
+        nk_delta_coverage_is(db, 9, 1) &&
+        nk_delta_coverage_is(db, 10, -1) &&
+        nk_delta_coverage_is(db, 12, -1));
+    failures += nk_delta_full_reset(db, genesis);
+    failures += nk_delta_legacy_mutation(db);
+    NK_CHECK("direct mutation fixture closes", sqlite3_close(db) == SQLITE_OK);
+    return failures;
+}
+
+static bool nk_rewind_seed(sqlite3 *db, int last, bool cover_suffix,
+                           const uint8_t genesis[32])
+{
+    for (int h = 10; h <= last; h++) {
+        if (!nk_delta_persist(db, h, (uint8_t)h))
+            return false;
+        if (h > 10) {
+            uint8_t nf[32];
+            nk_nf(nf, (uint8_t)(0x80 + h));
+            if (!nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, h))
+                return false;
+        }
+    }
+    if (!nk_delta_cover_tx(db, genesis, 10, 10))
+        return false;
+    if (cover_suffix) {
+        for (int h = 11; h <= last; h++)
+            if (!nk_delta_cover_tx(db, genesis, h, (uint8_t)h))
+                return false;
+    }
+    return true;
+}
+
+static bool nk_ironwood_tag_absent(sqlite3 *db, uint8_t tag)
+{
+    uint8_t nf[32];
+    bool found = true;
+    nk_nf(nf, tag);
+    return nullifier_kv_get(db, nf, NULLIFIER_POOL_IRONWOOD, &found, NULL) &&
+        !found;
+}
+
+static bool nk_ironwood_tag_present(sqlite3 *db, uint8_t tag)
+{
+    uint8_t nf[32];
+    bool found = false;
+    nk_nf(nf, tag);
+    return nullifier_kv_get(db, nf, NULLIFIER_POOL_IRONWOOD, &found, NULL) &&
+        found;
+}
+
+static int nk_rewind_parent_and_mutation(sqlite3 *db,
+    const uint8_t genesis[32])
+{
+    int failures = 0;
+    uint8_t nf[32];
+    NK_CHECK("exact parent rewind fixture seeds",
+        nk_rewind_seed(db, 11, true, genesis));
+    NK_CHECK("nonempty rewind restores immediate retained parent",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, true) &&
+        nk_ironwood_tag_absent(db, 0x8b));
+    NK_CHECK("abandoned-tip fixture resets", nk_delta_fixture(db) &&
+        nk_rewind_seed(db, 11, true, genesis) && nk_exec(db,
+        "UPDATE utxo_apply_delta SET ironwood_nf_covered=NULL WHERE height=10"));
+    NK_CHECK("abandoned tip alone does not authorize parent",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){11}, 11, false));
+    for (int mutation_h = 9; mutation_h <= 10; mutation_h++) {
+        NK_CHECK("direct-parent mutation fixture resets", nk_delta_fixture(db) &&
+            nk_rewind_seed(db, 11, false, genesis));
+        nk_nf(nf, (uint8_t)(0x90 + mutation_h));
+        NK_CHECK("direct mutation at or below parent commits",
+            nullifier_kv_add(db, nf, NULLIFIER_POOL_IRONWOOD, mutation_h));
+        NK_CHECK("direct mutation at or below parent prevents restore",
+            utxo_apply_delete_rows_above(db, 11, 11) &&
+            nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, false));
+    }
+    return failures;
+}
+
+static int nk_rewind_future_and_reset(sqlite3 *db, const uint8_t genesis[32])
+{
+    int failures = 0;
+    NK_CHECK("surviving-future fixture resets", nk_delta_fixture(db) &&
+        nk_rewind_seed(db, 12, false, genesis));
+    NK_CHECK("surviving future Ironwood row prevents restore",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_ironwood_tag_present(db, 0x8c) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, false));
+    NK_CHECK("fully deleted suffix fixture resets", nk_delta_fixture(db) &&
+        nk_rewind_seed(db, 12, false, genesis));
+    NK_CHECK("raw rewind deleting all future rows permits parent restore",
+        utxo_apply_delete_rows_above(db, 11, 12) &&
+        nk_ironwood_tag_absent(db, 0x8b) &&
+        nk_ironwood_tag_absent(db, 0x8c) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, true));
+    NK_CHECK("inverted-range fixture resets", nk_delta_fixture(db) &&
+        nk_rewind_seed(db, 11, false, genesis));
+    NK_CHECK("inverted range refuses without deletion or new restoration",
+        !utxo_apply_delete_rows_above(db, 12, 11) &&
+        nk_ironwood_tag_present(db, 0x8b) &&
+        nk_delta_coverage_is(db, 10, 1) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, true));
+    NK_CHECK("reset-refusal fixture resets", nk_delta_fixture(db) &&
+        nk_rewind_seed(db, 11, false, genesis) && nk_reset_complete_tx(db));
+    NK_CHECK("full reset prevents later rewind restoration",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, false));
+    return failures;
+}
+
+static int nk_rewind_rollback(sqlite3 *db, const uint8_t genesis[32])
+{
+    int failures = 0;
+    NK_CHECK("rewind rollback fixture resets",
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
+        nk_delta_fixture(db) && nk_rewind_seed(db, 11, true, genesis) && nk_exec(db,
+        "CREATE TRIGGER fail_rewind_coverage BEFORE INSERT ON progress_meta "
+        "WHEN NEW.key='nullifier_kv.ironwood_coverage' BEGIN "
+        "SELECT RAISE(ABORT,'rewind coverage refused'); END"));
+    NK_CHECK("failed marker restoration rolls back the entire raw rewind",
+        !utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_ironwood_tag_present(db, 0x8b) &&
+        nk_delta_coverage_is(db, 11, 1) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){11}, 11, true));
+    NK_CHECK("rewind failure trigger drops",
+        nk_exec(db, "DROP TRIGGER fail_rewind_coverage"));
+    return failures;
+}
+
+static int nk_rewind_profiles_and_rollback(sqlite3 *db,
+    const uint8_t genesis[32])
+{
+    int failures = 0;
+    NK_CHECK("old-rewind fixture resets", nk_delta_fixture(db) && nk_exec(db,
+        "DROP TABLE utxo_apply_delta;"
+        "CREATE TABLE utxo_apply_delta(height INTEGER PRIMARY KEY,"
+        "branch_hash BLOB NOT NULL,spent_blob BLOB NOT NULL,"
+        "added_blob BLOB NOT NULL);"
+        "INSERT INTO utxo_apply_delta VALUES(10,zeroblob(32),x'',x'');") &&
+        nk_coverage_write_tx(db, genesis, 10, 0));
+    NK_CHECK("old unmigrated rewind leaves coverage absent",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){0}, 10, false));
+    NK_CHECK("unsupported-chain fixture resets", nk_delta_fixture(db) &&
+        nk_rewind_seed(db, 11, false, genesis));
+    chain_params_select(CHAIN_REGTEST);
+    NK_CHECK("unsupported selected chain prevents restore",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_coverage_read(db, genesis, (uint8_t[32]){10}, 10, false));
+    NK_CHECK("rewind reselects registered Ironwood descriptor",
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD));
+    const struct chain_research_descriptor *release2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    uint8_t release_genesis[32] = {0};
+    if (release2)
+        memcpy(release_genesis, release2->chain->consensus.hashGenesisBlock.data, 32);
+    NK_CHECK("release2 fixture selects registered descriptor", release2 &&
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+        nk_delta_fixture(db) && nk_rewind_seed(db, 11, false, release_genesis));
+    NK_CHECK("registered release2 descriptor permits exact parent restore",
+        utxo_apply_delete_rows_above(db, 11, 11) &&
+        nk_coverage_read(db, release_genesis, (uint8_t[32]){10}, 10, true));
+    failures += nk_rewind_rollback(db, genesis);
+    return failures;
+}
+
+static int nk_delta_rewind_restoration(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    uint8_t genesis[32];
+    const struct chain_research_descriptor *profile =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (!profile) {
+        NK_CHECK("registered Ironwood profile exists", false);
+        return failures;
+    }
+    NK_CHECK("rewind selects registered Ironwood rehearsal",
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD));
+    memcpy(genesis, profile->chain->consensus.hashGenesisBlock.data, 32);
+    NK_CHECK("rewind fixture opens", nk_delta_fixture_open(&db));
+    failures += nk_rewind_parent_and_mutation(db, genesis);
+    failures += nk_rewind_future_and_reset(db, genesis);
+    failures += nk_rewind_profiles_and_rollback(db, genesis);
+    NK_CHECK("rewind fixture closes", sqlite3_close(db) == SQLITE_OK);
+    chain_params_select(CHAIN_REGTEST);
+    return failures;
+}
+
 int test_nullifier_kv(void);
 int test_nullifier_kv(void)
 {
@@ -723,6 +1118,9 @@ int test_nullifier_kv(void)
 
     failures += nk_replay_status_cases(db);
     failures += nk_coverage_cold_reopen(dir);
+    failures += nk_delta_migration_and_replacement();
+    failures += nk_delta_direct_mutation();
+    failures += nk_delta_rewind_restoration();
     progress_store_close();
     test_cleanup_tmpdir(dir);
     return failures;
