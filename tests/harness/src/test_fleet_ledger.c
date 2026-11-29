@@ -322,6 +322,62 @@ static bool fl_usage_bucket(struct zcl_fleet_ledger *ledger, uint16_t provider,
     return true;
 }
 
+static const struct json_value *fl_usage_native_provider(const struct json_value *rows,
+                                                          const char *provider)
+{
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *row = json_at(rows, i);
+        if (!strcmp(json_get_str(json_get(row, "provider")), provider)) return row;
+    }
+    return NULL;
+}
+
+static int fl_usage_native_coverage(const char *root)
+{
+    int failures = 0;
+    struct fl_box b = {0};
+    struct zcl_command_reply reply = {0};
+    bool open = false;
+    TEST("fleet usage: native output marks complete, partial and overflow totals") {
+        ASSERT(fl_box_open(&b, root, "fleet_ledger", 0x7a));
+        open = true;
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_MUSE, 0, 0, "zero"), ZCL_FLEET_OK);
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GLM, 0, 0, "zero"), ZCL_FLEET_OK);
+        struct zcl_fleet_pair only = { ZCL_FLEET_PAIR_TOKENS_IN, 7 };
+        ASSERT_EQ(zcl_fleet_ledger_append(b.ledger, ZCL_FLEET_KIND_USAGE,
+            ZCL_FLEET_PROVIDER_GLM, &only, 1, "partial", NULL, b.seed, NULL), ZCL_FLEET_OK);
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GROK, INT64_MAX, 0, "max"), ZCL_FLEET_OK);
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_GROK, 1, 0, "overflow"), ZCL_FLEET_OK);
+        fl_box_close(&b); open = false;
+        zcl_native_bridge_bind_rpc(root, 0);
+        struct zcl_command_request req = {0};
+        zcl_native_handle_fleet_usage(&req, &reply);
+        ASSERT_EQ(reply.status, ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *rows = json_get(&reply.data, "usage");
+        const struct json_value *complete = fl_usage_native_provider(rows, "muse");
+        const struct json_value *partial = fl_usage_native_provider(rows, "glm");
+        const struct json_value *overflow = fl_usage_native_provider(rows, "grok");
+        ASSERT(complete && partial && overflow);
+        const struct json_value *flag = json_get(complete, "token_totals_complete");
+        ASSERT(flag && flag->type == JSON_BOOL && json_get_bool(flag));
+        const struct json_value *zero = json_get(complete, "tokens_out");
+        ASSERT(zero && zero->type == JSON_INT && json_get_int(zero) == 0);
+        flag = json_get(partial, "token_totals_complete");
+        ASSERT(flag && flag->type == JSON_BOOL && !json_get_bool(flag));
+        ASSERT_EQ(json_get_int(json_get(partial, "tokens_in")), 7);
+        zero = json_get(partial, "tokens_out");
+        ASSERT(zero && zero->type == JSON_INT && json_get_int(zero) == 0);
+        flag = json_get(overflow, "token_totals_complete");
+        ASSERT(flag && flag->type == JSON_BOOL && !json_get_bool(flag));
+        ASSERT(!json_get(overflow, "tokens_in"));
+        PASS();
+    } _test_next:;
+    zcl_command_reply_free(&reply);
+    if (open) fl_box_close(&b);
+    zcl_native_bridge_bind_rpc("", 0);
+    return failures;
+}
+
 static int fl_usage_coverage(const char *root)
 {
     int failures = 0;
@@ -1669,6 +1725,7 @@ int test_fleet_ledger(void)
     test_make_tmpdir(root, sizeof(root), "fleet_ledger", "store");
     test_make_tmpdir(wire_dir, sizeof(wire_dir), "fleet_ledger", "wire");
     failures += fl_usage_coverage(root);
+    failures += fl_usage_native_coverage(root);
 
     struct fl_box ma, mb, ta, wa, wb, ex;
     bool ma_open = false, mb_open = false, ta_open = false;

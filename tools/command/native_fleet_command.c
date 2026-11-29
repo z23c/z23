@@ -513,6 +513,10 @@ static void fleet_usage_row(const struct zcl_fleet_ledger *ledger,
         zcl_fleet_subject_name(ZCL_FLEET_KIND_USAGE, bucket->subject);
     (void)json_push_kv_str(&row, "provider", provider ? provider : "");
     (void)json_push_kv_int(&row, "rows", (int64_t)bucket->rows);
+    (void)json_push_kv_bool(&row, "token_totals_complete",
+        !bucket->incomplete_usage_tokens &&
+        bucket->state[ZCL_FLEET_PAIR_TOKENS_IN] == ZCL_FLEET_FIELD_PRESENT &&
+        bucket->state[ZCL_FLEET_PAIR_TOKENS_OUT] == ZCL_FLEET_FIELD_PRESENT);
     /* Only the keys a row actually carried. An absent measurement is
      * absent from the answer, never reported as zero. */
     for (uint8_t k = 1; k <= ZCL_FLEET_PAIR_KEY_MAX; k++) {
