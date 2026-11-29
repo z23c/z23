@@ -158,6 +158,7 @@ size_t dl_group_partition(size_t n, size_t groups, const bool suspect[],
     return first_suspect ? hits : n - hits;
 }
 
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
 #define DL_GROUP_BUDGET_US 120000000LL
 
 struct dl_group_answer {
@@ -280,12 +281,14 @@ static void dl_group_log(const struct dl_row *head,
         dl_log(head, line);
     }
 }
+#endif
 
 bool dl_group_select(const char *wt, const char *base,
                      const struct dl_group_member members[], size_t n,
                      char groups[][128], size_t count, bool suspect[],
                      const struct dl_row *head)
 {
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
     struct dl_group_answer answers[DL_CULPRIT_MAX] = {{0}};
     const struct dl_group_ops ops = { dl_group_clock, dl_group_plan, NULL };
     if (n > DL_CULPRIT_MAX)
@@ -300,6 +303,13 @@ bool dl_group_select(const char *wt, const char *base,
     }
     dl_group_log(head, members, answers, n, suspect);
     return ok;
+#else
+    /* The planner is linked into the dev binary and the tests only: no
+     * selection, so the caller halves the stack as before. */
+    (void)wt; (void)base; (void)members; (void)n;
+    (void)groups; (void)count; (void)suspect; (void)head;
+    return false;
+#endif
 }
 
 #if defined(ZCL_TESTING)
