@@ -1717,6 +1717,11 @@ static void test_home_states(void)
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
     CHECK("[15] syncing: grey hero and \"Updating... not final yet\"", style_is(&s, "h_hero_amount", GS_HERO_AMOUNT_WARM) &&
           !strcmp(gui_ui_get(s.ui, "home.qualifier"), "Updating\xE2\x80\xA6 not final yet") && node_of(&s, "h_banner"));
+    s.m.conn = ZW_CONN_REFUSED;
+    s.m.wallet_cached = true;
+    zw_home_publish(&s.m, s.ui, s.m.now_s);
+    CHECK("Lost node: the last reported balance is labeled as cached",
+          !strcmp(gui_ui_get(s.ui, "home.qualifier"), "Showing the last balance reported by this node."));
     scene_free(&s);
     memset(&s, 0, sizeof(s));
     model_from(&s.m, "home_unconfirmed", "hunc", ZW_PROFILE_AUTO);

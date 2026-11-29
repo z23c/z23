@@ -8,7 +8,6 @@
  * can be copied. Groups stack under 820 px of content. */
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 #include "zw.h"
 
@@ -268,22 +267,6 @@ static void sync_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     gui_ui_set(ui, "home.sync_progress", v.s == ZW_SYNC_FINDING ? "" : t);
 }
 
-static void updated_at(int64_t when, char *buf, size_t cap)
-{
-    static const char *const mon[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
-                                         "Nov", "Dec" };
-    time_t tt = (time_t)when;
-    struct tm tmv;
-#if defined(_WIN32)
-    bool ok = localtime_s(&tmv, &tt) == 0;
-#else
-    bool ok = localtime_r(&tt, &tmv) != NULL;
-#endif
-    if (!ok || when <= 0) { snprintf(buf, cap, "Updating" ELLIPSIS " not final yet"); return; }
-    int h12 = tmv.tm_hour % 12 ? tmv.tm_hour % 12 : 12;
-    snprintf(buf, cap, "Last updated %s %d, %d:%02d %s " MID " refreshing", mon[tmv.tm_mon % 12], tmv.tm_mday, h12,
-             tmv.tm_min, tmv.tm_hour < 12 ? "AM" : "PM");
-}
 
 static void publish_send_limit(const struct zw_model *m, struct gui_ui *ui)
 {
@@ -342,9 +325,8 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     } else snprintf(t, sizeof(t), "%s unavailable", total_label);
     gui_ui_set(ui, "home.total", t);
     if (zw_home_send_limit_visible(m)) publish_send_limit(m, ui);
-    if (m->conn == ZW_CONN_ONLINE && !m->wallet_cached) snprintf(t, sizeof(t), "Updating" ELLIPSIS " not final yet");
-    else updated_at(m->last_update_s, t, sizeof(t));
-    gui_ui_set(ui, "home.qualifier", t);
+    gui_ui_set(ui, "home.qualifier", m->conn == ZW_CONN_ONLINE && !m->wallet_cached
+               ? "Updating" ELLIPSIS " not final yet" : "Showing the last balance reported by this node.");
 }
 
 void zw_home_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
