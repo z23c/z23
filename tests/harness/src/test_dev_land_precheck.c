@@ -164,6 +164,98 @@ _test_next:;
     return failures;
 }
 
+/* The same P -> Q -> O shape as dlx_stack_two_cuts, built on its shared P fixture. */
+static bool dlx_stack_pc_two_fixture(struct dlx_rig *rig, char main[64],
+                                     char tip[64], char first[64], char second[64])
+{
+    char ignored[64];
+    if (!dlx_stack_precheck_fixture(1, rig->clone, sizeof(rig->clone), main, tip, first) ||
+        !dlx_write_dep(rig->clone, ".git/info/exclude", "land-fixture/\n"))
+        return false;
+    const char *checkout_first[] = { "checkout", "--quiet", "--detach", first, NULL };
+    const char *checkout_main[] = { "checkout", "--quiet", "--detach", main, NULL };
+    return dlx_git(rig->clone, checkout_first) == 0 &&
+        dlx_write_dep(rig->clone, "q.c", "landed q\n") &&
+        dlx_commit_tree(rig->clone, "landed q", second) &&
+        dlx_write_dep(rig->clone, "k.c", "own k\n") &&
+        dlx_commit_tree(rig->clone, "lane k", tip) &&
+        dlx_git(rig->clone, checkout_main) == 0 &&
+        dlx_write_dep(rig->clone, "q.c", "landed q\n") &&
+        dlx_commit_tree(rig->clone, "landed q form", ignored) &&
+        snprintf(main, 64, "%s", ignored) < 64;
+}
+
+static bool dlx_stack_pc_two_seed(const char *first, const char *second)
+{
+    char rows[1024];
+    (void)snprintf(rows, sizeof(rows),
+        "{\"seq\":98,\"ts\":\"2026-01-01T00:00:00Z\",\"state\":\"landed\","
+        "\"tip\":\"%s\",\"attempt\":1,\"dimension\":\"\",\"detail\":\"\",\"note\":\"\"}\n"
+        "{\"seq\":99,\"ts\":\"2026-01-01T00:00:00Z\",\"state\":\"landed\","
+        "\"tip\":\"%s\",\"attempt\":1,\"dimension\":\"\",\"detail\":\"\",\"note\":\"\"}\n",
+        first, second);
+    return dlx_pc_outcomes(rows);
+}
+
+static bool dlx_stack_pc_two_status(const char *tip, char base[80])
+{
+    struct dlx_call call;
+    if (!dlx_status_json(&call)) return false;
+    const struct json_value *rows = dlx_arr(&call, "queued");
+    bool found = false;
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *row = json_at(rows, i);
+        const char *got = dlx_jstr(row, "tip"), *candidate = dlx_jstr(row, "stack_base");
+        if (got && !strcmp(got, tip) && candidate && strlen(candidate) == 40 &&
+            json_get_int(json_get(row, "stack_cuts")) == 2) {
+            (void)snprintf(base, 80, "%s", candidate);
+            found = true;
+        }
+    }
+    dlx_end(&call);
+    return found;
+}
+
+static bool dlx_stack_pc_two_content(const struct dlx_rig *rig, const char *base)
+{
+    char spec[96], content[128];
+    if (snprintf(spec, sizeof(spec), "%s:q.c", base) >= (int)sizeof(spec))
+        return false;
+    const char *show[] = { "show", spec, NULL };
+    return dlx_git_out(rig->clone, show, content, sizeof(content)) == 0 &&
+           strcmp(content, "landed q") == 0;
+}
+
+static int dlx_stack_pc_two_cuts(void)
+{
+    int failures = 0;
+    struct dlx_rig rig = {0};
+    struct dlx_call call;
+    char main[64], tip[64], first[64], second[64], base[80];
+    dlx_isolate("stack_pc_two_cuts");
+    TEST("land: queued precheck folds both landed stack cuts") {
+        ASSERT(dlx_stack_pc_two_fixture(&rig, main, tip, first, second));
+        ASSERT(dlx_stack_pc_remote(&rig, main));
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        ASSERT(dlx_stack_pc_submit(&rig, rig.tip, 1, 5));
+        ASSERT(dlx_stack_pc_submit(&rig, tip, 2, 5));
+        ASSERT(dlx_stack_pc_two_seed(first, second));
+        dlx_begin(&call, "step");
+        ASSERT(dlx_run(&call) && dlx_ok(&call));
+        ASSERT_EQ(dlx_int(&call, "queued_prechecked"), 1);
+        ASSERT_EQ(dlx_int(&call, "queued_conflicts"), 0);
+        dlx_end(&call);
+        ASSERT(dlx_stack_pc_count(1));
+        ASSERT(dlx_stack_pc_two_status(tip, base));
+        ASSERT(dlx_stack_pc_two_content(&rig, base));
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
 static bool dlx_stack_pc_overlap(struct dlx_rig *rig, char tip[64], int shape)
 {
     const char *checkout[] = { "checkout", "--quiet", "--detach", tip, NULL };
@@ -1805,6 +1897,7 @@ int dlx_case_precheck(void)
     failures += dlx_stack_pc_case(2);
     failures += dlx_stack_pc_history(0);
     failures += dlx_stack_pc_history(1);
+    failures += dlx_stack_pc_two_cuts();
     for (int mode = 0; mode < 2; mode++)
         failures += dlx_stack_pc_control_case(mode, 1);
     for (int shape = 0; shape < 3; shape++)
