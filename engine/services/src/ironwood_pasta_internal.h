@@ -9,6 +9,7 @@ enum ironwood_pasta_curve { IRONWOOD_PALLAS, IRONWOOD_VESTA };
 /* Caller owns the returned BIGNUM; NULL means allocation failure. */
 BIGNUM *ironwood_pasta_fp_modulus(void);
 struct zcl_result ironwood_pasta_fp_canonical(const uint8_t bytes[32]);
+struct zcl_result ironwood_pasta_fq_canonical(const uint8_t bytes[32]);
 struct zcl_result ironwood_pasta_group(enum ironwood_pasta_curve curve, BN_CTX *ctx,
                                        EC_GROUP **out);
 /* group and point must be initialized for the specified curve. */

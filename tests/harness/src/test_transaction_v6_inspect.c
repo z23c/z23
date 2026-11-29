@@ -8,6 +8,7 @@
 #include "chain/chainparams.h"
 #include "services/ironwood_instance.h"
 #include "services/ironwood_public_recipient.h"
+#include "../../../engine/services/src/ironwood_pallas_agreement.h"
 #include "base/serialize_le.h"
 #include "services/ironwood_halo2_transcript.h"
 #include "services/ironwood_postnu63.h"
@@ -1300,23 +1301,35 @@ static bool five_coin_ciphertext_matches(const uint8_t ciphertext[580])
     return digest_matches(digest, "a53e5943101981102f1a9c5510e306aa00eeff15f416498feae6cf909b2a55d1");
 }
 
-/* Public agreement inputs from orchard 0.16.0 note_encryption test vector 0.
- * This distinct context is used for the synthetic five-coin plaintext. */
+/* Published sender scalar, recipient and expected points from orchard 0.16.0
+ * note_encryption vector 0. The five-coin plaintext uses the derived points. */
+static bool five_coin_sender(const uint8_t d[11], struct ironwood_public_sender_agreement *out)
+{
+    uint8_t esk[32], pk_d[32], epk[32], shared[32];
+    if (!zcl_hex_decode("56669d643f780b6ad8b3d35ad7468aaa732766575f84a95d20a625ff3877ea3f", esk, 32) ||
+        !zcl_hex_decode("63f7125df4836fd2816b024ee70efe09fb9a7b3863c6eacdf95e03894950692c", pk_d, 32) ||
+        !zcl_hex_decode("303c1c3f2bcbb9d8497015a6dfca954ece0d3b6cf10ab9f719eb89199edfe989", shared, 32) ||
+        !zcl_hex_decode("addb47b6ac5dfc16558923d3a8f376095c695c047c4e3266ae676987f7e31381", epk, 32)) return false;
+    return ironwood_research_sender_agree(esk, d, pk_d, out).ok &&
+           !memcmp(out->epk, epk, sizeof epk) && !memcmp(out->shared, shared, sizeof shared);
+}
+
 static bool check_recipient_five_coin_ciphertext(void)
 {
-    uint8_t shared[32], action[820] = {0}, plain[564];
+    uint8_t action[820] = {0}, plain[564];
+    struct ironwood_public_sender_agreement sender;
     struct ironwood_public_recipient_note note = {.value = 500000000, .memo = {0xf6}};
     note.memo[511] = 0x39;
-    if (!zcl_hex_decode("303c1c3f2bcbb9d8497015a6dfca954ece0d3b6cf10ab9f719eb89199edfe989", shared, 32) ||
-        !zcl_hex_decode("addb47b6ac5dfc16558923d3a8f376095c695c047c4e3266ae676987f7e31381", action + 128, 32) ||
-        !zcl_hex_decode("56e84b1adc9423c3676c04", note.diversifier, sizeof note.diversifier) ||
+    if (!zcl_hex_decode("56e84b1adc9423c3676c04", note.diversifier, sizeof note.diversifier) ||
         !zcl_hex_decode("bf69b8250c18ef41294ca97993db546c1fe01f7e9c8e36d6a5e29d4e30a73594", note.rseed, 32))
         return false;
-    if (!ironwood_public_recipient_encrypt(&note, shared, action + 128, action + 160).ok ||
-        !check_recipient_note(shared, action, note.diversifier, note.rseed, plain)) return false;
+    if (!five_coin_sender(note.diversifier, &sender)) return false;
+    memcpy(action + 128, sender.epk, sizeof sender.epk);
+    if (!ironwood_public_recipient_encrypt(&note, sender.shared, sender.epk, action + 160).ok ||
+        !check_recipient_note(sender.shared, action, note.diversifier, note.rseed, plain)) return false;
     return five_coin_ciphertext_matches(action + 160) && zcl_read_u64_le(plain + 12) == note.value &&
            !memcmp(plain + 52, note.memo, sizeof note.memo) &&
-           check_recipient_tamper(shared, action, plain);
+           check_recipient_tamper(sender.shared, action, plain);
 }
 
 static bool check_recipient_no_partial_output(void)

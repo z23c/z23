@@ -4,6 +4,8 @@
 #include "primitives/transaction_v6_wire.h"
 #include "services/ironwood_diversify_hash.h"
 #include "services/ironwood_note_commitment.h"
+#include "services/ironwood_public_outgoing.h"
+#include "services/ironwood_public_recipient.h"
 #include "crypto/blake2b.h"
 #include "crypto/chacha20poly1305.h"
 #include "base/hex.h"
@@ -45,14 +47,21 @@ static bool boundaries(const uint8_t ivk[32], const uint8_t epk[32])
     memcpy(out,epk,32);
     return ironwood_research_pallas_agree(one,out,out).ok && !memcmp(out,epk,32);
 }
+static size_t read_fixture(const char *path, uint8_t *wire, size_t capacity)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(wire, 1, capacity, f);
+    bool complete = !ferror(f) && feof(f);
+    if (fclose(f) != 0) return 0;
+    return complete ? n : 0;
+}
+
 static bool fixture_action(uint8_t wire[10000], const uint8_t **action)
 {
-    FILE *f=fopen("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6","rb");
-    if (!f) return false;
-    size_t n=fread(wire,1,10000,f); bool ok=!ferror(f) && feof(f);
-    if (fclose(f)!=0) ok=false;
+    size_t n = read_fixture("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", wire, 10000);
     struct v6_wire_view view;
-    if (!ok || v6_core_parse(wire,n,&view)!=V6_WIRE_OK || view.ironwood.count!=2 ||
+    if (!n || v6_core_parse(wire,n,&view)!=V6_WIRE_OK || view.ironwood.count!=2 ||
         view.ironwood.actions.size!=1640) return false;
     *action=view.ironwood.actions.data+820;
     return true;
@@ -83,22 +92,67 @@ static bool direct_plain_matches(const uint8_t plain[564], const uint8_t seed[32
     return plain[0] == 3 && zcl_read_u64_le(plain + 12) == 1250000000 && !memcmp(plain + 20, seed, 32);
 }
 static bool direct_auth(const uint8_t ivk[32], const uint8_t action[820], const uint8_t plain[564]);
+/* OpenSSL 3.0.13 EC_POINT_mul over the public H144 esk and the independently
+ * pinned Orchard gd/pk_d yields the wire EPK and this compressed shared point.
+ * Oracle source SHA256 e6dc9944539ab305eee0bbd545fc08ece1a89565ffebb8f7e7aa6a5b396372e1. */
+static bool direct_sender(const uint8_t action[820], const uint8_t plain[564], const uint8_t shared[32])
+{
+    struct ironwood_public_outgoing_input outgoing;
+    struct ironwood_public_outgoing_plaintext recovered;
+    struct ironwood_public_sender_agreement sender;
+    struct ironwood_public_recipient_note note = {.value = zcl_read_u64_le(plain + 12)};
+    uint8_t ovk[32] = {0}, ciphertext[580], expected_shared[32];
+    if (!zcl_hex_decode("b61a0da14fd0a140de9aeabb613ef65c70bd37008a0f1987965f5415032acc05",
+                        expected_shared, sizeof expected_shared)) return false;
+    memcpy(outgoing.cv, action, 32);
+    memcpy(outgoing.cmx, action + 96, 32);
+    memcpy(outgoing.epk, action + 128, 32);
+    memcpy(outgoing.ciphertext, action + 740, sizeof outgoing.ciphertext);
+    memcpy(note.diversifier, plain + 1, sizeof note.diversifier);
+    memcpy(note.rseed, plain + 20, sizeof note.rseed);
+    memcpy(note.memo, plain + 52, sizeof note.memo);
+    return ironwood_public_outgoing_recover(&outgoing, ovk, &recovered).ok &&
+           ironwood_research_sender_agree(recovered.esk, note.diversifier, recovered.pk_d, &sender).ok &&
+           !memcmp(sender.epk, action + 128, 32) && !memcmp(sender.shared, shared, 32) &&
+           !memcmp(sender.shared, expected_shared, sizeof expected_shared) &&
+           ironwood_public_recipient_encrypt(&note, sender.shared, sender.epk, ciphertext).ok &&
+           !memcmp(ciphertext, action + 160, sizeof ciphertext);
+}
+
+static bool sender_boundaries(const uint8_t pk_d[32])
+{
+    struct ironwood_public_sender_agreement result, before;
+    uint8_t q[32], zero[32] = {0}, d[11] = {0}, one[32] = {1}, gd[32], neg_pk[32];
+    memset(&result, 0x5a, sizeof result);
+    before = result;
+    if (!zcl_hex_decode("0100000021eb468cdda89409fc98462200000000000000000000000000000040", q, 32) ||
+        ironwood_research_sender_agree(q, d, pk_d, &result).ok ||
+        ironwood_research_sender_agree(zero, d, pk_d, &result).ok ||
+        ironwood_research_sender_agree(one, d, zero, &result).ok ||
+        ironwood_research_sender_agree(one, d, q, &result).ok || memcmp(&before, &result, sizeof before))
+        return false;
+    --q[0]; /* q-1 is a valid ESK above the IVK's Fp bound; multiplication negates both points. */
+    if (!ironwood_diversify_hash_public(d, gd).ok || !ironwood_research_sender_agree(q, d, pk_d, &result).ok)
+        return false;
+    memcpy(neg_pk, pk_d, sizeof neg_pk);
+    gd[31] ^= 0x80;
+    neg_pk[31] ^= 0x80;
+    return !memcmp(result.epk, gd, sizeof gd) && !memcmp(result.shared, neg_pk, sizeof neg_pk);
+}
+
 static bool direct_reward(const uint8_t ivk[32], const uint8_t wrong[32])
 {
     uint8_t wire[7000], shared[32], plain[564], expected_seed[32];
-    FILE *f = fopen("tests/fixtures/ironwood/direct-reward-note.v6", "rb");
-    if (!f) return false;
-    size_t n = fread(wire, 1, sizeof wire, f);
-    bool ok = !ferror(f) && feof(f) && n == 6054;
-    if (fclose(f)) ok = false;
+    size_t n = read_fixture("tests/fixtures/ironwood/direct-reward-note.v6", wire, sizeof wire);
     struct v6_wire_view view;
-    if (!ok || v6_core_parse(wire,n,&view)!=V6_WIRE_OK || view.ironwood.count!=1 ||
+    if (n != 6054 || v6_core_parse(wire,n,&view)!=V6_WIRE_OK || view.ironwood.count!=1 ||
         view.ironwood.actions.size!=820) return false;
     const uint8_t *action = view.ironwood.actions.data;
     if (!zcl_hex_decode("58a30638710c0cf44bfd4ef35de1c01fca398b05b694ea6c46284c55be529e9a",expected_seed,32) ||
         !ironwood_research_pallas_agree(ivk,action+128,shared).ok ||
         !open_note(shared,action,plain) || !direct_plain_matches(plain,expected_seed) ||
         !direct_auth(ivk,action,plain)) return false;
+    if (!direct_sender(action, plain, shared)) return false;
     if (!ironwood_research_pallas_agree(wrong,action+128,shared).ok) return false;
     return !open_note(shared,action,plain);
 }
@@ -108,7 +162,7 @@ int test_ironwood_pallas_agreement(void)
     if (!zcl_hex_decode("a1f875872973ea492de3be5ccecfe5567910244cb602994c5800f68c6438b91b",ivk,32) ||
         !zcl_hex_decode("691ab09ae9dc56d92d42d0c9fcc349f03288c3c13acf2de137ef1ba21cc4ee37",wrong,32) ||
         !zcl_hex_decode("54584886e0359da65fb9d846d2f6fb5d6e64869e66b922d02b6c74141004cd2b",epk,32)) return 1;
-    return boundaries(ivk,epk) && fixture(ivk,wrong,epk) && direct_reward(ivk,wrong) ? 0 : 1;
+    return boundaries(ivk,epk) && sender_boundaries(epk) && fixture(ivk,wrong,epk) && direct_reward(ivk,wrong) ? 0 : 1;
 }
 
 /* Decrypt and authenticate this public fixture only. Derive gd and pkd from

@@ -45,6 +45,13 @@ struct zcl_result ironwood_pasta_fp_canonical(const uint8_t bytes[32])
     return ZCL_OK;
 }
 
+struct zcl_result ironwood_pasta_fq_canonical(const uint8_t bytes[32])
+{
+    if (!bytes || !field_canonical(bytes, &vesta_base_modulus))
+        return ZCL_ERR(-1, "Noncanonical Pasta Fq element");
+    return ZCL_OK;
+}
+
 struct zcl_result ironwood_halo2_transcript_init(struct ironwood_halo2_transcript *t)
 {
     static const uint8_t personal[16] = {'H','a','l','o','2','-','T','r','a','n','s','c','r','i','p','t'};
