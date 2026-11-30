@@ -50,11 +50,9 @@ explicitly authorized.
 
 Return the exact signed commit, baseline, owned diff, literal acceptance, and
 unresolved items using [LANE_REPORT.md](LANE_REPORT.md). A non-author reviews
-the complete slice. Any authorized worker may then use the existing native
-receipt-gated landing route; an agent identity or permanent lead is not an
-acceptance authority. Fetch current `origin/main`, preserve queue items and
-leases, rerun affected gates, and independently verify the resulting remote
-commit. A queued request, board post, or handoff is not a publication receipt.
+the complete slice. An agent identity or permanent lead is not an acceptance
+authority. Preserve queue items and leases. A queued request, board post, or
+handoff is not a publication receipt.
 
 The local Git landing queue is filesystem-backed. It does not establish a
 complete decentralized signed-commit promoter or authorize deployment.
