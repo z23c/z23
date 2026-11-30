@@ -108,6 +108,14 @@ devbuild --wait make -j"$(getconf _NPROCESSORS_ONLN)" t-fast-exact ONLY=<exact-g
 devbuild --wait make -j"$(getconf _NPROCESSORS_ONLN)" test-parallel TEST_PARALLEL_ARGS=--no-cache
 ```
 
+Run every group named by the selector in one lane gate: pass the single
+comma-separated `ONLY=` list returned by `dev proof select` to one
+`t-fast-exact` invocation. One gate at a time per worktree means no second
+waiter for that worktree in the queue, not one group per gate; use one group
+per gate only for a red-first run or the single rerun of a load-flaky group.
+Each admission waits in the scheduler queue, so a per-group loop pays that
+wait once per group while one gate pays it once.
+
 Run `devbuild` from inside the worktree, not from `$HOME`: outside a checkout it
 is classified `exclusive` and queues behind shared z23 jobs. Its admission line,
 `devbuild: z23 class normal lane N`, can follow a `devbuild: note:` line.
