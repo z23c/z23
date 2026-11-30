@@ -5326,6 +5326,7 @@ static bool nc_main_execute(struct nc_main_state *st,
 #endif
     struct zcl_command_context ctx = {
         .one_shot_process = runtime && runtime->one_shot_process,
+        .machine_output = st->seen_format,
         .registry = reg,
         .source_root = getenv("ZCL_DEV_SOURCE_ROOT"),
         .operator_lane = operator_lane,

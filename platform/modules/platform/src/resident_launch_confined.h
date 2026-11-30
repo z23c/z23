@@ -43,6 +43,7 @@ struct resident_child_plan {
     const int *extra_fds; /* parent descriptors for slots CHILD_FD + 1 + i */
     size_t n_extra;
     bool null_stdio; /* stdio is /dev/null in the child */
+    bool stdout_to_stderr;
     pid_t parent;    /* the launcher, for the parent-death check */
 #ifdef ZCL_TESTING
     uint32_t stall_ms;

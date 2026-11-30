@@ -114,6 +114,8 @@ struct resident_launch {
     /* Confined spawns only; set AFTER prepare(). The child's stdin, stdout and
      * stderr are /dev/null instead of the caller's. */
     bool null_stdio;
+    /* Confined child only: retain stdin and stderr, route stdout to stderr. */
+    bool stdout_to_stderr;
     /* Unconfined desktop spawn only, set after prepare. Borrowed writable
      * regular-file descriptor; child stdin is /dev/null and stdout/stderr
      * are duplicated to it. Caller retains ownership. Incompatible with

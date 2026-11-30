@@ -399,6 +399,8 @@ static void resident_child_exec(struct resident_child_plan plan,
     if (plan.profile) resident_child_clean_signals(plan.parent);
     else if (desktop_signals) resident_child_desktop_signals(plan.status_write);
     resident_child_place_fds(&plan);
+    if (plan.stdout_to_stderr && dup2(STDERR_FILENO, STDOUT_FILENO) < 0)
+        resident_child_setup_fail(plan.status_write, errno);
     if (logfd >= 0) resident_child_log_stdio(logfd, plan.status_write);
     if (plan.profile) {
         resident_child_close_inherited(&plan);
@@ -690,6 +692,16 @@ static bool resident_spawn_adopt(struct resident_launch *launch, pid_t pid, int 
     return resident_reproof_mapped(pid, launch, receipt, error, error_size);
 }
 
+static bool resident_stdio_requested(const struct resident_launch *launch)
+{
+    return launch->null_stdio || launch->stdout_to_stderr;
+}
+
+static bool resident_stdio_compatible(const struct resident_launch *launch)
+{
+    return !launch->null_stdio || !launch->stdout_to_stderr;
+}
+
 /* The extra descriptors must be open, and no profile grant descriptor may sit
  * in a slot the child placement is about to overwrite. */
 static bool resident_extra_fds_check(const struct resident_launch *launch,
@@ -697,8 +709,9 @@ static bool resident_extra_fds_check(const struct resident_launch *launch,
                                      char *error, size_t error_size)
 {
     size_t n = launch->n_extra_fds;
-    if (n == 0 && !launch->null_stdio) return true;
-    bool ok = profile != NULL && n <= RESIDENT_LAUNCH_EXTRA_FD_MAX;
+    if (n == 0 && !resident_stdio_requested(launch)) return true;
+    bool ok = profile != NULL && n <= RESIDENT_LAUNCH_EXTRA_FD_MAX &&
+              resident_stdio_compatible(launch);
     for (size_t i = 0; ok && i < n; ++i)
         ok = launch->extra_fds[i] >= 0 && fcntl(launch->extra_fds[i], F_GETFD) >= 0;
     int last = RESIDENT_LAUNCH_CHILD_FD + (int)n;
@@ -746,6 +759,7 @@ static bool resident_spawn_linux(struct resident_launch *launch,
                                        .extra_fds = launch->extra_fds,
                                        .n_extra = launch->n_extra_fds,
                                        .null_stdio = launch->null_stdio,
+                                       .stdout_to_stderr = launch->stdout_to_stderr,
                                        .parent = getpid()};
 #ifdef ZCL_TESTING
     plan.stall_ms = launch->debug_stall_before_marker_ms;
@@ -895,7 +909,7 @@ static bool resident_spawn_common(struct resident_launch *launch,
     if (logfd >= 0) launch->log_stdio_fd = logfd;
     bool spawned;
 #if defined(__APPLE__)
-    if (launch->n_extra_fds || launch->null_stdio) {
+    if (launch->n_extra_fds || launch->null_stdio || launch->stdout_to_stderr) {
         errno = ENOTSUP;
         resident_fail(error, error_size, "resident launch: extra descriptors are Linux-only");
         spawned = false;

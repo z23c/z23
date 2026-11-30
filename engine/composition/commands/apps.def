@@ -435,7 +435,9 @@ ZCL_COMMAND_READY_COMMAND(
     "timeout_ms) and reports the exit code or terminating signal. Where "
     "Landlock or seccomp is unavailable it refuses by name and never runs "
     "unconfined. accept_execution must be JSON boolean true. The environment "
-    "is empty; paths must be absolute, existing and free of '..'.", 0,
+    "is empty; paths must be absolute, existing and free of '..'. "
+    "Explicit --json or --format=json routes child stdout to stderr, preserving "
+    "one JSON document on stdout; ordinary runs inherit their original streams.", 0,
     "package,resident,execute,confined,sandbox", "zcl.package_confined_run.input.v1",
     "zcl.package_confined_run.v1",
     "datadir,package_root,receipt_id,artifact_sha3,program,accept_execution,read_paths,write_paths,args,timeout_ms,as_bytes,cpu_seconds,nproc,fsize_bytes,nofile", "",

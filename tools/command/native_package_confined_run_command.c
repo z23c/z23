@@ -105,6 +105,7 @@ static struct zcl_result ncr_timeout(const struct json_value *input, uint32_t *m
 }
 
 static struct zcl_result ncr_execute(const struct json_value *input,
+                                     bool machine_output,
                                      struct package_resident_exit *exit_out)
 {
     struct package_resident_manifest manifest;
@@ -120,12 +121,18 @@ static struct zcl_result ncr_execute(const struct json_value *input,
     struct package_resident_artifact artifact;
     struct zcl_result result = ncr_identity(input, &artifact);
     if (result.ok) result = package_resident_prepare(app, &artifact);
+    if (result.ok) app->launch.stdout_to_stderr = machine_output;
     if (result.ok)
         result = package_resident_run_confined(app, &manifest, args, n_args, timeout_ms, exit_out);
     struct zcl_result closed = package_resident_close(app);
     if (!closed.ok) result = closed;
     free(app);
     return result;
+}
+
+static bool ncr_machine_output(const struct zcl_command_request *request)
+{
+    return request && request->context && request->context->machine_output;
 }
 
 void zcl_native_handle_confined_run(
@@ -138,7 +145,7 @@ void zcl_native_handle_confined_run(
         return;
     }
     struct package_resident_exit result = {0};
-    struct zcl_result ran = ncr_execute(input, &result);
+    struct zcl_result ran = ncr_execute(input, ncr_machine_output(request), &result);
     if (!ran.ok) {
         ncr_fail(reply, ran.message);
         return;

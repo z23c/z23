@@ -161,6 +161,7 @@ struct rcr_opts {
     const struct package_resident_manifest *manifest;
     uint32_t stall_ms, deadline_ms, reproof_delay_ms;
     bool die_after_marker, fail_traceme;
+    bool stdout_to_stderr;
     bool fail_reproof_hash, fail_clock, no_close_range;
     void (*tweak)(struct package_resident_confinement *conf, void *ctx);
     void (*pre_spawn)(void *ctx);
@@ -206,6 +207,7 @@ static bool rcr_spawn(struct resident_launch *launch, const struct rcr_opts *o,
     launch->debug_fail_clock = o->fail_clock;
     launch->debug_no_close_range = o->no_close_range;
     launch->debug_reproof_delay_ms = o->reproof_delay_ms;
+    launch->stdout_to_stderr = o->stdout_to_stderr;
     if (o->deadline_ms)
         RCR_SET_DEADLINE(*launch, rcr_mono_ns() + (uint64_t)o->deadline_ms * UINT64_C(1000000));
     bool ok = resident_launch_spawn_confined(launch, argv, envp, &conf.profile,
@@ -254,6 +256,52 @@ static struct rcr_outcome rcr_run_opts(const char *image, const struct rcr_opts 
     resident_launch_close(&launch);
     return out;
 }
+
+static bool rcr_pipe_pair(int out[2], int err[2])
+{
+    if (pipe(out) != 0) return false;
+    if (pipe(err) == 0) return true;
+    close(out[0]); close(out[1]);
+    return false;
+}
+
+static bool rcr_routed_bytes(bool route, ssize_t na, const char *a,
+                             ssize_t nb, const char *b)
+{
+    return route ? na == 0 && nb == 1 && b[0] == 'x'
+                 : na == 1 && a[0] == 'x' && nb == 0;
+}
+
+/* A one-byte child isolates stream routing without filling either pipe. */
+static bool rcr_stdout_route(const char *image, bool route)
+{
+    int out[2], err[2];
+    if (!rcr_pipe_pair(out, err)) return false;
+    fflush(stdout); fflush(stderr);
+    int saved_out = dup(STDOUT_FILENO), saved_err = dup(STDERR_FILENO);
+    if (saved_out < 0 || saved_err < 0) {
+        if (saved_out >= 0) close(saved_out);
+        if (saved_err >= 0) close(saved_err);
+        close(out[0]); close(out[1]); close(err[0]); close(err[1]);
+        return false;
+    }
+    bool ok = dup2(out[1], STDOUT_FILENO) >= 0 && dup2(err[1], STDERR_FILENO) >= 0;
+    close(out[1]); close(err[1]);
+    struct package_resident_manifest manifest;
+    package_resident_manifest_init(&manifest);
+    struct rcr_opts opts = {.manifest = &manifest, .stdout_to_stderr = route};
+    struct rcr_outcome result = {0};
+    if (ok) result = rcr_run_opts(image, &opts, "fdwrite", "1");
+    ok = dup2(saved_out, STDOUT_FILENO) >= 0 && ok;
+    ok = dup2(saved_err, STDERR_FILENO) >= 0 && ok;
+    close(saved_out); close(saved_err);
+    char a[2], b[2];
+    ssize_t na = read(out[0], a, sizeof a), nb = read(err[0], b, sizeof b);
+    close(out[0]); close(err[0]);
+    return ok && result.spawned && result.exited && result.code == 0 &&
+        rcr_routed_bytes(route, na, a, nb, b);
+}
+
 
 /* Run the fixture once. `manifest == NULL` is the unconfined control. */
 static struct rcr_outcome rcr_run(const char *image,
@@ -1133,6 +1181,8 @@ int test_resident_confined_run(void)
     failures += rcr_native_checks(image, dir);
 #endif
     failures += rcr_behaviour_checks(image, dir);
+    RCR_CHECK("confined stdout remains inherited by default", rcr_stdout_route(image, false));
+    RCR_CHECK("confined stdout routes to stderr when requested", rcr_stdout_route(image, true));
     char dyn[PATH_MAX];
     struct package_resident_manifest plain;
     package_resident_manifest_init(&plain);
