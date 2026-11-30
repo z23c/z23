@@ -1,6 +1,11 @@
-> **Read this file first for current live-node state.** This page can be
-> stale and the node cannot. Older revisions are evidence, not standing
-> fact — recover them with `git log --follow -- docs/agent/HANDOFF.md`.
+<!-- Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. -->
+
+> Maintainer live-node checks. Not the agent start. The contract is
+> [`../../AGENTS.md`](../../AGENTS.md). The one loop is
+> [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief, verify, review, land.
+> Procedure is [`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at
+> a time. This page can be stale and the node cannot. Older revisions are
+> evidence, not standing fact — `git log --follow -- docs/agent/HANDOFF.md`.
 
 # HANDOFF — current state
 
@@ -47,27 +52,13 @@ the selected artifact is fresh for this checkout. The node can look
 exactly like a node with a real bug when the fix is already in `main` and
 merely never shipped.
 
-## Landing and lane handoff (2026-09-11)
+## Landing
 
-Landing state lives in ledgers, not on this page. Re-check them before
-trusting any sentence below:
+The land route is [DEVELOPING.md](../dev/DEVELOPING.md) section 6. Re-check
+`z23-dev dev land status` and
+`~/.local/state/z23/dev/land/outcomes.jsonl`. Do not call `dev land step`
+while `step.lock` is held.
 
-```bash
-tail -3 ~/.local/state/z23/dev/land/outcomes.jsonl        # last landings, one row per lane
-z23-dev dev land status                              # queue, in-flight entry, newest 3 outcomes, screen (--json: full rows; --seq=N: your row first)
-cat ~/.local/state/zclassic23/scratch/northstar/HANDOFF_2026-09-11.md   # the maintainer host's handoff notes
-```
-
-- A lane is one worktree under `~/.z23/lanes/<name>` with signed commits on
-  top of `origin/main`. It reaches `main` only through the native lander:
-  `z23-dev dev land submit --tip=<sha> --worktree=<lane>` followed by
-  `dev land step` beats (the maintainer host runs a stepper unit that lingers
-  on an empty queue). The lander rebases the entry, runs the full lint umbrella and the impact-selected
-  test groups, and pushes the tip exactly as submitted: it never regenerates or
-  amends a document. A stale generated doc fails the proof, and a rebase
-  conflict on one is refused, each naming the make target to run
-  (`make fix-doc-counts`, `make docs-executor-routing`). Nothing else pushes: the pre-push hook refuses
-  every remote ref except `main`, so unlanded work stays in its lane.
 - A landing that ends in `child_proof_failed_exit_2` names no gate in the
   land log. Run `dev proof status` in the lander's worktree; its `log_dir`
   holds the lint log (search for `FAIL log:`) and the test log (search for
@@ -77,31 +68,12 @@ cat ~/.local/state/zclassic23/scratch/northstar/HANDOFF_2026-09-11.md   # the ma
   entry in the service-result convergence baseline is refused (return
   `struct zcl_result`); a Makefile insertion shifts the `first use Makefile:N`
   anchors in the flag registry; a fresh worktree needs the hooks armed before
-  the lint-gate hygiene groups pass — check with `make hooks-status`, and arm
-  by running `make install-hooks` **in that lane**, which writes only that
-  worktree's own config scope and leaves every other checkout armed. See
-  `docs/dev/DEVELOPING.md` section 0.
-- Before submitting: every commit in `origin/main..HEAD` shows `G` under
-  `%G?`; `git diff --name-only origin/main...HEAD` equals the lane's owned
-  file list; the cyclomatic baseline gains no pin; `git merge-tree
-  --write-tree --name-only origin/main HEAD` prints only a tree hash.
-- Rollout is one ship per node from the ship-source box, slowest disk first,
-  never two ships at once; a plain restart is routine. The 2026-09-11
-  landings move a spinning-disk node's post-crash integrity scan of the
-  projection store off the boot thread; witness it on the next ship as
-  `bg_quick_check scanning target=progress.kv` in the node log with RPC
-  answering within seconds of start.
-- The legacy beta6 daemon syncs from this network over plain P2P. Serving it
-  an anchor snapshot needs a serve tree of only `blocks/` and `chainstate/`
-  with the `.anchor` sidecar beside it; `z23 dev beta6 verify --source_dir=`
-  runs the real arming preflight without touching a running node. The
-  maintainer host is minting that tree; arming, quota, and posture policy are
-  recorded in the host handoff notes.
-- Host follow-ups (ship, arming the beta6 serve tree, the fresh-datadir
-  anchor test) live in the host handoff notes above. Product ordering lives
-  only in [`work/FORWARD_PLAN.md`](../work/FORWARD_PLAN.md). The hot-fork
-  single-link publish (`4e228f02c0`) and the dev depfile fix (`e4fcaa01cc`)
-  have landed.
+  the lint-gate hygiene groups pass. Check with `make hooks-status`, and arm
+  with `make install-hooks` in that lane. That writes only that worktree's
+  own config scope.
+- Beta6 anchor snapshots are in
+  [BOOTSTRAPPING.md](../node/BOOTSTRAPPING.md). Ship one reviewed host at a
+  time. Product order is [FORWARD_PLAN.md](../work/FORWARD_PLAN.md).
 
 ## How to read the ledgers
 
