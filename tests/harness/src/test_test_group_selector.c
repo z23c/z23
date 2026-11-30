@@ -1046,6 +1046,14 @@ static int test_declared_family_expansion(void)
         ASSERT(!zcl_test_group_family_expand(NULL, NULL, NULL));
         ASSERT(!zcl_test_group_family_expand("", NULL, NULL));
         ASSERT(zcl_test_group_family_expand("make_lint_gates", NULL, NULL));
+        char csv[4096], too_small[4] = "old";
+        ASSERT(zcl_test_group_family_csv("make_lint_gates", csv, sizeof(csv)));
+        ASSERT(strstr(csv, "test_make_lint_gates_heavy_03") != NULL);
+        ASSERT(strncmp(csv, "test_make_lint_gates,", 21) == 0);
+        ASSERT(!zcl_test_group_family_csv("make_lint_gates", too_small, sizeof(too_small)));
+        ASSERT_EQ(too_small[0], '\0');
+        ASSERT(!zcl_test_group_family_csv("api_missing", csv, sizeof(csv)));
+        ASSERT_EQ(csv[0], '\0');
 
         /* A visitor that refuses aborts the walk and the expansion reports
          * failure, so a caller out of room refuses instead of quietly

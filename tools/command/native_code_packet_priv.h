@@ -132,10 +132,12 @@ struct pk_input {
     char files[PK_FILES_MAX][256];
     int nfile;
     int max_lines;
+    bool include_markdown;
 };
 
 struct pk_group_line {
     char id[96];
+    char plan[96];
     int catalog_line;
     char need[160];
 };

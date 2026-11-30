@@ -7,6 +7,7 @@
  * tree. See native_code_packet_priv.h. */
 
 #include "command/native_code_packet_priv.h"
+#include "test_group_catalog.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -54,23 +55,29 @@ size_t pk_gate_lines(const struct pk_facts *f, char (*out)[PK_GATE_LEN])
         size_t len = strlen(path);
         if (strncmp(path, "tools/command/", 14) == 0 ||
             strncmp(path, "engine/", 7) == 0 ||
+            (len > 2 && strcmp(path + len - 2, ".c") == 0) ||
             (len > 4 && strcmp(path + len - 4, ".def") == 0)) {
             preflight = true;
             break;
         }
     }
-    if (f->ngroup > 0)
-        (void)snprintf(out[n++], PK_GATE_LEN,
-                       "DEVBUILD_NO_OFFLOAD=1 timeout 2400 devbuild --wait make "
-                       "-j8 "
-                       "agent-verify ONLY=@changed");
-    if (preflight)
-        (void)snprintf(out[n++], PK_GATE_LEN,
-                       "timeout 2400 devbuild --wait make %s",
-                       f->ngroup > 0 ? "lint-preflight" : "lint-fast-preflight");
-    else if (f->ngroup == 0)
-        (void)snprintf(out[n++], PK_GATE_LEN,
-                       "timeout 2400 devbuild --wait make lint-fast");
+    bool verify = false;
+    if (f->ngroup > 0) {
+        char groups[PK_GATE_LEN - 64];
+        if (zcl_test_group_family_csv(f->group[0].plan, groups, sizeof(groups)))
+            (void)snprintf(out[n++], PK_GATE_LEN,
+                           "devbuild --wait make -j8 t-fast-exact ONLY=%s", groups);
+        else {
+            verify = true;
+            (void)snprintf(out[n++], PK_GATE_LEN,
+                           "devbuild --wait make -j8 agent-verify ONLY=@changed");
+        }
+    }
+    if (preflight || !verify)
+        (void)snprintf(out[n++], PK_GATE_LEN, "devbuild --wait make %s%s",
+                       preflight ? (verify ? "lint-preflight" : "lint-fast-preflight")
+                                 : "lint-fast",
+                       preflight ? " # conservative for C sources" : "");
     return n;
 }
 
@@ -107,8 +114,9 @@ size_t pk_trap_lines(unsigned mask, char (*out)[PK_TRAP_LEN])
         if ((mask & k_traps[i].bit) != 0)
             (void)snprintf(out[n++], PK_TRAP_LEN, "%s", k_traps[i].text);
     (void)snprintf(out[n++], PK_TRAP_LEN,
-                   "git add -A before the final lint: an untracked new file or "
-                   "a stale generated file is the commonest lint failure.");
+                   "Stage only intended owned paths before index-based gates. Run all listed "
+                   "focused groups. If the task requires agent-verify, commit first "
+                   "and run devbuild --wait make -j8 agent-verify ONLY=@changed.");
     return n;
 }
 

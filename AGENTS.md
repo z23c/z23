@@ -48,7 +48,7 @@ do not duplicate that full run in the lane for an ordinary slice.
 On a maintainer host, prefix heavy commands with `devbuild --wait` ([Maintainer hosts](docs/dev/DEVELOPING.md#maintainer-hosts)).
 
 Before editing, `build/bin/z23 code guide <paths>` (MCP: `z23_code sub=guide`) returns one brief: nearest `AGENTS.md` rules, test groups, wiki lessons, first commands.
-Navigate with the binary before searching: `code map`, `code owner <path>`, `code impact <path>`, `discover help <path>`.
+For a known path, get a bounded packet with `z23 code packet --input='{"goal":"Inspect change","files":["<path>"],"include_markdown":false}'`. For an unknown path, start with `code map` or `discover help <path>`.
 Search with `git grep`. Generated references are not tracked: `make docs-api-reference` writes `build/gen/API_REFERENCE.md` and `make docs-capability-inventory` writes `build/gen/CAPABILITY_INVENTORY.jsonl`; corpus evidence is excluded from search by `.ignore`. Open generated files by path.
 
 <!-- claim: symbol-present t-fast Makefile # focused registered-test target -->

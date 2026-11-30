@@ -226,12 +226,24 @@ static bool pk_parse_bounds(const struct zcl_command_request *request,
     return true;
 }
 
+static bool pk_parse_markdown(const struct zcl_command_request *request,
+                              struct zcl_command_reply *reply, struct pk_input *in)
+{
+    const struct json_value *value = json_get(request->input, "include_markdown");
+    if (value && value->type != JSON_BOOL) {
+        pk_refuse(reply, "BAD_INCLUDE_MARKDOWN", "include_markdown must be a boolean", "include_markdown");
+        return false;
+    }
+    in->include_markdown = !value || json_get_bool(value);
+    return true;
+}
+
 static bool pk_parse_input(const struct zcl_command_request *request,
                            struct zcl_command_reply *reply,
                            struct pk_input *in)
 {
     memset(in, 0, sizeof(*in));
-    if (!pk_parse_bounds(request, reply, in))
+    if (!pk_parse_bounds(request, reply, in) || !pk_parse_markdown(request, reply, in))
         return false;
     if (!pk_parse_list(request, reply, "symbols", PK_SYMBOLS_MAX,
                        sizeof(in->symbols[0]), &in->symbols[0][0], &in->nsym,
@@ -769,6 +781,7 @@ static void pk_group_add(struct pk_run *run, const char *raw,
     }
     struct pk_group_line *g = &run->f.group[run->f.ngroup++];
     (void)snprintf(g->id, sizeof(g->id), "%s", full);
+    (void)snprintf(g->plan, sizeof(g->plan), "%s", raw);
     g->catalog_line = pk_catalog_line(&run->ctx, full);
     pk_need_text(full, g->need, sizeof(g->need));
 }
@@ -1317,6 +1330,15 @@ static bool pk_tail_sections(const struct pk_run *run, struct json_value *out)
     return true;
 }
 
+static bool pk_json_format_tail(const struct pk_run *run, struct json_value *out,
+                                const struct pk_sb *doc)
+{
+    if (run->in.include_markdown)
+        return json_push_kv_str(out, "markdown", doc->p ? doc->p : "");
+    return json_push_kv_str(out, "keep_unchanged", run->keep.p ? run->keep.p : "") &&
+           json_push_kv_str(out, "packer_notes", run->notes.p ? run->notes.p : "");
+}
+
 static bool pk_json_tail(struct pk_run *run, struct json_value *out,
                          const struct pk_sb *doc)
 {
@@ -1337,7 +1359,7 @@ static bool pk_json_tail(struct pk_run *run, struct json_value *out,
     ok = ok && json_push_kv(out, "gates", &gates) &&
          json_push_kv(out, "traps", &traps);
     json_free(&gates); json_free(&traps);
-    return ok && json_push_kv_str(out, "markdown", doc->p ? doc->p : "");
+    return ok && pk_json_format_tail(run, out, doc);
 }
 
 #if defined(ZCL_TESTING)
@@ -1360,6 +1382,7 @@ bool zcl_packet_test_tail(struct json_value *out)
     struct pk_run *run = zcl_calloc(1, sizeof(*run), "packet_tail_test");
     if (!run) return false;
     run->in.goal = "fixture";
+    run->in.include_markdown = true;
     struct pk_sb doc = {0};
     json_init(out);
     json_set_object(out);
@@ -1383,12 +1406,14 @@ static bool pk_render_fits(const struct pk_run *run, const struct pk_sb *files,
 static enum pk_render_result pk_render(struct pk_run *run, struct json_value *out)
 {
     struct pk_sb files = {0}, doc = {0};
-    pk_sb_raw(&files, run->map.p ? run->map.p : "", run->map.len);
-    pk_sb_add(&files, "\n");
-    pk_sb_raw(&files, run->exc.p ? run->exc.p : "", run->exc.len);
-    pk_sb_raw(&files, run->pat.p ? run->pat.p : "", run->pat.len);
-    pk_md_document(&doc, &run->in, &run->f, &files, &run->keep,
-                   &run->authority, &run->notes);
+    if (run->in.include_markdown) {
+        pk_sb_raw(&files, run->map.p ? run->map.p : "", run->map.len);
+        pk_sb_add(&files, "\n");
+        pk_sb_raw(&files, run->exc.p ? run->exc.p : "", run->exc.len);
+        pk_sb_raw(&files, run->pat.p ? run->pat.p : "", run->pat.len);
+        pk_md_document(&doc, &run->in, &run->f, &files, &run->keep,
+                       &run->authority, &run->notes);
+    }
     bool allocation_failed = false;
     bool ok = pk_render_fits(run, &files, &doc);
     if (ok) {

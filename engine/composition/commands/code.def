@@ -406,7 +406,8 @@ ZCL_COMMAND_READY_READ(
     "test case, per-file blast radius, module_capabilities and remote-class "
     "authority rows, the exact gate command lines, the lint traps the touched "
     "paths trigger, routed previous failures explicitly labeled "
-    "unbound_last_run, and the same packet rendered as markdown. Composed from "
+    "unbound_last_run, and by default the same packet rendered as markdown. "
+    "Set include_markdown=false for structured fields only. Composed from "
     "the index-backed code.* readers; bound to the exact index generation "
     "(source_root_sha3, dep_root_sha3) and the checkout HEAD. Refuses a stale "
     "or absent index, an unsafe path, or an input past its bounds; never "
@@ -416,7 +417,7 @@ ZCL_COMMAND_READY_READ(
     "20 to 120 (default 60).", 65536,
     "code,packet,brief,scout,excerpt,tests,impact,gates",
     "zcl.code_packet.input.v1", "zcl.code_packet.v1",
-    "goal,symbols,files,max_lines,change", "goal",
+    "goal,symbols,files,max_lines,change,include_markdown", "goal",
     "z23 code packet --input='{\"goal\":\"Inspect landing hold\",\"symbols\":[\"dl_hold\"],\"files\":[\"tools/command/native_dev_land.c\"],\"max_lines\":120}'",
     ZCL_COMMAND_LAYER_CODE, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,

@@ -992,18 +992,32 @@ static void cb_push_next(struct cb_brief *b, const char *fmt, const char *arg)
 }
 
 static bool cb_first_group(const struct cb_brief *b,
-                           char first[ZCL_TEST_GROUP_FULL_MAX])
+                           char first[static CB_NEXT_CAP])
 {
-    for (size_t i = 0; i < b->ntests; i++)
-        if (zcl_test_group_resolve_exact(b->tests[i], first)) return true;
+    for (size_t i = 0; i < b->ntests; i++) {
+        char resolved[ZCL_TEST_GROUP_FULL_MAX];
+        if (zcl_test_group_resolve_exact(b->tests[i], resolved)) {
+            (void)snprintf(first, CB_NEXT_CAP, "%s", b->tests[i]);
+            return true;
+        }
+    }
     return false;
+}
+
+static void cb_push_family_next(struct cb_brief *b, const char *first)
+{
+    char groups[CB_NEXT_CAP - 80];
+    if (zcl_test_group_family_csv(first, groups, sizeof(groups)))
+        cb_push_next(b, "make -j8 t-fast-exact ONLY=%s # first mapped group", groups);
+    else
+        cb_push_next(b, "%s", "make -j8 agent-verify ONLY=@changed # mapped family exceeds guide limit");
 }
 
 static void cb_build_next(struct cb_brief *b)
 {
-    char first[ZCL_TEST_GROUP_FULL_MAX];
+    char first[CB_NEXT_CAP];
     if (cb_first_group(b, first)) {
-        cb_push_next(b, "make -j8 t-fast-exact ONLY=%s # first mapped group", first);
+        cb_push_family_next(b, first);
         if (cb_needs_preflight(b))
             cb_push_next(b, "%s", "make -j\"$(nproc 2>/dev/null || echo 2)\" lint-fast-preflight");
     } else {

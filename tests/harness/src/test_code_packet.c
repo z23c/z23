@@ -21,6 +21,7 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "codeindex/codeindex.h"
+#include "config/command_catalog.h"
 #include "../../../cognition/modules/codeindex/src/codeindex_priv.h"
 #include <sqlite3.h>
 #include "command/native_command.h"
@@ -731,9 +732,12 @@ static int test_code_packet_markdown_fields(void)
             at = hit + 1;
         }
         ASSERT(strstr(md, "agent-verify ONLY=@changed") != NULL);
-        ASSERT(strstr(md, "t-fast-exact ONLY=") == NULL);
+        ASSERT(strstr(md, "t-fast-exact ONLY=") != NULL);
+        ASSERT(strstr(md, "timeout 2400") == NULL);
+        ASSERT(strstr(md, "git add -A") == NULL);
+        ASSERT(strstr(md, "Stage only intended owned paths") != NULL);
         ASSERT(strstr(md, "devbuild --wait make lint\n") == NULL);
-        ASSERT_EQ(json_size(json_get(&reply.data, "gates")), 1u);
+        ASSERT_EQ(json_size(json_get(&reply.data, "gates")), 2u);
         const char *acceptance = strstr(md, "\nACCEPTANCE:\n");
         const char *authority = strstr(md, "\nAUTHORITY:\n");
         ASSERT(acceptance != NULL && authority != NULL && acceptance < authority);
@@ -749,17 +753,31 @@ static int test_code_packet_markdown_fields(void)
         facts.ngroup = 1;
         (void)snprintf(facts.route[0].file, sizeof(facts.route[0].file),
                        "%s", "tools/command/native_command.c");
-        (void)snprintf(facts.group[0].id, sizeof(facts.group[0].id),
+        (void)snprintf(facts.group[0].plan, sizeof(facts.group[0].plan),
                        "%s", "test_command_registry_catalog");
         ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
         ASSERT_STR_EQ(gates[0],
-            "DEVBUILD_NO_OFFLOAD=1 timeout 2400 devbuild --wait make -j8 agent-verify ONLY=@changed");
+            "devbuild --wait make -j8 t-fast-exact ONLY=test_command_registry_catalog");
         ASSERT_STR_EQ(gates[1],
-            "timeout 2400 devbuild --wait make lint-preflight");
+            "devbuild --wait make lint-fast-preflight # conservative for C sources");
+        (void)snprintf(facts.group[0].plan, sizeof(facts.group[0].plan),
+                       "%s", "make_lint_gates");
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT(strstr(gates[0], "test_make_lint_gates_heavy_03") != NULL);
+        ASSERT(strstr(gates[0], "ONLY=test_make_lint_gates,") != NULL);
+        (void)snprintf(facts.group[0].plan, sizeof(facts.group[0].plan),
+                       "%s", "test_make_lint_gates");
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT_STR_EQ(gates[0], "devbuild --wait make -j8 t-fast-exact ONLY=test_make_lint_gates");
+        (void)snprintf(facts.group[0].plan, sizeof(facts.group[0].plan),
+                       "%s", "missing_group");
+        ASSERT_EQ(pk_gate_lines(&facts, gates), 2u);
+        ASSERT_STR_EQ(gates[0], "devbuild --wait make -j8 agent-verify ONLY=@changed");
+        ASSERT_STR_EQ(gates[1], "devbuild --wait make lint-preflight # conservative for C sources");
         facts.ngroup = 0;
         ASSERT_EQ(pk_gate_lines(&facts, gates), 1u);
         ASSERT_STR_EQ(gates[0],
-            "timeout 2400 devbuild --wait make lint-fast-preflight");
+            "devbuild --wait make lint-fast-preflight # conservative for C sources");
         zcl_command_reply_free(&reply);
         PASS();
     } _test_next:;
@@ -1057,7 +1075,7 @@ static int test_code_packet_tail_failure(void)
         ASSERT(gates != NULL && gates->type == JSON_ARR);
         ASSERT_EQ(gates->num_children, 1);
         ASSERT_STR_EQ(json_get_str(json_at(gates, 0)),
-            "timeout 2400 devbuild --wait make lint-fast");
+            "devbuild --wait make lint-fast");
         json_free(&out);
         ASSERT_EQ(json_test_live_blocks(), before);
         PASS();
@@ -1724,6 +1742,80 @@ static int test_code_packet_group_inventory_bound(void)
     return failures;
 }
 
+static void pkt_call_markdown(int mode, struct zcl_command_reply *reply)
+{
+    struct json_value in, symbols;
+    json_init(&in); json_set_object(&in);
+    json_init(&symbols); json_set_array(&symbols);
+    pkt_push_str(&symbols, "pk_small_add");
+    (void)json_push_kv_str(&in, "goal", "Inspect fixture");
+    (void)json_push_kv(&in, "symbols", &symbols);
+    (void)json_push_kv_int(&in, "max_lines", 20);
+    if (mode == 1 || mode == 2)
+        (void)json_push_kv_bool(&in, "include_markdown", mode == 1);
+    if (mode == 3)
+        (void)json_push_kv_str(&in, "include_markdown", "false");
+    pkt_run(PKT_FIX, &in, reply);
+    json_free(&symbols); json_free(&in);
+}
+
+static bool pkt_same_value(const struct json_value *a, const struct json_value *b)
+{
+    if (!a || !b) return false;
+    size_t n = json_write(a, NULL, 0);
+    if (!n || n != json_write(b, NULL, 0)) return false;
+    char *x = malloc(n + 1), *y = malloc(n + 1);
+    bool ok = x && y && json_write(a, x, n + 1) == n &&
+              json_write(b, y, n + 1) == n && strcmp(x, y) == 0;
+    free(x); free(y);
+    return ok;
+}
+
+static int test_code_packet_structured_only(void)
+{
+    int failures = 0;
+    struct zcl_command_reply normal, explicit_true, structured, invalid;
+    zcl_command_reply_init(&normal, "zcl.code_packet.v1");
+    zcl_command_reply_init(&explicit_true, "zcl.code_packet.v1");
+    zcl_command_reply_init(&structured, "zcl.code_packet.v1");
+    zcl_command_reply_init(&invalid, "zcl.code_packet.v1");
+    TEST("code_packet: structured mode preserves data and default markdown") {
+        test_rm_rf_recursive(PKT_FIX);
+        ASSERT(pkt_fixture());
+        ASSERT(pkt_index_build());
+        pkt_call_markdown(0, &normal);
+        pkt_call_markdown(1, &explicit_true);
+        pkt_call_markdown(2, &structured);
+        pkt_call_markdown(3, &invalid);
+        ASSERT(normal.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(explicit_true.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(structured.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(invalid.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(invalid.error.code, "BAD_INCLUDE_MARKDOWN");
+        ASSERT(pkt_same_value(&normal.data, &explicit_true.data));
+        ASSERT(json_get(&normal.data, "markdown") != NULL);
+        ASSERT(json_get(&structured.data, "markdown") == NULL);
+        ASSERT(json_get(&structured.data, "keep_unchanged") != NULL);
+        ASSERT(json_get(&structured.data, "packer_notes") != NULL);
+        for (size_t i = 0; i < normal.data.num_children; i++) {
+            const char *key = normal.data.keys[i];
+            if (strcmp(key, "markdown") != 0)
+                ASSERT(pkt_same_value(&normal.data.children[i], json_get(&structured.data, key)));
+        }
+        const struct zcl_command_spec *spec = zcl_command_registry_find(zcl_command_catalog(), "code.packet", NULL);
+        ASSERT(spec != NULL);
+        struct json_value bad;
+        json_init(&bad); json_set_object(&bad);
+        (void)json_push_kv_str(&bad, "include_markdown", "false");
+        ASSERT(!zcl_command_registry_input_validate(spec, &bad, NULL, 0));
+        json_free(&bad);
+        PASS();
+    } _test_next:;
+    zcl_command_reply_free(&normal); zcl_command_reply_free(&explicit_true);
+    zcl_command_reply_free(&structured); zcl_command_reply_free(&invalid);
+    return failures;
+}
+
 int test_code_packet(void)
 {
     int failures = 0;
@@ -1741,6 +1833,7 @@ int test_code_packet(void)
     failures += test_code_packet_tests_match_code_tests();
     failures += test_code_packet_bounds_refused();
     failures += test_code_packet_markdown_fields();
+    failures += test_code_packet_structured_only();
     failures += test_code_packet_creates_no_files();
     failures += test_code_packet_generation_and_staleness();
     failures += test_code_packet_authority_and_pattern();

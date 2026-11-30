@@ -106,6 +106,9 @@ bool zcl_test_group_umbrellas_valid(void);
 bool zcl_test_group_family_expand(const char *plan_id,
                                   zcl_test_group_visit_fn visit, void *ctx);
 
+/* Format one exact family in registry order; false clears out on failure. */
+bool zcl_test_group_family_csv(const char *plan_id, char *out, size_t cap);
+
 /* Expand plan IDs to a deterministic, deduplicated exact execution set in
  * canonical registry order, leaving out any umbrella the set subsumes.
  * Returns the total selected count. When total is

@@ -716,8 +716,8 @@ static int test_code_guide_brief(void)
         ASSERT(brief_array_has(json_get(&reply.data, "tests"), route));
         ASSERT(json_get(&reply.data, "tests_unmapped") == NULL);
         const char *proof = json_get_str(json_at(json_get(&reply.data, "next"), 0));
-        char full[ZCL_TEST_GROUP_FULL_MAX], expected[256];
-        ASSERT(zcl_test_group_resolve_exact(json_get_str(json_at(json_get(&reply.data, "tests"), 0)), full));
+        char full[1024], expected[1200];
+        ASSERT(zcl_test_group_family_csv(json_get_str(json_at(json_get(&reply.data, "tests"), 0)), full, sizeof(full)));
         ASSERT(snprintf(expected, sizeof(expected), "make -j8 t-fast-exact ONLY=%s # first mapped group", full) < (int)sizeof(expected));
         ASSERT_STR_EQ(proof, expected);
         ASSERT(strstr(proof, "make_lint_gates") == NULL);
@@ -897,16 +897,18 @@ static int test_code_guide_brief_budget(void)
 static int test_code_guide_lint_catalog(void)
 {
     int failures = 0;
-    char root[PATH_MAX], why[192];
+    char root[PATH_MAX], why[192], family[1024], expected[1200];
     struct zcl_command_reply reply;
     TEST("code.guide exposes the lint catalog after sole-fallback proof commands") {
+        ASSERT(zcl_test_group_family_csv("make_lint_gates", family, sizeof(family)));
+        ASSERT(snprintf(expected, sizeof(expected), "make -j8 t-fast-exact ONLY=%s # first mapped group", family) < (int)sizeof(expected));
         ASSERT(brief_fixture(root, sizeof(root)));
         ASSERT(brief_run(root, "{\"paths\":[\"tools/zcc.c\"]}",
                          &reply, why, sizeof(why)));
         ASSERT_EQ(reply.exit_code, ZCL_COMMAND_EXIT_OK);
         const struct json_value *next = json_get(&reply.data, "next");
         ASSERT_EQ(json_size(next), 3u);
-        ASSERT_STR_EQ(json_get_str(json_at(next, 0)), "make -j8 t-fast-exact ONLY=test_make_lint_gates # first mapped group");
+        ASSERT_STR_EQ(json_get_str(json_at(next, 0)), expected);
         ASSERT_STR_EQ(json_get_str(json_at(next, 1)), "build/bin/z23-lint run --list");
         ASSERT_STR_EQ(json_get_str(json_at(next, 2)),
                       "z23 ops host gc --apply=false");
@@ -916,7 +918,7 @@ static int test_code_guide_lint_catalog(void)
                          &reply, why, sizeof(why)));
         next = json_get(&reply.data, "next");
         ASSERT_EQ(json_size(next), 4u);
-        ASSERT_STR_EQ(json_get_str(json_at(next, 0)), "make -j8 t-fast-exact ONLY=test_make_lint_gates # first mapped group");
+        ASSERT_STR_EQ(json_get_str(json_at(next, 0)), expected);
         ASSERT_STR_EQ(json_get_str(json_at(next, 1)), "make -j\"$(nproc 2>/dev/null || echo 2)\" lint-fast-preflight");
         ASSERT_STR_EQ(json_get_str(json_at(next, 2)), "build/bin/z23-lint run --list");
         ASSERT_STR_EQ(json_get_str(json_at(next, 3)),
@@ -929,8 +931,7 @@ static int test_code_guide_lint_catalog(void)
         ASSERT(json_write(&reply.data, NULL, 0) <= 256);
         ASSERT(json_get_bool(json_get(&reply.data, "truncated")));
         ASSERT(brief_array_has(json_get(&reply.data, "cut"), "next"));
-        ASSERT_STR_EQ(json_get_str(json_at(json_get(&reply.data, "next"), 0)),
-                      "make -j8 t-fast-exact ONLY=test_make_lint_gates # first mapped group");
+        ASSERT(json_get(&reply.data, "next") == NULL);
         ASSERT(!brief_array_has(json_get(&reply.data, "next"), "build/bin/z23-lint run --list"));
         ASSERT(!brief_array_has(json_get(&reply.data, "next"),
                                 "z23 ops host gc --apply=false"));

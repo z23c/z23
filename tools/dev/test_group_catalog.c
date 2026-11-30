@@ -395,6 +395,29 @@ bool zcl_test_group_family_expand(const char *plan_id,
     return true;
 }
 
+struct family_csv { char *out; size_t cap; size_t used; };
+
+static bool family_csv_add(const char *group, void *context)
+{
+    struct family_csv *csv = context;
+    int n = snprintf(csv->out + csv->used, csv->cap - csv->used,
+                     "%s%s", csv->used ? "," : "", group);
+    if (n < 0 || (size_t)n >= csv->cap - csv->used) return false;
+    csv->used += (size_t)n;
+    return true;
+}
+
+bool zcl_test_group_family_csv(const char *plan_id, char *out, size_t cap)
+{
+    if (!out || !cap) return false;
+    out[0] = '\0';
+    struct family_csv csv = {out, cap, 0};
+    if (zcl_test_group_family_expand(plan_id, family_csv_add, &csv) && csv.used)
+        return true;
+    out[0] = '\0';
+    return false;
+}
+
 bool zcl_test_group_is_integration_only(const char *full_id)
 {
     if (!zcl_test_group_catalog_contains(full_id))

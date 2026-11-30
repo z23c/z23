@@ -43,6 +43,7 @@
 #include "command/native_command.h"
 #include "kernel/command_registry.h"
 #include "json/json.h"
+#include "test_group_catalog.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -981,6 +982,53 @@ static int test_code_guide_next_commands(void)
             }
             zcl_command_reply_free(&reply);
         }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+struct cg_expected_family { const char *command; size_t count; };
+
+static bool cg_expected_family_member(const char *id, void *context)
+{
+    struct cg_expected_family *expected = context;
+    const char *at = strstr(expected->command, "ONLY=");
+    expected->count++;
+    if (!at) return false;
+    at += strlen("ONLY=");
+    size_t len = strlen(id);
+    while (*at && *at != ' ') {
+        if (!strncmp(at, id, len) && (at[len] == ',' || at[len] == ' ' || !at[len]))
+            return true;
+        at = strchr(at, ',');
+        if (!at) break;
+        at++;
+    }
+    return false;
+}
+
+static int test_code_guide_handoff_family(void)
+{
+    int failures = 0;
+    TEST("code.guide selects the full lint family for the handoff") {
+        char cwd[512];
+        struct zcl_command_reply reply;
+        ASSERT(getcwd(cwd, sizeof cwd) != NULL);
+        cg_guide_paths(cwd, "docs/agent/HANDOFF.md", &reply);
+        ASSERT_EQ(reply.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *next = json_get(&reply.data, "next");
+        const char *cmd = json_get_str(json_at(next, 0));
+        ASSERT(cmd && strstr(cmd, "t-fast-exact ONLY="));
+        ASSERT(strstr(cmd, "test_make_lint_gates_shard_04"));
+        struct cg_expected_family family = {cmd, 0};
+        ASSERT(zcl_test_group_family_expand("make_lint_gates", cg_expected_family_member, &family));
+        ASSERT(family.count > 1);
+        size_t emitted = 1;
+        const char *ids = strstr(cmd, "ONLY=") + strlen("ONLY=");
+        for (; *ids && *ids != ' '; ids++)
+            if (*ids == ',') emitted++;
+        ASSERT_EQ(emitted, family.count);
+        zcl_command_reply_free(&reply);
         PASS();
     } _test_next:;
     return failures;
@@ -2859,6 +2907,7 @@ int test_code_impact(void)
     failures += test_code_guide_source_changes();
     failures += test_code_guide_owner_cuts();
     failures += test_code_guide_next_commands();
+    failures += test_code_guide_handoff_family();
     failures += test_code_guide_revision_and_failures();
     failures += test_code_guide_long_cost();
     failures += test_code_guide_render_fault();
