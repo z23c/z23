@@ -3953,7 +3953,7 @@ ZCL_COMMAND_READY_COMMAND(
     "a v2 doc is saved as <name>-<version>.v2.zid. Without it the "
     "output is the v1 doc exactly as before. Anyone can check the "
     "doc with `zcode release verify --doc=<hex>` — no chain write, no "
-    "fee.", 0,
+    "fee.", 65536,
     "zcode,release,sign,zid,registry,seed,identity",
     "zcl.zcode_release_sign.input.v1", "zcl.zcode_release_sign.v1",
     "name,version,root,seed_file,pq_seed_file,seq,expiry,datadir", "",

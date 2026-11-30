@@ -49,6 +49,7 @@
 #include "test/test_core.h"
 
 #include "command/native_command.h"
+#include "config/command_catalog.h"
 
 #include "controllers/rpc_client.h"
 #include "crypto/ed25519.h"
@@ -1575,6 +1576,30 @@ static void zr_hy_part_perms(void)
     zr_cmd_free(&c);
 }
 
+static void zr_hy_check_serialized(struct zr_cmd *c)
+{
+    const struct zcl_command_registry *registry = zcl_command_catalog();
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(registry, "zcode.release.sign", NULL);
+    struct zcl_command_context context = {
+        .registry = registry,
+        .granted_capabilities = ~(uint64_t)0,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+    };
+    char *rendered = malloc(65537); // raw-alloc-ok:test-fixture
+    enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_BLOCKED;
+    size_t n = 0;
+    if (spec && rendered)
+        n = zcl_command_registry_execute_json(
+            registry, spec, &context, &c->input, false, spec->path,
+            "normal", 0, 0, NULL, rendered, 65537, &exit_code);
+    zr_hy_check("registry serializes the complete hybrid release",
+                n > 4096 && exit_code == ZCL_COMMAND_EXIT_OK &&
+                    zy.v2_hex && strstr(rendered, zy.v2_hex) != NULL,
+                &zy.failures);
+    free(rendered);
+}
+
 /* Sign v1 and v2 through the handler. */
 static void zr_hy_part_sign(void)
 {
@@ -1608,6 +1633,7 @@ static void zr_hy_part_sign(void)
                 &zy.failures);
     if (pk)
         snprintf(zy.pq_pub, sizeof(zy.pq_pub), "%s", pk);
+    zr_hy_check_serialized(&c);
     zr_cmd_free(&c);
 }
 
