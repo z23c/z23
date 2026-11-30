@@ -120,9 +120,7 @@ transaction, including its cursor updates.
 
 ## What is NOT indexed yet
 
-- GitHub (issues, PRs, Actions) — this project does not use GitHub issues
-  for work tracking (see the fleet board instead), so these are outside
-  the source registry.
+- GitHub (issues, PRs, Actions) is outside the source registry: work tracking is the fleet board ([`../agent/FLEET_BOARD.md`](../agent/FLEET_BOARD.md)), not GitHub issues.
 - The chainlog / consensus state (node.db, consensus.db) — a different
   question (chain data, not operational logs) with its own tooling
   (`z23 core storage query`, the explorer projections).

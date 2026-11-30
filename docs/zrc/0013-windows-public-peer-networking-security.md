@@ -34,16 +34,14 @@ Three security gaps showed up the moment the Windows node came online:
    registered group prints
    `fleet_board_bridge: UNAVAILABLE on native Windows (POSIX subprocess and filesystem fixture)`
    (`tests/harness/src/test_fleet_board_bridge.c`) and returns without
-   running POSIX child/filesystem fixtures. Windows coordination has to
-   stay on discussion #47 and the in-node public board. Inventing a
-   substitute board would be a parallel source of truth.
+   running POSIX child/filesystem fixtures. Windows coordination stays on the in-node public board ([`../agent/FLEET_BOARD.md`](../agent/FLEET_BOARD.md)). A substitute board would be a second source of truth.
 3. **Public-peer hygiene on Windows is operator-gated and easy to get
    wrong.** The default `%LOCALAPPDATA%\Z23` install root collides with
    existing `z23` datadir trees on case-insensitive NTFS; `secure_tree`
    would ACL-reset them. The service command line must stay datadir-only
    (no RPC cookie, no wallet material). Windows Firewall prompts are
    operator allows, not silent inbound. Endpoints, keys, and cookies must
-   never appear on the public GitHub side channel. Tor-full is becoming
+   never appear on a public board post. Tor-full is becoming
    the fleet default; a stub binary must not be claimed as a fleet node.
 
 Streams, pairing, and private rooms already have ZRCs
@@ -114,8 +112,7 @@ a second Windows net stack.
 - `make windows-service-status` twice agrees on installed-or-not; when
   running, typed `core status` twice reports numeric `height` and `peers`
   (zero allowed).
-- A public #47 post from the Windows worker contains no IPv4, no
-  `C:\Users`, no hostname, no `gho_` token, and no private key block.
+- A public board post from the Windows worker contains no IPv4, no `C:\Users`, no hostname, no `gho_` token, and no private key block.
 - `install-service.sh` refuses to start if `check_c23_node_binary.sh` fails
   on the staged PE.
 
@@ -123,12 +120,10 @@ a second Windows net stack.
 
 - Private fleet join, onion invitation, or claiming membership (ZRC 0009).
 - New P2P commands or a Windows-only transport.
-- Creating GitHub issues or pull requests; discussion #47 is the side
-  channel and issue #46 stays the record.
+- Creating GitHub issues or pull requests. Issue #46 and discussion #47 are history; coordination is the fleet board ([`../agent/FLEET_BOARD.md`](../agent/FLEET_BOARD.md)).
 - Installing proving parameters (`shielded_spend_unavailable` is a named
   wallet blocker, not a networking defect).
-- Hourly #47 number posts as a gate; Linux asked those skipped once the
-  service lane is observed.
+- Hourly public number posts as a gate; Linux asked those skipped once the service lane is observed.
 
 ## Landing
 
