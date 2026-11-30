@@ -180,8 +180,12 @@ struct zcl_result package_local_plan(const char *base,
             result = ZCL_ERR(-1, "local-store-open: private nonhosting store required");
     }
     if (result.ok) {
-        built = vcs_package_transport_store(store, &transport, source->directory);
-        if (built != VCS_PACKAGE_TRANSPORT_OK)
+        enum vcs_package_accept_result accept = VCS_PACKAGE_ACCEPT_INVALID;
+        built = vcs_package_transport_store_diagnostic(store, &transport, source->directory, &accept);
+        if (built == VCS_PACKAGE_TRANSPORT_ERR_STORE &&
+            (accept == VCS_PACKAGE_ACCEPT_STALE || accept == VCS_PACKAGE_ACCEPT_EQUIVOCATION))
+            result = ZCL_ERR(-1, "local-source-admission: store: %s", vcs_package_accept_result_string(accept));
+        else if (built != VCS_PACKAGE_TRANSPORT_OK)
             result = ZCL_ERR(-1, "local-source-admission: %s", vcs_package_transport_result_string(built));
         else memcpy(out->transport_root, transport.transport_root, 32);
     }

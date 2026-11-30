@@ -302,11 +302,17 @@ static enum vcs_package_transport_result transport_store_sources(
     return result;
 }
 
-enum vcs_package_transport_result vcs_package_transport_store(
+static enum vcs_package_transport_result transport_import_diagnostic(
+    struct vcs_package_store *store, const uint8_t transport_root[32],
+    struct vcs_package_transport_import *receipt,
+    enum vcs_package_accept_result *accept_out);
+
+enum vcs_package_transport_result vcs_package_transport_store_diagnostic(
     struct vcs_package_store *store,
     const struct vcs_package_transport *transport,
-    const char *source_dir)
+    const char *source_dir, enum vcs_package_accept_result *accept_out)
 {
+    if (accept_out) *accept_out = VCS_PACKAGE_ACCEPT_INVALID;
     if (!store || !transport || !source_dir)
         LOG_RETURN(VCS_PACKAGE_TRANSPORT_ERR_NULL, "vcs.package.transport",
                    "null carrier publication input");
@@ -337,11 +343,18 @@ enum vcs_package_transport_result vcs_package_transport_store(
      * no execution. */
     struct vcs_package_transport_import receipt;
     enum vcs_package_transport_result imported =
-        vcs_package_transport_import(store, root, &receipt);
+        transport_import_diagnostic(store, root, &receipt, accept_out);
     if (imported != VCS_PACKAGE_TRANSPORT_OK)
         LOG_RETURN(imported, "vcs.package.transport",
                    "carrier stored but its inner package did not reconstruct");
     return VCS_PACKAGE_TRANSPORT_OK;
+}
+
+enum vcs_package_transport_result vcs_package_transport_store(
+    struct vcs_package_store *store,
+    const struct vcs_package_transport *transport, const char *source_dir)
+{
+    return vcs_package_transport_store_diagnostic(store, transport, source_dir, NULL);
 }
 
 static bool transport_read_file(struct vcs_package_store *store,
@@ -444,9 +457,10 @@ static enum vcs_package_transport_result transport_check_closure(
     return result;
 }
 
-enum vcs_package_transport_result vcs_package_transport_import(
+static enum vcs_package_transport_result transport_import_diagnostic(
     struct vcs_package_store *store, const uint8_t transport_root[32],
-    struct vcs_package_transport_import *receipt)
+    struct vcs_package_transport_import *receipt,
+    enum vcs_package_accept_result *accept_out)
 {
     if (!store || !transport_root || !receipt)
         LOG_RETURN(VCS_PACKAGE_TRANSPORT_ERR_NULL, "vcs.package.transport",
@@ -524,6 +538,8 @@ enum vcs_package_transport_result vcs_package_transport_import(
     }
     put = transport_admit_or_reuse_release(store, &expected.release, &accept);
     if (put != VCS_PACKAGE_STORE_OK) {
+        if (put == VCS_PACKAGE_STORE_ERR_ACCEPT && accept_out)
+            *accept_out = accept;
         vcs_package_transport_free(&expected);
         LOG_RETURN(VCS_PACKAGE_TRANSPORT_ERR_STORE, "vcs.package.transport",
                    "carrier signed release refused: %s (acceptance: %s)",
@@ -546,4 +562,11 @@ enum vcs_package_transport_result vcs_package_transport_import(
     receipt->cas_objects_reused = status.present_chunks;
     vcs_package_transport_free(&expected);
     return VCS_PACKAGE_TRANSPORT_OK;
+}
+
+enum vcs_package_transport_result vcs_package_transport_import(
+    struct vcs_package_store *store, const uint8_t transport_root[32],
+    struct vcs_package_transport_import *receipt)
+{
+    return transport_import_diagnostic(store, transport_root, receipt, NULL);
 }

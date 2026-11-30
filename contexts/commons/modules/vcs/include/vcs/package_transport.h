@@ -4,6 +4,7 @@
 #define ZCL_VCS_PACKAGE_TRANSPORT_H
 
 #include "vcs/package_manifest.h"
+#include "vcs/package_accept.h"
 #include "vcs/package_release.h"
 
 #include <stdbool.h>
@@ -90,6 +91,13 @@ enum vcs_package_transport_result vcs_package_transport_store(
     struct vcs_package_store *store,
     const struct vcs_package_transport *transport,
     const char *source_dir);
+
+/* When release admission is refused, return its exact acceptance result.
+ * Otherwise accept_out remains INVALID, including other store failures. */
+enum vcs_package_transport_result vcs_package_transport_store_diagnostic(
+    struct vcs_package_store *store,
+    const struct vcs_package_transport *transport,
+    const char *source_dir, enum vcs_package_accept_result *accept_out);
 
 /* FETCH/STORE -> VERIFY reconstruction step. The carrier must already be
  * complete in store. This verifies its closure, admits the canonical inner

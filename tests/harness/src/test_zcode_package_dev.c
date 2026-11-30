@@ -7367,6 +7367,34 @@ static bool zpd_local_publish_preserves(const char *root)
 }
 #endif
 
+#if !defined(_WIN32)
+static bool local_signed_variant(const char *base, struct package_local_source *source,
+    const struct vcs_package_release *original, secp256k1_context *ctx,
+    const uint8_t secret[32], uint64_t sequence, const char *version,
+    const char *expected)
+{
+    struct vcs_package_release release = *original;
+    uint8_t id[32], *wire = NULL;
+    size_t size = 0;
+    release.publisher_sequence = sequence;
+    (void)snprintf(release.semver, sizeof(release.semver), "%s", version);
+    if (vcs_package_release_id(&release, id) != VCS_PACKAGE_RELEASE_OK ||
+        !zpd_signature(ctx, secret, id, release.signature) ||
+        vcs_package_release_serialize(&release, &wire, &size) != VCS_PACKAGE_RELEASE_OK)
+        return false;
+    struct package_local_source variant = *source;
+    variant.release_wire = wire;
+    variant.release_size = size;
+    struct package_local_plan *plan = zcl_calloc(1, sizeof(*plan), "test.package.variant");
+    if (!plan) { free(wire); return false; }
+    struct zcl_result result = package_local_plan(base, &variant, 1700000002, plan);
+    bool ok = expected ? (!result.ok && strstr(result.message, expected) != NULL) : result.ok;
+    free(plan);
+    free(wire);
+    return ok;
+}
+#endif
+
 int test_package_local(void)
 {
 #if defined(_WIN32)
@@ -7456,6 +7484,12 @@ int test_package_local(void)
     LOCAL_CHECK("marked store swarm refused", engine == NULL);
     vcs_package_store_close(store); store = NULL;
     LOCAL_CHECK("repeat local plan", package_local_plan(base, &source, 1700000001, plan).ok);
+    LOCAL_CHECK("higher sequence accepted", local_signed_variant(base, &source, &prepared.release,
+        ctx, secret, 2, "0.2.0", NULL));
+    LOCAL_CHECK("stale sequence named", local_signed_variant(base, &source, &prepared.release,
+        ctx, secret, 1, "0.1.1", "local-source-admission: store: stale-publisher-sequence"));
+    LOCAL_CHECK("equivocation named", local_signed_variant(base, &source, &prepared.release,
+        ctx, secret, 2, "0.2.1", "local-source-admission: store: publisher-equivocation"));
 
     /* A malformed marker must remain nonhosting and must not be rewritten
      * into a grant by another local admission. */
