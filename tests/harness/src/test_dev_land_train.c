@@ -2363,6 +2363,7 @@ static int test_dev_land_forecast_cumulative(bool conflict)
         char base[64], prior[64], target[64];
         dlx_isolate(conflict ? "forecast_cumulative_conflict" : "forecast_cumulative_clean");
         setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        setenv("ZCL_LAND_PROOF_STUB", "running", 1);
         ASSERT(dlx_rig_make(&rig, conflict ? "forecast_cumulative_conflict_rig" : "forecast_cumulative_clean_rig"));
         ASSERT(dlx_qp_push_main(&rig, "shared.txt", "old\n", base));
         ASSERT(dlx_qp_branch(&rig, "cumulative-target", "shared.txt", "right\n",
