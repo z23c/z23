@@ -11,8 +11,7 @@ Commands: `discover.wiki`, `discover.read`
 
 - List the records with summaries: `z23 wiki adr`.
 - Read one record: `z23 discover read adr/0002-sealed-consensus-core.md`.
-- Current priorities and acceptance live in [`../../AGENTS.md`](../../AGENTS.md)
-  and [`../quality/MVP.md`](../quality/MVP.md); a record explains why, not what is next.
+- Read [`../../AGENTS.md`](../../AGENTS.md), then [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md), then one section of [`../dev/DEVELOPING.md`](../dev/DEVELOPING.md). Acceptance: [`../quality/MVP.md`](../quality/MVP.md). A record explains why, not what is next.
 
 ## Also in this directory
 
