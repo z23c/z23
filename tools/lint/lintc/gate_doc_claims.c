@@ -479,6 +479,10 @@ static int dc_run_tail(void)
                                     " nothing; run from a real checkout.")) {
         return 2;
     }
+    if (dc_mode == DC_M_LIST) {
+        extern int dc_list_mode(void);
+        return dc_list_mode();
+    }
     if (dc_mode == DC_M_GLOBAL)
         dc_claim_part = DC_PART_GATE;
     static int idx[DC_FILES];
@@ -490,10 +494,6 @@ static int dc_run_tail(void)
                                     dc_scan_files[idx[i]]);
         if (rc)
             return rc;
-    }
-    if (dc_mode == DC_M_LIST) {
-        extern int dc_list_mode(void);
-        return dc_list_mode();
     }
     if (!dc_external && dc_entry_scan())
         return 2;
@@ -549,6 +549,8 @@ int check_doc_claims_run(int argc, char **argv)
         return 2;
     if (dc_mode == DC_M_DOC)
         return dc_doc_main();
+    if (dc_mode == DC_M_LIST)
+        return dc_run_tail();
     if (dc_selfcheck())
         return 2;
     if (dc_mode == DC_M_SELFTEST) {

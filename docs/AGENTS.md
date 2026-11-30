@@ -14,5 +14,10 @@ Rules:
 ## Repair a stale instruction
 
 1. Check the current source and generated command reference before editing.
+   Run `build/bin/z23-lint check-doc-claims --list` and search its output for
+   the changed path, then check each matching marker. The inventory lists
+   complete annotated lines; it only finds literal path mentions.
+   Run `z23-dev fleet wiki find --scope=fleet --applies_to=PATH` to find signed
+   lessons for that exact path. Follow continuations when results are incomplete.
 2. Update the existing guide and its claim markers. Run `build/bin/z23-lint check-doc-claims --doc=PATH` for each changed page.
-3. Search signed wiki lessons by `applies_to`. Verify each lesson against current source and receipts. Update an existing stale lesson using its exact parent revision. Follow [the wiki guide](agent/WIKI.md#from-an-agent-harness).
+3. Verify matching lessons against current source and receipts. Update an existing stale lesson using its exact parent revision. Follow [the wiki guide](agent/WIKI.md#from-an-agent-harness).

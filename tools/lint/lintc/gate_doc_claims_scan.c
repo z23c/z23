@@ -27,16 +27,16 @@ struct dc_sf {
 
 static const char *dc_claim_body(const char *line)
 {
-    const char *c = strstr(line, "<!--");
-    if (!c)
-        return NULL;
-    const char *k = strstr(c, "claim:");
-    if (!k)
-        return NULL;
-    const char *b = k + 6;
-    if (!strstr(b, "-->"))
-        return NULL;
-    return b;
+    const char *c = line;
+    while ((c = strstr(c, "<!--")) != NULL) {
+        const char *k = c + 4;
+        while (*k == ' ' || *k == '\t' || *k == '\r') k++;
+        if (strncmp(k, "claim:", 6) == 0) return k + 6;
+        const char *end = strstr(k, "-->");
+        if (!end) return NULL;
+        c = end + 3;
+    }
+    return NULL;
 }
 
 static int dc_fence(int *fenced, const char *line)
@@ -115,6 +115,9 @@ static int dc_sf_claim(struct dc_sf *s, const char *b)
     memcpy(body, b, n);
     body[n] = '\0';
     dc_claims_parsed++;
+    if (!e)
+        return dc_viol_add("%s:%ld: MALFORMED claim — missing closing -->\n"
+                           "      annotation: <!-- claim:%s", s->disp, s->lineno, body);
     if (!dc_claim_owned(body)) {
         dc_claims_left++;
         return 0;
@@ -288,15 +291,12 @@ static int dc_ls_line(void *v, const char *line, size_t len)
     raw[n] = '\0';
     if (dc_fence(&s->fenced, raw))
         return 0;
-    static regex_t re;
-    static int ready;
-    if (!ready) {
-        if (regcomp(&re, "<!--[[:space:]]*claim:", REG_EXTENDED) != 0)
-            return 2;
-        ready = 1;
+    const char *body = dc_claim_body(raw);
+    if (body) {
+        dc_claims_parsed++;
+        printf("%s:%ld: %s%s\n", s->path, s->lineno, raw,
+               strstr(body, "-->") ? "" : " [MALFORMED: missing closing -->]");
     }
-    if (regexec(&re, raw, 0, NULL, 0) == 0)
-        printf("%s:%ld: %s\n", s->path, s->lineno, raw);
     return 0;
 }
 
@@ -308,8 +308,10 @@ int dc_list_mode(void)
         s.lineno = 0;
         s.fenced = 0;
         int rc = lc_each_line(dc_scan_files[i], dc_ls_line, &s, 1);
-        if (rc)
-            return rc;
+        if (rc) {
+            fprintf(stderr, "check_doc_claims: cannot list document: %s\n", dc_scan_files[i]);
+            return 2;
+        }
     }
     printf("check_doc_claims: %d bound claim(s) across %d document(s)\n",
            dc_claims_parsed, dc_scan_n);

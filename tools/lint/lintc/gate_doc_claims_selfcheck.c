@@ -68,7 +68,9 @@ static int dc_st_write_claim_files(const char *tmp, const char *gg,
             "<!-- claim: symbol-absent zzz_doc_claims_selftest_absent_zzz "
             "engine/composition/src/boot_zcode_swarm_membership.c -->\n"
             "The projection copy stays dead.\n"
-            "<!-- claim: %s check-no-utxo-projection -->\n", gg), sizeof t))
+            "<!-- claim: %s check-no-utxo-projection -->\n"
+            "<!-- owner --> release claim: checked\n"
+            "<!-- owner --> <!-- claim: file-present Makefile -->\n", gg), sizeof t))
         return 2;
     if (csr_write(p, t))
         return 2;
@@ -109,7 +111,9 @@ static int dc_st_write_claim_files(const char *tmp, const char *gg,
             "Missing argument.\n"
             "<!-- claim: file-present -->\n"
             "Unknown oracle gate.\n"
-            "<!-- claim: gate-passes check-no-such-gate-exists -->\n");
+            "<!-- claim: gate-passes check-no-such-gate-exists -->\n"
+            "Missing closing delimiter.\n"
+            "<!-- claim: file-present absent-source.c\n");
 }
 
 static void dc_st_classify(int *nb, int *nm, int *no)
@@ -142,14 +146,18 @@ static int dc_st_claims(const char *tmp, const char *gg, const char *bg)
     }
     int nb, nm, no;
     dc_st_classify(&nb, &nm, &no);
-    if (dc_claims_parsed == 13 && dc_viol_n == 8 && nb == 5 && nm == 3 &&
-        no == 0)
+    bool missing_delimiter = false;
+    for (int i = 0; i < dc_viol_n; i++)
+        if (strstr(dc_viol[i], "malformed.md:8: MALFORMED claim") && // error-doc-ref-ok: selftest fixture name
+            strstr(dc_viol[i], "missing closing -->")) missing_delimiter = true;
+    if (dc_claims_parsed == 15 && dc_viol_n == 9 && nb == 5 && nm == 4 &&
+        no == 0 && missing_delimiter)
         return 0;
     fprintf(stderr, "FAIL: check_doc_claims self-check broken — the claim "
             "evaluator no\n      longer behaves as specified, so a clean "
-            "tree scan would prove\n      nothing. Expected 13 claims "
-            "parsed (2 fenced examples skipped),\n      8 violations: 5 "
-            "stale in bad.md, 3 malformed in malformed.md, 0\n      " // error-doc-ref-ok: selftest fixture name
+            "tree scan would prove\n      nothing. Expected 15 claims "
+            "parsed (2 fenced examples skipped),\n      9 violations: 5 "
+            "stale in bad.md, 4 malformed in malformed.md, 0\n      " // error-doc-ref-ok: selftest fixture name
             "elsewhere. Got claims=%d total=%d bad=%d\n      malformed=%d "
             "other=%d:\n", dc_claims_parsed, dc_viol_n, nb, nm, no);
     dc_st_print_viol();

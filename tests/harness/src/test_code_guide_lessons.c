@@ -22,10 +22,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 bool zcl_code_brief_test_collect_lessons(const struct json_value *entries,
                                           const char *prior_error, int64_t now,
                                           struct json_value *data);
+const char *zcl_code_brief_test_freshness(const char *root, const char *revision,
+                                          const char *path, int64_t deadline);
 
 #define CGL_NOW 1795392000 /* 2026-11-23T00:00:00Z */
 
@@ -44,6 +47,39 @@ static bool cgl_collect(const char *entries_json, int64_t now, struct json_value
 static const char *cgl_slug(const struct json_value *data, size_t i)
 {
     return json_get_str(json_get(json_at(json_get(data, "lessons"), i), "slug"));
+}
+
+static int cgl_unavailable_history_cases(void)
+{
+    int failures = 0;
+    struct json_value data;
+    TEST("code.guide path history unknown does not mark a topic stale") {
+        ASSERT(cgl_collect("["
+            "{\"slug\":\"a-path\",\"summary\":\"P\",\"author_role\":true,\"updated\":\"2026-11-22T00:00:00Z\",\"applies_to\":[\"engine/missing.c\"]},"
+            "{\"slug\":\"b-topic\",\"summary\":\"T\",\"author_role\":true,\"updated\":\"2026-11-22T00:00:00Z\",\"applies_to\":[\"landing\"]},"
+            "{\"slug\":\"c-stem\",\"summary\":\"S\",\"author_role\":true,\"updated\":\"2026-11-22T00:00:00Z\",\"applies_to\":[\"boot_fleet_board\"]}]",
+            CGL_NOW, &data));
+        const struct json_value *lessons = json_get(&data, "lessons");
+        ASSERT_EQ(json_size(lessons), 3u);
+        const struct json_value *path = json_at(lessons, 0);
+        ASSERT_STR_EQ(json_get_str(json_get(path, "slug")), "a-path");
+        ASSERT(json_get_bool(json_get(path, "stale")));
+        ASSERT_STR_EQ(json_get_str(json_get(path, "stale_reason")), "applies_to_unchecked");
+        ASSERT(!json_get_bool(json_get(json_at(lessons, 1), "stale")));
+        ASSERT(!json_get_bool(json_get(json_at(lessons, 2), "stale")));
+        json_free(&data);
+        const char *rev = "0000000000000000000000000000000000000000";
+        ASSERT_STR_EQ(zcl_code_brief_test_freshness("/nonexistent/z23-fixture", rev,
+                                                   "engine/missing.c", 0),
+                      "applies_to_unchecked");
+        ASSERT_STR_EQ(zcl_code_brief_test_freshness("/nonexistent/z23-fixture", rev,
+                                                   "engine/missing.c", 1),
+                      "applies_to_unchecked");
+        ASSERT(zcl_code_brief_test_freshness("/nonexistent/z23-fixture", rev,
+                                             "landing", 1) == NULL);
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 static int cgl_ranking_cases(void)
@@ -411,6 +447,49 @@ static int cgl_guide_cases(void)
         /* A file changed after the lesson was written marks it stale, even
          * when the lesson is only two days old. */
         ASSERT(cgl_commit_file(root, "engine/composition/src/boot_fleet_board.c"));
+        ASSERT(cgl_write("bare-directory", "fleet", "engine", fresh,
+                         "Directory changes matter."));
+        ASSERT(cgl_guide(root, "engine", &r));
+        const struct json_value *bare_lessons = json_get(&r.data, "lessons");
+        bool bare_seen = false;
+        for (size_t i = 0; i < json_size(bare_lessons); i++) {
+            const struct json_value *entry = json_at(bare_lessons, i);
+            if (strcmp(json_get_str(json_get(entry, "slug")), "bare-directory")) continue;
+            ASSERT_STR_EQ(json_get_str(json_get(entry, "stale_reason")), "applies_to_changed");
+            bare_seen = true;
+        }
+        ASSERT(bare_seen);
+        zcl_command_reply_free(&r);
+        /* A literal filename containing pathspec metacharacters must not be
+         * mistaken for a pattern or reported as having no history. */
+        ASSERT(cgl_commit_file(root, "engine/[wild].c"));
+        const char *head_args[] = {"git", "rev-parse", "HEAD", NULL};
+        char head[64];
+        ASSERT_EQ(zcl_spawn_capture_in_dir_observed(head_args, root, head,
+                                                   sizeof(head), 5000, NULL), 0);
+        head[strcspn(head, "\r\n")] = '\0';
+        ASSERT_STR_EQ(zcl_code_brief_test_freshness(root, head, "engine/[wild].c", 0),
+                      "applies_to_changed");
+        char removed[640];
+        (void)snprintf(removed, sizeof(removed), "%s/engine/[wild].c", root);
+        ASSERT_EQ(unlink(removed), 0);
+        ASSERT(cgl_commit_file(root, "engine/keep.c"));
+        ASSERT_EQ(zcl_spawn_capture_in_dir_observed(head_args, root, head,
+                                                   sizeof(head), 5000, NULL), 0);
+        head[strcspn(head, "\r\n")] = '\0';
+        ASSERT_STR_EQ(zcl_code_brief_test_freshness(root, head, "engine/[wild].c", 0),
+                      "applies_to_unchecked");
+        /* A real repository with no history for a path is unknown, even
+         * though Git itself exits successfully with an empty result. */
+        ASSERT(cgl_write("missing-source", "fleet", "tools/absent.c",
+                         fresh, "No source history."));
+        ASSERT(cgl_guide(root, "tools/absent.c", &r));
+        const struct json_value *missing_lessons = json_get(&r.data, "lessons");
+        ASSERT_EQ(json_size(missing_lessons), 1u);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(missing_lessons, 0), "slug")), "missing-source");
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(missing_lessons, 0), "stale_reason")),
+                      "applies_to_unchecked");
+        zcl_command_reply_free(&r);
         ASSERT(cgl_guide(root, "engine/composition/src/boot_fleet_board.c", &r));
         l = json_get(&r.data, "lessons");
         ASSERT_STR_EQ(json_get_str(json_get(json_at(l, 0), "slug")), "board-boot-lesson");
@@ -452,7 +531,7 @@ static int cgl_guide_cases(void)
 
 int cgl_run_cases(void)
 {
-    int failures = cgl_ranking_cases() + cgl_trust_stale_cases() + cgl_plain_page_cases() + cgl_drop_overflow_case() + cgl_cap_cases();
+    int failures = cgl_unavailable_history_cases() + cgl_ranking_cases() + cgl_trust_stale_cases() + cgl_plain_page_cases() + cgl_drop_overflow_case() + cgl_cap_cases();
     struct node_db db = {0};
     char dir[256] = {0}, warmup[256];
     bool was_warming = rpc_is_in_warmup(warmup, sizeof(warmup));

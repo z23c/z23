@@ -30,6 +30,7 @@
 #include "util/log_macros.h"
 #include "util/spawn.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -818,17 +819,72 @@ static bool cb_query_useless(const struct cb_brief *b, const struct cb_query *qq
            b->lessons[CB_MAX_LESSONS - 1].rank < qq->rank;
 }
 
-/* Seconds since the epoch of the newest commit touching `file`, or 0 when
- * unknown (no checkout, no history, git failed). */
-static int64_t cb_file_commit_time(const struct cb_brief *b, const char *file)
+static int cb_history_timeout(const struct cb_brief *b)
 {
-    const char *argv[] = {"git", "log", "-1", "--format=%ct", "--", file, NULL};
+    if (!b->deadline_ms) return 250;
+    int64_t remaining = b->deadline_ms - platform_time_monotonic_ms();
+    if (remaining <= 0) return 0;
+    return remaining < 250 ? (int)remaining : 250;
+}
+
+static bool cb_revision_has_path(const struct cb_brief *b, const char *file)
+{
+    char object[CB_QUERY_CAP + sizeof(b->revision) + 2], out[64];
+    int n = snprintf(object, sizeof(object), "%s:%s", b->revision, file);
+    int timeout = cb_history_timeout(b);
+    if (n <= 0 || (size_t)n >= sizeof(object) || !timeout) return false;
+    const char *argv[] = {"git", "cat-file", "-e", "--", object, NULL};
+    return zcl_spawn_capture_in_dir_observed(argv, b->root, out, sizeof(out),
+                                             timeout, NULL) == 0;
+}
+
+/* Seconds since the newest touching commit, or 0 when history or the path at
+ * the observed revision is unknown. `known_path` also covers deleted paths. */
+static int64_t cb_file_commit_time(const struct cb_brief *b, const char *file,
+                                   bool *known_path)
+{
+    const char *argv[] = {"git", "--literal-pathspecs", "log", "-1",
+                          "--format=%ct", b->revision, "--", file, NULL};
     char out[64];
-    if (!b->revision[0] ||
+    *known_path = false;
+    int timeout = cb_history_timeout(b);
+    if (!b->revision[0] || !timeout ||
         zcl_spawn_capture_in_dir_observed(argv, b->root, out, sizeof(out),
-                                          250, NULL) != 0)
+                                          timeout, NULL) != 0)
         return 0;
-    return (int64_t)strtoll(out, NULL, 10);
+    char *end = NULL;
+    errno = 0;
+    long long value = strtoll(out, &end, 10);
+    if (errno || end == out || value <= 0 || (*end != '\0' && strcmp(end, "\n") != 0))
+        return 0;
+    *known_path = true;
+    if (!cb_revision_has_path(b, file)) return 0;
+    return (int64_t)value;
+}
+
+/* Bare topic/stem tags are not Git paths. A slash or a known filename suffix
+ * makes an absent path checkable as unknown, rather than a fresh topic. */
+static bool cb_applies_is_path(const struct cb_brief *b, const char *s)
+{
+    if (strchr(s, '/')) return true;
+    for (size_t i = 0; i < b->npaths; i++)
+        if (strcmp(s, b->paths[i]) == 0) return true;
+    if (!strcmp(s, "Makefile")) return true;
+    if (b->root && s[0] && strcmp(s, ".") && strcmp(s, "..")) {
+        char path[CB_HEAD_CAP];
+        int n = snprintf(path, sizeof(path), "%s/%s", b->root, s);
+        struct stat st;
+        if (n > 0 && (size_t)n < sizeof(path) && stat(path, &st) == 0)
+            return true;
+    }
+    const char *dot = strrchr(s, '.');
+    if (!dot) return false;
+    static const char *const suffix[] = {
+        ".c", ".h", ".def", ".md", ".sh", ".json", ".toml", ".yml", ".yaml", ".mk", ".txt"
+    };
+    for (size_t i = 0; i < sizeof(suffix) / sizeof(suffix[0]); i++)
+        if (!strcmp(dot, suffix[i])) return true;
+    return false;
 }
 
 /* The wiki deadline also bounds the staleness check (0: no deadline). */
@@ -843,13 +899,37 @@ static const char *cb_applies_changed(const struct cb_brief *b,
                                       const struct cb_lesson *l, int64_t when)
 {
     for (size_t i = 0; i < l->napplies; i++) {
-        if (b->revision[0] && cb_past_deadline(b))
-            return "applies_to_unchecked";
-        if (cb_file_commit_time(b, l->applies[i]) > when)
+        const char *applies = l->applies[i];
+        bool known_path = false;
+        int64_t changed = b->revision[0] && !cb_past_deadline(b)
+            ? cb_file_commit_time(b, applies, &known_path) : 0;
+        if (!changed || cb_past_deadline(b)) {
+            if (known_path || cb_applies_is_path(b, applies)) return "applies_to_unchecked";
+            continue;
+        }
+        if (changed > when)
             return "applies_to_changed";
     }
     return NULL;
 }
+
+#if defined(ZCL_TESTING)
+const char *zcl_code_brief_test_freshness(const char *root, const char *revision,
+                                          const char *path, int64_t deadline)
+{
+    struct cb_brief *b = zcl_calloc(1, sizeof(*b), "code_guide_freshness_test");
+    if (!b) return "allocation_failed";
+    struct cb_lesson l = {0};
+    b->root = root;
+    b->deadline_ms = deadline;
+    (void)snprintf(b->revision, sizeof(b->revision), "%s", revision);
+    (void)snprintf(l.applies[0], sizeof(l.applies[0]), "%s", path);
+    l.napplies = 1;
+    const char *result = cb_applies_changed(b, &l, 1795305600);
+    free(b);
+    return result;
+}
+#endif
 
 /* Age and staleness for what was kept. Stale: undated, older than
  * CB_STALE_DAYS, or the file the lesson applies to changed after it was
