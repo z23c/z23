@@ -228,6 +228,11 @@ static bool ohg_epochs(const struct json_value *input, struct zcl_command_reply 
     const struct json_value *keep_value = json_get(input, "epoch_keep");
     const struct json_value *epoch_value = json_get(input, "epoch");
     if (!checkout_value && !keep_value && !epoch_value) return false;
+#if defined(__linux__)
+    const char *refusal = "Epoch cleanup requires a safe explicit checkout and keep count from 1 to 32.";
+#else
+    const char *refusal = "Checkout epoch cleanup is supported only on Linux.";
+#endif
     const char *checkout = json_get_str(checkout_value);
     int64_t keep = json_get_int_or(input, "epoch_keep", 3);
     bool valid = ohg_epoch_input_valid(input, checkout, keep);
@@ -240,8 +245,7 @@ static bool ohg_epochs(const struct json_value *input, struct zcl_command_reply 
         if (compatible && !json_get_bool(compatible))
             ohg_fail(reply, "host_gc.producer_incompatible", "validate",
                 "This checkout producer does not support safe epoch collection; apply was refused.", "checkout");
-        else ohg_fail(reply, "host_gc.epochs_refused", "validate",
-            "Epoch cleanup requires a safe explicit checkout and keep count from 1 to 32.", "checkout");
+        else ohg_fail(reply, "host_gc.epochs_refused", "validate", refusal, "checkout");
     }
     return true;
 }

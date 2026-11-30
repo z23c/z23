@@ -1930,6 +1930,31 @@ static int hgt_epoch_tests(const char *tmp)
 static int hgt_epoch_tests(const char *tmp) { (void)tmp; return 0; }
 #endif
 
+/* A fixture directory without a build tree cannot qualify for epoch cleanup. */
+static bool hgt_epoch_refusal(const char *tmp)
+{
+    struct json_value in;
+    struct zcl_command_reply reply;
+    json_init(&in);
+    json_set_object(&in);
+    zcl_command_reply_init(&reply, "zcl.host_gc.v1");
+    bool ok = json_push_kv_str(&in, "checkout", tmp) && json_push_kv_int(&in, "epoch_keep", 1);
+    if (ok) {
+        struct zcl_command_request request = { .input = &in };
+        zcl_native_handle_ops_host_gc(&request, &reply);
+#if defined(__linux__)
+        const char *reason = "safe explicit checkout";
+#else
+        const char *reason = "supported only on Linux";
+#endif
+        ok = reply.status == ZCL_COMMAND_STATUS_FAILED && !strcmp(reply.error.code, "host_gc.epochs_refused") &&
+             strstr(reply.error.message, reason) != NULL && !json_get(&reply.data, "classes");
+    }
+    json_free(&in);
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
 static int hgt_script_tests(const char *tmp)
 {
     int failures = 0;
@@ -2241,6 +2266,7 @@ int test_host_gc(void)
         PASS();
     }
 
+    failures += !hgt_epoch_refusal(tmp);
     failures += hgt_epoch_tests(tmp);
 #if defined(__linux__)
     failures += hgt_epoch_selected_tests(tmp);
