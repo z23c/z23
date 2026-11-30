@@ -1378,8 +1378,7 @@ set that updates together:
 4. `engine/composition/commands/catalog.def` with the `clips.def` bundle, and
    `make docs-api-reference`;
 5. the test impact rules in
-   `cognition/controllers/include/controllers/agent_impact_rules.def`;
-6. `make check-architecture-tree` and the full `make lint` at the tip.
+   `cognition/controllers/include/controllers/agent_impact_rules.def`, then `make check-architecture-tree`. Land through [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
 
 <!-- claim: symbol-present PRODUCT_CONTEXTS Makefile # the context list the tree gate reads -->
 <!-- claim: symbol-present k_product_contexts tools/lint/lintc/gate_doc_index.c # the second list that must match -->
