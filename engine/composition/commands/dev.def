@@ -2469,7 +2469,7 @@ ZCL_COMMAND_DEV_COMMAND(
     "Snapshots the queue, then predicts the next proof pair (local, base, "
     "tree, rows) conditional on the in-flight pair landing unchanged. "
     "The commits are unsigned; compare base and tree, not commit IDs. "
-    "Pass train_width (1 solo, 2..8), or export the lander's width; absent "
+    "Pass train_width (1 solo, 2..16), or export the lander's width; absent "
     "width reports unknown. budget_ms limits the prediction. Optional tip "
     "checks a full lowercase commit against the predicted pair. "
     "forecast_seq and forecast_base instead compare up to eight preceding "

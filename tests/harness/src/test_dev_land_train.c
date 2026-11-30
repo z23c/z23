@@ -2312,6 +2312,17 @@ static bool dlx_sp_forecast_call(struct dlx_call *c, const char *base,
 static int test_dev_land_forecast_schema(void)
 {
     int failures = 0;
+    TEST("land: speculate help reports the actual train width cap") {
+        struct dlx_call c;
+        char expected[80];
+        dlx_begin(&c, "speculate");
+        ASSERT(c.request.spec != NULL);
+        (void)snprintf(expected, sizeof(expected), "Pass train_width (1 solo, 2..%d)", DL_TRAIN_MAX);
+        ASSERT(strstr(c.request.spec->semantics, expected) != NULL);
+        ASSERT(strstr(c.request.spec->semantics, "up to eight preceding rows") != NULL);
+        dlx_end(&c);
+        PASS();
+    }
     TEST("land: decision advertises only seq and rejects forecast inputs") {
         struct dlx_call c;
         char why[256] = "";
