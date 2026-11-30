@@ -2952,9 +2952,8 @@ static int zp_registry_plan_runs(const char *dd,
     return failures;
 }
 
-/* The validator is real, not bypassed: an undeclared key is refused, and
- * `day` (a commit-only window pin) is refused by plan but accepted by
- * commit. */
+/* Both plan and commit accept the policy day. The registry still rejects
+ * undeclared inputs. */
 static int zp_registry_validator_real(const char *dd,
                                       const struct zcl_command_spec *plan,
                                       const struct zcl_command_spec *commit,
