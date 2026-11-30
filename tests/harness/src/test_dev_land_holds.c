@@ -1163,6 +1163,35 @@ _test_next:;
 int dlx_case_unsigned_tip(void)
 {
     int failures = 0;
+    TEST("land: unsigned fixture is refused when the proof stub is absent") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        dlx_isolate("unsigned_no_stub");
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        /* TIP_UNSIGNED requires the proof stub to be absent. */
+        unsetenv("ZCL_LAND_PROOF_STUB");
+        ASSERT(dlx_rig_make(&rig, "unsigned_no_stub_rig"));
+        dlx_submit(&c, &rig, rig.tip);
+        ASSERT(dlx_run(&c));
+        ASSERT(!dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_err_code(&c), "TIP_UNSIGNED");
+        dlx_end(&c);
+        dlx_restore();
+        PASS();
+    }
+    TEST("land: isolated fixture accepts an unsigned tip with the default stub") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        dlx_isolate("unsigned_default_stub");
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        ASSERT(dlx_rig_make(&rig, "unsigned_default_stub_rig"));
+        dlx_submit(&c, &rig, rig.tip);
+        ASSERT(dlx_run(&c));
+        ASSERT(dlx_ok(&c));
+        dlx_end(&c);
+        dlx_restore();
+        PASS();
+    }
     TEST("land: submit distinguishes unsigned, untrusted and unknown tips") {
         struct dlx_rig rig;
         struct dlx_call c;

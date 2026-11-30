@@ -42,7 +42,9 @@ void dlx_isolate(const char *tag)
         (void)snprintf(g_dlx_saved_xdg, sizeof(g_dlx_saved_xdg), "%s",
                        getenv("XDG_STATE_HOME"));
     setenv("XDG_STATE_HOME", g_dlx_state, 1);
-    unsetenv("ZCL_LAND_PROOF_STUB");
+    /* The tool requires both controls for unsigned fixtures. Supply the stub
+     * here so tests cannot forget it; tests needing it absent must unset it. */
+    setenv("ZCL_LAND_PROOF_STUB", "running", 1);
     unsetenv("ZCL_LAND_ALLOW_UNSIGNED");
     unsetenv("ZCL_LAND_HOOKS_STUB_DIR");
     unsetenv("ZCL_LAND_TEST_PICK_DELAY_MS");
