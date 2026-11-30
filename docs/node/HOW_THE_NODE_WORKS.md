@@ -205,15 +205,7 @@ and `z23 dumpstate reducer_frontier`.
 
 ## 5. Where to start
 
-1. Read **`docs/work/FORWARD_PLAN.md`** (the current plan), then
-   **`docs/quality/MVP.md`** (the v1 acceptance bar). `docs/commons/FRAMEWORK.md` is the
-   canonical architecture; this page is its plain-language summary.
-   **`docs/agent/AGENT_TRAPS.md`** lists things that look broken but are not
-   (don't re-chase them);
-   **`docs/dev/CODEBASE_MAP.md`** is where-things-live + how-to-do-each-thing.
-   `docs/agent/HANDOFF.md` records one maintainer's hosted-node state — read it only
-   if you are operating that specific node; it says nothing about a node you
-   run yourself.
+1. Read [`../../AGENTS.md`](../../AGENTS.md), then [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md), then one section of [`../dev/DEVELOPING.md`](../dev/DEVELOPING.md). Work order: [`../work/FORWARD_PLAN.md`](../work/FORWARD_PLAN.md). Acceptance: [`../quality/MVP.md`](../quality/MVP.md). Architecture: [`../commons/FRAMEWORK.md`](../commons/FRAMEWORK.md); this page summarizes it. Traps: [`../agent/AGENT_TRAPS.md`](../agent/AGENT_TRAPS.md). Map: [`../dev/CODEBASE_MAP.md`](../dev/CODEBASE_MAP.md). [`../agent/HANDOFF.md`](../agent/HANDOFF.md) is one maintainer host's live state.
 2. Check the node with `z23 status` and `z23 milestone`. Use the calls in
    section 3 for diagnostics and interface discovery.
 3. For development, use `z23 agentmap` for the code/docs/test map and
