@@ -4138,7 +4138,16 @@ TEST_FAST_DEBUG_FLAG = $(if $(filter 2,${ZCL_TEST_DEBUG_LEVEL}),-g,$(if $(filter
 TEST_FAST_CFLAGS = $(patsubst -g,$(TEST_FAST_DEBUG_FLAG),$(filter-out -O3 $(ZCL_LTO_FLAG) -Werror,$(CACHED_CFLAGS))) -O1 $(TEST_FAST_DEBUG_FLAG) -DZCL_TESTING \
 	-Wno-deprecated-declarations -Wno-format-truncation $(ZCL_WARN_MAYBE_UNINITIALIZED) \
 	$(ZCL_TEST_WINDOWS_COMPAT_FLAGS) $(ZCL_TEST_RETURN_TYPE_GATE) $(ZCL_TEST_WERROR_FLAG)
-TEST_FAST_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(C3_TIP_LINK)
+# These optional imports are referenced only by guarded Tor test cases.
+# Keep production and real-Tor links strict; only Darwin stub test links may
+# leave them unresolved, just like the node's existing stub-only imports.
+ifeq ($(ZCL_HOST_OS),Darwin)
+ifeq ($(TOR_FULL),)
+ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS = -Wl,-U,_dynhost_stream_init \
+    -Wl,-U,_dynhost_stream_cleanup -Wl,-U,_configure_backtrace_handler
+endif
+endif
+TEST_FAST_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(C3_TIP_LINK) $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
 TEST_FAST_EPOCH_COMPILE_FLAGS := $(strip $(TEST_FAST_CFLAGS) $(ZCL_EPOCH_DEPFILE_ID))
 TEST_FAST_EPOCH_LINK_FLAGS := $(strip $(TEST_FAST_LDFLAGS) $(TOR_LIBS) $(LIBS) $(GTK_LIBS) $(WEBKIT_LIBS) cxx=$(CXX))
 ifneq ($(filter test-fast,$(ZCL_EPOCH_PROFILES)),)
@@ -4202,7 +4211,7 @@ ifeq ($(ZCL_HOST_OS)$(ZCL_CC_IS_CLANG),Linux)
 TEST_REL_CFLAGS += -Wno-stringop-truncation -Wno-stringop-overread \
 	-Wno-restrict
 endif
-TEST_REL_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER)
+TEST_REL_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
 INTEGRATION_CFLAGS := $(TEST_REL_CFLAGS)
 INTEGRATION_LDFLAGS := $(TEST_REL_LDFLAGS)
 TEST_REL_EPOCH_COMPILE_FLAGS := $(strip $(TEST_REL_CFLAGS) $(ZCL_EPOCH_DEPFILE_ID))
@@ -4264,7 +4273,7 @@ TEST_ASAN_SRCS = $(TEST_PARALLEL_FAST_SRCS)
 TEST_ASAN_CFLAGS = $(filter-out -O3 $(ZCL_LTO_FLAG) -Werror,$(CACHED_CFLAGS)) -O1 -g -DZCL_TESTING \
 	$(ASAN_COMMON_SAN_FLAGS) \
 	-Wno-deprecated-declarations -Wno-format-truncation $(ZCL_WARN_MAYBE_UNINITIALIZED) $(ZCL_TEST_RETURN_TYPE_GATE)
-TEST_ASAN_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(ASAN_COMMON_SAN_FLAGS)
+TEST_ASAN_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(ASAN_COMMON_SAN_FLAGS) $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
 # The one object that carries the real hot-swap loader in the test trees
 # (module mode, see the block that uses it below). Defined here so the ASan
 # epoch can key on its per-object flag: a flag change must move the epoch,
@@ -4325,7 +4334,7 @@ TEST_TSAN_SRCS = $(TEST_PARALLEL_FAST_SRCS)
 TEST_TSAN_CFLAGS = $(filter-out -O3 $(ZCL_LTO_FLAG) -Werror,$(CACHED_CFLAGS)) -O1 -g -DZCL_TESTING \
 	$(TSAN_COMMON_SAN_FLAGS) \
 	-Wno-deprecated-declarations -Wno-format-truncation $(ZCL_WARN_MAYBE_UNINITIALIZED) $(ZCL_TEST_RETURN_TYPE_GATE)
-TEST_TSAN_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(TSAN_COMMON_SAN_FLAGS)
+TEST_TSAN_LDFLAGS = $(filter-out $(ZCL_LTO_FLAG),$(LDFLAGS)) $(ZCL_DEV_LINKER) $(TSAN_COMMON_SAN_FLAGS) $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
 TEST_TSAN_EPOCH_COMPILE_FLAGS := $(strip $(TEST_TSAN_CFLAGS) \
 	dev-loader=$(HOTSWAP_TEST_LOADER_REL):$(HOTSWAP_TEST_LOADER_FLAGS) \
 	$(ZCL_EPOCH_DEPFILE_ID))
@@ -4798,12 +4807,12 @@ $$(BIN_DIR)/$(1): $$(VIEW_GEN_HEADERS) $$(BUILD_IDENTITY_STAMP) \
 	trap - EXIT HUP INT TERM
 endef
 
-$(eval $(call BUILD_NODE_TOOL,test_zcl,$(TEST_SRCS_NO_MAIN) tests/harness/src/test.c $(SPEC_SRCS) $(CHAOS_SIM_SRCS),,-DZCL_TESTING $(DEV_SOURCE_RECEIPT_CPPFLAGS) $(ARENA_VIEW_INCLUDES)))
+$(eval $(call BUILD_NODE_TOOL,test_zcl,$(TEST_SRCS_NO_MAIN) tests/harness/src/test.c $(SPEC_SRCS) $(CHAOS_SIM_SRCS),$(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS),-DZCL_TESTING $(DEV_SOURCE_RECEIPT_CPPFLAGS) $(ARENA_VIEW_INCLUDES)))
 # Whole-program LTO test_parallel, kept for debugging any per-TU-vs-LTO
 # divergence. `make t`/`make test` no longer build this — they use the cached
 # per-TU $(TEST_PARALLEL_BIN) rule below — but `make test_parallel_wpo` still
 # produces the original monolithic binary at build/bin/test_parallel_wpo.
-$(eval $(call BUILD_NODE_TOOL,test_parallel_wpo,$(TEST_SRCS_NO_MAIN) tests/harness/src/test_parallel.c $(SPEC_SRCS) $(CHAOS_SIM_SRCS),,-DZCL_TESTING $(DEV_SOURCE_RECEIPT_CPPFLAGS)))
+$(eval $(call BUILD_NODE_TOOL,test_parallel_wpo,$(TEST_SRCS_NO_MAIN) tests/harness/src/test_parallel.c $(SPEC_SRCS) $(CHAOS_SIM_SRCS),$(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS),-DZCL_TESTING $(DEV_SOURCE_RECEIPT_CPPFLAGS)))
 
 # test_parallel is built as an immutable epoch candidate. The familiar
 # build/bin alias is a locked atomic copy and is FORCE-driven so A -> B -> A
@@ -14598,7 +14607,7 @@ clean:
 COV_BUILD_ROOT = $(BUILD_DIR)/cov
 COV_CFLAGS = $(filter-out -flto -flto=% -O3 -march=native -Werror,$(CACHED_CFLAGS)) \
              --coverage -O1 -g -DCOVERAGE_BUILD -DZCL_TESTING
-COV_LDFLAGS = $(filter-out -flto -flto=%,$(LDFLAGS)) $(ZCL_DEV_LINKER) --coverage
+COV_LDFLAGS = $(filter-out -flto -flto=%,$(LDFLAGS)) $(ZCL_DEV_LINKER) --coverage $(ZCL_DARWIN_TEST_TOR_WEAK_UNDEFS)
 COV_TEST_BIN = $(BIN_DIR)/test_zcl_cov
 COV_EPOCH_COMPILE_FLAGS := $(strip $(COV_CFLAGS) -Wno-deprecated-declarations $(ZCL_EPOCH_DEPFILE_ID) coverage-staging=v1)
 COV_EPOCH_LINK_FLAGS := $(strip $(COV_LDFLAGS) $(TOR_LIBS) $(LIBS) $(GTK_LIBS) $(WEBKIT_LIBS) cxx=$(CXX))
