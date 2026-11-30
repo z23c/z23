@@ -21,28 +21,16 @@ and the `z23-steer` skill, which carries the joining procedure. Restart Claude
 Code after installing so the tools load. Its tools appear as
 `mcp__plugin_z23-fleet_z23__*`.
 
-It authenticates in one of two ways:
+It authenticates with a saved grant or the gateway OAuth page. The save
+command, the refusal codes, and the OAuth steps are in the
+[`z23-steer` skill](skills/z23-steer/SKILL.md). A maintainer mints the
+grant on the gateway host with the node binary the gateway runs
+(`FLEET_GW_NODE`). A grant from any other node answers
+`STEER_GRANT_UNKNOWN`:
 
-- **Saved grant (no browser).** The maintainer mints a grant on the gateway
-  host with the node binary the gateway runs (`FLEET_GW_NODE`; a grant minted
-  by any other node answers `STEER_GRANT_UNKNOWN`) and sends you the reply over
-  a private channel. Pipe it into the plugin's helper:
-
-  ```sh
-  <minted-reply> | <plugin>/bin/z23-steer-headers --save
-  ```
-
-  The maintainer's minting command is `z23 fleet steer grant --action=mint
-  --scopes=brief,send,evidence --label=<session-label> --ttl_seconds=2592000`.
-  `--save` writes `~/.config/z23/steer-grant` (mode 600, atomic replace) only
-  when the reply is `ok` and carries a 32-hex id, and otherwise leaves an
-  existing grant untouched. The helper then sends the grant as a bearer
-  (`Z23_STEER_GRANT` overrides the file). The label becomes the session's
-  sender identity. `z23-steer-headers --check` calls `steer_brief` once and
-  prints the authenticated caller or the refusal code.
-- **OAuth.** With no saved grant the helper sends no credential, the first
-  protected call answers 401, and `/mcp`, then `z23`, then **Authenticate**
-  opens the gateway's approval page, which a maintainer approves.
+```sh
+z23 fleet steer grant --action=mint --scopes=brief,send,evidence --label=<session-label> --ttl_seconds=2592000
+```
 
 Do not also register a server named `z23` with `claude mcp add`; two
 definitions of one name replace each other.
