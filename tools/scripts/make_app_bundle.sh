@@ -33,9 +33,8 @@
 #     so hashing every file under the bundle hashes the signature too.
 #     z23-lint check-app-bundle-reproducible proves this end to end.
 #
-# The bundle is the MINIMAL launchable one: no Resources/, no icon, no
-# entitlements, no hardened-runtime option. A GUI app can grow those later;
-# the contract above is the part that must not rot.
+# The default bundle is minimal: no Resources/, icon, entitlements, or
+# hardened runtime. APP_BUNDLE_SANDBOX_ID opts into the fixed app sandbox.
 #
 # Exit: 0 and the bundle path on stdout; nonzero with a `make_app_bundle:`
 # message on stderr otherwise.
@@ -87,6 +86,22 @@ BUNDLE_ID_TAIL="$(printf '%s' "$BUNDLE_ID_TAIL" | sed -e 's/-\{2,\}/-/g' -e 's/^
 [ -n "$BUNDLE_ID_TAIL" ] ||
     die "app-name '$APP_NAME' reduces to an empty CFBundleIdentifier component"
 BUNDLE_ID="org.z23.${BUNDLE_ID_TAIL}"
+
+# The developer supplies a stable, distinct identity for an opt-in sandbox.
+# Validate before removing or creating any bundle output.
+SANDBOX_PLIST=""
+if [ "${APP_BUNDLE_SANDBOX_ID+x}" = x ]; then
+    SANDBOX_ID="$APP_BUNDLE_SANDBOX_ID"
+    [ "${#SANDBOX_ID}" -le 255 ] || die "sandbox identifier exceeds 255 bytes"
+    LC_ALL=C
+    export LC_ALL
+    [[ "$SANDBOX_ID" =~ ^[A-Za-z0-9]+(-[A-Za-z0-9]+)*(\.[A-Za-z0-9]+(-[A-Za-z0-9]+)*)+$ ]] ||
+        die "sandbox identifier must be an ASCII reverse-DNS name"
+    BUNDLE_ID="$SANDBOX_ID"
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+    SANDBOX_PLIST="$SCRIPT_DIR/../../platform/packaging/macos/app-sandbox.plist"
+    [ -f "$SANDBOX_PLIST" ] || die "sandbox entitlements file not found"
+fi
 
 BUNDLE="$OUT_DIR/${EXE_APP_STEM}.app"
 CONTENTS="$BUNDLE/Contents"
@@ -154,8 +169,13 @@ find "$BUNDLE" -exec env TZ=UTC touch -t 200001010000.00 {} +
 
 # 5. Ad-hoc sign, no timestamp authority. --force because the arm64 linker has
 #    usually already applied its own ad-hoc signature to the executable.
-codesign --force --sign - --timestamp=none "$BUNDLE" >/dev/null 2>&1 ||
-    die "codesign failed for $BUNDLE"
+if [ -n "$SANDBOX_PLIST" ]; then
+    codesign --force --sign - --timestamp=none --entitlements "$SANDBOX_PLIST" "$BUNDLE" >/dev/null 2>&1 ||
+        die "codesign failed for $BUNDLE"
+else
+    codesign --force --sign - --timestamp=none "$BUNDLE" >/dev/null 2>&1 ||
+        die "codesign failed for $BUNDLE"
+fi
 
 # 6. codesign rewrote the executable and wrote CodeResources: re-apply the
 #    fixed modes and mtime. This cannot invalidate the signature — it covers

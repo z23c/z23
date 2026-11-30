@@ -162,6 +162,16 @@ timestamp server off, because arm64 macOS refuses to execute an unsigned binary
 at all. The `.app` display name is the capitalized package name; set
 `<name>_APP_TITLE` in `contexts/commons/apps/local_gui_apps.mk` to change it.
 
+```bash
+APP_BUNDLE_SANDBOX_ID=org.example.myapp make app-bundle APP_NAME=Myapp APP_BUNDLE_BIN=build/bin/myapp
+```
+
+This command opts into the checked-in App Sandbox entitlement. The trusted
+developer selects the reverse-DNS identifier. Keep it stable across generations
+of the same app so macOS can associate the app with its container. Choose a
+distinct identifier for each app. Bundles built without this setting have no
+App Sandbox entitlement.
+
 Reproducibility is a property you can check, not a claim you have to believe.
 Two runs of the bundler over the same binary must produce byte-identical
 trees, signature included:
