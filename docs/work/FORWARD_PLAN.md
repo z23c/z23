@@ -108,9 +108,9 @@ Use these acceptance targets when selecting work within the priorities above.
    <!-- claim: symbol-present aj_plugin_replica tools/app_journey_live.c # replica retrieval after publisher exit -->
 
 3. **Shorten the path to a verified landing.** Use the [development workflow](../dev/DEVELOPING.md#4-receive-fast-local-feedback) for focused checks and the native queue for the full landing proof.
-   - Read recent outcomes before choosing a bottleneck. Return the failing gate, assertion output and exit status to the author.
-   - Test changes to proof selection against known failures. Retain required checks and fix failures under load.
-   - Measure runtime and defects caught by each gate before changing its scope or frequency.
+   - Measure recent receiver outcomes with `z23-dev dev factory --hours=48` and `z23-dev dev land status`. Separate queue, proof and publication time. Bind attempts to exact commit, base and receipt; report missing times as unknown.
+   - Improve the largest measured delay. Compare equivalent accepted trains, including failures and defects caught. Test selection against known failures, retain required checks, fix failures under load, and return the failing gate, assertion output and exit status to the author.
+   - Check native claims and the relevant signed wiki revision before starting. Claim only the touched paths. After review, confirm the receiver outcome. When relevant and authorized, update the existing wiki page with the receipt and next bottleneck.
 
    Targets for commit-to-main latency are 45 minutes at the median and 90 minutes at p90. Keep failed or conflicted rows under 5%. The [November baseline](https://github.com/z23c/z23/blob/a489c44fb7a357a8dfda162b9c5104fa9ebe1df2/docs/work/FORWARD_PLAN.md#now) preserves the earlier measurements.
 
