@@ -31,7 +31,7 @@
 struct gate_fixture {
     struct miner_signal_catalog_pin pin;
     struct research_rules_binding binding;
-    struct block_index index[126];
+    struct block_index index[143];
     struct block *blocks;
 };
 static int expect_gate(const char *name, struct research_gate_decision d,
@@ -45,29 +45,13 @@ static int expect_gate(const char *name, struct research_gate_decision d,
             d.rules.active[0], d.rules.active[1]);
     return 1;
 }
-static bool gate_fixture_init(struct gate_fixture *f, const char *dir)
+static bool gate_fixture_blocks(struct gate_fixture *f, const char *dir,
+                                const struct chain_research_descriptor *d,
+                                int start, int count, bool release2)
 {
-    const struct chain_research_descriptor *d = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    if (!d) return false;
-    f->pin = (struct miner_signal_catalog_pin){ .start = 103, .window = 20, .count = 2 };
-    f->binding = (struct research_rules_binding){ d->chain, &f->pin };
-    memcpy(f->pin.genesis, d->chain->consensus.hashGenesisBlock.data, 32);
-    if (!zcl_hex_decode("0470426015683b2d25ae8014a684975fa4841720b848c22457ee8f510a1ab718",
-                        f->pin.network_id, 32)) return false;
-    memcpy(f->pin.entries[0].rule_revision, research_rule_revision[0], 32);
-    memcpy(f->pin.entries[1].rule_revision, research_rule_revision[1], 32);
-    f->pin.entries[0].activation = 125;
-    f->pin.entries[1].activation = 126;
-    struct miner_signal_catalog c = { .start = 103, .window = 20, .count = 2,
-                                      .entries = f->pin.entries };
-    memcpy(c.network_id, f->pin.network_id, 32);
-    memcpy(c.genesis, f->pin.genesis, 32);
-    struct miner_signal_schedule schedule;
-    if (!miner_signal_catalog_select(&c, 0, &schedule).ok) return false;
-    memcpy(f->pin.digest, schedule.catalog, 32);
-    f->blocks = calloc(126, sizeof(*f->blocks));
+    f->blocks = calloc((size_t)count, sizeof(*f->blocks));
     if (!f->blocks) return false;
-    for (int h = 0; h < 126; ++h) {
+    for (int h = 0; h < count; ++h) {
         struct block *b = &f->blocks[h]; block_init(b);
         b->vtx = calloc(1, sizeof(*b->vtx));
         if (!b->vtx) return false;
@@ -77,7 +61,7 @@ static bool gate_fixture_init(struct gate_fixture *f, const char *dir)
         outpoint_set_null(&b->vtx[0].vin[0].prevout);
         b->vtx[0].vout[0].value = 0;
         uint8_t bits[32] = {0};
-        if (h >= 103 && h < 122) bits[0] = 3;
+        if (h >= start && h < start + 19) bits[0] = release2 ? 1 : 3;
         struct script *s = &b->vtx[0].vout[0].script_pub_key;
         miner_signal_ballot_script(f->pin.digest, bits, s->data);
         s->size = MINER_SIGNAL_SCRIPT_BYTES;
@@ -90,7 +74,7 @@ static bool gate_fixture_init(struct gate_fixture *f, const char *dir)
         bi->pprev = h ? &f->index[h - 1] : NULL;
         bi->phashBlock = &bi->hashBlock;
         block_get_hash(b, &bi->hashBlock);
-        if (h >= 102 && h <= 122) {
+        if (h >= start - 1 && h <= start + 19) {
             struct disk_block_pos pos; disk_block_pos_init(&pos);
             if (!write_block_to_disk(b, &pos, dir, d->chain->pchMessageStart)) return false;
             block_index_disk_pos_store(bi, pos.nFile, pos.nPos);
@@ -98,6 +82,38 @@ static bool gate_fixture_init(struct gate_fixture *f, const char *dir)
         }
     }
     return true;
+}
+static bool gate_fixture_init(struct gate_fixture *f, const char *dir, bool release2)
+{
+    const struct chain_research_descriptor *d = chain_research_profile_get(
+        release2 ? CHAIN_RESEARCH_IRONWOOD_RELEASE2 : CHAIN_RESEARCH_IRONWOOD);
+    if (!d) return false;
+    int start = release2 ? 121 : 103;
+    int count = release2 ? 143 : 126;
+    f->pin = (struct miner_signal_catalog_pin){ .start = start, .window = 20, .count = 2 };
+    f->binding = (struct research_rules_binding){ d->chain, &f->pin };
+    memcpy(f->pin.genesis, d->chain->consensus.hashGenesisBlock.data, 32);
+    if (!zcl_hex_decode(release2
+                        ? "def636460fec42410bf914fcc19541b050787dacd3638d2920ad49d64742ed35"
+                        : "0470426015683b2d25ae8014a684975fa4841720b848c22457ee8f510a1ab718",
+                        f->pin.network_id, 32)) return false;
+    memcpy(f->pin.entries[0].rule_revision, research_rule_revision[0], 32);
+    memcpy(f->pin.entries[1].rule_revision, research_rule_revision[1], 32);
+    f->pin.entries[0].activation = start + 22;
+    f->pin.entries[1].activation = start + 23;
+    struct miner_signal_catalog c = { .start = start, .window = 20, .count = 2,
+                                      .entries = f->pin.entries };
+    memcpy(c.network_id, f->pin.network_id, 32);
+    memcpy(c.genesis, f->pin.genesis, 32);
+    struct miner_signal_schedule schedule;
+    if (!miner_signal_catalog_select(&c, 0, &schedule).ok) return false;
+    if (release2) {
+        uint8_t expected[32];
+        if (!d->release || !zcl_hex_decode(d->release->catalog_sha3_hex, expected, 32) ||
+            memcmp(expected, schedule.catalog, 32)) return false;
+    }
+    memcpy(f->pin.digest, schedule.catalog, 32);
+    return gate_fixture_blocks(f, dir, d, start, count, release2);
 }
 static int ceiling_test(void)
 {
@@ -625,7 +641,7 @@ static int activation_test(void)
     if (!platform_directory_canonical_real(raw, dir, sizeof dir)) return 1;
     static struct gate_fixture f; memset(&f, 0, sizeof f);
     bool selected = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD);
-    bool ok = selected && gate_fixture_init(&f, dir);
+    bool ok = selected && gate_fixture_init(&f, dir, false);
     if (ok) failures += tracker_retry_test(&f);
     struct block b;
     bool candidate_ready = activation_candidate_init(&b);
@@ -670,6 +686,70 @@ done:
     if (failures) fprintf(stderr, "research rules gate: activation fixture failures=%d\n", failures);
     return failures;
 }
+static int release2_size_check(struct gate_fixture *f, struct block *b,
+                               const char *dir, size_t size)
+{
+    int failures = 0;
+    struct byte_stream stream;
+    stream_init(&stream, 0);
+    bool serialized = block_serialize(b, &stream);
+    if (!serialized || stream.size != size) failures++;
+    stream_free(&stream);
+    struct research_gate_decision before = research_rules_gate_for(
+        &f->binding, f->binding.params, b, &f->index[141], dir);
+    failures += expect_gate("release2 before cap", before, RESEARCH_GATE_PASS, NULL, 0);
+    if (before.rules.active[RESEARCH_RULE_BLOCK_CAP]) failures++;
+    struct research_gate_decision active = research_rules_gate_for(
+        &f->binding, f->binding.params, b, &f->index[142], dir);
+    failures += expect_gate("release2 active cap", active,
+        size > 200000 ? RESEARCH_GATE_REJECT : RESEARCH_GATE_PASS,
+        size > 200000 ? "research-block-size-limit" : NULL, 0);
+    if (!active.rules.active[RESEARCH_RULE_BLOCK_CAP]) failures++;
+    chain_params_select(CHAIN_MAIN);
+    const struct chain_params *main_cp = chain_params_get();
+    struct research_rules_state main_rules = {0};
+    main_rules.active[RESEARCH_RULE_BLOCK_CAP] = true;
+    size_t main_limit = research_block_size_limit_for(main_cp, &main_rules);
+    if (main_limit != MAX_BLOCK_SIZE ||
+        research_block_size_check_under(b, main_limit) != RESEARCH_BLOCK_SIZE_OK ||
+        research_block_size_check_ceiling(main_cp, b) != RESEARCH_BLOCK_SIZE_OK) failures++;
+    if (!chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2)) failures++;
+    return failures;
+}
+/* Exercise the Release2 ballot and boundary with independently serialized
+ * bytes. These synthetic blocks are not a full node or PoW acceptance test. */
+static int release2_size_boundaries(void)
+{
+    int failures = 0;
+    char raw[PATH_MAX], dir[PATH_MAX];
+    test_make_tmpdir(raw, sizeof raw, "release2_size", "blocks");
+    if (!platform_directory_canonical_real(raw, dir, sizeof dir)) return 1;
+    static struct gate_fixture f;
+    memset(&f, 0, sizeof f);
+    bool selected = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    bool ready = selected && gate_fixture_init(&f, dir, true);
+    struct block b;
+    bool candidate = activation_candidate_init(&b);
+    if (!ready || !candidate) { failures++; goto done; }
+    struct script *s = &b.vtx[0].vout[24].script_pub_key;
+    size_t initial = s->size;
+    for (size_t size = 199999; size <= 200001; size++) {
+        s->size = initial - (200001 - size);
+        failures += release2_size_check(&f, &b, dir, size);
+    }
+done:
+    block_free(&b);
+    if (f.blocks) {
+        for (int h = 0; h < 143; h++) block_free(&f.blocks[h]);
+        free(f.blocks);
+        f.blocks = NULL;
+    }
+    chain_params_select(CHAIN_MAIN);
+    (void)test_rm_rf_recursive(raw);
+    if (failures) fprintf(stderr, "release2 size boundaries: failures=%d\n", failures);
+    return failures;
+}
+
 int test_research_rules_gate(void)
 {
     struct block b; block_init(&b);
@@ -682,6 +762,7 @@ int test_research_rules_gate(void)
     }
     int failures = unwalkable_size_test() + ceiling_test() + !checked_reward_size();
     failures += !checked_withdrawal_domains() + activation_test();
+    failures += release2_size_boundaries();
     const struct research_rules_binding *installed = research_rules_binding();
     const struct miner_signal_catalog_pin *pin = installed ? installed->pin : NULL;
     failures += activation_test();
