@@ -444,10 +444,9 @@ WAN benchmarks pass. A failed gate names its blocker and leaves custody at
 
 ## Landing units
 
-Each unit lands independently with focused adversarial tests, parallel
-`build-only`, full link, `make lint`, uncached `test-parallel`, deterministic
-projection rebuild checks where applicable, and no deployment. Implemented
-units are not deployed.
+Each unit lands independently through [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
+Keep focused adversarial tests and deterministic projection rebuild checks
+where applicable. Implemented units are not deployed.
 
 | ID | Landing unit | Dependency | State |
 |---|---|---|---|
