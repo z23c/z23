@@ -5628,16 +5628,22 @@ static bool dl_status_ancestor_record(struct json_value *rows,
     return added;
 }
 
+static const struct dl_row *dl_status_live_seq(const struct dl_row *rows,
+                                                size_t nrows, int64_t seq)
+{
+    for (size_t i = 0; i < nrows; ++i)
+        if (rows[i].seq == seq &&
+            (!strcmp(rows[i].state, "queued") || !strcmp(rows[i].state, "inflight")))
+            return &rows[i];
+    return NULL;
+}
+
 static const struct dl_row *dl_status_ancestor_target(const struct dl_row *rows,
     size_t nrows, const struct dlsc_hit *hit)
 {
     enum dlsc_where where = dlsc_hit_where(hit);
     if (where != DLSC_QUEUED && where != DLSC_IN_FLIGHT) return NULL;
-    for (size_t i = 0; i < nrows; ++i)
-        if (rows[i].seq == hit->seq &&
-            (!strcmp(rows[i].state, "queued") || !strcmp(rows[i].state, "inflight")))
-            return &rows[i];
-    return NULL;
+    return dl_status_live_seq(rows, nrows, hit->seq);
 }
 
 static const char *dl_status_ancestor_scan(const struct dl_dirs *d,
@@ -5701,6 +5707,111 @@ static bool dl_status_ancestors(struct json_value *data, const struct dl_dirs *d
     return ok;
 }
 
+/* An explicit pair never falls through to a partial queue-wide scan. */
+static bool dl_status_exact_filters(const struct json_value *in)
+{
+    const struct json_value *details = json_get(in, "details");
+    const struct json_value *poll = json_get(in, "poll");
+    return !(details && details->type == JSON_BOOL && json_get_bool(details)) &&
+           !(poll && poll->type == JSON_BOOL && json_get_bool(poll)) &&
+           !json_get(in, "tip") && !json_get(in, "note");
+}
+
+static bool dl_status_exact_valid(const struct zcl_command_request *req,
+                                  struct zcl_command_reply *reply)
+{
+    const struct json_value *in = req ? req->input : NULL;
+    const struct json_value *prior = json_get(in, "ancestor_seq");
+    if (!prior) return true;
+    const struct json_value *seq = json_get(in, "seq");
+    if (seq && seq->type == JSON_INT && json_get_int(seq) > 0 &&
+        prior->type == JSON_INT && json_get_int(prior) > 0 &&
+        json_get_int(prior) < json_get_int(seq) && dl_status_exact_filters(in))
+        return true;
+    dl_fail(reply, "BAD_INPUT", "status",
+            "ancestor_seq must be positive and smaller than seq; omit tip, note, poll=true and details=true",
+            "input.ancestor_seq");
+    return false;
+}
+
+struct dl_exact_relation {
+    int64_t seq, prior_seq;
+    const struct dl_row *target, *prior;
+    const char *relation, *reason;
+    int comparisons;
+};
+
+static void dl_status_exact_probe(const struct dl_dirs *d, struct dl_exact_relation *r)
+{
+    struct stat st;
+    if (!r->target) r->reason = "target not live";
+    else if (!r->prior) r->reason = "ancestor not live";
+    else if (!dl_sha_ok(r->target->tip) || !dl_sha_ok(r->prior->tip))
+        r->reason = "tip unavailable";
+    else if (stat(d->wt, &st) != 0 || !S_ISDIR(st.st_mode))
+        r->reason = "repository unavailable";
+    else {
+        int rc = dl_status_ancestor_probe(d, r->prior, r->target, 100);
+        r->comparisons = 1;
+        if (rc == 0) r->relation = "ancestor";
+        else if (rc == 1) r->relation = "not_ancestor";
+        else r->reason = "ancestry unavailable";
+    }
+}
+
+static bool dl_status_exact_emit(struct json_value *data, const struct dl_exact_relation *r)
+{
+    struct json_value object;
+    json_init(&object); json_set_object(&object);
+    bool ok = json_push_kv_int(&object, "seq", r->seq) &&
+        json_push_kv_int(&object, "ancestor_seq", r->prior_seq) &&
+        (!r->target || json_push_kv_str(&object, "tip", r->target->tip)) &&
+        (!r->prior || json_push_kv_str(&object, "ancestor_tip", r->prior->tip)) &&
+        json_push_kv_str(&object, "graph", "local_landing_repository") &&
+        json_push_kv_str(&object, "relation", r->relation) &&
+        json_push_kv_str(&object, "reason", r->reason) &&
+        json_push_kv_int(&object, "comparisons", r->comparisons) &&
+        json_push_kv(data, "ancestor_relation", &object);
+    json_free(&object);
+    return ok;
+}
+
+/* One Git invocation; missing rows, repository or objects stay unknown. */
+static bool dl_status_exact_relation(struct json_value *data, const struct dl_dirs *d,
+                                     const struct dl_row *rows, size_t nrows,
+                                     const struct zcl_command_request *req)
+{
+    const struct json_value *value = json_get(req->input, "ancestor_seq");
+    if (!value) return true;
+    struct dl_exact_relation r = {
+        .seq = json_get_int(json_get(req->input, "seq")),
+        .prior_seq = json_get_int(value), .relation = "unknown", .reason = ""
+    };
+    r.target = dl_status_live_seq(rows, nrows, r.seq);
+    r.prior = dl_status_live_seq(rows, nrows, r.prior_seq);
+    dl_status_exact_probe(d, &r);
+    return dl_status_exact_emit(data, &r);
+}
+
+static bool dl_status_ancestry(struct json_value *data, const struct dl_dirs *d,
+    const struct dl_row *rows, size_t nrows, const struct dlsc_hit *hit,
+    const struct zcl_command_request *req)
+{
+    return dl_status_ancestors(data, d, rows, nrows, hit, req) &&
+           dl_status_exact_relation(data, d, rows, nrows, req);
+}
+
+static bool dl_status_open(const struct zcl_command_request *req,
+                           struct zcl_command_reply *reply, struct dl_dirs *d)
+{
+    if (!dl_status_exact_valid(req, reply)) return false;
+    if (dl_dirs_resolve(d, false)) return true;
+    dl_fail(reply, "STATE_DIR_FAILED", "status",
+            "the existing owner-private state root is unavailable",
+            "platform_state_root_existing");
+    return false;
+}
+
 static void dl_status_hit_begin(struct dlsc_hit *hit,
                                  const struct zcl_command_request *req,
                                  const struct dl_row *rows, size_t nrows)
@@ -5729,12 +5840,7 @@ static void dl_status(const struct zcl_command_request *req,
     bool have_inflight = false;
     size_t used = 0;
     struct dlsc_hit hit;
-    if (!dl_dirs_resolve(&d, false)) {
-        dl_fail(reply, "STATE_DIR_FAILED", "status",
-                "the existing owner-private state root is unavailable",
-                "platform_state_root_existing");
-        return;
-    }
+    if (!dl_status_open(req, reply, &d)) return;
     if (!dl_status_paths_fit(&d, qpath, sizeof(qpath), opath,
                              sizeof(opath), reply))
         return;
@@ -5781,7 +5887,7 @@ render_done:
                                have_inflight, want_json, main_red, n_red, nlast, screen, &hit,
                                rows, nrows, want_brief))
         goto fail;
-    if (!dl_status_ancestors(&reply->data, &d, rows, nrows, &hit, req))
+    if (!dl_status_ancestry(&reply->data, &d, rows, nrows, &hit, req))
         goto fail;
     free(rows);
     json_free(&queued);

@@ -1952,6 +1952,50 @@ int test_dev_land_gate_diagnostic_window(void)
 #endif
 
 #if !defined(_WIN32)
+/* Exact pair checks use the same isolated Git rig as the bounded list. */
+static bool dlx_exact_relation(int64_t target, int64_t ancestor,
+                               const char *relation, int64_t comparisons)
+{
+    struct dlx_call c;
+    dlx_begin_status(&c);
+    bool ok = json_push_kv_int(&c.input, "seq", target) &&
+              json_push_kv_int(&c.input, "ancestor_seq", ancestor) &&
+              dlx_run(&c) && dlx_ok(&c);
+    const struct json_value *pair = json_get(&c.reply.data, "ancestor_relation");
+    ok = ok && pair && !strcmp(json_get_str(json_get(pair, "relation")), relation) &&
+         !strcmp(json_get_str(json_get(pair, "graph")), "local_landing_repository") &&
+         json_get_int(json_get(pair, "comparisons")) == comparisons;
+    dlx_end(&c);
+    return ok;
+}
+
+static bool dlx_exact_filter_refused(const char *key)
+{
+    struct dlx_call c;
+    dlx_begin_status(&c);
+    bool added = !strcmp(key, "poll") || !strcmp(key, "details")
+        ? json_push_kv_bool(&c.input, key, true)
+        : json_push_kv_str(&c.input, key, "conflicting");
+    bool ok = added && json_push_kv_int(&c.input, "seq", 2) &&
+              json_push_kv_int(&c.input, "ancestor_seq", 1) &&
+              dlx_run(&c) && !dlx_ok(&c) &&
+              !strcmp(c.reply.error.code, "BAD_INPUT");
+    dlx_end(&c);
+    return ok;
+}
+
+static bool dlx_exact_refused(int64_t target, int64_t ancestor)
+{
+    struct dlx_call c;
+    dlx_begin_status(&c);
+    bool ok = json_push_kv_int(&c.input, "seq", target) &&
+              json_push_kv_int(&c.input, "ancestor_seq", ancestor) &&
+              dlx_run(&c) && !dlx_ok(&c) &&
+              !strcmp(c.reply.error.code, "BAD_INPUT");
+    dlx_end(&c);
+    return ok;
+}
+
 /* Real Git ancestry, including an unrelated sibling and unavailable objects. */
 static int dlx_status_ancestor_bound_case(const char *land)
 {
@@ -2022,6 +2066,16 @@ static int dlx_status_ancestor_case(void)
         dlx_landdir(land, sizeof(land));
         ASSERT(snprintf(wt, sizeof(wt), "%s/wt", land) > 0);
         ASSERT(symlink(rig.clone, wt) == 0);
+        ASSERT(dlx_exact_relation(2, 1, "ancestor", 1));
+        ASSERT(dlx_exact_relation(3, 1, "not_ancestor", 1));
+        ASSERT(dlx_exact_relation(999, 1, "unknown", 0));
+        ASSERT(dlx_exact_refused(2, 2));
+        ASSERT(dlx_exact_refused(1, 2));
+        ASSERT(dlx_exact_filter_refused("tip"));
+        ASSERT(dlx_exact_filter_refused("note"));
+        ASSERT(dlx_exact_filter_refused("poll"));
+        ASSERT(dlx_exact_filter_refused("details"));
+
         dlx_begin_status(&c);
         ASSERT(json_push_kv_int(&c.input, "seq", 2));
         ASSERT(dlx_run(&c));
@@ -2039,6 +2093,7 @@ static int dlx_status_ancestor_case(void)
         ASSERT(found && json_size(found) == 1 && json_get_int(json_get(json_at(found, 0), "seq")) == 1);
         dlx_end(&c);
         ASSERT(unlink(wt) == 0);
+        ASSERT(dlx_exact_relation(2, 1, "unknown", 0));
         dlx_begin_status(&c);
         ASSERT(json_push_kv_int(&c.input, "seq", 2));
         ASSERT(json_push_kv_bool(&c.input, "details", true));
@@ -2058,6 +2113,12 @@ static int dlx_status_ancestor_case(void)
         ASSERT(result && strcmp(json_get_str(json_get(result, "status")), "complete") == 0);
         dlx_end(&c);
         failures += dlx_status_ancestor_bound_case(land);
+        dlx_begin(&c, "cancel");
+        ASSERT(json_push_kv_int(&c.input, "seq", 1));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        dlx_end(&c);
+        ASSERT(dlx_exact_relation(2, 1, "unknown", 0));
+
         dlx_begin_status(&c);
         ASSERT(dlx_run(&c));
         ASSERT(dlx_ok(&c));

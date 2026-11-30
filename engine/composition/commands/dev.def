@@ -2429,12 +2429,16 @@ ZCL_COMMAND_READY_READ(
     "row first, however many rows landed since. With seq and details=true, "
     "queued_ancestors lists other live rows whose submitted tips are ancestors, "
     "using at most 64 per-row comparisons and 500 ms; missing objects, "
-    "timeouts and exhausted budgets report unknown. With poll=true the reply is "
+    "timeouts and exhausted budgets report unknown. With seq and a smaller "
+    "ancestor_seq, compare two live rows once in the local landing Git "
+    "graph; a shallow graph can omit ancestry. Returns ancestor, not_ancestor "
+    "or unknown. It cannot combine with tip, note, poll=true or details=true. "
+    "With poll=true the reply is "
     "only {leaf, queued_count, in_flight {seq, phase, elapsed_s}, mine, "
     "incident}, a few hundred bytes for a poller. With seq and unit_dir, mine.attempt_usage "
     "reads the retained engine receipts for that landed sequence. Unreported counters are null.", 65536,
     "land,status,queue,proof,hold",
-    "zcl.land_status_input.v1", "zcl.land.v1", "json,seq,tip,note,poll,unit_dir,details", "",
+    "zcl.land_status_input.v1", "zcl.land.v1", "json,seq,tip,note,poll,unit_dir,details,ancestor_seq", "",
     "z23-dev dev land status",
     ZCL_COMMAND_LAYER_DEV, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_PERSISTENT,
