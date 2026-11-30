@@ -2354,6 +2354,9 @@ _test_next:;
     return failures;
 }
 
+static bool dlx_sp_locks(void);
+static bool dlx_sp_fetch_tip(const struct dlx_rig *rig, const char *tip);
+
 static int test_dev_land_forecast_cumulative(bool conflict)
 {
     int failures = 0;
@@ -2372,6 +2375,13 @@ static int test_dev_land_forecast_cumulative(bool conflict)
         ASSERT(dlx_qp_branch(&rig, "cumulative-prior", conflict ? "shared.txt" : "other.txt",
                              "left\n", NULL, NULL, prior));
         ASSERT(dlx_qp_submit(&rig, prior, 1) && dlx_qp_submit(&rig, target, 2));
+        ASSERT(dlx_sp_locks());
+        char land[1200], wt[1400];
+        dlx_landdir(land, sizeof(land));
+        ASSERT(snprintf(wt, sizeof(wt), "%s/wt", land) < (int)sizeof(wt));
+        const char *clone[] = { "clone", "--quiet", "--no-hardlinks", rig.clone, wt, NULL };
+        ASSERT(dlx_git(NULL, clone) == 0);
+        ASSERT(dlx_sp_fetch_tip(&rig, prior) && dlx_sp_fetch_tip(&rig, target));
         ASSERT(dlx_sp_forecast_call(&call, base, 2, 0, NULL));
         const struct json_value *page = json_get(json_get(&call.reply.data,
             "speculative_pair"), "pending_forecast");
@@ -2386,6 +2396,7 @@ static int test_dev_land_forecast_cumulative(bool conflict)
         dlx_end(&call);
         if (conflict) {
             ASSERT(dlx_qp_push_main(&rig, "shared.txt", "on-main\n", base));
+            ASSERT(dlx_sp_fetch_tip(&rig, base));
             ASSERT(dlx_sp_forecast_call(&call, base, 1, 0, NULL));
             page = json_get(json_get(&call.reply.data, "speculative_pair"), "pending_forecast");
             ASSERT_STR_EQ(dlx_jstr(page, "base_compatibility"), "conflict");
@@ -2398,6 +2409,7 @@ static int test_dev_land_forecast_cumulative(bool conflict)
             ASSERT(dlx_qp_push_main(&rig, "shared.txt", "old\n", base));
             ASSERT(dlx_qp_push_main(&rig, "shared.txt", "left\n", base));
             ASSERT(dlx_qp_push_main(&rig, "shared.txt", "after-left\n", base));
+            ASSERT(dlx_sp_fetch_tip(&rig, base));
             ASSERT(dlx_sp_forecast_call(&call, base, 1, 0, NULL));
             page = json_get(json_get(&call.reply.data, "speculative_pair"), "pending_forecast");
             ASSERT_STR_EQ(dlx_jstr(page, "base_compatibility"), "conflict");
