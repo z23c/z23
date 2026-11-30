@@ -2,27 +2,13 @@
 
 # Z23 current forward plan
 
-This file supplies scoped product and implementation context for development.
-Durable product direction and
-agent authority live in [`../../AGENTS.md`](../../AGENTS.md); public-node
-acceptance lives in [`../quality/MVP.md`](../quality/MVP.md). Maintainer-host live state belongs
-only in [`../agent/HANDOFF.md`](../agent/HANDOFF.md), consulted for an explicit host
-assignment. Do not copy live heights, process state, or benchmark anecdotes here.
+Protect consensus, wallet custody and public-node health first. Select work from
+[Now](#now) and claim it in the native task registry.
 
-The [Now](#now) list below is the work order; `FLEET_SCORECARD.md` owns the
-thirteen current A+ completion bars. The sections below supply scoped acceptance context.
-Passing all of MVP.md's
-C1–C8 is necessary for platform v1 but not sufficient: platform v1 is the
-release demonstration under *Acceptance and performance* below, together with
-the existing acceptance targets. Open (◐) MVP criteria remain acceptance
-context under `AGENTS.md`; work that needs a ZCL spend waits for an owner
-authorization. Each ◐ cell names its own remaining
-condition or owner decision; recheck it against its ledger before starting.
-
-[`DEVELOPMENT_MVP.md`](../agent/DEVELOPMENT_MVP.md) retains eight scoped milestones
-(D1–D8) for fast, coordinated, low-cost agent development of C23, each with one
-measurement and one threshold. D1–D8 and C1–C8 remain acceptance context; they
-do not replace the fleet A+ bars or reorder current work.
+The [agent contract](../../AGENTS.md) defines authority. Platform v1 requires
+all [public-node criteria](../quality/MVP.md) and the
+[release demonstration](#acceptance-and-performance). Spending requires owner
+authorization. Keep live host observations in the [maintainer handoff](../agent/HANDOFF.md).
 
 <!-- claim: file-present docs/agent/DEVELOPMENT_MVP.md -->
 
@@ -83,27 +69,26 @@ does not measure it. Then comes the time to a running public node.
 
 ## Now
 
-At most seven items, ranked. Take the first one nobody has claimed in the
-native `dev.agent` registry, keep it to one lane with one writer, and land it
-through `dev land submit`. A dev-tooling item names the number it moves, with
-before and after values. Before starting, check that the work has not
-already landed: match `git log origin/main` by subject and `git cherry` by
-patch id, never by commit id, because the land queue rebases. On 2026-11-04
-four units redid work that was already on main.
+1. **Qualify Ironwood.** On the same reviewed, landed build, verify signed seed
+  and executable identities, sync two fresh testnet nodes past genesis, then
+  restart offline and compare block hashes. Verify public discovery, faucet
+  funding and wallet recovery before advertising a join address. Read the
+  current results with `z23-dev fleet wiki read ironwood-public-trial-guide --scope=fleet`.
+2. **Consolidate on main.** Give each procedure one maintained home. Remove
+  obsolete files and repair their references in the same change. Submit through
+  the native land queue and confirm publication before closing the task.
+3. **Measure development.** Compare independently accepted work per token,
+  CPU-hour and elapsed hour. Include failed attempts, review and repair.
+  Use the [development milestones](../agent/DEVELOPMENT_MVP.md) and
+  [fleet scorecard](FLEET_SCORECARD.md) for thresholds.
 
-Where the time went, 2026-10-28 to 2026-11-04, over 459 landings:
+Use the native registry to claim an available task in this order. Check queued
+candidates and published patches first. Assign one writer per lane and record
+the before-and-after measurement when changing development tools.
 
-| Stage | Median | p90 |
-|---|---|---|
-| Commit written to submit | 71 min | 313 min |
-| Pre-submit stack gate (371 runs) | 57 min | 120 min |
-| Submit to landed | 31 min | 85 min |
-| Land proof | 12 min | 28 min |
+## Engineering backlog
 
-Stack gates ran for 409 elapsed hours and land proofs for 96, and the land
-proof repeats the stack gate's full lint and tests. 60 rows failed or
-conflicted, costing 11.2 hours of proof. Items 3 to 5 remove these costs in
-order of size.
+Use these acceptance targets when selecting work within the priorities above.
 
 1. **The node restarts in seconds.** `fleet objectives` names
    `node_warm_restart_s` as the biggest gap; read the live card, not this
@@ -111,12 +96,8 @@ order of size.
    coins read view, the prologue. Fix the largest step, read the next boot
    beacon, repeat. Resident memory (`node_rss_mb`) comes next. A boot that
    refuses to start names its stage and cause; an untyped refusal is a bug.
-2. **A stranger runs a stranger's app.** Signed `.z23share` handoff and public
-   catalog discovery are implemented. An installed signed-file journey reached
-   a fresh receiver on an apparently distinct physical host without signup.
-   Hardware observations are conventional evidence, not attestation. A later
-   two-host catalog journey and an original-app receiver observation are
-   recorded below. Reuse the existing commands:
+2. **A stranger runs a stranger’s app.** Qualify publish, fetch, local rebuild,
+   preview, rollback and reshare on independent hosts using the existing commands.
    <!-- claim: symbol-present zcl_native_handle_app_publish tools/command/native_app_publish_command.c # signed catalog publication -->
    <!-- claim: symbol-present zcl_native_handle_app_get tools/command/native_app_get_command.c # catalog discovery and receive -->
    - `app publish COPY` posts one signed `zcl.app_offer.v1` entry to the
@@ -133,87 +114,12 @@ order of size.
    - A received copy builds with z23, `cc` and `make` alone: no system
      `-dev` package (owner rule 2026-11-08).
 
-   Lane `stranger-app-get-1108` held the first slice. Number: stranger to
-   stranger journeys proven live between two isolated nodes. Before: 0;
-   after: 1 — `make app-journey-live` (`tools/app_journey_live.c`) PASSed
-   live on 2026-11-13 and landed as b1cff52d46: two isolated regtest nodes
-   with real Tor, CREATE→MODIFY→SHARE→DISCOVER end to end, B types one
-   name (zero hex), B's rebuilt image equals A's local build, B posts the
-   signed rebuild report and hosts the carrier, and B still serves after
-   A dies. The next journeys raise the count.
-
-   The same target passed the C23 plugin journey on 2026-11-14: two signed
-   generations with source and cases cross the real package swarm from
-   pre-boot inert-fetch records, the receiving owner explicitly pins and
-   switches, a distinct builder reproduces and attests the image, wrong-root
-   and corrupt-image inputs are refused, and rollback preserves state. A fresh
-   joiner then fetches from B after A's verified exit. Separate persona homes
-   on one regtest host are not independent physical hosts. No new distribution
-   or activation API was added.
+   Run `make app-journey-live` and count completed journeys. Verify that a fresh recipient can fetch the app
+   after its publisher stops and that the rebuilt image matches. For Sky Combat,
+   verify gameplay and input separately. The [dated trial results](https://github.com/z23c/z23/blob/0549736862c75c285bf1638ef8d59452fbf7a4e6/docs/work/FORWARD_PLAN.md#now)
+   record the signed-file, catalog, Tor and offline runs and their limits.
    <!-- claim: symbol-present aj_plugin_replica tools/app_journey_live.c # replica retrieval after publisher exit -->
 
-   An installed signed-file journey on public source 6e5f522bb5 used separate
-   sender and fresh recipient environments: the sender read the full source via
-   its copied AI setup, made one RED-to-GREEN edit, previewed and kept it, then
-   copied and sent the signed file before stopping. The recipient needed no
-   account, rebuilt and kept the copy, and its live image matched its Keep
-   receipt. The edited source bytes matched at both ends. Sender and recipient
-   cleanup passed; sender live image was not independently captured and the
-   preview screenshot did not establish the visible colour. Evidence: the retained app-direct-list-full-journey-1115 result and review.
-   This signed-file run is not a new Tor, offline or catalog-fetch proof, and
-   separate host environments do not establish independent physical hardware.
-
-   On public source b699edb1673d, a fresh installed recipient separately
-   received the existing edited file and kept it after Preview displayed a
-   concise app name alongside the full saved version. This did not repeat the
-   AI journey. Evidence: the retained app-preview-label-release-1115 UI result and review.
-
-   On public source c1b8a6d6ca48, a fresh installed sender used copied AI setup
-   to edit, preview and Keep, then shared the signed file and closed its app
-   session before a fresh receiver accepted it. The receiver needed no account,
-   completed Build, Preview and Keep, and its package and running image matched
-   the sender's; its edited source matched the sender's pinned kept source. The
-   original receipt omitted cache and make observations, so fresh compilation
-   is unconfirmed. Board and storage observations
-   support distinct physical environments but are not hardware attestation.
-   This copied-file run is not Tor, offline or physical-host catalog evidence.
-   An immediate sender post-Keep read misreported lock contention as damaged
-   history; a settled read succeeded without mutation replay. The typed-busy
-   fix landed in 728fa8846c4d. Its separately packaged runtime passed busy-lock
-   and torn-history checks and was published under manifest d5ddd4986723; the
-   physical journey was not repeated on it.
-   Evidence: the retained app-physical-journey-1115 and
-   app-history-busy-public-1115 results and review.
-
-   A fresh installed recipient on public source 3b8f3228febf received the same
-   signed file after the sender's app session closed. Its pre-Receive and
-   pre-Build inventories had no build records or images; its Build receipt
-   reported cache_hit=false and make_ran=true. Its source, package and live
-   image matched the earlier sender. The initial Preview was closed without
-   Keep; a separate native confirmation kept the copy at revision 1. A later
-   reopen of that exact kept image ran in a separate network namespace with
-   only loopback and no IPv4 or IPv6 routes. The host itself remained online.
-   The build observations and recipe support a fresh compilation inference;
-   make_ran does not independently attest a compiler process. The observed
-   physical environments are not hardware attestation. Evidence: the retained
-   app-build-observation-recipient-1115, app-build-observation-offline-1115 and
-   app-build-observation-public-1115 results and reviews.
-
-   A generated tiny app crossed two observed physical Linux hosts by catalog,
-   was rebuilt, opened and rehosted, and was fetched by a fresh receiver after
-   its sender stopped. Evidence: the retained app-catalog-two-host-1116 result
-   and review on source `5e21cefb3f98afae94f675c69aae4097bca4ddc3`. These
-   observations do not attribute individual DATA bytes to a particular peer.
-
-   The original Sky Combat share was retrieved by catalog, rebuilt and opened
-   across two observed physical Linux hosts, matching the sender’s root,
-   publisher and image. A retained frame showed the HUD. The runtime source
-   was `50cc1e5422f8fc5adb4329721285621266cae2a8`; its later integration landed
-   as `fab78f316d2d692d528e92d2c84c3f8cf9792ce8`. See the
-   [original catalog GUI experiment](../experiments/APP_ORIGINAL_CATALOG_GUI_20261116.md).
-   Hardware observations are not attestation; window and process observations
-   are separate. Full gameplay and input causality remain unproven. The earlier
-   original-fetch timeout remains a separate unresolved observation.
 3. **One full proof per change.** The land proof is the only full lint and
    test run.
    - A lane submits after its focused groups, `lint-fast` and the cheap
