@@ -2,11 +2,11 @@
 
 # Maintainer fleet tooling (opt-in)
 
-This page is for maintainers who run Z23 development on several machines. It
-is not needed to contribute; volunteers start at
-[`.github/CONTRIBUTING.md`](../../.github/CONTRIBUTING.md). Nothing here
-carries a machine name, address or credential: those live in a local file that
-is never committed.
+Not the agent start. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Volunteers start at
+[`.github/CONTRIBUTING.md`](../../.github/CONTRIBUTING.md). Names and
+credentials stay in the uncommitted local fleet file.
 
 ## Set up a new machine
 
@@ -68,19 +68,17 @@ largest status of any machine; configuration and usage errors exit 2.
 | Stack lanes (in a checkout) | `build/bin/z23-dev dev train build`, `... train check`, `... train status` |
 | Land a reviewed commit (in a checkout) | `build/bin/z23-dev dev land submit`, `... land drive`, `... land status` |
 
-The old private views map as: `overview` to `dev fleet start`, `trees` to
-the worktree line above, `peek` to `tail`, `pull` and `push` to the patch line,
-`wait` to `z23-watch`, `landlog` to `dev land status`, `capsule` and `board` to
+Retired names: `overview` is `dev fleet start`, `trees` is the worktree
+line, `peek` is `tail`, `pull` and `push` are the patch line, `wait` is
+`z23-watch`, `landlog` is `dev land status`, and `capsule` and `board` are
 the work-room board.
 
-Not yet native, with the fallback used today: `z23 work list|show|submit` (read
-the board or `docs/work/cards.jsonl`); a card validator (agent
-`z23-capsule-facts` checks the fields); one command listing lanes across
-machines (plain git through `z23-fx`); remote file edit (patch apply); waiting
-on a detached remote job (`z23-watch`).
+Not yet native: `z23 work list|show|submit` (the board or
+`docs/work/cards.jsonl`); `z23-capsule-facts` checks card fields; lanes
+across machines are plain git through `z23-fx`; remote edit is patch apply;
+a detached job waits on `z23-watch`.
 
 ## Not migrated
 
-The maintainer's run history, ledgers, grants, worker rosters and retired
-agent configurations stay in the maintainer's private archive. This repository
-holds only procedures that work from public commands and the local fleet file.
+Run history, ledgers, grants, rosters, and retired configuration stay in
+the private archive. This tree holds public commands and the local fleet file.
