@@ -77,46 +77,29 @@ helper, not the fetch thread. The onion change has a pure-function test only.
   origin/main` by subject before starting.
 - Never write the node database while the node runs.
 
-## Starter tasks (small, checked in the tree on 2026-11-25)
+## Dated notes from 2026-11-25
 
-Each is one lane, one writer, one focused test group. Start with
-`build/bin/z23-dev code guide <path>`, edit, run `make t-fast-exact
-ONLY=<group>` and `make lint-fast` through `devbuild --wait`, then submit.
-Match `git log origin/main` by subject first. The larger catalog is
-[`C23_TASK_CATALOG.md`](C23_TASK_CATALOG.md).
+Not a second queue. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. The work order is [`FORWARD_PLAN.md`](FORWARD_PLAN.md).
+These observations were checked that day. They are not current assignments.
 
-1. ~~Test the respawn exit line.~~ Done (seq 4203). `boot_loop_guard_note_shutdown_intent`
-   (`engine/composition/src/boot_loop_guard.c`) now prints a line for a
-   self-respawn; nothing asserts it. Add a case to `test_boot_flight_recorder`
-   that sets the tip-watchdog respawn flag and checks the stderr text.
-2. **Test the bundle reuse in the fetch thread.** `sosvc_reuse_landed`
-   (`engine/composition/src/state_offer_service.c`) has a helper test only.
-   Add a group case where `sosvc_fetch_main` finds a verified landed file and
-   makes no network call. Group: `test_state_offer`.
-3. **List every flag in `-help`.** `-fileservice` was missing from `-help`
-   until today. Diff the known-flag table in `engine/composition/src/args.c`
-   against `print_usage_all` and add the missing lines; then add a lint that
-   fails when a parsed flag has no help line. A rough grep on 2026-11-25 found
-   about 74 of 127 parsed flags absent from the help text (Mark reported 88 of
-   143). Many are likely hidden on purpose: decide which are public first, and
-   write each line from the code, never from a guess.
-4. **`code impact` speed: not reproduced on main.** On a current dev build it
-   took 0.14 s on a wallet file and on `args.c` (budget 250 ms). The 5 s and
-   28 s reports came from an older binary or a cold index. If it is slow for
-   you, check the build age and run `code index` status before touching the
-   handler; record the time on a current build.
-5. ~~Build the board menu from the node's ops.~~ `op=ops` is the node's
-   list. `fleet board` and `discover help` for `fleet.board` and `fleet.wiki`
-   ask once and drop a child the list does not name. A node with no `ops`
-   answer keeps the full catalog. The refusal still names a missing leaf.
-6. ~~Status for an unknown blocker.~~ Done (seq 4201, sync_state folded too). `status_brief_native_handler.c` now
-   folds free text to a token. Add the same fold for `sync_state` (it still
-   rejects the whole document on a non-token) with a test beside
-   `test_status_brief_free_text_blocker_folds_to_token`.
-7. **One contract.** `AGENTS.md`, `CONTRIBUTING.md`, `THE_Z23_WAY.md` and
-   `DEVELOPING.md` repeat rules and sometimes disagree. Write a list of every
-   rule that appears twice and where; do not delete anything in the same
-   change.
+- Seq 4203 prints a self-respawn line from
+  `boot_loop_guard_note_shutdown_intent` and nothing asserts the stderr text
+  (`test_boot_flight_recorder`).
+- `sosvc_reuse_landed` has a helper test only. A `test_state_offer` case
+  where `sosvc_fetch_main` finds a verified landed file and makes no network
+  call was not present.
+- About 74 of 127 parsed flags were absent from help text. Another count
+  the same day was 88 of 143. Hidden flags were not separated from public ones.
+- `code impact` took 0.14 s on a wallet file and on `args.c` (budget 250 ms).
+  The 5 s and 28 s reports came from an older binary or a cold index.
+- `sync_state` still rejected a non-token after seq 4201 folded
+  `primary_blocker`. The nearby test was
+  `test_status_brief_free_text_blocker_folds_to_token`.
+- `op=ops` is the node's list. `fleet board` and `discover help` for
+  `fleet.board` and `fleet.wiki` ask once and drop a child the list does not
+  name. A node with no `ops` answer keeps the full catalog.
 
 Out of scope for a first change: anything under `core/`, custody, a
 datadir, the delegation grant for the lab pairing, and the onion file route
