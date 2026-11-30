@@ -2,31 +2,25 @@
 
 # Native landing and historical train observations
 
-The current procedure lives in [DEVELOPING.md](../dev/DEVELOPING.md). This page
-records the boundaries of that route and preserves historical train
-measurements; it does not define a second queue, timer, or publication policy.
+Not a second queue. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Landing procedure is
+[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md#6-integrate-and-push-a-coherent-slice).
+This page records route boundaries and historical train measurements.
 
 ## Current route
 
-Prepare an exact signed checkpoint with scoped acceptance and non-author
-review. Coordinate component ownership through native claims, then use the
-existing native `dev land` route when publication is authorized. Its command
-schema, source-qualified executor, local receiver policy, exact proof receipt,
-and native queue state determine eligibility. A board post or worker identity
-cannot replace any of them.
-
-Use the qualified binary's catalog and schema for the available actions and
-input keys. The native route includes submission, status, bounded stepping or
-driving, and exact-pair publication attachment. Run heavy proof and landing
-work through `devbuild --wait`; retain native locks and repository presets.
-No permanent lead is required: an authorized worker can perform an eligible
-transition after confirming current ownership. Queue order and leases remain
-native state, not a verbal assignment.
-
-Landing does not start a resident proof watcher by default. Keep services,
-timers, coding timers, watchers, and development nodes disabled unless the
-operator explicitly authorizes activation. A missing driver is a diagnostic,
-not permission to install or enable a background service.
+Eligibility is the command schema, the source-qualified executor, local
+receiver policy, the exact proof receipt, and native queue state. A board
+post or a worker identity cannot replace any of them. The catalog names
+submission, status, bounded stepping or driving, and exact-pair publication
+attachment. Run heavy proof through `devbuild --wait`. Retain native locks
+and repository presets. No permanent lead is required: an authorized worker
+can take an eligible transition after confirming current ownership. Queue
+order and leases stay native state. Landing does not start a resident proof
+watcher. Keep services, timers, coding timers, watchers, and development
+nodes disabled unless the operator authorizes them. A missing driver is a
+diagnostic, not permission to install a background service.
 
 ## Exact acceptance and recovery
 
