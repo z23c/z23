@@ -9,10 +9,10 @@
 For an announced release, match its native landing receipt to the source and verify the package root, binary, network generation, catalog and seeds. Obtain the trusted ZRS1 public-key pair pin independently, import the package into a separate trial store, and check the install before making it active:
 
 ```sh
-z23 zcode release verify --file="$release_doc" --pin_file="$trusted_pair_file" --package_root="$package_root"
-z23 ops slot install --release="$release_doc" --from="$received_binary" \
+z23 zcode release verify --datadir="$trial_store" --file="$release_doc" --pin_file="$trusted_pair_file" --package_root="$package_root"
+z23 ops slot install --datadir="$trial_store" --release="$release_doc" --from="$received_binary" \
   --name=ironwood-trial --package_root="$package_root" --pin_file="$trusted_pair_file" \
-  --require_pq=true --dry_run=true --datadir="$trial_store"
+  --require_pq=true --dry_run=true
 ```
 
 Use the signed settings for the announced generation; the following pins identify the **private Release2 rehearsal only**. Give each test node a fresh parent datadir, disposable wallet, unused ports and loopback-only RPC. Keep ordinary wallets, credentials and datadirs separate.
@@ -32,7 +32,7 @@ z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getpeerinfo
 z23-wallet --node=ironwood-rel2 "--datadir=$profile_dir" "--rpcport=$rpc_port"
 ```
 
-Private Release2 has no default discovery seeds. Authenticate the full peer endpoint through the signed release or another independently trusted channel. An explicit `-connect=<authenticated-onion>:<signed-port>` uses that supplied onion and port; it is a direct connection, not automatic discovery. The current signed-hint onion adapter drops the signed port and does not provide automatic clearnet dialing. Verify actual peer identity, port and matching applied block hashes; a hint alone does not establish a connection.
+Private Release2 has no default discovery seeds. Authenticate the full peer endpoint through the signed release or another independently trusted channel. An explicit `-connect=<authenticated-onion>:<signed-port>` preserves the supplied port; `-addnode-file` also preserves the port from a separately verified signed file. A direct connection is not automatic discovery. The automatic signed-hint onion adapter drops the advertised port and offers no automated clearnet dial. In the landed Release2 62642557 node, the private profile forces Tor off even with `-tor`, so the onion route has not been established. A signed hint or parsed port does not establish connectivity. Verify actual peer identity, port and matching applied block hashes before relying on a route.
 
 ## Private transparent faucet rehearsal
 
@@ -103,9 +103,13 @@ Check the exact transaction in the mined block and match its output, address, am
 
 ## What the public trial still needs
 
+In a private two-host rehearsal, both nodes used landed Release2 binary SHA-256 `be50f53a6fd1ac71dce856e8cd53f278902b7809befc0754ba8770291dea09bb` and connected through a loopback-only SSH forward with strict host-key checking and a pinned host key. Both reported active peers at H0 using protocol version 170011, then shut down cleanly. Public discovery remains unqualified. Wire isolation rehearsals refused both mainnet and the sibling `ironwood` profile; the sibling shares the Release2 genesis, so a matching genesis alone did not establish network identity. The wallet connected to Release2 but rejected the sibling as the wrong chain.
+
 On the **same reviewed and landed build**, bring up clean clients on two hosts, verify signed settings and peer identity, synchronize and compare applied height and block hash, then repeat after restart. Test changed seeds and a foreign profile. Qualify public discovery and a disposable faucet before advertising a join address.
 
 Projected tree `65c09eb3e79c77d04c92b9054fee23bf2eececd8` applied 109 public fixture blocks from fresh genesis on a separate host and reopened at the same H109 hash `01ec6978212960687d8edba11e9bc4ee1daa742879d9624515723659effe1053`. That projection is not a landed public release. A landed wallet connected read-only to the projected H109 node; it did not establish shielded ownership. Earlier private H109 work left the applied node at H108 after its header reached 109; keep those runs separate.
+
+Private synthetic funding reached five test ZCL in two Sapling notes (one plus four); both were confirmed after restart at H105. A scan covering H103–H104 found the original note across reopen. This establishes source-wallet recovery, not an owned Ironwood note.
 
 For a five-test-ZCL Sapling-to-Ironwood migration, require ordinary wallet authorization and a confirmed transaction, 500,000,000 zatoshis of owned Ironwood credit, and recovery after restart and rescan from before funding. Record scan coverage and independently confirm inclusion on a second synced node. Exercise one zatoshi, partial migration with change and a full balance; show the network, amount, zero fee, destination and remaining Sapling balance before authorization. The read-only Release2 wallet connection and transparent faucet test do not prove an Ironwood receive address, owned shielded credit, migration, or cold shielded recovery. Also verify switching back reopens the original wallet. Follow the normal signed deployment process one host at a time after public qualification is complete.
 
