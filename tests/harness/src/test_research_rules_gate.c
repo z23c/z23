@@ -205,6 +205,7 @@ static bool checked_release2_branch(void)
     struct research_rules_binding binding = { d->chain, NULL };
     struct research_rules_state rules = {0};
     struct block_index parent = { .nHeight = 0 };
+    struct block_index rehearsal = {0};
     bool ok = research_rules_gate_branch_id(&binding, &rules, NULL) == 0;
     ok = ok && research_rules_gate_branch_id(&binding, &rules, &parent) ==
         d->release->signing_branch_id;
@@ -212,7 +213,12 @@ static bool checked_release2_branch(void)
     ok = ok && research_rules_gate_branch_id(&binding, &rules, &parent) ==
         d->release->signing_branch_id;
     binding.params = r->chain;
-    return ok && research_rules_gate_branch_id(&binding, &rules, &parent) == 0;
+    ok = ok && research_rules_gate_branch_id(&binding, &rules, NULL) == 0;
+    ok = ok && research_rules_gate_branch_id(&binding, &rules, &rehearsal) ==
+        UINT32_C(0x37a5165b);
+    rehearsal.nHeight = 1;
+    return ok && research_rules_gate_branch_id(&binding, &rules, &rehearsal) ==
+        UINT32_C(0x37a5165b);
 }
 static bool checked_reward_size(void)
 {

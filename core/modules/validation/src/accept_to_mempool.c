@@ -12,6 +12,8 @@
 #include "validation/accept_to_mempool.h"
 #include "validation/check_transaction.h"
 #include "validation/contextual_check_tx.h"
+#include "domain/consensus/tx_structural.h"
+#include "primitives/transaction.h"
 #include "validation/txmempool.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
@@ -69,6 +71,39 @@ static void mempool_accept_detail(char *out, size_t cap, const char *detail)
         (void)snprintf(out, cap, "%s", detail && detail[0] ? detail : "invalid");
 }
 
+/* The chain object itself, not a copy and not the selected-chain global. */
+static bool mempool_research_chain(const struct chain_params *params)
+{
+    if (!params)
+        return false;
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *release2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    return (rehearsal && params == rehearsal->chain) ||
+           (release2 && params == release2->chain);
+}
+
+/* Balanced sapling-to-ironwood move. Joinsplits stay on the ordinary floor.
+ * A hand-built balance with no decoded wire and no sapling spend is not a
+ * migration. */
+static bool mempool_research_migration(const struct chain_params *params,
+                                      const struct transaction *tx)
+{
+    if (!mempool_research_chain(params) || !tx || tx->num_joinsplit != 0)
+        return false;
+    if (!tx->overwintered || tx->version != IRONWOOD_TX_VERSION ||
+        tx->version_group_id != IRONWOOD_VERSION_GROUP_ID)
+        return false;
+    if (tx->num_shielded_spend == 0 || !tx->v_shielded_spend)
+        return false;
+    if (!tx->v6_wire.data || tx->v6_wire.size == 0)
+        return false;
+    if (tx->value_balance <= 0 || tx->ironwood_value_balance >= 0)
+        return false;
+    return tx->value_balance + tx->ironwood_value_balance == 0;
+}
+
 /* Verify every transparent input's scriptSig against its prevout's
  * scriptPubKey. Mirrors the per-input check in connect_block.c exactly
  * (same flags, same branch id, same precomputed sighash data) so a tx
@@ -123,7 +158,8 @@ static enum mempool_accept_result mempool_accept_context_free(
     struct tx_mempool *pool,
     const struct transaction *tx,
     char *detail_out,
-    size_t detail_cap)
+    size_t detail_cap,
+    bool research)
 {
     if (detail_out && detail_cap > 0)
         detail_out[0] = '\0';
@@ -142,6 +178,18 @@ static enum mempool_accept_result mempool_accept_context_free(
      * cap regardless of history — the empirical oversize grandfather is
      * in-block only, matching zclassicd's AcceptToMemoryPool ->
      * CheckTransaction, which is always strict. */
+    if (research) {
+        struct domain_consensus_tx_structural_failure failure = {0};
+        struct zcl_result structural =
+            domain_consensus_check_transaction_structural_research(
+                tx, DOMAIN_TX_CTX_STANDALONE, &failure);
+        if (!structural.ok) {
+            mempool_accept_detail(detail_out, detail_cap, failure.reject_reason);
+            return MEMPOOL_ACCEPT_INVALID;
+        }
+        return MEMPOOL_ACCEPT_OK;
+    }
+
     struct validation_state state;
     validation_state_init(&state);
     if (!check_transaction(tx, &state)) {
@@ -210,6 +258,7 @@ static enum mempool_accept_result mempool_accept_shielded(
 static enum mempool_accept_result mempool_accept_inputs_and_fee(
     struct tx_mempool *pool,
     struct coins_view_cache *coins_tip,
+    const struct chain_params *params,
     const struct transaction *tx,
     char *detail_out,
     size_t detail_cap,
@@ -240,7 +289,8 @@ static enum mempool_accept_result mempool_accept_inputs_and_fee(
     *fee_out = fee;
 
     int64_t min_relay_fee = pool->min_relay_fee;
-    if (min_relay_fee > 0 && fee < min_relay_fee)
+    if (min_relay_fee > 0 && fee < min_relay_fee &&
+        !(fee == 0 && mempool_research_migration(params, tx)))
         return MEMPOOL_ACCEPT_BELOW_FEE;
     return MEMPOOL_ACCEPT_OK;
 }
@@ -320,6 +370,7 @@ static enum mempool_accept_result mempool_accept_under_guard(
     struct tx_mempool *pool,
     struct coins_view_cache *coins_tip,
     struct main_state *main_state,
+    const struct chain_params *params,
     const struct transaction *tx,
     const struct uint256 *hash,
     int next_height,
@@ -341,7 +392,7 @@ static enum mempool_accept_result mempool_accept_under_guard(
      * invalidates changed cache keys first and this recheck fails closed. */
     const struct mempool_backend_guard *guard = mempool_guard_enter(main_state);
     enum mempool_accept_result result = mempool_accept_inputs_and_fee(
-        pool, coins_tip, tx, detail_out, detail_cap, &fee);
+        pool, coins_tip, params, tx, detail_out, detail_cap, &fee);
     if (result == MEMPOOL_ACCEPT_OK)
         result = mempool_accept_transparent_scripts(
             coins_tip, tx, branch_id, detail_out, detail_cap);
@@ -362,7 +413,8 @@ enum mempool_accept_result accept_to_mempool_detailed(
     size_t detail_cap)
 {
     enum mempool_accept_result result =
-        mempool_accept_context_free(pool, tx, detail_out, detail_cap);
+        mempool_accept_context_free(pool, tx, detail_out, detail_cap,
+                                    mempool_research_chain(params));
     if (result != MEMPOOL_ACCEPT_OK)
         return result;
 
@@ -406,7 +458,8 @@ enum mempool_accept_result accept_to_mempool_detailed(
     if (result != MEMPOOL_ACCEPT_OK)
         return result;
 
-    return mempool_accept_under_guard(pool, coins_tip, main_state, tx, &hash,
+    return mempool_accept_under_guard(pool, coins_tip, main_state, params, tx,
+                                      &hash,
                                       next_height, branch_id,
                                       detail_out, detail_cap);
 }

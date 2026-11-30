@@ -168,6 +168,23 @@ int test_check_tx_edge(void)
 {
     int failures = 0;
 
+    /* The public wrapper has no research allow. An Ironwood v6 group
+     * remains bad-tx-version-group-id for check_transaction. */
+    {
+        struct transaction tx;
+        cte_build_tx(&tx, 1, 1, 1 * COIN);
+        tx.overwintered = true;
+        tx.version = IRONWOOD_TX_VERSION;
+        tx.version_group_id = IRONWOOD_VERSION_GROUP_ID;
+        tx.expiry_height = 0;
+        struct cte_domain d = cte_run_domain(&tx);
+        struct cte_legacy l = cte_run_legacy(&tx);
+        CTE_CHECK("v6 ironwood group: public path rejects version-group-id",
+                  cte_rejected_with_reason(&d, "bad-tx-version-group-id"));
+        CTE_CHECK("v6 ironwood group: legacy wrapper agrees", cte_agree(&d, &l));
+        transaction_free(&tx);
+    }
+
     /* === 1. vout == MAX_MONEY exactly: ACCEPTED (the cap is inclusive). === */
     {
         struct transaction tx;

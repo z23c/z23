@@ -369,11 +369,14 @@ static struct zcl_result tx_structural_check_input_output_presence(
     return tx_structural_check_serialized_size(tx, ctx, out_failure);
 }
 
-/* Version, version-group, and expiry bounds, then the later structural checks. */
+/* Version, version-group, and expiry bounds, then the later structural checks.
+ * `allow_research_v6` admits only an overwintered v6 Ironwood group. The
+ * public entry passes false. */
 static struct zcl_result tx_structural_check_versions(
         const struct transaction *tx,
         enum domain_tx_check_context ctx,
-        struct domain_consensus_tx_structural_failure *out_failure)
+        struct domain_consensus_tx_structural_failure *out_failure,
+        bool allow_research_v6)
 {
     /* ── Version checks ─────────────────────────────────────── */
     if (!tx->overwintered && tx->version < SPROUT_MIN_TX_VERSION)
@@ -384,14 +387,17 @@ static struct zcl_result tx_structural_check_versions(
                        (int)tx->version, SPROUT_MIN_TX_VERSION);
 
     if (tx->overwintered) {
+        bool research_v6 = allow_research_v6 &&
+            tx->version == IRONWOOD_TX_VERSION &&
+            tx->version_group_id == IRONWOOD_VERSION_GROUP_ID;
         if (tx->version < OVERWINTER_MIN_TX_VERSION)
             DOMAIN_TX_FAIL(out_failure,
                 DOMAIN_CONSENSUS_TX_STRUCTURAL_ERR_OVERWINTER_VERSION_TOO_LOW,
                 "bad-tx-overwinter-version-too-low", 100,
                 "overwintered tx version %d below OVERWINTER_MIN_TX_VERSION (%d)",
                 (int)tx->version, OVERWINTER_MIN_TX_VERSION);
-
-        if (tx->version_group_id != OVERWINTER_VERSION_GROUP_ID &&
+        if (!research_v6 &&
+            tx->version_group_id != OVERWINTER_VERSION_GROUP_ID &&
             tx->version_group_id != SAPLING_VERSION_GROUP_ID)
             DOMAIN_TX_FAIL(out_failure,
                 DOMAIN_CONSENSUS_TX_STRUCTURAL_ERR_VERSION_GROUP_ID,
@@ -411,10 +417,11 @@ static struct zcl_result tx_structural_check_versions(
     return tx_structural_check_input_output_presence(tx, ctx, out_failure);
 }
 
-struct zcl_result domain_consensus_check_transaction_structural(
+static struct zcl_result tx_structural_run(
         const struct transaction *tx,
         enum domain_tx_check_context ctx,
-        struct domain_consensus_tx_structural_failure *out_failure)
+        struct domain_consensus_tx_structural_failure *out_failure,
+        bool allow_research_v6)
 {
     if (out_failure) {
         out_failure->reject_reason = NULL;
@@ -425,7 +432,23 @@ struct zcl_result domain_consensus_check_transaction_structural(
         return ZCL_ERR(DOMAIN_CONSENSUS_TX_STRUCTURAL_ERR_NULL_TX,
                        "check_transaction_structural: null tx");
 
-    return tx_structural_check_versions(tx, ctx, out_failure);
+    return tx_structural_check_versions(tx, ctx, out_failure, allow_research_v6);
+}
+
+struct zcl_result domain_consensus_check_transaction_structural(
+        const struct transaction *tx,
+        enum domain_tx_check_context ctx,
+        struct domain_consensus_tx_structural_failure *out_failure)
+{
+    return tx_structural_run(tx, ctx, out_failure, false);
+}
+
+struct zcl_result domain_consensus_check_transaction_structural_research(
+        const struct transaction *tx,
+        enum domain_tx_check_context ctx,
+        struct domain_consensus_tx_structural_failure *out_failure)
+{
+    return tx_structural_run(tx, ctx, out_failure, true);
 }
 
 bool domain_consensus_tx_oversize_grandfathered(const struct uint256 *txid,

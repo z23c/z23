@@ -1394,3 +1394,7 @@ later lane flips it HARD.
 - 2026-11-28T21:40:29Z — REASON: Add testnet-only Ironwood private release-2 profile without changing production ZClassic
   old ROOT: 521b5b36dea712a6f75858ec23d696cfc3a8c763be3e1d821f55bb36f11f8383
   by: owner unseal ritual (make core-unseal)
+
+- 2026-11-30T15:24:15Z — REASON: Admit a research-chain Ironwood v6 group and a balanced zero-fee sapling-to-ironwood relay without weakening mainnet fee or version checks
+  old ROOT: e034bb38c5d2c033c67d8494d1d6c5890927f61cdb9ad80622ce982c148df619
+  by: owner unseal ritual (make core-unseal)

@@ -447,6 +447,155 @@ static bool atm_case_value_balance_invalid(const struct atm_ctx *c)
     return ok;
 }
 
+static void atm_mark_v6(struct transaction *tx)
+{
+    tx->overwintered = true;
+    tx->version = IRONWOOD_TX_VERSION;
+    tx->version_group_id = IRONWOOD_VERSION_GROUP_ID;
+    tx->expiry_height = 0;
+}
+
+/* A research-chain v6 with no sapling spend is not a migration. A zero
+ * fee under a positive floor stays BELOW_FEE on both research profiles. */
+static bool atm_research_zero_fee(const struct atm_ctx *c,
+                                  const struct chain_params *params, int tag)
+{
+    struct atm_ctx research = *c;
+    research.params = params;
+    struct atm_fix f;
+    bool seeded = atm_fix_init(&f, &research, COIN_VALUE, tag,
+                               atm_det_utxo, atm_det_utxo, false);
+    atm_mark_v6(&f.tx);
+    char detail[80] = "";
+    enum mempool_accept_result r = accept_to_mempool_detailed(
+        &f.pool, &f.coins, research.state, research.params, &f.tx,
+        detail, sizeof(detail));
+    bool ok = seeded && r == MEMPOOL_ACCEPT_BELOW_FEE &&
+              tx_mempool_size(&f.pool) == 0;
+    if (!ok)
+        printf("\n  research zero-fee detail=%s result=%d\n", detail, (int)r);
+    atm_fix_free(&f);
+    return ok;
+}
+
+static bool atm_case_research_v6_zero_fee(const struct atm_ctx *c)
+{
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *release2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    if (!rehearsal || !rehearsal->chain || !release2 || !release2->chain)
+        return false;
+    return atm_research_zero_fee(c, rehearsal->chain, 0xA1) &&
+           atm_research_zero_fee(c, release2->chain, 0xA6);
+}
+
+static bool atm_case_main_v6_group(const struct atm_ctx *c)
+{
+    struct atm_fix f;
+    bool seeded = atm_fix_init(&f, c, 0, 0xA2, atm_det_utxo,
+                               50 * COIN_VALUE, false);
+    atm_mark_v6(&f.tx);
+    char detail[80] = "";
+    enum mempool_accept_result r = accept_to_mempool_detailed(
+        &f.pool, &f.coins, c->state, c->params, &f.tx, detail, sizeof(detail));
+    bool ok = seeded && atm_expect(r, MEMPOOL_ACCEPT_INVALID, detail,
+                                   "bad-tx-version-group-id",
+                                   tx_mempool_size(&f.pool), 0);
+    atm_fix_free(&f);
+    return ok;
+}
+
+static bool atm_case_copied_research_rejects_v6(const struct atm_ctx *c)
+{
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (!rehearsal || !rehearsal->chain)
+        return false;
+    struct chain_params copy = *rehearsal->chain;
+    struct atm_ctx copied = *c;
+    copied.params = &copy;
+    struct atm_fix f;
+    bool seeded = atm_fix_init(&f, &copied, COIN_VALUE, 0xA3,
+                               atm_det_utxo, atm_det_utxo, false);
+    atm_mark_v6(&f.tx);
+    char detail[80] = "";
+    enum mempool_accept_result r = accept_to_mempool_detailed(
+        &f.pool, &f.coins, copied.state, copied.params, &f.tx,
+        detail, sizeof(detail));
+    bool ok = seeded && atm_expect(r, MEMPOOL_ACCEPT_INVALID, detail,
+                                   "bad-tx-version-group-id",
+                                   tx_mempool_size(&f.pool), 0);
+    atm_fix_free(&f);
+    return ok;
+}
+
+/* Balances without a sapling spend are not a migration and are not relayed. */
+static bool atm_case_research_proofless_balance(const struct atm_ctx *c)
+{
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (!rehearsal || !rehearsal->chain)
+        return false;
+    struct atm_ctx research = *c;
+    research.params = rehearsal->chain;
+    struct atm_fix f;
+    bool seeded = atm_fix_init(&f, &research, COIN_VALUE, 0xA4,
+                               atm_det_utxo, atm_det_utxo, false);
+    atm_mark_v6(&f.tx);
+    f.tx.value_balance = 1000;
+    f.tx.ironwood_value_balance = -1000;
+    char detail[80] = "";
+    enum mempool_accept_result r = accept_to_mempool_detailed(
+        &f.pool, &f.coins, research.state, research.params, &f.tx,
+        detail, sizeof(detail));
+    bool ok = seeded && atm_expect(r, MEMPOOL_ACCEPT_INVALID, detail,
+                                   "bad-txns-valuebalance-nonzero",
+                                   tx_mempool_size(&f.pool), 0);
+    atm_fix_free(&f);
+    return ok;
+}
+
+/* A spend with no wire and no proof is not admitted, and a joinsplit is
+ * not given the zero-fee exemption. */
+static bool atm_case_research_unproven_migration(const struct atm_ctx *c)
+{
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (!rehearsal || !rehearsal->chain)
+        return false;
+    struct atm_ctx research = *c;
+    research.params = rehearsal->chain;
+    struct atm_fix f;
+    bool seeded = atm_fix_init(&f, &research, COIN_VALUE, 0xA5,
+                               atm_det_utxo, atm_det_utxo, false);
+    atm_mark_v6(&f.tx);
+    f.tx.v_shielded_spend = zcl_calloc(1, sizeof(struct spend_description),
+                                       "atm_research_spend");
+    f.tx.v_joinsplit = zcl_calloc(1, sizeof(struct js_description),
+                                  "atm_research_js");
+    if (!f.tx.v_shielded_spend || !f.tx.v_joinsplit) {
+        atm_fix_free(&f);
+        return false;
+    }
+    f.tx.num_shielded_spend = 1;
+    f.tx.num_joinsplit = 1;
+    f.tx.value_balance = 1000;
+    f.tx.ironwood_value_balance = -1000;
+    char detail[80] = "";
+    enum mempool_accept_result r = accept_to_mempool_detailed(
+        &f.pool, &f.coins, research.state, research.params, &f.tx,
+        detail, sizeof(detail));
+    bool ok = seeded && r != MEMPOOL_ACCEPT_OK &&
+              strcmp(detail, "bad-tx-version-group-id") != 0 &&
+              strcmp(detail, "tx-overwinter-not-active") != 0 &&
+              tx_mempool_size(&f.pool) == 0;
+    if (!ok)
+        printf("\n  unproven migration detail=%s result=%d\n", detail, (int)r);
+    atm_fix_free(&f);
+    return ok;
+}
+
 static bool atm_case_below_fee(const struct atm_ctx *c)
 {
     struct atm_fix f;
@@ -748,6 +897,15 @@ static const struct atm_det_case atm_det_cases[] = {
     { "outputs exceed inputs -> value-balance-invalid",
       atm_case_value_balance_invalid },
     { "zero fee under relay floor -> BELOW_FEE", atm_case_below_fee },
+    { "research v6 zero fee under relay floor -> BELOW_FEE",
+      atm_case_research_v6_zero_fee },
+    { "mainnet v6 group -> bad-tx-version-group-id", atm_case_main_v6_group },
+    { "copied research params reject v6 group",
+      atm_case_copied_research_rejects_v6 },
+    { "research balance without a spend -> valuebalance-nonzero",
+      atm_case_research_proofless_balance },
+    { "unproven joinsplit migration is not admitted",
+      atm_case_research_unproven_migration },
     { "bad transparent sig -> transparent-script-invalid",
       atm_case_script_invalid },
     { "a script check out of memory is an internal error, not invalid",

@@ -9,16 +9,27 @@ static bool gate_missing_parent(const struct block *block, const struct block_in
     return block && !parent && !uint256_is_null(&block->header.hashPrevBlock);
 }
 
+/* Upstream fixture domain for the rehearsal chain. Release 2 keeps its own
+ * signing_branch_id and must not inherit this value. */
+static const uint32_t k_rehearsal_v6_branch = UINT32_C(0x37a5165b);
+
 uint32_t research_rules_gate_branch_id(const struct research_rules_binding *binding,
     const struct research_rules_state *rules, const struct block_index *parent)
 {
     if (!binding || !binding->params) return 0;
+    int64_t height = parent ? (int64_t)parent->nHeight + 1 : 0;
     const struct chain_research_descriptor *release =
         chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
     if (release && binding->params == release->chain && release->release) {
-        int64_t height = parent ? (int64_t)parent->nHeight + 1 : 0;
         if (height >= release->release->requested_v6_height)
             return release->release->signing_branch_id;
+        return 0;
+    }
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    if (rehearsal && binding->params == rehearsal->chain) {
+        if (height >= 1) return k_rehearsal_v6_branch;
+        return 0;
     }
 #ifdef IRONWOOD_BRANCH_ID
     if (rules && rules->active[RESEARCH_RULE_V6])

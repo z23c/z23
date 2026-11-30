@@ -13,6 +13,7 @@
 #include "jobs/utxo_apply_ironwood_session.h"
 #include "jobs/utxo_apply_delta.h"
 #include "jobs/replay_count_only.h"
+#include "jobs/ironwood_context_auth.h"
 #include "jobs/utxo_apply_nullifiers.h"
 #include "jobs/utxo_apply_anchors.h"
 #include "jobs/utxo_apply_turnstile.h"
@@ -604,8 +605,8 @@ static enum ua_apply_flow ua_accept_script_upstream(struct ua_apply_work *w,
     return UA_APPLY_CONTINUE;
 }
 
-/* Until the proof and script stages can attest the full v6 wire and its
- * ordered prevouts, a generic hash-bound verdict cannot authorize its fold. */
+/* A v6 block still needs parent nullifier coverage and checked authorization
+ * of the full wire and ordered prevouts. A hash-bound verdict is not enough. */
 static bool ua_ironwood_requires_auth(const struct block *block)
 {
     for (size_t i = 0; i < block->num_vtx; ++i) {
@@ -671,17 +672,28 @@ static bool ua_ironwood_nullifier_parent(struct ua_apply_work *w)
         nullifier_kv_ironwood_coverage_invalidate_in_tx(w->db);
 }
 
-/* Coverage only chooses the hold reason; it never authorizes the v6 block. */
-static job_result_t ua_ironwood_wait_auth(struct ua_apply_work *w)
+/* Read-only. A miss stays a hold and must not invalidate coverage. */
+static bool ua_ironwood_parent_covered(struct ua_apply_work *w)
 {
     bool covered = false;
-    if (w->next_h <= 0 || !w->bi->pprev || !w->bi->pprev->phashBlock ||
-        w->bi->pprev->nHeight != w->next_h - 1 ||
-        !nullifier_kv_ironwood_coverage_matches(w->db,
-            w->ironwood_genesis, w->next_h - 1,
-            w->bi->pprev->phashBlock->data, &covered) || !covered)
-        return ua_ironwood_wait(w->next_h, "authenticated nullifier pre-state");
-    return ua_ironwood_wait(w->next_h, "full v6 authorization evidence");
+    if (w->next_h <= 0 || !w->bi || !w->bi->pprev || !w->bi->pprev->phashBlock ||
+        w->bi->pprev->nHeight != w->next_h - 1)
+        return false;
+    return nullifier_kv_ironwood_coverage_matches(w->db, w->ironwood_genesis,
+        w->next_h - 1, w->bi->pprev->phashBlock->data, &covered) && covered;
+}
+
+/* False when this block does not need v6 authorization, or every v6
+ * transaction authorized. True names the hold and does not open a session. */
+static bool ua_ironwood_auth_hold(struct ua_apply_work *w, const char **detail)
+{
+    if (!ua_ironwood_requires_auth(w->blk)) return false;
+    if (!ua_ironwood_parent_covered(w)) {
+        *detail = "authenticated nullifier pre-state";
+        return true;
+    }
+    *detail = ironwood_context_block_hold(w->blk, w->bi->pprev, g_lookup, g_lookup_user);
+    return *detail != NULL;
 }
 
 static const char *ua_unsupported_profile_detail(
@@ -698,6 +710,7 @@ static const char *ua_unsupported_profile_detail(
 static enum ua_apply_flow ua_prepare_ironwood(struct ua_apply_work *w, job_result_t *result)
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
+    const char *auth_detail = NULL;
     w->ironwood_active = false;
     if (!profile) return UA_APPLY_CONTINUE;
     enum utxo_ironwood_profile_route route = utxo_ironwood_profile_route(
@@ -715,8 +728,8 @@ static enum ua_apply_flow ua_prepare_ironwood(struct ua_apply_work *w, job_resul
         *result = JOB_FATAL;
     } else if (w->skip_crypto || replay_count_only_active()) {
         *result = ua_ironwood_wait(w->next_h, "full reducer validation mode");
-    } else if (ua_ironwood_requires_auth(w->blk)) {
-        *result = ua_ironwood_wait_auth(w);
+    } else if (ua_ironwood_auth_hold(w, &auth_detail)) {
+        *result = ua_ironwood_wait(w->next_h, auth_detail);
     } else {
         if (w->next_h == 0 && !ua_ironwood_nullifier_virgin(w)) {
             *result = ua_ironwood_wait(w->next_h, "virgin nullifier state");

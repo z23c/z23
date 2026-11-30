@@ -58,12 +58,16 @@ static struct zcl_result sapling_structural_check_sprout_overwintered(
         int n_height,
         int dos_level,
         struct domain_consensus_sapling_structural_failure *out_failure,
-        bool isSprout)
+        bool isSprout,
+        bool skip)
 {
     if (out_failure) {
         out_failure->reject_reason = NULL;
         out_failure->dos = 0;
     }
+
+    if (skip)
+        return ZCL_OK;
 
     if (isSprout && tx->overwintered)
         DOMAIN_SAP_FAIL(out_failure,
@@ -78,7 +82,8 @@ static struct zcl_result sapling_structural_check_sprout_overwintered(
 static struct zcl_result sapling_structural_check_sapling_versions(
         const struct transaction *tx,
         int dos_level,
-        struct domain_consensus_sapling_structural_failure *out_failure)
+        struct domain_consensus_sapling_structural_failure *out_failure,
+        bool skip_group_and_max)
 {
     if (out_failure) {
         out_failure->reject_reason = NULL;
@@ -92,7 +97,7 @@ static struct zcl_result sapling_structural_check_sapling_versions(
             "Sapling-version tx (version=%d) missing overwintered flag",
             (int)tx->version);
 
-    if (tx->overwintered &&
+    if (!skip_group_and_max && tx->overwintered &&
         tx->version_group_id != SAPLING_VERSION_GROUP_ID)
         DOMAIN_SAP_FAIL(out_failure,
             DOMAIN_CONSENSUS_SAPLING_STRUCTURAL_ERR_SAPLING_VERSION_GROUP_ID,
@@ -108,7 +113,8 @@ static struct zcl_result sapling_structural_check_sapling_versions(
             "overwintered tx version %d below SAPLING_MIN_TX_VERSION(%d)",
             (int)tx->version, SAPLING_MIN_TX_VERSION);
 
-    if (tx->overwintered && tx->version > SAPLING_MAX_TX_VERSION)
+    if (!skip_group_and_max && tx->overwintered &&
+        tx->version > SAPLING_MAX_TX_VERSION)
         DOMAIN_SAP_FAIL(out_failure,
             DOMAIN_CONSENSUS_SAPLING_STRUCTURAL_ERR_SAPLING_VERSION_TOO_HIGH,
             "bad-tx-sapling-version-too-high", 100,
@@ -179,12 +185,27 @@ static struct zcl_result sapling_structural_check_presapling_size(
     return ZCL_OK;
 }
 
-struct zcl_result domain_consensus_check_transaction_sapling_structural(
+static bool sapling_research_ironwood_v6(
+        const struct transaction *tx,
+        const struct consensus_params *params,
+        const struct consensus_params *rehearsal,
+        const struct consensus_params *release2)
+{
+    if (!tx || !params)
+        return false;
+    if (params != rehearsal && params != release2)
+        return false;
+    return tx->overwintered && tx->version == IRONWOOD_TX_VERSION &&
+           tx->version_group_id == IRONWOOD_VERSION_GROUP_ID;
+}
+
+static struct zcl_result sapling_structural_apply(
         const struct transaction *tx,
         const struct consensus_params *params,
         int n_height,
         int dos_level,
-        struct domain_consensus_sapling_structural_failure *out_failure)
+        struct domain_consensus_sapling_structural_failure *out_failure,
+        bool research_v6)
 {
     if (out_failure) {
         out_failure->reject_reason = NULL;
@@ -204,13 +225,13 @@ struct zcl_result domain_consensus_check_transaction_sapling_structural(
 
     /* ── Network upgrade version rules ──────────────────────── */
     struct zcl_result sprout = sapling_structural_check_sprout_overwintered(
-            tx, n_height, dos_level, out_failure, isSprout);
+            tx, n_height, dos_level, out_failure, isSprout, research_v6);
     if (!sprout.ok)
         return sprout;
 
     if (saplingActive) {
         struct zcl_result sap = sapling_structural_check_sapling_versions(
-                tx, dos_level, out_failure);
+                tx, dos_level, out_failure, research_v6);
         if (!sap.ok)
             return sap;
     } else if (overwinterActive) {
@@ -244,4 +265,29 @@ struct zcl_result domain_consensus_check_transaction_sapling_structural(
     /* ── Pre-Sapling serialized-size limit ──────────────────── */
     return sapling_structural_check_presapling_size(
             tx, out_failure, saplingActive);
+}
+
+struct zcl_result domain_consensus_check_transaction_sapling_structural(
+        const struct transaction *tx,
+        const struct consensus_params *params,
+        int n_height,
+        int dos_level,
+        struct domain_consensus_sapling_structural_failure *out_failure)
+{
+    return sapling_structural_apply(tx, params, n_height, dos_level,
+                                    out_failure, false);
+}
+
+struct zcl_result domain_consensus_check_transaction_sapling_structural_research(
+        const struct transaction *tx,
+        const struct consensus_params *params,
+        int n_height,
+        int dos_level,
+        struct domain_consensus_sapling_structural_failure *out_failure,
+        const struct consensus_params *rehearsal,
+        const struct consensus_params *release2)
+{
+    bool research_v6 = sapling_research_ironwood_v6(tx, params, rehearsal, release2);
+    return sapling_structural_apply(tx, params, n_height, dos_level,
+                                    out_failure, research_v6);
 }

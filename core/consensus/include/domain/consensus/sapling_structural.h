@@ -92,6 +92,21 @@ struct zcl_result domain_consensus_check_transaction_sapling_structural(
         int dos_level,
         struct domain_consensus_sapling_structural_failure *out_failure);
 
+/* Same checks. When `params` is the rehearsal or Release 2 consensus
+ * object and the transaction is overwintered v6 with
+ * IRONWOOD_VERSION_GROUP_ID, skip only tx-overwinter-not-active, the
+ * Sapling version-group mismatch, and the Sapling version maximum.
+ * A copied params object does not match. This function does not call
+ * chain_params_get(). */
+struct zcl_result domain_consensus_check_transaction_sapling_structural_research(
+        const struct transaction *tx,
+        const struct consensus_params *params,
+        int n_height,
+        int dos_level,
+        struct domain_consensus_sapling_structural_failure *out_failure,
+        const struct consensus_params *rehearsal,
+        const struct consensus_params *release2);
+
 /* Error codes used by domain/consensus/sapling_structural.{c,h}.
  * Stable across builds; new codes are appended. Returned via
  * zcl_result.code.

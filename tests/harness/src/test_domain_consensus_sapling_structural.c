@@ -26,6 +26,7 @@
  * with main_constants.h. Mirror the constants we need locally. */
 #include "consensus/validation.h"
 #include "consensus/params.h"
+#include "chain/chainparams.h"
 #include "primitives/transaction.h"
 #include "core/amount.h"
 #include "core/uint256.h"
@@ -490,6 +491,134 @@ static int dcs_check_activation_boundaries(struct consensus_params cp)
     return failures;
 }
 
+/* The installed research profile objects, by pointer. A missing profile
+ * is not a match. */
+static bool dcs_research_consensus(const struct consensus_params **rc,
+                                   const struct consensus_params **r2)
+{
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *release2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    if (!rehearsal || !rehearsal->chain || !release2 || !release2->chain)
+        return false;
+    *rc = &rehearsal->chain->consensus;
+    *r2 = &release2->chain->consensus;
+    return true;
+}
+
+static void dcs_mark_ironwood_v6(struct transaction *tx)
+{
+    build_sprout_tx(tx);
+    tx->overwintered = true;
+    tx->version = IRONWOOD_TX_VERSION;
+    tx->version_group_id = IRONWOOD_VERSION_GROUP_ID;
+    tx->expiry_height = 500000;
+}
+
+/* Rehearsal pointer identity skips tx-overwinter-not-active for v6 only. */
+static int dcs_check_rehearsal_v6(const struct consensus_params *rc,
+                                  const struct consensus_params *r2)
+{
+    int failures = 0;
+    struct transaction tx;
+    dcs_mark_ironwood_v6(&tx);
+
+    struct domain_verdict strict = run_domain(&tx, rc, 1, 100);
+    DCS_CHECK("rehearsal public check: tx-overwinter-not-active",
+              !strict.ok && strict.reason &&
+              strcmp(strict.reason, "tx-overwinter-not-active") == 0);
+
+    struct domain_consensus_sapling_structural_failure f = {0};
+    struct zcl_result allowed =
+        domain_consensus_check_transaction_sapling_structural_research(
+            &tx, rc, 1, 100, &f, rc, r2);
+    DCS_CHECK("rehearsal object: research sibling accepts v6", allowed.ok);
+
+    struct consensus_params copy = *rc;
+    struct zcl_result copied =
+        domain_consensus_check_transaction_sapling_structural_research(
+            &tx, &copy, 1, 100, &f, rc, r2);
+    DCS_CHECK("copied rehearsal consensus: still tx-overwinter-not-active",
+              !copied.ok && f.reject_reason &&
+              strcmp(f.reject_reason, "tx-overwinter-not-active") == 0);
+
+    struct validation_state st;
+    validation_state_init(&st);
+    DCS_CHECK("contextual check on the rehearsal object accepts v6",
+              contextual_check_transaction(&tx, &st, rc, 1, 100));
+    validation_state_init(&st);
+    bool copy_rejected = !contextual_check_transaction(&tx, &st, &copy, 1, 100);
+    DCS_CHECK("contextual check on a copied consensus rejects",
+              copy_rejected &&
+              strcmp(st.reject_reason, "tx-overwinter-not-active") == 0);
+
+    struct transaction sprout;
+    build_sprout_tx(&sprout);
+    sprout.overwintered = true;
+    sprout.version = OVERWINTER_MIN_TX_VERSION;
+    sprout.version_group_id = OVERWINTER_VERSION_GROUP_ID;
+    struct zcl_result not_v6 =
+        domain_consensus_check_transaction_sapling_structural_research(
+            &sprout, rc, 1, 100, &f, rc, r2);
+    DCS_CHECK("rehearsal overwinter v3 stays tx-overwinter-not-active",
+              !not_v6.ok && f.reject_reason &&
+              strcmp(f.reject_reason, "tx-overwinter-not-active") == 0);
+
+    transaction_free(&tx);
+    transaction_free(&sprout);
+    return failures;
+}
+
+/* Release 2 pointer identity skips the Sapling group and version maximum. */
+static int dcs_check_release2_v6(const struct consensus_params *rc,
+                                 const struct consensus_params *r2)
+{
+    int failures = 0;
+    struct transaction tx;
+    dcs_mark_ironwood_v6(&tx);
+    struct domain_consensus_sapling_structural_failure f = {0};
+
+    struct domain_verdict rel_strict = run_domain(&tx, r2, 1, 100);
+    DCS_CHECK("release2 public check: bad-sapling-tx-version-group-id",
+              !rel_strict.ok && rel_strict.reason &&
+              strcmp(rel_strict.reason, "bad-sapling-tx-version-group-id") == 0);
+    struct zcl_result rel_ok =
+        domain_consensus_check_transaction_sapling_structural_research(
+            &tx, r2, 1, 100, &f, rc, r2);
+    DCS_CHECK("release2 object: research sibling accepts v6", rel_ok.ok);
+    struct consensus_params copy2 = *r2;
+    struct zcl_result rel_copy =
+        domain_consensus_check_transaction_sapling_structural_research(
+            &tx, &copy2, 1, 100, &f, rc, r2);
+    DCS_CHECK("copied release2 consensus: still bad-sapling-tx-version-group-id",
+              !rel_copy.ok && f.reject_reason &&
+              strcmp(f.reject_reason, "bad-sapling-tx-version-group-id") == 0);
+    struct validation_state st;
+    validation_state_init(&st);
+    DCS_CHECK("contextual check on the release2 object accepts v6",
+              contextual_check_transaction(&tx, &st, r2, 1, 100));
+
+    transaction_free(&tx);
+    return failures;
+}
+
+/* Pointer identity, not a copied consensus object, skips the three
+ * research-v6 version rules. The public function stays strict. */
+static int dcs_check_research_ironwood(void)
+{
+    int failures = 0;
+    const struct consensus_params *rc = NULL;
+    const struct consensus_params *r2 = NULL;
+    bool ready = dcs_research_consensus(&rc, &r2);
+    DCS_CHECK("research profiles are installed", ready);
+    if (!ready)
+        return failures;
+    failures += dcs_check_rehearsal_v6(rc, r2);
+    failures += dcs_check_release2_v6(rc, r2);
+    return failures;
+}
+
 int test_domain_consensus_sapling_structural(void)
 {
     int failures = 0;
@@ -501,6 +630,7 @@ int test_domain_consensus_sapling_structural(void)
     failures += dcs_check_overwinter_active(cp);
     failures += dcs_check_sapling_active(cp);
     failures += dcs_check_activation_boundaries(cp);
+    failures += dcs_check_research_ironwood();
 
     return failures;
 }

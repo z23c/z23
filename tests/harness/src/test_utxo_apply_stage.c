@@ -7,6 +7,7 @@
 #include "test/block_fixtures.h"
 #include "transaction_v6_ironwood_fixture.h"
 
+#include "base/hex.h"
 #include "bloom/merkle.h"
 #include "chain/chain.h"
 #include "chain/chainparams.h"
@@ -98,6 +99,10 @@ struct synth_chain_uv {
     int                 v6_metadata_fault_height;
     int                 v6_metadata_fault_tx;
     bool                v6_metadata_wrong_group;
+    bool                funded_on;
+    struct uint256      funded_txid;
+    int64_t             funded_value;
+    uint8_t             funded_script[25];
     enum uv_fail_kind   fail_kind;
 };
 
@@ -342,6 +347,14 @@ static bool fake_lookup(const struct uint256 *txid, uint32_t vout,
     struct synth_chain_uv *sc = user;
     memset(out, 0, sizeof(*out));
     if (!sc) return true;
+    if (sc->funded_on && vout == 0 && uint256_eq(txid, &sc->funded_txid)) {
+        out->found = true;
+        out->value = sc->funded_value;
+        out->is_coinbase = true;
+        out->script_len = sizeof sc->funded_script;
+        memcpy(out->script, sc->funded_script, sizeof sc->funded_script);
+        return true;
+    }
     if (sc->fail_kind == UV_FAIL_COLLISION &&
         uint256_eq(txid, &sc->bodies[1].vtx[1].hash) && vout == 0) {
         out->found = true;
@@ -2821,7 +2834,7 @@ static bool uv_read_v6(struct transaction *tx, const char *path, size_t size)
     return ok;
 }
 
-/* The stage intentionally holds v6 until hash-bound authorization exists. */
+/* The stage holds v6 until parent coverage and checked authorization agree. */
 static bool uv_install_reward(struct synth_chain_uv *sc, sqlite3 *db, int h)
 {
     struct block *b = &sc->bodies[h];
@@ -2944,6 +2957,86 @@ static int uv_ironwood_nonvirgin_coin_cases(void)
     return failures;
 }
 
+static int uv_ironwood_hold_auth_gap(sqlite3 *db, struct synth_chain_uv *sc)
+{
+    int failures = 0;
+    UV_CHECK("ironwood hold: apply genesis and parent", utxo_apply_stage_drain(2) == 2 && uv_pool_total(db,1,0));
+    UV_CHECK("ironwood hold: install genuine v6 reward", uv_install_reward(sc, db, 2));
+    UV_CHECK("ironwood hold: real v6 waits for authorization", utxo_apply_stage_drain(10) == 0 && utxo_apply_stage_cursor() == 2 && blocker_exists("utxo_apply.ironwood") && uv_ironwood_hold_reason("full v6 authorization evidence"));
+    UV_CHECK("ironwood hold: no v6 pool row committed", uv_pool_absent(db,2));
+    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    UV_CHECK("ironwood hold: replace with wrong-parent coverage", profile &&
+        exec_sql(db,"BEGIN IMMEDIATE") && nullifier_kv_ironwood_coverage_write_in_tx(db,
+            profile->chain->consensus.hashGenesisBlock.data,1,sc->hashes[0].data) && exec_sql(db,"COMMIT"));
+    blocker_clear("utxo_apply.ironwood");
+    UV_CHECK("ironwood hold: wrong-parent coverage remains idle",
+        utxo_apply_stage_drain(10) == 0 && utxo_apply_stage_cursor() == 2 &&
+        uv_ironwood_hold_reason("authenticated nullifier pre-state"));
+    return failures;
+}
+
+static int uv_ironwood_hold_missing_coverage(sqlite3 *db, struct synth_chain_uv *sc)
+{
+    int failures = 0;
+    const struct chain_research_descriptor *profile =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    UV_CHECK("ironwood hold: remove coverage", exec_sql(db,"BEGIN IMMEDIATE") &&
+        nullifier_kv_ironwood_coverage_invalidate_in_tx(db) && exec_sql(db,"COMMIT"));
+    blocker_clear("utxo_apply.ironwood");
+    UV_CHECK("ironwood hold: missing coverage remains idle", utxo_apply_stage_drain(10) == 0 &&
+        utxo_apply_stage_cursor() == 2 && uv_ironwood_hold_reason("authenticated nullifier pre-state"));
+    UV_CHECK("ironwood hold: restore parent coverage", profile &&
+        exec_sql(db, "BEGIN IMMEDIATE") && nullifier_kv_ironwood_coverage_write_in_tx(db,
+            profile->chain->consensus.hashGenesisBlock.data, 1, sc->hashes[1].data) &&
+        exec_sql(db, "COMMIT") && uv_ironwood_coverage(db, 1, &sc->hashes[1], true));
+    return failures;
+}
+
+static int uv_ironwood_hold_sprout(struct synth_chain_uv *sc)
+{
+    int failures = 0;
+    struct transaction *v6 = &sc->bodies[2].vtx[1];
+    v6->v_joinsplit = zcl_calloc(1, sizeof *v6->v_joinsplit, "uv sprout");
+    v6->num_joinsplit = v6->v_joinsplit ? 1 : 0;
+    blocker_clear("utxo_apply.ironwood");
+    UV_CHECK("ironwood hold: sprout stays unauthorized", v6->v_joinsplit &&
+        utxo_apply_stage_drain(10) == 0 && utxo_apply_stage_cursor() == 2 &&
+        uv_ironwood_hold_reason("sprout migration authorization"));
+    v6->num_joinsplit = 0;
+    free(v6->v_joinsplit);
+    v6->v_joinsplit = NULL;
+    return failures;
+}
+
+static bool uv_ironwood_left_auth_hold(bool progressed, bool history)
+{
+    return !blocker_exists("utxo_apply.fatal_store") &&
+        !uv_ironwood_hold_reason("full v6 authorization evidence") &&
+        !uv_ironwood_hold_reason("authenticated nullifier pre-state") &&
+        !uv_ironwood_hold_reason("sprout migration authorization") &&
+        (progressed || history);
+}
+
+static int uv_ironwood_hold_funded(struct synth_chain_uv *sc)
+{
+    int failures = 0;
+    UV_CHECK("ironwood auth: fund reward prevout",
+        zcl_hex_decode("e46d7568c0973fff0d0bb1daaf9fcb4ff98e2f91d2e253e9e40d772d5a5223b9",
+            sc->funded_txid.data, 32) &&
+        zcl_hex_decode("76a91479b000887626b294a914501a4cd226b58b23598388ac",
+            sc->funded_script, sizeof sc->funded_script));
+    sc->funded_value = 1250000000;
+    sc->funded_on = true;
+    blocker_clear("utxo_apply.ironwood");
+    int applied = utxo_apply_stage_drain(10);
+    bool progressed = applied == 1 && utxo_apply_stage_cursor() == 3;
+    bool history = applied == 0 && utxo_apply_stage_cursor() == 2 &&
+        uv_ironwood_hold_reason("authenticated checkpoint history");
+    UV_CHECK("ironwood auth: funded reward leaves the auth hold",
+        uv_ironwood_left_auth_hold(progressed, history));
+    return failures;
+}
+
 static int uv_ironwood_reject_status_cases(void)
 {
     int failures = 0;
@@ -2951,23 +3044,10 @@ static int uv_ironwood_reject_status_cases(void)
     char dir[256]; struct main_state ms; struct synth_chain_uv sc;
     UV_CHECK("ironwood hold: setup with pinned genesis", uv_setup("iw_auth_hold", 3, UV_FAIL_NONE, -1, dir, sizeof(dir), &ms, &sc) == 0);
     sqlite3 *db = progress_store_db();
-    UV_CHECK("ironwood hold: apply genesis and parent", utxo_apply_stage_drain(2) == 2 && uv_pool_total(db,1,0));
-    UV_CHECK("ironwood hold: install genuine v6 reward", uv_install_reward(&sc, db, 2));
-    UV_CHECK("ironwood hold: real v6 waits for authorization", utxo_apply_stage_drain(10) == 0 && utxo_apply_stage_cursor() == 2 && blocker_exists("utxo_apply.ironwood"));
-    UV_CHECK("ironwood hold: no v6 pool row committed", uv_pool_absent(db,2));
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    UV_CHECK("ironwood hold: replace with wrong-parent coverage", profile &&
-        exec_sql(db,"BEGIN IMMEDIATE") && nullifier_kv_ironwood_coverage_write_in_tx(db,
-            profile->chain->consensus.hashGenesisBlock.data,1,sc.hashes[0].data) && exec_sql(db,"COMMIT"));
-    blocker_clear("utxo_apply.ironwood");
-    UV_CHECK("ironwood hold: wrong-parent coverage remains idle",
-        utxo_apply_stage_drain(10) == 0 && utxo_apply_stage_cursor() == 2 &&
-        uv_ironwood_hold_reason("authenticated nullifier pre-state"));
-    UV_CHECK("ironwood hold: remove coverage", exec_sql(db,"BEGIN IMMEDIATE") &&
-        nullifier_kv_ironwood_coverage_invalidate_in_tx(db) && exec_sql(db,"COMMIT"));
-    blocker_clear("utxo_apply.ironwood");
-    UV_CHECK("ironwood hold: missing coverage remains idle", utxo_apply_stage_drain(10) == 0 &&
-        utxo_apply_stage_cursor() == 2 && uv_ironwood_hold_reason("authenticated nullifier pre-state"));
+    failures += uv_ironwood_hold_auth_gap(db, &sc);
+    failures += uv_ironwood_hold_missing_coverage(db, &sc);
+    failures += uv_ironwood_hold_sprout(&sc);
+    failures += uv_ironwood_hold_funded(&sc);
     uv_teardown(dir,&ms,&sc);
     chain_params_select(CHAIN_REGTEST);
     return failures;
@@ -2994,8 +3074,8 @@ static int uv_ironwood_negative_parent_cases(void)
     return failures;
 }
 
-/* Exercise real decoded v6 values through the enforcing component directly:
- * full stage admission remains held until v6 authorization is wired. */
+/* Exercise real decoded v6 values through the turnstile component directly.
+ * This call is not stage admission. */
 static bool uv_turnstile_v6_step(sqlite3 *db, const char *path, size_t size,
                                   int height, int64_t expected, bool accept)
 {

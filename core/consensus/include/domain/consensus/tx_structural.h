@@ -107,6 +107,15 @@ struct zcl_result domain_consensus_check_transaction_structural(
         enum domain_tx_check_context ctx,
         struct domain_consensus_tx_structural_failure *out_failure);
 
+/* Same checks, plus one explicit allow: an overwintered v6 transaction
+ * whose version group is IRONWOOD_VERSION_GROUP_ID. Every other group
+ * still fails. This function does not read the selected chain. Callers
+ * pass it only after proving the chain object is a research profile. */
+struct zcl_result domain_consensus_check_transaction_structural_research(
+        const struct transaction *tx,
+        enum domain_tx_check_context ctx,
+        struct domain_consensus_tx_structural_failure *out_failure);
+
 /* Error codes used by domain/consensus/tx_structural.{c,h}. Stable
  * across builds; new codes are appended. Returned via zcl_result.code.
  *

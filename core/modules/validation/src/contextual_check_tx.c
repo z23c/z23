@@ -11,6 +11,7 @@
  * Sapling Groth16 proofs, Sprout proofs, binding signatures. */
 
 #include "validation/contextual_check_tx.h"
+#include "chain/chainparams.h"
 #include "consensus/consensus.h"
 #include "consensus/upgrades.h"
 #include "domain/consensus/sapling_structural.h"
@@ -78,10 +79,19 @@ static bool contextual_check_sapling_structural(
      * REJECT_IF/REJECT_IF_DOS expansion exactly: each macro called
      * validation_state_dos(state, dos, false, REJECT_INVALID, reason,
      * false, NULL). */
+    const struct chain_research_descriptor *rehearsal =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
+    const struct chain_research_descriptor *release2 =
+        chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+    const struct consensus_params *rehearsal_consensus =
+        rehearsal && rehearsal->chain ? &rehearsal->chain->consensus : NULL;
+    const struct consensus_params *release2_consensus =
+        release2 && release2->chain ? &release2->chain->consensus : NULL;
     struct domain_consensus_sapling_structural_failure f = {0};
     struct zcl_result r =
-        domain_consensus_check_transaction_sapling_structural(
-            tx, params, nHeight, dosLevel, &f);
+        domain_consensus_check_transaction_sapling_structural_research(
+            tx, params, nHeight, dosLevel, &f,
+            rehearsal_consensus, release2_consensus);
     if (!r.ok) {
         const char *reason = f.reject_reason ? f.reject_reason : "";
         return validation_state_dos(state, f.dos, false, REJECT_INVALID,

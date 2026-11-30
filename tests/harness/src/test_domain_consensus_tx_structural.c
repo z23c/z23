@@ -483,6 +483,62 @@ static int check_overwinter_and_value_balance_shapes(void)
     return failures;
 }
 
+/* The public structural check still rejects an Ironwood v6 group. The
+ * research sibling admits that one shape and no other unknown group. */
+static int check_research_v6_group(void)
+{
+    int failures = 0;
+    struct transaction tx;
+    build_simple_tx(&tx, 1, 1, 1 * COIN);
+    tx.overwintered = true;
+    tx.version = IRONWOOD_TX_VERSION;
+    tx.version_group_id = IRONWOOD_VERSION_GROUP_ID;
+    tx.expiry_height = 0;
+
+    struct domain_verdict pub = run_domain(&tx);
+    struct legacy_verdict leg = run_legacy(&tx);
+    DCS_CHECK("v6 ironwood group: public rejects version-group-id",
+              !pub.ok && pub.reason &&
+              strcmp(pub.reason, "bad-tx-version-group-id") == 0);
+    DCS_CHECK("v6 ironwood group: legacy wrapper agrees",
+              verdicts_match(&pub, &leg));
+
+    struct domain_consensus_tx_structural_failure f = {0};
+    struct zcl_result allowed =
+        domain_consensus_check_transaction_structural_research(
+            &tx, DOMAIN_TX_CTX_STANDALONE, &f);
+    DCS_CHECK("v6 ironwood group: research sibling accepts", allowed.ok);
+
+    tx.version = OVERWINTER_MIN_TX_VERSION;
+    struct zcl_result not_v6 =
+        domain_consensus_check_transaction_structural_research(
+            &tx, DOMAIN_TX_CTX_STANDALONE, &f);
+    DCS_CHECK("ironwood group below v6: research sibling rejects",
+              !not_v6.ok && f.reject_reason &&
+              strcmp(f.reject_reason, "bad-tx-version-group-id") == 0);
+
+    tx.version = IRONWOOD_TX_VERSION;
+    tx.version_group_id = 0xDEADBEEFu;
+    struct zcl_result other =
+        domain_consensus_check_transaction_structural_research(
+            &tx, DOMAIN_TX_CTX_STANDALONE, &f);
+    DCS_CHECK("unknown group: research sibling still rejects",
+              !other.ok && f.reject_reason &&
+              strcmp(f.reject_reason, "bad-tx-version-group-id") == 0);
+
+    tx.version_group_id = IRONWOOD_VERSION_GROUP_ID;
+    tx.expiry_height = TX_EXPIRY_HEIGHT_THRESHOLD;
+    struct zcl_result expiry =
+        domain_consensus_check_transaction_structural_research(
+            &tx, DOMAIN_TX_CTX_STANDALONE, &f);
+    DCS_CHECK("v6 ironwood expiry: research sibling rejects",
+              !expiry.ok && f.reject_reason &&
+              strcmp(f.reject_reason, "bad-tx-expiry-height-too-high") == 0);
+
+    transaction_free(&tx);
+    return failures;
+}
+
 /* Build a 1-in/11-out tx and converge the 11th output's script size
  * until the tx serializes to EXACTLY the 102000 cap. */
 static int build_tx_pinned_at_sapling_size_cap(struct transaction *tx)
@@ -707,6 +763,7 @@ int test_domain_consensus_tx_structural(void)
     failures += check_duplicate_and_coinbase_shapes();
     failures += check_prevout_and_version_shapes();
     failures += check_overwinter_and_value_balance_shapes();
+    failures += check_research_v6_group();
 
     /* --- shape: tx serialize-size boundary (MAX_TX_SIZE_AFTER_SAPLING) ---
      * zclassicd rejects GetSerializeSize(tx) > 102000 as "bad-txns-oversize"
