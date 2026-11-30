@@ -25,12 +25,17 @@ before removal; dirty and locked worktrees are preserved.
 
 ## How a worker session starts
 
-Read [`../../AGENTS.md`](../../AGENTS.md), select authorized work under its
-fleet priorities and consult relevant scoped references, then inspect `pwd` and
-`git worktree list --porcelain` before following the compact [`agent-protocol.md`](../agent/agent-protocol.md).
-The assignment owns a disjoint surface and returns an immutable commit
-identity; branch and directory suffixes are optional labels, not evidence or
-permanent inventory.
+Not a second queue. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Procedure is
+[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time.
+The work order is the [Now list](./FORWARD_PLAN.md#now). Parallel-worker
+mechanics are [`../agent/agent-protocol.md`](../agent/agent-protocol.md).
+Inspect `pwd` and `git worktree list --porcelain` before editing. The
+assignment owns a disjoint surface and returns an immutable commit
+identity. Branch and directory names are labels, not evidence.
+[`../commons/FRAMEWORK.md`](../commons/FRAMEWORK.md) is the architecture
+reference; its debt inventory is not a priority queue.
 
 ## Index — one line per file, annotated
 
@@ -138,26 +143,6 @@ Two kinds come back, and only one is a defect:
 
 Run the check before deleting, and repoint or drop the citation in the same
 commit — retiring a doc is not finished until its callers are gone too.
-
-## Active control documents
-
-- **Current work:** the [Now list in `FORWARD_PLAN.md`](./FORWARD_PLAN.md#now) is the work order and
-  [`FLEET_SCORECARD.md`](./FLEET_SCORECARD.md) owns current A+ completion bars.
-  The rest of `FORWARD_PLAN.md` and other PLAN/LIVE records supply
-  scoped context and procedures under that order.
-- **Session entrypoint:** [`../../AGENTS.md`](../../AGENTS.md), then
-  [`FORWARD_PLAN.md`](./FORWARD_PLAN.md).
-- **Maintainer-host live state only:** [`../agent/HANDOFF.md`](../agent/HANDOFF.md); never
-  use it to choose ordinary development work.
-- **Architecture reference:** [`FRAMEWORK.md`](../commons/FRAMEWORK.md); its scoped
-  debt inventory is not a priority queue.
-- **Worker protocol:** [`agent-protocol.md`](../agent/agent-protocol.md).
-
-## Worker protocol
-
-Parallel-worker mechanics are adapted in
-[`agent-protocol.md`](../agent/agent-protocol.md); project authority, integration, and
-completion remain defined by `AGENTS.md` and `docs/dev/DEVELOPING.md`.
 
 ## Late-indexed records
 
