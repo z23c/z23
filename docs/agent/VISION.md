@@ -108,8 +108,7 @@ node, not only inside a checkout.
 ## Where this stands
 
 Not the agent start. The contract is [`../../AGENTS.md`](../../AGENTS.md).
-The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
-verify, review, land. The work order is
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md). The work order is
 [`../work/FORWARD_PLAN.md`](../work/FORWARD_PLAN.md). Lab procedure is
 [`../dev/LAB.md`](../dev/LAB.md). `plugin.call` and `lab.promote` are
 current leaves. Completion rate and tokens per card are not measured.
