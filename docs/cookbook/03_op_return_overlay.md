@@ -18,13 +18,13 @@ same shape a "register a name and pay a fee" transaction uses.
 
 ## Build / run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/03_op_return_overlay
+make -j8 -C docs/examples run-03_op_return_overlay
 ```
 
-(If `examples/` has no `Makefile` yet in your checkout, compile directly:
-`cc -std=c23 -O2 <the -I flags from the root Makefile's CFLAGS> \
-docs/examples/03_op_return_overlay.c -o /tmp/03_op_return_overlay <link objects>`.)
+The examples harness uses the root build flags and test object tree.
 
 ## Expected output sketch
 

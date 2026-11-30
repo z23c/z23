@@ -2,30 +2,14 @@
 
 # Quality and measurement
 
-Simulators, chaos harnesses, benchmarks, acceptance gates and transaction laboratories that measure Z23 reliability and speed.
+Start with [MVP acceptance](MVP.md), its [CI checks](mvp-ci-map.md) and the [read-only live probe](mvp-live-gate.md).
 
-| Document | Purpose |
+| Task | References |
 |---|---|
-| [CHAOS_HARNESS.md](./CHAOS_HARNESS.md) | the two chaos and kill harnesses |
-| [SIMULATOR.md](./SIMULATOR.md) | deterministic simulator surface and action coverage |
-| [SIMULATOR_TXNS.md](./SIMULATOR_TXNS.md) | transparent-transaction toolkit for simnet tests |
-| [SIMNET_PERF.md](./SIMNET_PERF.md) | deterministic simulation performance |
-| [SIM_DETERMINISM.md](./SIM_DETERMINISM.md) | in-memory simulation network reference |
-| [io-harness-design.md](./io-harness-design.md) | simnet_wire adversarial network-IO harness |
-| [USER_BENCHMARKS.md](./USER_BENCHMARKS.md) | user-facing measurement specification |
-| [BENCHMARKS_LOG.md](./BENCHMARKS_LOG.md) | append-only measured benchmark ledger |
-| [NEON_CRYPTO_MATRIX.md](./NEON_CRYPTO_MATRIX.md) | per-crypto-family x86-64 and arm64 tier matrix |
-| [GROTH16-SPEND-PARITY.md](./GROTH16-SPEND-PARITY.md) | Sapling spend-circuit differential parity scoreboard |
-| [stopwatch-gates.md](./stopwatch-gates.md) | wall-clock stopwatch gates |
-| [mvp-ci-map.md](./mvp-ci-map.md) | each MVP criterion mapped to its CI check |
-| [mvp-live-gate.md](./mvp-live-gate.md) | read-only live-node MVP probe |
-| [TRANSACTION_LAB.md](./TRANSACTION_LAB.md) | transaction laboratory notebook |
-| [TRANSACTION_MICRO_LAB.md](./TRANSACTION_MICRO_LAB.md) | owner-gated 100-transaction demonstration runbook |
-| [LIVE_TRANSACTION_DEMONSTRATIONS.md](./LIVE_TRANSACTION_DEMONSTRATIONS.md) | which transaction shapes are demonstrated live |
-| [transaction-lab-events.jsonl](./transaction-lab-events.jsonl) | event ledger backing TRANSACTION_LAB |
-| [transaction-micro-lab-events.jsonl](./transaction-micro-lab-events.jsonl) | event ledger backing TRANSACTION_MICRO_LAB |
-| [CODE_FEARLESSLY.md](./CODE_FEARLESSLY.md) | why safe change depends on the environment |
+| Write a simulation | [Simulator actions](SIMULATOR.md), [determinism](SIM_DETERMINISM.md), [transparent transactions](SIMULATOR_TXNS.md) |
+| Exercise failures | [Chaos and kill harnesses](CHAOS_HARNESS.md), [network I/O harness](io-harness-design.md) |
+| Measure performance | [User benchmarks](USER_BENCHMARKS.md), [results ledger](BENCHMARKS_LOG.md), [simnet performance](SIMNET_PERF.md), [stopwatch gates](stopwatch-gates.md) |
+| Check cryptography | [CPU tier matrix](NEON_CRYPTO_MATRIX.md), [Sapling spend parity](GROTH16-SPEND-PARITY.md) |
+| Trace a transaction demonstration | [Live coverage](LIVE_TRANSACTION_DEMONSTRATIONS.md), [lab notebook](TRANSACTION_LAB.md) and [events](transaction-lab-events.jsonl), [owner-gated micro lab](TRANSACTION_MICRO_LAB.md) and [events](transaction-micro-lab-events.jsonl) |
 
-## Also in this directory
-
-- [`MVP.md`](./MVP.md): z23 — MVP target
+See [development safeguards](CODE_FEARLESSLY.md) for the working environment.

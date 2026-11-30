@@ -16,8 +16,10 @@ produced built alone, not just moved a tip pointer.
 
 ## Build and run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/07_cluster_reorg
+make -j8 -C docs/examples run-07_cluster_reorg
 ```
 
 Deterministic: seeded with a fixed `uint64_t` (`CLUSTER_SEED =

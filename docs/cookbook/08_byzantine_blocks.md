@@ -15,13 +15,11 @@ anything.
 
 ## Build and run
 
-```bash
-make -C examples && ./examples/bin/08_byzantine_blocks
-```
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
 
-(If your `examples/` build harness is not yet wired for this file, it
-compiles standalone with the library's public headers; see "Key APIs" below
-for the include list an ad hoc build needs.)
+```bash
+make -j8 -C docs/examples run-08_byzantine_blocks
+```
 
 ## Expected output sketch
 

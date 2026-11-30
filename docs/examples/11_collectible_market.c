@@ -8,11 +8,11 @@
  * This is the executable design doc for z23's commerce stack: mint a
  * one-of-one digital collectible, claim a permanent on-chain storefront
  * identity for it, and sell it two different ways — once with a plain
- * direct payment, once through a trustless HTLC escrow. Every primitive here
+ * direct payment, once through HTLC-shaped transactions. Every primitive here
  * is a real node primitive (`slp_build_*`, `znam_build_*`, `htlc_build_*`),
  * driven through the real `connect_block()` consensus path via `simnet`
- * (engine/modules/sim/include/sim/simnet.h) — no disk, no real PoW, no live funds, but
- * genuine consensus validation and genuine projection folding, exactly like
+ * (engine/modules/sim/include/sim/simnet.h) — no real PoW or live funds; script checks are skipped, but
+ * selected validation and projection folding are exercised, exactly like
  * examples 04 (ZSLP), 05 (ZNAM), and 06 (HTLC) this file builds on.
  *
  * THE STORY
@@ -31,7 +31,7 @@
  *  3. SALE PATH A — DIRECT: buyer pays the asking price to the seller, and
  *     the SAME block carries the ZSLP SEND that hands deed #1 to the buyer.
  *     Provenance (GENESIS -> SEND) is readable from the chain alone.
- *  4. SALE PATH B — TRUSTLESS ESCROW: an HTLC (core/modules/script/include/script/
+ *  4. SALE PATH B — SIMULATED ESCROW: an HTLC (core/modules/script/include/script/
  *     htlc.h) composes directly with ZSLP — the escrowed coin's scriptPubKey
  *     is a P2SH HTLC instead of a plain P2PKH, but it still carries an
  *     SLP-tagged OP_RETURN, so the token's provenance chain runs straight
@@ -39,11 +39,9 @@
  *     who reveals the secret (recovered afterward via
  *     `htlc_extract_secret`, the same step a real cross-chain counterparty
  *     performs). Deed #3 is escrowed for a sale that never completes: the
- *     CLTV timeout passes and the seller REFUNDS it back to themselves —
- *     provably, not just "nothing happened."
+ *     the transaction locktime passes and the simulated refund is recorded.
  *  5. Closing block: what every step here maps to in the production node —
- *     RPCs, native commands, and the one real gap (Market's on-chain settlement
- *     glue), named plainly rather than glossed over.
+ *     RPCs and native commands. This simulation does not prove live settlement.
  *
  * MENTAL MODEL
  * ------------
@@ -53,9 +51,8 @@
  * ownership, contract settlement — is added by two things stacked on top of
  * plain consensus-valid transactions: (a) a read-side PROJECTION
  * (`explorer_index_apply_slp` / `explorer_index_block` -> `apply_znam`) that
- * folds parsed OP_RETURNs into queryable SQLite tables, and (b) the script
- * interpreter's own opcodes (OP_SHA256/OP_CHECKLOCKTIMEVERIFY) for the HTLC
- * contract's actual spending rules. Nothing here is sim-only magic — every
+ * folds parsed OP_RETURNs into queryable SQLite tables, and (b) the script interpreter for the HTLC spending rules.
+ * This fixture skips script verification, so it does not test those rules. Every
  * builder/parser called is the exact function a live node links.
  *
  * ONE DELIBERATE NON-DETERMINISM: like example 06, the HTLC secrets are
@@ -63,8 +60,7 @@
  * the real OS CSPRNG (`GetRandBytes`), not the seed tape's mockable RNG
  * hook — genuine cryptographic secret material must never be routed through
  * a replayable test hook, even in a demo. So the two secret values differ on
- * every run; every height, fee, size, hash, and projection row around them
- * is still byte-for-byte deterministic.
+ * every run; derived transaction hashes and projection values may differ.
  *
  * Ground truth this file was built from: docs/examples/04_zslp_token.c,
  * docs/examples/05_znam_names.c, docs/examples/06_htlc_swap.c,
@@ -601,7 +597,7 @@ static void sell_deed_via_escrow(struct simnet *sim, struct node_db *db,
                                  const struct uint256 *token_id,
                                  const struct uint256 *holder_txid)
 {
-    printf("\n[4/6] sale path B (trustless escrow), leg 1: lock deed #2 "
+    printf("\n[4/6] sale path B (simulated escrow), leg 1: lock deed #2 "
           "behind an HTLC, then the collector redeems it with the "
           "secret...\n");
 
@@ -691,7 +687,7 @@ static void refund_deed_after_timeout(struct simnet *sim, struct node_db *db,
                                       const struct uint256 *token_id,
                                       const struct uint256 *holder_txid)
 {
-    printf("\n[5/6] sale path B (trustless escrow), leg 2: a listing for "
+    printf("\n[5/6] sale path B (simulated escrow), leg 2: a listing for "
           "deed #3 never completes — after the CLTV timeout, the seller "
           "refunds it back to themselves...\n");
 
@@ -776,7 +772,7 @@ static void refund_deed_after_timeout(struct simnet *sim, struct node_db *db,
 int main(void)
 {
     printf("=== 11_collectible_market: mint -> claim a storefront -> sell "
-          "direct -> sell through trustless escrow ===\n\n");
+          "direct -> sell through simulated escrow ===\n\n");
 
     /* Fixed seed => byte-identical HTLC-adjacent chain mechanics (heights,
      * fees, tx sizes) on every run — the "every bug is a 64-bit seed"
@@ -877,11 +873,9 @@ int main(void)
           "      - Escrow sale:       swap_initiate / swap_participate RPCs "
           "(engine/controllers/src/swap_controller.c, native swap "
           "tool) build the same htlc_build_script contract this example "
-          "built by hand; there is still no node-broadcast redeem/refund/"
-          "settlement path today (see docs/examples/06_htlc_swap.c's "
-          "production-counterpart note) — an operator currently settles "
-          "the P2SH address by hand, the way this example does directly "
-          "against simnet.\n"
+          "built by hand; vault swap redeem/refund expose node settlement "
+          "with confirmation and wallet authorization. This simulation "
+          "does not prove a live funded settlement.\n"
           "      - File delivery:     once a buyer resolves the storefront "
           "onion above, the actual asset bytes ship over the P2P file "
           "market's chunk service (fs_send_chunk_fast), unlocked only "
@@ -896,7 +890,7 @@ int main(void)
     printf("\n=== SUCCESS: three one-of-one collectibles minted and "
           "hash-bound, a permanent on-chain storefront claimed, one sold by "
           "direct payment, one sold through a redeemed HTLC escrow, and one "
-          "reclaimed after its escrow timed out unclaimed — every step "
-          "proved through real connect_block() + real projection folds ===\n");
+          "reclaimed after its escrow timed out unclaimed — selected transaction "
+          "and projection behavior exercised; script checks skipped ===\n");
     return 0;
 }

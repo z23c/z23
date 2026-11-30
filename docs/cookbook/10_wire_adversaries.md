@@ -15,35 +15,19 @@ ping/pong round trip. Everything is tick-keyed off a fixed seed, so the run
 
 ## Build and run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/10_wire_adversaries
+make -j8 -C docs/examples run-10_wire_adversaries
 ```
 
-The file compiles against the same public `engine/modules/sim` + `core/modules/net` + `platform/modules/util`
-headers the real test binary uses (`-Ilib/*/include`, `-DZCL_TESTING`); see
-`tests/harness/src/test_simnet_wire.c` for the equivalent test-harness coverage
-(`test_simnet_wire_partition_recovery`).
+Source: [10_wire_adversaries.c](../examples/10_wire_adversaries.c).
+See `tests/harness/src/test_simnet_wire.c` for related harness coverage.
 
 ## Expected output (sketch)
 
-```
-=== 10_wire_adversaries: honest peer + flooding adversary, partition with no silent halt, then heal ===
-
-[1/6] building a 2-peer scenario: peer 0 honest, peer 1 FLOOD (seed=0x10adee5a0000a11e)...
-[2/6] baseline: draining handshake + attacker traffic, then round-tripping a ping on the honest link...
-    OK: honest peer handshook and got its pong back despite concurrent flood traffic.
-[3/6] partitioning peer 0's link (closed=true) — the node's only real connection just went dark...
-[4/6] running 256 ticks with the link down (attacker still flooding on slot 1)...
-    [mid-outage] peers_open=1 handshake=1 pong=1 no_perm_blocker=1 monitor_failed=0 fp=0x...
-    OK: no permanent blocker fired; the outage is visible as peers_open==1, not a silent halt.
-[5/6] healing the link (closed=false)...
-[6/6] proving recovery with a fresh ping/pong round trip...
-    [post-heal] peers_open=2 handshake=1 pong=1 no_perm_blocker=1 monitor_failed=0 fp=0x...
-=== SUCCESS: partition -> no silent halt -> heal -> recovery, all deterministic (fingerprint=0x..., ticks=..., backpressure_rejects=...) ===
-```
-
-Exit code 0 on success; nonzero with a `FAIL: ...` line on `stderr` if any
-step or invariant does not hold.
+The example reports handshake and ping, partition, outage statistics, heal,
+and a fresh ping/pong. It exits nonzero if an asserted invariant fails.
 
 ## Key APIs used
 
@@ -76,7 +60,4 @@ step or invariant does not hold.
 
 ## Notes
 
-`make -C examples` is not yet a wired build target in the repo `Makefile` at
-the time this file was written — the compile command above is the intended
-integration point; verify against the current `Makefile`/`examples/`
-directory before relying on it.
+The in-memory harness does not exercise live sockets or prove live-network recovery.

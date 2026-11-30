@@ -12,8 +12,10 @@ with `explorer_index_block`.
 
 ## Build and run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/05_znam_names
+make -j8 -C docs/examples run-05_znam_names
 ```
 
 The example is a standalone C23 program (`docs/examples/05_znam_names.c`) built

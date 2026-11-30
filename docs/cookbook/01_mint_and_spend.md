@@ -12,38 +12,19 @@ real funds.
 
 ## Build and run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/01_mint_and_spend
+make -j8 -C docs/examples run-01_mint_and_spend
 ```
 
-(The example source lives at `docs/examples/01_mint_and_spend.c`. It compiles with
-`-DZCL_TESTING` and the standard `lib/*/include` module include paths — see
-the root `Makefile`'s `LIB_INCLUDES`/`LIB_MODULES` for the exact flag set the
-integrator's `docs/examples/Makefile` should reuse.)
+Source: [01_mint_and_spend.c](../examples/01_mint_and_spend.c).
 
 ## Expected output (sketch)
 
-```
-=== 01_mint_and_spend: the simnet hello world ===
-[1/4] initializing simnet (in-RAM chain, no disk, no real PoW)...
-      base tip height = 99
-      deterministic wallet address: <fixed P2PKH address for seed 0xC0FFEE1234>
-[2/4] minting a coinbase that pays the wallet's script...
-      tip advanced to height 100; coinbase txid recorded
-[3/4] mining 100 filler blocks to clear COINBASE_MATURITY (=100)...
-      tip is now height 200 (coinbase matured at 100 confirmations)
-[4/4] spending the matured coinbase to a new output...
-      spent coinbase consumed:  yes
-      new UTXO present in view:  yes
-      new UTXO value:            900000 zats
-
-=== SUCCESS: minted a coinbase, matured it past COINBASE_MATURITY, spent it, and verified the UTXO-set fold — all through the real validator ===
-```
-
-Because a fixed `seed_tape` seeds both the wallet's keypair RNG and the
-virtual block clock, every field above (address, txids not shown, heights)
-is byte-identical on every run — that's the "every bug is a 64-bit seed"
-property the whole simulator is built around.
+The example reports the tip, wallet address, coinbase, maturity and spend,
+then checks that the old UTXO is gone and the new output exists. Its fixed
+seed tape drives the wallet RNG and virtual clock.
 
 ## Key APIs used
 

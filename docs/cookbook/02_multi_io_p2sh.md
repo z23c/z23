@@ -1,12 +1,14 @@
 # Cookbook 02 — Multi-input/multi-output tx + P2SH spend
 
-**File:** `docs/examples/02_multi_io_p2sh.c`
+**Source:** [02_multi_io_p2sh.c](../examples/02_multi_io_p2sh.c)
 
 ## What it demonstrates
 
 Builds two transaction shapes through the deterministic `simnet` harness
 (`engine/modules/sim/`), which drives real transactions through the actual consensus
-function `connect_block()` in RAM (no disk, no real PoW, no real funds):
+function `connect_block()` in RAM (no disk, no real funds). Its synthetic
+checkpoint disables expensive PoW and script checks; this is not a full live
+validation test. It exercises:
 
 1. A **multi-input, multi-output transparent transaction** — two separate
    matured coinbases are consolidated as inputs and split across two
@@ -21,39 +23,17 @@ byte-identical on every run.
 
 ## Build / run
 
-```bash
-make -C examples && ./examples/bin/02_multi_io_p2sh
-```
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
 
-(The integrator's `docs/examples/Makefile` compiles with `-DZCL_TESTING` and the
-project's standard `-I` include set — see the root `Makefile`'s
-`APP_INCLUDES`/`LIB_INCLUDES`/etc. This file uses only public headers under
-`lib/*/include`, so it needs no test-only symbols.)
+```bash
+make -j8 -C docs/examples run-02_multi_io_p2sh
+```
 
 ## Expected output sketch
 
-```
-=== 02_multi_io_p2sh: multi-input/multi-output send + a P2SH HTLC fund/redeem ===
-[1/4] minting two coinbases to alice (200 maturity blocks total)...
-[2/4] building multi-input/multi-output transparent tx (2 inputs -> 2 recipients + change)...
-    multi-input/multi-output    txid=<64 hex chars> fee=<n> zats size=<n> bytes
-[3/4] funding a P2SH HTLC output (real 97-byte contract)...
-    P2SH HTLC fund               txid=<64 hex chars> fee=<n> zats size=<n> bytes
-[4/4] redeeming the P2SH HTLC (reveal secret)...
-    P2SH HTLC redeem              txid=<64 hex chars> fee=<n> zats size=<n> bytes
-
-tip height = <n>
-=== SUCCESS: built, minted, and verified a multi-input/multi-output transparent send and a P2SH HTLC fund+redeem, all through connect_block() ===
-```
-
-Exact fee/size numbers are deterministic given the fixed seed and the
-simnet catalog fee rate (`SIMNET_WALLET_DEFAULT_FEE_PER_K`, 10,000 zats/kB)
-— see `docs/quality/SIMULATOR_TXNS.md`'s transaction catalog table
-for the shape-by-shape reference values measured by
-`test_simnet_txkit.c` (multi-input consolidation: 164 bytes / 1640 zats;
-P2SH HTLC fund: 162 bytes / 1620 zats; HTLC redeem: 325 bytes / 3250 zats
-— this example's exact numbers may differ slightly because it uses a
-2-recipient fan-out rather than the test's single-recipient consolidation).
+The output reports the fan-out, HTLC funding and redemption transaction IDs,
+fees and sizes, then the tip and success. Fees use the simulator catalog rate;
+see [transaction coverage](../quality/SIMULATOR_TXNS.md) for reference cases.
 
 ## Key APIs used
 
@@ -81,17 +61,13 @@ P2SH HTLC fund: 162 bytes / 1620 zats; HTLC redeem: 325 bytes / 3250 zats
 - P2SH HTLC fund + redeem: `core/modules/script/include/script/htlc.h`'s builders are already
   production code (this example calls the same functions the node calls).
   Swap state lives in `engine/controllers/src/swap_controller.c`
-  (`swap_initiate`, `swap_participate`); on-chain broadcast/settlement of
-  the redeem/refund path is still in flight — see the ZSWP rows of
-  `docs/quality/SIMULATOR.md`'s action-coverage matrix.
+  (`swap_initiate`, `swap_participate`); the typed `vault.swap.redeem` and `vault.swap.refund` routes provide
+  plan/commit access to the node settlement RPCs. Inspect their current
+  schemas and authorization; the simulator example does not prove a live
+  funded settlement.
 
 ## Notes for the integrator
 
-- No test-only (`#ifdef ZCL_TESTING`) symbols are used — every function
-  called here is a public header under `lib/*/include`. `-DZCL_TESTING`
-  is harmless to pass but not required for this file specifically.
-- The example intentionally does not exercise the HTLC **refund** path
-  (timelock-gated reclaim) or the mempool's same-batch chained-spend
-  rejection — those negative/edge cases are covered in
-  `tests/harness/src/test_simnet_txkit.c` and documented in
-  `docs/quality/SIMULATOR_TXNS.md`.
+This example does not exercise the HTLC refund path or same-batch chained-spend
+rejection. See `tests/harness/src/test_simnet_txkit.c` and
+[transaction coverage](../quality/SIMULATOR_TXNS.md).

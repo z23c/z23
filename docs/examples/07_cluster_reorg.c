@@ -35,12 +35,6 @@
  * This is the same mechanism that fires live when two miners find a block
  * within seconds of each other and the network later converges on the
  * chain with more accumulated work.
- *
- * TEST-ONLY NOTE: none. Every symbol used here (`simnet_cluster_*`) is a
- * PUBLIC header (engine/modules/sim/include/sim/simnet_cluster.h), no #ifdef
- * ZCL_TESTING is needed to compile or link this file. (The integrator
- * still compiles the examples tree with -DZCL_TESTING per instructions,
- * which is harmless here.)
  */
 
 #include "coins/utxo_commitment.h"

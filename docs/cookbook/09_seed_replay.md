@@ -9,12 +9,15 @@ ways at the same instant: a plain `.bin` file via `seed_tape_save()`, and a
 postmortem capsule via `postmortem_capture_write()` (the same call a live node's
 crash handler makes). It then reloads both snapshots in REPLAY mode and proves
 each one reproduces the exact RNG continuation and event order the original
-recording produced — the mechanism behind "every bug becomes a 64-bit seed."
+recording produced. This demonstrates the recorded fixture, not complete
+reproduction of every production failure.
 
 ## Build and run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/09_seed_replay
+make -j8 -C docs/examples run-09_seed_replay
 ```
 
 (The examples tree links against the same `engine/modules/sim`, `platform/modules/platform`, etc.
@@ -50,8 +53,7 @@ clean checkout.)
       injected event queue replays in order: yes
 
 === SUCCESS: both the plain .bin file and the postmortem capsule replayed the exact
-RNG stream and event order the original process produced — a crash capsule
-is a complete, replayable postmortem, no live process needed ===
+RNG stream and event order the original process produced — this fixture capsule replays its recorded tape, no live process needed ===
 ```
 
 Exit code 0 on success; nonzero with an `stderr` reason on any mismatch.
@@ -68,11 +70,10 @@ Exit code 0 on success; nonzero with an `stderr` reason on any mismatch.
 
 ## Production counterpart
 
-Production never opens a seed tape by hand — a live node's boot path
-(`engine/composition/src/boot.c`) wires a real tape plus `postmortem_install()` at process
-start, so a `SIGSEGV`/`SIGABRT` handler calls `postmortem_capture_write()`
-automatically, with no operator action needed. An operator (or Claude, via the
-native command surface) inspects capsules with `z23 ops postmortem list`
+A live node boot attempts to install the postmortem handler; initialization or
+installation failure can leave crash capsules disabled. A captured capsule
+records the available tape, not a guarantee of a complete production replay.
+An operator inspects capsules with `z23 ops postmortem list`
 and replays them through the corresponding RPC fallback, which are thin wrappers over
 the same `postmortem_capsule_list()` / `postmortem_capsule_load_tape()` calls
 this example drives directly.

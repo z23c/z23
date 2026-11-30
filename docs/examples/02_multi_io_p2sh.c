@@ -35,7 +35,7 @@
  *
  * BUILD / RUN
  * -----------
- *   make -C examples && ./examples/bin/02_multi_io_p2sh
+ *   make -j8 -C docs/examples run-02_multi_io_p2sh
  *
  * See docs/cookbook/02_multi_io_p2sh.md for expected output and API notes.
  */

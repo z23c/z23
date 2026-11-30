@@ -24,7 +24,7 @@
  *
  * A freshly mined coinbase output is NOT spendable immediately: the real
  * consensus rule (`COINBASE_MATURITY` = 100, see
- * lib/consensus/include/consensus/consensus.h) requires 100 confirmations
+ * core/params/include/consensus/consensus.h) requires 100 confirmations
  * before a coinbase output can be spent. This example mines past that
  * maturity window explicitly with `simnet_mint_to_height` so a learner can
  * see the concept, even though the wallet-level helpers (see
@@ -35,11 +35,7 @@
  * this program produces the identical address/txids on every run — that is
  * the whole point of "every bug is a 64-bit seed" (engine/modules/sim/include/sim/seed_tape.h).
  *
- * Build (via the integrator's docs/examples/Makefile):
- *   cc -std=c2x -DZCL_TESTING <lib -I flags> docs/examples/01_mint_and_spend.c -o ...
- *
- * NOTE: this file only uses PUBLIC (non-test-only) sim headers — no
- * `#ifdef ZCL_TESTING` gated declaration is required to compile or link it.
+ * Build and production references: docs/cookbook/01_mint_and_spend.md.
  */
 
 #include "sim/simnet.h"
@@ -193,30 +189,3 @@ int main(void)
     seed_tape_close(tape);
     return 0;
 }
-
-/* Production counterpart:
- * ------------------------
- * This example's steps map onto real node code as follows:
- *
- *   simnet_mint_coinbase_to()  -> the miner assembling a coinbase in the
- *       real block-template path (engine/jobs/ mining assembly) followed by
- *       connect_block() in lib/consensus, driven by the utxo_apply reducer
- *       stage (engine/jobs/src/utxo_apply_stage.c) on a live node.
- *
- *   COINBASE_MATURITY check    -> lib/consensus/include/consensus/consensus.h
- *       (COINBASE_MATURITY = 100), enforced inside connect_block() for every
- *       real block, not just this example.
- *
- *   simnet_spend()             -> wallet_create_transaction() /
- *       wallet_create_transaction_multi() in contexts/wallet/modules/wallet/include/wallet/wallet.h,
- *       followed by wallet_commit_transaction() (validate -> admit to
- *       mempool -> record in wallet), and ultimately the RPC surface
- *       native wallet-send commands or
- *       `sendtoaddress` for a live node.
- *
- *   simnet_coin_exists() /
- *   simnet_coin_value()        -> core/modules/coins/include/coins/coins_view.h
- *       (coins_view_cache_have_coins() etc.) over the real on-disk coins_kv
- *       table, or `z23 core wallet utxo list` / `getrawtransaction`
- *       at the RPC layer.
- */

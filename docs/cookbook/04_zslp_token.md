@@ -11,8 +11,10 @@ carry the whole story.
 
 ## Build and run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/04_zslp_token
+make -j8 -C docs/examples run-04_zslp_token
 ```
 
 The example is a standalone C23 program (`docs/examples/04_zslp_token.c`) built

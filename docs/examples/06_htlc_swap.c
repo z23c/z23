@@ -20,18 +20,18 @@
  * different chain behind the SAME secret_hash; whichever side redeems first
  * publishes the secret in its scriptSig, which the other side extracts and
  * reuses to redeem its own leg. If nobody redeems, both sides refund after
- * their respective timeouts. This example proves both settlement paths in
- * one node's mempool/chain, plus the secret-extraction step a real
+ * their respective timeouts. This example exercises both transaction shapes in
+ * one simulated node, plus the secret-extraction step a real
  * counterparty would perform by reading the redeeming transaction.
  *
  * MENTAL MODEL
  * ------------
  * The simulator (`engine/modules/sim/include/sim/simnet.h`) is a deterministic,
  * RAM-only single-node chain harness. It builds blocks and folds them
- * through the REAL `connect_block()` consensus path (script checks +
- * locktime finality are real; PoW/expensive checks are skipped by a
- * synthetic covering checkpoint — see docs/quality/SIMULATOR.md). Everything here
- * is the same code path a live node runs; wallet keys and the virtual clock
+ * through the REAL `connect_block()` consensus path (transaction structure and locktime handling are exercised; PoW and
+ * script verification are skipped by a
+ * synthetic covering checkpoint — see docs/quality/SIMULATOR.md). The validator is shared with the node, but these skipped checks limit
+ * the proof. Wallet keys and the virtual clock
  * come from a `seed_tape` so THOSE are byte-for-byte repeatable.
  *
  * ONE DELIBERATE EXCEPTION: the HTLC secret itself is NOT seed-tape
@@ -77,8 +77,7 @@
 /* Build the 97-byte HTLC redeem script + its P2SH scriptPubKey for a given
  * absolute-height locktime, using a freshly generated secret/hash pair.
  * Mirrors txk_htlc_scripts() in test_simnet_txkit.c, but uses the real
- * htlc_generate_secret() (random-looking, deterministic under the seed
- * tape) instead of a hand-filled test pattern. */
+ * htlc_generate_secret() (random from the OS CSPRNG) instead of a hand-filled test pattern. */
 static bool build_htlc(uint32_t locktime,
                        const uint8_t recipient_pkh[20],
                        const uint8_t refunder_pkh[20],
@@ -311,10 +310,8 @@ int main(void)
 {
     printf("=== 06_htlc_swap: HTLC atomic-swap contract lifecycle ===\n\n");
 
-    /* Fixed seed => byte-identical wallet addresses, txids, fees, sizes, and
-     * timing on every run — the "every bug is a 64-bit seed" discipline.
-     * The one exception is the HTLC secret itself; see the file header's
-     * "ONE DELIBERATE EXCEPTION" note. */
+    /* Wallet addresses and the virtual clock use the fixed tape. Fresh HTLC
+     * secrets also change transaction hashes derived from them. */
     seed_tape_t *tape = seed_tape_open(0x06874C5350ULL /* "swap" */, 1700000000);
     assert(tape != NULL);
     seed_tape_install(tape);
@@ -355,9 +352,9 @@ int main(void)
     if (demonstrate_refund_path(&sim, alice, bob_pkh, alice_pkh) != 0)
         return 1;
 
-    printf("\n[4/4] both HTLC settlement paths proved through real connect_block()\n");
-    printf("      redeem path : secret-holder claims any time before or after timeout\n");
-    printf("      refund path : original funder reclaims only after the CLTV height\n");
+    printf("\n[4/4] both HTLC transaction shapes processed through connect_block()\n");
+    printf("      redeem path : secret extraction and transaction shape\n");
+    printf("      refund path : transaction locktime enforced by the mempool\n");
 
     seed_tape_uninstall();
     seed_tape_close(tape);
@@ -365,9 +362,8 @@ int main(void)
     simnet_wallet_free(alice);
     simnet_wallet_free(bob);
 
-    printf("\n=== SUCCESS: HTLC atomic-swap lifecycle settled both ways — "
-           "fund/redeem (secret-holder claims) and fund/refund (funder "
-           "reclaims after CLTV timeout) ===\n");
+    printf("\n=== SUCCESS: HTLC transaction shapes exercised; "
+           "script checks skipped ===\n");
     return 0;
 }
 
@@ -381,11 +377,7 @@ int main(void)
  *   engine/controllers/src/swap_controller.c build the HTLC params + P2SH
  *   script + local swap-state record from `swap_initiate` / `swap_participate`
  *   RPCs and the native swap commands.
- * - What's NOT wired yet (see docs/quality/SIMULATOR.md swap rows, Class B/C): the
- *   controller builds the contract and records local state, but there is no
- *   node-broadcast redeem/refund/settlement path today — an operator would
- *   currently have to fund/redeem/refund the P2SH address by hand (e.g. via
- *   `zclassic-cli` raw-transaction calls) the way this example does directly
- *   against simnet. Closing that gap is the remaining work named in
- *   docs/node/HOW_THE_NODE_WORKS.md's ZSWP coverage note.
+ * - The typed vault.swap.redeem and vault.swap.refund routes reach the
+ *   node settlement RPCs under their own authorization and confirmation
+ *   rules. This simulator run does not prove a live funded settlement.
  */

@@ -49,7 +49,7 @@
  *
  * BUILD / RUN
  * -----------
- *   make -C examples && ./examples/bin/03_op_return_overlay
+ *   make -j8 -C docs/examples run-03_op_return_overlay
  *
  * See docs/cookbook/03_op_return_overlay.md for expected output and API
  * notes.

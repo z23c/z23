@@ -5,9 +5,9 @@
 This is the flagship example: the executable design doc for z23's
 commerce stack. It mints one-of-one digital collectibles, claims a
 permanent on-chain storefront identity, and sells them two different
-ways — a plain direct payment and a chain-enforced HTLC escrow — entirely
-inside the deterministic `simnet` harness, through the real
-`connect_block()` consensus path. It is built directly on top of examples
+ways — a plain direct payment and HTLC-shaped transactions inside the `simnet`
+harness. It exercises selected `connect_block()` behavior but skips PoW
+and script verification, so it does not establish trustless settlement. It is built directly on top of examples
 04 (ZSLP), 05 (ZNAM), and 06 (HTLC) and composes all three: an HTLC
 contract's scriptPubKey carries an SLP-tagged OP_RETURN just like any
 other output, so a token's provenance chain runs straight through an
@@ -29,7 +29,7 @@ The story, real blocks throughout:
    seller, and the SAME block also carries the ZSLP SEND handing deed #1
    to the buyer. Provenance (GENESIS -> SEND) reads straight off the
    chain.
-4. **Sale path B (chain-enforced escrow)** — deed #2's holder output is a P2SH
+4. **Sale path B (simulated escrow)** — deed #2's holder output is a P2SH
    HTLC instead of a plain P2PKH, but it still carries an SLP SEND
    OP_RETURN. A collector reveals the secret to redeem it (and
    `htlc_extract_secret` recovers that secret from the settled scriptSig
@@ -40,14 +40,16 @@ The story, real blocks throughout:
 
 ## Build / run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/11_collectible_market
+make -j8 -C docs/examples run-11_collectible_market
 ```
 
 ## Expected output sketch
 
 ```
-=== 11_collectible_market: mint -> claim a storefront -> sell direct -> sell through trustless escrow ===
+=== 11_collectible_market: mint -> claim a storefront -> sell direct -> sell through simulated escrow ===
 
 [1/6] minting three one-of-one collectibles (ZSLP GENESIS, quantity=1, decimals=0, no mint baton)...
       ART1 "Sovereign Sketch #1" minted at height 201; document_hash bound to 64 artwork bytes and verified via independent slp_parse
@@ -62,12 +64,12 @@ make -C examples && ./examples/bin/11_collectible_market
 [3/6] sale path A (direct): buyer pays the asking price; the SAME block carries deed #1's transfer...
       block accepted at height 611: payment of 150000 zats settled AND deed #1 handed to the buyer in the same block; provenance = 2 row(s) (GENESIS -> SEND)
 
-[4/6] sale path B (trustless escrow), leg 1: lock deed #2 behind an HTLC, then the collector redeems it with the secret...
+[4/6] sale path B (simulated escrow), leg 1: lock deed #2 behind an HTLC, then the collector redeems it with the secret...
       secret = ab4a8978...(32 bytes, real CSPRNG — differs every run, see file header)
       deed #2 locked at height 612 behind a P2SH HTLC — the projection now shows it held at the CONTRACT's own address, not a person, until someone settles it
       redeem accepted at height 613 — collector now holds deed #2; htlc_extract_secret recovered the exact 256-bit secret from the settled scriptSig; provenance = 3 row(s)
 
-[5/6] sale path B (trustless escrow), leg 2: a listing for deed #3 never completes — after the CLTV timeout, the seller refunds it back to themselves...
+[5/6] sale path B (simulated escrow), leg 2: a listing for deed #3 never completes — after the CLTV timeout, the seller refunds it back to themselves...
       deed #3 listed at height 614, locktime 616
       refund attempted before height 616 correctly rejected (nonfinal)
       refund accepted+mined at height 617 — the seller reclaimed deed #3; provenance = 3 row(s), ending back at the seller (nobody redeemed it)
@@ -75,7 +77,7 @@ make -C examples && ./examples/bin/11_collectible_market
 [6/6] production counterpart — same primitives, real node:
       start with z23 yardsale guide (docs/node/SELL.md)
 
-=== SUCCESS: three one-of-one collectibles minted and hash-bound, a permanent on-chain storefront claimed, one sold by direct payment, one sold through a redeemed HTLC escrow, and one reclaimed after its escrow timed out unclaimed — every step proved through real connect_block() + real projection folds ===
+=== SUCCESS: three one-of-one collectibles minted and hash-bound, a permanent on-chain storefront claimed, one sold by direct payment, one sold through a redeemed HTLC escrow, and one reclaimed after its escrow timed out unclaimed — selected transaction and projection behavior exercised; script checks skipped ===
 ```
 
 A stray `[simnet.mempool] ... reject nonfinal: ...` line prints to
@@ -93,9 +95,8 @@ part. Like example 06, the
 two HTLC secrets are **not** reproducible run to run: `htlc_generate_secret()`
 (`core/modules/script/src/htlc.c`) draws from the real OS CSPRNG, not the seed
 tape's mockable RNG hook — genuine cryptographic secret material must
-never be routed through a replayable test hook, even in a demo. Every
-height, fee, size, hash, and projection row around the secrets is still
-byte-for-byte deterministic.
+never be routed through a replayable test hook, even in a demo. Heights and wallet inputs are fixed, but transaction hashes and dependent
+projection values can change with the secrets.
 
 **The composability point of this example:** SLP does not care what
 scriptPubKey shape a token's holder output has. Examples 04 and 05 each
@@ -104,9 +105,8 @@ into a P2SH HTLC output (still just an OP_RETURN + a value output to
 `connect_block`) and later spends that HTLC output back out with a fresh
 SLP SEND OP_RETURN attached to the settlement transaction. The projection
 (`db_zslp_transfer_list_by_token`) shows an unbroken GENESIS -> lock-SEND
--> settle-SEND chain, proving the token's identity survives moving
-through a hash-time-locked contract exactly as it would through a plain
-P2PKH transfer.
+-> settle-SEND chain, showing the recorded token transfer sequence; it does not verify the HTLC
+script or signatures.
 
 ## Key APIs used
 
@@ -149,11 +149,9 @@ Ground-truth references this file was built from: `docs/examples/04_zslp_token.c
 - **Escrow sale** — `swap_initiate` / `swap_participate`
   (`engine/controllers/src/swap_controller.c`, `z23 app swap initiate` /
   `z23 swap_participate`) build the same `htlc_build_script`
-  contract this example built by hand. **Gap, same as example 06:** there
-  is still no node-broadcast redeem/refund/settlement path today — an
-  operator currently settles the P2SH address by hand (e.g. raw-transaction
-  RPC methods called directly (`z23 <method> '[params]'`), the way
-  this example settles it directly against `simnet`.
+  contract this example built by hand. The typed `vault.swap.redeem` and `vault.swap.refund` routes expose
+  node settlement with confirmation and wallet authorization; this simulator
+  run does not prove a live funded settlement.
 - **File delivery** — once a buyer resolves the storefront `.onion`
   address above, the actual asset bytes ship over the P2P file market's
   chunk service (`fs_send_chunk_fast`), unlocked only after a

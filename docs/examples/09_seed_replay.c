@@ -45,13 +45,6 @@
  * is "every bug becomes a 64-bit seed" made concrete — a debugger can
  * `postmortem_capsule_load_tape()` the capsule and step the simulator
  * through the exact same sequence that led to the fault.
- *
- * TEST-ONLY NOTE: none. Every symbol used here (`seed_tape_*`,
- * `postmortem_*`, `rng_u64`, `seed_tape_advance`/`_inject`) is declared in
- * a PUBLIC header (engine/modules/sim/include/sim, platform/modules/platform/include/platform).
- * No #ifdef ZCL_TESTING is required to compile or link this file. (The
- * integrator still compiles the examples tree with -DZCL_TESTING per
- * instructions, which is harmless here.)
  */
 
 #include "sim/seed_tape.h"
@@ -284,8 +277,8 @@ int main(void)
 
     printf("\n=== SUCCESS: both the plain .bin file and the postmortem "
           "capsule replayed the exact RNG stream and event order the "
-          "original process produced — a crash capsule is a complete, "
-          "replayable postmortem, no live process needed ===\n");
+          "original process produced — this fixture capsule replays its "
+          "recorded tape, no live process needed ===\n");
     return 0;
 }
 
@@ -297,11 +290,9 @@ int main(void)
  * vtable). The tape mechanism exists so a FAILURE can be captured the
  * same way a test drives one:
  *
- *   - `boot_postmortem_init_for_testing` / the production boot path in
- *     engine/composition/src/boot.c wires a real seed tape + `postmortem_install()`
- *     (engine/modules/sim/include/sim/postmortem.h) at process start, so a live
- *     node's SIGSEGV/SIGABRT handler calls `postmortem_capture_write()`
- *     automatically — the exact function this example calls by hand.
+ *   - The production boot path attempts to install the postmortem handler;
+ *     initialization or installation failure can disable capsules. This
+ *     fixture tests its recorded tape, not a complete production replay.
  *   - An operator (or Claude via native commands) lists and loads capsules
  *     with `z23 ops postmortem list` /
  *     `z23 ops postmortem replay <id>`

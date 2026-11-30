@@ -5,16 +5,18 @@
 Builds an HTLC (Hash Time-Locked Contract) — the cross-chain atomic-swap
 primitive shared with ZCL/BTC/LTC/DOGE (same 97-byte contract shape as
 dcrdex) — entirely inside the deterministic `simnet` harness. It funds a
-P2SH HTLC output and proves both settlement paths through the real
-`connect_block()` path: the redeem path (secret-holder claims, then a
-counterparty extracts the secret from the settled scriptSig) and the
-refund path (original funder reclaims after an absolute-height timeout,
-with a correct rejection before the timeout).
+P2SH HTLC output and exercises transaction construction and locktime handling for both paths
+through `connect_block()`: a redeem-shaped transaction with secret extraction,
+and a refund-shaped transaction rejected by the mempool before its locktime.
+The fixture uses dummy signatures and skips expensive script checks; it does
+not prove HTLC script or signature validation.
 
 ## Build / run
 
+Use the [Clang 23 and platform setup](../examples/README.md#quickstart). On macOS, use `gmake` in the command below.
+
 ```bash
-make -C examples && ./examples/bin/06_htlc_swap
+make -j8 -C docs/examples run-06_htlc_swap
 ```
 
 (The example source lives at `docs/examples/06_htlc_swap.c`; the harness
@@ -39,11 +41,11 @@ core, crypto — the same as any other example in this directory.)
       refund before height 205 correctly rejected (nonfinal)
       refund accepted+mined at height 206 — alice reclaimed the coin
 
-[4/4] both HTLC settlement paths proved through real connect_block()
-      redeem path : secret-holder claims any time before or after timeout
-      refund path : original funder reclaims only after the CLTV height
+[4/4] both HTLC transaction shapes processed through connect_block()
+      redeem path : secret extraction and transaction shape
+      refund path : transaction locktime enforced by the mempool
 
-=== SUCCESS: HTLC atomic-swap lifecycle settled both ways — fund/redeem (secret-holder claims) and fund/refund (funder reclaims after CLTV timeout) ===
+=== SUCCESS: HTLC transaction shapes exercised; script checks skipped ===
 ```
 
 Heights are deterministic given the fixed seed (`0x06874C5350`) and
@@ -86,10 +88,7 @@ The RPC/controller glue is `rpc_swap_initiate` / `rpc_swap_participate` in
 HTLC params, P2SH script, and local swap-state record from an
 initiate/participate RPC call.
 
-**Gap versus this example:** as of this writing there is no node-broadcast
-redeem/refund/settlement RPC path — an operator funds/redeems/refunds the
-resulting P2SH address by hand (e.g. raw-transaction RPC methods called
-directly, `z23 <method> '[params]'`), the same way this example builds the
-redeem/refund transactions directly.
-See `docs/quality/SIMULATOR.md`'s HTLC/swap rows (Class B/C) for the current
-coverage boundary.
+The typed `vault.swap.redeem` and `vault.swap.refund` leaves expose the node
+settlement RPCs through plan/commit. Inspect their current schemas and wallet
+authorization. This isolated simulation does not prove a live funded
+settlement; the other chain leg needs its own wallet.
