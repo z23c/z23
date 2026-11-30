@@ -6,20 +6,27 @@
 
 ## Prepare and identify the release
 
-Match the source to its native landing receipt. Obtain the trusted ZRS1 public keys independently. Use a verification build whose `discover help ops.release.inspect` reports ready. Inspect the executable and seed list in the received directory. Verify each returned package root against its signed release document. A seed-only package returns `RELEASE_MEMBER_UNLISTED` for the executable.
+Match the executable to its native landing receipt. Obtain the trusted ZRS1 pair pins for both releases independently. Use a qualified CLI that accepts a release path and the `require_pq` boolean for `ops slot install`. Do not continue if either signature or root check fails.
+
+The executable carrier and seed package have separate roots and release documents. Verify the carrier document against its executable root. Admit the executable and license into a fresh private CAS with `zcode release artifact admit`, using the carrier labels and expected digests, or fetch the exact signed root into it. Compare the admitted root with the verified executable root. Keep release-signing state in a different directory from the CAS. Check out the carrier; checkout does not run it.
 
 ```sh
-z23 ops release inspect --release_dir="$release_dir" --member=z23
-z23 ops release inspect --release_dir="$release_dir" --member=seed-peers.txt
-z23 zcode release verify --datadir="$trial_store" --file="$release_doc" --pin_file="$trusted_pair_file" --package_root="$package_root"
+z23 zcode release verify --datadir="$verify_dir" --file="$binary_doc" --pin_file="$binary_pin_file" --package_root="$binary_root"
+z23 zcode package checkout --datadir="$binary_store" --root="$binary_root" --destination="$binary_checkout"
+sha256sum "$binary_checkout/bin/program"
+z23 ops slot install --datadir="$binary_store" --release="$binary_doc" --from="$binary_checkout/bin/program" \
+  --member=bin/program --name=ironwood-trial --package_root="$binary_root" --pin_file="$binary_pin_file" \
+  --require_pq=true --dry_run=true
 ```
 
-Fetch the node package into an isolated trial store. Use the verified executable package root. The example assumes the package names its executable `z23`; use the listed path in both executable checks. The dry run checks the local bytes and proposed slot without activating it.
+Compare the checksum with the authenticated release evidence. The dry run verifies the pair pin, package membership and bytes; it does not install or activate the node.
+
+Inspect a private copy of the seed package. Compare both returned roots with `seed_root`, then verify that root against its own signed document. Use only the inspected seed list and selected manifest. Check that the endpoints and selected profile belong to this rehearsal before use.
 
 ```sh
-z23 ops slot install --datadir="$trial_store" --release="$release_doc" --from="$received_binary" \
-  --member=z23 --name=ironwood-trial --package_root="$package_root" --pin_file="$trusted_pair_file" \
-  --require_pq=true --dry_run=true
+z23 ops release inspect --release_dir="$seed_dir" --member=seed-peers.txt
+z23 ops release inspect --release_dir="$seed_dir" --member=selected-manifest.json
+z23 zcode release verify --datadir="$verify_dir" --file="$seed_doc" --pin_file="$seed_pin_file" --package_root="$seed_root"
 ```
 
 Start each node with the following private profile. Choose a fresh parent directory and unused ports. Let the node create its profile marker. After the missing-catalog refusal, place the verified [selected manifest](../../tests/fixtures/ironwood/selected-manifest.json) in the profile's `ballots/<catalog-digest>.json` and restart. The file SHA3-256 is `2ab8c84b459c331e946a5848f9a84ed9df5e6c908388d170669c683c47c2b8b5`.
