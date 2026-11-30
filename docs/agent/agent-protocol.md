@@ -3,10 +3,9 @@
 # Parallel worker protocol
 
 This document is the compatibility entry point for parallel workers. Authority
-lives in [`../../AGENTS.md`](../../AGENTS.md); the normal loop lives in
-[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md); dispatch and return adapters live in
-[`../agent/LANE_LAUNCH.md`](LANE_LAUNCH.md) and
-[`../agent/LANE_REPORT.md`](LANE_REPORT.md).
+lives in [`../../AGENTS.md`](../../AGENTS.md). The one loop is
+[`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief, verify, review, land.
+Procedure is [`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time. Dispatch and return: [`LANE_LAUNCH.md`](LANE_LAUNCH.md), [`LANE_REPORT.md`](LANE_REPORT.md).
 
 ## Startup ritual
 

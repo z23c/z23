@@ -2,9 +2,9 @@
 
 # Parallel assignment adapter
 
-This page adds dispatch and handoff mechanics. Authority remains in
-[AGENTS.md](../../AGENTS.md); exact build, integration, and publication
-procedure remains in [DEVELOPING.md](../dev/DEVELOPING.md).
+This page adds dispatch and handoff mechanics. The contract is
+[AGENTS.md](../../AGENTS.md). The one loop is [THE_Z23_WAY.md](../THE_Z23_WAY.md):
+lane, brief, verify, review, land. Procedure is [DEVELOPING.md](../dev/DEVELOPING.md), one section at a time.
 
 ## Dispatch
 

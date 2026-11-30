@@ -21,20 +21,9 @@ Re-derive every count you touch from the tree itself and say which command produ
 
 Ask `z23 dev know --subject=<term>` before acting on a subject: which executor handles a unit kind, what a train and a proof require, and which failure signature names which trap are rows in `engine/composition/fleet_facts.def`, not prose to re-read here. `z23 dev fleet mind ask executor_for <term>` and `z23 dev fleet mind ask trap_of <term>` are the same table through the mind's question vocabulary.
 
-# Territory engine/modules/engine
+## Live module counts
 
-What follows is the tree's own answer about this territory,
-regenerated from the code index on this run. It is not a written
-description and nobody maintains it by hand.
-
-Read `routed` and `reached` as the different facts they are.
-Routed says which registered group runs when a file here
-changes. Reached says a registered test entry point actually
-calls that public function. They are never added together, and
-`unknown` is the call graph refusing to answer — not a quiet
-vote for either neighbour.
-
-{"schema":"zcl.result.v1","command":"code.territory","ok":true,"status":"passed","request_id":"local-0000000000000001","elapsed_us":10822616,"budget_ms":900,"elapsed_ms":10822,"budget_exceeded":true,"authority":{"policy":"exempt","agent_session":"none (local operator)"},"data_schema":"zcl.code_territory.v1","data":{"scope":"territory","territory":"engine/modules/engine","found":true,"kind":"module","purpose":"engine-dispatch harness (pure half): vendor registry, request document, hardened response decoder, file envelope, key holder + r...","owns":{"files":24,"headers":10,"sources":12,"bytes":252881,"truncated":false},"routed_groups":[{"group":"engine","files":24},{"group":"make_lint_gates","files":24},{"group":"cold_join_sovereign","files":22},{"group":"engine_rules","files":22},{"group":"command_registry_catalog","files":4},{"group":"native_api_contract","files":4}],"routed_group_count":6,"files_unrouted":0,"public_symbols":74,"reached":67,"unreached":7,"unknown":0,"public_types":37,"public_macros":61,"headers_without_functions":0,"headers_extern_c":0,"symbols_truncated":false,"reach":{"source":"walk","entry_points":1091,"closure_symbols":33243,"walk_steps":33243,"walk_us":273446,"truncated":false},"cost":{"owns_us":96,"routed_us":226838,"symbols_us":592,"deps_us":7,"index_lookups":0},"depends_on":[],"depended_on_by":[],"depends_on_count":0,"depended_on_by_count":0,"deps_dimension":"no-include-graph","unreached_symbols":["engine_endpoint","engine_prompt_template_sha3","zcl_rule_source_label","zcl_rule_state_token","zcl_rule_rewrite_status_label","engine_emit","engine_verdict_name"],"unknown_symbols":[],"unrouted_files":[],"summary":"engine/modules/engine: 24 files (10 headers, 12 sources, 252881 bytes); routed to 6 group(s), 0 file(s) routed to none; 74 public functions = 67 reached + 7 unreached + 0 unknown (0 header(s) contributed none, 0 of those are extern \"C\" and invisible to the index); depends on 0 territor(y/ies), 0 depend on it"},"next":[]}
+Ask `z23 code territory`. Do not paste its reply here. `routed` is which group runs when a file changes. `reached` is a test entry point that calls the function. They are not added together. `unknown` means the call graph refused to answer.
 
 ## 2026-09-04 — flash units through the C23 harness
 
