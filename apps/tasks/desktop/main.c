@@ -3,11 +3,21 @@
 #include "gui/draw.h"
 #include "gui/window.h"
 #include "ztasks/ztasks.h"
+#ifdef TASKS_DURABLE_HOST
+#include "tasks_host.h"
+#endif
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(TASKS_DESKTOP_TEST) && defined(TASKS_DURABLE_HOST)
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <stdlib.h>
+#endif
 
 #define ROW_Y 152
 #define ROW_H 36
@@ -15,6 +25,13 @@
 
 struct desktop {
     struct gui_window *window;
+#ifdef TASKS_DURABLE_HOST
+    struct tasks_host *host;
+    bool pending;
+    bool ready;
+    bool startup_failed;
+    size_t submitted_len;
+#endif
     struct ta_state tasks;
     struct ta_state previous;
     char input[TA_TITLE];
@@ -40,8 +57,57 @@ static void keep_selection_visible(struct desktop *app)
     }
 }
 
+#ifdef TASKS_DURABLE_HOST
+static bool durable_action(struct desktop *app, enum tasks_action action, uint64_t id, const char *title)
+{
+    if (app->pending || !tasks_host_submit(app->host, app->tasks.revision, action, id, title)) {
+        app->message = "Could not start save; try again.";
+        return false;
+    }
+    app->pending = true;
+    app->message = "Saving...";
+    return true;
+}
+
+static bool durable_poll(struct desktop *app)
+{
+    enum tasks_action action;
+    enum tasks_result result;
+    struct tasks_view view;
+    if (!app->pending || !tasks_host_poll(app->host, &action, &result, &view)) return false;
+    app->pending = false;
+    if (result == TASKS_ERROR) {
+        app->message = action == TASKS_READ ? "Could not open selected storage." : "Could not save change.";
+        if (action == TASKS_READ) { fprintf(stderr, "tasks: could not read selected storage\n"); app->running = false; app->startup_failed = true; }
+        return true;
+    }
+    app->tasks = view.state;
+    app->undo_available = view.can_undo;
+    app->ready = true;
+    if (result == TASKS_STALE) {
+        app->message = "Changed elsewhere; reloaded. Review and retry.";
+    } else if (action == TASKS_ADD) {
+        app->selected = app->tasks.count - 1;
+        size_t n = app->submitted_len <= app->input_len ? app->submitted_len : 0;
+        memmove(app->input, app->input + n, app->input_len - n + 1);
+        app->input_len -= n;
+        app->message = "Saved. Ctrl/Cmd+Z undoes the last change.";
+    } else {
+        app->message = action == TASKS_READ ? "Tasks loaded from selected storage." : "Change saved.";
+    }
+    keep_selection_visible(app);
+    return true;
+}
+#endif
+
 static void add_task(struct desktop *app)
 {
+#ifdef TASKS_DURABLE_HOST
+    if (app->host) {
+        if (durable_action(app, TASKS_ADD, 0, app->input)) app->submitted_len = app->input_len;
+        return;
+    }
+#endif
     struct ta_state before = app->tasks;
     if (!ta_add(&app->tasks, app->input)) {
         app->message = "Enter a visible title (95 characters maximum).";
@@ -62,6 +128,13 @@ static void toggle_task(struct desktop *app)
         app->message = "Add a task first.";
         return;
     }
+#ifdef TASKS_DURABLE_HOST
+    if (app->host) {
+        const struct ta_task *task = &app->tasks.tasks[app->selected];
+        (void)durable_action(app, task->done ? TASKS_REOPEN : TASKS_COMPLETE, task->id, NULL);
+        return;
+    }
+#endif
     struct ta_state before = app->tasks;
     if (!ta_toggle(&app->tasks, app->tasks.tasks[app->selected].id)) {
         app->message = "Could not change this task.";
@@ -74,6 +147,13 @@ static void toggle_task(struct desktop *app)
 
 static void undo_task(struct desktop *app)
 {
+#ifdef TASKS_DURABLE_HOST
+    if (app->host) {
+        if (!app->undo_available) { app->message = "Nothing to undo."; return; }
+        (void)durable_action(app, TASKS_UNDO, 0, NULL);
+        return;
+    }
+#endif
     if (!app->undo_available || app->tasks.revision == UINT64_MAX ||
         app->tasks.last_write == UINT64_MAX) {
         app->message = "Nothing to undo.";
@@ -121,6 +201,11 @@ static void input_event(struct desktop *app, const struct gui_event *event)
 {
     if (event->type == GUI_EV_CLOSE) {
         app->running = false;
+#ifdef TASKS_DURABLE_HOST
+    } else if (app->host && (app->pending || !app->ready)) {
+        if (event->type == GUI_EV_TEXT) input_text(app, event->text.codepoint);
+        else app->message = "Save pending; actions are unavailable.";
+#endif
     } else if (event->type == GUI_EV_TEXT) {
         input_text(app, event->text.codepoint);
     } else if (event->type == GUI_EV_KEY) {
@@ -150,7 +235,11 @@ static bool draw(struct desktop *app)
     struct gui_surface surface = gui_surface_from_frame(&frame);
     uint32_t dark = gui_rgb(22, 29, 40), white = gui_rgb(240, 244, 248);
     gui_fill_rect(&surface, (struct gui_rect){0, 0, frame.width, frame.height}, dark);
+#ifdef TASKS_DURABLE_HOST
+    label(&surface, 20, 32, 22, app->host ? "Tasks - saved on this device" : "Tasks - temporary session", white);
+#else
     label(&surface, 20, 32, 22, "Tasks - temporary session", white);
+#endif
     label(&surface, 20, 57, 14, "Enter: add | Up/Down: select | Delete or click: toggle | Ctrl/Cmd+Z: undo", white);
     gui_fill_rect(&surface, (struct gui_rect){20, 72, frame.width - 40, 36}, gui_rgb(49, 61, 77));
     label(&surface, 28, 96, 16, app->input_len ? app->input : "Type a task title...", white);
@@ -181,7 +270,12 @@ static bool open_window(struct desktop *app, enum gui_backend_kind backend)
         return false;
     }
     gui_window_set_text_input(app->window, true, (struct gui_rect){28, 78, 1, 20});
+#ifdef TASKS_DURABLE_HOST
+    app->message = app->host ? "Changes are saved in your selected data directory." :
+                               "Tasks are kept only until this window closes.";
+#else
     app->message = "Tasks are kept only until this window closes.";
+#endif
     app->running = true;
     return true;
 }
@@ -247,31 +341,233 @@ static int self_test(void)
     return ok ? 0 : 1;
 }
 
+#if defined(TASKS_DESKTOP_TEST) && defined(TASKS_DURABLE_HOST)
+static bool test_wait(struct desktop *app)
+{
+    for (int i = 0; i < 500 && app->pending; ++i) {
+        struct gui_event event;
+        if (gui_window_wait(app->window, 10, &event)) input_event(app, &event);
+        (void)durable_poll(app);
+    }
+    return !app->pending && draw(app);
+}
+
+static bool test_open(struct desktop *app, const char *directory)
+{
+    app->host = tasks_host_open(directory);
+    if (!app->host) return false;
+    app->pending = true;
+    bool opened = open_window(app, GUI_BACKEND_HEADLESS);
+    if (opened) gui_headless_set_hold(app->window, true);
+    bool ok = opened && test_wait(app) && strstr(app->message, "loaded") != NULL;
+    if (!ok) {
+        if (app->window) gui_window_close(app->window);
+        (void)tasks_host_close(app->host);
+        app->host = NULL;
+    }
+    return ok;
+}
+
+static bool test_add_with_pending_text(struct desktop *app)
+{
+    if (app->tasks.count != 0) return false;
+    const char *title = "Buy milk";
+    for (size_t i = 0; title[i]; ++i) {
+        struct gui_event e = {.type = GUI_EV_TEXT}; e.text.codepoint = (unsigned char)title[i];
+        if (!gui_headless_inject(app->window, &e)) return false;
+    }
+    struct gui_event later = {.type = GUI_EV_TEXT}; later.text.codepoint = 'X';
+    bool ok = inject_key(app, GUI_KEY_ENTER, 0) && gui_headless_inject(app->window, &later) &&
+        drain(app) && test_wait(app) && app->tasks.count == 1 && app->tasks.revision == 1 &&
+        strcmp(app->input, "X") == 0;
+    app->input[0] = '\0'; app->input_len = 0;
+    return ok;
+}
+
+static bool test_toggle_undo(struct desktop *app)
+{
+    struct gui_event click = {.type = GUI_EV_MOUSE_BUTTON};
+    click.button.x = 28; click.button.y = ROW_Y + 10; click.button.button = 1; click.button.down = true;
+    return gui_headless_inject(app->window, &click) && drain(app) && test_wait(app) &&
+        app->tasks.tasks[0].done && inject_key(app, GUI_KEY_Z, GUI_MOD_CTRL) &&
+        drain(app) && test_wait(app) && !app->tasks.tasks[0].done;
+}
+
+static bool test_external_add(struct desktop *app)
+{
+    if (!tasks_host_submit(app->host, app->tasks.revision, TASKS_ADD, 0, "Other")) return false;
+    enum tasks_action action; enum tasks_result result; struct tasks_view view;
+    bool done = false;
+    for (int i = 0; i < 500 && !done; ++i) {
+        struct gui_event event; (void)gui_window_wait(app->window, 10, &event);
+        done = tasks_host_poll(app->host, &action, &result, &view);
+    }
+    return done && action == TASKS_ADD && result == TASKS_OK;
+}
+
+static bool test_conflict_refresh(struct desktop *app)
+{
+    memcpy(app->input, "Pending", 8); app->input_len = 7;
+    return inject_key(app, GUI_KEY_ENTER, 0) && drain(app) && test_wait(app) &&
+        app->tasks.revision == 4 && app->tasks.count == 2 &&
+        strcmp(app->input, "Pending") == 0 && strstr(app->message, "reloaded") != NULL;
+}
+
+static bool test_close(struct desktop *app, bool ok)
+{
+    gui_window_close(app->window);
+    return tasks_host_close(app->host) && ok;
+}
+
+static int durable_test_create(const char *directory)
+{
+    struct desktop app = {0};
+    if (!test_open(&app, directory)) return 1;
+    bool ok = test_add_with_pending_text(&app) && test_toggle_undo(&app) &&
+              test_external_add(&app) && test_conflict_refresh(&app);
+    ok = test_close(&app, ok);
+    puts(ok ? "durable write/conflict: PASS" : "durable write/conflict: FAIL");
+    return ok ? 0 : 1;
+}
+
+static bool test_reopened_undo(struct desktop *app)
+{
+    return app->tasks.count == 2 && app->tasks.revision == 4 && app->undo_available &&
+        inject_key(app, GUI_KEY_Z, GUI_MOD_CTRL) && drain(app) && test_wait(app) &&
+        app->tasks.count == 1 && app->tasks.revision == 5;
+}
+
+static bool test_invalid_title(struct desktop *app)
+{
+    return inject_key(app, GUI_KEY_ENTER, 0) && drain(app) && test_wait(app) &&
+        app->tasks.revision == 5 && strstr(app->message, "Could not save") != NULL;
+}
+
+static int durable_test_reopen(const char *directory)
+{
+    struct desktop app = {0};
+    if (!test_open(&app, directory)) return 1;
+    bool ok = test_reopened_undo(&app) && test_invalid_title(&app);
+    ok = test_close(&app, ok);
+    puts(ok ? "durable reopen/undo/refusal: PASS" : "durable reopen/undo/refusal: FAIL");
+    return ok ? 0 : 1;
+}
+static bool durable_test_phase(const char *directory, int phase)
+{
+    pid_t child = fork();
+    if (child < 0) return false;
+    if (!child) {
+        if (phase == 2) {
+            char missing[4096];
+            (void)snprintf(missing, sizeof(missing), "%s/missing/child", directory);
+            struct desktop app = {0};
+            bool opened = test_open(&app, missing);
+            _exit(!opened && app.startup_failed ? 0 : 1);
+        }
+        _exit(phase ? durable_test_reopen(directory) : durable_test_create(directory));
+    }
+    int status;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool durable_test_remove(const char *directory)
+{
+    char path[4096];
+    static const char *const files[] = { "resident.db-wal", "resident.db-shm", "resident.db" };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(files)/sizeof(files[0]); ++i) {
+        (void)snprintf(path, sizeof(path), "%s/zcode/%s", directory, files[i]);
+        if (unlink(path) && errno != ENOENT) ok = false;
+    }
+    (void)snprintf(path, sizeof(path), "%s/zcode", directory);
+    if (rmdir(path) && errno != ENOENT) ok = false;
+    return rmdir(directory) == 0 && ok;
+}
+
+static int durable_test_run(void)
+{
+    char directory[] = "/tmp/z23-tasks-desktop-test.XXXXXX";
+    if (!mkdtemp(directory)) return 1;
+    bool ok = true;
+    for (int phase = 0; phase < 3 && ok; ++phase) ok = durable_test_phase(directory, phase);
+    ok = durable_test_remove(directory) && ok;
+    puts(ok ? "durable GUI worker and reopen: PASS" : "durable GUI worker and reopen: FAIL");
+    return ok ? 0 : 1;
+}
+#endif
+
+static int desktop_arguments(struct desktop *app, int argc, char **argv)
+{
+#ifdef TASKS_DURABLE_HOST
+    if (argc == 3 && strcmp(argv[1], "--data-dir") == 0) {
+        app->host = tasks_host_open(argv[2]);
+        if (!app->host) {
+            fprintf(stderr, "tasks: cannot open selected private data directory\n");
+            return 1;
+        }
+        app->pending = true;
+        return 0;
+    }
+#else
+    (void)app;
+#endif
+    if (argc == 1) return 0;
+#ifdef TASKS_DURABLE_HOST
+    fprintf(stderr, "usage: %s [--self-test | --data-dir ABSOLUTE]\n", argv[0]);
+#else
+    fprintf(stderr, "usage: %s [--self-test]\n", argv[0]);
+#endif
+    return 2;
+}
+
+static bool desktop_events(struct desktop *app)
+{
+    while (app->running) {
+        struct gui_event event;
+#ifdef TASKS_DURABLE_HOST
+        if (app->host && durable_poll(app) && !draw(app)) return false;
+        if (!app->running) break;
+        int timeout = app->host && app->pending ? 50 : -1;
+#else
+        int timeout = -1;
+#endif
+        if (gui_window_wait(app->window, timeout, &event)) {
+            input_event(app, &event);
+            if (app->running && !draw(app)) return false;
+        }
+    }
+    return true;
+}
+
+static int desktop_run(struct desktop *app)
+{
+    if (!open_window(app, GUI_BACKEND_AUTO)) {
+#ifdef TASKS_DURABLE_HOST
+        if (app->host) (void)tasks_host_close(app->host);
+#endif
+        return 1;
+    }
+    bool ok = draw(app) && desktop_events(app);
+    gui_window_close(app->window);
+#ifdef TASKS_DURABLE_HOST
+    if (!ok) {
+        if (app->host) (void)tasks_host_close(app->host);
+        return 1;
+    }
+    if (app->host && !tasks_host_close(app->host)) return 1;
+    if (app->startup_failed) return 1;
+#endif
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--self-test") == 0)
         return self_test();
-    if (argc != 1) {
-        fprintf(stderr, "usage: %s [--self-test]\n", argv[0]);
-        return 2;
-    }
+#if defined(TASKS_DESKTOP_TEST) && defined(TASKS_DURABLE_HOST)
+    if (argc == 2 && strcmp(argv[1], "--worker-self-test") == 0) return durable_test_run();
+#endif
     struct desktop app = {0};
-    if (!open_window(&app, GUI_BACKEND_AUTO))
-        return 1;
-    if (!draw(&app)) {
-        gui_window_close(app.window);
-        return 1;
-    }
-    while (app.running) {
-        struct gui_event event;
-        if (gui_window_wait(app.window, -1, &event)) {
-            input_event(&app, &event);
-            if (app.running && !draw(&app)) {
-                gui_window_close(app.window);
-                return 1;
-            }
-        }
-    }
-    gui_window_close(app.window);
-    return 0;
+    int result = desktop_arguments(&app, argc, argv);
+    return result ? result : desktop_run(&app);
 }

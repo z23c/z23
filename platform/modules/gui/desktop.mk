@@ -6,11 +6,16 @@ ZCL_HOST_OS ?= $(shell uname -s)
 ZCL_HOST_WINDOWS ?= $(filter MINGW% MSYS% CYGWIN% Windows_NT,$(ZCL_HOST_OS))
 include platform/modules/gui/gui.mk
 APP_OUT ?= build/desktop/$(APP)/$(ZCL_HOST_OS)
-ZCL_C_STD ?= $(shell printf 'int main(void){return 0;}' | $(CC) -std=c23 -x c -fsyntax-only - >/dev/null 2>&1 && echo c23 || echo c2x)
+desktop_detect_c_std = $(shell printf 'int main(void){return 0;}' | $(CC) -std=c23 -x c -fsyntax-only - >/dev/null 2>&1 && echo c23 || echo c2x)
+# Resolve this fallback on the first compile. A no-change build never probes CC.
+ZCL_C_STD ?= $(eval ZCL_C_STD := $(desktop_detect_c_std))$(value ZCL_C_STD)
 desktop_sources := $(GUI_SRCS) $(GUI_DEP_SRCS)
 desktop_objects := $(addprefix $(APP_OUT)/obj/,$(desktop_sources:.c=.o))
 app_objects := $(addprefix $(APP_OUT)/obj/,$(APP_SRCS:.c=.o))
 desktop_includes := $(addsuffix /include,$(addprefix -Iplatform/modules/,gui base json util sha3 platform))
+ifneq ($(filter $(GUI_DIR)/src/window_x11.c,$(GUI_SRCS)),)
+desktop_includes += -isystem vendor/x11/include
+endif
 desktop_defines := -D_POSIX_C_SOURCE=200809L
 desktop_libs := -lm -lpthread -ldl
 desktop_image := $(APP_OUT)/$(APP)

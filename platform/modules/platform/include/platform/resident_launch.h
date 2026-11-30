@@ -1,22 +1,14 @@
 /* Copyright 2026 Rhett Creighton - Apache-2.0
  * Purpose: exact resident process launch bound to an accepted artifact */
-/* Exact resident process launch bound to an accepted artifact.
+/* The caller supplies the digest and file identity of an accepted program.
+ * prepare() pins and verifies the file. spawn() returns a receipt for the
+ * mapped process and supplies the child with a nonce-bound IPC socket.
  *
- * The launcher half of the app-run seam: given an artifact the caller has
- * ALREADY accepted (content root + positioned-file identity), prepare()
- * re-proves the live bytes and handle identity, spawn() executes exactly
- * that inode via fexecve(2) — never a pathname re-open — hands the child
- * one inherited IPC socket at a fixed descriptor, and returns a receipt
- * binding pid + start token + nonce + image identity. Result frames the
- * child sends back are accepted only while they carry this launch's nonce,
- * so a superseded launch's late results are rejected by name.
- *
- * Platform posture follows os_binary_slots: there is no descriptor-bound
- * execution on macOS or Windows (platform_execve_fd refuses ENOTSUP by
- * design), so spawn() refuses by name there rather than reconstructing a
- * pathname — a TOCTOU hole dressed as a launch. Only Linux proves a mapped
- * image today; the receipt says which proof it carries.
- */
+ * Linux executes the pinned descriptor. macOS starts the child suspended,
+ * compares its mapped CodeDirectory hash with the pinned file's hash, and
+ * resumes it on a match. Windows refuses exact resident launch with ENOTSUP.
+ * The separate spawn_confined() entry point requires a supported Linux
+ * sandbox profile. Consult exec_state for the confinement handshake. */
 #ifndef ZCL_PLATFORM_RESIDENT_LAUNCH_H
 #define ZCL_PLATFORM_RESIDENT_LAUNCH_H
 
@@ -60,7 +52,7 @@ struct resident_launch_accepted {
  * exec itself: the child may have died between the marker and the exec.
  * ARMED_UNCERTAIN says exactly that - the sandbox was armed, the exec is not
  * proven (it becomes CONFIRMED only when /proc/<pid>/exe re-proves the image).
- * NOT FROZEN: N4 (macOS backend) follows this enum. */
+ */
 enum resident_exec_state {
     RESIDENT_EXEC_NONE = 0,         /* no confined handshake ran (or unconfined) */
     RESIDENT_EXEC_ARMED_UNCERTAIN,  /* marker then EOF: armed, exec unproven */
@@ -78,7 +70,8 @@ enum resident_exec_state {
  * reuse. `mapped_proof` names what was proven: "fexecve_inode" (the kernel
  * mapped the exact inode this launcher pinned) on every Linux spawn, or
  * "proc_exe_triple" when the child lived long enough for the post-spawn
- * /proc/<pid>/exe re-proof as well. */
+ * /proc/<pid>/exe re-proof as well. macOS reports "cdhash_suspended" after
+ * verifying the suspended child against the pinned CodeDirectory hash. */
 struct resident_receipt {
     char nonce[RESIDENT_LAUNCH_NONCE_HEX + 1u];
     char image_sha3_hex[RESIDENT_LAUNCH_DIGEST_HEX + 1u];
@@ -163,10 +156,9 @@ bool resident_launch_prepare(struct resident_launch *launch,
                              const char *image_path,
                              const struct resident_launch_accepted *accepted,
                              char *error, size_t error_size);
-/* fork + fexecve(pinned fd); the child inherits exactly one descriptor:
- * the IPC socket at RESIDENT_LAUNCH_CHILD_FD (n_extra_fds must be 0). Returns only after the exec
- * outcome is known (exec failure is reported here, not silently lost) and
- * the receipt is complete. */
+/* Launches the prepared image with the IPC socket at RESIDENT_LAUNCH_CHILD_FD
+ * and returns the platform's mapped-image receipt on success. Unconfined
+ * callers must leave n_extra_fds at zero and null_stdio disabled. */
 bool resident_launch_spawn(struct resident_launch *launch,
                            char *const argv[], char *const envp[],
                            struct resident_receipt *receipt,
