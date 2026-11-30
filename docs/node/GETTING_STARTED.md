@@ -949,25 +949,20 @@ The dev binary lives at `build/bin/z23-dev` — a fast local build without
 link-time optimization (LTO), for iteration only; never use it for
 production/release.
 
-### Running the full test suite and lint
+### Gates and landing
 
-Before committing or pushing, run the canonical gates:
+Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Procedure is
+[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time.
+The [`z23-dev` skill](../../.claude/skills/z23-dev/SKILL.md) points there.
+Local gates, not a push:
 
 ```bash
 make -j"$(getconf _NPROCESSORS_ONLN)" test-parallel   # canonical runner (never invoke test_zcl directly)
 make lint            # all defensive-coding + doc-accuracy gates
 make ci              # local gate: lint + build + tests
 ```
-
-### Going deeper
-
-The [`z23-dev` skill](../../.claude/skills/z23-dev/SKILL.md) is the
-full developer operating manual: the source-code navigator
-(`z23 code sym|refs|find`, cheaper than grepping), the hot-swap tiers
-for the fastest live-data loop on a small set of read-only leaves, the eight
-code shapes and where new code goes, the defensive-coding rules enforced by
-`make lint`, and the push-time traps (focused-test mapping, the pre-push
-SIGPIPE false-block). Read it before making any code change.
 
 ---
 
