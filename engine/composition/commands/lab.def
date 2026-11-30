@@ -10,7 +10,8 @@ ZCL_COMMAND_BRANCH("lab", "",
 
 ZCL_COMMAND_READY_COMMAND(
     "lab.run", "lab", "",
-    "Compile one C file and run it confined, returning exit, output and sanitizer findings",
+    "Linux only: compile one C file and run it confined, returning exit, output and sanitizer findings",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
     "Compiles `file` (one .c translation unit, at most 256 KiB, a regular file "
     "you own) with -std=c23 -O1 -g -Wall -Wextra -Werror -pedantic and libc and "
     "libm only, with AddressSanitizer and UndefinedBehaviorSanitizer when the "
@@ -42,7 +43,8 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "lab.test", "lab", "",
-    "Compile one C file once and run a list of stdin/args cases confined, with pass or fail and a diff",
+    "Linux only: compile one C file once and run confined cases with pass or fail and a diff",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
     "Compiles `file` as lab.run does, then runs each case from `cases` (a path "
     "to a JSON file or an inline JSON array of up to 256 objects with name and "
     "optional stdin, args, expect_stdout, expect_exit) confined and reports "
@@ -79,7 +81,8 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_COMMAND(
     "lab.promote", "lab", "",
-    "Turn one C23 file that passes its lab cases into a signed one-shot plugin",
+    "Linux only: turn one C23 file that passes its lab cases into a signed one-shot plugin",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
     "Runs `cases` against `file` exactly as lab.test does (fresh, sanitized "
     "build) and refuses with LAB_PROMOTE_CASES_FAILED, writing nothing, unless "
     "every case passes. Then builds a release image of the same source with "
@@ -114,7 +117,8 @@ ZCL_COMMAND_READY_COMMAND(
 
 ZCL_COMMAND_READY_READ(
     "lab.show", "lab", "",
-    "Show the stored lab receipt for one root",
+    "Linux only: show the stored lab receipt for one root",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
     "Returns the receipt stored under a 128-hex root from an earlier lab.run "
     "or lab.test, exactly as stored (compiler diagnostics, run result, "
     "sanitizer and confinement sections). Reads only the lab state directory "
