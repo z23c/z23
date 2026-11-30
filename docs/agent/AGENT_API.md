@@ -2,22 +2,19 @@
 
 # AGENT_API.md — native API for AI coding operators
 
-The agent interface is the **native command registry** (`z23 <command>`);
-[`docs/dev/NATIVE_COMMAND_INTERFACE.md`](../dev/NATIVE_COMMAND_INTERFACE.md) is the primary
-reference. Shell wrappers are compatibility shims only. New feature work follows
-[`docs/agent/AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md): REST resource first,
-database schema, ActiveRecord model, validations, relationships, service
-workflow, REST route contract, then the native surface.
-
-Commands are written as typed registry leaves (`z23 ops state`,
-`z23 core status brief`); `z23 discover help` lists them. A few first-call
-commands have no leaf yet and are served only by the flat names in
-`g_cli_static_agent_routes`; they are marked in the table below and work as
-shown. Do not add new flat commands; add a registry leaf
-(see [`docs/dev/CODEBASE_MAP.md`](../dev/CODEBASE_MAP.md) §2 "Add a native command").
-Everything below the "First calls" table is response-schema transcription that
-the running node returns anyway — prefer `z23 discover schema <leaf>` or
-just calling the command.
+Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Feature slices follow
+[`docs/agent/AGENT_ARCHITECTURE.md`](./AGENT_ARCHITECTURE.md). This page is the
+native registry (`z23 <command>`).
+[`docs/dev/NATIVE_COMMAND_INTERFACE.md`](../dev/NATIVE_COMMAND_INTERFACE.md)
+is the primary reference. Shell wrappers are compatibility shims only.
+Typed leaves (`z23 ops state`, `z23 core status brief`) are listed by
+`z23 discover help`. Names with no leaf yet stay in
+`g_cli_static_agent_routes` and are marked below. Do not add flat commands;
+add a registry leaf
+([`docs/dev/CODEBASE_MAP.md`](../dev/CODEBASE_MAP.md) §2 "Add a native command").
+The tables below transcribe node replies. Prefer `z23 discover schema <leaf>`.
 
 ## First calls
 
