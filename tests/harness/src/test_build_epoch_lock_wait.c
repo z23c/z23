@@ -243,6 +243,110 @@ static int test_build_epoch_lock_wait_relative(const char *root)
     return failures;
 }
 
+#if defined(__linux__)
+static int test_build_epoch_lock_wait_deleted(const char *root)
+{
+    int failures = 0, readyfd[2] = {-1, -1}, fd = -1, held = -1;
+    char lock[512], backup[512], proc[128], target[1024];
+    char err[1024], pid_text[32];
+    pid_t holder;
+    ssize_t n;
+    (void)snprintf(lock, sizeof lock, "%s/deleted.lock", root);
+    (void)snprintf(backup, sizeof backup, "%s/deleted.backup", root);
+    bel_env_clear();
+    TEST("epoch lock: deleted target requires matching inode") {
+        fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        ASSERT(fd >= 0);
+        ASSERT(link(lock, backup) == 0);
+        ASSERT(pipe(readyfd) == 0);
+        holder = fork();
+        ASSERT(holder >= 0);
+        if (holder == 0) {
+            held = open(lock, O_RDWR | O_CLOEXEC);
+            (void)close(readyfd[0]);
+            if (held < 0 || flock(held, LOCK_EX) != 0 ||
+                write(readyfd[1], &held, sizeof held) != sizeof held)
+                _exit(2);
+            for (;;)
+                pause();
+        }
+        g_bel_holder = holder;
+        (void)close(readyfd[1]);
+        readyfd[1] = -1;
+        ASSERT(read(readyfd[0], &held, sizeof held) == sizeof held);
+        ASSERT(unlink(lock) == 0);
+        ASSERT(link(backup, lock) == 0);
+        (void)snprintf(proc, sizeof proc, "/proc/%ld/fd/%d", (long)holder, held);
+        n = readlink(proc, target, sizeof target - 1);
+        ASSERT(n > 0 && (size_t)n < sizeof target - 1);
+        target[n] = '\0';
+        ASSERT(strstr(target, " (deleted)") != NULL);
+        (void)snprintf(pid_text, sizeof pid_text, "%ld", (long)holder);
+        (void)setenv("ZCL_BUILD_EPOCH_LOCK_TIMEOUT", "1", 1);
+        ASSERT(bel_capture("epoch-wait", fd, lock, "epoch admission", err,
+                           sizeof err) == 1);
+        ASSERT(strstr(err, pid_text) != NULL);
+        ASSERT(unlink(lock) == 0);
+        { int replacement = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+          ASSERT(replacement >= 0); (void)close(replacement); }
+        ASSERT(bel_capture("epoch-wait", fd, lock, "epoch admission", err,
+                           sizeof err) == 1);
+        ASSERT(strstr(err, "unknown (no matching open file descriptor found)") != NULL);
+        PASS();
+    } _test_next:;
+    bel_holder_stop();
+    if (fd >= 0) (void)close(fd);
+    if (readyfd[0] >= 0) (void)close(readyfd[0]);
+    if (readyfd[1] >= 0) (void)close(readyfd[1]);
+    bel_env_restore();
+    return failures;
+}
+
+static int test_build_epoch_lock_wait_suffix(const char *root)
+{
+    int failures = 0, readyfd[2] = {-1, -1}, fd = -1;
+    char lock[512], other[512], err[1024], ready = 0;
+    pid_t holder;
+    (void)snprintf(lock, sizeof lock, "%s/suffix.lock", root);
+    (void)snprintf(other, sizeof other, "%s/suffix.lock (deleted)x", root);
+    bel_env_clear();
+    TEST("epoch lock: similar suffix does not name holder") {
+        fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        ASSERT(fd >= 0);
+        ASSERT(link(lock, other) == 0);
+        ASSERT(pipe(readyfd) == 0);
+        holder = fork();
+        ASSERT(holder >= 0);
+        if (holder == 0) {
+            int held;
+            (void)close(fd);
+            (void)close(readyfd[0]);
+            held = open(other, O_RDWR | O_CLOEXEC);
+            if (held < 0 || flock(held, LOCK_EX) != 0 ||
+                write(readyfd[1], "x", 1) != 1)
+                _exit(2);
+            for (;;)
+                pause();
+        }
+        g_bel_holder = holder;
+        (void)close(readyfd[1]);
+        readyfd[1] = -1;
+        ASSERT(read(readyfd[0], &ready, 1) == 1);
+        (void)setenv("ZCL_BUILD_EPOCH_LOCK_TIMEOUT", "1", 1);
+        ASSERT(bel_capture("epoch-wait", fd, lock, "epoch admission", err,
+                           sizeof err) == 1);
+        ASSERT(strstr(err, "unknown (no matching open file descriptor found)") != NULL);
+        PASS();
+    } _test_next:;
+    bel_holder_stop();
+    if (fd >= 0) (void)close(fd);
+    if (readyfd[0] >= 0) (void)close(readyfd[0]);
+    if (readyfd[1] >= 0) (void)close(readyfd[1]);
+    bel_env_restore();
+    return failures;
+}
+#endif
+
 int test_build_epoch_lock_wait(void);
 int test_build_epoch_lock_wait(void)
 {
@@ -251,6 +355,10 @@ int test_build_epoch_lock_wait(void)
     test_make_tmpdir(root, sizeof root, "epoch_lock", "root");
     failures = test_build_epoch_lock_wait_cases(root);
     failures += test_build_epoch_lock_wait_relative(root);
+#if defined(__linux__)
+    failures += test_build_epoch_lock_wait_deleted(root);
+    failures += test_build_epoch_lock_wait_suffix(root);
+#endif
     (void)test_rm_rf_recursive(root);
     if (failures == 0)
         printf("test_build_epoch_lock_wait: all passed\n");

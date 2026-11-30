@@ -129,14 +129,17 @@ static void bel_scan_pid(const char *lock, const char *pid, char *holders,
         if (snprintf(fdpath, sizeof fdpath, "%s/%s", dirpath, ent->d_name) >=
             (int)sizeof fdpath)
             continue;
-        n = readlink(fdpath, target, sizeof target - 1);
-        if (n < 0)
+        n = readlink(fdpath, target, sizeof target);
+        if (n < 0 || (size_t)n == sizeof target)
             continue;
         target[n] = '\0';
         if (strcmp(target, lock) != 0) {
-            char deleted[PATH_MAX];
-            (void)snprintf(deleted, sizeof deleted, "%s (deleted)", lock);
-            if (strcmp(target, deleted) != 0)
+            static const char suffix[] = " (deleted)";
+            size_t lock_len = strlen(lock);
+            if ((size_t)n < sizeof suffix - 1 ||
+                lock_len != (size_t)n - (sizeof suffix - 1) ||
+                memcmp(target, lock, lock_len) != 0 ||
+                strcmp(target + lock_len, suffix) != 0)
                 continue;
         }
         if (!bel_same_file(lock, fdpath))
