@@ -22,6 +22,8 @@
 #include "proof_dependencies.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,9 +133,6 @@ static const char *const dln_check_rels[] = {
     "vendor/tor/src/ext/ed25519/ref10/libed25519_ref10.a",
     "vendor/tor/src/ext/keccak-tiny/libkeccak-tiny.a",
     "build/githooks/pre-push",
-    "build/bin/z23-lint",
-    "build/bin/z23-fleet-observe",
-    "build/bin/gen_capability_inventory",
     "build/hotswap/zcl_rollback_fixture_a.so",
     "build/hotswap/zcl_rollback_fixture_b.so",
     "build/fixtures/rlc_child_v1",
@@ -325,10 +324,55 @@ _test_next:;
 }
 #endif
 
+#if !defined(_WIN32)
+static int dln_checker_freshness(void)
+{
+    int failures = 0;
+    TEST("lane new: checker builds from lane source despite future-dated donor") {
+        char parent[512], root[600], lane[600], path[800], out[512], text[32];
+        struct json_value input;
+        struct zcl_command_reply reply;
+        test_make_tmpdir(parent, sizeof(parent), "dev_lane", "checker-source");
+        (void)snprintf(root, sizeof(root), "%s/root", parent);
+        (void)snprintf(lane, sizeof(lane), "%s/lane", parent);
+        ASSERT(dln_mkdir_p(root) && dln_fixture(root));
+        ASSERT(dln_write_dep(root, "Makefile", "install-hooks:\n\t@chmod u+x build/githooks/pre-push\n\t@git config core.hooksPath build/githooks\nbuild/bin/gen_capability_inventory: seed.txt\n\t@mkdir -p build/bin\n\t@cp seed.txt build/bin/gen_capability_inventory\n"));
+        ASSERT(dln_write_dep(root, ".gitignore", "build/\nvendor/\n") && dln_write_dep(root, "seed.txt", "lane-B\n") && dln_commit(root, "lane B"));
+        (void)snprintf(path, sizeof(path), "%s/build/bin/gen_capability_inventory", root);
+        ASSERT(dln_write_dep(root, "build/bin/gen_capability_inventory", "donor-A\n"));
+        struct timespec future[2] = {{2147483000, 0}, {2147483000, 0}};
+        ASSERT(utimensat(AT_FDCWD, path, future, 0) == 0);
+        json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "path", lane) && json_push_kv_str(&input, "base", "HEAD"));
+        dln_call(root, &input, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const char *argv[] = {"make", "-s", "-C", lane, "build/bin/gen_capability_inventory", NULL};
+        ASSERT(zcl_spawn_capture(argv, out, sizeof(out), 30000) == 0);
+        (void)snprintf(path, sizeof(path), "%s/build/bin/gen_capability_inventory", lane);
+        FILE *f = fopen(path, "rb");
+        ASSERT(f != NULL);
+        size_t n = fread(text, 1, sizeof(text) - 1, f);
+        ASSERT(!ferror(f) && fclose(f) == 0);
+        text[n] = 0;
+        ASSERT_STR_EQ(text, "lane-B\n");
+        json_free(&input); zcl_command_reply_free(&reply);
+        const char *rm[] = {"worktree", "remove", "--force", lane, NULL};
+        (void)dln_git(root, rm);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+#endif
+
 int test_dev_lane(void);
 int test_dev_lane(void)
 {
     int failures = 0;
+#if !defined(_WIN32)
+    failures += dln_checker_freshness();
+#endif
 
     TEST("lane: the leaf is registered with path and base") {
         const struct zcl_command_spec *spec =
@@ -363,9 +407,15 @@ int test_dev_lane(void)
         ASSERT(dln_bool(&reply, "ok"));
         ASSERT_STR_EQ(dln_str(&reply, "path"), lane);
         ASSERT(strlen(dln_str(&reply, "head")) == 40);
-        ASSERT(dln_int(&reply, "dependencies") == 18);
+        ASSERT(dln_int(&reply, "dependencies") == 15);
         ASSERT(dln_int(&reply, "libtor_links") == 1);
         ASSERT(dln_bool(&reply, "hooks_installed"));
+        const char *const local_tools[] = {"z23-lint", "z23-fleet-observe", "gen_capability_inventory"};
+        for (size_t j = 0; j < sizeof(local_tools) / sizeof(local_tools[0]); j++) {
+            ASSERT((size_t)snprintf(check, sizeof(check), "%s/build/bin/%s", lane, local_tools[j]) < sizeof(check));
+            ASSERT(stat(check, &dst) != 0 && errno == ENOENT);
+        }
+
 
         for (i = 0; dln_check_rels[i]; i++) {
             ASSERT((size_t)snprintf(srcp, sizeof(srcp), "%s/%s", root,
@@ -418,7 +468,7 @@ int test_dev_lane(void)
         (void)json_push_kv_str(&input, "base", "HEAD");
         dln_call(root, &input, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
-        ASSERT(dln_int(&reply, "dependencies") == 18);
+        ASSERT(dln_int(&reply, "dependencies") == 15);
         zcl_command_reply_free(&reply);
 
         for (i = 0; dln_check_rels[i]; i++) {
@@ -500,12 +550,12 @@ int test_dev_lane(void)
     TEST("lane new: several missing dependencies are all named once") {
         char parent[512], root[600], lane[600], victim[800];
         static const char *const gone[] = {
-            "vendor/tor/libtor.a", "build/githooks", "build/bin/z23-lint",
+            "vendor/tor/libtor.a", "build/githooks", "build/fixtures/rlc_child_v1",
         };
         static const char *const fixes[] = {
             "make tor-full", "make install-hooks",
-            ("make build/bin/z23-lint build/bin/z23-fleet-observe "
-             "build/bin/gen_capability_inventory"),
+            ("make build/fixtures/rlc_child_v1 build/fixtures/rlc_child_broken "
+             "build/fixtures/otlp_startup_probe"),
         };
         struct json_value input;
         struct zcl_command_reply reply;
@@ -575,9 +625,12 @@ int test_dev_lane(void)
         ASSERT(strlen(reply.error.evidence) <= 255);
         ASSERT(strlen(reply.error.next_action) <= 255);
         ASSERT(dln_tally(reply.error.evidence, &shown, &hidden));
-        ASSERT(hidden > 0 && shown + hidden == 18);
-        ASSERT(dln_tally(reply.error.next_action, &shown, &hidden));
-        ASSERT(hidden == 1 && shown + hidden == 6);
+        ASSERT(hidden > 0 && shown + hidden == 15);
+        ASSERT(!strstr(reply.error.next_action, "; +"));
+        ASSERT(strstr(reply.error.next_action, "make tor-full") != NULL);
+        ASSERT(strstr(reply.error.next_action, "make install-hooks") != NULL);
+        ASSERT(strstr(reply.error.next_action, "make test_parallel") != NULL);
+        ASSERT(strstr(reply.error.next_action, "make build/fixtures/rlc_child_v1") != NULL);
         vend = strstr(reply.error.next_action, "make vendor");
         ASSERT(vend != NULL);
         ASSERT(strstr(vend + 1, "make vendor") == NULL);
@@ -646,7 +699,7 @@ int test_dev_lane(void)
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT_STR_EQ(dln_str(&reply, "lease_path"), lease);
         ASSERT(dln_bool(&reply, "signing_configured"));
-        ASSERT(dln_bool(&reply, "precheck_lint_present"));
+        ASSERT(!dln_bool(&reply, "precheck_lint_present"));
         f = fopen(lease, "r");
         ASSERT(f != NULL);
         got = fread(body, 1, sizeof(body) - 1, f);

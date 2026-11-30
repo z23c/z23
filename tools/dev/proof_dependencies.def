@@ -46,11 +46,12 @@ ZCL_DEP("vendor/tor/src/ext/ed25519/ref10/libed25519_ref10.a", ZCL_DEP_ALL,
 ZCL_DEP("vendor/tor/src/ext/keccak-tiny/libkeccak-tiny.a", ZCL_DEP_ALL,
         ZCL_DEP_HOST_ANY, 0, ZCL_DEP_SCAN)
 ZCL_DEP("build/githooks", ZCL_DEP_PL, ZCL_DEP_HOST_ANY, 0, ZCL_DEP_COPY)
-/* Checker binaries the sealed generated-docs gate execs. */
-ZCL_DEP("build/bin/z23-lint", ZCL_DEP_PL, ZCL_DEP_HOST_ANY, 0, ZCL_DEP_COPY)
-ZCL_DEP("build/bin/z23-fleet-observe", ZCL_DEP_PL, ZCL_DEP_HOST_ANY, 0,
+/* Source-built checkers are rebuilt in the target lane, never cloned from
+ * a potentially different checkout. Proof generations still require them. */
+ZCL_DEP("build/bin/z23-lint", ZCL_DEP_PROOF, ZCL_DEP_HOST_ANY, 0, ZCL_DEP_COPY)
+ZCL_DEP("build/bin/z23-fleet-observe", ZCL_DEP_PROOF, ZCL_DEP_HOST_ANY, 0,
         ZCL_DEP_COPY)
-ZCL_DEP("build/bin/gen_capability_inventory", ZCL_DEP_PL, ZCL_DEP_HOST_ANY,
+ZCL_DEP("build/bin/gen_capability_inventory", ZCL_DEP_PROOF, ZCL_DEP_HOST_ANY,
         0, ZCL_DEP_COPY)
 /* Fixture images the rollback group dlopens by name (Linux proofs only). */
 ZCL_DEP("build/hotswap/zcl_rollback_fixture_a.so", ZCL_DEP_PL,
