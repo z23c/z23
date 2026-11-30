@@ -10,6 +10,8 @@ North Star: software made for you, not imposed on you, with exact source identit
 
 Volunteers and the agents they drive: start at [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md). This file is for maintainers.
 
+Read this contract, then [THE_Z23_WAY.md](docs/THE_Z23_WAY.md) (the one loop: lane, brief, verify, review, land), then [DEVELOPING.md](docs/dev/DEVELOPING.md) one section at a time. Operator machines and operations: [FLEET.md](docs/agent/FLEET.md). Join, mail, and wiki: [FLEET_GUIDE.md](docs/agent/FLEET_GUIDE.md). FLEET.md is not the agent start guide.
+
 ## Layout
 
 - `core/` sealed consensus truth (`core/MANIFEST.sha3`); no nested guide, the seal gate rejects extra files. Edit only through [`core/UNSEAL.md`](core/UNSEAL.md).

@@ -22,19 +22,16 @@ hosts and land changes. You do not need them to contribute.
 
 Copyright 2026 Rhett Creighton. Licensed under the Apache License, Version 2.0.
 
-This is a curated map, not an inventory. The documentation hierarchy is:
+This is a curated map, not an inventory. Maintainer reading order:
 
-1. [`../README.md`](../README.md) — public product explanation.
-2. [`../AGENTS.md`](../AGENTS.md) (maintainers) — model-neutral entry point for maintainers and fleet agents. Public volunteers start at [`../.github/CONTRIBUTING.md`](../.github/CONTRIBUTING.md).
-3. [`work/FORWARD_PLAN.md`](work/FORWARD_PLAN.md) (maintainers) — current ordered work.
-3a. [`THE_Z23_WAY.md`](THE_Z23_WAY.md) (maintainers) — the one standard loop for Claude, Codex and humans: lane, brief, verify, review, land.
-3b. [`START_HERE.md`](agent/START_HERE.md) (maintainers): the maintainer route through AGENTS.md and THE_Z23_WAY.md
-4. [`DEVELOPING.md`](dev/DEVELOPING.md) — detailed developer procedure.
-5. [`HANDOFF.md`](agent/HANDOFF.md) (maintainers) — current state of the maintainer's hosted node
-   only.
-6. This page — map to specialist documentation.
-7. [`../CLAUDE.md`](../CLAUDE.md) and vendor-specific skills — thin
-   compatibility adapters, not independent project doctrine.
+1. [`../AGENTS.md`](../AGENTS.md) — the contract. Public volunteers start at [`../.github/CONTRIBUTING.md`](../.github/CONTRIBUTING.md).
+2. [`THE_Z23_WAY.md`](THE_Z23_WAY.md) — the one loop: lane, brief, verify, review, land.
+3. [`DEVELOPING.md`](dev/DEVELOPING.md) — procedure; open one section.
+4. [`agent/START_HERE.md`](agent/START_HERE.md) — the same route in short form.
+
+Operator machines and operations: [`agent/FLEET.md`](agent/FLEET.md). Join, mail, and wiki: [`agent/FLEET_GUIDE.md`](agent/FLEET_GUIDE.md). FLEET.md is not the agent start guide.
+
+Also on this map: [`../README.md`](../README.md) (public product), [`work/FORWARD_PLAN.md`](work/FORWARD_PLAN.md) (current work), [`agent/HANDOFF.md`](agent/HANDOFF.md) (hosted-node re-check, not the contract), and [`../CLAUDE.md`](../CLAUDE.md) (thin adapter, not doctrine).
 
 Commands: `discover.help`, `discover.search`, `discover.wiki`, `discover.read`
 
@@ -153,8 +150,8 @@ from a hash, signature, test, or reproduction receipt.
 ## Change the code
 
 - [`archive/README.md`](archive/README.md) — historical proposals and retired mechanisms; not current procedure.
-- [`agent/README.md`](agent/README.md) (maintainers) — agent and fleet documents: lanes,
-  fleet guide, board, ledger, triggers, wiki, work cards, safety gates.
+- [`agent/README.md`](agent/README.md) (maintainers) — agent document index: lanes,
+  operator machines, join/mail/wiki, board, ledger, triggers, work cards, safety gates.
 - [`dev/README.md`](dev/README.md) — developer references: build and test
   loop, hot-swap, lab, plugins, services, flags, host maintenance.
 - [`node/README.md`](node/README.md) — node references: boot, sync, custody, recovery, security.
@@ -232,8 +229,8 @@ from a hash, signature, test, or reproduction receipt.
 ## Operate and recover a node
 
 - [`RUNBOOK.md`](RUNBOOK.md) — symptom-driven diagnostics and operations.
-- [`FLEET.md`](agent/FLEET.md) (maintainers) — fleet operator guide: machines, joining, tunnel,
-  shells, vitals, board, wiki, agents, roles and troubleshooting.
+- [`FLEET.md`](agent/FLEET.md) (maintainers) — operator machines and operations: roster, tunnel,
+  shells, vitals, roles. Not the agent start guide. Join, mail, and wiki: [`FLEET_GUIDE.md`](agent/FLEET_GUIDE.md).
 - [`fleet-dev/README.md`](fleet-dev/README.md) (maintainers) — maintainer setup for the
   opt-in `z23-fleet` plugin, `z23-fx` and the daily loop.
 - [`FLEET_TRIGGERS.md`](agent/FLEET_TRIGGERS.md) — the closed registry of

@@ -2,15 +2,16 @@
 
 # Agent document index
 
-New to a z23 fleet? Read [THE_Z23_WAY.md](../THE_Z23_WAY.md) first. Then [AGENTS.md](../../AGENTS.md), then select work under its fleet priorities, using
-[FORWARD_PLAN.md](../work/FORWARD_PLAN.md) for scoped context. The development procedure is
-[DEVELOPING.md](../dev/DEVELOPING.md). These adapters do not reorder that work.
+Read [AGENTS.md](../../AGENTS.md) (the contract), then
+[THE_Z23_WAY.md](../THE_Z23_WAY.md) (the one loop: lane, brief, verify,
+review, land), then [DEVELOPING.md](../dev/DEVELOPING.md) one section at a
+time. Public volunteers use [CONTRIBUTING.md](../../.github/CONTRIBUTING.md).
+Current work order: [FORWARD_PLAN.md](../work/FORWARD_PLAN.md).
 
-Before editing, inspect dirty work and `git worktree list --porcelain`, and
-fetch the exact `origin/main` identity. On a managed host, also read its host
-policy and inspect the assigned lane; host policy is not part of the repository.
-A standalone checkout is not exclusive
-ownership or permission to publish; directory layout grants no authority.
+Operator machines and operations: [FLEET.md](FLEET.md). Join, mail, and wiki:
+[FLEET_GUIDE.md](FLEET_GUIDE.md). FLEET.md is not the agent start guide.
+These adapters do not reorder that work. Host policy is not part of the
+repository.
 
 ## Choose the adapter
 
@@ -29,7 +30,8 @@ ownership or permission to publish; directory layout grants no authority.
 | Install the Claude Code plugin | [Z23 plugin for Claude Code](../../.claude/plugin/README.md), opt-in fleet gateway: [fleet plugin](../../.claude/plugin-fleet/README.md) |
 | Inspect experimental unit contracts | [Flash unit](FLASH_UNIT.md), [Executor heuristics](EXECUTOR_HEURISTICS.md) |
 | See where the development system is going | [Development system vision](VISION.md) |
-| Operate the fleet: machines, joining, tunnel, roles | [Fleet guide](FLEET.md) |
+| Operator machines: roster, tunnel, shells, roles | [FLEET.md](FLEET.md) |
+| Join, mail, wiki, gateway grants | [FLEET_GUIDE.md](FLEET_GUIDE.md) |
 | Post to or read the fleet board | [Fleet board](FLEET_BOARD.md) |
 | Read the fleet ledger and its refusals | [Fleet ledger](FLEET_LEDGER.md) |
 | Check the closed trigger registry | [Fleet triggers](FLEET_TRIGGERS.md) |
@@ -46,20 +48,10 @@ proof that a command is available in an older binary.
 
 ## Working rules
 
-- Preserve unrelated dirty work, protected refs, and existing leases.
-- Use native lane and file-claim tools; keep one writer per component. Renew
-  each claim before its reported expiry and release it after the checkpoint.
-- Run heavy builds, proofs, benchmarks, and test matrices through
-  `devbuild --wait`, retaining repository job presets and native locks.
-- Keep services, timers, watchers, and development nodes disabled unless the
-  operator explicitly requests activation.
-- Commit an owned coherent slice normally and retain its exact signed identity
-  for non-author review. A handoff or queued request is not publication.
-- Publish only through the authorized native receipt-gated route described in
-  DEVELOPING.md, then independently verify the exact remote commit.
-- Never stash shared work, force-push, bypass hooks, or weaken a refusal.
-- Use existing task, candidate, action, receipt, and signature authorities.
-  A coordination message is not an independent proof or a new authority.
+The contract, the one loop, and the procedure own these rules:
+[AGENTS.md](../../AGENTS.md), [THE_Z23_WAY.md](../THE_Z23_WAY.md),
+[DEVELOPING.md](../dev/DEVELOPING.md). A coordination message is not an
+independent proof or a new authority.
 
 ## Also in this directory
 

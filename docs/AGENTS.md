@@ -2,7 +2,7 @@
 
 # docs/
 
-Manuals and plans. Index: `README.md`. Procedure: `dev/DEVELOPING.md` (open one section, never the whole file). Ownership map: `dev/CODEBASE_MAP.md`. Fleet: `agent/FLEET.md`, `work/AGENT_FLEET.md`, `agent/`; developer references: `dev/`. Current work order: `work/FORWARD_PLAN.md`.
+Manuals and plans. Index: [README.md](README.md). First reading: [../AGENTS.md](../AGENTS.md) (the contract), then [THE_Z23_WAY.md](THE_Z23_WAY.md) (the one loop: lane, brief, verify, review, land), then [dev/DEVELOPING.md](dev/DEVELOPING.md) (one section). Ownership map: [dev/CODEBASE_MAP.md](dev/CODEBASE_MAP.md). Operator machines: [agent/FLEET.md](agent/FLEET.md). Join, mail, and wiki: [agent/FLEET_GUIDE.md](agent/FLEET_GUIDE.md). FLEET.md is not the agent start guide. Fleet priorities: [work/AGENT_FLEET.md](work/AGENT_FLEET.md). Current work order: [work/FORWARD_PLAN.md](work/FORWARD_PLAN.md).
 
 Generated, never hand-edit (regenerate with the canonical target):
 - `API_REFERENCE.md` from `API_REFERENCE.md.in` and the command `.def` files: `make docs-api-reference` writes `build/gen/API_REFERENCE.md`; it is not tracked.

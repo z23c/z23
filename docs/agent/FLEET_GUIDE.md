@@ -2,12 +2,13 @@
 
 # Fleet guide: joining, mail, wiki and gateway
 
-**Router.** The standard loop is [THE_Z23_WAY.md](../THE_Z23_WAY.md); the
-contract is [AGENTS.md](../../AGENTS.md). This page holds the fleet-only
-detail moved out of the old start page: joining a fleet, gateway grants, mail,
-the wiki and inter-fleet limits. Public volunteers start at
-[CONTRIBUTING.md](../../.github/CONTRIBUTING.md). Fleet machines and
-operations: [FLEET.md](FLEET.md).
+**Router.** Read [AGENTS.md](../../AGENTS.md) (the contract), then
+[THE_Z23_WAY.md](../THE_Z23_WAY.md) (the one loop: lane, brief, verify,
+review, land), then [DEVELOPING.md](../dev/DEVELOPING.md) one section at a
+time. Public volunteers start at
+[CONTRIBUTING.md](../../.github/CONTRIBUTING.md). This page is join, mail,
+and wiki. Operator machines and operations: [FLEET.md](FLEET.md). FLEET.md
+is not the agent start guide.
 
 Each section ends with the document that owns the detail. Commands are real:
 use `build/bin/z23 discover help <path>` and `build/bin/z23 discover schema
@@ -21,28 +22,12 @@ use `build/bin/z23 discover help <path>` and `build/bin/z23 discover schema
 <!-- claim: symbol-present fleet.steer.wiki-write engine/composition/commands/fleet.def # gateway wiki write -->
 <!-- claim: symbol-present fleet.steer.brief engine/composition/commands/fleet.def # paged fleet changes -->
 
-## 1. What z23 is, and what you must not cross
+## 1. What you must not cross
 
-z23 is a public ZClassic full node in one C23 binary. It validates the chain,
-talks to peers, holds wallet state, and can serve over Tor. Around that node
-it carries a build-and-coordination layer, so a group of machines and AI
-agents can write, test and share software together. A set of machines one
-owner runs is a **fleet**.
-
-Four boundaries stay explicit. Source access, builds and tests never cross
-them:
-
-1. Custody and keys: spending funds, exporting keys, weakening custody.
-2. Consensus and the sealed core: predicate changes, or edits under `core/`
-   outside the unseal ritual in [`core/UNSEAL.md`](../../core/UNSEAL.md).
-3. Canonical datadirs: deleting, reindexing or hand-editing a live datadir.
-4. Unreviewed production code: deploying or promoting a build that is not
-   reviewed and landed, or running two deploys at once. Restarts and reviewed
-   upgrades are routine, one host at a time.
-
-Use private fixtures and isolated datadirs for tests. Stop and ask only at
-one of these boundaries; otherwise decide, record it and continue. The full
-contract is [AGENTS.md](../../AGENTS.md), section "Authority and safety".
+Custody, the sealed core, canonical datadirs, and unreviewed production
+stay in [AGENTS.md](../../AGENTS.md), section "Authority and safety".
+Use private fixtures and isolated datadirs. Stop and ask only at those
+boundaries.
 
 ## 2. Join a fleet (intra-fleet)
 
@@ -265,40 +250,19 @@ This scope is not a promise of private inter-fleet communication. See
 There is no private inter-fleet channel. Do not send anything to another fleet
 you would not publish.
 
-## 6. Work productively
+## 6. The loop
 
-- Find your lane with your host's worktree registry. Use a sanctioned worktree. Never
-  touch another worker's checkout.
-- Run heavy builds and tests through your host's build scheduler when it has
-  one (maintainers' hosts use `devbuild --wait`; volunteers run `make` directly).
-- Run a focused registered group: `make t-fast-exact ONLY=<group>`. Find the
-  group for a file with `z23 code tests <path>`.
-- Red, then green: show the new test failing for the intended reason before
-  the fix, then passing. A cached or zero-test run is not a pass.
-- Run `make lint-fast` before you hand work over.
-- Never weaken an assertion, threshold or fail-closed refusal to get green. An
-  honest red is a valid result.
-- Ask the navigator before writing: `z23 code have <thing>`.
+The one loop is [THE_Z23_WAY.md](../THE_Z23_WAY.md): lane, brief, verify,
+review, land. Procedure is one section of
+[DEVELOPING.md](../dev/DEVELOPING.md). Search the wiki before editing.
+Join, mail, and the wiki are the sections above. Find the sanctioned
+worktree in the host's worktree registry before editing another checkout.
+Exact incantations: [COOKBOOK.md](../dev/COOKBOOK.md). The installed
+systemd unit and datadir
+may still carry an older product name; that is the installed name, not
+another product.
 
-Docs: [DEVELOPING.md](../dev/DEVELOPING.md) (order of work),
-[COOKBOOK.md](../dev/COOKBOOK.md) (exact incantations),
-[agent index](README.md). The installed systemd unit and datadir may still
-carry an older product name; that is the installed name, not another product.
-
-## 7. First 15 minutes
-
-1. Read [AGENTS.md](../../AGENTS.md): the four authority rules.
-2. Confirm your sanctioned worktree in your host's worktree registry.
-3. Fetch the exact `origin/main`; record your base sha.
-4. Join the fleet if you are new: invite, join, admit (section 2).
-5. Run `z23 fleet wiki find <your topic>` before you code.
-6. Pull mail: `build/bin/z23-dev dev agent mail pull`.
-7. Claim your files and post your `CLAIM:` line.
-8. Ask `z23 code have <thing>` before writing anything new.
-9. Build and test through your host's build scheduler, if it has one.
-10. Land through the lane protocol; write the lesson to the wiki.
-
-## 8. Share development compute with any AI client
+## 7. Share development compute with any AI client
 
 An AI client with operator-authorized SSH access can use
 `dev.fleet.job` to start a build, lint, or one registered test group on a

@@ -8,6 +8,12 @@ coordinator policy (storage admission, task ownership, cost accounting) is in
 [`work/AGENT_FLEET.md`](../work/AGENT_FLEET.md). Priorities are in
 [`work/FLEET_SCORECARD.md`](../work/FLEET_SCORECARD.md).
 
+Agents do not start on this page. The contract is
+[`../../AGENTS.md`](../../AGENTS.md), the one loop is
+[`THE_Z23_WAY.md`](../THE_Z23_WAY.md) (lane, brief, verify, review, land),
+and procedure is one section of [`DEVELOPING.md`](../dev/DEVELOPING.md).
+Join, mail, and wiki: [`FLEET_GUIDE.md`](FLEET_GUIDE.md).
+
 A route to a machine grants no shell, no consensus authority and no custody
 authority. Implemented commands and their input contracts are those of the
 selected binary: `z23 discover describe <leaf>` and `z23 discover schema <leaf>`.
