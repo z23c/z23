@@ -2,9 +2,11 @@
 
 # Evidence ladder
 
-The development and publication procedure lives in
-[DEVELOPING.md](../dev/DEVELOPING.md). This page explains what observations can
-support, without defining another promotion ledger or requiring activation.
+Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Procedure is
+[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time.
+This page says what an observation can support. It is not another ledger.
 
 ## Use the cheapest meaningful refutation first
 
@@ -16,24 +18,17 @@ support, without defining another promotion ledger or requiring activation.
 | Exact proof | Native receiver admits a complete receipt for the exact candidate/base and its declared dimensions. | Evidence establishes only its bound claim; signatures and hashes alone do not establish correctness. |
 | Publication | Native receipt-gated landing outcome, followed by independent remote identity verification. | A clean checkout, board row, handoff, or queued request is not publication. |
 
-Run heavy builds, proofs, benchmarks, and test matrices through
-`devbuild --wait`, preserving repository job presets and native locks. Freeze
-inputs during the observation. Use current receiver-qualified exact reuse only
-where implemented; report it separately from freshly executed work. Do not
-assume every proof is full-suite cold, or that a prior pass covers a new base.
-
-Public hot-swap and activation paths remain contained or unavailable; this
-ladder does not authorize them. Separate qualified activation APIs retain their
-own operator and platform boundaries. Resident save loops are optional only
-when explicitly authorized, never mandatory rungs. Keep services, timers,
-watchers, and nodes disabled unless explicitly requested. Refusal or unavailable capability is an observation,
-never permission to substitute pathname execution or a weaker gate.
-
-A failed or incomplete stage names its exact input, dimension, refusal, and
-log or receipt. Retry only through existing authorities after addressing the
-cause. Do not create a parallel job ledger, wait on a human as a scheduler, or
-require a permanent lead. Non-author review and receiving-node policy remain
-necessary wherever the operating contract requires them.
+Run heavy proof through `devbuild --wait`, keep job presets and native
+locks, and freeze the inputs. Report exact reuse separately from a fresh
+run. A proof is not full-suite cold unless its receipt says so, and a prior
+pass does not cover a new base. This ladder does not authorize public
+hot-swap or activation. Qualified activation APIs keep their own
+boundaries. A resident save loop is optional only when explicitly
+authorized. Keep services, timers, watchers, and nodes disabled unless
+requested. A refusal is not permission to substitute pathname execution or
+a weaker gate. A failed stage names its input, dimension, refusal, and log
+or receipt. Retry only after the cause is fixed. Do not create a parallel
+ledger, wait on a person as the scheduler, or require a permanent lead.
 
 ## Historical measurements: node1, 2026-08/09
 
