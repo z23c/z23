@@ -1,8 +1,8 @@
 # Agent Architecture Contract
 
-This is the build path for future Codex and Claude work. Use it when adding or
-changing a user-facing feature, REST resource, wallet flow, ZSLP/ZNAM/ZMSG/ZSWP
-workflow, explorer projection, or operator API. The short version:
+Not a second path. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief, verify, review, land.
+Use this page for a feature, REST resource, wallet flow, ZSLP/ZNAM/ZMSG/ZSWP workflow, explorer projection, or operator API. The short version:
 
 **One binary, REST resource first, noun-shaped REST, model-owned schema, ActiveRecord writes,
 explicit validations, explicit relationships, service-owned workflows, typed
@@ -87,10 +87,8 @@ Build each feature in this order.
    and use its next-action hint.
 
 10. **Test the slice.**
-    Add model validation tests, migration/schema tests, service tests, REST
-    contract tests, and native command tests proportional to the risk. Then run
-    the focused `make t-fast ONLY=<group>` or `make t ONLY=<group>` path, plus
-    `make build-only` and `make lint` before shipping.
+    Add model, migration, service, REST, and native tests for the risk.
+    Run `make t-fast ONLY=<group>` or `make t ONLY=<group>`, then `make build-only`.
 
 ## Schema Rules
 
