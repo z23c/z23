@@ -4,9 +4,8 @@
 
 These pages are historical: design proposals and retired mechanisms kept as
 evidence of what was considered. They are not current procedure and grant no
-authority. Current procedure starts at [THE_Z23_WAY.md](../THE_Z23_WAY.md) and
-[AGENTS.md](../../AGENTS.md). Search skips this directory by default; open
-files here by path.
+authority. Read [AGENTS.md](../../AGENTS.md), then [THE_Z23_WAY.md](../THE_Z23_WAY.md), then one section of [DEVELOPING.md](../dev/DEVELOPING.md).
+Search skips this directory by default; open files here by path.
 
 ## Archived records
 
