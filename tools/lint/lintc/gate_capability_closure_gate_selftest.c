@@ -841,9 +841,32 @@ static int cgs_case_gui_alias(const struct ccs_fx *fx)
 }
 
 
+/* Verify the real catalog: missing or differently classified fortified
+ * spellings must fail rather than disappearing from the reach check. */
+static int cgs_fortified_symbols(void)
+{
+    static const struct { const char *symbol, *cls; } expected[] = {
+        { "__inet_ntop_chk", "CAP_NETWORK" }, { "__inet_pton_chk", "CAP_NETWORK" },
+        { "__recv_chk", "CAP_NETWORK" }, { "__ptsname_r_chk", "CAP_FS_READ" },
+        { "__readlink_chk", "CAP_FS_READ" }, { "__vdprintf_chk", "CAP_FS_WRITE" },
+        { "__vprintf_chk", "CAP_HARMLESS" },
+    };
+    struct ccd_map symbols = {0};
+    size_t count = 0;
+    int ok = ccd_symbols_load("engine/composition/capability_symbols.def", 0,
+                              &symbols, &count) == 0;
+    for (size_t i = 0; ok && i < sizeof expected / sizeof expected[0]; i++) {
+        const char *got = ccd_map_get(&symbols, expected[i].symbol);
+        ok = got && strcmp(got, expected[i].cls) == 0;
+    }
+    ok = ok && !ccd_map_get(&symbols, "__recv_chk_unregistered");
+    ccd_map_free(&symbols);
+    return ccs_say(ok, "fortified aliases have their exact capability classes");
+}
+
 static int cgs_cases(const struct ccs_fx *fx)
 {
-    return cgs_case_a(fx) + cgs_case_b(fx) + cgs_case_c(fx) + cgs_case_d(fx) + cgs_case_e(fx) + cgs_case_f(fx) +
+    return cgs_fortified_symbols() + cgs_case_a(fx) + cgs_case_b(fx) + cgs_case_c(fx) + cgs_case_d(fx) + cgs_case_e(fx) + cgs_case_f(fx) +
            cgs_case_g(fx) + cgs_case_h() + cgs_case_i(fx) + cgs_case_j(fx) + cgs_case_k(fx) + cgs_case_l() +
            cgs_case_m(fx) + cgs_case_n1(fx) + cgs_case_n2(fx) + cgs_case_o(fx) + cgs_case_p(fx) + cgs_case_q(fx) +
            cgs_case_r(fx) + cgs_case_s(fx) + cgs_case_t(fx) + cgs_case_u(fx) + cgs_case_v(fx) + cgs_case_w(fx) +

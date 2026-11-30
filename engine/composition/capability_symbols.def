@@ -128,6 +128,9 @@ ZCL_CAPABILITY_SYMBOL("hs_service_find", CAP_NETWORK,
 ZCL_CAPABILITY_SYMBOL("in6addr_any", CAP_NETWORK,
     "A wildcard bind address constant rather than a call, and "
     "referencing it is only useful in an object that is about to bind.")
+ZCL_CAPABILITY_SYMBOL("__inet_ntop_chk", CAP_NETWORK, "Fortified inet_ntop has the same reach.")
+ZCL_CAPABILITY_SYMBOL("__inet_pton_chk", CAP_NETWORK, "Fortified inet_pton has the same reach.")
+ZCL_CAPABILITY_SYMBOL("__recv_chk", CAP_NETWORK, "Fortified recv has the same reach.")
 ZCL_CAPABILITY_SYMBOL("inet_ntop", CAP_NETWORK,
     "Address text conversion moves no bytes on its own. Classed with "
     "the sockets because a false positive costs one declaration row and "
@@ -435,6 +438,7 @@ ZCL_CAPABILITY_SYMBOL("umask", CAP_FS_WRITE,
     "Sets the permission bits every file this process later creates is "
     "born with, which reaches files the caller never names.")
 ZCL_CAPABILITY_SYMBOL("write", CAP_FS_WRITE, "")
+ZCL_CAPABILITY_SYMBOL("__vdprintf_chk", CAP_FS_WRITE, "Fortified vdprintf writes to an arbitrary descriptor.")
 ZCL_CAPABILITY_SYMBOL("__dprintf_chk", CAP_FS_WRITE,
     "dprintf takes an arbitrary descriptor.")
 ZCL_CAPABILITY_SYMBOL("__fprintf_chk", CAP_FS_WRITE,
@@ -543,6 +547,7 @@ ZCL_CAPABILITY_SYMBOL("posix_openpt", CAP_FS_READ,
     "the source-level write check owns its O_RDWR half, like open.")
 ZCL_CAPABILITY_SYMBOL("pread", CAP_FS_READ, "")
 ZCL_CAPABILITY_SYMBOL("preadv2", CAP_FS_READ, "")
+ZCL_CAPABILITY_SYMBOL("__ptsname_r_chk", CAP_FS_READ, "Fortified ptsname_r resolves a terminal path.")
 ZCL_CAPABILITY_SYMBOL("ptsname_r", CAP_FS_READ,
     "Resolves the filesystem path of the pseudo-terminal slave attached "
     "to a caller-held master descriptor.")
@@ -556,6 +561,7 @@ ZCL_CAPABILITY_SYMBOL("rewinddir", CAP_FS_READ,
     "Restarts enumeration through an already-open directory handle.")
 ZCL_CAPABILITY_SYMBOL("scandir", CAP_FS_READ,
     "Enumerates a directory in one call and sorts the names, so a scan result does not depend on filesystem order.")
+ZCL_CAPABILITY_SYMBOL("__readlink_chk", CAP_FS_READ, "Fortified readlink reads a symlink target.")
 ZCL_CAPABILITY_SYMBOL("readlink", CAP_FS_READ, "")
 ZCL_CAPABILITY_SYMBOL("__readlinkat_chk", CAP_FS_READ,
     "Fortified readlinkat wrapper retains descriptor-relative symlink-read authority")
@@ -1451,6 +1457,7 @@ ZCL_CAPABILITY_SYMBOL("__strcpy_chk", CAP_HARMLESS, "Bounds-checked memory copy;
 ZCL_CAPABILITY_SYMBOL("__memcpy_chk", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("__memmove_chk", CAP_HARMLESS, "")
 ZCL_CAPABILITY_SYMBOL("__memset_chk", CAP_HARMLESS, "")
+ZCL_CAPABILITY_SYMBOL("__vprintf_chk", CAP_HARMLESS, "Fortified vprintf writes only to stdout.")
 ZCL_CAPABILITY_SYMBOL("__printf_chk", CAP_HARMLESS,
     "printf can only reach stdout. The stream taking and descriptor "
     "taking variants are CAP_FS_WRITE.")
