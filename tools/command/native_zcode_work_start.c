@@ -22,6 +22,7 @@
 #include "vcs/zcode_dev.h"
 #include "vcs/zcode_dev_product.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -595,8 +596,11 @@ void zcl_native_handle_zcode_work_start(
     struct zwork_start_inputs in;
     struct vcs_zcode_dev_profile profile;
     if (!zwork_start_validate(request, &in, &profile, reply)) return;
+    /* The registry supplies a measured allowance; direct unbudgeted calls
+     * have no serialized envelope to constrain. */
     in.data_budget = request->success_data_budget_provided
-        ? request->success_data_budget : ZCL_COMMAND_RESULT_BUDGET - 768u;
+        ? request->success_data_budget : request->budget_bytes
+        ? ZCL_COMMAND_RESULT_BUDGET - 768u : SIZE_MAX;
     char canonical_workspace[ZWORK_PATH_MAX];
     if (!platform_directory_canonical_real(
             in.workspace, canonical_workspace,
