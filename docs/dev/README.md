@@ -2,9 +2,7 @@
 
 # Developer references
 
-Build and test loop, hot-swap, test-result cache, lab, plugins, services, flags and host maintenance for people changing Z23. Procedure lives in [DEVELOPING.md](DEVELOPING.md).
-
-## Build and test loop
+Build, test, hot-swap, test-result cache, lab, plugins, services, flags and host maintenance for people changing Z23. Read [AGENTS.md](../../AGENTS.md), then [THE_Z23_WAY.md](../THE_Z23_WAY.md), then one section of [DEVELOPING.md](DEVELOPING.md).
 
 | Document | Purpose |
 |---|---|
