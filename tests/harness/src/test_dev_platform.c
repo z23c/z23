@@ -4180,6 +4180,9 @@ static void dp_probe_build_failure(
     const char *stage = json_get_str(json_get(&reply->data, "stage"));
     const char *output = json_get_str(json_get(&reply->data, "build_output"));
     const char *message = reply->error.message;
+    /* Failed builds carry the requested source in the reply, not the receipt. */
+    const char *source = receipt->source_tu[0] ? receipt->source_tu :
+                         json_get_str(json_get(&reply->data, "built_from"));
     char error[301];
     (void)snprintf(error, sizeof(error), "%s%s%s",
                    message[0] ? message : "incomplete receipt",
@@ -4192,7 +4195,7 @@ static void dp_probe_build_failure(
             "stage=%s error=%s compile_us=%lld link_us=%lld artifact_len=%zu source_tu=%s\n",
             stage[0] ? stage : "receipt", error,
             (long long)receipt->compile_us, (long long)receipt->link_us,
-            strlen(receipt->artifact_sha256), receipt->source_tu);
+            strlen(receipt->artifact_sha256), source);
 }
 
 /* A body that compiles: the receipt carries the digest and the costs. */
@@ -4377,6 +4380,64 @@ static bool dp_probe_build_fixture(void)
     if (!root_gone || !cache_gone)
         fprintf(stderr, "dev_platform: hotswap probe fixture tree not removed\n");
     return ok && root_gone && cache_gone;
+}
+
+/* Capture the real failed build after saving stderr, restoring it before any
+ * assertion or readback, as in the boot bundle fetch capture fixture. */
+static bool dp_probe_capture_failure(const char *canonical, char *out, size_t cap)
+{
+    FILE *capture = tmpfile();
+    if (!capture)
+        return false;
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0) {
+        fclose(capture);
+        return false;
+    }
+    fflush(stderr);
+    if (dup2(fileno(capture), STDERR_FILENO) < 0) {
+        close(saved);
+        fclose(capture);
+        return false;
+    }
+    bool refused = !dp_probe_case_builds(canonical);
+    bool flushed = fflush(stderr) == 0;
+    bool restored = dup2(saved, STDERR_FILENO) >= 0;
+    bool closed = close(saved) == 0;
+    rewind(capture);
+    size_t n = fread(out, 1, cap - 1, capture);
+    out[n] = '\0';
+    bool complete = !ferror(capture) && fgetc(capture) == EOF;
+    bool file_closed = fclose(capture) == 0;
+    return refused && flushed && restored && closed && complete && file_closed;
+}
+
+static bool dp_probe_failure_capture_fixture(char *out, size_t cap)
+{
+    char root[PATH_MAX], cache_rel[PATH_MAX], cwd[PATH_MAX], cache[PATH_MAX];
+    char canonical[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd)) ||
+        snprintf(root, sizeof(root), "test-tmp/dev_probe_log_%ld",
+                 (long)getpid()) >= (int)sizeof(root) ||
+        snprintf(cache_rel, sizeof(cache_rel), "test-tmp/dev_probe_log_cache_%ld",
+                 (long)getpid()) >= (int)sizeof(cache_rel) ||
+        snprintf(cache, sizeof(cache), "%s/%s", cwd, cache_rel) >=
+            (int)sizeof(cache))
+        return false;
+    if (!dp_rm_gone(root) || !dp_rm_gone(cache_rel))
+        return false;
+    struct dp_env_scope cache_env = {0}, proc_env = {0};
+    bool armed = dp_env_scope_set(&cache_env, "ZCL_DEV_ARTIFACT_CACHE", cache) &&
+                 dp_env_scope_set(&proc_env, "ZCL_DEVLOOP_TEST_PROCESS", "1");
+    bool ok = armed && dp_probe_fixture_init(root, canonical) &&
+              dp_mk_write(canonical, "tools/fake_cc.sh",
+                          "#!/bin/sh\nprintf 'probe compiler failure\\nsecond line\\n' >&2\nexit 1\n") &&
+              dp_probe_capture_failure(canonical, out, cap);
+    bool proc_back = dp_env_scope_restore(&proc_env);
+    bool cache_back = dp_env_scope_restore(&cache_env);
+    bool root_gone = dp_rm_gone(root);
+    bool cache_gone = dp_rm_gone(cache_rel);
+    return ok && proc_back && cache_back && root_gone && cache_gone;
 }
 
 
@@ -5873,6 +5934,51 @@ static int test_hotswap_probe_source(void)
         ASSERT(dp_probe_select_fixture());
         ASSERT(dp_probe_build_fixture());
         ASSERT(dp_probe_e2e_fixture());
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Parse a keyed, unsigned decimal without accepting signs or overflow. */
+static bool dp_probe_log_number(const char *start, const char *key,
+                                const char **end)
+{
+    size_t key_len = strlen(key);
+    if (strncmp(start, key, key_len) != 0)
+        return false;
+    const char *digits = start + key_len;
+    size_t len = strspn(digits, "0123456789");
+    if (!len)
+        return false;
+    errno = 0;
+    char *after;
+    (void)strtoull(digits, &after, 10);
+    if (errno == ERANGE || after != digits + len)
+        return false;
+    *end = after;
+    return true;
+}
+
+static int test_hotswap_probe_build_failure_log(void)
+{
+    int failures = 0;
+    char log[1024] = {0};
+    const char *timing, *end;
+    TEST("dev platform: hotswap probe reports a single-line build failure") {
+        ASSERT(dp_probe_failure_capture_fixture(log, sizeof(log)));
+        ASSERT(strstr(log, "dev_platform: hotswap probe build step 'case_builds' failed: "
+                           "stage=build error=resident module compile failed: "
+                           "probe compiler failure second line ") == log);
+        timing = strstr(log, " compile_us=");
+        ASSERT(timing != NULL);
+        ASSERT(dp_probe_log_number(timing, " compile_us=", &end));
+        ASSERT(strncmp(end, " link_us=0", strlen(" link_us=0")) == 0);
+        end += strlen(" link_us=0");
+        ASSERT(strncmp(end, " artifact_len=0", strlen(" artifact_len=0")) == 0);
+        end += strlen(" artifact_len=0");
+        ASSERT(strcmp(end, " source_tu=" DP_PROBE_SERVICE "\n") == 0);
+        ASSERT(strchr(log, '\n') == log + strlen(log) - 1);
+        ASSERT(strchr(log, '\r') == NULL);
         PASS();
     } _test_next:;
     return failures;
@@ -13243,6 +13349,7 @@ static const struct dp_shard_case g_dp_cases[] = {
     DP_CASE(test_mirror_write_joins_ring, 5),
     DP_CASE(test_distill_first_error, 7),
     DP_CASE(test_hotswap_artifact_cache, 4),
+    DP_CASE(test_hotswap_probe_build_failure_log, 7),
     DP_CASE(test_hotswap_probe_source, 7),
     DP_CASE(test_hotswap_unity_extent, 4),
     DP_CASE(test_hotfork_story_file_green_and_red, 5),
@@ -13432,7 +13539,7 @@ static int test_dev_platform_platform_arm(void)
         owned += counts[i];
         nonempty &= counts[i] > 0;
     }
-    if (DP_CASE_COUNT != 77u + (unsigned)(
+    if (DP_CASE_COUNT != 78u + (unsigned)(
 #if defined(__linux__)
             4
 #else
