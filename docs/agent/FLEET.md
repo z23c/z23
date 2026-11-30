@@ -37,26 +37,9 @@ absolute path. Host build admission and storage reserves are local policy; see
 
 ## Joining a machine
 
-A machine record is a signed inventory entry. It grants no shell, no remote
-execution and no authority. Three commands and two pasted strings, with no
-network connection between the machines:
-
-| Step | Where | Command |
-| --- | --- | --- |
-| 1 | manager | `z23 fleet invite --name=<name> --datadir=<node-datadir>` |
-| 2 | new machine | `z23 fleet join <token>` |
-| 3 | manager | `z23 fleet admit <receipt> --datadir=<node-datadir>` |
-
-The name is required, unique and permanent: 2 to 24 characters of `a-z`,
-`0-9` and interior dashes. `z23 fleet doctor --datadir=<node-datadir>` reads
-state only and lists the next missing step (node, identity, membership,
-delegation, transport, pairing, mail, wiki). `z23 fleet machines` lists the
-roster, one entry per box key (re-enrolled rows collapse; see
-[FLEET_JOIN.md](FLEET_JOIN.md#what-is-in-each-string)). Hardware facts in a record are self-reported, not verified.
-
-The full procedure, refusal names, the optional `ssh` bridge, on-chain root
-anchoring and the roster gate (`-fleetrostergate`) are in
-[`agent/FLEET_JOIN.md`](FLEET_JOIN.md).
+Follow [Joining a computer to a fleet](FLEET_JOIN.md) for the commands,
+name rules, roster and optional transport. Joining records inventory and
+grants no shell or remote authority.
 
 ## Tunnel
 
