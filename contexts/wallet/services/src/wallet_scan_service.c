@@ -21,7 +21,7 @@
 // -1 on error) so the Controller can return it verbatim.
 
 #include "services/wallet_scan_service.h"
-#include "services/ironwood_checked_wire.h"
+#include "wallet/wallet_public_frame.h"
 #include "chain/chainparams.h"
 #include "domain/consensus/check_block.h"
 #include "storage/disk_block_io.h"
@@ -642,14 +642,10 @@ static enum wallet_scan_hole_kind wallet_scan_pass2_locate(
 
 static bool wallet_scan_authenticate_block(struct block *blk)
 {
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
     for (size_t i = 0; i < blk->num_vtx; ++i) {
         struct transaction *tx = &blk->vtx[i];
         if (tx->v6_wire.data || tx->v6_wire.size) {
-            struct v6_wire_view view;
-            if (!profile || chain_research_profile_current() != profile ||
-                chain_params_get() != profile->chain ||
-                !ironwood_checked_wire(tx, MAX_BLOCK_SIZE, &view).ok) return false;
+            if (!wallet_public_frame_checked(tx)) return false;
         } else if (!transaction_hash_serialized(tx, &tx->hash)) {
             return false; // raw-return-ok:transaction-hash-failure-already-logged
         }

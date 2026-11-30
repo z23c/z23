@@ -4,7 +4,7 @@
 #include "base/serialize_le.h"
 #include "chain/chainparams.h"
 #include "primitives/transaction_v6_decode.h"
-#include "services/ironwood_checked_wire.h"
+#include "wallet/wallet_public_frame.h"
 #include "validation/main_constants.h"
 #include "core/serialize.h"
 #include "models/activerecord.h"
@@ -208,11 +208,7 @@ static bool wsql_write_tx_bytes(const struct transaction *tx, struct byte_stream
 {
     if (!tx->v6_wire.data && !tx->v6_wire.size)
         return transaction_serialize(tx, bs);
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    struct v6_wire_view view;
-    return profile && chain_research_profile_current() == profile &&
-        chain_params_get() == profile->chain &&
-        ironwood_checked_wire(tx, MAX_BLOCK_SIZE, &view).ok &&
+    return wallet_public_frame_checked(tx) &&
         stream_write_bytes(bs, tx->v6_wire.data, tx->v6_wire.size);
 }
 
@@ -313,12 +309,9 @@ static bool wsql_decode_row_tx(struct transaction *tx, struct byte_stream *bs)
 {
     if (!transaction_v6_decode_is_prefix(bs))
         return transaction_deserialize(tx, bs);
-    const struct chain_research_descriptor *profile = chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD);
-    struct v6_wire_view view;
-    return profile && chain_research_profile_current() == profile &&
-        chain_params_get() == profile->chain &&
+    return wallet_public_frame_profile_eligible() &&
         transaction_v6_decode_prefix(tx, bs, MAX_BLOCK_SIZE) &&
-        stream_remaining(bs) == 0 && ironwood_checked_wire(tx, MAX_BLOCK_SIZE, &view).ok;
+        stream_remaining(bs) == 0 && wallet_public_frame_checked(tx);
 }
 
 static bool wsql_stage_read_row(sqlite3_stmt *s, int reference, struct wsql_tx_stage *stage)

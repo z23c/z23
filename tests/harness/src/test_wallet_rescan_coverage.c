@@ -75,6 +75,7 @@
 #include "util/safe_alloc.h"
 #include "util/ar_step_readonly.h"
 #include "wallet/wallet_sqlite.h"
+#include "wallet/wallet_public_frame.h"
 
 #include "storage/disk_block_io.h"
 #include "validation/main_state.h"
@@ -3413,8 +3414,67 @@ static bool wrc_v6_read_withdrawal(struct transaction *tx)
     return transaction_v6_decode_prefix(tx, &s, n) && !stream_remaining(&s);
 }
 
+static bool wrc_release2_reframe(struct transaction *tx)
+{
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    zcl_write_u32_le(tx->v6_wire.data + 8, profile->release->signing_branch_id);
+    struct transaction reframed;
+    transaction_init(&reframed);
+    struct byte_stream stream;
+    stream_init_from_data(&stream, tx->v6_wire.data, tx->v6_wire.size);
+    bool ok = transaction_v6_decode_prefix(&reframed, &stream, tx->v6_wire.size) &&
+              stream_remaining(&stream) == 0;
+    transaction_free(tx);
+    *tx = reframed;
+    return ok;
+}
+
+static bool wrc_release2_reload(const char *path, const struct uint256 *txid,
+                                const struct transaction *expected)
+{
+    struct node_db db = {0};
+    struct wallet_sqlite ws = {0};
+    struct wallet *w = calloc(1, sizeof(*w)); /* raw-alloc-ok:test-fixture */
+    bool ok = w && node_db_open(&db, path) && wallet_sqlite_open(&ws, db.db);
+    if (ok) {
+        wallet_init(w);
+        ok = wallet_sqlite_read_txs(&ws, w);
+        const struct wallet_tx *saved = ok ? wrc_only_tx(w) : NULL;
+        ok = saved && uint256_eq(&saved->tx.hash, txid) &&
+             wallet_public_frame_checked(&saved->tx);
+        if (ok && expected)
+            ok = saved->tx.v6_wire.size == expected->v6_wire.size &&
+                 !memcmp(saved->tx.v6_wire.data, expected->v6_wire.data, expected->v6_wire.size);
+        wallet_free(w);
+        if (ok) {
+            wallet_init(w);
+            chain_params_select(CHAIN_MAIN);
+            ok = !wallet_sqlite_read_txs(&ws, w) && !wrc_only_tx(w);
+            wallet_free(w);
+            if (ok) ok = chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2);
+        }
+    }
+    free(w);
+    if (ws.open) wallet_sqlite_close(&ws);
+    if (db.open) node_db_close(&db);
+    return ok;
+}
+
+static bool wrc_release2_write(const char *path, const struct transaction *frame)
+{
+    struct node_db db = {0};
+    struct wallet_sqlite ws = {0};
+    struct wallet_tx row = {.tx = *frame};
+    bool ok = node_db_open(&db, path) && wallet_sqlite_open(&ws, db.db) &&
+              wallet_sqlite_write_tx(&ws, &row);
+    if (ws.open) wallet_sqlite_close(&ws);
+    if (db.open) node_db_close(&db);
+    return ok;
+}
+
+
 static bool wrc_v6_write_fixture(const char *dir, struct disk_block_pos *pos,
-                                 struct uint256 *hash, struct uint256 *txid, bool bad_merkle)
+                                 struct uint256 *hash, struct uint256 *txid, bool bad_merkle, bool release2)
 {
     struct script empty;
     script_init(&empty);
@@ -3426,7 +3486,7 @@ static bool wrc_v6_write_fixture(const char *dir, struct disk_block_pos *pos,
     struct block original;
     block_init(&original);
     if (!read_block_from_disk(&original, &initial, dir)) return false;
-    if (!chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD)) { block_free(&original); return false; }
+    if (!chain_research_profile_select(release2 ? CHAIN_RESEARCH_IRONWOOD_RELEASE2 : CHAIN_RESEARCH_IRONWOOD)) { block_free(&original); return false; }
     struct block b;
     block_init(&b);
     b.header = original.header;
@@ -3434,6 +3494,7 @@ static bool wrc_v6_write_fixture(const char *dir, struct disk_block_pos *pos,
     b.vtx = calloc(2, sizeof(*b.vtx)); /* raw-alloc-ok:test-fixture */
     bool ok = b.vtx && transaction_copy(&b.vtx[0], &original.vtx[0]) &&
               wrc_v6_read_withdrawal(&b.vtx[1]);
+    if (ok && release2) ok = wrc_release2_reframe(&b.vtx[1]);
     if (ok) {
         *txid = b.vtx[1].hash;
         struct uint256 ids[2] = {b.vtx[0].hash, b.vtx[1].hash};
@@ -3470,7 +3531,7 @@ static bool wrc_v6_reject_bad_merkle(const char *base)
     struct disk_block_pos pos;
     disk_block_pos_init(&pos);
     struct uint256 hash, txid;
-    if (!wrc_v6_write_fixture(dir, &pos, &hash, &txid, true)) return false;
+    if (!wrc_v6_write_fixture(dir, &pos, &hash, &txid, true, false)) return false;
     struct node_db ndb;
     if (!node_db_open(&ndb, ":memory:")) return false;
     bool seeded = wrc_r_seed_stale(&ndb) && wrc_r_has_stale(&ndb);
@@ -3543,6 +3604,35 @@ static int wrc_v6_run_scan(struct node_db *ndb, const struct active_chain *chain
     return found;
 }
 
+/* Exercise Release2 Pass 2 with a correctly framed, selected-chain block. */
+static int wrc_release2_scan(const char *base)
+{
+    char dir[300], blocks[360], dbpath[380];
+    snprintf(dir, sizeof dir, "%s_rel2_scan", base);
+    bool ok = wrc_g_make_fixture_dirs(dir, blocks, sizeof blocks) &&
+              chmod(dir, 0700) == 0 && SetDataDir(dir);
+    struct disk_block_pos pos;
+    disk_block_pos_init(&pos);
+    struct uint256 hash, txid;
+    if (ok) ok = wrc_v6_write_fixture(dir, &pos, &hash, &txid, false, true);
+    snprintf(dbpath, sizeof dbpath, "%s/node.db", dir);
+    struct node_db db = {0};
+    if (ok) ok = node_db_open(&db, dbpath);
+    if (ok) {
+        struct block_index idx, *slot;
+        wrc_fill_chain(&idx, &slot, &pos, &hash, 1);
+        struct active_chain chain = {.chain = &slot, .height = 0, .capacity = 1};
+        ok = wrc_v6_run_scan(&db, &chain, dir) == 1;
+    }
+    if (db.open) node_db_close(&db);
+    if (ok) ok = wrc_release2_reload(dbpath, &txid, NULL);
+    SetDataDir("");
+    ClearDataDirCache();
+    chain_params_select(CHAIN_MAIN);
+    return wrc_expect("Release2 scan persists the checked public frame", ok);
+}
+
+
 static bool wrc_v6_scan_reopen(const char *dir, const struct disk_block_pos *pos,
                                const struct uint256 *hash, const struct uint256 *txid)
 {
@@ -3593,7 +3683,7 @@ static int wrc_v6_public_withdrawal(const char *base)
     struct disk_block_pos pos;
     disk_block_pos_init(&pos);
     struct uint256 hash, txid;
-    if (ok) ok = wrc_v6_write_fixture(dir, &pos, &hash, &txid, false);
+    if (ok) ok = wrc_v6_write_fixture(dir, &pos, &hash, &txid, false, false);
     if (ok) ok = wrc_v6_scan_reopen(dir, &pos, &hash, &txid);
     if (ok) ok = wrc_v6_reject_bad_merkle(base);
     SetDataDir("");
@@ -3601,6 +3691,40 @@ static int wrc_v6_public_withdrawal(const char *base)
     chain_params_select(CHAIN_MAIN);
     return wrc_expect("v6 framed withdrawal scan survives cold row reload", ok);
 }
+
+/* Build a public synthetic frame with the selected release branch and reopen it. */
+static int wrc_release2_frame_projection(const char *base)
+{
+    struct transaction original, frame;
+    transaction_init(&original);
+    transaction_init(&frame);
+    char dbpath[380];
+    bool ok = snprintf(dbpath, sizeof dbpath, "%s/rel2-projection.db", base) > 0 &&
+        chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+        wrc_v6_read_withdrawal(&original);
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    if (ok) ok = !wallet_public_frame_checked(&original); /* valid frame, wrong branch */
+    if (ok) {
+        zcl_write_u32_le(original.v6_wire.data + 8, profile->release->signing_branch_id);
+        struct byte_stream stream;
+        stream_init_from_data(&stream, original.v6_wire.data, original.v6_wire.size);
+        ok = transaction_v6_decode_prefix(&frame, &stream, original.v6_wire.size) &&
+             stream_remaining(&stream) == 0 && wallet_public_frame_checked(&frame);
+    }
+    if (ok) {
+        frame.hash.data[0] ^= 1;
+        ok = !wallet_public_frame_checked(&frame);
+        frame.hash.data[0] ^= 1;
+    }
+    if (ok) ok = !wallet_public_frame_checked(&original); /* stale model and hash */
+    if (ok) ok = wrc_release2_write(dbpath, &frame);
+    if (ok) ok = wrc_release2_reload(dbpath, &frame.hash, &frame);
+    transaction_free(&frame);
+    transaction_free(&original);
+    chain_params_select(CHAIN_MAIN);
+    return wrc_expect("Release2 public frame persists and reopens", ok);
+}
+
 
 int test_wallet_rescan_coverage(void);
 int test_wallet_rescan_coverage(void)
@@ -3832,6 +3956,8 @@ int test_wallet_rescan_coverage(void)
     failures += wrc_g_kill_restart_baseline(w1, &kid, datadir);
     failures += wrc_cutover_binding(datadir);
     failures += wrc_v6_public_withdrawal(datadir);
+    failures += wrc_release2_frame_projection(datadir);
+    failures += wrc_release2_scan(datadir);
 
     /* ── teardown ────────────────────────────────────────────────────── */
     rpc_wallet_set_state(NULL, NULL, NULL, NULL, NULL, NULL);
