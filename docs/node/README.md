@@ -38,5 +38,6 @@ How the node boots, syncs, stores state, holds keys and recovers: operator and m
 - [`APP_EVENT_SYNC.md`](./APP_EVENT_SYNC.md): App event sync — one dapp's signed events between two nodes
 - [`FILE_MARKET_PROTOCOL.md`](./FILE_MARKET_PROTOCOL.md): ZCL file-market protocol
 - [`GAMELINK.md`](./GAMELINK.md): gamelink — the low-latency datagram link between two fleet peers
+- [Install Z23 for apps](INSTALL_APPS.md): play Sky Combat and open My Apps.
 - [`GETTING_STARTED.md`](./GETTING_STARTED.md): Getting Started With Z23
 - [`OVERLAY.md`](./OVERLAY.md): Overlay sync and onion marketplace
