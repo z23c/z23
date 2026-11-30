@@ -404,7 +404,7 @@ void dl_train_status(struct json_value *inflight, const struct dl_row *rows,
 /* The train's stacking, shared with the advisory speculative prediction
  * (native_dev_land_speculative.c). A train is the head's prepared tip plus up
  * to DL_TRAIN_MAX - 1 stacked members, each rebased on the previous. */
-#define DL_TRAIN_MAX 16
+#define DL_TRAIN_MAX ZCL_LAND_TRAIN_MAX
 #define DL_STR_(x) #x
 #define DL_STR(x) DL_STR_(x)
 struct dl_train {

@@ -1549,6 +1549,33 @@ static bool cib_execute_int(const struct zcl_command_spec *spec,
     return n > 0;
 }
 
+static int t_land_forecast_width_dispatch(void)
+{
+    int failures = 0;
+    const struct zcl_command_spec *real = zcl_command_registry_find(
+        zcl_command_catalog(), "dev.land.speculate", NULL);
+    CIB_CHECK("forecast width leaf exists", real != NULL);
+    if (!real) return failures + 1;
+    struct zcl_command_spec stub = *real;
+    stub.handler = cib_counting_handler;
+    static char out[65536];
+    const struct { int64_t width; bool accepted; } cases[] = {
+        {8, true}, {9, true}, {16, true}, {17, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        enum zcl_command_exit code;
+        g_cib_handler_calls = 0;
+        bool got = cib_execute_int(&stub, "train_width", cases[i].width, out,
+                                   sizeof(out), &code);
+        bool valid = cases[i].accepted;
+        CIB_CHECK("forecast width reaches dispatch within the shared limit",
+                  got && (valid ? code == ZCL_COMMAND_EXIT_OK && g_cib_handler_calls == 1
+                                : code == ZCL_COMMAND_EXIT_INVALID && g_cib_handler_calls == 0 &&
+                                  strstr(out, "INVALID_INPUT") && strstr(out, "normalize")));
+    }
+    return failures;
+}
+
 static int t_execute_json_valid_call(void)
 {
     int failures = 0;
@@ -2462,6 +2489,7 @@ int test_command_input_bounds(void)
     failures += t_offline_compare_limit_bounds();
     failures += t_offline_compare_limit_descriptor();
     failures += t_offline_compare_limit_isolation();
+    failures += t_land_forecast_width_dispatch();
     failures += t_execute_json_validates_input();
     printf("=== command_input_bounds complete: %d failure(s) ===\n", failures);
     return failures;

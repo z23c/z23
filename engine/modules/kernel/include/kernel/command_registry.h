@@ -19,6 +19,9 @@
 extern "C" {
 #endif
 
+/* Shared by dev.land forecast input and train formation. */
+#define ZCL_LAND_TRAIN_MAX 16
+
 /* Root menu byte budget: every root is listed as the same fixed 5-field
  * child summary the branch menus use (~130 bytes per root), with about one
  * root of headroom so adding a root is deliberate; raised from 2048 for the

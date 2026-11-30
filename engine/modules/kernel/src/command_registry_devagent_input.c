@@ -117,7 +117,7 @@ static bool command_registry_land_decision_descriptor(
         return false;
     out->type = JSON_INT;
     out->minimum = width ? 1 : 1000;
-    out->maximum = width ? 8 : 600000;
+    out->maximum = width ? ZCL_LAND_TRAIN_MAX : 600000;
     return true;
 }
 
