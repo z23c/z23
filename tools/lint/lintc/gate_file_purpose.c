@@ -370,8 +370,8 @@ static int fp_judge(const char *full, const char *key, struct fp_acc *a)
     }
     a->viol++;
     a->violation_path = key;
-    return fprintf(a->err, "%s: no derivable file purpose — add a top-of-file"
-                   " comment line (or a '/* purpose: ... */' override)\n",
+    return fprintf(a->err, "%s: no derivable file purpose — describe the file in its first"
+                   " comment block or opening run of // lines\n",
                    key) < 0
                ? die("z23-lint: write failed\n", "")
                : 0;
@@ -389,9 +389,8 @@ static int fp_finish(const struct fp_acc *a, FILE *out)
                    "ignored\n", a->allow) < 0)
         return die("z23-lint: write failed\n", "");
     if (a->viol > 0
-        && fprintf(out, "[check_file_purpose] add the one-line purpose, or "
-                   "(shrink-only) write to "
-                   "tools/lint/file_purpose_baseline.txt\n") < 0)
+        && fprintf(out, "[check_file_purpose] for a leading copyright block, add a "
+                   "separate '* purpose: ...' line before its closing */\n") < 0)
         return die("z23-lint: write failed\n", "");
     if (!a->viol || (!a->fail_mode && strcmp(a->mode, "RATCHET") != 0))
         return 0;
@@ -650,7 +649,9 @@ int check_file_purpose_selftest(void)
                           "engine/services/src/bad.c: no derivable file "
                           "purpose");
         bad |= fp_st_case(root, "RATCHET", NULL, 1,
-                          "2 violation(s) found (mode: RATCHET)");
+                          "2 violation(s) found (mode: RATCHET)\n"
+                          "[check_file_purpose] for a leading copyright block, add a "
+                          "separate '* purpose: ...' line before its closing */");
         /* WARN reports the same violations but exits 0 */
         bad |= fp_st_case(root, "WARN", NULL, 0,
                           "2 violation(s) found (mode: WARN)");
