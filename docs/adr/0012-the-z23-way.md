@@ -37,12 +37,9 @@ loop, and a budget for work about the work.
 
 ## Consequences
 
-Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
-The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
-verify, review, land. Procedure is
-[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time.
-The decision table above is the record. A refused `main` push is the hook
-working. The landing queue folds and amends nothing. The legacy bash
-lander, its queue binary, and its unit are removed; the native driver is
-the only lander. Meta-budget enforcement stays advisory unless the share
-remains over target for two consecutive weeks.
+The contract is [`../../AGENTS.md`](../../AGENTS.md), then
+[`../THE_Z23_WAY.md`](../THE_Z23_WAY.md), then one section of
+[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md). The table above is the
+record. A refused `main` push is the hook working. The landing queue
+folds and amends nothing. The legacy bash lander, its queue binary, and
+its unit are removed; the native driver is the only lander.
