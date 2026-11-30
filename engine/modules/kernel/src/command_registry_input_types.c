@@ -1187,7 +1187,7 @@ static bool cr_soak_descriptor(const struct zcl_command_spec *spec, const char *
 }
 
 /* Derive discovery from the existing leaf-scoped boolean table; do not
- * duplicate its allowed paths or make execution consent a global key. */
+ * duplicate its allowed paths or make these keys global. */
 static bool cr_execution_choice_descriptor(const struct zcl_command_spec *spec,
     const char *key, struct zcl_command_input_descriptor *out)
 {
@@ -1195,7 +1195,7 @@ static bool cr_execution_choice_descriptor(const struct zcl_command_spec *spec,
         out->type = JSON_BOOL;
         return true;
     }
-    if (strcmp(key, "accept_execution")) return false;
+    if (strcmp(key, "accept_execution") && strcmp(key, "local_only")) return false;
     const struct json_value probe = {.type = JSON_BOOL};
     bool accepted = false;
     if (!zcl_command_registry_devagent_input_ok(spec->path, key, &probe, &accepted) ||

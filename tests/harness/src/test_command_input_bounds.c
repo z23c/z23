@@ -1433,15 +1433,22 @@ static int t_execution_consent_scopes(void)
     return failures;
 }
 
-static int t_local_acceptance_boolean(const char *path)
+static int cib_local_acceptance_leaf(const char *path)
 {
     int failures = 0;
     const struct zcl_command_spec *spec = zcl_command_registry_find(
         zcl_command_catalog(), path, NULL);
-    CIB_CHECK("local plan leaf resolves", spec != NULL);
+    CIB_CHECK("local-only leaf resolves", spec != NULL);
     if (!spec) return failures;
+    struct zcl_command_input_descriptor descriptor;
+    CIB_CHECK("local-only discovery type is boolean",
+        zcl_command_registry_input_descriptor(spec, "local_only", &descriptor) &&
+        descriptor.type == JSON_BOOL);
+    CIB_CHECK("local-only CLI type is boolean",
+        zcl_command_registry_input_key_is_boolean(spec, "local_only"));
     const char *wires[] = {"{\"local_only\":true}", "{\"local_only\":false}",
-                          "{\"local_only\":\"true\"}", "{\"local_only\":1}"};
+                          "{\"local_only\":\"true\"}", "{\"local_only\":1}",
+                          "{\"local_only\":null}"};
     for (size_t i = 0; i < sizeof(wires) / sizeof(wires[0]); ++i) {
         struct json_value input;
         json_init(&input);
@@ -1451,6 +1458,23 @@ static int t_local_acceptance_boolean(const char *path)
         CIB_CHECK("local-only uses one boolean contract", parsed && admitted == (i < 2));
         json_free(&input);
     }
+    return failures;
+}
+
+static int t_local_acceptance_boolean(void)
+{
+    int failures = cib_local_acceptance_leaf("zcode.package.add.plan") +
+                   cib_local_acceptance_leaf("zcode.package.dev.use");
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), "zcode.package.add.plan", NULL);
+    if (!spec) return failures + 1;
+    struct zcl_command_spec unrelated = *spec;
+    unrelated.path = "zcode.package.unrelated";
+    struct zcl_command_input_descriptor descriptor;
+    CIB_CHECK("local-only discovery stays leaf scoped",
+        !zcl_command_registry_input_descriptor(&unrelated, "local_only", &descriptor));
+    CIB_CHECK("unrelated local-only is not a CLI boolean",
+        !zcl_command_registry_input_key_is_boolean(&unrelated, "local_only"));
     return failures;
 }
 
@@ -2411,8 +2435,7 @@ int test_command_input_bounds(void)
     failures += t_confined_manifest_inputs();
     failures += t_resident_execution_grant();
     failures += t_execution_consent_scopes();
-    failures += t_local_acceptance_boolean("zcode.package.add.plan");
-    failures += t_local_acceptance_boolean("zcode.package.dev.use");
+    failures += t_local_acceptance_boolean();
     failures += t_resident_binding_types();
     failures += t_policy_fact_types();
     failures += t_offline_compare_limit_bounds();
