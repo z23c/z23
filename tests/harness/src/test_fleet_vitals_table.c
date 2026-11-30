@@ -479,6 +479,50 @@ static bool vt_best_is_null(const struct json_value *d)
     return best && best->type == JSON_NULL;
 }
 
+/* Equal spare cores must not turn an unreported queue into an empty queue. */
+static const char k_fake_ssh_ties[] =
+    "#!/bin/sh\n"
+    "while [ \"$1\" != \"--\" ]; do shift; done\n"
+    "shift\n"
+    "case \"$1\" in\n"
+    "  unknown|unknown2) printf '{\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"unknown\",\"cpus\":24,\"load1_centi\":400}}\\n';;\n"
+    "  zero) printf '{\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"zero\",\"cpus\":24,\"load1_centi\":400,\"jobs_queued\":0}}\\n';;\n"
+    "  busyq) printf '{\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"busyq\",\"cpus\":24,\"load1_centi\":400,\"jobs_queued\":4}}\\n';;\n"
+    "  shortq) printf '{\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"shortq\",\"cpus\":24,\"load1_centi\":400,\"jobs_queued\":2}}\\n';;\n"
+    "  higher) printf '{\"ok\":true,\"data\":{\"schema\":\"zcl.fleet_vitals_read.v1\",\"host\":\"higher\",\"cpus\":24,\"load1_centi\":300}}\\n';;\n"
+    "  *) exit 3;;\n"
+    "esac\n";
+
+static int vt_queue_ties(void)
+{
+    int failures = 0;
+    struct vt_fixture f;
+    bool open = vt_fixture_open(&f, "fleet_vitals_ties");
+    char ssh[700];
+    snprintf(ssh, sizeof ssh, "%s/ssh", f.bin);
+    TEST_CASE("fleet_vitals_table: equal spare treats missing queue as unknown") {
+        ASSERT(open && vt_write(ssh, k_fake_ssh_ties, 0700));
+        const char *cases[][2] = {{"unknown", "zero"}, {"unknown", "busyq"},
+                                  {"busyq", "shortq"}, {"higher", "unknown"},
+                                  {"unknown", "unknown2"}};
+        const char *best[] = {"zero", NULL, "shortq", "higher", NULL};
+        for (size_t i = 0; i < 5; ++i) {
+            struct vt_reply r;
+            ASSERT(vt_call_remotes(&f, cases[i], 2, &r) && vt_ok(&r));
+            const struct json_value *d = vt_data(&r);
+            if (best[i]) ASSERT_STR_EQ(vt_str(d, "best"), best[i]);
+            else {
+                ASSERT(vt_best_is_null(d));
+                ASSERT(strstr(vt_str(d, "advice"), "unknown queue") != NULL);
+            }
+            json_free(&r.root);
+        }
+    } TEST_END
+    vt_fixture_close(&f);
+    return failures;
+}
+
+
 static bool vt_hot_fixture(struct vt_fixture *f, const char *prefix)
 {
     char ssh[700];
@@ -615,6 +659,7 @@ int test_fleet_vitals_table(void)
     failures += vt_no_route();
     failures += vt_leaf_missing();
     failures += vt_spare_rank();
+    failures += vt_queue_ties();
     failures += vt_one_machine();
     failures += vt_all_overloaded();
     failures += vt_normal_comparison();

@@ -567,13 +567,13 @@ static void vt_spare(struct vt_machine *m)
         m->spare_centi = n->cpus * 100 - n->load1_centi;
 }
 
-/* true when a should be ahead of b: more spare cores, then a shorter queue. */
+/* More spare cores first; at equal spare show known queues before unknown. */
 static bool vt_ahead(const struct vt_machine *a, const struct vt_machine *b)
 {
     if (a->spare_centi != b->spare_centi)
         return a->spare_centi > b->spare_centi;
-    int64_t qa = a->now.jobs_queued < 0 ? 0 : a->now.jobs_queued;
-    int64_t qb = b->now.jobs_queued < 0 ? 0 : b->now.jobs_queued;
+    int64_t qa = a->now.jobs_queued, qb = b->now.jobs_queued;
+    if (qa < 0 || qb < 0) return qa >= 0 && qb < 0;
     return qa < qb;
 }
 
@@ -733,12 +733,29 @@ static void vt_row(char *out, size_t cap, size_t *len, const size_t w[VT_COLS],
     vt_put(out, cap, len, "\xE2\x94\x82\n");
 }
 
+/* An unknown queue makes an equal-spare comparison ambiguous unless a
+ * known empty queue is present: no valid queue can be shorter than zero. */
+static bool vt_queue_ambiguous(const struct vt_machine *m,
+                               const size_t order[VT_MACHINES_MAX], size_t ranked)
+{
+    bool unknown = false, empty = false;
+    size_t tied = 0;
+    int64_t top = m[order[0]].spare_centi;
+    for (size_t i = 0; i < ranked && m[order[i]].spare_centi == top; ++i) {
+        ++tied;
+        unknown = unknown || m[order[i]].now.jobs_queued < 0;
+        empty = empty || m[order[i]].now.jobs_queued == 0;
+    }
+    return tied > 1 && unknown && !empty;
+}
+
 /* The machine to recommend, or NULL. A recommendation needs a comparison (two
  * or more measured machines) and real headroom (spare cores above zero). */
 static const struct vt_machine *vt_best(const struct vt_machine *m,
                                         const size_t order[VT_MACHINES_MAX], size_t ranked)
 {
-    if (ranked < 2 || m[order[0]].spare_centi <= 0)
+    if (ranked < 2 || m[order[0]].spare_centi <= 0 ||
+        vt_queue_ambiguous(m, order, ranked))
         return NULL;
     return &m[order[0]];
 }
@@ -760,6 +777,10 @@ static void vt_advice(const struct vt_machine *m, size_t count, const size_t ord
         return;
     }
     const struct vt_machine *best = vt_best(m, order, ranked);
+    if (!best && m[order[0]].spare_centi > 0) {
+        snprintf(out, cap, "equal spare capacity with an unknown queue; no machine is recommended");
+        return;
+    }
     if (!best) {
         snprintf(out, cap, "no measured machine has spare capacity (%zu compared), so none is recommended",
                  ranked);
