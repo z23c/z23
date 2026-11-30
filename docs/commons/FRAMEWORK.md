@@ -1,8 +1,7 @@
 # The z23 Framework
 
 Place a resource, follow its contracts, and preview or scaffold a slice (§4).
-First, follow [`docs/dev/DEVELOPING.md`](../dev/DEVELOPING.md) to prepare a checkout.
-Scaffolding needs `build/bin/z23-dev`, built with `make dev-bin`.
+Read [`AGENTS.md`](../../AGENTS.md), then [`THE_Z23_WAY.md`](../THE_Z23_WAY.md), then one section of [`DEVELOPING.md`](../dev/DEVELOPING.md). Scaffolding needs `build/bin/z23-dev`, built with `make dev-bin`.
 
 > **One binary. One chain. One way to do each thing — and the compiler
 > knows what that way is.**
