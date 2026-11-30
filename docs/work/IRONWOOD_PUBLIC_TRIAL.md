@@ -1,21 +1,28 @@
 <!-- Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 -->
 
-# Ironwood public trial: operator guide
+# Ironwood experimental testnet
 
-**Status, 2026-11-30:** qualification is private. A public Release2, join address, seed list and faucet have not been qualified. The release candidate is held. Private rehearsals are not a public network or a wallet migration receipt.
+**Public launch is on hold.** Use disposable wallets and separate data directories for this private rehearsal. Keep RPC on loopback. Record the exact source, executable checksum and test results.
 
 ## Prepare and identify the release
 
-For an announced release, match its native landing receipt to the source and verify the package root, binary, network generation, catalog and seeds. Obtain the trusted ZRS1 public-key pair pin independently, import the package into a separate trial store, and check the install before making it active:
+Match the source to its native landing receipt. Obtain the trusted ZRS1 public keys independently. Use a verification build whose `discover help ops.release.inspect` reports ready. Inspect the executable and seed list in the received directory. Verify each returned package root against its signed release document. A seed-only package returns `RELEASE_MEMBER_UNLISTED` for the executable.
 
 ```sh
+z23 ops release inspect --release_dir="$release_dir" --member=z23
+z23 ops release inspect --release_dir="$release_dir" --member=seed-peers.txt
 z23 zcode release verify --datadir="$trial_store" --file="$release_doc" --pin_file="$trusted_pair_file" --package_root="$package_root"
+```
+
+Fetch the node package into an isolated trial store. Use the verified executable package root. The example assumes the package names its executable `z23`; use the listed path in both executable checks. The dry run checks the local bytes and proposed slot without activating it.
+
+```sh
 z23 ops slot install --datadir="$trial_store" --release="$release_doc" --from="$received_binary" \
-  --name=ironwood-trial --package_root="$package_root" --pin_file="$trusted_pair_file" \
+  --member=z23 --name=ironwood-trial --package_root="$package_root" --pin_file="$trusted_pair_file" \
   --require_pq=true --dry_run=true
 ```
 
-Use the signed settings for the announced generation; the following pins identify the **private Release2 rehearsal only**. Give each test node a fresh parent datadir, disposable wallet, unused ports and loopback-only RPC. Keep ordinary wallets, credentials and datadirs separate.
+Start each node with the following private profile. Choose a fresh parent directory and unused ports. Let the node create its profile marker. After the missing-catalog refusal, place the verified [selected manifest](../../tests/fixtures/ironwood/selected-manifest.json) in the profile's `ballots/<catalog-digest>.json` and restart. The file SHA3-256 is `2ab8c84b459c331e946a5848f9a84ed9df5e6c908388d170669c683c47c2b8b5`.
 
 ```text
 -testnet-profile=ironwood-release2
@@ -23,7 +30,7 @@ Use the signed settings for the announced generation; the following pins identif
 -testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af
 ```
 
-Let the node initialize the profile marker; after its missing-catalog refusal, place the verified [selected manifest](../../tests/fixtures/ironwood/selected-manifest.json) under `ironwood-release2/ballots/<catalog-digest>.json` and restart with the same pin. The manifest file SHA3-256 is `2ab8c84b459c331e946a5848f9a84ed9df5e6c908388d170669c683c47c2b8b5`; it is distinct from the catalog digest. Default private Release2 P2P and RPC ports are 28133 and 28123. For each node set `profile_dir` to the resulting child directory and verify **both** RPC chain `ironwood-rel2` and block zero `0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7`:
+Set `profile_dir` to the resulting `ironwood-release2` child. Default P2P and RPC ports are 28133 and 28123. Verify RPC chain `ironwood-rel2` and the genesis hash in the recipe below. The earlier `ironwood` rehearsal shares genesis and uses different wire magic.
 
 ```sh
 z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getblockchaininfo
@@ -32,19 +39,25 @@ z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getpeerinfo
 z23-wallet --node=ironwood-rel2 "--datadir=$profile_dir" "--rpcport=$rpc_port"
 ```
 
-Private Release2 has no default discovery seeds. Authenticate the full peer endpoint through the signed release or another independently trusted channel. An explicit `-connect=<authenticated-onion>:<signed-port>` preserves the supplied port; `-addnode-file` also preserves the port from a separately verified signed file. A direct connection is not automatic discovery. The automatic signed-hint onion adapter drops the advertised port and offers no automated clearnet dial. In the landed Release2 62642557 node, the private profile forces Tor off even with `-tor`, so the onion route has not been established. A signed hint or parsed port does not establish connectivity. Verify actual peer identity, port and matching applied block hashes before relying on a route.
+Use an authenticated endpoint with its signed port. Private trials used a host-key-pinned SSH tunnel and loopback listeners. Check the negotiated peer on both ends. Landed build `62642557` disables Tor on this profile. Public discovery still needs a two-host test.
 
 ## Private transparent faucet rehearsal
 
-This is a disposable **test-chain** recipe, not a public faucet. Start a fresh faucet node and a separate fresh recipient node with the private Release2 profile above, private listeners and a loopback-only connection between them. Set `faucet_profile`, `receiver_profile`, `faucet_rpc` and `receiver_rpc` to those isolated profiles and ports; verify chain and genesis on both first. The addresses below are generated by their own wallets. Do not import keys.
+Start a fresh faucet and recipient on separate RPC ports. Set the four profile and port variables below and point `trial_evidence` to an empty private directory. Set `JSONQ` to the built `jsonq` executable if needed.
 
-Run this first block with `faucet_profile`, `receiver_profile`, `faucet_rpc`, `receiver_rpc` and an empty private `trial_evidence` directory set explicitly. Set `JSONQ` to the built `jsonq` executable if it is not on `PATH`. The block refuses an unset input or mismatched chain or genesis before minting or sending:
 
 ```sh
 (
   set -eu
   : "${faucet_profile:?}" "${receiver_profile:?}" "${faucet_rpc:?}" "${receiver_rpc:?}" "${trial_evidence:?}"
   jsonq=${JSONQ:-jsonq}
+  test -d "$trial_evidence"
+  test -w "$trial_evidence"
+  contents=$(ls -A "$trial_evidence"); test -z "$contents"
+  test "$faucet_rpc" != "$receiver_rpc"
+  faucet_dir=$(cd "$faucet_profile" && pwd -P)
+  receiver_dir=$(cd "$receiver_profile" && pwd -P)
+  test "$faucet_dir" != "$receiver_dir"
   rpc_f() { z23 "-datadir=$faucet_profile" "-rpcport=$faucet_rpc" "$@"; }
   rpc_r() { z23 "-datadir=$receiver_profile" "-rpcport=$receiver_rpc" "$@"; }
   genesis=0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7
@@ -64,8 +77,14 @@ Run this first block with `faucet_profile`, `receiver_profile`, `faucet_rpc`, `r
   printf '%s\n' "$txid" | grep -Eq '^[0-9a-f]{64}$'
   rpc_f generatetoaddress 1 "$faucet_address"
   block=$(rpc_f getblockhash 102 | tr -d '\"\n\r')
+  printf "%s\n" "$block" > "$trial_evidence/blockhash"
   rpc_f getblock "$block" 1 > "$trial_evidence/block.json"
-  grep -Fq "$txid" "$trial_evidence/block.json"
+  n=$("$jsonq" count tx < "$trial_evidence/block.json"); i=0
+  while [ "$i" -lt "$n" ]; do
+    test "$("$jsonq" get "tx[$i]" < "$trial_evidence/block.json")" != "$txid" || break
+    i=$((i+1))
+  done
+  test "$i" -lt "$n"
   printf '%s\n' "$txid" > "$trial_evidence/txid"
   printf '%s\n' "$receiver_address" > "$trial_evidence/address"
 )
@@ -82,8 +101,10 @@ Wait until the recipient has applied block 102, then stop and restart it with th
   test "$(rpc_r getblockchaininfo | "$jsonq" get chain)" = ironwood-rel2
   test "$(rpc_r getblockhash 0 | tr -d '\"\n\r')" = 0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7
   test "$(rpc_r getblockcount)" = 102
+  test "$(rpc_r getblockhash 102 | tr -d '"\n\r')" = "$(cat "$trial_evidence/blockhash")"
   rpc_r rescanblockchain 0 102 > "$trial_evidence/rescan.json"
   test "$("$jsonq" get coverage_ok < "$trial_evidence/rescan.json")" = true
+  test "$("$jsonq" get blocks_scanned < "$trial_evidence/rescan.json")" = 103
   test "$("$jsonq" get blocks_missing_data < "$trial_evidence/rescan.json")" = 0
   test "$("$jsonq" get blocks_read_failed < "$trial_evidence/rescan.json")" = 0
   rpc_r listunspent > "$trial_evidence/unspent.json"
@@ -96,21 +117,13 @@ Wait until the recipient has applied block 102, then stop and restart it with th
 )
 ```
 
-Check the exact transaction in the mined block and match its output, address, amount and confirmation in the recipient wallet; a height alone does not establish that wallet indexing has finished. On projected Release2 binary `d87fa29854017c712cb0e973b778dee9e833bc8995e1bc22552ab4cea658eff0`, two fresh isolated wallets followed this path: the faucet held 12.5 test ZCL at height 101; the 1-test-ZCL payment was in block 102; after recipient cold restart, rescan covered all 103 blocks with no missing data or read errors and found one matching spendable output with one confirmation. An immediate pre-rescan check was empty; background validation was still progressing, and the cause was not established. A second fresh-address payment in block 103 appeared spendable with one confirmation in the first roughly two-second polling interval, without a restart or manual rescan; this single observation is not a latency distribution. These are transparent-wallet observations, not Ironwood shielded receipt.
-
 <!-- claim: symbol-present rpc_generatetoaddress engine/controllers/src/mining_controller.c # mine to a transparent address -->
 <!-- claim: symbol-present rpc_rescanblockchain contexts/wallet/controllers/src/wallet_controller.c # wallet rescan RPC -->
 
 ## What the public trial still needs
 
-In a private two-host rehearsal, both nodes used landed Release2 binary SHA-256 `be50f53a6fd1ac71dce856e8cd53f278902b7809befc0754ba8770291dea09bb` and connected through a loopback-only SSH forward with strict host-key checking and a pinned host key. Both reported active peers at H0 using protocol version 170011, then shut down cleanly. Public discovery remains unqualified. Wire isolation rehearsals refused both mainnet and the sibling `ironwood` profile; the sibling shares the Release2 genesis, so a matching genesis alone did not establish network identity. The wallet connected to Release2 but rejected the sibling as the wrong chain.
+On one reviewed, landed build, repeat the two-host test with public discovery and a disposable faucet. Compare applied block hashes before and after a disconnected restart. Check that changed seeds, mainnet and the sibling rehearsal are refused.
 
-On the **same reviewed and landed build**, bring up clean clients on two hosts, verify signed settings and peer identity, synchronize and compare applied height and block hash, then repeat after restart. Test changed seeds and a foreign profile. Qualify public discovery and a disposable faucet before advertising a join address.
+For shielded migration, test one zatoshi, a partial amount with change, and the full five-test-coin balance. Show network, destination, amount, zero fee and remaining Sapling balance before authorization. Confirm inclusion on the second node. Restart and rescan from before funding. Check 500,000,000 zatoshis of owned Ironwood credit for the full migration and verify that switching back opens the original wallet.
 
-Projected tree `65c09eb3e79c77d04c92b9054fee23bf2eececd8` applied 109 public fixture blocks from fresh genesis on a separate host and reopened at the same H109 hash `01ec6978212960687d8edba11e9bc4ee1daa742879d9624515723659effe1053`. That projection is not a landed public release. A landed wallet connected read-only to the projected H109 node; it did not establish shielded ownership. Earlier private H109 work left the applied node at H108 after its header reached 109; keep those runs separate.
-
-Private synthetic funding reached five test ZCL in two Sapling notes (one plus four); both were confirmed after restart at H105. A scan covering H103–H104 found the original note across reopen. This establishes source-wallet recovery, not an owned Ironwood note.
-
-For a five-test-ZCL Sapling-to-Ironwood migration, require ordinary wallet authorization and a confirmed transaction, 500,000,000 zatoshis of owned Ironwood credit, and recovery after restart and rescan from before funding. Record scan coverage and independently confirm inclusion on a second synced node. Exercise one zatoshi, partial migration with change and a full balance; show the network, amount, zero fee, destination and remaining Sapling balance before authorization. The read-only Release2 wallet connection and transparent faucet test do not prove an Ironwood receive address, owned shielded credit, migration, or cold shielded recovery. Also verify switching back reopens the original wallet. Follow the normal signed deployment process one host at a time after public qualification is complete.
-
-For fork rules, private results and the separate rehearsal identity, see the [Ironwood testnet qualification](IRONWOOD_TESTNET.md).
+Read private trial results with `z23-dev fleet wiki read ironwood-public-trial-guide --scope=fleet`. Follow the [fork qualification](IRONWOOD_TESTNET.md) and native release process before deploying one host at a time.
