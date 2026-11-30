@@ -19,14 +19,10 @@ location, log retention, and concurrency. Do not count a memory filesystem as
 disk headroom, and do not count one mount twice through a different path.
 Recheck immediately before launch and between bounded stages.
 
-Prefer the smallest required sequence:
-
-1. Route changed files with `z23 code tests <path>`.
-2. Run the focused registered group with `make t-fast-exact ONLY=<group>`.
-3. Run relevant sanitizer and architecture checks.
-4. Run `make lint-fast` during iteration.
-5. Run the repository-required full `make lint` and exact proof only at the
-   final candidate tip through the applicable admitted build route.
+Use the smallest stage of [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md) that
+answers the question. On a small disk, start with `z23 code tests <path>`,
+add only the sanitizer and architecture checks the change needs, and leave
+full `make lint` and exact proof to the candidate tip's admitted build route.
 
 Reuse exact receipts and compatible cached inputs. Do not rerun an unchanged
 failure or delete warm objects needed by the next gate merely to report more
