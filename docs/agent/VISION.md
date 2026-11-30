@@ -105,12 +105,11 @@ node, not only inside a checkout.
 | Tokens per landed card | falling | not measured |
 | Duplicate helper bodies | falling | tracked by `check-kpi-floor` |
 
-## Next steps
+## Where this stands
 
-1. One-shot plugins (`plugin.call`), then `lab.promote`: a passing lab file
-   becomes a signed plugin unchanged.
-2. MCP `z23_lab` tool, so every harness gets the same loop natively.
-3. Lab cards on the board, with per-card cost and completion recorded.
-4. Releases ship documentation; landing and release become `z23` commands.
-5. An experiment comparing lab cards with in-tree edits on completion rate
-   and tokens.
+Not the agent start. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. The work order is
+[`../work/FORWARD_PLAN.md`](../work/FORWARD_PLAN.md). Lab procedure is
+[`../dev/LAB.md`](../dev/LAB.md). `plugin.call` and `lab.promote` are
+current leaves. Completion rate and tokens per card are not measured.
