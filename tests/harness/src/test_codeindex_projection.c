@@ -562,7 +562,7 @@ static bool cip_incremental_ref_upgrade(const char *workspace)
     ok = ok && n > 0 && (size_t)n < sizeof spare;
     if (ok) ok = cip_upgrade_step(root, "/* first edit */\n", old, source, projection);
     struct stat st;
-    if (ok) ok = stat(spare, &st) == 0;
+    if (ok) ok = stat(spare, &st) != 0;
     if (ok) ok = cip_upgrade_step(root, "/* second edit */\n", old, source, projection);
     codeindex_close(old);
     return ok;

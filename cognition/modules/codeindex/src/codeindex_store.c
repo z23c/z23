@@ -452,9 +452,7 @@ static const char *ci_copy_image_buffered(int source_fd, int fd, off_t size,
 }
 #endif
 
-/* One statement of "make `fd` hold the same bytes as `source_fd`". Both the
- * staging clone below and the pre-materialized spare in codeindex_spare.c go
- * through it, so there is no second copy loop to drift. */
+/* Clone an immutable generation into a private staging descriptor. */
 bool ci_copy_image_fd(int source_fd, int fd)
 {
 #if defined(_WIN32)

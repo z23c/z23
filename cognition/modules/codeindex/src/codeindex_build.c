@@ -779,7 +779,6 @@ struct ci_rebuild_job {
     int changed_count;
     int current_count;
     bool incremental;
-    bool adopted_spare;
     bool patchable;
     bool seedable;
     bool prior_unavailable;
@@ -898,24 +897,10 @@ static bool ci_rebuild_note_changes(struct ci_rebuild_job *job)
 
 static bool ci_rebuild_reserve_stage(struct ci_rebuild_job *job, int dirfd)
 {
-    /* An incremental generation is the previous one plus a handful of changed
-     * SQLite pages, so staging it by laying down a fresh full-image clone
-     * makes the publication fsync wait for the WHOLE image. A spare left by
-     * the previous publish already holds those bytes and has had the seconds
-     * since then to reach the disk, so adopting it leaves the fsync with only
-     * the pages this rebuild actually changes. See codeindex_spare.c. */
-    job->adopted_spare = job->incremental &&
-        ci_spare_adopt(dirfd, job->ci->store, job->stage_name,
-                       &job->stage_identity, &job->stagefd);
-    if (!job->adopted_spare) {
-        /* Any spare that survives here clones a generation we are about to
-         * replace, or one this rebuild refused. Either way it is now waste. */
-        ci_spare_discard(dirfd);
-        if (!ci_create_unique_stage(dirfd, job->stage_name, &job->stage_identity,
-                                    &job->stagefd)) {
-            job->failure = "unique staging allocation failed";
-            return false;
-        }
+    if (!ci_create_unique_stage(dirfd, job->stage_name, &job->stage_identity,
+                                &job->stagefd)) {
+        job->failure = "unique staging allocation failed";
+        return false;
     }
     if (!codeindex_test_maybe_tamper_stage(dirfd, job->stage_name)) {
         job->failure = "test staging substitution failed";
@@ -948,8 +933,7 @@ static bool ci_rebuild_fill_stage(struct ci_rebuild_job *job)
 {
     if (job->incremental) {
         memcpy(job->built_dep_stat_root, job->current_dep_stat, 32);
-        if (!job->adopted_spare &&
-            !ci_store_copy_image_fd(job->ci->store, job->stagefd)) {
+        if (!ci_store_copy_image_fd(job->ci->store, job->stagefd)) {
             job->failure = "clone prior generation failed";
             return false;
         }
@@ -1078,7 +1062,7 @@ static bool ci_rebuild_publish(struct ci_rebuild_job *job, int dirfd)
     return true;
 }
 
-static bool ci_rebuild_reopen(struct ci_rebuild_job *job, int dirfd)
+static bool ci_rebuild_reopen(struct ci_rebuild_job *job)
 {
     struct ci_store *next = ci_store_open(job->ci->root);
     if (!next) {
@@ -1090,20 +1074,14 @@ static bool ci_rebuild_reopen(struct ci_rebuild_job *job, int dirfd)
     if (old) ci_store_close(old);
     job->success = true;
 
-    /* Lay down the next staging clone now and let the kernel write it back
-     * while the developer edits, so the NEXT publication's fsync has almost
-     * nothing left to flush. Only a checkout that just took the incremental
-     * path earns the extra image: a checkout that is only ever cold-built
-     * would pay a second full-image write for a spare nothing comes back for.
-     * Best effort throughout — a failure here costs the next rebuild an
-     * ordinary clone and nothing else. */
-    if (job->incremental) (void)ci_spare_publish(dirfd);
     rebuild_report(&job->seed, job->incremental, job->build_start_ms);
     return true;
 }
 
 static void ci_rebuild_run(struct ci_rebuild_job *job, int dirfd)
 {
+    /* Retire a legacy derived spare even when another rebuild made us fresh. */
+    ci_spare_discard(dirfd);
     if (!ci_rebuild_coalesce_fresh(job, dirfd))
         return;
     /* A reader may hold an older inode after another importer publishes.
@@ -1136,7 +1114,7 @@ static void ci_rebuild_run(struct ci_rebuild_job *job, int dirfd)
         return;
     if (!ci_rebuild_publish(job, dirfd))
         return;
-    if (!ci_rebuild_reopen(job, dirfd))
+    if (!ci_rebuild_reopen(job))
         return;
 }
 
@@ -1197,7 +1175,7 @@ static bool ci_pages_publish_locked(struct ci_rebuild_job *job, int dirfd,
     if (ok) ok = ci_pages_import_stage(job, dirfd, fresh, pages, count, artifact);
     if (fresh) ci_store_close(fresh);
     return ok && ci_rebuild_recheck_fresh(job) && ci_rebuild_publish(job, dirfd) &&
-           ci_rebuild_reopen(job, dirfd);
+           ci_rebuild_reopen(job);
 }
 
 bool codeindex_pages_import_hints(struct codeindex *ci, const void *manifest,

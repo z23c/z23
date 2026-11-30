@@ -11,6 +11,7 @@
 #include "test/test_core.h"
 
 #include "codeindex/codeindex.h"
+#include "codeindex/codeindex_build.h"
 #include "codeindex/codeindex_merkle.h"
 #include "../../../cognition/modules/codeindex/src/codeindex_priv.h"
 #include "base/safe_alloc.h"
@@ -28,6 +29,7 @@
 #include <sys/stat.h>
 #include <utime.h>
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -125,6 +127,20 @@ static bool cin_remove(const char *root, const char *leaf)
     if (!cin_derived_path(root, leaf, path)) return false;
     return remove(path) == 0 || !cin_exists(root, leaf);
 }
+
+#if !defined(_WIN32)
+static bool cin_legacy_spare(const char *root)
+{
+    char source[PATH_MAX], spare[PATH_MAX];
+    if (!cin_derived_path(root, "index.kv", source) ||
+        !cin_derived_path(root, "index.kv.spare", spare)) return false;
+    int in = open(source, O_RDONLY), out = open(spare, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    bool ok = in >= 0 && out >= 0 && ci_copy_image_fd(in, out);
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    return ok;
+}
+#endif
 
 /* Drop the whole derived directory so the next open has nothing to reuse and
  * must take the deterministic cold path. This is the reference answer. */
@@ -304,7 +320,7 @@ static bool cin_depfile_rewrite_same(const char *live, const char *reference)
            cin_agrees(live, reference, NULL) &&
            cin_include_is(live, "lib/net/src/beta.c") &&
            cin_include_is(reference, "lib/net/src/beta.c") &&
-           cin_exists(live, "index.kv.spare");
+           !cin_exists(live, "index.kv.spare");
 }
 
 static bool cin_depfile_rewrite_changed(const char *live,
@@ -317,7 +333,7 @@ static bool cin_depfile_rewrite_changed(const char *live,
            cin_edit_both(live, reference, 0, 8) &&
            cin_agrees(live, reference, NULL) &&
            cin_include_is(live, "lib/net/src/gamma.c") &&
-           cin_exists(live, "index.kv.spare");
+           !cin_exists(live, "index.kv.spare");
 }
 
 static bool cin_count_includes(const char *root, int *present, int *missing)
@@ -797,20 +813,46 @@ static int cin_depfile_cases(const char *live, const char *reference)
     return failures;
 }
 
+static int cin_legacy_cases(const char *live, const char *reference)
+{
+    int failures = 0;
+#if !defined(_WIN32)
+    char legacy_path[PATH_MAX];
+    struct stat legacy_stat;
+    bool legacy = cin_legacy_spare(live) &&
+                  cin_derived_path(live, "index.kv.spare", legacy_path) &&
+                  stat(legacy_path, &legacy_stat) == 0;
+    bool retired = legacy && cin_edit_both(live, reference, 0, 8) &&
+                   cin_agrees(live, reference, NULL) && !cin_exists(live, "index.kv.spare");
+    if (legacy && retired)
+        printf("codeindex_incremental: legacy spare logical bytes before=%lld after=0\n",
+               (long long)legacy_stat.st_size);
+    CIN_CHECK("a valid legacy spare is discarded on update",
+              retired);
+#endif
+    CIN_CHECK("a corrupt legacy spare is discarded on update",
+              cin_write_file(live, ".codeindex/index.kv.spare", "obsolete fixture") &&
+              cin_edit_both(live, reference, 0, 9) &&
+              cin_agrees(live, reference, NULL) && !cin_exists(live, "index.kv.spare"));
+    return failures;
+}
+
 /* One file, three files, a whole directory and a reverted file. Each edit is
  * applied to both fixtures and compared to the cold answer. */
 static int cin_edit_cases(const char *live, const char *reference)
 {
     int failures = 0;
-    /* One file. The narrowest incremental case and the one the dev loop
-     * actually runs; the spare it leaves behind is what makes the NEXT
-     * publication cheap, so its presence is the observable that the
-     * incremental branch — not the full rebuild — produced this generation. */
+    struct cin_answer observed;
+    codeindex_test_source_scans_reset();
+    bool edited = cin_edit_both(live, reference, 0, 2) && cin_capture(live, &observed);
+    uint64_t scans = codeindex_test_source_scans();
     CIN_CHECK("one changed file matches a cold rebuild",
-              cin_edit_both(live, reference, 0, 2) &&
-              cin_agrees(live, reference, NULL));
+              edited && cin_agrees(live, reference, NULL));
     CIN_CHECK("a one-file update took the incremental branch",
-              cin_exists(live, "index.kv.spare"));
+              edited && scans == 1);
+    CIN_CHECK("an incremental update retains no spare",
+              !cin_exists(live, "index.kv.spare"));
+    failures += cin_legacy_cases(live, reference);
 
     /* Three files at once, spanning both directories. */
     CIN_CHECK("three changed files match a cold rebuild",
@@ -863,17 +905,24 @@ static int cin_snapshot_cases(const char *live, const char *reference)
 {
     int failures = 0;
     bool corrupted = cin_corrupt_snapshot(live);
+    struct cin_answer observed;
+    codeindex_test_source_scans_reset();
+    bool recovered = corrupted && cin_edit_both(live, reference, 4, 5) &&
+                     cin_capture(live, &observed);
+    uint64_t scans = codeindex_test_source_scans();
     CIN_CHECK("a corrupted Merkle snapshot still yields the cold answer",
-              corrupted && cin_edit_both(live, reference, 4, 5) &&
-              cin_agrees(live, reference, NULL));
+              recovered && cin_agrees(live, reference, NULL));
     CIN_CHECK("a corrupted Merkle snapshot forces the full rebuild branch",
-              corrupted && !cin_exists(live, "index.kv.spare"));
+              recovered && scans >= CIN_UNIT_COUNT);
 
     /* And the recovery is complete: the very next edit is incremental again. */
+    codeindex_test_source_scans_reset();
+    bool next = cin_edit_both(live, reference, 4, 6) && cin_capture(live, &observed);
+    scans = codeindex_test_source_scans();
     CIN_CHECK("indexing is incremental again after the discarded snapshot",
-              cin_edit_both(live, reference, 4, 6) &&
+              next && scans == 1 &&
               cin_agrees(live, reference, NULL) &&
-              cin_exists(live, "index.kv.spare"));
+              !cin_exists(live, "index.kv.spare"));
     return failures;
 }
 
