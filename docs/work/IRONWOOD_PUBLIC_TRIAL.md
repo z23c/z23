@@ -105,7 +105,12 @@ Start a fresh faucet and recipient on separate RPC ports. Set the four profile a
   test "$(rpc_r getblockhash 0 | tr -d '\"\n\r')" = "$genesis"
   test "$(rpc_f getblockcount)" = 0
   faucet_address=$(rpc_f getnewaddress | tr -d '\"\n\r')
-  rpc_f generatetoaddress 101 "$faucet_address"
+  h=0
+  while [ "$h" -lt 101 ]; do
+    rpc_f generatetoaddress 1 "$faucet_address" || exit 1
+    h=$((h+1))
+    test "$(rpc_f getblockcount)" = "$h" || exit 1
+  done
   test "$(rpc_f getblockcount)" = 101
   # Wait up to 120 seconds for the recipient to synchronize.
   i=0; while [ "$(rpc_r getblockcount)" != 101 ] && [ "$i" -lt 120 ]; do sleep 1; i=$((i+1)); done
