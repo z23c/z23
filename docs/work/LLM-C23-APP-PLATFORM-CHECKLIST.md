@@ -226,35 +226,23 @@ See [`docs/node/APP_EVENT_SYNC.md`](../node/APP_EVENT_SYNC.md).
 
 ## LLM operating checklist — available today
 
-Use this loop while the later platform items remain incomplete.
+Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Procedure is
+[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time.
+Live facts stay in [`../agent/HANDOFF.md`](../agent/HANDOFF.md). The work
+order is [`FORWARD_PLAN.md`](FORWARD_PLAN.md). Consensus-adjacent work
+also reads
+[`../CONSENSUS_PARITY_DOCTRINE.md`](../CONSENSUS_PARITY_DOCTRINE.md) and
+[`../DEFENSIVE_CODING.md`](../DEFENSIVE_CODING.md).
 
-1. **Establish authority and scope** — `pwd`, `git status --short`,
-   `git worktree list --porcelain`; read `HANDOFF.md` (live facts),
-   `FORWARD_PLAN.md` (before treating this as the active queue),
-   `agent/AGENT_TRAPS.md` (before fixing an apparent defect), and for
-   consensus-adjacent work `CONSENSUS_PARITY_DOCTRINE.md` +
-   `DEFENSIVE_CODING.md`; confirm the assignment owns an isolated file set.
-2. **Discover before reading files** — `discover search <topic>`,
-   `discover describe <leaf>` (verify `availability=ready`), `code room
-   <path>`, `code sym/refs/tests <symbol|path>`; fall back to `rg`/bounded
-   reads only for prose, comments, `.def` files, and plans the navigator
-   doesn't index.
-3. **Plan the exact change** — `dev change plan`, `dev test plan`, (for an
-   App resource) `dev app plan`/`dev app describe`; name any unmapped file
-   or incomplete proof relationship as a blocker rather than guessing a
-   smaller proof set.
-4. **Edit and verify** — keep the watcher verify-only (`dev loop ensure
-   --input='{"mode":"verify"}'`); edit only owned files; read the verdict
-   via `dev loop status/wait`; on failure follow `dev.diagnose.show`'s
-   structured action; run the mapped focused test groups, `make build-only`,
-   `make lint`, and deterministic App scenarios (`dev app simulate --seed=`);
-   record exact seed/source-identity/proof-groups/receipt; never call
-   apply/publish/deploy-dev/resident hot-swap as completion evidence.
-5. **Diagnose runtime behavior** — start with `z23 status`/`ops
-   health`; use `ops diagnose` for the causal rollup, `ops state
-   <subsystem>` for one subsystem, `ops timeline` before raw logs, `ops
-   logs --pattern=` only after state/timeline identifies a drilldown; any
-   shell/process archaeology needed is a missing-telemetry finding to record.
+Use the routing table below. `discover describe` must report
+`availability=ready` before a broad read. An unmapped file is a blocker.
+Keep the watcher verify-only:
+`dev loop ensure --input='{"mode":"verify"}'`.
+On failure follow `dev diagnose show`.
+Read `ops timeline` before `ops logs`. Apply, publish, deploy, and
+resident hot-swap are not completion evidence.
 
 ### Source-of-truth routing
 
@@ -272,8 +260,8 @@ Use this loop while the later platform items remain incomplete.
 | What apparent bug may be intentional? | `docs/agent/AGENT_TRAPS.md` |
 
 Detailed contracts: `../dev/NATIVE_COMMAND_INTERFACE.md`,
-`../agent/AGENT_ARCHITECTURE.md`, `../../engine/modules/framework/include/zclassic23/app.h`. Daily
-operating loop: `.claude/skills/z23-dev/SKILL.md`.
+`../agent/AGENT_ARCHITECTURE.md`,
+`../../engine/modules/framework/include/zclassic23/app.h`.
 
 ## Target compact protocol — extend, do not fork
 
