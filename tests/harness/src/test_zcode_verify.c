@@ -4395,6 +4395,29 @@ static int ze_buildfail(const char *base, const char *key_path,
     return failures;
 }
 
+static int ze_linkfail(const char *base, const char *key_path, const char *work)
+{
+    int failures = 0;
+    char store[4400], output[2048], root_hex[65];
+    uint8_t root[32], release[32], recipe[32];
+    snprintf(store, sizeof(store), "%s/store_linkfail", base);
+    bool fixture = zv_publish_fixture(store,
+        "int main(void) { return 0; }\n",
+        "int main(void) { return 0; }\n", root, release, recipe);
+    if (!fixture) { ZV_CHECK("e2e: duplicate main fixture", false); return failures; }
+    zv_hex_enc(root, 32, root_hex);
+    int rc = zv_run_verifier(root_hex, store, key_path, work, output, sizeof(output));
+    struct vcs_package_attest att;
+    bool have = zv_read_only_attestation(store, &att);
+    ZV_CHECK("e2e: duplicate main reports the linker cause",
+             rc == 0 && have && att.result_class == VCS_PACKAGE_ATTEST_RESULT_BUILD_FAIL &&
+             att.detail_code == VCS_PACKAGE_ATTEST_DETAIL_LINK_ERROR &&
+             (strstr(att.detail, "multiple definition of") || strstr(att.detail, "duplicate symbol")) &&
+             strstr(att.detail, "main") && vcs_package_attest_verify(&att) == VCS_PACKAGE_ATTEST_OK);
+    ZV_CHECK("e2e: link failure work tree cleaned", zv_dir_is_empty(work));
+    return failures;
+}
+
 static int ze_socket(const char *base, const char *key_path,
                      const char *work)
 {
@@ -4572,6 +4595,7 @@ static int t_verifier_e2e(void)
     char work[4400];
     snprintf(work, sizeof(work), "%s/work", base);
     failures += ze_buildfail(base, key_path, work);
+    failures += ze_linkfail(base, key_path, work);
     failures += ze_socket(base, key_path, work);
     failures += ze_reproduce(base, root_hex, store, work);
 

@@ -1476,6 +1476,25 @@ static void pv_detail_from_stderr(const char *prefix, const char *stderr_buf,
     pv_copy_printable_detail(prefix, display, out, out_cap);
 }
 
+/* Link drivers often append a generic collect2 error after the actual
+ * duplicate-symbol cause. Preserve the cause without its long object path. */
+static void pv_link_detail_from_stderr(const char *prefix, const char *stderr_buf,
+                                       char *out, size_t out_cap)
+{
+    const char *cause = strstr(stderr_buf, "multiple definition of");
+    if (!cause) cause = strstr(stderr_buf, "duplicate symbol");
+    if (!cause) {
+        pv_detail_from_stderr(prefix, stderr_buf, out, out_cap);
+        return;
+    }
+    char line[512];
+    size_t len = strcspn(cause, "\n");
+    if (len >= sizeof(line)) len = sizeof(line) - 1u;
+    memcpy(line, cause, len);
+    line[len] = '\0';
+    pv_copy_printable_detail(prefix, line, out, out_cap);
+}
+
 /* Extract the sanitizer's own report line (ASan "SUMMARY:" / UBSan
  * "runtime error:") from captured stderr into the attestation detail, so
  * a findings attestation carries WHAT was found, not just the exit code. */
@@ -5844,9 +5863,9 @@ static int pv_build_one_program(
     } else if (!pr.exited || pr.exit_code != 0) {
         *cc_ok = false;
         *build_fail_code = VCS_PACKAGE_ATTEST_DETAIL_LINK_ERROR;
-        pv_detail_from_stderr(fail_prefix, pr.stderr_buf,
-                              build_fail_detail,
-                              (VCS_PACKAGE_ATTEST_DETAIL_MAX + 1u));
+        pv_link_detail_from_stderr(fail_prefix, pr.stderr_buf,
+                                   build_fail_detail,
+                                   (VCS_PACKAGE_ATTEST_DETAIL_MAX + 1u));
     }
     return PV_CONTINUE;
 }
@@ -5921,9 +5940,9 @@ static int pv_link_test_binary(
     } else if (!pr.exited || pr.exit_code != 0) {
         *cc_ok = false;
         *build_fail_code = VCS_PACKAGE_ATTEST_DETAIL_LINK_ERROR;
-        pv_detail_from_stderr(fail_prefix, pr.stderr_buf,
-                              build_fail_detail,
-                              (VCS_PACKAGE_ATTEST_DETAIL_MAX + 1u));
+        pv_link_detail_from_stderr(fail_prefix, pr.stderr_buf,
+                                   build_fail_detail,
+                                   (VCS_PACKAGE_ATTEST_DETAIL_MAX + 1u));
     }
     return PV_CONTINUE;
 }

@@ -780,10 +780,32 @@ static int t_group_establish_fail_closed(void)
 #endif
 
 
+static int t_failure_detail_selection(void)
+{
+    int failures = 0;
+    char out[VCS_PACKAGE_ATTEST_DETAIL_MAX + 1u];
+    const char *ld = "/long/build/a.o: in function `main':\n"
+        "/long/build/a.o:(.text+0x0): multiple definition of `main'; b.o:first defined here\n"
+        "collect2: error: ld returned 1 exit status\n";
+    pv_link_detail_from_stderr("gcc", ld, out, sizeof(out));
+    PVM_CHECK("link detail names duplicate main", strstr(out, "multiple definition of `main'") != NULL);
+    PVM_CHECK("link detail drops driver summary", strstr(out, "collect2") == NULL);
+    pv_link_detail_from_stderr("clang", "duplicate symbol: _main\nclang: error: linker failed\n", out, sizeof(out));
+    PVM_CHECK("link detail recognizes duplicate symbol", strstr(out, "duplicate symbol: _main") != NULL);
+    pv_link_detail_from_stderr("gcc", "collect2: error: ld returned 1 exit status\n", out, sizeof(out));
+    PVM_CHECK("link detail retains fallback", strstr(out, "collect2: error:") != NULL);
+    pv_detail_from_stderr("gcc", "src/x.c:4:5: error: expected expression\n", out, sizeof(out));
+    PVM_CHECK("compile detail retains source", strstr(out, "src/x.c:4:5: error:") != NULL);
+    pv_san_detail_from_stderr("clang", "SUMMARY: AddressSanitizer: heap-buffer-overflow\n", out, sizeof(out));
+    PVM_CHECK("sanitizer detail retains summary", strstr(out, "SUMMARY: AddressSanitizer:") != NULL);
+    return failures;
+}
+
 int test_package_verify_materialize(void)
 {
     int failures = 0;
     printf("\n=== test_package_verify_materialize ===\n");
+    failures += t_failure_detail_selection();
     failures += t_package_boundary();
     failures += t_missing_chunk_custody();
     failures += t_corrupt_chunk_unwritten();
