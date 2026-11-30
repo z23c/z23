@@ -1789,6 +1789,27 @@ static int t_confined_manifest_inputs(void)
     return failures;
 }
 
+static int t_slot_transport_shapes(void)
+{
+    int failures = 0;
+    struct zcl_command_input_descriptor d;
+    const struct zcl_command_spec *slot = zcl_command_registry_find(
+        zcl_command_catalog(), "ops.slot.install", NULL);
+    CIB_CHECK("slot release descriptor is a string",
+        zcl_command_registry_input_descriptor(slot, "release", &d) && d.type == JSON_STR);
+    CIB_CHECK("slot release accepts path and rejects boolean",
+        cib_json_shape("ops.slot.install", "{\"release\":\"release.json\"}") &&
+        !cib_json_shape("ops.slot.install", "{\"release\":true}"));
+    CIB_CHECK("slot require_pq accepts boolean and legacy strings",
+        zcl_command_registry_input_descriptor(slot, "require_pq", &d) && d.type == JSON_BOOL &&
+        cib_json_shape("ops.slot.install", "{\"require_pq\":true}") &&
+        cib_json_shape("ops.slot.install", "{\"require_pq\":\"true\"}") &&
+        cib_json_shape("ops.slot.install", "{\"require_pq\":\"1\"}") &&
+        cib_json_shape("ops.slot.install", "{\"require_pq\":\"false\"}") &&
+        !cib_json_shape("ops.slot.install", "{\"require_pq\":[]}"));
+    return failures;
+}
+
 static int t_discovery_transport_shapes(void)
 {
     int failures = 0;
@@ -1822,7 +1843,7 @@ static int t_discovery_transport_shapes(void)
     CIB_CHECK("drive handler constraints remain outside transport",
         cib_json_shape("dev.land.drive", "{\"seq\":704,\"prove\":true}") &&
         cib_json_shape("dev.land.drive", "{\"max_rows\":17}"));
-    return failures;
+    return failures + t_slot_transport_shapes();
 }
 
 static int t_status_input_impact(void)

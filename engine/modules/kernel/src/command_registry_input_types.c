@@ -1,10 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
- * Per-key JSON type/range rules for zcl_command_registry_input_validate(),
- * split out of command_registry.c so that dispatcher stays under the
- * cyclomatic cap of 15. Behaviour is unchanged: each former else-if arm
- * is a table row or a small predicate. `key` is already in the leaf's
- * declared input_keys CSV before this runs. */
+ * purpose: Validate and describe command input types and bounds. */
 
 #include "kernel/command_registry.h"
 #include "base/hex.h"
@@ -90,7 +85,7 @@ static bool cr_bool_key(const char *key)
         "verbose",           "details",           "confirm",
         "enabled",           "relink_generation", "wait_for_edit",
         "all",               "allow_high_fees",   "exact",
-        "restore",           "release",           "once",
+        "restore",           "release",           "once", "require_pq",
         "dry_run",           "require_existing_watcher", "require_ready", "allow_external",
         "runner_ok_only",    "dedupe",            "route_only",
         "route-only",        "explain",
@@ -1335,7 +1330,8 @@ static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
         (!strcmp(spec->path, "discover.validate") && !strcmp(key, "example"))) {
         out->type = JSON_OBJ; return true;
     }
-    if ((!strcmp(spec->path, "app.library") && !strcmp(key, "datadir")) ||
+    if ((!strcmp(spec->path, "ops.slot.install") && !strcmp(key, "release")) ||
+        (!strcmp(spec->path, "app.library") && !strcmp(key, "datadir")) ||
         (!strcmp(spec->path, "ops.host.gc") && !strcmp(key, "epoch"))) {
         out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
     }
@@ -1450,6 +1446,10 @@ static bool cr_owner_receipt_input(const struct zcl_command_spec *spec,
 static bool cr_special_text_input(const struct zcl_command_spec *spec, const char *key,
                                   const struct json_value *value, bool *type_ok)
 {
+    if (spec && !strcmp(spec->path, "ops.slot.install") && !strcmp(key, "require_pq")) {
+        *type_ok = value->type == JSON_BOOL || cr_nonempty_str(value, zcl_command_registry_input_str_max(key));
+        return true;
+    }
     if (cr_app_customize_query(spec, key)) {
         *type_ok = cr_app_customize_query_ok(value);
         return true;
