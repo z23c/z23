@@ -12,9 +12,29 @@ authorization. Keep live host observations in the [maintainer handoff](../agent/
 
 <!-- claim: file-present docs/agent/DEVELOPMENT_MVP.md -->
 
+## Now
+
+1. **Qualify Ironwood.** On the same reviewed, landed build, verify signed seed
+  and executable identities, sync two fresh testnet nodes past genesis, then
+  restart offline and compare block hashes. Verify public discovery, faucet
+  funding and wallet recovery before advertising a join address. Read the
+  [Ironwood qualification record](IRONWOOD_TESTNET.md). Maintainers can check
+  the signed update with `z23-dev fleet wiki read ironwood-public-trial-guide --scope=fleet`.
+2. **Consolidate on main.** Give each procedure one maintained home. Remove
+  obsolete files and repair their references in the same change. Submit through
+  the native land queue and confirm publication before closing the task.
+3. **Measure development.** Compare independently accepted work per token,
+  CPU-hour and elapsed hour. Include failed attempts, review and repair.
+  Use the [development milestones](../agent/DEVELOPMENT_MVP.md) and
+  [fleet scorecard](FLEET_SCORECARD.md) for thresholds.
+
+Use the native registry to claim an available task in this order. Check queued
+candidates and published patches first. Assign one writer per lane and record
+the before-and-after measurement when changing development tools.
+
 ## Current mission
 
-Make Z23 the program described in the [North Star](../README.md#north-star):
+Make Z23 the program described in the [North Star](../../README.md#north-star):
 it verifies the money, the software, the peers and the agents, and it is
 developed, released and deployed with its own commands. Work is chosen in
 this order:
@@ -43,48 +63,9 @@ completed implementation or measured performance.
 
 ## Strategy: do each piece of work once
 
-For agents, writing code is cheap. What costs time and tokens is finding
-what already exists, proving a change, and getting it running. Z23 does
-each of these once and reuses the result by content address:
+Use the existing code index and wiki to find prior work. Verify a new landing driver before switching the receiver. Run the full landing proof on its exact candidate. Reuse peer verdicts only when their inputs, scope and [verifier](separate-verifier.md) meet receiver policy.
 
-1. **Z23 knows every line of its own code.** Every line of every commit is
-   indexed and sits inside wiki pages that maintain themselves. Any count,
-   location or "do we already have X?" is one exact lookup, and every work
-   brief carries its answer before anyone designs.
-2. **The lab runs its newest self.** A landed improvement to the land path
-   runs in the land queue after the next landing, not after a manual
-   upgrade.
-3. **One full proof per change.** The land proof is the only full check.
-   Unchanged inputs are skipped by selection today, and by verdicts signed
-   by a separate verifier once that is installed
-   ([`separate-verifier.md`](separate-verifier.md)).
-4. **Labs trade proofs, not trust.** A stranger's lab offers a change over
-   Z23. This lab re-verifies it before admitting it, and peer labs cosign
-   each other's verdict logs.
-
-The number that steers the lab is the median time from a commit being
-written to it landing on main: the tip's author time (`%at`) to its
-`landed_at` in the land outcomes. Rebase rewrites the commit time, so `%ct`
-does not measure it. Then comes the time to a running public node.
-
-## Now
-
-1. **Qualify Ironwood.** On the same reviewed, landed build, verify signed seed
-  and executable identities, sync two fresh testnet nodes past genesis, then
-  restart offline and compare block hashes. Verify public discovery, faucet
-  funding and wallet recovery before advertising a join address. Read the
-  current results with `z23-dev fleet wiki read ironwood-public-trial-guide --scope=fleet`.
-2. **Consolidate on main.** Give each procedure one maintained home. Remove
-  obsolete files and repair their references in the same change. Submit through
-  the native land queue and confirm publication before closing the task.
-3. **Measure development.** Compare independently accepted work per token,
-  CPU-hour and elapsed hour. Include failed attempts, review and repair.
-  Use the [development milestones](../agent/DEVELOPMENT_MVP.md) and
-  [fleet scorecard](FLEET_SCORECARD.md) for thresholds.
-
-Use the native registry to claim an available task in this order. Check queued
-candidates and published patches first. Assign one writer per lane and record
-the before-and-after measurement when changing development tools.
+Measure commit-to-main latency from Git author time (`%at`) to the receiver’s `landed_at`. Measure queue wait, proof duration and deployment time separately. Compare accepted functionality and costs across equivalent tasks.
 
 ## Engineering backlog
 
@@ -120,33 +101,13 @@ Use these acceptance targets when selecting work within the priorities above.
    record the signed-file, catalog, Tor and offline runs and their limits.
    <!-- claim: symbol-present aj_plugin_replica tools/app_journey_live.c # replica retrieval after publisher exit -->
 
-3. **One full proof per change.** The land proof is the only full lint and
-   test run.
-   - A lane submits after its focused groups, `lint-fast` and the cheap
-     gates that fail land proofs. The pre-submit stack gate is not required.
-     `check-kpi-floor` refused 4 rows in the week, 3 of them on 2026-11-04,
-     and `lint-fast` does not run it.
-   - The top cause of failed rows is the land worktree's own compiler step
-     (`build/bin/zcc cc -s`, 7 rows), not a code defect. Fix it at the root.
-   - A failed row's outcome carries the failing gate's own output lines, so
-     the failure returns to its author without a search. Today the outcome
-     keeps only the `FAIL` line, and the gate log sits under the land
-     worktree's `.cache/lint-timing/gates/`.
-   - A failing assertion prints what its test observed: child output, exit
-     status, response body. On 2026-11-04 two of four agents could not
-     root-cause the most frequently failing groups, because the logs held
-     only the assertion line.
-   - Lint gates that read one file at a time run only on changed files.
-     Test groups run in order of their past failures on the changed paths.
-     A group that fails only under load gets a root-cause fix, never a rerun
-     or a weaker assertion.
-   - Every gate earns its cost. Lint gates went from 168 to 215 in the week
-     starting 2026-10-28, and each one runs in every land proof. The proof
-     records each gate's and each group's runtime and catches, and a gate
-     with no catch in four weeks moves to a scheduled sweep.
+3. **Shorten the path to a verified landing.** Use the [development workflow](../dev/DEVELOPING.md#4-receive-fast-local-feedback) for focused checks and the native queue for the full landing proof.
+   - Read recent outcomes before choosing a bottleneck. Return the failing gate, assertion output and exit status to the author.
+   - Test changes to proof selection against known failures. Retain required checks and fix failures under load.
+   - Measure runtime and defects caught by each gate before changing its scope or frequency.
 
-   Numbers: commit to landed median 102 min, target 45; p90 398 min, target
-   90; failed or conflicted rows 60 against 459 landed, target under 5%.
+   Targets for commit-to-main latency are 45 minutes at the median and 90 minutes at p90. Keep failed or conflicted rows under 5%. The [November baseline](https://github.com/z23c/z23/blob/a489c44fb7a357a8dfda162b9c5104fa9ebe1df2/docs/work/FORWARD_PLAN.md#now) preserves the earlier measurements.
+
 4. **The lead is not on the path.** On 2026-11-04 every lane waited for the
    lead to rebase it, submit it and read its failure.
    - A recorded non-author LAND lets the author submit.
