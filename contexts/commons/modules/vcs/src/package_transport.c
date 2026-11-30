@@ -423,6 +423,13 @@ static enum vcs_package_store_result transport_admit_or_reuse_release(
     return vcs_package_store_put_release(store, release, accept);
 }
 
+static void transport_record_accept_refusal(enum vcs_package_store_result result,
+    enum vcs_package_accept_result accept, enum vcs_package_accept_result *out)
+{
+    if (result == VCS_PACKAGE_STORE_ERR_ACCEPT && out)
+        *out = accept;
+}
+
 static bool transport_read_metadata(
     struct vcs_package_store *store, const uint8_t transport_root[32],
     const struct vcs_package_manifest *outer,
@@ -538,8 +545,7 @@ static enum vcs_package_transport_result transport_import_diagnostic(
     }
     put = transport_admit_or_reuse_release(store, &expected.release, &accept);
     if (put != VCS_PACKAGE_STORE_OK) {
-        if (put == VCS_PACKAGE_STORE_ERR_ACCEPT && accept_out)
-            *accept_out = accept;
+        transport_record_accept_refusal(put, accept, accept_out);
         vcs_package_transport_free(&expected);
         LOG_RETURN(VCS_PACKAGE_TRANSPORT_ERR_STORE, "vcs.package.transport",
                    "carrier signed release refused: %s (acceptance: %s)",

@@ -155,6 +155,15 @@ static struct zcl_result local_store_directory(const char *base, char out[4096])
     return local_stage_cleanup(&stage, parent, result);
 }
 
+static struct zcl_result local_admission_error(
+    enum vcs_package_transport_result built, enum vcs_package_accept_result accept)
+{
+    if (built == VCS_PACKAGE_TRANSPORT_ERR_STORE &&
+        (accept == VCS_PACKAGE_ACCEPT_STALE || accept == VCS_PACKAGE_ACCEPT_EQUIVOCATION))
+        return ZCL_ERR(-1, "local-source-admission: store: %s", vcs_package_accept_result_string(accept));
+    return ZCL_ERR(-1, "local-source-admission: %s", vcs_package_transport_result_string(built));
+}
+
 struct zcl_result package_local_plan(const char *base,
     const struct package_local_source *source, int64_t now_unix,
     struct package_local_plan *out)
@@ -182,11 +191,8 @@ struct zcl_result package_local_plan(const char *base,
     if (result.ok) {
         enum vcs_package_accept_result accept = VCS_PACKAGE_ACCEPT_INVALID;
         built = vcs_package_transport_store_diagnostic(store, &transport, source->directory, &accept);
-        if (built == VCS_PACKAGE_TRANSPORT_ERR_STORE &&
-            (accept == VCS_PACKAGE_ACCEPT_STALE || accept == VCS_PACKAGE_ACCEPT_EQUIVOCATION))
-            result = ZCL_ERR(-1, "local-source-admission: store: %s", vcs_package_accept_result_string(accept));
-        else if (built != VCS_PACKAGE_TRANSPORT_OK)
-            result = ZCL_ERR(-1, "local-source-admission: %s", vcs_package_transport_result_string(built));
+        if (built != VCS_PACKAGE_TRANSPORT_OK)
+            result = local_admission_error(built, accept);
         else memcpy(out->transport_root, transport.transport_root, 32);
     }
     vcs_package_store_close(store);
