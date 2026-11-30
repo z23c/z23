@@ -213,6 +213,18 @@ size_t board_delivery_flush(struct node_db *store)
     return saved;
 }
 
+bool board_delivery_pending_for(const uint8_t id[32], const uint8_t peer[32])
+{
+    bool found = false;
+    delivery_lock();
+    for (size_t i = 0; i < g_ring_len; ++i) {
+        const struct db_fleet_board_delivery *d = &g_ring[(g_ring_head + i) % FLEET_BOARD_DELIVERY_RING];
+        if (!memcmp(d->post_id, id, 32) && !memcmp(d->peer, peer, 32)) { found = true; break; }
+    }
+    zcl_mutex_unlock(&g_delivery_lock);
+    return found;
+}
+
 uint64_t board_delivery_dropped(void)
 {
     return atomic_load_explicit(&g_ring_dropped, memory_order_relaxed);

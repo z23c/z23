@@ -36,6 +36,7 @@ struct push_queued {
     uint8_t to[32];
     bool waiting; /* held once already: the peer it was meant for */
     uint8_t waiting_peer[32];
+    bool retry; /* explicit one-recipient result reoffer */
     bool fanout; /* also offered to every connected peer a pull would serve */
     bool fanned; /* held by the fan-out for one peer: counted when it rides */
 };
@@ -79,6 +80,10 @@ struct push_round {
     size_t roster_unpushed;
 };
 
+bool board_push_id_zero(const uint8_t id[32]);
+int board_push_resolve(struct push_round *r, const struct push_queued *q, uint8_t to[32]);
+int board_push_match(struct push_round *r, const uint8_t to[32], struct push_peer **out);
+
 /* ── boot_fleet_board_push.c ─────────────────────────────────────────── */
 
 /* Count `n` posts not pushed for `why`, logged rate limited. */
@@ -107,8 +112,12 @@ void board_push_hold(struct push_round *r, const struct push_queued *q,
  * that finds no live session in either walk is push_fanout_no_session. */
 void board_push_fanout(struct push_round *r, const struct push_queued *q,
                        const struct push_peer *done, const uint8_t *roster_done);
+/* An explicit retry checks an exact peer receipt before opening. */
+int board_push_retry_peer(struct push_round *r, const struct push_queued *q,
+                          const uint8_t peer[32]);
 /* Resolve a roster-only addressee; PUSH_UNASKED means no roster match. */
-int board_push_roster_addressed(struct push_round *r, const uint8_t to[32],
+int board_push_roster_addressed(struct push_round *r, const struct push_queued *q,
+                                const uint8_t to[32],
                                 const uint8_t *paired, uint8_t selected[32],
                                 bool *matched);
 /* A post the fan-out held for one peer rode a push after its wait. */

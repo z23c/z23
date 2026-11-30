@@ -134,6 +134,24 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_board_wait)
 
+ZCL_COMMAND_READY_COMMAND(
+    "fleet.board.retry-result", "fleet.board", "",
+    "Reoffer one own result to its referenced author",
+    "Queues one existing unexpired locally signed fleet result to the author "
+    "of its referenced fleet post, using the existing paired or roster-authenticated "
+    "push and receipt "
+    "path. A queued result is not an acknowledgment. Inspect fleet board "
+    "delivery for a stored or held receipt; no directive is created or replayed.",
+    0, "board,result,retry,receipt", "zcl.fleet_board_ref_input.v1",
+    "zcl.fleet_board_retry_result.v1", "id", "id",
+    "z23 fleet board retry-result <id>", ZCL_COMMAND_LAYER_APP,
+    ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_APP_WRITE,
+    ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_fleet_board_retry_result)
+
+
 ZCL_COMMAND_READY_READ(
     "fleet.board.delivery", "fleet.board", "",
     "Which peers have one of your pushed posts",

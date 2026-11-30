@@ -1401,13 +1401,16 @@ static void fb_op_wiki_find(struct node_db *ndb, const struct json_value *in,
     json_free(&c.entries);
 }
 
+
 /* The wiki ops, then the per-agent views. Returns false when `op` is none
  * of them. */
 static bool fb_dispatch_more(struct node_db *ndb, const char *op,
                              const struct json_value *in,
                              struct json_value *result, int64_t now)
 {
-    if (strcmp(op, "wiki_read") == 0)
+    if (strcmp(op, "retry_result") == 0)
+        fb_op_retry_result(ndb, in, result, now);
+    else if (strcmp(op, "wiki_read") == 0)
         fb_op_wiki_read(ndb, in, result);
     else if (strcmp(op, "wiki_list") == 0)
         fb_op_wiki_list(ndb, in, result);

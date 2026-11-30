@@ -10,6 +10,7 @@
 #include "test/test_core.h"
 
 #include "config/boot.h"
+#include "../../../engine/composition/src/boot_fleet_board_rpc_internal.h"
 #include "config/boot_fleet_board.h"
 #include "config/boot_fleet_roster.h"
 #include "config/boot_internal.h"
@@ -931,8 +932,12 @@ static int test_fbi_delivery_model(void)
                                             .at = 100};
         memset(d.post_id, 7, 32);
         memset(d.peer, 9, 32);
+        int64_t verdict = -1;
+        ASSERT_EQ(db_fleet_board_delivery_recorded(&db, d.post_id, d.peer, &verdict), 0);
         (void)snprintf(d.reason, sizeof(d.reason), "no_receipt");
         ASSERT(db_fleet_board_delivery_save(&db, &d));
+        ASSERT_EQ(db_fleet_board_delivery_recorded(&db, d.post_id, d.peer, &verdict), 1);
+        ASSERT_EQ(verdict, FLEET_BOARD_DELIVERY_DEFERRED);
         d.verdict = FLEET_BOARD_DELIVERY_STORED;
         d.reason[0] = '\0';
         d.at = 101;
@@ -1110,6 +1115,13 @@ static int test_fbi_delivery_dropped(void)
             board_delivery_note_unanswered(px, ids, 1, "no_receipt", f.now);
         }
         ASSERT_EQ(board_delivery_dropped(), 1u);
+        uint8_t matching[32];
+        memset(matching, 0x11, sizeof matching);
+        matching[0] = (uint8_t)(FLEET_BOARD_DELIVERY_RING + 1);
+        ASSERT(board_delivery_pending_for(p.id, matching));
+        ASSERT(!board_delivery_pending_for(p2.id, matching));
+        memset(matching, 0xee, sizeof matching);
+        ASSERT(!board_delivery_pending_for(p.id, matching));
         (void)board_delivery_flush(&f.db);
         /* p2 has no recorded answer, and the node no longer claims that no
          * peer answered it. */
@@ -1464,6 +1476,77 @@ static int test_fbi_cli_no_row_budget(void)
     return failures;
 }
 
+static bool fbi_retry_rpc(struct fbi_fixture *f, const char *id, struct json_value *out)
+{
+    struct json_value in;
+    json_init(&in); json_set_object(&in);
+    bool ok = json_push_kv_str(&in, "op", "retry_result") &&
+              json_push_kv_str(&in, "id", id) && fbi_rpc(f, &in, out);
+    json_free(&in);
+    return ok;
+}
+
+static bool fbi_own_result(struct fbi_fixture *f, const uint8_t ref[32], char id[65])
+{
+    char hex[65];
+    fleet_board_id_to_hex(ref, hex);
+    struct json_value in, out;
+    json_init(&in); json_set_object(&in); json_init(&out);
+    bool ok = json_push_kv_str(&in, "op", "post") &&
+        json_push_kv_str(&in, "kind", "result") &&
+        json_push_kv_str(&in, "scope", "fleet") &&
+        json_push_kv_str(&in, "agent", "retry-test") &&
+        json_push_kv_str(&in, "text", "result") &&
+        json_push_kv_str(&in, "ref", hex) && fbi_rpc(f, &in, &out);
+    const char *got = ok ? json_get_str(json_get(&out, "id")) : NULL;
+    ok = got && strlen(got) == 64;
+    if (ok) memcpy(id, got, 65);
+    json_free(&out);
+    json_free(&in);
+    return ok;
+}
+
+static int test_fbi_retry_result(void)
+{
+    int failures = 0;
+    struct fbi_fixture f = {0};
+    bool opened = false;
+    TEST("board retry: raw RPC limits reoffer to unexpired own results") {
+        struct fleet_board_post question, foreign;
+        opened = fbi_open(&f, "retry-result");
+        ASSERT(opened);
+        ASSERT(fbi_post(&f, 41, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_FLEET,
+                        "remote", "question", NULL, NULL, f.now, f.now, &question));
+        char id[65], other[65];
+        ASSERT(fbi_own_result(&f, question.id, id));
+        struct json_value out;
+        ASSERT(fbi_retry_rpc(&f, id, &out));
+        ASSERT(json_get_bool(json_get(&out, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "state")), "pending");
+        json_free(&out);
+        ASSERT(fbi_retry_rpc(&f, id, &out));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "state")), "pending");
+        json_free(&out);
+        ASSERT(fbi_post(&f, 42, FLEET_BOARD_KIND_RESULT, FLEET_BOARD_SCOPE_FLEET,
+                        "foreign", "result", question.id, NULL, f.now, f.now, &foreign));
+        fleet_board_id_to_hex(foreign.id, other);
+        ASSERT(fbi_retry_rpc(&f, other, &out));
+        ASSERT(!json_get_bool(json_get(&out, "ok")));
+        json_free(&out);
+        struct json_value expired;
+        json_init(&expired); json_set_object(&expired);
+        ASSERT(json_push_kv_str(&expired, "id", id));
+        json_init(&out);
+        fb_test_retry_result_at(&f.db, &expired, &out, f.now + 2592001);
+        json_free(&expired);
+        ASSERT(!json_get_bool(json_get(&out, "ok")));
+        json_free(&out);
+        PASS();
+    } _test_next:;
+    if (opened) fbi_close(&f);
+    return failures;
+}
+
 #include "test_fleet_board_inbox_oversized.inc"
 
 int test_fleet_board_inbox(void)
@@ -1480,6 +1563,7 @@ int test_fleet_board_inbox(void)
     failures += test_fbi_wait_reads_past_full_page();
     failures += test_fbi_wait_slots();
     failures += test_fbi_wait_latency_and_bytes();
+    failures += test_fbi_retry_result();
     failures += test_fbi_delivery_model();
     failures += test_fbi_delivery_record();
     failures += test_fbi_delivery_dropped();

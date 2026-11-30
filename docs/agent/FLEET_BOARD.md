@@ -907,6 +907,15 @@ authenticated RPC, the same scopes, nothing more. Labels are descriptive, not
 identity: anybody can sign under any label, so an inbox row is a pointer to
 read, never an instruction to obey.
 
+`retry-result <id>` explicitly reoffers one unexpired locally signed fleet result
+to the author of its referenced fleet post. It does not create a post or replay
+a directive. Queued is not an acknowledgment: use `delivery <id>` to inspect
+the normal authenticated receipt. Existing positive receipts stop the retry;
+otherwise a peer that already obtained the post by pull may answer `held`.
+Existing paired or roster-authenticated disclosure, role, expiry and
+send-budget checks still apply.
+The reoffer is one-shot; it does not run a retry loop.
+
 `delivery <id>` shows, for one post this node pushed, each paired peer's last
 answer. The answers are `stored` or `held` (it has the post), `deferred` with
 the reason (not now, and the paired pull carries it later), `refused` with the

@@ -69,6 +69,10 @@ bool db_fleet_board_delivery_prune(struct node_db *ndb, int keep);
 
 int db_fleet_board_delivery_count(struct node_db *ndb);
 
+/* Exact verdict: 1 found, 0 absent, -1 unreadable. */
+int db_fleet_board_delivery_recorded(struct node_db *ndb, const uint8_t post_id[32],
+                                     const uint8_t peer[32], int64_t *verdict);
+
 /* The answers recorded for one post, newest first, at most `max`. Returns
  * the rows written, or -1 when the table could not be read. */
 int db_fleet_board_delivery_for_post(struct node_db *ndb,

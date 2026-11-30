@@ -653,6 +653,10 @@ enum fleet_board_push_hint boot_fleet_board_fleet_push_enqueue_to(
 enum fleet_board_push_hint boot_fleet_board_fleet_push_enqueue_all(
     const struct fleet_board_post *post, const uint8_t own_key[32],
     const char *push_to);
+/* Explicit one-recipient result retry: 1 queued, 2 already queued, 0 refused. */
+int boot_fleet_board_fleet_retry_result(const struct fleet_board_post *post,
+    const uint8_t own[32], const uint8_t target[32], int64_t now);
+
 /* A hint whose publish stored nothing new (the same post again, or a typed
  * wiki review): counted and refused; MALFORMED when it is not even a key. */
 enum fleet_board_push_hint boot_fleet_board_fleet_push_hint_unused(

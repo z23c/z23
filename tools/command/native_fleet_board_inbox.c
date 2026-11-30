@@ -507,3 +507,26 @@ void zcl_native_handle_fleet_board_delivery(const struct zcl_command_request *re
         json_free(&body);
     json_free(&req);
 }
+/* An explicit one-shot reoffer; the node checks author, ref, TTL and pairing. */
+void zcl_native_handle_fleet_board_retry_result(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    const char *id = json_get_str(json_get(request->input, "id"));
+    if (!id || !id[0]) {
+        fbi_invalid(reply, "MISSING_ID", "usage: fleet board retry-result <id>", "id");
+        return;
+    }
+    struct json_value req, body;
+    json_init(&req); json_set_object(&req); json_init(&body);
+    bool answered = json_push_kv_str(&req, "op", "retry_result") &&
+        json_push_kv_str(&req, "id", id) &&
+        zcl_native_fleet_board_call(&req, &body, reply);
+    if (answered && fbi_project(reply, &body)) {
+        char next[96];
+        (void)snprintf(next, sizeof next, "{\"id\":\"%s\"}", id);
+        (void)zcl_command_reply_add_next(reply, "fleet.board.delivery", next,
+                                         "inspect the actual peer receipt by id");
+    }
+    if (answered) json_free(&body);
+    json_free(&req);
+}

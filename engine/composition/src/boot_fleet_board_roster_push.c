@@ -470,6 +470,13 @@ static bool rp_live_visit(struct mesh_stream *st, void *ctx)
     return true;
 }
 
+bool boot_fleet_board_roster_push_out_live(const uint8_t peer[32])
+{
+    struct rp_live live = { peer, false };
+    mesh_stream_visit(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME, rp_live_visit, &live);
+    return live.found;
+}
+
 static bool rp_build(const struct fleet_board_post *post,
                      const uint8_t proof[FLEET_BOARD_ROSTER_PROOF_BYTES],
                      uint8_t **wire, size_t *wlen)

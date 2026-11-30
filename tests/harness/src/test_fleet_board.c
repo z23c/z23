@@ -9041,7 +9041,7 @@ static int test_fleet_board_state_tag(unsigned c)
 #define FBP_PUSHER 7
 #define FBP_ADDRESSEE 9
 #define FBP_STRANGER 8
-#define FBP_CASES 49u
+#define FBP_CASES 54u
 
 /* A failed step names its line and fails the case. */
 #define FBP_REQUIRE(cond)                                                      \
@@ -11137,6 +11137,100 @@ static bool fbp_case_refusal_row(struct fbp *p)
     return true;
 }
 
+/* A pull delivered the result, but the sender has no push receipt. */
+static bool fbp_case_retry_held(struct fbp *p)
+{
+    uint8_t seed[32], pk[32];
+    fb_test_identity(FBP_PUSHER, seed, pk);
+    struct fleet_board_post result;
+    fb_test_compose(&result, FLEET_BOARD_KIND_RESULT, "carrier", "verified result", 2001, 3600);
+    fb_test_scope(&result, FLEET_BOARD_SCOPE_FLEET, "");
+    memcpy(result.ref, p->question.id, 32);
+    FBP_REQUIRE(fleet_board_post_sign(&result, seed, pk) == FLEET_BOARD_OK);
+    FBP_REQUIRE(db_fleet_board_post_ingest(&p->w.b, &result, 2100, NULL) == FLEET_BOARD_OK);
+    FBP_REQUIRE(db_fleet_board_post_ingest(&p->w.a, &result, 2100, NULL) == FLEET_BOARD_OK);
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, pk, p->question.host_pubkey, FBW_NOW) == 1);
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, pk, p->question.host_pubkey, FBW_NOW) == 2);
+    FBP_REQUIRE(fbp_send(p) == 1);
+    size_t frames = 0;
+    FBP_REQUIRE(fbp_commit(p, &frames) == 0 && frames == 1);
+    FBP_REQUIRE(board_delivery_flush(&p->w.b) == 1);
+    struct db_fleet_board_delivery d;
+    FBP_REQUIRE(db_fleet_board_delivery_for_post(&p->w.b, result.id, &d, 1) == 1);
+    FBP_REQUIRE(d.verdict == FLEET_BOARD_DELIVERY_HELD);
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, pk, p->question.host_pubkey, FBW_NOW) == 1);
+    FBP_REQUIRE(fbp_send(p) == 0); /* existing positive receipt stops the push */
+    result.kind = FLEET_BOARD_KIND_NOTE;
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, pk, p->question.host_pubkey, FBW_NOW) == 0);
+    return true;
+}
+
+
+static bool fbp_retry_result_fixture(struct fbp *p, struct fleet_board_post *result)
+{
+    uint8_t seed[32], pk[32];
+    fb_test_identity(FBP_PUSHER, seed, pk);
+    fb_test_compose(result, FLEET_BOARD_KIND_RESULT, "carrier", "retry result", 2001, 3600);
+    fb_test_scope(result, FLEET_BOARD_SCOPE_FLEET, "");
+    memcpy(result->ref, p->question.id, 32);
+    return fleet_board_post_sign(result, seed, pk) == FLEET_BOARD_OK &&
+           db_fleet_board_post_ingest(&p->w.b, result, 2100, NULL) == FLEET_BOARD_OK;
+}
+
+static bool fbp_retry_mixed_order(struct fbp *p, bool retry_first)
+{
+    struct fleet_board_post result;
+    FBP_REQUIRE(fbp_retry_result_fixture(p, &result));
+    if (!retry_first) boot_fleet_board_fleet_push_enqueue(&result, p->pk_pusher);
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, p->pk_pusher,
+                p->question.host_pubkey, FBW_NOW) == (retry_first ? 1 : 2));
+    if (retry_first) boot_fleet_board_fleet_push_enqueue(&result, p->pk_pusher);
+    FBP_REQUIRE(fbp_send(p) == 1);
+    size_t frames = 0;
+    FBP_REQUIRE(fbp_commit(p, &frames) == 1 && frames == 1);
+    struct boot_fleet_board_fleet_counts c = fbp_now_counts();
+    FBP_REQUIRE(c.push_in_records[FLEET_BOARD_PUSH_RECORD_STORED] ==
+                p->before.push_in_records[FLEET_BOARD_PUSH_RECORD_STORED] + 1);
+    FBP_REQUIRE(c.push_in_records[FLEET_BOARD_PUSH_RECORD_HELD] ==
+                p->before.push_in_records[FLEET_BOARD_PUSH_RECORD_HELD]);
+    return true;
+}
+
+static bool fbp_retry_first(struct fbp *p) { return fbp_retry_mixed_order(p, true); }
+static bool fbp_retry_last(struct fbp *p) { return fbp_retry_mixed_order(p, false); }
+
+static bool fbp_retry_wrong_peer(struct fbp *p)
+{
+    struct fleet_board_post result;
+    uint8_t seed[32], wrong[32];
+    fb_test_identity(FBP_STRANGER, seed, wrong);
+    FBP_REQUIRE(fbp_retry_result_fixture(p, &result));
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, wrong, p->question.host_pubkey, FBW_NOW) == 0);
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, p->pk_pusher, wrong, FBW_NOW) == 1);
+    FBP_REQUIRE(fbp_send(p) == 0); /* referenced author does not match target */
+    return true;
+}
+
+
+static bool fbp_retry_inflight(struct fbp *p)
+{
+    struct fleet_board_post result;
+    FBP_REQUIRE(fbp_retry_result_fixture(p, &result));
+    boot_fleet_board_fleet_push_enqueue(&result, p->pk_pusher);
+    FBP_REQUIRE(fbp_send(p) == 1); /* push is open; no reply yet */
+    FBP_REQUIRE(boot_fleet_board_fleet_retry_result(&result, p->pk_pusher,
+                p->question.host_pubkey, FBW_NOW) == 1);
+    FBP_REQUIRE(boot_fleet_board_fleet_test_push_send(&p->w.svc, &p->w.b) == 0);
+    FBP_REQUIRE(boot_fleet_board_fleet_test_push_queued() == 1);
+    size_t frames = 0;
+    FBP_REQUIRE(fbp_commit(p, &frames) == 1 && frames == 1);
+    FBP_REQUIRE(board_delivery_flush(&p->w.b) == 1);
+    FBP_REQUIRE(boot_fleet_board_fleet_test_push_send_at(&p->w.svc, &p->w.b, FBW_NOW + 1) == 0);
+    FBP_REQUIRE(boot_fleet_board_fleet_test_push_queued() == 0);
+    return true;
+}
+
+
 typedef bool (*fbp_case_fn)(struct fbp *p);
 
 static const struct {
@@ -11259,6 +11353,12 @@ static const struct {
       "names the one refusal counted", fbp_case_refusal_row },
     { "fleet board push: a receipt lost after commit leaves one stored post "
       "when the pull offers it again", fbp_case_receipt_lost_after_commit },
+    { "fleet board retry: a pulled result yields held, then stops on the receipt",
+      fbp_case_retry_held },
+    { "fleet board retry: retry before normal offer sends once", fbp_retry_first },
+    { "fleet board retry: normal offer before retry sends once", fbp_retry_last },
+    { "fleet board retry: wrong signer or target is refused", fbp_retry_wrong_peer },
+    { "fleet board retry: open push is followed by its receipt, not a duplicate", fbp_retry_inflight },
 };
 
 static int test_push_receipt_accounting(void)
@@ -17218,6 +17318,34 @@ static int test_fleet_board_roster_push_gap(void)
         ASSERT_EQ(delivered.verdict, (int64_t)FLEET_BOARD_DELIVERY_STORED);
         PASS();
     }
+    TEST("fleet board retry: roster-only recipient returns held and is not reoffered") {
+        struct fleet_board_post question, result;
+        struct db_fleet_board_delivery delivered;
+        uint8_t seed[32], own[32];
+        ASSERT(fbw_post(&w.a, FBR_PEER, FLEET_BOARD_SCOPE_FLEET,
+                        "roster question", 2010, FBC_TTL, 2010, &question));
+        fb_test_identity(FBR_MEMBER, seed, own);
+        fb_test_compose(&result, FLEET_BOARD_KIND_RESULT, "carrier", "roster result", 2011, FBC_TTL);
+        fb_test_scope(&result, FLEET_BOARD_SCOPE_FLEET, "");
+        memcpy(result.ref, question.id, 32);
+        ASSERT_EQ(fleet_board_post_sign(&result, seed, own), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&w.a, &result, now, NULL), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&w.b, &result, now, NULL), FLEET_BOARD_OK);
+        fbc_boxes(FBR_PEER, FBR_MEMBER);
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, question.host_pubkey, now), 1);
+        (void)boot_fleet_board_fleet_test_push_send_at(&w.svc, &w.a, now);
+        ASSERT_EQ(fbc_to_asker(&w), (size_t)1);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&w.b), (size_t)0);
+        ASSERT(fbc_to_answerer(&w) >= 1);
+        ASSERT(board_delivery_flush(&w.a) >= 1);
+        ASSERT_EQ(db_fleet_board_delivery_for_post(&w.a, result.id, &delivered, 1), 1);
+        ASSERT_EQ(delivered.verdict, (int64_t)FLEET_BOARD_DELIVERY_HELD);
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, question.host_pubkey, now), 1);
+        (void)boot_fleet_board_fleet_test_push_send_at(&w.svc, &w.a, now + 1);
+        ASSERT_EQ(fbc_answer_frames(&w), (size_t)0);
+        PASS();
+    }
+
     TEST("fleet board fan-out: a roster-only peer without the read role is "
          "neither pushed to nor counted") {
         g_fbw_deny_read = true;

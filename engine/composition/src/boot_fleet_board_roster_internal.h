@@ -151,6 +151,7 @@ int boot_fleet_board_roster_push_offer_bound(
     struct boot_svc_ctx *svc, const uint8_t peer[32],
     const struct fleet_board_post *post, const struct noise_transport_snapshot *session,
     const uint8_t target[32]);
+bool boot_fleet_board_roster_push_out_live(const uint8_t peer[32]);
 void boot_fleet_board_roster_push_tick(struct node_db *store);
 
 #ifdef ZCL_TESTING

@@ -95,6 +95,7 @@ void board_delivery_note_unanswered(const uint8_t peer[32], const uint8_t ids[][
 size_t board_delivery_flush(struct node_db *store);
 /* Notes given up because the ring was full or a save failed. */
 uint64_t board_delivery_dropped(void);
+bool board_delivery_pending_for(const uint8_t id[32], const uint8_t peer[32]);
 /* Drop every pending note. */
 void board_delivery_forget(void);
 

@@ -8,6 +8,12 @@ struct json_value;
 struct node_db;
 struct db_fleet_board_post;
 struct boot_fleet_board_observation;
+#ifdef ZCL_TESTING
+void fb_test_retry_result_at(struct node_db *ndb, const struct json_value *in,
+                             struct json_value *result, int64_t now);
+#endif
+void fb_op_retry_result(struct node_db *ndb, const struct json_value *in,
+                        struct json_value *result, int64_t now);
 void fb_error(struct json_value *result, const char *code, const char *message);
 void fb_op_show(struct node_db *ndb, const struct json_value *in,
                 struct json_value *result);

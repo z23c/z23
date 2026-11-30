@@ -30,6 +30,7 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "models/fleet_board_post.h"
+#include "models/fleet_board_delivery.h"
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
@@ -254,7 +255,7 @@ static int64_t push_now_ms(void)
 
 /* ── the queue (any thread, O(1)) ─────────────────────────────────────── */
 
-static bool push_id_zero(const uint8_t id[32])
+bool board_push_id_zero(const uint8_t id[32])
 {
     static const uint8_t zero[32];
     return memcmp(id, zero, 32) == 0;
@@ -366,7 +367,7 @@ static enum fleet_board_push_hint push_enqueue(
      * with nothing, the post is counted once, under its hint verdict. */
     bool use_to = hint == FLEET_BOARD_PUSH_HINT_QUEUED;
     if (!use_to && !fanout &&
-        (push_id_zero(post->ref) || memcmp(post->ref, post->id, 32) == 0)) {
+        (board_push_id_zero(post->ref) || memcmp(post->ref, post->id, 32) == 0)) {
         push_skip_unhinted(hint, FLEET_BOARD_PUSH_SKIP_NO_ADDRESSEE);
         return push_hint_count(hint);
     }
@@ -397,6 +398,45 @@ enum fleet_board_push_hint boot_fleet_board_fleet_push_enqueue_all(
 {
     return push_enqueue(post, own_key, push_to, true);
 }
+
+/* Queue one explicit result reoffer without evicting existing work. The caller
+ * supplies the referenced author; resolve checks that binding again at send. */
+int boot_fleet_board_fleet_retry_result(const struct fleet_board_post *post,
+    const uint8_t own[32], const uint8_t target[32], int64_t now)
+{
+    if (!post || !own || !target || post->scope != FLEET_BOARD_SCOPE_FLEET ||
+        post->kind != FLEET_BOARD_KIND_RESULT || memcmp(post->host_pubkey, own, 32) ||
+        board_push_id_zero(post->ref) || memcmp(own, target, 32) == 0)
+        return 0;
+    struct push_queued q = {0};
+    memcpy(q.id, post->id, 32);
+    memcpy(q.ref, post->ref, 32);
+    memcpy(q.host, own, 32);
+    memcpy(q.to, target, 32);
+    q.has_to = true;
+    q.retry = true;
+    q.queued = now;
+    push_lock();
+    for (size_t i = 0; i < g_queue_len; ++i) {
+        const struct push_queued *old = &g_queue[(g_queue_head + i) % FLEET_BOARD_PUSH_QUEUE_MAX];
+        if (!memcmp(old->id, q.id, 32) &&
+            (!old->has_to || !memcmp(old->to, q.to, 32))) {
+            zcl_mutex_unlock(&g_push_lock);
+            return 2; /* already queued */
+        }
+    }
+    if (g_queue_len == FLEET_BOARD_PUSH_QUEUE_MAX) {
+        zcl_mutex_unlock(&g_push_lock);
+        return 0;
+    }
+    g_queue[(g_queue_head + g_queue_len++) % FLEET_BOARD_PUSH_QUEUE_MAX] = q;
+    atomic_store_explicit(&g_queue_count, g_queue_len, memory_order_relaxed);
+    zcl_mutex_unlock(&g_push_lock);
+    push_bump(&g_send_gen, 1);
+    push_bump(&g_queued, 1);
+    return 1;
+}
+
 
 /* Put held posts back behind whatever arrived since; a full queue keeps the
  * newer ones. */
@@ -555,55 +595,6 @@ bool board_push_out_live(const uint8_t peer_static[32])
     return probe.found;
 }
 
-/* The post, still one a pull would serve, and the board key it goes to: the
- * hinted box when the entry carries one, else the author of the answered
- * post when that is another box. */
-static int push_resolve(struct push_round *r, const struct push_queued *q,
-                        uint8_t to[32])
-{
-    if (db_fleet_board_post_lookup_checked(r->store, q->id, r->row) !=
-            FLEET_BOARD_LOOKUP_FOUND ||
-        r->row->post.scope != FLEET_BOARD_SCOPE_FLEET ||
-        memcmp(r->row->post.host_pubkey, q->host, 32) != 0)
-        return FLEET_BOARD_PUSH_SKIP_GONE;
-    /* The pull serves an unexpired post or a wiki page, nothing else. */
-    if (r->row->post.kind != FLEET_BOARD_KIND_WIKI &&
-        r->row->expires_at <= r->now)
-        return FLEET_BOARD_PUSH_SKIP_EXPIRED;
-    if (q->has_to) {
-        memcpy(to, q->to, 32);
-        return PUSH_OK;
-    }
-    /* No addressee at all: only a fan-out entry is queued so. */
-    if (push_id_zero(q->ref) || memcmp(q->ref, q->id, 32) == 0)
-        return PUSH_UNASKED;
-    if (db_fleet_board_post_lookup_checked(r->store, q->ref, r->ref_row) !=
-            FLEET_BOARD_LOOKUP_FOUND ||
-        memcmp(r->ref_row->post.host_pubkey, q->host, 32) == 0)
-        return FLEET_BOARD_PUSH_SKIP_NO_ADDRESSEE;
-    memcpy(to, r->ref_row->post.host_pubkey, 32);
-    return PUSH_OK;
-}
-
-/* The paired peer whose board key is `to`: its rows may be many, but they
- * must all belong to one Noise key, whose lead is returned. */
-static int push_match(struct push_round *r, const uint8_t to[32],
-                      struct push_peer **out)
-{
-    struct push_peer *lead = NULL;
-    for (size_t i = 0; i < r->n_peers; i++) {
-        if (memcmp(r->peers[i].online, to, 32) != 0)
-            continue;
-        if (lead && r->peers[i].lead != lead)
-            return FLEET_BOARD_PUSH_SKIP_AMBIGUOUS;
-        lead = r->peers[i].lead;
-    }
-    if (!lead)
-        return FLEET_BOARD_PUSH_SKIP_UNRESOLVED;
-    *out = lead;
-    return PUSH_OK;
-}
-
 /* The pull's own disclosure decision for `lead`'s Noise key
  * (board_push_disclosure), counted as a push judgment when it refuses; its
  * row must prove `to`. Then the link: connected, under its send budget, not
@@ -643,6 +634,8 @@ static int push_peer_judge(const struct push_round *r,
 int board_push_batch_add(struct push_round *r, struct push_peer *p,
                          const struct push_queued *q)
 {
+    for (size_t i = 0; i < p->n; ++i)
+        if (!memcmp(p->ids[i], q->id, 32)) return PUSH_UNASKED;
     if (!p->frame) {
         p->frame = zcl_malloc(FLEET_BOARD_PUSH_MAX, "fleet_board_push_frame");
         if (!p->frame)
@@ -680,15 +673,19 @@ static int push_addressed(struct push_round *r, const struct push_queued *q,
                           struct push_peer **out, uint8_t roster[32], bool *matched)
 {
     uint8_t to[32];
-    int step = push_resolve(r, q, to);
+    int step = board_push_resolve(r, q, to);
     if (step != PUSH_OK) return step;
-    step = push_match(r, to, out);
+    step = board_push_match(r, to, out);
     if (step == FLEET_BOARD_PUSH_SKIP_AMBIGUOUS) return step;
     const uint8_t *paired = step == PUSH_OK ? (*out)->row.peer_noise_pubkey : NULL;
-    int roster_step = board_push_roster_addressed(r, to, paired, roster, matched);
-    if (roster_step != PUSH_UNASKED) return roster_step;
+    int roster_step = board_push_roster_addressed(r, q, to, paired, roster, matched);
+    if (roster_step != PUSH_UNASKED || (q->retry && *matched)) return roster_step;
     if (step != PUSH_OK) return step;
     struct push_peer *p = *out;
+    if (q->retry) {
+        int check = board_push_retry_peer(r, q, p->row.peer_noise_pubkey);
+        if (check != PUSH_OK) return check;
+    }
     if (p->ready == PUSH_UNASKED || memcmp(p->ready_to, to, 32) != 0) {
         p->ready = push_peer_judge(r, p, to);
         memcpy(p->ready_to, to, 32);
@@ -1188,9 +1185,9 @@ void board_push_lane_tick(struct boot_svc_ctx *svc, struct node_db *store,
 {
     if (atomic_load_explicit(&g_inbox_filled, memory_order_relaxed) > 0)
         (void)push_commit_one(store);
+    (void)board_delivery_flush(store);
     if (atomic_load_explicit(&g_queue_count, memory_order_relaxed) > 0)
         (void)push_send_round(svc, store, now);
-    (void)board_delivery_flush(store);
     boot_fleet_board_roster_push_tick(store);
 }
 

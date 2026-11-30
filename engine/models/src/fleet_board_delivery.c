@@ -66,9 +66,10 @@ bool db_fleet_board_delivery_validate(const struct db_fleet_board_delivery *d,
 }
 
 /* The verdict recorded for (post_id, peer): 1 found, 0 none, -1 unreadable. */
-static int delivery_recorded(struct node_db *ndb, const uint8_t post_id[32],
+int db_fleet_board_delivery_recorded(struct node_db *ndb, const uint8_t post_id[32],
                              const uint8_t peer[32], int64_t *verdict)
 {
+    if (!ndb || !ndb->open || !post_id || !peer || !verdict) return -1;
     struct qb q;
     qb_select(&q, QB_T_fleet_board_deliveries);
     qb_select_column(&q, QB_C_fleet_board_deliveries_verdict);
@@ -100,7 +101,7 @@ static bool delivery_would_downgrade(struct node_db *ndb,
         d->verdict != FLEET_BOARD_DELIVERY_UNKNOWN)
         return false;
     int64_t have = -1;
-    int found = delivery_recorded(ndb, d->post_id, d->peer, &have);
+    int found = db_fleet_board_delivery_recorded(ndb, d->post_id, d->peer, &have);
     *unreadable = found < 0;
     return found == 1 && (have == FLEET_BOARD_DELIVERY_STORED ||
                           have == FLEET_BOARD_DELIVERY_HELD);

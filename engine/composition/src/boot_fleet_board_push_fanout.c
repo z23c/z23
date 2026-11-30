@@ -22,6 +22,7 @@
  */
 
 #include "boot_fleet_board_push_round_internal.h"
+#include "boot_fleet_board_push_internal.h"
 
 #include "boot_fleet_board_authority_internal.h"
 #include "boot_fleet_board_roster_internal.h"
@@ -30,6 +31,8 @@
 #include "config/runtime.h"
 
 #include "models/fleet_board_post.h"
+#include "models/fleet_board_delivery.h"
+#include "models/database.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
 #include "net/noise_transport.h"
@@ -237,9 +240,25 @@ static bool roster_addressed_conflict(const uint8_t *paired,
             chosen->connection_generation != snap->connection_generation));
 }
 
+static int roster_addressed_offer(struct push_round *r, const struct push_queued *q,
+                                  const uint8_t to[32], const uint8_t selected[32],
+                                  const struct noise_transport_snapshot *chosen)
+{
+    if (q->retry) {
+        int check = board_push_retry_peer(r, q, selected);
+        if (check != PUSH_OK) return check;
+    }
+    int opened = boot_fleet_board_roster_push_offer_bound(r->svc, selected,
+                                                         &r->row->post, chosen, to);
+    if (opened == 1) return PUSH_OK;
+    if (opened == 2) return PUSH_HOLD;
+    return opened < 0 ? FLEET_BOARD_PUSH_SKIP_UNSUPPORTED : FLEET_BOARD_PUSH_SKIP_OPEN_FAILED;
+}
+
 /* Match only a live session that proved this exact board key and still has
  * roster standing and the read role. More than one Noise identity refuses. */
-int board_push_roster_addressed(struct push_round *r, const uint8_t to[32],
+int board_push_roster_addressed(struct push_round *r, const struct push_queued *q,
+                                const uint8_t to[32],
                                 const uint8_t *paired, uint8_t selected[32],
                                 bool *matched)
 {
@@ -268,11 +287,7 @@ int board_push_roster_addressed(struct push_round *r, const uint8_t to[32],
     if (!*matched) return PUSH_UNASKED;
     if (paired) { *matched = false; return PUSH_UNASKED; }
     if (link != PUSH_OK) return link;
-    int opened = boot_fleet_board_roster_push_offer_bound(r->svc, selected,
-                                                         &r->row->post, &chosen, to);
-    if (opened == 1) return PUSH_OK;
-    if (opened == 2) return PUSH_HOLD;
-    return opened < 0 ? FLEET_BOARD_PUSH_SKIP_UNSUPPORTED : FLEET_BOARD_PUSH_SKIP_OPEN_FAILED;
+    return roster_addressed_offer(r, q, to, selected, &chosen);
 }
 
 void board_push_fanout_sent(void)
@@ -290,4 +305,88 @@ void board_push_fanout_counts(struct boot_fleet_board_fleet_counts *out)
     for (size_t i = 0; i < FLEET_BOARD_PUSH_REFUSALS; i++)
         out->push_fanout_refused[i] =
             atomic_load_explicit(&g_fanout_refused[i], memory_order_relaxed);
+}
+
+static bool retry_result_valid(const struct push_queued *q, const struct db_fleet_board_post *row)
+{
+    return !q->retry || (row->post.kind == FLEET_BOARD_KIND_RESULT &&
+                         fleet_board_post_verify(&row->post) == FLEET_BOARD_OK);
+}
+
+static bool retry_reference_valid(struct push_round *r, const struct push_queued *q)
+{
+    return db_fleet_board_post_lookup_checked(r->store, q->ref, r->ref_row) == FLEET_BOARD_LOOKUP_FOUND &&
+        r->ref_row->post.scope == FLEET_BOARD_SCOPE_FLEET &&
+        fleet_board_post_verify(&r->ref_row->post) == FLEET_BOARD_OK &&
+        memcmp(r->ref_row->post.host_pubkey, q->to, 32) == 0;
+}
+
+/* The post, still one a pull would serve, and the board key it goes to: the
+ * hinted box when the entry carries one, else the author of the answered
+ * post when that is another box. */
+int board_push_resolve(struct push_round *r, const struct push_queued *q,
+                        uint8_t to[32])
+{
+    if (db_fleet_board_post_lookup_checked(r->store, q->id, r->row) !=
+            FLEET_BOARD_LOOKUP_FOUND ||
+        r->row->post.scope != FLEET_BOARD_SCOPE_FLEET ||
+        memcmp(r->row->post.host_pubkey, q->host, 32) != 0)
+        return FLEET_BOARD_PUSH_SKIP_GONE;
+    if (!retry_result_valid(q, r->row))
+        return FLEET_BOARD_PUSH_SKIP_GONE;
+    /* The pull serves an unexpired post or a wiki page, nothing else. */
+    if (r->row->post.kind != FLEET_BOARD_KIND_WIKI &&
+        r->row->expires_at <= r->now)
+        return FLEET_BOARD_PUSH_SKIP_EXPIRED;
+    if (q->has_to) {
+        if (q->retry && !retry_reference_valid(r, q))
+            return FLEET_BOARD_PUSH_SKIP_NO_ADDRESSEE;
+        memcpy(to, q->to, 32);
+        return PUSH_OK;
+    }
+    /* No addressee at all: only a fan-out entry is queued so. */
+    if (board_push_id_zero(q->ref) || memcmp(q->ref, q->id, 32) == 0)
+        return PUSH_UNASKED;
+    if (db_fleet_board_post_lookup_checked(r->store, q->ref, r->ref_row) !=
+            FLEET_BOARD_LOOKUP_FOUND ||
+        memcmp(r->ref_row->post.host_pubkey, q->host, 32) == 0)
+        return FLEET_BOARD_PUSH_SKIP_NO_ADDRESSEE;
+    memcpy(to, r->ref_row->post.host_pubkey, 32);
+    return PUSH_OK;
+}
+
+/* The paired peer whose board key is `to`: its rows may be many, but they
+ * must all belong to one Noise key, whose lead is returned. */
+int board_push_match(struct push_round *r, const uint8_t to[32],
+                      struct push_peer **out)
+{
+    struct push_peer *lead = NULL;
+    for (size_t i = 0; i < r->n_peers; i++) {
+        if (memcmp(r->peers[i].online, to, 32) != 0)
+            continue;
+        if (lead && r->peers[i].lead != lead)
+            return FLEET_BOARD_PUSH_SKIP_AMBIGUOUS;
+        lead = r->peers[i].lead;
+    }
+    if (!lead)
+        return FLEET_BOARD_PUSH_SKIP_UNRESOLVED;
+    *out = lead;
+    return PUSH_OK;
+}
+
+
+int board_push_retry_peer(struct push_round *r, const struct push_queued *q,
+                          const uint8_t peer[32])
+{
+    if (board_push_out_live(peer) || boot_fleet_board_roster_push_out_live(peer) ||
+        board_delivery_pending_for(q->id, peer)) return PUSH_HOLD;
+    struct node_db_status status;
+    node_db_get_status(r->store, &status);
+    if (status.tx_open) return FLEET_BOARD_PUSH_SKIP_OPEN_FAILED;
+    int64_t verdict = -1;
+    int found = db_fleet_board_delivery_recorded(r->store, q->id, peer, &verdict);
+    if (found < 0) return FLEET_BOARD_PUSH_SKIP_OPEN_FAILED;
+    if (found == 1 && (verdict == FLEET_BOARD_DELIVERY_STORED ||
+                       verdict == FLEET_BOARD_DELIVERY_HELD)) return PUSH_UNASKED;
+    return PUSH_OK;
 }
