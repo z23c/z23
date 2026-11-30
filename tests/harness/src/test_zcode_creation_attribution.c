@@ -581,6 +581,32 @@ static int commons_mission_api_test(void)
         ASSERT(json_get(&reply.data, "package_root") == NULL);
         ASSERT(json_get(&reply.data, "receipt_root") == NULL);
         zcl_command_reply_free(&reply); json_free(&input);
+        const char *workflows[] = {"experiment", "application", "trusted-core", "unknown"};
+        for (size_t i = 0; i < 4; i++) {
+            json_init(&input); json_set_object(&input);
+            ASSERT(json_push_kv_str(&input, "workflow", workflows[i]));
+            request.input = &input;
+            zcl_command_reply_init(&reply, "zcl.test.zcode_guide.v1");
+            zcl_native_handle_zcode_guide(&request, &reply);
+            if (i < 3) {
+                ASSERT(reply.exit_code == ZCL_COMMAND_EXIT_OK);
+                ASSERT(strcmp(json_get_str(json_get(&reply.data, "workflow")), workflows[i]) == 0);
+                ASSERT(json_get_str(json_get(&reply.data, "start_command")) != NULL);
+                ASSERT(json_get_str(json_get(&reply.data, "proof_authority")) != NULL);
+                ASSERT(json_get_str(json_get(&reply.data, "next_action")) != NULL);
+                if (i == 0) ASSERT(strstr(json_get_str(json_get(&reply.data, "start_command")), "z23 lab test") != NULL);
+                if (i == 1) ASSERT(strstr(json_get_str(json_get(&reply.data, "proof_authority")), "PROVEN") != NULL);
+                if (i == 2) ASSERT(strstr(json_get_str(json_get(&reply.data, "next_action")), "dev land status") != NULL);
+            } else ASSERT(reply.exit_code == ZCL_COMMAND_EXIT_INVALID);
+            zcl_command_reply_free(&reply); json_free(&input);
+        }
+        json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_int(&input, "workflow", 3));
+        request.input = &input;
+        zcl_command_reply_init(&reply, "zcl.test.zcode_guide.v1");
+        zcl_native_handle_zcode_guide(&request, &reply);
+        ASSERT(reply.exit_code == ZCL_COMMAND_EXIT_INVALID);
+        zcl_command_reply_free(&reply); json_free(&input);
         PASS();
     } _test_next:;
     return failures;

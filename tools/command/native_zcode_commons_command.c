@@ -183,33 +183,67 @@ static bool zcc_root(const struct json_value *input, const char *key,
     return hex && strlen(hex) == 64 && zcl_hex_decode_lower(hex, root, 32);
 }
 
+static int zcc_guide_workflow(struct zcl_command_reply *reply,
+                              const char *workflow)
+{
+    struct zcc_guide_row { const char *name, *start, *authority, *next; };
+    static const struct zcc_guide_row rows[] = {
+        {"experiment", "z23 lab test solve.c --cases=cases.json",
+         "Local case verdicts provide experiment evidence; lab requires Landlock and seccomp.",
+         "Inspect case results; promotion into an application is optional."},
+        {"application", "z23 zcode work start . \"<desired behavior>\"",
+         "z23 zcode work status checks exact signed proof; z23 zcode work accept records the receiving operator decision as PROVEN.",
+         "Follow next_safe_command, inspect candidate readiness and decide whether to accept."},
+        {"trusted-core", "z23 code guide <path>",
+         "Native land qualification proves the exact candidate after non-author review.",
+         "Claim the paths with z23-dev dev agent claim; follow the guide and sealed-core unseal rules when applicable, then submit and check z23-dev dev land status."},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        if (strcmp(workflow, rows[i].name) != 0) continue;
+        return json_push_kv_str(&reply->data, "workflow", workflow) &&
+            json_push_kv_str(&reply->data, "start_command", rows[i].start) &&
+            json_push_kv_str(&reply->data, "proof_authority", rows[i].authority) &&
+            json_push_kv_str(&reply->data, "next_action", rows[i].next) ? 1 : -1;
+    }
+    return 0;
+}
+
+static bool zcc_guide_default(struct zcl_command_reply *reply)
+{
+    return json_push_kv_str(&reply->data, "mission",
+            "Tell Z23 what you want C23 software on this device to do.") &&
+        json_push_kv_str(&reply->data, "next_action", "Describe the behavior you want.") &&
+        json_push_kv_str(&reply->data, "start_command",
+                         "z23 zcode work start . \"<desired behavior>\"") &&
+        json_push_kv_str(&reply->data, "journey",
+            "reuse C23 -> create only missing code -> build and test -> show "
+            "behavior -> reproduce -> accept exact version -> fetch and use") &&
+        json_push_kv_str(&reply->data, "continue_rule",
+                         "Follow the next_safe_command returned by each work step.") &&
+        json_push_kv_str(&reply->data, "proof_view",
+                         "Add details=true only when you want exact roots and receipts.");
+}
+
 void zcl_native_handle_zcode_guide(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
-    if (!request || !reply || !zcc_keys(request->input, NULL, 0)) {
+    static const char *const keys[] = {"workflow"};
+    if (!request || !reply || (request->input && !zcc_keys(request->input, keys, 1))) {
         zcc_fail(reply, "BAD_ZCODE_GUIDE_INPUT",
-                 "zcode guide accepts no input keys");
+                 "choose workflow: experiment, application, or trusted-core");
         return;
     }
-    bool ok = json_push_kv_str(
-            &reply->data, "mission",
-            "Tell Z23 what you want C23 software on this device to do.") &&
-        json_push_kv_str(&reply->data, "next_action",
-                         "Describe the behavior you want.") &&
-        json_push_kv_str(
-            &reply->data, "start_command",
-            "z23 zcode work start . \"<desired behavior>\"") &&
-        json_push_kv_str(
-            &reply->data, "journey",
-            "reuse C23 -> create only missing code -> build and test -> show "
-            "behavior -> reproduce -> accept exact version -> fetch and use") &&
-        json_push_kv_str(
-            &reply->data, "continue_rule",
-            "Follow the next_safe_command returned by each work step.") &&
-        json_push_kv_str(
-            &reply->data, "proof_view",
-            "Add details=true only when you want exact roots and receipts.");
-    if (!ok)
+    if (request->input && json_get(request->input, "workflow")) {
+        const char *workflow = zcc_str(request->input, "workflow");
+        int result = workflow ? zcc_guide_workflow(reply, workflow) : 0;
+        if (result == 0)
+            zcc_fail(reply, "BAD_ZCODE_GUIDE_INPUT",
+                     "choose workflow: experiment, application, or trusted-core");
+        else if (result < 0)
+            zcc_fail(reply, "ZCODE_GUIDE_OUTPUT", "workflow guide could not be rendered");
+        return;
+    }
+    if (!zcc_guide_default(reply))
         zcc_fail(reply, "ZCODE_GUIDE_OUTPUT",
                  "the reuse-first guide could not be rendered");
 }

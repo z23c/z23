@@ -1114,10 +1114,11 @@ ZCL_COMMAND_READY_READ(
     "Returns one root-free, reuse-first start command and the plain journey "
     "from desired behavior to an exact accepted version. Proof identities "
     "remain available on request. It grants no acceptance or publication "
-    "authority.",
+    "authority. Optional workflow selects experiment, application, or "
+    "trusted-core guidance.",
     ZCL_COMMAND_LIST_BUDGET,
     "zcode,guide,intent,reuse,c23,work,start,journey",
-    "zcl.zcode_guide.input.v1", "zcl.zcode_guide.v1", "", "",
+    "zcl.zcode_guide.input.v1", "zcl.zcode_guide.v1", "workflow", "workflow",
     "z23 zcode guide", ZCL_COMMAND_LAYER_APP,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_PUBLIC,
     ZCL_COMMAND_LATENCY_INSTANT, ZCL_COMMAND_COST_TINY,
