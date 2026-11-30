@@ -90,8 +90,15 @@ int db_fleet_board_delivery_recorded(struct node_db *ndb, const uint8_t post_id[
     return step == ZCL_STEP_ROW ? 1 : 0;
 }
 
-/* Whether `d` would only weaken a known answer: "not now" or silence over a
- * peer's own "I have it". */
+bool fleet_board_delivery_is_local(const struct db_fleet_board_delivery *d)
+{
+    return d && d->verdict == FLEET_BOARD_DELIVERY_UNKNOWN &&
+        (!strncmp(d->reason, "roster_stream_busy", sizeof d->reason) ||
+         !strncmp(d->reason, "roster_not_opened", sizeof d->reason));
+}
+
+/* Whether `d` would only weaken a known answer or replace one with a
+ * sender-only observation. */
 static bool delivery_would_downgrade(struct node_db *ndb,
                                      const struct db_fleet_board_delivery *d,
                                      bool *unreadable)
@@ -103,7 +110,8 @@ static bool delivery_would_downgrade(struct node_db *ndb,
     int64_t have = -1;
     int found = db_fleet_board_delivery_recorded(ndb, d->post_id, d->peer, &have);
     *unreadable = found < 0;
-    return found == 1 && (have == FLEET_BOARD_DELIVERY_STORED ||
+    return found == 1 && (fleet_board_delivery_is_local(d) ||
+                          have == FLEET_BOARD_DELIVERY_STORED ||
                           have == FLEET_BOARD_DELIVERY_HELD);
 }
 

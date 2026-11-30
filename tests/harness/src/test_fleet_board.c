@@ -17346,6 +17346,89 @@ static int test_fleet_board_roster_push_gap(void)
         PASS();
     }
 
+    TEST("fleet board retry: eligible roster result records a local not-opened observation") {
+        struct fleet_board_post question, result;
+        struct db_fleet_board_delivery delivered;
+        uint8_t seed[32], own[32];
+        ASSERT(fbw_post(&w.a, FBR_PEER, FLEET_BOARD_SCOPE_FLEET,
+                        "diagnostic question", 2020, FBC_TTL, 2020, &question));
+        fb_test_identity(FBR_MEMBER, seed, own);
+        fb_test_compose(&result, FLEET_BOARD_KIND_RESULT, "carrier", "diagnostic result", 2021, FBC_TTL);
+        fb_test_scope(&result, FLEET_BOARD_SCOPE_FLEET, "");
+        memcpy(result.ref, question.id, 32);
+        ASSERT_EQ(fleet_board_post_sign(&result, seed, own), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&w.a, &result, now, NULL), FLEET_BOARD_OK);
+        fbc_boxes(FBR_PEER, FBR_MEMBER);
+        boot_fleet_board_roster_push_test_enable(false);
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, question.host_pubkey, now), 1);
+        (void)boot_fleet_board_fleet_test_push_send_at(&w.svc, &w.a, now);
+        ASSERT_EQ(fbc_answer_frames(&w), (size_t)0);
+        ASSERT_EQ(board_delivery_flush(&w.a), (size_t)1);
+        ASSERT_EQ(db_fleet_board_delivery_for_post(&w.a, result.id, &delivered, 1), 1);
+        ASSERT_EQ(delivered.verdict, (int64_t)FLEET_BOARD_DELIVERY_UNKNOWN);
+        ASSERT_STR_EQ(delivered.reason, "roster_not_opened");
+        ASSERT(memcmp(delivered.peer, w.f.term_peer.delegation.noise_static_pubkey, 32) == 0);
+        boot_fleet_board_roster_push_test_enable(true);
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, question.host_pubkey, now + 1), 1);
+        (void)boot_fleet_board_fleet_test_push_send_at(&w.svc, &w.a, now + 1);
+        ASSERT_EQ(fbc_to_asker(&w), (size_t)1);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&w.b), (size_t)1);
+        ASSERT(fbc_to_answerer(&w) >= 1);
+        ASSERT(board_delivery_flush(&w.a) >= 1);
+        ASSERT_EQ(db_fleet_board_delivery_for_post(&w.a, result.id, &delivered, 1), 1);
+        ASSERT_EQ(delivered.verdict, (int64_t)FLEET_BOARD_DELIVERY_STORED);
+        PASS();
+    }
+
+    TEST("fleet board retry: a live roster stream is a local busy observation") {
+        struct fleet_board_post question, result, blocker;
+        struct db_fleet_board_delivery delivered;
+        uint8_t seed[32], own[32];
+        ASSERT(fbw_post(&w.a, FBR_PEER, FLEET_BOARD_SCOPE_FLEET,
+                        "busy question", 2022, FBC_TTL, 2022, &question));
+        fb_test_identity(FBR_MEMBER, seed, own);
+        fb_test_compose(&result, FLEET_BOARD_KIND_RESULT, "carrier", "busy result", 2023, FBC_TTL);
+        fb_test_scope(&result, FLEET_BOARD_SCOPE_FLEET, "");
+        memcpy(result.ref, question.id, 32);
+        ASSERT_EQ(fleet_board_post_sign(&result, seed, own), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&w.a, &result, now, NULL), FLEET_BOARD_OK);
+        fbc_boxes(FBR_PEER, FBR_MEMBER);
+        ASSERT_EQ(fbc_offer(&w, "busy blocker", 2024, &blocker), (size_t)0);
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, question.host_pubkey, now), 1);
+        (void)boot_fleet_board_fleet_test_push_send_at(&w.svc, &w.a, now);
+        ASSERT(board_delivery_flush(&w.a) >= 1);
+        ASSERT_EQ(db_fleet_board_delivery_for_post(&w.a, result.id, &delivered, 1), 1);
+        ASSERT_EQ(delivered.verdict, (int64_t)FLEET_BOARD_DELIVERY_UNKNOWN);
+        ASSERT_STR_EQ(delivered.reason, "roster_stream_busy");
+        ASSERT_EQ(fbc_to_asker(&w), (size_t)1);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&w.b), (size_t)1);
+        ASSERT(fbc_to_answerer(&w) >= 1);
+        ASSERT(board_delivery_flush(&w.a) >= 1);
+        PASS();
+    }
+
+    TEST("fleet board retry: an ineligible roster peer gets no local result observation") {
+        struct fleet_board_post question, result;
+        struct db_fleet_board_delivery delivered;
+        uint8_t seed[32], own[32];
+        ASSERT(fbw_post(&w.a, FBR_PEER, FLEET_BOARD_SCOPE_FLEET,
+                        "denied question", 2025, FBC_TTL, 2025, &question));
+        fb_test_identity(FBR_MEMBER, seed, own);
+        fb_test_compose(&result, FLEET_BOARD_KIND_RESULT, "carrier", "denied result", 2026, FBC_TTL);
+        fb_test_scope(&result, FLEET_BOARD_SCOPE_FLEET, "");
+        memcpy(result.ref, question.id, 32);
+        ASSERT_EQ(fleet_board_post_sign(&result, seed, own), FLEET_BOARD_OK);
+        ASSERT_EQ(db_fleet_board_post_ingest(&w.a, &result, now, NULL), FLEET_BOARD_OK);
+        fbc_boxes(FBR_PEER, FBR_MEMBER);
+        g_fbw_deny_read = true;
+        ASSERT_EQ(boot_fleet_board_fleet_retry_result(&result, own, question.host_pubkey, now), 1);
+        (void)boot_fleet_board_fleet_test_push_send_at(&w.svc, &w.a, now);
+        (void)board_delivery_flush(&w.a);
+        ASSERT_EQ(db_fleet_board_delivery_for_post(&w.a, result.id, &delivered, 1), 0);
+        g_fbw_deny_read = false;
+        PASS();
+    }
+
     TEST("fleet board fan-out: a roster-only peer without the read role is "
          "neither pushed to nor counted") {
         g_fbw_deny_read = true;

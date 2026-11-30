@@ -969,6 +969,17 @@ static int test_fbi_delivery_model(void)
         ASSERT(db_fleet_board_delivery_save(&db, &d));
         ASSERT_EQ(db_fleet_board_delivery_for_post(&db, d.post_id, rows, 4), 1);
         ASSERT_EQ(rows[0].verdict, FLEET_BOARD_DELIVERY_REFUSED);
+        d.verdict = FLEET_BOARD_DELIVERY_UNKNOWN;
+        (void)snprintf(d.reason, sizeof(d.reason), "roster_not_opened");
+        ASSERT(db_fleet_board_delivery_save(&db, &d));
+        ASSERT_EQ(db_fleet_board_delivery_for_post(&db, d.post_id, rows, 4), 1);
+        ASSERT_EQ(rows[0].verdict, FLEET_BOARD_DELIVERY_REFUSED);
+        (void)snprintf(d.reason, sizeof(d.reason), "no_record_verdict");
+        ASSERT(db_fleet_board_delivery_save(&db, &d));
+        (void)snprintf(d.reason, sizeof(d.reason), "roster_stream_busy");
+        ASSERT(db_fleet_board_delivery_save(&db, &d));
+        ASSERT_EQ(db_fleet_board_delivery_for_post(&db, d.post_id, rows, 4), 1);
+        ASSERT_STR_EQ(rows[0].reason, "no_record_verdict");
         d.reason[0] = '\0';
         d.verdict = 0;
         for (int i = 0; i < 40; i++) {
@@ -1042,10 +1053,14 @@ static int test_fbi_delivery_record(void)
         rc.rec[0].verdict = FLEET_BOARD_PUSH_RECORD_DEFERRED;
         rc.rec[0].result = FLEET_BOARD_OK;
         board_delivery_note_receipt(peer_g, ids, 1, &rc, f.now);
+        uint8_t peer_h[32];
+        memset(peer_h, 0x78, 32);
+        ASSERT(board_delivery_note_local(peer_h, p.id, "roster_not_opened", f.now));
+        ASSERT(!board_delivery_note_local(peer_e, p.id, "roster_stream_busy", f.now + 1));
         /* peer_a stored it; a later push to it that got no receipt does not
          * take that back. */
         board_delivery_note_unanswered(peer_a, ids, 1, "no_receipt", f.now + 1);
-        ASSERT_EQ(board_delivery_flush(&f.db), 7u);
+        ASSERT_EQ(board_delivery_flush(&f.db), 8u);
         ASSERT_EQ(board_delivery_flush(&f.db), 0u);
 
         char hex[65];
@@ -1065,14 +1080,25 @@ static int test_fbi_delivery_record(void)
         /* push_inbox_full and receiver_state are "not now"; no receipt and
          * a receipt naming no record are unknown, never deferred. */
         ASSERT_EQ(json_get_int(json_get(counts, "deferred")), 2);
-        ASSERT_EQ(json_get_int(json_get(counts, "unknown")), 2);
+        ASSERT_EQ(json_get_int(json_get(counts, "unknown")), 3);
         ASSERT_EQ(json_get_int(json_get(&out, "notes_dropped")), 0);
         const struct json_value *peers = json_get(&out, "peers");
-        ASSERT_EQ(json_size(peers), 6u);
+        ASSERT_EQ(json_size(peers), 7u);
         ASSERT(fbi_peer_has(peers, "no_role", "refused"));
         ASSERT(fbi_peer_has(peers, "push_inbox_full", "deferred"));
         ASSERT(fbi_peer_has(peers, "no_receipt", "unknown"));
         ASSERT(fbi_peer_has(peers, "no_record_verdict", "unknown"));
+        ASSERT(fbi_peer_has(peers, "roster_not_opened", "unknown"));
+        bool found_local = false;
+        for (size_t i = 0; i < json_size(peers); i++) {
+            const struct json_value *peer = json_at(peers, i);
+            const char *reason = json_get_str(json_get(peer, "reason"));
+            if (reason && !strcmp(reason, "roster_not_opened")) {
+                ASSERT_STR_EQ(json_get_str(json_get(peer, "source")), "local_observation");
+                found_local = true;
+            }
+        }
+        ASSERT(found_local);
         ASSERT(fbi_peer_has(peers, "receiver_state", "deferred"));
         json_free(&out);
 
@@ -1086,6 +1112,44 @@ static int test_fbi_delivery_record(void)
         json_free(&out);
         json_free(&in);
         fbi_close(&f);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fbi_local_ring_priority(void)
+{
+    int failures = 0;
+    TEST("board delivery: local observations never block retry or evict answers") {
+        uint8_t id[32], ids[1][32], real[32], last[32], local[32];
+        memset(id, 0x42, sizeof id);
+        memcpy(ids[0], id, 32);
+        memset(real, 0x91, sizeof real);
+        memset(last, 0x92, sizeof last);
+        board_delivery_forget();
+        board_delivery_note_unanswered(real, ids, 1, "no_receipt", 100);
+        for (unsigned i = 0; i < FLEET_BOARD_DELIVERY_RING - 1; i++) {
+            memset(local, 0x20, sizeof local);
+            local[0] = (uint8_t)(i + 1);
+            ASSERT(board_delivery_note_local(local, id, "roster_stream_busy", 100));
+            ASSERT(!board_delivery_pending_for(id, local));
+            ASSERT(!board_delivery_note_local(local, id, "roster_not_opened", 101));
+        }
+        memset(local, 0xee, sizeof local);
+        ASSERT(!board_delivery_note_local(local, id, "roster_not_opened", 101));
+        ASSERT(board_delivery_pending_for(id, real));
+        ASSERT_EQ(board_delivery_dropped(), 0u);
+        board_delivery_note_unanswered(last, ids, 1, "no_receipt", 102);
+        ASSERT(board_delivery_pending_for(id, real));
+        ASSERT(board_delivery_pending_for(id, last));
+        ASSERT_EQ(board_delivery_dropped(), 0u);
+        struct node_db db;
+        memset(&db, 0, sizeof db);
+        ASSERT(node_db_open(&db, ":memory:"));
+        ASSERT_EQ(board_delivery_flush(&db), (size_t)FLEET_BOARD_DELIVERY_RING);
+        ASSERT_EQ(db_fleet_board_delivery_count(&db), (int)FLEET_BOARD_DELIVERY_RING);
+        node_db_close(&db);
+        board_delivery_forget();
         PASS();
     } _test_next:;
     return failures;
@@ -1566,6 +1630,7 @@ int test_fleet_board_inbox(void)
     failures += test_fbi_retry_result();
     failures += test_fbi_delivery_model();
     failures += test_fbi_delivery_record();
+    failures += test_fbi_local_ring_priority();
     failures += test_fbi_delivery_dropped();
     failures += test_fbi_cli();
     failures += test_fbi_cli_budget();

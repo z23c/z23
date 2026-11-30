@@ -552,6 +552,7 @@ static bool fb_delivery_row(struct json_value *peers,
               json_push_kv_str(&item, "verdict",
                                fleet_board_delivery_verdict_name(d->verdict)) &&
               (!d->reason[0] || json_push_kv_str(&item, "reason", d->reason)) &&
+              (!fleet_board_delivery_is_local(d) || json_push_kv_str(&item, "source", "local_observation")) &&
               json_push_kv_int(&item, "at", d->at) &&
               json_push_back(peers, &item);
     json_free(&item);
@@ -595,7 +596,8 @@ static const char *fb_delivery_note(bool held, uint8_t scope, int n,
                "it within 15 s of a peer asking";
     return "stored and held mean the peer has it; deferred is retried by the "
            "paired pull; refused names why the peer will not keep it; unknown "
-           "means no receipt came, so the peer may or may not have it";
+           "means no record verdict; roster_stream_busy and roster_not_opened are "
+           "local observations, not peer replies, so the peer may or may not have it";
 }
 
 static bool fb_delivery_render(struct json_value *result, const char *id,

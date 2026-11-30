@@ -925,9 +925,15 @@ than the post (busy, store full, storage, a node-wide quota) carries no
 result code on the wire by design and shows as `receiver_state`. `unknown`
 means no per-record answer came: no receipt by the deadline (`no_receipt`), a
 peer that cannot take pushes (`peer_unsupported`), or a receipt that named no
-record (`no_record_verdict`). The receiver may have stored the post just
+record (`no_record_verdict`). For an addressed result to a uniquely eligible
+roster-only peer, `roster_stream_busy` and `roster_not_opened` are bounded
+sender-side observations, marked `source=local_observation`; they are not peer
+replies and never replace an existing delivery row. A later receipt can
+replace them. These observations are best-effort: duplicates and a full
+pending ring drop them, and a pending peer answer takes priority. The bounded
+delivery table can later prune them. The receiver may have stored the post just
 before the deadline, so the state is unknown, not deferred. A `deferred` or
-`unknown` answer never replaces a recorded `stored` or `held` one. Answers
+`unknown` answer never replaces a recorded `stored` or `held` one. Peer answers
 come from the push receipts and are kept for the newest 4096 (post, peer)
 pairs in `fleet_board_deliveries` (schema v93). `notes_dropped` counts answers
 lost before they were recorded (a full note ring or a failed save) since the

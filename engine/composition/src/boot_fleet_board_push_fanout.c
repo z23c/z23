@@ -242,17 +242,36 @@ static bool roster_addressed_conflict(const uint8_t *paired,
 
 static int roster_addressed_offer(struct push_round *r, const struct push_queued *q,
                                   const uint8_t to[32], const uint8_t selected[32],
-                                  const struct noise_transport_snapshot *chosen)
+                                  const struct noise_transport_snapshot *chosen, const char **observation)
 {
     if (q->retry) {
         int check = board_push_retry_peer(r, q, selected);
-        if (check != PUSH_OK) return check;
+        if (check != PUSH_OK) {
+            if (check == PUSH_HOLD && boot_fleet_board_roster_push_out_live(selected))
+                *observation = "roster_stream_busy";
+            return check;
+        }
     }
     int opened = boot_fleet_board_roster_push_offer_bound(r->svc, selected,
                                                          &r->row->post, chosen, to);
     if (opened == 1) return PUSH_OK;
-    if (opened == 2) return PUSH_HOLD;
+    if (opened == 2) { *observation = "roster_stream_busy"; return PUSH_HOLD; }
+    if (opened == 0) *observation = "roster_not_opened";
     return opened < 0 ? FLEET_BOARD_PUSH_SKIP_UNSUPPORTED : FLEET_BOARD_PUSH_SKIP_OPEN_FAILED;
+}
+
+static void roster_addressed_note(struct push_round *r, const struct push_queued *q,
+                                  struct net_manager *nm, struct node_db *pairings,
+                                  const uint8_t to[32], const uint8_t peer[32],
+                                  const struct noise_transport_snapshot *chosen,
+                                  const char *observation)
+{
+    struct noise_transport_snapshot current;
+    if (!observation || !r->row || r->row->post.kind != FLEET_BOARD_KIND_RESULT ||
+        roster_addressed_candidate(r, nm, pairings, peer, to, &current) == PUSH_UNASKED ||
+        memcmp(current.transcript_hash, chosen->transcript_hash, 32) ||
+        current.connection_generation != chosen->connection_generation) return;
+    (void)board_delivery_note_local(peer, q->id, observation, r->now);
 }
 
 /* Match only a live session that proved this exact board key and still has
@@ -286,8 +305,14 @@ int board_push_roster_addressed(struct push_round *r, const struct push_queued *
     }
     if (!*matched) return PUSH_UNASKED;
     if (paired) { *matched = false; return PUSH_UNASKED; }
-    if (link != PUSH_OK) return link;
-    return roster_addressed_offer(r, q, to, selected, &chosen);
+    const char *observation = NULL;
+    int step = link;
+    if (link == PUSH_OK)
+        step = roster_addressed_offer(r, q, to, selected, &chosen, &observation);
+    else if (link == FLEET_BOARD_PUSH_SKIP_OVER_BUDGET)
+        observation = "roster_not_opened";
+    roster_addressed_note(r, q, nm, pairings, to, selected, &chosen, observation);
+    return step;
 }
 
 void board_push_fanout_sent(void)

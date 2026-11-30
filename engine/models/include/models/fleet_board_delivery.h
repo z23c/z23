@@ -52,13 +52,17 @@ struct ar_callbacks *db_fleet_board_delivery_callbacks(void);
 
 const char *fleet_board_delivery_verdict_name(int64_t verdict);
 
+/* Sender-only pre-open observation, never a peer receipt. */
+bool fleet_board_delivery_is_local(const struct db_fleet_board_delivery *d);
+
 bool db_fleet_board_delivery_validate(const struct db_fleet_board_delivery *d,
                                       struct ar_errors *errors);
 
 /* Insert or replace the answer for (post_id, peer). A DEFERRED or UNKNOWN
  * answer never replaces a recorded STORED or HELD one: the peer said it has
  * the post, and a later "not now" or silence does not take that back (the
- * call succeeds and keeps the known row). Refuses (false) while a
+ * call succeeds and keeps the known row). Sender-only observations never
+ * replace any existing row, including a real unknown. Refuses (false) while a
  * transaction is open on the handle, so a delivery note never joins somebody
  * else's transaction; the caller keeps the note and tries again later. */
 bool db_fleet_board_delivery_save(struct node_db *ndb,

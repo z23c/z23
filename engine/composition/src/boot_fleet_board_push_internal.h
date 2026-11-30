@@ -90,6 +90,9 @@ void board_delivery_note_receipt(const uint8_t peer[32], const uint8_t ids[][32]
                                  int64_t at);
 void board_delivery_note_unanswered(const uint8_t peer[32], const uint8_t ids[][32],
                                     uint8_t n, const char *reason, int64_t at);
+/* Best-effort local diagnostic: never displaces or duplicates a pending note. */
+bool board_delivery_note_local(const uint8_t peer[32], const uint8_t id[32],
+                               const char *reason, int64_t at);
 /* Write the noted answers into the store (lane tick; never while another
  * transaction is open) and keep the table bounded. Returns rows saved. */
 size_t board_delivery_flush(struct node_db *store);

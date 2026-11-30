@@ -4,8 +4,9 @@
  * touch the store, so it only copies the receipt into a small bounded ring;
  * the board lane tick, which already owns the store, writes the ring into
  * fleet_board_deliveries (models/fleet_board_delivery.h) and keeps that
- * table to its newest FLEET_BOARD_DELIVERY_KEEP rows. A full ring drops its
- * oldest note and counts it: the record is evidence for the sender, never
+ * table to its newest FLEET_BOARD_DELIVERY_KEEP rows. A full ring discards a
+ * local observation before an answer; otherwise it drops the oldest answer
+ * and counts it. The record is evidence for the sender, never
  * a condition of delivery, and the pull carries the post either way. */
 
 #include "boot_fleet_board_frame_internal.h"
@@ -87,15 +88,29 @@ static const char *delivery_result_name(uint8_t result)
     return k_result_names[result];
 }
 
-/* Append one note; a full ring gives up its oldest. Caller holds the lock. */
+/* Real receipts take precedence over best-effort local observations. */
+static void delivery_make_room_locked(void)
+{
+    if (g_ring_len < FLEET_BOARD_DELIVERY_RING) return;
+    for (size_t i = 0; i < g_ring_len; i++) {
+        size_t slot = (g_ring_head + i) % FLEET_BOARD_DELIVERY_RING;
+        if (!fleet_board_delivery_is_local(&g_ring[slot])) continue;
+        for (size_t j = i; j + 1 < g_ring_len; j++)
+            g_ring[(g_ring_head + j) % FLEET_BOARD_DELIVERY_RING] =
+                g_ring[(g_ring_head + j + 1) % FLEET_BOARD_DELIVERY_RING];
+        g_ring_len--;
+        return;
+    }
+    g_ring_head = (g_ring_head + 1) % FLEET_BOARD_DELIVERY_RING;
+    g_ring_len--;
+    atomic_fetch_add_explicit(&g_ring_dropped, 1, memory_order_relaxed);
+}
+
+/* Append a note after making room. Caller holds the lock. */
 static void delivery_put_locked(const uint8_t peer[32], const uint8_t id[32],
                                 uint8_t verdict, const char *reason, int64_t at)
 {
-    if (g_ring_len == FLEET_BOARD_DELIVERY_RING) {
-        g_ring_head = (g_ring_head + 1) % FLEET_BOARD_DELIVERY_RING;
-        g_ring_len--;
-        atomic_fetch_add_explicit(&g_ring_dropped, 1, memory_order_relaxed);
-    }
+    delivery_make_room_locked();
     struct db_fleet_board_delivery *d =
         &g_ring[(g_ring_head + g_ring_len) % FLEET_BOARD_DELIVERY_RING];
     memset(d, 0, sizeof(*d));
@@ -164,6 +179,27 @@ void board_delivery_note_unanswered(const uint8_t peer[32], const uint8_t ids[][
     zcl_mutex_unlock(&g_delivery_lock);
 }
 
+/* A pre-open observation must never evict or block a pending peer answer. */
+bool board_delivery_note_local(const uint8_t peer[32], const uint8_t id[32],
+                               const char *reason, int64_t at)
+{
+    if (!peer || !id || !reason) return false;
+    struct db_fleet_board_delivery d = { .verdict = FLEET_BOARD_DELIVERY_UNKNOWN };
+    (void)snprintf(d.reason, sizeof d.reason, "%s", reason);
+    if (!fleet_board_delivery_is_local(&d)) return false;
+    delivery_lock();
+    bool room = g_ring_len < FLEET_BOARD_DELIVERY_RING;
+    for (size_t i = 0; room && i < g_ring_len; i++) {
+        const struct db_fleet_board_delivery *pending =
+            &g_ring[(g_ring_head + i) % FLEET_BOARD_DELIVERY_RING];
+        if (!memcmp(pending->post_id, id, 32) && !memcmp(pending->peer, peer, 32))
+            room = false;
+    }
+    if (room) delivery_put_locked(peer, id, FLEET_BOARD_DELIVERY_UNKNOWN, reason, at);
+    zcl_mutex_unlock(&g_delivery_lock);
+    return room;
+}
+
 /* Take the oldest note, false when the ring is empty. */
 static bool delivery_take(struct db_fleet_board_delivery *out)
 {
@@ -219,7 +255,8 @@ bool board_delivery_pending_for(const uint8_t id[32], const uint8_t peer[32])
     delivery_lock();
     for (size_t i = 0; i < g_ring_len; ++i) {
         const struct db_fleet_board_delivery *d = &g_ring[(g_ring_head + i) % FLEET_BOARD_DELIVERY_RING];
-        if (!memcmp(d->post_id, id, 32) && !memcmp(d->peer, peer, 32)) { found = true; break; }
+        if (!fleet_board_delivery_is_local(d) && !memcmp(d->post_id, id, 32) &&
+            !memcmp(d->peer, peer, 32)) { found = true; break; }
     }
     zcl_mutex_unlock(&g_delivery_lock);
     return found;
