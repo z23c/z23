@@ -1,12 +1,11 @@
 # Contributors
 
-Z23 exists because people put real care into it. Authorship is
-preserved in git history (PRs merge with merge commits — see the
-[contributor graph](https://github.com/z23c/z23/graphs/contributors)
-for the live picture); this file recognizes contributors in one place.
-
-All contributions are licensed under Apache-2.0 (inbound = outbound) —
-see [CONTRIBUTING.md](../../.github/CONTRIBUTING.md#licensing-of-contributions).
+Authorship stays in git history. The live picture is the
+[contributor graph](https://github.com/z23c/z23/graphs/contributors).
+Maintainer landings follow [THE_Z23_WAY.md](../THE_Z23_WAY.md).
+Volunteers send one commit as
+[CONTRIBUTING.md](../../.github/CONTRIBUTING.md#submit) describes.
+Contributions are Apache-2.0 (inbound = outbound).
 
 ## Maintainer
 
@@ -30,5 +29,5 @@ see [CONTRIBUTING.md](../../.github/CONTRIBUTING.md#licensing-of-contributions).
   FD-leak fix, canonical flat-loader forward pass (PR #2). First
   external contributor.
 
-*Added a contribution? Append yourself here in your PR, or we'll do it
-for you in the merge.*
+Maintainers list contributors here
+([CONTRIBUTING.md](../../.github/CONTRIBUTING.md#credit)).
