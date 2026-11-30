@@ -8480,9 +8480,74 @@ static int test_compact_envelope_opt_in(void)
     return failures;
 }
 
+static bool discover_validate_case(const char *wire, const char *expected)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const struct zcl_command_spec *spec = find_spec(reg, "discover.validate");
+    struct zcl_command_context ctx = {.registry = reg,
+        .granted_capabilities = UINT64_MAX, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
+    struct json_value input;
+    json_init(&input);
+    bool parsed = json_read(&input, wire, strlen(wire));
+    char out[8192]; enum zcl_command_exit code;
+    size_t n = parsed && spec ? zcl_command_registry_execute_json(reg, spec,
+        &ctx, &input, false, spec->path, "normal", 0, 0, NULL, out,
+        sizeof(out), &code) : 0;
+    json_free(&input);
+    return n && n < sizeof(out) && strstr(out, expected) != NULL;
+}
+
+#ifndef _WIN32
+static bool discover_validate_cli(const char *input, int expected_rc, const char *expected)
+{
+    FILE *out = tmpfile();
+    int saved = out ? dup(STDOUT_FILENO) : -1;
+    if (saved < 0) { if (out) fclose(out); return false; }
+    fflush(stdout);
+    if (dup2(fileno(out), STDOUT_FILENO) < 0) {
+        close(saved); fclose(out); return false;
+    }
+    char flag[4096];
+    int written = snprintf(flag, sizeof(flag), "--input=%s", input);
+    const char *args[] = {"validate", flag, "--json"};
+    int rc = written > 0 && (size_t)written < sizeof(flag) ?
+        zcl_native_command_main("discover", args, 3, "", 0, CHAIN_MAIN, false) : -1;
+    fflush(stdout);
+    bool restored = dup2(saved, STDOUT_FILENO) >= 0;
+    close(saved);
+    rewind(out);
+    char text[8192]; size_t n = fread(text, 1, sizeof(text) - 1, out);
+    bool ok = !ferror(out); text[n] = 0;
+    bool closed = fclose(out) == 0;
+    return restored && ok && closed && rc == expected_rc && strstr(text, expected);
+}
+#endif
+
+static int test_discover_validate_input(void)
+{
+    int failures = 0;
+    TEST("discover validates represented transport rules without invoking target") {
+        ASSERT(discover_validate_case("{\"path\":\"app.run.confined\",\"example\":{\"args\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\"]}}", "\"valid\":true"));
+        ASSERT(discover_validate_case("{\"path\":\"app.run.confined\",\"example\":{\"args\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\"]}}", "INVALID_INPUT"));
+        ASSERT(discover_validate_case("{\"path\":\"missing.command\",\"example\":{}}", "UNKNOWN_PATH"));
+        ASSERT(discover_validate_case("{\"path\":\"discover\",\"example\":{}}", "UNKNOWN_PATH"));
+        ASSERT(discover_validate_case("{\"path\":\"app.run.confined\"}", "INVALID_INPUT"));
+        ASSERT(discover_validate_case("{\"path\":\"app.run.confined\",\"example\":false}", "INVALID_INPUT"));
+        ASSERT(discover_validate_case("{\"path\":\"app.run.confined\",\"example\":{\"typo\":true}}", "INVALID_INPUT"));
+        ASSERT(discover_validate_case("{\"path\":\"dev.agent.claim\",\"example\":{\"release\":true}}", "\"valid\":true"));
+#ifndef _WIN32
+        ASSERT(discover_validate_cli("{\"path\":\"app.run.confined\",\"example\":{\"args\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\"]}}", 0, "\"valid\":true"));
+        ASSERT(discover_validate_cli("{\"path\":\"discover\",\"example\":{}}", 2, "UNKNOWN_PATH"));
+#endif
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_command_registry_catalog(void)
 {
     int failures = 0;
+    failures += test_discover_validate_input();
     failures += test_compact_envelope_opt_in();
     failures += test_app_sync_unknown_topic_guidance();
     failures += test_catalog_wellformed();

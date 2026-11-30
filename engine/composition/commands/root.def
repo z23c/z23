@@ -71,6 +71,24 @@ ZCL_COMMAND_READY_READ(
 #include "discover_describe.def"
 
 ZCL_COMMAND_READY_READ(
+    "discover.validate", "discover", "",
+    "Check an example against a command input transport contract",
+    "Validate a bounded example object using the local registry without "
+    "invoking the target. A pass covers represented transport rules only; "
+    "handler requirements, policy, authority and availability are unchecked. "
+    "The example is also subject to this command input frame bound.", 0,
+    "validate,input,example,transport", "zcl.discover.validate_input.v1",
+    "zcl.discover.validation.v1", "path,example", "path",
+    "z23 discover validate --input={...}",
+    ZCL_COMMAND_LAYER_DISCOVER, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_INSTANT,
+    ZCL_COMMAND_COST_TINY, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_discover_validate)
+
+
+ZCL_COMMAND_READY_READ(
     "discover.schema", "discover", "",
     "Return the compact input or output schema contract for one leaf",
     "The requested-side schema id and legacy allowed key list for one leaf. "

@@ -25,7 +25,8 @@ const char *command_registry_required_discovery_key(const char *path)
     if (strcmp(path, "discover.search") == 0)
         return "query";
     if (strcmp(path, "discover.describe") == 0 ||
-        strcmp(path, "discover.schema") == 0)
+        strcmp(path, "discover.schema") == 0 ||
+        strcmp(path, "discover.validate") == 0)
         return "path";
     return NULL;
 }

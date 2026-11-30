@@ -1331,7 +1331,8 @@ static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
                                        const char *key,
                                        struct zcl_command_input_descriptor *out)
 {
-    if (!strcmp(spec->path, "fleet.steer.evidence") && !strcmp(key, "owner_receipt")) {
+    if ((!strcmp(spec->path, "fleet.steer.evidence") && !strcmp(key, "owner_receipt")) ||
+        (!strcmp(spec->path, "discover.validate") && !strcmp(key, "example"))) {
         out->type = JSON_OBJ; return true;
     }
     if ((!strcmp(spec->path, "app.library") && !strcmp(key, "datadir")) ||
@@ -1430,6 +1431,7 @@ static bool cr_descriptor_value_ok(const char *key,
         return cr_int_range(value, d->minimum, d->maximum);
     if (d->type == JSON_BOOL)
         return value->type == JSON_BOOL;
+    if (d->type == JSON_OBJ) return value->type == JSON_OBJ;
     if (d->type == JSON_ARR)
         return cr_descriptor_array_ok(value, d);
     return cr_default_string(key, value);

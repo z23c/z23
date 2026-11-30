@@ -637,6 +637,41 @@ static bool schema_document(struct json_value *doc,
         (output || schema_input_transport(doc, spec));
 }
 
+void zcl_native_handle_discover_validate(
+    const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    const char *path = json_get_str(json_get(request->input, "path"));
+    const struct json_value *example = json_get(request->input, "example");
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(catalog(), path ? path : "", NULL);
+    if (!spec || spec->mode == ZCL_COMMAND_MODE_BRANCH) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_INVALID, "UNKNOWN_PATH", "resolve", false, false,
+            "no such command path", "");
+        return;
+    }
+    char why[128], detail[ZCL_COMMAND_MAX_PATH + 512];
+    if (!zcl_command_registry_input_validate(spec, example, why, sizeof(why))) {
+        (void)zcl_command_registry_input_reject_detail(spec, why, detail, sizeof(detail));
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_INVALID, "INVALID_INPUT", "normalize", false, false,
+            detail, spec->path);
+        return;
+    }
+    if (json_write(example, NULL, 0) >= zcl_command_registry_input_budget_bytes(spec)) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_INVALID, "INVALID_INPUT", "normalize", false, false,
+            "example exceeds target input frame", spec->path);
+        return;
+    }
+    if (!json_push_kv_str(&reply->data, "path", spec->path) ||
+        !json_push_kv_bool(&reply->data, "valid", true) ||
+        !json_push_kv_str(&reply->data, "scope", "represented_transport_rules_only"))
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_INTERNAL, "RENDER_FAILED", "render", false, false,
+            "could not render validation result", "");
+}
+
 void zcl_native_handle_discover_schema(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
@@ -5530,8 +5565,10 @@ static int nc_main_standalone_preflight(const char *root_word,
 static bool nc_discover_renders_directly(const struct zcl_command_spec *spec)
 {
     return spec->layer == ZCL_COMMAND_LAYER_DISCOVER &&
-           strcmp(spec->path, "discover.wiki") != 0 &&
-           strcmp(spec->path, "discover.read") != 0;
+           (!strcmp(spec->path, "discover.help") ||
+            !strcmp(spec->path, "discover.search") ||
+            !strcmp(spec->path, "discover.describe") ||
+            !strcmp(spec->path, "discover.schema"));
 }
 
 /* Requests answered from the catalog alone: `--help` on a leaf, discovery

@@ -4,6 +4,7 @@ void zcl_native_bridge_command(const struct zcl_command_request *, struct zcl_co
 void zcl_native_handle_discover_help(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_discover_search(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_discover_describe(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_discover_validate(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_discover_schema(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_discover_wiki(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_discover_read(const struct zcl_command_request *, struct zcl_command_reply *);
