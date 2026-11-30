@@ -570,6 +570,71 @@ static void zc_summary_json(struct json_value *out,
     }
 }
 
+static bool zc_policy_gate(bool has_day, int64_t requested_day,
+                           bool owner_local, struct zcl_command_reply *reply,
+                           const char *zcode_dir, const struct zc_candidate *cand,
+                           struct vcs_service_book **book_out,
+                           enum vcs_policy_tier *tier_out, int64_t *day_out);
+
+/* JSON null is present but is not a selected day. Only an integer pins it. */
+static bool zc_parse_day(const struct zcl_command_request *request,
+                         struct zcl_command_reply *reply, bool *has_day,
+                         int64_t *selected_day)
+{
+    const struct json_value *day = json_get(request->input, "day");
+    if (day && day->type != JSON_INT) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                               ZCL_COMMAND_EXIT_INVALID, "INVALID_DAY",
+                               "normalize", false, false,
+                               "day must be an integer when provided", "day");
+        return false;
+    }
+    *has_day = day != NULL;
+    *selected_day = day ? json_get_int(day) : 0;
+    return true;
+}
+
+/* Use the commit gate without recording an event or changing the candidate. */
+static bool zc_plan_policy(struct zcl_command_reply *reply, const char *datadir,
+                           const struct zc_candidate *cand, bool has_day,
+                           int64_t selected_day,
+                           struct zcode_package_publish_plan_result_v1 *plan)
+{
+    char dir[4400];
+    int n = snprintf(dir, sizeof(dir), "%s/zcode", datadir);
+    if (n < 0 || (size_t)n >= sizeof(dir)) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+                               "DATADIR_TOO_LONG", "normalize", false, false,
+                               "datadir path too long", datadir);
+        return false;
+    }
+    struct zcl_command_reply result;
+    zcl_command_reply_init(&result, "zcl.zcode_publish_plan.v1");
+    struct vcs_service_book *book = NULL;
+    enum vcs_policy_tier tier;
+    int64_t policy_day;
+    bool allowed = zc_policy_gate(has_day, selected_day, false, &result,
+                                  dir, cand, &book, &tier, &policy_day);
+    vcs_service_book_free(book);
+    if (!allowed && strcmp(result.error.code, "PUBLISH_FREQUENCY_LIMIT") != 0) {
+        reply->status = result.status;
+        reply->exit_code = result.exit_code;
+        reply->error = result.error;
+        zcl_command_reply_free(&result);
+        return false;
+    }
+    if (!allowed) {
+        plan->ready_to_commit = false;
+        (void)snprintf(plan->readiness, sizeof(plan->readiness), "policy_refused");
+        (void)snprintf(plan->next_action, sizeof(plan->next_action),
+                       "Wait for the publisher's next allowance or change its tier.");
+        (void)json_push_kv_str(&reply->data, "policy_code", result.error.code);
+        (void)json_push_kv_str(&reply->data, "policy_evidence", result.error.evidence);
+    }
+    zcl_command_reply_free(&result);
+    return true;
+}
+
 /* ── zcode package publish plan ─────────────────────────────────────── */
 
 void zcl_native_handle_zcode_package_publish_plan(
@@ -578,6 +643,9 @@ void zcl_native_handle_zcode_package_publish_plan(
 {
     if (!request || !reply)
         return;
+    bool has_day;
+    int64_t selected_day;
+    if (!zc_parse_day(request, reply, &has_day, &selected_day)) return;
     const char *datadir = zc_datadir(request);
     if (!datadir) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
@@ -619,6 +687,11 @@ void zcl_native_handle_zcode_package_publish_plan(
                                false,
                                "the pure package view service refused the publication plan",
                                "zcode.package.publish.plan");
+        return;
+    }
+    if (plan.valid && plan.ready_to_commit && report.accept == VCS_PACKAGE_ACCEPT_OK &&
+        !zc_plan_policy(reply, datadir, &cand, has_day, selected_day, &plan)) {
+        zc_candidate_free(&cand);
         return;
     }
     (void)json_push_kv_str(&reply->data, "stage", plan.stage);
@@ -1103,9 +1176,8 @@ static void zc_commit_cleanup(struct zc_commit *c)
 
 static bool zc_commit_inputs(struct zc_commit *c)
 {
-    const struct json_value *day = json_get(c->request->input, "day");
-    c->has_day = day != NULL;
-    c->requested_day = day ? json_get_int(day) : 0;
+    if (!zc_parse_day(c->request, c->reply, &c->has_day, &c->requested_day))
+        return false;
     c->datadir = zc_datadir(c->request);
     if (!c->datadir) {
         zcl_command_reply_fail(c->reply, ZCL_COMMAND_STATUS_FAILED,

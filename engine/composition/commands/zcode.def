@@ -2589,11 +2589,13 @@ ZCL_COMMAND_READY_READ(
     "grammar, acceptance replay against "
     "persisted releases, chunk hashes), or `valid:true` with a plan_token "
     "(the release id — correlation only; commit re-validates). Nothing is "
-    "persisted; `chunks_checked` says whether source bytes were read.",
+    "persisted; `chunks_checked` says whether source bytes were read. A full "
+    "valid fresh candidate checks the current publish quota without recording "
+    "usage; `day` pins the ISO-week window. Commit rechecks the policy.",
     ZCL_COMMAND_LIST_BUDGET,
     "zcode,package,publish,plan,validate,release,manifest,recipe,license",
     "zcl.zcode_publish_plan.input.v1", "zcl.zcode_publish_plan.v1",
-    "release_hex,manifest_hex,manifest_file,manifest_sha3,recipe_hex,recipe_file,recipe_sha3,dir,datadir", "",
+    "release_hex,manifest_hex,manifest_file,manifest_sha3,recipe_hex,recipe_file,recipe_sha3,dir,day,datadir", "",
     "z23 zcode package publish plan --input='{\"release_hex\":\"..\",\"manifest_hex\":\"..\",\"recipe_hex\":\"..\",\"dir\":\"/tmp/pkg\"}'",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
     ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,

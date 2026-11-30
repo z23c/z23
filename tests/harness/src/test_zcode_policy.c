@@ -1662,28 +1662,32 @@ static bool zpyf_release(struct vcs_package_release *r, uint8_t key_seed,
 
 /* Run zcode.package.publish.commit for one candidate at one day. The
  * release hex is malloc'd; the caller frees it. */
-static void zpyf_commit(struct zpy_cmd *c, const char *datadir,
-                        const struct zpyf_pkg *pkg,
-                        const struct vcs_package_release *release,
-                        const char *pkgdir, int64_t day)
+static void zpyf_command(struct zpy_cmd *c, const char *datadir,
+                         const struct zpyf_pkg *pkg,
+                         const struct vcs_package_release *release,
+                         const char *pkgdir, int64_t day,
+                         zcl_command_handler_fn handler)
 {
     uint8_t *rwire = NULL;
     size_t rwire_len = 0;
     char *release_hex = NULL;
-    if (vcs_package_release_serialize(release, &rwire, &rwire_len) ==
-        VCS_PACKAGE_RELEASE_OK)
+    if (vcs_package_release_serialize(release, &rwire, &rwire_len) == VCS_PACKAGE_RELEASE_OK)
         release_hex = zpyf_hex(rwire, rwire_len);
     free(rwire);
     zpy_cmd_init(c, datadir);
-    if (release_hex)
-        (void)json_push_kv_str(&c->input, "release_hex", release_hex);
+    if (release_hex) (void)json_push_kv_str(&c->input, "release_hex", release_hex);
     (void)json_push_kv_str(&c->input, "manifest_hex", pkg->manifest_hex);
     (void)json_push_kv_str(&c->input, "recipe_hex", pkg->recipe_hex);
     (void)json_push_kv_str(&c->input, "dir", pkgdir);
     (void)json_push_kv_int(&c->input, "day", day);
-    zcl_native_handle_zcode_package_publish_commit(&c->request, &c->reply);
+    handler(&c->request, &c->reply);
     free(release_hex);
 }
+
+#define zpyf_commit(c, d, p, r, dir, day) \
+    zpyf_command(c, d, p, r, dir, day, zcl_native_handle_zcode_package_publish_commit)
+#define zpyf_plan(c, d, p, r, dir, day) \
+    zpyf_command(c, d, p, r, dir, day, zcl_native_handle_zcode_package_publish_plan)
 
 struct zpyf_gate {
     uint8_t key_seed;
@@ -1717,15 +1721,52 @@ static int zpyf_gate_setup(struct zpyf_gate *g)
     return failures;
 }
 
+static int zpyf_bad_day(const char *datadir)
+{
+    int failures = 0;
+    const zcl_command_handler_fn handlers[] = {
+        zcl_native_handle_zcode_package_publish_plan,
+        zcl_native_handle_zcode_package_publish_commit,
+    };
+    for (size_t h = 0; h < sizeof(handlers) / sizeof(handlers[0]); h++) {
+        for (int kind = 0; kind < 2; kind++) {
+            struct zpy_cmd c;
+            struct json_value value;
+            zpy_cmd_init(&c, datadir);
+            json_init(&value);
+            if (kind == 0) json_set_null(&value);
+            else json_set_bool(&value, true);
+            (void)json_push_kv(&c.input, "day", &value);
+            handlers[h](&c.request, &c.reply);
+            ZPY_CHECK("gate: malformed day is refused before mutation",
+                      strcmp(c.reply.error.code, "INVALID_DAY") == 0 &&
+                      !c.reply.error.mutated);
+            json_free(&value);
+            zpy_cmd_free(&c);
+        }
+    }
+    return failures;
+}
+
 /* A new user's FIRST publish in the week commits; the reply carries
  * the policy block (tier new-user, 1 publish this week). */
 static int zpyf_gate_first_publish(struct zpyf_gate *g)
 {
     int failures = 0;
     snprintf(g->pkg1, sizeof(g->pkg1), "%s/pkg1", g->datadir);
+    failures += zpyf_bad_day(g->datadir);
     ZPY_CHECK("gate: candidate 1 builds",
               zpyf_make_pkg(&g->p1, g->pkg1, 1) &&
               zpyf_release(&g->r1, g->key_seed, 1, "zpy/ring1", &g->p1));
+    {
+        struct zpy_cmd c;
+        zpyf_plan(&c, g->datadir, &g->p1, &g->r1, g->pkg1, 20000);
+        ZPY_CHECK("gate: first plan is ready without consuming quota",
+                  json_get_bool(json_get(&c.reply.data, "valid")) &&
+                  json_get_bool(json_get(&c.reply.data, "ready_to_commit")) &&
+                  !c.reply.error.mutated);
+        zpy_cmd_free(&c);
+    }
     {
         struct zpy_cmd c;
         zpyf_commit(&c, g->datadir, &g->p1, &g->r1, g->pkg1, 20000);
@@ -1753,6 +1794,15 @@ static int zpyf_gate_duplicate(struct zpyf_gate *g)
     int failures = 0;
     {
         struct zpy_cmd c;
+        zpyf_plan(&c, g->datadir, &g->p1, &g->r1, g->pkg1, 20000);
+        ZPY_CHECK("gate: duplicate plan skips quota",
+                  json_get_bool(json_get(&c.reply.data, "valid")) &&
+                  json_get_bool(json_get(&c.reply.data, "ready_to_commit")) &&
+                  !json_get(&c.reply.data, "policy_code"));
+        zpy_cmd_free(&c);
+    }
+    {
+        struct zpy_cmd c;
         zpyf_commit(&c, g->datadir, &g->p1, &g->r1, g->pkg1, 20000);
         ZPY_CHECK("gate: recommit stays an idempotent duplicate (gate "
                   "skipped)",
@@ -1774,6 +1824,20 @@ static int zpyf_gate_second_rejected(struct zpyf_gate *g)
               zpyf_release(&g->r2, g->key_seed, 2, "zpy/ring2", &g->p2));
     {
         struct zpy_cmd c;
+        zpyf_plan(&c, g->datadir, &g->p2, &g->r2, g->pkg2, 20001);
+        const char *code = json_get_str(json_get(&c.reply.data, "policy_code"));
+        const char *evidence = json_get_str(json_get(&c.reply.data, "policy_evidence"));
+        ZPY_CHECK("gate: second plan remains valid but names quota refusal",
+                  json_get_bool(json_get(&c.reply.data, "valid")) &&
+                  !json_get_bool(json_get(&c.reply.data, "ready_to_commit")) &&
+                  json_get_str(json_get(&c.reply.data, "plan_token")) &&
+                  code && strcmp(code, "PUBLISH_FREQUENCY_LIMIT") == 0 &&
+                  evidence && strstr(evidence, "publish-frequency-limit") &&
+                  !c.reply.error.mutated);
+        zpy_cmd_free(&c);
+    }
+    {
+        struct zpy_cmd c;
         zpyf_commit(&c, g->datadir, &g->p2, &g->r2, g->pkg2, 20001);
         ZPY_CHECK("gate: the 2nd publish in a week names the rule",
                   strcmp(c.reply.error.code, "PUBLISH_FREQUENCY_LIMIT") ==
@@ -1791,6 +1855,15 @@ static int zpyf_gate_second_rejected(struct zpyf_gate *g)
 static int zpyf_gate_next_week(struct zpyf_gate *g)
 {
     int failures = 0;
+    {
+        struct zpy_cmd c;
+        zpyf_plan(&c, g->datadir, &g->p2, &g->r2, g->pkg2, 20007);
+        ZPY_CHECK("gate: next week plan is ready",
+                  json_get_bool(json_get(&c.reply.data, "valid")) &&
+                  json_get_bool(json_get(&c.reply.data, "ready_to_commit")) &&
+                  !c.reply.error.mutated);
+        zpy_cmd_free(&c);
+    }
     {
         struct zpy_cmd c;
         zpyf_commit(&c, g->datadir, &g->p2, &g->r2, g->pkg2, 20007);
