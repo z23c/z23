@@ -1,3 +1,5 @@
+<!-- Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. -->
+
 # Simulator
 
 This document describes the current deterministic simulator surface and the
@@ -202,14 +204,8 @@ ZCL_SIMNET_FUZZ_SEEDS=2000 make t ONLY=simnet_fuzz
 ZCL_SIMNET_FUZZ_SEED=0x51c0ffee5eed0001 make t ONLY=simnet_fuzz
 ```
 
-Run the normal compile and lint gates before shipping simulator edits:
-
-```bash
-make -j8 build-only
-make -j8 t ONLY=simnet
-make lint
-make check-doc-accuracy
-```
+Ship simulator edits through [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
+The focused group is `make t ONLY=simnet`.
 
 ### Algorithmic-cost measurement (`simnet_perf`)
 
