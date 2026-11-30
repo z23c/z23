@@ -213,6 +213,5 @@ also participate in `test_read_leaf_no_datadir_write`.
 - ZC23 issuance stays simulation-only.
 - No global moderation authority; shop curation rides the per-node
   moderation layer (already shipped).
-- Defensive rules: AR lifecycle, LOG_FAIL, zcl_malloc, error bodies on
-  every native handler.
-- Every slice: focused tests + `make lint` + pre-push CI before push.
+- Defensive rules: AR lifecycle, LOG_FAIL, zcl_malloc, error bodies on every native handler.
+- Land each slice through [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
