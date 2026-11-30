@@ -298,16 +298,15 @@ the exact-symbol expert override.
 ## Acceptance gates and remaining blockers
 
 The safe quick- and standard-profile development loops are shipped. Proof is
-`make zcode-development-acceptance` (including the twelve-task benchmark and
-fresh-workspace invariants), `make lint`, `make zcode-package-asan` (ASan+UBSan
-with no suppressions over isolated base/SHA3/codec and every ZCODE lifecycle
-group, including `test_zcode_package_dev`), the strict uncached suite, the
-release whole-program LTO build, `make ci-reproducible` and `make repro-verify`
-(two builds from deliberately different absolute paths, byte-identical). The
-generic `make t-asan ONLY=zcode_package_dev` does not reach tests: the Sapling
-ADX assembly cannot allocate registers under that profile's
-`-fno-omit-frame-pointer`, so the ZCODE sanitizer posture uses
-`-fomit-frame-pointer -O2` for the monolith.
+`make zcode-development-acceptance` (twelve-task benchmark and fresh-workspace
+invariants), `make zcode-package-asan` (ASan+UBSan, no suppressions, over
+isolated base/SHA3/codec and every ZCODE lifecycle group, including
+`test_zcode_package_dev`), the strict uncached suite, the release
+whole-program LTO build, `make ci-reproducible`, and `make repro-verify`
+(two builds from different absolute paths, byte-identical). Land through
+[`../THE_Z23_WAY.md`](../THE_Z23_WAY.md). `make t-asan ONLY=zcode_package_dev`
+does not reach tests: Sapling ADX assembly cannot allocate registers under
+`-fno-omit-frame-pointer`, so the ZCODE sanitizer posture uses `-fomit-frame-pointer -O2` for the monolith.
 
 The standard profile composes two exact existing package actions and requires
 a clean warning-fatal ASan+UBSan result in both canonical package receipts: the
