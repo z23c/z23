@@ -140,6 +140,44 @@ static bool cik_rx_next(const regex_t *rx, const char *s, regmatch_t *m)
     return false;
 }
 
+static bool cik_json_writer_name(const char *hit, size_t n)
+{
+    static const char *const names[] = {
+        "json_push_kv_str", "json_push_kv_int", "json_push_kv_int_or_null",
+        "json_push_kv_real", "json_push_kv_bool"
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (strlen(names[i]) == n && memcmp(hit, names[i], n) == 0)
+            return true;
+    return false;
+}
+
+static bool cik_address_argument(const char *p, const char *end)
+{
+    while (p < end && *p == ' ')
+        p++;
+    if (p == end || *p++ != '&')
+        return false;
+    while (p < end && *p == ' ')
+        p++;
+    if (p == end || !cik_isid_start(*p++))
+        return false;
+    while (p < end && cik_isid(*p))
+        p++;
+    while (p < end && *p == ' ')
+        p++;
+    return p < end && *p == ',';
+}
+
+/* These JSON calls write a key to the addressed object; they do not read
+ * that key from the request. Leave all other calls conservative. */
+static bool cik_json_writer(const char *hit, size_t n)
+{
+    const char *open = memchr(hit, '(', n);
+    return open && cik_json_writer_name(hit, (size_t)(open - hit)) &&
+           cik_address_argument(open + 1, hit + n);
+}
+
 static void cik_scan_accessors(struct cik_index *x, struct cik_fn *fn,
                                const char *body, const char *code)
 {
@@ -158,7 +196,8 @@ static void cik_scan_accessors(struct cik_index *x, struct cik_fn *fn,
         const char *hit = body + m.rm_so;
         size_t n = (size_t)(m.rm_eo - m.rm_so);
         const char *q = memchr(hit, '"', n);
-        cik_add_key(x, fn, q + 1, (size_t)(hit + n - q) - 2);
+        if (!cik_json_writer(hit, n))
+            cik_add_key(x, fn, q + 1, (size_t)(hit + n - q) - 2);
         body += m.rm_eo;
     }
     regfree(&rx);

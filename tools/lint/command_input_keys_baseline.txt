@@ -23,19 +23,15 @@ app.library version           # Personalization derives this from the verified s
 app.library expected_head     # Personalization derives this from the verified selection; this is not a library input.
 app.messaging.read confirm    # awn_run() (engine/controllers/src/app_write_native_handlers.c) reads confirm only under `leaf->plan_commit`; the message-read leaf sets .plan_commit = false, so the read is dead here. The ZNAM write leaves that DO set it all declare confirm.
 zcode.leaderboard.all day     # zl_leaderboard() (tools/command/native_zcode_leaderboard_command.c) reads day to pin "today" for the period window; the all-time period's window is unbounded, so day cannot move this leaf's answer. daily/weekly/monthly share the function and declare day.
-zcode.network.providers kind  # handler injects fixed kind=provider into a private RPC object; kind is never read from request->input.
-zcode.network.publish operation # handler injects fixed operation=publish into a private RPC object; operation is never read from request->input.
 app.presentation.publication-status root # handler injects package_root as root into its private package-show request; request->input never reaches the nested handler.
 app.presentation.publication-status datadir # nested package-show reads datadir only from the private object; publication-status replaces request->input before that call.
 app.presentation.publication-status operation # package-status discovery injects operation into a private RPC object; request->input never reaches that helper.
 app.presentation.release-confirm details # release confirmation injects details=true into its private work-status request so it can reverify the exact proof; request->input never reaches that nested object.
 story.focus details # story focus injects details=true into its private work-status request so roots and context identity can be reverified; request->input never reaches the nested object.
-story.focus symbol # story focus passes its reverified exact context identifier into a private code change-plan request; request->input never reaches the nested object.
 story.show details # story show injects details=true into its private work-status request so every projected relation has reverified roots; request->input never reaches that nested object.
 story.why details # story why injects details=true into its private work-status request so every causal link has reverified roots; request->input never reaches that nested object.
 story.diff work # story diff injects each separately declared before/after selector as work into two private work-status requests; request->input never reaches either nested work key.
 story.diff details # story diff injects details=true into both private work-status requests so changed evidence remains root-visible; request->input never reaches either nested object.
-zcode.science.fetch kind      # pointer resolver reads its private RPC selector built by fetch; request->input never reaches that helper.
 dev.agent.worker attempt    # worker sub-dispatches fixed claim inputs to dev.agent.queue; request->input never reaches the nested attempt key.
 dev.agent.worker priority  # worker sub-dispatches fixed claim inputs to dev.agent.queue; request->input never reaches the nested priority key.
 dev.agent.worker json       # worker sub-dispatches a fixed status+json object to dev.agent.queue; request->input never reaches the nested json key.
@@ -44,9 +40,6 @@ dev.agent.worker engine     # worker sub-dispatches fixed claim inputs to dev.ag
 dev.agent.worker body       # worker injects its own fixed result body into a private dev.agent.mail post; request->input never reaches that nested object.
 dev.agent.worker since      # dev.agent.mail reads since only on the pull branch; the worker only posts, so the read is dead here.
 dev.agent.worker cursor     # dev.agent.mail reads cursor only on pull; worker posts a fresh fixed mail object without cursor.
-dev.agent.worker to        # fleet.steer.presence injects to=* into a private dev.agent.mail post; request->input never reaches that nested key.
-dev.agent.worker kind      # fleet.steer.presence injects kind=note into a private dev.agent.mail post; request->input never reaches that nested key.
-dev.agent.worker ref       # fleet.steer.presence injects ref presence-<role> into a private dev.agent.mail post; request->input never reaches that nested key.
 fleet.wiki.history after # The shared list projector reads this key only on the oldest_first branch, which only fleet.board.list requests by forwarding after; never wiki history.
 fleet.wiki.history before_created_at # The shared list projector reads this key only for the fleet.board.list keyset branch, never wiki history.
 fleet.wiki.history before_id # The shared list projector reads this key only for the fleet.board.list keyset branch, never wiki history.
@@ -58,16 +51,9 @@ fleet.steer.grant priority # grant revoke sub-dispatches a fixed cancel+name obj
 fleet.steer.grant json      # grant revoke sub-dispatches a fixed cancel+name object to dev.agent.queue; request->input never reaches the nested json key.
 fleet.steer.grant engine   # grant revoke sub-dispatches a fixed cancel+name object to dev.agent.queue; engine is read only on the post branch.
 fleet.steer.grant terminate # grant revoke injects terminate only into its private cancel object when the stored grant scopes name it; request->input never reaches that nested key.
-fleet.steer.presence action # posts a fixed private object to dev.agent.mail in process; request->input never reaches that nested action key.
-fleet.steer.presence to # posts a fixed private object to dev.agent.mail in process; request->input never reaches that nested to key.
-fleet.steer.presence kind # posts a fixed private object to dev.agent.mail in process; request->input never reaches that nested kind key.
-fleet.steer.presence ref # posts a fixed private object to dev.agent.mail in process; request->input never reaches that nested ref key.
 fleet.steer.presence body # posts a fixed private object to dev.agent.mail in process; request->input never reaches that nested body key.
 fleet.steer.presence since # posts a fixed private object to dev.agent.mail in process; request->input never reaches that nested since key.
 fleet.steer.presence cursor # posts a fixed private object to dev.agent.mail in process; request->input never reaches that nested cursor key.
-zcode.science.fetch namespace # pointer resolver reads its private RPC selector built by fetch; request->input never reaches that helper.
-zcode.science.fetch semantic_root # pointer resolver reads its private RPC selector built by fetch; request->input never reaches that helper.
-zcode.science.fetch transport_root # provider discovery reads its private RPC selector built by fetch; request->input never reaches that helper.
 zcode.science.fetch board # the records board arm lives in the nested handler; fetch builds its own private records selector and request->input never reaches that arm.
 zcode.science.publish mode    # discovery helper reads its private RPC object built by publish; request->input never reaches that helper.
 zcode.science.publish kind    # discovery helper reads its private RPC object built by publish; request->input never reaches that helper.
@@ -77,25 +63,14 @@ zcode.science.publish transport_root # discovery helper reads its private RPC ob
 zcode.science.publish sequence # discovery helper reads its private RPC object built by publish; request->input never reaches that helper.
 zcode.science.publish not_before # discovery helper reads its private RPC object built by publish; request->input never reaches that helper.
 zcode.science.publish expiry  # discovery helper reads its private RPC object built by publish; request->input never reaches that helper.
-zcode.science.publish plan_token # discovery helper reads its private RPC object built by publish; request->input never reaches that helper.
 zcode.science.publish operation # discovery helper injects operation into its private RPC object; request->input never reaches that helper.
 zcode.package.source.reproduce day # nested package fetch reads this only from the private fetch object; reproduce does not copy request->input day into that object.
 zcode.package.source.reproduce maximum_bytes # reproduce injects the fixed source-carrier ceiling into its private package-fetch request; request->input never reaches that helper.
 zcode.package.source.reproduce name # nested package fetch reads this only from the private fetch object; reproduce copies root, not a local library name, into that object.
 zcode.package.fetch board # the records board arm lives in the nested handler; fetch builds its own private records selector and request->input never reaches that arm.
 zcode.package.source.reproduce board # the records board arm lives in the nested handler; reproduce builds its own private records selector and request->input never reaches that arm.
-metaverse.space.plan delegation_wire # delegation authorization serializes a private RPC object; request->input never reaches that helper.
-metaverse.space.commit delegation_wire # delegation authorization serializes a private RPC object; request->input never reaches that helper.
-metaverse.space.show delegation_wire # delegation authorization serializes a private RPC object; request->input never reaches that helper.
-metaverse.space.status delegation_wire # identity readiness serializes the loaded public delegation into a private chain-authorization RPC object; request->input never reaches that helper.
 metaverse.space.status operation # status injects operation=records into private local-projection RPC selectors; request->input never reaches that helper.
-metaverse.space.publish delegation_wire # delegation authorization serializes a private RPC object; request->input never reaches that helper.
-metaverse.space.discover delegation_wire # delegation authorization serializes a private RPC object; request->input never reaches that helper.
-metaverse.space.discover lookup_id # bounded discovery creates this private lookup capability after begin; request->input never reaches it.
-metaverse.space.discover owner_token # bounded discovery creates this private owner capability after begin; request->input never reaches it.
 metaverse.space.discover board # the records board arm lives in the nested handler; discover builds its own private records selector and request->input never reaches that arm.
-metaverse.space.scout.run delegation_wire # observer/manifest chain checks serialize private public delegation RPC objects; request->input never reaches them.
-metaverse.space.scout.show delegation_wire # current observer chain status serializes a private public delegation RPC object; request->input never reaches it.
 metaverse.space.publish mode # DHT publication reads its private plan/commit RPC object; request->input never reaches that helper.
 metaverse.space.publish kind # DHT publication reads its private plan/commit RPC object; request->input never reaches that helper.
 metaverse.space.publish namespace # DHT publication reads its private plan/commit RPC object; request->input never reaches that helper.
@@ -104,7 +79,6 @@ metaverse.space.publish transport_root # DHT publication reads its private plan/
 metaverse.space.publish sequence # DHT publication reads its private plan/commit RPC object; request->input never reaches that helper.
 metaverse.space.publish not_before # DHT publication reads its private plan/commit RPC object; request->input never reaches that helper.
 metaverse.space.publish expiry # DHT publication reads its private plan/commit RPC object; request->input never reaches that helper.
-metaverse.space.publish plan_token # DHT publication reads its private plan/commit RPC object; request->input never reaches that helper.
 metaverse.space.publish operation # DHT publication injects operation into its private RPC object; request->input never reaches that helper.
 zcode.work.start mode # work start injects this into its private canonical improve-plan request; request->input never reaches the nested planner.
 zcode.work.start dependency_lock_hex # work start derives this from package preparation for its private improve-plan request; request->input never reaches the nested planner.
@@ -177,8 +151,6 @@ zcode.work.accept source_root # work accept reloads the latest canonical candida
 zcode.work.accept action_id # work accept reloads the latest signed receipt action for private evidence/promotion calls; request->input never reaches it.
 zcode.workspace.manifest.plan signature # the shared manifest parser reads this only when the caller passes commit=true; plan fixes commit=false and rejects signature before that branch.
 dev.drive job_root # drive derives this from the SHA3-sealed cycle before privately invoking the existing publication-status verifier; request->input never reaches it.
-app.presentation.publication-status namespace # the model reads this only from the node's internal signed-record projection; request->input never reaches it.
-app.presentation.publication-status semantic_root # the model reads this only from the node's internal signed pointer projection; request->input never reaches it.
 zcode.task.board board  # handler injects fixed board=true into a private records request and forwards that object; zcode.task.board declares only datadir, so the kernel rejects board from an operator and request->input never reaches the nested read.
 dev.agent.receive since     # the receiver builds its own pull object {action,since,kind} for dev.agent.mail with since taken from its own intake cursor file (0 when none); request->input never reaches that nested since key.
 dev.agent.receive cursor    # receiver builds fresh fixed mail post or pull objects; neither forwards caller input or supplies cursor.
@@ -190,7 +162,6 @@ dev.agent.receive engine    # the receiver sub-dispatches fixed post and status 
 lab.promote interface   # the handler writes interface=2 into the plugin.pack input it composes; request->input never supplies it.
 dev.fleet.job argv # fj_job_invoke validates the privately constructed dev.loop.job input; the argv key is synthesized from the fixed task and never read from the fleet request.
 plugin.publish mode # announce calls zcl_native_zcode_publish_record, which writes mode=commit on its private plan/commit object; the network publish commit branch reads mode there and plugin.publish request->input never reaches that object.
-plugin.publish plan_token # announce calls zcl_native_zcode_publish_record, which copies the issued plan token into its private commit object; the network publish commit branch reads plan_token there and plugin.publish request->input never reaches that object.
 plugin.publish kind # announce passes kind as an argument into zcl_native_zcode_publish_record's private RPC object; the network publish branch reads kind there and plugin.publish request->input never reaches that object.
 plugin.publish namespace # announce passes the fixed zclassic23.plugin namespace into zcl_native_zcode_publish_record's private RPC object; the network publish branch reads namespace there and plugin.publish request->input never reaches that object.
 plugin.publish semantic_root # announce passes the package root as semantic_root into zcl_native_zcode_publish_record's private RPC object; the network publish branch reads semantic_root there and plugin.publish request->input never reaches that object.
@@ -201,7 +172,6 @@ plugin.publish expiry # announce passes the fixed record window as expiry into z
 plugin.publish operation # zcl_native_zcode_publish_record's private RPC path injects operation=publish; the network publish branch reads operation there and plugin.publish request->input never reaches that object.
 plugin.fetch board # psw_fetch_route builds a private provider selector and never sets board; the records board arm in zcl_native_zcode_records_local reads board only on that nested selector, and plugin.fetch request->input never reaches it.
 plugin.reproduce cases # pr_lab_input writes the fixed fetched cases.json path into a private lab.promote input; the reproduce request has no caller cases key.
-plugin.reproduce manifest # pr_next_install constructs a private install input from the verified fetched manifest path; a caller manifest key never reaches plugin.reproduce.
 plugin.reproduce interface # lab.promote forces interface=2 into its private plugin.pack input; no reproduce request key reaches that nested input.
 plugin.reproduce cap # pr_lab_input derives the private capability array only from the verified signed manifest; a caller cap key never reaches lab.promote.
 dev.fleet.start after # fs_native_list sub-dispatches fixed fleet.board.list objects; after is never built by it and never read from the dev.fleet.start request.

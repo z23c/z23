@@ -46,6 +46,24 @@ static const char k_cks_handlers[] =
     "    if (a && strcmp(a, \"onchain\") == 0)\n"
     "        return 0;\n"
     "    return cks_helper(request);\n"
+    "}\n"
+    "int h_output(struct request *request)\n"
+    "{\n"
+    "    struct json_value input;\n"
+    "    json_push_kv_str(&input, \"name\", \"value\");\n"
+    "    return 0;\n"
+    "}\n"
+    "int h_mixed(struct request *request)\n"
+    "{\n"
+    "    const struct json_value *in = request->input;\n"
+    "    struct json_value input;\n"
+    "    json_push_kv_str(&input, \"name\", \"value\");\n"
+    "    return json_get(in, \"missing\") != 0;\n"
+    "}\n"
+    "int h_other(struct request *request)\n"
+    "{\n"
+    "    struct json_value input;\n"
+    "    return custom_read(&input, \"missing\") != 0;\n"
     "}\n";
 
 struct cks_case {
@@ -62,11 +80,17 @@ enum { CKS_F_NONE, CKS_F_CHMOD, CKS_F_DIR, CKS_F_ABSENT };
 
 static const struct cks_case k_cks_cases[] = {
     { "clean", CKS_A, "", "FAIL", "0", "1", 22, 0,
-      "PASS (1 leaf handler(s) resolved over 6 function(s); every key they"
+      "PASS (1 leaf handler(s) resolved over 9 function(s); every key they"
       " read is declared; 0 leaf(s) on a shared dispatcher not attributable;"
       " 1 declared-but-unread", NULL, CKS_F_NONE },
     { "undeclared", CKS_NOD, "", "FAIL", "0", "1", 22, 1,
       "reads \"delta\" (handler h_alpha)", NULL, CKS_F_NONE },
+    { "output object", "p.out|S|O|||h_output", "", "FAIL", "0", "1", 22, 0,
+      "PASS (1 leaf handler(s)", NULL, CKS_F_NONE },
+    { "output and request read", "p.mix|S|O|||h_mixed", "", "FAIL", "0", "1", 22, 1,
+      "reads \"missing\" (handler h_mixed)", NULL, CKS_F_NONE },
+    { "other address call", "p.other|S|O|||h_other", "", "FAIL", "0", "1", 22, 1,
+      "reads \"missing\" (handler h_other)", NULL, CKS_F_NONE },
     { "pinned", CKS_NOD, "p.a delta  # reason\n", "FAIL", "0", "1", 22, 0,
       "; 1 grandfathered;", NULL, CKS_F_NONE },
     { "stale pin", CKS_A, "p.a zzz\n", "FAIL", "0", "1", 22, 1,
