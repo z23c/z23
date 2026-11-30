@@ -32,9 +32,8 @@ Call each with the Agent tool as `z23-fleet:<agent>` and pass the card, the
    or `REJECT` with required fixes: one repair round (steps 3 to 5 on the
    delta); a second failure stops the card.
 
-Hand back: `git -C LANE bundle create BUNDLE BASE..COMMIT`, the commit id, the
-quoted acceptance result line and the review verdict. Never push; land an
-accepted card through `z23-dev-fleet`.
+Hand back: `git -C LANE bundle create BUNDLE BASE..COMMIT`, the commit id, the quoted acceptance result line and the review verdict. Never push.
+Land an accepted card through [`docs/THE_Z23_WAY.md`](../../../../docs/THE_Z23_WAY.md); operator commands stay in `z23-dev-fleet`.
 
 ## Stop rules
 
