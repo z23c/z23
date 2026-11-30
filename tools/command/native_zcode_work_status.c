@@ -242,7 +242,7 @@ static const char *zwork_status_next_action(
         facts->review_pending ? "Review the exact candidate evidence." :
         facts->proof_in_flight &&
             strcmp(proof->async_proof_state, "REQUESTED") == 0
-            ? "Run zcode work toolchain here and on the proving node; independent compile evidence needs the same capsule_root." :
+            ? "Run metaverse build worker list against the admitting datadir; check eligible workers and compare zcode work toolchain capsule_root on the proving node." :
               "Keep thinking while the missing proof arrives.";
 }
 
@@ -270,7 +270,7 @@ static const char *zwork_status_evidence_risk(
 {
     if (facts->compile_required && !proof->facts.compile_satisfied)
         return strcmp(proof->async_proof_state, "REQUESTED") == 0
-            ? "independent compile evidence is still REQUESTED; run zcode work toolchain on this node and the proving node so capsule_root matches"
+            ? "independent compile evidence is REQUESTED; required compile evidence is not satisfied"
             : "required compile or matching-build evidence is pending";
     if (facts->test_required && !proof->facts.test_satisfied)
         return "required candidate behavior evidence is pending";

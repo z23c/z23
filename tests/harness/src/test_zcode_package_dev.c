@@ -6374,7 +6374,7 @@ static int zpd_test_admitted_single_interpretation(void)
                                             "async_proof_state")),
                       "REQUESTED") == 0);
         ASSERT(strcmp(json_get_str(json_get(&reply.data, "next_action")),
-                      "Run zcode work toolchain here and on the proving node; independent compile evidence needs the same capsule_root.") == 0);
+                      "Run metaverse build worker list against the admitting datadir; check eligible workers and compare zcode work toolchain capsule_root on the proving node.") == 0);
         zcl_command_reply_free(&reply); json_free(&input);
 
 #if !defined(_WIN32)
