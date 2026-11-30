@@ -136,6 +136,39 @@ static int test_line_format(void)
     return failures;
 }
 
+static int test_posture_known_before_accrual(void)
+{
+    int failures = 0;
+    TEST("soak_attestation: unknown posture cannot accrue a healthy sample") {
+        struct agent_security_posture posture = {0};
+        char line[1024];
+        snprintf(posture.status, sizeof(posture.status), "posture_unavailable_busy");
+        ASSERT(soak_attestation_test_posture_line(&posture, true, line, sizeof(line)) > 0);
+        ASSERT(strstr(line, "\"security_review_required\":false") != NULL);
+        ASSERT(strstr(line, "\"security_posture_ok\":false") != NULL);
+        ASSERT(strstr(line, "\"window_eligible\":false") != NULL);
+        ASSERT(strstr(line, "\"degraded_reason\":\"posture_unavailable_busy\"") != NULL);
+        snprintf(posture.status, sizeof(posture.status), "db_maintenance_in_progress");
+        ASSERT(soak_attestation_test_posture_line(&posture, true, line, sizeof(line)) > 0);
+        ASSERT(strstr(line, "\"security_posture_ok\":false") != NULL);
+        ASSERT(strstr(line, "\"window_eligible\":false") != NULL);
+        snprintf(posture.status, sizeof(posture.status), "future_unknown_status");
+        ASSERT(soak_attestation_test_posture_line(&posture, true, line, sizeof(line)) > 0);
+        ASSERT(strstr(line, "\"security_posture_ok\":false") != NULL);
+        snprintf(posture.status, sizeof(posture.status), "ok");
+        ASSERT(soak_attestation_test_posture_line(&posture, true, line, sizeof(line)) > 0);
+        ASSERT(strstr(line, "\"security_posture_ok\":true") != NULL);
+        ASSERT(strstr(line, "\"window_eligible\":true") != NULL);
+        posture.review_required = true;
+        ASSERT(soak_attestation_test_posture_line(&posture, true, line, sizeof(line)) > 0);
+        ASSERT(strstr(line, "\"security_review_required\":true") != NULL);
+        ASSERT(strstr(line, "\"security_posture_ok\":false") != NULL);
+        ASSERT(strstr(line, "\"window_eligible\":false") != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_security_posture_breaks_window(void)
 {
     int failures = 0;
@@ -852,6 +885,7 @@ int test_soak_attestation(void)
 {
     int failures = 0;
     failures += test_line_format();
+    failures += test_posture_known_before_accrual();
     failures += test_security_posture_breaks_window();
     failures += test_rotation();
     failures += test_rotation_refusal();

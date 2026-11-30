@@ -200,6 +200,14 @@ static enum soak_tick_prepared soak_tick_preflight(void)
     return SOAK_TICK_READY;
 }
 
+static void soak_apply_posture(struct soak_tick_sample *s)
+{
+    s->security_ok = agent_security_posture_status_ready(s->security.status, false) &&
+                     agent_security_posture_allows_public_serving(&s->security);
+    s->healthy = s->snap.healthy && s->security_ok;
+    s->window_eligible = s->healthy && s->security_ok;
+}
+
 /* Health snapshot — safe to call outside the lock (node_health_collect is
  * reentrant; g_soak.lock must not be held here because the health path
  * itself may take csr->lock THEN coins_kv, and g_soak.lock is unrelated). */
@@ -210,10 +218,7 @@ static void soak_collect_tick_sample(struct soak_tick_sample *s)
     agent_security_posture_collect(&s->security, NULL);
 
     s->ts_now      = (int64_t)platform_time_wall_time_t();
-    s->security_ok =
-        agent_security_posture_allows_public_serving(&s->security);
-    s->healthy         = s->snap.healthy && s->security_ok;
-    s->window_eligible = s->healthy && s->security_ok;
+    soak_apply_posture(s);
 }
 
 /* Escape the degraded_reason into a JSON-safe buffer.
@@ -263,6 +268,20 @@ static int soak_format_attestation_line(char *line, size_t line_sz,
         commit ? commit : "unknown",
         (long long)s->snap.uptime_seconds);
 }
+
+#ifdef ZCL_TESTING
+int soak_attestation_test_posture_line(const struct agent_security_posture *posture,
+                                       bool healthy, char *line, size_t line_size)
+{
+    if (!posture || !line || !line_size)
+        LOG_RETURN(-1, "soak_attest", "test posture projection requires valid inputs");
+    struct soak_tick_sample s = {0};
+    s.snap.healthy = healthy;
+    s.security = *posture;
+    soak_apply_posture(&s);
+    return soak_format_attestation_line(line, line_size, &s, "", "fixture", "fixture");
+}
+#endif
 
 /* Called with g_soak.lock held when a line could not be written: bump the
  * failure-streak latch and the write_failures counter. */

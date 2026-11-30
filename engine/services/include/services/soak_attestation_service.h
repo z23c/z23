@@ -24,9 +24,11 @@
 #define ZCL_SOAK_ATTESTATION_SERVICE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct json_value;
+struct agent_security_posture;
 
 /* Maximum file size before rotation (50 MB). */
 #define SOAK_ATTESTATION_ROTATE_BYTES  (50 * 1024 * 1024)
@@ -47,5 +49,10 @@ bool soak_dump_state_json(struct json_value *out, const char *key);
 
 /* Reset global state for tests only. */
 void soak_attestation_reset_for_test(void);
+
+#ifdef ZCL_TESTING
+int soak_attestation_test_posture_line(const struct agent_security_posture *posture,
+                                       bool healthy, char *line, size_t line_size);
+#endif
 
 #endif /* ZCL_SOAK_ATTESTATION_SERVICE_H */
