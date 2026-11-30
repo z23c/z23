@@ -3,6 +3,7 @@
 # Ironwood testnet and wallet qualification
 
 Start here for the proposed public wallet trial and the evidence from its private rehearsals. Beta16 public discovery and a confirmed wallet migration remain open. The standalone test chain starts at genesis with disposable funds.
+For the operator workflow and current trial blockers, see the [public trial guide](IRONWOOD_PUBLIC_TRIAL.md).
 
 ## Public wallet trial requirements
 
