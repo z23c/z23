@@ -27,12 +27,9 @@ in [AGENTS.md](../AGENTS.md).
 
 ## What Z23 is
 
-Z23 is a public ZClassic full node in one self-contained C23 binary: it
-validates the chain bit-for-bit like `zclassicd`, joins P2P, holds wallet state
-and can serve over embedded Tor. Its optional Commons publishes, fetches,
-builds and reproduces content-addressed packages with no central registry.
-North Star: software made for you, not imposed on you, with exact source
-identity and independent reproduction.
+[`../AGENTS.md`](../AGENTS.md) names the product. North Star: software made
+for you, not imposed on you, with exact source identity and independent
+reproduction. This page is the one loop: lane, brief, verify, review, land.
 
 ## Ambition
 
