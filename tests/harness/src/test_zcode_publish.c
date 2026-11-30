@@ -2984,9 +2984,9 @@ static int zp_registry_validator_real(const char *dd,
     (void)json_push_kv_str(&c.input, "recipe_hex", g_zp_recipe_hex);
     (void)json_push_kv_int(&c.input, "day", 20100);
     why[0] = 0;
-    ZP_CHECK("registry: plan refuses day (it reads none)",
-             plan && !zcl_command_registry_input_validate(plan, &c.input,
-                                                          why, why_size));
+    ZP_CHECK("registry: plan accepts the policy day",
+             plan && zcl_command_registry_input_validate(plan, &c.input,
+                                                         why, why_size));
     ZP_CHECK("registry: commit accepts day (it reads it)",
              commit && zcl_command_registry_input_validate(commit, &c.input,
                                                            why, why_size));
