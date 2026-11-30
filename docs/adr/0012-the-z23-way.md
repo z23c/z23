@@ -1,3 +1,5 @@
+<!-- Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. -->
+
 # ADR-0012: The Z23 way
 
 - **Status:** Accepted 2026-10-22.
@@ -35,25 +37,12 @@ loop, and a budget for work about the work.
 
 ## Consequences
 
-For every agent (Claude, Codex, humans):
-
-- Land through `dev land submit`; never push `main`. A refused push is the
-  hook working, not a fault to route around.
-- Do not commit regenerated docs expecting them to be compared later; run
-  the make targets and read `build/gen/`. The landing queue folds
-  and amends nothing: a stale generated doc fails the proof naming its make
-  target.
-- Use `make check ONLY=<exact ids>` while editing, and run the full lint
-  once, in the land proof, rather than before every commit. Lane lint is
-  feedback, not a gate.
-- Take work from the NOW list, claim it through the `dev.agent` registry,
-  and link volunteer slices from `cards.jsonl` to a NOW item.
-- Put lab code under `cognition/` and tests under the room they test.
-- A tooling commit states the `meta_share_7d` effect it expects and what it
-  measured. A new `.def` table ships with the deletion of at least two
-  hand-kept lists it replaces.
-- The legacy bash lander, its queue binary and its unit are removed; the
-  native driver is the only lander.
-
-Enforcement of the meta budget stays advisory unless the share remains over
-target for two consecutive weeks.
+Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Procedure is
+[`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time.
+The decision table above is the record. A refused `main` push is the hook
+working. The landing queue folds and amends nothing. The legacy bash
+lander, its queue binary, and its unit are removed; the native driver is
+the only lander. Meta-budget enforcement stays advisory unless the share
+remains over target for two consecutive weeks.
