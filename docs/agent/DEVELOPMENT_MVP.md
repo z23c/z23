@@ -128,6 +128,5 @@ reviewer saw only the uncommitted change on its parent commit. Scores come from
    *Baseline* table or a row beneath it.
 3. Change the status only when the threshold is met as written. A threshold is
    changed only by an owner decision recorded in this file with its date.
-4. No gate is relaxed to move a number: tests, the mutation check, the required
-   non-author review and the landing proof remain required. Follow the current
-   owner contract for review count; record workflow changes with new measurements.
+4. No gate is relaxed to move a number. Tests, review, and landing stay as
+   [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md) states; record a workflow change with a new measurement.
