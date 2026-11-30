@@ -824,8 +824,7 @@ Future developers make one coherent feature slice:
    new wire family.
 6. Update this grouped index only when a family or safety posture changes; do
    not duplicate the detailed machine catalog here.
-7. Run `make t-fast ONLY=test_api`, the referenced transaction test group,
-   `make transaction-lab-check`, `make lint`, and the normal build/test gates.
+7. Prove the slice with `make t-fast ONLY=test_api`, its transaction group, and `make transaction-lab-check`, then land through [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
 
 <!-- claim: symbol-present app.transaction-types.list engine/composition/commands/apps.def -->
 <!-- claim: symbol-present app.transaction-types.show engine/composition/commands/apps.def -->
