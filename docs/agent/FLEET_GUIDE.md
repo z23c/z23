@@ -255,15 +255,11 @@ you would not publish.
 
 ## 6. The loop
 
-The one loop is [THE_Z23_WAY.md](../THE_Z23_WAY.md): lane, brief, verify,
-review, land. Procedure is one section of
-[DEVELOPING.md](../dev/DEVELOPING.md). Search the wiki before editing.
-Join, mail, and the wiki are the sections above. Find the sanctioned
-worktree in the host's worktree registry before editing another checkout.
-Exact incantations: [COOKBOOK.md](../dev/COOKBOOK.md). The installed
-systemd unit and datadir
-may still carry an older product name; that is the installed name, not
-another product.
+Search the wiki before editing. Join, mail, and the wiki are the sections
+above. Find the sanctioned worktree in the host's worktree registry before
+editing another checkout. Exact incantations: [COOKBOOK.md](../dev/COOKBOOK.md).
+The installed systemd unit and datadir may still carry an older product name;
+that is the installed name, not another product.
 
 ## 7. Share development compute with any AI client
 
