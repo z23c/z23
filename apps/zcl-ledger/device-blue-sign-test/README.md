@@ -14,14 +14,14 @@ one-time touchscreen tap authorizes only this fixed test. `EXIT` returns to
 the Blue home screen. No ZCL transaction, Sapling spend, or payment can be
 signed by this app. Do not use the resulting address for funds.
 
-Build with the reviewed Blue SDK and an ISO C23 compiler:
+Build with the reviewed Blue SDK and LLVM Clang major 23:
 
 ```sh
 make -C apps/zcl-ledger/device-blue-sign-test \
   BOLOS_SDK=/path/to/blue-sdk \
   ARM_INCLUDE_DIR=/path/to/arm-none-eabi/include \
   GCCPATH=/path/to/toolchain/bin/ \
-  CLANGPATH=/path/to/clang/bin/
+  CLANGPATH=/path/to/llvm-23/bin/
 arm-none-eabi-objcopy -O binary --only-section=.text \
   apps/zcl-ledger/device-blue-sign-test/bin/app.elf /tmp/zcl-sign-test.bin
 sha256sum /tmp/zcl-sign-test.bin

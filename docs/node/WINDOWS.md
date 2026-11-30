@@ -6,19 +6,19 @@ Use this page to build a native Windows `z23.exe`, or to build, test, and
 operate the complete node in Windows Subsystem for Linux 2 (WSL2).
 For the native lane, first install MSYS2 and select its UCRT64 environment
 (the 64-bit Windows Universal C Runtime toolchain). For the Linux lane,
-use Ubuntu 24.04 or newer with GCC 14+ or a Clang that accepts `-std=c23`.
+use Ubuntu 24.04 or newer with Clang major 23 for first-party builds.
 Keep a separate checkout for each lane: do not mix compiled object files or
 vendored archives (the built third-party dependencies).
 
 | Lane | Purpose | Artifact status |
 | --- | --- | --- |
-| MSYS2 UCRT64 | Native C23 build, GCC/Clang diagnostics, and Windows API (Win32) port | Native `z23.exe`; acceptance covers qualified Windows capabilities |
+| MSYS2 UCRT64 | Native Clang 23 C23 build and Windows API (Win32) port | Native `z23.exe`; acceptance covers qualified Windows capabilities |
 | WSL2 Ubuntu | Build, test, and operate the complete node today | Linux Executable and Linkable Format (ELF) binary under WSL2 |
 
 The UCRT64 bootstrap (initial setup), source-identity checks (checks of the
 exact source bytes), compile-epoch leases (which separate build objects by
 toolchain and protect them while in use), pinned static C dependencies, and
-canonical GCC and Clang node builds are supported. The built binary is a
+canonical node build machinery is available. The Clang 23 native and bootstrap paths below require qualification; native Windows acceptance remains subject to the criteria below. The built binary is a
 native x86-64 Portable Executable (PE) named `build/bin/z23.exe`; its release
 audit allows only declared Windows system dynamic-link libraries (DLLs).
 Some optional package, snapshot, and agent operations still refuse where
@@ -85,12 +85,12 @@ qualified.
 
 Native execution requires Windows. A Linux host can build the pinned
 third-party archives into the target-qualified
-`vendor/cross/x86_64-w64-mingw32` tree, then use Clang 20+ against the distro
+`vendor/cross/x86_64-w64-mingw32` tree, then use Clang major 23 against the distro
 MinGW sysroot (target headers and libraries) to link and audit an x86-64 PE:
 
 ```bash
 VENDOR_TARGET=x86_64-w64-mingw32 tools/scripts/build_vendor.sh
-make ZCL_TARGET=windows-x86_64 -j"$(nproc)" z23 z23-acme
+make ZCL_TARGET=windows-x86_64 CC=clang CXX=clang++ -j"$(nproc)" z23 z23-acme
 platform/packaging/release/build_release.sh --platform windows-x86_64
 ```
 
@@ -127,14 +127,14 @@ under `vendor/cross/x86_64-w64-mingw32`:
 
 ```bash
 make ZCL_TARGET=windows-x86_64 tor-full
-make ZCL_TARGET=windows-x86_64 -j"$(nproc)" z23 z23-acme
+make ZCL_TARGET=windows-x86_64 CC=clang CXX=clang++ -j"$(nproc)" z23 z23-acme
 ```
 
 Native, from UCRT64, once `make vendor` has produced the host archives:
 
 ```bash
 make tor-full
-make -j"$(getconf _NPROCESSORS_ONLN)" z23
+make -j"$(getconf _NPROCESSORS_ONLN)" CC=clang CXX=clang++ z23
 ```
 
 Both invoke `tools/scripts/build_tor_full.sh` against the pinned `vendor/tor`
@@ -199,7 +199,8 @@ globally to the Windows `PATH`; launch the editor from UCRT64 so it
 inherits the UCRT64 toolchain directory.
 
 From PowerShell, the canonical one-command bootstrap installs the required
-UCRT64 packages, runs `make setup`, and builds `z23.exe`:
+UCRT64 packages, runs `make setup`, and builds `z23.exe`. Check its selected
+compiler: its flags and defaults still require Clang 23 qualification:
 
 ```powershell
 .\tools\dev\windows-setup.ps1
@@ -237,7 +238,7 @@ cd "$Z23_CHECKOUT"
 code .
 make setup
 make doctor-env
-make -j"$(getconf _NPROCESSORS_ONLN)" z23
+make -j"$(getconf _NPROCESSORS_ONLN)" CC=clang CXX=clang++ z23
 make windows-acceptance
 ```
 
@@ -283,16 +284,21 @@ the datadir path; RPC and wallet credentials remain in protected files and do
 not appear in the process command line. `make windows-service-remove` removes
 the task but deliberately preserves the datadir and installed bytes.
 
-Use both native compilers for focused C23 work. For the canonical node, pass
-the compiler explicitly; the build epoch key prevents either lane from reusing
-the other lane's objects:
+To qualify current first-party builds, select Clang major 23 and its matching C++
+driver explicitly. Verify `clang --version` first; installing MSYS2 packages
+does not guarantee a particular major version. The source's native default
+may select GCC, so pass both drivers on the build command:
 
 ```bash
-gcc -std=c23 -Wall -Wextra -Wpedantic -pedantic-errors file.c
+clang --version
+clang++ --version
+export MAKEFLAGS="${MAKEFLAGS:+$MAKEFLAGS }CC=clang CXX=clang++"
 clang -std=c23 -Wall -Wextra -Wpedantic -pedantic-errors file.c
-make -j"$(getconf _NPROCESSORS_ONLN)" CC=gcc CXX=g++ z23
 make -j"$(getconf _NPROCESSORS_ONLN)" CC=clang CXX=clang++ z23
 ```
+
+Use these `MAKEFLAGS` for native host builds only; clear them for Android and
+cross-target builds, which select their own drivers.
 
 Never reuse `vendor/lib` or `build` across UCRT64 and WSL. Each archive and
 compile epoch is bound to its producing toolchain.
@@ -334,8 +340,8 @@ completed block remain explicit caller responsibilities.
 
 ## Complete node lane in WSL2
 
-Use an Ubuntu 24.04 or newer WSL2 distribution with GCC 14+ (or a Clang that
-accepts `-std=c23`). Keep the Linux checkout inside the WSL ext4 filesystem;
+Use an Ubuntu 24.04 or newer WSL2 distribution with Clang major 23 and the
+matching C++ driver for current first-party builds. Keep the Linux checkout inside the WSL ext4 filesystem;
 building under `/mnt/c` is much slower and mixes host filesystem semantics
 into the Linux acceptance lane.
 
@@ -343,8 +349,11 @@ into the Linux acceptance lane.
 mkdir -p "$HOME/src"
 git clone https://github.com/z23c/z23.git "$HOME/src/z23"
 cd "$HOME/src/z23"
+clang --version # verify major 23
+clang++ --version # verify major 23
+export MAKEFLAGS="${MAKEFLAGS:+$MAKEFLAGS }CC=clang CXX=clang++"
 make setup
-make -j"$(getconf _NPROCESSORS_ONLN)" z23
+make -j"$(getconf _NPROCESSORS_ONLN)" CC=clang CXX=clang++ z23
 make -j"$(getconf _NPROCESSORS_ONLN)" test-parallel
 make lint
 ```
@@ -618,7 +627,7 @@ unproven.
 The UCRT64 lane becomes a supported full-node lane only when all of these are
 observed, not merely compiled:
 
-1. GCC and Clang build the node in strict C23 mode from separate clean epochs.
+1. Clang major 23 builds the node in strict C23 mode in a clean epoch.
 2. The dev worker's executor runs only inside the Windows confinement
    backend, and `devagent_worker_confine` passes natively; every agent
    operation without a Windows backend keeps its refusal.

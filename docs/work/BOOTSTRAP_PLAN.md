@@ -207,7 +207,7 @@ make vendor && make tor-full
 make -j"$(nproc)" z23 z23-package-verify z23-acme
 platform/packaging/release/build_release.sh --platform linux-x86_64
 
-# windows-x86_64 (cross-linked on Linux; needs clang >= 20 and the
+# windows-x86_64 (cross-linked on Linux; needs LLVM Clang major 23 and the
 # mingw-w64 target sysroot, e.g. Debian/Ubuntu's mingw-w64 package)
 VENDOR_TARGET=x86_64-w64-mingw32 tools/scripts/build_vendor.sh
 make ZCL_TARGET=windows-x86_64 -j"$(nproc)" z23 z23-acme
@@ -240,14 +240,17 @@ permit redistributing, so the SDK can only come off a Mac the operator owns.
 This is a licensing wall, not a missing feature, so the packager accepts
 Darwin only when it is running natively on qualified Apple hardware.
 
-The node itself already builds natively on macOS (see AGENTS.md, "Verified
-platform baseline": arm64, macOS 26.0.1, Apple Clang 17). A worker on an
-Apple Silicon Mac can produce the measured runtime package by running the
-following, in order.
+The historical arm64 macOS 26.0.1 baseline used Apple Clang 17. For a
+current native build, install LLVM Clang major 23 separately and select it
+as the C compiler; retain Xcode command line tools for the SDK and platform
+linker. The `MAKEFLAGS` assignments below act as make command-line overrides,
+including recursive makes invoked by packaging. A fresh package requires its
+own qualification. On an Apple Silicon Mac run the following in order.
 
 ```bash
 # 0. Toolchain and the one extra build-time tool this repo needs.
-xcode-select --install        # clang, ld, strip, otool, nm, make
+xcode-select --install        # SDK, ld, strip, otool, nm, make
+export MAKEFLAGS="CC=/path/to/llvm-23/bin/clang CXX=/path/to/llvm-23/bin/clang++"
 brew install cmake            # vendored libsecp256k1-darwin.a
 
 # 1. Vendor archives for this Mac. Native, not cross: leave VENDOR_TARGET

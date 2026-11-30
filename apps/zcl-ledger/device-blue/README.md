@@ -22,8 +22,8 @@ prefixes. Then run:
 make -C apps/zcl-ledger/device-blue
 ```
 
-The build requires Clang with ARM `-fropi` support and an ARM GCC linker. It
-uses `-std=c23 -Wall -Wextra -Werror -pedantic`. The ELF and HEX files appear
+The build uses LLVM Clang major 23 with ARM `-fropi` support and an ARM
+GCC linker. It uses `-std=c23 -Wall -Wextra -Werror -pedantic`. The ELF and HEX files appear
 under `apps/zcl-ledger/device-blue/bin/`. No Python or Rust is used by this
 build. Do not install this development app on a Blue holding funds.
 
@@ -50,7 +50,7 @@ The installer rejects any other image. Build the C23 host and check the
 secure channel before installing:
 
 ```sh
-cmake -S apps/zcl-ledger -B build/zcl-ledger -DCMAKE_C_COMPILER=clang
+cmake -S apps/zcl-ledger -B build/zcl-ledger -DCMAKE_C_COMPILER=/path/to/llvm-23/bin/clang
 cmake --build build/zcl-ledger
 build/zcl-ledger/zcl-blue-install /dev/hidraw1 --channel-only
 build/zcl-ledger/zcl-blue-install /dev/hidraw1 /tmp/zcl-probe.bin
