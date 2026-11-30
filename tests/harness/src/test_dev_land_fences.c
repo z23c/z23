@@ -9,6 +9,7 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_land_observation.h"
 
 #if !defined(_WIN32)
 
@@ -1076,6 +1077,7 @@ static int dlx_beat_production_case(const char *beat)
         struct dlx_rig rig;
         char prefix[512];
         ASSERT(dlx_beat_fixture(&rig, prefix, sizeof(prefix)));
+        if (strcmp(beat, "fresh_observation") == 0) dl_observation_test_clear();
         if (strcmp(beat, "prepare") != 0) ASSERT(dlx_beat_publish());
         printf("checking production beat=%s\n", beat);
         ASSERT(dlx_beat_log_record(prefix, beat));
