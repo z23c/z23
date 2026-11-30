@@ -935,7 +935,8 @@ int node_db_migrate(struct node_db *ndb, const char *datadir)
     /* Boot prints the version banner; a runtime reopen suppresses it so the
      * reopen cannot be mistaken for a boot in a filtered log. */
     if (!ndb->suppress_migrate_banner)
-        printf("db: current schema version %d\n", current_ver);
+        fprintf(node_db_boot_progress_stderr() ? stderr : stdout,
+                "db: current schema version %d\n", current_ver);
 
     /* Future migrations go here as versioned blocks.
      * Each block checks schema_migrations before running.
@@ -980,7 +981,8 @@ int node_db_migrate(struct node_db *ndb, const char *datadir)
     applied += feature_applied;
 
     if (applied > 0)
-        printf("db: applied %d migration(s), now at version %d\n",
+        fprintf(node_db_boot_progress_stderr() ? stderr : stdout,
+                "db: applied %d migration(s), now at version %d\n",
                applied, node_db_schema_version(ndb));
 
     return applied;

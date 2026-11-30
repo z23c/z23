@@ -6117,6 +6117,88 @@ static __attribute__((unused)) int zpd_test_work_start(void)
     return failures;
 }
 
+#if !defined(_WIN32)
+static bool zpd_boot_streams_ok(const char *text, const char *errors)
+{
+    return text && errors && strstr(text, "sqlite.quick_check") &&
+           strstr(text, "db: applied") && strstr(errors, "sqlite.preflight_prelease");
+}
+
+/* A failed command boot restores the original stream for the next boot. */
+static bool zpd_normal_boot_stdout(const char *workspace)
+{
+    char dbpath[4500], badpath[4500], outpath[4500], errpath[4500];
+    (void)snprintf(dbpath, sizeof(dbpath), "%s/normal-boot.db", workspace);
+    (void)snprintf(badpath, sizeof(badpath), "%s/missing-parent/db", workspace);
+    (void)snprintf(outpath, sizeof(outpath), "%s/normal-boot.out", workspace);
+    (void)snprintf(errpath, sizeof(errpath), "%s/command-boot.err", workspace);
+    (void)fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        if (!freopen(outpath, "wb", stdout) || !freopen(errpath, "wb", stderr)) _exit(1);
+        struct node_db db = {0};
+        if (node_db_open_command(&db, badpath)) { node_db_close(&db); _exit(1); }
+        bool ok = node_db_open(&db, dbpath);
+        if (ok) node_db_close(&db);
+        (void)fflush(NULL);
+        _exit(ok ? 0 : 1);
+    }
+    if (child < 0) return false;
+    int status = 0;
+    bool ok = waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    char *text = ok ? zpd_read_bounded(outpath, 65536) : NULL;
+    char *errors = ok ? zpd_read_bounded(errpath, 65536) : NULL;
+    ok = zpd_boot_streams_ok(text, errors);
+    free(text); free(errors);
+    (void)unlink(outpath); (void)unlink(errpath); (void)unlink(dbpath);
+    return ok;
+}
+
+static bool zpd_cli_receipt_ok(const char *wire, const char *progress)
+{
+    struct json_value result; json_init(&result);
+    bool ok = wire && progress && json_read(&result, wire, strlen(wire)) &&
+        strstr(progress, "sqlite.quick_check") && strstr(progress, "db: applied") &&
+        json_get_bool(json_get(&result, "ok"));
+    const struct json_value *data = ok ? json_get(&result, "data") : NULL;
+    const struct json_value *sanitizer = data ? json_get(data, "sanitizer_result") : NULL;
+    ok = ok && sanitizer && sanitizer->type == JSON_STR &&
+        json_get_int(json_get(data, "compile_receipts")) == 2 &&
+        json_get_int(json_get(data, "test_receipts")) == 2 &&
+        strcmp(json_get_str(sanitizer), "passed_asan_ubsan") == 0;
+    json_free(&result);
+    return ok;
+}
+
+/* The real foreground CLI must leave stdout as one parseable JSON document. */
+static bool zpd_cli_foreground_json(const char *workspace, const char *work_id)
+{
+    char input[4600], outpath[256], errpath[256];
+    (void)snprintf(input, sizeof(input),
+                   "--input={\"workspace\":\"%s\",\"work\":\"%s\",\"adapter\":\"manual\"}",
+                   workspace, work_id);
+    (void)snprintf(outpath, sizeof(outpath), "test-tmp/zcode-json-out-%ld", (long)getpid());
+    (void)snprintf(errpath, sizeof(errpath), "test-tmp/zcode-json-err-%ld", (long)getpid());
+    (void)fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        if (!freopen(outpath, "wb", stdout) || !freopen(errpath, "wb", stderr)) _exit(1);
+        const char *args[] = { "work", "run", "--json", input };
+        int rc = zcl_native_command_main("zcode", args, 4, NULL, 0, CHAIN_MAIN, false);
+        (void)fflush(NULL);
+        _exit(rc);
+    }
+    if (child < 0) return false;
+    int status = 0;
+    bool ok = waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    char *wire = ok ? zpd_read_bounded(outpath, 65536) : NULL;
+    char *progress = ok ? zpd_read_bounded(errpath, 65536) : NULL;
+    ok = zpd_cli_receipt_ok(wire, progress);
+    free(wire); free(progress);
+    (void)unlink(outpath); (void)unlink(errpath);
+    return ok;
+}
+#endif
 static __attribute__((unused)) int zpd_test_standard_profile(void)
 {
     int failures = 0;
@@ -6161,6 +6243,10 @@ static __attribute__((unused)) int zpd_test_standard_profile(void)
         char source[4500];
         (void)snprintf(source, sizeof(source), "%s/src/x.c", candidate);
         ASSERT(zpd_write(source, "int x(void) { return 2; }\n"));
+#if !defined(_WIN32)
+        ASSERT(zpd_cli_foreground_json(root, work_id));
+        ASSERT(zpd_normal_boot_stdout(root));
+#else
         json_init(&input); json_set_object(&input);
         ASSERT(json_push_kv_str(&input, "workspace", root));
         ASSERT(json_push_kv_str(&input, "work", work_id));
@@ -6180,6 +6266,7 @@ static __attribute__((unused)) int zpd_test_standard_profile(void)
                                             "sanitizer_result")),
                       "passed_asan_ubsan") == 0);
         zcl_command_reply_free(&reply); json_free(&input);
+#endif
 
         json_init(&input); json_set_object(&input);
         ASSERT(json_push_kv_str(&input, "workspace", root));

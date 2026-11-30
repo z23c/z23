@@ -83,7 +83,7 @@ bool zdev_open_build_ledger(
     platform_positioned_file_close(&existing);
     if (present)
         return node_db_open_existing_runtime(ndb, path, reason);
-    return node_db_open(ndb, path);
+    return node_db_open_command(ndb, path);
 }
 
 bool zdev_runtime_owns_ledger(const char *datadir)

@@ -133,6 +133,11 @@ struct node_db {
  * one-time-per-process boot open. Creates all tables/indexes if absent. */
 bool node_db_open(struct node_db *ndb, const char *path);
 
+/* Run the same boot ceremony with progress on stderr for command output. */
+bool node_db_open_command(struct node_db *ndb, const char *path);
+/* Stream choice is scoped to the calling thread during the ceremony. */
+bool node_db_boot_progress_stderr(void);
+
 /* Open the node database for an IN-PROCESS RUNTIME REOPEN (a background worker
  * or request handler after boot already opened + verified the file once), or
  * for an offline writer that verified the existing file read-only first.

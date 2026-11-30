@@ -49,6 +49,13 @@ static int64_t db_now_ms(void)
     return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
+static _Thread_local bool db_command_boot_progress;
+
+bool node_db_boot_progress_stderr(void)
+{
+    return db_command_boot_progress;
+}
+
 /* These are boundary timings, not a claim that SQLite performed WAL replay
  * in a particular call. Keep them boot-only and do not install a progress
  * handler: observation must not change SQL deadlines or interrupt behavior. */
@@ -56,7 +63,8 @@ static void db_boot_timing(bool boot, const char *phase, int64_t started,
                             const char *attempt, const char *result)
 {
     if (boot)
-        printf("[boot]   %-28s %lldms (attempt=%s result=%s)\n", phase,
+        fprintf(node_db_boot_progress_stderr() ? stderr : stdout,
+               "[boot]   %-28s %lldms (attempt=%s result=%s)\n", phase,
                (long long)(db_now_ms() - started), attempt, result);
 }
 
@@ -988,7 +996,8 @@ static enum db_quickcheck_outcome db_boot_quick_check(struct node_db *ndb, const
         return DB_QUICKCHECK_CLEAN;
     int64_t t_qc = db_now_ms();
     enum db_quickcheck_outcome qc = db_quickcheck_run(ndb->db, path);
-    printf("[boot]   %-28s %lldms\n", "sqlite.quick_check",
+    fprintf(node_db_boot_progress_stderr() ? stderr : stdout,
+           "[boot]   %-28s %lldms\n", "sqlite.quick_check",
            (long long)(db_now_ms() - t_qc));
     return qc;
 }
@@ -1089,6 +1098,15 @@ static bool node_db_open_impl(struct node_db *ndb, const char *path,
 bool node_db_open(struct node_db *ndb, const char *path)
 {
     return node_db_open_impl(ndb, path, /*boot_ceremony=*/true, "boot");
+}
+
+bool node_db_open_command(struct node_db *ndb, const char *path)
+{
+    bool previous = db_command_boot_progress;
+    db_command_boot_progress = true;
+    bool opened = node_db_open(ndb, path);
+    db_command_boot_progress = previous;
+    return opened;
 }
 bool node_db_open_runtime(struct node_db *ndb, const char *path,
                           const char *reason)
