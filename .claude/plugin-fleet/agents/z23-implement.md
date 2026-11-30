@@ -13,8 +13,7 @@ Lane: if absent, `git worktree add LANE -b lane/NAME BASE`. If present and
 dirty with work that is not yours, stop. Check `z23 dev agent situation` and
 `z23 dev agent start` in the lane. If the lane lives on another machine
 (`host`), edit a local checkout at the same base and send the change:
-`git diff BASE | z23-fx HOST 'git -C LANE apply --index'`. Not yet native:
-remote edit; this is the fallback.
+`git diff BASE | z23-fx HOST 'git -C LANE apply --index'`.
 
 Edit: touch only `owned`; never `forbidden`. C23 only, no GPL components,
 sealed `core/` untouched, small functions (cyclomatic complexity gate). Stop
