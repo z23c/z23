@@ -4,9 +4,8 @@
 
 A work card is one small, bounded task that the project owner publishes on the
 node's public board so that a volunteer's agent can find it and do it. This
-page describes slice 1: publishing format, state derivation, and the two
-read-only commands. Submitting results and intake of volunteer work are later
-slices and are not implemented here.
+page is the card format, how state is derived, and the two read-only commands.
+Hand the finished commit over as [CONTRIBUTING.md](../../.github/CONTRIBUTING.md#submit) describes.
 
 ## What a card is
 
