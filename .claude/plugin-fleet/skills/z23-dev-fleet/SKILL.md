@@ -18,8 +18,7 @@ Read state from commands, not from memory.
 - `z23 dev fleet start`: stale checkout, mission, board, units in one packet.
 - `z23 fleet board list --room=work --open`: open cards and problems.
 - `z23 fleet machines` and `z23 fleet vitals table`: who is enrolled, load, disk.
-- `z23-fx all 'git -C LANE_PARENT worktree list'`: lanes per machine
-  (not yet native; plain git).
+- `z23-fx all 'git -C LANE_PARENT worktree list'`: lanes per machine.
 - `z23 discover describe dev.agent.mail`: agent mail actions.
 
 ## Lanes and builds
