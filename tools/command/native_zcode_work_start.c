@@ -35,6 +35,7 @@ struct zwork_start_inputs {
     const char *exact_symbol;
     const char *license;
     bool details;
+    size_t data_budget;
     int64_t max_cpu_seconds;
 };
 
@@ -443,6 +444,53 @@ static bool zwork_start_next_json(struct zcl_command_reply *reply,
     return ok;
 }
 
+/* The registry's data allowance excludes next[]. Reserve its bounded wire
+ * plus envelope overhead before keeping optional plan/context fields. */
+static bool zwork_start_fits(const struct zcl_command_reply *reply, size_t budget)
+{
+    size_t bytes = json_write(&reply->data, NULL, 0);
+    size_t next = reply->next_count ? 1024u : 0u;
+    return bytes > 0 && budget >= next && bytes <= budget - next;
+}
+
+static bool zwork_start_compact_data(struct json_value *data, const char *work_id)
+{
+    return json_push_kv_str(data, "work_id", work_id) &&
+        json_push_kv_str(data, "state", "AWAITING_CANDIDATE") &&
+        json_push_kv_str(data, "next_safe_command", "zcode work run") &&
+        json_push_kv_bool(data, "details_available", true) &&
+        json_push_kv_bool(data, "summary_truncated", true);
+}
+
+static bool zwork_start_compact(struct zcl_command_reply *reply,
+                                const struct zwork_start_inputs *in,
+                                const char *work_id)
+{
+    json_free(&reply->data); json_init(&reply->data); json_set_object(&reply->data);
+    reply->next_count = 0;
+    bool ok = zwork_start_compact_data(&reply->data, work_id);
+    if (!ok || !zwork_start_fits(reply, in->data_budget)) return false;
+    if (!zwork_start_next_json(reply, in->workspace, work_id, in->proof_datadir) ||
+        !zwork_start_fits(reply, in->data_budget)) reply->next_count = 0;
+    return true;
+}
+
+/* A task must never be stored when even its minimal ID reply cannot fit. */
+static bool zwork_start_budget_ready(const struct zwork_start_inputs *in,
+                                     struct zcl_command_reply *reply)
+{
+    struct json_value data;
+    json_init(&data); json_set_object(&data);
+    bool ok = zwork_start_compact_data(&data, "work-000000000000");
+    size_t size = ok ? json_write(&data, NULL, 0) : 0;
+    json_free(&data);
+    if (size && size <= in->data_budget) return true;
+    zwork_fail(reply, "BUDGET_TOO_SMALL", "validate",
+               "work start needs enough reply space to return its work ID",
+               false, false);
+    return false;
+}
+
 static void zwork_start_admitted(
     struct zcl_command_reply *reply, const struct zwork_start_inputs *in,
     const struct vcs_zcode_dev_profile *profile,
@@ -453,21 +501,24 @@ static void zwork_start_admitted(
     const struct json_value *task_root = json_get(&inner->data, "task_root");
     const char *task_hex = task_root ? json_get_str(task_root) : NULL;
     struct json_value context, expert;
+    json_init(&context); json_init(&expert);
     uint64_t source_bytes = zwork_source_bytes(prepared);
-    bool ok = task_hex && strlen(task_hex) == 64 && source_bytes != 0 &&
+    bool valid_task = task_hex && strlen(task_hex) == 64;
+    char work_id[32] = {0};
+    if (valid_task) (void)snprintf(work_id, sizeof(work_id), "work-%.12s", task_hex);
+    bool ok = valid_task && source_bytes != 0 &&
         zwork_render_selection(&context, selection, &inner->data,
                                source_bytes, in->details);
-    json_init(&expert);
     if (ok) {
         json_copy(&expert, &inner->data);
         ok = json_push_kv(&expert, "reuse", &reuse->expert);
     }
-    char work_id[32] = {0};
-    if (ok) (void)snprintf(work_id, sizeof(work_id), "work-%.12s", task_hex);
     ok = ok && zwork_start_summary_json(reply, work_id, in, profile,
                                         &reuse->plan, &context, &expert);
-    ok = ok && zwork_start_next_json(reply, in->workspace, work_id,
-                                     in->proof_datadir);
+    if (valid_task && (!ok || !zwork_start_next_json(reply, in->workspace, work_id,
+                                                     in->proof_datadir) ||
+                       !zwork_start_fits(reply, in->data_budget)))
+        ok = zwork_start_compact(reply, in, work_id);
     json_free(&expert); json_free(&context);
     if (!ok)
         zwork_fail(reply, "WORK_OUTPUT_FAILED", "render",
@@ -481,6 +532,7 @@ static void zwork_start_plan(const struct zwork_start_inputs *in,
                              struct zwork_start_reuse *reuse,
                              struct zcl_command_reply *reply)
 {
+    if (!zwork_start_budget_ready(in, reply)) return;
     struct zcode_goal_selection selection;
     char scopes[1024];
     uint64_t expires = 0;
@@ -543,6 +595,8 @@ void zcl_native_handle_zcode_work_start(
     struct zwork_start_inputs in;
     struct vcs_zcode_dev_profile profile;
     if (!zwork_start_validate(request, &in, &profile, reply)) return;
+    in.data_budget = request->success_data_budget_provided
+        ? request->success_data_budget : ZCL_COMMAND_RESULT_BUDGET - 768u;
     char canonical_workspace[ZWORK_PATH_MAX];
     if (!platform_directory_canonical_real(
             in.workspace, canonical_workspace,

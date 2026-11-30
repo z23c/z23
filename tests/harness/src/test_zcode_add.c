@@ -45,6 +45,7 @@
 #include "vcs/package_recipe.h"
 #include "vcs/package_release.h"
 #include "vcs/package_reproduce.h"
+#include "vcs/zcode_task_index.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -3205,6 +3206,159 @@ static int za_e2e_partial_reuse(struct za_e2e_fix *fx)
     return failures;
 }
 
+static bool za_e2e_budget_input(struct json_value *input, const char *workspace,
+                                const char *datadir, bool details)
+{
+    char goal[3500];
+    memset(goal, 'x', sizeof(goal) - 1u); goal[sizeof(goal) - 1u] = '\0';
+    return json_push_kv_str(input, "workspace", workspace) &&
+        json_push_kv_str(input, "goal", goal) &&
+        json_push_kv_str(input, "context_symbol", "harness") &&
+        json_push_kv_str(input, "profile", "quick") &&
+        json_push_kv_str(input, "datadir", datadir) &&
+        (!details || json_push_kv_bool(input, "details", true));
+}
+
+static bool za_e2e_budget_status(const char *workspace, const char *work)
+{
+    struct json_value input;
+    json_init(&input); json_set_object(&input);
+    bool built = work && json_push_kv_str(&input, "workspace", workspace) &&
+        json_push_kv_str(&input, "work", work);
+    struct zcl_command_request request = { .input = &input };
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.zcode_work_status.v1");
+    if (built) zcl_native_handle_zcode_work_status(&request, &reply);
+    const struct json_value *value = json_get(&reply.data, "work_id");
+    const char *id = value ? json_get_str(value) : NULL;
+    bool ok = built && reply.status == ZCL_COMMAND_STATUS_PASSED &&
+              id && strcmp(id, work) == 0;
+    zcl_command_reply_free(&reply); json_free(&input);
+    return ok;
+}
+
+static bool za_e2e_budget_result(bool parsed, enum zcl_command_exit code,
+                                 const struct json_value *data, const char *wire)
+{
+    const char *work = data ? json_get_str(json_get(data, "work_id")) : NULL;
+    return parsed && code == ZCL_COMMAND_EXIT_OK && work &&
+           strncmp(work, "work-", 5) == 0 && strlen(work) == 17u &&
+           json_get_bool(json_get(data, "summary_truncated")) &&
+           strstr(wire, "RESPONSE_BUDGET_EXCEEDED") == NULL;
+}
+
+static size_t za_e2e_compact_size(void)
+{
+    struct json_value data;
+    json_init(&data); json_set_object(&data);
+    bool ok = json_push_kv_str(&data, "work_id", "work-000000000000") &&
+        json_push_kv_str(&data, "state", "AWAITING_CANDIDATE") &&
+        json_push_kv_str(&data, "next_safe_command", "zcode work run") &&
+        json_push_kv_bool(&data, "details_available", true) &&
+        json_push_kv_bool(&data, "summary_truncated", true);
+    size_t size = ok ? json_write(&data, NULL, 0) : 0;
+    json_free(&data);
+    return size;
+}
+
+static bool za_e2e_no_tasks(const char *workspace)
+{
+    struct vcs_zcode_task_index *index = vcs_zcode_task_index_build(workspace, (int64_t)time(NULL));
+    bool empty = index && vcs_zcode_task_index_complete(index) &&
+                 vcs_zcode_task_index_task_count(index) == 0;
+    vcs_zcode_task_index_free(index);
+    return empty;
+}
+
+static bool za_e2e_boundary_refused(bool built, size_t min,
+                                   const struct zcl_command_reply *reply,
+                                   const char *workspace)
+{
+    return built && min && reply->status == ZCL_COMMAND_STATUS_FAILED &&
+           strcmp(reply->error.code, "BUDGET_TOO_SMALL") == 0 &&
+           !reply->error.mutated && za_e2e_no_tasks(workspace);
+}
+
+static bool za_e2e_boundary_success(bool built, size_t min,
+                                    const struct zcl_command_reply *reply,
+                                    const char *workspace)
+{
+    const struct json_value *value = json_get(&reply->data, "work_id");
+    const char *work = value ? json_get_str(value) : NULL;
+    return built && min && reply->status == ZCL_COMMAND_STATUS_PASSED &&
+           reply->next_count == 0 && json_write(&reply->data, NULL, 0) == min &&
+           za_e2e_budget_status(workspace, work);
+}
+
+static int za_e2e_budget_boundary(struct za_e2e_fix *fx)
+{
+    int failures = 0;
+    struct za_e2e_fix *isolated = calloc(1, sizeof(*isolated));
+    if (!isolated) return 1;
+    snprintf(isolated->base, sizeof(isolated->base), "%.*s/budget-boundary",
+             (int)(sizeof(isolated->base) - 20u), fx->base);
+    za_e2e_workspace_prepare(isolated);
+    struct json_value input;
+    json_init(&input); json_set_object(&input);
+    bool built = isolated->workspace_ready &&
+        za_e2e_budget_input(&input, isolated->workspace, fx->base, false);
+    size_t min = za_e2e_compact_size();
+    struct zcl_command_request request = { .input = &input,
+        .success_data_budget_provided = true, .success_data_budget = min ? min - 1u : 0u };
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.zcode_work_start.v1");
+    if (built && min) zcl_native_handle_zcode_work_start(&request, &reply);
+    ZA_CHECK("one byte below compact budget refuses before creating a task",
+             za_e2e_boundary_refused(built, min, &reply, isolated->workspace));
+    zcl_command_reply_free(&reply);
+    zcl_command_reply_init(&reply, "zcl.zcode_work_start.v1");
+    request.success_data_budget = min;
+    if (built && min) zcl_native_handle_zcode_work_start(&request, &reply);
+    ZA_CHECK("exact compact data budget returns the resolvable work ID",
+             za_e2e_boundary_success(built, min, &reply, isolated->workspace));
+    zcl_command_reply_free(&reply); json_free(&input); free(isolated);
+    return failures;
+}
+
+/* Exercise the registry's real 4096-byte serialization after task creation. */
+static int za_e2e_start_budget(struct za_e2e_fix *fx, bool details)
+{
+    int failures = 0;
+    struct za_e2e_fix *isolated = calloc(1, sizeof(*isolated));
+    if (!isolated) return 1;
+    snprintf(isolated->base, sizeof(isolated->base), "%.*s/budget%s",
+             (int)(sizeof(isolated->base) - 16u), fx->base,
+             details ? "-details" : "");
+    za_e2e_workspace_prepare(isolated);
+    struct json_value input;
+    json_init(&input); json_set_object(&input);
+    bool built = isolated->workspace_ready &&
+        za_e2e_budget_input(&input, isolated->workspace, fx->base, details);
+    const struct zcl_command_registry *registry = zcl_command_catalog();
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        registry, "zcode.work.start", NULL);
+    struct zcl_command_context ctx = {
+        .registry = registry, .granted_capabilities = ~(uint64_t)0,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+    };
+    char wire[ZCL_COMMAND_RESULT_BUDGET + 1u];
+    enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_INTERNAL;
+    size_t n = built && spec ? zcl_command_registry_execute_json(
+        registry, spec, &ctx, &input, false, spec->path, "normal", 0, 0,
+        NULL, wire, sizeof(wire), &exit_code) : 0;
+    struct json_value result;
+    json_init(&result);
+    bool parsed = n > 0 && json_read(&result, wire, n);
+    const struct json_value *data = parsed ? json_get(&result, "data") : NULL;
+    const char *work = data ? json_get_str(json_get(data, "work_id")) : NULL;
+    ZA_CHECK("oversized work start returns its created work ID within the real envelope",
+             za_e2e_budget_result(parsed, exit_code, data, wire));
+    ZA_CHECK("returned compact work ID resolves to the created task",
+             za_e2e_budget_status(isolated->workspace, work));
+    json_free(&result); json_free(&input); free(isolated);
+    return failures;
+}
+
 struct za_e2e_ring_chain {
     const struct json_value *locked_dependencies;
     const struct json_value *dependency_context;
@@ -3734,6 +3888,9 @@ static int t_e2e(void)
     za_e2e_workspace_prepare(&fx);
     failures += za_e2e_reuse_exact(&fx);
     failures += za_e2e_reuse_preparation(&fx);
+    failures += za_e2e_start_budget(&fx, false);
+    failures += za_e2e_start_budget(&fx, true);
+    failures += za_e2e_budget_boundary(&fx);
     failures += za_e2e_partial_reuse(&fx);
     failures += za_e2e_locked_packet(&fx);
     failures += za_e2e_composition_not_behavior(&fx);
