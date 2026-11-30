@@ -7,6 +7,7 @@
 #include "test/test_core.h"
 
 #include "base/safe_alloc.h"
+#include "dev/dev_proof.h"
 #include "command/native_command.h"
 #include "config/command_catalog.h"
 #include "json/json.h"
@@ -17,6 +18,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <utime.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define DLS_PATH "dev.loop.land_stats"
 #define DLS_D1 1794614400LL  /* 2026-11-14T00:00:00Z */
@@ -364,6 +369,210 @@ static void dls_attempt_fixture(const char *root, const char *name, const char *
     if (!f || fputs(phases, f) < 0 || fclose(f) != 0)
         abort();
 }
+
+static int dls_attempt_identity_case(const char *dir, unsigned mode)
+{
+    int failures = 0;
+    struct dls_call c;
+    char root[600], ledger[700], leaf[192], header[1024], phase[1300];
+    const char *local = mode == 6
+        ? "a1c17489f45bcfa3919ae6f7f5408b8e8e896ba5a1c17489f45bcfa3919ae6f7"
+        : "a1c17489f45bcfa3919ae6f7f5408b8e8e896ba5";
+    const char *base = mode == 6
+        ? "70355c604273d3f5997ae9fcfb8a480e738c622a70355c604273d3f5997ae9fc"
+        : "70355c604273d3f5997ae9fcfb8a480e738c622a";
+    static const char id[] = "27aa8a3a3c81545e05dcbfdcc71180e15c7fed84c9224d52df4aa14478e06571";
+    TEST("land.stats: identity header is bound and timed steps remain validated") {
+        (void)snprintf(root, sizeof(root), "%s/identity%u", dir, mode);
+        ASSERT(platform_directory_create(root, 0700) == 0);
+        (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s/identity%u/attempts", dir, mode);
+        ASSERT(platform_directory_create(dls_attempts, 0700) == 0);
+        (void)snprintf(ledger, sizeof(ledger), "%s/outcomes.jsonl", root);
+        FILE *f = fopen(ledger, "wb");
+        ASSERT(f != NULL);
+        ASSERT(fprintf(f, "{\"seq\":4757,\"state\":\"landed\",\"terminal_recorded_at\":%lld,"
+                       "\"local\":\"%s\",\"base\":\"%s\"}\n", DLS_NOW, local, base) > 0);
+        ASSERT(fclose(f) == 0);
+        (void)snprintf(leaf, sizeof(leaf), "%s-%s.bRw65p", local, base);
+        (void)snprintf(header, sizeof(header),
+            "step=attempt proof_attempt_id=%s attempt=%s local=%s base=%s%s\n",
+            mode == 1 ? "invalid" : id, mode == 2 ? "wrong" : leaf,
+            mode == 7 ? "A1c17489f45bcfa3919ae6f7f5408b8e8e896ba5" :
+            mode == 8 ? "a1c17489f45bcfa3919ae6f7f5408b8e8e896ba" : local,
+            base, mode == 3 ? " elapsed_ms=0" : "");
+        (void)snprintf(phase, sizeof(phase), "%s%s", header,
+            mode == 4 ? "step=compile elapsed_ms=bad\n" :
+            mode == 5 ? header : "step=compile elapsed_ms=100\n");
+        dls_attempt_fixture(dls_attempts, leaf, phase);
+        dls_run(&c, ledger, 24);
+        if (mode == 0 || mode == 6) {
+            ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+            const struct json_value *p = dls_sub(&c, "proof_steps");
+            ASSERT(p && p->type == JSON_ARR && json_size(p) == 1);
+            ASSERT_STR_EQ(json_get_str(json_get(json_at(p, 0), "step")), "compile");
+            ASSERT(json_get(json_at(p, 0), "cpu_s")->type == JSON_NULL);
+        } else {
+            ASSERT(c.reply.status == ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(c.reply.error.code, "ATTEMPT_UNREADABLE");
+        }
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+
+#if !defined(_WIN32)
+static bool dls_failed_row(FILE *f, const char *root,
+                           const struct zcl_dev_proof_history_failure *failure,
+                           bool bad_digest, bool duplicate_key)
+{
+    return fprintf(f, "{\"seq\":8,\"state\":\"failed\",\"terminal_recorded_at\":%lld,"
+        "\"local\":\"%s\",\"base\":\"%s\",\"failed_proof_root\":\"%s\","
+        "\"failed_proof_attempt\":\"%s\",\"failed_proof_request_sha3\":\"%s\","
+        "\"failed_proof_archive_sha3\":\"%s\"%s}\n",
+        DLS_NOW, failure->local, failure->base, root, failure->attempt,
+        failure->request_sha3, bad_digest ? "invalid" : failure->archive_sha3,
+        duplicate_key ? ",\"failed_proof_attempt\":\"invalid\"" : "") > 0;
+}
+
+static bool dls_failed_append_phase(const char *phase, unsigned mode)
+{
+    FILE *f = fopen(phase, "a");
+    if (!f) return false;
+    bool ok = fputs("step=compile elapsed_ms=200 cpu_user_us=1200000 cpu_system_us=300000\n", f) >= 0;
+    if (mode == 6 && fputs("step=lint elapsed_ms=bad\n", f) < 0) ok = false;
+    const char *self = mode == 10 ? "proof_cpu_self_ms=-1\n" :
+        mode == 11 ? "proof_cpu_self_ms=18446744073709551615\n" : "proof_cpu_self_ms=1200\n";
+    if (fputs(self, f) < 0) ok = false;
+    if (mode == 9 && fputs(self, f) < 0) ok = false;
+    if (mode != 3 && fputs("proof_cpu_children_ms=300\n", f) < 0) ok = false;
+    if (mode == 12 && fputs("late_note=1\n", f) < 0) ok = false;
+    return fclose(f) == 0 && ok;
+}
+
+static bool dls_failed_legacy_phase(const char *phase)
+{
+    FILE *f = fopen(phase, "w");
+    if (!f) return false;
+    bool ok = fputs("step=compile elapsed_ms=200\nproof_cpu_self_ms=1200\nproof_cpu_children_ms=300\n", f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
+static bool dls_failed_containment(const char *root, const char *attempt,
+                                   const char *phase, unsigned mode)
+{
+#if defined(_WIN32)
+    (void)root; (void)attempt; (void)phase;
+    return mode < 14;
+#else
+    if (mode == 14) return chmod(phase, 0664) == 0;
+    if (mode == 15) {
+        char link_path[800];
+        int n = snprintf(link_path, sizeof(link_path), "%s/linked-phase", root);
+        return n > 0 && (size_t)n < sizeof(link_path) && link(phase, link_path) == 0;
+    }
+    if (mode == 16) return chmod(attempt, 0755) == 0;
+    return true;
+#endif
+}
+
+
+static bool dls_failed_make_attempt(const char *root, unsigned mode, char *attempt,
+                                    size_t cap, struct zcl_dev_proof_history_failure *out)
+{
+    static const char local[] = "a1c17489f45bcfa3919ae6f7f5408b8e8e896ba5";
+    static const char base[] = "70355c604273d3f5997ae9fcfb8a480e738c622a";
+    char phase[1300];
+    if (!zcl_dev_proof_test_failure_attempt_prepare(root, local, base, attempt, cap) ||
+        snprintf(phase, sizeof(phase), "%s/phases.txt", attempt) >= (int)sizeof(phase) ||
+        !dls_failed_append_phase(phase, mode) ||
+        !zcl_dev_proof_test_failure_attempt_settle(root, local, base, attempt, "child_proof_test_failed"))
+        return false;
+    const char *leaf = strrchr(attempt, '/');
+    if (!leaf || !zcl_dev_proof_history_failure_read(root, leaf + 1, out)) return false;
+    if (mode == 7) return remove(phase) == 0;
+    if (!dls_failed_containment(root, attempt, phase, mode)) return false;
+    return mode != 13 || dls_failed_legacy_phase(phase);
+}
+
+static bool dls_failed_ledger(const char *ledger, const char *root, unsigned mode,
+    const struct zcl_dev_proof_history_failure *one, const struct zcl_dev_proof_history_failure *two)
+{
+    FILE *f = fopen(ledger, "wb");
+    if (!f) return false;
+    bool ok = dls_failed_row(f, root, one, mode == 2, mode == 8);
+    if (mode == 0 && !dls_failed_row(f, root, one, false, false)) ok = false;
+    if (mode == 1 && fprintf(f, "{\"state\":\"failed\",\"terminal_recorded_at\":%lld}\n", DLS_NOW) <= 0) ok = false;
+    if (mode == 4 && fprintf(f, "{\"state\":\"landed\",\"terminal_recorded_at\":%lld,"
+        "\"local\":\"%s\",\"base\":\"%s\"}\n", DLS_NOW, one->local, one->base) <= 0) ok = false;
+    if (mode == 5 && !dls_failed_row(f, root, two, false, false)) ok = false;
+    return fclose(f) == 0 && ok;
+}
+
+static bool dls_failed_fixture(const char *dir, unsigned mode, char *ledger, size_t cap)
+{
+    char root[600], attempt[1200], attempt2[1200];
+    struct zcl_dev_proof_history_failure one, two;
+    (void)snprintf(root, sizeof(root), "%s/failed%u", dir, mode);
+    if (platform_directory_create(root, 0700) != 0 ||
+        !dls_failed_make_attempt(root, mode, attempt, sizeof(attempt), &one)) return false;
+    if (mode == 5 && !dls_failed_make_attempt(root, 0, attempt2, sizeof(attempt2), &two)) return false;
+    (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s/.cache/zcl-dev-proof/attempts", root);
+    if (snprintf(ledger, cap, "%s/outcomes.jsonl", root) >= (int)cap) return false;
+    return dls_failed_ledger(ledger, root, mode, &one, &two);
+}
+
+static bool dls_failed_duplicate_values(const struct json_value *v, const struct json_value *cpu)
+{
+    return dls_int(v, "sampled_rows") == 2 && dls_int(v, "sampled_attempts") == 1 &&
+        dls_int(v, "unknown_rows") == 0 && json_get_real(cpu) == 1.5;
+}
+
+static bool dls_failed_cpu_values(const struct json_value *v, unsigned mode)
+{
+    const struct json_value *cpu = json_get(v, "observed_cpu_s");
+    if (!cpu) return false;
+    switch (mode) {
+    case 0: return dls_failed_duplicate_values(v, cpu);
+    case 5: return dls_int(v, "sampled_attempts") == 2 && json_get_real(cpu) == 3.0;
+    case 1: return dls_int(v, "unknown_rows") == 1 && json_get_real(cpu) == 1.5;
+    case 6:
+    case 13:
+    case 14: return dls_int(v, "unknown_rows") == 0 && json_get_real(cpu) == 1.5;
+    default:
+        return dls_int(v, "unknown_rows") == 1 && cpu->type == JSON_NULL &&
+            (mode != 4 || dls_int(v, "overlap_with_landed_rows") == 1);
+    }
+}
+
+static int dls_failed_cpu_case(const char *dir, unsigned mode)
+{
+    int failures = 0;
+    struct dls_call c;
+    char ledger[700];
+    TEST("land.stats: failed CPU is bounded, deduplicated and explicitly observational") {
+        ASSERT(dls_failed_fixture(dir, mode, ledger, sizeof(ledger)));
+        dls_run(&c, ledger, 24);
+        if (mode == 9 || mode == 10 || mode == 11) {
+            ASSERT(c.reply.status == ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(c.reply.error.code, "ATTEMPT_UNREADABLE");
+        } else {
+            ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+            const struct json_value *v = dls_sub(&c, "failed_proof_cpu");
+            ASSERT(v && v->type == JSON_OBJ);
+            ASSERT_STR_EQ(json_get_str(json_get(v, "source")), "retained_mutable_phases_not_receipt_bound");
+            ASSERT(dls_failed_cpu_values(v, mode));
+        }
+        dls_end(&c);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+#endif
 
 static void dls_v2_fixture(const char *path, bool missing)
 {
@@ -900,6 +1109,10 @@ int test_land_stats(void)
     failures += dls_repair_ambiguous_member(dir);
     failures += dls_repair_allocation(dir);
     failures += dls_repair_wait(dir);
+    for (unsigned i = 0; i < 9; ++i) failures += dls_attempt_identity_case(dir, i);
+#if !defined(_WIN32)
+    for (unsigned i = 0; i < 17; ++i) failures += dls_failed_cpu_case(dir, i);
+#endif
     if (failures == 0)
         printf("test_land_stats: all passed\n");
     else

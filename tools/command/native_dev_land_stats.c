@@ -41,9 +41,14 @@
 #include "command/native_command.h"
 #include "command/native_fleet_objectives.h"
 
+#include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "dev/dev_proof_receipt.h"
+#include "dev/dev_proof.h"
 #include "json/json.h"
 #include "platform/directory_compat.h"
+#include "platform/positioned_file.h"
+#include "platform/private_directory.h"
 #include "platform/state_root.h"
 #include "platform/time_compat.h"
 
@@ -54,6 +59,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define LS_DEFAULT_HOURS 168
 #define LS_MAX_HOURS 720
@@ -66,6 +75,9 @@
 #define LS_FAIL_TARGET_PERMILLE 50
 #define LS_PATH 1024u
 #define LS_DETAIL_MAX 128u
+#define LS_FAILED_REFS_MAX 128u
+#define LS_FAILED_ROWS_MAX 4096u
+#define LS_FAILED_PHASE_BYTES (4u << 20)
 
 enum ls_state { LS_LANDED, LS_FAILED, LS_CONFLICT, LS_CANCELLED, LS_OTHER, LS_NSTATES };
 
@@ -106,6 +118,11 @@ struct ls_binding {
     bool ambiguous;
 };
 
+struct ls_failed_ref {
+    char attempt[144];
+    int64_t rows;
+};
+
 struct ls_stats {
     int64_t window_start, window_end;
     int64_t rows[LS_NSTATES];
@@ -138,6 +155,14 @@ struct ls_stats {
     int64_t train_unattributed;
     int64_t train_proofs, train_measured, train_unknown, train_median, train_max;
     int64_t notes_distinct, notes_repeated, notes_repeated_rows;
+    char failed_attempts_dir[LS_PATH];
+    struct ls_failed_ref failed_refs[LS_FAILED_REFS_MAX];
+    size_t nfailed_refs;
+    int64_t failed_unknown_rows, failed_omitted_rows;
+    size_t failed_examined_rows;
+    int64_t failed_observed_rows, failed_observed_attempts, failed_unavailable_attempts;
+    int64_t failed_overlap_rows;
+    uint64_t failed_cpu_ms;
     bool attempts_readable, attempt_error;
     struct ls_step *steps;
     size_t nsteps;
@@ -292,6 +317,72 @@ static void ls_collect_attempt(struct ls_stats *s, const struct json_value *row)
     }
 }
 
+/* Failure evidence is already owned by proof history. The outcome is only a
+ * pointer; compare every bound field before using the retained attempt. */
+static const char *ls_unique_text(const struct json_value *row, const char *key)
+{
+    const char *value = NULL;
+    size_t count = 0;
+    for (size_t i = 0; i < row->num_children; ++i) {
+        if (strcmp(row->keys[i], key)) continue;
+        ++count;
+        if (row->children[i].type == JSON_STR)
+            value = json_get_str(&row->children[i]);
+    }
+    return count == 1 && value && value[0] ? value : NULL;
+}
+
+static bool ls_failed_root_matches(const struct ls_stats *s, const char *root)
+{
+    char path[LS_PATH], canonical[LS_PATH];
+    int n = root ? snprintf(path, sizeof(path), "%s/.cache/zcl-dev-proof/attempts", root) : -1;
+    return n > 0 && (size_t)n < sizeof(path) && s->failed_attempts_dir[0] &&
+        platform_directory_canonical_real(path, canonical, sizeof(canonical)) &&
+        !strcmp(canonical, s->failed_attempts_dir);
+}
+
+static const char *ls_failed_binding(const struct ls_stats *s, const struct json_value *row)
+{
+    const char *root = ls_unique_text(row, "failed_proof_root");
+    const char *attempt = ls_unique_text(row, "failed_proof_attempt");
+    const char *request = ls_unique_text(row, "failed_proof_request_sha3");
+    const char *archive = ls_unique_text(row, "failed_proof_archive_sha3");
+    const char *local = ls_unique_text(row, "local"), *base = ls_unique_text(row, "base");
+    if (!attempt || !request || !archive || !local || !base ||
+        !ls_failed_root_matches(s, root)) return NULL;
+    struct zcl_dev_proof_history_failure failure;
+    if (!zcl_dev_proof_history_failure_read_from(s->failed_attempts_dir, attempt, &failure) ||
+        !failure.attempt_binding_valid || failure.classification != ZCL_PROOF_HISTORY_FAILURE ||
+        strcmp(failure.local, local) || strcmp(failure.base, base) ||
+        strcmp(failure.request_sha3, request) || strcmp(failure.archive_sha3, archive)) return NULL;
+    return attempt;
+}
+
+static void ls_collect_failed(struct ls_stats *s, const struct json_value *row)
+{
+    if (s->failed_examined_rows++ >= LS_FAILED_ROWS_MAX) {
+        ++s->failed_unknown_rows;
+        ++s->failed_omitted_rows;
+        return;
+    }
+    const char *attempt = ls_failed_binding(s, row);
+    if (!attempt) { ++s->failed_unknown_rows; return; }
+    for (size_t i = 0; i < s->nfailed_refs; ++i) {
+        if (!strcmp(s->failed_refs[i].attempt, attempt)) {
+            ++s->failed_refs[i].rows;
+            return;
+        }
+    }
+    if (s->nfailed_refs == LS_FAILED_REFS_MAX) {
+        ++s->failed_unknown_rows;
+        ++s->failed_omitted_rows;
+        return;
+    }
+    struct ls_failed_ref *ref = &s->failed_refs[s->nfailed_refs++];
+    (void)snprintf(ref->attempt, sizeof(ref->attempt), "%s", attempt);
+    ref->rows = 1;
+}
+
 static void ls_collect_extra(struct ls_stats *s, const struct json_value *row,
                              enum ls_state st, int64_t start)
 {
@@ -300,6 +391,7 @@ static void ls_collect_extra(struct ls_stats *s, const struct json_value *row,
     if (start > 0 && zcl_objectives_parse_iso8601(ls_text(row, "ts"), &submitted) &&
         submitted <= start)
         s->waits[s->nwaits++] = start - submitted;
+    if (st == LS_FAILED) ls_collect_failed(s, row);
     if (st != LS_LANDED)
         return;
     ls_collect_attempt(s, row);
@@ -538,7 +630,36 @@ static void ls_phase_line(struct ls_stats *s, char *line)
         ls_step_add(s, step, elapsed, user, system, have_user && have_system);
 }
 
-static void ls_read_phases(struct ls_stats *s, const char *path)
+/* The consumer only validates these object ids; no proof-receipt linkage is
+ * needed in the production node or the wiki-runtime build. */
+static bool ls_oid_valid(const char *hex, uint8_t out[ZCL_DEV_PROOF_OID_MAX])
+{
+    size_t n = strlen(hex);
+    return (n == 40 || n == 64) && zcl_hex_decode_lower(hex, out, n / 2);
+}
+
+/* The proof writer starts a current-format phases file with an identity
+ * record. It is not a timed step; bind it to this attempt before ignoring it. */
+static bool ls_attempt_header(const char *line, const char *leaf)
+{
+    char id[65], attempt[192], local[65], base[65], pair[132];
+    uint8_t decoded[ZCL_DEV_PROOF_OID_MAX];
+    int end = 0;
+    if (sscanf(line, "step=attempt proof_attempt_id=%64s attempt=%191s local=%64s base=%64s%n",
+               id, attempt, local, base, &end) != 4 ||
+        strcmp(line + end, "\n") || strlen(id) != 64 ||
+        !zcl_hex_decode_lower(id, decoded, sizeof(decoded)) ||
+        !ls_oid_valid(local, decoded) ||
+        !ls_oid_valid(base, decoded) ||
+        strcmp(attempt, leaf)) return false;
+    int n = snprintf(pair, sizeof(pair), "%s-%s.", local, base);
+    return n > 0 && (size_t)n < sizeof(pair) &&
+        strncmp(leaf, pair, (size_t)n) == 0 &&
+        strlen(leaf + n) == 6;
+}
+
+
+static void ls_read_phases(struct ls_stats *s, const char *path, const char *leaf)
 {
     char line[LS_LINE_MAX + 2];
     FILE *f = fopen(path, "rb");
@@ -546,13 +667,19 @@ static void ls_read_phases(struct ls_stats *s, const char *path)
         s->attempt_error = true;
         return;
     }
+    bool first = true;
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
             s->attempt_error = true;
             break;
         }
-        ls_phase_line(s, line);
+        if (strncmp(line, "step=attempt ", 13) == 0) {
+            if (!first || !ls_attempt_header(line, leaf)) s->attempt_error = true;
+        } else {
+            ls_phase_line(s, line);
+        }
+        first = false;
     }
     if (ferror(f))
         s->attempt_error = true;
@@ -567,7 +694,7 @@ static void ls_attempt_entry(struct ls_stats *s, const char *root, const char *n
         s->attempt_error = true;
         return;
     }
-    ls_read_phases(s, path);
+    ls_read_phases(s, path, name);
 }
 
 static bool ls_attempt_is_directory(const char *root, const char *name)
@@ -668,6 +795,172 @@ static void ls_attempts(struct ls_stats *s, const char *root)
     if (s->nsteps)
         qsort(s->steps, s->nsteps, sizeof(*s->steps), ls_cmp_step);
 }
+
+/* Retained phases are mutable observations, not receipt-bound cost facts.
+ * Open without following links and accept only a stable bounded snapshot. */
+static bool ls_failed_owned_file(const struct platform_positioned_file *file)
+{
+#if defined(_WIN32)
+    /* An owner-only ACL supplies equivalent containment on Windows. */
+    return platform_positioned_file_is_current_user_only(file);
+#else
+    struct stat st;
+    intptr_t fd = platform_positioned_file_native_fd(file);
+    return fd >= 0 && fstat((int)fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == geteuid() && st.st_nlink == 1;
+#endif
+}
+
+
+static bool ls_failed_file_ready(struct platform_positioned_file *f,
+                                 struct platform_positioned_file_snapshot *before)
+{
+    return ls_failed_owned_file(f) &&
+        platform_positioned_file_snapshot(f, before) &&
+        before->size > 0 && before->size <= LS_FAILED_PHASE_BYTES;
+}
+
+
+static bool ls_failed_read_all(const struct platform_positioned_file *f,
+                               char *body, size_t size)
+{
+    size_t used = 0;
+    while (used < size) {
+        int64_t got = platform_positioned_file_read(f, body + used, size - used, used);
+        if (got <= 0) return false;
+        used += (size_t)got;
+    }
+    return true;
+}
+
+
+static char *ls_failed_snapshot(struct ls_stats *s, const char *attempt, size_t *size)
+{
+    char directory[LS_PATH];
+    int n = snprintf(directory, sizeof(directory), "%s/%s", s->failed_attempts_dir, attempt);
+    if (n <= 0 || (size_t)n >= sizeof(directory)) return NULL;
+    uintptr_t held;
+    if (!platform_private_directory_open_validated(directory, &held)) return NULL;
+    struct platform_positioned_file f;
+    struct platform_positioned_file_snapshot before, after;
+    platform_positioned_file_init(&f);
+    bool opened = platform_positioned_file_open_beneath(&f, directory, "phases.txt");
+    platform_private_directory_close(held);
+    if (!opened) return NULL;
+    bool ok = ls_failed_file_ready(&f, &before);
+    char *body = ok ? zcl_malloc((size_t)before.size + 1, "land_stats_failed_phases") : NULL;
+    if (ok && !body) s->oom = true;
+    ok = ok && body && ls_failed_read_all(&f, body, (size_t)before.size) && platform_positioned_file_snapshot(&f, &after) &&
+        platform_positioned_file_snapshot_equal(&before, &after) && ls_failed_owned_file(&f);
+    platform_positioned_file_close(&f);
+    if (!ok) { free(body); return NULL; }
+    body[before.size] = 0;
+    *size = (size_t)before.size;
+    return body;
+}
+
+struct ls_failed_cpu_pair { uint64_t self, children; unsigned state; };
+
+/* 1 means continue; 0 means incomplete; -1 means malformed. The producer
+ * appends the self and reaped-child counters once, adjacent, at worker exit. */
+static bool ls_failed_cpu_value(const char *text, uint64_t *out)
+{
+    return ls_number(text, out) && *out <= INT64_MAX;
+}
+
+
+static int ls_failed_cpu_line(char *line, size_t length, size_t row,
+    const char *attempt, struct ls_failed_cpu_pair *cpu)
+{
+    if (!strncmp(line, "step=attempt", 12) &&
+        (line[12] == 32 || line[12] == 9 || line[12] == 10))
+        return row == 0 && ls_attempt_header(line, attempt) ? 1 : -1;
+    if (!strncmp(line, "proof_cpu_self_ms=", 18)) {
+        line[length - 1] = 0;
+        if (cpu->state || !ls_failed_cpu_value(line + 18, &cpu->self)) return -1;
+        cpu->state = 1;
+        return 1;
+    }
+    if (!strncmp(line, "proof_cpu_children_ms=", 22)) {
+        line[length - 1] = 0;
+        if (cpu->state != 1 || !ls_failed_cpu_value(line + 22, &cpu->children)) return -1;
+        cpu->state = 2;
+        return 1;
+    }
+    return cpu->state ? 0 : 1;
+}
+
+static int ls_failed_scan(char *body, size_t size, const char *attempt, uint64_t *cpu_ms)
+{
+    if (memchr(body, 0, size)) return -1;
+    if (!size || body[size - 1] != '\n') return 0;
+    size_t offset = 0, row = 0;
+    struct ls_failed_cpu_pair cpu = {0};
+    while (offset < size) {
+        char *end = memchr(body + offset, '\n', size - offset);
+        size_t length = (size_t)(end - (body + offset)) + 1;
+        if (length > LS_LINE_MAX) return -1;
+        char line[LS_LINE_MAX + 2];
+        memcpy(line, body + offset, length);
+        line[length] = 0;
+        int result = ls_failed_cpu_line(line, length, row, attempt, &cpu);
+        if (result != 1) return result;
+        offset += length;
+        ++row;
+    }
+    if (cpu.state != 2) return 0;
+    if (!ls_add_value(&cpu.self, cpu.children)) return -1;
+    *cpu_ms = cpu.self;
+    return 1;
+}
+
+static int ls_failed_phase(struct ls_stats *s, const char *attempt, uint64_t *cpu_ms)
+{
+    size_t size = 0;
+    char *body = ls_failed_snapshot(s, attempt, &size);
+    if (!body) return 0;
+    int result = ls_failed_scan(body, size, attempt, cpu_ms);
+    free(body);
+    return result;
+}
+
+
+/* Exclude any uniquely bound landed observation from the failed bucket; the
+ * landed phase projection already counts that same physical attempt. */
+static bool ls_failed_overlaps_landed(const struct ls_stats *s, const char *attempt)
+{
+    for (size_t i = 0; i < s->npairs; ++i) {
+        const struct ls_pair_row *pair = &s->pairs[i];
+        size_t len = strlen(pair->key);
+        if (pair->unique_attempt && !strncmp(attempt, pair->key, len) &&
+            strlen(attempt) == len + 6) return true;
+    }
+    return false;
+}
+
+static void ls_failed_phases(struct ls_stats *s)
+{
+    for (size_t i = 0; i < s->nfailed_refs; ++i) {
+        struct ls_failed_ref *ref = &s->failed_refs[i];
+        if (ls_failed_overlaps_landed(s, ref->attempt)) {
+            s->failed_overlap_rows += ref->rows;
+            s->failed_unknown_rows += ref->rows;
+            continue;
+        }
+        uint64_t cpu_ms = 0;
+        int result = ls_failed_phase(s, ref->attempt, &cpu_ms);
+        if (result < 0) { s->attempt_error = true; continue; }
+        if (result == 0) {
+            ++s->failed_unavailable_attempts;
+            s->failed_unknown_rows += ref->rows;
+            continue;
+        }
+        if (!ls_add_value(&s->failed_cpu_ms, cpu_ms)) { s->attempt_error = true; continue; }
+        ++s->failed_observed_attempts;
+        s->failed_observed_rows += ref->rows;
+    }
+}
+
 
 /* Nearest-rank percentile of a sorted array; p in percent. */
 static int64_t ls_pct(const int64_t *sorted, size_t n, int p)
@@ -935,6 +1228,29 @@ static void ls_attempt_json(const struct ls_stats *s, struct json_value *out)
     ls_attach(out, "attempts", &v);
 }
 
+static void ls_failed_cpu_json(const struct ls_stats *s, struct json_value *out)
+{
+    struct json_value v;
+    ls_new_obj(&v);
+    (void)json_push_kv_str(&v, "source", "retained_mutable_phases_not_receipt_bound");
+    (void)json_push_kv_str(&v, "unit", "cpu_seconds");
+    (void)json_push_kv_str(&v, "measurement", "terminal_self_plus_reaped_children");
+    (void)json_push_kv_int(&v, "failed_rows", s->rows[LS_FAILED]);
+    (void)json_push_kv_int(&v, "sampled_rows", s->failed_observed_rows);
+    (void)json_push_kv_int(&v, "sampled_attempts", s->failed_observed_attempts);
+    (void)json_push_kv_int(&v, "unavailable_attempts", s->failed_unavailable_attempts);
+    (void)json_push_kv_int(&v, "unknown_rows", s->failed_unknown_rows);
+    (void)json_push_kv_bool(&v, "all_read_failed_rows_observed", s->failed_unknown_rows == 0);
+    (void)json_push_kv_int(&v, "overlap_with_landed_rows", s->failed_overlap_rows);
+    (void)json_push_kv_int(&v, "omitted_rows", s->failed_omitted_rows);
+    if (s->failed_observed_attempts)
+        (void)json_push_kv_real(&v, "observed_cpu_s", (double)s->failed_cpu_ms / 1000.0);
+    else
+        ls_push_null(&v, "observed_cpu_s");
+    ls_attach(out, "failed_proof_cpu", &v);
+}
+
+
 static void ls_extra_json(struct ls_stats *s, struct json_value *out)
 {
     struct json_value v, steps;
@@ -951,6 +1267,7 @@ static void ls_extra_json(struct ls_stats *s, struct json_value *out)
     }
     ls_attach(out, "queue_wait", &v);
     ls_attempt_json(s, out);
+    ls_failed_cpu_json(s, out);
     if (!s->attempts_readable) {
         ls_push_null(out, "proof_steps");
         return;
@@ -1271,6 +1588,8 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
         free(s);
         return;
     }
+    if (!platform_directory_canonical_real(attempts, s->failed_attempts_dir, sizeof(s->failed_attempts_dir)))
+        s->failed_attempts_dir[0] = 0;
     s->window_start = now - hours * 3600;
     s->window_end = now;
     if (!ls_read(path, s, &src))
@@ -1281,6 +1600,7 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
         if (s->npairs)
             qsort(s->pairs, s->npairs, sizeof(*s->pairs), ls_cmp_pair);
         ls_attempts(s, attempts);
+        ls_failed_phases(s);
         ls_train_groups(s);
         if (s->oom)
             ls_invalid(reply, "out of memory collecting stats", "oom");
