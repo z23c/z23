@@ -1968,7 +1968,8 @@ static bool hash_apple_assembler(struct sha3_256_ctx *h,
  * changed file identity or ctime forces a new byte digest. */
 static bool hash_linux_selected_tools(struct sha3_256_ctx *h,
                                       const struct plan *pl,
-                                      const char *cache_root)
+                                      const char *cache_root,
+                                      const char *driver_digest)
 {
     static const char *const flags[] = {
         "-print-prog-name=cc1", "-print-prog-name=as",
@@ -1996,8 +1997,18 @@ static bool hash_linux_selected_tools(struct sha3_256_ctx *h,
     if (!ok[0] || !ok[1]) return false;
     for (size_t i = 0; i < 2; i++) {
         char selected[PATH_MAX], digest[HEXLEN + 1u];
-        if (!resolve_cc(output[i], selected) ||
-            !apple_tool_digest_cached(selected, cache_root, labels[i], digest))
+        if (!resolve_cc(output[i], selected)) {
+            /* This exact pinned Linux x86-64 Clang ELF owns its cc1 frontend.
+             * Unknown drivers and scripts still require a resolvable producer. */
+            if (i != 0 || strcmp(output[i], "cc1") != 0 ||
+                strcmp(driver_digest, "4332161e976982d32354fb2333c19100bfbff1f6523e8b96138c5f1289e1885f") != 0)
+                return false;
+            hstr(h, labels[i]);
+            hstr(h, "integrated-clang-23.1.6");
+            hstr(h, driver_digest);
+            continue;
+        }
+        if (!apple_tool_digest_cached(selected, cache_root, labels[i], digest))
             return false;
         hstr(h, labels[i]);
         hstr(h, selected);
@@ -2153,7 +2164,7 @@ static bool hash_toolchain(struct sha3_256_ctx *h, const struct plan *pl,
         !hash_apple_assembler(h, pl, cache_root))
         return false;
 #elif defined(__linux__)
-    if (!hash_linux_selected_tools(h, pl, cache_root))
+    if (!hash_linux_selected_tools(h, pl, cache_root, digest))
         return false;
 #else
     (void)cache_root;

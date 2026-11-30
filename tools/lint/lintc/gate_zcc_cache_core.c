@@ -17,6 +17,15 @@
 #include "lintc.h"
 #include "gate_zcc_cache_priv.h"
 
+/* Controlled wrappers report the delegated compiler as the integrated
+ * frontend. Unknown production wrappers remain unkeyable. */
+#define ZC_WRAPPER_CC1 \
+    "if [ \"$1\" = -print-prog-name=cc1 ]; then\n" \
+    "  p=$(cc -print-prog-name=cc1) || exit $?\n" \
+    "  if [ \"$p\" = cc1 ]; then command -v cc; else printf '%s\\n' \"$p\"; fi\n" \
+    "  exit $?\nfi\n"
+
+
 static int log_special_files(void)
 {
     char sha[ZC_SHA];
@@ -137,7 +146,9 @@ int zc_sec_envfilter(void)
                                eo, NULL };
     char e1[ZC_SHA], warm[ZC_SHA], audit[ZC_SHA], e2[ZC_SHA];
     if (zc_put("compiler-environment",
-               "#!/bin/sh\n[ -z \"${BUILD_SOURCE_RECORD+x}\" ] || exit 71\n"
+               "#!/bin/sh\n"
+               ZC_WRAPPER_CC1
+               "[ -z \"${BUILD_SOURCE_RECORD+x}\" ] || exit 71\n"
                "[ -z \"${DEVBUILD_UNIT+x}\" ] || exit 72\n"
                "[ -z \"${ZCL_DEV_LINKER+x}\" ] || exit 73\n"
                "exec cc \"-DZCC_ENV_VALUE=${ZCC_REAL_FLAG:-1}\" \"$@\"\n") ||
@@ -177,6 +188,7 @@ int zc_sec_compilerversion(void)
     const char *const av[] = { zc.zcc, cv, "-c", zcw("version.c"), "-o",
                                zcw("version.o"), NULL };
     if (zc_put("compiler-version", "#!/usr/bin/env bash\n"
+               ZC_WRAPPER_CC1
                "exec cc -DZCC_COMPILER_VERSION=1 \"$@\"\n") ||
         chmod(cv, 0755) != 0 ||
         zc_put("version.c",
@@ -217,7 +229,9 @@ int zc_sec_truncated(void)
 }
 
 static const char zc_racing_cc[] =
-    "#!/usr/bin/env bash\nset -euo pipefail\nhas_output=0\n"
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    ZC_WRAPPER_CC1
+    "has_output=0\n"
     "for arg in \"$@\"; do\n"
     "    [ \"$arg\" = -E ] && exec \"$ZCC_RACE_CC\" \"$@\"\n"
     "    [ \"$arg\" = -o ] && has_output=1\ndone\n"

@@ -25,6 +25,7 @@ static int is_linux(void)
 }
 
 static char lt_cc[ZC_PATH];
+static bool lt_clang;
 
 static int lt_compile(const char *cache, int disable)
 {
@@ -32,10 +33,13 @@ static int lt_compile(const char *cache, int disable)
                            zcf("ZCC_LOG=%s", zcw("linux-tool.log")) };
     if (disable)
         env[2] = "ZCC_DISABLE=1";
-    const char *const av[] = { zc.zcc, lt_cc, "-std=c23", "-O1",
+    const char *const gcc[] = { zc.zcc, lt_cc, "-std=c23", "-O1",
         zcf("-B%s/linux-tools/", zc.work), "-c", zcw("linux-tool.c"), "-o",
         zcw("linux-tool.o"), NULL };
-    return zc_x(av, env, NULL);
+    const char *const clang[] = { zc.zcc, lt_cc, "-std=c23", "-O1",
+        "-fno-integrated-as", zcf("-B%s/linux-tools/", zc.work), "-c",
+        zcw("linux-tool.c"), "-o", zcw("linux-tool.o"), NULL };
+    return zc_x(lt_clang ? clang : gcc, env, NULL);
 }
 
 static int lt_preprocess(const char *outname)
@@ -209,12 +213,21 @@ static int lt_preprocess_overlap(void)
         .env = env, .errf = "/dev/null" };
     if (zc_run(&c) != 0)
         return 1;
-    zc_disp_in(zcw("preprocess-overlap.log"), "MISS",
-               "Linux overlapped preprocessing was not a cold MISS");
+    zc_disp_in(zcw("preprocess-overlap.log"), lt_clang ? "UNKEY" : "MISS",
+               "Linux overlapped preprocessing had the wrong cold disposition");
     if (zc_run(&c) != 0)
         return 1;
-    zc_disp_in(zcw("preprocess-overlap.log"), "HIT",
-               "Linux overlapped preprocessing was not a warm HIT");
+    zc_disp_in(zcw("preprocess-overlap.log"), lt_clang ? "UNKEY" : "HIT",
+               "Linux overlapped preprocessing had the wrong warm disposition");
+    if (lt_clang) {
+        FILE *log = fopen(zcw("preprocess-overlap.log"), "r");
+        int unkey = 0;
+        char line[ZC_LINE];
+        while (log && fgets(line, sizeof line, log))
+            if (strncmp(line, "UNKEY", 5) == 0) unkey++;
+        if (log) fclose(log);
+        zc_want(unkey == 2, "two unknown wrapper invocations must both be UNKEY");
+    }
     zc_want(zc_exists(zcw("overlap-cc1")) && zc_exists(zcw("overlap-pp")),
             "Linux preprocessing did not overlap toolchain hashing");
     return 0;
@@ -271,6 +284,41 @@ static int lt_scratch_refusals(void)
     return 0;
 }
 
+static bool lt_select_compiler(void)
+{
+    char frontend[ZC_PATH];
+    if (!zc_which("cc", lt_cc, sizeof lt_cc) ||
+        lt_prog_name("cc1", frontend, sizeof frontend)) return false;
+    lt_clang = strcmp(frontend, "cc1") == 0;
+    return true;
+}
+
+/* Change the exact driver bytes without changing its behavior. */
+static int lt_pinned_tamper(void)
+{
+    const char *driver = zcw("clang-mutant");
+    const char *const env[] = { zc_zd("clang-mutant-cache"), NULL };
+    const char *const av[] = { zc.zcc, driver, "-std=c23", "-c",
+        zcw("linux-tool.c"), "-o", zcw("clang-mutant.o"), NULL };
+    if (zc_copy(lt_cc, driver, 0) || chmod(driver, 0700) || zc_x(av, env, NULL))
+        return 1;
+    zc_disp("MISS", "copied pinned driver did not start cold");
+    if (zc_x(av, env, NULL)) return 1;
+    zc_disp("HIT", "copied pinned driver did not hit");
+    FILE *f = fopen(driver, "ab");
+    if (!f) return 1;
+    bool ok = fputc(0, f) != EOF;
+    if (fclose(f) != 0 || !ok || zc_x(av, env, NULL)) return 1;
+    zc_disp("UNKEY", "changed pinned driver was still authorized");
+    return 0;
+}
+
+static int lt_clang_checks(void)
+{
+    if (lt_pinned_tamper() || lt_query_failure()) return 1;
+    return lt_preprocess_overlap();
+}
+
 int zc_sec_linux(void)
 {
     char as[ZC_PATH];
@@ -278,8 +326,7 @@ int zc_sec_linux(void)
         return 0;
     zc_want(lt_compiler_scratch() == 0, "private compiler scratch selection failed");
     zc_want(lt_scratch_refusals() == 0, "unsafe compiler scratch was accepted");
-    if (!zc_which("gcc-14", lt_cc, sizeof lt_cc) &&
-        !zc_which("gcc", lt_cc, sizeof lt_cc))
+    if (!lt_select_compiler())
         return 1;
     if (lt_prog_name("as", as, sizeof as) || !zc_which(as, lt_as_real, sizeof lt_as_real) ||
         csr_mkdirs(zcw("linux-tools")) ||
@@ -289,6 +336,7 @@ int zc_sec_linux(void)
         return 1;
     if (lt_mutate("assembler", "as", "linux-tool-cache", lt_rewrite_as))
         return 1;
+    if (lt_clang) return lt_clang_checks();
     if (lt_prog_name("cc1", lt_fe_real, sizeof lt_fe_real))
         return 1;
     zc_want(access(lt_fe_real, X_OK) == 0, "Linux selected frontend is unavailable");
@@ -318,7 +366,11 @@ static int nl_cc(const char *dir, const char *cc, const char *src,
     const char *const env[] = { zcf("PWD=%s", dir), zcf("ZCC_DIR=%s", cache), NULL };
     const char *const av[] = { zc.zcc, cc, "-std=c23", "-O1",
         zcf("-ffile-prefix-map=%s=/zcl", dir), src, lib, "-o", out, extra, NULL };
-    struct zc_cmd c = { .cwd = dir, .argv = av, .env = env, .errf = "/dev/null" };
+    const char *const clang_lto[] = { zc.zcc, cc, "-std=c23", "-O1",
+        zcf("-ffile-prefix-map=%s=/zcl", dir), src, lib, "-o", out,
+        "-flto=auto", "-fuse-ld=lld", NULL };
+    bool use_lld = lt_clang && extra && strcmp(extra, "-flto=auto") == 0;
+    struct zc_cmd c = { .cwd = dir, .argv = use_lld ? clang_lto : av, .env = env, .errf = "/dev/null" };
     return zc_run(&c);
 }
 
@@ -347,7 +399,7 @@ static int nl_default_search(const char *cold, const char *warm, const char *err
     if (nl_cc(a, "cc", "named.c", "-lm", zcw("n.lto.a"), def, "-flto=auto") ||
         nl_cc(b, "cc", "named.c", "-lm", zcw("n.lto.b"), def, "-flto=auto"))
         return 1;
-    nl_is(cold, "unexpected -flto default-search disposition");
+    nl_is(lt_clang ? "BYPASS" : cold, "unexpected -flto default-search disposition");
     if (zc_put("named-error.c", "#error ZCC_NAMED_LIBRARY_DIAGNOSTIC\n"))
         return 1;
     const char *src = zcw("named-error.c"), *bin = zcw("named-error");
@@ -383,7 +435,11 @@ static int nl_fb(const char *lib, const char *cache)
 static int nl_linux_fake(void)
 {
     const char *nlf = zcw("nlfake"), *cache = zcw("cache"), *unkey = zcw("cache-unkey");
-    if (zc_put("nlcc", zcf("#!/usr/bin/env bash\ncase \" $* \" in *\" -print-search-dirs \"*) "
+    if (zc_put("nlcc", zcf("#!/usr/bin/env bash\n"
+                           "if [ \"$1\" = -print-prog-name=cc1 ]; then\n"
+                           " p=$(cc -print-prog-name=cc1); if [ \"$p\" = cc1 ]; then command -v cc; else echo \"$p\"; fi; exit\n"
+                           "fi\ncase \" $* \" in *\" -print-search-dirs \"*) "
+
                            "printf 'programs: =/x/\\nlibraries: =%s\\n'; exit 0 ;; esac\n"
                            "exec cc \"$@\" -L\"%s\"\n", nlf, nlf)) ||
         chmod(zcw("nlcc"), 0755) != 0 || zc_put("nl.a/fake.c", "int main(void){return 0;}\n"))

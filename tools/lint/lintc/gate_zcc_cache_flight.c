@@ -29,6 +29,10 @@ static const char *sp(const char *name)
 
 static const char sf_wrapper[] =
     "#!/usr/bin/env bash\nset -euo pipefail\n"
+    "if [ \"$1\" = -print-prog-name=cc1 ]; then\n"
+    " p=$(\"$SF_CC\" -print-prog-name=cc1); if [ \"$p\" = cc1 ]; then printf '%s\\n' \"$SF_CC\"; else echo \"$p\"; fi; exit\n"
+    "fi\n"
+
     "for argument in \"$@\"; do\n"
     "    case \"$argument\" in -E|--version|-dump*|-print-prog-name=*) "
     "exec \"$SF_CC\" \"$@\" ;; esac\ndone\n"
