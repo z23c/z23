@@ -2009,6 +2009,22 @@ static bool cas_profile_route_help(const char *home, char *parent, const char *r
            plain_rc == 0 && !strstr(out, "projected reducer route=");
 }
 
+static bool cas_release_alias_route(char **selected, const char *home,
+                                    char *out, size_t cap)
+{
+    selected[1] = (char *)"-testnet-profile=ironwood-testnet";
+    return cas_run(selected, home, out, cap) == 0 &&
+        strstr(out, "Ironwood profile ironwood-release2: projected reducer route=") != NULL;
+}
+
+static bool cas_release_routes(char **selected, const char *home, char *parent,
+                               char *out, size_t cap)
+{
+    bool routes = cas_profile_route_help(home, parent, out);
+    bool alias_route = cas_release_alias_route(selected, home, out, cap);
+    return routes && alias_route;
+}
+
 static int cas_test_release2_profile(void)
 {
     int failures = 0;
@@ -2032,10 +2048,7 @@ static int cas_test_release2_profile(void)
             parent, (char *)"-testballotcatalog=bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af",
             (char *)"-help", NULL};
         int selected_rc = cas_run(selected, home, out, sizeof(out));
-        bool routes = cas_profile_route_help(home, parent, out);
-        selected[1] = (char *)"-testnet-profile=ironwood-testnet";
-        int alias_rc = cas_run(selected, home, out, sizeof(out));
-        bool alias_route = strstr(out, "Ironwood profile ironwood-release2: projected reducer route=") != NULL;
+        bool routes = cas_release_routes(selected, home, parent, out, sizeof(out));
         FILE *f = fopen(marker, "r");
         bool marked = f && fread(value, 1, sizeof value, f) ==
             strlen("z23-research-profile:ironwood-release2:v1\n");
@@ -2047,7 +2060,7 @@ static int cas_test_release2_profile(void)
         int foreign_rc = cas_run(selected, home, out, sizeof(out));
         (void)test_rm_rf_recursive(home);
         ASSERT(wrong_rc != 0 && untouched && wrong_no_route && selected_rc == 0 &&
-               routes && alias_rc == 0 && alias_route && marked && foreign_rc != 0);
+               routes && marked && foreign_rc != 0);
         PASS();
     } _test_next:;
     return failures;
