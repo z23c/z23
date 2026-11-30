@@ -250,28 +250,12 @@ build/bin/z23-dev agentdevstatus
 build/bin/z23-dev agentbuild
 ```
 
-`make dev-watch` is the save-driven AI/operator loop: `MODE=verify` (default)
-and `MODE=check` are the two public modes and only ever verify; `auto`,
-`apply`, `hotswap`, `reload`, and `stage` are Phase-0 contained and refuse
-before any runtime publication. Each attempted save writes one
-`zcl.dev_cycle.v1` verdict under `~/.local/state/zclassic23-dev/cycles/` and
-refreshes `latest-cycle.json`. `make dev-watch-selftest` is the deterministic
-contract test; `make dev-activation-selftest` and
-`make dev-recovery-selftest` exercise the otherwise-unreachable
-activation/recovery machinery inside `/tmp` fixtures only — no public
-environment variable reaches the real dev HOME/unit.
-The registry-owned C23 interface (`build/bin/z23-dev dev loop
-ensure|status|wait`) reaches the same verify-only cycle without the shell
-wrapper. `make agent-loop` is the manual one-shot form
-(`ZCL_AGENT_LOOP_BIN=1` also links the dev binary); `make agent-doctor` and
-`make agent-dev-status` are the no-build status checks
-(`ARGS=--json` for `zcl.agent_doctor.v1` / `zcl.agent_dev_status.v2`).
-`make agent-index` regenerates `compile_commands.json`; `make dev-loop-bench`
-writes `zcl.dev_loop_bench.v1` latency samples. Full field-level semantics —
-every mode, the content-addressed generation/activation transaction, deploy
-guards, and the `agent-*` status contracts — live in
-[`docs/agent/AGENT_API.md`](../agent/AGENT_API.md) "Build loop"; this page stays the
-practical command list.
+Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. Field-level semantics for the commands above live in
+[`../agent/AGENT_API.md`](../agent/AGENT_API.md) "Build loop". Public
+`make dev-watch` modes only verify. `auto`, `apply`, `hotswap`, `reload`,
+and `stage` refuse before any runtime publication.
 
 Foreground candidate preflight uses `build/bin/z23 ops selftest`. It
 validates every native leaf and generated input schema inside the candidate
