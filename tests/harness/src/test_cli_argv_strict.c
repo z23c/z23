@@ -2311,6 +2311,36 @@ static int cas_test_unselected_marker_names(void)
     return failures;
 }
 
+static int cas_test_addnode_file_warning(void)
+{
+    int failures = 0;
+    TEST("CLI: the addnode file form is recognized without hiding typos") {
+        char home[PATH_MAX];
+        test_fmt_tmpdir(home, sizeof(home), "zcl_cas_addnode_file", "home");
+        (void)test_ensure_tmproot();
+        cas_mkdir_p(home);
+        char *valid[] = {(char *)CAS_BIN, (char *)"-addnode-file=/tmp/peers", (char *)"-version", NULL};
+        char *empty[] = {(char *)CAS_BIN, (char *)"-addnode-file=", (char *)"-version", NULL};
+        char *bare[] = {(char *)CAS_BIN, (char *)"-addnode-file", (char *)"-version", NULL};
+        char *typo[] = {(char *)CAS_BIN, (char *)"--addnode-file=/tmp/peers", (char *)"-version", NULL};
+        char out[8192] = {0};
+        ASSERT_EQ(cas_run(valid, home, out, sizeof(out)), 0);
+        ASSERT(!cas_contains(out, "unrecognized flag"));
+        memset(out, 0, sizeof(out));
+        ASSERT_EQ(cas_run(empty, home, out, sizeof(out)), 0);
+        ASSERT(cas_contains(out, "unrecognized flag"));
+        memset(out, 0, sizeof(out));
+        ASSERT_EQ(cas_run(bare, home, out, sizeof(out)), 0);
+        ASSERT(cas_contains(out, "unrecognized flag '-addnode-file'"));
+        memset(out, 0, sizeof(out));
+        ASSERT_EQ(cas_run(typo, home, out, sizeof(out)), 0);
+        ASSERT(cas_contains(out, "unrecognized flag '--addnode-file=/tmp/peers'"));
+        test_cleanup_tmpdir(home);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_cli_argv_strict(void)
 {
     int failures = 0;
@@ -2385,6 +2415,7 @@ int test_cli_argv_strict(void)
 #endif
     failures += cas_test_explicit_bind_failure_exits();
     failures += cas_test_noisetransport_is_recognized();
+    failures += cas_test_addnode_file_warning();
     failures += cas_test_overlong_datadir_refuses();
     failures += cas_test_overlong_home_default_refuses();
     failures += cas_test_zcl_rpc_overlong_datadir_refuses();

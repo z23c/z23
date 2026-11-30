@@ -684,6 +684,9 @@ static int args_arm_peer_wiring(const char *arg,
         if (ctx->n_addnode_peers < APP_CONNECT_PEERS_MAX)
             ctx->addnode_peers[ctx->n_addnode_peers++] = arg + 9;
     }
+    else if (strncmp(arg, "-addnode-file=", 14) == 0 && arg[14] != 0) {
+        /* The file is read by main_wire_explicit_addnodes after init. */
+    }
     else if (strncmp(arg, "-connect=", 9) == 0) {
         ctx->connect_only = true; /* peer wiring happens after init */
         /* Record the peer host so the instant-on weld can use the ONLY
