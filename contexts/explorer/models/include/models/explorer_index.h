@@ -114,6 +114,13 @@ bool db_sprout_nullifier_save(struct node_db *ndb, const uint8_t nullifier[32],
 bool db_view_integrity_save(struct node_db *ndb, int64_t height,
                             const uint8_t sha3[32]);
 
+enum db_receipt_read_result { DB_RECEIPT_READ_ERROR = -1, DB_RECEIPT_READ_MISSING = 0,
+                              DB_RECEIPT_READ_FOUND = 1 };
+/* Distinguish missing from unreadable; output is modified only when found. */
+enum db_receipt_read_result db_view_integrity_get_checked(struct node_db *ndb,
+                                                           int64_t height,
+                                                           uint8_t sha3_out[32]);
+
 /* Read the receipt recorded at exactly `height`. Returns false for invalid
  * arguments, a closed db, a missing row, or a malformed blob whose length is
  * not exactly 32 bytes. On every false return, `sha3_out` is left untouched. */

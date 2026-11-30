@@ -10,7 +10,7 @@ cognition/modules/codeindex/src/codeindex.c 1
 cognition/modules/codeindex/src/codeindex_pages.c 3
 cognition/modules/codeindex/src/codeindex_store_read.c 3
 contexts/explorer/controllers/include/controllers/explorer_internal.h 3
-contexts/explorer/models/src/explorer_index.c 2
+contexts/explorer/models/src/explorer_index.c 1
 contexts/explorer/views/include/views/explorer_factoids_internal.h 2
 contexts/explorer/views/src/explorer_factoids_addresses.c 1
 contexts/explorer/views/src/explorer_factoids_blocktimes.c 3

@@ -464,6 +464,8 @@ static int check_receipt_height_read(struct node_db *ndb,
     printf("explorer_index: model reads the exact receipt height... ");
     uint8_t got[32] = {0};
     if (db_view_integrity_get(ndb, 1, got) &&
+        memcmp(got, out_receipt, 32) == 0 &&
+        db_view_integrity_get_checked(ndb, 1, got) == DB_RECEIPT_READ_FOUND &&
         memcmp(got, out_receipt, 32) == 0) {
         printf("OK\n");
         return 0;
@@ -482,7 +484,10 @@ static int check_missing_receipt_read_untouched(struct node_db *ndb)
     memcpy(before, sentinel, sizeof(before));
     bool missing = db_view_integrity_get(ndb, 99, sentinel);
     bool negative = db_view_integrity_get(ndb, -1, sentinel);
-    if (!missing && !negative && memcmp(sentinel, before, 32) == 0) {
+    if (!missing && !negative &&
+        db_view_integrity_get_checked(ndb, 99, sentinel) == DB_RECEIPT_READ_MISSING &&
+        db_view_integrity_get_checked(ndb, -1, sentinel) == DB_RECEIPT_READ_ERROR &&
+        memcmp(sentinel, before, 32) == 0) {
         printf("OK\n");
         return 0;
     }
@@ -648,6 +653,8 @@ static int check_malformed_receipt_lengths(struct node_db *ndb)
     bool short_found = db_view_integrity_get(ndb, 3, sentinel);
     bool long_found = db_view_integrity_get(ndb, 4, sentinel);
     if (rc == SQLITE_OK && !short_found && !long_found &&
+        db_view_integrity_get_checked(ndb, 3, sentinel) == DB_RECEIPT_READ_ERROR &&
+        db_view_integrity_get_checked(ndb, 4, sentinel) == DB_RECEIPT_READ_ERROR &&
         memcmp(sentinel, before, 32) == 0) {
         printf("OK\n");
         return 0;

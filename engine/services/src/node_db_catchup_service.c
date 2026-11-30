@@ -246,7 +246,7 @@ static bool sync_block_lean(struct node_db *ndb,
                             const uint8_t prev_receipt[32],
                             uint8_t out_receipt[32], bool *receipt_stored)
 {
-    if (!ndb || !ndb->open || !blk || !pindex || !pindex->phashBlock)
+    if (!ndb || !ndb->open || !blk || !pindex || !pindex->phashBlock || !receipt_stored)
         LOG_FAIL("sync", "sync_block_lean: invalid args (ndb=%p, blk=%p, pindex=%p, hash=%p)",
                  (void *)ndb, (void *)blk, (void *)pindex,
                  (const void *)(pindex ? pindex->phashBlock : NULL));
@@ -298,6 +298,8 @@ static bool sync_block_lean(struct node_db *ndb,
                                       NULL, NULL, receipt_stored))
         LOG_FAIL("catchup", "sync_block_lean: explorer projection failed at height %d",
                  pindex->nHeight);
+    if (!node_db_catchup_receipt_store_ok(ndb, prev_receipt != NULL, *receipt_stored, pindex->nHeight))
+        LOG_FAIL("catchup", "sync_block_lean: receipt invalidation failed at height %d", pindex->nHeight);
     connect_block_shielded_values(blk, &db_blk.sprout_value,
                                   &db_blk.sapling_value, NULL);
 
@@ -685,19 +687,6 @@ static bool catchup_pass_suppressed(void)
     return refold_in_progress();
 }
 
-static int catchup_start_height(int db_tip)
-{
-    int start = db_tip + 1;
-    if (start < 0) start = 0;
-    return start;
-}
-
-static bool catchup_seed_receipt(struct node_db *ndb, int start,
-                                 uint8_t prev_receipt[32])
-{
-    return start == 0 || db_view_integrity_get(ndb, start - 1, prev_receipt);
-}
-
 static void catchup_pump_watchdog(int h)
 {
     /* Pump systemd watchdog liveness during long node_db sync-catchup
@@ -713,14 +702,6 @@ static struct zcl_result catchup_map_if_needed(
     if (nfile != *cached_file)
         return catchup_map_file(cache, cached_file, datadir, nfile);
     return ZCL_OK;
-}
-
-static bool catchup_batch_due(int indexed, int batch_size,
-                              const struct catchup_batch *cb)
-{
-    int64_t t_now = node_db_catchup_lock_guard_now_ms();
-    return indexed % batch_size == 0 ||
-           node_db_catchup_lock_guard_batch_due(t_now - cb->t_start);
 }
 
 static void catchup_capture_busy_snapshot(struct node_db *ndb, bool failed,
@@ -787,7 +768,7 @@ static bool catchup_wallet_needs_prefix(const struct wallet *w)
  * -catchup-from-seed the first height above the shielded seed. */
 static int catchup_first_height(int db_tip, const struct wallet *w)
 {
-    return node_db_catchup_start_height(catchup_start_height(db_tip),
+    return node_db_catchup_start_height(node_db_catchup_next_height(db_tip),
                                         catchup_wallet_needs_prefix(w));
 }
 
@@ -802,15 +783,15 @@ static int catchup_walk_start(int db_tip, int chain_tip,
                  "— nothing to walk", start - 1, chain_tip);
         return -1; // raw-return-ok:logged above; there is nothing to walk
     }
-    if (node_db_catchup_from_seed() && start == catchup_start_height(db_tip) &&
+    if (node_db_catchup_from_seed() && start == node_db_catchup_next_height(db_tip) &&
         catchup_wallet_needs_prefix(w))
         LOG_INFO("catchup", "catchup: -catchup-from-seed ignored: the wallet "
                  "may hold notes at or below the shielded seed; walking from "
                  "%d", start);
-    if (start > catchup_start_height(db_tip))
+    if (start > node_db_catchup_next_height(db_tip))
         LOG_INFO("catchup", "catchup: -catchup-from-seed starts at %d, above "
                  "the shielded seed; heights %d..%d are not walked",
-                 start, catchup_start_height(db_tip), start - 1);
+                 start, node_db_catchup_next_height(db_tip), start - 1);
     return start;
 }
 
@@ -968,7 +949,19 @@ static enum catchup_open catchup_open_pass(struct catchup_pass *ps)
     ps->cb.tx_open = true;
     catchup_sapling_tree_persist_dirty(ps->ndb, &ps->sapling_tree);
 
-    ps->receipt_valid = catchup_seed_receipt(ps->ndb, ps->start, ps->prev_receipt);
+    enum db_receipt_read_result seed = ps->start == 0 ? DB_RECEIPT_READ_FOUND :
+        db_view_integrity_get_checked(ps->ndb, ps->start - 1, ps->prev_receipt);
+    ps->receipt_valid = seed == DB_RECEIPT_READ_FOUND;
+    if (seed == DB_RECEIPT_READ_ERROR)
+        LOG_ERROR("catchup", "catchup: predecessor receipt unreadable at height %d", ps->start - 1);
+    if (seed == DB_RECEIPT_READ_ERROR ||
+        (seed == DB_RECEIPT_READ_MISSING && !db_integrity_receipt_delete_above(ps->ndb, ps->start - 1))) {
+        if (!node_db_rollback(ps->ndb))
+            LOG_ERROR("catchup", "catchup: rollback failed after receipt invalidation");
+        ps->cb.tx_open = false;
+        catchup_unwind_open(ps, "catchup: failed to restore normal mode after receipt invalidation failure");
+        return CATCHUP_OPEN_FAILED;
+    }
     return CATCHUP_OPEN_READY;
 }
 
@@ -1152,7 +1145,7 @@ static enum catchup_step catchup_walk_post(struct catchup_pass *ps,
     }
 #endif
 
-    if (!catchup_batch_due(ps->indexed, ps->batch_size, &ps->cb))
+    if (!node_db_catchup_batch_due(ps->indexed, ps->batch_size, ps->cb.t_start))
         return CATCHUP_STEP_NEXT;
     if (!catchup_set_batch_tip(ps->ndb, pindex, h, &ps->cb.busy_snapshot))
         return CATCHUP_STEP_FAIL;
@@ -1359,6 +1352,9 @@ static void catchup_walk_heights(struct catchup_pass *ps)
         enum catchup_step st = catchup_walk_locate(ps, h, &pindex);
         if (st == CATCHUP_STEP_GO)
             st = catchup_walk_block(ps, pindex, h);
+        if (st == CATCHUP_STEP_NEXT && ps->receipt_valid &&
+            !db_integrity_receipt_delete_above(ps->ndb, h - 1))
+            st = CATCHUP_STEP_FAIL;
         if (st == CATCHUP_STEP_NEXT)
             ps->receipt_valid = false;
         if (st == CATCHUP_STEP_GO)
@@ -1492,6 +1488,7 @@ bool node_db_catchup_test_sync_block_lean(struct node_db *ndb,
 {
     uint8_t prev[32] = {0};
     uint8_t out[32] = {0};
-    return sync_block_lean(ndb, blk, pindex, prev, out, NULL);
+    bool stored = false;
+    return sync_block_lean(ndb, blk, pindex, prev, out, &stored);
 }
 #endif

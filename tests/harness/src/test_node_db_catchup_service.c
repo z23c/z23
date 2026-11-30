@@ -637,6 +637,146 @@ static int ndc_prepare_five_block_fixture(struct ndc_fix_ctx *fx)
     return failures;
 }
 
+struct ndc_receipt_denial { int delete_denied; };
+static int ndc_deny_receipt_invalidation(void *ctx, int action, const char *table,
+                                         const char *column, const char *db, const char *source)
+{
+    struct ndc_receipt_denial *d = ctx;
+    (void)column; (void)db; (void)source;
+    if (table && !strcmp(table, "view_integrity")) {
+        if (action == SQLITE_DELETE) {
+            d->delete_denied = 1;
+            return SQLITE_DENY;
+        }
+    }
+    return SQLITE_OK;
+}
+
+static int ndc_repro_deny_receipt_once(void *ctx, int action, const char *table,
+                                       const char *column, const char *db, const char *source)
+{
+    int *denied = ctx;
+    (void)column; (void)db; (void)source;
+    if (!*denied && action == SQLITE_READ && table && !strcmp(table, "view_integrity")) {
+        *denied = 1;
+        return SQLITE_DENY;
+    }
+    return SQLITE_OK;
+}
+
+/* A prior walk seeds h1/h2 from an old h0 receipt.
+ * A denied predecessor read interrupts a fresh walk after a durable batch;
+ * close/reopen shows whether the next walk reuses the retained old h2. */
+struct ndc_receipt_restart {
+    struct node_db db, ref;
+    struct ndc_fix_ctx *fx;
+    char dir[256], refdir[256];
+    uint8_t zero[32], stale2[32], expected2[32], expected3[32];
+};
+
+static bool ndc_receipt_prepare_reference(struct ndc_receipt_restart *r)
+{
+    uint8_t marker[32], actual[32];
+    memset(marker, 0x5a, sizeof(marker));
+    return ndc_seed_genesis(&r->ref) &&
+        db_view_integrity_save(&r->ref, 99, marker) &&
+        node_db_catchup_service_run(&r->ref, &r->fx->ac, NULL, r->fx->dirF) == NDC_FIX_N &&
+        db_view_integrity_get(&r->ref, 2, r->expected2) &&
+        db_view_integrity_get(&r->ref, 3, r->expected3) &&
+        db_view_integrity_get(&r->ref, 99, actual) && !memcmp(actual, marker, 32);
+}
+
+static bool ndc_receipt_prepare_stale(struct ndc_receipt_restart *r)
+{
+    uint8_t old[32];
+    memset(old, 0xa5, sizeof(old));
+    return db_view_integrity_save(&r->db, 0, old) &&
+        node_db_sync_set_tip(&r->db, r->zero, 0) &&
+        node_db_catchup_service_run(&r->db, &r->fx->ac, NULL, r->fx->dirF) == NDC_FIX_N &&
+        db_view_integrity_get(&r->db, 2, r->stale2) &&
+        memcmp(r->stale2, r->expected2, 32) != 0 &&
+        db_integrity_receipt_delete_above(&r->db, 2) &&
+        db_view_integrity_save(&r->db, 0, r->zero) &&
+        node_db_sync_set_tip(&r->db, r->zero, 0);
+}
+
+static bool ndc_receipt_transient_read(struct ndc_receipt_restart *r)
+{
+    uint8_t actual[32];
+    int denied = 0;
+    bool armed = db_view_integrity_save(&r->db, 2, r->expected2) &&
+        sqlite3_set_authorizer(r->db.db, ndc_repro_deny_receipt_once, &denied) == SQLITE_OK;
+    int rc = armed ? node_db_catchup_service_run(&r->db, &r->fx->ac, NULL, r->fx->dirF) : -99;
+    if (armed) sqlite3_set_authorizer(r->db.db, NULL, NULL);
+    return armed && denied == 1 && rc == -1 &&
+        node_db_sync_get_tip_height(&r->db) == 0 &&
+        db_view_integrity_get(&r->db, 2, actual) && !memcmp(actual, r->expected2, 32);
+}
+
+static bool ndc_receipt_missing_restart(struct ndc_receipt_restart *r)
+{
+    uint8_t actual[32];
+    bool ready = db_view_integrity_save(&r->db, 2, r->stale2) &&
+        sqlite3_exec(r->db.db, "DELETE FROM view_integrity WHERE height=0", NULL, NULL, NULL) == SQLITE_OK;
+    int before_rows = db_block_max_height(&r->db);
+    node_db_catchup_lock_guard_test_set_batch_size(2);
+    node_db_catchup_test_force_reopen_busy(NODE_DB_CATCHUP_REOPEN_MAX_ATTEMPTS);
+    int first = ready ? node_db_catchup_service_run(&r->db, &r->fx->ac, NULL, r->fx->dirF) : -99;
+    node_db_catchup_test_reset_reopen();
+    bool interrupted = ready && first == -1 && node_db_sync_get_tip_height(&r->db) == 2 &&
+        !db_view_integrity_get(&r->db, 2, actual) && !db_view_integrity_get(&r->db, 3, actual);
+    node_db_close(&r->db);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/node.db", r->dir);
+    bool reopened = node_db_open(&r->db, path);
+    int resumed = reopened ? node_db_catchup_service_run(&r->db, &r->fx->ac, NULL, r->fx->dirF) : -99;
+    bool no_h3 = reopened && !db_view_integrity_get(&r->db, 3, actual);
+    return interrupted && reopened && resumed == NDC_FIX_N - 2 && no_h3 &&
+        before_rows == NDC_FIX_N && db_block_max_height(&r->db) == NDC_FIX_N;
+}
+
+static bool ndc_receipt_delete_refused(struct ndc_receipt_restart *r)
+{
+    uint8_t actual[32];
+    struct ndc_receipt_denial fault = {0};
+    bool reset = db_view_integrity_save(&r->db, 2, r->stale2) &&
+        node_db_sync_set_tip(&r->db, r->zero, 0);
+    bool armed = reset && sqlite3_set_authorizer(r->db.db, ndc_deny_receipt_invalidation, &fault) == SQLITE_OK;
+    int rc = armed ? node_db_catchup_service_run(&r->db, &r->fx->ac, NULL, r->fx->dirF) : -99;
+    if (armed) sqlite3_set_authorizer(r->db.db, NULL, NULL);
+    return armed && fault.delete_denied && rc == -1 &&
+        db_view_integrity_get(&r->db, 2, actual) && !memcmp(actual, r->stale2, 32) &&
+        node_db_sync_get_tip_height(&r->db) == 0 && sqlite3_get_autocommit(r->db.db);
+}
+
+static int ndc_repro_stale_receipt_restart(struct ndc_fix_ctx *fx)
+{
+    int failures = 0;
+    struct ndc_receipt_restart r = {.fx = fx};
+    char path[512], refpath[512];
+    test_make_tmpdir(r.dir, sizeof(r.dir), "node_db_catchup", "stale_restart");
+    test_make_tmpdir(r.refdir, sizeof(r.refdir), "node_db_catchup", "stale_reference");
+    snprintf(path, sizeof(path), "%s/node.db", r.dir);
+    snprintf(refpath, sizeof(refpath), "%s/node.db", r.refdir);
+    bool opened = fx->built && node_db_open(&r.db, path) && node_db_open(&r.ref, refpath);
+    node_db_catchup_lock_guard_test_reset();
+    bool reference = opened && ndc_receipt_prepare_reference(&r);
+    NDC_CHECK("healthy pass preserves unrelated receipt suffix", reference);
+    bool stale = reference && ndc_receipt_prepare_stale(&r);
+    NDC_CHECK("prior stale receipt differs from independently derived H2", stale);
+    bool read_ok = stale && ndc_receipt_transient_read(&r);
+    NDC_CHECK("unreadable predecessor preserves valid suffix and cursor", read_ok);
+    bool restart_ok = read_ok && ndc_receipt_missing_restart(&r);
+    NDC_CHECK("restart refuses to extend stale receipt after interrupted rebuild", restart_ok);
+    bool denied = restart_ok && ndc_receipt_delete_refused(&r);
+    NDC_CHECK("failed receipt invalidation rolls back and does not advance", denied);
+    node_db_catchup_lock_guard_test_reset();
+    if (r.db.open) node_db_close(&r.db);
+    if (r.ref.open) node_db_close(&r.ref);
+    test_cleanup_tmpdir(r.dir); test_cleanup_tmpdir(r.refdir);
+    return failures;
+}
+
 static int ndc_check_batch_cap_two(struct ndc_fix_ctx *fx)
 {
     int failures = 0;
@@ -7274,6 +7414,7 @@ int test_node_db_catchup_service(void)
      * node.db instances against one shared fixture datadir. */
     struct ndc_fix_ctx fx = {0};
     failures += ndc_prepare_five_block_fixture(&fx);
+    failures += ndc_repro_stale_receipt_restart(&fx);
     failures += ndc_check_service_conflict_rollback(&fx);
     failures += ndc_check_pace_pause(&fx);
     failures += ndc_check_pace_sparse(&fx);

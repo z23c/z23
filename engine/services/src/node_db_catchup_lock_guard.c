@@ -17,6 +17,7 @@
 // immediately collapse back into its int contract.
 
 #include "services/node_db_catchup_lock_guard.h"
+#include "node_db_catchup_internal.h"
 
 #include "config/db_service.h"
 #include "config/runtime.h"
@@ -399,3 +400,10 @@ void node_db_catchup_lock_guard_test_reset(void)
     t_snapshot_restart_depth = 0;
 }
 #endif
+
+bool node_db_catchup_batch_due(int indexed, int batch_size, int64_t started_ms)
+{
+    int64_t now = node_db_catchup_lock_guard_now_ms();
+    return indexed % batch_size == 0 ||
+           node_db_catchup_lock_guard_batch_due(now - started_ms);
+}

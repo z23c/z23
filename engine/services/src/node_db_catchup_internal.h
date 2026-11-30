@@ -55,6 +55,9 @@ int node_db_catchup_sparse_prefix_target(int indexed,
                                          int32_t proven_applied);
 
 struct node_db;
+int node_db_catchup_next_height(int db_tip);
+bool node_db_catchup_receipt_store_ok(struct node_db *ndb, bool valid, bool stored, int height);
+bool node_db_catchup_batch_due(int indexed, int batch_size, int64_t started_ms);
 struct transaction;
 struct wallet;
 struct wallet_scan_snapshot;

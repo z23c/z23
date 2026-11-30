@@ -299,28 +299,37 @@ bool db_view_integrity_save(struct node_db *ndb, int64_t height,
     AR_FINISH_SAVE(cbs, &rec, ok);
 }
 
+enum db_receipt_read_result db_view_integrity_get_checked(struct node_db *ndb,
+                                                           int64_t height,
+                                                           uint8_t sha3_out[32])
+{
+    if (!ndb || !ndb->open || height < 0 || !sha3_out)
+        return DB_RECEIPT_READ_ERROR;
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_RET(ndb, s, "SELECT sha3_hash FROM view_integrity WHERE height=?",
+                   DB_RECEIPT_READ_ERROR);
+    enum db_receipt_read_result result = DB_RECEIPT_READ_ERROR;
+    uint8_t hash[32];
+    if (AR_BIND_INT(s, 1, height) == SQLITE_OK) {
+        int rc = ar_step_checked(s, "view_integrity receipt read", NULL);
+        if (rc == ZCL_STEP_DONE) result = DB_RECEIPT_READ_MISSING;
+        else if (rc == ZCL_STEP_ROW) {
+            const void *blob = sqlite3_column_blob(s, 0);
+            if (blob && sqlite3_column_bytes(s, 0) == 32) {
+                memcpy(hash, blob, sizeof(hash));
+                result = DB_RECEIPT_READ_FOUND;
+            }
+        }
+    }
+    if (sqlite3_finalize(s) != SQLITE_OK) result = DB_RECEIPT_READ_ERROR;
+    if (result == DB_RECEIPT_READ_FOUND) memcpy(sha3_out, hash, sizeof(hash));
+    return result;
+}
+
 bool db_view_integrity_get(struct node_db *ndb, int64_t height,
                            uint8_t sha3_out[32])
 {
-    if (!ndb || !ndb->open || height < 0 || !sha3_out)
-        return false;
-
-    sqlite3_stmt *s = NULL;
-    AR_PREPARE_BOOL(ndb, s,
-                    "SELECT sha3_hash FROM view_integrity WHERE height=?");
-    AR_BIND_INT(s, 1, height);
-
-    bool found = false;
-    if (AR_STEP_ROW(s)) {
-        const void *blob = sqlite3_column_blob(s, 0);
-        int blob_len = sqlite3_column_bytes(s, 0);
-        if (blob && blob_len == 32) {
-            memcpy(sha3_out, blob, 32);
-            found = true;
-        }
-    }
-    AR_FINALIZE(s);
-    return found;
+    return db_view_integrity_get_checked(ndb, height, sha3_out) == DB_RECEIPT_READ_FOUND;
 }
 
 int64_t db_view_integrity_max_height(struct node_db *ndb)

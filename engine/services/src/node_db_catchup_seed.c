@@ -5,6 +5,8 @@
  * shielded seed. See services/node_db_catchup_service.h for the contract. */
 
 #include "services/node_db_catchup_service.h"
+#include "node_db_catchup_internal.h"
+#include "models/explorer_index.h"
 
 #include "storage/anchor_kv.h"
 #include "storage/progress_store.h"
@@ -71,4 +73,16 @@ bool node_db_catchup_seed_prefix_expected(void)
 {
     return node_db_catchup_from_seed_effective() &&
            node_db_catchup_seed_height() >= 0;
+}
+
+int node_db_catchup_next_height(int db_tip)
+{
+    int start = db_tip + 1;
+    if (start < 0) start = 0;
+    return start;
+}
+
+bool node_db_catchup_receipt_store_ok(struct node_db *ndb, bool valid, bool stored, int height)
+{
+    return !valid || stored || db_integrity_receipt_delete_above(ndb, height - 1);
 }
