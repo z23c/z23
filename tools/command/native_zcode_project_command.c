@@ -767,6 +767,17 @@ static bool zproject_push_inspect_identity(
                             (int64_t)total_bytes);
 }
 
+static bool zproject_inspect_program_link(struct json_value *layout,
+                                         const struct vcs_package_recipe *recipe)
+{
+    if (recipe->programs.count == 0) return true;
+    bool static_pie = recipe->schema_version == VCS_PACKAGE_RECIPE_VERSION_STATIC_PIE;
+    return json_push_kv_str(layout, "program_link", static_pie ? "static-pie" : "toolchain-default") &&
+           json_push_kv_str(layout, "confined_run_note", static_pie
+               ? "Linux app.run.confined requires static PIE; execution has additional checks."
+               : "For Linux app.run.confined, set program_link to static-pie before preparing; execution has additional checks.");
+}
+
 static bool zproject_push_inspect_views(
     struct zcl_command_reply *reply, struct json_value *layout,
     struct json_value *scopes, struct json_value *limits,
@@ -794,6 +805,7 @@ static bool zproject_inspect_render_ready(
     json_init(&profile);
     bool ok = zproject_total_bytes(&prepared->manifest, &total_bytes) &&
               zproject_render_layout(&layout, prepared, prepared->release.name) &&
+              zproject_inspect_program_link(&layout, &prepared->recipe) &&
               zproject_render_expert(&expert, prepared) &&
               zproject_render_profile(&profile);
     json_init(&limits); json_set_object(&limits);

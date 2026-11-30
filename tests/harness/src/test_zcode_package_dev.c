@@ -3186,6 +3186,8 @@ static int zpd_inspect_plain_contract(struct zcl_command_reply reply)
            programs->num_children == 0);
     ASSERT(outputs && outputs->type == JSON_ARR &&
            outputs->num_children == 0);
+    ASSERT(json_get(layout, "program_link") == NULL);
+    ASSERT(json_get(layout, "confined_run_note") == NULL);
     ASSERT(scopes && !zpd_array_has(scopes, "app"));
     _test_next:;
     return failures;
@@ -3203,6 +3205,10 @@ static int zpd_inspect_declared_scopes(struct zcl_command_reply reply)
            strcmp(json_get_str(json_at(programs, 0)), "app/main.c") == 0);
     ASSERT(outputs && outputs->num_children == 1 &&
            strcmp(json_get_str(json_at(outputs, 0)), "bin/fixture") == 0);
+    const char *mode = json_get_str(json_get(layout, "program_link"));
+    const char *note = json_get_str(json_get(layout, "confined_run_note"));
+    ASSERT(mode && strcmp(mode, "toolchain-default") == 0);
+    ASSERT(note && strstr(note, "set program_link to static-pie") != NULL);
     ASSERT(zpd_array_has(scopes, "app"));
     ASSERT(zpd_array_has(scopes, "src") && zpd_array_has(scopes, "tests"));
     _test_next:;
@@ -3250,6 +3256,23 @@ static int zpd_test_project_inspect(void)
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
         failures += zpd_inspect_declared_scopes(reply);
         if (failures) goto _test_next;
+        zcl_command_reply_free(&reply);
+        json_free(&input);
+
+        ASSERT(zpd_meta_program_link(root, "\"static-pie\"", true));
+        json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "workspace", root));
+        request.input = &input;
+        zcl_command_reply_init(&reply, "zcl.zcode_project_inspect_test.v1");
+        zcl_native_handle_zcode_project_inspect(&request, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *layout = json_get(&reply.data, "layout");
+        const char *mode = json_get_str(json_get(layout, "program_link"));
+        const char *note = json_get_str(json_get(layout, "confined_run_note"));
+        ASSERT(mode && strcmp(mode, "static-pie") == 0);
+        ASSERT(note && strstr(note, "execution has additional checks") != NULL);
+        ASSERT(zpd_array_has(json_get(layout, "program_outputs"), "bin/fixture"));
+        ASSERT(access(hidden, F_OK) != 0);
         zcl_command_reply_free(&reply);
         json_free(&input);
         zpd_fixture_cleanup(root);
