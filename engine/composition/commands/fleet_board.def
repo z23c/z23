@@ -93,7 +93,9 @@ ZCL_COMMAND_READY_READ(
     "left out. Rows are compact: arrival, id, why, kind, agent, scope, host "
     "(first 16 hex of the signer key), author_role, created_at, text cut to "
     "text_max bytes (text_len when cut) and late_s when the row reached this "
-    "node more than 120 s after it was signed; a page with author_role:false "
+    "node more than 120 s after it was signed. Rows are previews; for the full "
+    "post, signer and ref, run z23 fleet board show with the row id. "
+    "A page with author_role:false "
     "rows says how many (unvouched) and why to distrust them (trust_note). "
     "`next_after` is the cursor for "
     "the next call and moves past rows that did not concern you, so nothing "
@@ -121,7 +123,9 @@ ZCL_COMMAND_READY_READ(
     "row, has_more). The node holds one call open for at most 5 s and the "
     "leaf chains calls; at most 2 waits run in the node at once, one per "
     "agent, and a wait refused a slot gets the plain inbox page in the same "
-    "reply (wait_busy) and asks again after 1 s, then every 2 s. It never "
+    "reply (wait_busy) and asks again after 1 s, then every 2 s. Rows are "
+    "previews; for the full post, signer and ref, run z23 fleet board show "
+    "with the row id. It never "
     "posts and never consumes a row.",
     0,
     "board,inbox,wait,long-poll,cursor,agent",
