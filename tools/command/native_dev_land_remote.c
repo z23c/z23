@@ -372,6 +372,37 @@ static bool dlr_recv_worktree(struct dlr_recv *r, const char *lane,
     return false;
 }
 
+static void dlr_recv_forecast_next(const char *root,
+                                   struct zcl_command_reply *reply)
+{
+    const struct json_value *value = json_get(&reply->data, "seq");
+    const char *state = json_get_str(json_get(&reply->data, "state"));
+    int64_t seq = value ? json_get_int(value) : 0;
+    const char *args[] = {"rev-parse", "--verify",
+                          "refs/remotes/origin/main^{commit}", NULL};
+    char base[96] = {0}, input[192];
+    size_t n = 0;
+    if (reply->status != ZCL_COMMAND_STATUS_PASSED || seq <= 0 ||
+        !state || strcmp(state, "queued") != 0 ||
+        zcl_native_dev_land_git(root, args, base, sizeof(base), 1000) != 0)
+        return;
+    dlr_trim(base);
+    if (!zcl_dlr_sha_ok(base, &n) || n != 40 || base[n] != 0) return;
+    (void)snprintf(input, sizeof(input),
+                   "{\"forecast_seq\":%lld,\"forecast_base\":\"%s\"}",
+                   (long long)seq, base);
+    (void)zcl_command_reply_add_next(
+        reply, "dev.land.speculate", input,
+        "On the receiver: advisory forecast against its cached origin/main; recheck if it changes");
+}
+
+#if defined(ZCL_TESTING)
+void zcl_dlr_test_forecast_next(const char *root, struct zcl_command_reply *reply)
+{
+    dlr_recv_forecast_next(root, reply);
+}
+#endif
+
 static void dlr_recv_submit(const struct dlr_recv *r,
                             const struct zcl_command_request *req,
                             struct zcl_command_reply *reply)
@@ -390,6 +421,7 @@ static void dlr_recv_submit(const struct dlr_recv *r,
         (void)json_push_kv_str(&in, "note", note);
     sub.input = &in;
     zcl_native_dev_land_submit_received(&sub, reply);
+    dlr_recv_forecast_next(r->root, reply);
     json_free(&in);
 }
 

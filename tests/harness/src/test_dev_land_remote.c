@@ -64,6 +64,58 @@ static bool dlt_fetch_locked(struct dlt_rig *r, const char *bundle,
     return unlink(lock) == 0 && ok;
 }
 
+void zcl_dlr_test_forecast_next(const char *root, struct zcl_command_reply *reply);
+
+static bool dlt_forecast_next(const struct dlt_call *c, const char *base)
+{
+    const struct zcl_command_next *next = NULL;
+    for (size_t i = 0; i < c->reply.next_count; i++)
+        if (!strcmp(c->reply.next[i].command, "dev.land.speculate")) {
+            if (next) return false;
+            next = &c->reply.next[i];
+        }
+    if (!base) return next == NULL;
+    if (!next || !strstr(next->reason, "receiver") ||
+        !strstr(next->reason, "cached")) return false;
+    struct json_value input;
+    json_init(&input);
+    bool ok = json_read(&input, next->input_json, strlen(next->input_json));
+    const char *actual = json_get_str(json_get(&input, "forecast_base"));
+    ok = ok && actual && !strcmp(actual, base) &&
+        json_get_int(json_get(&input, "forecast_seq")) ==
+            json_get_int(json_get(&c->reply.data, "seq"));
+    json_free(&input);
+    return ok;
+}
+
+static int dlt_forecast_unknown_case(void)
+{
+    int failures = 0;
+    struct dlt_rig r;
+    struct dlt_call c;
+    char bundle[700];
+    if (!dlt_rig(&r, "forecast-unknown") ||
+        !dlt_commit(r.sender, "a.txt", "a\n") ||
+        !dlt_bundle(&r, "one", false, bundle)) return 1;
+    TEST("land.receive: missing receiver base leaves forecast unknown") {
+        dlt_receive(&c, &r, bundle, "unknown");
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(dlt_forecast_next(&c, r.base_sha));
+        ASSERT(DLT_GIT(NULL, 0, r.queue, "update-ref", "-d",
+                       "refs/remotes/origin/main") == 0);
+        c.reply.next_count = 0;
+        zcl_dlr_test_forecast_next(r.queue, &c.reply);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(json_get_int(json_get(&c.reply.data, "seq")) >= 1);
+        ASSERT(dlt_forecast_next(&c, NULL));
+        dlt_end(&c);
+        PASS();
+    }
+_test_next:;
+    dlt_done(&r);
+    return failures;
+}
+
 static int dlt_receive_cases(void)
 {
     int failures = 0;
@@ -82,6 +134,7 @@ static int dlt_receive_cases(void)
         dlt_receive(&c, &r, bundle, "mac");
         ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(json_get_int(json_get(&c.reply.data, "seq")) >= 1);
+        ASSERT(dlt_forecast_next(&c, r.base_sha));
         ASSERT(DLT_GIT(head, sizeof(head), wt, "rev-parse", "HEAD") == 0);
         ASSERT(DLT_GIT(text, sizeof(text), r.queue, "rev-parse",
                        "refs/heads/remote/mac") == 0);
@@ -2077,7 +2130,7 @@ _test_next:;
 int test_dev_land_remote(void);
 int test_dev_land_remote(void)
 {
-    int failures = dlt_receive_cases() + dlt_send_cases() + dlt_relay_cases() + dlt_single_cases() +
+    int failures = dlt_forecast_unknown_case() + dlt_receive_cases() + dlt_send_cases() + dlt_relay_cases() + dlt_single_cases() +
                    dlt_stack_offer_case() + dlt_offer_cases() + dlt_prereq_cases() +
                    dlt_receipt_cases() +
                    dlt_reverify_cases() + dlq_remote_cases();
