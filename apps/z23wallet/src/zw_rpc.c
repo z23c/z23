@@ -151,7 +151,7 @@ static bool release2_read_allowed(const char *method)
 static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_error *e)
 {
     if (release2_requested(r) && !release2_read_allowed(method)) {
-        set_err(e, ZW_ERR_RPC, 0, "The Release2 wallet connection supports reads only");
+        set_err(e, ZW_ERR_RPC, 0, "The Ironwood testnet wallet connection supports reads only");
         return ZW_ERR_RPC;
     }
     bool send_call = zw_rpc_send_flow_method(method);
@@ -229,7 +229,7 @@ static enum zw_err verify_release2(struct zw_rpc *r, struct json_value *chain_re
         if (err == ZW_OK && (hash.type != JSON_STR || strcmp(json_get_str(&hash), genesis)))
             err = ZW_ERR_BAD_REPLY;
     }
-    if (err == ZW_ERR_BAD_REPLY) set_err(e, err, 0, "Expected the Ironwood Release2 chain and genesis");
+    if (err == ZW_ERR_BAD_REPLY) set_err(e, err, 0, "Expected the Ironwood testnet chain and genesis");
     if (err == ZW_OK && chain_result) {
         json_free(chain_result);
         *chain_result = info;

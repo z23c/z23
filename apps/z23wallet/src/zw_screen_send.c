@@ -462,7 +462,7 @@ void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw
     }
     if (v->card) sent_card(t, s, m);
     if (m->requested == ZW_PROFILE_RELEASE2) {
-        gui_text(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood Release2 connection.");
+        gui_text(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
         gui_flag(t, GUI_F_WRAP);
     } else {
         gui_text(t, "s_badge", (enum gui_style)v->badge_style, v->badge);

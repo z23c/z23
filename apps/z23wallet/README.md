@@ -43,6 +43,7 @@ proof tests.
 ```text
 z23-wallet                                    # auto: a Z23 node first, then zclassicd
 z23-wallet --node=zclassicd                   # a legacy zclassicd (reads; sends only from Send)
+z23-wallet --node=ironwood-testnet             # private Ironwood testnet (read-only)
 z23-wallet --datadir=<node folder>            # a Z23 node in that folder
 z23-wallet --backend=headless --datadir=<dir> --shot=home.png --shot-after-ms=2000 --exit-after-shot
 z23-wallet --script=<file> --backend=headless --shot-dir=<dir> --scale=2
@@ -55,10 +56,12 @@ process startup to the first successful presentation of a live Home balance.
 It remains `-1` if the wallet exits before that frame. The metric records only
 elapsed time and also recognizes a confirmed response with a zero balance.
 
-Choose **Edit → Wallet connection → Try Ironwood Release2 testnet** to switch
-this session to a private Release2 node. The wallet looks for its cookie and
+Choose **Edit → Wallet connection → Try Ironwood testnet** to switch
+this session to a private Ironwood testnet node. `--node=ironwood-rel2` remains a
+compatible alias for `--node=ironwood-testnet`. The wallet looks for its cookie and
 `.rpcport` in `~/.zclassic-c23-ironwood-release2`; the default port is 28123.
-Release2 verifies the chain name and genesis before reading wallet data.
+The wallet verifies the RPC chain `ironwood-rel2` and genesis before reading
+wallet data.
 Sending and Sapling migration are unavailable on this connection.
 Choose **Return to ordinary wallet** in the same dialog to switch back.
 Launch-time node folders and ports are restored when returning to that

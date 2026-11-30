@@ -198,7 +198,7 @@ bool zw_ironwood_release2_chain(const struct zw_model *m)
 const char *zw_ironwood_network_name(const struct zw_model *m)
 {
     if (zw_ironwood_chain(m)) return "Ironwood testnet";
-    if (zw_ironwood_release2_chain(m)) return "Ironwood Release2 testnet";
+    if (zw_ironwood_release2_chain(m)) return "Ironwood testnet";
     return NULL;
 }
 

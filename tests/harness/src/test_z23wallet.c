@@ -166,6 +166,15 @@ static void test_args(void)
                      "--backend=headless", "--size=900x600", "--exit-after-shot", "--shot=a.png" };
     CHECK("good arguments parse", zw_args_parse(8, good, &o, err, sizeof(err)) && o.rpcport == 1234 &&
           o.profile == ZW_PROFILE_ZCLASSICD && o.width == 900 && o.exit_after_shot);
+    char *testnet[] = { "z23-wallet", "--node=ironwood-testnet" };
+    CHECK("Ironwood testnet selector parses",
+          zw_args_parse(2, testnet, &o, err, sizeof(err)) && o.profile == ZW_PROFILE_RELEASE2);
+    char *legacy[] = { "z23-wallet", "--node=ironwood-rel2" };
+    CHECK("legacy Ironwood selector remains compatible",
+          zw_args_parse(2, legacy, &o, err, sizeof(err)) && o.profile == ZW_PROFILE_RELEASE2);
+    char *sibling[] = { "z23-wallet", "--node=ironwood" };
+    CHECK("ambiguous Ironwood selector refused",
+          !zw_args_parse(2, sibling, &o, err, sizeof(err)));
     char *bad[] = { "z23-wallet", "--bogus=1" };
     CHECK("unknown option names itself", !zw_args_parse(2, bad, &o, err, sizeof(err)) && strstr(err, "--bogus"));
     char *bad2[] = { "z23-wallet", "--size=10x10" };
@@ -196,10 +205,10 @@ static void test_locate_z23(void)
     zw_mock_write_cookie(TMP "/release2_port", COOKIE);
     remove(TMP "/release2_port/.rpcport");
     struct zw_options rel2 = { .datadir = TMP "/release2_port", .profile = ZW_PROFILE_RELEASE2 };
-    CHECK("the dedicated Release2 cookie uses loopback 28123 by default",
+    CHECK("the dedicated Ironwood testnet cookie uses loopback 28123 by default",
           zw_locate(&rel2, &ep, &rep) && !strcmp(ep.host, "127.0.0.1") && ep.port == 28123);
     write_file(TMP "/release2_port", ".rpcport", "28123extra");
-    CHECK("Release2 refuses malformed port without ordinary discovery or retained credentials",
+    CHECK("Ironwood testnet refuses malformed port without ordinary discovery or retained credentials",
           !zw_locate(&rel2, &ep, &rep) && rep.ntried == 1 && !ep.valid && !ep.auth[0]);
     o.rpcport = 7;
     CHECK("--rpcport wins over .rpcport", zw_locate(&o, &ep, &rep) && ep.port == 7);
@@ -847,7 +856,7 @@ static void test_release2_profile(void)
 {
     struct node n;
     bool started = node_start(&n, NULL, "release2_profile");
-    CHECK("Release2 loopback fixture opens", started);
+    CHECK("Ironwood testnet loopback fixture opens", started);
     if (!started) { node_stop(&n); return; }
     n.opt.profile = ZW_PROFILE_RELEASE2;
     struct json_value v = {0};
@@ -859,7 +868,7 @@ static void test_release2_profile(void)
         char chain[100];
         snprintf(chain, sizeof(chain), "{\"chain\":\"%s\"}", ids[i]);
         write_file(n.dir, "getblockchaininfo.json", chain);
-        CHECK("only the exact Release2 identity reads the wallet",
+        CHECK("only the exact Ironwood testnet identity reads the wallet",
               zw_rpc_call(n.rpc, "walletsummary", "[]", &v, &e) == (i ? ZW_ERR_BAD_REPLY : ZW_OK) &&
               zw_mock_calls(n.mock, "walletsummary") == 1);
     }
@@ -1592,7 +1601,7 @@ static void check_pool_summary(struct node *n, struct scene *s, const char *sche
     CHECK("Home preserves the five reported private coins and labels their scope",
           read && s->built && !strcmp(gui_ui_get(s->ui, "home.private"), "5 ZCT") &&
           !strcmp(gui_ui_get(s->ui, "home.caption"), caption));
-    CHECK("Home displays Ironwood coverage from the exact Release2 reply",
+    CHECK("Home displays Ironwood coverage from the exact Ironwood testnet reply",
           node_of(s, "h_ironwood_coverage") && strstr(gui_ui_get(s->ui, "home.ironwood_coverage"), coverage));
 }
 
@@ -1618,14 +1627,14 @@ static void test_pool_reports(struct node *n, struct scene *s)
     const char *unknown = "not reported pool coverage";
     check_zero_sapling(n, s);
     check_pool_summary(n, s, schema, unobserved, "SAPLING BALANCE", "Ironwood balance unavailable");
-    CHECK("Release2 subtotal includes Sapling and public funds",
+    CHECK("Ironwood testnet subtotal includes Sapling and public funds",
           !strcmp(gui_ui_get(s->ui, "home.total"), "Sapling + public: 6 ZCT"));
     check_pool_summary(n, s, schema, "", "REPORTED PRIVATE BALANCE", unknown);
     check_pool_summary(n, s, schema, ",\"ironwood_ownership_observed\":0", "REPORTED PRIVATE BALANCE", unknown);
     check_pool_summary(n, s, "other", unobserved, "REPORTED PRIVATE BALANCE", unknown);
     check_pool_summary(n, s, schema, ",\"ironwood_ownership_observed\":true", "REPORTED PRIVATE BALANCE",
                        "Separate pool balances unavailable");
-    CHECK("Release2 combined report has a scoped subtotal",
+    CHECK("Ironwood testnet combined report has a scoped subtotal",
           !strcmp(gui_ui_get(s->ui, "home.total"), "Reported total: 6 ZCT"));
     uint32_t release_key = zw_structure_key(&s->m, ZW_SCREEN_HOME);
     snprintf(s->m.chain.chain, sizeof(s->m.chain.chain), "ironwood");
@@ -1641,7 +1650,7 @@ static void test_release2_home(void)
 {
     struct node n;
     if (!node_start(&n, NULL, "reported_release2")) {
-        CHECK("Release2 fixture starts", false);
+        CHECK("Ironwood testnet fixture starts", false);
         node_stop(&n);
         return;
     }
@@ -1659,20 +1668,20 @@ static void test_release2_home(void)
     bool wallet_ok = zw_query_run(n.rpc, ZW_Q_WALLET, &r) == ZW_OK;
     zw_model_apply(&s.m, &r);
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
-    CHECK("ordinary Z23 preserves the Release2 network ID and endpoint",
+    CHECK("ordinary Z23 preserves the Ironwood testnet network ID and endpoint",
           chain_ok && wallet_ok && !s.m.testnet && s.m.port == n.port &&
           s.m.profile == ZW_PROFILE_Z23 && !strcmp(s.m.chain.chain, "ironwood-rel2") && !zw_ironwood_chain(&s.m));
-    CHECK("Release2 Home labels the node tip and reported ZCT while catching up",
-          strstr(gui_ui_get(s.ui, "home.pill"), "Ironwood Release2 testnet") &&
+    CHECK("Ironwood testnet Home labels the node tip and reported ZCT while catching up",
+          strstr(gui_ui_get(s.ui, "home.pill"), "Ironwood testnet") &&
           strstr(gui_ui_get(s.ui, "home.banner"), "Node tip 107") &&
           !strcmp(gui_ui_get(s.ui, "home.private"), "5 ZCT"));
     struct zw_send_env env = {.m = &s.m};
-    CHECK("Release2 Home keeps its public notice and refuses the Sapling shortcut",
+    CHECK("Ironwood testnet Home keeps its public notice and refuses the Sapling shortcut",
           node_of(&s, "h_fixit_text") && !node_of(&s, "h_shield") &&
           zw_send_home_shield(NULL, &env, NULL) == ZW_SHIELD_UNAVAILABLE);
     snprintf(s.m.rcv.fresh_z, sizeof(s.m.rcv.fresh_z), "%s", SEND_Z0);
     scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
-    CHECK("Release2 Receive withholds the cached Sapling address",
+    CHECK("Ironwood testnet Receive withholds the cached Sapling address",
           !strcmp(gui_ui_get(s.ui, "receive.address"), "") && strstr(gui_ui_get(s.ui, "receive.note"), "unavailable"));
     test_pool_reports(&n, &s);
     scene_free(&s);
@@ -2050,7 +2059,7 @@ static void chooser_check_round_trip(struct app *a, struct node *research)
     uint32_t generation = a->model.generation;
     snprintf(a->model.rcv.fresh_z, sizeof(a->model.rcv.fresh_z), "previous-session");
     chooser_apply(a);
-    CHECK("fresh Release2 session clears addresses and balances before reading",
+    CHECK("fresh Ironwood testnet session clears addresses and balances before reading",
           a->o->profile == ZW_PROFILE_RELEASE2 && a->model.generation != generation &&
           !a->model.have_wallet && !a->model.rcv.fresh_z[0] && !a->model.bal);
     struct zw_result stale = { .kind = ZW_Q_WALLET, .generation = generation, .err = ZW_OK };
@@ -2059,12 +2068,12 @@ static void chooser_check_round_trip(struct app *a, struct node *research)
     CHECK("selected read-only profile is visible before the first response",
           gui_tree_find(a->tree, "status_release2") >= 0);
     settle(a);
-    CHECK("verified Release2 wallet and height come from the new loopback node",
+    CHECK("verified Ironwood testnet wallet and height come from the new loopback node",
           a->model.port == research->port && a->model.have_chain && a->model.chain.blocks == 29 &&
           !strcmp(a->model.chain.chain, "ironwood-rel2") && a->model.have_wallet &&
           a->model.wallet.spendable == 700000000);
     chooser_apply(a);
-    CHECK("switch back clears Release2 readings and restores the exact ordinary launch options",
+    CHECK("switch back clears Ironwood testnet readings and restores the exact ordinary launch options",
           a->o == ordinary && !a->model.have_wallet && !a->model.have_chain);
     CHECK("ordinary status bar returns to its original layout", gui_tree_find(a->tree, "status_release2") < 0);
     settle(a);
@@ -2079,7 +2088,7 @@ static void chooser_wrong_network(struct app *a, struct node *research)
     write_file(research->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood\",\"blocks\":30}");
     chooser_apply(a);
     settle(a);
-    CHECK("original Ironwood cannot expose either wallet's balance through Release2",
+    CHECK("original Ironwood cannot expose either wallet's balance through Ironwood testnet",
           !a->model.have_wallet && !a->model.have_chain &&
           zw_mock_calls(research->mock, "walletsummary") == calls);
     chooser_apply(a);
