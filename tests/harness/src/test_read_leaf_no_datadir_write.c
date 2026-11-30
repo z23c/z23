@@ -51,6 +51,7 @@
 #include "kernel/command_registry.h"
 #include "models/database.h"
 #include "storage/consensus_db.h"
+#include "vcs/package_store.h"
 
 #include <dirent.h>
 #include <sqlite3.h>
@@ -92,6 +93,10 @@ struct rlw_leaf {
 /* A syntactically valid compressed secp256k1 key. */
 #define RLW_PUBKEY \
     "02b4632d08485ff1df2db55b9dafd23347d1c47a457072a1e87be26896549a8737"
+
+/* A curve-valid public key; publisher.head checks the actual point. */
+#define RLW_SECP_GENERATOR \
+    "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
 
 /* core.identity.resolve wants a bare 32-byte key (64 hex, not all-zero). */
 #define RLW_ZID_PUBKEY \
@@ -274,6 +279,10 @@ static const struct rlw_leaf g_rlw_leaves[] = {
     { "zcode.science.discover",
       zcl_native_handle_zcode_science_discover,
       "category", "active",     NULL, NULL, NULL },
+    /* The publisher head refuses an absent or unreadable store without
+     * creating a lock or replaying history through the writing open. */
+    { "zcode.package.publish.head", zcl_native_handle_zcode_publisher_head,
+      "publisher_pubkey", RLW_SECP_GENERATOR, NULL, NULL, "zcode/releases" },
     /* Local package-store catalog. Absent <datadir>/zcode/manifests is an
      * empty list and never opens the store (open runs recovery GC);
      * payload_dir is zcode/manifests so a file there is STORE_UNREADABLE. */
@@ -1996,6 +2005,99 @@ static int t_wallet_status_unreadable_facts(void)
     return failures;
 }
 
+/* Reach the observer with a valid curve point, rather than passing coverage
+ * by rejecting input before it reads the store. */
+static int t_publisher_head_absent(const struct rlw_leaf *leaf, const char *dir)
+{
+    int failures = 0;
+    char before[4096], after[4096], code[64];
+    bool before_ok = rlw_dir_set(dir, before, sizeof before);
+    bool refused = rlw_invoke_refused(leaf, dir, code, sizeof code);
+    bool after_ok = rlw_dir_set(dir, after, sizeof after);
+    RLW_CHECK("publisher head: absent store is reached and unavailable",
+              refused && strcmp(code, "HISTORY_UNAVAILABLE") == 0);
+    RLW_CHECK("publisher head: absent store creates nothing",
+              before_ok && after_ok && strcmp(before, after) == 0);
+    return failures;
+}
+
+static int t_publisher_head_existing(const struct rlw_leaf *leaf, const char *dir)
+{
+    int failures = 0;
+    char before[4096], after[4096], lock[1200], binding[1200];
+    (void)snprintf(lock, sizeof lock, "%s/zcode/store-process.lock", dir);
+    (void)snprintf(binding, sizeof binding, "%s/zcode/chain-binding.v1", dir);
+    int64_t lock_size = -1, binding_size = -1;
+    uint64_t lock_hash = rlw_file_hash(lock, &lock_size);
+    uint64_t binding_hash = rlw_file_hash(binding, &binding_size);
+    bool before_ok = rlw_dir_set(dir, before, sizeof before);
+    struct json_value input;
+    rlw_invoke_build_input(leaf, dir, &input);
+    struct zcl_command_request request = { .input = &input };
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.read_leaf_probe.v1");
+    leaf->fn(&request, &reply);
+    const struct json_value *found = json_get(&reply.data, "found");
+    RLW_CHECK("publisher head: existing empty store returns unseen",
+              reply.status == ZCL_COMMAND_STATUS_PASSED && found &&
+              found->type == JSON_BOOL && !json_get_bool(found));
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    int64_t lock_after = -1, binding_after = -1;
+    uint64_t lock_hash_after = rlw_file_hash(lock, &lock_after);
+    uint64_t binding_hash_after = rlw_file_hash(binding, &binding_after);
+    bool after_ok = rlw_dir_set(dir, after, sizeof after);
+    RLW_CHECK("publisher head: existing store file set is unchanged",
+              before_ok && after_ok && strcmp(before, after) == 0);
+    RLW_CHECK("publisher head: lock and chain binding bytes are unchanged",
+              lock_hash && binding_hash && lock_hash == lock_hash_after &&
+              binding_hash == binding_hash_after && lock_size == lock_after &&
+              binding_size == binding_after);
+    return failures;
+}
+
+static int t_publisher_head_corrupt(const struct rlw_leaf *leaf, const char *dir)
+{
+    int failures = 0;
+    char before[4096], after[4096], code[64], releases[1200];
+    (void)snprintf(releases, sizeof releases, "%s/zcode/releases", dir);
+    bool broken = rmdir(releases) == 0 && rlw_write_junk(releases);
+    bool before_ok = rlw_dir_set(dir, before, sizeof before);
+    int64_t bad_size = -1, bad_after_size = -1;
+    uint64_t bad_hash = rlw_file_hash(releases, &bad_size);
+    bool refused = rlw_invoke_refused(leaf, dir, code, sizeof code);
+    uint64_t bad_after_hash = rlw_file_hash(releases, &bad_after_size);
+    bool after_ok = rlw_dir_set(dir, after, sizeof after);
+    RLW_CHECK("publisher head: unreadable release history is refused",
+              broken && refused && strcmp(code, "HISTORY_UNAVAILABLE") == 0);
+    RLW_CHECK("publisher head: unreadable history is left unchanged",
+              before_ok && after_ok && strcmp(before, after) == 0 && bad_hash &&
+              bad_hash == bad_after_hash && bad_size == bad_after_size);
+    return failures;
+}
+
+static int t_publisher_head_actual_read(void)
+{
+    int failures = 0;
+    char dir[256];
+    const struct rlw_leaf *leaf = rlw_coverage_find_leaf("zcode.package.publish.head");
+    RLW_CHECK("publisher head: guard fixture is registered", leaf != NULL);
+    if (!leaf) return failures;
+    rlw_mkfixture(dir, sizeof dir, "publisher-head");
+    failures += t_publisher_head_absent(leaf, dir);
+    chain_params_select(CHAIN_MAIN);
+    struct vcs_package_store *store = vcs_package_store_open(dir, 1000000);
+    bool opened = store != NULL;
+    if (store) vcs_package_store_close(store);
+    RLW_CHECK("publisher head: isolated existing store prepared", opened);
+    if (opened) {
+        failures += t_publisher_head_existing(leaf, dir);
+        failures += t_publisher_head_corrupt(leaf, dir);
+    }
+    test_rm_rf(dir);
+    return failures;
+}
+
 int test_read_leaf_no_datadir_write(void)
 {
     printf("\n=== read leaf writes nothing to the datadir ===\n");
@@ -2028,6 +2130,7 @@ int test_read_leaf_no_datadir_write(void)
     failures += t_wallet_status_bad_header();
     failures += t_wallet_status_damaged_seed();
     failures += t_wallet_status_unreadable_facts();
+    failures += t_publisher_head_actual_read();
     failures += t_registry_coverage();
     failures += t_absent_node_db_is_not_created();
     failures += t_present_node_db_is_not_mutated();
