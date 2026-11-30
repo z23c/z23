@@ -59,6 +59,7 @@
 #include "platform/directory_compat.h"
 
 #include "controllers/wallet_controller.h"
+#include "controllers/wallet_rescan_controller.h"
 #include "controllers/wallet_scan.h"
 #include "config/boot_cursor_state.h"
 #include "config/boot_internal.h"
@@ -3604,6 +3605,35 @@ static int wrc_v6_run_scan(struct node_db *ndb, const struct active_chain *chain
     return found;
 }
 
+static bool wrc_release2_rescan_report(struct active_chain *chain,
+                                       struct block_index *idx, const char *dir)
+{
+    struct wallet *w = calloc(1, sizeof(*w)); /* raw-alloc-ok:test-fixture */
+    if (!w) return false;
+    wallet_init(w);
+    struct wallet_rescan_report rep;
+    wallet_rescan_report(w, chain, 0, 0, dir, &rep);
+    bool ok = rep.coverage_ok && rep.ironwood_txs_observed == 1 &&
+              !rep.ironwood_observation_failed;
+    struct json_value out = {0};
+    wallet_rescan_report_to_json(&out, &rep);
+    ok = ok && wrc_int(&out, "ironwood_txs_observed") == 1 &&
+         wrc_bool(&out, "ironwood_observation_complete", false) &&
+         !wrc_bool(&out, "ironwood_ownership_examined", true);
+    json_free(&out);
+    unsigned int saved_status = idx->nStatus;
+    idx->nStatus &= ~BLOCK_HAVE_DATA;
+    wallet_rescan_report(w, chain, 0, 0, dir, &rep);
+    wallet_rescan_report_to_json(&out, &rep);
+    ok = ok && !wrc_bool(&out, "ironwood_observation_complete", true) &&
+         !wrc_bool(&out, "ironwood_ownership_examined", true);
+    json_free(&out);
+    idx->nStatus = saved_status;
+    wallet_free(w);
+    free(w);
+    return ok;
+}
+
 /* Exercise Release2 Pass 2 with a correctly framed, selected-chain block. */
 static int wrc_release2_scan(const char *base)
 {
@@ -3622,7 +3652,8 @@ static int wrc_release2_scan(const char *base)
         struct block_index idx, *slot;
         wrc_fill_chain(&idx, &slot, &pos, &hash, 1);
         struct active_chain chain = {.chain = &slot, .height = 0, .capacity = 1};
-        ok = wrc_v6_run_scan(&db, &chain, dir) == 1;
+        ok = wrc_v6_run_scan(&db, &chain, dir) == 1 &&
+             wrc_release2_rescan_report(&chain, &idx, dir);
     }
     if (db.open) node_db_close(&db);
     if (ok) ok = wrc_release2_reload(dbpath, &txid, NULL);
@@ -3828,6 +3859,10 @@ int test_wallet_rescan_coverage(void)
         WRC_CHECK("A: reports outputs_found == 200 (one per block)",
                   wrc_int(&result, "outputs_found") == WRC_NBLOCKS);
         WRC_CHECK("A: coverage_ok is true", wrc_bool(&result, "coverage_ok", false));
+        WRC_CHECK("A: fully observed Ironwood count is known zero",
+                  wrc_int(&result, "ironwood_txs_observed") == 0 &&
+                  wrc_bool(&result, "ironwood_observation_complete", false) &&
+                  !wrc_bool(&result, "ironwood_ownership_examined", true));
         WRC_CHECK("A: no blocker is named",
                   wrc_str(&result, "blocker")[0] == '\0');
         /* D-item: the untried-shielded condition must be VISIBLE, not silent.

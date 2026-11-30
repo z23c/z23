@@ -429,6 +429,11 @@ void wallet_rescan_report_to_json(struct json_value *out,
     json_push_kv_int(out, "blocks_read_failed", rep->blocks_read_failed);
     json_push_kv_int(out, "outputs_found", rep->outputs_found);
     json_push_kv_int(out, "shielded_notes_found", rep->shielded_notes_found);
+    json_push_kv_int(out, "ironwood_txs_observed", rep->ironwood_txs_observed);
+    bool complete = rep->blocks_scanned == rep->blocks_in_range &&
+                    !rep->ironwood_observation_failed;
+    json_push_kv_bool(out, "ironwood_observation_complete", complete);
+    json_push_kv_bool(out, "ironwood_ownership_examined", false);
     json_push_kv_int(out, "shielded_txs_unscanned", rep->shielded_txs_unscanned);
     json_push_kv_int(out, "sapling_key_count", (int64_t)rep->sapling_key_count);
     json_push_kv_bool(out, "shielded_scan_skipped", rep->shielded_scan_skipped);

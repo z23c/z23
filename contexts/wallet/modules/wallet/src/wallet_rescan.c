@@ -20,6 +20,7 @@
 #include "core/utiltime.h"
 #include "platform/time_compat.h"
 #include "storage/disk_block_io.h"
+#include "primitives/transaction_v6_wire.h"
 #include "validation/chainstate.h"
 #include <inttypes.h>
 #include <stdio.h>
@@ -32,6 +33,14 @@ static int wallet_scan_one_tx(struct wallet *w, struct transaction *tx,
                               struct wallet_rescan_report *r)
 {
     int found = 0;
+    if (r && tx->version == IRONWOOD_TX_VERSION) {
+        struct v6_wire_view view;
+        if (!tx->v6_wire.data ||
+            v6_core_parse(tx->v6_wire.data, tx->v6_wire.size, &view) != V6_WIRE_OK)
+            r->ironwood_observation_failed = true;
+        else if (view.ironwood.count > 0)
+            r->ironwood_txs_observed++;
+    }
     wallet_sync_transaction(w, tx, pindex);
     for (size_t j = 0; j < tx->num_vout; j++) {
         if (wallet_is_mine(w, &tx->vout[j])) {

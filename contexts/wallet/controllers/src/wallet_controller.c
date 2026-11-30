@@ -753,6 +753,9 @@ static bool rpc_rescanblockchain(const struct json_value *params, bool help,
         "  \"blocks_no_index\": n,\n"
         "  \"outputs_found\": n,\n"
         "  \"shielded_notes_found\": n,\n"
+        "  \"ironwood_txs_observed\": n, (transactions with Ironwood actions in read blocks)\n"
+        "  \"ironwood_observation_complete\": bool, (false means the range total is unknown)\n"
+        "  \"ironwood_ownership_examined\": false, (Ironwood ownership is not scanned)\n"
         "  \"shielded_txs_unscanned\": n,\n"
         "  \"sapling_key_count\": n,\n"
         "  \"shielded_scan_skipped\": bool,\n"
@@ -760,7 +763,8 @@ static bool rpc_rescanblockchain(const struct json_value *params, bool help,
         "  \"blocker\": \"NAME\"          (only when coverage_ok is false)\n"
         "}\n"
         "\nA zero outputs_found with coverage_ok=false does NOT mean the\n"
-        "wallet is empty — this node could not read those blocks.\n");
+        "wallet is empty — this node could not read those blocks. Ironwood\n"
+        "ownership is not examined even when block coverage is complete.\n");
 
     struct rpc_params p;
     rpc_params_init(&p, params);
