@@ -503,7 +503,7 @@ static bool run_async_reproduction_json(
 
 static bool run_render_async_admission(
     struct zcl_command_reply *reply,
-    const struct vcs_zcode_task_index_entry *entry,
+    const struct vcs_zcode_task_index_entry *entry, uint64_t candidate_sequence,
     const struct zcl_command_reply *inner, const char *adapter_name,
     const char *workspace, const char *proof_datadir, bool details)
 {
@@ -518,6 +518,8 @@ static bool run_render_async_admission(
     json_init(&expert); json_set_object(&expert);
     bool ok = (!details || run_async_expert_json(&expert, entry, &facts)) &&
         run_async_state_json(reply, work_id, &facts) &&
+        (!details || json_push_kv_str(&reply->data, "task_root", entry->task_root_hex)) &&
+        json_push_kv_int(&reply->data, "attempt", (int64_t)candidate_sequence) &&
         run_async_result_json(reply, adapter_name) &&
         (!details || run_async_details_json(reply, &facts, &expert)) &&
         run_add_work_next(
@@ -1010,7 +1012,7 @@ bool run_admit(const struct run_admit_context *ctx,
     if (ctx->proof_datadir && ctx->proof_datadir[0]) {
         memory_cleanse(secret, sizeof(secret));
         bool rendered = run_render_async_admission(
-            reply, ctx->entry, &inner, ctx->adapter_name, ctx->workspace,
+            reply, ctx->entry, ctx->candidate_sequence, &inner, ctx->adapter_name, ctx->workspace,
             ctx->proof_datadir, ctx->details);
         zcl_command_reply_free(&inner);
         if (!rendered)

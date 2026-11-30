@@ -859,9 +859,11 @@ static void run_attempt_codex(const struct run_request *req,
 static bool run_manual_handoff_json(
     struct zcl_command_reply *reply, const struct run_request *req,
     const struct run_attempt *attempt, const char *work_id,
-    const char *manual_packet_path, size_t model_context_bytes)
+    const char *task_root, const char *manual_packet_path, size_t model_context_bytes)
 {
     return json_push_kv_str(&reply->data, "work_id", work_id) &&
+        (!req->details || json_push_kv_str(&reply->data, "task_root", task_root)) &&
+        json_push_kv_int(&reply->data, "attempt", (int64_t)attempt->candidate_sequence) &&
         json_push_kv_str(&reply->data, "state", attempt->repairing
                          ? "REPAIR_NEEDED" : "AWAITING_CANDIDATE") &&
         json_push_kv_str(&reply->data, "stage", "Creating missing code") &&
@@ -885,7 +887,7 @@ static bool run_manual_handoff_json(
 static void run_render_manual_handoff(
     struct zcl_command_reply *reply, const struct run_request *req,
     const struct run_attempt *attempt, const char *work_id,
-    const struct json_value *packet, size_t model_context_bytes,
+    const char *task_root, const struct json_value *packet, size_t model_context_bytes,
     bool packet_ok)
 {
     char manual_packet_path[ZWORK_RUN_PATH_MAX] = {0};
@@ -893,7 +895,7 @@ static void run_render_manual_handoff(
         run_write_packet(attempt->candidate_workspace, packet,
                          manual_packet_path);
     bool ok = manual_staged &&
-        run_manual_handoff_json(reply, req, attempt, work_id,
+        run_manual_handoff_json(reply, req, attempt, work_id, task_root,
                                 manual_packet_path, model_context_bytes);
     if (!ok)
         run_fail(reply, "HANDOFF_OUTPUT_FAILED", "render",
@@ -931,7 +933,8 @@ static void run_attempt_finish(const struct run_request *req,
         run_attempt_codex(req, selection, attempt, &packet,
                           model_context_bytes, feedback_started_us, reply);
     else
-        run_render_manual_handoff(reply, req, attempt, work_id, &packet,
+        run_render_manual_handoff(reply, req, attempt, work_id,
+                                  selection->entry->task_root_hex, &packet,
                                   model_context_bytes, packet_ok);
     json_free(&packet);
 }

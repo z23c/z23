@@ -4913,6 +4913,8 @@ static bool zpd_work_start_admission(struct zpd_work_start_state *ws, int *failu
             printf("work admission failed: %s: %s\n", ws->reply.error.code,
                    ws->reply.error.message);
         ASSERT(ws->reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(json_get_int(json_get(&ws->reply.data, "attempt")) == 1);
+        ASSERT(json_get(&ws->reply.data, "task_root") == NULL);
         const struct json_value *candidate_workspace =
             json_get(&ws->reply.data, "candidate_workspace");
         const struct json_value *packet_path =
@@ -6265,11 +6267,19 @@ static int zpd_test_admitted_single_interpretation(void)
         ASSERT(json_push_kv_str(&input, "goal", "Fix x"));
         ASSERT(json_push_kv_str(&input, "profile", "quick"));
         ASSERT(json_push_kv_str(&input, "datadir", datadir));
+        ASSERT(json_push_kv_bool(&input, "details", true));
         struct zcl_command_request request = { .input = &input };
         struct zcl_command_reply reply;
         zcl_command_reply_init(&reply, "zcl.zcode_admitted_start_test.v1");
         zcl_native_handle_zcode_work_start(&request, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        const struct json_value *start_expert = json_get(&reply.data, "expert");
+        const struct json_value *start_root = json_get(start_expert, "task_root");
+        ASSERT(start_root && start_root->type == JSON_STR);
+        char expected_task_root[65];
+        (void)snprintf(expected_task_root, sizeof(expected_task_root), "%s",
+                       json_get_str(start_root));
+        ASSERT(strlen(expected_task_root) == 64);
         char work_id[32];
         (void)snprintf(work_id, sizeof(work_id), "%s",
                        json_get_str(json_get(&reply.data, "work_id")));
@@ -6283,16 +6293,41 @@ static int zpd_test_admitted_single_interpretation(void)
         json_init(&input);
         ASSERT(json_read(&input, continuation, strlen(continuation)));
         ASSERT(json_push_kv_str(&input, "adapter", "manual"));
+        ASSERT(json_push_kv_bool(&input, "details", true));
         request.input = &input;
         zcl_command_reply_init(&reply, "zcl.zcode_admitted_run_test.v1");
         zcl_native_handle_zcode_work_run(&request, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(zpd_next_datadir_is(&reply, "zcode.work.status", absolute_root,
                                     work_id, absolute_datadir));
+        ASSERT(json_get_int(json_get(&reply.data, "attempt")) == 1);
+        const struct json_value *handoff_root = json_get(&reply.data, "task_root");
+        ASSERT(handoff_root && handoff_root->type == JSON_STR);
+        ASSERT(strcmp(json_get_str(handoff_root), expected_task_root) == 0);
         char candidate[4400];
         (void)snprintf(candidate, sizeof(candidate), "%s",
                        json_get_str(json_get(&reply.data,
                                              "candidate_workspace")));
+        zcl_command_reply_free(&reply); json_free(&input);
+
+        /* Reopening before admission reuses the same task attempt. */
+        json_init(&input); json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "workspace", root));
+        ASSERT(json_push_kv_str(&input, "work", work_id));
+        ASSERT(json_push_kv_str(&input, "adapter", "manual"));
+        ASSERT(json_push_kv_str(&input, "datadir", datadir));
+        ASSERT(json_push_kv_bool(&input, "details", true));
+        request.input = &input;
+        zcl_command_reply_init(&reply, "zcl.zcode_admitted_reopen_test.v1");
+        zcl_native_handle_zcode_work_run(&request, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(json_get_int(json_get(&reply.data, "attempt")) == 1);
+        const struct json_value *reopen_root = json_get(&reply.data, "task_root");
+        ASSERT(reopen_root && reopen_root->type == JSON_STR);
+        ASSERT(strcmp(json_get_str(reopen_root), expected_task_root) == 0);
+        const struct json_value *reopen_path = json_get(&reply.data, "candidate_workspace");
+        ASSERT(reopen_path && reopen_path->type == JSON_STR);
+        ASSERT(strcmp(json_get_str(reopen_path), candidate) == 0);
         zcl_command_reply_free(&reply); json_free(&input);
 
         char source[4500];
@@ -6306,6 +6341,7 @@ static int zpd_test_admitted_single_interpretation(void)
         ASSERT(json_push_kv_str(&input, "work", work_id));
         ASSERT(json_push_kv_str(&input, "adapter", "manual"));
         ASSERT(json_push_kv_str(&input, "datadir", datadir));
+        ASSERT(json_push_kv_bool(&input, "details", true));
         request.input = &input;
         zcl_command_reply_init(&reply, "zcl.zcode_admitted_run_test.v1");
         zcl_native_handle_zcode_work_run(&request, &reply);
@@ -6315,6 +6351,10 @@ static int zpd_test_admitted_single_interpretation(void)
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(strcmp(json_get_str(json_get(&reply.data, "state")),
                       "CANDIDATE_ADMITTED") == 0);
+        ASSERT(json_get_int(json_get(&reply.data, "attempt")) == 1);
+        const struct json_value *admit_root = json_get(&reply.data, "task_root");
+        ASSERT(admit_root && admit_root->type == JSON_STR);
+        ASSERT(strcmp(json_get_str(admit_root), expected_task_root) == 0);
         ASSERT(strcmp(json_get_str(json_get(&reply.data, "build_result")),
                       "background_pending") == 0);
         ASSERT(strcmp(json_get_str(json_get(&reply.data,
