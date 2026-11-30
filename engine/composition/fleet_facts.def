@@ -308,11 +308,11 @@ FLEET_FACT("full-lint", "trap_signature", "standalone-tools-cold-build", "lane_s
 FLEET_FACT("full-lint", "refuses_when", "generation-flavour-mismatch", "lane_state:proof", "DOCTRINE",
            "full lint disagrees on check-doc-no-false-deleted (dev 1.5x release) and check-generated-artifact-contradictions (stale inventory, no package epoch); carry root flavour, epoch and standalone tools, or report unobserved")
 FLEET_FACT("proof", "trap_signature", "dev-only-symbol-unguarded", "lane_state:proof", "DOCTRINE",
-           "bundle fails with undefined reference to zcl_devloop_ or zcl_dev_proof_: tools/command code calls a dev-only function outside the ZCL_DEV_BUILD or ZCL_TESTING guard; guard its calls and helpers, run make -j8 z23 (row 4699)")
+           "bundle fails with undefined symbol zcl_devloop_process_cancel_requested: tools/command code calls a dev-only function outside the ZCL_DEV_BUILD or ZCL_TESTING guard; guard calls and helpers, run make -j8 z23 (row 4699)")
 FLEET_FACT("train", "trap_signature", "stale-base-pinned-test", "lane_state:train", "DOCTRINE",
-           "a queued member fails a digest-pinned test it never touched: main changed the pin after its merge-base; diff from merge-base, not two-dot; rerun its routed groups on the rebased tree first (row 4722, test_fleet_steer)")
+           "a queued member fails a digest-pinned test it never touched; main changed the test after the member's merge-base, so diff from merge-base, not two-dot; rerun routed groups on the rebased tree (row 4722, test_fleet_steer)")
 FLEET_FACT("proof", "requires", "impact-rule-per-source", "lane_state:proof", "DOCTRINE",
-           "each changed tool or harness source needs an AGENT_IMPACT_RULE line: a source no rule names selects no group and the proof is green; add the rule beside the test and prove it with test-group-list --check-impact-rules")
+           "the route-only screen counts unrouted paths and names the first without widening; add an AGENT_IMPACT_RULE for the source and test, then run test-group-list --check-impact-rules")
 
 /* ── where the rest of the doctrine is written down ────────────────────── */
 FLEET_FACT("executor-routing", "lives_at", "engine/composition/fleet_facts.def", "doctrine", "DOCTRINE",
