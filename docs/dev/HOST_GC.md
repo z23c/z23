@@ -26,13 +26,20 @@ directories and reloads the user systemd manager; it never touches a
 datadir, a checkout, or a live node, and rerunning it just rewrites the same
 install.
 
-This lane never runs the installer — installing units or reloading systemd
-on the host that built this change is out of scope for a worktree lane and
-is left to whoever lands it.
+Install the reviewed, landed version under the host's operating policy.
+
+For a single Linux checkout, `z23 ops host gc --checkout=<path> --spare-age-days=7`
+previews retirement of its old code-index spare. Add `--apply=true` to remove
+the eligible spare under the rebuild lock. The minimum age is one day; an owner
+marker or unavailable lock keeps it. The published index and its contents remain.
 
 ## Categories
 
 Each category is independently selectable with `--only <name>`:
+
+The `codeindex` category uses native spare cleanup for registered lane worktrees.
+It keeps spares younger than seven days and honors the rebuild lock. Results and
+refusals go to the existing host-GC log; it does not remove the published index.
 
 | category   | what it reaps |
 |------------|----------------|

@@ -27,6 +27,7 @@
 
 #include "command/host_gc_sweep.h"
 #include "command/native_command.h"
+#include "json/json.h"
 #include "util/spawn.h"
 #include "util/file_tree_ops.h"
 #include "util/path_util.h"
@@ -1978,6 +1979,78 @@ static int hgt_script_tests(const char *tmp)
     return failures;
 }
 
+#if defined(__linux__)
+static int hgt_spare_test(void)
+{
+    int failures = 0;
+    TEST("host gc: spare cleanup preserves index and honors lock") {
+        char tmpdir[HGT_PATH], base[HGT_PATH], index[HGT_PATH], spare[HGT_PATH], lockpath[HGT_PATH], sentinel[HGT_PATH], owner[HGT_PATH], history[HGT_PATH];
+        ASSERT(test_mkdtemp(tmpdir, sizeof(tmpdir), "host_gc_spare") != NULL);
+        ASSERT(snprintf(base, sizeof(base), "%s/repo", tmpdir) > 0);
+        ASSERT(hgt_make_repo(base));
+        struct json_value refused;
+        json_init(&refused); json_set_object(&refused);
+        ASSERT(!host_gc_spare(tmpdir, 1, true, &refused));
+        json_free(&refused);
+        ASSERT(snprintf(index, sizeof(index), "%s/.codeindex", base) > 0);
+        ASSERT(mkdir(index, 0700) == 0);
+        ASSERT(snprintf(spare, sizeof(spare), "%s/index.kv.spare", index) > 0);
+        ASSERT(snprintf(lockpath, sizeof(lockpath), "%s/rebuild.lock", index) > 0);
+        ASSERT(snprintf(sentinel, sizeof(sentinel), "%s/index.kv", index) > 0);
+        ASSERT(snprintf(history, sizeof(history), "%s/kpi.chainlog", index) > 0);
+        ASSERT(snprintf(owner, sizeof(owner), "%s/owner.v1", index) > 0);
+        int keep = open(sentinel, O_CREAT | O_WRONLY | O_EXCL, 0600);
+        ASSERT(keep >= 0); ASSERT(write(keep, "index", 5) == 5); ASSERT(close(keep) == 0);
+        keep = open(history, O_CREAT | O_WRONLY | O_EXCL, 0600);
+        ASSERT(keep >= 0); ASSERT(write(keep, "history", 7) == 7); ASSERT(close(keep) == 0);
+        int fd = open(spare, O_CREAT | O_WRONLY | O_EXCL, 0600);
+        ASSERT(fd >= 0); ASSERT(write(fd, "x", 1) == 1); ASSERT(close(fd) == 0);
+        int lock = open(lockpath, O_CREAT | O_RDWR | O_EXCL, 0600);
+        ASSERT(lock >= 0);
+        struct json_value out;
+        json_init(&out); json_set_object(&out);
+        ASSERT(host_gc_spare(base, 1, true, &out));
+        ASSERT(json_get(&out, "state")); ASSERT(!strcmp(json_get_str(json_get(&out, "state")), "too_young"));
+        json_free(&out);
+        struct timespec ts[2] = {{.tv_sec = 1}, {.tv_sec = 1}};
+        ASSERT(utimensat(AT_FDCWD, spare, ts, 0) == 0);
+        keep = open(owner, O_CREAT | O_WRONLY | O_EXCL, 0600);
+        ASSERT(keep >= 0); ASSERT(close(keep) == 0);
+        json_init(&out); json_set_object(&out);
+        ASSERT(host_gc_spare(base, 1, true, &out));
+        ASSERT(json_get(&out, "state")); ASSERT(!strcmp(json_get_str(json_get(&out, "state")), "owner_present"));
+        json_free(&out); ASSERT(unlink(owner) == 0);
+        ASSERT(flock(lock, LOCK_EX | LOCK_NB) == 0);
+        json_init(&out); json_set_object(&out);
+        ASSERT(host_gc_spare(base, 1, true, &out));
+        ASSERT(json_get(&out, "state")); ASSERT(!strcmp(json_get_str(json_get(&out, "state")), "lock_unavailable"));
+        json_free(&out); ASSERT(flock(lock, LOCK_UN) == 0);
+        json_init(&out); json_set_object(&out);
+        ASSERT(host_gc_spare(base, 1, false, &out));
+        ASSERT(json_get(&out, "state")); ASSERT(!strcmp(json_get_str(json_get(&out, "state")), "eligible"));
+        ASSERT(access(spare, F_OK) == 0); json_free(&out);
+        json_init(&out); json_set_object(&out);
+        ASSERT(host_gc_spare(base, 1, true, &out));
+        ASSERT(json_get(&out, "state")); ASSERT(!strcmp(json_get_str(json_get(&out, "state")), "removed"));
+        ASSERT(access(spare, F_OK) != 0); ASSERT(access(lockpath, F_OK) == 0);
+        char buf[8] = {0};
+        keep = open(sentinel, O_RDONLY); ASSERT(keep >= 0); ASSERT(read(keep, buf, 5) == 5); ASSERT(!memcmp(buf, "index", 5)); close(keep);
+        keep = open(history, O_RDONLY); ASSERT(keep >= 0); ASSERT(read(keep, buf, 7) == 7); ASSERT(!memcmp(buf, "history", 7)); close(keep);
+        ASSERT(symlink("index.kv", spare) == 0);
+        json_free(&out); json_init(&out); json_set_object(&out);
+        ASSERT(host_gc_spare(base, 1, true, &out));
+        ASSERT(json_get(&out, "state")); ASSERT(!strcmp(json_get_str(json_get(&out, "state")), "spare_unavailable"));
+        ASSERT(unlink(spare) == 0); ASSERT(link(sentinel, spare) == 0);
+        json_free(&out); json_init(&out); json_set_object(&out);
+        ASSERT(host_gc_spare(base, 1, true, &out));
+        ASSERT(json_get(&out, "state")); ASSERT(!strcmp(json_get_str(json_get(&out, "state")), "spare_unavailable"));
+        json_free(&out); close(lock); PASS();
+    }
+    if (0) { _test_next: ; }
+    return failures;
+}
+#endif
+
 int test_host_gc(void)
 {
     struct hgt_env saved_env;
@@ -1996,6 +2069,10 @@ int test_host_gc(void)
     char donor_pool[HGT_PATH] = "", d_a_old[HGT_PATH] = "";
     char d_a_new[HGT_PATH] = "", d_b[HGT_PATH] = "", d_c[HGT_PATH] = "";
     pid_t occupant = -1;
+
+#if defined(__linux__)
+    failures += hgt_spare_test();
+#endif
 
     TEST("host gc: the fixture repository and its three generations build") {
         static const char *const lock[] = { "worktree", "lock", NULL, NULL };

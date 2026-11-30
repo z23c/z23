@@ -933,7 +933,8 @@ ZCL_COMMAND_BRANCH("ops.host", "ops", "Host maintenance",
 ZCL_COMMAND_READY_COMMAND(
     "ops.host.gc", "ops.host", "",
     "Classify and reclaim dev-proof worktrees or inactive build epochs",
-    "On Linux, checkout selects inactive build epochs in that explicit checkout; "
+    "On Linux, checkout with spare_age_days selects only the codeindex spare at least that many days old (minimum 1); it uses the producer rebuild lock and skips an owner marker. "
+    "Otherwise checkout selects inactive build epochs in that explicit checkout; "
     "epoch_keep defaults to 3, or use 1 to retain only the current and protected "
     "generations. Optional epoch=profile:64-lowercase-hex narrows that checkout sweep to one epoch; "
     "it narrows retirement and recovery without overriding current, keep or lease protection. "
@@ -955,7 +956,7 @@ ZCL_COMMAND_READY_COMMAND(
     "protect copies. Sibling .bundle, .prime.log and .lock files go with the copy.", 65536,
     "host,gc,garbage,worktree,generation,disk,reclaim,janitor",
     "zcl.host_gc.input.v1", "zcl.host_gc.v1",
-    "apply,floor_hours,roots,age_days,checkout,epoch_keep,epoch", "",
+    "apply,floor_hours,roots,age_days,checkout,epoch_keep,epoch,spare_age_days", "",
     "z23 ops host gc --apply=false",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_DESTRUCTIVE,
     ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,

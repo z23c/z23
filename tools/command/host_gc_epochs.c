@@ -454,7 +454,7 @@ static bool he_process(const char *checkout, int build, int bins, const struct h
     if (!ok) ++*refused;
     he_run_close(&run); return true;
 }
-static bool he_checkout_git(const char *checkout)
+static bool he_checkout_git(const char *checkout, const char *leaf)
 {
     const char *args[] = { "env", "-u", "GIT_DIR", "-u", "GIT_COMMON_DIR", "-u", "GIT_WORK_TREE",
         "-u", "GIT_INDEX_FILE", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -465,12 +465,16 @@ static bool he_checkout_git(const char *checkout)
         zcl_spawn_capture(args, out, sizeof(out), 10000) != 0 || strcmp(out, expected)) return false;
     const char *tracked[] = { "env", "-u", "GIT_DIR", "-u", "GIT_COMMON_DIR", "-u", "GIT_WORK_TREE",
         "-u", "GIT_INDEX_FILE", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "git", "-C", checkout, "ls-files", "--", "build", NULL };
+        "git", "-C", checkout, "ls-files", "--", leaf, NULL };
     if (zcl_spawn_capture(tracked, out, sizeof(out), 10000) != 0 || out[0]) return false;
     const char *committed[] = { "env", "-u", "GIT_DIR", "-u", "GIT_COMMON_DIR", "-u", "GIT_WORK_TREE",
         "-u", "GIT_INDEX_FILE", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "git", "-C", checkout, "ls-tree", "-r", "--name-only", "HEAD", "--", "build", NULL };
+        "git", "-C", checkout, "ls-tree", "-r", "--name-only", "HEAD", "--", leaf, NULL };
     return zcl_spawn_capture(committed, out, sizeof(out), 10000) == 0 && !out[0];
+}
+bool host_gc_spare_checkout_git(const char *checkout)
+{
+    return he_checkout_git(checkout, ".codeindex");
 }
 
 /* This marker describes a cooperating checkout producer; it is not an
@@ -504,7 +508,7 @@ static int he_checkout_open(const char *checkout, int *bins, bool *compatible)
 {
     char resolved[HE_PATH];
     if (!checkout || checkout[0] != '/' || !realpath(checkout, resolved) || strcmp(checkout, resolved) ||
-        !strcmp(checkout, "/") || !he_checkout_git(checkout)) return -1;
+        !strcmp(checkout, "/") || !he_checkout_git(checkout, "build")) return -1;
     int root = open(checkout, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (root < 0) return -1;
     struct stat st;

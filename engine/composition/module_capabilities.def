@@ -1329,6 +1329,7 @@ ZCL_MODULE_CAPABILITY("tools/command/host_gc_paths.c", CAP_FS_READ|CAP_FS_WRITE,
 ZCL_MODULE_CAPABILITY("tools/command/host_gc_disposable.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("tools/command/host_gc_landpool.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("tools/command/host_gc_epochs.c", CAP_FS_READ|CAP_FS_WRITE|CAP_PROCESS, "")
+ZCL_MODULE_CAPABILITY("tools/command/host_gc_spares.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("tools/command/host_gc_sweep.c", CAP_FS_READ|CAP_FS_WRITE, "")
 ZCL_MODULE_CAPABILITY("tools/command/build_admit.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK, "flock lane, ticket and marker files in the build state directory; ticket names carry the wall-clock time")
 ZCL_MODULE_CAPABILITY("tools/command/build_run.c", CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK|CAP_PROCESS, "forks the admitted command through a systemd user scope, owns its scratch directory and appends the accounting line")

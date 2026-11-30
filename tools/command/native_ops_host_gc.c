@@ -250,6 +250,36 @@ static bool ohg_epochs(const struct json_value *input, struct zcl_command_reply 
     return true;
 }
 
+static bool ohg_spare_valid(const struct json_value *input)
+{
+    const struct json_value *age = json_get(input, "spare_age_days");
+    const struct json_value *checkout = json_get(input, "checkout");
+    const struct json_value *apply = json_get(input, "apply");
+    return age && age->type == JSON_INT && checkout && checkout->type == JSON_STR &&
+        (!apply || apply->type == JSON_BOOL) && !json_get(input, "roots") &&
+        !json_get(input, "age_days") && !json_get(input, "floor_hours") &&
+        !json_get(input, "epoch") && !json_get(input, "epoch_keep");
+}
+static bool ohg_spare(const struct json_value *input, struct zcl_command_reply *reply)
+{
+    const struct json_value *age = json_get(input, "spare_age_days");
+    if (!age) return false;
+    const struct json_value *checkout = json_get(input, "checkout");
+    int64_t days = json_get_int(age);
+    if (!ohg_spare_valid(input) || days < 1 || days > 3650 ||
+        !host_gc_spare(json_get_str(checkout), (int)days,
+                       json_get_bool_or(input, "apply", false), &reply->data))
+        ohg_fail(reply, "host_gc.spare_refused", "validate",
+                 "Spare cleanup requires a safe explicit Linux checkout and age of 1 to 3650 days.", "checkout");
+    else {
+        const struct json_value *state = json_get(&reply->data, "state");
+        const char *value = state ? json_get_str(state) : NULL;
+        if (!value || !strcmp(value, "unlink_failed") || !strcmp(value, "removed_sync_failed") || !strcmp(value, "size_overflow"))
+            ohg_fail(reply, "host_gc.spare_failed", "apply", "Spare cleanup did not complete; inspect state before retrying.", "state");
+    }
+    return true;
+}
+
 static void ohg_proc_fixture(struct host_gc_request *req)
 {
     /* Fixture seam shared with tools/scripts/host_gc.sh: a procfs fixture
@@ -278,6 +308,7 @@ void zcl_native_handle_ops_host_gc(const struct zcl_command_request *request,
 
     if (!reply)
         return;
+    if (ohg_spare(input, reply)) return;
     if (ohg_epochs(input, reply)) return;
     if (!host_gc_defaults(&req)) {
         ohg_fail(reply, "host_gc.home_unresolved", "anchor",

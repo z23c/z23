@@ -672,6 +672,33 @@ mkdir -p -- "$PROC_FX/4242424"
 ln -s "$WT_FX/wt-live/build" "$PROC_FX/4242424/cwd"
 printf '%s\n' "$WT_FX/wt-unit/build/bin/tool" > "$UNITS_EXEC_FILE"
 
+# Native code-index sweep routes the registered fixture and fails closed.
+mkdir -p "$WT_FX/wt-idle/.codeindex"
+printf 'fixture-spare' > "$WT_FX/wt-idle/.codeindex/index.kv.spare"
+CI_STUB="$WORK/codeindex-native"
+CI_CALLS="$WORK/codeindex-calls"
+cat > "$CI_STUB" <<'STUBEOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CI_CALLS"
+if [ "${CI_UNSUPPORTED:-0}" = 1 ]; then
+    printf '{"ok":false,"error":"unknown input"}\n'
+    exit 2
+fi
+printf '{"ok":true,"data":{"partial":0,"refusals":[]}}\n'
+STUBEOF
+chmod +x "$CI_STUB"
+export CI_CALLS
+: > "$CI_CALLS"
+out="$(run_hostgc codeindex dry-run ZCL_HOST_GC_Z23_BIN="$CI_STUB")"
+assert_contains "$(cat "$CI_CALLS")" "--checkout=$WT_FX/wt-idle --spare-age-days=7 --apply=false" "codeindex dry run routes exact checkout and age"
+[ -f "$WT_FX/wt-idle/.codeindex/index.kv.spare" ] || fail "codeindex dry run touched spare"
+: > "$CI_CALLS"
+out="$(run_hostgc codeindex apply ZCL_HOST_GC_Z23_BIN="$CI_STUB")"
+assert_contains "$(cat "$CI_CALLS")" "--checkout=$WT_FX/wt-idle --spare-age-days=7 --apply=true" "codeindex apply routes exact checkout and age"
+out="$(run_hostgc codeindex apply ZCL_HOST_GC_Z23_BIN="$CI_STUB" CI_UNSUPPORTED=1)"
+assert_contains "$out" "REFUSED or failed (2)" "old native binary fails closed"
+[ -f "$WT_FX/wt-idle/.codeindex/index.kv.spare" ] || fail "old binary fallback touched spare"
+assert_contains "$(cat "$STATE_FX/host_gc.log")" '"error":"unknown input"' "native failure retained in existing log"
 out="$(run_hostgc wtbuild dry-run)"
 assert_contains "$out" "KEEP (live process inside): $WT_FX/wt-live" "wtbuild keeps a worktree a live process sits in"
 assert_contains "$out" "KEEP (built within" "wtbuild keeps a worktree built recently"

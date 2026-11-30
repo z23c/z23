@@ -211,6 +211,8 @@ const char *host_gc_protected_leaf(size_t i);
 
 struct json_value;
 bool host_gc_epochs(const char *checkout, int keep, bool apply, struct json_value *out);
+bool host_gc_spare(const char *checkout, int days, bool apply, struct json_value *out);
+bool host_gc_spare_checkout_git(const char *checkout);
 /* selector is an exact object profile and lowercase epoch hash, profile:hash. */
 bool host_gc_epoch_selector_valid(const char *selector);
 bool host_gc_epochs_selected(const char *checkout, int keep, bool apply,

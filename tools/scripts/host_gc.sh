@@ -7,34 +7,8 @@
 # --apply is passed. `--status` prints one screen of host hygiene facts and
 # exits without touching anything.
 #
-# WHY THIS EXISTS. No cache had a cap and nothing watched free space; the largest
-# leak, the .z23p proof pool (tools/dev/dev_proof.c), had no reclaimer. This is the
-# whole-host sweep; it calls the parts that already work rather than redoing them.
-#
-# WHAT IT WILL NEVER TOUCH (hard protect list, enforced in is_protected()
-# and re-checked immediately before every destructive action):
-#
-#   $HOME/.zclassic*             live datadirs (~215 GB) and every sibling
-#   $HOME/.zclassic-c23-backups  block/db backups
-#   $HOME/wallet_backups         wallet custody
-#   $HOME/.zcash-params          proving/verifying keys
-#   $HOME/.ssh                   host keys
-#   $HOME/.config/zclassic23     node configuration
-#   $HOME/github/zclassic23      the main checkout itself
-#   $HOME/.local/state/zclassic23-quality/*   registered quality checkouts
-#   /tmp/zcl-pristine-*          registered pristine reference checkout
-#   anything under systemd management, and the live node's process tree
-#
-# The protect list is a PREFIX test on a resolved absolute path, so a
-# symlink or a `..` cannot walk into a protected tree and out again.
-#
-# QUARANTINE, NOT DELETE. Anything that is not a reproducible cache or build
-# output is MOVED to $STATE/quarantine/<date>/ and swept 14 days later.
-# EVERY ACTION LOGS ONE LINE to $STATE/host_gc.log, bytes included, so totals
-# can be re-derived from the log.
-#
-# CATEGORIES and FIXTURE MODE (every path and binary behind a ZCL_HOST_GC_*
-# seam): docs/dev/HOST_GC.md lists each category's rules and the fixture seams.
+# See `is_protected()` for path protections.
+# See `docs/dev/HOST_GC.md` for categories, quarantine, logs and fixture seams.
 
 set -euo pipefail
 
@@ -132,7 +106,7 @@ nothing is removed, moved, or killed.
   --status       print one screen of host hygiene facts and exit
   --only CAT     run a single category. CAT is one of:
                  ccache zcc z23p tmp tmplitter journal binbak testtmp repotmp
-                 orphan deadexec worktree units scratch ramscratch wtbuild
+                 orphan deadexec worktree units scratch ramscratch wtbuild codeindex
                  landtmp landed lowdisk
   --wt-build-idle-h=N      hours an idle worktree's build/ output is kept (12)
   --reap-landed-worktrees  also remove clean, fully landed, idle worktrees
@@ -294,7 +268,7 @@ add_result() {
 # feature either.
 cat_totals() {
     printf '%s' "$CAT_RESULTS" | awk '
-        BEGIN { n = split("ccache zcc z23p tmp tmplitter journal binbak testtmp repotmp orphan deadexec worktree units scratch ramscratch wtbuild landtmp landed quarantine", o, " ") }
+        BEGIN { n = split("ccache zcc z23p tmp tmplitter journal binbak testtmp repotmp orphan deadexec worktree units scratch ramscratch wtbuild codeindex landtmp landed quarantine", o, " ") }
         { b[$1] += $2; c[$1] += $3 }
         END { for (i = 1; i <= n; i++) printf "%s %d %d\n", o[i], c[o[i]] + 0, b[o[i]] + 0 }'
 }
@@ -1007,6 +981,33 @@ sweep_wtbuild() {
         wtbuild_one "$wt" "$idle_h"
     done < <(z23_lane_worktrees)
     say "wtbuild: $n registered worktree(s) examined"
+}
+
+# ========================================================= CATEGORY codeindex
+sweep_codeindex() {
+    want codeindex || return 0
+    local wt receipt mode=false rc n=0
+    hdr "inactive code-index spares (native age and rebuild lock checks)"
+    [ -x "$Z23_BIN" ] || { say "codeindex: REFUSED configured native binary unavailable: $Z23_BIN"; return 0; }
+    receipt=$(mktemp "$STATE/codeindex-sweep.XXXXXXXX") || { say "codeindex: REFUSED cannot create receipt"; return 0; }
+    [ "$APPLY" = 1 ] && mode=true
+    while IFS= read -r wt; do
+        [ -f "$wt/.codeindex/index.kv.spare" ] || continue
+        [ ! -L "$wt/.codeindex/index.kv.spare" ] || continue
+        n=$((n + 1))
+        rc=0
+        "$Z23_BIN" ops host gc --checkout="$wt" --spare-age-days=7 --apply="$mode" >"$receipt" 2>&1 || rc=$?
+        if ! { printf 'codeindex checkout=%s exit=%s\n' "$wt" "$rc"; cat "$receipt"; printf '\n'; } >> "$LOG"; then
+            say "codeindex: REFUSED log append failed; preserved $receipt"
+            return 0
+        fi
+        if [ "$rc" -ne 0 ]; then
+            say "codeindex: REFUSED or failed ($rc): $wt"
+        fi
+        cat "$receipt"
+    done < <(z23_lane_worktrees)
+    rm -f -- "$receipt"
+    say "codeindex: $n registered worktree(s) examined; no bytes counted without native verification"
 }
 
 # ========================================================= CATEGORY landtmp
@@ -2122,6 +2123,7 @@ sweep_trains_landed
 sweep_scratch
 sweep_ramscratch
 sweep_wtbuild
+sweep_codeindex
 sweep_landtmp
 if [ "$ONLY" = landed ] || [ "$REAP_LANDED" = 1 ] || [ "${ZCL_HOST_GC_LANDED_REPORT:-1}" != 0 ]; then sweep_landed; fi
 sweep_quarantine_expiry
