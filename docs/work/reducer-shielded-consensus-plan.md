@@ -1,8 +1,8 @@
 # Reducer shielded-consensus enforcement — design (NOT yet implementation-ready)
 
-> **Status: DESIGN, NOT implementation-ready.** Architecture is sound but
-> consensus-exactness is not: all 3 reviewers returned `consensus_safe=false`.
-> The three §8 gaps MUST close before any code. The enforce flip is
+> **Status: historical design, NOT implementation-ready.** Its three reviewers
+> returned `consensus_safe=false`; the §8 risks require independent reassessment
+> before further consensus changes. The enforce flip is
 > owner-gated and copy-proved on a datadir COPY, never deployed blind.
 
 ## 1. The gap
@@ -20,32 +20,28 @@ the three checks on the reducer path:
 
 - **(a) nullifier double-spend** (Sapling `sd->nullifier`, Sprout `js->nullifiers[0..1]`) — **DONE** on the reducer path (`utxo_apply_check_and_insert_nullifiers`, `engine/jobs/src/utxo_apply_nullifiers.c`), called from `utxo_apply_stage.c`.
 - **(b) anchor membership** (is the claimed treestate root real?) — **DONE**, not unbuilt. `utxo_apply_stage` → `utxo_apply_nullifiers.c:206` → `utxo_apply_check_and_insert_anchors()` → `coins_view_cache_check_shielded_requirements()` (`engine/jobs/src/utxo_apply_anchors.c:227`). Pinned by `X(parity_lockin_anchor_membership)`.
-- **(c) ZIP-209 turnstile** (`nChainSproutValue`/`nChainSaplingValue` must never go negative) — **still unbuilt on the reducer path.** The turnstile exists only in `core/modules/validation/src/connect_block.c`, which the reducer never calls. This is the one remaining gap of the three.
+- **(c) ZIP-209 turnstile** — implemented on the reducer path in
+  `utxo_apply_turnstile_stage_check`, with enforcement default OFF (shadow).
+  See `engine/jobs/include/jobs/utxo_apply_turnstile.h` and
+  `engine/jobs/src/utxo_apply_delta.c`; implementation and default policy do
+  not establish current-node qualification.
 <!-- claim: symbol-present coins_view_cache_check_shielded_requirements engine/jobs/src/utxo_apply_anchors.c # (b) is done -->
-<!-- claim: symbol-absent turnstile app/jobs # (c) is genuinely still open on the reducer path -->
+<!-- claim: symbol-present utxo_apply_turnstile_stage_check engine/jobs/src/utxo_apply_stage.c # turnstile stage is implemented -->
 
-So a forward-path block that drives a shielded pool negative **is finalized →
-inflation**. A block proving against a fabricated anchor, and one double-spending
-a shielded nullifier, are both now rejected on the reducer path — see (a) and
-(b) above. Part B of this plan is therefore narrower than when it was written:
-only the turnstile remains.
+The existing default-off turnstile observes possible violations in shadow;
+its presence is not proof that a particular node enforces or that its state
+is qualified. Reassess this historical plan against current source and the
+open fork-risk analysis below before considering any consensus work.
 
 ## 2. Load-bearing atomicity fact
 
-The reducer's atomic unit is **`progress.kv`** (`progress_store.c:28`), written
-under `progress_store_tx_lock()` (`utxo_apply_stage.c:848`) + `stage_run_once`
-`BEGIN IMMEDIATE` (`:857`). `utxo_apply_log` / `utxo_apply_delta` /
-`stage_cursor` all live there. The pre-existing `sapling_nullifiers` /
-`sapling_anchors` tables (`database_schema.c:90-97`) live in **node.db — a
-different sqlite handle**, and are wallet/index-scoped (written post-finalize by
-`tip_finalize_post_step.c:99-101` + sync_controller).
+The reducer chain state and stage journals use the `progress_store` kernel
+database, physically `consensus.db`; see [chain authority](../node/CHAIN_AUTHORITY.md).
+The node.db shielded tables serve a different store and must not be assumed to
+share the kernel transaction. Recheck the current schema and transaction
+boundary before using the historical proposal below.
 
-**Putting the consensus gate in node.db splits the atom**: a crash between the
-progress.kv cursor commit and the node.db insert desyncs the set from the
-cursor. ∴ the new **consensus** shielded set MUST live in progress.kv beside the
-delta. Do NOT reuse the node.db wallet/index tables for the gate.
-
-## 3. New consensus state — four progress.kv tables
+## 3. New consensus state — historical table proposal
 
 Created by a new `ensure_shielded_schema()` (called from `utxo_apply_stage_init`
 beside `ensure_log_schema`/`ensure_delta_schema`):
@@ -108,7 +104,7 @@ inside the existing single atomic unwind txn (:366-384):
 
 ## 6. Commitment folding
 
-New `shielded_commitment_sha3_compute(progress_db, out[32])` SHA3s the progress.kv
+New `shielded_commitment_sha3_compute(progress_db, out[32])` SHA3s the kernel-store
 tables in canonical order (`shielded_nullifiers ORDER BY pool,nf`;
 `shielded_anchors ORDER BY pool,root`; the committed `shielded_chain_value` row)
 → a `shielded_sha3`. Persist beside `utxo_sha3` at the same finalized-tip save
@@ -121,12 +117,9 @@ the single trusted UTXO commitment).
 
 ## 7. Sequencing
 
-1. **Live-wedge precondition — NOT MET.** Canonical is held below tip on
-   incomplete shielded state (verify the live H* via `z23 status` /
-   `dumpstate reducer_frontier`; `docs/agent/HANDOFF.md` holds current state).
-   `ab512d577` repaired only the earlier transparent
-   loader. No shadow/soak promotion may treat the borrowed snapshot as a
-   consensus binding or the current chain as healthy.
+1. **Historical live-wedge precondition.** The earlier observation is not
+current-node evidence. Read current status and receipts; a borrowed snapshot
+is not itself consensus binding.
 2. **After fork single-sourcing** — this rides `reorg_is_allowed` /
    `branch_hash` / `active_chain_at`; land after any chain[]-window/fork-decision
    unification so the reorg rail is stable.

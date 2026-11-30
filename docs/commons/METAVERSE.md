@@ -5,12 +5,13 @@ and nobody owns the world they build in.** The metaverse is not one app or one
 server — it is the shared, permissionless creation environment formed by the
 ZCODE package library, the development network, the proof-of-contribution
 evidence graph, and a federation of sovereign, user-hosted *spaces*. Every
-piece of it runs inside the same single C23 binary as your node, on your own
-machine, reachable over your own onion.
+node exposes local commands for this work; separate tools and explicit local
+decisions are needed for some builds and actions.
 
 ## The five-minute tour
 
-Every command below is typed, local-first, and safe to run on any node. Start
+The commands below are local-first. Inspect their schemas and use an isolated
+datadir for the tour. Start
 with the guide — it maps the whole create/inspect/fetch loop; the listings
 will be empty until you or your peers publish something, and that is the
 honest answer, not a bug:
@@ -43,7 +44,7 @@ proven, gate by gate):
   search, contributor identity, declarative build recipes, and third-party
   bit-identical reproduction as the headline verification test
   (`build/bin/z23-package-verify --reproduce-against`).
-  Spec: [`docs/work/ZCODE_PLAN.md`](../work/ZCODE_PLAN.md). Site: `/zcode` on
+  Spec: [P2P source hosting](P2P_SOURCE_HOSTING.md). Site: `/zcode` on
   your node's explorer/onion. Commands: `zcode package *`.
 - **Development network** — free, requester-coordinated P2P agentic C23
   development: tasks, candidates, reviews, work receipts, and durability lanes
@@ -86,10 +87,12 @@ proven, gate by gate):
 
 ## Honest status
 
-- Merged and gate-proven: package commons (slices 1–13), dev-network object
+- Historically implemented and exercised: package commons (slices 1–13), dev-network object
   foundation and typed path, science S0–S7 (DHT, space/scout foundation),
   Living Commons LC0–LC5 (creation attribution, epoch accounting, simulated
   patronage intents/funding, continuity policy).
+- Historical results do not qualify a current candidate; inspect its exact
+  inputs and receipts.
 - Simulation-only: all patronage funding/settlement, rewards, badges.
 - Fail-closed pending owner gates: real ZC23 issuance (blocked by design on
   challenge-mature founding contributions, green shadow epochs, exact
@@ -99,7 +102,7 @@ proven, gate by gate):
   only when the current forward plan selects that scope.
 
 <!-- claim: file-present docs/commons/METAVERSE_MVP.md # the acceptance bar -->
-<!-- claim: file-present docs/work/ZCODE_PLAN.md # package commons spec -->
+<!-- claim: file-present docs/commons/P2P_SOURCE_HOSTING.md # package commons spec -->
 <!-- claim: file-present docs/work/ZCODE_DEVELOPMENT_NETWORK.md # dev network spec -->
 <!-- claim: file-present docs/work/ZCODE_SCIENTIFIC_METAVERSE.md # science spec -->
 <!-- claim: file-present docs/work/ZC23_LIVING_COMMONS.md # Living Commons spec -->

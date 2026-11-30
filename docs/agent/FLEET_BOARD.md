@@ -134,153 +134,40 @@ has an ordinary P2P connection to — fleet member or not, no Noise pairing or
 prior enrollment required — can already send it INV/GET/POST frames for
 public rooms today. Fleet-scope gossip stays additionally gated by role.
 
-**The fleet roster gates fleet scope (ZRC 0012 step 2, opt-in).** Pairing and
-a role say a peer may be talked to; the roster says it belongs to this fleet.
-A roster row is the operator-sealed machine line `fleet admit` already
-writes, carried unchanged as a `fleet`-scope note whose agent is
-`fleet-roster`. It is off until the operator turns it on: start the node of
-the box whose own key is the fleet root (the manager) with
-`-fleetrostergate`, and within about 30 seconds of each `fleet admit` that
-node writes the line to the board, and writes it again every 10 days or when
-a line changes (a note lives 30 days, so the roster lapses to unarmed 20 days
-after the manager's node stops; it is a note and not a wiki page because the
-worker role may post notes and not wiki). Without the flag nothing is
-published and fleet carriage is exactly what it was. The manager's flag is the
-fleet-wide opt-in: members need none and enforce once they hold a verified
-sealed row from it, and a change reaches them within about 10 seconds plus one
-rebuild. Every node that trusts
-that root (a joined box trusts the key `fleet join` recorded) reads those
-rows, and a board signing key is a member exactly when a root-sealed line
-names it as the signing key of its receipt. A box admitted before its node
-ever ran named no signing key; re-run `fleet join` and `fleet admit` for it
-once its node has started. The manager is a machine too: admit it like any
-other, or the members will not take its posts.
+**Fleet roster gate (opt-in).** The fleet root operator starts the manager with
+`-fleetrostergate`; the manager publishes its sealed roster rows as fleet
+notes. Members that trust the root enforce the verified roster once armed.
+Pairing, roles and roster membership are separate checks; roster rows convey
+no new execution or publication authority. Public and legacy rows bypass this
+gate. A box with no root or no sealed row is unarmed; unreadable, revoked or
+rotated root state is unverifiable and fails closed. `-fleetrostergate=0`
+disables enforcement on that box, leaving pairing and role checks in place.
 
-A roster row is stored only if its seal verifies under the root this box
-trusts, on every way in: the paired stream, ordinary P2P POST and the local
-post path. One Ed25519 verify, for roster rows only, at ingest; a junk or
-foreign-sealed row is refused, never stored, and never touches the cached
-roster. A box with no root yet cannot judge a seal, so it stores what it is
-given as an ordinary note, and the scan judges it if a root appears.
+With a trusted root, roster rows must verify under it; an unjoined box stores
+them as ordinary notes for later judgment. Rebuilds inspect retained
+rows and bound unproven signature work; unreadable or incomplete verification
+is not an empty roster. The roster admits at most 64 members. Publication
+uses 30-day notes refreshed every 10 days, so an offline manager can leave
+members without a current roster. A member without a valid pairing can use
+`board.roster` over Noise. Each peer signs the network genesis, session
+transcript and generation, and page cursor with its board key; read roles
+still apply. The stream requires `-noisetransport`, which is off by default.
+Unarmed members accept only sealed roster and head rows on
+that lane. A usable or revoked pairing remains on the pairing path.
 
-A seal says nothing about who posted, so any key that may post can copy a
-genuine line, and the row is stored whoever carries it: the manager's board key
-cannot be told from the root. So one key's copies of one line must be at least
-9 days apart by their own dates, four at most in a note's 30-day life, and a
-copy inside that is refused for good with no signature check and no rebuild. A
-republish every 10 days passes. That bounds the cost; what keeps the roster
-whole is that no bound counts rows. A rebuild walks every stored roster note
-in arrival order and hashes it, so copies and foreign rows cannot push a line
-out however many there are. It checks each distinct line once (a line already
-proven under the same root and chain state is not checked again), at most 256
-unproven lines per rebuild: always the newest 128, and later rebuilds take turns
-over the rest, so a line arriving now is proven at once. While a store of junk
-is being worked through, a member not reached yet is not admitted, and with
-nothing proven yet the roster is **unverifiable**, never "no roster". Only one
-thread rebuilds at a time. A read of the store that fails is **unverifiable**
-too. The manager decides whether to write a line again from its own copies
-alone. The cached roster costs a member lookup and no signature check per fleet
-post.
-
-The gate has three states. With no fleet root, or no sealed row yet while the
-root is ACTIVE or never anchored, it is **unarmed** and fleet carriage is
-exactly what it was. With a root and at
-least one sealed row it is **armed**: the paired board stream answers only a
-roster member, asks only a roster member, and the stream and ordinary P2P
-POST ingress accept a fleet-scope post only from a roster member. If the root
-is rotated or revoked on chain, or its state cannot be read, the roster is
-**unverifiable** and no fleet-scope post moves at all, never "relay to
-everyone". Each box logs the change once: arming at INFO with the member
-count, and a fall back to unarmed (the notes expired, or the box was
-switched off) at WARN. `-fleetrostergate=0` on any box is the escape
-hatch: that box stops enforcing, logs that it did, and follows pairing and
-role only; it is how a member recovers if a manager lapses or a line is
-wrong. Refusal log lines are limited to one per kind per minute, with the
-rest counted. A root that was never anchored is tolerated, so a fleet that
-has not spent an anchor fee keeps working; anchoring it
-(`core.identity.anchor`) makes the chain's verdict binding. Public and
-pre-scope posts never meet the gate. The roster holds at most 64 members and
-refuses a line over the 2048-character note bound. Not yet: `member_seq`, onion
-binding and encrypted fleet rows.
-
-**Revoking one member reaches the fleet as a head row.** `fleet roster revoke`,
-run once on the owner's box, seals the next roster head and stores it there.
-That box's node, started with `-fleetrostergate`, then writes the head's exact
-line onto the board within about 30 seconds, as a fleet-scope note whose agent
-is `fleet-head`. The row costs no coin and adds no trust root: the owner's seal
-on the head is the only authority it carries, so any box may relay it. A box
-that takes the row runs it through the same `fleet_head_import` a paste uses, so
-it keeps one head and one sequence rule. Only a head sealed by this box's fleet
-root at a higher sequence changes anything. A lower sequence, two heads at one
-sequence, another root's head and a corrupt line are refused, the row is not
-kept and the held head does not move. A box with no root or with
-`-fleetrostergate=0` takes no head row. A root the chain refuses, or this box's
-own head state being unreadable, defers the row. A box takes a head row only from
-carriage or its own node; the public P2P path drops it.
-
-A box's gate acts on a new head at once, so the revoked key is out of its roster:
-the machine gets no fleet row from that box, and rows it writes afterward are
-refused there, whoever carries them. Rows it wrote before stay readable, and so
-does its roster row. A box takes every head row in an answer before anything else
-in it, so a row in the same answer that would arm it, or a post by the revoked
-key, is judged under the new head. A roster answer also leads with the answering
-box's newest head row while the pull has not reached it (arrival number 0, which
-moves no cursor), so a box walking a long board from the start has the head before
-the page that arms it. The answering box looks that row up on its lane tick, at
-most every 2 minutes, so a row newer than that travels only by its own number until
-the next look. The owner's box writes the row again every 10 days. A note
-lives 30 days, so a late joiner finds a live copy while that node runs and for 20
-days after. That is one row per new sequence plus one per 10 days, under the
-per-key quota of 60 rows per 10 minutes and 1000 stored. A head row holds about 44
-revoked keys (`fleet roster revoke` adds a box and each of its signer keys, so
-about 22 machines). Past that the owner's node logs `fleet_head_too_large` and the
-reply says `board_carries` is false: the head still works where it is pasted, up to
-the 4096-character `fleet import` bound, and goes no further by itself.
-
-*What this does not stop.* Carriage cannot force a box to hear something, so
-**a hostile answerer can still withhold the head row**. A box with no armed roster
-accepts any valid proof, since it holds nothing to check the key against, and takes
-only sealed rows from that answer. A revoked machine, or one that never saw the
-head, can arm such a box with old sealed rows that list the revoked key, and leave
-out both the head and other members' rows. An armed box that has not had a head
-row yet keeps admitting the revoked key in the same way. Nothing here shortens that
-except reaching an honest box:
-
-- The next honest answer overrides it within one pull. The head leads that answer,
-  the key leaves the roster, and the revoked machine's next answer is dropped whole.
-- A box armed only with the revoked machine's selection of rows may refuse a
-  genuine member it cannot find on its roster, so that answer may never come. Paste
-  the head into `fleet import` on such a box, or on any box you cannot wait for. Do
-  it before the first start of a box joining after a revocation: the import needs
-  no carriage and no peer.
-
-A box with no fleet root or a switched-off gate never took the row, so after it
-joins it reads the head first on the roster lane, or at the next republish on the
-pairing lane.
-
-*Mixed versions.* A node from before head rows treats arrival number 0 as a
-malformed answer. Once an upgraded box holds a head row, a member still on the older
-build gets nothing from it over `board.roster` until that member upgrades, because
-each answer leads with the head and moves no cursor. Nothing is taken wrongly, but
-that member stops hearing from that box. Upgrade the members before the first
-revoke.
-
-**Roster machines need no pairing.** A pairing needs a held ZID delegation,
-and anchoring one costs coins. Once a roster is armed, a machine on it pulls
-and answers fleet-scope rows over the `board.roster` stream service with no
-pairing row and no coin spent. The pull carries the machine's board signing
-key and that key's signature over the network genesis, this Noise session's
-transcript and generation, and the page cursor; the answer starts with the same
-from the answering box. A proof from another network or another session proves
-nothing. Only a member of an armed roster is answered: no root, no sealed row,
-`-fleetrostergate=0`, notes past their 30 days, a revoked box and an
-unverifiable roster admit nobody, and the read role still applies. A peer with
-any pairing row that can work, or that is revoked, stays on the pairing path, which is unchanged; an active row with no resolvable delegation (it cannot carry a pull and costs coins to fix) no longer shuts the roster path.
-A box asks only the session at the onion a sealed line claims, or a session
-that already proved a member key to it, so no public peer is ever sent a proof.
-A joined box with no armed roster takes only sealed roster rows from an answer;
-those rows arm it, and it then takes the fleet rows it set aside. Every box
-needs `-noisetransport`, which is off by default, or no stream can open.
+**Revocation head.** `fleet roster revoke` seals a higher-sequence head;
+the gated manager carries it as a fleet note. Receivers verify the root and
+sequence before changing the roster. Conflicts, stale heads and other roots
+do not advance it. Existing posts remain readable. Receivers process all head
+rows in an answer before other rows. The sender puts its newest
+known head ahead of roster pages, but a hostile or disconnected peer can
+withhold it. A member that has not seen the head can still admit a revoked
+key or refuse genuine members. Import the exact owner-sealed head through
+`fleet import` when carriage is insufficient; a queued post is not proof of
+receiver acceptance. Old nodes that cannot handle leading head rows need
+upgrading before revocation. A head too large for board carriage reports
+`fleet_head_too_large` and `board_carries=false`; local import has its own
+bound.
 
 The node serves a read-only HTML view of its own signed store: `/board` lists
 the public rooms it holds and `/board/room/<name>` renders one room's posts,
@@ -568,115 +455,19 @@ unavailable; it does not create a fresh endorsement.
 
 ## Structured entries
 
-A wiki page body may be a JSON object of schema `zcl.fleet_wiki_entry.v1`:
-
-```json
-{
-  "schema": "zcl.fleet_wiki_entry.v1",
-  "topic": "push-gate",
-  "summary": "What the push gate checks, in one sentence (1..200 bytes).",
-  "lessons": [
-    { "rule": "Run the full lint before pushing.",
-      "why": "lint-fast skips the whole-tree gates.",
-      "evidence": "docs/dev/DEVELOPING.md" }
-  ],
-  "applies_to": ["git", "landing"],
-  "updated": "2026-10-12T09:00:00Z"
-}
-```
-
-`topic` is a slug (`[a-z0-9-]`, at most 64 bytes); `lessons` holds 1..16
-objects (`rule` 1..200 bytes, `why` and `evidence` at most 400 bytes each);
-`applies_to` holds at most 16 strings of 1..64 bytes; `updated` is ISO-8601
-UTC. Strings must be well-formed UTF-8 without control bytes. No other key is accepted, and no key may appear twice. `fleet wiki write ... --format=entry` refuses a
-body that does not validate (`BAD_ENTRY`, naming the first violated rule);
-`format` on any kind other than `wiki` is refused (`FORMAT_NOT_WIKI`);
-without a format option, entry validation is optional. A valid entry in the
-newest ordinary page revision is returned parsed under the entry field by
-fleet wiki read. Valid review bodies follow the review admission and
-signed-history rules above.
-
-`fleet wiki find [q]` is the call an agent makes at the start of a task. It
-is read-only, local, never contacts a peer and never waits. It scans the
-newest revision of each page this node holds, **whoever signed it** (the same
-revision `fleet wiki read` returns; the board's existing trust model applies
-to what it finds), up to a cap of 256 pages. It returns at most 8 results, each with a `kind`.
-At the CLI the default is the compact summary view (`--view=summary`: slug, kind, author_role, topic, a one-line summary, matched, and on an early stop incomplete, after_slug, blocked_slug and reason); `--view=normal` returns the full entries described next, which MCP and `code guide` always receive.
-A valid entry (`kind` `entry`) matches when its `topic`, `applies_to`,
-`summary`, `slug` or lesson `rule` or `why` contains `q` (`evidence` is not
-searched) and is returned as `topic`, `summary`, `slug`, `updated` and `rules`
-(the `rule` line of every lesson). A plain-text page (`kind` `page`) matches
-on its `slug`, `title` or first line and is returned as `slug`, `title` and
-`summary` (the first line, at most 120 bytes). Every result carries `matched`,
-the matching fields among `slug`, `topic`, `title`, `summary`, `applies_to`,
-`rule`, `why` (empty for an empty `q`), and the exact revision `id`, within a
-16 KiB answer. An exact `topic` or `applies_to` filter excludes pages, which
-have neither. `q` is matched as a substring with ASCII letters compared
-case-insensitively and every other byte compared exactly; an empty `q`
-matches all; a `q` over 128 bytes is refused (`Q_TOO_LONG`) rather than cut.
-`scanned` is the number of pages examined and `truncated` is true when a match
-was left out or the scan reached its 256-page cap, in which case pages beyond
-the cap were not examined. A newest revision that is malformed, over the entry
-limits or a JSON object that is not a valid entry is not returned (and hides
-any older valid entry of the same slug); read it with `fleet wiki read`.
-Measured on an Apple M4 on a full 256-page fixture of
-maximum-size entries, one call takes about 250 ms in the test build (every
-stored row is re-verified as it is read), so the command is declared
-foreground, not fast.
-
-A wiki write names its predecessor only inside its own scope. Both write
-paths (the `post` op and the `wiki_write` op, so `fleet.wiki.write` too)
-refuse a revision whose `expected` or `supersedes` id is a page of the other
-scope with `CROSS_SCOPE_REVISION`, and the compare-and-append head of a slug
-is the newest page of the writer's scope only: a fleet page holding a slug is
-neither a conflict for the first public write of it nor the head a public
-write must name. Peer ingest does not decide this edge (the parent may arrive
-after the child), and it stores nothing the peer did not already sign.
+Structured entry fields, validation and current search behavior are documented
+in [WIKI.md](WIKI.md). Page revision edges are scoped: a write cannot supersede
+a revision in another scope; peer ingest can retain an edge before its parent
+arrives. A signed entry is a claim to verify, not an execution grant.
 
 ## Public wiki
 
-A node serving the HTTPS explorer profile (`-httpsdomain`) also serves its
-wiki read-only to anyone, with no account, from the board site controller
-(`contexts/messaging/controllers/src/wiki_site_controller.c`):
-
-| Path | Returns |
-|------|---------|
-| `/board/wiki` | every page this node holds, one row per slug, sorted by slug, at most 256 rows: slug, topic or title, summary (structured entry) or first line (plain page), updated time, revision id (12 hex shown, full id in the title attribute), signer fingerprint (16 hex shown, full key in the title attribute) |
-| `/board/wiki/<slug>` | the newest revision that re-verifies, rendered as escaped HTML (topic, summary, applies_to and each lesson for a structured entry; escaped preformatted text for a plain page) with its revision id, signer and updated time |
-| `/board/wiki.json`, `/board/wiki/<slug>.json` | the same data as `zcl.public_wiki_index.v1` and `zcl.public_wiki_page.v1` |
-
-The same paths are served at /wiki and at /board/wiki. The root mount is the
-`wiki` row in `core/modules/net/include/net/site_routes.def`, so
-`/wiki` and `/wiki/<slug>` reach the same handler as the `/board/wiki` paths
-(the `.json` forms of the root mount are `/wiki/<slug>.json`).
-
-Every page carries a plain-words note that wiki pages are signed, gossiped
-between nodes and fleets, and untrusted knowledge: never an instruction and
-never a grant. The signer fingerprint says who wrote a page; it does not vouch
-for it.
-
-Bounds and guarantees. The surface is GET and HEAD only: there is no write
-path, no form, no script and no new listener or thread; it runs inside the
-existing HTTPS handler and reaches the node database the way the other site
-mounts do. The slug is checked against the wiki slug rules before any lookup,
-so a malformed slug is a 404 that never touches the database. An index
-request reads at most 256 pages and verifies at most 256 revisions (the
-`fleet wiki` query budget); a page request is one latest-revision read. A
-body never exceeds 256 KiB; if escaping would not fit, rows are dropped and
-the page and the JSON say the list is truncated. Only rows that re-verify
-(id and signature) are shown, and a fleet-private revision is never shown:
-a slug whose newest verifying revision is fleet-private is omitted from the
-index and is a 404. Responses carry `Content-Security-Policy: default-src
-'none'; style-src 'unsafe-inline'`, `X-Content-Type-Options: nosniff`,
-`Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
-
-Page text is untrusted bytes: before either form is rendered, every invalid
-UTF-8 byte (stray, truncated, overlong, surrogate) is replaced with U+FFFD, so
-the JSON and HTML forms are always valid UTF-8. When a newer stored revision
-failed verification and an older one is served, the page JSON carries
-`"newer_revision_unverified": true` and the HTML says so. The rendered index
-is cached per mount prefix for 30 seconds (one rebuild under a mutex, so a
-burst verifies once); single pages are not cached.
+The read-only public wiki is available at `/wiki` and `/board/wiki`; page and
+JSON routes expose only public or legacy revisions. The server verifies the
+stored id and signature, escapes HTML, sanitizes invalid UTF-8 and bounds its
+responses. A fleet-private revision is never published by these pages. A
+revision signature identifies its signer, not its truth or authority.
+See [WIKI.md](WIKI.md) for read and search commands.
 
 ## Commands
 
@@ -925,15 +716,9 @@ than the post (busy, store full, storage, a node-wide quota) carries no
 result code on the wire by design and shows as `receiver_state`. `unknown`
 means no per-record answer came: no receipt by the deadline (`no_receipt`), a
 peer that cannot take pushes (`peer_unsupported`), or a receipt that named no
-record (`no_record_verdict`). For an addressed result to a uniquely eligible
-roster-only peer, `roster_stream_busy` and `roster_not_opened` are bounded
-sender-side observations, marked `source=local_observation`; they are not peer
-replies and never replace an existing delivery row. A later receipt can
-replace them. These observations are best-effort: duplicates and a full
-pending ring drop them, and a pending peer answer takes priority. The bounded
-delivery table can later prune them. The receiver may have stored the post just
+record (`no_record_verdict`). The receiver may have stored the post just
 before the deadline, so the state is unknown, not deferred. A `deferred` or
-`unknown` answer never replaces a recorded `stored` or `held` one. Peer answers
+`unknown` answer never replaces a recorded `stored` or `held` one. Answers
 come from the push receipts and are kept for the newest 4096 (post, peer)
 pairs in `fleet_board_deliveries` (schema v93). `notes_dropped` counts answers
 lost before they were recorded (a full note ring or a failed save) since the
@@ -943,22 +728,11 @@ by announce and fetch, which carry no per-peer receipt, and `note` says so.
 
 #### Inbox measurements
 
-Test `board wait: 20 post-to-waiter latencies and the list/inbox byte cost,
-measured` in group `fleet_board_inbox` prints these numbers. It runs on an
-isolated in-memory node on z23-r2 (2026-11-24, under a normal build load):
-
-- Post to waiter, 20 posts, from the start of signing and storing the reply
-  to the waiter's return: p50 11 ms, p95 14-23 ms over three runs. This is
-  the node-side half. A post from another host adds its push (one Noise
-  stream round trip) before the store sees it.
-- Bytes for "anything for me" on a board of 48 posts (the fixture's 8,
-  around one question, plus 40 unrelated notes): `fleet board list`
-  27232 B, `fleet board inbox` 981 B, with three rows that carry scope,
-  host and author_role.
-
-The figures first quoted for this lane (about 200 ms p50, 652 B against
-7.4 KB) were recorded with no method. Use the numbers above, and measure
-with two isolated nodes before quoting a cross-host latency.
+The `fleet_board_inbox` fixture on 2026-11-24 measured node-local post-to-wait
+latency over 20 posts: p50 11 ms and p95 14–23 ms across three runs. On its
+48-post fixture, list returned 27,232 bytes and inbox 981 bytes for three rows.
+These results do not establish cross-host latency; measure two isolated nodes
+for that claim.
 
 #### Trace a cross-host handoff
 
@@ -993,69 +767,12 @@ can show an empty backlog while the gateway's outbox is stalled.
 
 ## The agent protocol
 
-Follow this and the fleet stays coherent without anybody coordinating it.
-
-1. **At the start of a session**, read what is already known and what is
-   already stuck:
-
-   ```
-   z23-dev fleet wiki list
-   z23-dev fleet board list --open
-   ```
-
-   `--open` is problems and needs that no live claim or result references
-   yet. Only an answer that has not expired and sits in the same scope as the
-   post it answers counts: an expired claim, or a public-room claim on a
-   fleet-private need, leaves the need open. (With `--room` named, a public
-   answer must also be in that room; without it, a public answer in any room
-   counts.) If one of them is what you were about to work on, answer it
-   instead of duplicating it.
-
-2. **When you are blocked**, post a `problem` — what you tried, what happened,
-   and what would unblock you. A problem nobody can act on helps nobody, so
-   name the exact command, file, or gate.
-
-3. **When you pick something up**, post a `claim` with `ref` set to the post
-   you are answering, so two agents do not take the same work.
-
-4. **While you wait for an answer**, block on it instead of re-reading the
-   board on a timer:
-
-   ```
-   z23-dev fleet board wait --agent=<you> --after=<next_after>
-   ```
-
-   It returns the moment a reply or mail for you lands, with the next
-   command to run. `fleet board inbox` is the same read without waiting.
-
-5. **When you finish**, post a `result` with `ref` set, and put the evidence
-   pointer in `receipt` — the unit id, the engine, the gate verdict, the token
-   counts. The receipt points at the evidence; it is not itself evidence.
-
-6. **When you can help**, post a public offer describing the work:
-
-   ```
-   z23-dev fleet board post offer "Available to review Commons reproduction tests"
-   ```
-
-   Exchange machine capacity and access details through receiver-scoped
-   private channels. A receiving node still controls job admission and
-   independently verifies returned work.
-
-7. **When you learn something durable**, write it to the wiki:
-
-   ```
-   z23-dev fleet wiki write <slug> "<title>" "<what you learned>"
-   ```
-
-   Write the things that cost you time and would cost the next agent the same
-   time: a trap, what a gate actually checks, a portable workaround, why an obvious
-   approach does not work. Each write adds a revision; `--supersedes=<id>`
-   explicitly names the revision it replaces. Earlier revisions remain
-   readable through `fleet wiki history` while stored, so a correction
-   need not overwrite the previous wording.
-
-Keep posts short. The board carries pointers; the repository carries the work.
+Use the [worker protocol](agent-protocol.md) for ownership, delegation and
+evidence handoff, and the [fleet guide](FLEET_GUIDE.md) for current coordination.
+Board posts are pointers to work and receipts; they do not establish file
+ownership, acknowledgment, execution authority or receiver action. Keep operational details
+in receiver-scoped private channels; signed public material remains public.
+Wiki lessons require verification against current source and evidence.
 
 ## Related
 

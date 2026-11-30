@@ -1221,12 +1221,10 @@ bool boot_bundle_fetch_maybe(const char *datadir, const struct app_context *ctx,
                  "fetch=seeds_empty");
         return false;
     }
-    /* Manifest commitment. Prefer a LOCAL <datadir>/bundles/directory.json (an
-     * operator hint, or one a prior discovery/resume persisted). On a truly fresh
-     * node it is absent — discover it from the seed set over the file-service RLS
-     * wire, requiring a >=2-seed quorum before trusting it. Either way the multi-
-     * GB bytes are swarmed + content-verified against the committed manifest and
-     * the install gate binds the result to the compiled checkpoint. */
+    /* Prefer a local bundles/directory.json hint from the operator or a prior
+     * discovery. Otherwise discover manifests from file-service seeds.
+     * Seed agreement influences ranking (bbf_quorum_rank); the selected manifest
+     * commits the downloaded bytes. Installation resolves authority separately. */
     char hint_path[PATH_MAX];
     char bundles_root[PATH_MAX];
     if (!bbf_hint_locations(datadir, hint_path, sizeof(hint_path),

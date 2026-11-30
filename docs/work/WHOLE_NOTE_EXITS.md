@@ -2,7 +2,7 @@
 
 # Proposed whole-note legacy exits
 
-This testnet design is separate from the [net Sapling deposit freeze](SAPLING_DEPOSIT_UPGRADE.md). Once activated, transactions using Sprout or Sapling may consume whole notes but cannot create funded notes in either legacy pool. Ordinary transparent and Ironwood-only transactions remain available. This design is not implemented or qualified for activation; mainnet activation is outside its scope.
+This testnet design is separate from the [net Sapling deposit freeze](TESTNET_MIGRATIONS.md#proposed-sapling-deposit-freeze). Once activated, transactions using Sprout or Sapling may consume whole notes but cannot create funded notes in either legacy pool. Ordinary transparent and Ironwood-only transactions remain available. This design is not implemented or qualified for activation; mainnet activation is outside its scope.
 
 ## Consensus rules
 

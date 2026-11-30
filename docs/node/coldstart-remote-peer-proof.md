@@ -21,8 +21,10 @@ bash tools/scripts/cold_start_to_tip_stopwatch.sh \
     --peer=<host>:8033 --budget=600 --sample=15
 ```
 
-Fresh isolated datadir and `$HOME`, ports 39170-39173, `-listen=0`,
-`-nolegacyimport`, `-nobgvalidation`, no bundle / snapshot / import flags.
+The historical harness uses a fresh datadir and `$HOME`, ports 39170-39173,
+`-listen=0`, `-nolegacyimport`, `-nobgvalidation`, and no bundle / snapshot /
+import flags. Current argument handling does not establish that `-listen=0`
+disables the listener; verify the actual listener and isolation before any run.
 Read-only P2P client: the remote's datadir and services are never touched.
 This isolates the receiver's datadir and home; it does not establish a fresh
 Linux installation or independent physical hardware.

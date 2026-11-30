@@ -125,7 +125,9 @@ curl -sS -o /dev/null -w "HTTPS %{http_code}\n" https://yourdomain.example/explo
 curl -sS -o /dev/null -w "HTTP→ %{http_code} %{redirect_url}\n" http://yourdomain.example/
 ```
 
-Expected: `HTTPS 200` on `/explorer`, and `http://` redirecting to `https://`.
+Expected: `HTTPS 200` on `/explorer`. An external HTTP redirect also
+requires an explicit port-80 forwarding configuration; the default forwards
+443 only.
 
 ---
 
@@ -272,19 +274,21 @@ the node skipped. Symptom: `/explorer/tokens` returns `200` but lists nothing;
   self-verified full-history state. An assisted snapshot may shorten readiness,
   but keep wallet spending, mining, and snapshot re-serving disabled until
   sovereignty promotion proves complete state.
-- **Public canonical explorer** (e.g. a domain you publish) → it must serve the
-  full history, so run it as a **full-history node**. Either let it P2P-sync
-  bodies from genesis, or on a box that already has a `zclassicd` archive use the
-  two-step legacy import (`build/bin/z23 --importblockindex $HOME/.zclassic`
-  then a normal boot — see `docs/agent/HANDOFF.md`), which gives the fold every body so
-  it rebuilds `zslp_tokens` and the address/tx indexes. Do **not** point an
-  explorer-serving node at the `-load-snapshot-at-own-height` loader if you need
-  the token/history pages populated.
+- **Public canonical explorer** → historical pages require the full archive
+  and an appropriate full-history fold and projection rebuild. Follow the
+  [sync guide](node/SYNC.md) and, where applicable, the separate
+  [shielded-history importer](node/shielded-history-importer.md); assisted
+  import alone does not prove full history. Prove recovery on a copy and obtain
+  the required owner authority before any canonical datadir action. Do not use
+  the `-load-snapshot-at-own-height` loader for complete history pages.
 
-**Quick check whether a running node has full history (read-only, no sudo):**
+**Inspect local archive and projection clues (read-only, no sudo):**
+
+File and row counts do not prove complete, validated history or sovereignty.
+Use the current typed status and the sync guide to inspect those claims.
 
 ```bash
 DD=~/.zclassic-c23
-ls "$DD"/blocks/blk*.dat | wc -l          # full archive ≈ thousands; snapshot node ≈ 1-2
-sqlite3 "$DD"/node.db "SELECT count(*) FROM zslp_tokens;" 2>/dev/null  # 0 = no token history
+ls "$DD"/blocks/blk*.dat | wc -l          # archive file count only
+sqlite3 "$DD"/node.db "SELECT count(*) FROM zslp_tokens;" 2>/dev/null  # projection row count only
 ```

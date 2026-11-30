@@ -42,8 +42,11 @@ already uses for ported concepts, e.g. `core/modules/net/src/tor_integration.c`'
 
 ### Evidence (a): no measured bottleneck is scheduler-shaped
 
-[`docs/archive/work/refold-fold-rate-bottlenecks.md`](../archive/work/refold-fold-rate-bottlenecks.md)
-is a source-grounded bottleneck pass against a live `-refold-staged` run.
+[historical refold analysis](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/archive/work/refold-fold-rate-bottlenecks.md)
+is a historical bottleneck pass against a `-refold-staged` run. An earlier
+`active_chain_extend_window_have_data` approach had an unbounded scan and a
+heap-overflow defect on forked chains; do not resurrect it without fixing and
+qualifying those failures.
 Its ranked list:
 
 1. **#1 (dominant, LANDED):** a per-block ~3.1M-node `pprev` pointer walk
@@ -110,9 +113,11 @@ fairly." The organs that contract actually needs are built:
 
 ### Evidence (c): what is actually missing
 
-A direct grep of the tree (excluding `vendor/`) for `seccomp`, `landlock`,
-`capsicum`, `pledge(`, `setrlimit` returns **zero** matches. There is no
-runtime confinement anywhere in z23 today. Concretely:
+A decision-time grep of the tree (excluding `vendor/`) for `seccomp`, `landlock`,
+`capsicum`, `pledge(`, `setrlimit` returned **zero** matches. At that time the
+review found no runtime confinement. Current confinement must be assessed from
+the implementation and qualified for the particular path. The historical
+findings were:
 
 - The `ZCL_DEV_BUILD` hot-swap loader (`engine/modules/hotswap/src/hotswap_loader.c:696`,
   `dlopen(pinned_path, RTLD_NOW | RTLD_LOCAL)`) runs a manifest-gated `.so`

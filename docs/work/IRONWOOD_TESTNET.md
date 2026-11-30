@@ -106,7 +106,7 @@ A node profile needs an explicit startup selector, a separate base datadir and w
 
 ## First private ballot selection
 
-Private miners signal the block-size cap in slot 0 and the Sapling net-deposit freeze in slot 1 through the coinbase. Qualify competing branches with 19 and 18 votes in opposite slots. [Block-size rule](BLOCK_SIZE_UPGRADE.md) · [Deposit rule](SAPLING_DEPOSIT_UPGRADE.md) · [Signal encoding](MINER_SIGNALING.md)
+Private miners signal the block-size cap in slot 0 and the Sapling net-deposit freeze in slot 1 through the coinbase. Qualify competing branches with 19 and 18 votes in opposite slots. [Block-size rule](TESTNET_MIGRATIONS.md#proposed-200000-byte-block-limit) · [Deposit rule](TESTNET_MIGRATIONS.md#proposed-sapling-deposit-freeze) · [Signal encoding](MINER_SIGNALING.md)
 
 The selected release history is a fresh private chain with the fixed genesis above, a separate release identity and data directory. Preserve the existing rehearsal history. The selected schedule activates Overwinter and Sapling at height 0. The sealed rehearsal descriptor retains its historical settings. Start the Ironwood v6 shielded pool at height 1 only after the full verifier is ready. During heights 1–120, mature a protected mining reward, fund Sapling notes, and exercise v6 deposit and spend paths.
 
@@ -146,7 +146,7 @@ The [signaling catalog](MINER_SIGNALING.md) uses the raw genesis hash and a sepa
 
 | Slot | Proposal | Rule revision | Example activation height |
 | --- | --- | --- | ---: |
-| 0 | [Block size](BLOCK_SIZE_UPGRADE.md) | `6768eafc3e43a946ac945bdec839f5cdc751e6be73570b53b6101b65616fa286` | 23 |
-| 1 | [Sapling deposits](SAPLING_DEPOSIT_UPGRADE.md) | `dd9a28179af68e0e8b65831cca98d73c398da03ae66cc0e50f0f810904a664e8` | 24 |
+| 0 | [Block size](https://github.com/z23c/z23/blob/223f48c5fb361f2a0024909fc75cb557bd1c7e37/docs/work/BLOCK_SIZE_UPGRADE.md) | `6768eafc3e43a946ac945bdec839f5cdc751e6be73570b53b6101b65616fa286` | 23 |
+| 1 | [Sapling deposits](https://github.com/z23c/z23/blob/223f48c5fb361f2a0024909fc75cb557bd1c7e37/docs/work/SAPLING_DEPOSIT_UPGRADE.md) | `dd9a28179af68e0e8b65831cca98d73c398da03ae66cc0e50f0f810904a664e8` | 24 |
 
 Voting at heights 1 through 20 yields the v1 catalog digest `a2eebcca533c2173cea136af4085fe50d7523b5e0d70b2d895ba0b106f70ff73`. Signal both slots at heights 1–18, only slot 0 at 19, and abstain at 20. On this branch the expected tally is 19 and 18. Slot 0 locks in for blocks 21 and 22 and first reports active for block 23. Slot 1 expires. These heights are test inputs. Selecting any new proof of work requires a separate decision.

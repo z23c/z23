@@ -930,10 +930,6 @@ int main(int argc, char *argv[])
     char params[4096] = "";
     build_params_json(params, sizeof(params), argc, argv);
 
-    /* Override the default RPC port via env. Matches the documentation
-     * in README.md (Environment variables section). atoi() returns 0
-     * for unparseable values; we keep the literal default in that
-     * case rather than connecting to port 0. */
     const char *port_env = getenv("ZCL_RPCPORT");
     int port = rpc_port_from_env(port_env);
 

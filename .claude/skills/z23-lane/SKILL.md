@@ -1,23 +1,11 @@
 ---
 # Copyright 2026 Rhett Creighton. Licensed under Apache-2.0.
 name: z23-lane
-description: Use when assigning or reviewing parallel Z23 work. Keeps file ownership disjoint, derives the current origin/main baseline, and returns immutable commit identities without duplicating the canonical development contract.
+description: Assign or review disjoint Z23 work using native ownership and exact commit evidence.
 ---
 
-This compatibility skill contains no independent workflow doctrine. Read
-[`AGENTS.md`](../../../AGENTS.md), [`docs/THE_Z23_WAY.md`](../../../docs/THE_Z23_WAY.md) and
-[`docs/dev/DEVELOPING.md`](../../../docs/dev/DEVELOPING.md), then use the compact
-parallel-assignment adapter in
-[`docs/agent/LANE_LAUNCH.md`](../../../docs/agent/LANE_LAUNCH.md).
-
-Worktree layout is not workflow authority. Current state comes from
-`git worktree list --porcelain`. Canonical product identities are defined by
-the existing CAS and build-fabric types; the current local Git proof queue is
-transitional and filesystem-backed. `origin/main` is the shared integration
-blackboard. Use native lane and file-claim tools, renew leases, preserve
-other owners, and run heavy work through `devbuild --wait`. No permanent lead
-is required. A lane handoff or queued request is not publication. The local
-Git queue does not establish the complete decentralized signed-commit
-promoter. Services and watchers remain operator opt-in.
-
-@docs/agent/LANE_LAUNCH.md
+Follow [AGENTS.md](../../../AGENTS.md). Before assigning work, inspect existing
+ownership and run `build/bin/z23 code guide <paths>`. Use the
+[mission capsule](../../../docs/dev/DEVELOPING.md#mission-capsules) for a bounded
+assignment and its [handoff](../../../docs/dev/DEVELOPING.md#handoff) for results.
+Use [the development loop](../../../docs/THE_Z23_WAY.md) to review and land the change.

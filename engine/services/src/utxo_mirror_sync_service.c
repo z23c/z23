@@ -1002,8 +1002,7 @@ static bool mirror_sync_pass_suspended(
      * drift is true on every tick and this would DELETE+reinsert the ENTIRE
      * mirror (O(total_coins)) every 5s — quadratic against fold progress. The
      * mirror is a node.db read model (explorer/wallet), not consensus; skip it
-     * while refolding and let the first post-refold pass rebuild it once.
-     * See docs/archive/work/refold-fold-rate-bottlenecks.md (#3). */
+     * while refolding and let the first post-refold pass rebuild it once. */
     return refold_in_progress();
 }
 
@@ -1015,8 +1014,7 @@ static bool mirror_sync_pass_suspended(
  * node.db read model (explorer/wallet/RPC) that nothing consumes mid-sync;
  * the first within-N-of-tip pass rebuilds it once, and the count-mismatch
  * self-heal below still runs near tip. Fail-open: header tip unknown (-1)
- * leaves the original every-tick behavior. See
- * docs/archive/work/refold-fold-rate-bottlenecks.md (#3).
+ * leaves the original every-tick behavior.
  *
  * header_tip MUST come from the in-process chain_state_repository
  * (csr_header_height), not chain_projection_best_header_height(): that

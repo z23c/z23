@@ -1091,9 +1091,10 @@ int t_agent_fast_ci_contract(void)
         ASSERT(strstr(buf, "fast result cache hit") != NULL);
         ASSERT(strstr(buf, "still refreshes the live service probe")
                != NULL);
-        ASSERT(strstr(buf, "z23-fuzz.timer") != NULL);
-        ASSERT(strstr(buf, "z23-coverage.timer") != NULL);
-        ASSERT(strstr(buf, "z23-test-suite.timer") != NULL);
+        ASSERT(strstr(buf, "quality timers are optional and remain disabled") != NULL);
+        ASSERT(strstr(buf, "unless the operator requests") != NULL);
+        ASSERT(strstr(buf, "make install-quality-linger") != NULL);
+        ASSERT(strstr(buf, "make quality-linger-status") != NULL);
         ASSERT(strstr(buf, "zcl.background_quality_status.v1") != NULL);
         free(buf);
         buf = NULL;
@@ -1101,36 +1102,37 @@ int t_agent_fast_ci_contract(void)
         ASSERT(repo_path(path, sizeof(path), "README.md") == 0);
         ASSERT(read_entire_file(path, &buf) == 0);
         ASSERT(strstr(buf, "docs/node/GETTING_STARTED.md") != NULL);
-        ASSERT(strstr(buf, "\n## Start here\n") != NULL);
-        ASSERT(strstr(buf, "make dev-bin") != NULL);
-        /* Same contract, phrased as the README phrases it: how a
-         * contributor finds a valid `ONLY=` group. */
-        ASSERT(strstr(buf, "`make t-list` lists every registered group")
-               != NULL);
-        ASSERT(strstr(buf, "build/bin/z23 core sync diagnose")
-               != NULL);
+        ASSERT(strstr(buf, "## Run a node") != NULL);
+        ASSERT(strstr(buf, ".github/CONTRIBUTING.md") != NULL);
+        ASSERT(strstr(buf, "build/bin/z23 core sync diagnose") != NULL);
+        ASSERT(strstr(buf, "build/bin/z23 discover help") != NULL);
         ASSERT(strstr(buf, "| jq") == NULL);
         free(buf);
         buf = NULL;
 
         ASSERT(repo_path(path, sizeof(path), "docs/node/GETTING_STARTED.md") == 0);
         ASSERT(read_entire_file(path, &buf) == 0);
-        ASSERT(strstr(buf, "generic, fresh-machine setup guide")
-               != NULL);
-        ASSERT(strstr(buf, "make vendor") != NULL);
-        ASSERT(strstr(buf,
-                      "make -j\"$(getconf _NPROCESSORS_ONLN)\"")
-               != NULL);
-        ASSERT(strstr(buf, "make fast-rebuild") != NULL);
+        ASSERT(strstr(buf, "LLVM Clang 23.1.6") != NULL);
+        ASSERT(strstr(buf, "git clone --recurse-submodules") != NULL);
+        ASSERT(strstr(buf, "clang --version") != NULL);
+        ASSERT(strstr(buf, "ZCL_BOOTSTRAP_CC=clang VENDOR_CC=clang HOSTCC=clang") != NULL);
+        ASSERT(strstr(buf, "make CC=clang doctor") != NULL);
+        ASSERT(strstr(buf, "make -j4 CC=clang z23") != NULL);
         ASSERT(strstr(buf, "make t-fast ONLY=<group>") != NULL);
-        ASSERT(strstr(buf, "build/bin/z23 status")
-               != NULL);
-        ASSERT(strstr(buf, "build/bin/z23 discover help")
-               != NULL);
+        ASSERT(strstr(buf, "build/bin/z23 status") != NULL);
+        ASSERT(strstr(buf, "build/bin/z23 stop") != NULL);
+        ASSERT(strstr(buf, "build/bin/z23 discover help") != NULL);
         ASSERT(strstr(buf, "dumpstate reducer_frontier") != NULL);
         ASSERT(strstr(buf, "docs/node/BOOTSTRAPPING.md") != NULL);
         ASSERT(strstr(buf, "core sync diagnose") != NULL);
         ASSERT(strstr(buf, "docs/agent/HANDOFF.md") != NULL);
+        free(buf);
+        buf = NULL;
+
+        ASSERT(repo_path(path, sizeof(path), "docs/dev/BUILD.md") == 0);
+        ASSERT(read_entire_file(path, &buf) == 0);
+        ASSERT(strstr(buf, "make CC=clang CXX=clang++ vendor") != NULL);
+        ASSERT(strstr(buf, "make fast-rebuild") != NULL);
         free(buf);
         buf = NULL;
 
@@ -1139,6 +1141,7 @@ int t_agent_fast_ci_contract(void)
         ASSERT(strstr(buf, "make vendor") != NULL);
         ASSERT(strstr(buf, "make build-only") != NULL);
         ASSERT(strstr(buf, "make dev-bin") != NULL);
+        ASSERT(strstr(buf, "make t-list ONLY=<substring>") != NULL);
         ASSERT(strstr(buf, "make t-fast ONLY=<group>") != NULL);
         ASSERT(strstr(buf, "make fast-ci") != NULL);
         ASSERT(strstr(buf, "fresh clone will not link") == NULL);

@@ -45,7 +45,9 @@ serving lanes refuse that option. A stub-Tor build refuses `-tor` unless the
 non-serving development lane uses `-allow-tor-stub-dev`, which does not run Tor.
 Startup opens `coins_view_sqlite` on the shared `node.db` connection, then
 binds `coins_view_kv` as the read view beneath the coins cache, backed by
-`coins_kv` in `progress.kv`.
+`coins_kv` in `consensus.db`; older `progress.kv` stores have a migration path.
+
+<!-- claim: symbol-present consensus.db engine/modules/storage/src/progress_store.c # kernel store and legacy migration -->
 
 ```mermaid
 flowchart TD
@@ -68,7 +70,7 @@ flowchart TD
     CHAIN_VALIDATE -->|BOOT_RECOVER_WIPE_WAIT| RECOVERY
     CHAIN_VALIDATE -->|BOOT_RECOVER_RESET_CHAIN| RECOVERY
 
-    RECOVERY -->|allow| UTXO_RECOVERY[UTXO recovery service<br/>wipe/reimport/rebuild]
+    RECOVERY -->|allow| UTXO_RECOVERY[Recovery service<br/>subject to lane policy]
     RECOVERY -->|refuse| FAIL([Boot failed<br/>EV_BOOT_VALIDATION_FAILED])
     UTXO_RECOVERY --> ACTIVATE
 
@@ -95,6 +97,10 @@ flowchart TD
 
     READY([EV_NODE_READY<br/>Services started])
 ```
+
+This sketch grants no authority to delete, reindex or hand-edit canonical
+state. Follow [boot invariants](../BOOT_INVARIANTS.md) and the repository
+[authority boundaries](../../AGENTS.md) for copy-first diagnosis.
 
 ---
 
@@ -148,8 +154,9 @@ flowchart TD
         FULL_HEADERS --> GETBLOCKS
         SNAPSHOT -->|yes| SNAP_RECV[Validate v2 manifest<br/>chunk SHA3 + UTXO SHA3<br/>finality + chainwork]
         SNAPSHOT -->|no| GETBLOCKS
-        SNAP_RECV --> DELTA[Delta sync<br/>blocks from snapshot to tip]
-        GETBLOCKS[getdata blocks] --> DELTA
+        SNAP_RECV --> STAGED[Peer snapshot staged<br/>activation contained]
+        GETBLOCKS --> DELTA[Delta sync<br/>blocks from an admitted state]
+        GETBLOCKS[getdata blocks]
     end
 
     subgraph Relay["Steady State"]
@@ -173,6 +180,12 @@ flowchart TD
         SCORE -->|no| CONTINUE[Continue]
     end
 ```
+
+Peer snapshot receipt and hash checks do not establish state authority. The
+VERIFYING-to-COMPLETE transition is contained; see [SYNC.md](../node/SYNC.md)
+for the distinct activation paths and trust limits.
+
+<!-- claim: symbol-present SNAPSYNC_VERIFYING core/modules/sync/src/sync_state.c # peer snapshot verification is not activation -->
 
 ---
 
@@ -213,7 +226,7 @@ flowchart TD
     TIP_FINALIZE --> BEST_CHECK{New block extends<br/>best chain?}
     BEST_CHECK -->|no, but more work| REORG
     BEST_CHECK -->|no| DONE_SIDE([Stored as<br/>side chain])
-    BEST_CHECK -->|yes| CONNECT
+    BEST_CHECK -->|yes| STAGED_DONE([Staged reducer path])
 
     subgraph Reorg["Reorganization"]
         REORG[EV_REORG_START] --> UNWIND[Reducer unwind<br/>inverse UTXO deltas]
@@ -221,9 +234,9 @@ flowchart TD
         UNWIND -->|ok| RECONNECT[Apply winning branch<br/>from fork point]
     end
 
-    RECONNECT --> CONNECT
+    RECONNECT --> STAGED_DONE
 
-    subgraph Connection["connect_block"]
+    subgraph Connection["Alternative connect_block view"]
         CONNECT[EV_BLOCK_CONNECT_START] --> INPUTS[Check inputs exist<br/>in UTXO set]
         INPUTS -->|EV_TX_INPUTS_CHECKED| SCRIPTS[Verify scripts<br/>ECDSA secp256k1]
         SCRIPTS -->|EV_SCRIPT_VERIFIED| SAPLING{Sapling<br/>txs?}

@@ -4,7 +4,7 @@
 - **Deciders:** Project maintainer.
 - **Related:** [`ADR-0002`](./0002-sealed-consensus-core.md) (the sealed
   consensus core the proof-of-work class depends on),
-  [`ADR-0005`](./0005-offchain-signed-contract-channels.md) (off-chain signed
+  [`ADR-0005`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/adr/0005-offchain-signed-contract-channels.md) (off-chain signed
   state — explicitly *not* a settlement mechanism under this ADR),
   [`SECURITY_AND_INTEGRITY.md`](../node/SECURITY_AND_INTEGRITY.md),
   [`MVP.md`](../quality/MVP.md) (the distribution gaps this ADR's Limits section

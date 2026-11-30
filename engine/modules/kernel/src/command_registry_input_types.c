@@ -758,14 +758,20 @@ static const struct cr_int_bound *cr_app_customize_bound(const char *path,
     return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
 }
 
-static const struct cr_int_bound *cr_history_bound(const char *path,
-                                                   const char *key)
+static const struct cr_int_bound *cr_read_bound(const char *path,
+                                                const char *key)
 {
-    if (strcmp(path, "fleet.vitals.history") != 0) return NULL;
-    static const struct cr_int_bound bounds[] = {
+    static const struct cr_int_bound history[] = {
         { "after_seq", 0, INT64_MAX }, { "limit", 1, 64 }
     };
-    return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
+    static const struct cr_int_bound docs[] = {
+        { "offset", 0, INT64_MAX }, { "bytes", 1, 16384 }
+    };
+    if (strcmp(path, "fleet.vitals.history") == 0)
+        return cr_bound_in(key, history, sizeof history / sizeof history[0]);
+    if (strcmp(path, "discover.read") == 0)
+        return cr_bound_in(key, docs, sizeof docs / sizeof docs[0]);
+    return NULL;
 }
 
 /* lab.run, lab.test, lab.promote and plugin.call: wall-clock and memory caps of
@@ -785,19 +791,8 @@ static const struct cr_int_bound *cr_lab_bound(const char *path, const char *key
     return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
 }
 
-/* discover.read integers, and the docs path keys of discover.wiki and
- * discover.read, which are strings here although `page` is an integer
- * elsewhere. */
-static const struct cr_int_bound *cr_docs_read_bound(const char *path,
-                                                     const char *key)
-{
-    static const struct cr_int_bound bounds[] = {
-        { "offset", 0, INT64_MAX }, { "bytes", 1, 16384 }
-    };
-    if (strcmp(path, "discover.read") != 0) return NULL;
-    return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
-}
 
+/* Path keys of discover.wiki and discover.read are strings. */
 static bool cr_docs_path_key(const char *path, const char *key)
 {
     if (strcmp(key, "docsdir") == 0 || strcmp(key, "codedir") == 0)
@@ -863,10 +858,8 @@ static const struct cr_int_bound *cr_leaf_int_bound(const char *path,
     if (cx) return cx;
     const struct cr_int_bound *lab = cr_lab_bound(path, key);
     if (lab) return lab;
-    const struct cr_int_bound *docs = cr_docs_read_bound(path, key);
-    if (docs) return docs;
-    const struct cr_int_bound *history = cr_history_bound(path, key);
-    if (history) return history;
+    const struct cr_int_bound *read_bound = cr_read_bound(path, key);
+    if (read_bound) return read_bound;
     const struct cr_int_bound *customize = cr_app_customize_bound(path, key);
     if (customize) return customize;
     const struct cr_int_bound *bound = cr_device_host_bound(path, key);
@@ -1294,7 +1287,13 @@ static bool cr_general_descriptor(
         "before_seq", "after_seq"
     };
     const struct cr_int_bound *host_bound = cr_leaf_int_bound(spec->path, key);
-    if (cr_telegram_descriptor(spec, key, out)) {
+    if (!strcmp(spec->path, "discover.docs") &&
+        (!strcmp(key, "query") || !strcmp(key, "docsdir"))) {
+        out->type = JSON_STR;
+        out->max_bytes = !strcmp(key, "query") ? 256 : 512;
+        out->required = !strcmp(key, "query");
+        return true;
+    } else if (cr_telegram_descriptor(spec, key, out)) {
         /* Leaf-specific types share the same execution and discovery rule. */
     } else if (host_bound) {
         out->type = JSON_INT;

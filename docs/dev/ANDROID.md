@@ -18,6 +18,12 @@ Unix build tools. Set the NDK location to your installation:
 git clone --recurse-submodules https://github.com/z23c/z23.git
 cd z23
 export ANDROID_NDK_ROOT=/path/to/android-ndk-r30
+case "$(uname -s)" in
+    Linux) ndk_host=linux-x86_64 ;;
+    Darwin) ndk_host=darwin-x86_64 ;;
+    *) printf '%s\n' 'Use Linux or macOS for this build.' >&2; exit 1 ;;
+esac
+export PATH="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/$ndk_host/bin:$PATH"
 make -j4 ZCL_TARGET=android-arm64 z23
 ```
 
@@ -126,7 +132,7 @@ to place another thread are refused.
 <!-- claim: symbol-present ENOTSUP platform/modules/util/src/cpu_topology.c # foreign thread affinity refusal -->
 
 Device evidence and focused test commands are recorded in
-[Android ARM64 acceptance](../experiments/2026-10-28-android-arm64.md).
+[Android ARM64 acceptance](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-10-28-android-arm64.md).
 The explicit `android-acceptance-device` make target runs the C23 thread and
 affinity checks on the selected device; ordinary builds do not invoke ADB.
 <!-- claim: symbol-present android-acceptance-device platform/modules/platform/tests/android_acceptance.mk # explicit hardware test entry point -->

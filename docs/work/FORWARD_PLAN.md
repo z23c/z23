@@ -17,7 +17,7 @@ authorization. Keep live host observations in the [maintainer handoff](../agent/
 1. **Qualify Ironwood.** On the same reviewed, landed build, verify signed seed
   and executable identities, sync two fresh testnet nodes past genesis, then
   restart offline and compare block hashes. Verify public discovery, faucet
-  funding and wallet recovery before advertising a join address. Read the
+  funding and wallet recovery before advertising a join address. See the
   [Ironwood qualification record](IRONWOOD_TESTNET.md). Maintainers can check
   the signed update with `z23-dev fleet wiki read ironwood-public-trial-guide --scope=fleet`.
 2. **Consolidate on main.** Give each procedure one maintained home. Remove
@@ -95,10 +95,16 @@ Use these acceptance targets when selecting work within the priorities above.
    - A received copy builds with z23, `cc` and `make` alone: no system
      `-dev` package (owner rule 2026-11-08).
 
-   Run `make app-journey-live` and count completed journeys. Verify that a fresh recipient can fetch the app
-   after its publisher stops and that the rebuilt image matches. For Sky Combat,
-   verify gameplay and input separately. The [dated trial results](https://github.com/z23c/z23/blob/0549736862c75c285bf1638ef8d59452fbf7a4e6/docs/work/FORWARD_PLAN.md#now)
-   record the signed-file, catalog, Tor and offline runs and their limits.
+   Run `make app-journey-live` and count completed journeys. Verify that a fresh
+   recipient can fetch the app after its publisher stops and that the rebuilt
+   image matches. For Sky Combat, verify gameplay and input separately.
+   Historical isolated-node, signed-file and two-host catalog journeys, their
+   source identities, receipts and limits are in the [journey evidence record](https://github.com/z23c/z23/blob/65d58a09b94887f55e57f8a119f4946f31d68d1e/docs/work/FORWARD_PLAN.md#now).
+   The isolated plugin journey does not establish independent physical hosts;
+   observed hosts are not hardware attestation. The [original catalog GUI
+   experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/APP_ORIGINAL_CATALOG_GUI_20261116.md)
+   did not prove full gameplay or input causality; its earlier fetch timeout
+   remains unresolved. Historical observations do not qualify a new candidate.
    <!-- claim: symbol-present aj_plugin_replica tools/app_journey_live.c # replica retrieval after publisher exit -->
 
 3. **Shorten the path to a verified landing.** Use the [development workflow](../dev/DEVELOPING.md#4-receive-fast-local-feedback) for focused checks and the native queue for the full landing proof.

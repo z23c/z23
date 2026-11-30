@@ -385,7 +385,7 @@ static int dcb_check_null_out_buffers(void)
 }
 
 /* ---- L1 LOCK-IN: no 2 MB serialized block-size cap ----------------
- * (docs/work/parity-audit-round2-findings.md, L1.)
+ * (historical audit 901fb265fd4b7b3b86d91dd3537f7bb9238614d3, L1.)
  * domain_consensus_check_block_size_and_coinbase() bounds only tx-COUNT
  * (num_vtx <= 2,000,000), while zclassicd rejects serialized size >
  * GENEROUS_BLOCK_SIZE_LIMIT with "bad-blk-length" (main.cpp:4317). This

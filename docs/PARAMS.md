@@ -194,8 +194,10 @@ bytes are a security failure, not an inconvenience.
 
 ### Installing while the node is running
 
-If you copy the files in by hand while the node is up, restart it — or start the
-node after installing them, which is simpler.
+The deferred Sapling pair is checked on each send; the behavior described
+above does not require a restart when those files are installed after boot.
+Use the reported capability state to distinguish this path from full-set
+parameter loading at startup.
 
 Be clear about what this script does and does not do: it moves and checks
 bytes you already obtained. It pins no download host, no DNS name, and no

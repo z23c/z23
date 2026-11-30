@@ -62,7 +62,7 @@ loads the window-system libraries at runtime. Do not tell recipients to install
 X11/GL development packages for this app. A compiler and make are still needed,
 either from a verified bundled kit or the host. Inspect the exact release
 manifest and installed build plan before stating which is required. The pinned
-release in [the README](../../README.md) includes a Linux x86_64-v3 compiler kit;
+release in [Install for apps](../node/INSTALL_APPS.md) includes a Linux x86_64-v3 compiler kit;
 that does not qualify other architectures or every app. A working graphical
 session and runtime libraries are separate launch inputs.
 <!-- claim: symbol-present SKYCOMBAT_X11_INPUTS apps/skycombat/skycombat.mk # vendored window-system header closure -->

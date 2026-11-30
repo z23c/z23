@@ -8,9 +8,10 @@ path (build → run in production → run in development), start at
 [`docs/node/GETTING_STARTED.md`](../node/GETTING_STARTED.md) instead; this page is what it
 links to for build detail.
 
-`z23` is one whole-program C23 binary. The build is a single `cc` over
-~660–1400 `.c` files with LTO, linked against a set of **static** third-party
-archives in `vendor/lib/`.
+Select Clang 23.1.6 as described in [Prerequisites](#prerequisites) for the first-party make commands on this page.
+
+The release node is built from C23 with LTO and linked against pinned static
+third-party archives in `vendor/lib/`.
 
 Linux and macOS use the same C23 source graph. The host-specific layer selects
 ELF or Mach-O linking, GNU libstdc++ or Apple libc++, system capability
@@ -22,110 +23,24 @@ checksum-pinned v0.8.0 source and cached as
 
 ## What the first build costs
 
-Measured, not estimated. `make first-build-timing` clones this repository into
-a scratch directory, runs the whole fresh-clone sequence with a wall clock on
-each stage, and writes `.cache/first-build-timing/last-run.json`;
-`make timings` reads it back. Both numbers below and the ones in the README
-come from that artifact, so refreshing them is a command, not an edit.
-
-| Stage | Command | Wall time | Disk after the stage |
-|---|---|---|---|
-| Clone | `git clone` | 0 s from a local path (hard-linked) | 1007 MiB |
-| Vendored archives | `make vendor` | 92 s | 1070 MiB |
-| Arm the clone | `make setup` | 41 s | 1073 MiB |
-| Binaries | `make -j32` | 205 s | 1233 MiB |
-| Full test suite | `make -j32 test-parallel` | 252 s | 1581 MiB |
-| **Clone to passing suite** | | **590 s** | **1581 MiB peak** |
-
-Host: 32 cores, gcc 14.2.0, compiler cache disabled, 1-minute
-load average 29.3 at the start and 48.6 at the end — the machine was running
-other builds throughout, so a quiet host of the same size finishes sooner. The
-suite stage ends with the runner's own pass line; 224 s of its 252 s is the
-suite actually running, the rest is compiling the test tree.
-
-How to read this:
-
-- **The measurement runs with the compiler cache switched off** (the in-tree
-  cache described below is disabled for the run). A host that has built this
-  project before finishes far faster, and that faster number is not a first
-  build.
-- **The 92 s vendor stage is historical.** It was measured before the Rust
-  archive path was removed, so current `make vendor` does strictly less work.
-  The row is left as measured rather than guessed at—re-run
-  `make first-build-timing` to replace it with a fresh measurement.
-- **The clone stage is a local clone**, which git satisfies by hard-linking —
-  effectively free. A real `git clone` from GitHub transfers the pack, and the
-  history is 932 MiB of packed objects for a 3558-file tracked tree, so over a
-  home connection the clone takes minutes and can cost more than every other
-  line combined. `git clone --depth 1` fetches far less when all you want is
-  to build. This is a known cost of the repository's history, recorded here
-  rather than hidden.
-- **`make vendor` and `make setup` are interchangeable as the first command.**
-  `make setup` regenerates `compile_commands.json`, which crosses the
-  Makefile's vendor barrier and pulls the vendored-archive build in with it.
-  Whichever you type first pays for the archives; the second one is cheap. The
-  measurement runs `make vendor` first so the cost is billed where it belongs.
-- **The suite stage compiles before it runs.** `make test-parallel` builds a
-  ~1400-file per-TU test tree, and those objects are ordinary Make
-  prerequisites — a bare `make test-parallel` compiles them one at a time.
-  Pass `-j` (`make -j"$(getconf _NPROCESSORS_ONLN)" test-parallel`, which is what the measurement
-  runs) or the first suite run is dominated by a missing flag. This is a known
-  cost, written down rather than papered over.
-- **Host load matters and is recorded.** The artifact carries the 1-minute
-  load average at both ends of the run, because the same machine under
-  someone else's build reports a different first-build cost.
-
-Peak disk is the size of the built clone: source, git history, vendored
-archives, both binaries with debug info, and the per-TU test object tree.
-
-To refresh the numbers on your own machine:
-
-```bash
-make first-build-timing    # clone + build + suite in a scratch dir, timed
-make timings               # print what was measured here, never elsewhere
-```
-
-`make timings` labels the artifact `STALE` once HEAD moves past it and prints
-`NOT MEASURED` when it is absent, so this page can be re-derived rather than
-believed. A run whose stage exits nonzero is reported as `FAILED` with the
-total withheld: a build that did not work has no first-build cost.
+`make first-build-timing` measures a fresh clone, setup, build and test suite;
+`make timings` reads the local result and marks missing, stale or failed runs.
+Host load, cache state, network and admission affect the result. On managed
+hosts run heavy jobs through the installed `devbuild --wait` policy.
 
 ## The compile cache is in the repository
 
-Second and later builds are fast because of `tools/zcc.c`, a content-addressed
-compile cache that ships **with this repository**. There is nothing to install
-and nothing to switch on: the Makefile builds it at parse time
-(`tools/dev/zcc_bootstrap.sh`, one ~0.3 s compile on a fresh clone, two `stat`
-calls after that) and puts it in front of `$(CC)`. A developer who cloned five
-minutes ago gets the same rebuild speed as the maintainer. That is the same
-promise the node itself makes about its runtime: stock libc plus in-tree
-sources, nothing to fetch.
+The in-tree `tools/zcc.c` compiler cache is bootstrapped by
+`tools/dev/zcc_bootstrap.sh`. Cache reuse depends on the inputs and the
+actual invocation; inspect the result rather than assuming a hit.
 
-What it is for, measured on the reference host. `check-standalone-tools-link`
-is a lint gate that rebuilds 47 one-shot compile-and-link tool binaries; the
-`z23`, `z23-dev`, `z23-dev-asan` and `z23-dev-tsan` links it pulls in are the
-expensive part. Same work, same tree, cache cold then warm:
-
-| | Wall | CPU |
-|---|---|---|
-| Cold (nothing cached) | 178.7 s | 1261 s |
-| Warm (served from the cache) | 25.1 s | 41.9 s |
-
-The cache keys any single-output compiler invocation, **link steps included** —
-those tool rules have no `-c`, so a per-object cache would not touch them.
-
-It also covers the ordinary case. Rebuilding every object in the tree, 1733
-translation units, after deleting the epoch's objects but keeping the cache:
-
-| | Wall | CPU |
-|---|---|---|
-| Cold (nothing cached) | 15.7 s | 224 s |
-| Warm (1733 of 1733 served) | 8.8 s | 45 s |
+The cache can reuse keyed single-output compiler invocations, including eligible
+compile-and-link commands. Inspect its current behavior with:
 
 ```bash
 make cc-cache-stats      # hits, misses, bypasses, size on disk
 make cc-cache-trim       # evict oldest entries down to ZCC_TRIM_MB (4096)
-make cc-cache-clear      # start over — do this after a toolchain change
+make cc-cache-clear      # remove cached compiler results
 make cc-cache-audit      # recompile every hit and byte-compare it
 ZCL_USE_CCACHE=0 make …  # one build with no cache at all
 ZCC_LOG=/tmp/zcc.log make …   # one line per compile: HIT / MISS / BYPASS
@@ -133,60 +48,20 @@ ZCC_LOG=/tmp/zcc.log make …   # one line per compile: HIT / MISS / BYPASS
 
 ### Why you can believe a hit
 
-A compile cache that serves the wrong bytes is worse than no cache, because
-every other proof in this project is a statement about bytes. Four things
-keep it honest:
-
-- **The key is what the compiler actually reads.** The content key hashes the
-  *preprocessed* text of every `.c` input, so headers, `-I` paths, `-D` macros
-  and include order are folded in exactly rather than approximated.
-- **The fast path records its own include set.** A stat-only fast path is
-  cheap but blind: an earlier version of this cache keyed it on the files named
-  on the command line, and editing a header left the `.c` file's timestamp
-  untouched, so it served a stale object. The fast path now stores a manifest
-  of every file the compile read and re-checks all of them. `check-zcc-cache`
-  builds a fixture seven ways on every `make lint` and fails if a header edit is
-  ever served from cache.
-- **Where a compile runs is keyed once, normalized.** The working directory
-  enters the key as `getcwd()` with the argv `-ffile-prefix-map` applied, the
-  directory the compiler will record. The raw `PWD` value is neither keyed nor
-  passed to the compiler, and `TMPDIR`, `TMP` and `TEMP` are not keyed, because
-  they only place the compiler's own scratch files. Hashing them gave every
-  devbuild job and every worktree a private key space. They are keyed again
-  for `-save-temps`, `-dumpdir`, `-dumpbase`, LTO and
-  response-file invocations; `HOME` and all other entries stay hashed.
-- **A compile it cannot key says so.** Silently declining to cache is a
-  performance bug nobody can see: one unconsumed `-MT` value made every node
-  object skip the cache while the counters looked healthy. Those invocations
-  are now counted as `unkeyable` in `make cc-cache-stats`, logged as `UNKEY`,
-  and the gate fails if the count is not zero.
-- **`make cc-cache-audit` proves it empirically**, recompiling every hit for
-  real and byte-comparing the result. Run it after touching `tools/zcc.c`.
-
-`ZCC_STRICT=1` skips the fast path entirely if you would rather pay for
-certainty, and the hermetic goals (`ci-reproducible`, `repro-verify`) already
-force the cache off, so no reproducibility claim is ever served from it.
-
-zcc does not see the vendored archives (OpenSSL, libevent, SQLite, LevelDB,
-zlib), which `tools/scripts/build_vendor.sh` builds with configure/make. On a
-fresh worktree that was 48 s of a 93 s fully cached `make dev-bin`, serial,
-before the first compile. The script now keeps a bundle per archive group under
-`$ZCC_DIR/vendor/` (`VENDOR_ARCHIVE_CACHE` overrides), keyed by the group's
-provenance descriptor, and restores it into another tree (about 3 s). Every
-restored archive is still verified against its stamp, and `VENDOR_FORCE=1`,
-`VENDOR_NO_CACHE=1` and `ZCL_USE_CCACHE=0` (the hermetic goals) bypass it.
+For eligible invocations the content key includes compiler-preprocessed input,
+flags and modeled environment; the fast-path manifest rechecks its input files.
+Unmodeled invocations bypass or report unkeyable rather than claiming a hit.
+`make cc-cache-audit` recompiles hits and compares bytes. `ZCC_STRICT=1` skips
+the fast path. Reproducibility targets disable compiler caching. Vendor archive
+cache restores are verified against their provenance stamp; `VENDOR_FORCE=1`,
+`VENDOR_NO_CACHE=1` and `ZCL_USE_CCACHE=0` bypass that cache.
 
 ## One command: `make vendor`
 
 The static third-party archives in `vendor/lib/` are **built from source** by
 `make vendor`. Only `vendor/lib/libsecp256k1.a` (a custom Bitcoin Core fork
 build) is committed to git; everything else is produced locally from
-SHA256-pinned sources. A fresh clone links in one shot:
-
-```bash
-git clone https://github.com/z23c/z23.git && cd z23
-make z23     # auto-runs `make vendor` if vendor/lib/ archives are absent
-```
+SHA256-pinned sources. For a first build, follow [Getting started](../node/GETTING_STARTED.md#build).
 
 `make z23` first crosses a Make restart barrier when vendor archives are
 missing. The first parse invokes `tools/scripts/build_vendor.sh`; the restarted
@@ -196,10 +71,10 @@ clone from baking an identity that omitted inputs generated later in the same
 build. To build them explicitly:
 
 ```bash
-make vendor         # build every missing vendor/lib/*.a (idempotent — no-op if present)
-make vendor-force   # rebuild all of them from scratch
+make CC=clang CXX=clang++ vendor        # build every missing vendor/lib/*.a (idempotent — no-op if present)
+make CC=clang CXX=clang++ vendor-force  # rebuild all of them from scratch
 tools/scripts/build_vendor.sh libz.a libsqlite3.a   # a subset
-ZCL_VENDOR_OFFLINE=1 make vendor  # cached pinned sources only; network refused
+ZCL_VENDOR_OFFLINE=1 make CC=clang CXX=clang++ vendor  # cached pinned sources only; network refused
 ```
 
 `ZCL_VENDOR_OFFLINE=1` turns a missing or checksum-invalid source archive into
@@ -227,152 +102,40 @@ The generated wallet-template and explorer-CSS headers use the same ordering
 rule: an included-Makefile barrier regenerates stale view outputs and restarts
 parsing before the source record is captured.
 
-`make -j"$(getconf _NPROCESSORS_ONLN)" build-only` (compile every `.o`, no link) does not need the archives and
-is the fastest way to confirm a clean checkout compiles.
+`make build-only` compiles the library object set without a final link; it
+does not prove the entry point or linked executable. Vendor inputs and generated
+headers still follow the build's prerequisite and identity rules.
 
 ## Fast development binary
 
-Release builds intentionally use one whole-program LTO link. For day-to-day C
-development, use the non-release dev binary instead:
+Use `make dev-bin` or `make fast-rebuild` for the local non-LTO
+`build/bin/z23-dev`; these are not release artifacts. `make fast-compile`
+and `make fast-changed-compile` are no-link checks. `make agent-index`
+updates the compilation database. The admitted edit, focused-test and landing
+loop is in [Developing](DEVELOPING.md#4-receive-fast-local-feedback); persistent
+watchers require an explicit request.
+`make dev-watch` supports only the verify and check modes. The auto, apply,
+hotswap, reload and stage modes refuse publication. See the [agent API](../agent/AGENT_API.md)
+for cycle details.
 
-```bash
-make dev-watch
-make agent-loop
-make fast-rebuild
-make agent-index
-make dev-loop-bench
-build/bin/z23 discover help          # enumerate native commands
-build/bin/z23 status                 # local node status
-build/bin/z23-dev status             # dev-lane status
-make agent-doctor
-make agent-dev-status
-build/bin/z23-dev agentdevstatus
-build/bin/z23-dev agentbuild
-```
-
-Not a second loop. The contract is [`../../AGENTS.md`](../../AGENTS.md).
-The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
-verify, review, land. Field-level semantics for the commands above live in
-[`../agent/AGENT_API.md`](../agent/AGENT_API.md) "Build loop". Public
-`make dev-watch` modes only verify. `auto`, `apply`, `hotswap`, `reload`,
-and `stage` refuse before any runtime publication.
-
-Foreground candidate preflight uses `build/bin/z23 ops selftest`. It
-validates every native leaf and generated input schema inside the candidate
-without depending on the health of the process being replaced. The exhaustive
-handler-dispatch self-test remains a background/live diagnostic.
-
-**Hot-swap (Tier-1, in-process).** Build/verify without resident loading:
-
-```bash
-make hotswap-so FILES=engine/controllers/src/status_native_handlers.c
-make t ONLY=hotswap_loader
-make hotswap-sim
-```
-
-`make hotswap` always refuses. The live runtime surface is
-`make hotswap-try HANDLER=<leaf> ARGS="<cmd>"` (rebuilds
-one swappable leaf into a module `.so`, runs the command in a one-shot CLI via
-`ZCL_HOTSWAP_PRELOAD`) and `make hotswap-apply HANDLER=<leaf>` (commits the
-override in the running `zcl23-dev` node, gated on `-hotswap-activate` +
-`ZCL_HOTSWAP_ACTIVATE=1`; canonical refused). Only the six read-only leaves in
-`engine/composition/hotswap_swappable.def` are eligible. Inspect provenance with
-`z23 dumpstate hotswap` (`zcl.hotswap_generation.v2`,
-`artifact_inode_pinned=true` per accepted generation) — full contract in
-`docs/agent/AGENT_API.md`.
-
-`make fast-rebuild` (alias for `make dev-bin`) links without LTO, keeps
-symbols, defaults to `ZCL_DEV_OPT=-Og` with consensus/crypto/script/validation
-hot paths at `ZCL_DEV_HOT_OPT=-O2` (both overrideable), and auto-selects
-  `mold`/`ld.lld`/`ld.gold` via `ZCL_DEV_LINKER`. `make fast-changed-compile` /
-`make fast-compile` are the cheapest no-link edit check. The compile-epoch key
-(source SHA-256 + toolchain fingerprint + flags) makes per-TU object/candidate
-publication atomic and `ccache`/`sccache`-cacheable; retention is bounded by
-`BUILD_EPOCH_KEEP` (default `3`), pruned only when a lease's `/proc` PID and
-start tick no longer match a live build.
-
-This binary is for local AI/operator iteration only. `make z23`,
-`make deploy`, reproducible builds, and releases continue to use
-`build/bin/z23` with the release flag profile.
+The foreground `z23 ops selftest` validates the candidate's native leaves and
+schemas. `z23 dumpstate hotswap` reports generation provenance. Module ABI,
+platform, verification, and explicitly gated activation boundaries are in
+[Hot-swap](HOTSWAP.md); a build or proof does not itself activate a runtime.
 
 ## Cached full test suite (`test_parallel`)
 
-`build/bin/test_parallel` — the binary `make t`, `make test`, and `make ci`
-run — is built from a **cached per-TU object tree**
-(`build/test-rel-obj/epochs/<compile-epoch>/`),
-not one whole-program `cc`. Each source is addressed under
-`build/test-rel-obj/epochs/<compile-epoch>/` with `-MMD -MP` depfiles, and the
-exact candidate is linked under `build/bin/test-strict/epochs/`. Consequences:
-
-- **Compiler and build-policy edits get a fresh isolated epoch.** Ordinary
-  source and project-header edits reuse the stable toolchain/flags epoch; Make
-  rebuilds the affected translation units and compiler-cache hits recover
-  unchanged work before one plain link. A no-edit invocation reuses the exact
-  verified objects.
-- **Header/`.def` and toolchain inputs are tracked.** `-MMD -MP` records the
-  exact project, generated, and vendored include closure; the compiler identity
-  binds default and environment-supplied toolchain search roots. A header-only
-  edit reliably rebuilds the affected objects and `test_parallel`; a compiler
-  or search-root authority change rotates the epoch instead of producing a
-  false-green no-op.
-- **`ccache` makes it cacheable.** A giant multi-source `cc` invocation cannot
-  be cached; per-TU `.o` compiles hit the cache, so a clean object tree with a
-  warm cache rebuilds in a few seconds. `ccache` stays optional (auto-detected
-  via `ZCL_USE_CCACHE`); everything works without it, just slower on the first
-  build.
-- **The cache is already cross-worktree, not just cross-edit.** `CFLAGS`
-  unconditionally carries `REPRO_CFLAGS`
-  (`-ffile-prefix-map=$(CURDIR)=$(ZCL_REPRO_ROOT)`, default
-  `ZCL_REPRO_ROOT=/zclassic23`), which was added for build-host determinism
-  but has a second effect: it makes every compiled object byte-identical
-  regardless of which worktree's absolute path produced it, and ccache 4.x
-  recognizes the prefix map and keys its cache on the mapped (worktree-
-  independent) path rather than the real `$(CURDIR)`. Measured on this host
-  (two real `git worktree`s, one shared `ccache` dir, `build-only`): a second
-  worktree building identical source after a first worktree's cold build got
-  1118/1119 objects served from cache (99.91%) — spot-checked object files
-  came back byte-for-byte identical (`sha256sum`) to the first worktree's. The
-  one designed miss is `platform/modules/util/src/clientversion.o`, which intentionally
-  gets the real per-build identity stamp appended
-  (`BUILD_ONLY_OBJECT_CFLAGS += $(BUILD_IDENTITY_CPPFLAGS)`) and so is never
-  cacheable across builds. No extra flag or opt-in is needed to get this — a
-  fleet of parallel worktree agents building the same or overlapping source
-  already shares one compile cache for free. Do **not** disable
-  `-ffile-prefix-map` or point `ZCL_REPRO_ROOT` at a per-worktree path; either
-  change would silently turn this back into a per-worktree-only cache.
-
-**Flag profile.** The cached objects use the identical release flags of the old
-whole-program `test_parallel` (`-O3 -Werror -pedantic`, the hardening flags,
-`-DZCL_TESTING`) with two documented, semantics-neutral deltas: `-flto=auto` is
-dropped (LTO is a link-time whole-program optimization — caching per-TU GIMPLE
-would still force the slow whole-program codegen at every link; dropping it lets
-each TU be cached and code-generated independently), and the `-O3`+FORTIFY
-heuristic-warning family (`-Wformat-truncation`/`-overflow`, `-Warray-bounds`,
-`-Wstringop-truncation`/`-overread`, `-Wrestrict`, `-Wnonnull`,
-`-Wmaybe-uninitialized`) is `-Wno`'d — those fire only once real per-TU codegen
-runs at `-O3`, and no other build in the tree enforces them (release and
-`build-only` defer codegen to the LTO link; `test_parallel_fast` runs at `-O1`),
-so excluding them keeps the enforced warning set a superset-or-equal of the
-whole-program build's (`test_parallel_wpo`). Neither delta can change test
-behavior.
-
-**Whole-program variant for debugging.** `make test_parallel_wpo` still builds
-the original monolithic whole-program LTO binary at
-`build/bin/test_parallel_wpo`. Use it to rule out any per-TU-vs-LTO divergence
-if a test ever behaves differently between the two (it should not). `test_zcl`
-(the serial runner) also remains a whole-program build; its link command
-consumes the full entry-source list through a `@build/bin/test_zcl.link.rsp`
-response file (written by GNU Make's `$(file)`, never by the shell) so the
-`/bin/sh -c` invocation stays far under `MAX_ARG_STRLEN` no matter how many
-`.c` files the build enumerates.
-
-**Fast inner-loop variant.** `make -j"$(getconf _NPROCESSORS_ONLN)" t-fast ONLY=<group>` uses the separate
-exact candidate and object tree (`build/bin/test-fast/epochs/<compile-epoch>/`
-and `build/test-obj/epochs/<compile-epoch>/`, `-O1`, non-`-Werror`) for the
-tightest edit loop; run strict `make -j"$(getconf _NPROCESSORS_ONLN)" t` /
-`make -j"$(getconf _NPROCESSORS_ONLN)" test` before commit.
+The release-profile test runner is built from per-translation-unit objects and
+an epoch candidate; `make t-fast ONLY=<group>` uses the separate non-LTO fast
+profile. List groups with `make t-list`, and do not run `test_zcl` directly.
+Check groups actually run, cached, failed and skipped rather than relying on a
+headline. [test-result-cache.md](test-result-cache.md) describes cache keys,
+refusals and the cold landing-proof boundary; [Developing](DEVELOPING.md#4-receive-fast-local-feedback)
+owns the verification recipe.
 
 ## Sanitizer profiles (opt-in)
+
+The GCC-specific observations below describe historical runs; select Clang 23.1.6 for first-party builds.
 
 Two ASan/UBSan profiles extend the fuzz-only sanitizer coverage to the test
 suite and the dev node. Both compile with
@@ -469,14 +232,8 @@ only active entries are two for vendored Tor's thread pool, whose mutex is a
 semaphore by design: project code ships with no suppressions. Fix a real race
 in code, never hide it behind a suppression.
 
-`thread_liveness_child.id` (`platform/modules/util/src/thread_liveness.c`) is
-`_Atomic supervisor_child_id`, release-stored after `supervisor_register()`
-completes and acquire-loaded by every reader (beat, worker_alive/_exited,
-stop_begin/_finish, retire, idempotent guards) — a worker observing a valid
-id also observes the completed registry insertion. `tsan-ci` runs the
-7 thread-spawning groups 3x for timing sensitivity. A full-suite TSan pass and
-a `dev-tsan` boot on a scratch datadir remain open (`tsan-ci` covers only a
-thin, short-unit-style subset with small race windows).
+`tools/tsan.supp` contains the documented suppressions; a full-suite TSan
+pass and a scratch-datadir `dev-tsan` boot require their own evidence.
 
 Both runners wrap the harness in `setarch -R` (ASLR off): TSan reserves
 fixed shadow address ranges and the default-ASLR PIE/mmap placement
@@ -492,8 +249,7 @@ is missing. That table is machine-checked against every `need <tool>` call in
 `tools/scripts/build_vendor.sh`, so a new vendor prerequisite cannot appear
 without the doctor learning about it. Prose here can only describe it.
 
-- **Node build:** **gcc 14+** (or clang with a working `-std=c23`), **GNU
-  make**, **git**.
+- **Node build:** LLVM Clang **exactly 23.1.6**, GNU make and Git. Put Clang 23.1.6 first on `PATH` and check `clang --version`. Export `ZCL_BOOTSTRAP_CC=clang VENDOR_CC=clang HOSTCC=clang` and pass `CC=clang` to make. For a versioned driver, use `clang-23` in the commands and exports. A C23 probe alone does not identify the compiler.
 - **`make vendor`:** `ar`, `nm`, `sha256sum`, `tar`, `unzip`, `patch`, `perl`
   (OpenSSL's `Configure` is a perl program), and `curl` **or** `wget`.
 - **No Rust toolchain or library.** Sapling send and receive are native C23,
@@ -505,12 +261,13 @@ without the doctor learning about it. Prose here can only describe it.
   shipped `z23` node is compiled as C23, reads legacy LevelDB through the
   in-tree C23 reader, and does not link `libleveldb` or `libstdc++`. A focused
   `make z23` therefore needs no C++ compiler. The full test/dev build
-  still builds pinned LevelDB with `c++`/`g++` so the native reader can be
+  still builds pinned LevelDB with the matching Clang++ 23.1.6 driver (`CXX=clang++`) so the native reader can be
   checked byte-for-byte against the upstream implementation.
 - **Not needed:** `autoconf`. The zlib and libevent tarballs ship a generated
   `./configure`; `make vendor` runs it and never regenerates it.
-- The first `make vendor` needs **network access** for the pinned tarballs.
-  Every later build is offline.
+- A first `make vendor` may need network access for pinned sources. Offline
+  builds require the needed verified sources and tools to be present; use
+  `ZCL_VENDOR_OFFLINE=1` to refuse network acquisition.
 - Embedded Tor onion service: the default build (`ZCL_TOR=full`) links the
   pinned embedded Tor and establishes its archives before anything links.
   `make tor-full` is the explicit way to prepare or check them. It
@@ -554,12 +311,10 @@ without the doctor learning about it. Prose here can only describe it.
 
 Measured on Apple Silicon, macOS 26, 10 cores, Homebrew, no sudo.
 
-1. Install GNU `make` (`gmake`), `coreutils`, `findutils`, `grep`, `gnu-sed` and
-   `gcc@14` with Homebrew, and put their `gnubin` directories first on `PATH`.
-2. Install the pinned LLVM (`z23-clang install`, about 1.4 GB) and export
-   `CLANG_MANIFEST_LLVM_DIR=$HOME/.cache/z23/toolchain/LLVM-20.1.8-macOS-ARM64`.
-   The Makefile searches `/usr/lib/llvm-NN` only; without the variable
-   `check-standalone-tools-link` reports `libclang C API not found`.
+1. Install GNU `make` (`gmake`), `coreutils`, `findutils`, `grep` and `gnu-sed` with Homebrew. Put their `gnubin` directories first on `PATH`. Select an installed LLVM Clang 23.1.6 on `PATH`.
+2. For the separate libclang manifest sensor, set `CLANG_MANIFEST_LLVM_DIR`
+   to the absolute prefix of an installed LLVM 20.1.8 containing libclang.
+   This sensor dependency is separate from the Clang 23.1.6 build driver.
 3. Run `gmake install-hooks` once per checkout.
 4. Use bash 5.2 first on `PATH`. Homebrew bash 5.3.15 and 5.3.20 segfault
    intermittently on `x="$(VAR=value command)"` (22 failures in 300 fresh
@@ -569,9 +324,10 @@ Measured on Apple Silicon, macOS 26, 10 cores, Homebrew, no sudo.
    make -j8 && make install`, then put `$HOME/.local/opt/bash-5.2/bin` first.
 5. Run `gmake -j8 lint`.
 
-The package verifier's qualified confinement (Landlock and seccomp) is
-Linux-only. On macOS `check-shell-host-assumptions` reports the fix-admit cases
-that need it as `UNOBSERVED`; the ADMIT path is not exercised there.
+Linux package confinement uses Landlock and seccomp. The separate package
+verifier has a macOS Seatbelt path; this does not imply Linux resident-node
+confinement on macOS. `check-shell-host-assumptions` reports fix-admit cases
+that require the Linux path as `UNOBSERVED`.
 
 ## Vendored archives
 
@@ -603,24 +359,15 @@ Notes:
   public `evutil_secure_rng_add_bytes` symbol required by embedded Tor on
   newer glibc systems where libevent otherwise omits it; the vendor builder
   asserts the symbol before installing the archive.
-- **LevelDB 1.23** is built, while the committed `vendor/include/leveldb/*.h`
-  headers are 1.18. That is intentional and safe: the repo uses only LevelDB's
-  stable C API (`<leveldb/c.h>`), which is unchanged across 1.18→1.23, so the
-  headers and the built library stay compatible. `cmake` is used when present;
-  otherwise `tools/scripts/build_vendor.sh` builds the same static source set
-  directly with a C++11 compiler and a generated POSIX `port_config.h`. Final
-  node links still use `cc`; the Makefile asks `c++` for libstdc++'s directory
-  and adds it to the linker search path so mixed distro compiler packages do
-  not break cold remote builds.
-- **One toolchain follows the named compiler (Linux).** Name the C compiler
-  once, as `CC` on the command line or in the environment, and the rest
-  follows it: with Clang, the C++ driver and the archiver are taken from
-  beside that compiler (from `PATH` for a bare name such as `CC=clang`), and
-  `vendor/lib` is built by that same toolchain. GCC stays the default when no
-  compiler is named. A value the caller gives explicitly for `CXX`, `AR`,
+- **LevelDB 1.23** is built for the differential oracle using the direct
+  C++11 recipe in `tools/scripts/build_vendor.sh`. The tracked 1.18 headers
+  provide its stable C API. The shipped node uses the C23 reader.
+- **One toolchain follows the named compiler (Linux).** Name the C compiler explicitly with
+  `make CC=clang`; add `CXX=clang++` for the test/dev oracles. The build derives the archiver from the C
+  compiler and builds `vendor/lib` with the selected toolchain. A value the caller gives explicitly for `CXX`, `AR`,
   `RANLIB`, `VENDOR_CC`, `VENDOR_AR` or `VENDOR_RANLIB` always wins. The
   vendor sub-makes are started with the parent make's command line cleared,
-  so `make CC=/path/clang vendor` records in `libcrypto.a` the compiler this
+  so `make CC=clang CXX=clang++ vendor` records in `libcrypto.a` the compiler this
   build selected, not the path it was named by. A tree that already holds
   archives from another compiler refuses them with the mismatch named:
   `make vendor` rebuilds the nine, and after switching compilers run
@@ -676,55 +423,10 @@ Notes:
 
 ### Native instruments and deterministic text
 
-The AI conversation is the default user interface. Status, proofs, diffs, and
-explanations should be returned directly as typed data or plain text; a command
-must not open a window merely because a visual instrument exists. Open native
-pixels only for an explicit visual need, such as a QR code, image/media preview,
-or direct manipulation/confirmation that is materially clearer on screen. The
-agent returns to the conversation after that bounded interaction.
-
-The primary visual path is the bounded renderer-neutral C23 model in
-`contexts/explorer/modules/presentation`. A typed `app presentation ...` command submits that inert
-model to the warm same-binary native host; the host owns pixels and bounded
-input events, never node, wallet, package, publication, network, or consensus
-authority. No browser or web runtime participates.
-
-Every admitted model also has a deterministic paged plain-text companion from
-the same C23 model. Add `"output":"text"` to the command input to receive it
-without opening a window or requiring `DISPLAY`; add the zero-based
-`"page":N` when the reply names more than one page. For example:
-
-```bash
-build/bin/z23 app qr show \
-  --input='{"payload":"zclassic:t1...","output":"text"}'
-build/bin/z23 app presentation show \
-  --input='{"kind":"status","request_id":"check-1","title":"Node",\
-"items":[{"kind":"key-value","label":"tip","value":"3216084"}],\
-"output":"text"}'
-build/bin/z23 app presentation corpus \
-  --input='{"output":"text"}'
-build/bin/z23 app presentation ecosystem \
-  --input='{"output":"text"}'
-```
-
-`app presentation ecosystem` is the overview of the live C23 ecosystem: package
-manifests, production and test lines, architectural contexts, capability and
-dependency totals, reuse/test evidence, and current growth. Every number is
-derived at call time. Incomplete evidence is named `unavailable` or
-`unanswered` instead of zero. The native window is hoverable and paged; the
-text form is the same snapshot.
-
-QR payloads are split only at the model's existing exact 256-byte chunk
-boundaries. Structured instruments use one complete item per page and repeat
-the bounded actions and authority label, so no row or decision is silently
-truncated to fit the command-result ceiling.
-
-The corpus instrument calls the existing
-`zcode commons corpus status` reader rather than scanning source or creating a
-second projection. Signed-checkpoint counts and the exact checkpoint root are
-shown as corpus facts. Metrics that the canonical checkpoint does not yet bind,
-including downstream-used LOC and cross-checkpoint velocity, are named
-`unavailable` instead of being inferred from repository or agent state.
+Presentation is separate from node and wallet authority. Discover the current
+`app presentation` and `app qr` inputs through the native command registry;
+the text output provides a non-windowed route. See [GAME.md](../commons/GAME.md)
+for the presentation and game build context.
 
 ### C23 node and the C++ differential oracle
 
@@ -851,124 +553,26 @@ make deploy         # rebuild + restart; verify exact source ID and running exec
 make deploy DEPLOY_VERIFY_STAGE=challenger  # owner-only: activate exact bytes without claiming stable health
 ```
 
-Warm fleet upgrades build and gate once, then activate the exact frozen daemon
-and package-verifier bytes sequentially. Every remote must already run the
-canonical `zclassic23` user service:
+For deployment and landing, use the current [maintainer workflow](DEVELOPING.md)
+and [node service guide](../node/NODE_SERVICE.md). A build does not authorize
+a service restart or state change.
 
-```bash
-ZCL_SHIP_HOSTS='user@host-a user@host-b user@host-c' make ship
-```
+`make ship` refuses detected persistent-schema changes by default. Explicit
+`ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1` permits a forward-only rollout and disarms
+automatic rollback; for local deployment it passes `ZCL_DEPLOY_ONE_WAY=1`.
+A failed qualification under that acceptance stops and reports instead of
+reverting to an older binary against a migrated datadir. An `UNVERIFIED`
+candidate still running without qualification is not a failed activation and
+is not automatically rolled back.
 
-Before preflight, `tools/ship.sh` runs its own **prepare** step so a fresh
-worktree does not refuse after the 25-minute gate for a tool it could have
-built itself in seconds. Each step prints one `ship: prepare <what> <result>`
-line and refuses loudly on failure:
+A host named by `ZCL_SHIP_PROOF_SERVER` is skipped unless explicitly included
+with `ZCL_SHIP_ALLOW_PROOF_SERVER=1`. The native `dev ship` route produces a
+plan; a ready non-dry-run request is `BLOCKED`, not a deployment. Inspect the
+actual plan and current ship implementation before an authorized rollout.
 
-- builds `build/bin/z23-tor-provenance` if it is missing (`make
-  z23-tor-provenance`);
-- runs `make tor-ready` if `vendor/tor/.provenance` is **absent** — the case a
-  bare `git worktree add` leaves, since it never populates the `vendor/tor`
-  submodule. A **present** manifest that does not match its archives is left
-  alone here: that is drift, and stays a refusal from the checkout-archive
-  preflight, never a silent rebuild;
-- rebuilds and reinstalls the native git hooks (`make install-hooks`) every
-  run, because the gate's own build can relink `build/bin/z23-git-hook` at the
-  new tip and leave the installed copy stale — this is why
-  `check-git-hooks-installed` fails only after ship's own 25-minute gate
-  otherwise;
-- reports how many files under the checkout are multiply-linked (the shape a
-  `cp -al` lane-tree seeding step leaves, and what
-  `check-no-hardlink-seeding` refuses on) and, off a live `z23-land-train*`
-  user unit, repairs them with a reflink-copy-then-rename swap; with such a
-  unit active it refuses by name instead, since touching a shared inode bumps
-  its donor's ctime under a live proof.
-
-`--dry-run` prints this plan (and the hardlink count) without building or
-repairing anything.
-
-`z23-dev dev ship --dry_run` is the native C23 port of that preflight and
-plan, the first phase of retiring `tools/ship.sh`. It applies ship.sh's
-target, host, proof-server, clean-tree and origin/main checks in ship.sh's
-order, captures the source id with the same tool, reports whether the gate
-stamp is banked (`--skip_gate`), and reports the persistent-schema one-way
-verdict against origin/main, decided by content as below
-(`--accept_one_way` is the flag form of
-`ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1`). It returns one typed plan whose
-`verdict` is `ready` or `refuse` with a refusal class. Hosts appear only by
-their SSH alias; an address-shaped `ZCL_SHIP_HOSTS` entry appears as
-`target-<n>`. Two behaviours differ from ship.sh: HEAD ahead of origin/main
-is refused instead of pushed, and without `--dry_run` a ready plan is
-BLOCKED because this phase builds, stages and restarts nothing. Its parity
-with `tools/ship.sh --dry-run` is the `dev_ship` test group.
-
-All remotes are ordinary serving peers unless one exact destination is named
-with `ZCL_SHIP_PROOF_SERVER`. That host is skipped by default; an intentional
-promotion additionally requires `ZCL_SHIP_ALLOW_PROOF_SERVER=1`. Preflight
-requires the complete x86-64-v3 CPU feature set. After the candidate is built,
-its maximum required GLIBC symbol version must be no newer than every target's
-installed glibc; target versions need not equal the build host. Immediately
-after writing its release drop-in and reloading systemd — and BEFORE any
-restart — each activation reads the unit's effective `ExecStart` back out of
-systemd and refuses, naming every drop-in in `DropInPaths` that sorts after
-its own file, unless that effective executable is the release it just
-installed; it restores the prior drop-in and never deletes or renames anybody
-else's. Each activation then qualifies the running `/proc/<pid>/exe` bytes and
-status before the next host is touched. A failure restores that host's prior
-daemon, identity, and workers and stops the rollout; a host that ends with the
-candidate installed but not yet qualified is reported as `UNVERIFIED`, which
-is not a failed activation and rolls nothing back.
-
-A candidate that changes persistent-schema code (`engine/models/src/database*`,
-`engine/models/include/models/database*`, `schema_migration.*`) is refused by
-default on every target, remote or local, because reverting to the prior
-binary against an already-migrated datadir is itself unsafe — the old binary
-does not know how to refuse a database newer than it is.
-A change is decided by content, not by path: `NODE_DB_SCHEMA_LATEST` in
-`engine/models/include/models/database.h` differs from the rollback commit, or
-the diff adds a line containing `CREATE TABLE`, `CREATE INDEX`, `ALTER TABLE`,
-`DROP TABLE`, `DROP INDEX` or `user_version` (case-insensitive) to those files.
-Other edits to them, and removed lines, ship with rollback armed. Setting
-`ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1` is a deliberate, explicit forward-only
-acceptance: it lets such a candidate ship, and in the same breath disarms
-automatic rollback for the affected host(s), remote or local. A remote target
-carries that acceptance across its own SSH activation; a local target passes
-it into `make deploy` as `ZCL_DEPLOY_ONE_WAY=1`, which is recorded in the
-`90-build-identity.conf` drop-in beside the rollback commit so an operator
-reading the unit later sees why rollback is off. Either way, a failed
-qualification under acceptance stops the node and reports loudly instead of
-silently reverting a binary that can no longer read its own datadir. Without
-the acceptance env, the refusal text is unchanged on both paths.
-
-This page deliberately does not state how many defensive-coding gates exist.
-That number changes whenever a gate lands, and every copy of it in prose has
-gone stale within weeks. The authoritative list is the `LINT_GATES` variable in
-the `Makefile`; the same list is mirrored, and machine-checked against the
-Makefile by the `check-doc-accuracy` gate, in the `<!-- LINT-GATES-BEGIN -->`
-block of [`DEFENSIVE_CODING.md`](../DEFENSIVE_CODING.md). To see what runs on your
-tree, run `make lint` and read what it names, or print the list itself:
-
-```bash
-awk '/^LINT_GATES[[:space:]]*:=/{f=1} f{print; if ($0 !~ /\\[[:space:]]*$/) exit}' Makefile
-```
-
-`make deploy` pins its outer `BUILD_SOURCE_RECORD` into every recursive Make,
-captures the running executable inode for rollback before the forced relink,
-then freezes one candidate before any install or restart. Candidate-local
-`agentbuild`, the current source record, the installed executable digest, and
-the post-restart digest must all identify that same source/artifact pair. The
-post-restart verifier ignores inherited `ZCL_DATADIR`, `ZCL_RPCPORT`, and
-`ZCL_RPCCONNECT`: it derives the loopback RPC endpoint from the canonical
-systemd service's captured `MainPID`/`ExecStart`/process argv, confirms that PID
-owns the RPC listener, and rejects a PID or executable change during the proof.
-The default `stable` stage also requires a healthy verdict. An owner maintaining
-a node with already-named health blockers may explicitly select `challenger`;
-that still proves exact bytes, process identity, RPC/P2P diagnostics, evidence
-consistency, and a tip gap no greater than one, while clearly withholding any
-stable-health claim. Invalid stage names fail before the relink.
-
-The default developer target is `-march=x86-64-v3` (AVX2/FMA/BMI2); pass
-`ZCL_NATIVE=1` to build for the host CPU only. Use `c23-portable-release` for
-the wider original-x86-64 deployment baseline described above.
+The default developer x86-64 target is `-march=x86-64-v3`; `ZCL_NATIVE=1`
+targets the build host. Use `c23-portable-release` for the original x86-64
+CPU and older userspace boundary described above.
 
 ## Reproducible / signed releases
 

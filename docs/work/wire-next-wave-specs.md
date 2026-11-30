@@ -388,11 +388,9 @@ detail).
   `core/modules/coins/include/coins/coins_view.h` before assuming new state is
   needed, since the simulator reuses the real `coins_view_cache` type); (3) a
   shielded-spend/output builder analogous to `simnet_wallet_send()` but
-  producing Sapling Spend/Output descriptions with real Groth16 proofs (or,
-  for a lower-effort first cut, with `expensive_checks=false` proof
-  skipping — same trick `docs/quality/SIMULATOR.md`'s Model section already uses for
-  PoW/script, confirm whether Sapling proof verification is similarly
-  gateable before assuming full proving is required); (4) memo-field
+  producing Sapling Spend/Output descriptions with real Groth16 proofs.
+  `expensive_checks=false` covers PoW/script checks; it does not by itself
+  disable Sapling proof verification; (4) memo-field
   plumbing if the goal includes the ZMSG Sapling-memo channel
   (`docs/quality/SIMULATOR.md`: "ZMSG Sapling memo channel | B" — messaging
   controller hardcodes P2P today per project CLAUDE.md's ZCL Messaging

@@ -84,7 +84,10 @@ is refused.
 - `interface_version`: 1 (resident daemon, run by `plugin run`) or 2 (one-shot
   program, run by `plugin call`); any other value is refused.
 - `capabilities`: distinct entries from `fs.read`, `fs.write`, `net.client`,
-  `net.server`, `process.spawn`, `clock`, `ui.panel`.
+  `net.server`, `process.spawn`, `clock`, `ui.panel`, `chain.read`, `state`,
+  `events.append`, and `wallet.request`. The last is accepted in a manifest
+  but is always refused as a host call; it grants no wallet authority.
+<!-- claim: symbol-present pm_capabilities contexts/commons/modules/plugin/src/plugin_manifest.c # manifest capability vocabulary -->
 
 ## Signature
 
@@ -112,34 +115,16 @@ z23 plugin pack ./hello --name=hello --version=1.0.0 --key=./publisher.key \
     --cap=fs.read,clock --dir=./dist
 ```
 
-`keygen` prints one result document; `data.public_key` is the line for
-`publisher_keys`, and the secret is never printed:
-
-```json
-{"schema":"zcl.plugin_keygen.v1","public_key":"94da1a987b44af1793538d4c6ec4fa5f2146aa9380ad4a57f1eba3aba6d02423","key_file":"./publisher.key"}
-```
-
-`pack` creates `./dist/hello`, `./dist/hello.plugin.json` and <!-- doc-path-ok: example output path -->
-`./dist/hello.plugin.sig` and reports `data` with `generation` (the signed-manifest
-digest), `public_key`, `manifest` and `capabilities`. For the
-example above `hello.plugin.json` is:
-
-```json
-{"schema":"z23.plugin.v1","name":"hello","version":"1.0.0","interface_version":1,"sha3_512":"7d2971759a8fd40678d0e693a6baaacbda6b8c9e98bbf5ddbd61a9eedc29af554a4e7685ae018caff0162abbd79cfaa662b31b3d7f6f4b2cae3af1b8568e3bac","capabilities":["fs.read","clock"]}
-```
-
-and `hello.plugin.sig` is:
-
-```json
-{"sig_alg":"ed25519","public_key":"94da1a987b44af1793538d4c6ec4fa5f2146aa9380ad4a57f1eba3aba6d02423","signature":"ece1ba9c0b8f3e077c91f65a837515b3dbef3524ee350a11bd134b8fe85bfb54fe827aa63c4555ed96351af7fb407c5f1e2c4f4b3620e002a0d83975ef87840b"}
-```
-
-To install it on a machine, list the key as a publisher key and install the manifest:
+`keygen` reports the public key without printing the secret. After checking the
+key, assign the verified public key from the keygen result to `publisher_public_key`;
+the receiving owner can then list it and install the manifest:
 
 ```sh
-printf '%s\n' 94da1a987b44af1793538d4c6ec4fa5f2146aa9380ad4a57f1eba3aba6d02423 >> ~/.z23/plugins/publisher_keys
+z23 plugin publisher "$publisher_public_key"
 z23 plugin install ./dist/hello.plugin.json
 ```
+
+`pack` writes the executable, manifest and detached signature into `dist`.
 
 - **Key file.** Exactly the 32-byte Ed25519 seed (RFC 8032), the same form as
   the onion vanity seed. `keygen` creates it exclusively from the host CSPRNG,
@@ -177,28 +162,14 @@ must exist and name at least one key to verify a plugin. Earlier builds read the
 key list from a different file name; move its lines to publisher_keys.
 
 ```sh
-z23 plugin publisher <64-hex-public-key>
+z23 plugin publisher "$publisher_public_key"
 ```
 
 ## Commands
 
-```sh
-z23 plugin install ./hello.plugin.json     # signature file and executable sit beside it
-z23 plugin list
-z23 plugin status hello                    # inspect one plugin without verification
-z23 plugin switch hello <128-hex generation>
-z23 plugin rollback hello
-z23 plugin uninstall hello [128-hex generation]
-z23 plugin stop hello                      # signal only the registered run
-z23 plugin run hello [seconds]             # supervise the current generation
-z23 plugin call upper --stdin=abc          # run an interface 2 plugin once
-z23 plugin dev ./hello                     # pack, install and switch in one step
-z23 plugin keygen ./publisher.key          # publisher: create a signing key
-z23 plugin pack ./hello --name=hello --version=1.0.0 --key=./publisher.key
-z23 plugin publish --dir=./dist --datadir=/tmp/plugin-swap
-z23 plugin fetch --root=<64-hex> --dir=./received --datadir=/tmp/plugin-swap
-```
-
+Use `z23 discover help plugin` and `z23 discover describe plugin.<command>`
+for the current command inputs. The app journey is in
+[PLUGIN_APPS.md](../commons/PLUGIN_APPS.md).
 ### Development loop: `plugin dev`
 
 ```sh
@@ -326,36 +297,9 @@ command behaves as before.
 
 ## Publisher keys and first use
 
-The behavior below was measured on an installed release on 2026-10-18.
-
-- `z23 plugin keygen <path>` writes the key file and prints its public key as
-  64 lowercase hex characters.
-- Install accepts only plugins signed by the publishers listed in `~/.z23/plugins/publisher_keys`,
-  one lowercase hex public key per line. The permission rule for the publisher key file
-  and the store directories is in [Permissions](#permissions); a violation is
-  refused with `PLUGIN_KEYS_INSECURE`.
-- `z23 plugin publisher <64-hex-public-key>` appends the key to `publisher_keys`,
-  creating `~/.z23` and `~/.z23/plugins` at mode 0700 and a new file at mode
-  0600. A key already listed is reported as `already_listed` and nothing is
-  written. Existing directories or a publisher key file that break the rule in
-  [Permissions](#permissions) are refused with `PLUGIN_KEYS_INSECURE`; a key
-  that is not 64 lowercase hex characters is refused with `PLUGIN_ARGUMENT`.
-  The `plugin keygen` reply names this command as its next step.
-- `z23 plugin install <manifest>` verifies and stores a generation but does not
-  change `current`. Until `z23 plugin switch <name> <generation>` selects one,
-  `z23 plugin call` answers `PLUGIN_NO_GENERATION`. `z23 plugin list` shows the
-  stored generations and `current_state`.
-
-```sh
-z23 plugin keygen ./publisher.key
-z23 plugin publisher <64-hex-public-key>      # keygen replies with this as its next step
-z23 plugin pack ./up --name=upper --version=1.0.0 --key=./publisher.key --interface=2 --dir=dist
-z23 plugin install dist/upper.plugin.json
-z23 plugin list
-z23 plugin switch upper <128-hex generation>
-z23 plugin call upper --stdin=abc          # run.stdout is "ABC"
-```
-
+See [Publishing a plugin](#publishing-a-plugin) for key creation, publisher
+pinning and installation. Installation stores a generation but does not
+select it; the owner must switch before a call can use it.
 ## Running a plugin
 
 `z23 plugin run NAME` verifies the `current` generation again and starts its
@@ -445,13 +389,17 @@ a store refusal (for example `PLUGIN_EXE_HASH`) is reported under its own code.
 
 ## Host calls
 
-A resident plugin may call the node over its control socket. A host-call
-frame is told apart from a ping by its leading byte, which is `0x00`; the
+A resident plugin may send host calls to its supervisor over the control
+socket. An otherwise admitted call without a supplied handler receives
+`UNAVAILABLE`. The local `plugin run` command does not attach node
+handlers. A host-call frame is told apart from a ping by its leading byte, which is `0x00`; the
 frame carries a protocol version, a kind (request or reply), a method id and a
-bounded payload (`plugin_hostcall.h`). The node answers each request on the
+bounded payload (`plugin_hostcall.h`). The supervisor replies on the
 same socket, and a broken frame ends the stream, so the child is restarted.
 Calls are rate bounded per child; a call past the bound is deferred to the
 next one-second window.
+<!-- claim: symbol-present zcl_native_handle_plugin_run tools/command/native_plugin_command.c # local runner options -->
+<!-- claim: symbol-present prs_take_hostcall contexts/commons/modules/plugin/src/plugin_run_control.c # supervisor dispatch -->
 
 **Capabilities.** The manifest declares what the plugin may call, and the
 grants are taken from the verified manifest at each start:
@@ -468,7 +416,7 @@ the manifest declares: the method is listed but not built, so it is refused.
 - `DENIED`: the manifest did not grant the capability. It is checked before
   any handler runs.
 - `PLANNED`: the method is listed but not built (`wallet.request`).
-- `UNAVAILABLE`: the node supplied no handler for the method.
+- `UNAVAILABLE`: an otherwise admitted call has no supplied handler.
 - `HANDLER`: the handler failed or broke its contract.
 - `ARGUMENT`, `TRUNCATED`, `OVERSIZE`, `UNDERSIZE`, `VERSION`, `KIND`,
   `METHOD`, `PAYLOAD`, `BUFFER`: the frame or the reply buffer is malformed
@@ -488,7 +436,7 @@ accept both versions and refuse any other.
 
 ```sh
 cc -std=c23 -O1 -static -o upper upper.c
-z23 plugin keygen ./publisher.key          # then: z23 plugin publisher <printed public_key>
+z23 plugin keygen ./publisher.key          # assign its verified public key to publisher_public_key
 z23 plugin pack ./upper --name=upper --version=1.0.0 --key=./publisher.key --interface=2 --dir=./dist
 z23 plugin install ./dist/upper.plugin.json
 z23 plugin switch upper <128-hex generation>
@@ -529,7 +477,7 @@ manifest. Attestation is the same: it records a claim and does not activate.
 ```sh
 z23 plugin publish --dir=./dist --datadir=/tmp/plugin-swap
 z23 plugin fetch --root=<64-hex> --dir=./received --datadir=/tmp/plugin-swap
-z23 plugin publisher <64-hex-public-key>
+z23 plugin publisher "$publisher_public_key"
 z23 plugin install ./received/NAME.plugin.json
 ```
 
@@ -558,62 +506,17 @@ installer is this layout boundary, not publisher authority or a transport failur
 <!-- claim: symbol-present PLUGIN_DIST_ERR_SHAPE contexts/commons/modules/plugin/src/plugin_dist.c # the remote installer keeps the exact four-member shape -->
 The release-envelope relay (a chunk-only copy with no admission member) stays
 refused and is covered by `make t-fast ONLY=plugin_dist`. See
-[PLUGIN_P2P_DIST_2026-10-20.md](../experiments/PLUGIN_P2P_DIST_2026-10-20.md).
+[PLUGIN_P2P_DIST_2026-10-20.md](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/PLUGIN_P2P_DIST_2026-10-20.md).
 
 ## Publish a plugin to the Z23 swarm
 
-Every step is local or a read, and none pays a fee, registers a name or ZID, or
-touches a wallet. Do not use `zcode publish` for this: it is the reward-address
-path. Registered tests: `make t-fast ONLY=plugin_journey` (promote, transfer,
-call, pin-before-install, resident ping, replica fetch) and
-`make t-fast ONLY=plugin_dist` (a release-envelope publisher serves a third
-node; a chunk-only copy with no admission member is refused).
-
-1. Make one fresh publisher key, never a real one (32 bytes, mode 0600). Pass
-   the path only; no key bytes ever go in argv.
-   ```sh
-   z23 plugin keygen ./publisher.key      # prints the plugin public key (64 hex)
-   ```
-2. Pack a built C23 executable (needs a license file with the real text of its
-   SPDX id, for example MIT):
-   ```sh
-   z23 plugin pack ./hello --name=hello --version=1.0.0 --key=./publisher.key --cap=fs.read,clock --dir=./dist
-   ```
-3. Publish on the hosting node's datadir. The same packed directory names the
-   same root. The admission member travels with the chunks, so a receiver that
-   holds them can host the set:
-   ```sh
-   z23 plugin publish --dir=./dist --datadir=DD
-   ```
-   The reply carries `package_root` (64 hex). With `announce` true, an
-   unreachable overlay leaves that pin standing and returns
-   `PLUGIN_ANNOUNCE_INCOMPLETE`.
-4. Check the host serves it (read-only, on the running hosting node started
-   with `-packagehost=1`):
-   ```sh
-   z23 dumpstate zcode_store <root>
-   z23 dumpstate zcode_swarm
-   ```
-5. On the fetching node, fetch is inert. It checks the bytes out and verifies
-   them. It does not install:
-   ```sh
-   z23 plugin fetch --root=<root> --dir=./received --datadir=DD
-   ```
-   A running node can instead install a new generation, still without switching
-   or running it, once the publisher key is listed:
-   ```sh
-   z23 plugin publisher <64-hex-plugin-public-key>
-   z23 plugin fetch_remote --root=<root> --name=hello --wait=60
-   ```
-6. Install only after the publisher key is pinned, then switch (the owner's
-   explicit steps). Fetch alone never does this:
-   ```sh
-   z23 plugin publisher <64-hex-plugin-public-key>
-   z23 plugin install ./received/hello.plugin.json
-   z23 plugin list
-   z23 plugin switch hello <128-hex generation>
-   ```
-
+For the application journey see [PLUGIN_APPS.md](../commons/PLUGIN_APPS.md#try-change-and-share-an-app).
+Publishing pins the package without installing it. Inert fetch does not
+install or run; the receiving owner pins the publisher and separately installs
+and switches. The four-member `fetch_remote` route installs but never switches
+or runs. Use the package commands above, not the reward-address `zcode publish`
+path. Pass key paths, never key bytes, and do not open a live node datadir
+from a second process.
 ### Reproduce a fetched one-shot plugin
 
 For a reproducible capability, use `lab promote` instead of `plugin pack` in
@@ -676,70 +579,23 @@ network transport.
 <!-- claim: symbol-present zcl_native_handle_plugin_reproduce tools/command/native_plugin_attest_command.c # production rebuild, compare and attestation -->
 <!-- claim: symbol-present pj_t_reproduce tests/harness/src/test_plugin_journey.c # peer journey, refusal and corruption proof -->
 
-`make app-journey-live` drives real regtest nodes with embedded Tor and isolated
-persona homes: two source-bearing generations cross the package swarm from
-persisted inert-fetch records, install is refused before the receiving owner's
-pin, reproduction signs a distinct builder's attestation, wrong roots and
-corrupt images are refused, and rollback preserves owner state. The source-bearing
-packs use `plugin fetch`, not the four-member `plugin fetch_remote` installer.
+The `app-journey-live` fixture exercises source-bearing plugin reproduction,
+owner pinning and a replica restart on isolated regtest nodes. It is not proof
+of independent physical hosts or production availability. The source-bearing
+path uses inert `plugin fetch`, not the four-member `plugin fetch_remote`
+installer. A blocked download record is refused without retaining a checkout.
 
-The receiver explicitly pins generation 1 before the publisher exits and its
-own node stops for the offline checks. After those checks, the receiver restarts
-on the same datadir. The harness requires a new process group, an absent old
-process group, and a recovered `dumpstate zcode_store` observation with the
-complete package in `pins` and every byte and chunk present. Only then can a
-fresh joiner start, retrieve the exact root from that restarted replica, check
-out, and meet the same owner-only activation boundary. A blocked download-record
-path must also fail with `PLUGIN_FETCH_RECORD_IO`, retaining neither a record
-nor a checkout, before the ordinary resumable request succeeds.
+The fixture's pin and recovered-store observations demonstrate possession after
+restart and later peer retrieval, not a signed storage acknowledgment,
+continuous presence, future availability or physical independence. A pin has
+no TTL and remains subject to retained manifest and CAS bytes. Use the
+resident owner for pin plan and commit rather than opening its live datadir
+from a second process. Use a fresh fixture publisher key, never a real wallet,
+node identity or release key. `APPJ_KEEP=1` retains fixture logs.
 
-The retention leg uses the existing resident operator commands; it adds no
-plugin publish/fetch API. The equivalent manual commands for a running regtest
-node are:
-
-```sh
-z23 -datadir=DD --rpcport=PORT -regtest \
-  zcode package pin --root=ROOT --mode=plan
-z23 -datadir=DD --rpcport=PORT -regtest \
-  zcode package pin --root=ROOT --mode=commit --plan_token=TOKEN
-z23 -datadir=DD --rpcport=PORT -regtest \
-  dumpstate zcode_store ROOT
-```
-
-These CLI flags connect to the resident owner. Omitting `datadir` from the
-command input keeps this operation on that resident store rather than opening
-an independent store over the live datadir. An ordinary pin has no TTL: its
-policy remains until explicit unpin, its marker is recovered when the store
-opens, and the package is excluded from normal HOT/RARE eviction. Possession
-still depends on the retained manifest and CAS bytes. `PINS_POOL_FULL` refuses
-a pin that does not fit, and an unpinned package cannot produce the pinned
-possession receipt. The focused checks are
-`make t-fast-exact ONLY=zcode_store,zcode_fetch`.
-
-Set `APPJ_KEEP=1` to retain the printed private work tree. Its sequenced command
-logs include `package-pin-plan`, `package-pin-commit`, `replica-retention`, and
-`fetch-record-refused`; **b/replica-restart.txt** records the before/after
-process groups and recovered byte/chunk accounting only after all recovery
-assertions pass.
-
-These are an operator pin command result and a recovered-store observation, not
-a signed `storage_ack`. The run proves possession after restart and subsequent
-peer retrieval, not continuous presence, a retention deadline, or future
-availability. It does not test external deletion, sudden power loss, two
-physical hosts, or production deployment. This is one physical regtest host;
-physical independence remains unattested.
-
-<!-- claim: symbol-present aj_plugin_reproduce_attested tools/app_journey_live.c # live rebuild and attestation under a distinct builder -->
-<!-- claim: symbol-present aj_plugin_replica tools/app_journey_live.c # fresh joiner fetches only after the pinned replica restart recovers -->
-<!-- claim: symbol-present aj_plugin_fetch_record_refusal tools/app_journey_live.c # failed record persistence retains no record or checkout -->
-<!-- claim: symbol-present zcode.package.pin engine/composition/commands/zcode.def # existing operator pin plan and commit lifecycle -->
-<!-- claim: symbol-present zw_pin_via_resident tools/command/native_zcode_swarm_command.c # implicit datadir routes pin work to the resident store owner -->
-<!-- claim: symbol-present store_case_pins_reopen tests/harness/src/test_zcode_store_quota.c # store reopen and full pinned possession proof -->
-
-Never: pass a key's bytes on a command line; reuse a real wallet, node or
-release key; run `zcode publish` or anything that names a reward address; point
-`--datadir` at a live node's directory from a second process.
-
+<!-- claim: symbol-present aj_plugin_replica tools/app_journey_live.c # fixture replica restart and retrieval -->
+<!-- claim: symbol-present zcode.package.pin engine/composition/commands/zcode.def # owner pin plan and commit -->
+<!-- claim: symbol-present zw_pin_via_resident tools/command/native_zcode_swarm_command.c # implicit datadir routes pin to resident owner -->
 ## Showing installed plugins in mesh status
 
 Off by default. With `-meshstatusplugins`, the signed capsule that `z23 ops

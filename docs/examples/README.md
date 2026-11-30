@@ -2,21 +2,23 @@
 
 Eleven C23 examples exercise node components through the simulator, without a
 live chain, network or real funds. The simulator runs real validation,
-projection and P2P code; see each source and its [walkthrough](../cookbook/)
+projection and P2P code. It skips proof-of-work and expensive script checks, so it is not a full consensus-validation proof. See each source and its [walkthrough](../cookbook/)
 for scope and production counterparts.
 
 ## Quickstart
 
-Start in the repository root. Select LLVM Clang 23 for both C and C++ as in
-[first checkout](../THE_Z23_WAY.md#first-checkout). Use GNU Make 4 or later.
+Start in the repository root. Select LLVM Clang 23.1.6 for C and C++ as in
+[build prerequisites](../dev/BUILD.md#prerequisites). Use GNU Make 4 or later.
 On Linux, run
 
 ```sh
+export ZCL_BOOTSTRAP_CC=clang VENDOR_CC=clang HOSTCC=clang
+export MAKEFLAGS="${MAKEFLAGS:+$MAKEFLAGS }CC=clang CXX=clang++"
 make -j8 -C docs/examples run
 ```
 
 On macOS with GNU Make installed as `gmake`, run `gmake -C docs/examples run`
-using the same Clang 23 settings. Substitute `gmake` for `make` throughout on macOS. For one example use `make -j8 -C docs/examples run-06_htlc_swap`. On managed
+using the same compiler settings. Substitute `gmake` for `make` throughout on macOS. For one example use `make -j8 -C docs/examples run-06_htlc_swap`. On managed
 hosts, prefix heavy builds with `devbuild --wait` and follow the host's resource
 policy. A first build may compile the root test-fast candidate and dependencies.
 

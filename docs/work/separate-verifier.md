@@ -611,7 +611,8 @@ root launcher's UID, not the truth of the launch receipt or the mounted bytes.
 The installed launcher and publisher remain trust boundaries requiring
 independent qualification.
 
-**The record.** `zcl.verify_attest.v1` carries `toolchain_id`, `argv_norm`,
+**Superseded v1 record.** The current format is [v2](verifier-contract-v2.md).
+`zcl.verify_attest.v1` carries `toolchain_id`, `argv_norm`,
 `recorded_cwd`, `pp_sha3`, `closure_sha3`, `obj_sha3`, `dep_sha3`,
 `stderr_sha3` and `exit`, in one canonical little-endian encoding, followed
 by the signer's public key and an Ed25519 signature over a domain-separated

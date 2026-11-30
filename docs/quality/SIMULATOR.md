@@ -53,7 +53,10 @@ any explicit projection database the test opens.
 The harness does not change consensus predicates. It installs a synthetic
 covering checkpoint and mints at heights covered by that checkpoint, which is
 the same mechanism used by connect-block tests to skip expensive PoW and
-script verification without changing the validator code under test.
+script verification without changing the validator code under test. A successful
+simulated connect does not establish those checks. The HTLC fixture separately
+calls `verify_script` and tests a tampered script; that interpreter evidence is
+distinct from the simulated block connection.
 
 The live chain state is:
 
@@ -214,7 +217,7 @@ Everything above measures CORRECTNESS. `engine/modules/sim/src/simnet_perf.c` +
 mint/spend workload through the same real `connect_block()` fold at 1x/2x/4x
 size and gate on how much per-transaction CPU cost GROWS across that span, which
 catches an algorithmic-complexity regression on the UTXO path. The gated metric
-is a dimensionless ratio, so it holds on any machine; absolute nanoseconds are
+is a dimensionless ratio calibrated on a specific workload and host; absolute nanoseconds are
 reported for humans only. It is explicitly NOT a wall-clock sync measurement —
 there is no disk, network, real PoW, or real script/proof verification on this
 path. The detector ships with a proven-failing direction
@@ -253,7 +256,8 @@ seed still reports a monitor failure.
 
 The expected simulator extensions (their order is set by `docs/work/FORWARD_PLAN.md`) are:
 
-- Sapling post-activation state for shielded memo and Sapling transaction tests.
-- Mempool and timelock support for HTLC redeem/refund settlement.
+- Extend the existing Sapling and HTLC fixtures for scenarios not yet covered;
+  the coverage above already includes simulated post-activation state, mempool
+  admission, timelock behavior and separate script-interpreter checks.
 - Token-validity projection for ZSLP balance, baton, and burn semantics.
 - Event-log integration for ZNAM expiry and renew semantics.

@@ -120,12 +120,12 @@ transport, and independent-host route receipts remain acceptance work.
 | Capability | Current state | What remains before a product claim |
 | --- | --- | --- |
 | Local machine identity | Implemented: `ops mesh identity` reports redacted source, binary, platform, Noise, DHT, confinement, and hot-swap readiness | Restart-stable receipts from independent hosts and remote authenticated retrieval |
-| Pairing authority | Implemented: durable schema-v76 records, status-read-only capability, expiry, session binding, and sticky revocation. Owner-facing `ops mesh pair plan|commit` create pairings only through `mesh_pairing_service_accept` with a mandatory out-of-band fingerprint; redacted `ops mesh pair list` and a 60-second generation-bound plan/commit `ops mesh pair revoke` cover inspection and revocation | Two-sided wire ceremony; each host still pairs the other independently |
+| Pairing authority | Implemented: durable schema-v76 records, status-read capability with optional terminal capability, expiry, session binding, and sticky revocation. Owner-facing `ops mesh pair plan|commit` create pairings only through `mesh_pairing_service_accept` with a mandatory out-of-band fingerprint; redacted `ops mesh pair list` and a 60-second generation-bound plan/commit `ops mesh pair revoke` cover inspection and revocation | Two-sided wire ceremony; each host still pairs the other independently |
 | Fleet view | Implemented locally: `ops mesh machines` pairs durable verified receipt evidence (schema-v77 store, fresh/stale/never-seen, older/equivocal receipts refused) with a bounded live probe (8 actives, 12 s collective budget); rows merge the live verdict (online with responder identity fingerprint / refused:<status> / unreachable / timeout / unknown / expired / revoked) with persisted evidence; requester acceptance pins the responder's unique active delegated online signing key, fixed replay/cadence bounds protect both ends, and a supervised, sync-subordinate scheduler refreshes paired-machine status automatically (bounded in-flight, cooldown/backoff, admitted only at chain tip with clear disk, memory, and DB). A current signed direct endpoint can trigger a bounded Noise-only dial, but grants no authority and carries no private frame before identity proof. Every verified receipt persists through the one serialized db_service writer; offline machines stay listed | Independent-host direct-route receipts; multiple direct candidates and onion failover |
 | Public immutable transfer | Implemented by the package CAS and swarm | Compose it into the owner journey without granting private or execution authority |
 | Private file transfer | Foundation only: a signed offer is bound to the live Noise session, active delegated source, target-local pairing, exact one-use grant, nonce, roots, limits, and canonical 64 KiB independently authenticated chunks. Schema-v79 preserves an exact transfer claim for restart-safe resume; a bounded portable codec defines OFFER, REQUEST, CHUNK, and CANCEL frames. A current-user-only staging store durably journals authenticated ciphertext chunks, re-authenticates every recorded chunk on reopen, verifies the complete ciphertext root, and persists one terminal canonical cancellation that survives reconnect without mutating grant authority. A serialized receiver composes that store with an eight-chunk request window, exact response correlation, unsent-request rollback, fresh admission binding, bounded active transfers, restart resume, and durable cancellation | Private dispatcher and queue, atomic no-clobber plaintext publication, signed completion/cancellation receipts, and independent-host acceptance |
 | Remote build/test | Immutable task, bounded worker, CAS, and receipt primitives exist | Pairing-bound request transport, cancellation, platform confinement policy, remote result retrieval |
-| Interactive access | Not implemented | Embedded terminal transport, platform PTY worker, confinement, and capability-gated service tunnels |
+| Interactive access | `ops.mesh.terminal` and an explicitly paired terminal capability exist; platform admission applies | Independent-host acceptance and capability-gated service tunnels |
 | Hot swap | Implemented for a small allowlisted read-only C23 leaf set on an isolated development node | Service-island and app-cartridge activation; node/core changes remain restart-only |
 | Linux | Full node and embedded Tor path exist; confinement capabilities are host-measured | Multi-host owner-mesh acceptance and resource-priority proof |
 | macOS | Native arm64 node build is measured; the registered marker test proves clean-shutdown marker persistence in an isolated fixture, not node startup; a launchd service template exists | Native service lifecycle, independent node/session receipts, embedded-Tor runtime proof, and truthful confinement/tunnel probes |
@@ -155,8 +155,9 @@ machine happened to work.
 ## Security boundary
 
 The mesh carries narrowly typed requests, immutable objects, and signed
-receipts. Interactive terminal access is absent until its separate owner-only
-capability, confinement, revocation, and resource acceptance are complete.
+receipts. Interactive terminal access requires its separate paired capability
+and platform admission; independent-host confinement, revocation, and resource acceptance
+remain to be established.
 Network membership, a human-readable name, possession of a content hash, a
 transfer receipt, and a build attestation each prove only their stated fact;
 none grants execution, installation, wallet, consensus, deployment, or custody
@@ -411,12 +412,13 @@ is the intended follow-up. The worker launches only the locally
 configured shell or agent entry point. No separately installed SSH server is
 required.
 
-The worker runs under a dedicated unprivileged identity or an equivalently
-proven restricted token, in a separately owned workspace. It cannot read the
-node datadir, wallet, RPC cookie, deployment credentials, identity keys, or
-canonical checkout. A platform that cannot prove those restrictions refuses
-terminal activation. Optional tunnels to existing SSH, Remote Desktop, or
-screen-sharing services remain a second access mode, not a prerequisite.
+A qualified protected worker must run under a dedicated unprivileged identity
+or an equivalently proven restricted token, in a separately owned workspace.
+It must not be able to read the node datadir, wallet, RPC cookie, deployment
+credentials, identity keys, or canonical checkout. A platform that cannot prove
+those restrictions refuses terminal activation, except for the explicit Windows
+unconfined opt-in above, which is not a qualified protected path.
+Optional tunnels to existing SSH, Remote Desktop, or screen-sharing services remain a second access mode, not a prerequisite.
 
 Each terminal or tunnel grant binds the target machine, subject identity,
 service or terminal kind, connection count, byte and bandwidth limits, idle

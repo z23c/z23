@@ -424,7 +424,7 @@ static int ldi_write(const struct ldi_rows *rows, const char *path, const char *
               "# Fix a row by adding --datadir=/tmp/<fixture> to the example.\n"
               "# Trailing per-row comments are hand analysis; regeneration keeps them.\n", f);
     }
-    fprintf(f, "# Regenerate: ZCL_LINT_MODE=UPDATE tools/lint/%s.sh\n", k_gate);
+    fputs("# Regenerate: ZCL_LINT_MODE=UPDATE build/bin/z23-lint check-live-datadir-isolation\n", f);
     for (int i = 0; i < rows->n; i++) {
         const struct ldi_row *r = &rows->row[i];
         if (!r->count) continue;

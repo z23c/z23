@@ -2,11 +2,8 @@
 
 Z23 has three development layers:
 
-1. A persistent native build authority inside the `z23-dev` watcher.
-   In `mode=auto`, one edit to an allowlisted stateless island goes directly
-   through compile, link, resident probe, and atomic registry publication. The
-   edit path starts stock GCC/Clang and the linker as bounded children, but no
-   Make process, shell, source-identity script, or throwaway native CLI.
+1. The persistent watcher offers verify-only feedback. Automatic APPLY is
+   contained before compilation, loading, service control or relinking.
 2. The activatable MULTI-LEAF module ABI. It is ARMED on the dev lane
    (`zcl23-dev.service` passes `-hotswap-activate` and
    `ZCL_HOTSWAP_ACTIVATE=1`; the loader still refuses the canonical datadir).
@@ -123,14 +120,9 @@ against another island's ABI or fall through to the command-module loader.
 `check-hotswap-service-islands` rejects mutable file-scope state, TLS,
 constructors/destructors, filesystem/SQLite/socket/clock/RNG/process calls,
 wallet/node-global/consensus/raw-storage access, and project calls outside the
-manifest's stable-import list. A 1 ms coalescing window publishes live only when
-every changed `.c` and private header resolves to one exact island owner. The
-owner and its compiler-reported dependency closure compile once, then one
-module and one registry generation publish; receipts bind the changed-path
-count and label multi-path publication as atomic. A second owner refuses the
-fast lane. Public contract headers are deliberately distinct: changing one
-emits a process-free `DEV_RESTART` selection with no proof claimed and can
-never fall through to live publication or the legacy Make/shell save path.
+manifest's stable-import list. The island owner and compiler-reported dependency closure determine the
+candidate; changes spanning owners refuse the fast lane. Public contract header
+changes select `DEV_RESTART` without claiming proof or live publication.
 
 ### All-or-nothing, and probe before publish
 
@@ -260,72 +252,11 @@ active slots, and the last activation or rejection.
 
 ### The observable loop: resident compile and activation
 
-Start the isolated dev node normally, then arm its persistent watcher once:
-
-```sh
-build/bin/z23-dev -datadir="$HOME/.zclassic-c23-dev" -rpcport=18252 \
-  dev loop ensure --input='{"mode":"auto"}'
-```
-
-For a single changed owner or island member, inotify waits for a 1 ms quiet
-window and calls the resident action executor directly. The action plan is
-loaded from `build/hotswap-fast/flags.env` and invalidated by the Makefile,
-owner manifest, or island manifest. The executor snapshots the existing
-depfile closure, compiles the observed input, rejects dependency mutation or
-expansion, links a content-addressed read-only `.so`, calls the resident
-`dev_hotswap_native` RPC directly, and persists both
-`zcl.hotswap_build_receipt.v1` and `zcl.dev_cycle.v1`. The mandatory candidate
-probe's rendered data (or a bounded scalar summary plus its exact SHA-256 when
-the leaf has a larger response budget) is included in the activation receipt,
-so publication is itself proof of visible behavior; no second status process
-is needed.
-
-With a known dependency closure, the executor consults one verified host-local
-artifact cache before starting GCC. Its key binds the compiler capsule,
-compiler command, normalized
-`DEV_LIVE` flags, link flags, island owner, and the path plus SHA-256 of every
-known dependency, plus (key v2, `zcl.dev_artifact_cache.hotswap.v2`) the
-action root derived before compiling from that closure: every include lookup
-that had to miss in search order, each `__has_include`/`__has_embed` name,
-the normalized argv, the allowlisted environment, and the toolchain,
-driver program and implicit link library bytes. A closure whose action
-root cannot be derived completely is compiled unkeyed and never shared:
-any argv word outside the allowlist (response files, plugins, framework or
-`=`-prefixed include dirs, relative `-include`), an include-search
-environment variable such as `CPATH` or `LIBRARY_PATH`, or a `"../"`
-include not found beside its includer. Checkout roots embedded in
-reproducibility flags normalize to `${WORKTREE}`; source paths in the
-dependency closure normalize to paths relative to that root. A hit is
-accepted only when the stored `.so` hashes to its separately published
-marker, then it is hard-linked into the requesting
-worktree's content-addressed build directory. A corrupt or partial entry is
-removed under a per-key process lock and rebuilt. Cache hits therefore start
-zero compiler and zero linker processes; their receipts expose
-`artifact_cache_hit`, `artifact_cache_key`, `compiler_processes`, and
-`linker_processes`. On the first observation of a dependency closure, one
-discovery compile binds the key. A verified cache hit activates immediately;
-otherwise a second compile in the same save must reproduce the exact closure
-before linking. Dependency mutation or expansion between those passes refuses
-publication. Exact reverts and another worktree reuse the verified artifact;
-the cache is acceleration only and grants no probe, activation, or publication
-authority.
-
-If an event is multi-file or outside the compiled allowlist, auto mode discards
-its publication authority and invokes the ordinary cycle in verify-only mode.
-The generic reload path remains contained. Manual `make hotswap-try`,
-`ZCL_HOTSWAP_PRELOAD`, `dev.hotswap.probe`, and `dev.hotswap.apply` remain
-diagnostic and one-shot fallback surfaces, not the fast default.
-
-The commit and probe hooks are ONE shared implementation
-(`zcl_native_hotswap_publish_hooks()` in `tools/command/native_dev_hotswap.c`),
-used by the resident RPC, `dev hotswap probe`, and the preload path alike — so
-"how a candidate is validated and published" has exactly one definition.
-
-`make t-fast-exact ONLY=dev_platform` permanently exercises a real isolated
-cache miss, warm hit, changed-source miss, exact revert hit, and second-worktree
-hit. The subprocess seam exists only in `ZCL_TESTING` with the explicit
-`ZCL_DEVLOOP_TEST_PROCESS=1` fixture opt-in; release builds retain the literal
-no-process implementation.
+The optional resident watcher provides verification feedback; request it only
+when a persistent watcher is authorized. Automatic APPLY is contained before
+compilation, loading or runtime publication. For the separately gated module
+ABI, use the explicit probe and apply commands described below. The action
+cache is an optimization, not probe or activation authority.
 
 ### Resident process-restart candidate
 
@@ -470,25 +401,9 @@ five-second restart target and is not used by the watcher.
 
 ### Measured floor and the physical limit
 
-`tools/dev/hotswap-resident-bench.sh` rewrites a retained fixed-width module
-marker with a fresh nonce twenty times, requiring twenty uncached object files
-and distinct artifact hashes, then restores the source. On the reference host a
-warm run recorded 227.280 ms p50 and 232.141 ms p95 edit-to-visible
-against a 250 ms gate. Typical work was 153–166 ms compile, 13–16 ms link,
-1–2 ms resident activation, plus
-the debounce and receipt observation. The machine-readable result is
-`build/hotswap/resident-benchmark.json` (`zcl.hotswap_edit_bench.v1`).
-
-That is close to the practical floor for persistent **stock GCC C** without
-keeping compiler internals in-process: preprocessing and native code generation
-still have to run, and an ELF shared object still has to link and relocate. A
-true interpreter can make parse-to-execute latency milliseconds but gives up
-the exact production compiler model. An in-process incremental compiler/JIT
-can remove the remaining compiler and linker process boundaries, but introduces
-a second compiler authority, more retained memory, and a much larger correctness
-surface. The next justified move is broader stateless islands and persistent
-compiler experiments in shadow mode—not replacing pinned GCC while it already
-meets the sub-250 ms human-feedback target.
+`tools/dev/hotswap-resident-bench.sh` measures repeated edits and writes a
+local result. Its measurements are host- and input-specific; they do not
+qualify publication or establish current latency on another host.
 
 ### Module link rule: `-Wl,-Bsymbolic` is mandatory
 
@@ -519,9 +434,15 @@ machine that never compiled it can still mount it.
 time: `hotswap_path_is_acceptable()` confines the path,
 `hotswap_datadir_is_dev()` confines the datadir to the exact
 `~/.zclassic-c23-dev`, `-hotswap-activate` plus `ZCL_HOTSWAP_ACTIVATE=1`
-authorize the process, the artifact is opened `O_RDONLY|O_CLOEXEC|O_NOFOLLOW`,
-SHA-256'd, and `dlopen`'d from that same descriptor's `/proc/self/fd/N` path so
-the bytes hashed are provably the bytes mapped, the consensus pin
+authorize the process, the module ABI opens a regular file without following symlinks. On Linux it
+uses a sealed memfd copy, then hashes and maps the captured image; sealing
+does not protect the source before or during copying. On macOS it duplicates
+the original descriptor and relies on platform code signing, without Linux
+sealing or an immutable copied image. Platform-specific admission may refuse.
+The older generation loader instead hashes its regular-file descriptor: Linux
+uses the pinned descriptor path, while macOS copies it to a temporary file
+without sealing or rehashing that copy. Neither path is an execution sandbox;
+`dlopen` can run constructors before later module validation. The consensus pin
 (`zcl_hotswap_module_core_seal_root` against the resident's
 `ZCL_CORE_SEAL_ROOT`) is checked, the admit gauntlet runs, the declared probe
 leaf is dispatched and its reply checked against its declared output schema
@@ -710,8 +631,8 @@ above), not staging publication commands:
 
 - `dev.hotswap.probe` runs verify-only in the CLI's own throwaway process:
   dlopen + ABI-validate + self-test of one module `.so`. It never commits,
-  and `hotswap_module_admit()` runs its admission gauntlet before any
-  candidate code is called.
+  and `hotswap_module_admit()` validates the descriptor before the declared
+  probe; dynamic loading itself may run constructors.
 - `dev.hotswap.apply` forwards to the resident dev node's
   `dev_hotswap_native` RPC, which performs the swap inside the running node.
   The swap is verify-only by default; a live activation requires all of
@@ -827,65 +748,16 @@ validating code the module never installs. The module also supplies a
 
 #### What this admits, and what it does not
 
-The rule is deliberately narrow, and the narrowing is almost entirely
-conditions 1, 4 and 7 — not the allowlist's length. Against the 1,967
-production TUs in the tree (excluding `tests/harness/include/test/`, `vendor/`, `tools/`):
-
-| Class | TUs | Why |
-|---|---|---|
-| Forbidden (consensus/state/supervisor roots) | 367 | Condition 1. Never eligible, at any effort. |
-| Ineligible root (not a shape leaf, not an island root) | 947 | Condition 1. Would have to be restructured into a controller/view/condition to qualify. |
-| Owner-eligible root (`engine/controllers`, `contexts/explorer/views`, `engine/conditions`) | 373 | Of these, 271 already hold no mutable file-scope statics and 102 are blocked by condition 4. |
-| Island-member-eligible root (`engine/services`, `contexts/commons/modules/metaverse`, `platform/modules/encoding`, …) | 280 | 198 statically clean, 82 blocked by condition 4. |
-
-Within the 373 owner-eligible TUs, only **10** currently define a
-`zcl_native_*_body` — i.e. actually own a native command leaf. That, not the
-consensus line, is the real ceiling today: **the mechanism reaches as far as
-the native command bridge reaches.** Nine of those ten are now admitted; the
-tenth (`status_journey_native_handler.c`) owns `core.status.journey`, which is
-not declared `ZCL_COMMAND_READY_READ` and so fails condition 2.
+Eligibility is bounded by the manifests and the admission rules above. A
+read-only leaf alone does not admit its owner or authorize consensus, wallet
+mutation, storage, networking, or release publication. Consult the current
+manifest and probe cases rather than a copied count.
 
 #### The addressable population, and why it is not every leaf
 
-The unit of swap is a command leaf re-pointed in the registry's override layer,
-and a trampoline can only re-point a leaf that dispatches through the native
-command bridge. Of every `ZCL_COMMAND_READY_READ` leaf in
-`engine/composition/commands/*.def` (re-derive the count with
-`LC_ALL=C grep -rn '^ZCL_COMMAND_READY_READ($' engine/composition/commands/*.def | wc -l`), only the
-minority that name `zcl_native_bridge_command` as their handler (re-derive with
-`LC_ALL=C grep -rn 'zcl_native_bridge_command' engine/composition/commands/*.def`, then
-drop the one comment-line hit) sit behind this seam. The rest carry bespoke
-`zcl_native_handle_*` handlers, which are not this seam.
-
-Of those native-bridge leaves, **32 are now swappable**, leaving 29
-addressable-but-not-yet-swapped. The complete manifest contains 63 READY
-read-only leaves, including leaves reached through other registered handlers.
-Those 29 split into three very different costs:
-
-- **~20 have no controller body at all.** They are declarative rows in an
-  RPC-passthrough table inside `tools/command/native_command.c`
-  (`{ "core.network.peers.list", "getpeerinfo", JSON_ARR, … }`) — data, not
-  code. `native_command.c` is the resident bridge itself: it is not under a
-  shape-leaf root (condition 1), and making it swappable would mean swapping
-  the swapper. Cost per leaf: move that row's request composition into a
-  controller TU as a real `zcl_native_*_body`, bind it, then admit — roughly a
-  30-line change each, plus a probe case. This covers most of the remaining
-  `core.network.*`, `core.wallet.balance/status/audit`, `core.storage.stats`,
-  `core.mining.*` and `ops.lanes` leaves.
-- **2 are withheld on the consensus line**: `core.chain.block.get`,
-  `core.chain.transaction.get` (see above). Cost: an owner decision, not code.
-- **The rest are consensus/sync projections** (`core.consensus.integrity`,
-  `core.consensus.mmb`, `core.consensus.utxo.commitment`,
-  `core.sync.validation`) which are also passthrough rows and would need the
-  same treatment plus the same owner judgement.
-
-So "make hot-swap reach most of the codebase" is not reachable by widening
-allowlists, and the blocker is not caution. This mechanism swaps *command-leaf
-shape code*. Reaching further means either (a) routing more read leaves through
-the native bridge from real controller TUs — mechanical, bounded, and the
-obvious next lane — or (b) a different mechanism entirely for stateful
-subsystems, which is what "Stable host/App ABI and stateful islands" below
-sketches. Neither is an allowlist edit.
+Only registered leaves reached through the supported module bridge can be
+repointed; other handlers require their own qualified implementation. The
+manifest and its checks are the current source of eligibility.
 
 #### One provider per artifact
 
@@ -1060,8 +932,10 @@ publication authority.
 
 ## Transactional reload (contained)
 
-No public publication entry point reaches either retained reload backend.
-Environment variables or direct script calls cannot opt into activation.
+Automatic watcher publication, `dev.change.apply`, and the legacy staging
+path are contained. The separately owner-gated `dev.generation.activate`
+plan/commit transaction is described above; an environment variable or direct
+script invocation alone does not grant activation authority.
 
 Both implementations stop the development service, atomically flip the
 current-generation symlink, restart, and verify the exact `/proc` executable

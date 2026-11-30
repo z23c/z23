@@ -13,6 +13,7 @@
 #include "util/path_util.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -548,8 +549,17 @@ enum wk_status wk_children_list(const struct wk_docs *docs, const char *real,
         return WK_NOMEM;
     DIR *dp = opendir(real);
     struct dirent *e;
+    if (!dp)
+        return WK_MISSING;
     enum wk_status st = WK_OK;
-    while (dp && (e = readdir(dp)) != NULL) {
+    for (;;) {
+        errno = 0;
+        e = readdir(dp);
+        if (!e) {
+            if (errno)
+                st = WK_MISSING;
+            break;
+        }
         int kind = wk_name_ok(e->d_name) ? wk_classify(docs, real, e->d_name) : 0;
         if (kind == 0)
             continue;
@@ -560,8 +570,8 @@ enum wk_status wk_children_list(const struct wk_docs *docs, const char *real,
         memcpy(out->v[out->n].name, e->d_name, strlen(e->d_name) + 1);
         out->v[out->n++].topic = kind == 1;
     }
-    if (dp)
-        closedir(dp);
+    if (closedir(dp) != 0)
+        st = WK_MISSING;
     qsort(out->v, out->n, sizeof(*out->v), wk_child_cmp);
     return st;
 }

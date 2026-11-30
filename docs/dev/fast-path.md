@@ -56,7 +56,7 @@ symptom as a body gap, and shipping a chain-reset fix that deletes
    not a climb proof. The live datadir is never written.
 
 5. **VERIFY + commit.** `make t ONLY=<group>` (inner loop) → `make build-only`
-   / `make syntax-check` (does it compile) → `make lint` (full gates) → commit.
+   / `make syntax-check` (does it compile) → `make lint-fast` (plus applicable preflight) → review and commit.
 
 ## The fast inner loop (use these, never `build/bin/test_zcl` in the loop)
 
@@ -74,7 +74,7 @@ symptom as a body gap, and shipping a chain-reset fix that deletes
 | `make agent-clear-stale-dev-reindex` | archive a proven-stale dev-lane `auto_reindex_request` after RPC height is at/above the marker anchor; no restart, no canonical/soak mutation |
 | `make agent-stage-dev` | contained compatibility entry point; refuses before build or staging mutation |
 | `make syntax-check` | full no-link syntax check across every TU |
-| `make lint-fast` | 46 high-signal lint gates, including generated capability-inventory and package-registry freshness, via the timed parallel driver (per-gate ms in `.cache/lint-timing/`; full `make lint` before commit) |
+| `make lint-fast` | high-signal lint gates, including generated capability-inventory and package-registry freshness, via the timed parallel driver (per-gate ms in `.cache/lint-timing/`; full lint runs in native landing proof) |
 | `make agent-plan` | no-build JSON decision packet: changed-path/test classification hints, source-wide compile plan, fast-cache hit/miss, dev-lane stage/deploy commands, and native command shortcuts |
 | `make agent-loop` | one-command verification loop: fast-ci checks by default; `ZCL_AGENT_LOOP_BIN=1` also links the dev binary; deployment selectors refuse |
 | `make fast-ci` | cache-aware agent loop: `lint-fast` + exact source-wide compile/test proofs + native linger-service probe; identical green inputs skip repeated proven scope |
@@ -188,7 +188,7 @@ Canonical operator APIs, in priority order:
 2. REST (`/api/v1/agent`, `/api/v1/openapi`) — public web/API surface.
 
 `make agent-loop` is the normal AI/operator edit gate. On Linux and macOS,
-obtain the exact commit/base receipt and push normally; the installed native
+submit through the native land queue; the installed native
 hook rejects other remote refs, missing ancestry, or invalid evidence without
 running a gate. Windows uses the same receipt-only native hook, but has no
 native proof producer yet, so missing evidence refuses immediately. Run
@@ -197,8 +197,8 @@ the hook and does not claim exact-receipt admission.
 `make pre-push-ci` remains available for deliberate legacy parity, and
 `ZCL_FAST_STRICT_TESTS=1` selects its strict focused mode. Full `make ci` still
 exists for release-grade manual runs, but the
-expensive proof lanes are kept fresh by `z23-test-suite.timer`,
-`z23-fuzz.timer`, and `z23-coverage.timer`. Install them with
+quality timers are optional and remain disabled unless the operator requests
+activation. If explicitly requested, install them with
 `make install-quality-linger`; inspect their latest
 `zcl.background_quality_status.v1` verdict with `make quality-linger-status`.
 

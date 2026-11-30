@@ -123,7 +123,7 @@ recognized by its `.text` SHA-256 and blocked from physical installation.
 opens the same facts in a dark window. `--window-shot PNG` saves that
 window. If the window system cannot start, both exit 3. The window does
 not sign and does not install. The
-[laptop payment-fact experiment](../../docs/experiments/2026-09-29-ledger-blue-laptop-payment-facts.md)
+[laptop payment-fact experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-laptop-payment-facts.md)
 records the representative binding.
 
 ## Build and test
@@ -205,7 +205,7 @@ The candidate rejects signature or workspace storage overlapping the
 device-derived key, expected `rk`, entropy, or reviewed digest before any
 write. A test demonstrated that an aliased expected `rk` previously made a
 wrong value pass the comparison. The
-[signing storage experiment](../../docs/experiments/2026-09-28-ledger-blue-spend-auth-storage.md)
+[signing storage experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-spend-auth-storage.md)
 records the corrected host and ARM results. It still has no device approval
 or key route.
 An isolated C23 outgoing-key derivation module checks the consensus-accepted
@@ -468,7 +468,7 @@ result.
 The host signer freezes the expected input paths, public-key hashes, and
 ZIP-243 digests before identity or approval callbacks. If caller storage
 differs after a callback, it clears collected signatures and attempts to
-abort the Blue review. The [snapshot experiment](../../docs/experiments/2026-09-28-ledger-blue-sign-expectation-snapshot.md)
+abort the Blue review. The [snapshot experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-sign-expectation-snapshot.md)
 reproduces acceptance of a repaired expectation with the prior signer.
 
 ```sh
@@ -504,7 +504,7 @@ provenance remains unresolved in its vendor manifest; its fixed digest
 establishes byte identity, not a source audit. The Blue app has no OpenSSL
 dependency. The host verifier, signature collector, and assembler reject
 result buffers overlapping inputs not yet checked by the device or the assembled transaction. The
-[host signing storage experiment](../../docs/experiments/2026-09-28-ledger-blue-host-signing-storage.md)
+[host signing storage experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-host-signing-storage.md)
 records a formerly accepted output-length alias and input-preserving
 rejection checks. These host checks do not establish physical signing safety.
 

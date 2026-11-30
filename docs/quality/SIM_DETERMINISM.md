@@ -33,10 +33,11 @@ entropy.
 - `tools/sim/chaos.c` — chaos binary driving the cluster via a `.scenario`
   DSL; `make simnet-repro SEED=0x...` replays a specific seed.
 
-Consensus stays untouched throughout — `expensive_checks=false` is the
-existing escape hatch every harness above uses; it never bypasses PoW,
-signature, or shielded-proof checks, only the expensive verification passes
-already skippable on an accepted local mint path.
+The harness uses synthetic checkpoint coverage to select `expensive_checks=false`.
+In this path block PoW and size checks and transaction script verification are
+skipped; see `connect_block.c` and `sim/simnet.h`. The simulation therefore
+does not establish full consensus validation. Shielded-proof coverage depends
+on the exercised path and must be checked separately.
 
 ## CI gating
 

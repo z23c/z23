@@ -12,10 +12,11 @@ each with a mechanical verification target. `make metaverse-verify` is the
 aggregate; this page records which full claims it does and does not establish.
 
 Mission context: *"Z23 is a metaverse where people and AI create real
-things together, and nobody owns the world they build in."* The full program
-specs are the four maintainer documents under `docs/work/`
-(`ZCODE_PLAN.md`, `ZCODE_DEVELOPMENT_NETWORK.md`,
-`ZCODE_SCIENTIFIC_METAVERSE.md`, `ZC23_LIVING_COMMONS.md`); the user-facing
+things together, and nobody owns the world they build in."* Program contracts
+live in [package hosting](P2P_SOURCE_HOSTING.md),
+[development networking](../work/ZCODE_DEVELOPMENT_NETWORK.md),
+[scientific evidence](../work/ZCODE_SCIENTIFIC_METAVERSE.md) and the
+[Living Commons covenant](../work/ZC23_LIVING_COMMONS.md); the user-facing
 entry point is [`docs/commons/METAVERSE.md`](./METAVERSE.md). This file is the bar,
 not the spec.
 
@@ -38,13 +39,14 @@ live-money path fails closed with a typed, owner-gated error.
 | MM5 | **Metaverse web UX in the explorer** | `/metaverse` landing, `/metaverse/property`, `/metaverse/space`, `/metaverse/commons` pages render from live projections (pattern: `contexts/explorer/views/src/zcode_view*.c` + `contexts/commons/controllers/src/zcode_site_controller.c`); render gate `test_metaverse_site` registered and green (18/18 checks; isolated-node HTTPS smoke returns 200 on all four routes) | ✅ |
 | MM6 | **CLI UX is discoverable and documented** | every `metaverse.*` / `zcode.*` leaf has a complete declared schema and description in `engine/composition/commands/*.def`; `make docs-api-reference` regenerates the untracked `build/gen/API_REFERENCE.md` clean and the lint gate `check-api-reference-generated` stays green | ◐ |
 | MM7 | **Metaverse test suite runs as one aggregate** | `make metaverse-verify` exists and is green: the MM4 unit groups, the registered zcode/metaverse/space groups' key members, the multi-daemon proofs `make test-zcode-dht-acceptance` + `make test-science-acceptance`, and `make metaverse-tour`; new fuzzers `fuzz_zcode_dht` and `fuzz_zcode_science` in `FUZZ_TARGETS`. The target and fuzzers exist; the full aggregate has not run green yet | ◐ |
-| MM8 | **Docs tell the truth to a newcomer** | root `README.md` and `docs/node/GETTING_STARTED.md` describe the metaverse tour; `docs/commons/METAVERSE.md` is the canonical user-facing page; `docs/README.md` maps all of it; load-bearing claims carry inline `claim`-annotation bindings so `check-doc-claims` fails on rot | ✅ |
+| MM8 | **Docs tell the truth to a newcomer** | Require root `README.md` and `docs/node/GETTING_STARTED.md` to describe the metaverse tour, `docs/commons/METAVERSE.md` to own that tour, and `docs/README.md` to map it; bind load-bearing code assertions to source and verify their meaning. The root README and getting-started guide currently do not describe the tour, so the full requirement is unqualified. | ◐ |
 
 **Legend:** ☐ unmet / not gated · ◐ a gate covers a **slice** (real regression
 protection, not the full claim) · ✅ the full claim run-passes via its
 verification target on this machine. Same update rule as
 [`docs/quality/MVP.md`](../quality/MVP.md): a criterion earns ✅ only when its full claim
 actually runs and passes; a SKIP for a missing local dependency stays ◐.
+These symbols record prior observations, not current-candidate qualification.
 
 <!-- claim: symbol-present zcode_publish tools/dev/test_group_catalog.def # MM2 publish group -->
 <!-- claim: symbol-present zcode_fetch tools/dev/test_group_catalog.def # MM2 fetch group -->

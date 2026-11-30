@@ -522,13 +522,15 @@ The test boot seed is public. With both `"entropy":"host"` and
 seed through the same boot-seed interface. A source that gives no bytes, too
 few, or fails stops loading before the guest starts; no test fallback is used.
 
-The inputs are opened read-only, without following a final symbolic link, and
-are never written: what the guest writes to its disk stays in memory and is
-gone when the run ends. The transcript is created only after the inputs were
+For ordinary `kernel` and `disk` inputs without a persistent data disk or an
+unlock owner, those inputs are opened read-only without following a final
+symbolic link. Guest disk writes stay in memory and disappear when the run
+ends. Public/protected unlock and `data_disk` modes have the separate durable
+storage and authority contracts above and below. The transcript is created only after the inputs were
 identified, and never over something that exists: a path that already exists
 is refused, whatever it is (a symbolic link is not followed), and a path or
-hard link that is the kernel or the disk is refused by that name. No node
-data directory and no network is used.
+hard link that is the kernel or the disk is refused by that name. The ordinary
+path does not use a node data directory or network.
 
 ## The receipt
 

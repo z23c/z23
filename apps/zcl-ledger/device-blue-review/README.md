@@ -14,7 +14,7 @@ reservation; BOLOS frames are excluded. The `.text` SHA-256 is
 `0d719924ca08128834d2713b6efd92a95f126fa748a458d954902a35e6f38c60`;
 Intel HEX SHA-256 is
 `7e78e32fe85e11887f21feec1569a02847dbcec45642ce09121b08a049f287e4`.
-The [exchange-failure experiment](../../../docs/experiments/2026-09-28-ledger-blue-review-exchange-failure.md)
+The [exchange-failure experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-review-exchange-failure.md)
 records the fault tests and independent build.
 
 Version 0.4.6 erases the transaction, hash workspace, and complete shared
@@ -29,7 +29,7 @@ excluded. The `.text` SHA-256 is
 `a1eff6f4b6186b0d4be4d5fa206ab956f3aa8c3ee520e6da92596a34a6c384fc`;
 Intel HEX SHA-256 is
 `9cdf1782ea257efce28f4fb644feb777f8a301f16a9ce6d03adcf886fa799aa5`.
-The [USB reset experiment](../../../docs/experiments/2026-09-28-ledger-blue-shielded-usb-reset.md)
+The [USB reset experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-shielded-usb-reset.md)
 records the reproducible test and build results.
 
 This C23 app accepts up to 2,304 bytes of a raw ZCL Sapling-v4 transaction

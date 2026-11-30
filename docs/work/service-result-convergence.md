@@ -8,7 +8,7 @@ number below.
 
 ## Why this exists
 
-E2 (`check_one_result_type.sh`, `make check-one-result-type`) ratchets at
+E2 (`make check-one-result-type`) ratchets at
 **file granularity**: an `engine/services/src/*.c` file is "clean" the moment it
 references `struct zcl_result` **anywhere**, even if it still exports other
 bare-`bool` top-level functions alongside that one converted surface. As of
@@ -20,7 +20,7 @@ zcl_result`, DEFENSIVE_CODING.md §2) is actually met file-wide: many files
 are "mixed" — some functions converted, others still bare `bool` — and
 nothing was forcing the mixed residue to shrink.
 
-`check_service_result_convergence.sh` (`make
+The native gate `tools/lint/lintc/gate_service_result_convergence.c` (`make
 check-service-result-convergence`) is the sibling gate that closes that gap:
 it counts **exported (non-static, top-level) bool-returning function
 DEFINITIONS** per `engine/services/src/*.c` file and ratchets that count down to
@@ -39,8 +39,8 @@ exactly — file-level, no new syntax) judging its bool surface deliberate
 (pure classifiers, watchdog/state-machine predicates, recovery-primitive
 int/bool contracts, `*_dump_state_json` functions — see the CLAUDE.md
 "Adding state introspection" convention, which mandates a `bool` return
-there, not `struct zcl_result`). Re-run
-`./tools/scripts/check_service_result_convergence.sh`, or read <!-- doc-path-ok: wrapper deleted; kept as history -->
+there, not `struct zcl_result`). Run `make check-service-result-convergence` through host admission as required,
+or read
 `tools/scripts/service_result_convergence_baseline.txt` directly, for the
 live file count and legacy-export count — both shrink as lanes land and
 must not be pinned here.
@@ -75,7 +75,11 @@ table in `engine/controllers/src/diagnostics_registry.c`) is judged safe to
 change — it isn't, without also changing the dumper table's function-pointer
 type for all ~50 registered subsystems, which is out of scope here.
 
-## Per-file inventory (19 baselined files)
+## Historical per-file inventory (19 baselined files at inspection)
+
+The following caller map and lane partition are historical observations, not
+current ownership or deletion evidence. Recheck the live baseline, callers,
+claims and tests before using them.
 
 For each file: exported legacy bool functions, and every **production**
 (non-test) call site found by `grep -rn` across `app/ config/ lib/ tools/
@@ -290,7 +294,7 @@ detail matters for a specific migration).
   `zslp_controller.c`, `api_controller_resources.c`, `zslp_command_
   service.c` — are not touched by any other baselined file)
 
-## Lane partition
+## Historical lane partition
 
 No two lanes below share a production caller file (the constraint the
 orchestrator asked for). Lane 1 is the one exception called out explicitly —

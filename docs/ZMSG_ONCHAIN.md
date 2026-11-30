@@ -71,7 +71,9 @@ msg_send recipient "message" [channel] [from_address] [reply_to]
 The on-chain path (`msg_send_onchain` in
 `contexts/messaging/controllers/src/messaging_controller.c`):
 
-1. **Fails closed** if `sapling_params_loaded()` is false (prover not READY),
+<!-- claim: symbol-present sapling_proving_available contexts/messaging/controllers/src/messaging_controller.c # proving availability gates on-chain send -->
+
+1. **Fails closed** if `sapling_proving_available()` is false (prover not READY),
    if the recipient is not a `zs1…` address, if `from_address` is missing, or
    if the message is empty / exceeds 474 bytes.
 2. Encodes the memo with `zmsg_memo_encode`, hex-encodes the 512 bytes, and

@@ -202,7 +202,7 @@ static int check_validate_header(void)
 }
 
 /* ──────────────── L3 LOCK-IN: checkpoint fork-guard is exact-height-only ──
- * (docs/work/parity-audit-round2-findings.md, L3.) validate_header()
+ * (historical audit 901fb265fd4b7b3b86d91dd3537f7bb9238614d3, L3.) validate_header()
  * returns true when no checkpoint exists at the EXACT height, even below
  * the last checkpoint; zclassicd also rejects nHeight <
  * lastCheckpoint.nHeight (main.cpp:4386-4392). This pins the current

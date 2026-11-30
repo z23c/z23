@@ -3,9 +3,10 @@
 # Parallel worker protocol
 
 This document is the compatibility entry point for parallel workers. Authority
-lives in [`../../AGENTS.md`](../../AGENTS.md). The one loop is
-[`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief, verify, review, land.
-Procedure is [`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at a time. Dispatch and return: [`LANE_LAUNCH.md`](LANE_LAUNCH.md), [`LANE_REPORT.md`](LANE_REPORT.md).
+lives in [`../../AGENTS.md`](../../AGENTS.md). The lane, brief, verify, review
+and land loop is in [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md); open one
+relevant section of [`../dev/DEVELOPING.md`](../dev/DEVELOPING.md). Use its
+[mission capsule and handoff](../dev/DEVELOPING.md#mission-capsules) for assignments.
 
 ## Startup ritual
 
@@ -13,6 +14,8 @@ On a managed host, read its policy and inspect the assigned lane. Inspect dirty 
 `git worktree list --porcelain`, then fetch and record exact `origin/main`.
 Resume owned work in place. Worktree layout alone grants no ownership or
 publication authority. Use native lane preparation when isolation is required.
+Preserve refusals and partial lanes; do not bypass them by copying dependencies
+or build outputs. Freeze source while a build, proof or script reads it.
 
 Then run:
 
@@ -64,8 +67,17 @@ file claim coordinates writers; it never grants proof or publication authority.
   from newly executed work.
 - Commit a coherent owned slice so its immutable identity can be reviewed even
   if the worktree moves later.
+- Preserve baselines and fail-closed refusals.
 - Re-derive every count you touch from the tree itself and say which command
   produced it.
+
+## Bounded unit dispatch
+
+For native harness dispatch, inspect `z23-dev discover describe dev.agent.queue`
+for the current actions and inputs. A queue row or model report is not a
+verdict: inspect the resulting receipt and its exact source, scope and executed
+test evidence. Obtain required dispatch consent and non-author review. Do not
+start a timer or watcher without an explicit request.
 
 ## Completion ritual
 
@@ -88,14 +100,3 @@ best-effort and the resident proof queue remains filesystem-backed. A canonical
 signed-commit promoter backed by the existing task/candidate/action/receipt
 fabric is still unfinished; do not create another queue or describe handoff as
 automatic publication.
-
-## Forbidden moves
-
-- Never stash shared work, force-push, or rebase/reset another worker's
-  checkout, index, or build directory. Integrate an owned sanctioned lane
-  safely through the canonical procedure, preserving unrelated edits.
-- Commit only an owned coherent slice, signed normally, for non-author review.
-  Publication requires the authorized native receipt-gated route; a queued
-  request or clean checkpoint alone does not permit it.
-- Never weaken an assertion, threshold, baseline, or fail-closed refusal to get
-  a green result. An honest red is the correct answer.

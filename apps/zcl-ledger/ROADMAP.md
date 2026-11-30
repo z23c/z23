@@ -92,7 +92,7 @@ Protocol version and capability bytes are not installed-image
 authentication. The authenticated BOLOS catalog hash must be checked
 against the pinned image and bound to the subsequent app session before
 payment signing can be considered ready.
-The [Wallet 0.2.15 experiment](../../docs/experiments/2026-09-27-ledger-blue-local-sha-and-readonly-approval.md)
+The [Wallet 0.2.15 experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-local-sha-and-readonly-approval.md)
 records the host tests, image hash, and SDK patch gate.
 Device tests start on the dedicated test
 Blue and use test transactions before any real ZCL.

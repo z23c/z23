@@ -1,9 +1,12 @@
 # Direct transports: UDP fast path, IP discovery, and disclosure control
 
+**Design and partial implementation:** planned transport and privacy properties
+below are targets, not guarantees. See the component status and current source.
+
 > **Owner decision: build the UDP datagram fast path, PEX-lite
 > clearnet discovery, and per-node disclosure posture as one parallel wave
-> beside the mesh acceptance track.** Onion remains the always-on private
-> fallback ([`NAT_AND_ONION_TRANSPORT.md`](./NAT_AND_ONION_TRANSPORT.md)
+> beside the mesh acceptance track.** Onion can provide a private
+> fallback where configured and reachable ([`NAT_AND_ONION_TRANSPORT.md`](./NAT_AND_ONION_TRANSPORT.md)
 > owns that landed layer); this document owns everything that makes nodes
 > FAST without giving up censorship resistance or user control. Application
 > plane only — no consensus surface anywhere below.
@@ -18,7 +21,7 @@ transport choices below do not authorize exposing a private fleet endpoint.
 1. TCP clearnet direct (`-addnode ip:port`) — shipped.
 2. Coordinated hole-punch — deliberately deferred behind UPnP/mapping work;
    strict-NAT pairs fall back to TCP/onion until then, recorded honestly.
-3. Onion circuit as always-on rendezvous/fallback — **shipped**
+3. Onion circuit rendezvous/fallback — **implemented where configured and reachable**
    (raw dynhost streams, socketpair bridge, operator-directed peers).
 4. **UDP direct sessions** — this document's subject: game/voice/video-grade
    latency between discovered peers.
@@ -81,7 +84,7 @@ privacy, but it leaves "discover peers by IP" with no primitive at all.
 `zses:v1` memo schema carried by the existing ZMSG p2p channel:
 `{endpoints:{udp,tcp,onion}, app, psk}`, signed by the sender identity.
 
-- Signaling is censorship-proof (rides the same path as ordinary p2p chat);
+- Signaling is proposed to ride the same path as ordinary p2p chat; delivery is not guaranteed;
 - Media dials the fastest endpoint the INVITE discloses, racing
   UDP → TCP → onion;
 - A hermit can share exactly one direct endpoint with exactly one friend
@@ -139,7 +142,7 @@ does not share code with them.
 ## Resilience layer: sticky connectivity
 
 Goal: start the node anywhere and it finds peers — fast path first,
-onion always as guaranteed fallback — without router configuration.
+onion as a fallback where configured and reachable — without router configuration.
 
 Mechanisms, in dependency order:
 

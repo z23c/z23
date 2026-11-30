@@ -8,9 +8,11 @@ Z23 is a public ZClassic full node in one self-contained C23 binary. It validate
 An optional C23 Commons publishes, fetches, builds, reproduces and serves content-addressed packages without a central registry.
 North Star: software made for you, not imposed on you, with exact source identity and independent reproduction.
 
+For a one-file experiment, run `z23 lab run <file.c>` in the confined lab. For an independently accepted package, start with `z23 zcode guide`. To change a trusted checkout, run `z23 code guide <path>`.
+
 Volunteers and the agents they drive: start at [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md). This file is for maintainers.
 
-Read this contract, then [THE_Z23_WAY.md](docs/THE_Z23_WAY.md) (the one loop: lane, brief, verify, review, land), then [DEVELOPING.md](docs/dev/DEVELOPING.md) one section at a time. Operator machines and operations: [FLEET.md](docs/agent/FLEET.md). Join, mail, and wiki: [FLEET_GUIDE.md](docs/agent/FLEET_GUIDE.md). FLEET.md is not the agent start guide.
+Use [THE_Z23_WAY.md](docs/THE_Z23_WAY.md) for the development loop. Consult the relevant section of [DEVELOPING.md](docs/dev/DEVELOPING.md) for the task. Operator machines and operations: [FLEET.md](docs/agent/FLEET.md). Join, mail, and wiki: [FLEET_GUIDE.md](docs/agent/FLEET_GUIDE.md). FLEET.md is not the agent start guide.
 
 ## Layout
 
@@ -40,8 +42,7 @@ For `ONLY=@changed`, commit first. Use the [sender-pinned gate recipe](docs/dev/
 
 `z23` hands `dev ...` commands to a `z23-dev` in the same build directory (owned by you or root; `ZCL_NO_DEV_HANDOFF=1` opts out); elsewhere it names the `z23-dev` command to run.
 
-Never run `test_zcl` directly. Before submission, run focused tests, `lint-fast`
-and the applicable preflight in [section 4](docs/dev/DEVELOPING.md#4-receive-fast-local-feedback).
+Never run `test_zcl` directly. Before submission, run focused tests, `lint-fast` and the applicable preflight in [section 4](docs/dev/DEVELOPING.md#4-receive-fast-local-feedback). When both apply, `lint-fast-preflight` runs their union once.
 The native land proof runs full `make lint` on the exact candidate before publication;
 do not duplicate that full run in the lane for an ordinary slice.
 On a maintainer host, prefix heavy commands with `devbuild --wait` ([Maintainer hosts](docs/dev/DEVELOPING.md#maintainer-hosts)).

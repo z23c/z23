@@ -21,8 +21,8 @@ struct block;
 #define RESEARCH_RULE_DEPOSIT_FREEZE 1u
 #define RESEARCH_RULE_COUNT 2u
 
-/* Published rule revisions; see docs/work/BLOCK_SIZE_UPGRADE.md and
- * docs/work/SAPLING_DEPOSIT_UPGRADE.md. */
+/* Published rule revisions; proposals and exact ballot-source links live in
+ * docs/work/TESTNET_MIGRATIONS.md and docs/work/IRONWOOD_TESTNET.md. */
 extern const uint8_t research_rule_revision[RESEARCH_RULE_COUNT][32];
 
 /* Rules that govern the candidate block whose parent was resolved. */

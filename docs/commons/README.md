@@ -6,6 +6,7 @@ The package commons, source hosting, metaverse, ZCODE arena, architecture diagra
 
 | Document | Purpose |
 |---|---|
+| [PLUGIN_APPS.md](./PLUGIN_APPS.md) | installed app journey |
 | [C23_COMMONS_QUICKSTART.md](./C23_COMMONS_QUICKSTART.md) | publish and use a C23 static-library package |
 | [P2P_SOURCE_HOSTING.md](./P2P_SOURCE_HOSTING.md) | source swarm as an application protocol |
 | [ZVCS.md](./ZVCS.md) | in-binary content-addressed version control |

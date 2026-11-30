@@ -349,9 +349,12 @@ repeat each value exactly:
 No binding refuses `attest_binding_missing`. A zero or empty expectation is
 never a wildcard.
 
-A signed FAIL record (nonzero `exit_code`) still blocks fallback without a
-binding, because there is no receipt for a failed worker. It can only deny
-reuse, never grant it.
+A v2 FAIL signed by the pinned verifier and matching the expected inputs
+blocks fallback before receipt-binding checks. The producer can bind it to a root-written
+failure receipt (§6a); this admission ordering can only deny reuse, never
+grant it.
+
+<!-- claim: symbol-present va_signed_inputs tools/dev/verify_attest.c # signed expected-input checks precede FAIL handling -->
 
 The target is donor evidence. `argv_norm` normalizes the target, so donors in
 other epochs share one store key. The stored `deps.d` names the donor's

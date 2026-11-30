@@ -60,8 +60,10 @@ puts keys, addresses, grants, endpoints, paths, memos, or secrets in chat.
 
 Do not create a plan, reserve funds, or broadcast while any item is false:
 
-1. `docs/agent/HANDOFF.md` no longer says to stop the mainnet transaction lab, and
-   every acceptance fact listed there is closed with current evidence.
+1. The owner explicitly authorizes the intended live campaign and each exact
+   spend. Verify all applicable operational acceptance conditions with current
+   evidence. [HANDOFF.md](../agent/HANDOFF.md) is guidance for checking state;
+   silence or an absent stop notice is not clearance.
 2. The installed dev binary identifies the source being reviewed; the node's
    typed `status` and `dumpstate reducer_frontier` reads are current.
 3. `make custody-status ARGS='--broker-dir=<owner-private-absolute-dir>

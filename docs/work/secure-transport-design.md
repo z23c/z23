@@ -1,10 +1,16 @@
 # Secure P2P Transport for z23 — protocol reference
 
+The phase and rollout discussion below is historical design context; consult
+the linked implementation and tests for supported behavior.
+
+<!-- claim: symbol-present zcl_ed25519_sign core/modules/crypto/include/crypto/ed25519.h # available signing API -->
+<!-- claim: symbol-present consensus.db engine/modules/storage/src/progress_store.c # current kernel store -->
+
 This is the protocol contract for the Noise-encrypted transport
 (`core/modules/net/src/noise_transport.c`, `core/modules/noise/src/noise_handshake.c`), which is
 implemented and armed as INITIATOR in `core/modules/net/src/net.c` / torn down in
 `core/modules/net/src/connman.c`, default OFF pending rollout (see [`os/A4-noise-transport-p1.md`](./os/A4-noise-transport-p1.md)
-for rollout status). No consensus code is touched by this transport; the
+for the implementation and parity tests). No consensus code is touched by this transport; the
 parity firewall below is the invariant that keeps it that way.
 
 ## 1. Overview & goals
@@ -40,9 +46,9 @@ Non-goals:
   ellswift encoding, no garbage/decoy padding in v1 — deferred to an optional
   Phase, §12). We are adding confidentiality/integrity to an already-versioned
   protocol between consenting peers, not evading DPI on the open internet.
-- No PKI, no certificates, no signing. The tree has **no X25519/Ed25519 signing
-  primitive** (`core/modules/crypto/include/crypto/ed25519.h` is verify-only), so
-  authentication MUST be by DH (Noise implicit auth), never by signature.
+- No PKI, certificates, or signatures in this transport design. The tree's
+  Ed25519 API includes signing, but this protocol uses DH (Noise implicit
+  authentication), not signatures, for its handshake.
 - No metadata protection (packet timing/size/graph) against a global observer.
 - No protection against malicious-but-authenticated peers (bad blocks, spam,
   bad tips) — that stays the job of consensus validation and peer scoring.
@@ -411,7 +417,7 @@ What Noise does NOT protect against (must not be oversold):
 ## 9. Consensus-parity confirmation
 
 Grounded in code:
-- Consensus validity is defined by the eight reducer stages reading `progress.kv`
+- The eight reducer stages use the kernel store `consensus.db`
   (`docs/node/HOW_THE_NODE_WORKS.md`), driven by `reducer_frontier.c` — they consume
   already-deserialized, already-stored block/tx data, never live socket bytes.
 - `g_msg_dispatch` (`msgprocessor.c`) keys purely on the 12-byte command string

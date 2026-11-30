@@ -5560,8 +5560,7 @@ static int nc_main_standalone_preflight(const char *root_word,
     return NC_MAIN_CONTINUE;
 }
 
-/* help, search, describe and schema render their documents without a handler;
- * wiki and read are ordinary handler-backed leaves of the same branch. */
+/* These four catalog readers render directly; other leaves use handlers. */
 static bool nc_discover_renders_directly(const struct zcl_command_spec *spec)
 {
     return spec->layer == ZCL_COMMAND_LAYER_DISCOVER &&

@@ -6,23 +6,20 @@ also want it to take part in the C23 software commons.
 
 ## 1. Joining the blockchain P2P network — nothing to run
 
-There is no join command for the chain, no registration, no invitation, and
-nobody who can approve or refuse you. A node that starts is on the network.
-Peer discovery is automatic and is described in
+Starting a node attempts peer discovery automatically. Check
+`z23 core network status` for actual connections. See
 [`GETTING_STARTED.md`](GETTING_STARTED.md#syncing-to-the-chain-tip); the short
 version is:
 
 - The binary carries a small set of compiled-in seed addresses. It puts them
   in its address manager at boot, dials them, and from then on learns peers by
-  gossip from whoever answers. Peers that are not in the compiled list show up
-  in the peer set within a couple of minutes.
+  gossip from peers that answer.
 - **No DNS seeder is used — ever.** The node resolves no hostnames for peer
   discovery and relies on no certificate authority. `dns_seeds=0` in the
   `[net] bootstrap sources:` line the node prints on first boot is the
   deliberate, permanent value, not a misconfiguration.
 - `.onion` directory seeds are the second bootstrap channel, used only on a
-  build that links the real Tor fork (`make tor-full`) and is started with
-  `-tor`.
+  full-Tor build with Tor enabled; it is enabled by default.
 - `-addnode=HOST:8033` and `~/.config/zclassic23/onion-seeds` let you add
   peers yourself. Neither is required.
 
@@ -47,9 +44,9 @@ choosing when you type nothing:
   bundle stays at height 0 (headers current, nothing applied) until a bundle
   arrives; restarting it with no installable bundle under `bundles/` starts
   the same from-genesis sync.
-- **No inbound reachability** unless you pass `-listen` and your port is
-  actually reachable from outside, or you run the Tor build and publish an
-  onion service. An outbound-only node syncs and relays fine; it just is not
+- **Inbound reachability depends on your network.** Listening is enabled by
+  default; clearnet peers still need a reachable port. A full-Tor node can
+  publish an onion service. An outbound-only node syncs and relays fine; it just is not
   somewhere other people can bootstrap from.
 
 ## 2. Joining the C23 software commons — `z23 join`
@@ -89,7 +86,7 @@ node process, and a second node process on one data directory corrupts it, so
 there is no launcher hidden inside this command.
 
 The unit that [`platform/deploy/setup.sh`](../../platform/deploy/setup.sh) installs is named
-`zclassic23`, so the restart is:
+`z23-node.service`, so the restart is:
 
 ```bash
 systemctl --user restart z23-node

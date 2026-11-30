@@ -2,7 +2,7 @@
 
 # Quality and measurement
 
-Start with [MVP acceptance](MVP.md), its [CI checks](mvp-ci-map.md) and the [read-only live probe](mvp-live-gate.md).
+Start with [MVP acceptance](MVP.md).
 
 | Task | References |
 |---|---|

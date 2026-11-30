@@ -101,11 +101,12 @@ commit can never collide even if their raw bytes happen to match
 | `VCS_TAG_ANCHOR` | `0x25` | reserved for a later wave (anchor binding) |
 
 Tag values are **permanent**: once assigned, a tag is never reused for a
-different object kind — that is what makes the object store's addressing
-collision-proof by construction rather than by convention.
+different object kind; the address binds the kind as well as the content.
 
-Every object read **recomputes** the hash and rejects a mismatch
-(`vcs_object_get()`); ZVCS never accepts a stored hash without re-deriving it.
+`vcs_object_get()` recomputes the tagged content hash and rejects a mismatch.
+Raw addressed reads do not perform that check; their owner must rederive the
+appropriate address before accepting bytes. Manifest addresses use the
+structural `tree_hash`, which their reader verifies separately.
 The same "recompute, never assume" discipline used elsewhere in this codebase
 (`seal_kv`, the sealed `core/MANIFEST.sha3`).
 
@@ -290,8 +291,10 @@ and ZVCS: `vcs_devloop_anchor_cycle()`, called from
 digest the verified cycle actually produced. A historical/reserved phase name
 such as `resident_commit` or `transactional_reload` is not, by itself, proof
 that a runtime generation was published. During current Phase-0 containment,
-the public watcher and change surfaces verify/check only; apply, hot-swap,
-reload, stage, generation relinking, and deploy-dev entry points fail closed.
+the public watcher is verify/check only; `dev.change.apply`, generation
+relinking, and deploy-dev entry points refuse publication. The separately gated module hot-swap
+path and owner-controlled `dev.generation.activate` transaction have their
+own conditions; see [HOTSWAP.md](../dev/HOTSWAP.md).
 
 This call site is **fail-open by design**, stated directly in the header
 comment: a ZVCS failure here must never fail the dev cycle or crash the

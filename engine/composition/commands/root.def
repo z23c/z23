@@ -134,6 +134,27 @@ ZCL_COMMAND_READY_READ(
     zcl_native_handle_discover_wiki)
 
 ZCL_COMMAND_READY_READ(
+    "discover.docs", "discover", "",
+    "Find documentation pages by their content",
+    "Rank up to three current wiki-visible Markdown pages using ASCII words. "
+    "Reads bounded local files on each call, with no node or persistent index. "
+    "Reports incomplete scans explicitly. Historical archive and experiment "
+    "topics are excluded. Use discover.read to read a result; docsdir selects "
+    "a documentation root instead of checkout or installed docs.",
+    ZCL_COMMAND_EXTENDED_LIST_BUDGET,
+    "docs,documentation,search,find,page,guide,manual", "zcl.discover.docs_input.v1",
+    "zcl.docs_search.v1", "query,docsdir", "query",
+    "z23 discover docs \"wallet recovery\"",
+    ZCL_COMMAND_LAYER_DISCOVER, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE,
+    ZCL_COMMAND_TRAIT_DETERMINISTIC | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE,
+    zcl_native_handle_discover_docs)
+
+ZCL_COMMAND_READY_READ(
     "discover.read", "discover", "",
     "Read one docs page in bounded UTF-8-safe chunks",
     "One Markdown page under docs/, or a .c, .h, .def, .sh or .md source file "

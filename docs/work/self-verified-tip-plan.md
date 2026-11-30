@@ -25,7 +25,7 @@
 This is the canonical statement of the **sovereign cure** design that
 [`FRAMEWORK.md`](../commons/FRAMEWORK.md) §0 names. It is the same design referenced
 by [`FORWARD_PLAN.md`](./FORWARD_PLAN.md) #1 (sovereign cure) and
-[`never-stuck-plan.md`](./never-stuck-plan.md).
+[`never-stuck-plan.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/work/never-stuck-plan.md).
 
 ---
 
@@ -74,7 +74,7 @@ names as "a second write path," "authoritative chain state in RAM," or a
   `chain_tip` to `coins_best = coins_applied_height − 1`), so a copy boots
   without the pre-fold sapling FATAL. Minting (`-mint-anchor`,
   `engine/composition/src/boot_mint_anchor.c:62`) is also live — see
-  [`refold-fold-rate-bottlenecks.md`](./refold-fold-rate-bottlenecks.md).
+  [archived fold-rate analysis](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/archive/work/refold-fold-rate-bottlenecks.md).
 - A transient `internal_error` is retriable, not terminal, on both the
   script-validate and proof-validate paths: the heal deletes the stale
   `script_validate_log`/`proof_validate_log` rows in the same transaction,
@@ -90,7 +90,7 @@ names as "a second write path," "authoritative chain state in RAM," or a
   `pprev`-walk in `active_chain_fill_window`
   (`core/modules/validation/src/chainstate.c:350-391`, via
   `reducer_extend_window_to_candidate`), ~76% of refold CPU (measured —
-  `docs/work/refold-fold-rate-bottlenecks.md`). Build a **refold-gated** fast
+  [historical fold-rate analysis](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/archive/work/refold-fold-rate-bottlenecks.md)). Build a **refold-gated** fast
   path: under refold, fill the window from coins state / a cached pointer;
   under normal boot, keep the conservative iteration so the boot path stays
   byte-identical (no hot-loop indirection; clear ownership). The `coins_ram`
@@ -118,7 +118,7 @@ names as "a second write path," "authoritative chain state in RAM," or a
      re-grep both before editing).
   3. **Delete the borrow** — remove the `coins_kv` seed copy
      (`utxo_recovery_restore.c:369`) and the ~9k-LOC carve in dependency
-     order (see [`ladder-carve-audit.md`](./ladder-carve-audit.md) for the
+     order (see [`ladder-carve-audit.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/work/ladder-carve-audit.md) for the
      per-file consumer graph and phasing).
 - **9-caller caution:** `tip_finalize_stage_seed_anchor` has 9 production
   callers. KEEP the consensus-critical ones

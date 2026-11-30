@@ -1,13 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * The native agent API surface contract: the typed command registry is the
- * only agent interface, every documented leaf resolves, the discovery and
- * schema surfaces stay in step with the handlers, and the docs that describe
- * them stay accurate.
- *
- * One long check that asserts on the TEXT of the registry sources, the
- * controllers behind them, and docs/agent/AGENT_API.md, so a leaf that is renamed,
- * dropped, or left undocumented fails here. */
+ * only agent interface; registry and controller source checks keep the
+ * discovery and schema surfaces in step with their handlers. */
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -72,7 +67,6 @@ int t_native_agent_api_contract(void)
     char *diag_catalog_buf = NULL;
     char *api_buf = NULL;
     char *api_status_buf = NULL;
-    char *agent_doc_buf = NULL;
     TEST("zclassic23 binary exposes native API and agent commands") {
         char main_path[PATH_MAX];
         char event_path[PATH_MAX];
@@ -104,7 +98,6 @@ int t_native_agent_api_contract(void)
         char diag_catalog_path[PATH_MAX];
         char api_path[PATH_MAX];
         char api_status_path[PATH_MAX];
-        char agent_doc_path[PATH_MAX];
         ASSERT(repo_path(main_path, sizeof(main_path), "engine/entry/main.c") == 0);
         ASSERT(repo_path(event_path, sizeof(event_path),
                          "engine/controllers/src/event_controller.c") == 0);
@@ -192,8 +185,6 @@ int t_native_agent_api_contract(void)
                == 0);
         ASSERT(repo_path(api_status_path, sizeof(api_status_path),
                          "engine/controllers/src/api_controller_status.c") == 0);
-        ASSERT(repo_path(agent_doc_path, sizeof(agent_doc_path),
-                         "docs/agent/AGENT_API.md") == 0);
         ASSERT(read_entire_file(main_path, &main_buf) == 0);
         /* The node entry point spans main.c, main_cli_modes.c,
          * main_cli_dispatch.c (cli_main's flag parsing), cli_compare_runtime.c
@@ -339,7 +330,6 @@ int t_native_agent_api_contract(void)
         ASSERT(read_entire_file(diag_catalog_path, &diag_catalog_buf) == 0);
         ASSERT(read_entire_file(api_path, &api_buf) == 0);
         ASSERT(read_entire_file(api_status_path, &api_status_buf) == 0);
-        ASSERT(read_entire_file(agent_doc_path, &agent_doc_buf) == 0);
         ASSERT(strstr(main_buf,
                       "Agent/operator API commands (from agent_contracts.def)")
                != NULL);
@@ -1114,162 +1104,6 @@ int t_native_agent_api_contract(void)
         ASSERT(strstr(agent_contracts_def_buf, "z23 proofbundle")
                != NULL);
         ASSERT(strstr(api_buf, "\"compat_command\"") == NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 agentbuild") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 anchorstatus") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.anchor_mint_status.v1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 proofbundle") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.operator_proof_bundle.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 app protocols") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "zcl.application_protocols.index.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 servicecatalog") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.service_catalog.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.service_contract.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 ops lanes") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_lanes.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 agentliveness") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_liveness.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "agent_contracts.def") != NULL);
-        ASSERT(strstr(agent_doc_buf, "g_cli_static_agent_routes") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "agent_push_contract_command_json()` for "
-                      "registry-owned commands")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "probe_params_json") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "tools/scripts/lane_health.sh --json")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "Do not add a second\nallowlist") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 ops debug dash mirror") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_runtime_services.v1")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "configured boot intent") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_readiness.v1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.height_contract.v1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.mirror_status.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.operator_latch.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "zcl.condition_engine_summary.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "suppressed_by_mirror_contract") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "z23 ops state --subsystem=condition_engine") != NULL);
-        ASSERT(strstr(agent_doc_buf, "chain_serving_ready") != NULL);
-        ASSERT(strstr(agent_doc_buf, "index_projection_ready") != NULL);
-        ASSERT(strstr(agent_doc_buf, "readiness_status") != NULL);
-        ASSERT(strstr(agent_doc_buf, "readiness_next_action") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 agentinterface") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 status") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "operator-gated real-money first check") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 agentops") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_ops.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 ops diagnose") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_diagnose.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "zcl.agent_runtime_availability.v3") != NULL);
-        ASSERT(strstr(agent_doc_buf, "effective_runtime_reachable") != NULL);
-        ASSERT(strstr(agent_doc_buf, "effective_runtime_scope") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "`build/bin/zclassic-cli` as\n"
-                      "a z23 status oracle") != NULL);
-        ASSERT(strstr(agent_doc_buf, "`build/bin/zcl-rpc getblockcount`")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "`build/bin/zclassic-cli -rpcport=18232 getblockcount`")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "false \"z23 is behind\"\n"
-                      "diagnosis") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "unsupported_method_not_found") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 ops statecatalog") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.state_catalog.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 ops timeline") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.timeline.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "no_jq_required=true") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 agentdeployguard") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "z23 agentdeployguard deploy-dev")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "process exit status") != NULL);
-        ASSERT(strstr(agent_doc_buf, "JSON `exit_code`") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "Scripts therefore do not need\n`jq`") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make check-agent-cli") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "hermetic executable regression") != NULL);
-        ASSERT(strstr(agent_doc_buf, "target_lane_name=\"dev\"") != NULL);
-        ASSERT(strstr(agent_doc_buf, "target_lane_name=\"canonical\"")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "z23 agentdeployguard -operator-lane=dev deploy")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "No Python is required") != NULL);
-        ASSERT(strstr(agent_doc_buf, "docs/agent/AGENT_ARCHITECTURE.md") != NULL);
-        /* The doc leads with native no-build probes. */
-        ASSERT(strstr(agent_doc_buf, "prefer native commands like "
-                                     "`z23 status`") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make agent-dev-status") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make agent-doctor") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 agentdevstatus") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_dev_status.v2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "deploy_blocker") != NULL);
-        ASSERT(strstr(agent_doc_buf, "auto_reindex_stale_candidate")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "make agent-stage-dev") != NULL);
-        /* The doc teaches native command examples. */
-        ASSERT(strstr(agent_doc_buf, "build/bin/z23 status")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "build/bin/z23 discover help")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "make agent-loop") != NULL);
-        ASSERT(strstr(agent_doc_buf, "ZCL_AGENT_LOOP_BIN=1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "ZCL_AGENT_LOOP_DEPLOY=stage|dev") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make build-only") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make fast-rebuild") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make dev-bin") != NULL);
-        ASSERT(strstr(agent_doc_buf, "build/bin/z23-dev") != NULL);
-        ASSERT(strstr(agent_doc_buf, "ZCL_DEV_HOT_OPT=-O2") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make t-fast ONLY=<group>") != NULL);
-        ASSERT(strstr(agent_doc_buf, "ZCL_FAST_CACHE=0") != NULL);
-        ASSERT(strstr(agent_doc_buf, "ZCL_FAST_CACHE_RESET=1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make ci-reproducible") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "zcl.operator_deployment_safety.v1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "automation_restart_ok") != NULL);
-        ASSERT(strstr(agent_doc_buf, "automation_deploy_ok") != NULL);
-        ASSERT(strstr(agent_doc_buf, "operator_lane_name") != NULL);
-        ASSERT(strstr(agent_doc_buf, "preferred_deploy_target") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "Runtime generation publication is Phase-0 contained")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.agent_dev_deploy.v1") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "requires_operator_confirmation") != NULL);
-        ASSERT(strstr(agent_doc_buf, "safe_default_action") != NULL);
-        ASSERT(strstr(agent_doc_buf, "tools/deploy_guard.sh canonical-deploy")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "ZCL_DEPLOY_ALLOW_CANONICAL=1")
-               != NULL);
-        ASSERT(strstr(agent_doc_buf, "make deploy-dev") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 ops state") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 ops logs") != NULL);
-        ASSERT(strstr(agent_doc_buf, "z23 core storage query") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make pre-push-ci") != NULL);
-        ASSERT(strstr(agent_doc_buf, "ZCL_FAST_LIVE=0") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make install-quality-linger") != NULL);
-        ASSERT(strstr(agent_doc_buf, "make quality-linger-status") != NULL);
-        ASSERT(strstr(agent_doc_buf, "background_quality_status") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "zcl.background_quality_runtime.v1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "zcl.background_quality_lane.v1") != NULL);
-        ASSERT(strstr(agent_doc_buf, "source_id_freshness") != NULL);
-        ASSERT(strstr(agent_doc_buf, "background_quality_stale") != NULL);
-        ASSERT(strstr(agent_doc_buf,
-                      "Keep operator logic in typed native `z23` commands")
-               != NULL);
         PASS();
     } _test_next:;
     free(main_buf);
@@ -1302,7 +1136,6 @@ int t_native_agent_api_contract(void)
     free(diag_catalog_buf);
     free(api_buf);
     free(api_status_buf);
-    free(agent_doc_buf);
     return failures;
 }
 

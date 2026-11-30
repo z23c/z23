@@ -34,10 +34,10 @@ shield/private/unshield sequence are in the
 - The notebook never stores addresses, endpoints, datadir paths, grant tokens,
   private keys, recovery words, memos, or swap secrets. A mainnet txid is public
   and may be recorded after broadcast.
-- `docs/agent/HANDOFF.md` is the current operational authority. Do not start while
-  it says to stop the mainnet transaction lab; when it clears the
-  infrastructure stop, the live identity-bound custody checks and the exact
-  per-transaction owner approval are still required.
+- The owner must explicitly authorize the live campaign and each exact spend.
+  Recheck operational acceptance and identity-bound custody evidence;
+  [HANDOFF.md](../agent/HANDOFF.md) is a guide to checking state, and the
+  absence of a stop notice does not grant clearance.
 
 ## Evidence vocabulary
 

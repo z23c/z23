@@ -34,8 +34,8 @@ Stages are strictly **monotonic**. The advance API enforces:
 | `CRYPTO_READY` | ECC initialized. SHA-256 + field-arithmetic self-tests passed. `main_state_init` complete. `g_state.chain_active` initialized. Activation controller registered. |
 | `DB_OPEN` | `node.db` opened. Schema migrations applied. DB worker thread started (or fallback to direct SQLite). |
 | `WALLET_LOADED` | `wallet_keys` read (STATE C invariant). Canary self-test OK. STATE D/E/F abort paths not triggered. |
-| `BLOCK_INDEX_LOADED` | `block_index` loaded from LevelDB. `g_state.chain_active` populated with stored tip. |
-| `CHAIN_TIP_RESOLVED` | Reducer activation complete. CSR consistent. Coins.db tip equals or trails block_index tip per the [coins-before-block-index ordering invariant](#coins-vs-block-index-ordering). |
+| `BLOCK_INDEX_LOADED` | Index data loaded through the selected cache/ladder or legacy-import path. |
+| `CHAIN_TIP_RESOLVED` | Reducer activated and the selected tip reconciled with kernel state; see [storage authority](#coins-vs-block-index-ordering). |
 | `NETWORK_READY` | Connman initialized. Peer manager ready. Listeners not yet bound. |
 | `SERVICES_RUNNING` | Background services started: disk_monitor, ibd_throttle, db_maintenance, wallet_backup, sync_watchdog. |
 | `READY` | HTTPS + RPC + (optional) Tor onion listening. The node accepts external requests. |
@@ -81,67 +81,54 @@ logs as a WARN forward-jump — expected for that one-shot producer.
 
 ## Coins vs block-index ordering
 
-> coins.db must commit before LevelDB block_index fsync
+The reducer's authoritative coins, anchors, nullifiers and stage journals
+live in SQLite `consensus.db`; `progress.kv` is a projection, with a legacy
+migration path. Boot loads the SQLite block-index cache and durable
+ladder/sidecar data through its selected load/repair path. Legacy LevelDB
+imports remain a separate supported path.
 
-The chain advance path is ordered so a kill -9 between (7) coins commit
-and (8) block_index fsync leaves the system forward-recoverable:
+The `node.db` SQLite coins view has its own integrity and recovery checks
+below. Do not infer cross-database atomicity from the old description of
+`coins.db` committing before a LevelDB fsync. Advance
+`BOOT_STAGE_BLOCK_INDEX_LOADED` after its index load and
+`BOOT_STAGE_CHAIN_TIP_RESOLVED` after kernel/tip reconciliation.
 
-- coins.db at N+1, block_index at N → boot detects drift, replays
-  block_index forward.
-- block_index at N+1, coins.db at N → unreachable by construction.
-
-`utxo_recovery_service` runs at boot to forward-step coins.db if it
-trails block_index. `chain_state_validator` cross-checks the two and
-auto-rewinds when feasible.
-
-When wiring `BOOT_STAGE_BLOCK_INDEX_LOADED` and
-`BOOT_STAGE_CHAIN_TIP_RESOLVED`, the advance must happen
-**after** the coins/block-index reconciliation, never before.
+<!-- claim: symbol-present coins_kv engine/modules/storage/src/progress_store.c # authoritative kernel storage -->
 
 ---
 
 ## Coins integrity gate and the stale-anchor self-heal
 
-`coins_view_sqlite_open` runs `coins_view_sqlite_check_tip_consistency`
-during `DB_OPEN`. It catches the dangerous class "UTXO writes landed but
-the tip pointer didn't" (crash mid-flush), which could double-spend on
-restart. Its verdict (`true` = consistent/healed, `false` = halt) gates
-boot at `engine/composition/src/boot.c` — a `false` is FATAL.
+`coins_view_sqlite_open` checks the separate `node.db` coins view with
+`coins_view_sqlite_check_tip_consistency`. The reducer's kernel authority
+remains in `consensus.db`.
 
-The gate's branches, in order, when `max_utxo_height > resolved_tip`:
+When kernel `coins_kv` authority is proven, the checker bypasses the legacy
+scan. An unresolved existing legacy tip hash defers to block-index loading.
+For legacy rows above a resolved tip, the bounded paths are:
 
-1. **`max == tip+1`, ≤32 rows above tip** → bounded auto-rewind
-   (`coins_rewind_above_tip`): delete the overshoot rows. The
-   crash-mid-flush shape.
-2. **`tip > 1,000,000` and gap > 1000** → continue (historical
-   coins-lag-headers; the node serves degraded and reconciles forward).
-   Load-bearing for normal boots — do not narrow it without proving no
-   legitimate lag boot regresses.
-3. **Stale-anchor self-heal** (`coins_reconcile_stale_anchor`, the §3
-   wedge: anchor pointer reset far below the real frontier, e.g. height
-   200 while `utxos` holds millions of rows). This heals **only under
-   cryptographic proof** — a stored height-stamped SHA3 commitment
-   (`utxo_sha3`) recomputed over the live `utxos` table must match
-   (hash+count) before the anchor is re-pointed. A blind "advance the
-   anchor to the highest cursor" heal is consensus-**unsafe**: the tip
-   cursors are non-independent promotion stamps, `MAX(utxos.height)`
-   cannot see a dropped spend, and `height→hash` can name an orphan
-   sibling. So every unproven shape (no commitment, count/hash mismatch,
-   commitment below the live frontier, unresolvable anchor) **returns
-   false → the strict FATAL is preserved**. No UTXO is ever deleted here.
-4. Otherwise → strict FATAL (`DB_ERR_TIP_MISMATCH`).
+1. A single-block overshoot can rewind within `COINS_AUTO_REWIND_MAX_ROWS`;
+   failure returns false immediately.
+2. Historical coins lag can defer to block-index/anchor reconciliation.
+3. A stale anchor can reconcile only against a stored height-stamped SHA3
+   commitment strictly above the stale tip, with exact live UTXO hash and
+   count, a resolvable anchor and no rows above the committed frontier.
+   Cursors and `MAX(utxos.height)` do
+   not establish an intact set or exclude a dropped spend.
 
-The self-heal needs a stored `utxo_sha3` commitment to fire. A datadir
-that carries none (the commitment is currently written only at
-snapshot-import) correctly cannot self-heal and FATALs with a clear
-`reconcile refused: no stored utxo_sha3 commitment` reason; recovery is
-then operator-driven: re-derive the coins set (`-reindex-chainstate`,
-which wipes `utxos` and replays every block) or restore the datadir.
+An unproven stale-anchor reconciliation returns false. The normal boot caller
+can attempt guarded legacy repair, then request bounded crash-only re-derivation or park degraded;
+this is not an unconditional process FATAL. Existing reindex requests are
+consumed before opening the view. If the consuming reindex still cannot open
+it, boot parks instead of repeatedly rearming recovery.
+The separate replay-pending path preserves state and returns false when the
+view cannot open.
 
-> Follow-ups for full auto-heal: (a) persist `utxo_sha3` at finalized-tip
-> checkpoints so a recurring wedge self-heals; (b) `-reindex-chainstate`
-> currently runs *after* this gate, so a torn anchor FATALs before the
-> rebuild can run.
+Follow [RUNBOOK.md](RUNBOOK.md) for copy-first diagnosis. These implementation
+paths grant no authority to manually reindex or alter a canonical datadir.
+
+<!-- claim: symbol-present coins_reconcile_stale_anchor engine/modules/storage/src/coins_view_sqlite.c # cryptographically bound legacy-view reconciliation -->
+<!-- claim: symbol-present boot_coins_open_view_or_gate engine/composition/src/boot.c # bounded caller recovery differs from checker refusal -->
 
 ---
 

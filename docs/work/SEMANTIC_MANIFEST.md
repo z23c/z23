@@ -448,19 +448,9 @@ the fixture manifests and prints the golden vector.
 
 ## Cost and value
 
-- **Cost.** The sensor is an extra pass: 1.2 to 1.6 times a stock clang
-  `-fsyntax-only` parse (about 42 to 176 ms p50 per TU), about 0.5 to 0.6 times
-  the gcc dev compile of a mid or large TU, and 2 times on a tiny TU where
-  process and libclang startup dominate. It adds latency unless its hint
-  nominates reuse that a later exact check accepts.
-- **Structure value.** The manifest localizes a real edit to named functions
-  (about 5% of main-file definitions move per commit), names the header
-  layout, declaration or macro records that fan out to includers, and
-  separates a comment-only change (hint root equal, exact root different)
-  from a semantic one, which a content hash cannot do.
-- **Consumer.** A latency gain comes only from a consumer that uses a
-  hint-root match to nominate reuse and accepts on the exact root or a
-  stronger equivalence check; see "The facts consumer".
+The sensor is a second parse. Its hint can nominate reuse, but acceptance
+requires the exact root or a stronger equivalence check; narrowed plans are
+feedback only. The [historical measurements](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/SEMANTIC_MANIFEST.md#cost-and-value) are not current-candidate performance evidence.
 
 ## Facts extension and its producer
 
@@ -884,49 +874,11 @@ lexing and typing alone: a first version read `__STDC_VERSION__` and
 `sizeof`, which `-D__STDC_VERSION__=202311L`, `-U__STDC_VERSION__`, an
 `-include` file that undefines it, and `-Dsizeof(x)=2` each made lie.
 
-Four review rounds each found a gap between the scan's own lexer and
-clang's (trigraphs, digit separators, macros that lie about the language,
-raw strings), so the scan no longer lexes: which words are live comes
-from `clang_tokenize` under the TU's language options
-(`tools/sensors/clang_manifest_tokens.c`), and the digit separator
-measurement is gone. A probe after a raw string holding `" /*` (under
-`-std=gnu23`, with no `-std`, with `-fraw-string-literals`, with each
-prefix, and across lines) and one after a `#warning` line holding `/*`
-recorded nothing before; each is a case in the same test file.
-
-Six review rounds in a row found a way for the scan to hide a live
-probe, so it now records every occurrence the floor above finds unless
-clang's tokens show it is none. Ten cases recorded nothing before, and
-each is in the same test file: a probe after a skipped `#error`, `%:error`
-or `#warning` line holding `/*` and after a skipped `#include <a/*>`
-(the header name and text rules applied inside skipped groups, which clang
-raw-lexes, so `/*` opened a comment that hid live lines); an `#embed` after
-such a skipped line; a word split by a splice with a form feed before its
-newline, by a lone `\r`, or by `\n\r`; `CAT(__has_, include)("opt.h")`;
-and a `__has_embed` after `HI(<nope.h/*>)` where `HI` aliases
-`__has_include`. A lone `__has_embed` is the control case. Every
-conditional record with no claim now reaches every changed path. With
-every occurrence in a skipped group recorded, 4 TUs of a 50-TU sample of
-the repository gained one (the `#ifdef __has_include` inside the skipped
-`#ifdef __USE_GNU` group of glibc's unistd_ext header); dropping the
-skipped groups, as argued above, brings that to 0 of 50, and the spawn TU's
-LOOKUPS are unchanged. Three more cases pin the range boundary: an
-`#elif __has_include` right after a skipped group (inside clang's merged
-range when it is false), a probe on the line after the `#else` that ends
-one, and a probe after a skipped group nested in a live one. The session
-test's spellings that cannot be replayed moved from `#if 0` into live
-lines or `#define` bodies, and a skipped group holding them now keeps its
-TU warm.
-
-Review round 7 found two ways the skipped-group drop lost a live probe,
-each now a case in the probe test file: a header the TU includes twice
-whose first entry skips the probe's group and whose second does not (the
-ranges came from one entry and were applied to both), and an `#if` or a
-merged-range `#elif` whose condition a block comment carries past the
-line's first newline (the kept line ended at that newline). Entries are
-counted from inclusion directives rather than `clang_getInclusions`,
-which under a preamble misses a file entered again after it. The sample
-stays at 0 of 50 and the spawn TU's LOOKUPS are unchanged.
+The scanner derives live tokens from `clang_tokenize` under the TU's
+language options (`tools/sensors/clang_manifest_tokens.c`). The probe
+and session tests cover raw strings, skipped-range boundaries, repeated
+header entries and conditions spanning lines; the conservative occurrence
+and skipped-group rules above remain the contract.
 
 ### Darwin producer identity
 
@@ -1672,37 +1624,10 @@ plan: the same groups, dimensions and rendered JSON. Only comment and
 whitespace edits inside the main file may narrow, and they must leave every
 fact unchanged.
 
-| case | edit | facts evidence | verdict |
-|---|---|---|---|
-| (a) | `struct fx_pair` gains a field in the public header | LAYOUTS changes | `layout-changed`; the header among the changed files, first or last, is `not-c-source` |
-| (a) | a header field's type changes, the layout does not | LAYOUTS changes | `layout-changed` |
-| (b) | body of `FX_SCALE`, which `fx_helper` expands | MACROS changes; `fx_helper` refs `m:<header>:FX_SCALE` | `macro-changed` |
-| (c) | `typedef int fx_num` becomes `long`; the header gains a prototype | DECLS changes | `declaration-changed` |
-| (d) | a new `fx.h` beside the source shadows the `-I` one | LOOKUPS changes | `include-resolution-changed`; a stale after manifest (the shadow created after the parse) is `after-stale` |
-| (d) | `"fx.h"` becomes `<fx.h>` | LOOKUPS changes | `include-resolution-changed` |
-| (d) | a search dir is prepended to argv | IDENTITY changes | `identity-changed` |
-| (e) | producer digest forged, zeroed or different before and after; a sensor one byte different | FACTS | `producer-changed`, `producer-unknown` |
-| (e) | a sensor source or a file it includes is among the changed files | none needed | `producer-source-changed` |
-| (g) | `__attribute__((constructor))`, `((weak))` or `((visibility("hidden")))` on a definition | FILES only; the head text changes | `function-head-changed` |
-| (g) | `[[gnu::cold]]` before a definition | the attribute lies before the definition's span | `file-scope-changed` |
-| (h) | a seed resolves to no FUNCTIONS record (test fault) | none | `seed-unresolved` |
-| (f) | comment in a function, whitespace reflow of a function and its head | FILES and SPANS only | narrowed, seeding only `fx_where`, which expands `__LINE__` below the edit (rule 11) |
-| (f) | comment in the public header | FILES only | `facts-changed-outside-seeds`: an included file's digest changed outside the changed functions, so it falls back although no fact changed (conservative) |
-| (i) | `fx_other`'s body gains `0 * __COUNTER__` | FUNCTIONS; the body expands `__COUNTER__` | `position-dependent` (rule 11) |
-
-The tests reject each of these mutants of `tools/dev/devloop_facts.c`:
-
-| mutant | result |
-|---|---|
-| rule 9 always passes | stale-shadow case narrows; test fails |
-| producer compare removed | a different producer narrows; test fails |
-| zero-producer check removed | an unnamed producer narrows; test fails |
-| section rule removed | the five section-changed cases still fall back, via rule 8; reason assertions fail |
-| section rule and rule 8 removed | all six header-side cases (a to d and the header comment) narrow; test fails |
-| `.c` check applied to the first changed file only | a header listed after a `.c` still falls back, as `no-manifest`; reason assertion fails |
-
-The section rule and rule 8 are each enough on their own to stop a narrowing
-after a header-side edit.
+The fixture and mutant cases cover identity and producer drift, layout,
+macro and declaration changes, include shadows, changed function heads,
+position-dependent code and the exact fallback reasons. The full case
+tables are in the [published record](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/SEMANTIC_MANIFEST.md#falsification).
 
 ### Falsification of the consumer
 
@@ -1719,90 +1644,23 @@ header that no other rule reaches is affected compile only (`debug-position`);
 a reader that reaches only a bare prototype whose declaration moved is
 compile only too (`position`; a moved declaration with a body still folds
 in as `code-moved`, fully affected, since its own span carries the code).
-The table names the TUs with a test obligation.
-Read as facts revision 2 on either side, the gline0 reader the table leaves
-unaffected compiles instead (`static-assert-unattributed`), with no test
-obligation.
+With facts revision 2, a reader without recorded assertions may instead
+compile without a test obligation (`static-assert-unattributed`).
 
-| variant | edit | affected TUs | obligations |
-|---|---|---|---|
-| layout | `struct cx_big` gains a field | its two users (one through `cx_big_t`) | narrowed |
-| macro | `CX_CAP` 64 to 65 sizes `cx_big` | the same two | narrowed |
-| cond | `CX_MODE`, tested in one TU's `#if` | that TU (`macro-conditional`) | narrowed |
-| nested | `CX_BASE`, used only in `CX_SCALE`'s body | the TU expanding `CX_SCALE` | narrowed |
-| typedef | `cx_count` becomes `long` | the TU naming it | narrowed |
-| tail | a comment after every declaration | none with a test obligation; all five compile only (`debug-position`: each line table records the header's MD5) | narrowed |
-| top | a comment before every declaration | the four TUs whose debug positions move (`position`); each reaches only a bare header prototype, so each joins the compile set with no test obligation | narrowed |
-| signature | `cx_sum`'s parameter type, header and definer | the definer and its callers | narrowed |
-| static | a static's body; another TU has a same-name static | its TU; seeds the static and its caller | narrowed |
-| address | a body whose address another TU takes | its TU | `address-taken` |
-| shadowed | a byte-identical header beside the TUs | all five (`include-resolution-change`) | narrowed, every TU broadened (the include graph keeps the quoted include no depfile lists as an edge, so it is complete) |
-| drift | a flag every TU compiles with, and a tail comment | all five (`identity-drift`) | narrowed, every TU broadened |
-| local | `CX_PAD` sizes a struct named only inside `cx_sum` | the definer; seeds `cx_sum` | narrowed |
-| makefile | a makefile no compile records reading | all five (`build-input-changed`) | `build-input-changed`, whole catalog |
-| tool | the makefile, and every compile gains a flag | all five (`identity-drift`) | `identity-drift`, whole catalog |
-| body | `cx_sum`'s body, declared in the header, alone | the definer; seeds `cx_sum` | narrowed |
-| counter | a header function gains a `__COUNTER__` (against a tree where one TU already expands it) | all five (`position-dependent`) | narrowed, every TU broadened |
-| hstatic | a TU stores 6, not 5, in a header's static (against a tree that already has it) | its TU; seeds the setter and the reader | narrowed |
-| alias | `cx_sum`'s body, which an `alias` names too (against a tree with the alias) | the definer | `address-taken` |
-| hasinc | a header only a `__has_include` probes is created | all five (`include-resolution-change`) | narrowed, every TU broadened |
-| hasdel | the same header deleted again (planned against hasinc) | all five | `include-graph-truncated` (the include graph cannot list a deleted input's readers) |
-| cleanup | the body of a `cleanup` handler another function's local names (against a tree with both) | the definer; seeds the handler and the function that runs it | narrowed |
-| unity | `cx_sum`'s body, which another TU compiles by `#include "cx_c.c"` under `#define cx_sum cx_e_sum` (and `cx_hook`, `cx_get`, `cx_tail` as `cx_e_hook`, `cx_e_get`, `cx_e_tail`, so nothing is defined twice) | the definer, and the includer (`header-unattributed`) | narrowed; seeds `cx_sum`, `cx_e_sum` and `cx_use_e` |
-| unity_move | a comment line moves `cx_tail`'s declaration below `cx_get` in the included `cx_c.c` | the definer, and the includer (`position`); the plan reaches both | narrowed |
-| unity2 | `cx_sum`'s body, and a line that moves `cx_sum2` (which returns `__LINE__`, renamed `cx_e_sum2` in the includer) | the definer, and the includer (`header-unattributed`) | narrowed; seeds `cx_sum2`, `cx_e_sum2` and `cx_e_sum` |
-| ctr_unity | `cx_sum`'s body, included by a TU that also expands `__COUNTER__` | the definer, and the includer (`position-dependent`, broadened before any text rule) | narrowed; seeds `cx_sum` and `cx_e_sum` |
-| unity_ab | the bodies of `cx_sum` and `cx_top_a`, both `.c` files included by one TU under renames | `cx_a.c`, `cx_c.c`, and the includer (`header-unattributed`) | narrowed; seeds `cx_e_sum` and `cx_e_top_a`: every changed `.c`, not the first |
-| unity_addr | `cx_sum`'s body, while `cx_d.c` takes the address of `cx_e_hook`, which only the includer defines from `cx_c.c` | the definer, and the includer (`header-unattributed`) | falls back `address-taken` |
-| unity_trunc | as `unity`, with the includer's after manifest cut by a record cap | the definer, and the includer (`truncated`) | falls back, universe incomplete `truncated` |
-| unity_nobefore | as `unity`, with the includer's before manifest withheld | the definer, and the includer (`facts-missing`) | falls back, universe incomplete `facts-missing` |
-| unity_nofacts | the static `cx_twice` in `cx_a.c`, which an includer with no manifest compiles | `cx_a.c`, and the includer (`facts-missing`, from the depfile graph) | falls back, universe incomplete `facts-missing` |
-| unity_add | `cx_sum`'s body, and `cx_e.c` gains its `#include "cx_c.c"` (both requested) | the definer, and the includer (`include-resolution-change`) | falls back `include-resolution-changed` |
-| hinl | the body of the header's `static inline cx_inl`, which `cx_b.c`'s `cx_inl_b` calls (against a tree with both), at `-O1` | all five: every reader defines its own copy (`interface`) | narrowed; seeds `cx_inl` and `cx_inl_b` |
-| hinl0 | the same at `-O0`, where `cx_b.c` emits `cx_inl` out of line | all five (`interface`) | narrowed; seeds `cx_inl` and `cx_inl_b` |
-| hinl_addr | the same, while `cx_d.c` returns `cx_inl`'s address | all five (`interface`) | `address-taken` |
-| gline | a comment line above every declaration of the header, compiled `-g`, while `cx_e.c` names only `struct cx_small` (against a tree with that use) | the four TUs whose named declarations moved (`position`, compile only: each reaches only a bare prototype), and `cx_e.c` (`debug-position`, compile only, not reached by the walk) | narrowed |
-| gline0 | the same at `-g0` | the four (`position`, compile only); `cx_e.c` unaffected | narrowed |
-| lineinl | a comment line above the header's `static inline cx_lineinl`, which expands `__LINE__` (`cx_b.c` calls it) | all five: every reader's own copy's span overlaps the moved region (`code-moved`; its token hash reads the same, since it hashes `__LINE__`'s spelling, not its expansion, so span is what catches this) | narrowed; seeds `cx_lineinl` and `cx_lineinl_b` |
+The fixture variants cover layout, macro, conditional and type changes,
+header shadows, inline and address-taken functions, debug positions, and
+unity builds. Missing or truncated evidence falls back. A narrowed plan
+must reach every changed file and every affected TU except compile-only
+TUs, which the fold must not name; the walk may still reach one from a
+seed another TU adds. The test compares sets, not just counts. The full
+[variant and mutant tables](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/SEMANTIC_MANIFEST.md#falsification-of-the-consumer) retain the historical details.
 
-Each variant is a minimized reproducer of a dependency that a differential
-comparison against cold clang objects found missed. Without the includer
-seeding, `unity_move` and `unity2` miss `cx_e_sum` and `cx_e_top_a`, and
-`unity_addr` narrows with no obligation. `unity_trunc`, `unity_nobefore` and
-`unity_nofacts` pin the incompleteness rule above. `hinl0` (fuzz family F12,
-`F12_header_static_inline_O0`) pins the reader's own copy seeding, and
-`gline` pins a `DW_AT_decl_line` move in a reader the consumer must not call
-unaffected. A narrowed
-plan must reach every changed file and every affected TU but a
-compile-only one, which the fold must not name (the walk may still reach it from a seed another TU adds), checked as sets through test hooks on the files the fold named and
-the files the walk reached. A count check would not do: with a fold that
-drops the affected TUs, `unity2` reaches 3 files where 2 are needed and
-`unity_ab` 3 where 3 are needed, yet both miss `cx_e.c`, and the set check
-fails them. Each is planned against its own before tree, a `p_` variant the
-fixture produces but does not judge.
+A `.c`-only change whose header-declared seed has a reader with withheld
+facts falls back when the depfile graph is absent.
 
-A `.c`-only change whose seed a header declares falls back when the depfile
-graph is absent and a reader's facts are withheld.
-
-Each mutant drops one rule and must leave a table-affected TU unaffected,
-a required seed out or the whole catalog out of scope; the counts are over
-every variant:
-
-| mutant | rule dropped | table-affected TUs or seeds missed |
-|---|---|---|
-| `NO_TYPE_CLOSURE` | typedef and tag edges | 2 |
-| `NO_MACRO_CLOSURE` | macro-body edges | 1 |
-| `NO_POSITION` | header positions, and moved `__LINE__` users on the `.c` path | 6 |
-| `NO_TAG_ALIAS` | `s:N` no longer reaches `s:<path>:N` | 2 |
-| `NO_CODEGEN_CLOSURE` | seeds are the changed functions only | 3 |
-| `NO_OUTSIDER` | TUs that read no changed file never drift; build inputs and probed paths ignored | 22 |
-
-The `__COUNTER__` member rule has no mutant switch; with it disabled by
-hand, the counter variant misses all five TUs and the test fails.
-
-`semantic_facts` holds the `.c` path's rule 11: `fx_where` expands
-`__LINE__` through `FX_WHERE`, and the comment and whitespace edits above it
-must seed it.
+The mutants exercise type, macro, position, tag-alias, code-generation
+and outsider closure. `semantic_facts` also requires the `.c` rule for
+moved `__LINE__` users to seed `fx_where`.
 
 **A behavior mutant on real code.** Flipping `memcmp(...) == 0` to `!= 0` in
 the static `has_suffix` of `engine/modules/hotswap/src/hotswap_loader.c`
@@ -1878,9 +1736,9 @@ set is planned in process exactly as
    itself or a header (a header static), so a same-name static in another
    file is not covered by it.
 
-fails the group. Every fixed reproducer always runs. On top of those, the
-default run adds a fixed list of 6 (seed, profile, kind) cases (about 45s
-standalone with the fixed reproducers at SFZ_CASES_AT_ONCE), and must yield narrowed
+A violation fails the group. Every fixed reproducer always runs. On top of
+those, the default run adds a fixed list of 6 (seed, profile, kind) cases and
+must yield narrowed
 verdicts that seed a changed function, so the group cannot pass on
 fallbacks alone; `ZCL_STRESS_TESTS=1` runs the full 51-case list instead,
 held to the same invariant.
@@ -1900,57 +1758,10 @@ known-RED names the fix it waits for and the exact false-negative lines it
 reports until then; it holds only when it fails with exactly those lines,
 and any other outcome (an ERROR, a different miss, or a PASS, which means
 the mark is stale) fails the group.
-These fixed reproducers must pass: F7 (a `cleanup()` handler inlined into a
-function that is not seeded) and F7_cleanup_same_name (the same miss while
-another file's same-name static also changes, which a seed matched by bare name
-would hide); both F8 shapes (a `.c` that `#include`s another `.c`: an edit to
-the included file seeds the includer's functions); F9 (the IDENTITY record
-names the object compiler's realpath and byte SHA3-256, and the consumer
-senses each TU with its own object's compiler and flags); F12 (a TU's own
-copy of another file's internal-linkage function, such as a header
-`static inline`, seeds like a main-file function and roots its TU); and F10
-(all three spellings: the digits after `-O` and `--optimize` are read
-numerically, and an unrecognized spelling widens instead of falling to `-O0`
-or no optimizer). F11 forces the sensor to a different optimizer level than
-the compile (OPT `COMPILE/SENSOR`) regardless of what the Makefile rule
-passes, so it stays known-RED: it misses exactly `t0_q` and `t0_eq`.
-F13 (a file only `__has_embed` probes is deleted), F14 (a header probed
-through a macro operand or `__has_include_next` is deleted) and F15 (the
-same header created, with gcc depfiles, which omit the probe) hold because
-the sensor records every probe and the consumer reads every probe it cannot
-bound as reachable: the text scan records a lookup for each probe, replays a string-literal macro operand and a
-`__has_include_next` into stat-confirmed slots (facts revision 4), and
-leaves the rest `0 none`; the consumer makes a TU with a `none` lookup a
-member, `lookup-unbound`, whenever a path is created or deleted (any
-changed path, for `#embed` and `__has_embed`). A deleted path's plan
-still falls back on the include graph, which refuses it; the facts
-universe the case judges holds t0 by these rules alone. All five
-must pass with over-selection 0. The mutant `NO_UNBOUND` makes a `none`
-lookup reach no changed path: `F13_has_embed_deleted_mutant` and
-`pass_probe_dash_d_gcc_deps_mutant` must then report exactly `t0.c`
-planned unaffected (not in the universe). F14 and F15 hold by the replay
-alone, which records a hit or stat-confirmed absent slots for the probed
-header.
-The fixed shapes
-`pass_embed_created` (an `#embed` of a created file),
-`pass_has_include_shadow_gcc_deps` (a literal `__has_include` shadowed
-by a file created in an earlier `-I` dir), `pass_has_embed_header_deleted`
-(the probe sits in a header), `pass_has_include_macro_elsewhere` (a
-created path the macro operand's replayed search never visits, which must
-leave the plan with no TU), `pass_probe_word_in_comment` (a path only a
-comment and a string literal name is created: no TU) and
-`pass_probe_after_separator` (a real `__has_embed` after a C23 digit
-separator and a string holding a comment opener, which a lexer that took
-the separator for a quote would hide) pin over-selection 0. Four more
-create the header inc1/opt.h under gcc depfiles, each probed where the
-scan once could not see it: through a `-D` value's macro
-(`pass_probe_dash_d_gcc_deps`; t1 compiles with the same `-D`, so its
-pin is 1), after a `-std=c17` character literal `'a/*'` that a C23 lexer
-reads as a digit separator and a comment (`pass_probe_c17_apostrophe_gcc_deps`),
-through a word a `-std=c17` trigraph `??/` splices
-(`pass_probe_trigraph_gcc_deps`), and after a probe whose header name,
-past a comment, holds `/*` (`pass_probe_comment_hdr_gcc_deps`). All
-four pin over-selection 0 except the `-D` case.
+Fixed reproducers cover cleanup and alias effects, included `.c` files,
+compiler identity and optimization, header static functions, and created
+or deleted conditional-lookup inputs. The [published case catalog](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/SEMANTIC_MANIFEST.md#differential-fuzzing-semantic_facts_fuzz)
+records the individual shapes and historical observations.
 
 The one known-RED reproducer is a toolchain case (no text edit the
 consumer misreads):
@@ -1963,64 +1774,11 @@ The passing shapes beside it hold the model where the spelling is
 canonical: gcc `-O1` seeds the specialized static, and gcc `-O2` and
 `-O3` fall back (`inline-closure-unknown`).
 
-The decoy reproducers (`pass_opt_decoy_*`) guard the optimizer parse
-against spellings of a level that are no optimizer flag: gcc at `-O2`
-followed by `-DMODE=-O0` or `-Ix-O0`, or with `CFLAGS_EXTRA`
-`-DLVL=-O0` or `-Wl,-O0` last in the argv (and clang with the
-`-DLVL=-O0` one), gcc at `-O0` followed by `-Xlinker -O1`, and the level
-flipping `-O0` to `-O2` and back between the sides while the
-`-DLVL=-O0` decoy stays last and unchanged (`OPT` `BEFORE>AFTER`). A
-reader that took the last `-O` spelling for the level would model the
-`-O2` compiles as `-O0` and miss `t0_s.constprop.0`, the miss
-F10_opt_spelling_O02 pins; each must pass.
-
-Four generator kinds edit only data: `data_string` (a string literal in
-a body, of the same length or longer, so a later literal moves),
-`data_table` (an entry of a file-scope static const table read at a
-runtime index), `data_hconst` (an entry of a header static const table
-that several TUs read) and `data_index` (a header index macro into a
-global array another TU defines). They render a data layer only in their
-own cases, so every other kind's project stays byte-identical for its
-seed, and an unforced draw picks one of them one time in five. The
-reproducers D1 to D6 pin the same shapes plus a header macro that
-initializes a global const and a static const table inside a function.
-
-Seven path kinds change what a path resolves to while the includer's
-text stays the same. They too render their layer only in their own
-cases, and a range runs one only when it names it (never drawn):
-`symlink_retarget` (a header that is a symbolic link names another
-body), `file_macro` (a header returning `__FILE__` and `__FILE_NAME__`
-moves to the other include directory as a file or a link, or gains a
-same-bytes copy that shadows it), `pragma_alias` (a `#pragma once` header
-reached through a second path, a link that becomes a same-bytes file or
-names a same-bytes copy, so the header is read twice, or the reverse),
-`macro_include` (`#include SEL_HDR` names the other header), `embed_data`
-(a byte or the length of a file `#embed` reads), `hasembed` (a file
-`__has_embed` probes is created or deleted) and `hasinc_macro` (a header
-probed through a macro operand or `__has_include_next` is created or
-deleted). A case lays a link out as a link and compares it as git does,
-by its target text, so an edit to the file a link names changes only
-that file's path. The sensor records the path a link resolves to, so a
-TU that reads a header through a link is a reader of its target; a
-changed link is no regular file to the include graph, so a retarget
-falls back (`include-graph-truncated`). Before the probe fix above, in 64
-no-ctr-line seeds of each, only `hasembed` (26) and `hasinc_macro` (10)
-missed, every miss the deletion of a file only a probe names (F13, F14);
-with gcc depfiles (48 gcc-deps seeds) `hasinc_macro` also missed 12
-creations, under narrowed plans (F15). With it, seeds 1 to 64 of
-`hasembed` and `hasinc_macro` (no-ctr-line), and seeds 1 to 48 of
-`hasinc_macro` and `shadow` (gcc-deps) and of `hasinc` (no-ctr-line),
-find no miss; under mutant `NO_UNBOUND` the `hasembed` seeds miss in 29
-of 64 and the `hasinc_macro` seeds in 9 of 64 (no-ctr-line) and 7 of 48
-(gcc-deps), and every range measures the same over-selection with the
-rule as without it. 48 gcc-deps seeds each of `symlink_retarget`,
-`pragma_alias`, `macro_include` and `file_macro`, and 48 all-profile
-seeds each of `pragma_alias` and `embed_data`, found no miss. The
-`#embed` kinds need a compiler with `#embed` for the depfiles, so they
-do not run under gcc-deps with gcc 14. The reproducers
-`pass_has_embed_created`, `pass_has_embed_build_input`,
-`pass_link_retarget` and `pass_link_target_edit` pin the shapes around
-them that pass.
+Optimizer decoys test that flag-like text inside other arguments does not
+set the optimization model. Data cases cover literals and static tables;
+path cases cover symlink retargets, file-name macros, pragma aliases,
+computed includes and embed and include probes. A changed link outside
+the include graph falls back (`include-graph-truncated`).
 
 Cases run four at once, each in its own
 process with two compiles or sensor runs at once. A compile or sensor
@@ -2028,36 +1786,11 @@ run still going after 120 s, or a case process that has not reported
 after 240 s, is killed with SIGKILL and the case is an ERROR. Every
 compile, sensor and gcc run gets only `PATH`, `LC_ALL=C`, `HOME` and a
 `TMPDIR` inside the case, so an inherited `CPATH` or `C_INCLUDE_PATH`
-cannot change what they read. The default
-run of 94
-cases (43 fixed, 51 seeds) takes about 11 s and yields 73 narrowed verdicts and 52 seeded
-changed functions.
+cannot change what they read.
 
 ### Measured results
 
-Two studies bound what the consumer buys. Both compare against the
-conservative set (every TU whose depfile names a changed file, or every TU when
-a build input changed) and require zero missed dependencies and zero uncovered
-new-byte functions; both hold today.
-
-- **Consumer on `engine/modules/hotswap` (66 TUs).** Every seed
-  passes. Compile executions avoided against the conservative set: 101 over
-  all seeds, from macro edits (`d_macro_used`, `k_macro`) and signature and
-  layout edits that reach fewer readers than the depfile set. A flag or
-  toolchain drift seed (`identity-drift`) predicts every TU, wider than the
-  depfile set, which is unsound there. A no-op `#if` term in a header runs more
-  test groups than the plain plan, because the consumer does not evaluate the
-  `#if`. Most function-body edits fall back (`address-taken`) because the
-  module registers its handlers by address.
-- **Real commits.** Of 19 recent commits, 7 narrowed; the rest fell back on
-  real declaration or file-scope changes in the edited file. Across the
-  narrowed ones, execution groups fell from 483 to 192. No narrowing was
-  false. Whole commits also touch harness files, scripts or docs, so the
-  saving applies to the edit loop, where one production `.c` is planned at a
-  time.
-
-**A narrowed plan is not proof.** Proof still runs the full closure, so the
-saving is feedback work only.
+The [historical consumer studies](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/SEMANTIC_MANIFEST.md#measured-results) report their sample and comparison. They do not qualify a current candidate. A narrowed plan remains feedback only; proof still requires the full closure.
 
 ## Replay on real history
 

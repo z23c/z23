@@ -2,7 +2,7 @@
 
 # Development system vision
 
-The [North Star](../README.md#north-star) says what Z23 is for: software
+The [North Star](../../README.md#north-star) says what Z23 is for: software
 made for you, not imposed on you. This page says how Z23 is built and grown by
 people and AI agents together, and what the development system is converging
 on. Each section states the target and what exists on `main` today.
@@ -32,7 +32,7 @@ reality in milliseconds, and the result is kept as a signed receipt that any
 node can reuse. Everything else follows from that.
 
 The repository measured this before it was a principle:
-[FLASH_UNIT.md](FLASH_UNIT.md) recorded agents finishing 0 of 10 multi-file
+[the historical flash unit record](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/agent/FLASH_UNIT.md) recorded agents finishing 0 of 10 multi-file
 tasks and 2 of 2 single-file tasks with a pinned test. Small context, one
 oracle and immediate ground truth are what make an agent reliable and cheap.
 
@@ -77,8 +77,8 @@ runs its own Z23.
 ## Cards sized to the model
 
 A card names one file, its cases and a budget. Most cards should be small
-enough for the fastest, cheapest model to finish. For a lab card the oracle is
-the reviewer; changes to the sealed core keep independent review. Volunteers
+enough for the fastest, cheapest model to finish. Lab cases provide test evidence;
+every change still requires non-author review. Volunteers
 take cards from any node and return receipts.
 
 ## The binary always improves

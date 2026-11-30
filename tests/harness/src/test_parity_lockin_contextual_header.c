@@ -9,7 +9,7 @@
  * it (process_block_contextual_header.c, case (a)). zclassicd runs
  * ContextualCheckBlockHeader unconditionally (main.cpp:4472, :3373-3388), so
  * such headers are only background-rechecked here
- * (docs/work/parity-audit-round2-findings.md, L2).
+ * (historical audit 901fb265fd4b7b3b86d91dd3537f7bb9238614d3, L2).
  *
  * These pins assert the CURRENT (loosened) behavior so that removing the skip
  * flips them deliberately:

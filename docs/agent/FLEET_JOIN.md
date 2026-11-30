@@ -309,107 +309,54 @@ scope is never gated either way.
 
 ## What a joined computer holds, and the wallet fleet status
 
-`fleet join` gives a computer the fleet root and nothing else. The root is the
-operator key inside the invite; join records it as this box's operator
-(`fleet_enrol_operator_write`) and the roster seam reads it back as the root
-(`tools/dev/fleet_roster_gate.c`, `gate_root`). Join writes no roster line, and
-`fleet admit` appends the new row only to the manager's own roster file.
+`fleet join` pins the operator key as this box's fleet root. It writes no
+roster row: `fleet admit` appends the new row on the manager. A member learns
+other operator-sealed rows by `fleet import <line>` or a paired board pull.
+Import the line before node start: roster onion dialing occurs at startup, and
+a board pull itself needs a pairing. The import checks the pinned root before
+writing; a box with no root or roster dials no roster machines.
 
-A joined computer therefore dials a machine only after it holds that machine's
-operator-sealed line, through one of two routes:
+`z23 core wallet fleet status` is an owner-authority, local read. It reports
+no wallet data and does not wait on the network. `member` records whether a
+fleet root is held. `roster_gate` is `on`, `off`, or `default`;
+`roster_enforcing` is true when a verified sealed roster is enforced, or
+when an unreadable root or closed database makes relay fail closed. It is false
+when the gate is off or no sealed roster is held. `machines_total`
+counts distinct other unrevoked box keys on the verified roster;
+`machines_connected` counts outbound, handshaken, not-disconnecting onion
+connections to their latest sealed rows. Inbound and clearnet connections do
+not count. Each row includes `agreement` and `depth` (blocks the fresh check
+is below the local tip, else zero); `local_tip` is the node’s provable tip.
 
-- `fleet import <line>` with a line from the manager's roster. The line is
-  checked against the pinned root before anything is written. Import it before
-  the node starts, because the node dials its roster once, at start.
-- A roster row on the board, which arrives through a paired board pull. That
-  pull needs a pairing, so it cannot be the first route on a computer that
-  holds no line.
+<!-- claim: symbol-present FLEET_STATUS_AGREE_DEPTH engine/controllers/include/controllers/fleet_status_controller.h # bounded agreement depth -->
+<!-- claim: symbol-present fleet_status_note_check engine/controllers/src/fleet_status_controller.c # standing refusal lifecycle -->
 
-Nothing else delivers the root or a roster line to a computer, and a computer
-that holds neither dials nothing.
-
-`z23 core wallet fleet status` (owner authority, local lane) reads the node
-and answers whether it is a fleet member, how many other roster machines
-exist, how many of them it holds an outbound onion connection to, and for each
-machine its name, whether it is connected and how its best block relates to
-this node's chain. It contains no wallet data and never waits on the network.
-
-| Field | Meaning |
-|---|---|
-| `member` | The node holds a fleet root (it joined, or it is the manager) |
-| `roster_gate` | How the roster gate was set on this node: `on` (`-fleetrostergate`), `off` (`-fleetrostergate=0`) or `default` (no flag) |
-| `roster_enforcing` | `true` when the gate is deciding who may relay fleet notes: a sealed roster is held and verified, or the gate cannot be verified. `false` when no sealed roster row is held (every paired peer with a role is admitted) or the gate is `off`. It is also `true` when the recorded root cannot be read or the database is closed: nothing is relayed then, so it means "refusing", not "a roster is armed" |
-| `machines_total` | Other machines on the verified roster: sealed by the root, not revoked by the head, not this box, one per box key |
-| `machines_connected` | Of those, machines this node dialled over onion and holds a handshaken, not-disconnecting connection to |
-| `machines[].agreement` | `agrees`, `phone_behind`, `machine_behind`, `disagree` or `unknown`, below |
-| `machines[].depth` | Blocks the fresh check is below this node's tip, else 0 |
-| `verdict` | `not_member`, `none_connected`, `unchecked`, `agree` or `disagree`, below |
-| `refuses_send` | `true` while a roster machine, connected or not, at or above this node's tip has named a different block at a height this node holds; see below |
-| `local_tip` | This node's provable tip height |
-
-A machine counts as connected only when the connection is outbound, past its
-handshake and not being disconnected, and its host is the `.onion` the
-machine's verified line names. A v3 onion host is its own key, so reaching it
-proves the peer holds the key the operator sealed into the line. A clearnet
-address, or an inbound stream (which Tor delivers from loopback and so names
-nobody), never counts. A box admitted twice has several lines under one key;
-the newest enrolment is the machine, so an onion the operator retired names
-nobody.
-
-Agreement compares block hashes, never heights alone, and never reads the
-height in a peer's version message, which is written once at connect and ages.
-Every node serves its provable tip (height and block hash) at
-`GET /explorer/tip` on its onion, and with `GET /explorer/tip/<height>` also
-its active-chain block at that height. The running node asks one connected
-machine every 10 seconds, the due machine asked longest ago, each machine at
-most once per 60 seconds, from the main service loop and regardless of wallet
-activity, so a check never lines up with a send. Each ask names this node's
-tip height, so a machine that is ahead still says which block it holds there.
-It asks nobody while the pace file says `pause` or Tor is not ready. Check
-ages are read on a clock that keeps counting while the computer is suspended.
-The status call reads the cache and never blocks. The tip and any block hash
-are public chain data: the height is already in `/status`, and the explorer
-serves every block by height on the same onion.
+Agreement uses block hashes rather than connection-time advertised heights.
+The node queries one connected machine every 10 seconds, each at most once per
+60 seconds, through its onion's `/explorer/tip` endpoints. It stops querying
+while Tor is not ready or the pace file says `pause`; status reads cached
+results. A check older than five minutes is unknown unless a standing refusal
+applies.
 
 | Agreement | Meaning |
 |---|---|
-| `agrees` | the machine's hash is this node's block at its height, which is this node's tip |
-| `phone_behind` | the machine's height is above this node's tip and it names this node's block at this node's tip height; the normal sync path catches up |
-| `machine_behind` | the machine's hash is this node's block at a lower height, at most 6 blocks (`FLEET_STATUS_AGREE_DEPTH`) down |
-| `disagree` | the machine names a block this node does not hold at that height: at or below this node's tip by its own hash, above it by the block it names at this node's tip height |
-| `unknown` | not connected, or no check within 5 minutes and no standing refusal; a machine on this chain more than 6 blocks down (its `depth` says how far); above the tip with no block named at this node's tip height is also unknown. Never agreement |
+| `agrees` | The machine names this node’s tip hash at this node’s tip height. |
+| `phone_behind` | The machine is ahead and names this node's tip hash. |
+| `machine_behind` | Its hash is on this chain at most six blocks below the tip. |
+| `disagree` | It names a different block at a comparable height. |
+| `unknown` | No current comparable check, including a machine over six blocks behind; never agreement. |
 
-Verdict: `disagree` when any machine disagrees, including a disconnected one
-holding a standing refusal; `none_connected` when none of the others is connected; `agree` when at least one fresh check is `agrees`, or
-`machine_behind`, and none disagrees; otherwise `unchecked`. A machine more
-than 6 blocks down may share only an old ancestor and has checked none of this
-node's top blocks, so it reads `unknown` and never counts toward agreement. A recent reorg and a machine stuck on an old fork both read
-`disagree`, because the lookup is exact at any depth.
-
-`refuses_send` is the narrow signal. A machine that is merely ahead does not
-raise it, since that would refuse during every catch-up. It is raised when a
-roster machine at or above this node's tip names a different block at a
-height this node holds. Once raised it stays, however old the check grows,
-whether or not later asks fail, whether the machine is connected or not and
-across a restart of the node (it is kept in `node_state` as
-`fleet_refusal.<box key in hex>`, the machine's box key and not its onion, so
-a box admitted again under a new onion keeps it), so a flooded onion, a dropped
-link or a killed process cannot lift it. A later check from that machine lifts it: one
-that lands on this node's chain (`agrees`, `phone_behind` or
-`machine_behind`) at a height at or above the refused one. A machine that
-stays below that height lifts nothing. Revoking the machine on the fleet root
-also lifts its refusal, since a revoked machine leaves the roster that the
-status reads. A refusing machine reads `disagree`
-and the verdict is `disagree` even while it is not connected. Failing to
-learn is never agreement.
-
-When the fleet root cannot be read (a truncated operator file, or a state root
-the node refuses because a link sits among its parents), the roster and the
-refusals against it cannot be told: the reply then has `member` true, verdict
-`unchecked` and `refuses_send` true, never `not_member`. A computer that never
-joined and is not a manager has no root to read: `member` false and verdict
-`not_member`. The Android app gives its node a state root without links (see
-`apps/z23android/README.md`).
+The verdict is `disagree` if any machine disagrees, even when disconnected
+with a standing refusal; otherwise `none_connected` if none is connected,
+`agree` if a fresh `agrees` or `machine_behind` exists, and `unchecked`
+otherwise. A machine ahead alone does not trigger `refuses_send`: the signal
+rises when a machine at or above the local tip names a different block at a
+height the node holds. It persists across stale checks, disconnects and node
+restarts, keyed by box identity. It clears only on a later matching check at
+or above the refused height, or when the machine is revoked. A lower check
+cannot clear it. An unreadable fleet root yields `member=true`,
+`verdict=unchecked`, `refuses_send=true`; a machine that never joined and is
+not the manager reports `member=false`, `not_member`.
 
 ## What comes next
 
@@ -614,13 +561,8 @@ non-printable byte appear as `\xNN`, cut at 256 bytes with `...`. A refused
 connection shows `admitted=0 refusal=auth|busy|request|exec|confinement` and
 `name=-`.
 
-Cost. A keystroke or a screen chunk is one 3-byte frame header and one
-`send`/`write`; there is no polling, sleep or tick on the path (the server and
-client block in `poll`), TCP_NODELAY is set on both loopback ends, and the
-only wakeups are bytes and the lifetime and idle deadlines. The census check
-that watches for a fork bomb runs at most once a second while busy. The
-measured keystroke round trips (kernel echo through the hub) are in the
-`mesh_terminal_hub` and `device_host_runtime` test output.
+Cost measurements are observations, not guarantees; see the
+`mesh_terminal_hub` and `device_host_runtime` test output for current runs.
 
 ## Where the state lives
 

@@ -60,4 +60,4 @@ and a fresh ping/pong. It exits nonzero if an asserted invariant fails.
 
 ## Notes
 
-The in-memory harness does not exercise live sockets or prove live-network recovery.
+The in-memory harness does not exercise live sockets or prove live-network recovery. The examples Makefile shares the root build flags and object tree.

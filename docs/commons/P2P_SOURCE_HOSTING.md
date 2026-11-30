@@ -123,6 +123,32 @@ persist the exact signed bytes and independently reconstruct `record_root`
 after restart. Provider discovery does not expose the wire or its delegation;
 it remains a compact routing view.
 
+## ZCL fuel economics
+
+The `package_reward` ledger is simulation-only: scores accrue into a daily
+batched settlement queue using a placeholder token. It never creates, mints
+or sends the real ZCODE token and makes no automatic on-chain payout.
+
+The deferred real-settlement design requires an exact fee preview, recipient
+count and serialized size before an owner-authorized spend. Record the
+settlement transaction per window, reject duplicate settlement and return a
+reorganized settlement to the queue. Qualification must compare the built
+transaction's size and fee with the preview and wallet estimate. Batching
+amortizes transaction overhead; each added recipient still has a cost.
+
+A proposed read-only cost estimator would project per-action, daily and
+monthly fees from declared traffic, payload sizes and fee rates, including
+batching assumptions. Fixed inputs must produce deterministic estimates.
+This is a proposal, not a claim that the estimator or live settlement exists.
+Public discovery, retrieval, build and verification remain free; ownership,
+custody and non-authoritative preference rules follow the
+[Living Commons covenant](../work/ZC23_LIVING_COMMONS.md).
+
+The [original package-hosting plan](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/ZCODE_PLAN.md)
+preserves the historical slice order and detailed proposal.
+
+<!-- claim: symbol-present PLACEHOLDER contexts/commons/modules/vcs/include/vcs/package_reward.h # reward ledger remains simulated -->
+
 ## Scoped agent authority
 
 The `agent_scope` kind reserves a stable wire shape for future namespace
@@ -689,11 +715,10 @@ review and tests.
   33-byte accounting key is an explicitly LOCAL session pseudo-key, not a
   contributor identity claim. What is still open is transport-level peer
   authentication, which today buys reputation locality, not chunk integrity.
-- [ ] Dual-signed verified-byte receipts. *Local ratio policy is done* —
-  `zcode seed ratio` / `zcode seed status` over the local service book. The
-  dual-signed, both-peer-attested receipt is the open half. (`package_reward.*`
-  "receipts" are the contributor-reward ledger, a different object; do not
-  mistake one for the other.)
+- [x] Dual-signed verified-byte session receipts. Inspect actual session and
+  settlement status through `zcode_swarm_receipts`; these reports are advisory
+  and do not prove contributor identity or physical independence. The
+  `package_reward.*` ledger is a different object.
 - [ ] Optional proof-of-burn parser/indexer and reorg-aware credit projection.
   *Genuinely absent — no burn parser exists in `contexts/commons/modules/vcs` or the ZCODE catalog.*
 - [x] Explicit build/test/install transaction; downloads never execute.
@@ -720,7 +745,7 @@ review and tests.
 
 The foundations this section once gated on — signed release envelope, staging
 CAS, runtime gossip, and explicit build/test/install — have shipped. The
-remaining hosting-specific gap above is dual-signed verified-byte receipts.
+remaining hosting-specific gaps include transport-level peer authentication.
 The active program is now the agentic development network in
 [`work/ZCODE_DEVELOPMENT_NETWORK.md`](../work/ZCODE_DEVELOPMENT_NETWORK.md):
 canonical task/evidence objects, a real ZBuild executor, and requester-led P2P

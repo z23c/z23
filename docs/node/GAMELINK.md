@@ -58,9 +58,10 @@ written down here rather than papered over.
 
 ```
 z23 fleet link probe --seconds=3                   # this box's own floor
-z23 fleet link probe --mode=echo  --bind=127.0.0.1:39997 --key=<64 hex>
-z23 fleet link probe --mode=probe --peer=<ip:port> --key=<64 hex>
 ```
+
+Cross-host echo/probe modes currently require a shared key in argv. They need
+a private input route before use under the repository's no-key-in-argv rule.
 
 It reports `rtt_us`, `jitter_us`, `loss_ppm`, `sent`, `recv` and every counter
 that says why a datagram did not arrive. A probe that hears no pong FAILS

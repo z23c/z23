@@ -55,18 +55,12 @@ market flows, and
 script-contract workflows are ZLSP-style services; they may build valid ZCL
 transactions, but they never become a second consensus engine.
 
-Every failure this node has ever had is the same failure: `(tip, utxo)` fell
-behind and the reason was *emergent* — smeared across a legacy mutate-in-place
-path, proxy health checks, and a bolt-on self-healer that could lie. So the
-architecture is built to remove the place where failure hides:
+The design aims to make progress failures visible:
 
-> **The node is an append-only log of raw facts (headers, bodies) and the
-> reducer's own output deltas (utxo add/spend). State — tip, UTXO set, indexes,
-> wallet — is a set of projections folded from that log. A single supervised
-> reducer is the only writer, and its only verb is *advance-a-durable-cursor or
-> name-a-typed-blocker*. No component holds authoritative chain state in RAM.
-> No second write path exists. Health is one number: `network_tip − log_head`.
-> Therefore a silent halt is not a bug to detect — it is unrepresentable.**
+> The architectural target is a supervised reducer that advances durable
+> cursors or names typed blockers. Do not infer exclusive storage ownership,
+> complete recovery or absence of silent stalls from that target; inspect
+> [chain authority](../node/CHAIN_AUTHORITY.md) and current blockers.
 
 One honesty up front, because it shapes everything: **validation is not a pure
 fold.** To validate block N you need the UTXO set as of N−1, which is itself the
@@ -79,27 +73,21 @@ critical path**, and its write must land in the *same durable transaction* as
 the cursor advance, or the two-store ordering hazard we are killing comes back.
 State this precisely or the model misleads.
 
-A second honesty, and this one is a standing architectural fact rather than a
-live status (live status lives only in `docs/agent/HANDOFF.md` §0-LATEST — never
-here): above genesis, ZClassic headers commit none of the UTXO, Sapling/Sprout
-frontier, or nullifier contents. A state artifact whose `anchor_block_hash`
-matches a validated in-binary PoW header (`core/chainparams/src/checkpoints.c`)
-is therefore not thereby proof- or consensus-bound for its UTXO/shielded payload
-— that requires independently validating the transparent and shielded
-contents and passing copy proof; matching a header alone is not enough. The
-fold is genuinely pure *above* a complete, self-derived anchor; the
-`-refold-from-anchor` sovereign cure folds from the verified checkpoint
-forward and then deletes any borrowed seed. Whether this node is currently
-running on self-derived vs. borrowed state is a live fact: see
-`docs/agent/HANDOFF.md` §0-LATEST.
+ZClassic headers commit the final Sapling root, but do not independently
+commit the complete UTXO set, Sprout history or nullifier contents. Matching a
+header or Sapling root alone does not validate an imported full-state payload.
+Verify provenance and copy-proof before promotion; see [SYNC.md](../node/SYNC.md)
+and [chain authority](../node/CHAIN_AUTHORITY.md).
 
-The four promises this buys the operator:
+<!-- claim: symbol-present hashFinalSaplingRoot core/modules/primitives/include/primitives/block.h # header commits the final Sapling root -->
+
+## Operator goals
 
 | Promise | Meaning |
 |---------|---------|
-| Fast | Cold-sync in seconds through FlyClient and a SHA3 snapshot is a design target; that stack is built but inert today. The legacy `--importblockindex` boot path still works. Current sync/cure status belongs in `docs/agent/HANDOFF.md` §0-LATEST. |
+| Fast | Measure actual sync performance with the [stopwatch gates](../quality/stopwatch-gates.md); cold-sync in seconds remains a target. |
 | Lean | One static binary, bounded RAM, no runtime it does not ship itself. |
-| Unbreakable | No silent halt: a named blocker or growing `log_head` gap exposes a stall; exhaustion pages a human. |
+| Observable | A named blocker or growing gap can expose a stall; verify the actual evidence and alert path. |
 | Honest | Forward progress on the live tip is the acceptance bar; green tests do not establish node health. |
 
 ---
@@ -160,6 +148,10 @@ for high-performance C, not Rails cosplay.
 
 ## 2. The architecture — log, projections, reducer
 
+The following is a target schematic, not proof that every writer or recovery
+path has converged. Kernel chain state and stage journals use `consensus.db`;
+see [chain authority](../node/CHAIN_AUTHORITY.md).
+
 ```
         network msgs ─┐
    zclassicd mirror ──┤
@@ -176,7 +168,7 @@ for high-performance C, not Rails cosplay.
                                     │ append-only, same txn as cursor
                                     ▼
                     ╔═══════════════════════════════╗
-                    ║   THE FACT LOG  (event_log)    ║  ◄── the ONLY source of truth
+                    ║   THE FACT LOG  (event_log)    ║  ◄── target fact stream
                     ║   durable, fsync'd, CRC'd       ║      (authoritative reducer
                     ║   headers · bodies · utxo Δ      ║       path; cleanup remains)
                     ╚═══════════════════════════════╝
@@ -203,11 +195,8 @@ disconnect emits the inverse UTXO deltas (restore-spent → ADD, erase-created �
 SPEND), so a reorged projection is byte-identical to a direct build of the
 winning branch.
 
-**Why the silent halt becomes unrepresentable:** if the tip is `log_head`, and
-every advance is a stage returning `ADVANCED` or a typed `BLOCKED`, then
-"stopped" is *always* either a cursor that isn't moving (visible as
-`network_tip − log_head` growing) or a named blocker at a known height. There is
-no third state. That is strictly stronger than detectors watching proxies.
+The target makes a stalled cursor or typed blocker visible. An absent blocker
+does not prove progress; verify frontier movement and the actual alert path.
 
 The staged reducer is the authoritative chain-advance architecture, but the
 legacy block-connect engine still ships and is live-called on the recovery path
@@ -398,10 +387,8 @@ registration, typed blockers, framework-shape. The gates are themselves under
 test (`test_make_lint_gates.c` plants a fixture, asserts the gate trips,
 removes it, asserts green).
 
-Of the 11 architecture gates, 6 are HARD (E3, E4, E5, E8, E9, E11), 4 are
-RATCHET (E1, E2, E6, E10), and **E7** (no-authoritative-RAM-state) is clean at
-zero grandfathered entries. The Ten Laws and the Prime Directive land as gates
-with the work they guard:
+The laws are enforced incrementally. Inspect the current lint catalog and
+baselines for coverage; the table describes their intended roles:
 
 | Gate | Enforces (law) | Mode |
 |------|----------------|------|
@@ -488,9 +475,8 @@ The framework holds; the implementation moves.
   against). [`docs/commons/ARCHITECTURE_DIAGRAMS.md`](./ARCHITECTURE_DIAGRAMS.md) has
   Mermaid diagrams of the current boot sequence and subsystem topology as a
   visual companion to §2-§4 below.
-- **Driving the north star:** keep the lint baselines empty, finish deleting
-  old cutover/shadow language, and keep reducer/log authority as the only
-  architecture described in production docs.
+- **Driving the north star:** keep the lint baselines empty and describe both
+  the reducer target and the current chain authority accurately.
 - **Worker assignment:**
   [`docs/agent/agent-protocol.md`](../agent/agent-protocol.md),
   then your spec under `docs/work/`.

@@ -17,12 +17,12 @@ and Intel HEX SHA-256
 frame is 1,128 bytes plus a 512-byte margin within the 2,048-byte stack
 reserve; BOLOS frames are excluded. The current image remains blocked from
 installation until physical validation. The
-[in-flight interrupt experiment](../../../docs/experiments/2026-09-29-ledger-blue-payment-inflight-interrupt.md)
+[in-flight interrupt experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-payment-inflight-interrupt.md)
 records the failure, correction, and physical transport boundary.
 Source after that image drops an earlier approval at boot, before
 derivation reuses the payment workspace. That boot reset is not in the
 pinned 0.3.46 bytes. The
-[laptop payment-fact experiment](../../../docs/experiments/2026-09-29-ledger-blue-laptop-payment-facts.md)
+[laptop payment-fact experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-laptop-payment-facts.md)
 records the host binding and the unchanged image pin.
 
 Version 0.3.45 binds the final SIGN ZCL page to the verified input digest
@@ -77,7 +77,7 @@ The image has 51,712 bytes of `.text`, zero `.data`, and 5,120 bytes of
 and Intel HEX SHA-256
 `23d9d029473dc8faf4b656cfc2023696e1f2b21e82c76b92821bfb882cf593b8`.
 Release and sanitized Debug each passed 60 of 60 tests. The
-[final approval experiment](../../../docs/experiments/2026-09-29-ledger-blue-final-approval-binding.md)
+[final approval experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-final-approval-binding.md)
 records the red test, correction, stack gate, and limits. The image is not
 installer-whitelisted or physically tested.
 
@@ -93,7 +93,7 @@ excluded. Two clean pinned-SDK builds produced identical `.text` SHA-256
 and Intel HEX SHA-256
 `52c8e5869bbdd6de72e3793a30f95d9a2c414adfc8f94c3ad0f32111829ff80b`.
 Release and sanitized Debug suites each passed 60 of 60 tests. The
-[output review experiment](../../../docs/experiments/2026-09-29-ledger-blue-output-screen-binding.md)
+[output review experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-output-screen-binding.md)
 records the reproduced failure, correction, measurements, and limits. The
 image is not installer-whitelisted or physically tested.
 
@@ -101,7 +101,7 @@ Version 0.3.38 rejects signer output storage that overlaps the reviewed
 digest, account hashes, or another output before clearing or writing caller
 buffers. The prior signer could clear an aliased digest before ECDSA. The
 failing host regression and corrected guard are recorded in the
-[signer storage experiment](../../../docs/experiments/2026-09-29-ledger-blue-signer-storage-alias.md).
+[signer storage experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-signer-storage-alias.md).
 Two clean pinned-SDK builds produced identical 49,920-byte `.text` SHA-256
 `d4e09ab78c46425dae05b60e65816ac0e235a576d5f3764dda82ea9ac77fe1b9`
 and Intel HEX SHA-256
@@ -125,7 +125,7 @@ and Intel HEX SHA-256
 `bc27eccc3e77dda8d74421bef3b36f4d6dde57d179cd81c8e58cf7df9435c474`.
 The installer does not whitelist this image, and physical gesture timing
 is unverified. The
-[payment touch experiment](../../../docs/experiments/2026-09-29-ledger-blue-payment-touch-binding.md)
+[payment touch experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-payment-touch-binding.md)
 records the failing case and measurements.
 
 Version 0.3.36 erases the shared APDU buffer and signer workspace when a
@@ -143,7 +143,7 @@ and Intel HEX SHA-256
 `d00a18c2f24ffd9704000fc1fb6c3a329997cc2e4fceae96b8dd78d0f1d898e9`.
 The installer does not whitelist this image, and it has not run on a
 physical Blue. The
-[timeout-erasure experiment](../../../docs/experiments/2026-09-29-ledger-blue-timeout-apdu-erasure.md)
+[timeout-erasure experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-timeout-apdu-erasure.md)
 records the failing assertion, corrected behavior, and measurements.
 
 Version 0.3.35 rechecks the input total, output total, own-output total, and
@@ -160,7 +160,7 @@ Intel HEX SHA-256 is
 Two clean source builds using separately patched copies of the pinned Blue
 SDK produced matching images. The installer does not yet whitelist this
 image, and it has not run on a physical Blue. The
-[post-approval totals experiment](../../../docs/experiments/2026-09-28-ledger-blue-post-approval-totals.md)
+[post-approval totals experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-post-approval-totals.md)
 records the regression, tests, and build measurements.
 
 Version 0.3.34 makes an acknowledged host abort erase the payment controller's
@@ -174,7 +174,7 @@ BOLOS frames are excluded. Its `.text` SHA-256 is
 `f5d365676398970e03dc30215cdd2089a300a11752e0883d4e1389eaa9d94b01`;
 Intel HEX SHA-256 is
 `6d52dca9a2a73857d39f6864ffe6c6defbca974059bbf213edfc0ac445bfac24`.
-The [host-abort experiment](../../../docs/experiments/2026-09-28-ledger-blue-host-abort-workspace.md)
+The [host-abort experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-host-abort-workspace.md)
 records the tests and same-toolchain reproduction. Physical installation
 remains blocked.
 
@@ -190,7 +190,7 @@ BOLOS frames are excluded. Its `.text` SHA-256 is
 `d8fffe2ffff7594c4696c365120afa25f40ca540f76a430f581ca64984c7d9cc`;
 Intel HEX SHA-256 is
 `4ae6b754a8e01204fd45f96a19f1f316535c1c4183d66e055d04b142e05799f0`.
-The [final chain-warning experiment](../../../docs/experiments/2026-09-28-ledger-blue-final-chain-warning.md)
+The [final chain-warning experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-final-chain-warning.md)
 records the tests and reproducibility check. The physical install block
 remains in place.
 
@@ -207,7 +207,7 @@ stack reservation. BOLOS frames are excluded. Its `.text` SHA-256 is
 `21a760706c0020a0526acc59bd7bb6bf4550aeae51bef1a15a0071d1c8d05d56`;
 Intel HEX SHA-256 is
 `da290ac33809b20fff8ed77b113b2f4f07a262860c4dffbb4c61c651d6dd53d5`.
-The [ownership wording experiment](../../../docs/experiments/2026-09-28-ledger-blue-ownership-wording.md)
+The [ownership wording experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-ownership-wording.md)
 records the tests and reproducibility check. The physical install block
 remains in place.
 
@@ -218,7 +218,7 @@ and assembles from the snapshot, so the final wire cannot use a later caller
 mutation. The host allocation is 3,120 bytes plus the unsigned wire on the
 measured Clang 22.1.6 build, capped at 2,100,272 bytes. This host-only change
 does not alter the uninstalled Wallet 0.3.31 image. The
-[callback-mutation experiment](../../../docs/experiments/2026-09-28-ledger-blue-assembly-callback-snapshot.md)
+[callback-mutation experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-assembly-callback-snapshot.md)
 records the regression and tests.
 
 Version 0.3.31 rejects a negative private-key initialization result from
@@ -232,7 +232,7 @@ excluded. Its `.text` SHA-256 is
 `7a209cd2f7cddd002f03e88e3771896d9bb439b061e3dcefcb94b929b7281659`;
 Intel HEX SHA-256 is
 `199ca087bd62d4e6d336cdc287e5bd2d922ced474bd6480764e8e16932fdd7f3`.
-The [SDK result experiment](../../../docs/experiments/2026-09-28-ledger-blue-private-key-init-result.md)
+The [SDK result experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-private-key-init-result.md)
 records the tests and reproducibility check. The physical install block
 remains in place.
 
@@ -248,7 +248,7 @@ SHA-256 is
 `c7a6b617c215e7c48545abcf52ef191164238b7ef7db06fb2504c34f79f7fc64`;
 Intel HEX SHA-256 is
 `e065334b3d83f6dd41507060a3f0c55937e323c4edfa2e011973f067ba4f9ef6`.
-The [receive-length experiment](../../../docs/experiments/2026-09-28-ledger-blue-receive-length-bound.md)
+The [receive-length experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-receive-length-bound.md)
 records the tests and limits. The physical install block remains in place.
 
 Version 0.3.29 erases unused bytes in the shared USB APDU buffer after
@@ -263,7 +263,7 @@ SHA-256 is
 `798c41d6eeeed3e07d9a69f5ab0dcab7af3d6300ae5a772c8be7ba5aca01dee2`;
 Intel HEX SHA-256 is
 `a83faa79285b72b056acfd6e047b29f5d51bbc7e3aba857f47dbe4614882b689`.
-The [short-reply experiment](../../../docs/experiments/2026-09-28-ledger-blue-short-reply-erasure.md)
+The [short-reply experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-short-reply-erasure.md)
 records the tests and limits. The physical install block remains in place.
 
 Version 0.3.28 erases the reviewed transaction, per-input digests, hash
@@ -277,7 +277,7 @@ are excluded. Its `.text` SHA-256 is
 `4822fe3e134ae5cd91897ea577010e02ba64d69ea3ca21dd950493da331884b1`;
 Intel HEX SHA-256 is
 `20210efb759dfb0555b87456aaa8f0e501fbd951f18c8582a2859a3e226689a4`.
-The [NO SIGN erasure experiment](../../../docs/experiments/2026-09-28-ledger-blue-no-sign-erasure.md)
+The [NO SIGN erasure experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-no-sign-erasure.md)
 records the tests and limits. The physical install block remains in place.
 
 Version 0.3.27 removes the device's unenforceable NO BROADCAST claim. The
@@ -292,7 +292,7 @@ frames are excluded. Its `.text` SHA-256 is
 `f666c315509bb7430d100b098f10f2800dc9b8656ddafc3019caa86fcb267307`;
 Intel HEX SHA-256 is
 `edfc053bc48445765718281190070ee966c334cf18dcfdff08820276bba10422`.
-The [broadcast copy experiment](../../../docs/experiments/2026-09-28-ledger-blue-broadcast-copy.md)
+The [broadcast copy experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-broadcast-copy.md)
 records the tests and limits. The physical install block remains in place.
 
 Version 0.3.26 separates the final SIGN ZCL touch target from the preceding
@@ -307,7 +307,7 @@ Its `.text` SHA-256 is
 Intel HEX SHA-256 is
 `410bda25b689daef31e759110bf0b9d798087159bbe19cee1fab4e28b3709d63`.
 A second source tree and pinned SDK copy produced byte-identical image
-bytes. The [repeated-touch experiment](../../../docs/experiments/2026-09-28-ledger-blue-repeat-tap-signing.md)
+bytes. The [repeated-touch experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-repeat-tap-signing.md)
 records the tests and limits. The physical install block remains in place.
 
 Version 0.3.25 revokes the derived account when PIN validation ends during
@@ -326,7 +326,7 @@ Intel HEX SHA-256 is
 `e154a247cc7bff6655ad82d888432bc166d7159f72f86f3ce05362fd7bb37279`.
 A separate source snapshot and SDK copy produced byte-identical image bytes.
 The image has not run on a physical Blue. The
-[revocation experiment](../../../docs/experiments/2026-09-28-ledger-blue-account-revocation.md)
+[revocation experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-account-revocation.md)
 records the test and limits.
 
 Version 0.3.24 refuses read-only address and payment APDUs if PIN validation
@@ -343,7 +343,7 @@ Intel HEX SHA-256 is
 `f0cf390f315983faf741b3967cc1a647639372d8c4a100ddad2f81950d8a0507`.
 A separate source snapshot and SDK copy produced byte-identical image bytes.
 The image has not run on a physical Blue. The
-[locked APDU experiment](../../../docs/experiments/2026-09-28-ledger-blue-locked-apdu.md)
+[locked APDU experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-locked-apdu.md)
 records the test and limits.
 
 Version 0.3.23 shows DEVICE LOCKED with a working EXIT button when PIN
@@ -360,7 +360,7 @@ Intel HEX SHA-256 is
 `183b3b58803042bc87a8d0244a1bc59b38acde9cea85c77e2f0ac0c247cdd4b2`.
 A separate source snapshot and SDK copy produced byte-identical image bytes.
 The image has not run on a physical Blue. The
-[lock-screen experiment](../../../docs/experiments/2026-09-28-ledger-blue-lock-screen.md)
+[lock-screen experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-lock-screen.md)
 records the test and limits.
 
 Version 0.3.22 ends an active payment review if PIN validation is lost before
@@ -377,7 +377,7 @@ Intel HEX SHA-256 is
 `d9d00b88d1c921a9d2af2ffa71050dd99a3cf36dcdf0a8c07cbc0124149b1ad2`.
 A separate source snapshot and SDK copy produced byte-identical image bytes.
 The image has not run on a physical Blue. The
-[runtime PIN-loss experiment](../../../docs/experiments/2026-09-28-ledger-blue-runtime-pin-loss.md)
+[runtime PIN-loss experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-runtime-pin-loss.md)
 records the failure injection and limits.
 
 Version 0.3.21 rejects receive-account startup if Blue PIN validation ends
@@ -394,7 +394,7 @@ Intel HEX SHA-256 is
 `6ce96fc61dd51da2b4eb9318a2d8d78eb86571a18ce27d37fefd9a18b7dcfa8b`.
 A separate source snapshot and SDK copy produced byte-identical image bytes.
 The image has not run on a physical Blue. The
-[startup PIN-loss experiment](../../../docs/experiments/2026-09-28-ledger-blue-startup-pin-loss.md)
+[startup PIN-loss experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-startup-pin-loss.md)
 records the fault injection and limits.
 
 Version 0.3.20 rechecks Blue PIN validation after key derivation, before
@@ -409,7 +409,7 @@ reservation; BOLOS frames are excluded. Its `.text` SHA-256 is
 Intel HEX SHA-256 is
 `8a203ebfeb0aaf7ae6ac4b2f5aa581e94c8e1cd384e0a429d9fe3642618d3858`.
 The image is uninstalled and has not run on a physical Blue. The
-[PIN-loss experiment](../../../docs/experiments/2026-09-28-ledger-blue-pin-loss-signing.md)
+[PIN-loss experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-pin-loss-signing.md)
 records the failure injection and build limits.
 
 Version 0.3.19 clears the unused bytes of every successful read-only payment
@@ -427,7 +427,7 @@ Intel HEX SHA-256 is
 A separate source snapshot and independently patched SDK copy produced
 byte-identical `.text` and Intel HEX files with the same ARM toolchain.
 The image is uninstalled and has not run on a physical Blue. The
-[reply cleanup experiment](../../../docs/experiments/2026-09-28-ledger-blue-payment-reply-cleanup.md)
+[reply cleanup experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-payment-reply-cleanup.md)
 records the test and memory boundaries.
 
 Version 0.3.18 checks the read-only payment APDU storage contract before
@@ -446,7 +446,7 @@ Intel HEX SHA-256 is
 A second source checkout and separately patched SDK copy produced matching
 `.text` bytes and Intel HEX hash.
 The image is uninstalled and has not run on a physical Blue. The
-[APDU storage experiment](../../../docs/experiments/2026-09-28-ledger-blue-payment-apdu-storage.md)
+[APDU storage experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-payment-apdu-storage.md)
 records the failure and measured limits.
 
 Version 0.3.17 rejects a signing reply-length pointer placed inside the
@@ -462,7 +462,7 @@ Its `.text` SHA-256 is
 Intel HEX SHA-256 is
 `522241c3b2c6ae5eb7ef9a09ac35d9e06f90526e0fb6956632a3d6ecdaecfdeb`.
 The candidate is uninstalled and has not run on a physical Blue.
-The [signing buffer experiment](../../../docs/experiments/2026-09-28-ledger-blue-sign-buffer-isolation.md)
+The [signing buffer experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-sign-buffer-isolation.md)
 records the rejected aliases and image measurements.
 
 Version 0.3.16 erases the shared APDU buffer if a signing command throws
@@ -478,7 +478,7 @@ Intel HEX SHA-256 is
 `d9f0429807303f5fcad5ba48204dbe95bc2edad74337b27e1647379fd6cd8be9`.
 Release and sanitized Debug each passed 57/57 tests. The candidate is
 uninstalled and has not run on a physical Blue.
-The [exception cleanup experiment](../../../docs/experiments/2026-09-28-ledger-blue-exception-reply-erasure.md)
+The [exception cleanup experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-exception-reply-erasure.md)
 records the injected failure and byte-matched independent image build.
 
 Version 0.3.15 erases the full payment workspace, hash contexts, and formatted
@@ -563,14 +563,14 @@ release a signature if the session changed inside the signing callback or
 the approval-timer callback. Host tests inject both interleavings and a reset
 immediately before a queued signature reply; the reply contains no signature.
 The candidate remains blocked by the installer and has not run on a physical
-Blue. The [USB interruption experiment](../../../docs/experiments/2026-09-28-ledger-blue-usb-sign-interruption.md)
+Blue. The [USB interruption experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-usb-sign-interruption.md)
 records the image and test evidence.
 
 Version 0.3.7 enables the pinned Blue SDK's stack canary and requires that
 flag at compile time. Two clean builds from independent pinned SDK trees
 produced the same 41,216-byte `.text` image, SHA-256
 `64839dd399415af205fcf0c02a9ca4f5283c45d0e6103df3747759847c4bc0fd`.
-The [canary experiment](../../../docs/experiments/2026-09-27-ledger-blue-wallet-037-canary.md)
+The [canary experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-wallet-037-canary.md)
 records the linked instruction check and its limits. This image is not
 admitted by the installer and has not run on a physical Blue.
 
@@ -603,16 +603,16 @@ images, SHA-256
 `435b6f03a62e99daa668b85c71e895f7b64ad7a056b575367c5bf2af460e09c3`.
 The host shell does not run BOLOS or physical USB and touch. This image has
 not been installed and is not admitted by the installer.
-The [startup experiment](../../../docs/experiments/2026-09-27-ledger-blue-wallet-036-startup.md)
+The [startup experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-wallet-036-startup.md)
 records the test coverage and limits.
-The [stack-path audit](../../../docs/experiments/2026-09-27-ledger-blue-wallet-036-stack-audit.md)
+The [stack-path audit](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-wallet-036-stack-audit.md)
 corrects the named-frame gate to include `main` on payment and signing calls.
 The largest measured named path is 1,056 bytes; BOLOS frames remain excluded.
-The [Cortex-M3 startup test](../../../docs/experiments/2026-09-27-ledger-blue-wallet-036-m3-startup.md)
+The [Cortex-M3 startup test](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-wallet-036-m3-startup.md)
 runs `main.c`, both receive APDUs, and EXIT with deterministic firmware-call
 stubs. Its stack watermark is 976 bytes in the tested path; it does not run
 BOLOS or the linked Wallet image.
-The [Cortex-M0 EXIT packet test](../../../docs/experiments/2026-09-27-ledger-blue-wallet-m0-touch.md)
+The [Cortex-M0 EXIT packet test](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-wallet-m0-touch.md)
 checks an outside touch and a center-button release while the ARM harness
 waits for another APDU. It also checks that USB reset and suspend abort two
 stubbed payment displays and restore the receive screen after their replies.
@@ -685,7 +685,7 @@ active at the current height, nor chain inclusion, UTXO status, or maturity.
 The fixed-path hash match does not establish a complete wallet ownership policy.
 There is no USB output acknowledgement, payment signature,
 private-key export, path selection, Sapling spend, multisig, or token command.
-The portable C23 [signing-boundary experiment](../../../docs/experiments/2026-09-27-ledger-blue-signing-boundary.md)
+The portable C23 [signing-boundary experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-signing-boundary.md)
 compiles against the Blue SDK and passes host signature tests, but the
 read-only app does not call it or expose a signing APDU.
 The fee page shows the Blue-derived account prefix `m/44'/147'/0'`, the
@@ -807,9 +807,9 @@ callback without adding a routed APDU. It used 37,376
 bytes of `.text` and 5,472 bytes of `.bss`, with identical `.text` across
 two independent SDK builds. These figures do not measure BOLOS firmware
 frames or physical signing behavior.
-The [signing callback experiment](../../../docs/experiments/2026-09-27-ledger-blue-signing-callback.md)
+The [signing callback experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-signing-callback.md)
 records the tests and limits.
-The [signing footprint experiment](../../../docs/experiments/2026-09-27-ledger-blue-signing-footprint.md)
+The [signing footprint experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-signing-footprint.md)
 records the forced-link and stack-gate results.
 The installer previously accepted the independently reproduced 0.3.4
 `.text` image with SHA-256

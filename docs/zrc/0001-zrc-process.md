@@ -59,7 +59,7 @@ This ZRC does not build any tooling that machine-checks a ZRC's shape, does
 not define a rejection status beyond `superseded`, and does not convert any
 existing ADR into a ZRC. It also does not define the native signed board or
 wiki that a later ZRC's `Discussion` section points to — see
-[`0004-wiki-daily-board-public-page.md`](0004-wiki-daily-board-public-page.md).
+[`0004-wiki-daily-board-public-page.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0004-wiki-daily-board-public-page.md).
 
 ## Landing
 
@@ -73,5 +73,5 @@ Opened and accepted directly in the commit that creates `docs/zrc/`, per the
 owner's directive to establish a lightweight proposal process for Z23. Future
 discussion of the process itself happens the same way as for any other ZRC:
 board rows carrying `zrc-0001` until the native board and wiki in
-[`0004-wiki-daily-board-public-page.md`](0004-wiki-daily-board-public-page.md)
+[`0004-wiki-daily-board-public-page.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0004-wiki-daily-board-public-page.md)
 land, and the wiki page for this ZRC afterward.

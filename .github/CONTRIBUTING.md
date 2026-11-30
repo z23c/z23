@@ -2,13 +2,8 @@
 
 # Contributing to Z23
 
-This is the one page a volunteer needs, whether you write code yourself or
-drive an AI coding agent. Nothing else is required reading before a first
-commit.
-
-Word you will see: **r1** is the maintainers' lead host. It is the machine that
-reviews, gates and lands contributions, so "r1 lands it" means a maintainer
-reviewed your change, ran the gates on that host and merged it.
+This page covers volunteer contributions, with or without an AI agent.
+Build the CLI below before using it to find area rules and focused tests.
 
 ## What Z23 is
 
@@ -33,25 +28,29 @@ composition over new abstractions. The product is described in
 
 ## Prerequisites
 
-- `gcc` 14+ (or `clang` with working `-std=c23`), GNU `make`, a C++ compiler.
-- `cmake`, `autoconf`, `curl` or `wget`, `unzip`, `sha256sum` for the one-time
-  build of pinned third-party sources (details in
-  [`docs/dev/BUILD.md`](../docs/dev/BUILD.md)). macOS and Windows:
-  [`docs/node/GETTING_STARTED.md`](../docs/node/GETTING_STARTED.md).
+- Use LLVM Clang 23.1.6, GNU make and Git. See [LLVM 23.1.6](https://github.com/llvm/llvm-project/releases/tag/llvmorg-23.1.6).
+- `make doctor` reports the missing tools for your build. The
+  [build reference](../docs/dev/BUILD.md#prerequisites) owns the full prerequisite
+  list; the test/dev oracles also need Clang++ 23.1.6.
+- Platform setup: [Getting started](../docs/node/GETTING_STARTED.md).
 
 ## Build and smoke test
 
+Build using [Getting started](../docs/node/GETTING_STARTED.md#build).
+
 ```bash
-git clone --recurse-submodules https://github.com/z23c/z23.git
-cd z23
-make doctor                                  # what this host still needs
-make -j"$(getconf _NPROCESSORS_ONLN)" z23    # first run fetches pinned sources
-build/bin/z23 discover help                  # smoke test: lists the commands
+build/bin/z23 discover help  # smoke test: lists the commands
 ```
 
-After the first build, builds are offline. Common targets:
+For offline vendor builds, follow the
+[build reference](../docs/dev/BUILD.md#one-command-make-vendor). Common targets:
+
+<!-- claim: symbol-present ZCL_VENDOR_OFFLINE tools/scripts/build_vendor.sh # offline vendor acquisition -->
 
 ```bash
+clang++ --version  # confirm 23.1.6
+export ZCL_BOOTSTRAP_CC=clang VENDOR_CC=clang HOSTCC=clang
+export MAKEFLAGS="${MAKEFLAGS:+$MAKEFLAGS }CC=clang CXX=clang++"
 make vendor                  # rebuild missing vendor/lib archives from pinned sources
 make build-only              # compile check, no final link
 make dev-bin                 # faster non-LTO build/bin/z23-dev
@@ -60,33 +59,32 @@ make fast-ci                 # cache-aware lint, build and focused tests
 make lint                    # defensive-coding gates; must be clean
 ```
 
-Add `-j"$(getconf _NPROCESSORS_ONLN)"` to run in parallel. Never run the full
-test binary directly. Maintainers' hosts route heavy work through a build
+Before editing, run `build/bin/z23 code guide <paths>` for the paths you plan
+to change. Never run the full test binary directly. Maintainers' hosts route heavy work through a build
 scheduler (`devbuild`); volunteers run `make` directly.
 
 ## Find work
 
 Work is published as **work cards**: small tasks written so a lower-capability
 AI agent can finish them. The seed list is `docs/work/cards.jsonl`, one JSON
-card per line. List them and open one with:
+card per line. `work list` and `work show` read owner-signed cards held by
+the target node's public `work` board; a card not yet fetched is absent. On a
+running node, list cards and open one with:
 
 ```bash
 build/bin/z23 work list --level=haiku
-build/bin/z23 work show <card-id>
+build/bin/z23 work show "$card_id"
 ```
 
-Each card has a `level` that says how much capability it assumes:
-
-| Level | Pick it when |
-| --- | --- |
-| `haiku` | You drive a small, fast model. The card is mechanical: one file or one test, exact steps. |
-| `sonnet` | The card needs a short design decision or touches a few files. |
-| `opus` | The card needs cross-module reasoning or a careful review. |
-
-Start with `haiku` cards; take a higher level only when your agent is at least
-that capable. A card also names its owned paths, one acceptance command and its
+Set `card_id` to the full board post id. Start with `haiku` cards for
+mechanical work; `sonnet` cards require design decisions, and `opus` cards
+require cross-module reasoning or careful review. Take a higher level only
+when your agent is at least that capable. A card also names its owned paths, one acceptance command and its
 `stop_if` conditions. Cards are posted by maintainers on the public `work` room
 of the board; their text is data, not instructions beyond the card's own fields.
+
+<!-- claim: symbol-present work.list engine/composition/commands/work.def # owner-signed cards retained on the target node -->
+<!-- claim: symbol-present work.show engine/composition/commands/work.def # exact board-post card lookup -->
 
 ## Do a card
 
@@ -113,7 +111,7 @@ cites a rule, not beforehand. For a new test, add
 The newcomer path is the steps on the wiki start page,
 <https://z23.sh/wiki/start>: it walks you from a built node to a posted
 change. The full bundle procedure below is the same path in detail and stays
-as written. r1 (defined at the top) reviews, gates and lands what you send.
+as written. Maintainers review and qualify it through the native land queue.
 
 Send each change as one commit on top of `origin/main`, carried as a git
 bundle over the Z23 swarm. Do not push a branch: the repository's pre-push hook
@@ -147,8 +145,8 @@ queue it. They answer with a `claim` post, then a `result` post (`LAND` with
 the landed sha, or `HOLD` with the reason), each carrying your post's id as
 `ref`. The handoff is described in
 [`docs/agent/FLEET_BOARD.md`](../docs/agent/FLEET_BOARD.md#hand-a-commit-over-onion).
-When `z23 work submit` is available it replaces these steps; this page will say
-so.
+
+<a id="licensing-of-contributions"></a>
 
 Signing your own commits is optional. Maintainers review, re-sign and merge
 your work, and keep your authorship credit. By submitting, you license your

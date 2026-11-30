@@ -180,14 +180,21 @@ function; the generic dispatcher looks up the registered name.
 snapshot minted by an external `zclassicd`. Its payload SHA3 authenticates the
 file bytes and its anchor hash must match a validated local header. That
 proves the selected chain location, not the derivation of UTXO or shielded
-state: ZClassic headers commit none of the UTXO, Sapling/Sprout frontier, or
-nullifier roots. The state is therefore **borrowed**, not consensus-bound or
-re-derived from genesis.
+state. Headers commit the final Sapling tree root through
+`hashFinalSaplingRoot`; they do not commit the UTXO digest, Sprout frontier or
+nullifier set. A committed Sapling root does not supply its leaf history.
+Peer-supplied state still needs the applicable admission proof.
 
-ZIP-209 (a shielded pool total must not go negative) is implemented in
-`core/modules/validation/src/connect_block.c:231` and is not on the reducer
-path that finalizes blocks. See
-[`work/reducer-shielded-consensus-plan.md`](../work/reducer-shielded-consensus-plan.md).
+<!-- claim: symbol-present hashFinalSaplingRoot core/modules/primitives/include/primitives/block.h # Sapling root in block header -->
+
+ZIP-209 checks shielded pool totals against going negative. The reducer has
+its own turnstile in `engine/jobs/src/utxo_apply_turnstile.c`, with enforcement
+initialized off (shadow reporting). `-enforce-turnstile` opts into rejection;
+its argument contract requires datadir-copy replay qualification before live
+use. A run's evidence must identify its mode.
+
+<!-- claim: symbol-present g_enforce_turnstile engine/jobs/src/utxo_apply_delta.c # reducer enforcement toggle -->
+<!-- claim: symbol-present -enforce-turnstile engine/composition/src/args.c # opt-in argument and replay boundary -->
 The reducer's boot-reindex-only boundary is documented in
 `engine/jobs/src/utxo_apply_delta.c:527`.
 

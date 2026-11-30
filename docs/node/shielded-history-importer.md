@@ -295,13 +295,13 @@ canonical datadir.
 
 ## Open items
 
-- **Mining/spend are not bit-gated on `self_folded` anywhere in the tree.**
-  Per `docs/SOVEREIGN-NETWORK-ROADMAP.md` Phase 1 ("mining, snapshot
-  re-serving, and wallet spending off until background full-history
-  verification promotes"), the mint entry and the `z_sendmany`/spend entry
-  need an explicit `coins_kv_tip_is_self_derived` guard so borrowed shielded
-  history can never be used to mint or spend. Small, safety-tightening,
-  should land with any live use of this path.
+- **Mining/spend promotion needs independent qualification.** The
+  [historical roadmap](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/SOVEREIGN-NETWORK-ROADMAP.md)
+  proposed withholding mining, snapshot re-serving and wallet spending until
+  full-history verification promoted the state. Before enabling those uses,
+  inspect the entry points for `coins_kv_tip_is_self_derived` or an equivalent
+  approved guard and qualify its behavior. An import receipt alone grants no
+  mining or spending authority.
 - **`coins_kv_mark_self_folded` wiring gap.** As of the last check it is
   called only from test code and the producer bundle's install path, not
   from a live in-process refold — verify the promotion path actually stamps

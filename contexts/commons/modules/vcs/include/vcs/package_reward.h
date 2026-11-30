@@ -4,10 +4,10 @@
  * queue. SIMULATION ONLY: every settled batch is recorded under
  * the configured PLACEHOLDER token id; the real ZCODE ZSLP token is never
  * created, minted, or sent here, and v1 has no automatic on-chain payout
- * (the real transfer is the owner-reviewed slice-14 flow). Rewards accrue
+ * (a real transfer needs a separately authorized implementation). Rewards accrue
  * as off-chain score facts into a DAILY SETTLEMENT QUEUE: N payouts settle
  * in ONE batched (simulated) send per settlement window, never one per
- * reward (owner directive, docs/work/ZCODE_PLAN.md "ZCL fuel economics").
+ * reward (docs/commons/P2P_SOURCE_HOSTING.md, "ZCL fuel economics").
  *
  * WHAT IS AUTHORITATIVE (persistence convention — the file-based store
  * discipline, NOT SQLite/AR: the ZCODE branch's canonical truth lives

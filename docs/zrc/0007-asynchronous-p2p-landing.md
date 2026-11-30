@@ -375,7 +375,7 @@ does not change what a gate checks, only how many times and where a gate's
 verdict is checked. It does not propose a scheduler that assigns work to a
 prover: provers pull, and matching a candidate to a prover by cost is a later
 proposal. It does not change the deterministic build environment
-([`0003-deterministic-build-environment.md`](0003-deterministic-build-environment.md)),
+([`0003-deterministic-build-environment.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0003-deterministic-build-environment.md)),
 which it consumes as the toolchain fingerprint.
 
 ## Landing
@@ -384,8 +384,5 @@ Empty while this ZRC is `draft`.
 
 ## Discussion
 
-Board rows carrying `zrc-0007`, per
-[`../agent/NATIVE_CHANNEL.md`](../agent/NATIVE_CHANNEL.md), until the native
-wiki in
-[`0004-wiki-daily-board-public-page.md`](0004-wiki-daily-board-public-page.md)
-carries the page for it.
+Use [native fleet communication](../agent/FLEET_GUIDE.md#3-talk-to-the-fleet)
+and tag messages with `zrc-0007`.

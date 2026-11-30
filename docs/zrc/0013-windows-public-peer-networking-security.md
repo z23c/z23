@@ -16,7 +16,7 @@
 A native Windows box can now run as a public ZClassic peer through the
 documented service lane (`make windows-service-install` /
 `windows-service-status` in `docs/node/WINDOWS.md`). That is public peering, not
-private fleet membership ([`0009-private-fleet-on-a-public-network.md`](0009-private-fleet-on-a-public-network.md)).
+private fleet membership ([`0009-private-fleet-on-a-public-network.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0009-private-fleet-on-a-public-network.md)).
 
 Three security gaps showed up the moment the Windows node came online:
 
@@ -45,7 +45,7 @@ Three security gaps showed up the moment the Windows node came online:
    the fleet default; a stub binary must not be claimed as a fleet node.
 
 Streams, pairing, and private rooms already have ZRCs
-([`0002-streams-over-the-peer-link.md`](0002-streams-over-the-peer-link.md),
+([`0002-streams-over-the-peer-link.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0002-streams-over-the-peer-link.md),
 0009). This ZRC does not add a new wire protocol. It states the Windows
 public-peer security floor so Linux, Mac, and Windows workers share one
 checklist.

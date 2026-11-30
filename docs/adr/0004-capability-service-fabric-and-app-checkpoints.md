@@ -15,7 +15,7 @@
 - **Related:** [`ADR-0002`](./0002-sealed-consensus-core.md),
   [`HANDOFF.md`](../agent/HANDOFF.md),
   [`self-verified-tip-plan.md`](../work/self-verified-tip-plan.md), and
-  [`LLM-C23-APP-PLATFORM-CHECKLIST.md`](../work/LLM-C23-APP-PLATFORM-CHECKLIST.md).
+  [historical App platform checklist](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/work/LLM-C23-APP-PLATFORM-CHECKLIST.md).
 
 ---
 

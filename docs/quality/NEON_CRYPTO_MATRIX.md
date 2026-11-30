@@ -106,7 +106,7 @@ point of this document.
   native-width on arm64, and upstream ships no NEON backend. There is nothing
   to accelerate honestly; the vendored archive's own constant-time code is the
   tier on both arches.
-- **AES-256 / Curve25519 / Ed25519 / SHA-512 / SHA-1 / RIPEMD-160 /
+- **AES-256 / Curve25519 / Ed25519 / SHA-1 / RIPEMD-160 /
   BLAKE2s / BLAKE3.** No SIMD tier exists on **either** arch.
   That is a parity decision as much as a priority one: a one-sided arm64 tier
   would make the two platforms diverge in timing but not in output, and the

@@ -23,7 +23,6 @@ docs/quality/BENCHMARKS_LOG.md -> tools/bench_cold_import_equivalence.sh
 docs/dev/BUILD.md -> vendor/sqlite3.c
 
 # (a) design memos — files the plan would create.
-docs/work/ladder-carve-audit.md -> tools/scripts/check_no_rowcount_install.sh
 docs/work/reducer-shielded-consensus-plan.md -> tests/harness/src/test_shielded_consensus_stage.c
 docs/work/self-verified-tip-plan.md -> core/modules/validation/src/verify_queue.c
 docs/node/shielded-history-importer.md -> chainstate_legacy_reader.c/.h
@@ -32,4 +31,3 @@ docs/work/wire-next-wave-specs.md -> engine/modules/sim/src/simnet_wire_app.c
 docs/work/wire-next-wave-specs.md -> tests/harness/src/test_simnet_wire_app.c
 
 # (b) a roadmap doc that never landed under that name.
-docs/node/shielded-history-importer.md -> docs/SOVEREIGN-NETWORK-ROADMAP.md

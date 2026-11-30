@@ -1,12 +1,18 @@
 # Chain-Tip-Durability Collapse — the wedge-class kill
 
-The corrected mechanism (move the coins set INTO progress.kv as a `coins` table)
-has **landed** (`engine/modules/storage/src/coins_kv.c`); `coins_kv` is now the **sole live
-UTXO author and read source** (the event_log / `utxo_projection.db` is seed-only).
+The historical fix placed coins and stage progress in one kernel store. The
+current kernel store is `consensus.db`, migrated from the former `progress.kv`
+(`engine/modules/storage/src/progress_store.c`). One durable chain-state
+writer is not yet proven; see [CHAIN_AUTHORITY.md](CHAIN_AUTHORITY.md) for
+the current mutation paths.
+<!-- claim: symbol-present progress_store_open engine/modules/storage/src/progress_store.c # kernel store and migration -->
 This doc is the rationale of record for the `coins_kv` subsystem — the WHY/invariant
 anchor cited by the source.
 
 ## The disease (resolved by the rip-out below)
+
+The following design and measurements refer to the former store layout.
+Current ownership and physical storage are described by CHAIN_AUTHORITY.md.
 
 The served chain tip / "coins applied through N" **was** recorded
 **redundantly** in multiple stores with **no atomic cross-commit**, so any

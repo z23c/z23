@@ -55,8 +55,9 @@ growth_permille = 1000 * (cost per tx at the largest scale)
 
 An O(n) fold keeps per-tx cost flat — ~1000 permille on a fast box, a slow box,
 or a loaded box. An O(n²) fold makes per-tx cost grow with n, so over a 4×
-workload span it lands at several thousand. The threshold is therefore a
-property of the **algorithm**, not of the machine.
+workload span it lands at several thousand. The ratio reduces dependence on absolute host speed, but cache behavior,
+contention and workload shape still affect it; the threshold is calibrated,
+not a machine-independent proof.
 
 Absolute ns figures (`fold_ns_per_tx`, `total_ns_per_block`) are still reported.
 They are **information for a human**, explicitly not a gate.
@@ -102,10 +103,10 @@ Two runs at the same config fold byte-identical blocks; only the ns figures move
 
 ### Why the minimum, not the median or the mean
 
-A single sample per ladder point is not enough. Timing noise on a
-shared host is **one-sided** — contention from a co-resident process, cache
-eviction, SMT sibling pressure, and page faults can only ever *add* time to a
-sample, never remove it. A single sample therefore reports whatever
+A single sample per ladder point is not enough. The estimator models interference on a
+shared host as one-sided: contention, cache eviction, SMT sibling pressure
+and page faults can add time to a sample. That model is not a guarantee
+that repeated samples experience identical conditions. A single sample therefore reports whatever
 contamination that one window happened to carry, with no way to tell a clean
 reading from a contaminated one. A solo run on a loaded box can inflate clean scale-1 fold cost up to 2.0x
 (about 9,600 to 10,000 ns/tx against a ~4,795 ns/tx floor) from an ~8 ms
@@ -121,8 +122,8 @@ happened to be. It is also the *stricter* choice for the self-test in
 least 4.0x the clean arm at every ladder point: additive one-sided noise `d`
 on both arms drags the observed ratio `(A+d)/(C+d)` toward 1.0, so noise is
 what could either mask a real regression or manufacture a false one. Taking
-the minimum on both arms strips `d` from both, so it can neither inflate the
-armed arm into passing nor inflate the clean arm into failing. Default
+the minimum can reduce this interference; it does not prove that either arm
+was uncontaminated or eliminate asymmetric noise. Default
 `reps = 3` (`SIMNET_PERF_DEFAULT_REPS` in `engine/modules/sim/include/sim/simnet_perf.h`)
 costs roughly 2x the wall time of `reps = 1`.
 
@@ -152,9 +153,8 @@ behind and is never probed by the measured phase at all — it changes almost
 nothing. Measured at scale 1: ballast-after moved the armed/clean ratio 4.4x
 → 4.8x; ballast-before moved it 6.3-8.4x. This is the cheap axis for
 discrimination margin: it deepens every probe without timing one additional
-transaction. The clean arm is unaffected either way — a real hash scatters
-the same entries and stays O(1), so `fold_growth_permille` on the clean arm is
-unchanged by `funding_multiple`.
+transaction. A normal hash scatters entries; the calibration observed a relatively stable
+clean growth ratio, but changes in workload or cache behavior can affect it.
 
 The cost is untimed setup only, but the setup is itself O(n²) under the armed
 injection, and the armed arm's *measured* fold also grows (deeper probes cost
@@ -204,11 +204,10 @@ runs, at the default workload:
 1800 sits inside that gap: 34% above the worst clean observation (1339), 46%
 below the best armed one (3347).
 
-**The 1800 threshold is independent of the workload**; it is the value the
-calibration gap above supports. `test_simnet_perf.c` re-proves
-both directions (budget passes clean, fails armed) on every suite run, so a
-threshold that drifted into "always passes" territory would show up as a
-failing self-test, not as silence.
+**The 1800 threshold applies to the calibrated workload**; it is the value the
+calibration gap above supports. The dedicated `sim-perf-teeth` lane checks both budget directions.
+The in-suite test prints the budget results and separately asserts per-scale
+armed-versus-clean discrimination, as described below.
 
 Separately, and earlier the same day: the **in-suite** group stopped asserting
 these absolute budgets at all. A healthy tree failed the budget assertion
@@ -373,8 +372,8 @@ Metrics:
 
 | Metric | Kind | Meaning |
 |--------|------|---------|
-| `fold_growth_permille` | **gated**, machine-independent | per-tx `connect_block` cost growth across the ladder |
-| `total_growth_permille` | **gated**, machine-independent | same, including harness-side tx assembly |
+| `fold_growth_permille` | **gated**, calibrated growth ratio | per-tx `connect_block` cost growth across the ladder |
+| `total_growth_permille` | **gated**, calibrated growth ratio | same, including harness-side tx assembly |
 | `fold_ns_per_tx` | informational, per-machine | absolute fold cost at the largest scale |
 | `total_ns_per_block` | informational, per-machine | absolute total cost at the largest scale |
 | `measured_txs` | anti-vacuity | transactions actually folded |

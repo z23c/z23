@@ -6,7 +6,7 @@ description: Use when developing Z23 as a maintainer or fleet member, understand
 Public volunteers use `.github/CONTRIBUTING.md` and the `z23-work` skill, not
 this one.
 
-Read [`AGENTS.md`](../../../AGENTS.md), then [`docs/THE_Z23_WAY.md`](../../../docs/THE_Z23_WAY.md), then one section of [`docs/dev/DEVELOPING.md`](../../../docs/dev/DEVELOPING.md). Find the section with `grep -n '^## ' docs/dev/DEVELOPING.md`:
+Read [`AGENTS.md`](../../../AGENTS.md). Use [`docs/THE_Z23_WAY.md`](../../../docs/THE_Z23_WAY.md) for the development loop and consult the relevant section of [`docs/dev/DEVELOPING.md`](../../../docs/dev/DEVELOPING.md) for the task. Find the section with `grep -n '^## ' docs/dev/DEVELOPING.md`:
 
 | Step | Section |
 | --- | --- |

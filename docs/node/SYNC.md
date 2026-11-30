@@ -204,6 +204,21 @@ and file-service serving.
 
 ---
 
+## FlySync island start
+
+FlySync is an optional start for an empty datadir. It is off by default.
+Start the node with `-flysync` to request it. FlySync fetches a state bundle
+at a compiled checkpoint and verifies the 28-header window ending there.
+It then validates blocks above that checkpoint. The node does not serve
+history below the checkpoint. Use another path if you need full history.
+
+If the offer, header-window walk or installation cannot complete within
+its bounds, FlySync logs a reason and falls back to normal sync. Later
+starts of that datadir continue normal sync. A datadir with existing chain
+state cannot use this option.
+
+<!-- claim: symbol-present flysync_island_boot_gate engine/composition/src/flysync_island.c # FlySync start and fallback -->
+
 ## Method 2 (native): Full P2P Sync (hours to days)
 
 One field report (WSL2, 2026-11-25) validated from genesis at about 10 blocks/s,
@@ -251,7 +266,7 @@ the forward-pass qsort when a genuine flat file's rows are already in
 writer order. Neither changes a consensus predicate or mandatory
 verification step, and neither holds a lock while sampling — see the
 locking note at the top of `block_index_flat_header.c`. Numbers land in
-`docs/experiments/2026-09-03-sync-throughput.md`.
+[the historical sync measurement](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-03-sync-throughput.md).
 
 ---
 
@@ -355,13 +370,13 @@ forward to the PoW-proven header tip
 (`active_chain_extend_window`, line 1148) instead of FATAL-ing "Run
 --importblockindex". The artifact is **release-assisted borrowed state**:
 its payload digest authenticates bytes and the header match verifies chain
-location, but neither proves the UTXO/Sapling/Sprout/nullifier contents because
-ZClassic headers commit no such roots. The **fold-from-checkpoint** path
+location. Headers commit the Sapling tree root, but matching a header does not
+supply its leaf history or prove a peer's UTXO, Sprout or nullifier state. The **fold-from-checkpoint** path
 below (`-refold-from-anchor` / `-load-verify-boot`) folds forward from the
 verified compiled checkpoint instead of accepting this loader's borrowed
 tip-height seed; making it the cold-start default and deleting the
 borrowed-seed machinery is still open work — design
-`docs/work/never-stuck-plan.md`, posture `HANDOFF.md`.
+[the historical design](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/work/never-stuck-plan.md), posture `HANDOFF.md`.
 
 ### Fold from checkpoint (skip the from-genesis reducer fold)
 

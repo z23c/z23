@@ -1,9 +1,9 @@
 # Z23 Validation Audit Matrix
 
-Exactly what cryptographic validation happens at each stage of block
-processing. Assume nothing — every hash, signature, and proof is verified by one
-of these layers. Operator-facing sync/recovery is in [`SYNC.md`](../node/SYNC.md);
-this doc is the validation/format reference.
+This matrix is a source-navigation overview, not an exhaustive proof of every
+validation path. Checks depend on the caller, inputs and enabled modes; inspect
+the relevant code and evidence. Operator-facing sync/recovery is in
+[`SYNC.md`](../node/SYNC.md).
 
 ## Validation Stages
 
@@ -12,16 +12,22 @@ this doc is the validation/format reference.
 | LevelDB load          | assumed | no  | no  | no    | no        | no    |
 | Block file scan       | compute | no  | no  | no    | no        | no    |
 | `accept_block_header` | verify  | YES | no  | no    | no        | no    |
-| `check_block`         | no      | no  | YES | no    | no        | no    |
+| `check_block`         | no      | optional | optional | no | no | no |
 | `contextual_check`    | no      | YES | no  | no    | no        | no    |
-| `connect_block`       | no      | no  | no  | YES\* | YES       | YES\* |
+| `connect_block`       | no      | call-dependent | call-dependent | call-dependent | YES | call-dependent |
 | `bg_validation_svc`   | no      | YES | YES | YES   | no        | YES   |
 | `bg_hash_verify_svc`  | YES     | no  | no  | no    | no        | no    |
 | Boot-time checks      | no      | no  | no  | no    | count+XOR | no    |
 | Post-import check     | no      | no  | no  | no    | SHA3      | no    |
 
-\* = skipped below `g_deferred_proof_validation_below_height` (set after fast
-sync, cleared when `bg_validation` completes full chain verification).
+`check_block` takes independent `check_pow` and `check_merkle_root` flags.
+`connect_block` selects expensive checks based on context, including checkpoint
+coverage; a skipped script check is not validation evidence. Shielded proof
+handling has separate conditions: inspect the actual path rather than assuming
+the same defer rule covers every signature and proof.
+
+<!-- claim: symbol-present check_block core/modules/validation/src/check_block.c # caller-selected PoW and Merkle checks -->
+<!-- claim: symbol-present connect_block_expensive_checks_enabled core/modules/validation/src/connect_block.c # context-dependent expensive checks -->
 
 ## Hash Algorithms Used
 

@@ -271,33 +271,16 @@ bytes over the existing content-addressed path, verifies them against that hash
 itself, and refuses anything that does not match. A compromised control channel
 can therefore name a source root; it cannot substitute one.
 
-### Where this loop is real today: Linux dev builds only
+### Proposed loop and local hot-swap boundary
 
-The two halves of the composition do **not** have the same platform reach, and
-conflating them would overstate the whole thing.
-
-*The channel and the source fetch are portable.* The registry, the file-service
-session and content-addressed source fetch build wherever the binary builds —
-that is reason 1 above, and the reason the channel is worth having at all.
-
-*The hot-swap half is not.* `engine/modules/hotswap/src/hotswap_loader.c` nests the entire
-`dlopen` implementation inside `#ifdef ZCL_DEV_BUILD` and then inside
-`#if defined(__linux__) && !defined(_WIN32)`. Every other combination —
-macOS, Windows, and any release build on any platform — compiles the
-`ZCL_HOTSWAP_LOADER_UNAVAILABLE` stub instead, which returns `false` with a
-rejection stage and reason and loads nothing. It fails closed, loudly, by
-design; it does not degrade.
-
-So the honest statement of the fleet dev loop today is: **`z23 remote <node> dev
-hotswap --source-root=<hash>` is a Linux dev-build loop.** On a macOS or Windows
-node, and on any release build, the remote call would reach the leaf and the
-leaf would refuse — which is the correct behavior and still not a working loop.
-Those machines converge by fetching the source root and rebuilding, at rebuild
-cost, not at hot-swap cost. Nothing in this design changes that, and the next
-increment must not be reported as a fleet-wide hot-swap loop until a non-Linux
-activation path exists. `AGENTS.md` records the same boundary for the platform
-baseline generally: named unavailable paths refuse rather than claim Linux
-guarantees.
+The proposed `z23 remote <node> dev hotswap --source-root=<hash>` loop is
+not implemented by this design. Local activation retains its own authorization
+and platform gates. The legacy loader in `engine/modules/hotswap/src/hotswap_loader.c`
+compiles its POSIX `dlopen` path only in development builds and excludes
+Windows; the unsupported-platform and release-build stub refuses. Platform
+availability of a loader does not establish successful or authorized activation.
+Inspect the current loader, module-ABI path and local activation checks for
+the selected candidate.
 
 ## The classification and its gate
 

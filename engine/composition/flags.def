@@ -110,7 +110,7 @@ Z23_FLAG("ZCL_AGENT_DEV_UNIT", "env_build", "zcl23-dev.service", "-",
 Z23_FLAG("ZCL_AGENT_FAST_PLAN_CMD", "env_build", "-", "-",
           "undocumented; first use tools/dev/agent-doctor.sh:auto")
 Z23_FLAG("ZCL_AGENT_ID", "env_runtime", "-", "-",
-          "first use tools/dev/devloop_cycle.c:auto; documented at docs/commons/ZVCS.md:257: [64 agent_id] from ZCL_AGENT_ID")
+          "first use tools/dev/devloop_cycle.c:auto")
 Z23_FLAG("ZCL_AGENT_INDEX_CHECK_FILE", "env_build", "-", "-",
           "undocumented; first use tools/dev/generate-compdb.sh:auto")
 Z23_FLAG("ZCL_AGENT_INDEX_CLANGD_CHECK", "env_build", "0", "-",
@@ -126,13 +126,13 @@ Z23_FLAG("ZCL_AGENT_JSONQ", "env_build", "build/bin/jsonq", "-",
 Z23_FLAG("ZCL_AGENT_LIVE_BIN", "env_build", "-", "-",
           "undocumented; first use tools/dev/agent-doctor.sh:auto")
 Z23_FLAG("ZCL_AGENT_LOOP_BIN", "make_var", "0", "-",
-          "first use Makefile:auto; documented at docs/agent/AGENT_API.md:1145: cache-aware make fast-ci checks; set ZCL_AGENT_LOOP_BIN=1 to also link")
+          "first use Makefile:auto")
 Z23_FLAG("ZCL_AGENT_LOOP_DEPLOY", "make_var", "-", "-",
-          "first use Makefile:auto; documented at docs/agent/AGENT_API.md:1146: build/bin/z23-dev. ZCL_AGENT_LOOP_DEPLOY=stage|dev cannot bypass")
+          "first use Makefile:auto")
 Z23_FLAG("ZCL_AGENT_RELEASE_BIN", "env_build", "build/bin/zclassic23", "-",
           "undocumented; first use tools/dev/agent-doctor.sh:auto")
 Z23_FLAG("ZCL_AGENT_SESSION", "env_runtime", "-", "-",
-          "first use tools/command/native_command.c:auto; documented at docs/node/CUSTODY_MODEL.md:223: as ZCL_AGENT_SESSION=<32 hex chars>")
+          "first use tools/command/native_command.c:auto")
 Z23_FLAG("ZCL_AGENT_SHA3", "env_build", "-", "-",
           "undocumented; first use tools/dev/retrieval-gold-benchmark.sh:auto")
 Z23_FLAG("ZCL_AGENT_SRC_BIN", "env_build", "build/bin/zclassic23-dev", "-",
@@ -148,7 +148,7 @@ Z23_FLAG("ZCL_AGENT_TEST_RUNNER_SCRIPT", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_AGENT_TEST_SCENARIOS_DIR", "env_runtime", "-", "-",
           "undocumented; first use cognition/controllers/src/agent_test_controller.c:auto")
 Z23_FLAG("ZCL_AGENT_TEST_STATUS_DIR", "env_runtime", "-", "-",
-          "first use cognition/controllers/src/agent_test_controller.c:auto; documented at docs/work/os-substrate-plan.md:236: when ZCL_AGENT_TEST_STATUS_DIR is unset — outside any datadir grant.")
+          "first use cognition/controllers/src/agent_test_controller.c:auto")
 Z23_FLAG("ZCL_AIRSHIP_DEF", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_fleet_airship_rules.c:auto")
 Z23_FLAG("ZCL_AIRSHIP_FLOOR", "env_build", "5", "-",
@@ -201,7 +201,7 @@ Z23_FLAG("ZCL_BATCH_FSYNC_SLOW_EWMA_US", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_BENCH_BUDGET_MS", "env_runtime", "-", "-",
           "undocumented; first use engine/entry/main_cli_modes.c:auto")
 Z23_FLAG("ZCL_BENCH_COMMIT", "env_runtime", "-", "-",
-          "first use engine/entry/main_cli_modes.c:auto; documented at docs/work/os/A4-noise-transport-p1.md:311: bench-noise-handshake flag, ZCL_BENCH_COMMIT='$(BUILD_COMMIT)'). Run N=1000")
+          "first use engine/entry/main_cli_modes.c:auto")
 Z23_FLAG("ZCL_BENCH_DIR", "env_runtime", "-", "-",
           "undocumented; first use engine/entry/main_cli_modes.c:auto")
 Z23_FLAG("ZCL_BENCH_HISTORY", "env_runtime", "docs/bench-history.csv", "-",
@@ -219,7 +219,7 @@ Z23_FLAG("ZCL_BETA6_BOOTSTRAP_LISTEN", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_BETA6_BOOTSTRAP_SOURCE", "env_runtime", "-", "-",
           "absolute directory holding the beta6 snapshot (blocks/, blocks/index/, chainstate/) this node serves; environment fallback for -beta6-bootstrap-source, unset = the beta6 bootstrap service stays dormant; first use engine/composition/src/boot_beta6_bootstrap.c:auto; documented at docs/node/BOOTSTRAPPING.md: Serving beta6 clients")
 Z23_FLAG("ZCL_BIN", "env_build", "-", "-",
-          "first use tools/scripts/c3_stopwatch_run_and_record.sh:auto; documented at docs/quality/MVP.md:25: | 3 | **Cold-start sync to tip in <10 min** | Fresh datadir → z23 core sync status repo...")
+          "first use tools/scripts/c3_stopwatch_run_and_record.sh:auto")
 Z23_FLAG("ZCL_BINARY_FALLBACK_THRESHOLD", "env_runtime", "-", "-",
           "undocumented; first use tools/zcl-nodectl.c:auto")
 Z23_FLAG("ZCL_BINARY_SLOTS_DIR", "env_runtime", "-", "-",
@@ -269,7 +269,7 @@ Z23_FLAG("ZCL_BLOCK_INDEX_MEMORY_ROWS", "env_test", "-", "-",
 Z23_FLAG("ZCL_BLOCK_INDEX_PEAK_ROWS", "env_test", "140000", "-",
           "row count of the flat block-index fixture that bil_flat_boot_peak_case loads in a child process to report its peak-memory growth (default 140000); first use tests/harness/src/test_block_index_loader.c:auto")
 Z23_FLAG("ZCL_BLOCK_SCAN_WORKERS", "env_runtime", "-", "-",
-          "first use engine/composition/src/boot_block_file_scan.c:auto; documented at docs/quality/BENCHMARKS_LOG.md:28: | 2026-05-24 | 6e0f6a82c | #1 cold import identity | serial 48.9s / default-workers 57....")
+          "first use engine/composition/src/boot_block_file_scan.c:auto")
 Z23_FLAG("ZCL_BLOCK_TREE_CACHE_BYTES", "env_runtime", "268435456", "-",
           "byte cap for the process-lifetime block tree LevelDB LRU, read by both open sites through boot_block_tree_cache_size; RAM-class boot default LOW 64 MiB / MEDIUM 128 MiB / HIGH 256 MiB, an explicit env always wins (engine/composition/src/boot_block_tree_cache.c:auto)")
 Z23_FLAG("ZCL_BODY_HISTORY_BACKFILL_MODE", "env_runtime", "-", "-",
@@ -277,7 +277,7 @@ Z23_FLAG("ZCL_BODY_HISTORY_BACKFILL_MODE", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_BOOTSTRAP_CC", "env_build", "cc", "-",
           "undocumented; first use tools/dev/source-identity-batch-bootstrap.sh:auto")
 Z23_FLAG("ZCL_BRIEF", "env_runtime", "-", "-",
-          "first use engine/entry/main_cli_dispatch.c:auto; documented at docs/dev/NATIVE_COMMAND_INTERFACE.md:1032: ZCL_BRIEF=1 remains only as a compatibility formatting option for raw")
+          "first use engine/entry/main_cli_dispatch.c:auto")
 Z23_FLAG("ZCL_BUILD_BENCH_FAKE", "env_build", "-", "-",
           "undocumented; first use tools/scripts/build_bench.sh:auto")
 Z23_FLAG("ZCL_BUILD_BENCH_GROUP", "env_build", "netbase_split_host_port", "-",
@@ -428,13 +428,13 @@ Z23_FLAG("ZCL_COMMAND_INPUT_KEYS_RESOLVED_FLOOR", "env_build", "100", "-",
 Z23_FLAG("ZCL_COMMAND_INPUT_KEYS_VERBOSE", "env_build", "0", "-",
           "undocumented; first use tools/lint/lintc/gate_command_input_keys_run.c:auto")
 Z23_FLAG("ZCL_COMMONS_DEMO_RECORD", "env_build", "0", "-",
-          "first use tools/dev/commons_journey_acceptance.sh:auto; documented at docs/dev/DEVELOPING.md:682: writes — ZCL_COMMONS_DEMO_RECORD=1 make commons-demo refreshes")
+          "first use tools/dev/commons_journey_acceptance.sh:auto")
 Z23_FLAG("ZCL_COMMONS_MULTIHOST", "env_build", "0", "-",
           "undocumented; first use tools/dev/commons_journey_acceptance.sh:auto")
 Z23_FLAG("ZCL_CONDITION_COOLDOWN_SCAN_DIR", "env_build", "engine/conditions/src", "-",
           "undocumented; first use tools/lint/lintc/gate_condition_cooldown.c:auto")
 Z23_FLAG("ZCL_CONDITION_COOLDOWN_SELFTEST", "env_build", "0", "-",
-          "first use tools/lint/lintc/gate_condition_cooldown.c:auto; documented at docs/DEFENSIVE_CODING.md:1011: | **E14: check-condition-cooldown** | HARD | Closes the multi-hour page-storm bug class...")
+          "first use tools/lint/lintc/gate_condition_cooldown.c:auto")
 Z23_FLAG("ZCL_CONSENSUS_RULE_SWEEP_BIN", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_consensus_rule_sweep.c:auto")
 Z23_FLAG("ZCL_CONTAINMENT_GREP", "env_build", "-", "-",
@@ -462,9 +462,9 @@ Z23_FLAG("ZCL_COPY_PROVE_STATUS_DIR", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_CORPUS_STORE_ROOT", "env_runtime", "-", "-",
           "undocumented; first use tools/corpus_census_args.c:auto")
 Z23_FLAG("ZCL_CRASH_DATADIR", "env_runtime", "-", "-",
-          "first use tools/crash_recovery_test.c:auto; documented at docs/TENACITY.md:205: ZCL_CRASH_DATADIR unset). All valuable as a regression floor; none sample the")
+          "first use tools/crash_recovery_test.c:auto")
 Z23_FLAG("ZCL_CRASH_REQUIRE_TEETH", "env_runtime", "-", "-",
-          "first use tools/crash_recovery_test.c:auto; documented at docs/quality/CHAOS_HARNESS.md:64: > with ZCL_CRASH_REQUIRE_TEETH=1).")
+          "first use tools/crash_recovery_test.c:auto")
 Z23_FLAG("ZCL_CROSS_TRIPLE", "env_build", "-", "-",
           "undocumented; first use tools/scripts/tor_archives_ready.sh:auto")
 Z23_FLAG("ZCL_CRYPTO_PERF_BASELINE", "env_build", "-", "-",
@@ -472,7 +472,7 @@ Z23_FLAG("ZCL_CRYPTO_PERF_BASELINE", "env_build", "-", "-",
 Z23_FLAG("ZCL_CRYPTO_PERF_BIN", "env_build", "build/bin/zclassic23", "-",
           "undocumented; first use tools/lint/lintc/gate_crypto_perf.c:auto")
 Z23_FLAG("ZCL_CRYPTO_PERF_MARGIN", "env_build", "0.20", "-",
-          "first use tools/lint/lintc/gate_crypto_perf.c:auto; documented at docs/CRYPTO_PERF.md:35: Margin default **20%** (ZCL_CRYPTO_PERF_MARGIN).")
+          "first use tools/lint/lintc/gate_crypto_perf.c:auto")
 Z23_FLAG("ZCL_CS_ARTIFACT_ROOT", "env_build", "-", "-",
           "undocumented; first use tools/scripts/cold_start_to_tip_stopwatch.sh:auto")
 Z23_FLAG("ZCL_CS_BUDGET_SECS", "env_build", "600", "-",
@@ -482,7 +482,7 @@ Z23_FLAG("ZCL_CS_BUNDLE_PATH", "env_build", "-", "-",
 Z23_FLAG("ZCL_CS_EXPECTED_TIP", "env_build", "-", "-",
           "first use tools/scripts/cold_start_to_tip_stopwatch.sh:auto; documented at tools/scripts/cold_start_to_tip_stopwatch.sh: tip the peer start_height must approach")
 Z23_FLAG("ZCL_CS_FILE_PEER", "env_build", "-", "-",
-          "first use tools/scripts/c3_stopwatch_run_and_record.sh:auto; documented at docs/quality/stopwatch-gates.md:278: | run | ZCL_PEER | ZCL_CS_FILE_PEER | verdict | wall | final H/* | network tip |")
+          "first use tools/scripts/c3_stopwatch_run_and_record.sh:auto")
 Z23_FLAG("ZCL_CS_FRONTIER_BUSY_TIMEOUT_SECS", "env_build", "120", "-",
           "undocumented; first use tools/scripts/cold_start_to_tip_stopwatch.sh:auto")
 Z23_FLAG("ZCL_CS_OWNER", "env_build", "build/bin/c3-supervised-owner", "-",
@@ -552,7 +552,7 @@ Z23_FLAG("ZCL_CYCLOMATIC_ROOT", "env_build", "-", "-",
           "which directory the complexity gate scans; a test rail so the selftest "
           "can measure a planted fixture instead of the whole checkout")
 Z23_FLAG("ZCL_DATADIR", "env_runtime", "-", "-",
-          "first use engine/entry/main_cli_modes.c:auto; documented at docs/quality/BENCHMARKS_LOG.md:34: | 2026-06-04 | 671fd79e3 | #6 soak-ci proxy (make soak-ci, 180s --ci-proxy) | machinery...")
+          "first use engine/entry/main_cli_modes.c:auto")
 Z23_FLAG("ZCL_DB_BACKUP_BEFORE_MIGRATE", "env_runtime", "-", "-",
           "set by -db-backup-before-migrate (engine/composition/src/args.c:746); "
           "first use engine/models/src/database_backup.c:auto; when set, copies "
@@ -565,9 +565,9 @@ Z23_FLAG("ZCL_DB_LONG_OP_LOG_ALL", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_DB_TXN_TRACE", "env_runtime", "-", "-",
           "undocumented; first use platform/modules/util/src/db_txn_trace.c:auto")
 Z23_FLAG("ZCL_DEPLOY_ALLOW_CANONICAL", "env_runtime", "0", "-",
-          "first use engine/composition/src/consensus_state_install_runtime.c:auto; documented at docs/agent/AGENT_API.md:977: lane is refused by default; set ZCL_DEPLOY_ALLOW_CANONICAL=1 only for a")
+          "first use engine/composition/src/consensus_state_install_runtime.c:auto")
 Z23_FLAG("ZCL_DEPLOY_EXPECT_ARTIFACT_SHA256", "env_build", "-", "-",
-          "first use tools/deploy_verify.sh:auto; documented at docs/agent/AGENT_API.md:652: also compares ZCL_DEPLOY_EXPECT_ARTIFACT_SHA256 with the SHA-256 of the")
+          "first use tools/deploy_verify.sh:auto")
 Z23_FLAG("ZCL_DEPLOY_EXPECT_SOURCE_ID", "env_build", "-", "-",
           "undocumented; first use tools/deploy_verify.sh:auto")
 Z23_FLAG("ZCL_DEPLOY_FROZEN_CANDIDATE", "make_var", "-", "-",
@@ -629,7 +629,7 @@ Z23_FLAG("ZCL_DEV_ACTIVE_OUTPUT", "env_build", "-", "-",
 Z23_FLAG("ZCL_DEV_AGENT_TIMEOUT", "env_build", "10", "-",
           "undocumented; first use tools/dev/deploy-dev-lane.sh:auto")
 Z23_FLAG("ZCL_DEV_ALLOW_AUTO_REINDEX_DEPLOY", "env_runtime", "0", "-",
-          "first use tools/dev/dev_activation.c:auto; documented at docs/agent/AGENT_API.md:1004: explicit_recovery_env='ZCL_DEV_ALLOW_AUTO_REINDEX_DEPLOY'. Set that")
+          "first use tools/dev/dev_activation.c:auto")
 Z23_FLAG("ZCL_DEV_ALLOW_OOM_BUDGET_DROPIN", "env_build", "0", "-",
           "undocumented; first use tools/dev/deploy-dev-lane.sh:auto")
 Z23_FLAG("ZCL_DEV_ALLOW_REINDEX_DROPIN", "env_build", "0", "-",
@@ -639,7 +639,7 @@ Z23_FLAG("ZCL_DEV_ALLOW_REJECTED_GENERATION", "env_build", "0", "-",
 Z23_FLAG("ZCL_DEV_ARTIFACT_CACHE", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_dev_platform.c:auto")
 Z23_FLAG("ZCL_DEV_BENCH_ACTIVATE", "env_build", "0", "-",
-          "first use tools/dev/dev-loop-bench.sh:auto; documented at docs/agent/AGENT_API.md:1224: and separate hot-swap/reload SLO verdicts. With ZCL_DEV_BENCH_ACTIVATE=1")
+          "first use tools/dev/dev-loop-bench.sh:auto")
 Z23_FLAG("ZCL_DEV_BENCH_CMD_CONTROLLER", "env_build", "-", "-",
           "undocumented; first use tools/dev/dev-loop-bench.sh:auto")
 Z23_FLAG("ZCL_DEV_BENCH_CMD_HEADER", "env_build", "-", "-",
@@ -711,7 +711,7 @@ Z23_FLAG("ZCL_DEV_LOOP_TEST_BIN", "env_build", "-", "-",
 Z23_FLAG("ZCL_DEVLOOP_TEST_FORCE_CACHE_COPY", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_dev_platform.c:auto")
 Z23_FLAG("ZCL_DEVLOOP_TEST_PROCESS", "env_test", "-", "-",
-          "first use tests/harness/src/test_dev_platform.c:auto; documented at docs/dev/HOTSWAP.md:311: ZCL_DEVLOOP_TEST_PROCESS=1 fixture opt-in; release builds retain the literal")
+          "first use tests/harness/src/test_dev_platform.c:auto")
 Z23_FLAG("ZCL_DEVLOOP_TEST_WAIT_REPORT_FD", "env_test", "-", "-",
           "test-only descriptor receiving output-wait descriptor and budget observations; first use tools/dev/devloop_process.c:auto")
 Z23_FLAG("ZCL_DEVLOOP_TEST_WATCH_STALL", "env_runtime", "-", "-",
@@ -735,7 +735,7 @@ Z23_FLAG("ZCL_DEV_PROOF_TEST_LINK_ERRNO", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_DEV_PROOF_VERDICT_MMR", "env_runtime", "-", "-",
           "absolute directory of the signed append-only verdict MMR, unset = off; after an accepted proof it records signed PASS leaves and extends the MMR, never skips a group; first use tools/dev/dev_proof_verdict_mmr.c:auto")
 Z23_FLAG("ZCL_DEV_PROOF_WARM", "env_test", "-", "-",
-          "first use tests/harness/src/test_impact_composition.c:auto; documented at docs/experiments/2026-09-03-proof-warm-start.md:32: ZCL_DEV_PROOF_WARM=0 forces the cold path for measurement. It is")
+          "first use tests/harness/src/test_impact_composition.c:auto")
 Z23_FLAG("ZCL_DEV_RECOVERY_ACTIVE_COMMAND", "env_build", "-", "-",
           "undocumented; first use tools/dev/recover-dev-lane.sh:auto")
 Z23_FLAG("ZCL_DEV_RECOVERY_BLOCK_INDEX", "env_build", "-", "-",
@@ -793,7 +793,7 @@ Z23_FLAG("ZCL_DEV_RUNNING_EXE_COMMAND", "env_build", "-", "-",
 Z23_FLAG("ZCL_DEV_SKIP_BUILD", "env_build", "0", "-",
           "undocumented; first use tools/dev/deploy-dev-lane.sh:auto")
 Z23_FLAG("ZCL_DEV_SOURCE_ID", "env_build", "-", "-",
-          "first use tools/dev/deploy-dev-lane.sh:auto; documented at docs/agent/AGENT_API.md:1141: ZCL_DEV_SOURCE_ID nor an activation environment switch can authorize a")
+          "first use tools/dev/deploy-dev-lane.sh:auto")
 Z23_FLAG("ZCL_DEV_SOURCE_ROOT", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/testcache.c:auto")
 Z23_FLAG("ZCL_DEV_START_COMMAND", "env_build", "-", "-",
@@ -871,7 +871,7 @@ Z23_FLAG("ZCL_DRIFT_PID", "env_build", "-", "-",
 Z23_FLAG("ZCL_DRIFT_PIN_FILE", "env_build", "-", "-",
           "undocumented; first use tools/scripts/build_drift_probe.sh:auto")
 Z23_FLAG("ZCL_DRIFT_PIN_TAG", "env_build", "-", "-",
-          "first use tools/scripts/build_drift_probe.sh:auto; documented at docs/node/RELEASE_CANDIDATE_PIN.md:31: append-only. The last line is the active pin unless ZCL_DRIFT_PIN_TAG names")
+          "first use tools/scripts/build_drift_probe.sh:auto")
 Z23_FLAG("ZCL_DRIFT_ROTATE_BYTES", "env_build", "52428800", "-",
           "undocumented; first use tools/scripts/build_drift_probe.sh:auto")
 Z23_FLAG("ZCL_DRIFT_UNIT", "env_build", "z23-node", "-",
@@ -913,11 +913,11 @@ Z23_FLAG("ZCL_EXPLORER_CSS_FILE", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_EXPLORER_CSS_LIVE", "env_runtime", "-", "-",
           "undocumented; first use contexts/explorer/controllers/src/explorer_controller.c:auto")
 Z23_FLAG("ZCL_EXPLORER_DATADIR", "env_build", "-", "-",
-          "first use tools/scripts/zcl-explorer-cert.sh:auto; documented at docs/BLOCK_EXPLORER_HOSTING.md:51: domain (override with ZCL_EXPLORER_USER / ZCL_EXPLORER_DATADIR /")
+          "first use tools/scripts/zcl-explorer-cert.sh:auto")
 Z23_FLAG("ZCL_EXPLORER_DOMAIN", "env_build", "-", "-",
-          "first use tools/scripts/zcl-explorer-cert.sh:auto; documented at docs/BLOCK_EXPLORER_HOSTING.md:52: ZCL_EXPLORER_DOMAIN if needed):")
+          "first use tools/scripts/zcl-explorer-cert.sh:auto")
 Z23_FLAG("ZCL_EXPLORER_USER", "env_build", "-", "-",
-          "first use tools/scripts/zcl-explorer-cert.sh:auto; documented at docs/BLOCK_EXPLORER_HOSTING.md:51: domain (override with ZCL_EXPLORER_USER / ZCL_EXPLORER_DATADIR /")
+          "first use tools/scripts/zcl-explorer-cert.sh:auto")
 Z23_FLAG("ZCL_EXPORT_BINARY", "env_build", "-", "-",
           "undocumented; first use platform/deploy/z23-bundle-export.sh:auto")
 Z23_FLAG("ZCL_EXPORT_CONSENSUS_SNAPSHOT_ON_BOOT", "env_runtime", "-", "-",
@@ -933,23 +933,23 @@ Z23_FLAG("ZCL_EXTERNALIP_FLAG", "env_build", "-", "-",
 Z23_FLAG("ZCL_FAST_BASE", "env_build", "-", "-",
           "undocumented; first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_BUILD_SOURCE_RECORD", "env_build", "-", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/dev/DEVELOPING.md:283: or pass BUILD_SOURCE_RECORD or ZCL_FAST_BUILD_SOURCE_RECORD; the owning")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_CACHE", "env_build", "1", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1282: Use ZCL_FAST_CACHE=0 to force a rerun,")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_CACHE_DIR", "env_build", "-", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1284: ZCL_FAST_CACHE_DIR=... to move it.")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_CACHE_RESET", "env_build", "0", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1283: ZCL_FAST_CACHE_RESET=1 to clear the green-input cache, or")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_CC", "make_var", "-", "-",
-          "first use Makefile:auto; documented at docs/agent/AGENT_API.md:1275: Override with ZCL_FAST_CC='ccache cc'. Use ZCL_FAST_JOBS=N,")
+          "first use Makefile:auto")
 Z23_FLAG("ZCL_FAST_CHANGED_FILES", "env_build", "-", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/dev/fast-path.md:123: ZCL_FAST_CHANGED_FILES_ONLY=1 when ZCL_FAST_CHANGED_FILES[_FILE] is already")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_CHANGED_FILES_FILE", "env_build", "-", "-",
           "undocumented; first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_CHANGED_FILES_ONLY", "env_build", "0", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1279: ZCL_FAST_CHANGED_FILES_ONLY=1 when an explicit changed-file list is exact,")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_COMPILE", "env_build", "changed", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1276: ZCL_FAST_COMPILE=dev to force full fast-compile,")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_COMPILE_SCOPE_PROOF", "env_build", "-", "-",
           "undocumented; first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_DEV_NODE_BIN", "env_build", "build/bin/z23-dev", "-",
@@ -957,17 +957,17 @@ Z23_FLAG("ZCL_FAST_DEV_NODE_BIN", "env_build", "build/bin/z23-dev", "-",
 Z23_FLAG("ZCL_FAST_IMPACT_RULES_FILE", "env_build", "-", "-",
           "undocumented; first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_JOBS", "env_build", "-", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1275: Override with ZCL_FAST_CC='ccache cc'. Use ZCL_FAST_JOBS=N,")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_LIVE", "env_build", "auto", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1281: ZCL_FAST_STRICT_TESTS=1, and ZCL_FAST_LIVE=0 as needed.")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_NODE_BIN", "env_build", "build/bin/z23", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/dev/fast-path.md:135: binary with ZCL_FAST_NODE_BIN=... or skip the live check with")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_STRICT_TESTS", "env_build", "0", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1281: ZCL_FAST_STRICT_TESTS=1, and ZCL_FAST_LIVE=0 as needed.")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_TEST_JOBS", "env_build", "-", "-",
           "undocumented; first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FAST_TESTS", "env_build", "-", "-",
-          "first use tools/agent_fast_ci.sh:auto; documented at docs/agent/AGENT_API.md:1280: ZCL_FAST_TESTS=group[,group],")
+          "first use tools/agent_fast_ci.sh:auto")
 Z23_FLAG("ZCL_FEELER_INTERVAL_SECS", "env_runtime", "-", "-",
           "undocumented; first use core/modules/net/src/connman_dialer.c:auto")
 Z23_FLAG("ZCL_FILE_PURPOSE_ROOT", "env_build", ".", "-",
@@ -999,7 +999,7 @@ Z23_FLAG("ZCL_FLEET_FACTS_ROOT", "env_build", "-", "-",
 Z23_FLAG("ZCL_FLEET_ID_SALT", "env_build", "-", "-",
           "undocumented; first use tools/dev/fleet-identity.sh:228")
 Z23_FLAG("ZCL_FLEET_OBS_BIN", "env_build", "-", "-",
-          "first use tools/lint/lintc/gate_fleet_observations.c:auto; documented at docs/experiments/FLEET_LEDGER_COLUMNS.md:26: ZCL_FLEET_OBS_BIN=/tmp/z23-fleet-observe /")
+          "first use tools/lint/lintc/gate_fleet_observations.c:auto")
 Z23_FLAG("ZCL_FLEET_OBS_DEF", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_fleet_observations.c:auto")
 Z23_FLAG("ZCL_FLEET_OBS_FIXTURE", "env_build", "-", "-",
@@ -1033,7 +1033,7 @@ Z23_FLAG("ZCL_FULL_FOLD_FROM_GENESIS", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_FUZZ_DETECT_LEAKS", "env_build", "0", "-",
           "undocumented; first use tools/scripts/background_quality_lane.sh:auto")
 Z23_FLAG("ZCL_FUZZ_DURATION", "env_build", "900", "-",
-          "first use tools/scripts/background_quality_lane.sh:auto; documented at docs/agent/AGENT_API.md:1404: duration is 900 seconds per fuzzer; override with ZCL_FUZZ_DURATION.")
+          "first use tools/scripts/background_quality_lane.sh:auto")
 Z23_FLAG("ZCL_FUZZ_OVERLAY_ARM_STATS", "env_runtime", "-", "-",
           "undocumented; first use tools/fuzz/fuzz_overlay.c:auto")
 Z23_FLAG("ZCL_FUZZ_REPLAY_CONFIRM_TIMEOUT", "env_build", "15", "-",
@@ -1244,7 +1244,7 @@ Z23_FLAG("ZCL_HOST_WATCHDOG_USER", "env_build", "-", "-",
 Z23_FLAG("ZCL_HOST_WATCHDOG_WEDGE_CYCLES", "env_build", "5", "-",
           "undocumented; first use platform/deploy/z23-host-watchdog.sh:auto")
 Z23_FLAG("ZCL_HOTSWAP_ACTIVATE", "env_runtime", "-", "-",
-          "first use engine/modules/hotswap/src/hotswap_activate_gate.c:auto; documented at docs/agent/AGENT_API.md:1242: ZCL_HOTSWAP_ACTIVATE=1; canonical refused). make hotswap-module-so")
+          "first use engine/modules/hotswap/src/hotswap_activate_gate.c:auto")
 Z23_FLAG("ZCL_HOTSWAP_BENCH_RUNS", "env_build", "20", "-",
           "undocumented; first use tools/dev/hotswap-resident-bench.sh:auto")
 Z23_FLAG("ZCL_HOTSWAP_BENCH_TARGET_US", "env_build", "250000", "-",
@@ -1286,7 +1286,7 @@ Z23_FLAG("ZCL_HOTSWAP_NODE_BINARY", "env_build", "build/bin/zclassic23-dev", "-"
 Z23_FLAG("ZCL_HOTSWAP_PACKAGE_DIR", "env_build", "-", "-",
           "undocumented; first use tools/dev/hotswap-package.sh:auto")
 Z23_FLAG("ZCL_HOTSWAP_PRELOAD", "env_runtime", "-", "-",
-          "first use tools/command/native_command.c:auto; documented at docs/agent/AGENT_API.md:1246: ZCL_HOTSWAP_PRELOAD=<module.so> on a one-shot CLI) runs the freshly")
+          "first use tools/command/native_command.c:auto")
 Z23_FLAG("ZCL_HOTSWAP_PROBE_CASES", "env_build", "-", "-",
           "undocumented; first use tools/dev/hotswap-candidates.sh:auto")
 Z23_FLAG("ZCL_HOTSWAP_SERVICE_FIXTURE", "env_build", "0", "-",
@@ -1308,7 +1308,7 @@ Z23_FLAG("ZCL_HOTSWAP_TEST_MODULE", "env_test", "-", "-",
 Z23_FLAG("ZCL_HOTSWAP_VERIFY_DIR", "env_build", "-", "-",
           "undocumented; first use tools/dev/hotswap-verify.sh:auto")
 Z23_FLAG("ZCL_HUMAN", "env_test", "-", "-",
-          "first use tests/harness/src/test_cli_render.c:auto; documented at docs/dev/NATIVE_COMMAND_INTERFACE.md:1142: overridden: ZCL_HUMAN=1 (also true/yes/on) forces it even on a pipe")
+          "first use tests/harness/src/test_cli_render.c:auto")
 Z23_FLAG("ZCL_IDENTITY_PARSER_BASELINE", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_identity_parser_single.c:auto")
 Z23_FLAG("ZCL_IDENTITY_PARSER_CEILING", "env_build", "-", "-",
@@ -1483,7 +1483,7 @@ Z23_FLAG("ZCL_LAND_WINDOW_HOST", "env_runtime", "-", "-",
           "excludes from foreign windows; default the node name; first use "
           "tools/command/native_dev_land.c:auto")
 Z23_FLAG("ZCL_LANE_AGENT_TIMEOUT", "env_build", "10", "-",
-          "first use tools/scripts/lane_health.sh:auto; documented at docs/agent/AGENT_API.md:1025: ZCL_LANE_AGENT_TIMEOUT (default 10 seconds), separate from the cheap generic")
+          "first use tools/scripts/lane_health.sh:auto")
 Z23_FLAG("ZCL_LANE_HEALTH_SELFTEST", "env_build", "0", "-",
           "undocumented; first use tools/scripts/lane_health.sh:auto")
 Z23_FLAG("ZCL_LANE_LAG_WARN", "env_build", "10", "-",
@@ -1491,7 +1491,7 @@ Z23_FLAG("ZCL_LANE_LAG_WARN", "env_build", "10", "-",
 Z23_FLAG("ZCL_LANE_RECOVERY_ALLOW_STALE_HEADER_IMPORT", "env_build", "0", "-",
           "undocumented; first use tools/scripts/lane_recover.sh:auto")
 Z23_FLAG("ZCL_LANE_RECOVERY_APPLY", "env_build", "0", "-",
-          "first use tools/scripts/lane_recover.sh:auto; documented at docs/agent/AGENT_API.md:1013: ZCL_LANE_RECOVERY_APPLY=1 are containment probes: they refuse before unit,")
+          "first use tools/scripts/lane_recover.sh:auto")
 Z23_FLAG("ZCL_LANE_RECOVERY_HEALTH_JSON", "env_build", "-", "-",
           "undocumented; first use tools/scripts/lane_recover.sh:auto")
 Z23_FLAG("ZCL_LANE_RECOVERY_IMPORT_HEADERS", "env_build", "0", "-",
@@ -1557,7 +1557,7 @@ Z23_FLAG("ZCL_LINT_JOBS", "env_build", "8", "-",
 Z23_FLAG("ZCL_BUILD_MAX_JOBS", "env_build", "-", "-",
           "Positive decimal uint32 cap for native build parallelism; only lowers the CPU/memory-derived count; invalid values refuse the build.")
 Z23_FLAG("ZCL_LINT_MODE", "env_runtime", "FAIL", "-",
-          "first use tools/lint/lintc/gate_ratchet_ports.c:auto; documented at docs/agent/AI_SAFETY_GATES.md:153: invokes it as ZCL_LINT_MODE=FAIL, which fails on any violation and ignores the")
+          "first use tools/lint/lintc/gate_ratchet_ports.c:auto")
 Z23_FLAG("ZCL_LINT_PATTERNINIT_BIN_DIR", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_fuzz_artifact_replay.c:auto")
 Z23_FLAG("ZCL_LINT_PRODUCTION_SCAN", "env_runtime", "0", "-",
@@ -1619,13 +1619,13 @@ Z23_FLAG("ZCL_MEM_PRESSURE_HIGH_PCT", "env_runtime", "75", "-",
 Z23_FLAG("ZCL_MESH_PORTS_DIR", "env_build", "-", "-",
           "undocumented; first use tools/scripts/isolated_node_env.sh:auto")
 Z23_FLAG("ZCL_METRICS_HTTP_ENABLE", "env_runtime", "-", "-",
-          "first use engine/modules/rpc/src/httpserver.c:auto; documented at docs/RUNBOOK.md:672: | ZCL_METRICS_HTTP_ENABLE | 0 | Expose /metrics Prometheus endpoint |")
+          "first use engine/modules/rpc/src/httpserver.c:auto")
 Z23_FLAG("ZCL_MIND_STATE_DIR", "env_runtime", "-", "-",
           "undocumented; first use tools/mind/mind_state.c:auto")
 Z23_FLAG("ZCL_MINGW_CC", "env_build", "x86_64-w64-mingw32-gcc", "-",
           "undocumented; first use tools/lint/lintc/gate_windows_platform_seam.c:auto")
 Z23_FLAG("ZCL_MINT_ANCHOR_OUT", "env_runtime", "-", "-",
-          "first use engine/composition/src/boot_anchor_snapshot_reachability.c:auto; documented at docs/dev/fast-path.md:53: $ZCL_MINT_ANCHOR_OUT or <src>/utxo-anchor.snapshot. A refold proof also")
+          "first use engine/composition/src/boot_anchor_snapshot_reachability.c:auto")
 Z23_FLAG("ZCL_MINT_FORCE_REBUILD", "env_runtime", "-", "-",
           "undocumented; first use tools/mint_v2_snapshot.c:auto")
 Z23_FLAG("ZCL_MINT_KEEP_EVENTLOG", "env_runtime", "-", "-",
@@ -1723,7 +1723,7 @@ Z23_FLAG("ZCL_ND_NODE_BIN", "env_build", "-", "-",
 Z23_FLAG("ZCL_ND_RUN_ID", "env_build", "-", "-",
           "undocumented; first use tools/scripts/network_disruption_recovery_stopwatch.sh:auto")
 Z23_FLAG("ZCL_ND_UPSTREAM_PID", "env_build", "-", "-",
-          "first use tools/scripts/netdisrupt_stopwatch_run_and_record.sh:auto; documented at docs/quality/stopwatch-gates.md:38: process (--upstream-pid-file= or a bare ZCL_ND_UPSTREAM_PID). It never")
+          "first use tools/scripts/netdisrupt_stopwatch_run_and_record.sh:auto")
 Z23_FLAG("ZCL_ND_UPSTREAM_PID_FILE", "env_build", "-", "-",
           "undocumented; first use tools/scripts/netdisrupt_stopwatch_run_and_record.sh:auto")
 Z23_FLAG("ZCL_NETCRAWL_INTERVAL_SECS", "env_runtime", "-", "-",
@@ -1765,7 +1765,7 @@ Z23_FLAG("ZCL_NODECTL_BIN", "env_build", "build/bin/zcl-nodectl", "-",
 Z23_FLAG("ZCL_NODECTL_STOP_TIMEOUT", "env_build", "30", "-",
           "first use tools/zcl-nodectl.c:auto; seconds zcl-nodectl stop waits for the unit to go inactive")
 Z23_FLAG("ZCL_NODE_UNIT", "env_build", "z23-node", "-",
-          "first use tools/mvp_gate.sh:auto; documented at docs/quality/mvp-live-gate.md:38: ZCL_NODE_UNIT — systemd --user unit whose ExecStart supplies the")
+          "first use tools/mvp_gate.sh:auto")
 Z23_FLAG("ZCL_NO_RUNTIME_ABORT_BASELINE", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_no_runtime_abort.c:auto")
 Z23_FLAG("ZCL_NO_RUNTIME_ABORT_FILE_FLOOR", "env_build", "400", "-",
@@ -1791,7 +1791,7 @@ Z23_FLAG("ZCL_OFFLINE_REPAIR", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_OPERATOR_ACK_FILE", "env_runtime", "-", "-",
           "undocumented; first use engine/services/src/recovery_policy.c:auto")
 Z23_FLAG("ZCL_OPERATOR_LANE", "env_runtime", "-", "-",
-          "first use engine/entry/main.c:auto; documented at docs/agent/AGENT_API.md:837: ZCL_OPERATOR_LANE) and reports the lane name, runtime profile, datadir, ports,")
+          "first use engine/entry/main.c:auto")
 Z23_FLAG("ZCL_OPERATOR_PATHS_SCAN_FILES", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_no_operator_paths.c:auto")
 Z23_FLAG("ZCL_OPERATOR_PATHS_TEST_IDENTITIES", "env_build", "-", "-",
@@ -1816,13 +1816,13 @@ Z23_FLAG("ZCL_PARSE_CACHE_MAX_BYTES", "env_runtime", "134217728", "-",
 Z23_FLAG("ZCL_PARAMS_DIR", "env_build", "-", "-",
           "undocumented; first use tools/scripts/store_sell_operator_proof.sh:auto")
 Z23_FLAG("ZCL_PARAMS_TESTS", "env_test", "-", "-",
-          "first use tests/harness/src/test_crypto_perf_selftest.c:auto; documented at docs/quality/SIMULATOR.md:133: | Sapling shielded send (t→z, z→z) | A | Params-gated (ZCL_PARAMS_TESTS=1 or --only=sim...")
+          "first use tests/harness/src/test_crypto_perf_selftest.c:auto")
 Z23_FLAG("ZCL_PARITY_CANON_DATADIR", "env_build", "-", "-",
           "undocumented; first use tools/scripts/tip_agreement_probe.sh:auto")
 Z23_FLAG("ZCL_PARITY_CANON_RPCPORT", "env_build", "-", "-",
           "undocumented; first use tools/scripts/tip_agreement_probe.sh:auto")
 Z23_FLAG("ZCL_PARITY_EXCLUDE_HOSTS", "env_build", "-", "-",
-          "first use tools/scripts/tip_agreement_probe.sh:auto; documented at docs/agent/HANDOFF.md:78: peers collapse to one host key. ZCL_PARITY_EXCLUDE_HOSTS can only make")
+          "first use tools/scripts/tip_agreement_probe.sh:auto")
 Z23_FLAG("ZCL_PARITY_HASH_CMD", "env_build", "-", "-",
           "undocumented; first use tools/scripts/tip_agreement_probe.sh:auto")
 Z23_FLAG("ZCL_PARITY_HEIGHT", "env_build", "-", "-",
@@ -1838,7 +1838,7 @@ Z23_FLAG("ZCL_PARITY_NODE_BIN", "env_build", "-", "-",
 Z23_FLAG("ZCL_PARITY_NOW", "env_build", "-", "-",
           "undocumented; first use tools/scripts/tip_agreement_probe.sh:auto")
 Z23_FLAG("ZCL_PARITY_ORACLE", "env_runtime", "-", "-",
-          "first use engine/composition/src/boot_utxo_parity.c:auto; documented at docs/quality/MVP.md:30: | 8 | **Consensus parity with zclassicd** | Continuous diff service: 0 mismatches over ...")
+          "first use engine/composition/src/boot_utxo_parity.c:auto")
 Z23_FLAG("ZCL_PARITY_ROTATE_BYTES", "env_build", "52428800", "-",
           "undocumented; first use tools/scripts/tip_agreement_probe.sh:auto")
 Z23_FLAG("ZCL_PARITY_RPC_BIN", "env_build", "-", "-",
@@ -1854,9 +1854,9 @@ Z23_FLAG("ZCL_PARITY_STATE_CMD", "env_build", "-", "-",
 Z23_FLAG("ZCL_PARITY_WINDOW_SECS", "env_build", "900", "-",
           "undocumented; first use tools/scripts/tip_agreement_probe.sh:auto")
 Z23_FLAG("ZCL_PEER", "env_build", "127.0.0.1:39070", "-",
-          "first use tools/scripts/c3_stopwatch_run_and_record.sh:auto; documented at docs/quality/MVP.md:25: | 3 | **Cold-start sync to tip in <10 min** | Fresh datadir → z23 core sync status repo...")
+          "first use tools/scripts/c3_stopwatch_run_and_record.sh:auto")
 Z23_FLAG("ZCL_PEER_BAN_HOURS", "env_test", "-", "-",
-          "first use tests/harness/src/test_peer_scoring.c:auto; documented at docs/node/coldstart-remote-peer-proof.md:150: ordinary path) replaces ZCL_PEER_BAN_HOURS for that one case. With any")
+          "first use tests/harness/src/test_peer_scoring.c:auto")
 Z23_FLAG("ZCL_PEER_BAN_THRESHOLD", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_peer_scoring.c:auto")
 Z23_FLAG("ZCL_PEER_FLOOR_SELFTEST", "env_runtime", "-", "-",
@@ -1920,7 +1920,7 @@ Z23_FLAG("ZCL_PROCESS_START_TOKEN", "env_build", "-", "-",
 Z23_FLAG("ZCL_PRODUCT_CONTEXTS", "env_build", "-", "-",
           "undocumented; first use tools/lint/repo_shape.sh:auto")
 Z23_FLAG("ZCL_PROFILE", "env_build", "-", "-",
-          "first use tools/ship.sh:auto; documented at docs/dev/DEVELOPING.md:305: The compiler-speed loop is make dev or ZCL_PROFILE=dev make. It writes")
+          "first use tools/ship.sh:auto")
 Z23_FLAG("ZCL_PROJ_SCAN_DIR", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_projection_purity_fences.c:auto")
 Z23_FLAG("ZCL_PROMOTE_BUILD_TIMEOUT", "env_build", "600", "-",
@@ -1976,11 +1976,11 @@ Z23_FLAG("ZCL_PV_TRACE", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_PV_WORKERS", "env_runtime", "-", "-",
           "first use engine/jobs/src/pv_lookahead.c:auto; documented in the generated capability inventory (make docs-capability-inventory; z23 code have <name>)")
 Z23_FLAG("ZCL_QUALITY_LOG_KEEP", "env_build", "8", "-",
-          "first use tools/scripts/quality_log_retention.sh:auto; documented at docs/agent/AGENT_API.md:1414: with ZCL_QUALITY_LOG_KEEP / ZCL_QUALITY_LOG_MAX_BYTES.")
+          "first use tools/scripts/quality_log_retention.sh:auto")
 Z23_FLAG("ZCL_QUALITY_LOG_MAX_BYTES", "env_build", "1073741824", "-",
-          "first use tools/scripts/quality_log_retention.sh:auto; documented at docs/agent/AGENT_API.md:1414: with ZCL_QUALITY_LOG_KEEP / ZCL_QUALITY_LOG_MAX_BYTES.")
+          "first use tools/scripts/quality_log_retention.sh:auto")
 Z23_FLAG("ZCL_QUALITY_STATE_DIR", "env_runtime", "-", "-",
-          "first use cognition/controllers/src/agent_background_quality.c:auto; documented at docs/RUNBOOK.md:46: (or $ZCL_QUALITY_STATE_DIR/status/simnet_nightly.json if overridden).")
+          "first use cognition/controllers/src/agent_background_quality.c:auto")
 Z23_FLAG("ZCL_QUEUE_DIRECT", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_devagent_queue.c:auto")
 Z23_FLAG("ZCL_R1CS_REF", "env_test", "-", "-",
@@ -2010,7 +2010,7 @@ Z23_FLAG("ZCL_REAL_HOME", "env_build", "-", "-",
 Z23_FLAG("ZCL_RECEIPT_DIR", "env_build", "-", "-",
           "undocumented; first use tools/agent/check_claims.c:auto")
 Z23_FLAG("ZCL_RECEIPT_KEY", "env_build", "-", "-",
-          "first use tools/scripts/promotion_receipt.sh:auto; documented at docs/dev/PROMOTION_RECEIPTS.md:42: ZCL_RECEIPT_KEY names a key whose only job is signing evidence.")
+          "first use tools/scripts/promotion_receipt.sh:auto")
 Z23_FLAG("ZCL_RECEIPT_LEDGER", "env_build", "-", "-",
           "undocumented; first use tools/scripts/promotion_receipt.sh:auto")
 Z23_FLAG("ZCL_RECEIPT_RECORDED_BY", "env_build", "-", "-",
@@ -2018,7 +2018,7 @@ Z23_FLAG("ZCL_RECEIPT_RECORDED_BY", "env_build", "-", "-",
 Z23_FLAG("ZCL_RECEIPT_SIGNERS", "env_build", "-", "-",
           "undocumented; first use tools/scripts/promotion_receipt.sh:auto")
 Z23_FLAG("ZCL_RECOVERY_PHRASE", "env_runtime", "-", "-",
-          "first use contexts/wallet/controllers/src/wallet_recovery_native_handlers.c:auto; documented at docs/node/CUSTODY_MODEL.md:106: ZCL_RECOVERY_PHRASE. Rebuilding installs spending keys, so a rescan over")
+          "first use contexts/wallet/controllers/src/wallet_recovery_native_handlers.c:auto")
 Z23_FLAG("ZCL_REFLEX_BENCH_OUTPUT", "env_build", "-", "-",
           "undocumented; first use tools/dev/reflex-reactor-bench.sh:auto")
 Z23_FLAG("ZCL_REFLEX_BENCH_RUNS", "env_build", "31", "-",
@@ -2076,11 +2076,11 @@ Z23_FLAG("ZCL_REINDEX_REFUSE_MISSING_BODY", "env_build", "0", "-",
 Z23_FLAG("ZCL_REINDEX_REQUIRE_TEETH", "env_build", "0", "-",
           "undocumented; first use tools/scripts/reindex_smoke.sh:auto")
 Z23_FLAG("ZCL_REMOTE_ALLOW_DIRTY", "env_build", "0", "-",
-          "first use tools/scripts/remote_node_update.sh:auto; documented at docs/agent/AGENT_API.md:1351: ZCL_REMOTE_ALLOW_DIRTY=1 is set after review.")
+          "first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_BRANCH", "env_build", "main", "-",
           "undocumented; first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_BUILD", "env_build", "fast-rebuild", "-",
-          "first use tools/scripts/remote_node_update.sh:auto; documented at docs/agent/AGENT_API.md:1377: ZCL_REMOTE_BUILD=none. Check it with make remote-status.")
+          "first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_CLASS_AGENT_DEF", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_remote_command_classes.c:auto")
 Z23_FLAG("ZCL_REMOTE_CLASS_DEF_DIR", "env_build", "-", "-",
@@ -2088,11 +2088,11 @@ Z23_FLAG("ZCL_REMOTE_CLASS_DEF_DIR", "env_build", "-", "-",
 Z23_FLAG("ZCL_REMOTE_CLASS_TABLE", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_remote_command_classes.c:auto")
 Z23_FLAG("ZCL_REMOTE_DRY_RUN", "env_build", "1", "-",
-          "first use tools/scripts/remote_node_update.sh:auto; documented at docs/agent/AGENT_API.md:1345: ZCL_REMOTE_DRY_RUN=1 prints the host, branch, current HEAD,")
+          "first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_GUARD_ACTION", "env_build", "-", "-",
           "undocumented; first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_HOST", "make_var", "-", "-",
-          "first use Makefile:auto; documented at docs/agent/AGENT_API.md:1338: make remote-node-plan ZCL_REMOTE_HOST=<ssh-host> to compare a remote node's")
+          "first use Makefile:auto")
 Z23_FLAG("ZCL_REMOTE_HOSTS", "make_var", "-", "-",
           "undocumented; first use Makefile:auto")
 Z23_FLAG("ZCL_REMOTE_INSTALL_ARTIFACT", "env_build", "-", "-",
@@ -2100,13 +2100,13 @@ Z23_FLAG("ZCL_REMOTE_INSTALL_ARTIFACT", "env_build", "-", "-",
 Z23_FLAG("ZCL_REMOTE_INSTALL_BIN", "env_build", "-", "-",
           "undocumented; first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_JSON", "env_build", "0", "-",
-          "first use tools/scripts/remote_node_update.sh:auto; documented at docs/agent/AGENT_API.md:1352: No Python or jq is required. Pass --json, set ZCL_REMOTE_JSON=1, or")
+          "first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_MAIN_REF", "env_build", "origin/main", "-",
           "undocumented; first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_REPO", "env_build", "-", "-",
           "undocumented; first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_RESTART", "env_build", "0", "-",
-          "first use tools/scripts/remote_node_update.sh:auto; documented at docs/agent/AGENT_API.md:1357: ZCL_REMOTE_RESTART=1, deploy-guard actions, and")
+          "first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_SELFTEST", "env_build", "0", "-",
           "undocumented; first use tools/scripts/remote_node_update.sh:auto")
 Z23_FLAG("ZCL_REMOTE_SELFTEST_SANDBOX", "env_build", "-", "-",
@@ -2118,7 +2118,7 @@ Z23_FLAG("ZCL_REMOTE_UNIT", "env_build", "z23-test.service", "-",
 Z23_FLAG("ZCL_REORG_RATCHET_FILES", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_stage_log_reorg_unsafe.c:auto")
 Z23_FLAG("ZCL_REPLAY_COUNT_ONLY", "env_runtime", "-", "-",
-          "first use engine/jobs/src/replay_count_only.c:auto; documented at docs/work/fail-safe-architecture.md:67: boot force-raise (stage_repair.c:127), ZCL_REPLAY_COUNT_ONLY cursor")
+          "first use engine/jobs/src/replay_count_only.c:auto")
 Z23_FLAG("ZCL_REPO_SHAPE_MAKEFILE", "env_runtime", "-", "-",
           "undocumented; first use tools/lint/lintc/lib.c:auto")
 Z23_FLAG("ZCL_REPO_SHAPE_MODULE_DEF", "env_build", "-", "-",
@@ -2140,15 +2140,15 @@ Z23_FLAG("ZCL_REPRO_KEEP", "env_build", "0", "-",
 Z23_FLAG("ZCL_REPRO_LIVE_PLIST", "env_build", "-", "-",
           "undocumented; first use tools/repro_on_copy.sh:auto")
 Z23_FLAG("ZCL_REPRO_REFERENCE_BIN", "env_build", "-", "-",
-          "first use tools/scripts/repro-verify.sh:auto; documented at docs/commons/P2P_SOURCE_HOSTING.md:302: ZCL_REPRO_REFERENCE_BIN=/trusted/accepted/zclassic23 make repro-verify")
+          "first use tools/scripts/repro-verify.sh:auto")
 Z23_FLAG("ZCL_REQUIRE_BACKUP_VERIFIED", "env_runtime", "-", "-",
           "undocumented; first use engine/services/src/recovery_policy.c:auto")
 Z23_FLAG("ZCL_REQUIRE_MINGW", "env_build", "0", "-",
-          "first use tools/lint/lintc/gate_windows_acceptance_steps.c:auto; documented at docs/DEFENSIVE_CODING.md:1018: | **check-windows-platform-seam** | RATCHET | Windows portability of the platform seam:...")
+          "first use tools/lint/lintc/gate_windows_acceptance_steps.c:auto")
 Z23_FLAG("ZCL_RESULT_DISCARD_SCAN_DIRS_FOR_TEST", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_source_patterns.c:auto")
 Z23_FLAG("ZCL_RETRIEVAL_BENCH_KEEP", "env_build", "0", "-",
-          "first use tools/dev/retrieval-gold-benchmark.sh:auto; documented at docs/experiments/2026-08-31-story-retrieval-product-loop.md:42: ZCL_RETRIEVAL_BENCH_KEEP=1 make retrieval-gold-benchmark performs the")
+          "first use tools/dev/retrieval-gold-benchmark.sh:auto")
 Z23_FLAG("ZCL_RETRIEVAL_BENCH_TIMEOUT_SECONDS", "env_build", "300", "-",
           "undocumented; first use tools/dev/retrieval-gold-benchmark.sh:auto")
 Z23_FLAG("ZCL_RETRIEVAL_BENCH_Z23", "env_build", "-", "-",
@@ -2168,17 +2168,17 @@ Z23_FLAG("ZCL_ROM_FETCH_ORPHAN_HORIZON_SEC", "env_runtime", "21600", "-",
 Z23_FLAG("ZCL_ROOT_STRAY_EXTRA_FOR_TEST", "env_runtime", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_git_scan_a.c:auto")
 Z23_FLAG("ZCL_RPC_BIN", "env_build", "build/bin/zcl-rpc", "-",
-          "first use platform/deploy/z23-cutover.sh:auto; documented at docs/quality/mvp-live-gate.md:37: ZCL_RPC_BIN — c23 client (default build/bin/zcl-rpc)")
+          "first use platform/deploy/z23-cutover.sh:auto")
 Z23_FLAG("ZCL_RPCCONNECT", "env_build", "-", "-",
-          "first use tools/mvp_gate.sh:auto; documented at docs/dev/BUILD.md:817: ZCL_RPCCONNECT: it derives the loopback RPC endpoint from the canonical")
+          "first use tools/mvp_gate.sh:auto")
 Z23_FLAG("ZCL_RPC_CONNECT_MS", "env_runtime", "2000", "-",
           "first use engine/controllers/src/rpc_client.c:auto; bounds how long the env-defaulted loopback node RPC client waits for connect() to finish (1..60000 ms; a non-numeric or out-of-range value falls back to the default); explicit-deadline callers do not read it.")
 Z23_FLAG("ZCL_RPC_COOKIE_ROTATE_SEC", "env_runtime", "-", "-",
-          "first use engine/modules/rpc/src/httpserver_auth.c:auto; documented at docs/RUNBOOK.md:596: echo 'Rotation interval: ${ZCL_RPC_COOKIE_ROTATE_SEC:-86400}s'")
+          "first use engine/modules/rpc/src/httpserver_auth.c:auto")
 Z23_FLAG("ZCL_RPC_DEADLINE_MS", "env_runtime", "10000", "-",
           "first use engine/controllers/src/rpc_client.c:auto; bounds the overall connect/send/receive allowance of one env-defaulted loopback node RPC call after cookie loading and request formatting (1..600000 ms; a non-numeric or out-of-range value falls back to the default); explicit-deadline callers do not read it.")
 Z23_FLAG("ZCL_RPCPORT", "env_runtime", "18232", "-",
-          "first use engine/entry/main_cli_dispatch.c:auto; documented at docs/quality/BENCHMARKS_LOG.md:34: | 2026-06-04 | 671fd79e3 | #6 soak-ci proxy (make soak-ci, 180s --ci-proxy) | machinery...")
+          "first use engine/entry/main_cli_dispatch.c:auto")
 Z23_FLAG("ZCL_RPC_MAX_TIME_SECS", "env_runtime", "30", "-",
           "first use tools/zcl-rpc.c:auto; bounds curl's --max-time for a single zcl-rpc call (POSIX transport); refused with a named stderr error if set to a non-numeric or non-positive value.")
 Z23_FLAG("ZCL_RPC_QUEUE_WAIT_MS", "env_runtime", "-", "-",
@@ -2234,7 +2234,7 @@ Z23_FLAG("ZCL_SERVICE_RESULT_CONVERGENCE_SCAN_DIR", "env_build", "engine/service
 Z23_FLAG("ZCL_SERVICES_DIR", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_supervisor_registration.c:auto")
 Z23_FLAG("ZCL_SESSION_ID", "env_runtime", "-", "-",
-          "first use tools/dev/devloop_cycle.c:auto; documented at docs/commons/ZVCS.md:258: [64 session_id] from ZCL_SESSION_ID")
+          "first use tools/dev/devloop_cycle.c:auto")
 Z23_FLAG("ZCL_SHELL_HOST_BASELINE", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_shell_host_assumptions.c:auto")
 Z23_FLAG("ZCL_SHELL_HOST_BOOTSTRAP", "env_build", "0", "-",
@@ -2258,19 +2258,19 @@ Z23_FLAG("ZCL_SHELL_HOST_SS_CEILING", "env_build", "63", "-",
 Z23_FLAG("ZCL_SHELL_HOST_STAT_CEILING", "env_build", "108", "-",
           "undocumented; first use tools/lint/lintc/gate_shell_host_assumptions.c:auto")
 Z23_FLAG("ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA", "env_build", "0", "-",
-          "first use tools/ship.sh:auto; documented at docs/agent/LESSONS.md:150: ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1 is inert unless the")
+          "first use tools/ship.sh:auto")
 Z23_FLAG("ZCL_SHIP_ALLOW_PROOF_SERVER", "env_build", "0", "-",
-          "first use tools/ship.sh:auto; documented at docs/dev/BUILD.md:791: promotion additionally requires ZCL_SHIP_ALLOW_PROOF_SERVER=1. Preflight")
+          "first use tools/ship.sh:auto")
 Z23_FLAG("ZCL_SHIP_CRASH_SAMPLES", "env_build", "3", "-",
           "undocumented; first use tools/ship.sh:auto")
 Z23_FLAG("ZCL_SHIP_HOSTS", "env_build", "-", "-",
-          "first use tools/ship.sh:auto; documented at docs/dev/BUILD.md:786: ZCL_SHIP_HOSTS='user@host-a user@host-b user@host-c' make ship")
+          "first use tools/ship.sh:auto")
 Z23_FLAG("ZCL_SHIP_NODE_UNIT", "env_build", "z23-node.service", "-",
           "first use tools/ship.sh:auto; explicit remote service binding: z23-node.service or zclassic23.service")
 Z23_FLAG("ZCL_SHIP_LOCAL_POLL_SECONDS", "env_build", "10", "-",
           "undocumented; first use tools/ship.sh:auto")
 Z23_FLAG("ZCL_SHIP_PROOF_SERVER", "env_build", "-", "-",
-          "first use tools/ship.sh:auto; documented at docs/dev/BUILD.md:790: with ZCL_SHIP_PROOF_SERVER. That host is skipped by default; an intentional")
+          "first use tools/ship.sh:auto")
 Z23_FLAG("ZCL_SHIP_REMOTE", "env_build", "-", "-",
           "undocumented; first use tools/scripts/proof_server_pin.sh:auto")
 Z23_FLAG("ZCL_SHIP_REMOTE_EXEC", "env_build", "-", "-",
@@ -2298,13 +2298,13 @@ Z23_FLAG("ZCL_SILENT_BOOL_SCAN_DIRS_FOR_TEST", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_SIMNET_CONTRACT_SEED", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_simnet_contract.c:auto")
 Z23_FLAG("ZCL_SIMNET_FUZZ_SEED", "env_test", "-", "-",
-          "first use tests/harness/src/test_simnet_fuzz.c:auto; documented at docs/quality/SIMULATOR.md:202: ZCL_SIMNET_FUZZ_SEED=0x51c0ffee5eed0001 make t ONLY=simnet_fuzz")
+          "first use tests/harness/src/test_simnet_fuzz.c:auto")
 Z23_FLAG("ZCL_SIMNET_FUZZ_SEEDS", "env_test", "-", "-",
-          "first use tests/harness/src/test_simnet_fuzz.c:auto; documented at docs/quality/SIMULATOR.md:201: ZCL_SIMNET_FUZZ_SEEDS=2000 make t ONLY=simnet_fuzz")
+          "first use tests/harness/src/test_simnet_fuzz.c:auto")
 Z23_FLAG("ZCL_SIMNET_MEMPOOL_SEED", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_simnet_mempool_adv.c:auto")
 Z23_FLAG("ZCL_SIMNET_NIGHTLY_FUZZ_SWEEP", "env_build", "0", "-",
-          "first use tools/scripts/simnet_nightly.sh:auto; documented at docs/RUNBOOK.md:43: :20:00 test-suite timer. Set Environment=ZCL_SIMNET_NIGHTLY_FUZZ_SWEEP=1")
+          "first use tools/scripts/simnet_nightly.sh:auto")
 Z23_FLAG("ZCL_SIMNET_PERF", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_simnet_fuzz.c:auto")
 Z23_FLAG("ZCL_SLOT_PROC_ROOT", "env_runtime", "/proc", "-",
@@ -2396,7 +2396,7 @@ Z23_FLAG("ZCL_SOAK_SECURITY_CMD", "env_build", "-", "-",
 Z23_FLAG("ZCL_SOAK_SHOW_CMD", "env_build", "-", "-",
           "undocumented; first use tools/scripts/soak_evidence.sh:auto")
 Z23_FLAG("ZCL_SOAK_UNIT", "env_build", "z23-node", "-",
-          "first use tools/mvp_gate.sh:auto; documented at docs/quality/mvp-live-gate.md:39: live -datadir / -rpcport defaults (default: ZCL_SOAK_UNIT)")
+          "first use tools/mvp_gate.sh:auto")
 Z23_FLAG("ZCL_SOURCE_AUTHORITY_BASELINE", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_source_identity_authority.c:auto")
 Z23_FLAG("ZCL_SOURCE_AUTHORITY_CEILING", "env_build", "-", "-",
@@ -2424,9 +2424,9 @@ Z23_FLAG("ZCL_SOURCE_IDENTITY_SESSION", "env_build", "-", "-",
 Z23_FLAG("ZCL_SOURCE_ROOT", "env_build", "-", "-",
           "undocumented; first use tools/dev/hotswap-resident-bench.sh:auto")
 Z23_FLAG("ZCL_SOVEREIGN_SOURCE_ROOT", "env_build", "-", "-",
-          "first use tools/dev/source-identity.sh:auto; documented at docs/commons/P2P_SOURCE_HOSTING.md:297: export ZCL_SOVEREIGN_SOURCE_ROOT=<accepted-64-hex-ZVCS-root>")
+          "first use tools/dev/source-identity.sh:auto")
 Z23_FLAG("ZCL_SOVEREIGN_VERIFY_BIN", "env_build", "-", "-",
-          "first use tools/dev/sovereign-source-identity.sh:auto; documented at docs/commons/P2P_SOURCE_HOSTING.md:298: export ZCL_SOVEREIGN_VERIFY_BIN=/trusted/bootstrap/zclassic23")
+          "first use tools/dev/sovereign-source-identity.sh:auto")
 Z23_FLAG("ZCL_SPECIALISTS_DEF", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_specialists.c:auto")
 Z23_FLAG("ZCL_SPECIALISTS_FLOOR", "env_build", "10", "-",
@@ -2486,7 +2486,7 @@ Z23_FLAG("ZCL_STORE_LISTING_READY", "env_test", "-", "-",
 Z23_FLAG("ZCL_STRAY_SCAN_DIRS_FOR_TEST", "env_runtime", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_git_scan_b.c:auto")
 Z23_FLAG("ZCL_STRESS_TESTS", "env_test", "-", "-",
-          "first use tests/harness/src/test_chain_advance_atomicity.c:auto; documented at docs/agent/AGENT_TRAPS.md:246: Onion gates self-SKIPing is SKIP-not-FAIL honesty, not a broken suite.** test_onion_boo...")
+          "first use tests/harness/src/test_chain_advance_atomicity.c:auto")
 Z23_FLAG("ZCL_SUPDOM_COVERAGE", "env_build", "1", "-",
           "undocumented; first use tools/lint/lintc/gate_supervisor_domain.c:auto")
 Z23_FLAG("ZCL_SUPDOM_COVERAGE_ALLOWANCE", "env_build", "0", "-",
@@ -2536,7 +2536,7 @@ Z23_FLAG("ZCL_SYSTEMD_MEMORY_BUDGET_ROOT", "env_build", ".", "-",
 Z23_FLAG("ZCL_SYSTEMD_MEMORY_BUDGET_SELFTEST", "env_build", "0", "-",
           "undocumented; first use tools/lint/lintc/gate_systemd_memory_budget.c:auto")
 Z23_FLAG("ZCL_TASK_REF", "env_runtime", "-", "-",
-          "first use tools/dev/devloop_cycle.c:auto; documented at docs/commons/ZVCS.md:259: [128 task_ref] from ZCL_TASK_REF")
+          "first use tools/dev/devloop_cycle.c:auto")
 Z23_FLAG("ZCL_TELEMETRY_DOMAINS_DEF", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_telemetry_ontology.c:auto")
 Z23_FLAG("ZCL_TELEMETRY_FIELDS_DIR", "env_build", "-", "-",
@@ -2662,11 +2662,11 @@ Z23_FLAG("ZCL_TEST_INSTALLED_APP_KIT_SHA3", "env_test", "-", "-",
 Z23_FLAG("ZCL_TEST_INSTALLED_APP_ORIGINAL_SHARE", "env_test", "-", "-",
           "Absolute pinned original share for the opt-in installed app offline build fixture; requires real kit, binaries and an empty evidence directory; first use tests/harness/src/test_app_seed_skycombat.c:auto")
 Z23_FLAG("ZCL_TEST_CACHE", "env_test", "-", "-",
-          "first use tests/harness/src/test_parallel.c:auto; documented at docs/dev/test-result-cache.md:77: ZCL_TEST_CACHE=1 make test-parallel # opt in: skip unchanged groups, store passes")
+          "first use tests/harness/src/test_parallel.c:auto")
 Z23_FLAG("ZCL_TEST_CACHE_DUMP", "env_test", "-", "-",
-          "first use tests/harness/src/test_parallel.c:auto; documented at docs/dev/test-result-cache.md:128: ZCL_TEST_CACHE_DUMP=test_hkdf_sha256_rfc5869 <test_parallel binary>")
+          "first use tests/harness/src/test_parallel.c:auto")
 Z23_FLAG("ZCL_TESTCACHE_STORE_ROOT", "env_test", "-", "-",
-          "first use tests/harness/src/testcache.c:auto; documented at docs/zrc/0007-asynchronous-p2p-landing.md:171: 3. **Unpin the verdict store.** dev_proof.c sets ZCL_TESTCACHE_STORE_ROOT")
+          "first use tests/harness/src/testcache.c:auto")
 Z23_FLAG("ZCL_TEST_CASE", "env_test", "-", "-",
           "Diagnostic-only case-name filter passed by a --diagnostic-once test parent to its forked group workers, never applied on an acceptance run; first use tests/harness/src/test_parallel.c:auto")
 Z23_FLAG("ZCL_TEST_FORK_GROUP", "env_test", "-", "-",
@@ -2694,7 +2694,7 @@ Z23_FLAG("ZCL_TEST_FREEBSD_RELEASE_DISK", "env_test", "-", "-",
 Z23_FLAG("ZCL_TEST_LOG", "env_build", "/invalid", "-",
           "undocumented; first use tools/dev/deploy-dev-lane-selftest.sh:auto")
 Z23_FLAG("ZCL_TEST_ONLY", "env_test", "-", "-",
-          "first use tests/harness/src/test.c:auto; documented at docs/quality/CHAOS_HARNESS.md:518: ZCL_TEST_ONLY=chaos_harness build/bin/test_zcl")
+          "first use tests/harness/src/test.c:auto")
 Z23_FLAG("ZCL_TEST_PEER_RECOVERY_FSYNC_DIR", "env_test", "-", "-",
           "exact parent directory whose post-publication fsync is refused by the isolated Linux durability fixture; first use tests/harness/fixtures/peer_chain_recovery_unlink_fault.c:auto")
 Z23_FLAG("ZCL_TEST_PEER_RECOVERY_FSYNC_EINVAL", "env_test", "-", "-",
@@ -2740,7 +2740,7 @@ Z23_FLAG("ZCL_TIMINGS_CACHE", "env_build", "-", "-",
 Z23_FLAG("ZCL_TOOLS_LINK_JOBS", "env_build", "1", "-",
           "undocumented; first use tools/lint/lintc/gate_standalone_tools_link_build.c:auto")
 Z23_FLAG("ZCL_TOR", "env_runtime", "full", "-",
-          "first use tools/tor_provenance.c:auto; documented at docs/dev/DEVELOPING.md:296: make ZCL_TOR=stub … is the dev-only escape: it links the offline stub,")
+          "first use tools/tor_provenance.c:auto")
 Z23_FLAG("ZCL_TOR_JOBS", "env_build", "-", "-",
           "undocumented; first use tools/scripts/build_tor_full.sh:auto")
 Z23_FLAG("ZCL_TOR_STUB_REFUSAL", "env_build", "-", "-",
@@ -2800,7 +2800,7 @@ Z23_FLAG("ZCL_UNATTENDED_PUBLISH_SCAN_FILES", "env_build", "-", "-",
 Z23_FLAG("ZCL_UNATTENDED_PUBLISH_TEST_REGEX", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_no_unattended_publish.c:auto")
 Z23_FLAG("ZCL_USE_CCACHE", "env_build", "unset", "-",
-          "first use tools/scripts/vendor_provenance_lib.sh:auto; documented at docs/agent/AGENT_API.md:1286: installed, otherwise ccache. Set ZCL_USE_CCACHE=0 to force a direct")
+          "first use tools/scripts/vendor_provenance_lib.sh:auto")
 Z23_FLAG("ZCL_UTXO_LADDER_HEAVY", "env_test", "-", "-",
           "undocumented; first use tests/harness/src/test_utxo_root_ladder.c:auto")
 Z23_FLAG("ZCL_UTXO_LADDER_LEAF_STORE", "env_test", "-", "-",
@@ -2814,7 +2814,7 @@ Z23_FLAG("ZCL_UTXO_MIRROR_TICK_SECONDS", "env_runtime", "-", "-",
 Z23_FLAG("ZCL_VCS_SHA1_ROOT", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_vcs_sha1_fence.c:auto")
 Z23_FLAG("ZCL_VENDOR_OFFLINE", "env_build", "0", "-",
-          "first use tools/scripts/build_vendor.sh:auto; documented at docs/dev/BUILD.md:185: ZCL_VENDOR_OFFLINE=1 make vendor # cached pinned sources only; network refused")
+          "first use tools/scripts/build_vendor.sh:auto")
 Z23_FLAG("ZCL_VERDICT_CACHE", "env_build", "-", "-",
           "undocumented; first use tools/scripts/verdict.sh:auto")
 Z23_FLAG("ZCL_WALLCLOCK_GATE_ALLOWLIST", "env_build", "-", "-",
@@ -2828,14 +2828,14 @@ Z23_FLAG("ZCL_WALLCLOCK_GATE_SCAN_GLOB", "env_build", "-", "-",
 Z23_FLAG("ZCL_WALLET_KDF_ITERS", "env_runtime", "-", "-",
           "undocumented; first use contexts/wallet/modules/wallet/src/wallet_keystore.c:auto")
 Z23_FLAG("ZCL_WALLET_NO_PHRASE_BACKUP", "env_runtime", "-", "-",
-          "first use engine/composition/src/boot_wallet_phrase.c:auto; documented at docs/node/CUSTODY_MODEL.md:80: | a file or pipe | -wallet-no-phrase-backup / ZCL_WALLET_NO_PHRASE_BACKUP | SKIP | wall...")
+          "first use engine/composition/src/boot_wallet_phrase.c:auto")
 Z23_FLAG("ZCL_WALLET_PASSPHRASE", "env_runtime", "-", "-",
-          "first use contexts/wallet/modules/wallet/src/wallet_keystore.c:auto; documented at docs/node/CUSTODY_MODEL.md:46: layers use **independent passphrases**: ZCL_WALLET_PASSPHRASE wraps the rows,")
+          "first use contexts/wallet/modules/wallet/src/wallet_keystore.c:auto")
 Z23_FLAG("ZCL_WALLET_RAW_PREPARE_SCAN_DIRS_FOR_TEST", "env_build", "contexts/wallet", "-",
           "which directories the wallet raw-prepare log gate scans; a test rail so "
           "the selftest can point it at a planted fixture")
 Z23_FLAG("ZCL_WAL_MAX_BYTES", "env_runtime", "-", "-",
-          "first use engine/services/src/db_maintenance.c:auto; documented at docs/RUNBOOK.md:155: Prevention:** Set ZCL_WAL_MAX_BYTES=104857600 (100MB cap, auto-checkpoint). Monitor zcl...")
+          "first use engine/services/src/db_maintenance.c:auto")
 Z23_FLAG("ZCL_WATCH_TEST_LOG", "env_build", "-", "-",
           "undocumented; first use tools/dev/watch-dev-lane.sh:auto")
 Z23_FLAG("ZCL_WCS_NODE_C23_SRCS_FILE", "env_build", "-", "-",
@@ -2845,7 +2845,7 @@ Z23_FLAG("ZCL_WINDOWS_ACCEPTANCE_CC", "env_build", "x86_64-w64-mingw32-gcc", "-"
 Z23_FLAG("ZCL_WINDOWS_ACCEPTANCE_GUARD_ROOT", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_windows_acceptance_guard.c:auto")
 Z23_FLAG("ZCL_WINDOWS_ACCEPTANCE_GUARD_SCRATCH", "env_build", "-", "-",
-          "first use tools/lint/lintc/gate_windows_acceptance_guard_selftest.c:auto; documented at docs/experiments/2026-09-03-muse-vs-glm-lint-gate.md:27: | /tmp, python, jq, perl | none used; fixtures under $HOME/.local/state/zclassic23/scra...")
+          "first use tools/lint/lintc/gate_windows_acceptance_guard_selftest.c:auto")
 Z23_FLAG("ZCL_WINDOWS_ACCEPTANCE_ROOT", "env_build", "-", "-",
           "undocumented; first use tools/lint/lintc/gate_windows_acceptance.c:auto")
 Z23_FLAG("ZCL_WIN_CROSS_JOBS", "env_build", "ZCL_CC_JOBS", "-",

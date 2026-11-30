@@ -10,11 +10,9 @@ Measured facts below carry the command or `file:line` they come from; the rest
 is code citation. Prose rots, code is authoritative — re-verify a line number
 before editing the file it names. The measured host is the maintainer's arm64
 Mac16,10 (macOS 26.0.1, Apple Clang 17.0.0), the machine recorded in
-[`AGENTS.md`](../../AGENTS.md) §"Verified platform baseline". Intel macOS is
-unmeasured (`docs/node/GETTING_STARTED.md:128`); nothing in this runbook covers it.
+[`AGENTS.md`](../../AGENTS.md) §"Verified platform baseline". The observations here cover arm64, not Intel macOS.
 
-Setup prerequisites are `docs/node/GETTING_STARTED.md:40-52`; this page does not
-repeat them.
+Setup: [the build reference](BUILD.md#macos-build-and-check-host).
 
 ---
 
@@ -47,7 +45,7 @@ An isolated launchd fixture or a successful native build does not close them.
 |---|---|---|
 | `make z23` | whole-program C23 node links natively | front door at `Makefile:4164`; link rule at `Makefile:4210`. Darwin branch ends with `tools/scripts/check_c23_node_binary.sh`, whose Mach-O arm needs `otool` + `nm` and refuses anything outside `/usr/lib/*` and `/System/Library/Frameworks/*` (`tools/scripts/check_c23_node_binary.sh:13-46`) |
 | `make t-fast ONLY=<group>` | one registered group, non-LTO harness | `Makefile:2566`. `ONLY=` is mandatory |
-| `make t-fast-exact EXACT_ONLY_MATCHED=<id>` | same, exact group id for receipts | `Makefile:2577` |
+| `make t-fast-exact ONLY=<group>` | same, exact group id for receipts | `Makefile:2577` |
 | `make t ONLY=<group>` | strict cached per-TU non-LTO harness | `Makefile:2554`; use before push / when chasing optimizer behavior |
 | `make test-parallel TEST_PARALLEL_ARGS=--no-cache` | full uncached suite | `Makefile:2107` |
 | `make pre-push-ci` | mapped focused proof for pushed files | unmapped code fails closed |
@@ -111,12 +109,8 @@ separately again from the standalone-tool rules nobody but
 
 ### Parallelism
 
-Job-count plumbing calls `nproc`: the lint umbrella defaults to
-`$(shell nproc 2>/dev/null || echo 8)` (`Makefile:9911`) and clamps to 8-24
-(`Makefile:9912`). Apple ships no `nproc` (measured: not in `/usr/bin`), so on
-a stripped PATH you silently get 8 workers. Prefer
-`make -j"$(getconf _NPROCESSORS_ONLN)" …`, which is what
-`docs/node/GETTING_STARTED.md` uses.
+Use the parallelism admitted by the installed host policy. Personal-machine
+builds can start with the bounded job count in [Getting started](../node/GETTING_STARTED.md#build).
 
 ### Linux-resident at this revision
 
@@ -126,7 +120,7 @@ a stripped PATH you silently get 8 workers. Prefer
 | Release split-debug via `objcopy --add-gnu-debuglink` | `Makefile:4228` takes the Darwin branch instead (`cp` sidecar + `strip -S -x`) | Mach-O has no `.gnu_debuglink`; there is no back-reference, so symbolize against `build/bin/z23.debug` explicitly |
 | `ci-symbol-floor` | `Makefile:10131` | designed SKIP (exit 2 → 0) when `ldd` is absent; `ldd` is absent here, so the gate passes by skipping, not by proving |
 | Standalone tool links | `ZCL_GC_SECTIONS_LDFLAG` and `ZCL_TOOL_SANDBOX_SRC` in `Makefile` | host-specific linker and sandbox selections are centralized; a red gate is a regression |
-| Linux Landlock/seccomp resident confinement, signal-context self-backtrace, `O_TMPFILE` snapshot export | `docs/node/GETTING_STARTED.md` §"Platform capability boundary" | refuse or report unavailable; the separate package verifier instead qualifies Seatbelt filesystem/network confinement plus rlimits, and the macOS `self_backtrace` test proves its own refusal boundary |
+| Linux Landlock/seccomp resident confinement, signal-context self-backtrace, `O_TMPFILE` snapshot export | `engine/composition/platform/macos_capabilities.def` | refuse or report unavailable; the separate package verifier instead qualifies Seatbelt filesystem/network confinement plus rlimits, and the macOS `self_backtrace` test proves its own refusal boundary |
 
 ---
 
@@ -205,7 +199,7 @@ Each row carries how it was established: (m) = measured on this host,
 
 | Quirk | Evidence | Consequence / move |
 |---|---|---|
-| GNU userland is not optional | (m) not in `/usr/bin`: `sha256sum`, `timeout`, `nproc`, `flock`, `bash`. Present: `make` (GNU 3.81!), `sed`, `grep`, `stat`, `readlink`, `cc`, `otool`, `nm`, `lldb` | Order the PATH exactly as `docs/node/GETTING_STARTED.md:48` says: brew `make` gnubin first. Apple's `/usr/bin/stat` rejects `-c %N`; coreutils `stat` accepts it |
+| GNU userland is not optional | (m) not in `/usr/bin`: `sha256sum`, `timeout`, `nproc`, `flock`, `bash`. Present: `make` (GNU 3.81!), `sed`, `grep`, `stat`, `readlink`, `cc`, `otool`, `nm`, `lldb` | Follow [macOS build setup](BUILD.md#macos-build-and-check-host). Apple's `/usr/bin/stat` rejects `-c %N`; coreutils `stat` accepts it |
 | Build identity hashes with literal `sha256sum` | (c) `Makefile:211` builds `BUILD_INVOCATION_ID` from `printf … \| sha256sum`; vendor pins use `sha256sum --check vendor/*/SHA256SUMS` (`Makefile:1251-1254`) | No Makefile-level `shasum` fallback exists. Only `tools/dev/source-identity.sh:79-96` has one (`shasum -a 256`). Run `command -v sha256sum` before a long build instead of diagnosing a half-empty hash later |
 | Checkout lock is `flock(2)` in the host tool | (c) `tools/dev/checkout_lock.c` takes `LOCK_EX` on `build/.checkout.lock` | Every `t`, `t-fast`, `t-fast-exact` target goes through `$(CHECKOUT_LOCK_TOOL)` (`build/bin/checkout-lock`). The external `flock(1)` binary is not required |
 | `/bin/bash` is 3.2 | (m) `/bin/bash -c 'declare -A A=([k]=1)'` → "declare: -A: invalid option"; Homebrew bash 5.3.15 resolves first via `#!/usr/bin/env bash` | some `tools/lint/*.sh` gates use associative arrays. Keep a modern bash ahead on PATH or the lint umbrella dies in `declare` |
@@ -213,7 +207,7 @@ Each row carries how it was established: (m) = measured on this host,
 | Stale-lock leads are local, not sync/indexing | (c) `engine/composition/src/boot_stale_locks.c:103-140` inspects exactly `blocks/index/LOCK`, `chainstate/LOCK`, `node.db-wal`; LevelDB LOCK carries a PID checked with `kill(pid, 0)` (`:54`) | Before blaming iCloud drive indexing or Spotlight, take the lock's word: read the boot log line, identify the holder with `lsof <path>`, and remember `kill(pid, 0)` succeeds for any process you own — including a recycled PID, which is what makes a stale `blocks/index/LOCK` look live |
 | Datadir path identity resolves symlinks | (c) `platform/modules/platform/include/platform/path_compat.h:12-14`: "Darwin exposes /tmp through /private/tmp" → leases and ownership registries key on the resolved path | Keep datadirs on the local APFS volume, not under a synced or symlinked folder; `$TMPDIR` spellings of the same directory are one resource after resolution |
 | Debugger attach needs developer mode | (m) `DevToolsSecurity -status` → "Developer mode is currently disabled"; no passwordless sudo | Attaching `lldb` to a process you did not spawn prompts for credentials and fails closed otherwise. Run `DevToolsSecurity -enable` once, deliberately, on a box where that is acceptable |
-| Crash post-mortem lags and is thin | (m) reports land under `~/Library/Logs/DiagnosticReports`; (c) self-backtrace selects the non-Linux stub (`Makefile` host source selection, `docs/node/GETTING_STARTED.md` §"Platform capability boundary") | The aggregate's green `self_backtrace` group proves that explicit boundary, not a Darwin signal-context dump. `.ips` reports are written asynchronously after the crash, so "nothing there yet" is not evidence of health. For native crashes, reproduce against `build/bin/z23.debug` rather than waiting on DiagnosticReports |
+| Crash post-mortem lags and is thin | (m) reports land under `~/Library/Logs/DiagnosticReports`; (c) self-backtrace selects the non-Linux stub (`Makefile` host source selection, `engine/composition/platform/macos_capabilities.def`) | The aggregate's green `self_backtrace` group proves that explicit boundary, not a Darwin signal-context dump. `.ips` reports are written asynchronously after the crash, so "nothing there yet" is not evidence of health. For native crashes, reproduce against `build/bin/z23.debug` rather than waiting on DiagnosticReports |
 | Symbolicating the shipped binary | (c) Darwin branch strips the sidecar copy and keeps no debuglink (`Makefile:4228-4230`) | Use `build/bin/z23.debug`, and expect `ldd`/`readelf` habits to be wrong: `otool -L`, `nm -m`, `atos` |
 | Reproducibility proofs differ per host | (c) `ZCL_TU_RANDOM_SEED` is empty on Darwin because it is a GCC flag (`Makefile:655`); guard that enforces it inspects Makefile text only (`./build/bin/z23-lint check-tu-random-seed:53-58`) | Cross-machine byte-identity gates stay on Linux. Mach-O fixture packages compensate with a fixed nonzero UUID and fixed-identifier ad-hoc signature (`AGENTS.md` baseline) |
 
@@ -230,10 +224,10 @@ Each row carries how it was established: (m) = measured on this host,
 | `check-standalone-tools-link` FAIL names several `build/bin/*` targets | This gate derives its tool list from the Makefile and must build everything not exempt (`tools/lint/lintc/gate_standalone_tools_link.c`, exempt tables at its top) — so it is where every standalone-rule break surfaces | Read the build output tail the gate prints; fix the rule's `-I` paths/object list. Exemptions need a written reason and an unknown tool is not exempt — do not add an exemption to go green |
 | `check-file-size-ceiling` drift after adding macOS branches | Inline `#if defined(__APPLE__)` blocks grew existing units | Put the next variant behind a per-platform seam file or header seam. Anything up to 1500 lines is allowed outright; past that, a legacy baseline row may only shrink |
 | `zcode-package-registry: FAIL — platform sandbox alternatives appear N times` | `LIB_SRCS` selected zero or both sandbox backends | Exactly one of `os_sandbox_linux.c` / `os_sandbox_stub.c` may be present (`./build/bin/z23-lint check-zcode-package-registry:54-61`); check whether your edit bypassed the `filter-out` at `Makefile:420-427` |
-| Pre-push hook SIGPIPE/write failure after the gate completed | Hook pipe broke late, not a red gate (`docs/dev/DEVELOPING.md:375-378`) | Inspect the saved log and rerun that gate out-of-band; do not accept a bypass you did not document |
+| Pre-push hook SIGPIPE/write failure | Possible late log-pipe failure; check the gate outcome | Inspect the saved log, rerun the applicable gate and resolve the hook failure; publish through the [native land queue](DEVELOPING.md#6-integrate-and-push-a-coherent-slice) |
 | Node refuses to boot with `DATABASE_OWNERSHIP_CONFLICT: canonical database owner already holds path=…` | Another live holder, or a stale `blocks/index/LOCK` PID that is alive because the PID was recycled | `lsof <path>` for the truth; for LevelDB LOCK, compare the PID against the actual process (`engine/composition/src/boot_stale_locks.c:54`). Never delete a lock file while any holder is identified |
-| Shutdown stalls past the diagnostic join deadline | Deadline joins do not exist off-Linux (`thread_compat.h`), so the stall hides until the watchdog acts | Reproduce with the stage watchdog enabled; treat "join timed out" telemetry as Linux-only observability |
-| Fetched-package build that demands Linux isolation refuses | Full-isolation confinement is unavailable here (`docs/node/GETTING_STARTED.md:123-126`) | Expected refusal. Re-run that step on a Linux host; do not weaken the refusal |
+| Shutdown stalls past the diagnostic join deadline | An expired bounded join does not reap the target thread (`thread_compat.h`) | Reproduce with the stage watchdog enabled; retain ownership for the final drain |
+| Fetched-package build that demands Linux isolation refuses | Linux-specific isolation is unavailable; macOS has a separate Seatbelt policy | Expected refusal. Re-run that step on a Linux host; do not weaken the refusal |
 
 The host-specific linker and sandbox seams are explicit:
 

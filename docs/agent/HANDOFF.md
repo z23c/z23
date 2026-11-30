@@ -1,199 +1,118 @@
 <!-- Copyright 2026 Rhett Creighton. Licensed under Apache-2.0. -->
 
-> Maintainer live-node checks. Not the agent start. The contract is
-> [`../../AGENTS.md`](../../AGENTS.md). The one loop is
-> [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief, verify, review, land.
-> Procedure is [`../dev/DEVELOPING.md`](../dev/DEVELOPING.md), one section at
-> a time. This page can be stale and the node cannot. Older revisions are
-> evidence, not standing fact — `git log --follow -- docs/agent/HANDOFF.md`.
-
 # HANDOFF — current state
 
-This page is maintainer-only. It records how to re-check the project's
-hosted node; it does not define product direction or development priority.
-Read [`../AGENTS.md`](../../AGENTS.md) for the durable contract and
-[`work/FORWARD_PLAN.md`](../work/FORWARD_PLAN.md) for the current ordered
-mission, then re-derive every live claim through the node.
+This maintainer page explains how to re-check hosted-node evidence. It records
+no current live observation. Historical handoffs describe their dated runs;
+recheck the selected node before acting. Authority comes from
+[AGENTS.md](../../AGENTS.md), with work ordered by
+[the current plan](../work/FORWARD_PLAN.md#now). The development loop is
+[The Z23 way](../THE_Z23_WAY.md); procedure is [Developing](../dev/DEVELOPING.md).
 
-Typed status commands are ground truth. This page is a pointer to evidence
-files, never a substitute for re-checking them. Do not copy live heights,
-peer counts, wallet amounts, soak hours, restart counts, or binary SHAs
-into this file or into durable entry documents.
+Do not copy heights, peer counts, wallet amounts, soak hours, restart counts
+or binary hashes into durable documentation. Retain exact observations in the
+existing operator evidence system.
 
 ## 0-LATEST
 
-Re-check the hosted node before trusting any paragraph on this page:
+On an assigned operator host, inspect the selected runtime:
 
-```bash
-z23 status
-z23 dumpstate reducer_frontier
-tail -5 ~/.local/state/zclassic23-slo/uptime-ledger.jsonl
+```sh
+z23 core status brief
+z23 ops health
+z23 ops state --subsystem=reducer_frontier
+make agent-doctor ARGS=--json
 ```
 
-Do not copy those outputs here. A later session must run the same commands
-again. `z23 status` and `z23 dumpstate reducer_frontier` answer live height,
-blockers, and frontier posture; the uptime-ledger tail answers reachability
-and sample history. Recovery and cure design live in
-[`TENACITY.md`](../TENACITY.md) and
-[`work/self-verified-tip-plan.md`](../work/self-verified-tip-plan.md), not in a
-copied snapshot.
+Check which lane and running executable each result describes. An unavailable
+artifact comparison is unknown; a mismatch does not prove the selected
+artifact is fresh for the checkout. Keep wallet-bearing status output private.
+Use [RUNBOOK.md](../RUNBOOK.md) and [SYNC.md](../node/SYNC.md) for diagnosis.
 
-Check the observed running daemon against the selected release artifact before
-diagnosing anything live:
+<!-- claim: symbol-present ops.state engine/composition/commands/ops.def # typed frontier status -->
 
-```bash
-make agent-doctor | sed -n 2p     # live_node=… matches_release_artifact=true|false|unknown
-```
+## Landing and lane handoff (2026-09-11)
 
-`false` means the observed daemon differs from the selected artifact; read the
-deployed source or ship an appropriate reviewed release. `unknown` means the
-comparison was unavailable, not that the daemon differs. Neither result proves
-the selected artifact is fresh for this checkout. The node can look
-exactly like a node with a real bug when the fix is already in `main` and
-merely never shipped.
-
-## Landing
-
-The land route is [DEVELOPING.md](../dev/DEVELOPING.md) section 6. Re-check
-`z23-dev dev land status` and
-`~/.local/state/z23/dev/land/outcomes.jsonl`. Do not call `dev land step`
-while `step.lock` is held.
-
-- A landing that ends in `child_proof_failed_exit_2` names no gate in the
-  land log. Run `dev proof status` in the lander's worktree; its `log_dir`
-  holds the lint log (search for `FAIL log:`) and the test log (search for
-  `SUITE VERDICT`).
-- Full-lint gates that catch fresh lanes: a new command leaf needs a
-  `REMOTE_COMMAND_CLASS` row; a new `bool`-returning export in a file with no
-  entry in the service-result convergence baseline is refused (return
-  `struct zcl_result`); a Makefile insertion shifts the `first use Makefile:N`
-  anchors in the flag registry; a fresh worktree needs the hooks armed before
-  the lint-gate hygiene groups pass. Check with `make hooks-status`, and arm
-  with `make install-hooks` in that lane. That writes only that worktree's
-  own config scope.
-- Beta6 anchor snapshots are in
-  [BOOTSTRAPPING.md](../node/BOOTSTRAPPING.md). Ship one reviewed host at a
-  time. Product order is [FORWARD_PLAN.md](../work/FORWARD_PLAN.md).
+The [dated handoff](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/agent/HANDOFF.md)
+is historical evidence, including its pending tasks and observations.
+The [fleet communications handoff](https://github.com/z23c/z23/blob/c90fcd2b22b730827bf66d20eaedf1b8dce310f8/docs/work/FLEET_COMMS_HANDOFF.md)
+records observations from 2026-11-25.
+Current integration follows [Developing, section 6](../dev/DEVELOPING.md#6-integrate-and-push-a-coherent-slice).
+Inspect `dev land status --seq=N` for the submitted sequence. A queued request
+is not publication. A queue rebase can change the prepared commit; proof must
+bind the exact candidate and inputs. Reconcile an unknown outcome before retrying.
+Check the land status before taking a step. Do not call `dev land step` while
+`step.lock` is held.
 
 ## How to read the ledgers
 
-| Claim | Command or file |
-|---|---|
-| Compact live state, blockers, frontier | `z23 status`; `z23 dumpstate reducer_frontier` |
-| Loopback reachability, local-oracle height gap, peers, RSS, disk, Tor, standing blocker | `~/.local/state/zclassic23-slo/uptime-ledger.jsonl` |
-| 72h hold accrual | `~/.local/state/zclassic23-slo/hold-ledger.jsonl`; judge `z23 ops host slo judge`; `make install-hold-judge` |
-| Cure / refold verdict | `~/.local/state/zclassic23-cure/verdict.jsonl` |
-| EXTERNAL availability (not a loopback dial) | `~/.local/state/zclassic23-public-smoke/availability-ledger.jsonl`; collector `tools/scripts/public_explorer_smoke.sh` |
-| Operator interventions, declared and undeclared | `~/.local/state/zclassic23-intervention/intervention-ledger.jsonl`; detector `tools/scripts/intervention_ledger.sh`; front door `tools/scripts/zcl_intervene.sh` |
-| Off-host tip-hash agreement | `~/.local/state/zclassic23-parity/agreement-ledger.jsonl`; `make tip-agreement-status` |
-| Zero-intervention window | `tools/scripts/intervention_ledger.sh summary` (optional epoch) |
-| Soak evidence | `make soak-evidence-report` |
-| Lane health | `make lane-health`; `z23 agentlanes` |
-| Transaction-lab bars | `make transaction-lab-status` |
-| MVP / MRS | [`MVP.md`](../quality/MVP.md); `z23 milestone` |
+Use the existing operator-owned reachability, source-identity, intervention
+and soak evidence. Keep these observations distinct:
 
-`reachable` in the uptime ledger is a **loopback** RPC dial from the same
-host as the node. It answers "the process is answering", never "a user can
-reach the service". External availability is the public-smoke ledger only.
+- Loopback success does not establish external reachability.
+- A height difference does not establish hash agreement; compare hashes at a
+  common height.
+- Process uptime and systemd restart counts do not count operator interventions.
+- Isolated test receipts do not establish live-node acceptance.
+- Source identity does not prove identical executable bytes.
 
-`gap_vs_oracle` is a **height delta against the local sibling `zclassicd`**.
-It compares numbers, not blocks. Do not read it as hash or UTXO parity.
-
-Block-hash comparison against remote peers is a **separate** ledger:
-`~/.local/state/zclassic23-parity/agreement-ledger.jsonl`. Read
-`make tip-agreement-status` and `clean_agrees`, not raw `agrees`. A sample
-can say `agrees` at one height while a rival two-host cluster disagrees
-elsewhere in the window. Tor-only peer sets cannot satisfy the two-host
-rung: `net_addr_to_string` renders every torv3 peer as `[torv3]`, so onion
-peers collapse to one host key. `ZCL_PARITY_EXCLUDE_HOSTS` can only make
-that gate harder.
-
-A claim that the node ran N days untouched is only checkable against the
-intervention ledger. `NRestarts` counts automatic restarts only; a manual
-`systemctl restart` resets it, and it is blind to a config edit or a binary
-swap that does not restart the process.
+Inspect the saved evidence and its timestamps; never infer a fresh result from
+an old handoff. Status checks do not require installing a watcher or timer.
 
 ## Lanes
 
-| Lane | Datadir | Deploy | Purpose |
-|---|---|---|---|
-| **live** | `$HOME/.zclassic-c23` | `make deploy` (reviewed, landed builds) | Public daily-driver node; restarts and reviewed upgrades are routine; never delete or reindex its datadir. |
-| **dev** | `$HOME/.zclassic-c23-dev` | verify/probe only | Isolated build/test lane; public tooling cannot restart or publish to it. |
-| **soak** | `$HOME/.zclassic-c23-soak` | deliberate re-baseline | Long-uptime / weekly evidence lane; do not churn during development. |
+| Lane | Purpose |
+|---|---|
+| live | Public daily-driver node; never delete or reindex its datadir. |
+| dev | Isolated build/test lane. |
+| soak | Long-uptime / weekly evidence lane; do not churn it during development. |
 
-`z23 agentlanes` / REST `/api/v1/agent` report each lane's
-`operator_lane` (`zcl.operator_lane.v1`) and restart policy; prefer that
-contract over parsing systemd names. The units declare the same intent with
-`-operator-lane=canonical|dev|soak`. `zclassicd` (the C++ reference) runs
-co-located — never stop it.
+`z23 ops lanes` reports the `zcl.operator_lane.v1` role and restart policy.
+`make deploy-dev`, `make deploy-dev-fast` and `make agent-deploy-fast` are
+Phase-0 contained: they refuse before service, datadir or generation mutation.
 
-`make deploy-dev`, `make deploy-dev-fast`, and `make agent-deploy-fast` are
-Phase-0 contained: every public invocation refuses before service, datadir,
-or generation mutation. Build, source verification, simulation, and hermetic
-fixture probes stay available.
+`make lane-health` is a read-only three-lane status check. It reports
+lag from the live lane, memory pressure, role readiness and soak-evidence
+eligibility. A running soak
+lane with `soak_eligible=false` is not earning clean evidence. It also reports
+`bootstrapstatus.snapshot_loader`, snapshot seed height and `recovery_hint`.
+`make lane-recover LANE=dev|soak` is a read-only planner; its public apply
+switches refuse mutation and it rejects the live lane. Do not stop the
+reference node or start services as part of orientation. Current service procedures live in
+[NODE_SERVICE.md](../node/NODE_SERVICE.md).
 
-`make lane-health` is the read-only three-lane status check. `role_ready`
-answers whether a lane serves its assigned purpose; `soak_eligible=false`
-means the soak lane is alive but not earning clean MVP-C6 evidence. It is
-an observability check, not automatic failover.
-
-Its bounded report includes height and lag from the live lane, peer and
-restart posture, memory pressure, role readiness, soak-evidence eligibility,
-and `bootstrapstatus.snapshot_loader` details: snapshot seed height, whether
-the loader is active, and `recovery_hint`.
-
-`make lane-recover LANE=dev|soak` is a read-only bounded recovery planner
-emitting `zcl.lane_recovery_plan.v1`. Public `--apply` and
-`ZCL_LANE_RECOVERY_APPLY=1` refuse before any mutation; `live`, `canonical`,
-and `main` are refused outright.
-
-Copy-prove every recovery path on a datadir COPY before live; never live
-surgery. Gate on **H\* CLIMB**, never "booted without FATAL." Never weaken a
-safety/operator gate. Replay any consensus-predicate tightening against
-real chain history first — see
-[`CONSENSUS_PARITY_DOCTRINE.md`](../CONSENSUS_PARITY_DOCTRINE.md).
+<!-- claim: symbol-present ZCL_LANE_RECOVERY_APPLY tools/scripts/lane_recover.sh # public recovery mutation refuses -->
 
 ## Operator invariants
 
-- `-import-complete-shielded` requires the source chainstate's best block to
-  equal exactly the target coins-island root — a bind guard, not a bug.
-- A `-bootstrapserve` zclassicd pins its on-disk chainstate at the serve
-  anchor.
-- `chainstate_legacy_reader` reads LevelDB SSTs only; it does not replay a
-  non-empty WAL. A non-empty WAL must refuse loudly rather than silently
-  drop data.
-- `zclassicd invalidateblock` does not persist across restarts in this fork.
-- Anyone — human or agent — who restarts a unit, edits a drop-in, or
-  replaces a binary declares it first:
+Prove recovery on an isolated datadir copy before a live operation. Preserve
+canonical state, wallets, identities and verified archives. A successful boot
+alone is not chain-progress evidence. Follow the
+[shielded-history import and binding rules](../node/shielded-history-importer.md)
+and replay consensus-predicate
+changes under [CONSENSUS_PARITY_DOCTRINE.md](../CONSENSUS_PARITY_DOCTRINE.md).
+Record restarts, unit changes and binary replacements in the existing
+intervention evidence; recording an intent does not authorize the operation.
 
-  ```bash
-  zcl-intervene "why"                     # declare
-  zcl-intervene "why" -- systemctl --user restart z23-node   # declare + do
-  ```
-
-- Transaction laboratory: re-derive isolated vs live bars from
-  `make transaction-lab-status`. Isolated proofs are not broadcast
-  approval. Notebook and safety boundary:
-  [`TRANSACTION_LAB.md`](../quality/TRANSACTION_LAB.md). Live classification
-  and owner-review sequence:
-  [`LIVE_TRANSACTION_DEMONSTRATIONS.md`](../quality/LIVE_TRANSACTION_DEMONSTRATIONS.md).
+[Transaction laboratory](../quality/TRANSACTION_LAB.md) and
+[live transaction demonstrations](../quality/LIVE_TRANSACTION_DEMONSTRATIONS.md)
+separate isolated proof from broadcast authority.
 
 ## MVP status
 
-MRS and per-criterion evidence live in [`MVP.md`](../quality/MVP.md) and
-`z23 milestone` (REST `GET /api/v1/milestone`). Only a run-passing
-`make mvp-verify` member moves a ◐ to a ✅ — never hand-bump the count.
-Soak accrual is `make soak-evidence-report`, not process uptime.
+[MVP.md](../quality/MVP.md) and `z23 milestone` own acceptance criteria and
+member evidence. A passing `make mvp-verify` member supports a status change;
+process uptime does not establish soak acceptance. Use `make soak-evidence-report`
+for the recorded soak evidence.
+
+<!-- claim: symbol-present mvp-verify Makefile # acceptance verifier -->
 
 ## Pointers
 
-- [`work/FORWARD_PLAN.md`](../work/FORWARD_PLAN.md) — scoped acceptance and implementation context (work order: its Now list).
-- [`AGENT_TRAPS.md`](AGENT_TRAPS.md) — read before "fixing" anything.
-- [`MVP.md`](../quality/MVP.md) — the v1 acceptance bar.
-- [`TENACITY.md`](../TENACITY.md) — copy-first recovery doctrine.
-- [`work/self-verified-tip-plan.md`](../work/self-verified-tip-plan.md) — sovereign-cure design.
-- [`sovereign-cutover-runbook.md`](../node/sovereign-cutover-runbook.md) — owner-gated cutover + revert.
-- History of this page is `git log --follow -- docs/agent/HANDOFF.md`.
+- [Current work](../work/FORWARD_PLAN.md#now)
+- [Agent traps](AGENT_TRAPS.md)
+- [Copy-first recovery](../TENACITY.md)
+- [Sovereign cure design](../work/self-verified-tip-plan.md)
+- [Cutover and revert](../node/sovereign-cutover-runbook.md)
 
-A map, not the territory: trust the node you query this minute over this
-file.
+History remains available with `git log --follow -- docs/agent/HANDOFF.md`.

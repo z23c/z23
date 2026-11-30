@@ -1497,8 +1497,8 @@ bool zcl_native_dev_land_test_encode_text(const char *text, bool detail,
 void zcl_dev_orient_banner(char *out, size_t cap);
 
 /* dev.agent.ticketkey — the commuting-ticket key of one test group at one
- * tip (docs/archive/COMMUTING_TICKETS.md). Same one-handler-per-file shape as
- * the lane-discipline leaves above. */
+ * tip (heuristic only; see docs/agent/TRAIN_PROTOCOL.md). Same handler shape
+ * as the lane-discipline leaves above. */
 /* dev.agent.queue — typed non-blocking unit dispatch
  * (tools/command/native_devagent_queue.c). Same one-handler-per-file shape
  * as the lane-discipline leaves above. */

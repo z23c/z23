@@ -24,8 +24,8 @@
 #     real funds, Tor egress) is reported BLOCKED(reason) — never silently
 #     green. BLOCKED does NOT count toward MRS.
 #   * The MRS bottom line counts ONLY criteria PASS at the FULL operator
-#     claim level. This deliberately matches the docs/quality/MVP.md MRS rule and
-#     mvp_scoreboard.sh so the two reporters cannot disagree on the score.
+#     claim level, as required by docs/quality/MVP.md. The compatibility
+#     scoreboard can credit supporting slices; its MRS is not equivalent.
 #
 # Exit code: 0 always (a status reporter — BLOCKED is the honest expected
 # state of several criteria), UNLESS --strict is passed, in which case it

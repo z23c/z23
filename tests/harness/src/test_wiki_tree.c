@@ -228,6 +228,8 @@ static int wt_root_node(void)
             ASSERT(strcmp(json_get_str(json_get(json_at(kids, i - 1), "path")),
                           json_get_str(json_get(json_at(kids, i), "path"))) < 0);
         const struct json_value *next = json_get(&r.data, "next");
+        ASSERT_STR_EQ(json_get_str(json_at(next, 0)),
+                      "z23 discover read README.md");
         ASSERT(wt_has(next, "z23 wiki alpha"));
         ASSERT(wt_has(next, "z23 discover read accents.md"));
         ASSERT(wt_has(next, "z23 discover read README.md"));
@@ -246,12 +248,21 @@ static int wt_nested(void)
         ASSERT_STR_EQ(json_get_str(json_get(&r.data, "path")), "alpha");
         ASSERT(wt_child(&r.data, "alpha/page.md") != NULL);
         ASSERT(wt_child(&r.data, "alpha/beta") != NULL);
+        ASSERT_STR_EQ(json_get_str(json_at(json_get(&r.data, "next"), 0)),
+                      "z23 discover read alpha/README.md");
         const struct json_value *cmds = json_get(&r.data, "commands");
         ASSERT_EQ(json_size(cmds), 1);
         ASSERT(wt_has(cmds, "discover.wiki"));
         ASSERT_EQ(json_get_int(json_get(&r.data, "commands_unresolved")), 2);
+        const struct json_value *offset = json_get(&r.data, "commands_unresolved_offset");
+        ASSERT(offset != NULL);
+        int64_t first_bad = json_get_int(offset);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_read("alpha/README.md", first_bad, 5, &r));
+        ASSERT_STR_EQ(json_get_str(json_get(&r.data, "text")), "bogus");
         zcl_command_reply_free(&r);
         ASSERT(wt_wiki("alpha/beta", 0, &r));
+        ASSERT(json_get(&r.data, "commands_unresolved_offset") == NULL);
         ASSERT_STR_EQ(json_get_str(json_get(&r.data, "title")), "Beta topic");
         ASSERT(wt_child(&r.data, "alpha/beta/deep.md") != NULL);
         ASSERT_EQ(json_size(json_get(&r.data, "commands")), 0);
@@ -481,6 +492,19 @@ static int wt_registry(void)
         ASSERT(!wt_execute("discover.read",
                            "{\"docsdir\":\"" WT_DOCS "\",\"page\":\"quotes.md\","
                            "\"offset\":\"1\"}", out, cap));
+        const struct zcl_command_spec *d = zcl_command_registry_find(reg, "discover.docs", NULL);
+        ASSERT(d != NULL);
+        struct zcl_command_input_descriptor desc;
+        ASSERT(zcl_command_registry_input_descriptor(d, "query", &desc));
+        ASSERT(desc.required && desc.type == JSON_STR && desc.max_bytes == 256);
+        ASSERT(zcl_command_registry_input_descriptor(d, "docsdir", &desc));
+        ASSERT(desc.type == JSON_STR && desc.max_bytes == 512 && !desc.required);
+        ASSERT(wt_execute("discover.docs",
+                          "{\"docsdir\":\"" WT_DOCS "\",\"query\":\"root\"}", out, cap));
+        ASSERT(strlen(out) <= (size_t)d->budget_bytes);
+        ASSERT(!wt_execute("discover.docs", "{}", out, cap));
+        ASSERT(!wt_execute("discover.docs", "{\"query\":23}", out, cap));
+        ASSERT(!wt_execute("discover.docs", "{\"query\":\"root\",\"docsdir\":23}", out, cap));
         free(out);
         PASS();
     } _test_next:;
@@ -705,6 +729,23 @@ static bool wt_cli_title(const char *exe, const char *cwd, const char *docsdir,
     return t != NULL;
 }
 
+static bool wt_cli_search(const char *exe, const char *cwd)
+{
+    const char *argv[] = { exe, "discover", "docs", "installed", NULL };
+    char out[16384];
+    struct json_value reply;
+    bool timed_out = false;
+    int rc = zcl_spawn_capture_in_dir_observed(argv, cwd, out, sizeof(out),
+                                               WT_EXE_DEADLINE_MS, &timed_out);
+    json_init(&reply);
+    bool ok = rc == 0 && !timed_out && json_read(&reply, out, strlen(out));
+    const struct json_value *matches = json_get(json_get(&reply, "data"), "matches");
+    const char *page = json_get_str(json_get(json_at(matches, 0), "page"));
+    ok = ok && json_size(matches) == 1 && page && !strcmp(page, "README.md");
+    json_free(&reply);
+    return ok;
+}
+
 static int wt_exe_docs(void)
 {
     int failures = 0;
@@ -724,6 +765,8 @@ static int wt_exe_docs(void)
         ASSERT_STR_EQ(title, "Installed docs");
         ASSERT(wt_cli_title(exe_b, base, NULL, title, sizeof(title)));
         ASSERT_STR_EQ(title, "Installed docs");
+        ASSERT(wt_cli_search(exe_a, base));
+        ASSERT(wt_cli_search(exe_b, base));
         ASSERT(getcwd(cwd, sizeof(cwd)) != NULL);
         snprintf(fixture, sizeof(fixture), "%s/" WT_DOCS, cwd);
         ASSERT(wt_cli_title(exe_a, base, fixture, title, sizeof(title)));
@@ -916,6 +959,319 @@ static int wt_worst_case(void)
     return failures;
 }
 
+static int wt_docs_search(void)
+{
+    int failures = 0;
+    struct wt_escape e;
+    bool made = false;
+    TEST("docs search: ranked content, confinement, replay and fresh reads") {
+        ASSERT(wt_escape_make(&e));
+        made = true;
+        ASSERT(wt_write(e.docs, "a.md", "# Recovery\n\nCopper recovery manual.\n"));
+        ASSERT(wt_write(e.docs, "b.md", "# Recovery\n\nCopper recovery manual.\n"));
+        char path[PATH_MAX + 64];
+        snprintf(path, sizeof(path), "%s/cycle", e.docs);
+        ASSERT(symlink(".", path) == 0);
+        struct zcl_command_reply r;
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "copper", &r));
+        ASSERT_EQ(r.exit_code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *hits = json_get(&r.data, "matches");
+        ASSERT_EQ(json_size(hits), 2);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(hits, 0), "page")), "a.md");
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(hits, 1), "page")), "b.md");
+        ASSERT(r.next_count > 0);
+        ASSERT_STR_EQ(r.next[0].command, "discover.read");
+        struct json_value next;
+        ASSERT(wt_next_input(&r, 0, &next) != NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(&next, "docsdir")), e.docs);
+        json_free(&next);
+        struct zcl_command_reply read;
+        ASSERT(wt_run(zcl_native_handle_discover_read, r.next[0].input_json,
+                      "zcl.wiki_page.v1", &read));
+        ASSERT_EQ(read.exit_code, ZCL_COMMAND_EXIT_OK);
+        zcl_command_reply_free(&read);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "outside secret", &r));
+        ASSERT_EQ(r.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 0);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_write(e.docs, "a.md", "# Changed\n\nTin manual.\n"));
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "copper", &r));
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 1);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(json_get(&r.data, "matches"), 0),
+                                            "page")), "b.md");
+        zcl_command_reply_free(&r);
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "tmp", &r));
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 1);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_write(e.docs, "a.md", "# Overview\n\nStartup migration instructions.\n"));
+        ASSERT(wt_write(e.docs, "z.md", "# Startup migration\n\nOverview instructions.\n"));
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "startup migration", &r));
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(json_get(&r.data, "matches"), 0),
+                                            "page")), "z.md");
+        zcl_command_reply_free(&r);
+        PASS();
+    } _test_next:;
+    if (made)
+        TEST_DISCARD(test_rm_rf_recursive(e.base));
+    return failures;
+}
+
+static int wt_docs_search_passages(void)
+{
+    int failures = 0;
+    struct wt_escape e;
+    bool made = false;
+    TEST("docs search: long guide passage competes with short pages") {
+        ASSERT(wt_escape_make(&e));
+        made = true;
+        char path[PATH_MAX + 64];
+        snprintf(path, sizeof(path), "%s/guide.md", e.docs);
+        FILE *fp = fopen(path, "wb");
+        ASSERT(fp != NULL);
+        ASSERT(fputs("# Maintainer guide\n\n", fp) >= 0);
+        for (size_t i = 0; i < 4000; i++)
+            ASSERT(fputs("Unrelated maintenance detail and reference.\n", fp) >= 0);
+        for (size_t section = 0; section < 6; section++) {
+            ASSERT(fputs("\n## Run focused tests\n\n", fp) >= 0);
+            for (size_t j = 0; j < 32; j++)
+                ASSERT(fputs("Run focused tests using the scoped test command.\n", fp) >= 0);
+            for (size_t j = 0; j < 100; j++)
+                ASSERT(fputs("Other maintenance reference information.\n", fp) >= 0);
+        }
+        ASSERT_EQ(fclose(fp), 0);
+        ASSERT(wt_write(e.docs, "one.md", "# Overview\n\nRun focused tests.\n"));
+        ASSERT(wt_write(e.docs, "two.md", "# Intro\n\nRun focused tests.\n"));
+        ASSERT(wt_write(e.docs, "three.md", "# Notes\n\nRun focused tests.\n"));
+        struct zcl_command_reply r;
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "run focused tests", &r));
+        const struct json_value *hits = json_get(&r.data, "matches");
+        ASSERT_EQ(json_size(hits), 3);
+        const struct json_value *guide = NULL;
+        for (size_t i = 0; i < json_size(hits); i++) {
+            for (size_t j = 0; j < i; j++)
+                ASSERT(strcmp(json_get_str(json_get(json_at(hits, i), "page")),
+                              json_get_str(json_get(json_at(hits, j), "page"))) != 0);
+            const struct json_value *row = json_at(hits, i);
+            if (!strcmp(json_get_str(json_get(row, "page")), "guide.md"))
+                guide = row;
+        }
+        ASSERT(guide != NULL);
+        const struct json_value *input = json_get(json_get(guide, "read"), "input");
+        ASSERT(json_get_int(json_get(input, "offset")) > 0);
+        ASSERT_STR_EQ(json_get_str(json_get(input, "docsdir")), e.docs);
+        char wire[2048];
+        size_t n = json_write(input, wire, sizeof(wire));
+        ASSERT(n < sizeof(wire));
+        struct zcl_command_reply read;
+        ASSERT(wt_run(zcl_native_handle_discover_read, wire, "zcl.wiki_page.v1", &read));
+        ASSERT_EQ(read.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT(strstr(json_get_str(json_get(&read.data, "text")), "focused tests") != NULL);
+        zcl_command_reply_free(&read);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "maintainer guide", &r));
+        hits = json_get(&r.data, "matches");
+        ASSERT(json_size(hits) > 0);
+        const struct json_value *first = json_at(hits, 0);
+        ASSERT_STR_EQ(json_get_str(json_get(first, "page")), "guide.md");
+        input = json_get(json_get(first, "read"), "input");
+        ASSERT_EQ(json_get_int(json_get(input, "offset")), 0);
+        zcl_command_reply_free(&r);
+        PASS();
+    } _test_next:;
+    if (made)
+        TEST_DISCARD(test_rm_rf_recursive(e.base));
+    return failures;
+}
+
+static int wt_docs_search_passage_boundary(void)
+{
+    int failures = 0;
+    struct wt_escape e;
+    bool made = false;
+    TEST("docs search: passage boundary retains words and UTF-8") {
+        ASSERT(wt_escape_make(&e));
+        made = true;
+        char path[PATH_MAX + 64];
+        snprintf(path, sizeof(path), "%s/boundary.md", e.docs);
+        FILE *fp = fopen(path, "wb");
+        ASSERT(fp != NULL);
+        ASSERT(fputs("# Boundaries\n", fp) >= 0);
+        for (size_t i = 0; i < 4080; i++)
+            ASSERT(fputc(' ', fp) != EOF);
+        ASSERT(fputs("caf\303\251 boundaryword\n", fp) >= 0);
+        for (size_t i = 0; i < 5000; i++)
+            ASSERT(fputc('x', fp) != EOF);
+        ASSERT(fputs(".needle afteroversize\n", fp) >= 0);
+        ASSERT_EQ(fclose(fp), 0);
+        struct zcl_command_reply r;
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "boundaryword", &r));
+        const struct json_value *rows = json_get(&r.data, "matches");
+        ASSERT_EQ(json_size(rows), 1);
+        const struct json_value *input = json_get(json_get(json_at(rows, 0), "read"), "input");
+        char wire[2048];
+        ASSERT(json_write(input, wire, sizeof(wire)) < sizeof(wire));
+        struct zcl_command_reply read;
+        ASSERT(wt_run(zcl_native_handle_discover_read, wire, "zcl.wiki_page.v1", &read));
+        const char *text = json_get_str(json_get(&read.data, "text"));
+        ASSERT(text != NULL && wt_utf8_ok(text));
+        ASSERT(strstr(text, "boundaryword") != NULL);
+        zcl_command_reply_free(&read);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "needle", &r));
+        rows = json_get(&r.data, "matches");
+        ASSERT_EQ(json_size(rows), 1);
+        input = json_get(json_get(json_at(rows, 0), "read"), "input");
+        ASSERT(json_write(input, wire, sizeof(wire)) < sizeof(wire));
+        ASSERT(wt_run(zcl_native_handle_discover_read, wire, "zcl.wiki_page.v1", &read));
+        text = json_get_str(json_get(&read.data, "text"));
+        ASSERT(text != NULL && wt_utf8_ok(text));
+        ASSERT(strstr(text, "needle") != NULL);
+        zcl_command_reply_free(&read);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "afteroversize", &r));
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 1);
+        zcl_command_reply_free(&r);
+        PASS();
+    } _test_next:;
+    if (made)
+        TEST_DISCARD(test_rm_rf_recursive(e.base));
+    return failures;
+}
+
+static int wt_docs_search_invalid_boundaries(void)
+{
+    int failures = 0;
+    struct wt_escape e;
+    bool made = false;
+    TEST("docs search: short run and invalid UTF-8 boundaries make progress") {
+        ASSERT(wt_escape_make(&e));
+        made = true;
+        char path[PATH_MAX + 64];
+        snprintf(path, sizeof(path), "%s/short.md", e.docs);
+        FILE *fp = fopen(path, "wb");
+        ASSERT(fp != NULL);
+        for (size_t i = 0; i < 3582; i++)
+            ASSERT(fputc(' ', fp) != EOF);
+        ASSERT(fputs("shortword.tailmarker ", fp) >= 0);
+        for (size_t i = 0; i < 5000; i++)
+            ASSERT(fputc(' ', fp) != EOF);
+        ASSERT_EQ(fclose(fp), 0);
+        snprintf(path, sizeof(path), "%s/invalid.md", e.docs);
+        fp = fopen(path, "wb");
+        ASSERT(fp != NULL);
+        for (size_t i = 0; i < 10000; i++)
+            ASSERT(fputc(0x80, fp) != EOF);
+        ASSERT(fputs(" invalidtail\n", fp) >= 0);
+        ASSERT_EQ(fclose(fp), 0);
+        struct zcl_command_reply r, read;
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "tailmarker", &r));
+        const struct json_value *rows = json_get(&r.data, "matches");
+        ASSERT_EQ(json_size(rows), 1);
+        const struct json_value *input = json_get(json_get(json_at(rows, 0), "read"), "input");
+        char wire[2048];
+        ASSERT(json_write(input, wire, sizeof(wire)) < sizeof(wire));
+        ASSERT(wt_run(zcl_native_handle_discover_read, wire, "zcl.wiki_page.v1", &read));
+        ASSERT(strstr(json_get_str(json_get(&read.data, "text")), "tailmarker") != NULL);
+        zcl_command_reply_free(&read);
+        zcl_command_reply_free(&r);
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "invalidtail", &r));
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 1);
+        zcl_command_reply_free(&r);
+        PASS();
+    } _test_next:;
+    if (made)
+        TEST_DISCARD(test_rm_rf_recursive(e.base));
+    return failures;
+}
+
+static int wt_docs_search_bounds(void)
+{
+    int failures = 0;
+    struct wt_escape e;
+    bool made = false;
+    TEST("docs search: deep text, bounded files and invalid queries") {
+        ASSERT(wt_escape_make(&e));
+        made = true;
+        char path[PATH_MAX + 64];
+        snprintf(path, sizeof(path), "%s/deep.md", e.docs);
+        FILE *fp = fopen(path, "wb");
+        ASSERT(fp != NULL);
+        ASSERT(fputs("# Deep\n\n", fp) >= 0);
+        for (size_t i = 0; i < 9000; i++)
+            ASSERT(fputc(' ', fp) != EOF);
+        ASSERT(fputs("\nbodyonlyneedle\n", fp) >= 0);
+        ASSERT_EQ(fclose(fp), 0);
+        struct zcl_command_reply r;
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "bodyonlyneedle", &r));
+        ASSERT_EQ(r.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 1);
+        zcl_command_reply_free(&r);
+        fp = fopen(path, "ab");
+        ASSERT(fp != NULL);
+        for (size_t i = 0; i < 300000; i++)
+            ASSERT(fputc(' ', fp) != EOF);
+        ASSERT_EQ(fclose(fp), 0);
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "bodyonlyneedle", &r));
+        ASSERT(json_get_bool(json_get(&r.data, "partial")));
+        zcl_command_reply_free(&r);
+        const char *bad[] = { "", "  ", "???" };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", bad[i], &r));
+            ASSERT(r.exit_code != ZCL_COMMAND_EXIT_OK);
+            zcl_command_reply_free(&r);
+        }
+        PASS();
+    } _test_next:;
+    if (made)
+        TEST_DISCARD(test_rm_rf_recursive(e.base));
+    return failures;
+}
+
+static int wt_docs_search_scope(void)
+{
+    int failures = 0;
+    struct wt_escape e;
+    bool made = false;
+    TEST("docs search: history aliases excluded and results capped") {
+        ASSERT(wt_escape_make(&e));
+        made = true;
+        char dir[PATH_MAX + 64], link[PATH_MAX + 64];
+        const char *history[] = { "archive", "experiments" };
+        for (size_t i = 0; i < 2; i++) {
+            snprintf(dir, sizeof(dir), "%s/%s", e.docs, history[i]);
+            ASSERT_EQ(mkdir(dir, 0700), 0);
+            ASSERT(wt_write(dir, "README.md", "# Historical\n\nretiredneedle\n"));
+            snprintf(link, sizeof(link), "%s/alias%zu", e.docs, i);
+            ASSERT_EQ(symlink(history[i], link), 0);
+            snprintf(link, sizeof(link), "%s/file%zu.md", e.docs, i);
+            char target[64];
+            snprintf(target, sizeof(target), "%s/README.md", history[i]);
+            ASSERT_EQ(symlink(target, link), 0);
+        }
+        struct zcl_command_reply r;
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "retiredneedle", &r));
+        ASSERT_EQ(r.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 0);
+        zcl_command_reply_free(&r);
+        for (size_t i = 0; i < 4; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "guide%zu.md", i);
+            ASSERT(wt_write(e.docs, name, "# Guide\n\ncurrentneedle\n"));
+        }
+        ASSERT(wt_run_in(zcl_native_handle_discover_docs, &e, "query", "currentneedle", &r));
+        ASSERT_EQ(r.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT_EQ(json_size(json_get(&r.data, "matches")), 3);
+        ASSERT_EQ(json_get_int(json_get(&r.data, "count")), 3);
+        ASSERT(!json_get_bool(json_get(&r.data, "partial")));
+        zcl_command_reply_free(&r);
+        PASS();
+    } _test_next:;
+    if (made)
+        TEST_DISCARD(test_rm_rf_recursive(e.base));
+    return failures;
+}
+
 int test_wiki_tree(void)
 {
     int failures = 0;
@@ -934,5 +1290,11 @@ int test_wiki_tree(void)
     failures += wt_registry();
     failures += wt_worst_case();
     failures += wt_exe_docs();
+    failures += wt_docs_search();
+    failures += wt_docs_search_passages();
+    failures += wt_docs_search_passage_boundary();
+    failures += wt_docs_search_invalid_boundaries();
+    failures += wt_docs_search_bounds();
+    failures += wt_docs_search_scope();
     return failures;
 }

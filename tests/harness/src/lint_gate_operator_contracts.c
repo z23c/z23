@@ -121,7 +121,6 @@ int t_remote_node_update_contract(void)
     char *script = NULL;
     char *makefile = NULL;
     char *agent = NULL;
-    char *doc = NULL;
     char *fast_ci = NULL;
     char *service = NULL;
     char *timer = NULL;
@@ -262,32 +261,7 @@ int t_remote_node_update_contract(void)
         free(agent);
         agent = NULL;
 
-        ASSERT(repo_path(path, sizeof(path), "docs/agent/AGENT_API.md") == 0);
-        ASSERT(read_entire_file(path, &doc) == 0);
-        ASSERT(strstr(doc, "## Remote Node Planning") != NULL);
-        ASSERT(strstr(doc, "zcl.remote_node_update.v1") != NULL);
-        ASSERT(strstr(doc, "make remote-node-plan") != NULL);
-        ASSERT(strstr(doc, "make remote-node-plan-json") != NULL);
-        ASSERT(strstr(doc, "ZCL_REMOTE_JSON=1") != NULL);
-        ASSERT(strstr(doc, "git ls-remote") != NULL);
-        ASSERT(strstr(doc, "runtime_publication_contained") != NULL);
-        ASSERT(strstr(doc, "before SSH, fetch, merge, build") != NULL);
-        ASSERT(strstr(doc, "never fetches or changes") != NULL);
-        ASSERT(strstr(doc, "make install-remote-status-linger") != NULL);
-        ASSERT(strstr(doc, "make remote-status") != NULL);
-        ASSERT(strstr(doc, "make install-self-update-linger") != NULL);
-        ASSERT(strstr(doc, "make install-remote-test-node-linger") != NULL);
-        ASSERT(strstr(doc, "make remote-test-node-status") != NULL);
-        ASSERT(strstr(doc, "MemoryHigh=24G") != NULL);
-        ASSERT(strstr(doc, "MemoryMax=32G") != NULL);
-        ASSERT(strstr(doc, "ZCL_LANE_SNAPSHOT_LOADER_FLAG=-load-snapshot-at-own-height")
-               != NULL);
-        ASSERT(strstr(doc, "systemd memory-budget lint") != NULL);
-        ASSERT(strstr(doc,
-                      "platform/deploy/examples/z23-self-update.timer")
-               != NULL);
-        free(doc);
-        doc = NULL;
+        ASSERT(run_gate_script_selftest("tools/scripts/remote_node_update.sh") == 0);
 
         ASSERT(repo_path(path, sizeof(path),
                          "platform/deploy/examples/z23-remote-test-node.service")
@@ -350,7 +324,6 @@ int t_remote_node_update_contract(void)
     free(script);
     free(makefile);
     free(agent);
-    free(doc);
     free(fast_ci);
     free(service);
     free(timer);

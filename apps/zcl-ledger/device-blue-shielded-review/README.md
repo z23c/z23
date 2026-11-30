@@ -13,7 +13,7 @@ and Intel HEX SHA-256
 The image has zero `.data`, 4,360 bytes of `.bss`, and a largest modeled
 stack path of 888/1,536 bytes. Offline image recognition remains separate
 from installation permission; this image has no physical Blue validation.
-The [APDU-tail experiment](../../../docs/experiments/2026-09-29-ledger-blue-apdu-tail-erasure.md)
+The [APDU-tail experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-apdu-tail-erasure.md)
 records the test and build inputs.
 
 Version 0.5.10 returns and displays the SHA-256 commitment to the exact
@@ -27,7 +27,7 @@ the commitment in the host and device-loop tests. This app remains read-only;
 the commitment is not payment approval or a signature. The pinned image is
 recognized for offline inspection but installation is blocked pending
 physical open, page, and EXIT validation. The
-[full-wire commitment experiment](../../../docs/experiments/2026-09-29-ledger-blue-full-wire-commitment.md)
+[full-wire commitment experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-full-wire-commitment.md)
 records reproducible tests, image bytes, RAM and stack measurements.
 
 Version 0.5.9 revokes a pending APDU reply when USB resets or suspends during
@@ -46,7 +46,7 @@ and a largest modeled stack path of 856/1,536 bytes. Offline
 path; installation remains blocked pending a physical open and EXIT check.
 Release and sanitized Debug each passed 62/62 tests. All 33 fast lint gates,
 the unchanged consensus-core seal, and the documentation gates passed.
-The [USB-generation experiment](../../../docs/experiments/2026-09-29-ledger-blue-review-usb-generation.md)
+The [USB-generation experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-review-usb-generation.md)
 records the test and build evidence. The image has not been installed or
 tested on a physical Blue.
 
@@ -67,7 +67,7 @@ with the pinned SDK matched Intel HEX SHA-256
 `97e60cad053ac82ab41f75ed9aa73bac3c8a8306247def610e5a1a478bfbcbd6`.
 The image has 33,536 bytes of `.text`, zero `.data`, and 4,320 bytes of
 `.bss`; the largest modeled stack path is 848 of 1,536 bytes. The
-[device-loop experiment](../../../docs/experiments/2026-09-29-ledger-blue-shielded-device-loop.md)
+[device-loop experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-shielded-device-loop.md)
 records the complete test. This read-only image remains uninstalled and
 provides no keys or signing.
 Its 33,536-byte `.text` file can be checked offline with
@@ -91,7 +91,7 @@ and large-text PNGs. The image has 33,280 bytes of `.text`, zero `.data`, and
 and Intel HEX SHA-256
 `e6f7b4a90063342d41d9807c2339a6432257c361e17638d581a8e90e74ac92c2`.
 Release and sanitized Debug each passed 60 of 60 tests. The
-[branch-screen experiment](../../../docs/experiments/2026-09-29-ledger-blue-shielded-branch-screen.md)
+[branch-screen experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-29-ledger-blue-shielded-branch-screen.md)
 records the vectors and rendered-page checks. This read-only image remains
 uninstalled.
 
@@ -107,7 +107,7 @@ the USB reset path uses 64 bytes. The `.text` SHA-256 is
 `15ae381322ef88fb4bc773c2c13e6e6151bf83282bdfd3d6bf6a17c7719c84de`;
 Intel HEX SHA-256 is
 `a5556d24d91701abfe8c3ecb3131a12a584aa8e239cdd04c6f66563888c22eaf`.
-The [exchange-failure experiment](../../../docs/experiments/2026-09-28-ledger-blue-review-exchange-failure.md)
+The [exchange-failure experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-review-exchange-failure.md)
 records the fault tests and independent build.
 
 Version 0.5.5 clears the in-progress or completed review, SHA-256/BLAKE2b
@@ -120,14 +120,14 @@ of the 1,536-byte budget. The `.text` SHA-256 is
 `0d87bbfd380c2b2c315ace66d8d60c2c9243bc15a6726c40f109dffdcabcc2af`;
 Intel HEX SHA-256 is
 `b6ab943a1c803d77beb4817017cd54653e2132767cff4ec9d57cde94e645c77d`.
-The [USB reset experiment](../../../docs/experiments/2026-09-28-ledger-blue-shielded-usb-reset.md)
+The [USB reset experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-shielded-usb-reset.md)
 records the tests and independent build. This read-only image remains
 uninstalled.
 
 Version 0.5.4 erases the full declared APDU reply capacity on rejection and
 unused reply capacity on success, including when the Blue shares its request
 and reply buffer. This prevents later commands from reading stale request or
-review bytes. The [reproduction record](../../../docs/experiments/2026-09-28-ledger-blue-shielded-reply-erasure.md)
+review bytes. The [reproduction record](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-shielded-reply-erasure.md)
 includes the failing regression, passing tests, and independently rebuilt
 image. The app remains read-only and uninstalled. The pinned image has 32,768
 bytes of `.text`, no initialized `.data`, and 4,320 bytes of `.bss`. Its
@@ -152,7 +152,7 @@ The pinned image has 32,512 bytes of `.text`, no initialized `.data`, and
 Intel HEX SHA-256 is
 `6079c0055c91d3b0634566fc319ff586476a296954b7d84217afa6e3a6dcab70`.
 The `.text` bytes and Intel HEX hash match a build from a separate source
-checkout and SDK copy. The [reproduction record](../../../docs/experiments/2026-09-28-ledger-blue-shielded-upload-isolation.md)
+checkout and SDK copy. The [reproduction record](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-28-ledger-blue-shielded-upload-isolation.md)
 includes the commands, test results, and limits.
 
 Version 0.5.2 of this ISO C23 app is a read-only offline candidate for
@@ -205,7 +205,7 @@ stack path that leaves less than 512 bytes of its 2,048-byte reserve. The
 largest modeled path is the six-pass finish path. SDK and BOLOS frames are
 outside this local stack model; physical USB and touchscreen behavior remain
 unverified. The app is not installed on a Blue. The
-[experiment record](../../../docs/experiments/2026-09-27-ledger-blue-signing-route.md)
+[experiment record](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-signing-route.md)
 contains measured image size, stack paths, and the image hash. A new build
 must be independently checked before installation.
 

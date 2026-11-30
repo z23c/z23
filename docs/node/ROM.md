@@ -13,10 +13,10 @@ mental model L2 and L3 sit inside).
 
 | Layer | What it is | What it guarantees | What it does NOT guarantee |
 |---|---|---|---|
-| **L0 — ROM** | The compiled-in SHA3 UTXO checkpoint (`get_sha3_utxo_checkpoint()`, `core/chainparams/src/checkpoints.c`): a height, a block hash, a SHA3-256 digest over the canonical-order transparent UTXO set at that height, a UTXO count, and a total supply. | A single, irreversible floor a node can verify its own fold against without relying on any peer. `reducer_frontier_floor()` never lets H* fall below this height on mainnet. | It does not commit shielded (Sapling/Sprout) state or nullifiers — see "What ZClassic headers commit" below. It is a fact about ONE height, not a live sync state. |
+| **L0 — ROM** | The compiled-in SHA3 UTXO checkpoint (`get_sha3_utxo_checkpoint()`, `core/chainparams/src/checkpoints.c`): a height, a block hash, a SHA3-256 digest over the canonical-order transparent UTXO set at that height, a UTXO count, and a total supply. | A transparent-state anchor for checking a local fold. The internal floor uses it except during ordinary refold, when it can be 0; refold-from-anchor has separate handling. | It does not commit shielded (Sapling/Sprout) state or nullifiers — see "What ZClassic headers commit" below. It is a fact about ONE height, not a live sync state. |
 | **L1 — sealed history** | The immutable, hash-committed segment store for finalized block bodies (`engine/modules/storage/src/chain_segment.c`, `<datadir>/segments`). | Any segment present is byte-identical to what was originally sealed (whole-segment + per-block SHA3, checked on open). | It does not by itself prove the bodies were consensus-valid — validation happens once, during fold; the segment store only proves the bytes were not altered afterward. An empty/absent segment store is not an error — reads fall through to `blk*.dat`. |
 | **L2 — delta fold** | The 8-stage reducer (`header_admit` → `tip_finalize`) folding block bodies forward from L0/L1 into durable state, tracked in `consensus.db`. H\* = the deepest height with a provably-consistent, contiguous `ok=1` prefix across every stage log (`engine/reducer/jobs/src/reducer_frontier.c`). | `[0, H*]` is provably consistent: every stage's success log agrees, hashes match across stages, and the coins frontier does not contradict it. H* never rewinds below the L0 floor (except mid-refold, which reports 0 by design — see `reducer_frontier_floor()`). | `[H*+1, ...)` may have a hole, a failed row, or a hash split — that is the definition of H*, not a defect in this doc. H* is a computed floor, not "how far P2P has downloaded." |
-| **L3 — live tip** | The currently active, validated chain tip (`active_chain_tip()`) and the height this node advertises to external consumers (`reducer_frontier_external_tip_height()`). | The active tip is the head of a chain whose ancestors passed PoW, script, and (background) proof validation as they were folded. | The active/external tip can sit AHEAD of H* mid-fold or right after a reorg — it is the pipeline's leading edge, not the provable floor. It is never used as a substitute for H* in reconciliation logic. |
+| **L3 — live tip** | The internal active chain tip (`active_chain_tip()`) and separately the external height (`reducer_frontier_external_tip_height()`). | When H* is published, the external height is the cached provable frontier; before that it uses a durable tip fallback when available. | The internal active tip can lead H* during folding or reorg. Do not treat it as the external provable frontier. |
 
 ## What ZClassic headers commit — and what they don't
 
@@ -29,13 +29,15 @@ far less than that:
 | Header chain (PoW) | The Equihash solution in the header itself; parameters are height-selected (see [`EQUIHASH_PARAMS.md`](EQUIHASH_PARAMS.md)) | The one thing a header alone proves: this chain cost real work. |
 | Transaction bytes | `hashMerkleRoot` in the header | Committed, but only reachable by downloading and verifying the block body. |
 | Sapling note-commitment frontier | `hashFinalSaplingRoot` in the header | Committed, but only as a root — the shielded notes/nullifiers behind it are not. |
-| Nullifiers (Sprout + Sapling) | **Not committed** — ROM/checkpoint-only | A borrowed nullifier set cannot be authenticated from the header chain; only the compiled L0 checkpoint or a locally-folded L2 state can. |
-| Sprout commitment state | **Not committed** — ROM/checkpoint-only | Same as above. |
+| Nullifiers (Sprout + Sapling) | **Not committed** | Neither headers nor the transparent UTXO checkpoint authenticate a borrowed nullifier set. A local full-history fold derives it; imported state requires its own trust assessment. |
+| Sprout commitment state | **Not committed** | Neither headers nor the transparent UTXO checkpoint authenticate it; distinguish locally folded history from assisted imports. |
 | Transparent UTXO set | **Not committed** — ROM/checkpoint-only | ZClassic headers carry no UTXO-set root. Only L0's SHA3 checkpoint or a locally-folded L2 state authenticates it. |
 
 `z23 dumpstate rom` publishes this table as machine-readable data
 (`commitments`) alongside the live checkpoint, so an agent can check the
 doctrine programmatically instead of re-reading this prose.
+
+<!-- claim: symbol-present reducer_frontier_external_tip_height engine/reducer/jobs/src/reducer_frontier_readers.c # published H-star or durable fallback -->
 
 ## Reading `dumpstate rom`
 

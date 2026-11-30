@@ -8,7 +8,8 @@ AI executor or the human owner can put a design in front of everyone working
 on the project, get it reviewed, and land it with a durable, auditable
 history — before the implementation work starts, not after.
 
-This directory is the durable record. [`0001-zrc-process.md`](0001-zrc-process.md)
+This directory holds current proposals and accepted rules. Retired drafts
+remain in Git history; historical links below preserve their exact bytes. [`0001-zrc-process.md`](0001-zrc-process.md)
 is this process itself, written as the first ZRC.
 
 ## Index
@@ -16,9 +17,9 @@ is this process itself, written as the first ZRC.
 | ZRC | Title |
 |---|---|
 | [0001](0001-zrc-process.md) | The ZRC process |
-| [0002](0002-streams-over-the-peer-link.md) | Streams over the peer link |
-| [0003](0003-deterministic-build-environment.md) | Deterministic build environment |
-| [0004](0004-wiki-daily-board-public-page.md) | Wiki, daily board, public page |
+| [0002](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0002-streams-over-the-peer-link.md) | Streams over the peer link |
+| [0003](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0003-deterministic-build-environment.md) | Deterministic build environment |
+| [0004](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0004-wiki-daily-board-public-page.md) | Wiki, daily board, public page |
 | [0005](0005-node-workspace-layout-and-hygiene.md) | Node workspace layout and hygiene |
 | [0006](0006-knowledge-in-the-checkout.md) | Knowledge in the checkout |
 
@@ -62,7 +63,7 @@ with `Supersedes`. Every status change is committed on its own — a ZRC's git
 log is its status history, with no separate changelog to keep in sync. This
 follows the same "landed means pushed to `origin/main`" meaning used
 elsewhere in the project's own doctrine
-(see [`../agent/EVIDENCE_LADDER.md`](../agent/EVIDENCE_LADDER.md)).
+(see [evidence and safety gates](../agent/AI_SAFETY_GATES.md)).
 
 ## Required sections
 
@@ -78,13 +79,8 @@ Every ZRC body has these sections, in this order:
 - **Landing** — empty while the ZRC is `draft`, `review`, or `accepted`.
   Filled in with the commit(s) and any receipt that shows the acceptance
   criteria hold once the ZRC moves to `landed`.
-- **Discussion** — where the live conversation about this ZRC happens. Today
-  that is board rows carrying the ZRC id
-  (see [`../agent/NATIVE_CHANNEL.md`](../agent/NATIVE_CHANNEL.md)); once the
-  native signed board and wiki exist (see
-  [`0004-wiki-daily-board-public-page.md`](0004-wiki-daily-board-public-page.md)),
-  the wiki page for the ZRC becomes the index and this section just points to
-  it.
+- **Discussion** — tag native fleet messages with the ZRC id and retain
+  evidence references here. Follow the [fleet communication guide](../agent/FLEET_GUIDE.md#3-talk-to-the-fleet).
 
 ## Rules
 
@@ -121,15 +117,15 @@ means.
   candidates, per-group verdicts and publications as gossiped signed rows, so
   landing is asynchronous, decentralized, and pays only for what a change can
   reach.
-- [`0008-process-story-graph.md`](0008-process-story-graph.md) — every
+- [`0008-process-story-graph.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0008-process-story-graph.md) — every
   process step is a passage with entry and exit predicates; evidence carries a
   grade from measured to rumour; a story next leaf deduces the next passage and
   cites what it used; the graph and the wiki replicate across the fleet.
-- [`0009-private-fleet-on-a-public-network.md`](0009-private-fleet-on-a-public-network.md) —
+- [`0009-private-fleet-on-a-public-network.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0009-private-fleet-on-a-public-network.md) —
   private fleet rooms, chat, presence, and membership ride mesh streams between
   paired members only; the public board, block relay, and DHT never carry a
   private row, room name, or post id that would reveal a private room exists.
-- [`0010-composable-proofs.md`](0010-composable-proofs.md) —
+- [`0010-composable-proofs.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0010-composable-proofs.md) —
   a signed Merkle tree of per-group verdict leaves, so a receiver admits a
   tip when accepted producers' union covers the required closure; covered
   work is never re-proven.
@@ -138,7 +134,7 @@ means.
   existing peer link, with sublinear FlyClient-style verification, so a
   fresh node no longer needs an operator-configured file-service host or
   onion catalog address to sync fast.
-- [`0012-fleet-boards-scopes-anchored-identity-inter-fleet-rooms.md`](0012-fleet-boards-scopes-anchored-identity-inter-fleet-rooms.md) —
+- [`0012-fleet-boards-scopes-anchored-identity-inter-fleet-rooms.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0012-fleet-boards-scopes-anchored-identity-inter-fleet-rooms.md) —
   compartmentalized fleet/direct/across-fleet scopes on the existing signed
   board, one identity system rooted in a ZClassic on-chain ZID anchor,
   epoch-key encryption for fleet-private rows, a durable e2e direct-message

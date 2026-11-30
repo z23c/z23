@@ -2,7 +2,7 @@
 
 **Design record for making "stuck-needs-a-human" structurally impossible.**
 Supersedes per-class whack-a-mole; absorbs
-[`sticky-node-plan.md`](./sticky-node-plan.md) and `never-stuck-plan.md` §1b.
+[`sticky-node-plan.md`](./sticky-node-plan.md) and [the historical never-stuck design](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/work/never-stuck-plan.md) §1b.
 
 ## 0. Motivation
 

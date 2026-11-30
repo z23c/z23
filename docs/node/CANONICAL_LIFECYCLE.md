@@ -567,8 +567,8 @@ before retirement.
 | Proof pair-keying as reusable evidence identity | `<local>-<base>` file naming in `tools/dev/dev_proof.c` | per-unit input keys and immutable observation roots | reusable evidence survives unchanged inputs across candidates; pair envelopes remain projections |
 | Per-host proof locks and leases | `queue.lock`, `<key>.running`, `<key>.lease` in `tools/dev/dev_proof.c`; the queue's step lock `step.lock` in `tools/command/native_dev_land.c` | nothing; scheduling scratch only | no code path treats a lock or a lease as permission to write a verdict or to push |
 | Fleet receipt projection | `tools/command/native_dev_fleet_receipts.c` | signed observation objects | independently verified signatures, roots and receiver eligibility back the view |
-| Flash unit queue | `tools/engine_unit.c`, per-unit `--state-dir` receipts, `docs/agent/FLASH_UNIT.md` | JOB, CANDIDATE, ticket | a unit's `receipt.json` is derived from a signed ticket |
-| Commuting tickets and train protocol as separate machines | `docs/archive/COMMUTING_TICKETS.md`, `docs/agent/TRAIN_PROTOCOL.md` | this document | both are reduced to explanatory notes pointing here |
+| Flash unit queue | `tools/engine_unit.c`, per-unit `--state-dir` receipts, [historical flash-unit record](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/agent/FLASH_UNIT.md) | JOB, CANDIDATE, ticket | a unit's `receipt.json` is derived from a signed ticket |
+| Commuting tickets and train protocol as separate machines | [historical commuting-ticket proposal](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/archive/COMMUTING_TICKETS.md), `docs/agent/TRAIN_PROTOCOL.md` | this document | both are reduced to explanatory notes pointing here |
 
 `tools/lint/lintc/gate_no_unattended_publish.c` is retained and tightened: after this
 convergence, exactly one call site may push `main`.

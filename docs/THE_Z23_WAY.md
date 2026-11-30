@@ -95,9 +95,9 @@ macOS keep the refusal.
    light lane, so a per-save reflex never queues behind build-lane work.
    <!-- claim: symbol-present dev.agent.hot engine/composition/commands/dev.def # per-save owning-group reflex -->
    During editing, `make lint-fast` gives standalone lint feedback.
-   For an ordinary native fleet slice, run focused tests, `lint-fast` and the
-   [applicable preflight](dev/DEVELOPING.md#4-receive-fast-local-feedback)
-   before submission. Focused groups provide feedback, not exhaustive proof:
+   Before submitting an ordinary native fleet slice, run focused tests, `lint-fast` and the
+   [applicable preflight](dev/DEVELOPING.md#4-receive-fast-local-feedback).
+   When both apply, `lint-fast-preflight` runs their union once. Focused groups provide feedback, not exhaustive proof:
    the native land queue runs full lint and the affected groups on the candidate.
    <!-- claim: symbol-present dp_worker_dimensions tools/dev/dev_proof.c # native candidate proof dimensions -->
    An additional `make -j8 agent-verify ONLY=@changed` is optional for this

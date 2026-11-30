@@ -39,19 +39,10 @@ text nor a cached status row grants execution, deployment, or cleanup authority.
 
 ## Managed source baseline
 
-The owner authorized a single-commit source baseline on 2026-10-12, including
-retirement of prior branch/tag history and obsolete documentation. The prior
-remote main was `181b8f3591a538e28c56d22858b5c9b2284908cd`. Its complete remote history is
-preserved in a verified offline Git bundle. This one-time maintenance exception
-does not authorize future history rewriting or claim acceptance of unpublished
-work. Existing unpublished changes retain separate recovery custody.
-
-This baseline removes 171 unreferenced pre-October dated documents. The
-production source, build definitions, tests and submodule identities are unchanged
-from that prior remote main. Current contracts and referenced evidence remain.
-A fresh checkout starts from the new main; do not merge an old checkout's
-unrelated history back into it. Recover a needed change as a bounded, reviewed
-patch against the current baseline.
+The 2026-10-12 source baseline does not authorize future history rewriting or
+acceptance of unpublished work. Preserve unpublished changes separately; do
+not merge unrelated old history into a fresh checkout. Recover needed work as
+bounded, reviewed patches against current main.
 
 ### Historical retrieval evidence in a fresh clone
 
@@ -88,21 +79,18 @@ This section holds the maintainer-host and fleet-coordination material that
 
 ### First session on a maintainer host
 
-The `devon` and `devbuild` tools and the installed host policy documents
-exist only on maintainer hosts. Read the operations, storage and worker policy,
-then inspect the assigned lane. Their reserves
-supersede historical floors. Managed development runs remotely through `devon`
-routes; the laptop coordinates and reviews, without builds or worker copies.
-New to a fleet: [`agent/FLEET_GUIDE.md`](../agent/FLEET_GUIDE.md).
+Read the installed operations, storage and worker policies and inspect the
+assigned lane. Reuse a sanctioned worktree, preserve owned dirty work and
+leases, and run heavy builds, proofs, benchmarks and matrices through
+`devbuild --wait`, preserving prescribed job counts and native locks. The
+installed policy owns resource limits and reserves. Do not automatically
+start services, watchers or workers. Maintainer laptops coordinate and review;
+use the existing remote route for project builds.
 
-Reuse a sanctioned worktree and preserve owned dirty work. Route heavy builds,
-proofs, benchmarks and matrices through `devbuild --wait`, preserving job
-counts and native locks; the installed scheduler sets each host's job and
-concurrency limits. Do not launch services, watchers or workers
-automatically. Apply the installed host job limit to the generic
+Apply the installed host job limit to the generic
 `-j"$(getconf _NPROCESSORS_ONLN)"` examples:
 
-```bash
+```sh
 devbuild --wait make -j"$(getconf _NPROCESSORS_ONLN)" z23
 devbuild --wait make -j"$(getconf _NPROCESSORS_ONLN)" t-fast-exact ONLY=<exact-group>
 devbuild --wait make -j"$(getconf _NPROCESSORS_ONLN)" test-parallel TEST_PARALLEL_ARGS=--no-cache
@@ -128,36 +116,30 @@ The compile epoch binds its physical path. The scheduler continues to manage
 job scratch. Supplying your own `TMPDIR` keeps that directory in use.
 Remove worktree compiler scratch only after its jobs finish.
 
-Inspect before editing: `pwd`, `git status --short --branch`,
-`git fetch origin main`, `git rev-parse HEAD origin/main`. On a fresh clone,
-`make setup` (under `devbuild --wait`) arms dependencies and hooks. Descend the
-command catalog through `discover help <path>`, search with
-`discover search <query>`, inspect inputs with `discover schema <leaf>`. A
-command in a plan is a target until the selected binary lists it.
+Inspect `pwd`, `git status --short --branch`, `git fetch origin main`, and
+`git rev-parse HEAD origin/main` before editing. On a fresh clone, run
+`make setup` through the scheduler. Discover commands with `discover help`,
+`discover search` and `discover schema`; confirm they exist in the selected
+binary. Consult [FLEET_GUIDE.md](../agent/FLEET_GUIDE.md) for fleet access and
+[HANDOFF.md](../agent/HANDOFF.md) only for an explicit host assignment; verify
+live claims against the running node.
+Record live height, soak and deployment observations only in operator evidence.
 
-[`HANDOFF.md`](../agent/HANDOFF.md) is read only for an explicit maintainer-host
-assignment; verify it against the running node with `build/bin/z23 status` and
-`build/bin/z23 dumpstate reducer_frontier`. Do not copy live height, soak or
-deployment status into durable entry documents.
+For each filesystem a validation job writes, account for protected reserve,
+credible peak growth and a stopping margin under installed host policy. Check
+the actual mounts, temporary space, cache state and concurrency; do not count
+the same filesystem twice. Recheck before launch and between bounded stages.
+Clean only inactive, regenerable outputs after checking ownership and protected
+contents; report unrun gates as NOT RUN.
 
 ### Build queue in the product binary
 
-`z23 ops host build -- COMMAND [ARGS...]` is the native replacement for
-`devbuild --wait COMMAND`. It queues behind the host's build lanes (waiting
-is the default; `--no-wait` refuses with status 75 when busy), refuses below
-the free-space reserve, runs the command in a systemd user scope under
-`development.slice` with a CPU quota, 24G of memory and no swap, and gives it
-a disposable `TMPDIR` that is released after success and retained after a
-failure. The command's stdio and exit status pass through; `--plan` prints
-the limits. `z23 ops host jobs` lists the running and queued jobs as JSON.
-
-State follows `XDG_STATE_HOME` and `XDG_CACHE_HOME`, falling back to `$HOME`.
-The queue files use the `devbuild` wrapper's z23 format, so both can serve
-one host during the switch. Settings: `DEVBUILD_Z23_LANES` (1 to 4, default
-4), `DEVBUILD_RESERVE_GIB` or `--reserve-gib` (default 30 GiB, the floor the
-installed `devbuild` admits with; `DEVBUILD_RESERVE_GIB=0` disables it),
-`DEVBUILD_PRIORITY=land`, `DEVBUILD_KEEP_SCRATCH=1`. Not yet native: the checkout fingerprint and
-repeat-run note, and peak-memory accounting in `devbuild.jobs.jsonl`.
+The native scheduler is `z23 ops host build -- COMMAND [ARGS...]`; `--plan`
+prints its limits without executing the command. `z23 ops host jobs` lists
+running and queued jobs as JSON. Inspect command help for supported settings.
+On managed hosts, continue using the installed `devbuild --wait` launcher
+unless host policy selects the native route. Built-in defaults do not
+override installed admission limits, storage reserves or resource classes.
 
 ### Where a gate runs
 
@@ -205,122 +187,53 @@ queue still proves on the primary host; an offloaded gate is feedback only.
 
 ### Priority order and evidence
 
-Owner-adopted reset of 2026-10-16, recorded on board ref
-fleet-priorities-20261016. It supersedes earlier session rulings. The
-numbered owner rulings (R1, R2, ...) live on the fleet wiki page
-`fleet-rules`, read with `z23-dev fleet.wiki.read --slug=fleet-rules`; when
-an older doc or note conflicts with that ledger, the ledger wins. Cite
-rulings by number.
+Consensus, custody, public-node correctness and canonical node health come
+first. Builds and fleet work must not delay them. The
+[fleet scorecard](../work/FLEET_SCORECARD.md) and
+[current work order](../work/FORWARD_PLAN.md) order other work. Fleet features
+must not require a spend; spending requires explicit owner authorization.
 
-1. **P0 (always first):** consensus, wallet/custody and public-node
-   correctness, and canonical node health. The blockchain wins resource
-   and authority contention. Builds, telemetry, package traffic and AI
-   workers may not delay chain advancement, block processing, transaction
-   relay, synchronization, peer health or wallet custody.
-2. **The fleet A+ scorecard** ([FLEET_SCORECARD.md](../work/FLEET_SCORECARD.md))
-   orders all other work. Fleet tooling is first-class product.
-   - Tier 1, the unblockers: G9 landing throughput, G13 agent
-     productivity and review, G7 MCP harness, G4 wiki.
-   - Tier 2, the sovereign fleet core: G11 zero spend, G1 post-quantum
-     tunnel, G3 remote shell, G5 plugins and binary swarm, G6 seamless updates.
-   - Tier 3: G2 post-quantum release signing, G8 telemetry, G12 Mac parity.
-   Within a tier, the work closest to its A+ bar goes first; independent work
-   may proceed in parallel. Public-node V1 acceptance under
-   [MVP.md](../quality/MVP.md) C1-C8 and the product priorities in
-   [FORWARD_PLAN.md](../work/FORWARD_PLAN.md) remain acceptance context.
-3. **Zero spend.** No fleet feature may require ZCL, an anchored ZID or a fee.
-   Work that needs a spend (such as the minimal-payment rerun for criterion 4) waits for an
-   explicit owner authorization.
-
-Every unit, including core, crypto, consensus and custody, needs one reviewer
-who is not its author, of any model. The land proof runs full `make lint` on
-the exact candidate before publication. Before `dev land submit`, run the
-focused checks and applicable preflight described in section 4; any lead may
-submit and drive its own reviewed work. Commits are signed and authored by the repository owner; a
-commit an AI model wrote ends with its `Co-Authored-By:` trailer naming that
-model (owner ruling R12).
-
-Every change should improve reuse, intent-to-working-software time, size,
-speed, safety, customization, exact reproduction or preservation.
+Each unit needs one non-author reviewer. Before submission run focused checks
+and the applicable preflight in section 4; the land proof runs full `make lint`
+on the exact candidate. Commits are signed and authored by the repository
+owner; an AI-written commit carries a `Co-Authored-By:` trailer naming the
+model. A reviewed unit needs no additional lead approval to submit.
 
 ### Distributed production principles
 
-Treat participating machines as one distributed C23 production computer.
-Before computing, ask whether receiver-verified peer work can satisfy the
-exact request. Derive action roots early, attach duplicate requests to existing
-work, and distribute independent missing actions to qualified peers. Serialize
-dependencies, conflicting writes and protected resources, not unrelated work.
-Measure duplicate CPU, bytes, hashes, copies, queue waits and tool launches.
-Optimize complete accepted-task cost, including failed attempts, repair and
-review. Preserve unknown costs and conflicting evidence.
-
-Use existing CAS, action, receipt, queue and transport authorities. Keep
-verified components warm; transfer only missing content. Qualification precedes
-replacing old computation or artifacts. Downloaded C is inert: fetch/store,
-build/test, install/link and execute/deploy are separate authority
-transitions, and none grants canonical-datadir, wallet or consensus authority.
-A unit test cannot replace acceptance of a real consensus or custody
-invariant. Distinguish source review, fixtures, runtime observations, platform
-qualification and production acceptance.
+Use existing CAS, action, receipt, queue and transport authorities. Reuse
+qualified peer work only when its exact inputs and receiving policy apply;
+distribute independent work and serialize conflicting writes. Record unknown
+costs and conflicting evidence. Fetching, building, installing and deploying
+are separate authority transitions. Test evidence does not itself authorize
+consensus, custody or production actions.
 
 ### Fleet coordination and access
 
-- Fleet agents coordinate through native tasks, candidates, actions and
-  receipts, never GitHub Issues or pull requests; committed `origin/main` is
-  the integration blackboard. Public volunteers send one commit on
-  `origin/main` with `dev land send` and `fleet bundle offer`, and do not
-  push a branch (see [CONTRIBUTING.md](../../.github/CONTRIBUTING.md)).
-  Issues are for user-visible defects only.
-- Claim disjoint scopes through native tools. Keep one primary writer per
-  component and respect live leases; silence alone does not establish an
-  orphan. Obtain required independent review and persist handoffs so
-  coordination survives replacement of any worker.
-- Use typed native commands for a running node. Git, compilers, make and
-  bounded shell remain repository tools. New native commands need a recurring
-  operator or product need; reuse existing command families.
+Use native tasks, candidates, actions and receipts for fleet coordination.
+Volunteers send a commit with `dev land send` and `fleet bundle offer`; see
+[CONTRIBUTING.md](../../.github/CONTRIBUTING.md). Claim disjoint scopes, keep
+one primary writer per component and respect live leases. Silence does not
+establish an orphan. Preserve handoffs and obtain independent review.
 
-Fleet access is a prerequisite for distributed work. Before dispatch verify
-authenticated access, a bounded command and exact-object transfer in both
-directions between each participating pair. Ping, stale status and board
-delivery do not qualify a route. Repair authorized routes directly rather than
-using the human as a message relay. Reuse existing SSH, tunnels and native
-transport; keep credentials and endpoints out of public messages.
-
-Each receiver controls workspace, commands, concurrency, access lifetime and
-revocation. Record readiness and missing access in native task, action and
-receipt evidence with aliases and object roots. Transport does not expand
-execution, production or custody authority. Recurring transport, access
-control and job execution belong in C23 node services; shell stays
-bootstrap/build/test glue. Protected native execution, hardware virtualization
-and emulated guests keep their qualification boundaries under
-[AGENT_FLEET.md](../work/AGENT_FLEET.md). Lanes and trains:
-[agent/TRAIN_PROTOCOL.md](../agent/TRAIN_PROTOCOL.md) and
-[agent/LANE_QUICKSTART.md](../agent/LANE_QUICKSTART.md).
+Verify authenticated access and exact-object transfer between participating
+machines before dispatch. Each receiver controls its workspace and execution;
+transport does not expand authority. Keep credentials out of messages. The
+[fleet operating model](../work/AGENT_FLEET.md) and
+[train protocol](../agent/TRAIN_PROTOCOL.md) describe qualification, lanes and
+trains.
 
 ### Platform baseline and completion
 
-Linux and arm64 macOS have native build paths; macOS needs no Linux VM. An
-arm64 Mac16,10 (macOS 26.0.1, Apple Clang 17) built the node and passed the
-dependency audit and isolated platform tests on 2026-08-26; that is not
-current-candidate chain-sync acceptance. Intel macOS is unverified. Details:
-[NATIVE_MACOS_RUNBOOK.md](NATIVE_MACOS_RUNBOOK.md#historical-platform-baseline).
-Linux tests do not qualify macOS.
+Linux and arm64 macOS have native build paths; Linux evidence does not qualify
+macOS. The [macOS runbook](NATIVE_MACOS_RUNBOOK.md#historical-platform-baseline)
+distinguishes historical platform evidence from current acceptance.
 
-A coherent slice needs green focused acceptance, current generated files,
-required lint, independent review where required and no unrelated changes.
-Independently fetch and verify the exact remote SHA. Evidence applies only to
-its source, commit/base pair and policy; reconcile an unknown push before
-retrying. A status report does not suspend work. Remove obsolete code or
-instructions only after verifying ownership, callers and replacement
-acceptance; update the owning document in the same slice, regenerate derived
-references through canonical targets, and preserve historical evidence and
-active work.
-
-Source baseline: the one-time history baseline of 2026-10-12 grants no future
-rewrite authority (see [Managed source baseline](#managed-source-baseline)).
-Start from current main and recover old work as bounded reviewed patches.
-Recovery is copy-first under [TENACITY.md](../TENACITY.md); custody remains
-owner-gated, while reviewed, landed builds may be deployed and restarted.
+A coherent slice has focused acceptance, required generated files and lint,
+independent review and no unrelated changes. Verify the exact remote commit;
+receipts apply only to their bound inputs and policy. Reconcile unknown push
+outcomes before retrying. Preserve ownership and evidence when removing old
+instructions or work. Recovery is copy-first under [TENACITY.md](../TENACITY.md).
 
 ## The normal loop
 
@@ -346,255 +259,66 @@ decision over exact canonical task, candidate, action, and receipt objects.
 
 ## 0. First hour on a clean machine
 
-Everything below is the whole path from `git clone` to an edit-build-test
-turn. It is the path a new developer walks, in order, and nothing later in
-this document works until it has been walked once. Every command here was run
-against a cold checkout before it was written down; the wall times are from
-that run, on a 28-CPU build slot.
+Clone and initialize the submodules, check the toolchain, set up the checkout,
+and build both binaries:
 
 ```bash
 git clone --recurse-submodules https://github.com/z23c/z23.git
 cd z23
-make doctor-env                        # toolchain: is this host capable at all
-make doctor                            # packages: tools/scripts/vendor_prereqs.tsv
-make setup                             # arm the clone: hooks, archives, compile db
-make -j"$(nproc)" z23                  # the node binary      -> build/bin/z23
-make -j"$(nproc)" z23-dev              # the developer binary -> build/bin/z23-dev
-```
-
-Measured on a cold checkout, 28 CPUs: `setup` 3m07, `z23` 1m46, `z23-dev`
-1m38. `make doctor` and `make doctor-env` are seconds. For another fresh-clone
-measurement, `make first-build-timing` times vendor preparation, setup, the
-default build and the test suite; `make timings` reads that result. It does
-not rerun the doctor checks or the separate `z23-dev` build above.
-
-Those are the numbers with the host to yourself. Walked again on 2026-09-19
-from an empty directory on the same 28-CPU slot while three other lanes were
-building on the same machine: clone 12s, `doctor` 14s, `doctor-env` 5s,
-`setup` 3m15, `z23` 5m42, `z23-dev` 3m54 — **13m23 to a working dev loop**,
-and 17m30 including the first green test group and a full `make lint` (212
-gates, 3m23). The compile steps are what stretches; `setup` and the doctors do
-not. Budget for that before concluding a build has hung.
-
-**Use `--recurse-submodules` to initialize `vendor/tor`.** A plain
-`git clone` leaves that submodule empty. `make setup` does not establish the
-Tor archives; the default `make z23` path establishes them before linking.
-In an empty checkout, `make doctor-env` and `make doctor` both exit 0 and print
-the same line: `ACTION vendor/tor  empty (not initialized; the build fetches it
-and links real Tor) | make z23 (initializes vendor/tor on the first build)`. The
-build fetches the submodule itself, so `--recurse-submodules` only saves that
-fetch; without network the fetch fails, so clone with it when online. If you
-already cloned without it:
-
-```bash
-git submodule update --init vendor/tor
-make tor-full                          # or `make tor-ready` beside a sibling checkout
-```
-
-**`make z23-dev` is a separate line on purpose.** `all` — what plain `make`
-builds — is `test_zcl zclassic23 zcl-rpc z23-package-verify` plus the
-POSIX-only binaries (for the portable Unix interface) and the adapter
-runner. `z23-dev` is not in it and never
-has been. Every development command in this document is spelled
-`build/bin/z23-dev ...`, so a developer who ran plain `make` and then reached
-section 5 gets "No such file or directory" from a tree that built perfectly.
-Build it explicitly, once, here.
-
-`make setup` already armed this clone's Git hooks — it calls `install-hooks`
-itself (`Makefile:15296`), and the hooks are what refuse an unproven push. Ask
-what you ended up with, which is read-only and never writes config:
-
-```bash
+make doctor-env
+make doctor
+make setup
+make -j"$(nproc)" z23
+make -j"$(nproc)" z23-dev
 make hooks-status
 ```
 
-It prints the effective `core.hooksPath`, the config file that set it, the
-`pre-push` hook it resolves to, and what that hook actually runs. On a single
-checkout that is the end of it. If you later add worktrees, run
-`make install-hooks` again in each one — it writes that worktree's own config
-scope and nobody else's. The second trap below says why the new worktree needs
-it at all.
+`doctor-env` checks the compiler before the Makefile toolchain gate;
+`doctor` checks package prerequisites. `make setup` installs the checkout's
+hooks. `z23-dev` is a separate target; plain `make` does not build it.
+The default node build initializes `vendor/tor` if necessary. If a clone did
+not initialize it, run `git submodule update --init vendor/tor`, then
+`make tor-full` or `make tor-ready` beside a prepared sibling checkout.
 
-Now you can take a turn. The inner loop is three commands:
-
-```bash
-make -j"$(nproc)" dev                  # compiler-speed rebuild -> build/bin/z23.dev
-make t-fast ONLY=<group>               # one test group
-make lint-fast                         # fast gate subset + precheck of the rest
-```
-
-`make -s print-CFLAGS` and `print-DEV-CFLAGS` show the two flag sets if you
-want to know what those two builds differ by.
+For the edit loop, run `make dev`, `make t-fast ONLY=<group>` and
+`make lint-fast`. See [BUILD.md](BUILD.md) for build profiles and the compile
+cache. Install hooks separately in every worktree and inspect them with
+`make hooks-status`.
 
 ### On a managed build host: `devbuild`
 
-On a managed host, every heavy build, proof, benchmark and test matrix must
-use `devbuild --wait`, even when only one developer is active. The direct
-`make` examples elsewhere in this document describe unmanaged machines;
-installed host policy takes precedence on fleet development hosts.
-
-Read the installed operations, storage and worker policy
-before work. Inspect the assigned lane and installed admission profile:
-
-```bash
-devbuild --plan
-```
-
-Run the prescribed command as `devbuild --wait COMMAND ARGS...`, retaining
-the host's prescribed job count, memory limits and native locks. Shell
-substitutions in arguments run before admission: `-j"$(nproc)"` at the
-calling shell measures that shell's CPU view, not the allocation subsequently
-granted to the job. Do not infer an admitted job count from it.
-
-`devbuild` is a host program, not installed by repository targets. Installed
-policy owns free-space reserves, concurrent lane limits, scratch retention
-and resource accounting. Do not copy historical defaults from this repository
-over the host configuration, lower a reserve to admit a job, or bypass
-admission for a single-user session. Reuse sanctioned lanes and preserve
-unique source, evidence and live leases when retiring generated output.
-
-[The deployment guide](../../platform/deploy/README.md) describes versioned
-reference implementations and their tests. Their presence does not establish
-which implementation or profile a host currently runs. Inspect the installed
-program and its plan before diagnosing admission. Development on the
-maintainer's laptop is limited to coordination and review; use the existing
-`devon` routes for project builds.
+Read the installed operations, storage and worker policy. Use `devbuild --plan`
+to inspect admission and prefix heavy commands with `devbuild --wait`, keeping
+prescribed job counts and native locks. Shell substitutions are evaluated before
+admission; they do not reveal the job's allocation. Installed policy owns
+resource limits and reserves. Do not bypass admission, lower a reserve, or
+start services automatically. The [deployment guide](../../platform/deploy/README.md)
+contains reference implementations, not the active host configuration.
 
 ### Five things that will look like bugs and are not
 
-These are the traps a newcomer hits in the first day. Each one is a real,
-current behavior of this tree, not a defect waiting to be fixed.
+- Plain `make` does not build `z23-dev`; use `make z23-dev` or `make dev-bin`.
+- Each new worktree needs its own `make install-hooks` or `make setup`, then
+  `make hooks-status`. Hook configuration is worktree-scoped.
+- The canonical test targets build tools required by selected groups. Never
+  run the test runner directly; select groups through `make t-fast ONLY=<group>`.
+- An installed `z23-dev` may refer to different source than this checkout.
+  Compare `tools/dev/source-identity.sh capture-record` with the installed
+  binary's `z23-dev agentbuild` source identity, not its modification time.
+- Commits on main must be signed. Check `git log --format='%G?' origin/main..HEAD`;
+  `G` indicates a good signature and `N` an unsigned commit.
 
-**Plain `make` does not build `build/bin/z23-dev`.** Covered above. `make
-z23-dev`, `make dev-bin` and `make zclassic23-dev` are the same target.
-
-**A worktree you just added is not armed, and nothing says so.**
-`core.hooksPath` is per-worktree configuration. `git worktree add` copies the
-spawning checkout's `config.worktree` into the new worktree, so the new one
-starts out naming `build/githooks` — a relative path Git resolves against
-whichever worktree runs the hook, which is the new one, whose `build/` does
-not exist yet. Git treats a missing hook file as "no hook" rather than an
-error, so a push from there is silently equivalent to `--no-verify` until you
-arm it:
-
-```bash
-cd ../my-new-worktree
-make install-hooks                     # or make setup
-make hooks-status                      # the path, and the config file that set it
-```
-
-Hook-path writes and unsets are `--worktree` scoped. If needed, the installer
-first announces and enables the shared `extensions.worktreeConfig` setting
-once. Measured on 2026-09-19 in a
-three-worktree repository, installing in each of the three in turn: all three
-stayed armed on their own `build/githooks`, `check-git-hooks-installed` was
-clean in all three after every step, and the shared `.git/config` was never
-written. Hiding one worktree's `build/githooks` stopped that worktree's hooks
-and no other's, which is what "relative, per worktree" means in practice.
-
-`ZCL_GIT_HOOK_ROOT` names the checkout to arm. Run `install-hooks` in each
-worktree rather than following older instructions to arm only the main one.
-
-`make hooks-status` is the read-only question and never writes config.
-
-Standalone `make git-hook`, `make git-hook-selftest`, and `make install-hooks`
-do not bootstrap unrelated vendor or Tor archives. The hook links in-tree C23
-and system libraries only. Mixed requests such as `make install-hooks z23`
-still establish the node's required archives before building it.
-
-**`make t`, `t-fast`, `t-fast-exact` and `test-parallel` build the tools
-their selected groups exec.** A few groups exec a binary no default test
-prerequisite builds: the fleet gateway shards need
-`build/bin/z23-fleet-gateway` and the node by its alias
-`build/bin/zclassic23`, the CLI groups need that alias, `freebsd_sh` needs
-`build/bin/fbsh`, and the semantic sensor groups need the libclang tool
-`build/bin/z23-clang-manifest`. Each is declared once, as a BUILD need, in
-`tools/dev/test_group_host_needs.def`. Before the run, the recipe asks the
-runner for exactly its own selection with `--list-build-needs`, which prints
-nothing for an ordinary selection, and starts a separate background
-`make <target>` for each line. The recipe joins all builders before tests
-start; a target that cannot be built or leaves its required output absent
-stops the run with
-`FAIL test_need_unbuildable_<target>`. A landing proof builds the same rows
-in its generation, except the ones it already provides (the admitted node,
-the prefork-built `fbsh`). Running the runner binary directly builds
-nothing, so a fleet gateway shard started that way without its binaries
-fails with `missing binary <path>`.
-
-```bash
-make t-fast ONLY=fleet_gateway_shard_01   # builds fleet-gateway and zclassic23 first
-```
-
-**An installed `z23-dev` on PATH is a content-addressed link, not your
-build.** `~/.local/bin/z23-dev` is a symlink into
-`~/.local/lib/z23/<sha256>/`, so its name stays put while its target names
-the exact bytes that produced it. Its modification time tells you when the
-link was repointed and nothing about which source it came from. To learn what
-source it actually is:
-
-1. Capture this checkout's source identity.
-2. Ask the installed binary for its identity.
-3. Compare their `source_id_sha256` values.
-
-```bash
-tools/dev/source-identity.sh capture-record
-z23-dev agentbuild        # compare its source_id_sha256 to the captured one
-```
-
-Never conclude "it is current" from `ls -l`.
-
-For an installed developer binary, select an approved checkout for the AI
-session with `ZCL_DEV_SOURCE_ROOT` set to its absolute path:
-
-```sh
-export ZCL_DEV_SOURCE_ROOT=/absolute/path/to/approved/checkout
-```
-The selected checkout identifies the repository authority for registered
-worktrees and job logs; a command `cwd` is only a candidate in that
-repository. An invalid explicit root is refused. MCP
-uses its verified `--checkout` context; without a configured checkout, source
-commands remain unavailable.
+For an installed developer binary, select the approved checkout with
+`ZCL_DEV_SOURCE_ROOT=/absolute/path/to/approved/checkout`. An invalid explicit
+root is refused. MCP uses its verified `--checkout`; without a checkout,
+source commands are unavailable.
 <!-- claim: symbol-present zcl_dev_job_source_root tools/command/native_dev_job.c # explicit job checkout binding -->
-
-**Commits on `main` must be signed.** The push path refuses an unsigned
-commit, and the check is not a warning:
-
-```bash
-git log --format='%G?' origin/main..HEAD   # every line must read G
-```
-
-`N` means unsigned. Configure signing before your first commit rather than
-discovering it at push time.
 
 ### The names: `z23`, `zclassic23`, and `~/.local/state/zclassic23`
 
-The product and every binary are **`z23`**. You will still see `zclassic23`
-in a few places, and all of them are aliases or history, not a second thing:
-
-- the `zclassic23` make target is a one-line alias for `z23`
-  (`Makefile:6913`), and `Z23_BIN` points at `build/bin/z23`; the old
-  `ZCLASSIC23_*` make variables remain as `= $(Z23_*)` aliases;
-- `build/bin/zclassic23` and `build/bin/zclassic23-dev` are migration
-  symlinks to `build/bin/z23` and `build/bin/z23-dev`;
-- the helper binaries are `z23-*` (`z23-acme`, `z23-package-verify`,
-  `z23-package-verify-dev`, `z23-package-sign`, `z23-chaos`,
-  `z23-engine-unit`, `z23-zcode-adapter-runner`,
-  `z23-zcode-app-server-benchmark`, `z23-market-acceptance-helper`); the old
-  `zclassic23-*` names are migration symlinks created by the same make rule
-  (and by `make install`), and the old make target names still work. Release
-  tarballs, `SHA256SUMS`, `tools/ship.sh` fleet directories and
-  `tools/scripts/install_z23.sh` still carry the old member names, so the
-  package-verifier lookups accept both names;
-- the maintainer's host keeps state under `~/.local/state/zclassic23/` and
-  the canonical checkout under a `zclassic23` path, both predating the rename.
-
-Nothing is broken by this and nothing needs renaming to work. The state and
-datadir paths, the unit filenames under `platform/deploy/`, the installed
-units on every host already running them, and the P2P user agent are a
-separate coordinated change: it would touch every tracked unit filename, the
-state and datadir paths those units name, the installed units on every host
-already running them, and the `docs/` pages that cite those paths — so it is
-one coordinated change or it is a broken fleet, never a lane's side errand.
+`z23` is the product name; `zclassic23` remains in compatibility targets,
+binary aliases, package names and established state and datadir paths. Service
+and datadir renames require coordinated migration, not an isolated edit.
 
 ## 1. Orient
 
@@ -697,44 +421,12 @@ as a claim: acquire a fresh scope afterward. A persistence failure can report
 
 ## 2. Inspect exact context
 
-**Before you build any capability, ask whether this tree already has it.**
-`code find` searches symbol NAMES; `code have` searches what code *does*, by
-stemming the query and matching it against symbol names, doc comments, file
-purposes, paths, and groups. Run it first — it is the cheapest step in the
-loop and the one that prevents the most expensive mistake:
+Before building a capability, look for existing code. `code have` searches
+what code does; `code find` searches symbol names. Use the navigator before
+broad text search:
 
 ```bash
 build/bin/z23 code have --input='{"text":"validation"}'
-```
-
-Illustrative shape, abridged (warm: tens of milliseconds; exact counts rot as
-the tree grows, so this is not a pinned fixture — re-run the command above to
-see today's numbers):
-
-```json
-{"verdict":"ALREADY EXISTS","capabilities":[
- {"what":"validation (<n> matching symbols)",
-  "header":"core/params/include/consensus/validation.h",
-  "symbol_count":<n>,"used_by_files":<n>,
-  "count_basis":"callers-of-matched-symbols"},
- {"what":"activerecord (<n> matching symbols)",
-  "header":"engine/models/include/models/activerecord.h",
-  "symbol_count":<n>,"used_by_files":<n>,
-  "example_caller":"engine/controllers/src/store_controller.c"}]}
-```
-
-`used_by_files` is the field to read: it counts files holding a recorded CALL
-SITE, so it separates a live capability from code somebody left behind. A
-comment that merely names a symbol is not a use. `verdict` is derived from
-those same numbers and is one of `ALREADY EXISTS` / `PARTIAL` / `NOT FOUND`;
-`NOT FOUND` means the recorded names, docs and purposes do not say so — the
-`searched` block reports exactly what was looked at. Usage through function
-pointers or `dlopen` is not a recorded call site, so the count undercounts
-those and never overcounts.
-
-Then use the rest of the in-tree source navigator before broad text search:
-
-```bash
 build/bin/z23 code map
 build/bin/z23 code sym --input='{"name":"<symbol>"}'
 build/bin/z23 code refs --input='{"name":"<symbol>"}'
@@ -742,69 +434,29 @@ build/bin/z23 code capsule --input='{"name":"<symbol>"}'
 build/bin/z23 code find --input='{"text":"<needle>","limit":20}'
 ```
 
-`code capsule` combines identity, definition, direct callers/callees, includes,
-and command routes within a bounded response. `code file` and `code group`
-show a file or directory surface. Ask `discover schema <leaf>` for exact input
-keys rather than guessing — and if you guess wrong anyway, the refusal names
-the keys the leaf accepts, so a wrong key costs one call, not a source dive.
+After a `NOT FOUND` result from `code have`, inspect source before adding a capability.
+`code have` counts recorded direct call sites; function pointers and dynamic
+loading can make that count incomplete. `code capsule` combines identity,
+definition, callers, callees, includes and command routes. Ask `discover schema
+<leaf>` for inputs. Use `git grep` or `git ls-files` when the navigator cannot
+answer, avoiding recursive scans of untracked worktrees and scratch datadirs.
 
-The first such query in a fresh worktree seeds its code index from the nearest
-checkout registered in the same git worktree set instead of rescanning the
-tree, rescanning only the files that differ and printing which — `index: seeded
-from the main checkout (2 files refreshed, 1676 ms)` — while any donor it
-cannot verify against this checkout's own source Merkle falls back to the full
-`index: rebuilt` build.
+Before creating a helper or importing a library, inspect the generated
+capability census at `build/gen/CAPABILITY_INVENTORY.jsonl`; generate it with
+`make docs-capability-inventory`. It is untracked build output, as is the API
+reference. Regenerate and commit *tracked* projections in the change that
+requires them. The lander does not regenerate or amend a signed tip: resolve
+reported stale tracked output, commit and resubmit.
 
-Before creating a reusable helper or importing a library, search the generated
-capability census in `build/gen/CAPABILITY_INVENTORY.jsonl` (untracked build output; `make docs-capability-inventory` writes it).
-It includes package public headers that the interactive code index does not,
-and records exposed symbols, verified direct-use file counts, registered-test
-reachability, ranked normalized duplicate bodies, and untested declared header
-invariants. Header prose and alpha-shape matches are explicitly `UNPROVEN`;
-definition, use, and registered-test call edges are path-bound, and every
-macro-generated or platform-ambiguous test root is emitted as a named
-`test_root_gap` with the evidence needed to resolve it.
-Regenerate the entire report from source with:
-
-```bash
-make docs-capability-inventory
-```
-
-Commit regenerated docs in the commit whose change caused them (`git commit
---amend`), never as a separate "Regenerate ..." commit. The lander never
-regenerates, amends or merges a generated document: a stale one fails the
-proof as `proof_generated_docs_stale:<file> (make <target>)`, and a rebase
-conflict on one is refused naming the same target. Run the target, commit the
-result and resubmit; the tip lands exactly as you signed it.
-
-When the navigator cannot answer a prose or non-symbol question, use `git grep`
-or `git ls-files`; never recursively scan the repository root. Scratch
-datadirs, test debris, and untracked worktrees can contain full duplicate trees.
-
-For editor support, `make compdb` regenerates the gitignored
-`compile_commands.json`. The root `.clangd` supplies C23 fallbacks for files
-outside the compilation database.
-
-Inspect and operate a running node through typed native commands:
-
-```bash
-build/bin/z23 status
-build/bin/z23 ops state --subsystem=<name>
-build/bin/z23 ops logs --pattern='<regex>'
-build/bin/z23 core storage query --sql='SELECT ...'
-build/bin/z23 discover help
-build/bin/z23 discover search <query>
-```
-
-Normal source-development tools—Git, compiler, linker, `make`, and bounded
-shell scripts—remain appropriate for repository work. Never Python: no `.py`
-files, no `python3` invocations, no Python fallbacks. Flat JSON fields use
-grep/sed/awk; nested documents use `build/bin/jsonq`; SQLite files use
-`build/bin/sqlq`. Add a native command
-only for a recurring operator or agent product need, not for every one-off
-development inspection. Command registry extension details live in
-[`CODEBASE_MAP.md`](CODEBASE_MAP.md) and
-[`NATIVE_COMMAND_INTERFACE.md`](NATIVE_COMMAND_INTERFACE.md).
+For editor support, `make compdb` generates the gitignored
+`compile_commands.json`. For a running node, use typed native commands such as
+`z23 status`, `z23 ops state`, `z23 ops logs` and `z23 core storage query`;
+use `discover help` and `discover search` for their inputs. Normal Git,
+compiler, make and bounded shell tools remain appropriate for source work.
+Never use Python. Flat JSON can use grep/sed/awk; nested JSON uses
+`build/bin/jsonq`, and SQLite inspection uses `build/bin/sqlq`. Registry
+extension details live in [CODEBASE_MAP.md](CODEBASE_MAP.md) and
+[NATIVE_COMMAND_INTERFACE.md](NATIVE_COMMAND_INTERFACE.md).
 
 ## 3. Edit within ownership boundaries
 
@@ -861,9 +513,13 @@ acceptance observes H* climb and parity. See [`TENACITY.md`](../TENACITY.md).
 
 ## 4. Receive fast local feedback
 
-The resident reflex loop is mature factory infrastructure. It classifies a
-source edit, emits resumable events, and runs an exact affected proof without
-making the developer wait for deeper work.
+Start with the mapped focused test and `lint-fast`, or the applicable preflight
+for the edited area. On a managed host, use `devbuild --wait` and the prescribed
+job count. The native land proof runs the complete candidate gates.
+
+The resident reflex loop is optional. Start it only when the operator requests
+a persistent service or watcher; otherwise keep those disabled. For that
+authorized mode, it classifies edits and emits resumable events:
 
 ```bash
 z23-dev dev begin
@@ -1040,52 +696,6 @@ with `-flto` unchanged. The hyphenated `build/bin/z23-dev` remains a
 watch-loop alias of that unsippable file, installed as a regular hard link —
 never a symlink: the dev proof executor opens `z23-dev` with `O_NOFOLLOW`,
 which refuses a symlinked proof executable with `ELOOP`.
-
-On this host (32 cores, GCC 14.2, existing `~/.cache/zcc`, `make -j8`):
-
-| Target | Kind | Wall | CPU (user+sys) | Compile | Link | zcc keyed hit rate |
-|---|---|---:|---:|---:|---:|---:|
-| `z23` (release, LTO) | cold objects | 66.4 s | 582 s | ~40 s | ~20–49 s | 10.2% (216/2123) |
-| `z23` | warm, one `.c` touch | 44.6 s | 362 s | cache hit | ~45 s LTO | 2 hits / 2 misses (link miss) |
-| `z23` | link only | 48.7 s | 371 s | none | ~49 s LTO | 0% (link is uncached LTO) |
-| `dev` (non-LTO, gold) | warm, one real `.c` edit | 30–38 s | ~23 s | 1 TU (~18 s is identity, see below) | ~11 s incl. publish | 1 keyed miss (the edit) |
-| `dev` | republish only (alias deleted) | 22.3 s | 21 s | none | none (candidate reused) | 0 |
-| `t-fast ONLY=hex_codec` | cold harness, before `-MT` fix | 167.2 s | 980 s | ~164 s | ~3 s | **0.0%** (2/5385) |
-| `t-fast ONLY=hex_codec` | warm, one test-file touch | 39.9–42.3 s | 49–51 s | 1 TU + identity | full harness | 12.5% (1/8) |
-| `t-fast ONLY=build_profile` | new epoch after `-MT` fix | 77.4 s | 95 s | cache copy | ~3 s + identity | **99.8%** (5372/5383) |
-
-What the numbers say:
-
-- The release one-file edit is an LTO link, not a compile. `-g` vs `-g3` is
-  not that link. The 78 MiB `.debug` sidecar is split off the 30 MiB
-  stripped `z23`; debug info is not the warm path.
-- The test-fast profile is already non-LTO, so its cold 167 s was 3239 TUs
-  missing the compile cache. The top miss cause was `-MT` carrying the
-  compile-epoch hash: a new epoch (Makefile/toolchain/flag change) invalidated
-  every object even though `-ffile-prefix-map` already normalised cwd for
-  non-LTO compiles. After the cache rewrites the depfile target, a comment-only
-  Makefile epoch is a 99.8% hit. Remaining misses are identity
-  (`clientversion.o`),
-  the epoch-stamped `test_parallel.o`, links, and toolchain probes. Generated
-  headers that rewrite identical bytes are already guarded by
-  `templates-no-touch-selftest`.
-- `make t-fast ONLY=<group>` still links the full harness (node sources plus
-  121 `tools/command/*.c` objects). A per-group link set is not cheap: the
-  runner includes the command registry. Module mode (`make t-hotswap`) is the
-  existing skip-the-relink path; this lane does not own that loop.
-- The dev link is selected by `tools/dev/dev-linker-select.sh`, which
-  re-probes `cc -fuse-ld=<name>` with a tiny link on every parse (mold, lld,
-  gold order). A cached selection once outlived an uninstalled mold and broke
-  every dev link with `collect2: cannot find 'ld'`; the probe cannot go
-  stale. On this host only gold is present.
-- The remaining dev-loop wall time is not the compiler: a measured real
-  one-`.c` edit spends ~18 s in three full-tree source hashes
-  (`source-identity.sh capture-record` once at Makefile parse plus
-  `verify-record` in the mutation and identity stamps, ~6 s each) before
-  the epoch session even opens; compile + non-LTO link + publish is
-  ~11 s. Collapsing the triple hash is the next compiler-side win, but it
-  is identity-machinery surgery (this lane extends, never bypasses, the
-  epoch identity contract) and is left open.
 
 Use `make -s print-CFLAGS` / `print-DEV-CFLAGS` / `print-build-flags` to
 inspect the two flag sets. `make t-fast ONLY=build_profile` pins that release
@@ -1588,21 +1198,19 @@ fact: the plan reports `"path_universal":true`, the `opaque` dimension is
 could not answer at all — no code index, no include graph, a query error —
 stays `unavailable` and still makes `proof_admissible` false.
 
-A universal selection subtracts exactly one thing: a group whose declared
-**host need** the proof generation cannot meet. The needs are data, declared
+A universal selection gates groups whose declared **host needs** are
+unavailable and avoids rerunning umbrellas already covered by shards.
+The needs are data, declared
 once in `tools/dev/test_group_host_needs.def` — a `ZCL_HOST_NEED_FILE` row
 names a path that must exist in the tree the runner execs in, a
 `ZCL_HOST_NEED_ENV` row names an environment variable that must be set — and
 `tools/dev/test_group_host_need.c` resolves them against that generation, never
 against your own checkout. A need row naming an unregistered group, an unknown
-need kind, or an empty value is a refusal, not a skipped row. This exists
-because a proof generation deliberately builds no node runtime binaries and
-carries no operator fixture, so `test_onion_pair_watch_live` can only report
-`UNOBSERVED` (`PAIR_PROBE=ENV_MISSING_BINARY`) and
-`test_self_folded_anchor_heavy`
-can only `SKIP` there — verdicts the suite accounting refuses, which used to
-fail every universal-closure proof with `test_accounting_incomplete` even when
-zero groups failed. An omitted group is counted by the runner as gated and is
+need kind, or an empty value is a refusal, not a skipped row. A generation
+may lack a declared runtime binary or operator-supplied fixture: the universal
+selector gates `test_onion_pair_watch_live` when `build/bin/z23` is absent,
+and `test_self_folded_anchor_heavy` when its fixture environment is absent.
+Selected BUILD needs are prepared separately. An omitted group is counted by the runner as gated and is
 named in the attempt's `logs/*.test-selection.log`, which now carries a second
 line, `host_gated=<group>:<kind>:<value>,…` (or `host_gated=-`), so nothing is
 dropped quietly. Nothing else changes: the groups still run everywhere their
@@ -2175,11 +1783,12 @@ pre-test identity seal and the mid-proof checkpoint capture benefit from it
 without ever re-running the tests those captures gate.
 
 Canonical deployment takes a reviewed, landed build through `make deploy`
-with `ZCL_DEPLOY_ALLOW_CANONICAL=1`. Development generation activation is
-an explicit plan/commit transaction with source, resident-CAS, process, probe,
-and rollback verification. A source identity or environment variable alone
-grants no activation authority. See [`RUNBOOK.md`](../RUNBOOK.md) and the current
-command schema before any authorized deployment work.
+with `ZCL_DEPLOY_ALLOW_CANONICAL=1`. Development generation publication is
+contained: `dev.change.apply` refuses before activation, and `dev.vcs.revert`
+refuses generation relinking. Planning, source identity and environment
+switches grant no activation authority. The separately gated development
+hot-swap path is described in [HOTSWAP.md](HOTSWAP.md). Follow
+[RUNBOOK.md](../RUNBOOK.md) and the current command schema for deployment work.
 
 For remote immutable shipping, `tools/ship.sh --targets=remote` binds the
 remote transaction to `z23-node.service` by default. Set `ZCL_SHIP_NODE_UNIT`
@@ -2310,15 +1919,14 @@ production action, irreconcilable authority ambiguity, a missing human product
 decision, an assertion that would need weakening, or genuine completion of the
 mission. Otherwise continue through the ordered queue.
 
-### Briefing a Haiku implementer
+### Handoff
 
-The shared agent `z23-unit-haiku` in [`../.claude/agents/`](../../.claude/agents/z23-unit-haiku.md)
-takes well-specified work: a C23 patch with a named focused test, a small port
-from shell to C23, a test written from a spec, a doc or measurement update, a
-mechanical rename, or a gate fix. Give it no open design questions; use a
-stronger implementer for those. Keep each brief short. Start every brief with
-the same standing-rules text, so the prompt cache can reuse that shared start.
-Put the worktree, the contract and the gates after it.
+Return the user outcome, exact base and head, owned paths, literal gate
+verdicts and receipt locations. Separate executed, reused, failed, skipped and
+not-run evidence. Signature presence is distinct from verified signer identity.
+Name unresolved work and any instruction corrected against current source.
+Use `head <sha>, base <sha>, acceptance <green|red|partial>, ready for review |
+needs <condition>`. Keep this in the existing task handoff, not a new ledger.
 
 ## The KPI scoreboard
 

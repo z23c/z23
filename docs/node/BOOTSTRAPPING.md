@@ -19,8 +19,9 @@ readiness path, not a sovereign or consensus proof.
 
 At boot the node recomputes the snapshot body's SHA3 hash and checks its anchor
 block hash against the validated local header chain. Those checks detect changed
-bytes and a wrong chain location. ZClassic headers do **not** commit UTXO,
-Sapling/Sprout, or nullifier roots, so they do not prove the payload contents.
+bytes and a wrong chain location. ZClassic headers commit the final Sapling
+root, but do not commit the full UTXO set, Sprout state, or nullifier set. A matching header and digest do not
+prove the payload contents.
 
 > **Stable publication is contained.** `make bootstrap` may build a local
 > development artifact. `make bootstrap-publish` now always refuses: no stable
@@ -54,25 +55,13 @@ bytes it wrote, so they are always in sync with the artifact you download.
 
 ## Quickstart
 
-Build the node from `main` (see [`docs/dev/BUILD.md`](../dev/BUILD.md)), then (replace
-`<height>` and the tag with the latest release you downloaded):
-
-```bash
-# 1. Download the assets into a fresh datadir
-DATADIR="$HOME/.zclassic-c23"          # or any empty directory
-mkdir -p "$DATADIR" && cd "$DATADIR"
-gh release download starterpack-<height> -R z23c/z23
-# (downloads block_index.bin, utxo-seed-<height>.snapshot, SHA256SUMS, manifest.json)
-
-# 2. Verify integrity — must print "OK" for both payload files
-sha256sum -c SHA256SUMS
-
-# 3. Boot normally — NO flags needed. The node autodetects a dropped-in
-#    bundle (block_index.bin + utxo-seed-<height>.snapshot in the datadir),
-#    SHA3-verifies the snapshot, checks its anchor against the local header
-#    chain, and seeds borrowed state from it.
-build/bin/z23 -datadir="$DATADIR"
-```
+Build the node using [the build guide](../dev/BUILD.md). For recovery and
+copy-lane setup, follow [the sync guide](SYNC.md). Use a newly created isolated
+datadir, never the canonical datadir, for a legacy assisted pack. Place both
+payload files from the same release in that datadir and verify them against the
+release checksums before starting the node with that datadir. The checksums and
+header anchor establish integrity and chain location, not state provenance or
+complete-state correctness.
 
 ### Expected result
 

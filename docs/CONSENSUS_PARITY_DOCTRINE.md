@@ -162,11 +162,17 @@ update this test in the same breath, deliberately.
 
 ## What the `core/` seal does not cover
 
-`core/MANIFEST.sha3` (Gate #47, `check-core-seal`) freezes the *text* of the
-consensus predicates. It does not freeze the arithmetic those predicates call.
-Sealed code calls unsealed code on every block:
+`core/MANIFEST.sha3` pins the tracked files selected by `CORE_SEAL_PATHS`,
+including tracked files under `core/` except the manifest itself. The arithmetic below is also sealed.
+The seal identifies bytes; it does not establish their correctness or cover
+every consensus-affecting dependency outside its selected paths. See
+[ADR-0002’s scope audit](adr/0002-sealed-consensus-core.md#audit-note-2026-09-02--effective-scope-is-broader-than-this-decision).
 
-| Sealed caller | Unsealed callee | What it decides |
+<!-- claim: symbol-present CORE_SEAL_PATHS Makefile # tracked seal scope -->
+
+Examples of sealed callers and callees:
+
+| Sealed caller | Sealed callee | What it decides |
 |---|---|---|
 | `core/math/src/hash.c` | `core/modules/crypto/src/sha256.c` | block hash, txid, merkle root |
 | `core/consensus/src/script_interp.c` | `core/modules/crypto/src/sha256.c` | `OP_SHA256` / `OP_HASH256` |
@@ -174,18 +180,18 @@ Sealed code calls unsealed code on every block:
 | `core/` → `coins/coins.h` → `sapling/incremental_merkle_tree.h` | `core/modules/sapling/src/fr_avx512.c` | Sapling commitment-tree anchor, Groth16 verdicts |
 | same closure, via `sapling/bn254.h` | `core/modules/sapling/src/bn254_accel.c` | Sprout Groth16 JoinSplit verdicts |
 
-Editing any of those changes which blocks the node accepts without moving a
-byte inside `core/`, so `check-core-seal` stays green. That is by design and
-must stay that way: those files exist to get faster, and freezing them would
-put the owner unseal ritual in front of every optimisation.
+Changes to those tracked files drift the seal and require the owner unseal
+and reseal procedure. They can also affect consensus behavior.
 
-What covers them is **Gate #51 `check-accel-oracle-pinned`**. It recomputes,
-from source, the include-closure of `core/` over `lib/*/src`, keeps the members
+An additional property check is `check-accel-oracle-pinned`. It recomputes,
+from source, the include-closure of `core/`, keeps the members
 carrying a runtime ISA dispatch, and requires each one to be listed in
 `tools/lint/accel_oracle_registry.txt` against a differential oracle that runs
-in the test suite and proves it byte-identical to a portable reference. A new
+in the test suite for comparison with a portable reference. A new
 accelerator, a new `#include` edge from `core/` that reaches one, a deleted
 oracle, or an oracle that is compiled but not dispatched all fail the gate.
+
+A registered oracle is not proof that its test corpus is complete.
 
 Practical rule: **an accelerated primitive under `core/` is a parity change
 until an oracle says otherwise.** Write the oracle in the same commit as the
@@ -329,9 +335,10 @@ pairing. The Miller loop, final exponentiation, G1/G2 decoders, the verifier's m
 multiplication and its G2 subgroup test now run on an *engine*
 (`core/modules/sapling/src/bn254_engine.inc`, included twice: once over the portable
 multiply and once over the inlined BMI2+ADX multiply of `mont_adx.h`, selected at run time
-by `bn254_accel_cpu_has_adx()`). A mainnet proof verifies in about 2.7-3.0 ms on a desktop Skylake
-core (i9-9900K) instead of 18-20 ms; on the 7950X3D server libsnark with its assembly field
-multiply takes 14.0 ms and the previous C23 verifier took 18.1 ms (`docs/CRYPTO_PERF.md`).
+by `bn254_accel_cpu_has_adx()`). Historical runs reported about 2.7-3.0 ms per mainnet
+proof on a desktop Skylake (i9-9900K), versus 18-20 ms before the change. The
+7950X3D comparison recorded libsnark at 14.0 ms and the earlier C23 verifier at
+18.1 ms ([historical measurements](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/CRYPTO_PERF.md)).
 
 **Contract: the same function, not a similar one.** The engine changes how values are computed, not
 which values. Every Fq, Fq2, Fq6 and Fq12 element is canonical (fully reduced) after every

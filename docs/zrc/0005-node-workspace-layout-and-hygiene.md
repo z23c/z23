@@ -36,11 +36,11 @@ lane debris it should ignore or reclaim — every session pays tokens
 re-discovering the same layout by re-deriving it from `git worktree list`
 and directory timestamps, and a directory count alone has already been
 called out as telemetry, never permission to delete
-(see [`../agent/LANE_LAUNCH.md`](../agent/LANE_LAUNCH.md)). The same sprawl
+(see [the development procedure](../dev/DEVELOPING.md#mission-capsules)). The same sprawl
 applies to shell helpers: each new need has tended to grow another
 standalone script rather than a leaf on the node's own command tree, which
 the project has already committed to shrinking in favor of C23 (see
-[`../agent/NATIVE_CHANNEL.md`](../agent/NATIVE_CHANNEL.md)).
+[`../agent/NATIVE_CHANNEL.md`](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/agent/NATIVE_CHANNEL.md)).
 
 This is a standing rule every fleet member needs, not a one-node fix: any
 AI executor picking up work on any node should find the same shape, so it
@@ -54,14 +54,10 @@ that exists only because work is in flight. Nothing else is created ad
 hoc beside it or beside `~/github/`.
 
 - `~/.z23/lanes/<name>` — one worktree per currently running lane, on
-  branch `agent/<name>-<date>`, exactly as
-  [`../agent/LANE_QUICKSTART.md`](../agent/LANE_QUICKSTART.md) already
-  creates it. There is never a second checkout of the same lane; a lane
+  branch `agent/<name>-<date>` in this design. There is never a second checkout of the same lane; a lane
   name is claimed once.
 - `~/.z23/trains/<n>` — landing stacks, detached at the current `origin/main`
-  ref rather than carrying their own branch, matching the parallel-assignment
-  worktrees described in
-  [`../agent/LANE_LAUNCH.md`](../agent/LANE_LAUNCH.md).
+  ref rather than carrying their own branch, as proposed by this design.
 - `~/.z23/units/<name>` — short-lived worker units that finish in one
   sitting and do not need a lane's full lifecycle.
 - `~/.z23/pool/` — warm, primed worktrees kept ready so a new lane or unit
@@ -102,9 +98,8 @@ Rules that keep the tree meaning what it says:
 
 ## Acceptance
 
-- A node set up by following
-  [`../agent/LANE_QUICKSTART.md`](../agent/LANE_QUICKSTART.md) from a fresh
-  checkout ends up with exactly this tree under `~/.z23/`: `lanes/`,
+- Qualification of this proposed layout from a fresh checkout would produce
+  exactly this tree under `~/.z23/`: `lanes/`,
   `trains/`, `units/`, `pool/`, `candidates/`, and `state` — nothing else,
   and nothing resembling a lane worktree left beside `~/github/`.
 - The reclaim leaf's dry run (see Out of scope) reports zero directories
@@ -133,9 +128,6 @@ Not yet landed.
 Opened and accepted directly in the commit that adds this file, per the
 owner's directive that every node keep contained, organized workspace
 directories instead of ad hoc worktrees sprawled beside the real
-checkouts. Further discussion happens the same way as any other ZRC: board
-rows carrying `zrc-0005` (see
-[`../agent/NATIVE_CHANNEL.md`](../agent/NATIVE_CHANNEL.md) for how the
-interim board works today), until
-[`0004-wiki-daily-board-public-page.md`](0004-wiki-daily-board-public-page.md)
-lands and the wiki page for this ZRC becomes the index.
+checkouts. For current discussion, use
+[native fleet communication](../agent/FLEET_GUIDE.md#3-talk-to-the-fleet)
+and tag messages with `zrc-0005`.

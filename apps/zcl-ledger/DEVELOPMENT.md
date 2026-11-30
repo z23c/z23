@@ -106,7 +106,7 @@ It returns aggregate facts only after `finish` validates the declared total.
 The state is capped at 160 bytes by an ARM C23 compile-time assertion. The
 parser does not authenticate prevouts, calculate a ZIP-243 digest, prove
 chain state, derive change, or permit signing. The
-[streaming experiment](../../docs/experiments/2026-09-27-ledger-blue-tx-stream.md)
+[streaming experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-tx-stream.md)
 records its measured tests and limits.
 [`zcl_tx_stream_zip243.h`](include/zcl_tx_stream_zip243.h) adds an exact
 transparent input SIGHASH_ALL calculation over this bounded parser. It
@@ -116,7 +116,7 @@ BLAKE2b contexts, and matches the complete-transaction ZIP-243 implementation
 on an unsigned variant of the published transparent fixture. Its final
 scriptCode, spent amount, and branch ID are caller supplied; they are not
 authenticated by this component. The
-[streaming digest experiment](../../docs/experiments/2026-09-27-ledger-blue-streaming-zip243.md)
+[streaming digest experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-streaming-zip243.md)
 records ARM memory costs. The two SDK hash contexts plus wrapper state exceed
 the earlier conservative accounting for receive app growth. The linker
 includes its stack reservation in `.bss`, so the corrected SRAM guard admits
@@ -125,12 +125,12 @@ into either Blue image; payment UI and protocol state need a linked measurement.
 [`zcl_tx_replay_zip243.h`](include/zcl_tx_replay_zip243.h) trades two extra
 complete uploads for one BLAKE2b context. It checks a SHA-256 commitment to
 the entire first upload before accepting either replay's ZIP-243 subhash.
-The [replay memory experiment](../../docs/experiments/2026-09-27-ledger-blue-replay-zip243.md)
+The [replay memory experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-replay-zip243.md)
 measures 684 bytes of wrapper and SDK hash state on ARM, 116 bytes below the
 two-context method. The corrected Wallet guard admits this state as an
 isolated addition. Wallet 0.2.1 now links replay, transport, and output UI;
 its full image measurements are recorded in the
-[linked Wallet experiment](../../docs/experiments/2026-09-27-ledger-blue-wallet-review-link.md).
+[linked Wallet experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-wallet-review-link.md).
 Wallet 0.2.1 receive display and EXIT worked on the Blue, but a later
 read-only payment review stopped USB replies and made EXIT unresponsive.
 Version 0.2.1 was deleted; 0.2.4 remains uninstalled.
@@ -142,10 +142,10 @@ trailing bytes invalidates the session. Every output is provisional until
 the final replay commitment validates. Its acknowledgement function must be
 bound to a touchscreen callback; a USB command must never call it. Wallet
 0.2.1 contains that binding. The
-[output review experiment](../../docs/experiments/2026-09-27-ledger-blue-output-review.md)
+[output review experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-output-review.md)
 records host tests and the isolated ARM state measurement. The linked
 candidate has no signing operation or verified fee.
-The [exact-stop follow-up](../../docs/experiments/2026-09-27-ledger-blue-exact-output-stop.md)
+The [exact-stop follow-up](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-exact-output-stop.md)
 records the rejected trailing-byte case and unchanged ARM state size.
 [`blue_payment_screen.h`](include/blue_payment_screen.h) formats a pending
 controller output with the complete 35-character P2PKH or P2SH address,
@@ -153,7 +153,7 @@ amount to eight decimals, position, and output type. On a hash failure it
 clears the formatted screen. The C23 host renderer previews light and dark
 320 × 480 screens with the Blue SDK's 22-pixel address font and a separate
 "DRAFT; NO SIGNING" label. The
-[screen experiment](../../docs/experiments/2026-09-27-ledger-blue-payment-screen.md)
+[screen experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-payment-screen.md)
 records the host and ARM measurements. This is an offline preview; its
 touchscreen action is not wired to a device or signing command.
 The [`blue_payment_simulate.h`](include/blue_payment_simulate.h) host harness
@@ -162,20 +162,20 @@ simulates a touch at each pending output, and returns screens only after the
 final replay commitment passes. `zcl-blue-payment-sim` renders those screens
 as PNGs from a binary unsigned v4 transaction. Its consensus branch ID is
 caller supplied and not authenticated. The
-[transaction-driven simulator experiment](../../docs/experiments/2026-09-27-ledger-blue-payment-simulator.md)
+[transaction-driven simulator experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-payment-simulator.md)
 records the reproducible fixture and failure checks. This harness does not
 emulate BOLOS USB or hardware touch timing.
 [`blue_payment_apdu.h`](include/blue_payment_apdu.h) defines the C23,
 read-only Wallet command state machine. USB can start, feed, advance passes,
 finish, cancel, and query the review. Only a separate touchscreen function
 acknowledges a pending output. The
-[APDU experiment](../../docs/experiments/2026-09-27-ledger-blue-payment-apdu.md)
+[APDU experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-payment-apdu.md)
 records malformed-command and memory tests. The handler is host-tested and
 linked into the withdrawn Blue Wallet 0.2.1 candidate. Its app catalog entry
 is verified; the owner saw a steady receive screen and working EXIT, then
 matched all 35 address characters with the host's read-only result. Review
 USB behavior failed on a synthetic physical test. The
-[failure experiment](../../docs/experiments/2026-09-27-ledger-blue-wallet-review-failure.md)
+[failure experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-09-27-ledger-blue-wallet-review-failure.md)
 records the observed fault and the offline-only 0.2.2 response. Version 0.2.3
 also prevents a post-reply display exception or an incomplete receive from
 creating an APDU response without a request. Version 0.2.4 adds a label

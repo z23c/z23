@@ -552,7 +552,8 @@ static void boot_register_core_liveness_and_reducer(
      * upstream cursor to 1, never the coins frontier; inert on a node with real
      * state, and withheld while a header-seeded node's staged checkpoint
      * install can still run (boot_genesis_seed.c, contract boot_internal.h).
-     * Seam analysis: docs/node/fresh-start-seam.md. */
+     * Historical seam analysis:
+     * git show 75b6366834ef81efc79215da8607e754160266d2:docs/node/fresh-start-seam.md */
     if (!armed_from_anchor)
         boot_seed_fresh_genesis(svc->state, params, svc->datadir);
     (void)boot_mark_step(t_clr, "svc.clr.genesis_seed", "svc.core_liveness_reducer");
@@ -771,10 +772,9 @@ static bool boot_fs_try_clearnet_seeds(const struct app_context *ctx,
      * ZClassic state commitment). The file_service per-chunk SHA3 only
      * proves the bytes match the SERVING PEER's own manifest, NOT that
      * the chainstate is the real consensus set — and boot_import_snapshot_db
-     * only independently checks state AT the single locally compiled
-     * checkpoint, trusting anything above it on the peer's word. So a
-     * MITM or a malicious seed could otherwise seed a FORGED UTXO set
-     * into a default cold start (forged-money / consensus divergence).
+     * refuses peer snapshots above the compiled checkpoint and checks its
+     * compiled UTXO commitment at that checkpoint. Transport chunk hashes
+     * do not supply independent state authority.
      * Default OFF: a fresh node falls back to safe P2P IBD or the
      * operator bundle (its height/hash check remains assisted state).
      * An explicit -fileservice=PEER

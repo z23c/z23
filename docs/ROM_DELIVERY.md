@@ -12,28 +12,24 @@ the fetch recipe.
 
 ## Verification model — delivery is unverified, content is verified
 
-Nothing about who serves an artifact, how fast, or how many peers vouch for
-it makes that artifact more verifiable. A malicious or careless seeder can
-waste a fetcher's bandwidth; it cannot poison the fetcher's state, because
-every artifact is verified by content after download, never by transport:
+A server or transport does not authorize a bundle. The fetcher checks bytes
+against a committed digest; installation and activation require the separate
+authority checks below. A digest alone does not prove state derivation:
 
 1. **Whole-file digest.** The downloaded bundle is hashed (SHA3-256) and
    compared against the digest the fetcher already committed to before
    requesting chunks — a mismatch discards the whole file, no partial acceptance.
-2. **Checkpoint re-derivation.** The installer re-derives the compiled
-   checkpoint SHA3 from the bundle's contents and Pedersen-roots the Sapling
-   frontier against the PoW header chain it has independently validated. See
-   [`docs/node/CONSENSUS-STATE-BUNDLE.md`](./node/CONSENSUS-STATE-BUNDLE.md)
-   for the full component list a bundle must independently prove.
-3. **PoW header roots remain the anchor.** `hashFinalSaplingRoot` and the
-   rest of the header commitment are validated against the header chain the
-   node builds itself; a bundle's own claims about height/hash only matter
-   once they tie back to that independently-validated chain.
+2. **Content verification.** Admission re-derives component digests from the
+   bundle; self-consistent digests alone do not authorize activation.
+3. **Activation authority.** A local replay receipt, the complete-state ROM
+   checkpoint, the narrower content checkpoint, or an assisted tier can
+   authorize activation under their respective checks. Their coverage differs;
+   see the local bundle section below and [the bundle guide](./node/CONSENSUS-STATE-BUNDLE.md).
 
-The practical effect: seeding capability ships **enabled by default**. There
-is no safety reason to gate it behind an opt-in, because a seeder cannot
-corrupt what it serves — it can only be slow, rude, or absent, all of which
-the policy layer below bounds.
+Seeding policy defaults to enabled. A receiving node must still perform its
+own content and activation checks; seeding does not grant activation authority.
+
+<!-- claim: symbol-present CHECKPOINT_CONTENT engine/composition/src/consensus_state_snapshot_install_checkpoint_authority.c # distinct checkpoint authority coverage -->
 
 ## Policy layer
 
@@ -178,27 +174,16 @@ shape.
 
 ## Fresh-node fetch recipe
 
-A fresh node fetches the ROM artifacts from any peer that has them, verifies
-by content, and installs — no operator setup required beyond a normal boot:
+On eligible mainnet boots, the node can discover a manifest from file-service
+seeds and download a bundle before autodetection. This is best-effort: disabled
+file sync, an existing installation marker or staged bundle, unavailable seeds,
+or failed discovery can prevent the fetch. Without a local hint, discovery
+ranks candidates by compiled checkpoint and seed agreement; a single seed
+may still supply a candidate. A miss leaves the normal boot path in place.
 
-1. Boot with networking enabled (default). The node discovers peers via
-   normal P2P bootstrap or, with `-tor`, the onion directory
-   (`/directory.json`) served by any Tor-enabled peer.
-2. The fetch engine (`dumpstate rom_fetch`, sibling subsystem) requests the
-   consensus-state bundle and header-chain seed data from multiple seeders
-   in parallel, verifying each downloaded chunk's position/length against the
-   manifest before accepting it.
-3. On whole-file digest match, the installer re-derives the checkpoint SHA3
-   and Pedersen-roots the Sapling frontier against the independently
-   validated PoW header chain (see Verification model above). Only a bundle that
-   passes this re-derivation is installed.
-4. The node then folds forward from the installed checkpoint via normal
-   block-body sync to reach the live tip.
-
-A node that never finds a peer serving these artifacts falls back to the
-legacy two-step `--importblockindex` + boot recovery path (see the
-Tenacity section of the repo's `CLAUDE.md`) — ROM delivery is an
-acceleration, not a hard dependency.
+The explicit `ops.debug.rom_fetch.bundle` controller also accepts a committed
+chunk root, whole-file digest and size. In either path, fetching or staging
+bytes does not itself authorize activation; installation applies its own checks.
 
 ## Interrupted downloads — resume, then reclaim
 
@@ -244,21 +229,11 @@ unwanted and idle, and a malformed horizon value is ignored rather than obeyed.
 > **complete-state** `zcl.consensus_state_bundle.v1` artifact this whole page
 > covers.
 
-The recipe above needs a peer that is both reachable and already serving the
-artifact. Today's P2P fetch client (`core/modules/net/src/rom_fetch.c`,
-`ops.debug.rom_fetch.bundle`) is operator-driven by design: it commits to a
-`(chunk_root, whole_sha3, size)` triple **before** requesting a single byte,
-either from explicit operator input or a manifest parsed out of a peer's
-`/directory.json` — see the verification-model note in
-[`docs/work/wt-rom-fetch-engine.md`](./work/wt-rom-fetch-engine.md) ("do not
-create a third activation door"). Automatic discovery of *which* manifest to
-accept with zero prior operator input is explicitly still on that lane's "Next
-(not done yet)" list. Until it lands, a genuinely first-boot node — no peers
-proven yet, no digest an operator has committed to — has nothing in
-`<datadir>/bundles/` for the zero-flag cold-boot autodetect
-(`boot_autodetect_consensus_bundle`, `engine/composition/src/boot_auto_install_bundle.c`)
-to find, and folds from genesis or waits on an operator to run the manual
-fetch command.
+Peer fetch needs a reachable seeder with an acceptable manifest. The boot
+path can use a local manifest hint or discover one from seeds; the explicit
+controller accepts operator input. Both verify downloaded bytes against the
+selected manifest, while autodetection and activation retain their own gates.
+A local courier provides another way to stage bytes when peer fetch misses.
 
 **`platform/deploy/z23-bundle-bootstrap.sh`** closes that gap the simplest way
 available without opening any new activation door: it is a plain courier that
@@ -278,20 +253,25 @@ this script treats them as **unverified** input:
   the bytes I just read" — not a content verification decision, exactly analogous to
   the copy-verify step in `tools/dev/rom_bundle_replicate.c`;
 - the one and only verification boundary stays exactly where it already is: the
-  RECEIPT / CHECKPOINT_ROM / CHECKPOINT_CONTENT authority resolved at INSTALL
+  RECEIPT / CHECKPOINT_ROM / CHECKPOINT_CONTENT / ASSISTED authority resolved at INSTALL
   time
   (`engine/composition/src/consensus_state_snapshot_install_checkpoint_authority.c`),
-  which independently re-derives the bundle's coins/anchor/nullifier content
-  digests against the compiled-in checkpoint
-  (`core/chainparams/src/checkpoints.c`) before ever lifting admission
-  containment. A bundle this script stages is exactly as unverified, until that
-  gate passes, as one fetched cold from a stranger over ROM delivery above.
+  whose alternatives have different bindings. RECEIPT binds a local replay
+  to the exact bundle and running binary; CHECKPOINT_ROM binds the complete
+  compiled state checkpoint, including anchor and nullifier history;
+  CHECKPOINT_CONTENT binds the compiled transparent UTXO checkpoint and
+  Sapling tip frontier against a validated header, not full shielded history.
+  ASSISTED can admit above-checkpoint borrowed state when its location and
+  Sapling tip bind to validated headers; it does not authenticate complete
+  prior state and does not mark the state self-folded or sovereign.
+  Without an accepted authority, activation remains contained. Staged bytes
+  are unverified input to the same checks as a peer-fetched bundle.
 
 It is also fail-safe and idempotent, so it is safe to run unconditionally on
 every boot: it no-ops (exit 0) when `<datadir>/bundles/` already holds a
 `*.sqlite`, when the datadir already carries the durable
-`consensus-bundle-installed.marker` (this datadir is already sovereign —
-never stage bytes over or alongside installed state), or when no source was
+`consensus-bundle-installed.marker` (the courier does not stage beside
+installed state; the marker alone does not establish sovereignty), or when no source was
 given at all (the common case on a machine with no bundle of its own yet —
 the node just falls back to normal sync, silently and correctly). A missing/
 unreadable source or a post-copy digest mismatch fails closed (exit 1) with

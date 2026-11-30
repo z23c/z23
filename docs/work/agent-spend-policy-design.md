@@ -1,20 +1,22 @@
 # Agent spend policy (Slice 3) — scoped agent authority over digital assets
 
-Status: design. Owner roadmap order: (1) fast reliable zclassicd-parity
-sync [done, arch 100/100] → (2) control of digital assets [this doc is the
-remaining foundation piece] → (3) semantic system understanding → (4) network
-peers overview → (5) explorer → (6) ZNAM + P2P file market.
+Status: design. [Forward plan](FORWARD_PLAN.md#now) defines current priorities;
+this proposal does not establish that a roadmap stage is complete.
 
 ## Problem
 
-An AI agent operating this node today has exactly two postures: no keys, or
+The original design identified two postures for an AI agent operating the node: no keys, or
 the omnipotent local argv operator (`tools/command/native_command.c:3149` —
-`granted_capabilities=~0`, `authority_ceiling=OWNER`). There is no way to hand
+`granted_capabilities=~0`, `authority_ceiling=OWNER`). It identified no way to hand
 an agent **bounded** authority: spend up to X per tx, Y per window, only to
 these recipients. The kernel already enforces authority ceilings and capability
-masks per session (`engine/modules/kernel/src/command_registry.c:1683-1705`); what is
-missing is (a) a persisted session/policy store and (b) a policy check at the
-two dispatch choke points.
+masks per session (`engine/modules/kernel/src/command_registry.c:1683-1705`).
+This paragraph records the original design gap: the tree now has a persisted
+agent-session model and authorization code (`cognition/models/src/agent_session.c`).
+Consult current dispatch and service code before claiming what each route enforces;
+the presence of that model alone does not establish complete enforcement.
+
+<!-- claim: file-present cognition/models/src/agent_session.c # persisted session model, not a proof of complete enforcement -->
 
 ## Decisions (owner-flagged, auto-mode defaults)
 

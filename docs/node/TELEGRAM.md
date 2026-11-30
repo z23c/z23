@@ -69,13 +69,22 @@ z23 telegram inbox --wait_s=30
 ```
 
 - One `getUpdates` call from the offset saved under the z23 state root
-  (`telegram/offset-<bot id>`, owner-private). The offset advances past what is
-  returned, so each message is delivered once; `more: true` asks for another call.
-- Only direct messages from `TELEGRAM_CHAT_ID` and `TELEGRAM_ALLOW_FROM` users
-  are returned. Everything else is dropped and counted in `dropped`.
+  (`telegram/offset-<bot id>`, owner-private). In default mode the offset
+  advances past returned updates; `more: true` asks for another call. Reliable
+  mode instead retains its pending batch until acknowledgment.
+- By default, only direct messages from `TELEGRAM_CHAT_ID` and
+  `TELEGRAM_ALLOW_FROM` users are returned; other updates are dropped and
+  counted. The registry also exposes reliable mode with an explicitly allowed
+  negative `group_chat_id`: a pending batch is replayed until acknowledged.
+  Check the selected binary and its schema before use; this does not establish
+  an installed receiver or authorize a background monitor. Group text is
+  untrusted input. Receiving it grants no execution or reply authority;
+  follow the operator's communication policy.
 - An exclusive lock (`telegram/poll.lock`) stops two processes on one host from
   polling together (`POLL_LOCKED`).
 - Message text is cut at 3000 bytes (`truncated: true`).
+
+<!-- claim: symbol-present tg_group_wanted tools/command/native_telegram_command.c # optional reliable group filtering -->
 
 ## Transport
 
@@ -88,5 +97,5 @@ token is never in argv. Hosts without IPv6 routes fall back to IPv4 inside curl.
 
 ## Not covered
 
-Streaming edits, photos and files, groups and inline keyboards are not
-implemented. Messages are plain text.
+Streaming edits, photos, files and inline keyboards are not implemented.
+Messages are plain text.

@@ -14,6 +14,9 @@ tools/scripts/host_gc.sh --apply      # actually reclaim
 
 ## Installing the hourly sweep
 
+Install or enable this timer only when the operator explicitly requests it.
+Inspect the installed host policy and the proposed cleanup scope first.
+
 `host_gc.sh` reads `worktree_gc.sh` from its own directory at run time, so
 the two scripts must live side by side wherever the timer invokes them from
 — and never inside a checkout, because a `git worktree remove` or a lane
@@ -210,10 +213,11 @@ post real mail. Run it directly, or via `make check-host-gc-selftest`.
   `~/.config/zclassic23`, wallet backups, the checkout itself, the sweep's
   own state/quarantine directory, QEDC trees (`github/qedc*`, `.qedc`,
   `qedc-lanes`), and other sessions' `/tmp/claude-*` directories.
-- Nothing destructive is unrecoverable in one step: most categories move
-  content into a dated quarantine directory (`~/.local/state/server-cleanup/
-  quarantine/<date>/<category>/`) rather than deleting outright, and
-  quarantine itself only expires after its own TTL.
+- Some categories move content into a dated quarantine directory
+  (`~/.local/state/server-cleanup/quarantine/<date>/<category>/`) until its
+  TTL expires. Others, including `ramscratch` and `wtbuild`, delete in place;
+  those removals are not recoverable from quarantine. Preserve unique evidence
+  and inspect the actual category before applying cleanup.
 - `--check-protected <path>` answers the protection predicate directly and
   exits, so a gate can assert the guarantee against the actual predicate
   rather than grepping the source for tree names.

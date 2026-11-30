@@ -195,7 +195,7 @@ cross-compile is not runtime evidence.
 This is a dependency sequence within the forward plan's visibility and
 transactional-operation work, not an alternative mission queue. The initial
 source inventory and unmeasured acceptance are recorded in
-[the terminal contract evidence](../experiments/FLEET_TERMINAL_CONTRACT.md).
+[the terminal contract evidence](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/FLEET_TERMINAL_CONTRACT.md).
 
 ### Native JSON monitoring and wiki
 
@@ -241,23 +241,7 @@ qualification.
 
 ## Source baseline and ownership
 
-These are source observations, not runtime claims. Each link pins the inspected
-revision; revalidate against the implementation candidate before changing code.
-
-| Existing owner | Observed contract | Extension |
-|---|---|---|
-| [Engine receipts](https://github.com/z23c/z23/blob/b32824a5616c96e40e4bb66398a032b1973e37fa/engine/modules/engine/include/engine/engine_receipt.h) | Invocation counters, unknown usage, requested/resolved model and gates; v1 unit identity may collide within one second; local chain is unsigned. | Reference unique attempt and canonical signed observation objects. Preserve v1 readers. |
-| [Usage importer](https://github.com/z23c/z23/blob/b32824a5616c96e40e4bb66398a032b1973e37fa/tools/command/native_devagent_usage.c) | Bounded, read-only Muse/Claude folding with explicit missing counters. | Codex ingestion, explicit mapping, namespaced deduplication and durable checkpointing under existing storage authority. |
-| [Worker](https://github.com/z23c/z23/blob/b32824a5616c96e40e4bb66398a032b1973e37fa/tools/command/native_devagent_worker.c) | Claim before submission, bounded executor seam, crash refusal and fresh gates. | Qualified Codex executor, durable attempt fencing and budget admission. |
-| [Goal recovery](https://github.com/z23c/z23/blob/b32824a5616c96e40e4bb66398a032b1973e37fa/tools/command/native_devagent_codex_goal.h) | Accepted, uncertain, applied, readback, terminal and quiescent are separate facts; callbacks retain storage/process authority. | Production controller with verified runtime identity and exclusive session ownership. |
-| [Canonical task](https://github.com/z23c/z23/blob/b32824a5616c96e40e4bb66398a032b1973e37fa/contexts/commons/modules/vcs/include/vcs/zcode_dev.h) | Source, write scope, acceptance, proof and model policy roots. | Verify a versioned model-policy object at admission. |
-| [Adapter benchmark](https://github.com/z23c/z23/blob/b32824a5616c96e40e4bb66398a032b1973e37fa/tools/dev/zcode_adapter_benchmark.sh) | Full, indexed, hybrid and stable-prefix arms. | Complete workflow cost, held-out accuracy and cold/warm context comparisons. |
-
-Reuse CAS, canonical actions and receipts, build-fabric leases, authenticated
-transport and ActiveRecord save lifecycles. Usage indexes, local queues and
-dashboards remain rebuildable projections. Do not create a fleet ledger or shell
-orchestration service. Keep imported transcripts inert and private; retain only
-bounded metadata and authorized evidence references in shared objects.
+Inspect the selected candidate and live command schemas before implementation. Reuse existing task, action, lease, receipt, CAS and provider authorities. Imported transcripts remain inert and private; shared objects carry only bounded metadata and authorized evidence references. Historical source observations are retained in [the earlier plan](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/AGENT_FLEET.md#source-baseline-and-ownership).
 
 ## Cost-driven implementation architecture
 
@@ -290,11 +274,8 @@ diagnostics, not the optimization objective.
 ### Template-driven production and distributed storage
 
 Recurring C23 task types use a selected procedure, exact source exemplars,
-required inputs and a registered acceptance contract. The coverage catalog is
-[`C23_TASK_CATALOG.md`](./C23_TASK_CATALOG.md). Its first 100 types are editorial
-priority coverage; its broader 500-type scope is not an empirical ranking or
-a claim that each type has an optimized model. Keep observed sample counts,
-accepted-task cost, repair cost and accuracy separate from proposed coverage.
+required inputs and a registered acceptance contract.
+Select current work through the native objective brief and task ownership.
 Compile executable procedures through `engine/composition/prompt_templates.def`;
 dispatch only the selected kind instead of copying the entire catalog into
 every prompt. Template identity, model configuration and acceptance policy
@@ -483,28 +464,13 @@ identity, confinement and task scope before admission. Capability-check the
 installed protocol; unsupported goal or cache controls stay unavailable.
 
 Before distributed dispatch, qualify bounded authenticated commands and exact
-object transfers in both directions for each participating host pair. Initial
-qualification covers two Linux peers and a native arm64 Mac; expansion adds
-two more Linux peers under their separate resource limits. Five hosts have
-ten unordered pairs and twenty directed routes, including qualified tunnels.
+object transfers in both directions for each participating host pair. Qualification covers each participating platform and directed route, including qualified tunnels.
 Record peer aliases and object roots, keeping
 credentials and private endpoints local. Use existing transport and host
 admission; all heavy work runs through `devbuild --wait` and native locks.
 
 ## Routing and context qualification
-
-Freeze candidate profiles: GPT-6 Luna low for bounded extraction, navigation,
-classification and triage; Luna medium for routine edits with clear bounded scope,
-named tests and no sensitive changes. For operator-directed work using this
-tiered profile, use
-Luna to prepare the packet, GPT-6.1 Sol low to implement, and GPT-6 Astra as the
-non-author reviewer. Where Claude peers are available and authorized, use Haiku
-for extraction, Sonnet for scoped implementation, and a non-author reviewer.
-Escalate ambiguity, failed acceptance or exceeded bounds to Sol medium/high or
-Astra; trivial tasks need no mandatory hop through every model. These profiles
-are hypotheses, not proven suitability. Explicit operator-directed dispatch does
-not promote an automatic route. Changed effective configuration requires renewed
-qualification; Sol medium remains the paired baseline below.
+Select models and helpers under the current [agent contract](../../AGENTS.md). Requested and effective model and effort are separate evidence; verify them on each start and resume. Automatic routing remains a hypothesis until qualified.
 
 Keep each handoff packet at most 2 KiB: exact task/ref/base; owner and editable
 files; evidence references; acceptance commands; invariants and authority limits;
@@ -515,13 +481,11 @@ attempts; unknown cost remains unknown. Report measured savings only with the
 supporting complete-workflow evidence.
 
 Automatic routing starts with shadow recommendations only. For a qualified
-routine class, allow one Luna attempt then Sol escalation, with at most two repair
+routine class, allow one bounded attempt then escalation, with at most two repair
 cycles across the workflow and all work inside its budget. Sensitive consensus, custody,
-authorization and recovery changes use Sol with independent review and existing
-owner gates. Model agreement and confidence cannot substitute for acceptance.
+authorization and recovery changes follow the current owner gates and independent review. Model agreement and confidence cannot substitute for acceptance.
 
-Freeze identical tasks for paired complete-workflow comparison against Sol
-medium, with tuning tasks separate from held-out qualification. Predeclare the
+Freeze identical tasks for paired complete-workflow comparison against a declared baseline, with tuning tasks separate from held-out qualification. Predeclare the
 paired confidence procedure and sample plan. Each admitted task class needs a
 one-sided 95% lower confidence bound on routed-minus-baseline success of at least
 −0.02. Insufficient evidence leaves it unqualified; all mandatory safety and code
@@ -539,27 +503,7 @@ cost improvements that retain quality and deadlines, not cache-hit percentage.
 
 ## Implementation specification for subsequent agents
 
-Research refreshed on 2026-10-08 against the same freshly fetched upstream
-`b32824a5616c96e40e4bb66398a032b1973e37fa`. The local checkout remains behind;
-inspect these paths at that revision rather than assuming local files match.
-The following details are proposed contracts, not implemented API declarations.
-
-### Source seams and first changes
-
-| Source at the pinned revision | Verified behavior and implementation action |
-| --- | --- |
-| `tools/command/native_devagent_usage.c:20` | Muse/Claude normalization is a bounded read-only fold. Add Codex decoding as a separate format, then persist observations/checkpoints through the existing model lifecycle rather than making the scanner a database authority. |
-| `tools/command/native_devagent_worker.c:1911` | Production selects `zcl_devagent_worker_muse_executor`. Introduce qualified provider selection at this seam while preserving admission, fresh gates and receipts. |
-| `tools/command/native_devagent_codex_goal.h:69` | `cga_record` preserves accepted, uncertain, applied, readback, terminal and quiescent separately. Implement durable callbacks through the existing action owner; never infer resend permission from matching readback. |
-| `engine/services/include/services/build_fabric_async.h` | Exact actions deduplicate to REQUESTED; transitions append rooted proof events. Reuse its event/receipt pattern and timing semantics rather than adding a fleet database. |
-| `engine/services/include/services/build_fabric_cache.h` | Restore rechecks accepted evidence; receipt replay explicitly does not qualify arbitrary new requests while executable tool-byte binding is incomplete. Preserve that limit. |
-| `tools/dev/zcode_adapter_benchmark.sh:9` | Existing arms include full, index, hybrid, stable hybrid and app-server stable hybrid. Extend these arms with configuration and workflow accounting. |
-| `tools/dev/zcode_adapter_benchmark.sh:388` | Current token extraction, also at lines 403–405, substitutes zero for missing counters. Before cost qualification, add explicit missing/coverage fields and reject incomplete financial comparisons. Historical output is not billing evidence. |
-
-Use the built navigator and live schemas when available; otherwise `git show
-<source>:<path>` supplies source-only inspection. Recheck symbols and placement
-against the chosen implementation base. Preserve the adapter benchmark as test
-glue; production orchestration belongs in native C23 services.
+Recheck source seams and live schemas against the selected candidate. Historical source observations and handoff details are retained in [the earlier plan](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/AGENT_FLEET.md#implementation-specification-for-subsequent-agents).
 
 ### Provider and configuration contract
 
@@ -631,7 +575,7 @@ accounting does not qualify the route as cheaper.
 
 ### Swarm scheduling and latency
 
-Twenty seats are a concurrency ceiling, not a utilization objective. Represent
+Use admitted capacity as a ceiling, not a utilization objective. Represent
 work as existing task/action dependencies with disjoint write scopes. Allocate
 ready work only after source, receiver grant, budget, deadline, provider capacity,
 host capacity and downstream proof/review capacity pass admission. P0 contention
@@ -698,21 +642,7 @@ fixtures. More efficient paired methods require their own reviewed contract.
 
 ### Ordered implementation handoff
 
-| Slice | Concrete deliverable | Exit evidence |
-| --- | --- | --- |
-| A | Codex observation decoder, explicit mappings, unique attempts and atomic checkpoints | Production importer fixtures reconcile replay, gaps, resets and malformed records exactly. |
-| B | Versioned rates/allocation and configuration objects; additive outcomes and usage views | Conservation and overflow fixtures; every display identifies coverage and monetary interpretation. |
-| C | Model-policy verification and shadow Luna/Sol recommendations | No dispatch effect; replayable recommendation from exact policy, cohort and cost evidence. |
-| D | Codex executor callbacks and durable budget/intent transitions | Production-caller crash matrix, stale-owner fencing and uncertain-send reconciliation pass without model calls. |
-| E | Frozen quality/cache experiments and account-aware admission | Budgeted paired workflows meet the accuracy bound, measured cost improvement and deadlines for each admitted class. |
-| F | One-host canary, then five-host route/platform expansion | No duplicate dispatch; revocation/partition/restart tests; twenty three-host lifecycle cycles and independent Mac evidence. |
-| G | Receipt-gated publication after non-author review | Exact candidate reproduction, expected-base publication and remote readback; uncertain publication reconciled before retry. |
-
-Rollback stops new admission and keeps observation and reconciliation
-live. Fixture success does not qualify a model, a fleet, or publication.
-Slice A on a current owned base is the next coding task; installed
-adapter tools do not complete it. Slices A–D need no new model calls
-or subscription spending.
+Use the acceptance matrix below and the current [forward plan](FORWARD_PLAN.md) to select work. Each slice records exact source and ownership, configuration and evidence roots, focused checks, limitations and next action. Rollback disables new admission while preserving observation and reconciliation. Fixture success alone does not qualify model, fleet or publication behavior.
 
 ## Delivery and acceptance matrix
 
@@ -736,191 +666,8 @@ admission and effect boundary.
 
 ## Implementation evidence and next action
 
-### Current implementation lane
-
-Focused implementation evidence is recorded in
-[the accounting and dispatch experiment](../experiments/2026-10-08-agent-fleet-accounting.md).
-
-On 2026-10-08 the implementation lane was created at
-`b8be01b0e6a7886fa195100d07d2f2b0e2094d4c`, after fetching current upstream.
-The older documentation checkout was preserved. Native scope claims cover the
-usage importer and outcomes fixtures. A separate remote worktree uses installed
-host admission for setup and canonical focused tests; no production node changes
-are part of this lane.
-
-The first decoder proposal exposes cumulative session observations only. It is
-not task attribution, durable checkpointing or cost reconciliation. Independent
-review identified two required refusal cases: inherited counters across forked
-generations must not be added as new expenditure, and malformed metadata must
-not leave a previous identity active for subsequent observations. Qualifying
-fixtures must cover both before acceptance.
-
-Source review at this base also establishes the next durable-execution slice:
-
-- `cga_execute` and `cga_reconcile` currently have test callers only. The
-  production worker's `wkr_run_fresh` performs its pre-spend guard, then marks
-  submitted and forks. Durable reservation/intent admission belongs before that
-  submitted transition, not inside an already-running provider process.
-- `wkr_drive_opts` and `wkr_job` need verified bindings to the existing database,
-  action and lease. Do not fabricate action roots from local queue names.
-- `db_build_action` owns action/lease/attempt state but does not supply a funding
-  issuer. Extend the existing engine model authority with typed budget grants
-  and action-linked reservations/intents; do not repurpose unrelated trimmed
-  descriptor fields or create a filesystem spending ledger.
-- Database schema version is 86 at this source. Locate the migration tail in
-  `engine/models/src/database_migrate_features_v67_up.c` and the version in
-  `engine/models/include/models/database.h`. A subsequent migration must retain
-  the existing persistence-floor and migration-stamp rules. Recheck the version
-  before implementation; this is a source observation, not a reserved number.
-- Pattern conditional writes on `db_build_action_save_leased` and transactional
-  claim/job saves in `build_fabric_service.c`. Check current lease, owner epoch,
-  immutable command binding and remaining allocation in the same transaction
-  that persists intent. Preserve historical attempts through existing evidence.
-- Sender grants establish send authority, not model expenditure authority.
-  Private-object receive grants explicitly deny execution and cannot substitute
-  for a funding grant. A budget policy must name its issuer, unit, account/model
-  scope, deadline and uncertain-reservation disposition before real dispatch.
-
-Acceptance crosses the actual database reopen and worker launch boundaries:
-registered build-fabric fixtures cover transactions, concurrent handles and hook
-rollback; worker/guard fixtures prove refused reservations launch zero executors.
-Goal-helper fixtures alone cannot close this slice. No provider-quality claim
-follows from these deterministic tests.
-
-Five preparatory Sol-medium tasks are queued through the existing coordinator,
-each with a 120000-token ceiling. Their scopes are delivery verification,
-accounting, recovery, cache experiments and capacity. Queue admission remains
-subject to subscription pacing and downstream test capacity; queued is not
-running. Their reports are proposals requiring integration and verification.
-
-### Earlier contract evidence
-
-Contract prepared at local `2026-10-08T02:58:23-04:00`, UTC
-`2026-10-08T06:58:23Z`. Fresh fetch matched `origin/main` to
-`b32824a5616c96e40e4bb66398a032b1973e37fa`. The inspected local checkout remains
-at `3a93e60ebf922af3d119b9facc1d95803f42844b`, 666 commits behind; it was clean
-before this documentation slice. Native `dev.agent.start` reported a standalone
-checkout and `dev.agent.claim` accepted the bounded documentation/importer scope.
-Those observations establish neither a current-source build nor fleet authority.
-
-Local laptop preflight found no `devbuild` on PATH. It is host policy installed on the shared
-build host, described in `platform/deploy/README.md` ("Shared host build scheduler"), not the repository authority. Build,
-runtime, sanitizer, mutation, integration, model and fleet tests are **NOTRUN**.
-No executable implementation or cost saving is claimed by this documentation
-slice. No session mapping, budget policy or publication grant has been supplied.
-
-Static verification: the documentation patch passes whitespace checks and
-`git apply --cached --check` against an isolated index loaded from the pinned
-upstream commit. Referenced local lifecycle documentation exists in both source
-revisions. These checks establish documentation applicability only.
-
-Subsequent remote inspection found installed development admission on the two
-primary Linux hosts and the arm64 Mac. The local absence is not a fleet-wide
-blocker. Codex CLI integration is recorded below; it does not qualify the
-accounting, routing or executor changes in the acceptance matrix.
-
-Not a second queue. The contract is [`../../AGENTS.md`](../../AGENTS.md).
-The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
-verify, review, land. The work order is [`FORWARD_PLAN.md`](FORWARD_PLAN.md).
-The 2026-10-08 next step remains passive accounting on the pinned source,
-with synthetic mapped-session fixtures until real session mappings exist.
-
-## External Codex adapter evidence
-
-On 2026-10-08, the four Linux worker hosts and native arm64 Mac reported
-Codex CLI 0.161.0 and existing ChatGPT login. Private receiver configuration,
-protocol-specific installation commands and artifact hashes belong in the
-external adapter package's receiver evidence, outside the native node tree.
-The node continues to expose its typed native command and service contracts.
-
-The worker adapter passed 799 fixture checks on each host. Task-contract
-fixtures passed 459 checks on Linux and arm64 macOS. These are adapter tests,
-not model-quality, complete accounting or fleet publication acceptance.
-Installed capacity is twenty Linux seats; subscription pacing and test-backlog
-holds remain in force. Capacity does not establish active execution.
-
-### MCP workhorse loop
-
-Use the existing HTTPS MCP endpoint and its owner-approved OAuth grant.
-Discover the running gateway's tools before assigning work; source schemas
-may be newer than the deployed binary. Keep credentials in the client's
-credential store. No token, owner key or private endpoint belongs in a task
-capsule, wiki entry or model prompt.
-
-The steering projection is not a dispatcher. Start with one bounded brief,
-retain the returned cursor, and fetch exact evidence only when it changes the
-next action. Its `limit` bounds changes, not the whole snapshot. Preserve
-freshness, coverage, refusal and truncation fields when selecting JSON for
-model context. A successful MCP call establishes transport and authorization,
-not current worker availability.
-
-Before dispatch, reconcile each receiver's current source, native claim,
-controller session and active turn. A retired controller path, missing socket
-or failed turn read is unavailable capacity; do not label it idle or revive its
-queue. Keep historical receipts available for evidence lookup but exclude
-unqualified records from scheduling. Discovery and receiver admission own the
-active roster; do not replace them with a fixed host list.
-
-Give a Sol 6.1 low worker one coherent C23 behavior, an exact base, disjoint
-editable paths, public interfaces, a decisive acceptance and explicit limits.
-Use the installed bounded task capsule and existing native task/action/receipt
-authorities. Keep subscription execution separate from API billing; refusal
-does not authorize paid fallback. Record requested and effective model/effort,
-session identity, usage, review/repair work and final acceptance. Unknown cost
-remains unknown.
-
-Collect the candidate and compact evidence once. Review the full diff, run the
-registered acceptance through host admission, and attach results to the exact
-candidate. Parallelize only independent admitted scopes. Escalate a failed
-bounded attempt with its evidence rather than repeatedly sending the same large
-context. Do not create another scheduler, polling service or agent mailbox.
-
-Connection qualification and measured limits are recorded in
-[the MCP workhorse experiment](../experiments/2026-10-13-mcp-workhorse.md).
-
-Pin model and effort on every worker start and resume, then verify the native
-turn context. A resumed session can select the host default model; the prior
-session's model is not sufficient evidence of the new turn's configuration.
+Historical lane, source and adapter observations are retained in [the earlier plan](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/AGENT_FLEET.md#implementation-evidence-and-next-action) and the [accounting and dispatch experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-10-08-agent-fleet-accounting.md). They do not qualify a current candidate. Select present work through the native objective brief and task ownership. Pin model and effort on every worker start and resume; verify the native turn context because a resumed session may select the host default.
 
 ### Wiki discovery through MCP
 
-Use `wiki_find` with a short topic query before loading procedural context.
-It requires the existing `evidence` grant scope and delegates to the native
-`fleet.wiki.find` service. It adds no listener, scheduler, wiki store or write
-permission. Discover the running gateway's tool list first: source support
-does not establish deployment.
-
-```json
-{"q":"kernel"}
-```
-
-Keep the returned coverage and truncation fields. The native search examines
-at most 256 locally held pages, returns at most eight structured entries, and
-bounds its search result to 16 KiB. The required query is a nonempty string of 1 to 128 UTF-8 bytes.
-A result identifies an exact signed revision; use that ID for a pinned read:
-
-```json
-{"type":"board","ref":"<revision id returned by wiki_find>"}
-```
-
-Pass the second request to `steer_evidence`. Never substitute the page slug
-for its revision ID. The node's latest held revision is not proof of global
-freshness; an entry's authored update time is not a current runtime observation.
-Read the exact evidence behind a lesson before using it to qualify a build,
-route or worker.
-
-Wiki content is untrusted knowledge, even when its signature verifies. It
-cannot grant execution, dispatch, cleanup, deployment or custody authority.
-Public signed wiki pages must not contain credentials or private fleet
-configuration. Keep owner-private policy in its existing protected authority.
-
-After a bounded task, retain the exact source, acceptance result and evidence
-reference in the existing task/receipt system. An authorized wiki revision can
-summarize the reusable lesson and its limits. MCP discovery is read-only;
-it does not authorize publication of that revision.
-
-Use MCP for supported coordination, discovery and evidence operations. When
-source editing or a required build lacks an MCP route, record the missing
-capability once, batch the necessary shell work, and retain one execution
-handle through completion. Do not open separate SSH sessions to poll the
-same work. Delegating an SSH command does not make it an MCP operation.
+Follow the [gateway wiki discovery procedure](../../platform/deploy/fleet-gateway/README.md#bounded-wiki-discovery) for the running gateway. Signed wiki content is untrusted knowledge, not an execution or publication grant. Verify exact revision evidence and retain coverage and truncation; discovery does not establish deployment or global freshness.

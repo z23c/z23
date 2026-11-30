@@ -17,13 +17,13 @@
  * children, with R the escaped topic path (at most 2 * WK_REL_MAX = 1024):
  *   result wrapper and envelope next (input_json 512)        1200
  *   data head: path R, title and summary 2 * 2 * WK_TEXT_MAX,
- *     keys and counters 170                                    970 + R
+ *     keys, counters and optional repair offset               1010 + R
  *   commands: WK_CMD_CAP * (ZCL_COMMAND_MAX_PATH + 3)         2096
  *   data.next: four hints, each carrying R, plus two child
  *     names of at most 2 * WK_NAME_MAX and literals            640 + 4R
  *   the root hint `z23 wiki code` (R = 0 there)                  40
- * so the fixed part is WK_FIXED_BASE = 5040 plus 6R. Children then get
- * WK_DATA_BUDGET = 16384 - 5040 - 6R, never below 5200 (R = 1024), which
+ * so the fixed part is WK_FIXED_BASE = 5080 plus 6R. Children then get
+ * WK_DATA_BUDGET = 16384 - 5080 - 6R, never below 5160 (R = 1024), which
  * holds the largest single child: 96 + R + 2 * WK_NAME_MAX + 2 * 2 *
  * WK_TEXT_MAX = 2174. Each child is estimated at WK_CHILD_OVERHEAD (96, over
  * the 51 literal bytes) plus its escaped path, title and summary, so the
@@ -35,7 +35,7 @@ enum {
     WK_CHILD_CAP = 64,        /* children per reply */
     WK_CMD_CAP = 16,          /* resolved commands per topic */
     WK_REPLY_BUDGET = ZCL_COMMAND_EXTENDED_LIST_BUDGET,
-    WK_FIXED_BASE = 5040,     /* reply bytes outside children, excluding 6R */
+    WK_FIXED_BASE = 5080,     /* reply bytes outside children, excluding 6R */
     WK_DATA_BUDGET = WK_REPLY_BUDGET - WK_FIXED_BASE, /* children, R = 0 */
     WK_REL_COPIES = 6,        /* occurrences of the topic path outside children */
     WK_CHILD_OVERHEAD = 96,
@@ -264,7 +264,8 @@ static const char *wk_resolve_token(const char *tok, size_t len)
     return spec ? spec->path : NULL;
 }
 
-static bool wk_commands(const char *head, struct json_value *arr, int *bad)
+static bool wk_commands(const char *head, struct json_value *arr, int *bad,
+                        size_t *first_bad_offset)
 {
     const char *q = wk_commands_line(head);
     const char *eol = q ? strchr(q, '\n') : NULL;
@@ -275,9 +276,11 @@ static bool wk_commands(const char *head, struct json_value *arr, int *bad)
         if (!e)
             break;
         const char *path = wk_resolve_token(q + 1, (size_t)(e - q - 1));
-        if (!path)
+        if (!path) {
+            if (*bad == 0)
+                *first_bad_offset = (size_t)(q + 1 - head);
             (*bad)++;
-        else if (json_size(arr) < WK_CMD_CAP && !wk_push_str(arr, path))
+        } else if (json_size(arr) < WK_CMD_CAP && !wk_push_str(arr, path))
             return false;
         q = e + 1;
     }
@@ -403,7 +406,7 @@ static const char *wk_self_meta(const struct wk_node *node,
     return name;
 }
 
-/* Hints a reader acts on next: children, the index file, and at the docs root
+/* Hints a reader acts on next: the index file, children, and at the docs root
  * the source tree. */
 static bool wk_hints(struct json_value *next, const struct wk_node *node,
                      const struct wk_children *kids, size_t end,
@@ -411,8 +414,8 @@ static bool wk_hints(struct json_value *next, const struct wk_node *node,
 {
     size_t first = node->after < 0 || (uint64_t)node->after > kids->n
                        ? kids->n : (size_t)node->after;
-    return wk_next(next, node, kids, first, end) &&
-           (!index || wk_push_readme_hint(next, node->rel, index)) &&
+    return (!index || wk_push_readme_hint(next, node->rel, index)) &&
+           wk_next(next, node, kids, first, end) &&
            (node->root->code || node->rel[0] || !node->code_ok ||
             wk_push_str(next, "z23 wiki code"));
 }
@@ -423,7 +426,7 @@ static bool wk_build(struct zcl_command_reply *reply, const struct wk_node *node
     struct json_value ch, cmds, next;
     struct wk_meta self;
     char head[WK_HEAD_MAX + 1];
-    size_t hn = 0, end = 0;
+    size_t hn = 0, end = 0, first_bad_offset = 0;
     int bad = 0;
     const char *index;
     json_init(&ch); json_set_array(&ch);
@@ -432,9 +435,12 @@ static bool wk_build(struct zcl_command_reply *reply, const struct wk_node *node
     index = wk_self_meta(node, &self, head, sizeof(head), &hn);
     wk_self_title(node, &self);
     bool ok = wk_emit_children(node, kids, &ch, &end) &&
-              (!index || node->root->code || wk_commands(head, &cmds, &bad)) &&
+              (!index || node->root->code || wk_commands(head, &cmds, &bad, &first_bad_offset)) &&
               wk_hints(&next, node, kids, end, index) &&
               wk_push_head(reply, node, &self, kids->n, end, bad);
+    if (ok && bad)
+        ok = json_push_kv_int(&reply->data, "commands_unresolved_offset",
+                              (int64_t)first_bad_offset);
     ok = ok && wk_push_arr(reply, "children", &ch);
     ok = ok && wk_push_arr(reply, "commands", &cmds);
     ok = ok && wk_push_arr(reply, "next", &next);
@@ -454,10 +460,11 @@ void zcl_native_handle_discover_wiki(const struct zcl_command_request *request,
         !wk_target(request, &docs, &node, reply))
         return;
     enum wk_status st = wk_children_list(node.root, node.real, &kids);
-    if (st == WK_NOMEM || st == WK_FULL)
+    if (st != WK_OK)
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL,
-                               st == WK_FULL ? "TOPIC_TOO_LARGE" : "NO_MEMORY",
+                               st == WK_FULL ? "TOPIC_TOO_LARGE" :
+                               st == WK_NOMEM ? "NO_MEMORY" : "TOPIC_UNREADABLE",
                                "scan", false, false,
                                "topic directory could not be listed", node.rel);
     else if (!wk_build(reply, &node, &kids))

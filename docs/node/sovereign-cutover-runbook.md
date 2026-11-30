@@ -29,16 +29,18 @@ it in place of this bundle-install cure.
   (`engine/composition/src/boot_mint_anchor.c:boot_mint_anchor_export_bundle`,
   `engine/composition/include/config/boot.h:420-430`). The export is proof-bound to the
   exact running binary (`running_binary_digest == SHA3(/proc/self/exe)`) and
-  refuses while the in-RAM fold overlay is live. Current producer status:
-  `docs/agent/HANDOFF.md`.
-- **Consumer side** (this doc, currently contained in production):
+  refuses while the in-RAM fold overlay is live.
+- **Consumer side** (this doc; activation depends on admission and authority):
   `-install-consensus-bundle=PATH`
   (`engine/composition/src/boot_install_consensus_bundle.c`, wired in `engine/composition/src/boot.c`
   right after snapshot autodetect, contract in `engine/composition/include/config/boot.h`).
   Steps, all fail-closed:
-  1. Containment — refuses on the canonical datadir (`~/.zclassic-c23`)
-     unless `ZCL_DEPLOY_ALLOW_CANONICAL` is set non-empty in the environment;
-     dev/copy datadirs proceed unconditionally.
+  <!-- claim: symbol-present icb_cutover_refusal engine/composition/src/consensus_state_install_runtime.c # canonical state admission -->
+  <!-- claim: symbol-present CONSENSUS_INSTALL_COMMIT_OUTCOME_UNKNOWN engine/composition/src/consensus_state_snapshot_install_activate.c # uncertain commit outcome -->
+  1. The canonical lane requires `ZCL_DEPLOY_ALLOW_CANONICAL=1` for an
+     existing or not-provably-empty chain state. The runtime also permits a
+     provably empty canonical store; that exception is not authorization to
+     replace existing state. Copy lanes remain subject to all other checks.
   2. Admits + strictly validates the immutable bundle file (recomputes the
      UTXO root/count/supply, verifies every anchor tree→root, verifies the
      nullifier digest).
@@ -48,21 +50,24 @@ it in place of this bundle-install cure.
      binding, durable frontier not behind the bundle). A decision record
      (`consensus_state_publication_decision.v1`) is written to the datadir
      regardless of outcome.
-  4. Today, production refuses after contained admission because the bundle's
-     receipt is not independent authority. The following transaction is
-     exercised under `ZCL_TESTING` only. Once a real external replay receipt
-     exists, an authorized `ADMIT` can atomically install via
-     `consensus_state_snapshot_install_activate`: one `BEGIN IMMEDIATE`
+  4. A contained preview validates evidence without installing state. After
+     `ADMIT`, the production runtime can call `consensus_state_snapshot_install_activate`
+     when the resolved authority is `RECEIPT`, `CHECKPOINT_ROM`,
+     `CHECKPOINT_CONTENT`, or `ASSISTED`; otherwise activation stays contained.
+     `RECEIPT` independently re-derives the component digests; `CHECKPOINT_ROM`
+     binds all components to compiled commitments. `CHECKPOINT_CONTENT` binds
+     transparent coins and the header-bound Sapling tip, not full Sprout or
+     nullifier history. `ASSISTED` is borrowed state, not sovereign completion.
+     The admitted activation uses one `BEGIN IMMEDIATE`
      transaction that clears the reducer-derived logs/deltas, replaces
      `coins`, resets both anchor tables + the nullifier set to activation
-     cursor 0 (**complete history**, not the empty-table/positive-cursor
-     shape that caused the wedge), streams every coin/anchor/nullifier row
+     cursor 0 (the bundle must declare complete history; the authority's
+     binding scope still matters), streams every coin/anchor/nullifier row
      from the bundle, forces the 8 reducer stage cursors to the bundle height
      (`coins_applied_height = height+1`, `tip_finalize` cursor `= height`),
-     sets `COINS_KV_MIGRATION_COMPLETE_KEY` + `COINS_KV_SELF_FOLDED_KEY`
-     (same provenance markers `coins_kv_is_proven_authority()` /
-     `coins_kv_contains_refold_marker()` read — G-SOV part 3 is satisfied the
-     same way a from-anchor refold satisfies it), clears superseded shielded
+     sets `COINS_KV_MIGRATION_COMPLETE_KEY` and, for non-assisted tiers,
+     `COINS_KV_SELF_FOLDED_KEY`. The assisted tier withholds self-folded and
+     records its borrowed-state seam. It clears superseded shielded
      replay/backfill/refold sessions, seeds the tip anchor inside the same
      transaction, and requires exact destination commitments plus
      `H*=served=height` and `coins_applied=height+1` **before** `COMMIT`.
@@ -81,12 +86,13 @@ it in place of this bundle-install cure.
      `-install-consensus-bundle` flag) is required to actually fold forward
      from the installed anchor to tip.
      A rare `COMMIT_OUTCOME_UNKNOWN` refusal does not claim the old or new
-     generation won; stop and inspect/restore the named durable prior copy.
-  6. `ACTIVATE` refuses a bundle that is not a complete genesis-derived
-     history (`history_complete=false`, `activation_boundary!=0`, or any
-     nonzero shielded/nullifier source cursor) — mixed provenance (bundle
-     rows beside a still-borrowed set) is structurally impossible, not just
-     discouraged.
+     generation won; stop, preserve evidence and reconcile before any retry
+     or authorized restoration.
+  6. `ACTIVATE` requires the bundle to declare complete genesis-derived
+     history: `history_complete=true`, `activation_boundary=0`, zero source
+     cursors, and a fold cursor at height + 1. This format gate does not by
+     itself independently prove every history row; the resolved authority's
+     component bindings and the copy-proof acceptance above remain distinct.
 
 ## Independent replay-receipt authority (`-verify-consensus-bundle=PATH`)
 
@@ -226,9 +232,10 @@ Notes:
    ('coins_kv_migration_complete','coins_kv_self_folded')` or the equivalent
    native `dumpstate` call, not by assumption).
 4. **Mirror same-height hash-agree:** cross-check the copy's block hash at
-   3,176,325 (or the live wedge height) and again at the copy's final climbed
-   tip against `zclassicd` (RPC 8232) or the soak/dev mirror nodes
-   (`:18242`/`:18252`, confirmed near-tip and NOT wedged per `docs/agent/HANDOFF.md`).
+   the independently observed wedge height and again at the copy's final
+   climbed tip against an independently checked current, non-wedged oracle or
+   mirror. The former 3,176,325 example and fixed ports are historical, not
+   evidence of present mirror health.
    A hash mismatch at either height is a hard stop — do not proceed to the
    live cutover.
 5. No `download_queue_starved` escalation to `EV_OPERATOR_NEEDED` during the
@@ -242,121 +249,22 @@ candidate build is a regression floor, not evidence of any of the above.
 
 ## Owner-gated cutover (live — only after copy-prove clears every item above)
 
-**NEVER run this against the canonical datadir until the copy-prove run
-above has passed.** The live node stays wedged and readable throughout most
-of this sequence; the only unavailable window is between step 2 and step 5.
-
-1. **Stop the live service** (the install call needs exclusive write access
-   to the live kernel store, `consensus.db`; a running node holds it open):
-   ```bash
-   systemctl --user stop z23-node
-   ```
-2. **Build + install the current-`main` candidate binary.** `make deploy`
-   builds, installs the binary to the service's `ExecStart` path, and ends
-   with `systemctl --user restart z23-node` — that restart is fine here
-   (it comes back up on the still-wedged state, a normal boot), but it means
-   you must stop the service again before the install call:
-   ```bash
-   make deploy
-   systemctl --user stop z23-node
-   ```
-   Confirm the binary that will run the install call is the one just built:
-   `SERVICE_BIN=$(systemctl --user show z23-node -p ExecStart --value | sed -n 's/.*path=\([^ ;]*\).*/\1/p')`
-   then `"$SERVICE_BIN" -version` or equivalent build-identity check against
-   `git rev-parse HEAD`.
-3. **Run the one-shot install directly** (not via systemd — this call is
-   terminal and must not be treated as a normal service start):
-   ```bash
-   ZCL_DEPLOY_ALLOW_CANONICAL=1 "$SERVICE_BIN" \
-     -datadir=$HOME/.zclassic-c23 \
-     -install-consensus-bundle=$HOME/.zclassic-c23-mint-receipt/consensus-state-bundle-3056758.sqlite
-   ```
-   Require the literal `INSTALLED: -install-consensus-bundle:` line on stderr
-   and exit code 0 before proceeding. On any `REFUSED:` line, STOP — do not
-   retry with a different bundle file or with the containment gate defeated
-   by habit; diagnose the typed reason first (a stale/tampered bundle, a
-   non-`ADMIT` CAS decision, or a store error all print a specific message).
-   The install failing leaves the prior wedged state byte-for-state
-   unchanged (transactional; nothing partially applies).
-4. **Boot normally** (no `-install-consensus-bundle` flag — a second pass of
-   that flag is a no-op refusal path, not a resume mechanism):
-   ```bash
-   systemctl --user start z23-node
-   ```
-   `-nobgvalidation` is not required for the forward fold to proceed (it only
-   gates the separate from-genesis background crypto-replay thread), but
-   operators have historically paired it with the immediate post-cutover
-   window to keep CPU headroom on the reducer; re-enable full background
-   validation once the node holds at tip if it was disabled.
-5. **Expect a ~124k-block forward refold, ~30–60 minutes**, folding
-   anchor+1 (3,056,759) through on-disk block bodies to the current header
-   tip. Re-derive the actual block count fresh at execution time
-   (`current header tip − 3,056,758`) rather than accepting this figure — the
-   chain has grown since this was written. Watch progress with
-   `z23 status`, `z23 dumpstate reducer_frontier`, and
-   `z23 anchorstatus`.
-6. **Verification (same G-SOV items as copy-prove, now against the live
-   node):** `H*` climbs strictly past 3,176,325 and keeps advancing;
-   `coins_applied_height == H*+1` throughout; `coins_kv_is_proven_authority()`
-   and `coins_kv_contains_refold_marker()` both true; the served block hash at
-   3,176,325 and at the new live tip hash-agrees with `zclassicd` (RPC 8232)
-   and with the soak/dev mirrors; no `download_queue_starved` escalation
-   during the climb. Do not declare the cutover done on "booted without
-   FATAL" — that is exactly the false-green trap `-load-verify-boot` has
-   historically hit (it no-ops once `coins_kv_is_proven_authority()` is true).
-7. Update `docs/agent/HANDOFF.md` with the new live H\* and confirm the wedge
-   condition (`utxo_apply.anchor_backfill_gap`) has cleared in
-   `z23 dumpstate condition_engine` / `z23 ops debug dash selfheal`.
+A green copy proof is evidence, not permission to replace a canonical datadir.
+Canonical database replacement, sidecar removal and reindexing require separate
+explicit owner authorization under [AGENTS.md](../../AGENTS.md). Diagnose and
+record the target, source, proof, service identity and intended effect first.
+Use a reviewed, landed build for any authorized live operation.
+Do not run a live cutover solely because this document or a copy result says
+it is ready.
 
 ## Rollback
 
-The install captured a physically restorable prior generation of the kernel
-store (`consensus.db` — the reducer's own singleton SQLite file; see
-`docs/DEFENSIVE_CODING.md` "The one principled exception") **under the
-process transaction lock immediately before the cutover transaction**, named
-in the `INSTALLED:` banner and recorded in the decision record:
-`<datadir>/consensus.db.preinstall.<epoch>.<pid>.<sequence>`
-(a standalone `VACUUM INTO` image whose data-version/change fence matches the
-cutover transaction — `consensus_state_snapshot_install_activate.c`
-`activate_backup_prior_generation`). To roll back after a committed install
-that turns out to be bad (e.g. the post-install forward fold surfaces a new
-consensus-parity divergence, not caught by copy-prove):
-
-1. **Stop the live service:**
-   ```bash
-   systemctl --user stop z23-node
-   ```
-2. **Preserve the failed post-install state for diagnosis** before
-   overwriting anything:
-   ```bash
-   cp -a $HOME/.zclassic-c23/consensus.db \
-     $HOME/.zclassic-c23/consensus.db.failed-install-$(date +%Y%m%d-%H%M%S)
-   ```
-3. **Swap the prior logical generation back** (the exact file the install
-   printed as `prior_generation_path`, not a guess at the naming pattern —
-   confirm it with `ls $HOME/.zclassic-c23/consensus.db.preinstall.*` if the
-   banner output was not preserved):
-   ```bash
-   cp -a $HOME/.zclassic-c23/consensus.db.preinstall.<epoch>.<pid>.<sequence> \
-     $HOME/.zclassic-c23/consensus.db
-   rm -f $HOME/.zclassic-c23/consensus.db-wal $HOME/.zclassic-c23/consensus.db-shm
-   ```
-4. **Boot normally and re-confirm the pre-install state** (the old wedge, at
-   `H*=3,176,325` on `utxo_apply.anchor_backfill_gap`, or wherever it was)
-   before deciding on a next attempt:
-   ```bash
-   systemctl --user start z23-node
-   ```
-5. `consensus.db` is the reducer kernel singleton — the coins/anchor/nullifier
-   tables (`coins_kv.c`) share this same file, keyed off the same handle as
-   the stage cursors and `*_log` tables, so this `VACUUM INTO` swap restores
-   the coin/anchor/nullifier state together with the reducer cursors, not
-   just cursor bookkeeping. It does not touch `node.db` (blocks, wallet keys,
-   peers, mempool) or `progress.kv` (the `address_index`/`txindex`
-   projections). Preinstall generations are not deleted automatically; clean
-   up old `consensus.db.preinstall.*` files by hand once an install is
-   confirmed good and stable at tip — they are not tracked or pruned by any
-   code path.
+The installer records a physically restorable prior generation and its locator.
+Preserve that evidence and the failed state. `COMMIT_OUTCOME_UNKNOWN` does not
+prove whether the old or new state won: stop, inspect the durable result and
+reconcile with the owner. Do not automatically retry, replace database files,
+delete WAL/SHM sidecars, or roll back. Any canonical state surgery requires
+separate explicit owner authorization.
 
 ## Standing rule
 
@@ -377,6 +285,5 @@ through the same code and the same copy-prove discipline documented above:
 
 Any future caller of this mechanism (autonomous or operator-invoked) MUST
 still clear copy-prove + all of G-SOV before touching a canonical datadir —
-the containment gate (`ZCL_DEPLOY_ALLOW_CANONICAL`) makes the canonical case
-opt-in, but it is not a substitute for the copy-prove step; it only stops an
-*accidental* canonical install, not an unproven one deliberately opted in.
+the runtime canonical gate and its provably-empty exception do not replace
+copy proof or authorize destructive canonical state changes.

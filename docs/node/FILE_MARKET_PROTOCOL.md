@@ -12,9 +12,10 @@ transport-freshness refreshes. Cache, persistence, and relay admission share
 that rule, so a peer holding identical bytes cannot re-key or replay stale
 terms over someone else's listing.
 Owner-private paid-content registration and verified chunk
-loading are implemented. Local paid-offer signing/announcement remains
-deliberately unavailable. The buyer client
-targets the endpoint authenticated by the signed offer, retrieves encrypted
+loading are implemented. Local paid-offer signing and announcement use the
+owner-confirmed `app market offer` route; its initial plan does not mutate.
+<!-- claim: symbol-present app.market.offer engine/composition/commands/app_features.def # owner-confirmed offer route -->
+The buyer client targets the endpoint authenticated by the signed offer, retrieves encrypted
 chunks, resumes verified assembly after restart, verifies the full manifest,
 and atomically publishes into an owner-selected destination.
 
@@ -41,7 +42,7 @@ seller-signed offer -> peer decode -> network/time/signature validation
                     -> dedup/rate limit -> cache + ActiveRecord persistence
                     -> exact-wire forwarding
 
-local manifest/sign/announce       PLANNED
+local manifest/sign/announce       IMPLEMENTED (owner confirmation required)
 buyer plan/reserve/pay             IMPLEMENTED
 buyer claim gossip                 IMPLEMENTED (broadcast attempt, untargeted)
 signed payment-claim ingress       IMPLEMENTED

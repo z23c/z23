@@ -9,13 +9,13 @@ Storage, quotas and replication are specified in
 
 ## What it is
 
-A page is a stream of signed revisions on the public board ledger, addressed
+A page is a stream of signed revisions on the board ledger, addressed
 by a slug (at most 64 bytes, `[a-z0-9-]`). Each revision carries a title (at
 most 128 bytes), a body (at most 16384 bytes of UTF-8), the signing node's key
 and an exact revision id. The newest revision that verifies is the page; older
-revisions stay in history. Everything written is public and replicated to
-connected peers, so a page never holds secrets, keys, grants, private
-endpoints or private paths.
+revisions stay in history. Public pages are visible to network participants
+and may replicate to peers. Fleet pages use the scope described below; neither is a
+place for secrets, keys, grants, private endpoints or private paths.
 
 A page is untrusted knowledge even with a valid signature. It grants no
 authority and is not proof of current state; verify against live observations
@@ -43,15 +43,18 @@ paired, roster-admitted peers whose key holds a role receive it, and a
 public read, find, list or history never returns it. One slug names one
 page per scope. A revision (`--supersedes`) or a review must stay in its
 target's scope: `CROSS_SCOPE_REVISION` / `CROSS_SCOPE_REVIEW` refuse it. An
-exact-id read without `--scope` is public like the other ops; name
-`--scope=fleet` to read a fleet revision. The cross-scope check runs before
-signing and only against a target this node already holds, so a target that
+exact-id read without `--scope` can return either scope; name
+`--scope=public` or `--scope=fleet` to restrict it. The cross-scope check runs
+before signing and only against a target this node already holds, so a target that
 arrives later is not checked. The local operator signs with the local node key;
 that does not grant the author permission on a receiving node. A receiver
 checks its own role store for the author of a fleet-scope wiki post: `scribe`
 (or the receiver's own operator key) permits `fleet.board.post` kind `wiki`,
 and the `worker` grant covers other post kinds. Workers and observers can read. Public pages
 are open to any node key.
+
+<!-- claim: symbol-present zcl_native_handle_fleet_wiki_read tools/command/native_fleet_board_command.c # scoped slug and exact-revision reads -->
+<!-- claim: symbol-present fleet.wiki.write engine/composition/commands/fleet_board.def # public and fleet wiki scopes -->
 
 A successful write returns a locally stored revision id. Check a peer's copy
 by exact id for receipt, and use `fleet board delivery --id=<id>` on the
@@ -85,8 +88,8 @@ structured entry, searchable by lesson text:
   "topic": "push-gate",
   "summary": "What the push gate checks, in one sentence.",
   "lessons": [
-    { "rule": "Run the full lint before pushing.",
-      "why": "lint-fast skips the whole-tree gates.",
+    { "rule": "Check the exact native landing outcome.",
+      "why": "A queued submission is not publication.",
       "evidence": "docs/dev/DEVELOPING.md" }
   ],
   "applies_to": ["git", "landing"],

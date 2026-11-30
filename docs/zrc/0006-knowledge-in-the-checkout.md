@@ -46,7 +46,7 @@ stops being true.
    `engine/composition/facts/`, not only a report.
 3. **A claim without a path and an anchor is not a fact.** It is an opinion,
    and it does not go in the table. The path says where the claim was read
-   from; the anchor is the literal text in that file that made it true.
+   from; the anchor is literal text in that file selected as evidence for it.
 
 ### The row
 
@@ -63,7 +63,7 @@ ZCL_FACT(topic, key, claim, path, anchor)
 | `key` | `snake_case`, unique within the topic, at most 48 characters. |
 | `claim` | ONE sentence, at most 160 characters, no tab and no quote character. What is true, in the words the next reader needs. |
 | `path` | Repo-relative path to the file the claim was read from. |
-| `anchor` | A literal substring of that file, at most 80 characters. This is what makes the row a fact rather than an opinion. |
+| `anchor` | A literal substring of that file, at most 80 characters. Its presence is checked; a reviewer must still verify that it supports the claim. |
 
 `index.def` lists the topics and includes their files. Adding a topic is two
 lines there plus the new file — no reader anywhere keeps a second list.
@@ -122,9 +122,9 @@ exists.
 
 ### The gate
 
-`make check-orient-facts` (`build/bin/z23-lint check-orient-facts`) re-proves the
-whole table on every commit. For every row: the `path` must exist, and the
-`anchor` must be found in it by `grep -a -F -q`. It also enforces key
+`make check-orient-facts` (`build/bin/z23-lint check-orient-facts`) checks the
+table’s paths, literal anchors, and row structure. For every row: the `path` must exist, and the
+`anchor` must be found in it as a literal substring. It also enforces key
 uniqueness within a topic, the length caps, no tab in any field, and that
 every row's topic is one the index declared. A row that scans zero rows —
 a missing index, an empty topic file — is a failure, not a pass.
@@ -152,13 +152,15 @@ Query first; read only the gap.
 z23-dev dev agent orient --query=<the file or subsystem you are about to touch>
 ```
 
-If the table answers, that is the answer — the anchor was re-proved by the
-last commit's gate. Read source only for what the table does not cover, and
-when that reading produces a map worth having, land it as rows in the same
-lane. That is the loop: the cost of learning something in this tree is paid
-once by whoever learns it first.
+Use the table as an orientation aid. The gate checks that the anchor is
+present, not that the claim follows from it or remains semantically correct.
+Read the source when the claim matters, and when that reading produces a map
+worth having, land it as rows in the same lane. That is the loop: the cost of
+learning something in this tree is paid once by whoever learns it first.
 
 ## Acceptance
+
+<!-- claim: symbol-present check-orient-facts tools/lint/lintc/gate_orient_facts.c # literal anchors and row validation -->
 
 - `engine/composition/facts/index.def` exists, declares every topic, and is
   the only list of topic files in the tree.
@@ -202,5 +204,5 @@ than once at landing.
 
 Opened under the owner's 2026-09-05 directive, quoted in Problem above.
 Board rows carrying `zrc-0006` until the native signed board and wiki in
-[`0004-wiki-daily-board-public-page.md`](0004-wiki-daily-board-public-page.md)
+[`0004-wiki-daily-board-public-page.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0004-wiki-daily-board-public-page.md)
 land, and the wiki page for this ZRC afterward.

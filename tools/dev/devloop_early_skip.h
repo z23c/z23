@@ -18,14 +18,10 @@ struct json_value;
  * KEY. key(G) is SHA3-256 over
  *     "zcl.dev_early_skip.key.v1\n" "identity:<identity>\n" "group:<G>\n"
  * then one "<path>:<SHA3-256 of the file's bytes>\n" line per closure file
- * in byte order of path. It follows the commuting-ticket key
- * (docs/archive/COMMUTING_TICKETS.md) with two deliberate differences: file
- * bytes come from the working tree the candidate was compiled from, not
- * from a committed tip, and headers are resolved the way the compiler
- * resolves them. dev.agent.ticketkey keys the committed blobs at a tip (the
- * edit this stage answers is not committed), resolves a quoted include by
- * basename only (so "json/json.h" silently joins nothing), and routes every
- * blob of the tree through the shared rules (about 50 s cold per process).
+ * in byte order of path. Unlike dev.agent.ticketkey's committed-blob
+ * heuristic, this feedback key reads the working tree the candidate was
+ * compiled from and resolves headers using compiler include paths. Neither
+ * key alone authorizes full-proof reuse (docs/agent/TRAIN_PROTOCOL.md).
  *
  * CLOSURE of an early group G:
  *   - its test file: tests/harness/src/<G>.c for a test_ id, and

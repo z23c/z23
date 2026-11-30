@@ -51,6 +51,17 @@ signed-commit promoter. Planned commuting tickets or fleet protocols are not
 permission to skip a dimension; only implemented receiver admission can accept
 exact reusable evidence.
 
+The historical [commuting-ticket proposal](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/archive/COMMUTING_TICKETS.md)
+proposed a signed PASS per complete test-group input closure, keyed by source,
+toolchain and harness. It is not an admission contract. A reduced or stale
+compiled catalog cannot define the complete group universe. Source, toolchain,
+harness, isolation, selection and receiver policy all remain part of exact
+admission; a signature or key alone does not prove correctness or eligibility.
+Documentation may affect generated inputs, build rules or acceptance policy.
+A proposed zero-reproof or single-group expectation is not a guarantee without
+complete exact-input qualification and receiver admission. Use native receipts
+for current observations, not historical cost estimates.
+
 ## Red main: park, do not bisect
 
 When main itself is red on one test group, the driver's circuit breaker

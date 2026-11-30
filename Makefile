@@ -1356,9 +1356,8 @@ WALLET_GUI_SIDE_SRCS = tools/dev/wallet_gui_load.c tools/dev/wallet_gui_export.c
 DEVLOOP_ALL_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(filter-out $(DEV_STANDALONE_SRCS) $(WALLET_GUI_SIDE_SRCS),$(sort $(wildcard tools/dev/*.c)))) \
 	$(VERIFY_CONTRACT_SRCS)
-# Shadow proof-obligation selection is report-only (see
-# docs/experiments/2026-09-25-shadow-obligation-selector.md): it links into
-# the dev binary and the test harness, never the release node.
+# Shadow proof-obligation selection is report-only. It links into the dev
+# binary and the test harness, never the release node.
 SHADOW_SELECT_SRCS = tools/dev/dev_shadow_rule.c tools/dev/dev_shadow_corpus.c \
 	tools/dev/dev_shadow_lint.c \
 	tools/dev/dev_shadow_eval.c tools/dev/dev_shadow_render.c \

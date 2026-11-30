@@ -95,11 +95,9 @@ same shape the in-process SQLite slice proves:
 - **UTXO count monotone / commitment identical-or-advanced**
   (`CR_UTXOS_DECREASED`, `CR_COMMITMENT_CHANGED_BUT_NOT_ADVANCED`).
 - **Zero UTXO above tip** (`CR_UTXO_ABOVE_TIP`) — reads the spawned
-  node's **`node.db`** directly, read-only:
-  `SELECT COUNT(*) FROM utxos WHERE height > tip` (tip from
-  `node_state.coins_best_block → blocks.height`), the exact invariant from
-  `test_kill9_recovery.c:p11_7_count_utxos_above_tip`. There is **no
-  `coins.db`** — the canonical UTXO set lives in `node.db`.
+  node's `consensus.db` read-only and counts `coins` rows above the RPC tip.
+  It requires the row count to match the typed RPC snapshot before using the
+  result (`tools/crash_recovery_test.c`, `cr_count_above_db`).
 - **Recovered within budget** — `getblockcount` answers ≥ pre-kill
   height within the 60 s restart wait.
 
@@ -537,6 +535,6 @@ checked-in regression.
 Before committing a scenario, run:
 
 ```bash
-ZCL_TEST_ONLY=chaos_harness build/bin/test_zcl
+make t-fast-exact ONLY=chaos_harness
 make chaos
 ```

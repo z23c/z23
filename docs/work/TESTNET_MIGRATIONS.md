@@ -69,7 +69,7 @@ Exercise a branch with 19 signals and a branch with 18 over the same 20 heights.
 
 ## Pool policy at activation
 
-A profile that activates the Sapling net-deposit freeze needs an available exit path for existing holders. Require the Ironwood verifier before activating a mixed-pool migration. Pre-fund test notes before the switch. The per-transaction balance rule, change handling and protected miner rewards are specified in the [Sapling deposit proposal](SAPLING_DEPOSIT_UPGRADE.md).
+A profile that activates the Sapling net-deposit freeze needs an available exit path for existing holders. Require the Ironwood verifier before activating a mixed-pool migration. Pre-fund test notes before the switch. The per-transaction balance rule, change handling and protected miner rewards are specified in the [Sapling deposit proposal](#proposed-sapling-deposit-freeze).
 
 ## Qualifying the block header for public v6 mining
 
@@ -96,3 +96,69 @@ Protocol references: [ZIP 229](https://zips.z.cash/zip-0229), [ZIP 258](https://
 <!-- claim: symbol-present create_new_block_locked core/modules/mining/src/miner.c # template assembly -->
 <!-- claim: symbol-present rpc_getblocktemplate engine/controllers/src/mining_controller.c # mining RPC -->
 <!-- claim: symbol-present contextual_check_block_impl core/modules/validation/src/check_block.c # parent-context validation -->
+
+## Proposed 200,000-byte block limit
+
+An opt-in network deployment may select this rule independently of proof of work, shielded pool rules and wallet migration. Its only consensus effect is an upper bound on the canonical serialized size of one complete block. The proposed limit is 200,000 bytes inclusive. The validation constants document a historical ceiling of 2,000,000 bytes. The block shape check bounds transaction count. Establish historical serialized-byte enforcement separately by auditing the reference node and every admission path before implementation. The default mining policy already targets 200,000 bytes.
+
+<!-- claim: symbol-present domain_consensus_check_block_size_and_coinbase core/consensus/src/check_block.c # block shape entry point -->
+<!-- claim: symbol-present MAX_BLOCK_SIZE core/modules/validation/include/validation/main_constants.h # historical ceiling -->
+<!-- claim: symbol-present DEFAULT_BLOCK_MAX_SIZE core/modules/validation/include/validation/main_constants.h # default production policy -->
+
+The [miner signaling guide](MINER_SIGNALING.md) describes the testnet ballot format and how to check lock-in.
+
+### Rule
+
+A deployment must publish its network identity, exact rule revision and activation trigger. For a fixed-height deployment it must specify H. For a signalled deployment it must bind the agreed signal resolver and its parameters. Resolve activation for the candidate block from its parent on the selected network. Starting with the first active block, count the canonical serialized header (including CompactSize solution length and solution), followed by the CompactSize transaction count and all canonical transaction bytes including shielded data. Accept equality. Exclude P2P framing and storage envelopes. Apply the existing historical rules at all earlier heights and on profiles that omit the proposal. Enforcing this restriction alone tightens the set of valid blocks and is a soft fork. A distinct fork network can adopt it as one of its rules.
+
+Use one size predicate for received blocks, submitted blocks, local production and replay. A trusted cached length must refer to the exact validated serialization. Locally assembled blocks require canonical accounting, including CompactSize width changes. Abort locally on inability to compute a length. Keep that error distinct from a deterministically oversized block. Initial sync must enforce the active cap. Reorganizations must select the rules for each candidate parent and refresh next-block templates. Keep historical readers able to decode the original range.
+
+### Observable behavior
+
+For a deployment active from H, the following expectations refer only to the size rule. Each complete acceptance fixture also needs valid transactions, commitments and proof of work.
+
+| Serialized bytes | H−1 | H | H+1 |
+| ---: | --- | --- | --- |
+| 199,999 | Pass | Pass | Pass |
+| 200,000 | Pass | Pass | Pass |
+| 200,001 | Pass | Reject | Reject |
+
+Qualify the rule on two isolated peers. Compare canonical serialization with the length used by validation for all three boundaries. Check a block crossing a CompactSize threshold, a block with shielded data, and a block whose transaction bytes alone fit while the full header pushes it over. Run every boundary through peer acceptance and block submission. Compare initial sync, restart and reorg outcomes with full replay. Immediately before activation, the template RPC must report 200,000 for the next block and the miner must fit its generated coinbase and proof in that total. Verify the legacy profile still accepts an otherwise valid 200,001-byte block at the same height.
+
+The cap bounds future block bytes. Estimate actual storage impact using historical block sizes and measure validation cost with identical blocks on the same host. Qualify ordinary Sprout and Sapling withdrawals under the selected cap when composing a migration that preserves shielded exits.
+
+## Proposed Sapling deposit freeze
+
+A migration may adopt this proposal independently of the block-size limit, Ironwood support or a proof-of-work change. Its purpose is to stop new net deposits into Sapling while allowing holders of existing Sprout and Sapling notes to withdraw. Here a deposit means a **net inflow per transaction**. A holder can still pay another Sapling address from existing shielded funds.
+
+### Activation and value flow
+
+Give this rule revision its own slot and activation height H in the [miner signaling catalog](MINER_SIGNALING.md). Once the rule qualifies on the candidate's parent branch, enforce it starting with block H. Preserve historical validation before H and on a deployment that omits the rule. On replay and branch changes, derive the decision from the candidate parent.
+
+For each transaction, use the signed Sapling value balance. A negative balance moves value into Sapling, and a positive balance releases value from it. Require `value_balance >= 0` after ordinary structural decoding and amount checks. Treat a legacy version without Sapling as having zero Sapling balance. It requires no extra proof verification, allocation or database lookup. For any newly supported transaction version, explicitly identify its Sapling balance when qualifying this proposal.
+
+<!-- claim: symbol-present tx_structural_check_value_balance core/consensus/src/tx_structural.c # signed Sapling balance bounds and accounting -->
+
+| Otherwise valid transaction | Result under this rule |
+| --- | --- |
+| Transparent or Sprout funds produce net Sapling inflow | Reject |
+| Net Sapling inflow and a larger withdrawal in a separate transaction in the same block | Reject the block |
+| Zero Sapling balance, including an internal transfer | Allow |
+| Positive Sapling balance, including a partial withdrawal with Sapling change | Allow |
+| Sprout exit to a transparent recipient, with no Sapling bundle | Allow |
+
+Apply the predicate independently to every transaction, including coinbase when its version permits a Sapling bundle. Preserve all existing proof, anchor, nullifier, amount, fee and binding-signature checks. Mining and mempool admission should use the same next-block rule as block validation.
+
+### Spendability of miner rewards
+
+Current ZClassic rules prohibit shielded outputs in the coinbase itself. Mainnet and testnet also require a transaction spending a coinbase output to have no transparent outputs. Ordinary regtest disables the latter check. Freezing new Sapling deposits could therefore strand mature rewards even if existing Sapling notes remain withdrawable. Before scheduling this rule, demonstrate a wallet-supported path from a mature reward to spendable funds under the selected network rules, including fees. Exercise rewards created both before and after H, with coinbase protection enabled. Record each transaction and recipient balance. A deployment without a demonstrated path must defer activation.
+
+<!-- claim: symbol-present tx_structural_check_coinbase_restrictions core/consensus/src/tx_structural.c # coinbase shielded components -->
+<!-- claim: symbol-present fCoinbaseMustBeProtected core/chainparams/src/chainparams.c # network-specific coinbase protection -->
+<!-- claim: symbol-present utxo_delta_apply_tx_fee engine/jobs/src/utxo_apply_delta.c # spends of coinbase outputs -->
+
+### Exit qualification
+
+Start two isolated peers with spendable pre-activation notes in each pool. Pin the source block hash and independently replay its history. At H−1, H and H+1, exercise full withdrawals less fees, partial withdrawals with change, and signed Sapling balances of −1, 0 and +1 zatoshi. For a Sprout-to-Sapling transaction that the new rule rejects, also demonstrate the holder's Sprout-to-transparent path. Check that wallet restart, rescan and restored spending keys can locate and spend each eligible note. Record recipient balances, fees, inclusion and double-spend rejection. Repeat across a reorganization that crosses the voting window and H.
+
+When composing this rule with the [200,000-byte block limit](#proposed-200000-byte-block-limit), demonstrate spendable exit transactions under the cap on both peers. Include the coinbase, complete header and transaction count when checking block size. Keep the archived verification of an old spend and the construction of a new wallet withdrawal as separate pieces of evidence. A migration is ready for users only after both pools have a working withdrawal path.

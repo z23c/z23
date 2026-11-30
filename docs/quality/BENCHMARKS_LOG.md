@@ -42,7 +42,7 @@ Format: `date | commit | benchmark | value | how measured / notes`
 The two dominant per-block consensus-VERIFY costs, timed in isolation with
 the mandated monotonic clock (`clock_now_monotonic_ns`; `gettimeofday` is
 banned). `make bench-crypto-verify` appends `ns/op` rows to
-`docs/bench-history.csv`; `make bench-regress` (run in `make ci`) fails if a
+`build/bench-history.csv`; `make bench-regress` (run in `make ci`) fails if a
 new run is >20% slower than the prior recorded run for that primitive (ns/op
 is lower-is-better). The numbers are **HOST-RELATIVE** — re-baseline on your
 host. The benchmark is protected against going hollow-fast by the
@@ -72,11 +72,16 @@ stay ahead — hard fail on a lost lead; primitives behind Rust, e.g. Groth16
 today, print a loud `BEHIND RUST — optimize` line but do not fail). Hollow-fast
 is forbidden by the `crypto_perf_selftest` test group + in-harness teeth. We
 beat Rust on Equihash verify, ECDSA verify, and BLAKE2b; the
-elliptic-curve/pairing/Groth16 stack, ed25519, and SHA256 (no SHA-NI) are the
+elliptic-curve/pairing/Groth16 stack, ed25519, and SHA256 were the
 tracked optimize targets. Run `make check-crypto-perf` for the current
 per-primitive standing.
 
 ### Shipped flags vs host flags — what the shipped binary leaves on the table
+
+The comparison below is a historical measurement, not a current-candidate
+qualification. Current SHA-256 uses a runtime-checked SHA-NI implementation
+with a per-function target attribute (`core/modules/crypto/src/sha256.c`);
+it is not gated by `__SHA__`.
 
 Two builds of the same commit, benched on the same host: the shipped default
 (`-march=x86-64-v3` — AVX2/FMA/BMI2, **SHA-NI and AVX-512 compiled out**) and
@@ -102,13 +107,8 @@ contention, not instruction set.
 | BLAKE2b-512 (1 KiB) | 908.2 ns | 888.8 ns | 0.98 |
 | Groth16 output verify | 6,399,453 ns | 6,987,349 ns | **1.09 (slower)** |
 
-**SHA-256 is the only instruction-set path worth compiling in — it is not the
-first of several, it is the only one.** SHA-NI is guarded by `#ifdef __SHA__`
-(`core/modules/crypto/src/sha256.c`), which `-march=x86-64-v3` does not define, so the
-shipped binary runs the portable transform on a CPU that has the instruction.
-That is a real 4.1x left on the table, and it is worth a targeted fix — a
-per-file `-msha` on `sha256.c` plus the runtime CPUID self-test that already
-exists there, not a global flag change.
+The measured SHA-256 gap described the then-current builds. The runtime
+dispatch above supersedes the old suggestion to add a per-file `-msha` flag.
 
 A global `ZCL_NATIVE=1` would be a **net loss on the consensus path**:
 everything else is flat (within ±2%) or regresses, and the whole BLS12-381

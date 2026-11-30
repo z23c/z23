@@ -33,16 +33,18 @@ Ready:
 - preflight up to its fixed `isolation_unqualified` refusal;
 - every identity and custody refusal in section 9.
 
-Blocked. These steps stay cold until the slices land:
+Blocked. These steps stay cold until their remaining implementation and
+qualification work is complete:
 
 - **B1. No launch request mode.** The launcher has no request/receipt mode;
   it only runs `preflight` and `pins-encode`. The live request (Q4) and every
   RED fixture that needs a compile wait for that slice.
-- **B2. No seccomp filter generator.** No generator is in the tree for
-  `/etc/z23verify/fixed_result.seccomp.bpf`. A reviewed filter must be
-  supplied and pinned.
-- **B3. No image builders.** Section 5 gives manual recipes for the
-  source, tool and check images.
+- **B2. Seccomp filter.** A generator exists in
+  `tools/verify/fixed_result_seccomp.c`; the reviewed filter still must be
+  installed and pinned.
+- **B3. Images.** Builder code exists in `tools/verify/fixed_result_image_main.c`;
+  source, tool and check images still require root installation and
+  qualification. See [verifier images](verifier-images.md).
 - **B4. Receiver HIT command.** The developer-UID receiver HIT (Q6) uses the
   receiver slice's `zcc` lookup. Its exact command belongs to that slice.
 

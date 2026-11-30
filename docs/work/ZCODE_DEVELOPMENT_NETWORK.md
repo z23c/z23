@@ -6,7 +6,7 @@
 > [`FORWARD_PLAN.md`](./FORWARD_PLAN.md).
 
 Status: active implementation contract. This document supersedes
-the payout-first tail of [`ZCODE_PLAN.md`](./ZCODE_PLAN.md). The package-hosting
+the payout-first tail of the [historical package-hosting plan](https://github.com/z23c/z23/blob/901fb265fd4b7b3b86d91dd3537f7bb9238614d3/docs/work/ZCODE_PLAN.md). The package-hosting
 work remains the foundation; its old slice numbers are no longer the execution
 order.
 
@@ -494,7 +494,8 @@ requester's local policy, and sends the already-frozen work frame. `remote_peer`
 is only an optional hint; an unavailable package store, peer, or capability
 leaves the request durably pending and preserves the local action. Adapter
 invocation and fixed review execution remain separate missing stages. Explicit
-lane acceptance is live through `zcode accept`; an accepted PROVEN lane can now
+lane acceptance uses `zcode accept` for CANDIDATE and `zcode work accept` for
+human PROVEN acceptance; an accepted PROVEN lane can now
 be planned and committed through the offline-signed publish workflow.
 
 `zcode evidence` re-reads every canonical receipt from CAS, rechecks task,
@@ -608,7 +609,8 @@ never replace roots.
 
 The local transition chain is live: `zcode improve` admits FRONTIER,
 `zcode accept --lane=CANDIDATE` applies the fast compile/test bar, and
-`zcode accept --lane=PROVEN` applies the full policy. The missing portion is
+`zcode work accept` handles human PROVEN acceptance. The expert `zcode accept`
+route refuses PROVEN. The missing portion is
 the fixed multi-node restart/disruption/chaos action set and automatic
 failure-to-task conversion; no current command claims that evidence exists.
 

@@ -1,16 +1,14 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: dev.agent.ticketkey — compute the commuting-ticket key of one
- *          test group at one tip, exactly as docs/archive/COMMUTING_TICKETS.md
- *          specifies, so a push that leaves a group's inputs untouched keeps
- *          that group's ticket valid.
+ *          test group at one tip. This heuristic is not an admission receipt;
+ *          see docs/agent/TRAIN_PROTOCOL.md.
  *
  * ── CONTRACT (this file is the whole implementation) ──────────────────────
  *
- * WHY. The push-hook proof is keyed by (commit, base), so any base move
- * invalidates every group's proof even when the move touched nothing that
- * group reads. A ticket keyed by the group's input closure instead survives
- * every push that leaves the closure alone, and only the groups whose
- * closure intersects the diff are re-proved.
+ * SCOPE. The key summarizes the inputs listed below. It omits system
+ * headers and hashes vendor headers by path only. It does not prove the
+ * complete build/test input closure or authorize proof reuse; receiver
+ * policy and qualified evidence decide admission.
  *
  * INPUT (zcl.agent_ticketkey_input.v1)
  *   group    required string. Test group name, e.g. "devagent_situation".

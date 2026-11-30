@@ -2,8 +2,7 @@
 
 Working plan for `docs/adr/0003-os-substrate-verdict.md`. That ADR is the
 decision record (no OS, no scheduler, build the missing organs in-tree,
-FreeBSD/OpenBSD-sourced where they fit); this doc is the file-level
-inventory and the ordered checklist for actually doing it. All file:line
+FreeBSD/OpenBSD-sourced where they fit); this doc records a historical file-level inventory and proposed checklist. All file:line
 citations below were verified by reading the cited file at the time this
 plan was written — re-verify before acting, per the repo-wide rule that
 prose rots and code is authoritative.
@@ -15,6 +14,11 @@ First step: a minimal image that boots in a VM, syncs, and hashes the same
 on two builds. The inventory and rungs below are unchanged.
 
 ---
+
+Current source has since implemented `os_proc` and sandbox interfaces; inspect
+`platform/modules/platform/include/platform/os_proc.h` and
+`platform/modules/platform/include/platform/os_sandbox.h` for the present
+contracts. Proposed lanes and old file inventories below are not current status.
 
 ## §1 Rung 0 — "no shell-outs"
 
@@ -75,15 +79,10 @@ rather than a second parallel implementation.
   a trustworthy `waitpid()` return until it is the *sole* installer of the
   `SIGCHLD` disposition.
 
-**`core/modules/net` `http_post_json`** — OpenSSL is already linked (the node's own
-HTTPS server), so a direct TLS POST replaces site 1's `curl` shell-out for
-clearnet webhook URLs. **`.onion` webhook URLs are honestly out of scope**:
-the embedded Tor fork is dynhost — **inbound**-request-only
-(`core/modules/net/include/net/tor_integration.h`'s own architecture comment: "Tor is
-compiled into z23 ... routes `.onion` requests directly into our
-process via C function calls" — there is no outbound-stream API in that
-header or in `vendor/tor_stub.c`). An outbound Tor SOCKS/stream client would
-be new scope, not a Rung-0 deliverable.
+**Historical HTTP proposal.** The original plan excluded onion webhooks
+because it did not identify an outbound stream API. The current tree has
+`core/modules/net/include/net/onion_stream.h`; its existence alone does
+not qualify a webhook route or its policy.
 
 ### The gate: `check-no-shell-out`
 
@@ -100,9 +99,9 @@ in-process re-exec, not a shell-out to be replaced).
 
 ---
 
-## §2 Rung 1 — `os_proc` introspection shim
+## §2 Rung 1 — historical `os_proc` introspection proposal
 
-### API (new: `platform/modules/platform/include/platform/os_proc.h`)
+### Historical API sketch
 
 ```
 int64_t os_proc_rss_bytes(void);
@@ -175,9 +174,9 @@ exceptions in `postmortem.c`).
 
 ---
 
-## §3 Rung 2 — sandbox façade (DESIGN ONLY, no implementation in this lane)
+## §3 Rung 2 — historical sandbox façade proposal
 
-### API (new: `platform/modules/platform/include/platform/os_sandbox.h`)
+### Historical API sketch
 
 ```
 enum os_sandbox_profile { SANDBOX_NODE_STEADY_STATE, SANDBOX_HOTSWAP_LOADER, SANDBOX_CLI };

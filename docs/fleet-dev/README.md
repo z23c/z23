@@ -73,10 +73,13 @@ line, `peek` is `tail`, `pull` and `push` are the patch line, `wait` is
 `z23-watch`, `landlog` is `dev land status`, and `capsule` and `board` are
 the work-room board.
 
-Not yet native: `z23 work list|show|submit` (the board or
-`docs/work/cards.jsonl`); `z23-capsule-facts` checks card fields; lanes
-across machines are plain git through `z23-fx`; remote edit is patch apply;
-a detached job waits on `z23-watch`.
+`z23 work list` and `z23 work show` read owner-signed cards held by the
+target node; cards not yet fetched are absent. Submission still uses the board
+and bundle handoff in [CONTRIBUTING.md](../../.github/CONTRIBUTING.md).
+Other fallbacks: a card validator (agent
+`z23-capsule-facts` checks the fields); one command listing lanes across
+machines (plain git through `z23-fx`); remote file edit (patch apply); waiting
+on a detached remote job (`z23-watch`).
 
 ## Not migrated
 

@@ -165,6 +165,67 @@ static int test_wiki_page_and_doc_dispatch(void)
     return failures;
 }
 
+static int test_docs_search(void)
+{
+    int failures = 0;
+    TEST("docs search renders results and distinguishes incomplete empty search") {
+        const char *found =
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.docs_search.v1\",\"data\":{"
+            "\"matches\":[{\"page\":\"node/SYNC.md\",\"title\":\"Sync guide\","
+            "\"read\":{\"command\":\"discover.read\",\"input\":{\"page\":\"node/SYNC.md\",\"offset\":3072}}}],"
+            "\"count\":1,\"indexed\":3,\"partial\":false,\"scope\":\"docs\"}}";
+        const char *partial =
+            "{\"data_schema\":\"zcl.docs_search.v1\",\"data\":{"
+            "\"matches\":[],\"partial\":true}}";
+        const char *empty =
+            "{\"data_schema\":\"zcl.docs_search.v1\",\"data\":{"
+            "\"matches\":[],\"partial\":false}}";
+        const char *custom =
+            "{\"data_schema\":\"zcl.docs_search.v1\",\"data\":{"
+            "\"matches\":[{\"page\":\"a.md\",\"title\":\"A\",\"read\":{"
+            "\"input\":{\"page\":\"a.md\",\"docsdir\":\"/custom root\"}}}],\"partial\":false}}";
+        const char *unsafe =
+            "{\"data_schema\":\"zcl.docs_search.v1\",\"data\":{"
+            "\"matches\":[{\"page\":\"bad\\u001b[31m\",\"title\":\"T\"}],\"partial\":false}}";
+        struct zcl_cli_render_env e = wk_env(true, 80);
+        struct zcl_cli_render_env off = wk_env(false, 80);
+        struct json_value root;
+        char out[4096];
+        ASSERT(json_read(&root, found, strlen(found)));
+        ASSERT(zcl_cli_render_wiki(&root, &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "node/SYNC.md") && strstr(out, "Sync guide"));
+        ASSERT(strstr(out, "offset: 3072") != NULL);
+        ASSERT(strstr(out, "--offset=OFFSET") != NULL);
+        ASSERT(strstr(out, "Read: z23 discover read PAGE") != NULL);
+        ASSERT(zcl_cli_render_wiki(&root, &off, out, sizeof(out)) == 0);
+        ASSERT(zcl_cli_render_wiki(&root, &e, out, 20) == 0);
+        json_free(&root);
+        ASSERT(json_read(&root, partial, strlen(partial)));
+        ASSERT(zcl_cli_render_wiki(&root, &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "Partial search") && strstr(out, "scanned pages"));
+        json_free(&root);
+        ASSERT(json_read(&root, empty, strlen(empty)));
+        ASSERT(zcl_cli_render_wiki(&root, &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "No matching pages") && !strstr(out, "Partial search"));
+        json_free(&root);
+        ASSERT(json_read(&root, custom, strlen(custom)));
+        ASSERT(zcl_cli_render_wiki(&root, &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "Read: z23 discover read PAGE --docsdir=ROOT") != NULL);
+        ASSERT(strstr(out, "/custom root") == NULL);
+        json_free(&root);
+        ASSERT(json_read(&root, unsafe, strlen(unsafe)));
+        ASSERT(zcl_cli_render_wiki(&root, &e, out, sizeof(out)) == 0);
+        json_free(&root);
+        ASSERT(zcl_cli_render_doc(found, strlen(found), "discover.docs", &e,
+                                  out, sizeof(out)) > 0);
+        ASSERT(zcl_cli_render_doc(found, strlen(found), "discover.docs", &off,
+                                  out, sizeof(out)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── contract against the built binary ─────────────────────────────── */
 
 #define WK_BIN "build/bin/z23-dev"
@@ -277,6 +338,7 @@ int cli_render_wiki_cases(void)
     failures += test_wiki_node_refusals();
     failures += test_wiki_continuations();
     failures += test_wiki_page_and_doc_dispatch();
+    failures += test_docs_search();
     if (access(WK_BIN, X_OK) == 0)
         failures += test_pipe_contract() + test_json_overrides_forced_human() +
                     test_forced_human();

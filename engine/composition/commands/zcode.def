@@ -1,9 +1,6 @@
-/* ZCODE — decentralized C23 source-package hosting (docs/work/ZCODE_PLAN.md).
- * This branch is the typed surface for the LOCAL publication half (slice 3):
- * plan/commit publication into the content-addressed store plus local
- * search/show over the rebuildable index projection. No P2P gossip, no
- * reward credit, no install/build/execution of published content — later
- * slices own those.
+/* ZCODE — C23 source packages and development work.
+ * Each leaf declares its current availability, authority and inputs.
+ * Hosting and reward boundaries: docs/commons/P2P_SOURCE_HOSTING.md.
  *
  * THE INVARIANT OF THIS BRANCH: the CAS bytes under <datadir>/zcode are the
  * only package truth. Handlers call contexts/commons/modules/vcs (package_publish / package_index

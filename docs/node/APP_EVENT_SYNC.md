@@ -91,8 +91,7 @@ Said here rather than implied by silence:
   asker's frontier event did is behind that frontier and will not be offered
   again. Two nodes that pull each other from empty converge; a node that
   joins mid-history and then advances its frontier can be left with a gap.
-  Closing that needs the inventory/get exchange
-  (`docs/work/LLM-C23-APP-PLATFORM-CHECKLIST.md`) — offer ids, ask for the
+  Closing that needs an inventory/get exchange — offer ids, ask for the
   missing ones — which this build does not have.
 - **No topic policy inside the node.** The byte budget for a topic is read
   from the checkout's `app.def`, so the scope can only be compiled where a

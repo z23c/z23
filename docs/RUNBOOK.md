@@ -167,17 +167,14 @@ du -sh ~/.zclassic-c23/*
 build/bin/z23 dumpstate disk_monitor
 ```
 
-**Fix:**
-1. Prune old debug logs: `rm -f ~/.zclassic-c23/debug.log.old*`
-2. Remove stale peer data: `rm -f ~/.zclassic-c23/peers.dat.bak`
-3. If the WAL is bloated (>100MB), force checkpoint:
-   ```bash
-   sqlite3 ~/.zclassic-c23/node.db 'PRAGMA wal_checkpoint(TRUNCATE);'
-   ```
-4. If block files consume >5GB and you don't need full history, enable block pruning (`engine/services/src/block_pruning_service.c`).
-5. Move datadir to larger volume: stop node, `mv ~/.zclassic-c23 /mnt/bigger/`, symlink or use `-datadir=`.
+**Recovery:** Retire verified disposable output outside the canonical datadir
+under the host storage policy. Keep new builds and imports from consuming the
+remaining reserve. Let the node own its database checkpoints.
 
-**Prevention:** Set `ZCL_WAL_MAX_BYTES=104857600` (100MB cap, auto-checkpoint). Monitor `zcl_disk_free_bytes` in Grafana with alert at 1GB.
+Manual checkpoints, pruning, file deletion or relocation inside a canonical
+datadir require an explicit operator recovery plan and copy-first proof.
+Preserve the original database and SQLite sidecars. See
+[the authority boundary](../AGENTS.md#authority-and-safety).
 
 ---
 
@@ -364,14 +361,10 @@ build/bin/z23 core wallet rescan
 build/bin/z23 core wallet rescan-witnesses
 ```
 
-Encrypted backups (`*.sqlite.enc`) are handled in place — set
-`WALLET_BACKUP_PASSWORD` (or pass `"password"` in the input) and restore the
-`.enc` file directly. To get a readable copy instead:
-
-```bash
-build/bin/z23 core wallet backup decrypt \
-  --input='{"from":"...enc","to":"/tmp/wb.sqlite","confirm":true}'
-```
+Restore encrypted backups (`*.sqlite.enc`) directly with
+`WALLET_BACKUP_PASSWORD` supplied privately. If a
+plaintext copy is necessary, use `core wallet backup decrypt` with an
+operator-protected destination: the output contains wallet keys in cleartext.
 
 **Read the report, don't skim it.** `collision_policy` is `keep-existing`: a
 row whose primary key is already in the target is never overwritten, and is
@@ -409,10 +402,10 @@ build/bin/z23 core consensus integrity
      ```bash
      build/bin/z23 getpeerinfo
      ```
-3. If stuck on a dead fork (no peers agree), use the native RPC client
-   (`build/bin/z23 invalidateblock "BLOCK_HASH"` /
-   `build/bin/z23 reconsiderblock "BLOCK_HASH"`) to drop a stale fork.
-   Replace `BLOCK_HASH` with the block's actual hash.
+3. If peers disagree about a fork, retain the diagnostic evidence and escalate
+   the consensus risk. `invalidateblock` and `reconsiderblock` change chain
+   state; they are not routine sync repairs. Qualify any proposed recovery on
+   an isolated datadir before an explicitly authorized production action.
 4. If a resync is necessary, use a separate, empty datadir and verify the
    resulting chain tip against an independent node. Preserve the original
    datadir and its SQLite sidecars. Block files and chain snapshots cannot
@@ -513,8 +506,7 @@ Sprout has no header commitment and bottoms out at the operator's own
 
 **Copy-prove first — never live surgery.** Prove the cure on a throwaway
 copy and gate on H\* climbing past the wedge height (both blockers absent,
-exact tip-hash parity vs `zclassicd`) before ever pointing the importer at a
-canonical datadir:
+exact tip-hash parity vs `zclassicd`) before considering any operator-controlled cutover:
 ```bash
 tools/scripts/import-copy-prove.sh --src="$HOME/.zclassic-c23" \
   --chainstate-src="$HOME/.zclassic/chainstate"
@@ -807,7 +799,7 @@ What it does not hide: the first onion peer learns that this node originated
 the transaction; a resend to a second peer lets the two peers correlate that
 both saw it from the same origin; an observer of both this node's Tor circuits
 and the network can correlate the push with the first appearance. See
-[the experiment](experiments/2026-10-31-wallet-private-relay.md).
+[the experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-10-31-wallet-private-relay.md).
 
 ## RPC 429 (Rate Limited)
 
@@ -960,11 +952,11 @@ journalctl --user -u z23-node --since "5 min ago" --no-pager
 
 | Error | Fix |
 |-------|-----|
-| `database is locked` | Another instance is running. `pgrep z23`. Kill stale process. |
-| `block index corrupt` | `EV_BLOCK_INDEX_CORRUPT`. Delete and rebuild: `rm ~/.zclassic-c23/block_index.bin{,.sha3}; systemctl --user restart z23-node` |
+| `database is locked` | Identify the process holding the exact datadir and verify its ownership and service identity before any action. |
+| `block index corrupt` | Preserve the datadir and diagnostic evidence. Investigate on an isolated copy; canonical removal or reindex requires explicit authority. |
 | `node.db corrupt` | Preserve the database and its WAL and SHM files. If diagnostics identify damage confined to peer observation history, follow the copy-first procedure above. For other damage, use an isolated recovery copy and verify wallet data before authorizing replacement. |
 | `schema version mismatch` | Check the recorded schema version and use a compatible binary. Preserve the datadir while investigating the mismatch. |
-| `permission denied` | `chmod 700 ~/.zclassic-c23; chown -R $USER ~/.zclassic-c23` |
+| `permission denied` | Inspect the exact path, owner and intended service identity before correcting permissions. |
 | `address already in use` | Port conflict. `ss -tlnp | grep 8033`. Change with `-port=` or stop conflicting service. |
 
 **Prevention:** Don't run multiple instances against the same datadir. Use `-datadir=` for test instances.

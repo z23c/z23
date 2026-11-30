@@ -71,9 +71,10 @@ label, and any trailing data.
 
 - `anchor_publish {"file":path | "digest":hex, "hash_type":"sha3"|"sha2",
   "label":"name@version"}` — build the ZANC OP_RETURN. With a wallet loaded it
-  composes and broadcasts a tx carrying it (via the same base-tx compose path
-  as ZNAM register); with no wallet it returns `op_return_hex` for manual
-  inclusion. `hash_type` defaults to `sha3`.
+  can compose and broadcast a fee-paying transaction when the mempool is also
+  available; obtain explicit owner authorization before a spend. Otherwise it
+  returns inert `op_return_hex` for manual inclusion; that output is not an
+  on-chain anchor. `hash_type` defaults to `sha3`.
 - `anchor_verify {"file":path | "digest":hex [, "hash_type":...]}` — recompute
   the file's SHA-256 and SHA3-256 (or take a digest), look each up, and report
   `anchored` with `txid`/`height`/`confirmations` per match.

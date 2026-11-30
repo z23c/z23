@@ -20,7 +20,7 @@ application. Everything on this page is one pass through that journey.
 | Prove it headless | `make myapp-selftest` | [Run it](#run-it) |
 | Change something, see it again | edit, then `make myapp` | [Edit and see](#edit-and-see) |
 | Ship a `.app` | `make myapp-app` | [Ship it](#ship-it) |
-| Prove the `.app` reproduces | `tools/lint/lintc/gate_app_bundle_reproducible.c --bin …` | [Ship it](#ship-it) |
+| Prove the `.app` reproduces | `build/bin/z23-lint check-app-bundle-reproducible --bin …` | [Ship it](#ship-it) |
 
 Commands are written `myapp`; substitute the name you chose.
 
@@ -56,20 +56,9 @@ make doctor
 
 `make setup` is idempotent: it arms the in-tree git hooks, writes
 `compile_commands.json`, and creates the gitignored caches. `make doctor` names
-anything this host is still missing with the exact line that installs it. A
-second checkout of the same repository (a worktree) needs its gitignored
-`vendor/` archives copied in before it can link — `tools/dev/worktree_init.c`
-does that and tells you what is still missing; see
-[Troubleshooting](#troubleshooting).
-
-One honest cost lands here, before your first goal on a from-empty clone: the
-build checks for the vendored archives under `vendor/lib/` and, missing them,
-builds them from pinned sources before doing anything else. Your GUI app links
-none of it — only Cocoa — but today's parse asks for it all the same, so the
-first command on a new clone pays a one-time minutes-scale vendor build. Copy a
-primed checkout's `vendor/` in first and the whole journey below is
-seconds-scale instead; that is what `tools/dev/worktree_init.c` does for a
-worktree.
+missing prerequisites. A fresh clone may build pinned vendor libraries before
+reaching the GUI target. Worktrees use the [native lane preparation procedure](../dev/DEVELOPING.md#1-orient);
+prepare them from the existing checkout rather than copying build outputs.
 
 ## Scaffold it
 
@@ -177,7 +166,8 @@ Two runs of the bundler over the same binary must produce byte-identical
 trees, signature included:
 
 ```bash
-tools/lint/lintc/gate_app_bundle_reproducible.c --bin build/bin/myapp \
+make build/bin/z23-lint
+build/bin/z23-lint check-app-bundle-reproducible --bin build/bin/myapp \
     --probe-args '--frames=12 --quiet' --probe-expect 'selftest: OK frames=12'
 ```
 
@@ -251,13 +241,10 @@ targets in the lean set.
 **A second checkout fails to link, or `make` restarts itself complaining about
 missing `vendor/lib`.** Git carries only `vendor/lib/libsecp256k1.a`; every
 other archive and the generated OpenSSL/zlib headers under `vendor/include/`
-are build products of `make vendor`. In a fresh worktree run
-`tools/dev/worktree_init.c`, which copies the archives from the checkout
-that built them and names anything still missing; failing that,
-`cp -a <primed-checkout>/vendor/include vendor/` and
-`cp -a <primed-checkout>/vendor/lib vendor/`, or `make vendor` to build from
-pinned sources. GUI apps themselves need no vendor archive — they link against
-Cocoa — but the parse that reaches them checks.
+are build products of `make vendor`. For a standalone clone, build them with
+`make vendor`. For a worktree, follow [native lane preparation](../dev/DEVELOPING.md#1-orient)
+from its owning checkout. GUI apps link Cocoa, but the Makefile also checks
+for the shared build prerequisites.
 
 **Test runs die with a stack-size error, or ASan aborts at startup.** The test
 runners set a large *finite* stack (1 GiB) rather than `ulimit -s unlimited`,

@@ -78,6 +78,9 @@ grant into a prompt, a mail or a wiki page. Detail:
 
 Mail is a local, append-only, cursor-based log under the owner-private state
 root. It never waits and touches no network itself.
+A post records local intent; export eligibility is not peer delivery or acknowledgement.
+Use `dev agent mail ack <cursor>` to persist the consumed cursor; inspect
+`discover describe dev.agent.mail` for exact-read inputs and the current schema.
 `fleet steer send` reports `recipient_presence` as `fresh`, `stale` or
 `none`. Optional `require_ready=true` refuses non-fresh recipients per item;
 without it, sending keeps the ordinary append behavior.
@@ -186,9 +189,9 @@ existing counts; a late result still counts, and reassignment requires a
 confirmed stop. These observations do not cancel work or prove remote state.
 <!-- claim: symbol-present fmc_observation_emit tools/command/native_fleet_steer.c # full-brief stale observations -->
 
-**Landing convention.** Make a signed commit in a sanctioned lane. Publish a
-lane ref. Post to the lander the tip, the base, and your gate verdict lines,
-copied literally. Report format: [LANE_REPORT.md](LANE_REPORT.md). Queue and
+**Landing convention.** Make a signed commit in a sanctioned lane and submit
+through native `dev land`. Retain the tip, base and literal gate verdicts in
+the existing task evidence. Report format: [handoff](../dev/DEVELOPING.md#handoff). Queue and
 proof rules: [TRAIN_PROTOCOL.md](TRAIN_PROTOCOL.md). A board post or a worker
 name never replaces a native proof receipt.
 
@@ -241,10 +244,10 @@ This scope is not a promise of private inter-fleet communication. See
 
 **Still unfinished:**
 
-- [ZRC 0012](../zrc/0012-fleet-boards-scopes-anchored-identity-inter-fleet-rooms.md):
+- [ZRC 0012](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0012-fleet-boards-scopes-anchored-identity-inter-fleet-rooms.md):
   private inter-fleet rooms; the proposal also describes fleet-scope and
   identity work already partially implemented. Status: draft.
-- [ZRC 0009](../zrc/0009-private-fleet-on-a-public-network.md): a private
+- [ZRC 0009](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/zrc/0009-private-fleet-on-a-public-network.md): a private
   fleet on a public network. Status: draft.
 
 There is no private inter-fleet channel. Do not send anything to another fleet

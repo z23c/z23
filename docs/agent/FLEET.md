@@ -135,7 +135,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
 Through a command-scoped forwarding carrier to the peer's loopback sshd, add
 `-o "ProxyCommand=ssh <same options> -W 127.0.0.1:22 <host-alias>"`. A directed-pair
 check of one fleet passed on 2026-10-15; that record is historical:
-[`experiments/FLEET_SHELL_ROUTES_2026-10-15.md`](../experiments/FLEET_SHELL_ROUTES_2026-10-15.md).
+[`experiments/FLEET_SHELL_ROUTES_2026-10-15.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/FLEET_SHELL_ROUTES_2026-10-15.md).
 
 Native confined terminal over a paired node:
 
@@ -153,7 +153,7 @@ For a machine with only the device-host receiver, `z23 ops mesh terminal
 serve` and `connect` give a confined shell over the tunnel, authenticated by a
 separate 0600 terminal key. See [`agent/FLEET_JOIN.md`](FLEET_JOIN.md)
 for flags, refusal codes and the audit line. The terminal contract inventory
-is [`experiments/FLEET_TERMINAL_CONTRACT.md`](../experiments/FLEET_TERMINAL_CONTRACT.md).
+is [`experiments/FLEET_TERMINAL_CONTRACT.md`](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/FLEET_TERMINAL_CONTRACT.md).
 
 ## Health and vitals
 
@@ -273,7 +273,9 @@ It is a report, not a gate.
 
 The result also carries a `screen`: one ASCII line per objective with a 20-cell
 bar toward its target, `value/target` and `met`, `UNMET` or `unmeasured(<reason>)`,
-then `lab: met N of M, unmeasured K`. The result's `next` names the one objective to work on: the measured unmet PRODUCT row with the largest gap, and only when no measured product row is unmet, the lab row with the largest gap (`(value - target) / max(|target|, 1)` for `min`, `(target - value) / max(|target|, 1)` for `max`; ties go to catalog order, unmeasured rows are skipped, and `next` is null when every measured row is met), and the screen closes on it as `next: <id>  <value> vs <target> <unit> - <why>`. The wall gauges read the newest COMPLETED proof
+then `lab: met N of M, unmeasured K`. The result's `next` names the objective selected by the native ranking.
+Use `z23-dev fleet objectives brief` for the current choice and reason.
+The wall gauges read the newest COMPLETED proof
 attempt (the `phases.txt` in its logs directory has the `dimension_lint_and_test` row): lint from the
 lint log, test from the test log (the two run concurrently inside one dimension),
 `proof_wall_s` from the final cumulative. `commits_landed_today` and the git gauges

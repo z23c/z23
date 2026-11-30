@@ -157,7 +157,7 @@ height. Anchor membership is checked independently on both paths.
   404. `-bind=::1` is refused while Tor runs because the onion service forwards
   to 127.0.0.1. The public status, `/api/v1/bootstrap` and `/api/refold` carry
   no datadir, marker, bundle, loader or snapshot path. Tor is unchanged: the onion service forwards to the loopback P2P port
-  and outbound P2P keeps its SOCKS route. `make t-fast ONLY=private_listeners`
+  and outbound onion P2P uses dynhost streams. `make t-fast ONLY=private_listeners`
   starts a node and reads its listening sockets from `/proc/net/tcp` and
   `tcp6`. Nodes started without the option bind as before.
 - **Bind address:** `-bind=<address>` takes one literal IPv4 or IPv6 address
@@ -218,7 +218,7 @@ height. Anchor membership is checked independently on both paths.
 - **Live-data discipline:** consensus-adjacent fixes are proven on a datadir
   copy before deployment. The isolated node harness refuses live datadirs and
   live ports and runs on throwaway `/tmp/zcl23-*` state.
-- **Release integrity:** `tools/dev/release_containment.c` (`--verify <archive.tar.gz>`) checks an
+- **Release integrity:** `build/bin/release --verify <archive.tar.gz>` (built with `make build/bin/release`) checks an
   existing archive's SHA3-256 manifest, detached GPG (OpenPGP) signature, and
   archive structure. It reports local artifact verification, not stable release
   verification. Every build/package/sign/publish invocation, including

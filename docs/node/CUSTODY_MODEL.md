@@ -284,14 +284,16 @@ raw keys. Undecryptable loaded rows are skipped with a counted warning
 (`g_read_keys_corrupt_rows`). A plaintext wallet is always "unlocked".
 
 **What locking does to memory.** An encrypted wallet that is locked, by
-`walletlock`, by the unlock timeout, or by a refused unlock or timeout, holds
-no secret in RAM. `wallet_lock_lock` cleanses the transparent private keys, the
+`walletlock`, by the unlock timeout, or by a refused unlock or timeout,
+clears spending keys from its managed key stores. `wallet_lock_lock` cleanses
+the transparent private keys, the
 HD master key, the Sapling seed, the Sapling master key and every Sapling
 spending key (`sapling_keystore_wipe_secrets`). Transparent entries stay in the
 keystore by key id and public key, marked sealed: the wallet still recognises its
 own outputs, and `keystore_get_key` never returns a private key for them. It keeps each shielded entry's
 incoming viewing key, full viewing key, diversifier and `pk_d`, and the address
-list. A locked wallet therefore still finds incoming shielded notes and computes
+list. Viewing material remains privacy-sensitive. A locked wallet still finds
+incoming shielded notes and computes
 their nullifiers from the full viewing key, and `z_listaddresses` still answers.
 Unlock restores the seed and each spending key into the entry that already
 exists, matched by incoming viewing key, so any number of lock and unlock cycles

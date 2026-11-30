@@ -2,11 +2,9 @@
 
 # Specifications
 
-Normative formats and protocols: the C23 Commons package format, the power
-node contract, the shared-focus protocol, the sovereign identity layer and
-the database schema. Code that reads or writes these formats follows the
-specification here; a change to a format changes its specification in the
-same commit.
+Formats and protocols, including design proposals. Each page's status
+distinguishes current contracts from drafts; a draft does not establish runtime
+behavior. Change an implemented format and its specification together.
 
 Commands: `discover.wiki`, `discover.read`
 
@@ -15,10 +13,12 @@ Commands: `discover.wiki`, `discover.read`
 
 ## Also in this directory
 
+- [`c23-package-format.md`](./c23-package-format.md): C23 package format
+
 - [`TRANSACTION_API.md`](./TRANSACTION_API.md): Z23 transaction API
 - [`TUNNEL_PQ_FORWARD_SECRECY.md`](./TUNNEL_PQ_FORWARD_SECRECY.md): Forward secrecy for native tunnels
 - [`power-node-contract.md`](./power-node-contract.md): Power-Node Architecture Contract
 - [`schema.sql`](./schema.sql): ZClassic C23 node database schema, a reference dump that is never read at runtime
 - [`shared-focus-protocol.md`](./shared-focus-protocol.md): Shared focus protocol
-- [`short-video-network.md`](./short-video-network.md): Clips, a peer-to-peer short-video network (design)
+- [`short-video-network.md`](./short-video-network.md): retained Clips codecs and rating decisions; network proposal retired
 - [`sovereign-identity-layer.md`](./sovereign-identity-layer.md): Sovereign Identity Layer — chain-anchored master keys (Design)

@@ -729,7 +729,7 @@ and fleet operations still require device qualification. Chat and voice
 require the paired laptop host. Background operation and
 hardware-backed wallet custody are not qualified.
 
-The [isolated shielded transaction experiment](../../docs/experiments/2026-10-28-pixel-shielded-api.md)
+The [isolated shielded transaction experiment](https://github.com/z23c/z23/blob/75b6366834ef81efc79215da8607e754160266d2/docs/experiments/2026-10-28-pixel-shielded-api.md)
 describes the existing regtest API demonstration and its evidence. It is not
 an app setup or a mainnet payment guide.
 
