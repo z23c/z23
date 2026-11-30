@@ -16,7 +16,7 @@ struct task_editor {
     struct zcl_present_window_form_v1 form;
     struct task_editor_save *pending;
     uint64_t selected_id, edit_serial;
-    bool dirty, closing;
+    bool dirty, closing, mutated;
     char observed[ZCL_PRESENT_WINDOW_FORM_VALUE_MAX + 1u];
     enum task_editor_status status;
     char directory[4096], app[256], failure[ZCL_RESULT_MSG_MAX];

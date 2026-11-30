@@ -17,6 +17,7 @@
 struct task_editor_save {
     pthread_t thread;
     atomic_bool completed;
+    bool mutated; /* worker-owned until join */
     enum task_document_action action;
     uint64_t revision, id, serial;
     char directory[4096], app[256], title[TA_TITLE];
@@ -42,6 +43,7 @@ static void *te_write(void *opaque)
     if (job->result.ok)
         job->result = task_document_apply(&store, job->revision, job->action,
             job->id, job->title, &job->saved);
+    if (job->result.ok) job->mutated = job->saved.state.revision != job->revision;
     struct zcl_result closed = package_resident_store_close(&store);
     if (job->result.ok && !closed.ok) job->result = closed;
     /* SQLite work is complete before publication. The owner retains the
@@ -183,6 +185,7 @@ static struct zcl_result te_receive(struct task_editor *editor)
     int rc = pthread_join(job->thread, NULL);
     if (rc) return te_failure(editor, ZCL_ERR(rc, "task-editor: save worker release failed"));
     struct zcl_result result = job->result;
+    editor->mutated |= job->mutated;
     if (result.ok) {
         editor->saved = job->saved;
         if (job->action == TASK_DOCUMENT_ADD) editor->selected_id = job->revision + 1;

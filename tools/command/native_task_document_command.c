@@ -140,7 +140,7 @@ static struct zcl_result ntd_verifier(const struct package_resident_record *reco
 }
 
 static struct zcl_result ntd_task_window(const struct json_value *input,
-    struct package_resident_store *store, struct task_editor *editor)
+    struct package_resident_store *store, struct task_editor *editor, bool *mutated)
 {
     struct package_resident_identity candidate = {0};
     ZCL_CHECK(ntd_candidate(input, &candidate));
@@ -152,18 +152,21 @@ static struct zcl_result ntd_task_window(const struct json_value *input,
     ZCL_CHECK(task_update_open(&update, editor->directory, editor->app, verifier, &candidate));
     ZCL_CHECK(task_update_check_offer(&update));
     if (record.current.package_root[0]) ZCL_CHECK(task_update_refresh(&update));
-    return task_list_window_run_update(editor, &update);
+    struct zcl_result result = task_list_window_run_update(editor, &update);
+    *mutated |= update.mutated;
+    return result;
 }
 
 static struct zcl_result ntd_editor(const struct json_value *input,
-    struct package_resident_store *store, const char *directory, bool new_task, struct task_document *row)
+    struct package_resident_store *store, const char *directory, bool new_task, struct task_document *row, bool *mutated)
 {
     struct task_editor editor = {0};
     ZCL_CHECK(task_editor_open(&editor, directory, store->app));
     if (!new_task && !json_get(input, "task_id")) {
-        ZCL_CHECK(ntd_task_window(input, store, &editor));
-        *row = editor.saved;
-        return ZCL_OK;
+        struct zcl_result result = ntd_task_window(input, store, &editor, mutated);
+        *mutated |= editor.mutated;
+        if (result.ok) *row = editor.saved;
+        return result;
     }
     uint64_t id = 0;
     if (!new_task) {
@@ -174,6 +177,7 @@ static struct zcl_result ntd_editor(const struct json_value *input,
     }
     ZCL_CHECK(task_editor_select(&editor, id));
     struct zcl_result result = task_editor_window_run(&editor);
+    *mutated |= editor.mutated;
     if (result.ok) *row = editor.saved;
     return result;
 }
@@ -191,7 +195,7 @@ static struct zcl_result ntd_change(const struct json_value *input,
     const char *action = ntd_string(input, "action");
     if (!action || strcmp(action, "list") == 0) return task_document_read(store, row);
     if (ntd_interactive(action))
-        return ntd_editor(input, store, directory, strcmp(action, "new") == 0, row);
+        return ntd_editor(input, store, directory, strcmp(action, "new") == 0, row, mutated);
     static const char *const actions[] = { "add", "edit", "complete", "reopen", "delete", "undo" };
     size_t selected = 0;
     while (selected < sizeof(actions)/sizeof(actions[0]) && strcmp(action, actions[selected]) != 0)
@@ -206,7 +210,7 @@ static struct zcl_result ntd_change(const struct json_value *input,
         return ZCL_ERR(-1, "tasks: choose a task ID");
     struct zcl_result result = task_document_apply(store, revision,
         (enum task_document_action)selected, id, ntd_string(input, "title"), row);
-    if (result.ok) *mutated = true;
+    if (result.ok) *mutated = row->state.revision != revision;
     return result;
 }
 
@@ -362,6 +366,8 @@ void zcl_native_handle_task_document(const struct zcl_command_request *request,
             : ntd_render(&reply->data, &row, platform_time_monotonic_us() - began, directory, action);
         if (!rendered) result = ZCL_ERR(-1, "tasks: operation completed but confirmation allocation failed; read status before retrying");
     }
+    /* Preserve the completed operation if later envelope serialization fails. */
+    reply->error.mutated = mutated;
     ntd_source_next(reply, directory, &kept, action, result.ok);
     if (!result.ok) ntd_failure(reply, request->input, directory, offering, mutated, result);
 }

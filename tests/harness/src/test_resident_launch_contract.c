@@ -965,8 +965,11 @@ static bool rlc_task_undo_equal(const struct task_document *actual,
 
 static bool rlc_task_try_keep(struct task_update *update)
 {
-    return task_update_try(update, true, false).ok && rlc_task_wait(update) &&
-        task_update_keep(update).ok && rlc_task_wait(update);
+    update->mutated = false;
+    if (!task_update_try(update, true, false).ok || !rlc_task_wait(update) || !update->mutated)
+        return false;
+    update->mutated = false;
+    return task_update_keep(update).ok && rlc_task_wait(update) && update->mutated;
 }
 
 /* Nanoseconds this thread has spent runnable but waiting for a CPU (field 2
@@ -1250,7 +1253,7 @@ static int rlc_task_return_consent(const struct rlc_task_session *session)
     if (editor_open) { task_list_init(&list, &editor); list.update = session->update; list.updates = true; }
     RLC_CHECK("task journey: previous program requires consent before rollback", editor_open &&
         task_list_action(&list, 1).ok && list.permission == 2 && !session->update->pending &&
-        task_list_action(&list, 0).ok && rlc_task_wait(session->update));
+        task_list_action(&list, 0).ok && rlc_task_wait(session->update) && session->update->mutated);
     if (editor_open) RLC_CHECK("task journey: rollback editor closes", task_editor_finish(&editor).ok);
     return failures;
 }
@@ -1261,7 +1264,7 @@ static int rlc_task_return(const struct rlc_task_session *session)
     RLC_CHECK("task journey: close", task_update_finish(session->update).ok && package_resident_store_close(session->store).ok);
     RLC_CHECK("task journey: reopen exact data plus undo", package_resident_store_open_app(session->store, session->base, "contract/task-journey").ok &&
         task_document_read(session->store, session->document).ok && rlc_task_equal(session->document, session->expected) &&
-        task_update_open(session->update, session->base, session->store->app, session->verifier, NULL).ok && task_update_refresh(session->update).ok && rlc_task_wait(session->update));
+        task_update_open(session->update, session->base, session->store->app, session->verifier, NULL).ok && task_update_refresh(session->update).ok && rlc_task_wait(session->update) && !session->update->mutated);
     failures += rlc_task_return_consent(session);
     struct package_resident_record record;
     RLC_CHECK("task journey: exact prior artifact restored without restoring old data", package_resident_record_read(session->store, &record).ok &&

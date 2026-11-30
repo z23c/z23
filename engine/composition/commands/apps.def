@@ -345,7 +345,7 @@ ZCL_COMMAND_READY_COMMAND(
     "proposal for the open app's Updates page. Both responses distinguish "
     "kept_root from preview_root. It neither runs nor accepts the program; "
     "a changed offer revision refuses, and a new proposal never replaces a "
-    "preview already awaiting consent or Keep.", 0,
+    "preview already awaiting consent or Keep.", ZCL_COMMAND_LARGE_LIST_BUDGET,
     "tasks,edit,save,undo", "zcl.task_document.input.v1", "zcl.task_document.v1",
     "datadir,app,action,expected_revision,task_id,title,preview_root,preview_receipt,preview_program,expected_offer_revision", "action,datadir",
     "z23 app tasks open",

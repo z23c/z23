@@ -220,7 +220,7 @@ static bool td_reload_check(struct zcl_command_reply *stale, const char *directo
     if (ok) ok = td_reload_content(&reply);
     zcl_command_reply_free(&reply); json_free(&input); return ok;
 }
-static bool td_public_call(const struct json_value *input, struct json_value *out)
+static bool td_public_budget_call(const struct json_value *input, struct json_value *out, size_t budget)
 {
     json_set_null(out);
     const struct zcl_command_registry *registry = zcl_command_catalog();
@@ -228,11 +228,110 @@ static bool td_public_call(const struct json_value *input, struct json_value *ou
     if (!spec) return false;
     struct zcl_command_context context = {.registry = registry, .granted_capabilities = ~(uint64_t)0,
         .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
-    char wire[8192]; enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+    char wire[ZCL_COMMAND_LARGE_LIST_BUDGET + 1]; enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
     size_t n = zcl_command_registry_execute_json(registry, spec, &context, input, false,
-        spec->path, "normal", 0, 0, NULL, wire, sizeof(wire), &code);
+        spec->path, "normal", budget, 0, NULL, wire, sizeof(wire), &code);
     return n && n < sizeof(wire) && json_read(out, wire, n);
 }
+static bool td_public_call(const struct json_value *input, struct json_value *out)
+{
+    return td_public_budget_call(input, out, 0);
+}
+
+/* Exercise the real bounded registry serializer after every committed write. */
+static bool td_full_result_call(const char *directory, const char *action,
+    int64_t revision, const char *title, struct json_value *result)
+{
+    struct json_value input = {0}; json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "datadir", directory) &&
+        json_push_kv_str(&input, "app", "local/full-result") &&
+        json_push_kv_str(&input, "action", action);
+    if (title) ok = ok && json_push_kv_str(&input, "title", title) &&
+        json_push_kv_int(&input, "expected_revision", revision);
+    if (ok) ok = td_public_call(&input, result) && json_get_bool(json_get(result, "ok"));
+    json_free(&input);
+    return ok;
+}
+
+static bool td_full_result_rows(const struct json_value *result, int64_t count,
+                                const char *title)
+{
+    const struct json_value *data = json_get(result, "data");
+    const struct json_value *tasks = json_get(data, "tasks");
+    if (json_get_int(json_get(data, "revision")) != count || json_at(tasks, (size_t)count)) return false;
+    for (int64_t i = 0; i < count; ++i) {
+        const struct json_value *task = json_at(tasks, (size_t)i);
+        const char *actual = json_get_str(json_get(task, "title"));
+        if (!actual || strcmp(actual, title) || json_get_int(json_get(task, "id")) != i + 1) return false;
+    }
+    return true;
+}
+
+static bool td_small_budget_result(const struct json_value *result, bool edit,
+                                   bool expected_mutation)
+{
+    const struct json_value *error = json_get(result, "error");
+    const struct json_value *mutated = json_get(error, "mutated");
+    const char *code = json_get_str(json_get(error, "code"));
+    if (json_get_bool(json_get(result, "ok")) || !mutated || mutated->type != JSON_BOOL ||
+        json_get_bool(mutated) != expected_mutation || !code) return false;
+    if (!edit || expected_mutation) return !strcmp(code, "RESPONSE_BUDGET_EXCEEDED");
+    return !strcmp(code, "TASK_SAVE_FAILED") || !strcmp(code, "RESPONSE_BUDGET_EXCEEDED");
+}
+
+static bool td_small_budget(const char *directory, const char *action,
+                            int64_t revision, bool expected_mutation)
+{
+    struct json_value input = {0}, result = {0}; json_set_object(&input);
+    bool edit = strcmp(action, "edit") == 0;
+    bool ok = json_push_kv_str(&input, "datadir", directory) &&
+        json_push_kv_str(&input, "app", "local/full-result") &&
+        json_push_kv_str(&input, "action", action);
+    if (edit) ok = ok && json_push_kv_int(&input, "expected_revision", revision) &&
+        json_push_kv_int(&input, "task_id", 1) && json_push_kv_str(&input, "title", "updated");
+    if (ok) ok = td_public_budget_call(&input, &result, 1024);
+    if (ok) ok = td_small_budget_result(&result, edit, expected_mutation);
+    json_free(&result); json_free(&input);
+    return ok;
+}
+
+static bool td_small_budget_readback(const char *directory)
+{
+    struct json_value result = {0};
+    bool ok = td_full_result_call(directory, "list", 0, NULL, &result);
+    const struct json_value *data = json_get(&result, "data");
+    const struct json_value *first = json_at(json_get(data, "tasks"), 0);
+    const char *title = json_get_str(json_get(first, "title"));
+    ok = ok && json_get_int(json_get(data, "revision")) == TA_MAX_TASKS + 1 &&
+        title && !strcmp(title, "updated");
+    json_free(&result); return ok;
+}
+
+static int td_full_result(const char *directory)
+{
+    int failures = 0;
+    char title[TA_TITLE];
+    memset(title, '"', sizeof(title) - 1); title[sizeof(title) - 1] = 0;
+    bool rows_ok = true;
+    for (int64_t i = 0; rows_ok && i < TA_MAX_TASKS; ++i) {
+        struct json_value result = {0};
+        rows_ok = td_full_result_call(directory, "add", i, title, &result) &&
+             td_full_result_rows(&result, i + 1, title);
+        json_free(&result);
+    }
+    TD_CHECK("full escaped task document serializes every committed add", rows_ok);
+    struct json_value result = {0};
+    rows_ok = rows_ok && td_full_result_call(directory, "list", 0, NULL, &result) &&
+         td_full_result_rows(&result, TA_MAX_TASKS, title);
+    TD_CHECK("full task document survives reopen and serializes", rows_ok);
+    json_free(&result);
+    TD_CHECK("small budget reports completed mutation", rows_ok && td_small_budget(directory, "edit", TA_MAX_TASKS, true));
+    TD_CHECK("small budget read reports no mutation", rows_ok && td_small_budget(directory, "list", 0, false));
+    TD_CHECK("stale edit reports no mutation", rows_ok && td_small_budget(directory, "edit", TA_MAX_TASKS, false));
+    TD_CHECK("small budget edit survives reopen", rows_ok && td_small_budget_readback(directory));
+    return failures;
+}
+
 static bool td_json_text(const struct json_value *object, const char *key, const char *expected)
 {
     const char *actual = json_get_str(json_get(object, key));
@@ -523,6 +622,27 @@ static struct package_resident_identity td_program(char digit)
     memset(identity.artifact_sha3, digit, 64);
     (void)snprintf(identity.program, sizeof(identity.program), "bin/ztasks");
     return identity;
+}
+
+static int td_offer_mutation_witness(const char *directory)
+{
+    int failures = 0;
+    struct package_resident_store store = {0};
+    struct task_update_offer offer = {0};
+    struct package_resident_identity candidate = td_program('b');
+    bool fixture_ok = package_resident_store_open_app(&store, directory, "local/offer-witness").ok &&
+        task_update_offer_save(&store, 0, &candidate, &offer).ok;
+    TD_CHECK("create offer witness fixture", fixture_ok);
+    if (store.db) fixture_ok = package_resident_store_close(&store).ok && fixture_ok;
+    struct task_update update = {0};
+    fixture_ok = fixture_ok && task_update_open(&update, directory, "local/offer-witness", "/dev/null", NULL).ok;
+    TD_CHECK("offer discovery is read only", fixture_ok && task_update_check_offer(&update).ok && !update.mutated);
+    update.offer_revision = offer.revision + 1;
+    TD_CHECK("stale offer acknowledgment is not a mutation", task_update_acknowledge_offer(&update).ok && !update.mutated);
+    update.offer_revision = offer.revision;
+    TD_CHECK("committed offer acknowledgment marks mutation", task_update_acknowledge_offer(&update).ok && update.mutated);
+    TD_CHECK("release offer witness", task_update_finish(&update).ok);
+    return failures;
 }
 
 static struct zcl_result td_guard(void *context, struct package_resident_store *store,
@@ -1943,7 +2063,7 @@ static int tl_acceptance(const char *directory)
     failures += tl_queue_test(&list, directory);
     struct task_editor reopened = {0};
     TE_CHECK("reopen retains exact list contents", task_editor_open(&reopened, directory, "local/list").ok &&
-        reopened.saved.state.count == editor.saved.state.count &&
+        !reopened.mutated && reopened.saved.state.count == editor.saved.state.count &&
         memcmp(reopened.saved.state.tasks, editor.saved.state.tasks, sizeof(editor.saved.state.tasks)) == 0);
     failures += tl_failure_test(&list, directory);
 #if defined(ZCL_TESTING)
@@ -1953,6 +2073,28 @@ static int tl_acceptance(const char *directory)
     failures += tl_newer_snapshot_test(directory);
     failures += tl_feedback_test(directory);
     TE_CHECK("list releases its save worker", task_editor_finish(&editor).ok && !editor.pending);
+    return failures;
+}
+
+static int td_editor_reopen(const char *directory)
+{
+    int failures = 0;
+    struct task_editor reopened = {0};
+    TE_CHECK("restart keeps exact latest editor contents", task_editor_open(&reopened,
+        directory, "local/editor").ok && reopened.saved.state.count == 1 &&
+        strcmp(reopened.saved.state.tasks[0].title, "First!?") == 0);
+    TE_CHECK("select the reopened task", task_editor_select(&reopened,
+        reopened.saved.state.tasks[0].id).ok);
+    TE_CHECK("no-op save has no durable mutation witness", task_editor_submit(&reopened,
+        TASK_DOCUMENT_EDIT).ok && te_wait(&reopened).ok && !reopened.mutated);
+    failures += te_visual(&reopened);
+    TE_CHECK("request close without blocking or early Saved",
+        task_editor_type(&reopened, '+', false).ok && task_editor_request_close(&reopened).ok &&
+        reopened.closing && reopened.pending && te_summary(&reopened, "Saving..."));
+    TE_CHECK("native close becomes ready only after durable completion", te_wait(&reopened).ok &&
+        reopened.closing && !reopened.pending && !reopened.dirty && reopened.mutated &&
+        te_summary(&reopened, "Saved") && strcmp(reopened.saved.state.tasks[0].title, "First!?+") == 0);
+    TE_CHECK("finish reopened editor", task_editor_finish(&reopened).ok);
     return failures;
 }
 
@@ -1966,28 +2108,17 @@ static int td_editor_acceptance(const char *directory)
     struct task_editor editor = {0};
     struct zcl_result opened = task_editor_open(&editor, directory, "local/editor");
     if (!opened.ok) { fprintf(stderr, "task_editor: open: %s\n", opened.message); return 1; }
+    TE_CHECK("opening editor does not mark mutation", !editor.mutated);
     failures += tl_acceptance(directory);
     failures += te_drafts(&editor);
+    TE_CHECK("committed editor save records mutation", editor.mutated);
     failures += te_busy(&editor, directory);
 #if defined(ZCL_TESTING)
     failures += te_conflict_recovery(directory);
     failures += te_truth_test(directory);
 #endif
-    struct task_editor reopened = {0};
-    TE_CHECK("restart keeps exact latest editor contents", task_editor_open(&reopened,
-        directory, "local/editor").ok && reopened.saved.state.count == 1 &&
-        strcmp(reopened.saved.state.tasks[0].title, "First!?") == 0);
-    TE_CHECK("select the reopened task", task_editor_select(&reopened,
-        reopened.saved.state.tasks[0].id).ok);
-    failures += te_visual(&reopened);
-    TE_CHECK("request close without blocking or early Saved",
-        task_editor_type(&reopened, '+', false).ok && task_editor_request_close(&reopened).ok &&
-        reopened.closing && reopened.pending && te_summary(&reopened, "Saving..."));
-    TE_CHECK("native close becomes ready only after durable completion", te_wait(&reopened).ok &&
-        reopened.closing && !reopened.pending && !reopened.dirty &&
-        te_summary(&reopened, "Saved") && strcmp(reopened.saved.state.tasks[0].title, "First!?+") == 0);
+    failures += td_editor_reopen(directory);
     TE_CHECK("finish prior editor", task_editor_finish(&editor).ok);
-    TE_CHECK("finish reopened editor", task_editor_finish(&reopened).ok);
     TE_CHECK("save workers leave descriptor count unchanged",
         os_proc_open_fd_count(&fd_after) && fd_before == fd_after);
     TE_CHECK("save workers retain no thread or join ownership",
@@ -2064,11 +2195,13 @@ int test_task_document(void)
     failures += td_verifier_kept_refusal(directory);
     failures += td_default_storage(directory);
     failures += td_stale_reload(directory);
+    failures += td_full_result(directory);
     failures += td_confirmation_fault(directory);
     failures += td_actions(&store, &row);
     failures += td_restart(&store, directory, &row);
     failures += td_failures(&store, &row);
     failures += td_update_admission(directory);
+    failures += td_offer_mutation_witness(directory);
     failures += td_editor_acceptance(directory);
     failures += td_isolation(&store, directory);
     TD_CHECK("final close", package_resident_store_close(&store).ok);

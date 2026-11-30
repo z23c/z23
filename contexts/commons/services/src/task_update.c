@@ -33,7 +33,7 @@ struct task_update_images {
 struct task_update_job {
     pthread_t thread;
     atomic_bool completed, cancelled;
-    bool go_back, keep, refresh;
+    bool go_back, keep, refresh, mutated; /* worker-owned until join */
     char directory[4096], app[256], verifier[4096], scratch[128], nonce[65];
     struct package_resident_identity target;
     struct task_document_checkpoint checkpoint;
@@ -321,11 +321,13 @@ static struct zcl_result tu_switch(struct task_update_job *job, struct package_r
         return ZCL_ERR(-1, "Update cancelled. Working version retained.");
     tu_stage(job, TASK_UPDATE_COMMIT);
     struct package_resident_guard guard = { .context = job, .check = tu_guard };
-    if (job->go_back)
-        return package_resident_record_rollback_checked(store, job->record.revision,
+    struct zcl_result result = job->go_back
+        ? package_resident_record_rollback_checked(store, job->record.revision,
+            job->record.generation, job->nonce, job->token, &guard, &job->record)
+        : package_resident_record_activate_checked(store, job->record.revision,
             job->record.generation, job->nonce, job->token, &guard, &job->record);
-    return package_resident_record_activate_checked(store, job->record.revision,
-        job->record.generation, job->nonce, job->token, &guard, &job->record);
+    if (result.ok) job->mutated = true;
+    return result;
 }
 
 static struct zcl_result tu_probe(struct task_update_job *job, struct package_resident_store *store)
@@ -346,7 +348,10 @@ static struct zcl_result tu_probe(struct task_update_job *job, struct package_re
     if (!job->target.configuration_generation) job->target.configuration_generation = 1;
     tu_stage(job, TASK_UPDATE_DATA);
     ZCL_CHECK(task_document_capture(store, &job->checkpoint));
-    if (!job->refresh) ZCL_CHECK(package_resident_record_begin(store, job->record.generation, &job->record));
+    if (!job->refresh) {
+        ZCL_CHECK(package_resident_record_begin(store, job->record.generation, &job->record));
+        job->mutated = true;
+    }
     struct package_resident *image = NULL;
     tu_stage(job, TASK_UPDATE_SNAPSHOT);
     struct zcl_result result = tu_image(job, &artifact, &image);
@@ -507,6 +512,7 @@ struct zcl_result task_update_poll(struct task_update *update, bool *changed)
     update->confined_us = job->confined_us;
     memcpy(update->step_us, job->step_us, sizeof(update->step_us));
     struct zcl_result result = job->result;
+    update->mutated |= job->mutated;
     if (result.ok && tu_switches_program(job)) {
         result = tu_kept(update, job);
     } else if (result.ok && atomic_load_explicit(&job->cancelled, memory_order_relaxed)) {
@@ -542,6 +548,7 @@ struct zcl_result task_update_finish(struct task_update *update)
     if (update->pending) {
         int rc = pthread_join(update->pending->thread, NULL);
         if (rc) return ZCL_ERR(rc, "Preview worker release failed.");
+        update->mutated |= update->pending->mutated;
         free(update->pending);
         update->pending = NULL;
     }

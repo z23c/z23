@@ -66,6 +66,7 @@ struct zcl_result task_update_acknowledge_offer(struct task_update *update)
     struct zcl_result result = package_resident_store_open_app(&store, update->directory, update->app);
     if (result.ok) {
         result = task_update_offer_dismiss(&store, update->offer_revision, &dismissed);
+        if (result.ok) update->mutated = true;
         /* A newer offer belongs to its author; keeping or discarding this
          * older preview must leave that newer proposal available. */
         if (result.code == TASK_UPDATE_OFFER_STALE) result = ZCL_OK;

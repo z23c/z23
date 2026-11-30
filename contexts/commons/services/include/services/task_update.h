@@ -17,7 +17,7 @@ struct task_update {
     char directory[4096], app[256], verifier[4096];
     struct package_resident_identity candidate;
     int64_t offer_revision;
-    bool candidate_explicit, offer_locked;
+    bool candidate_explicit, offer_locked, mutated;
     struct task_update_job *pending, *ready;
     struct task_update_images *images;
     enum task_update_phase phase;
