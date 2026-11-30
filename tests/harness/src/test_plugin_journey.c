@@ -978,7 +978,35 @@ static int pj_t_extra_inert(void)
         ASSERT(pj_join(helper, sizeof(helper), f.dist, "helper"));
         ASSERT(pj_write(helper, (const uint8_t *)HELPER, sizeof(HELPER) - 1));
         ASSERT(chmod(helper, 0755) == 0);
-        ASSERT(pj_publish(&f, root1));
+        char publish_input[3000], checkout_dir[1400], checkout_input[4000];
+        struct zcl_command_reply published, checked;
+        struct json_value next;
+        ASSERT(snprintf(publish_input, sizeof(publish_input),
+                        "{\"dir\":\"%s\",\"datadir\":\"%s\"}",
+                        f.dist, f.pub.datadir) > 0);
+        ASSERT(pj_call(zcl_native_handle_plugin_publish, publish_input, &published));
+        ASSERT(published.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(published.next_count == 2);
+        ASSERT_STR_EQ(published.next[0].command, "plugin.index_add");
+        ASSERT_STR_EQ(published.next[1].command, "zcode.package.checkout");
+        ASSERT(pj_str(&published, "package_root"));
+        snprintf(root1, sizeof(root1), "%s", pj_str(&published, "package_root"));
+        json_init(&next);
+        ASSERT(json_read(&next, published.next[1].input_json,
+                         strlen(published.next[1].input_json)));
+        ASSERT_STR_EQ(json_get_str(json_get(&next, "root")), root1);
+        ASSERT_STR_EQ(json_get_str(json_get(&next, "datadir")), f.pub.datadir);
+        ASSERT(pj_join(checkout_dir, sizeof(checkout_dir), f.base, "published-checkout"));
+        ASSERT(json_push_kv_str(&next, "destination", checkout_dir));
+        ASSERT(json_write(&next, checkout_input, sizeof(checkout_input)) < sizeof(checkout_input));
+        json_free(&next);
+        zcl_command_reply_free(&published);
+        ASSERT(pj_call(zcl_native_handle_zcode_package_checkout, checkout_input, &checked));
+        ASSERT(checked.status == ZCL_COMMAND_STATUS_PASSED);
+        zcl_command_reply_free(&checked);
+        ASSERT(pj_join(helper, sizeof(helper), checkout_dir, "helper"));
+        ASSERT(access(helper, R_OK) == 0);
+        ASSERT(vcs_package_store_refresh(f.pub.store));
         uint8_t root_bin[32];
         ASSERT(zcl_hex_decode(root1, root_bin, 32));
         struct vcs_package_public_verdict verdict;

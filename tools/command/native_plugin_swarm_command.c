@@ -144,6 +144,28 @@ static void psw_push_next(struct zcl_command_reply *reply, const char *cmd,
     free(text);
 }
 
+/* Checkout expects the datadir used to open the actual package store. */
+static void psw_checkout_next(struct zcl_command_reply *reply,
+                              const char *zcode_dir, const char *root_hex)
+{
+    size_t store_len = strlen(zcode_dir);
+    if (store_len <= 6 || strcmp(zcode_dir + store_len - 6, "/zcode") != 0)
+        return;
+    char datadir[PATH_MAX];
+    memcpy(datadir, zcode_dir, store_len - 6);
+    datadir[store_len - 6] = '\0';
+    struct json_value payload;
+    json_init(&payload);
+    json_set_object(&payload);
+    if (json_push_kv_str(&payload, "root", root_hex) &&
+        json_push_kv_str(&payload, "datadir", datadir) &&
+        json_write(&payload, NULL, 0) < sizeof(reply->next[0].input_json))
+        psw_push_next(reply, "zcode.package.checkout",
+                      "add destination as a new, absent directory to "
+                      "materialize the complete verified package", &payload);
+    json_free(&payload);
+}
+
 /* Bounded whole-file read; false on any error or a file over cap. */
 static bool psw_read(const char *path, size_t cap, uint8_t **out, size_t *len)
 {
@@ -717,6 +739,7 @@ void zcl_native_handle_plugin_publish(
                       "signing key) and index (the index directory)",
                       &follow_up);
     json_free(&follow_up);
+    psw_checkout_next(reply, zcode_dir, root_hex);
 }
 
 /* ── plugin.fetch ─────────────────────────────────────────────────────── */
