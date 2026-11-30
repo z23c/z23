@@ -92,11 +92,10 @@ exposes, in no order:
 
 ## Where to read next
 
-- [`AGENTS.md`](../../AGENTS.md): the North Star and authority boundaries.
+- Read [`AGENTS.md`](../../AGENTS.md), then [`THE_Z23_WAY.md`](../THE_Z23_WAY.md), then one section of [`DEVELOPING.md`](../dev/DEVELOPING.md).
 - [`MVP.md`](../quality/MVP.md): the acceptance criteria and their evidence.
 - [`work/FORWARD_PLAN.md`](../work/FORWARD_PLAN.md): the ordered queue.
 - [`RISCV_MACHINE.md`](RISCV_MACHINE.md): the machine, its limits and the
   recorded guest boots.
 - [Guest loopback key-exchange record](../experiments/2026-10-11-guest-pq-ssh-loopback.md)
   and its "What this does not establish" list.
-- [`DEVELOPING.md`](../dev/DEVELOPING.md): how a change lands.
