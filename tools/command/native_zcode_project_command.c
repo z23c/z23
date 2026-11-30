@@ -25,6 +25,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define ZPROJECT_LICENSE_MAX 16384u
+
 static const uint8_t zproject_inspection_pubkey[33] = {
     0x02, 0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb,
     0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b,
@@ -159,9 +161,9 @@ static bool zproject_license_unchanged(
         after->changed_nanoseconds == info->changed_nanoseconds;
 }
 
-/* Reads the workspace LICENSE (at most 8 KiB) into `text` and returns its
+/* Reads the workspace LICENSE (at most 16 KiB) into `text` and returns its
  * length, or -1. */
-static int64_t zproject_read_license(const char *workspace, char text[8193])
+static int64_t zproject_read_license(const char *workspace, char text[ZPROJECT_LICENSE_MAX + 1u])
 {
     struct platform_directory_transaction root;
     struct platform_directory_child file;
@@ -170,7 +172,7 @@ static int64_t zproject_read_license(const char *workspace, char text[8193])
     platform_directory_child_init(&file);
     if (!platform_directory_transaction_open(&root, workspace) ||
         !platform_directory_child_open(&root, "LICENSE", &file) ||
-        !platform_directory_child_info(&file, &info) || info.size > 8192u) {
+        !platform_directory_child_info(&file, &info) || info.size > ZPROJECT_LICENSE_MAX) {
         platform_directory_child_close(&file);
         platform_directory_transaction_close(&root);
         return -1;
@@ -185,9 +187,9 @@ static int64_t zproject_read_license(const char *workspace, char text[8193])
     return ok ? (int64_t)used : -1;
 }
 #else
-/* Reads the workspace LICENSE (at most 8 KiB, not a symlink) into `text`
+/* Reads the workspace LICENSE (at most 16 KiB, not a symlink) into `text`
  * and returns its length, or -1. */
-static int64_t zproject_read_license(const char *workspace, char text[8193])
+static int64_t zproject_read_license(const char *workspace, char text[ZPROJECT_LICENSE_MAX + 1u])
 {
     int root = open(workspace, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (root < 0)
@@ -198,8 +200,8 @@ static int64_t zproject_read_license(const char *workspace, char text[8193])
         return -1;
     size_t used = 0;
     bool ok = true;
-    while (used < 8192u) {
-        ssize_t got = read(fd, text + used, 8192u - used);
+    while (used < ZPROJECT_LICENSE_MAX) {
+        ssize_t got = read(fd, text + used, ZPROJECT_LICENSE_MAX - used);
         if (got < 0 && errno == EINTR)
             continue;
         if (got < 0) {
@@ -211,7 +213,7 @@ static int64_t zproject_read_license(const char *workspace, char text[8193])
         used += (size_t)got;
     }
     char extra;
-    if (ok && used == 8192u && read(fd, &extra, 1) != 0)
+    if (ok && used == ZPROJECT_LICENSE_MAX && read(fd, &extra, 1) != 0)
         ok = false;
     close(fd);
     return ok ? (int64_t)used : -1;
@@ -221,7 +223,7 @@ static int64_t zproject_read_license(const char *workspace, char text[8193])
 static bool zproject_infer_license(const char *workspace, char *out,
                                    size_t cap)
 {
-    char text[8193];
+    char text[ZPROJECT_LICENSE_MAX + 1u];
     int64_t used = zproject_read_license(workspace, text);
     if (used < 0)
         return false;

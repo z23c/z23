@@ -3295,9 +3295,57 @@ static int zpd_test_project_inspect(void)
     return failures;
 }
 
+/* The SPDX marker at the end also proves the whole bounded file was read. */
+static bool zpd_init_license_size(const char *root, size_t length, bool accepted)
+{
+    char path[320];
+    uint8_t license[16385];
+    static const char marker[] = "Apache License";
+    if (length > sizeof(license) || length < sizeof(marker) - 1u) return false;
+    memset(license, 'x', length);
+    memcpy(license + length - (sizeof(marker) - 1u), marker, sizeof(marker) - 1u);
+    (void)snprintf(path, sizeof(path), "%s/LICENSE", root);
+    if (!zpd_write_bytes(path, license, length)) return false;
+    struct json_value input = {0}; json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "workspace", root);
+    struct zcl_command_request request = { .input = &input };
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.zcode_project_init_plan_test.v1");
+    if (ok) zcl_native_handle_zcode_project_init_plan(&request, &reply);
+    if (ok && accepted) {
+        const char *license_name = json_get_str(json_get(&reply.data, "license"));
+        ok = reply.status == ZCL_COMMAND_STATUS_PASSED && license_name &&
+            !strcmp(license_name, "Apache-2.0");
+    } else if (ok) {
+        ok = reply.status == ZCL_COMMAND_STATUS_FAILED;
+    }
+    zcl_command_reply_free(&reply); json_free(&input);
+    return ok;
+}
+
+static int zpd_test_project_init_license(void)
+{
+    int failures = 0;
+    TEST("zcode project init: bounded full LICENSE inference") {
+        char root[256], meta[320];
+        (void)snprintf(root, sizeof(root), "test-tmp/zcode-project-license-%ld", (long)getpid());
+        ASSERT(zpd_fixture(root, false));
+        (void)snprintf(meta, sizeof(meta), "%s/zcode-package.json", root);
+        ASSERT(unlink(meta) == 0);
+        ASSERT(zpd_init_license_size(root, 11358u, true));
+        ASSERT(zpd_init_license_size(root, 16384u, true));
+        ASSERT(zpd_init_license_size(root, 16385u, false));
+        ASSERT(access(meta, F_OK) != 0);
+        zpd_fixture_cleanup(root);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int zpd_test_project_init(void)
 {
     int failures = 0;
+    failures += zpd_test_project_init_license();
     TEST("zcode project init: plan is read-only and commit is exact and exclusive") {
         char root[256], meta[320], added[320];
         (void)snprintf(root, sizeof(root),
