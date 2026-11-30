@@ -5160,6 +5160,24 @@ static bool dl_status_attach_steer(struct zcl_command_reply *reply,
     return dl_steer_push(reply, &sv);
 }
 
+static bool dl_publication_signature_verify(const struct dl_row *row);
+static bool dl_publication_receipt_verify(const struct dl_row *row);
+
+/* Verify only the one matched pair, never every history row. */
+static void dl_status_verify_train(struct dlsc_hit *hit,
+                                   const struct dl_row *rows, size_t nrows)
+{
+    if (!hit->published_seq) return;
+    for (size_t i = 0; i < nrows; i++) {
+        if (rows[i].seq != hit->q_seq) continue;
+        if (dl_publication_signature_verify(&rows[i]) &&
+            dl_publication_signature_verify(&hit->published_row) &&
+            dl_publication_receipt_verify(&hit->published_row)) return;
+        break;
+    }
+    hit->published_seq = 0;
+}
+
 static bool dl_status_push_result(struct zcl_command_reply *reply,
                                   const struct json_value *queued,
                                   const struct json_value *inflight,
@@ -5867,6 +5885,7 @@ static void dl_status(const struct zcl_command_request *req,
                                     sizeof(read_why), &history_result, &outcomes,
                                     !want_json, &hit, main_red, &n_red))
         goto fail;
+    dl_status_verify_train(&hit, rows, nrows);
     if (!want_json) {
         if (!dl_status_screen_header(&queued, have_inflight, screen,
                                      sizeof(screen), &used))
@@ -9938,22 +9957,30 @@ static bool dl_publication_message(const struct dl_row *row,
     return n > 0 && (size_t)n < cap;
 }
 
+static bool dl_publication_signature_verify(const struct dl_row *row)
+{
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
+    char message[1024];
+    uint8_t signer[32], signature[64];
+    const char *why = NULL;
+    return dl_publication_shape_ok(row) && row->publication_signature[0] &&
+        dl_publication_message(row, message, sizeof(message)) &&
+        zcl_hex_decode_lower(row->publication_signer, signer, sizeof(signer)) &&
+        zcl_hex_decode_lower(row->publication_signature, signature, sizeof(signature)) &&
+        zcl_dev_proof_signer_verify((const uint8_t *)message, strlen(message),
+                                    signer, signature, &why);
+#else
+    (void)row;
+    return false;
+#endif
+}
+
 static bool dl_publication_verify(const struct dl_dirs *d,
                                    const struct dl_row *row)
 {
 #if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
-    char message[1024], target[65], bundle_path[4096 + 128];
-    char bundle[65], proof[65];
-    uint8_t signer[32], signature[64];
-    const char *why = NULL;
-    if (!dl_publication_shape_ok(row) ||
-        !row->publication_signature[0] ||
-        !dl_publication_message(row, message, sizeof(message)) ||
-        !zcl_hex_decode_lower(row->publication_signer, signer, sizeof(signer)) ||
-        !zcl_hex_decode_lower(row->publication_signature, signature,
-                              sizeof(signature)) ||
-        !zcl_dev_proof_signer_verify((const uint8_t *)message, strlen(message),
-            signer, signature, &why) ||
+    char target[65], bundle_path[4096 + 128], bundle[65], proof[65];
+    if (!dl_publication_signature_verify(row) ||
         !dl_publication_tree_check(d, row) ||
         !dl_publication_target(d, target) ||
         strcmp(target, row->publication_target) != 0 ||

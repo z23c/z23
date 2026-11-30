@@ -35,18 +35,23 @@ static void code_capsule_derive_shape(const char *group, char shape[64])
  * count and fills `others` (already json_init'd/set_array'd by the caller). */
 static int code_capsule_other_defs(struct codeindex *ci,
                                    const struct ci_symbol *s,
-                                   struct json_value *others)
+                                   struct json_value *others, bool *unique)
 {
     static struct ci_symbol hits[CODE_OTHER_DEF_CAP + 4];
     int nh = codeindex_find_exact(ci, s->name, hits,
                             (int)(sizeof(hits) / sizeof(hits[0])));
+    *unique = nh >= 0 && nh < (int)(sizeof(hits) / sizeof(hits[0]));
     if (nh < 0) nh = 0;
     int nother = 0;
+    bool selected = false;
     for (int i = 0; i < nh && nother < CODE_OTHER_DEF_CAP; i++) {
         if (strcmp(hits[i].name, s->name) != 0) continue;
         if (hits[i].def_path[0] == '\0') continue;
         if (hits[i].def_line == s->def_line &&
-            strcmp(hits[i].def_path, s->def_path) == 0) continue;
+            strcmp(hits[i].def_path, s->def_path) == 0) {
+            selected = true;
+            continue;
+        }
         struct json_value o;
         json_init(&o); json_set_object(&o);
         char other_id[400];
@@ -59,6 +64,7 @@ static int code_capsule_other_defs(struct codeindex *ci,
         code_push_obj(others, &o);
         nother++;
     }
+    if (nother || !selected) *unique = false;
     return nother;
 }
 
@@ -384,6 +390,35 @@ static bool code_capsule_emit_generation(struct codeindex *ci,
     return true;
 }
 
+static void code_capsule_next(struct zcl_command_reply *reply,
+                              const struct ci_symbol *symbol, bool unique)
+{
+    if (!unique || (symbol->kind != 'T' && symbol->kind != 't') ||
+        !symbol->def_path[0] || symbol->def_line <= 0)
+        return;
+    const char *name = symbol->name;
+    const char *path = symbol->def_path;
+    struct json_value obj = {0}, paths = {0}, item = {0};
+    char wire[512];
+    json_set_object(&obj);
+    if (json_push_kv_str(&obj, "name", name)) {
+        size_t n = json_write(&obj, wire, sizeof(wire));
+        if (n && n < sizeof(wire))
+            (void)zcl_command_reply_add_next(reply, "code.body", wire, "read the function body");
+    }
+    json_free(&obj);
+    json_set_object(&obj);
+    json_set_array(&paths);
+    json_set_str(&item, path);
+    if (item.type == JSON_STR && json_push_back(&paths, &item) &&
+        json_push_kv(&obj, "paths", &paths)) {
+        size_t n = json_write(&obj, wire, sizeof(wire));
+        if (n && n < sizeof(wire))
+            (void)zcl_command_reply_add_next(reply, "code.guide", wire, "read path rules and focused tests");
+    }
+    json_free(&item); json_free(&paths); json_free(&obj);
+}
+
 void zcl_native_handle_code_capsule(const struct zcl_command_request *request,
                                     struct zcl_command_reply *reply)
 {
@@ -435,7 +470,8 @@ void zcl_native_handle_code_capsule(const struct zcl_command_request *request,
 
     struct json_value others;
     json_init(&others); json_set_array(&others);
-    int nother = code_capsule_other_defs(ci, &s, &others);
+    bool unique = false;
+    int nother = code_capsule_other_defs(ci, &s, &others, &unique);
 
     /* commands[]: exact handler-name join against the .def-derived dispatch
      * index (never dropped; capped and small by construction). */
@@ -482,6 +518,7 @@ void zcl_native_handle_code_capsule(const struct zcl_command_request *request,
                        ? " (shrunk to fit budget)" : "");
     (void)json_push_kv_str(&reply->data, "summary", summary);
 
+    code_capsule_next(reply, &s, unique);
     json_free(&others); json_free(&cmds);
     json_free(&sec.callers); json_free(&sec.callees); json_free(&sec.includes);
     codeindex_close(ci);

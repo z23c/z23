@@ -44,8 +44,14 @@ struct dlsc_hit {
     bool q_found;
     long long q_seq;
     char q_state[16];
+    char q_base[80], q_local[80], q_tree[80], q_intent[176];
+    char q_target[65], q_proof[65], q_member[80];
+    bool q_signed;
+    long long published_seq;
+    char published_tip[80];
     bool o_found;
     struct dl_row o_row;
+    struct dl_row published_row;
 };
 
 /* Read seq, tip and note from the request input (all optional). */

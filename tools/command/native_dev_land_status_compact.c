@@ -138,10 +138,45 @@ void dlsc_hit_queue(struct dlsc_hit *hit, const struct dl_row *r)
     hit->q_found = true;
     hit->q_seq = r->seq;
     (void)snprintf(hit->q_state, sizeof(hit->q_state), "%s", r->state);
+    (void)snprintf(hit->q_base, sizeof(hit->q_base), "%s", r->base);
+    (void)snprintf(hit->q_local, sizeof(hit->q_local), "%s", r->local);
+    (void)snprintf(hit->q_tree, sizeof(hit->q_tree), "%s", r->tree);
+    (void)snprintf(hit->q_intent, sizeof(hit->q_intent), "%s", r->proof_intent);
+    (void)snprintf(hit->q_target, sizeof(hit->q_target), "%s", r->publication_target);
+    (void)snprintf(hit->q_proof, sizeof(hit->q_proof), "%s", r->publication_proof);
+    (void)snprintf(hit->q_member, sizeof(hit->q_member), "%s", r->train_commit);
+    hit->q_signed = strlen(r->publication_signature) == 128 &&
+                    strlen(r->publication_signer) == 64;
+}
+
+static bool dlsc_publication_shape(const struct dlsc_hit *hit, const struct dl_row *r)
+{
+    return hit->q_found && !hit->published_seq && hit->q_signed &&
+        r->seq != hit->q_seq && !strcmp(r->state, "landed") &&
+        dl_sha_ok(hit->q_base) && dl_sha_ok(hit->q_local) &&
+        dl_sha_ok(hit->q_tree) && dl_sha_ok(hit->q_member) &&
+        hit->q_intent[0] && strlen(hit->q_target) == 64 &&
+        strlen(hit->q_proof) == 64;
+}
+
+static bool dlsc_publication_pair(const struct dlsc_hit *hit, const struct dl_row *r)
+{
+    return strlen(r->remote_signature) == 128 && strlen(r->remote_signer) == 64 &&
+        dl_sha_ok(r->remote_tip) &&
+        !strcmp(hit->q_base, r->base) && !strcmp(hit->q_local, r->local) &&
+        !strcmp(hit->q_tree, r->tree) && !strcmp(hit->q_intent, r->proof_intent) &&
+        !strcmp(hit->q_target, r->publication_target) &&
+        !strcmp(hit->q_proof, r->publication_proof);
 }
 
 void dlsc_hit_outcome(struct dlsc_hit *hit, const struct dl_row *r)
 {
+    /* This is recorded train evidence, not this member's own receipt. */
+    if (dlsc_publication_shape(hit, r) && dlsc_publication_pair(hit, r)) {
+        hit->published_seq = r->seq;
+        hit->published_row = *r;
+        (void)snprintf(hit->published_tip, sizeof(hit->published_tip), "%s", r->remote_tip);
+    }
     if (!hit->active || !dlsc_matches(hit, r) ||
         (hit->o_found && r->seq < hit->o_row.seq))
         return;
@@ -297,6 +332,34 @@ static bool dlsc_mine_train(struct json_value *obj, const struct json_value *tra
                       json_push_kv_str(obj, "train_phase", json_get_str(json_get(train, "phase"))));
 }
 
+static bool dlsc_mine_publication(struct json_value *obj, const struct dlsc_hit *hit,
+                                  enum dlsc_where where)
+{
+    struct json_value info;
+    bool ok;
+    if (where != DLSC_QUEUED || !hit->published_seq ||
+        (hit->o_found && hit->o_row.seq == hit->q_seq)) return true;
+    json_init(&info);
+    json_set_object(&info);
+    ok = json_push_kv_str(&info, "state", "recorded_published") &&
+         json_push_kv_int(&info, "via_seq", hit->published_seq) &&
+         json_push_kv_str(&info, "published_tip", hit->published_tip) &&
+         json_push_kv_str(&info, "member_receipt", "pending") &&
+         json_push_kv(obj, "train_publication", &info);
+    json_free(&info);
+    return ok;
+}
+
+static const char *dlsc_mine_hint(const struct dlsc_hit *hit, enum dlsc_where w,
+                                  const struct json_value *train)
+{
+    if (w == DLSC_QUEUED && hit->published_seq &&
+        !(hit->o_found && hit->o_row.seq == hit->q_seq))
+        return "signed proof tree published via another row; this member's receipt is pending";
+    return train ? "train member: see in_flight for the exact candidate and proof phase"
+                 : dlsc_where_hint(hit, w);
+}
+
 bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
 {
     struct json_value obj;
@@ -320,8 +383,9 @@ bool dlsc_push_mine(struct json_value *data, const struct dlsc_hit *hit)
     ok = (seq <= 0 || json_push_kv_int(&obj, "seq", seq)) &&
          json_push_kv_str(&obj, "where", dlsc_where_name(w)) &&
          json_push_kv_str(&obj, "state", state) &&
-         json_push_kv_str(&obj, "hint", train ? "train member: see in_flight for the exact candidate and proof phase" : dlsc_where_hint(hit, w)) &&
+         json_push_kv_str(&obj, "hint", dlsc_mine_hint(hit, w, train)) &&
          dlsc_mine_train(&obj, train) &&
+         dlsc_mine_publication(&obj, hit, w) &&
          dlsc_mine_action(&obj, data, hit, w, train) &&
          dlsc_attempts(&obj, hit, w) &&
          json_push_kv(data, "mine", &obj);

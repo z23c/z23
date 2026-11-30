@@ -151,6 +151,12 @@ static int test_code_capsule_golden_symbol(void)
         const char *def_path = json_get_str(json_get(&reply.data, "def_path"));
         ASSERT(def_path && def_path[0]);
         ASSERT(json_get_int(json_get(&reply.data, "def_line")) > 0);
+        ASSERT_EQ(reply.next_count, 2);
+        ASSERT_STR_EQ(reply.next[0].command, "code.body");
+        ASSERT_STR_EQ(reply.next[0].input_json, "{\"name\":\"sovereignty_guard_allow\"}");
+        ASSERT_STR_EQ(reply.next[1].command, "code.guide");
+        ASSERT(strstr(reply.next[1].input_json, "{\"paths\":[\"") == reply.next[1].input_json);
+        ASSERT(strstr(reply.next[1].input_json, def_path) != NULL);
 
         const char *sig = json_get_str(json_get(&reply.data, "signature"));
         ASSERT(sig && sig[0]);
@@ -253,6 +259,7 @@ static int test_code_capsule_static_id_is_exact(void)
                       "exact_stable_id");
         ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "def_path")),
                       "engine/modules/storage/src/wallet_projection.c");
+        ASSERT_EQ(reply.next_count, 0);
 
         const struct json_value *callers = json_get(&reply.data, "callers");
         ASSERT(callers && callers->type == JSON_ARR);
@@ -822,6 +829,7 @@ static bool cap_generation_reply(const char *name, bool found,
     ok = got_source && got_dep &&
          strcmp(got_source, source_hex) == 0 && strcmp(got_dep, dep_hex) == 0 &&
          json_get_bool(json_get(&reply.data, "found")) == found &&
+         (found || reply.next_count == 0) &&
          bytes > 0 && bytes <= ZCL_COMMAND_RESULT_BUDGET;
     zcl_command_reply_free(&reply);
     json_free(&input);

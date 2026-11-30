@@ -1416,6 +1416,92 @@ _test_next:;
     return failures;
 }
 
+/* Toggle one hex digit in a disposable ledger, retaining its shape. */
+static bool dlx_tr_toggle_field(const char *file, long long seq, const char *key)
+{
+    static char text[262144];
+    char land[1200], path[1400], anchor[48], field[80];
+    size_t len = 0;
+    dlx_landdir(land, sizeof(land));
+    (void)snprintf(path, sizeof(path), "%s/%s", land, file);
+    if (!dlx_slurp(path, text, sizeof(text) - 1, &len)) return false;
+    text[len] = '\0';
+    (void)snprintf(anchor, sizeof(anchor), "{\"seq\":%lld,", seq);
+    (void)snprintf(field, sizeof(field), "\"%s\":\"", key);
+    char *line = strstr(text, anchor);
+    char *end = line ? strchr(line, '\n') : NULL;
+    char *value = line ? strstr(line, field) : NULL;
+    if (!end || !value || value >= end) return false;
+    value += strlen(field);
+    while (value < end && *value != '"' && *value != '0' && *value != '1') value++;
+    if (value >= end || *value == '"') return false;
+    *value = *value == '0' ? '1' : '0';
+    return dlx_write(path, text);
+}
+
+static int test_dev_land_train_status_publication(void)
+{
+    int failures = 0;
+    TEST("land: status distinguishes a published train from pending member receipts") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char b[64], tip[64], extra[64], member[80], main_tip[64];
+        dlx_isolate("train_status_publication");
+        ASSERT(dlx_tr_rig(&rig, "train_status_publication_rig", "running", "b.txt", b, tip));
+        ASSERT(dlx_qp_branch(&rig, "extra", "extra.txt", "extra\n", NULL, NULL, extra));
+        ASSERT(dlx_qp_submit(&rig, extra, 4));
+        setenv("ZCL_LAND_TRAIN_WIDTH", "3", 1);
+        ASSERT(dlx_tr_beat("started", 2, 1));
+        unsetenv("ZCL_LAND_ALLOW_UNSIGNED");
+        setenv("ZCL_LAND_PROOF_STUB", "pass", 1);
+        ASSERT(dlx_drive_seq(&c, 1) && dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_str(&c, "outcome"), "landed");
+        dlx_end(&c);
+        ASSERT(dlx_tr_receipt_verifies(1));
+        ASSERT(dlx_origin_main(&rig, main_tip));
+        ASSERT(dlx_tr_file_field("queue.jsonl", 2, "train_commit", member, sizeof(member)));
+        dlx_begin(&c, "status");
+        ASSERT(json_push_kv_int(&c.input, "seq", 2));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        const struct json_value *mine = json_get(&c.reply.data, "mine");
+        const struct json_value *pub = json_get(mine, "train_publication");
+        ASSERT_STR_EQ(json_get_str(json_get(mine, "state")), "queued");
+        ASSERT_STR_EQ(json_get_str(json_get(mine, "where")), "queued");
+        ASSERT_STR_EQ(json_get_str(json_get(mine, "next_action")), "wait_for_outcome");
+        ASSERT_STR_EQ(json_get_str(json_get(pub, "state")), "recorded_published");
+        ASSERT_EQ(json_get_int(json_get(pub, "via_seq")), 1);
+        ASSERT_STR_EQ(json_get_str(json_get(pub, "published_tip")), main_tip);
+        ASSERT(json_get(pub, "member_commit") == NULL);
+        ASSERT(strstr(json_get_str(json_get(mine, "hint")), "receipt is pending"));
+        ASSERT_STR_EQ(json_get_str(json_get(pub, "member_receipt")), "pending");
+        dlx_end(&c);
+        dlx_begin(&c, "status");
+        ASSERT(json_push_kv_int(&c.input, "seq", 4));
+        ASSERT(dlx_run(&c) && dlx_ok(&c));
+        mine = json_get(&c.reply.data, "mine");
+        ASSERT_STR_EQ(json_get_str(json_get(mine, "state")), "queued");
+        ASSERT(json_get(mine, "train_publication") == NULL);
+        dlx_end(&c);
+        const char *files[] = { "queue.jsonl", "outcomes.jsonl", "queue.jsonl" };
+        const char *fields[] = { "publication_signature", "remote_signature", "publication_proof" };
+        const long long seqs[] = { 2, 1, 2 };
+        for (size_t i = 0; i < 3; i++) {
+            ASSERT(dlx_tr_toggle_field(files[i], seqs[i], fields[i]));
+            dlx_begin(&c, "status");
+            ASSERT(json_push_kv_int(&c.input, "seq", 2));
+            ASSERT(dlx_run(&c) && dlx_ok(&c));
+            mine = json_get(&c.reply.data, "mine");
+            ASSERT(json_get(mine, "train_publication") == NULL);
+            dlx_end(&c);
+            ASSERT(dlx_tr_toggle_field(files[i], seqs[i], fields[i]));
+        }
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
 static int test_dev_land_train_observe_once(void)
 {
     int failures = 0;
@@ -3417,6 +3503,7 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_train_cancelled_row_skipped();
     failures += test_dev_land_train_member_bound();
     failures += test_dev_land_train_signed_drive();
+    failures += test_dev_land_train_status_publication();
     failures += test_dev_land_train_observe_once();
     failures += test_dev_land_train_observation_fallback();
     failures += test_dev_land_train_unset_resubmitted_tip();
