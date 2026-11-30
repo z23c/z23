@@ -29,6 +29,41 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static bool dlt_fetch_sha_match(const struct json_value *sha, const char *expected)
+{
+    if (!expected) return !sha;
+    const char *value = sha ? json_get_str(sha) : NULL;
+    return value && strcmp(value, expected) == 0;
+}
+
+static bool dlt_fetch_facts_match(const struct dlt_call *c, const char *expected)
+{
+    const struct json_value *facts = json_get(&c->reply.data, "failure_facts");
+    const struct json_value *sha = facts ? json_get(facts, "ref_sha") : NULL;
+    const struct json_value *status = facts ? json_get(facts, "exit_code") : NULL;
+    const char *cmd = facts ? json_get_str(json_get(facts, "command")) : NULL;
+    const char *readback = facts ? json_get_str(json_get(facts, "ref_readback")) : NULL;
+    return dlt_refused(c, "RECEIVE_FETCH_FAILED") && facts &&
+        cmd && strcmp(cmd, "fetch") == 0 &&
+        status && status->type == JSON_INT && json_get_int(status) != 0 &&
+        readback && strcmp(readback, expected ? "observed" : "unobserved") == 0 &&
+        dlt_fetch_sha_match(sha, expected);
+}
+
+static bool dlt_fetch_locked(struct dlt_rig *r, const char *bundle,
+                             const char *lane, const char *expected)
+{
+    char lock[1100];
+    if (snprintf(lock, sizeof(lock), "%s/.git/refs/heads/remote/%s.lock",
+                 r->queue, lane) >= (int)sizeof(lock) || !dlt_write(lock, "", 0644))
+        return false;
+    struct dlt_call c;
+    dlt_receive(&c, r, bundle, lane);
+    bool ok = dlt_fetch_facts_match(&c, expected);
+    dlt_end(&c);
+    return unlink(lock) == 0 && ok;
+}
+
 static int dlt_receive_cases(void)
 {
     int failures = 0;
@@ -52,6 +87,17 @@ static int dlt_receive_cases(void)
                        "refs/heads/remote/mac") == 0);
         ASSERT_STR_EQ(head, text);
         dlt_end(&c);
+        PASS();
+    }
+
+    TEST("land.receive: failed fetch reports bounded ref readback") {
+        char newer[700], old[100];
+        ASSERT(DLT_GIT(old, sizeof(old), r.queue, "rev-parse", "refs/heads/remote/mac") == 0);
+        old[strcspn(old, "\n")] = '\0';
+        ASSERT(dlt_commit(r.sender, "later.txt", "later\n"));
+        ASSERT(dlt_bundle(&r, "later", false, newer));
+        ASSERT(dlt_fetch_locked(&r, newer, "mac", old));
+        ASSERT(dlt_fetch_locked(&r, newer, "locked", NULL));
         PASS();
     }
 

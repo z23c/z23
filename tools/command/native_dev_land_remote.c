@@ -264,6 +264,30 @@ static bool dlr_recv_head(struct dlr_recv *r, struct zcl_command_reply *reply)
     return false;
 }
 
+/* Read only the ref after a failed operation. A failed read is not evidence
+ * that the ref is absent. Never include child output unless it is a full ID. */
+static void dlr_recv_fetch_facts(struct dlr_recv *r, struct zcl_command_reply *reply,
+                                 const char *command, int rc, const char *value)
+{
+    char observed[512] = {0};
+    const char *rp[] = {"rev-parse", "--verify", "--quiet", r->branch, NULL};
+    if (!value && dlr_git(r->root, rp, observed, sizeof(observed)) == 0) {
+        dlr_trim(observed);
+        value = observed;
+    }
+    size_t n = 0;
+    bool known = value && zcl_dlr_sha_ok(value, &n) && value[n] == '\0';
+    struct json_value facts = {0};
+    json_set_object(&facts);
+    bool ok = json_push_kv_str(&facts, "command", command) &&
+              json_push_kv_str(&facts, "ref_readback", known ? "observed" : "unobserved");
+    /* The spawn wrapper can return zero when wait status was not observed. */
+    if (rc > 0) ok = ok && json_push_kv_int(&facts, "exit_code", rc);
+    if (known) ok = ok && json_push_kv_str(&facts, "ref_sha", value);
+    if (ok) (void)json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+}
+
 static bool dlr_recv_fetch(struct dlr_recv *r, const char *lane,
                            struct zcl_command_reply *reply)
 {
@@ -272,17 +296,24 @@ static bool dlr_recv_fetch(struct dlr_recv *r, const char *lane,
     const char *rp[] = {"rev-parse", "--verify", "--quiet", r->branch, NULL};
     (void)snprintf(r->branch, sizeof(r->branch), "refs/heads/remote/%s", lane);
     (void)snprintf(spec, sizeof(spec), "+%s:%s", r->ref, r->branch);
-    if (dlr_git(r->root, args, sink, sizeof(sink)) != 0 ||
-        dlr_git(r->root, rp, sink, sizeof(sink)) != 0) {
+    int rc = dlr_git(r->root, args, sink, sizeof(sink));
+    const char *command = "fetch";
+    if (rc == 0) {
+        command = "rev-parse";
+        rc = dlr_git(r->root, rp, sink, sizeof(sink));
+    }
+    if (rc != 0) {
         dlr_recv_fail(reply, "RECEIVE_FETCH_FAILED", "fetch",
                       "could not fetch the bundle head into the lane ref",
                       r->branch);
+        dlr_recv_fetch_facts(r, reply, command, rc, NULL);
         return false;
     }
     dlr_trim(sink);
     if (strcmp(sink, r->sha) != 0) {
         dlr_recv_fail(reply, "RECEIVE_FETCH_FAILED", "fetch",
                       "fetched ref does not match the bundle head", r->branch);
+        dlr_recv_fetch_facts(r, reply, "rev-parse", 0, sink);
         return false;
     }
     return true;
