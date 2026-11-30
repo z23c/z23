@@ -700,6 +700,9 @@ static int receipt_case_dump_session_shape_peer_row(
              !json_get_bool(json_get(row0, "settled")) &&
              json_get(row0, "have_remote") &&
              json_get_bool(json_get(row0, "have_remote")));
+    ZS_CHECK("receipt dump: unaccepted peer has no receipt evidence",
+             row0 && !json_get(row0, "last_accepted_root") &&
+             !json_get(row0, "last_accepted_bytes"));
     return failures;
 }
 

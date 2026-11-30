@@ -34,6 +34,9 @@ struct receipt_peer {
     bool have_remote;
     bool identity_sent;
     bool settled;
+    uint8_t accepted_remote[33];
+    uint8_t accepted_root[32];
+    uint64_t accepted_bytes;
     bool offered;
     uint8_t offered_root[32];
     uint64_t offered_bytes;
@@ -248,6 +251,24 @@ bool vcs_swarm_receipt_session_settled(
     return false;
 }
 
+bool vcs_swarm_receipt_session_last_accepted(
+    const struct vcs_swarm_receipt_session *s, uint64_t peer,
+    uint8_t root[32], uint64_t *verified_bytes)
+{
+    if (!s || !root || !verified_bytes || peer == 0)
+        return false;
+    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++) {
+        const struct receipt_peer *p = &s->peers[i];
+        if (!p->used || p->peer != peer || !p->settled || !p->have_remote ||
+            memcmp(p->accepted_remote, p->remote_pub, 33) != 0)
+            continue;
+        memcpy(root, p->accepted_root, 32);
+        *verified_bytes = p->accepted_bytes;
+        return true;
+    }
+    return false;
+}
+
 size_t vcs_swarm_receipt_session_peer_ids(
     const struct vcs_swarm_receipt_session *s, uint64_t *out, size_t max)
 {
@@ -351,10 +372,15 @@ bool vcs_swarm_receipt_session_offer(
 }
 
 static enum vcs_swarm_receipt_status mark_settled(
-    struct receipt_peer *p, enum vcs_swarm_receipt_status st)
+    struct receipt_peer *p, enum vcs_swarm_receipt_status st,
+    const struct vcs_service_receipt *receipt, const uint8_t remote[33])
 {
-    if (p && (st == VCS_SWARM_RECEIPT_OK || st == VCS_SWARM_RECEIPT_DUPLICATE))
+    if (p && (st == VCS_SWARM_RECEIPT_OK || st == VCS_SWARM_RECEIPT_DUPLICATE)) {
         p->settled = true;
+        memcpy(p->accepted_remote, remote, 33);
+        memcpy(p->accepted_root, receipt->package_root, 32);
+        p->accepted_bytes = receipt->verified_bytes;
+    }
     return st;
 }
 
@@ -482,7 +508,8 @@ enum vcs_swarm_receipt_status vcs_swarm_receipt_session_handle(
                                         &sig_remote);
     if (sig_local && sig_remote)
         return mark_settled(p, vcs_swarm_receipt_accept(
-                                   book, xfer, s->local_pub, day, wire, len));
+                                   book, xfer, s->local_pub, day, wire, len),
+                            &parsed, remote_pub);
     if (!vcs_swarm_receipt_session_counterparty_only(sig_local, sig_remote))
         LOG_RETURN(VCS_SWARM_RECEIPT_UNVERIFIED, SESSION_LOG,
                    "handle: expected counterparty-only offer");
@@ -505,5 +532,5 @@ enum vcs_swarm_receipt_status vcs_swarm_receipt_session_handle(
                                                reply_len))
         LOG_RETURN(VCS_SWARM_RECEIPT_BAD_INPUT, SESSION_LOG,
                    "handle: reply alloc failed");
-    return mark_settled(p, st);
+    return mark_settled(p, st, &parsed, remote_pub);
 }

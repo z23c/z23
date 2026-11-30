@@ -1,6 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Dual-signed receipt session scenarios for the zcode_swarm group. */
 #include "test/test_core.h"
+#include "base/hex.h"
+#include "config/boot_zcode_swarm_receipt.h"
+#include "json/json.h"
 #include "vcs/package_service.h"
 #include "vcs/package_swarm_node.h"
 #include "vcs/service_receipt.h"
@@ -168,6 +171,36 @@ static int session_case_persist(struct sw_node *seeder)
     return failures;
 }
 
+static int session_case_observation_identity(struct receipt_session_ctx *rc)
+{
+    int failures = 0;
+    uint8_t root[32], ident[VCS_SWARM_RECEIPT_IDENTITY_BYTES];
+    uint64_t bytes = 0;
+    size_t len = 0;
+    SW_CHECK("observation: duplicate preserves accepted values",
+             vcs_swarm_receipt_session_last_accepted(rc->up, rc->peer,
+                                                      root, &bytes) &&
+             !memcmp(root, rc->seed_x.package_root, 32) && bytes == 4096);
+    SW_CHECK("observation: unknown peer has no evidence",
+             !vcs_swarm_receipt_session_last_accepted(rc->up, rc->peer + 1,
+                                                       root, &bytes));
+    SW_CHECK("observation: another key is noted on the same peer id",
+             vcs_swarm_receipt_identity_encode(rc->stranger, ident,
+                                                sizeof(ident), &len) &&
+             vcs_swarm_receipt_identity_note(rc->up, rc->peer, ident, len));
+    SW_CHECK("observation: rebound key cannot inherit the receipt",
+             vcs_swarm_receipt_session_settled(rc->up, rc->peer) &&
+             !vcs_swarm_receipt_session_last_accepted(rc->up, rc->peer,
+                                                       root, &bytes));
+    struct vcs_swarm_receipt_session *fresh =
+        vcs_swarm_receipt_session_open_secret(rc->up_sec);
+    SW_CHECK("observation: a fresh session has no inherited evidence",
+             fresh && !vcs_swarm_receipt_session_last_accepted(
+                          fresh, rc->peer, root, &bytes));
+    vcs_swarm_receipt_session_free(fresh);
+    return failures;
+}
+
 static int session_case_delayed_credit(struct receipt_session_ctx *rc,
                                         struct sw_node *seeder,
                                         struct sw_node *leecher)
@@ -200,6 +233,53 @@ static int session_case_delayed_credit(struct receipt_session_ctx *rc,
     return failures;
 }
 
+static int session_case_accepted_dump(struct receipt_session_ctx *rc)
+{
+    int failures = 0;
+    uint8_t root[32];
+    uint64_t bytes = 0;
+    SW_CHECK("delayed: both peers expose the accepted root and bytes",
+             vcs_swarm_receipt_session_last_accepted(rc->up, rc->peer, root, &bytes) &&
+             !memcmp(root, rc->seed_x.package_root, 32) && bytes == 4096 &&
+             vcs_swarm_receipt_session_last_accepted(rc->down, rc->peer, root, &bytes) &&
+             !memcmp(root, rc->leech_x.package_root, 32) && bytes == 4096);
+    struct json_value dump;
+    json_init(&dump);
+    bool dumped = boot_zcode_swarm_receipt_dump_session_json(&dump, rc->down);
+    const struct json_value *rows = json_get(&dump, "peers");
+    const struct json_value *row = rows ? json_at(rows, 0) : NULL;
+    char expected_root[65];
+    zcl_hex_encode(rc->leech_x.package_root, 32, expected_root);
+    const char *shown_root = row ? json_get_str(json_get(row, "last_accepted_root")) : NULL;
+    const char *shown_bytes = row ? json_get_str(json_get(row, "last_accepted_bytes")) : NULL;
+    SW_CHECK("delayed: dump exposes the exact accepted observation",
+             dumped && shown_root && shown_bytes &&
+             !strcmp(shown_root, expected_root) && !strcmp(shown_bytes, "4096"));
+    json_free(&dump);
+    return failures;
+}
+
+static int session_case_ahead_preserves(struct receipt_session_ctx *rc,
+                                         struct sw_node *leecher)
+{
+    int failures = 0;
+    uint8_t root[32];
+    uint64_t bytes = 0;
+    struct vcs_swarm_transfer ahead = rc->seed_x;
+    ahead.served++;
+    SW_CHECK("delayed: a newer sender offer is created",
+             vcs_swarm_receipt_session_offer(rc->up, &ahead, rc->peer,
+                                             SW_DAY, rc->offer));
+    SW_CHECK("delayed: ahead offer cannot overwrite accepted evidence",
+             vcs_swarm_receipt_session_handle(
+                 rc->down, leecher->book, &rc->leech_x, rc->peer, SW_DAY,
+                 rc->offer, sizeof(rc->offer), NULL, NULL) ==
+                 VCS_SWARM_RECEIPT_BYTES_MISMATCH &&
+             vcs_swarm_receipt_session_last_accepted(rc->down, rc->peer, root, &bytes) &&
+             !memcmp(root, rc->leech_x.package_root, 32) && bytes == 4096);
+    return failures;
+}
+
 /* A receipt may precede verified DATA accounting. Keep the session alive:
  * the receiver's ordinary offer after catch-up must settle the exact count,
  * even though the sender withholds its unchanged offer. */
@@ -216,6 +296,11 @@ static int session_case_delayed_verification(struct receipt_session_ctx *rc,
     rc->leech_x.fetched = 106;
     rc->reply = NULL;
     rc->reply_len = 0;
+    uint8_t accepted_root[32];
+    uint64_t accepted_bytes = 0;
+    SW_CHECK("delayed: no accepted observation before a receipt",
+             !vcs_swarm_receipt_session_last_accepted(
+                 rc->down, rc->peer, accepted_root, &accepted_bytes));
     SW_CHECK("delayed: sender offers final count",
              vcs_swarm_receipt_session_offer(rc->up, &rc->seed_x, rc->peer,
                                              SW_DAY, rc->offer));
@@ -254,9 +339,11 @@ static int session_case_delayed_verification(struct receipt_session_ctx *rc,
     SW_CHECK("delayed: both peers settled",
              vcs_swarm_receipt_session_settled(rc->up, rc->peer) &&
              vcs_swarm_receipt_session_settled(rc->down, rc->peer));
+    failures += session_case_accepted_dump(rc);
     failures += session_case_delayed_credit(rc, seeder, leecher);
     free(rc->reply);
     rc->reply = NULL;
+    failures += session_case_ahead_preserves(rc, leecher);
     return failures;
 }
 
@@ -275,6 +362,7 @@ int t_swarm_receipt_session(void)
     failures += session_case_delayed_verification(&rc, &seeder, &leecher);
     failures += session_case_offer_and_complete(&rc, &seeder, &leecher);
     failures += session_case_replay_and_refusals(&rc, &seeder, &leecher);
+    failures += session_case_observation_identity(&rc);
     failures += session_case_persist(&seeder);
 
     vcs_swarm_receipt_session_free(rc.up);

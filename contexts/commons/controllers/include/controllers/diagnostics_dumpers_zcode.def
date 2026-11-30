@@ -53,7 +53,11 @@
                "ZCODE package swarm dual-signed receipts: whether the "
                "receipt session is armed, a short local pubkey prefix, "
                "settled peer count, and bounded per-peer settled/"
-               "have_remote flags; enabled=false and present=false when "
+               "have_remote flags; when known, root and exact byte count "
+               "(decimal string) from the last successful receipt handle. "
+               "Session-local, not a durable book query; may outlast the "
+               "peer connection. "
+               "enabled=false and present=false when "
                "hosting is off or identity is unavailable; never exposes "
                "secrets, wallet material, or datadir paths",
                "runtime", "runtime",

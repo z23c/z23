@@ -12,6 +12,8 @@
 #include "vcs/package_swarm_node.h"
 #include "vcs/service_receipt.h"
 
+#include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -177,6 +179,20 @@ bool boot_zcode_swarm_receipt_dump_session_json(
         json_push_kv_int(&row, "peer_id", (int64_t)ids[i]);
         json_push_kv_bool(&row, "settled", settled);
         json_push_kv_bool(&row, "have_remote", have_remote);
+        uint8_t root[32];
+        uint64_t bytes;
+        if (vcs_swarm_receipt_session_last_accepted(session, ids[i], root,
+                                                    &bytes)) {
+            char hex[65], decimal[21];
+            zcl_hex_encode(root, 32, hex);
+            (void)snprintf(decimal, sizeof(decimal), "%" PRIu64, bytes);
+            if (!json_push_kv_str(&row, "last_accepted_root", hex) ||
+                !json_push_kv_str(&row, "last_accepted_bytes", decimal)) {
+                json_free(&row);
+                json_free(&peers);
+                return false;
+            }
+        }
         json_push_back(&peers, &row);
         json_free(&row);
     }

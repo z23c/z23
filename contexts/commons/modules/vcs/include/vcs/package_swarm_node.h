@@ -266,6 +266,14 @@ bool vcs_swarm_receipt_session_remote_pub(
 bool vcs_swarm_receipt_session_settled(
     const struct vcs_swarm_receipt_session *s, uint64_t peer);
 
+/* Last successful session handle (accepted or verified duplicate) for this
+ * peer's current identity. This is not a durable book query: a handle can
+ * fail after the book accepts. Session-local; the peer may since have
+ * disconnected. False includes absence and a changed peer identity. */
+bool vcs_swarm_receipt_session_last_accepted(
+    const struct vcs_swarm_receipt_session *s, uint64_t peer,
+    uint8_t root[32], uint64_t *verified_bytes);
+
 /* Used receipt-session peer ids (bounded, slot order). Read-only. */
 size_t vcs_swarm_receipt_session_peer_ids(
     const struct vcs_swarm_receipt_session *s, uint64_t *out, size_t max);
