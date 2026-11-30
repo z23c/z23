@@ -208,6 +208,17 @@ uint64_t vcs_package_store_quota_bytes(void);
 void vcs_package_store_set_deferred_sync(bool enabled);
 bool vcs_package_store_deferred_sync_enabled(void);
 
+/* Strict, read-only snapshot of one existing store's signed release cursor.
+ * This does not reserve a sequence or observe releases on other stores. */
+enum vcs_package_publisher_observe_result {
+    VCS_PACKAGE_PUBLISHER_OBSERVED,
+    VCS_PACKAGE_PUBLISHER_BUSY,
+    VCS_PACKAGE_PUBLISHER_UNAVAILABLE,
+};
+enum vcs_package_publisher_observe_result vcs_package_store_observe_publisher(
+    const char *datadir, const uint8_t publisher[33], bool *found,
+    uint64_t *sequence, uint8_t release_id[32]);
+
 /* Open (creating + recovering) the store beneath <datadir>/zcode with the
  * given quota, or close it. Open runs the full crash recovery described
  * above; returns NULL on I/O or allocation failure (logged). */

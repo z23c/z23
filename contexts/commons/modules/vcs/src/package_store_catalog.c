@@ -1306,24 +1306,19 @@ struct vcs_package_accept *store_replay_releases(const char *root,
     return projection;
 }
 
-/* Validate legacy releases before any recovery, without quarantining damage. */
-bool store_legacy_release_history_valid(const char *root)
+/* Strict read-only replay, sharing the store's own acceptance projection. */
+struct vcs_package_accept *store_readonly_release_projection(const char *root)
 {
     char dir[STORE_PATH_MAX];
     int n = snprintf(dir, sizeof(dir), "%s/releases", root);
-    if (n <= 0 || (size_t)n >= sizeof(dir)) return false;
-    struct platform_file_metadata metadata;
-    enum platform_file_metadata_result state = platform_file_metadata_read(dir, &metadata);
-    if (state == PLATFORM_FILE_METADATA_MISSING) return true;
+    if (n <= 0 || (size_t)n >= sizeof(dir)) return NULL;
     uintptr_t handle;
-    if (!platform_private_directory_open_validated_traverse(dir, &handle)) return false;
+    if (!platform_private_directory_open_validated_traverse(dir, &handle)) return NULL;
     struct store_replay rp = { .root = root, .dir = dir, .read_only = true };
     struct vcs_package_accept *projection = store_release_collect(&rp) ? store_replay_project(&rp) : NULL;
     platform_private_directory_close(handle);
     free(rp.rows);
-    if (!projection) return false;
-    vcs_package_accept_free(projection);
-    return true;
+    return projection;
 }
 
 /* ── admission: releases ────────────────────── */

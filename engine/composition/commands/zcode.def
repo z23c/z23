@@ -2664,6 +2664,25 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_zcode_package_guide)
 
 ZCL_COMMAND_READY_READ(
+    "zcode.package.publish.head", "zcode.package.publish", "",
+    "Observe a local store publisher head",
+    "Strictly replays the selected existing store's signed accepted releases "
+    "across package names under its read-only lock. An unseen publisher is "
+    "distinct from unavailable history or a busy store. Sequence is a decimal "
+    "string. This observation reserves nothing, covers only the selected "
+    "store, and creates no store contents.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "zcode,package,publisher,sequence,head,local,observe",
+    "zcl.zcode_publisher_head.input.v1", "zcl.zcode_publisher_head.v1",
+    "publisher_pubkey,datadir", "",
+    "z23 zcode.package.publish.head --input='{\"publisher_pubkey\":\"<66hex>\"}'",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_zcode_publisher_head)
+
+ZCL_COMMAND_READY_READ(
     "zcode.package.search", "zcode.package", "",
     "Search locally committed packages",
     "Bounded rows over the package index — a projection rebuilt from the "

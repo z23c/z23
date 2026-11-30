@@ -638,6 +638,7 @@ void zcl_native_handle_zcode_publish_commit(const struct zcl_command_request *, 
 void zcl_native_handle_zcode_package_publish_plan(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_package_publish_commit(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_package_guide(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_zcode_publisher_head(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_package_search(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_package_library(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_package_show(const struct zcl_command_request *, struct zcl_command_reply *);

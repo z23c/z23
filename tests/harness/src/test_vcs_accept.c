@@ -23,6 +23,9 @@
 #include "test/test_core.h"
 
 #include "vcs/package_accept.h"
+#include "vcs/package_store.h"
+#include "platform/private_file.h"
+#include "base/hex.h"
 
 #include "chain/chainparams.h"
 #include "core/uint256.h"
@@ -403,6 +406,138 @@ static int t_accept_invalid_and_strings(void)
     return failures;
 }
 
+struct va_observer_fixture {
+    char dir[512];
+    struct vcs_package_release first, latest;
+    uint8_t expected[32];
+};
+
+static int t_observe_empty(struct va_observer_fixture *f)
+{
+    int failures = 0;
+    uint8_t id[32] = {0};
+    uint64_t sequence = 0;
+    bool found = false;
+    VA_CHECK("observer: missing store unavailable",
+        vcs_package_store_observe_publisher(f->dir, f->first.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_UNAVAILABLE);
+    struct vcs_package_store *store = vcs_package_store_open(f->dir, 1000000);
+    bool opened = store != NULL;
+    if (store) vcs_package_store_close(store);
+    VA_CHECK("observer: existing empty store is unseen",
+        opened && vcs_package_store_observe_publisher(f->dir, f->first.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_OBSERVED && !found);
+    chain_params_select(CHAIN_REGTEST);
+    VA_CHECK("observer: foreign chain binding refused",
+        opened && vcs_package_store_observe_publisher(f->dir, f->first.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_UNAVAILABLE);
+    chain_params_select(CHAIN_MAIN);
+    return failures;
+}
+
+static bool va_observer_seed(struct va_observer_fixture *f)
+{
+    struct vcs_package_store *store = vcs_package_store_open(f->dir, 1000000);
+    enum vcs_package_accept_result accepted;
+    bool wrote = store &&
+        vcs_package_store_put_release(store, &f->first, &accepted) == VCS_PACKAGE_STORE_OK &&
+        vcs_package_store_put_release(store, &f->latest, &accepted) == VCS_PACKAGE_STORE_OK &&
+        vcs_package_release_id(&f->latest, f->expected) == VCS_PACKAGE_RELEASE_OK;
+    if (store) vcs_package_store_close(store);
+    return wrote;
+}
+
+static int t_observe_head(struct va_observer_fixture *f)
+{
+    int failures = 0;
+    uint8_t id[32] = {0};
+    uint64_t sequence = 0;
+    bool found = false;
+    VA_CHECK("observer: cross-package latest accepted head",
+        vcs_package_store_observe_publisher(f->dir, f->first.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_OBSERVED &&
+        found && sequence == 1005 && memcmp(id, f->expected, sizeof(id)) == 0);
+    struct vcs_package_release other = {0};
+    bool other_ok = va_fixture(&other, 0x22, 1, "other/example");
+    VA_CHECK("observer: absent publisher is unseen",
+        other_ok && vcs_package_store_observe_publisher(f->dir, other.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_OBSERVED && !found);
+    char path[700];
+    (void)snprintf(path, sizeof(path), "%s/zcode/store-process.lock", f->dir);
+    struct platform_private_file lock;
+    platform_private_file_init(&lock);
+    bool locked = platform_private_file_open_locked(path, &lock);
+    VA_CHECK("observer: lock contention is busy",
+        locked && vcs_package_store_observe_publisher(f->dir, f->first.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_BUSY);
+    platform_private_file_close(&lock);
+    return failures;
+}
+
+static int t_observe_legacy(struct va_observer_fixture *f)
+{
+    int failures = 0;
+    char path[700];
+    uint8_t id[32] = {0};
+    uint64_t sequence = 0;
+    bool found = false;
+    (void)snprintf(path, sizeof(path), "%s/zcode/chain-binding.v1", f->dir);
+    bool unbound = remove(path) == 0;
+    VA_CHECK("observer: legacy missing binding verified without repair",
+        unbound && vcs_package_store_observe_publisher(f->dir, f->first.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_OBSERVED &&
+        found && sequence == 1005);
+    FILE *marker = unbound ? fopen(path, "rb") : NULL;
+    VA_CHECK("observer: legacy marker remains absent", unbound && !marker);
+    if (marker) fclose(marker);
+    return failures;
+}
+
+static int t_observe_damage(struct va_observer_fixture *f)
+{
+    int failures = 0;
+    char path[700], hex[65], bad[4] = {0};
+    uint8_t id[32] = {0};
+    uint64_t sequence = 0;
+    bool found = false;
+    zcl_hex_encode(f->expected, sizeof(f->expected), hex);
+    (void)snprintf(path, sizeof(path), "%s/zcode/releases/%s", f->dir, hex);
+    FILE *file = fopen(path, "wb");
+    bool corrupted = file && fwrite("bad", 1, 3, file) == 3;
+    if (file && fclose(file) != 0) corrupted = false;
+    VA_CHECK("observer: corrupt history unavailable",
+        corrupted && vcs_package_store_observe_publisher(f->dir, f->first.publisher_pubkey,
+            &found, &sequence, id) == VCS_PACKAGE_PUBLISHER_UNAVAILABLE);
+    file = corrupted ? fopen(path, "rb") : NULL;
+    bool retained = file && fread(bad, 1, 3, file) == 3 && memcmp(bad, "bad", 3) == 0;
+    if (file) fclose(file);
+    VA_CHECK("observer: damaged bytes remain untouched", retained);
+    return failures;
+}
+
+static int t_observe_store_cursor(void)
+{
+    int failures = 0;
+    struct va_observer_fixture f = {0};
+    chain_params_select(CHAIN_MAIN);
+    bool made = test_mkdtemp(f.dir, sizeof(f.dir), "publisher_observe") != NULL;
+    bool fixtures = va_fixture(&f.first, 0x11, 1, "fixture/first") &&
+                    va_fixture(&f.latest, 0x11, 1005, "fixture/second");
+    VA_CHECK("observer: fixtures", made && fixtures);
+    if (made && fixtures) {
+        failures += t_observe_empty(&f);
+        bool wrote = va_observer_seed(&f);
+        VA_CHECK("observer: signed releases persisted", wrote);
+        if (wrote) {
+            failures += t_observe_head(&f);
+            failures += t_observe_legacy(&f);
+            failures += t_observe_damage(&f);
+        }
+    }
+    if (made) test_rm_rf_recursive(f.dir);
+    return failures;
+}
+
 int test_vcs_accept(void)
 {
     printf("\n=== vcs_accept: node-bound release acceptance ===\n");
@@ -412,6 +547,7 @@ int test_vcs_accept(void)
     failures += t_accept_node_bound_rules();
     failures += t_accept_namespace_binding();
     failures += t_accept_invalid_and_strings();
+    failures += t_observe_store_cursor();
     printf("=== vcs_accept complete: %d failure(s) ===\n", failures);
     return failures;
 }

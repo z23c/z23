@@ -43,6 +43,20 @@
 
 #define STORE_LOG "vcs.store"
 
+/* Legacy history may be absent; a present history must replay fully. */
+bool store_legacy_release_history_valid(const char *root)
+{
+    char dir[STORE_PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s/releases", root);
+    if (n <= 0 || (size_t)n >= sizeof(dir)) return false;
+    struct platform_file_metadata metadata;
+    if (platform_file_metadata_read(dir, &metadata) == PLATFORM_FILE_METADATA_MISSING) return true;
+    struct vcs_package_accept *projection = store_readonly_release_projection(root);
+    if (!projection) return false;
+    vcs_package_accept_free(projection);
+    return true;
+}
+
 bool store_process_lock(struct vcs_package_store *store)
 {
 #ifdef _WIN32
