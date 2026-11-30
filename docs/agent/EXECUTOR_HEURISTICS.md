@@ -25,8 +25,7 @@ n is units dispatched on the recorded day. A row can record incidents and still 
 
 In the recorded 2026-09-03 experiment, a Muse unit required a separate finisher
 before it was counted complete. That historical arrangement does not require
-a permanent central role; current completion uses exact checkpoints,
-non-author review, and qualified native acceptance.
+a permanent central role. Current completion is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
 
 ## Historical structural observations
 
