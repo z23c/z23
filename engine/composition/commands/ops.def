@@ -1435,6 +1435,22 @@ ZCL_COMMAND_READY_COMMAND(
  * fleet binary swarm; it needs no chain, no wallet and zero ZCL. */
 ZCL_COMMAND_BRANCH("ops.release", "ops", "Fleet release signing",
                    ZCL_COMMAND_LAYER_OPS)
+ZCL_COMMAND_READY_READ(
+    "ops.release.inspect", "ops.release", "",
+    "Derive the package root of a flat POSIX release directory",
+    "On POSIX, checks every file listed in MANIFEST.sha256 and derives the same "
+    "mode-sensitive package root as ops release sign, including the "
+    "manifest itself. Unlisted files are ignored; member requires an exact "
+    "listed filename. Pass package_root to zcode release verify with a trusted "
+    "signer pin before trusting the listed bytes.", 0,
+    "release,inspect,manifest,package,root", "zcl.ops_release_inspect.input.v1",
+    "zcl.ops_release_inspect.v1", "release_dir,member", "release_dir",
+    "z23 ops release inspect --release_dir=<directory>",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_PUBLIC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_ops_release_inspect)
+
 ZCL_COMMAND_READY_COMMAND(
     "ops.release.sign", "ops.release", "",
     "Sign a landed-main fleet release with the ZRS1 hybrid release key",

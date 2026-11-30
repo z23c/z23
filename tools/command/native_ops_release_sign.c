@@ -175,7 +175,7 @@ static bool ors_mismatch(struct zcl_command_reply *reply, const char *why,
 static bool ors_read_small(int dirfd, const char *name, char *buf, size_t cap,
                            size_t *len)
 {
-    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return false;
     struct stat st;
@@ -183,7 +183,7 @@ static bool ors_read_small(int dirfd, const char *name, char *buf, size_t cap,
               st.st_size > 0 && (size_t)st.st_size < cap;
     ssize_t n = ok ? read(fd, buf, cap - 1u) : -1;
     close(fd);
-    if (n != (ssize_t)st.st_size)
+    if (!ok || n < 0 || n != (ssize_t)st.st_size)
         return false;
     buf[n] = '\0';
     *len = (size_t)n;
@@ -259,7 +259,7 @@ static bool ors_hash_fd(int fd, uint64_t size, uint32_t chunks,
 /* A plain, not-too-large file opened without following a symlink, or -1. */
 static int ors_open_plain(int dirfd, const char *name, struct stat *st)
 {
-    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = openat(dirfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd >= 0 && (fstat(fd, st) != 0 || !S_ISREG(st->st_mode) ||
                     (uint64_t)st->st_size > VCS_PACKAGE_MAX_FILE_BYTES)) {
         close(fd);
@@ -305,9 +305,21 @@ static bool ors_add_file(struct zcl_command_reply *reply, int dirfd,
                         name);
 }
 
+static bool ors_member_check(struct zcl_command_reply *reply,
+                             const struct ors_entry *ents, size_t count,
+                             const char *member)
+{
+    if (!member) return true;
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(ents[i].name, member) == 0) return true;
+    ors_fail(reply, ZCL_COMMAND_EXIT_FAILED, "RELEASE_MEMBER_UNLISTED",
+             "execute", false, "member is not listed in MANIFEST.sha256", member);
+    return false;
+}
+
 /* Re-derive MANIFEST.sha256 and fold the package root. */
 static bool ors_root(struct zcl_command_reply *reply, const char *release_dir,
-                     uint8_t root[32], size_t *files)
+                     uint8_t root[32], size_t *files, const char *member)
 {
     int dirfd = open(release_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dirfd < 0) {
@@ -324,10 +336,14 @@ static bool ors_root(struct zcl_command_reply *reply, const char *release_dir,
     struct vcs_package_manifest m;
     vcs_package_manifest_init(&m);
     bool ok = ents != NULL;
+    if (!ok)
+        ors_fail(reply, ZCL_COMMAND_EXIT_INTERNAL, "OUT_OF_MEMORY", "execute",
+                 false, "cannot allocate manifest entries", release_dir);
     if (ok && !ors_read_small(dirfd, ORS_MANIFEST, text, sizeof(text), &len))
         ok = ors_mismatch(reply, "MANIFEST.sha256 is missing, empty, "
                           "oversize or not a plain file", release_dir);
     ok = ok && ors_parse(reply, text, ents, &count);
+    if (ok) ok = ors_member_check(reply, ents, count, member);
     for (size_t i = 0; ok && i < count; i++)
         ok = ors_add_file(reply, dirfd, ents[i].name, ents[i].sha, &m);
     ok = ok && ors_add_file(reply, dirfd, ORS_MANIFEST, NULL, &m);
@@ -574,7 +590,7 @@ static void ors_execute(const struct zcl_command_request *request,
     }
     /* Every refusal comes before the first write. */
     if (!ors_landed(repo, p.commit, reply) ||
-        !ors_root(reply, p.dir, p.root, &p.files))
+        !ors_root(reply, p.dir, p.root, &p.files, NULL))
         return;
     struct ors_job *job = zcl_malloc(sizeof(*job), "ors.job");
     if (!job) {
@@ -588,6 +604,54 @@ static void ors_execute(const struct zcl_command_request *request,
 }
 #endif /* _WIN32 */
 
+void zcl_native_handle_ops_release_inspect(
+    const struct zcl_command_request *request,
+    struct zcl_command_reply *reply)
+{
+    if (!request || !reply)
+        return;
+#if defined(_WIN32)
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+                           ZCL_COMMAND_EXIT_FAILED, "UNSUPPORTED_PLATFORM",
+                           "normalize", false, false,
+                           "release inspection needs POSIX file semantics",
+                           "ops.release.inspect");
+#else
+    const char *dir = slot_json_str(request->input, "release_dir");
+    const char *member = slot_json_str(request->input, "member");
+    const struct json_value *member_value = json_get(request->input, "member");
+    if (member_value && (!member || !*member)) {
+        slot_refuse(reply, "BAD_INPUT", "member must be a nonempty filename",
+                    "ops.release.inspect");
+        return;
+    }
+    if (!dir || !*dir) {
+        slot_refuse(reply, "MISSING_INPUT", "release_dir is required",
+                    "ops.release.inspect");
+        return;
+    }
+    if (strlen(dir) + 64u >= ORS_PATH_MAX) {
+        slot_refuse(reply, "BAD_RELEASE_DIR", "release_dir path too long",
+                    "ops.release.inspect");
+        return;
+    }
+    uint8_t root[32];
+    size_t files = 0;
+    if (!ors_root(reply, dir, root, &files, member))
+        return;
+    char root_hex[65];
+    HexStr(root, sizeof(root), false, root_hex, sizeof(root_hex));
+    if (!json_push_kv_str(&reply->data, "package_root", root_hex) ||
+        !json_push_kv_int(&reply->data, "files", (int64_t)files) ||
+        (member && !json_push_kv_str(&reply->data, "member", member))) {
+        ors_fail(reply, ZCL_COMMAND_EXIT_INTERNAL, "OUT_OF_MEMORY", "execute",
+                 false, "cannot construct inspection reply", "ops.release.inspect");
+        return;
+    }
+    reply->status = ZCL_COMMAND_STATUS_PASSED;
+    reply->exit_code = ZCL_COMMAND_EXIT_OK;
+#endif
+}
 void zcl_native_handle_ops_release_sign(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)

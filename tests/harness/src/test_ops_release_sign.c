@@ -590,6 +590,84 @@ static int ort_test_no_overwrite(struct ort_fx *fx)
     return failures;
 }
 
+static void ort_inspect(const struct ort_fx *fx, const char *member, struct ort_cmd *c)
+{
+    ort_init(c, "zcl.ops_release_inspect.v1");
+    if (member) json_push_kv_str(&c->input, "member", member);
+    json_push_kv_str(&c->input, "release_dir", fx->rel);
+    zcl_native_handle_ops_release_inspect(&c->request, &c->reply);
+}
+
+static int ort_test_inspect_changes(struct ort_fx *fx, const char *first)
+{
+    int failures = 0;
+    struct ort_cmd c;
+    const char *actual;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/z23-package-verify", fx->rel);
+    bool changed = chmod(path, 0755) == 0;
+    ort_inspect(fx, NULL, &c);
+    actual = ort_str(&c, "package_root");
+    failures += ort_check(changed && ort_ok(&c) && actual &&
+                          strcmp(actual, first) != 0,
+                          "inspect binds the executable mode");
+    ort_free(&c);
+    chmod(path, 0644);
+    bool fifo = unlink(path) == 0 && mkfifo(path, 0600) == 0;
+    ort_inspect(fx, NULL, &c);
+    failures += ort_check(fifo && ort_code(&c, "RELEASE_MANIFEST_MISMATCH"),
+                          "inspect refuses a listed FIFO without waiting");
+    ort_free(&c);
+    unlink(path);
+    ort_write(path, fx->small, ORT_SMALL, 0644);
+    changed = ort_write(path, "changed", 7, 0644);
+    ort_inspect(fx, NULL, &c);
+    failures += ort_check(changed && ort_code(&c, "RELEASE_MANIFEST_MISMATCH"),
+                          "inspect rejects changed listed bytes");
+    ort_free(&c);
+    ort_write(path, fx->small, ORT_SMALL, 0644);
+    return failures;
+}
+
+static int ort_test_inspect(struct ort_fx *fx)
+{
+    int failures = 0;
+    struct ort_cmd c;
+    struct vcs_package_manifest m;
+    uint8_t root[32];
+    char expected[65], first[65] = "", path[PATH_MAX];
+    bool folded = ort_expected_root(fx, root, &m);
+    if (folded) HexStr(root, sizeof(root), false, expected, sizeof(expected));
+    vcs_package_manifest_free(&m);
+    ort_inspect(fx, NULL, &c);
+    const char *actual = ort_str(&c, "package_root");
+    if (actual) snprintf(first, sizeof(first), "%s", actual);
+    failures += ort_check(folded && ort_ok(&c) && actual &&
+                          strcmp(actual, expected) == 0,
+                          "inspect matches the independently folded signer root");
+    ort_free(&c);
+    snprintf(path, sizeof(path), "%s/unlisted.txt", fx->rel);
+    bool wrote = ort_write(path, "unlisted", 8, 0644);
+    ort_inspect(fx, NULL, &c);
+    actual = ort_str(&c, "package_root");
+    failures += ort_check(wrote && ort_ok(&c) && actual &&
+                          strcmp(actual, first) == 0,
+                          "inspect ignores an unlisted file");
+    ort_free(&c);
+    ort_inspect(fx, "unlisted.txt", &c);
+    failures += ort_check(ort_code(&c, "RELEASE_MEMBER_UNLISTED"),
+                          "inspect refuses an unlisted requested member");
+    ort_free(&c);
+    ort_inspect(fx, "z23-package-verify", &c);
+    actual = ort_str(&c, "package_root");
+    failures += ort_check(ort_ok(&c) && actual && strcmp(actual, first) == 0,
+                          "inspect accepts a listed requested member");
+    ort_free(&c);
+    unlink(path);
+    failures += ort_test_inspect_changes(fx, first);
+    return failures;
+}
+
 int test_ops_release_sign(void)
 {
     struct ort_fx fx;
@@ -600,6 +678,7 @@ int test_ops_release_sign(void)
         return 1;
     }
     failures += ort_test_good(&fx);
+    failures += ort_test_inspect(&fx);
     failures += ort_test_not_landed(&fx);
     failures += ort_test_tamper(&fx);
     failures += ort_test_no_overwrite(&fx);
