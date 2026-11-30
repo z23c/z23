@@ -240,7 +240,8 @@ ZCL_LTO_FLAG = -flto=thin
 # recursively expanded and reaches LIBS/NODE_C23_LIBS (also recursive) well
 # after TOR_FULL is defined below, so the reference resolves at use time.
 ZCL_DARWIN_TOR_WEAK_UNDEFS = \
-	-Wl,-U,_dynhost_client_fetch -Wl,-U,_dynhost_get_global_service \
+	-Wl,-U,_dynhost_client_fetch -Wl,-U,_dynhost_client_fetch_ex \
+	-Wl,-U,_dynhost_get_global_service \
 	-Wl,-U,_dynhost_stream_close -Wl,-U,_dynhost_stream_open \
 	-Wl,-U,_dynhost_stream_write \
 	-Wl,-U,_hs_parse_address -Wl,-U,_hs_service_find \
