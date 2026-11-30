@@ -427,11 +427,9 @@ L5 is a trivial one-file doc fix, run it any time, zero conflict risk. L6
 produces no code this wave — run it in parallel with everything else, gates
 nothing.
 
-**Haiku+codex→Sonnet-verify workflow** (per project doctrine): for L1/L2/L3/L4, consider implementing with
-`codex exec --dangerously-bypass-approvals-and-sandbox` inside a Haiku
-subagent, then have a separate Sonnet subagent independently run
-`make -j8 build-only && make t ONLY=simnet_wire && make lint` plus read the
-diff before accepting. Do not blindly trust the implementer's self-report.
+**Review**: land L1 through L4 through [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
+The focused group is `make t ONLY=simnet_wire`. The reviewer is not the
+author and reads the diff before accepting the lane.
 
 ## 6. Contradictions / stale-doc findings hit during this pass
 
