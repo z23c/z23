@@ -792,6 +792,8 @@ static int t_failure_detail_selection(void)
     PVM_CHECK("link detail drops driver summary", strstr(out, "collect2") == NULL);
     pv_link_detail_from_stderr("clang", "duplicate symbol: _main\nclang: error: linker failed\n", out, sizeof(out));
     PVM_CHECK("link detail recognizes duplicate symbol", strstr(out, "duplicate symbol: _main") != NULL);
+    pv_link_detail_from_stderr("gcc", "/long/a.o: undefined reference to `missing'\ncollect2: error: ld returned 1\n", out, sizeof(out));
+    PVM_CHECK("link detail names undefined symbol", strstr(out, "undefined reference to `missing'") != NULL);
     pv_link_detail_from_stderr("gcc", "collect2: error: ld returned 1 exit status\n", out, sizeof(out));
     PVM_CHECK("link detail retains fallback", strstr(out, "collect2: error:") != NULL);
     pv_detail_from_stderr("gcc", "src/x.c:4:5: error: expected expression\n", out, sizeof(out));

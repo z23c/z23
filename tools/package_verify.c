@@ -1477,12 +1477,13 @@ static void pv_detail_from_stderr(const char *prefix, const char *stderr_buf,
 }
 
 /* Link drivers often append a generic collect2 error after the actual
- * duplicate-symbol cause. Preserve the cause without its long object path. */
+ * symbol cause. Preserve the cause without its long object path. */
 static void pv_link_detail_from_stderr(const char *prefix, const char *stderr_buf,
                                        char *out, size_t out_cap)
 {
     const char *cause = strstr(stderr_buf, "multiple definition of");
     if (!cause) cause = strstr(stderr_buf, "duplicate symbol");
+    if (!cause) cause = strstr(stderr_buf, "undefined reference to");
     if (!cause) {
         pv_detail_from_stderr(prefix, stderr_buf, out, out_cap);
         return;
