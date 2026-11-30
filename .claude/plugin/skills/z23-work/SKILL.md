@@ -28,8 +28,7 @@ and stop rules. Do exactly one card. Follow these steps in order.
    `z23-dev dev land send --commit=<sha> --bundle_out=<absolute path>`, offer
    it with `z23 fleet bundle offer`, and post a `need` in board room `contrib`
    with the card id, the acceptance command and its result line. Never push a
-   branch; the pre-push hook refuses it. (When `work.submit` exists, call it
-   with `z23_run` instead.)
+   branch; the pre-push hook refuses it.
 6. Stop.
 
 ## Stop rules
