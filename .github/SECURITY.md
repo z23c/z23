@@ -25,16 +25,15 @@ The safety boundary, scanner context, local gates, command authorization, releas
 integrity checks, and reviewer checklist are documented in
 [`docs/node/SECURITY_AND_INTEGRITY.md`](../docs/node/SECURITY_AND_INTEGRITY.md).
 
-## Automated review of pull requests
+## Review before landing
 
-Every outside contribution is security-reviewed before it is merged. The
-reviewer runs `tools/scripts/pr_security_scan.sh` locally over the proposed
-diff, which checks for: consensus divergence from `zclassicd`
-  ([`docs/CONSENSUS_PARITY_DOCTRINE.md`](../docs/CONSENSUS_PARITY_DOCTRINE.md)),
-  supply-chain execution (fetch-and-run / decode-and-run / dynamic load / remote
-  installs / new submodules + workflows), committed secrets, and dangerous C
-  calls. A **HIGH** finding blocks the merge. The scan reads the proposed head as
-inert Git data and executes nothing from it.
+Every outside contribution is security-reviewed before the land queue
+publishes it. The reviewer runs `tools/scripts/pr_security_scan.sh` on the
+proposed diff: consensus divergence from `zclassicd`
+([`docs/CONSENSUS_PARITY_DOCTRINE.md`](../docs/CONSENSUS_PARITY_DOCTRINE.md)),
+supply-chain execution (fetch-and-run, decode-and-run, dynamic load, remote
+installs, new submodules and workflows), committed secrets, and dangerous C
+calls. A **HIGH** finding blocks the landing. The scan executes nothing.
 
 ## Reporting a vulnerability
 
