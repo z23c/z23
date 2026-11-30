@@ -875,7 +875,8 @@ static void fb_op_wiki_read(struct node_db *ndb, const struct json_value *in,
     const char *slug = fb_str(in, "slug", NULL);
     struct db_fleet_board_post row;
     if (!slug || !db_fleet_board_wiki_read_in(ndb, view, slug, &row)) {
-        fb_error(result, "NO_PAGE", "no wiki page with that slug is held here");
+        fb_error(result, "NO_PAGE",
+                 boot_fleet_wiki_missing_message(ndb, view, slug, &row));
         return;
     }
     json_set_object(result);

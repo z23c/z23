@@ -16,6 +16,7 @@
  * values, for anything else. */
 bool boot_fleet_wiki_view_parse(const struct json_value *in,
                                 enum fleet_wiki_view *view, const char **why);
+const char *boot_fleet_wiki_missing_message(struct node_db *ndb, enum fleet_wiki_view view, const char *slug, struct db_fleet_board_post *row);
 
 /* A wiki post (a revision or a typed review) may answer only a page signed
  * under its own scope: a public review of a fleet page would announce the

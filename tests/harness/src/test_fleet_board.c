@@ -5724,6 +5724,93 @@ static bool fb_rpc_op(struct fb_rpc_env *e, const char *op, const char *k1,
     return ok;
 }
 
+static bool fb_scope_hint_page(struct node_db *db, struct fleet_board_post *post)
+{
+    uint8_t seed[32], pk[32];
+    int64_t now = (int64_t)platform_time_wall_time_t();
+    fb_test_identity(31, seed, pk);
+    fb_test_compose(post, FLEET_BOARD_KIND_WIKI, "scribe", "private body",
+                    (uint64_t)now, 3600);
+    fb_test_scope(post, FLEET_BOARD_SCOPE_FLEET, "");
+    (void)snprintf(post->slug, sizeof(post->slug), "scope-hint-page");
+    (void)snprintf(post->title, sizeof(post->title), "Private title");
+    return fleet_board_post_sign(post, seed, pk) == FLEET_BOARD_OK &&
+           db_fleet_board_post_ingest(db, post, now, NULL) == FLEET_BOARD_OK;
+}
+
+static int test_fleet_wiki_scope_hint_public(void)
+{
+    int failures = 0;
+    struct fb_rpc_env e;
+    struct fleet_board_post post;
+    struct json_value r;
+    bool opened = false;
+    json_init(&r);
+    TEST("fleet wiki: public slug read hints fleet scope without page content") {
+        ASSERT(fb_rpc_env_open(&e)); opened = true;
+        ASSERT(fb_scope_hint_page(&e.db, &post));
+        ASSERT(fb_rpc_op(&e, "wiki_read", "slug", "scope-hint-page", NULL, NULL, &r));
+        ASSERT(json_get(&r, "ok") && !json_get_bool(json_get(&r, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&r, "code")), "NO_PAGE");
+        ASSERT(!json_get(&r, "id") && !json_get(&r, "title") &&
+               !json_get(&r, "text") && !json_get(&r, "host") &&
+               !json_get(&r, "created_at"));
+        ASSERT(strstr(json_get_str(json_get(&r, "message")), "scope=fleet") != NULL);
+        PASS();
+    } _test_next:;
+    json_free(&r);
+    if (opened) fb_rpc_env_close(&e);
+    return failures;
+}
+
+static int test_fleet_wiki_scope_hint_unknown(void)
+{
+    int failures = 0;
+    struct fb_rpc_env e;
+    struct json_value r;
+    bool opened = false;
+    json_init(&r);
+    TEST("fleet wiki: unknown public slug keeps its original refusal") {
+        ASSERT(fb_rpc_env_open(&e)); opened = true;
+        ASSERT(fb_rpc_op(&e, "wiki_read", "slug", "scope-hint-unknown", NULL, NULL, &r));
+        ASSERT(json_get(&r, "ok") && !json_get_bool(json_get(&r, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&r, "code")), "NO_PAGE");
+        ASSERT_STR_EQ(json_get_str(json_get(&r, "message")),
+                      "no wiki page with that slug is held here");
+        PASS();
+    } _test_next:;
+    json_free(&r);
+    if (opened) fb_rpc_env_close(&e);
+    return failures;
+}
+
+static int test_fleet_wiki_scope_hint_fleet(void)
+{
+    int failures = 0;
+    struct fb_rpc_env e;
+    struct fleet_board_post post;
+    struct json_value r;
+    char id[65], host[65];
+    bool opened = false;
+    json_init(&r);
+    TEST("fleet wiki: fleet slug read still returns the fleet page") {
+        ASSERT(fb_rpc_env_open(&e)); opened = true;
+        ASSERT(fb_scope_hint_page(&e.db, &post));
+        fleet_board_id_to_hex(post.id, id);
+        fleet_board_id_to_hex(post.host_pubkey, host);
+        ASSERT(fb_rpc_op(&e, "wiki_read", "slug", "scope-hint-page", "scope", "fleet", &r));
+        ASSERT(json_get_bool(json_get(&r, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&r, "id")), id);
+        ASSERT_STR_EQ(json_get_str(json_get(&r, "host")), host);
+        ASSERT_STR_EQ(json_get_str(json_get(&r, "title")), "Private title");
+        ASSERT_STR_EQ(json_get_str(json_get(&r, "text")), "private body");
+        PASS();
+    } _test_next:;
+    json_free(&r);
+    if (opened) fb_rpc_env_close(&e);
+    return failures;
+}
+
 static void fb_max_entry(char *out, size_t cap, const char *topic)
 {
     char rule[FLEET_WIKI_ENTRY_RULE_MAX + 1], why[301], ev[301];
@@ -18933,6 +19020,9 @@ int test_fleet_board(void)
      * test_fleet_board_public_no_grant_needed() and fleet_roles. */
     zcl_fleet_role_checker_install_permissive_for_testing();
     failures += test_fleet_board_menu_from_ops();
+    failures += test_fleet_wiki_scope_hint_public();
+    failures += test_fleet_wiki_scope_hint_unknown();
+    failures += test_fleet_wiki_scope_hint_fleet();
     failures += test_fleet_board_codec();
     failures += test_fleet_board_bounds();
     failures += test_fleet_board_frames();
