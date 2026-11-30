@@ -2479,7 +2479,7 @@ WIKI_RUNTIME_ARCHIVE_SRCS = tools/dev/wiki_runtime.c \
     $(addprefix core/modules/crypto/src/,ed25519.c random_secret.c sha512.c) \
     $(addprefix platform/modules/base/src/,cleanse.c log_level.c result.c safe_alloc.c) \
     platform/modules/encoding/src/utilstrencodings.c platform/modules/json/src/json.c \
-    $(addprefix platform/modules/platform/src/,clock.c private_directory.c private_file.c rng.c) \
+    $(addprefix platform/modules/platform/src/,clock.c file_stream.c private_directory.c private_file.c rng.c) \
     platform/modules/sha3/src/sha3.c \
     $(addprefix platform/modules/util/src/,log_json.c spawn.c spawn_binary.c trace.c util.c)
 NODE_C23_WIKI_RUNTIME_OBJS = $(if $(and $(NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED),$(filter -march=x86-64-v3,$(ZCL_ARCH_CFLAGS))),\
