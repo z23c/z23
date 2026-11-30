@@ -1314,6 +1314,14 @@ static int test_code_guide_paths(void)
         ASSERT(n > 0 && (size_t)n < sizeof(abs));
         struct zcl_command_reply reply;
 
+        cg_guide_paths(cwd, "apps/skycombat/", &reply);
+        ASSERT(reply.exit_code == ZCL_COMMAND_EXIT_OK);
+        const struct json_value *local = json_get(&reply.data, "owners");
+        ASSERT(local && json_size(local) == 1);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(local, 0), "file")),
+                      "apps/skycombat/AGENTS.md");
+        zcl_command_reply_free(&reply);
+
         cg_guide_paths(cwd, "tests/harness/src/", &reply);
         ASSERT(reply.exit_code == ZCL_COMMAND_EXIT_OK);
         zcl_command_reply_free(&reply);

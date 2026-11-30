@@ -392,13 +392,17 @@ static bool cb_owner_file(const char *root, const char *path, char *rel,
     size_t len = strlen(path);
     memcpy(dir, path, len + 1);
     for (;;) {
+        if (len + sizeof("/AGENTS.md") <= CB_PATH_CAP) {
+            memcpy(rel, dir, len);
+            memcpy(rel + len, "/AGENTS.md", sizeof("/AGENTS.md"));
+            if (cb_read_head(root, rel, head, CB_HEAD_CAP))
+                return true;
+        }
         char *slash = strrchr(dir, '/');
         if (!slash)
             break;
+        len = (size_t)(slash - dir);
         *slash = '\0';
-        (void)snprintf(rel, CB_PATH_CAP, "%s/AGENTS.md", dir);
-        if (cb_read_head(root, rel, head, CB_HEAD_CAP))
-            return true;
     }
     (void)snprintf(rel, CB_PATH_CAP, "AGENTS.md");
     return cb_read_head(root, rel, head, CB_HEAD_CAP) > 0;
