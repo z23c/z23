@@ -219,6 +219,37 @@ static bool zpd_prepare_push_fields(struct zcl_command_reply *reply,
         json_push_kv_bool(&reply->data, "read_only", true) &&
         json_push_kv_str(&reply->data, "signature_status", "unsigned");
 }
+/* Bounded install-relative paths use the same mapper as installation. */
+static bool zpd_prepare_programs(struct zcl_command_reply *reply,
+    const struct vcs_package_prepared *prepared)
+{
+    const struct vcs_package_recipe_strings *programs = &prepared->recipe.programs;
+    const char *slash = strchr(prepared->release.name, '/');
+    const char *short_name = slash ? slash + 1 : prepared->release.name;
+    struct json_value outputs;
+    json_init(&outputs);
+    json_set_array(&outputs);
+    size_t shown = 0, bytes = 0;
+    bool ok = true;
+    for (; shown < programs->count && shown < 4; ++shown) {
+        char path[VCS_PACKAGE_PATH_MAX + 1u];
+        if (!vcs_package_recipe_program_output(programs->items[shown],
+                                                short_name, path, sizeof(path))) {
+            ok = false;
+            break;
+        }
+        size_t len = strlen(path);
+        if (bytes + len > 512u) break;
+        if (!zpd_push_back_str(&outputs, path)) { ok = false; break; }
+        bytes += len;
+    }
+    ok = ok && json_push_kv_int(&reply->data, "program_count", (int64_t)programs->count) &&
+        json_push_kv_bool(&reply->data, "program_outputs_truncated", shown < programs->count) &&
+        json_push_kv(&reply->data, "program_outputs", &outputs);
+    json_free(&outputs);
+    return ok;
+}
+
 /* When the large wires were left out, name the one command that writes them
  * all to files, with the same source and release inputs so its roots match. */
 static void zpd_prepare_next_export(const struct zcl_command_request *request,
@@ -253,7 +284,8 @@ void zcl_native_handle_zcode_package_dev_prepare(
     struct vcs_package_prepared prepared;
     if (!zpd_prepare_source(request, reply, &prepared)) return;
     bool ok = zpd_prepare_push_wires(reply, &prepared) &&
-        zpd_prepare_push_fields(reply, &prepared);
+        zpd_prepare_push_fields(reply, &prepared) &&
+        zpd_prepare_programs(reply, &prepared);
     vcs_package_prepared_free(&prepared);
     const struct json_value *truncated = json_get(&reply->data, "truncated");
     if (ok && truncated && json_get_bool(truncated))

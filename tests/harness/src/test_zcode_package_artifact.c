@@ -410,6 +410,77 @@ static bool artifact_seal_hex_hint(const struct artifact_fixture *fixture, const
     free(hex); free(bytes); json_free(&input); json_free(&sealed); json_free(&file_input);
     return ok;
 }
+static int artifact_prepare_programs(void)
+{
+    int failures = 0;
+    struct artifact_fixture fixture = {0};
+    struct json_value input = {0};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.zcode_package_dev_prepare.v1");
+    TEST_CASE("package prepare: declared program reports the installer output path") {
+        ASSERT(artifact_fixture_open(&fixture));
+        char app[1600], metadata[1600];
+        ASSERT(artifact_path(app, sizeof(app), fixture.source, "app"));
+        ASSERT(platform_directory_create(app, 0700) == 0);
+        ASSERT(artifact_fixture_file(&fixture, "app/main.c", "int main(void) { return 0; }\n"));
+        ASSERT(artifact_path(metadata, sizeof(metadata), fixture.source, "zcode-package.json"));
+        ASSERT(unlink(metadata) == 0);
+        ASSERT(artifact_fixture_file(&fixture, "zcode-package.json",
+            "{\"schema\":1,\"name\":\"zclassic23/artifact-fixture\",\"semver\":\"0.1.0\",\"language\":\"c23\",\"license\":\"MIT\",\"source_dir\":\"src\",\"include_dir\":\"include\",\"dependencies\":[],\"programs\":[\"app/main.c\"]}\n"));
+        ASSERT(artifact_prepare_input(&input, &fixture, false));
+        struct zcl_command_request request = {.input = &input};
+        zcl_native_handle_zcode_package_dev_prepare(&request, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(json_get_int(json_get(&reply.data, "program_count")), 1);
+        ASSERT(!json_get_bool(json_get(&reply.data, "program_outputs_truncated")));
+        const char *path = json_get_str(json_at(json_get(&reply.data, "program_outputs"), 0));
+        ASSERT(path != NULL);
+        ASSERT_EQ(strcmp(path, "bin/artifact-fixture"), 0);
+    } TEST_END
+    json_free(&input);
+    zcl_command_reply_free(&reply);
+    if (fixture.home[0]) test_rm_rf(fixture.home);
+    return failures;
+}
+
+static int artifact_prepare_many_programs(void)
+{
+    int failures = 0;
+    struct artifact_fixture fixture = {0};
+    struct json_value input = {0}, reply = {0};
+    static const char *const prepare[] = {"dev", "prepare", NULL};
+    TEST_CASE("package prepare: full response bounds program output projection") {
+        ASSERT(artifact_fixture_open(&fixture));
+        char app[1600], metadata[1600];
+        ASSERT(artifact_path(app, sizeof(app), fixture.source, "app"));
+        ASSERT(platform_directory_create(app, 0700) == 0);
+        for (unsigned i = 0; i < 5; ++i) {
+            char leaf[40];
+            ASSERT(snprintf(leaf, sizeof(leaf), "app/p%u.c", i) > 0);
+            ASSERT(artifact_fixture_file(&fixture, leaf, "int main(void) { return 0; }\n"));
+        }
+        ASSERT(artifact_path(metadata, sizeof(metadata), fixture.source, "zcode-package.json"));
+        ASSERT(unlink(metadata) == 0);
+        ASSERT(artifact_fixture_file(&fixture, "zcode-package.json",
+            "{\"schema\":1,\"name\":\"zclassic23/artifact-fixture\",\"semver\":\"0.1.0\",\"language\":\"c23\",\"license\":\"MIT\",\"source_dir\":\"src\",\"include_dir\":\"include\",\"dependencies\":[],\"programs\":[\"app/p0.c\",\"app/p1.c\",\"app/p2.c\",\"app/p3.c\",\"app/p4.c\"]}\n"));
+        ASSERT(artifact_prepare_input(&input, &fixture, false));
+        ASSERT(artifact_native(&fixture, prepare, &input, &reply, true));
+        const struct json_value *data = json_get(&reply, "data");
+        const struct json_value *count = json_get(data, "program_count");
+        const struct json_value *cut = json_get(data, "program_outputs_truncated");
+        const struct json_value *paths = json_get(data, "program_outputs");
+        ASSERT(count && count->type == JSON_INT && json_get_int(count) == 5);
+        ASSERT(cut && cut->type == JSON_BOOL && json_get_bool(cut));
+        ASSERT(paths && paths->type == JSON_ARR && json_size(paths) == 4);
+        ASSERT(strcmp(json_get_str(json_at(paths, 0)), "bin/p0") == 0);
+        ASSERT(strcmp(json_get_str(json_at(paths, 3)), "bin/p3") == 0);
+    } TEST_END
+    json_free(&input);
+    json_free(&reply);
+    if (fixture.home[0]) test_rm_rf(fixture.home);
+    return failures;
+}
+
 static int artifact_binary_roundtrip(void)
 {
     int failures = 0; struct artifact_fixture fixture = {0}; struct json_value input = {0}, prepared = {0}, sealed = {0}, reply = {0};
@@ -424,6 +495,14 @@ static int artifact_binary_roundtrip(void)
         ASSERT(json_get(&reply, "error") == NULL); ASSERT(json_get_bool(json_get(prepare_data, "truncated")));
         ASSERT(json_get(prepare_data, "manifest_hex") == NULL); ASSERT(json_get(prepare_data, "package_root") != NULL);
         ASSERT(json_get_int(json_get(prepare_data, "manifest_bytes")) > 8192);
+        const struct json_value *zero_count = json_get(prepare_data, "program_count");
+        const struct json_value *zero_cut = json_get(prepare_data, "program_outputs_truncated");
+        const struct json_value *zero_paths = json_get(prepare_data, "program_outputs");
+        ASSERT(zero_count && zero_count->type == JSON_INT && json_get_int(zero_count) == 0);
+        ASSERT(zero_cut && zero_cut->type == JSON_BOOL && !json_get_bool(zero_cut));
+        ASSERT(zero_paths && zero_paths->type == JSON_ARR && json_size(zero_paths) == 0);
+        ASSERT(!json_get_bool(json_get(prepare_data, "program_outputs_truncated")));
+        ASSERT(json_at(json_get(prepare_data, "program_outputs"), 0) == NULL);
         json_free(&input); ASSERT(artifact_prepare_input(&input, &fixture, true)); ASSERT(artifact_native(&fixture, exporting, &input, &prepared, true));
         const struct json_value *data = json_get(&prepared, "data"); ASSERT(data != NULL);
         ASSERT(json_get_int(json_get(data, "manifest_bytes")) > 8192); ASSERT(artifact_verify_exports(&fixture, data));
@@ -646,7 +725,7 @@ int test_zcode_package_artifact(void)
         artifact_seal_hint_spelling("/release-body.wire", "/manifest.wire", "/recipe.wire") +
         artifact_seal_hint_spelling(NULL, "<artifact_dir>/manifest.wire", "<artifact_dir>/recipe.wire") +
         artifact_seal_hint_length(119) + artifact_seal_hint_length(120) +
-        artifact_seal_hint_length(150) + artifact_seal_hint_length(480) + artifact_peers_rpc() + artifact_binary_roundtrip() + artifact_export_interruption(1, false) +
+        artifact_seal_hint_length(150) + artifact_seal_hint_length(480) + artifact_peers_rpc() + artifact_prepare_programs() + artifact_prepare_many_programs() + artifact_binary_roundtrip() + artifact_export_interruption(1, false) +
         artifact_export_interruption(2, false) + artifact_export_interruption(0, true);
     for (unsigned i = 0; i < 3; ++i) failures += artifact_export_preflight(i);
     for (unsigned i = 0; i < 9; ++i) failures += artifact_reader_refusal(i);
