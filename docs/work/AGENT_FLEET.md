@@ -237,8 +237,7 @@ Initial operation observes explicitly mapped, already-authorized Codex sessions.
 It does not set goals, send turns, launch sessions, purchase credits or publish.
 No dollar cap, model entitlement, server readiness or savings is assumed.
 Automatic execution requires finite budget and deadline policies and completed
-qualification. Publication uses the receipt-gated landing route after one
-non-author review.
+qualification.
 
 ## Source baseline and ownership
 
@@ -709,12 +708,11 @@ fixtures. More efficient paired methods require their own reviewed contract.
 | F | One-host canary, then five-host route/platform expansion | No duplicate dispatch; revocation/partition/restart tests; twenty three-host lifecycle cycles and independent Mac evidence. |
 | G | Receipt-gated publication after non-author review | Exact candidate reproduction, expected-base publication and remote readback; uncertain publication reconciled before retry. |
 
-Each slice hands off source/base, native scope claim, configuration/evidence
-roots, focused checks, limits and next action. Rollback disables new admission
-while keeping observation and reconciliation live. No slice promotes itself from
-fixture success to model, fleet or publication qualification. The next coding
-task is slice A on a current owned base; installed adapter tools alone do not complete
-it. No new model calls or subscription spending are required for A–D fixtures.
+Rollback stops new admission and keeps observation and reconciliation
+live. Fixture success does not qualify a model, a fleet, or publication.
+Slice A on a current owned base is the next coding task; installed
+adapter tools do not complete it. Slices A–D need no new model calls
+or subscription spending.
 
 ## Delivery and acceptance matrix
 
@@ -730,12 +728,11 @@ All rows below remain unqualified until exact candidate evidence is recorded.
 | Fleet and publication | Twenty three-host lifecycle cycles including worker/publisher crashes, independent Linux/arm64 Mac verification, expected-base publication and exact remote readback after non-author review. | NOTRUN |
 | Latency | Warm local query p95 below 100 ms and telemetry acknowledgment p95 within one second under declared healthy-link conditions. | NOTRUN |
 
-Extend registered groups `json`, `engine`, `devagent_outcomes`,
-`devagent_worker`, `devagent_worker_guards`, `build_fabric`, `zcode_dev_objects`
-and affected fleet groups. Use the canonical test runner, followed by applicable
-lint, architecture, generated-interface and integration gates. Deterministic
-fixtures precede model calls. A helper-only test does not qualify its production
-caller; fault tests must observe the actual admission/effect boundary.
+Extend groups `json`, `engine`, `devagent_outcomes`, `devagent_worker`,
+`devagent_worker_guards`, `build_fabric`, `zcode_dev_objects`, and affected
+fleet groups. Deterministic fixtures precede model calls. A helper-only
+test does not qualify its production caller. Fault tests must observe the
+admission and effect boundary.
 
 ## Implementation evidence and next action
 
@@ -822,12 +819,11 @@ primary Linux hosts and the arm64 Mac. The local absence is not a fleet-wide
 blocker. Codex CLI integration is recorded below; it does not qualify the
 accounting, routing or executor changes in the acceptance matrix.
 
-Next action: continue in an existing sanctioned development workspace,
-acquire current native ownership, and safely
-prepare the pinned current source. Implement passive accounting first, using
-synthetic mapped-session fixtures until real session mappings are explicitly
-provided. Record exact source/base, focused checks, canonical evidence roots,
-remaining gaps and next action for every subsequent slice.
+Not a second queue. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. The work order is [`FORWARD_PLAN.md`](FORWARD_PLAN.md).
+The 2026-10-08 next step remains passive accounting on the pinned source,
+with synthetic mapped-session fixtures until real session mappings exist.
 
 ## External Codex adapter evidence
 
