@@ -384,31 +384,11 @@ during containment.
 ## 2. "I want to X → go here"
 
 ### Add a REST-backed feature/resource
-Use `docs/agent/AGENT_ARCHITECTURE.md` as the full checklist. The short path:
 
-1. Name the noun/resource and REST shape first
-   (`/api/v1/<resources>`, `/api/v1/<resources>/{id}`,
-   `/api/v1/<resources>/{id}/<child_resources>`).
-2. Add or migrate schema in `engine/models/src/database_schema.c` or
-   `engine/models/src/database_migrate_features.c`: primary key, `CHECK`
-   constraints, relationship columns, and indexes for every exposed list/filter.
-3. Add the model in `engine/models/include/models/<resource>.h` and
-   `engine/models/src/<resource>.c`: `DEFINE_MODEL_CALLBACKS`, `validate_*`
-   using `validates_*`, `db_<resource>_save` via `AR_*_SAVE`, reads/scopes,
-   and relationship helpers such as `db_order_product()` or
-   `db_name_text_records()`.
-4. Put workflow in `engine/services/src/` with `struct zcl_result`; services own
-   transactions and call models, but do not parse HTTP/RPC inputs.
-5. Add REST route metadata in `engine/controllers/src/api_controller_routes.c`
-   or the relevant dynamic/member controller: method, path, resource, action,
-   response schema, query filter contract, freshness, alias, privacy.
-6. Add native command access only after the service/model contract exists.
-   Terminal agents call it directly with `z23 <leaf> [--input=json]`
-   (e.g. `z23 status`, `z23 dumpstate <subsystem>`). The native
-   typed command registry is the sole agent interface.
-7. Cover model validation, migration/schema, relationship failure, service
-   success/failure, REST contract, and native command behavior with focused
-   tests before running `make build-only` and `make lint`.
+Not a second procedure. The contract is [`../../AGENTS.md`](../../AGENTS.md).
+The one loop is [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md): lane, brief,
+verify, review, land. The feature-slice checklist is
+[`../agent/AGENT_ARCHITECTURE.md`](../agent/AGENT_ARCHITECTURE.md).
 
 ### Add a model
 1. Struct in `engine/models/include/models/X.h`. <!-- doc-path-ok: X is a placeholder for your resource name -->
