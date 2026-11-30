@@ -21,13 +21,44 @@ z23 ops slot install --datadir="$binary_store" --release="$binary_doc" --from="$
 
 Compare the checksum with the authenticated release evidence. The dry run verifies the pair pin, package membership and bytes; it does not install or activate the node.
 
-Inspect a private copy of the seed package. Compare both returned roots with `seed_root`, then verify that root against its own signed document. Use only the inspected seed list and selected manifest. Check that the endpoints and selected profile belong to this rehearsal before use.
+For this Linux rehearsal, capture one or two canonical IPv4 `address:port` lines from the seed package. Use an owner-private snapshot with no concurrent writer. The following commands reconstruct the exact member from the captured lines, inspect both members and verify the seed release with its own pin. A missing newline, malformed endpoint or additional line refuses. Keep the saved arguments in the same shell until node startup.
 
 ```sh
-z23 ops release inspect --release_dir="$seed_dir" --member=seed-peers.txt
-z23 ops release inspect --release_dir="$seed_dir" --member=selected-manifest.json
-z23 zcode release verify --datadir="$verify_dir" --file="$seed_doc" --pin_file="$seed_pin_file" --package_root="$seed_root"
+set -eu
+: "${seed_dir:?}" "${seed_doc:?}" "${seed_pin_file:?}" "${seed_root:?}" "${verify_dir:?}"
+umask 077
+seed_snapshot=$(mktemp -d "$verify_dir/seed-snapshot.XXXXXXXX")
+seed_receipts=$(mktemp -d "$verify_dir/seed-receipts.XXXXXXXX")
+cp "$seed_dir/MANIFEST.sha256" "$seed_dir/selected-manifest.json" "$seed_snapshot/"
+{
+  IFS= read -r first || exit 1
+  second=
+  IFS= read -r second || test -z "$second"
+} < "$seed_dir/seed-peers.txt"
+if [ -n "$second" ]; then
+  printf "%s\n" "$first" "$second" > "$seed_snapshot/seed-peers.txt"
+else
+  printf "%s\n" "$first" > "$seed_snapshot/seed-peers.txt"
+fi
+cmp "$seed_dir/seed-peers.txt" "$seed_snapshot/seed-peers.txt"
+awk -F: '
+  NF != 2 || $2 !~ /^[0-9]+$/ || $2 ~ /^0/ || $2 + 0 > 65535 { exit 1 }
+  split($1, octet, ".") != 4 { exit 1 }
+  { for (i = 1; i <= 4; i++)
+      if (octet[i] !~ /^[0-9]+$/ || (length(octet[i]) > 1 && octet[i] ~ /^0/) || octet[i] + 0 > 255) exit 1 }
+' "$seed_snapshot/seed-peers.txt"
+z23 ops release inspect --release_dir="$seed_snapshot" --member=seed-peers.txt > "$seed_receipts/seed-check.json"
+z23 ops release inspect --release_dir="$seed_snapshot" --member=selected-manifest.json > "$seed_receipts/catalog-check.json"
+test "$(jsonq get data.package_root < "$seed_receipts/seed-check.json")" = "$seed_root"
+test "$(jsonq get data.package_root < "$seed_receipts/catalog-check.json")" = "$seed_root"
+z23 zcode release verify --datadir="$verify_dir" --file="$seed_doc" --pin_file="$seed_pin_file" --package_root="$seed_root" > "$seed_receipts/signature-check.json"
+test "$(jsonq get data.valid < "$seed_receipts/signature-check.json")" = true
+test "$(jsonq get data.pq_verified < "$seed_receipts/signature-check.json")" = true
+set -- "-connect=$first"
+if [ -n "$second" ]; then set -- "$@" "-connect=$second"; fi
 ```
+
+The manifest check binds the complete reconstructed file, including line order and newlines, to the signed root. Start the node from this shell with `"$@"`; do not reopen the source seed file. Use the inspected `"$seed_snapshot/selected-manifest.json"` for the profile catalog. Check that both endpoints and the selected profile belong to this rehearsal before use. This recipe handles one or two IPv4 endpoints; it does not authenticate the peer itself.
 
 Start each node with the following private profile. Choose a fresh parent directory and unused ports. Let the node create its profile marker. After the missing-catalog refusal, place the verified [selected manifest](../../tests/fixtures/ironwood/selected-manifest.json) in the profile's `ballots/<catalog-digest>.json` and restart. The file SHA3-256 is `2ab8c84b459c331e946a5848f9a84ed9df5e6c908388d170669c683c47c2b8b5`.
 
