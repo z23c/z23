@@ -47,8 +47,7 @@ XDG caches stay within the single tmpfs cap. Home-directory credentials, Grok
 session transcripts, and the persistent source checkout remain durable outside
 it.
 
-RAM work is lost at shutdown. Commit all files, push the commit to `main`, and
-then record and verify the checkpoint:
+RAM work is lost at shutdown. Land the commit through [THE_Z23_WAY.md](../THE_Z23_WAY.md), then record and verify the checkpoint:
 
 ```bash
 sudo -u "$USER" z23-ram-dev checkpoint
