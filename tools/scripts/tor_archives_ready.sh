@@ -6,10 +6,8 @@
 # Prefer a verified local bundle, then an independent-inode donor copy,
 # then a pinned source build. Intact legacy policy requires clean/rebuild.
 #
-# THE STUB IS STILL REACHABLE, but only by asking for it by name:
-# `make ZCL_TOR=stub ...`. That prints one loud line and produces a binary
-# stamped tor=stub, which refuses -tor, the onion flags, and fleet-node mode
-# at runtime and is refused by every step that packages a binary.
+# `make ZCL_TOR=stub ...` explicitly requests a banner and a tor=stub binary.
+# It refuses -tor, onion flags and fleet-node mode; packaging refuses it.
 #
 # Exit status is the contract: 0 means "the archives this build will link are
 # now established, or the stub was explicitly requested"; non-zero means the
@@ -18,11 +16,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-# The checkout this SCRIPT lives in -- immutable, unlike $ROOT below, which
-# the --selftest fixture below deliberately reassigns (in a subshell) to
-# point have_all()/link_from() at a fake data directory instead of this real
-# one. z23-tor-provenance's own source and binary always live under the real
-# checkout, never under a fixture.
+# SCRIPT_ROOT stays in the real checkout; selftests reassign ROOT to fixtures.
+# z23-tor-provenance's source and binary remain under SCRIPT_ROOT.
 SCRIPT_ROOT="$ROOT"
 cd "$ROOT"
 
@@ -45,13 +40,8 @@ ARCHIVES=(
     "$TOR_TREE/src/ext/keccak-tiny/libkeccak-tiny.a"
 )
 
-# The exact compiler build_tor_full.sh would record for this tree -- shared
-# via zcl_tor_effective_cc (tor_provenance_lib.sh) instead of a private guess,
-# because a private guess (plain "${CC:-cc}") drifted from what the host
-# build's own `configure` actually resolves CC to (typically "gcc"): same
-# binary, different command string, and compiler identity is bound to the
-# string (tools/dev/build-epoch-key.sh). That drift made a freshly rebuilt,
-# byte-accurate manifest fail its own readiness check.
+# Match build_tor_full.sh's compiler resolution through zcl_tor_effective_cc;
+# guessing CC independently can make a rebuilt manifest fail readiness.
 tor_ambient_compiler() {
     zcl_tor_effective_cc "$ROOT/$TOR_TREE" "$TRIPLE"
 }
@@ -71,11 +61,8 @@ have_all() {
     for a in "${ARCHIVES[@]}"; do
         [ -s "$ROOT/$a" ] || return 1
     done
-    # Existence is not enough: bind the archives to the vendor/tor commit,
-    # compiler, and configure flags that produced them (see
-    # tools/tor_provenance.c). A mismatch here -- a stale libtor.a left over
-    # from a different compiler, most concretely -- is treated exactly like
-    # a missing archive: fall through to a real rebuild.
+    # Bind archives to their Tor commit, compiler and configure flags
+    # (tools/tor_provenance.c); mismatches are not ready.
     if [ "${1:-}" = probe ]; then
         local bin
         bin="$(zcl_tor_provenance_bin "$SCRIPT_ROOT")"
@@ -96,18 +83,8 @@ have_all() {
         tor_alias_check "$cc" "$pin"
 }
 
-# The manifest records the compiler by the command string vendor/tor's own
-# configure resolved CC to when the archives were built (typically "gcc",
-# read back from vendor/tor/Makefile by tor_ambient_compiler() above). A
-# worktree that got its archives by copy (link_from) never ran configure
-# there, so it has no Makefile to read and tor_ambient_compiler() falls back
-# to the literal command "cc" -- a different command string for what is
-# usually the very same compiler binary. Compiler identity is bound to the
-# string (tools/dev/build-epoch-key.sh), so the plain check above rejects a
-# tree that is, byte for byte, exactly what the manifest describes. Retry
-# with any other command name that resolves to the SAME binary as the
-# ambient guess -- never a different one, that would still be a real
-# mismatch -- before have_all() gives up.
+# Copied trees lack the producer's Makefile, so compiler names can differ
+# (e.g. cc versus gcc). Retry aliases only when they resolve to the same inode.
 tor_same_compiler_file() {
     # Darwin's compiler aliases can be hardlinks: realpath keeps their
     # different names. Require one device/inode, never merely equal bytes.
@@ -152,6 +129,7 @@ primary_checkout() {
 # may share blocks; ordinary copies remain the cross-filesystem fallback.
 link_from() {
     local src="$1" a linked=0
+    local -a created=()
     [ -n "$src" ] || return 1
     src="$(cd -- "$src" 2>/dev/null && pwd -P)" || return 1
     [ "$src" != "$(pwd -P)" ] || return 1
@@ -159,17 +137,15 @@ link_from() {
         [ -s "$src/$a" ] || return 1
     done
     [ -s "$src/$TOR_TREE/.provenance" ] || return 1
-    # The archives live under a submodule path. Copying bytes into an
-    # UNINITIALIZED gitlink is worse than not having them: source-identity
-    # capture refuses with "nonempty uninitialized gitlink would omit bytes",
-    # and it is right to refuse. Initialize first (objects are already in the
-    # shared git dir, so this is offline).
+    # Initialize the gitlink first: source identity rejects a nonempty
+    # uninitialized submodule. Shared git objects make this offline.
     case "$(git submodule status "$TOR_TREE" 2>/dev/null)" in
         -*) git -c core.autocrlf=false submodule update --init "$TOR_TREE" >/dev/null 2>&1 || return 1 ;;
     esac
     for a in "${ARCHIVES[@]}"; do
         [ -s "$ROOT/$a" ] && continue
         mkdir -p "$ROOT/${a%/*}"
+        [ -e "$ROOT/$a" ] || [ -L "$ROOT/$a" ] || created+=("$ROOT/$a")
         # GNU cp can share blocks; BSD cp lacks --reflink. Both paths copy
         # into an independent inode instead of linking the donor's archive.
         if cp -a --reflink=auto -- "$src/$a" "$ROOT/$a" 2>/dev/null ||
@@ -179,14 +155,11 @@ link_from() {
             return 1
         fi
     done
-    # Carry the SOURCE's provenance manifest alongside the copied bytes --
-    # never write a fresh one here. The bytes did not change, so the record
-    # of what produced them (vendor/tor commit, compiler, configure flags)
-    # is still true; only the copy destination changed. A missing donor
-    # manifest was refused before copying; have_all verifies the copied bundle.
+    # Carry the donor's manifest, never invent one; have_all verifies it.
+    [ -e "$ROOT/$TOR_TREE/.provenance" ] || [ -L "$ROOT/$TOR_TREE/.provenance" ] || created+=("$ROOT/$TOR_TREE/.provenance")
     cp -a --reflink=auto -- "$src/$TOR_TREE/.provenance" "$ROOT/$TOR_TREE/.provenance" 2>/dev/null ||
         cp -p "$src/$TOR_TREE/.provenance" "$ROOT/$TOR_TREE/.provenance" || return 1
-    have_all || return 1
+    have_all || { rm -f -- "${created[@]}"; return 1; }
     echo "tor-ready: copied $linked vendored Tor archive(s) from $src (independent inodes; real-Tor link, no rebuild)"
     return 0
 }
@@ -335,17 +308,9 @@ case "${1:-ready}" in
             echo "tor_archives_ready: selftest FAILED — ZCL_TOR=yes was accepted" >&2
             exit 1
         fi
-        # link_from must give each worktree its own inode, never a link
-        # shared with the primary checkout (see the comment above the
-        # function). Build a fixture: a fake primary that has all four
-        # archives, and a fake empty worktree, then assert the copy landed
-        # with link count 1 and an inode that differs from the source's.
+        # Verify copies have independent inodes and link count 1.
         fixture="$(mktemp -d "${TMPDIR:-/tmp}/zcl-tor-copy.XXXXXX")"
-        # Canonicalize the fixture root: the priming-recipe check below
-        # compares "$fake_primary" against a donor path the recipe itself
-        # canonicalized with pwd -P, and on macOS mktemp's $TMPDIR reaches
-        # its target through the /var -> /private/var symlink (plus a doubled
-        # slash), so the two spellings differ byte-for-byte for one directory.
+        # Match the recipe's pwd -P canonicalization, including on macOS.
         fixture="$(cd "$fixture" && pwd -P)"
         cleanup_fixture() { rm -rf -- "$fixture"; }
         trap cleanup_fixture EXIT
@@ -523,13 +488,7 @@ PROBE_MAKE
             echo 'tor_archives_ready: selftest FAILED — priming recipe lost explicit donor' >&2
             exit 1
         }
-        # have_all() must fail closed on a tree whose archives are present
-        # but whose .provenance manifest is simply absent -- the exact state
-        # a checkout ends up in when its archives were built before the
-        # manifest writer existed (see the header comment on this script and
-        # on tor_provenance.c). Reuse fake_wt: it already holds the four
-        # archives link_from just populated, and it also now holds the
-        # carried manifest, so delete only the manifest.
+        # Exercise legacy manifests and a missing manifest on the copied tree.
         # A manifest from before the source patch existed is an older
         # producer's complete record: rebuild-eligible, never ready.
         sed '/^source_patch=/d; /^build_path_policy=/d' "$fake_primary/$TOR_TREE/.provenance" > \
@@ -592,6 +551,44 @@ PROBE_MAKE
             echo "tor_archives_ready: selftest FAILED — link_from wrote a manifest of its own for a manifest-less donor" >&2
             exit 1
         fi
+        # A donor whose manifest cannot verify must leave no copied bundle.
+        bad_donor="$fixture/bad-donor"
+        cp -R "$fake_primary" "$bad_donor"
+        printf corrupt >> "$bad_donor/$TOR_TREE/libtor.a"
+        if (ROOT="$fake_wt2"; cd "$fake_wt2" && link_from "$bad_donor") >/dev/null 2>&1; then
+            echo 'tor_archives_ready: selftest FAILED — invalid donor accepted' >&2; exit 1
+        fi
+        for a in "${ARCHIVES[@]}" "$TOR_TREE/.provenance"; do
+            if [ -e "$fake_wt2/$a" ]; then
+                echo "tor_archives_ready: selftest FAILED — invalid donor left $a behind" >&2; exit 1
+            fi
+        done
+        # A separate partially populated tree must retain its own archive.
+        preserved="$fixture/preserved"
+        mkdir -p "$preserved/$TOR_TREE"
+        printf 'existing archive\n' > "$preserved/$TOR_TREE/libtor.a"
+        cp "$preserved/$TOR_TREE/libtor.a" "$fixture/preserved.expected"
+        if (ROOT="$preserved"; cd "$preserved" && link_from "$bad_donor") >/dev/null 2>&1; then
+            echo 'tor_archives_ready: selftest FAILED — invalid partial bundle accepted' >&2; exit 1
+        fi
+        cmp -s "$fixture/preserved.expected" "$preserved/$TOR_TREE/libtor.a" || {
+            echo 'tor_archives_ready: selftest FAILED — pre-existing archive changed' >&2; exit 1
+        }
+        for a in "${ARCHIVES[@]:1}" "$TOR_TREE/.provenance"; do
+            [ ! -e "$preserved/$a" ] || {
+                echo "tor_archives_ready: selftest FAILED — invalid donor left $a behind" >&2; exit 1
+            }
+        done
+        # Run the priming sequence with a fixture-only build stub.
+        recovery="$fixture/recovery"
+        mkdir -p "$recovery/tools/scripts"
+        printf '#!/bin/sh\n: > "%s"\nexit 1\n' "$fixture/build-reached" > "$recovery/tools/scripts/build_tor_full.sh"
+        chmod +x "$recovery/tools/scripts/build_tor_full.sh"
+        (ROOT="$recovery"; cd "$recovery"; do_ready link-only "$bad_donor" || :; do_ready ready "$bad_donor") >/dev/null 2>&1 || :
+        if [ ! -e "$fixture/build-reached" ]; then
+            echo 'tor_archives_ready: selftest FAILED — rejected donor blocked the build step' >&2; exit 1
+        fi
+        echo 'tor_archives_ready: rejected donor cleanup and build fallback PASS'
         # Exercise the same-file predicate even on hosts whose installed
         # compilers are not aliases. Equal bytes in a different inode are
         # deliberately insufficient; only actual aliases may be retried.
