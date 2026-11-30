@@ -164,5 +164,4 @@ If a receipt, identity, process hash, preview, explicit Keep, or cleanup check
 fails, stop and report which step is unproven. A local signed-file pass does not
 prove Tor-link reliability, online deployment, another platform, or public
 artifact availability. Re-run only checks affected by a change, failure, or
-unresolved finding, and land source or documentation through the existing
-native workflow after non-author review and applicable gates.
+unresolved finding, then land through [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md).
