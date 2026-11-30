@@ -277,6 +277,4 @@ Known honest gaps (named by the slice agents, none blocking):
 
 ## Process per landing unit
 
-Smallest complete feature → focused adversarial tests → `make build-only` +
-`make t-fast ONLY=<group>` + `make lint` green in an isolated worktree →
-commit → merge to main → push → update the active development-network plan.
+Follow [`../THE_Z23_WAY.md`](../THE_Z23_WAY.md), then update the active development-network plan.
