@@ -2033,6 +2033,9 @@ static int cas_test_release2_profile(void)
             (char *)"-help", NULL};
         int selected_rc = cas_run(selected, home, out, sizeof(out));
         bool routes = cas_profile_route_help(home, parent, out);
+        selected[1] = (char *)"-testnet-profile=ironwood-testnet";
+        int alias_rc = cas_run(selected, home, out, sizeof(out));
+        bool alias_route = strstr(out, "Ironwood profile ironwood-release2: projected reducer route=") != NULL;
         FILE *f = fopen(marker, "r");
         bool marked = f && fread(value, 1, sizeof value, f) ==
             strlen("z23-research-profile:ironwood-release2:v1\n");
@@ -2044,7 +2047,7 @@ static int cas_test_release2_profile(void)
         int foreign_rc = cas_run(selected, home, out, sizeof(out));
         (void)test_rm_rf_recursive(home);
         ASSERT(wrong_rc != 0 && untouched && wrong_no_route && selected_rc == 0 &&
-               routes && marked && foreign_rc != 0);
+               routes && alias_rc == 0 && alias_route && marked && foreign_rc != 0);
         PASS();
     } _test_next:;
     return failures;

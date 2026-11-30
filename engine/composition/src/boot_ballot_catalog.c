@@ -82,7 +82,7 @@ bool boot_ballot_catalog_consent_profile(const struct chain_research_descriptor 
     if (boot_release2_profile(profile) &&
         strcmp(GetArg("-testballotcatalog", ""),
                "bb447e1ae3827c976f4ff08a5b5ac7379fa486ce1bc13480f3e9db7e0dc733af")) {
-        fprintf(stderr, "FATAL: release-2 requires its selected ballot catalog\n");
+        fprintf(stderr, "FATAL: Ironwood testnet requires its selected ballot catalog\n");
         return false;
     }
     return true;
@@ -108,7 +108,7 @@ static bool boot_ballot_profile_check(const struct app_context *ctx)
     const struct chain_params *selected = active && active == ctx->testnet_profile && active->chain
         ? chain_params_get() : NULL;
     if (!boot_ballot_catalog_profiles_consistent(ctx->testnet_profile, active, selected)) {
-        fprintf(stderr, "FATAL: release-2 descriptor does not match selected profile\n");
+        fprintf(stderr, "FATAL: Ironwood testnet descriptor does not match selected profile\n");
         return false;
     }
     return true;

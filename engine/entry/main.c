@@ -1134,7 +1134,7 @@ static bool main_research_bind(const struct main_research_selection *research,
     if (research->profile && research->profile->release &&
         strcmp(GetArg("-testballotcatalog", ""),
                research->profile->release->catalog_sha3_hex)) {
-        fprintf(stderr, "FATAL: release-2 requires its selected ballot catalog\n");
+        fprintf(stderr, "FATAL: Ironwood testnet requires its selected ballot catalog\n");
         return false;
     }
     if (research->profile && !main_research_identity(path + 9, research->profile)) {

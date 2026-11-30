@@ -1,8 +1,18 @@
 <!-- Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 -->
 
-# Configurable Z23 test networks and opt-in consensus migrations
+# Upgrade the Ironwood testnet
 
-This design records the general migration framework proposed against revision `7e4b79a01147736d564bbc545b8d1ca7fc2a99a2`. For the selected Ironwood trial, wallet behavior, profile selector and measured results, use the [Ironwood testnet guide](IRONWOOD_TESTNET.md).
+Use **Ironwood testnet** as the network name across software upgrades. Identify each rule change by its migration ID and revision. A node release can carry several reviewed migrations. The pinned ballot catalog sets their activation terms. Installing a binary alone does not activate them.
+
+Select the trial with `-testnet-profile=ironwood-testnet`. Older builds use `-testnet-profile=ironwood-release2`. Both spellings select the same profile in builds that support the new name. Keep the existing data directory and check RPC chain `ironwood-rel2`. The selector `ironwood` belongs to a separate rehearsal with its own history. See the [Ironwood testnet guide](IRONWOOD_TESTNET.md) for trial qualification.
+
+On a running test node, use `z23 core chain ballot` to read the pinned catalog, each proposal revision, its vote count and its activation height. Compare the parent hashes of two peers at the same height.
+
+<!-- claim: symbol-present core.chain.ballot engine/composition/commands/core.def # read the pinned ballot -->
+
+The following design describes the migration lifecycle. The native resolver checks prerequisites, conflicts and consent. Public activation also requires branch-specific validation, undo and restart qualification.
+
+<!-- claim: symbol-present migration_activation_resolve engine/services/src/migration_activation.c # rule selection -->
 
 ## Isolate the network first
 
