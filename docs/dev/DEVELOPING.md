@@ -1725,8 +1725,8 @@ queue (`z23-dev dev land submit --worktree=$PWD --note=STABLE_TRAIN_NAME`, then
 `dev land status`) rebases each row onto current `origin/main` and proves the
 tip it assembled. Replace the placeholder with one unique train name and reuse
 it across retries so landing latency and attempt metrics identify that train.
-With `ZCL_LAND_TRAIN_WIDTH` set (the lander service sets 8) it stacks up to
-that many queued rows behind one exact proof. A red lint-land on the stacked
+With `ZCL_LAND_TRAIN_WIDTH` set it stacks up to that many queued rows, at most
+`DL_TRAIN_MAX` (16), behind one exact proof. A red lint-land on the stacked
 tip halves the stack, keeping its leading rows; the rows left out stay queued.
 After a train push the remote is observed once in a fresh object store, and
 each member's receipt records that observation. A row reconciled by a new

@@ -9,8 +9,8 @@
  * across rows stays refused, so the one lever left is fewer proofs per
  * landed row: rows per proof 1 -> up to ZCL_LAND_TRAIN_WIDTH.
  *
- * OFF BY DEFAULT. ZCL_LAND_TRAIN_WIDTH unset, "1" or anything but a single
- * digit 2..8 is today's behaviour exactly: one row, one proof, one push.
+ * OFF BY DEFAULT. ZCL_LAND_TRAIN_WIDTH unset, "1" or anything but a whole
+ * number 2..DL_TRAIN_MAX is today's behaviour exactly: one row, one proof, one push.
  *
  * WHAT. With width N, dl_train_prepare_first() runs after the head rebase,
  * before its solo lint and dependencies. Up to N-1 joinable queued rows are
@@ -135,9 +135,14 @@ bool dl_train_group_valid(const struct dl_row *r)
 size_t dl_train_width(void)
 {
     const char *s = getenv("ZCL_LAND_TRAIN_WIDTH");
-    if (!s || s[0] < '2' || s[0] > '0' + DL_TRAIN_MAX || s[1])
-        return 0;
-    return (size_t)(s[0] - '0');
+    size_t width = 0;
+    if (!s || !*s) return 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return 0;
+        width = width * 10 + (size_t)(*s - '0');
+        if (width > DL_TRAIN_MAX) return 0;
+    }
+    return width >= 2 ? width : 0;
 }
 
 /* A row that may head a train or ride in one. */

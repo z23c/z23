@@ -10,6 +10,7 @@
 
 #include "test/test_dev_land_common.h"
 #include "command/native_dev_land_observation.h"
+#include "command/native_dev_land_internal.h"
 #include <utime.h>
 
 #if !defined(_WIN32)
@@ -347,12 +348,86 @@ _test_next:;
     return failures;
 }
 
+static int test_dev_land_train_width_parse(void)
+{
+    int failures = 0;
+    TEST("land: train width is a whole bounded decimal") {
+        const struct { const char *text; size_t width; } cases[] = {
+            {"16", 16}, {"2", 2}, {"8", 8}, {"9", 9}, {"0002", 2},
+            {"1", 0}, {"0", 0}, {"", 0}, {"16x", 0}, {" 16", 0},
+            {"+2", 0}, {"-2", 0}, {"0x10", 0}, {"@", 0},
+            {"99999999999999999999", 0}
+        };
+        char above[32];
+        dlx_isolate("train_width_parse");
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            ASSERT_EQ(setenv("ZCL_LAND_TRAIN_WIDTH", cases[i].text, 1), 0);
+            ASSERT_EQ(dl_train_width(), cases[i].width);
+        }
+        (void)snprintf(above, sizeof(above), "%d", DL_TRAIN_MAX + 1);
+        ASSERT_EQ(setenv("ZCL_LAND_TRAIN_WIDTH", above, 1), 0);
+        ASSERT_EQ(dl_train_width(), 0);
+        ASSERT_EQ(unsetenv("ZCL_LAND_TRAIN_WIDTH"), 0);
+        ASSERT_EQ(dl_train_width(), 0);
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static bool dlx_tr_many_rows(struct dlx_rig *rig, const char *tag,
+                             const char *stub, int count)
+{
+    char path[32], branch[32], tip[64];
+    if (!dlx_rig_make(rig, tag)) return false;
+    setenv("ZCL_LAND_PROOF_STUB", stub, 1);
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    if (!dlx_qp_submit(rig, rig->tip, 1)) return false;
+    for (int i = 2; i <= count; i++) {
+        (void)snprintf(path, sizeof(path), "row%d.txt", i);
+        (void)snprintf(branch, sizeof(branch), "many-%d", i);
+        if (!dlx_qp_branch(rig, branch, path, "row\n", NULL, NULL, tip) ||
+            !dlx_qp_submit(rig, tip, i)) return false;
+    }
+    return true;
+}
+
+static int test_dev_land_train_sixteen_one_proof(void)
+{
+    int failures = 0;
+    TEST("land: sixteen rows share a proof before the seventeenth lands") {
+        struct dlx_rig rig;
+        struct dlx_tr_watch w;
+        char states[512], state[32];
+        int proofs = 0, landed = 0;
+        dlx_isolate("train_sixteen");
+        ASSERT(dlx_tr_many_rows(&rig, "train_sixteen_rig", "pass", 17));
+        ASSERT(dlx_tr_watch_start(&w, &rig));
+        setenv("ZCL_LAND_TRAIN_WIDTH", "16", 1);
+        ASSERT(dlx_tr_beat("started", 15, 1));
+        dlx_tr_watch_beat(&w);
+        ASSERT(dlx_tr_drain(24, &w, &proofs, &landed, states, sizeof(states)));
+        ASSERT_EQ(proofs, 1);
+        ASSERT_EQ(landed, 17);
+        ASSERT_EQ(w.unproven, 0);
+        for (long long seq = 1; seq <= 17; seq++) {
+            ASSERT(dlx_tr_outcome_field(seq, "state", state, sizeof(state)));
+            ASSERT_STR_EQ(state, "landed");
+        }
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
 static int test_dev_land_train_default_off(void)
 {
     int failures = 0;
     TEST("land: without ZCL_LAND_TRAIN_WIDTH every row pays its own proof") {
         struct dlx_rig rig;
-        char none[64];
+        char none[64], above[32];
         int proofs = 0;
         dlx_isolate("train_off");
         ASSERT(dlx_tr_measure("train_off", NULL, &proofs, &rig));
@@ -362,9 +437,10 @@ static int test_dev_land_train_default_off(void)
         }
         ASSERT_EQ(proofs, 3);
         dlx_restore();
-        /* Out of range is off, never clamped. */
-        dlx_isolate("train_nine");
-        ASSERT(dlx_tr_measure("train_nine", "9", &proofs, &rig));
+        /* One above the limit is off, never clamped. */
+        (void)snprintf(above, sizeof(above), "%d", DL_TRAIN_MAX + 1);
+        dlx_isolate("train_above");
+        ASSERT(dlx_tr_measure("train_above", above, &proofs, &rig));
         ASSERT_EQ(proofs, 3);
         PASS();
     }
@@ -636,6 +712,28 @@ static int test_dev_land_train_split_eight(void)
             ASSERT(dlx_qp_submit(&rig, tip, i));
         }
         setenv("ZCL_LAND_TRAIN_WIDTH", "8", 1);
+        ASSERT(dlx_tr_beat("started", 7, 1));
+        ASSERT(dlx_tr_beat("rebased", 0, 1));
+        ASSERT(dlx_tr_beat("started", 3, 1));
+        ASSERT(dlx_tr_beat("rebased", 0, 1));
+        ASSERT(dlx_tr_beat("started", 1, 1));
+        PASS();
+    }
+_test_next:;
+    dlx_restore();
+    return failures;
+}
+
+static int test_dev_land_train_split_sixteen(void)
+{
+    int failures = 0;
+    TEST("land: sixteen red rows split into eight then four then two") {
+        struct dlx_rig rig;
+        dlx_isolate("train_split_sixteen");
+        ASSERT(dlx_tr_many_rows(&rig, "train_split_sixteen_rig", "fail", 16));
+        setenv("ZCL_LAND_TRAIN_WIDTH", "16", 1);
+        ASSERT(dlx_tr_beat("started", 15, 1));
+        ASSERT(dlx_tr_beat("rebased", 0, 1));
         ASSERT(dlx_tr_beat("started", 7, 1));
         ASSERT(dlx_tr_beat("rebased", 0, 1));
         ASSERT(dlx_tr_beat("started", 3, 1));
@@ -3280,6 +3378,8 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_train_lint_red_cohort_exact();
     failures += test_dev_land_train_host_load_bounded();
     failures += test_dev_land_train_three_rows_one_proof();
+    failures += test_dev_land_train_width_parse();
+    failures += test_dev_land_train_sixteen_one_proof();
     failures += test_dev_land_train_never_amended();
     failures += test_dev_land_train_default_off();
     failures += test_dev_land_train_conflict_skipped();
@@ -3288,6 +3388,7 @@ int test_dev_land_train_cases(void)
     failures += test_dev_land_train_failed_evidence();
     failures += test_dev_land_train_split_cancel();
     failures += test_dev_land_train_split_eight();
+    failures += test_dev_land_train_split_sixteen();
     failures += test_dev_land_train_split_crash();
     failures += test_dev_land_train_split_old_writer();
     failures += test_dev_land_train_split_then_land();

@@ -13427,11 +13427,11 @@ static bool dl_decision_spec_in(const struct zcl_command_request *req,
     /* 1 is a stated solo width; the driver's own width is the lander
      * service's ZCL_LAND_TRAIN_WIDTH, which this process only sees if the
      * caller exported it (dl_train_speculate names which it used). */
-    if (!dl_decision_int_in(req, "train_width", 1, 8, &width, &given_width) ||
+    if (!dl_decision_int_in(req, "train_width", 1, DL_TRAIN_MAX, &width, &given_width) ||
         !dl_decision_int_in(req, "budget_ms", 1000, 600000, &budget,
                             &given_budget)) {
         dl_fail(reply, "BAD_INPUT", "speculate",
-                "train_width must be 1..8 and budget_ms 1000..600000",
+                "train_width must be 1.." DL_STR(DL_TRAIN_MAX) " and budget_ms 1000..600000",
                 "input.train_width or input.budget_ms");
         return false;
     }

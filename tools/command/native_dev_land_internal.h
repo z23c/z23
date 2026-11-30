@@ -404,7 +404,9 @@ void dl_train_status(struct json_value *inflight, const struct dl_row *rows,
 /* The train's stacking, shared with the advisory speculative prediction
  * (native_dev_land_speculative.c). A train is the head's prepared tip plus up
  * to DL_TRAIN_MAX - 1 stacked members, each rebased on the previous. */
-#define DL_TRAIN_MAX 8
+#define DL_TRAIN_MAX 16
+#define DL_STR_(x) #x
+#define DL_STR(x) DL_STR_(x)
 struct dl_train {
     size_t n;
     char tip[80];
@@ -416,7 +418,7 @@ struct dl_train {
  * dl_rebase_pair for the advisory speculative prediction. */
 typedef int (*dl_rebase_fn)(const struct dl_dirs *, struct dl_row *,
                             const char *, char *, size_t);
-/* ZCL_LAND_TRAIN_WIDTH as the driver reads it: 2..8, else 0 (no train). */
+/* ZCL_LAND_TRAIN_WIDTH as the driver reads it: 2..DL_TRAIN_MAX, else 0 (no train). */
 size_t dl_train_width(void);
 /* A row that may head a train or ride in one. */
 bool dl_train_fresh(const struct dl_row *r);
@@ -435,7 +437,7 @@ bool dl_train_stack_rows(const struct dl_dirs *d, const struct dl_row *head,
 /* The advisory speculative pair of `dev land speculate`
  * (native_dev_land_speculative.c):
  * the pair the queue will prove NEXT, predicted while the in-flight row is
- * still proving. `width` is the train width to assume (1 solo, 2..8; 0 when
+ * still proving. `width` is the train width to assume (1 solo, 2..DL_TRAIN_MAX; 0 when
  * the caller gave none: the process environment's ZCL_LAND_TRAIN_WIDTH, as
  * the driver reads it, and with neither no pair is made up), `budget_ms` bounds the whole
  * prediction, `bundle_out` (absolute path or NULL) also writes the pair's git

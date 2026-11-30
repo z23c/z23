@@ -217,7 +217,7 @@ static bool dl_spec_width(struct dl_spec *s)
     }
     s->width_source = "none";
     dl_spec_none(s, "width_unknown",
-                 "pass input.train_width (1 for a solo proof, 2..8 for a "
+                 "pass input.train_width (1 for a solo proof, 2.." DL_STR(DL_TRAIN_MAX) " for a "
                  "train): the driver's width is the lander service's "
                  "ZCL_LAND_TRAIN_WIDTH, which this process does not have, "
                  "and no width is assumed");
