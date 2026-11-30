@@ -420,6 +420,20 @@ static bool fcw_candidate_reap(pid_t pid, int *status)
     return killed;
 }
 
+/* The diagnostic carries the symbol. GNU ld's quotes depend on the locale,
+ * and the bounded receipt replaces non-ASCII bytes with question marks. */
+static bool fcw_missing_link_detail(const char *text)
+{
+    static const char prefix[] = "detail=gcc: undefined reference to ";
+    static const char symbol[] = "fcw_missing_link";
+    const char *detail = strstr(text, prefix);
+    if (!detail) return false;
+    const char *name = detail + sizeof(prefix) - 1;
+    name += strspn(name, "'`?\"");
+    size_t n = strcspn(name, "'`?\" \t\r\n");
+    return n == sizeof(symbol) - 1 && memcmp(name, symbol, n) == 0;
+}
+
 /* Reads the first line, the last line and every marker from the merged output. */
 static void fcw_candidate_collect(struct fcw_build_result *out, char *text,
                                   size_t len)
@@ -438,7 +452,7 @@ static void fcw_candidate_collect(struct fcw_build_result *out, char *text,
     out->saw_test_23 = strstr(text, "exit 23, expected 0") != NULL;
     out->saw_test_24 = strstr(text, "exit 24, expected 0") != NULL;
     out->saw_program_link_error =
-        strstr(text, "detail=gcc: collect2: error: ld returned") != NULL;
+        fcw_missing_link_detail(text);
     fcw_parse_perf(text, out);
     char *line = strstr(text, "zbuild-package-fast-cache=v1");
     if (line)
@@ -900,6 +914,12 @@ static int fcw_program_cache_probe(const char *base, const char *worker,
 {
     int failures = 0;
     struct fcw_asm_fixture f = {0};
+    FC_CHECK("program link detail recognizes GNU and sanitized locale quotes",
+             fcw_missing_link_detail("detail=gcc: undefined reference to `fcw_missing_link'") &&
+             fcw_missing_link_detail("detail=gcc: undefined reference to ???fcw_missing_link???"));
+    FC_CHECK("program link detail requires the exact symbol on the cause line",
+             !fcw_missing_link_detail("detail=gcc: undefined reference to fcw_missing_link_other") &&
+             !fcw_missing_link_detail("detail=gcc: undefined reference to other\nfcw_missing_link"));
     bool ready = fcw_program_cache_fixture(&f, base);
     FC_CHECK("program object cache fixture prepared", ready);
     if (!ready) return failures;
