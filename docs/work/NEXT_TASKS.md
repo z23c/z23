@@ -2,26 +2,11 @@
 
 # Next tasks for any agent, small model or large
 
-Read this first when told to "work on Z23". The mission is in
-[the Ambition section](../THE_Z23_WAY.md#ambition): make Z23 the best
-decentralized, open-source software factory for a mixed fleet of agents, one
-measured step at a time. The loop is in [THE_Z23_WAY.md](../THE_Z23_WAY.md).
-The plan behind tasks 1 to 3 is [LANDING_FLOW_PLAN.md](./LANDING_FLOW_PLAN.md).
-
-## Rules that never change
-
-- Work in your own lane, a separate worktree. One writer per worktree.
-- Never touch `core/`, consensus, custody, a datadir or funds. If a task seems
-  to need it, stop and write down why.
-- Run `build/bin/z23 code guide <paths>` before editing, `make lint-fast` and
-  the focused test group before committing (through `devbuild --wait`).
-- Commit with a `Co-Authored-By:` line naming your model. Another agent reads
-  the diff before it is submitted; do not submit your own work unless told to.
-- Report what you measured, with numbers. If a gate fails, say which and why;
-  never loosen a check to pass.
-- Before you start, read the log for the files you will touch:
-  `git log origin/main --oneline -8 -- <path>`. Other agents write here.
-- At your first edit, claim the files: `build/bin/z23-dev dev agent claim --story=NAME --files=a,b`. The fleet probe G13 counts claims; no claim means nobody sees the lane. Release when done.
+Not the agent start. The contract is [AGENTS.md](../../AGENTS.md). The one
+loop is [THE_Z23_WAY.md](../THE_Z23_WAY.md): lane, brief, verify, review,
+land. Procedure is [DEVELOPING.md](../dev/DEVELOPING.md), one section at a
+time. The current work order is [FORWARD_PLAN.md](FORWARD_PLAN.md). The
+numbered list below is not a queue.
 
 ## Tasks, smallest first
 
