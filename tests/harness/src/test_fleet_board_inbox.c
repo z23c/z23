@@ -24,6 +24,7 @@
 #include "models/fleet_board_delivery.h"
 #include "models/fleet_board_inbox.h"
 #include "models/fleet_board_post.h"
+#include "net/v2_identity.h"
 #include "platform/time_compat.h"
 #include "rpc/server.h"
 #include "session/fleet_board_proto.h"
@@ -1010,6 +1011,25 @@ static bool fbi_peer_has(const struct json_value *peers, const char *reason,
     return false;
 }
 
+static bool fbi_delivery_fingerprint(const struct json_value *out, const uint8_t peer[32])
+{
+    uint8_t fingerprint[32];
+    char peer_hex[65], fingerprint_hex[65];
+    if (!v2_identity_public_fingerprint(peer, fingerprint)) return false;
+    zcl_hex_encode(peer, 32, peer_hex);
+    zcl_hex_encode(fingerprint, 32, fingerprint_hex);
+    const struct json_value *peers = json_get(out, "peers");
+    for (size_t i = 0; i < json_size(peers); i++) {
+        const struct json_value *row = json_at(peers, i);
+        const char *raw = json_get_str(json_get(row, "peer"));
+        if (!raw || strcmp(raw, peer_hex)) continue;
+        const char *actual = json_get_str(json_get(row, "peer_noise_fingerprint_sha3"));
+        const char *verdict = json_get_str(json_get(row, "verdict"));
+        return actual && !strcmp(actual, fingerprint_hex) && verdict && !strcmp(verdict, "stored");
+    }
+    return false;
+}
+
 static int test_fbi_delivery_record(void)
 {
     int failures = 0;
@@ -1073,6 +1093,7 @@ static int test_fbi_delivery_record(void)
         json_free(&in);
         ASSERT(json_get_bool(json_get(&out, "ok")));
         ASSERT(json_get_bool(json_get(&out, "held_here")));
+        ASSERT(fbi_delivery_fingerprint(&out, peer_a));
         ASSERT_STR_EQ(json_get_str(json_get(&out, "scope")), "fleet");
         const struct json_value *counts = json_get(&out, "counts");
         ASSERT_EQ(json_get_int(json_get(counts, "stored")), 1);

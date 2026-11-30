@@ -39,6 +39,7 @@
 #include "models/fleet_board_delivery.h"
 #include "models/fleet_board_inbox.h"
 #include "models/fleet_board_post.h"
+#include "net/v2_identity.h"
 #include "platform/time_compat.h"
 #include "util/sync.h"
 #include "util/thread_registry.h"
@@ -543,12 +544,16 @@ static bool fb_delivery_row(struct json_value *peers,
                             const struct db_fleet_board_delivery *d,
                             int64_t counts[FLEET_BOARD_DELIVERY_VERDICTS])
 {
-    char peer[65];
+    char peer[65], fingerprint_hex[65];
+    uint8_t fingerprint[32];
     zcl_hex_encode(d->peer, 32, peer);
+    bool has_fingerprint = v2_identity_public_fingerprint(d->peer, fingerprint);
+    if (has_fingerprint) zcl_hex_encode(fingerprint, sizeof(fingerprint), fingerprint_hex);
     struct json_value item;
     json_init(&item);
     json_set_object(&item);
     bool ok = json_push_kv_str(&item, "peer", peer) &&
+              (!has_fingerprint || json_push_kv_str(&item, "peer_noise_fingerprint_sha3", fingerprint_hex)) &&
               json_push_kv_str(&item, "verdict",
                                fleet_board_delivery_verdict_name(d->verdict)) &&
               (!d->reason[0] || json_push_kv_str(&item, "reason", d->reason)) &&

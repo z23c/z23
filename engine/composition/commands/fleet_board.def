@@ -164,6 +164,8 @@ ZCL_COMMAND_READY_READ(
     "now, with the reason; the paired pull carries it later), refused (the "
     "reason it will not keep it) or unknown (no receipt came, so the peer "
     "may or may not have it), with the time recorded, and counts of each. "
+    "Each peer row also exposes its Noise public-key fingerprint as "
+    "peer_noise_fingerprint_sha3 when available. "
     "Answers are this node's own record of push receipts, the newest 4096 "
     "(post, peer) pairs; notes_dropped counts answers lost before they were "
     "recorded; public posts travel by announce and carry no per-peer "
