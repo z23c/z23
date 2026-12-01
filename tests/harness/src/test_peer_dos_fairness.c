@@ -46,6 +46,7 @@
 #include "consensus/upgrades.h"
 #include "consensus/validation.h"
 #include "primitives/transaction.h"
+#include "primitives/transaction_v6_decode.h"
 #include "sapling/params_init.h"
 #include "sapling/params_vk_embedded.h"
 #include "validation/accept_to_mempool.h"
@@ -650,6 +651,181 @@ static bool pdf_tx_to_stream(struct transaction *tx, struct byte_stream *s)
     return transaction_serialize(tx, s);
 }
 
+static bool pdf_load_v6_wire(uint8_t *wire, size_t size)
+{
+    FILE *f = fopen("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", "rb");
+    bool loaded = f && fread(wire, 1, size, f) == size &&
+        fgetc(f) == EOF && !ferror(f);
+    if (f && fclose(f) != 0) loaded = false;
+    return loaded;
+}
+
+static int pdf_case_tx_v6_valid(const struct chain_params *cp,
+                                struct main_state *ms, const uint8_t *wire,
+                                size_t size, const struct uint256 *expected_id)
+{
+    struct pdf_relay_fixture fx;
+    pdf_relay_fixture_init(&fx, cp, ms, "pdf_v6_decoded");
+    fx.mp.mempool = NULL;
+    struct byte_stream input;
+    stream_init_from_data(&input, wire, size);
+    bool ret = process_tx_msg(&fx.mp, &fx.node, &input);
+    bool ok = ret && !stream_remaining(&input) &&
+        atomic_load(&fx.node.misbehavior) == 0 &&
+        tx_already_seen(expected_id) && tx_mempool_size(&fx.pool) == 0;
+    printf("tx v6: funded frame reaches admission with canonical txid... %s\n",
+           ok ? "OK" : "FAIL");
+    tx_clear_seen(expected_id);
+    pdf_relay_fixture_free(&fx);
+    return !ok;
+}
+
+static int pdf_case_tx_v6_refused(const struct chain_params *cp,
+                                  struct main_state *ms, const uint8_t *wire,
+                                  size_t size, const struct uint256 *expected_id,
+                                  bool truncated, const char *label)
+{
+    struct pdf_relay_fixture fx;
+    pdf_relay_fixture_init(&fx, cp, ms,
+                           truncated ? "pdf_v6_truncated" : "pdf_v6_trailing");
+    struct byte_stream input;
+    stream_init_from_data(&input, wire, size);
+    bool ret = process_tx_msg(&fx.mp, &fx.node, &input);
+    bool ok = !ret && (!truncated || input.read_pos == 0) &&
+        atomic_load(&fx.node.misbehavior) ==
+            peer_offence_weight(PEER_OFFENCE_INVALID_MESSAGE) &&
+        !tx_already_seen(expected_id) && tx_mempool_size(&fx.pool) == 0;
+    printf("%s... %s\n", label, ok ? "OK" : "FAIL");
+    pdf_relay_fixture_free(&fx);
+    return !ok;
+}
+
+static int pdf_case_tx_v6_decode_bounds(const struct chain_params *cp,
+                                        struct main_state *ms)
+{
+    enum { WIRE_SIZE = 9313 };
+    uint8_t wire[WIRE_SIZE + 1];
+    if (!pdf_load_v6_wire(wire, WIRE_SIZE)) return 1;
+
+    struct uint256 expected_id;
+    uint256_set_hex(&expected_id,
+        "9b9eac775e6a0f7b5eef6d946dbb1ca9dcc338124b507c9ef53729b6ab41545a");
+    int failures = pdf_case_tx_v6_valid(cp, ms, wire, WIRE_SIZE, &expected_id);
+    failures += pdf_case_tx_v6_refused(cp, ms, wire, WIRE_SIZE - 1, &expected_id,
+        true, "tx v6: truncated frame refused before admission");
+    wire[WIRE_SIZE] = 0;
+    failures += pdf_case_tx_v6_refused(cp, ms, wire, sizeof wire, &expected_id,
+        false, "tx v6: trailing frame byte refused before admission");
+    return failures;
+}
+
+/* Production pin (lead-v6relay-1201), frame path: on a NON-research chain
+ * a VALID v6 wire now decodes at the boundary and is refused at admission
+ * by the non-research structural check -- accept_to_mempool ->
+ * check_transaction -> bad-tx-version-group-id -- so a production node's
+ * mempool still never holds v6. The refusal is an admission verdict
+ * (msg_tx.c TX_ACCEPT_INVALID, scored "invalid tx", dedupe mark kept), NOT
+ * the malformed-frame path. Real mempool / coins view / net manager: the
+ * same fixture pdf_case_tx_invalid_scored_mark_kept uses to reach admission. */
+static int pdf_case_tx_v6_production_refused(const struct chain_params *cp,
+                                             struct main_state *ms)
+{
+    enum { WIRE_SIZE = 9313 };
+    uint8_t wire[WIRE_SIZE];
+    if (!pdf_load_v6_wire(wire, WIRE_SIZE)) return 1;
+    struct uint256 expected_id;
+    uint256_set_hex(&expected_id,
+        "9b9eac775e6a0f7b5eef6d946dbb1ca9dcc338124b507c9ef53729b6ab41545a");
+
+    struct pdf_relay_fixture fx;
+    pdf_relay_fixture_init(&fx, cp, ms, "pdf_v6_production");
+    struct byte_stream input;
+    stream_init_from_data(&input, wire, WIRE_SIZE);
+    bool ret = process_tx_msg(&fx.mp, &fx.node, &input);
+
+    bool not_malformed = ret && !stream_remaining(&input);
+    printf("tx v6 production: valid frame is not refused as malformed... %s\n",
+           not_malformed ? "OK" : "FAIL");
+    int failures = !not_malformed;
+
+    bool canonical = tx_already_seen(&expected_id);
+    printf("tx v6 production: boundary decodes the canonical v6 txid... %s\n",
+           canonical ? "OK" : "FAIL");
+    failures += !canonical;
+
+    bool empty = tx_mempool_size(&fx.pool) == 0;
+    printf("tx v6 production: mempool empty afterwards... %s\n",
+           empty ? "OK" : "FAIL");
+    failures += !empty;
+
+    /* Production DoS scoring, pinned not implied: the frame cost exactly one
+     * INVALID_MESSAGE (the admission refusal), the same weight the malformed
+     * path charges -- never unscored, never double. */
+    bool scored = atomic_load(&fx.node.misbehavior) ==
+        peer_offence_weight(PEER_OFFENCE_INVALID_MESSAGE);
+    printf("tx v6 production: peer charged exactly one INVALID_MESSAGE... %s\n",
+           scored ? "OK" : "FAIL");
+    failures += !scored;
+
+    tx_clear_seen(&expected_id);
+    pdf_relay_fixture_free(&fx);
+    return failures;
+}
+
+/* Production pin, decoded struct: the exact admission verdict on a v6 struct
+ * the boundary decoder produced, through the shared helper both the P2P and
+ * the RPC paths use (same args as msg_tx_classify), plus the net layer's
+ * mapping of that verdict to TX_ACCEPT_INVALID on a fresh peer. */
+static int pdf_case_tx_v6_production_admission(const struct chain_params *cp,
+                                               struct main_state *ms)
+{
+    enum { WIRE_SIZE = 9313 };
+    uint8_t wire[WIRE_SIZE];
+    if (!pdf_load_v6_wire(wire, WIRE_SIZE)) return 1;
+    struct pdf_relay_fixture fx;
+    pdf_relay_fixture_init(&fx, cp, ms, "pdf_v6_admission");
+    struct transaction tx;
+    transaction_init(&tx);
+    struct byte_stream input;
+    stream_init_from_data(&input, wire, WIRE_SIZE);
+    bool decoded = transaction_v6_decode_is_prefix(&input) &&
+        transaction_v6_decode_prefix(&tx, &input, MAX_PROTOCOL_MESSAGE_LENGTH) &&
+        !stream_remaining(&input);
+
+    char detail[64] = "";
+    enum mempool_accept_result ar = decoded
+        ? accept_to_mempool_detailed(&fx.pool, fx.mp.coins_tip, fx.mp.main_state,
+                                     cp, &tx, detail, sizeof detail)
+        : MEMPOOL_ACCEPT_INTERNAL_ERROR;
+    bool refused = decoded && ar == MEMPOOL_ACCEPT_INVALID &&
+        !strcmp(detail, "bad-tx-version-group-id");
+    printf("tx v6 production: admission refuses with bad-tx-version-group-id... %s\n",
+           refused ? "OK" : "FAIL");
+    int failures = !refused;
+
+    /* The net layer maps that verdict to TX_ACCEPT_INVALID and scores the
+     * peer exactly once with INVALID_MESSAGE ("invalid tx"). */
+    enum tx_accept_result net = decoded
+        ? msg_tx_accept(&fx.mp, &fx.node, &tx) : TX_ACCEPT_OK;
+    bool mapped = net == TX_ACCEPT_INVALID &&
+        atomic_load(&fx.node.misbehavior) ==
+            peer_offence_weight(PEER_OFFENCE_INVALID_MESSAGE);
+    printf("tx v6 production: net layer maps it to TX_ACCEPT_INVALID... %s\n",
+           mapped ? "OK" : "FAIL");
+    failures += !mapped;
+
+    bool empty = tx_mempool_size(&fx.pool) == 0;
+    printf("tx v6 production: mempool empty after direct admission... %s\n",
+           empty ? "OK" : "FAIL");
+    failures += !empty;
+
+    transaction_free(&tx);
+    pdf_relay_fixture_free(&fx);
+    return failures;
+}
+
+
+
 /* Row 1: bytes that cannot hold a transaction header are a malformed tx:
  * refused, scored INVALID_MESSAGE, nothing admitted. */
 static int pdf_case_tx_malformed_scored(const struct chain_params *cp,
@@ -1119,6 +1295,13 @@ int test_peer_dos_fairness(void)
 
     printf("tx: no mempool wired -> internal error, unscored... ");
     failures += pdf_case_tx_no_mempool_unscored(cp, &pdf_main_state);
+
+    printf("tx v6: checked decode and frame bounds...\n");
+    failures += pdf_case_tx_v6_decode_bounds(cp, &pdf_main_state);
+    printf("tx v6: production chain refuses at admission...\n");
+    failures += pdf_case_tx_v6_production_refused(cp, &pdf_main_state);
+    printf("tx v6: production chain refuses a decoded struct at admission...\n");
+    failures += pdf_case_tx_v6_production_admission(cp, &pdf_main_state);
 
     printf("inv: no count -> refused, unscored... ");
     failures += pdf_case_inv_no_count_refused(cp, &pdf_main_state);

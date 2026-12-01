@@ -5,6 +5,7 @@
 
 #include "core/core_io.h"
 #include "core/serialize.h"
+#include "primitives/transaction_v6_decode.h"
 #include "encoding/utilstrencodings.h"
 #include "encoding/utilmoneystr.h"
 #include "script/standard.h"
@@ -296,7 +297,13 @@ bool decode_hex_tx(struct transaction *tx, const char *hex_str)
 
     struct byte_stream s;
     stream_init_from_data(&s, raw, byte_len);
-    bool ok = transaction_deserialize(tx, &s);
+    bool ok;
+    if (transaction_v6_decode_is_prefix(&s)) {
+        ok = transaction_v6_decode_prefix(tx, &s, byte_len) &&
+            !stream_remaining(&s);
+    } else {
+        ok = transaction_deserialize(tx, &s);
+    }
     free(raw);
     return ok;
 }

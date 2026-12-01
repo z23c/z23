@@ -1402,3 +1402,7 @@ later lane flips it HARD.
 - 2026-12-01T13:50:50Z — REASON: Remove the Ironwood research-chain zero-fee mempool exemption: a balanced sapling-to-ironwood migration pays the relay floor like every transaction, because a free relay path is a spam vector (owner directive 2026-12-01)
   old ROOT: 105a1ce58cf2db41676e051b9c61297d507c197b03c8f00dae9a12bc205fe53a
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-01T18:25:24Z — REASON: Decode research Ironwood v6 transactions at RPC and P2P boundaries without changing production ZClassic -- owner unseal of 2026-11-28 (841d748e17) never landed; re-derived on the current tip as decode only. The checked-v6 serialize (eb0a0978e7) is not included: the landed design's ordinary disk writer relies on the legacy serializer refusing v6 (test_disk_block_io, private v6 block disk round-trip).
+  old ROOT: f000178116b4d1f22cba5804c24f8a1fa7329f28d98b8ac15193760872fb0fde
+  by: owner unseal ritual (make core-unseal)

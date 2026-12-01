@@ -9,6 +9,7 @@
 
 #include "platform/time_compat.h"
 #include "net/msg_internal.h"
+#include "primitives/transaction_v6_decode.h"
 #include "net/msg_bounds_guard.h"
 #include "net/peer_scoring.h"
 #include "net/dandelion.h"
@@ -341,7 +342,15 @@ bool process_tx_msg(struct msg_processor *mp, struct p2p_node *node,
 {
     struct transaction tx;
     transaction_init(&tx);
-    if (!transaction_deserialize(&tx, s)) {
+    bool decoded;
+    if (transaction_v6_decode_is_prefix(s)) {
+        decoded = transaction_v6_decode_prefix(&tx, s,
+                                               MAX_PROTOCOL_MESSAGE_LENGTH) &&
+            !stream_remaining(s);
+    } else {
+        decoded = transaction_deserialize(&tx, s);
+    }
+    if (!decoded) {
         event_emitf(EV_MSG_DESERIALIZATION_FAIL, (uint32_t)node->id, "tx");
         peer_scoring_record(mp->net_mgr, node, PEER_OFFENCE_INVALID_MESSAGE,
                             "malformed tx");

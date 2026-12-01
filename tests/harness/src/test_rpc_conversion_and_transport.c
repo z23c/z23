@@ -8,9 +8,12 @@
  * sibling's fixtures stay private to its own scenarios. */
 
 #include "test/test_core.h"
+#include "base/hex.h"
+#include "services/ironwood_checked_wire.h"
 #include "keys/key.h"
 #include "storage/dbwrapper.h"
 #include "core/core_io.h"
+#include "core/serialize.h"
 #include "base/safe_alloc.h"
 #include "controllers/transaction_controller.h"
 #include "rpc/async_rpc_queue.h"
@@ -522,6 +525,175 @@ int check_rpc_script_to_asm_str(void)
     return failures;
 }
 
+enum { RPC_V6_WIRE_SIZE = 9313, RPC_V6_HEX_SIZE = 2 * RPC_V6_WIRE_SIZE + 1 };
+
+static bool rpc_load_v6_hex(uint8_t wire[RPC_V6_WIRE_SIZE],
+                            char hex[RPC_V6_HEX_SIZE + 2])
+{
+    FILE *f = fopen("tests/fixtures/ironwood/postnu63-h1-reward-spend.v6", "rb");
+    bool loaded = f && fread(wire, 1, RPC_V6_WIRE_SIZE, f) == RPC_V6_WIRE_SIZE &&
+        fgetc(f) == EOF && !ferror(f);
+    if (f && fclose(f) != 0) loaded = false;
+    if (loaded) zcl_hex_encode(wire, RPC_V6_WIRE_SIZE, hex);
+    return loaded;
+}
+
+/* Decode-only unit: the sealed legacy serializer and the legacy txid hash
+ * refuse a decoded v6 exactly as on the tip (the retained wire is its only
+ * serialization) and the ordinary disk writer relies on that refusal, so
+ * production never gains a v6 serializer by accident. Pinned on the decoded
+ * struct; the hash output is left untouched (sentinel). */
+static bool rpc_v6_legacy_refused(const struct transaction *tx)
+{
+    struct byte_stream legacy;
+    stream_init(&legacy, 64);
+    struct uint256 legacy_hash;
+    memset(legacy_hash.data, 0xAA, sizeof legacy_hash.data);
+    bool refused = !transaction_serialize(tx, &legacy) && legacy.size == 0 &&
+        !transaction_hash_serialized(tx, &legacy_hash) &&
+        legacy_hash.data[0] == 0xAA && legacy_hash.data[31] == 0xAA;
+    stream_free(&legacy);
+    return refused;
+}
+
+static int check_rpc_decode_hex_v6_valid(const uint8_t *wire, const char *hex)
+{
+    struct transaction tx;
+    transaction_init(&tx);
+    bool decoded = decode_hex_tx(&tx, hex);
+    struct v6_wire_view view;
+    struct uint256 expected_id;
+    uint256_set_hex(&expected_id,
+        "9b9eac775e6a0f7b5eef6d946dbb1ca9dcc338124b507c9ef53729b6ab41545a");
+    bool valid = decoded && tx.overwintered && tx.version == IRONWOOD_TX_VERSION &&
+        tx.version_group_id == IRONWOOD_VERSION_GROUP_ID &&
+        tx.v6_wire.size == RPC_V6_WIRE_SIZE &&
+        !memcmp(tx.v6_wire.data, wire, RPC_V6_WIRE_SIZE) &&
+        uint256_eq(&tx.hash, &expected_id) &&
+        ironwood_checked_wire(&tx, RPC_V6_WIRE_SIZE, &view).ok;
+    printf("decode_hex_tx funded v6 model, wire and txid... %s\n",
+           valid ? "OK" : "FAIL");
+    bool legacy_refused = decoded && rpc_v6_legacy_refused(&tx);
+    printf("decode_hex_tx legacy serialize and hash refuse a decoded v6... %s\n",
+           legacy_refused ? "OK" : "FAIL");
+    transaction_free(&tx);
+    return !valid + !legacy_refused;
+}
+
+static int check_rpc_decode_hex_v6_refused(const char *hex, const char *label)
+{
+    struct transaction tx;
+    transaction_init(&tx);
+    bool accepted = decode_hex_tx(&tx, hex);
+    printf("%s... %s\n", label, accepted ? "FAIL" : "OK");
+    transaction_free(&tx);
+    return accepted;
+}
+
+static int check_rpc_decode_hex_v6(void)
+{
+    uint8_t wire[RPC_V6_WIRE_SIZE];
+    char hex[RPC_V6_HEX_SIZE + 2];
+    if (!rpc_load_v6_hex(wire, hex)) {
+        printf("decode_hex_tx funded v6 fixture... FAIL (load)\n");
+        return 1;
+    }
+    int failures = check_rpc_decode_hex_v6_valid(wire, hex);
+
+    hex[2 * RPC_V6_WIRE_SIZE] = '0';
+    hex[2 * RPC_V6_WIRE_SIZE + 1] = '0';
+    hex[2 * RPC_V6_WIRE_SIZE + 2] = '\0';
+    failures += check_rpc_decode_hex_v6_refused(
+        hex, "decode_hex_tx v6 trailing byte refused");
+
+    hex[2 * RPC_V6_WIRE_SIZE - 2] = '\0';
+    failures += check_rpc_decode_hex_v6_refused(
+        hex, "decode_hex_tx v6 truncation refused");
+    return failures;
+}
+
+static int check_rpc_decode_hex_legacy_bounds(struct transaction *tx,
+                                               char *hex, bool decoded)
+{
+    char legacy_wire[2048];
+    bool exact = decoded && encode_hex_tx(tx, legacy_wire, sizeof legacy_wire) ==
+        strlen(hex) && !strcmp(legacy_wire, hex);
+    printf("decode_hex_tx legacy bytes unchanged... %s\n",
+           exact ? "OK" : "FAIL");
+    int failures = !exact;
+
+    strcat(hex, "00");
+    struct transaction trailing;
+    transaction_init(&trailing);
+    bool trailing_ok = decode_hex_tx(&trailing, hex) &&
+        trailing.version == 1 && trailing.num_vin == 1 &&
+        trailing.num_vout == 1 && trailing.vout[0].value == 5000000000LL;
+    printf("decode_hex_tx legacy trailing behavior unchanged... %s\n",
+           trailing_ok ? "OK" : "FAIL");
+    failures += !trailing_ok;
+    transaction_free(&trailing);
+    return failures;
+}
+
+/* Production pin (lead-v6relay-1201): under production params a VALID v6
+ * hex through sendrawtransaction (same table / cmd->actor shape as
+ * rpc_sapling_decode_case, same tx_mempool + rpc_rawtx_set_state set-up as
+ * rpc_sapling_getraw_case) is refused at ADMISSION -- accept_to_mempool's
+ * non-research structural check returns MEMPOOL_ACCEPT_INVALID, which the
+ * controller reports as its "failed verification" text -- never as "TX decode
+ * failed", and the mempool stays empty. */
+static int check_rpc_sendraw_v6_production_refused(const char *hex)
+{
+    struct tx_mempool pool;
+    tx_mempool_init(&pool, 1000);
+    rpc_rawtx_set_state(NULL, &pool, NULL, NULL);
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_rawtransaction_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "sendrawtransaction");
+    struct json_value params = {0}, arg = {0}, result = {0};
+    json_set_array(&params);
+    json_set_str(&arg, hex);
+    bool ran = cmd && json_push_back(&params, &arg);
+    bool accepted = ran && cmd->actor(&params, false, &result);
+    const char *text = result.type == JSON_STR ? json_get_str(&result) : NULL;
+    bool refused = ran && !accepted && text &&
+        !strcmp(text,
+                "TX rejected: failed verification "
+                "(bad signature, proof, or structure)");
+    printf("sendrawtransaction production v6 refused at admission... %s\n",
+           refused ? "OK" : "FAIL");
+    if (!refused)
+        printf("  (ran=%d accepted=%d text=%s)\n", (int)ran, (int)accepted,
+               text ? text : "<none>");
+    int failures = !refused;
+
+    bool empty = tx_mempool_size(&pool) == 0;
+    printf("sendrawtransaction production v6 mempool empty... %s\n",
+           empty ? "OK" : "FAIL");
+    failures += !empty;
+
+    json_free(&result);
+    json_free(&arg);
+    json_free(&params);
+    rpc_rawtx_set_state(NULL, NULL, NULL, NULL);
+    tx_mempool_free(&pool);
+    return failures;
+}
+
+static int check_rpc_sendraw_v6_production(void)
+{
+    uint8_t wire[RPC_V6_WIRE_SIZE];
+    char hex[RPC_V6_HEX_SIZE + 2];
+    if (!rpc_load_v6_hex(wire, hex)) {
+        printf("sendrawtransaction production v6 fixture... FAIL (load)\n");
+        return 1;
+    }
+    return check_rpc_sendraw_v6_production_refused(hex);
+}
+
+
+
 int check_rpc_decode_hex_tx_and_parse_hash(void)
 {
     int failures = 0;
@@ -553,6 +725,7 @@ int check_rpc_decode_hex_tx_and_parse_hash(void)
             printf("FAIL\n");
             failures++;
         }
+        failures += check_rpc_decode_hex_legacy_bounds(&tx2, hex, ok);
         transaction_free(&tx);
         transaction_free(&tx2);
     }
@@ -573,6 +746,9 @@ int check_rpc_decode_hex_tx_and_parse_hash(void)
         }
     }
 
+    failures += check_rpc_decode_hex_v6();
+    printf("sendrawtransaction v6: production chain refuses at admission...\n");
+    failures += check_rpc_sendraw_v6_production();
     return failures;
 }
 
