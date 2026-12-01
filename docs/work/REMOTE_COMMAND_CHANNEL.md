@@ -2,14 +2,24 @@
 
 # Remote command channel — design
 
-**Status: design + classification only. This increment enables no remote
-execution.** There is no new listener, no new dispatch path, and no wire code
-that runs anything. What lands with this document is the decision table
+**Status: design + classification + the pure half of the mechanism. This
+increment enables no remote execution.** There is no new listener, no new
+dispatch path, and no wire code that runs anything. What has landed: the
+decision table
 [`engine/composition/remote_command_classes.def`](../../engine/composition/remote_command_classes.def)
 and its gate
-[`tools/lint/lintc/gate_remote_command_classes.c`](../../tools/lint/lintc/gate_remote_command_classes.c).
+[`tools/lint/lintc/gate_remote_command_classes.c`](../../tools/lint/lintc/gate_remote_command_classes.c);
+and, in
+[`engine/controllers/src/remote_command_request.c`](../../engine/controllers/src/remote_command_request.c),
+a pure `"RCX"` request parser and a pure leaf classifier over that table, in the
+registered test group `remote_command_request`. No socket feeds either one.
 The transport is the next increment and needs review first. See
 [What this design does NOT do](#what-this-design-does-not-do-in-its-first-increment).
+<!-- claim: file-present engine/controllers/include/controllers/remote_command_request.h # the wire shape, the capability shape and the classifier contract -->
+<!-- claim: symbol-present rcx_parse_request engine/controllers/src/remote_command_request.c # the pure RCX request parser -->
+<!-- claim: symbol-present rcx_classify_leaf engine/controllers/src/remote_command_request.c # the pure leaf classifier over the compiled class table -->
+<!-- claim: symbol-present test_remote_command_request tests/harness/src/test_remote_command_request.c # the registered test group's entry point -->
+<!-- claim: symbol-present ZCL_TEST_GROUP(remote_command_request) tools/dev/test_group_catalog.def # the group is in the canonical catalog -->
 
 ## The problem
 
@@ -333,31 +343,61 @@ stays visible.
 Stated explicitly so the boundary is not read as an oversight:
 
 - **No remote code execution is enabled.** No listener, no dispatcher, no wire
-  code that executes anything. `"RCX"` is a name in this document; it is not
-  parsed anywhere.
+  code that executes anything. `"RCX"` is parsed — by `rcx_parse_request()`, a
+  pure function over a byte buffer — and nothing feeds it: no socket reads an
+  `"RCX"` frame and no branch of the file service names the tag.
 - **No new command leaf.** `z23 remote` is not registered. The verb described
   here does not exist yet.
 - **No capability record.** The command capability above is a design, not a
-  migration. `agent_session` is untouched; nothing gained a `leaves` field.
+  migration. `struct rcx_capability` in
+  [`engine/controllers/include/controllers/remote_command_request.h`](../../engine/controllers/include/controllers/remote_command_request.h)
+  fixes the shape — id, `leaves`, `expires_at`, `revoked`, `node_id` — and
+  nothing stores one: no table, no mint, no list, no revoke. `agent_session`
+  is untouched; nothing gained a `leaves` field.
 - **No transport change.** `core/modules/net` is untouched. `"RLS"`, `"ROM"`, `"RMF"`,
   `"ALL"` and `"RNG"` remain the only tags the file service dispatches.
+<!-- claim: symbol-absent RCX core/modules/net # no branch of the file service names the command tag -->
+<!-- claim: symbol-absent rcx_parse_request core/ # the parser is not in the sealed tree -->
+<!-- claim: symbol-absent fs_parse_remote_command_request core/ # the sketched core-side parser was never created -->
 - **No leaf's local authority changed.** Not one `ZCL_COMMAND_AUTH_*` or
   capability mask was edited. A class in the table has no effect on a local
   invocation, today or ever.
 
 What did land: the classification, its justification, and the gate that keeps
-it complete. Landing the decision before the mechanism is the point — when the
+it complete; then the two pure halves of the mechanism — the parser and the
+classifier — proven against the real table before any socket calls them.
+Landing the decision before the mechanism is the point — when the
 transport is written it inherits a table someone already argued over, instead of
 an allowlist grown one hurried leaf at a time next to the code that needed it.
+
+One boundary was decided along the way. The parser and the classifier live in
+`engine/controllers`, not in `core/`: `core/` is sealed consensus truth and a
+remote command parser decides nothing about the chain, so it needs no unseal.
+The serve-side branch that would call them is a different matter — a new tag
+in `core/modules/net/src/file_service.c` is an edit under `core/` and takes the
+[`core/UNSEAL.md`](../../core/UNSEAL.md) ritual, so that is the dispatch
+increment's decision to bring, not this one's.
 
 ### The next increment, and what it must prove
 
 1. The capability record with a `leaves` scope and a mandatory expiry, plus
-   mint / list / revoke leaves for it — all three `never_remote`.
-2. `fs_parse_remote_command_request()` as a pure parser with its own registered
-   test group, proven before any socket calls it.
-3. The three refusals above, each with a test that observes the typed reason,
-   including the case where a valid capability names a `never_remote` leaf.
+   mint / list / revoke leaves for it — all three `never_remote`. Open.
+2. ~~`fs_parse_remote_command_request()` as a pure parser with its own registered
+   test group, proven before any socket calls it.~~ Landed as
+   `rcx_parse_request()` in
+   [`engine/controllers/src/remote_command_request.c`](../../engine/controllers/src/remote_command_request.c),
+   test group `remote_command_request`
+   ([`tests/harness/src/test_remote_command_request.c`](../../tests/harness/src/test_remote_command_request.c)).
+   It fixes the widths [the wire shape](#the-wire-shape) leaves open — a
+   version byte after the tag, a u16 leaf length, a u32 input length — and
+   the byte table is in the header. Every typed refusal has a test that
+   produces it from the one byte that causes it.
+3. Half landed. The three refusals are decided by `rcx_classify_leaf()` over
+   the compiled class table, each with its exact reason, and each is observed
+   by a test — including a valid capability naming a `never_remote` leaf, which
+   is refused with the same words as an unknown leaf. What remains is the
+   lookup that turns a presented id into a `struct rcx_capability`: that is
+   item 1's storage.
 4. Only then the dispatch path, behind an explicit opt-in, on a dev datadir,
    with the same posture as `hotswap_activation_authorized()`.
 5. A measured fleet dev-loop number to replace the estimate this document

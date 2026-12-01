@@ -3518,7 +3518,8 @@ AGENT_IMPACT_RULE("contexts/market/models/include/models/def/market_download_fie
  * lint gate is the primary grader, but the command catalog groups read
  * the same table, so a row added without a leaf (or a leaf without a
  * row) fails there too. */
-AGENT_IMPACT_RULE("engine/composition/remote_command_classes.def", "command_registry_catalog native_api_contract make_lint_gates")
+AGENT_IMPACT_RULE("engine/composition/remote_command_classes.def", "command_registry_catalog native_api_contract make_lint_gates remote_command_request")
+AGENT_IMPACT_RULE("engine/controllers/src/remote_command_request.c|engine/controllers/include/controllers/remote_command_request.h|tests/harness/src/test_remote_command_request.c", "remote_command_request")
 
 /* ── The capability lookup and the mutation harness ───────────────────
  * Both are developer tools with no runtime consumer; each rides only its
