@@ -8,10 +8,14 @@
 #include "test/test_timing_budget.h"
 #include "test_group_catalog.h"
 
+#include "base/hex.h"
 #include "codeindex/codeindex.h"
 #include "command/native_command.h"
 #include "command/native_dev_hotswap.h"
 #include "command/native_dev_loop_command.h"
+#include "command/lab.h"
+#include "config/command_catalog.h"
+#include "crypto/sha256.h"
 #include "dev_activation.h"
 #include "dev_failure_store.h"
 #include "devloop.h"
@@ -4096,12 +4100,12 @@ static bool dp_probe_select_one(const char *json, bool want_ok,
 {
     struct zcl_command_reply reply;
     struct json_value input;
-    const char *so_path = NULL, *source_tu = NULL;
+    const char *so_path = NULL, *source_tu = NULL, *source = NULL;
     json_init(&input);
     zcl_command_reply_init(&reply, "zcl.test.probe_select.v1");
     bool parsed = json_read(&input, json, strlen(json));
     bool got = parsed && zcl_native_hotswap_probe_select(
-                             &input, &so_path, &source_tu, &reply);
+                             &input, &so_path, &source_tu, &source, &reply);
     bool ok = parsed && got == want_ok;
     if (ok && want_ok)
         ok = (want_so ? so_path && !strcmp(so_path, want_so) : !so_path) &&
@@ -4148,6 +4152,40 @@ static bool dp_probe_select_fixture(void)
 #define DP_PROBE_SERVICE \
     "contexts/commons/services/src/zcode_c23_corpus_service.c"
 
+/* An island member of the compiled-in table: never swappable alone, built
+ * through its owner DP_PROBE_ISLAND. */
+#define DP_PROBE_MEMBER "engine/controllers/src/status_native_helpers.c"
+
+/* An island owner of the compiled-in table with the members the fixture
+ * table carries: built through a unity wrapper. */
+#define DP_PROBE_ISLAND "engine/controllers/src/status_native_handlers.c"
+
+/* The on-disk fixture bytes of DP_PROBE_SERVICE, the same program with one
+ * byte changed, and one that does not compile. GOOD embeds __FILE__, so the
+ * artifact carries the spelling the compiler was given for its input: the
+ * inline form's artifact can equal the path form's only when the materialized
+ * copy is spelled and mapped onto the checkout path. The fixture's plan
+ * carries production's `-g1 -gno-record-gcc-switches`, so the debug names are
+ * compared too (the wrapper's own map is load-bearing only there) and the
+ * extra maps stay out of DW_AT_producer as they do in a dev build. No
+ * swappable TU embeds __FILE__ today; the first one that logs or asserts
+ * would. */
+#define DP_INLINE_GOOD \
+    "const char *zcl_hotswap_fixture_file = __FILE__;\n" \
+    "int zcl_hotswap_fixture_service(void) { return 3; }\n"
+#define DP_INLINE_CHANGED \
+    "const char *zcl_hotswap_fixture_file = __FILE__;\n" \
+    "int zcl_hotswap_fixture_service(void) { return 4; }\n"
+#define DP_INLINE_BROKEN \
+    "int zcl_hotswap_fixture_service(void) { return }\n"
+
+/* The on-disk fixture bytes of DP_PROBE_ISLAND, embedding __FILE__ too: the
+ * path form's wrapper includes the owner by absolute path, which the plan's
+ * own map rewrites, so the copy needs a shift of its own to land on it. */
+#define DP_INLINE_ISLAND \
+    "const char *zcl_hotswap_fixture_owner_file = __FILE__;\n" \
+    "int zcl_hotswap_fixture_owner(void) { return 1; }\n"
+
 /* A throwaway checkout whose compiler is a passthrough to the real cc. */
 static bool dp_probe_fixture_init(const char *root, char canonical[PATH_MAX])
 {
@@ -4158,7 +4196,11 @@ static bool dp_probe_fixture_init(const char *root, char canonical[PATH_MAX])
         if (!dp_mk_write(root, g_dp_hotswap_cache_files[i][0],
                          g_dp_hotswap_cache_files[i][1]))
             return false;
-    return dp_mk_write(root, "tools/fake_cc.sh",
+    /* The service and the island owner carry the bytes DP_INLINE_GOOD and
+     * DP_INLINE_ISLAND stand in for. */
+    return dp_mk_write(root, DP_PROBE_SERVICE, DP_INLINE_GOOD) &&
+           dp_mk_write(root, DP_PROBE_ISLAND, DP_INLINE_ISLAND) &&
+           dp_mk_write(root, "tools/fake_cc.sh",
                        "#!/bin/sh\nexec cc \"$@\"\n") &&
            platform_directory_canonical_real(root, canonical, PATH_MAX) &&
            snprintf(compiler, sizeof(compiler), "%s/tools/fake_cc.sh",
@@ -4166,7 +4208,8 @@ static bool dp_probe_fixture_init(const char *root, char canonical[PATH_MAX])
            chmod(compiler, 0700) == 0 &&
            snprintf(flags, sizeof(flags),
                     "CC=%s\nCXX=g++\nCOMPILER_ID=%064d\n"
-                    "DEV_CFLAGS=-DZCL_DEV_BUILD -ffile-prefix-map=%s=/zclassic23\n"
+                    "DEV_CFLAGS=-DZCL_DEV_BUILD -g1 -gno-record-gcc-switches "
+                    "-ffile-prefix-map=%s=/zclassic23\n"
                     "HOTSWAP_MODULE_LDFLAGS=" DP_HOTSWAP_TEST_LINK_FLAGS "\n",
                     compiler, 0, canonical) < (int)sizeof(flags) &&
            dp_mk_write(root, "build/hotswap-fast/flags.env", flags);
@@ -4205,7 +4248,7 @@ static bool dp_probe_case_builds(const char *canonical)
     struct zcl_command_reply reply;
     zcl_command_reply_init(&reply, "zcl.test.probe_build.v1");
     bool built = zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE,
-                                                 &receipt, &reply);
+                                                 NULL, &receipt, &reply);
     if (!(built && strlen(receipt.artifact_sha256) == 64 &&
           receipt.compile_us > 0 && receipt.link_us > 0 &&
           strcmp(receipt.source_tu, DP_PROBE_SERVICE) == 0))
@@ -4249,7 +4292,7 @@ static bool dp_probe_case_diagnostic(const char *canonical)
         return false;
     zcl_command_reply_init(&reply, "zcl.test.probe_build.v1");
     bool refused =
-        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE, &receipt,
+        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE, NULL, &receipt,
                                          &reply) &&
         dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "") &&
         reply.error.message[0] && dp_probe_diagnostic_json(&reply);
@@ -4265,7 +4308,7 @@ static bool dp_probe_case_allowlist(const char *canonical)
     zcl_command_reply_init(&reply, "zcl.test.probe_build.v1");
     bool refused =
         !zcl_native_hotswap_build_source(canonical, "tools/engine_unit.c",
-                                         &receipt, &reply) &&
+                                         NULL, &receipt, &reply) &&
         dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build",
                           "outside the compiled swappable allowlist");
     zcl_command_reply_free(&reply);
@@ -4380,6 +4423,537 @@ static bool dp_probe_build_fixture(void)
     if (!root_gone || !cache_gone)
         fprintf(stderr, "dev_platform: hotswap probe fixture tree not removed\n");
     return ok && root_gone && cache_gone;
+}
+
+/* ---- `dev hotswap probe` inline source form ---------------------------------
+ *
+ * `source` stands in for the on-disk bytes of source_tu: the allowlist and
+ * the module identity still come from source_tu, the bytes are materialized
+ * under the build scratch by their own digest, and the artifact cache key
+ * binds that digest. The cases go through the handler's build seam, as the
+ * probe does. */
+
+static void dp_sha256_text(const char *text, char out[65])
+{
+    struct sha256_ctx ctx;
+    unsigned char digest[32];
+    sha256_init(&ctx);
+    sha256_write(&ctx, (const unsigned char *)text, strlen(text));
+    sha256_finalize(&ctx, digest);
+    zcl_hex_encode(digest, sizeof(digest), out);
+}
+
+/* Key membership over the spec's CSV, so `source` never matches a key that
+ * merely ends in it. */
+static bool dp_key_allowed(const struct zcl_command_spec *spec, const char *key)
+{
+    char csv[512], want[64];
+    if (!spec || !spec->input_keys)
+        return false;
+    snprintf(csv, sizeof(csv), ",%s,", spec->input_keys);
+    snprintf(want, sizeof(want), ",%s,", key);
+    return strstr(csv, want) != NULL;
+}
+
+/* The checkout copy of the service is still the fixture the cases started
+ * from: inline bytes never reach it. */
+static bool dp_inline_checkout_unchanged(const char *canonical)
+{
+    char path[PATH_MAX], text[256];
+    if (snprintf(path, sizeof(path), "%s/%s", canonical, DP_PROBE_SERVICE) >=
+        (int)sizeof(path))
+        return false;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    size_t n = fread(text, 1, sizeof(text) - 1u, f);
+    bool whole = n < sizeof(text) - 1u && fgetc(f) == EOF;
+    fclose(f);
+    text[n] = '\0';
+    return whole && strcmp(text, DP_INLINE_GOOD) == 0;
+}
+
+/* One build of source_tu through the handler seam; `source` NULL is the path
+ * form. */
+static bool dp_inline_build(const char *canonical, const char *source_tu,
+                            const char *source,
+                            struct zcl_devloop_hotswap_build_receipt *receipt)
+{
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.inline_build.v1");
+    bool built = zcl_native_hotswap_build_source(canonical, source_tu, source,
+                                                 receipt, &reply);
+    if (!built)
+        dp_probe_build_failure(&reply, receipt);
+    zcl_command_reply_free(&reply);
+    return built;
+}
+
+/* The identity half of the probe reply for an inline build: built_from
+ * "<inline>", the digest of the bytes, the artifact path and sha, and one
+ * next action, dev.hotswap.apply of that path. */
+static bool dp_inline_reply_ok(struct zcl_command_reply *reply,
+                               const char *want_sha, const char *disk_sha,
+                               const struct zcl_devloop_hotswap_build_receipt *same)
+{
+    char out[8192];
+    struct json_value again;
+    zcl_native_hotswap_build_reply_attach(reply, DP_PROBE_SERVICE,
+                                          DP_INLINE_GOOD, same);
+    size_t n = json_write(&reply->data, out, sizeof(out));
+    json_init(&again);
+    bool ok = n > 0 && n < sizeof(out) && json_read(&again, out, n) &&
+              strcmp(json_get_str(json_get(&again, "built_from")),
+                     "<inline>") == 0 &&
+              strcmp(json_get_str(json_get(&again, "source_sha256")),
+                     want_sha) == 0 &&
+              strcmp(json_get_str(json_get(&again, "artifact_path")),
+                     same->artifact_path) == 0 &&
+              strcmp(json_get_str(json_get(&again, "artifact_sha256")),
+                     disk_sha) == 0 &&
+              json_get_int(json_get(&again, "compile_us")) >= 0 &&
+              reply->next_count == 1 &&
+              strcmp(reply->next[0].command, "dev.hotswap.apply") == 0 &&
+              strstr(reply->next[0].input_json, same->artifact_path) != NULL;
+    json_free(&again);
+    return ok;
+}
+
+/* Bytes identical to the checkout build the path form's artifact under a
+ * key of their own; the receipt binds their digest and the checkout is
+ * untouched. */
+static bool dp_inline_case_same(
+    const char *canonical,
+    const struct zcl_devloop_hotswap_build_receipt *disk,
+    struct zcl_devloop_hotswap_build_receipt *same)
+{
+    struct zcl_command_reply reply;
+    char want[65];
+    dp_sha256_text(DP_INLINE_GOOD, want);
+    zcl_command_reply_init(&reply, "zcl.test.inline_same.v1");
+    bool ok = zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE,
+                                              DP_INLINE_GOOD, same, &reply);
+    if (!ok)
+        dp_probe_build_failure(&reply, same);
+    ok = ok && strcmp(same->source_sha256, want) == 0 &&
+         strcmp(same->source_tu, DP_PROBE_SERVICE) == 0 &&
+         strcmp(same->artifact_sha256, disk->artifact_sha256) == 0 &&
+         strcmp(same->artifact_cache_key, disk->artifact_cache_key) != 0 &&
+         !same->artifact_cache_hit && dp_inline_checkout_unchanged(canonical);
+    if (ok)
+        ok = dp_inline_reply_ok(&reply, want, disk->artifact_sha256, same);
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
+/* One changed byte is another artifact under another key, a miss on the
+ * identical bytes' entry; the identical bytes again hit their own entry. */
+static bool dp_inline_case_changed(
+    const char *canonical,
+    const struct zcl_devloop_hotswap_build_receipt *same)
+{
+    struct zcl_devloop_hotswap_build_receipt other = {0}, again = {0};
+    char want[65];
+    dp_sha256_text(DP_INLINE_CHANGED, want);
+    if (!dp_inline_build(canonical, DP_PROBE_SERVICE, DP_INLINE_CHANGED,
+                         &other) ||
+        !dp_inline_build(canonical, DP_PROBE_SERVICE, DP_INLINE_GOOD, &again))
+        return false;
+    return strcmp(other.source_sha256, want) == 0 &&
+           strcmp(other.artifact_sha256, same->artifact_sha256) != 0 &&
+           strcmp(other.artifact_cache_key, same->artifact_cache_key) != 0 &&
+           !other.artifact_cache_hit && again.artifact_cache_hit &&
+           strcmp(again.artifact_cache_key, same->artifact_cache_key) == 0 &&
+           strcmp(again.artifact_sha256, same->artifact_sha256) == 0 &&
+           dp_inline_checkout_unchanged(canonical);
+}
+
+/* `source` rides only with source_tu: alone, or beside so_path, it is
+ * refused at validate naming source_tu, before anything is built; beside
+ * source_tu it passes through. */
+/* An island owner is built through a unity wrapper that includes its members
+ * and, by absolute path, the owner. The path form's include is rewritten by
+ * the plan's own map; the inline form's wrapper includes the copy, so its
+ * shift must land the recorded names on the same spelling. Identical bytes
+ * then give the path form's artifact, under a key of their own, from a
+ * wrapper of their own under the digest directory. */
+static bool dp_inline_case_wrapped(
+    const char *canonical,
+    const struct zcl_devloop_hotswap_build_receipt *disk,
+    struct zcl_devloop_hotswap_build_receipt *same)
+{
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.inline_wrapped.v1");
+    bool built = zcl_native_hotswap_build_source(
+        canonical, DP_PROBE_ISLAND, DP_INLINE_ISLAND, same, &reply);
+    if (!built)
+        dp_probe_build_failure(&reply, same);
+    char wrapper[PATH_MAX];
+    struct stat st;
+    bool ok = built && strcmp(same->source_tu, DP_PROBE_ISLAND) == 0 &&
+              strcmp(same->artifact_sha256, disk->artifact_sha256) == 0 &&
+              strcmp(same->artifact_cache_key, disk->artifact_cache_key) != 0 &&
+              !same->artifact_cache_hit &&
+              snprintf(wrapper, sizeof(wrapper),
+                       "%s/build/hotswap-fast/%s/"
+                       "engine_controllers_src_status_native_handlers.c.island.c",
+                       canonical, same->source_sha256) < (int)sizeof(wrapper) &&
+              stat(wrapper, &st) == 0 && S_ISREG(st.st_mode);
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
+static bool dp_probe_select_inline(void)
+{
+    struct zcl_command_reply reply;
+    struct json_value input;
+    const char *so_path = NULL, *source_tu = NULL, *source = NULL;
+    const char *doc = "{\"source\":\"int x;\",\"source_tu\":\"a.c\"}";
+    json_init(&input);
+    zcl_command_reply_init(&reply, "zcl.test.probe_select.v1");
+    bool ok = json_read(&input, doc, strlen(doc)) &&
+              zcl_native_hotswap_probe_select(&input, &so_path, &source_tu,
+                                              &source, &reply) &&
+              !so_path && source_tu && strcmp(source_tu, "a.c") == 0 &&
+              source && strcmp(source, "int x;") == 0;
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return
+        dp_probe_select_one("{\"source\":\"int x;\"}", false, "source_tu",
+                            true, NULL, NULL) &&
+        dp_probe_select_one(
+            "{\"source\":\"int x;\",\"so_path\":\"/opt/x.so\"}", false,
+            "source_tu", true, NULL, NULL) &&
+        dp_probe_select_one(
+            "{\"source\":\"int x;\",\"source_tu\":\"a.c\","
+            "\"so_path\":\"/opt/x.so\"}",
+            false, "not both", true, NULL, NULL) &&
+        dp_probe_select_one("{\"source\":7}", false,
+                            "source must be a non-empty string", false, NULL,
+                            NULL) &&
+        dp_probe_select_one("{\"source\":\"\"}", false,
+                            "source must be a non-empty string", false, NULL,
+                            NULL) &&
+        dp_probe_select_one("{\"source\":null}", false,
+                            "source must be a non-empty string", false, NULL,
+                            NULL) &&
+        /* An island member is built through its owner, so bytes for it are
+         * refused at validate, naming the owner to send instead. */
+        dp_probe_select_one("{\"source\":\"int x;\",\"source_tu\":\"" DP_PROBE_MEMBER
+                            "\"}",
+                            false, "is built through that owner", false, NULL,
+                            NULL) &&
+        ok;
+}
+
+/* The allowlist still comes from source_tu: good bytes cannot build a TU
+ * outside it, and nothing is bound. The receipt arrives filled with a
+ * sentinel, as an uninitialized caller's would: the builder zeroes it before
+ * anything can refuse, so a refusal never reports a digest it never computed. */
+static bool dp_inline_case_allowlist(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt receipt;
+    struct zcl_command_reply reply;
+    memset(&receipt, 0xA5, sizeof(receipt));
+    zcl_command_reply_init(&reply, "zcl.test.inline_allowlist.v1");
+    bool refused =
+        !zcl_native_hotswap_build_source(canonical, "tools/engine_unit.c",
+                                         DP_INLINE_GOOD, &receipt, &reply) &&
+        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build",
+                          "outside the compiled swappable allowlist") &&
+        receipt.source_sha256[0] == '\0' &&
+        receipt.artifact_sha256[0] == '\0' &&
+        receipt.source_tu[0] == '\0' &&
+        json_get(&reply.data, "source_sha256") == NULL;
+    zcl_command_reply_free(&reply);
+    return refused;
+}
+
+/* Inline bytes stand in for source_tu itself. An island member is built
+ * through its owner, whose unity source still includes the real file, so
+ * bytes for it are refused at the build seam, naming the owner, and nothing
+ * is bound. */
+static bool dp_inline_case_member(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt receipt = {0};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.inline_member.v1");
+    bool refused =
+        !zcl_native_hotswap_build_source(canonical, DP_PROBE_MEMBER,
+                                         DP_INLINE_GOOD, &receipt, &reply) &&
+        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "island owner") &&
+        receipt.source_sha256[0] == '\0' &&
+        receipt.artifact_sha256[0] == '\0';
+    zcl_command_reply_free(&reply);
+    return refused;
+}
+
+/* Empty bytes refuse at the build seam itself, the last line behind the
+ * registry's own refusal, and bind nothing. */
+static bool dp_inline_case_empty(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt receipt = {0};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.inline_empty.v1");
+    bool refused =
+        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE, "",
+                                         &receipt, &reply) &&
+        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build",
+                          "inline source is empty") &&
+        receipt.source_sha256[0] == '\0' &&
+        receipt.artifact_sha256[0] == '\0' &&
+        dp_inline_checkout_unchanged(canonical);
+    zcl_command_reply_free(&reply);
+    return refused;
+}
+
+/* The compiler's words name the file it read. For inline bytes the rewrite
+ * must point them at source_tu, never at the copy under the digest dir. */
+static bool dp_inline_diagnostic_names_source(const char *output,
+                                              const char *want)
+{
+    char materialized[512];
+    (void)snprintf(materialized, sizeof(materialized),
+                   "build/hotswap-fast/%s/%s", want, DP_PROBE_SERVICE);
+    return output && strstr(output, DP_PROBE_SERVICE ":") != NULL &&
+           strstr(output, materialized) == NULL;
+}
+
+/* A refused build's facts as the envelope exports them: the failure_facts
+ * object names the stage, what was built, the digest of the bytes, the
+ * compiler's exit code and its words. */
+static bool dp_inline_facts_ok(const struct json_value *data, const char *want)
+{
+    const struct json_value *facts = json_get(data, "failure_facts");
+    const char *output = json_get_str(json_get(facts, "build_output"));
+    return facts && facts->type == JSON_OBJ &&
+           strcmp(json_get_str(json_get(facts, "stage")), "build") == 0 &&
+           strcmp(json_get_str(json_get(facts, "built_from")), "<inline>") ==
+               0 &&
+           strcmp(json_get_str(json_get(facts, "source_sha256")), want) == 0 &&
+           json_get_int(json_get(facts, "build_exit_code")) != 0 &&
+           output[0] && strstr(output, "error") != NULL;
+}
+
+/* Bytes that do not compile are refused at stage build with the compiler's
+ * own words, named by their digest, flat and in failure_facts, and never
+ * reach the checkout. */
+static bool dp_inline_case_diagnostic(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt receipt = {0};
+    struct zcl_command_reply reply;
+    char want[65];
+    dp_sha256_text(DP_INLINE_BROKEN, want);
+    zcl_command_reply_init(&reply, "zcl.test.inline_diagnostic.v1");
+    const char *output = NULL;
+    bool refused =
+        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE,
+                                         DP_INLINE_BROKEN, &receipt, &reply) &&
+        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "") &&
+        strcmp(json_get_str(json_get(&reply.data, "built_from")),
+               "<inline>") == 0 &&
+        strcmp(json_get_str(json_get(&reply.data, "source_sha256")), want) ==
+            0 &&
+        (output = json_get_str(json_get(&reply.data, "build_output"))) != NULL &&
+        strstr(output, "error") != NULL &&
+        dp_inline_facts_ok(&reply.data, want) &&
+        receipt.artifact_sha256[0] == '\0' &&
+        dp_inline_checkout_unchanged(canonical);
+    if (refused && !dp_inline_diagnostic_names_source(output, want)) {
+        fprintf(stderr, "dev_platform: hotswap inline diagnostic names the "
+                        "scratch copy: %.200s\n", output);
+        refused = false;
+    }
+    zcl_command_reply_free(&reply);
+    return refused;
+}
+
+/* The refusals: good bytes cannot build a TU outside the allowlist, nor an
+ * island member; empty bytes and bytes that do not compile are refused at
+ * the build seam; and nothing is ever written to the checkout. */
+static bool dp_inline_refusal_cases(const char *canonical)
+{
+    if (!dp_inline_case_allowlist(canonical)) {
+        fprintf(stderr, "dev_platform: hotswap inline build step 'case_allowlist' failed\n");
+        return false;
+    }
+    if (!dp_inline_case_member(canonical)) {
+        fprintf(stderr, "dev_platform: hotswap inline build step 'case_member' failed\n");
+        return false;
+    }
+    if (!dp_inline_case_empty(canonical)) {
+        fprintf(stderr, "dev_platform: hotswap inline build step 'case_empty' failed\n");
+        return false;
+    }
+    if (!dp_inline_case_diagnostic(canonical)) {
+        fprintf(stderr, "dev_platform: hotswap inline build step 'case_diagnostic' failed\n");
+        return false;
+    }
+    return true;
+}
+
+/* An island owner, through its wrapper, both forms; prints the failed step. */
+static bool dp_inline_island_cases(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt disk = {0}, same = {0};
+    if (!dp_inline_build(canonical, DP_PROBE_ISLAND, NULL, &disk)) {
+        fprintf(stderr, "dev_platform: hotswap inline build step 'case_island_disk' failed\n");
+        return false;
+    }
+    if (!dp_inline_case_wrapped(canonical, &disk, &same)) {
+        fprintf(stderr, "dev_platform: hotswap inline build step 'case_wrapped' failed\n");
+        return false;
+    }
+    return true;
+}
+
+static bool dp_inline_build_cases(const char *root, const char *cache)
+{
+    char canonical[PATH_MAX];
+    struct zcl_devloop_hotswap_build_receipt disk = {0}, same = {0};
+    struct dp_env_scope cache_env = {0}, proc_env = {0};
+    const char *failed = NULL;
+    if (!dp_env_scope_set(&cache_env, "ZCL_DEV_ARTIFACT_CACHE", cache) ||
+        !dp_env_scope_set(&proc_env, "ZCL_DEVLOOP_TEST_PROCESS", "1"))
+        failed = "environment";
+    else if (!dp_probe_fixture_init(root, canonical))
+        failed = "fixture_init";
+    /* The path form first, on the fixture's own bytes. */
+    else if (!dp_inline_build(canonical, DP_PROBE_SERVICE, NULL, &disk))
+        failed = "case_disk";
+    else if (!dp_inline_case_same(canonical, &disk, &same))
+        failed = "case_same";
+    else if (!dp_inline_case_changed(canonical, &same))
+        failed = "case_changed";
+    /* Then an island owner, through its wrapper, both forms. */
+    else if (!dp_inline_island_cases(canonical))
+        failed = "island";
+    else if (!dp_inline_refusal_cases(canonical))
+        failed = "refusals";
+    else if (!dp_probe_select_inline())
+        failed = "select";
+    if (failed)
+        fprintf(stderr, "dev_platform: hotswap inline build step '%s' failed\n",
+                failed);
+    bool ok = failed == NULL;
+    bool restored = dp_env_scope_restore(&proc_env);
+    bool cache_back = dp_env_scope_restore(&cache_env);
+    if (!restored || !cache_back)
+        fprintf(stderr,
+                "dev_platform: hotswap inline build environment not restored\n");
+    return cache_back && restored && ok;
+}
+
+static bool dp_inline_build_fixture(void)
+{
+    char root[PATH_MAX], cache_rel[PATH_MAX], cwd[PATH_MAX], cache[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd)) ||
+        snprintf(root, sizeof(root), "test-tmp/dev_inline_source_%ld",
+                 (long)getpid()) >= (int)sizeof(root) ||
+        snprintf(cache_rel, sizeof(cache_rel),
+                 "test-tmp/dev_inline_source_cache_%ld",
+                 (long)getpid()) >= (int)sizeof(cache_rel) ||
+        snprintf(cache, sizeof(cache), "%s/%s", cwd, cache_rel) >=
+            (int)sizeof(cache))
+        return false;
+    if (!dp_rm_gone(root) || !dp_rm_gone(cache_rel)) {
+        fprintf(stderr, "dev_platform: stale hotswap inline tree not removed\n");
+        return false;
+    }
+    bool ok = dp_inline_build_cases(root, cache);
+    bool root_gone = dp_rm_gone(root);
+    bool cache_gone = dp_rm_gone(cache_rel);
+    if (!root_gone || !cache_gone)
+        fprintf(stderr, "dev_platform: hotswap inline fixture tree not removed\n");
+    return ok && root_gone && cache_gone;
+}
+
+static int test_hotswap_inline_source(void)
+{
+    int failures = 0;
+    TEST("dev platform: hotswap inline source builds the path form's artifact from bytes, keyed by their digest, without touching the checkout") {
+        ASSERT(dp_inline_build_fixture());
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* The registry's own verdict on one probe document, before any dispatch:
+ * the rule every transport passes. True when validation refuses it and
+ * names `message_part`. */
+static bool dp_probe_input_refused(const char *doc, const char *message_part)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const struct zcl_command_spec *probe =
+        zcl_command_registry_find(reg, "dev.hotswap.probe", NULL);
+    struct json_value input;
+    char why[256];
+    json_init(&input);
+    bool ok = probe && json_read(&input, doc, strlen(doc)) &&
+              !zcl_command_registry_input_validate(probe, &input, why,
+                                                   sizeof(why)) &&
+              strstr(why, message_part) != NULL;
+    json_free(&input);
+    return ok;
+}
+
+/* A probe document whose source is `n` bytes of x. */
+static char *dp_probe_doc_with_source(size_t n)
+{
+    char *doc = zcl_malloc(n + 64, "dev_platform.inline.gate");
+    if (!doc)
+        return NULL;
+    size_t at = (size_t)snprintf(doc, n + 64,
+                                 "{\"source_tu\":\"a.c\",\"source\":\"");
+    memset(doc + at, 'x', n);
+    snprintf(doc + at + n, 16, "\"}");
+    return doc;
+}
+
+static int test_hotswap_inline_registry_gate(void)
+{
+    int failures = 0;
+    TEST("dev platform: the registry admits source to dev.hotswap.probe at exactly LAB_SRC_MAX and refuses the rest before any handler") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        const struct zcl_command_spec *probe =
+            zcl_command_registry_find(reg, "dev.hotswap.probe", NULL);
+        const struct zcl_command_spec *apply =
+            zcl_command_registry_find(reg, "dev.hotswap.apply", NULL);
+        struct json_value input;
+        char why[256];
+        ASSERT(probe && apply);
+        ASSERT_EQ(zcl_command_registry_input_str_max("source"), LAB_SRC_MAX);
+        ASSERT(dp_key_allowed(probe, "source"));
+        ASSERT(!dp_key_allowed(apply, "source"));
+        /* Not a string, or an empty one: refused by name. */
+        ASSERT(dp_probe_input_refused(
+            "{\"source_tu\":\"a.c\",\"source\":\"\"}",
+            "invalid type or range for input key 'source'"));
+        ASSERT(dp_probe_input_refused(
+            "{\"source_tu\":\"a.c\",\"source\":7}",
+            "invalid type or range for input key 'source'"));
+        /* Exactly LAB_SRC_MAX bytes are admitted; one more is refused naming
+         * the limit. Neither document reaches the (dev-only) handler. */
+        char *doc = dp_probe_doc_with_source(LAB_SRC_MAX);
+        ASSERT(doc != NULL);
+        if (doc) {
+            const struct zcl_command_spec *spec = probe;
+            json_init(&input);
+            ASSERT(spec && json_read(&input, doc, strlen(doc)));
+            ASSERT(zcl_command_registry_input_validate(spec, &input, why,
+                                                        sizeof(why)));
+            json_free(&input);
+            free(doc);
+        }
+        doc = dp_probe_doc_with_source(LAB_SRC_MAX + 1);
+        ASSERT(doc != NULL);
+        if (doc) {
+            ASSERT(dp_probe_input_refused(doc, "over its"));
+            free(doc);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 /* Capture the real failed build after saving stderr, restoring it before any
@@ -13351,6 +13925,8 @@ static const struct dp_shard_case g_dp_cases[] = {
     DP_CASE(test_hotswap_artifact_cache, 4),
     DP_CASE(test_hotswap_probe_build_failure_log, 7),
     DP_CASE(test_hotswap_probe_source, 7),
+    DP_CASE(test_hotswap_inline_source, 7),
+    DP_CASE(test_hotswap_inline_registry_gate, 7),
     DP_CASE(test_hotswap_unity_extent, 4),
     DP_CASE(test_hotfork_story_file_green_and_red, 5),
     DP_CASE(test_hotfork_shape_refusals, 5),
@@ -13539,7 +14115,7 @@ static int test_dev_platform_platform_arm(void)
         owned += counts[i];
         nonempty &= counts[i] > 0;
     }
-    if (DP_CASE_COUNT != 78u + (unsigned)(
+    if (DP_CASE_COUNT != 80u + (unsigned)(
 #if defined(__linux__)
             4
 #else

@@ -55,21 +55,36 @@ void zcl_native_hotswap_publish_hooks(struct hotswap_publish_hooks *out,
 void zcl_native_hotswap_probe_rendered_clear(void);
 
 /* `dev hotswap probe` input rule: exactly one of `so_path` (absolute) and
- * `source_tu` (repo-relative). Returns true with both out-pointers set (one
- * of them NULL); otherwise fills `reply` with HOTSWAP_BAD_INPUT and returns
- * false. */
+ * `source_tu` (repo-relative). `source` is replacement bytes for the TU that
+ * `source_tu` names and rides only with it: alone, or beside so_path, it is
+ * refused naming source_tu. Returns true with the out-pointers set (one of
+ * so_path and source_tu NULL, source NULL unless given); otherwise fills
+ * `reply` with HOTSWAP_BAD_INPUT and returns false. */
 bool zcl_native_hotswap_probe_select(const struct json_value *input,
                                      const char **so_path,
                                      const char **source_tu,
+                                     const char **source,
                                      struct zcl_command_reply *reply);
 
-/* Build `source_tu` under checkout `root` into a module. On failure `reply`
- * is a typed refusal at stage `build` whose data carries the builder's reason
+/* Build `source_tu` under checkout `root` into a module, from the checkout's
+ * own bytes or, when `source` is given, from those bytes materialized under
+ * the build scratch (never written into the checkout). On failure `reply` is
+ * a typed refusal at stage `build` whose data carries the builder's reason
  * and the compiler's captured output; nothing is published. */
 bool zcl_native_hotswap_build_source(
-    const char *root, const char *source_tu,
+    const char *root, const char *source_tu, const char *source,
     struct zcl_devloop_hotswap_build_receipt *receipt,
     struct zcl_command_reply *reply);
+
+/* Attach a built module's identity and cost to a reply: built_from (the
+ * checkout path, or "<inline>" for replacement bytes), source_sha256,
+ * artifact_path, the per-phase timings and cache hits, and one next action,
+ * dev.hotswap.apply of that artifact. The identity half of the probe reply;
+ * the probe itself is dev-only. */
+void zcl_native_hotswap_build_reply_attach(
+    struct zcl_command_reply *reply, const char *source_tu,
+    const char *source,
+    const struct zcl_devloop_hotswap_build_receipt *receipt);
 
 #endif /* ZCL_DEV_BUILD || ZCL_TESTING */
 
@@ -79,6 +94,7 @@ bool zcl_native_hotswap_build_source(
  * handler uses; `root` is a parameter so a fixture checkout can stand in. */
 void zcl_native_hotswap_probe_source_at(const char *root,
                                         const char *source_tu,
+                                        const char *source,
                                         struct zcl_command_reply *reply);
 #endif /* ZCL_DEV_BUILD */
 

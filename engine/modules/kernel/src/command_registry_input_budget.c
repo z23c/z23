@@ -82,9 +82,9 @@ size_t zcl_command_registry_input_str_max(const char *key)
     /* lab.run, lab.test and lab.live `source`: one C23 translation unit as
      * text, the same 256 KiB a file may occupy (tools/command/lab.h
      * LAB_SRC_MAX). A number, not that header: this file includes none under
-     * tools/. test_lab.c holds the two equal. No other leaf admits a
-     * `source` key (lab.promote stays file-only; lab.live is its inline
-     * form). */
+     * tools/. test_lab.c holds the two equal. dev.hotswap.probe admits the
+     * same key for replacement bytes of one swappable source, at the same
+     * bound; lab.promote stays file-only. */
     if (strcmp(key, "source") == 0)
         return 256u * 1024u;
     /* transaction_controller.c uses a 2,000,000-byte canonical transaction

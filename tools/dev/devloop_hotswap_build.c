@@ -792,6 +792,19 @@ static bool hs_sha256_file(const char *path, char out[65])
     return true;
 }
 
+/* The same hex digest of bytes in memory: inline source is keyed before any
+ * file exists to hash. */
+static bool hs_sha256_text(const char *text, size_t len, char out[65])
+{
+    struct sha256_ctx ctx;
+    unsigned char digest[32];
+    sha256_init(&ctx);
+    sha256_write(&ctx, (const unsigned char *)text, len);
+    sha256_finalize(&ctx, digest);
+    zcl_hex_encode(digest, sizeof(digest), out);
+    return true;
+}
+
 #if defined(_WIN32)
 static bool hs_mkdirs_win32(const char *path)
 {
@@ -853,6 +866,140 @@ static bool hs_mkdirs(const char *path)
 #else
     return hs_mkdirs_posix(path);
 #endif
+}
+
+/* Writes `source` to a temporary beside `out` and renames it into place
+ * whole; a reader of `out` never sees a partial file. POSIX rename replaces
+ * an existing name atomically; where it does not, the old name is removed
+ * first, as hs_unity_source_publish does. */
+static bool hs_inline_write(const char *dir, const char *out,
+                            const char *source, size_t len)
+{
+    char temp[PATH_MAX];
+    if (snprintf(temp, sizeof(temp), "%s/.inline-XXXXXX", dir) >=
+        (int)sizeof(temp))
+        return false;
+    int fd = mkstemp(temp);
+    FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+    bool ok = f && fwrite(source, 1, len, f) == len && fflush(f) == 0;
+    if (f)
+        ok = fclose(f) == 0 && ok;
+    else if (fd >= 0)
+        (void)close(fd);
+    if (ok) {
+#if defined(_WIN32)
+        (void)unlink(out);
+#endif
+        ok = rename(temp, out) == 0;
+    }
+    if (!ok)
+        (void)unlink(temp);
+    return ok;
+}
+
+/* Write inline `source` as the owner TU under build/hotswap-fast/<sha>/,
+ * named by the digest of the bytes and never in the checkout. The file is
+ * renamed into place whole, then hashed from disk: the depfile keys it by
+ * that hash and the cache key names `sha`, so the two must be one content.
+ * A copy the write never reached is left as it is; one that hashes to
+ * something else is removed, never trusted. */
+static bool hs_inline_materialize(const char *root, const char *owner,
+                                  const char *source, const char *sha,
+                                  char out[PATH_MAX], char *why,
+                                  size_t why_len)
+{
+    char dir[PATH_MAX], parent[PATH_MAX], got[65];
+    if (snprintf(dir, sizeof(dir), "%s/build/hotswap-fast/%s", root, sha) >=
+            (int)sizeof(dir) ||
+        snprintf(out, PATH_MAX, "%s/%s", dir, owner) >= (int)PATH_MAX ||
+        snprintf(parent, sizeof(parent), "%s", out) >= (int)sizeof(parent)) {
+        hs_why(why, why_len, "inline source path exceeds the build bound");
+        return false;
+    }
+    /* The owner keeps its checkout-relative path under the digest directory,
+     * so every component up to its directory must exist. */
+    char *slash = strrchr(parent, '/');
+    bool ok = slash != NULL;
+    if (ok) {
+        *slash = '\0';
+        ok = hs_mkdirs(parent);
+    }
+    if (!ok) {
+        hs_why(why, why_len, "could not create the inline source directory");
+        return false;
+    }
+    /* A copy already at `out` that hashes to the digest is the one to compile:
+     * it is reused, not rewritten, so a second build of the same bytes neither
+     * churns the inode nor opens a window between unlink and rename. Anything
+     * else at that name is replaced whole. Only a regular file is reused: a
+     * FIFO or a symlink at that name must not be opened or trusted. */
+    if (hs_regular(out, NULL) && hs_sha256_file(out, got) &&
+        strcmp(got, sha) == 0)
+        return true;
+    ok = hs_inline_write(dir, out, source, strlen(source));
+    if (ok && !(hs_sha256_file(out, got) && strcmp(got, sha) == 0)) {
+        (void)unlink(out);
+        ok = false;
+    }
+    if (!ok)
+        hs_why(why, why_len,
+               "could not materialize inline source under the build scratch");
+    return ok;
+}
+
+/* The path form compiles the owner by its checkout-relative name from the
+ * checkout root (the plan's -I flags are relative), so __FILE__ and the debug
+ * names are relative, and the plan's own -ffile-prefix-map=<root>=<target>
+ * leaves them alone. A materialized copy under build/hotswap-fast/<sha>/ is
+ * spelled absolutely, so one more map puts every name it spells back onto the
+ * path form's. For a TU compiled on its own the copy maps onto the relative
+ * name: the old prefix ends in the slash and the new one is empty. Through an
+ * island wrapper it maps onto the plan's target instead, because the path
+ * form's wrapper includes the owner by absolute path, which the plan's map
+ * rewrites; the wrapper itself takes a second, narrower map onto the path
+ * form's wrapper name. Without them the artifact of identical bytes differs
+ * from the path form's. The plan's -gno-record-gcc-switches keeps these maps
+ * out of DW_AT_producer; a plan without it would record the extra switches
+ * and differ in debug information alone. Returns the number of flags written:
+ * one for a TU compiled on its own, two through a wrapper, which needs the
+ * target of the plan's own map (zero when the plan carries none; the build
+ * then goes on without them). The compiler honours the last matching map, so
+ * the narrow one is written second. */
+static size_t hs_inline_prefix_shift(const struct hs_action_plan *plan,
+                                     const char *root, const char *sha,
+                                     const char *safe, bool wrapped,
+                                     char out[2][PATH_MAX])
+{
+    static const char opt[] = "-ffile-prefix-map=";
+    if (!wrapped)
+        return snprintf(out[0], PATH_MAX, "%s%s/build/hotswap-fast/%s/=", opt,
+                        root, sha) < (int)PATH_MAX;
+    char flags[sizeof(plan->cflags)];
+    const char *flagv[HS_ARG_MAX];
+    (void)snprintf(flags, sizeof(flags), "%s", plan->cflags);
+    size_t flagc = zcl_argv_split(flags, flagv, HS_ARG_MAX);
+    const char *target = NULL;
+    for (size_t i = 0; i < flagc; i++) {
+        const char *f = flagv[i];
+        if (strncmp(f, opt, sizeof(opt) - 1) != 0)
+            continue;
+        const char *eq = strchr(f + sizeof(opt) - 1, '=');
+        if (eq && (size_t)(eq - f - (sizeof(opt) - 1)) == strlen(root) &&
+            strncmp(f + sizeof(opt) - 1, root, strlen(root)) == 0)
+            target = eq + 1;
+    }
+    if (!target || !target[0])
+        return 0;
+    if (snprintf(out[0], PATH_MAX, "%s%s/build/hotswap-fast/%s/=%s/", opt, root,
+                 sha, target) >= (int)PATH_MAX)
+        return 0;
+    if (!safe)
+        return 1;
+    if (snprintf(out[1], PATH_MAX, "%s%s/build/hotswap-fast/%s/%s.island.c="
+                 "%s/build/hotswap-fast/%s.island.c", opt, root, sha, safe,
+                 target, safe) >= (int)PATH_MAX)
+        return 1;
+    return 2;
 }
 
 static bool hs_cache_root_for(const char *lane, char out[PATH_MAX])
@@ -925,6 +1072,8 @@ struct hs_key_action {
     const char *unity;
     const char *depfile;
     const struct zcl_action_root_t0 *t0; /* its compile start, or NULL */
+    /* SHA-256 of inline source bytes; NULL for a build from the checkout. */
+    const char *source_sha256;
 };
 
 /* Derive the action root (devloop_action_root.h) the key binds: it adds the
@@ -991,6 +1140,11 @@ static bool hs_cache_key(const struct hs_action_plan *plan,
     hs_key_field(&ctx, "ldflags", normalized_ldflags,
                  strlen(normalized_ldflags));
     hs_key_field(&ctx, "owner", owner, strlen(owner));
+    /* An inline build is keyed by its bytes as well as its closure, so two
+     * different sources never share an entry. A path-form key is unchanged. */
+    if (action->source_sha256)
+        hs_key_field(&ctx, "source_sha256", action->source_sha256,
+                     strlen(action->source_sha256));
     for (size_t i = 0; i < dep_count; i++) {
         const char *path = deps[i].path;
         size_t root_len = strlen(root);
@@ -1345,6 +1499,7 @@ static bool hs_process_run_bound(const struct hs_action_plan *plan,
 static bool hs_run_compile(const struct hs_action_plan *plan,
                            const char *root, const char *source_tu,
                            const char *compile_input,
+                           const char *const prefix_shift[3],
                            const char *obj, const char *dep,
                            struct zcl_devloop_process_result *result,
                            int64_t *elapsed_us, char *why, size_t why_len)
@@ -1356,12 +1511,16 @@ static bool hs_run_compile(const struct hs_action_plan *plan,
     size_t argc = zcl_argv_split(cc, argv, HS_ARG_MAX);
     const char *flagv[HS_ARG_MAX];
     size_t flagc = zcl_argv_split(flags, flagv, HS_ARG_MAX);
-    if (!argc || argc + flagc + 14 >= HS_ARG_MAX) {
+    if (!argc || argc + flagc + 16 >= HS_ARG_MAX) {
         hs_why(why, why_len, "resident compile action exceeds argv bound");
         return false;
     }
     for (size_t i = 0; i < flagc; i++)
         argv[argc++] = flagv[i];
+    /* Appended after the plan's flags: the compiler honours the last
+     * matching -ffile-prefix-map, and these are the more specific paths. */
+    for (size_t i = 0; prefix_shift && prefix_shift[i]; i++)
+        argv[argc++] = prefix_shift[i];
     char source_define[320];
     char service_source_define[320];
     (void)snprintf(source_define, sizeof(source_define),
@@ -1381,6 +1540,14 @@ static bool hs_run_compile(const struct hs_action_plan *plan,
     argv[argc++] = obj;
     argv[argc++] = compile_input;
     argv[argc] = NULL;
+    /* An empty element is a named file the compiler cannot find, and the
+     * diagnostic it earns names nothing; refuse it here, by name. */
+    for (size_t i = 0; i < argc; i++) {
+        if (!argv[i][0]) {
+            hs_why(why, why_len, "resident compile action carries an empty argument");
+            return false;
+        }
+    }
     int64_t started = platform_time_monotonic_us();
     bool ran = hs_process_run_bound(plan, root, argv, result);
     *elapsed_us = platform_time_monotonic_us() - started;
@@ -1655,9 +1822,14 @@ static bool hs_unity_source_write_members(
                  (int)sizeof(full) && hs_regular(full, NULL) &&
              fprintf(f, "#include \"%s\"\n", full) > 0;
     }
+    /* The owner is included by the path the build spells for it: relative to
+     * the checkout, or absolute when it is the materialized copy of inline
+     * bytes under the build scratch. */
     char owner_full[PATH_MAX];
-    ok = ok && snprintf(owner_full, sizeof(owner_full), "%s/%s", root,
-                        owner) < (int)sizeof(owner_full) &&
+    ok = ok && (owner[0] == '/'
+                    ? snprintf(owner_full, sizeof(owner_full), "%s", owner)
+                    : snprintf(owner_full, sizeof(owner_full), "%s/%s", root,
+                               owner)) < (int)sizeof(owner_full) &&
          hs_regular(owner_full, NULL) &&
          fprintf(f, "#include \"%s\"\n", owner_full) > 0;
     /* A compile input consumed at once; hs_unity_source_publish() replaces
@@ -1781,6 +1953,7 @@ static bool hs_hotswap_dependencies_stable(
     const struct hs_action_plan *plan, const char *root, const char *owner,
     const struct hs_dep *before, size_t before_n,
     const struct hs_dep *after, size_t after_n, const char *cached_dep,
+    const char *source_sha256,
     const struct zcl_action_root_t0 *compile_t0,
     struct zcl_devloop_hotswap_build_receipt *receipt,
     char *why, size_t why_len)
@@ -1791,7 +1964,8 @@ static bool hs_hotswap_dependencies_stable(
     if (stable && receipt->artifact_cache_key[0] &&
         (!hs_cache_key(plan, root, owner, after, after_n,
                        &(const struct hs_key_action){ owner, NULL, cached_dep,
-                                                        compile_t0 },
+                                                        compile_t0,
+                                                        source_sha256 },
                        receipt, post_key) ||
          strcmp(post_key, receipt->artifact_cache_key) != 0)) {
         hs_why(why, why_len,
@@ -1836,6 +2010,12 @@ static bool hs_hotswap_publish(
 struct hs_hotswap_run {
     struct hs_action_plan *plan;
     const char *root, *owner, *safe, *compile_input, *cached_dep;
+    /* Digest of inline source bytes; NULL for a build from the checkout. */
+    const char *source_sha256;
+    /* The -ffile-prefix-map flags that give a materialized TU and its wrapper
+     * the identity of the checkout paths they stand in for; [0] NULL for the
+     * path form, else NULL-terminated. */
+    const char *prefix_shift[3];
     char *tmp_o, *tmp_d, *tmp_so;
     char *cache_root, *cache_obj, *cache_so, *cache_hash;
     struct zcl_action_root_t0 *compile_t0;
@@ -1875,10 +2055,13 @@ static bool hs_hotswap_source_file(const char *repo_root, const char *owner,
                (int)PATH_MAX && hs_regular(source_path, NULL);
 }
 
-/* Writes the unity source of an island that has member sources. */
+/* Writes the unity source of an island that has member sources. The owner
+ * is looked up by its checkout path and included through `owner_input`:
+ * that path, or the materialized copy of inline bytes. */
 static bool hs_hotswap_unity_ready(
-    const char *root, const char *owner, bool service_island,
-    const char *safe, char unity[PATH_MAX], char *why, size_t why_len)
+    const char *root, const char *owner, const char *owner_input,
+    bool service_island, const char *safe, char unity[PATH_MAX],
+    char *why, size_t why_len)
 {
     const char *members = service_island
         ? zcl_hotswap_shadow_members_for_service(owner)
@@ -1889,8 +2072,8 @@ static bool hs_hotswap_unity_ready(
     if (service_island && getenv("ZCL_DEVLOOP_TEST_PROCESS"))
         members = NULL;
     return !((!service_island && !members) ||
-             (members && !hs_unity_source(root, owner, members, safe, unity,
-                                          why, why_len)));
+             (members && !hs_unity_source(root, owner_input, members, safe,
+                                          unity, why, why_len)));
 }
 
 /* Unlocks the cache entry and records the action root of a cache hit. */
@@ -1917,7 +2100,8 @@ static bool hs_hotswap_warm_lookup(struct hs_hotswap_run *r,
     if (have_baseline &&
         hs_cache_key(r->plan, r->root, r->owner, r->before, r->before_n,
                      &(const struct hs_key_action){ r->owner, NULL,
-                                                     r->cached_dep, NULL },
+                                                     r->cached_dep, NULL,
+                                                     r->source_sha256 },
                      receipt, receipt->artifact_cache_key) &&
         hs_cache_root(r->cache_root)) {
         int64_t lookup_started = platform_time_monotonic_us();
@@ -1996,7 +2180,7 @@ static bool hs_hotswap_stable_compile(struct hs_hotswap_run *r)
     r->receipt->compiler_processes++;
     zcl_action_root_t0_take(r->compile_t0);
     bool ok = hs_run_compile(r->plan, r->root, r->owner, r->compile_input,
-                             r->tmp_o, r->tmp_d, r->process,
+                             r->prefix_shift, r->tmp_o, r->tmp_d, r->process,
                              &stable_compile_us, r->why, r->why_len) &&
               hs_depfile_read(r->root, r->tmp_d, r->after, &r->after_n, true);
     if (ok)
@@ -2011,7 +2195,7 @@ static int hs_hotswap_discover(struct hs_hotswap_run *r, bool have_baseline)
     receipt->compiler_processes = 1;
     zcl_action_root_t0_take(r->compile_t0);
     if (!hs_run_compile(r->plan, r->root, r->owner, r->compile_input,
-                        r->tmp_o, r->tmp_d, r->process,
+                        r->prefix_shift, r->tmp_o, r->tmp_d, r->process,
                         &receipt->compile_us, r->why, r->why_len)) {
         free(r->before);
         free(r->after);
@@ -2037,7 +2221,8 @@ static int hs_hotswap_discover(struct hs_hotswap_run *r, bool have_baseline)
                          r->plan, r->root, r->owner, r->before, r->before_n,
                          &(const struct hs_key_action){ r->owner, NULL,
                                                           r->tmp_d,
-                                                          r->compile_t0 },
+                                                          r->compile_t0,
+                                                          r->source_sha256 },
                          receipt, receipt->artifact_cache_key) &&
                      hs_cache_root(r->cache_root);
         r->cache_fd = keyed ? hs_cache_lock(r->cache_root,
@@ -2097,8 +2282,8 @@ static bool hs_hotswap_prove(struct hs_hotswap_run *r)
     r->receipt->dependency_count = (uint32_t)r->after_n;
     bool stable = hs_hotswap_dependencies_stable(
         r->plan, r->root, r->owner, r->before, r->before_n, r->after,
-        r->after_n, r->cached_dep, r->compile_t0, r->receipt, r->why,
-        r->why_len);
+        r->after_n, r->cached_dep, r->source_sha256, r->compile_t0,
+        r->receipt, r->why, r->why_len);
     free(r->before);
     free(r->after);
     return stable;
@@ -2183,8 +2368,115 @@ static bool hs_hotswap_alloc_deps(struct hs_hotswap_run *r)
     return ok;
 }
 
-bool zcl_devloop_hotswap_build(
+/* The owner, root and plan every hotswap build starts from: the allowlist,
+ * the checkout file, the action plan and the artifact-safe name. `plan` and
+ * `env` are filled here but owned by the caller's frame: the plan points at
+ * the environment it was bound to, so both must outlive this call. */
+static bool hs_hotswap_prepare(
     const char *repo_root, const char *source_tu,
+    struct zcl_devloop_hotswap_build_receipt *receipt,
+    struct zcl_devloop_process_result *process,
+    struct hs_action_plan *plan, struct zcl_action_root_child_env *env,
+    const char **owner, bool *service_island,
+    char root[PATH_MAX], char safe[256], char *why, size_t why_len)
+{
+    /* Every caller reads the receipt on a refusal, so it is whole from the
+     * first line on, whatever refuses below. */
+    memset(receipt, 0, sizeof(*receipt));
+    memset(process, 0, sizeof(*process));
+    *owner = hs_hotswap_owner(source_tu, service_island);
+    if (!hs_hotswap_source_allowed(repo_root, source_tu, *owner, receipt,
+                                   process)) {
+        hs_why(why, why_len, "source is outside the compiled swappable allowlist");
+        return false;
+    }
+    char source_path[PATH_MAX];
+    if (!hs_hotswap_source_file(repo_root, *owner, root, source_path)) {
+        hs_why(why, why_len, "source path is not a regular checkout file");
+        return false;
+    }
+    if (!hs_plan_take(root, plan, env, &receipt->plan_cache_hit,
+                      &receipt->plan_load_us, why, why_len))
+        return false;
+    if (hs_safe_name(*owner, safe, 256))
+        return true;
+    hs_why(why, why_len, "source path exceeds artifact-name bound");
+    return false;
+}
+
+/* What an inline build adds to the path form. The path form leaves it at
+ * its owner defaults; only an inline build fills the rest. */
+struct hs_inline {
+    const char *owner_input, *scratch_safe, *source_sha256;
+    char input[PATH_MAX], scratch[PATH_MAX], sha[65];
+    /* prefix_shift[0..shifts) are the -ffile-prefix-map flags; shifts is 0
+     * for a plan without one and for the path form. */
+    char shift[2][PATH_MAX];
+    size_t shifts;
+};
+
+/* Inline bytes compile as the owner at a root-relative path under
+ * build/hotswap-fast/<sha>/, so the unity include, the compile input and
+ * the depfile closure all follow that one substitution. The depfile and
+ * the wrapper carry the digest as a prefix, so the path form's baseline
+ * can never key an inline build. Identity stays with the checkout path:
+ * the -D source defines, the artifact name, the allowlist, and (through
+ * the prefix shifts, chosen once the compile input is known) every file
+ * name the compiler records. */
+static bool hs_inline_prepare(
+    const char *root, const char *owner, const char *source,
+    const char *safe, struct hs_inline *in,
+    struct zcl_devloop_hotswap_build_receipt *receipt, char *why,
+    size_t why_len)
+{
+    if (!source)
+        return true;
+    if (!source[0]) {
+        hs_why(why, why_len, "inline source is empty");
+        return false;
+    }
+    if (!hs_sha256_text(source, strlen(source), in->sha) ||
+        snprintf(in->scratch, sizeof(in->scratch), "%s/%s", in->sha, safe) >=
+            (int)sizeof(in->scratch) ||
+        snprintf(in->input, sizeof(in->input),
+                 "%s/build/hotswap-fast/%s/%s", root, in->sha, owner) >=
+            (int)sizeof(in->input)) {
+        hs_why(why, why_len, "inline source path exceeds the build bound");
+        return false;
+    }
+    char materialized[PATH_MAX];
+    if (!hs_inline_materialize(root, owner, source, in->sha, materialized,
+                               why, why_len))
+        return false;
+    (void)snprintf(receipt->source_sha256, sizeof(receipt->source_sha256),
+                   "%s", in->sha);
+    in->owner_input = in->input;
+    in->scratch_safe = in->scratch;
+    in->source_sha256 = in->sha;
+    return true;
+}
+
+/* Chooses the prefix shifts for what is about to be compiled, the copy on
+ * its own or the wrapper that includes it, and hands them to the run; the
+ * path form gets none. */
+static void hs_inline_shifts(struct hs_hotswap_run *run,
+                             const struct hs_action_plan *plan,
+                             const char *root, const char *safe, bool wrapped,
+                             const char *source, struct hs_inline *in)
+{
+    in->shifts = source
+        ? hs_inline_prefix_shift(plan, root, in->sha, safe, wrapped, in->shift)
+        : 0;
+    run->prefix_shift[0] = in->shifts > 0 ? in->shift[0] : NULL;
+    run->prefix_shift[1] = in->shifts > 1 ? in->shift[1] : NULL;
+}
+
+/* One hotswap build. `source` is NULL for the path form, which compiles the
+ * owner TU as the checkout holds it; otherwise it is the bytes standing in
+ * for that file, compiled from a digest-named copy under the build scratch
+ * and never written into the checkout. */
+static bool hs_hotswap_build(
+    const char *repo_root, const char *source_tu, const char *source,
     struct zcl_devloop_hotswap_build_receipt *receipt,
     struct zcl_devloop_process_result *process,
     char *why, size_t why_len)
@@ -2192,31 +2484,29 @@ bool zcl_devloop_hotswap_build(
     int64_t started = platform_time_monotonic_us();
     if (why && why_len) why[0] = 0;
     bool service_island = false;
-    const char *owner = hs_hotswap_owner(source_tu, &service_island);
-    if (!hs_hotswap_source_allowed(repo_root, source_tu, owner, receipt,
-                                   process)) {
-        hs_why(why, why_len, "source is outside the compiled swappable allowlist");
-        return false;
-    }
-    memset(receipt, 0, sizeof(*receipt));
-    memset(process, 0, sizeof(*process));
-    char root[PATH_MAX], source_path[PATH_MAX];
-    if (!hs_hotswap_source_file(repo_root, owner, root, source_path)) {
-        hs_why(why, why_len, "source path is not a regular checkout file");
-        return false;
-    }
-
+    const char *owner = NULL;
     struct hs_action_plan plan = {0};
-    struct zcl_action_root_child_env env;
-    if (!hs_plan_take(root, &plan, &env, &receipt->plan_cache_hit,
-                      &receipt->plan_load_us, why, why_len))
+    /* Lives beside `plan`: the plan points at this environment. */
+    struct zcl_action_root_child_env env = {0};
+    char root[PATH_MAX], safe[256];
+    if (!hs_hotswap_prepare(repo_root, source_tu, receipt, process, &plan,
+                            &env, &owner, &service_island, root, safe, why,
+                            why_len))
         return false;
-
-    char safe[256];
-    if (!hs_safe_name(owner, safe, sizeof(safe))) {
-        hs_why(why, why_len, "source path exceeds artifact-name bound");
+    /* Inline bytes stand in for source_tu itself. An island member or a
+     * service header is built through its owner, whose unity source still
+     * includes the real file: the bytes would compile as the owner. */
+    if (source && strcmp(owner, source_tu) != 0) {
+        hs_why(why, why_len,
+               "inline source stands in for source_tu itself, not for a "
+               "file built through its island owner");
         return false;
     }
+    struct hs_inline inline_build = { .owner_input = owner, .scratch_safe = safe };
+    if (!hs_inline_prepare(root, owner, source, safe, &inline_build, receipt,
+                           why, why_len))
+        return false;
+
     char cached_dep[PATH_MAX], tmp_o[PATH_MAX] = {0}, tmp_d[PATH_MAX] = {0};
     char tmp_so[PATH_MAX] = {0}, unity[PATH_MAX] = {0};
     char cache_root[PATH_MAX] = {0}, cache_obj[PATH_MAX] = {0};
@@ -2225,20 +2515,26 @@ bool zcl_devloop_hotswap_build(
     struct zcl_action_root_t0 compile_t0 = {0};
     struct hs_hotswap_run run = {
         .plan = &plan, .root = root, .owner = owner, .safe = safe,
+        .source_sha256 = inline_build.source_sha256,
+        .prefix_shift = { NULL, NULL, NULL },
         .cached_dep = cached_dep, .tmp_o = tmp_o, .tmp_d = tmp_d,
         .tmp_so = tmp_so, .cache_root = cache_root, .cache_obj = cache_obj,
         .cache_so = cache_so, .cache_hash = cache_hash,
         .compile_t0 = &compile_t0, .receipt = receipt, .process = process,
         .why = why, .why_len = why_len, .started = started, .cache_fd = -1,
     };
-    if (!hs_hotswap_temps(root, safe, cached_dep, tmp_o, tmp_d, tmp_so)) {
+    if (!hs_hotswap_temps(root, inline_build.scratch_safe, cached_dep, tmp_o,
+                          tmp_d, tmp_so)) {
         hs_why(why, why_len, "could not allocate confined build temporaries");
         goto fail;
     }
-    if (!hs_hotswap_unity_ready(root, owner, service_island, safe, unity,
+    if (!hs_hotswap_unity_ready(root, owner, inline_build.owner_input,
+                                service_island, inline_build.scratch_safe, unity,
                                 why, why_len))
         goto fail;
-    run.compile_input = hs_hotswap_compile_input(unity, owner);
+    run.compile_input = hs_hotswap_compile_input(unity, inline_build.owner_input);
+    hs_inline_shifts(&run, &plan, root, safe, unity[0] != '\0', source,
+                     &inline_build);
 
     if (!hs_hotswap_alloc_deps(&run))
         goto fail;
@@ -2252,6 +2548,26 @@ bool zcl_devloop_hotswap_build(
 fail:
     hs_hotswap_fail(&run);
     return false;
+}
+
+bool zcl_devloop_hotswap_build(
+    const char *repo_root, const char *source_tu,
+    struct zcl_devloop_hotswap_build_receipt *receipt,
+    struct zcl_devloop_process_result *process,
+    char *why, size_t why_len)
+{
+    return hs_hotswap_build(repo_root, source_tu, NULL, receipt, process,
+                            why, why_len);
+}
+
+bool zcl_devloop_hotswap_build_inline(
+    const char *repo_root, const char *source_tu, const char *source,
+    struct zcl_devloop_hotswap_build_receipt *receipt,
+    struct zcl_devloop_process_result *process,
+    char *why, size_t why_len)
+{
+    return hs_hotswap_build(repo_root, source_tu, source, receipt, process,
+                            why, why_len);
 }
 
 /* True when `path` is the owner TU or any sibling of this capsule. */
@@ -2710,7 +3026,7 @@ static bool hs_hotfork_dependencies_stable(
     if (stable && receipt->artifact_cache_key[0] &&
         (!hs_cache_key(plan, root, key_owner, after, after_n,
                        &(const struct hs_key_action){ def->source_tu, unity,
-                                                      cached_dep, compile_t0 },
+                                                      cached_dep, compile_t0, NULL },
                        receipt, post_key) ||
          strcmp(post_key, receipt->artifact_cache_key) != 0))
         stable = false;
@@ -2848,7 +3164,7 @@ static bool hs_hotfork_warm_lookup(struct hs_hotfork_run *r,
         hs_cache_key(r->plan, r->root, r->key_owner, r->before, r->before_n,
                      &(const struct hs_key_action){ r->def->source_tu,
                                                     r->unity, r->cached_dep,
-                                                    NULL },
+                                                    NULL, NULL },
                      receipt, receipt->artifact_cache_key) &&
         hs_cache_root_for("hotfork-v1", r->cache_root)) {
         int64_t lookup_started = platform_time_monotonic_us();
@@ -2950,7 +3266,7 @@ static int hs_hotfork_discover(struct hs_hotfork_run *r, bool have_baseline)
                          r->before_n,
                          &(const struct hs_key_action){ r->def->source_tu,
                                                         r->unity, r->dep,
-                                                        r->compile_t0 },
+                                                        r->compile_t0, NULL },
                          receipt, receipt->artifact_cache_key) &&
                      hs_cache_root_for("hotfork-v1", r->cache_root);
         r->cache_fd = keyed ? hs_cache_lock(r->cache_root,

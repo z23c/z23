@@ -469,8 +469,8 @@ void zcl_native_hotswap_publish_hooks(struct hotswap_publish_hooks *out,
  * number, null or "" as an empty path.  Returns the offending key or NULL. */
 static const char *hotswap_probe_bad_key(const struct json_value *input)
 {
-    static const char *const keys[] = {"so_path", "source_tu"};
-    for (size_t i = 0; i < 2; i++) {
+    static const char *const keys[] = {"so_path", "source_tu", "source"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         const struct json_value *v = json_get(input, keys[i]);
         if (v && (v->type != JSON_STR || json_get_str(v)[0] == '\0'))
             return keys[i];
@@ -478,13 +478,63 @@ static const char *hotswap_probe_bad_key(const struct json_value *input)
     return NULL;
 }
 
+/* Inline bytes stand in for source_tu itself. An island member or a service
+ * header is built through its owner TU, whose unity source still includes
+ * the real file from the checkout, so bytes for it would compile as the
+ * owner. The owner to send instead, or NULL when source_tu stands alone. */
+static const char *hotswap_inline_stands_for(const char *source_tu)
+{
+    const char *owner = hotswap_island_owner_for_path(source_tu);
+    if (!owner)
+        owner = zcl_hotswap_service_source_for_path(source_tu);
+    return owner && strcmp(owner, source_tu) != 0 ? owner : NULL;
+}
+
+/* The rule an input document of the probe breaks, or NULL when its keys
+ * name one input: so_path alone, or source_tu with optional source. */
+static const char *hotswap_probe_shape_refusal(bool have_so, bool have_tu,
+                                               bool have_src,
+                                               const char *so_path)
+{
+    if (have_so && have_tu)
+        return "give exactly one of so_path and source_tu, not both";
+    if (have_src && !have_tu)
+        return "source replaces the bytes of source_tu; give source_tu "
+               "with it, not so_path";
+    if (!have_so && !have_tu)
+        return "exactly one of so_path (absolute) and source_tu "
+               "(repo-relative) is required";
+    if (have_so && so_path[0] != '/')
+        return "so_path (absolute) is required";
+    return NULL;
+}
+
+/* Why inline bytes cannot stand in for source_tu, written into `out`; NULL
+ * when they can. The owner leads the message: it is the act, and the
+ * reply's message is bounded. */
+static const char *hotswap_member_refusal(const char *source_tu, char *out,
+                                          size_t cap)
+{
+    const char *owner = hotswap_inline_stands_for(source_tu);
+    if (!owner)
+        return NULL;
+    (void)snprintf(out, cap,
+                   "send %s as source_tu: %s is built through that "
+                   "owner; source stands in for source_tu itself",
+                   owner, source_tu);
+    return out;
+}
+
 /* `dev hotswap probe` takes exactly one of two inputs: an absolute module
  * path (the form that always existed) or a repo-relative source the resident
- * builder compiles first.  The selection and the build half carry no dlopen,
- * so the test binary exercises them; only the probe itself is dev-only. */
+ * builder compiles first.  `source` is replacement bytes for that source and
+ * is meaningful only beside source_tu.  The selection and the build half
+ * carry no dlopen, so the test binary exercises them; only the probe itself
+ * is dev-only. */
 bool zcl_native_hotswap_probe_select(const struct json_value *input,
                                      const char **so_path,
                                      const char **source_tu,
+                                     const char **source,
                                      struct zcl_command_reply *reply)
 {
     /* json_get_str() reads a missing key as "", so presence is the key. */
@@ -500,16 +550,15 @@ bool zcl_native_hotswap_probe_select(const struct json_value *input,
     }
     bool have_so = json_get(input, "so_path") != NULL;
     bool have_tu = json_get(input, "source_tu") != NULL;
+    bool have_src = json_get(input, "source") != NULL;
     *so_path = have_so ? json_get_str(json_get(input, "so_path")) : NULL;
     *source_tu = have_tu ? json_get_str(json_get(input, "source_tu")) : NULL;
-    const char *refusal = NULL;
-    if (have_so && have_tu)
-        refusal = "give exactly one of so_path and source_tu, not both";
-    else if (!have_so && !have_tu)
-        refusal = "exactly one of so_path (absolute) and source_tu "
-                  "(repo-relative) is required";
-    else if (have_so && (*so_path)[0] != '/')
-        refusal = "so_path (absolute) is required";
+    *source = have_src ? json_get_str(json_get(input, "source")) : NULL;
+    const char *refusal =
+        hotswap_probe_shape_refusal(have_so, have_tu, have_src, *so_path);
+    char stood[640];
+    if (!refusal && have_src)
+        refusal = hotswap_member_refusal(*source_tu, stood, sizeof(stood));
     if (!refusal)
         return true;
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
@@ -520,10 +569,20 @@ bool zcl_native_hotswap_probe_select(const struct json_value *input,
 
 #define HOTSWAP_BUILD_OUTPUT_KEEP 4096u
 
-/* The compiler's own words, bounded and valid UTF-8 so the reply stays valid
- * JSON: clip at the cap, back off a split trailing character, and fall back
- * to the loader's fixed marker (hotswap_loader.c diagnostic_text) when the
- * text is still not UTF-8. */
+/* What a build read: the checkout path of source_tu, or this marker when
+ * replacement bytes stood in for it. */
+#define HOTSWAP_BUILT_FROM_INLINE "<inline>"
+
+static const char *hotswap_built_from(const char *source_tu,
+                                      const char *source)
+{
+    return source ? HOTSWAP_BUILT_FROM_INLINE : source_tu;
+}
+
+/* The compiler's own words for a refusal: clipped at the cap with a split
+ * trailing character backed off so the text stays valid UTF-8 (the loader's
+ * fixed marker when it still is not), and without terminal control bytes
+ * (the app.build rule). */
 static void build_output_text(const struct zcl_devloop_process_result *process,
                               char *out, size_t cap)
 {
@@ -535,49 +594,154 @@ static void build_output_text(const struct zcl_devloop_process_result *process,
          back++)
         n--;
     out[n] = '\0';
-    if (!zutf8_validate_n(out, n))
+    if (!zutf8_validate_n(out, n)) {
         (void)snprintf(out, cap, "[invalid UTF-8]");
+        return;
+    }
+    for (char *p = out; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c != '\n' && c != '\t' && (c < 32 || c == 127))
+            *p = '?';
+    }
+}
+
+/* The compiler names the file it read. For inline bytes that is the copy
+ * under build/hotswap-fast/<sha>/, which no editor opens; point each such
+ * name back at the source_tu it stands in for, so the diagnostic reads as
+ * the path form's does. The wrapper keeps its own name. */
+static void build_output_name_source(char *out, const char *source_tu,
+                                     const char *source_sha256)
+{
+    if (!source_tu || !source_tu[0] || !source_sha256 || !source_sha256[0])
+        return;
+    char scratch[512]; /* build/hotswap-fast/ + 64 hex + / + source_tu */
+    int n = snprintf(scratch, sizeof(scratch), "build/hotswap-fast/%s/%s",
+                     source_sha256, source_tu);
+    if (n < 0 || n >= (int)sizeof(scratch))
+        return;
+    size_t cut = (size_t)n - strlen(source_tu);
+    for (char *p = strstr(out, scratch); p; p = strstr(p, scratch)) {
+        size_t rest = strlen(p + cut) + 1;
+        memmove(p, p + cut, rest);
+        p += strlen(source_tu);
+    }
+}
+
+/* What a build refusal states, in one shape: pushed flat on the reply's data
+ * (the handler-level contract) and once more as failure_facts, the only
+ * part of a refused reply the result envelope exports. */
+static bool build_facts_push(struct json_value *object, const char *built_from,
+                             const char *source_sha256, const char *output,
+                             const struct zcl_devloop_process_result *process)
+{
+    bool ok = json_push_kv_str(object, "stage", "build") &&
+              json_push_kv_str(object, "built_from", built_from);
+    if (ok && source_sha256)
+        ok = json_push_kv_str(object, "source_sha256", source_sha256);
+    return ok &&
+           json_push_kv_int(object, "build_exit_code",
+                            (int64_t)process->exit_code) &&
+           json_push_kv_bool(object, "build_output_truncated",
+                             process->output_truncated ||
+                             process->output_len > HOTSWAP_BUILD_OUTPUT_KEEP) &&
+           json_push_kv_str(object, "build_output", output);
 }
 
 static void build_refusal_reply(struct zcl_command_reply *reply,
-                                const char *source_tu, const char *why,
+                                const char *source_tu, const char *built_from,
+                                const char *source_sha256, const char *why,
                                 const struct zcl_devloop_process_result *process)
 {
     char output[HOTSWAP_BUILD_OUTPUT_KEEP + 1];
     build_output_text(process, output, sizeof(output));
+    build_output_name_source(output, source_tu, source_sha256);
     json_free(&reply->data);
     json_init(&reply->data);
     json_set_object(&reply->data);
     json_push_kv_bool(&reply->data, "ok", false);
-    json_push_kv_str(&reply->data, "stage", "build");
-    json_push_kv_str(&reply->data, "built_from", source_tu);
-    json_push_kv_int(&reply->data, "build_exit_code",
-                     (int64_t)process->exit_code);
-    json_push_kv_bool(&reply->data, "build_output_truncated",
-                      process->output_truncated ||
-                      process->output_len > HOTSWAP_BUILD_OUTPUT_KEEP);
-    json_push_kv_str(&reply->data, "build_output", output);
+    struct json_value facts;
+    json_init(&facts);
+    json_set_object(&facts);
+    bool ok = build_facts_push(&reply->data, built_from, source_sha256, output,
+                               process) &&
+              build_facts_push(&facts, built_from, source_sha256, output,
+                               process) &&
+              json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+    if (!ok)
+        fprintf(stderr, "dev.hotswap: could not attach build refusal facts\n");
     zcl_command_reply_fail(
         reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
         "HOTSWAP_REFUSED", "build", false, false,
-        why[0] ? why : "hot-swap build failed", source_tu);
+        why[0] ? why : "hot-swap build failed", built_from);
 }
 
-/* Build one source under `root` into a module and fill `receipt`.  On failure
- * the reply is a typed refusal at stage `build` carrying the builder's reason
- * and the child's captured output; nothing is published. */
+/* Build one source under `root` into a module and fill `receipt`: from the
+ * checkout, or from `source` when given.  On failure the reply is a typed
+ * refusal at stage `build` carrying the builder's reason and the child's
+ * captured output; nothing is published. */
 bool zcl_native_hotswap_build_source(
-    const char *root, const char *source_tu,
+    const char *root, const char *source_tu, const char *source,
     struct zcl_devloop_hotswap_build_receipt *receipt,
     struct zcl_command_reply *reply)
 {
     struct zcl_devloop_process_result process = {0};
     char why[256];
-    if (zcl_devloop_hotswap_build(root, source_tu, receipt, &process, why,
-                                  sizeof(why)))
+    bool built =
+        source
+            ? zcl_devloop_hotswap_build_inline(root, source_tu, source,
+                                               receipt, &process, why,
+                                               sizeof(why))
+            : zcl_devloop_hotswap_build(root, source_tu, receipt, &process,
+                                        why, sizeof(why));
+    if (built)
         return true;
-    build_refusal_reply(reply, source_tu, why, &process);
+    build_refusal_reply(reply, source_tu, hotswap_built_from(source_tu, source),
+                        source && receipt->source_sha256[0]
+                            ? receipt->source_sha256
+                            : NULL,
+                        why, &process);
     return false;
+}
+
+void zcl_native_hotswap_build_reply_attach(
+    struct zcl_command_reply *reply, const char *source_tu,
+    const char *source,
+    const struct zcl_devloop_hotswap_build_receipt *receipt)
+{
+    if (!reply || reply->data.type != JSON_OBJ)
+        return;
+    json_push_kv_str(&reply->data, "built_from",
+                     hotswap_built_from(source_tu, source));
+    if (source)
+        json_push_kv_str(&reply->data, "source_sha256",
+                         receipt->source_sha256);
+    if (!json_get(&reply->data, "artifact_sha256"))
+        json_push_kv_str(&reply->data, "artifact_sha256",
+                         receipt->artifact_sha256);
+    json_push_kv_str(&reply->data, "artifact_path", receipt->artifact_path);
+    json_push_kv_int(&reply->data, "compile_us", receipt->compile_us);
+    json_push_kv_int(&reply->data, "link_us", receipt->link_us);
+    json_push_kv_int(&reply->data, "build_us", receipt->total_us);
+    json_push_kv_bool(&reply->data, "plan_cache_hit", receipt->plan_cache_hit);
+    json_push_kv_bool(&reply->data, "artifact_cache_hit",
+                      receipt->artifact_cache_hit);
+    /* The handle the next step needs: dev.hotswap.apply takes this path.
+     * Built as a JSON value so the path is escaped, never spliced. */
+    if (receipt->artifact_path[0]) {
+        struct json_value input;
+        char wire[sizeof(receipt->artifact_path) * 2 + 32];
+        json_init(&input);
+        json_set_object(&input);
+        size_t n = json_push_kv_str(&input, "so_path", receipt->artifact_path)
+            ? json_write(&input, wire, sizeof(wire))
+            : 0;
+        if (n && n < sizeof(wire))
+            (void)zcl_command_reply_add_next(
+                reply, "dev.hotswap.apply", wire,
+                "activate the verified artifact in the resident dev node");
+        json_free(&input);
+    }
 }
 #endif /* ZCL_DEV_BUILD || ZCL_TESTING */
 
@@ -993,12 +1157,15 @@ static bool probe_source_service_unavailable(const char *source,
 
 /* Build one source under `root`, then probe the module it produced through
  * exactly the path the so_path form runs.  Nothing is published or activated;
- * the build's cost and identity ride along in the reply. */
+ * the build's cost and identity ride along in the reply.  `source` is NULL
+ * for the checkout's own bytes, else the replacement bytes for source_tu. */
 void zcl_native_hotswap_probe_source_at(const char *root, const char *source_tu,
+                                        const char *source,
                                         struct zcl_command_reply *reply)
 {
     struct zcl_devloop_hotswap_build_receipt receipt;
-    if (!zcl_native_hotswap_build_source(root, source_tu, &receipt, reply))
+    if (!zcl_native_hotswap_build_source(root, source_tu, source, &receipt,
+                                         reply))
         return;
 #if defined(__APPLE__)
     if (!probe_source_service_unavailable(receipt.source_tu, reply))
@@ -1006,34 +1173,26 @@ void zcl_native_hotswap_probe_source_at(const char *root, const char *source_tu,
         probe_module_path(receipt.artifact_path, reply);
     if (reply->data.type != JSON_OBJ)
         return;
-    json_push_kv_str(&reply->data, "built_from", source_tu);
-    if (!json_get(&reply->data, "artifact_sha256"))
-        json_push_kv_str(&reply->data, "artifact_sha256",
-                         receipt.artifact_sha256);
-    json_push_kv_int(&reply->data, "compile_us", receipt.compile_us);
-    json_push_kv_int(&reply->data, "link_us", receipt.link_us);
-    json_push_kv_int(&reply->data, "build_us", receipt.total_us);
-    json_push_kv_bool(&reply->data, "plan_cache_hit", receipt.plan_cache_hit);
-    json_push_kv_bool(&reply->data, "artifact_cache_hit",
-                      receipt.artifact_cache_hit);
+    zcl_native_hotswap_build_reply_attach(reply, source_tu, source, &receipt);
 }
 
 /* CLI `dev hotswap probe`: VERIFY-ONLY in this throwaway CLI process. dlopen +
  * ABI + self_test, never commits — the safest way to prove a swap would work.
- * Takes a module .so, or a source the resident builder compiles first. */
+ * Takes a module .so, or a source the resident builder compiles first, with
+ * optional replacement bytes for that source. */
 void zcl_native_handle_dev_hotswap_probe(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     /* Non-bridge handler: initialize the one-shot RPC client so
      * node_rpc_client_datadir() below returns the CLI-resolved dev datadir. */
     zcl_native_bridge_ensure_rpc();
-    const char *so_path, *source_tu;
+    const char *so_path, *source_tu, *source;
     if (!zcl_native_hotswap_probe_select(request->input, &so_path, &source_tu,
-                                         reply))
+                                         &source, reply))
         return;
     if (source_tu)
         zcl_native_hotswap_probe_source_at(zcl_native_source_root(request),
-                                           source_tu, reply);
+                                            source_tu, source, reply);
     else
         probe_module_path(so_path, reply);
 }

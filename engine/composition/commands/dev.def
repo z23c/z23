@@ -558,12 +558,14 @@ ZCL_COMMAND_DEV_READ(
     "never commits",
     "A dlopen/ABI-validate/self-test result for one module .so (so_path), or "
     "for one swappable source (source_tu) this command first builds, then "
-    "probes; give exactly one. Runs in this CLI's own throwaway process; "
+    "probes; give exactly one. With source, the build compiles those "
+    "replacement bytes for source_tu instead of the checkout's, without "
+    "writing them to disk. Runs in this CLI's own throwaway process; "
     "proves a swap WOULD work but commits nothing to the resident node. A "
     "failed build is refused at stage build with the compiler output.", 0,
-    "hotswap,probe,precommit,leaves,generation,build,source",
+    "hotswap,probe,precommit,leaves,generation,build,source,inline",
     "zcl.dev_hotswap_input.v1",
-    "zcl.dev_hotswap.v1", "so_path,probe_leaf,source_tu", "",
+    "zcl.dev_hotswap.v1", "so_path,probe_leaf,source_tu,source", "",
     "z23-dev dev hotswap probe --input='{\"source_tu\":"
     "\"contexts/commons/services/src/zcode_passport_view_service.c\"}'",
     ZCL_COMMAND_SCOPE_DEV_LANE, ZCL_COMMAND_AUTH_OWNER,

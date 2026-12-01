@@ -383,6 +383,9 @@ struct zcl_devloop_process_result {
  * Make, a shell, and a throwaway CLI are absent from the edit path. */
 struct zcl_devloop_hotswap_build_receipt {
     char source_tu[256];
+    /* SHA-256 of inline source bytes (zcl_devloop_hotswap_build_inline);
+     * empty when the build read the owner TU from disk. */
+    char source_sha256[65];
     char artifact_path[4096];
     /* SHA-256 of the exact compiler-produced relocatable object.  This is
      * distinct from the linked candidate module root below and survives an
@@ -444,6 +447,20 @@ struct zcl_devloop_hotswap_build_receipt {
  * or Make process is launched. */
 bool zcl_devloop_hotswap_build(
     const char *repo_root, const char *source_tu,
+    struct zcl_devloop_hotswap_build_receipt *receipt,
+    struct zcl_devloop_process_result *process,
+    char *why, size_t why_len);
+
+/* The same build with `source` (1..N bytes, no NUL) standing in for the
+ * on-disk content of `source_tu`: the allowlist, island membership, action
+ * plan and module identity all still come from `source_tu`. The bytes are
+ * materialized under build/hotswap-fast/ named by their own SHA-256, never
+ * in the checkout, and the wrapper and depfile of that build are kept apart
+ * from the path form's so neither form's closure can shadow the other's.
+ * receipt.source_sha256 carries the digest; the artifact cache key binds it,
+ * so two different sources never share an entry. An empty source refuses. */
+bool zcl_devloop_hotswap_build_inline(
+    const char *repo_root, const char *source_tu, const char *source,
     struct zcl_devloop_hotswap_build_receipt *receipt,
     struct zcl_devloop_process_result *process,
     char *why, size_t why_len);

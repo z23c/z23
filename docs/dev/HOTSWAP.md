@@ -640,6 +640,62 @@ above), not staging publication commands:
   `~/.zclassic-c23-dev` datadir (the canonical datadir is refused). The
   single authority check is `hotswap_activation_authorized()`.
 
+#### Probe a replacement you have not written to disk
+
+Give `dev.hotswap.probe` the bytes themselves as `source`, beside the
+`source_tu` they stand in for, and the build compiles those bytes instead of
+the checkout's:
+
+```sh
+z23-dev dev hotswap probe --input='{
+  "source_tu":"contexts/commons/services/src/zcode_c23_corpus_service.c",
+  "source":"<the whole file, as it would be written>"}'
+```
+
+- Expect `source` to ride only with `source_tu`: alone, or beside `so_path`,
+  the probe refuses at `validate` (`HOTSWAP_BAD_INPUT`) naming `source_tu`,
+  before anything is built. The registry admits `source` at the same bound
+  as `lab.run` (one translation unit, `LAB_SRC_MAX`) and answers
+  `INVALID_INPUT` one byte over.
+- Trust the identity: the allowlist, the module identity and the artifact
+  name still come from `source_tu`; only the bytes change. The build never
+  writes into the checkout. It materializes the bytes under
+  `build/hotswap-fast/<sha256>/` (a copy already there that hashes to the
+  digest is reused), re-hashes the copy on disk, and keys the
+  artifact cache on that digest: identical bytes build the path form's
+  artifact byte for byte (the path form compiles the checkout's file by its
+  relative name from the checkout root, and one `-ffile-prefix-map` shift
+  gives the copy that same name, so `__FILE__` and the debug names agree
+  with or without `-g` — the plan's `-gno-record-gcc-switches` keeps the
+  extra maps out of `DW_AT_producer`; through an island wrapper, a second,
+  narrower shift lands the wrapper too), and one changed byte never hits
+  another entry's cache.
+- Send the owner, not a member: `source` stands in for `source_tu` itself.
+  An island member or a service contract header is built through its owner,
+  whose wrapper still includes the real file from the checkout, so bytes
+  for it are refused at `validate` naming the owner to send instead (and
+  again at the build seam, for callers that skip the probe).
+- Read the reply: `built_from` is `"<inline>"` with `source_sha256` beside
+  it, then `artifact_sha256`, `artifact_path`, the per-phase timings and
+  cache hits; `next` carries `dev.hotswap.apply` of `artifact_path`, so the
+  probe names its own follow-up. A failed build is refused at stage `build`
+  (`HOTSWAP_REFUSED`), and its `error.facts` carry `built_from`,
+  `source_sha256`, `build_exit_code` and `build_output`: the compiler's own
+  words, bounded and stripped of terminal control bytes, with the copy's
+  path written back as `source_tu`, so the next edit starts from the real
+  diagnostic and opens the real file.
+- Send a large unit over stdin: the kernel caps one argv string well below
+  `LAB_SRC_MAX`, so a document near the bound goes in as
+  `z23-dev dev hotswap probe --input=-` with the document on standard input.
+  The document is plain JSON with the file's bytes escaped as one string;
+  no JSON tool is needed to write it.
+- Hand the result on: `dev.hotswap.apply --input='{"so_path":"<artifact_path>"}'`
+  runs the swap in the resident dev node, verify-only unless you also opt
+  into activation (above).
+
+<!-- claim: symbol-present zcl_devloop_hotswap_build_inline tools/dev/devloop_hotswap_build.c # inline source build: bytes keyed by their digest and compiled as the owner TU under the build scratch -->
+<!-- claim: symbol-present zcl_native_hotswap_build_reply_attach tools/command/native_dev_hotswap.c # probe reply identity: built_from, source_sha256, artifact_path and next=dev.hotswap.apply -->
+
 The automatic GENERATION (manifest/staging) path stays contained:
 
 - `make hotswap` refuses before any load or publication; `make hotswap-so`
