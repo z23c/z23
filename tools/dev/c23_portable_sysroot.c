@@ -496,7 +496,7 @@ static int cps_download(const char *url, const char *part)
     char curl[CPS_PATH];
     char wget[CPS_PATH];
     if (cps_which("curl", curl, sizeof curl) == 0) {
-        char *argv[] = {curl, "-fsSL", "--retry", "3", "-o", (char *)part, (char *)url, NULL};
+        char *argv[] = {curl, "-fsSL", "--retry", "3", "--retry-all-errors", "--retry-delay", "2", "-o", (char *)part, (char *)url, NULL};
         return cps_status(argv, 0);
     }
     if (cps_which("wget", wget, sizeof wget) != 0) {

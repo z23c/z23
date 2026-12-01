@@ -124,6 +124,7 @@ int t_remote_node_update_contract(void)
     char *fast_ci = NULL;
     char *service = NULL;
     char *timer = NULL;
+    char *sysroot = NULL;
     TEST("remote node update is main-only and guarded") {
         char path[PATH_MAX];
         ASSERT(repo_path(path, sizeof(path),
@@ -232,6 +233,19 @@ int t_remote_node_update_contract(void)
         free(script);
         script = NULL;
 
+        /* The C23 portable sysroot fetch has the same exposure as the
+         * build_vendor.sh fetch above: proofs 5044 and 5050 both died at
+         * vendor-ready on one HTTP 618 (curl 22). Pin the curl argv to the
+         * same retry flags in the same order so the two sites cannot drift. */
+        ASSERT(repo_path(path, sizeof(path), "tools/dev/c23_portable_sysroot.c")
+               == 0);
+        ASSERT(read_entire_file(path, &sysroot) == 0);
+        ASSERT(strstr(sysroot,
+               "\"-fsSL\", \"--retry\", \"3\", \"--retry-all-errors\", "
+               "\"--retry-delay\", \"2\", \"-o\"") != NULL);
+        free(sysroot);
+        sysroot = NULL;
+
         ASSERT(repo_path(path, sizeof(path), "tools/agent_fast_ci.sh") == 0);
         ASSERT(read_entire_file(path, &fast_ci) == 0);
         ASSERT(strstr(fast_ci, "tools/scripts/remote_node_update.sh")
@@ -335,6 +349,7 @@ int t_remote_node_update_contract(void)
     free(fast_ci);
     free(service);
     free(timer);
+    free(sysroot);
     return failures;
 }
 
