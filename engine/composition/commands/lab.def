@@ -235,9 +235,11 @@ ZCL_COMMAND_READY_COMMAND(
     "deterministic fix sentence built from the diagnostic or the case (no "
     "model) and exactly one next entry: lab.check with the caller's input "
     "document again, deps included. body is the full receipt as that leaf "
-    "returns it. Refuses with LAB_UNCONFINED where Landlock or seccomp cannot "
-    "be applied. This isolated feedback grants no acceptance or publication "
-    "authority.",
+    "returns it; a reply too large for its budget instead names the echoed "
+    "keys it carries over (carry_over) and holds the receipt by reference "
+    "(body.ref, for lab.show). Refuses with LAB_UNCONFINED where Landlock or "
+    "seccomp cannot be applied. This isolated feedback grants no acceptance "
+    "or publication authority.",
     65536U,
     "lab,check,verdict,fix,reduce",
     "zcl.lab_check_input.v1", "zcl.lab_check.v1",

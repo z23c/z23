@@ -20,8 +20,9 @@
 
 static char check_directory[512], check_state[600], check_raw[131072];
 
-static bool check_call(const char *command, const struct json_value *input,
-                       struct json_value *envelope)
+/* Through the registry under `budget` bytes: 0 selects the leaf's own. */
+static bool check_call_budget(const char *command, const struct json_value *input,
+                              struct json_value *envelope, size_t budget)
 {
     const struct zcl_command_registry *registry = zcl_command_catalog();
     const struct zcl_command_spec *spec = zcl_command_registry_find(registry, command, NULL);
@@ -33,11 +34,17 @@ static bool check_call(const char *command, const struct json_value *input,
     };
     enum zcl_command_exit code;
     size_t length = zcl_command_registry_execute_json(registry, spec, &context, input,
-        false, spec->path, "normal", 0, 0, NULL, check_raw, sizeof(check_raw), &code);
+        false, spec->path, "normal", budget, 0, NULL, check_raw, sizeof(check_raw), &code);
     if (!length || length >= sizeof(check_raw))
         return false;
     check_raw[length] = '\0';
     return json_read(envelope, check_raw, length);
+}
+
+static bool check_call(const char *command, const struct json_value *input,
+                       struct json_value *envelope)
+{
+    return check_call_budget(command, input, envelope, 0);
 }
 
 static const char *check_str(const struct json_value *o, const char *key)
@@ -963,6 +970,292 @@ static const char *check_refusal(const char *extra, const char *code, const char
     return bad;
 }
 
+/* ── the reply budget ───────────────────────────────────────────────── */
+
+/* One of the check_* parts above, naming the member that missed. */
+#define CHECK_PART(call) do {                      \
+    const char *bad_ = (call);                     \
+    if (bad_) printf("  lab.check: %s mismatch\n", bad_); \
+    ASSERT(bad_ == NULL);                          \
+} while (0)
+
+/* `cases` for hello.c: `count` cases named c00.., each fed `stdin_bytes`
+ * bytes the program never reads; the last one also gets `arg_words` words
+ * of 165 bytes and expects a line the program does not print, so the
+ * verdict names it with its own input. */
+static bool check_many_cases(struct json_value *input, unsigned count,
+                        size_t stdin_bytes, unsigned arg_words)
+{
+    struct json_value cases, one, args, word;
+    json_init(&cases);
+    json_init(&one);
+    json_init(&args);
+    json_init(&word);
+    json_set_array(&cases);
+    if (stdin_bytes >= 2561 || arg_words > LAB_ARGS_MAX) {
+        json_free(&cases);
+        return false;
+    }
+    char fill[2561], text[192];
+    memset(fill, 'x', 2560);
+    fill[stdin_bytes] = '\0';
+    bool ok = true;
+    for (unsigned i = 0; ok && i < count; i++) {
+        char name[16];
+        snprintf(name, sizeof(name), "c%02u", i);
+        json_init(&one);
+        json_set_object(&one);
+        ok = json_push_kv_str(&one, "name", name) &&
+             json_push_kv_str(&one, "stdin", fill);
+        if (ok && i + 1 == count) {
+            json_set_array(&args);
+            for (unsigned a = 0; ok && a < arg_words; a++) {
+                snprintf(text, sizeof(text), "word%02u%0160llu", a, 0ull);
+                json_init(&word);
+                json_set_str(&word, text);
+                ok = json_push_back(&args, &word);
+                json_free(&word);
+            }
+            ok = ok && json_push_kv_str(&one, "expect_stdout", "not printed\n") &&
+                 json_push_kv(&one, "args", &args);
+        }
+        ok = ok && json_push_back(&cases, &one);
+        json_free(&one);
+    }
+    ok = ok && json_push_kv(input, "cases", &cases);
+    json_free(&args);
+    json_free(&cases);
+    return ok;
+}
+
+/* next[0].carry_over is exactly `names`, a JSON array of key names. */
+static bool check_carry_is(const struct json_value *entry, const char *names)
+{
+    struct json_value want;
+    json_init(&want);
+    bool ok = json_read(&want, names, strlen(names)) &&
+              check_json_equal(json_get(entry, "carry_over"), &want);
+    json_free(&want);
+    return ok;
+}
+
+/* Two receipts agree: every member byte for byte but the per-call `cache`
+ * marker, which lab.test's returned data carries and the stored receipt
+ * (lab.show's answer) does not. */
+static bool check_receipt_agrees(const struct json_value *a, const struct json_value *b)
+{
+    if (!a || !b || a->type != JSON_OBJ || b->type != JSON_OBJ)
+        return false;
+    size_t na = a->num_children - (json_get(a, "cache") ? 1 : 0);
+    size_t nb = b->num_children - (json_get(b, "cache") ? 1 : 0);
+    if (na != nb)
+        return false;
+    for (size_t i = 0; i < a->num_children; i++) {
+        if (strcmp(a->keys[i], "cache") == 0)
+            continue;
+        if (!check_json_equal(&a->children[i], json_get(b, a->keys[i])))
+            return false;
+    }
+    return true;
+}
+
+/* The registry's reply budget is real for lab.check: the leaf's own 64 KiB,
+ * or the caller's smaller one. The handler measures what it composed against
+ * the registry's allowance and only when that would not fit composes the
+ * next step down, each one named in the reply. */
+static int check_budget_carry(void)
+{
+    int failures = 0;
+    TEST("lab check answers a request whose echoed cases would overflow the 64 KiB reply: the verdict and the receipt whole, the cases carried over by name, and next.input plus the cases again gives the same verdict") {
+        CHECK_HOST();
+        if (!host) {
+            struct json_value input, envelope, test, again_input, again;
+            json_init(&input);
+            json_init(&envelope);
+            json_init(&test);
+            json_init(&again_input);
+            json_init(&again);
+            /* 32 cases with 2.5 KiB of stdin each echo to about 83 KiB; the
+             * budget is the leaf's own, passed by number */
+            const struct zcl_command_spec *leaf
+                = zcl_command_registry_find(zcl_command_catalog(), "lab.check", NULL);
+            ASSERT(check_input(&input, "tests/fixtures/lab/hello.c", NULL, NULL));
+            ASSERT(check_many_cases(&input, 32, 2560, 0));
+            printf("[lab.check budget] echoed cases %zu bytes\n",
+                   json_write(json_get(&input, "cases"), NULL, 0));
+            ASSERT(leaf && leaf->budget_bytes == 65536);
+            ASSERT(check_call_budget("lab.check", &input, &envelope,
+                                     (size_t)leaf->budget_bytes));
+            printf("[lab.check budget] reply %zu bytes\n", strlen(check_raw));
+            if (!check_ok(&envelope))
+                check_mismatch("reply", &envelope);
+            ASSERT(check_ok(&envelope));
+            const struct json_value *data = json_get(&envelope, "data");
+            const struct json_value *brief = json_get(data, "brief");
+            const struct json_value *entry = check_next_entry(brief);
+            const struct json_value *echo = entry ? json_get(entry, "input") : NULL;
+            ASSERT(entry && echo);
+            ASSERT(json_get(echo, "cases") == NULL);
+            ASSERT(check_carry_is(entry, "[\"cases\"]"));
+            struct check_want big = {
+                .status = "case_failed", .kind = "test", .fix_prefix = true,
+                .fix = "Fix case \"c31\" (index 31): ", .case_name = "c31",
+                .index = 31, .passed = 31, .total = 32, .findings = 0,
+            };
+            CHECK_PART(check_verdict_fields(data, &big));
+            CHECK_PART(check_first_at(json_get(data, "verdict"), json_get(brief, "at"), &big));
+            CHECK_PART(check_brief_text(brief, entry, &big));
+            /* the verdict is the leaf's own: lab.test's receipt says the same */
+            ASSERT(check_call("lab.test", &input, &test));
+            ASSERT(check_ok(&test));
+            ASSERT(check_receipt_agrees(json_get(data, "body"), json_get(&test, "data")));
+            /* the pointer runs: its input with the carried-over cases */
+            json_set_object(&again_input);
+            for (size_t i = 0; i < echo->num_children; i++)
+                ASSERT(json_push_kv(&again_input, echo->keys[i], &echo->children[i]));
+            ASSERT(json_push_kv(&again_input, "cases", json_get(&input, "cases")));
+            ASSERT(check_call("lab.check", &again_input, &again));
+            ASSERT(check_ok(&again));
+            ASSERT(strcmp(check_str(json_get(&again, "data"), "root"),
+                          check_str(data, "root")) == 0);
+            ASSERT(check_json_equal(json_get(json_get(&again, "data"), "verdict"),
+                                    json_get(data, "verdict")));
+            json_free(&again);
+            json_free(&again_input);
+            json_free(&test);
+            json_free(&envelope);
+            json_free(&input);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int check_budget_stored(void)
+{
+    int failures = 0;
+    TEST("lab check under a smaller budget holds the receipt by reference for lab.show: body is ref and stored, the verdict and the carried-over cases unchanged") {
+        CHECK_HOST();
+        if (!host) {
+            struct json_value input, whole, envelope, show_input, show;
+            json_init(&input);
+            json_init(&whole);
+            json_init(&envelope);
+            json_init(&show_input);
+            json_init(&show);
+            const char *root = NULL;
+            ASSERT(check_input(&input, "tests/fixtures/lab/hello.c", NULL, NULL));
+            ASSERT(check_many_cases(&input, 24, 0, 0));
+            struct check_want many = {
+                .status = "case_failed", .kind = "test", .fix_prefix = true,
+                .fix = "Fix case \"c23\" (index 23): ", .case_name = "c23",
+                .index = 23, .passed = 23, .total = 24, .findings = 0,
+            };
+            ASSERT(check_call("lab.check", &input, &whole));
+            ASSERT(check_expect(&whole, &input, &many, &root));
+            printf("[lab.check budget] whole reply %zu bytes, body %zu bytes\n",
+                   strlen(check_raw),
+                   json_write(json_get(json_get(&whole, "data"), "body"), NULL, 0));
+            /* 2048 bytes: the 24 rows do not fit, the reference does */
+            ASSERT(check_call_budget("lab.check", &input, &envelope, 2048));
+            printf("[lab.check budget] reply at 2048 %zu bytes\n", strlen(check_raw));
+            if (!check_ok(&envelope))
+                check_mismatch("reply at 2048", &envelope);
+            ASSERT(check_ok(&envelope));
+            const struct json_value *data = json_get(&envelope, "data");
+            const struct json_value *brief = json_get(data, "brief");
+            const struct json_value *entry = check_next_entry(brief);
+            const struct json_value *body = json_get(data, "body");
+            ASSERT(entry && body);
+            ASSERT(body->num_children == 2 && check_flag(body, "stored"));
+            ASSERT(strcmp(check_str(body, "ref"), root) == 0);
+            ASSERT(check_carry_is(entry, "[\"cases\"]"));
+            CHECK_PART(check_verdict_fields(data, &many));
+            CHECK_PART(check_first_at(json_get(data, "verdict"), json_get(brief, "at"), &many));
+            CHECK_PART(check_brief_text(brief, entry, &many));
+            /* the reference is real: lab.show answers it with the receipt */
+            json_set_object(&show_input);
+            ASSERT(json_push_kv_str(&show_input, "root", check_str(body, "ref")));
+            ASSERT(check_call("lab.show", &show_input, &show));
+            ASSERT(check_ok(&show));
+            ASSERT(check_receipt_agrees(json_get(json_get(&whole, "data"), "body"),
+                                        json_get(json_get(&show, "data"), "receipt")));
+            json_free(&show);
+            json_free(&show_input);
+            json_free(&envelope);
+            json_free(&whole);
+            json_free(&input);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int check_budget_refused(void)
+{
+    int failures = 0;
+    TEST("lab check refuses a verdict that fits no step with RESPONSE_BUDGET_EXCEEDED and names the cause") {
+        CHECK_HOST();
+        if (!host) {
+            struct json_value input, envelope;
+            json_init(&input);
+            json_init(&envelope);
+            /* the failing case's 24 words make brief.at alone about 4 KiB,
+             * past 3072 bytes even with the receipt by reference */
+            ASSERT(check_input(&input, "tests/fixtures/lab/hello.c", NULL, NULL));
+            ASSERT(check_many_cases(&input, 4, 0, 24));
+            ASSERT(check_call_budget("lab.check", &input, &envelope, 3072));
+            if (check_ok(&envelope))
+                check_mismatch("refusal at 3072", &envelope);
+            ASSERT(check_refused(&envelope, "RESPONSE_BUDGET_EXCEEDED"));
+            const char *message = check_str(json_get(&envelope, "error"), "message");
+            printf("[lab.check budget] refusal: %s\n", message);
+            ASSERT(strstr(message, "carried over") != NULL);
+            ASSERT(strstr(message, "held by reference") != NULL);
+            json_free(&envelope);
+            json_free(&input);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int check_budget_pin(void)
+{
+    int failures = 0;
+    TEST("lab check composes a reply that fits as before: every request key echoed, no carry_over, the receipt whole") {
+        CHECK_HOST();
+        if (!host) {
+            struct json_value input, envelope;
+            json_init(&input);
+            json_init(&envelope);
+            ASSERT(check_input(&input, "tests/fixtures/lab/hello.c", NULL,
+                               "{\"cases\":[{\"name\":\"hi\","
+                               "\"expect_stdout\":\"hello, lab\\n\"}]}"));
+            struct check_want small = {
+                .status = "pass", .kind = "test", .passed = 1, .total = 1, .findings = 0,
+                .fix = "Nothing to fix: the case passes with no sanitizer finding.",
+            };
+            ASSERT(check_call("lab.check", &input, &envelope));
+            ASSERT(check_expect(&envelope, &input, &small, NULL));
+            const struct json_value *data = json_get(&envelope, "data");
+            ASSERT(json_get(check_next_entry(json_get(data, "brief")), "carry_over") == NULL);
+            ASSERT(json_get(json_get(data, "body"), "stored") == NULL);
+            printf("[lab.check pin] %s\n", check_raw);
+            json_free(&envelope);
+            json_free(&input);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int check_budget(void)
+{
+    return check_budget_carry() + check_budget_stored() + check_budget_refused() +
+           check_budget_pin();
+}
+
 static int check_registry(void)
 {
     int failures = 0;
@@ -1025,6 +1318,8 @@ int test_lab_check(void)
     failures += check_parity();
     (void)zcl_tree_remove(check_state);
     failures += check_deps();
+    (void)zcl_tree_remove(check_state);
+    failures += check_budget();
     (void)zcl_tree_remove(check_state);
     failures += check_registry();
     (void)unsetenv("Z23_LAB_DIR");

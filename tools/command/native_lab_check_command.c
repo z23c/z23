@@ -4,10 +4,14 @@
  * receipt through its own handler; this leaf then reduces that receipt in
  * memory to one typed verdict, the first failure under a fixed precedence and
  * one deterministic fix sentence with the evidence quoted. No second compile,
- * no second run and no model: the same receipt yields the same bytes. */
+ * no second run and no model: the same receipt yields the same bytes.
+ * A reply the registry's budget could not carry gives up its bulk in named
+ * steps, never its verdict: the echoed cases and stdin first, then the
+ * receipt, which lab.show answers by root. */
 #include "command/lab_priv.h"
 #include "command/native_command.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -483,14 +487,60 @@ static bool check_at(struct json_value *at, const struct lab_check_first *f,
     return true;
 }
 
-/* The fix-and-retry pointer is the same call: the caller's document under
- * the same keys, with `source` as its placeholder. */
-static bool check_next(struct json_value *brief, const struct json_value *input)
+/* How much of the request and the receipt a reply carries, in the order
+ * the handler gives them up when the registry's allowance says the reply
+ * would not fit: everything, then the two request keys that may carry
+ * 64 KiB each, then the receipt itself, which lab.show answers by root. */
+enum check_level {
+    CHECK_WHOLE,   /* every request key echoed; the receipt as `body` */
+    CHECK_CARRY,   /* cases and stdin left to the caller, named in carry_over */
+    CHECK_STORED,  /* and `body` is the receipt's root by reference */
+};
+
+/* The keys carried over first, in the order carry_over names them. */
+static const char *const check_carried[] = { "cases", "stdin" };
+
+static bool check_is_carried(const char *key)
 {
-    struct json_value next, entry, echo;
+    for (size_t k = 0; k < sizeof(check_carried) / sizeof(check_carried[0]); k++)
+        if (strcmp(key, check_carried[k]) == 0)
+            return true;
+    return false;
+}
+
+/* An array of the carried keys the request names, in check_carried order;
+ * `any` is false when it names none, so the reply then carries no carry_over. */
+static bool check_carried_names(struct json_value *arr, const struct json_value *input,
+                                bool *any)
+{
+    struct json_value one;
+    json_set_array(arr);
+    *any = false;
+    bool ok = true;
+    for (size_t k = 0; ok && input && k < sizeof(check_carried) / sizeof(check_carried[0]); k++) {
+        if (!json_get(input, check_carried[k]))
+            continue;
+        json_init(&one);
+        json_set_str(&one, check_carried[k]);
+        ok = json_push_back(arr, &one);
+        json_free(&one);
+        *any = true;
+    }
+    return ok;
+}
+
+/* The fix-and-retry pointer is the same call: the caller's document under
+ * the same keys, with `source` as its placeholder. From CHECK_CARRY on, the
+ * carried keys are not echoed: the caller has them in its own request, and
+ * carry_over names the ones it merges back. */
+static bool check_next(struct json_value *brief, const struct json_value *input,
+                       enum check_level level)
+{
+    struct json_value next, entry, echo, carried;
     json_init(&next);
     json_init(&entry);
     json_init(&echo);
+    json_init(&carried);
     json_set_array(&next);
     json_set_object(&entry);
     json_set_object(&echo);
@@ -498,22 +548,29 @@ static bool check_next(struct json_value *brief, const struct json_value *input)
     for (size_t i = 0; ok && input && i < input->num_children; i++) {
         if (strcmp(input->keys[i], "source") == 0)
             ok = json_push_kv_str(&echo, "source", LAB_CHECK_SOURCE);
-        else
+        else if (level < CHECK_CARRY || !check_is_carried(input->keys[i]))
             ok = json_push_kv(&echo, input->keys[i], &input->children[i]);
     }
     ok = ok && json_push_kv_str(&entry, "command", "lab.check") &&
-         json_push_kv(&entry, "input", &echo) && json_push_back(&next, &entry) &&
-         json_push_kv(brief, "next", &next);
+         json_push_kv(&entry, "input", &echo);
+    if (ok && level >= CHECK_CARRY) {
+        bool any = false;
+        ok = check_carried_names(&carried, input, &any) &&
+             (!any || json_push_kv(&entry, "carry_over", &carried));
+    }
+    ok = ok && json_push_back(&next, &entry) && json_push_kv(brief, "next", &next);
     json_free(&next);
     json_free(&entry);
     json_free(&echo);
+    json_free(&carried);
     return ok;
 }
 
 static bool check_brief(struct json_value *d, const struct lab_check_first *f,
                          const struct lab_source *src,
                          const struct json_value *case_input,
-                         const struct json_value *input, bool test_form)
+                         const struct json_value *input, bool test_form,
+                         enum check_level level)
 {
     struct json_value brief, at;
     char fix[LAB_CHECK_FIX];
@@ -526,7 +583,7 @@ static bool check_brief(struct json_value *d, const struct lab_check_first *f,
               json_push_kv_str(&brief, "fix", fix) &&
               json_push_kv(&brief, "at", &at) &&
               json_push_kv_str(&brief, "evidence", f->evidence ? f->evidence : "") &&
-              check_next(&brief, input) &&
+              check_next(&brief, input, level) &&
               json_push_kv(d, "brief", &brief);
     json_free(&brief);
     json_free(&at);
@@ -555,20 +612,90 @@ static const struct json_value *check_case_input(const struct zcl_command_reques
     return input;
 }
 
+/* `body`: the receipt itself, byte for byte; or, from CHECK_STORED on, its
+ * root for lab.show, which answers with the receipt as stored. */
+static bool check_body(struct json_value *d, const struct json_value *body,
+                       enum check_level level)
+{
+    if (level < CHECK_STORED)
+        return json_push_kv(d, "body", body);
+    struct json_value ref;
+    json_init(&ref);
+    json_set_object(&ref);
+    bool ok = json_push_kv_str(&ref, "ref", check_str(body, "root")) &&
+              json_push_kv_bool(&ref, "stored", true) &&
+              json_push_kv(d, "body", &ref);
+    json_free(&ref);
+    return ok;
+}
+
 /* root, kind and file from the receipt; the verdict and the brief from the
- * first failure; the receipt itself, byte for byte, as `body`. */
+ * first failure; the receipt as `body`, whole or by reference. */
 static bool check_reply(struct json_value *d, const struct json_value *body,
                         const struct lab_check_first *f, const struct lab_source *src,
                         const struct json_value *case_input,
-                        const struct json_value *input, bool test_form)
+                        const struct json_value *input, bool test_form,
+                        enum check_level level)
 {
     json_set_object(d);
     return json_push_kv_str(d, "root", check_str(body, "root")) &&
            json_push_kv_str(d, "kind", check_str(body, "kind")) &&
            json_push_kv_str(d, "file", check_str(body, "file")) &&
            check_verdict(d, body, f, test_form) &&
-           check_brief(d, f, src, case_input, input, test_form) &&
-           json_push_kv(d, "body", body);
+           check_brief(d, f, src, case_input, input, test_form, level) &&
+           check_body(d, body, level);
+}
+
+/* The registry's allowance for this reply's data, which it measured with
+ * this call's envelope; SIZE_MAX when a direct caller supplied none. */
+static size_t check_allowance(const struct zcl_command_request *request)
+{
+    return request->success_data_budget_provided ? request->success_data_budget
+                                                 : SIZE_MAX;
+}
+
+/* Compose `d` at the first level that fits the allowance: whole, and only
+ * when that would not fit, the next step down. A reply that fits is
+ * composed exactly as before. Returns the composed size; `ok` is false
+ * when a composition failed. */
+static size_t check_compose(struct json_value *d, const struct json_value *body,
+                            const struct lab_check_first *f, const struct lab_source *src,
+                            const struct json_value *case_input,
+                            const struct json_value *input, bool test_form,
+                            const struct zcl_command_request *request, bool *ok)
+{
+    size_t allowance = check_allowance(request), need = 0;
+    enum check_level level = CHECK_WHOLE;
+    for (;;) {
+        *ok = check_reply(d, body, f, src, case_input, input, test_form, level);
+        need = *ok ? json_write(d, NULL, 0) : 0;
+        if (!*ok || need <= allowance || level == CHECK_STORED)
+            break;
+        json_free(d);
+        json_init(d);
+        level = (enum check_level)(level + 1);
+    }
+    return need;
+}
+
+/* A composition that failed, or a verdict with everything else given up
+ * that is still a real oversize: refused, the second in the registry's own
+ * words for one, with the cause named. */
+static void check_refuse(struct zcl_command_reply *reply, bool ok, size_t need,
+                         size_t allowance)
+{
+    if (reply->status != ZCL_COMMAND_STATUS_PASSED)
+        return;
+    if (!ok) {
+        lab_fail(reply, "LAB_ALLOC", "serialize", "the verdict could not be built");
+        return;
+    }
+    char message[256];
+    snprintf(message, sizeof(message),
+             "the reply still needs %zu bytes of data after the bulky request keys "
+             "are carried over and the receipt is held by reference; the budget "
+             "leaves room for %zu", need, allowance);
+    lab_fail(reply, "RESPONSE_BUDGET_EXCEEDED", "serialize", message);
 }
 
 void zcl_native_handle_lab_check(const struct zcl_command_request *request,
@@ -584,6 +711,7 @@ void zcl_native_handle_lab_check(const struct zcl_command_request *request,
     struct lab_check_first first;
     struct json_value d;
     const char *file, *source;
+    size_t need;
     bool ok, loaded = false;
     memset(&snapshot, 0, sizeof(snapshot));
     zcl_command_reply_init(&inner, "zcl.lab_check.v1");
@@ -613,15 +741,16 @@ void zcl_native_handle_lab_check(const struct zcl_command_request *request,
     if (cases && first.name)
         case_input = check_case_input(request, &first, &snapshot);
     json_init(&d);
-    ok = check_reply(&d, body, &first, &ctx.src, case_input, input, cases != NULL);
+    need = check_compose(&d, body, &first, &ctx.src, case_input, input,
+                         cases != NULL, request, &ok);
     json_free(&snapshot.parsed);
     free(snapshot.file_text);
     lab_ctx_close(&ctx);
     zcl_command_reply_free(&inner);
-    if (!ok) {
+    size_t allowance = check_allowance(request);
+    if (!ok || need > allowance) {
         json_free(&d);
-        if (reply->status == ZCL_COMMAND_STATUS_PASSED)
-            lab_fail(reply, "LAB_ALLOC", "serialize", "the verdict could not be built");
+        check_refuse(reply, ok, need, allowance);
         return;
     }
     json_free(&reply->data);

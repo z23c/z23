@@ -325,6 +325,17 @@ The reply `zcl.lab_check.v1` carries `root`, `kind`, `file`, `verdict`,
 - `body` is the full `lab test` (or `lab run`) receipt data member, byte for
   byte as that leaf returns it, for a caller who wants the detail without
   `lab show`.
+- A reply the registry's 64 KiB budget (or a caller's smaller one) could not
+  carry gives up bulk in named steps, never the verdict: `brief.next[0]`
+  first stops echoing `cases` and `stdin` and names them in `carry_over`
+  (the caller merges its own request for those keys), then `body` becomes
+  `{"ref":"<root>","stored":true}`, which `lab show <root>` answers with the
+  stored receipt, and a verdict that fits neither is refused
+  `RESPONSE_BUDGET_EXCEEDED` with the cause in the message. Measured: 32
+  cases carrying 2.5 KiB of `stdin` each (82795 echoed bytes) were refused
+  outright; carried over, the same call answered in about 5.9 KiB with the
+  verdict, the whole receipt and
+  `"next":[{"command":"lab.check","input":{"file":"tests/fixtures/lab/hello.c","sanitize":false},"carry_over":["cases"]}]`.
 
 The same receipt yields byte-identical `verdict` and `brief`.
 
