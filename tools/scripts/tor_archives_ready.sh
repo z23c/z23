@@ -57,10 +57,7 @@ tor_expected_pin() {
 }
 
 have_all() {
-    local a
-    for a in "${ARCHIVES[@]}"; do
-        [ -s "$ROOT/$a" ] || return 1
-    done
+    archives_all_present || return 1
     # Bind archives to their Tor commit, compiler and configure flags
     # (tools/tor_provenance.c); mismatches are not ready.
     if [ "${1:-}" = probe ]; then
@@ -126,9 +123,14 @@ primary_checkout() {
 
 # Copy with independent inodes: hardlinks violate dependency admission and
 # move the donor's ctime, invalidating sealed source identities. Reflinks
-# may share blocks; ordinary copies remain the cross-filesystem fallback.
+# may share blocks; ordinary copies (also BSD cp, which lacks --reflink)
+# remain the cross-filesystem fallback.
+tor_copy_independent() {
+    cp -a --reflink=auto -- "$1" "$2" 2>/dev/null || cp -p "$1" "$2"
+}
+
 link_from() {
-    local src="$1" a linked=0
+    local src="$1" a linked=0 carried_mk=
     local -a created=()
     [ -n "$src" ] || return 1
     src="$(cd -- "$src" 2>/dev/null && pwd -P)" || return 1
@@ -146,33 +148,30 @@ link_from() {
         [ -s "$ROOT/$a" ] && continue
         mkdir -p "$ROOT/${a%/*}"
         [ -e "$ROOT/$a" ] || [ -L "$ROOT/$a" ] || created+=("$ROOT/$a")
-        # GNU cp can share blocks; BSD cp lacks --reflink. Both paths copy
-        # into an independent inode instead of linking the donor's archive.
-        if cp -a --reflink=auto -- "$src/$a" "$ROOT/$a" 2>/dev/null ||
-           cp -p "$src/$a" "$ROOT/$a"; then
-            linked=$((linked + 1))
-        else
-            return 1
-        fi
+        tor_copy_independent "$src/$a" "$ROOT/$a" || return 1
+        linked=$((linked + 1))
     done
     # Carry the donor's manifest, never invent one; have_all verifies it.
     [ -e "$ROOT/$TOR_TREE/.provenance" ] || [ -L "$ROOT/$TOR_TREE/.provenance" ] || created+=("$ROOT/$TOR_TREE/.provenance")
-    cp -a --reflink=auto -- "$src/$TOR_TREE/.provenance" "$ROOT/$TOR_TREE/.provenance" 2>/dev/null ||
-        cp -p "$src/$TOR_TREE/.provenance" "$ROOT/$TOR_TREE/.provenance" || return 1
+    tor_copy_independent "$src/$TOR_TREE/.provenance" "$ROOT/$TOR_TREE/.provenance" || return 1
+    # Carry the donor's Makefile too when this tree has none. Its CC = line names the producer for
+    # zcl_tor_effective_cc and check-tor-provenance (proof_dependencies.def lists it as a required
+    # input); without it the copied bundle resolves cc and refuses its own manifest. have_all still
+    # decides, and a refusal removes it with the archives.
+    if [ -z "$TRIPLE" ] && [ -f "$src/$TOR_TREE/Makefile" ] && [ ! -e "$ROOT/$TOR_TREE/Makefile" ] && [ ! -L "$ROOT/$TOR_TREE/Makefile" ]; then
+        created+=("$ROOT/$TOR_TREE/Makefile"); carried_mk=1
+        tor_copy_independent "$src/$TOR_TREE/Makefile" "$ROOT/$TOR_TREE/Makefile" || return 1
+    fi
     have_all || { rm -f -- "${created[@]}"; return 1; }
-    echo "tor-ready: copied $linked vendored Tor archive(s) from $src (independent inodes; real-Tor link, no rebuild)"
+    echo "tor-ready: copied $linked vendored Tor archive(s) from $src (independent inodes; real-Tor link, no rebuild${carried_mk:+; Makefile carried})"
     return 0
 }
 
-usage() {
-    echo "usage: $0 [ready|link-only] [DONOR] | check | probe | --selftest" >&2
-    exit 2
-}
+usage() { echo "usage: $0 [ready|link-only] [DONOR] | check | probe | --selftest" >&2; exit 2; }
 
-# True when every archive is present (non-empty), independent of whether it
-# verifies -- used to tell "no archives at all" (a stub tree, or one that
-# never built Tor) apart from "archives present but wrong" (corruption, or a
-# stale build).
+# True when every archive is present (non-empty), independent of whether it verifies -- used to tell
+# "no archives at all" (a stub tree, or one that never built Tor) apart from "archives present but
+# wrong" (corruption, or a stale build).
 archives_all_present() {
     local a
     for a in "${ARCHIVES[@]}"; do
@@ -365,13 +364,11 @@ case "${1:-ready}" in
         # provenance verifier against private copies, never the live helper.
         (
             probe_root="$fixture/probe-root"
-            mkdir -p "$probe_root/build/bin" "$probe_root/input"
+            mkdir -p "$probe_root/build/bin" "$probe_root/input" "$probe_root/$TOR_TREE"
             cp "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" "$probe_root/build/bin/z23-tor-provenance"
             touch -t 200101010000 "$probe_root/build/bin/z23-tor-provenance"
-            mkdir -p "$probe_root/$TOR_TREE"
             cp -R "$fake_primary/$TOR_TREE/." "$probe_root/$TOR_TREE/"
-            : > "$probe_root/input/source.c"
-            : > "$probe_root/input/header.h"
+            : > "$probe_root/input/source.c"; : > "$probe_root/input/header.h"
             touch -t 200001010000 "$probe_root/input/source.c" "$probe_root/input/header.h"
             cat > "$probe_root/Makefile" <<'PROBE_MAKE'
 build/bin/z23-tor-provenance: input/source.c input/header.h
@@ -412,33 +409,17 @@ PROBE_MAKE
             link_from "$fake_primary" >/dev/null
         )
         for a in "${ARCHIVES[@]}"; do
-            dst="$fake_wt/$a"
-            src="$fake_primary/$a"
-            if [ ! -s "$dst" ]; then
-                echo "tor_archives_ready: selftest FAILED — link_from did not populate $a" >&2
-                exit 1
-            fi
-            if ! cmp -s "$src" "$dst"; then
-                echo "tor_archives_ready: selftest FAILED — $a differs from the source archive" >&2
-                exit 1
-            fi
+            dst="$fake_wt/$a"; src="$fake_primary/$a"
+            [ -s "$dst" ] || { echo "tor_archives_ready: selftest FAILED — link_from did not populate $a" >&2; exit 1; }
+            cmp -s "$src" "$dst" || { echo "tor_archives_ready: selftest FAILED — $a differs from the source archive" >&2; exit 1; }
             nlink="$(ls -l "$dst" | awk '{print $2}')"
-            if [ "$nlink" != 1 ]; then
-                echo "tor_archives_ready: selftest FAILED — $a has link count $nlink, want 1 (shared inode)" >&2
-                exit 1
-            fi
-            if [ "$(ls -i "$dst" | awk '{print $1}')" = "$(ls -i "$src" | awk '{print $1}')" ]; then
-                echo "tor_archives_ready: selftest FAILED — $a shares an inode with the primary checkout" >&2
-                exit 1
-            fi
+            [ "$nlink" = 1 ] || { echo "tor_archives_ready: selftest FAILED — $a has link count $nlink, want 1 (shared inode)" >&2; exit 1; }
+            [ "$(ls -i "$dst" | awk '{print $1}')" != "$(ls -i "$src" | awk '{print $1}')" ] || { echo "tor_archives_ready: selftest FAILED — $a shares an inode with the primary checkout" >&2; exit 1; }
         done
-        # link_from must carry the SOURCE's provenance manifest alongside the
-        # archives it copies, never write a fresh one (see the comment above
-        # link_from's copy loop).
-        if ! cmp -s "$fake_primary/$TOR_TREE/.provenance" "$fake_wt/$TOR_TREE/.provenance"; then
-            echo "tor_archives_ready: selftest FAILED — link_from did not carry the source's .provenance manifest byte-for-byte" >&2
-            exit 1
-        fi
+        # link_from must carry the SOURCE's manifest byte-for-byte, never write a fresh one.
+        cmp -s "$fake_primary/$TOR_TREE/.provenance" "$fake_wt/$TOR_TREE/.provenance" || { echo "tor_archives_ready: selftest FAILED — link_from did not carry the source's .provenance manifest byte-for-byte" >&2; exit 1; }
+        # A donor without a Makefile leaves the consumer as before: nothing is invented for it.
+        [ ! -e "$fake_wt/$TOR_TREE/Makefile" ] || { echo "tor_archives_ready: selftest FAILED — link_from invented a Makefile for a Makefile-less donor" >&2; exit 1; }
         # The selected donor is independent of the shared Git primary.
         (
             ROOT="$fixture/explicit donor"
@@ -446,11 +427,7 @@ PROBE_MAKE
             cd "$ROOT"
             primary_checkout() { printf '%s\n' "$fixture/unavailable"; }
             ln -s "$fake_primary" ./-donor
-            cp() {
-                [ "${1:-}" != -a ] || return 1
-                printf 'portable copy\n' >> "$fixture/portable-copies"
-                command cp "$@"
-            }
+            cp() { [ "${1:-}" != -a ] || return 1; printf 'portable copy\n' >> "$fixture/portable-copies"; command cp "$@"; }
             do_ready link-only -donor >/dev/null
             cmp "$fake_primary/$TOR_TREE/.provenance" "$ROOT/$TOR_TREE/.provenance"
             [ "$(wc -l < "$fixture/portable-copies")" -eq 5 ]
@@ -472,14 +449,11 @@ PROBE_MAKE
         prime="$fixture/prime"
         mkdir -p "$prime/tools/scripts" "$fake_primary/vendor/lib"
         printf 'fixture vendor archive\n' > "$fake_primary/vendor/lib/libfixture.a"
-        awk '/^worktree-prime:/ { copying=1 }
-             /^worktree-prime-selftest:/ { copying=0 }
-             copying { print }' "$SCRIPT_ROOT/Makefile" > "$prime/Makefile"
+        awk '/^worktree-prime:/ { copying=1 } /^worktree-prime-selftest:/ { copying=0 } copying { print }' "$SCRIPT_ROOT/Makefile" > "$prime/Makefile"
         mkdir -p "$prime/build/bin"
         printf '#!/bin/sh\nexit 0\n' > "$prime/build/bin/copy-vendor-include"
         chmod +x "$prime/build/bin/copy-vendor-include"
-        printf '#!/bin/sh\nprintf "%%s\\n" "$@" > donor-arguments\n' > \
-            "$prime/tools/scripts/tor_archives_ready.sh"
+        printf '#!/bin/sh\nprintf "%%s\\n" "$@" > donor-arguments\n' > "$prime/tools/scripts/tor_archives_ready.sh"
         chmod +x "$prime/tools/scripts/"*.sh
         ln -s "$fake_primary" "$prime/-donor"
         make -s -C "$prime" worktree-prime SRC=-donor BIN_DIR=build/bin >/dev/null
@@ -489,30 +463,21 @@ PROBE_MAKE
             exit 1
         }
         # Exercise legacy manifests and a missing manifest on the copied tree.
-        # A manifest from before the source patch existed is an older
-        # producer's complete record: rebuild-eligible, never ready.
-        sed '/^source_patch=/d; /^build_path_policy=/d' "$fake_primary/$TOR_TREE/.provenance" > \
-            "$fake_wt/$TOR_TREE/.provenance"
-        "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" check-legacy-policy-rebuild \
-            "$fake_wt/$TOR_TREE" "$selftest_pin" "$selftest_cid" >/dev/null || {
-            echo 'tor-ready: selftest FAILED intact pre-patch bundle refused' >&2
-            exit 1
-        }
-        if (ROOT="$fake_wt"; cd "$fake_wt" && have_all) >/dev/null 2>&1; then
-            echo 'tor_archives_ready: selftest FAILED — pre-patch manifest passed readiness' >&2
-            exit 1
-        fi
-        sed '/^fatal_handler_policy=/d; /^source_patch=/d; /^build_path_policy=/d' "$fake_primary/$TOR_TREE/.provenance" > \
-            "$fake_wt/$TOR_TREE/.provenance"
-        "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" check-legacy-policy-rebuild \
-            "$fake_wt/$TOR_TREE" "$selftest_pin" "$selftest_cid" >/dev/null || {
-            echo 'tor-ready: selftest FAILED intact legacy bundle refused' >&2
-            exit 1
-        }
-        if (ROOT="$fake_wt"; cd "$fake_wt" && have_all) >/dev/null 2>&1; then
-            echo 'tor_archives_ready: selftest FAILED — old policy manifest passed readiness' >&2
-            exit 1
-        fi
+        # Each legacy manifest is an older producer's complete record:
+        # rebuild-eligible, never ready.
+        for legacy in '/^source_patch=/d; /^build_path_policy=/d|pre-patch' \
+                      '/^fatal_handler_policy=/d; /^source_patch=/d; /^build_path_policy=/d|old policy'; do
+            sed "${legacy%|*}" "$fake_primary/$TOR_TREE/.provenance" >"$fake_wt/$TOR_TREE/.provenance"
+            "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" check-legacy-policy-rebuild \
+                "$fake_wt/$TOR_TREE" "$selftest_pin" "$selftest_cid" >/dev/null || {
+                echo "tor-ready: selftest FAILED intact ${legacy#*|} bundle refused" >&2
+                exit 1
+            }
+            if (ROOT="$fake_wt"; cd "$fake_wt" && have_all) >/dev/null 2>&1; then
+                echo "tor_archives_ready: selftest FAILED — ${legacy#*|} manifest passed readiness" >&2
+                exit 1
+            fi
+        done
         printf 'corrupt' >>"$fake_wt/$TOR_TREE/libtor.a"
         if "$(zcl_tor_provenance_bin "$SCRIPT_ROOT")" check-legacy-policy-rebuild \
             "$fake_wt/$TOR_TREE" "$selftest_pin" "$selftest_cid" >/dev/null 2>&1; then
@@ -551,14 +516,16 @@ PROBE_MAKE
             echo "tor_archives_ready: selftest FAILED — link_from wrote a manifest of its own for a manifest-less donor" >&2
             exit 1
         fi
-        # A donor whose manifest cannot verify must leave no copied bundle.
+        # A donor whose manifest cannot verify must leave no copied bundle,
+        # the carried Makefile included.
         bad_donor="$fixture/bad-donor"
         cp -R "$fake_primary" "$bad_donor"
+        printf 'CC = %s\n' "$selftest_cc" >"$bad_donor/$TOR_TREE/Makefile"
         printf corrupt >> "$bad_donor/$TOR_TREE/libtor.a"
         if (ROOT="$fake_wt2"; cd "$fake_wt2" && link_from "$bad_donor") >/dev/null 2>&1; then
             echo 'tor_archives_ready: selftest FAILED — invalid donor accepted' >&2; exit 1
         fi
-        for a in "${ARCHIVES[@]}" "$TOR_TREE/.provenance"; do
+        for a in "${ARCHIVES[@]}" "$TOR_TREE/.provenance" "$TOR_TREE/Makefile"; do
             if [ -e "$fake_wt2/$a" ]; then
                 echo "tor_archives_ready: selftest FAILED — invalid donor left $a behind" >&2; exit 1
             fi
@@ -574,7 +541,7 @@ PROBE_MAKE
         cmp -s "$fixture/preserved.expected" "$preserved/$TOR_TREE/libtor.a" || {
             echo 'tor_archives_ready: selftest FAILED — pre-existing archive changed' >&2; exit 1
         }
-        for a in "${ARCHIVES[@]:1}" "$TOR_TREE/.provenance"; do
+        for a in "${ARCHIVES[@]:1}" "$TOR_TREE/.provenance" "$TOR_TREE/Makefile"; do
             [ ! -e "$preserved/$a" ] || {
                 echo "tor_archives_ready: selftest FAILED — invalid donor left $a behind" >&2; exit 1
             }
@@ -676,6 +643,34 @@ PROBE_MAKE
                 echo "tor_archives_ready: selftest FAILED — a different compiler binary (wrapper script) produced the SAME compiler-bytes id as $probe_cc" >&2
                 exit 1
             fi
+            # link_from carries a donor Makefile, whose CC = line names the
+            # producer for zcl_tor_effective_cc and check-tor-provenance, when
+            # the tree has none. The wrapper stands for a consumer that would
+            # otherwise resolve another compiler: the carried manifest verifies
+            # under it, while the manifest itself, an explicit VENDOR_CC and a
+            # tree's own Makefile still decide.
+            printf 'CC = %s\n' "$selftest_cc" >"$fake_primary/$TOR_TREE/Makefile"
+            carried="$fixture/worktree-carried"
+            mkdir -p "$carried"
+            carried_have_all() { (ROOT="$carried"; cd "$carried"; export CC="$wrapper" VENDOR_CC="${1:-}"; have_all) >/dev/null 2>&1; }
+            (ROOT="$carried"; cd "$carried"; export CC="$wrapper"; unset VENDOR_CC; link_from "$fake_primary") >/dev/null ||
+                { echo 'tor_archives_ready: selftest FAILED — link_from refused a donor with a producer Makefile' >&2; exit 1; }
+            cmp -s "$fake_primary/$TOR_TREE/Makefile" "$carried/$TOR_TREE/Makefile" ||
+                { echo 'tor_archives_ready: selftest FAILED — link_from did not carry the donor Makefile byte-for-byte' >&2; exit 1; }
+            carried_have_all || { echo 'tor_archives_ready: selftest FAILED — a carried producer did not verify under another CC' >&2; exit 1; }
+            printf corrupt >>"$carried/$TOR_TREE/libtor.a"
+            if carried_have_all; then echo 'tor_archives_ready: selftest FAILED — a carried Makefile admitted a corrupt archive' >&2; exit 1; fi
+            cp -p "$fake_primary/$TOR_TREE/libtor.a" "$carried/$TOR_TREE/libtor.a"
+            if carried_have_all "$wrapper"; then echo 'tor_archives_ready: selftest FAILED — a carried producer overrode an explicit VENDOR_CC' >&2; exit 1; fi
+            carried_have_all "$selftest_cc" || { echo 'tor_archives_ready: selftest FAILED — VENDOR_CC naming the producer was refused' >&2; exit 1; }
+            own_mk="$fixture/worktree-own-makefile"
+            mkdir -p "$own_mk/$TOR_TREE"
+            printf 'CC = %s\n' "$wrapper" >"$own_mk/$TOR_TREE/Makefile"
+            if (ROOT="$own_mk"; cd "$own_mk"; unset VENDOR_CC; link_from "$fake_primary") >/dev/null 2>&1; then
+                echo 'tor_archives_ready: selftest FAILED — a tree with its own Makefile accepted foreign archives' >&2; exit 1
+            fi
+            [ "$(cat "$own_mk/$TOR_TREE/Makefile")" = "CC = $wrapper" ] ||
+                { echo 'tor_archives_ready: selftest FAILED — link_from replaced a pre-existing Makefile' >&2; exit 1; }
         else
             echo "tor_archives_ready: selftest SKIP — no cc/gcc on this host, cannot exercise the compiler-bytes-id regression"
         fi
