@@ -18,6 +18,7 @@
 #include "mcp_identity.h"
 #include "mcp_policy.h"
 #include "mcp_rpc.h"
+#include "mcp_serve_opt_in.h"
 #include "mcp_telemetry.h"
 
 #include <stdio.h>
@@ -231,6 +232,7 @@ struct mcp_serve {
     bool has_checkout;
     bool fleet_writes; /* --fleet-writes: see mcp_policy_fleet_write */
     bool wallet_reads; /* --wallet-reads: see mcp_policy_wallet_read */
+    struct mcp_serve_opt_in opt_in; /* --hotswap-probe: see mcp_serve_opt_in.h */
     char datadir[512];
     int rpc_port;
     bool initialized;
@@ -471,6 +473,8 @@ static int parse_option(struct mcp_serve *s, const char *a, bool *have_checkout)
         s->wallet_reads = true;
         return 0;
     }
+    if (mcp_serve_opt_in_parse(&s->opt_in, a))
+        return 0;
     return start_refused("MCP_USAGE", "unknown argument");
 }
 
@@ -480,7 +484,8 @@ static int parse_args(struct mcp_serve *s, int argc, char **argv)
     if (argc < 3 || strcmp(argv[2], "serve") != 0)
         return start_refused("MCP_USAGE", "usage: z23 mcp serve "
                                           "[--checkout=<git toplevel>] "
-                                          "[--fleet-writes] [--wallet-reads]");
+                                          "[--fleet-writes] [--wallet-reads] "
+                                          MCP_SERVE_OPT_IN_USAGE);
     for (int i = 3; i < argc; i++) {
         int rc = parse_option(s, argv[i], &have_checkout);
         if (rc != 0)
@@ -1264,11 +1269,11 @@ static bool fleet_write_path_allows(struct mcp_serve *s,
                                        why);
 }
 
-/* z23_run's two owner opt-ins, each off unless the server was started
- * with its flag: --fleet-writes and --wallet-reads. True when one of them
- * decides the call; *allowed then holds its verdict, and a fleet bundle
- * write whose file or out falls outside the checkout is refused in why.
- * False leaves the call to the plain policy. */
+/* z23_run's three owner opt-ins, each off unless the server was started
+ * with its flag: --fleet-writes, --wallet-reads and --hotswap-probe. True
+ * when one of them decides the call; *allowed then holds its verdict, and
+ * a fleet bundle write whose file or out falls outside the checkout is
+ * refused in why. False leaves the call to the plain policy. */
 static bool run_opt_in_decides(struct mcp_serve *s,
                                const struct zcl_command_spec *spec,
                                const struct json_value *input, bool *allowed,
@@ -1276,6 +1281,12 @@ static bool run_opt_in_decides(struct mcp_serve *s,
 {
     if (s->fleet_writes && mcp_policy_fleet_write(spec)) {
         *allowed = fleet_write_path_allows(s, spec, input, why);
+        return true;
+    }
+    /* The one owner leaf any opt-in admits; mcp_policy_hotswap_probe is
+     * the whole-path match and pins every other field of its row. */
+    if (s->opt_in.hotswap_probe && mcp_policy_hotswap_probe(spec)) {
+        *allowed = true;
         return true;
     }
     *allowed = s->wallet_reads && mcp_policy_wallet_read(spec);

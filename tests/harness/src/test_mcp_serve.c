@@ -22,6 +22,7 @@
 #include "config/command_catalog.h"
 #include "mcp/mcp_policy.h"
 #include "mcp/mcp_serve.h"
+#include "mcp/mcp_serve_opt_in.h"
 #include "mcp/mcp_rpc.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -2617,6 +2618,231 @@ static int case_policy_wallet_catalog(void)
     } TEST_END
     return failures;
 }
+
+/* dev.hotswap.probe is the one owner-authority leaf an owner opt-in admits.
+ * By default the plain policy refuses it with the owner-authority code, and
+ * that refusal's body names the switch and says the leaf is verify-only, so
+ * an agent can tell its operator exactly what to enable. Pure policy, no
+ * server; dev.hotswap.apply keeps its plain refusal. */
+static int case_policy_hotswap_probe_default(void)
+{
+    int failures = 0;
+    TEST_CASE("dev.hotswap.probe is refused by default and the body names --hotswap-probe") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        struct mcp_refusal why = {0};
+        ASSERT(reg != NULL);
+        const struct zcl_command_spec *probe =
+            zcl_command_registry_find(reg, "dev.hotswap.probe", NULL);
+        ASSERT(probe != NULL);
+        /* The shape the opt-in is written against: a verify-only read that
+         * carries owner authority. A change here must re-pass this group. */
+        ASSERT(probe->mode == ZCL_COMMAND_MODE_SYNC);
+        ASSERT(probe->effect == ZCL_COMMAND_EFFECT_READ);
+        ASSERT(probe->risk == ZCL_COMMAND_RISK_READ);
+        ASSERT(probe->layer == ZCL_COMMAND_LAYER_DEV);
+        ASSERT(probe->authority == ZCL_COMMAND_AUTH_OWNER);
+        ASSERT(!mcp_policy_allows(probe, reg, NULL, &why));
+        ASSERT(why.code && strcmp(why.code, "READ_REFUSED_OWNER_AUTHORITY") == 0);
+        ASSERT(why.detail && strcmp(why.detail, "dev.hotswap.probe") == 0);
+        ASSERT(why.message && strstr(why.message, "--hotswap-probe") != NULL);
+        ASSERT(why.message && strstr(why.message, "verify-only") != NULL);
+        /* The rest of the family keeps the plain owner-authority refusal. */
+        const struct zcl_command_spec *apply =
+            zcl_command_registry_find(reg, "dev.hotswap.apply", NULL);
+        ASSERT(apply != NULL);
+        ASSERT(!mcp_policy_allows(apply, reg, NULL, &why));
+        ASSERT(why.code && strcmp(why.code, "MUTATION_REFUSED_OWNER_AUTHORITY") == 0);
+        ASSERT(why.message && strstr(why.message, "--hotswap-probe") == NULL);
+    } TEST_END
+    return failures;
+}
+
+/* The --hotswap-probe exception is one whole path. Synthetic specs prove no
+ * prefix or family match and that a reclassified probe row is no longer the
+ * exception; the switch parser takes the exact flag and nothing else. */
+static int case_policy_hotswap_probe_exact(void)
+{
+    int failures = 0;
+    TEST_CASE("only the exact dev.hotswap.probe row matches the --hotswap-probe exception") {
+        struct zcl_command_spec spec = {0};
+        struct mcp_serve_opt_in opt_in = {0};
+        spec.path = "dev.hotswap.probe";
+        spec.mode = ZCL_COMMAND_MODE_SYNC;
+        spec.effect = ZCL_COMMAND_EFFECT_READ;
+        spec.risk = ZCL_COMMAND_RISK_READ;
+        spec.layer = ZCL_COMMAND_LAYER_DEV;
+        spec.authority = ZCL_COMMAND_AUTH_OWNER;
+        ASSERT(mcp_policy_hotswap_probe(&spec));
+        /* Not a prefix, not the family, not apply. */
+        static const char *const others[] = {
+            "dev.hotswap", "dev.hotswap.", "dev.hotswap.probe.apply",
+            "dev.hotswap.probe2", "dev.hotswap.probes", "dev.hotswap.apply",
+            "dev.hotswap.applyx", "xdev.hotswap.probe"};
+        for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+            spec.path = others[i];
+            ASSERT(!mcp_policy_hotswap_probe(&spec));
+        }
+        spec.path = "dev.hotswap.probe";
+        /* A reclassified row is no longer the exception. */
+        spec.effect = ZCL_COMMAND_EFFECT_MUTATE;
+        ASSERT(!mcp_policy_hotswap_probe(&spec));
+        spec.effect = ZCL_COMMAND_EFFECT_READ;
+        spec.risk = ZCL_COMMAND_RISK_WALLET;
+        ASSERT(!mcp_policy_hotswap_probe(&spec));
+        spec.risk = ZCL_COMMAND_RISK_CORE_RECOVERY;
+        ASSERT(!mcp_policy_hotswap_probe(&spec));
+        spec.risk = ZCL_COMMAND_RISK_READ;
+        spec.authority = ZCL_COMMAND_AUTH_OPERATOR;
+        ASSERT(!mcp_policy_hotswap_probe(&spec));
+        spec.authority = ZCL_COMMAND_AUTH_OWNER;
+        spec.layer = ZCL_COMMAND_LAYER_CORE;
+        ASSERT(!mcp_policy_hotswap_probe(&spec));
+        spec.layer = ZCL_COMMAND_LAYER_DEV;
+        spec.mode = ZCL_COMMAND_MODE_BRANCH;
+        ASSERT(!mcp_policy_hotswap_probe(&spec));
+        spec.mode = ZCL_COMMAND_MODE_SYNC;
+        ASSERT(mcp_policy_hotswap_probe(&spec));
+        ASSERT(!mcp_policy_hotswap_probe(NULL));
+        /* The switch is the exact flag: no value form, no shorter or longer
+         * spelling, nothing recorded for anything else. */
+        ASSERT(mcp_serve_opt_in_parse(&opt_in, "--hotswap-probe"));
+        ASSERT(opt_in.hotswap_probe);
+        memset(&opt_in, 0, sizeof(opt_in));
+        static const char *const not_flags[] = {
+            "--hotswap-probe=1", "--hotswap-probe ", "--hotswap",
+            "--hotswap-apply", "hotswap-probe", ""};
+        for (size_t i = 0; i < sizeof(not_flags) / sizeof(not_flags[0]); i++) {
+            ASSERT(!mcp_serve_opt_in_parse(&opt_in, not_flags[i]));
+            ASSERT(!opt_in.hotswap_probe);
+        }
+    } TEST_END
+    return failures;
+}
+
+/* The exception over the real registry: dev.hotswap.probe is the only leaf
+ * it matches, and every other owner-authority leaf, read or mutation, is
+ * still refused by the plain policy, so the opt-in adds nothing to them. */
+static int case_policy_hotswap_probe_sweep(void)
+{
+    int failures = 0;
+    TEST_CASE("dev.hotswap.probe is the only owner leaf --hotswap-probe would admit") {
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        size_t matched = 0, owner_leaves = 0, admitted_owner_leaves = 0;
+        ASSERT(reg != NULL);
+        for (size_t i = 0; i < reg->count; i++) {
+            const struct zcl_command_spec *spec = &reg->commands[i];
+            struct mcp_refusal why = {0};
+            bool owner = spec->authority == ZCL_COMMAND_AUTH_OWNER;
+            if (spec->mode == ZCL_COMMAND_MODE_BRANCH)
+                continue;
+            owner_leaves += owner;
+            if (mcp_policy_hotswap_probe(spec)) {
+                matched++;
+                ASSERT(owner);
+                ASSERT(strcmp(spec->path, "dev.hotswap.probe") == 0);
+                continue;
+            }
+            bool plain = mcp_policy_allows(spec, reg, NULL, &why);
+            ASSERT(!owner || !plain);
+            admitted_owner_leaves += owner && plain;
+        }
+        ASSERT(matched == 1);
+        ASSERT(owner_leaves > 1);
+        ASSERT(admitted_owner_leaves == 0);
+    } TEST_END
+    return failures;
+}
+
+#define MS_PROBE_ARGS "{\"path\":\"dev.hotswap.probe\",\"input\":{}}"
+/* dev.hotswap.apply with a module path under the test's own root. The
+ * refusal is the policy's, before any input is read, so the path only has
+ * to be absolute; it is built here rather than written as a bare /tmp
+ * literal (check-no-bare-tmp-fixture). */
+static void ms_apply_args(char *out, size_t cap, const char *home)
+{
+    (void)snprintf(out, cap,
+                   "{\"path\":\"dev.hotswap.apply\",\"input\":"
+                   "{\"so_path\":\"%s/x.so\"}}",
+                   home);
+}
+
+/* A server with a checkout (every dev.* leaf needs one) and a port nothing
+ * listens on, started with extra (NULL for none). */
+static bool ms_probe_server(struct ms *m, const char *home,
+                            const char *checkout, const char *dd,
+                            const char *err, const char *extra)
+{
+    int dead = 0;
+    pid_t gone = ms_stub_start(dd, &dead);
+    if (gone <= 0)
+        return false;
+    kill(gone, SIGKILL);
+    waitpid(gone, NULL, 0);
+    return ms_start_node_opt(m, home, checkout, dd, dead, err, extra);
+}
+
+/* dev.hotswap.probe over a default server: refused with the owner-authority
+ * code and a body naming --hotswap-probe, without the leaf running;
+ * dev.hotswap.apply keeps its plain refusal. */
+static int case_hotswap_probe_default(const char *home, const char *checkout)
+{
+    int failures = 0;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], apply[PATH_MAX + 64];
+    snprintf(dd, sizeof(dd), "%s/probedd", home);
+    snprintf(err, sizeof(err), "%s/err_probe.txt", home);
+    ms_apply_args(apply, sizeof(apply), home);
+    (void)mkdir(dd, 0700);
+    TEST_CASE("dev.hotswap.probe is refused over MCP by default and the body names --hotswap-probe") {
+        struct ms m;
+        ASSERT(ms_probe_server(&m, home, checkout, dd, err, NULL));
+        ASSERT(ms_tool(&m, 2, "z23_run", MS_PROBE_ARGS));
+        ASSERT(has(&m, "READ_REFUSED_OWNER_AUTHORITY"));
+        ASSERT(has(&m, "dev.hotswap.probe"));
+        ASSERT(has(&m, "--hotswap-probe"));
+        ASSERT(has(&m, "verify-only"));
+        ASSERT(!has(&m, "HOTSWAP_BAD_INPUT"));
+        ASSERT(ms_tool(&m, 3, "z23_run", apply));
+        ASSERT(has(&m, "MUTATION_REFUSED_OWNER_AUTHORITY"));
+        ASSERT(!has(&m, "--hotswap-probe"));
+        ASSERT_EQ(ms_finish(&m), 0);
+    } TEST_END
+    return failures;
+}
+
+/* dev.hotswap.probe over a server started with --hotswap-probe: admitted,
+ * and nothing else is. An admitted call with an empty input stops at the
+ * leaf's own HOTSWAP_BAD_INPUT, so nothing is built or loaded while still
+ * proving the policy passed it. */
+static int case_hotswap_probe_on(const char *home, const char *checkout)
+{
+    int failures = 0;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], apply[PATH_MAX + 64];
+    snprintf(dd, sizeof(dd), "%s/probeondd", home);
+    snprintf(err, sizeof(err), "%s/err_probeon.txt", home);
+    ms_apply_args(apply, sizeof(apply), home);
+    (void)mkdir(dd, 0700);
+    TEST_CASE("--hotswap-probe admits dev.hotswap.probe over MCP and nothing else") {
+        struct ms m;
+        ASSERT(ms_probe_server(&m, home, checkout, dd, err, "--hotswap-probe"));
+        /* Admitted: the policy passed it and the leaf ran to its own input
+         * check; no owner-authority refusal. */
+        ASSERT(ms_tool(&m, 2, "z23_run", MS_PROBE_ARGS));
+        ASSERT(!has(&m, "READ_REFUSED_OWNER_AUTHORITY"));
+        ASSERT(has(&m, "HOTSWAP_BAD_INPUT"));
+        /* The flag admits no other owner leaf: apply keeps its refusal. */
+        ASSERT(ms_tool(&m, 3, "z23_run", apply));
+        ASSERT(has(&m, "MUTATION_REFUSED_OWNER_AUTHORITY"));
+        /* Nor any wallet-data read or wallet-risk mutation. */
+        ASSERT(ms_tool(&m, 4, "z23_run", MS_WALLET_ARGS));
+        ASSERT(has(&m, "READ_REFUSED_WALLET_DATA"));
+        ASSERT(ms_tool(&m, 5, "z23_run",
+                       "{\"path\":\"app.tokens.create\",\"input\":"
+                       "{\"wallet_scope\":\"dev\",\"ticker\":\"DEMO\"}}"));
+        ASSERT(has(&m, "MUTATION_REFUSED_WALLET_RISK"));
+        ASSERT_EQ(ms_finish(&m), 0);
+    } TEST_END
+    return failures;
+}
 #endif /* !_WIN32 */
 
 int test_mcp_serve(void)
@@ -2632,6 +2858,9 @@ int test_mcp_serve(void)
     failures += case_policy_reads();
     failures += case_policy_wallet_data();
     failures += case_policy_wallet_catalog();
+    failures += case_policy_hotswap_probe_default();
+    failures += case_policy_hotswap_probe_exact();
+    failures += case_policy_hotswap_probe_sweep();
     failures += case_unit_schema();
     failures += case_unit_version();
     failures += case_policy_mutations();
@@ -2696,6 +2925,8 @@ int test_mcp_serve(void)
     failures += case_fleet_write_paths(home, checkout);
     failures += case_fleet_write_paths_no_checkout(home);
     failures += case_wallet_reads(home, checkout);
+    failures += case_hotswap_probe_default(home, checkout);
+    failures += case_hotswap_probe_on(home, checkout);
     failures += case_guide_lessons(home, checkout, NULL);
     failures += case_fixture_cleanup(home, checkout);
     failures += case_windows_refusal_text();

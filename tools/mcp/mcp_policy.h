@@ -109,6 +109,18 @@ bool mcp_policy_wallet_data(const struct zcl_command_spec *spec);
  * owner opts in. */
 bool mcp_policy_wallet_read(const struct zcl_command_spec *spec);
 
+/* The one owner-authority leaf `z23 mcp serve --hotswap-probe` lets z23_run
+ * run: dev.hotswap.probe, while it stays exactly what it is today, a
+ * synchronous dev-layer read of read risk under owner authority. Probe is
+ * the only owner leaf admitted because it is verify-only: its so_path form
+ * seals the module and runs the self-test without any registry commit, and
+ * its source forms first build the module under build/ (and the shared dev
+ * artifact cache), then take that same path. The match is the whole path:
+ * never a prefix, never the dev.hotswap family, never dev.hotswap.apply,
+ * which forwards to the resident node. A leaf reclassified away from that
+ * shape is no longer this exception and falls back to mcp_policy_allows. */
+bool mcp_policy_hotswap_probe(const struct zcl_command_spec *spec);
+
 #ifdef __cplusplus
 }
 #endif

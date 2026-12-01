@@ -355,6 +355,25 @@ bool mcp_policy_wallet_read(const struct zcl_command_spec *spec)
            spec->authority != ZCL_COMMAND_AUTH_OWNER;
 }
 
+bool mcp_policy_hotswap_probe(const struct zcl_command_spec *spec)
+{
+    /* Every field the dev.def row declares today, so a reclassified leaf
+     * (a mutation, a wallet or core-recovery risk, another authority or
+     * layer) is no longer this exception and falls back to the plain
+     * policy. Why probe and nothing else: it is the one owner leaf that is
+     * verify-only. Its so_path form seals the module into a memfd and
+     * hotswap_module_publish returns before the registry commit; its
+     * source forms build under build/ and the shared dev artifact cache,
+     * then take that same path. dev.hotswap.apply forwards to the resident
+     * node and is never admitted here. */
+    return spec && spec->path && strcmp(spec->path, "dev.hotswap.probe") == 0 &&
+           spec->mode == ZCL_COMMAND_MODE_SYNC &&
+           spec->effect == ZCL_COMMAND_EFFECT_READ &&
+           spec->risk == ZCL_COMMAND_RISK_READ &&
+           spec->layer == ZCL_COMMAND_LAYER_DEV &&
+           spec->authority == ZCL_COMMAND_AUTH_OWNER;
+}
+
 bool mcp_policy_allows(const struct zcl_command_spec *spec,
                        const struct zcl_command_registry *registry,
                        const struct json_value *input,
@@ -377,6 +396,24 @@ bool mcp_policy_allows(const struct zcl_command_spec *spec,
         if (spec->risk == ZCL_COMMAND_RISK_CORE_RECOVERY)
             return refuse(why, "READ_REFUSED_CORE_RECOVERY",
                           "core-recovery commands are not available here", spec);
+        /* The named exception, before the owner-authority refusal: probe is
+         * the one owner leaf an opt-in admits, and only on a server started
+         * with --hotswap-probe (mcp_policy_hotswap_probe says why it is the
+         * only one). Here the switch is off, so the code stays the plain
+         * owner-authority refusal; the body names the switch and states the
+         * write set exactly, because for an operator this text is the
+         * confinement promise behind the opt-in. */
+        if (mcp_policy_hotswap_probe(spec))
+            return refuse(why, "READ_REFUSED_OWNER_AUTHORITY",
+                          "dev.hotswap.probe is verify-only: so_path writes "
+                          "nothing to disk; a source form builds under "
+                          "build/ and the dev artifact cache "
+                          "(${ZCL_DEV_ARTIFACT_CACHE:-~/.cache/zclassic23/"
+                          "dev-artifacts}/hotswap-v1/); either way it "
+                          "dlopens the module, runs its self-test and "
+                          "commits nothing to the resident node; the owner "
+                          "can start the server with --hotswap-probe to "
+                          "allow it", spec);
         if (spec->authority == ZCL_COMMAND_AUTH_OWNER)
             return refuse(why, "READ_REFUSED_OWNER_AUTHORITY",
                           "owner-authority commands are not available here", spec);

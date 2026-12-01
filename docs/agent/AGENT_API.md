@@ -94,7 +94,7 @@ keep native operator logic typed and covered by focused tests.
 
 ## Local MCP adapter
 
-`z23 mcp serve [--datadir=<absolute app-data directory>] [--checkout=<absolute git toplevel>] [--fleet-writes] [--wallet-reads]` is a local stdio MCP server
+`z23 mcp serve [--datadir=<absolute app-data directory>] [--checkout=<absolute git toplevel>] [--fleet-writes] [--wallet-reads] [--hotswap-probe]` is a local stdio MCP server
 for agent harnesses that launch their own tools (Claude Code, Codex). It
 speaks newline-delimited JSON-RPC on stdin/stdout, handles one request at a
 time and logs to stderr only. General tools are `z23_search`, `z23_describe`,
@@ -166,6 +166,22 @@ For current manuals, use `z23_run` with `path: "discover.docs"` and a
   `--checkout` admits neither. Anything else is refused with
   `FLEET_WRITE_PATH_REFUSED`; offer or fetch other paths with the native
   `z23 fleet bundle` command line.
+- `--hotswap-probe` (off by default) lets `z23_run` run `dev.hotswap.probe`,
+  the one owner-authority leaf that is verify-only. Its write set is exact:
+  the `so_path` form writes nothing to disk (the module is sealed into a
+  memfd and dlopened from there); the `source_tu` and `source` forms first
+  build the module under `build/` (`build/hotswap/` and
+  `build/hotswap-fast/`) and in the dev artifact cache
+  (`${ZCL_DEV_ARTIFACT_CACHE:-~/.cache/zclassic23/dev-artifacts}/hotswap-v1/`),
+  which is outside the checkout. Either way nothing is written to the source
+  tree, the datadir or the resident node: it dlopens the module,
+  ABI-validates it, runs its self-test and commits nothing. The match is
+  the whole path: `dev.hotswap.apply` and every other owner-authority leaf
+  stay refused, with or without the flag. Without it the probe's refusal
+  (`READ_REFUSED_OWNER_AUTHORITY`) names the switch, says the leaf is
+  verify-only and states this same write set, so an agent can tell its
+  operator exactly what to enable. It needs `--checkout` like every `dev.*`
+  leaf, and a dev build (`z23-dev`); the native CLI is unchanged.
 - `select` on `z23_run` and `z23_code` (1 to 8 dot paths: object keys,
   decimal indexes and `*` for every array element, for example
   `data.posts.*.text`) returns `{"ok","status","select":{path:value}}` with
@@ -190,6 +206,7 @@ For current manuals, use `z23_run` with `path: "discover.docs"` and a
 <!-- claim: symbol-present READ_REFUSED_WALLET_DATA tools/mcp/mcp_policy.c # opt-in wallet reads -->
 <!-- claim: symbol-present FLEET_WRITE_PATH_REFUSED tools/mcp/mcp_policy.c # bounded fleet write paths -->
 <!-- claim: symbol-present NOT_INITIALIZED tools/mcp/mcp_serve.c # initialize before tools -->
+<!-- claim: symbol-present READ_REFUSED_OWNER_AUTHORITY tools/mcp/mcp_policy.c # the default dev.hotswap.probe refusal, which names the opt-in switch -->
 
 Codex (`~/.codex/config.toml`):
 
