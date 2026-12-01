@@ -6,6 +6,7 @@
  * ZCL_LAND_REMOTE_XPORT by a stub that logs argv (tab separated) and copies
  * the bundle into a local inbox. No network is touched. */
 
+#include "test/fixture_environment.h"
 #include "test/test_core.h"
 #include "test/test_dev_land_remote_rig.h"
 
@@ -22,6 +23,7 @@
 #include "zsha256/zsha256.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -607,6 +609,197 @@ _test_next:;
     return failures;
 }
 
+/* The proof-compile-changed gate runs through make. When make stops in a
+ * prerequisite (the 2026-12-01 tor-ready refusal) the refusal must name that
+ * target and carry the line that explains it, never the gate's canned compile
+ * hint; when make's last verdict names the gate itself, or there is none,
+ * today's message stands byte for byte. The lane's make is a script first on
+ * PATH that prints build/precheck-out and exits 2 (a real make stopped in a
+ * prerequisite never reaches the gate's recipe). The gate's target line goes into
+ * the tracked lane Makefile, so every case sends with --commit (the route a
+ * dirty tree has) and _test_next puts the file back. */
+#define DLT_PC_MAKE                                                           \
+    "#!/bin/sh\n"                                                            \
+    "if [ \"$1\" = proof-compile-changed ]; then cat build/precheck-out; "    \
+    "exit 2; fi\n"                                                           \
+    "echo \"fake make: unexpected target $*\" >&2; exit 127\n"
+
+/* Today's refusal of proof-compile-changed, pinned. The wire message is
+ * error.message (192 bytes), so the hint has always ended at "ab". */
+#define DLT_PC_OWN_MSG                                                        \
+    "precheck gate proof-compile-changed failed (exit 2); fix and resubmit: " \
+    "a changed C source fails the land proof bundle's strict compile "       \
+    "(-O1 -D_FORTIFY_SOURCE=2 -Werror); fix the diagnostic ab"
+
+/* The explaining line of the incident, verbatim (245 bytes; its paths are
+ * the repository's own). With the verdict it exceeds error.evidence (256
+ * bytes), so the evidence carries this line whole and the verdict, already
+ * in the message and data.make_stopped_at, is left out. */
+#define DLT_PC_WARN                                                              \
+    "tor-ready: WARN (best-effort probe; judged by check-tor-provenance) "       \
+    "vendor/tor has a provenance manifest that does not match its archives "     \
+    "here -- run 'make check-tor-provenance' for the exact mismatch, or "        \
+    "'make tor-full' to rebuild intentionally"
+
+/* A lane whose only gate that can fail is proof-compile-changed, run by
+ * DLT_PC_MAKE; `out` receives the fixture path make prints. PATH is saved
+ * into `path` for the _test_next restore. */
+static bool dlt_pc_make_rig(const struct dlt_rig *r, struct fixture_env *path,
+                            char fakebin[900], char out[900])
+{
+    char dir[900];
+    (void)snprintf(dir, sizeof dir, "%s/build/precheck-fail", r->sender);
+    (void)remove(dir);
+    (void)snprintf(dir, sizeof dir, "%s/build/bin", r->sender);
+    (void)mkdir(dir, 0755);
+    (void)snprintf(dir, sizeof dir, "%s/build/test-obj", r->sender);
+    (void)mkdir(dir, 0755);
+    (void)snprintf(dir, sizeof dir, "%s/build/test-obj/epochs", r->sender);
+    (void)mkdir(dir, 0755);
+    (void)snprintf(out, 900, "%s/build/precheck-out", r->sender);
+    (void)snprintf(dir, sizeof dir, "%s/build/bin/z23-lint", r->sender);
+    if (!dlt_write(dir, DLT_PC_LINT, 0755))
+        return false;
+    (void)snprintf(dir, sizeof dir, "%s/Makefile", r->sender);
+    if (!dlt_write(dir, "proof-compile-changed:\n\t@true\n", 0644))
+        return false;
+    (void)snprintf(fakebin, 900, "%s/build/fakebin", r->sender);
+    if (mkdir(fakebin, 0755) != 0 && errno != EEXIST)
+        return false;
+    (void)snprintf(dir, sizeof dir, "%s/make", fakebin);
+    if (!dlt_write(dir, DLT_PC_MAKE, 0755) || !fixture_env_save(path, "PATH") ||
+        !fixture_path_prepend(fakebin)) {
+        (void)fixture_env_restore(path);
+        return false;
+    }
+    zcl_dev_land_precheck_test_force(true);
+    return true;
+}
+
+static int dlt_precheck_make_stop_cases(const struct dlt_rig *rig)
+{
+    int failures = 0;
+    struct dlt_call call;
+    struct fixture_env path = {0};
+    char fakebin[900], out[900];
+    TEST("land.send: make stopping in a prerequisite names that target and "
+         "its explaining line, not the gate's compile hint") {
+        ASSERT(dlt_pc_make_rig(rig, &path, fakebin, out));
+        ASSERT(dlt_write(out, DLT_PC_WARN "\n"
+            "make: *** [Makefile:2680: tor-ready] Error 1\n", 0644));
+        dlt_send_x(&call, rig, "HEAD", NULL, true);
+        ASSERT(dlt_refused(&call, "PRECHECK_FAILED"));
+        /* 181 bytes: the 191-byte wire room ends inside "provenance", so the
+         * cut backs up to the boundary after "has a". */
+        ASSERT_STR_EQ(call.reply.error.message,
+            "precheck gate proof-compile-changed failed (exit 2); make stopped at "
+            "tor-ready, not the gate: tor-ready: WARN (best-effort probe; judged by "
+            "check-tor-provenance) vendor/tor has a...");
+        ASSERT_STR_EQ(call.reply.error.evidence, DLT_PC_WARN "\n");
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "gate")),
+                      "proof-compile-changed");
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "make_stopped_at")),
+                      "tor-ready");
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "make_stop_line")),
+                      DLT_PC_WARN);
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "hint")),
+                      "make stopped at tor-ready, not the gate");
+        dlt_end(&call);
+        PASS();
+    }
+    TEST("land.send: make's own verdict on the gate keeps today's message") {
+        ASSERT(dlt_pc_make_rig(rig, &path, fakebin, out));
+        ASSERT(dlt_write(out, "proof-compile-changed: strict compile of 3 files\n"
+                              "make: *** [Makefile:18625: proof-compile-changed] Error 1\n",
+                         0644));
+        dlt_send_x(&call, rig, "HEAD", NULL, true);
+        ASSERT(dlt_refused(&call, "PRECHECK_FAILED"));
+        ASSERT_STR_EQ(call.reply.error.message, DLT_PC_OWN_MSG);
+        ASSERT_STR_EQ(call.reply.error.evidence,
+                      "proof-compile-changed: strict compile of 3 files\n"
+                      "make: *** [Makefile:18625: proof-compile-changed] Error 1\n");
+        ASSERT(!json_get(&call.reply.data, "make_stopped_at"));
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "hint")),
+                      "a changed C source fails the land proof bundle's strict compile "
+                      "(-O1 -D_FORTIFY_SOURCE=2 -Werror); fix the diagnostic above; "
+                      "reproduce: make proof-compile-changed");
+        dlt_end(&call);
+        PASS();
+    }
+    TEST("land.send: a sub-make's verdict before the gate's own keeps today's "
+         "message") {
+        ASSERT(dlt_pc_make_rig(rig, &path, fakebin, out));
+        ASSERT(dlt_write(out, "make[1]: *** [Makefile:5: compile-one] Error 1\n"
+                              "make: *** [Makefile:18625: proof-compile-changed] Error 2\n",
+                         0644));
+        dlt_send_x(&call, rig, "HEAD", NULL, true);
+        ASSERT(dlt_refused(&call, "PRECHECK_FAILED"));
+        ASSERT_STR_EQ(call.reply.error.message, DLT_PC_OWN_MSG);
+        ASSERT(!json_get(&call.reply.data, "make_stopped_at"));
+        dlt_end(&call);
+        PASS();
+    }
+    TEST("land.send: a sub-make verdict names its target") {
+        ASSERT(dlt_pc_make_rig(rig, &path, fakebin, out));
+        ASSERT(dlt_write(out, "vendor-prepare: fetching archives\n"
+                              "make[1]: *** [Makefile:42: vendor-prepare] Error 1\n",
+                         0644));
+        dlt_send_x(&call, rig, "HEAD", NULL, true);
+        ASSERT(dlt_refused(&call, "PRECHECK_FAILED"));
+        ASSERT_STR_EQ(call.reply.error.message,
+            "precheck gate proof-compile-changed failed (exit 2); make stopped at "
+            "vendor-prepare, not the gate: vendor-prepare: fetching archives");
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "make_stopped_at")),
+                      "vendor-prepare");
+        ASSERT_STR_EQ(call.reply.error.evidence,
+                      "vendor-prepare: fetching archives\n"
+                      "make[1]: *** [Makefile:42: vendor-prepare] Error 1\n");
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "make_stop_line")),
+                      "vendor-prepare: fetching archives");
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "hint")),
+                      "make stopped at vendor-prepare, not the gate");
+        dlt_end(&call);
+        PASS();
+    }
+    TEST("land.send: a gate output without a make verdict keeps today's message") {
+        ASSERT(dlt_pc_make_rig(rig, &path, fakebin, out));
+        ASSERT(dlt_write(out, "gate proof-compile-changed failed\n", 0644));
+        dlt_send_x(&call, rig, "HEAD", NULL, true);
+        ASSERT(dlt_refused(&call, "PRECHECK_FAILED"));
+        ASSERT_STR_EQ(call.reply.error.message, DLT_PC_OWN_MSG);
+        ASSERT_STR_EQ(call.reply.error.evidence, "gate proof-compile-changed failed\n");
+        ASSERT(!json_get(&call.reply.data, "make_stopped_at"));
+        dlt_end(&call);
+        PASS();
+    }
+    TEST("land.send: with two make verdicts the last one is make's") {
+        ASSERT(dlt_pc_make_rig(rig, &path, fakebin, out));
+        ASSERT(dlt_write(out, "first: oops\n"
+                              "make[1]: *** [Makefile:5: sub-target] Error 1\n"
+                              "second: the real one\n"
+                              "make[2]: *** [Makefile:9: tor-ready] Error 1\n", 0644));
+        dlt_send_x(&call, rig, "HEAD", NULL, true);
+        ASSERT(dlt_refused(&call, "PRECHECK_FAILED"));
+        ASSERT_STR_EQ(call.reply.error.message,
+            "precheck gate proof-compile-changed failed (exit 2); make stopped at "
+            "tor-ready, not the gate: second: the real one");
+        ASSERT_STR_EQ(json_get_str(json_get(&call.reply.data, "make_stopped_at")),
+                      "tor-ready");
+        ASSERT_STR_EQ(call.reply.error.evidence,
+                      "second: the real one\n"
+                      "make[2]: *** [Makefile:9: tor-ready] Error 1\n");
+        ASSERT(!strstr(call.reply.error.message, "sub-target"));
+        dlt_end(&call);
+        PASS();
+    }
+_test_next:
+    /* The lane Makefile is tracked (the rig commits "all:"): put it back. */
+    (void)DLT_GIT(NULL, 0, rig->sender, "checkout", "--quiet", "--", "Makefile");
+    (void)fixture_env_restore(&path);
+    zcl_dev_land_precheck_test_force(false);
+    return failures;
+}
+
 static int dlt_relay_cases(void)
 {
     int failures = 0;
@@ -700,6 +893,7 @@ static int dlt_relay_cases(void)
         PASS();
     }
     failures += dlt_precheck_failure_cases(&rig);
+    failures += dlt_precheck_make_stop_cases(&rig);
     TEST("land.send: serialized non-JSON refusal retains raw diagnostics") {
         ASSERT_EQ(setenv("ZCL_DLT_RELAY_MODE", "raw", 1), 0);
         dlt_send(&call, &rig, NULL);

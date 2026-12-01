@@ -892,10 +892,199 @@ static bool pc_windows_diagnostic(const struct pc_run *r, const char *gate,
     return true;
 }
 
+/* ── make's verdict ─────────────────────────────────────────────────────── */
+
+struct pc_make_stop {
+    const char *target, *why, *verdict;   /* into the gate's output */
+    size_t target_len, why_len, verdict_len;
+};
+
+/* A line fit to quote: printable ASCII or a tab, and whole UTF-8. Colour
+ * escapes, a progress '\r' or binary stay in the retained capture. */
+static bool pc_line_plain(const char *line, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (((unsigned char)line[i] < 32 && line[i] != '\t') ||
+            (unsigned char)line[i] == 127)
+            return false;
+    return zutf8_validate_n(line, len);
+}
+
+/* "make[N]: *** [" at the start of `line`: the offset of what follows, or 0. */
+static size_t pc_make_verdict_head(const char *line, size_t len)
+{
+    size_t digits;
+    if (len < 4 || strncmp(line, "make", 4))
+        return 0;
+    if (line[4] != '[')
+        return 4;
+    digits = strspn(line + 5, "0123456789");
+    return digits && line[5 + digits] == ']' ? 5 + digits + 1 : 0;
+}
+
+/* "MAKEFILE:LINE: TARGET", or the bare TARGET of make before 4.1: the
+ * target within [p, close). */
+static void pc_make_target(const char *line, size_t p, size_t close,
+                           const char **target, size_t *target_len)
+{
+    *target = line + p;
+    *target_len = close - p;
+    for (size_t q = p; q + 1 < close; q++) {
+        if (line[q] != ':' || line[q + 1] != ' ')
+            continue;
+        size_t r = q;
+        while (r > p && line[r - 1] >= '0' && line[r - 1] <= '9')
+            r--;
+        if (r < q && r > p + 1 && line[r - 1] == ':') {
+            *target = line + q + 2;
+            *target_len = close - q - 2;
+        }
+        break;
+    }
+}
+
+/* "make[N]: *** [MAKEFILE:LINE: ]TARGET] Error N": make's verdict on TARGET,
+ * the line it ends with when it stops. */
+static bool pc_make_verdict(const char *line, size_t len,
+                            const char **target, size_t *target_len)
+{
+    static const char head[] = ": *** [", tail[] = "] Error ";
+    size_t p = pc_make_verdict_head(line, len), close;
+    if (!p || p + sizeof head > len || strncmp(line + p, head, sizeof head - 1))
+        return false;
+    p += sizeof head - 1;
+    close = len;
+    while (close > p && line[close - 1] >= '0' && line[close - 1] <= '9')
+        close--;
+    if (close == len || close < p + sizeof tail ||
+        memcmp(line + close - (sizeof tail - 1), tail, sizeof tail - 1))
+        return false;
+    pc_make_target(line, p, close - (sizeof tail - 1), target, target_len);
+    return *target_len > 0;
+}
+
+/* The last verdict in `out`, with the last non-empty line before it. */
+static bool pc_last_verdict(const char *out, struct pc_make_stop *stop)
+{
+    const char *line = out, *prev = NULL;
+    size_t prev_len = 0;
+    bool found = false;
+    for (;;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line), target_len;
+        const char *target;
+        if (len && line[len - 1] == '\r')
+            len--;
+        if (pc_make_verdict(line, len, &target, &target_len)) {
+            found = true;
+            *stop = (struct pc_make_stop){target, prev, line, target_len,
+                                          prev_len, len};
+        }
+        if (len) {
+            prev = line;
+            prev_len = len;
+        }
+        if (!end)
+            return found;
+        line = end + 1;
+    }
+}
+
+/* make's last verdict in a whole plain capture, when it names a target other
+ * than `gate`: make stopped before the gate's own recipe ran, so the gate's
+ * hint cannot be the reason. False without a verdict, for a verdict on the
+ * gate itself, or for a capture that is not whole. */
+static bool pc_make_stopped(const struct pc_run *r, const char *gate,
+                            struct pc_make_stop *stop)
+{
+    struct pc_make_stop last = {0};
+    if (!pc_plain_capture(r) || !pc_last_verdict(r->out, &last))
+        return false;
+    size_t gate_len = strlen(gate);
+    if (last.target_len == gate_len && memcmp(last.target, gate, gate_len) == 0)
+        return false;
+    if (!pc_line_plain(last.target, last.target_len))
+        return false;
+    if (last.why && !pc_line_plain(last.why, last.why_len)) {
+        last.why = NULL;
+        last.why_len = 0;
+    }
+    *stop = last;
+    return true;
+}
+
+/* The longest prefix of `s` that fits `room` and ends at a word boundary; a
+ * line with no boundary in reach is cut where `room` ends. The caller marks
+ * the cut. */
+static size_t pc_word_cut(const char *s, size_t len, size_t room)
+{
+    size_t k = room < len ? room : len;
+    while (k > 0 && k < len && s[k] != ' ')
+        k--;
+    while (k > 0 && s[k - 1] == ' ')
+        k--;
+    return k ? k : room;
+}
+
+/* buf += the line at s and a newline, within cap (NUL included). A line too
+ * long is cut at a word boundary and marked "..." when `cut`, else left out
+ * whole: never mid-token unmarked. */
+static void pc_append_line(char *buf, size_t cap, const char *s, size_t len,
+                           bool cut)
+{
+    size_t used = strlen(buf), room = cap > used + 2 ? cap - used - 2 : 0;
+    if (len > room && (!cut || room < 4))
+        return;
+    size_t k = len <= room ? len : pc_word_cut(s, len, room - 3);
+    memcpy(buf + used, s, k);
+    used += k;
+    if (k < len)
+        memcpy(buf + used, "...\n", 5);
+    else {
+        buf[used] = '\n';
+        buf[used + 1] = 0;
+    }
+}
+
+/* "precheck gate G failed (exit N); make stopped at T, not the gate: WHY".
+ * Composed for the wire: error.message is 192 bytes, so a WHY that does not
+ * fit ends at a word boundary with "..." -- the whole line is in the
+ * evidence and in data.make_stop_line. */
+static void pc_make_stop_message(char *msg, size_t cap, size_t wire,
+                                 const char *gate, int rc,
+                                 const struct pc_make_stop *stop)
+{
+    size_t used = (size_t)snprintf(msg, cap,
+        "precheck gate %s failed (exit %d); make stopped at %.*s, not the gate",
+        gate, rc, (int)stop->target_len, stop->target);
+    if (used < cap && stop->why)
+        (void)snprintf(msg + used, cap - used, ": %.*s",
+                       (int)stop->why_len, stop->why);
+    used = strlen(msg);
+    if (used > wire) {
+        size_t k = pc_word_cut(msg, used, wire - 3);
+        memcpy(msg + k, "...", 4);
+    }
+}
+
+/* data[key] = the n bytes at s, copied whatever their length. */
+static void pc_push_span(struct zcl_command_reply *reply, const char *key,
+                         const char *s, size_t n)
+{
+    char *text = zcl_malloc(n + 1, "dev_land_precheck.span");
+    if (!text)
+        return;
+    memcpy(text, s, n);
+    text[n] = 0;
+    (void)json_push_kv_str(&reply->data, key, text);
+    free(text);
+}
+
 static void pc_gate_failed(struct pc_run *r, const char *gate, int rc,
                            struct zcl_command_reply *reply)
 {
-    char ev[PC_EVIDENCE_CAP], msg[512];
+    char ev[PC_EVIDENCE_CAP], msg[512], hint_stop[512];
+    struct pc_make_stop stop;
     const char *hint = "fix and resubmit";
     for (size_t i = 0; i < sizeof(k_pc_hints) / sizeof(k_pc_hints[0]); i++)
         if (strcmp(k_pc_hints[i].gate, gate) == 0)
@@ -912,10 +1101,38 @@ static void pc_gate_failed(struct pc_run *r, const char *gate, int rc,
     if (!pc_windows_diagnostic(r, gate, ev, sizeof(reply->error.evidence)))
         pc_head_lines(r->out, ev, sizeof(ev));
     pc_failure_facts(r, gate, reply, false);
-    (void)snprintf(msg, sizeof(msg),
-                   "precheck gate %s failed (exit %d); fix and resubmit: %s",
-                   gate, rc, hint);
     (void)json_push_kv_str(&reply->data, "gate", gate);
+    if (pc_make_stopped(r, gate, &stop)) {
+        pc_make_stop_message(msg, sizeof(msg), sizeof(reply->error.message) - 1,
+                             gate, rc, &stop);
+        /* Focused evidence, like the Windows diagnostic and within the same
+         * wire cap: the line that explains the stop (cut and marked when it
+         * alone is too long), then make's verdict when it fits whole. */
+        ev[0] = 0;
+        if (stop.why)
+            pc_append_line(ev, sizeof(reply->error.evidence), stop.why,
+                           stop.why_len, true);
+        pc_append_line(ev, sizeof(reply->error.evidence), stop.verdict,
+                       stop.verdict_len, false);
+        pc_push_span(reply, "make_stopped_at", stop.target, stop.target_len);
+        if (stop.why)
+            pc_push_span(reply, "make_stop_line", stop.why, stop.why_len);
+        int hn = snprintf(hint_stop, sizeof(hint_stop),
+                          "make stopped at %.*s, not the gate",
+                          (int)stop.target_len, stop.target);
+        if (hn > 0 && (size_t)hn >= sizeof(hint_stop)) {
+            /* A target too long for the hint is cut at a word boundary and
+             * marked like the message: never mid-token without one. */
+            size_t used = strlen(hint_stop);
+            size_t k = pc_word_cut(hint_stop, used, used - 3);
+            memcpy(hint_stop + k, "...", 4);
+        }
+        hint = hint_stop;
+    } else {
+        (void)snprintf(msg, sizeof(msg),
+                       "precheck gate %s failed (exit %d); fix and resubmit: %s",
+                       gate, rc, hint);
+    }
     (void)json_push_kv_str(&reply->data, "hint", hint);
     pc_push_names(reply, "precheck_skipped", r->skipped, r->nskipped);
     pc_push_unproven(r, reply);
