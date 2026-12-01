@@ -2,7 +2,16 @@
 
 # Ironwood experimental testnet
 
-**Public launch is on hold.** Use disposable wallets and separate data directories for this private rehearsal. Keep RPC on loopback. Record the exact source, executable checksum and test results.
+**Public launch is on hold.** Use disposable wallets, separate data directories and loopback RPC for rehearsal.
+
+## Prepare, launch and rejoin
+
+1. **Prepare offline.** Record the landed build, signed carrier and seed package, network identity, rule revisions and fork parent (mainnet height and hash). Rehearse inherited balances, cross-network replay rejection, faucet funding and wallet confirmation from a clean installation. Keep the results with that exact release.
+2. **Start a new public trial.** At launch, compare the chosen recent parent on independent nodes. If the parent changes, qualify the inherited state at the new hash. Publish the pinned configuration and start one qualified seed at a time. Check discovery and a confirmed faucet payment from a separate network before announcing availability.
+3. **Restart the trial.** Reopen the same profile and data directory. Verify the saved network identity and fork parent, then check the tip against a peer at a common height. A new fork parent creates a new network generation.
+4. **Join a running trial.** A future **Ironwood testnet** setting in zclassicd or a wallet should select the published generation and its separate node and wallet stores. Switching back should reopen the original mainnet wallet.
+
+The commands below exercise the private profile.
 
 ## Prepare and identify the release
 
