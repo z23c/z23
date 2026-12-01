@@ -261,7 +261,7 @@ page changing with it.
 port_interfaces: 13
 persistence_adapters: 14
 condition_registrations: 55
-command_bundles: 38
+command_bundles: 39
 command_roots: 16
 dumpstate_subsystems: 169
 app_shape_folders: 7

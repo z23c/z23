@@ -326,7 +326,10 @@ bool mcp_policy_app_personalize(const struct zcl_command_spec *spec)
 
 /* Read leaves that return wallet amounts without declaring the wallet
  * request capability: the metaverse custody reports and the agent grant and
- * spend telemetry and the store purchase history. */
+ * spend telemetry and the store purchase history. A leaf that reports no
+ * wallet amount stays OFF this list and runs under the default `true` of
+ * mcp_policy_allows: ops.telemetry.mcp.* reads only the local MCP server's
+ * own request log (method, tool, latency, refusal code). */
 bool mcp_policy_wallet_data(const struct zcl_command_spec *spec)
 {
     static const char *const leaves[] = {

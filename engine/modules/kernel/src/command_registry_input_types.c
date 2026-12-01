@@ -1340,7 +1340,7 @@ static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
         (!strcmp(spec->path, "dev.index.ingest") && !strcmp(key, "mail-history"))) {
         out->type = JSON_BOOL; return true;
     }
-    return false;
+    return command_registry_mcp_telemetry_descriptor(spec, key, out);
 }
 
 static bool cr_exact64_field(const struct zcl_command_spec *spec, const char *key)

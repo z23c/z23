@@ -60,6 +60,13 @@ bool command_registry_input_type_why(const char *key,
                                      const struct json_value *value, char *why,
                                      size_t why_size);
 
+/* ── command_registry_mcp_telemetry_input.c ───────────────────────────
+ * Leaf-scoped types for the ops.telemetry.mcp.* keys; the last arm of
+ * cr_leaf_special_descriptor's chain in command_registry_input_types.c. */
+bool command_registry_mcp_telemetry_descriptor(
+    const struct zcl_command_spec *spec, const char *key,
+    struct zcl_command_input_descriptor *out);
+
 /* ── command_registry_input_validate.c ──────────────────────────────── */
 const char *command_registry_required_discovery_key(const char *path);
 bool command_registry_input_required_discovery(

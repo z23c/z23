@@ -360,6 +360,9 @@ static const struct row g_rows[] = {
 #define ZCL_DEF_FILE "engine/composition/commands/telemetry/agents.def"
 #include "../engine/composition/commands/telemetry/agents.def"
 #undef ZCL_DEF_FILE
+#define ZCL_DEF_FILE "engine/composition/commands/telemetry/mcp.def"
+#include "../engine/composition/commands/telemetry/mcp.def"
+#undef ZCL_DEF_FILE
 #define ZCL_DEF_FILE "engine/composition/commands/telemetry/zcode.def"
 #include "../engine/composition/commands/telemetry/zcode.def"
 #undef ZCL_DEF_FILE

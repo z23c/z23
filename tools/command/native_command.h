@@ -1629,6 +1629,13 @@ bool zcl_native_dev_train_cli_input(const char *const *words,
  * platform/modules/util/include/util/telemetry/agents_fields.def. Bound by
  * engine/composition/commands/telemetry/agents.def. */
 
+/* ── ops.telemetry.mcp.* — the local MCP server's own request log
+ * (tools/command/native_telemetry_mcp_command.c). Both leaves read the
+ * JSONL day files tools/mcp/mcp_telemetry.c writes under
+ * <datadir>/mcp/telemetry; a summary field is named only here and a record
+ * field only in the writer. Bound by
+ * engine/composition/commands/telemetry/mcp.def. */
+
 /* ── ops.telemetry.zcode.* — the zcode telemetry domain
  * (tools/command/native_telemetry_zcode_command.c). Picks the typed zcode
  * snapshot and a view and hands both to telemetry_render(); it names no

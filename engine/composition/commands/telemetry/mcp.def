@@ -1,0 +1,78 @@
+/* The `ops.telemetry.mcp` branch. Owned by the MCP telemetry lane.
+ *
+ * Both leaves read the per-call records `z23 mcp serve` appends to
+ * <datadir>/mcp/telemetry/<YYYY-MM-DD>.jsonl (tools/mcp/mcp_telemetry.c):
+ * one JSON object per handled request — method, tool, ok, elapsed_us,
+ * reply_bytes, budget_bytes, truncated and the typed refusal code. They open
+ * files only: no node, no RPC, no checkout. `summary` folds a range of days
+ * into counts and nearest-rank percentiles; `calls` returns the newest raw
+ * records of one day, newest first, as many as fit the reply budget.
+ *
+ * This is NOT a typed telemetry domain (no agents_fields-style table, no
+ * health verdict): it is a file the local server writes about itself, so it
+ * sits beside the domains rather than registering in the ontology scan.
+ *
+ * SCOPE: a server writes under its own resolved datadir, so a process aimed
+ * at another datadir sees nothing. The writer makes mcp/telemetry under an
+ * existing datadir and never the datadir itself: a server started on a
+ * datadir that does not exist yet writes nothing and leaves it absent.
+ * writer_failures is the writer's count of records it could not append —
+ * live from the serving process, otherwise the count it mirrored into the
+ * directory. Nothing here holds a wallet amount, so neither leaf is on the
+ * MCP wallet-data withhold list.
+ *
+ * LATENCY_FAST, COST_LOW: a day file is a few hundred bytes per call and the
+ * summary range is capped at 31 days, so the read is bounded by the range.
+ * LIST budget (8192): `calls` stops adding records when the next would not
+ * fit and says so (truncated, remaining). */
+
+ZCL_COMMAND_BRANCH("ops.telemetry.mcp", "ops.telemetry",
+                   "What the local MCP server was asked and answered",
+                   ZCL_COMMAND_LAYER_OPS)
+
+ZCL_COMMAND_READY_READ(
+    "ops.telemetry.mcp.summary", "ops.telemetry.mcp", "",
+    "Counts and latency of one MCP server's handled requests",
+    "Read at call time from the day files under <datadir>/mcp/telemetry: "
+    "requests handled, errors, policy or budget refusals, truncated "
+    "replies, unreadable lines, writer_failures, nearest-rank p50/p95/max "
+    "elapsed_us over the handled requests, reply_bytes total and max, and "
+    "counts per tool, per method and per refusal code (names past the 24th "
+    "fold into \"(other)\"). from and to are YYYY-MM-DD days, inclusive, "
+    "default today, at most 31 days; BAD_DAY and BAD_RANGE name a bad window. "
+    "No node is consulted.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "telemetry,mcp,summary,calls,refusals,latency,local",
+    "zcl.telemetry_mcp_summary.input.v1", "zcl.telemetry_mcp_summary.v1",
+    "from,to", "",
+    "z23 ops telemetry mcp summary --from=2026-12-01 --to=2026-12-01",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE,
+    zcl_native_handle_ops_telemetry_mcp_summary)
+
+ZCL_COMMAND_READY_READ(
+    "ops.telemetry.mcp.calls", "ops.telemetry.mcp", "",
+    "The newest raw MCP request records of one day",
+    "Read at call time from one day file under <datadir>/mcp/telemetry: the "
+    "records exactly as the server wrote them, newest first, each with its "
+    "1-based `line` in that file. day is YYYY-MM-DD (default today); tool "
+    "keeps only tools/call records of that tool; ok keeps only records whose "
+    "ok equals it; limit (1..500, default 50) caps the count; before_line "
+    "keeps only lines before it, so a cut page resumes with the line of its "
+    "last record. The page stops early when the next record would not fit "
+    "the reply: truncated is then true and remaining counts what was left. "
+    "BAD_DAY names a bad day.",
+    ZCL_COMMAND_LIST_BUDGET,
+    "telemetry,mcp,calls,records,tool,refusals,local",
+    "zcl.telemetry_mcp_calls.input.v1", "zcl.telemetry_mcp_calls.v1",
+    "day,limit,tool,ok,before_line", "",
+    "z23 ops telemetry mcp calls --tool=z23_run --limit=20",
+    ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_DEV_STATE_READ, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE,
+    zcl_native_handle_ops_telemetry_mcp_calls)

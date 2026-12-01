@@ -202,3 +202,57 @@ args = ["mcp", "serve", "--checkout=/abs/path/to/checkout"]
 Claude Code gets the same server from the public plugin (see
 [`.claude/plugin/README.md`](../../.claude/plugin/README.md)), or manually with
 `claude mcp add z23-local -- z23 mcp serve --checkout=/abs/path/to/checkout`.
+
+## See what the MCP server did
+
+<!-- claim: symbol-present mcp_telemetry_record tools/mcp/mcp_serve.c # one record per handled request -->
+<!-- claim: symbol-present ZCL_MCP_TELEMETRY tools/mcp/mcp_telemetry.h # env switch for the writer -->
+<!-- claim: symbol-present MCP_TELEMETRY_KEEP_DAYS tools/mcp/mcp_telemetry.h # 14-day rotation -->
+<!-- claim: symbol-present ops.telemetry.mcp.summary engine/composition/commands/telemetry/mcp.def # the summary leaf -->
+<!-- claim: symbol-present ops.telemetry.mcp.calls engine/composition/commands/telemetry/mcp.def # the raw records leaf -->
+
+`z23 mcp serve` appends one JSON line per handled request to
+`<datadir>/mcp/telemetry/<YYYY-MM-DD>.jsonl` under the datadir it serves
+(`--datadir`, else the HOME-derived default), so an agent session can be
+audited from the files rather than from the transcript. A notification writes
+nothing. Neither does a server whose datadir does not exist yet: the writer
+makes `mcp/telemetry` under an existing datadir but never the datadir, so a
+fresh HOME stays as it was until something entitled creates it.
+`ZCL_MCP_TELEMETRY=0` turns writing off for that server; reading is
+never affected. The first record of a day (at start and at each day change)
+removes day files older than 14 days.
+
+```json
+{"ts":"2026-12-01T03:43:55Z","session":"ses_doc","method":"tools/call","tool":"z23_code","ok":false,"is_error":true,"elapsed_us":4988,"reply_bytes":237,"budget_bytes":16384,"truncated":false,"refusal":"NO_CHECKOUT"}
+```
+
+`ts` is ISO-8601 UTC; `session` is the server's `ZCL_AGENT_SESSION` (empty
+when unset); `tool` appears for a tools/call request only; `ok` is false for a
+JSON-RPC error or a tool result with `isError: true`, and `is_error` is true
+for the latter only; `budget_bytes` is the text budget the call was held to
+(0 elsewhere); `truncated` says the cap cut the text;
+`refusal` is the typed code the server refused by (`NO_CHECKOUT`,
+`READ_REFUSED_WALLET_DATA`, `FRAME_TOO_LARGE`, ...) and is absent for an
+ordinary error. A failed telemetry write never fails the call: it is counted
+in `writer_failures` and logged once.
+
+- `z23 ops telemetry mcp summary [--from=<day>] [--to=<day>]` folds a window
+  (default today, at most 31 days) into `calls`, `errors`, `refusals`,
+  `truncations`, `unreadable`, `writer_failures`, nearest-rank
+  `elapsed_us.p50/p95/max`, `reply_bytes.total/max`, and counts per `tools`,
+  `methods` and `refusal_codes` (names past the 24th fold into `(other)`).
+  A bad window fails with `BAD_DAY` or `BAD_RANGE`.
+- `z23 ops telemetry mcp calls [--day=<day>] [--tool=<name>] [--ok[=false]] [--limit=<1..500>] [--before-line=<n>]`
+  returns the newest raw records of one day, newest first, each with its
+  1-based `line`; `truncated: true` with `remaining` says older matching
+  records were left out (the `limit` or the reply budget stopped the page).
+  Resume with `before_line` set to the last `line` returned.
+
+```json
+{"ok":true,"command":"ops.telemetry.mcp.summary","data":{"from":"2026-12-01","to":"2026-12-01","days":1,"calls":4,"errors":1,"refusals":1,"truncations":0,"unreadable":0,"writer_failures":0,"elapsed_us":{"p50":856,"p95":4988,"max":4988},"reply_bytes":{"total":14295,"max":9668},"tools":{"z23_code":1,"z23_describe":1},"methods":{"initialize":1,"tools/list":1,"tools/call":2},"refusal_codes":{"NO_CHECKOUT":1}}}
+```
+
+Both leaves are read leaves with no wallet data, so an agent may call them
+through `z23_run` on the same server and read its own log. A process aimed at
+another datadir sees nothing: the files live under the server's datadir.
+

@@ -244,7 +244,8 @@ HOTFORK_CAPSULE(
     "engine/modules/kernel/src/command_registry_input_validate.c",
     "engine/modules/kernel/src/command_registry_input_types.c|"
     "engine/modules/kernel/src/command_registry_input_budget.c|"
-    "engine/modules/kernel/src/command_registry_devagent_input.c",
+    "engine/modules/kernel/src/command_registry_devagent_input.c|"
+    "engine/modules/kernel/src/command_registry_mcp_telemetry_input.c",
     "command-registry-input-validation-core.v1",
     "command-registry-input-validation-core.v1",
     "command-registry-input-validation-core.v1",

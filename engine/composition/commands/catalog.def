@@ -33,5 +33,6 @@
 #include "telemetry/storage.def"
 #include "telemetry/wallet.def"
 #include "telemetry/agents.def"
+#include "telemetry/mcp.def"
 #include "telemetry/zcode.def"
 #include "telemetry/metaverse.def"

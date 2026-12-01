@@ -906,5 +906,7 @@ void zcl_native_handle_telemetry_wallet_security(const struct zcl_command_reques
 void zcl_native_handle_ops_telemetry_agents_sessions(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_telemetry_agents_grants(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_telemetry_agents_activity(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_telemetry_mcp_summary(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_ops_telemetry_mcp_calls(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_ops_telemetry_zcode_summary(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_telemetry_metaverse_properties(const struct zcl_command_request *, struct zcl_command_reply *);

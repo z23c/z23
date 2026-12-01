@@ -2,7 +2,9 @@
  *
  * `z23 mcp serve`: local stdio MCP adapter for Claude Code and Codex.
  * Newline-delimited JSON-RPC on stdin/stdout, one request at a time, no
- * threads, sleeps or polling; stderr carries logs only. Eleven tools, the
+ * threads, sleeps or polling; stderr carries logs only. Every handled
+ * request is appended as one JSON line to <datadir>/mcp/telemetry/<day>.jsonl
+ * (tools/mcp/mcp_telemetry.c; ZCL_MCP_TELEMETRY=0 turns that off). Eleven tools, the
  * same set tools/list returns: z23_search, z23_describe, z23_run (gated by
  * exact registry policy), z23_code (read leaves), apps_list, apps_open,
  * apps_keep, apps_adopt, apps_receive, apps_share and apps_personalize. */
@@ -16,6 +18,7 @@
 #include "mcp_identity.h"
 #include "mcp_policy.h"
 #include "mcp_rpc.h"
+#include "mcp_telemetry.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -1303,6 +1306,18 @@ static bool tool_authority(void *ctx, const struct mcp_tool *tool,
     return mcp_policy_allows(spec, s->cmd.registry, input, why);
 }
 
+/* Telemetry tap: the authority is the one place that knows the typed refusal
+ * code and the text budget a tools/call is held to; stash both for the one
+ * record serve_loop writes once the reply is built (tools/mcp/mcp_telemetry.c). */
+static bool tool_authority_noted(void *ctx, const struct mcp_tool *tool,
+                                 const struct json_value *args,
+                                 struct mcp_refusal *why)
+{
+    bool allowed = tool_authority(ctx, tool, args, why);
+    mcp_telemetry_note(allowed ? NULL : why->code, arg_budget(args));
+    return allowed;
+}
+
 /* ── tools ────────────────────────────────────────────────────────────── */
 
 /* scope=wiki: the whole query goes to fleet.wiki.find, which keeps the
@@ -1868,10 +1883,12 @@ static int serve_loop(const struct mcp_endpoint *ep)
 {
     struct mcp_buf frame, reply;
     int rc = 0, st;
+    int64_t started_us;
     mcp_buf_init(&frame);
     while ((st = read_frame(stdin, &frame)) != 0) {
         enum mcp_dispatch_result r = MCP_REPLY;
         mcp_buf_init(&reply);
+        started_us = platform_time_monotonic_us();
         if (st == FRAME_NUL)
             mcp_reply_error(&reply, NULL, MCP_ERR_PARSE,
                             "parse error: frame holds a raw NUL byte");
@@ -1882,6 +1899,9 @@ static int serve_loop(const struct mcp_endpoint *ep)
             r = MCP_NO_REPLY;
         else
             r = mcp_dispatch(ep, frame.p, frame.len, &reply);
+        if (r == MCP_REPLY)
+            mcp_telemetry_record(st == FRAME_OK ? frame.p : NULL, frame.len,
+                                 reply.p, reply.len, started_us);
         if (r == MCP_FATAL)
             rc = 3;
         else if (r == MCP_REPLY && !send_reply(&reply))
@@ -1919,13 +1939,14 @@ static int serve_posix(int argc, char **argv)
             s.rpc_port = ZCL_CLI_DEFAULT_RPC_PORT;
     }
     zcl_native_bridge_bind_rpc(s.datadir, s.rpc_port);
+    mcp_telemetry_attach(s.datadir);
     memset(&ep, 0, sizeof(ep));
     ep.server_name = "z23-local";
     ep.server_version = MCP_VERSION;
     ep.instructions = s.instructions;
     ep.tools = mcp_tools;
     ep.tool_count = sizeof(mcp_tools) / sizeof(mcp_tools[0]);
-    ep.authority = tool_authority;
+    ep.authority = tool_authority_noted;
     ep.call = tool_call;
     ep.ctx = &s;
     ep.max_reply_bytes = MCP_BUDGET_MAX + 1024u;
