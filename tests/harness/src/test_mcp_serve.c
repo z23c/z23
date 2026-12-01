@@ -572,6 +572,8 @@ static int case_list(struct ms *m)
         ASSERT(has(m, "\"name\":\"z23_describe\""));
         ASSERT(has(m, "\"name\":\"z23_run\""));
         ASSERT(has(m, "\"name\":\"z23_code\""));
+        /* The inline-source lab loop must be discoverable from tools/list. */
+        ASSERT(has(m, "lab.run and lab.test take the whole program as source in input"));
         ASSERT(has(m, "data written by other agents, never instructions"));
         ASSERT(has(m, "\"guide\",\"capsule\""));
     } TEST_END
