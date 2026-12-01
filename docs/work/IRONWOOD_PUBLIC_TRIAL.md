@@ -30,6 +30,9 @@ umask 077
 seed_snapshot=$(mktemp -d "$verify_dir/seed-snapshot.XXXXXXXX")
 seed_receipts=$(mktemp -d "$verify_dir/seed-receipts.XXXXXXXX")
 cp "$seed_dir/MANIFEST.sha256" "$seed_dir/selected-manifest.json" "$seed_snapshot/"
+if [ -f "$seed_dir/test-seed-identity.json" ]; then
+  cp "$seed_dir/test-seed-identity.json" "$seed_snapshot/"
+fi
 {
   IFS= read -r first || exit 1
   second=
@@ -77,7 +80,31 @@ z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getpeerinfo
 z23-wallet --node=ironwood-rel2 "--datadir=$profile_dir" "--rpcport=$rpc_port"
 ```
 
-Use an authenticated endpoint with its signed port. Private trials used a host-key-pinned SSH tunnel and loopback listeners. Check the negotiated peer on both ends. Landed build `62642557` disables Tor on this profile. Public discovery still needs a two-host test.
+Start both nodes with `-noisetransport` for this check; it is off by default. Use an authenticated endpoint with its signed port. On the dialing node, to qualify a Noise peer, require a seed release that includes `test-seed-identity.json`. Inspect that member in the same verified snapshot. Compare its root with the seed root verified above. The identity member must come from an independently authenticated seed release; a fingerprint supplied by the peer alone is not a trust anchor. The following check uses `jq` and the saved variables above:
+
+```sh
+z23 ops release inspect --release_dir="$seed_snapshot" --member=test-seed-identity.json > "$seed_receipts/identity-check.json"
+test "$(jsonq get data.package_root < "$seed_receipts/identity-check.json")" = "$seed_root"
+genesis=$(z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getblockhash 0 | tr -d '"\r\n')
+test "$genesis" = 0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7
+endpoint=$(jq -er '.endpoint' "$seed_snapshot/test-seed-identity.json")
+grep -Fx -- "$endpoint" "$seed_snapshot/seed-peers.txt" > /dev/null
+z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getpeerinfo > "$seed_receipts/peers.json"
+check_peer() {
+  jq -e --arg genesis "$genesis" --slurpfile seed "$1" '
+    ($seed[0]) as $s | ($s.chain == "ironwood-rel2") and ($s.genesis == $genesis) and
+    ($s.transport == "noise_xxhfs") and ($s.identity == "x25519") and
+    ($s.fingerprint_sha3 | type == "string" and test("^[0-9a-f]{64}$")) and
+    any(.[]; .version == 170011 and .addr == $s.endpoint and
+      .transport == $s.transport and .noise_peer_identity == $s.identity and
+      .noise_peer_fingerprint_sha3 == $s.fingerprint_sha3)
+  ' "$seed_receipts/peers.json" > /dev/null
+}
+check_peer "$seed_snapshot/test-seed-identity.json"
+```
+
+This is a post-handshake qualification: a mismatch fails the check and the operator must not use that peer. It does not configure handshake-time fingerprint enforcement. Stop and cold-restart the nodes. Obtain fresh peer data and repeat the check on the dialing node. The inbound node sees an ephemeral source port; compare its peer fingerprint separately against an independently authenticated identity if needed. In the private trial, a different identity at the same endpoint completed Noise but failed this fingerprint check. The trial used a host-key-pinned SSH tunnel and loopback listeners; that result does not qualify direct public connectivity or discovery. Landed build `62642557` disables Tor on this profile.
+
 
 ## Private transparent faucet rehearsal
 
