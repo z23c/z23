@@ -44,6 +44,19 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Opened on every host that has the flags (the serve loop that writes is
+ * POSIX only; the Windows readers keep the fstat in mt_open_regular as
+ * their whole guard). */
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+
 #define MT_TAG "mcp.telemetry"
 #define MT_LINE_MAX 2048
 #define MT_SCAN_LINE 4096
@@ -185,14 +198,69 @@ static struct {
     size_t budget;
 } g;
 
+/* Open path and keep it only as a regular file. The last component is never
+ * followed through a symlink (O_NOFOLLOW); a FIFO, socket or device never
+ * makes the caller wait (O_NONBLOCK, dropped again once the file is known
+ * regular); anything else is closed again. *err is 0 or the errno behind a
+ * -1: the open's own (ENOENT, ELOOP for a symlink, EISDIR, ENXIO for a FIFO
+ * nobody reads, ...) or EINVAL for what opened but is not a regular file.
+ * flags carry the direction and the rest. */
+static int mt_open_regular(const char *path, int flags, int *err)
+{
+    *err = 0;
+    int fd = open(path, flags | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        *err = errno ? errno : EIO;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        *err = errno ? errno : EIO;
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        *err = EINVAL;
+        return -1;
+    }
+#if !defined(_WIN32) /* no fcntl there, and O_NONBLOCK is 0 above */
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0)
+        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+#endif
+    return fd;
+}
+
+/* path open for reading as a regular file, or false with *out NULL: *empty
+ * is then true when there is simply nothing to read there (absent, a
+ * symlink, not a regular file) and false when the path cannot be read and
+ * the caller must say so. */
+static bool mt_open_read(const char *path, FILE **out, bool *empty)
+{
+    *out = NULL;
+    *empty = false;
+    int err = 0;
+    int fd = mt_open_regular(path, O_RDONLY, &err);
+    if (fd < 0) {
+        *empty = err == ENOENT || err == ELOOP || err == EINVAL;
+        return false;
+    }
+    *out = fdopen(fd, "r");
+    if (!*out)
+        close(fd);
+    return *out != NULL;
+}
+
 static long mt_read_stored(const char *dir)
 {
     char path[PATH_MAX], text[32];
     if (snprintf(path, sizeof path, "%s/" MT_FAILURES_FILE, dir) >=
         (int)sizeof path)
         return 0;
-    FILE *f = fopen(path, "r");
-    if (!f)
+    FILE *f;
+    bool empty;
+    if (!mt_open_read(path, &f, &empty))
         return 0;
     bool got = fgets(text, sizeof text, f) != NULL;
     fclose(f);
@@ -221,7 +289,10 @@ static bool mt_write_all(int fd, const char *buf, size_t n, int *err)
 }
 
 /* Best effort: the live count into <dir>/writer_failures, so a summary read
- * from another process can report failures this one saw. */
+ * from another process can report failures this one saw. Runs on the serve
+ * loop inside record(), so it takes the regular-file open like every other
+ * path here: a symlink or a FIFO there is left alone, never written through
+ * or waited for. */
 static void mt_mirror(void)
 {
     char path[PATH_MAX], text[32];
@@ -229,10 +300,10 @@ static void mt_mirror(void)
         (int)sizeof path)
         return;
     int n = snprintf(text, sizeof text, "%u\n", g.failures);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int err;
+    int fd = mt_open_regular(path, O_WRONLY | O_CREAT | O_TRUNC, &err);
     if (fd < 0)
         return;
-    int err;
     (void)mt_write_all(fd, text, (size_t)n, &err);
     close(fd);
 }
@@ -261,7 +332,10 @@ void mcp_telemetry_attach(const char *datadir)
     g.budget = 0;
     g.enabled = !(env && strcmp(env, "0") == 0);
     g.failures = 0;
-    if (datadir && datadir[0] && mcp_telemetry_dir(datadir, g.dir, sizeof g.dir)) {
+    /* The stored count is read only when writing is on: the kill switch
+     * covers every path the writer touches. */
+    if (g.enabled && datadir && datadir[0] &&
+        mcp_telemetry_dir(datadir, g.dir, sizeof g.dir)) {
         mt_copy(g.dd, sizeof g.dd, datadir);
         g.failures = (unsigned)mt_read_stored(g.dir);
     }
@@ -438,27 +512,21 @@ static size_t mt_line(const char *frame, size_t frame_len, const char *reply,
     return n;
 }
 
-static int mt_open_append(const char *path)
-{
-    return open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW,
-                0600);
-}
-
 /* The day file for appending, making <datadir>/mcp/telemetry when it is not
- * there yet; -1 with *err set when it cannot be opened. */
+ * there yet; -1 with *err set when it cannot be had as a regular file. The
+ * open runs on the serve loop before the reply goes out, so a FIFO planted
+ * as the day file costs the record, never the reply. */
 static int mt_open_day(const char *path, int *err)
 {
-    int fd = mt_open_append(path);
-    if (fd < 0 && errno == ENOENT) {
+    int fd = mt_open_regular(path, O_WRONLY | O_APPEND | O_CREAT, err);
+    if (fd < 0 && *err == ENOENT) {
         struct zcl_result made = zcl_mkdir_p(g.dir, 0700);
         if (!made.ok) {
             *err = errno ? errno : EIO;
             return -1;
         }
-        fd = mt_open_append(path);
+        fd = mt_open_regular(path, O_WRONLY | O_APPEND | O_CREAT, err);
     }
-    if (fd < 0)
-        *err = errno ? errno : EIO;
     return fd;
 }
 
@@ -608,9 +676,12 @@ bool mcp_telemetry_scan_day(const char *dir, const char *day,
     if (!mcp_telemetry_day_valid(day) ||
         !mt_day_path(dir, day, path, sizeof path))
         return false;
-    FILE *f = fopen(path, "r");
-    if (!f)
-        return errno == ENOENT; /* an absent file is an empty day */
+    FILE *f;
+    bool empty = false;
+    /* Nothing to read — absent, a symlink, or not a regular file — is an
+     * empty day; anything else is the day's to report. */
+    if (!mt_open_read(path, &f, &empty))
+        return empty;
     long n = 0, bad = 0;
     for (;;) {
         size_t len;

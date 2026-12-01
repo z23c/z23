@@ -234,7 +234,9 @@ for the latter only; `budget_bytes` is the text budget the call was held to
 `refusal` is the typed code the server refused by (`NO_CHECKOUT`,
 `READ_REFUSED_WALLET_DATA`, `FRAME_TOO_LARGE`, ...) and is absent for an
 ordinary error. A failed telemetry write never fails the call: it is counted
-in `writer_failures` and logged once.
+in `writer_failures` and logged once. A FIFO or symlink planted as the day
+file or as `writer_failures` is never waited for, read or written through: it
+costs the record (one more writer failure) or reads as an empty day.
 
 - `z23 ops telemetry mcp summary [--from=<day>] [--to=<day>]` folds a window
   (default today, at most 31 days) into `calls`, `errors`, `refusals`,

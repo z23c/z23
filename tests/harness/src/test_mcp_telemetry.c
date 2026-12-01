@@ -9,8 +9,10 @@
  * clock, so every timestamp, day file and percentile is exact. The leaf
  * cases go through the command registry against a hand-written fixture day,
  * which also proves the reply fits its budget and carries no self-referential
- * next[] entry. The server half needs build/bin/z23-dev; the host-need row
- * builds it for `make t-fast-exact ONLY=mcp_telemetry`.
+ * next[] entry. A FIFO or symlink planted as the day file or as
+ * writer_failures is read as nothing, counted as a writer failure, and never
+ * waited for or written through. The server half needs build/bin/z23-dev;
+ * the host-need row builds it for `make t-fast-exact ONLY=mcp_telemetry`.
  *
  * make t-fast-exact ONLY=mcp_telemetry */
 
@@ -39,6 +41,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MT_BIN "build/bin/z23-dev"
@@ -599,6 +602,140 @@ static int case_failed_write(const char *datadir)
         ASSERT(mt_scan(datadir, MT_DAY, &s));
         ASSERT_EQ((long)s.n, 1);
         ASSERT_STR_EQ(s.rec[0].method, "tools/list");
+    } TEST_END
+    clock_set_default(previous);
+    return failures;
+}
+
+/* ── 2b. planted files: FIFOs and symlinks at the three paths ────────── */
+
+/* probe() in a forked child with alarm(2) armed, so a call that waits on a
+ * FIFO ends there instead of here. The verdict: 0 = it returned true, 1 = it
+ * returned false, 2 = SIGALRM ended it (it never returned), -1 = the fork or
+ * the wait failed. */
+static int mt_under_alarm(bool (*probe)(void))
+{
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        alarm(2);
+        bool ok = probe();
+        alarm(0);
+        _exit(ok ? 0 : 1);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != pid)
+        return -1;
+    if (WIFSIGNALED(status))
+        return WTERMSIG(status) == SIGALRM ? 2 : -1;
+    return WEXITSTATUS(status) == 0 ? 0 : 1;
+}
+
+static const char *mt_probe_datadir; /* the datadir a probe attaches to */
+static const char *mt_probe_dir;     /* its telemetry directory */
+
+/* attach() on a datadir whose writer_failures is whatever the case planted;
+ * no failure has been seen in this process, so the count is 0. */
+static bool mt_probe_attach(void)
+{
+    mcp_telemetry_attach(mt_probe_datadir);
+    return mcp_telemetry_writer_failures() == 0;
+}
+
+/* scan_day() on a day file that is whatever the case planted: an empty day. */
+static bool mt_probe_scan(void)
+{
+    long lines = -1, bad = -1;
+    return mcp_telemetry_scan_day(mt_probe_dir, MT_DAY, NULL, NULL, &lines,
+                                  &bad) &&
+           lines == 0 && bad == 0;
+}
+
+/* One record on a datadir whose day file cannot be appended to, which takes
+ * the mirror path: exactly one failure, or the mirror never returned. */
+static bool mt_probe_record(void)
+{
+    mcp_telemetry_attach(mt_probe_datadir);
+    int64_t started = platform_time_monotonic_us();
+    mcp_telemetry_record(mt_init_frame, strlen(mt_init_frame), mt_init_reply,
+                         strlen(mt_init_reply), started);
+    return mcp_telemetry_writer_failures() == 1;
+}
+
+/* open() on a FIFO waits — for a reader when writing, for a writer when
+ * reading — and the readers ran it bare: attach() before the serve loop has
+ * read a frame (with writing off too, since the kill switch came after the
+ * read), and both leaves through scan_day(). Nothing is ever read from such
+ * a file: it is an empty day and no failures. */
+static int case_fifo_readers(const char *datadir)
+{
+    int failures = 0;
+    char dir[PATH_MAX], path[PATH_MAX];
+    const clock_iface_t *previous = clock_default();
+    clock_set_default(&mt_clock);
+    unsetenv(MCP_TELEMETRY_ENV);
+    TEST_CASE("a FIFO as writer_failures or as the day file is read as nothing, never waited for") {
+        ASSERT(mt_make_dir(datadir, dir, sizeof dir));
+        snprintf(path, sizeof path, "%s/writer_failures", dir);
+        ASSERT(mkfifo(path, 0600) == 0);
+        /* attach() at start, writing on and writing off. */
+        mt_probe_datadir = datadir;
+        ASSERT_EQ(mt_under_alarm(mt_probe_attach), 0);
+        setenv(MCP_TELEMETRY_ENV, "0", 1);
+        ASSERT_EQ(mt_under_alarm(mt_probe_attach), 0);
+        unsetenv(MCP_TELEMETRY_ENV);
+        /* The day file, as scan_day() opens it. */
+        mt_day_path(datadir, MT_DAY, path, sizeof path);
+        ASSERT(mkfifo(path, 0600) == 0);
+        mt_probe_dir = dir;
+        ASSERT_EQ(mt_under_alarm(mt_probe_scan), 0);
+        /* What a leaf would report for that directory. */
+        ASSERT_EQ(mcp_telemetry_stored_writer_failures(dir), 0);
+    } TEST_END
+    unsetenv(MCP_TELEMETRY_ENV);
+    clock_set_default(previous);
+    return failures;
+}
+
+/* The mirror of the failure count is a write into the operator's datadir,
+ * made on the serve loop inside record(): through a symlink it would
+ * truncate whatever the link names, into a FIFO its open would wait for a
+ * reader. Neither happens, and a reader takes nothing through the link. */
+static int case_symlink_mirror(const char *datadir)
+{
+    int failures = 0;
+    char dir[PATH_MAX], path[PATH_MAX], link[PATH_MAX], victim[PATH_MAX],
+        text[32];
+    struct stat st;
+    const clock_iface_t *previous = clock_default();
+    clock_set_default(&mt_clock);
+    unsetenv(MCP_TELEMETRY_ENV);
+    TEST_CASE("a symlinked or FIFO writer_failures is not written through, nor waited for") {
+        ASSERT(mt_make_dir(datadir, dir, sizeof dir));
+        /* A file outside the telemetry directory, named by the mirror path. */
+        snprintf(victim, sizeof victim, "%s/victim.txt", datadir);
+        ASSERT(mt_write(victim, "KEEP-ME\n"));
+        snprintf(link, sizeof link, "%s/writer_failures", dir);
+        ASSERT(symlink(victim, link) == 0);
+        /* One failed append: a directory where the day file belongs. */
+        mt_day_path(datadir, MT_DAY, path, sizeof path);
+        ASSERT(mkdir(path, 0700) == 0);
+        mt_probe_datadir = datadir;
+        ASSERT_EQ(mt_under_alarm(mt_probe_record), 0);
+        ASSERT(mt_read(victim, text, sizeof text));
+        ASSERT_STR_EQ(text, "KEEP-ME\n");
+        /* Still the link itself, not a file the mirror put in its place. */
+        ASSERT(lstat(link, &st) == 0 && S_ISLNK(st.st_mode));
+        ASSERT_EQ(mcp_telemetry_stored_writer_failures(dir), 0);
+        /* A FIFO there is refused the same way, without waiting. */
+        ASSERT(unlink(link) == 0);
+        ASSERT(mkfifo(link, 0600) == 0);
+        ASSERT_EQ(mt_under_alarm(mt_probe_record), 0);
     } TEST_END
     clock_set_default(previous);
     return failures;
@@ -1289,8 +1426,10 @@ static bool mt_srv_send(struct mt_srv *m, const char *frame)
            write(m->to_child, "\n", 1) == 1;
 }
 
-/* Send one frame and read one reply line (blocking, 30 s deadline). */
-static bool mt_srv_call(struct mt_srv *m, const char *req)
+/* Send one frame and read one reply line, or false when deadline_ms passes
+ * without the next byte: a serve loop held in a write shows as a timeout. */
+static bool mt_srv_call_within(struct mt_srv *m, const char *req,
+                               int deadline_ms)
 {
     size_t used = 0;
     if (!mt_srv_send(m, req))
@@ -1298,7 +1437,7 @@ static bool mt_srv_call(struct mt_srv *m, const char *req)
     for (;;) {
         struct pollfd p = {.fd = m->from_child, .events = POLLIN};
         char c;
-        if (poll(&p, 1, 30000) <= 0 || read(m->from_child, &c, 1) != 1)
+        if (poll(&p, 1, deadline_ms) <= 0 || read(m->from_child, &c, 1) != 1)
             return false;
         if (c == '\n') {
             m->line[used] = '\0';
@@ -1307,6 +1446,12 @@ static bool mt_srv_call(struct mt_srv *m, const char *req)
         if (used + 1 < sizeof m->line)
             m->line[used++] = c;
     }
+}
+
+/* Send one frame and read one reply line (blocking, 30 s deadline). */
+static bool mt_srv_call(struct mt_srv *m, const char *req)
+{
+    return mt_srv_call_within(m, req, 30000);
 }
 
 /* Close stdin, reap, and return the exit status (-1 if killed or hung). */
@@ -1499,11 +1644,54 @@ static int case_server_no_datadir(const char *root)
     return failures;
 }
 
+/* The day file is opened on the serve loop before the reply goes out, and
+ * open() for writing on a FIFO waits for a reader: a FIFO planted as today's
+ * file must cost the record (one writer failure), never the reply. */
+static int case_server_fifo_day(const char *root)
+{
+    int failures = 0;
+    char datadir[PATH_MAX], dir[PATH_MAX], path[PATH_MAX], today[11],
+        day[11];
+    struct mt_srv m;
+    bool started = false;
+    TEST_CASE("a FIFO as the day file costs the record, not the reply") {
+        snprintf(datadir, sizeof datadir, "%s/fifo-day-datadir", root);
+        ASSERT(mkdir(datadir, 0700) == 0);
+        ASSERT(mt_make_dir(datadir, dir, sizeof dir));
+        /* Today's file by the server's own reckoning, and the next day's in
+         * case UTC midnight falls between this and its first record. */
+        mcp_telemetry_day_of((int64_t)time(NULL), today);
+        long first = mcp_telemetry_day_number(today);
+        ASSERT(first >= 0);
+        for (long n = first; n <= first + 1; n++) {
+            ASSERT(mcp_telemetry_day_from_number(n, day));
+            mt_day_path(datadir, day, path, sizeof path);
+            ASSERT(mkfifo(path, 0600) == 0);
+        }
+        snprintf(path, sizeof path, "%s/err-fifo-day.txt", root);
+        ASSERT(mt_srv_start(&m, datadir, path));
+        started = true;
+        /* Two seconds, not the usual thirty: a loop held in open() shows as
+         * a timeout. */
+        ASSERT(mt_srv_call_within(&m, mt_init_frame, 2000));
+        ASSERT(strstr(m.line, "\"serverInfo\"") != NULL);
+        ASSERT(mt_srv_finish(&m) == 0);
+        started = false;
+        /* The record was counted where a later reader sees it. */
+        ASSERT_EQ(mcp_telemetry_stored_writer_failures(dir), 1);
+    } TEST_END
+    if (started && m.pid > 0) {
+        kill(m.pid, SIGKILL);
+        TEST_DISCARD(mt_srv_finish(&m));
+    }
+    return failures;
+}
+
 int test_mcp_telemetry(void)
 {
     int failures = 0;
     char root[PATH_MAX], writer[PATH_MAX], refused[PATH_MAX], off[PATH_MAX],
-        fail[PATH_MAX], leaves[PATH_MAX];
+        fail[PATH_MAX], leaves[PATH_MAX], fifo[PATH_MAX], mirror[PATH_MAX];
     if (!test_mkdtemp(root, sizeof root, "mcp_telemetry")) {
         printf("FAIL: cannot create the mcp_telemetry fixture\n");
         return 1;
@@ -1513,9 +1701,12 @@ int test_mcp_telemetry(void)
     snprintf(off, sizeof off, "%s/off", root);
     snprintf(fail, sizeof fail, "%s/fail", root);
     snprintf(leaves, sizeof leaves, "%s/leaves", root);
+    snprintf(fifo, sizeof fifo, "%s/fifo", root);
+    snprintf(mirror, sizeof mirror, "%s/mirror", root);
     if (mkdir(writer, 0700) != 0 || mkdir(refused, 0700) != 0 ||
         mkdir(off, 0700) != 0 || mkdir(fail, 0700) != 0 ||
-        mkdir(leaves, 0700) != 0) {
+        mkdir(leaves, 0700) != 0 || mkdir(fifo, 0700) != 0 ||
+        mkdir(mirror, 0700) != 0) {
         printf("FAIL: cannot create the mcp_telemetry sub-fixtures\n");
         TEST_DISCARD(test_rm_rf_recursive(root));
         return 1;
@@ -1527,6 +1718,8 @@ int test_mcp_telemetry(void)
     failures += case_disabled(off);
     failures += case_no_datadir(root);
     failures += case_failed_write(fail);
+    failures += case_fifo_readers(fifo);
+    failures += case_symlink_mirror(mirror);
     failures += case_tally(leaves);
     failures += case_leaf_summary_math(leaves);
     failures += case_leaf_summary_empty(leaves);
@@ -1543,6 +1736,7 @@ int test_mcp_telemetry(void)
         failures += case_server(root);
         failures += case_server_disabled(root);
         failures += case_server_no_datadir(root);
+        failures += case_server_fifo_day(root);
     }
     TEST_DISCARD(test_rm_rf_recursive(root));
     printf("=== mcp_telemetry: %d failures ===\n", failures);

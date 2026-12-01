@@ -109,7 +109,7 @@ bool mcp_telemetry_parse(const char *line, size_t len,
 /* Stream one day's file oldest line first. The callback returns false to
  * stop. *lines counts every line, *unreadable the ones that did not parse.
  * Returns false only when the file exists and cannot be read; an absent
- * file is an empty day. */
+ * file, a symlink or one that is not a regular file is an empty day. */
 bool mcp_telemetry_scan_day(const char *dir, const char *day,
                             bool (*on_record)(const struct mcp_telemetry_record *,
                                               const char *line, size_t len,
@@ -151,7 +151,8 @@ bool mcp_telemetry_tally_day(struct mcp_telemetry_tally *t, const char *dir,
                              const char *day);
 
 /* The writer's mirrored failure count for this directory: the number in
- * <dir>/writer_failures, or 0 when there is none. */
+ * <dir>/writer_failures, or 0 when there is none to read (absent, a symlink,
+ * not a regular file). */
 long mcp_telemetry_stored_writer_failures(const char *dir);
 
 #ifdef __cplusplus
