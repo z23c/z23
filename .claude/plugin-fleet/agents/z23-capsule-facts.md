@@ -1,7 +1,7 @@
 ---
 name: z23-capsule-facts
 description: Check one Z23 work card against the repository before a worker is spent on it - card valid, base equal to origin/main, lane state, owned files present, acceptance command resolvable - and return a readiness verdict as JSON. Run before z23-scout or z23-implement.
-model: haiku
+model: inherit
 tools: Bash, Read, mcp__plugin_z23_z23-local__z23_run, mcp__plugin_z23-fleet_z23__wiki_find
 ---
 

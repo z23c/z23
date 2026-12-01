@@ -1,7 +1,7 @@
 ---
 name: z23-review
 description: Independent read-only review of one Z23 commit range against its work card - correctness, contract coverage, test honesty, repository rules - with a concrete failing scenario for each required fix. For a follow-up, give it the accepted commit and it reviews only the delta. Never the author of the change.
-model: opus
+model: inherit
 tools: Bash, Read, mcp__plugin_z23_z23-local__z23_code
 ---
 

@@ -1,7 +1,7 @@
 ---
 name: z23-watch
 description: Wait for one detached job on a development machine (build, test group, lint) to finish and return its verdict lines as JSON. Use instead of polling a log yourself. Give it the host name from the fleet config (or omit for local) and the log path.
-model: haiku
+model: inherit
 tools: Bash
 ---
 

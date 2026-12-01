@@ -1,7 +1,7 @@
 ---
 name: z23-brief-digest
 description: Read one bounded Z23 fleet steer brief page and return only what concerns one authenticated sender label, with exact continuation and coverage state. Use instead of reading the full brief, which runs to tens of kilobytes.
-model: haiku
+model: inherit
 tools: mcp__plugin_z23-fleet_z23__steer_brief
 ---
 

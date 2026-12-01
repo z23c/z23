@@ -1,7 +1,7 @@
 ---
 name: z23-mail-triage
 description: Fetch and classify Z23 fleet mail by exact retained row locator, or explicitly inspect the latest-held snapshot for legacy ref-only input. Use before answering fleet messages.
-model: haiku
+model: inherit
 tools: mcp__plugin_z23-fleet_z23__steer_evidence
 ---
 

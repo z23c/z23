@@ -12,10 +12,10 @@ and stop rules. Do exactly one card. Follow these steps in order.
 
 ## Loop
 
-1. List cards for your level:
-   `z23_run` with command `work.list` and input `{"level":"haiku"}`.
-   Use `haiku` if you are a small model, `sonnet` or `opus` only if you are
-   that capable. Pick one card that is open.
+1. List open cards:
+   `z23_run` with command `work.list`, or with input `{"level":"<level>"}`
+   to narrow. A card's `level` is its size, not a model. Pick one open card
+   you can finish in one sitting.
 2. Read the card:
    `z23_run` with command `work.show` and input `{"id":"<card id>"}`.
    Note its owned paths, its acceptance command and every `stop_if` rule.

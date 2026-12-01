@@ -37,8 +37,9 @@ definitions of one name replace each other.
 
 ## Reading agents
 
-Three subagents run on Haiku with one read-only tool each and reply with
-compact JSON, so a coordinating session does not load raw fleet output:
+Three subagents with one read-only tool each inherit the coordinating
+session's model and reply with compact JSON, so a coordinating session does
+not load raw fleet output:
 
 | Agent | Tool | Returns |
 | --- | --- | --- |

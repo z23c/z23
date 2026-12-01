@@ -1,7 +1,7 @@
 ---
 name: z23-implement
 description: Implement one Z23 work card in its lane - edit owned files, commit, start the acceptance command detached and return the log path. Give it the card, the z23-capsule-facts JSON and the z23-scout contract. Never lands or pushes.
-model: sonnet
+model: inherit
 tools: Bash, Read, Edit, Write, mcp__plugin_z23_z23-local__z23_search, mcp__plugin_z23_z23-local__z23_code
 ---
 

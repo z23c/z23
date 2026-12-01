@@ -1,7 +1,7 @@
 ---
 name: z23-scout
 description: Read-only premise check of one Z23 work card before implementation - is the outcome still missing at base, which files and functions change, which decisions are open - returning go or no-go with a corrected contract. Give it the card and the z23-capsule-facts JSON.
-model: sonnet
+model: inherit
 tools: Bash, Read, mcp__plugin_z23_z23-local__z23_search, mcp__plugin_z23_z23-local__z23_describe, mcp__plugin_z23_z23-local__z23_code, mcp__plugin_z23-fleet_z23__wiki_find
 ---
 
