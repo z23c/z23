@@ -202,13 +202,17 @@ static void pkt_push_str(struct json_value *arr, const char *s)
     json_free(&v);
 }
 
-/* Build {goal, symbols[], files[], max_lines} and run it on PKT_FIX. */
+/* Build {goal, symbols[], files[], max_lines, include_markdown:true} and run
+ * it on PKT_FIX. The rendering tests read the markdown document, so the
+ * funnel asks for it: the handler's default is structured data, and no test
+ * reads a field it did not ask for. */
 static void pkt_call(const char *goal, const char *const *syms, int ns,
                      const char *const *files, int nf, int max_lines,
                      struct zcl_command_reply *reply)
 {
     struct json_value in, arr;
     json_init(&in); json_set_object(&in);
+    (void)json_push_kv_bool(&in, "include_markdown", true);
     if (goal) (void)json_push_kv_str(&in, "goal", goal);
     if (ns > 0) {
         json_init(&arr); json_set_array(&arr);
@@ -382,6 +386,7 @@ static int test_code_packet_shared_context(void)
         json_init(&arr); json_set_array(&arr); pkt_push_str(&arr, files[0]);
         (void)json_push_kv(&in, "files", &arr); json_free(&arr);
         (void)json_push_kv_int(&in, "max_lines", 120);
+        (void)json_push_kv_bool(&in, "include_markdown", true);
         pkt_run_budget(PKT_FIX, &in, full_bytes + 2048 - 200, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT_EQ(json_get_int(json_get(&reply.data, "max_lines_effective")), 120);
@@ -578,7 +583,7 @@ static int test_code_packet_declaration_reply_budget(void)
     TEST("code_packet: reply fitting drops candidate metadata before shrinking the requested body") {
         struct json_value input;
         struct zcl_command_reply reply;
-        const char *wire = "{\"goal\":\"Budget declaration context\",\"symbols\":[\"packet_decl_getter\"],\"files\":[\"core/modules/net/src/pk_decl_service.c\"],\"max_lines\":120}";
+        const char *wire = "{\"goal\":\"Budget declaration context\",\"symbols\":[\"packet_decl_getter\"],\"files\":[\"core/modules/net/src/pk_decl_service.c\"],\"max_lines\":120,\"include_markdown\":true}";
         json_init(&input);
         ASSERT(json_read(&input, wire, strlen(wire)));
         pkt_run(PKT_FIX, &input, &reply);
@@ -1670,7 +1675,7 @@ static int test_code_packet_root_routes(void)
         zcl_command_reply_free(&reply);
         json_free(&input);
         json_init(&input);
-        text = "{\"goal\":\"Root routes\",\"files\":[\"tools/command/packet_root_probe.c\",\"tests/harness/src/packet_windows_fixture.c\"],\"max_lines\":20}";
+        text = "{\"goal\":\"Root routes\",\"files\":[\"tools/command/packet_root_probe.c\",\"tests/harness/src/packet_windows_fixture.c\"],\"max_lines\":20,\"include_markdown\":true}";
         ASSERT(json_read(&input, text, strlen(text)));
         pkt_run(root, &input, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
@@ -1779,7 +1784,7 @@ static int test_code_packet_structured_only(void)
     zcl_command_reply_init(&explicit_true, "zcl.code_packet.v1");
     zcl_command_reply_init(&structured, "zcl.code_packet.v1");
     zcl_command_reply_init(&invalid, "zcl.code_packet.v1");
-    TEST("code_packet: structured mode preserves data and default markdown") {
+    TEST("code_packet: the default is structured data; include_markdown=true renders the document") {
         test_rm_rf_recursive(PKT_FIX);
         ASSERT(pkt_fixture());
         ASSERT(pkt_index_build());
@@ -1792,15 +1797,21 @@ static int test_code_packet_structured_only(void)
         ASSERT(structured.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(invalid.status == ZCL_COMMAND_STATUS_FAILED);
         ASSERT_STR_EQ(invalid.error.code, "BAD_INCLUDE_MARKDOWN");
-        ASSERT(pkt_same_value(&normal.data, &explicit_true.data));
-        ASSERT(json_get(&normal.data, "markdown") != NULL);
-        ASSERT(json_get(&structured.data, "markdown") == NULL);
-        ASSERT(json_get(&structured.data, "keep_unchanged") != NULL);
-        ASSERT(json_get(&structured.data, "packer_notes") != NULL);
-        for (size_t i = 0; i < normal.data.num_children; i++) {
-            const char *key = normal.data.keys[i];
+        /* The default is the structured form, whole value: no document, and
+         * the two prose fields only the structured form carries. */
+        ASSERT(pkt_same_value(&normal.data, &structured.data));
+        ASSERT(json_get(&normal.data, "markdown") == NULL);
+        ASSERT(json_get(&normal.data, "keep_unchanged") != NULL);
+        ASSERT(json_get(&normal.data, "packer_notes") != NULL);
+        /* The document replaces those two fields; every other field of the
+         * packet is the same value in both forms. */
+        ASSERT(json_get(&explicit_true.data, "markdown") != NULL);
+        ASSERT(json_get(&explicit_true.data, "keep_unchanged") == NULL);
+        ASSERT(json_get(&explicit_true.data, "packer_notes") == NULL);
+        for (size_t i = 0; i < explicit_true.data.num_children; i++) {
+            const char *key = explicit_true.data.keys[i];
             if (strcmp(key, "markdown") != 0)
-                ASSERT(pkt_same_value(&normal.data.children[i], json_get(&structured.data, key)));
+                ASSERT(pkt_same_value(&explicit_true.data.children[i], json_get(&normal.data, key)));
         }
         const struct zcl_command_spec *spec = zcl_command_registry_find(zcl_command_catalog(), "code.packet", NULL);
         ASSERT(spec != NULL);

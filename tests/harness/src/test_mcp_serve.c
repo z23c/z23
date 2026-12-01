@@ -858,38 +858,64 @@ static int case_code(struct ms *m, const char *checkout)
                        "\"files\":[\"tools/mcp/mcp_rpc.c\"]},"
                        "\"budget_bytes\":65536}"));
         ASSERT(has(m, "\"isError\":false"));
-        ASSERT(!has(m, "data.markdown"));
+        /* The default path is the structured packet: no document, and the
+         * two prose fields only the structured form carries. */
         ASSERT(!has(m, "\\\"markdown\\\":"));
         ASSERT(has(m, "\\\"excerpts\\\":"));
+        ASSERT(has(m, "\\\"keep_unchanged\\\":"));
+        ASSERT(has(m, "\\\"packer_notes\\\":"));
         char first[MS_LINE];
         snprintf(first, sizeof(first), "%s", m->line);
-        size_t compact = strlen(m->line);
         ASSERT(ms_tool(m, 19, "z23_code",
-                       "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
-                       "\"symbols\":[\"mcp_rpc_answer\"],"
-                       "\"files\":[\"tools/mcp/mcp_rpc.c\"]},"
-                       "\"budget_bytes\":65536}"));
+                        "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
+                        "\"symbols\":[\"mcp_rpc_answer\"],"
+                        "\"files\":[\"tools/mcp/mcp_rpc.c\"]},"
+                        "\"budget_bytes\":65536}"));
         ASSERT(has(m, "\"isError\":false"));
         ASSERT(strcmp(first, m->line) == 0);
+        /* select [data] is the same structured packet, whole: the document
+         * is delivered only to a caller who names it. */
         ASSERT(ms_tool(m, 21, "z23_code",
-                       "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
-                       "\"symbols\":[\"mcp_rpc_answer\"],"
-                       "\"files\":[\"tools/mcp/mcp_rpc.c\"]},"
-                       "\"select\":[\"data\"],\"budget_bytes\":65536}"));
+                        "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
+                        "\"symbols\":[\"mcp_rpc_answer\"],"
+                        "\"files\":[\"tools/mcp/mcp_rpc.c\"]},"
+                        "\"select\":[\"data\"],\"budget_bytes\":65536}"));
         ASSERT(has(m, "\"isError\":false"));
         ASSERT(has(m, "\\\"excerpts\\\":"));
-        ASSERT(has(m, "\\\"markdown\\\":"));
-        size_t full = strlen(m->line);
-        printf("compact=%zu full=%zu\n", compact, full);
-        ASSERT(compact * 2 < full);
+        ASSERT(!has(m, "\\\"markdown\\\":"));
+        ASSERT(has(m, "\\\"keep_unchanged\\\":"));
+        ASSERT(has(m, "\\\"packer_notes\\\":"));
+        /* A select that names data.markdown asks the handler for the
+         * document, pinned by its heading: the path string itself is
+         * printed by a select_missing entry, and by a truncated reply's
+         * fields hint, as well. */
         ASSERT(ms_tool(m, 22, "z23_code",
-                       "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
-                       "\"symbols\":[\"mcp_rpc_answer\"],"
-                       "\"files\":[\"tools/mcp/mcp_rpc.c\"]},"
+                        "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
+                        "\"symbols\":[\"mcp_rpc_answer\"],"
+                        "\"files\":[\"tools/mcp/mcp_rpc.c\"]},"
+                        "\"select\":[\"data.markdown\"],\"budget_bytes\":65536}"));
+        ASSERT(has(m, "\"isError\":false"));
+        ASSERT(has(m, "# PACKET "));
+        ASSERT(!has(m, "\\\"excerpts\\\":"));
+        /* The adapter asks for the document only when the caller did not
+         * decide: an explicit false is honoured, the select finds nothing,
+         * and the reply says so without the document. */
+        ASSERT(ms_tool(m, 24, "z23_code",
+                        "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
+                        "\"symbols\":[\"mcp_rpc_answer\"],"
+                        "\"files\":[\"tools/mcp/mcp_rpc.c\"],"
+                        "\"include_markdown\":false},"
+                        "\"select\":[\"data.markdown\"],\"budget_bytes\":65536}"));
+        ASSERT(has(m, "\"isError\":false"));
+        ASSERT(!has(m, "# PACKET "));
+        ASSERT(has(m, "select_missing"));
+        /* Only the packet is asked: the same select on another tool leaves
+         * its input alone, and the reply is the usual projection. */
+        ASSERT(ms_tool(m, 26, "z23_code",
+                       "{\"sub\":\"tests\",\"input\":{\"path\":\"tools/mcp/mcp_rpc.c\"},"
                        "\"select\":[\"data.markdown\"],\"budget_bytes\":65536}"));
         ASSERT(has(m, "\"isError\":false"));
-        ASSERT(has(m, "data.markdown"));
-        ASSERT(!has(m, "\\\"excerpts\\\":"));
+        ASSERT(has(m, "select_missing"));
         char cache_dir[PATH_MAX + 32], timing_dir[PATH_MAX + 48];
         snprintf(cache_dir, sizeof(cache_dir), "%s/.cache", checkout);
         snprintf(timing_dir, sizeof(timing_dir), "%s/.cache/test-timing", checkout);
@@ -957,19 +983,50 @@ static void cache_log_line(const char *line)
         printf("cache log: %.*s\n", (int)strcspn(line, "\r\n"), line);
 }
 
+/* The next cache event after the line p points into, or NULL. */
+static const char *cache_event_after(const char *p, const char *event)
+{
+    p = p ? strchr(p, '\n') : NULL;
+    return p ? strstr(p, event) : NULL;
+}
+
 static int case_cache_log(const char *err)
 {
     int failures = 0;
     TEST_CASE("code.packet cache misses once per generation then hits exact evidence") {
         char *log = malloc(1048576);
         ASSERT(log && read_file(err, log, 1048576));
-        const char *first = strstr(log, "mcp_packet_cache: miss");
-        const char *second = first ? strstr(first, "mcp_packet_cache: hit count=1") : NULL;
-        const char *changed = second ? strstr(second, "mcp_packet_cache: miss") : NULL;
-        const char *third = changed ? strstr(changed, "mcp_packet_cache: hit count=6") : NULL;
-        ASSERT(first && second && changed && third);
-        cache_log_line(first);
-        cache_log_line(second);
+        /* Every cache event of the case above, in order. Generation one:
+         * the default packet misses once, then hits (again, and through
+         * select [data]). The select for the document and the explicit
+         * false are other packets, so each misses once. The two
+         * last-run.json writes differ by one byte and the source changes:
+         * each misses the default once more; the evidence is exact. */
+        const char *ev[11];
+        ev[0] = strstr(log, "mcp_packet_cache: miss");
+        ev[1] = cache_event_after(ev[0], "mcp_packet_cache: hit count=1");
+        ev[2] = cache_event_after(ev[1], "mcp_packet_cache: hit count=2");
+        ev[3] = cache_event_after(ev[2], "mcp_packet_cache: miss");
+        ev[4] = cache_event_after(ev[3], "mcp_packet_cache: miss");
+        ev[5] = cache_event_after(ev[4], "mcp_packet_cache: miss");
+        ev[6] = cache_event_after(ev[5], "mcp_packet_cache: hit count=3");
+        ev[7] = cache_event_after(ev[6], "mcp_packet_cache: miss");
+        ev[8] = cache_event_after(ev[7], "mcp_packet_cache: hit count=4");
+        ev[9] = cache_event_after(ev[8], "mcp_packet_cache: miss");
+        ev[10] = cache_event_after(ev[9], "mcp_packet_cache: hit count=5");
+        bool all = true;
+        for (size_t i = 0; i < 11; i++) all = all && ev[i] != NULL;
+        ASSERT(all);
+        /* The chain proves a subsequence; the count makes it the whole
+         * sequence, with no event between the eleven. */
+        size_t events = 0;
+        for (const char *p = log; (p = strstr(p, "mcp_packet_cache: ")) != NULL; p++)
+            events++;
+        ASSERT_EQ(events, 11);
+        if (all) {
+            cache_log_line(ev[0]);
+            cache_log_line(ev[10]);
+        }
         free(log);
     } TEST_END
     return failures;

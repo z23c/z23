@@ -370,6 +370,42 @@ static void packet_cache_store(struct mcp_serve *s, struct mcp_packet_key *key,
 
 static void packet_log(bool hit, uint64_t started);
 
+/* True when one of select's paths is exactly `path`. A select of the packet's
+ * document names it as data.markdown; `*` applies to arrays only, so no other
+ * spelling reaches that string. */
+static bool mcp_select_names(const struct json_value *select, const char *path)
+{
+    for (size_t i = 0; i < json_size(select); i++) {
+        const struct json_value *p = json_at(select, i);
+        if (p && p->type == JSON_STR && !strcmp(json_get_str(p), path))
+            return true;
+    }
+    return false;
+}
+
+/* The input the packet runs with: the caller's own, unless the select names
+ * data.markdown and the caller left include_markdown unset. The handler
+ * decides the packet's form (structured data by default), so a select for the
+ * document asks it for the document by copying the input with the key added;
+ * a caller who set include_markdown, either way, stands. The copy is what
+ * packet_evidence keys, so the document and the structured packet cache
+ * apart. Only code.packet has the key: for any other tool there is nothing
+ * to ask. False only when the copy failed; `input` is what arg_input bound. */
+static bool packet_ask_markdown(bool code_packet,
+                                const struct json_value *select,
+                                const struct json_value **input,
+                                struct json_value *asked)
+{
+    if (!code_packet || !select || !mcp_select_names(select, "data.markdown") ||
+        json_get(*input, "include_markdown"))
+        return true;
+    if (!json_copy_checked(asked, *input) ||
+        !json_push_kv_bool(asked, "include_markdown", true))
+        return false;
+    *input = asked;
+    return true;
+}
+
 static size_t packet_execute(struct mcp_serve *s,
                              const struct zcl_command_spec *spec,
                              const struct json_value *input, bool alias,
@@ -1775,9 +1811,17 @@ static bool tool_exec(struct mcp_serve *s, const struct mcp_tool *tool,
         *is_error = true;
         return true;
     }
-    compact_packet = !select && tool == &mcp_tools[T_CODE] &&
-                     strcmp(spec->path, "code.packet") == 0;
-    bool code_packet = tool == &mcp_tools[T_CODE] && !strcmp(spec->path, "code.packet");
+    bool code_packet = tool == &mcp_tools[T_CODE] &&
+                       strcmp(spec->path, "code.packet") == 0;
+    struct json_value asked;
+    json_init(&asked);
+    if (!packet_ask_markdown(code_packet, select, &input, &asked)) {
+        json_free(&asked);
+        text_error(text, "OUT_OF_MEMORY", "cannot ask the packet for the document");
+        *is_error = true;
+        return true;
+    }
+    compact_packet = !select && code_packet;
     /* budget 0: take the leaf's whole reply, then cap it here so truncation
      * is flagged in the text instead of the registry dropping the reply. */
     n = code_packet ? packet_execute(s, spec, input, alias, &code) :
@@ -1785,6 +1829,7 @@ static bool tool_exec(struct mcp_serve *s, const struct mcp_tool *tool,
                                          alias, alias ? spec->path : NULL,
                                          NULL, 0, 0, NULL, s->out, s->out_cap,
                                          &code);
+    json_free(&asked);
     if (n == 0) {
         text_error(text, "EXECUTE_FAILED", "the command produced no bounded reply");
         *is_error = true;

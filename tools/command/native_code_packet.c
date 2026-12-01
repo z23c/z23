@@ -7,8 +7,9 @@
  * (the code.tests resolver), the blast radius (the code.impact closure), the
  * module_capabilities and remote-class rows, the exact gate lines, and routed
  * failures from the latest test artifact. That artifact has no commit identity,
- * so its evidence is always labeled revision-unbound. The same packet is
- * rendered as markdown in PACKET_TEMPLATE field order.
+ * so its evidence is always labeled revision-unbound. On request
+ * (include_markdown) the same packet is rendered as markdown in
+ * PACKET_TEMPLATE field order instead of the two prose fields.
  *
  * It opens the index READ-ONLY and refuses a stale or absent one, so it never
  * rebuilds, writes, locks or spawns; both generation roots come from that one
@@ -234,7 +235,12 @@ static bool pk_parse_markdown(const struct zcl_command_request *request,
         pk_refuse(reply, "BAD_INCLUDE_MARKDOWN", "include_markdown must be a boolean", "include_markdown");
         return false;
     }
-    in->include_markdown = !value || json_get_bool(value);
+    /* Decided here, once: the packet is structured data unless the caller
+     * asks for the rendered document. The document replaces keep_unchanged
+     * and packer_notes, so a default of true cost every caller the duplicate
+     * rendering and, wherever it was stripped again, the keep-unchanged
+     * contract with it. */
+    in->include_markdown = value && json_get_bool(value);
     return true;
 }
 
