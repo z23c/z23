@@ -1,5 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: lab.brief test seam - replace the five live sub-leaf reads
+ * purpose: lab.brief test seam - replace the eight live sub-leaf reads
  *          with fixtures so the size cap, the unavailable path and field
  *          provenance are provable without a node, a land queue or a plan. */
 #ifndef ZCL_NATIVE_DEVAGENT_BRIEF_H
@@ -11,11 +11,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* The five sources the brief composes, in output order. */
+/* The eight sources the brief composes, in output order. */
 enum zcl_devagent_brief_source {
+    ZCL_BRIEF_CHECKOUT,  /* dev.agent.start, plus behind/ahead counted by git */
     ZCL_BRIEF_NODE,      /* core.status.brief */
     ZCL_BRIEF_LAND,      /* dev.land.status */
     ZCL_BRIEF_PLAN,      /* docs/work/FORWARD_PLAN.md at HEAD, as {"items":[...]} */
+    ZCL_BRIEF_GOALS,     /* fleet.goals */
+    ZCL_BRIEF_CARD,      /* fleet.objectives.brief */
     ZCL_BRIEF_AGENTS,    /* dev.agent.queue status */
     ZCL_BRIEF_DEADLINES, /* ops.mesh.device.pair.status */
     ZCL_BRIEF_SOURCE_COUNT

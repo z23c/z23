@@ -609,6 +609,8 @@ static bool format_instructions(struct mcp_serve *s)
                     "confined and returns a receipt, and lab.test adds cases. "
                     "lab.check is lab.test (or lab.run without cases) plus one "
                     "verdict and the first fix in brief.fix. "
+                    "To orient in one read, call z23_run with path lab.brief: "
+                    "checkout, node, land, plan, goals, card and the next command. "
                     "To land a committed change on main, call z23_run with path "
                     "dev.land.submit, the worktree path and a note: it returns "
                     "a plan; repeat with its plan_id and confirm:true, then follow "

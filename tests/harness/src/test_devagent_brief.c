@@ -20,6 +20,10 @@
 
 enum dbx_mode { DBX_HEALTHY, DBX_HUGE, DBX_FAIL, DBX_EMPTY };
 static enum dbx_mode g_mode;
+/* One fetch mode for the card alone: all cards owned. */
+static bool g_card_taken;
+/* One land fixture without a failure, so next falls through to its default. */
+static bool g_land_clean;
 
 static void dbx_push_outcome(struct json_value *arr, const char *state,
                              const char *tip, const char *ts, const char *detail)
@@ -50,7 +54,8 @@ static void dbx_land(struct json_value *d, const char *detail)
     json_init(&outs);
     json_set_array(&outs);
     dbx_push_outcome(&outs, "landed", "aaaaaaaaaaaaaaaaaaaa", "2026-11-04T01:00:00Z", "");
-    dbx_push_outcome(&outs, "failed", "bbbbbbbbbbbbbbbbbbbb", "2026-11-04T02:00:00Z", detail);
+    if (!g_land_clean)
+        dbx_push_outcome(&outs, "failed", "bbbbbbbbbbbbbbbbbbbb", "2026-11-04T02:00:00Z", detail);
     (void)json_push_kv(d, "outcomes", &outs);
     json_free(&outs);
 }
@@ -76,17 +81,79 @@ static void dbx_fill_source(enum zcl_devagent_brief_source src,
 {
     json_set_object(d);
     switch (src) {
+    case ZCL_BRIEF_CHECKOUT: {
+        struct json_value sit, wt;
+        json_init(&sit);
+        json_set_object(&sit);
+        (void)json_push_kv_str(&sit, "branch", g_mode == DBX_HUGE ? big : "work/fixture-1201");
+        (void)json_push_kv_str(&sit, "head", "0123456789abcdef0123456789abcdef01234567");
+        json_init(&wt);
+        json_set_object(&wt);
+        (void)json_push_kv_int(&wt, "dirty_tracked", 2);
+        (void)json_push_kv_int(&wt, "untracked", 3);
+        (void)json_push_kv(d, "situation", &sit);
+        (void)json_push_kv(d, "worktree", &wt);
+        json_free(&sit);
+        json_free(&wt);
+        (void)json_push_kv_int(d, "behind", 40);
+        (void)json_push_kv_int(d, "ahead", 0);
+        break;
+    }
     case ZCL_BRIEF_NODE:
         (void)json_push_kv_int(d, "hstar", 3308054);
         (void)json_push_kv_int(d, "gap", 0);
-        (void)json_push_kv_str(d, "sync", g_mode == DBX_HUGE ? big : "at_tip");
-        (void)json_push_kv_int(d, "peers", 32);
+        (void)json_push_kv_str(d, "sync_state", g_mode == DBX_HUGE ? big : "at_tip");
+        (void)json_push_kv_int(d, "peer_count", 32);
+        (void)json_push_kv_int(d, "rss_mb", 1234);
+        (void)json_push_kv_bool(d, "healthy", false);
+        (void)json_push_kv_str(d, "primary_blocker", g_mode == DBX_HUGE ? big : "review_required_progress_store_busy");
         break;
     case ZCL_BRIEF_LAND:
         dbx_land(d, big);
         break;
     case ZCL_BRIEF_PLAN:
         dbx_plan(d, big);
+        break;
+    case ZCL_BRIEF_GOALS: {
+        struct json_value sum, goals;
+        json_init(&sum);
+        json_set_object(&sum);
+        (void)json_push_kv_int(&sum, "pass", 0);
+        (void)json_push_kv_int(&sum, "partial", 7);
+        (void)json_push_kv_int(&sum, "fail", 6);
+        (void)json_push_kv_int(&sum, "unmeasured", 16);
+        json_init(&goals);
+        json_set_array(&goals);
+        /* Six failing goals (two more than the brief lists) and one pass. */
+        for (int i = 0; i < 7; i++) {
+            struct json_value g, id, title;
+            char idbuf[8];
+            json_init(&g);
+            json_set_object(&g);
+            (void)snprintf(idbuf, sizeof(idbuf), "G%d", i + 1);
+            json_init(&id);
+            json_set_str(&id, idbuf);
+            json_init(&title);
+            json_set_str(&title, g_mode == DBX_HUGE ? big : "A fixture goal");
+            (void)json_push_kv(&g, "id", &id);
+            (void)json_push_kv_str(&g, "grade", i == 6 ? "pass" : "fail");
+            (void)json_push_kv(&g, "title", &title);
+            (void)json_push_back(&goals, &g);
+            json_free(&id);
+            json_free(&title);
+            json_free(&g);
+        }
+        (void)json_push_kv(d, "summary", &sum);
+        (void)json_push_kv(d, "goals", &goals);
+        json_free(&sum);
+        json_free(&goals);
+        break;
+    }
+    case ZCL_BRIEF_CARD:
+        (void)json_push_kv_str(d, "name", "objective-fixture");
+        (void)json_push_kv_str(d, "level", "opus");
+        (void)json_push_kv_str(d, "outcome", g_mode == DBX_HUGE ? big : "A fixture outcome");
+        (void)json_push_kv_bool(d, "all_taken", false);
         break;
     case ZCL_BRIEF_AGENTS: {
         struct json_value q;
@@ -112,6 +179,11 @@ static bool dbx_fetch(const struct zcl_command_request *rq,
 {
     static char big[4001];
     (void)rq;
+    if (src == ZCL_BRIEF_CARD && g_card_taken) {
+        json_set_object(d);
+        (void)json_push_kv_bool(d, "all_taken", true);
+        return true;
+    }
     if (g_mode == DBX_FAIL) {
         (void)snprintf(code, ccap, "FIXTURE_DOWN");
         (void)snprintf(why, wcap, "fixture source %d is down", (int)src);
@@ -170,6 +242,120 @@ static const char *dbx_code(const struct json_value *env, const char *sec)
     return c && c->type == JSON_STR ? json_get_str(c) : "";
 }
 
+static long long dbx_int(const struct json_value *env, const char *sec,
+                         const char *key)
+{
+    const struct json_value *v = json_get(json_get(json_get(env, "data"), sec), key);
+    return v && v->type == JSON_INT ? json_get_int(v) : -1;
+}
+
+static size_t dbx_arr_len(const struct json_value *env, const char *sec,
+                          const char *key)
+{
+    const struct json_value *v = json_get(json_get(json_get(env, "data"), sec), key);
+    return v && v->type == JSON_ARR ? v->num_children : 0;
+}
+
+/* The healthy fixture, section by section: every leaf name, and the fields
+ * each section must carry under their short names. Returns its failures so
+ * the test that calls it stays under the complexity cap. */
+static int dbx_case_healthy(char *out, size_t cap, struct json_value *env)
+{
+    int failures = 0;
+    size_t n;
+    g_mode = DBX_HEALTHY;
+    g_card_taken = false;
+    g_land_clean = false;
+    n = dbx_run(out, cap, env);
+    ASSERT(n > 0 && n <= DBX_CAP);
+    ASSERT(json_get_bool(json_get(env, "ok")));
+    ASSERT_STR_EQ(dbx_sec(env, "node", "leaf"), "core.status.brief");
+    ASSERT_STR_EQ(dbx_sec(env, "land", "leaf"), "dev.land.status");
+    ASSERT_STR_EQ(dbx_sec(env, "plan", "source"), "docs/work/FORWARD_PLAN.md@HEAD");
+    ASSERT_STR_EQ(dbx_sec(env, "goals", "leaf"), "fleet.goals");
+    ASSERT_STR_EQ(dbx_sec(env, "card", "leaf"), "fleet.objectives.brief");
+    ASSERT_STR_EQ(dbx_sec(env, "agents", "leaf"), "dev.agent.queue");
+    ASSERT_STR_EQ(dbx_sec(env, "deadlines", "leaf"), "ops.mesh.device.pair.status");
+    ASSERT_STR_EQ(dbx_sec(env, "checkout", "leaf"), "dev.agent.start");
+    /* node: the leaf's sync_state, peer_count, health and blocker reach
+     * the brief under their short names */
+    ASSERT_STR_EQ(dbx_sec(env, "node", "sync"), "at_tip");
+    ASSERT_EQ(dbx_int(env, "node", "peers"), 32);
+    ASSERT_EQ(dbx_int(env, "node", "rss_mb"), 1234);
+    ASSERT_STR_EQ(dbx_sec(env, "node", "blocker"), "review_required_progress_store_busy");
+    {
+        const struct json_value *h = json_get(json_get(json_get(env, "data"), "node"), "healthy");
+        ASSERT(h && h->type == JSON_BOOL && !json_get_bool(h));
+    }
+    {
+        const struct json_value *d = json_get(env, "data");
+        const struct json_value *now = json_get(json_get(d, "plan"), "now");
+        ASSERT(now != NULL && now->num_children == 3);
+        ASSERT(json_get(json_get(d, "land"), "last_landed") != NULL);
+        ASSERT_STR_EQ(dbx_sec(env, "land", "unavailable"), "");
+        ASSERT(json_get(json_get(d, "land"), "last_failure") != NULL);
+        /* checkout: the fixture is 40 behind, clean apart from 5 files */
+        ASSERT_STR_EQ(dbx_sec(env, "checkout", "branch"), "work/fixture-1201");
+        ASSERT_STR_EQ(dbx_sec(env, "checkout", "head"), "0123456789ab...");
+        ASSERT_EQ(dbx_int(env, "checkout", "behind"), 40);
+        ASSERT_EQ(dbx_int(env, "checkout", "ahead"), 0);
+        ASSERT_EQ(dbx_int(env, "checkout", "dirty"), 5);
+        /* goals: the tally, and at most three failing names */
+        ASSERT_EQ(dbx_int(env, "goals", "pass"), 0);
+        ASSERT_EQ(dbx_int(env, "goals", "partial"), 7);
+        ASSERT_EQ(dbx_int(env, "goals", "fail"), 6);
+        ASSERT_EQ(dbx_int(env, "goals", "unmeasured"), 16);
+        ASSERT_EQ((long long)dbx_arr_len(env, "goals", "fails"), 3);
+        ASSERT_STR_EQ(json_get_str(json_at(json_get(json_get(json_get(env, "data"), "goals"), "fails"), 0)),
+                      "G1 A fixture goal");
+        /* card: the one unclaimed objective */
+        ASSERT_STR_EQ(dbx_sec(env, "card", "name"), "objective-fixture");
+        ASSERT_STR_EQ(dbx_sec(env, "card", "level"), "opus");
+        ASSERT_STR_EQ(dbx_sec(env, "card", "outcome"), "A fixture outcome");
+    }
+    /* The failure is newer than the last landing: next points at it. */
+    ASSERT_STR_EQ(dbx_sec(env, "next", "command"), "z23 dev land status");
+    json_free(env);
+_test_next:;
+    return failures;
+}
+
+/* All cards owned is a card (all_taken), never an unavailable section; and
+ * with nothing urgent, the default next offers a card only when one is open. */
+static int dbx_case_card_owned(char *out, size_t cap, struct json_value *env)
+{
+    int failures = 0;
+    size_t n;
+    g_mode = DBX_HEALTHY;
+    g_land_clean = true;
+    g_card_taken = true;
+    n = dbx_run(out, cap, env);
+    ASSERT(n > 0 && n <= DBX_CAP);
+    ASSERT_STR_EQ(dbx_code(env, "card"), "");
+    ASSERT_STR_EQ(dbx_sec(env, "card", "name"), "");
+    {
+        const struct json_value *all = json_get(json_get(json_get(env, "data"), "card"), "all_taken");
+        ASSERT(all && all->type == JSON_BOOL && json_get_bool(all));
+    }
+    /* Nothing urgent and no open card: the default next offers none. */
+    ASSERT_STR_EQ(dbx_sec(env, "next", "command"), "z23 dev agent start");
+    ASSERT_STR_EQ(dbx_sec(env, "next", "why"),
+                  "nothing urgent; orient and take the first free Now item");
+    json_free(env);
+    /* Nothing urgent and an open card: the default next offers it. */
+    g_card_taken = false;
+    n = dbx_run(out, cap, env);
+    ASSERT(n > 0 && n <= DBX_CAP);
+    ASSERT_STR_EQ(dbx_sec(env, "card", "name"), "objective-fixture");
+    ASSERT_STR_EQ(dbx_sec(env, "next", "why"),
+                  "nothing urgent; take the card or the first free Now item");
+    json_free(env);
+_test_next:;
+    g_land_clean = false;
+    g_card_taken = false;
+    return failures;
+}
+
 int test_devagent_brief(void);
 int test_devagent_brief(void)
 {
@@ -189,27 +375,10 @@ int test_devagent_brief(void)
     }
 
     TEST("brief: every section names the leaf it came from") {
-        g_mode = DBX_HEALTHY;
-        size_t n = dbx_run(out, sizeof(out), &env);
-        ASSERT(n > 0 && n <= DBX_CAP);
-        ASSERT(json_get_bool(json_get(&env, "ok")));
-        ASSERT_STR_EQ(dbx_sec(&env, "node", "leaf"), "core.status.brief");
-        ASSERT_STR_EQ(dbx_sec(&env, "land", "leaf"), "dev.land.status");
-        ASSERT_STR_EQ(dbx_sec(&env, "plan", "source"), "docs/work/FORWARD_PLAN.md@HEAD");
-        ASSERT_STR_EQ(dbx_sec(&env, "agents", "leaf"), "dev.agent.queue");
-        ASSERT_STR_EQ(dbx_sec(&env, "deadlines", "leaf"), "ops.mesh.device.pair.status");
-        {
-            const struct json_value *d = json_get(&env, "data");
-            const struct json_value *now = json_get(json_get(d, "plan"), "now");
-            ASSERT(now != NULL && now->num_children == 3);
-            ASSERT(json_get(json_get(d, "land"), "last_landed") != NULL);
-            ASSERT_STR_EQ(dbx_sec(&env, "land", "unavailable"), "");
-            ASSERT(json_get(json_get(d, "land"), "last_failure") != NULL);
-        }
-        /* The failure is newer than the last landing: next points at it. */
-        ASSERT_STR_EQ(dbx_sec(&env, "next", "command"), "z23 dev land status");
-        json_free(&env);
-        PASS();
+        int bad = dbx_case_healthy(out, sizeof(out), &env);
+        failures += bad;
+        if (bad == 0)
+            PASS();
     }
 
     TEST("brief: the worst case stays within 2048 bytes and shows its cuts") {
@@ -230,12 +399,14 @@ int test_devagent_brief(void)
     }
 
     TEST("brief: every failing source is a typed unavailable, not an error") {
-        static const char *const sec[] = {"node", "land", "plan", "agents", "deadlines"};
+        static const char *const sec[] = {"checkout", "node", "land", "plan",
+                                          "goals", "card", "agents", "deadlines"};
         g_mode = DBX_FAIL;
+        g_card_taken = false;
         size_t n = dbx_run(out, sizeof(out), &env);
         ASSERT(n > 0 && n <= DBX_CAP);
         ASSERT(json_get_bool(json_get(&env, "ok")));
-        for (size_t i = 0; i < 5; i++)
+        for (size_t i = 0; i < sizeof(sec) / sizeof(sec[0]); i++)
             ASSERT_STR_EQ(dbx_code(&env, sec[i]), "FIXTURE_DOWN");
         ASSERT_STR_EQ(dbx_sec(&env, "next", "command"), "z23 core status brief");
         json_free(&env);
@@ -244,13 +415,24 @@ int test_devagent_brief(void)
 
     TEST("brief: a source that answers without its fields is FIELDS_MISSING") {
         g_mode = DBX_EMPTY;
+        g_card_taken = false;
         size_t n = dbx_run(out, sizeof(out), &env);
         ASSERT(n > 0 && n <= DBX_CAP);
+        ASSERT_STR_EQ(dbx_code(&env, "checkout"), "FIELDS_MISSING");
         ASSERT_STR_EQ(dbx_code(&env, "node"), "FIELDS_MISSING");
         ASSERT_STR_EQ(dbx_code(&env, "land"), "FIELDS_MISSING");
         ASSERT_STR_EQ(dbx_code(&env, "plan"), "FIELDS_MISSING");
+        ASSERT_STR_EQ(dbx_code(&env, "goals"), "FIELDS_MISSING");
+        ASSERT_STR_EQ(dbx_code(&env, "card"), "FIELDS_MISSING");
         json_free(&env);
         PASS();
+    }
+
+    TEST("brief: every card owned is a card, not an unavailable section") {
+        int bad = dbx_case_card_owned(out, sizeof(out), &env);
+        failures += bad;
+        if (bad == 0)
+            PASS();
     }
 
 _test_next:;

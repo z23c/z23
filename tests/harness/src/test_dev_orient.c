@@ -92,7 +92,7 @@ static const char *dvo_row_str(const struct json_value *row, const char *key)
 
 /* The topics the table must answer. */
 static const char *const dvo_required_topics[] = {
-    "landing.proof", "landing.queue", "lint.gates",
+    "orient",       "landing.proof", "landing.queue", "lint.gates",
     "tests.routing", "fleet.board",   "fleet.swarm",
     "naming",
 };

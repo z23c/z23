@@ -1,0 +1,59 @@
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ *
+ * purpose: The restart card. What an agent needs to know before its first
+ *          edit, in the order it needs it: the one orient read, where the
+ *          model sits, the atom of work, the door for a model, the two
+ *          instruments that mislead by omission, and the traps to read
+ *          before fixing anything.
+ *
+ * These rows are read by dev.agent.orient topic=orient, which AGENTS.md
+ * names right after lab.brief. Keep each claim true of the tree, not of a
+ * plan; a row that describes work not yet landed belongs in FORWARD_PLAN.md.
+ *
+ * Row shape and the rule against weakening an anchor: see index.def and
+ * docs/zrc/0006-knowledge-in-the-checkout.md. */
+
+ZCL_FACT("orient", "brief_first",
+         "lab.brief is the one orient read: checkout, node, land, plan, goals, card, agents, deadlines and next in 2 KiB, each section naming its leaf.",
+         "engine/composition/commands/lab.def",
+         "The one read that orients a restarted agent.")
+ZCL_FACT("orient", "model_outside",
+         "zcode.work.start changes no source file and launches no model or build: the agent writes the C23 and Z23 judges it.",
+         "engine/composition/commands/zcode.def",
+         "launches no model or build")
+ZCL_FACT("orient", "one_file_atom",
+         "Agents finished 0 of 10 multi-file tasks and 2 of 2 single-file tasks with a pinned test: decompose work to one file plus its cases.",
+         "docs/dev/LAB.md",
+         "10 multi-file tasks and 2 of 2 single-file tasks with a pinned test")
+ZCL_FACT("orient", "lab_inline",
+         "lab.run and lab.test take a whole program as inline source over JSON, at most 256 KiB, and answer with a receipt: no checkout file is needed.",
+         "docs/dev/LAB.md",
+         "at most 256 KiB")
+ZCL_FACT("orient", "mcp_door",
+         "Every command leaf reaches a model through four MCP tools, z23_run, z23_code, z23_search and z23_describe, never one tool per leaf.",
+         "docs/agent/AGENT_API.md",
+         "General tools are `z23_search`, `z23_describe`,")
+ZCL_FACT("orient", "packet_is_safety",
+         "code.packet is a change-safety envelope of impact, gates and traps, with code only for named symbols; read a symbol with code.capsule, then code.body.",
+         "engine/composition/commands/code.def",
+         "verbatim symbol excerpts with")
+ZCL_FACT("orient", "schema_by_call",
+         "discover schema leaves most key fields represented:false; a refused call names the accepted keys in its error, and its next is discover.schema.",
+         "engine/modules/kernel/src/command_registry_input_types.c",
+         "unknown input key '%s'")
+ZCL_FACT("orient", "two_builds",
+         "dev.* leaves run in the developer build only; the product binary answers COMMAND_COMPAT_ONLY, and z23 hands dev commands to a z23-dev beside it.",
+         "engine/modules/kernel/src/command_registry_execute.c",
+         "COMMAND_COMPAT_ONLY")
+ZCL_FACT("orient", "traps_before_fix",
+         "Before fixing behavior that looks wrong, read the already shipped, intentional and pinned lists in AGENT_TRAPS.md sections 2 to 4.",
+         "docs/agent/AGENT_TRAPS.md",
+         "ALREADY SHIPPED / DEAD")
+ZCL_FACT("orient", "land_queue_only",
+         "Only the land queue pushes main: submit with dev.land.submit and follow dev.land.status by seq; pushing a branch is never the route.",
+         "AGENTS.md",
+         "Only the land queue pushes main")
+ZCL_FACT("orient", "jsonq_shape",
+         "jsonq takes get, raw, type, has, eq, count or keys and a PATH, not jq: there is no -r flag.",
+         "tools/jsonq.c",
+         "usage: jsonq get|raw|type|has|eq|count|keys PATH")

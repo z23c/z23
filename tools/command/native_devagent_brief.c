@@ -7,10 +7,14 @@
  * fails is a typed {"unavailable":{"code","why"}} field, never a crash and
  * never a guess.
  *
- *   node       core.status.brief            tip, gap, sync, peers
+ *   checkout   dev.agent.start + git      branch, head, behind, ahead, dirty
+ *   node       core.status.brief            tip, gap, sync, peers, rss_mb,
+ *                                           healthy, blocker
  *   land       dev.land.status              queued, in flight, last landed,
  *                                           last failure
  *   plan       docs/work/FORWARD_PLAN.md    first three "Now" titles at HEAD
+ *   goals      fleet.goals                  tally and the failing goals
+ *   card       fleet.objectives.brief       the one unclaimed work card
  *   agents     dev.agent.queue (status)     queued and running units
  *   deadlines  ops.mesh.device.pair.status  soonest pairing expiry
  *   next       derived from the sections above: one command
@@ -34,7 +38,9 @@
 #include <string.h>
 
 #define ZCL_DAB_LEAF "lab.brief"
-#define ZCL_DAB_DATA_CAP 1536
+/* Leaves ~430 bytes of the 2048 envelope for the header: request id,
+ * authority and session can be longer than the local operator's. */
+#define ZCL_DAB_DATA_CAP 1600
 #define ZCL_DAB_PLAN_ITEMS 3
 #define ZCL_DAB_PLAN_PATH "docs/work/FORWARD_PLAN.md"
 #define ZCL_DAB_PLAN_CAP (96 * 1024)
@@ -42,16 +48,24 @@
 #define ZCL_DAB_TIP 12
 #define ZCL_DAB_TS 25
 #define ZCL_DAB_STATE 12
-#define ZCL_DAB_REASON 100
-#define ZCL_DAB_TITLE 110
+#define ZCL_DAB_REASON 88
+#define ZCL_DAB_TITLE 96
 #define ZCL_DAB_WHY 80
 #define ZCL_DAB_WORD 20
+#define ZCL_DAB_REF 24
+#define ZCL_DAB_HEAD 15
+#define ZCL_DAB_NAME 24
+#define ZCL_DAB_OUTCOME 56
+#define ZCL_DAB_BLOCKER 40
+#define ZCL_DAB_FAIL 24
+#define ZCL_DAB_FAILS 3
 
 static const char *const k_dab_leaf[ZCL_BRIEF_SOURCE_COUNT] = {
-    "core.status.brief", "dev.land.status", ZCL_DAB_PLAN_PATH "@HEAD",
+    "dev.agent.start", "core.status.brief", "dev.land.status",
+    ZCL_DAB_PLAN_PATH "@HEAD", "fleet.goals", "fleet.objectives.brief",
     "dev.agent.queue", "ops.mesh.device.pair.status"};
 static const char *const k_dab_key[ZCL_BRIEF_SOURCE_COUNT] = {
-    "node", "land", "plan", "agents", "deadlines"};
+    "checkout", "node", "land", "plan", "goals", "card", "agents", "deadlines"};
 
 struct dab_res {
     bool ok;
@@ -65,6 +79,7 @@ struct dab_facts {
     bool land_bad;
     bool failure_newer;
     bool renew_due;
+    bool card_open;
     int64_t inflight;
 };
 
@@ -137,16 +152,46 @@ static void dab_unavailable(struct json_value *sec, const char *code,
 
 /* ---- sections ----------------------------------------------------------- */
 
+/* dev.agent.start: branch and head from situation, the dirt from worktree,
+ * and the distance from base.head that dab_live_checkout counted. A detached
+ * checkout has an empty branch and still orients. */
+static bool dab_fill_checkout(struct json_value *sec,
+                              const struct json_value *d)
+{
+    const struct json_value *sit = json_get(d, "situation");
+    const struct json_value *wt = json_get(d, "worktree");
+    const struct json_value *tracked = json_get(wt, "dirty_tracked");
+    const struct json_value *untracked = json_get(wt, "untracked");
+    if (!sit || !dab_str(sit, "head")[0] || !tracked || tracked->type != JSON_INT ||
+        !untracked || untracked->type != JSON_INT)
+        return false;
+    dab_put_str(sec, "branch", ZCL_DAB_REF, dab_str(sit, "branch"));
+    dab_put_str(sec, "head", ZCL_DAB_HEAD, dab_str(sit, "head"));
+    (void)dab_copy_scalar(sec, "behind", d, "behind");
+    (void)dab_copy_scalar(sec, "ahead", d, "ahead");
+    (void)json_push_kv_int(sec, "dirty",
+                           json_get_int(tracked) + json_get_int(untracked));
+    return true;
+}
+
 static bool dab_fill_node(struct json_value *sec, const struct json_value *d,
                           struct dab_facts *f)
 {
+    const struct json_value *gap = json_get(d, "gap");
+    const struct json_value *healthy = json_get(d, "healthy");
+    const char *sync = dab_str(d, "sync_state");
     if (!dab_copy_scalar(sec, "tip", d, "hstar"))
         return false;
     (void)dab_copy_scalar(sec, "gap", d, "gap");
-    (void)dab_copy_scalar(sec, "sync", d, "sync");
-    (void)dab_copy_scalar(sec, "peers", d, "peers");
-    const struct json_value *gap = json_get(d, "gap");
-    const char *sync = dab_str(d, "sync");
+    (void)dab_copy_scalar(sec, "sync", d, "sync_state");
+    (void)dab_copy_scalar(sec, "peers", d, "peer_count");
+    (void)dab_copy_scalar(sec, "rss_mb", d, "rss_mb");
+    if (healthy && healthy->type == JSON_BOOL)
+        (void)json_push_kv_bool(sec, "healthy", json_get_bool(healthy));
+    if (dab_str(d, "primary_blocker")[0])
+        dab_put_str(sec, "blocker", ZCL_DAB_BLOCKER, dab_str(d, "primary_blocker"));
+    /* Behind or not at tip is the brief's "bad"; a node that is at tip and
+     * still unhealthy names its blocker and lets the reader judge it. */
     f->node_bad = (gap && gap->type == JSON_INT && json_get_int(gap) > 0) ||
                   (sync[0] && strcmp(sync, "at_tip") != 0);
     return true;
@@ -260,6 +305,64 @@ static size_t dab_count(const struct json_value *d, const char *key)
     return v && v->type == JSON_ARR ? v->num_children : 0;
 }
 
+/* fleet.goals: the four-state tally, then the failing goals as
+ * "<id> <title>", at most ZCL_DAB_FAILS of them; the tally already says
+ * how many there are. */
+static bool dab_fill_goals(struct json_value *sec, const struct json_value *d)
+{
+    static const char *const k_dab_grade[] = {"pass", "partial", "fail", "unmeasured"};
+    const struct json_value *goals = json_get(d, "goals");
+    const struct json_value *sum = json_get(d, "summary");
+    struct json_value fails;
+    size_t n = dab_count(d, "goals"), found = 0;
+    if (!sum)
+        return false;
+    for (size_t i = 0; i < 4; i++)
+        if (!dab_copy_scalar(sec, k_dab_grade[i], sum, k_dab_grade[i]))
+            return false;
+    json_init(&fails);
+    json_set_array(&fails);
+    for (size_t i = 0; i < n && found < ZCL_DAB_FAILS; i++) {
+        const struct json_value *g = json_at(goals, i);
+        char id[ZCL_DAB_WORD + 1], title[ZCL_DAB_FAIL + 1];
+        char label[ZCL_DAB_FAIL + ZCL_DAB_WORD + 4], clip[ZCL_DAB_FAIL + 1];
+        struct json_value s;
+        if (strcmp(dab_str(g, "grade"), "fail") != 0)
+            continue;
+        dab_clip(id, ZCL_DAB_WORD, dab_str(g, "id"));
+        dab_clip(title, ZCL_DAB_FAIL, dab_str(g, "title"));
+        (void)snprintf(label, sizeof(label), "%s %s", id, title);
+        dab_clip(clip, ZCL_DAB_FAIL, label);
+        json_init(&s);
+        json_set_str(&s, clip);
+        (void)json_push_back(&fails, &s);
+        json_free(&s);
+        found++;
+    }
+    (void)json_push_kv(sec, "fails", &fails);
+    json_free(&fails);
+    return true;
+}
+
+/* fleet.objectives.brief: the one unclaimed card, or all_taken when every
+ * card has an owner. */
+static bool dab_fill_card(struct json_value *sec, const struct json_value *d,
+                          struct dab_facts *f)
+{
+    const struct json_value *taken = json_get(d, "all_taken");
+    if (taken && taken->type == JSON_BOOL && json_get_bool(taken)) {
+        (void)json_push_kv_bool(sec, "all_taken", true);
+        return true;
+    }
+    if (!dab_str(d, "name")[0])
+        return false;
+    dab_put_str(sec, "name", ZCL_DAB_NAME, dab_str(d, "name"));
+    dab_put_str(sec, "level", ZCL_DAB_WORD, dab_str(d, "level"));
+    dab_put_str(sec, "outcome", ZCL_DAB_OUTCOME, dab_str(d, "outcome"));
+    f->card_open = true;
+    return true;
+}
+
 static bool dab_fill_agents(struct json_value *sec, const struct json_value *d)
 {
     if (!json_get(d, "queued") && !json_get(d, "running"))
@@ -291,12 +394,18 @@ static bool dab_fill(enum zcl_devagent_brief_source src,
                      struct dab_facts *f)
 {
     switch (src) {
+    case ZCL_BRIEF_CHECKOUT:
+        return dab_fill_checkout(sec, d);
     case ZCL_BRIEF_NODE:
         return dab_fill_node(sec, d, f);
     case ZCL_BRIEF_LAND:
         return dab_fill_land(sec, d, f);
     case ZCL_BRIEF_PLAN:
         return dab_fill_plan(sec, d);
+    case ZCL_BRIEF_GOALS:
+        return dab_fill_goals(sec, d);
+    case ZCL_BRIEF_CARD:
+        return dab_fill_card(sec, d, f);
     case ZCL_BRIEF_AGENTS:
         return dab_fill_agents(sec, d);
     case ZCL_BRIEF_DEADLINES:
@@ -337,7 +446,9 @@ static void dab_section(struct json_value *body, enum zcl_devagent_brief_source 
 static void dab_next(struct json_value *body, const struct dab_facts *f)
 {
     const char *cmd = "z23 dev agent start";
-    const char *why = "nothing urgent; orient and take the first free Now item";
+    const char *why = f->card_open
+        ? "nothing urgent; take the card or the first free Now item"
+        : "nothing urgent; orient and take the first free Now item";
     struct json_value n;
     if (f->node_bad) {
         cmd = "z23 core status brief";
@@ -476,15 +587,68 @@ static bool dab_live_plan(const struct zcl_command_request *rq,
     return true;
 }
 
+/* behind = commits in base.head that the checkout lacks, ahead = the
+ * reverse; added to the dev.agent.start data only when git counts both. */
+static void dab_count_gap(const struct zcl_command_request *rq,
+                          struct json_value *data)
+{
+    const char *root = rq && rq->context ? rq->context->source_root : NULL;
+    const char *base = dab_str(json_get(data, "base"), "head");
+    const char *head = dab_str(json_get(data, "situation"), "head");
+    const char *argv[8];
+    char range[128], out[64] = "";
+    long long behind = 0, ahead = 0;
+    size_t n = 0;
+    if (!base[0] || !head[0] ||
+        strlen(base) + strlen(head) + 4 >= sizeof(range))
+        return;
+    (void)snprintf(range, sizeof(range), "%s...%s", base, head);
+    argv[n++] = "git";
+    if (root && root[0]) {
+        argv[n++] = "-C";
+        argv[n++] = root;
+    }
+    argv[n++] = "rev-list";
+    argv[n++] = "--left-right";
+    argv[n++] = "--count";
+    argv[n++] = range;
+    argv[n] = NULL;
+    if (zcl_spawn_capture(argv, out, sizeof(out) - 1, 5000) != 0 ||
+        sscanf(out, "%lld %lld", &behind, &ahead) != 2)
+        return;
+    (void)json_push_kv_int(data, "behind", behind);
+    (void)json_push_kv_int(data, "ahead", ahead);
+}
+
+/* dev.agent.start for this checkout (cwd = the source root), then the
+ * distance from base.head. The leaf alone is the section; the count is
+ * additive and its absence only omits two fields. */
+static bool dab_live_checkout(const struct zcl_command_request *rq,
+                              struct json_value *data, char *code, size_t ccap,
+                              char *why, size_t wcap)
+{
+    const char *root = rq && rq->context ? rq->context->source_root : NULL;
+    char input[320] = "{}";
+    if (root && root[0] && strlen(root) < 256 && !strpbrk(root, "\"\\"))
+        (void)snprintf(input, sizeof(input), "{\"cwd\":\"%s\"}", root);
+    if (!dab_run_leaf(rq, k_dab_leaf[ZCL_BRIEF_CHECKOUT], input, data, code,
+                      ccap, why, wcap))
+        return false;
+    dab_count_gap(rq, data);
+    return true;
+}
+
 static bool dab_live(const struct zcl_command_request *rq,
                      enum zcl_devagent_brief_source src, struct json_value *data,
                      char *code, size_t ccap, char *why, size_t wcap)
 {
     char input[320] = "{}";
     const char *sd = rq && rq->input ? dab_str(rq->input, "state_dir") : "";
+    struct zcl_native_rpc_target target;
+    bool ok;
     switch (src) {
-    case ZCL_BRIEF_NODE:
-        break;
+    case ZCL_BRIEF_CHECKOUT:
+        return dab_live_checkout(rq, data, code, ccap, why, wcap);
     case ZCL_BRIEF_LAND:
         (void)snprintf(input, sizeof(input), "{\"json\":true}");
         break;
@@ -497,10 +661,22 @@ static bool dab_live(const struct zcl_command_request *rq,
         break;
     case ZCL_BRIEF_PLAN:
         return dab_live_plan(rq, data, code, ccap, why, wcap);
+    case ZCL_BRIEF_NODE:
+    case ZCL_BRIEF_GOALS:
+    case ZCL_BRIEF_CARD:
+        break;
     default:
         return false;
     }
-    return dab_run_leaf(rq, k_dab_leaf[src], input, data, code, ccap, why, wcap);
+    if (src != ZCL_BRIEF_NODE)
+        return dab_run_leaf(rq, k_dab_leaf[src], input, data, code, ccap, why, wcap);
+    /* The brief asks the release node from whichever build runs it, through
+     * the shared rule (native_command.h); a datadir the operator named is
+     * kept and the lane node is asked instead. */
+    zcl_native_rpc_target_enter(&target, ZCL_NATIVE_RPC_PROBE);
+    ok = dab_run_leaf(rq, k_dab_leaf[src], input, data, code, ccap, why, wcap);
+    zcl_native_rpc_target_leave(&target);
+    return ok;
 }
 
 static void dab_fetch(const struct zcl_command_request *rq,
