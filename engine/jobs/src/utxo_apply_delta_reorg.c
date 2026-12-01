@@ -558,29 +558,30 @@ bool utxo_apply_unwind_write_cursor(sqlite3 *db, uint64_t value)
  * ZCL_FINALITY_DEPTH = 10, a partition longer than 10 blocks on both sides
  * never reconverges, so the refusal must be named, not only logged.
  *
- * height_is_immutable() (validation/checkpoint.h) is the predicate that
- * DEFINES the refusal — the fork point sits at or below tip - FINALITY_DEPTH,
- * so every block above it is already final. It is READ here, never
- * re-implemented and never redefined, and it picks the reason token: a
- * refusal whose fork point is somehow not immutable is a different fault and
- * must not borrow this name. Either way a blocker is raised; there is no path
- * through this helper that stays quiet.
+ * The common ancestor survives an unwind. Only its first disconnected
+ * child can cross the immutable boundary. A negative fork height means
+ * the bounded walk found no matching ancestor.
  *
  * BLOCKER_PERMANENT: a consensus refusal is never auto-retried. See the
  * ZCL_BLOCKER_REMEDY / ZCL_BLOCKER_DECISION rows for
  * `chain.reorg_refused_below_finality`. */
 void utxo_apply_reorg_name_refusal_blocker(int tip_h, int fork_h)
 {
-    const bool immutable = height_is_immutable(tip_h, fork_h);
     char reason[BLOCKER_REASON_MAX];
-    snprintf(reason, sizeof(reason),
-             "%s: unwind REFUSED tip=%d fork=%d depth=%d > "
-             "ZCL_FINALITY_DEPTH=%d. Heights <= %d are final; this node keeps "
-             "its own chain and will not rewind them. A split this deep does "
-             "not reconverge on its own.",
-             immutable ? "reorg_below_finality" : "reorg_refused_unclassified",
-             tip_h, fork_h, tip_h - fork_h, ZCL_FINALITY_DEPTH,
-             tip_h - ZCL_FINALITY_DEPTH);
+    if (fork_h < 0) {
+        snprintf(reason, sizeof(reason),
+                 "reorg_below_finality: unwind REFUSED tip=%d fork=unknown depth=unknown "
+                 "search_floor=%d ZCL_FINALITY_DEPTH=%d. No common block verified in the search window.",
+                 tip_h, tip_h > ZCL_FINALITY_DEPTH ? tip_h - ZCL_FINALITY_DEPTH : 0,
+                 ZCL_FINALITY_DEPTH);
+    } else {
+        int depth = tip_h - fork_h;
+        bool below = fork_h < tip_h && height_is_immutable(tip_h, fork_h + 1);
+        snprintf(reason, sizeof(reason),
+                 "%s: unwind REFUSED tip=%d fork=%d depth=%d ZCL_FINALITY_DEPTH=%d.",
+                 below ? "reorg_below_finality" : "reorg_refused_unclassified",
+                 tip_h, fork_h, depth, ZCL_FINALITY_DEPTH);
+    }
 
     struct blocker_record b;
     if (blocker_init(&b, "chain.reorg_refused_below_finality", "utxo_apply",
@@ -774,9 +775,13 @@ bool utxo_apply_reorg_gate(int cursor, int fork, const char **reason)
  * the EV_BLOCK_REJECTED event and the typed blocker. */
 static void utxo_apply_reorg_emit_refusal(int tip_h, int fork_h)
 {
-    event_emitf(EV_BLOCK_REJECTED, 0,
-                "utxo_apply unwind_below_finality tip=%d fork=%d depth=%d",
-                tip_h, fork_h, tip_h - fork_h);
+    if (fork_h < 0)
+        event_emitf(EV_BLOCK_REJECTED, 0,
+                    "utxo_apply unwind_below_finality tip=%d fork=unknown depth=unknown", tip_h);
+    else
+        event_emitf(EV_BLOCK_REJECTED, 0,
+                    "utxo_apply unwind_below_finality tip=%d fork=%d depth=%d",
+                    tip_h, fork_h, tip_h - fork_h);
     utxo_apply_reorg_name_refusal_blocker(tip_h, fork_h);
 }
 
@@ -874,9 +879,9 @@ bool utxo_apply_reorg_unwind_if_needed(sqlite3 *db,
     if (utxo_apply_reorg_fork_below_finality(fork, floor_h)) {
         LOG_WARN("utxo_apply",
             "[utxo_apply] reorg unwind refused below finality floor "
-            "tip=%d fork<%d depth>%d (ZCL_FINALITY_DEPTH=%d)",
-            C - 1, floor_h, ZCL_FINALITY_DEPTH, ZCL_FINALITY_DEPTH);
-        utxo_apply_reorg_emit_refusal(C - 1, floor_h - 1);
+            "tip=%d fork=unknown depth=unknown search_floor=%d (ZCL_FINALITY_DEPTH=%d)",
+            C - 1, floor_h, ZCL_FINALITY_DEPTH);
+        utxo_apply_reorg_emit_refusal(C - 1, fork);
         return false;
     }
     int fork_plus1 = fork + 1;  /* first height to disconnect (== 0 if F<0) */

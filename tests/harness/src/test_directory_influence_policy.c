@@ -374,6 +374,18 @@ static int test_deep_reorg_refusal_fires(void)
         ASSERT(strstr(s.reason, "reorg_below_finality") == NULL);
 
         blocker_clear(REORG_REFUSAL_ID);
+        utxo_apply_reorg_name_refusal_blocker(5000, 4990);
+        ASSERT(blocker_find_by_id_prefix(REORG_REFUSAL_ID, &s));
+        ASSERT(strstr(s.reason, "reorg_refused_unclassified") != NULL);
+        ASSERT(strstr(s.reason, "depth=10 ") != NULL);
+
+        blocker_clear(REORG_REFUSAL_ID);
+        utxo_apply_reorg_name_refusal_blocker(5000, -1);
+        ASSERT(blocker_find_by_id_prefix(REORG_REFUSAL_ID, &s));
+        ASSERT(strstr(s.reason, "fork=unknown depth=unknown") != NULL);
+        ASSERT(strstr(s.reason, "search_floor=4990") != NULL);
+
+        blocker_clear(REORG_REFUSAL_ID);
         PASS();
     } _test_next:;
     return failures;
