@@ -483,13 +483,16 @@ fetch() {
     if [[ -f "$dest" && "$(vp_sha256_file "$dest")" == "$sha" ]]; then
         say "cached  $(basename "$dest")"
     else
-        [[ "$OFFLINE" == "1" ]] &&
-            die "offline cache miss or checksum failure: $(basename "$dest")"
+        [[ "$OFFLINE" == "1" ]] && die "offline cache miss or checksum failure: $(basename "$dest")"
         say "fetch   $url"
         if command -v curl >/dev/null 2>&1; then
             curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 -o "$dest.tmp" "$url"
         else
-            need wget; wget -q -O "$dest.tmp" "$url"
+            # No wget --retry flags: they are not portable (busybox and older
+            # GNU wget lack --retry-on-http-error) and -t does not retry HTTP
+            # errors. wget exits non-zero on any HTTP error, so the loop is
+            # the retry: first try plus three retries, as curl's --retry 3 does.
+            need wget; wget_try=0; until wget -q -O "$dest.tmp" "$url"; do wget_try=$((wget_try + 1)); [ "$wget_try" -lt 4 ] || die "wget failed after $wget_try tries: $url"; sleep 2; done
         fi
         [[ "$(vp_sha256_file "$dest.tmp")" == "$sha" ]] \
             || die "SHA256 mismatch for $url (expected $sha)"

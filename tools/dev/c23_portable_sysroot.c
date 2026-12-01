@@ -504,8 +504,19 @@ static int cps_download(const char *url, const char *part)
         return 1;
     }
     {
+        /* The shape of the curl argv above: the first try plus three retries,
+         * two seconds apart. wget's HTTP-error retry flags are not portable
+         * and wget exits non-zero on any HTTP error, so the loop is the
+         * retry. */
         char *argv[] = {wget, "-q", "-O", (char *)part, (char *)url, NULL};
-        return cps_status(argv, 0);
+        int rc;
+        int try;
+        for (try = 1;; try++) {
+            rc = cps_status(argv, 0);
+            if (rc == 0 || try == 4)
+                return rc;
+            sleep(2);
+        }
     }
 }
 

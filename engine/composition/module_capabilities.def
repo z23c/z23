@@ -1555,7 +1555,7 @@ ZCL_MODULE_CAPABILITY("tools/dev/make_help.c", CAP_FS_READ|CAP_FS_WRITE, "prints
 ZCL_MODULE_CAPABILITY("tools/dev/c23_portable_release.c", CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE, "rebuilds the six portable products at the glibc 2.31 floor, requires real Tor, and refuses a source epoch that moved")
 ZCL_MODULE_CAPABILITY("tools/dev/agent_clear_stale_reindex.c", CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE, "archives a stale dev-lane reindex marker after the lane serves the marker anchor")
 ZCL_MODULE_CAPABILITY("tools/dev/watcher_session_stop.c", CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE|CAP_CLOCK, "proves dev begin and stop against recorded watcher stand-ins and retires a session only by its birth")
-ZCL_MODULE_CAPABILITY("tools/dev/c23_portable_sysroot.c", CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE, "prepares the pinned glibc 2.31 sysroot and proves the portable compiler wrapper stays on the x86-64 baseline")
+ZCL_MODULE_CAPABILITY("tools/dev/c23_portable_sysroot.c", CAP_CLOCK|CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE, "prepares the pinned glibc 2.31 sysroot and proves the portable compiler wrapper stays on the x86-64 baseline; sleeps two seconds between wget fallback retries")
 ZCL_MODULE_CAPABILITY("tools/dev/repro_network_policy.c", CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE, "proves reproduction goals force offline cache-free builds before vendor inputs are parsed")
 ZCL_MODULE_CAPABILITY("tools/dev/rom_bundle_replicate.c", CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE, "copies a consensus-state bundle and its replay receipt and proves the copy with the SHA3 tool")
 ZCL_MODULE_CAPABILITY("tools/dev/build_epoch_integrity.c", CAP_PROCESS|CAP_FS_READ|CAP_FS_WRITE, "runs the two build-epoch compile probes behind a fail-open input cache")

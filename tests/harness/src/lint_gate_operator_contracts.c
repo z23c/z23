@@ -230,6 +230,16 @@ int t_remote_node_update_contract(void)
         ASSERT(strstr(script,
                "curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 "
                "-o \"$dest.tmp\" \"$url\"") != NULL);
+        /* The curl-less fallback has the same exposure and cannot copy the
+         * flags: wget's --retry-on-http-error is not portable (busybox and
+         * older GNU wget lack it) and -t does not retry HTTP errors. wget
+         * exits non-zero on any HTTP error, so the fallback retries as a
+         * loop: the first try plus three retries, two seconds apart, which
+         * is what curl's --retry 3 --retry-delay 2 does. */
+        ASSERT(strstr(script,
+               "until wget -q -O \"$dest.tmp\" \"$url\"; do") != NULL);
+        ASSERT(strstr(script,
+               "[ \"$wget_try\" -lt 4 ] || die") != NULL);
         free(script);
         script = NULL;
 
@@ -243,6 +253,11 @@ int t_remote_node_update_contract(void)
         ASSERT(strstr(sysroot,
                "\"-fsSL\", \"--retry\", \"3\", \"--retry-all-errors\", "
                "\"--retry-delay\", \"2\", \"-o\"") != NULL);
+        /* Its wget fallback pins the argv and the loop: the first try plus
+         * three retries (see above). */
+        ASSERT(strstr(sysroot,
+               "\"-q\", \"-O\", (char *)part, (char *)url, NULL") != NULL);
+        ASSERT(strstr(sysroot, "if (rc == 0 || try == 4)") != NULL);
         free(sysroot);
         sysroot = NULL;
 
