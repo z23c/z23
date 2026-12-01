@@ -371,6 +371,8 @@ void zcl_native_handle_zcode_seed_status(
                            (int64_t)vcs_service_book_key_count(book));
     (void)json_push_kv_int(&bj, "events",
                            (int64_t)vcs_service_book_event_count(book));
+    (void)json_push_kv_int(&bj, "events_max",
+                           (int64_t)VCS_SERVICE_MAX_EVENTS);
     (void)json_push_kv_int(&bj, "corrupt_wires",
                            (int64_t)vcs_service_book_corrupt_count(book));
     (void)json_push_kv_bool(&bj, "truncated",

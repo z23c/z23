@@ -3546,7 +3546,11 @@ ZCL_COMMAND_READY_READ(
     "downloads, queue priority, pin allowance, announce rate, request "
     "burst). Optional `pubkey` (66-hex) filters one key and adds the "
     "per-kind offence and no-credit breakdowns; `day` pins the window "
-    "(default: host today). Rows are bounded (32, rows_truncated flags "
+    "(default: host today). The book block carries events, events_max "
+    "and truncated: truncated:true means the book is past its frozen "
+    "event bound (the reply to a new fact is full), its balances are "
+    "partial and redelivery is deduped only for loaded events. Rows are "
+    "bounded (32, rows_truncated flags "
     "the rest); the reply carries the frozen policy_table, the explicit "
     "never_earns_credit list, and the locality note (no global ZCODE "
     "mint for bandwidth — a Sybil upload loop earns nothing).",

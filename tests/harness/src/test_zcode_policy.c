@@ -28,6 +28,11 @@
  *      upload volume, then ratio >= 1).
  *   8. Determinism: replaying the durable wires reproduces the book
  *      exactly; corrupt / id-mismatched wires are skipped and counted.
+ *   9. The event bound: a book at VCS_SERVICE_MAX_EVENTS refuses the
+ *      next credit / publish / offence / no-credit fact with its typed
+ *      FULL result and writes nothing; a directory past the bound keeps
+ *      the smallest event ids — the same set on every load — and says
+ *      so (truncated).
  *
  * Handlers run in-process on ./test-tmp datadirs; CHAIN_MAIN is pinned so
  * the chain-id and reward rules are deterministic. */
@@ -51,6 +56,7 @@
 #include "vcs/service_receipt.h"
 
 #include <secp256k1.h>
+#include "crypto/sha3.h"
 #include "vcs/package_service.h"
 #include "vcs/package_store.h"
 
@@ -994,6 +1000,451 @@ static int t_book_linked_event(void)
     return failures;
 }
 
+/* ── 9. the event bound ──────────────────────────────────────────────── *
+ * The bound cases need VCS_SERVICE_MAX_EVENTS valid wires. Going through
+ * the API would cost one temp + fsync + rename and one sorted-array
+ * shift per event; the loader replays ascending, so a directory written
+ * directly is both faster and the thing under test. This is the header's
+ * frozen 96-byte wire and its domain-separated content id, written by
+ * hand — which also pins the wire format: a change to either breaks
+ * here, loudly. */
+
+static void zpy_wire_put64(uint8_t *p, uint64_t v)
+{
+    for (size_t i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* kind 1 (upload: subject, bytes) or kind 4 (offence: sub, seq). */
+static void zpy_wire_event(int kind, const uint8_t key[33], uint8_t sub,
+                           const uint8_t subject[32], uint64_t bytes,
+                           uint32_t seq, uint8_t wire[VCS_SERVICE_WIRE_BYTES])
+{
+    memset(wire, 0, VCS_SERVICE_WIRE_BYTES);
+    memcpy(wire, "ZSV1", 4);
+    wire[4] = (uint8_t)kind;
+    wire[5] = sub;
+    memcpy(wire + 8, key, 33);
+    if (subject)
+        memcpy(wire + 41, subject, 32);
+    zpy_wire_put64(wire + 73, bytes);
+    zpy_wire_put64(wire + 81, 20000); /* the civil day */
+    for (size_t i = 0; i < 4; i++)
+        wire[89 + i] = (uint8_t)(seq >> (8 * i));
+}
+
+static void zpy_wire_id(const uint8_t wire[VCS_SERVICE_WIRE_BYTES],
+                        uint8_t id[32])
+{
+    static const uint8_t domain[] = "zcl.zcode_service_event.v1";
+    struct sha3_256_ctx c;
+    sha3_256_init(&c);
+    sha3_256_write(&c, domain, sizeof(domain) - 1u);
+    sha3_256_write(&c, wire, VCS_SERVICE_WIRE_BYTES);
+    sha3_256_finalize(&c, id);
+}
+
+static bool zpy_wire_store(const char *events, const uint8_t id[32],
+                           const uint8_t wire[VCS_SERVICE_WIRE_BYTES])
+{
+    char hex[65], path[4400];
+    zpy_hex_enc(id, 32, hex);
+    snprintf(path, sizeof(path), "%s/%s", events, hex);
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        return false;
+    bool ok = fwrite(wire, 1, VCS_SERVICE_WIRE_BYTES, f) ==
+                  VCS_SERVICE_WIRE_BYTES &&
+              fclose(f) == 0;
+    return ok;
+}
+
+/* Hex64 names under the events directory (what the loader will see). */
+static size_t zpy_events_count(const char *events)
+{
+    DIR *dir = opendir(events);
+    if (!dir)
+        return 0;
+    size_t n = 0;
+    const struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL)
+        if (strlen(ent->d_name) == 64)
+            n++;
+    closedir(dir);
+    return n;
+}
+
+/* Redirect stderr to a scratch file for `fn`, then hand back what landed
+ * in it (the ndc_capture_stderr pattern). False when the plumbing failed:
+ * callers treat that as a FAIL, the captured text is what is under test. */
+static bool zpy_capture_stderr(void (*fn)(void), char *out, size_t out_len)
+{
+    if (out && out_len > 0)
+        out[0] = '\0';
+    char path[256];
+    snprintf(path, sizeof(path), "./test-tmp/zpy_bound_stderr_%d.log",
+             (int)getpid());
+    fflush(stderr);
+    int saved_fd = dup(STDERR_FILENO);
+    FILE *capf = (saved_fd >= 0) ? fopen(path, "w+") : NULL;
+    if (!capf) {
+        if (saved_fd >= 0)
+            close(saved_fd);
+        return false;
+    }
+    dup2(fileno(capf), STDERR_FILENO);
+    fn();
+    fflush(stderr);
+    dup2(saved_fd, STDERR_FILENO);
+    close(saved_fd);
+    if (out && out_len > 0) {
+        long sz = ftell(capf);
+        if (sz > 0) {
+            rewind(capf);
+            size_t want = (size_t)sz < out_len - 1 ? (size_t)sz : out_len - 1;
+            size_t got = fread(out, 1, want, capf);
+            out[got] = '\0';
+        }
+    }
+    fclose(capf);
+    unlink(path);
+    return true;
+}
+
+static size_t zpy_count(const char *hay, const char *needle)
+{
+    size_t n = 0;
+    for (const char *p = strstr(hay, needle); p;
+         p = strstr(p + 1, needle))
+        n++;
+    return n;
+}
+
+/* Write `count` offence wires for `key` straight into the events
+ * directory (seq = running counter keeps the wires, so the ids, apart).
+ * With drop_00 any wire whose id starts with 0x00 is skipped, so a
+ * 0x00-prefixed set written beside it is guaranteed to sort first. */
+static bool zpy_fill_offences(const char *events, const uint8_t key[33],
+                              size_t count, bool drop_00)
+{
+    size_t written = 0;
+    for (uint32_t seq = 0; written < count; seq++) {
+        uint8_t wire[VCS_SERVICE_WIRE_BYTES], id[32];
+        zpy_wire_event(4, key, 0, NULL, 0, seq, wire);
+        zpy_wire_id(wire, id);
+        if (drop_00 && id[0] == 0x00)
+            continue;
+        if (!zpy_wire_store(events, id, wire))
+            return false;
+        written++;
+    }
+    return true;
+}
+
+static struct vcs_service_book *zpy_bound_book;
+static const struct zpy_book_fx *zpy_bound_fx;
+static enum vcs_service_credit_result zpy_bound_cr[4];
+static enum vcs_service_record_result zpy_bound_rr[4];
+
+/* Every kind of new fact against a book at the bound, plus the two
+ * no-op paths that must still win over the bound: a retry of a refused
+ * credit (FULL again, never REPLAYED_REQUEST) and the exact redelivery
+ * of a known event (DUPLICATE). */
+static void zpy_bound_refuse_run(void)
+{
+    const struct zpy_book_fx *fx = zpy_bound_fx;
+    struct vcs_service_book *b = zpy_bound_book;
+    zpy_bound_cr[0] = vcs_service_credit_upload(b, fx->key_b, fx->req1,
+                                                4096, 20000);
+    zpy_bound_cr[1] = vcs_service_credit_download(b, fx->key_b, fx->req2,
+                                                  4096, 20000);
+    zpy_bound_cr[2] = vcs_service_credit_upload(b, fx->key_b, fx->req1,
+                                                4096, 20000);
+    zpy_bound_cr[3] = vcs_service_credit_upload(b, fx->key_a, fx->req1,
+                                                4096, 20000);
+    zpy_bound_rr[0] = vcs_service_record_publish(b, fx->key_b, fx->rel1,
+                                                 20000);
+    zpy_bound_rr[1] = vcs_service_record_offence(
+        b, fx->key_b, VCS_POLICY_OFFENCE_UNREQUESTED_BYTES, 20000);
+    zpy_bound_rr[2] = vcs_service_record_no_credit(
+        b, fx->key_b, VCS_POLICY_NO_CREDIT_UNVERIFIED, 10, 20000);
+    zpy_bound_rr[3] = vcs_service_record_offence(
+        b, fx->key_a, VCS_POLICY_OFFENCE_UNREQUESTED_BYTES, 20000);
+}
+
+/* Keys, ids and bound-1 offence wires for key A, written directly. */
+static bool zpy_bound_prepare(struct zpy_book_fx *fx, char *events,
+                              size_t events_size)
+{
+    snprintf(fx->zcode_dir, sizeof(fx->zcode_dir),
+             "test-tmp/zpy_bound_%ld/zcode", (long)getpid());
+    zpy_rm_rf(fx->zcode_dir);
+    zpy_pub(0x81, fx->key_a);
+    zpy_pub(0x82, fx->key_b);
+    zpy_root(0x91, fx->req1);
+    zpy_root(0x92, fx->req2);
+    zpy_root(0x93, fx->req3);
+    zpy_root(0xa1, fx->rel1);
+    snprintf(events, events_size, "%s/service/events", fx->zcode_dir);
+    return zpy_mkdir_p(events) &&
+           zpy_fill_offences(events, fx->key_a, VCS_SERVICE_MAX_EVENTS - 1,
+                             true);
+}
+
+/* Load, then spend the last free event slot through the API, so the dedup
+ * path has a real redelivery to find on the full book. NULL unless the
+ * book ends up at the bound, complete. */
+static struct vcs_service_book *zpy_bound_book_at_bound(
+    const struct zpy_book_fx *fx)
+{
+    struct vcs_service_book *book = vcs_service_book_load(fx->zcode_dir);
+    bool ok = book && vcs_service_book_event_count(book) ==
+                         VCS_SERVICE_MAX_EVENTS - 1 &&
+              !vcs_service_book_truncated(book) &&
+              vcs_service_credit_upload(book, fx->key_a, fx->req1, 4096,
+                                        20000) == VCS_SERVICE_CREDIT_OK &&
+              vcs_service_book_event_count(book) == VCS_SERVICE_MAX_EVENTS &&
+              !vcs_service_book_truncated(book);
+    if (!ok) {
+        vcs_service_book_free(book);
+        return NULL;
+    }
+    return book;
+}
+
+static int zpy_bound_result_checks(bool captured)
+{
+    int failures = 0;
+    ZPY_CHECK("bound: credit upload / download / retry refuse FULL",
+              captured && zpy_bound_cr[0] == VCS_SERVICE_CREDIT_FULL &&
+                  zpy_bound_cr[1] == VCS_SERVICE_CREDIT_FULL &&
+                  zpy_bound_cr[2] == VCS_SERVICE_CREDIT_FULL);
+    ZPY_CHECK("bound: exact redelivery on a full book is still DUPLICATE",
+              captured && zpy_bound_cr[3] == VCS_SERVICE_CREDIT_DUPLICATE);
+    ZPY_CHECK("bound: publish / offence / no-credit refuse FULL",
+              captured && zpy_bound_rr[0] == VCS_SERVICE_RECORD_FULL &&
+                  zpy_bound_rr[1] == VCS_SERVICE_RECORD_FULL &&
+                  zpy_bound_rr[2] == VCS_SERVICE_RECORD_FULL &&
+                  zpy_bound_rr[3] == VCS_SERVICE_RECORD_FULL);
+    return failures;
+}
+
+static int zpy_bound_trace_checks(bool captured, const char *log,
+                                  const struct vcs_service_book *book,
+                                  const char *events)
+{
+    int failures = 0;
+    ZPY_CHECK("bound: the transition is logged once, no per-event error",
+              captured &&
+                  zpy_count(log, "service book full: event bound") == 1 &&
+                  strstr(log, "event bound reached (") == NULL &&
+                  strstr(log, "event id bound reached") == NULL);
+    ZPY_CHECK("bound: nothing written, nothing inserted",
+              book && zpy_events_count(events) == VCS_SERVICE_MAX_EVENTS &&
+                  vcs_service_book_event_count(book) ==
+                      VCS_SERVICE_MAX_EVENTS &&
+                  vcs_service_book_key_count(book) == 1 &&
+                  vcs_service_book_truncated(book));
+    return failures;
+}
+
+static int zpy_bound_refuse_checks(const struct zpy_book_fx *fx,
+                                   struct vcs_service_book *book,
+                                   const char *events)
+{
+    char log[8192];
+    zpy_bound_book = book;
+    zpy_bound_fx = fx;
+    bool captured = zpy_capture_stderr(zpy_bound_refuse_run, log,
+                                       sizeof(log));
+    int failures = zpy_bound_result_checks(captured);
+    failures += zpy_bound_trace_checks(captured, log, book, events);
+    return failures;
+}
+
+/* The directory itself is exactly at the bound: a fresh load sees a
+ * complete book. Full is what the writer says, not the disk. */
+static int zpy_bound_reload_checks(const struct zpy_book_fx *fx,
+                                   const char *events)
+{
+    int failures = 0;
+    struct vcs_service_book *book = vcs_service_book_load(fx->zcode_dir);
+    ZPY_CHECK("bound: a reload of the untouched directory is complete",
+              book && vcs_service_book_event_count(book) ==
+                          VCS_SERVICE_MAX_EVENTS &&
+                  !vcs_service_book_truncated(book) &&
+                  zpy_events_count(events) == VCS_SERVICE_MAX_EVENTS);
+    vcs_service_book_free(book);
+    return failures;
+}
+
+static int t_book_bound(void)
+{
+    int failures = 0;
+    struct zpy_book_fx fx;
+    char events[4400];
+    bool ready = zpy_bound_prepare(&fx, events, sizeof(events));
+    ZPY_CHECK("bound: bound-1 wires prepared", ready);
+    struct vcs_service_book *book =
+        ready ? zpy_bound_book_at_bound(&fx) : NULL;
+    ZPY_CHECK("bound: a book at the bound is complete, not truncated",
+              book != NULL);
+    if (book)
+        failures += zpy_bound_refuse_checks(&fx, book, events);
+    vcs_service_book_free(book);
+    failures += zpy_bound_reload_checks(&fx, events);
+    zpy_rm_rf(fx.zcode_dir);
+    return failures;
+}
+
+/* `count` upload wires for `key`, brute-forced to ids starting with
+ * 0x00: the smallest names in any directory that holds them, so which
+ * wires survive an over-bound load is known before the load runs. */
+static bool zpy_fill_uploads_first(const char *events, const uint8_t key[33],
+                                   size_t count)
+{
+    size_t written = 0;
+    for (uint32_t nonce = 0; written < count; nonce++) {
+        uint8_t subject[32], wire[VCS_SERVICE_WIRE_BYTES], id[32];
+        memset(subject, 0, sizeof(subject));
+        zpy_wire_put64(subject, 0x5a5a0000u + nonce);
+        zpy_wire_event(1, key, 0, subject, 1000 + written, 0, wire);
+        zpy_wire_id(wire, id);
+        if (id[0] != 0x00)
+            continue;
+        if (!zpy_wire_store(events, id, wire))
+            return false;
+        written++;
+    }
+    return true;
+}
+
+static struct vcs_service_book *zpy_over_book;
+static const char *zpy_over_dir;
+
+static void zpy_over_load_run(void)
+{
+    zpy_over_book = vcs_service_book_load(zpy_over_dir);
+}
+
+#define ZPY_OVER_EXTRA 5u /* wires past the bound, all with 0x00 ids */
+
+static bool zpy_over_prepare(struct zpy_book_fx *fx, char *events,
+                             size_t events_size)
+{
+    snprintf(fx->zcode_dir, sizeof(fx->zcode_dir),
+             "test-tmp/zpy_bover_%ld/zcode", (long)getpid());
+    zpy_rm_rf(fx->zcode_dir);
+    zpy_pub(0xb1, fx->key_a);
+    zpy_pub(0xb2, fx->key_b);
+    snprintf(events, events_size, "%s/service/events", fx->zcode_dir);
+    return zpy_mkdir_p(events) &&
+           zpy_fill_offences(events, fx->key_a, VCS_SERVICE_MAX_EVENTS,
+                             true) &&
+           zpy_fill_uploads_first(events, fx->key_b, ZPY_OVER_EXTRA);
+}
+
+static int zpy_over_log_check(bool captured, const char *log)
+{
+    char line[160];
+    snprintf(line, sizeof(line),
+             "service book past its event bound %u: %zu event wires on disk, "
+             "%zu loaded",
+             VCS_SERVICE_MAX_EVENTS,
+             (size_t)VCS_SERVICE_MAX_EVENTS + ZPY_OVER_EXTRA,
+             (size_t)VCS_SERVICE_MAX_EVENTS);
+    int failures = 0;
+    ZPY_CHECK("bound over: one warning naming both counts",
+              captured &&
+                  zpy_count(log, "service book past its event bound") == 1 &&
+                  strstr(log, line) != NULL);
+    return failures;
+}
+
+/* The first (captured) load: exactly the bound, the known kept set. */
+static int zpy_over_first_load_checks(const struct zpy_book_fx *fx,
+                                      char dump_a[1024], char dump_b[1024],
+                                      bool *captured)
+{
+    int failures = 0;
+    char log[8192];
+    zpy_over_dir = fx->zcode_dir;
+    *captured = zpy_capture_stderr(zpy_over_load_run, log, sizeof(log));
+    struct vcs_service_book *book = zpy_over_book;
+    ZPY_CHECK("bound over: loads exactly the bound and says truncated",
+              *captured && book &&
+                  vcs_service_book_event_count(book) ==
+                      VCS_SERVICE_MAX_EVENTS &&
+                  vcs_service_book_truncated(book) &&
+                  vcs_service_book_key_count(book) == 2);
+    struct vcs_service_key_totals ka, kb;
+    bool totals =
+        book && vcs_service_key_totals(book, fx->key_a, 20000, &ka) &&
+        vcs_service_key_totals(book, fx->key_b, 20000, &kb);
+    ZPY_CHECK("bound over: the kept set is the smallest event ids",
+              totals && ka.offence_total ==
+                            VCS_SERVICE_MAX_EVENTS - ZPY_OVER_EXTRA &&
+                  kb.verified_bytes_uploaded ==
+                      1000 + 1001 + 1002 + 1003 + 1004);
+    failures += zpy_over_log_check(*captured, log);
+    if (book) {
+        zpy_book_dump(book, fx->key_a, 20000, dump_a, 1024);
+        zpy_book_dump(book, fx->key_b, 20000, dump_b, 1024);
+    }
+    vcs_service_book_free(book);
+    return failures;
+}
+
+/* The second load runs uncaptured (its own single warning is expected on
+ * the test's stderr) and must land on the same set, without writing. */
+static int zpy_over_second_load_checks(const struct zpy_book_fx *fx,
+                                       const char *events,
+                                       const char *dump_a0,
+                                       const char *dump_b0)
+{
+    int failures = 0;
+    char dump_a[1024] = {0}, dump_b[1024] = {0};
+    struct vcs_service_book *book = vcs_service_book_load(fx->zcode_dir);
+    ZPY_CHECK("bound over: a second load keeps the same count, writes nothing",
+              book && vcs_service_book_event_count(book) ==
+                          VCS_SERVICE_MAX_EVENTS &&
+                  vcs_service_book_truncated(book) &&
+                  zpy_events_count(events) ==
+                      VCS_SERVICE_MAX_EVENTS + ZPY_OVER_EXTRA);
+    if (book) {
+        zpy_book_dump(book, fx->key_a, 20000, dump_a, sizeof(dump_a));
+        zpy_book_dump(book, fx->key_b, 20000, dump_b, sizeof(dump_b));
+    }
+    ZPY_CHECK("bound over: both keys' totals are identical across loads",
+              dump_a0[0] != '\0' && dump_b0[0] != '\0' &&
+                  strcmp(dump_a0, dump_a) == 0 &&
+                  strcmp(dump_b0, dump_b) == 0);
+    vcs_service_book_free(book);
+    return failures;
+}
+
+static int zpy_over_status_checks(void); /* below, after zpy_cmd_init */
+
+static int t_book_bound_over(void)
+{
+    int failures = 0;
+    struct zpy_book_fx fx;
+    char events[4400], dump_a[1024] = {0}, dump_b[1024] = {0};
+    bool ready = zpy_over_prepare(&fx, events, sizeof(events));
+    ZPY_CHECK("bound over: bound+k wires prepared",
+              ready && zpy_events_count(events) ==
+                           VCS_SERVICE_MAX_EVENTS + ZPY_OVER_EXTRA);
+    bool captured = false;
+    if (ready) {
+        failures += zpy_over_first_load_checks(&fx, dump_a, dump_b,
+                                               &captured);
+        failures += zpy_over_status_checks();
+    }
+    failures += zpy_over_second_load_checks(&fx, events, dump_a, dump_b);
+    zpy_rm_rf(fx.zcode_dir);
+    return failures;
+}
+
 
 /* ── 5. the typed commands over fixture datadirs ────────────────────── */
 
@@ -1018,6 +1469,33 @@ static void zpy_cmd_free(struct zpy_cmd *c)
 {
     zcl_command_reply_free(&c->reply);
     json_free(&c->input);
+}
+
+/* The real status leaf against the over-bound directory that
+ * t_book_bound_over leaves in place: the book block names the count, the
+ * bound and the truncation. */
+static int zpy_over_status_checks(void)
+{
+    int failures = 0;
+    char datadir[4400], reply[4096];
+    struct zpy_cmd c;
+    snprintf(datadir, sizeof(datadir), "test-tmp/zpy_bover_%ld",
+             (long)getpid());
+    zpy_cmd_init(&c, datadir);
+    zcl_native_handle_zcode_seed_status(&c.request, &c.reply);
+    const struct json_value *book = json_get(&c.reply.data, "book");
+    if (book && json_write(book, reply, sizeof(reply)) > 0)
+        printf("  zcode_policy: bound over: status book block %s\n", reply);
+    ZPY_CHECK("bound over: zcode seed status names events, events_max and "
+              "truncated",
+              book &&
+                  json_get_int(json_get(book, "events")) ==
+                      (int64_t)VCS_SERVICE_MAX_EVENTS &&
+                  json_get_int(json_get(book, "events_max")) ==
+                      (int64_t)VCS_SERVICE_MAX_EVENTS &&
+                  json_get_bool(json_get(book, "truncated")));
+    zpy_cmd_free(&c);
+    return failures;
 }
 
 /* Reward-ledger helpers (the test_zcode_rank pattern). */
@@ -2599,6 +3077,8 @@ int test_zcode_policy(void)
     failures += t_decisions();
     failures += t_book();
     failures += t_book_linked_event();
+    failures += t_book_bound();
+    failures += t_book_bound_over();
     failures += t_seed_commands();
     failures += t_service_receipt();
     failures += t_receipt_accept();

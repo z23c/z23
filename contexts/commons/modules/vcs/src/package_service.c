@@ -307,6 +307,7 @@ struct vcs_service_book {
     size_t event_count;
     uint32_t corrupt;
     bool truncated;
+    bool full_noted; /* the transition to full was logged once */
     uint64_t total_up;
     uint64_t total_down;
     uint64_t total_offences;
@@ -420,9 +421,12 @@ static bool svc_event_id_insert(struct vcs_service_book *book,
     if (svc_event_id_seen(book, id, &idx, &found) || found)
         return true; /* already known: nothing to insert */
     if (book->id_count >= VCS_SERVICE_MAX_EVENTS) {
+        /* Unreachable: svc_persist_event refuses at the bound before any
+         * write and the loader keeps at most the bound in names. The
+         * frozen bound stays real here rather than grow past it; the
+         * caller's own refusal carries the log. */
         book->truncated = true;
-        LOG_FAIL(SERVICE_LOG, "event id bound reached (%u)",
-                 VCS_SERVICE_MAX_EVENTS);
+        return false;
     }
     size_t cap = book->id_count + 256;
     if (book->id_count == 0 || book->id_count % 256 == 0) {
@@ -591,54 +595,71 @@ static bool svc_read_event_wire(DIR *dir, const char *name,
     return complete;
 }
 
-static bool svc_scan_event_names(struct vcs_service_book *book, DIR *dir,
-                                 char (**names_out)[65], size_t *count_out)
+/* ── bounded selection over the events directory ────────────────────── *
+ * The kept set must not depend on readdir() order. Keep the
+ * VCS_SERVICE_MAX_EVENTS SMALLEST names (ascending event id) in a
+ * max-heap; a name that sorts after the root is past the bound and is
+ * only counted, so memory stays at the bound however many wires sit on
+ * disk (one 4.1 MiB table, touched only as far as it is used). The heap
+ * is then sorted ascending in place for the replay. */
+
+static int svc_name_cmp(const char a[65], const char b[65])
 {
-    char (*names)[65] = NULL;
-    size_t name_count = 0, name_cap = 0;
-    struct dirent *ent;
-    bool scan_failed = false;
-    while ((ent = readdir(dir)) != NULL) {
-        if (!svc_name_is_hex64(ent->d_name))
-            continue;
-        if (name_count >= VCS_SERVICE_MAX_EVENTS) {
-            book->truncated = true;
-            break;
-        }
-        if (name_count == name_cap) {
-            size_t cap = name_cap ? name_cap * 2 : 64;
-            char (*nn)[65] = zcl_malloc(cap * sizeof(*nn), "svc_names");
-            if (!nn) {
-                scan_failed = true;
-                break;
-            }
-            if (names) {
-                memcpy(nn, names, name_count * sizeof(*nn));
-                free(names);
-            }
-            names = nn;
-            name_cap = cap;
-        }
-        memcpy(names[name_count], ent->d_name, 65);
-        name_count++;
-    }
-    *names_out = names;
-    *count_out = name_count;
-    return !scan_failed;
+    return memcmp(a, b, 64);
 }
 
-static void svc_sort_event_names(char (*names)[65], size_t name_count)
+static void svc_name_swap(char a[65], char b[65])
 {
-    /* Insertion sort (event counts are bounded; ascending id order). */
-    for (size_t i = 1; i < name_count; i++) {
-        char key[65];
-        memcpy(key, names[i], 65);
-        size_t j = i;
-        while (j > 0 && memcmp(names[j - 1], key, 65) > 0) {
-            memcpy(names[j], names[j - 1], 65);
-            j--;
+    char t[65];
+    memcpy(t, a, sizeof(t));
+    memcpy(a, b, sizeof(t));
+    memcpy(b, t, sizeof(t));
+}
+
+static void svc_heap_sift_down(char (*heap)[65], size_t count, size_t i)
+{
+    for (;;) {
+        size_t l = 2 * i + 1, r = l + 1, m = i;
+        if (l < count && svc_name_cmp(heap[l], heap[m]) > 0)
+            m = l;
+        if (r < count && svc_name_cmp(heap[r], heap[m]) > 0)
+            m = r;
+        if (m == i)
+            return;
+        svc_name_swap(heap[i], heap[m]);
+        i = m;
+    }
+}
+
+/* Offer one hex64 name. *kept is the heap size, never above the bound. */
+static void svc_names_offer(char (*heap)[65], size_t *kept,
+                            const char *name)
+{
+    if (*kept < VCS_SERVICE_MAX_EVENTS) {
+        size_t i = (*kept)++;
+        memcpy(heap[i], name, 65);
+        while (i > 0) {
+            size_t parent = (i - 1) / 2;
+            if (svc_name_cmp(heap[parent], heap[i]) >= 0)
+                break;
+            svc_name_swap(heap[parent], heap[i]);
+            i = parent;
         }
-        memcpy(names[j], key, 65);
+        return;
+    }
+    if (svc_name_cmp(name, heap[0]) >= 0)
+        return; /* past the bound: the caller counts it, the book drops it */
+    memcpy(heap[0], name, 65);
+    svc_heap_sift_down(heap, *kept, 0);
+}
+
+/* Ascending in place (heapsort): the replay reads the smallest id first. */
+static void svc_names_sort(char (*heap)[65], size_t count)
+{
+    while (count > 1) {
+        count--;
+        svc_name_swap(heap[0], heap[count]);
+        svc_heap_sift_down(heap, count, 0);
     }
 }
 
@@ -718,6 +739,68 @@ static void svc_book_count_event(struct vcs_service_book *book,
         book->event_count++;
 }
 
+/* Read, validate and apply one kept event wire. False: skipped as
+ * unreadable or corrupt (counted and logged) or past an inner bound. */
+static bool svc_replay_wire(struct vcs_service_book *book, DIR *dir,
+                            const char name[65])
+{
+    uint8_t wire[VCS_SERVICE_WIRE_BYTES];
+    if (!svc_read_event_wire(dir, name, wire)) {
+        LOG_WARN(SERVICE_LOG, "skipping unreadable or linked event %.16s",
+                 name);
+        book->corrupt++;
+        return false;
+    }
+    struct svc_event e;
+    uint8_t file_id[32], want_id[32];
+    if (!svc_wire_decode(wire, sizeof(wire), &e) ||
+        !zcl_hex_decode_lower(name, file_id, 32)) {
+        LOG_WARN(SERVICE_LOG, "skipping corrupt event wire %.16s", name);
+        book->corrupt++;
+        return false;
+    }
+    svc_event_id(wire, want_id);
+    if (memcmp(file_id, want_id, 32) != 0) {
+        LOG_WARN(SERVICE_LOG,
+                 "event wire id mismatch %.16s (content-addressed "
+                 "name != content)",
+                 name);
+        book->corrupt++;
+        return false;
+    }
+    size_t id_idx;
+    bool id_found;
+    (void)svc_event_id_seen(book, want_id, &id_idx, &id_found);
+    if (id_found) /* impossible via filenames; belt and braces */
+        return false;
+    bool created = false;
+    struct svc_account *a = svc_account_get(book, e.contributor, &created);
+    if (!a) {
+        book->truncated = true;
+        return false;
+    }
+    svc_replay_apply_event(book, a, &e);
+    svc_book_count_event(book, want_id);
+    return true;
+}
+
+/* Collect the hex64 names under `dir` into the bounded heap and return
+ * how many event wires are on disk; the heap keeps the smallest bound. */
+static size_t svc_scan_event_names(DIR *dir, char (*names)[65],
+                                   size_t *kept)
+{
+    size_t on_disk = 0;
+    const struct dirent *ent;
+    *kept = 0;
+    while ((ent = readdir(dir)) != NULL) {
+        if (!svc_name_is_hex64(ent->d_name))
+            continue;
+        on_disk++;
+        svc_names_offer(names, kept, ent->d_name);
+    }
+    return on_disk;
+}
+
 struct vcs_service_book *vcs_service_book_load(const char *zcode_dir)
 {
     if (!zcode_dir || !zcode_dir[0])
@@ -737,60 +820,32 @@ struct vcs_service_book *vcs_service_book_load(const char *zcode_dir)
     if (!dir)
         return book; /* ENOENT is empty; hard errors freed the book */
 
-    /* Collect the 64-hex names, sort ascending, replay in order. */
-    char (*names)[65] = NULL;
-    size_t name_count = 0;
-    bool scan_failed = !svc_scan_event_names(book, dir, &names, &name_count);
-    if (scan_failed) {
+    /* Keep the smallest VCS_SERVICE_MAX_EVENTS names; the rest are past
+     * the bound and only counted. */
+    char (*names)[65] =
+        zcl_malloc(VCS_SERVICE_MAX_EVENTS * sizeof(*names), "svc_names");
+    if (!names) {
         closedir(dir);
-        free(names);
         vcs_service_book_free(book);
-        LOG_NULL(SERVICE_LOG, "event scan alloc");
+        LOG_NULL(SERVICE_LOG, "event name table alloc");
     }
-    svc_sort_event_names(names, name_count);
+    size_t name_count = 0;
+    size_t on_disk = svc_scan_event_names(dir, names, &name_count);
+    bool over_bound = on_disk > name_count;
+    if (over_bound)
+        book->truncated = true; /* logged once below, with both counts */
+    svc_names_sort(names, name_count);
 
-    for (size_t i = 0; i < name_count; i++) {
-        uint8_t wire[VCS_SERVICE_WIRE_BYTES];
-        if (!svc_read_event_wire(dir, names[i], wire)) {
-            LOG_WARN(SERVICE_LOG, "skipping unreadable or linked event %.16s",
-                     names[i]);
-            book->corrupt++;
-            continue;
-        }
-        struct svc_event e;
-        uint8_t file_id[32], want_id[32];
-        if (!svc_wire_decode(wire, sizeof(wire), &e) ||
-            !zcl_hex_decode_lower(names[i], file_id, 32)) {
-            LOG_WARN(SERVICE_LOG, "skipping corrupt event wire %.16s",
-                     names[i]);
-            book->corrupt++;
-            continue;
-        }
-        svc_event_id(wire, want_id);
-        if (memcmp(file_id, want_id, 32) != 0) {
-            LOG_WARN(SERVICE_LOG,
-                     "event wire id mismatch %.16s (content-addressed "
-                     "name != content)", names[i]);
-            book->corrupt++;
-            continue;
-        }
-        size_t id_idx;
-        bool id_found;
-        (void)svc_event_id_seen(book, want_id, &id_idx, &id_found);
-        if (id_found) /* impossible via filenames; belt and braces */
-            continue;
-        bool created = false;
-        struct svc_account *a = svc_account_get(book, e.contributor,
-                                                &created);
-        if (!a) {
-            book->truncated = true;
-            continue;
-        }
-        svc_replay_apply_event(book, a, &e);
-        svc_book_count_event(book, want_id);
-    }
+    for (size_t i = 0; i < name_count; i++)
+        (void)svc_replay_wire(book, dir, names[i]);
     closedir(dir);
     free(names);
+    if (over_bound)
+        LOG_WARN(SERVICE_LOG, "service book past its event bound %u: %zu "
+                 "event wires on disk, %zu loaded (the smallest event ids); "
+                 "balances are partial and redelivery is deduped only for "
+                 "loaded events",
+                 VCS_SERVICE_MAX_EVENTS, on_disk, book->event_count);
     return book;
 }
 
@@ -868,14 +923,40 @@ const char *vcs_service_record_result_string(
     return "unknown";
 }
 
-/* Persist one event wire, then apply it in memory. The event id dedup
- * check runs BEFORE the write, so a redelivery is a dedup no-op. Returns
- * false on durable-write or allocation failure (logged; memory untouched)
- * and sets *dup_out when the event id was already known. */
-static bool svc_persist_event(struct vcs_service_book *book,
-                              const struct svc_event *e, bool *dup_out)
+/* Outcome of svc_persist_event. */
+enum svc_persist {
+    SVC_PERSIST_OK = 0, /* durable fact written and counted */
+    SVC_PERSIST_DUP,    /* event id already known: dedup no-op */
+    SVC_PERSIST_FULL,   /* event bound reached: NOTHING was written */
+    SVC_PERSIST_IO,     /* durable write failed (logged) */
+};
+
+/* The event bound. Every entry point asks this BEFORE it touches memory,
+ * so a full book refuses with no file, no insert and no per-event log;
+ * the transition is logged once per book, afterwards only the reply
+ * says so. A redelivery of a known event is still a dedup no-op first. */
+static bool svc_book_full(struct vcs_service_book *book)
 {
-    *dup_out = false;
+    if (book->id_count < VCS_SERVICE_MAX_EVENTS)
+        return false;
+    book->truncated = true;
+    if (!book->full_noted) {
+        book->full_noted = true;
+        LOG_WARN(SERVICE_LOG, "service book full: event bound %u reached; "
+                 "further events are refused (reply full)",
+                 VCS_SERVICE_MAX_EVENTS);
+    }
+    return true;
+}
+
+/* Persist one event wire, then count it in memory. The event id dedup
+ * check runs BEFORE the write, so a redelivery is a dedup no-op. The
+ * bound check here is the backstop behind the entry points' own.
+ * Returns IO on durable-write or allocation failure (logged; memory
+ * untouched). */
+static enum svc_persist svc_persist_event(struct vcs_service_book *book,
+                                          const struct svc_event *e)
+{
     uint8_t wire[VCS_SERVICE_WIRE_BYTES];
     svc_wire_encode(e, wire);
     uint8_t id[32];
@@ -883,27 +964,47 @@ static bool svc_persist_event(struct vcs_service_book *book,
     size_t idx;
     bool found;
     (void)svc_event_id_seen(book, id, &idx, &found);
-    if (found) {
-        *dup_out = true;
-        return true;
-    }
-    if (book->id_count >= VCS_SERVICE_MAX_EVENTS)
-        LOG_FAIL(SERVICE_LOG, "event bound reached (%u)",
-                 VCS_SERVICE_MAX_EVENTS);
+    if (found)
+        return SVC_PERSIST_DUP;
+    if (svc_book_full(book))
+        return SVC_PERSIST_FULL;
     if (!svc_mkdir_p(book->events_dir))
-        return false; /* logged */
+        return SVC_PERSIST_IO; /* logged */
     char hex[65];
     zcl_hex_encode(id, 32, hex);
     char path[4400];
     int pn = snprintf(path, sizeof(path), "%s/%s", book->events_dir, hex);
     if (pn <= 0 || (size_t)pn >= sizeof(path))
-        LOG_FAIL(SERVICE_LOG, "event path too long");
+        LOG_RETURN(SVC_PERSIST_IO, SERVICE_LOG, "event path too long");
     if (!svc_atomic_write(path, wire, sizeof(wire)))
-        return false; /* logged */
+        return SVC_PERSIST_IO; /* logged */
     if (!svc_event_id_insert(book, id))
-        return false; /* logged */
+        return SVC_PERSIST_IO; /* logged */
     book->event_count++;
-    return true;
+    return SVC_PERSIST_OK;
+}
+
+/* The persist outcome in each caller's own typed result. */
+static enum vcs_service_credit_result svc_credit_of(enum svc_persist r)
+{
+    switch (r) {
+    case SVC_PERSIST_OK: return VCS_SERVICE_CREDIT_OK;
+    case SVC_PERSIST_DUP: return VCS_SERVICE_CREDIT_DUPLICATE;
+    case SVC_PERSIST_FULL: return VCS_SERVICE_CREDIT_FULL;
+    case SVC_PERSIST_IO: return VCS_SERVICE_CREDIT_IO;
+    }
+    return VCS_SERVICE_CREDIT_IO;
+}
+
+static enum vcs_service_record_result svc_record_of(enum svc_persist r)
+{
+    switch (r) {
+    case SVC_PERSIST_OK: return VCS_SERVICE_RECORD_OK;
+    case SVC_PERSIST_DUP: return VCS_SERVICE_RECORD_DUPLICATE;
+    case SVC_PERSIST_FULL: return VCS_SERVICE_RECORD_FULL;
+    case SVC_PERSIST_IO: return VCS_SERVICE_RECORD_IO;
+    }
+    return VCS_SERVICE_RECORD_IO;
 }
 
 static enum vcs_service_credit_result svc_credit_record_request(
@@ -931,25 +1032,25 @@ static enum vcs_service_credit_result svc_credit_record_request(
         if (found)
             return VCS_SERVICE_CREDIT_DUPLICATE;
     }
+    if (svc_book_full(book))
+        return VCS_SERVICE_CREDIT_FULL; /* nothing inserted, nothing written */
 
     /* A request id already seen is a REPLAYED REQUEST: no credit, ever
      * (repeated copies of the same request earn nothing). */
     bool seen = false;
     if (!svc_request_seen_or_insert(book, contributor, request_id, &seen))
-        return VCS_SERVICE_CREDIT_FULL; /* bound; logged, truncated */
+        return VCS_SERVICE_CREDIT_FULL; /* request bound; truncated set */
     if (seen)
         return VCS_SERVICE_CREDIT_REPLAYED_REQUEST;
 
     bool created = false;
     struct svc_account *a = svc_account_get(book, contributor, &created);
     if (!a)
-        return VCS_SERVICE_CREDIT_FULL; /* bound/alloc; truncated set */
+        return VCS_SERVICE_CREDIT_FULL; /* key bound / alloc; truncated set */
 
-    bool dup = false;
-    if (!svc_persist_event(book, &e, &dup))
-        return VCS_SERVICE_CREDIT_IO; /* logged */
-    if (dup)
-        return VCS_SERVICE_CREDIT_DUPLICATE; /* raced redelivery */
+    enum svc_persist r = svc_persist_event(book, &e);
+    if (r != SVC_PERSIST_OK)
+        return svc_credit_of(r); /* dup / full / io */
     if (upload)
         svc_apply_upload(book, a, &e);
     else
@@ -983,6 +1084,22 @@ enum vcs_service_credit_result vcs_service_credit_download(
     return svc_credit(book, contributor, request_id, bytes, day, false);
 }
 
+/* True when the key already holds this release. Read-only: an absent
+ * account is not created. */
+static bool svc_pub_known(const struct vcs_service_book *book,
+                          const uint8_t contributor[33],
+                          const uint8_t release_id[32])
+{
+    size_t idx;
+    bool found = false;
+    const struct svc_account *a = svc_account_find(book, contributor, &idx,
+                                                   &found);
+    for (size_t p = 0; a && p < a->pub_count; p++)
+        if (memcmp(a->pubs[p].release_id, release_id, 32) == 0)
+            return true;
+    return false;
+}
+
 enum vcs_service_record_result vcs_service_record_publish(
     struct vcs_service_book *book, const uint8_t contributor[33],
     const uint8_t release_id[32], int64_t day)
@@ -991,13 +1108,16 @@ enum vcs_service_record_result vcs_service_record_publish(
         svc_is_zero(release_id, 32) ||
         (contributor[0] != 0x02 && contributor[0] != 0x03))
         return VCS_SERVICE_RECORD_BAD_INPUT;
+    /* A republish is a dedup no-op whatever the book's state: no event,
+     * and no account created for a key that turns out to be new. */
+    if (svc_pub_known(book, contributor, release_id))
+        return VCS_SERVICE_RECORD_DUPLICATE;
+    if (svc_book_full(book))
+        return VCS_SERVICE_RECORD_FULL; /* nothing inserted, nothing written */
     bool created = false;
     struct svc_account *a = svc_account_get(book, contributor, &created);
     if (!a)
         return VCS_SERVICE_RECORD_FULL;
-    for (size_t p = 0; p < a->pub_count; p++)
-        if (memcmp(a->pubs[p].release_id, release_id, 32) == 0)
-            return VCS_SERVICE_RECORD_DUPLICATE; /* republish: no 2nd event */
     if (a->pub_count >= VCS_SERVICE_MAX_PUBLISHES_PER_KEY)
         return VCS_SERVICE_RECORD_FULL;
 
@@ -1007,11 +1127,12 @@ enum vcs_service_record_result vcs_service_record_publish(
     memcpy(e.contributor, contributor, 33);
     memcpy(e.subject, release_id, 32);
     e.day = day;
-    bool dup = false;
-    if (!svc_persist_event(book, &e, &dup))
-        return VCS_SERVICE_RECORD_IO;
-    if (dup)
-        return VCS_SERVICE_RECORD_DUPLICATE;
+    {
+        enum vcs_service_record_result r =
+            svc_record_of(svc_persist_event(book, &e));
+        if (r != VCS_SERVICE_RECORD_OK)
+            return r; /* dup / full / io */
+    }
 
     struct svc_publish *np = zcl_malloc(
         (a->pub_count + 1) * sizeof(*np), "svc_pubs_grow");
@@ -1037,6 +1158,8 @@ enum vcs_service_record_result vcs_service_record_offence(
         kind >= VCS_POLICY_OFFENCE_COUNT ||
         (contributor[0] != 0x02 && contributor[0] != 0x03))
         return VCS_SERVICE_RECORD_BAD_INPUT;
+    if (svc_book_full(book))
+        return VCS_SERVICE_RECORD_FULL; /* nothing inserted, nothing written */
     bool created = false;
     struct svc_account *a = svc_account_get(book, contributor, &created);
     if (!a)
@@ -1049,11 +1172,10 @@ enum vcs_service_record_result vcs_service_record_offence(
     memcpy(e.contributor, contributor, 33);
     e.day = day;
     e.seq = a->offences[kind]; /* deterministic: the running count */
-    bool dup = false;
-    if (!svc_persist_event(book, &e, &dup))
-        return VCS_SERVICE_RECORD_IO;
-    if (dup)
-        return VCS_SERVICE_RECORD_DUPLICATE;
+    enum vcs_service_record_result r =
+        svc_record_of(svc_persist_event(book, &e));
+    if (r != VCS_SERVICE_RECORD_OK)
+        return r; /* dup / full / io */
     svc_apply_offence(book, a, &e);
     return VCS_SERVICE_RECORD_OK;
 }
@@ -1066,6 +1188,8 @@ enum vcs_service_record_result vcs_service_record_no_credit(
         kind >= VCS_POLICY_NO_CREDIT_COUNT ||
         (contributor[0] != 0x02 && contributor[0] != 0x03))
         return VCS_SERVICE_RECORD_BAD_INPUT;
+    if (svc_book_full(book))
+        return VCS_SERVICE_RECORD_FULL; /* nothing inserted, nothing written */
     bool created = false;
     struct svc_account *a = svc_account_get(book, contributor, &created);
     if (!a)
@@ -1079,11 +1203,10 @@ enum vcs_service_record_result vcs_service_record_no_credit(
     e.bytes = bytes;
     e.day = day;
     e.seq = (uint32_t)a->no_credit[kind]; /* the running count */
-    bool dup = false;
-    if (!svc_persist_event(book, &e, &dup))
-        return VCS_SERVICE_RECORD_IO;
-    if (dup)
-        return VCS_SERVICE_RECORD_DUPLICATE;
+    enum vcs_service_record_result r =
+        svc_record_of(svc_persist_event(book, &e));
+    if (r != VCS_SERVICE_RECORD_OK)
+        return r; /* dup / full / io */
     svc_apply_no_credit(book, a, &e);
     return VCS_SERVICE_RECORD_OK;
 }

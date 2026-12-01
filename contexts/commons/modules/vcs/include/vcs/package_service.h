@@ -21,9 +21,18 @@
  * canonical wire, so redelivery is always a dedup no-op. Every write is
  * temp + fsync + atomic rename; the whole book is replayed (sorted by
  * event id) on every load, so a one-shot CLI and a node agree. Corrupt or
- * oversize wires are skipped, logged, and counted; over-bound directories
- * stop the scan and set the truncated flag (under-reporting is the safe
- * direction — it denies credit, never grants it).
+ * oversize wires are skipped, logged, and counted.
+ *
+ * THE EVENT BOUND IS REAL IN BOTH DIRECTIONS. At VCS_SERVICE_MAX_EVENTS
+ * the writer refuses BEFORE any write — no file, no insert, no per-event
+ * log — with the typed FULL result, and logs the transition once per
+ * book. A directory holding more wires than the bound (only an older
+ * writer or an outside hand can leave one) keeps the first
+ * VCS_SERVICE_MAX_EVENTS names in ascending event-id order — the same
+ * set on every load — sets the truncated flag and logs both counts once.
+ * Under-reporting is the safe direction (it denies credit, never grants
+ * it), but a truncated book's balances are PARTIAL and its redelivery
+ * protection is exact only for the loaded events.
  *
  * CREDIT DISCIPLINE (owner directive — peers NEVER earn credit for
  * announcements, unverified bytes, repeated copies of the same request,
@@ -70,6 +79,9 @@ void vcs_service_book_free(struct vcs_service_book *book);
 
 size_t vcs_service_book_event_count(const struct vcs_service_book *book);
 uint32_t vcs_service_book_corrupt_count(const struct vcs_service_book *book);
+/* True once a frozen bound dropped facts: the loader kept only the first
+ * VCS_SERVICE_MAX_EVENTS wires, or the writer refused at the bound (the
+ * reply said FULL). The book is then a PARTIAL view. */
 bool vcs_service_book_truncated(const struct vcs_service_book *book);
 size_t vcs_service_book_key_count(const struct vcs_service_book *book);
 
