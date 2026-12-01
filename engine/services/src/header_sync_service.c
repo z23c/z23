@@ -78,9 +78,20 @@ static void syncsvc_build_locator_from_tip(struct block_locator *loc,
         }
         loc->vhave[idx++] = *walk->phashBlock;
 
+        /* One step down BY HEIGHT through the skip list. The hop walk this
+         * replaced executed every one of the `step` pprev links per entry,
+         * so one locator from the tip read the whole index (every arena
+         * page) and undid the cold-arena re-age on every outbound
+         * getheaders. A step that would land below genesis records nothing
+         * — the hop walk ended at NULL there — so genesis is in the
+         * locator only when a step lands on height 0 exactly, as before.
+         * block_index_get_ancestor only reads the skip list; its sealed
+         * core signature is non-const. */
         const struct block_index *prev = walk;
-        for (int i = 0; i < step && walk; i++)
-            walk = walk->pprev;
+        int next_height = walk->nHeight - step;
+        walk = next_height >= 0
+            ? block_index_get_ancestor((struct block_index *)walk, next_height)
+            : NULL;
         if (walk == prev)
             break;
 

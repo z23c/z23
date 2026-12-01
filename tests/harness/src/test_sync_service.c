@@ -1,6 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Tests for sync service policy extraction. */
 
+#ifndef _GNU_SOURCE
+/* memfd_create: the MAP_SHARED scratch mapping the locator residency probe
+ * sheds with MADV_DONTNEED (test_supervised_process.c does the same). */
+#define _GNU_SOURCE
+#endif
 #include "platform/time_compat.h"
 #include "test/test_core.h"
 #include "test/test_block_map.h"
@@ -22,6 +27,13 @@
 #include <string.h>
 #include <limits.h>
 #include <time.h>
+#include <stdlib.h>
+#include "chain/chain.h"
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 /* Test-only rearm of block_sync_service.c's three sync_benchmark one-shot
  * guards (TAIL_DOWNLOAD begun / TAIL_FOLD begun / sovereign recorded) — that
@@ -1586,6 +1598,373 @@ static int test_sync_service_locator_uses_best_header_when_window_empty(void)
     return failures;
 }
 
+/* ---- locator by height: byte identity with the hop walk, residency ------- */
+
+/* Reference copy of the hop-by-hop locator builder this module used before
+ * the by-height rewrite. It executed every one of the `step` pprev links per
+ * entry, so one locator from the tip walked the whole chain — on the
+ * canonical node that refaulted the entire cold block-index arena within
+ * seconds of every 300 s re-age. Kept here so the by-height builder can be
+ * held to byte-identical output. Allocation labels are omitted; the public
+ * builder supplies them in production. */
+static bool ref_locator_grow(struct block_locator *loc, size_t *alloc)
+{
+    if (*alloc >= MAX_LOCATOR_HASHES)
+        return false;
+    size_t next_alloc = *alloc * 2;
+    if (next_alloc > MAX_LOCATOR_HASHES)
+        next_alloc = MAX_LOCATOR_HASHES;
+    struct uint256 *nv =
+        realloc(loc->vhave, next_alloc * sizeof(struct uint256));
+    if (!nv)
+        return false;
+    loc->vhave = nv;
+    *alloc = next_alloc;
+    return true;
+}
+
+/* The hop itself: `step` pprev links, one entry at a time. */
+static const struct block_index *ref_locator_hop(const struct block_index *walk,
+                                                 int step)
+{
+    for (int i = 0; i < step && walk; i++)
+        walk = walk->pprev;
+    return walk;
+}
+
+static void ref_build_locator_by_hops(struct block_locator *loc,
+                                      const struct block_index *tip)
+{
+    const struct block_index *walk = tip;
+    size_t alloc = 0;
+    size_t idx = 0;
+    int step = 1;
+    int counter = 0;
+
+    if (!loc || !tip || !tip->phashBlock)
+        return;
+
+    alloc = 32;
+    loc->vhave = malloc(alloc * sizeof(struct uint256));
+    if (!loc->vhave)
+        return;
+
+    while (walk && walk->phashBlock && idx < MAX_LOCATOR_HASHES) {
+        if (idx == alloc && !ref_locator_grow(loc, &alloc))
+            break;
+        loc->vhave[idx++] = *walk->phashBlock;
+
+        const struct block_index *prev = walk;
+        walk = ref_locator_hop(walk, step);
+        if (walk == prev)
+            break;
+
+        if (++counter > 12 && step < 1048576)
+            step *= 2;
+    }
+
+    loc->num_hashes = idx;
+}
+
+/* A synthetic chain of `n` light entries. On Linux with `shared` the entries
+ * live in a MAP_SHARED memfd mapping so MADV_DONTNEED sheds them from the
+ * page tables without losing a byte — the residency probe needs exactly
+ * that; the identity sweep and other platforms use the heap. Entry i carries
+ * nHeight i, pprev = entry i-1, phashBlock = its own hashBlock (as the flat
+ * loader wires it) holding the height LE32, and skip links from
+ * block_index_build_skip, so block_index_get_ancestor descends in O(log n)
+ * exactly as it does on the canonical arena. */
+struct locator_synth_chain {
+    struct block_index *entries;
+    size_t n;
+    size_t bytes;
+    int fd;
+};
+
+static bool locator_synth_map(struct locator_synth_chain *sc, bool shared)
+{
+#if defined(__linux__)
+    if (shared) {
+        sc->fd = memfd_create("locator-synth-chain", MFD_CLOEXEC);
+        if (sc->fd < 0)
+            return false;
+        if (ftruncate(sc->fd, (off_t)sc->bytes) != 0) {
+            close(sc->fd);
+            sc->fd = -1;
+            return false;
+        }
+        sc->entries = mmap(NULL, sc->bytes, PROT_READ | PROT_WRITE,
+                           MAP_SHARED, sc->fd, 0);
+        if (sc->entries == MAP_FAILED) {
+            sc->entries = NULL;
+            close(sc->fd);
+            sc->fd = -1;
+            return false;
+        }
+        return true;
+    }
+#else
+    (void)shared;
+#endif
+    sc->entries = calloc(sc->n, sizeof(*sc->entries));
+    return sc->entries != NULL;
+}
+
+static bool locator_synth_build(struct locator_synth_chain *sc, size_t n,
+                                bool shared)
+{
+    memset(sc, 0, sizeof(*sc));
+    sc->n = n;
+    sc->bytes = n * sizeof(*sc->entries);
+    sc->fd = -1;
+    if (!locator_synth_map(sc, shared))
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        struct block_index *bi = &sc->entries[i];
+        bi->nHeight = (int)i;
+        bi->pprev = i ? &sc->entries[i - 1] : NULL;
+        bi->phashBlock = &bi->hashBlock;
+        for (int b = 0; b < 4; b++)
+            bi->hashBlock.data[b] = (uint8_t)((i >> (8 * b)) & 0xff);
+    }
+    /* The loader's forward pass: skip links in height order. */
+    for (size_t i = 0; i < n; i++)
+        block_index_build_skip(&sc->entries[i]);
+    return true;
+}
+
+static void locator_synth_free(struct locator_synth_chain *sc)
+{
+#if defined(__linux__)
+    if (sc->fd >= 0) {
+        munmap(sc->entries, sc->bytes);
+        close(sc->fd);
+        sc->fd = -1;
+        sc->entries = NULL;
+        return;
+    }
+#endif
+    free(sc->entries);
+    sc->entries = NULL;
+}
+
+/* Public builder against `from`: the hop walk's hashes in order, then
+ * genesis appended when the walk did not already record it (the public
+ * builder's suffix), or genesis alone when the walk yielded nothing. */
+static bool locator_matches_hop_walk(const struct locator_synth_chain *sc,
+                                     size_t from_height, size_t *out_len)
+{
+    const struct block_index *from = &sc->entries[from_height];
+    struct uint256 genesis = sc->entries[0].hashBlock;
+    struct block_locator got, ref;
+    block_locator_init(&got);
+    block_locator_init(&ref);
+    ref_build_locator_by_hops(&ref, from);
+    struct zcl_result r =
+        syncsvc_build_getheaders_locator(&got, NULL, from, NULL, &genesis);
+
+    bool has_genesis = false;
+    for (size_t i = 0; i < ref.num_hashes; i++)
+        has_genesis = has_genesis || uint256_eq(&ref.vhave[i], &genesis);
+    size_t expect = ref.num_hashes + (has_genesis ? 0 : 1);
+    if (out_len)
+        *out_len = expect;
+    bool ok = r.ok && got.num_hashes == expect;
+    for (size_t i = 0; ok && i < ref.num_hashes; i++)
+        ok = uint256_eq(&got.vhave[i], &ref.vhave[i]);
+    if (ok && !has_genesis)
+        ok = uint256_eq(&got.vhave[expect - 1], &genesis);
+    block_locator_free(&got);
+    block_locator_free(&ref);
+    return ok;
+}
+
+/* One start height: hold the public builder to the reference and track the
+ * longest locator seen. */
+static bool locator_sweep_one(const struct locator_synth_chain *sc, size_t h,
+                              size_t *checked, size_t *longest)
+{
+    size_t len = 0;
+    bool ok = locator_matches_hop_walk(sc, h, &len);
+    if (len > *longest)
+        *longest = len;
+    (*checked)++;
+    return ok;
+}
+
+/* Every `stride`-th start height in [first, last). */
+static bool locator_sweep_range(const struct locator_synth_chain *sc,
+                                size_t first, size_t last, size_t stride,
+                                size_t *checked, size_t *longest)
+{
+    bool ok = true;
+    for (size_t h = first; h < last && ok; h += stride)
+        ok = locator_sweep_one(sc, h, checked, longest);
+    return ok;
+}
+
+static bool locator_sweep(const struct locator_synth_chain *sc, size_t *checked,
+                          size_t *longest)
+{
+    /* Every start height 0..400: all the dense-step endings. */
+    if (!locator_sweep_range(sc, 0, 401, 1, checked, longest))
+        return false;
+    /* Every doubling's two edges: a walk from 11 + 2^j lands a step on
+     * exactly height 0 (genesis recorded by the walk), from 10 + 2^j the same
+     * step overshoots to NULL and records nothing (j >= 2) — two heights
+     * either side of both. */
+    for (int j = 0; j < 16; j++) {
+        for (int d = -2; d <= 2; d++) {
+            for (int edge = 10; edge <= 11; edge++) {
+                int h = edge + (1 << j) + d;
+                if (h < 0 || (size_t)h >= sc->n)
+                    continue;
+                if (!locator_sweep_one(sc, (size_t)h, checked, longest))
+                    return false;
+            }
+        }
+    }
+    /* The top 64 heights (the synced-node shape: from the tip) and a stride
+     * sample across the chain. */
+    if (!locator_sweep_range(sc, sc->n - 64, sc->n, 1, checked, longest))
+        return false;
+    return locator_sweep_range(sc, 0, sc->n, 4093, checked, longest);
+}
+
+/* No `from`, and a `from` without a hash: the public builder's genesis-only
+ * path, unchanged by the rewrite. */
+static bool locator_headless_cases(const struct locator_synth_chain *sc)
+{
+    struct uint256 genesis = sc->entries[0].hashBlock;
+    struct block_index headless = sc->entries[7];
+    headless.phashBlock = NULL;
+    struct block_locator got;
+    bool ok = true;
+    for (int i = 0; i < 2 && ok; i++) {
+        block_locator_init(&got);
+        struct zcl_result r = syncsvc_build_getheaders_locator(
+            &got, NULL, i ? &headless : NULL, NULL, &genesis);
+        ok = r.ok && got.num_hashes == 1 &&
+             uint256_eq(&got.vhave[0], &genesis);
+        block_locator_free(&got);
+    }
+    return ok;
+}
+
+static int test_sync_service_locator_by_height_matches_hop_walk(void)
+{
+    int failures = 0;
+
+    TEST("sync_service locator by height is byte-identical to the hop walk") {
+        /* 2^17 entries: the schedule reaches a 2^16 step, so the sweep
+         * covers every doubling and both genesis endings. */
+        enum { N = 1 << 17 };
+        struct locator_synth_chain sc;
+        size_t checked = 0, longest = 0;
+        bool ok = locator_synth_build(&sc, (size_t)N, false);
+        ok = ok && locator_sweep(&sc, &checked, &longest);
+        ok = ok && locator_headless_cases(&sc);
+        if (sc.entries)
+            locator_synth_free(&sc);
+        printf("[test] locator by height: %zu start heights checked, longest "
+               "%zu hashes\n", checked, longest);
+        ASSERT(ok && checked >= 600);
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
+#if defined(__linux__)
+/* Present pages over [addr, addr+len) from /proc/self/pagemap (bit 63,
+ * readable unprivileged): the residency measure MADV_DONTNEED moves on a
+ * MAP_SHARED mapping — mincore consults the PAGE CACHE, which keeps every
+ * page resident (test_block_index_loader.c records that trap). (size_t)-1
+ * on any failure so a broken probe fails the case loudly. */
+static size_t locator_present_pages(const void *addr, size_t len)
+{
+    long page = sysconf(_SC_PAGESIZE);
+    size_t page_size = page > 0 ? (size_t)page : 4096;
+    uintptr_t base = (uintptr_t)addr & ~(uintptr_t)(page_size - 1);
+    size_t npages = (len + page_size - 1) / page_size;
+    int fd = open("/proc/self/pagemap", O_RDONLY);
+    if (fd < 0)
+        return (size_t)-1;
+    uint64_t *entries = malloc(npages * sizeof(*entries));
+    if (!entries) {
+        close(fd);
+        return (size_t)-1;
+    }
+    off_t off = (off_t)(base / page_size) * (off_t)sizeof(*entries);
+    size_t present = (size_t)-1;
+    if (pread(fd, entries, npages * sizeof(*entries), off) ==
+        (ssize_t)(npages * sizeof(*entries))) {
+        present = 0;
+        for (size_t i = 0; i < npages; i++)
+            present += (entries[i] >> 63) != 0;
+    }
+    free(entries);
+    close(fd);
+    return present;
+}
+#endif
+
+static int test_sync_service_locator_by_height_leaves_the_cold_chain_cold(void)
+{
+    int failures = 0;
+
+    TEST("sync_service locator by height leaves the shed chain shed") {
+#if defined(__linux__)
+        /* The canonical node's shape: a 2^17-entry chain shed from the page
+         * tables (as each 300 s re-age sheds the cold arena), then ONE
+         * locator from the tip. The hop walk read every page; the by-height
+         * descent lands on ~55 entries — a few percent even after 64 KiB
+         * fault-around. */
+        enum { N = 1 << 17 };
+        struct locator_synth_chain sc;
+        size_t page_size = 4096, expect_len = 0;
+        long page = sysconf(_SC_PAGESIZE);
+        if (page > 0)
+            page_size = (size_t)page;
+        bool ok = locator_synth_build(&sc, (size_t)N, true);
+        size_t pages = (sc.bytes + page_size - 1) / page_size;
+        /* The expected locator, pinned against the reference while the chain
+         * is still mapped warm (the reference reads every page). */
+        ok = ok && locator_matches_hop_walk(&sc, sc.n - 1, &expect_len);
+        /* Shed, and prove the probe sees the shed mapping. */
+        ok = ok && madvise(sc.entries, sc.bytes, MADV_DONTNEED) == 0;
+        size_t cold = ok ? locator_present_pages(sc.entries, sc.bytes)
+                         : (size_t)-1;
+
+        struct block_locator loc;
+        block_locator_init(&loc);
+        struct uint256 genesis = sc.entries[0].hashBlock;
+        struct zcl_result r = syncsvc_build_getheaders_locator(
+            &loc, NULL, &sc.entries[N - 1], NULL, &genesis);
+        size_t got_len = loc.num_hashes;
+        size_t touched =
+            r.ok ? locator_present_pages(sc.entries, sc.bytes) : (size_t)-1;
+        block_locator_free(&loc);
+        if (sc.entries)
+            locator_synth_free(&sc);
+
+        printf("[test] locator residency: %zu of %zu pages present after one "
+               "locator from height %d (%zu cold), %zu hashes\n",
+               touched, pages, N - 1, cold, got_len);
+        ASSERT(ok);
+        ASSERT(cold == 0);
+        ASSERT(r.ok && got_len == expect_len);
+        /* RED on the hop walk: touched == pages (every page read). */
+        ASSERT(touched * 4 < pages);
+#else
+        printf("skipped: the pagemap probe is Linux-only\n");
+#endif
+        PASS();
+    } _test_next:;
+
+    return failures;
+}
+
 static int test_sync_service_header_log_policy(void)
 {
     int failures = 0;
@@ -2652,6 +3031,8 @@ int test_sync_service(void)
     failures += test_sync_service_builds_getheaders_locator_from_chain();
     failures += test_sync_service_builds_getheaders_locator_empty_chain();
     failures += test_sync_service_locator_uses_best_header_when_window_empty();
+    failures += test_sync_service_locator_by_height_matches_hop_walk();
+    failures += test_sync_service_locator_by_height_leaves_the_cold_chain_cold();
     failures += test_sync_service_header_log_policy();
     failures += test_sync_service_progress_snapshot();
     failures += test_sync_service_tip_stale_threshold();
