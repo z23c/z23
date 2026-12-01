@@ -4281,6 +4281,65 @@ static bool dp_probe_diagnostic_json(const struct zcl_command_reply *reply)
     return ok;
 }
 
+/* One row: a named file that is not the scratch copy, a line, a column, a
+ * known severity, and words build_output carries too. */
+static bool dp_diag_row_ok(const struct json_value *row, const char *output)
+{
+    const char *file = json_get_str(json_get(row, "file"));
+    const char *severity = json_get_str(json_get(row, "severity"));
+    const char *message = json_get_str(json_get(row, "message"));
+    bool known = strcmp(severity, "error") == 0 ||
+                 strcmp(severity, "warning") == 0 ||
+                 strcmp(severity, "note") == 0;
+    return file[0] && json_get_int(json_get(row, "line")) >= 1 &&
+           json_get_int(json_get(row, "col")) >= 0 && known && message[0] &&
+           strstr(file, "build/hotswap-fast/") == NULL &&
+           strstr(output, message) != NULL;
+}
+
+/* The structured diagnostics of a refused build: `diagnostics` on the data
+ * (and the same rows on failure_facts), one per compiler diagnostic, each
+ * {file, line, col, severity, message} with words build_output carries too,
+ * none naming the scratch copy, the first naming the broken file's line 1.
+ * Prints the first row that disagrees. */
+static bool dp_diag_rows_ok(const struct json_value *data,
+                            const char *want_file)
+{
+    const struct json_value *rows = json_get(data, "diagnostics");
+    const char *output = json_get_str(json_get(data, "build_output"));
+    if (!rows || rows->type != JSON_ARR || rows->num_children == 0 ||
+        !output[0]) {
+        fprintf(stderr,
+                "dev_platform: refusal data carries no diagnostics rows\n");
+        return false;
+    }
+    for (size_t i = 0; i < rows->num_children; i++) {
+        const struct json_value *row = &rows->children[i];
+        if (!dp_diag_row_ok(row, output)) {
+            fprintf(stderr,
+                    "dev_platform: diagnostic row %zu disagrees: file=%s "
+                    "line=%lld col=%lld severity=%s message=%.120s\n",
+                    i, json_get_str(json_get(row, "file")),
+                    (long long)json_get_int(json_get(row, "line")),
+                    (long long)json_get_int(json_get(row, "col")),
+                    json_get_str(json_get(row, "severity")),
+                    json_get_str(json_get(row, "message")));
+            return false;
+        }
+    }
+    const struct json_value *first = &rows->children[0];
+    int64_t line = json_get_int(json_get(first, "line"));
+    if (strcmp(json_get_str(json_get(first, "file")), want_file) != 0 ||
+        line != 1) {
+        fprintf(stderr,
+                "dev_platform: first diagnostic is %s:%lld, wanted %s:1\n",
+                json_get_str(json_get(first, "file")), (long long)line,
+                want_file);
+        return false;
+    }
+    return true;
+}
+
 /* A body that does not compile: refused at stage build, and the compiler's
  * own diagnostic is in the reply data as valid JSON. */
 static bool dp_probe_case_diagnostic(const char *canonical)
@@ -4298,6 +4357,83 @@ static bool dp_probe_case_diagnostic(const char *canonical)
         reply.error.message[0] && dp_probe_diagnostic_json(&reply);
     zcl_command_reply_free(&reply);
     return refused;
+}
+
+/* The same refusal as rows: the path form compiles the checkout's file by
+ * its relative name, so the diagnostic's file is that name. */
+static bool dp_probe_case_diag_facts(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt receipt = {0};
+    struct zcl_command_reply reply;
+    if (!dp_mk_write(canonical, DP_PROBE_SERVICE,
+                     "int zcl_hotswap_fixture_service(void) { return }\n"))
+        return false;
+    zcl_command_reply_init(&reply, "zcl.test.probe_diag_facts.v1");
+    bool rows =
+        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE, NULL,
+                                         &receipt, &reply) &&
+        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "") &&
+        dp_diag_rows_ok(&reply.data, DP_PROBE_SERVICE) &&
+        dp_diag_rows_ok(json_get(&reply.data, "failure_facts"),
+                        DP_PROBE_SERVICE);
+    zcl_command_reply_free(&reply);
+    return rows;
+}
+
+/* Twenty single-error lines, each a complete declaration naming a symbol
+ * of its own: the compiler folds repeated identical messages, so the
+ * fixture's errors must differ to count. The fixture of the cap. */
+static bool dp_diag_cap_body(char *body, size_t size)
+{
+    size_t used = 0;
+    for (int i = 0; i < 20 && used < size; i++) {
+        int n = snprintf(body + used, size - used, "int a%d = b%d;\n", i, i);
+        if (n < 0 || (size_t)n >= size - used)
+            return false;
+        used += (size_t)n;
+    }
+    return true;
+}
+
+static size_t dp_diag_errors_in(const char *output)
+{
+    size_t errors = 0;
+    for (const char *p = strstr(output, "error:"); p;
+         p = strstr(p + 1, "error:"))
+        errors++;
+    return errors;
+}
+
+/* More diagnostics than the reply keeps: a body with twenty broken lines is
+ * refused with the first sixteen as rows, each valid, while the prose still
+ * carries every error. Pins the documented cap. */
+static bool dp_probe_case_diag_cap(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt receipt = {0};
+    struct zcl_command_reply reply;
+    char body[1024];
+    if (!dp_diag_cap_body(body, sizeof(body)) ||
+        !dp_mk_write(canonical, DP_PROBE_SERVICE, body))
+        return false;
+    zcl_command_reply_init(&reply, "zcl.test.probe_diag_cap.v1");
+    bool capped =
+        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE, NULL,
+                                         &receipt, &reply) &&
+        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "");
+    const struct json_value *rows = json_get(&reply.data, "diagnostics");
+    const char *output = json_get_str(json_get(&reply.data, "build_output"));
+    size_t kept = rows && rows->type == JSON_ARR ? rows->num_children : 0;
+    size_t errors = dp_diag_errors_in(output);
+    capped = capped && kept == 16 && errors >= 17;
+    for (size_t i = 0; capped && i < kept; i++)
+        capped = dp_diag_row_ok(&rows->children[i], output);
+    if (!capped)
+        fprintf(stderr,
+                "dev_platform: refusal kept %zu rows of %zu errors (want 16 "
+                "of more)\n",
+                kept, errors);
+    zcl_command_reply_free(&reply);
+    return capped;
 }
 
 /* A source outside the allowlist gets the builder's own refusal. */
@@ -4386,6 +4522,10 @@ static bool dp_probe_build_cases(const char *root, const char *cache)
         failed = "case_builds";
     else if (!dp_probe_case_diagnostic(canonical))
         failed = "case_diagnostic";
+    else if (!dp_probe_case_diag_facts(canonical))
+        failed = "case_diag_facts";
+    else if (!dp_probe_case_diag_cap(canonical))
+        failed = "case_diag_cap";
     else if (!dp_probe_case_allowlist(canonical))
         failed = "case_allowlist";
     if (failed)
@@ -4768,6 +4908,29 @@ static bool dp_inline_case_diagnostic(const char *canonical)
     return refused;
 }
 
+/* The inline form's refusal as rows: the compiler read the scratch copy, and
+ * every row still names the source_tu the bytes stand in for, flat and in
+ * failure_facts alike. */
+static bool dp_inline_case_diag_facts(const char *canonical)
+{
+    struct zcl_devloop_hotswap_build_receipt receipt = {0};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.test.inline_diag_facts.v1");
+    bool rows =
+        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE,
+                                         DP_INLINE_BROKEN, &receipt, &reply) &&
+        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "") &&
+        dp_diag_rows_ok(&reply.data, DP_PROBE_SERVICE) &&
+        dp_diag_rows_ok(json_get(&reply.data, "failure_facts"),
+                        DP_PROBE_SERVICE) &&
+        dp_inline_checkout_unchanged(canonical);
+    if (!rows)
+        fprintf(stderr, "dev_platform: hotswap inline diagnostic rows name "
+                        "the wrong file\n");
+    zcl_command_reply_free(&reply);
+    return rows;
+}
+
 /* The refusals: good bytes cannot build a TU outside the allowlist, nor an
  * island member; empty bytes and bytes that do not compile are refused at
  * the build seam; and nothing is ever written to the checkout. */
@@ -4787,6 +4950,10 @@ static bool dp_inline_refusal_cases(const char *canonical)
     }
     if (!dp_inline_case_diagnostic(canonical)) {
         fprintf(stderr, "dev_platform: hotswap inline build step 'case_diagnostic' failed\n");
+        return false;
+    }
+    if (!dp_inline_case_diag_facts(canonical)) {
+        fprintf(stderr, "dev_platform: hotswap inline build step 'case_diag_facts' failed\n");
         return false;
     }
     return true;

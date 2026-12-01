@@ -562,7 +562,8 @@ ZCL_COMMAND_DEV_READ(
     "replacement bytes for source_tu instead of the checkout's, without "
     "writing them to disk. Runs in this CLI's own throwaway process; "
     "proves a swap WOULD work but commits nothing to the resident node. A "
-    "failed build is refused at stage build with the compiler output.", 0,
+    "failed build is refused at stage build with the compiler output and its "
+    "diagnostics as rows.", 0,
     "hotswap,probe,precommit,leaves,generation,build,source,inline",
     "zcl.dev_hotswap_input.v1",
     "zcl.dev_hotswap.v1", "so_path,probe_leaf,source_tu,source", "",

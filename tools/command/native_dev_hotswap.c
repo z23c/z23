@@ -20,6 +20,7 @@
  * only the no-op register_dev_native_hotswap_rpc() stub. */
 
 #define _GNU_SOURCE
+#include "command/compiler_diag.h"
 #include "command/native_dev_hotswap.h"
 #include "command/native_command.h"
 
@@ -606,25 +607,66 @@ static void build_output_text(const struct zcl_devloop_process_result *process,
 }
 
 /* The compiler names the file it read. For inline bytes that is the copy
- * under build/hotswap-fast/<sha>/, which no editor opens; point each such
- * name back at the source_tu it stands in for, so the diagnostic reads as
- * the path form's does. The wrapper keeps its own name. */
+ * under build/hotswap-fast/<sha256>/, which no editor opens, spelled as the
+ * build resolved it (through the real binary: absolute, whatever root the
+ * caller gave); point each such name back at the source_tu it stands in
+ * for, so the diagnostic reads exactly as the path form's does. The
+ * wrapper keeps its own name. */
 static void build_output_name_source(char *out, const char *source_tu,
                                      const char *source_sha256)
 {
     if (!source_tu || !source_tu[0] || !source_sha256 || !source_sha256[0])
         return;
-    char scratch[512]; /* build/hotswap-fast/ + 64 hex + / + source_tu */
-    int n = snprintf(scratch, sizeof(scratch), "build/hotswap-fast/%s/%s",
+    char copy[PATH_MAX]; /* build/hotswap-fast/ + 64 hex + / + source_tu */
+    int n = snprintf(copy, sizeof(copy), "build/hotswap-fast/%s/%s",
                      source_sha256, source_tu);
-    if (n < 0 || n >= (int)sizeof(scratch))
+    if (n < 0 || n >= (int)sizeof(copy))
         return;
-    size_t cut = (size_t)n - strlen(source_tu);
-    for (char *p = strstr(out, scratch); p; p = strstr(p, scratch)) {
-        size_t rest = strlen(p + cut) + 1;
-        memmove(p, p + cut, rest);
-        p += strlen(source_tu);
-    }
+    compiler_diag_rename(out, copy, source_tu);
+}
+
+/* The compiler's diagnostics as rows an agent looks up instead of parsing
+ * the prose: the lab receipt's {line, col, severity, message} with the file,
+ * from the same named output that is reported, so the two agree. The first
+ * HOTSWAP_DIAG_MAX; the rest stay in build_output. */
+#define HOTSWAP_DIAG_MAX 16u
+
+struct build_diag_sink {
+    struct json_value *rows;
+    size_t taken;
+};
+
+static bool build_diag_take(void *ctx, const struct compiler_diag *d)
+{
+    struct build_diag_sink *sink = ctx;
+    if (sink->taken == HOTSWAP_DIAG_MAX)
+        return false;
+    struct json_value row;
+    json_init(&row);
+    json_set_object(&row);
+    bool ok = json_push_kv_str(&row, "file", d->file) &&
+              json_push_kv_int(&row, "line", d->line) &&
+              json_push_kv_int(&row, "col", d->col) &&
+              json_push_kv_str(&row, "severity", d->severity) &&
+              json_push_kv_str(&row, "message", d->message) &&
+              json_push_back(sink->rows, &row);
+    json_free(&row);
+    if (ok)
+        sink->taken++;
+    return ok;
+}
+
+static bool build_diagnostics_push(struct json_value *object,
+                                   const char *output)
+{
+    struct json_value rows;
+    json_init(&rows);
+    json_set_array(&rows);
+    struct build_diag_sink sink = {&rows, 0};
+    (void)compiler_diag_scan(output, build_diag_take, &sink);
+    bool ok = json_push_kv(object, "diagnostics", &rows);
+    json_free(&rows);
+    return ok;
 }
 
 /* What a build refusal states, in one shape: pushed flat on the reply's data
@@ -644,11 +686,13 @@ static bool build_facts_push(struct json_value *object, const char *built_from,
            json_push_kv_bool(object, "build_output_truncated",
                              process->output_truncated ||
                              process->output_len > HOTSWAP_BUILD_OUTPUT_KEEP) &&
-           json_push_kv_str(object, "build_output", output);
+           json_push_kv_str(object, "build_output", output) &&
+           build_diagnostics_push(object, output);
 }
 
 static void build_refusal_reply(struct zcl_command_reply *reply,
-                                const char *source_tu, const char *built_from,
+                                const char *source_tu,
+                                const char *built_from,
                                 const char *source_sha256, const char *why,
                                 const struct zcl_devloop_process_result *process)
 {
@@ -696,7 +740,8 @@ bool zcl_native_hotswap_build_source(
                                         why, sizeof(why));
     if (built)
         return true;
-    build_refusal_reply(reply, source_tu, hotswap_built_from(source_tu, source),
+    build_refusal_reply(reply, source_tu,
+                        hotswap_built_from(source_tu, source),
                         source && receipt->source_sha256[0]
                             ? receipt->source_sha256
                             : NULL,

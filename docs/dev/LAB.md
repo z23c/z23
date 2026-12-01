@@ -90,6 +90,9 @@ A compile error (`tests/fixtures/lab/compile_error.c`) returns
   reported only once for each function it appears in"}]
 ```
 
+`dev.hotswap.probe`'s build refusal carries the same rows with a `file`
+beside them (`docs/dev/HOTSWAP.md`).
+
 The outer `ok` describes receipt production, not whether your program compiled
 or passed. After a compile failure, `data.next_action` tells you to fix the
 reported diagnostics, then repeat your command. This also applies to a cached

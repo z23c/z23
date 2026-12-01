@@ -5,6 +5,7 @@
  * writable path outside a fresh private workdir. */
 #define _GNU_SOURCE
 
+#include "command/compiler_diag.h"
 #include "command/lab.h"
 
 #include "base/safe_alloc.h"
@@ -12,7 +13,6 @@
 #include "util/file_tree_ops.h"
 #include "util/path_util.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -253,85 +253,25 @@ void lab_source_free(struct lab_source *src)
 
 /* ── diagnostics ────────────────────────────────────────────────────── */
 
-static bool lab_severity(const char *p, char *sev, const char **rest)
+/* The lab compiles one source, so it keeps the location and the words of
+ * each diagnostic; the file is the one it wrote. The receipt has room for
+ * LAB_DIAG_MAX and no more. */
+static bool lab_diag_take(void *ctx, const struct compiler_diag *d)
 {
-    static const struct { const char *text; const char *name; } k[] = {
-        { " fatal error: ", "error" }, { " error: ", "error" },
-        { " warning: ", "warning" },   { " note: ", "note" },
-    };
-    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]); i++) {
-        size_t n = strlen(k[i].text);
-        if (strncmp(p, k[i].text, n) == 0) {
-            snprintf(sev, 8, "%s", k[i].name);
-            *rest = p + n;
-            return true;
-        }
-    }
-    return false;
-}
-
-/* GNU ld source locations carry a section offset instead of a column. */
-static bool lab_linker_severity(const char *p, char *sev, const char **rest)
-{
-    static const char prefix[] = "(.text+0x";
-    static const char marker[] = "): undefined reference to ";
-    if (strncmp(p, prefix, sizeof(prefix) - 1) != 0)
+    struct lab_compile *c = ctx;
+    if (c->n_diag == LAB_DIAG_MAX)
         return false;
-    p += sizeof(prefix) - 1;
-    if (!isxdigit((unsigned char)*p))
-        return false;
-    while (isxdigit((unsigned char)*p))
-        p++;
-    if (strncmp(p, marker, sizeof(marker) - 1) != 0 || !p[sizeof(marker) - 1])
-        return false;
-    snprintf(sev, 8, "error");
-    *rest = p + 3;
+    struct lab_diag *dst = &c->diag[c->n_diag++];
+    dst->line = d->line;
+    dst->col = d->col;
+    snprintf(dst->severity, sizeof(dst->severity), "%s", d->severity);
+    snprintf(dst->message, sizeof(dst->message), "%s", d->message);
     return true;
-}
-
-
-/* Parse "file:line:col: severity: message" (column optional). */
-static bool lab_parse_line(const char *line, size_t len, struct lab_diag *d)
-{
-    char buf[512];
-    snprintf(buf, sizeof(buf), "%.*s", (int)(len < 511 ? len : 511), line);
-    const char *p = strchr(buf, ':');
-    char *end;
-    while (p) {
-        long ln = strtol(p + 1, &end, 10);
-        if (end == p + 1) {
-            p = strchr(p + 1, ':');
-            continue;
-        }
-        long col = 0;
-        bool has_col = *end == ':' && end[1] >= '0' && end[1] <= '9';
-        if (has_col)
-            col = strtol(end + 1, &end, 10);
-        const char *msg;
-        if (*end == ':' && (lab_severity(end + 1, d->severity, &msg) ||
-                            lab_linker_severity(end + 1, d->severity, &msg))) {
-            if (has_col && strncmp(end + 1, "(.text+0x", 9) == 0)
-                return false;
-            d->line = (int)ln;
-            d->col = (int)col;
-            snprintf(d->message, sizeof(d->message), "%s", msg);
-            return true;
-        }
-        p = strchr(p + 1, ':');
-    }
-    return false;
 }
 
 static void lab_parse_diagnostics(const char *text, struct lab_compile *c)
 {
-    const char *line = text;
-    while (*line && c->n_diag < LAB_DIAG_MAX) {
-        const char *nl = strchr(line, '\n');
-        size_t len = nl ? (size_t)(nl - line) : strlen(line);
-        if (lab_parse_line(line, len, &c->diag[c->n_diag]))
-            c->n_diag++;
-        line = nl ? nl + 1 : line + len;
-    }
+    (void)compiler_diag_scan(text, lab_diag_take, c);
 }
 
 static void lab_set_tail(const char *text, size_t len, struct lab_compile *c)
@@ -546,8 +486,8 @@ static bool lab_sanitizer_runtime(const char *line)
 
 static bool lab_sanitizer_failure_line(const char *line)
 {
-    struct lab_diag diag;
-    if (strstr(line, " | ") || lab_parse_line(line, strlen(line), &diag))
+    struct compiler_diag diag;
+    if (strstr(line, " | ") || compiler_diag_line(line, strlen(line), &diag))
         return false;
     return lab_sanitizer_option(line) || lab_sanitizer_runtime(line);
 }

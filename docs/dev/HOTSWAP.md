@@ -680,10 +680,13 @@ z23-dev dev hotswap probe --input='{
   cache hits; `next` carries `dev.hotswap.apply` of `artifact_path`, so the
   probe names its own follow-up. A failed build is refused at stage `build`
   (`HOTSWAP_REFUSED`), and its `error.facts` carry `built_from`,
-  `source_sha256`, `build_exit_code` and `build_output`: the compiler's own
-  words, bounded and stripped of terminal control bytes, with the copy's
-  path written back as `source_tu`, so the next edit starts from the real
-  diagnostic and opens the real file.
+  `source_sha256`, `build_exit_code`, `build_output` and `diagnostics`: the
+  compiler's own words, bounded and stripped of terminal control bytes, with
+  the copy's path written back as `source_tu`, so the next edit starts from
+  the real diagnostic and opens the real file; and one row per compiler
+  diagnostic, `{file, line, col, severity, message}` — the lab receipt's row
+  with the file, parsed from those same words, the first sixteen — so a
+  retry is a lookup, not a parse.
 - Send a large unit over stdin: the kernel caps one argv string well below
   `LAB_SRC_MAX`, so a document near the bound goes in as
   `z23-dev dev hotswap probe --input=-` with the document on standard input.

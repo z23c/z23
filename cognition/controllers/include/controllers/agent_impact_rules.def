@@ -3806,6 +3806,9 @@ AGENT_IMPACT_RULE("tools/command/lab_exec.c|tests/harness/src/test_lab_exit_cust
  * own contract group plus the lab and wiki leaves that resolve paths through
  * them. */
 AGENT_IMPACT_RULE("platform/modules/util/src/path_util.c|platform/modules/util/include/util/path_util.h|tests/harness/src/test_path_util.c", "path_util lab wiki_tree")
+/* The compiler-diagnostic parser: its own contract group plus the lab and
+ * the hotswap probe, which read a compile's output through it. */
+AGENT_IMPACT_RULE("tools/command/compiler_diag.c|tools/command/compiler_diag.h|tests/harness/src/test_compiler_diag.c", "compiler_diag lab lab_case_members lab_diff_context lab_promote plugin_journey native_api_contract dev_platform_shard_08")
 AGENT_IMPACT_RULE("tests/harness/include/test/snapshot_boot_fixture.h", "consensus_state_snapshot_install snapshot_boot_seed")
 AGENT_IMPACT_RULE("engine/composition/src/boot_snapshot_import.c|engine/composition/src/boot_snapshot_import_recovery.c|engine/composition/src/boot_snapshot_import_internal.h|engine/composition/include/config/boot_snapshot_import.h|tests/harness/src/test_snapshot_boot_seed.c", "consensus_state_snapshot_install")
 AGENT_IMPACT_RULE("tests/harness/src/test_leaf_smoke.c", "leaf_smoke")
