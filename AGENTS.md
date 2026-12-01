@@ -12,7 +12,7 @@ For a one-file experiment, run `z23 lab run <file.c>` in the confined lab. For a
 
 Volunteers and the agents they drive: start at [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md). This file is for maintainers.
 
-**Start here (every agent, every restart):** `build/bin/z23-dev lab brief` is the one orient read: checkout (branch, head, behind/ahead, dirty), node, land queue, the plan's Now items, fleet scorecard with its failing goals, the one unclaimed work card, agents, deadlines and the one command to run next, in 2 KiB with every section naming its leaf. Then read the restart card, `build/bin/z23-dev dev agent orient --input='{"topic":"orient"}'`, and `dev agent start` for the rules that apply to this checkout. Nothing else is needed before `code guide <paths>`.
+**Start here (every agent, every restart):** `build/bin/z23-dev lab brief` is the one orient read: checkout (branch, head, behind/ahead, dirty), node, land queue, the plan's Now items, fleet scorecard with its failing goals, the one unclaimed work card, agents, deadlines, the last 24 h of landing throughput and the one command to run next, in 3 KiB with every section naming its leaf. Then read the restart card, `build/bin/z23-dev dev agent orient --input='{"topic":"orient"}'`, and `dev agent start` for the rules that apply to this checkout. Nothing else is needed before `code guide <paths>`.
 
 Use [THE_Z23_WAY.md](docs/THE_Z23_WAY.md) for the development loop. Consult the relevant section of [DEVELOPING.md](docs/dev/DEVELOPING.md) for the task. Operator machines and operations: [FLEET.md](docs/agent/FLEET.md). Join, mail, and wiki: [FLEET_GUIDE.md](docs/agent/FLEET_GUIDE.md). FLEET.md is not the agent start guide.
 

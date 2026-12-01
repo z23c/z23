@@ -11,16 +11,17 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* The eight sources the brief composes, in output order. */
+/* The nine sources the brief composes, in output order. */
 enum zcl_devagent_brief_source {
-    ZCL_BRIEF_CHECKOUT,  /* dev.agent.start, plus behind/ahead counted by git */
-    ZCL_BRIEF_NODE,      /* core.status.brief */
-    ZCL_BRIEF_LAND,      /* dev.land.status */
-    ZCL_BRIEF_PLAN,      /* docs/work/FORWARD_PLAN.md at HEAD, as {"items":[...]} */
-    ZCL_BRIEF_GOALS,     /* fleet.goals */
-    ZCL_BRIEF_CARD,      /* fleet.objectives.brief */
-    ZCL_BRIEF_AGENTS,    /* dev.agent.queue status */
-    ZCL_BRIEF_DEADLINES, /* ops.mesh.device.pair.status */
+    ZCL_BRIEF_CHECKOUT,    /* dev.agent.start, plus behind/ahead counted by git */
+    ZCL_BRIEF_NODE,        /* core.status.brief */
+    ZCL_BRIEF_LAND,        /* dev.land.status */
+    ZCL_BRIEF_PLAN,        /* docs/work/FORWARD_PLAN.md at HEAD, as {"items":[...]} */
+    ZCL_BRIEF_GOALS,       /* fleet.goals */
+    ZCL_BRIEF_CARD,        /* fleet.objectives.brief */
+    ZCL_BRIEF_AGENTS,      /* dev.agent.queue status */
+    ZCL_BRIEF_DEADLINES,   /* ops.mesh.device.pair.status */
+    ZCL_BRIEF_THROUGHPUT,  /* dev.loop.land_stats over the last 24 h */
     ZCL_BRIEF_SOURCE_COUNT
 };
 

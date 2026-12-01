@@ -14,7 +14,7 @@
  * docs/zrc/0006-knowledge-in-the-checkout.md. */
 
 ZCL_FACT("orient", "brief_first",
-         "lab.brief is the one orient read: checkout, node, land, plan, goals, card, agents, deadlines and next in 2 KiB, each section naming its leaf.",
+         "lab.brief is the one orient read: checkout, node, land, plan, goals, card, agents, deadlines, throughput and next in 3 KiB, each section naming its leaf.",
          "engine/composition/commands/lab.def",
          "The one read that orients a restarted agent.")
 ZCL_FACT("orient", "model_outside",

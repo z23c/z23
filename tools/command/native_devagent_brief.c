@@ -17,10 +17,17 @@
  *   card       fleet.objectives.brief       the one unclaimed work card
  *   agents     dev.agent.queue (status)     queued and running units
  *   deadlines  ops.mesh.device.pair.status  soonest pairing expiry
+ *   throughput dev.loop.land_stats          24 h landed, failed, conflict,
+ *                                           cancelled, failure rate against
+ *                                           its target, landed median and p90,
+ *                                           wait median, resubmits, top failure
  *   next       derived from the sections above: one command
  *
  * BUDGET. The data object is at most ZCL_DAB_DATA_CAP bytes (the leaf's
- * response budget of 2048 bytes covers the whole envelope). Every string is
+ * response budget of 3072 bytes covers the whole envelope). The cap sits far
+ * above the worst case on purpose: a brief that refuses to render is worse
+ * than a long one, and what keeps the brief small is what it composes.
+ * Every string is
  * clipped to printable ASCII with no quote or backslash, to a per-field cap,
  * and a clipped string ends in "..." so the cut is visible. The per-field
  * caps are chosen so the worst case fits; the final size check is a
@@ -38,9 +45,9 @@
 #include <string.h>
 
 #define ZCL_DAB_LEAF "lab.brief"
-/* Leaves ~430 bytes of the 2048 envelope for the header: request id,
+/* Leaves ~430 bytes of the 3072 envelope for the header: request id,
  * authority and session can be longer than the local operator's. */
-#define ZCL_DAB_DATA_CAP 1600
+#define ZCL_DAB_DATA_CAP 2560
 #define ZCL_DAB_PLAN_ITEMS 3
 #define ZCL_DAB_PLAN_PATH "docs/work/FORWARD_PLAN.md"
 #define ZCL_DAB_PLAN_CAP (96 * 1024)
@@ -59,13 +66,23 @@
 #define ZCL_DAB_BLOCKER 40
 #define ZCL_DAB_FAIL 24
 #define ZCL_DAB_FAILS 3
+#define ZCL_DAB_WINDOW_H 24
 
 static const char *const k_dab_leaf[ZCL_BRIEF_SOURCE_COUNT] = {
     "dev.agent.start", "core.status.brief", "dev.land.status",
     ZCL_DAB_PLAN_PATH "@HEAD", "fleet.goals", "fleet.objectives.brief",
-    "dev.agent.queue", "ops.mesh.device.pair.status"};
+    "dev.agent.queue", "ops.mesh.device.pair.status", "dev.loop.land_stats"};
 static const char *const k_dab_key[ZCL_BRIEF_SOURCE_COUNT] = {
-    "checkout", "node", "land", "plan", "goals", "card", "agents", "deadlines"};
+    "checkout", "node", "land", "plan", "goals", "card", "agents", "deadlines",
+    "throughput"};
+/* The literal input each registry source is asked with. The checkout and the
+ * plan read no leaf; the deadlines input gains the datadir when one is named. */
+#define ZCL_DAB_STR_(x) #x
+#define ZCL_DAB_STR(x) ZCL_DAB_STR_(x)
+static const char *const k_dab_input[ZCL_BRIEF_SOURCE_COUNT] = {
+    "{}", "{}", "{\"json\":true}", "{}", "{}", "{}",
+    "{\"action\":\"status\"}", "{}",
+    "{\"hours\":" ZCL_DAB_STR(ZCL_DAB_WINDOW_H) "}"};
 
 struct dab_res {
     bool ok;
@@ -389,6 +406,44 @@ static bool dab_fill_deadlines(struct json_value *sec,
     return true;
 }
 
+/* dev.loop.land_stats over the window: the queue's own reading of its
+ * ledger, copied as it reports it. The totals are the section; the
+ * durations are absent when the window held no row to measure. The top
+ * failure is the dimension that failed the most rows in the window. */
+static bool dab_fill_throughput(struct json_value *sec, const struct json_value *d)
+{
+    const struct json_value *t = json_get(d, "totals");
+    const struct json_value *by = json_get(d, "failures_by");
+    const char *top = "";
+    int64_t top_rows = 0;
+    static const char *const k_req[][2] = {
+        {"landed", "landed"}, {"failed", "failed"}, {"conflict", "conflict"},
+        {"cancelled", "cancelled"}, {"fail_permille", "failure_rate_permille"},
+        {"target_permille", "failure_target_permille"}};
+
+    if (!t)
+        return false;
+    for (size_t i = 0; i < sizeof k_req / sizeof k_req[0]; i++)
+        if (!dab_copy_scalar(sec, k_req[i][0], t, k_req[i][1]))
+            return false;
+    (void)json_push_kv_int(sec, "window_h", ZCL_DAB_WINDOW_H);
+    (void)dab_copy_scalar(sec, "median_s", json_get(d, "landed_duration"), "median_s");
+    (void)dab_copy_scalar(sec, "p90_s", json_get(d, "landed_duration"), "p90_s");
+    (void)dab_copy_scalar(sec, "wait_s", json_get(d, "queue_wait"), "median_s");
+    (void)dab_copy_scalar(sec, "resubmits", json_get(d, "notes"), "rows_in_repeated");
+    for (size_t i = 0; by && i < dab_count(d, "failures_by"); i++) {
+        const struct json_value *row = json_at(by, i);
+        int64_t rows = json_get_int(json_get(row, "rows"));
+        if (rows > top_rows && dab_str(row, "dimension")[0]) {
+            top_rows = rows;
+            top = dab_str(row, "dimension");
+        }
+    }
+    if (top[0])
+        dab_put_str(sec, "top_failure", ZCL_DAB_FAIL, top);
+    return true;
+}
+
 static bool dab_fill(enum zcl_devagent_brief_source src,
                      struct json_value *sec, const struct json_value *d,
                      struct dab_facts *f)
@@ -410,6 +465,8 @@ static bool dab_fill(enum zcl_devagent_brief_source src,
         return dab_fill_agents(sec, d);
     case ZCL_BRIEF_DEADLINES:
         return dab_fill_deadlines(sec, d, f);
+    case ZCL_BRIEF_THROUGHPUT:
+        return dab_fill_throughput(sec, d);
     default:
         return false;
     }
@@ -642,32 +699,20 @@ static bool dab_live(const struct zcl_command_request *rq,
                      enum zcl_devagent_brief_source src, struct json_value *data,
                      char *code, size_t ccap, char *why, size_t wcap)
 {
-    char input[320] = "{}";
+    char input[320];
     const char *sd = rq && rq->input ? dab_str(rq->input, "state_dir") : "";
     struct zcl_native_rpc_target target;
     bool ok;
-    switch (src) {
-    case ZCL_BRIEF_CHECKOUT:
-        return dab_live_checkout(rq, data, code, ccap, why, wcap);
-    case ZCL_BRIEF_LAND:
-        (void)snprintf(input, sizeof(input), "{\"json\":true}");
-        break;
-    case ZCL_BRIEF_AGENTS:
-        (void)snprintf(input, sizeof(input), "{\"action\":\"status\"}");
-        break;
-    case ZCL_BRIEF_DEADLINES:
-        if (sd[0] && strlen(sd) < 256 && !strpbrk(sd, "\"\\"))
-            (void)snprintf(input, sizeof(input), "{\"state_dir\":\"%s\"}", sd);
-        break;
-    case ZCL_BRIEF_PLAN:
-        return dab_live_plan(rq, data, code, ccap, why, wcap);
-    case ZCL_BRIEF_NODE:
-    case ZCL_BRIEF_GOALS:
-    case ZCL_BRIEF_CARD:
-        break;
-    default:
+    if (src >= ZCL_BRIEF_SOURCE_COUNT)
         return false;
-    }
+    (void)snprintf(input, sizeof(input), "%s", k_dab_input[src]);
+    if (src == ZCL_BRIEF_DEADLINES && sd[0] && strlen(sd) < 256 &&
+        !strpbrk(sd, "\"\\"))
+        (void)snprintf(input, sizeof(input), "{\"state_dir\":\"%s\"}", sd);
+    if (src == ZCL_BRIEF_CHECKOUT)
+        return dab_live_checkout(rq, data, code, ccap, why, wcap);
+    if (src == ZCL_BRIEF_PLAN)
+        return dab_live_plan(rq, data, code, ccap, why, wcap);
     if (src != ZCL_BRIEF_NODE)
         return dab_run_leaf(rq, k_dab_leaf[src], input, data, code, ccap, why, wcap);
     /* The brief asks the release node from whichever build runs it, through

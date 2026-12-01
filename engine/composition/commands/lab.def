@@ -188,15 +188,18 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_lab_show)
 
-/* lab.brief: "where is the lab right now?" in at most 2 KiB. It composes
+/* lab.brief: "where is the lab right now?" in at most 3 KiB. It composes
  * existing leaves (native_devagent_brief.c) and keeps no state of its own.
- * It stays READY_READ rather than a dev leaf on purpose: every source but
- * dev.agent.queue is bound in the release binary too, so `z23 lab brief`
- * answers seven sections there and types the eighth as unavailable; the
- * developer binary is the complete call. */
+ * It stays READY_READ rather than a dev leaf on purpose: the release binary
+ * binds every source but dev.agent.queue, so `z23 lab brief` answers every
+ * section there but agents, and a leaf a build does not bind is typed
+ * LEAF_MISSING, never an error; the developer binary is the complete call.
+ * The cap is a guard far above the worst case, not a size target: what keeps
+ * the brief small is what it composes. */
 ZCL_COMMAND_READY_READ(
     "lab.brief", "lab", "",
-    "One 2 KiB orient: checkout, node, land, plan, goals, card, agents, next",
+    "One 3 KiB orient: checkout, node, land, plan, goals, card, agents, "
+    "deadlines, throughput, next",
     "The one read that orients a restarted agent. Checkout branch, head, "
     "dirty files and distance from origin/main (dev.agent.start, behind and "
     "ahead counted with git rev-list), node tip, gap and peers "
@@ -207,15 +210,19 @@ ZCL_COMMAND_READY_READ(
     "three failing goals (fleet.goals), the one unclaimed work card or "
     "all_taken (fleet.objectives.brief), queued and running agent units "
     "(dev.agent.queue status), the soonest pairing expiry "
-    "(ops.mesh.device.pair.status) and the one command to run next. Every "
+    "(ops.mesh.device.pair.status), the land queue's measured 24 h "
+    "throughput (dev.loop.land_stats: rows landed, failed, in conflict and "
+    "cancelled, the failure rate against its target, the landed median and "
+    "p90, the wait median, resubmits and the top failure) and the one "
+    "command to run next. Every "
     "section names the leaf it came from; a source that fails is a typed "
     "`unavailable` field with a code and a reason, never an error; a clipped "
     "string ends in `...`. The lessons a restart needs live in the orient "
-    "topic of dev.agent.orient. Answers in about 2.5 s; the first call after "
+    "topic of dev.agent.orient. Answers in about 3.5 s; the first call after "
     "the tree changes also rebuilds the code index for fleet.goals, about "
     "15 s more, so budget_exceeded is true only then. Read at call time; "
-    "nothing is written.", 2048,
-    "agent,brief,lab,state,orient,start,first,next,queue,plan,node,checkout,goals,card",
+    "nothing is written.", 3072,
+    "agent,brief,lab,state,orient,start,first,next,queue,plan,node,checkout,goals,card,throughput",
     "zcl.agent_brief_input.v1", "zcl.agent_brief.v1", "state_dir", "",
     "z23 lab brief",
     ZCL_COMMAND_LAYER_DEV, ZCL_COMMAND_SCOPE_LOCAL,
