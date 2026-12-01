@@ -23,6 +23,7 @@ rationale. Verify implementation and receipts before relying on any record.
 |---|---|---|
 | [`FORWARD_PLAN.md`](./FORWARD_PLAN.md) | PLAN | scoped acceptance and implementation context under AGENTS.md and the fleet A+ scorecard |
 | [`FLEET_SCORECARD.md`](./FLEET_SCORECARD.md) | TARGET | thirteen owner-adopted A+ bars; work order is the Now list in `FORWARD_PLAN.md` |
+| [`CERTIFIED_DEVELOPMENT_PLAN.md`](./CERTIFIED_DEVELOPMENT_PLAN.md) | DESIGN | owner direction of 2026-12-01: development as certified transitions (trust by signature, content-addressed proofs, signed receipts, async agents, evidence-derived lessons, hermetic gates); seven slices in dependency order |
 | [`self-verified-tip-plan.md`](./self-verified-tip-plan.md) | DESIGN | the `G-SOV` sovereignty-gate design + open hardening items; `G-SOV` is the active gate in `sovereignty_controller.c` |
 | [`SOVEREIGN_MACHINE_MESH_PLAN.md`](./SOVEREIGN_MACHINE_MESH_PLAN.md) | DESIGN | owner-paired Linux/macOS/Windows machine discovery, private transfer, typed control, secure remote-service tunnels, and hot-swap acceptance |
 | [`ZCODE_DEVELOPMENT_NETWORK.md`](./ZCODE_DEVELOPMENT_NETWORK.md) | DESIGN | agentic C23 development-network contract: canonical task/evidence objects, real ZBuild worker, requester-led P2P work, typed create/use/improve, and durability lanes |
