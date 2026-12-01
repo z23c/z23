@@ -24,6 +24,7 @@ Linux only. Where Landlock or seccomp cannot be applied, `lab run` and
 | `z23 lab test <file.c> --cases=<json>` | compile once, run each case; receipt `zcl.lab_test.v1` |
 | `z23 lab show <root>` | print the stored receipt for a root |
 | `z23 lab promote <file.c> --cases=<json> --name=<n> --version=<v> --key=<file>` | sign a file that passes its cases as a one-shot plugin; receipt `zcl.lab_promote.v1` |
+| `z23 lab live <file.c> --cases=<json> --name=<n> --version=<v> --key=<file> [--stdin=<s>]` | promote, install, switch and (with `stdin` or `args`) call, in one call; receipt `zcl.lab_live.v1` |
 
 The program reaches the lab one of two ways: `file` (a `.c` path) or
 `source` (the same text inline in the `--input` document, at most 256 KiB).
@@ -37,6 +38,8 @@ program is compiled as `inline.c` and its receipt says `"file":"<inline>"`;
 the root is the SHA3-512 of the bytes either way, so an inline program and a
 file holding the same bytes under a different name are two programs.
 `lab promote` still takes `file` only: it signs and exports what it loads.
+`lab live` takes either, so an inline program can go the whole way to a
+current plugin.
 `lab run` inputs: `stdin` (string, at most 64 KiB), `args` (at most 32
 strings), `deps` (see [Installed packages as
 dependencies](#installed-packages-as-dependencies)), `sanitize` (default
@@ -261,6 +264,9 @@ its cases.
 3. Add `lab test solve.c --cases=cases.json` until `failed` is 0.
 4. Treat `sanitizer.findings > 0` as a bug even when the exit code is 0.
 5. `z23 lab show <root>` re-reads any receipt without re-running.
+6. Go live: `z23 lab live solve.c --cases=cases.json --name=solve
+   --version=1.0.0 --key=./publisher.key --stdin='...'` signs it, installs
+   it, switches to it and runs it once, in one call.
 
 A program that needs an installed package names it in `deps` and includes
 the header as the package ships it (`<package>/<header>.h`); when the package
@@ -275,13 +281,17 @@ with `source` the program rides in the same call, for example
 so an assistant needs no checkout, file or worktree to get ground truth. The
 receipt says `"file":"<inline>"` and the compiler saw `inline.c`. Without the key the call is refused with `IDEMPOTENCY_KEY_REQUIRED`. The key
 is not part of the root, so a repeat with a new key still answers from the
-stored receipt. `lab.show` is a read. `plugin.call` stays CLI-only: it needs
-owner authority, which the adapter refuses.
+stored receipt. `lab.show` is a read and `plugin.call` is a read-effect run of
+the current generation, so the adapter runs both. `lab.promote` and `lab.live`
+need owner authority (they sign, and `lab.live` also installs and switches),
+which the adapter refuses with `MUTATION_REFUSED_OWNER_AUTHORITY`; they are
+CLI calls.
 
 A lab file that reads stdin and writes stdout can be packed unchanged as a
 one-shot plugin (`z23 plugin pack --interface=2`) and run with `z23 plugin call`;
 see [PLUGINS.md](PLUGINS.md#one-shot-plugins-interface-2). `lab promote` does
-the whole path from a tested file.
+the whole path from a tested file; `lab live` also takes inline `source` and
+ends with the plugin installed, current and run once.
 
 ## Promote a lab file to a plugin
 
@@ -350,7 +360,86 @@ $ z23 plugin call upper --stdin='abc
 
 The plugin's stdout `ABC\n` is the first case's `expect_stdout`, and the
 `sha3_512` of the `plugin call` reply equals `release_sha3_512`. Without the
-`switch`, `plugin call` refuses with `PLUGIN_NO_GENERATION`. Through MCP the leaf is `lab.promote`.
+`switch`, `plugin call` refuses with `PLUGIN_NO_GENERATION`. The leaf is
+`lab.promote`, owner authority, so a CLI call.
+
+## Go live in one call
+
+`lab live` runs that whole path as one call and ends with the plugin
+installed, current and, when you send input, run once:
+
+1. `lab promote`, always with the source and cases exported beside the pack
+   (`NAME.c` and `cases.json` in `dir`, as `include-source=true` writes
+   them), so `plugin reproduce` has everything. The program may be a `file`
+   or inline `source`; `cases`, `name`, `version`, `key`, `cap`, `dir`,
+   `sanitize`, `timeout_ms` and `mem_mb` are promote's own.
+2. `plugin install` of the manifest the promote receipt names.
+3. `plugin switch` to the installed generation.
+4. When `stdin` or `args` is given, one `plugin call` of the result.
+   `stdin`, `args` and `timeout_ms` are its own, and `timeout_ms` bounds
+   every confined run, the cases and the call alike.
+
+Each step is the existing leaf, run in-process on the reply before it, so
+every gate, signature check and confinement still decides: a failing case
+never reaches the install, and a pack whose signer is not in
+`publisher_keys` is written but never installed. The first refusal ends the
+call and keeps that leaf's code, message, evidence and next action;
+`error.phase` names the stage (`promote`, `install`, `switch` or `call`) and
+`error.mutated` admits what the stages before it wrote: nothing before the
+install, the signed pack on disk from the install on. A refusal carries no
+`data` and no `next`.
+
+<!-- claim: symbol-present lab.live engine/composition/commands/lab.def # registry row -->
+<!-- claim: symbol-present zcl_native_handle_lab_live tools/command/native_lab_live_command.c # composes promote, install, switch and call -->
+<!-- claim: symbol-present live_promote_input tools/command/native_lab_live_command.c # forces the source and cases export -->
+
+The receipt `zcl.lab_live.v1` carries the promote receipt under `promote`,
+`install` with the `generation`, `switch` with `current`, `call` with the
+run's `stdout`, `exit_code` and `sha3_512` (or `null` when no run was asked
+for), and `name` and `version`; its `next` names `plugin.call` and
+`plugin.status`. Linux only, as promote is; other hosts refuse with
+`LAB_UNSUPPORTED`.
+
+Run on r1 with a throwaway `HOME`, the same `upper.c`, `cases.json` and
+publisher key as above; one call replaces the promote, install, switch and
+call lines:
+
+```
+$ z23 lab live upper.c --cases=cases.json --name=upper --version=1.0.0 \
+      --key=./publisher.key --dir=./dist --stdin=abc
+"data":{"schema":"zcl.lab_live.v1",
+ "promote":{"schema":"zcl.lab_promote.v1","root":"7c498fc8...0386","cases_passed":2,
+  "release_sha3_512":"8362fb17...446b","name":"upper","version":"1.0.0",
+  "manifest":"./dist/upper.plugin.json","signature":"./dist/upper.plugin.sig",
+  "generation":"238e9cd5...c4b6","public_key":"ba18cfe6...4b91",
+  "source":"./dist/upper.c","cases":"./dist/cases.json"},
+ "install":{"generation":"238e9cd5...c4b6"},
+ "switch":{"current":"238e9cd5...c4b6"},
+ "call":{"stdout":"ABC","exit_code":0,"sha3_512":"8362fb17...446b"},
+ "name":"upper","version":"1.0.0"},
+"next":[{"command":"plugin.call","input":{"name":"upper"},"reason":"run the current generation once"},
+        {"command":"plugin.status","input":{"name":"upper"},"reason":"read the current generation"}]
+```
+
+`install.generation` is `switch.current`, `call.sha3_512` is the promote's
+`release_sha3_512`, and `dir` holds the three pack files beside `upper.c` and
+`cases.json`. The call's stdout is `ABC` without the newline because
+`--stdin=abc` has none; the cases, which send `abc\n`, saw `ABC\n`. Without
+`--stdin` or `--args` the reply is the same with `"call":null`.
+
+The same call with the program inline, as one JSON document:
+
+```
+$ z23 lab live --input='{"source":"#include <ctype.h>\n#include <stdio.h>\nint main(void){int c;while((c=getchar())!=EOF)putchar(toupper(c));return 0;}\n",
+  "cases":[{"name":"lower","stdin":"abc\n","expect_stdout":"ABC\n"}],
+  "name":"inl","version":"0.1.0","key":"./publisher.key","dir":"./dist2","stdin":"hi\n"}'
+"promote":{"root":"1d7df2cc...7c8","cases_passed":1,"generation":"95d51e52...6ff7",
+  "release_sha3_512":"7d8e3269...e601","source":"./dist2/inl.c","cases":"./dist2/cases.json",...}
+"call":{"stdout":"HI\n","exit_code":0,...}
+```
+
+`inl.c` is the inline text, written for `plugin reproduce`; because it compiled
+under another basename, `compiler-name.txt` travels with it, as above.
 
 ## Peer verification over the swarm
 

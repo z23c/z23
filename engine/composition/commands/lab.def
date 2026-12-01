@@ -130,6 +130,44 @@ ZCL_COMMAND_READY_COMMAND(
     ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
     ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_lab_promote)
 
+ZCL_COMMAND_READY_COMMAND(
+    "lab.live", "lab", "",
+    "Linux only: take one C23 file from its cases to a current plugin in one call, and run it once",
+    "Requires a Linux host; other hosts return LAB_UNSUPPORTED. Composes "
+    "existing leaves in order and stops at the first refusal. First "
+    "lab.promote, on `file` or inline `source` (exactly one of the two, as "
+    "for lab.run) with `cases`, `name`, `version` and `key` required and "
+    "`cap`, `dir`, `sanitize`, `timeout_ms` and `mem_mb` as its own: the "
+    "cases must pass a fresh sanitized build and the static release image, "
+    "which is then signed with your key, and NAME.c and cases.json are "
+    "always exported beside the pack for plugin.reproduce. Then plugin.install "
+    "of that manifest, then plugin.switch to that generation. Then, only when "
+    "`stdin` or `args` is given, one plugin.call of the result, with `stdin`, "
+    "`args` and `timeout_ms` as its own; `timeout_ms` bounds every confined "
+    "run, the cases and the call alike. A refusal carries the refusing leaf's "
+    "own code, message, evidence and next action, with phase naming the stage "
+    "(promote, install, switch or call); mutated admits what the stages "
+    "before it wrote, and the signed pack is on disk from the install stage "
+    "on. The receipt zcl.lab_live.v1 carries the promote receipt under "
+    "`promote`, the installed `generation` under `install`, the `current` "
+    "generation under `switch`, and under `call` the run's `stdout`, "
+    "`exit_code` and `sha3_512`, or null when no run was requested, plus "
+    "`name` and `version`. It signs and makes a generation current, so it "
+    "needs the authority of plugin.switch and the MCP adapter refuses it. "
+    "The reply next array names plugin.call and plugin.status.",
+    65536U,
+    "lab,live,promote,install,switch,call,plugin,sign,current,one-shot,deploy",
+    "zcl.lab_live_input.v1", "zcl.lab_live.v1",
+    "file,source,cases,name,version,key,cap,dir,stdin,args,sanitize,timeout_ms,mem_mb", "file",
+    "z23 lab live upper.c --cases=cases.json --name=upper --version=1.0.0 --key=./publisher.key --dir=./dist --stdin=abc",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_OWNER, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_MAINTENANCE, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_PROCESS_EXEC | ZCL_COMMAND_CAP_COMPILER,
+    ZCL_COMMAND_TRAIT_NONE, zcl_native_handle_lab_live)
+
 ZCL_COMMAND_READY_READ(
     "lab.show", "lab", "",
     "Linux only: show the stored lab receipt for one root",

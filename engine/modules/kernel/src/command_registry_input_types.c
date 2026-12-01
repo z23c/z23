@@ -775,8 +775,8 @@ static const struct cr_int_bound *cr_read_bound(const char *path,
     return NULL;
 }
 
-/* lab.run, lab.test, lab.promote and plugin.call: wall-clock and memory caps of
- * the confined run; plugin.pack: the interface version. */
+/* lab.run, lab.test, lab.promote, lab.live and plugin.call: wall-clock and
+ * memory caps of the confined run; plugin.pack: the interface version. */
 static const struct cr_int_bound *cr_lab_bound(const char *path, const char *key)
 {
     static const struct cr_int_bound bounds[] = {
@@ -786,8 +786,8 @@ static const struct cr_int_bound *cr_lab_bound(const char *path, const char *key
     if (strcmp(path, "plugin.pack") == 0 && strcmp(key, interface.key) == 0)
         return &interface;
     if (strcmp(path, "lab.run") != 0 && strcmp(path, "lab.test") != 0 &&
-        strcmp(path, "lab.promote") != 0 && strcmp(path, "plugin.call") != 0 &&
-        strcmp(path, "plugin.dev") != 0)
+        strcmp(path, "lab.promote") != 0 && strcmp(path, "lab.live") != 0 &&
+        strcmp(path, "plugin.call") != 0 && strcmp(path, "plugin.dev") != 0)
         return NULL;
     return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
 }
@@ -866,8 +866,8 @@ static const struct cr_int_bound *cr_leaf_int_bound(const char *path,
     const struct cr_int_bound *bound = cr_device_host_bound(path, key);
     return bound ? bound : cr_device_package_bound(path, key);
 }
-/* lab.run, lab.test and plugin.call: stdin may be empty; args and cases are
- * arrays. */
+/* lab.run, lab.test, lab.live and plugin.call: stdin may be empty; args and
+ * cases are arrays. */
 static bool cr_match_lab(const char *path, const char *key,
                          const struct json_value *value, bool *type_ok)
 {

@@ -79,10 +79,12 @@ size_t zcl_command_registry_input_str_max(const char *key)
     /* lab.run stdin and lab.test cases text: a 64 KiB program input. */
     if (strcmp(key, "stdin") == 0 || strcmp(key, "cases") == 0)
         return 64u * 1024u;
-    /* lab.run and lab.test `source`: one C23 translation unit as text, the
-     * same 256 KiB a file may occupy (tools/command/lab.h LAB_SRC_MAX). A
-     * number, not that header: this file includes none under tools/.
-     * test_lab.c holds the two equal. No other leaf admits a `source` key. */
+    /* lab.run, lab.test and lab.live `source`: one C23 translation unit as
+     * text, the same 256 KiB a file may occupy (tools/command/lab.h
+     * LAB_SRC_MAX). A number, not that header: this file includes none under
+     * tools/. test_lab.c holds the two equal. No other leaf admits a
+     * `source` key (lab.promote stays file-only; lab.live is its inline
+     * form). */
     if (strcmp(key, "source") == 0)
         return 256u * 1024u;
     /* transaction_controller.c uses a 2,000,000-byte canonical transaction

@@ -577,6 +577,8 @@ bool zcl_native_source_bundle_write_exclusive(const char *path,
 /* The one-file lab (tools/command/native_lab_command.c and
  * native_lab_test_command.c), bound by engine/composition/commands/lab.def. */
 /* lab.promote (tools/command/native_lab_promote_command.c). */
+/* lab.live (tools/command/native_lab_live_command.c): promote, install,
+ * switch and, when stdin or args is given, call, as one owner call. */
 /* zcode.node.join (bare alias `join`) — tools/command/native_zcode_node_command.c.
  * Reports the current join posture, detects a local C23 compiler, and writes
  * the join flags into <datadir>/z23.conf. Starts, stops, signals and restarts

@@ -5,7 +5,11 @@
  * that image through the lab's confined runner, and only then pack it through
  * plugin.pack with the caller's key. Nothing is written to the output directory
  * unless every gate passed, and nothing is installed. include-source additionally
- * exports the loaded source and effective cases after the signed pack succeeds. */
+ * exports the loaded source and effective cases after the signed pack succeeds.
+ * The program reaches the gates as a loaded lab_source: from `file` (a .c
+ * path), which is all the lab.promote leaf admits, or from `source` (the same
+ * text inline), which lab.live admits and hashes into the root as lab.run
+ * does. Both builds and the export use the loaded bytes either way. */
 #include "command/lab_priv.h"
 #include "command/native_command.h"
 
@@ -31,11 +35,20 @@ struct promote_req {
     const struct json_value *cases;
     const struct json_value *export_cases;
     const char *file;
+    const char *source;
     bool include_source;
     uint32_t timeout_ms, mem_mb;
     char root[LAB_ROOT_HEX + 1];
     size_t passed, failed;
 };
+
+/* The refusals of an input that names no program, or names two. */
+static const char promote_program[] =
+    "promotion requires file or source (exactly one), cases, name, version "
+    "and key with valid limits";
+/* The refusals of the other members. */
+static const char promote_members[] =
+    "promotion requires file, cases, name, version and key with valid limits";
 
 static bool promote_flag(const struct zcl_command_request *rq, const char *key,
                          bool *value)
@@ -56,18 +69,37 @@ static bool promote_flag(const struct zcl_command_request *rq, const char *key,
     return s && (strcmp(s, "false") == 0 || strcmp(s, "0") == 0);
 }
 
-static bool promote_parse(const struct zcl_command_request *rq,
-                          struct promote_req *p)
+static const char *promote_missing(const struct zcl_command_request *rq,
+                                   struct promote_req *p)
 {
+    static const char *const required[] = { "name", "version", "key" };
     memset(p, 0, sizeof(*p));
-    p->file = lab_in_str(rq, "file");
-    return promote_flag(rq, "include-source", &p->include_source) &&
-           p->file && lab_in_str(rq, "name") && lab_in_str(rq, "version") &&
-           lab_in_str(rq, "key") &&
-           lab_in_uint(rq, "timeout_ms", LAB_TIMEOUT_DEFAULT_MS,
-                       LAB_TIMEOUT_MAX_MS, &p->timeout_ms) &&
-           lab_in_uint(rq, "mem_mb", LAB_MEM_DEFAULT_MB, LAB_MEM_MAX_MB,
-                       &p->mem_mb);
+    if (!promote_flag(rq, "include-source", &p->include_source))
+        return "include-source";
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++)
+        if (!lab_in_str(rq, required[i]))
+            return required[i];
+    if (!lab_in_uint(rq, "timeout_ms", LAB_TIMEOUT_DEFAULT_MS,
+                     LAB_TIMEOUT_MAX_MS, &p->timeout_ms) ||
+        !lab_in_uint(rq, "mem_mb", LAB_MEM_DEFAULT_MB, LAB_MEM_MAX_MB,
+                     &p->mem_mb))
+        return "limits";
+    return NULL;
+}
+
+/* LAB_BAD_INPUT naming the member that is missing, so the caller fixes one
+ * key instead of guessing among five. */
+static void promote_bad_input(struct zcl_command_reply *reply,
+                              const char *missing)
+{
+    char message[192];
+    int n = snprintf(message, sizeof(message), "%s", promote_members);
+    if (n > 0 && (size_t)n < sizeof(message) &&
+        strcmp(missing, "limits") != 0 &&
+        strcmp(missing, "include-source") != 0)
+        (void)snprintf(message + n, sizeof(message) - (size_t)n,
+                       "; %s is missing", missing);
+    lab_fail(reply, "LAB_BAD_INPUT", "normalize", message);
 }
 
 /* Copy the listed members of the request into a new input object. */
@@ -507,7 +539,8 @@ static void promote_snapshot(const struct zcl_command_request *request,
                        "promotion requires sanitize=true", "");
         return;
     }
-    if (!lab_ctx_read(&ctx, p->file, reply))
+    if (!(p->source ? lab_ctx_read_inline(&ctx, p->source, reply)
+                    : lab_ctx_read(&ctx, p->file, reply)))
         return;
     if (!promote_cases(&ctx, reply, p)) {
         lab_ctx_close(&ctx);
@@ -531,14 +564,49 @@ static void promote_snapshot(const struct zcl_command_request *request,
     lab_ctx_close(&ctx);
 }
 
+/* The test half's request: the program under the member the caller named, so
+ * inline bytes hash into the root as lab.run's do, with the cases and a
+ * fresh build. false when an allocation failed. */
+static bool promote_test_options(const struct zcl_command_request *request,
+                                 struct promote_req *p,
+                                 struct lab_case_snapshot *cases,
+                                 struct json_value *test_options)
+{
+    static const char *const file_keys[] = {
+        "file", "sanitize", "timeout_ms", "mem_mb"
+    };
+    static const char *const source_keys[] = {
+        "source", "sanitize", "timeout_ms", "mem_mb"
+    };
+    const char *const *keys = p->source ? source_keys : file_keys;
+    bool keep_file = p->include_source && cases->file_text;
+    bool keep_case_value = (p->include_source && !keep_file) || cases->parsed.type != JSON_ARR;
+    bool ok = promote_forward(request, test_options, keys, 4) &&
+              (!keep_case_value || json_push_kv(test_options, "cases", cases->value)) &&
+              json_push_kv_bool(test_options, "fresh", true);
+    if (!keep_file) {
+        free(cases->file_text);
+        cases->file_text = NULL;
+    }
+    p->test.input = test_options;
+    p->export_cases = keep_file ? &cases->file_view : json_get(test_options, "cases");
+    p->cases = cases->parsed.type == JSON_ARR ? &cases->parsed
+              : p->export_cases;
+    return ok;
+}
+
 void lab_promote_with_ready(const struct zcl_command_request *request,
                             lab_promote_ready_fn ready, void *context,
                             struct zcl_command_reply *reply)
 {
     struct promote_req p;
-    if (!promote_parse(request, &p)) {
-        lab_fail(reply, "LAB_BAD_INPUT", "normalize",
-                 "promotion requires file, cases, name, version and key with valid limits");
+    const char *missing = promote_missing(request, &p);
+    /* The program first: neither, both or an empty one is LAB_BAD_INPUT and
+     * an oversized source is LAB_TOO_LARGE, as for lab.run. */
+    if (!lab_in_program(request, &p.file, &p.source, reply, promote_program))
+        return;
+    if (missing) {
+        promote_bad_input(reply, missing);
         return;
     }
     struct lab_case_snapshot cases;
@@ -546,23 +614,7 @@ void lab_promote_with_ready(const struct zcl_command_request *request,
     json_init(&test_options);
     if (!lab_cases_snapshot(request, &cases, reply))
         return;
-    static const char *const keys[] = {
-        "file", "sanitize", "timeout_ms", "mem_mb"
-    };
-    bool keep_file = p.include_source && cases.file_text;
-    bool keep_case_value = (p.include_source && !keep_file) || cases.parsed.type != JSON_ARR;
-    bool ok = promote_forward(request, &test_options, keys, sizeof(keys) / sizeof(keys[0])) &&
-              (!keep_case_value || json_push_kv(&test_options, "cases", cases.value)) &&
-              json_push_kv_bool(&test_options, "fresh", true);
-    if (!keep_file) {
-        free(cases.file_text);
-        cases.file_text = NULL;
-    }
-    if (ok) {
-        p.test.input = &test_options;
-        p.export_cases = keep_file ? &cases.file_view : json_get(&test_options, "cases");
-        p.cases = cases.parsed.type == JSON_ARR ? &cases.parsed
-                  : p.export_cases;
+    if (promote_test_options(request, &p, &cases, &test_options)) {
         if (!ready || ready(context, reply))
             promote_snapshot(request, &p, reply);
     } else {
