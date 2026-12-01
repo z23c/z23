@@ -15,14 +15,22 @@ ZCL_COMMAND_READY_COMMAND(
     "Compiles `file` (one .c translation unit, at most 256 KiB, a regular file "
     "you own) or `source` (the same text inline, so an assistant needs no file, "
     "checkout or worktree; exactly one of the two) with -std=c23 -O1 -g -Wall "
-    "-Wextra -Werror -pedantic and libc and "
-    "libm only, with AddressSanitizer and UndefinedBehaviorSanitizer when the "
+    "-Wextra -Werror -pedantic and libc, libm and the `deps` packages, with "
+    "AddressSanitizer and UndefinedBehaviorSanitizer when the "
     "toolchain has them, then runs it in a fresh private workdir under "
     "Landlock, seccomp (no network, no fork), no_new_privs and rlimits, killing "
-    "it at timeout_ms. The receipt zcl.lab_run.v1 carries parsed compiler "
+    "it at timeout_ms. `deps` names at most 8 installed publisher/package "
+    "packages, each resolved to its active root with its own dependencies and "
+    "verified against its build receipt before anything compiles; its include "
+    "directory and static archives join the compile and the receipt's deps "
+    "array names every resolved root. An uninstalled name is LAB_DEP_MISSING "
+    "with next_action naming the install commands; a tree failing "
+    "verification is LAB_DEP_INVALID; a malformed member is LAB_BAD_INPUT; "
+    "none compiles. "
+    "The receipt zcl.lab_run.v1 carries parsed compiler "
     "diagnostics, exit code or signal, stdout and stderr, sanitizer finding "
-    "count, and the confinement applied. The root is the SHA3-512 of the source "
-    "and the canonical inputs; an identical request is answered from the stored "
+    "count, and the confinement applied. The root is the SHA3-512 of the source, "
+    "the deps roots and the canonical inputs; an identical request is answered from the stored "
     "receipt (cache.hit true) without compiling or running, so a program that "
     "reads the clock or a random source is replayed, not re-measured: pass "
     "fresh to bypass. Where Landlock or seccomp cannot be applied it refuses "
@@ -33,7 +41,7 @@ ZCL_COMMAND_READY_COMMAND(
     65536U,
     "lab,c23,compile,run,sandbox,sanitizer,ubsan,asan,test,exit,stdout,start,first,steps,begin,newcomer,onboarding,feedback,reflex",
     "zcl.lab_run_input.v1", "zcl.lab_run.v1",
-    "file,source,stdin,args,sanitize,timeout_ms,mem_mb,fresh,compile_only,idempotency_key", "file",
+    "file,source,stdin,args,deps,sanitize,timeout_ms,mem_mb,fresh,compile_only,idempotency_key", "file",
     "z23 lab run hello.c --stdin=hi",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
@@ -48,7 +56,11 @@ ZCL_COMMAND_READY_COMMAND(
     "Linux only: compile one C file once and run confined cases with pass or fail and a diff",
     "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
     "Compiles `file` or inline `source` as lab.run does (exactly one of the "
-    "two), then runs each case from `cases` (a path "
+    "two, with the same `deps` of at most 8 installed publisher/package names, "
+    "each resolved, pulled in with its own dependencies and verified before "
+    "anything compiles; the receipt's deps array names every resolved root, "
+    "LAB_DEP_MISSING, LAB_DEP_INVALID and LAB_BAD_INPUT refuse as lab.run's), "
+    "then runs each case from `cases` (a path "
     "to a JSON file or an inline JSON array of up to 256 objects with name and "
     "optional stdin, args, expect_stdout, expect_exit) confined and reports "
     "passed and failed. Repeated case members, including JSON-escaped "
@@ -72,7 +84,7 @@ ZCL_COMMAND_READY_COMMAND(
     65536U,
     "lab,c23,test,cases,expect,diff,sandbox,sanitizer,start,first,steps,begin,newcomer,onboarding,feedback,reflex",
     "zcl.lab_test_input.v1", "zcl.lab_test.v1",
-    "file,source,cases,sanitize,timeout_ms,mem_mb,fresh,idempotency_key", "file",
+    "file,source,deps,cases,sanitize,timeout_ms,mem_mb,fresh,idempotency_key", "file",
     "z23 lab test solve.c --cases=cases.json",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,

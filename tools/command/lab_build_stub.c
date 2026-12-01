@@ -56,13 +56,15 @@ void lab_source_free(struct lab_source *src)
 
 void lab_compile_source(const struct lab_dirs *d, const struct lab_toolchain *tc,
                         const struct lab_source *src, const char *name,
-                        bool sanitize, struct lab_compile *out)
+                        bool sanitize, const struct lab_deps *deps,
+                        struct lab_compile *out)
 {
     (void)d;
     (void)tc;
     (void)src;
     (void)name;
     (void)sanitize;
+    (void)deps;
     memset(out, 0, sizeof(*out));
     out->unconfined = true;
 }

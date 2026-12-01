@@ -25,6 +25,7 @@ struct lab_req {
     size_t n_args;
     bool sanitize, fresh, compile_only;
     uint32_t timeout_ms, mem_mb;
+    struct lab_deps *deps; /* resolved after parsing; NULL when none */
 };
 
 void lab_fail(struct zcl_command_reply *reply, const char *code,
@@ -343,6 +344,7 @@ static void lab_root_common(struct lab_hasher *h, const struct lab_ctx *ctx,
     lab_hasher_u64(h, "sanitize", r->sanitize);
     lab_hasher_u64(h, "timeout_ms", r->timeout_ms);
     lab_hasher_u64(h, "mem_mb", r->mem_mb);
+    lab_deps_hash(h, r->deps);
 }
 
 static bool lab_root_run(struct lab_ctx *ctx, const struct lab_req *r)
@@ -371,7 +373,8 @@ bool lab_attach(struct json_value *d, const char *key,
 }
 
 bool lab_head(struct json_value *d, const struct lab_ctx *ctx,
-                     const char *kind, const struct lab_compile *comp)
+              const char *kind, const struct lab_deps *deps,
+              const struct lab_compile *comp)
 {
     struct json_value sec;
     json_init(&sec);
@@ -379,6 +382,7 @@ bool lab_head(struct json_value *d, const struct lab_ctx *ctx,
            json_push_kv_str(d, "kind", kind) &&
            json_push_kv_str(d, "file", ctx->src.path) &&
            json_push_kv_str(d, "compiler_id", ctx->tc.identity) &&
+           lab_json_deps(d, deps) &&
            lab_attach(d, "compile", &sec, lab_json_compile(&sec, comp));
 }
 
@@ -405,7 +409,7 @@ static bool lab_build_run(struct json_value *d, const struct lab_ctx *ctx,
     json_init(&run);
     if (comp->sanitized && ran)
         findings = lab_scan_sanitizer(p->err, p->err_len, first, sizeof(first));
-    return lab_head(d, ctx, "run", comp) &&
+    return lab_head(d, ctx, "run", r->deps, comp) &&
            lab_attach(d, "run", &run, lab_json_run(&run, p, ran, NULL)) &&
            lab_tail(d, comp, r->sanitize, ran, findings, first);
 }
@@ -435,7 +439,7 @@ static void lab_run_execute(struct lab_ctx *ctx, const struct lab_req *r,
         lab_fail(reply, "LAB_ALLOC", "run", "the lab could not allocate");
     } else {
         lab_compile_source(&ctx->dirs, &ctx->tc, &ctx->src, ctx->root,
-                           r->sanitize, comp);
+                           r->sanitize, r->deps, comp);
         lab_fill_inputs(r, &in);
         if (comp->ok && !r->compile_only) {
             lab_run_binary(&ctx->dirs, comp->binary, comp->sanitized, &in, &proc);
@@ -476,12 +480,20 @@ void zcl_native_handle_lab_run(const struct zcl_command_request *request,
 {
     struct lab_req req;
     struct lab_ctx ctx;
+    /* deps resolve before anything is read or compiled: a name that is not
+     * installed, or an install tree that fails verification, compiles
+     * nothing, and a resolved tree is re-verified on every call. */
     if (!lab_req_parse(request, &req, reply) ||
+        !lab_deps_resolve(zcl_native_command_datadir(), lab_in_deps(request),
+                          &req.deps, reply) ||
         !(req.source ? lab_ctx_read_inline(&ctx, req.source, reply)
-                     : lab_ctx_read(&ctx, req.file, reply)))
+                     : lab_ctx_read(&ctx, req.file, reply))) {
+        lab_deps_free(req.deps);
         return;
+    }
     lab_run_dispatch(&ctx, &req, reply);
     lab_ctx_close(&ctx);
+    lab_deps_free(req.deps);
     const struct json_value *compile = json_get(&reply->data, "compile");
     const struct json_value *compiled = compile ? json_get(compile, "ok") : NULL;
     if (reply->status == ZCL_COMMAND_STATUS_PASSED && compiled &&

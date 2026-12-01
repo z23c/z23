@@ -121,6 +121,7 @@ static bool cr_match_arrays(const char *key, const struct json_value *value,
         *type_ok = value->type == JSON_ARR && value->num_children <= 256u;
         return true;
     }
+    if (strcmp(key, "deps") == 0) { *type_ok = cr_str_array(value, 8u, 127u, false); return true; }
     if (strcmp(key, "outputs") == 0) {
         *type_ok = value->type == JSON_OBJ && value->num_children <= 256u;
         return true;

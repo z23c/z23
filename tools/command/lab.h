@@ -42,6 +42,16 @@ enum {
     LAB_ROOT_HEX = 128,
     LAB_FIRST_MAX = 1024,
     LAB_WORKDIR_MAX = 64 * 1024 * 1024,
+    /* `deps`: the package names a request may list, the roots they resolve
+     * to after the transitive closure, and the parts of one install tree the
+     * compile reads. */
+    LAB_DEPS_MAX = 8,
+    LAB_DEP_NAME_MAX = 127,       /* the package release name bound */
+    LAB_DEP_ITEMS_MAX = 16,
+    LAB_DEP_DIR_MAX = 4399,       /* the lifecycle install directory bound */
+    LAB_DEP_LIBS_MAX = 4,         /* static archives under one lib/ */
+    LAB_DEP_LIB_MAX = 255,        /* an archive's install-relative path */
+    LAB_CC_ARGS_MAX = 128,
 };
 
 /* The receipt's `file` for a program that arrived as request text (`source`)
@@ -129,14 +139,36 @@ enum lab_err lab_source_load(const char *path, struct lab_source *src);
 enum lab_err lab_source_inline(const char *text, struct lab_source *src);
 void lab_source_free(struct lab_source *src);
 
+/* One resolved dependency: the release name, the package root installed for
+ * it, the absolute install tree, and the two parts of it the compile reads:
+ * the include directory and every static archive under lib/. */
+struct lab_dep {
+    char name[LAB_DEP_NAME_MAX + 1];
+    uint8_t root[32];
+    char root_hex[65];
+    char install_dir[LAB_DEP_DIR_MAX + 1];
+    char include[LAB_DEP_DIR_MAX + 10];
+    size_t n_libs;
+    char libs[LAB_DEP_LIBS_MAX][LAB_DEP_DIR_MAX + LAB_DEP_LIB_MAX + 8];
+};
+
+/* Every dependency one compile links, providers before dependents and each
+ * root once. Heap-allocated by lab_deps_resolve; NULL means none. */
+struct lab_deps {
+    size_t n;
+    struct lab_dep items[LAB_DEP_ITEMS_MAX];
+};
+
 /* Compile with -std=c23 -O1 -g -Wall -Wextra -Werror -pedantic, libc and libm
- * only. `name` is the content-address prefix naming the compile directory. */
+ * only, plus the include directories and static archives of `deps` (NULL for
+ * none). `name` is the content-address prefix naming the compile directory. */
 void lab_compile_source(const struct lab_dirs *dirs,
                         const struct lab_toolchain *tc,
                         const struct lab_source *src, const char *name,
-                        bool sanitize, struct lab_compile *out);
+                        bool sanitize, const struct lab_deps *deps,
+                        struct lab_compile *out);
 /* Release image of the same source: -std=c23 -O2 -Wall -Wextra -Werror
- * -pedantic -static-pie, no sanitizers and no debug information. */
+ * -pedantic -static-pie, no sanitizers, no debug information and no deps. */
 void lab_compile_release(const struct lab_dirs *dirs,
                          const struct lab_toolchain *tc,
                          const struct lab_source *src, const char *name,

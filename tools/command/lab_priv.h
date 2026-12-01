@@ -42,6 +42,24 @@ bool lab_ctx_prepare(struct lab_ctx *ctx, struct zcl_command_reply *reply);
 void lab_ctx_close(struct lab_ctx *ctx);
 void lab_unconfined(struct zcl_command_reply *reply);
 
+/* The request's `deps` member, or NULL when absent. */
+const struct json_value *lab_in_deps(const struct zcl_command_request *rq);
+/* Resolve `deps` (NULL or absent: none) against the package store under
+ * `datadir`: every name must be installed and active, its transitive
+ * dependencies are pulled in, and the lifecycle verifies every install tree.
+ * Writes the typed refusal and returns false for a malformed member
+ * (LAB_BAD_INPUT), an uninstalled name (LAB_DEP_MISSING) or an install tree
+ * that fails verification (LAB_DEP_INVALID). *out is heap-allocated and NULL
+ * when there is nothing to link; release it with lab_deps_free. */
+bool lab_deps_resolve(const char *datadir, const struct json_value *deps,
+                      struct lab_deps **out, struct zcl_command_reply *reply);
+void lab_deps_free(struct lab_deps *deps);
+/* Bind the resolved name and root of every dependency to the root; nothing
+ * is hashed when there are none, so a request without deps keeps its root. */
+void lab_deps_hash(struct lab_hasher *h, const struct lab_deps *deps);
+/* The receipt's deps array of {name, root}; absent when there are none. */
+bool lab_json_deps(struct json_value *out, const struct lab_deps *deps);
+
 /* Test the already loaded source snapshot. Caller owns ctx and closes it;
  * promotion uses the same bytes for its subsequent release compilation. */
 void lab_test_context(const struct zcl_command_request *request,
@@ -75,8 +93,10 @@ bool lab_publish(struct lab_ctx *ctx, struct zcl_command_reply *reply);
 
 bool lab_attach(struct json_value *d, const char *key, struct json_value *sec,
                 bool built);
+/* The receipt head through compiler_id, then the deps array (when any), then
+ * the compile section. */
 bool lab_head(struct json_value *d, const struct lab_ctx *ctx, const char *kind,
-              const struct lab_compile *comp);
+              const struct lab_deps *deps, const struct lab_compile *comp);
 bool lab_tail(struct json_value *d, const struct lab_compile *comp,
               bool requested, bool applied, size_t findings, const char *first);
 

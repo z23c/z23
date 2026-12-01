@@ -330,7 +330,8 @@ static void lab_hash_case(struct lab_hasher *h, const struct lab_case *c)
 }
 
 static bool lab_root_test(struct lab_ctx *ctx, const struct lab_cases *cs,
-                          bool sanitize, uint32_t timeout_ms, uint32_t mem_mb)
+                          bool sanitize, uint32_t timeout_ms, uint32_t mem_mb,
+                           const struct lab_deps *deps)
 {
     struct lab_hasher *h = lab_hasher_new("test.diff.v2");
     if (!h)
@@ -339,6 +340,7 @@ static bool lab_root_test(struct lab_ctx *ctx, const struct lab_cases *cs,
     lab_hasher_u64(h, "sanitize", sanitize);
     lab_hasher_u64(h, "timeout_ms", timeout_ms);
     lab_hasher_u64(h, "mem_mb", mem_mb);
+    lab_deps_hash(h, deps);
     lab_hasher_u64(h, "cases", cs->n);
     for (size_t i = 0; i < cs->n; i++)
         lab_hash_case(h, &cs->items[i]);
@@ -615,9 +617,10 @@ static enum lab_check lab_run_cases(struct lab_ctx *ctx, const struct lab_cases 
 
 static bool lab_build_test(struct json_value *d, const struct lab_ctx *ctx,
                            const struct lab_compile *comp, bool requested,
+                           const struct lab_deps *deps,
                            const struct lab_tally *t, struct json_value *rows)
 {
-    return lab_head(d, ctx, "test", comp) &&
+    return lab_head(d, ctx, "test", deps, comp) &&
            json_push_kv_int(d, "passed", (int64_t)t->passed) &&
            json_push_kv_int(d, "failed", (int64_t)t->failed) &&
            json_push_kv_int(d, "diffs_omitted", (int64_t)t->diffs_omitted) &&
@@ -648,6 +651,7 @@ enum lab_check lab_cases_check_cases(const struct zcl_command_request *rq,
 struct lab_test_req {
     bool sanitize, fresh;
     uint32_t timeout_ms, mem_mb;
+    struct lab_deps *deps; /* resolved; NULL when the request names none */
 };
 
 static void lab_test_execute(struct lab_ctx *ctx, const struct lab_cases *cs,
@@ -664,7 +668,8 @@ static void lab_test_execute(struct lab_ctx *ctx, const struct lab_cases *cs,
         lab_fail(reply, "LAB_ALLOC", "run", "the lab could not allocate");
         return;
     }
-    lab_compile_source(&ctx->dirs, &ctx->tc, &ctx->src, ctx->root, r->sanitize, comp);
+    lab_compile_source(&ctx->dirs, &ctx->tc, &ctx->src, ctx->root, r->sanitize,
+                       r->deps, comp);
     struct lab_run_source source = { .binary = comp->binary, .ok = comp->ok,
                                      .sanitized = comp->sanitized };
     enum lab_check result = comp->unconfined ? LAB_CHECK_UNCONFINED :
@@ -673,12 +678,37 @@ static void lab_test_execute(struct lab_ctx *ctx, const struct lab_cases *cs,
         lab_unconfined(reply);
     else if (result == LAB_CHECK_ALLOC)
         lab_fail(reply, "LAB_ALLOC", "run", "the lab could not allocate case results");
-    else if ((!lab_build_test(&reply->data, ctx, comp, r->sanitize, &t, &rows) ||
+    else if ((!lab_build_test(&reply->data, ctx, comp, r->sanitize, r->deps, &t, &rows) ||
               !lab_publish(ctx, reply)) && reply->status == ZCL_COMMAND_STATUS_PASSED)
         lab_fail(reply, "LAB_ALLOC", "serialize", "the receipt could not be built");
     lab_compile_cleanup(&ctx->dirs, ctx->root);
     json_free(&rows);
     free(comp);
+}
+
+/* The integer members, the program pair and deps, each refusing in the
+ * reply; an absent deps member (lab promote never sends one) resolves to
+ * nothing. */
+static bool lab_test_normalize(const struct zcl_command_request *request,
+                               struct lab_test_req *r, const char **file,
+                               const char **source,
+                               struct zcl_command_reply *reply)
+{
+    bool ok = lab_in_uint(request, "timeout_ms", LAB_TIMEOUT_DEFAULT_MS,
+                          LAB_TIMEOUT_MAX_MS, &r->timeout_ms) &&
+              lab_in_uint(request, "mem_mb", LAB_MEM_DEFAULT_MB, LAB_MEM_MAX_MB,
+                          &r->mem_mb);
+    if (!lab_in_program(request, file, source, reply,
+                        "usage: lab test <file.c> --cases=<json file or array>, "
+                        "or source as input text instead of file"))
+        return false;
+    if (!ok) {
+        lab_fail(reply, "LAB_BAD_INPUT", "normalize",
+                 "timeout_ms is 1..60000, mem_mb 1..2048");
+        return false;
+    }
+    return lab_deps_resolve(zcl_native_command_datadir(), lab_in_deps(request),
+                            &r->deps, reply);
 }
 
 void lab_test_context(const struct zcl_command_request *request,
@@ -693,26 +723,15 @@ void lab_test_context(const struct zcl_command_request *request,
     const char *file, *source;
     if (own_ctx)
         ctx = &local;
-    bool ok = lab_in_uint(request, "timeout_ms", LAB_TIMEOUT_DEFAULT_MS,
-                          LAB_TIMEOUT_MAX_MS, &r.timeout_ms) &&
-              lab_in_uint(request, "mem_mb", LAB_MEM_DEFAULT_MB, LAB_MEM_MAX_MB,
-                          &r.mem_mb);
-    if (!lab_in_program(request, &file, &source, reply,
-                        "usage: lab test <file.c> --cases=<json file or array>, "
-                        "or source as input text instead of file"))
+    if (!lab_test_normalize(request, &r, &file, &source, reply))
         return;
-    if (!ok) {
-        lab_fail(reply, "LAB_BAD_INPUT", "normalize",
-                 "timeout_ms is 1..60000, mem_mb 1..2048");
-        return;
-    }
     if (!lab_cases_load(request, &cs, parsed)) {
         lab_fail(reply, "LAB_BAD_CASES", "normalize",
                  "cases is a JSON array of 1..256 objects with name, and "
                  "optional stdin, args, expect_stdout, expect_exit (0..255)");
     } else if (!own_ctx || (source ? lab_ctx_read_inline(ctx, source, reply)
                                    : lab_ctx_read(ctx, file, reply))) {
-        if (!lab_root_test(ctx, &cs, r.sanitize, r.timeout_ms, r.mem_mb))
+        if (!lab_root_test(ctx, &cs, r.sanitize, r.timeout_ms, r.mem_mb, r.deps))
             lab_fail(reply, "LAB_ALLOC", "root", "the lab could not allocate");
         else if (r.fresh || !lab_cache_serve(ctx, reply)) {
             if (lab_ctx_prepare(ctx, reply)) {
@@ -726,6 +745,7 @@ void lab_test_context(const struct zcl_command_request *request,
             lab_ctx_close(ctx);
     }
     lab_cases_free(&cs);
+    lab_deps_free(r.deps);
 }
 
 enum lab_check lab_cases_check(const struct zcl_command_request *rq,

@@ -27,18 +27,25 @@ Linux only. Where Landlock or seccomp cannot be applied, `lab run` and
 
 The program reaches the lab one of two ways: `file` (a `.c` path) or
 `source` (the same text inline in the `--input` document, at most 256 KiB).
-Exactly one of them is required; both, neither or an empty one is
-`LAB_BAD_INPUT`, and `source` over 256 KiB is `LAB_TOO_LARGE`. An inline
+Exactly one of them is required; both or neither is `LAB_BAD_INPUT`. An
+empty value is `INVALID_INPUT` at the registry, before the handler runs;
+`source` over 256 KiB is `LAB_TOO_LARGE`. Linux caps one argv string at
+128 KiB (`MAX_ARG_STRLEN`), so from a shell a document over about 128 KiB
+must arrive on `--input=-` (stdin) or `--input-file=<absolute path>`; MCP
+takes it inline in its 1 MiB frame. An inline
 program is compiled as `inline.c` and its receipt says `"file":"<inline>"`;
 the root is the SHA3-512 of the bytes either way, so an inline program and a
 file holding the same bytes under a different name are two programs.
 `lab promote` still takes `file` only: it signs and exports what it loads.
 `lab run` inputs: `stdin` (string, at most 64 KiB), `args` (at most 32
-strings), `sanitize` (default true), `timeout_ms` (default 5000, at most
-60000), `mem_mb` (default 256, at most 2048), `fresh`, `compile_only`.
+strings), `deps` (see [Installed packages as
+dependencies](#installed-packages-as-dependencies)), `sanitize` (default
+true), `timeout_ms` (default 5000, at most 60000), `mem_mb` (default 256, at
+most 2048), `fresh`, `compile_only`.
 `lab test` takes `cases` (a JSON file path or an inline array of at most 256
 objects with `name` and optional `stdin`, `args`, `expect_stdout`,
-`expect_exit`) and the same `sanitize`, `timeout_ms`, `mem_mb`, `fresh`.
+`expect_exit`), the same `deps`, and the same `sanitize`, `timeout_ms`,
+`mem_mb`, `fresh`.
 Each case member must occur once, after JSON escape decoding. Literal or
 escaped duplicates refuse with `LAB_BAD_CASES` before hashing, cache lookup,
 or compilation. `lab promote` shares this validation before any build or
@@ -120,7 +127,8 @@ and the added field framing share the existing 16 KiB diagnostic allowance;
 | Limit | Value |
 |---|---|
 | Source | one regular `.c` file you own, no symlink, or inline `source` text; at most 256 KiB either way |
-| Compile | `-std=c23 -O1 -g -Wall -Wextra -Werror -pedantic`, libc and libm only, 30 s wall |
+| Compile | `-std=c23 -O1 -g -Wall -Wextra -Werror -pedantic`, libc, libm and the install trees named in `deps`, 30 s wall |
+| Dependencies | `deps` names at most 8 packages, resolving to at most 16 roots; one package may ship at most 4 static archives |
 | Sanitizers | `-fsanitize=address,undefined`; if the toolchain lacks them the receipt says `sanitizer.status:"unavailable"` and the program is built without |
 | Captured output | 64 KiB each for stdout and stderr; `*_truncated` is set when more was written |
 | Reply output | the registry caps a reply at 64 KiB, so a receipt carries at most 20000 serialized bytes of stdout, 12000 of stderr and 6144 of compiler output (invalid UTF-8 and control bytes other than newline, tab and carriage return become U+FFFD) |
@@ -132,6 +140,38 @@ and the added field framing share the existing 16 KiB diagnostic allowance;
 LeakSanitizer is off (it needs ptrace) and sanitizer reports are not
 symbolized (the symbolizer needs fork and exec); stack frames print as module
 offsets. UBSan reports carry file, line and column without symbolization.
+
+## Installed packages as dependencies
+
+`deps` names installed packages whose headers and static archives the program
+may use: an array of at most 8 `publisher/package` names, for example
+
+```
+$ z23 lab run --input='{"source":"#include <labcount/labcount.h>\nint main(void){ struct labcount c; labcount_init(&c); return labcount_next(&c) == 1 ? 0 : 1; }\n","deps":["fixture/labcount"]}'
+"deps":[{"name":"fixture/labcount","root":"3f0c...9ab1"}],
+```
+
+Each name resolves to the root active for it under the datadir, and the
+package's own dependencies are pulled in the same way, to at most 16 roots.
+Before anything compiles, the zcode lifecycle verifies every install tree
+against its build receipt. The compile then adds each tree's `include/`
+directory ahead of the source, links every archive its receipt declares under
+`lib/` in one linker group ahead of `-lm`, and the compile child may read
+each install tree and nothing else of the store. The receipt's `deps` array
+names every resolved root as `{name, root}`, the root binds them, and every
+tree is verified again on each call, so a cached receipt is never served for
+a tree that changed since. Every refusal below compiles nothing:
+
+| Reply | Cause |
+|---|---|
+| `LAB_BAD_INPUT` | not an array of at most 8 `publisher/package` names, or names that resolve to more than 16 roots |
+| `LAB_DEP_MISSING` | a name, or a package one of them needs, has no active install under the datadir; `error.next_action` quotes the `zcode package add plan` and `zcode package add commit` commands for it |
+| `LAB_DEP_INVALID` | an install tree fails verification against its build receipt, or its install record cannot be read |
+
+`lab promote` takes no `deps`.
+
+<!-- claim: symbol-present lab_deps_resolve tools/command/lab_deps.c # name resolution, verification and the typed refusals -->
+<!-- claim: symbol-present lab_dep_outputs tools/command/lab_deps.c # include directory and archives from the verified receipt -->
 
 ## Confinement
 
@@ -168,8 +208,8 @@ failed".
   `confinement.pidns` and `confinement.signals` report which applied.
 
 The compile child is confined the same way (no network, writable only in its
-compile directory and the lab compile cache) and keeps `fork` and `exec` for
-the compiler driver.
+compile directory and the lab compile cache, and read access to the install
+trees named in `deps`) and keeps `fork` and `exec` for the compiler driver.
 
 ## State and cache
 
@@ -181,7 +221,9 @@ directly.
 
 The root binds the effective compiler-visible source basename to a SHA3-512
 of length-prefixed inputs: source bytes, `sanitize`, `timeout_ms`, `mem_mb`,
-and for `run` also `compile_only`, `stdin` and `args`, or for `test` the
+the name and root of every resolved `deps` package (nothing when there are
+none, so a request without deps keeps its root), and for `run` also
+`compile_only`, `stdin` and `args`, or for `test` the
 canonical cases. Moving a source without changing that effective basename keeps
 the same root. The same root with the same compiler identity
 (path, size and mtime of `cc` and `zcc`) is answered from the stored receipt
@@ -199,8 +241,10 @@ canonical input kind for byte-aware diagnostics and case stderr.
 Receipt replay and compiled-artifact reuse are separate. Changing stdin,
 arguments or cases requires a new execution receipt and currently invokes the
 compiler again. The lab's compile-and-link command always includes `-lm`
-without an explicit library directory; zcc cannot account for that library's
-inputs and bypasses caching before compiler probes or preprocessing. These
+without an explicit library directory, and with `deps` the `-Wl,--start-group`
+markers too; zcc cannot account for that library's inputs, forwards the
+markers unmodelled, and bypasses caching before compiler probes or
+preprocessing. These
 invocations count as `bypass`, rather than `unkeyable`, in zcc statistics.
 Its working directory and `TMPDIR`
 also depend on the execution root. A `cache.hit` receipt therefore does not
@@ -217,6 +261,11 @@ its cases.
 3. Add `lab test solve.c --cases=cases.json` until `failed` is 0.
 4. Treat `sanitizer.findings > 0` as a bug even when the exit code is 0.
 5. `z23 lab show <root>` re-reads any receipt without re-running.
+
+A program that needs an installed package names it in `deps` and includes
+the header as the package ships it (`<package>/<header>.h`); when the package
+is not installed, `LAB_DEP_MISSING` quotes the two commands that install it.
+See [Installed packages as dependencies](#installed-packages-as-dependencies).
 
 Through MCP (`z23 mcp serve`, no `--checkout` needed) `lab.run` and `lab.test`
 run with `z23_run` and an `idempotency_key` in `input`, for example

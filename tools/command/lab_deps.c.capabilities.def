@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("tools/command/lab_deps.c", CAP_FS_WRITE, "Resolves deps names and re-verifies their install trees through the zcode package lifecycle, which owns the store's writes; this unit writes nothing itself")

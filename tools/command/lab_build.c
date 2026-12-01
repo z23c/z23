@@ -364,13 +364,21 @@ static bool lab_write_source(const char *dir, const struct lab_source *src)
 }
 
 struct lab_cc_args {
-    const char *argv[24];
+    const char *argv[LAB_CC_ARGS_MAX];
     char binary_rel[96];
 };
 
+/* zcc, cc, 7 flags, 2 sanitizer flags, -I and its path plus LAB_DEP_LIBS_MAX
+ * archives per dependency, source, -o, binary, 2 group markers, -lm and the
+ * NULL: 18 + 16 x (2 + 4) = 114 of LAB_CC_ARGS_MAX. */
+static_assert(2u + 7u + 2u + LAB_DEP_ITEMS_MAX * (2u + LAB_DEP_LIBS_MAX) +
+                  3u + 2u + 1u + 1u <= LAB_CC_ARGS_MAX,
+              "the argument table holds every dependency path");
+
 static void lab_cc_argv(const struct lab_toolchain *tc,
                         const struct lab_source *src, bool sanitize,
-                        bool release, struct lab_cc_args *a)
+                        bool release, const struct lab_deps *deps,
+                        struct lab_cc_args *a)
 {
     size_t n = 0;
     if (tc->zcc[0]) {
@@ -392,15 +400,34 @@ static void lab_cc_argv(const struct lab_toolchain *tc,
     }
     snprintf(a->binary_rel, sizeof(a->binary_rel), "%s.%ld.bin", src->base,
              (long)getpid());
+    /* Every dependency's headers, ahead of the source. */
+    size_t n_libs = 0;
+    for (size_t i = 0; deps && i < deps->n; i++) {
+        if (deps->items[i].include[0]) {
+            a->argv[n++] = "-I";
+            a->argv[n++] = deps->items[i].include;
+        }
+        n_libs += deps->items[i].n_libs;
+    }
     a->argv[n++] = src->base;
     a->argv[n++] = "-o";
     a->argv[n++] = a->binary_rel;
+    /* The archives in one linker group, so a dependency may need a symbol of
+     * a package placed before it; then libm. */
+    if (n_libs) {
+        a->argv[n++] = "-Wl,--start-group";
+        for (size_t i = 0; deps && i < deps->n; i++)
+            for (size_t j = 0; j < deps->items[i].n_libs; j++)
+                a->argv[n++] = deps->items[i].libs[j];
+        a->argv[n++] = "-Wl,--end-group";
+    }
     a->argv[n++] = "-lm";
     a->argv[n] = NULL;
 }
 
 static size_t lab_compile_rules(const struct lab_dirs *d,
                                 const struct lab_toolchain *tc, const char *dir,
+                                const struct lab_deps *deps,
                                 struct os_sandbox_path_rule *r)
 {
     size_t n = 0;
@@ -423,6 +450,10 @@ static size_t lab_compile_rules(const struct lab_dirs *d,
     if (tc->zcc[0])
         r[n++] = (struct os_sandbox_path_rule){ .path = tc->zcc,
             .allow_read = true, .allow_execute = true };
+    /* Each install tree is read for its headers and archives, nothing more. */
+    for (size_t i = 0; deps && i < deps->n; i++)
+        r[n++] = (struct os_sandbox_path_rule){
+            .path = deps->items[i].install_dir, .allow_read = true };
     return n;
 }
 
@@ -461,9 +492,10 @@ static void lab_command_text(const struct lab_cc_args *a, char *out, size_t cap)
 static void lab_compile_once(const struct lab_dirs *d,
                              const struct lab_toolchain *tc,
                              const struct lab_source *src, const char *dir,
-                             bool sanitize, bool release, struct lab_compile *c)
+                             bool sanitize, bool release,
+                             const struct lab_deps *deps, struct lab_compile *c)
 {
-    struct os_sandbox_path_rule rules[10];
+    struct os_sandbox_path_rule rules[10 + LAB_DEP_ITEMS_MAX];
     struct lab_cc_args args;
     struct lab_proc proc;
     char tmpdir[LAB_PATH + 16], zdir[LAB_PATH + 16];
@@ -471,12 +503,12 @@ static void lab_compile_once(const struct lab_dirs *d,
     snprintf(zdir, sizeof(zdir), "ZCC_DIR=%s", d->zcc);
     const char *env[] = { "PATH=/usr/bin:/bin", "LC_ALL=C", tmpdir, zdir,
                           "ZCC_MAX_MB=64", NULL };
-    lab_cc_argv(tc, src, sanitize, release, &args);
+    lab_cc_argv(tc, src, sanitize, release, deps, &args);
     struct lab_spawn spawn = {
         .profile = LAB_PROFILE_COMPILE, .confine = lab_sandbox_available(),
         .argv = args.argv, .env = env,
         .cwd = dir, .rules = rules,
-        .n_rules = lab_compile_rules(d, tc, dir, rules),
+        .n_rules = lab_compile_rules(d, tc, dir, deps, rules),
         .timeout_ms = LAB_COMPILE_TIMEOUT_MS,
         .as_bytes = OS_SANDBOX_RLIMIT_KEEP, .fsize_bytes = 256u << 20,
         .nofile = 256,
@@ -550,14 +582,15 @@ static bool lab_compile_dir(const struct lab_dirs *d, const struct lab_source *s
 
 void lab_compile_source(const struct lab_dirs *d, const struct lab_toolchain *tc,
                         const struct lab_source *src, const char *name,
-                        bool sanitize, struct lab_compile *out)
+                        bool sanitize, const struct lab_deps *deps,
+                        struct lab_compile *out)
 {
     char dir[LAB_PATH];
     if (!lab_compile_dir(d, src, name, dir, out))
         return;
-    lab_compile_once(d, tc, src, dir, sanitize, false, out);
+    lab_compile_once(d, tc, src, dir, sanitize, false, deps, out);
     if (sanitize && !out->ok && !out->unconfined && lab_sanitizer_missing(out)) {
-        lab_compile_once(d, tc, src, dir, false, false, out);
+        lab_compile_once(d, tc, src, dir, false, false, deps, out);
         out->sanitizers_unavailable = out->ok;
     }
 }
@@ -568,7 +601,7 @@ void lab_compile_release(const struct lab_dirs *d, const struct lab_toolchain *t
 {
     char dir[LAB_PATH];
     if (lab_compile_dir(d, src, name, dir, out))
-        lab_compile_once(d, tc, src, dir, false, true, out);
+        lab_compile_once(d, tc, src, dir, false, true, NULL, out);
 }
 
 void lab_compile_cleanup(const struct lab_dirs *d, const char *name)
