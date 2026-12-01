@@ -92,9 +92,14 @@ make core-unseal REASON="why this consensus-core change is needed"
 #   → writes .core-unseal-token (gitignored), honored for exactly one commit
 ... make the sealed-core edit ...
 make core-seal        # re-freezes the manifest, consumes the token
-make lint && make test_parallel   # must land green, incl. test_consensus_parity
+make lint && make test-parallel   # must land green, incl. test_consensus_parity
 git commit             # the reseal + the edit land together
 ```
+
+Amended 2026-12-01: the verification line above read `make test_parallel`, which only builds the
+runner and runs nothing (`docs/agent/AGENT_TRAPS.md`, trap 3); a ritual followed literally reported
+green without executing a test. The suite is `make test-parallel`. `core/UNSEAL.md` carries the same
+line and is corrected through its own ritual.
 
 `make core-unseal` requires a `REASON` argument and is an owner-run `make`
 target — no agent source edit can mint `.core-unseal-token` as a side
