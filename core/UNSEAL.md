@@ -1398,3 +1398,7 @@ later lane flips it HARD.
 - 2026-11-30T15:24:15Z — REASON: Admit a research-chain Ironwood v6 group and a balanced zero-fee sapling-to-ironwood relay without weakening mainnet fee or version checks
   old ROOT: e034bb38c5d2c033c67d8494d1d6c5890927f61cdb9ad80622ce982c148df619
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-01T13:50:50Z — REASON: Remove the Ironwood research-chain zero-fee mempool exemption: a balanced sapling-to-ironwood migration pays the relay floor like every transaction, because a free relay path is a spam vector (owner directive 2026-12-01)
+  old ROOT: 105a1ce58cf2db41676e051b9c61297d507c197b03c8f00dae9a12bc205fe53a
+  by: owner unseal ritual (make core-unseal)

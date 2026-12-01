@@ -455,7 +455,7 @@ static void atm_mark_v6(struct transaction *tx)
     tx->expiry_height = 0;
 }
 
-/* A research-chain v6 with no sapling spend is not a migration. A zero
+/* A research-chain v6 with no sapling spend is not a migration shape; a zero
  * fee under a positive floor stays BELOW_FEE on both research profiles. */
 static bool atm_research_zero_fee(const struct atm_ctx *c,
                                   const struct chain_params *params, int tag)
@@ -556,8 +556,8 @@ static bool atm_case_research_proofless_balance(const struct atm_ctx *c)
     return ok;
 }
 
-/* A spend with no wire and no proof is not admitted, and a joinsplit is
- * not given the zero-fee exemption. */
+/* A spend with no wire and no proof is not admitted, and a joinsplit
+ * shape never leaves the ordinary floor. */
 static bool atm_case_research_unproven_migration(const struct atm_ctx *c)
 {
     const struct chain_research_descriptor *rehearsal =
@@ -884,6 +884,28 @@ struct atm_det_case {
     bool (*run)(const struct atm_ctx *c);
 };
 
+/* No transaction is exempt from the relay floor. The fee comparison runs
+ * after proof verification, so no unit test can reach it with a migration
+ * shape and a fabricated proof; this pin reads the sealed source instead, so
+ * re-admitting a zero-fee exemption fails this group. */
+static bool atm_case_relay_floor_source_pin(const struct atm_ctx *c)
+{
+    (void)c;
+    FILE *f = fopen("core/modules/validation/src/accept_to_mempool.c", "rb");
+    if (!f)
+        return false;
+    char buf[65536];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    bool whole = feof(f);
+    fclose(f);
+    if (!whole || n == 0)
+        return false;
+    buf[n] = '\0';
+    return strstr(buf, "fee < min_relay_fee") != NULL &&
+           strstr(buf, "mempool_research_migration") == NULL &&
+           strstr(buf, "fee == 0 &&") == NULL;
+}
+
 static const struct atm_det_case atm_det_cases[] = {
     { "null pool -> INTERNAL_ERROR, detail cleared", atm_case_null_pool },
     { "coinbase-shaped tx -> coinbase-standalone", atm_case_coinbase },
@@ -906,6 +928,8 @@ static const struct atm_det_case atm_det_cases[] = {
       atm_case_research_proofless_balance },
     { "unproven joinsplit migration is not admitted",
       atm_case_research_unproven_migration },
+    { "relay floor admits no zero-fee exemption (sealed source pin)",
+      atm_case_relay_floor_source_pin },
     { "bad transparent sig -> transparent-script-invalid",
       atm_case_script_invalid },
     { "a script check out of memory is an internal error, not invalid",

@@ -84,26 +84,6 @@ static bool mempool_research_chain(const struct chain_params *params)
            (release2 && params == release2->chain);
 }
 
-/* Balanced sapling-to-ironwood move. Joinsplits stay on the ordinary floor.
- * A hand-built balance with no decoded wire and no sapling spend is not a
- * migration. */
-static bool mempool_research_migration(const struct chain_params *params,
-                                      const struct transaction *tx)
-{
-    if (!mempool_research_chain(params) || !tx || tx->num_joinsplit != 0)
-        return false;
-    if (!tx->overwintered || tx->version != IRONWOOD_TX_VERSION ||
-        tx->version_group_id != IRONWOOD_VERSION_GROUP_ID)
-        return false;
-    if (tx->num_shielded_spend == 0 || !tx->v_shielded_spend)
-        return false;
-    if (!tx->v6_wire.data || tx->v6_wire.size == 0)
-        return false;
-    if (tx->value_balance <= 0 || tx->ironwood_value_balance >= 0)
-        return false;
-    return tx->value_balance + tx->ironwood_value_balance == 0;
-}
-
 /* Verify every transparent input's scriptSig against its prevout's
  * scriptPubKey. Mirrors the per-input check in connect_block.c exactly
  * (same flags, same branch id, same precomputed sighash data) so a tx
@@ -258,7 +238,6 @@ static enum mempool_accept_result mempool_accept_shielded(
 static enum mempool_accept_result mempool_accept_inputs_and_fee(
     struct tx_mempool *pool,
     struct coins_view_cache *coins_tip,
-    const struct chain_params *params,
     const struct transaction *tx,
     char *detail_out,
     size_t detail_cap,
@@ -288,9 +267,11 @@ static enum mempool_accept_result mempool_accept_inputs_and_fee(
     int64_t fee = value_in - value_out;
     *fee_out = fee;
 
+    /* Every transaction pays the relay floor. A research chain admits no
+     * zero-fee migration: a free relay path is a spam vector (owner
+     * directive 2026-12-01; the removal is recorded in core/UNSEAL.md). */
     int64_t min_relay_fee = pool->min_relay_fee;
-    if (min_relay_fee > 0 && fee < min_relay_fee &&
-        !(fee == 0 && mempool_research_migration(params, tx)))
+    if (min_relay_fee > 0 && fee < min_relay_fee)
         return MEMPOOL_ACCEPT_BELOW_FEE;
     return MEMPOOL_ACCEPT_OK;
 }
@@ -370,7 +351,6 @@ static enum mempool_accept_result mempool_accept_under_guard(
     struct tx_mempool *pool,
     struct coins_view_cache *coins_tip,
     struct main_state *main_state,
-    const struct chain_params *params,
     const struct transaction *tx,
     const struct uint256 *hash,
     int next_height,
@@ -392,7 +372,7 @@ static enum mempool_accept_result mempool_accept_under_guard(
      * invalidates changed cache keys first and this recheck fails closed. */
     const struct mempool_backend_guard *guard = mempool_guard_enter(main_state);
     enum mempool_accept_result result = mempool_accept_inputs_and_fee(
-        pool, coins_tip, params, tx, detail_out, detail_cap, &fee);
+        pool, coins_tip, tx, detail_out, detail_cap, &fee);
     if (result == MEMPOOL_ACCEPT_OK)
         result = mempool_accept_transparent_scripts(
             coins_tip, tx, branch_id, detail_out, detail_cap);
@@ -458,7 +438,7 @@ enum mempool_accept_result accept_to_mempool_detailed(
     if (result != MEMPOOL_ACCEPT_OK)
         return result;
 
-    return mempool_accept_under_guard(pool, coins_tip, main_state, params, tx,
+    return mempool_accept_under_guard(pool, coins_tip, main_state, tx,
                                       &hash,
                                       next_height, branch_id,
                                       detail_out, detail_cap);

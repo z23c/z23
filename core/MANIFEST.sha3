@@ -38,7 +38,7 @@
 #       pair — the sealed core's identity, mirrored into
 #       hotswap/core_seal_root.h. FROZEN: SECTION/TREE are additive and
 #       do not enter this preimage.
-04554b3c45de8229f621040acdf4766d669bf74b65ee52adcb16fa598bc28bd3  core/UNSEAL.md
+6b42022c0efaa5bd6e26a1361eb1018cea603c96022b2eb9542ae4e789c70c3f  core/UNSEAL.md
 1dd507ed599d26bfb5ab56d38d3807b89e639da763875c97dde85aed45ef48cb  core/chainparams/include/chain/chainparams.h
 f849d770312c24ab809040ea132bc4ea68276118aca67368042e82c9d2067c1f  core/chainparams/include/chain/chainparamsbase.h
 584409e892797a057fd32df1d30ab041852ac243254494b215c81504daeda944  core/chainparams/include/chain/checkpoints.h
@@ -588,7 +588,7 @@ dab70616f3b433fc902804850aed060d6368b854f876c2c7eb2926042a9e18b3  core/modules/v
 6dd7d4a5e41a6ffdd5f1c720ddb6aa25c3e7f58083aa5cabf76e059613478cd4  core/modules/validation/include/validation/txmempool.h
 e3ad2d8476a6615217ef600bb847998d21fdd00fdbc561ff090f75066df7cf80  core/modules/validation/include/validation/update_coins.h
 e3d205a934c8643bab398b3ce6a705ee49115cbe1dc98fbd0750d6dbc610289d  core/modules/validation/src/accept_block_header.c
-ebf35bd6ec39a43a70758c3ea1b7d634a15b8239d56a578fd18da40838a3c14e  core/modules/validation/src/accept_to_mempool.c
+1ab33732358f97fd471ed516667942ce42a2cfe5dae0e5672dce8648361bc61d  core/modules/validation/src/accept_to_mempool.c
 294e8f7c3a6408c89cc1ce6483ed8eaae868c198e360155a90af3e5ea7cabf0c  core/modules/validation/src/block_successor.c
 20483e5683de5de284a1ec22f5046a7ffc42f4e27fe15a743862b0c826bdaec3  core/modules/validation/src/chain_linkage_check.c
 289e46c5130b55d45d3315e06f13595afec119267953e2e33a3d70b0a03b0f89  core/modules/validation/src/chainstate.c
@@ -628,7 +628,7 @@ e84a4566fb4a01985ccbec9a4d3136a278422e1efe4f00cb8d0cf01480531064  core/params/in
 5ed0e4562789e7ea0bd9ff1238a27172669074b3d26201195aafffe1f863558e  core/params/module.cfg
 4d62b9a9b8824925e2f7efebca536ff924a96c7464067472cb07b9dd57e356dc  core/params/src/params.c
 9907071da9b95e13d236ac70fe8fa95612c7873ff9a88102d988c83ba8492b89  core/params/src/upgrades.c
-SECTION  590  4  a23a3a395a1fa94a8b62e3e1ca76310a7f32b072858afdd639679864b012547e  core
+SECTION  590  4  31e4dead740031efeaebd6d68d4c4d98b0b6e7530537380df7787e21042fd477  core
 SECTION  12  16  6565a4b7492551349aad33da89396d47ede50a1e1622dcdf3d187229b9b2c671  core/chainparams
 SECTION  6  24  50a053c9d097ea6dd68675fd1465110fd0c145bbc1bf13072cae711efe7ca3c5  core/chainparams/include
 SECTION  6  30  15075d7e46c78ed29d871858007cad3175ecfe872580337687123ce9f62afbaf  core/chainparams/include/chain
@@ -642,7 +642,7 @@ SECTION  10  9  e58bb8adba34a3a498b5711462d83fc0eb37999ee2b6a7037247cebb64b2487d
 SECTION  5  17  3d74828940990b6914192791641041d1ad63de1b84d7693d2533f1c9b29a7edd  core/math/include
 SECTION  5  22  13bc29100524578193cb79036f24fe9e1d8538c0f45dcc4dd87956a25f4f2b38  core/math/include/core
 SECTION  5  13  489136c5ceec46980deb06e9a9437c79b691a13606b3fcab9d6130508dad43a8  core/math/src
-SECTION  524  12  d9a197756ea263fa995420b37e4a02e64494278ec58fafd5c4ebb3d3c8aa8c57  core/modules
+SECTION  524  12  f6fcf0c5211abbcddebc88e7b43e7bd8c7720074fc9e6f418c543c4e5bbddfbb  core/modules
 SECTION  6  18  20fc50fc216a21b99b3704761fd36818bad04788f7fc18fc2f774277ab273515  core/modules/bloom
 SECTION  3  26  7a098567b94e3d3fd1052926ea2ffc0f31a7ce8af8272230303cb9265abfb5b4  core/modules/bloom/include
 SECTION  3  32  c04a8ab82826feec2741f1227988f50a8b73bf6744c2c02462ddcc003a3eadfd  core/modules/bloom/include/bloom
@@ -700,13 +700,13 @@ SECTION  14  17  bbd3159216d8d124946439132a715441f5fe55785059aeaf75de78902f98954
 SECTION  7  25  53f5e04d5183f34fe26c0731e7ffff4c21d27f0b4761aad94c0b4e771985ecb1  core/modules/sync/include
 SECTION  7  30  3a9481232df2c71affa7c860f7816875241e8ef79b52791add32724a1fbcdbc6  core/modules/sync/include/sync
 SECTION  7  21  8ed9847d2112c410cdcb5d83dc9eb68b344490493904928bb50ac72b636056b2  core/modules/sync/src
-SECTION  59  23  33e118e0dfd9a1fcbad8ee5eb163f48d6691e8568a5444f8290fc08a0f68dd92  core/modules/validation
+SECTION  59  23  d3a15fcbdc87bef5ba777f03d8777159290acb97bfa0da3f251e975836907a77  core/modules/validation
 SECTION  25  31  108cdc1731e908da0013344177caf389edcf5aa1a0abd9b10c339eea1c50dd5a  core/modules/validation/include
 SECTION  25  42  a0806fcd253c175850177d9b4b0064840645c7a5e92ab0a09b7e5783b8ecb401  core/modules/validation/include/validation
-SECTION  34  27  ce4784effff4e65417a9d143270116cae9cdc9102316693d043ff54a7b630ebe  core/modules/validation/src
+SECTION  34  27  144208647c1c9dd1a7bcd61a4098588f3aac18f69a0389570a021f1e9e618e9c  core/modules/validation/src
 SECTION  7  11  9b023bcd18300a51052f45e69609bb741b2832e3ce6e6a02fd21a12ea94647c0  core/params
 SECTION  4  19  e07dc0f2326862830b48105e02648f8d76dfeee9a859b7c56679c461e2cca7f1  core/params/include
 SECTION  4  29  5680a2f2d804163e77f94854ee18838480d785b74b297265f2f8a77db9d02242  core/params/include/consensus
 SECTION  2  15  8fdd673c41b8758e48c6fb225c15d7bbdf79f6816066a1d0c793d4bee2c5f6b1  core/params/src
-TREE  7d340f09d819c265719d8e4919b1bcf5d437ffd9377693131b45665cce38cbe7
-ROOT  105a1ce58cf2db41676e051b9c61297d507c197b03c8f00dae9a12bc205fe53a
+TREE  f061777c7e5529605b5c08eda2b7051baa7b36298ee625d03549c7b0ec3227f2
+ROOT  f000178116b4d1f22cba5804c24f8a1fa7329f28d98b8ac15193760872fb0fde
