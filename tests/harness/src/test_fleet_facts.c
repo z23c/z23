@@ -267,58 +267,68 @@ static int test_fleet_facts_table(void)
     }
 
     TEST("fleet_facts: the relation filter narrows, and narrows exactly") {
-        struct zcl_fleet_facts_answer_v1 all, well;
-        ASSERT(zcl_fleet_facts_query("sonnet", NULL, NULL,
+        struct zcl_fleet_facts_answer_v1 all, requires;
+        ASSERT(zcl_fleet_facts_query("train", NULL, NULL,
                                      ZCL_FLEET_FACTS_MAX_ROWS, &all));
         ASSERT(!all.unknown);
         ASSERT(all.total >= 2);
-        ASSERT(zcl_fleet_facts_query("sonnet", "handles_well", NULL,
-                                     ZCL_FLEET_FACTS_MAX_ROWS, &well));
-        ASSERT(!well.unknown);
-        ASSERT(well.total <= all.total);
+        ASSERT(zcl_fleet_facts_query("train", "requires", NULL,
+                                     ZCL_FLEET_FACTS_MAX_ROWS, &requires));
+        ASSERT(!requires.unknown);
+        ASSERT(requires.total <= all.total);
         static const char *const objects[] = {
-            "verification", "gate-fixing", "finishing-rebase",
-            "scoped-implementation",
+            "lint-fast-green", "rebase-onto-origin-main-tip",
         };
-        ASSERT_EQ(well.total, (size_t)4);
-        ASSERT_EQ(well.row_count, (size_t)4);
-        ASSERT(!well.truncated);
-        for (size_t i = 0; i < well.row_count; i++) {
-            ASSERT_STR_EQ(well.rows[i].relation, "handles_well");
-            ASSERT_STR_EQ(well.rows[i].object, objects[i]);
+        ASSERT_EQ(requires.total, (size_t)2);
+        ASSERT_EQ(requires.row_count, (size_t)2);
+        ASSERT(!requires.truncated);
+        for (size_t i = 0; i < requires.row_count; i++) {
+            ASSERT_STR_EQ(requires.rows[i].relation, "requires");
+            ASSERT_STR_EQ(requires.rows[i].object, objects[i]);
         }
         /* A relation the subject has no row for is UNKNOWN, not empty. */
         struct zcl_fleet_facts_answer_v1 none;
-        ASSERT(zcl_fleet_facts_query("sonnet", "lives_at", NULL,
+        ASSERT(zcl_fleet_facts_query("train", "lives_at", NULL,
                                      ZCL_FLEET_FACTS_MAX_ROWS, &none));
         ASSERT(none.unknown);
         ASSERT_EQ(none.row_count, (size_t)1);
         PASS();
     }
 
-    TEST("fleet_facts: grok handles_well a pinned test and handles_poorly seam-finding") {
-        struct zcl_fleet_facts_answer_v1 well, poorly;
-        bool saw_pinned = false;
-        bool saw_seam = false;
-
-        ASSERT(zcl_fleet_facts_query("grok", "handles_well", NULL,
-                                     ZCL_FLEET_FACTS_MAX_ROWS, &well));
-        ASSERT(!well.unknown);
-        for (size_t i = 0; i < well.row_count; i++) {
-            ASSERT(well.rows[i].confidence == ZCL_FLEET_CONFIDENCE_DOCTRINE);
-            if (strcmp(well.rows[i].object, "single-file-pinned-test") == 0)
-                saw_pinned = true;
+    TEST("fleet_facts: no DOCTRINE row names a model") {
+        static const char *const models[] = {
+            "opus", "sonnet", "haiku", "grok", "glm-5.3", "glm-5.3-flash",
+        };
+        for (size_t i = 0; i < sizeof models / sizeof models[0]; i++) {
+            struct zcl_fleet_facts_answer_v1 a;
+            ASSERT(zcl_fleet_facts_query(models[i], NULL, NULL,
+                                         ZCL_FLEET_FACTS_MAX_ROWS, &a));
+            /* Unknown, or dated ledger rows only: never doctrine. */
+            for (size_t j = 0; j < a.row_count; j++)
+                ASSERT(a.rows[j].confidence != ZCL_FLEET_CONFIDENCE_DOCTRINE);
         }
-        ASSERT(saw_pinned);
-
-        ASSERT(zcl_fleet_facts_query("grok", "handles_poorly", NULL,
-                                     ZCL_FLEET_FACTS_MAX_ROWS, &poorly));
-        ASSERT(!poorly.unknown);
-        for (size_t i = 0; i < poorly.row_count; i++) {
-            if (strcmp(poorly.rows[i].object, "seam-finding") == 0)
-                saw_seam = true;
-        }
-        ASSERT(saw_seam);
+        /* A model the ledger never observed is one honest UNKNOWN row. */
+        struct zcl_fleet_facts_answer_v1 sonnet;
+        ASSERT(zcl_fleet_facts_query("sonnet", NULL, NULL,
+                                     ZCL_FLEET_FACTS_MAX_ROWS, &sonnet));
+        ASSERT(sonnet.unknown);
+        ASSERT_EQ(sonnet.row_count, (size_t)1);
+        ASSERT_STR_EQ(sonnet.rows[0].subject, "sonnet");
+        /* A harness trap keeps its lesson without a model's name. */
+        struct zcl_fleet_facts_answer_v1 lane, landing;
+        bool saw_prompt = false, saw_exit = false;
+        ASSERT(zcl_fleet_facts_query("lane", "trap_signature", NULL,
+                                     ZCL_FLEET_FACTS_MAX_ROWS, &lane));
+        ASSERT(zcl_fleet_facts_query("landing-failure", "trap_signature", NULL,
+                                     ZCL_FLEET_FACTS_MAX_ROWS, &landing));
+        for (size_t i = 0; i < lane.row_count; i++)
+            saw_prompt = saw_prompt || strcmp(lane.rows[i].object,
+                                              "permission-prompt-hang") == 0;
+        for (size_t i = 0; i < landing.row_count; i++)
+            saw_exit = saw_exit || strcmp(landing.rows[i].object,
+                                          "uncommitted-exit") == 0;
+        ASSERT(saw_prompt);
+        ASSERT(saw_exit);
         PASS();
     }
 
@@ -455,11 +465,11 @@ static int test_fleet_facts_traps(void)
 
     TEST("fleet_facts: a row budget truncates loudly, never silently") {
         struct zcl_fleet_facts_answer_v1 full, cut;
-        ASSERT(zcl_fleet_facts_query("sonnet", NULL, NULL,
+        ASSERT(zcl_fleet_facts_query("lane", NULL, NULL,
                                      ZCL_FLEET_FACTS_MAX_ROWS, &full));
         ASSERT(full.total >= 2);
         ASSERT(!full.truncated);
-        ASSERT(zcl_fleet_facts_query("sonnet", NULL, NULL, 1, &cut));
+        ASSERT(zcl_fleet_facts_query("lane", NULL, NULL, 1, &cut));
         ASSERT_EQ(cut.row_count, (size_t)1);
         ASSERT_EQ(cut.total, full.total);
         ASSERT(cut.truncated);
@@ -507,26 +517,26 @@ static int test_fleet_facts_leaf(void)
         PASS();
     }
 
-    TEST("dev.know: --subject sonnet answers what Sonnet handles well") {
+    TEST("dev.know: --subject lane answers what a lane requires and refuses") {
         struct fft_call c;
-        bool saw_handles_well = false;
+        bool saw_requires = false;
 
         fft_begin(&c);
-        fft_input_str(&c, "subject", "sonnet");
+        fft_input_str(&c, "subject", "lane");
         ASSERT(fft_run(&c));
         ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
         ASSERT(!fft_bool(&c, "unknown"));
         ASSERT(fft_int(&c, "row_count") >= 2);
         for (int64_t i = 0; i < fft_int(&c, "row_count"); i++) {
-            ASSERT_STR_EQ(fft_row_str(&c, (size_t)i, "subject"), "sonnet");
+            ASSERT_STR_EQ(fft_row_str(&c, (size_t)i, "subject"), "lane");
             ASSERT_STR_EQ(fft_row_str(&c, (size_t)i, "confidence"), "doctrine");
             ASSERT(strlen(fft_row_str(&c, (size_t)i, "provenance")) == 64);
             ASSERT(fft_row_str(&c, (size_t)i, "why")[0] != '\0');
             if (strcmp(fft_row_str(&c, (size_t)i, "relation"),
-                       "handles_well") == 0)
-                saw_handles_well = true;
+                       "requires") == 0)
+                saw_requires = true;
         }
-        ASSERT(saw_handles_well);
+        ASSERT(saw_requires);
         fft_end(&c);
         PASS();
     }
@@ -572,13 +582,13 @@ static int test_fleet_facts_leaf(void)
         fft_end(&c);
 
         fft_begin(&c);
-        fft_input_str(&c, "subject", "sonnet");
-        fft_input_str(&c, "relation", "handles_wel");
+        fft_input_str(&c, "subject", "lane");
+        fft_input_str(&c, "relation", "require");
         ASSERT(fft_run(&c));
         ASSERT(c.reply.status != ZCL_COMMAND_STATUS_PASSED);
         ASSERT_STR_EQ(c.reply.error.code, "UNKNOWN_VOCABULARY");
         /* The refusal teaches the whole closed set rather than the miss. */
-        ASSERT(strstr(c.reply.error.message, "handles_well") != NULL);
+        ASSERT(strstr(c.reply.error.message, "requires") != NULL);
         fft_end(&c);
         PASS();
     }
@@ -587,7 +597,7 @@ static int test_fleet_facts_leaf(void)
         struct fft_call c;
 
         fft_begin(&c);
-        fft_input_str(&c, "subject", "sonnet");
+        fft_input_str(&c, "subject", "lane");
         fft_input_int(&c, "budget_bytes", 256);
         ASSERT(fft_run(&c));
         ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);

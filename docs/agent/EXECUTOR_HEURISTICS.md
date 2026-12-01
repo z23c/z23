@@ -1,10 +1,10 @@
 # Executor heuristics
 
-This document is the measured routing table for executors: which model gets which unit kind, with the failure modes recorded during one orchestration day on node1, 2026-09-03.
+This document records which model ran which unit kind on one orchestration day on node1, 2026-09-03, and the harness failures seen there. It routes nothing: the fleet assigns no unit kind to a model.
 
 ## Purpose
 
-Executors fail in different ways. This table records what each model was given on the recorded day, what failed, and the countermeasure applied. The sample is one day, so n is small: read every row as a prior, not as a steady-state measurement. The structural rules are verified on this checkout. The routing rule turns the table into a default decision.
+Executors fail in different ways. This table records what each model was given on the recorded day, what failed, and the countermeasure applied. The sample is one day and one harness version, so n is small: read every row as a dated record, not as a rating and not as a default decision.
 
 ## The table
 
@@ -42,49 +42,30 @@ state; they do not depend on the model or a permanent lead.
 - Report gates red on main with their exact inputs and evidence. Never hide
   them in a per-box baseline or raise a pin to turn a gate green.
 
-## Routing rule
+## No routing by model
 
-Route by the story's next beat, not by author. This table is GENERATED from
-`engine/composition/fleet_facts.def`, which is where a routing fact is written
-and the only place `z23 dev know` and `z23 dev fleet mind ask executor_for`
-read routing facts. Do not edit it here; change the row and run
-`make docs-executor-routing`. Ask it directly instead of reading it:
+The fleet writes no row that assigns a unit kind to a model. The block below
+is GENERATED from `engine/composition/fleet_facts.def`, the one table
+`z23 dev know` and `z23 dev fleet mind ask` read; it is empty on purpose.
+A row that named a model as doctrine would be a stale note, not a fact.
+Do not edit the block here; change the table and run
+`make docs-executor-routing`. Ask the table directly instead of reading it:
 
 ```
-z23 dev know --subject=sonnet
-z23 dev know --subject=glm-5.3-flash --relation=handles_poorly
-z23 dev fleet mind ask executor_for sonnet
+z23 dev know --subject=lane --relation=refuses_when
 z23 dev fleet mind ask trap_of test_boot_phase
+z23 dev fleet mind ask executor_for sonnet   # one honest UNKNOWN row
 ```
 
 <!-- FLEET-FACTS-ROUTING-BEGIN -->
 
 | Executor | Relation | Object | Why |
 | --- | --- | --- | --- |
-| glm-5.3 | handles_well | audit-only | answers is-this-stale honestly, including an honest negative result |
-| glm-5.3 | handles_well | scoped-implementation | takes a brief that invites planning, which the flash tier cannot |
-| glm-5.3-flash | handles_poorly | multi-file-implementation | writes outside the worktree, merges a foreign branch into its lane, rewrites a whole file when asked for one row |
-| glm-5.3-flash | handles_well | single-file-pinned-test | one file, one registered group that actually runs, and a per-file change ceiling |
-| glm-5.3-flash | requires | pinned-test | a registered group in tools/dev/test_group_catalog.def that runs, not a test file that merely exists |
-| grok | handles_poorly | seam-finding | a brief that says find where X is registered burns every round; name the seam yourself (file, function, table row) before queueing |
-| grok | handles_well | gate-port-pair | two small self-contained lint gates in one job land in one round at the cost of one; pair gates that source no helper script and pin both output strings |
-| grok | handles_well | single-file-pinned-test | one function, one table row, one test: the lint-gate ports and the bip page cache each landed in one round; brief it with file:line, the literal output strings, and the mutation check |
-| grok | requires | finisher | a rounds-exhausted verdict is judged, not trusted: rerun the judged group in the unit worktree first; two of two such verdicts were stale judge logs over a fix already committed |
-| haiku | handles_well | mechanical-rows | row edits, doc counts, log triage; state the commit trailer literally or it goes missing |
-| muse | handles_well | long-wall-implementation | the only tier given a two-hour wall; specify interfaces (file, flags, error names, fixtures), never goals |
-| muse | requires | finisher | Historical 2026-09-03 experiment: a separate finisher completed timed-out units; current completion requires exact checkpoints and non-author acceptance, not a permanent central role |
-| opus | handles_well | hard-implementation | deep debugging and design judgement; read its refusal, a brief that duplicates a landed subsystem is correctly declined |
-| sonnet | handles_poorly | fixture-line-reading | a verifier reading a gate's selftest transcript reports the fixture's FAIL lines as a red gate although the exit is zero; the brief says only the exit and the final summary line count, and names the fixture lines in advance |
-| sonnet | handles_well | finishing-rebase | finishes an unfinished unit and resolves a rebase conflict; the brief must forbid git stash explicitly |
-| sonnet | handles_well | gate-fixing | give it the exact gate name; a gate is never turned green by raising a baseline |
-| sonnet | handles_well | scoped-implementation | one well-scoped change with a named test group and a stated acceptance bar |
-| sonnet | handles_well | verification | reads a diff, runs the named gates, answers LAND or HOLD; keep it in the foreground, it stalls waiting on a background notification |
 
 <!-- FLEET-FACTS-ROUTING-END -->
 
 Notes:
 
-- Flash gets one-file units with a pinned test and nothing else.
 - A pinned test is a registered test group that actually runs; group catalogue: tools/dev/test_group_catalog.def.
 - Every brief carries NEVER git stash; briefs: docs/agent/agent-protocol.md.
 

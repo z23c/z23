@@ -558,10 +558,9 @@ static int test_mind_ask_fleet_facts(void)
 {
     int failures = 0;
 
-    TEST("mind.ask: executor_for sonnet answers from the fleet table, "
-         "never not_yet_available") {
+    TEST("mind.ask: executor_for sonnet is one honest UNKNOWN row, "
+         "never a routing guess") {
         struct mind_ask_call c;
-        bool saw_handles_well = false;
 
         mind_ask_begin(&c);
         (void)json_push_kv_str(&c.input, "kind", "executor_for");
@@ -569,14 +568,11 @@ static int test_mind_ask_fleet_facts(void)
         ASSERT(mind_ask_run(&c));
         ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
         ASSERT(mind_ask_get(&c, "not_yet_available") == NULL);
-        ASSERT(mind_ask_row_count(&c) >= 2);
-        ASSERT(strstr(mind_ask_str(&c, "summary"), "dev know") != NULL);
-        for (int64_t i = 0; i < mind_ask_row_count(&c); i++) {
-            if (strcmp(mind_ask_row_str(&c, (size_t)i, "where"),
-                       "handles_well") == 0)
-                saw_handles_well = true;
-        }
-        ASSERT(saw_handles_well);
+        ASSERT_EQ(mind_ask_row_count(&c), (int64_t)1);
+        ASSERT_STR_EQ(mind_ask_row_str(&c, 0, "where"), "executor_for");
+        ASSERT_STR_EQ(mind_ask_row_str(&c, 0, "what"), "unknown");
+        ASSERT(strstr(mind_ask_str(&c, "summary"),
+                      "has written nothing about 'sonnet'") != NULL);
         mind_ask_end(&c);
         PASS();
     }

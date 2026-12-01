@@ -1,9 +1,11 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 /*
  * fleet_facts.def — the ONE table of what this fleet knows about ITSELF:
- * which executor handles which unit kind, what the landing rules are, and
- * which proof failure signature names which trap. `z23 dev know` answers
- * from these rows and from nothing else.
+ * what the landing rules are and which proof failure signature names
+ * which trap. `z23 dev know` answers from these rows and from nothing
+ * else. No row routes work to a model: the fleet does not rank models,
+ * and a model named in an OBSERVED row is a dated measurement, not a
+ * preference.
  *
  * Four X-macro families. Define the ones you want before including; each
  * undeclared family expands to nothing, so a consumer never has to define a
@@ -53,8 +55,6 @@
 
 /* ── relations ─────────────────────────────────────────────────────────── */
 FLEET_RELATION("is_a")
-FLEET_RELATION("handles_well")
-FLEET_RELATION("handles_poorly")
 FLEET_RELATION("refuses_when")
 FLEET_RELATION("lives_at")
 FLEET_RELATION("requires")
@@ -83,8 +83,6 @@ FLEET_CONTEXT("doctrine")
 FLEET_CONTEXT("observation")
 
 /* ── vocabulary ────────────────────────────────────────────────────────── */
-FLEET_TERM("audit-only")
-FLEET_TERM("base-relative-diff")
 FLEET_TERM("box")
 FLEET_TERM("branch-budget")
 FLEET_TERM("bulk-copy-while-serving")
@@ -99,26 +97,14 @@ FLEET_TERM("dependency-unavailable")
 FLEET_TERM("dev-describe-branch")
 FLEET_TERM("dev-only-symbol-unguarded")
 FLEET_TERM("docs/agent/TRAIN_PROTOCOL.md")
-FLEET_TERM("engine/composition/fleet_facts.def")
-FLEET_TERM("executor-routing")
 FLEET_TERM("fifteen-hundred-lines")
 FLEET_TERM("file-size-ceiling")
 FLEET_TERM("finisher")
-FLEET_TERM("finishing-rebase")
-FLEET_TERM("fixture-line-reading")
 FLEET_TERM("four-lanes")
 FLEET_TERM("full-build-epoch")
 FLEET_TERM("full-lint")
-FLEET_TERM("gate-fixing")
-FLEET_TERM("gate-port-pair")
 FLEET_TERM("generation-flavour-mismatch")
 FLEET_TERM("git-stash")
-FLEET_TERM("glm-5.3")
-FLEET_TERM("glm-5.3-flash")
-FLEET_TERM("grok")
-FLEET_TERM("grok-queue-judge")
-FLEET_TERM("haiku")
-FLEET_TERM("hard-implementation")
 FLEET_TERM("identity-refusal")
 FLEET_TERM("impact-planner-refusal")
 FLEET_TERM("impact-rule-per-source")
@@ -128,21 +114,16 @@ FLEET_TERM("lane")
 FLEET_TERM("later-defined-variable")
 FLEET_TERM("lint-fast-green")
 FLEET_TERM("live-datadir")
-FLEET_TERM("long-wall-implementation")
 FLEET_TERM("main")
 FLEET_TERM("make-prerequisite")
-FLEET_TERM("mechanical-rows")
 FLEET_TERM("missing-gate-binary")
-FLEET_TERM("multi-file-implementation")
 FLEET_TERM("muse")
 FLEET_TERM("not-fast-forward")
 FLEET_TERM("one-driver")
 FLEET_TERM("one-make")
 FLEET_TERM("one-proof")
 FLEET_TERM("one-worktree")
-FLEET_TERM("opus")
 FLEET_TERM("permission-prompt-hang")
-FLEET_TERM("pinned-test")
 FLEET_TERM("private-inodes")
 FLEET_TERM("proof")
 FLEET_TERM("proof-accounting")
@@ -154,14 +135,10 @@ FLEET_TERM("ram-backed-filesystem")
 FLEET_TERM("ram-generation-root")
 FLEET_TERM("rebase-onto-origin-main-tip")
 FLEET_TERM("root-temp-file")
-FLEET_TERM("scoped-implementation")
-FLEET_TERM("seam-finding")
 FLEET_TERM("self-skip")
 FLEET_TERM("shared-inode")
 FLEET_TERM("ship-box-toolchain")
 FLEET_TERM("signature")
-FLEET_TERM("single-file-pinned-test")
-FLEET_TERM("sonnet")
 FLEET_TERM("source-identity")
 FLEET_TERM("stale-base-pinned-test")
 FLEET_TERM("stale-generation")
@@ -178,49 +155,13 @@ FLEET_TERM("uncommitted-exit")
 FLEET_TERM("unexplained-links")
 FLEET_TERM("unobserved-leg")
 FLEET_TERM("unsigned-commit")
-FLEET_TERM("verification")
 
-/* ── who handles what ──────────────────────────────────────────────────── */
-FLEET_FACT("opus", "handles_well", "hard-implementation", "doctrine", "DOCTRINE",
-           "deep debugging and design judgement; read its refusal, a brief that duplicates a landed subsystem is correctly declined")
-FLEET_FACT("sonnet", "handles_well", "verification", "doctrine", "DOCTRINE",
-           "reads a diff, runs the named gates, answers LAND or HOLD; keep it in the foreground, it stalls waiting on a background notification")
-FLEET_FACT("sonnet", "handles_well", "gate-fixing", "doctrine", "DOCTRINE",
-           "give it the exact gate name; a gate is never turned green by raising a baseline")
-FLEET_FACT("sonnet", "handles_well", "finishing-rebase", "doctrine", "DOCTRINE",
-           "finishes an unfinished unit and resolves a rebase conflict; the brief must forbid git stash explicitly")
-FLEET_FACT("sonnet", "handles_well", "scoped-implementation", "doctrine", "DOCTRINE",
-           "one well-scoped change with a named test group and a stated acceptance bar")
-FLEET_FACT("sonnet", "handles_poorly", "fixture-line-reading", "doctrine", "DOCTRINE",
-           "a verifier reading a gate's selftest transcript reports the fixture's FAIL lines as a red gate although the exit is zero; the brief says only the exit and the final summary line count, and names the fixture lines in advance")
-FLEET_FACT("sonnet", "trap_signature", "permission-prompt-hang", "doctrine", "DOCTRINE",
-           "no-result Bash, no live process: permission-prompt hang; two verifiers sat 2h after rm -rf * and a write at root; forbid wildcard rm and writes outside the lane worktree and scratch; stop and redispatch, keep the worktree")
-FLEET_FACT("haiku", "handles_well", "mechanical-rows", "doctrine", "DOCTRINE",
-           "row edits, doc counts, log triage; state the commit trailer literally or it goes missing")
-FLEET_FACT("glm-5.3", "handles_well", "audit-only", "doctrine", "DOCTRINE",
-           "answers is-this-stale honestly, including an honest negative result")
-FLEET_FACT("glm-5.3", "handles_well", "scoped-implementation", "doctrine", "DOCTRINE",
-           "takes a brief that invites planning, which the flash tier cannot")
-FLEET_FACT("glm-5.3-flash", "handles_well", "single-file-pinned-test", "doctrine", "DOCTRINE",
-           "one file, one registered group that actually runs, and a per-file change ceiling")
-FLEET_FACT("glm-5.3-flash", "handles_poorly", "multi-file-implementation", "doctrine", "DOCTRINE",
-           "writes outside the worktree, merges a foreign branch into its lane, rewrites a whole file when asked for one row")
-FLEET_FACT("glm-5.3-flash", "requires", "pinned-test", "doctrine", "DOCTRINE",
-           "a registered group in tools/dev/test_group_catalog.def that runs, not a test file that merely exists")
-FLEET_FACT("grok", "handles_well", "single-file-pinned-test", "doctrine", "DOCTRINE",
-           "one function, one table row, one test: the lint-gate ports and the bip page cache each landed in one round; brief it with file:line, the literal output strings, and the mutation check")
-FLEET_FACT("grok", "handles_well", "gate-port-pair", "doctrine", "DOCTRINE",
-           "two small self-contained lint gates in one job land in one round at the cost of one; pair gates that source no helper script and pin both output strings")
-FLEET_FACT("grok", "handles_poorly", "seam-finding", "doctrine", "DOCTRINE",
-           "a brief that says find where X is registered burns every round; name the seam yourself (file, function, table row) before queueing")
-FLEET_FACT("grok", "requires", "finisher", "doctrine", "DOCTRINE",
-           "a rounds-exhausted verdict is judged, not trusted: rerun the judged group in the unit worktree first; two of two such verdicts were stale judge logs over a fix already committed")
-FLEET_FACT("grok", "trap_signature", "uncommitted-exit", "doctrine", "DOCTRINE",
+/* ── harness traps, keyed to the lane and the landing, never to a model ── */
+FLEET_FACT("lane", "trap_signature", "permission-prompt-hang", "doctrine", "DOCTRINE",
+           "no-result Bash, no live process: a permission prompt is waiting; forbid wildcard rm and writes outside the lane worktree and scratch; stop and redispatch, keep the worktree")
+FLEET_FACT("landing-failure", "trap_signature", "uncommitted-exit", "doctrine", "DOCTRINE",
            "a queue run can exit nonzero after the work when the final commit refuses, unsigned or unquoted acceptance; the worktree still holds the diff, so the verifier applies git diff as a patch and commits under its own signature")
-FLEET_FACT("grok-queue-judge", "requires", "base-relative-diff", "doctrine", "DOCTRINE",
-           "a judge that diffs only the dirty tree reports a committed second-round fix as no change and hands the verifier a stale log; count commits since BASE plus dirty files, and rebuild dev-bin before the judged group")
-FLEET_FACT("muse", "handles_well", "long-wall-implementation", "doctrine", "DOCTRINE",
-           "the only tier given a two-hour wall; specify interfaces (file, flags, error names, fixtures), never goals")
+
 FLEET_FACT("muse", "requires", "finisher", "observation", "OBSERVED",
            "Historical 2026-09-03 experiment: a separate finisher completed timed-out units; current completion requires exact checkpoints and non-author acceptance, not a permanent central role")
 
@@ -315,8 +256,6 @@ FLEET_FACT("proof", "requires", "impact-rule-per-source", "lane_state:proof", "D
            "the route-only screen counts unrouted paths and names the first without widening; add an AGENT_IMPACT_RULE for the source and test, then run test-group-list --check-impact-rules")
 
 /* ── where the rest of the doctrine is written down ────────────────────── */
-FLEET_FACT("executor-routing", "lives_at", "engine/composition/fleet_facts.def", "doctrine", "DOCTRINE",
-           "this table is the source; docs/agent/EXECUTOR_HEURISTICS.md renders it and never restates it")
 FLEET_FACT("train-protocol", "lives_at", "docs/agent/TRAIN_PROTOCOL.md", "doctrine", "DOCTRINE",
            "historical train state and board records; current ownership and receipt-gated landing procedure live in docs/dev/DEVELOPING.md")
 
