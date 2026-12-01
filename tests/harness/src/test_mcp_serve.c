@@ -289,6 +289,8 @@ static int case_no_checkout_instructions(const char *home)
         ASSERT(has(&m, "z23_code needs --checkout=<git toplevel>"));
         ASSERT(!has(&m, "Checkout identity"));
         ASSERT(has(&m, "Local apps need no repository checkout. Use apps_list to discover them."));
+        /* The inline-source lab loop is the first thing a writer needs. */
+        ASSERT(has(&m, "call z23_run with path lab.run and the whole program in input.source"));
         ASSERT(has(&m, "To change a kept app, read app.customize through z23_run"));
         ASSERT(ms_finish(&m) == 0);
     } TEST_END
