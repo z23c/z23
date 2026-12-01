@@ -190,7 +190,7 @@ static int nms_check_rows(struct node_db *db, const char *our_hex)
     NMS_CHECK(r1 && r1->inbound == 1 && strcmp(r1->tip_hash, our_hex) == 0);
     failures += nms_check_agents(rows, n);
     const struct db_peer_chain_observation *r9 = nms_row(rows, n, 9);
-    NMS_CHECK(r9 && r9->best_height == 12 && r9->tip_hash[0] == 'c');
+    NMS_CHECK(r9 && r9->best_height == 12 && r9->tip_hash[0] == '\0');
     const struct db_peer_chain_observation *r10 = nms_row(rows, n, 10);
     NMS_CHECK(r10 && r10->best_height == 10 && r10->tip_hash[0] == '\0');
     const struct db_peer_chain_observation *r11 = nms_row(rows, n, 11);
@@ -208,7 +208,7 @@ static int nms_check_view(const char *our_hex)
     NMS_CHECK(v.our_height == 10);
     NMS_CHECK(v.max_height == 12 && v.delta == 2);
     NMS_CHECK(v.modal_height == 10 && v.modal_height_count == 6);
-    NMS_CHECK(v.num_clusters == 3);
+    NMS_CHECK(v.num_clusters == 2);
     NMS_CHECK(v.fork_detected && v.fork_height == 10);
     NMS_CHECK(v.fork_count_a == 3 && v.fork_count_b == 2);
     NMS_CHECK(strcmp(v.fork_hash_a, our_hex) == 0);

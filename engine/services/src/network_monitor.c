@@ -369,9 +369,8 @@ static int nm_snapshot_peers(struct db_peer_chain_observation *obs,
         /* Fold in the latest accepted-header vote for a more current height +
          * a learnable tip hash (existing message path, no new wire message). */
         const struct nm_header_vote *v = nm_find_vote_locked((uint32_t)node->id);
-        if (v) {
-            if ((int64_t)v->height > o->best_height)
-                o->best_height = v->height;
+        if (v && v->height >= o->best_height) {
+            o->best_height = v->height;
             snprintf(o->tip_hash, sizeof(o->tip_hash), "%s", v->hash_hex);
         }
         if (groups)
