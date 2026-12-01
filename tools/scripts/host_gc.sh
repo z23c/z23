@@ -356,11 +356,11 @@ cwd_occupied() {
 }
 
 # --------------------------------------------------------------- git helpers
-# Registered worktrees of a repo, one absolute path per line.
+# Registered worktrees of a repo, one absolute path per line; status 1 when git cannot list it.
 worktree_paths() {
-    local repo="$1"
-    git -C "$repo" worktree list --porcelain 2>/dev/null \
-        | awk '/^worktree /{print substr($0,10)}'
+    local repo="$1" out
+    out="$(git -C "$repo" worktree list --porcelain 2>/dev/null)" || return 1
+    printf '%s\n' "$out" | awk '/^worktree /{print substr($0,10)}'
 }
 
 # A worktree is reapable only if git itself says the HEAD is detached AND
@@ -1309,7 +1309,7 @@ tmplitter_registered_set() {
     local repo d
     for d in "$GC_HOME"/github/*; do
         [ -d "$d/.git" ] || [ -f "$d/.git" ] || continue
-        worktree_paths "$d"
+        worktree_paths "$d" || true
     done
 }
 
@@ -1415,9 +1415,10 @@ reap_landed_worktree() {
 
 # Idle clean lanes under LANE_ROOTS go to the native janitor (lock, occupancy,
 # unit-file, protected-path and archive-pin rules; a removed branch lane keeps
-# its branch). Missing roots are skipped quietly; a root that holds or sits
-# inside the main checkout or the state trees is dropped by name; a missing or
-# failing native verb is a named SKIP, never silence.
+# its branch), and land_pool asks the same call for the land receiver pool
+# under its queue rule. Missing roots are skipped quietly; a root that holds
+# or sits inside the main checkout or the state trees is dropped by name; a
+# missing or failing native verb is a named SKIP, never silence.
 sweep_lane_roots() {
     local IFS=: bin out r o roots="" age="$LANE_AGE_D" key=bytes_reclaimable apply_arg=false
     [ "$age" -ge 1 ] 2>/dev/null || age=7
@@ -1434,7 +1435,7 @@ sweep_lane_roots() {
     bin="$(z23p_native_bin)" || { say "SKIP lanes: no z23 binary with the native 'ops host gc' verb (Z23_BIN or PATH)"; return 0; }
     [ "$APPLY" = 1 ] && { apply_arg=true; key=bytes_reclaimed; }
     out="$(env HOME="$GC_HOME" "$bin" ops host gc \
-        "--input={\"roots\":[$roots],\"age_days\":$age,\"apply\":$apply_arg}" 2>&1)" || true
+        "--input={\"roots\":[$roots],\"age_days\":$age,\"apply\":$apply_arg,\"land_pool\":true}" 2>&1)" || true
     case "$out" in *'"totals"'*) ;; *) say "SKIP lanes: $bin ops host gc gave no report: $(printf '%s' "$out" | head -n 1)"; return 0 ;; esac
     local bytes reap y n b u
     bytes="$(z23p_native_bytes "$out" "$key")"; reap="$(z23p_native_bytes "$out" reapable)"
@@ -1508,8 +1509,9 @@ sweep_trains_landed() {
 # Roots: $SCRATCH_DIR, and $DEVSCRATCH_DIR (devbuild/lane per-project scratch,
 # ~/.cache/development-scratch/z23; empty disables). development-builds has its
 # own 1-day policy and job locks and is never walked. <root>/.gc_keep (one
-# basename per line) pins a dir. In use = process cwd/fd inside, a linked git
-# worktree, or any entry written within the age floor. land-inbox is never swept.
+# basename per line) pins a dir. In use = process cwd/fd inside, a registered
+# worktree of GC_REPO at or under the entry, or any entry written within the
+# age floor. land-inbox is never swept.
 SCRATCH_NEVER_NAMES=" quarantine land-inbox "
 scratch_is_kept_by_name() {
     [ -f "$1/.gc_keep" ] && grep -qxF -- "$2" "$1/.gc_keep"
@@ -1523,12 +1525,16 @@ scratch_has_live_worktree() {
     return 1
 }
 
-# A linked worktree whose gitdir still exists, or any entry within three
-# levels modified inside the age floor (-quit keeps it cheap on big trees).
+# A linked worktree whose gitdir still exists, any registered worktree of
+# GC_REPO nested under the entry (release-*/tree, precheck/*/base-tree), any
+# entry within three levels modified inside the age floor (-quit keeps it cheap
+# on big trees), or a listing GC_REPO cannot answer (SCRATCH_WT_UNKNOWN=1).
 scratch_is_live_tree() {
-    local g mins=$(( $2 / 60 ))
+    local g w list mins=$(( $2 / 60 )); SCRATCH_WT_UNKNOWN=
     g="$(awk '/^gitdir:/{print substr($0,9)}' "$1/.git" 2>/dev/null)"
     [ -n "$g" ] && [ -e "$g" ] && return 0
+    list="$(worktree_paths "$GC_REPO")" || { SCRATCH_WT_UNKNOWN=1; return 0; }
+    while IFS= read -r w; do case "$w" in "$1"|"$1"/*) return 0 ;; esac; done <<< "$list"
     [ "$mins" -ge 1 ] || mins=1
     [ -n "$(find "$1" -maxdepth 3 -mmin "-$mins" -print -quit 2>/dev/null)" ]
 }
@@ -1561,7 +1567,7 @@ sweep_scratch_root() {
             kept=$(( kept + 1 )); say "$cat: KEEP (worktree still exists): $d"; continue
         fi
         if [ "$proof" != lock ] && scratch_is_live_tree "$d" "$min_age"; then
-            kept=$(( kept + 1 )); say "$cat: KEEP (worktree or written within the age floor): $d"; continue
+            kept=$(( kept + 1 )); why="registered worktree inside or written within the age floor"; [ -z "$SCRATCH_WT_UNKNOWN" ] || why="nested-worktree-unknown: git worktree list failed"; say "$cat: KEEP ($why): $d"; continue
         fi
         if [ "$cat" = ramscratch ]; then  # RAM: delete in place, no quarantine
             reap_tree "$cat" ramscratch-remove "$d" "tmpfs ${proof:-idle>${min_age}s}" || { kept=$(( kept + 1 )); continue; }; dead_bytes=$(( dead_bytes + REAP_BYTES ))
@@ -1955,7 +1961,7 @@ print_status() {
         "$LOW_DISK_GB" "$CACHE_FREEZE_GB"
     say ""
     local wt_total wt_z23p wt_tmp wt_named
-    wt_total="$(worktree_paths "$GC_REPO" | wc -l | tr -d ' ')"
+    wt_total="$(worktree_paths "$GC_REPO" | wc -l | tr -d ' ' || true)"
     wt_z23p="$(worktree_paths "$GC_REPO" | grep -c "^$GC_HOME/github/.z23p/" || true)"
     wt_tmp="$(worktree_paths "$GC_REPO" | grep -c "^$GC_TMP/" || true)"
     wt_named=$(( wt_total - wt_z23p - wt_tmp ))

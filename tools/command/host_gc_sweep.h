@@ -81,8 +81,11 @@
  * the land queue (the existing read-only row view, no second ledger) holds a
  * queued or inflight row whose tip is the copy's HEAD. A terminal row (landed,
  * failed, conflict, fenced, cancelled) no longer holds it. A queue that cannot
- * be read, or a HEAD that cannot be read, holds every copy. The pool is only
- * ever added by the ops.host.gc verb when no explicit roots were given.
+ * be read or carries a line that does not parse, or a HEAD that cannot be
+ * read, holds every copy. The ops.host.gc verb adds the pool when no explicit
+ * roots were given, and beside explicit roots only when the request sets
+ * `land_pool` — which the hourly script's lane sweep does, since it always
+ * passes roots (a default call never reached this pool, so it was never swept).
  *
  * REFUSALS ARE NAMED. A protected path (a canonical datadir by name, a
  * directory that actually holds chain data, the checkout itself, $HOME, /)

@@ -70,8 +70,8 @@ bool hg_pool_closed(const char *pool);
 struct hg_land_view;
 
 /* One snapshot of the land queue's rows (the read-only view). Never NULL
- * except on allocation failure; a queue that cannot be read yields a view
- * that holds every copy. */
+ * except on allocation failure; a queue that cannot be read, or has a row
+ * that does not parse, yields a view that holds every copy. */
 struct hg_land_view *hg_land_view_load(void);
 void hg_land_view_free(struct hg_land_view *view);
 

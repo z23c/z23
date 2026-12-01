@@ -953,10 +953,11 @@ ZCL_COMMAND_READY_COMMAND(
     "it leaves behind; protected paths appear in refusals[]. A roots entry "
     "{class,path,disposable:true} marks remote-gate copies: idle dirty copies and "
     "unregistered gate-shaped orphans are reaped; held sibling <path>.lock flocks "
-    "protect copies. Sibling .bundle, .prime.log and .lock files go with the copy.", 65536,
+    "protect copies. Sibling .bundle, .prime.log and .lock files go with the copy. "
+    "land_pool=true adds <state root>/land-remote.", 65536,
     "host,gc,garbage,worktree,generation,disk,reclaim,janitor",
     "zcl.host_gc.input.v1", "zcl.host_gc.v1",
-    "apply,floor_hours,roots,age_days,checkout,epoch_keep,epoch,spare_age_days", "",
+    "apply,floor_hours,roots,age_days,land_pool,checkout,epoch_keep,epoch,spare_age_days", "",
     "z23 ops host gc --apply=false",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_DESTRUCTIVE,
     ZCL_COMMAND_RISK_DEV_MUTATION, ZCL_COMMAND_SCOPE_LOCAL,

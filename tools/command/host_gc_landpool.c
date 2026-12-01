@@ -11,8 +11,9 @@
  *          from the existing read-only view (zcl_dev_land_rows_read); this
  *          file keeps no state of its own and writes nothing.
  *
- *          Fail closed: a queue that cannot be read, or a copy whose HEAD
- *          cannot be read, holds the copy.
+ *          Fail closed: a queue that cannot be read or has a row that does
+ *          not parse (a torn append), or a copy whose HEAD cannot be read,
+ *          holds the copy.
  */
 
 #include "command/host_gc_priv.h"
@@ -37,11 +38,18 @@ struct hg_land_view {
 struct hg_land_view *hg_land_view_load(void)
 {
     struct hg_land_view *v = zcl_calloc(1, sizeof(*v), "host_gc land view");
+    size_t skipped = 0;
     if (!v)
         return NULL;
-    if (!zcl_dev_land_rows_read(&v->rows, &v->n, NULL)) {
+    if (!zcl_dev_land_rows_read(&v->rows, &v->n, &skipped)) {
         v->rows = NULL;
         v->n = 0;
+        v->unreadable = true;
+    } else if (skipped > 0) {
+        /* The line that did not parse may be the row that still needs a
+         * copy: a torn queue is as unknowable as an unreadable one, so it
+         * holds every copy. The rows stay for hg_land_view_free; holds()
+         * reads none of them. */
         v->unreadable = true;
     }
     return v;

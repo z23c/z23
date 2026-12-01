@@ -334,14 +334,19 @@ void zcl_native_handle_ops_host_gc(const struct zcl_command_request *request,
         return;
     }
     req.age_days = (int)age_days;
-    if (!roots)
-        (void)host_gc_add_land_pool(&req);
     if (roots && !ohg_take_roots(roots, &req)) {
         ohg_fail(reply, "host_gc.roots_invalid", "validate",
                  "roots must be 1..8 entries, each an absolute pool "
                  "directory (a string, or {\"class\",\"path\",\"disposable\"})", "roots");
         return;
     }
+    /* Roots replace the default pair, so the land receiver pool rides beside
+     * them only when the caller asks (land_pool). The hourly script's lane
+     * sweep always passes roots and sets it: without that the pool, which
+     * no default call ever reached, was never swept. Taken after the roots
+     * so the pool-slot count is the real one. */
+    if (!roots || json_get_bool_or(input, "land_pool", false))
+        (void)host_gc_add_land_pool(&req);
     if (!host_gc_run(&req, &report)) {
         ohg_fail(reply, "host_gc.sweep_unavailable", "sweep",
                  "the sweep could not allocate its candidate table", "");

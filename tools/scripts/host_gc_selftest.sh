@@ -4,9 +4,11 @@
 # home, proc tree, Git repository and command fixtures.
 set -euo pipefail
 
-# All Git operations, including host_gc's children, must use the fixture repo.
+# All Git operations, including host_gc's children, must use the fixture repo,
+# and the state root must resolve under the fixture home: the real-binary lane
+# sweep below reaches the land receiver pool through land_pool.
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE \
-    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES XDG_STATE_HOME
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOSTGC="$SELF_DIR/host_gc.sh"
@@ -474,6 +476,8 @@ assert_contains "$out" "KEEP (unlanded commits" "units dry-run keeps the unlande
 out="$(run_hostgc units apply)"
 assert_gone "$UNITS_FX/landed-unit" "units apply left the landed worktree behind" "units apply removed the landed worktree"
 [ -d "$UNITS_FX/unlanded-unit" ] || fail "units apply removed the unlanded worktree"
+out="$(run_hostgc units dry-run)"
+assert_contains "$(tail -n 1 -- "$Z23_STUB_CALLS")" '"land_pool":true' "lane roots ask the native verb for the land receiver pool"
 
 # -------------------------------------------------------------- lane roots
 # Needs a real z23 (the stub only logs calls); skipped when none is built.
@@ -532,16 +536,25 @@ done
 mkdir -p -- "$DEVSCRATCH_FX/young-exp" "$PROC_FX/4243"
 printf "pinned-exp\n" > "$DEVSCRATCH_FX/.gc_keep"
 ln -s "$DEVSCRATCH_FX/occupied-exp/sub" "$PROC_FX/4243/cwd"
+# A nested REGISTERED worktree keeps its entry however old; a nested tree whose registration is gone does not.
+git -C "$REPO_FX" worktree add -q --detach "$DEVSCRATCH_FX/nested-wt/release-1/tree" main; find "$DEVSCRATCH_FX/nested-wt" -depth -exec touch -t 200001010000 -- {} +
+mkdir -p -- "$DEVSCRATCH_FX/nested-dead/release-1/tree"; printf 'gitdir: %s/.git/worktrees/gone\n' "$REPO_FX" > "$DEVSCRATCH_FX/nested-dead/release-1/tree/.git"; find "$DEVSCRATCH_FX/nested-dead" -depth -exec touch -t 200001010000 -- {} +
 out="$(run_hostgc scratch dry-run ZCL_HOST_GC_SCRATCH_MIN_AGE_D=7)"
 assert_contains "$out" "quarantine idle-exp" "devscratch dry-run reports an old idle dir reapable"
 assert_contains "$out" "KEEP (.gc_keep): $DEVSCRATCH_FX/pinned-exp" "devscratch dry-run keeps a pinned dir"
 assert_contains "$out" "KEEP (live process inside): $DEVSCRATCH_FX/occupied-exp" "devscratch dry-run keeps a dir with a live process cwd inside"
+assert_contains "$out" "KEEP (registered worktree inside or written within the age floor): $DEVSCRATCH_FX/nested-wt" "devscratch dry-run keeps an old entry holding a registered nested worktree"
+assert_contains "$out" "quarantine nested-dead" "devscratch dry-run reaps an old nested tree whose registration is gone"
 assert_not_contains "$out" "young-exp" "devscratch dry-run says nothing of a young dir"
 assert_not_contains "$out" "land-inbox" "devscratch dry-run never walks land-inbox"
-assert_contains "$out" "1 reapable" "devscratch dry-run counts exactly the idle dir"
+assert_contains "$out" "2 reapable" "devscratch dry-run counts exactly the two idle dirs"
+out="$(run_hostgc scratch dry-run ZCL_HOST_GC_SCRATCH_MIN_AGE_D=7 ZCL_HOST_GC_REPO="$TMP_FX/no-such-repo")"
+assert_contains "$out" "KEEP (nested-worktree-unknown" "devscratch dry-run keeps an old entry when the worktree listing fails"
+assert_not_contains "$out" "quarantine idle-exp" "a failed worktree listing never reads as dead"
 out="$(run_hostgc scratch apply ZCL_HOST_GC_SCRATCH_MIN_AGE_D=7)"
-[ -d "$DEVSCRATCH_FX/idle-exp" ] && fail "devscratch apply left the idle dir in place" || pass "devscratch apply quarantined the idle dir"
-for n in pinned-exp occupied-exp young-exp land-inbox; do [ -d "$DEVSCRATCH_FX/$n" ] || fail "devscratch apply removed $n"; done
+{ [ -d "$DEVSCRATCH_FX/idle-exp" ] || [ -d "$DEVSCRATCH_FX/nested-dead" ]; } && fail "devscratch apply left the idle dir in place" || pass "devscratch apply quarantined both idle dirs"
+for n in pinned-exp occupied-exp young-exp land-inbox nested-wt; do [ -d "$DEVSCRATCH_FX/$n" ] || fail "devscratch apply removed $n"; done
+git -C "$REPO_FX" worktree remove --force -- "$DEVSCRATCH_FX/nested-wt/release-1/tree"
 rm -f -- "$PROC_FX/4243/cwd"
 
 # ---------------------------------------------------------------- ramscratch

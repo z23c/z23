@@ -17,12 +17,18 @@
  *
  * Then held's row turns terminal and the next sweep removes it. The real
  * land-remote directory is never named: the state root is the fixture's.
+ *
+ * The verb itself is then driven the way the hourly script drives it —
+ * explicit roots, with and without land_pool — to show that roots alone
+ * still leave the pool out and that the flag adds it beside them.
  */
 
 #include "test/test_core.h"
 
 #include "command/host_gc_priv.h"
 #include "command/host_gc_sweep.h"
+#include "command/native_command.h"
+#include "json/json.h"
 #include "platform/state_root.h"
 #include "util/spawn.h"
 
@@ -41,7 +47,7 @@ static const char *const hgl_names[HGL_COPIES] = { "held", "fly", "done",
 
 struct hgl_fix {
     char tmp[HGL_PATH], repo[HGL_PATH], proc[HGL_PATH], units[HGL_PATH];
-    char land[HGL_PATH], pool[HGL_PATH];
+    char land[HGL_PATH], pool[HGL_PATH], lanes[HGL_PATH];
     char wt[HGL_COPIES][HGL_PATH];
     char sha[HGL_COPIES][64];
     char xdg[HGL_PATH];
@@ -181,7 +187,8 @@ static bool hgl_state(struct hgl_fix *f)
         return false;
     return mkdir(f->land, 0700) == 0 && hgl_path(f->proc, f->tmp, "proc") &&
            mkdir(f->proc, 0700) == 0 && hgl_path(f->units, f->tmp, "units") &&
-           mkdir(f->units, 0700) == 0;
+           mkdir(f->units, 0700) == 0 && hgl_path(f->lanes, f->tmp, "lanes") &&
+           mkdir(f->lanes, 0700) == 0;
 }
 
 static bool hgl_build(struct hgl_fix *f)
@@ -252,6 +259,105 @@ _test_next:;
     return failures;
 }
 
+/* The advertised boundary, driven the way the hourly script drives it: an
+ * explicit root, with or without land_pool. The verb reads HOME and the
+ * procfs fixture from the environment itself, so the caller pins both. */
+static bool hgl_verb(const struct hgl_fix *f, bool land_pool,
+                     struct zcl_command_reply *reply)
+{
+    struct json_value input, roots, element;
+    struct zcl_command_request request = { .input = &input };
+    bool ok;
+    json_init(&input);
+    json_set_object(&input);
+    json_init(&roots);
+    json_set_array(&roots);
+    json_init(&element);
+    json_set_str(&element, f->lanes);
+    zcl_command_reply_init(reply, "zcl.host_gc.v1");
+    ok = json_push_back(&roots, &element) &&
+         json_push_kv_bool(&input, "apply", false) &&
+         json_push_kv(&input, "roots", &roots) &&
+         (!land_pool || json_push_kv_bool(&input, "land_pool", true));
+    if (ok)
+        zcl_native_handle_ops_host_gc(&request, reply);
+    json_free(&element);
+    json_free(&roots);
+    json_free(&input);
+    return ok;
+}
+
+/* The report row of class `name`, or NULL when the sweep had no such class. */
+static const struct json_value *hgl_class(const struct zcl_command_reply *reply,
+                                          const char *name)
+{
+    const struct json_value *classes = json_get(&reply->data, "classes");
+    if (!classes || classes->type != JSON_ARR)
+        return NULL;
+    for (size_t i = 0; i < json_size(classes); i++) {
+        const struct json_value *row = json_at(classes, i);
+        const struct json_value *label = row ? json_get(row, "class") : NULL;
+        if (label && label->type == JSON_STR &&
+            strcmp(json_get_str(label), name) == 0)
+            return row;
+    }
+    return NULL;
+}
+
+/* Runs before the apply tests, while every copy is still registered. */
+static int hgl_verb_tests(const struct hgl_fix *f)
+{
+    struct zcl_command_reply reply;
+    const struct json_value *row, *classes;
+    const char *saved_home = getenv("HOME");
+    const char *saved_proc = getenv("ZCL_HOST_GC_PROC");
+    char keep_home[HGL_PATH] = "", keep_proc[HGL_PATH] = "";
+    int failures = 0;
+
+    if (saved_home)
+        (void)snprintf(keep_home, sizeof(keep_home), "%s", saved_home);
+    if (saved_proc)
+        (void)snprintf(keep_proc, sizeof(keep_proc), "%s", saved_proc);
+    (void)setenv("HOME", f->tmp, 1);
+    (void)setenv("ZCL_HOST_GC_PROC", f->proc, 1);
+
+    TEST("host gc land: explicit roots alone still leave the pool out") {
+        ASSERT(hgl_verb(f, false, &reply));
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        classes = json_get(&reply.data, "classes");
+        ASSERT(classes && classes->type == JSON_ARR);
+        ASSERT_EQ(json_size(classes), (size_t)1);
+        ASSERT(hgl_class(&reply, "land-remote") == NULL);
+        zcl_command_reply_free(&reply);
+        PASS();
+    }
+
+    TEST("host gc land: land_pool adds the pool beside explicit roots") {
+        ASSERT(hgl_verb(f, true, &reply));
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        classes = json_get(&reply.data, "classes");
+        ASSERT(classes && classes->type == JSON_ARR);
+        ASSERT_EQ(json_size(classes), (size_t)2);
+        row = hgl_class(&reply, "land-remote");
+        ASSERT(row != NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(row, "path")), f->pool);
+        ASSERT(json_get_bool(json_get(row, "disposable")));
+        ASSERT_EQ(json_get_int(json_get(row, "registered")), (int64_t)HGL_COPIES);
+        zcl_command_reply_free(&reply);
+        PASS();
+    }
+_test_next:;
+    if (saved_home)
+        (void)setenv("HOME", keep_home, 1);
+    else
+        (void)unsetenv("HOME");
+    if (saved_proc)
+        (void)setenv("ZCL_HOST_GC_PROC", keep_proc, 1);
+    else
+        (void)unsetenv("ZCL_HOST_GC_PROC");
+    return failures;
+}
+
 static int hgl_apply_tests(const struct hgl_fix *f)
 {
     struct host_gc_request req;
@@ -311,6 +417,44 @@ _test_next:;
     return failures;
 }
 
+/* One torn row appended to the valid queue: a truncated line, as a crashed
+ * append leaves it, beside rows that still name copies. */
+static bool hgl_tear_queue(const struct hgl_fix *f)
+{
+    char path[HGL_PATH];
+    FILE *q;
+    bool ok;
+    if (!hgl_rows(f, "queued") || !hgl_path(path, f->land, "queue.jsonl"))
+        return false;
+    q = fopen(path, "ab");
+    if (!q)
+        return false;
+    ok = fputs("{\"seq\":6,\"tip\":\"", q) != EOF;
+    return fclose(q) == 0 && ok;
+}
+
+/* Runs last: with apply on, the copies the earlier tests left are all a torn
+ * queue holds, and nothing moves. */
+static int hgl_torn_tests(const struct hgl_fix *f)
+{
+    struct host_gc_request req;
+    static struct host_gc_report report;
+    int failures = 0;
+
+    TEST("host gc land: a queue row that does not parse holds every copy") {
+        ASSERT(hgl_tear_queue(f));
+        ASSERT(hgl_request(f, &req, true));
+        ASSERT(host_gc_run(&req, &report));
+        ASSERT(report.classes[0].registered > 0);
+        ASSERT_EQ(report.classes[0].locked, report.classes[0].registered);
+        ASSERT_EQ(report.classes[0].reapable, 0);
+        ASSERT(hgl_exists(f->wt[1]) && hgl_exists(f->wt[4]));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_host_gc_land(void)
 {
     static struct hgl_fix f;
@@ -327,8 +471,10 @@ int test_host_gc_land(void)
         PASS();
     }
     failures += hgl_dry_tests(&f);
+    failures += hgl_verb_tests(&f);
     failures += hgl_apply_tests(&f);
     failures += hgl_view_tests(&f);
+    failures += hgl_torn_tests(&f);
 _test_next:;
     if (saved)
         (void)setenv("XDG_STATE_HOME", keep, 1);

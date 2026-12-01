@@ -258,6 +258,10 @@ static bool devagent_scoped_bool(const char *path, const char *key,
         /* ops.host.gc's `--apply`: the one switch that turns the host
          * sweep from a classification report into a removal. */
         { "ops.host.gc", "apply" },
+        /* ops.host.gc's `--land_pool`: add the land receiver pool beside
+         * explicit roots; the hourly lane sweep, which always passes roots,
+         * sets it. */
+        { "ops.host.gc", "land_pool" },
         /* ops.host.legacy.status: the RPC-free identity gate the units run, and
          * the switch that skips the loopback RPC calls. */
         { "ops.host.legacy.status", "identity_only" },
