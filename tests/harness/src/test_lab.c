@@ -21,6 +21,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -1903,6 +1904,66 @@ static int test_lab_empty_text(void)
     return failures;
 }
 
+/* Linux only: elsewhere PATH_MAX is LAB_PATH or less, so no resolved path
+ * can exceed the field, and the stub toolchain always refuses a compiler. */
+#if defined(__linux__)
+/* realpath() may write PATH_MAX bytes: a PATH entry holding a symlink to a
+ * deep toolchain resolves far past the 1024-byte tc->cc field. The lookup
+ * must refuse that candidate, not overrun the toolchain struct. */
+static int test_lab_cc_resolved_path_bounded(void)
+{
+    int failures = 0;
+    char *saved_path = NULL;
+    TEST("lab toolchain refuses a cc whose resolved path exceeds LAB_PATH") {
+        char base[600], bin[640], link[680], deep[PATH_MAX];
+        const char *path = getenv("PATH");
+        ASSERT(snprintf(base, sizeof(base), "%s/cc-bounded", g_lt_dir) > 0);
+        ASSERT_EQ(mkdir(base, 0700), 0);
+        ASSERT(snprintf(bin, sizeof(bin), "%s/bin", base) > 0);
+        ASSERT_EQ(mkdir(bin, 0700), 0);
+        ASSERT(snprintf(deep, sizeof(deep), "%s/deep", base) > 0);
+        ASSERT_EQ(mkdir(deep, 0700), 0);
+        /* Six 224-byte components: the resolved cc is well over LAB_PATH. */
+        for (int i = 0; i < 6; i++) {
+            char component[224];
+            memset(component, 'd', sizeof(component) - 1u);
+            component[sizeof(component) - 1u] = '\0';
+            size_t n = strlen(deep);
+            ASSERT(n + sizeof(component) < sizeof(deep));
+            deep[n] = '/';
+            memcpy(deep + n + 1u, component, sizeof(component));
+            ASSERT_EQ(mkdir(deep, 0700), 0);
+        }
+        size_t n = strlen(deep);
+        ASSERT(n + 4u < sizeof(deep));
+        memcpy(deep + n, "/cc", 4u);
+        FILE *f = fopen(deep, "wb");
+        ASSERT(f != NULL);
+        ASSERT(fputs("#!/bin/sh\nexit 0\n", f) >= 0);
+        ASSERT_EQ(fclose(f), 0);
+        ASSERT_EQ(chmod(deep, 0755), 0);
+        ASSERT(strlen(deep) > LAB_PATH);
+        ASSERT(snprintf(link, sizeof(link), "%s/cc", bin) > 0);
+        ASSERT_EQ(symlink(deep, link), 0);
+        saved_path = strdup(path ? path : "");
+        ASSERT(saved_path != NULL);
+        ASSERT_EQ(setenv("PATH", bin, 1), 0);
+        struct lab_toolchain tc;
+        enum lab_err err = lab_toolchain_find(&tc);
+        ASSERT_EQ(setenv("PATH", saved_path, 1), 0);
+        ASSERT_EQ(err, LAB_E_NO_COMPILER);
+        ASSERT(tc.cc[0] == '\0');
+        (void)zcl_tree_remove(base);
+        PASS();
+    } _test_next:;
+    if (saved_path) {
+        (void)setenv("PATH", saved_path, 1);
+        free(saved_path);
+    }
+    return failures;
+}
+#endif
+
 int test_lab(void)
 {
     int failures = 0;
@@ -1955,6 +2016,9 @@ int test_lab(void)
     failures += test_lab_reverse_cases();
     failures += test_lab_test_inline_and_cache();
     failures += test_lab_test_stderr();
+#if defined(__linux__)
+    failures += test_lab_cc_resolved_path_bounded();
+#endif
     failures += test_lab_refusals();
     failures += test_lab_inline_source();
     failures += test_lab_inline_test_cases();

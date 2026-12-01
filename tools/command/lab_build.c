@@ -109,14 +109,23 @@ static bool lab_is_exec_file(const char *path)
 static bool lab_find_cc(char out[LAB_PATH])
 {
     const char *path = getenv("PATH");
-    char list[4096], cand[LAB_PATH];
+    char list[4096], cand[LAB_PATH], resolved[PATH_MAX];
     snprintf(list, sizeof(list), "%s", path && path[0] ? path : "/usr/bin:/bin");
     for (char *save = NULL, *dir = strtok_r(list, ":", &save); dir;
          dir = strtok_r(NULL, ":", &save)) {
         if (dir[0] != '/' || !zcl_path_join(cand, sizeof(cand), dir, "cc"))
             continue;
-        if (lab_is_exec_file(cand) && realpath(cand, out))
+        /* realpath() may write PATH_MAX bytes: a symlinked cc resolves deeper
+         * than its PATH entry. Resolve into a PATH_MAX buffer and keep only a
+         * result that fits the caller's LAB_PATH contract; every consumer
+         * joins cc into a LAB_PATH buffer, so a longer one is not usable. */
+        if (!lab_is_exec_file(cand) || !realpath(cand, resolved))
+            continue;
+        size_t n = strlen(resolved);
+        if (n < LAB_PATH) {
+            memcpy(out, resolved, n + 1u);
             return true;
+        }
     }
     return false;
 }
