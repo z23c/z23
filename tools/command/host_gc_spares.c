@@ -78,7 +78,11 @@ static bool old_enough(const struct stat *st, int days)
 }
 static bool spare_checkout_valid(const char *checkout)
 {
-    char resolved[HOST_GC_PATH_CAP], reason[128];
+    /* realpath() may write PATH_MAX bytes: a symlink lengthens the result
+     * past the input. A smaller buffer is a fortify error on glibc 2.39
+     * and a stack overflow before it; host_gc_paths.c sizes its buffer
+     * the same way. */
+    char resolved[PATH_MAX], reason[128];
     struct host_gc_request req;
     if (!checkout || checkout[0] != '/' || !realpath(checkout, resolved) || strcmp(checkout, resolved) ||
         !host_gc_defaults(&req) || host_gc_path_protected(&req, "", checkout, reason, sizeof(reason))) return false;
