@@ -1300,6 +1300,88 @@ static int test_lab_inline_refusals(void)
     return failures;
 }
 
+/* One lab.run through the registry, the gate every transport passes. */
+static size_t lt_registry_run(const char *doc, char *out, size_t cap,
+                              enum zcl_command_exit *code)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(reg, "lab.run", NULL);
+    struct zcl_command_context ctx = {
+        .registry = reg, .granted_capabilities = ~(uint64_t)0,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+    };
+    struct json_value input;
+    json_init(&input);
+    if (!spec || !json_read(&input, doc, strlen(doc))) {
+        json_free(&input);
+        return 0;
+    }
+    size_t n = zcl_command_registry_execute_json(reg, spec, &ctx, &input, false,
+        spec->path, "normal", 0, 0, NULL, out, cap, code);
+    json_free(&input);
+    return n;
+}
+
+static int test_lab_inline_registry_gate(void)
+{
+    int failures = 0;
+    TEST("lab: the registry admits source to exactly LAB_SRC_MAX and refuses the rest before the handler") {
+        /* A valid program whose comment pads the source to exactly
+         * LAB_SRC_MAX bytes; one more x is one byte over. */
+        static const char prefix[] = "{\"source\":\"int main(void){return 0;}/*";
+        static const char tail[] = "*/\"}";
+        static const char both[] =
+            "{\"source\":\"int main(void){}\",\"file\":\"x.c\"}";
+        static const char number[] = "{\"source\":42}";
+        static const char empty[] = "{\"source\":\"\"}";
+        const size_t prog_len = strlen("int main(void){return 0;}/*") + strlen("*/");
+        const size_t pad = LAB_SRC_MAX - prog_len;
+        const size_t cap = LAB_SRC_MAX + 128;
+        char *doc = zcl_malloc(cap, "lab.inline.gate");
+        ASSERT(doc != NULL);
+        if (doc) {
+            char out[16384];
+            enum zcl_command_exit code = ZCL_COMMAND_EXIT_OK;
+            size_t at = snprintf(doc, cap, "%s", prefix);
+            memset(doc + at, 'x', pad);
+            snprintf(doc + at + pad, cap - at - pad, "%s", tail);
+            size_t compiles = lab_compile_count();
+            const size_t reached = lab_confinement_available() ? 1 : 0;
+            size_t n = lt_registry_run(doc, out, sizeof(out), &code);
+            /* At the limit the document reaches the handler: the reply is
+             * a lab receipt (or the unconfinement refusal), never the
+             * registry's own INVALID_INPUT. */
+            ASSERT(n > 0 && n < sizeof(out));
+            ASSERT(code != ZCL_COMMAND_EXIT_INVALID);
+            ASSERT(strstr(out, "INVALID_INPUT") == NULL);
+            ASSERT_EQ(lab_compile_count(), compiles + reached);
+
+            memset(doc + at, 'x', pad + 1);
+            snprintf(doc + at + pad + 1, cap - at - pad - 1, "%s", tail);
+            n = lt_registry_run(doc, out, sizeof(out), &code);
+            ASSERT(n > 0 && n < sizeof(out));
+            ASSERT(code == ZCL_COMMAND_EXIT_INVALID);
+            ASSERT(strstr(out, "INVALID_INPUT") != NULL);
+            ASSERT(strstr(out, "over its") != NULL);
+
+            /* Exclusivity is the handler's: the registry passes both keys
+             * through and lab.run refuses them by name. A number or an
+             * empty string never gets that far. */
+            n = lt_registry_run(both, out, sizeof(out), &code);
+            ASSERT(n > 0 && strstr(out, "LAB_BAD_INPUT") != NULL);
+            n = lt_registry_run(number, out, sizeof(out), &code);
+            ASSERT(n > 0 && code == ZCL_COMMAND_EXIT_INVALID);
+            n = lt_registry_run(empty, out, sizeof(out), &code);
+            ASSERT(n > 0 && code == ZCL_COMMAND_EXIT_INVALID);
+            ASSERT_EQ(lab_compile_count(), compiles + reached);
+        }
+        free(doc);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_lab_case_capture_allocation(void)
 {
     int failures = 0;
@@ -1877,6 +1959,7 @@ int test_lab(void)
     failures += test_lab_inline_source();
     failures += test_lab_inline_test_cases();
     failures += test_lab_inline_refusals();
+    failures += test_lab_inline_registry_gate();
     failures += test_lab_show_readonly();
     failures += test_lab_unconfined_seam();
     failures += test_lab_case_capture_allocation();
