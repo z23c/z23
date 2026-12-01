@@ -62,14 +62,15 @@ enum mcp_tool_index { T_SEARCH, T_DESCRIBE, T_RUN, T_CODE, T_APPS_LIST,
 static const struct mcp_tool mcp_tools[] = {
     {"z23_search",
      "Find Z23 commands by intent (at most 5). Pass a returned path to "
-     "z23_describe. With scope=wiki, search the fleet wiki instead: lesson "
+     "z23_describe. With scope=docs, search local manuals and use each hit's "
+     "read action with z23_run; no node is needed. With scope=wiki, search the fleet wiki instead: lesson "
      "rules and why, topic, summary, applies_to and slug; each entry lists "
      "the fields that matched. Several words match an entry holding every "
      "one, in any field; resume an incomplete answer exactly "
      "with after_slug. Needs a running node." MCP_DATA_NOTE,
      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},"
      "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},"
-     "\"scope\":{\"type\":\"string\",\"enum\":[\"commands\",\"wiki\"]},"
+     "\"scope\":{\"type\":\"string\",\"enum\":[\"commands\",\"wiki\",\"docs\"]},"
      "\"after_slug\":{\"type\":\"string\",\"maxLength\":64}},"
      "\"required\":[\"query\"]}",
      true},
@@ -91,6 +92,11 @@ static const struct mcp_tool mcp_tools[] = {
      "(IDEMPOTENCY_KEY_REQUIRED without it); one call compiles, runs confined "
      "and returns the receipt, and on a compile error data.next_action names "
      "the fix. lab.show re-reads a receipt by root. "
+     "For a kept app, read app.customize, then query with expected_revision; "
+     "follow next_page/next_offset until complete and check unsearched_files. "
+     "Read the pinned file, then plan and confirm app.edit with its revision, "
+     "head and blob. Build the saved version, preview with apps_open and "
+     "request native Keep with apps_keep; working files may be newer. "
      "A server started with --fleet-writes also runs fleet.board.post, "
      "fleet.wiki.write, fleet.bundle.offer and fleet.bundle.fetch directly; the "
      "bundle file and out paths must resolve inside the checkout, outside .git "
@@ -550,7 +556,7 @@ static bool format_instructions(struct mcp_serve *s)
         return false;
     n = snprintf(s->instructions, sizeof(s->instructions),
                     "%s Start with "
-                    "z23_search (scope=wiki searches the fleet wiki), then "
+                    "z23_search (scope=docs for manuals, wiki for fleet lessons), then "
                     "z23_describe, then z23_run. To compile and run C23 you "
                     "wrote, call z23_run with path lab.run and the whole "
                     "program in input.source plus idempotency_key; it runs "
@@ -565,13 +571,8 @@ static bool format_instructions(struct mcp_serve *s)
                     "first and commit only with the returned plan_id and "
                     "confirm. Wallet-data reads are refused unless the owner started the "
                     "server with --wallet-reads.%s Use select to keep replies small. "
-                    "Local apps need no repository checkout. Use apps_list to discover them. "
-                    "To personalize a received kept copy before sharing, use apps_personalize with its revision; only the native owner window can approve. To change a kept app, read app.customize through z23_run, then "
-                    "use query with expected_revision to find literal source matches. Follow query/next_page/next_offset until complete; unsearched_files reports oversized files. Read the chosen pinned file before editing. Then "
-                    "plan and confirm app.edit with the returned revision, head and file blob. "
-                    "Build the returned saved version with app.build, preview with apps_open, "
-                    "and request native Keep with apps_keep. Working files may "
-                    "contain newer edits. Sharing and received trust remain local owner actions.",
+                    "Local apps need no checkout; use apps_list. Only the local owner "
+                    "can approve personalization, Keep, sharing and received trust.",
                     lead,
                     s->fleet_writes
                         ? " Fleet writes are on: fleet.board.post, "
@@ -1531,6 +1532,66 @@ static bool tool_search_wiki(struct mcp_serve *s, const struct json_value *args,
     return true;
 }
 
+/* Project the ranked native search response, keeping its incompleteness flag
+ * and the exact input for reading each hit through the MCP run tool. */
+static void docs_emit(struct mcp_buf *b, const struct json_value *data, size_t limit)
+{
+    const struct json_value *matches = json_get(data, "matches");
+    size_t total = json_size(matches), count = total < limit ? total : limit;
+    mcp_buf_str(b, "{\"schema\":\"zcl.mcp_docs_search.v1\",\"scope\":\"docs\",\"indexed\":");
+    mcp_buf_json_value(b, json_get(data, "indexed"));
+    mcp_buf_str(b, ",\"partial\":");
+    mcp_buf_json_value(b, json_get(data, "partial"));
+    mcp_buf_str(b, ",\"next_unavailable\":");
+    mcp_buf_json_value(b, json_get(data, "next_unavailable"));
+    mcp_buf_str(b, total > count ? ",\"truncated\":true,\"matches\":[" : ",\"truncated\":false,\"matches\":[");
+    for (size_t i = 0; i < count; i++) {
+        const struct json_value *hit = json_at(matches, i);
+        const struct json_value *read = json_get(hit, "read");
+        if (i) mcp_buf_str(b, ",");
+        mcp_buf_str(b, "{\"page\":"); mcp_buf_json_value(b, json_get(hit, "page"));
+        mcp_buf_str(b, ",\"title\":"); mcp_buf_json_value(b, json_get(hit, "title"));
+        mcp_buf_str(b, ",\"summary\":"); mcp_buf_json_value(b, json_get(hit, "summary"));
+        mcp_buf_str(b, ",\"read\":{\"tool\":\"z23_run\",\"arguments\":{\"path\":\"discover.read\",\"input\":");
+        mcp_buf_json_value(b, json_get(read, "input"));
+        mcp_buf_str(b, "}}}");
+    }
+    mcp_buf_str(b, "]}");
+}
+
+static bool tool_search_docs(struct mcp_serve *s, const struct json_value *args,
+                             const char *query, struct mcp_buf *text, bool *is_error)
+{
+    const struct zcl_command_spec *spec = zcl_command_registry_find(s->cmd.registry, "discover.docs", NULL);
+    if (!spec || json_get(args, "docsdir") || json_get(args, "after_slug")) {
+        text_error(text, spec ? "BAD_ARGUMENT" : "UNKNOWN_COMMAND",
+                   spec ? "docsdir and after_slug are not supported for docs search" : "documentation search is unavailable");
+        *is_error = true;
+        return true;
+    }
+    struct json_value input, doc;
+    enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+    json_init(&input); json_set_object(&input); json_init(&doc);
+    size_t n = json_push_kv_str(&input, "query", query) ?
+        zcl_command_registry_execute_json(s->cmd.registry, spec, &s->cmd, &input,
+            false, NULL, NULL, 0, 0, NULL, s->out, s->out_cap, &code) : 0;
+    if (!n || code != ZCL_COMMAND_EXIT_OK || !json_read(&doc, s->out, n)) {
+        if (n) mcp_cap_text(text, s->out, n, MCP_BUDGET_DEFAULT);
+        else text_error(text, "EXECUTE_FAILED", "documentation search produced no bounded reply");
+        *is_error = true;
+    } else {
+        const struct json_value *lim = json_get(args, "limit");
+        size_t limit = lim ? (size_t)json_get_int(lim) : ZCL_COMMAND_SEARCH_LIMIT;
+        struct mcp_buf body; mcp_buf_init(&body);
+        docs_emit(&body, json_get(&doc, "data"), limit);
+        if (body.oom) { text_error(text, "OUT_OF_MEMORY", "cannot build the docs search reply"); *is_error = true; }
+        else mcp_cap_text(text, body.p, body.len, MCP_BUDGET_DEFAULT);
+        mcp_buf_free(&body);
+    }
+    json_free(&doc); json_free(&input);
+    return true;
+}
+
 static bool tool_search_commands(struct mcp_serve *s, const struct json_value *args,
                                 const char *query, struct mcp_buf *text,
                                 bool *is_error)
@@ -1566,6 +1627,12 @@ static bool tool_search_commands(struct mcp_serve *s, const struct json_value *a
     return true;
 }
 
+static bool search_scope_valid(const char *scope)
+{
+    return scope && (!strcmp(scope, "commands") || !strcmp(scope, "wiki") ||
+                     !strcmp(scope, "docs"));
+}
+
 static bool tool_search(struct mcp_serve *s, const struct json_value *args,
                         struct mcp_buf *text, bool *is_error)
 {
@@ -1576,9 +1643,8 @@ static bool tool_search(struct mcp_serve *s, const struct json_value *args,
         *is_error = true;
         return true;
     }
-    if (json_get(args, "scope") &&
-        (!scope || (strcmp(scope, "commands") && strcmp(scope, "wiki")))) {
-        text_error(text, "BAD_SCOPE", "scope must be commands or wiki");
+    if (json_get(args, "scope") && !search_scope_valid(scope)) {
+        text_error(text, "BAD_SCOPE", "scope must be commands, wiki or docs");
         *is_error = true;
         return true;
     }
@@ -1591,6 +1657,8 @@ static bool tool_search(struct mcp_serve *s, const struct json_value *args,
     }
     if (scope && !strcmp(scope, "wiki"))
         return tool_search_wiki(s, args, query, text, is_error);
+    if (scope && !strcmp(scope, "docs"))
+        return tool_search_docs(s, args, query, text, is_error);
     return tool_search_commands(s, args, query, text, is_error);
 }
 
