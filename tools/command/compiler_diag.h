@@ -3,10 +3,11 @@
  * parse a diagnostic ("file:line[:col]: severity: message" as GCC and clang
  * print it: fatal error, error, warning, note; or GNU ld's "file:line:
  * (.text+0xN): undefined reference to `symbol'", whose location carries a
- * section offset where a column would be), scan a text for them, and rename
- * the path a compiler gave a copy back to the file it stands in for. The
- * lab keeps the location and the words; the probe, which compiles a copy
- * under build/hotswap-fast/, keeps the file too. */
+ * section offset where a column would be), scan a text for them, give the
+ * text of the line one names in what was compiled, and rename the path a
+ * compiler gave a copy back to the file it stands in for. The lab keeps the
+ * location and the words; the probe, which compiles a copy under
+ * build/hotswap-fast/, keeps the file and the line too. */
 #ifndef Z23_COMMAND_COMPILER_DIAG_H
 #define Z23_COMMAND_COMPILER_DIAG_H
 
@@ -40,6 +41,14 @@ size_t compiler_diag_scan(const char *text,
                           bool (*sink)(void *ctx,
                                        const struct compiler_diag *diagnostic),
                           void *ctx);
+
+/* The text of the 1-based `line` of what was compiled, without its newline,
+ * copied to `out` (NUL-terminated) when it can be given whole: an unempty
+ * line of fewer than COMPILER_DIAG_LINE bytes holding no NUL and valid
+ * UTF-8. Returns its length, else 0 (no such line, or one too long to give
+ * whole: a cut line would mislead as text to find again). */
+size_t compiler_diag_line_text(const char *text, size_t len, size_t line,
+                               char out[COMPILER_DIAG_LINE]);
 
 /* Rewrites `out` in place: every path token naming `copy` (a non-empty
  * relative path; the compiler spells it absolute, ./-relative or bare as it

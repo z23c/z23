@@ -14,6 +14,7 @@
 #include "command/native_dev_hotswap.h"
 #include "command/native_dev_loop_command.h"
 #include "command/lab.h"
+#include "command/source_edits.h"
 #include "config/command_catalog.h"
 #include "crypto/sha256.h"
 #include "dev_activation.h"
@@ -4101,11 +4102,13 @@ static bool dp_probe_select_one(const char *json, bool want_ok,
     struct zcl_command_reply reply;
     struct json_value input;
     const char *so_path = NULL, *source_tu = NULL, *source = NULL;
+    const struct json_value *edits = NULL;
     json_init(&input);
     zcl_command_reply_init(&reply, "zcl.test.probe_select.v1");
     bool parsed = json_read(&input, json, strlen(json));
     bool got = parsed && zcl_native_hotswap_probe_select(
-                             &input, &so_path, &source_tu, &source, &reply);
+                             &input, &so_path, &source_tu, &source, &edits,
+                             &reply);
     bool ok = parsed && got == want_ok;
     if (ok && want_ok)
         ok = (want_so ? so_path && !strcmp(so_path, want_so) : !so_path) &&
@@ -4281,9 +4284,9 @@ static bool dp_probe_diagnostic_json(const struct zcl_command_reply *reply)
     return ok;
 }
 
-/* One row: a named file that is not the scratch copy, a line, a column, a
- * known severity, and words build_output carries too. */
-static bool dp_diag_row_ok(const struct json_value *row, const char *output)
+/* One row on its own: a named file that is not the scratch copy, a line, a
+ * column, a known severity and words. */
+static bool dp_diag_row_valid(const struct json_value *row)
 {
     const char *file = json_get_str(json_get(row, "file"));
     const char *severity = json_get_str(json_get(row, "severity"));
@@ -4293,15 +4296,24 @@ static bool dp_diag_row_ok(const struct json_value *row, const char *output)
                  strcmp(severity, "note") == 0;
     return file[0] && json_get_int(json_get(row, "line")) >= 1 &&
            json_get_int(json_get(row, "col")) >= 0 && known && message[0] &&
-           strstr(file, "build/hotswap-fast/") == NULL &&
-           strstr(output, message) != NULL;
+           strstr(file, "build/hotswap-fast/") == NULL;
+}
+
+/* One row of a refusal whose prose is whole: valid, and words build_output
+ * carries too. */
+static bool dp_diag_row_ok(const struct json_value *row, const char *output)
+{
+    return dp_diag_row_valid(row) &&
+           strstr(output, json_get_str(json_get(row, "message"))) != NULL;
 }
 
 /* The structured diagnostics of a refused build: `diagnostics` on the data
  * (and the same rows on failure_facts), one per compiler diagnostic, each
  * {file, line, col, severity, message} with words build_output carries too,
- * none naming the scratch copy, the first naming the broken file's line 1.
- * Prints the first row that disagrees. */
+ * none naming the scratch copy, the first naming the broken file's line 1;
+ * and every row naming the file carries line_text, the text of the line it
+ * names as compiled (the broken fixture's one line, for the first). Prints
+ * the first row that disagrees. */
 static bool dp_diag_rows_ok(const struct json_value *data,
                             const char *want_file)
 {
@@ -4315,7 +4327,10 @@ static bool dp_diag_rows_ok(const struct json_value *data,
     }
     for (size_t i = 0; i < rows->num_children; i++) {
         const struct json_value *row = &rows->children[i];
-        if (!dp_diag_row_ok(row, output)) {
+        const char *file = json_get_str(json_get(row, "file"));
+        if (!dp_diag_row_ok(row, output) ||
+            (strcmp(file, want_file) == 0 &&
+             json_get_str(json_get(row, "line_text"))[0] == '\0')) {
             fprintf(stderr,
                     "dev_platform: diagnostic row %zu disagrees: file=%s "
                     "line=%lld col=%lld severity=%s message=%.120s\n",
@@ -4329,12 +4344,23 @@ static bool dp_diag_rows_ok(const struct json_value *data,
     }
     const struct json_value *first = &rows->children[0];
     int64_t line = json_get_int(json_get(first, "line"));
+    const char *line_text = json_get_str(json_get(first, "line_text"));
     if (strcmp(json_get_str(json_get(first, "file")), want_file) != 0 ||
         line != 1) {
         fprintf(stderr,
                 "dev_platform: first diagnostic is %s:%lld, wanted %s:1\n",
                 json_get_str(json_get(first, "file")), (long long)line,
                 want_file);
+        return false;
+    }
+    /* Both fixtures break the same line: the text is the compiled line,
+     * from the checkout's file or from the bytes sent, without its newline. */
+    if (strcmp(line_text, "int zcl_hotswap_fixture_service(void) { return }") !=
+        0) {
+        fprintf(stderr,
+                "dev_platform: first diagnostic's line_text is %.120s, wanted "
+                "the broken line as compiled\n",
+                line_text);
         return false;
     }
     return true;
@@ -4359,8 +4385,17 @@ static bool dp_probe_case_diagnostic(const char *canonical)
     return refused;
 }
 
+/* A refusal that fits whole states no clip: no diagnostics_elided, and the
+ * prose not truncated. */
+static bool dp_facts_whole_ok(const struct json_value *data)
+{
+    return json_get(data, "diagnostics_elided") == NULL &&
+           !json_get_bool(json_get(data, "build_output_truncated"));
+}
+
 /* The same refusal as rows: the path form compiles the checkout's file by
- * its relative name, so the diagnostic's file is that name. */
+ * its relative name, so the diagnostic's file is that name; the refusal fits
+ * whole, so it states no clip. */
 static bool dp_probe_case_diag_facts(const char *canonical)
 {
     struct zcl_devloop_hotswap_build_receipt receipt = {0};
@@ -4374,8 +4409,10 @@ static bool dp_probe_case_diag_facts(const char *canonical)
                                          &receipt, &reply) &&
         dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "") &&
         dp_diag_rows_ok(&reply.data, DP_PROBE_SERVICE) &&
+        dp_facts_whole_ok(&reply.data) &&
         dp_diag_rows_ok(json_get(&reply.data, "failure_facts"),
-                        DP_PROBE_SERVICE);
+                        DP_PROBE_SERVICE) &&
+        dp_facts_whole_ok(json_get(&reply.data, "failure_facts"));
     zcl_command_reply_free(&reply);
     return rows;
 }
@@ -4395,45 +4432,368 @@ static bool dp_diag_cap_body(char *body, size_t size)
     return true;
 }
 
-static size_t dp_diag_errors_in(const char *output)
+/* The rows of the twenty-line body's refusal: the first diagnostics in the
+ * compiler's order, row i naming line i+1 of the file with its text. */
+static bool dp_cap_rows_ok(const struct json_value *rows)
 {
-    size_t errors = 0;
-    for (const char *p = strstr(output, "error:"); p;
-         p = strstr(p + 1, "error:"))
-        errors++;
-    return errors;
+    for (size_t i = 0; i < rows->num_children; i++) {
+        const struct json_value *row = &rows->children[i];
+        if (!dp_diag_row_valid(row) ||
+            strcmp(json_get_str(json_get(row, "file")), DP_PROBE_SERVICE) != 0 ||
+            json_get_int(json_get(row, "line")) != (int64_t)i + 1 ||
+            !json_get_str(json_get(row, "line_text"))[0])
+            return false;
+    }
+    return true;
 }
 
-/* More diagnostics than the reply keeps: a body with twenty broken lines is
- * refused with the first sixteen as rows, each valid, while the prose still
- * carries every error. Pins the documented cap. */
-static bool dp_probe_case_diag_cap(const char *canonical)
+/* The facts of a refusal clipped to its envelope: the first diagnostics as
+ * rows, the rest exactly counted in diagnostics_elided — twenty between
+ * them — the prose clipped and said to be, carrying the first row's words
+ * and keeping at least HOTSWAP_OUTPUT_FLOOR of the compiler's text: here
+ * the floor is the only reason it does (without it the seventh row is
+ * taken and the prose drops to one line). Prints the disagreement. */
+static bool dp_clipped_facts_ok(const struct json_value *facts)
 {
-    struct zcl_devloop_hotswap_build_receipt receipt = {0};
-    struct zcl_command_reply reply;
-    char body[1024];
-    if (!dp_diag_cap_body(body, sizeof(body)) ||
-        !dp_mk_write(canonical, DP_PROBE_SERVICE, body))
-        return false;
-    zcl_command_reply_init(&reply, "zcl.test.probe_diag_cap.v1");
-    bool capped =
-        !zcl_native_hotswap_build_source(canonical, DP_PROBE_SERVICE, NULL,
-                                         &receipt, &reply) &&
-        dp_probe_reply_is(&reply, "HOTSWAP_REFUSED", "build", "");
-    const struct json_value *rows = json_get(&reply.data, "diagnostics");
-    const char *output = json_get_str(json_get(&reply.data, "build_output"));
+    const struct json_value *rows = json_get(facts, "diagnostics");
+    const char *output = json_get_str(json_get(facts, "build_output"));
+    const char *first =
+        rows && rows->num_children
+            ? json_get_str(json_get(&rows->children[0], "message"))
+            : NULL;
     size_t kept = rows && rows->type == JSON_ARR ? rows->num_children : 0;
-    size_t errors = dp_diag_errors_in(output);
-    capped = capped && kept == 16 && errors >= 17;
-    for (size_t i = 0; capped && i < kept; i++)
-        capped = dp_diag_row_ok(&rows->children[i], output);
-    if (!capped)
+    int64_t elided = json_get_int(json_get(facts, "diagnostics_elided"));
+    bool truncated = json_get_bool(json_get(facts, "build_output_truncated"));
+    bool ok = kept >= 1 && kept < 20 && elided == (int64_t)(20 - kept) &&
+              truncated && output &&
+              strlen(output) >= HOTSWAP_OUTPUT_FLOOR && dp_cap_rows_ok(rows) &&
+              first && strstr(output, first) != NULL;
+    if (!ok)
         fprintf(stderr,
-                "dev_platform: refusal kept %zu rows of %zu errors (want 16 "
-                "of more)\n",
-                kept, errors);
-    zcl_command_reply_free(&reply);
-    return capped;
+                "dev_platform: clipped refusal facts: kept=%zu elided=%lld "
+                "truncated=%d prose_bytes=%zu (want kept+elided=20, clipped, "
+                "prose >= %u)\n",
+                kept, (long long)elided, (int)truncated,
+                output ? strlen(output) : 0, (unsigned)HOTSWAP_OUTPUT_FLOOR);
+    return ok;
+}
+
+/* The probe handler's own path for a document naming source_tu, as far as a
+ * refusal goes: the select rule, then the build, whose failure fills the
+ * reply (the dev-only half after a successful build is never reached). The
+ * harness links no ZCL_DEV_BUILD handler column, so the registry is given
+ * this one; what is under test is its envelope around the refusal, which
+ * the real handler composes to the request's own budget. */
+static void dp_probe_refusal_handler(const struct zcl_command_request *request,
+                                     struct zcl_command_reply *reply)
+{
+    const char *so_path = NULL, *source_tu = NULL, *source = NULL;
+    const struct json_value *edits = NULL;
+    struct zcl_devloop_hotswap_build_receipt receipt = {0};
+    if (!zcl_native_hotswap_probe_select(request->input, &so_path,
+                                         &source_tu, &source, &edits, reply))
+        return;
+    (void)zcl_native_hotswap_build_source_within(zcl_native_source_root(request),
+                                                 source_tu, NULL, &receipt,
+                                                 reply, request->budget_bytes);
+}
+
+/* More diagnostics than the refused reply can hold: a body with twenty
+ * broken lines is refused, and the refusal DELIVERS — the registry writes it
+ * within ZCL_COMMAND_ERROR_BUDGET, one byte more being
+ * RESPONSE_BUDGET_EXCEEDED, no refusal at all — with the rows that fit and
+ * every clip stated. Drives the leaf through the registry as the CLI does,
+ * from the document up. Pins the budget three ways: at the default
+ * contract; the envelope's fixed parts, measured, inside
+ * BUILD_ENVELOPE_RESERVE; and at a smaller contract the caller asked for,
+ * where the facts are composed to it and the refusal still delivers. */
+/* The cap fixture's refusal at `budget` (0: the default contract), read
+ * into `envelope`: a BLOCKED HOTSWAP_REFUSED reply within the budget. */
+static bool dp_diag_budget_envelope(const struct zcl_command_registry *local,
+                                    const struct zcl_command_spec *spec,
+                                    const struct zcl_command_context *ctx,
+                                    const struct json_value *input,
+                                    size_t budget, struct json_value *envelope,
+                                    char *wire, size_t *n,
+                                    enum zcl_command_exit *exit_code)
+{
+    *n = zcl_command_registry_execute_json(
+        local, spec, ctx, input, false, spec->path, "normal", budget, 0,
+        NULL, wire, ZCL_COMMAND_ERROR_BUDGET + 1, exit_code);
+    return *n > 0 && *n <= (budget ? budget : ZCL_COMMAND_ERROR_BUDGET) &&
+           *exit_code == ZCL_COMMAND_EXIT_BLOCKED &&
+           json_read(envelope, wire, *n) &&
+           strcmp(json_get_str(json_get(json_get(envelope, "error"), "code")),
+                  "HOTSWAP_REFUSED") == 0;
+}
+
+/* At the default contract: the facts clipped, and the envelope's fixed
+ * parts measured inside BUILD_ENVELOPE_RESERVE: all the registry wrote
+ * around the facts and their key. A bounded session adds its authority
+ * evidence, 40 bytes escaped six ways at worst, beside the exempt line. */
+static bool dp_diag_budget_default(const struct zcl_command_registry *local,
+                                   const struct zcl_command_spec *spec,
+                                   const struct zcl_command_context *ctx,
+                                   const struct json_value *input,
+                                   size_t *fixed, size_t *kept)
+{
+    struct json_value envelope;
+    char wire[ZCL_COMMAND_ERROR_BUDGET + 1];
+    enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_OK;
+    size_t n = 0;
+    const struct json_value *facts;
+    json_init(&envelope);
+    bool ok = dp_diag_budget_envelope(local, spec, ctx, input, 0, &envelope,
+                                      wire, &n, &exit_code) &&
+              dp_clipped_facts_ok(
+                  json_get(json_get(&envelope, "error"), "facts"));
+    if (ok) {
+        facts = json_get(json_get(&envelope, "error"), "facts");
+        *fixed = n - json_write(facts, NULL, 0) - strlen("\"facts\":");
+        *kept = json_get(facts, "diagnostics")->num_children;
+        ok = *fixed + 256u <= BUILD_ENVELOPE_RESERVE;
+    }
+    if (!ok)
+        fprintf(stderr,
+                "dev_platform: clipped refusal wire: n=%zu exit=%d fixed=%zu "
+                "(want a BLOCKED refusal within %u bytes, fixed parts "
+                "under %u): %.400s\n",
+                n, (int)exit_code, *fixed,
+                (unsigned)ZCL_COMMAND_ERROR_BUDGET,
+                (unsigned)BUILD_ENVELOPE_RESERVE, n ? wire : "");
+    json_free(&envelope);
+    return ok;
+}
+
+/* The facts of a refusal composed to a 2048-byte contract: delivered with
+ * fewer rows than the default kept, the rest still counted, and the output
+ * at least the floor. */
+static bool dp_diag_budget_small_ok(const struct json_value *envelope,
+                                    size_t kept, size_t *small_kept)
+{
+    const struct json_value *facts =
+        json_get(json_get(envelope, "error"), "facts");
+    const struct json_value *rows = json_get(facts, "diagnostics");
+    const char *output = json_get_str(json_get(facts, "build_output"));
+    int64_t elided = json_get_int(json_get(facts, "diagnostics_elided"));
+    *small_kept = rows ? rows->num_children : 0;
+    return rows && rows->type == JSON_ARR && *small_kept < kept &&
+           *small_kept + (size_t)elided == 20 &&
+           json_get_bool(json_get(facts, "build_output_truncated")) &&
+           output && strlen(output) >= HOTSWAP_OUTPUT_FLOOR;
+}
+
+/* A contract the caller lowered: the registry would refuse the whole
+ * reply over it (exit RESPONSE_BUDGET_EXCEEDED); composed to it, the
+ * refusal delivers. */
+static bool dp_diag_budget_small(const struct zcl_command_registry *local,
+                                 const struct zcl_command_spec *spec,
+                                 const struct zcl_command_context *ctx,
+                                 const struct json_value *input, size_t kept,
+                                 size_t *small_kept)
+{
+    struct json_value envelope;
+    char wire[ZCL_COMMAND_ERROR_BUDGET + 1];
+    enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_OK;
+    size_t n = 0;
+    json_init(&envelope);
+    bool ok = dp_diag_budget_envelope(local, spec, ctx, input, 2048,
+                                      &envelope, wire, &n, &exit_code) &&
+              dp_diag_budget_small_ok(&envelope, kept, small_kept);
+    if (!ok)
+        fprintf(stderr,
+                "dev_platform: refusal at a 2048-byte contract: n=%zu exit=%d "
+                "rows=%zu (want delivered, fewer than %zu rows, the rest "
+                "counted): %.400s\n",
+                n, (int)exit_code, *small_kept, kept, n ? wire : "");
+    json_free(&envelope);
+    return ok;
+}
+
+static bool dp_probe_case_diag_budget(const char *canonical)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const struct zcl_command_spec *probe =
+        zcl_command_registry_find(reg, "dev.hotswap.probe", NULL);
+    struct zcl_command_spec spec = {0};
+    if (probe)
+        spec = *probe;
+    spec.handler = dp_probe_refusal_handler;
+    struct zcl_command_registry local = {&spec, 1};
+    struct zcl_command_context ctx = {
+        .registry = reg,
+        .source_root = canonical,
+        .operator_lane = "dev",
+        .granted_capabilities = ~(uint64_t)0,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+        .dev_build = true,
+    };
+    struct json_value input;
+    char body[1024];
+    const char *doc = "{\"source_tu\":\"" DP_PROBE_SERVICE "\"}";
+    size_t kept = 0, small_kept = 0, fixed = 0;
+    json_init(&input);
+    bool ok = probe && dp_diag_cap_body(body, sizeof(body)) &&
+              dp_mk_write(canonical, DP_PROBE_SERVICE, body) &&
+              json_read(&input, doc, strlen(doc));
+    if (ok)
+        ok = dp_diag_budget_default(&local, &spec, &ctx, &input, &fixed, &kept);
+    if (ok)
+        ok = dp_diag_budget_small(&local, &spec, &ctx, &input, kept,
+                                  &small_kept);
+    if (ok)
+        printf("dev_platform: refusal envelope fixed parts %zu bytes; a "
+               "2048-byte contract keeps %zu of %zu rows\n",
+               fixed, small_kept, kept);
+    json_free(&input);
+    return ok;
+}
+
+/* A row that fits but cannot be pushed — an allocation fault at the push —
+ * is never passed off as elided. The refusal composer is given a compiler
+ * result of its own: twenty errors, as the cap fixture's. With the fault
+ * armed at each growth of the JSON arrays in turn, the refusal either
+ * attaches no facts (the composition failed and said so) or attaches the
+ * compiler's rows in order — row i names line i+1, the rest exactly counted.
+ * Prints the first nth growth at which it does neither, and how many fired
+ * inside the composition. Every armed growth here refuses; the rows-in-order
+ * arm is what would catch a refusal passed off as complete. */
+/* Twenty errors as the cap fixture's, as a compiler result that exited 1;
+ * the body they name into `text`. */
+static bool dp_push_fault_process(struct zcl_devloop_process_result *process,
+                                  char text[1024])
+{
+    size_t used = 0;
+    bool ok = dp_diag_cap_body(text, 1024);
+    for (int i = 0; ok && i < 20; i++) {
+        int n = snprintf(process->output + used,
+                         sizeof(process->output) - used,
+                         DP_PROBE_SERVICE ":%d:10: error: 'b%d' undeclared "
+                         "(first use in this function)\n",
+                         i + 1, i);
+        if (n < 0 || (size_t)n >= sizeof(process->output) - used)
+            ok = false;
+        else
+            used += (size_t)n;
+    }
+    process->exit_code = 1;
+    process->output_len = used;
+    return ok;
+}
+
+/* One refusal under a fault: no facts (the composition failed and said
+ * so), or the compiler's rows in order with the rest exactly counted. */
+static bool dp_push_fault_reply_ok(const struct zcl_command_reply *reply)
+{
+    const struct json_value *facts = json_get(&reply->data, "failure_facts");
+    const struct json_value *rows =
+        facts ? json_get(facts, "diagnostics") : NULL;
+    if (!facts)
+        return true;
+    return rows && dp_cap_rows_ok(rows) &&
+           json_get_int(json_get(facts, "diagnostics_elided")) ==
+               (int64_t)(20 - rows->num_children);
+}
+
+static bool dp_probe_case_diag_push_fault(void)
+{
+    char text[1024];
+    struct zcl_devloop_process_result process = {0};
+    bool ok = dp_push_fault_process(&process, text);
+    unsigned fired = 0, bad = 0;
+    for (unsigned n = 1; ok && bad == 0 && n <= 512; n++) {
+        struct zcl_command_reply reply;
+        uint64_t before = zcl_alloc_failure_count();
+        zcl_alloc_fault_fail_nth("json_children", n);
+        zcl_command_reply_init(&reply, "zcl.test.probe_fault.v1");
+        zcl_native_hotswap_build_refusal_reply(
+            &reply, DP_PROBE_SERVICE, "<inline>",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "", &process, text, strlen(text), 0);
+        bool hit = zcl_alloc_failure_count() != before;
+        bool ordered = hit && dp_push_fault_reply_ok(&reply);
+        zcl_alloc_fault_clear();
+        zcl_command_reply_free(&reply);
+        if (!hit)
+            break;
+        fired++;
+        if (!ordered)
+            bad = n;
+    }
+    if (bad)
+        fprintf(stderr, "dev_platform: refusal at array growth %u of %u kept "
+                "rows out of the compiler's order or miscounted the rest\n",
+                bad, fired);
+    printf("dev_platform: refusal push faults: %u array growths, each "
+           "refusing or keeping the compiler's order\n", fired);
+    return ok && fired > 0 && bad == 0;
+}
+
+/* One error whose message is a long run of two-byte characters, as a
+ * compiler result that exited 1: a line no contract's facts can hold
+ * whole. */
+static bool dp_diag_cut_process(struct zcl_devloop_process_result *process)
+{
+    size_t used = 0;
+    int n = snprintf(process->output, sizeof(process->output),
+                     DP_PROBE_SERVICE
+                     ":3:1: error: static assertion failed: \"");
+    if (n < 0 || (size_t)n >= sizeof(process->output))
+        return false;
+    used = (size_t)n;
+    for (int i = 0; i < 600 && used + 3 < sizeof(process->output); i++) {
+        process->output[used++] = (char)0xC3;
+        process->output[used++] = (char)0xA9;
+    }
+    process->output[used++] = '"';
+    process->output[used++] = '\n';
+    process->exit_code = 1;
+    process->output_len = used;
+    return true;
+}
+
+/* A compiler line longer than the room the facts leave is cut inside the
+ * line. The cut must not split a character: the reply on the wire would not
+ * be UTF-8, and a strict reader would hold none of it. The composer is
+ * given the long line and the contract is swept byte by byte, so both
+ * sides of every character are cut at where the band reaches. Prints the
+ * first contract whose cut broke a character, and the band's width. */
+static bool dp_probe_case_diag_cut(void)
+{
+    struct zcl_devloop_process_result process = {0};
+    const char text[] = "int f(void)\n{\n    _Static_assert(0, \"e\");\n}\n";
+    bool ok = dp_diag_cut_process(&process);
+    size_t delivered = 0, midline = 0, broken_at = 0;
+    for (size_t budget = 512; ok && budget <= ZCL_COMMAND_ERROR_BUDGET;
+         budget++) {
+        struct zcl_command_reply reply;
+        zcl_command_reply_init(&reply, "zcl.test.probe_cut.v1");
+        zcl_native_hotswap_build_refusal_reply(
+            &reply, DP_PROBE_SERVICE, "<inline>",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "", &process, text, strlen(text), budget);
+        const struct json_value *facts = json_get(&reply.data, "failure_facts");
+        const char *output =
+            facts ? json_get_str(json_get(facts, "build_output")) : NULL;
+        if (facts) {
+            delivered++;
+            if (json_get_bool(json_get(facts, "build_output_truncated")) &&
+                output && !strchr(output, '\n')) {
+                midline++;
+                if (!broken_at && !zutf8_validate_n(output, strlen(output)))
+                    broken_at = budget;
+            }
+        }
+        zcl_command_reply_free(&reply);
+    }
+    if (broken_at)
+        fprintf(stderr, "dev_platform: refusal cut inside a character at a "
+                        "%zu-byte contract\n",
+                broken_at);
+    printf("dev_platform: refusal cut: %zu contracts deliver the facts, %zu "
+           "cut inside the line\n",
+           delivered, midline);
+    return ok && midline >= 2 && broken_at == 0;
 }
 
 /* A source outside the allowlist gets the builder's own refusal. */
@@ -4508,13 +4868,21 @@ static bool dp_rm_gone(const char *path)
     return access(path, F_OK) != 0 && errno == ENOENT;
 }
 
+/* The two variables the probe build cases run under; each scope restores
+ * exactly, whatever the cases do. */
+static bool dp_probe_env_scopes(struct dp_env_scope *cache_env,
+                                struct dp_env_scope *proc_env, const char *cache)
+{
+    return dp_env_scope_set(cache_env, "ZCL_DEV_ARTIFACT_CACHE", cache) &&
+           dp_env_scope_set(proc_env, "ZCL_DEVLOOP_TEST_PROCESS", "1");
+}
+
 static bool dp_probe_build_cases(const char *root, const char *cache)
 {
     char canonical[PATH_MAX];
     struct dp_env_scope cache_env = {0}, proc_env = {0};
     const char *failed = NULL;
-    if (!dp_env_scope_set(&cache_env, "ZCL_DEV_ARTIFACT_CACHE", cache) ||
-        !dp_env_scope_set(&proc_env, "ZCL_DEVLOOP_TEST_PROCESS", "1"))
+    if (!dp_probe_env_scopes(&cache_env, &proc_env, cache))
         failed = "environment";
     else if (!dp_probe_fixture_init(root, canonical))
         failed = "fixture_init";
@@ -4524,8 +4892,12 @@ static bool dp_probe_build_cases(const char *root, const char *cache)
         failed = "case_diagnostic";
     else if (!dp_probe_case_diag_facts(canonical))
         failed = "case_diag_facts";
-    else if (!dp_probe_case_diag_cap(canonical))
-        failed = "case_diag_cap";
+    else if (!dp_probe_case_diag_budget(canonical))
+        failed = "case_diag_budget";
+    else if (!dp_probe_case_diag_push_fault())
+        failed = "case_diag_push_fault";
+    else if (!dp_probe_case_diag_cut())
+        failed = "case_diag_cut";
     else if (!dp_probe_case_allowlist(canonical))
         failed = "case_allowlist";
     if (failed)
@@ -4687,25 +5059,322 @@ static bool dp_inline_case_same(
 }
 
 /* One changed byte is another artifact under another key, a miss on the
- * identical bytes' entry; the identical bytes again hit their own entry. */
+ * identical bytes' entry; the identical bytes again hit their own entry. The
+ * changed build's receipt is left in `other` for the edits cases, which must
+ * reach the same artifact from the checkout's bytes plus an edit. */
 static bool dp_inline_case_changed(
     const char *canonical,
-    const struct zcl_devloop_hotswap_build_receipt *same)
+    const struct zcl_devloop_hotswap_build_receipt *same,
+    struct zcl_devloop_hotswap_build_receipt *other)
 {
-    struct zcl_devloop_hotswap_build_receipt other = {0}, again = {0};
+    struct zcl_devloop_hotswap_build_receipt again = {0};
     char want[65];
     dp_sha256_text(DP_INLINE_CHANGED, want);
     if (!dp_inline_build(canonical, DP_PROBE_SERVICE, DP_INLINE_CHANGED,
-                         &other) ||
+                         other) ||
         !dp_inline_build(canonical, DP_PROBE_SERVICE, DP_INLINE_GOOD, &again))
         return false;
-    return strcmp(other.source_sha256, want) == 0 &&
-           strcmp(other.artifact_sha256, same->artifact_sha256) != 0 &&
-           strcmp(other.artifact_cache_key, same->artifact_cache_key) != 0 &&
-           !other.artifact_cache_hit && again.artifact_cache_hit &&
+    return strcmp(other->source_sha256, want) == 0 &&
+           strcmp(other->artifact_sha256, same->artifact_sha256) != 0 &&
+           strcmp(other->artifact_cache_key, same->artifact_cache_key) != 0 &&
+           !other->artifact_cache_hit && again.artifact_cache_hit &&
            strcmp(again.artifact_cache_key, same->artifact_cache_key) == 0 &&
            strcmp(again.artifact_sha256, same->artifact_sha256) == 0 &&
            dp_inline_checkout_unchanged(canonical);
+}
+
+/* Compose `edits` over the checkout's DP_PROBE_SERVICE through the handler's
+ * seam; `text` is NULL when it refused. */
+static bool dp_edits_compose(const char *canonical, const char *edits,
+                             char **text, size_t *text_len,
+                             struct zcl_command_reply *reply)
+{
+    struct json_value doc;
+    json_init(&doc);
+    bool ok = json_read(&doc, edits, strlen(edits)) &&
+              zcl_native_hotswap_edits_compose_at(canonical, DP_PROBE_SERVICE,
+                                                   &doc, text, text_len,
+                                                   reply);
+    json_free(&doc);
+    return ok;
+}
+
+/* The edits that turn the checkout's bytes into DP_INLINE_CHANGED: the one
+ * byte that differs, bare and anchored to its line. Either composes the
+ * same bytes `source` would have carried, and the build of them is the
+ * build of DP_INLINE_CHANGED: the same digest, artifact, key and a hit on
+ * its cache entry. */
+static bool dp_edits_case_same(
+    const char *canonical,
+    const struct zcl_devloop_hotswap_build_receipt *other)
+{
+    static const char *const docs[] = {
+        "[{\"find\":\"return 3;\",\"replace\":\"return 4;\"}]",
+        "[{\"line\":2,\"find\":\"return 3;\",\"replace\":\"return 4;\"}]",
+    };
+    char want[65];
+    dp_sha256_text(DP_INLINE_CHANGED, want);
+    for (size_t i = 0; i < sizeof(docs) / sizeof(docs[0]); i++) {
+        struct zcl_devloop_hotswap_build_receipt receipt = {0};
+        struct zcl_command_reply reply;
+        char *text = NULL;
+        size_t text_len = 0;
+        zcl_command_reply_init(&reply, "zcl.test.edits_same.v1");
+        bool ok = dp_edits_compose(canonical, docs[i], &text, &text_len,
+                                   &reply);
+        if (ok) {
+            ok = text_len == strlen(DP_INLINE_CHANGED) &&
+                 strcmp(text, DP_INLINE_CHANGED) == 0 &&
+                 dp_inline_build(canonical, DP_PROBE_SERVICE, text, &receipt);
+            free(text);
+        }
+        if (!ok)
+            dp_probe_build_failure(&reply, &receipt);
+        zcl_command_reply_free(&reply);
+        if (!ok)
+            return false;
+        if (strcmp(receipt.source_sha256, want) != 0 ||
+            strcmp(receipt.artifact_sha256, other->artifact_sha256) != 0 ||
+            strcmp(receipt.artifact_cache_key, other->artifact_cache_key) !=
+                0 ||
+            !receipt.artifact_cache_hit) {
+            fprintf(stderr, "dev_platform: hotswap edits build is not the "
+                            "inline build of the same bytes\n");
+            return false;
+        }
+    }
+    return dp_inline_checkout_unchanged(canonical);
+}
+
+/* The edits stage's scalar facts on one object: stage, file, the digest of
+ * the bytes searched, the edit, its count and reason, and `line` when
+ * anchored. */
+static bool dp_edits_scalars_ok(const struct json_value *f,
+                                const char *base_sha, size_t edit,
+                                size_t occurrences, const char *reason,
+                                size_t anchor)
+{
+    return f && f->type == JSON_OBJ &&
+           strcmp(json_get_str(json_get(f, "stage")), "edits") == 0 &&
+           strcmp(json_get_str(json_get(f, "source_tu")), DP_PROBE_SERVICE) == 0 &&
+           strcmp(json_get_str(json_get(f, "base_sha256")), base_sha) == 0 &&
+           json_get_int(json_get(f, "edit")) == (int64_t)edit &&
+           json_get_int(json_get(f, "occurrences")) == (int64_t)occurrences &&
+           strcmp(json_get_str(json_get(f, "reason")), reason) == 0 &&
+           json_get_int(json_get(f, "line")) == (int64_t)anchor;
+}
+
+/* `lines` on the object is exactly `want_lines` (0-terminated). */
+static bool dp_edits_lines_ok(const struct json_value *f,
+                              const size_t *want_lines)
+{
+    const struct json_value *lines = json_get(f, "lines");
+    size_t n = 0;
+    while (want_lines[n])
+        n++;
+    if (!lines || lines->type != JSON_ARR || lines->num_children != n)
+        return false;
+    for (size_t j = 0; j < n; j++)
+        if (json_get_int(&lines->children[j]) != (int64_t)want_lines[j])
+            return false;
+    return true;
+}
+
+/* One object's facts agree with the wants; `lines` only when given. */
+static bool dp_edits_facts_ok(const struct json_value *f, const char *base_sha,
+                              size_t edit, size_t occurrences,
+                              const char *reason, size_t anchor,
+                              const size_t *want_lines)
+{
+    return dp_edits_scalars_ok(f, base_sha, edit, occurrences, reason,
+                               anchor) &&
+           (!want_lines || dp_edits_lines_ok(f, want_lines));
+}
+
+/* One refused composition: nothing is composed (`*text` stays NULL and the
+ * length 0), the reply is HOTSWAP_BAD_INPUT at stage edits naming the edit,
+ * its facts flat and in failure_facts agree with the wants, and the
+ * checkout is untouched. */
+static bool dp_edits_case_refused(const char *canonical, const char *edits,
+                                  size_t edit, size_t occurrences,
+                                  const char *reason, size_t anchor,
+                                  const size_t *want_lines)
+{
+    struct zcl_command_reply reply;
+    char *text = (char *)&reply;
+    size_t text_len = 1;
+    char base_sha[65];
+    dp_sha256_text(DP_INLINE_GOOD, base_sha);
+    zcl_command_reply_init(&reply, "zcl.test.edits_refused.v1");
+    bool ok = !dp_edits_compose(canonical, edits, &text, &text_len, &reply) &&
+              text == NULL && text_len == 0 &&
+              dp_probe_reply_is(&reply, "HOTSWAP_BAD_INPUT", "edits",
+                                "edits[") &&
+              dp_edits_facts_ok(&reply.data, base_sha, edit, occurrences,
+                                reason, anchor, want_lines) &&
+              dp_edits_facts_ok(json_get(&reply.data, "failure_facts"), base_sha,
+                                edit, occurrences, reason, anchor, want_lines) &&
+              dp_inline_checkout_unchanged(canonical);
+    if (!ok)
+        fprintf(stderr, "dev_platform: hotswap edits refusal %s: reply "
+                        "disagrees\n",
+                edits);
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
+/* The edits stage's refusals, each from the checkout's own bytes: a find
+ * that occurs nowhere (the second edit, so the first composed); one that
+ * occurs twice, both lines named; one anchored to the wrong line, refused
+ * as a drift naming where it is; and one that occurs nowhere though
+ * anchored. (A replace past the bound needs a 256 KiB source and is the
+ * pure group's case.) */
+static bool dp_edits_cases_refusals(const char *canonical)
+{
+    static const size_t two[] = { 1, 2, 0 };
+    static const size_t line2[] = { 2, 0 };
+    return dp_edits_case_refused(
+               canonical,
+               "[{\"find\":\"return 3;\",\"replace\":\"x\"},"
+               "{\"find\":\"return 5;\",\"replace\":\"x\"}]",
+               1, 0, "absent", 0, NULL) &&
+           dp_edits_case_refused(
+               canonical,
+               "[{\"find\":\"zcl_hotswap_fixture_\",\"replace\":\"x\"}]",
+               0, 2, "ambiguous", 0, two) &&
+           dp_edits_case_refused(
+               canonical,
+               "[{\"line\":1,\"find\":\"return 3;\",\"replace\":\"x\"}]",
+               0, 1, "drift", 1, line2) &&
+           dp_edits_case_refused(
+               canonical,
+               "[{\"line\":1,\"find\":\"return 5;\",\"replace\":\"x\"}]",
+               0, 0, "absent", 1, NULL);
+}
+
+/* The refusal sentence's "..." stands for lines past those it names, not
+ * for occurrences past those: six occurrences on six lines name four and
+ * say more; three on one line name that line and say nothing more. The
+ * composer's out-parameters are cleared on every refusal, here from
+ * values a caller had no reason to clear. The checkout's bytes go back. */
+/* One refusal of the sentence's composer, its out-parameters seeded from
+ * values a caller had no reason to clear: both come back cleared. The
+ * reply is the caller's to read until released. */
+static bool dp_edits_sentence_refusal(const char *canonical, const char *doc,
+                                      struct zcl_command_reply *reply)
+{
+    char *text = (char *)reply;
+    size_t text_len = 9;
+    return !dp_edits_compose(canonical, doc, &text, &text_len, reply) &&
+           text == NULL && text_len == 0;
+}
+
+static bool dp_edits_case_sentence(const char *canonical)
+{
+    static const struct {
+        const char *body, *doc, *names, *not_names;
+    } steps[] = {
+        { "x\nx\nx\nx\nx\nx\n", "[{\"find\":\"x\",\"replace\":\"y\"}]",
+          "(lines 1, 2, 3, 4, ...)", NULL },
+        { "x x x\n", "[{\"find\":\"x\",\"replace\":\"y\"}]", "(lines 1); ",
+          "..." },
+        { DP_INLINE_GOOD, "[{\"find\":\"x\"}]", NULL, NULL },
+    };
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(steps) / sizeof(steps[0]); i++) {
+        struct zcl_command_reply reply;
+        zcl_command_reply_init(&reply, "zcl.test.edits_sentence.v1");
+        ok = dp_mk_write(canonical, DP_PROBE_SERVICE, steps[i].body) &&
+             dp_edits_sentence_refusal(canonical, steps[i].doc, &reply) &&
+             (!steps[i].names ||
+              strstr(reply.error.message, steps[i].names) != NULL) &&
+             (!steps[i].not_names ||
+              strstr(reply.error.message, steps[i].not_names) == NULL);
+        zcl_command_reply_free(&reply);
+    }
+    ok = ok && dp_inline_checkout_unchanged(canonical);
+    if (!ok)
+        fprintf(stderr, "dev_platform: edits refusal sentence or out-parameters "
+                        "disagree\n");
+    return ok;
+}
+
+/* A valid edits document selects source_tu and the edits array, and nothing
+ * else. */
+static bool dp_probe_select_edits_valid(void)
+{
+    struct zcl_command_reply reply;
+    struct json_value input;
+    const char *so_path = NULL, *source_tu = NULL, *source = NULL;
+    const struct json_value *edits = NULL;
+    const char *doc =
+        "{\"edits\":[{\"line\":2,\"find\":\"a\",\"replace\":\"b\"}],"
+        "\"source_tu\":\"a.c\"}";
+    json_init(&input);
+    zcl_command_reply_init(&reply, "zcl.test.probe_select.v1");
+    bool ok = json_read(&input, doc, strlen(doc)) &&
+              zcl_native_hotswap_probe_select(&input, &so_path, &source_tu,
+                                              &source, &edits, &reply) &&
+              !so_path && source_tu && strcmp(source_tu, "a.c") == 0 &&
+              !source && edits && edits->type == JSON_ARR &&
+              edits->num_children == 1;
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+/* `edits` rides only with source_tu: never alone, beside so_path, or with
+ * source; an island member is refused as for source, naming its owner. */
+static bool dp_probe_select_edits_placement(void)
+{
+    return dp_probe_select_one(
+               "{\"edits\":[{\"find\":\"a\",\"replace\":\"b\"}]}", false,
+               "give source_tu with them", true, NULL, NULL) &&
+           dp_probe_select_one(
+               "{\"edits\":[{\"find\":\"a\",\"replace\":\"b\"}],"
+               "\"so_path\":\"/opt/x.so\"}",
+               false, "give source_tu with them", true, NULL, NULL) &&
+           dp_probe_select_one(
+               "{\"edits\":[{\"find\":\"a\",\"replace\":\"b\"}],"
+               "\"source\":\"int x;\",\"source_tu\":\"a.c\"}",
+               false, "send source or edits, not both", false, NULL, NULL) &&
+           dp_probe_select_one("{\"edits\":[{\"find\":\"a\",\"replace\":\"b\"}],"
+                               "\"source_tu\":\"" DP_PROBE_MEMBER "\"}",
+                               false, "is built through that owner", false, NULL,
+                               NULL);
+}
+
+/* The document's shape is the handler's to refuse, naming the document or
+ * the edit. */
+static bool dp_probe_select_edits_shape(void)
+{
+    return dp_probe_select_one(
+               "{\"edits\":\"x\",\"source_tu\":\"a.c\"}", false,
+               "edits must be an array of 1 to 32 objects", false, NULL,
+               NULL) &&
+           dp_probe_select_one(
+               "{\"edits\":[],\"source_tu\":\"a.c\"}", false,
+               "edits must be an array of 1 to 32 objects", false, NULL,
+               NULL) &&
+           dp_probe_select_one(
+               "{\"edits\":[{\"find\":\"a\"}],\"source_tu\":\"a.c\"}", false,
+               "edits[0]: find (non-empty string, at most 4096 bytes) and "
+               "replace (string, at most 16384 bytes) are required",
+               false, NULL, NULL) &&
+           dp_probe_select_one(
+               "{\"edits\":[{\"find\":\"a\",\"replace\":\"b\",\"line\":0}],"
+               "\"source_tu\":\"a.c\"}",
+               false, "line (1-based) is optional", false, NULL, NULL);
+}
+
+/* `edits` rides only with source_tu, never beside source or so_path; its
+ * shape is the handler's to refuse, naming the edit or the document; an
+ * island member is refused as for source. */
+static bool dp_probe_select_edits(void)
+{
+    return dp_probe_select_edits_valid() &&
+           dp_probe_select_edits_placement() &&
+           dp_probe_select_edits_shape();
 }
 
 /* `source` rides only with source_tu: alone, or beside so_path, it is
@@ -4748,14 +5417,15 @@ static bool dp_probe_select_inline(void)
     struct zcl_command_reply reply;
     struct json_value input;
     const char *so_path = NULL, *source_tu = NULL, *source = NULL;
+    const struct json_value *edits = NULL;
     const char *doc = "{\"source\":\"int x;\",\"source_tu\":\"a.c\"}";
     json_init(&input);
     zcl_command_reply_init(&reply, "zcl.test.probe_select.v1");
     bool ok = json_read(&input, doc, strlen(doc)) &&
               zcl_native_hotswap_probe_select(&input, &so_path, &source_tu,
-                                              &source, &reply) &&
+                                              &source, &edits, &reply) &&
               !so_path && source_tu && strcmp(source_tu, "a.c") == 0 &&
-              source && strcmp(source, "int x;") == 0;
+              source && strcmp(source, "int x;") == 0 && !edits;
     zcl_command_reply_free(&reply);
     json_free(&input);
     return
@@ -4974,10 +5644,48 @@ static bool dp_inline_island_cases(const char *canonical)
     return true;
 }
 
+/* The edits cases, once dp_inline_case_changed has left the changed build's
+ * receipt in `other`: the step that failed, or NULL. Under the inline cases'
+ * environment. */
+static const char *dp_edits_build_cases(
+    const char *canonical,
+    const struct zcl_devloop_hotswap_build_receipt *other)
+{
+    if (!dp_edits_case_same(canonical, other))
+        return "edits_same";
+    if (!dp_edits_cases_refusals(canonical))
+        return "edits_refusals";
+    if (!dp_edits_case_sentence(canonical))
+        return "edits_sentence";
+    if (!dp_probe_select_edits())
+        return "select_edits";
+    return NULL;
+}
+
+/* The steps after the changed build: edits over the checkout's bytes, then
+ * an island owner through its wrapper, both forms, the refusals, and the
+ * select. The step that failed, or NULL. */
+static const char *dp_inline_tail_cases(
+    const char *canonical,
+    const struct zcl_devloop_hotswap_build_receipt *other)
+{
+    const char *failed = dp_edits_build_cases(canonical, other);
+    if (failed)
+        return failed;
+    if (!dp_inline_island_cases(canonical))
+        return "island";
+    if (!dp_inline_refusal_cases(canonical))
+        return "refusals";
+    if (!dp_probe_select_inline())
+        return "select";
+    return NULL;
+}
+
 static bool dp_inline_build_cases(const char *root, const char *cache)
 {
     char canonical[PATH_MAX];
-    struct zcl_devloop_hotswap_build_receipt disk = {0}, same = {0};
+    struct zcl_devloop_hotswap_build_receipt disk = {0}, same = {0},
+                                               other = {0};
     struct dp_env_scope cache_env = {0}, proc_env = {0};
     const char *failed = NULL;
     if (!dp_env_scope_set(&cache_env, "ZCL_DEV_ARTIFACT_CACHE", cache) ||
@@ -4990,15 +5698,12 @@ static bool dp_inline_build_cases(const char *root, const char *cache)
         failed = "case_disk";
     else if (!dp_inline_case_same(canonical, &disk, &same))
         failed = "case_same";
-    else if (!dp_inline_case_changed(canonical, &same))
+    else if (!dp_inline_case_changed(canonical, &same, &other))
         failed = "case_changed";
-    /* Then an island owner, through its wrapper, both forms. */
-    else if (!dp_inline_island_cases(canonical))
-        failed = "island";
-    else if (!dp_inline_refusal_cases(canonical))
-        failed = "refusals";
-    else if (!dp_probe_select_inline())
-        failed = "select";
+    /* Then edits over the checkout's bytes reach the changed build itself,
+     * and the rest follows. */
+    else
+        failed = dp_inline_tail_cases(canonical, &other);
     if (failed)
         fprintf(stderr, "dev_platform: hotswap inline build step '%s' failed\n",
                 failed);
@@ -5077,10 +5782,62 @@ static char *dp_probe_doc_with_source(size_t n)
     return doc;
 }
 
+/* A probe document whose edits are `n` objects of a find and a replace. */
+static char *dp_probe_doc_with_edits(size_t n)
+{
+    static const char item[] = "{\"find\":\"a\",\"replace\":\"b\"}";
+    char *doc = zcl_malloc(n * (sizeof(item) + 1) + 64,
+                           "dev_platform.edits.gate");
+    if (!doc)
+        return NULL;
+    size_t at = (size_t)snprintf(doc, 64, "{\"source_tu\":\"a.c\",\"edits\":[");
+    for (size_t i = 0; i < n; i++) {
+        if (i)
+            doc[at++] = ',';
+        memcpy(doc + at, item, sizeof(item) - 1);
+        at += sizeof(item) - 1;
+    }
+    memcpy(doc + at, "]}", 3);
+    return doc;
+}
+
+/* The frame the registry gives the probe leaf, totalled key by key the way
+ * command_registry_input_budget.c documents it: braces and NUL, then each
+ * key's name, quotes, colon and comma, and its value's bound — the
+ * registry's string max, or for edits 32 objects of the header's bounds
+ * charged six escape bytes each plus the per-object overhead. Held exact by
+ * the gate, so the kernel's mirror of the edits bounds cannot drift from
+ * tools/command/source_edits.h in either direction. */
+static size_t dp_probe_budget_want(const struct zcl_command_spec *probe)
+{
+    size_t want = 3;
+    const char *csv = probe->input_keys;
+    while (csv && *csv) {
+        const char *end = strchr(csv, ',');
+        size_t len = end ? (size_t)(end - csv) : strlen(csv);
+        char key[32];
+        size_t value = 2u + ZCL_COMMAND_INPUT_STR_MAX;
+        if (len < sizeof(key)) {
+            memcpy(key, csv, len);
+            key[len] = 0;
+            value = 2u + zcl_command_registry_input_str_max(key);
+        }
+        if (len == 5 && memcmp(csv, "edits", 5) == 0)
+            value = 2u + SOURCE_EDITS_MAX_ITEMS *
+                    (6u * (SOURCE_EDIT_FIND_MAX + SOURCE_EDIT_REPLACE_MAX) +
+                     64u);
+        want += len + 4u + value;
+        if (!end)
+            break;
+        csv = end + 1;
+    }
+    return want;
+}
+
 static int test_hotswap_inline_registry_gate(void)
 {
     int failures = 0;
-    TEST("dev platform: the registry admits source to dev.hotswap.probe at exactly LAB_SRC_MAX and refuses the rest before any handler") {
+    TEST("dev platform: the registry admits source to dev.hotswap.probe at exactly LAB_SRC_MAX and edits as 1..32 objects, and refuses the rest before any handler") {
         const struct zcl_command_registry *reg = zcl_command_catalog();
         const struct zcl_command_spec *probe =
             zcl_command_registry_find(reg, "dev.hotswap.probe", NULL);
@@ -5118,6 +5875,41 @@ static int test_hotswap_inline_registry_gate(void)
             ASSERT(dp_probe_input_refused(doc, "over its"));
             free(doc);
         }
+        /* edits: a key of the probe alone. The registry checks the array
+         * and its count (1..32 objects) and no more: each object's find,
+         * replace and line are the handler's to refuse, naming the edit. */
+        ASSERT(dp_key_allowed(probe, "edits"));
+        ASSERT(!dp_key_allowed(apply, "edits"));
+        ASSERT(dp_probe_input_refused(
+            "{\"edits\":\"x\",\"source_tu\":\"a.c\"}",
+            "invalid type or range for input key 'edits'"));
+        ASSERT(dp_probe_input_refused(
+            "{\"edits\":[1],\"source_tu\":\"a.c\"}",
+            "invalid type or range for input key 'edits'"));
+        ASSERT(dp_probe_input_refused(
+            "{\"edits\":[],\"source_tu\":\"a.c\"}",
+            "invalid type or range for input key 'edits'"));
+        char *edits = dp_probe_doc_with_edits(SOURCE_EDITS_MAX_ITEMS);
+        ASSERT(edits != NULL);
+        if (edits) {
+            json_init(&input);
+            ASSERT(json_read(&input, edits, strlen(edits)));
+            ASSERT(zcl_command_registry_input_validate(probe, &input, why,
+                                                        sizeof(why)));
+            json_free(&input);
+            free(edits);
+        }
+        edits = dp_probe_doc_with_edits(SOURCE_EDITS_MAX_ITEMS + 1);
+        ASSERT(edits != NULL);
+        if (edits) {
+            ASSERT(dp_probe_input_refused(
+                edits, "invalid type or range for input key 'edits'"));
+            free(edits);
+        }
+        /* And the leaf's frame is exactly the key-by-key total: the edits
+         * mirror in the kernel is these header numbers, no more, no less. */
+        ASSERT_EQ(zcl_command_registry_input_budget_bytes(probe),
+                  dp_probe_budget_want(probe));
         PASS();
     } _test_next:;
     return failures;

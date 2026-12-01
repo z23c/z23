@@ -560,13 +560,17 @@ ZCL_COMMAND_DEV_READ(
     "for one swappable source (source_tu) this command first builds, then "
     "probes; give exactly one. With source, the build compiles those "
     "replacement bytes for source_tu instead of the checkout's, without "
-    "writing them to disk. Runs in this CLI's own throwaway process; "
+    "writing them to disk; with edits instead, the checkout's bytes changed "
+    "by {find, replace, line?} edits applied in order, each find exactly "
+    "once (on its line, when given), built the same way. "
+    "Runs in this CLI's own throwaway process; "
     "proves a swap WOULD work but commits nothing to the resident node. A "
     "failed build is refused at stage build with the compiler output and its "
-    "diagnostics as rows.", 0,
-    "hotswap,probe,precommit,leaves,generation,build,source,inline",
+    "diagnostics as rows, each with the line it names; a refused edit, at "
+    "stage edits naming the edit and the lines its find occurs on.", 0,
+    "hotswap,probe,precommit,leaves,generation,build,source,inline,edits",
     "zcl.dev_hotswap_input.v1",
-    "zcl.dev_hotswap.v1", "so_path,probe_leaf,source_tu,source", "",
+    "zcl.dev_hotswap.v1", "so_path,probe_leaf,source_tu,source,edits", "",
     "z23-dev dev hotswap probe --input='{\"source_tu\":"
     "\"contexts/commons/services/src/zcode_passport_view_service.c\"}'",
     ZCL_COMMAND_SCOPE_DEV_LANE, ZCL_COMMAND_AUTH_OWNER,

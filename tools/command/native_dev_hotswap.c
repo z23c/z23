@@ -21,8 +21,10 @@
 
 #define _GNU_SOURCE
 #include "command/compiler_diag.h"
+#include "command/lab.h"
 #include "command/native_dev_hotswap.h"
 #include "command/native_command.h"
+#include "command/source_edits.h"
 
 #include "base/hex.h"
 #include "crypto/sha256.h"
@@ -54,6 +56,7 @@
 #include "rpc/server.h"
 #include "util/safe_alloc.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -521,27 +524,65 @@ static const char *hotswap_member_refusal(const char *source_tu, char *out,
         return NULL;
     (void)snprintf(out, cap,
                    "send %s as source_tu: %s is built through that "
-                   "owner; source stands in for source_tu itself",
+                   "owner; source and edits stand in for source_tu itself",
                    owner, source_tu);
     return out;
 }
 
+/* What an edit document breaks, or NULL when it rides as it should: edits
+ * change the bytes of source_tu, beside it and alone (source is the whole
+ * of those bytes, edits the change). Checked before the rule above so an
+ * edits document never reads as so_path's. */
+static const char *hotswap_edits_shape_refusal(bool have_so, bool have_tu,
+                                               bool have_src, bool have_edits)
+{
+    if (!have_edits)
+        return NULL;
+    if (!have_tu || have_so)
+        return "edits change the bytes of source_tu; give source_tu with "
+               "them, not so_path";
+    if (have_src)
+        return "send source or edits, not both: edits compose the bytes "
+               "that source would replace";
+    return NULL;
+}
+
+/* Why an edit document is not an array of {find, replace[, line]} in bound,
+ * in the words of its bounds. */
+static void edits_shape_why(const struct source_edits_refusal *refusal,
+                            char *out, size_t cap)
+{
+    if (refusal->index == SIZE_MAX)
+        (void)snprintf(out, cap,
+                       "edits must be an array of 1 to %d objects of find and "
+                       "replace",
+                       SOURCE_EDITS_MAX_ITEMS);
+    else
+        (void)snprintf(out, cap,
+                       "edits[%zu]: find (non-empty string, at most %d bytes) "
+                       "and replace (string, at most %d bytes) are required; "
+                       "line (1-based) is optional; nothing else",
+                       refusal->index, SOURCE_EDIT_FIND_MAX,
+                       SOURCE_EDIT_REPLACE_MAX);
+}
+
 /* `dev hotswap probe` takes exactly one of two inputs: an absolute module
  * path (the form that always existed) or a repo-relative source the resident
- * builder compiles first.  `source` is replacement bytes for that source and
- * is meaningful only beside source_tu.  The selection and the build half
- * carry no dlopen, so the test binary exercises them; only the probe itself
- * is dev-only. */
+ * builder compiles first.  `source` is replacement bytes for that source,
+ * `edits` the change to its bytes, and either is meaningful only beside
+ * source_tu.  The selection and the build half carry no dlopen, so the test
+ * binary exercises them; only the probe itself is dev-only. */
 bool zcl_native_hotswap_probe_select(const struct json_value *input,
                                      const char **so_path,
                                      const char **source_tu,
                                      const char **source,
+                                     const struct json_value **edits,
                                      struct zcl_command_reply *reply)
 {
     /* json_get_str() reads a missing key as "", so presence is the key. */
     const char *bad_key = hotswap_probe_bad_key(input);
+    char why[224];
     if (bad_key) {
-        char why[96];
         (void)snprintf(why, sizeof(why),
                        "%s must be a non-empty string when given", bad_key);
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
@@ -552,14 +593,24 @@ bool zcl_native_hotswap_probe_select(const struct json_value *input,
     bool have_so = json_get(input, "so_path") != NULL;
     bool have_tu = json_get(input, "source_tu") != NULL;
     bool have_src = json_get(input, "source") != NULL;
+    *edits = json_get(input, "edits");
+    bool have_edits = *edits != NULL;
     *so_path = have_so ? json_get_str(json_get(input, "so_path")) : NULL;
     *source_tu = have_tu ? json_get_str(json_get(input, "source_tu")) : NULL;
     *source = have_src ? json_get_str(json_get(input, "source")) : NULL;
-    const char *refusal =
-        hotswap_probe_shape_refusal(have_so, have_tu, have_src, *so_path);
+    const char *refusal = hotswap_edits_shape_refusal(have_so, have_tu,
+                                                      have_src, have_edits);
+    if (!refusal)
+        refusal = hotswap_probe_shape_refusal(have_so, have_tu, have_src,
+                                              *so_path);
     char stood[640];
-    if (!refusal && have_src)
+    if (!refusal && (have_src || have_edits))
         refusal = hotswap_member_refusal(*source_tu, stood, sizeof(stood));
+    struct source_edits_refusal shape;
+    if (!refusal && have_edits && !source_edits_shape_ok(*edits, &shape)) {
+        edits_shape_why(&shape, why, sizeof(why));
+        refusal = why;
+    }
     if (!refusal)
         return true;
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
@@ -625,109 +676,347 @@ static void build_output_name_source(char *out, const char *source_tu,
     compiler_diag_rename(out, copy, source_tu);
 }
 
+/* The bytes the facts may take in `object` beside what it holds already:
+ * the failed reply's contract less the envelope's fixed parts. The contract
+ * is the registry's for a failed reply: ZCL_COMMAND_ERROR_BUDGET, or the
+ * caller's smaller budget_bytes (0 for the default). The fixed parts are the
+ * error block's own strings, measured as the writer will emit them (empty
+ * ones included at the defaults the envelope gives them), plus
+ * BUILD_ENVELOPE_RESERVE for all the rest. Read after the error block is
+ * set. */
+static size_t build_facts_cap(const struct zcl_command_reply *reply,
+                              size_t budget_bytes)
+{
+    const struct zcl_command_error *e = &reply->error;
+    const char *const fields[] = {
+        e->code, e->code, e->message, e->phase,
+        e->current_state[0] ? e->current_state : "REQUEST_FAILED",
+        e->next_action[0] ? e->next_action : "follow the first next command",
+        e->evidence, e->failure_id,
+    };
+    size_t contract =
+        budget_bytes > 0 && budget_bytes < ZCL_COMMAND_ERROR_BUDGET
+            ? budget_bytes
+            : ZCL_COMMAND_ERROR_BUDGET;
+    size_t reserve = BUILD_ENVELOPE_RESERVE;
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        struct json_value v;
+        json_init(&v);
+        json_set_str(&v, fields[i]);
+        if (v.type == JSON_STR)
+            reserve += json_write(&v, NULL, 0);
+        json_free(&v);
+    }
+    return reserve + 50u < contract ? contract - reserve - 50u : 0u;
+}
+
 /* The compiler's diagnostics as rows an agent looks up instead of parsing
  * the prose: the lab receipt's {line, col, severity, message} with the file,
- * from the same named output that is reported, so the two agree. The first
- * HOTSWAP_DIAG_MAX; the rest stay in build_output. */
-#define HOTSWAP_DIAG_MAX 16u
+ * from the same named output that is reported, so the two agree. The rows
+ * are the diagnostics that fit the refused reply's budget, in the
+ * compiler's order; every later one is counted in diagnostics_elided and
+ * stays in the build output as far as it is kept.
+ *
+ * The keys around the rows and the output, serialized:
+ * `,"build_output_truncated":false`, `,"build_output":""`,
+ * `,"diagnostics":` and `,"diagnostics_elided":` with three digits. */
+#define BUILD_FACTS_FIXED 96u
 
 struct build_diag_sink {
     struct json_value *rows;
-    size_t taken;
+    size_t budget;         /* bytes the rows may still take, commas in */
+    size_t elided;         /* diagnostics offered and not taken */
+    bool failed;           /* a row could not be pushed */
+    const char *text;      /* what the build compiled, for line_text */
+    size_t text_len;
+    const char *source_tu; /* the file whose lines the text holds */
 };
 
+/* The compiled line a diagnostic of source_tu names, when it can be given
+ * whole: its length, else 0. The wrapper's rows carry none: their lines are
+ * not the source's. */
+static size_t build_diag_line_text(const struct build_diag_sink *sink,
+                                   const struct compiler_diag *d,
+                                   char line[COMPILER_DIAG_LINE])
+{
+    if (!sink->text || d->line < 1 || strcmp(d->file, sink->source_tu) != 0)
+        return 0;
+    return compiler_diag_line_text(sink->text, sink->text_len, (size_t)d->line,
+                                   line);
+}
+
+/* One diagnostic as a row, with the line it names when the bytes are at
+ * hand: its serialized size, 0 when it could not be built. */
+static size_t build_diag_row(struct json_value *row,
+                             const struct compiler_diag *d,
+                             const char *line, size_t line_len)
+{
+    json_init(row);
+    json_set_object(row);
+    bool ok = json_push_kv_str(row, "file", d->file) &&
+              json_push_kv_int(row, "line", d->line) &&
+              json_push_kv_int(row, "col", d->col) &&
+              json_push_kv_str(row, "severity", d->severity) &&
+              json_push_kv_str(row, "message", d->message) &&
+              (line_len == 0 || json_push_kv_str(row, "line_text", line));
+    return ok ? json_write(row, NULL, 0) : 0;
+}
+
+/* Takes each diagnostic in turn while its row, the comma that joins it
+ * included, fits the budget, and counts every other one elided. The line is
+ * what an agent sends back as find, so a row keeps its line or is not
+ * taken. The scan is never stopped, so the count is exact; a row that
+ * cannot be built or pushed fails it rather than passing as elided. */
 static bool build_diag_take(void *ctx, const struct compiler_diag *d)
 {
     struct build_diag_sink *sink = ctx;
-    if (sink->taken == HOTSWAP_DIAG_MAX)
-        return false;
+    char line[COMPILER_DIAG_LINE];
+    size_t line_len = build_diag_line_text(sink, d, line);
     struct json_value row;
-    json_init(&row);
-    json_set_object(&row);
-    bool ok = json_push_kv_str(&row, "file", d->file) &&
-              json_push_kv_int(&row, "line", d->line) &&
-              json_push_kv_int(&row, "col", d->col) &&
-              json_push_kv_str(&row, "severity", d->severity) &&
-              json_push_kv_str(&row, "message", d->message) &&
-              json_push_back(sink->rows, &row);
+    size_t need = build_diag_row(&row, d, line, line_len);
+    bool fits = need && need + 1u <= sink->budget;
+    bool pushed = fits && json_push_back(sink->rows, &row);
     json_free(&row);
-    if (ok)
-        sink->taken++;
-    return ok;
+    if (pushed)
+        sink->budget -= need + 1u;
+    else if (!need || fits)
+        sink->failed = true;
+    else
+        sink->elided++;
+    return true;
 }
 
-static bool build_diagnostics_push(struct json_value *object,
-                                   const char *output)
+/* The diagnostics of `output` as rows under `budget`, and how many were
+ * elided; false when a row could not be pushed. */
+static bool build_diag_rows(struct json_value *rows, size_t *elided,
+                            const char *output, const char *text,
+                            size_t text_len, const char *source_tu,
+                            size_t budget)
 {
-    struct json_value rows;
-    json_init(&rows);
-    json_set_array(&rows);
-    struct build_diag_sink sink = {&rows, 0};
+    json_init(rows);
+    json_set_array(rows);
+    struct build_diag_sink sink = {rows, budget, 0, false, text, text_len,
+                                   source_tu};
     (void)compiler_diag_scan(output, build_diag_take, &sink);
-    bool ok = json_push_kv(object, "diagnostics", &rows);
-    json_free(&rows);
+    *elided = sink.elided;
+    return !sink.failed;
+}
+
+/* What the build_output key and its comma take beside the value. */
+#define BUILD_OUTPUT_KEY_ROOM (sizeof(",\"build_output\":") - 1u)
+
+/* The longest prefix of `output` whose JSON string form under the key
+ * build_output, comma included, takes at most `room` bytes, ending at a line
+ * end when the prefix ends inside a line. Measured through the writer
+ * itself, so the bytes it escapes are counted as the envelope counts them. */
+static size_t build_output_fit(char *output, size_t room)
+{
+    struct json_value v;
+    size_t len = strlen(output), lo = 0, hi = len;
+    json_init(&v);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo + 1) / 2;
+        char saved = output[mid];
+        output[mid] = '\0';
+        json_set_str(&v, output);
+        size_t need = json_write(&v, NULL, 0);
+        output[mid] = saved;
+        if (need + BUILD_OUTPUT_KEY_ROOM <= room)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    json_free(&v);
+    for (size_t i = lo; lo < len && i > 0; i--) {
+        if (output[i - 1] == '\n') {
+            lo = i;
+            break;
+        }
+    }
+    /* A cut inside a multi-byte character would put a broken one on the
+     * wire, and a strict reader would hold none of the reply: back up to
+     * the character's start (output is well-formed as a whole). */
+    while (lo > 0 && lo < len && !zutf8_validate_n(output, lo))
+        lo--;
+    return lo;
+}
+
+/* The compiler's words under their key, clipped to what `room` bytes of the
+ * facts leave, with the clip stated beside them. */
+static bool build_output_push(struct json_value *object, char *output,
+                              const struct zcl_devloop_process_result *process,
+                              size_t room)
+{
+    size_t len = strlen(output);
+    size_t keep = build_output_fit(output, room);
+    char saved = output[keep];
+    output[keep] = '\0';
+    bool ok = json_push_kv_bool(object, "build_output_truncated",
+                                process->output_truncated ||
+                                    process->output_len > HOTSWAP_BUILD_OUTPUT_KEEP ||
+                                    keep < len) &&
+              json_push_kv_str(object, "build_output", output);
+    output[keep] = saved;
     return ok;
 }
 
-/* What a build refusal states, in one shape: pushed flat on the reply's data
- * (the handler-level contract) and once more as failure_facts, the only
- * part of a refused reply the result envelope exports. */
+/* The compiler's first lines past HOTSWAP_OUTPUT_FLOOR bytes: the least the
+ * output keeps, as whole lines, when the compiler wrote that much (else all
+ * it wrote). */
+static size_t build_output_floor_len(const char *output)
+{
+    size_t len = strlen(output);
+    if (len <= HOTSWAP_OUTPUT_FLOOR)
+        return len;
+    const char *nl = memchr(output + HOTSWAP_OUTPUT_FLOOR, '\n',
+                            len - HOTSWAP_OUTPUT_FLOOR);
+    return nl ? (size_t)(nl - output) + 1u : len;
+}
+
+/* What those lines cost the facts as the writer emits them, key and comma
+ * included and their bytes escaped: reserved before any row is taken, so
+ * the output, cut back to a line end, keeps them. `output` is left as it
+ * was. */
+static size_t build_output_floor_room(char *output)
+{
+    size_t keep = build_output_floor_len(output);
+    char saved = output[keep];
+    struct json_value v;
+    output[keep] = '\0';
+    json_init(&v);
+    json_set_str(&v, output);
+    size_t room = BUILD_OUTPUT_KEY_ROOM + json_write(&v, NULL, 0);
+    json_free(&v);
+    output[keep] = saved;
+    return room;
+}
+
+/* The rows under their key, and how many diagnostics they leave out. */
+static bool build_rows_push(struct json_value *object, struct json_value *rows,
+                            size_t elided)
+{
+    return json_push_kv(object, "diagnostics", rows) &&
+           (elided == 0 ||
+            json_push_kv_int(object, "diagnostics_elided", (int64_t)elided));
+}
+
+/* What a build refusal states, in one shape, composed to fit `cap` bytes
+ * serialized: the scalars, then the rows while they fit — the part an agent
+ * acts on — and the output clipped to what is left, never less than
+ * HOTSWAP_OUTPUT_FLOOR in whole lines whenever the compiler wrote that much
+ * (build_output_floor_room reserves them before any row). Both clips are
+ * stated:
+ * diagnostics_elided and build_output_truncated. `output` is the compiler's
+ * words as reported, named for the source, and is left as it was. */
 static bool build_facts_push(struct json_value *object, const char *built_from,
-                             const char *source_sha256, const char *output,
-                             const struct zcl_devloop_process_result *process)
+                             const char *source_sha256, char *output,
+                             const struct zcl_devloop_process_result *process,
+                             const char *text, size_t text_len,
+                             const char *source_tu, size_t cap)
 {
     bool ok = json_push_kv_str(object, "stage", "build") &&
               json_push_kv_str(object, "built_from", built_from);
     if (ok && source_sha256)
         ok = json_push_kv_str(object, "source_sha256", source_sha256);
-    return ok &&
-           json_push_kv_int(object, "build_exit_code",
-                            (int64_t)process->exit_code) &&
-           json_push_kv_bool(object, "build_output_truncated",
-                             process->output_truncated ||
-                             process->output_len > HOTSWAP_BUILD_OUTPUT_KEEP) &&
-           json_push_kv_str(object, "build_output", output) &&
-           build_diagnostics_push(object, output);
+    ok = ok && json_push_kv_int(object, "build_exit_code",
+                                (int64_t)process->exit_code);
+    size_t used = ok ? json_write(object, NULL, 0) : 0;
+    /* The output's floor is reserved first, as whole lines; the rows are
+     * taken only from what it leaves. */
+    size_t floor_room = ok ? build_output_floor_room(output) : 0u;
+    size_t rows_budget =
+        cap > used + BUILD_FACTS_FIXED + floor_room
+            ? cap - used - BUILD_FACTS_FIXED - floor_room
+            : 0;
+    struct json_value rows;
+    size_t elided = 0;
+    json_init(&rows);
+    ok = ok && build_diag_rows(&rows, &elided, output, text, text_len,
+                               source_tu, rows_budget);
+    size_t have = used + BUILD_FACTS_FIXED +
+                  (ok ? json_write(&rows, NULL, 0) : 0);
+    ok = ok && build_output_push(object, output, process,
+                                 cap > have ? cap - have : 0) &&
+         build_rows_push(object, &rows, elided);
+    json_free(&rows);
+    /* The arithmetic above is exact, or the facts are not attached. */
+    return ok && json_write(object, NULL, 0) <= cap;
 }
 
-static void build_refusal_reply(struct zcl_command_reply *reply,
-                                const char *source_tu,
-                                const char *built_from,
-                                const char *source_sha256, const char *why,
-                                const struct zcl_devloop_process_result *process)
+void zcl_native_hotswap_build_refusal_reply(struct zcl_command_reply *reply,
+                                            const char *source_tu,
+                                            const char *built_from,
+                                            const char *source_sha256,
+                                            const char *why,
+                                            const struct zcl_devloop_process_result *process,
+                                            const char *text, size_t text_len,
+                                            size_t budget_bytes)
 {
     char output[HOTSWAP_BUILD_OUTPUT_KEEP + 1];
     build_output_text(process, output, sizeof(output));
     build_output_name_source(output, source_tu, source_sha256);
-    json_free(&reply->data);
-    json_init(&reply->data);
-    json_set_object(&reply->data);
-    json_push_kv_bool(&reply->data, "ok", false);
-    struct json_value facts;
-    json_init(&facts);
-    json_set_object(&facts);
-    bool ok = build_facts_push(&reply->data, built_from, source_sha256, output,
-                               process) &&
-              build_facts_push(&facts, built_from, source_sha256, output,
-                               process) &&
-              json_push_kv(&reply->data, "failure_facts", &facts);
-    json_free(&facts);
-    if (!ok)
-        fprintf(stderr, "dev.hotswap: could not attach build refusal facts\n");
+    /* The error block first: the facts' budget is measured from its fields. */
     zcl_command_reply_fail(
         reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
         "HOTSWAP_REFUSED", "build", false, false,
         why[0] ? why : "hot-swap build failed", built_from);
+    json_free(&reply->data);
+    json_init(&reply->data);
+    json_set_object(&reply->data);
+    struct json_value facts;
+    json_init(&facts);
+    json_set_object(&facts);
+    bool ok = build_facts_push(&facts, built_from, source_sha256, output,
+                               process, text, text_len, source_tu,
+                               build_facts_cap(reply, budget_bytes));
+    /* Flat on the data (the handler-level contract), then once more as
+     * failure_facts, the only part of a refused reply the result envelope
+     * exports: the same rows and the same output, by construction. */
+    ok = ok && json_push_kv_bool(&reply->data, "ok", false);
+    for (size_t i = 0; ok && i < facts.num_children; i++)
+        ok = json_push_kv(&reply->data, facts.keys[i], &facts.children[i]);
+    ok = ok && json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+    if (!ok)
+        fprintf(stderr, "dev.hotswap: could not attach build refusal facts\n");
+}
+
+/* The bytes of `source_tu` under `root`, NUL-terminated and at most
+ * LAB_SRC_MAX long (`*len` their count), or NULL when they cannot be read
+ * whole within that bound. */
+static char *hotswap_source_slurp(const char *root, const char *source_tu,
+                                  size_t *len)
+{
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", root, source_tu);
+    if (n < 0 || n >= (int)sizeof(path))
+        return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    char *text = zcl_malloc(LAB_SRC_MAX + 1, "dev.hotswap.source");
+    size_t got = text ? fread(text, 1, LAB_SRC_MAX + 1, f) : 0;
+    bool ok = text && got <= LAB_SRC_MAX && !ferror(f);
+    fclose(f);
+    if (!ok) {
+        free(text);
+        return NULL;
+    }
+    text[got] = '\0';
+    *len = got;
+    return text;
 }
 
 /* Build one source under `root` into a module and fill `receipt`: from the
  * checkout, or from `source` when given.  On failure the reply is a typed
- * refusal at stage `build` carrying the builder's reason and the child's
- * captured output; nothing is published. */
-bool zcl_native_hotswap_build_source(
+ * refusal at stage `build` carrying the builder's reason, the child's
+ * captured output and its diagnostics as rows (each with the line it names,
+ * when those bytes are at hand); nothing is published. `budget_bytes` is
+ * the reply's contract as the caller was given it (0 for the default). */
+bool zcl_native_hotswap_build_source_within(
     const char *root, const char *source_tu, const char *source,
     struct zcl_devloop_hotswap_build_receipt *receipt,
-    struct zcl_command_reply *reply)
+    struct zcl_command_reply *reply, size_t budget_bytes)
 {
     struct zcl_devloop_process_result process = {0};
     char why[256];
@@ -740,13 +1029,230 @@ bool zcl_native_hotswap_build_source(
                                         why, sizeof(why));
     if (built)
         return true;
-    build_refusal_reply(reply, source_tu,
-                        hotswap_built_from(source_tu, source),
-                        source && receipt->source_sha256[0]
-                            ? receipt->source_sha256
-                            : NULL,
-                        why, &process);
+    /* For the line_text of the rows: the bytes are the inline source's, or
+     * the checkout's, read again for the refusal. */
+    size_t text_len = source ? strlen(source) : 0;
+    char *slurped = source ? NULL : hotswap_source_slurp(root, source_tu,
+                                                          &text_len);
+    const char *text = source ? source : slurped;
+    zcl_native_hotswap_build_refusal_reply(reply, source_tu,
+                                           hotswap_built_from(source_tu, source),
+                                           source && receipt->source_sha256[0]
+                                               ? receipt->source_sha256
+                                               : NULL,
+                                           why, &process, text, text ? text_len : 0,
+                                           budget_bytes);
+    free(slurped);
     return false;
+}
+
+bool zcl_native_hotswap_build_source(
+    const char *root, const char *source_tu, const char *source,
+    struct zcl_devloop_hotswap_build_receipt *receipt,
+    struct zcl_command_reply *reply)
+{
+    return zcl_native_hotswap_build_source_within(root, source_tu, source,
+                                                   receipt, reply, 0);
+}
+
+static void hotswap_sha256_hex(const char *text, size_t len, char out[65])
+{
+    struct sha256_ctx ctx;
+    unsigned char digest[SHA256_OUTPUT_SIZE];
+    sha256_init(&ctx);
+    sha256_write(&ctx, (const unsigned char *)text, len);
+    sha256_finalize(&ctx, digest);
+    zcl_hex_encode(digest, sizeof(digest), out);
+}
+
+static const char *edits_reason(const struct source_edits_refusal *r)
+{
+    switch (r->status) {
+    case SOURCE_EDITS_ABSENT: return "absent";
+    case SOURCE_EDITS_AMBIGUOUS: return "ambiguous";
+    case SOURCE_EDITS_DRIFT: return "drift";
+    case SOURCE_EDITS_TOO_LARGE: return "too_large";
+    default: return "shape";
+    }
+}
+
+/* The first lines an ambiguous find occurs on, as "12, 340, ..." when
+ * occurrences fall on lines past those named. */
+static void edits_lines_text(const struct source_edits_refusal *r,
+                             char *out, size_t cap)
+{
+    size_t used = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < r->num_lines && used < cap; i++) {
+        int n = snprintf(out + used, cap - used, "%s%zu", i ? ", " : "",
+                         r->lines[i]);
+        if (n < 0 || (size_t)n >= cap - used)
+            break;
+        used += (size_t)n;
+    }
+    if (r->more_lines && used < cap)
+        (void)snprintf(out + used, cap - used, ", ...");
+}
+
+/* The refusal's sentence: the edit leads, then what it needs to be sent
+ * again; the reply's message is bounded, so the path comes last. */
+static void edits_refusal_why(char *out, size_t cap,
+                              const struct source_edits_refusal *r,
+                              const char *source_tu)
+{
+    char lines[96];
+    switch (r->status) {
+    case SOURCE_EDITS_ABSENT:
+        (void)snprintf(out, cap,
+                       "edits[%zu]: find occurs nowhere in %s; send the text "
+                       "as it stands",
+                       r->index, source_tu);
+        break;
+    case SOURCE_EDITS_AMBIGUOUS:
+        edits_lines_text(r, lines, sizeof(lines));
+        if (r->anchor)
+            (void)snprintf(out, cap,
+                           "edits[%zu]: find occurs %zu times on line %zu; "
+                           "send more of that line",
+                           r->index, r->occurrences, r->anchor);
+        else
+            (void)snprintf(out, cap,
+                           "edits[%zu]: find occurs %zu times (lines %s); add "
+                           "a neighbouring line until it is unique, or send "
+                           "line",
+                           r->index, r->occurrences, lines);
+        break;
+    case SOURCE_EDITS_DRIFT:
+        edits_lines_text(r, lines, sizeof(lines));
+        if (r->occurrences == 1)
+            (void)snprintf(out, cap,
+                           "edits[%zu]: find is not on line %zu but on line "
+                           "%s; send line %s",
+                           r->index, r->anchor, lines, lines);
+        else
+            (void)snprintf(out, cap,
+                           "edits[%zu]: find is not on line %zu but on lines "
+                           "%s (%zu times); send one of those as line",
+                           r->index, r->anchor, lines, r->occurrences);
+        break;
+    case SOURCE_EDITS_TOO_LARGE:
+        (void)snprintf(out, cap,
+                       "edits[%zu]: replace would grow %s past %d bytes",
+                       r->index, source_tu, LAB_SRC_MAX);
+        break;
+    default:
+        edits_shape_why(r, out, cap);
+        break;
+    }
+}
+
+/* `lines`: the first lines the find occurs on, as an array of ints. */
+static bool edits_lines_push(struct json_value *object,
+                             const struct source_edits_refusal *r)
+{
+    struct json_value lines;
+    bool ok = true;
+    json_init(&lines);
+    json_set_array(&lines);
+    for (size_t i = 0; ok && i < r->num_lines; i++) {
+        struct json_value line;
+        json_init(&line);
+        json_set_int(&line, (int64_t)r->lines[i]);
+        ok = json_push_back(&lines, &line);
+    }
+    ok = ok && json_push_kv(object, "lines", &lines);
+    json_free(&lines);
+    return ok;
+}
+
+static bool edits_facts_push(struct json_value *object, const char *source_tu,
+                             const char *base_sha256,
+                             const struct source_edits_refusal *r)
+{
+    bool ok = json_push_kv_str(object, "stage", "edits") &&
+              json_push_kv_str(object, "source_tu", source_tu);
+    if (ok && base_sha256)
+        ok = json_push_kv_str(object, "base_sha256", base_sha256);
+    if (!ok || !r || r->index == SIZE_MAX)
+        return ok;
+    ok = json_push_kv_int(object, "edit", (int64_t)r->index) &&
+         json_push_kv_int(object, "occurrences", (int64_t)r->occurrences) &&
+         json_push_kv_str(object, "reason", edits_reason(r));
+    if (ok && r->anchor)
+        ok = json_push_kv_int(object, "line", (int64_t)r->anchor);
+    if (!ok || r->num_lines == 0)
+        return ok;
+    return edits_lines_push(object, r);
+}
+
+/* The edits stage's refusal, in one shape: the facts flat on the reply's
+ * data and once more as failure_facts. `base_sha256` names the bytes the
+ * finds were looked for in, when they were read. */
+static void edits_refusal_reply(struct zcl_command_reply *reply,
+                                const char *source_tu,
+                                const char *base_sha256,
+                                const struct source_edits_refusal *r,
+                                const char *why)
+{
+    json_free(&reply->data);
+    json_init(&reply->data);
+    json_set_object(&reply->data);
+    struct json_value facts;
+    json_init(&facts);
+    json_set_object(&facts);
+    bool ok = edits_facts_push(&reply->data, source_tu, base_sha256, r) &&
+              edits_facts_push(&facts, source_tu, base_sha256, r) &&
+              json_push_kv_bool(&reply->data, "ok", false) &&
+              json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&facts);
+    if (!ok)
+        fprintf(stderr, "dev.hotswap: could not attach edits refusal facts\n");
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+        ZCL_COMMAND_EXIT_INVALID, "HOTSWAP_BAD_INPUT", "edits", false, false,
+        why, source_tu);
+}
+
+/* Compose the bytes `edits` make of source_tu under `root`: the checkout's
+ * bytes, read whole, with the edits applied in place. On success `*text`
+ * holds them (the caller frees) and `*text_len` their length, exactly as if
+ * they had been sent as source; on failure the reply is the edits stage's
+ * refusal, nothing is built, and `*text` is NULL with `*text_len` 0. */
+bool zcl_native_hotswap_edits_compose_at(
+    const char *root, const char *source_tu, const struct json_value *edits,
+    char **text, size_t *text_len, struct zcl_command_reply *reply)
+{
+    struct source_edits_refusal refusal = {0};
+    char why[256];
+    /* Written once, on success: a refusal leaves nothing to free. */
+    *text = NULL;
+    *text_len = 0;
+    if (!source_edits_shape_ok(edits, &refusal)) {
+        edits_shape_why(&refusal, why, sizeof(why));
+        edits_refusal_reply(reply, source_tu, NULL, &refusal, why);
+        return false;
+    }
+    size_t len = 0;
+    char *bytes = hotswap_source_slurp(root, source_tu, &len);
+    if (!bytes) {
+        (void)snprintf(why, sizeof(why),
+                       "could not read %s whole, at most %d bytes, under the "
+                       "checkout",
+                       source_tu, LAB_SRC_MAX);
+        edits_refusal_reply(reply, source_tu, NULL, NULL, why);
+        return false;
+    }
+    char base_sha256[65];
+    hotswap_sha256_hex(bytes, len, base_sha256);
+    if (!source_edits_compose(bytes, len, bytes, LAB_SRC_MAX + 1, &len, edits,
+                              &refusal)) {
+        edits_refusal_why(why, sizeof(why), &refusal, source_tu);
+        edits_refusal_reply(reply, source_tu, base_sha256, &refusal, why);
+        free(bytes);
+        return false;
+    }
+    *text = bytes;
+    *text_len = len;
+    return true;
 }
 
 void zcl_native_hotswap_build_reply_attach(
@@ -1203,14 +1709,17 @@ static bool probe_source_service_unavailable(const char *source,
 /* Build one source under `root`, then probe the module it produced through
  * exactly the path the so_path form runs.  Nothing is published or activated;
  * the build's cost and identity ride along in the reply.  `source` is NULL
- * for the checkout's own bytes, else the replacement bytes for source_tu. */
+ * for the checkout's own bytes, else the replacement bytes for source_tu.
+ * `budget_bytes` is the reply's contract as the request was given it. */
 void zcl_native_hotswap_probe_source_at(const char *root, const char *source_tu,
                                         const char *source,
-                                        struct zcl_command_reply *reply)
+                                        struct zcl_command_reply *reply,
+                                        size_t budget_bytes)
 {
     struct zcl_devloop_hotswap_build_receipt receipt;
-    if (!zcl_native_hotswap_build_source(root, source_tu, source, &receipt,
-                                         reply))
+    if (!zcl_native_hotswap_build_source_within(root, source_tu, source,
+                                                 &receipt, reply,
+                                                 budget_bytes))
         return;
 #if defined(__APPLE__)
     if (!probe_source_service_unavailable(receipt.source_tu, reply))
@@ -1221,10 +1730,25 @@ void zcl_native_hotswap_probe_source_at(const char *root, const char *source_tu,
     zcl_native_hotswap_build_reply_attach(reply, source_tu, source, &receipt);
 }
 
+/* That the bytes a reply reports on were composed from `n` edits: on the
+ * data flat and, when the reply is a refusal, in its failure_facts too. */
+static void edits_applied_mark(struct zcl_command_reply *reply, size_t n)
+{
+    if (!reply || reply->data.type != JSON_OBJ)
+        return;
+    (void)json_push_kv_int(&reply->data, "edits_applied", (int64_t)n);
+    for (size_t i = 0; i < reply->data.num_children; i++)
+        if (reply->data.keys[i] &&
+            strcmp(reply->data.keys[i], "failure_facts") == 0 &&
+            reply->data.children[i].type == JSON_OBJ)
+            (void)json_push_kv_int(&reply->data.children[i], "edits_applied",
+                                   (int64_t)n);
+}
+
 /* CLI `dev hotswap probe`: VERIFY-ONLY in this throwaway CLI process. dlopen +
  * ABI + self_test, never commits — the safest way to prove a swap would work.
  * Takes a module .so, or a source the resident builder compiles first, with
- * optional replacement bytes for that source. */
+ * optional replacement bytes for that source or the edits that make them. */
 void zcl_native_handle_dev_hotswap_probe(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
@@ -1232,12 +1756,29 @@ void zcl_native_handle_dev_hotswap_probe(
      * node_rpc_client_datadir() below returns the CLI-resolved dev datadir. */
     zcl_native_bridge_ensure_rpc();
     const char *so_path, *source_tu, *source;
+    const struct json_value *edits = NULL;
     if (!zcl_native_hotswap_probe_select(request->input, &so_path, &source_tu,
-                                         &source, reply))
+                                         &source, &edits, reply))
         return;
+    const char *root = zcl_native_source_root(request);
+    if (edits) {
+        /* The composed bytes take the inline path: the same digest, cache
+         * entry and reply as if they had been sent as source. */
+        char *composed = NULL;
+        size_t composed_len = 0;
+        if (!zcl_native_hotswap_edits_compose_at(root, source_tu, edits,
+                                                 &composed, &composed_len,
+                                                 reply))
+            return;
+        zcl_native_hotswap_probe_source_at(root, source_tu, composed, reply,
+                                            request->budget_bytes);
+        free(composed);
+        edits_applied_mark(reply, edits->num_children);
+        return;
+    }
     if (source_tu)
-        zcl_native_hotswap_probe_source_at(zcl_native_source_root(request),
-                                            source_tu, source, reply);
+        zcl_native_hotswap_probe_source_at(root, source_tu, source, reply,
+                                            request->budget_bytes);
     else
         probe_module_path(so_path, reply);
 }

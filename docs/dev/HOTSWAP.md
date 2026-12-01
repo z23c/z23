@@ -683,10 +683,18 @@ z23-dev dev hotswap probe --input='{
   `source_sha256`, `build_exit_code`, `build_output` and `diagnostics`: the
   compiler's own words, bounded and stripped of terminal control bytes, with
   the copy's path written back as `source_tu`, so the next edit starts from
-  the real diagnostic and opens the real file; and one row per compiler
-  diagnostic, `{file, line, col, severity, message}` — the lab receipt's row
-  with the file, parsed from those same words, the first sixteen — so a
-  retry is a lookup, not a parse.
+  the real diagnostic and opens the real file; and the compiler's
+  diagnostics as rows, `{file, line, col, severity, message}`, parsed from
+  those same words, each with `line_text` for the unit itself (next
+  section) — so a retry is a lookup, not a parse. The whole refusal is
+  composed to fit the envelope a failed reply gets (3072 bytes, for every
+  command): rows are taken in the compiler's order while they leave the
+  output its first 256 bytes as whole lines, the rest are counted in `diagnostics_elided`,
+  and `build_output` keeps what is left, `build_output_truncated` saying
+  when that is less than the compiler wrote — a refusal too large to be
+  delivered would leave the agent with none of the compiler's words. A
+  smaller `--budget-bytes` lowers the contract the facts are composed to
+  the same way: fewer rows, the rest still counted, the refusal delivered.
 - Send a large unit over stdin: the kernel caps one argv string well below
   `LAB_SRC_MAX`, so a document near the bound goes in as
   `z23-dev dev hotswap probe --input=-` with the document on standard input.
@@ -698,6 +706,57 @@ z23-dev dev hotswap probe --input='{
 
 <!-- claim: symbol-present zcl_devloop_hotswap_build_inline tools/dev/devloop_hotswap_build.c # inline source build: bytes keyed by their digest and compiled as the owner TU under the build scratch -->
 <!-- claim: symbol-present zcl_native_hotswap_build_reply_attach tools/command/native_dev_hotswap.c # probe reply identity: built_from, source_sha256, artifact_path and next=dev.hotswap.apply -->
+
+#### Send only the change
+
+Send `edits` instead of `source` when most of the unit stays as the checkout
+has it: the probe composes them over the checkout's bytes, in order, and
+builds the result exactly as it builds `source` — the same digest, the same
+cache entry — without writing to the checkout:
+
+```sh
+z23-dev dev hotswap probe --input='{
+  "source_tu":"contexts/commons/services/src/zcode_c23_corpus_service.c",
+  "edits":[
+    {"find":"    return 3;","replace":"    return 4;"},
+    {"line":41,"find":"if (n > limit)","replace":"if (n >= limit)"}]}'
+```
+
+- Make each edit `{find, replace}` or `{line, find, replace}` and nothing
+  else: `find` a non-empty string of at most 4096 bytes; `replace` a string
+  of at most 16384 bytes, always present (`"replace":""` deletes; an edit
+  without it is refused); `line` an integer of at least 1. Send one to
+  thirty-two edits. The registry admits the array as that many objects and
+  answers `INVALID_INPUT` for a non-array, a non-object item or a count
+  outside the range, before any handler; the objects' own shape is the
+  probe's to refuse, naming the edit.
+- Expect each `find` to occur exactly once in the text as it stands when its
+  edit comes due — with `line`, exactly once starting on that line, wherever
+  else it occurs. Count lines in the text as composed so far: an edit that
+  changes the line count shifts every anchor after it. Send line-count-changing
+  edits last, or bottom-up.
+- Read a refusal at stage `edits` (`HOTSWAP_BAD_INPUT`, exit 2) as the one
+  edit to fix: `error.message` leads with `edits[i]`; the facts, under
+  `error.facts` on the wire, carry `source_tu`, `base_sha256`
+  (the bytes searched), `edit`, `occurrences`, `lines` (the first lines the
+  find occurs on) and `line` when anchored. `reason` is `absent` (nowhere),
+  `ambiguous` (more than once: send more of the line, or send `line`),
+  `drift` (anchored to the wrong line: `lines` says where the find is now —
+  retry with that `line`) or `too_large`. Nothing is built; the checkout is
+  untouched.
+- Reuse a refused build's rows as edits: each row of `diagnostics` names
+  `file`, `line`, `col`, `severity`, `message` and, for the unit itself,
+  `line_text` — that line as compiled, without its newline (omitted when the
+  line is empty, holds a NUL, does not fit 512 bytes or is not valid UTF-8).
+  `line_text` on `line` is the
+  `find` of an anchored edit; the path form's rows carry it too, from the
+  checkout's file.
+- Read a success as the `source` form's, plus `edits_applied`, the number
+  composed (on a refused build's facts as well). `built_from` is
+  `"<inline>"`; `next` carries `dev.hotswap.apply`.
+
+<!-- claim: symbol-present source_edits_compose tools/command/source_edits.c # pure composer: {find, replace, line?} edits in order, each find exactly once where asked; refusals name the edit, the reason and the lines -->
+<!-- claim: symbol-present zcl_native_hotswap_edits_compose_at tools/command/native_dev_hotswap.c # edits over the checkout's bytes to the inline build seam: same digest, cache key and artifact as the source form -->
 
 The automatic GENERATION (manifest/staging) path stays contained:
 

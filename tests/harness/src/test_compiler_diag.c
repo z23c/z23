@@ -6,7 +6,9 @@
  * the file before the first ":line[:col]:" that a severity follows (so a
  * path may contain colons), and is false for every other line, which it
  * leaves untouched; compiler_diag_scan offers the diagnostics of a text in
- * order and stops when the sink refuses one. */
+ * order and stops when the sink refuses one; compiler_diag_line_text gives
+ * the text of the line a diagnostic names in what was compiled, whole or
+ * not at all. */
 #include "test/test_core.h"
 #include "command/compiler_diag.h"
 #include <string.h>
@@ -271,10 +273,54 @@ static int cd_rename_refused(void)
     return failures;
 }
 
+static int cd_line_text(void)
+{
+    int failures = 0;
+    char line[COMPILER_DIAG_LINE];
+    static const char text[] = "int a;\nint bb;\nint ccc;";
+    static char long_text[COMPILER_DIAG_LINE + 4];
+    TEST_CASE("compiler_diag: the text of the line a diagnostic names, given whole or not at all") {
+        ASSERT_EQ(compiler_diag_line_text(text, strlen(text), 1, line), 6);
+        ASSERT(strcmp(line, "int a;") == 0);
+        ASSERT_EQ(compiler_diag_line_text(text, strlen(text), 2, line), 7);
+        ASSERT(strcmp(line, "int bb;") == 0);
+        /* The last line, which has no newline of its own. */
+        ASSERT_EQ(compiler_diag_line_text(text, strlen(text), 3, line), 8);
+        ASSERT(strcmp(line, "int ccc;") == 0);
+        /* Past the end, the zeroth line, an empty line, nothing to read. */
+        ASSERT_EQ(compiler_diag_line_text(text, strlen(text), 4, line), 0);
+        ASSERT_EQ(compiler_diag_line_text(text, strlen(text), 0, line), 0);
+        ASSERT_EQ(compiler_diag_line_text("a\n\nb", 4, 2, line), 0);
+        ASSERT_EQ(compiler_diag_line_text(NULL, 0, 1, line), 0);
+        /* One byte under the bound is given; at the bound it is not, since
+         * a cut line would mislead as text to find again. */
+        memset(long_text, 'x', COMPILER_DIAG_LINE - 1);
+        memcpy(long_text + COMPILER_DIAG_LINE - 1, "\nok", 4);
+        ASSERT_EQ(compiler_diag_line_text(long_text, COMPILER_DIAG_LINE + 1, 1,
+                                          line),
+                  COMPILER_DIAG_LINE - 1);
+        /* A line at the bound is not given; the text is CL bytes, a newline,
+         * and "ok": CL + 3 bytes in all. */
+        long_text[COMPILER_DIAG_LINE - 1] = 'x';
+        memcpy(long_text + COMPILER_DIAG_LINE, "\nok", 4);
+        ASSERT_EQ(compiler_diag_line_text(long_text, COMPILER_DIAG_LINE + 3, 1,
+                                          line),
+                  0);
+        ASSERT_EQ(compiler_diag_line_text(long_text, COMPILER_DIAG_LINE + 3, 2,
+                                          line),
+                  2);
+        ASSERT(strcmp(line, "ok") == 0);
+        /* A NUL inside the line, or bytes that are not UTF-8, are not given. */
+        ASSERT_EQ(compiler_diag_line_text("a\0b\n", 4, 1, line), 0);
+        ASSERT_EQ(compiler_diag_line_text("a\xff" "b\n", 4, 1, line), 0);
+    } TEST_END
+    return failures;
+}
+
 int test_compiler_diag(void)
 {
     return cd_error() + cd_severities() + cd_colon_path() + cd_linker() +
            cd_other_lines() + cd_scan_order() + cd_scan_stops() +
            cd_scan_empty() + cd_bounds() + cd_long_file() + cd_rename() +
-           cd_rename_refused();
+           cd_rename_refused() + cd_line_text();
 }

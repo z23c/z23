@@ -719,6 +719,7 @@ int test_native_api_contract(void);
 int test_leaf_smoke(void);
 int test_path_util(void);
 int test_compiler_diag(void);
+int test_source_edits(void);
 bool native_contract_single_result(const char *wire);
 int test_metric_alerts(void);
 int test_db_validators(void);

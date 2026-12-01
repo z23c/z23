@@ -1,10 +1,13 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: parse lines of compiler output into diagnostics, for the lab and
- * the hotswap probe. The lab compiles one source, so it keeps the location
- * and the words; the probe compiles a copy whose path it writes back, so it
- * keeps the file too. */
+ * the hotswap probe, and give the text of the line a diagnostic names. The
+ * lab compiles one source, so it keeps the location and the words; the
+ * probe compiles a copy whose path it writes back, so it keeps the file and
+ * the line too. */
 
 #include "command/compiler_diag.h"
+
+#include "zutf8/zutf8.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -105,6 +108,33 @@ size_t compiler_diag_scan(const char *text,
                 break;
         }
         line = nl ? nl + 1 : line + len;
+    }
+    return n;
+}
+
+size_t compiler_diag_line_text(const char *text, size_t len, size_t line,
+                               char out[COMPILER_DIAG_LINE])
+{
+    if (!text || !out || line == 0)
+        return 0;
+    size_t start = 0;
+    for (size_t l = 1; l < line; l++) {
+        const char *nl = memchr(text + start, '\n', len - start);
+        if (!nl)
+            return 0;
+        start = (size_t)(nl - text) + 1;
+    }
+    size_t end = start;
+    while (end < len && text[end] != '\n')
+        end++;
+    size_t n = end - start;
+    if (n == 0 || n >= COMPILER_DIAG_LINE || memchr(text + start, '\0', n))
+        return 0;
+    memcpy(out, text + start, n);
+    out[n] = '\0';
+    if (!zutf8_validate_n(out, n)) {
+        out[0] = '\0';
+        return 0;
     }
     return n;
 }

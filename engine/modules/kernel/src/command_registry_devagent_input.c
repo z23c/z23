@@ -139,6 +139,17 @@ bool command_registry_dev_control_descriptor(const struct zcl_command_spec *spec
         out->max_bytes = 1023;
         return true;
     }
+    /* dev.hotswap.probe edits: 1..32 {find, replace} objects. The count is
+     * the registry's here; each object's two strings and their bounds are
+     * the handler's (tools/command/source_edits.h), which refuses naming
+     * the edit. */
+    if (!strcmp(spec->path, "dev.hotswap.probe") && !strcmp(key, "edits")) {
+        out->type = JSON_ARR;
+        out->object_items = true;
+        out->min_items = 1;
+        out->max_items = 32;
+        return true;
+    }
     return command_registry_land_decision_descriptor(spec, key, out);
 }
 

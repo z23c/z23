@@ -1635,6 +1635,7 @@ static void run_full_suite_consensus_edges(int *failures)
     *failures += test_leaf_smoke();
     *failures += test_path_util();
     *failures += test_compiler_diag();
+    *failures += test_source_edits();
     *failures += test_metric_alerts();
     *failures += test_db_validators();
     *failures += test_peer_scoring();

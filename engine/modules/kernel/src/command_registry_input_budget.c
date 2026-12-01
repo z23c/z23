@@ -97,21 +97,40 @@ size_t zcl_command_registry_input_str_max(const char *key)
 /* Bytes one JSON member costs at its bound: `"key":<value>,`. Strings add
  * two quotes; the trailing comma is charged to every member (one member
  * overpays by a byte, which is slack, not drift). */
-static size_t input_member_budget(const char *key, size_t key_len)
+/* The keys whose value is a list of bounded paths — files, paths and
+ * requested — charged the list's bound; 0 for any other key. */
+static size_t input_path_list_max(const char *key, size_t key_len)
 {
-    size_t value_max;
     if ((key_len == 5 && memcmp(key, "files", 5) == 0) ||
         (key_len == 5 && memcmp(key, "paths", 5) == 0) ||
         (key_len == 9 && memcmp(key, "requested", 9) == 0))
-        value_max = 2u + ZCL_COMMAND_INPUT_FILES_MAX_ITEMS *
-                             (ZCL_COMMAND_INPUT_FILES_PATH_MAX + 3u);
-    else if ((key_len == 7 && memcmp(key, "effects", 7) == 0) ||
-             (key_len == 6 && memcmp(key, "inputs", 6) == 0) ||
-             (key_len == 7 && memcmp(key, "outputs", 7) == 0) ||
-             (key_len == 7 && memcmp(key, "prevtxs", 7) == 0))
-        value_max = ZCL_COMMAND_MAX_INPUT;
-    else
-        value_max = 2u + zcl_command_registry_input_str_max(key);
+        return 2u + ZCL_COMMAND_INPUT_FILES_MAX_ITEMS *
+                    (ZCL_COMMAND_INPUT_FILES_PATH_MAX + 3u);
+    return 0;
+}
+
+static size_t input_member_budget(const char *key, size_t key_len)
+{
+    size_t value_max = input_path_list_max(key, key_len);
+    if (!value_max) {
+        if ((key_len == 7 && memcmp(key, "effects", 7) == 0) ||
+            (key_len == 6 && memcmp(key, "inputs", 6) == 0) ||
+            (key_len == 7 && memcmp(key, "outputs", 7) == 0) ||
+            (key_len == 7 && memcmp(key, "prevtxs", 7) == 0))
+            value_max = ZCL_COMMAND_MAX_INPUT;
+        /* dev.hotswap.probe `edits`: the change that makes a source's bytes,
+         * so an agent sends the delta and not the translation unit: up to 32
+         * objects of a find (4096 bytes) and a replace (16384 bytes), each
+         * byte charged its worst-case six JSON escape bytes (the app.edit
+         * rule), and each object its two keys, its optional line number and
+         * punctuation (64 bytes: room for a 19-digit line). Numbers, not
+         * tools/command/source_edits.h: this file includes none under tools/.
+         * test_dev_platform.c's registry gate holds them equal. */
+        else if (key_len == 5 && memcmp(key, "edits", 5) == 0)
+            value_max = 2u + 32u * (6u * (4096u + 16384u) + 64u);
+        else
+            value_max = 2u + zcl_command_registry_input_str_max(key);
+    }
     return key_len + 4u + value_max;
 }
 
