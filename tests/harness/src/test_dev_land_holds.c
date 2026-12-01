@@ -1175,6 +1175,58 @@ int dlx_case_unsigned_tip(void)
         ASSERT(dlx_run(&c));
         ASSERT(!dlx_ok(&c));
         ASSERT_STR_EQ(dlx_err_code(&c), "TIP_UNSIGNED");
+        /* The refusal keeps today's first clause and the leading %G? letter,
+         * then names the committer. The rig commits as land@z23.invalid,
+         * which is fixture-shaped, so the detail also carries the shared
+         * .git/config hint and its repair. --reset-author because --amend
+         * keeps the fixture author and the push refuses that (2026-12-01). */
+        ASSERT_STR_EQ(c.reply.error.message,
+                      "main takes signed commits only; sign the tip and resubmit; "
+                      "author and committer must both be the configured user.email, "
+                      "or the push refuses it (PUSH_IDENTITY_PRIVATE)");
+        ASSERT(strstr(dlx_err_evidence(&c), "N committer=land@z23.invalid: ") ==
+               dlx_err_evidence(&c));
+        ASSERT(strstr(dlx_err_evidence(&c), "shared .git/config") != NULL);
+        ASSERT(strstr(dlx_err_evidence(&c), "git config --local --unset user.name") != NULL);
+        ASSERT(strstr(dlx_err_evidence(&c), "git config --local --unset user.email") != NULL);
+        ASSERT(strstr(dlx_err_evidence(&c), "git commit --amend --no-edit -S --reset-author") != NULL);
+        dlx_end(&c);
+        dlx_restore();
+        PASS();
+    }
+    TEST("land: an unsigned tip under a real identity names the committer without the fixture hint") {
+        struct dlx_rig rig;
+        struct dlx_call c;
+        char tip[64];
+        /* Ephemeral -c only, never git config: in a real worktree that
+         * writes the repository's shared .git/config (the 2026-12-01 incident). */
+        const char *owner[] = { "-c", "user.name=owner", "-c", "user.email=owner@example.org",
+                                "-c", "commit.gpgsign=false", "commit", "--quiet",
+                                "--allow-empty", "--no-verify", "--no-gpg-sign",
+                                "-m", "owner", NULL };
+        const char *head[] = { "rev-parse", "HEAD", NULL };
+        dlx_isolate("unsigned_owner_identity");
+        setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+        unsetenv("ZCL_LAND_PROOF_STUB");
+        ASSERT(dlx_rig_make(&rig, "unsigned_owner_identity_rig"));
+        ASSERT_EQ(dlx_git(rig.clone, owner), 0);
+        ASSERT_EQ(dlx_git_out(rig.clone, head, tip, sizeof(tip)), 0);
+        ASSERT_EQ((long long)strlen(tip), 40LL);
+        dlx_submit(&c, &rig, tip);
+        ASSERT(dlx_run(&c));
+        ASSERT(!dlx_ok(&c));
+        ASSERT_STR_EQ(dlx_err_code(&c), "TIP_UNSIGNED");
+        ASSERT(strstr(dlx_err_evidence(&c), "N committer=owner@example.org: ") ==
+               dlx_err_evidence(&c));
+        ASSERT(strstr(dlx_err_evidence(&c),
+                      "git commit --amend --no-edit -S --reset-author (series: git "
+                      "rebase --gpg-sign --exec 'git commit --amend --no-edit "
+                      "-S --reset-author' origin/main), then resubmit") != NULL);
+        ASSERT(strstr(dlx_err_evidence(&c), "shared .git/config") == NULL);
+        ASSERT(strstr(dlx_err_evidence(&c), "--unset") == NULL);
+        /* A known committer under either shape carries the author clause. */
+        ASSERT(strstr(c.reply.error.message,
+                      "author and committer must both be the configured user.email") != NULL);
         dlx_end(&c);
         dlx_restore();
         PASS();
@@ -1224,6 +1276,11 @@ int dlx_case_unsigned_tip(void)
         ASSERT(dlx_run(&c));
         ASSERT(!dlx_ok(&c));
         ASSERT_STR_EQ(dlx_err_code(&c), "TIP_SIGNER_UNTRUSTED");
+        /* That refusal is untouched: the bare %G? letter and its own message. */
+        ASSERT_STR_EQ(dlx_err_evidence(&c), "U");
+        ASSERT_STR_EQ(c.reply.error.message,
+                      "Git verified the signature but could not establish signer trust "
+                      "on the queue host. Ask the queue operator to verify the signer.");
         dlx_end(&c);
         /* A commit id nobody can resolve. */
         setenv("ZCL_LAND_PROOF_STUB", "pass", 1);

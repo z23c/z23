@@ -457,6 +457,24 @@ out.
   To reuse a stash, apply it by its exact commit hash; never `pop` a stash
   another agent may have created.
 
+- **A fixture that writes git config inside a real worktree rewrites every
+  worktree's identity.** `.git/config` is shared by all worktrees of a
+  repository, and `git init -q .` in an existing worktree is a no-op, so
+  `git config user.email …; git config commit.gpgsign false` lands in the
+  shared file. Every later plain commit, in every worktree, comes out unsigned
+  under the fixture identity, and `dev land submit` refuses it (`TIP_UNSIGNED`,
+  whose detail names the committer and this cause). Rule: fixtures commit with
+  ephemeral `git -c user.name=… -c user.email=… -c commit.gpgsign=false commit`,
+  never `git config` in a path that can be a real worktree; after a rebase,
+  re-mint with `git rebase --gpg-sign origin/main` (a plain rebase drops
+  signatures). `--amend` and every rebase keep the ORIGINAL AUTHOR, so a tip
+  authored under the fixture identity needs `git commit --amend --no-edit -S
+  --reset-author` (a series: `git rebase --gpg-sign --exec 'git commit --amend
+  --no-edit -S --reset-author' origin/main`); the push refuses any author or
+  committer other than the configured `user.email` (`PUSH_IDENTITY_PRIVATE`).
+  On 2026-12-01 this cost three reviewed tips, and a tip re-signed without
+  `--reset-author` was refused again at push.
+
 - **An interrupted mutant run can leave the mutant in a dirty tree.** The
   source-bundle acceptance writes each candidate over the owner file with
   `rename` (`zcl_reflex_hotfork_source_bundle` in

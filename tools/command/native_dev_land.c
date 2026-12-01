@@ -4097,8 +4097,94 @@ static bool dl_submit_resolve_root(const struct zcl_command_request *req,
     return true;
 }
 
+/* 2026-12-01 18:12:46Z: a test fixture ran `git config user.email
+ * fixture@example.invalid` and `git config commit.gpgsign false` (no
+ * --worktree) inside a real worktree, which is the shared .git/config of
+ * every worktree in the repository; three reviewed tips then came out
+ * unsigned under that identity and TIP_UNSIGNED said only "N". An address
+ * whose local part starts with "fixture", or that carries a test-domain
+ * word, has that shape. */
+static bool dl_committer_fixture_shaped(const char *email)
+{
+    return strncmp(email, "fixture", 7) == 0 || strstr(email, "invalid") ||
+           strstr(email, "localhost") || strstr(email, "selftest");
+}
+
+/* The committer email of the tip, captured for the refusal text only. Any
+ * failure (Git refuses, nothing captured, or a byte outside printable ASCII,
+ * which a Git-cleaned address never carries) leaves the committer unknown;
+ * nothing here can refuse a submit. */
+static bool dl_submit_committer(const char *root, const char *spec,
+                                char *out, size_t cap)
+{
+    const char *args[] = { "git", "-C", root, "log", "-1",
+        "--no-show-signature", "--format=format:%ce", spec, "--", NULL };
+    size_t length = 0;
+    if (!zcl_submit_git_capture(args, out, cap, &length) ||
+        length == 0 || length >= cap || memchr(out, 0, length))
+        return false;
+    for (size_t i = 0; i < length; i++)
+        if ((unsigned char)out[i] <= 0x20 || (unsigned char)out[i] >= 0x7f)
+            return false;
+    out[length] = 0;
+    return true;
+}
+
+/* The TIP_UNSIGNED detail: today's bare %G? letter when the committer is
+ * unknown, else that letter, the committer, and the repair its shape calls
+ * for. Composed into the reply's own evidence width; an address too long for
+ * the hint drops to the short form rather than be cut mid-sentence. Every
+ * repair form resets the author: `--amend` and every rebase keep the ORIGINAL
+ * AUTHOR, so `--amend -S` alone re-signs a tip that stays fixture-authored
+ * and the push refuses it as PUSH_IDENTITY_PRIVATE (dl_push_identity_ok); a
+ * series takes the same amend through `rebase --exec`, since a bare
+ * `--gpg-sign` rebase would keep every fixture author. The author clause
+ * itself rides in the message, which the CLI wraps in full; this field is
+ * one terminal line. */
+static const char *dl_unsigned_tip_detail(const char *sig, const char *committer,
+                                          char *out, size_t cap)
+{
+    static const char unknown[] = "git log -1 --format=%G? said nothing";
+    static const char plain[] =
+        "git commit --amend --no-edit -S --reset-author (series: git rebase "
+        "--gpg-sign --exec 'git commit --amend --no-edit -S --reset-author' "
+        "origin/main), then resubmit";
+    static const char fixture[] =
+        "a test fixture may have written the shared .git/config user.*. Fix: "
+        "git config --local --unset user.name; git config --local --unset "
+        "user.email; git commit --amend --no-edit -S --reset-author and resubmit";
+    const char *fallback = sig[0] ? sig : unknown;
+    if (!committer)
+        return fallback;
+    int n = snprintf(out, cap, "%s committer=%s: %s", sig, committer,
+                     dl_committer_fixture_shaped(committer) ? fixture : plain);
+    if (n > 0 && (size_t)n < cap)
+        return out;
+    n = snprintf(out, cap, "%s committer=%s: %s", sig, committer, plain);
+    return n > 0 && (size_t)n < cap ? out : fallback;
+}
+
+/* The TIP_UNSIGNED message: today's sentence, plus, once the committer is
+ * known, the rule the repair above exists for. Two fixed literals always fit
+ * the reply's message width; the fit check only keeps the unknown-committer
+ * fallback exactly today's text. */
+static const char *dl_unsigned_tip_message(const char *committer,
+                                           char *out, size_t cap)
+{
+    static const char first[] =
+        "main takes signed commits only; sign the tip and resubmit";
+    static const char clause[] =
+        "author and committer must both be the configured user.email, or the "
+        "push refuses it (PUSH_IDENTITY_PRIVATE)";
+    if (!committer)
+        return first;
+    int n = snprintf(out, cap, "%s; %s", first, clause);
+    return n > 0 && (size_t)n < cap ? out : first;
+}
+
 static bool dl_submit_require_signed_tip(const char *allow_unsigned,
                                          const char *sig,
+                                         const char *root, const char *spec,
                                          struct zcl_command_reply *reply)
 {
     if (sig[0] == 'G')
@@ -4112,9 +4198,15 @@ static bool dl_submit_require_signed_tip(const char *allow_unsigned,
                 "on the queue host. Ask the queue operator to verify the signer.",
                 sig);
     } else {
+        /* Refusal path only: the capture never runs for a signed tip or an
+         * isolated unsigned fixture, so a submit launches no extra Git. */
+        char committer[160], detail[sizeof(reply->error.evidence)];
+        char message[sizeof(reply->error.message)];
+        const char *who = dl_submit_committer(root, spec, committer,
+                                              sizeof(committer)) ? committer : NULL;
         dl_fail(reply, "TIP_UNSIGNED", "submit",
-                "main takes signed commits only; sign the tip and resubmit",
-                sig[0] ? sig : "git log -1 --format=%G? said nothing");
+                dl_unsigned_tip_message(who, message, sizeof(message)),
+                dl_unsigned_tip_detail(sig, who, detail, sizeof(detail)));
     }
     return false;
 }
@@ -4210,7 +4302,8 @@ static bool dl_submit_identity(const char *root, const char *tip, bool qualify,
     }
     (void)snprintf(full, 80, "%s", out);
     char sig[2] = { out[41], 0 };
-    return qualify || dl_submit_require_signed_tip(dl_allow_unsigned(), sig, reply);
+    return qualify || dl_submit_require_signed_tip(dl_allow_unsigned(), sig,
+                                                   root, spec, reply);
 }
 
 struct dl_submission {
