@@ -221,6 +221,14 @@ int t_remote_node_update_contract(void)
                != NULL);
         ASSERT(strstr(script, "-D\"$platform_define\"=1") != NULL);
         ASSERT(strstr(script, "#define HAVE_SNAPPY 0") != NULL);
+        /* curl's --retry covers only "transient" errors (timeouts, 408/429/5xx),
+         * so one HTTP 618 from the asset host failed land-queue proof 5044 at
+         * vendor-ready (curl 22) although the same URL answered 302->200 two
+         * minutes later. --retry-all-errors rides that out; the SHA256 check
+         * after the fetch still decides the bytes. */
+        ASSERT(strstr(script,
+               "curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 "
+               "-o \"$dest.tmp\" \"$url\"") != NULL);
         free(script);
         script = NULL;
 

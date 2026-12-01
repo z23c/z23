@@ -487,7 +487,7 @@ fetch() {
             die "offline cache miss or checksum failure: $(basename "$dest")"
         say "fetch   $url"
         if command -v curl >/dev/null 2>&1; then
-            curl -fsSL --retry 3 -o "$dest.tmp" "$url"
+            curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 -o "$dest.tmp" "$url"
         else
             need wget; wget -q -O "$dest.tmp" "$url"
         fi
