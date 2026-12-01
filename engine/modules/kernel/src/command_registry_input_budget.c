@@ -76,11 +76,11 @@ size_t zcl_command_registry_input_str_max(const char *key)
     /* Canonical hex of the bounded inline c23_corpus_shard.v1 read. */
     if (strcmp(key, "shard") == 0)
         return ZCL_COMMAND_MAX_INPUT;
-    /* lab.run stdin and lab.test cases text: a 64 KiB program input. */
+    /* lab.run stdin, lab.test cases text, lab.check either: 64 KiB input. */
     if (strcmp(key, "stdin") == 0 || strcmp(key, "cases") == 0)
         return 64u * 1024u;
-    /* lab.run, lab.test and lab.live `source`: one C23 translation unit as
-     * text, the same 256 KiB a file may occupy (tools/command/lab.h
+    /* lab.run, lab.test, lab.live and lab.check `source`: one C23 translation
+     * unit as text, the same 256 KiB a file may occupy (tools/command/lab.h
      * LAB_SRC_MAX). A number, not that header: this file includes none under
      * tools/. test_lab.c holds the two equal. dev.hotswap.probe admits the
      * same key for replacement bytes of one swappable source, at the same

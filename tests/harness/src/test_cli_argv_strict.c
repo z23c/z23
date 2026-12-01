@@ -486,6 +486,7 @@ static int cas_test_machine_boot_skips_service(void)
         ASSERT(zcl_cli_skips_service_lookup("lab", lab_params, 2));
         ASSERT(zcl_cli_skips_service_lookup("lab.run", NULL, 0));
         ASSERT(zcl_cli_skips_service_lookup("lab.test", NULL, 0));
+        ASSERT(zcl_cli_skips_service_lookup("lab.check", NULL, 0));
         ASSERT(zcl_cli_skips_service_lookup("lab.show", NULL, 0));
         ASSERT(!zcl_cli_skips_service_lookup("lab.promote", NULL, 0));
         ASSERT(zcl_cli_service_lookup_blocked("status", boot_params, 4)

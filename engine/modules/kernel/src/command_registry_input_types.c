@@ -775,8 +775,8 @@ static const struct cr_int_bound *cr_read_bound(const char *path,
     return NULL;
 }
 
-/* lab.run, lab.test, lab.promote, lab.live and plugin.call: wall-clock and
- * memory caps of the confined run; plugin.pack: the interface version. */
+/* Any lab.* spec (lab.show and lab.brief too) with timeout_ms or mem_mb, and
+ * plugin.call, plugin.dev: the confined run's caps; plugin.pack: interface. */
 static const struct cr_int_bound *cr_lab_bound(const char *path, const char *key)
 {
     static const struct cr_int_bound bounds[] = {
@@ -785,9 +785,8 @@ static const struct cr_int_bound *cr_lab_bound(const char *path, const char *key
     static const struct cr_int_bound interface = { "interface", 1, 2 };
     if (strcmp(path, "plugin.pack") == 0 && strcmp(key, interface.key) == 0)
         return &interface;
-    if (strcmp(path, "lab.run") != 0 && strcmp(path, "lab.test") != 0 &&
-        strcmp(path, "lab.promote") != 0 && strcmp(path, "lab.live") != 0 &&
-        strcmp(path, "plugin.call") != 0 && strcmp(path, "plugin.dev") != 0)
+    if (strncmp(path, "lab.", 4) != 0 && strcmp(path, "plugin.call") != 0 &&
+        strcmp(path, "plugin.dev") != 0)
         return NULL;
     return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
 }

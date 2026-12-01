@@ -41,6 +41,10 @@ bool lab_in_program(const struct zcl_command_request *rq, const char **file,
 bool lab_ctx_prepare(struct lab_ctx *ctx, struct zcl_command_reply *reply);
 void lab_ctx_close(struct lab_ctx *ctx);
 void lab_unconfined(struct zcl_command_reply *reply);
+/* lab.run into reply; a caller-owned ctx (NULL: the leaf owns it) arrives
+ * already loaded, as for lab_test_context, and the caller closes it. */
+void lab_run_context(const struct zcl_command_request *request,
+                     struct lab_ctx *ctx, struct zcl_command_reply *reply);
 
 /* The request's `deps` member, or NULL when absent. */
 const struct json_value *lab_in_deps(const struct zcl_command_request *rq);
@@ -104,6 +108,8 @@ bool lab_tail(struct json_value *d, const struct lab_compile *comp,
  * does, without compiling or storing a receipt. */
 enum lab_check { LAB_CHECK_RAN, LAB_CHECK_NO_CASES, LAB_CHECK_UNCONFINED, LAB_CHECK_ALLOC };
 enum { LAB_FAIL_NAME = 65, LAB_FAIL_DIFF = 1024 };
+/* A timed-out case's diff; lab.check reads it back to tell timeout from crash. */
+#define LAB_TIMED_OUT_TEXT "timed out after "
 struct lab_case_fail {
     char name[LAB_FAIL_NAME];
     char diff[LAB_FAIL_DIFF];

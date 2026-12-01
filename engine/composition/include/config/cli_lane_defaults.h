@@ -93,6 +93,25 @@ static inline bool zcl_cli_lane_settle_datadir(char *datadir, size_t cap,
     return true;
 }
 
+/* lab.run, lab.test, lab.check and lab.show, each as `lab.<leaf>` or as
+ * `lab <leaf>`: the lab leaves that confine their own work. */
+static inline bool zcl_cli_is_lab_leaf(const char *method,
+                                       const char *const *params,
+                                       int nparams)
+{
+    if (strcmp(method, "lab.run") == 0 ||
+        strcmp(method, "lab.test") == 0 ||
+        strcmp(method, "lab.check") == 0 ||
+        strcmp(method, "lab.show") == 0)
+        return true;
+    if (strcmp(method, "lab") != 0 || params == NULL || nparams < 1)
+        return false;
+    return strcmp(params[0], "run") == 0 ||
+           strcmp(params[0], "test") == 0 ||
+           strcmp(params[0], "check") == 0 ||
+           strcmp(params[0], "show") == 0;
+}
+
 /* Local lab feedback and guest boot do not need service defaults. */
 static inline bool zcl_cli_skips_service_lookup(const char *method,
                                                 const char *const *params,
@@ -100,14 +119,8 @@ static inline bool zcl_cli_skips_service_lookup(const char *method,
 {
     if (method == NULL)
         return false;
-    if (strcmp(method, "lab.run") == 0 ||
-        strcmp(method, "lab.test") == 0 ||
-        strcmp(method, "lab.show") == 0)
+    if (zcl_cli_is_lab_leaf(method, params, nparams))
         return true;
-    if (strcmp(method, "lab") == 0 && params != NULL && nparams > 0)
-        return strcmp(params[0], "run") == 0 ||
-               strcmp(params[0], "test") == 0 ||
-               strcmp(params[0], "show") == 0;
     if (params == NULL || nparams < 3)
         return false;
     if (strcmp(method, "dev") != 0)

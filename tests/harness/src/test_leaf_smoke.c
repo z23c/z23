@@ -240,6 +240,7 @@ static const struct contract_row contract_rows[] = {
     { "vault.send-token", false }, { "vault.swap.redeem", true },
     { "vault.swap.refund", true }, { "yardsale.buy", false },
     { "yardsale.seller.arm", false }, { "yardsale.seller.disarm", false },
+    { "lab.check", true },
 };
 
 static bool contract_refusal(const char *wire)

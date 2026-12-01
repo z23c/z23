@@ -475,24 +475,32 @@ static void lab_run_dispatch(struct lab_ctx *ctx, const struct lab_req *req,
         lab_run_execute(ctx, req, reply);
 }
 
-void zcl_native_handle_lab_run(const struct zcl_command_request *request,
-                               struct zcl_command_reply *reply)
+/* lab.run into reply. With ctx NULL the leaf owns the context it loads; a
+ * caller that passes its own ctx has loaded the source (as lab.promote does
+ * before lab.test) and closes it with lab_ctx_close. */
+void lab_run_context(const struct zcl_command_request *request,
+                     struct lab_ctx *ctx, struct zcl_command_reply *reply)
 {
     struct lab_req req;
-    struct lab_ctx ctx;
+    struct lab_ctx local;
+    bool own = ctx == NULL;
+    if (own)
+        ctx = &local;
     /* deps resolve before anything is read or compiled: a name that is not
      * installed, or an install tree that fails verification, compiles
-     * nothing, and a resolved tree is re-verified on every call. */
+     * nothing, and a resolved tree is re-verified on every call. They belong
+     * to the request, so a caller-owned context resolves them the same. */
     if (!lab_req_parse(request, &req, reply) ||
         !lab_deps_resolve(zcl_native_command_datadir(), lab_in_deps(request),
                           &req.deps, reply) ||
-        !(req.source ? lab_ctx_read_inline(&ctx, req.source, reply)
-                     : lab_ctx_read(&ctx, req.file, reply))) {
+        (own && !(req.source ? lab_ctx_read_inline(ctx, req.source, reply)
+                            : lab_ctx_read(ctx, req.file, reply)))) {
         lab_deps_free(req.deps);
         return;
     }
-    lab_run_dispatch(&ctx, &req, reply);
-    lab_ctx_close(&ctx);
+    lab_run_dispatch(ctx, &req, reply);
+    if (own)
+        lab_ctx_close(ctx);
     lab_deps_free(req.deps);
     const struct json_value *compile = json_get(&reply->data, "compile");
     const struct json_value *compiled = compile ? json_get(compile, "ok") : NULL;
@@ -501,6 +509,12 @@ void zcl_native_handle_lab_run(const struct zcl_command_request *request,
         !json_push_kv_str(&reply->data, "next_action",
                          "Fix the source at data.compile.diagnostics, then repeat your lab run command"))
         lab_fail(reply, "LAB_ALLOC", "serialize", "the guidance could not be built");
+}
+
+void zcl_native_handle_lab_run(const struct zcl_command_request *request,
+                               struct zcl_command_reply *reply)
+{
+    lab_run_context(request, NULL, reply);
 }
 
 /* ── lab.show ───────────────────────────────────────────────────────── */

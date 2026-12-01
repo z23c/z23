@@ -814,6 +814,7 @@ void zcl_native_handle_lab_promote(const struct zcl_command_request *, struct zc
 void zcl_native_handle_lab_live(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_lab_show(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_lab_brief(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_lab_check(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_board_post(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_board_list(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_board_inbox(const struct zcl_command_request *, struct zcl_command_reply *);

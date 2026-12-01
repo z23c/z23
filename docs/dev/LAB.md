@@ -22,6 +22,7 @@ Linux only. Where Landlock or seccomp cannot be applied, `lab run` and
 |---|---|
 | `z23 lab run <file.c>` | compile and run once; receipt `zcl.lab_run.v1` |
 | `z23 lab test <file.c> --cases=<json>` | compile once, run each case; receipt `zcl.lab_test.v1` |
+| `z23 lab check <file.c> [--cases=<json>]` | one call: `lab test` (or `lab run` without `cases`) plus a typed verdict and the first fix; reply `zcl.lab_check.v1` |
 | `z23 lab show <root>` | print the stored receipt for a root |
 | `z23 lab promote <file.c> --cases=<json> --name=<n> --version=<v> --key=<file>` | sign a file that passes its cases as a one-shot plugin; receipt `zcl.lab_promote.v1` |
 | `z23 lab live <file.c> --cases=<json> --name=<n> --version=<v> --key=<file> [--stdin=<s>]` | promote, install, switch and (with `stdin` or `args`) call, in one call; receipt `zcl.lab_live.v1` |
@@ -48,7 +49,9 @@ most 2048), `fresh`, `compile_only`.
 `lab test` takes `cases` (a JSON file path or an inline array of at most 256
 objects with `name` and optional `stdin`, `args`, `expect_stdout`,
 `expect_exit`), the same `deps`, and the same `sanitize`, `timeout_ms`,
-`mem_mb`, `fresh`.
+`mem_mb`, `fresh`. `lab check` takes the same inputs, `deps` included, plus
+`stdin` and `args` for a request without `cases`, which runs once as `lab run`
+does; any other unknown key is refused as undeclared.
 Each case member must occur once, after JSON escape decoding. Literal or
 escaped duplicates refuse with `LAB_BAD_CASES` before hashing, cache lookup,
 or compilation. `lab promote` shares this validation before any build or
@@ -260,11 +263,10 @@ its cases.
 ## The one-file agent loop
 
 1. Write `solve.c`.
-2. `z23 lab run solve.c` and read `compile.diagnostics`; fix by line and column.
-3. Add `lab test solve.c --cases=cases.json` until `failed` is 0.
-4. Treat `sanitizer.findings > 0` as a bug even when the exit code is 0.
-5. `z23 lab show <root>` re-reads any receipt without re-running.
-6. Go live: `z23 lab live solve.c --cases=cases.json --name=solve
+2. `z23 lab check solve.c --cases=cases.json`: one call from the source to a
+   typed verdict and the first thing to fix (`brief.fix`).
+3. `z23 lab show <root>` re-reads any receipt without re-running.
+4. Go live: `z23 lab live solve.c --cases=cases.json --name=solve
    --version=1.0.0 --key=./publisher.key --stdin='...'` signs it, installs
    it, switches to it and runs it once, in one call.
 
@@ -273,8 +275,84 @@ the header as the package ships it (`<package>/<header>.h`); when the package
 is not installed, `LAB_DEP_MISSING` quotes the two commands that install it.
 See [Installed packages as dependencies](#installed-packages-as-dependencies).
 
-Through MCP (`z23 mcp serve`, no `--checkout` needed) `lab.run` and `lab.test`
-run with `z23_run` and an `idempotency_key` in `input`, for example
+### One call: what `lab check` reduces
+
+`lab check` is `lab test` (or `lab run`, when `cases` is absent) plus the
+reduction the loop used to do by hand on every iteration: read
+`compile.diagnostics` (line, col, severity, message) and fix by line and
+column; run `lab test solve.c --cases=cases.json` until `failed` is 0; treat
+`sanitizer.findings > 0` as a bug even when the exit code is 0; then locate
+the first failure. Models misread that reduction (a sanitizer finding passes
+because `exit_code` is 0; the wrong case is fixed first), so the leaf does it.
+It computes exactly what `lab test` computes (same root, same cache, same
+stored receipt `zcl.lab_test.v1` or `zcl.lab_run.v1`, so `lab show <root>`
+answers and `lab test` consumers see nothing new), then reduces that receipt
+in memory. No second compile, no second run, no model. `deps` goes through
+that same computation: the installed packages are resolved and verified
+before any compile, `LAB_DEP_MISSING` and `LAB_DEP_INVALID` are the same
+refusals, the receipt's `deps` array names the roots, and `brief.next`
+carries `deps` for the retry.
+
+The reply `zcl.lab_check.v1` carries `root`, `kind`, `file`, `verdict`,
+`brief` and `body`:
+
+- `verdict.status` is exactly one of `pass`, `compile_failed`,
+  `sanitizer_failed`, `timeout`, `crash` or `case_failed`, under that
+  precedence: a compile failure outranks everything; any sanitizer finding
+  fails a program that exited 0; a timed-out case outranks a crash; a crash
+  outranks a diff. `cases_passed` and `cases_total` are the receipt's `passed`
+  and `passed + failed` with cases (a compile failure records every case as
+  failed, as `lab test` does), or, without `cases`, 1 when the program ran
+  and 0 when it did not. `sanitizer_findings` is the receipt's `findings`. `first`
+  is the lab-source `line` and `col` of a compile or sanitizer failure that
+  carries one, or the failing case as `case` and `index` (`{}` when neither
+  applies; the one run of a request without `cases` is the case `run`).
+- `brief.fix` is one deterministic sentence built from the diagnostic or the
+  case diff. `brief.at` places it: `line`, `col` and `line_text`, the exact
+  source line from the loaded program bounded to 200 bytes and escaped, for
+  a compile or sanitizer failure with a location, or `case`, `index` and
+  `input` (the case's `stdin` and its `args` as an array of strings, each
+  bounded and escaped) for a run failure. `brief.evidence` is the diagnostic
+  message, the sanitizer's first report, the case's bounded `diff`, or the
+  run's `signal_name`. `brief.next` is exactly one entry,
+  `{"command":"lab.check","input":{...}}`: the caller's input document under
+  the same keys, so the fix-and-retry pointer is the same call (an inline
+  `source` comes back as the placeholder `"<fixed source>"`, since a 256 KiB
+  program does not fit beside the receipt in the 64 KiB reply).
+- `body` is the full `lab test` (or `lab run`) receipt data member, byte for
+  byte as that leaf returns it, for a caller who wants the detail without
+  `lab show`.
+
+The same receipt yields byte-identical `verdict` and `brief`.
+
+A compile failure (inline source; `verdict` and `brief` as returned):
+
+```
+"verdict":{"status":"compile_failed","cases_passed":0,"cases_total":0,
+           "sanitizer_findings":0,"first":{"line":4,"col":13}},
+"brief":{"fix":"Fix line 4, column 13: 'undefined_symbol' undeclared (first use in this function).",
+         "at":{"line":4,"col":13,"line_text":"    int x = undefined_symbol;"},
+         "evidence":"'undefined_symbol' undeclared (first use in this function)",
+         "next":[{"command":"lab.check","input":{"source":"<fixed source>","sanitize":false}}]}
+```
+
+A wrong expectation (`adder.c` with `adder_cases.json`; the third case is the
+first to fail):
+
+```
+"verdict":{"status":"case_failed","cases_passed":3,"cases_total":4,
+           "sanitizer_findings":0,"first":{"case":"wrong expectation","index":2}},
+"brief":{"fix":"Fix case \"wrong expectation\" (index 2): line 1: expected \"6\\n\" got \"5\\n\".",
+         "at":{"case":"wrong expectation","index":2,"input":{"stdin":"2 3\n","args":[]}},
+         "evidence":"line 1: expected \"6\\n\" got \"5\\n\"",
+         "next":[{"command":"lab.check","input":{"file":"tests/fixtures/lab/adder.c","sanitize":false",
+                 "cases":"tests/fixtures/lab/adder_cases.json"}}]}
+```
+
+<!-- claim: symbol-present zcl.lab_check.v1 tools/command/native_lab_check_command.c # lab.check reply schema -->
+
+Through MCP (`z23 mcp serve`, no `--checkout` needed) `lab.run`, `lab.test`
+and `lab.check` run with `z23_run` and an `idempotency_key` in `input`, for example
 `{"path":"lab.run","input":{"file":"/abs/solve.c","idempotency_key":"try-1"}}`;
 with `source` the program rides in the same call, for example
 `{"path":"lab.run","input":{"source":"#include <stdio.h>\\nint main(void){puts(\"hi\");}\\n","idempotency_key":"try-1"}}`,

@@ -474,7 +474,7 @@ static bool lab_case_verdict(const struct lab_case *c, const struct lab_proc *p,
     if (p->launch != LAB_LAUNCHED)
         snprintf(diff, cap, "did not run: %s", p->detail);
     else if (p->timed_out)
-        snprintf(diff, cap, "timed out after %u ms", (unsigned)timeout_ms);
+        snprintf(diff, cap, LAB_TIMED_OUT_TEXT "%u ms", (unsigned)timeout_ms);
     else if (p->term_signal)
         snprintf(diff, cap, "killed by signal %d %s", p->term_signal,
                  lab_signal_name(p->term_signal));
