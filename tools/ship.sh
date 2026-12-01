@@ -37,6 +37,12 @@
 #   tools/ship.sh --dry-run           # print the plan, touch nothing
 #   tools/ship.sh --skip-gate         # reuse a banked verdict for this source id
 #
+# The dry run previews the deploy that would happen, refusals included: it
+# asks each target's running node for its rollback commit the way the real
+# run does, says WOULD REFUSE where the real run would stop, and promises no
+# install past that point. Such a refusal is previewed, not raised: the dry
+# run still exits 0.
+#
 # Environment:
 #   ZCL_SHIP_HOSTS    SSH destinations, space separated (operator-local)
 #   ZCL_SHIP_REMOTE   compatibility fallback for one remote host
@@ -90,63 +96,43 @@ ship_scratch_root() {
     printf '%s' "$root"
 }
 
-# Prints (possibly empty) newline-separated persistent-schema files changed
-# between $2 (prior rollback commit) and $3 (candidate) in git repo $1. A file
-# counts only by content: database.h when NODE_DB_SCHEMA_LATEST differs (or
-# is unreadable on either side, which fails closed), and any file under the
-# four schema pathspecs the remote leg's forward-only check uses that gains a
-# CREATE/ALTER/DROP TABLE|INDEX or user_version line. Kept as its own
-# function, defined here (before --selftest) so the local decision below is
-# testable against a small fixture git history instead of the real checkout.
-ship_schema_version_of() {
-    git -C "$1" show "$2:engine/models/include/models/database.h" 2>/dev/null |
-        sed -n 's/^[[:space:]]*#[[:space:]]*define[[:space:]]\{1,\}NODE_DB_SCHEMA_LATEST[[:space:]]\{1,\}\([0-9][0-9]*\).*/\1/p' |
-        head -1 || true
+# The rollback gate's decision, as build/bin/z23-ship-gate makes it from the
+# one persistent-schema rule (tools/command/ship_schema_rule.h) that the
+# node's dev.ship leaf applies too: the gate's exit code, the changed files
+# on stdout. Built on demand through the Makefile's own rule; the dev_ship
+# fixture copies the binary beside ship.sh instead. <repo> <prior rollback
+# commit> <candidate> [accept]. The accept argument is the raw
+# ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA value: the gate accepts exactly 1, as this
+# decision always has. Exit:
+#   0  no schema change: rollback stays armed
+#   1  schema changed, not accepted: the caller refuses in its own words
+#   2  schema changed, accepted: the caller disarms rollback
+#   3  prior is not a commit id; 4 prior is not in the repo; 5 cannot compare
+# One gate for the real run and its dry-run preview on both legs, so the
+# preview decides what the run decides. The rule itself is pinned by the
+# dev_ship harness group against a fixture git history.
+ship_schema_gate() {
+    local gate="$REPO_ROOT/build/bin/z23-ship-gate" rc=0
+    $SHIP_MAKE z23-ship-gate >&2 || return 5
+    "$gate" schema --repo "$1" --prior "$2" --candidate "$3" \
+        --accept-one-way "${4:-0}" || rc=$?
+    case "$rc" in
+        0|1|2|3|4) return "$rc" ;;
+        *) return 5 ;;   # a gate that cannot run cannot compare
+    esac
 }
 
-ship_schema_files_changed() {
-    local repo="$1" prior="$2" head="$3" before after
-    before="$(ship_schema_version_of "$repo" "$prior")"
-    after="$(ship_schema_version_of "$repo" "$head")"
-    {
-        if [ -z "$before" ] || [ "$before" != "$after" ]; then
-            printf '%s\n' engine/models/include/models/database.h
-        fi
-        git -C "$repo" diff -U0 --no-color --no-ext-diff "$prior" "$head" -- \
-            'engine/models/src/database*.c' \
-            'engine/models/include/models/database*.h' \
-            'engine/models/src/schema_migration.c' \
-            'engine/models/include/models/schema_migration.h' |
-            awk '/^\+\+\+ /{f=substr($2,3);next}
-                 /^\+/{rest=substr($0,2)
-                       # Skip only lines that are entirely comment (a whole
-                       # /* ... */ line, an unclosed /* opener, a block-comment
-                       # body line, or a // line). Code after a comment, such
-                       # as "/* v68 */ ALTER TABLE", still matches.
-                       if (rest ~ /^[[:space:]]*\/\*([^*]|\*+[^*\/])*(\*+\/)?[[:space:]]*$/) next
-                       if (rest ~ /^[[:space:]]*(\*([^\/]|$)|\/\/)/) next
-                       l=tolower(rest)
-                       if (l ~ /create (unique )?(table|index)|create (temp |temporary )?(view|trigger)|create (or replace )?(view|trigger|materialized view)|create virtual table|alter table|drop (table|index|view|trigger)|user_version/) print f}'
-    } | sort -u
-}
-
-# Pure decision: given $1 = the (possibly empty) output of
-# ship_schema_files_changed and $2 = the raw ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA
-# value, decides what a candidate that may touch persistent-schema code is
-# allowed to do to LOCAL rollback. On acceptance it also fills
-# SHIP_ONE_WAY_PLAN with the changed-file list for the caller to report.
-# Returns:
-#   0  no schema change  -- rollback stays armed, nothing to say
-#   1  schema changed, not accepted -- caller must refuse (message is the
-#      caller's, so refusing text an operator has already seen never moves)
-#   2  schema changed, accepted -- caller must disarm rollback
-ship_one_way_schema_decision() {
-    local changed="$1" accept="$2"
-    SHIP_ONE_WAY_PLAN=""
-    [ -n "$changed" ] || return 0
-    [ "$accept" = "1" ] || return 1
-    SHIP_ONE_WAY_PLAN="$changed"
-    return 2
+# A schema-gate refusal. Fatal in a real run. In a dry run, reported as what
+# the real run would do — the dry run refuses nothing, it previews — the
+# caller carries on planning (every caller returns on a non-zero here), and
+# the plan's last line says the real run would refuse.
+ship_schema_refuse() {
+    if [ "${DRY_RUN:-0}" -eq 1 ]; then
+        SHIP_DRY_REFUSALS=$((SHIP_DRY_REFUSALS + 1))
+        say "rollback   (dry run) WOULD REFUSE: $*"
+        return 1
+    fi
+    die "$*"
 }
 
 
@@ -164,16 +150,16 @@ ship_remote_schema_check() {
             ps -wwE -p "$pid" -o args= 2>/dev/null |
                 tr " " "\n" |
                 sed -n "s/^ZCL_AGENT_EXPECT_BUILD_COMMIT=//p" | head -1
-        fi' | tail -1)" || die "$host cannot read the running rollback commit"
-    case "$prior_commit" in
-        ''|*[!0-9a-f]*) die "$host has no exact rollback build commit; refusing a schema-unsafe restart" ;;
-    esac
-    git cat-file -e "$prior_commit^{commit}" 2>/dev/null ||
-        die "$host rollback commit $prior_commit is unavailable locally"
+        fi' | tail -1)" ||
+        { ship_schema_refuse "$host cannot read the running rollback commit" || return 1; }
     SHIP_REMOTE_ONE_WAY=0
     local schema_changed schema_rc=0
-    schema_changed="$(ship_schema_files_changed "$REPO_ROOT" "$prior_commit" "$HEAD_SHA")" || die "$host cannot compare persistent-schema code"
-    ship_one_way_schema_decision "$schema_changed" "${ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA:-0}" || schema_rc=$?
+    schema_changed="$(ship_schema_gate "$REPO_ROOT" "$prior_commit" "$HEAD_SHA" "${ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA:-0}")" || schema_rc=$?
+    case "$schema_rc" in
+        3) ship_schema_refuse "$host has no exact rollback build commit; refusing a schema-unsafe restart" || return 1 ;;
+        4) ship_schema_refuse "$host rollback commit $prior_commit is unavailable locally" || return 1 ;;
+        5) ship_schema_refuse "$host cannot compare persistent-schema code" || return 1 ;;
+    esac
     if [ "$schema_rc" -ne 0 ]; then
         # A FORWARD-ONLY deploy is a deliberate act, in the same shape as
         # ZCL_SHIP_ALLOW_PROOF_SERVER above: refuse by default, proceed only
@@ -189,14 +175,69 @@ ship_remote_schema_check() {
         # the deploy. Allowing the deploy while leaving rollback armed would
         # be strictly worse than refusing.
         if [ "$schema_rc" -ne 2 ]; then
-            die "$host candidate changes persistent-schema code; automatic binary rollback is not safe (deliberate forward-only deploy: ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1, which also disarms rollback)"
+            ship_schema_refuse "$host candidate changes persistent-schema code; automatic binary rollback is not safe (deliberate forward-only deploy: ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1, which also disarms rollback)" || return 1
         fi
         SHIP_REMOTE_ONE_WAY=1
+        if [ "$DRY_RUN" -eq 1 ]; then
+            say "rollback   (dry run) $host FORWARD-ONLY: schema code changed since ${prior_commit:0:12}; automatic rollback would be DISARMED"
+            return 0
+        fi
         say "rollback   $host FORWARD-ONLY: schema code changed since ${prior_commit:0:12};"
         say "           automatic rollback is DISARMED for this host and the previous"
         say "           binary will not be able to read the migrated database"
     else
         say "rollback   $host persistent-schema code unchanged from ${prior_commit:0:12}"
+    fi
+}
+
+# The local rollback decision, read from the commit the running node was
+# built at. One function for the real run and its dry-run preview: the
+# preview used to diff against origin/main instead, and a landed candidate
+# never differs from origin/main while it can differ from the node, so the
+# preview promised an install the real run then refused. <label> names the
+# caller in what it says. Refusals go through ship_schema_refuse (fatal in a
+# real run, reported in a dry run). Returns 2 for an accepted forward-only
+# deploy and 0 otherwise, and leaves what it read in SHIP_LOCAL_NODE_PID and
+# SHIP_LOCAL_ONE_WAY.
+ship_local_schema_check() {
+    local label="$1" pid prior_commit schema_changed one_way_rc=0
+    SHIP_LOCAL_NODE_PID=""; SHIP_LOCAL_ONE_WAY=0
+    pid="$(systemctl --user show z23-node -p MainPID --value 2>/dev/null || true)"
+    case "$pid" in
+        ""|*[!0-9]*|0) ship_schema_refuse "local canonical service must be running before ship" || return 1 ;;
+    esac
+    prior_commit="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null |
+        sed -n 's/^ZCL_AGENT_EXPECT_BUILD_COMMIT=//p' | tail -1)"
+    schema_changed="$(ship_schema_gate "$REPO_ROOT" "$prior_commit" "$HEAD_SHA" "${ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA:-0}")" || one_way_rc=$?
+    case "$one_way_rc" in
+        3) ship_schema_refuse "local node has no exact rollback build commit; refusing a schema-unsafe restart" || return 1 ;;
+        4) ship_schema_refuse "local rollback commit $prior_commit is unavailable" || return 1 ;;
+        5) ship_schema_refuse "local cannot compare persistent-schema code" || return 1 ;;
+    esac
+    SHIP_LOCAL_NODE_PID="$pid"
+    case "$one_way_rc" in
+        0) say "rollback   $label persistent-schema code unchanged from ${prior_commit:0:12}" ;;
+        1) ship_schema_refuse "local candidate changes persistent-schema code; local automatic rollback cannot yet be safely disarmed (ship remote targets explicitly after owner acceptance)" || return 1 ;;
+        2)
+            SHIP_LOCAL_ONE_WAY=1
+            say "rollback   $label FORWARD-ONLY (ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1): schema file(s) changed: $(printf '%s' "$schema_changed" | tr '\n' ' ')"
+            say "           automatic rollback is DISARMED; a failed qualification will STOP"
+            say "           the node and report rather than reverting the binary onto a"
+            say "           migrated datadir"
+            ;;
+    esac
+    return "$one_way_rc"
+}
+
+# What a dry run promises for one target once its rollback gate has been
+# previewed: the install the real run would do, or, once any WOULD REFUSE
+# line has been said, that the real run stops first. <words> completes
+# "would install ...".
+ship_dry_would() {
+    if [ "$SHIP_DRY_REFUSALS" -gt 0 ]; then
+        say "would refuse before this step (WOULD REFUSE above); nothing would be installed"
+    else
+        say "would install $*"
     fi
 }
 
@@ -272,6 +313,7 @@ WORKER_NAMES=(z23-package-verify z23-package-verify-dev
 TARGETS="local remote"
 TARGETS_EXPLICIT=0
 DRY_RUN=0
+SHIP_DRY_REFUSALS=0
 SKIP_GATE=0
 GATE_CACHE_DIR="${HOME}/.cache/zcl-ship"
 
@@ -1218,71 +1260,23 @@ SHIP_JOBS_FAKE
     # deploy_local() refuses a candidate that touches persistent-schema code
     # unless the owner explicitly accepted ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1,
     # in which case it must disarm rollback exactly the way the remote leg
-    # already does. Both halves of that decision — the git diff and the
-    # accept/refuse/disarm choice — are small enough to exercise directly
-    # against a fixture git history, with no live systemd unit involved.
-    schema_repo="$test_tmp/schema-repo"
-    mkdir -p "$schema_repo/engine/models/src"
-    ( cd "$schema_repo" && git init -q &&
-      git config user.email t@t.example && git config user.name selftest &&
-      git config commit.gpgsign false )
-    schema_h="engine/models/include/models/database.h"
-    schema_c="engine/models/src/database_fixture.c"
-    mkdir -p "$schema_repo/engine/models/include/models"
-    printf '#define NODE_DB_SCHEMA_LATEST 87\n' > "$schema_repo/$schema_h"
-    printf 'v1\nCREATE TABLE t(a);\n' > "$schema_repo/$schema_c"
-    printf 'unrelated v1\n' > "$schema_repo/README"
-    ( cd "$schema_repo" && git add -A && git commit -q -m base )
-    schema_base="$(git -C "$schema_repo" rev-parse HEAD)"
-    schema_commit() {
-        ( cd "$schema_repo" && git add -A && git commit -q -m "$1" &&
-          git rev-parse HEAD )
-    }
-    printf 'unrelated v2\n' > "$schema_repo/README"
-    schema_unchanged_head="$(schema_commit no-schema-change)"
-    # A schema-file edit without DDL or a version change is not a schema change.
-    printf 'v2\nCREATE TABLE t(a);\n' > "$schema_repo/$schema_c"
-    schema_benign_head="$(schema_commit benign-edit)"
-    # Removing a DDL line adds none.
-    printf 'v2\n' > "$schema_repo/$schema_c"
-    schema_delete_head="$(schema_commit delete-ddl)"
-    printf 'v2\nalter table t add column b;\n' > "$schema_repo/$schema_c"
-    schema_changed_head="$(schema_commit schema-change)"
-    ( cd "$schema_repo" && git checkout -q "$schema_base" )
-    printf '#define NODE_DB_SCHEMA_LATEST 88\n' > "$schema_repo/$schema_h"
-    schema_bump_head="$(schema_commit version-bump)"
-    ( cd "$schema_repo" && git checkout -q -f "$schema_base" &&
-      git rm -q "$schema_h" )
-    schema_nover_head="$(schema_commit drop-version-header)"
-    [ -z "$(ship_schema_files_changed "$schema_repo" "$schema_base" "$schema_unchanged_head")" ]
-    [ -z "$(ship_schema_files_changed "$schema_repo" "$schema_base" "$schema_benign_head")" ]
-    [ -z "$(ship_schema_files_changed "$schema_repo" "$schema_base" "$schema_delete_head")" ]
-    [ "$(ship_schema_files_changed "$schema_repo" "$schema_base" "$schema_bump_head")" = "$schema_h" ]
-    [ "$(ship_schema_files_changed "$schema_repo" "$schema_base" "$schema_nover_head")" = "$schema_h" ]
-    # prior without database.h fails closed
-    [ "$(ship_schema_files_changed "$schema_repo" "$schema_nover_head" "$schema_base")" = "$schema_h" ]
-    schema_diff="$(ship_schema_files_changed "$schema_repo" "$schema_base" "$schema_changed_head")"
-    [ "$schema_diff" = "$schema_c" ]
-    # benign edit -> empty list -> rollback stays armed even when accepted
-    schema_rc=0; ship_one_way_schema_decision "" 1 || schema_rc=$?
-    [ "$schema_rc" -eq 0 ]
-    # no schema change -> rollback stays armed, nothing to plan
-    schema_rc=0; ship_one_way_schema_decision "" 0 || schema_rc=$?
-    [ "$schema_rc" -eq 0 ] && [ -z "$SHIP_ONE_WAY_PLAN" ]
-    # schema changed, no acceptance -> caller must refuse
-    schema_rc=0; ship_one_way_schema_decision "$schema_diff" 0 || schema_rc=$?
-    [ "$schema_rc" -eq 1 ]
-    schema_rc=0; ship_one_way_schema_decision "$schema_diff" "" || schema_rc=$?
-    [ "$schema_rc" -eq 1 ]
-    # schema changed, explicit acceptance -> caller must disarm, and is
-    # handed exactly the changed-file list to report
-    schema_rc=0; ship_one_way_schema_decision "$schema_diff" 1 || schema_rc=$?
-    [ "$schema_rc" -eq 2 ] && [ "$SHIP_ONE_WAY_PLAN" = "$schema_diff" ]
+    # does. The decision is build/bin/z23-ship-gate's: the one rule in
+    # tools/command/ship_schema_rule.c, which the dev_ship harness group
+    # pins against a fixture git history (tests/harness/src/test_dev_ship.c).
+    # Here: ship.sh hands both legs to the gate, once each, and never guesses
+    # a commit id or a diff of its own again.
+    [ "$(grep -c 'ship_schema_gate "\$[R]EPO_ROOT" "\$prior_commit" "\$HEAD_SHA"' "$0")" -eq 2 ]
+    refute grep -q 'ship_schema_files_change[d]\|ship_one_way_schema_decisio[n]\|cat-file -e "\$prior_commi[t]' "$0"
     # The no-acceptance refusal text an operator has already seen in the
     # field must not move underneath them.
     grep -qF 'local candidate changes persistent-schema code; local automatic rollback cannot yet be safely disarmed (ship remote targets explicitly after owner acceptance)' "$0"
     # deploy_local() must actually thread the decision into `make deploy`.
     grep -qF 'ZCL_DEPLOY_ONE_WAY="$local_one_way"' "$0"
+    # deploy_local()'s dry-run preview and its real run read the live rollback
+    # identity through one function: the preview once diffed against
+    # origin/main instead and promised an install the real run then refused.
+    [ "$(grep -c 'ship_local_schema_check "loca[l]' "$0")" -eq 2 ]
+    grep -qF 'ship_dry_would "the frozen candidate + workers transactionally"' "$0"
     # The remote leg's own accept/refuse/disarm text is untouched by this work.
     grep -qF 'FORWARD-ONLY: schema code changed since' "$0"
     grep -qF 'ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1, which also disarms rollback' "$0"
@@ -1546,13 +1540,25 @@ for host in "${DEPLOY_HOSTS[@]}"; do
 done
 
 # Reject a known unsafe rollback before expensive qualification and staging.
-# The deploy leg repeats this check against the then-running process.
-if [ "$DRY_RUN" -eq 0 ] && [[ " $TARGETS " == *" remote "* ]]; then
+# The deploy leg repeats this check against the then-running process. A dry
+# run asks that same process the same question and reports what the real run
+# would decide, so what it previews is the deploy that would happen.
+if [[ " $TARGETS " == *" remote "* ]]; then
     case "$REMOTE_NODE_UNIT" in
-        z23-node.service|zclassic23.service|z23-devfleet-node.service) ;;
-        *) die "unsupported ZCL_SHIP_NODE_UNIT" ;;
+        z23-node.service|zclassic23.service|z23-devfleet-node.service)
+            # A real run's refusal is fatal inside the check; a dry run's
+            # returns 1 after saying WOULD REFUSE, and the plan carries on.
+            for host in "${DEPLOY_HOSTS[@]}"; do
+                ship_remote_schema_check "$host" || [ "$DRY_RUN" -eq 1 ] || exit 1
+            done ;;
+        *)
+            if [ "$DRY_RUN" -eq 1 ]; then
+                SHIP_DRY_REFUSALS=$((SHIP_DRY_REFUSALS + 1))
+                say "rollback   (dry run) WOULD REFUSE: unsupported ZCL_SHIP_NODE_UNIT"
+            else
+                die "unsupported ZCL_SHIP_NODE_UNIT"
+            fi ;;
     esac
-    for host in "${DEPLOY_HOSTS[@]}"; do ship_remote_schema_check "$host"; done
 fi
 
 # ── 2. Gate ─────────────────────────────────────────────────────────────────
@@ -1771,47 +1777,20 @@ install_local_workers() {
 deploy_local() {
     step "Deploy → local"
     if [ "$DRY_RUN" -eq 1 ]; then
-        # No live pid to read a rollback commit from here, so preview against
-        # origin/main — the same baseline the preflight above already treats
-        # as the fleet's prior state. Advisory only: the real run still reads
-        # the live node's actual rollback commit.
-        local preview_changed
-        preview_changed="$(ship_schema_files_changed "$REPO_ROOT" origin/main "$HEAD_SHA" 2>/dev/null || true)"
-        if [ -n "$preview_changed" ] && [ "${ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA:-0}" = "1" ]; then
-            say "rollback   local FORWARD-ONLY (ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1): schema file(s) changed: $(printf '%s' "$preview_changed" | tr '\n' ' ')"
-            say "           automatic rollback would be DISARMED; a failed qualification would"
-            say "           STOP the node and report rather than reverting onto a migrated datadir"
-        fi
-        say "would install the frozen candidate + workers transactionally"
+        # The preview is the real decision: it reads the live node's rollback
+        # commit through the same function and says what the real run would
+        # do, refusals included.
+        ship_local_schema_check "local (dry run)" || :
+        ship_dry_would "the frozen candidate + workers transactionally"
         return 0
     fi
-    local pid svc_dir worker_backup i rc=0 prior_commit schema_changed local_one_way=0
-    local remapped_rc one_way_rc
-    pid="$(systemctl --user show z23-node -p MainPID --value 2>/dev/null || true)"
-    case "$pid" in
-        ""|*[!0-9]*|0) die "local canonical service must be running before ship" ;;
-    esac
-    prior_commit="$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null |
-        sed -n 's/^ZCL_AGENT_EXPECT_BUILD_COMMIT=//p' | tail -1)"
-    case "$prior_commit" in
-        ''|*[!0-9a-f]*) die "local node has no exact rollback build commit; refusing a schema-unsafe restart" ;;
-    esac
-    git cat-file -e "$prior_commit^{commit}" 2>/dev/null ||
-        die "local rollback commit $prior_commit is unavailable"
-    schema_changed="$(ship_schema_files_changed "$REPO_ROOT" "$prior_commit" "$HEAD_SHA")"
-    ship_one_way_schema_decision "$schema_changed" "${ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA:-0}"
-    one_way_rc=$?
-    case "$one_way_rc" in
-        0) ;;
-        1) die "local candidate changes persistent-schema code; local automatic rollback cannot yet be safely disarmed (ship remote targets explicitly after owner acceptance)" ;;
-        2)
-            local_one_way=1
-            say "rollback   local FORWARD-ONLY (ZCL_SHIP_ACCEPT_ONE_WAY_SCHEMA=1): schema file(s) changed: $(printf '%s' "$SHIP_ONE_WAY_PLAN" | tr '\n' ' ')"
-            say "           automatic rollback is DISARMED; a failed qualification will STOP"
-            say "           the node and report rather than reverting the binary onto a"
-            say "           migrated datadir"
-            ;;
-    esac
+    local pid svc_dir worker_backup i rc=0 local_one_way
+    local remapped_rc
+    # A refusal never comes back from a real run (ship_schema_refuse is
+    # fatal), so what returns is 0 or the accepted forward-only 2.
+    ship_local_schema_check "local" || [ "$?" -eq 2 ] || die "local schema check failed"
+    local_one_way="$SHIP_LOCAL_ONE_WAY"
+    pid="$SHIP_LOCAL_NODE_PID"
     svc_dir="$(dirname "$(ship_exe_of "$pid")")"
     # Local counterpart of the remote release-directory check: an immutable
     # `releases/<id>` directory refuses a worker install exactly as `make
@@ -2100,7 +2079,7 @@ deploy_remote() {
     esac
     case "$svc_bin" in /*[!A-Za-z0-9_./-]*|*..*) die "$host returned unsafe executable path: '$svc_bin'" ;; esac
     say "remote bin $svc_bin"
-    if [ "$DRY_RUN" -eq 1 ]; then say "would install candidate + workers + restart + verify"; return 0; fi
+    if [ "$DRY_RUN" -eq 1 ]; then ship_dry_would "candidate + workers + restart + verify"; return 0; fi
 
     prev_sha="$(ssh "${SSH_OPTS[@]}" "$host" bash -s -- "$svc_bin" <<'REMOTE_HASH'
 set -eu
@@ -2739,6 +2718,9 @@ echo
 if [ "$DRY_RUN" -eq 1 ]; then
     say "DRY RUN — nothing was built, installed, restarted, or pushed."
     say "plan was: $(git rev-parse --short HEAD) -> targets=$TARGETS hosts=${DEPLOY_HOSTS[*]:-none}"
+    if [ "$SHIP_DRY_REFUSALS" -gt 0 ]; then
+        say "the real run would refuse before installing anything: $SHIP_DRY_REFUSALS rollback-gate refusal(s) marked WOULD REFUSE above"
+    fi
 else
     say "shipped $(git rev-parse --short HEAD) to targets=$TARGETS hosts=${DEPLOY_HOSTS[*]:-none}"
 fi

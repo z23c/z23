@@ -63,6 +63,9 @@ ZCL_TEST_GROUP_NEED("test_retrieval_pair_entrypoint", ZCL_HOST_NEED_ENV,
 ZCL_TEST_GROUP_BUILD_NEED("test_fingerprint", "build/bin/fpscan", "fpscan")
 #endif
 
+/* ship.sh's rollback gate, which the fixture repo receives beside ship.sh. */
+ZCL_TEST_GROUP_BUILD_NEED("test_dev_ship", "build/bin/z23-ship-gate", "z23-ship-gate")
+
 ZCL_TEST_GROUP_BUILD_NEED("test_mutation_campaign_cli",
                           "build/bin/mutation-campaign", "mutation-campaign")
 

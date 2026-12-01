@@ -1267,6 +1267,8 @@ DEV_STANDALONE_SRCS = tools/dev/vendor_compiler_selftest.c \
 	tools/dev/ship_lane_guard_scan_selftest.c \
 	tools/dev/ship_lane_guard_socket_selftest.c \
 	tools/dev/ship_lane_guard_client_selftest.c \
+	tools/dev/ship_schema_gate.c \
+	tools/dev/ship_schema_gate_main.c \
 	tools/dev/hotswap_verify_so.c \
 	tools/dev/dev_loop_timer.c \
 	tools/dev/make_depfile_scope_selftest.c \
@@ -19191,6 +19193,17 @@ z23-ship-lane-guard: $(BIN_DIR)/z23-ship-lane-guard
 $(BIN_DIR)/z23-ship-lane-guard: tools/dev/ship_lane_guard.c tools/dev/ship_lane_guard_main.c tools/dev/ship_lane_guard.h
 	@mkdir -p $(BIN_DIR)
 	$(CC) -std=c2x -Wall -Wextra -Werror -pedantic -O2 -o $@.tmp tools/dev/ship_lane_guard.c tools/dev/ship_lane_guard_main.c
+	@mv $@.tmp $@
+
+# ship.sh's rollback gate: the one persistent-schema rule (compiled into the
+# node's dev.ship leaf too) behind a CLI both ship legs call, so a dry run
+# previews the decision the real run makes. dev_ship's test group builds it
+# through its BUILD_NEED row; nothing else reaches it by default.
+.PHONY: z23-ship-gate
+z23-ship-gate: $(BIN_DIR)/z23-ship-gate
+$(BIN_DIR)/z23-ship-gate: tools/command/ship_schema_rule.c tools/command/ship_schema_rule.h tools/dev/ship_schema_gate.c tools/dev/ship_schema_gate.h tools/dev/ship_schema_gate_main.c
+	@mkdir -p $(BIN_DIR)
+	$(CC) -std=c2x -Wall -Wextra -Werror -pedantic -O2 -Itools -o $@.tmp tools/command/ship_schema_rule.c tools/dev/ship_schema_gate.c tools/dev/ship_schema_gate_main.c
 	@mv $@.tmp $@
 
 .PHONY: check-ship-lane-guard
