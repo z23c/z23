@@ -102,28 +102,16 @@ Escalate only for consensus or custody risk, a destructive production action (da
 - Ownership map: [CODEBASE_MAP.md](docs/dev/CODEBASE_MAP.md). Current work order: [FORWARD_PLAN.md#now](docs/work/FORWARD_PLAN.md#now); with no assigned task, run `build/bin/z23-dev fleet objectives brief`, take the card it returns and name the lane after it. Docs index: [docs/README.md](docs/README.md).
 - Nested `AGENTS.md` files in `engine/`, `cognition/`, `platform/`, `apps/`, `tools/`, `tests/`, `docs/` and `vendor/` add area rules.
 
-## Z23 helper delegation
+## Z23 helpers and review
 
-For Z23 fleet development, the owner prefers `gpt-6.1-terra` with `low`
-reasoning for bounded implementation, focused tests, source investigation and
-independent review. This preference supersedes the older shared Sol helper
-default for Z23. Keep the lead's configured model for architecture, P0
-judgments, integration and final decisions. Select Terra and low explicitly
-when supported; if the collaboration tool requires `fork_turns="none"` for a
-model override, use it and provide a compact capsule with the outcome, exact
-base, owned paths, constraints, acceptance command, and requested hashes and
-receipt locations.
+The lead is the reviewer: it reads every unit it lands against its base,
+with the gates as evidence, and decides. No helper model is preferred; do
+not infer one from older notes. Delegate only work that shortens elapsed
+time when a helper is already available, with disjoint files and a concise
+acceptance bar. Keep one writer per component. If a requested model is
+unavailable, disclose that rather than switching silently.
 
-Delegate useful independent work that reduces elapsed time or lead context;
-do not occupy slots for appearance. Reuse retained helpers and keep authors
-available for repairs. Keep one writer per component and preserve active tasks
-when model preferences change. Avoid duplicate investigations, reviews, full
-gates and polling. Runtime capacity, native ownership, host admission and
-subscription availability remain actual limits; do not assume a fixed number
-of workers. If the requested model is unavailable, disclose that fact rather
-than silently switching to paid API usage.
-
-One non-author review and the native task, claim, receipt and landing workflow
-remain required. Report the effective model when observable and use existing
-receipts for tokens, elapsed time, retries and landed outcomes. Treat missing
+The native task, claim, receipt and landing workflow remains required.
+Report the effective model when observable and use existing receipts for
+tokens, elapsed time, retries and landed outcomes. Treat missing
 measurements as unknown; do not claim savings without supporting evidence.
