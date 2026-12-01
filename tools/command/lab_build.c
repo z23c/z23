@@ -212,6 +212,29 @@ enum lab_err lab_source_load(const char *path, struct lab_source *src)
     return err;
 }
 
+/* A program that arrived as request text rather than a file: the same bytes
+ * lab_source_load would hold, named <inline> in the receipt and inline.c to
+ * the compiler, so nothing downstream learns where it came from. The text is
+ * a C string, so it cannot carry a NUL; a file can, and the compiler would
+ * stop there too. */
+enum lab_err lab_source_inline(const char *text, struct lab_source *src)
+{
+    memset(src, 0, sizeof(*src));
+    size_t n = text ? strlen(text) : 0;
+    if (n == 0)
+        return LAB_E_BAD_FILE;
+    if (n > LAB_SRC_MAX)
+        return LAB_E_TOO_LARGE;
+    src->bytes = zcl_malloc(n + 1, "lab.source");
+    if (!src->bytes)
+        return LAB_E_STATE;
+    memcpy(src->bytes, text, n + 1);
+    src->len = n;
+    snprintf(src->path, sizeof(src->path), "%s", LAB_SOURCE_INLINE);
+    snprintf(src->base, sizeof(src->base), "%s", LAB_SOURCE_INLINE_BASE);
+    return LAB_OK;
+}
+
 void lab_source_free(struct lab_source *src)
 {
     free(src->bytes);

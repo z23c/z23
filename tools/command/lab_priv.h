@@ -28,6 +28,16 @@ bool lab_ctx_open(struct lab_ctx *ctx, const char *file,
                   struct zcl_command_reply *reply);
 /* Read source, paths and compiler identity; prepare writable state only on a miss. */
 bool lab_ctx_read(struct lab_ctx *ctx, const char *file, struct zcl_command_reply *reply);
+/* The same for a program that arrived as request text (`source`). */
+bool lab_ctx_read_inline(struct lab_ctx *ctx, const char *source,
+                         struct zcl_command_reply *reply);
+/* Exactly one of `file` (a .c path) or `source` (the program as text, at most
+ * LAB_SRC_MAX bytes). Writes the refusal and returns false for neither, both,
+ * an empty value (LAB_BAD_INPUT) or an oversized source (LAB_TOO_LARGE);
+ * otherwise exactly one of *file and *source is set and the other is NULL. */
+bool lab_in_program(const struct zcl_command_request *rq, const char **file,
+                    const char **source, struct zcl_command_reply *reply,
+                    const char *usage);
 bool lab_ctx_prepare(struct lab_ctx *ctx, struct zcl_command_reply *reply);
 void lab_ctx_close(struct lab_ctx *ctx);
 void lab_unconfined(struct zcl_command_reply *reply);

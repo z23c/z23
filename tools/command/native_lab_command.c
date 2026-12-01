@@ -19,6 +19,7 @@
 
 struct lab_req {
     const char *file;
+    const char *source;
     const char *stdin_data;
     const char *args[LAB_ARGS_MAX];
     size_t n_args;
@@ -79,18 +80,37 @@ static bool lab_in_args(const struct zcl_command_request *rq,
     return true;
 }
 
+/* Exactly one of `file` (a .c path) or `source` (the program as text). */
+bool lab_in_program(const struct zcl_command_request *rq, const char **file,
+                    const char **source, struct zcl_command_reply *reply,
+                    const char *usage)
+{
+    *file = lab_in_str(rq, "file");
+    *source = lab_in_str(rq, "source");
+    const char *one = *file ? *file : *source;
+    if ((*file && *source) || !one || !one[0]) {
+        lab_fail(reply, "LAB_BAD_INPUT", "normalize", usage);
+        return false;
+    }
+    if (*source && strlen(*source) > LAB_SRC_MAX) {
+        lab_fail(reply, "LAB_TOO_LARGE", "normalize",
+                 "the source exceeds 262144 bytes");
+        return false;
+    }
+    return true;
+}
+
 static bool lab_req_parse(const struct zcl_command_request *rq,
                           struct lab_req *r, struct zcl_command_reply *reply)
 {
     memset(r, 0, sizeof(*r));
-    r->file = lab_in_str(rq, "file");
     r->stdin_data = lab_in_str(rq, "stdin");
     r->sanitize = lab_in_bool(rq, "sanitize", true);
     r->fresh = lab_in_bool(rq, "fresh", false);
     r->compile_only = lab_in_bool(rq, "compile_only", false);
-    if (!r->file || !r->file[0]) {
-        lab_fail(reply, "LAB_BAD_INPUT", "normalize",
-                 "usage: lab run <file.c> — file is a path to one C source file");
+    if (!lab_in_program(rq, &r->file, &r->source, reply,
+                        "usage: lab run <file.c>, or source as input text "
+                        "instead of file: exactly one of the two")) {
         return false;
     }
     if (!lab_in_uint(rq, "timeout_ms", LAB_TIMEOUT_DEFAULT_MS,
@@ -135,20 +155,43 @@ static void lab_err_reply(struct zcl_command_reply *reply, enum lab_err err)
     }
 }
 
-bool lab_ctx_read(struct lab_ctx *ctx, const char *file,
-                  struct zcl_command_reply *reply)
+/* Paths and compiler identity after a source is in ctx->src; lab.show passes
+ * have_source false and resolves only the paths. */
+static bool lab_ctx_after_source(struct lab_ctx *ctx, bool have_source,
+                                 struct zcl_command_reply *reply)
 {
-    memset(ctx, 0, sizeof(*ctx));
-    enum lab_err err = file ? lab_source_load(file, &ctx->src) : LAB_OK;
-    if (err == LAB_OK)
-        err = lab_dirs_resolve(&ctx->dirs);
-    if (err == LAB_OK && file)
+    enum lab_err err = lab_dirs_resolve(&ctx->dirs);
+    if (err == LAB_OK && have_source)
         err = lab_toolchain_find(&ctx->tc);
     if (err != LAB_OK) {
         lab_source_free(&ctx->src);
         lab_err_reply(reply, err);
     }
     return err == LAB_OK;
+}
+
+bool lab_ctx_read(struct lab_ctx *ctx, const char *file,
+                  struct zcl_command_reply *reply)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    enum lab_err err = file ? lab_source_load(file, &ctx->src) : LAB_OK;
+    if (err != LAB_OK) {
+        lab_err_reply(reply, err);
+        return false;
+    }
+    return lab_ctx_after_source(ctx, file != NULL, reply);
+}
+
+bool lab_ctx_read_inline(struct lab_ctx *ctx, const char *source,
+                         struct zcl_command_reply *reply)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    enum lab_err err = lab_source_inline(source, &ctx->src);
+    if (err != LAB_OK) {
+        lab_err_reply(reply, err);
+        return false;
+    }
+    return lab_ctx_after_source(ctx, true, reply);
 }
 
 static void lab_receipt_refuse(struct lab_ctx *ctx, struct zcl_command_reply *reply)
@@ -434,7 +477,8 @@ void zcl_native_handle_lab_run(const struct zcl_command_request *request,
     struct lab_req req;
     struct lab_ctx ctx;
     if (!lab_req_parse(request, &req, reply) ||
-        !lab_ctx_read(&ctx, req.file, reply))
+        !(req.source ? lab_ctx_read_inline(&ctx, req.source, reply)
+                     : lab_ctx_read(&ctx, req.file, reply)))
         return;
     lab_run_dispatch(&ctx, &req, reply);
     lab_ctx_close(&ctx);

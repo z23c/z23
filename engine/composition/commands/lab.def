@@ -13,7 +13,9 @@ ZCL_COMMAND_READY_COMMAND(
     "Linux only: compile one C file and run it confined, returning exit, output and sanitizer findings",
     "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
     "Compiles `file` (one .c translation unit, at most 256 KiB, a regular file "
-    "you own) with -std=c23 -O1 -g -Wall -Wextra -Werror -pedantic and libc and "
+    "you own) or `source` (the same text inline, so an assistant needs no file, "
+    "checkout or worktree; exactly one of the two) with -std=c23 -O1 -g -Wall "
+    "-Wextra -Werror -pedantic and libc and "
     "libm only, with AddressSanitizer and UndefinedBehaviorSanitizer when the "
     "toolchain has them, then runs it in a fresh private workdir under "
     "Landlock, seccomp (no network, no fork), no_new_privs and rlimits, killing "
@@ -31,7 +33,7 @@ ZCL_COMMAND_READY_COMMAND(
     65536U,
     "lab,c23,compile,run,sandbox,sanitizer,ubsan,asan,test,exit,stdout,start,first,steps,begin,newcomer,onboarding,feedback,reflex",
     "zcl.lab_run_input.v1", "zcl.lab_run.v1",
-    "file,stdin,args,sanitize,timeout_ms,mem_mb,fresh,compile_only,idempotency_key", "file",
+    "file,source,stdin,args,sanitize,timeout_ms,mem_mb,fresh,compile_only,idempotency_key", "file",
     "z23 lab run hello.c --stdin=hi",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,
@@ -45,7 +47,8 @@ ZCL_COMMAND_READY_COMMAND(
     "lab.test", "lab", "",
     "Linux only: compile one C file once and run confined cases with pass or fail and a diff",
     "Requires a Linux host; other hosts return LAB_UNSUPPORTED. "
-    "Compiles `file` as lab.run does, then runs each case from `cases` (a path "
+    "Compiles `file` or inline `source` as lab.run does (exactly one of the "
+    "two), then runs each case from `cases` (a path "
     "to a JSON file or an inline JSON array of up to 256 objects with name and "
     "optional stdin, args, expect_stdout, expect_exit) confined and reports "
     "passed and failed. Repeated case members, including JSON-escaped "
@@ -69,7 +72,7 @@ ZCL_COMMAND_READY_COMMAND(
     65536U,
     "lab,c23,test,cases,expect,diff,sandbox,sanitizer,start,first,steps,begin,newcomer,onboarding,feedback,reflex",
     "zcl.lab_test_input.v1", "zcl.lab_test.v1",
-    "file,cases,sanitize,timeout_ms,mem_mb,fresh,idempotency_key", "file",
+    "file,source,cases,sanitize,timeout_ms,mem_mb,fresh,idempotency_key", "file",
     "z23 lab test solve.c --cases=cases.json",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,

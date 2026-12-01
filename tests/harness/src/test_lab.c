@@ -1193,6 +1193,113 @@ static int test_lab_refusals(void)
     return failures;
 }
 
+/* Inline source: the program arrives as text in the request, not as a path,
+ * so an assistant needs no file, checkout or worktree to get ground truth. */
+static int test_lab_inline_source(void)
+{
+    int failures = 0;
+    static const char hello[] =
+        "{\"source\":\"#include <stdio.h>\\nint main(void) { puts(\\\"hi, inline\\\"); return 0; }\\n\"}";
+    TEST("lab run: inline source compiles, runs confined and is cached by its bytes") {
+        struct zcl_command_reply r;
+        ASSERT(lt_call(zcl_native_handle_lab_run, hello, "zcl.lab_run.v1", &r));
+        ASSERT(lt_refused_or_ok(&r));
+        if (lab_confinement_available()) {
+            ASSERT(lt_flag(&r.data, "compile", "ok"));
+            ASSERT(lt_flag(&r.data, "run", "ran"));
+            ASSERT(lt_streq(lt_at(&r.data, "run", "stdout"), "hi, inline\n"));
+            ASSERT(lt_streq(json_get(&r.data, "file"), LAB_SOURCE_INLINE));
+            ASSERT_EQ(strlen(json_get_str(json_get(&r.data, "root"))), LAB_ROOT_HEX);
+            ASSERT(!lt_flag(&r.data, "cache", "hit"));
+        }
+        zcl_command_reply_free(&r);
+        if (lab_confinement_available()) {
+            size_t compiles = lab_compile_count();
+            ASSERT(lt_call(zcl_native_handle_lab_run, hello, "zcl.lab_run.v1", &r));
+            ASSERT(lt_flag(&r.data, "cache", "hit"));
+            ASSERT_EQ(lab_compile_count(), compiles);
+            zcl_command_reply_free(&r);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_lab_inline_test_cases(void)
+{
+    int failures = 0;
+    TEST("lab test: inline source runs its cases") {
+        struct zcl_command_reply r;
+        ASSERT(lt_call(zcl_native_handle_lab_test,
+                       "{\"source\":\"#include <stdio.h>\\nint main(void) { puts(\\\"ok\\\"); return 0; }\\n\","
+                       "\"cases\":[{\"name\":\"says ok\",\"expect_stdout\":\"ok\\n\"}]}",
+                       "zcl.lab_test.v1", &r));
+        ASSERT(lt_refused_or_ok(&r));
+        if (lab_confinement_available())
+            ASSERT_EQ(lt_int(&r.data, "passed", NULL), 1);
+        zcl_command_reply_free(&r);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Key membership over the spec's CSV, so `source` never matches
+ * `include-source`. */
+static bool lt_key_allowed(const struct zcl_command_spec *spec, const char *key)
+{
+    char csv[512], want[64];
+    if (!spec || !spec->input_keys)
+        return false;
+    snprintf(csv, sizeof(csv), ",%s,", spec->input_keys);
+    snprintf(want, sizeof(want), ",%s,", key);
+    return strstr(csv, want) != NULL;
+}
+
+static int test_lab_inline_refusals(void)
+{
+    int failures = 0;
+    TEST("lab: file and source are exclusive; an empty or oversized source is refused by name") {
+        struct zcl_command_reply r;
+        char *input = zcl_malloc(LAB_SRC_MAX + 64, "lab.inline.test");
+        size_t compiles = lab_compile_count();
+        /* The registry admits exactly what the handler accepts: a source of
+         * LAB_SRC_MAX bytes reaches the handler, one more is refused there. */
+        ASSERT_EQ(zcl_command_registry_input_str_max("source"), LAB_SRC_MAX);
+        const struct zcl_command_registry *reg = zcl_command_catalog();
+        const struct zcl_command_spec *run = zcl_command_registry_find(reg, "lab.run", NULL);
+        const struct zcl_command_spec *test = zcl_command_registry_find(reg, "lab.test", NULL);
+        const struct zcl_command_spec *promote = zcl_command_registry_find(reg, "lab.promote", NULL);
+        ASSERT(run && test && promote);
+        ASSERT(lt_key_allowed(run, "source"));
+        ASSERT(lt_key_allowed(test, "source"));
+        ASSERT(!lt_key_allowed(promote, "source"));
+        ASSERT(input != NULL);
+        if (input) {
+            ASSERT(lt_call(zcl_native_handle_lab_run,
+                           "{\"file\":\"" LT_FIX "hello.c\",\"source\":\"int main(void){return 0;}\"}",
+                           "zcl.lab_run.v1", &r));
+            ASSERT(lt_failed_with(&r, "LAB_BAD_INPUT"));
+            zcl_command_reply_free(&r);
+            ASSERT(lt_call(zcl_native_handle_lab_run, "{\"source\":\"\"}", "zcl.lab_run.v1", &r));
+            ASSERT(lt_failed_with(&r, "LAB_BAD_INPUT"));
+            zcl_command_reply_free(&r);
+            ASSERT(lt_call(zcl_native_handle_lab_run, "{\"stdin\":\"x\"}", "zcl.lab_run.v1", &r));
+            ASSERT(lt_failed_with(&r, "LAB_BAD_INPUT"));
+            zcl_command_reply_free(&r);
+            int n = snprintf(input, 32, "{\"source\":\"");
+            memset(input + n, 'x', LAB_SRC_MAX + 1);
+            snprintf(input + n + LAB_SRC_MAX + 1, 16, "\"}");
+            ASSERT(lt_call(zcl_native_handle_lab_run, input, "zcl.lab_run.v1", &r));
+            ASSERT(lt_failed_with(&r, "LAB_TOO_LARGE"));
+            zcl_command_reply_free(&r);
+            ASSERT_EQ(lab_compile_count(), compiles);
+        }
+        free(input);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_lab_case_capture_allocation(void)
 {
     int failures = 0;
@@ -1767,6 +1874,9 @@ int test_lab(void)
     failures += test_lab_test_inline_and_cache();
     failures += test_lab_test_stderr();
     failures += test_lab_refusals();
+    failures += test_lab_inline_source();
+    failures += test_lab_inline_test_cases();
+    failures += test_lab_inline_refusals();
     failures += test_lab_show_readonly();
     failures += test_lab_unconfined_seam();
     failures += test_lab_case_capture_allocation();

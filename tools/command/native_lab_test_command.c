@@ -690,23 +690,28 @@ void lab_test_context(const struct zcl_command_request *request,
     struct lab_cases cs;
     struct lab_ctx local;
     bool own_ctx = ctx == NULL;
-    const char *file = lab_in_str(request, "file");
+    const char *file, *source;
     if (own_ctx)
         ctx = &local;
     bool ok = lab_in_uint(request, "timeout_ms", LAB_TIMEOUT_DEFAULT_MS,
                           LAB_TIMEOUT_MAX_MS, &r.timeout_ms) &&
               lab_in_uint(request, "mem_mb", LAB_MEM_DEFAULT_MB, LAB_MEM_MAX_MB,
                           &r.mem_mb);
-    if (!file || !ok) {
+    if (!lab_in_program(request, &file, &source, reply,
+                        "usage: lab test <file.c> --cases=<json file or array>, "
+                        "or source as input text instead of file"))
+        return;
+    if (!ok) {
         lab_fail(reply, "LAB_BAD_INPUT", "normalize",
-                 "usage: lab test <file.c> --cases=<json file or array>");
+                 "timeout_ms is 1..60000, mem_mb 1..2048");
         return;
     }
     if (!lab_cases_load(request, &cs, parsed)) {
         lab_fail(reply, "LAB_BAD_CASES", "normalize",
                  "cases is a JSON array of 1..256 objects with name, and "
                  "optional stdin, args, expect_stdout, expect_exit (0..255)");
-    } else if (!own_ctx || lab_ctx_read(ctx, file, reply)) {
+    } else if (!own_ctx || (source ? lab_ctx_read_inline(ctx, source, reply)
+                                   : lab_ctx_read(ctx, file, reply))) {
         if (!lab_root_test(ctx, &cs, r.sanitize, r.timeout_ms, r.mem_mb))
             lab_fail(reply, "LAB_ALLOC", "root", "the lab could not allocate");
         else if (r.fresh || !lab_cache_serve(ctx, reply)) {

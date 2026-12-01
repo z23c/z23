@@ -44,6 +44,12 @@ enum {
     LAB_WORKDIR_MAX = 64 * 1024 * 1024,
 };
 
+/* The receipt's `file` for a program that arrived as request text (`source`)
+ * rather than as a path: nothing on disk names it. */
+#define LAB_SOURCE_INLINE "<inline>"
+/* Compiler-visible basename of an inline program inside its compile directory. */
+#define LAB_SOURCE_INLINE_BASE "inline.c"
+
 struct lab_dirs {
     char base[LAB_PATH];
     char cc[LAB_PATH];
@@ -117,6 +123,10 @@ enum lab_err lab_toolchain_find(struct lab_toolchain *tc);
 /* Read a source file: a .c path naming a regular file this user owns,
  * at most LAB_SRC_MAX bytes. */
 enum lab_err lab_source_load(const char *path, struct lab_source *src);
+/* Hold a program that arrived as request text: 1..LAB_SRC_MAX bytes, no NUL,
+ * path LAB_SOURCE_INLINE and base LAB_SOURCE_INLINE_BASE, so compile, root,
+ * receipt and cache treat it exactly like a loaded file. */
+enum lab_err lab_source_inline(const char *text, struct lab_source *src);
 void lab_source_free(struct lab_source *src);
 
 /* Compile with -std=c23 -O1 -g -Wall -Wextra -Werror -pedantic, libc and libm

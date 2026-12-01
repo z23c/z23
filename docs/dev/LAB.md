@@ -25,6 +25,14 @@ Linux only. Where Landlock or seccomp cannot be applied, `lab run` and
 | `z23 lab show <root>` | print the stored receipt for a root |
 | `z23 lab promote <file.c> --cases=<json> --name=<n> --version=<v> --key=<file>` | sign a file that passes its cases as a one-shot plugin; receipt `zcl.lab_promote.v1` |
 
+The program reaches the lab one of two ways: `file` (a `.c` path) or
+`source` (the same text inline in the `--input` document, at most 256 KiB).
+Exactly one of them is required; both, neither or an empty one is
+`LAB_BAD_INPUT`, and `source` over 256 KiB is `LAB_TOO_LARGE`. An inline
+program is compiled as `inline.c` and its receipt says `"file":"<inline>"`;
+the root is the SHA3-512 of the bytes either way, so an inline program and a
+file holding the same bytes under a different name are two programs.
+`lab promote` still takes `file` only: it signs and exports what it loads.
 `lab run` inputs: `stdin` (string, at most 64 KiB), `args` (at most 32
 strings), `sanitize` (default true), `timeout_ms` (default 5000, at most
 60000), `mem_mb` (default 256, at most 2048), `fresh`, `compile_only`.
@@ -111,7 +119,7 @@ and the added field framing share the existing 16 KiB diagnostic allowance;
 
 | Limit | Value |
 |---|---|
-| Source | one regular `.c` file you own, no symlink, at most 256 KiB |
+| Source | one regular `.c` file you own, no symlink, or inline `source` text; at most 256 KiB either way |
 | Compile | `-std=c23 -O1 -g -Wall -Wextra -Werror -pedantic`, libc and libm only, 30 s wall |
 | Sanitizers | `-fsanitize=address,undefined`; if the toolchain lacks them the receipt says `sanitizer.status:"unavailable"` and the program is built without |
 | Captured output | 64 KiB each for stdout and stderr; `*_truncated` is set when more was written |
@@ -213,7 +221,10 @@ its cases.
 Through MCP (`z23 mcp serve`, no `--checkout` needed) `lab.run` and `lab.test`
 run with `z23_run` and an `idempotency_key` in `input`, for example
 `{"path":"lab.run","input":{"file":"/abs/solve.c","idempotency_key":"try-1"}}`;
-without the key the call is refused with `IDEMPOTENCY_KEY_REQUIRED`. The key
+with `source` the program rides in the same call, for example
+`{"path":"lab.run","input":{"source":"#include <stdio.h>\\nint main(void){puts(\"hi\");}\\n","idempotency_key":"try-1"}}`,
+so an assistant needs no checkout, file or worktree to get ground truth. The
+receipt says `"file":"<inline>"` and the compiler saw `inline.c`. Without the key the call is refused with `IDEMPOTENCY_KEY_REQUIRED`. The key
 is not part of the root, so a repeat with a new key still answers from the
 stored receipt. `lab.show` is a read. `plugin.call` stays CLI-only: it needs
 owner authority, which the adapter refuses.
