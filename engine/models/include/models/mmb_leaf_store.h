@@ -67,6 +67,14 @@ const uint8_t *mmb_leaf_store_get(const struct mmb_leaf_store *store,
  * Returns pointer to contiguous 32-byte hashes. */
 const uint8_t (*mmb_leaf_store_all(const struct mmb_leaf_store *store))[32];
 
+/* Drop the resident pages of the leaf map once a full scan is done (boot
+ * validation, the snapshot-offer replay). Pure residency: the mapping stays
+ * valid and the next reader of a dropped page faults the same bytes back in
+ * from the file, so nothing is written. Returns the page-aligned boundary the
+ * whole pages below it were released from (zero first); 0 where the platform
+ * has no drop primitive. A partial tail page stays resident. */
+size_t mmb_leaf_store_release_residency(struct mmb_leaf_store *store);
+
 /* Rebuild from block index: iterate all blocks, compute leaf hashes,
  * write to file. Called at startup if file is missing or short.
  * Returns number of leaves written. */

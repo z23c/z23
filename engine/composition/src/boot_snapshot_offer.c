@@ -479,6 +479,10 @@ static void snapshot_offer_embed_replayed_mmb_root(struct snapshot_offer *offer,
             for (uint64_t i = 0; i < replay_count; i++)
                 mmb_append_hash(&replay, lh[i]);
             mmb_root(&replay, offer->mmb_root);
+            /* The replay is the last full read of the leaf map on this boot
+             * (the offer service starts after the boot validation released
+             * it once already); drop what it faulted before the map idles. */
+            (void)mmb_leaf_store_release_residency(&g_mmb_leaf_store);
 #ifdef ZCL_TESTING
             if (g_offer_root_hook) g_offer_root_hook();
 #endif

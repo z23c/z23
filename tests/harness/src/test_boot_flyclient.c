@@ -295,6 +295,29 @@ static int mmb_reconcile_guard_checks(const char *dir)
 }
 
 #if defined(__linux__)
+/* True when /proc/self/pagemap was read for every whole page of the leaf map;
+ * *any then says whether at least one is still present (bit 63). The partial
+ * tail page is excluded: the release primitive keeps it. */
+static bool mmb_map_pages_present(const struct mmb_leaf_store *s, bool *any)
+{
+    long page_l = sysconf(_SC_PAGESIZE);
+    if (page_l <= 0 || !s->mapping.data) return false;
+    size_t pg = (size_t)page_l, pages = s->mapping.size / pg;
+    if (pages == 0) return false;
+    int fd = open("/proc/self/pagemap", O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = true;
+    *any = false;
+    for (size_t i = 0; i < pages && ok; i++) {
+        uint64_t entry = 0;
+        off_t at = (off_t)(((uintptr_t)s->mapping.data / pg + i) * sizeof(entry));
+        ok = pread(fd, &entry, sizeof(entry), at) == (ssize_t)sizeof(entry);
+        if ((entry >> 63) & 1u) *any = true;
+    }
+    close(fd);
+    return ok;
+}
+
 static bool mmb_prepare_marks(struct node_db *db)
 {
     static const char *const names[] = {"svc.mmb.prepare.open", "svc.mmb.prepare.reconcile",
@@ -321,9 +344,17 @@ static int mmb_prepare_timing_checks(struct boot_svc_ctx *svc, const char *dir,
     struct node_db timing_db;
     bool timing_ready = node_db_open(&timing_db, ":memory:");
     boot_flight_recorder_reset_buffer_for_testing();
+    bool prepared = seeded && boot_prepare_mmb_leaf_store(svc, dir, NULL);
+    /* Read residency before anything touches a leaf again: validation just
+     * read every page, so a whole page still present was never released. The
+     * stores_equal read below then refaults the released pages and proves the
+     * bytes came back unchanged. */
+    bool resident = true;
+    bool pagemap_read = mmb_map_pages_present(&g_mmb_leaf_store, &resident);
+    BFC_CHECK("boot prepare releases the validated leaf map from RSS",
+              prepared && pagemap_read && !resident);
     BFC_CHECK("boot prepare first call extends to the chain",
-              seeded && boot_prepare_mmb_leaf_store(svc, dir, NULL) &&
-              g_mmb_leaf_store.num_leaves == chain_n &&
+              prepared && g_mmb_leaf_store.num_leaves == chain_n &&
               mmb_stores_equal(&g_mmb_leaf_store, ref));
     BFC_CHECK("boot prepare records ordered subphase timings", timing_ready && mmb_prepare_marks(&timing_db));
     if (timing_ready) node_db_close(&timing_db);

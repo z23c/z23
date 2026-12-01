@@ -210,6 +210,17 @@ const uint8_t (*mmb_leaf_store_all(const struct mmb_leaf_store *store))[32]
     return (const uint8_t (*)[32])store->map;
 }
 
+size_t mmb_leaf_store_release_residency(struct mmb_leaf_store *store)
+{
+    if (!store || !store->map) return 0;
+    /* MADV_DONTNEED on this PROT_READ MAP_PRIVATE mapping only drops the
+     * page-table entries; a later read refaults the same file bytes. The
+     * store owns the mapping, so the release lives here, not at the call
+     * sites that finish a full scan. */
+    return platform_read_mapping_release_below(&store->mapping, 0,
+                                               store->mapping.size);
+}
+
 /* The single construction of one MMB leaf hash from the active chain.
  *
  * The same leaf is also built by rpc_blockchain_mmb_catchup

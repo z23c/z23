@@ -530,5 +530,11 @@ bool boot_prepare_mmb_leaf_store(struct boot_svc_ctx *svc,
     printf("[FlyClient] MMB leaf store: %llu hashes, proof %s\n",
            (unsigned long long)g_mmb_leaf_store.num_leaves,
            complete ? "available" : "unavailable");
+    /* Validation just read every leaf into the mapping. After boot the map is
+     * read only by a peer FlyClient challenge (a few pages per proof) and the
+     * opt-in snapshot-offer replay, so the ~32 B x leaves it faulted are not
+     * held resident between them: the next reader refaults the same bytes. */
+    printf("[FlyClient] MMB leaf map residency released: %zu bytes\n",
+           mmb_leaf_store_release_residency(&g_mmb_leaf_store));
     return g_mmb_leaf_store.open;
 }
