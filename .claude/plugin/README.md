@@ -61,9 +61,10 @@ instructions.
 and the code index `source_root_sha3` (when an index exists) in its
 `instructions`, and refuses tool calls until that succeeds. Without
 `--checkout` the server still starts: `z23_search`, `z23_describe` and `z23_run`
-work against the built-in registry (including `lab.run` and `lab.test` with an
-`idempotency_key`), while `z23_code` and the `z23_run` leaves that read a source
-tree are refused with `NO_CHECKOUT`; it never falls back to its working
+work against the built-in registry (including `lab.run`, `lab.test` and
+`lab.check` with an `idempotency_key`), while `z23_code` and the
+`z23_run` leaves that read a source tree are refused with `NO_CHECKOUT`; it
+never falls back to its working
 directory. An empty `--checkout=` is refused with `NO_CHECKOUT`. Node-backed leaves use the default datadir and RPC port; pass
 `--datadir=<dir>` and `--rpcport=<n>` after `serve` to aim them elsewhere.
 
@@ -78,6 +79,24 @@ wiki and offer or fetch a swarm bundle directly (`fleet.board.post`,
 mutation keeps the policy above. `select` on `z23_run` and `z23_code` returns
 only the named dot paths (for example `data.posts.*.text`); a truncated reply
 lists the size of each `data` field to select from.
+
+`--hotswap-probe` (off by default) lets `z23_run` run `dev.hotswap.probe`,
+the one owner-authority leaf that is verify-only (`READ_REFUSED_OWNER_AUTHORITY`
+otherwise, a refusal that names this switch and states the same write set).
+It decides one whole path and nothing else: `dev.hotswap.apply` and every
+other owner-authority leaf stay refused with or without the flag, and a live
+swap is applied only by the armed resident dev process (`-hotswap-activate`,
+`ZCL_HOTSWAP_ACTIVATE=1`, the `~/.zclassic-c23-dev` datadir), never through
+this server. The write set is exact: the `so_path` form writes nothing to
+disk (the module is sealed into a memfd and dlopened from there); the
+`source_tu` and `source` forms first build the module under `build/` and in
+the dev artifact cache
+(`${ZCL_DEV_ARTIFACT_CACHE:-~/.cache/zclassic23/dev-artifacts}/hotswap-v1/`),
+which is outside the checkout. Either way nothing is written to the source
+tree, the datadir or the resident node: it dlopens the module, ABI-validates
+it, runs its self-test and commits nothing. It needs `--checkout` like every
+`dev.*` leaf, and a dev build (`z23-dev`). The bundled `.mcp.json` does not
+pass it.
 
 Claude Code substitutes `${CLAUDE_PROJECT_DIR}` in a plugin's `.mcp.json`
 (documented under "Plugin MCP features" at
