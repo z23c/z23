@@ -1666,6 +1666,16 @@ static void sv_page_flow(void)
           strstr(p.s->view.avail, "12.5 ZCL"));
     p.n.m.testnet = false;
     p.n.m.chain = original;
+    type(&p, "s_addr1", ZR);
+    type(&p, "s_amt1", "0.1");
+    CHECK("a regtest address pasted on mainnet paints the invalid field style",
+          node_style(&p, "s_addr1", GS_INPUT_INVALID));
+    act(&p, "send.review", NULL);
+    CHECK("manual wrong-network review opens an error and never calls z_sendmany",
+          p.s->dlg == ZW_DLG_ERROR && strstr(p.s->dlg_body, "connected main network") && sends_of(&p) == 0);
+    act(&p, "send.close", NULL);
+    type(&p, "s_addr1", "");
+    type(&p, "s_amt1", "");
     page_review(&p);
     page_confirm(&p);
     page_send(&p);

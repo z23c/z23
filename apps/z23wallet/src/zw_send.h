@@ -27,6 +27,8 @@
 /* ---- addresses (Settings::isValidAddress) ---- */
 enum zw_addr_type { ZW_AT_INVALID, ZW_AT_SAPLING, ZW_AT_SPROUT, ZW_AT_TRANSPARENT };
 enum zw_addr_type zw_addr_check(const char *addr);
+/* A NULL chain uses the native wallet's format check. */
+bool zw_send_address_valid(const char *address, const char *chain);
 bool zw_addr_is_z(const char *addr); /* valid and a z-address (Sapling or Sprout) */
 bool zw_addr_is_t(const char *addr); /* valid and transparent */
 void zw_sha256(const uint8_t *data, size_t len, uint8_t out[32]);

@@ -272,7 +272,8 @@ static void view_recipient(const struct zw_send *s, const struct zw_model *m, si
     size_t n = zw_trimmed(r->addr, &a);
     char addr[ZW_ADDR_MAX];
     snprintf(addr, sizeof(addr), "%.*s", (int)(n < sizeof(addr) ? n : sizeof(addr) - 1), a);
-    v->addr_state[i] = !n ? ZW_FIELD_EMPTY : zw_addr_check(addr) != ZW_AT_INVALID ? ZW_FIELD_VALID : ZW_FIELD_INVALID;
+    const char *chain = m->profile == ZW_PROFILE_ZCLASSICD ? m->chain.chain : NULL;
+    v->addr_state[i] = !n ? ZW_FIELD_EMPTY : zw_send_address_valid(addr, chain) ? ZW_FIELD_VALID : ZW_FIELD_INVALID;
     int64_t z;
     enum zw_amt k = zw_amount_text(r->amount, &z);
     v->amt_state[i] = k == ZW_AMT_EMPTY ? ZW_FIELD_EMPTY : k == ZW_AMT_OK ? ZW_FIELD_VALID : ZW_FIELD_INVALID;

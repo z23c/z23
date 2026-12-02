@@ -376,6 +376,12 @@ static bool on_payment_network(const char *address, int network)
     return network == 0 ? version == 0x1cb8 || version == 0x1cbd : version == 0x1d25 || version == 0x1cba;
 }
 
+bool zw_send_address_valid(const char *address, const char *chain)
+{
+    return zw_addr_check(address) != ZW_AT_INVALID &&
+           (!chain || on_payment_network(address, zw_receive_network_index(chain)));
+}
+
 static bool recipient_error(const struct zw_rcpt *r, const char *chain, char *err, size_t cap)
 {
     char a[ZW_ADDR_MAX];
