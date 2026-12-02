@@ -41,6 +41,43 @@ static int boot_fixture(const char *dest)
     return bad;
 }
 
+static int boot_check_published(char *built, const char *output)
+{
+    built[strcspn(built, "\n")] = '\0';
+    if (strcmp(built, zcf("%s/zcc", output)) != 0 || access(built, X_OK) != 0) {
+        zc_fail("isolated bootstrap did not publish its executable");
+        return 1;
+    }
+    return 0;
+}
+
+static pid_t boot_start(const char *checkout, const char *output,
+                        const char *outf, const char *const *extra)
+{
+    const char *env[4] = { zcf("ZCL_BIN_DIR=%s", output) };
+    for (int i = 0; extra && extra[i] && i < 2; i++)
+        env[i + 1] = extra[i];
+    struct zc_cmd c = { .argv = ZC_ARGV(zcf("%s/tools/dev/zcc_bootstrap.sh", checkout)),
+        .env = env, .outf = outf };
+    return zc_start(&c);
+}
+
+static int boot_finish(pid_t pid, const char *output, const char *outf)
+{
+    char built[ZC_PATH] = "";
+    if (pid <= 0 || zc_wait(pid) != 0) {
+        zc_fail("isolated bootstrap child failed");
+        return 1;
+    }
+    FILE *f = fopen(outf, "r");
+    if (f) {
+        if (!fgets(built, sizeof built, f))
+            built[0] = '\0';
+        fclose(f);
+    }
+    return boot_check_published(built, output);
+}
+
 static int boot_run(const char *checkout, const char *output, const char *const *extra)
 {
     char built[ZC_PATH];
@@ -53,12 +90,7 @@ static int boot_run(const char *checkout, const char *output, const char *const 
         zc_fail("isolated bootstrap child failed");
         return 1;
     }
-    built[strcspn(built, "\n")] = '\0';
-    if (strcmp(built, zcf("%s/zcc", output)) != 0 || access(built, X_OK) != 0) {
-        zc_fail("isolated bootstrap did not publish its executable");
-        return 1;
-    }
-    return 0;
+    return boot_check_published(built, output);
 }
 
 int zc_boot_status_selftest(void)
@@ -90,42 +122,49 @@ static int boot_probe(const char *a, const char *b, int want_ok, const char *msg
     return zc_want(ok == want_ok, msg);
 }
 
-static int boot_edit_cycle(char *hash)
+static int boot_edit_mutate(const char *root)
 {
-    const char *zc_c = zcf("%s/tools/zcc.c", bs_one);
-    const char *out = zcw("bootstrap-out-one");
+    const char *zc_c = zcf("%s/tools/zcc.c", root);
+    return zc_copy(zc_c, zcw("bootstrap-source-original"), 1) ||
+           zc_sed_first(zc_c, zcw("bootstrap-source"), "usage: zcc <compiler>",
+                        "usage: zcc-fixture <compiler>") ||
+           rename(zcw("bootstrap-source"), zc_c) != 0;
+}
+
+static int boot_edit_check_mutated(const char *edit_bin, const char *hash)
+{
     char now[ZC_SHA];
-    if (zc_copy(zc_c, zcw("bootstrap-source-original"), 1) ||
-        zc_sed_first(zc_c, zcw("bootstrap-source"), "usage: zcc <compiler>",
-                     "usage: zcc-fixture <compiler>") ||
-        rename(zcw("bootstrap-source"), zc_c) != 0 || boot_run(bs_one, out, NULL))
-        return 1;
-    struct zc_cmd u = { .argv = ZC_ARGV(bs_bin), .outf = zcw("bootstrap-usage"), .merge = 1 };
+    struct zc_cmd u = { .argv = ZC_ARGV(edit_bin), .outf = zcw("bootstrap-usage"), .merge = 1 };
     zc_run(&u);
     zc_want(lct_file_has(zcw("bootstrap-usage"), "usage: zcc-fixture <compiler>"),
             "bootstrap source edit did not change the published behavior");
-    zc_want(zc_sha(bs_bin, now) && strcmp(now, hash) != 0,
+    zc_want(zc_sha(edit_bin, now) && strcmp(now, hash) != 0,
             "bootstrap source edit did not change compiler bytes");
-    if (zc_copy(zcw("bootstrap-source-original"), zc_c, 1) || boot_run(bs_one, out, NULL))
-        return 1;
-    zc_want(zc_sha(bs_bin, now) && strcmp(now, hash) == 0,
+    return 0;
+}
+
+static int boot_edit_check_restored(const char *edit_bin, const char *hash)
+{
+    char now[ZC_SHA];
+    zc_want(zc_sha(edit_bin, now) && strcmp(now, hash) == 0,
             "restoring bootstrap source did not restore compiler bytes");
-    u.outf = zcw("bootstrap-restored-usage");
+    struct zc_cmd u = { .argv = ZC_ARGV(edit_bin),
+        .outf = zcw("bootstrap-restored-usage"), .merge = 1 };
     zc_run(&u);
     zc_want(lct_file_has(zcw("bootstrap-restored-usage"), "usage: zcc <compiler>"),
             "restoring bootstrap source mtime retained mutated compiler behavior");
     return 0;
 }
 
-static int boot_probes(void)
+static int boot_probes(const char *bin, const char *root)
 {
-    const char *zc_c = zcf("%s/tools/zcc.c", bs_one);
-    const char *tools = zcf("%s/tools", bs_one);
-    boot_probe(bs_bin, zc_c, 1, "restored bootstrap inputs were not timestamp-fresh");
-    boot_probe(bs_bin, zcw("bootstrap-missing"), 0,
+    const char *zc_c = zcf("%s/tools/zcc.c", root);
+    const char *tools = zcf("%s/tools", root);
+    boot_probe(bin, zc_c, 1, "restored bootstrap inputs were not timestamp-fresh");
+    boot_probe(bin, zcw("bootstrap-missing"), 0,
                "bootstrap probe accepted a missing or non-regular input");
-    boot_probe(bs_bin, tools, 0, "bootstrap probe accepted a missing or non-regular input");
-    boot_probe(bs_bin, NULL, 0, "bootstrap probe accepted no inputs");
+    boot_probe(bin, tools, 0, "bootstrap probe accepted a missing or non-regular input");
+    boot_probe(bin, NULL, 0, "bootstrap probe accepted no inputs");
     boot_probe(tools, zc_c, 0, "bootstrap probe accepted a non-regular binary");
     zc_want(!zc_exists(zcw("bootstrap-probe-cache")), "bootstrap probe created cache state");
     return 0;
@@ -217,23 +256,46 @@ static void boot_sign(void)
     boot_sign_one(zcw("bootstrap-out-two/zcc"));
 }
 
-int zc_sec_boot(void)
+static void boot_verify_wave1(void)
 {
-    char hash[ZC_SHA];
-    const char *out_one = zcw("bootstrap-out-one");
-    zc_str(bs_one, sizeof bs_one, zcw("bootstrap-one"));
-    zc_str(bs_two, sizeof bs_two, zcw("bootstrap-two"));
-    zc_str(bs_bin, sizeof bs_bin, zcw("bootstrap-out-one/zcc"));
-    if (boot_fixture(bs_one) || boot_fixture(bs_two) || boot_run(bs_one, out_one, NULL) ||
-        boot_run(bs_one, zcw("bootstrap-out-repeat"), NULL) ||
-        boot_run(bs_two, zcw("bootstrap-out-two"), NULL))
-        return 1;
     zc_want(zc_same(bs_bin, zcw("bootstrap-out-repeat/zcc")),
             "identical bootstrap sources rebuilt to different compiler bytes");
     zc_want(zc_same(bs_bin, zcw("bootstrap-out-two/zcc")),
             "physical checkout location changed bootstrap compiler bytes");
     boot_sign();
-    if (!zc_sha(bs_bin, hash) || boot_edit_cycle(hash) || boot_probes())
+}
+
+int zc_sec_boot(void)
+{
+    char hash[ZC_SHA];
+    const char *out_one = zcw("bootstrap-out-one");
+    const char *out_rep = zcw("bootstrap-out-repeat");
+    const char *out_two = zcw("bootstrap-out-two");
+    const char *bin_two = zcw("bootstrap-out-two/zcc");
+    zc_str(bs_one, sizeof bs_one, zcw("bootstrap-one"));
+    zc_str(bs_two, sizeof bs_two, zcw("bootstrap-two"));
+    zc_str(bs_bin, sizeof bs_bin, zcw("bootstrap-out-one/zcc"));
+    if (boot_fixture(bs_one) || boot_fixture(bs_two))
         return 1;
-    return boot_tail(hash);
+    pid_t p_rep = boot_start(bs_one, out_rep, zcw("boot-rep.out"), NULL);
+    pid_t p_two = boot_start(bs_two, out_two, zcw("boot-two.out"), NULL);
+    int r_one = boot_run(bs_one, out_one, NULL);
+    int r_rep = boot_finish(p_rep, out_rep, zcw("boot-rep.out"));
+    int r_two = boot_finish(p_two, out_two, zcw("boot-two.out"));
+    if (r_one || r_rep || r_two || !zc_sha(bs_bin, hash))
+        return 1;
+    boot_verify_wave1();
+    if (boot_edit_mutate(bs_two))
+        return 1;
+    /* Overwrite-invalidate existing out_two/zcc on source edit while
+     * out_one/zcc verifies unchanged freshness + flag-edit overwrite. */
+    pid_t p_ed1 = boot_start(bs_two, out_two, zcw("boot-ed1.out"), NULL);
+    int r_tail = boot_tail(hash);
+    int r_ed1 = boot_finish(p_ed1, out_two, zcw("boot-ed1.out"));
+    if (r_tail || r_ed1 || boot_edit_check_mutated(bin_two, hash))
+        return 1;
+    if (zc_copy(zcw("bootstrap-source-original"), zcf("%s/tools/zcc.c", bs_two), 1) ||
+        boot_run(bs_two, out_two, NULL))
+        return 1;
+    return boot_edit_check_restored(bin_two, hash) || boot_probes(bin_two, bs_two);
 }

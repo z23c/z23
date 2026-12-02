@@ -469,6 +469,8 @@ static int nl_linux_fake(void)
 int zc_sec_named(void)
 {
     int lin = is_linux();
+    if (lin && !lt_cc[0] && !lt_select_compiler())
+        return 1;
     if (zc_put("named.c", "#include <math.h>\n#include <stdio.h>\nint main(void)"
                "{volatile double v=81.0;printf(\"%.0f\\n\",sqrt(v));return 7;}\n") ||
         csr_mkdirs(zcw("nlfake")) || csr_mkdirs(zcw("nl.a")) || csr_mkdirs(zcw("nl.b")) ||

@@ -8,9 +8,11 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include "lintc_text.h"
 #include "lintc.h"
@@ -121,6 +123,153 @@ static int zs_changed_selection(void)
     return zs_catalog_self_entry();
 }
 
+static int zs_pg_slow(void)
+{
+    struct timespec ts = { 0, 20000000L };
+    nanosleep(&ts, NULL);
+    fputs("out0\n", stdout);
+    return 0;
+}
+
+static int zs_pg_softfail(void)
+{
+    fputs("out1\n", stdout);
+    zc_fail("soft-a");
+    zc_fail("soft-b");
+    return 0;
+}
+
+static int zs_pg_fast(void)
+{
+    fputs("out2\n", stdout);
+    return 0;
+}
+
+static int zs_pg_fatal(void)
+{
+    fputs("fatal1\n", stdout);
+    return 3;
+}
+
+static int zs_pg_after_fatal(void)
+{
+    fputs("after2\n", stdout);
+    return 1;
+}
+
+static int zs_capture_groups(const struct zc_group *gs, size_t n,
+                             const char *out_file, const char *err_file,
+                             int *failures_out)
+{
+    int saved_out = dup(STDOUT_FILENO), saved_err = dup(STDERR_FILENO);
+    int fd_out = open(out_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd_err = open(err_file, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (saved_out < 0 || saved_err < 0 || fd_out < 0 || fd_err < 0) {
+        if (saved_out >= 0) close(saved_out);
+        if (saved_err >= 0) close(saved_err);
+        if (fd_out >= 0) close(fd_out);
+        if (fd_err >= 0) close(fd_err);
+        return -1;
+    }
+    fflush(NULL);
+    dup2(fd_out, STDOUT_FILENO);
+    dup2(fd_err, STDERR_FILENO);
+    close(fd_out);
+    close(fd_err);
+    zc.failures = 0;
+    zc.overflow = 0;
+    int rc = zc_run_groups_parallel(gs, n, n);
+    fflush(NULL);
+    dup2(saved_out, STDOUT_FILENO);
+    dup2(saved_err, STDERR_FILENO);
+    close(saved_out);
+    close(saved_err);
+    *failures_out = zc.failures;
+    zc.failures = 0;
+    zc.overflow = 0;
+    return rc;
+}
+
+static int zs_read_small(const char *path, char *buf, size_t cap)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return -1;
+    size_t n = fread(buf, 1, cap - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+    return 0;
+}
+
+static int zs_parallel_partial_and_foreign(void)
+{
+    char huge[ZC_PATH];
+    memset(huge, 'x', sizeof huge - 1);
+    huge[sizeof huge - 1] = '\0';
+    struct zc_group partial_soft[] = {
+        { "ps0", 10, 0, { zs_pg_softfail, NULL, NULL, NULL } },
+        { "ps1", 1,  0, { zs_pg_fast, NULL, NULL, NULL } },
+        { huge,  5,  0, { zs_pg_fast, NULL, NULL, NULL } },
+    };
+    struct zc_group partial_fatal[] = {
+        { "pf0", 10, 0, { zs_pg_fatal, NULL, NULL, NULL } },
+        { "pf1", 1,  0, { zs_pg_fast, NULL, NULL, NULL } },
+        { huge,  5,  0, { zs_pg_fast, NULL, NULL, NULL } },
+    };
+    char buf[512];
+    int fails = 0;
+    struct zc_cmd fc = { .argv = ZC_ARGV("sh", "-c", "exit 0") };
+    pid_t foreign = zc_start(&fc);
+    if (foreign <= 0)
+        return zs_fail("parallel foreign child spawn");
+    int rc = zs_capture_groups(partial_soft, 3, zcw("pg-psoft.out"),
+                               zcw("pg-psoft.err"), &fails);
+    int foreign_rc = zc_wait(foreign);
+    if (foreign_rc != 0)
+        return zs_fail("parallel pool reaped an unrelated foreign child");
+    if (rc != 2 || fails != 2 ||
+        zs_read_small(zcw("pg-psoft.out"), buf, sizeof buf) != 0 ||
+        strcmp(buf, "out1\n") != 0 ||
+        !lct_file_has(zcw("pg-psoft.err"), "soft-a"))
+        return zs_fail("partial spawn failure lost earlier worker diagnostics");
+    rc = zs_capture_groups(partial_fatal, 3, zcw("pg-pfatal.out"),
+                           zcw("pg-pfatal.err"), &fails);
+    if (rc != 3 ||
+        zs_read_small(zcw("pg-pfatal.out"), buf, sizeof buf) != 0 ||
+        strcmp(buf, "fatal1\n") != 0)
+        return zs_fail("partial spawn failure hid earlier fatal precedence");
+    return 0;
+}
+
+static int zs_parallel_groups(void)
+{
+    static const struct zc_group order_gs[] = {
+        { "p0", 1,  0, { zs_pg_slow, NULL, NULL, NULL } },
+        { "p1", 5,  0, { zs_pg_softfail, NULL, NULL, NULL } },
+        { "p2", 10, 0, { zs_pg_fast, NULL, NULL, NULL } },
+    };
+    static const struct zc_group stop_gs[] = {
+        { "s0", 1,  0, { zs_pg_slow, NULL, NULL, NULL } },
+        { "s1", 5,  0, { zs_pg_fatal, NULL, NULL, NULL } },
+        { "s2", 10, 0, { zs_pg_after_fatal, NULL, NULL, NULL } },
+    };
+    char buf[512];
+    int fails = 0;
+    int rc = zs_capture_groups(order_gs, 3, zcw("pg-order.out"), zcw("pg-order.err"), &fails);
+    if (rc != 0 || fails != 2 ||
+        zs_read_small(zcw("pg-order.out"), buf, sizeof buf) != 0 ||
+        strcmp(buf, "out0\nout1\nout2\n") != 0 ||
+        !lct_file_has(zcw("pg-order.err"), "soft-a") ||
+        !lct_file_has(zcw("pg-order.err"), "soft-b"))
+        return zs_fail("parallel group replay order or failure count");
+    rc = zs_capture_groups(stop_gs, 3, zcw("pg-stop.out"), zcw("pg-stop.err"), &fails);
+    if (rc != 3 ||
+        zs_read_small(zcw("pg-stop.out"), buf, sizeof buf) != 0 ||
+        strcmp(buf, "out0\nfatal1\n") != 0)
+        return zs_fail("parallel group fatal early-stop precedence");
+    return zs_parallel_partial_and_foreign();
+}
+
 int check_zcc_cache_selftest(void)
 {
     int rc;
@@ -128,10 +277,12 @@ int check_zcc_cache_selftest(void)
     if (zc_mkwork("zcl-zcc-selftest.XXXXXX"))
         return zs_fail("scratch directory");
     rc = zs_child() || zs_wait_owner() || zs_files() || zs_text() ||
-         zs_changed_selection() || zc_boot_status_selftest();
+         zs_changed_selection() || zc_boot_status_selftest() ||
+         zs_parallel_groups();
     rap_rm_rf(zc.work);
     if (rc == 0)
         puts("check_zcc_cache: selftest OK (child ownership, capture, exit and signal codes, "
-             "env set/unset, log counting, LOOKUP matching, sed, find, copy, changed-input selection, bootstrap status)");
+             "env set/unset, log counting, LOOKUP matching, sed, find, copy, changed-input selection, "
+             "bootstrap status, parallel groups)");
     return rc;
 }

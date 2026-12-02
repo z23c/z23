@@ -91,6 +91,17 @@ int zc_stage_build(const char *tag, const char *const *env, char sha[ZC_SHA]);
 struct lint_changed;
 int zc_changed_relevant(const struct lint_changed *ch);
 
+typedef int (*zc_sec_fn)(void);
+enum { ZC_GROUP_MAX_SECS = 4 };
+struct zc_group {
+    const char *name;
+    int priority;
+    int check_unkey;
+    zc_sec_fn secs[ZC_GROUP_MAX_SECS];
+};
+int zc_run_groups_parallel(const struct zc_group *groups, size_t count,
+                           size_t max_jobs);
+
 /* Sections: 0 continue, nonzero stop with exit 1. */
 int zc_sec_basic(void);
 int zc_boot_status_selftest(void);
