@@ -463,12 +463,13 @@ dht_jget() {
 }
 dht_native() {
     local dd="$1" rpc="$2"; shift 2
+    if [ "${1:-}" = -regtest ]; then shift; fi
     if [ -n "${DHT_REMOTE_HOST[$rpc]:-}" ]; then
         dht_node_exec "$rpc" "${DHT_REMOTE_DIR[$rpc]}/bin/zclassic23" \
-            "-datadir=$dd" "-rpcport=$rpc" "$@" 2>/dev/null | tail -1
+            -regtest "-datadir=$dd" "-rpcport=$rpc" "$@" 2>/dev/null | tail -1
         return
     fi
-    "$NODE_BIN" -datadir="$dd" -rpcport="$rpc" "$@" 2>/dev/null | tail -1
+    "$NODE_BIN" -regtest -datadir="$dd" -rpcport="$rpc" "$@" 2>/dev/null | tail -1
 }
 dht_status() { dht_native "$1" "$2" zcode network status; }
 
