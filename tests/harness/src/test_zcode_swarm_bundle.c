@@ -365,7 +365,8 @@ static char *bundle_local_rpc(const char *method, const char *params)
         if (bundle_local_mode == 7) return strdup("{\"code\":-32601,\"message\":\"Method not found\",\"method\":\"other\"}");
         struct json_value value = {0};
         bool ok = json_read(&value, params, strlen(params)) && value.type == JSON_ARR &&
-            json_get_bool(json_get(json_at(&value, 0), "local_only"));
+            json_get_bool(json_get(json_at(&value, 0), "local_only")) &&
+            !json_get(json_at(&value, 0), "peer");
         struct json_value body = {0}, data = {0}; json_set_object(&body); json_set_object(&data);
         if (ok) {
             const struct json_value *in = json_at(&value, 0);
@@ -405,6 +406,13 @@ static int bundle_local_bridge_noise(const char *root, const char *sha,
     json_push_kv_str(&input, "peer", BUNDLE_NOISE_PEER);
     struct zcl_command_request request = {.input = &input};
     struct zcl_command_reply reply;
+    bundle_local_mode = 0; bundle_local_calls = bundle_add_calls = 0;
+    zcl_command_reply_init(&reply, "zcl.fleet_bundle_fetch.v1");
+    zcl_native_handle_fleet_bundle_fetch(&request, &reply);
+    SW_CHECK("bundle bridge: cached Noise offer needs no resident selector support",
+        bundle_local_calls == 1 && bundle_add_calls == 0 &&
+        reply.status == ZCL_COMMAND_STATUS_PASSED);
+    zcl_command_reply_free(&reply);
     bundle_local_mode = 1; bundle_local_calls = bundle_add_calls = 0;
     zcl_command_reply_init(&reply, "zcl.fleet_bundle_fetch.v1");
     zcl_native_handle_fleet_bundle_fetch(&request, &reply);
@@ -1870,7 +1878,7 @@ static bool bundle_selector_observation(const struct json_value *body, bool expe
     const char *support = json_get_str(json_get(facts, "resident_selector_support"));
     const char *method = json_get_str(json_get(facts, "rpc_method"));
     return source && !strcmp(source, "resident-rpc") && support && !strcmp(support, "unobserved") &&
-        method && !strcmp(method, bundle_selector_mode == 7 ? "fleet_bundle_fetch_local" : "fleet_bundle_fetch") &&
+        method && !strcmp(method, "fleet_bundle_fetch") &&
         json_get_bool(json_get(facts, "local_selector_valid")) &&
         bundle_timeout_next_step(json_at(json_get(body, "next"), 0),
             "zcode.package.peers", "root", BUNDLE_TIMEOUT_ROOT);
@@ -1929,8 +1937,9 @@ static int bundle_case_resident_selector(void)
 {
     int failures = 0;
     SW_CHECK("bundle: typed resident refusal preserves failure and observes exact root without fallback",
-        bundle_selector_case(BUNDLE_NOISE_PEER, 0, true, false) &&
-        bundle_selector_case(BUNDLE_NOISE_PEER, 7, true, false));
+        bundle_selector_case(BUNDLE_NOISE_PEER, 0, true, false));
+    SW_CHECK("bundle: local store refusal is independent of the network selector",
+        bundle_selector_case(BUNDLE_NOISE_PEER, 7, false, false));
     SW_CHECK("bundle: local malformed selector and onion refusal are not Noise capability observations",
         bundle_selector_case("noise:short", 0, false, true) &&
         bundle_selector_case(BUNDLE_ONION, 0, false, false));

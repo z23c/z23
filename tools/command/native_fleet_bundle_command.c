@@ -110,8 +110,7 @@ static bool fbc_resident_noise_refusal(const char *method, const char *peer,
                                       const struct json_value *body)
 {
     const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
-    bool fetch = !strcmp(method, "fleet_bundle_fetch") || !strcmp(method, "fleet_bundle_fetch_local");
-    return fetch && fbc_unmutated_refusal(body) &&
+    return !strcmp(method, "fleet_bundle_fetch") && fbc_unmutated_refusal(body) &&
         zcl_fleet_bundle_peer_is_noise(peer, NULL) &&
         code && !strcmp(code, "BAD_PEER") && message && message[0];
 }
@@ -408,6 +407,8 @@ static void fbc_fetch_resident(struct vcs_package_store *store,
     }
 }
 
+/* These fields identify and verify the local bytes. The peer only selects
+ * a source when a network fetch is needed. */
 static bool fbc_fwd_object(const struct fbc_fetch_in *in,
                            struct json_value *fwd)
 {
@@ -420,8 +421,6 @@ static bool fbc_fwd_object(const struct fbc_fetch_in *in,
     ok = ok && json_push_kv_str(fwd, "sha256", hex);
     ok = ok && json_push_kv_int(fwd, "size", (int64_t)in->args.size);
     ok = ok && json_push_kv_str(fwd, "out", in->args.out_path);
-    if (in->peer)
-        ok = ok && json_push_kv_str(fwd, "peer", in->peer);
     return ok;
 }
 
@@ -457,7 +456,6 @@ static enum fbc_local_result fbc_local_invalid(struct zcl_command_reply *reply)
 }
 
 static enum fbc_local_result fbc_local_refusal(const struct json_value *body,
-                                                const struct fbc_fetch_in *in,
                                                 struct zcl_command_reply *reply)
 {
     const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
@@ -469,8 +467,6 @@ static enum fbc_local_result fbc_local_refusal(const struct json_value *body,
         return FBC_LOCAL_MISS;
     fbc_fail(reply, code, message, retryable && json_get_bool(retryable),
              mutated && json_get_bool(mutated), FBC_FETCH_CMD);
-    char root[65]; zcl_hex_encode(in->args.root, 32, root);
-    fbc_resident_selector_hint("fleet_bundle_fetch_local", in->peer, root, body, reply);
     return FBC_LOCAL_ERROR;
 }
 
@@ -481,7 +477,7 @@ static enum fbc_local_result fbc_local_response(const struct json_value *body,
     const struct json_value *ok = json_get(body, "ok");
     if (!ok && fbc_local_old_node(body)) return FBC_LOCAL_MISS;
     if (!ok || ok->type != JSON_BOOL) return fbc_local_invalid(reply);
-    if (!json_get_bool(ok)) return fbc_local_refusal(body, in, reply);
+    if (!json_get_bool(ok)) return fbc_local_refusal(body, reply);
     const struct json_value *data = json_get(body, "data");
     if (!fbc_local_complete(data, in) || !json_copy_checked(&reply->data, data))
         return fbc_local_invalid(reply);
@@ -650,7 +646,8 @@ static void fbc_fetch_poll(struct fbc_fetch_in *in,
                            struct zcl_command_reply *reply)
 {
     struct json_value fwd;
-    if (!fbc_fwd_object(in, &fwd)) {
+    if (!fbc_fwd_object(in, &fwd) ||
+        (in->peer && !json_push_kv_str(&fwd, "peer", in->peer))) {
         json_free(&fwd);
         fbc_fail(reply, "ARG_BUILD_FAILED", "could not encode the request", false, false, FBC_FETCH_CMD);
         return;
