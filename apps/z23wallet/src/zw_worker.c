@@ -39,6 +39,7 @@ static void push_result(struct zw_worker *w, struct zw_result *r)
     w->ring[(w->head + w->count) % RESULT_CAP] = *r;
     r->bal = NULL; /* ownership moved into the ring */
     r->act = NULL;
+    r->receive_roster = NULL;
     w->count++;
 }
 
@@ -164,6 +165,7 @@ size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)
         out[i] = w->ring[(w->head + i) % RESULT_CAP];
         w->ring[(w->head + i) % RESULT_CAP].bal = NULL;
         w->ring[(w->head + i) % RESULT_CAP].act = NULL;
+        w->ring[(w->head + i) % RESULT_CAP].receive_roster = NULL;
     }
     w->head = (w->head + n) % RESULT_CAP;
     w->count -= n;

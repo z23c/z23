@@ -1,7 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: the Receive screen. Shows one private address the wallet already
  * holds, with a scannable QR encoding the exact displayed address. */
+#include <string.h>
 #include "zw.h"
+#include "zw_send.h"
 #include "encoding/qr.h"
 
 static const char *listed_sapling(const struct zw_balances *list, int network)
@@ -22,6 +24,8 @@ const char *zw_receive_address(const struct zw_model *m)
     if (!m || m->conn != ZW_CONN_ONLINE) return NULL;
     int network = zw_receive_chain_index(m);
     if (network < 0) return NULL;
+    if (m->rcv.selected[0])
+        return zw_receive_roster_has(&m->rcv, m->rcv.selected) ? m->rcv.selected : NULL;
     if (zw_receive_address_index(m->rcv.fresh_z) == network) return m->rcv.fresh_z;
     listed = listed_sapling(m->rcv.list, network);
     if (!listed) listed = listed_sapling(m->bal, network);
@@ -47,12 +51,103 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
     return "This wallet has no private receive address yet.";
 }
 
+static bool inventory_available(const struct zw_model *m)
+{
+    return m && m->conn == ZW_CONN_ONLINE && zw_receive_chain_index(m) >= 0 &&
+           m->rcv.lookup_done && !m->rcv.lookup_failed && m->rcv.count > 1;
+}
+
+static size_t page_count(const struct zw_receive *r)
+{
+    return 1 + (r->count - 1) / ZW_RECEIVE_PAGE;
+}
+
+static const char *page_address(const struct zw_receive *r, size_t row)
+{
+    size_t index = r->page * ZW_RECEIVE_PAGE + row;
+    return index < r->count ? r->roster[index] : NULL;
+}
+
+static void row_id(size_t row, char id[GUI_ID_MAX])
+{
+    snprintf(id, GUI_ID_MAX, "r_private_%zu", row);
+}
+
+/* Resolve the address painted on the clicked row again against the current
+ * owned roster. An intervening read may have reordered or removed a row. */
+static bool choose_row(struct zw_receive *r, const struct gui_ui *ui, const char *node)
+{
+    for (size_t i = 0; i < ZW_RECEIVE_PAGE; i++) {
+        char id[GUI_ID_MAX];
+        row_id(i, id);
+        if (strcmp(id, node)) continue;
+        const char *shown = gui_ui_get(ui, id);
+        if (!zw_receive_roster_has(r, shown)) return false;
+        snprintf(r->selected, sizeof(r->selected), "%s", shown);
+        r->choosing = false;
+        return true;
+    }
+    return false;
+}
+
+bool zw_receive_inventory_action(struct zw_model *m, struct gui_ui *ui, const struct gui_action *action)
+{
+    if (!inventory_available(m)) return false;
+    struct zw_receive *r = &m->rcv;
+    const char *name = action->name;
+    if (!strcmp(name, "receive.choose")) r->choosing = true;
+    else if (!r->choosing) return false;
+    else if (!strcmp(name, "receive.back")) r->choosing = false;
+    else if (!strcmp(name, "receive.prev") && r->page) r->page--;
+    else if (!strcmp(name, "receive.next") && r->page + 1 < page_count(r)) r->page++;
+    else if (strcmp(name, "receive.select") || !choose_row(r, ui, action->node_id)) return false;
+    r->revision++;
+    return true;
+}
+
+static void inventory_build(struct gui_tree *t, const struct zw_model *m)
+{
+    const struct zw_receive *r = &m->rcv;
+    char caption[80];
+    snprintf(caption, sizeof(caption), "Choose a private address (%zu)", r->count);
+    gui_text(t, "r_inventory_title", GS_HERO_CAPTION, caption);
+    for (size_t i = 0; i < ZW_RECEIVE_PAGE; i++) {
+        const char *addr = page_address(r, i);
+        if (!addr) break;
+        char id[GUI_ID_MAX], text[100];
+        row_id(i, id);
+        zw_send_elide(addr, 20, text, sizeof(text));
+        gui_button(t, id, GS_BUTTON_SECONDARY, text, "receive.select");
+    }
+    gui_box(t, "r_pager", GUI_ROW, GS_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    if (page_count(r) > 1) {
+        gui_button(t, "r_prev", GS_BUTTON_SECONDARY, "Previous", "receive.prev");
+        if (!r->page) gui_flag(t, GUI_F_DISABLED);
+        snprintf(caption, sizeof(caption), "Page %zu of %zu", r->page + 1, page_count(r));
+        gui_text(t, "r_page", GS_BODY, caption);
+        gui_button(t, "r_next", GS_BUTTON_SECONDARY, "Next", "receive.next");
+        if (r->page + 1 == page_count(r)) gui_flag(t, GUI_F_DISABLED);
+    }
+    gui_spacer(t, 1);
+    gui_button(t, "r_back", GS_BUTTON_SECONDARY, "Back", "receive.back");
+    gui_end(t);
+}
+
 void zw_receive_publish(const struct zw_model *m, struct gui_ui *ui)
 {
     const char *addr = zw_receive_address(m);
     if (!ui) return;
     gui_ui_set(ui, "receive.address", addr ? addr : "");
     gui_ui_set(ui, "receive.note", receive_note(m, addr));
+    if (inventory_available(m) && m->rcv.choosing) {
+        for (size_t i = 0; i < ZW_RECEIVE_PAGE; i++) {
+            char id[GUI_ID_MAX];
+            row_id(i, id);
+            const char *visible = page_address(&m->rcv, i);
+            gui_ui_set(ui, id, visible ? visible : "");
+        }
+    }
 }
 
 static void paint_receive_qr(struct gui_surface *surface, struct gui_rect frame, const char *address)
@@ -77,6 +172,11 @@ static void paint_receive_qr(struct gui_surface *surface, struct gui_rect frame,
 void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
 {
     zw_group_begin(t, "r_group", "Receive", 26, 17, true);
+    if (inventory_available(m) && m->rcv.choosing) {
+        inventory_build(t, m);
+        zw_group_end(t, 25, 12);
+        return;
+    }
     bool share = zw_receive_address(m) != NULL;
     if (share) {
         gui_box(t, "r_share", GUI_ROW, GS_BODY);
@@ -96,6 +196,8 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
         gui_end(t);
         gui_end(t);
     }
+    if (inventory_available(m))
+        gui_button(t, "r_choose", GS_BUTTON_SECONDARY, "Choose address", "receive.choose");
     if (zw_receive_can_create(m))
         gui_button(t, "r_create", GS_BUTTON_PRIMARY, "Create private address", "receive.create");
     gui_spacer(t, 1);

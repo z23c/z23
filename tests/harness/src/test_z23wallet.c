@@ -3035,6 +3035,101 @@ static void test_receive_screen(void)
     scene_free(&s);
 }
 
+/* Deterministic 43-byte public address payloads encoded by the project Bech32
+ * codec. The second 5-bit symbol varies from 0 through 7. */
+static const char *const roster_fixture[] = {
+    "zs1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpq6d8g",
+    "zs1qpqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq4qkayw",
+    "zs1qzqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzypy",
+    "zs1qrqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq5qw5zz",
+    "zs1qyqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqrqrlts",
+    "zs1q9qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqhq00gk",
+    "zs1qxqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzqmkdu",
+    "zs1q8qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqkqhxw6",
+};
+
+static void load_roster(struct node *n, struct zw_model *m, size_t count)
+{
+    char json[1400];
+    size_t used = 0;
+    for (size_t i = 0; i < count; i++)
+        used += (size_t)snprintf(json + used, sizeof(json) - used, "%s\"%s\"", i ? "," : "[", roster_fixture[i]);
+    snprintf(json + used, sizeof(json) - used, ",\"%s\",\"" SEND_T1 "\","
+             "\"zregtestsapling19s49yhtrvew3m448t42ygurg9kwqju46hx89t5acdydt5pjnggpfa2vhhw44tnytkdx72zg4t0h\"]",
+             roster_fixture[0]);
+    write_file(n->dir, "z_listaddresses.json", json);
+    struct zw_result r = {.generation = m->generation};
+    (void)zw_query_run(n->rpc, ZW_Q_RECEIVE, &r);
+    (void)zw_model_apply(m, &r);
+}
+
+static bool roster_click(struct scene *s, const char *id)
+{
+    const struct gui_node *node = node_of(s, id);
+    if (!node) return false;
+    struct gui_event click = {.type = GUI_EV_MOUSE_BUTTON};
+    click.button.x = node->frame.x + node->frame.w / 2;
+    click.button.y = node->frame.y + node->frame.h / 2;
+    click.button.button = click.button.clicks = 1;
+    click.button.down = true;
+    struct gui_action act = {0};
+    (void)gui_ui_event(s->ui, &click, &act);
+    click.button.down = false;
+    if (!gui_ui_event(s->ui, &click, &act) || !zw_receive_inventory_action(&s->m, s->ui, &act)) return false;
+    scene_render(s, ZW_SCREEN_RECEIVE, 640, 480, 1.0f);
+    return true;
+}
+
+static void choose_later_address(struct scene *s, struct node *n)
+{
+    scene_render(s, ZW_SCREEN_RECEIVE, 640, 480, 1.0f);
+    CHECK("Receive opens its private address inventory", roster_click(s, "r_choose"));
+    CHECK("the next page is reachable at minimum width", roster_click(s, "r_next") && s->m.rcv.page == 1);
+    char wanted[100];
+    snprintf(wanted, sizeof(wanted), "%s", gui_ui_get(s->ui, "r_private_1"));
+    CHECK("selecting an unfunded address on page two returns to sharing",
+          roster_click(s, "r_private_1") && !s->m.rcv.choosing && !strcmp(s->m.rcv.selected, wanted));
+    CHECK("the selected address matches the painted QR and exact clipboard bytes",
+          receive_qr_matches(s, wanted) && receive_copied(s, wanted));
+    zw_receive_forget(&s->m.rcv, true);
+    CHECK("a refreshing selection cannot share cached fallback funds", !zw_receive_address(&s->m));
+    load_roster(n, &s->m, 8);
+    CHECK("refresh restores selection only after confirming ownership", zw_receive_address(&s->m) &&
+          !strcmp(zw_receive_address(&s->m), wanted) && s->m.rcv.page == 1);
+}
+
+static void test_receive_inventory(void)
+{
+    struct node n;
+    bool ready = node_start(&n, NULL, "private_roster");
+    CHECK("private roster fixture starts", ready);
+    if (!ready) { node_stop(&n); return; }
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":1}");
+    struct zw_result r = {0};
+    (void)zw_query_run(n.rpc, ZW_Q_CHAIN, &r);
+    (void)zw_model_apply(&s.m, &r);
+    load_roster(&n, &s.m, 8);
+    CHECK("the full roster excludes duplicates, public addresses and other networks", s.m.rcv.count == 8);
+    choose_later_address(&s, &n);
+    CHECK("owner can browse again without creating an address", roster_click(&s, "r_choose"));
+    load_roster(&n, &s.m, 2);
+    struct gui_action stale = {.name = "receive.select", .node_id = "r_private_1"};
+    CHECK("a disappearing row cannot select its replacement", !zw_receive_inventory_action(&s.m, s.ui, &stale));
+    CHECK("a smaller roster clamps the page and retires removed selection", s.m.rcv.page == 0 && !s.m.rcv.selected[0]);
+    r = (struct zw_result){0};
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":0}");
+    (void)zw_query_run(n.rpc, ZW_Q_CHAIN, &r);
+    (void)zw_model_apply(&s.m, &r);
+    scene_render(&s, ZW_SCREEN_RECEIVE, 640, 480, 1.0f);
+    CHECK("Ironwood handover retires inventory, sharing and selection", !s.m.rcv.count &&
+          !node_of(&s, "r_choose") && !node_of(&s, "r_copy") && !node_of(&s, "r_qr"));
+    CHECK("all roster actions used reads only", !zw_mock_calls(n.mock, "z_getnewaddress"));
+    scene_free(&s);
+    node_stop(&n);
+}
+
 int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
@@ -3044,6 +3139,7 @@ int test_z23wallet(void)
     test_receive_refuses();
     test_receive_qr();
     test_receive_unfunded();
+    test_receive_inventory();
     test_create_owner_mode();
     test_receive_create();
     test_receive_network_switch();

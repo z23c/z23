@@ -367,6 +367,9 @@ static enum zw_err simple_query(struct zw_rpc *r, enum zw_query q, struct zw_res
 
 void zw_result_release(struct zw_result *r)
 {
+    free(r->receive_roster);
+    r->receive_roster = NULL;
+    r->receive_count = 0;
     free(r->bal);
     r->bal = NULL;
     zw_activity_free(r->act);

@@ -236,11 +236,9 @@ static void poll_tick(struct app *a)
     gui_window_timer_set(a->win, T_POLL, poll_delay_ms(a), false);
 }
 
-static void invalidate_spend_snapshot(struct app *a)
+static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 {
-    a->model.rcv.creating = a->model.rcv.create_failed = false;
-    a->model.rcv.listed_z[0] = '\0';
-    a->model.rcv.lookup_done = a->model.rcv.lookup_failed = false;
+    zw_receive_forget(&a->model.rcv, keep_choice);
     a->bench_wallet_fresh = false;
     free(a->model.rcv.list);
     a->model.rcv.list = NULL;
@@ -250,7 +248,7 @@ static void invalidate_spend_snapshot(struct app *a)
 
 static void wallet_handover(struct app *a)
 {
-    invalidate_spend_snapshot(a);
+    invalidate_spend_snapshot(a, false);
     zw_activity_free(a->model.act);
     a->model.act = NULL;
     a->model.av = (struct zw_act_view){0};
@@ -489,7 +487,7 @@ static bool close_guarded(struct app *a)
 static void refresh_now(struct app *a)
 {
     a->model.generation++;
-    invalidate_spend_snapshot(a);
+    invalidate_spend_snapshot(a, true);
     enqueue_all(a);
 }
 
@@ -599,10 +597,13 @@ static void home_action(struct app *a, const char *name)
     else zw_log("unhandled action %s", name);
 }
 
-static void receive_action(struct app *a, const char *name)
+static void receive_action(struct app *a, const struct gui_action *action)
 {
+    const char *name = action->name;
     if (a->screen != ZW_SCREEN_RECEIVE) return;
     if (!strcmp(name, "receive.copy")) { copy_receive_address(a); return; }
+    if (a->receive_generation != a->model.generation) return;
+    if (zw_receive_inventory_action(&a->model, a->ui, action)) { a->model_dirty = true; return; }
     if (strcmp(name, "receive.create") || a->receive_generation != a->model.generation ||
         gui_tree_find(a->tree, "r_create") < 0) return;
     if (zw_worker_create_sapling(a->worker, &a->model)) {
@@ -620,7 +621,7 @@ static void dispatch(struct app *a, const struct gui_action *act)
     else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
-    else if (!strncmp(act->name, "receive.", 8)) receive_action(a, act->name);
+    else if (!strncmp(act->name, "receive.", 8)) receive_action(a, act);
     else if (!strncmp(act->name, "home.", 5)) home_action(a, act->name);
     else if (!strcmp(act->name, "connect.retry")) {
         zw_worker_reset_auth(a->worker);

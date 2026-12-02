@@ -59,6 +59,64 @@ void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m)
         zw_worker_enqueue(w, ZW_Q_RECEIVE, m->generation);
 }
 
+static int compare_address(const void *left, const void *right)
+{
+    return strcmp(left, right);
+}
+
+bool zw_receive_roster_has(const struct zw_receive *r, const char *address)
+{
+    return r->count && address && *address &&
+           bsearch(address, r->roster, r->count, sizeof(*r->roster), compare_address);
+}
+
+void zw_receive_forget(struct zw_receive *r, bool keep_choice)
+{
+    free(r->roster);
+    r->roster = NULL;
+    r->count = 0;
+    r->listed_z[0] = 0;
+    r->creating = r->create_failed = r->lookup_done = r->lookup_failed = false;
+    if (!keep_choice) {
+        r->page = 0;
+        r->choosing = false;
+        r->selected[0] = 0;
+    }
+    r->revision++;
+}
+
+/* The worker has validated each Sapling checksum and sorted raw addresses.
+ * Keep a compact, unique set for the independently observed chain. */
+static size_t filter_addresses(struct zw_result *result, int network)
+{
+    const char *prefix = networks[network].prefix;
+    size_t count = 0;
+    for (size_t i = 0; i < result->receive_count; i++) {
+        const char *addr = result->receive_roster[i];
+        if (strncmp(addr, prefix, strlen(prefix))) continue;
+        if (count && !strcmp(result->receive_roster[count - 1], addr)) continue;
+        if (count != i) memcpy(result->receive_roster[count], addr, sizeof(*result->receive_roster));
+        count++;
+    }
+    return count;
+}
+
+bool zw_receive_apply_roster(struct zw_receive *r, struct zw_result *result, int network)
+{
+    size_t count = result->err == ZW_OK ? filter_addresses(result, network) : 0;
+    bool changed = count != r->count || (count && memcmp(r->roster, result->receive_roster, count * sizeof(*r->roster)));
+    free(r->roster);
+    r->roster = result->receive_roster;
+    result->receive_roster = NULL;
+    r->count = count;
+    if (result->err == ZW_OK && !zw_receive_roster_has(r, r->selected)) r->selected[0] = 0;
+    size_t last = count ? (count - 1) / ZW_RECEIVE_PAGE : 0;
+    if (r->page > last) r->page = last;
+    if (result->err == ZW_OK && count < 2) r->choosing = false;
+    if (changed) r->revision++;
+    return changed;
+}
+
 static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct zw_result *out)
 {
     struct json_value v;
@@ -66,6 +124,11 @@ static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct z
     enum zw_err e = zw_rpc_call(r, "z_listaddresses", "[]", &v, &out->rpc);
     memset(out->receive_addresses, 0, sizeof(out->receive_addresses));
     if (e == ZW_OK && v.type != JSON_ARR) e = ZW_ERR_BAD_REPLY;
+    if (e == ZW_OK && required_network < 0 && json_size(&v)) {
+        out->receive_roster = calloc(json_size(&v), sizeof(*out->receive_roster));
+        if (!out->receive_roster) e = ZW_ERR_NOMEM;
+    }
+    out->receive_count = 0;
     for (size_t i = 0; e == ZW_OK && i < json_size(&v); i++) {
         const struct json_value *item = json_at(&v, i);
         const char *addr = item && item->type == JSON_STR ? json_get_str(item) : NULL;
@@ -74,9 +137,13 @@ static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct z
             e = ZW_ERR_BAD_REPLY;
             break;
         }
+        if (network >= 0 && required_network < 0 && out->receive_roster)
+            snprintf(out->receive_roster[out->receive_count++], sizeof(*out->receive_roster), "%s", addr);
         if (network >= 0 && !out->receive_addresses[network][0])
             snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[network]), "%s", addr);
     }
+    if (out->receive_count > 1)
+        qsort(out->receive_roster, out->receive_count, sizeof(*out->receive_roster), compare_address);
     json_free(&v);
     return e;
 }

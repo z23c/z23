@@ -223,7 +223,8 @@ struct zw_balances {
 };
 enum zw_addr_kind zw_addr_kind_of(const char *addr);
 
-enum { ZW_RECEIVE_NETWORKS = 3 };
+enum { ZW_RECEIVE_NETWORKS = 3, ZW_RECEIVE_PAGE = 5 };
+typedef char zw_receive_addr[100];
 struct zw_receive_request {
     char datadir[ZW_PATH], chain[16];
     uint16_t port;
@@ -243,6 +244,8 @@ struct zw_result {
     struct zw_balances *bal; /* heap; ownership moves to the model on apply */
     struct zw_activity *act; /* heap; ownership moves to the model on apply (lane P3) */
     bool act_same;           /* the Activity fingerprint did not change: no rows sent */
+    zw_receive_addr *receive_roster; /* owned by the result until the model accepts it */
+    size_t receive_count;
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
     struct zw_locate_report report;
     uint16_t port;
@@ -285,7 +288,11 @@ struct zw_receive {
     bool creating, create_failed, create_locked;
     char fresh_z[100];
     char listed_z[100];
-    bool lookup_done, lookup_failed;
+    bool lookup_done, lookup_failed, choosing;
+    zw_receive_addr *roster;
+    size_t count, page;
+    uint32_t revision;
+    zw_receive_addr selected;
 };
 
 struct zw_send; /* the Send page state (zw_send.h) */
@@ -395,6 +402,10 @@ bool zw_home_row_address(const struct zw_model *m, int64_t row, char *buf, size_
 
 /* Per-page query hooks; later lanes fill them. */
 void zw_q_send_poll(struct zw_worker *w, const struct zw_model *m);
+void zw_receive_forget(struct zw_receive *r, bool keep_choice);
+bool zw_receive_apply_roster(struct zw_receive *r, struct zw_result *result, int network);
+bool zw_receive_inventory_action(struct zw_model *m, struct gui_ui *ui, const struct gui_action *action);
+bool zw_receive_roster_has(const struct zw_receive *r, const char *address);
 bool zw_receive_can_create(const struct zw_model *m);
 bool zw_receive_owner_mode(const struct zw_options *o);
 bool zw_worker_create_sapling(struct zw_worker *w, const struct zw_model *m);

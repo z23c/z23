@@ -26,6 +26,7 @@ void zw_model_free(struct zw_model *m)
 {
     free(m->bal);
     m->bal = NULL;
+    zw_receive_forget(&m->rcv, false);
     zw_activity_free(m->act);
     m->act = NULL;
 }
@@ -35,9 +36,7 @@ void zw_model_free(struct zw_model *m)
  * reply of the stuck request is dropped instead of applied. */
 void zw_model_watchdog(struct zw_model *m, uint16_t port)
 {
-    m->rcv.creating = m->rcv.create_failed = false;
-    m->rcv.listed_z[0] = '\0';
-    m->rcv.lookup_done = m->rcv.lookup_failed = false;
+    zw_receive_forget(&m->rcv, false);
     if (m->conn == ZW_CONN_STARTING || m->conn == ZW_CONN_ONLINE) {
         m->conn = ZW_CONN_REFUSED;
         m->port = port;
@@ -146,7 +145,7 @@ static bool same_endpoint(const struct zw_model *m, const struct zw_result *r)
            r->testnet == m->testnet && r->regtest == m->regtest;
 }
 
-static bool apply_receive_result(struct zw_model *m, const struct zw_result *r)
+static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
 {
     int network = zw_receive_chain_index(m);
     if (!same_endpoint(m, r)) return false;
@@ -162,9 +161,10 @@ static bool apply_receive_result(struct zw_model *m, const struct zw_result *r)
         m->rcv.create_locked = r->err == ZW_ERR_RPC && r->rpc.code == -13;
         if (m->rcv.create_failed) return true;
     }
+    bool roster_changed = r->kind == ZW_Q_RECEIVE && zw_receive_apply_roster(&m->rcv, r, network);
     bool failed = r->err != ZW_OK;
     const char *address = failed ? "" : r->receive_addresses[network];
-    bool changed = !m->rcv.lookup_done || m->rcv.lookup_failed != failed || strcmp(m->rcv.listed_z, address);
+    bool changed = roster_changed || !m->rcv.lookup_done || m->rcv.lookup_failed != failed || strcmp(m->rcv.listed_z, address);
     snprintf(m->rcv.listed_z, sizeof(m->rcv.listed_z), "%s", address);
     m->rcv.lookup_done = true;
     m->rcv.lookup_failed = failed;
@@ -196,9 +196,7 @@ static bool node_changed(const struct zw_model *m, const struct zw_result *r)
 
 static void retire_network(struct zw_model *m)
 {
-    m->rcv.creating = m->rcv.create_failed = false;
-    m->rcv.listed_z[0] = '\0';
-    m->rcv.lookup_done = m->rcv.lookup_failed = false;
+    zw_receive_forget(&m->rcv, false);
     m->generation++;
     m->have_chain = m->have_net = m->have_wallet = m->have_info = false;
     m->wallet_cached = m->ever_synced = false;
@@ -221,7 +219,11 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
         return false;
     }
     if (r->kind == ZW_Q_ACTIVITY) return apply_activity_result(m, r);
-    if (r->kind == ZW_Q_RECEIVE || r->kind == ZW_Q_CREATE_SAPLING) return apply_receive_result(m, r);
+    if (r->kind == ZW_Q_RECEIVE || r->kind == ZW_Q_CREATE_SAPLING) {
+        bool changed = apply_receive_result(m, r);
+        zw_result_release(r);
+        return changed;
+    }
     struct zw_model before = *m;
     if (node_changed(m, r)) retire_network(m);
     bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
@@ -364,7 +366,8 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30) |
            bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31) |
            ((uint64_t)(zw_ironwood_network_name(m) != NULL) << 32) |
-           ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_create(m)) << 33);
+           ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_create(m)) << 33) |
+           (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 34 : 0);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)
