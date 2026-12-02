@@ -325,46 +325,191 @@ static int db_prereq(const struct db_srcs *srcs)
     return 0;
 }
 
-/* build_tool(): compile the helper. $1 = output path, $2 = directory
- * holding `commands/`, $3 = the compile log. Returns 0 built, 1 compile
- * failed (diagnostics in the log), 2 internal error. */
-static int db_compile(const struct db_srcs *srcs, const char *out,
-                      const char *def_parent, const char *log)
+/* Shared compiler flag prefix: ${CC:-cc} raw, exact flags and -I set. */
+static int db_cat_flags(char *cmd, size_t cap, size_t *n,
+                        const char *def_parent)
 {
-    char cmd[DB_CMD], sink[DB_SINK], inc[4096];
-    size_t n = 0;
-    int rc = db_cat(cmd, sizeof cmd, &n, env_or("CC", "cc"));
-    rc |= db_cat(cmd, sizeof cmd, &n,
+    char inc[4096];
+    int rc = db_cat(cmd, cap, n, env_or("CC", "cc"));
+    rc |= db_cat(cmd, cap, n,
         " -std=c23 -O1 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L"
         " -D_DARWIN_C_SOURCE"
         " -Dst_atim=st_atimespec -Dst_mtim=st_mtimespec"
         " -Dst_ctim=st_ctimespec");
     rc |= ovf(snprintf(inc, sizeof inc, "-I%s", def_parent), sizeof inc);
-    rc |= db_cat(cmd, sizeof cmd, &n, " ");
-    rc |= db_catq(cmd, sizeof cmd, &n, inc);
+    rc |= db_cat(cmd, cap, n, " ");
+    rc |= db_catq(cmd, cap, n, inc);
     for (size_t i = 0; i < DB_N_INCS; i++) {
-        rc |= db_cat(cmd, sizeof cmd, &n, " ");
-        rc |= db_catq(cmd, sizeof cmd, &n, k_db_incs[i]);
+        rc |= db_cat(cmd, cap, n, " ");
+        rc |= db_catq(cmd, cap, n, k_db_incs[i]);
     }
+    return rc ? 2 : 0;
+}
+
+static int db_exec_cc(const char *cmd, int *code)
+{
+    char sink[DB_SINK];
+    int rc = capture_cmd(cmd, sink, sizeof sink, code);
+    if (rc)
+        return rc;
+    if (sink[0] && fprintf(stdout, "%s\n", sink) < 0)
+        return die("z23-lint: write failed\n", "");
+    return 0;
+}
+
+/* Build the per-TU `cc -c <src> -o <obj>` command string. */
+static int db_obj_cmd(const char *src, const char *obj, char *cmd, size_t cap)
+{
+    size_t n = 0;
+    int rc = db_cat_flags(cmd, cap, &n, "engine/composition");
+    rc |= db_cat(cmd, cap, &n, " -c ");
+    rc |= db_catq(cmd, cap, &n, src);
+    rc |= db_cat(cmd, cap, &n, " -o ");
+    rc |= db_catq(cmd, cap, &n, obj);
+    return rc ? 2 : 0;
+}
+
+static int db_redirect_fd(const char *path, int target_fd);
+static int db_replay_file(const char *path, FILE *dst);
+
+static int db_obj_paths(const char *dir, size_t idx, char obj[4096],
+                        char outp[4096], char errp[4096])
+{
+    int rc = ovf(snprintf(obj, 4096, "%s/s%zu.o", dir, idx), 4096);
+    rc |= ovf(snprintf(outp, 4096, "%s/s%zu.out", dir, idx), 4096);
+    rc |= ovf(snprintf(errp, 4096, "%s/s%zu.err", dir, idx), 4096);
+    return rc ? 2 : 0;
+}
+
+enum { DB_OBJ_INTERNAL_EXIT = 125 };
+
+static int db_spawn_obj(const char *src, const char *dir, size_t idx,
+                        pid_t *out_pid)
+{
+    char obj[4096], outp[4096], errp[4096], cmd[DB_CMD];
+    if (db_obj_paths(dir, idx, obj, outp, errp) != 0 ||
+        db_obj_cmd(src, obj, cmd, sizeof cmd) != 0)
+        return 2;
+    if (fflush(NULL) != 0)
+        return die("z23-lint: describe-budget flush failed\n", "");
+    pid_t pid = fork();
+    if (pid < 0)
+        return die("z23-lint: describe-budget obj fork failed: %s\n",
+                   strerror(errno));
+    if (pid == 0) {
+        if (db_redirect_fd(outp, STDOUT_FILENO) != 0 ||
+            db_redirect_fd(errp, STDERR_FILENO) != 0)
+            _exit(DB_OBJ_INTERNAL_EXIT);
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(DB_OBJ_INTERNAL_EXIT);
+    }
+    *out_pid = pid;
+    return 0;
+}
+
+static int db_reap_obj(pid_t pid)
+{
+    int st = 0;
+    pid_t got;
+    do {
+        got = waitpid(pid, &st, 0);
+    } while (got < 0 && errno == EINTR);
+    if (got != pid)
+        return 2;
+    if (WIFEXITED(st)) {
+        int code = WEXITSTATUS(st);
+        if (code == 0)
+            return 0;
+        return code == DB_OBJ_INTERNAL_EXIT ? 2 : 1;
+    }
+    return 1;
+}
+
+static int db_merge_obj_logs(const char *dir, size_t count, const char *log)
+{
+    FILE *dst = fopen(log, "w");
+    if (!dst)
+        return die("z23-lint: cannot open %s\n", log);
+    int rc = 0;
+    for (size_t i = 0; i < count && rc == 0; i++) {
+        char obj[4096], outp[4096], errp[4096];
+        rc = db_obj_paths(dir, i, obj, outp, errp);
+        if (rc == 0)
+            rc = db_replay_file(outp, stdout);
+        if (rc == 0)
+            rc = db_replay_file(errp, dst);
+    }
+    if (fclose(dst) != 0 && rc == 0)
+        rc = die("z23-lint: fclose failed: %s\n", log);
+    return rc;
+}
+
+static void db_note_obj_rc(int wrc, int *first_rc, int *internal_err)
+{
+    if (wrc == 2)
+        *internal_err = 1;
+    else if (wrc != 0 && *first_rc == 0)
+        *first_rc = wrc;
+}
+
+/* Compile all shared TUs in srcs->path[] once in parallel (bounded window).
+ * None of these TUs include commands .def catalogs; only tools/check_describe_budget.c
+ * does. 0 ok, 1 compile failed (diagnostics merged into log), 2 internal. */
+static int db_compile_shared_objs(const struct db_srcs *srcs,
+                                  const char *obj_dir, const char *log)
+{
+    enum { DB_OBJ_JOBS = 8 };
+    if (mkdir(obj_dir, 0700) != 0)
+        return die("z23-lint: mkdir failed: %s\n", obj_dir);
+    pid_t pids[DB_MAX_SRCS];
+    size_t launched = 0, reaped = 0;
+    int first_rc = 0, spawn_rc = 0, internal_err = 0;
+    while (launched < srcs->n && spawn_rc == 0) {
+        if (launched - reaped >= DB_OBJ_JOBS)
+            db_note_obj_rc(db_reap_obj(pids[reaped++]), &first_rc, &internal_err);
+        spawn_rc = db_spawn_obj(srcs->path[launched], obj_dir, launched,
+                                &pids[launched]);
+        if (spawn_rc == 0)
+            launched++;
+    }
+    while (reaped < launched)
+        db_note_obj_rc(db_reap_obj(pids[reaped++]), &first_rc, &internal_err);
+    if (internal_err || spawn_rc != 0)
+        return 2;
+    int mrc = db_merge_obj_logs(obj_dir, launched, log);
+    if (mrc != 0)
+        return mrc;
+    return first_rc;
+}
+
+/* Compile tools/check_describe_budget.c against def_parent and link against
+ * pre-compiled shared objects (omitting skip_src when non-NULL). */
+static int db_link_with_objs(const struct db_srcs *srcs, const char *obj_dir,
+                             const char *skip_src, const char *out,
+                             const char *def_parent, const char *log)
+{
+    char cmd[DB_CMD], obj[4096];
+    size_t n = 0;
+    int rc = db_cat_flags(cmd, sizeof cmd, &n, def_parent);
     rc |= db_cat(cmd, sizeof cmd, &n, " -o ");
     rc |= db_catq(cmd, sizeof cmd, &n, out);
     rc |= db_cat(cmd, sizeof cmd, &n, " ");
     rc |= db_catq(cmd, sizeof cmd, &n, k_db_tool_src);
     for (size_t i = 0; i < srcs->n; i++) {
+        if (skip_src && strcmp(srcs->path[i], skip_src) == 0)
+            continue;
+        rc |= ovf(snprintf(obj, sizeof obj, "%s/s%zu.o", obj_dir, i),
+                  sizeof obj);
         rc |= db_cat(cmd, sizeof cmd, &n, " ");
-        rc |= db_catq(cmd, sizeof cmd, &n, srcs->path[i]);
+        rc |= db_catq(cmd, sizeof cmd, &n, obj);
     }
     rc |= db_cat(cmd, sizeof cmd, &n, " 2> ");
     rc |= db_catq(cmd, sizeof cmd, &n, log);
     if (rc)
         return 2;
     int code = 0;
-    rc = capture_cmd(cmd, sink, sizeof sink, &code);
-    if (rc)
-        return rc;
-    if (sink[0] && fprintf(stdout, "%s\n", sink) < 0)
-        return die("z23-lint: write failed\n", "");
-    return code == 0 ? 0 : 1;
+    rc = db_exec_cc(cmd, &code);
+    return rc ? rc : (code == 0 ? 0 : 1);
 }
 
 /* `"$gate" "$BASELINE" > "$log" 2>&1 || rc=$?` — the helper's exit code
@@ -441,14 +586,18 @@ static int db_main_log(const char *out_log, int code, int emit)
 
 static int db_main_body(const struct db_srcs *srcs, const char *tmp)
 {
-    char gate[4096], cc_log[4096], out_log[4096];
+    char gate[4096], objs[4096], cc_log[4096], out_log[4096];
     int rc = ovf(snprintf(gate, sizeof gate, "%s/gate", tmp), sizeof gate);
+    rc |= ovf(snprintf(objs, sizeof objs, "%s/objs", tmp), sizeof objs);
     rc |= ovf(snprintf(cc_log, sizeof cc_log, "%s/cc.log", tmp),
               sizeof cc_log);
     rc |= ovf(snprintf(out_log, sizeof out_log, "%s/out.log", tmp),
               sizeof out_log);
     if (rc == 0)
-        rc = db_compile(srcs, gate, "engine/composition", cc_log);
+        rc = db_compile_shared_objs(srcs, objs, cc_log);
+    if (rc == 0)
+        rc = db_link_with_objs(srcs, objs, NULL, gate, "engine/composition",
+                               cc_log);
     if (rc == 1) {
         fprintf(stderr, "%s: FATAL — %s does not compile:\n", k_db_name,
                 k_db_tool_src);
@@ -501,6 +650,7 @@ int check_describe_budget_run(int argc, char **argv)
 /* ── selftest ──────────────────────────────────────────────────────────── */
 
 struct db_st {
+    char objs[4096], cc_objs[4096];
     char gate[4096], cc[4096], clean[4096], defs[4096], defparent[4096];
     char gate2[4096], cc2[4096], padded[4096];
     char gate3[4096], cc3[4096];
@@ -509,8 +659,12 @@ struct db_st {
 
 static int db_st_paths(struct db_st *p, const char *tmp)
 {
-    int rc = ovf(snprintf(p->gate, sizeof p->gate, "%s/gate", tmp),
-                 sizeof p->gate);
+    int rc = ovf(snprintf(p->objs, sizeof p->objs, "%s/objs", tmp),
+                 sizeof p->objs);
+    rc |= ovf(snprintf(p->cc_objs, sizeof p->cc_objs, "%s/cc_objs.log", tmp),
+              sizeof p->cc_objs);
+    rc |= ovf(snprintf(p->gate, sizeof p->gate, "%s/gate", tmp),
+              sizeof p->gate);
     rc |= ovf(snprintf(p->cc, sizeof p->cc, "%s/cc.log", tmp), sizeof p->cc);
     rc |= ovf(snprintf(p->clean, sizeof p->clean, "%s/clean.log", tmp),
               sizeof p->clean);
@@ -555,7 +709,8 @@ static int db_st_fail(const char *l1, const char *l2, const char *log)
 /* Step 1: the unmodified tree must compile and pass. */
 static int db_st_clean(const struct db_srcs *srcs, const struct db_st *p)
 {
-    int rc = db_compile(srcs, p->gate, "engine/composition", p->cc);
+    int rc = db_link_with_objs(srcs, p->objs, NULL, p->gate,
+                               "engine/composition", p->cc);
     if (rc == 1)
         return db_st_fail("check_describe_budget selftest: FAIL — "
             "tools/check_describe_budget.c does not compile:\n", NULL, p->cc);
@@ -771,7 +926,8 @@ static int db_st_padded(const struct db_srcs *srcs, const struct db_st *p)
     }
     rc = db_pad_core(p->defs);
     if (rc == 0)
-        rc = db_compile(srcs, p->gate2, p->defparent, p->cc2);
+        rc = db_link_with_objs(srcs, p->objs, NULL, p->gate2, p->defparent,
+                               p->cc2);
     if (rc == 1)
         return db_st_fail("check_describe_budget selftest: FAIL — the "
             "padded catalog does\n  not compile, so the fixture proves "
@@ -799,25 +955,12 @@ static int db_st_padded(const struct db_srcs *srcs, const struct db_st *p)
 static const char k_db_drop_src[] =
     "engine/modules/kernel/src/command_registry_describe.c";
 
-/* Copies `in` into `out` with `drop` removed. Returns 1 when `drop` was
- * there to remove, 0 when it was not. */
-static int db_srcs_without(const struct db_srcs *in, const char *drop,
-                           struct db_srcs *out)
+static int db_has_src(const struct db_srcs *in, const char *target)
 {
-    int found = 0;
-    out->n = 0;
-    out->derived = 0;
-    for (size_t i = 0; i < in->n; i++) {
-        if (strcmp(in->path[i], drop) == 0) {
-            found = 1;
-            continue;
-        }
-        (void)snprintf(out->path[out->n], DB_SRC_PATH, "%s", in->path[i]);
-        out->n++;
-        if (i < in->derived)
-            out->derived++;
-    }
-    return found;
+    for (size_t i = 0; i < in->n; i++)
+        if (strcmp(in->path[i], target) == 0)
+            return 1;
+    return 0;
 }
 
 /* Step 3: the derived link list must be load-bearing. Drop ONE sibling
@@ -827,15 +970,15 @@ static int db_srcs_without(const struct db_srcs *in, const char *drop,
  * measuring a document rendered by whatever definitions still linked. */
 static int db_st_missing(const struct db_srcs *srcs, const struct db_st *p)
 {
-    struct db_srcs cut;
-    if (!db_srcs_without(srcs, k_db_drop_src, &cut)) {
+    if (!db_has_src(srcs, k_db_drop_src)) {
         fprintf(stderr, "check_describe_budget selftest: FAIL — %s is no "
             "longer in\n  the derived link list. Point the selftest at "
             "another command_registry*.c\n  the helper needs.\n",
             k_db_drop_src);
         return 1;
     }
-    int rc = db_compile(&cut, p->gate3, "engine/composition", p->cc3);
+    int rc = db_link_with_objs(srcs, p->objs, k_db_drop_src, p->gate3,
+                               "engine/composition", p->cc3);
     if (rc == 0)
         return db_st_fail("check_describe_budget selftest: FAIL — the helper "
             "still builds with\n  a sibling command_registry*.c dropped from "
@@ -879,7 +1022,8 @@ static int db_st_omitted(const struct db_srcs *srcs, const struct db_st *p)
     if (rc == 0)
         rc = db_drop_fleet_room(p->defs4);
     if (rc == 0)
-        rc = db_compile(srcs, p->gate4, p->defparent4, p->cc4);
+        rc = db_link_with_objs(srcs, p->objs, NULL, p->gate4, p->defparent4,
+                               p->cc4);
     int code = 0;
     if (rc == 0)
         rc = db_run_gate(p->gate4, p->omitted, &code);
@@ -926,8 +1070,11 @@ static int db_redirect_fd(const char *path, int target_fd)
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0)
         return -1;
+    if (fd == target_fd)
+        return 0;
     int ok = dup2(fd, target_fd) >= 0 ? 0 : -1;
-    close(fd);
+    if (close(fd) != 0)
+        ok = -1;
     return ok;
 }
 
@@ -1121,6 +1268,13 @@ static int db_selftest_body(const struct db_srcs *srcs, const char *tmp, int com
 {
     struct db_st p;
     int rc = db_st_paths(&p, tmp);
+    if (rc == 0) {
+        rc = db_compile_shared_objs(srcs, p.objs, p.cc_objs);
+        if (rc == 1)
+            return db_st_fail("check_describe_budget selftest: FAIL — "
+                "tools/check_describe_budget.c does not compile:\n",
+                NULL, p.cc_objs);
+    }
     if (rc == 0)
         rc = db_st_parallel(srcs, &p, tmp, combined);
     if (rc == 0)
