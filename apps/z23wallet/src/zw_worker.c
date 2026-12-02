@@ -36,6 +36,7 @@ static void push_result(struct zw_worker *w, struct zw_result *r)
     }
     w->ring[(w->head + w->count) % RESULT_CAP] = *r;
     r->bal = NULL; /* ownership moved into the ring */
+    r->act = NULL;
     w->count++;
 }
 
@@ -134,6 +135,7 @@ size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)
     for (size_t i = 0; i < n; i++) {
         out[i] = w->ring[(w->head + i) % RESULT_CAP];
         w->ring[(w->head + i) % RESULT_CAP].bal = NULL;
+        w->ring[(w->head + i) % RESULT_CAP].act = NULL;
     }
     w->head = (w->head + n) % RESULT_CAP;
     w->count -= n;
@@ -199,6 +201,7 @@ void zw_worker_stop(struct zw_worker *w)
      * the caller free the window the worker wakes. */
     zw_cancel_fire(w->cancel);
     pthread_join(w->thread, NULL);
+    zw_activity_cache_free(w->rpc);
     for (size_t i = 0; i < w->count; i++) zw_result_release(&w->ring[(w->head + i) % RESULT_CAP]);
     zw_endpoint_wipe(&w->rpc->ep);
     zw_cancel_free(w->cancel);

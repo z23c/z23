@@ -1433,6 +1433,9 @@ static void sv_chain_of_endpoint(void)
     r.port = 18463;
     snprintf(r.datadir, sizeof(r.datadir), TMP "/dd_regtest_node");
     snprintf(r.chain.chain, sizeof(r.chain.chain), "regtest");
+    CHECK("a reply queued before handover cannot set the replacement chain",
+          !zw_model_apply(&m, &r) && !m.have_chain);
+    r.generation = m.generation;
     zw_model_apply(&m, &r);
     zw_send_bind(s, &env);
     CHECK("its own chain then binds the record store to the right identity",
@@ -1989,6 +1992,109 @@ static void page_endpoint_substitution(void)
     node_down(&n);
 }
 
+static const char *click(struct page *p, const char *id, char *out, size_t cap)
+{
+    int at = gui_tree_find(p->t, id);
+    struct gui_rect r = at >= 0 ? p->t->nodes[at].frame : (struct gui_rect){ 0, 0, 0, 0 };
+    struct gui_event down = { .type = GUI_EV_MOUSE_BUTTON, .button = { r.x + r.w / 2, r.y + r.h / 2, 1, true, 1 } };
+    struct gui_event up = down;
+    struct gui_action a;
+    up.button.down = false;
+    gui_ui_event(p->ui, &down, &a);
+    snprintf(out, cap, "%s", gui_ui_event(p->ui, &up, &a) ? a.name : "");
+    return out;
+}
+
+static bool activity_frame(struct page *p)
+{
+    char err[96];
+    zw_shell_build(p->t, &p->n.m, ZW_SCREEN_ACTIVITY);
+    if (!gui_tree_end(p->t, err, sizeof(err))) return false;
+    gui_ui_rebind(p->ui);
+    gui_ui_layout(p->ui, 1100, 720);
+    return true;
+}
+
+/* Exercise the row's actual menu item on the Activity tree, then the public
+ * Send transition before rebuilding the Send page, as the shell does. */
+static bool choose_activity_reply(struct page *p)
+{
+    struct gui_action a = {.name = "activity.tx.menu", .row = 0};
+    struct zw_act_effect fx = {0};
+    if (!zw_activity_action(&p->n.m, &a, &fx) || !activity_frame(p)) return false;
+    char fired[GUI_ID_MAX];
+    if (strcmp(click(p, "ma_reply", fired, sizeof(fired)), "tx.reply")) return false;
+    snprintf(a.name, sizeof(a.name), "%s", fired);
+    if (!zw_activity_action(&p->n.m, &a, &fx) || !fx.open_send) return false;
+    zw_send_sync(p->s, &p->env);
+    bool opened = zw_send_activity_reply(p->s, &p->env);
+    page_frame(p, NULL);
+    return opened;
+}
+
+static void check_reply_editor(struct page *p)
+{
+    char memo[ZW_MEMO_EDIT_MAX + 1];
+    CHECK("Activity reply opens a single recipient and its editable memo",
+          p->s->shown == 1 && p->s->dlg == ZW_DLG_MEMO && has_node(p, "s_memo_edit"));
+    CHECK("the reply uses the memo's address and the beta13 amount", !strcmp(p->s->form.to[0].addr, Z1) &&
+          !strcmp(p->s->form.to[0].amount, "0.0001"));
+    CHECK("the editor includes the current wallet reply address",
+          gui_ui_input_text(p->ui, "s_memo_edit", memo, sizeof(memo)) && !strcmp(memo, "\nReply to:\n" Z0));
+    struct gui_input_state *editor = gui_ui_input_find(p->ui, "s_memo_edit", false, 0);
+    CHECK("typing starts before the return address", editor && !editor->caret && !editor->anchor);
+    type(p, "s_memo_edit", "Edited reply");
+    act(p, "send.memo.ok", NULL);
+    CHECK("accepting an edited memo returns to the unsent draft", p->s->dlg == ZW_DLG_NONE &&
+          !strcmp(p->s->form.to[0].memo, "Edited reply") && !p->s->pend.active && sends_of(p) == 0);
+}
+
+static void check_reply_discard(struct page *p)
+{
+    act(p, "send.add", NULL);
+    type(p, "s_addr2", T1);
+    type(p, "s_amt2", "2.5");
+    CHECK("replying with existing recipients asks before discarding", choose_activity_reply(p) && has_node(p, "sx_no"));
+    char fired[GUI_ID_MAX];
+    act(p, click(p, "sx_no", fired, sizeof(fired)), NULL);
+    CHECK("No keeps both recipients, amount and memo", p->s->shown == 2 && !strcmp(p->s->form.to[1].addr, T1) &&
+          !strcmp(p->s->form.to[1].amount, "2.5") && !strcmp(p->s->form.to[0].memo, "Edited reply"));
+    CHECK("choosing Reply again prompts again", choose_activity_reply(p) && has_node(p, "sx_yes"));
+    act(p, click(p, "sx_yes", fired, sizeof(fired)), NULL);
+    check_reply_editor(p);
+}
+
+static void check_reply_unresolved(struct page *p, bool finished)
+{
+    p->s->pend = (struct zw_pending){.active = true, .finished = finished, .key = TESTKEY, .opid = OPID};
+    CHECK("fixture represents the requested submitted or unknown payment", finished ? zw_send_unknown(p->s) : zw_send_busy(p->s));
+    CHECK("Activity Reply refuses while the payment is unresolved", !choose_activity_reply(p));
+    CHECK("refusal preserves the payment identity and current draft without another RPC",
+          !strcmp(p->s->pend.key, TESTKEY) && !strcmp(p->s->pend.opid, OPID) &&
+          !strcmp(p->s->form.to[0].memo, "Edited reply") && sends_of(p) == 0);
+}
+
+static void page_activity_reply(void)
+{
+    struct page p;
+    if (!page_up(&p, "send_success", true, 1.0f)) { CHECK("reply fixture opens", false); page_down(&p); return; }
+    zw_activity_free(p.n.m.act);
+    p.n.m.act = calloc(1, sizeof(*p.n.m.act));
+    struct zw_tx received = {.txid = TX, .addr = Z0, .kind = ZW_TX_RECEIVED};
+    if (!p.n.m.act || !zw_activity_push(p.n.m.act, &received, "Message\n" Z1)) {
+        CHECK("reply row fixture allocated", false);
+        page_down(&p);
+        return;
+    }
+    zw_activity_sources(p.ui, &p.n.m);
+    CHECK("the Activity menu opens Send for the clicked memo", choose_activity_reply(&p));
+    check_reply_editor(&p);
+    check_reply_discard(&p);
+    check_reply_unresolved(&p, false);
+    check_reply_unresolved(&p, true);
+    page_down(&p);
+}
+
 static void sv_persistence_boundaries(void)
 {
     page_update_unwritable();
@@ -2017,6 +2123,7 @@ int test_z23wallet_send(void)
     sv_runner_in_progress(&fast);
     sv_runner_executing();
     sv_page_flow();
+    page_activity_reply();
     page_review_handover();
     page_release2_read_only();
     sv_page_states();

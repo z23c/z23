@@ -1013,6 +1013,121 @@ static int wait_result(struct zw_worker *w, uint64_t limit_ms, uint64_t *took_ms
     return -1;
 }
 
+static void test_activity_network_handover(void)
+{
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_ZCLASSICD);
+    struct zw_result chain = { .kind = ZW_Q_CHAIN, .profile = ZW_PROFILE_ZCLASSICD,
+                               .port = 18232, .testnet = true, .regtest = true };
+    snprintf(chain.chain.chain, sizeof(chain.chain.chain), "regtest");
+    zw_model_apply(&m, &chain);
+    struct zw_result old = { .kind = ZW_Q_ACTIVITY, .profile = chain.profile, .port = chain.port,
+                             .testnet = true, .regtest = true };
+    old.act = calloc(1, sizeof(*old.act));
+    CHECK("old network history is visible", zw_model_apply(&m, &old) && m.act);
+    struct zw_result wrong_network = old;
+    wrong_network.regtest = false;
+    CHECK("a testnet history reply cannot replace a regtest view on the same port",
+          !zw_model_apply(&m, &wrong_network));
+    chain.regtest = false;
+    snprintf(chain.chain.chain, sizeof(chain.chain.chain), "test");
+    CHECK("same-port network change retires history", zw_model_apply(&m, &chain) && !m.act && !m.av.loaded);
+    CHECK("late regtest history is discarded", !zw_model_apply(&m, &old));
+    chain.generation = m.generation;
+    snprintf(chain.chain.chain, sizeof(chain.chain.chain), "ironwood-rel2");
+    CHECK("a different reported chain with the same config flags starts a new generation",
+          zw_model_apply(&m, &chain) && chain.generation != m.generation);
+    zw_model_free(&m);
+}
+
+static void test_activity_page_fingerprint(void)
+{
+    struct zw_activity page = {0};
+    zw_activity_finish(&page);
+    uint64_t empty = page.fp;
+    page.more = true;
+    zw_activity_finish(&page);
+    CHECK("unread older history changes the display fingerprint", page.fp != empty);
+    page.more = false;
+    page.partial = true;
+    zw_activity_finish(&page);
+    CHECK("an outstanding lookup changes the display fingerprint", page.fp != empty);
+    page.partial = false;
+    page.cut = true;
+    zw_activity_finish(&page);
+    CHECK("a truncated page changes the display fingerprint", page.fp != empty);
+}
+
+static void test_activity_handover_before_chain(void)
+{
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_ZCLASSICD);
+    struct zw_result net = { .kind = ZW_Q_NET, .profile = ZW_PROFILE_ZCLASSICD,
+                             .port = 18232, .testnet = true, .regtest = true };
+    zw_model_apply(&m, &net);
+    struct zw_result history = net;
+    history.kind = ZW_Q_ACTIVITY;
+    history.act = calloc(1, sizeof(*history.act));
+    CHECK("regtest history may arrive before its chain details",
+          zw_model_apply(&m, &history) && m.act && !m.have_chain);
+    net.regtest = false;
+    CHECK("testnet at the same endpoint retires pre-chain regtest history",
+          zw_model_apply(&m, &net) && !m.act && !m.av.loaded && !m.regtest);
+    CHECK("late pre-chain regtest reply belongs to the retired generation",
+          history.generation != m.generation && !zw_model_apply(&m, &history));
+    zw_model_free(&m);
+}
+
+static bool await_activity(struct zw_worker *w, struct zw_result *reply)
+{
+    uint64_t start = real_ms();
+    while (real_ms() - start < 2000 && zw_worker_busy(w)) {
+        if (zw_worker_drain(w, reply, 1)) return reply->kind == ZW_Q_ACTIVITY && reply->err == ZW_OK;
+        platform_sleep_ms(5); /* real-clock: awaits a real worker and loopback socket */
+    }
+    return false;
+}
+
+/* F5's fresh chain may finish while an old-generation history result still
+ * awaits UI dispatch. Each reply may release only its own generation's slot. */
+static void test_activity_refresh_generation(void)
+{
+    struct node n;
+    hermetic_env();
+    if (!node_start(&n, "activity_z23", "activity_refresh")) {
+        CHECK("activity refresh fixture starts", false);
+        return;
+    }
+    struct gui_window_desc d = { .title_utf8 = "w", .width = 100, .height = 100,
+                                 .surface = GUI_SURFACE_CPU, .backend = GUI_BACKEND_HEADLESS };
+    struct gui_window *win = NULL;
+    char err[64];
+    gui_window_open(&d, &win, err, sizeof(err));
+    struct zw_worker *w = zw_worker_start(win, &n.opt);
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_Z23);
+    m.conn = ZW_CONN_ONLINE;
+    zw_q_activity_force();
+    struct zw_result previous = {0}, current = {0};
+    zw_q_activity_poll(w, &m);
+    CHECK("initial history job returns", await_activity(w, &previous));
+    m.generation++;
+    zw_q_activity_force();
+    zw_q_activity_poll(w, &m);
+    CHECK("fresh chain requests history while the previous reply awaits dispatch",
+          await_activity(w, &current) && current.generation == m.generation);
+    CHECK("previous history leaves the model unchanged", !zw_model_apply(&m, &previous));
+    zw_q_activity_poll(w, &m);
+    CHECK("a discarded reply keeps the newer history job coalesced", !zw_worker_busy(w));
+    zw_q_activity_done(current.generation);
+    zw_result_release(&current);
+    zw_q_activity_force();
+    zw_worker_stop(w);
+    gui_window_close(win);
+    zw_model_free(&m);
+    node_stop(&n);
+}
+
 /* R9 restart: the watchdog's zw_worker_restart ends the stuck request within a
  * wait slice (not at the 5 s deadline), the next job locates afresh, and the
  * abort does not leak into that next job. */
@@ -2184,6 +2299,42 @@ static void test_app_review_handover(void)
     app_case_down(&a, &n);
 }
 
+static void test_app_activity_refresh(void)
+{
+    struct app a;
+    struct node n;
+    if (!app_case_up(&a, &n, "app_activity_refresh")) {
+        CHECK("app Activity refresh fixture", false);
+        app_case_down(&a, &n);
+        return;
+    }
+    a.screen = ZW_SCREEN_ACTIVITY;
+    struct zw_result history = { .kind = ZW_Q_ACTIVITY, .port = a.model.port, .profile = a.model.profile,
+                                 .generation = a.model.generation, .regtest = a.model.regtest, .testnet = a.model.testnet };
+    snprintf(history.datadir, sizeof(history.datadir), "%s", a.model.datadir);
+    history.act = calloc(1, sizeof(*history.act));
+    struct zw_tx row = { .zat = 125 };
+    CHECK("Activity fixture contains a payment", history.act && zw_activity_push(history.act, &row, ""));
+    drain_result(&a, &history);
+    refresh_now(&a);
+    CHECK("F5 keeps the accepted payment while reading history",
+          a.model.av.loaded && a.model.act && a.model.act->n == 1 && a.model.act->rows[0].zat == 125);
+    a.model.last_update_s = NOW_S;
+    history.act = calloc(1, sizeof(*history.act));
+    CHECK("late successful fixture carries an empty page", history.act != NULL);
+    drain_result(&a, &history);
+    CHECK("a successful reply queued before F5 cannot replace or redate the payment",
+          a.model.act && a.model.act->n == 1 && a.model.last_update_s == NOW_S);
+    history.err = ZW_ERR_RPC;
+    drain_result(&a, &history);
+    CHECK("an error queued before F5 cannot change the displayed state", !a.model.av.failed);
+    history.generation = a.model.generation;
+    drain_result(&a, &history);
+    CHECK("a current refresh failure keeps the payment with an error",
+          a.model.av.failed && a.model.act && a.model.act->n == 1);
+    app_case_down(&a, &n);
+}
+
 static void test_app_home_handover(void)
 {
     struct app a;
@@ -2387,6 +2538,10 @@ int test_z23wallet(void)
     test_hostile_peers();
     test_worker_shutdown();
     test_worker_coalescing();
+    test_activity_refresh_generation();
+    test_activity_network_handover();
+    test_activity_handover_before_chain();
+    test_activity_page_fingerprint();
     test_worker_restart();
     test_watchdog_progress();
     test_watchdog_stuck();
@@ -2408,6 +2563,7 @@ int test_z23wallet(void)
     test_home_row_menu();
     test_goldens();
     test_app_review_handover();
+    test_app_activity_refresh();
     test_app_home_handover();
     test_connection_chooser();
     test_node_line_send_wording();

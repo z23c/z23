@@ -48,6 +48,7 @@ static void home_shield(struct app *a, const char *issued);
 static void set_screen(struct app *a, size_t s);
 static bool shield_snapshot(struct app *a);
 static bool switch_connection(struct app *a);
+static void page_poll(struct app *a);
 
 static const char *zw_window_title(const struct zw_model *m)
 {
@@ -119,12 +120,8 @@ static void bench_balance_frame(struct app *a, const struct gui_rect *dirty, siz
     }
 }
 
-static void render(struct app *a)
+static void sync_send_before_render(struct app *a)
 {
-    int32_t w, h;
-    float sc;
-    gui_window_size(a->win, &w, &h, &sc);
-    update_narrow(a, w, sc);
     struct zw_send_env benv = send_env(a);
     if (zw_send_bind(a->model.send, &benv)) { /* a payment of unknown outcome through this node */
         snprintf(a->model.msg, sizeof(a->model.msg), "A payment's outcome is unknown: see the Send page");
@@ -135,6 +132,15 @@ static void render(struct app *a)
         a->model.now_s = env.now_s;
         if (zw_send_sync(a->model.send, &env)) a->model_dirty = true;
     }
+}
+
+static void render(struct app *a)
+{
+    int32_t w, h;
+    float sc;
+    gui_window_size(a->win, &w, &h, &sc);
+    update_narrow(a, w, sc);
+    sync_send_before_render(a);
     if (a->model_dirty) {
         update_window_title(a);
         a->model.now_s = wall_s();
@@ -142,6 +148,7 @@ static void render(struct app *a)
         zw_model_publish(&a->model, a->ui, a->model.now_s);
         a->model_dirty = false;
     }
+    if (a->screen == ZW_SCREEN_ACTIVITY && zw_activity_grow(&a->model, a->ui)) page_poll(a); /* scrolled near the end: load more */
     gui_ui_set_scale(a->ui, sc);
     if (a->ui->layout_dirty || a->ui->w != w || a->ui->h != h) gui_ui_layout(a->ui, w, h);
     struct gui_rect dirty[8];
@@ -172,9 +179,12 @@ static void enqueue(struct app *a, enum zw_query q)
     arm_watchdog(a);
 }
 
+
 static void enqueue_all(struct app *a)
 {
-    for (enum zw_query q = 0; q < ZW_Q_COUNT; q++) enqueue(a, q);
+    for (enum zw_query q = 0; q < ZW_Q_ACTIVITY; q++) enqueue(a, q);
+    zw_q_activity_force(); /* F5 and reconnects refresh the open history too */
+    page_poll(a);
     a->last_wallet_ns = (int64_t)gui_now_ns();
 }
 
@@ -216,13 +226,23 @@ static void poll_tick(struct app *a)
     gui_window_timer_set(a->win, T_POLL, poll_delay_ms(a), false);
 }
 
-static void wallet_handover(struct app *a)
+static void invalidate_spend_snapshot(struct app *a)
 {
     a->bench_wallet_fresh = false;
     free(a->model.rcv.list);
     a->model.rcv.list = NULL;
     a->model.rcv.fresh = false;
     zw_send_cancel_review(a->model.send, a->ui);
+}
+
+static void wallet_handover(struct app *a)
+{
+    invalidate_spend_snapshot(a);
+    zw_activity_free(a->model.act);
+    a->model.act = NULL;
+    a->model.av = (struct zw_act_view){0};
+    if (a->model.menu == ZW_MENU_TXROW) a->model.menu = ZW_MENU_NONE;
+    zw_q_activity_force();
 }
 
 static void update_wallet_freshness(struct app *a, enum zw_query kind, bool current, bool ok)
@@ -234,6 +254,24 @@ static void update_wallet_freshness(struct app *a, enum zw_query kind, bool curr
         a->model.rcv.fresh = true;
         (void)shield_snapshot(a);
     }
+}
+
+static void record_successful_query(struct app *a, enum zw_query kind, int64_t previous_height)
+{
+    a->model.last_update_s = wall_s();
+    if (kind == ZW_Q_CHAIN && a->model.chain.blocks != previous_height) a->need_wallet = true;
+    if (!a->bench_data) {
+        a->bench_data = true;
+        a->bench.first_data_ms = zw_process_age_ms() - a->bench.first_frame_ms;
+    }
+}
+
+static void publish_result_change(struct app *a, struct zw_result *r)
+{
+    if (!zw_model_apply(&a->model, r)) return;
+    a->model_dirty = true;
+    if (a->ui && r->kind == ZW_Q_ACTIVITY && a->screen == ZW_SCREEN_ACTIVITY)
+        gui_ui_mark_node(a->ui, "a_table");
 }
 
 static void drain_result(struct app *a, struct zw_result *r)
@@ -248,19 +286,16 @@ static void drain_result(struct app *a, struct zw_result *r)
     char datadir[ZW_PATH];
     snprintf(datadir, sizeof(datadir), "%s", a->model.datadir);
     if (!ok) zw_log("query %d failed: kind=%d code=%d", (int)kind, (int)r->err, r->rpc.code);
-    if (zw_model_apply(&a->model, r)) a->model_dirty = true;
+    publish_result_change(a, r);
     if (generation != a->model.generation || port != a->model.port || profile != a->model.profile ||
         strcmp(datadir, a->model.datadir)) {
         wallet_handover(a);
     }
     update_wallet_freshness(a, kind, current && generation == a->model.generation, ok);
-    if (!ok) return;
-    a->model.last_update_s = wall_s();
-    if (kind == ZW_Q_CHAIN && a->model.chain.blocks != before) a->need_wallet = true;
-    if (!a->bench_data) {
-        a->bench_data = true;
-        a->bench.first_data_ms = zw_process_age_ms() - a->bench.first_frame_ms;
-    }
+    if (!current || !ok) return;
+    if (kind == ZW_Q_ACTIVITY && a->model.act && a->model.act->partial)
+        page_poll(a);
+    record_successful_query(a, kind, before);
 }
 
 static void drain(struct app *a)
@@ -432,7 +467,7 @@ static bool close_guarded(struct app *a)
 static void refresh_now(struct app *a)
 {
     a->model.generation++;
-    wallet_handover(a);
+    invalidate_spend_snapshot(a);
     enqueue_all(a);
 }
 
@@ -479,6 +514,26 @@ static bool dispatch_row(struct app *a, const struct gui_action *act)
     return true;
 }
 
+static bool dispatch_activity(struct app *a, const struct gui_action *act)
+{
+    static struct zw_act_effect fx;
+    memset(&fx, 0, sizeof(fx));
+    if (!zw_activity_action(&a->model, act, &fx)) return false;
+    if (fx.copy[0]) copy_text(a, fx.copy, fx.msg);
+    else if (fx.msg[0]) show_msg(a, fx.msg);
+    if (fx.open_send && !zw_addr_is_z(a->model.av.reply)) {
+        show_msg(a, "The memo contains an invalid reply address.");
+    } else if (fx.open_send) {
+        struct zw_send_env env = send_env(a);
+        set_screen(a, ZW_SCREEN_SEND);
+        zw_send_sync(a->model.send, &env);
+        if (!zw_send_activity_reply(a->model.send, &env))
+            show_msg(a, "Finish the current Send action before starting a reply.");
+    }
+    if (fx.dirty) a->model_dirty = true;
+    return true;
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
     if (!strcmp(name, "menu.file")) set_menu(a, ZW_MENU_FILE);
@@ -508,7 +563,7 @@ static void dispatch(struct app *a, const struct gui_action *act)
         if (a->model.menu == ZW_MENU_CONNECTION) (void)switch_connection(a);
     } else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
-    else if (dispatch_menu(a, act->name) || dispatch_row(a, act)) return;
+    else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
     else if (!strcmp(act->name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
     else if (!strcmp(act->name, "home.receive")) set_screen(a, ZW_SCREEN_RECEIVE);
     else if (!strcmp(act->name, "home.shield")) home_shield(a, NULL);
@@ -713,6 +768,7 @@ static void start_session(struct app *a)
     gui_ui_set_window(a->ui, a->win);
     gui_window_set_live_hook(a->win, live_tick, a);
     zw_home_sources(a->ui, &a->model);
+    zw_activity_sources(a->ui, &a->model);
     a->model_dirty = true;
     render(a);
     enqueue_all(a);

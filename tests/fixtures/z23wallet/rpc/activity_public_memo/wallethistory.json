@@ -1,0 +1,1 @@
+{"schema":"zcl.wallet_history.v1","shielded_state":"ok","entries":[{"txid":"00000000000000000000000000000000000000000000000000000000f1c7ec39","status":"confirmed","height":2,"confirmations":3,"time":1699999000,"direction":"received","kind":"public","fully_shielded":false,"net_zat":2000,"memo_present":true}],"count":1,"next_cursor":null}

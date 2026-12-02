@@ -42,6 +42,7 @@ static void open_dlg(struct zw_send *s, enum zw_send_dlg d, const char *title, c
 static void close_dlg(struct zw_send *s)
 {
     s->dlg = ZW_DLG_NONE;
+    s->reply_after_discard = false;
     s->reveal_open = s->details_open = false;
     s->dlg_title[0] = s->dlg_body[0] = s->dlg_detail[0] = 0;
 }
@@ -65,6 +66,7 @@ void zw_send_cancel_review(struct zw_send *s, struct gui_ui *ui)
 {
     if (!s) return;
     s->review_bound = false;
+    if (s->reply_after_discard) close_dlg(s);
     if (s->shield_draft) zw_send_clear_form(s, ui);
     if (s->dlg != ZW_DLG_SYNC_GATE && s->dlg != ZW_DLG_CONFIRM && s->dlg != ZW_DLG_DESHIELD) return;
     close_dlg(s);
@@ -503,7 +505,48 @@ static void memo_reply(struct zw_send *s, const struct zw_send_env *env, struct 
         say(out, "The memo is too long to add the reply address. Shorten it first.", 5000);
         return;
     }
-    gui_ui_input_set(env->ui, "s_memo_edit", next);
+    zw_send_seed(env->ui, "s_memo_edit", next, ZW_MEMO_EDIT_MAX);
+}
+
+/* A reply opens an editable memo. Only the ordinary Send review can submit it. */
+static void fill_activity_reply(struct zw_send *s, const struct zw_send_env *env)
+{
+    const struct zw_act_view *av = &env->m->av;
+    zw_send_clear_form(s, env->ui);
+    struct zw_send_out out = {0};
+    zw_copy(s->form.to[0].addr, sizeof(s->form.to[0].addr), av->reply);
+    zw_decimal(10000, s->form.to[0].amount, sizeof(s->form.to[0].amount)); /* beta13 reply amount */
+    zw_send_seed(env->ui, "s_addr1", av->reply, ZW_PAY_TO_MAX);
+    zw_send_seed(env->ui, "s_amt1", s->form.to[0].amount, ZW_AMOUNT_TEXT);
+    open_memo(s, env, 0);
+    memo_reply(s, env, &out);
+    /* Start typing on the blank first line, before the return address. */
+    struct gui_input_state *editor = gui_ui_input_find(env->ui, "s_memo_edit", false, 0);
+    if (editor) {
+        editor->caret = editor->anchor = 0;
+        editor->scroll_x = 0;
+    }
+}
+
+static void ask_discard(struct zw_send *s, const struct zw_send_env *env)
+{
+    open_dlg(s, ZW_DLG_DISCARD, "Discard this payment?", "Your typed recipients and amounts will be cleared.");
+    gui_ui_focus(env->ui, "sx_no");
+}
+
+bool zw_send_activity_reply(struct zw_send *s, const struct zw_send_env *env)
+{
+    if (!s || unresolved(s) || s->dlg != ZW_DLG_NONE || !zw_addr_is_z(env->m->av.reply)) return false;
+    for (size_t i = 0; i < s->shown; i++) {
+        const struct zw_rcpt *r = &s->form.to[i];
+        if (r->addr[0] || r->amount[0] || r->memo[0]) {
+            ask_discard(s, env);
+            s->reply_after_discard = true;
+            return true;
+        }
+    }
+    fill_activity_reply(s, env);
+    return true;
 }
 
 /* ---- results of the runner ---- */
@@ -722,8 +765,11 @@ static bool act_steps(struct zw_send *s, const struct zw_send_env *env, const ch
         close_dlg(s);
         if (validate_form(s, env)) open_confirm(s, env);
     } else if (!strcmp(a, "send.discard.yes") && s->dlg == ZW_DLG_DISCARD) {
-        zw_send_clear_form(s, env->ui);
-        close_dlg(s);
+        if (s->reply_after_discard) fill_activity_reply(s, env);
+        else {
+            zw_send_clear_form(s, env->ui);
+            close_dlg(s);
+        }
     } else {
         return false;
     }
@@ -836,8 +882,7 @@ static bool act_card(struct zw_send *s, const struct zw_send_env *env, const cha
 static void cancel(struct zw_send *s, const struct zw_send_env *env)
 {
     if (s->form.to[0].addr[0] || s->form.to[0].amount[0]) {
-        open_dlg(s, ZW_DLG_DISCARD, "Discard this payment?", "Your typed recipients and amounts will be cleared.");
-        gui_ui_focus(env->ui, "sx_no");
+        ask_discard(s, env);
     } else {
         zw_send_clear_form(s, env->ui);
     }

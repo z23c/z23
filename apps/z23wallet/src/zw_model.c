@@ -26,6 +26,8 @@ void zw_model_free(struct zw_model *m)
 {
     free(m->bal);
     m->bal = NULL;
+    zw_activity_free(m->act);
+    m->act = NULL;
 }
 
 /* R9 watchdog: no result for 6 s. A node that was (or was about to be) online
@@ -108,6 +110,7 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
     m->fail_count = 0;
     m->port = r->port;
     m->testnet = r->testnet;
+    m->regtest = r->regtest;
     m->cred_src = r->cred_src;
     snprintf(m->datadir, sizeof(m->datadir), "%s", r->datadir);
     snprintf(m->conf_path, sizeof(m->conf_path), "%s", r->conf_path);
@@ -133,23 +136,60 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
     }
 }
 
-bool zw_model_apply(struct zw_model *m, struct zw_result *r)
+/* Activity owns the page state. Home owns the connection state. */
+static bool apply_activity_result(struct zw_model *m, struct zw_result *r)
 {
-    if (r->generation != m->generation) { /* stale after a reconnect */
+    if (r->port != m->port || strcmp(r->datadir, m->datadir) || r->profile != m->profile ||
+        r->testnet != m->testnet || r->regtest != m->regtest) {
+        zw_q_activity_done(r->generation);
+        zw_q_activity_force();
         zw_result_release(r);
         return false;
     }
+    bool changed = zw_activity_apply(m, r);
+    zw_result_release(r);
+    return changed;
+}
+
+static bool node_changed(const struct zw_model *m, const struct zw_result *r)
+{
+    if (m->port && r->port && m->port != r->port) return true;
+    if (m->datadir[0] && r->datadir[0] && strcmp(m->datadir, r->datadir)) return true;
+    if (r->err != ZW_OK) return false;
+    if (m->port && (r->testnet != m->testnet || r->regtest != m->regtest)) return true;
+    return m->have_chain && r->kind == ZW_Q_CHAIN && m->chain.chain[0] && r->chain.chain[0] &&
+           strcmp(m->chain.chain, r->chain.chain);
+}
+
+static void retire_network(struct zw_model *m)
+{
+    m->generation++;
+    m->have_chain = m->have_net = m->have_wallet = m->have_info = false;
+    m->wallet_cached = m->ever_synced = false;
+    m->wallet = (struct zw_wallet){0};
+    m->chain = (struct zw_chain){0};
+    free(m->bal);
+    m->bal = NULL;
+    zw_activity_free(m->act);
+    m->act = NULL;
+    m->av = (struct zw_act_view){0};
+    if (m->menu == ZW_MENU_TXROW) m->menu = ZW_MENU_NONE;
+    zw_q_activity_force();
+}
+
+bool zw_model_apply(struct zw_model *m, struct zw_result *r)
+{
+    if (r->generation != m->generation) { /* stale after a reconnect */
+        if (r->kind == ZW_Q_ACTIVITY) zw_q_activity_done(r->generation);
+        zw_result_release(r);
+        return false;
+    }
+    if (r->kind == ZW_Q_ACTIVITY) return apply_activity_result(m, r);
     struct zw_model before = *m;
+    if (node_changed(m, r)) retire_network(m);
     bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
-    bool chain_now = r->kind == ZW_Q_CHAIN && r->err == ZW_OK;
     if (r->err != ZW_OK) apply_error(m, r);
     else apply_ok(m, r);
-    /* The chain shown always comes from the node the model now names (the
-     * Send page's record identity is built from both): after a handover to
-     * another node the previous node's chain is dropped until the new one
-     * reports its own. The endpoint is its port and data folder: the profile
-     * alone can be refined by one query (the wallet probe) on the same node. */
-    if (!chain_now && (m->port != before.port || strcmp(m->datadir, before.datadir))) m->have_chain = false;
     if (m->conn != ZW_CONN_ONLINE) m->wallet_cached = m->have_wallet;
     zw_result_release(r);
     before.bal = m->bal; /* the table pointer alone is compared by bal_changed */
@@ -271,6 +311,7 @@ uint32_t zw_structure_key(const struct zw_model *m, size_t screen)
     k |= bit(m->narrow, 19) | bit(m->about_open, 20) | bit(m->msg[0] != 0, 21);
     k |= bit(peers_of(m) == 0, 22) | bit(m->have_info && m->info.has_solps, 23);
     k |= (uint32_t)(zw_sync_classify(m, m->now_s) & 7u) << 24;
+    if (screen == ZW_SCREEN_ACTIVITY) k |= zw_activity_key_bits(m);
     return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_network_name(m), 29) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30);

@@ -108,6 +108,7 @@ enum zw_err zw_http_post(const struct zw_endpoint *ep, const char *body, size_t 
 struct zw_rpc_error { int code; enum zw_err kind; char message[160]; };
 struct zw_rpc {
     struct zw_endpoint ep;
+    struct zw_history_cache *history_cache;
     const struct zw_options *opt;
     struct zw_cancel *cancel; /* may be NULL */
     struct zw_locate_report report;
@@ -136,8 +137,61 @@ void zw_rpc_progress(struct zw_rpc *r);
 enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params_json,
                         struct json_value *result, struct zw_rpc_error *e);
 
+/* ---- activity rows (lane P3): beta13's TransactionItem, integer zatoshi ---- */
+#define ZW_ACT_MAX 20000u    /* rows kept in memory; the table is virtual on top of them */
+#define ZW_ACT_PAGE 100u     /* rows asked of a legacy node per call */
+#define ZW_ACT_GROW 200u     /* rows added by one "load more" when the user nears the end */
+#define ZW_TXID_MAX 68
+#define ZW_ACT_ADDR 256
+#define ZW_ACT_MEMO_TEXT 1100
+enum zw_tx_kind { ZW_TX_SENT, ZW_TX_RECEIVED, ZW_TX_MINED, ZW_TX_MATURING, ZW_TX_OTHER };
+struct zw_tx {
+    int64_t time;      /* unix seconds; 0 when the node gave none */
+    int64_t zat;       /* signed: amount plus fee, as beta13 shows it */
+    int64_t confs;     /* never negative: the node's -1 counts as 0 */
+    uint32_t memo_off; /* offset into zw_activity.pool; 0 = no memo */
+    uint8_t kind;      /* enum zw_tx_kind */
+    char cat[12];      /* the node's own category word, shown only for ZW_TX_OTHER */
+    bool expired, memo_hex, from_known, from_shielded, public_hint, privacy_unknown;
+    char txid[ZW_TXID_MAX];
+    char addr[ZW_ACT_ADDR]; /* empty when no address is reported */
+};
+struct zw_activity {
+    size_t n;
+    size_t scanned;     /* history entries covered by this read, including filtered legacy rows */
+    size_t cap;         /* rows allocated */
+    struct zw_tx *rows; /* newest first */
+    char *pool;         /* memo text, NUL separated; pool[0] is a reserved NUL */
+    size_t pool_used, pool_cap;
+    bool more;          /* the node has older history than what is loaded */
+    bool cut;           /* a bounded read stopped before the requested row count */
+    bool shielded_unavailable;
+    bool partial;       /* some rows still wait for a lookup: ask again at once */
+    uint64_t fp;
+};
+const char *zw_act_memo(const struct zw_activity *a, const struct zw_tx *t);
+/* Beta13 wording: Type column text, privacy pill, cell strings. */
+const char *zw_tx_type_word(const struct zw_tx *t);
+enum gui_style zw_tx_pill(const struct zw_tx *t, const char **label);
+void zw_tx_date(int64_t time, char *buf, size_t cap);        /* "yyyy-MM-dd hh:mm" local time */
+void zw_tx_date_long(int64_t time, char *buf, size_t cap);   /* "Tue Nov 14 22:13:20 2023" */
+bool zw_tx_memo_reply(const char *memo, char *addr, size_t cap); /* last line is a z-address */
+size_t zw_activity_csv(const struct zw_activity *a, bool testnet, char *buf, size_t cap);
+void zw_activity_free(struct zw_activity *a);
+bool zw_activity_push(struct zw_activity *a, const struct zw_tx *t, const char *memo);
+uint32_t zw_activity_memo_add(struct zw_activity *a, const char *s); /* offset of a stored memo; 0 on failure */
+void zw_q_activity_force(void);
+void zw_q_activity_done(uint32_t generation);
+void zw_q_activity_want(size_t n);
+void zw_q_activity_sync_want(size_t n);
+void zw_activity_cache_free(struct zw_rpc *r);
+void zw_q_activity_limits(int lookups, uint32_t job_ms);
+void zw_activity_finish(struct zw_activity *a); /* newest first, stable; sets fp */
+bool zw_act_signed_amount(const struct json_value *v, int64_t *zat);
+bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
+
 /* ---- queries, worker, model ---- */
-enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_COUNT };
+enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_COUNT };
 
 struct zw_chain {
     int64_t blocks, headers, tiptime;
@@ -179,14 +233,18 @@ struct zw_result {
     struct zw_info info;
     struct zw_wallet wallet;
     struct zw_balances *bal; /* heap; ownership moves to the model on apply */
+    struct zw_activity *act; /* heap; ownership moves to the model on apply (lane P3) */
+    bool act_same;           /* the Activity fingerprint did not change: no rows sent */
     struct zw_locate_report report;
     uint16_t port;
-    bool testnet;
+    bool testnet, regtest; /* testnet includes regtest for display */
     char datadir[ZW_PATH], conf_path[ZW_PATH];
 };
 
+int64_t zw_geti(const struct json_value *obj, const char *key, int64_t dflt);
 enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *out);
 void zw_result_release(struct zw_result *r);
+enum zw_err zw_q_activity_run(struct zw_rpc *r, struct zw_result *out);
 
 struct zw_worker;
 struct zw_worker *zw_worker_start(struct gui_window *win, const struct zw_options *o);
@@ -210,7 +268,7 @@ enum zw_conn { ZW_CONN_STARTING, ZW_CONN_NOT_FOUND, ZW_CONN_REFUSED, ZW_CONN_WAR
                ZW_CONN_AUTH, ZW_CONN_BAD_REPLY, ZW_CONN_ONLINE };
 enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FINDING,
                ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL };
-enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW, ZW_MENU_CONNECTION };
+enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW, ZW_MENU_CONNECTION, ZW_MENU_TXROW };
 
 struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */
@@ -220,6 +278,17 @@ struct zw_receive {
 };
 
 struct zw_send; /* the Send page state (zw_send.h) */
+/* What the Activity page is doing; the data itself is model.act. */
+enum zw_act_dialog { ZW_ACT_DLG_NONE, ZW_ACT_DLG_DETAILS, ZW_ACT_DLG_MEMO };
+struct zw_act_view {
+    bool loaded, loading, failed;
+    uint8_t dialog;             /* enum zw_act_dialog */
+    struct zw_tx selected;      /* output facts at the click, independent of live history */
+    char selected_memo[ZW_ACT_MEMO_TEXT];
+    char err[160];
+    char reply[ZW_ACT_ADDR];    /* recipient supplied by the selected memo */
+    size_t want;                /* rows the user has asked to have loaded */
+};
 
 struct zw_model {
     enum zw_conn conn;
@@ -237,7 +306,7 @@ struct zw_model {
     enum zw_profile profile;
     enum zw_cred cred_src;
     uint16_t port;
-    bool testnet;
+    bool testnet, regtest;
     char datadir[ZW_PATH], conf_path[ZW_PATH];
     struct zw_locate_report report;
     int64_t last_update_s;    /* wall clock of the last good reply */
@@ -251,6 +320,8 @@ struct zw_model {
     int64_t menu_row;
     char msg[120];            /* transient status-bar message */
     struct zw_send *send;     /* owned by the app; NULL when it could not be allocated */
+    struct zw_activity *act;  /* owned; NULL until the first history answers */
+    struct zw_act_view av;
 };
 
 void zw_model_init(struct zw_model *m, enum zw_profile requested);
@@ -311,6 +382,16 @@ bool zw_home_row_address(const struct zw_model *m, int64_t row, char *buf, size_
 void zw_q_send_poll(struct zw_worker *w, const struct zw_model *m);
 void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m);
 void zw_q_activity_poll(struct zw_worker *w, const struct zw_model *m);
+/* Activity screen (lane P3): table source, popup menu, boxes, actions. */
+struct zw_act_effect { char copy[1200]; char msg[120]; bool dirty, open_send; };
+void zw_activity_sources(struct gui_ui *ui, const struct zw_model *m);
+void zw_activity_menu(struct gui_tree *t, const struct zw_model *m);
+void zw_activity_dialogs(struct gui_tree *t, const struct zw_model *m);
+void zw_activity_publish(const struct zw_model *m, struct gui_ui *ui);
+uint32_t zw_activity_key_bits(const struct zw_model *m);
+bool zw_activity_action(struct zw_model *m, const struct gui_action *act, struct zw_act_effect *fx);
+bool zw_activity_grow(struct zw_model *m, struct gui_ui *ui); /* true: ask the worker for more rows */
+bool zw_activity_apply(struct zw_model *m, struct zw_result *r); /* true when the view changed */
 
 /* ---- bench ---- */
 struct zw_bench { int64_t first_frame_ms, first_data_ms, first_balance_ms; };

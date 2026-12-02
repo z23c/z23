@@ -15,6 +15,7 @@
 #define SEEN_CAP 65536 /* a scripted send flow logs every body it saw */
 
 static bool shift_times(char *text, size_t cap, int64_t shift);
+static void compact_key(char *key);
 
 struct script_row { char method[48]; int status; int delay_ms; int times; char file[96]; };
 
@@ -209,18 +210,132 @@ static void stop_listening(struct zw_mock *m)
     m->listener = PLATFORM_SOCKET_INVALID;
 }
 
-static void reply_method(struct zw_mock *m, platform_socket_t c, const char *method)
+/* What a request's params say that picks a fixture: the last non-empty string
+ * (an address, txid or cursor) keys "<method>@<key>.json", and the last two
+ * integers of listtransactions are its count and skip. */
+struct req_params { char key[160]; int count, skip; };
+
+/* A file-name safe key: anything but letters, digits and _ - . becomes _. */
+static void sanitize_key(char *key)
 {
-    char path[700], text[8192], out[9000];
-    int status = 200;
-    const struct script_row *row = take_row(m, method);
-    if (row && row->status == 999) { hold_silent(m, row->delay_ms); return; }
-    if (row && row->delay_ms) sleep_ms(row->delay_ms);
-    if (row && row->status) status = row->status;
-    if (status < 0) { reply_hostile(m, c, status); return; }
-    if (status == 503) { send_reply(c, 503, ""); return; }
-    if (reply_row_file(m, c, status, row)) return;
-    snprintf(path, sizeof(path), "%s/%s.err", m->dir, method);
+    for (char *k = key; *k; k++) {
+        bool ok = (*k >= 'a' && *k <= 'z') || (*k >= 'A' && *k <= 'Z') || (*k >= '0' && *k <= '9');
+        if (!ok && *k != '_' && *k != '-' && *k != '.') *k = '_';
+    }
+}
+
+/* The quoted string that starts at s keys the fixture when it is not empty;
+ * returns where it ends, NULL when it never closes. */
+static const char *take_string(const char *s, struct req_params *p)
+{
+    const char *e = strchr(s + 1, '"');
+    if (!e) return NULL;
+    if (e > s + 1 && (size_t)(e - s - 1) < sizeof(p->key)) {
+        snprintf(p->key, sizeof(p->key), "%.*s", (int)(e - s - 1), s + 1);
+        sanitize_key(p->key);
+    }
+    return e;
+}
+
+static void parse_params(const char *req, struct req_params *p)
+{
+    p->key[0] = 0;
+    p->count = 10;
+    p->skip = 0;
+    const char *s = strstr(req, "\"params\":[");
+    if (!s) return;
+    s += 10;
+    int ints[2] = { -1, -1 }, ni = 0;
+    for (; *s && *s != ']'; s++) {
+        if (*s == '"') {
+            s = take_string(s, p);
+            if (!s) return;
+        } else if ((*s >= '0' && *s <= '9') && ni < 2) {
+            ints[ni++] = atoi(s);
+            while (s[1] >= '0' && s[1] <= '9') s++;
+        }
+    }
+    compact_key(p->key);
+    if (ni == 2) { p->count = ints[0]; p->skip = ints[1]; }
+}
+
+/* A key longer than 32 characters names its fixture by the first 20 and the last 12, so
+ * fixture file names stay short on every file system. */
+static void compact_key(char *key)
+{
+    size_t n = strlen(key);
+    if (n <= 32) return;
+    memmove(key + 20, key + n - 12, 13);
+}
+
+static bool file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
+/* "<method>@<key>" when a fixture for that key exists, else "<method>". */
+static void pick_stem(const struct zw_mock *m, const char *method, const struct req_params *rp, char *stem, size_t cap)
+{
+    char path[900];
+    snprintf(stem, cap, "%s", method);
+    if (!rp->key[0]) return;
+    snprintf(path, sizeof(path), "%s/%s@%s.json", m->dir, method, rp->key);
+    bool have = file_exists(path);
+    if (!have) {
+        snprintf(path, sizeof(path), "%s/%s@%s.err", m->dir, method, rp->key);
+        have = file_exists(path);
+    }
+    if (have) snprintf(stem, cap, "%s@%s", method, rp->key);
+}
+
+static size_t generated_row(char *out, size_t cap, long i, const char *comma, long invalid, bool shallow)
+{
+    bool send = i % 3 == 0;
+    return (size_t)snprintf(out, cap,
+        "%s{\"category\":\"%s\",\"time\":%ld,\"address\":\"t1fixture%08ld000000000000000000\","
+        "\"txid\":\"%057ld%s\",\"amount\":%s,%s\"confirmations\":%ld,\"vout\":0}",
+        comma, send ? "send" : "receive", 1699999000L - i * 600L, i % 100000000L, i,
+        i == invalid ? "invalid" : "f1c7ec5", send ? "-0.01" : "0.05",
+        send ? "\"fee\":-0.0001," : "", i == 0 || shallow ? 0L : i + 10L);
+}
+
+/* listtransactions.gen holds the number of synthetic history rows; "invalid=N"
+ * gives raw row N a malformed txid. Row i (0 is
+ * the newest) is derived from i alone, so a ten thousand row history costs no
+ * disk; a page is oldest first inside, newest slice first across pages, the
+ * way the node answers ["*", count, skip]. Values are plainly synthetic. */
+static bool reply_generated(struct zw_mock *m, platform_socket_t c, const struct req_params *rp)
+{
+    char path[700], text[64];
+    snprintf(path, sizeof(path), "%s/listtransactions.gen", m->dir);
+    if (!read_file(path, text, sizeof(text))) return false;
+    long total = atol(text);
+    long invalid = -1;
+    (void)sscanf(text, "%*d invalid=%ld", &invalid);
+    bool shallow = strstr(text, " shallow") != NULL;
+    int count = rp->count < 0 ? 0 : rp->count > 1000 ? 1000 : rp->count;
+    int skip = rp->skip < 0 ? 0 : rp->skip;
+    long end = (long)skip + count < total ? (long)skip + count : total;
+    size_t cap = 64 + (size_t)(end > skip ? end - skip : 0) * 320;
+    char *out = malloc(cap + 64);
+    if (!out) { send_reply(c, 500, ""); return true; }
+    size_t o = (size_t)snprintf(out, cap, "{\"result\":[");
+    for (long i = end - 1; i >= skip; i--)
+        o += generated_row(out + o, cap - o, i, i == end - 1 ? "" : ",", invalid, shallow);
+    snprintf(out + o, cap + 64 - o, "],\"error\":null,\"id\":1}");
+    send_reply(c, 200, out);
+    free(out);
+    return true;
+}
+
+static void reply_fixture(struct zw_mock *m, platform_socket_t c, const char *method,
+                          const struct req_params *rp, int status)
+{
+    char path[900], text[8192], out[9000], stem[300];
+    pick_stem(m, method, rp, stem, sizeof(stem));
+    snprintf(path, sizeof(path), "%s/%s.err", m->dir, stem);
     size_t n = read_file(path, text, sizeof(text));
     if (!n) {
         snprintf(path, sizeof(path), "%s/_all.err", m->dir);
@@ -230,7 +345,7 @@ static void reply_method(struct zw_mock *m, platform_socket_t c, const char *met
         reply_error_text(c, text);
         return;
     }
-    snprintf(path, sizeof(path), "%s/%s.json", m->dir, method);
+    snprintf(path, sizeof(path), "%s/%s.json", m->dir, stem);
     n = read_file(path, text, sizeof(text));
     if (!n) {
         send_reply(c, 404, "{\"result\":null,\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":1}");
@@ -243,6 +358,22 @@ static void reply_method(struct zw_mock *m, platform_socket_t c, const char *met
     snprintf(out, sizeof(out), "{\"result\":%s,\"error\":null,\"id\":1}", text);
     send_reply(c, status, out);
     if (!strcmp(method, m->stop_method)) stop_listening(m);
+}
+
+static void reply_method(struct zw_mock *m, platform_socket_t c, const char *method, const char *req)
+{
+    int status = 200;
+    struct req_params rp;
+    parse_params(req, &rp);
+    const struct script_row *row = take_row(m, method);
+    if (row && row->status == 999) { hold_silent(m, row->delay_ms); return; }
+    if (row && row->delay_ms) sleep_ms(row->delay_ms);
+    if (row && row->status) status = row->status;
+    if (status < 0) { reply_hostile(m, c, status); return; }
+    if (status == 503) { send_reply(c, 503, ""); return; }
+    if (reply_row_file(m, c, status, row)) return;
+    if (!strcmp(method, "listtransactions") && reply_generated(m, c, &rp)) return;
+    reply_fixture(m, c, method, &rp, status);
 }
 
 static void count_call(struct zw_mock *m, const char *method)
@@ -284,7 +415,7 @@ static void serve_one(struct zw_mock *m, platform_socket_t c)
     char method[64] = "";
     if (mk) sscanf(mk + 10, "%63[^\"]", method);
     count_call(m, method);
-    reply_method(m, c, method);
+    reply_method(m, c, method, req);
 }
 
 static void *accept_main(void *arg)

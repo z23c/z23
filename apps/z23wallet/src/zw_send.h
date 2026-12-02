@@ -211,6 +211,7 @@ struct zw_send {
     size_t shown;               /* recipient boxes on the page */
     bool from_user, from_open, max_on, reveal_open, reply_warned, details_open, fail_pending;
     enum zw_send_dlg dlg;
+    bool reply_after_discard;
     bool shield_draft;
     size_t memo_for;
     char dlg_title[96], dlg_body[1200], dlg_detail[700];
@@ -334,6 +335,7 @@ enum zw_shield_choice { ZW_SHIELD_READY, ZW_SHIELD_EMPTY, ZW_SHIELD_WAIT, ZW_SHI
 const char *zw_shield_source(const struct zw_balances *bal);
 enum zw_shield_choice zw_send_home_shield(struct zw_send *s, const struct zw_send_env *env, const char *issued);
 void zw_send_clear_form(struct zw_send *s, struct gui_ui *ui);
+bool zw_send_activity_reply(struct zw_send *s, const struct zw_send_env *env);
 uint32_t zw_send_structure_key(const struct zw_send *s);
 void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw_send *s);
 /* Test hooks: the plan the page would confirm, and the dialog shown. */

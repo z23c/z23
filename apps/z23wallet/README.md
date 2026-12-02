@@ -13,14 +13,18 @@ the beta13 palette and metrics, and the Home page (sync pill or banner, the
 Summary group with the private-balance hero, Send/Receive, the amber fix-it
 card, and the Address Balances table) and the Send page (pay-from, recipients
 with memos, the privacy badge, beta13's validations, the confirm dialog and
-the keyed z_sendmany with status polling; see "Send" below). Receive and
-Activity are "Coming soon" screens that their own lanes fill. All amounts are
+the keyed z_sendmany with status polling; see "Send" below). Receive shows an
+existing private receiving address. Activity lists transactions from the connected
+wallet, including pending and maturing payments. Open a row to inspect its
+details or memo. When a memo includes a reply address, Reply opens an editable
+Send draft. All amounts are
 integer zatoshi from the RPC boundary on. It sends only from the Send page's
 confirm dialog, never exports keys, never starts or stops a node, and it refuses to start when `ZCL_AGENT_SESSION` is set
 (owner at the keyboard only).
 
 Screenshots are generated, not committed: the golden tests write them to
-`build/test-artifacts/z23wallet/` and `build/test-artifacts/gui/`.
+`build/test-artifacts/z23wallet/`, `build/test-artifacts/z23wallet_activity/`
+and `build/test-artifacts/gui/`.
 
 ## Build
 
@@ -290,7 +294,7 @@ Measured follow-ups, largest first (not in this profile):
   the `z23wallet_send` group. Remaining work includes auto-shielding of
   transparent change, the address book, custom fees, USD, more than three
   recipients and the status-bar right-click menu.
-* Later lanes: P2 Receive and QR, P3 Activity, P5
+* Later lanes: receiving QR codes, transaction export, P5
   Advanced, menus, settings and backup, A agent dump/diff tools, X X11 and M
   macOS backends, M6a `.zui` markup, M7 GPU surface. See
   `platform/modules/gui/README.md`.

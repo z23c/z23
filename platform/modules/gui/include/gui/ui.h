@@ -48,7 +48,7 @@ enum gui_style {
     GS_STATUSBAR, GS_STATUS_LABEL, GS_STATUS_MSG, GS_ICON_OK, GS_ICON_WARN,
     GS_ICON_CRIT, GS_WARN_TEXT,
     /* Send: address and amount borders (visual_spec: valid #34c759, invalid #c0392b). */
-    GS_INPUT_VALID, GS_INPUT_INVALID,
+    GS_INPUT_VALID, GS_INPUT_INVALID, GS_TX_PENDING,
     GS_COUNT
 };
 
@@ -135,6 +135,9 @@ void gui_spacer(struct gui_tree *t, int16_t grow);
 void gui_dialog(struct gui_tree *t, const char *id, const char *title,
                 const char *cancel_action);
 void gui_attr(struct gui_tree *t, enum gui_attr a, int32_t v);
+void gui_menu_begin(struct gui_tree *t, const char *anchor_id, const char *close_action);
+void gui_menu_item(struct gui_tree *t, const char *id, const char *label, const char *action, bool enabled);
+void gui_menu_end(struct gui_tree *t);
 void gui_flag(struct gui_tree *t, uint16_t f);
 const char *gui_tree_text(const struct gui_tree *t, const struct gui_node *n);
 int gui_tree_find(const struct gui_tree *t, const char *id);

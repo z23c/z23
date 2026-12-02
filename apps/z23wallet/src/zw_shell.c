@@ -71,12 +71,6 @@ void zw_screen_soon(struct gui_tree *t, const char *prefix, const char *title, c
 
 /* ---- menu bar and menus ---- */
 
-static void menu_item(struct gui_tree *t, const char *id, const char *label, const char *action, bool enabled)
-{
-    gui_button(t, id, GS_MENU_ITEM, label, action);
-    if (!enabled) gui_flag(t, GUI_F_DISABLED);
-}
-
 static void menubar(struct gui_tree *t)
 {
     gui_box(t, "menubar", GUI_ROW, GS_MENUBAR);
@@ -101,17 +95,17 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
     switch (m->menu) {
     case ZW_MENU_FILE:
         gui_dialog(t, "menu_file_pop", "", "menu.close");
-        menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6 (coming)", "menu.none", false);
-        menu_item(t, "mf_backup", "Back up my wallet\xE2\x80\xA6 (coming)", "menu.none", false);
-        menu_item(t, "mf_export", "Export transactions (coming)", "menu.none", false);
-        menu_item(t, "mf_import", "Import private key (coming)", "menu.none", false);
-        menu_item(t, "mf_exit", "Exit", "app.exit", true);
+        gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6 (coming)", "menu.none", false);
+        gui_menu_item(t, "mf_backup", "Back up my wallet\xE2\x80\xA6 (coming)", "menu.none", false);
+        gui_menu_item(t, "mf_export", "Export transactions (coming)", "menu.none", false);
+        gui_menu_item(t, "mf_import", "Import private key (coming)", "menu.none", false);
+        gui_menu_item(t, "mf_exit", "Exit", "app.exit", true);
         gui_end(t);
         break;
     case ZW_MENU_EDIT:
         gui_dialog(t, "menu_edit_pop", "", "menu.close");
-        menu_item(t, "me_book", "Address book", "menu.book", true);
-        menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
+        gui_menu_item(t, "me_book", "Address book", "menu.book", true);
+        gui_menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
         gui_end(t);
         break;
     case ZW_MENU_CONNECTION: {
@@ -132,18 +126,19 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
     }
     case ZW_MENU_HELP:
         gui_dialog(t, "menu_help_pop", "", "menu.close");
-        menu_item(t, "mh_about", "About", "help.about", true);
+        gui_menu_item(t, "mh_about", "About", "help.about", true);
         gui_end(t);
         break;
     case ZW_MENU_ROW:
         gui_dialog(t, "h_balances_pop", "", "menu.close");
-        menu_item(t, "mr_copy", "Copy address", "row.copy", true);
+        gui_menu_item(t, "mr_copy", "Copy address", "row.copy", true);
         char addr[100] = "";
         zw_home_row_address(m, m->menu_row, addr, sizeof(addr));
         snprintf(label, sizeof(label), "Send from %.40s...", addr);
-        menu_item(t, "mr_send", label, "row.send", true);
+        gui_menu_item(t, "mr_send", label, "row.send", true);
         gui_end(t);
         break;
+    case ZW_MENU_TXROW: zw_activity_menu(t, m); break;
     default: break;
     }
 }
@@ -240,6 +235,7 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     statusbar(t, m);
     menu_popup(t, m);
     if (m->about_open) about_dialog(t);
+    if (screen == ZW_SCREEN_ACTIVITY) zw_activity_dialogs(t, m);
     gui_end(t);
 }
 
@@ -301,4 +297,5 @@ void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s
     zw_home_publish(m, ui, now_s);
     zw_receive_publish(m, ui);
     zw_advanced_publish(m, ui);
+    zw_activity_publish(m, ui);
 }

@@ -13,7 +13,7 @@
 
 #define RPC_METHOD_NOT_FOUND (-32601)
 
-static int64_t geti(const struct json_value *o, const char *k, int64_t dflt)
+int64_t zw_geti(const struct json_value *o, const char *k, int64_t dflt)
 {
     const struct json_value *v = json_get(o, k);
     if (!v) return dflt;
@@ -48,9 +48,9 @@ static bool has_confirmations(const struct json_value *row)
 static bool parse_chain(const struct json_value *r, struct zw_chain *c)
 {
     if (r->type != JSON_OBJ || !json_get(r, "blocks")) return false;
-    c->blocks = geti(r, "blocks", 0);
-    c->headers = geti(r, "headers", c->blocks);
-    c->tiptime = geti(r, "tiptime", geti(r, "mediantime", 0));
+    c->blocks = zw_geti(r, "blocks", 0);
+    c->headers = zw_geti(r, "headers", c->blocks);
+    c->tiptime = zw_geti(r, "tiptime", zw_geti(r, "mediantime", 0));
     c->ibd = json_flag(r, "initialblockdownload");
     copy_str(c->chain, sizeof(c->chain), r, "chain");
     const struct json_value *p = json_get(r, "verificationprogress");
@@ -65,10 +65,10 @@ static bool parse_chain(const struct json_value *r, struct zw_chain *c)
 static bool parse_net(const struct json_value *r, struct zw_net *n)
 {
     if (r->type != JSON_OBJ || !json_get(r, "connections")) return false;
-    n->connections = geti(r, "connections", 0);
-    n->inbound = geti(r, "inbound_connections", -1);
-    n->outbound = geti(r, "outbound_connections", -1);
-    n->version = geti(r, "version", 0);
+    n->connections = zw_geti(r, "connections", 0);
+    n->inbound = zw_geti(r, "inbound_connections", -1);
+    n->outbound = zw_geti(r, "outbound_connections", -1);
+    n->version = zw_geti(r, "version", 0);
     copy_str(n->subversion, sizeof(n->subversion), r, "subversion");
     return true;
 }
@@ -123,8 +123,8 @@ static bool parse_summary(const struct json_value *r, struct zw_wallet *w)
     w->publicf = zatoshi_or(r, "public_zat", 0);
     w->immature = zatoshi_or(r, "immature_zat", 0);
     native_holdings(r, w);
-    w->scanned = geti(r, "scanned_through_height", -1);
-    w->behind = geti(r, "blocks_behind", 0);
+    w->scanned = zw_geti(r, "scanned_through_height", -1);
+    w->behind = zw_geti(r, "blocks_behind", 0);
     w->current = json_flag(r, "current");
     w->locked = json_flag(r, "locked");
     w->encrypted = json_flag(r, "encrypted");
@@ -332,8 +332,8 @@ static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
     json_init(&v);
     enum zw_err e = zw_rpc_call(r, "getinfo", "[]", &v, &out->rpc);
     if (e == ZW_OK && v.type == JSON_OBJ) {
-        out->info.connections = geti(&v, "connections", 0);
-        out->info.version = geti(&v, "version", 0);
+        out->info.connections = zw_geti(&v, "connections", 0);
+        out->info.version = zw_geti(&v, "version", 0);
     }
     json_free(&v);
     json_init(&v);
@@ -366,6 +366,8 @@ void zw_result_release(struct zw_result *r)
 {
     free(r->bal);
     r->bal = NULL;
+    zw_activity_free(r->act);
+    r->act = NULL;
 }
 
 enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *out)
@@ -377,11 +379,13 @@ enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *ou
     case ZW_Q_NET: e = simple_query(r, q, out); break;
     case ZW_Q_BALANCES: e = balances_query(r, out); break;
     case ZW_Q_INFO: e = info_query(r, out); break;
+    case ZW_Q_ACTIVITY: e = zw_q_activity_run(r, out); break;
     default: e = wallet_query(r, out); break;
     }
     out->err = e;
     out->port = r->ep.port;
     out->testnet = r->ep.testnet || r->ep.regtest;
+    out->regtest = r->ep.regtest;
     out->cred_src = r->ep.cred_src;
     out->report = r->report;
     snprintf(out->datadir, sizeof(out->datadir), "%s", r->ep.datadir);
