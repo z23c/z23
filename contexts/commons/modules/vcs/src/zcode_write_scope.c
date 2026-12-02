@@ -8,6 +8,7 @@
 #include "crypto/sha3.h"
 #include "util/safe_alloc.h"
 #include "vcs/package_manifest.h"
+#include "vcs/vcs_object.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,24 @@
 static const uint8_t scope_magic[8] = {
     'Z', 'C', 'S', 'C', 'O', 'P', 'E', '\n'
 };
+
+bool vcs_zcode_write_scope_load(const char *workspace, const uint8_t root[32],
+                                bool readonly, struct vcs_zcode_write_scope_v1 *scope)
+{
+    if (!workspace || !root || !scope) return false;
+    uint8_t *wire = NULL, checked[32];
+    size_t len = 0;
+    int loaded = readonly ? vcs_object_load_raw_readonly_bounded(
+        workspace, root, VCS_ZCODE_WRITE_SCOPE_WIRE_MAX, &wire, &len) :
+        vcs_object_load_raw_bounded(
+            workspace, root, VCS_ZCODE_WRITE_SCOPE_WIRE_MAX, &wire, &len);
+    bool ok = loaded == 0 &&
+        vcs_zcode_write_scope_parse(wire, len, scope) == VCS_ZCODE_WRITE_SCOPE_OK &&
+        vcs_zcode_write_scope_root(scope, checked) == VCS_ZCODE_WRITE_SCOPE_OK &&
+        memcmp(checked, root, 32) == 0;
+    free(wire);
+    return ok;
+}
 
 void vcs_zcode_write_scope_init(struct vcs_zcode_write_scope_v1 *scope)
 {

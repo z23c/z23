@@ -14,6 +14,9 @@
 #define VCS_ZCODE_WORK_CONTEXT_PATH "zcode-work-context.v1"
 #define VCS_ZCODE_WORK_CONTEXT_FIXED_BYTES 628u
 #define VCS_ZCODE_WORK_CONTEXT_PROFILE_MAX 31u
+#define VCS_ZCODE_WORK_REVIEW_CONTEXT_PATH "zcode-review-context.v1"
+#define VCS_ZCODE_WORK_REVIEW_HEADER_BYTES 80u
+#define VCS_ZCODE_WORK_REVIEW_MAGIC "ZCRVW1\r\n"
 
 struct vcs_package_store;
 
@@ -44,6 +47,8 @@ struct vcs_zcode_work_context_v1 {
     size_t candidate_authority_len;
     uint8_t *task_authority;
     size_t task_authority_len;
+    uint8_t *review_context;
+    size_t review_context_len;
 };
 
 struct vcs_zcode_work_context_roots {

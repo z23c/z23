@@ -52,6 +52,12 @@ bool db_build_proof_event_requested(
     struct db_build_proof_event *out);
 int db_build_proof_events_pending(
     struct node_db *ndb, struct db_build_proof_event *out, size_t max);
+int db_build_proof_events_ready_needing_review(
+    struct node_db *ndb, struct db_build_proof_event *out, size_t max,
+    const char *after);
+bool db_build_proof_event_workspace_for_candidate(
+    struct node_db *ndb, const char *action_id, const char *task_root,
+    const char *candidate_root, char out[4096]);
 int db_build_proof_events_for_task(
     struct node_db *ndb, const char *task_root,
     struct db_build_proof_event *out, size_t max);

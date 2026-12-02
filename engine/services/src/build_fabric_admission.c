@@ -16,6 +16,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+struct zcl_result build_fabric_observation_receipt_signature_valid(
+    struct node_db *ndb, const struct db_build_receipt *receipt)
+{
+    struct db_build_worker worker;
+    char expected[BUILD_FABRIC_ID_HEX + 1];
+    uint8_t id[32], signature[64], pubkey[32];
+    bool valid = db_build_worker_find(ndb, receipt->worker_id, &worker) &&
+        build_fabric_receipt_id(receipt, expected).ok &&
+        strcmp(expected, receipt->receipt_id) == 0 &&
+        zcl_hex_decode_lower(receipt->receipt_id, id, sizeof(id)) &&
+        zcl_hex_decode_lower(receipt->signature, signature, sizeof(signature)) &&
+        zcl_hex_decode_lower(worker.signer_pubkey, pubkey, sizeof(pubkey)) &&
+        ed25519_verify(signature, id, sizeof(id), pubkey);
+    return valid ? ZCL_OK : ZCL_ERR(-1, "receipt signature binding refused");
+}
+
 static bool bfa_lower_hex_id(const char *value)
 {
     uint8_t decoded[32];

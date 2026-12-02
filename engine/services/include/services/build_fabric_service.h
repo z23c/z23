@@ -7,11 +7,71 @@
 #include "base/result.h"
 #include "models/build_fabric.h"
 #include "vcs/zcode_dev.h"
+#include "vcs/zcode_task_context.h"
 
 #include <stdint.h>
 
+struct vcs_zcode_work_context_v1;
 struct vcs_zcode_work_request_v1;
 struct vcs_zcode_work_result_v1;
+
+/* Validates supplied receipt facts without granting signer trust or promotion.
+ * Evidence objects are read from workspace; package output may use the global
+ * package store when its manifest is absent from workspace. */
+struct build_fabric_receipt_facts {
+    bool eligible;
+    bool package_test_passed;
+    uint8_t receipt_root[32];
+    uint8_t evidence_output[32];
+    struct vcs_zcode_work_receipt_v1 receipt;
+};
+struct zcl_result build_fabric_receipt_facts(
+    const char *workspace, const struct db_build_action *action,
+    const struct db_build_job *job, const struct db_build_receipt *row,
+    const uint8_t *wire, size_t wire_len, int64_t now,
+    struct build_fabric_receipt_facts *out);
+
+enum build_fabric_review_closure_error {
+    BUILD_FABRIC_REVIEW_CLOSURE_INVALID = -4201,
+    BUILD_FABRIC_REVIEW_CLOSURE_UNSUPPORTED = -4202,
+    BUILD_FABRIC_REVIEW_CLOSURE_MISSING = -4203,
+    BUILD_FABRIC_REVIEW_CLOSURE_LIMIT = -4204,
+};
+
+/* Export the exact evaluated package-proof closure for a REVIEW context.
+ * Unsupported evidence or missing closure is refused without granting trust. */
+struct zcl_result build_fabric_review_closure_export(
+    struct node_db *ndb, const char *workspace,
+    const struct db_build_action *base, const char *proof_set_root,
+    uint64_t review_sequence, int64_t now, size_t max_bytes,
+    uint8_t **out, size_t *out_len);
+struct build_fabric_review_fact {
+    uint8_t receipt_root[32];
+    uint8_t signer_pubkey[32];
+    uint8_t output_root[32];
+    uint8_t work_kind;
+    uint8_t status;
+    bool package_test_passed;
+};
+struct build_fabric_review_summary {
+    char goal[VCS_ZCODE_TASK_CONTEXT_GOAL_MAX + 1u];
+    size_t goal_len;
+    size_t count;
+    struct build_fabric_review_fact facts[VCS_ZCODE_PROOF_SET_MAX_RECEIPTS];
+};
+/* Summary contains only cryptographically verified facts, never trust. */
+struct zcl_result build_fabric_review_closure_inspect(
+    const char *workspace, const struct vcs_zcode_work_context_v1 *context,
+    const uint8_t expected_base[32], const uint8_t expected_proof[32],
+    uint64_t expected_sequence, int64_t now,
+    struct build_fabric_review_summary *out);
+
+/* Validate closure facts against an already restored candidate workspace.
+ * This verifies no local reviewer approval and grants no acceptance. */
+struct zcl_result build_fabric_review_closure_verify(
+    const char *workspace, const struct vcs_zcode_work_context_v1 *context,
+    const uint8_t expected_base[32], const uint8_t expected_proof[32],
+    uint64_t expected_sequence, int64_t now);
 
 enum {
     BUILD_FABRIC_LEASE_SECONDS_MIN = 5,
@@ -165,6 +225,18 @@ struct zcl_result build_fabric_receipt_observe_remote(
     const struct vcs_zcode_work_result_v1 *result, int64_t now,
     char receipt_id[BUILD_FABRIC_ID_HEX + 1]);
 
+/* REVIEW observation and its existing proof projection commit atomically.
+ * The callback runs inside the transaction and must not emit notifications. */
+typedef bool (*build_fabric_review_projection_fn)(void *ctx,
+                                                   const char *receipt_id);
+struct zcl_result build_fabric_review_observe_remote(
+    struct node_db *ndb, const char *workspace,
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_result_v1 *result, int64_t now,
+    char receipt_id[BUILD_FABRIC_ID_HEX + 1],
+    build_fabric_review_projection_fn preflight,
+    build_fabric_review_projection_fn projection, void *projection_ctx);
+
 /* Parse only the closed evidence wires emitted by the fixed confined
  * executors. Target failures are valid evidence and return WORK_FAIL. */
 struct zcl_result build_fabric_test_evidence_parse(
@@ -188,6 +260,7 @@ struct build_fabric_proof_evaluation {
     bool fuzz_satisfied;
     bool review_satisfied;
     bool release_identity_satisfied;
+    bool non_review_satisfied;
     bool policy_satisfied;
     char output_root_sha3[BUILD_FABRIC_ID_HEX + 1];
     char proof_set_root_sha3[BUILD_FABRIC_ID_HEX + 1];

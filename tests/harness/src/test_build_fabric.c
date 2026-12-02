@@ -17,6 +17,7 @@
 #include "services/build_fabric_worker.h"
 #include "services/build_fabric_worker_evidence.h"
 #include "config/db_service.h"
+#include "config/boot_zcode_async_proof.h"
 #include "config/c23_commons_build_profile.h"
 #include "config/runtime.h"
 #include "base/hex.h"
@@ -27,6 +28,7 @@
 #include "command/native_zcode_work_map.h"
 #include "controllers/api_controller.h"
 #include "json/json.h"
+#include "rpc/server.h"
 #include "vcs/build_action.h"
 #include "vcs/build_artifact_manifest.h"
 #include "vcs/build_execution_observation.h"
@@ -42,6 +44,12 @@
 #include "crypto/sha3.h"
 #include "sha3/sha3.h"
 #include "util/safe_alloc.h"
+#include "util/util.h"
+#include "vcs/vcs.h"
+#include "vcs/zcode_action_input.h"
+#include "vcs/zcode_work_context.h"
+#include "vcs/zcode_work_output.h"
+#include "vcs/zcode_work_swarm.h"
 #include "sync/sync_state.h"
 
 #include <sqlite3.h>
@@ -5196,6 +5204,21 @@ static int test_bf_proof_materialization(void)
             dir, work.evidence_root, observation_wire,
             sizeof(observation_wire), &repaired));
         ASSERT(repaired);
+        struct build_fabric_receipt_facts facts = {0};
+        ASSERT(build_fabric_receipt_facts(dir, &action, &job, &row,
+            work_wire, sizeof(work_wire), now, &facts).ok);
+        ASSERT(facts.eligible);
+        ASSERT(memcmp(facts.receipt_root, work_root, 32) == 0);
+        struct db_build_action wrong = action;
+        wrong.input_root_sha3[0] = wrong.input_root_sha3[0] == '0' ? '1' : '0';
+        ASSERT(!build_fabric_receipt_facts(dir, &wrong, &job, &row,
+            work_wire, sizeof(work_wire), now, &facts).ok);
+        ASSERT(!facts.eligible);
+        struct db_build_receipt wrong_row = row;
+        wrong_row.lease_id[0] = wrong_row.lease_id[0] == '0' ? '1' : '0';
+        ASSERT(!build_fabric_receipt_facts(dir, &action, &job, &wrong_row,
+            work_wire, sizeof(work_wire), now, &facts).ok);
+        ASSERT(!facts.eligible);
         uint8_t misaddressed_receipt_root[32];
         memset(misaddressed_receipt_root, 0xf4, 32);
         ASSERT(vcs_object_put_addressed(
@@ -5797,6 +5820,539 @@ static int test_bf_input_closure_root(void)
     return failures;
 }
 
+static bool bf_review_fixture_tree(const char *dir, uint8_t root[32])
+{
+    char path[1024];
+    if (snprintf(path, sizeof(path), "%s/engine", dir) <= 0 || mkdir(path, 0700) != 0) return false;
+    if (snprintf(path, sizeof(path), "%s/engine/entry", dir) <= 0 || mkdir(path, 0700) != 0) return false;
+    if (snprintf(path, sizeof(path), "%s/engine/entry/main.c", dir) <= 0) return false;
+    FILE *file = fopen(path, "wb");
+    if (!file) return false;
+    static const char source[] = "int main(void) { return 0; }\n";
+    bool ok = fwrite(source, 1, sizeof(source) - 1, file) == sizeof(source) - 1;
+    ok = fclose(file) == 0 && ok;
+    return ok && vcs_tree_capture_path(dir, root) == VCS_OK;
+}
+
+static const uint8_t bf_review_goal[] =
+    "Verify the package source and its signed build evidence.";
+
+static bool bf_review_fixture_goal(const char *dir,
+    struct test_accepted_work_fixture *fixture)
+{
+    uint8_t task_wire[VCS_ZCODE_TASK_WIRE_BYTES];
+    uint8_t candidate_wire[VCS_ZCODE_CANDIDATE_WIRE_BYTES];
+    sha3_256(bf_review_goal, sizeof(bf_review_goal) - 1,
+             fixture->accepted.task.goal_root);
+    if (!vcs_object_put_addressed(dir, fixture->accepted.task.goal_root,
+                                  bf_review_goal, sizeof(bf_review_goal) - 1) ||
+        vcs_zcode_task_serialize(&fixture->accepted.task, task_wire) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_task_root(&fixture->accepted.task, fixture->accepted.task_root) != VCS_ZCODE_DEV_OK ||
+        !vcs_object_put_addressed(dir, fixture->accepted.task_root, task_wire, sizeof(task_wire)))
+        return false;
+    memcpy(fixture->accepted.candidate.task_root, fixture->accepted.task_root, 32);
+    return vcs_zcode_candidate_serialize(&fixture->accepted.candidate, candidate_wire) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_candidate_root(&fixture->accepted.candidate, fixture->accepted.candidate_root) == VCS_ZCODE_DEV_OK &&
+        vcs_object_put_addressed(dir, fixture->accepted.candidate_root, candidate_wire, sizeof(candidate_wire));
+}
+
+static int test_bf_review_closure_roundtrip(void)
+{
+    int failures = 0;
+    char issuer[512] = "", receiver[512] = "", dbdir[256] = "", dbpath[320];
+    struct node_db ndb = {0};
+    uint8_t *closure = NULL, *package_wire = NULL;
+    size_t closure_len = 0, package_len = 0;
+    TEST("build_fabric: package review closure verifies in independent recipient") {
+        test_make_tmpdir(issuer, sizeof(issuer), "bf-review", "issuer");
+        test_make_tmpdir(receiver, sizeof(receiver), "bf-review", "recipient");
+        ASSERT(issuer[0] && receiver[0]);
+        uint8_t source[32], receiver_source[32];
+        ASSERT(bf_review_fixture_tree(issuer, source));
+        ASSERT(bf_review_fixture_tree(receiver, receiver_source));
+        ASSERT(memcmp(source, receiver_source, 32) == 0);
+        int64_t now = platform_time_wall_unix();
+        struct test_accepted_work_fixture fixture, recipient;
+        ASSERT(test_accepted_work_fixture_create(issuer, source, now, 0x35, &fixture));
+        ASSERT(test_accepted_work_fixture_create(receiver, receiver_source, now, 0x35, &recipient));
+        ASSERT(bf_review_fixture_goal(issuer, &fixture));
+        ASSERT(bf_review_fixture_goal(receiver, &recipient));
+        ASSERT(memcmp(fixture.accepted.task_root, recipient.accepted.task_root, 32) == 0);
+        ASSERT(memcmp(fixture.accepted.candidate_root, recipient.accepted.candidate_root, 32) == 0);
+        struct vcs_zcode_package_action_input_v1 input;
+        ASSERT_EQ(vcs_zcode_package_action_input_derive(issuer, fixture.accepted.task_root,
+            fixture.accepted.candidate_root, &fixture.accepted.task,
+            &fixture.accepted.candidate, &input), VCS_ZCODE_ACTION_INPUT_OK);
+        uint8_t input_wire[VCS_ZCODE_PACKAGE_ACTION_INPUT_WIRE_BYTES], input_root[32];
+        ASSERT_EQ(vcs_zcode_package_action_input_serialize(&input, input_wire), VCS_ZCODE_ACTION_INPUT_OK);
+        ASSERT_EQ(vcs_zcode_package_action_input_root(&input, input_root), VCS_ZCODE_ACTION_INPUT_OK);
+        ASSERT(vcs_object_put_addressed(issuer, input_root, input_wire, sizeof(input_wire)));
+        ASSERT(bf_open(&ndb, dbdir, sizeof(dbdir), dbpath, sizeof(dbpath), "review_closure"));
+        ASSERT(vcs_package_store_global() == NULL);
+        const char *args[] = {"z23-test", "-packagehost=1"};
+        ParseParameters(2, args);
+        ASSERT(SetDataDir(dbdir));
+        ASSERT(vcs_package_store_open_global());
+        struct db_build_job job; struct db_build_action action;
+        bf_job(&job); bf_action(&action);
+        zcl_hex_encode(source, 32, job.source_cas_sha3);
+        zcl_hex_encode(fixture.accepted.task.toolchain_capsule_root, 32, job.toolchain_sha3);
+        zcl_hex_encode(input_root, 32, action.input_root_sha3);
+        zcl_hex_encode(fixture.accepted.task_root, 32, action.task_root_sha3);
+        zcl_hex_encode(fixture.accepted.candidate_root, 32, action.candidate_root_sha3);
+        zcl_hex_encode(fixture.accepted.proof_policy_root, 32, action.proof_policy_root_sha3);
+        ASSERT(bf_package_action(&ndb, &job, &action));
+        struct db_build_worker worker; bf_worker(&worker);
+        zcl_hex_encode(fixture.signer_pubkey, 32, worker.signer_pubkey);
+        ASSERT(db_build_worker_save(&ndb, &worker));
+        struct vcs_package_build_receipt package;
+        vcs_package_build_receipt_init(&package);
+        memcpy(package.package_root, fixture.accepted.candidate.candidate_source_root, 32);
+        memcpy(package.recipe_root, fixture.accepted.task.acceptance_tests_root, 32);
+        memcpy(package.lock_root, fixture.accepted.task.dependency_lock_root, 32);
+        (void)snprintf(package.compiler_id, sizeof(package.compiler_id), "gcc");
+        (void)snprintf(package.compiler_version, sizeof(package.compiler_version), "fixture");
+        (void)snprintf(package.flags, sizeof(package.flags), "%s", ZCL_C23_COMMONS_BUILD_FLAGS_QUICK_V2);
+        package.result_class = VCS_PACKAGE_BUILD_RESULT_TEST_PASS;
+        package.isolation = VCS_PACKAGE_BUILD_ISOLATION_FULL;
+        package.test_ran = true;
+        uint8_t result_root[32]; memset(result_root, 0x87, 32);
+        ASSERT_EQ(vcs_package_build_add_output(&package, "bin/fixture", result_root, 1), VCS_PACKAGE_BUILD_OK);
+        ASSERT_EQ(vcs_package_build_serialize(&package, &package_wire, &package_len), VCS_PACKAGE_BUILD_OK);
+        struct vcs_zcode_work_receipt_v1 work = {0};
+        work.schema_version = VCS_ZCODE_DEV_VERSION; work.work_kind = VCS_ZCODE_WORK_BUILD;
+        work.status = VCS_ZCODE_WORK_PASS; work.started_unix = now - 20; work.finished_unix = now - 10;
+        memcpy(work.task_root, fixture.accepted.task_root, 32);
+        memcpy(work.candidate_root, fixture.accepted.candidate_root, 32);
+        memcpy(work.input_root, input_root, 32);
+        memcpy(work.proof_policy_root, fixture.accepted.proof_policy_root, 32);
+        memcpy(work.toolchain_capsule_root, fixture.accepted.task.toolchain_capsule_root, 32);
+        ASSERT(zcl_hex_decode_lower(action.action_id, work.action_root, 32));
+        memset(work.lease_id, 0x89, 32); memset(work.evidence_root, 0x8a, 32);
+        memset(work.confinement_root, 0x8b, 32);
+        ASSERT_EQ(vcs_zcode_work_output_put(vcs_package_store_global(), work.action_root,
+            package_wire, package_len, work.output_root), VCS_ZCODE_WORK_OUTPUT_OK);
+        uint8_t receipt_wire[VCS_ZCODE_WORK_RECEIPT_WIRE_BYTES], receipt_root[32];
+        ASSERT_EQ(vcs_zcode_work_receipt_seal(&work, fixture.signer_secret, fixture.signer_pubkey), VCS_ZCODE_DEV_OK);
+        ASSERT_EQ(vcs_zcode_work_receipt_serialize(&work, receipt_wire), VCS_ZCODE_DEV_OK);
+        ASSERT_EQ(vcs_zcode_work_receipt_id(&work, receipt_root), VCS_ZCODE_DEV_OK);
+        ASSERT(vcs_object_put_addressed(issuer, receipt_root, receipt_wire, sizeof(receipt_wire)));
+        struct db_build_receipt row = {0};
+        zcl_hex_encode(receipt_root, 32, row.receipt_id);
+        zcl_hex_encode(receipt_root, 32, row.work_receipt_sha3);
+        (void)snprintf(row.action_id, sizeof(row.action_id), "%s", action.action_id);
+        (void)snprintf(row.action_sha3, sizeof(row.action_sha3), "%s", action.action_id);
+        (void)snprintf(row.job_id, sizeof(row.job_id), "%s", job.job_id);
+        (void)snprintf(row.worker_id, sizeof(row.worker_id), "%s", worker.worker_id);
+        zcl_hex_encode(work.lease_id, 32, row.lease_id);
+        zcl_hex_encode(work.output_root, 32, row.output_sha3);
+        zcl_hex_encode(work.signature, 64, row.signature);
+        (void)snprintf(row.confinement, sizeof(row.confinement), "review-closure-fixture");
+        (void)snprintf(row.trust_state, sizeof(row.trust_state), "REMOTE_OBSERVED");
+        row.created_at = work.finished_unix;
+        ASSERT(db_build_receipt_save(&ndb, &row));
+        struct build_fabric_proof_evaluation evaluation;
+        ASSERT(build_fabric_proof_materialize(&ndb, issuer, action.action_id, now, &evaluation).ok);
+        ASSERT(evaluation.proof_set_root_sha3[0]);
+        char goal_hex[65], goal_path[1024], goal_backup[1040];
+        zcl_hex_encode(fixture.accepted.task.goal_root, 32, goal_hex);
+        ASSERT(snprintf(goal_path, sizeof(goal_path), "%s/.zvcs/objects/%.2s/%s",
+            issuer, goal_hex, goal_hex + 2) > 0);
+        ASSERT(snprintf(goal_backup, sizeof(goal_backup), "%s.hidden", goal_path) > 0);
+        ASSERT_EQ(rename(goal_path, goal_backup), 0);
+        struct zcl_result missing_goal = build_fabric_review_closure_export(
+            &ndb, issuer, &action, evaluation.proof_set_root_sha3,
+            (uint64_t)action.sequence + 1, now, 65536, &closure, &closure_len);
+        int goal_restored = platform_path_replace(goal_backup, goal_path);
+        ASSERT_EQ(goal_restored, 0);
+        ASSERT(!missing_goal.ok);
+        ASSERT_EQ(missing_goal.code, BUILD_FABRIC_REVIEW_CLOSURE_MISSING);
+        ASSERT(closure == NULL && closure_len == 0);
+        ASSERT(build_fabric_review_closure_export(&ndb, issuer, &action, evaluation.proof_set_root_sha3,
+            (uint64_t)action.sequence + 1, now, 65536, &closure, &closure_len).ok);
+        struct vcs_zcode_work_context_v1 context = {0};
+        context.task = recipient.accepted.task; context.candidate = recipient.accepted.candidate;
+        context.proof_policy = recipient.accepted.policy;
+        ASSERT(zcl_hex_decode_lower(job.source_sha256, context.source_sha256, 32));
+        context.review_context = closure; context.review_context_len = closure_len;
+        uint8_t base[32], proof[32];
+        ASSERT(zcl_hex_decode_lower(action.action_id, base, 32));
+        ASSERT(zcl_hex_decode_lower(evaluation.proof_set_root_sha3, proof, 32));
+        ASSERT(build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok);
+        struct build_fabric_review_summary summary;
+        ASSERT(build_fabric_review_closure_inspect(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now, &summary).ok);
+        ASSERT_EQ(summary.goal_len, sizeof(bf_review_goal) - 1);
+        ASSERT(memcmp(summary.goal, bf_review_goal, summary.goal_len) == 0);
+        ASSERT_EQ(summary.count, 1);
+        ASSERT(memcmp(summary.facts[0].receipt_root, receipt_root, 32) == 0);
+        ASSERT(memcmp(summary.facts[0].signer_pubkey, fixture.signer_pubkey, 32) == 0);
+        ASSERT_EQ(summary.facts[0].status, VCS_ZCODE_WORK_PASS);
+        ASSERT(summary.facts[0].package_test_passed);
+        size_t goal_offset = VCS_ZCODE_WORK_REVIEW_HEADER_BYTES + 2u;
+        ASSERT(closure_len > goal_offset + sizeof(bf_review_goal));
+        closure[goal_offset] ^= 1;
+        ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok);
+        closure[goal_offset] ^= 1;
+        uint8_t goal_length_low = closure[VCS_ZCODE_WORK_REVIEW_HEADER_BYTES];
+        uint8_t goal_length_high = closure[VCS_ZCODE_WORK_REVIEW_HEADER_BYTES + 1];
+        closure[VCS_ZCODE_WORK_REVIEW_HEADER_BYTES] = 0;
+        closure[VCS_ZCODE_WORK_REVIEW_HEADER_BYTES + 1] = 0;
+        ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok);
+        closure[VCS_ZCODE_WORK_REVIEW_HEADER_BYTES] = goal_length_low;
+        closure[VCS_ZCODE_WORK_REVIEW_HEADER_BYTES + 1] = goal_length_high;
+        base[0] ^= 1; ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok); base[0] ^= 1;
+        proof[0] ^= 1; ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok); proof[0] ^= 1;
+        context.candidate.candidate_source_root[0] ^= 1;
+        ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok);
+        context.candidate = recipient.accepted.candidate;
+        ASSERT(closure_len > VCS_ZCODE_WORK_REVIEW_HEADER_BYTES + 8);
+        size_t record_offset = goal_offset + sizeof(bf_review_goal) - 1u + 4u;
+        uint8_t saved_kind = closure[record_offset];
+        closure[record_offset] = 0xff;
+        struct zcl_result unsupported_wire = build_fabric_review_closure_verify(
+            receiver, &context, base, proof, (uint64_t)action.sequence + 1, now);
+        ASSERT(!unsupported_wire.ok);
+        ASSERT_EQ(unsupported_wire.code, BUILD_FABRIC_REVIEW_CLOSURE_UNSUPPORTED);
+        closure[record_offset] = saved_kind;
+        uint8_t saved_length[4];
+        memcpy(saved_length, closure + record_offset + 1, sizeof(saved_length));
+        memset(closure + record_offset + 1, 0xff, sizeof(saved_length));
+        ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok);
+        memcpy(closure + record_offset + 1, saved_length, sizeof(saved_length));
+        size_t receipt_offset = SIZE_MAX;
+        for (size_t i = 0; i + sizeof(receipt_wire) <= closure_len; i++)
+            if (memcmp(closure + i, receipt_wire, sizeof(receipt_wire)) == 0) { receipt_offset = i; break; }
+        ASSERT(receipt_offset != SIZE_MAX);
+        closure[receipt_offset + sizeof(receipt_wire) - 1] ^= 1;
+        ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok);
+        closure[receipt_offset + sizeof(receipt_wire) - 1] ^= 1;
+        closure[closure_len - 1] ^= 1; ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok); closure[closure_len - 1] ^= 1;
+        context.review_context_len--; ASSERT(!build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok); context.review_context_len++;
+        uint8_t *absent = NULL; size_t absent_len = 0;
+        ASSERT(!build_fabric_review_closure_export(&ndb, issuer, &action, evaluation.proof_set_root_sha3,
+            (uint64_t)action.sequence + 1, now, 84, &absent, &absent_len).ok);
+        ASSERT(absent == NULL && absent_len == 0);
+        struct db_build_action test_action = action;
+        struct db_build_job test_job = job;
+        (void)snprintf(test_action.kind, sizeof(test_action.kind), "%s", VCS_BUILD_ACTION_KIND_TEST_V1);
+        const char *test_workdir, *test_output, *test_resource;
+        ASSERT(vcs_build_action_v1_descriptors(test_action.kind, &test_workdir, &test_output, &test_resource));
+        (void)snprintf(test_action.virtual_workdir, sizeof(test_action.virtual_workdir), "%s", test_workdir);
+        (void)snprintf(test_action.declared_outputs, sizeof(test_action.declared_outputs), "%s", test_output);
+        (void)snprintf(test_action.resource_policy, sizeof(test_action.resource_policy), "%s", test_resource);
+        test_action.sequence++;
+        ASSERT(bf_canonicalize(&test_job, &test_action));
+        ASSERT(db_build_job_save(&ndb, &test_job));
+        ASSERT(db_build_action_save(&ndb, &test_action));
+        struct vcs_zcode_work_receipt_v1 test_work = work;
+        test_work.work_kind = VCS_ZCODE_WORK_TEST;
+        ASSERT(zcl_hex_decode_lower(test_action.action_id, test_work.action_root, 32));
+        ASSERT_EQ(vcs_zcode_work_receipt_seal(&test_work, fixture.signer_secret, fixture.signer_pubkey), VCS_ZCODE_DEV_OK);
+        ASSERT_EQ(vcs_zcode_work_receipt_serialize(&test_work, receipt_wire), VCS_ZCODE_DEV_OK);
+        ASSERT_EQ(vcs_zcode_work_receipt_id(&test_work, receipt_root), VCS_ZCODE_DEV_OK);
+        ASSERT(vcs_object_put_addressed(issuer, receipt_root, receipt_wire, sizeof(receipt_wire)));
+        struct db_build_receipt test_row = row;
+        zcl_hex_encode(receipt_root, 32, test_row.receipt_id);
+        zcl_hex_encode(receipt_root, 32, test_row.work_receipt_sha3);
+        (void)snprintf(test_row.action_id, sizeof(test_row.action_id), "%s", test_action.action_id);
+        (void)snprintf(test_row.action_sha3, sizeof(test_row.action_sha3), "%s", test_action.action_id);
+        (void)snprintf(test_row.job_id, sizeof(test_row.job_id), "%s", test_job.job_id);
+        zcl_hex_encode(test_work.signature, 64, test_row.signature);
+        ASSERT(db_build_receipt_save(&ndb, &test_row));
+        struct build_fabric_proof_evaluation mixed;
+        ASSERT(build_fabric_proof_materialize(&ndb, issuer, action.action_id, now, &mixed).ok);
+        struct zcl_result unsupported = build_fabric_review_closure_export(
+            &ndb, issuer, &action, mixed.proof_set_root_sha3,
+            (uint64_t)action.sequence + 1, now, 65536, &absent, &absent_len);
+        ASSERT(!unsupported.ok);
+        ASSERT_EQ(unsupported.code, BUILD_FABRIC_REVIEW_CLOSURE_UNSUPPORTED);
+        ASSERT(absent == NULL && absent_len == 0);
+        vcs_package_store_close_global();
+        ASSERT(build_fabric_review_closure_verify(receiver, &context, base, proof,
+            (uint64_t)action.sequence + 1, now).ok);
+        ASSERT(!build_fabric_review_closure_export(&ndb, issuer, &action, evaluation.proof_set_root_sha3,
+            (uint64_t)action.sequence + 1, now, 65536, &absent, &absent_len).ok);
+        ASSERT(absent == NULL && absent_len == 0);
+        PASS();
+    } _test_next:;
+    free(closure); free(package_wire);
+    vcs_package_store_close_global();
+    const char *reset[] = {"z23-test"}; ParseParameters(1, reset); (void)SetDataDir("");
+    if (ndb.open) node_db_close(&ndb);
+    if (issuer[0]) test_rm_rf(issuer);
+    if (receiver[0]) test_rm_rf(receiver);
+    if (dbdir[0]) test_rm_rf(dbdir);
+    return failures;
+}
+
+static bool bf_reviewer_rpc_invalid_result(const struct json_value *result)
+{
+    const char *code = json_get_str(json_get(result, "code"));
+    const char *phase = json_get_str(json_get(result, "phase"));
+    return !json_get_bool(json_get(result, "ok")) && code && phase &&
+        strcmp(code, "INVALID_INPUT") == 0 && strcmp(phase, "validate") == 0;
+}
+
+static bool bf_reviewer_rpc_offline_result(const struct json_value *result)
+{
+    const char *code = json_get_str(json_get(result, "code"));
+    const struct json_value *mutated = json_get(result, "mutated");
+    return !json_get_bool(json_get(result, "ok")) && code &&
+        strcmp(code, "INVALID_INPUT") != 0 && mutated &&
+        mutated->type == JSON_BOOL && !json_get_bool(mutated);
+}
+
+static bool bf_reviewer_rpc_call(const struct rpc_command *command,
+    const struct json_value *input, bool invalid, const char *expected_state)
+{
+    struct json_value params = {0}, result = {0};
+    json_set_array(&params);
+    bool ok = command && json_push_back(&params, input) &&
+        command->actor(&params, false, &result);
+    if (ok && invalid) {
+        ok = bf_reviewer_rpc_invalid_result(&result);
+    } else if (ok && expected_state) {
+        const char *state = json_get_str(json_get(json_get(&result, "data"), "state"));
+        ok = json_get_bool(json_get(&result, "ok")) && state &&
+            strcmp(state, expected_state) == 0;
+    } else if (ok) {
+        ok = bf_reviewer_rpc_offline_result(&result);
+    }
+    json_free(&params); json_free(&result);
+    return ok;
+}
+
+static const char *bf_reviewer_rpc_key(unsigned variant, size_t i, const char *key)
+{
+    if (i == 4 && variant == 2) return "unknown";
+    if (i == 4 && variant == 3) return "verdict";
+    return key;
+}
+
+static const char *bf_reviewer_rpc_value(unsigned variant, size_t i)
+{
+    static const char zero_root[] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    static const char upper_root[] =
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    if (variant == 5 && i == 0) return upper_root;
+    if (variant == 6 && i == 0) return "abc";
+    if (variant == 7 && i == 3) return "APPROVE";
+    if (variant == 8 && i == 0) return zero_root;
+    return i < 3 ? id_a : i == 3 ? "approve" : "findings";
+}
+
+static bool bf_reviewer_rpc_complete_input(struct json_value *input, unsigned variant)
+{
+    static const char *const keys[] = {
+        "request_root", "candidate_root", "proof_set_root", "verdict", "findings"
+    };
+    json_set_object(input);
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (variant == 1 && i == 4) continue;
+        const char *key = bf_reviewer_rpc_key(variant, i, keys[i]);
+        const char *value = bf_reviewer_rpc_value(variant, i);
+        if (variant == 4 && i == 1) {
+            if (!json_push_kv_int(input, key, 17)) return false;
+        } else if (!json_push_kv_str(input, key, value)) return false;
+    }
+    return true;
+}
+
+static int test_bf_reviewer_rpc_validation(void)
+{
+    int failures = 0;
+    TEST("reviewer RPC: raw registered actors reject malformed input before execution") {
+        struct rpc_table table; rpc_table_init(&table);
+        boot_zcode_async_proof_register_rpc(&table);
+        const struct rpc_command *open = rpc_table_find(&table, "zcode_reviewer_open");
+        const struct rpc_command *show = rpc_table_find(&table, "zcode_reviewer_show");
+        const struct rpc_command *complete = rpc_table_find(&table, "zcode_reviewer_complete");
+        ASSERT(open && show && complete);
+        struct json_value input = {0}; json_set_object(&input);
+        ASSERT(bf_reviewer_rpc_call(open, &input, false, NULL));
+        ASSERT(bf_reviewer_rpc_call(show, &input, false, "offline"));
+        ASSERT(json_push_kv_str(&input, "unknown", "x"));
+        ASSERT(bf_reviewer_rpc_call(open, &input, true, NULL));
+        ASSERT(bf_reviewer_rpc_call(show, &input, true, NULL));
+        json_free(&input);
+        for (unsigned variant = 1; variant <= 8; variant++) {
+            json_init(&input);
+            ASSERT(bf_reviewer_rpc_complete_input(&input, variant));
+            ASSERT(bf_reviewer_rpc_call(complete, &input, true, NULL));
+            json_free(&input);
+        }
+        json_init(&input); json_set_object(&input);
+        ASSERT(bf_reviewer_rpc_call(show, &input, false, "offline"));
+        json_free(&input);
+        json_init(&input);
+        ASSERT(bf_reviewer_rpc_complete_input(&input, 0));
+        ASSERT(bf_reviewer_rpc_call(complete, &input, false, NULL));
+        json_free(&input);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+struct bf_review_atomic_projection {
+    struct node_db *ndb;
+    bool fail;
+    unsigned calls;
+    unsigned writes;
+};
+
+static bool bf_review_atomic_preflight_refuse(void *opaque, const char *receipt_id)
+{
+    (void)opaque; (void)receipt_id;
+    return false;
+}
+
+static bool bf_review_atomic_project(void *opaque, const char *receipt_id)
+{
+    struct bf_review_atomic_projection *p = opaque;
+    char saved[65] = {0}; size_t len = 0; bool present = false;
+    p->calls++;
+    if (!node_db_state_read(p->ndb, "test_review_atomic_projection",
+                            saved, sizeof(saved), &len, &present)) return false;
+    if (present) return len == 64 && memcmp(saved, receipt_id, 64) == 0 && !p->fail;
+    if (!node_db_state_set(p->ndb, "test_review_atomic_projection", receipt_id, 64))
+        return false;
+    p->writes++;
+    return !p->fail;
+}
+
+static int test_bf_review_observation_atomic(void)
+{
+    int failures = 0;
+    struct node_db ndb = {0}; char dir[256] = "", path[320];
+    TEST("build_fabric: review observation rolls projection and receipt back together") {
+        ASSERT(bf_open(&ndb, dir, sizeof(dir), path, sizeof(path), "review_atomic"));
+        ASSERT(vcs_object_store_init(dir));
+        struct db_build_job job; struct db_build_action action;
+        bf_job(&job); bf_action(&action);
+        (void)snprintf(action.kind, sizeof(action.kind), "%s", VCS_BUILD_ACTION_KIND_REVIEW_V1);
+        const char *workdir, *output, *resource;
+        ASSERT(vcs_build_action_v1_descriptors(action.kind, &workdir, &output, &resource));
+        (void)snprintf(action.virtual_workdir, sizeof(action.virtual_workdir), "%s", workdir);
+        (void)snprintf(action.declared_outputs, sizeof(action.declared_outputs), "%s", output);
+        (void)snprintf(action.resource_policy, sizeof(action.resource_policy), "%s", resource);
+        uint8_t flags[32], env[32];
+        ASSERT(vcs_build_action_v1_fixed_flags_root_for_kind(action.kind, flags));
+        ASSERT(vcs_build_action_v1_fixed_environment_root_for_kind(action.kind, env));
+        zcl_hex_encode(flags, 32, action.flags_sha3); zcl_hex_encode(env, 32, action.environment_sha3);
+        (void)snprintf(action.task_root_sha3, sizeof(action.task_root_sha3), "%s", id_a);
+        (void)snprintf(action.candidate_root_sha3, sizeof(action.candidate_root_sha3), "%s", id_b);
+        (void)snprintf(action.proof_policy_root_sha3, sizeof(action.proof_policy_root_sha3), "%s", id_d);
+        ASSERT(bf_canonicalize(&job, &action));
+        ASSERT(build_fabric_plan(&ndb, &job, &action).ok);
+        uint8_t requester_seed[32], requester_secret[32], requester_key[32];
+        uint8_t worker_seed[32], worker_secret[32], worker_key[32];
+        memset(requester_seed, 0x25, 32); memset(worker_seed, 0x36, 32);
+        ed25519_keypair(requester_key, requester_secret, requester_seed);
+        ed25519_keypair(worker_key, worker_secret, worker_seed);
+        struct vcs_zcode_work_request_v1 request = {0};
+        request.request_id = 19; request.work_kind = VCS_ZCODE_WORK_REVIEW;
+        request.target = VCS_ZCODE_WORK_TARGET_LINUX_X86_64_V3;
+        request.max_cpu_seconds = 60; request.max_memory_bytes = 1024 * 1024;
+        request.max_output_bytes = 1024 * 1024; request.deadline_unix = 2000;
+        ASSERT(zcl_hex_decode_lower(action.task_root_sha3, request.task_root, 32));
+        ASSERT(zcl_hex_decode_lower(action.candidate_root_sha3, request.candidate_root, 32));
+        ASSERT(zcl_hex_decode_lower(action.action_id, request.action_root, 32));
+        ASSERT(zcl_hex_decode_lower(action.input_root_sha3, request.input_root, 32));
+        ASSERT(zcl_hex_decode_lower(action.proof_policy_root_sha3, request.proof_policy_root, 32));
+        ASSERT(zcl_hex_decode_lower(job.toolchain_sha3, request.toolchain_capsule_root, 32));
+        memset(request.context_root, 0x47, 32);
+        ASSERT(vcs_zcode_work_request_seal(&request, requester_secret, requester_key));
+        ASSERT(vcs_zcode_work_request_verify(&request));
+        struct vcs_zcode_work_result_v1 result = {0};
+        result.request_id = request.request_id;
+        memcpy(result.task_root, request.task_root, 32);
+        memcpy(result.candidate_root, request.candidate_root, 32);
+        memcpy(result.action_root, request.action_root, 32);
+        memset(result.output_root, 0x58, 32);
+        struct vcs_zcode_work_receipt_v1 *receipt = &result.receipt;
+        receipt->schema_version = VCS_ZCODE_DEV_VERSION;
+        receipt->work_kind = VCS_ZCODE_WORK_REVIEW; receipt->status = VCS_ZCODE_WORK_PASS;
+        receipt->started_unix = 1000; receipt->finished_unix = 1001;
+        memcpy(receipt->task_root, request.task_root, 32);
+        memcpy(receipt->candidate_root, request.candidate_root, 32);
+        memcpy(receipt->action_root, request.action_root, 32);
+        memcpy(receipt->input_root, request.input_root, 32);
+        memcpy(receipt->output_root, result.output_root, 32);
+        memcpy(receipt->proof_policy_root, request.proof_policy_root, 32);
+        memcpy(receipt->toolchain_capsule_root, request.toolchain_capsule_root, 32);
+        memset(receipt->lease_id, 0x69, 32); memset(receipt->evidence_root, 0x7a, 32);
+        memset(receipt->confinement_root, 0x8b, 32);
+        ASSERT_EQ(vcs_zcode_work_receipt_seal(receipt, worker_secret, worker_key), VCS_ZCODE_DEV_OK);
+        ASSERT(vcs_zcode_work_result_verify(&request, &result, worker_key));
+        uint8_t expected_root[32], expected_wire[VCS_ZCODE_WORK_RECEIPT_WIRE_BYTES];
+        ASSERT_EQ(vcs_zcode_work_receipt_id(receipt, expected_root), VCS_ZCODE_DEV_OK);
+        ASSERT_EQ(vcs_zcode_work_receipt_serialize(receipt, expected_wire), VCS_ZCODE_DEV_OK);
+        char expected_id[65], worker_id[65], receipt_id[65];
+        zcl_hex_encode(expected_root, 32, expected_id); bf_worker_id_from_pubkey(worker_key, worker_id);
+        struct bf_review_atomic_projection projection = { .ndb = &ndb, .fail = true };
+        ASSERT(!build_fabric_review_observe_remote(&ndb, dir, &request, &result, 1002,
+            receipt_id, bf_review_atomic_preflight_refuse,
+            bf_review_atomic_project, &projection).ok);
+        struct db_build_receipt preflight_receipt;
+        struct db_build_worker preflight_worker;
+        ASSERT(!db_build_receipt_find(&ndb, expected_id, &preflight_receipt));
+        ASSERT(!db_build_worker_find(&ndb, worker_id, &preflight_worker));
+        ASSERT_EQ(projection.calls, 0);
+        ASSERT(!build_fabric_review_observe_remote(&ndb, dir, &request, &result, 1002,
+            receipt_id, NULL, bf_review_atomic_project, &projection).ok);
+        ASSERT_STR_EQ(receipt_id, expected_id);
+        ASSERT_EQ(projection.calls, 1); ASSERT_EQ(projection.writes, 1);
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        struct db_build_worker stored_worker; struct db_build_receipt stored_receipt;
+        ASSERT(!db_build_worker_find(&ndb, worker_id, &stored_worker));
+        ASSERT(!db_build_receipt_find(&ndb, expected_id, &stored_receipt));
+        bool present = true;
+        ASSERT(node_db_state_contains(&ndb, "test_review_atomic_projection", &present));
+        ASSERT(!present);
+        uint8_t *cas_wire = NULL; size_t cas_len = 0;
+        ASSERT_EQ(vcs_object_load_raw(dir, expected_root, &cas_wire, &cas_len), 0);
+        ASSERT_EQ(cas_len, sizeof(expected_wire));
+        ASSERT(memcmp(cas_wire, expected_wire, cas_len) == 0); free(cas_wire);
+        projection.fail = false;
+        ASSERT(build_fabric_review_observe_remote(&ndb, dir, &request, &result, 1002,
+            receipt_id, NULL, bf_review_atomic_project, &projection).ok);
+        ASSERT_STR_EQ(receipt_id, expected_id);
+        ASSERT_EQ(projection.calls, 2); ASSERT_EQ(projection.writes, 2);
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        ASSERT(db_build_worker_find(&ndb, worker_id, &stored_worker));
+        ASSERT(!stored_worker.approved && !stored_worker.revoked);
+        ASSERT(db_build_receipt_find(&ndb, expected_id, &stored_receipt));
+        ASSERT_STR_EQ(stored_receipt.trust_state, "REMOTE_OBSERVED");
+        char saved[65] = {0}; size_t saved_len = 0;
+        ASSERT(node_db_state_read(&ndb, "test_review_atomic_projection", saved,
+            sizeof(saved), &saved_len, &present));
+        ASSERT(present && saved_len == 64 && memcmp(saved, expected_id, 64) == 0);
+        ASSERT(build_fabric_review_observe_remote(&ndb, dir, &request, &result, 1002,
+            receipt_id, NULL, bf_review_atomic_project, &projection).ok);
+        ASSERT_STR_EQ(receipt_id, expected_id);
+        ASSERT_EQ(projection.calls, 3); ASSERT_EQ(projection.writes, 2);
+        struct db_build_receipt rows[2];
+        ASSERT_EQ(db_build_candidate_receipts(&ndb, action.task_root_sha3,
+            action.candidate_root_sha3, action.proof_policy_root_sha3, rows, 2), 1);
+        PASS();
+    } _test_next:;
+    if (ndb.open) node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+
 int bf_proof_history_cases(void);
 int bf_proof_wiring_cases(void);
 bool bf_proof_wiring_partition_valid(void);
@@ -5854,8 +6410,13 @@ static int bf_original_cases(bool wiring)
     failures += test_bf_runtime_dump();
     failures += test_bf_content_contracts();
     failures += test_bf_proof_materialization();
+    failures += test_bf_review_closure_roundtrip();
+    failures += test_bf_reviewer_rpc_validation();
+    failures += test_bf_review_observation_atomic();
     failures += test_bf_subordinate_work_admission();
     failures += test_bf_worker_admission_step();
+    extern int test_build_fabric_review_bridge_cases(void);
+    failures += test_build_fabric_review_bridge_cases();
     printf("=== build_fabric: %d failures ===\n", failures);
     return failures;
 }

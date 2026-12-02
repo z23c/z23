@@ -5,9 +5,12 @@
 #include "config/boot_zcode_async_select.h"
 
 #include "base/cleanse.h"
+#include "base/bytes.h"
 #include "base/hex.h"
+#include "crypto/sha3.h"
 #include "command/native_command.h"
 #include "config/boot_internal.h"
+#include "config/command_catalog.h"
 #include "config/runtime.h"
 #include "config/boot_zcode_swarm.h"
 #include "config/boot_zcode_swarm_membership.h"
@@ -32,6 +35,7 @@
 #include "vcs/zcode_work_context.h"
 #include "vcs/zcode_work_node.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -245,6 +249,82 @@ ASYNC_OWNED_WORK_RPC(async_proof_rpc_publish_commit,
     zcl_native_handle_zcode_publish_commit,
     "PUBLISH_COMMIT_FAILED", "publish")
 
+static bool async_reviewer_value_valid(size_t index, const char *value)
+{
+    uint8_t root[32];
+    if (index < 3)
+        return zcl_hex_decode_lower(value, root, 32) &&
+            zcl_bytes_any_set(root, 32);
+    if (index == 3)
+        return strcmp(value, "approve") == 0 ||
+            strcmp(value, "request_changes") == 0 || strcmp(value, "reject") == 0;
+    return strnlen(value, 4097u) <= 4096u;
+}
+
+static bool async_reviewer_keys_valid(const struct json_value *input,
+                                      bool complete)
+{
+    if (!input || input->type != JSON_OBJ) return false;
+    if (!complete) return input->num_children == 0;
+    static const char *const names[] = {
+        "request_root", "candidate_root", "proof_set_root", "verdict", "findings"
+    };
+    if (input->num_children != sizeof(names) / sizeof(names[0])) return false;
+    unsigned seen = 0;
+    for (size_t i = 0; i < input->num_children; i++) {
+        if (!input->keys[i]) return false;
+        size_t j = 0;
+        while (j < sizeof(names) / sizeof(names[0]) &&
+               strcmp(input->keys[i], names[j]) != 0) j++;
+        if (j == sizeof(names) / sizeof(names[0]) || (seen & (1u << j)) ||
+            input->children[i].type != JSON_STR ||
+            !json_get_str(&input->children[i]) ||
+            !json_get_str(&input->children[i])[0])
+            return false;
+        const char *value = json_get_str(&input->children[i]);
+        if (!async_reviewer_value_valid(j, value)) return false;
+        seen |= 1u << j;
+    }
+    return seen == 31u;
+}
+
+static bool async_reviewer_rpc_run(const struct json_value *params,
+    struct json_value *result, const char *path, const char *schema,
+    zcl_command_handler_fn handler, bool complete)
+{
+    const struct json_value *input = async_proof_rpc_input(params);
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), path, NULL);
+    char why[128];
+    if (!spec || !input || !zcl_command_registry_input_validate(
+            spec, input, why, sizeof(why)) ||
+        !async_reviewer_keys_valid(input, complete)) {
+        async_proof_rpc_reject(result, "INVALID_INPUT", "validate",
+                               "reviewer input does not match its catalog schema");
+        return true;
+    }
+    return async_proof_rpc_run(params, result, schema, handler,
+                               "REVIEWER_FAILED", "execute");
+}
+
+#define ASYNC_REVIEWER_RPC(name, method, path, schema, handler, complete) \
+    static bool name(const struct json_value *params, bool help, \
+                     struct json_value *result) \
+    { \
+        RPC_HELP(help, result, method " {input}"); \
+        return async_reviewer_rpc_run(params, result, path, schema, handler, complete); \
+    }
+ASYNC_REVIEWER_RPC(async_proof_rpc_reviewer_open, "zcode_reviewer_open",
+    "zcode.reviewer.open", "zcl.zcode_reviewer_open.v1",
+    zcl_native_handle_zcode_reviewer_open, false)
+ASYNC_REVIEWER_RPC(async_proof_rpc_reviewer_show, "zcode_reviewer_show",
+    "zcode.reviewer.show", "zcl.zcode_reviewer_show.v1",
+    zcl_native_handle_zcode_reviewer_show, false)
+ASYNC_REVIEWER_RPC(async_proof_rpc_reviewer_complete, "zcode_reviewer_complete",
+    "zcode.reviewer.complete", "zcl.zcode_reviewer_complete.v1",
+    zcl_native_handle_zcode_reviewer_complete, true)
+#undef ASYNC_REVIEWER_RPC
+
 #undef ASYNC_OWNED_WORK_RPC
 
 #define ASYNC_OWNED_BUILD_RPC(name, method, schema, handler, fallback) \
@@ -282,6 +362,9 @@ void boot_zcode_async_proof_register_rpc(struct rpc_table *table)
         {"zcode", "zcode_work_admit", async_proof_rpc_admit, true},
         {"zcode", "zcode_work_evidence", async_proof_rpc_evidence, true},
         {"zcode", "zcode_work_status", async_proof_rpc_work_status, true},
+        {"zcode", "zcode_reviewer_open", async_proof_rpc_reviewer_open, true},
+        {"zcode", "zcode_reviewer_show", async_proof_rpc_reviewer_show, true},
+        {"zcode", "zcode_reviewer_complete", async_proof_rpc_reviewer_complete, true},
         {"zcode", "zcode_work_accept", async_proof_rpc_work_accept, true},
         {"zcode", "zcode_work_publish", async_proof_rpc_work_publish, true},
         {"zcode", "zcode_work_release_confirm",
@@ -456,6 +539,155 @@ static struct zcl_result async_context_bind(
     return ZCL_OK;
 }
 
+static bool async_review_base_binding(
+    struct node_db *ndb, const struct db_build_action *review,
+    const uint8_t *wire, struct db_build_action *base, uint8_t proof[32],
+    char proof_hex[65], struct db_build_proof_event *latest)
+{
+    char base_hex[65];
+    zcl_hex_encode(wire + 8, 32, base_hex);
+    zcl_hex_encode(wire + 40, 32, proof_hex);
+    memcpy(proof, wire + 40, 32);
+    return db_build_action_find(ndb, base_hex, base) &&
+        db_build_proof_event_latest(ndb, base_hex, latest) &&
+        (strcmp(latest->state, "READY_FOR_ACCEPTANCE") == 0 ||
+         strcmp(latest->state, "RECEIPT_VERIFIED") == 0) &&
+        strcmp(base->task_root_sha3, review->task_root_sha3) == 0 &&
+        strcmp(base->candidate_root_sha3, review->candidate_root_sha3) == 0 &&
+        strcmp(base->proof_policy_root_sha3, review->proof_policy_root_sha3) == 0 &&
+        base->sequence >= 0 && review->sequence > 0 &&
+        base->sequence == review->sequence - 1;
+}
+
+/* The original REQUESTED event owns the immutable REVIEW proof selection. */
+static bool async_review_proof_matches(
+    struct node_db *ndb, const char *workspace,
+    const struct db_build_action *base, int64_t now,
+    const struct db_build_proof_event *latest, const char *proof_hex)
+{
+    struct build_fabric_proof_evaluation evaluation;
+    return build_fabric_proof_evaluate_readonly(ndb, workspace, base->action_id,
+            now, &evaluation).ok && evaluation.valid_receipts > 0 &&
+        evaluation.non_review_satisfied &&
+        (strcmp(latest->state, "READY_FOR_ACCEPTANCE") == 0 ||
+         !evaluation.policy_satisfied) &&
+        evaluation.review_receipts == 0 &&
+        strcmp(evaluation.proof_set_root_sha3, proof_hex) == 0;
+}
+
+static bool async_review_binding(struct node_db *ndb, const char *workspace,
+    const struct db_build_action *review, int64_t now,
+    struct db_build_action *base, uint8_t proof[32])
+{
+    struct db_build_proof_event event, latest;
+    uint64_t request_id = build_fabric_proof_request_id(review->action_id);
+    uint8_t root[32], checked[32], *wire = NULL;
+    size_t len = 0;
+    bool ok = request_id != 0 && db_build_proof_event_requested(
+        ndb, review->action_id, request_id, &event) &&
+        strcmp(event.workspace, workspace) == 0 &&
+        zcl_hex_decode_lower(event.context_root_sha3, root, 32) &&
+        vcs_object_load_raw_readonly_bounded(workspace, root, 72,
+                                              &wire, &len) == 0 &&
+        len == 72 && memcmp(wire, "ZCRBND1\n", 8) == 0;
+    if (ok) {
+        sha3_256(wire, len, checked);
+        ok = memcmp(root, checked, 32) == 0;
+    }
+    char proof_hex[65];
+    if (ok)
+        ok = async_review_base_binding(ndb, review, wire, base, proof,
+                                       proof_hex, &latest);
+    free(wire);
+    if (!ok) return false;
+    return async_review_proof_matches(ndb, workspace, base, now,
+                                      &latest, proof_hex);
+}
+
+static bool async_review_cached_matches(struct vcs_package_store *store,
+    const struct db_build_action *review, const struct db_build_action *base,
+    const uint8_t proof[32], int64_t now, const uint8_t context_root[32])
+{
+    struct vcs_zcode_work_context_v1 context;
+    if (vcs_zcode_work_context_get(store, context_root, now, &context) !=
+        VCS_ZCODE_WORK_CONTEXT_OK)
+        return false;
+    uint8_t expected_base[32], action[32], input[32], expected_action[32];
+    bool ok = context.review_context_len >= VCS_ZCODE_WORK_REVIEW_HEADER_BYTES &&
+        zcl_hex_decode_lower(base->action_id, expected_base, 32) &&
+        memcmp(context.review_context + 16, expected_base, 32) == 0 &&
+        memcmp(context.review_context + 48, proof, 32) == 0 &&
+        zcl_hex_decode_lower(review->action_id, expected_action, 32) &&
+        vcs_zcode_work_context_action_root_for_kind(&context, review->kind, now,
+            action, input) == VCS_ZCODE_WORK_CONTEXT_OK &&
+        memcmp(action, expected_action, 32) == 0;
+    vcs_zcode_work_context_free(&context);
+    return ok;
+}
+
+static bool async_review_request_ready(
+    struct node_db *ndb, const struct vcs_zcode_work_request_v1 *request,
+    int64_t now, char workspace[4096], uint8_t proof_root[32])
+{
+    if (!ndb || !request || !workspace || !proof_root ||
+        request->work_kind != VCS_ZCODE_WORK_REVIEW || now <= 0 ||
+        !vcs_zcode_work_request_verify(request) ||
+        !boot_zcode_async_proof_workspace(ndb, request, workspace))
+        return false;
+    return true;
+}
+
+bool boot_zcode_async_review_binding(
+    struct node_db *ndb, const struct vcs_zcode_work_request_v1 *request,
+    int64_t now, char workspace[4096], uint8_t proof_root[32])
+{
+    if (workspace) workspace[0] = '\0';
+    if (proof_root) memset(proof_root, 0, 32);
+    if (!async_review_request_ready(ndb, request, now, workspace, proof_root))
+        return false;
+    char action_hex[65];
+    zcl_hex_encode(request->action_root, 32, action_hex);
+    struct db_build_action review, base;
+    uint8_t bound_context[32];
+    struct vcs_package_store *store = vcs_package_store_global();
+    bool ok = store && db_build_action_find(ndb, action_hex, &review) &&
+        zcl_hex_decode_lower(review.context_root_sha3, bound_context, 32) &&
+        memcmp(bound_context, request->context_root, 32) == 0 &&
+        async_review_binding(ndb, workspace, &review, now, &base, proof_root) &&
+        async_review_cached_matches(store, &review, &base, proof_root, now,
+                                    request->context_root);
+    if (!ok) { workspace[0] = '\0'; memset(proof_root, 0, 32); }
+    return ok;
+}
+
+static struct zcl_result async_context_review_closure(
+    struct node_db *ndb, const char *workspace, const struct db_build_action *base,
+    const struct db_build_action *action, const struct vcs_zcode_task_v1 *task,
+    const uint8_t proof[32], int64_t now, struct vcs_zcode_work_context_v1 *context)
+{
+    char proof_hex[65];
+    zcl_hex_encode(proof, 32, proof_hex);
+    size_t limit = task->max_context_bytes < VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES
+        ? (size_t)task->max_context_bytes : VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES;
+    return build_fabric_review_closure_export(
+        ndb, workspace, base, proof_hex, (uint64_t)action->sequence,
+        now, limit, &context->review_context, &context->review_context_len);
+}
+
+static struct zcl_result async_context_reuse_bound(
+    struct vcs_package_store *store, struct db_build_action *action,
+    uint8_t context_root[32], bool *cache_hit, uint64_t *context_bytes,
+    bool is_review, const struct db_build_action *base,
+    const uint8_t proof[32], int64_t now)
+{
+    struct zcl_result reused = async_context_reuse(
+        store, action, context_root, cache_hit, context_bytes);
+    if (!reused.ok || (is_review && !async_review_cached_matches(
+            store, action, base, proof, now, context_root)))
+        return ZCL_ERR(-1, "bound review context does not match proof");
+    return reused;
+}
+
 static struct zcl_result async_context_build(
     struct node_db *ndb, const struct db_build_job *job,
     struct db_build_action *action, int64_t now,
@@ -469,9 +701,15 @@ static struct zcl_result async_context_build(
         return ZCL_ERR(-1, "package/CAS owners unavailable");
     if (!async_load_task(workspace, action, task))
         return ZCL_ERR(-1, "task object unavailable");
+    bool is_review = strcmp(action->kind, VCS_BUILD_ACTION_KIND_REVIEW_V1) == 0;
+    struct db_build_action base = {0};
+    uint8_t proof[32];
+    if (is_review && !async_review_binding(ndb, workspace, action, now,
+                                           &base, proof))
+        return ZCL_ERR(-1, "review request binding is unresolved or stale");
     if (action->context_root_sha3[0])
-        return async_context_reuse(store, action, context_root, cache_hit,
-                                   context_bytes);
+        return async_context_reuse_bound(store, action, context_root, cache_hit,
+            context_bytes, is_review, &base, proof, now);
     struct vcs_zcode_candidate_v1 candidate;
     struct vcs_zcode_proof_policy_v1 policy;
     uint8_t *input_wire = NULL;
@@ -492,6 +730,16 @@ static struct zcl_result async_context_build(
     context.proof_policy = policy;
     context.fixed_input = input_wire;
     context.fixed_input_len = input_len;
+    if (is_review) {
+        struct zcl_result closure = async_context_review_closure(
+            ndb, workspace, &base, action, task, proof, now, &context);
+        if (!closure.ok) {
+            context.fixed_input = NULL;
+            vcs_zcode_work_context_free(&context);
+            free(input_wire);
+            return closure;
+        }
+    }
     uint8_t action_root[32];
     enum vcs_zcode_work_context_result packed =
         async_context_authority_ok(workspace, task, &candidate, source_ok,
@@ -533,7 +781,8 @@ static bool async_keeps_live_lease(struct vcs_zcode_work_node *work,
 static bool async_dispatchable_kind(uint8_t work_kind)
 {
     return work_kind == VCS_ZCODE_WORK_BUILD ||
-        work_kind == VCS_ZCODE_WORK_TEST || work_kind == VCS_ZCODE_WORK_FUZZ;
+        work_kind == VCS_ZCODE_WORK_TEST || work_kind == VCS_ZCODE_WORK_FUZZ ||
+        work_kind == VCS_ZCODE_WORK_REVIEW;
 }
 
 /* Per-attempt timings and cache facts that the dispatch log reports. */
@@ -823,13 +1072,13 @@ bool boot_zcode_async_proof_observe_admission(
 /* A result is recorded only against a running event, or one whose remote
  * receipt is already recorded, and a running event must not be expired. */
 static bool async_result_state_ok(
-    const struct db_build_proof_event *current, int64_t now)
+    const struct db_build_proof_event *current, int64_t now, bool on_time_review)
 {
     bool running = strcmp(current->state, "RUNNING") == 0;
     bool remote_recorded = strcmp(current->state, "REMOTE_GREEN") == 0 ||
         strcmp(current->state, "REMOTE_RED") == 0;
     if ((!running && !remote_recorded) ||
-        (running && current->deadline_at > 0 && now >= current->deadline_at))
+        (running && !on_time_review && current->deadline_at > 0 && now >= current->deadline_at))
         return false;
     return true;
 }
@@ -858,11 +1107,20 @@ static bool async_result_record_remote(
     return true;
 }
 
-bool boot_zcode_async_proof_observe_result(
+static bool async_review_event_on_time(
+    const struct db_build_proof_event *event,
+    const struct vcs_zcode_work_result_v1 *result, int64_t observed_at)
+{
+    return event->deadline_at > 0 && observed_at < event->deadline_at &&
+        result->receipt.finished_unix < event->deadline_at;
+}
+
+static bool async_proof_observe_result(
     struct node_db *ndb, uint64_t peer,
     const struct vcs_zcode_work_request_v1 *request,
     const struct vcs_zcode_work_result_v1 *result,
-    const char *receipt_root, int64_t verification_us, int64_t now)
+    const char *receipt_root, int64_t verification_us, int64_t now,
+    bool on_time_review, int64_t observed_at)
 {
     if (!async_observe_ready(ndb, peer, now) || !request || !result ||
         !receipt_root || !receipt_root[0] || verification_us < 0)
@@ -873,9 +1131,11 @@ bool boot_zcode_async_proof_observe_result(
     if (!db_build_proof_event_latest(ndb, action_id, &current) ||
         !async_event_is_request(&current, request, peer))
         return false;
+    if (on_time_review && !async_review_event_on_time(&current, result, observed_at))
+        return false;
     if (strcmp(current.state, "RECEIPT_VERIFIED") == 0)
         return strcmp(current.receipt_root_sha3, receipt_root) == 0;
-    if (!async_result_state_ok(&current, now) ||
+    if (!async_result_state_ok(&current, now, on_time_review) ||
         !async_result_record_remote(ndb, action_id, peer, request, result,
                                     receipt_root, now, &current))
         return false;
@@ -884,6 +1144,53 @@ bool boot_zcode_async_proof_observe_result(
         NULL, receipt_root, current.deadline_at, verification_us, now,
         &verified);
     return marked.ok;
+}
+
+bool boot_zcode_async_proof_observe_result(
+    struct node_db *ndb, uint64_t peer,
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_result_v1 *result,
+    const char *receipt_root, int64_t verification_us, int64_t now)
+{
+    return async_proof_observe_result(ndb, peer, request, result, receipt_root,
+                                       verification_us, now, false, 0);
+}
+
+static bool async_recovered_review_authorized(
+    struct node_db *ndb, const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_admission_v1 *admission,
+    const struct vcs_zcode_work_review_result_v1 *result,
+    int64_t observed_at, int64_t now)
+{
+    if (!request || !admission || !result || now <= 0 || observed_at <= 0 ||
+        observed_at > now || request->work_kind != VCS_ZCODE_WORK_REVIEW ||
+        observed_at >= request->deadline_unix ||
+        observed_at >= admission->deadline_unix ||
+        result->result.receipt.finished_unix >= request->deadline_unix ||
+        result->result.receipt.finished_unix >= admission->deadline_unix)
+        return false;
+    (void)ndb;
+    uint8_t lease[32];
+    return result->result.receipt.finished_unix <= observed_at &&
+        vcs_zcode_work_review_lease_id(request, admission,
+            admission->worker_signer, lease) &&
+        memcmp(lease, result->result.receipt.lease_id, 32) == 0 &&
+        vcs_zcode_work_review_result_verify(request, result,
+            admission->worker_signer);
+}
+
+bool boot_zcode_async_proof_observe_recovered_review(
+    struct node_db *ndb, uint64_t peer,
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_admission_v1 *admission,
+    const struct vcs_zcode_work_review_result_v1 *result,
+    int64_t observed_at, const char *receipt_root,
+    int64_t verification_us, int64_t now)
+{
+    return async_recovered_review_authorized(ndb, request, admission, result,
+            observed_at, now) &&
+        async_proof_observe_result(ndb, peer, request, &result->result,
+            receipt_root, verification_us, now, true, observed_at);
 }
 
 bool boot_zcode_async_proof_workspace(
@@ -916,7 +1223,18 @@ static void async_reproduce(
      * satisfied. A policy may require requester-local reproduction, or may
      * instead authorize an approved independent-signer quorum. Do not impose
      * an undeclared local execution requirement that races peer work. */
-    if (!evaluated.ok || !evaluation.policy_satisfied) return;
+    if (!evaluated.ok) return;
+    if (!evaluation.policy_satisfied) {
+        if (evaluation.non_review_satisfied && !evaluation.review_satisfied) {
+            struct build_fabric_review_request review_request;
+            struct zcl_result requested = build_fabric_review_request_from_ready(
+                ndb, event->action_id, NULL, now, &review_request);
+            if (!requested.ok)
+                LOG_WARN("net.zcode_async", "non-review proof ready; review request deferred: %s",
+                         requested.message);
+        }
+        return;
+    }
     struct db_build_proof_event requested, reproduced, ready;
     if (!build_fabric_proof_transition(
             ndb, event->action_id, "REPRODUCED", event->peer_id,
@@ -939,6 +1257,21 @@ static void async_reproduce(
                  readiness.message);
         return;
     }
+    struct build_fabric_review_request review_req;
+    struct zcl_result bridged = build_fabric_review_request_from_ready(
+        ndb, event->action_id, NULL, now, &review_req);
+    if (!bridged.ok) {
+        LOG_WARN("net.zcode_async",
+                 "READY_FOR_ACCEPTANCE durable; non-author review bridge deferred: %s",
+                 bridged.message);
+    } else {
+        LOG_INFO("zcode.review_bridge",
+                 "base_action=%s review_action=%s created=%d "
+                 "excluded_author=%s human_publication_retained=%d",
+                 event->action_id, review_req.review_action_id,
+                 review_req.created ? 1 : 0, review_req.excluded_author_pubkey,
+                 review_req.human_publication_retained ? 1 : 0);
+    }
     LOG_INFO("zcode.proof_perf",
              "schema=zcl.async_proof_perf.v1 action=%s "
              "stage=acceptance_ready at_unix_us=%lld "
@@ -950,11 +1283,84 @@ static void async_reproduce(
              (long long)total_us);
 }
 
+static const char async_review_cursor_key[] = "zcode_review_bridge_cursor_v1";
+static atomic_flag async_review_cursor_busy = ATOMIC_FLAG_INIT;
+
+/* A damaged scheduling hint is not authority over proof or review. */
+static bool async_review_cursor_read(struct node_db *ndb, char cursor[65])
+{
+    size_t len = 0;
+    bool present = false;
+    uint8_t decoded[32];
+    memset(cursor, 0, 65);
+    if (!node_db_state_read(ndb, async_review_cursor_key, cursor, 65,
+                            &len, &present)) {
+        LOG_WARN("net.zcode_async", "review cursor read failed; retry later");
+        return false;
+    }
+    if (!present) {
+        bool exists = false;
+        if (!node_db_state_contains(ndb, async_review_cursor_key, &exists)) {
+            LOG_WARN("net.zcode_async", "review cursor lookup failed; retry later");
+            return false;
+        }
+        if (exists)
+            LOG_WARN("net.zcode_async", "empty review cursor; restarting scan");
+    }
+    if (present && (len != 64 || !zcl_hex_decode_lower(cursor, decoded, 32))) {
+        LOG_WARN("net.zcode_async", "invalid review cursor; restarting scan");
+        cursor[0] = '\0';
+    }
+    return true;
+}
+
+size_t boot_zcode_async_proof_bridge_ready(
+    struct node_db *ndb, const char *expected_base_source_root_sha3,
+    int64_t now)
+{
+    if (!ndb || !ndb->open || now <= 0 ||
+        atomic_flag_test_and_set(&async_review_cursor_busy))
+        return 0u;
+    size_t bridged_count = 0u;
+    char cursor[65];
+    if (!async_review_cursor_read(ndb, cursor)) goto done;
+    struct db_build_proof_event ready[ASYNC_PROOF_BATCH];
+    int count = db_build_proof_events_ready_needing_review(
+        ndb, ready, ASYNC_PROOF_BATCH, cursor);
+    if (count == 0 && cursor[0])
+        count = db_build_proof_events_ready_needing_review(
+            ndb, ready, ASYNC_PROOF_BATCH, "");
+    if (count < 0) {
+        LOG_WARN("net.zcode_async", "review cursor scan failed; retry later");
+        goto done;
+    }
+    for (int i = 0; i < count; i++) {
+        struct build_fabric_review_request review_req;
+        struct zcl_result res = build_fabric_review_request_from_ready(
+            ndb, ready[i].action_id, expected_base_source_root_sha3, now,
+            &review_req);
+        if (res.ok)
+            bridged_count++;
+        else
+            LOG_WARN("net.zcode_async",
+                     "ready review bridge retry deferred action=%s: %s",
+                     ready[i].action_id, res.message);
+    }
+    if (count > 0 && strcmp(cursor, ready[count - 1].event_root) != 0 &&
+        !node_db_state_set(ndb, async_review_cursor_key,
+                                        ready[count - 1].event_root, 64))
+        LOG_WARN("net.zcode_async", "review cursor save failed; page may replay");
+done:
+    atomic_flag_clear(&async_review_cursor_busy);
+    return bridged_count;
+}
+
 void boot_zcode_async_proof_tick(
     struct boot_svc_ctx *svc, struct vcs_zcode_work_node *work, int64_t now)
 {
     struct node_db *ndb = app_runtime_node_db();
     if (!svc || !work || !ndb || !ndb->open || now <= 0) return;
+    (void)boot_zcode_async_proof_bridge_ready(ndb, NULL, now);
     struct db_build_proof_event events[ASYNC_PROOF_BATCH];
     int count = db_build_proof_events_pending(
         ndb, events, ASYNC_PROOF_BATCH);

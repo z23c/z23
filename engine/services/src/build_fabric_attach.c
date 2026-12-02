@@ -130,22 +130,6 @@ static struct zcl_result bfat_load_input(
     return loaded;
 }
 
-static bool bfat_receipt_signature_valid(
-    struct node_db *ndb, const struct db_build_receipt *receipt)
-{
-    struct db_build_worker worker;
-    char expected[BUILD_FABRIC_ID_HEX + 1];
-    uint8_t id[32], signature[64], pubkey[32];
-    return db_build_worker_find(ndb, receipt->worker_id, &worker) &&
-        build_fabric_receipt_id(receipt, expected).ok &&
-        strcmp(expected, receipt->receipt_id) == 0 &&
-        zcl_hex_decode_lower(receipt->receipt_id, id, sizeof(id)) &&
-        zcl_hex_decode_lower(receipt->signature, signature,
-                             sizeof(signature)) &&
-        zcl_hex_decode_lower(worker.signer_pubkey, pubkey, sizeof(pubkey)) &&
-        ed25519_verify(signature, id, sizeof(id), pubkey);
-}
-
 /* One accepted row is the donor's canonical receipt only when it binds the
  * donor action, job, and output root with a success exit and an
  * observation. */
@@ -222,7 +206,7 @@ static bool bfat_donor_qualified(
         return false; /* raw-return-ok:disqualified donor; the caller reports
                          incomplete history or an unqualified donor */
     if (!bfat_donor_worker_live(ndb, accepted.worker_id, now) ||
-        !bfat_receipt_signature_valid(ndb, &accepted))
+        !build_fabric_observation_receipt_signature_valid(ndb, &accepted).ok)
         return false;
     if (!build_fabric_observation_verify(workspace, donor_job, donor_action,
                                          &accepted).ok) {

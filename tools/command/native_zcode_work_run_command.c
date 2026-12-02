@@ -187,18 +187,8 @@ bool run_load_scope(const char *workspace,
                     const struct vcs_zcode_task_v1 *task,
                     struct vcs_zcode_write_scope_v1 *scope)
 {
-    uint8_t *wire = NULL, check[32];
-    size_t len = 0;
-    bool ok = vcs_object_load_raw_bounded(
-            workspace, task->write_scope_root,
-            VCS_ZCODE_WRITE_SCOPE_WIRE_MAX, &wire, &len) == 0 &&
-        vcs_zcode_write_scope_parse(wire, len, scope) ==
-            VCS_ZCODE_WRITE_SCOPE_OK &&
-        vcs_zcode_write_scope_root(scope, check) ==
-            VCS_ZCODE_WRITE_SCOPE_OK &&
-        memcmp(check, task->write_scope_root, 32) == 0;
-    free(wire);
-    return ok;
+    return task && vcs_zcode_write_scope_load(
+        workspace, task->write_scope_root, false, scope);
 }
 
 /* One selection owns everything a reload allocates — the task index, the goal

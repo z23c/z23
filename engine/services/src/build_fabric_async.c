@@ -233,10 +233,10 @@ static bool proof_request_inputs_invalid(
         now <= 0;
 }
 
-struct zcl_result build_fabric_proof_request(
+static struct zcl_result proof_request_bound(
     struct node_db *ndb, const char *action_id, const char *workspace,
-    uint64_t peer_hint, int64_t local_submit_us,
-    int64_t now, struct db_build_proof_event *out, bool *created)
+    uint64_t peer_hint, int64_t local_submit_us, int64_t now,
+    const char *binding, struct db_build_proof_event *out, bool *created)
 {
     if (proof_request_inputs_invalid(ndb, action_id, workspace,
                                      local_submit_us, now, out, created))
@@ -245,6 +245,8 @@ struct zcl_result build_fabric_proof_request(
     if (request_id == 0)
         return ZCL_ERR(-1, "async proof action id is not canonical");
     if (db_build_proof_event_requested(ndb, action_id, request_id, out)) {
+        if (binding && strcmp(out->context_root_sha3, binding) != 0)
+            return ZCL_ERR(-1, "review request binding is absent or differs");
         *created = false;
         return ZCL_OK;
     }
@@ -268,6 +270,9 @@ struct zcl_result build_fabric_proof_request(
                    sizeof(out->proof_policy_root_sha3), "%s",
                    action.proof_policy_root_sha3);
     (void)snprintf(out->workspace, sizeof(out->workspace), "%s", workspace);
+    if (binding)
+        (void)snprintf(out->context_root_sha3, sizeof(out->context_root_sha3),
+                       "%s", binding);
     (void)snprintf(out->state, sizeof(out->state), "REQUESTED");
     out->peer_id = peer_hint;
     out->request_id = request_id;
@@ -276,6 +281,27 @@ struct zcl_result build_fabric_proof_request(
     ZCL_CHECK(proof_event_store(ndb, out));
     *created = true;
     return ZCL_OK;
+}
+
+struct zcl_result build_fabric_proof_request(
+    struct node_db *ndb, const char *action_id, const char *workspace,
+    uint64_t peer_hint, int64_t local_submit_us, int64_t now,
+    struct db_build_proof_event *out, bool *created)
+{
+    return proof_request_bound(ndb, action_id, workspace, peer_hint,
+        local_submit_us, now, NULL, out, created);
+}
+
+struct zcl_result build_fabric_proof_request_review_bound(
+    struct node_db *ndb, const char *action_id, const char *workspace,
+    const char *binding, int64_t now,
+    struct db_build_proof_event *out, bool *created)
+{
+    uint8_t root[32];
+    if (!binding || !zcl_hex_decode_lower(binding, root, 32))
+        return ZCL_ERR(-1, "review request requires canonical binding");
+    return proof_request_bound(ndb, action_id, workspace, 0, 0, now,
+        binding, out, created);
 }
 
 /* Tallies each event into the metric sample rows it belongs to, in event

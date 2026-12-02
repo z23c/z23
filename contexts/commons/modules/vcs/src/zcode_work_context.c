@@ -57,6 +57,7 @@ void vcs_zcode_work_context_free(struct vcs_zcode_work_context_v1 *context)
     free(context->fixed_input);
     free(context->candidate_authority);
     free(context->task_authority);
+    free(context->review_context);
     vcs_zcode_work_context_init(context);
 }
 
@@ -81,7 +82,9 @@ static bool context_null_shape(
         ((context->candidate_authority == NULL) !=
          (context->candidate_authority_len == 0)) ||
         ((context->task_authority == NULL) !=
-         (context->task_authority_len == 0));
+         (context->task_authority_len == 0)) ||
+        ((context->review_context == NULL) !=
+         (context->review_context_len == 0));
 }
 
 static bool context_limit_exceeded(
@@ -93,11 +96,14 @@ static bool context_limit_exceeded(
         SIZE_MAX - context->fixed_input_len -
                 context->candidate_authority_len <
             context->task_authority_len ||
+        SIZE_MAX - context->fixed_input_len -
+                context->candidate_authority_len -
+                context->task_authority_len < context->review_context_len ||
         context->fixed_input_len + context->candidate_authority_len +
-                context->task_authority_len >
+                context->task_authority_len + context->review_context_len >
             context->task.max_context_bytes ||
         context->fixed_input_len + context->candidate_authority_len +
-                context->task_authority_len >
+                context->task_authority_len + context->review_context_len >
             VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES -
                 VCS_ZCODE_WORK_CONTEXT_FIXED_BYTES - profile_len;
 }
@@ -192,6 +198,59 @@ static bool context_generic_binding(
             VCS_ZCODE_ACTION_INPUT_OK;
 }
 
+static bool context_review_input_root(
+    const struct vcs_zcode_work_context_v1 *context,
+    struct vcs_build_action_v1 *action, uint8_t input_root[32])
+{
+    struct vcs_zcode_candidate_v1 candidate;
+    uint8_t expected[32];
+    struct zcl_codec_reader reader;
+    if (context->review_context_len < VCS_ZCODE_WORK_REVIEW_HEADER_BYTES ||
+        memcmp(context->review_context, VCS_ZCODE_WORK_REVIEW_MAGIC, 8) != 0 ||
+        vcs_zcode_candidate_parse(context->fixed_input,
+        context->fixed_input_len, &candidate) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_candidate_root(&candidate, input_root) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_candidate_root(&context->candidate, expected) != VCS_ZCODE_DEV_OK ||
+        memcmp(input_root, expected, 32) != 0)
+        return false;
+    zcl_codec_reader_init(&reader, context->review_context + 8, 8);
+    if (!zcl_codec_read_u64le(&reader, &action->sequence) ||
+        !zcl_codec_reader_finish(&reader) || action->sequence == 0 ||
+        action->sequence > INT64_MAX)
+        return false;
+    return true;
+}
+
+static bool context_action_input_root(
+    const struct vcs_zcode_work_context_v1 *context, const char *kind,
+    struct vcs_build_action_v1 *action, uint8_t input_root[32])
+{
+    struct vcs_zcode_action_input_v1 bound_input = {0};
+    enum vcs_zcode_action_input_result parsed = vcs_zcode_action_input_parse(
+        context->fixed_input, context->fixed_input_len, &bound_input);
+    if (strcmp(kind, VCS_BUILD_ACTION_KIND_REVIEW_V1) == 0) {
+        vcs_zcode_action_input_free(&bound_input);
+        if (!context_review_input_root(context, action, input_root))
+            return false;
+    } else if (strcmp(kind, VCS_BUILD_ACTION_KIND_PACKAGE_V1) == 0) {
+        /* The package binding parses its own input; the generic parse above
+         * owns heap memory when it succeeded (a failed parse leaves none). */
+        vcs_zcode_action_input_free(&bound_input);
+        if (!context_package_action_bound(context, input_root))
+            return false;
+    } else if (parsed == VCS_ZCODE_ACTION_INPUT_OK) {
+        bool binding = context_generic_binding(
+            context, &bound_input, kind, input_root);
+        vcs_zcode_action_input_free(&bound_input);
+        if (!binding) return false;
+    } else {
+        /* Legacy local contexts remain readable; the ZCODE worker refuses
+         * their unbound bytes before execution. */
+        sha3_256(context->fixed_input, context->fixed_input_len, input_root);
+    }
+    return true;
+}
+
 enum vcs_zcode_work_context_result vcs_zcode_work_context_action_root_for_kind(
     const struct vcs_zcode_work_context_v1 *context, const char *kind,
     int64_t now_unix, uint8_t action_root[32], uint8_t input_root[32])
@@ -201,29 +260,15 @@ enum vcs_zcode_work_context_result vcs_zcode_work_context_action_root_for_kind(
     enum vcs_zcode_work_context_result valid =
         context_validate(context, now_unix);
     if (valid != VCS_ZCODE_WORK_CONTEXT_OK) return valid;
+    if (!kind || (strcmp(kind, VCS_BUILD_ACTION_KIND_REVIEW_V1) == 0) !=
+        (context->review_context_len > 0))
+        return VCS_ZCODE_WORK_CONTEXT_ACTION;
     struct vcs_build_action_v1 action = {0};
     memcpy(action.source_sha256, context->source_sha256, 32);
     memcpy(action.source_cas_sha3, context->candidate.candidate_source_root,
            32);
-    struct vcs_zcode_action_input_v1 bound_input = {0};
-    enum vcs_zcode_action_input_result parsed = vcs_zcode_action_input_parse(
-        context->fixed_input, context->fixed_input_len, &bound_input);
-    if (strcmp(kind, VCS_BUILD_ACTION_KIND_PACKAGE_V1) == 0) {
-        /* The package binding parses its own input; the generic parse above
-         * owns heap memory when it succeeded (a failed parse leaves none). */
-        vcs_zcode_action_input_free(&bound_input);
-        if (!context_package_action_bound(context, input_root))
-            return VCS_ZCODE_WORK_CONTEXT_ACTION;
-    } else if (parsed == VCS_ZCODE_ACTION_INPUT_OK) {
-        bool binding = context_generic_binding(
-            context, &bound_input, kind, input_root);
-        vcs_zcode_action_input_free(&bound_input);
-        if (!binding) return VCS_ZCODE_WORK_CONTEXT_ACTION;
-    } else {
-        /* Legacy local contexts remain readable; the ZCODE worker refuses
-         * their unbound bytes before execution. */
-        sha3_256(context->fixed_input, context->fixed_input_len, input_root);
-    }
+    if (!context_action_input_root(context, kind, &action, input_root))
+        return VCS_ZCODE_WORK_CONTEXT_ACTION;
     memcpy(action.input_root_sha3, input_root, 32);
     memcpy(action.toolchain_capsule_sha3,
            context->task.toolchain_capsule_root, 32);
@@ -445,6 +490,11 @@ static bool context_put_add_authority_files(
             manifest, VCS_ZCODE_TASK_AUTHORITY_BUNDLE_PATH,
             VCS_PACKAGE_MODE_FILE,
             context->task_authority, context->task_authority_len);
+    if (built && context->review_context_len > 0)
+        built = vcs_package_content_add_file(
+            manifest, VCS_ZCODE_WORK_REVIEW_CONTEXT_PATH,
+            VCS_PACKAGE_MODE_FILE, context->review_context,
+            context->review_context_len);
     return built;
 }
 
@@ -453,7 +503,8 @@ static enum vcs_zcode_candidate_tree_result context_put_add_tree(
     struct vcs_package_manifest *manifest)
 {
     uint64_t metadata_bytes = context->fixed_input_len +
-        context->candidate_authority_len + context->task_authority_len;
+        context->candidate_authority_len + context->task_authority_len +
+        context->review_context_len;
     uint64_t remaining = context->task.max_context_bytes - metadata_bytes;
     uint64_t overhead = VCS_ZCODE_WORK_CONTEXT_FIXED_BYTES +
                         strlen(context->profile);
@@ -500,6 +551,13 @@ static enum vcs_zcode_work_context_result context_put_files(
                      context->task_authority,
                      context->task_authority_len) == VCS_PACKAGE_STORE_OK
             ? VCS_ZCODE_WORK_CONTEXT_OK : VCS_ZCODE_WORK_CONTEXT_STORE;
+    if (result == VCS_ZCODE_WORK_CONTEXT_OK &&
+        context->review_context_len > 0)
+        result = vcs_package_content_put_file(
+                     store, package_root, VCS_ZCODE_WORK_REVIEW_CONTEXT_PATH,
+                     context->review_context, context->review_context_len) ==
+                         VCS_PACKAGE_STORE_OK
+            ? VCS_ZCODE_WORK_CONTEXT_OK : VCS_ZCODE_WORK_CONTEXT_STORE;
     if (result == VCS_ZCODE_WORK_CONTEXT_OK && repo_root &&
         vcs_zcode_candidate_tree_put_chunks(
             store, package_root, repo_root, &context->candidate) !=
@@ -516,6 +574,9 @@ static enum vcs_zcode_work_context_result context_put_for_kind(
 {
     if (!store || !package_root || !action_root)
         return VCS_ZCODE_WORK_CONTEXT_NULL;
+    if (!kind || (strcmp(kind, VCS_BUILD_ACTION_KIND_REVIEW_V1) == 0) !=
+        (context && context->review_context_len > 0))
+        return VCS_ZCODE_WORK_CONTEXT_SHAPE;
     uint8_t input_root[32];
     enum vcs_zcode_work_context_result result =
         vcs_zcode_work_context_action_root_for_kind(
@@ -580,10 +641,12 @@ static bool context_put_roots_alias_input(
     if (!context) return false;
     const void *inputs[] = { context, context->fixed_input,
                              context->candidate_authority,
-                             context->task_authority };
+                             context->task_authority,
+                             context->review_context };
     const size_t lengths[] = { sizeof(*context), context->fixed_input_len,
                                context->candidate_authority_len,
-                               context->task_authority_len };
+                               context->task_authority_len,
+                               context->review_context_len };
     for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
         if (context_put_overlap(package_root, 32, inputs[i], lengths[i]) ||
             context_put_overlap(action_root, 32, inputs[i], lengths[i]))
@@ -706,6 +769,7 @@ struct context_manifest_slots {
     int context;
     int authority;
     int task_authority;
+    int review_context;
 };
 
 static bool context_manifest_shape_ok(
@@ -718,8 +782,11 @@ static bool context_manifest_shape_ok(
         manifest, VCS_ZCODE_CANDIDATE_BUNDLE_PATH);
     slots->task_authority = context_manifest_file_index(
         manifest, VCS_ZCODE_TASK_AUTHORITY_BUNDLE_PATH);
+    slots->review_context = context_manifest_file_index(
+        manifest, VCS_ZCODE_WORK_REVIEW_CONTEXT_PATH);
     size_t known_files = 1u + (slots->authority >= 0 ? 1u : 0u) +
         (slots->task_authority >= 0 ? 1u : 0u) +
+        (slots->review_context >= 0 ? 1u : 0u) +
         context_manifest_candidate_files(manifest);
     uint8_t derived[32];
     if (manifest->count < 1 || slots->context < 0 ||
@@ -739,6 +806,8 @@ struct context_files {
     size_t authority_len;
     uint8_t *task_authority;
     size_t task_authority_len;
+    uint8_t *review_context;
+    size_t review_context_len;
 };
 
 static enum vcs_zcode_work_context_result context_get_files(
@@ -757,6 +826,10 @@ static enum vcs_zcode_work_context_result context_get_files(
         result = context_get_file(
             store, package_root, manifest, (size_t)slots->task_authority,
             &files->task_authority, &files->task_authority_len);
+    if (result == VCS_ZCODE_WORK_CONTEXT_OK && slots->review_context >= 0)
+        result = context_get_file(
+            store, package_root, manifest, (size_t)slots->review_context,
+            &files->review_context, &files->review_context_len);
     return result;
 }
 
@@ -786,6 +859,9 @@ static enum vcs_zcode_work_context_result context_adopt_files(
     out->task_authority = files->task_authority;
     out->task_authority_len = files->task_authority_len;
     files->task_authority = NULL;
+    out->review_context = files->review_context;
+    out->review_context_len = files->review_context_len;
+    files->review_context = NULL;
     return context_validate(out, now_unix);
 }
 
@@ -820,6 +896,7 @@ enum vcs_zcode_work_context_result vcs_zcode_work_context_get(
     if (result == VCS_ZCODE_WORK_CONTEXT_OK)
         result = context_adopt_files(out, &files, now_unix);
     free(files.task_authority); free(files.authority);
+    free(files.review_context);
     if (result != VCS_ZCODE_WORK_CONTEXT_OK)
         vcs_zcode_work_context_free(out);
     return result;
@@ -922,6 +999,11 @@ static bool context_action_input_current(
     const char *receiver_root, const struct vcs_zcode_work_context_v1 *context,
     const char *kind, const uint8_t input_root[32])
 {
+    if (strcmp(kind, VCS_BUILD_ACTION_KIND_REVIEW_V1) == 0) {
+        uint8_t candidate_root[32];
+        return vcs_zcode_candidate_root(&context->candidate, candidate_root) ==
+            VCS_ZCODE_DEV_OK && memcmp(candidate_root, input_root, 32) == 0;
+    }
     if (strcmp(kind, VCS_BUILD_ACTION_KIND_PACKAGE_V1) == 0) {
         struct vcs_zcode_package_action_input_v1 input;
         return vcs_zcode_package_action_input_load_cas(

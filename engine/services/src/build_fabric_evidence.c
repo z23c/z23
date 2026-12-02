@@ -4,8 +4,10 @@
 #include "services/build_fabric_service.h"
 
 #include "build_fabric_observation_internal.h"
+#include "build_fabric_evidence_internal.h"
 
 #include "base/hex.h"
+#include "codec/cursor.h"
 #include "config/c23_commons_build_profile.h"
 #include "crypto/sha3.h"
 #include "util/log_macros.h"
@@ -13,11 +15,16 @@
 #include "vcs/build_action.h"
 #include "vcs/build_artifact_manifest.h"
 #include "vcs/package_build.h"
+#include "vcs/package_content.h"
+#include "vcs/package_manifest.h"
 #include "vcs/package_store.h"
 #include "vcs/proof_ticket.h"
 #include "vcs/vcs_object.h"
 #include "vcs/zcode_dev.h"
+#include "vcs/zcode_action_input.h"
+#include "vcs/zcode_task_context.h"
 #include "vcs/zcode_work_output.h"
+#include "vcs/zcode_work_context.h"
 #include "vcs/zcode_work_swarm.h"
 
 #include <stdio.h>
@@ -178,14 +185,78 @@ static bool bf_save_remote_observation(
     const struct db_build_receipt *observed)
 {
     return db_build_worker_save(ndb, worker) &&
-        db_build_receipt_save(ndb, observed) && node_db_commit(ndb);
+        db_build_receipt_save(ndb, observed);
 }
 
-struct zcl_result build_fabric_receipt_observe_remote(
+static struct zcl_result bf_observe_existing_review(
+    struct node_db *ndb, const struct db_build_receipt *prior,
+    const char *action_id, const char *receipt_id,
+    const struct vcs_zcode_work_result_v1 *result,
+    build_fabric_review_projection_fn preflight,
+    build_fabric_review_projection_fn projection, void *projection_ctx)
+{
+    if (!bf_remote_prior_matches(prior, action_id, receipt_id))
+        return ZCL_ERR(-1, "remote receipt id collides with different evidence");
+    if (!projection) return ZCL_OK;
+    char signature[129], lease[65], output[65];
+    zcl_hex_encode(result->receipt.signature, 64, signature);
+    zcl_hex_encode(result->receipt.lease_id, 32, lease);
+    zcl_hex_encode(result->receipt.output_root, 32, output);
+    if (strcmp(prior->signature, signature) != 0 ||
+        strcmp(prior->lease_id, lease) != 0 ||
+        strcmp(prior->output_sha3, output) != 0 ||
+        prior->exit_status != result->receipt.exit_status)
+        return ZCL_ERR(-1, "existing review receipt differs from signed result");
+    if (!node_db_begin(ndb))
+        return ZCL_ERR(-1, "cannot begin existing review projection");
+    bool ok = (!preflight || preflight(projection_ctx, receipt_id)) &&
+        projection(projection_ctx, receipt_id) && node_db_commit(ndb);
+    if (!ok) {
+        if (!node_db_rollback(ndb))
+            LOG_ERROR("build_fabric", "review projection rollback failed");
+        return ZCL_ERR(-1, "existing review projection failed");
+    }
+    return ZCL_OK;
+}
+
+static struct zcl_result bf_remote_validate_action(
+    struct node_db *ndb, const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_result_v1 *result, char action_id[65],
+    struct db_build_action *action)
+{
+    if (bf_remote_action_missing(ndb, result, action_id, action))
+        return ZCL_ERR(-1, "remote result has no matching local ZBuild action");
+    if (bf_remote_work_kind_conflicts(request, result, action))
+        return ZCL_ERR(-1, "remote receipt work kind conflicts with the fixed action");
+    if (bf_remote_roots_conflict(action, result))
+        return ZCL_ERR(-1, "remote receipt conflicts with the local action");
+    return ZCL_OK;
+}
+
+static struct zcl_result bf_commit_remote_observation(
+    struct node_db *ndb, const struct db_build_worker *worker,
+    const struct db_build_receipt *receipt, const char *receipt_id,
+    build_fabric_review_projection_fn preflight,
+    build_fabric_review_projection_fn projection, void *ctx)
+{
+    if (!node_db_begin(ndb))
+        return ZCL_ERR(-1, "cannot begin remote receipt observation");
+    bool ok = (!preflight || preflight(ctx, receipt_id)) &&
+        bf_save_remote_observation(ndb, worker, receipt) &&
+        (!projection || projection(ctx, receipt_id)) && node_db_commit(ndb);
+    if (ok) return ZCL_OK;
+    if (!node_db_rollback(ndb))
+        LOG_ERROR("build_fabric", "remote receipt save and rollback failed");
+    return ZCL_ERR(-1, "remote receipt observation could not persist");
+}
+
+static struct zcl_result bf_receipt_observe_remote(
     struct node_db *ndb, const char *workspace,
     const struct vcs_zcode_work_request_v1 *request,
     const struct vcs_zcode_work_result_v1 *result, int64_t now,
-    char receipt_id[BUILD_FABRIC_ID_HEX + 1])
+    char receipt_id[BUILD_FABRIC_ID_HEX + 1],
+    build_fabric_review_projection_fn preflight,
+    build_fabric_review_projection_fn projection, void *projection_ctx)
 {
     if (receipt_id) receipt_id[0] = '\0';
     if (bf_remote_inputs_incomplete(ndb, workspace, request, result,
@@ -196,22 +267,17 @@ struct zcl_result build_fabric_receipt_observe_remote(
         return ZCL_ERR(-1, "remote result signature or request binding is invalid");
     char action_id[65];
     struct db_build_action action;
-    if (bf_remote_action_missing(ndb, result, action_id, &action))
-        return ZCL_ERR(-1, "remote result has no matching local ZBuild action");
-    if (bf_remote_work_kind_conflicts(request, result, &action))
-        return ZCL_ERR(-1, "remote receipt work kind conflicts with the fixed action");
-    if (bf_remote_roots_conflict(&action, result))
-        return ZCL_ERR(-1, "remote receipt conflicts with the local action");
+    struct zcl_result action_result = bf_remote_validate_action(
+        ndb, request, result, action_id, &action);
+    if (!action_result.ok) return action_result;
     uint8_t work_root[32];
     if (!bf_store_remote_receipt(workspace, &result->receipt, work_root))
         return ZCL_ERR(-1, "remote canonical receipt could not enter CAS");
     zcl_hex_encode(work_root, 32, receipt_id);
     struct db_build_receipt prior;
-    if (db_build_receipt_find(ndb, receipt_id, &prior)) {
-        if (bf_remote_prior_matches(&prior, action_id, receipt_id))
-            return ZCL_OK;
-        return ZCL_ERR(-1, "remote receipt id collides with different evidence");
-    }
+    if (db_build_receipt_find(ndb, receipt_id, &prior))
+        return bf_observe_existing_review(ndb, &prior, action_id, receipt_id,
+                                          result, preflight, projection, projection_ctx);
     struct db_build_worker worker;
     char worker_id[65];
     if (!bf_remote_worker_prepare(ndb, signer, action.kind, now, &worker,
@@ -222,15 +288,32 @@ struct zcl_result build_fabric_receipt_observe_remote(
                                     worker_id, &observed))
         return ZCL_ERR(-1,
                        "remote compile receipt lacks an observation root");
-    if (!node_db_begin(ndb))
-        return ZCL_ERR(-1, "cannot begin remote receipt observation");
-    bool ok = bf_save_remote_observation(ndb, &worker, &observed);
-    if (!ok) {
-        if (!node_db_rollback(ndb))
-            LOG_ERROR("build_fabric", "remote receipt save and rollback failed");
-        return ZCL_ERR(-1, "remote receipt observation could not persist");
-    }
-    return ZCL_OK;
+    return bf_commit_remote_observation(ndb, &worker, &observed, receipt_id,
+                                        preflight, projection, projection_ctx);
+}
+
+struct zcl_result build_fabric_receipt_observe_remote(
+    struct node_db *ndb, const char *workspace,
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_result_v1 *result, int64_t now,
+    char receipt_id[BUILD_FABRIC_ID_HEX + 1])
+{
+    return bf_receipt_observe_remote(ndb, workspace, request, result, now,
+                                     receipt_id, NULL, NULL, NULL);
+}
+
+struct zcl_result build_fabric_review_observe_remote(
+    struct node_db *ndb, const char *workspace,
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_result_v1 *result, int64_t now,
+    char receipt_id[BUILD_FABRIC_ID_HEX + 1],
+    build_fabric_review_projection_fn preflight,
+    build_fabric_review_projection_fn projection, void *projection_ctx)
+{
+    if (!request || request->work_kind != VCS_ZCODE_WORK_REVIEW || !projection)
+        return ZCL_ERR(-1, "review observation requires its projection");
+    return bf_receipt_observe_remote(ndb, workspace, request, result, now,
+                                     receipt_id, preflight, projection, projection_ctx);
 }
 
 struct bf_verified_receipt {
@@ -426,19 +509,14 @@ static bool bf_package_evidence_wire(
     return true;
 }
 
-static struct zcl_result bf_package_evidence_check(
-    const char *workspace, const struct vcs_zcode_task_v1 *task,
+static bool bf_package_evidence_payload(
+    const struct vcs_zcode_task_v1 *task,
     const struct vcs_zcode_candidate_v1 *candidate,
     const struct vcs_zcode_proof_policy_v1 *policy,
     const struct vcs_zcode_work_receipt_v1 *receipt,
-    bool *eligible, bool *test_passed, uint8_t evidence_output[32])
+    const uint8_t *wire, size_t wire_len,
+    bool *test_passed, uint8_t evidence_output[32])
 {
-    *eligible = false;
-    *test_passed = false;
-    uint8_t *wire = NULL;
-    size_t wire_len = 0;
-    if (!bf_package_evidence_wire(workspace, receipt, &wire, &wire_len))
-        return ZCL_ERR(-1, "proof package evidence is unavailable");
     struct vcs_package_build_receipt package;
     bool standard = policy->minimum_compile_receipts >= 2u ||
                     policy->minimum_test_receipts >= 2u;
@@ -453,14 +531,29 @@ static struct zcl_result bf_package_evidence_check(
         strcmp(package.flags, expected_flags) == 0 &&
         package.isolation == VCS_PACKAGE_BUILD_ISOLATION_FULL &&
         bf_package_result_matches(receipt, &package) &&
-        vcs_package_build_id(&package, evidence_output) ==
-            VCS_PACKAGE_BUILD_OK;
+        vcs_package_build_id(&package, evidence_output) == VCS_PACKAGE_BUILD_OK;
+    *test_passed = ok && package.result_class ==
+        VCS_PACKAGE_BUILD_RESULT_TEST_PASS && package.test_ran &&
+        package.test_exit_code == 0;
+    return ok;
+}
+
+static struct zcl_result bf_package_evidence_check(
+    const char *workspace, const struct vcs_zcode_task_v1 *task,
+    const struct vcs_zcode_candidate_v1 *candidate,
+    const struct vcs_zcode_proof_policy_v1 *policy,
+    const struct vcs_zcode_work_receipt_v1 *receipt,
+    bool *eligible, bool *test_passed, uint8_t evidence_output[32])
+{
+    *eligible = false;
+    *test_passed = false;
+    uint8_t *wire = NULL;
+    size_t wire_len = 0;
+    if (!bf_package_evidence_wire(workspace, receipt, &wire, &wire_len))
+        return ZCL_ERR(-1, "proof package evidence is unavailable");
+    *eligible = bf_package_evidence_payload(task, candidate, policy, receipt,
+        wire, wire_len, test_passed, evidence_output);
     free(wire);
-    if (ok)
-        *test_passed = package.result_class ==
-                VCS_PACKAGE_BUILD_RESULT_TEST_PASS &&
-            package.test_ran && package.test_exit_code == 0;
-    *eligible = ok;
     return ZCL_OK;
 }
 
@@ -643,7 +736,7 @@ static bool bf_has_local_match(
     return false;
 }
 
-static struct zcl_result bf_candidate_receipts_read(struct node_db *ndb,
+struct zcl_result build_fabric_evidence_candidate_receipts_read(struct node_db *ndb,
     const struct db_build_action *action, struct db_build_receipt *rows,
     int *count)
 {
@@ -787,7 +880,7 @@ static struct zcl_result bf_load_policy(const char *workspace,
     return ZCL_OK;
 }
 
-static struct zcl_result bf_load_proof_inputs(const char *workspace,
+struct zcl_result build_fabric_evidence_load_proof_inputs(const char *workspace,
     const struct db_build_action *action, struct vcs_zcode_task_v1 *task,
     struct vcs_zcode_candidate_v1 *candidate,
     struct vcs_zcode_proof_policy_v1 *policy)
@@ -843,6 +936,153 @@ static bool bf_receipt_verified(const struct bf_eval_ctx *c,
         bf_receipt_current(receipt, row, c->policy, c->now);
 }
 
+/* The caller decides whether an observation error is authoritative. */
+static struct zcl_result bf_fact_evidence(const struct bf_eval_ctx *c,
+    const struct db_build_action *action, const struct db_build_job *job,
+    const struct db_build_receipt *row,
+    const struct vcs_zcode_work_receipt_v1 *receipt, bool *verified,
+    bool *package_test_passed, uint8_t evidence_output[32],
+    bool *observation_error)
+{
+    *observation_error = false;
+    bool compile = strcmp(action->kind, VCS_BUILD_ACTION_KIND_V1) == 0;
+    struct zcl_result result = bf_compile_observation(
+        c->workspace, job, action, row, receipt, compile, verified);
+    if (!result.ok) {
+        *observation_error = true;
+        return result;
+    }
+    memcpy(evidence_output, receipt->output_root, 32);
+    return bf_package_evidence_verify(c->workspace, c->task, c->candidate,
+        c->policy, receipt, action->kind, verified, package_test_passed,
+        evidence_output);
+}
+
+static struct zcl_result bf_fact_wire_binding(
+    const struct db_build_action *action, const struct db_build_receipt *row,
+    const struct vcs_zcode_task_v1 *task, const uint8_t *wire, size_t wire_len,
+    struct build_fabric_receipt_facts *out)
+{
+    uint8_t expected[32];
+    if (!zcl_hex_decode_lower(row->work_receipt_sha3, expected, 32) ||
+        vcs_zcode_work_receipt_parse(wire, wire_len, &out->receipt) !=
+            VCS_ZCODE_DEV_OK ||
+        vcs_zcode_work_receipt_id(&out->receipt, out->receipt_root) !=
+            VCS_ZCODE_DEV_OK || memcmp(expected, out->receipt_root, 32) != 0)
+        return ZCL_ERR(-1, "receipt wire identity mismatch");
+    char lease[65], signature[129], output[65];
+    zcl_hex_encode(out->receipt.lease_id, 32, lease);
+    zcl_hex_encode(out->receipt.signature, 64, signature);
+    zcl_hex_encode(out->receipt.output_root, 32, output);
+    if (!zcl_hex_decode_lower(action->proof_policy_root_sha3, expected, 32) ||
+        memcmp(expected, task->proof_policy_root, 32) != 0 ||
+        strcmp(row->lease_id, lease) != 0 ||
+        strcmp(row->signature, signature) != 0 ||
+        strcmp(row->output_sha3, output) != 0)
+        return ZCL_ERR(-1, "receipt row or policy binding mismatch");
+    return ZCL_OK;
+}
+
+static bool bf_fact_identities_match(
+    const struct db_build_action *action, const struct db_build_job *job,
+    const struct db_build_receipt *row)
+{
+    char action_id[65], job_id[65];
+    return build_fabric_action_id(job, action, action_id).ok &&
+        build_fabric_job_id(job, action_id, job_id).ok &&
+        strcmp(action_id, action->action_id) == 0 &&
+        strcmp(job_id, job->job_id) == 0 &&
+        strcmp(action->job_id, job_id) == 0 &&
+        strcmp(row->job_id, job_id) == 0 &&
+        strcmp(row->action_id, action_id) == 0 &&
+        strcmp(row->action_sha3, action_id) == 0;
+}
+
+static bool bf_fact_args_valid(const char *workspace,
+    const struct db_build_action *action, const struct db_build_job *job,
+    const struct db_build_receipt *row, const uint8_t *wire, int64_t now,
+    const struct build_fabric_receipt_facts *out)
+{
+    return workspace && workspace[0] && action && job && row && wire && out && now >= 0;
+}
+
+struct zcl_result build_fabric_evidence_receipt_facts(
+    const char *workspace, const struct db_build_action *action,
+    const struct db_build_job *job, const struct db_build_receipt *row,
+    const uint8_t *wire, size_t wire_len, int64_t now,
+    const uint8_t *output_wire, size_t output_len,
+    struct build_fabric_receipt_facts *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!bf_fact_args_valid(workspace, action, job, row, wire, now, out))
+        return ZCL_ERR(-1, "receipt facts require complete inputs");
+    if (!bf_fact_identities_match(action, job, row))
+        return ZCL_ERR(-1, "receipt action or job identity mismatch");
+    struct vcs_zcode_task_v1 task;
+    struct vcs_zcode_candidate_v1 candidate;
+    struct vcs_zcode_proof_policy_v1 policy;
+    struct zcl_result result = build_fabric_evidence_load_proof_inputs(
+        workspace, action, &task, &candidate, &policy);
+    if (!result.ok) return result;
+    result = bf_fact_wire_binding(action, row, &task, wire, wire_len, out);
+    if (!result.ok) return result;
+    uint8_t kind = vcs_build_action_v1_work_kind(action->kind);
+    struct bf_eval_ctx ctx = {
+        .workspace = workspace, .task = &task, .candidate = &candidate,
+        .policy = &policy, .now = now,
+        .validation_now = now < task.expires_unix ? now : task.expires_unix - 1,
+    };
+    bool verified = kind != 0 &&
+        bf_receipt_verified(&ctx, &out->receipt, action, row, kind);
+    bool observation_error = false;
+    if (output_wire) {
+        if (strcmp(action->kind, VCS_BUILD_ACTION_KIND_PACKAGE_V1) != 0 ||
+            output_len == 0 || output_len > VCS_PACKAGE_BUILD_MAX_WIRE_BYTES)
+            return ZCL_ERR(-1, "supplied package evidence is unsupported");
+        verified = verified && bf_package_evidence_payload(&task, &candidate,
+            &policy, &out->receipt, output_wire, output_len,
+            &out->package_test_passed, out->evidence_output);
+    } else {
+        result = bf_fact_evidence(&ctx, action, job, row, &out->receipt,
+            &verified, &out->package_test_passed, out->evidence_output,
+            &observation_error);
+    }
+    if (!result.ok) return result;
+    out->eligible = verified;
+    return ZCL_OK;
+}
+
+struct zcl_result build_fabric_receipt_facts(
+    const char *workspace, const struct db_build_action *action,
+    const struct db_build_job *job, const struct db_build_receipt *row,
+    const uint8_t *wire, size_t wire_len, int64_t now,
+    struct build_fabric_receipt_facts *out)
+{
+    return build_fabric_evidence_receipt_facts(workspace, action, job, row, wire, wire_len, now,
+                            NULL, 0, out);
+}
+
+/* Verify an action-bound content.v2 output without importing its bytes. */
+struct zcl_result build_fabric_evidence_supplied_output_root(const struct vcs_zcode_work_receipt_v1 *receipt,
+                                    const uint8_t *wire, size_t wire_len)
+{
+    if (!receipt || !wire || wire_len == 0 ||
+        wire_len > VCS_PACKAGE_BUILD_MAX_WIRE_BYTES)
+        return ZCL_ERR(-1, "supplied output is invalid");
+    struct vcs_package_manifest manifest;
+    vcs_package_manifest_init(&manifest);
+    uint8_t root[32];
+    bool ok = vcs_package_content_add_file(&manifest,
+        VCS_ZCODE_WORK_OUTPUT_ACTION_PATH, VCS_PACKAGE_MODE_FILE,
+        receipt->action_root, 32) &&
+        vcs_package_content_add_file(&manifest,
+        VCS_ZCODE_WORK_OUTPUT_BYTES_PATH, VCS_PACKAGE_MODE_FILE,
+        wire, wire_len) && vcs_package_manifest_root(&manifest, root) &&
+        memcmp(root, receipt->output_root, 32) == 0;
+    vcs_package_manifest_free(&manifest);
+    return ok ? ZCL_OK : ZCL_ERR(-1, "supplied output root mismatch");
+}
+
 /* Verifies one receipt row. On acceptance with room left (slot != NULL) the
  * verified receipt is written to *slot and *accepted is set. */
 static struct zcl_result bf_read_row(const struct bf_eval_ctx *c,
@@ -875,19 +1115,14 @@ static struct zcl_result bf_read_row(const struct bf_eval_ctx *c,
         c->ndb, row, &receipt, c->now, &bound, &approved, &local);
     if (!authority.ok) return authority;
     if (!bound) return ZCL_OK;
-    struct zcl_result observation = bf_compile_observation(c->workspace,
-        &receipt_job, &receipt_action, row, &receipt, compile_action,
-        &verified);
-    if (!observation.ok)
-        return (approved || local) ? observation : ZCL_OK;
     bool package_test_passed = false;
     uint8_t evidence_output[32];
-    memcpy(evidence_output, receipt.output_root, sizeof(evidence_output));
-    struct zcl_result package_result = bf_package_evidence_verify(
-        c->workspace, c->task, c->candidate, c->policy, &receipt,
-        receipt_action.kind, &verified, &package_test_passed,
-        evidence_output);
-    if (!package_result.ok) return package_result;
+    bool observation_error = false;
+    struct zcl_result facts = bf_fact_evidence(c, &receipt_action,
+        &receipt_job, row, &receipt, &verified, &package_test_passed,
+        evidence_output, &observation_error);
+    if (!facts.ok)
+        return observation_error && !approved && !local ? ZCL_OK : facts;
     if (!verified || !slot) return ZCL_OK;
     slot->row = *row;
     slot->receipt = receipt;
@@ -1012,7 +1247,7 @@ static bool bf_shadow_compare_remotes(struct node_db *ndb,
     return reproduced;
 }
 
-static bool bf_policy_satisfied(
+static bool bf_policy_non_review_satisfied(
     const struct vcs_zcode_proof_policy_v1 *policy,
     const struct build_fabric_proof_evaluation *out)
 {
@@ -1024,8 +1259,6 @@ static bool bf_policy_satisfied(
          out->test_satisfied) &&
         (!(policy->required_proofs & VCS_ZCODE_PROOF_FUZZ) ||
          out->fuzz_satisfied) &&
-        (!(policy->required_proofs & VCS_ZCODE_PROOF_REVIEW) ||
-         out->review_satisfied) &&
         (!local_required || out->local_reproduced) &&
         out->release_identity_satisfied;
 }
@@ -1065,7 +1298,9 @@ static void bf_fill_counts(const struct vcs_zcode_proof_policy_v1 *policy,
         out->review_receipts >= policy->minimum_reviews;
     out->release_identity_satisfied =
         (policy->flags & VCS_ZCODE_POLICY_RELEASE_BYTE_IDENTITY) == 0;
-    out->policy_satisfied = bf_policy_satisfied(policy, out);
+    out->non_review_satisfied = bf_policy_non_review_satisfied(policy, out);
+    out->policy_satisfied = out->non_review_satisfied &&
+        (!(policy->required_proofs & VCS_ZCODE_PROOF_REVIEW) || out->review_satisfied);
 }
 
 static void bf_fill_evaluation(struct node_db *ndb, const char *workspace,
@@ -1201,12 +1436,12 @@ static struct zcl_result bf_proof_evaluate(
     struct vcs_zcode_task_v1 task;
     struct vcs_zcode_candidate_v1 candidate;
     struct vcs_zcode_proof_policy_v1 policy;
-    step = bf_load_proof_inputs(workspace, &action, &task, &candidate,
+    step = build_fabric_evidence_load_proof_inputs(workspace, &action, &task, &candidate,
                                 &policy);
     if (!step.ok) return step;
     struct db_build_receipt rows[VCS_ZCODE_PROOF_SET_MAX_RECEIPTS + 1u];
     int row_count = 0;
-    step = bf_candidate_receipts_read(ndb, &action, rows, &row_count);
+    step = build_fabric_evidence_candidate_receipts_read(ndb, &action, rows, &row_count);
     if (!step.ok) return step;
     struct bf_snapshot snap = {0};
     struct bf_eval_ctx ctx = {

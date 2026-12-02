@@ -529,6 +529,9 @@ void zcl_native_handle_vault_session_list(const struct zcl_command_request *, st
 void zcl_native_handle_vault_session_revoke(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_vault_swap_redeem(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_vault_swap_refund(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_zcode_reviewer_open(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_zcode_reviewer_show(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_zcode_reviewer_complete(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_focus_claim_publish(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_focus_snapshot_publish(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_zcode_source_capture(const struct zcl_command_request *, struct zcl_command_reply *);

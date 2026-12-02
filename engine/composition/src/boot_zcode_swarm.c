@@ -5,6 +5,7 @@
 #include "config/state_offer_peer.h"
 #include "config/boot_plugin_fetch.h"
 #include "config/boot_zcode_swarm.h"
+#include "config/boot_zcode_reviewer.h"
 #include "config/boot_zcode_swarm_membership.h"
 #include "config/boot_zcode_swarm_receipt.h"
 #include "config/boot_zcode_dht.h"
@@ -22,6 +23,7 @@
 #include "config/boot_zcode_work_progress.h"
 #include "base/hex.h"
 #include "base/safe_alloc.h"
+#include "codec/cursor.h"
 #include "vcs/package_reward.h"
 #include "vcs/package_service.h"
 #include "vcs/package_store.h"
@@ -31,8 +33,12 @@
 #include "vcs/zcode_action_input.h"
 #include "vcs/zcode_work_node.h"
 #include "vcs/zcode_work_context.h"
+#include "vcs/zcode_work_review_output.h"
 #include "vcs/vcs_object.h"
+#include "vcs/vcs.h"
+#include "vcs/zcode_write_scope.h"
 #include "crypto/sha3.h"
+#include "json/json.h"
 #include "event/event.h"
 #include "net/fast_sync.h"
 #include "net/net.h"
@@ -41,6 +47,8 @@
 #include "net/v2_identity.h"
 #include "support/log_throttle.h"
 #include "platform/time_compat.h"
+#include "platform/temp_directory.h"
+#include "platform/private_directory.h"
 #include "util/log_macros.h"
 #include "util/supervisor.h"
 #include "util/sync.h"
@@ -55,25 +63,29 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "boot_zcode_swarm_internal.h"
 #define ZCODE_SWARM_SYNC_PERIOD_SEC 15
 #define ZCODE_SWARM_TICK_PERIOD_SEC 1
 static_assert(VCS_ZCODE_TASK_MAX_OUTPUT_BYTES <= UINT64_MAX - 32u,
               "signed output limit must leave room for action binding");
-static zcl_mutex_t s_lock;
+zcl_mutex_t zcode_swarm_lock_state;
 static bool s_lock_init;
 static struct vcs_swarm_engine *s_engine;   /* owned here */
-static struct vcs_zcode_work_node *s_work;  /* owned work adapter */
+struct vcs_zcode_work_node *zcode_swarm_work;  /* owned work adapter */
 static struct vcs_service_book *s_book;     /* owned here */
 static struct vcs_reward_ledger *s_ledger;  /* owned; may be NULL */
 static char s_zcode_dir[4400];
 static int64_t s_last_sync;                 /* wall seconds */
 static int64_t s_last_tick;
-static uint8_t s_work_secret[32];
-static uint8_t s_work_pubkey[32];
-static bool s_work_key_ready;
+uint8_t zcode_swarm_secret[32];
+uint8_t zcode_swarm_pubkey[32];
+bool zcode_swarm_key_ready;
 static int64_t s_work_capability_expires;
-static char s_work_workspace[4096];
-static struct boot_svc_ctx *s_svc;          /* borrowed; set by wire() */
+char zcode_swarm_workspace[4096];
+struct boot_review_slot zcode_swarm_review_slot;
+struct boot_review_pending_result
+    zcode_swarm_review_pending[VCS_ZCODE_WORK_NODE_MAX_RESULTS];
+struct boot_svc_ctx *zcode_swarm_svc;          /* borrowed; set by wire() */
 static struct liveness_contract s_timer_contract;
 static _Atomic supervisor_child_id s_timer_child = SUPERVISOR_INVALID_ID;
 static _Atomic bool s_work_wake_pending;
@@ -111,11 +123,12 @@ static uint64_t s_frames_sent;              /* supervisor progress marker */
 static size_t boot_zcode_swarm_drain_node(
     struct msg_processor *mp, struct vcs_swarm_engine *engine,
     struct p2p_node *node);
-static bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall);
-static bool boot_zcode_work_workspace(void)
+bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall);
+void boot_zcode_swarm_lock(void);
+bool boot_zcode_work_workspace(void)
 {
-    if (s_work_workspace[0]) return true;
-    return getcwd(s_work_workspace, sizeof(s_work_workspace)) != NULL;
+    if (zcode_swarm_workspace[0]) return true;
+    return getcwd(zcode_swarm_workspace, sizeof(zcode_swarm_workspace)) != NULL;
 }
 static bool boot_zcode_work_active_state(const char *state)
 {
@@ -137,6 +150,8 @@ static const char *boot_zcode_work_action_kind(uint8_t work_kind, const uint8_t 
         return VCS_BUILD_ACTION_KIND_TEST_V1;
     if (work_kind == VCS_ZCODE_WORK_FUZZ)
         return VCS_BUILD_ACTION_KIND_FUZZ_V1;
+    if (work_kind == VCS_ZCODE_WORK_REVIEW)
+        return VCS_BUILD_ACTION_KIND_REVIEW_V1;
     return NULL;
 }
 struct boot_zcode_work_preflight {
@@ -189,11 +204,11 @@ static struct zcl_result boot_zcode_work_replay_current(
     uint64_t bytes = 0;
     struct vcs_zcode_work_receipt_v1 receipt;
     struct zcl_result replay = build_fabric_cache_replay_receipt(
-        ndb, s_work_workspace, store, job, action, now, &hit,
+        ndb, zcode_swarm_workspace, store, job, action, now, &hit,
         &receipt, &bytes);
     if (!replay.ok) return replay;
     if (!hit || bytes > request->max_output_bytes ||
-        memcmp(receipt.signer_pubkey, s_work_pubkey, 32) != 0)
+        memcmp(receipt.signer_pubkey, zcode_swarm_pubkey, 32) != 0)
         return ZCL_ERR(-1, "completed build lacks current exact proof");
     if (receipt_root && vcs_zcode_work_receipt_id(
             &receipt, receipt_root) != VCS_ZCODE_DEV_OK)
@@ -224,7 +239,7 @@ static bool boot_zcode_work_restore_exact(
 {
     enum vcs_zcode_work_context_result loaded =
         vcs_zcode_work_context_restore_for_kind(
-            store, request->context_root, s_work_workspace,
+            store, request->context_root, zcode_swarm_workspace,
             preflight->action_kind, now,
             restored);
     return loaded == VCS_ZCODE_WORK_CONTEXT_OK &&
@@ -303,9 +318,22 @@ static struct zcl_result boot_zcode_work_plan_ids(
     return ids;
 }
 
+static struct zcl_result boot_zcode_work_admit_review(
+    const struct vcs_zcode_work_request_v1 *request, uint64_t peer,
+    struct vcs_zcode_work_context_v1 *context, int64_t now)
+{
+    struct build_fabric_review_summary summary;
+    bool valid = boot_zcode_work_review_context_valid(context, now, &summary);
+    bool assigned = valid && boot_review_assign(peer, request, context,
+                                                 &summary, now);
+    vcs_zcode_work_context_free(context);
+    return assigned ? ZCL_OK : ZCL_ERR(-1, valid
+        ? "manual reviewer slot unavailable" : "review proof closure refused");
+}
+
 /* Rebuild content.v2 into the fixed action; only ZBuild state is mutable. */
 static struct zcl_result boot_zcode_work_admit(
-    const struct vcs_zcode_work_request_v1 *request, int64_t now)
+    const struct vcs_zcode_work_request_v1 *request, uint64_t peer, int64_t now)
 {
     struct vcs_package_store *store = vcs_package_store_global();
     struct node_db *ndb = app_runtime_node_db();
@@ -331,6 +359,8 @@ static struct zcl_result boot_zcode_work_admit(
         vcs_zcode_work_context_free(&context);
         return ZCL_ERR(-1, "context source closure could not be restored");
     }
+    if (request->work_kind == VCS_ZCODE_WORK_REVIEW)
+        return boot_zcode_work_admit_review(request, peer, &context, now);
     struct db_build_job job = {0};
     struct db_build_action action = {0};
     if (!boot_zcode_work_fill_plan(request, &context, &preflight, &restored,
@@ -350,6 +380,8 @@ static struct zcl_result boot_zcode_work_admit(
 static struct zcl_result boot_zcode_work_attached_admit(
     const struct vcs_zcode_work_request_v1 *request, int64_t now)
 {
+    if (request && request->work_kind == VCS_ZCODE_WORK_REVIEW)
+        return ZCL_ERR(-1, "manual review attachment requires a fresh slot");
     struct node_db *ndb = app_runtime_node_db();
     struct vcs_package_store *store = vcs_package_store_global();
     if (!request || !ndb || !ndb->open || !store ||
@@ -392,7 +424,7 @@ static bool boot_zcode_work_context_available(
     bool *reused, uint64_t *reused_bytes)
 {
     *reused = vcs_zcode_work_node_action_ready(
-        s_work, peer, request->request_id, now, reused_bytes);
+        zcode_swarm_work, peer, request->request_id, now, reused_bytes);
     if (*reused) return true;
     struct vcs_package_store *store = vcs_package_store_global();
     return store && vcs_package_store_package_status(
@@ -405,7 +437,7 @@ static bool boot_zcode_work_admission_success(
     bool reused, uint64_t reused_bytes, int64_t admission_us)
 {
     bool marked = vcs_zcode_work_node_mark_action_ready(
-        s_work, peer, request->request_id, now,
+        zcode_swarm_work, peer, request->request_id, now,
         reused ? reused_bytes : status->total_bytes);
     if (!marked) {
         LOG_WARN("net.zcode_swarm", "admitted request lost its worker slot");
@@ -426,9 +458,11 @@ static bool boot_zcode_work_admission_success(
         boot_zcode_work_perf_admission(
             request, status, s_engine, admission_us);
     }
-    boot_zcode_work_progress_context_ready(
-        s_work, peer, request, s_work_secret, s_work_pubkey, now);
-    return true;
+    bool context_ready = boot_zcode_work_progress_context_ready(
+        zcode_swarm_work, peer, request, zcode_swarm_secret, zcode_swarm_pubkey, now);
+    if (request->work_kind != VCS_ZCODE_WORK_REVIEW) return true;
+    return context_ready && boot_zcode_work_progress_review_started(
+        zcode_swarm_work, peer, request, zcode_swarm_secret, zcode_swarm_pubkey, now);
 }
 static bool boot_zcode_work_resolve_admission(
     const struct vcs_zcode_work_request_v1 *request, uint64_t peer,
@@ -439,7 +473,12 @@ static bool boot_zcode_work_resolve_admission(
     if (admitted.ok && boot_zcode_work_admission_success(
             request, peer, now, status, reused, reused_bytes, admission_us))
         return true;
-    if (!vcs_zcode_work_node_refuse_inbound(s_work, peer, request->request_id)) {
+    if (request->work_kind == VCS_ZCODE_WORK_REVIEW &&
+        zcode_swarm_review_slot.status == BOOT_REVIEW_ASSIGNED &&
+        zcode_swarm_review_slot.peer == peer &&
+        zcode_swarm_review_slot.request.request_id == request->request_id)
+        zcode_swarm_review_slot.status = BOOT_REVIEW_STALE;
+    if (!vcs_zcode_work_node_refuse_inbound(zcode_swarm_work, peer, request->request_id)) {
         LOG_ERROR("net.zcode_swarm",
                   "request %llu terminal refusal could not be queued",
                   (unsigned long long)request->request_id);
@@ -465,12 +504,12 @@ static enum boot_zcode_work_drain_step boot_zcode_work_drain_one(
     if (!boot_zcode_work_context_available(
             request, peer, now, &status, &reused, &reused_bytes))
         return vcs_zcode_work_node_defer_request(
-            s_work, peer, request->request_id)
+            zcode_swarm_work, peer, request->request_id)
             ? BOOT_ZCODE_WORK_DEFERRED : BOOT_ZCODE_WORK_STOP;
     int64_t admission_us = platform_time_monotonic_us();
     struct zcl_result admitted = reused
         ? boot_zcode_work_attached_admit(request, now)
-        : boot_zcode_work_admit(request, now);
+        : boot_zcode_work_admit(request, peer, now);
     admission_us = platform_time_monotonic_us() - admission_us;
     if (!boot_zcode_work_resolve_admission(
             request, peer, now, &status, reused, reused_bytes,
@@ -478,7 +517,7 @@ static enum boot_zcode_work_drain_step boot_zcode_work_drain_one(
     uint64_t drained_peer = 0;
     struct vcs_zcode_work_request_v1 drained;
     if (!vcs_zcode_work_node_next_request(
-            s_work, &drained_peer, &drained) || drained_peer != peer ||
+            zcode_swarm_work, &drained_peer, &drained) || drained_peer != peer ||
         drained.request_id != request->request_id) {
         LOG_ERROR("net.zcode_swarm", "work admission FIFO changed");
         return BOOT_ZCODE_WORK_STOP;
@@ -488,13 +527,13 @@ static enum boot_zcode_work_drain_step boot_zcode_work_drain_one(
 
 static void boot_zcode_work_drain_admissions(int64_t now)
 {
-    if (!s_work || !s_svc || !s_svc->app_ctx || !s_svc->app_ctx->build_worker) return;
+    if (!zcode_swarm_work || !zcode_swarm_svc || !zcode_swarm_svc->app_ctx || !zcode_swarm_svc->app_ctx->build_worker) return;
     uint64_t first_peer = 0, first_id = 0;
     for (size_t attempt = 0; attempt < VCS_ZCODE_WORK_NODE_MAX_REQUESTS;
          attempt++) {
         uint64_t peer = 0;
         struct vcs_zcode_work_request_v1 request;
-        if (!vcs_zcode_work_node_peek_request(s_work, &peer, &request)) break;
+        if (!vcs_zcode_work_node_peek_request(zcode_swarm_work, &peer, &request)) break;
         if (first_id && peer == first_peer && request.request_id == first_id)
             break;
         if (!first_id) {
@@ -510,18 +549,18 @@ static void boot_zcode_work_drain_admissions(int64_t now)
 static void boot_zcode_work_drain_cancels(int64_t now)
 {
     struct node_db *ndb = app_runtime_node_db();
-    if (!s_work || !ndb || !ndb->open) return;
+    if (!zcode_swarm_work || !ndb || !ndb->open) return;
     uint64_t peer = 0;
     struct vcs_zcode_work_cancel_v1 cancel;
-    while (vcs_zcode_work_node_next_cancel(s_work, &peer, &cancel)) {
+    while (vcs_zcode_work_node_next_cancel(zcode_swarm_work, &peer, &cancel)) {
         struct vcs_zcode_work_request_v1 request;
         bool cancelled = false;
         if (!vcs_zcode_work_node_inbound_request(
-                s_work, peer, cancel.request_id, &request, &cancelled) ||
+                zcode_swarm_work, peer, cancel.request_id, &request, &cancelled) ||
             !cancelled)
             continue;
         if (!vcs_zcode_work_node_cancel_still_current(
-                s_work, peer, cancel.request_id, request.action_root))
+                zcode_swarm_work, peer, cancel.request_id, request.action_root))
             continue;
         char action_id[65];
         zcl_hex_encode(request.action_root, 32, action_id);
@@ -609,7 +648,7 @@ static bool boot_zcode_work_result_from_receipt(
                               receipt_root, 32) ||
         (exact_positive && memcmp(
             receipt_root, current_receipt_root, 32) != 0) ||
-        vcs_object_load_raw(s_work_workspace, receipt_root, &wire,
+        vcs_object_load_raw(zcode_swarm_workspace, receipt_root, &wire,
                             &wire_len) != 0)
         return false;
     struct vcs_zcode_work_result_v1 result = {
@@ -623,7 +662,7 @@ static bool boot_zcode_work_result_from_receipt(
     free(wire);
     if (!parsed) return false;
     memcpy(result.output_root, result.receipt.output_root, 32);
-    if (!vcs_zcode_work_result_verify(request, &result, s_work_pubkey))
+    if (!vcs_zcode_work_result_verify(request, &result, zcode_swarm_pubkey))
         return false;
     *out = result;
     return true;
@@ -632,22 +671,22 @@ static bool boot_zcode_work_result_from_receipt(
 static void boot_zcode_work_publish_results(int64_t now)
 {
     struct node_db *ndb = app_runtime_node_db();
-    if (!s_work || !ndb || !ndb->open || !s_work_key_ready ||
+    if (!zcode_swarm_work || !ndb || !ndb->open || !zcode_swarm_key_ready ||
         !boot_zcode_work_workspace())
         return;
     uint64_t peers[VCS_ZCODE_WORK_NODE_MAX_REQUESTS];
     struct vcs_zcode_work_request_v1 requests[
         VCS_ZCODE_WORK_NODE_MAX_REQUESTS];
     size_t count = vcs_zcode_work_node_inbound_requests(
-        s_work, peers, requests, VCS_ZCODE_WORK_NODE_MAX_REQUESTS);
+        zcode_swarm_work, peers, requests, VCS_ZCODE_WORK_NODE_MAX_REQUESTS);
     for (size_t i = 0; i < count; i++) {
         char action_id[65];
         zcl_hex_encode(requests[i].action_root, 32, action_id);
         struct db_build_action action;
         if (!db_build_action_find(ndb, action_id, &action)) continue;
         boot_zcode_work_progress_execution_started(
-            s_work, peers[i], &requests[i], &action,
-            s_work_secret, s_work_pubkey);
+            zcode_swarm_work, peers[i], &requests[i], &action,
+            zcode_swarm_secret, zcode_swarm_pubkey);
         bool exact_positive = false;
         uint8_t current_receipt_root[32] = {0};
         if (!boot_zcode_work_result_publishable(
@@ -670,7 +709,7 @@ static void boot_zcode_work_publish_results(int64_t now)
             size_t result_requests_queued = 0;
             enum vcs_zcode_work_node_result published =
                 vcs_zcode_work_node_publish_result(
-                    s_work, peers[i], &result, &result_requests_queued);
+                    zcode_swarm_work, peers[i], &result, &result_requests_queued);
             if (published == VCS_ZCODE_WORK_NODE_OK) {
                 size_t scans_avoided =
                     boot_zcode_work_skip_published_siblings(
@@ -693,7 +732,7 @@ static void boot_zcode_work_publish_results(int64_t now)
                  * requester that observed signed BUSY must see a strictly
                  * newer signed capacity fact now; waiting for the periodic
                  * refresh can strand work beyond its immutable deadline. */
-                if (!boot_zcode_work_refresh(s_svc, now))
+                if (!boot_zcode_work_refresh(zcode_swarm_svc, now))
                     LOG_WARN("net.zcode_swarm",
                              "released worker slot was not advertised");
             }
@@ -704,69 +743,18 @@ static void boot_zcode_work_publish_results(int64_t now)
             break;
         }
     }
-    (void)vcs_zcode_work_node_requeue_results(s_work, now);
+    (void)vcs_zcode_work_node_requeue_results(zcode_swarm_work, now);
 }
-static void boot_zcode_work_observe_results(int64_t now)
+bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall)
 {
-    struct node_db *ndb = app_runtime_node_db();
-    if (!s_work || !ndb || !ndb->open || !boot_zcode_work_workspace())
-        return;
-    boot_zcode_work_progress_observe(s_work, now);
-    for (;;) {
-        uint64_t peer = 0;
-        struct vcs_zcode_work_result_v1 result;
-        if (!vcs_zcode_work_node_peek_result(s_work, &peer, &result)) break;
-        struct vcs_zcode_work_request_v1 request;
-        if (!vcs_zcode_work_node_outbound_request(
-                s_work, peer, result.request_id, &request)) {
-            LOG_ERROR("net.zcode_swarm", "verified result lost its request");
-            break;
-        }
-        char receipt_id[65];
-        if (!boot_zcode_work_result_observe(
-                ndb, peer, &request, &result, s_work_workspace, now,
-                receipt_id)) {
-            LOG_WARN("net.zcode_swarm",
-                     "result %llu was not durably lifecycle-bound",
-                     (unsigned long long)result.request_id);
-            break;
-        }
-        uint64_t drained_peer = 0;
-        struct vcs_zcode_work_result_v1 drained;
-        if (!vcs_zcode_work_node_next_result(
-                s_work, &drained_peer, &drained) || drained_peer != peer ||
-            drained.request_id != result.request_id) {
-            LOG_ERROR("net.zcode_swarm", "work result FIFO changed");
-            break;
-        }
-        char task_id[65], candidate_id[65], action_id[65];
-        zcl_hex_encode(request.task_root, 32, task_id);
-        zcl_hex_encode(request.candidate_root, 32, candidate_id);
-        zcl_hex_encode(request.action_root, 32, action_id);
-        /* The receipt and proof event are durable here; this is still an
-         * untrusted remote observation, not receiver proof acceptance. Count
-         * distinct durable bindings, since a crash can repeat this log. */
-        LOG_INFO("zcode.proof_perf",
-                 "schema=zcl.async_proof_perf.v1 "
-                 "stage=requester_result_lifecycle_bound "
-                 "task=%s candidate=%s action=%s request_id=%llu "
-                 "peer=%llu receipt_root=%s at_unix_us=%lld",
-                 task_id, candidate_id, action_id,
-                 (unsigned long long)request.request_id,
-                 (unsigned long long)peer, receipt_id,
-                 (long long)platform_time_realtime_us());
-    }
-}
-static bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall)
-{
-    if (!s_work || !svc || !svc->app_ctx || !svc->app_ctx->build_worker) return true;
-    if (!s_work_key_ready) {
+    if (!zcode_swarm_work || !svc || !svc->app_ctx || !svc->app_ctx->build_worker) return true;
+    if (!zcode_swarm_key_ready) {
         struct db_build_worker worker;
         struct zcl_result loaded = build_fabric_worker_identity_load(
-            svc->datadir, &worker, s_work_secret, s_work_pubkey);
+            svc->datadir, &worker, zcode_swarm_secret, zcode_swarm_pubkey);
         if (!loaded.ok)
             LOG_FAIL("net.zcode_swarm", "work identity: %s", loaded.message);
-        s_work_key_ready = true;
+        zcode_swarm_key_ready = true;
     }
     struct vcs_toolchain_capsule_v1 capsule;
     struct vcs_zcode_work_capability_v1 capability = {0};
@@ -777,6 +765,9 @@ static bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall)
     capability.work_kinds = (UINT32_C(1) << VCS_ZCODE_WORK_BUILD) |
                             (UINT32_C(1) << VCS_ZCODE_WORK_TEST) |
                             (UINT32_C(1) << VCS_ZCODE_WORK_FUZZ);
+    if (zcode_swarm_review_slot.status == BOOT_REVIEW_WAITING &&
+        wall < zcode_swarm_review_slot.open_deadline)
+        capability.work_kinds |= UINT32_C(1) << VCS_ZCODE_WORK_REVIEW;
     capability.target = VCS_ZCODE_WORK_TARGET_LINUX_X86_64_V3;
     capability.confinement = VCS_ZCODE_WORK_CONFINEMENT_V1_MASK;
     capability.max_cpu_seconds = 580;
@@ -789,24 +780,24 @@ static bool boot_zcode_work_refresh(struct boot_svc_ctx *svc, int64_t wall)
     if (capability.expires_unix <= s_work_capability_expires)
         capability.expires_unix = s_work_capability_expires + 1;
     if (!vcs_zcode_work_capability_seal(
-            &capability, s_work_secret, s_work_pubkey) ||
+            &capability, zcode_swarm_secret, zcode_swarm_pubkey) ||
         !vcs_zcode_work_node_set_local_signer(
-            s_work, s_work_secret, s_work_pubkey) ||
-        !vcs_zcode_work_node_set_local_capability(s_work, &capability))
+            zcode_swarm_work, zcode_swarm_secret, zcode_swarm_pubkey) ||
+        !vcs_zcode_work_node_set_local_capability(zcode_swarm_work, &capability))
         LOG_FAIL("net.zcode_swarm", "work capability signing failed");
     s_work_capability_expires = capability.expires_unix;
     return true;
 }
-static void boot_zcode_swarm_lock(void)
+void boot_zcode_swarm_lock(void)
 {
     if (!s_lock_init) {
         /* wire() initializes eagerly before the supervisor child can
          * fire; this fallback covers a frame arriving on an unwired
          * msg_processor (single message-handler thread at that point). */
-        zcl_mutex_init(&s_lock);
+        zcl_mutex_init(&zcode_swarm_lock_state);
         s_lock_init = true;
     }
-    zcl_mutex_lock(&s_lock);
+    zcl_mutex_lock(&zcode_swarm_lock_state);
 }
 /* score_fn for the engine: earned score from the reward ledger. Pseudo-
  * keys never appear there (zero today); a future authenticated-key swap
@@ -823,7 +814,7 @@ static uint64_t boot_zcode_swarm_score(const uint8_t contributor[33],
     return t.earned_score;
 }
 
-/* Lazily create the node-global engine. Caller holds s_lock. Returns NULL
+/* Lazily create the node-global engine. Caller holds zcode_swarm_lock_state. Returns NULL
  * (named, logged) when hosting is off or setup fails — the swarm stays off
  * for that frame/tick; nothing here is fatal. */
 static struct vcs_swarm_engine *boot_zcode_swarm_ensure(
@@ -858,19 +849,19 @@ static struct vcs_swarm_engine *boot_zcode_swarm_ensure(
         LOG_NULL("net.zcode_swarm", "engine create failed; swarm off");
     }
     vcs_swarm_engine_set_global(s_engine);
-    s_work = vcs_zcode_work_node_create();
-    if (!s_work) {
+    zcode_swarm_work = vcs_zcode_work_node_create();
+    if (!zcode_swarm_work) {
         vcs_swarm_engine_set_global(NULL);
         vcs_swarm_engine_free(s_engine); s_engine = NULL;
         vcs_reward_ledger_free(s_ledger); s_ledger = NULL;
         vcs_service_book_free(s_book); s_book = NULL;
         LOG_NULL("net.zcode_swarm", "work adapter create failed; swarm off");
     }
-    vcs_zcode_work_node_set_global(s_work);
+    vcs_zcode_work_node_set_global(zcode_swarm_work);
     if (!boot_zcode_work_refresh(svc,
             (int64_t)platform_time_wall_time_t())) {
         vcs_zcode_work_node_set_global(NULL);
-        vcs_zcode_work_node_free(s_work); s_work = NULL;
+        vcs_zcode_work_node_free(zcode_swarm_work); zcode_swarm_work = NULL;
         vcs_swarm_engine_set_global(NULL);
         vcs_swarm_engine_free(s_engine); s_engine = NULL;
         vcs_reward_ledger_free(s_ledger); s_ledger = NULL;
@@ -887,11 +878,11 @@ static const uint8_t *boot_zcode_work_request_context_root(
     struct vcs_zcode_work_request_v1 tracked;
     bool cancelled = false;
     if (!vcs_zcode_work_node_inbound_request(
-            s_work, peer, request->request_id, &tracked, &cancelled) ||
+            zcode_swarm_work, peer, request->request_id, &tracked, &cancelled) ||
         cancelled || memcmp(tracked.signature, request->signature, 64) != 0)
         return NULL;
     return vcs_zcode_work_node_action_ready(
-        s_work, peer, request->request_id, now, NULL)
+        zcode_swarm_work, peer, request->request_id, now, NULL)
             ? NULL : request->context_root;
 }
 
@@ -900,11 +891,18 @@ static uint64_t boot_zcode_work_fetch_limit(
 {
     if (message->type == VCS_ZCODE_WORK_SWARM_REQUEST)
         return VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES;
-    if (message->type != VCS_ZCODE_WORK_SWARM_RESULT)
+    if (message->type != VCS_ZCODE_WORK_SWARM_RESULT &&
+        message->type != VCS_ZCODE_WORK_SWARM_REVIEW_RESULT)
         return 0;
+    uint64_t request_id = message->type == VCS_ZCODE_WORK_SWARM_REVIEW_RESULT
+        ? message->body.review_result.result.request_id
+        : message->body.result.request_id;
     struct vcs_zcode_work_request_v1 request;
     if (!vcs_zcode_work_node_outbound_request(
-            s_work, peer, message->body.result.request_id, &request))
+            zcode_swarm_work, peer, request_id, &request))
+        return 0;
+    if (request.work_kind == VCS_ZCODE_WORK_REVIEW &&
+        message->type != VCS_ZCODE_WORK_SWARM_REVIEW_RESULT)
         return 0;
     /* The signed request is validated at <= 4 GiB, leaving ample room for
      * the output carrier's 32-byte action root in this uint64_t sum. */
@@ -963,7 +961,7 @@ static bool boot_zcode_swarm_unhosted_frame(
     return false;
 }
 
-/* Caller holds s_lock. */
+/* Caller holds zcode_swarm_lock_state. */
 static void boot_zcode_work_frame_accepted(
     struct msg_processor *mp, struct p2p_node *node,
     struct vcs_swarm_engine *engine, const uint8_t *payload,
@@ -976,7 +974,9 @@ static void boot_zcode_work_frame_accepted(
         ? boot_zcode_work_request_context_root(
             &message.body.request, peer_id, (int64_t)now)
         : message.type == VCS_ZCODE_WORK_SWARM_RESULT
-        ? message.body.result.output_root : NULL;
+        ? message.body.result.output_root
+        : message.type == VCS_ZCODE_WORK_SWARM_REVIEW_RESULT
+        ? message.body.review_result.carrier_root : NULL;
     /* The accepted signed frame binds this root to the
      * authenticated sender; the fetch remains asynchronous. */
     if (wanted)
@@ -1053,19 +1053,19 @@ static size_t boot_zcode_swarm_find_peers(const char *onion,
     if (!ids || max == 0 || !s_lock_init)
         return 0;
     boot_zcode_swarm_lock();
-    struct net_manager *nm = s_svc && s_svc->msg_processor
-        ? s_svc->msg_processor->net_mgr : NULL;
+    struct net_manager *nm = zcode_swarm_svc && zcode_swarm_svc->msg_processor
+        ? zcode_swarm_svc->msg_processor->net_mgr : NULL;
     size_t n = 0;
-    if (nm && s_engine && s_work) {
+    if (nm && s_engine && zcode_swarm_work) {
         zcl_mutex_lock(&nm->cs_nodes);
         n = noise_fp
-            ? boot_zcode_swarm_noise_peers(nm, s_engine, s_work, noise_fp,
+            ? boot_zcode_swarm_noise_peers(nm, s_engine, zcode_swarm_work, noise_fp,
                                            ids, max)
-            : boot_zcode_swarm_onion_peers(nm, s_engine, s_work, onion, ids,
+            : boot_zcode_swarm_onion_peers(nm, s_engine, zcode_swarm_work, onion, ids,
                                            max);
         zcl_mutex_unlock(&nm->cs_nodes);
     }
-    zcl_mutex_unlock(&s_lock);
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     return n;
 }
 
@@ -1087,11 +1087,11 @@ bool boot_zcode_swarm_local_noise_fingerprint(uint8_t out[32])
     if (!out || !s_lock_init)
         return false;
     boot_zcode_swarm_lock();
-    struct net_manager *nm = s_svc && s_svc->msg_processor
-        ? s_svc->msg_processor->net_mgr : NULL;
+    struct net_manager *nm = zcode_swarm_svc && zcode_swarm_svc->msg_processor
+        ? zcode_swarm_svc->msg_processor->net_mgr : NULL;
     bool ok = nm && nm->noise_enabled &&
               v2_identity_public_fingerprint(nm->identity_pub, out);
-    zcl_mutex_unlock(&s_lock);
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     return ok;
 }
 
@@ -1107,14 +1107,14 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
     struct vcs_swarm_engine *engine =
         boot_zcode_swarm_ensure((struct boot_svc_ctx *)ctx);
     if (!engine) {
-        zcl_mutex_unlock(&s_lock);
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
         boot_zcode_swarm_drop_log(&s_drop_off_log, "engine not running "
             "(-packagehost off, no package store, or setup failed)");
         return true; /* hosting off: never an offence */
     }
     uint8_t key[33];
     if (!boot_zcode_swarm_peer_key(node, key)) {
-        zcl_mutex_unlock(&s_lock);
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
         boot_zcode_swarm_drop_log(&s_drop_key_log, "peer has no usable "
             "host identity");
         return true; /* never an offence */
@@ -1124,20 +1124,20 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
     int64_t day = (int64_t)platform_time_wall_time_t() / 86400;
     uint64_t now = (uint64_t)platform_time_wall_time_t();
     uint64_t peer_id = boot_zcode_swarm_peer_id(node);
-    (void)vcs_zcode_work_node_peer_add(s_work, peer_id);
+    (void)vcs_zcode_work_node_peer_add(zcode_swarm_work, peer_id);
     if (boot_zcode_swarm_receipt_frame(mp, node, engine, s_book, s_zcode_dir,
                                        payload, payload_len, day)) {
-        zcl_mutex_unlock(&s_lock);
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
         return true;
     }
     if (payload_len >= 4 && memcmp(payload, "ZCWS", 4) == 0) {
         enum vcs_zcode_work_node_result wr =
-            vcs_zcode_work_node_handle_frame(s_work, peer_id, payload,
+            vcs_zcode_work_node_handle_frame(zcode_swarm_work, peer_id, payload,
                                               payload_len, (int64_t)now);
         if (wr == VCS_ZCODE_WORK_NODE_OK)
             boot_zcode_work_frame_accepted(mp, node, engine, payload,
                                            payload_len, peer_id, day, now);
-        zcl_mutex_unlock(&s_lock);
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
         if (wr == VCS_ZCODE_WORK_NODE_OK)
             boot_zcode_swarm_request_tick();
         if (wr != VCS_ZCODE_WORK_NODE_OK)
@@ -1151,7 +1151,7 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
         now);
     vcs_swarm_engine_schedule_ready(engine, day, now);
     (void)boot_zcode_swarm_drain_node(mp, engine, node);
-    zcl_mutex_unlock(&s_lock);
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     boot_zcode_swarm_request_tick();
 
     boot_zcode_swarm_finish_frame(mp, node, &ev);
@@ -1160,23 +1160,23 @@ bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,
 
 /* Throttled periodic work shared by the message-cycle tick and the
  * supervisor timer: membership sync every SYNC_PERIOD, engine scheduler
- * tick + work-node drains every TICK_PERIOD. Caller holds s_lock. */
+ * tick + work-node drains every TICK_PERIOD. Caller holds zcode_swarm_lock_state. */
 static void boot_zcode_swarm_periodic(struct msg_processor *mp,
                                       struct vcs_swarm_engine *engine,
                                       struct boot_svc_ctx *svc, int64_t wall)
 {
     if (wall - s_last_sync >= ZCODE_SWARM_SYNC_PERIOD_SEC) {
         s_last_sync = wall;
-        boot_zcode_swarm_sync_membership(mp, engine, s_work);
+        boot_zcode_swarm_sync_membership(mp, engine, zcode_swarm_work);
     }
     bool due = wall - s_last_tick >= ZCODE_SWARM_TICK_PERIOD_SEC;
     bool woken = atomic_exchange(&s_work_wake_pending, false);
     if (due || woken) {
         if (due) s_last_tick = wall;
         vcs_swarm_engine_tick(engine, wall / 86400, (uint64_t)wall);
-        vcs_zcode_work_node_tick(s_work, wall);
-        boot_zcode_async_proof_tick(svc, s_work, wall);
-        boot_zcode_async_proof_drain_admissions(s_work, wall);
+        vcs_zcode_work_node_tick(zcode_swarm_work, wall);
+        boot_zcode_async_proof_tick(svc, zcode_swarm_work, wall);
+        boot_zcode_async_proof_drain_admissions(zcode_swarm_work, wall);
         boot_zcode_work_drain_admissions(wall);
         boot_zcode_work_drain_cancels(wall);
         boot_zcode_work_publish_results(wall);
@@ -1184,7 +1184,7 @@ static void boot_zcode_swarm_periodic(struct msg_processor *mp,
         /* A result observed above derives RECEIPT_VERIFIED. Project readiness
          * in the same supervised turn instead of imposing another timer
          * boundary; canonical rows still gate every transition. */
-        boot_zcode_async_proof_tick(svc, s_work, wall);
+        boot_zcode_async_proof_tick(svc, zcode_swarm_work, wall);
         if (svc->app_ctx && svc->app_ctx->build_worker && wall + 60 >= s_work_capability_expires)
             (void)boot_zcode_work_refresh(svc, wall);
     }
@@ -1200,7 +1200,7 @@ void boot_zcode_swarm_request_tick(void)
 /* Drain queued frames for ONE node (bounded by the engine's outbound
  * queue; WANT/CANCEL/ANNOUNCE frames only — DATA replies go out
  * synchronously from the frame hook). Returns frames sent. Caller holds
- * s_lock; node must be ref-held by the caller. */
+ * zcode_swarm_lock_state; node must be ref-held by the caller. */
 static size_t boot_zcode_swarm_drain_node(struct msg_processor *mp,
                                           struct vcs_swarm_engine *engine,
                                           struct p2p_node *node)
@@ -1227,7 +1227,7 @@ static size_t boot_zcode_swarm_drain_node(struct msg_processor *mp,
         uint64_t peer_out = 0; size_t frame_len = 0;
         uint64_t peer_id = boot_zcode_swarm_peer_id(node);
         if (!vcs_zcode_work_node_next_outbound(
-                s_work, peer_id, &peer_out, work_frame, &frame_len))
+                zcode_swarm_work, peer_id, &peer_out, work_frame, &frame_len))
             break;
         if (peer_out != peer_id || frame_len == 0) break;
         boot_zcode_swarm_send(mp, node, work_frame, frame_len);
@@ -1262,12 +1262,12 @@ void boot_zcode_swarm_tick(struct msg_processor *mp, struct p2p_node *node,
         /* The message-cycle already owns this authenticated peer. Register
          * that exact session immediately so capability exchange never waits
          * behind the independent 15-second full-membership reconciliation. */
-        (void)boot_zcode_swarm_add_peer(engine, s_work, node, false);
+        (void)boot_zcode_swarm_add_peer(engine, zcode_swarm_work, node, false);
         boot_zcode_swarm_periodic(mp, engine, (struct boot_svc_ctx *)ctx,
                                   wall);
         (void)boot_zcode_swarm_drain_node(mp, engine, node);
     }
-    zcl_mutex_unlock(&s_lock);
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
 }
 
 /* Supervisor on_tick: the swarm's real clock. Fires every
@@ -1279,22 +1279,22 @@ static void boot_zcode_swarm_timer_body(struct liveness_contract *self)
 {
     (void)self;
     boot_zcode_swarm_lock();
-    struct boot_svc_ctx *svc = s_svc;
-    zcl_mutex_unlock(&s_lock);
+    struct boot_svc_ctx *svc = zcode_swarm_svc;
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     if (!svc || !svc->msg_processor)
         return; /* not wired: nothing legitimate to report */
     struct msg_processor *mp = svc->msg_processor;
     boot_zcode_dht_periodic(mp, svc);
     int64_t wall = (int64_t)platform_time_wall_time_t();
     boot_zcode_swarm_lock();
-    if (svc != s_svc) {
-        zcl_mutex_unlock(&s_lock);
+    if (svc != zcode_swarm_svc) {
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
         return; /* shutdown raced us */
     }
     state_offer_peer_pump(mp);
     struct vcs_swarm_engine *engine = boot_zcode_swarm_ensure(svc);
     if (!engine) {
-        zcl_mutex_unlock(&s_lock);
+        zcl_mutex_unlock(&zcode_swarm_lock_state);
         /* Hosting off is a legitimate nothing-to-do; an ensure FAILURE
          * (store closed, alloc) is already logged and is not idleness. */
         if (!GetBoolArg("-packagehost", false))
@@ -1304,7 +1304,7 @@ static void boot_zcode_swarm_timer_body(struct liveness_contract *self)
     boot_zcode_swarm_periodic(mp, engine, svc, wall);
     /* Drain ALL eligible peers: snapshot under cs_nodes (connman's
      * message-cycle pattern), send outside it. Lock order here is
-     * s_lock -> cs_nodes, same as sync_membership. */
+     * zcode_swarm_lock_state -> cs_nodes, same as sync_membership. */
     size_t sent = 0;
     struct net_manager *nm = mp->net_mgr;
     if (nm) {
@@ -1332,7 +1332,7 @@ static void boot_zcode_swarm_timer_body(struct liveness_contract *self)
         free(snap);
     }
     size_t active = vcs_swarm_engine_active_downloads(engine);
-    zcl_mutex_unlock(&s_lock);
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     /* Finished plugin fetch jobs verify and install here, outside every swarm lock. */
     boot_plugin_fetch_tick();
     if (sent > 0) {
@@ -1388,7 +1388,7 @@ void boot_zcode_swarm_wire_network(struct boot_svc_ctx *svc)
 {
     if (!svc || !svc->msg_processor) return;
     if (!s_lock_init) {
-        zcl_mutex_init(&s_lock);
+        zcl_mutex_init(&zcode_swarm_lock_state);
         s_lock_init = true;
     }
     atomic_store(&s_frontend_ready, false);
@@ -1409,8 +1409,8 @@ void boot_zcode_swarm_wire(struct boot_svc_ctx *svc)
         return;
     }
     boot_zcode_swarm_lock();
-    s_svc = svc;
-    zcl_mutex_unlock(&s_lock);
+    zcode_swarm_svc = svc;
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     boot_mesh_status_wire(svc);
     boot_fleet_board_wire(svc);
     mesh_stream_wire(svc);
@@ -1444,8 +1444,8 @@ void boot_zcode_swarm_shutdown(void)
     boot_zcode_callbacks_stop();
     atomic_store(&s_frontend_ready, false);
     boot_zcode_swarm_lock();
-    s_svc = NULL;
-    zcl_mutex_unlock(&s_lock);
+    zcode_swarm_svc = NULL;
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
     if (s_timer_child != SUPERVISOR_INVALID_ID) {
         supervisor_unregister(s_timer_child);
         s_timer_child = SUPERVISOR_INVALID_ID;
@@ -1461,11 +1461,11 @@ void boot_zcode_swarm_shutdown(void)
     mesh_tunnel_shutdown();
     mesh_stream_shutdown();
     boot_zcode_swarm_lock();
-    s_svc = NULL;
+    zcode_swarm_svc = NULL;
     vcs_swarm_engine_set_global(NULL);
     vcs_zcode_work_node_set_global(NULL);
-    if (s_work) vcs_zcode_work_node_free(s_work);
-    s_work = NULL;
+    if (zcode_swarm_work) vcs_zcode_work_node_free(zcode_swarm_work);
+    zcode_swarm_work = NULL;
     if (s_engine) vcs_swarm_engine_free(s_engine);
     s_engine = NULL;
     if (s_book) vcs_service_book_free(s_book);
@@ -1476,10 +1476,12 @@ void boot_zcode_swarm_shutdown(void)
     s_last_sync = 0;
     s_last_tick = 0;
     s_frames_sent = 0;
-    memset(s_work_secret, 0, sizeof(s_work_secret));
-    memset(s_work_pubkey, 0, sizeof(s_work_pubkey));
-    s_work_key_ready = false;
+    memset(zcode_swarm_secret, 0, sizeof(zcode_swarm_secret));
+    memset(zcode_swarm_pubkey, 0, sizeof(zcode_swarm_pubkey));
+    zcode_swarm_key_ready = false;
     s_work_capability_expires = 0;
-    memset(s_work_workspace, 0, sizeof(s_work_workspace));
-    zcl_mutex_unlock(&s_lock);
+    memset(zcode_swarm_workspace, 0, sizeof(zcode_swarm_workspace));
+    memset(&zcode_swarm_review_slot, 0, sizeof(zcode_swarm_review_slot));
+    memset(zcode_swarm_review_pending, 0, sizeof(zcode_swarm_review_pending));
+    zcl_mutex_unlock(&zcode_swarm_lock_state);
 }

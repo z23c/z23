@@ -2,6 +2,7 @@
  * purpose: Requester-local build lifecycle, trust, and receipt verification. */
 
 #include "services/build_fabric_service.h"
+#include "services/build_fabric_async.h"
 
 #include "base/hex.h"
 #include "base/safe_alloc.h"
@@ -479,7 +480,9 @@ static bool bf_claim_eligible(struct node_db *ndb,
                                                 queued->kind).ok &&
            db_build_job_find(ndb, queued->job_id, job) &&
            !job->cancel_requested && strcmp(job->state, "QUEUED") == 0 &&
-           bf_action_identity_current(job, queued);
+           bf_action_identity_current(job, queued) &&
+           build_fabric_review_worker_eligible(ndb, queued,
+                                               worker->signer_pubkey).ok;
 }
 
 static bool bf_claim_persist(struct node_db *ndb,

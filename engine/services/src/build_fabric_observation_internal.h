@@ -6,6 +6,9 @@
 
 #include "services/build_fabric_service.h"
 
+struct zcl_result build_fabric_observation_receipt_signature_valid(
+    struct node_db *ndb, const struct db_build_receipt *receipt);
+
 struct zcl_result build_fabric_observation_verify(
     const char *workspace, const struct db_build_job *job,
     const struct db_build_action *action,

@@ -3,6 +3,8 @@
 
 #include "models/build_proof_event.h"
 
+#include "util/ar_step_readonly.h"
+
 #include "base/hex.h"
 #include "base/serialize_le.h"
 #include "crypto/sha3.h"
@@ -292,7 +294,11 @@ int db_build_proof_events_pending(
         "(SELECT 1 FROM build_proof_events newer WHERE "
         "newer.action_id=e.action_id AND newer.rowid>e.rowid) AND e.state "
         "NOT IN ('REPRODUCED','SUPERSEDED',"
-        "'READY_FOR_ACCEPTANCE') ORDER BY e.created_at,e.action_id LIMIT ?";
+        "'READY_FOR_ACCEPTANCE') AND NOT EXISTS "
+        "(SELECT 1 FROM build_actions a WHERE a.action_id=e.action_id AND "
+        "a.kind='c23.review.v1' AND e.state NOT IN "
+        "('REQUESTED','PEER_DISCOVERED','CONTEXT_READY','RUNNING')) "
+        "ORDER BY e.created_at,e.action_id LIMIT ?";
     sqlite3_stmt *st = NULL;
     AR_PREPARE_RET(ndb, st, sql, 0);
     AR_BIND_INT(st, 1, max);
@@ -308,11 +314,88 @@ int db_build_proof_events_pending(
     return count;
 }
 
+int db_build_proof_events_ready_needing_review(
+    struct node_db *ndb, struct db_build_proof_event *out, size_t max,
+    const char *after)
+{
+    if (!ndb || !ndb->open || !out || max == 0 || !after) return -1;
+    static const char sql[] =
+        "SELECT e.event_root,e.prior_event_root,e.action_id,e.source_root_sha3,e.task_root_sha3,"
+        "e.candidate_root_sha3,e.proof_policy_root_sha3,e.context_root_sha3,"
+        "e.receipt_root_sha3,e.workspace,e.state,e.peer_id,e.request_id,e.deadline_at,"
+        "e.elapsed_us,e.created_at FROM build_proof_events e "
+        "JOIN build_actions a ON a.action_id=e.action_id "
+        "WHERE NOT EXISTS (SELECT 1 FROM build_proof_events newer WHERE "
+        "newer.action_id=e.action_id AND newer.rowid>e.rowid) "
+        "AND e.state='READY_FOR_ACCEPTANCE' AND a.kind<>'c23.review.v1' "
+        "AND e.event_root>? "
+        "AND NOT EXISTS (SELECT 1 FROM build_actions ra "
+        "JOIN build_proof_events re ON re.action_id=ra.action_id "
+        "WHERE ra.kind='c23.review.v1' "
+        "AND ra.task_root_sha3=e.task_root_sha3 "
+        "AND ra.candidate_root_sha3=e.candidate_root_sha3 "
+        "AND ra.proof_policy_root_sha3=e.proof_policy_root_sha3 "
+        "AND re.state='REQUESTED') "
+        "ORDER BY e.event_root ASC LIMIT ?";
+    sqlite3_stmt *st = NULL;
+    AR_PREPARE_RET(ndb, st, sql, -1);
+    AR_BIND_TEXT(st, 1, after);
+    AR_BIND_INT(st, 2, max);
+    int count = 0;
+    enum zcl_step step = ZCL_STEP_DONE;
+    while ((size_t)count < max) {
+        step = ar_step_checked(st, "db_build_proof_events_ready_needing_review",
+                               NULL);
+        if (step != ZCL_STEP_ROW)
+            break;
+        if (!proof_event_read(st, &out[count])) {
+            AR_FINALIZE(st);
+            return -1;
+        }
+        count++;
+    }
+    AR_FINALIZE(st);
+    return step == ZCL_STEP_ERROR ? -1 : count;
+}
+
+bool db_build_proof_event_workspace_for_candidate(
+    struct node_db *ndb, const char *action_id, const char *task_root,
+    const char *candidate_root, char out[4096])
+{
+    if (out) out[0] = '\0';
+    if (!ndb || !ndb->open || !action_id || !task_root || !candidate_root ||
+        !out)
+        return false;
+    static const char sql[] =
+        "SELECT workspace FROM build_proof_events WHERE "
+        "(action_id=? OR (task_root_sha3=? AND candidate_root_sha3=?)) "
+        "AND workspace LIKE '/%' ORDER BY rowid DESC LIMIT 1";
+    sqlite3_stmt *st = NULL;
+    AR_PREPARE_RET(ndb, st, sql, false);
+    AR_BIND_TEXT(st, 1, action_id);
+    AR_BIND_TEXT(st, 2, task_root);
+    AR_BIND_TEXT(st, 3, candidate_root);
+    bool ok = false;
+    if (ar_step_checked(st, "db_build_proof_event_workspace_for_candidate",
+                        NULL) == ZCL_STEP_ROW) {
+        const unsigned char *ws = sqlite3_column_text(st, 0);
+        int len = sqlite3_column_bytes(st, 0);
+        if (ws && len > 0 && len < 4096 &&
+            memchr(ws, '\0', (size_t)len) == NULL && ws[0] == '/') {
+            memcpy(out, ws, (size_t)len);
+            out[len] = '\0';
+            ok = true;
+        }
+    }
+    AR_FINALIZE(st);
+    return ok;
+}
+
 int db_build_proof_events_for_task(
     struct node_db *ndb, const char *task_root,
     struct db_build_proof_event *out, size_t max)
 {
-    if (!ndb || !ndb->open || !task_root || !out || max == 0) return 0;
+    if (!ndb || !ndb->open || !task_root || !out || max == 0) return -1;
     static const char sql[] =
         "SELECT e.event_root,e.prior_event_root,e.action_id,e.source_root_sha3,e.task_root_sha3,"
         "e.candidate_root_sha3,e.proof_policy_root_sha3,e.context_root_sha3,"
@@ -323,18 +406,24 @@ int db_build_proof_events_for_task(
         "newer.action_id=e.action_id AND newer.rowid>e.rowid) "
         "ORDER BY e.created_at,e.action_id LIMIT ?";
     sqlite3_stmt *st = NULL;
-    AR_PREPARE_RET(ndb, st, sql, 0);
+    AR_PREPARE_RET(ndb, st, sql, -1);
     AR_BIND_TEXT(st, 1, task_root);
     AR_BIND_INT(st, 2, max);
     int count = 0;
-    while ((size_t)count < max && AR_STEP_ROW(st)) {
+    enum zcl_step step = ZCL_STEP_DONE;
+    while ((size_t)count < max) {
+        step = ar_step_checked(st, "db_build_proof_events_for_task", NULL);
+        if (step != ZCL_STEP_ROW)
+            break;
         if (!proof_event_read(st, &out[count])) {
             AR_FINALIZE(st);
-            return 0;
+            return -1;
         }
         count++;
     }
     AR_FINALIZE(st);
+    if ((size_t)count < max && step != ZCL_STEP_DONE)
+        return -1;
     return count;
 }
 

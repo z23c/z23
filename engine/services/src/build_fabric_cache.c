@@ -188,22 +188,6 @@ static bool bfc_existing_destination_safe(const char *path)
     return ok;
 }
 
-static bool bfc_receipt_signature_valid(
-    struct node_db *ndb, const struct db_build_receipt *receipt)
-{
-    struct db_build_worker worker;
-    char expected[BUILD_FABRIC_ID_HEX + 1];
-    uint8_t id[32], signature[64], pubkey[32];
-    return db_build_worker_find(ndb, receipt->worker_id, &worker) &&
-        build_fabric_receipt_id(receipt, expected).ok &&
-        strcmp(expected, receipt->receipt_id) == 0 &&
-        zcl_hex_decode_lower(receipt->receipt_id, id, sizeof(id)) &&
-        zcl_hex_decode_lower(receipt->signature, signature,
-                             sizeof(signature)) &&
-        zcl_hex_decode_lower(worker.signer_pubkey, pubkey, sizeof(pubkey)) &&
-        ed25519_verify(signature, id, sizeof(id), pubkey);
-}
-
 static bool bfc_receipt_matches(
     const struct db_build_receipt *receipt,
     const struct db_build_job *job, const struct db_build_action *action)
@@ -239,7 +223,7 @@ static bool bfc_has_one_accepted_receipt(
         accepted = &rows[i];
     }
     bool valid = complete && accepted &&
-        bfc_receipt_signature_valid(ndb, accepted) &&
+        build_fabric_observation_receipt_signature_valid(ndb, accepted).ok &&
         build_fabric_observation_verify(
             workspace, job, action, accepted).ok;
     if (valid && out) *out = *accepted;

@@ -21,6 +21,51 @@ ZCL_COMMAND_BRANCH("zcode.project", "zcode",
 ZCL_COMMAND_BRANCH("zcode.work", "zcode",
                    "Proven work",
                    ZCL_COMMAND_LAYER_APP)
+ZCL_COMMAND_BRANCH("zcode.reviewer", "zcode",
+                   "Live manual review on a worker", ZCL_COMMAND_LAYER_APP)
+
+ZCL_COMMAND_READY_COMMAND(
+    "zcode.reviewer.open", "zcode.reviewer", "", "Offer one live manual review slot",
+    "The configured resident worker offers one slot for up to 600 seconds. Reopening an assigned slot preserves its current binding.", 65536,
+    "zcode,reviewer,manual,open", "zcl.zcode_reviewer_open.input.v1",
+    "zcl.zcode_reviewer_open.v1", "", "",
+    "z23 zcode reviewer open",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_zcode_reviewer_open)
+
+ZCL_COMMAND_READY_COMMAND(
+    "zcode.reviewer.show", "zcode.reviewer", "", "Inspect the assigned review and its evidence",
+    "Reports this worker's slot, lease deadline and exact assignment. An assigned slot includes local paths to the candidate checkout and verified evidence.", 65536,
+    "zcode,reviewer,manual,show", "zcl.zcode_reviewer_show.input.v1",
+    "zcl.zcode_reviewer_show.v1", "", "",
+    "z23 zcode reviewer show",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_READ,
+    ZCL_COMMAND_RISK_READ, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_zcode_reviewer_show)
+
+ZCL_COMMAND_READY_COMMAND(
+    "zcode.reviewer.complete", "zcode.reviewer", "", "Sign a verdict for the current assignment",
+    "Requires the request, candidate and proof-set roots shown for the live assignment. Verdict is approve, request_changes or reject. Findings are 1..4096 bytes. A submitted result has entered the worker's return queue.", 65536,
+    "zcode,reviewer,manual,complete", "zcl.zcode_reviewer_complete.input.v1",
+    "zcl.zcode_reviewer_complete.v1", "request_root,candidate_root,proof_set_root,verdict,findings", "request_root,candidate_root,proof_set_root,verdict,findings",
+    "z23 zcode reviewer complete --input=-",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_EFFECT_MUTATE,
+    ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_MODE_SYNC,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_MODERATE,
+    ZCL_COMMAND_CONFIRM_NONE, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_NONE,
+    zcl_native_handle_zcode_reviewer_complete)
+
 ZCL_COMMAND_BRANCH("zcode.focus", "zcode",
                    "Focus",
                    ZCL_COMMAND_LAYER_APP)

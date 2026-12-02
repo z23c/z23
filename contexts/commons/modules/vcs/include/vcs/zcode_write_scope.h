@@ -32,6 +32,9 @@ struct vcs_zcode_write_scope_v1 {
               [VCS_ZCODE_WRITE_SCOPE_PATH_MAX + 1u];
 };
 
+bool vcs_zcode_write_scope_load(const char *workspace, const uint8_t root[32],
+                                bool readonly, struct vcs_zcode_write_scope_v1 *scope);
+
 void vcs_zcode_write_scope_init(struct vcs_zcode_write_scope_v1 *scope);
 enum vcs_zcode_write_scope_result vcs_zcode_write_scope_add(
     struct vcs_zcode_write_scope_v1 *scope, const char *path_prefix);

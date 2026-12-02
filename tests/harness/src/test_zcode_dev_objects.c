@@ -849,7 +849,23 @@ static int test_zd_write_scope(void)
         ASSERT_EQ(vcs_zcode_write_scope_parse(
                       trailed, wire_len + 1u, &parsed),
                   VCS_ZCODE_WRITE_SCOPE_SHAPE);
-        free(trailed); free(wire);
+        free(trailed);
+        char scope_dir[4096];
+        test_make_tmpdir(scope_dir, sizeof(scope_dir), "zcode_scope", "load");
+        ASSERT(!vcs_zcode_write_scope_load(scope_dir, root, true, &parsed));
+        ASSERT(!vcs_object_store_initialized(scope_dir));
+        ASSERT(vcs_object_store_init(scope_dir));
+        ASSERT(vcs_object_put_addressed(scope_dir, root, wire, wire_len));
+        ASSERT(vcs_zcode_write_scope_load(scope_dir, root, true, &parsed));
+        ASSERT(vcs_zcode_write_scope_load(scope_dir, root, false, &parsed));
+        ASSERT_STR_EQ(parsed.paths[0], "include");
+        uint8_t wrong_root[32];
+        memcpy(wrong_root, root, sizeof(wrong_root)); wrong_root[0] ^= 1u;
+        ASSERT(vcs_object_put_addressed(scope_dir, wrong_root, wire, wire_len));
+        ASSERT(!vcs_zcode_write_scope_load(scope_dir, wrong_root, true, &parsed));
+        ASSERT(!vcs_zcode_write_scope_load(scope_dir, wrong_root, false, &parsed));
+        test_rm_rf(scope_dir);
+        free(wire);
         PASS();
     } _test_next:;
     return failures;
@@ -1480,6 +1496,71 @@ static int test_zd_work_context(void)
     return failures;
 }
 
+static int test_zd_review_context(void)
+{
+    int failures = 0;
+    TEST("zcode_dev: review context keeps candidate input and sequence") {
+        char dir[256];
+        test_make_tmpdir(dir, sizeof(dir), "zcode_dev", "review_context");
+        struct vcs_package_store *store = vcs_package_store_open(
+            dir, UINT64_C(256) * 1024u * 1024u);
+        ASSERT(store != NULL);
+        struct vcs_zcode_work_context_v1 context;
+        vcs_zcode_work_context_init(&context);
+        zd_policy(&context.proof_policy);
+        uint8_t policy_root[32], task_root[32], candidate_root[32];
+        ASSERT_EQ(vcs_zcode_proof_policy_root(&context.proof_policy,
+            policy_root), VCS_ZCODE_DEV_OK);
+        zd_task(&context.task, policy_root);
+        ASSERT_EQ(vcs_zcode_task_root(&context.task, task_root), VCS_ZCODE_DEV_OK);
+        zd_candidate(&context.candidate, &context.task, task_root);
+        ASSERT_EQ(vcs_zcode_candidate_root(&context.candidate, candidate_root),
+                  VCS_ZCODE_DEV_OK);
+        zd_root(context.source_sha256, 90);
+        (void)snprintf(context.profile, sizeof(context.profile), "dev");
+        context.fixed_input_len = VCS_ZCODE_CANDIDATE_WIRE_BYTES;
+        context.fixed_input = malloc(context.fixed_input_len);
+        ASSERT(context.fixed_input != NULL);
+        ASSERT_EQ(vcs_zcode_candidate_serialize(&context.candidate,
+            context.fixed_input), VCS_ZCODE_DEV_OK);
+        context.review_context_len = VCS_ZCODE_WORK_REVIEW_HEADER_BYTES;
+        context.review_context = calloc(1, context.review_context_len);
+        ASSERT(context.review_context != NULL);
+        memcpy(context.review_context, VCS_ZCODE_WORK_REVIEW_MAGIC, 8);
+        context.review_context[8] = 1;
+        uint8_t package[32], action[32], input[32], other[32];
+        ASSERT_EQ(vcs_zcode_work_context_action_root_for_kind(&context,
+            VCS_BUILD_ACTION_KIND_REVIEW_V1, 1500, action, input),
+            VCS_ZCODE_WORK_CONTEXT_OK);
+        ASSERT(memcmp(input, candidate_root, 32) == 0);
+        ASSERT_EQ(vcs_zcode_work_context_put_for_kind(store, &context,
+            VCS_BUILD_ACTION_KIND_REVIEW_V1, 1500, package, other),
+            VCS_ZCODE_WORK_CONTEXT_OK);
+        ASSERT(memcmp(action, other, 32) == 0);
+        struct vcs_zcode_work_context_v1 received;
+        ASSERT_EQ(vcs_zcode_work_context_get(store, package, 1500, &received),
+                  VCS_ZCODE_WORK_CONTEXT_OK);
+        ASSERT_EQ(received.review_context_len, context.review_context_len);
+        ASSERT(memcmp(received.review_context, context.review_context,
+                      context.review_context_len) == 0);
+        received.review_context[8] = 2;
+        ASSERT_EQ(vcs_zcode_work_context_action_root_for_kind(&received,
+            VCS_BUILD_ACTION_KIND_REVIEW_V1, 1500, other, input),
+            VCS_ZCODE_WORK_CONTEXT_OK);
+        ASSERT(memcmp(action, other, 32) != 0);
+        received.review_context[0] ^= 1;
+        ASSERT_EQ(vcs_zcode_work_context_action_root_for_kind(&received,
+            VCS_BUILD_ACTION_KIND_REVIEW_V1, 1500, other, input),
+            VCS_ZCODE_WORK_CONTEXT_ACTION);
+        vcs_zcode_work_context_free(&received);
+        vcs_zcode_work_context_free(&context);
+        vcs_package_store_close(store);
+        test_rm_rf(dir);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static void zd_swarm_result(
     struct vcs_zcode_work_result_v1 *result,
     const struct vcs_zcode_work_request_v1 *request,
@@ -1512,6 +1593,111 @@ static void zd_swarm_result(
     zd_root(seed, signer_value);
     ed25519_keypair(public_key, secret, seed);
     (void)vcs_zcode_work_receipt_seal(receipt, secret, public_key);
+}
+
+/* Private resident recovery seam; this test exercises existing node_state. */
+int boot_review_recovery_store(struct node_db *, uint64_t, int64_t,
+    const struct vcs_zcode_work_request_v1 *, const struct vcs_zcode_work_admission_v1 *,
+    const struct vcs_zcode_work_review_result_v1 *);
+int boot_review_recovery_load(struct node_db *, unsigned, uint64_t *, int64_t *,
+    struct vcs_zcode_work_request_v1 *, struct vcs_zcode_work_admission_v1 *,
+    struct vcs_zcode_work_review_result_v1 *);
+bool boot_review_recovery_clear(struct node_db *, unsigned);
+bool boot_review_recovery_on_time(const struct vcs_zcode_work_request_v1 *,
+    const struct vcs_zcode_work_admission_v1 *,
+    const struct vcs_zcode_work_review_result_v1 *, int64_t, int64_t);
+
+static int test_zd_review_recovery_restart(void)
+{
+    int failures = 0; struct node_db ndb = {0}; char dir[256] = "", path[320];
+    TEST("zcode_dev: signed review recovery survives restart and deadline") {
+        test_make_tmpdir(dir, sizeof(dir), "zcode_dev", "review_recovery");
+        ASSERT(dir[0]);
+        ASSERT(snprintf(path, sizeof(path), "%s/node.db", dir) > 0);
+        ASSERT(node_db_open(&ndb, path));
+        uint8_t requester_seed[32], requester_secret[32], requester_key[32];
+        uint8_t worker_seed[32], worker_secret[32], worker_key[32];
+        zd_root(requester_seed, 0x31); zd_root(worker_seed, 0x32);
+        ed25519_keypair(requester_key, requester_secret, requester_seed);
+        ed25519_keypair(worker_key, worker_secret, worker_seed);
+        struct vcs_zcode_work_request_v1 request = {0};
+        request.request_id = 100; request.work_kind = VCS_ZCODE_WORK_REVIEW;
+        request.target = VCS_ZCODE_WORK_TARGET_LINUX_X86_64_V3;
+        request.max_cpu_seconds = 60; request.max_memory_bytes = 1024 * 1024;
+        request.max_output_bytes = 1024 * 1024; request.deadline_unix = 1100;
+        zd_root(request.task_root, 0x41); zd_root(request.candidate_root, 0x42);
+        zd_root(request.action_root, 0x43); zd_root(request.input_root, 0x44);
+        zd_root(request.context_root, 0x45); zd_root(request.proof_policy_root, 0x46);
+        zd_root(request.toolchain_capsule_root, 0x47);
+        ASSERT(vcs_zcode_work_request_seal(&request, requester_secret, requester_key));
+        struct vcs_zcode_work_admission_v1 admission = {0};
+        admission.request_id = request.request_id;
+        memcpy(admission.requester_pubkey, request.requester_pubkey, 32);
+        memcpy(admission.action_root, request.action_root, 32);
+        admission.lease_generation = 1; admission.deadline_unix = 1090;
+        admission.slot = 1; admission.disposition = VCS_ZCODE_WORK_ADMISSION_GRANTED;
+        admission.reason = VCS_ZCODE_WORK_ADMISSION_REASON_NONE;
+        ASSERT(vcs_zcode_work_admission_seal(&admission, worker_secret, worker_key));
+        struct vcs_zcode_work_review_result_v1 review = {0};
+        zd_swarm_result(&review.result, &request, 0x48, 0x32);
+        ASSERT(vcs_zcode_work_review_lease_id(&request, &admission, worker_key,
+            review.result.receipt.lease_id));
+        ASSERT_EQ(vcs_zcode_work_receipt_seal(&review.result.receipt, worker_secret, worker_key),
+                  VCS_ZCODE_DEV_OK);
+        zd_root(review.carrier_root, 0x49);
+        ASSERT(vcs_zcode_work_review_result_seal(&request, &review, worker_secret, worker_key));
+        ASSERT(vcs_zcode_work_review_result_verify(&request, &review, worker_key));
+        int slot = boot_review_recovery_store(&ndb, 17, 1002, &request, &admission, &review);
+        ASSERT(slot >= 0);
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        uint64_t peer = 0; int64_t observed = 0;
+        struct vcs_zcode_work_request_v1 loaded_request;
+        struct vcs_zcode_work_admission_v1 loaded_admission;
+        struct vcs_zcode_work_review_result_v1 loaded_review;
+        ASSERT_EQ(boot_review_recovery_load(&ndb, (unsigned)slot, &peer, &observed,
+            &loaded_request, &loaded_admission, &loaded_review), 1);
+        ASSERT_EQ(peer, 17); ASSERT_EQ(observed, 1002);
+        ASSERT(vcs_zcode_work_review_result_verify(&loaded_request, &loaded_review, worker_key));
+        ASSERT(boot_review_recovery_on_time(&loaded_request, &loaded_admission, &loaded_review, observed, 1080));
+        ASSERT(!boot_review_recovery_on_time(&loaded_request, &loaded_admission,
+            &loaded_review, loaded_review.result.receipt.finished_unix - 1, 1080));
+        /* The original authenticated observation remains on time after 600 seconds. */
+        ASSERT(2000 > loaded_request.deadline_unix);
+        ASSERT_EQ(boot_review_recovery_store(&ndb, 99, 2000, &request, &admission, &review), slot);
+        ASSERT_EQ(boot_review_recovery_load(&ndb, (unsigned)slot, &peer, &observed,
+            &loaded_request, &loaded_admission, &loaded_review), 1);
+        ASSERT_EQ(peer, 17); ASSERT_EQ(observed, 1002);
+        ASSERT(!boot_review_recovery_on_time(&loaded_request, &loaded_admission,
+            &loaded_review, observed, observed));
+        struct vcs_zcode_work_review_result_v1 forged = review;
+        forged.signature[0] ^= 1;
+        ASSERT_EQ(boot_review_recovery_store(&ndb, 17, 1002, &request, &admission, &forged), -1);
+        ASSERT(boot_review_recovery_clear(&ndb, (unsigned)slot));
+        ASSERT_EQ(boot_review_recovery_store(&ndb, 17, 1090, &request, &admission, &review), slot);
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        ASSERT_EQ(boot_review_recovery_load(&ndb, (unsigned)slot, &peer, &observed,
+            &loaded_request, &loaded_admission, &loaded_review), 1);
+        ASSERT_EQ(observed, 1090);
+        ASSERT(!boot_review_recovery_on_time(&loaded_request, &loaded_admission, &loaded_review, observed, 1080));
+        /* Late observations remain retained and cannot be promoted by changing now. */
+        ASSERT_EQ(boot_review_recovery_load(&ndb, (unsigned)slot, &peer, &observed,
+            &loaded_request, &loaded_admission, &loaded_review), 1);
+        char key[48];
+        ASSERT(snprintf(key, sizeof(key), "zcode.review.pending.v1.%02u", (unsigned)slot) > 0);
+        uint8_t damaged[32u + 3u * VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
+        size_t damaged_len = 0; bool present = false;
+        ASSERT(node_db_state_read(&ndb, key, damaged, sizeof(damaged), &damaged_len, &present));
+        ASSERT(present && damaged_len > 24);
+        memset(damaged + 16, 0, 8);
+        ASSERT(node_db_state_set(&ndb, key, damaged, damaged_len));
+        ASSERT_EQ(boot_review_recovery_load(&ndb, (unsigned)slot, &peer, &observed,
+            &loaded_request, &loaded_admission, &loaded_review), -1);
+        ASSERT_EQ(boot_review_recovery_store(&ndb, 17, 1002, &request, &admission, &review), -1);
+        PASS();
+    } _test_next:;
+    if (ndb.open) node_db_close(&ndb);
+    if (dir[0]) test_rm_rf(dir);
+    return failures;
 }
 
 static void zd_swarm_progress(
@@ -1601,6 +1787,240 @@ static bool zd_kind_action(
         return false;
     (void)snprintf(out->job_id, sizeof(out->job_id), "%s", kind_job.job_id);
     return db_build_job_save(ndb, &kind_job) && db_build_action_save(ndb, out);
+}
+
+bool boot_review_recovery_reconcile(struct node_db *, unsigned);
+int boot_review_recovery_archive_terminal(struct node_db *, unsigned);
+
+/* Persist the same signed receipt and projection a successful import writes,
+ * leaving its recovery slot intact to model a crash before slot cleanup. */
+static bool zd_reconcile_prepare_result(struct node_db *ndb, const char *dir,
+    const struct db_build_action *base, const uint8_t worker_secret[32],
+    const uint8_t worker_key[32], struct vcs_zcode_work_request_v1 *request,
+    struct vcs_zcode_work_admission_v1 *admission,
+    struct vcs_zcode_work_review_result_v1 *result, uint8_t binding_root[32], int *slot)
+{
+    memset(admission, 0, sizeof(*admission));
+    admission->request_id = request->request_id;
+    memcpy(admission->requester_pubkey, request->requester_pubkey, 32);
+    memcpy(admission->action_root, request->action_root, 32);
+    admission->lease_generation = 1; admission->deadline_unix = 1090;
+    admission->slot = 1; admission->disposition = VCS_ZCODE_WORK_ADMISSION_GRANTED;
+    if (!vcs_zcode_work_admission_seal(admission, worker_secret, worker_key)) return false;
+    uint8_t members[1][32], proof[32], proof_wire[VCS_ZCODE_PROOF_SET_WIRE_MAX];
+    size_t proof_len = 0; zd_root(members[0], 0x58);
+    if (vcs_zcode_proof_set_root((const uint8_t (*)[32])members, 1, proof) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_proof_set_serialize((const uint8_t (*)[32])members, 1, proof_wire,
+            sizeof(proof_wire), &proof_len) != VCS_ZCODE_DEV_OK ||
+        !vcs_object_put_addressed(dir, proof, proof_wire, proof_len)) return false;
+    uint8_t binding[72];
+    memcpy(binding, "ZCRBND1\n", 8);
+    if (!zcl_hex_decode_lower(base->action_id, binding + 8, 32)) return false;
+    memcpy(binding + 40, proof, 32); sha3_256(binding, sizeof(binding), binding_root);
+    if (!vcs_object_put_addressed(dir, binding_root, binding, sizeof(binding))) return false;
+    memset(result, 0, sizeof(*result));
+    zd_swarm_result(&result->result, request, 0x59, 0x32);
+    memcpy(result->result.receipt.evidence_root, proof, 32);
+    if (!vcs_zcode_work_review_lease_id(request, admission, worker_key,
+            result->result.receipt.lease_id) ||
+        vcs_zcode_work_receipt_seal(&result->result.receipt, worker_secret, worker_key) != VCS_ZCODE_DEV_OK)
+        return false;
+    zd_root(result->carrier_root, 0x5a);
+    if (!vcs_zcode_work_review_result_seal(request, result, worker_secret, worker_key)) return false;
+    *slot = boot_review_recovery_store(ndb, 17, 1002, request, admission, result);
+    if (*slot < 0) return false;
+    return true;
+}
+
+static bool zd_reconcile_write_projection(struct node_db *ndb, const char *dir,
+    const struct db_build_job *job, const struct db_build_action *review,
+    const uint8_t binding_root[32], const char *context_hex,
+    const uint8_t worker_key[32], const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_review_result_v1 *result)
+{
+    uint8_t value[32];
+    uint8_t receipt_root[32]; char receipt_id[65], worker_id[65];
+    if (vcs_zcode_work_receipt_id(&result->result.receipt, receipt_root) != VCS_ZCODE_DEV_OK) return false;
+    zcl_hex_encode(receipt_root, 32, receipt_id);
+    static const char domain[] = "zcl.build_worker.v1";
+    struct sha3_256_ctx sha; sha3_256_init(&sha);
+    sha3_256_write(&sha, (const uint8_t *)domain, sizeof(domain));
+    sha3_256_write(&sha, worker_key, 32); sha3_256_finalize(&sha, value);
+    zcl_hex_encode(value, 32, worker_id);
+    struct db_build_worker worker = {0};
+    (void)snprintf(worker.worker_id, sizeof(worker.worker_id), "%s", worker_id);
+    zcl_hex_encode(worker_key, 32, worker.signer_pubkey);
+    (void)snprintf(worker.capabilities, sizeof(worker.capabilities), "review-fixture");
+    worker.last_seen_at = 1002;
+    if (!db_build_worker_save(ndb, &worker)) return false;
+    struct db_build_receipt row = {0};
+    (void)snprintf(row.receipt_id, sizeof(row.receipt_id), "%s", receipt_id);
+    (void)snprintf(row.work_receipt_sha3, sizeof(row.work_receipt_sha3), "%s", receipt_id);
+    (void)snprintf(row.action_id, sizeof(row.action_id), "%s", review->action_id);
+    (void)snprintf(row.action_sha3, sizeof(row.action_sha3), "%s", review->action_id);
+    (void)snprintf(row.job_id, sizeof(row.job_id), "%s", review->job_id);
+    (void)snprintf(row.worker_id, sizeof(row.worker_id), "%s", worker_id);
+    zcl_hex_encode(result->result.receipt.lease_id, 32, row.lease_id);
+    zcl_hex_encode(result->result.receipt.output_root, 32, row.output_sha3);
+    zcl_hex_encode(result->result.receipt.signature, 64, row.signature);
+    (void)snprintf(row.confinement, sizeof(row.confinement), "review-commit-fixture");
+    (void)snprintf(row.trust_state, sizeof(row.trust_state), "REMOTE_OBSERVED");
+    row.created_at = result->result.receipt.finished_unix;
+    if (!db_build_receipt_save(ndb, &row)) return false;
+    struct db_build_proof_event event = {0};
+    (void)snprintf(event.action_id, sizeof(event.action_id), "%s", review->action_id);
+    (void)snprintf(event.source_root_sha3, sizeof(event.source_root_sha3), "%s", job->source_cas_sha3);
+    (void)snprintf(event.task_root_sha3, sizeof(event.task_root_sha3), "%s", review->task_root_sha3);
+    (void)snprintf(event.candidate_root_sha3, sizeof(event.candidate_root_sha3), "%s", review->candidate_root_sha3);
+    (void)snprintf(event.proof_policy_root_sha3, sizeof(event.proof_policy_root_sha3), "%s", review->proof_policy_root_sha3);
+    zcl_hex_encode(binding_root, 32, event.context_root_sha3);
+    (void)snprintf(event.workspace, sizeof(event.workspace), "%s", dir);
+    (void)snprintf(event.state, sizeof(event.state), "REQUESTED");
+    event.request_id = request->request_id; event.created_at = 999;
+    if (!db_build_proof_event_root(&event, event.event_root) || !db_build_proof_event_save(ndb, &event)) return false;
+    (void)snprintf(event.prior_event_root, sizeof(event.prior_event_root), "%s", event.event_root);
+    (void)snprintf(event.state, sizeof(event.state), "RECEIPT_VERIFIED");
+    (void)snprintf(event.context_root_sha3, sizeof(event.context_root_sha3), "%s", context_hex);
+    (void)snprintf(event.receipt_root_sha3, sizeof(event.receipt_root_sha3), "%s", receipt_id);
+    event.peer_id = 17; event.deadline_at = 1080; event.created_at = 1003;
+    return db_build_proof_event_root(&event, event.event_root) && db_build_proof_event_save(ndb, &event);
+}
+
+static bool zd_reconcile_projection_fixture(struct node_db *ndb, const char *dir,
+    struct vcs_zcode_work_request_v1 *request,
+    struct vcs_zcode_work_admission_v1 *admission,
+    struct vcs_zcode_work_review_result_v1 *result, int *slot)
+{
+    uint8_t requester_seed[32], requester_secret[32], requester_key[32];
+    uint8_t worker_seed[32], worker_secret[32], worker_key[32], value[32];
+    zd_root(requester_seed, 0x31); zd_root(worker_seed, 0x32);
+    ed25519_keypair(requester_key, requester_secret, requester_seed);
+    ed25519_keypair(worker_key, worker_secret, worker_seed);
+    struct db_build_job job = {0}; struct db_build_action seed = {0}, base, review;
+    zd_root(value, 0x50); zcl_hex_encode(value, 32, job.source_sha256);
+    zd_root(value, 0x51); zcl_hex_encode(value, 32, job.source_cas_sha3);
+    zd_root(value, 0x52); zcl_hex_encode(value, 32, job.toolchain_sha3);
+    (void)snprintf(job.profile, sizeof(job.profile), "dev");
+    (void)snprintf(job.state, sizeof(job.state), "PLANNED");
+    job.created_at = job.updated_at = 900;
+    seed.created_at = seed.updated_at = 900;
+    zd_root(value, 0x53); zcl_hex_encode(value, 32, seed.task_root_sha3);
+    zd_root(value, 0x54); zcl_hex_encode(value, 32, seed.candidate_root_sha3);
+    zd_root(value, 0x55); zcl_hex_encode(value, 32, seed.proof_policy_root_sha3);
+    uint8_t input[32]; zd_root(input, 0x56);
+    if (!zd_kind_action(ndb, &job, &seed, VCS_BUILD_ACTION_KIND_TEST_V1, 0, input, &base) ||
+        !zcl_hex_decode_lower(seed.candidate_root_sha3, input, 32) ||
+        !zd_kind_action(ndb, &job, &base, VCS_BUILD_ACTION_KIND_REVIEW_V1, 1, input, &review))
+        return false;
+    memset(request, 0, sizeof(*request));
+    request->request_id = build_fabric_proof_request_id(review.action_id);
+    request->work_kind = VCS_ZCODE_WORK_REVIEW;
+    request->target = VCS_ZCODE_WORK_TARGET_LINUX_X86_64_V3;
+    request->max_cpu_seconds = 60; request->max_memory_bytes = 1024 * 1024;
+    request->max_output_bytes = 1024 * 1024; request->deadline_unix = 1100;
+    if (!zcl_hex_decode_lower(review.task_root_sha3, request->task_root, 32) ||
+        !zcl_hex_decode_lower(review.candidate_root_sha3, request->candidate_root, 32) ||
+        !zcl_hex_decode_lower(review.action_id, request->action_root, 32) ||
+        !zcl_hex_decode_lower(review.input_root_sha3, request->input_root, 32) ||
+        !zcl_hex_decode_lower(review.proof_policy_root_sha3, request->proof_policy_root, 32) ||
+        !zcl_hex_decode_lower(job.toolchain_sha3, request->toolchain_capsule_root, 32)) return false;
+    zd_root(request->context_root, 0x57); char context_hex[65];
+    zcl_hex_encode(request->context_root, 32, context_hex);
+    if (!db_build_action_bind_context(ndb, review.action_id, context_hex) ||
+        !vcs_zcode_work_request_seal(request, requester_secret, requester_key)) return false;
+    uint8_t binding_root[32];
+    if (!zd_reconcile_prepare_result(ndb, dir, &base, worker_secret, worker_key,
+            request, admission, result, binding_root, slot)) return false;
+    return zd_reconcile_write_projection(ndb, dir, &job, &review, binding_root,
+                                          context_hex, worker_key, request, result);
+}
+
+static int test_zd_review_recovery_committed(void)
+{
+    int failures = 0; struct node_db ndb = {0}; char dir[256] = "", path[320];
+    TEST("zcode_dev: committed review reconciles retained slot after restart") {
+        test_make_tmpdir(dir, sizeof(dir), "zcode_dev", "review_reconcile");
+        ASSERT(dir[0] && vcs_object_store_init(dir));
+        ASSERT(snprintf(path, sizeof(path), "%s/node.db", dir) > 0);
+        ASSERT(node_db_open(&ndb, path));
+        struct vcs_zcode_work_request_v1 request;
+        struct vcs_zcode_work_admission_v1 admission;
+        struct vcs_zcode_work_review_result_v1 result; int slot = -1;
+        ASSERT(zd_reconcile_projection_fixture(&ndb, dir, &request, &admission, &result, &slot));
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        uint8_t root[32]; char id[65]; struct db_build_receipt row;
+        ASSERT_EQ(vcs_zcode_work_receipt_id(&result.result.receipt, root), VCS_ZCODE_DEV_OK);
+        zcl_hex_encode(root, 32, id); ASSERT(db_build_receipt_find(&ndb, id, &row));
+        row.signature[0] = row.signature[0] == '0' ? '1' : '0';
+        ASSERT(db_build_receipt_save(&ndb, &row));
+        ASSERT(!boot_review_recovery_reconcile(&ndb, (unsigned)slot));
+        uint64_t peer; int64_t observed; struct vcs_zcode_work_request_v1 q;
+        struct vcs_zcode_work_admission_v1 a; struct vcs_zcode_work_review_result_v1 r;
+        ASSERT_EQ(boot_review_recovery_load(&ndb, (unsigned)slot, &peer, &observed, &q, &a, &r), 1);
+        zcl_hex_encode(result.result.receipt.signature, 64, row.signature);
+        ASSERT(db_build_receipt_save(&ndb, &row));
+        ASSERT(boot_review_recovery_reconcile(&ndb, (unsigned)slot));
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        ASSERT_EQ(boot_review_recovery_load(&ndb, (unsigned)slot, &peer, &observed, &q, &a, &r), 0);
+        ASSERT(db_build_receipt_find(&ndb, id, &row));
+        PASS();
+    } _test_next:;
+    if (ndb.open) node_db_close(&ndb); if (dir[0]) test_rm_rf(dir);
+    return failures;
+}
+
+static int test_zd_review_recovery_terminal(void)
+{
+    int failures = 0; struct node_db ndb = {0}; char dir[256] = "", path[320];
+    TEST("zcode_dev: terminal review archive survives restart and full diagnostics") {
+        test_make_tmpdir(dir, sizeof(dir), "zcode_dev", "review_terminal");
+        ASSERT(dir[0] && vcs_object_store_init(dir));
+        ASSERT(snprintf(path, sizeof(path), "%s/node.db", dir) > 0);
+        ASSERT(node_db_open(&ndb, path));
+        struct vcs_zcode_work_request_v1 request;
+        struct vcs_zcode_work_admission_v1 admission;
+        struct vcs_zcode_work_review_result_v1 result; int slot = -1;
+        ASSERT(zd_reconcile_projection_fixture(&ndb, dir, &request, &admission, &result, &slot));
+        char key[48], action[65];
+        ASSERT(snprintf(key, sizeof(key), "zcode.review.pending.v1.%02u", (unsigned)slot) > 0);
+        uint8_t original[32u + 3u * VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
+        size_t len = 0; bool present = false;
+        ASSERT(node_db_state_read(&ndb, key, original, sizeof(original), &len, &present) && present);
+        ASSERT_EQ(boot_review_recovery_archive_terminal(&ndb, (unsigned)slot), 0);
+        zcl_hex_encode(request.action_root, 32, action);
+        struct db_build_proof_event prior, terminal;
+        ASSERT(db_build_proof_event_latest(&ndb, action, &prior));
+        ASSERT(build_fabric_proof_transition(&ndb, action, "SUPERSEDED", prior.peer_id,
+            prior.request_id, NULL, NULL, prior.deadline_at, prior.elapsed_us, 1004, &terminal).ok);
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        for (unsigned i = 0; i < VCS_ZCODE_WORK_NODE_MAX_RESULTS; i++) {
+            char diagnostic[48];
+            ASSERT(snprintf(diagnostic, sizeof(diagnostic), "zcode.review.terminal.v1.%02u", i) > 0);
+            ASSERT(node_db_state_set(&ndb, diagnostic, "occupied", 8));
+        }
+        ASSERT_EQ(boot_review_recovery_archive_terminal(&ndb, (unsigned)slot), -1);
+        size_t retained = 0;
+        ASSERT(node_db_state_read(&ndb, key, original, sizeof(original), &retained, &present) && present && retained == len);
+        for (unsigned i = 0; i < VCS_ZCODE_WORK_NODE_MAX_RESULTS; i++) {
+            char diagnostic[48];
+            ASSERT(snprintf(diagnostic, sizeof(diagnostic), "zcode.review.terminal.v1.%02u", i) > 0);
+            ASSERT(node_db_state_delete(&ndb, diagnostic));
+        }
+        ASSERT_EQ(boot_review_recovery_archive_terminal(&ndb, (unsigned)slot), 1);
+        node_db_close(&ndb); ASSERT(node_db_open(&ndb, path));
+        ASSERT(node_db_state_read(&ndb, key, original, sizeof(original), &retained, &present) && !present);
+        uint8_t pointer[105], *saved = NULL, event_root[32], receipt[32]; size_t pointer_len = 0, saved_len = 0;
+        ASSERT(node_db_state_read(&ndb, "zcode.review.terminal.v1.00", pointer, sizeof(pointer), &pointer_len, &present));
+        ASSERT(present && pointer_len == sizeof(pointer) && memcmp(pointer, "ZCRTERM1", 8) == 0 && pointer[8] == 1);
+        ASSERT(zcl_hex_decode_lower(terminal.event_root, event_root, 32));
+        ASSERT_EQ(vcs_zcode_work_receipt_id(&result.result.receipt, receipt), VCS_ZCODE_DEV_OK);
+        ASSERT(memcmp(pointer + 41, event_root, 32) == 0 && memcmp(pointer + 73, receipt, 32) == 0);
+        ASSERT_EQ(vcs_object_load_raw_readonly_bounded(dir, pointer + 9, len, &saved, &saved_len), 0);
+        ASSERT(saved_len == len && memcmp(saved, original, len) == 0); free(saved);
+        PASS();
+    } _test_next:;
+    if (ndb.open) node_db_close(&ndb); if (dir[0]) test_rm_rf(dir);
+    return failures;
 }
 
 static bool zd_observe_kind(
@@ -8447,6 +8867,77 @@ static int test_zd_task_index(void)
         ASSERT_STR_EQ(rows[0]->task_root_hex, root_expired_hex);
         search.state = NULL;
 
+        /* A newer candidate must not inherit an older signed objection. */
+        uint8_t stale_proof_wire[VCS_ZCODE_PROOF_SET_WIRE_MAX], stale_proof[32];
+        size_t stale_proof_len = 0;
+        ASSERT_EQ(vcs_zcode_proof_set_serialize(
+            (const uint8_t (*)[32])&build_receipt_root, 1,
+            stale_proof_wire, sizeof(stale_proof_wire), &stale_proof_len),
+            VCS_ZCODE_DEV_OK);
+        ASSERT_EQ(vcs_zcode_proof_set_root(
+            (const uint8_t (*)[32])&build_receipt_root, 1, stale_proof),
+            VCS_ZCODE_DEV_OK);
+        ASSERT(vcs_object_put_addressed(workspace, stale_proof,
+                                         stale_proof_wire, stale_proof_len));
+        uint8_t reviewer_seed[32], reviewer_key[32], reviewer_secret[32];
+        zd_root(reviewer_seed, 0xa3);
+        ed25519_keypair(reviewer_key, reviewer_secret, reviewer_seed);
+        struct vcs_zcode_review_v1 stale_review = {
+            .schema_version = VCS_ZCODE_DEV_VERSION,
+            .verdict = VCS_ZCODE_REVIEW_REQUEST_CHANGES,
+            .sequence = 1, .created_unix = 1240,
+        };
+        memcpy(stale_review.task_root, root_a, 32);
+        memcpy(stale_review.candidate_root, candidate_root, 32);
+        memcpy(stale_review.proof_policy_root, policy_root, 32);
+        memcpy(stale_review.proof_set_root, stale_proof, 32);
+        memcpy(stale_review.reviewer_pubkey, reviewer_key, 32);
+        zd_root(stale_review.findings_root, 0xd0);
+        uint8_t stale_review_wire[VCS_ZCODE_REVIEW_WIRE_BYTES], stale_review_root[32];
+        ASSERT_EQ(vcs_zcode_review_serialize(&stale_review, stale_review_wire), VCS_ZCODE_DEV_OK);
+        ASSERT_EQ(vcs_zcode_review_root(&stale_review, stale_review_root), VCS_ZCODE_DEV_OK);
+        ASSERT(vcs_object_put_addressed(workspace, stale_review_root,
+                                         stale_review_wire, sizeof(stale_review_wire)));
+        struct vcs_zcode_work_receipt_v1 stale_receipt = build_receipt;
+        stale_receipt.work_kind = VCS_ZCODE_WORK_REVIEW;
+        stale_receipt.started_unix = 1235; stale_receipt.finished_unix = 1245;
+        memcpy(stale_receipt.output_root, stale_review_root, 32);
+        memcpy(stale_receipt.evidence_root, stale_proof, 32);
+        uint8_t stale_receipt_root[32];
+        ASSERT(zd_index_store_receipt(workspace, &stale_receipt, 0xa3,
+                                      stale_receipt_root));
+        memset(reviewer_secret, 0, sizeof(reviewer_secret));
+        vcs_zcode_task_index_free(index);
+        index = vcs_zcode_task_index_build(workspace, now);
+        ASSERT(index != NULL);
+        entry_a = vcs_zcode_task_index_find(index, root_a);
+        ASSERT(entry_a != NULL);
+        ASSERT_EQ(entry_a->latest_review_verdict, VCS_ZCODE_REVIEW_REQUEST_CHANGES);
+        ASSERT_EQ(entry_a->review_count, 1u);
+        struct vcs_zcode_candidate_v1 newer_candidate = candidate;
+        newer_candidate.sequence = 2;
+        newer_candidate.created_unix = 1250;
+        zd_root(newer_candidate.patch_root, 0xd1);
+        zd_root(newer_candidate.candidate_source_root, 0xd2);
+        uint8_t newer_root[32];
+        ASSERT(zd_index_store_candidate(workspace, &newer_candidate, newer_root));
+        vcs_zcode_task_index_free(index);
+        index = vcs_zcode_task_index_build(workspace, now);
+        ASSERT(index != NULL);
+        entry_a = vcs_zcode_task_index_find(index, root_a);
+        ASSERT(entry_a != NULL);
+        char newer_hex[65]; zcl_hex_encode(newer_root, 32, newer_hex);
+        ASSERT_STR_EQ(entry_a->latest_candidate_root_hex, newer_hex);
+        ASSERT_EQ(entry_a->latest_review_verdict, 0);
+        ASSERT_EQ(entry_a->review_count, 0u);
+        ASSERT(zd_index_drop_object(workspace, newer_root));
+        ASSERT(zd_index_drop_object(workspace, stale_receipt_root));
+        ASSERT(zd_index_drop_object(workspace, stale_review_root));
+        ASSERT(zd_index_drop_object(workspace, stale_proof));
+        vcs_zcode_task_index_free(index);
+        index = vcs_zcode_task_index_build(workspace, now);
+        ASSERT(index != NULL);
+
         /* The CAS object is the only truth: deleting the candidate wire
          * drops it from the projection; deleting a task wire drops the
          * task. */
@@ -11281,7 +11772,11 @@ int test_zcode_dev_objects(void)
 #endif
     failures += test_zd_receipt();
     failures += test_zd_work_context();
+    failures += test_zd_review_context();
     failures += test_zd_work_swarm();
+    failures += test_zd_review_recovery_restart();
+    failures += test_zd_review_recovery_committed();
+    failures += test_zd_review_recovery_terminal();
     failures += test_zd_observation_mmr();
     failures += test_zd_work_node_duplicate_sessions();
     failures += test_zd_work_node_session_moved();
