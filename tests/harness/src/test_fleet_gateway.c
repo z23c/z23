@@ -757,7 +757,8 @@ static int gw_t_handshake(void)
         const char *const obligations[] = {
             "cursor_token", "idempotency_key",
             "reconcile before retrying", "granted scope",
-            "publication authority", "Omit grant", "Authorization", "caller.sender"
+            "publication authority", "Omit grant", "Authorization", "caller.sender",
+            "closed by sender:", "directive_counts"
         };
         for (size_t i = 0; i < sizeof(obligations) / sizeof(obligations[0]); i++)
             ASSERT(strstr(instructions, obligations[i]) != NULL);
@@ -817,7 +818,12 @@ static int gw_t_handshake(void)
             json_get_str(json_get(json_at(tools, 1), "description"));
         ASSERT(send_description && strstr(send_description,
             "acceptance records delivery intent, not worker execution or completion"));
+        ASSERT(strstr(send_description, "closed by sender:") != NULL);
         const struct json_value *brief = json_at(tools, 0);
+        const char *brief_description =
+            json_get_str(json_get(brief, "description"));
+        ASSERT(brief_description && strstr(brief_description, "directive_counts") != NULL);
+        ASSERT(strstr(brief_description, "directive_queue") != NULL);
         const struct json_value *wiki_schema = json_get(json_at(tools, 4), "inputSchema");
         const struct json_value *wiki_properties = json_get(wiki_schema, "properties");
         const char *const wiki_filters[] = {"topic", "applies_to", "after_slug"};
