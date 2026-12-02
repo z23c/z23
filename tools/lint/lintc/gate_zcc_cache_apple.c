@@ -20,34 +20,8 @@
 
 static const char ap_race_msg[] = "compiled; inputs changed during compilation";
 
-/* Check the compiler itself: relative inputs and outputs, including dependencies,
- * must be reproducible when the logical working directory is prefix-mapped. */
-static int ap_prefix_map(void)
+static int ap_prefix_compile(char *const *compiler, size_t count)
 {
-    char command[ZC_PATH];
-    const char *cc = env_or("CC", "clang");
-    if (strlen(cc) >= sizeof command) {
-        zc_fail("Apple prefix-map compiler command is too long");
-        return 1;
-    }
-    memcpy(command, cc, strlen(cc) + 1);
-    char *compiler[LINT_CC_MAX_ARGS];
-    size_t count = 0;
-    if (lint_parse_compiler_argv(command, compiler, &count)) {
-        zc_fail("Apple prefix-map compiler command is unsupported");
-        return 1;
-    }
-    static const char src[] = "#include \"probe.h\"\n"
-        "const char *apple_probe_file(void) { return __FILE__; }\n"
-        "int apple_probe_value(void) { return APPLE_PROBE_VALUE; }\n";
-    for (int i = 0; i < 2; i++) {
-        char suffix = i ? 'b' : 'a';
-        if (zc_put(zcf("apple-map.%c/probe.c", suffix), src) ||
-            zc_put(zcf("apple-map.%c/probe.h", suffix), "#define APPLE_PROBE_VALUE 23\n"))
-            return 1;
-    }
-    if (symlink(zcw("apple-map.a"), zcw("apple-map.alias")) != 0)
-        return 1;
     for (int i = 0; i < 2; i++) {
         const char *dir = zcw(i ? "apple-map.b" : "apple-map.alias");
         const char *const env[] = { zcf("PWD=%s", dir), "ZCC_DISABLE=1",
@@ -79,6 +53,39 @@ static int ap_prefix_map(void)
                 lct_file_has(dep, "probe.c") && lct_file_has(dep, "probe.h"),
                 "Apple prefix-map dependency missing target, source or header");
     }
+    return 0;
+}
+
+/* Check the compiler itself: relative inputs and outputs, including dependencies,
+ * must be reproducible when the logical working directory is prefix-mapped. */
+static int ap_prefix_map(void)
+{
+    char command[ZC_PATH];
+    const char *cc = env_or("CC", "clang");
+    if (strlen(cc) >= sizeof command) {
+        zc_fail("Apple prefix-map compiler command is too long");
+        return 1;
+    }
+    memcpy(command, cc, strlen(cc) + 1);
+    char *compiler[LINT_CC_MAX_ARGS];
+    size_t count = 0;
+    if (lint_parse_compiler_argv(command, compiler, &count)) {
+        zc_fail("Apple prefix-map compiler command is unsupported");
+        return 1;
+    }
+    static const char src[] = "#include \"probe.h\"\n"
+        "const char *apple_probe_file(void) { return __FILE__; }\n"
+        "int apple_probe_value(void) { return APPLE_PROBE_VALUE; }\n";
+    for (int i = 0; i < 2; i++) {
+        char suffix = i ? 'b' : 'a';
+        if (zc_put(zcf("apple-map.%c/probe.c", suffix), src) ||
+            zc_put(zcf("apple-map.%c/probe.h", suffix), "#define APPLE_PROBE_VALUE 23\n"))
+            return 1;
+    }
+    if (symlink(zcw("apple-map.a"), zcw("apple-map.alias")) != 0)
+        return 1;
+    if (ap_prefix_compile(compiler, count))
+        return 1;
     zc_want(zc_same(zcw("apple-map.a/probe.o"), zcw("apple-map.b/probe.o")),
             "Apple prefix-map direct objects differ across logical directories");
     zc_want(zc_same(zcw("apple-map.a/probe.d"), zcw("apple-map.b/probe.d")),
