@@ -337,6 +337,9 @@ static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
     if (e == ZW_OK && v.type == JSON_OBJ) {
         out->info.connections = zw_geti(&v, "connections", 0);
         out->info.version = zw_geti(&v, "version", 0);
+        const struct json_value *until = json_get(&v, "unlocked_until");
+        out->info.reports_encryption = until != NULL;
+        out->info.unlocked_until = until && until->type == JSON_INT ? until->val.i : 0;
     }
     json_free(&v);
     json_init(&v);

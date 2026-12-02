@@ -41,7 +41,7 @@ bool zw_receive_owner_mode(const struct zw_options *o)
 static bool receive_wallet_ready(const struct zw_model *m)
 {
     return m->have_wallet && m->wallet.known && !m->wallet_cached && !m->wallet.locked &&
-           !m->rcv.creating;
+           !zw_beta15_locked(m, m->now_s) && !m->rcv.creating;
 }
 
 bool zw_receive_can_issue(const struct zw_model *m)

@@ -203,7 +203,7 @@ struct zw_chain {
     bool provisional, ibd, reports_genesis;
 };
 struct zw_net { int64_t connections, inbound, outbound, version; char subversion[64]; };
-struct zw_info { int64_t connections, version, solps; bool has_solps; };
+struct zw_info { int64_t connections, version, solps, unlocked_until; bool has_solps, reports_encryption; };
 enum zw_ownership_coverage { ZW_OWNERSHIP_UNKNOWN, ZW_OWNERSHIP_UNOBSERVED, ZW_OWNERSHIP_OBSERVED };
 struct zw_wallet {
     int64_t spendable, pending, publicf, immature, total, scanned, behind;
@@ -371,6 +371,7 @@ const char *zw_ironwood_network_name(const struct zw_model *m);
 uint64_t zw_structure_key(const struct zw_model *m, size_t screen);
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap);
 enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s);
+bool zw_beta15_locked(const struct zw_model *m, int64_t now_s);
 bool zw_model_synced(const struct zw_model *m, int64_t now_s);
 const char *zw_node_kind(const struct zw_model *m); /* "zclassicd" or "Z23" */
 void zw_node_line(const struct zw_model *m, char *buf, size_t cap);

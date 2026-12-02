@@ -54,7 +54,7 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
         return "An Ironwood private receive address is unavailable in this wallet.";
     if (zw_receive_chain_index(m) < 0) return "Waiting for a supported wallet network.";
     if (m->rcv.creating) return "Creating your private receive address.";
-    if (m->rcv.create_failed && m->rcv.create_locked) return "Your node reports that the wallet is locked.";
+    if (zw_beta15_locked(m, m->now_s) || (m->rcv.create_failed && m->rcv.create_locked)) return "Your node reports that the wallet is locked.";
     if (m->rcv.create_failed) return "Could not confirm address creation. Check your wallet and try again.";
     if (addr) return "Share this private address. A payment to it does not reveal your other funds.";
     if (m->rcv.selected[0]) return "Checking that this wallet owns the selected private address.";

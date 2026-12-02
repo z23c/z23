@@ -291,6 +291,14 @@ static const char k_still_sending[] =
  * coinbase cannot pay from the Send page (beta13's own message). */
 /* A reason the page may not start a payment now, opened as a box; false
  * when it may. */
+static bool beta15_lock_refused(struct zw_send *s, const struct zw_send_env *env)
+{
+    if (!zw_beta15_locked(env->m, env->now_s)) return false;
+    open_dlg(s, ZW_DLG_INFO, "Wallet locked", "Unlock the wallet in zclassicd, then refresh this window before sending.");
+    gui_ui_focus(env->ui, "se_ok");
+    return true;
+}
+
 static bool review_refused(struct zw_send *s, const struct zw_send_env *env)
 {
     if (s->pend.active && s->pend.finished) { /* never a fresh send while a payment's outcome is unknown */
@@ -299,6 +307,7 @@ static bool review_refused(struct zw_send *s, const struct zw_send_env *env)
     }
     if (s->pend.active) open_dlg(s, ZW_DLG_INFO, "A payment is still being sent", k_still_sending);
     else if (env->m->conn != ZW_CONN_ONLINE) open_dlg(s, ZW_DLG_INFO, "Not connected yet", k_not_connected);
+    else if (beta15_lock_refused(s, env)) return true;
     else if (s->locked_out) open_dlg(s, ZW_DLG_INFO, "Another wallet window is open", k_locked_out);
     else if (!s->form.from[0])
         open_dlg(s, ZW_DLG_INFO, "Nothing to send from yet",
@@ -433,7 +442,7 @@ static void commit(struct zw_send *s, const struct zw_send_env *env, struct zw_s
     if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return; }
     close_dlg(s); /* first: a repeated activation finds no confirm dialog */
     s->review_bound = false;
-    if (!commit_allowed(s)) { memset(&s->pending, 0, sizeof(s->pending)); return; }
+    if (beta15_lock_refused(s, env) || !commit_allowed(s)) { memset(&s->pending, 0, sizeof(s->pending)); return; }
     char key[ZW_SEND_KEY_MAX];
     char *keyed = zcl_malloc(PARAMS_CAP, "zw_send_params"), *plain = zcl_malloc(PARAMS_CAP, "zw_send_params");
     bool built = keyed && plain && zw_flow_new_key(key) && zw_send_params(&s->pending, key, keyed, PARAMS_CAP) &&

@@ -295,6 +295,13 @@ enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s)
     return chain_sync_progress(m, now_s);
 }
 
+/* beta15 omits unlocked_until for unencrypted wallets and reports zero when locked. */
+bool zw_beta15_locked(const struct zw_model *m, int64_t now_s)
+{
+    return m->profile == ZW_PROFILE_ZCLASSICD && m->have_info && m->info.reports_encryption &&
+           (m->info.unlocked_until <= 0 || m->info.unlocked_until <= now_s);
+}
+
 bool zw_model_synced(const struct zw_model *m, int64_t now_s)
 {
     enum zw_sync s = zw_sync_classify(m, now_s);

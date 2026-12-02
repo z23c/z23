@@ -1601,6 +1601,30 @@ static void sv_store(void)
           !strncmp(a, "d/send_pending_", 15));
 }
 
+static void page_beta15_lock(void)
+{
+    struct page p;
+    if (!page_up(&p, "send_success", true, 1.0f)) { CHECK("locked wallet page up", false); page_down(&p); return; }
+    type(&p, "s_addr1", Z1);
+    type(&p, "s_amt1", "1.5");
+    p.n.m.have_info = true;
+    p.n.m.info.reports_encryption = true;
+    p.n.m.info.unlocked_until = 0;
+    act(&p, "send.review", NULL);
+    CHECK("locked beta15 wallet explains the refusal before review",
+          !strcmp(zw_send_dialog_title(p.s), "Wallet locked") && !p.s->runner && sends_of(&p) == 0);
+    act(&p, "send.close", NULL);
+    p.n.m.info.unlocked_until = p.env.now_s + 1;
+    act(&p, "send.review", NULL);
+    CHECK("beta15 temporary unlock permits review", p.s->dlg == ZW_DLG_CONFIRM);
+    p.env.now_s++;
+    act(&p, "send.confirm.go", NULL);
+    CHECK("unlock expiry during review refuses submission without creating a payment record",
+          !strcmp(zw_send_dialog_title(p.s), "Wallet locked") && !p.s->pend.active &&
+          !p.s->runner && sends_of(&p) == 0);
+    page_down(&p);
+}
+
 static void sv_page_flow(void)
 {
     struct page p;
@@ -2250,6 +2274,7 @@ int test_z23wallet_send(void)
     sv_runner_cases();
     sv_runner_in_progress(&fast);
     sv_runner_executing();
+    page_beta15_lock();
     sv_page_flow();
     page_activity_reply();
     page_review_handover();
