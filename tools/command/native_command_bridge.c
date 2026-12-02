@@ -162,7 +162,6 @@ static bool bridge_build_args(const char *path,
         json_set_object(out);
         const struct json_value *height = json_get(input, "height");
         const struct json_value *hash = json_get(input, "hash");
-        const struct json_value *verbosity = json_get(input, "verbosity");
         if (hash && !json_is_null(hash)) {
             if (!json_push_kv_str(out, "block_id", json_get_str(hash))) {
                 json_free(out);
@@ -177,8 +176,11 @@ static bool bridge_build_args(const char *path,
                 return false;
             }
         }
-        if (verbosity && !json_is_null(verbosity)) {
-            if (!json_push_kv_int(out, "verbosity", json_get_int(verbosity))) {
+        const char *page_keys[] = {"verbosity", "raw_offset", "raw_bytes"};
+        for (size_t i = 0; i < sizeof(page_keys) / sizeof(page_keys[0]); ++i) {
+            const struct json_value *value = json_get(input, page_keys[i]);
+            if (value && !json_is_null(value) &&
+                !json_push_kv_int(out, page_keys[i], json_get_int(value))) {
                 json_free(out);
                 return false;
             }

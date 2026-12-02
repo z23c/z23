@@ -111,8 +111,29 @@ static bool rawtx_is_hex(const char *full_hex, size_t hex_len)
     return is_hex;
 }
 
-static char *rawtx_wrap_page(char *out, const char *txid, int64_t raw_offset,
-                              int64_t raw_bytes, struct zcl_native_body_err *err)
+struct native_raw_page_type {
+    const char *schema, *identity_key, *label;
+};
+static const struct native_raw_page_type k_raw_transaction = {
+    "zcl.raw_transaction.v1", "txid", "transaction"};
+static const struct native_raw_page_type k_raw_block = {
+    "zcl.raw_block.v1", "hash", "block"};
+
+static bool native_raw_page_valid(int64_t offset, int64_t bytes,
+                                  struct zcl_native_body_err *err)
+{
+    if (offset >= 0 && bytes >= 1 && bytes <= 1024) return true;
+    err->status = ZCL_NATIVE_BODY_INVALID;
+    snprintf(err->message, sizeof(err->message),
+             "raw_offset must be nonnegative and raw_bytes must be 1..1024");
+    LOG_WARN("native.chain", "invalid raw page offset=%lld bytes=%lld",
+             (long long)offset, (long long)bytes);
+    return false;
+}
+
+static char *native_raw_wrap_page(char *out, const char *identity,
+    const struct native_raw_page_type *type, int64_t raw_offset,
+    int64_t raw_bytes, struct zcl_native_body_err *err)
 {
     struct json_value raw;
     json_init(&raw);
@@ -127,19 +148,19 @@ static char *rawtx_wrap_page(char *out, const char *txid, int64_t raw_offset,
             return out;
         }
         size_t total_bytes = hex_len / 2;
-        size_t offset = (size_t)raw_offset;
-        if (offset > total_bytes) {
+        if ((uint64_t)raw_offset > total_bytes) {
             json_free(&raw);
             free(out);
             err->status = ZCL_NATIVE_BODY_INVALID;
             snprintf(err->message, sizeof(err->message),
-                     "raw transaction page is outside the %zu-byte transaction",
-                     total_bytes);
+                     "raw %s page is outside the %zu-byte %s",
+                     type->label, total_bytes, type->label);
             LOG_NULL("native.chain",
-                     "raw transaction page invalid offset=%zu total=%zu",
-                     offset, total_bytes);
+                     "raw %s page invalid offset=%lld total=%zu",
+                     type->label, (long long)raw_offset, total_bytes);
             return NULL;
         }
+        size_t offset = (size_t)raw_offset;
         size_t chunk_bytes = (size_t)raw_bytes;
         if (chunk_bytes > total_bytes - offset)
             chunk_bytes = total_bytes - offset;
@@ -151,8 +172,8 @@ static char *rawtx_wrap_page(char *out, const char *txid, int64_t raw_offset,
         json_init(&wrapped);
         json_set_object(&wrapped);
         (void)json_push_kv_str(&wrapped, "schema",
-                               "zcl.raw_transaction.v1");
-        (void)json_push_kv_str(&wrapped, "txid", txid ? txid : "");
+                               type->schema);
+        (void)json_push_kv_str(&wrapped, type->identity_key, identity ? identity : "");
         (void)json_push_kv_str(&wrapped, "encoding", "hex");
         (void)json_push_kv_int(&wrapped, "offset_bytes", (int64_t)offset);
         (void)json_push_kv_int(&wrapped, "chunk_bytes",
@@ -166,7 +187,7 @@ static char *rawtx_wrap_page(char *out, const char *txid, int64_t raw_offset,
                                    (int64_t)(offset + chunk_bytes));
         (void)json_push_kv_str(&wrapped, "raw_hex", chunk_hex);
         size_t need = json_write(&wrapped, NULL, 0);
-        char *typed = zcl_malloc(need + 1, "native raw transaction");
+        char *typed = zcl_malloc(need + 1, "native raw hex page");
         if (typed)
             (void)json_write(&wrapped, typed, need + 1);
         json_free(&wrapped);
@@ -175,10 +196,10 @@ static char *rawtx_wrap_page(char *out, const char *txid, int64_t raw_offset,
         if (!typed) {
             err->status = ZCL_NATIVE_BODY_INTERNAL;
             snprintf(err->message, sizeof(err->message),
-                     "could not serialize raw transaction result");
+                     "could not serialize raw %s result", type->label);
             LOG_NULL("native.chain",
-                     "raw transaction wrap alloc failed (%zu bytes)",
-                     need + 1);
+                     "raw %s wrap alloc failed (%zu bytes)",
+                     type->label, need + 1);
         }
         return typed;
     }
@@ -196,15 +217,8 @@ char *zcl_native_getrawtransaction_body(const struct json_value *args,
         : 1;
     int64_t raw_offset = json_get_int_or(args, "raw_offset", 0);
     int64_t raw_bytes = json_get_int_or(args, "raw_bytes", 1024);
-    if (verbosity == 0 &&
-        (raw_offset < 0 || raw_bytes < 1 || raw_bytes > 1024)) {
-        err->status = ZCL_NATIVE_BODY_INVALID;
-        snprintf(err->message, sizeof(err->message),
-                 "raw_offset must be nonnegative and raw_bytes must be 1..1024");
-        LOG_NULL("native.chain",
-                 "invalid raw transaction page offset=%lld bytes=%lld",
-                 (long long)raw_offset, (long long)raw_bytes);
-    }
+    if (verbosity == 0 && !native_raw_page_valid(raw_offset, raw_bytes, err))
+        return NULL;
     if (err->status != ZCL_NATIVE_BODY_OK)
         return NULL;
     struct rpc_arg_builder p;
@@ -228,7 +242,7 @@ char *zcl_native_getrawtransaction_body(const struct json_value *args,
      * in an explicit typed shape instead of letting the bridge mistake the
      * string for a legacy RPC error (and truncate it into an error message). */
     return verbosity == 0
-        ? rawtx_wrap_page(out, txid, raw_offset, raw_bytes, err)
+        ? native_raw_wrap_page(out, txid, &k_raw_transaction, raw_offset, raw_bytes, err)
         : rawtx_state_first(out, err);
 }
 
@@ -261,6 +275,10 @@ char *zcl_native_getblock_body(const struct json_value *args,
 {
     const char *id_str = json_get_str(json_get(args, "block_id"));
     int verbosity = (int)json_get_int_or(args, "verbosity", 1);
+    int64_t raw_offset = json_get_int_or(args, "raw_offset", 0);
+    int64_t raw_bytes = json_get_int_or(args, "raw_bytes", 1024);
+    if (verbosity == 0 && !native_raw_page_valid(raw_offset, raw_bytes, err))
+        return NULL;
 
     bool is_num = id_str && id_str[0];
     for (const char *c = id_str; is_num && *c; c++)
@@ -288,7 +306,9 @@ char *zcl_native_getblock_body(const struct json_value *args,
         native_body_set_rpc_error(err, "getblock", ctx);
         LOG_NULL("native.chain", "%s failed: %s", "getblock", ctx);
     }
-    return out;
+    return verbosity == 0
+        ? native_raw_wrap_page(out, hash_str, &k_raw_block, raw_offset, raw_bytes, err)
+        : out;
 }
 
 char *zcl_native_utxo_audit_body(const struct json_value *args,

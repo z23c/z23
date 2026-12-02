@@ -141,9 +141,12 @@ ZCL_COMMAND_READY_READ(
     "Get one block by height or hash",
     "One full block record (header, transactions) resolved from the "
     "local block index at call time by height or hash; heights are in "
-    "blocks, absent below the node's synced range.", 0,
+    "blocks, absent below the node's synced range. With verbosity=0, returns "
+    "a typed raw_hex byte page: raw_offset starts at 0 and raw_bytes is "
+    "1..1024 (default 1024); continue by the returned hash and next_offset.", 0,
     "block,get,height,hash",
-    "zcl.core_block_get.input.v1", "zcl.block.v1", "height,hash,verbosity",
+    "zcl.core_block_get.input.v1", "zcl.block.v1",
+    "height,hash,verbosity,raw_offset,raw_bytes",
     "height", "z23 core chain block get --height=478544",
     ZCL_COMMAND_LAYER_CORE, ZCL_COMMAND_SCOPE_NODE, ZCL_COMMAND_AUTH_PUBLIC,
     ZCL_COMMAND_LATENCY_FAST, ZCL_COMMAND_COST_LOW,

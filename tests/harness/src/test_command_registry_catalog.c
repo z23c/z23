@@ -2179,6 +2179,161 @@ static char *raw_transaction_string_mock(const char *method,
     return NULL;
 }
 
+#define RAW_BLOCK_HASH "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+enum { RAW_BLOCK_TEST_BYTES = 2305 };
+static char g_raw_block_hex_json[RAW_BLOCK_TEST_BYTES * 2 + 3];
+
+static char *raw_block_page_mock(const char *method, const char *params)
+{
+    if (!method || !params) return NULL;
+    if (strcmp(method, "getblockhash") == 0)
+        return strdup("\"" RAW_BLOCK_HASH "\"");
+    if (strcmp(method, "getblock") != 0) return NULL;
+    if (strstr(params, "bbbbbbbbbbbbbbbb")) return strdup("\"Block not found\"");
+    if (strstr(params, "cccccccccccccccc")) return NULL;
+    if (strstr(params, ",0]")) return strdup(g_raw_block_hex_json);
+    return strdup("{\"hash\":\"" RAW_BLOCK_HASH "\",\"height\":3339420,\"tx\":[]}");
+}
+
+static void raw_block_page_fixture(void)
+{
+    static const char digits[] = "0123456789abcdef";
+    g_raw_block_hex_json[0] = '"';
+    for (size_t i = 0; i < RAW_BLOCK_TEST_BYTES; ++i) {
+        unsigned byte = (unsigned)(i * 37 + i / 256) & 255u;
+        g_raw_block_hex_json[i * 2 + 1] = digits[byte >> 4];
+        g_raw_block_hex_json[i * 2 + 2] = digits[byte & 15u];
+    }
+    g_raw_block_hex_json[RAW_BLOCK_TEST_BYTES * 2 + 1] = '"';
+    g_raw_block_hex_json[RAW_BLOCK_TEST_BYTES * 2 + 2] = 0;
+    node_rpc_client_set_test_hook(raw_block_page_mock);
+}
+
+static bool raw_block_page_exec(const char *args, struct json_value *doc,
+                                 enum zcl_command_exit *code)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const struct zcl_command_spec *spec = find_spec(reg, "core.chain.block.get");
+    if (!spec) return false;
+    struct zcl_command_context ctx = {.registry = reg,
+        .granted_capabilities = ~(uint64_t)0, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
+    struct json_value input; json_init(&input);
+    if (!json_read(&input, args, strlen(args))) {
+        json_free(&input);
+        return false;
+    }
+    char out[ZCL_COMMAND_RESULT_BUDGET + 1];
+    size_t n = zcl_command_registry_execute_json(reg, spec, &ctx, &input, false,
+        spec->path, "normal", 0, 0, NULL, out, sizeof(out), code);
+    json_free(&input); json_free(doc); json_init(doc);
+    return n > 0 && json_read(doc, out, strlen(out));
+}
+
+static int test_raw_block_pages_reconstruct(void)
+{
+    int failures = 0; struct json_value doc; json_init(&doc);
+    TEST("raw block registry pages preserve byte offsets and reconstruct all hex") {
+        raw_block_page_fixture();
+        enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+        ASSERT(raw_block_page_exec("{\"height\":3339420,\"verbosity\":0}", &doc, &code));
+        ASSERT_EQ(code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *data = json_get(&doc, "data");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "schema")), "zcl.raw_block.v1");
+        ASSERT_STR_EQ(json_get_str(json_get(data, "hash")), RAW_BLOCK_HASH);
+        ASSERT_STR_EQ(json_get_str(json_get(data, "encoding")), "hex");
+        ASSERT_EQ(json_get_int(json_get(data, "chunk_bytes")), 1024);
+        ASSERT_EQ(json_get_int(json_get(data, "total_bytes")), RAW_BLOCK_TEST_BYTES);
+        char reconstructed[RAW_BLOCK_TEST_BYTES * 2 + 1] = {0};
+        for (size_t offset = 0; offset < RAW_BLOCK_TEST_BYTES;) {
+            char args[256];
+            (void)snprintf(args, sizeof(args), "{\"hash\":\"%s\",\"verbosity\":0,"
+                "\"raw_offset\":%zu,\"raw_bytes\":257}", RAW_BLOCK_HASH, offset);
+            ASSERT(raw_block_page_exec(args, &doc, &code));
+            ASSERT_EQ(code, ZCL_COMMAND_EXIT_OK);
+            data = json_get(&doc, "data");
+            size_t chunk = RAW_BLOCK_TEST_BYTES - offset;
+            if (chunk > 257) chunk = 257;
+            ASSERT_EQ(json_get_int(json_get(data, "offset_bytes")), (int64_t)offset);
+            ASSERT_EQ(json_get_int(json_get(data, "chunk_bytes")), (int64_t)chunk);
+            const char *hex = json_get_str(json_get(data, "raw_hex"));
+            ASSERT(hex != NULL);
+            ASSERT_EQ(strlen(hex), chunk * 2);
+            memcpy(reconstructed + offset * 2, hex, chunk * 2);
+            offset += chunk;
+            ASSERT_EQ(json_get_bool(json_get(data, "complete")), offset == RAW_BLOCK_TEST_BYTES);
+            if (offset < RAW_BLOCK_TEST_BYTES)
+                ASSERT_EQ(json_get_int(json_get(data, "next_offset")), (int64_t)offset);
+        }
+        ASSERT_EQ(memcmp(reconstructed, g_raw_block_hex_json + 1,
+                         RAW_BLOCK_TEST_BYTES * 2), 0);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL); json_free(&doc);
+    return failures;
+}
+
+static int test_raw_block_page_ranges(void)
+{
+    int failures = 0; struct json_value doc; json_init(&doc);
+    TEST("raw block registry refuses invalid ranges and defines the empty final page") {
+        static const char *invalid[] = {"\"raw_offset\":-1", "\"raw_offset\":2306",
+            "\"raw_offset\":4294967296", "\"raw_offset\":0.5", "\"raw_bytes\":0",
+            "\"raw_bytes\":1025", "\"raw_bytes\":\"1\""};
+        raw_block_page_fixture();
+        enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+            char args[256];
+            (void)snprintf(args, sizeof(args), "{\"hash\":\"%s\",\"verbosity\":0,%s}",
+                           RAW_BLOCK_HASH, invalid[i]);
+            ASSERT(raw_block_page_exec(args, &doc, &code));
+            ASSERT_EQ(code, ZCL_COMMAND_EXIT_INVALID);
+        }
+        ASSERT(raw_block_page_exec("{\"hash\":\"" RAW_BLOCK_HASH "\",\"verbosity\":0,"
+                                  "\"raw_offset\":2305}", &doc, &code));
+        ASSERT_EQ(code, ZCL_COMMAND_EXIT_OK);
+        const struct json_value *data = json_get(&doc, "data");
+        ASSERT_EQ(json_get_int(json_get(data, "chunk_bytes")), 0);
+        ASSERT(json_get_bool(json_get(data, "complete")));
+        ASSERT_STR_EQ(json_get_str(json_get(data, "raw_hex")), "");
+        ASSERT(json_get(data, "next_offset") == NULL);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL); json_free(&doc);
+    return failures;
+}
+
+static int test_raw_block_existing_replies(void)
+{
+    int failures = 0; struct json_value doc; json_init(&doc);
+    TEST("raw block registry retains verbose objects and nonhex RPC errors") {
+        raw_block_page_fixture();
+        enum zcl_command_exit code = ZCL_COMMAND_EXIT_INTERNAL;
+        ASSERT(raw_block_page_exec("{\"hash\":\"" RAW_BLOCK_HASH "\",\"verbosity\":1}",
+                                  &doc, &code));
+        ASSERT_EQ(code, ZCL_COMMAND_EXIT_OK);
+        ASSERT_EQ(json_get_int(json_get(json_get(&doc, "data"), "height")), 3339420);
+        ASSERT(raw_block_page_exec("{\"hash\":\"" RAW_BLOCK_HASH "\"}", &doc, &code));
+        ASSERT_EQ(code, ZCL_COMMAND_EXIT_OK);
+        ASSERT_EQ(json_get_int(json_get(json_get(&doc, "data"), "height")), 3339420);
+        ASSERT(raw_block_page_exec("{\"hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"verbosity\":0}", &doc, &code));
+        ASSERT_EQ(code, ZCL_COMMAND_EXIT_FAILED);
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&doc, "error"), "code")), "TOOL_ERROR");
+        ASSERT_STR_EQ(json_get_str(json_get(json_get(&doc, "error"), "message")), "Block not found");
+        ASSERT(raw_block_page_exec("{\"hash\":\"cccccccccccccccccccccccccccccccc"
+            "cccccccccccccccccccccccccccccccc\",\"verbosity\":0}", &doc, &code));
+        ASSERT_EQ(code, ZCL_COMMAND_EXIT_TRANSIENT);
+        ASSERT_STR_EQ(json_get_str(json_get(&doc, "status")), "blocked");
+        const struct json_value *error = json_get(&doc, "error");
+        ASSERT_STR_EQ(json_get_str(json_get(error, "code")), "TOOL_ERROR");
+        ASSERT(json_get_bool(json_get(error, "retryable")));
+        ASSERT(strstr(json_get_str(json_get(error, "message")), "RPC getblock failed:") != NULL);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL); json_free(&doc);
+    return failures;
+}
+
 static int test_raw_transaction_string_is_typed(void)
 {
     int failures = 0;
@@ -8649,6 +8804,9 @@ int test_command_registry_catalog(void)
     failures += test_raw_transaction_string_is_typed();
     failures += test_raw_transaction_verbose_bool();
     failures += test_raw_transaction_error_string();
+    failures += test_raw_block_pages_reconstruct();
+    failures += test_raw_block_page_ranges();
+    failures += test_raw_block_existing_replies();
     failures += test_bridge_rpc_success_shapes_fail_closed();
     failures += test_ballot_full_round_bridge();
     failures += test_ops_health_body_fails_closed();
