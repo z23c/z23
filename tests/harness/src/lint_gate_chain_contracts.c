@@ -553,24 +553,24 @@ int t_block_index_flat_atomic_save_contract(void)
         /* The atomic publish (tmp, sync, single rename) lives in the shared
          * embedded writer. The sync is pinned by its portable spelling
          * platform_file_sync() (fsync(fd), or _commit(fd) on Windows); the
-         * flush must sit strictly between the fopen and the publishing
-         * platform replace. */
+         * flush must sit strictly between opening the temporary file and the
+         * publishing platform replace. */
         ASSERT(repo_path(path, sizeof(path),
                          "engine/modules/storage/src/sha3_sidecar_io.c") == 0);
         ASSERT(read_entire_file(path, &buf) == 0);
         char *fn        = strstr(buf, "ssio_write_embedded(");
         ASSERT(fn != NULL);
-        char *open_tmp  = strstr(fn, "fopen(tmp_path, \"wb\")");
+        char *open_tmp  = strstr(fn, "ssio_open_output(tmp_path)");
         char *sync_check = strstr(fn, "if (fd < 0 || platform_file_sync(fd) != 0)");
         char *close_check = strstr(fn, "if (fclose(f) != 0)");
         char *replace_tmp = strstr(fn, "platform_path_replace(tmp_path, body_path)");
-        char *unlink_err = strstr(fn, "unlink(tmp_path)");
+        ASSERT(replace_tmp != NULL);
+        char *unlink_err = strstr(replace_tmp, "platform_private_file_unlink_missing_ok(tmp_path)");
         char *parent_check = strstr(fn, "if (!platform_private_parent_flush(datadir))");
         char *success = strstr(fn, "return ZCL_OK;");
         ASSERT(open_tmp != NULL);
         ASSERT(sync_check != NULL);
         ASSERT(close_check != NULL);
-        ASSERT(replace_tmp != NULL);
         ASSERT(unlink_err != NULL);
         ASSERT(parent_check != NULL);
         ASSERT(success != NULL);
