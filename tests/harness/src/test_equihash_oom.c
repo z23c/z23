@@ -723,6 +723,11 @@ static int eho_caller_verdicts(void)
 
 static volatile size_t g_eho_impossible_size = SIZE_MAX / 2;
 
+/* A pointer kept observable. clang -O2+ elides an allocation whose result is
+ * only null-checked, together with that check's side effects, so a case that
+ * must observe a real NULL return stores the pointer here first. */
+static void *volatile g_eho_observed;
+
 static void *eho_count_on_worker(void *arg)
 {
     uint64_t before = zcl_alloc_failure_count();
@@ -756,9 +761,11 @@ static int eho_failure_count_contract(void)
               ok_block && zcl_alloc_failure_count() == before);
 
     void *p = zcl_malloc(g_eho_impossible_size, "eho_impossible");
+    g_eho_observed = p;
     EHO_CHECK("zcl_malloc NULL counts one",
               !p && zcl_alloc_failure_count() == before + 1);
     p = zcl_calloc(g_eho_impossible_size, 4, "eho_impossible");
+    g_eho_observed = p;
     EHO_CHECK("zcl_calloc NULL counts one",
               !p && zcl_alloc_failure_count() == before + 2);
     p = zcl_realloc(ok_block, g_eho_impossible_size, "eho_impossible");
