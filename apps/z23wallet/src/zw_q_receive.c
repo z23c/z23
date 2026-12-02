@@ -117,6 +117,21 @@ bool zw_receive_apply_roster(struct zw_receive *r, struct zw_result *result, int
     return changed;
 }
 
+static enum zw_err record_address(struct zw_result *out, const struct json_value *item, int required_network)
+{
+    const char *addr = json_get_str(item);
+    int network = zw_receive_address_index(addr);
+    if (required_network >= 0 && network != required_network && zw_addr_check(addr) != ZW_AT_SPROUT)
+        return ZW_ERR_BAD_REPLY;
+    if (network >= 0) {
+        if (required_network < 0)
+            snprintf(out->receive_roster[out->receive_count++], sizeof(*out->receive_roster), "%s", addr);
+        if (!out->receive_addresses[network][0])
+            snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[network]), "%s", addr);
+    }
+    return ZW_OK;
+}
+
 static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct zw_result *out)
 {
     struct json_value v;
@@ -129,19 +144,8 @@ static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct z
         if (!out->receive_roster) e = ZW_ERR_NOMEM;
     }
     out->receive_count = 0;
-    for (size_t i = 0; e == ZW_OK && i < json_size(&v); i++) {
-        const struct json_value *item = json_at(&v, i);
-        const char *addr = item && item->type == JSON_STR ? json_get_str(item) : NULL;
-        int network = zw_receive_address_index(addr);
-        if (required_network >= 0 && network != required_network && zw_addr_check(addr) != ZW_AT_SPROUT) {
-            e = ZW_ERR_BAD_REPLY;
-            break;
-        }
-        if (network >= 0 && required_network < 0 && out->receive_roster)
-            snprintf(out->receive_roster[out->receive_count++], sizeof(*out->receive_roster), "%s", addr);
-        if (network >= 0 && !out->receive_addresses[network][0])
-            snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[network]), "%s", addr);
-    }
+    for (size_t i = 0; e == ZW_OK && i < json_size(&v); i++)
+        e = record_address(out, json_at(&v, i), required_network);
     if (out->receive_count > 1)
         qsort(out->receive_roster, out->receive_count, sizeof(*out->receive_roster), compare_address);
     json_free(&v);
