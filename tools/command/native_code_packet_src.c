@@ -9,7 +9,7 @@
 
 #include "command/native_code_packet_priv.h"
 
-#include "base/safe_alloc.h"
+#include "base/frame.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -19,10 +19,13 @@
 
 /* ── growable text ──────────────────────────────────────────────────────── */
 
-void pk_sb_free(struct pk_sb *sb)
+/* The text is frame-owned: a reset hands nothing back (the frame collects
+ * every block) and keeps the frame, so a rebuilt excerpt or document works. */
+void pk_sb_reset(struct pk_sb *sb)
 {
-    free(sb->p);
-    memset(sb, 0, sizeof(*sb));
+    sb->p = NULL;
+    sb->len = sb->cap = 0;
+    sb->over = false;
 }
 
 static bool pk_sb_reserve(struct pk_sb *sb, size_t extra)
@@ -36,7 +39,7 @@ static bool pk_sb_reserve(struct pk_sb *sb, size_t extra)
     size_t want = sb->cap ? sb->cap : 1024;
     while (want < sb->len + extra + 1)
         want *= 2;
-    char *np = zcl_realloc(sb->p, want, "code_packet_text");
+    char *np = zcl_frame_grow(sb->fr, sb->p, sb->cap, want, "code_packet_text");
     if (!np) {
         sb->over = true;
         return false;
@@ -70,7 +73,7 @@ void pk_sb_add(struct pk_sb *sb, const char *fmt, ...)
         pk_sb_raw(sb, tmp, (size_t)n);
         return;
     }
-    char *big = zcl_malloc((size_t)n + 1, "code_packet_fmt");
+    char *big = zcl_frame_alloc(sb->fr, (size_t)n + 1, "code_packet_fmt");
     if (!big) {
         sb->over = true;
         return;
@@ -79,7 +82,6 @@ void pk_sb_add(struct pk_sb *sb, const char *fmt, ...)
     (void)vsnprintf(big, (size_t)n + 1, fmt, ap);
     va_end(ap);
     pk_sb_raw(sb, big, (size_t)n);
-    free(big);
 }
 
 /* ── the bounded source cache ───────────────────────────────────────────── */
@@ -101,7 +103,7 @@ static void pk_read_entry(struct pk_ctx *ctx, struct pk_src *e)
                            ? PK_READ_TOTAL_MAX - ctx->bytes_read : 0;
     size_t max = remaining < PK_READ_FILE_MAX ? remaining : PK_READ_FILE_MAX;
     if (pn > 0 && (size_t)pn < sizeof(full) && max > 0)
-        e->text = code_read_source_file(full, max, &e->len);
+        e->text = code_read_source_file(ctx->fr, full, max, &e->len);
     if (e->text) {
         ctx->bytes_read += e->len;
         e->ok = true;
@@ -129,13 +131,6 @@ const struct pk_src *pk_load(struct pk_ctx *ctx, const char *rel,
     }
     if (!hit->ok && why) *why = hit->why;
     return hit->ok ? hit : NULL;
-}
-
-void pk_ctx_free(struct pk_ctx *ctx)
-{
-    for (int i = 0; i < ctx->ncache; i++)
-        free(ctx->cache[i].text);
-    ctx->ncache = 0;
 }
 
 /* ── lines ──────────────────────────────────────────────────────────────── */
@@ -261,7 +256,7 @@ static void pk_window_fill(struct pk_excerpt *ex, const struct pk_src *src,
 
 void pk_excerpt_free(struct pk_excerpt *ex)
 {
-    pk_sb_free(&ex->text);
+    pk_sb_reset(&ex->text);
 }
 
 static int pk_definition_end(const struct pk_src *src, const struct ci_symbol *s,
@@ -283,6 +278,7 @@ void pk_excerpt_symbol(struct pk_ctx *ctx, const struct ci_symbol *s,
                        int context, int max_lines, struct pk_excerpt *ex)
 {
     memset(ex, 0, sizeof(*ex));
+    ex->text.fr = ctx->fr;
     (void)snprintf(ex->symbol, sizeof(ex->symbol), "%s", s->name);
     ex->kind = s->kind;
     bool has_def = s->def_path[0] != '\0' && s->def_line >= 1;
@@ -326,7 +322,7 @@ void pk_excerpt_neighborhood(struct pk_ctx *ctx, const struct ci_symbol *s,
         ex->first = total - max_lines + 1;
         if (ex->first < 1) ex->first = 1;
     }
-    pk_sb_free(&ex->text);
+    pk_sb_reset(&ex->text);
     ex->shown = ex->elide_from = ex->elide_to = 0;
     pk_window_fill(ex, src, max_lines);
 }
@@ -335,6 +331,7 @@ void pk_excerpt_site(struct pk_ctx *ctx, const char *file, int line,
                      int context, struct pk_excerpt *ex)
 {
     memset(ex, 0, sizeof(*ex));
+    ex->text.fr = ctx->fr;
     (void)snprintf(ex->file, sizeof(ex->file), "%s", file);
     ex->site_line = line;
     ex->status = "ok";

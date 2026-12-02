@@ -20,7 +20,7 @@
 #include "command/native_code_packet_priv.h"
 #include "command/native_command.h"
 
-#include "base/safe_alloc.h"
+#include "base/frame.h"
 #include "codeindex/codeindex.h"
 #include "codeindex/codeindex_focus.h"
 #include "controllers/agent_impact_rules.h"
@@ -1180,7 +1180,7 @@ static void pk_run_reset(struct pk_run *run, int max_lines)
     struct pk_sb *sbs[] = { &run->map, &run->exc, &run->pat, &run->keep,
                             &run->authority, &run->notes };
     for (size_t i = 0; i < sizeof(sbs) / sizeof(sbs[0]); i++)
-        pk_sb_free(sbs[i]);
+        pk_sb_reset(sbs[i]);
     char head[65], src[65], dep[65], name[48];
     (void)snprintf(head, sizeof(head), "%s", run->f.head);
     (void)snprintf(src, sizeof(src), "%s", run->f.source_hex);
@@ -1215,8 +1215,8 @@ static void pk_keep_signatures(struct pk_run *run)
 static void pk_routes_prepare(struct pk_run *run)
 {
     if (run->ntouch < 2 || run->route_accs) return;
-    run->route_accs = zcl_calloc((size_t)run->ntouch, sizeof(*run->route_accs),
-                                 "code_packet_routes");
+    run->route_accs = zcl_frame_calloc(run->ctx.fr, (size_t)run->ntouch,
+                                       sizeof(*run->route_accs), "code_packet_routes");
     if (!run->route_accs) return;
     const char *paths[PK_TOUCH_MAX];
     for (int i = 0; i < run->ntouch; i++) paths[i] = run->touch[i];
@@ -1225,8 +1225,7 @@ static void pk_routes_prepare(struct pk_run *run)
 #endif
     if (!zcl_native_code_routes_many_at(run->ctx.root, paths, (size_t)run->ntouch, run->route_accs,
                                      run->routes, run->route_risks)) {
-        free(run->route_accs);
-        run->route_accs = NULL;
+        run->route_accs = NULL; /* the frame keeps the block; paths route one by one */
     }
 }
 
@@ -1385,15 +1384,19 @@ unsigned zcl_packet_test_take_impact_queries(void)
 
 bool zcl_packet_test_tail(struct json_value *out)
 {
-    struct pk_run *run = zcl_calloc(1, sizeof(*run), "packet_tail_test");
+    struct zcl_frame fr = {0};
+    struct pk_run *run = zcl_frame_calloc(&fr, 1, sizeof(*run), "packet_tail_test");
+    bool ok;
     if (!run) return false;
+    run->ctx.fr = &fr;
     run->in.goal = "fixture";
     run->in.include_markdown = true;
     struct pk_sb doc = {0};
+    doc.fr = &fr;
     json_init(out);
     json_set_object(out);
-    bool ok = pk_json_tail(run, out, &doc);
-    free(run);
+    ok = pk_json_tail(run, out, &doc);
+    zcl_frame_free(&fr);
     return ok;
 }
 #endif
@@ -1412,6 +1415,7 @@ static bool pk_render_fits(const struct pk_run *run, const struct pk_sb *files,
 static enum pk_render_result pk_render(struct pk_run *run, struct json_value *out)
 {
     struct pk_sb files = {0}, doc = {0};
+    files.fr = doc.fr = run->ctx.fr;
     if (run->in.include_markdown) {
         pk_sb_raw(&files, run->map.p ? run->map.p : "", run->map.len);
         pk_sb_add(&files, "\n");
@@ -1432,8 +1436,8 @@ static enum pk_render_result pk_render(struct pk_run *run, struct json_value *ou
             allocation_failed = true;
         }
     }
-    pk_sb_free(&files);
-    pk_sb_free(&doc);
+    pk_sb_reset(&files);
+    pk_sb_reset(&doc);
     return allocation_failed ? PK_RENDER_ALLOC : ok ? PK_RENDER_OK : PK_RENDER_FIT;
 }
 
@@ -1584,7 +1588,7 @@ static bool pk_open(const struct zcl_command_request *request,
     return true;
 }
 
-static void pk_run_free(struct pk_run *run)
+static void pk_run_release(struct pk_run *run)
 {
     struct json_value *arrs[] = { &run->excerpts, &run->files, &run->tests,
                                   &run->pattern, &run->impact, &run->caps,
@@ -1594,18 +1598,17 @@ static void pk_run_free(struct pk_run *run)
     struct pk_sb *sbs[] = { &run->map, &run->exc, &run->pat, &run->keep,
                             &run->authority, &run->notes };
     for (size_t i = 0; i < sizeof(sbs) / sizeof(sbs[0]); i++)
-        pk_sb_free(sbs[i]);
-    pk_ctx_free(&run->ctx);
-    free(run->route_accs);
+        pk_sb_reset(sbs[i]);
+    /* The run and its route accumulators are reply-owned: collected with
+     * the reply. The index handle is a resource and keeps its owner. */
     if (run->ctx.ci)
         codeindex_close(run->ctx.ci);
-    free(run);
 }
 
 void zcl_native_handle_code_packet(const struct zcl_command_request *request,
                                    struct zcl_command_reply *reply)
 {
-    struct pk_run *run = zcl_calloc(1, sizeof(*run), "code_packet_run");
+    struct pk_run *run = zcl_reply_alloc(reply, sizeof(*run), "code_packet_run");
     if (!run) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "OUT_OF_MEMORY",
@@ -1613,9 +1616,14 @@ void zcl_native_handle_code_packet(const struct zcl_command_request *request,
                                "could not allocate the packet", "");
         return;
     }
+    run->ctx.fr = &reply->scratch;
+    struct pk_sb *built[] = { &run->map, &run->exc, &run->pat, &run->keep,
+                              &run->authority, &run->notes };
+    for (size_t i = 0; i < sizeof(built) / sizeof(built[0]); i++)
+        built[i]->fr = run->ctx.fr;
     if (!pk_parse_input(request, reply, &run->in) ||
         !pk_open(request, reply, run)) {
-        pk_run_free(run);
+        pk_run_release(run);
         return;
     }
     struct json_value out;
@@ -1629,7 +1637,7 @@ void zcl_native_handle_code_packet(const struct zcl_command_request *request,
                                    ZCL_COMMAND_EXIT_INTERNAL, "PACKET_IMPACT_UNAVAILABLE",
                                    "assemble", true, false,
                                    "could not determine packet impact", run->impact_error_path);
-            pk_run_free(run);
+            pk_run_release(run);
             return;
         }
         if (fit == PK_RENDER_ALLOC) {
@@ -1637,7 +1645,7 @@ void zcl_native_handle_code_packet(const struct zcl_command_request *request,
                                    ZCL_COMMAND_EXIT_INTERNAL, "OUT_OF_MEMORY",
                                    "assemble", true, false,
                                    "could not construct the packet", "");
-            pk_run_free(run);
+            pk_run_release(run);
             return;
         }
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
@@ -1646,7 +1654,7 @@ void zcl_native_handle_code_packet(const struct zcl_command_request *request,
                                "the packet does not fit the reply budget even "
                                "at max_lines=20; ask for fewer symbols or files",
                                "symbols,files");
-        pk_run_free(run);
+        pk_run_release(run);
         return;
     }
     char summary[300];
@@ -1660,5 +1668,5 @@ void zcl_native_handle_code_packet(const struct zcl_command_request *request,
                                "assemble", true, false,
                                "could not transfer the packet to the reply", "");
     json_free(&out);
-    pk_run_free(run);
+    pk_run_release(run);
 }

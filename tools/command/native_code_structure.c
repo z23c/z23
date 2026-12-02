@@ -707,7 +707,7 @@ static void code_body_reply(const char *root, const struct ci_symbol *s,
     size_t len = 0;
     char *src = NULL;
     if (pn <= 0 || (size_t)pn >= sizeof(path) ||
-        !(src = code_read_source_file(path, CODE_BODY_FILE_MAX, &len))) {
+        !(src = code_read_source_file(&reply->scratch, path, CODE_BODY_FILE_MAX, &len))) {
         code_body_fail(reply, "SOURCE_UNREADABLE",
                        "the definition's file could not be read from the "
                        "checkout", s->def_path);
@@ -716,7 +716,6 @@ static void code_body_reply(const char *root, const struct ci_symbol *s,
     size_t start = 0, end = 0;
     if (!code_body_line_start(src, len, s->def_line, &start) ||
         !code_body_find_end(src, len, start, &end)) {
-        free(src);
         code_body_fail(reply, "NO_BODY",
                        "no closing brace follows the indexed definition; the "
                        "index may be stale", s->def_path);
@@ -724,7 +723,6 @@ static void code_body_reply(const char *root, const struct ci_symbol *s,
     }
     struct code_body_span span;
     code_body_span_fill(src, len, start, end, &span);
-    free(src);
 
     int end_line = s->def_line + span.lines - 1;
     (void)json_push_kv_str(&reply->data, "name", s->name);

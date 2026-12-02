@@ -4,8 +4,8 @@
 
 #include "command/native_code_priv.h"
 
+#include "base/frame.h"
 #include "json/json.h"
-#include "util/safe_alloc.h"
 
 #include <limits.h>
 #include <stdbool.h>
@@ -19,12 +19,13 @@ enum {
     CODE_COST_TIMING_MAX = 4 * 1024 * 1024,
 };
 
-/* Read a checkout file whole into a zcl_malloc'd, NUL-terminated buffer of at
- * most `max` bytes; *len receives its size. NULL when the file is absent,
- * oversized, or unreadable. The caller frees the buffer. The FS_READ reach
- * lives in this unit (module_capabilities.def) so code.body in
+/* Read a checkout file whole into a NUL-terminated buffer of at most `max`
+ * bytes, owned by `fr` and collected with it; *len receives its size. NULL
+ * when the file is absent, oversized, or unreadable; no caller frees. The
+ * FS_READ reach lives in this unit (module_capabilities.def) so code.body in
  * native_code_structure.c reads source without a capability row of its own. */
-char *code_read_source_file(const char *path, size_t max, size_t *len)
+char *code_read_source_file(struct zcl_frame *fr, const char *path, size_t max,
+                            size_t *len)
 {
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
@@ -33,14 +34,12 @@ char *code_read_source_file(const char *path, size_t max, size_t *len)
         long size = ftell(fp);
         if (size >= 0 && (unsigned long)size <= max &&
             fseek(fp, 0, SEEK_SET) == 0) {
-            buf = zcl_malloc((size_t)size + 1, "code_source_file");
-            if (buf && fread(buf, 1, (size_t)size, fp) != (size_t)size) {
-                free(buf);
-                buf = NULL;
-            }
-            if (buf) {
+            buf = zcl_frame_alloc(fr, (size_t)size + 1, "code_source_file");
+            if (buf && fread(buf, 1, (size_t)size, fp) == (size_t)size) {
                 buf[size] = '\0';
                 *len = (size_t)size;
+            } else {
+                buf = NULL; /* a short read: the frame still collects the block */
             }
         }
     }
@@ -52,34 +51,23 @@ char *code_read_source_file(const char *path, size_t max, size_t *len)
  * written by tests/harness/src/test_parallel.c. Absent, oversized, or
  * unparseable all mean one honest thing: this checkout has no usable
  * measurement. Never fabricate a number. */
-static bool cost_timing_load(const char *root, struct json_value *out)
+static bool cost_timing_load(struct zcl_frame *fr, const char *root,
+                             struct json_value *out)
 {
     char path[4096];
     int n = snprintf(path, sizeof(path),
                      "%s/.cache/test-timing/last-run.json", root);
     if (n <= 0 || (size_t)n >= sizeof(path))
         return false;
-    FILE *fp = fopen(path, "rb");
-    if (!fp)
-        return false;
-    char *buf = zcl_malloc(CODE_COST_TIMING_MAX, "code_cost_timing");
-    if (!buf) {
-        fclose(fp);
-        return false;
-    }
-    size_t used = fread(buf, 1, CODE_COST_TIMING_MAX - 1, fp);
-    bool oversized = !feof(fp);
-    fclose(fp);
-    if (oversized) {
-        free(buf);
-        return false;
-    }
-    buf[used] = '\0';
-    bool ok = json_read(out, buf, used) && out->type == JSON_OBJ;
-    free(buf);
-    if (!ok)
+    size_t used = 0;
+    const char *buf = code_read_source_file(fr, path, CODE_COST_TIMING_MAX - 1, &used);
+    if (!buf)
+        return false; /* out is not json_read's yet: nothing to free */
+    if (!json_read(out, buf, used) || out->type != JSON_OBJ) {
         json_free(out);
-    return ok;
+        return false;
+    }
+    return true;
 }
 
 /* Timing rows carry the registered full name ("test_codeindex",
@@ -238,8 +226,8 @@ void zcl_native_handle_code_cost(
     if (!route)
         route = "make_lint_gates";
 
-    struct json_value timing;
-    bool have_timing = cost_timing_load(root, &timing);
+    struct json_value timing = {0};
+    bool have_timing = cost_timing_load(&reply->scratch, root, &timing);
 
     size_t shown = acc.groups_len < (size_t)CODE_COST_GROUPS_CAP
                        ? acc.groups_len : (size_t)CODE_COST_GROUPS_CAP;

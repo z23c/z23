@@ -103,16 +103,12 @@ raw-free tools/command/native_app_source_command.c 5
 raw-free tools/command/native_builtin_kernel.c 1
 raw-free tools/command/native_builtin_kernel_pack.c 1
 raw-free tools/command/native_code_context_command.c 8
-raw-free tools/command/native_code_cost_command.c 3
 raw-free tools/command/native_code_count_command.c 12
 raw-free tools/command/native_code_coverage_command.c 4
 raw-free tools/command/native_code_emitter_command.c 1
 raw-free tools/command/native_code_hotswap_facts.c 4
-raw-free tools/command/native_code_packet.c 4
-raw-free tools/command/native_code_packet_src.c 3
 raw-free tools/command/native_code_pages.c 6
 raw-free tools/command/native_code_recent_command.c 3
-raw-free tools/command/native_code_structure.c 2
 raw-free tools/command/native_command.c 24
 raw-free tools/command/native_command_bridge.c 2
 raw-free tools/command/native_command_handoff.c 1

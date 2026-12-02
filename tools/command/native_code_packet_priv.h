@@ -39,12 +39,13 @@ enum {
 
 /* ── growable text, hard-capped; `over` is sticky and means "truncated" ── */
 struct pk_sb {
+    struct zcl_frame *fr; /* text comes from this frame; a reset keeps it */
     char *p;
     size_t len;
     size_t cap;
     bool over;
 };
-void pk_sb_free(struct pk_sb *sb);
+void pk_sb_reset(struct pk_sb *sb);
 void pk_sb_raw(struct pk_sb *sb, const char *s, size_t n);
 void pk_sb_add(struct pk_sb *sb, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
@@ -60,6 +61,7 @@ struct pk_src {
 
 struct pk_ctx {
     const char *root;
+    struct zcl_frame *fr; /* every cached text is frame-owned; no caller frees */
     struct codeindex *ci;
     int max_lines;
     size_t bytes_read;
@@ -72,7 +74,6 @@ struct pk_ctx {
  * stable token when it cannot be served. */
 const struct pk_src *pk_load(struct pk_ctx *ctx, const char *rel,
                              const char **why);
-void pk_ctx_free(struct pk_ctx *ctx);
 
 /* 1-based line holding the first occurrence of `needle` at a line start after
  * optional blanks, or 0. */
