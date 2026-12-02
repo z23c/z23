@@ -282,11 +282,13 @@ static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *b
         !json_push_kv_int(result, "expiryheight", (int64_t)tx->expiry_height))
         return false;
     if (tx->overwintered && tx->version == SAPLING_TX_VERSION &&
-        tx->version_group_id == SAPLING_VERSION_GROUP_ID &&
-        (tx->num_shielded_spend || tx->num_shielded_output)) {
-        return json_push_kv_int(result, "sapling_spends", (int64_t)tx->num_shielded_spend) &&
-            json_push_kv_int(result, "sapling_outputs", (int64_t)tx->num_shielded_output) &&
-            json_push_kv_int(result, "sapling_value_balance_zat", tx->value_balance);
+        tx->version_group_id == SAPLING_VERSION_GROUP_ID) {
+        if ((tx->num_shielded_spend || tx->num_shielded_output) &&
+            !(json_push_kv_int(result, "sapling_spends", (int64_t)tx->num_shielded_spend) &&
+              json_push_kv_int(result, "sapling_outputs", (int64_t)tx->num_shielded_output) &&
+              json_push_kv_int(result, "sapling_value_balance_zat", tx->value_balance)))
+            return false;
+        return rpc_push_sapling_descriptions(result, tx);
     }
     return true;
 }

@@ -757,11 +757,43 @@ static bool rpc_json_int_is(const struct json_value *v, int64_t expected)
     return v && v->type == JSON_INT && json_get_int(v) == expected;
 }
 
+static bool rpc_sapling_descriptions_match(const struct json_value *json, const struct transaction *tx)
+{
+    const struct json_value *s = json_get(json, "vShieldedSpend");
+    const struct json_value *o = json_get(json, "vShieldedOutput");
+    const struct json_value *sig = json_get(json, "bindingSig");
+    if (!tx->overwintered || tx->version != SAPLING_TX_VERSION) return !s && !o && !sig;
+    if (!s || s->type != JSON_ARR || json_size(s) != tx->num_shielded_spend ||
+        !o || o->type != JSON_ARR || json_size(o) != tx->num_shielded_output) return false;
+    if (!json_size(s) && !json_size(o)) return !sig;
+    if (strlen(json_get_str(sig)) != 128 || strncmp(json_get_str(sig), "ae", 2)) return false;
+    if (json_size(s)) {
+        const struct json_value *row = json_at(s, 0);
+        char nf[65];
+        uint256_get_hex(&tx->v_shielded_spend[0].nullifier, nf);
+        if (strcmp(json_get_str(json_get(row, "nullifier")), nf) ||
+            strlen(json_get_str(json_get(row, "proof"))) != 384 ||
+            strlen(json_get_str(json_get(row, "spendAuthSig"))) != 128) return false;
+    }
+    for (size_t i = 0; i < json_size(o); i++) {
+        const struct json_value *row = json_at(o, i);
+        char cm[65];
+        uint256_get_hex(&tx->v_shielded_output[i].cm, cm);
+        const char *enc = json_get_str(json_get(row, "encCiphertext"));
+        if (strcmp(json_get_str(json_get(row, "cmu")), cm) ||
+            strlen(enc) != 2 * ZC_SAPLING_ENCCIPHERTEXT_SIZE ||
+            strncmp(enc, "5c", 2) || strlen(json_get_str(json_get(row, "outCiphertext"))) != 160)
+            return false;
+    }
+    return true;
+}
+
 static bool rpc_sapling_fields(const struct json_value *json, const struct transaction *tx, bool present)
 {
     const struct json_value *spends = json_get(json, "sapling_spends");
     const struct json_value *outputs = json_get(json, "sapling_outputs");
     const struct json_value *balance = json_get(json, "sapling_value_balance_zat");
+    if (!rpc_sapling_descriptions_match(json, tx)) return false;
     return present ?
         rpc_json_int_is(spends, (int64_t)tx->num_shielded_spend) &&
         rpc_json_int_is(outputs, (int64_t)tx->num_shielded_output) &&
@@ -875,6 +907,12 @@ static bool rpc_sapling_json_cases(void)
     tx.version_group_id = SAPLING_VERSION_GROUP_ID;
     struct output_description outputs[2] = {0};
     struct spend_description spend = {0};
+    spend.nullifier.data[0] = 0x39;
+    tx.binding_sig[0] = 0xae;
+    for (size_t i = 0; i < 2; i++) {
+        outputs[i].cm.data[0] = (unsigned char)(0x64 + i);
+        outputs[i].enc_ciphertext[0] = 0x5c;
+    }
     tx.v_shielded_output = outputs;
     tx.v_shielded_spend = &spend;
     tx.num_shielded_output = 2;

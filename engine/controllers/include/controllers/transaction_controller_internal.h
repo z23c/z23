@@ -55,6 +55,7 @@ struct rawtx_context {
 };
 
 extern struct rawtx_context g_rawtx_ctx;
+bool rpc_push_sapling_descriptions(struct json_value *result, const struct transaction *tx);
 
 static inline struct rawtx_context *rawtx_ctx(void)
 {
