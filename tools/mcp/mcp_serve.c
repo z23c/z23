@@ -116,10 +116,12 @@ static const struct mcp_tool mcp_tools[] = {
      "prefix that did resolve and its keys. An unknown path answers "
      "UNKNOWN_COMMAND with did_you_mean (the nearest command paths). Reply is capped at "
      "budget_bytes (default 16384, max 131072); a truncated reply lists the "
-     "size of each data field to select from." MCP_DATA_NOTE,
+     "size of each data field to select from. For read-only native projections, "
+     "pass data._page.next_cursor as top-level cursor to read the next page." MCP_DATA_NOTE,
      "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
      "\"input\":{\"type\":\"object\"},\"select\":{\"type\":\"array\","
      "\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":8},"
+     "\"cursor\":{\"type\":\"integer\",\"minimum\":0},"
      "\"budget_bytes\":{\"type\":\"integer\","
      "\"minimum\":256,\"maximum\":131072}},\"required\":[\"path\"]}",
      false},
@@ -866,8 +868,8 @@ static const char *bad_path_message(struct mcp_serve *s,
                                     bool takes_run_keys)
 {
     static const char *const run_keys[] = {"path", "input", "select",
-                                           "budget_bytes"};
-    size_t known = takes_run_keys ? 4 : 1;
+                                           "budget_bytes", "cursor"};
+    size_t known = takes_run_keys ? sizeof(run_keys) / sizeof(run_keys[0]) : 1;
     if (json_get(args, "path") || args->type != JSON_OBJ)
         return "path must be a string";
     for (size_t i = 0; i < json_size(args); i++) {
@@ -1453,6 +1455,25 @@ static bool board_poll_run_args(const struct json_value *args,
     return ok;
 }
 
+static bool run_cursor_valid(const struct mcp_tool *tool, const struct json_value *args,
+                             const struct json_value *input, const struct zcl_command_spec *spec,
+                             struct mcp_refusal *why)
+{
+    if (tool != &mcp_tools[T_RUN]) return true;
+    unsigned seen = 0;
+    const struct json_value *cursor = NULL;
+    for (size_t i = 0; i < json_size(args); i++) {
+        if (strcmp(args->keys[i], "cursor")) continue;
+        seen++;
+        cursor = &args->children[i];
+    }
+    if (!seen) return true;
+    if (seen != 1 || cursor->type != JSON_INT || json_get_int(cursor) < 0 ||
+        json_get(input, "cursor") || spec->effect != ZCL_COMMAND_EFFECT_READ)
+        return refuse(why, "BAD_CURSOR", "cursor must be a nonnegative integer for a read without input.cursor");
+    return true;
+}
+
 static bool run_tool_authority(struct mcp_serve *s, const struct mcp_tool *tool,
                            const struct json_value *args, struct mcp_refusal *why);
 
@@ -1475,6 +1496,7 @@ static bool run_tool_authority(struct mcp_serve *s, const struct mcp_tool *tool,
     bool alias, allowed;
     if (!resolve_target(s, tool, args, &spec, &alias, &input, why))
         return false;
+    if (!run_cursor_valid(tool, args, input, spec, why)) return false;
     if (tool == &mcp_tools[T_CODE] && spec->effect != ZCL_COMMAND_EFFECT_READ)
         return refuse(why, "CODE_NOT_READ_ONLY", "z23_code runs read leaves only");
     if (!s->has_checkout && needs_checkout(spec))
@@ -1927,6 +1949,20 @@ static void exec_compact_packet(struct mcp_buf *text, const char *reply,
     mcp_buf_free(&picked);
 }
 
+static size_t exec_registry(struct mcp_serve *s, const struct mcp_tool *tool,
+                            const struct zcl_command_spec *spec, const struct json_value *input,
+                            const struct json_value *args, bool alias, bool code_packet,
+                            size_t native_budget, enum zcl_command_exit *code)
+{
+    if (code_packet) return packet_execute(s, spec, input, alias, code);
+    char cursor_text[32];
+    const struct json_value *cursor = tool == &mcp_tools[T_RUN] ? json_get(args, "cursor") : NULL;
+    if (cursor) (void)snprintf(cursor_text, sizeof(cursor_text), "%lld", (long long)json_get_int(cursor));
+    return zcl_command_registry_execute_json(s->cmd.registry, spec, &s->cmd, input,
+        alias, alias ? spec->path : NULL, NULL, native_budget, 0,
+        cursor ? cursor_text : NULL, s->out, s->out_cap, code);
+}
+
 static bool tool_exec(struct mcp_serve *s, const struct mcp_tool *tool,
                       const struct json_value *args, struct mcp_buf *text,
                       bool *is_error, size_t native_budget)
@@ -1966,11 +2002,7 @@ static bool tool_exec(struct mcp_serve *s, const struct mcp_tool *tool,
     compact_packet = !select && code_packet;
     /* Ordinary tools take the leaf's whole reply and cap it here. The board
      * shortcut passes its text budget so native paging retains the cursor. */
-    n = code_packet ? packet_execute(s, spec, input, alias, &code) :
-        zcl_command_registry_execute_json(s->cmd.registry, spec, &s->cmd, input,
-                                         alias, alias ? spec->path : NULL,
-                                         NULL, native_budget, 0, NULL, s->out, s->out_cap,
-                                         &code);
+    n = exec_registry(s, tool, spec, input, args, alias, code_packet, native_budget, &code);
     json_free(&asked);
     if (n == 0) {
         text_error(text, "EXECUTE_FAILED", "the command produced no bounded reply");

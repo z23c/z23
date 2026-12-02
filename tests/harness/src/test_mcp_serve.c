@@ -1937,8 +1937,26 @@ static const char *ms_stub_offer_body(const char *req)
     return NULL;
 }
 
+static int ms_stub_cursor_body(char *body, size_t cap)
+{
+    char value[301];
+    memset(value, 'x', sizeof(value) - 1); value[sizeof(value) - 1] = '\0';
+    size_t used = 0;
+    int n = snprintf(body, cap, "{\"result\":{");
+    if (n < 0 || (size_t)n >= cap) return 0;
+    used = (size_t)n;
+    for (int i = 0; i < 80; i++) {
+        n = snprintf(body + used, cap - used, "%s\"field%03d\":\"%s\"", i ? "," : "", i, value);
+        if (n < 0 || (size_t)n >= cap - used) return 0;
+        used += (size_t)n;
+    }
+    n = snprintf(body + used, cap - used, "},\"error\":null,\"id\":1}");
+    return n >= 0 && (size_t)n < cap - used ? (int)(used + (size_t)n) : 0;
+}
+
 static int ms_stub_body(char *body, size_t cap, const char *req)
 {
+    if (strstr(req, "mcp-cursor-fixture")) return ms_stub_cursor_body(body, cap);
     const char *offer = ms_stub_offer_body(req);
     if (offer) return snprintf(body, cap, "%s", offer);
     if (strstr(req, "\"op\":\"list\"") && strstr(req, "\"agent\":\"deny\""))
@@ -2097,6 +2115,87 @@ static bool ms_board_body(struct ms *m, struct json_value *body)
         json_read(body, text, strlen(text));
     json_free(&wire);
     return ok;
+}
+
+static bool ms_cursor_check_page(const struct json_value *body, size_t *seen,
+                                 int64_t *cursor, bool *has_next)
+{
+    const struct json_value *data = json_get(body, "data"), *meta = json_get(data, "_page");
+    bool ok = data && data->type == JSON_OBJ && meta && meta->type == JSON_OBJ;
+    for (size_t i = 0; ok && i < json_size(data); i++) {
+        if (!strcmp(data->keys[i], "_page")) continue;
+        char expected[32];
+        snprintf(expected, sizeof(expected), "field%03zu", (*seen)++);
+        ok = !strcmp(data->keys[i], expected) && data->children[i].type == JSON_STR;
+    }
+    const struct json_value *next = json_get(meta, "next_cursor");
+    *has_next = next != NULL;
+    if (next) {
+        int64_t value = json_get_int(next);
+        ok = ok && next->type == JSON_INT && value > *cursor && (size_t)value == *seen;
+        *cursor = value;
+    }
+    return ok;
+}
+
+static bool ms_cursor_pages(struct ms *m)
+{
+    char args[256];
+    int64_t cursor = 0;
+    size_t seen = 0;
+    for (int page = 0; page < 16; page++) {
+        int n = page ? snprintf(args, sizeof(args),
+            "{\"path\":\"ops.state\",\"input\":{\"subsystem\":\"mcp-cursor-fixture\"},\"cursor\":%lld}",
+            (long long)cursor) : snprintf(args, sizeof(args),
+            "{\"path\":\"ops.state\",\"input\":{\"subsystem\":\"mcp-cursor-fixture\"}}");
+        if (n <= 0 || (size_t)n >= sizeof(args) || !ms_tool(m, 80 + page, "z23_run", args)) return false;
+        struct json_value body;
+        if (!ms_board_body(m, &body)) return false;
+        bool has_next = false;
+        bool ok = ms_cursor_check_page(&body, &seen, &cursor, &has_next);
+        json_free(&body);
+        if (!ok) return false;
+        if (!has_next) return page > 0 && seen == 80;
+    }
+    return false;
+}
+
+static bool ms_cursor_refusals(struct ms *m)
+{
+    static const char *const cases[] = {
+        "{\"path\":\"ops.state\",\"input\":{\"subsystem\":\"mcp-cursor-fixture\"},\"cursor\":-1}",
+        "{\"path\":\"ops.state\",\"cursor\":null}", "{\"path\":\"ops.state\",\"cursor\":\"1\"}",
+        "{\"path\":\"ops.state\",\"cursor\":true}", "{\"path\":\"ops.state\",\"cursor\":1.5}",
+        "{\"path\":\"ops.state\",\"cursor\":0,\"cursor\":1}",
+        "{\"path\":\"ops.state\",\"input\":{\"cursor\":0},\"cursor\":0}",
+        "{\"path\":\"fleet.board.post\",\"input\":{\"kind\":\"note\",\"text\":\"x\"},\"cursor\":0}"
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        if (!ms_tool(m, 98, "z23_run", cases[i]) || !has(m, "BAD_CURSOR") ||
+            !has(m, "\"isError\":true")) return false;
+    return true;
+}
+
+static int case_run_cursor(const char *home)
+{
+    int failures = 0, port = 0;
+    struct ms m = {.pid = -1, .to_child = -1, .from_child = -1};
+    pid_t stub = -1;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], dd_arg[PATH_MAX + 32], port_arg[32];
+    snprintf(dd, sizeof(dd), "%s/cursordd", home); (void)mkdir(dd, 0700);
+    snprintf(err, sizeof(err), "%s/err_cursor.txt", home);
+    TEST_CASE("z23_run cursor resumes native read pages and rejects invalid requests") {
+        stub = ms_stub_start(dd, &port); ASSERT(stub > 0);
+        snprintf(dd_arg, sizeof(dd_arg), "--datadir=%s", dd);
+        snprintf(port_arg, sizeof(port_arg), "--rpcport=%d", port);
+        const char *const args[] = {MS_BIN, "mcp", "serve", dd_arg, port_arg, NULL};
+        ASSERT(ms_start(&m, args, home, err) && ms_init(&m));
+        ASSERT(ms_cursor_pages(&m));
+        ASSERT(ms_cursor_refusals(&m));
+        ASSERT_EQ(ms_finish(&m), 0); ASSERT(ms_stop_child(&stub));
+    } TEST_END
+    if (!ms_abort_case(&m, &stub)) failures++;
+    return failures;
 }
 
 static bool ms_board_rows(const struct json_value *data, const char *scope,
@@ -3563,6 +3662,7 @@ int test_mcp_serve(void)
     failures += case_session(home, checkout);
     failures += case_wiki_search(home, checkout, NULL);
     failures += case_board_poll(home);
+    failures += case_run_cursor(home);
     failures += case_fleet_writes(home, checkout);
     failures += case_fleet_offer(home, checkout);
     failures += case_fleet_offer_path_policy(home, checkout);
