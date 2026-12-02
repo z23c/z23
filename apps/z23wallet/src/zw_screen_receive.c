@@ -35,9 +35,11 @@ const char *zw_receive_address(const struct zw_model *m)
     return zw_receive_address_index(m->rcv.listed_z) == network ? m->rcv.listed_z : NULL;
 }
 
-static const char *transparent_note(const struct zw_receive *r, const char *address)
+static const char *transparent_note(const struct zw_model *m, const char *address)
 {
+    const struct zw_receive *r = &m->rcv;
     if (r->creating) return "Creating your transparent address.";
+    if (!address && zw_beta15_locked(m, m->now_s)) return "Your node reports that the wallet is locked.";
     if (r->create_failed) return r->create_locked ? "Your node reports that the wallet is locked." :
         "Could not confirm transparent address creation. Check your wallet before trying again.";
     if (!address && r->transparent_address[0]) return "Checking that this wallet still owns the transparent address.";
@@ -49,7 +51,7 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
 {
     if (!m || m->conn != ZW_CONN_ONLINE)
         return "Connect to your node to see a receive address.";
-    if (m->rcv.transparent) return transparent_note(&m->rcv, addr);
+    if (m->rcv.transparent) return transparent_note(m, addr);
     if (zw_ironwood_network_name(m))
         return "An Ironwood private receive address is unavailable in this wallet.";
     if (zw_receive_chain_index(m) < 0) return "Waiting for a supported wallet network.";

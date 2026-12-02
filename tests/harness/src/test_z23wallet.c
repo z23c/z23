@@ -3310,6 +3310,32 @@ static void test_receive_copy_button(struct scene *s, const char *want)
           gui_clipboard_get_text(s->win, clip, sizeof(clip)) == 5 && !strcmp(clip, "prior"));
 }
 
+static void test_locked_transparent_receive(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_ZCLASSICD);
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.port = 18232;
+    snprintf(s.m.datadir, sizeof(s.m.datadir), "%s", TMP);
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
+    s.m.have_chain = s.m.have_info = s.m.have_wallet = s.m.wallet.known = true;
+    s.m.owner_interactive = s.m.rcv.transparent = s.m.info.reports_encryption = true;
+    s.m.info.unlocked_until = NOW_S + 1;
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
+    CHECK("unlocked transparent mode offers a new address", node_of(&s, "r_create") != NULL);
+    s.m.info.unlocked_until = 0;
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
+    CHECK("locking an empty transparent view replaces the create prompt with a lock notice",
+          !node_of(&s, "r_create") && strstr(gui_ui_get(s.ui, "receive.note"), "wallet is locked"));
+    snprintf(s.m.rcv.transparent_address, sizeof(s.m.rcv.transparent_address), "%s", SEND_T1);
+    s.m.rcv.transparent_confirmed = true;
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
+    CHECK("a confirmed transparent address remains visible and copyable while locked",
+          !strcmp(gui_ui_get(s.ui, "receive.address"), SEND_T1) && receive_copied(&s, SEND_T1) &&
+          strstr(gui_ui_get(s.ui, "receive.note"), "publicly visible"));
+    scene_free(&s);
+}
+
 static void test_receive_screen(void)
 {
     struct scene s = {0};
@@ -3451,6 +3477,7 @@ int test_z23wallet(void)
     test_receive_create();
     test_receive_network_switch();
     test_receive_screen();
+    test_locked_transparent_receive();
     test_bench_host_memory();
     test_amount();
     test_age_and_version();
