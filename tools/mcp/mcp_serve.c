@@ -130,7 +130,9 @@ static const struct mcp_tool mcp_tools[] = {
      "Read-only code intelligence over this checkout (needs --checkout). Before editing, call "
      "sub=guide with input {paths:[files you will touch], topic?, budget?}: one "
      "brief of AGENTS.md rules, test groups, wiki lessons and first commands. "
-     "sub is guide, capsule, tests, impact, packet, find, body, refs or link-inputs (when available); "
+     "sub=identity reads current HEAD, dirty status and the optional indexed source fingerprint "
+     "on demand; index_stale labels an older index. It takes no input and never rebuilds. "
+     "Other sub values are guide, capsule, tests, impact, packet, find, body, refs or link-inputs (when available); "
      "input is that leaf's input: find takes text and optional limit; "
      "body takes name; refs takes name and optional limit for indexed call sites. "
      "link-inputs takes path and reports observed consumers with incomplete coverage. Packet "
@@ -141,7 +143,7 @@ static const struct mcp_tool mcp_tools[] = {
      "select "
      "works as in z23_run." MCP_DATA_NOTE,
      "{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\","
-     "\"enum\":[\"guide\",\"capsule\",\"tests\",\"impact\",\"packet\",\"find\",\"body\",\"refs\",\"link-inputs\"]},\"input\":"
+     "\"enum\":[\"identity\",\"guide\",\"capsule\",\"tests\",\"impact\",\"packet\",\"find\",\"body\",\"refs\",\"link-inputs\"]},\"input\":"
      "{\"type\":\"object\"},\"select\":{\"type\":\"array\",\"items\":"
      "{\"type\":\"string\"},\"minItems\":1,\"maxItems\":8},"
      "\"budget_bytes\":{\"type\":\"integer\","
@@ -654,7 +656,8 @@ static bool format_instructions(struct mcp_serve *s)
         return false;
     else
         n = snprintf(lead, sizeof(lead),
-                 "Local Z23 adapter. Checkout identity: %s. For checkout edits, "
+                 "Local Z23 adapter. Startup checkout snapshot (may be stale): %s. "
+                 "Read current identity with z23_code sub=identity. For checkout edits, "
                  "call z23_code sub=guide with the paths you will touch.",
                  ident);
     if (n < 0 || (size_t)n >= sizeof(lead))
@@ -941,7 +944,7 @@ static bool resolve_target(struct mcp_serve *s, const struct mcp_tool *tool,
             known = known || strcmp(sub, allowed[i]) == 0;
         if (!known)
             return refuse(why, "CODE_SUBCOMMAND_UNKNOWN",
-                          "sub must be guide, capsule, tests, impact, packet, find, body, refs or link-inputs");
+                          "sub must be identity, guide, capsule, tests, impact, packet, find, body, refs or link-inputs");
         snprintf(s->code_path, sizeof(s->code_path), "code.%s", sub);
         path = s->code_path;
     } else {
@@ -1514,12 +1517,32 @@ static bool run_tool_authority(struct mcp_serve *s, const struct mcp_tool *tool,
     return mcp_policy_allows(spec, s->cmd.registry, input, why);
 }
 
+static bool code_identity_requested(const struct mcp_tool *tool,
+                                     const struct json_value *args)
+{
+    const char *sub = arg_str(args, "sub");
+    return tool == &mcp_tools[T_CODE] && sub && !strcmp(sub, "identity");
+}
+
+static bool code_identity_authority(struct mcp_serve *s,
+                                     const struct json_value *args,
+                                     struct mcp_refusal *why)
+{
+    const struct json_value *input;
+    if (!s->has_checkout)
+        return refuse(why, "NO_CHECKOUT", "identity needs --checkout=<git toplevel>");
+    if (!arg_input(s, args, &input) || json_size(input))
+        return refuse(why, "BAD_ARGUMENT", "identity takes no input fields");
+    return true;
+}
+
 static bool tool_authority(void *ctx, const struct mcp_tool *tool,
                            const struct json_value *args, struct mcp_refusal *why)
 {
     struct mcp_serve *s = ctx;
     if (!s->initialized)
         return refuse(why, "NOT_INITIALIZED", "send initialize first");
+    if (code_identity_requested(tool, args)) return code_identity_authority(s, args, why);
     if (tool == &mcp_tools[T_BOARD_POLL]) return board_poll_authority(s, args, why);
     if (is_app_tool(tool)) return app_tool_authority(s, tool, args, why);
     if (tool != &mcp_tools[T_RUN] && tool != &mcp_tools[T_CODE]) return true;
@@ -1939,6 +1962,42 @@ static void exec_select(struct mcp_buf *text, const char *reply, size_t n,
     mcp_buf_free(&picked);
 }
 
+/* Explicit read only: ordinary calls retain their startup binding without
+ * re-running Git or the optional index freshness check. */
+static bool code_identity_exec(struct mcp_serve *s, const struct json_value *args,
+                                struct mcp_buf *text, bool *is_error)
+{
+    struct mcp_identity current;
+    struct mcp_refusal why = {0};
+    const struct json_value *select = json_get(args, "select");
+    const char *bad = NULL;
+    char identity[1536], reply[2048];
+    if (select && !mcp_select_valid(select, &bad)) {
+        text_error(text, "BAD_SELECT", bad);
+        *is_error = true;
+    } else if (!mcp_identity_resolve(s->id.root, &current, &why)) {
+        text_error(text, why.code, why.message);
+        *is_error = true;
+    } else if (strcmp(current.root, s->id.root)) {
+        text_error(text, "CHECKOUT_REPLACED",
+                   "the bound path resolves to another checkout; restart with the intended checkout");
+        *is_error = true;
+    } else if (!mcp_identity_json(&current, identity, sizeof(identity))) {
+        text_error(text, "IDENTITY_TOO_LARGE", "live checkout identity does not fit");
+        *is_error = true;
+    } else {
+        int n = snprintf(reply, sizeof(reply),
+            "{\"schema\":\"zcl.mcp_checkout_identity.v1\",\"ok\":true,"
+            "\"status\":\"passed\",\"observation\":\"on_demand\",\"data\":%s}", identity);
+        if (n < 0 || (size_t)n >= sizeof(reply)) {
+            text_error(text, "IDENTITY_TOO_LARGE", "live checkout reply does not fit");
+            *is_error = true;
+        } else if (select) exec_select(text, reply, (size_t)n, select, arg_budget(args), is_error);
+        else mcp_cap_text(text, reply, (size_t)n, arg_budget(args));
+    }
+    return true;
+}
+
 static void exec_compact_packet(struct mcp_buf *text, const char *reply,
                                 size_t n, size_t budget, bool *is_error)
 {
@@ -2130,6 +2189,8 @@ static bool tool_call(void *ctx, const struct mcp_tool *tool,
                       bool *is_error)
 {
     struct mcp_serve *s = ctx;
+    if (code_identity_requested(tool, args))
+        return code_identity_exec(s, args, text, is_error);
     if (tool == &mcp_tools[T_BOARD_POLL])
         return board_poll_exec(s, args, text, is_error);
     if (tool == &mcp_tools[T_FLEET_OFFER])

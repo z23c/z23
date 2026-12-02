@@ -304,6 +304,8 @@ static int case_no_checkout(const char *home)
         ASSERT(has(&m, "NO_CHECKOUT"));
         ASSERT(ms_tool(&m, 9, "z23_code", "{\"sub\":\"link-inputs\",\"input\":{\"path\":\"a.c\"}}"));
         ASSERT(has(&m, "NO_CHECKOUT"));
+        ASSERT(ms_tool(&m, 10, "z23_code", "{\"sub\":\"identity\"}"));
+        ASSERT(has(&m, "NO_CHECKOUT"));
         ASSERT(ms_finish(&m) == 0);
     } TEST_END
     return failures;
@@ -535,6 +537,112 @@ static int case_auto_outside(void)
         unlink(err);
     if (made)
         rmdir(dir);
+    return failures;
+}
+
+static bool ms_board_body(struct ms *m, struct json_value *body);
+
+static bool ms_live_root(const struct json_value *data, int stale, char root[65])
+{
+    const struct json_value *fingerprint = json_get(data, "source_root_sha3");
+    const struct json_value *indexed = json_get(data, "index_stale");
+    if (stale < 0) return fingerprint && fingerprint->type == JSON_NULL && !indexed;
+    const char *hex = json_get_str(fingerprint);
+    bool ok = hex && strlen(hex) == 64 && indexed && indexed->type == JSON_BOOL &&
+        json_get_bool(indexed) == (stale != 0);
+    if (ok && root) memcpy(root, hex, 65);
+    return ok;
+}
+
+static bool ms_live_identity(struct ms *m, int id, const char *head,
+                              bool dirty, int stale, char root[65])
+{
+    if (!ms_tool(m, id, "z23_code", "{\"sub\":\"identity\"}")) return false;
+    struct json_value body;
+    bool ok = ms_board_body(m, &body);
+    const struct json_value *data = json_get(&body, "data");
+    const char *got = json_get_str(json_get(data, "head"));
+    ok = ok && json_get_bool(json_get(&body, "ok")) && got && !strcmp(got, head) &&
+        json_get(data, "dirty") && json_get(data, "dirty")->type == JSON_BOOL &&
+        json_get_bool(json_get(data, "dirty")) == dirty && ms_live_root(data, stale, root);
+    json_free(&body);
+    return ok;
+}
+
+static bool ms_replaced_identity(struct ms *m, const char *home, const char *checkout)
+{
+    char moved[PATH_MAX], other[PATH_MAX], head[128];
+    snprintf(moved, sizeof(moved), "%s/live-identity-moved", home);
+    snprintf(other, sizeof(other), "%s/live-identity-other", home);
+    if (rename(checkout, moved) != 0 || mkdir(other, 0700) != 0 ||
+        !ms_make_checkout(other, head, sizeof(head)) || symlink(other, checkout) != 0)
+        return false;
+    bool refused = ms_tool(m, 13, "z23_code", "{\"sub\":\"identity\"}") &&
+        has(m, "CHECKOUT_REPLACED") && has(m, "\"isError\":true") && !has(m, other);
+    bool restored = unlink(checkout) == 0 && rename(moved, checkout) == 0;
+    return refused && restored;
+}
+
+static int case_live_identity(const char *home)
+{
+    int failures = 0;
+    TEST_CASE("one MCP session reads live HEAD and dirt without rebuilding its cached index") {
+        char checkout[PATH_MAX], tools[PATH_MAX], err[PATH_MAX + 32];
+        char head[128], next[128], sink[256], root[65], stale_root[65];
+        snprintf(checkout, sizeof(checkout), "%s/live-identity", home);
+        snprintf(tools, sizeof(tools), "%s/live-identity/tools", home);
+        snprintf(err, sizeof(err), "%s/err_live_identity.txt", home);
+        ASSERT(mkdir(checkout, 0700) == 0);
+        ASSERT(ms_make_checkout(checkout, head, sizeof(head)));
+        ASSERT(mkdir(tools, 0700) == 0);
+        ASSERT(ms_write_page(checkout, ".gitignore", ".codeindex/\n"));
+        ASSERT(ms_write_page(tools, "identity.c", "int live_identity_fixture(void) { return 0; }\n"));
+        const char *add[] = {"add", "--all", NULL};
+        const char *commit[] = {"commit", "-q", "-m", "source", NULL};
+        const char *rev[] = {"rev-parse", "HEAD", NULL};
+        ASSERT(ms_git(checkout, add, sink, sizeof(sink)));
+        ASSERT(ms_git(checkout, commit, sink, sizeof(sink)));
+        ASSERT(ms_git(checkout, rev, head, sizeof(head)));
+        head[strcspn(head, "\r\n")] = '\0';
+        char bound[PATH_MAX + 16];
+        snprintf(bound, sizeof(bound), "--checkout=%s", checkout);
+        const char *args[] = {MS_BIN, "mcp", "serve", bound, NULL};
+        struct ms m;
+        ASSERT(ms_start(&m, args, home, err));
+        ASSERT(ms_tool(&m, 1, "z23_code", "{\"sub\":\"identity\"}"));
+        ASSERT(has(&m, "NOT_INITIALIZED"));
+        ASSERT(ms_init(&m));
+        ASSERT(has(&m, "Startup checkout snapshot (may be stale)"));
+        ASSERT(has(&m, "z23_code sub=identity"));
+        ASSERT(ms_live_identity(&m, 2, head, false, -1, NULL));
+        ASSERT(ms_tool(&m, 3, "z23_code", "{\"sub\":\"find\",\"input\":{\"text\":\"live_identity_fixture\"}}"));
+        ASSERT(ms_live_identity(&m, 4, head, false, 0, root));
+        ASSERT(ms_write_page(tools, "identity.c", "int live_identity_fixture(void) { return 1; }\n"));
+        ASSERT(ms_live_identity(&m, 5, head, true, 1, stale_root));
+        ASSERT(!strcmp(root, stale_root));
+        ASSERT(ms_git(checkout, add, sink, sizeof(sink)));
+        ASSERT(ms_git(checkout, commit, sink, sizeof(sink)));
+        ASSERT(ms_git(checkout, rev, next, sizeof(next)));
+        next[strcspn(next, "\r\n")] = '\0';
+        ASSERT(strcmp(head, next));
+        ASSERT(ms_live_identity(&m, 6, next, false, 1, stale_root));
+        ASSERT(!strcmp(root, stale_root));
+        ASSERT(ms_tool(&m, 7, "z23_code", "{\"sub\":\"find\",\"input\":{\"text\":\"live_identity_fixture\"}}"));
+        ASSERT(ms_live_identity(&m, 8, next, false, 0, stale_root));
+        ASSERT(strcmp(root, stale_root));
+        ASSERT(ms_write_page(checkout, "untracked.txt", "untracked\n"));
+        ASSERT(ms_live_identity(&m, 9, next, true, 0, NULL));
+        ASSERT(ms_tool(&m, 10, "z23_code", "{\"sub\":\"identity\",\"input\":{\"root\":\"/elsewhere\"}}"));
+        ASSERT(has(&m, "BAD_ARGUMENT"));
+        ASSERT(ms_tool(&m, 11, "z23_code", "{\"sub\":\"identity\",\"select\":[]}"));
+        ASSERT(has(&m, "BAD_SELECT"));
+        ASSERT(ms_tool(&m, 12, "z23_code", "{\"sub\":\"identity\",\"select\":[\"data.head\"],\"budget_bytes\":256}"));
+        ASSERT(has(&m, next));
+        ASSERT(has(&m, "\"isError\":false"));
+        ASSERT(ms_replaced_identity(&m, home, checkout));
+        ASSERT(ms_live_identity(&m, 14, next, true, 0, NULL));
+        ASSERT(ms_finish(&m) == 0);
+    } TEST_END
     return failures;
 }
 
@@ -972,8 +1080,6 @@ static int case_select(struct ms *m)
     } TEST_END
     return failures;
 }
-
-static bool ms_board_body(struct ms *m, struct json_value *body);
 
 static bool ms_write_long_refs(const char *dir)
 {
@@ -3844,6 +3950,7 @@ int test_mcp_serve(void)
     failures += case_auto_outside();
     failures += case_args_refused(home);
     failures += case_initialize(home, checkout, head);
+    failures += case_live_identity(home);
     failures += case_long_identity(home);
     failures += case_not_toplevel(home, checkout);
     char docs[PATH_MAX + 16];
