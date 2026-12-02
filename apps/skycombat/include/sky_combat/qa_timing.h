@@ -62,7 +62,9 @@ static inline uint32_t sky_qa_percentile(const uint32_t *sorted, unsigned count,
     return sorted[(rank ? rank : 1u) - 1u];
 }
 
-/* Sorts timing->frame_us in place (no allocation). False when no frame ran. */
+/* Sorts timing->frame_us in place (no allocation). False when no frame ran.
+ * Writes every field of *out: state_digest is 0 until the caller stamps the
+ * simulation digest, so a summary is never formatted with a stale field. */
 static inline bool sky_qa_timing_summarize(struct sky_qa_timing *timing,
                                            struct sky_qa_summary *out)
 {
@@ -70,6 +72,7 @@ static inline bool sky_qa_timing_summarize(struct sky_qa_timing *timing,
     unsigned n = timing->count;
     qsort(timing->frame_us, n, sizeof(timing->frame_us[0]), sky_qa_u32_compare);
     out->frames = n;
+    out->state_digest = 0;
     out->first_frame_us = timing->first_frame_us;
     out->min_us = timing->frame_us[0];
     out->median_us = sky_qa_percentile(timing->frame_us, n, 50);

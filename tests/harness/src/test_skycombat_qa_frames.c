@@ -933,6 +933,9 @@ static int skycombat_timing_pure(void)
         sky_qa_timing_begin(&timing, 1000);
         for (unsigned i = 100; i >= 1; --i)
             sky_qa_timing_record(&timing, 5000, 5000 + i * 10u);
+        /* Poisoned first: summarize must write every field, not leave one to
+         * whatever the stack or the optimizer happens to hold. */
+        memset(&s, 0xa5, sizeof(s));
         ASSERT(sky_qa_timing_summarize(&timing, &s));
         ASSERT_EQ(s.frames, 100u);
         ASSERT_EQ(s.first_frame_us, 5000u);
