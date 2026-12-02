@@ -455,11 +455,44 @@ static bool bf_membership_rpc(struct ballot_fixture *f, const char *method,
     return ok;
 }
 
+static bool bf_block_transactions(struct ballot_fixture *f, const struct uint256 *hash,
+                                  int confirmations)
+{
+    char block_hex[65], tx_hex[65];
+    uint256_get_hex(hash, block_hex);
+    uint256_get_hex(&f->block.vtx[0].hash, tx_hex);
+    for (int verbosity = 1; verbosity <= 2; verbosity++) {
+        struct json_value params = {0}, arg = {0}, result = {0};
+        json_set_array(&params);
+        json_set_str(&arg, block_hex);
+        bool ok = json_push_back(&params, &arg);
+        json_set_int(&arg, verbosity);
+        ok = ok && json_push_back(&params, &arg) &&
+             rpc_table_execute(&f->table, "getblock", &params, &result);
+        const struct json_value *rows = json_get(&result, "tx");
+        const struct json_value *tx = json_at(rows, 0);
+        ok = ok && json_size(rows) == 1 && tx;
+        if (ok && verbosity == 2) {
+            const struct json_value *count = json_get(tx, "confirmations");
+            ok = tx->type == JSON_OBJ && count && count->type == JSON_INT &&
+                 json_get_int(count) == confirmations &&
+                 !strcmp(json_get_str(json_get(tx, "blockhash")), block_hex) &&
+                 json_size(json_get(tx, "vin")) == 1 && json_size(json_get(tx, "vout")) == 1;
+            tx = json_get(tx, "txid");
+        }
+        ok = ok && tx && tx->type == JSON_STR && !strcmp(json_get_str(tx), tx_hex);
+        json_free(&result); json_free(&arg); json_free(&params);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static bool bf_membership_pair(struct ballot_fixture *f, const struct uint256 *hash,
                                int confirmations, const struct uint256 *successor)
 {
     return bf_membership_rpc(f, "getblockheader", hash, confirmations, NULL) &&
-           bf_membership_rpc(f, "getblock", hash, confirmations, successor);
+           bf_membership_rpc(f, "getblock", hash, confirmations, successor) &&
+           bf_block_transactions(f, hash, confirmations);
 }
 
 static bool bf_membership_cases(struct ballot_fixture *f)

@@ -293,13 +293,13 @@ static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *b
     return true;
 }
 
-static bool render_located_tx(struct rawtx_context *ctx, const struct transaction *tx,
-                              const struct uint256 *hash, const struct uint256 *hash_block,
-                              int verbose, struct json_value *result)
+bool rpc_render_located_tx(const struct transaction *tx, const struct uint256 *hash,
+                           const struct uint256 *hash_block, int64_t confirmations,
+                           int verbose, struct json_value *result)
 {
     if (tx->version == IRONWOOD_TX_VERSION || tx->v6_wire.data || tx->v6_wire.size) {
         return transaction_v6_rpc_lookup(tx, hash, hash_block,
-            verbose ? rawtx_confirmations(ctx, hash_block) : 0, verbose != 0, result);
+            confirmations, verbose != 0, result);
     }
     if (verbose == 0) {
         char *hex = zcl_malloc(2 * 1024 * 1024, "tx_hex_buf");
@@ -321,8 +321,7 @@ static bool render_located_tx(struct rawtx_context *ctx, const struct transactio
             json_set_str(result, "TX rendering failed");
             return false;
         }
-        json_push_kv_int(result, "confirmations",
-                         rawtx_confirmations(ctx, hash_block));
+        return json_push_kv_int(result, "confirmations", confirmations);
     }
 
     return true;
@@ -407,7 +406,8 @@ static bool rpc_getrawtransaction(const struct json_value *params, bool help,
         return false;
     }
 
-    bool ok = render_located_tx(ctx, &tx, &hash, &hash_block, verbose, result);
+    int64_t confirmations = verbose ? rawtx_confirmations(ctx, &hash_block) : 0;
+    bool ok = rpc_render_located_tx(&tx, &hash, &hash_block, confirmations, verbose, result);
     transaction_free(&tx);
     return ok;
 }

@@ -11,6 +11,7 @@
 
 #include "platform/time_compat.h"
 #include "controllers/blockchain_controller.h"
+#include "controllers/transaction_controller.h"
 #include "blockchain_controller_internal.h"
 #include "blockchain_genesis_mainnet.h"
 #include "controllers/strong_params.h"
@@ -511,23 +512,32 @@ static bool rpc_getblock_genesis_fallback(struct block *block,
     return rpc_getblock_genesis_decode(block, wire, len);
 }
 
-static void rpc_getblock_push_txids(const struct block *block,
-                                    struct json_value *result)
+static bool rpc_getblock_push_transactions(const struct block *block, const struct uint256 *hash,
+                                           bool details, struct json_value *result)
 {
     struct json_value txids;
     json_init(&txids);
     json_set_array(&txids);
-    for (size_t i = 0; i < block->num_vtx; i++) {
-        char txid[65];
-        uint256_get_hex(&block->vtx[i].hash, txid);
+    bool ok = true;
+    int64_t confirmations = json_get_int(json_get(result, "confirmations"));
+    for (size_t i = 0; ok && i < block->num_vtx; i++) {
+        const struct transaction *tx = &block->vtx[i];
         struct json_value item;
         json_init(&item);
-        json_set_str(&item, txid);
-        (void)json_push_back(&txids, &item);
+        if (details) {
+            ok = rpc_render_located_tx(tx, &tx->hash, hash, confirmations, 1, &item);
+        } else {
+            char txid[65];
+            uint256_get_hex(&tx->hash, txid);
+            json_set_str(&item, txid);
+            ok = item.type == JSON_STR;
+        }
+        ok = ok && json_push_back(&txids, &item);
         json_free(&item);
     }
-    (void)json_push_kv(result, "tx", &txids);
+    ok = ok && json_push_kv(result, "tx", &txids);
     json_free(&txids);
+    return ok;
 }
 
 static bool rpc_getblock_height(const char *s, int *height)
@@ -591,7 +601,8 @@ static bool rpc_getblock_serialize(const struct block *block, struct byte_stream
 }
 
 static bool rpc_getblock_verbose_body(const struct block_index *bi, const struct block *block,
-                                      size_t size, const char *hash_str, struct json_value *result)
+                                      size_t size, const char *hash_str, bool details,
+                                      struct json_value *result)
 {
     if (bi->pprev && bi->pprev->phashBlock &&
         !uint256_eq(bi->pprev->phashBlock, &block->header.hashPrevBlock)) {
@@ -606,7 +617,10 @@ static bool rpc_getblock_verbose_body(const struct block_index *bi, const struct
 
     json_push_kv_int(result, "size", (int64_t)size);
     json_push_kv_int(result, "tx_count", (int64_t)block->num_vtx);
-    rpc_getblock_push_txids(block, result);
+    if (!rpc_getblock_push_transactions(block, bi->phashBlock, details, result)) {
+        json_set_str(result, "Block transaction rendering failed");
+        LOG_FAIL("blockchain", "getblock: could not render transactions for %s", hash_str);
+    }
     return true;
 }
 
@@ -702,7 +716,7 @@ bool rpc_getblock(const struct json_value *params, bool help,
         return ok;
     }
 
-    bool ok = rpc_getblock_verbose_body(bi, &block, serialized.size, hash_str, result);
+    bool ok = rpc_getblock_verbose_body(bi, &block, serialized.size, hash_str, verbose == 2, result);
     stream_free(&serialized);
     block_free(&block);
     return ok;
