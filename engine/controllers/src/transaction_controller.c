@@ -315,6 +315,21 @@ static bool rpc_tx_wire_fields(const struct transaction *tx, struct json_value *
 }
 
 /* Public v4 Sapling amounts are signed zatoshis; omit absent bundles. */
+static bool rpc_tx_sapling_fields(const struct transaction *tx, struct json_value *result)
+{
+    if (!tx->overwintered || tx->version != SAPLING_TX_VERSION ||
+        tx->version_group_id != SAPLING_VERSION_GROUP_ID) return true;
+    if (!json_push_kv_fixed8(result, "valueBalance", tx->value_balance)) {
+        LOG_FAIL("tx", "could not render the Sapling valueBalance field");
+    }
+    if ((tx->num_shielded_spend || tx->num_shielded_output) &&
+        !(json_push_kv_int(result, "sapling_spends", (int64_t)tx->num_shielded_spend) &&
+          json_push_kv_int(result, "sapling_outputs", (int64_t)tx->num_shielded_output) &&
+          json_push_kv_int(result, "sapling_value_balance_zat", tx->value_balance)))
+        return false;
+    return rpc_push_sapling_descriptions(result, tx);
+}
+
 static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *block,
                            struct json_value *result)
 {
@@ -327,19 +342,7 @@ static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *b
                             tx->version == SAPLING_TX_VERSION) &&
         !json_push_kv_int(result, "expiryheight", (int64_t)tx->expiry_height))
         return false;
-    if (tx->overwintered && tx->version == SAPLING_TX_VERSION &&
-        tx->version_group_id == SAPLING_VERSION_GROUP_ID) {
-        if (!json_push_kv_fixed8(result, "valueBalance", tx->value_balance)) {
-            LOG_FAIL("tx", "could not render the Sapling valueBalance field");
-        }
-        if ((tx->num_shielded_spend || tx->num_shielded_output) &&
-            !(json_push_kv_int(result, "sapling_spends", (int64_t)tx->num_shielded_spend) &&
-              json_push_kv_int(result, "sapling_outputs", (int64_t)tx->num_shielded_output) &&
-              json_push_kv_int(result, "sapling_value_balance_zat", tx->value_balance)))
-            return false;
-        return rpc_push_sapling_descriptions(result, tx);
-    }
-    return true;
+    return rpc_tx_sapling_fields(tx, result);
 }
 
 bool rpc_render_block_tx(const struct transaction *tx, struct json_value *result)
