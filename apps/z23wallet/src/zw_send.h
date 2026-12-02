@@ -50,6 +50,7 @@ struct zw_send_plan {
     size_t n;
     struct zw_rcpt to[ZW_SEND_RCPT_MAX];
     int64_t fee;
+    bool explicit_fee; /* Send the reviewed fee even if the node lacks keyed sends. */
 };
 /* Balance of the from-address: displayed is the minconf=0 total, confirmed the
  * confirmed spendable part; known is false when the address has no row. */
@@ -67,7 +68,7 @@ bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bo
 /* Sum of the recipients' amounts (zatoshi); false when one is not a number. */
 bool zw_send_amounts(const struct zw_send_plan *p, int64_t *sum);
 /* z_sendmany params as beta13 sends them: [from,[{address,amount,memo}]] and,
- * with a key, minconf 1, the fee and the idempotency key appended. */
+ * with an explicit fee or key, append minconf 1 and the fee, then the key if present. */
 bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, size_t cap);
 /* The memo of recipient i as hex of its trimmed UTF-8; empty when none is sent. */
 bool zw_memo_hex(const struct zw_rcpt *r, char *out, size_t cap);

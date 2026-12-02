@@ -539,11 +539,13 @@ bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, si
         put_recipient(&b, &p->to[i]);
     }
     jput(&b, "]");
-    if (key) {
+    if (key || p->explicit_fee || p->fee != ZW_DEFAULT_FEE) {
         char fee[40];
         zw_decimal(p->fee, fee, sizeof(fee));
         jput(&b, ",1,");
         jput(&b, fee);
+    }
+    if (key) {
         jput(&b, ",\"");
         jput(&b, key);
         jput(&b, "\"");

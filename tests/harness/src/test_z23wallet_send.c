@@ -215,6 +215,14 @@ static void sv_params(void)
     bool plain = zw_send_params(&p, NULL, out, sizeof(out)) &&
                  !strcmp(out, "[\"" Z0 "\",[{\"address\":\"" T1 "\",\"amount\":\"1.5\"}]]");
     CHECK("z_sendmany params byte-exact, keyed and unkeyed; no memo to a t-address", keyed && plain);
+    p.explicit_fee = true;
+    CHECK("opt-in default fee is explicit in beta15 legacy params", zw_send_params(&p, NULL, out, sizeof(out)) &&
+          !strcmp(out, "[\"" Z0 "\",[{\"address\":\"" T1 "\",\"amount\":\"1.5\"}],1,0.0001]"));
+    p.fee = 25000;
+    CHECK("the reviewed custom fee survives fallback to an unkeyed node", zw_send_params(&p, NULL, out, sizeof(out)) &&
+          !strcmp(out, "[\"" Z0 "\",[{\"address\":\"" T1 "\",\"amount\":\"1.5\"}],1,0.00025]"));
+    CHECK("the keyed request carries the same custom fee", zw_send_params(&p, "zq-KEY", out, sizeof(out)) &&
+          !strcmp(out, "[\"" Z0 "\",[{\"address\":\"" T1 "\",\"amount\":\"1.5\"}],1,0.00025,\"zq-KEY\"]"));
     plan1(&p, Z0, Z1, "0.001", "  hi \xC3\xA9\n");
     CHECK("memo: the trimmed UTF-8 as lowercase hex", zw_send_params(&p, NULL, out, sizeof(out)) &&
           !strcmp(out, "[\"" Z0 "\",[{\"address\":\"" Z1 "\",\"amount\":\"0.001\",\"memo\":\"686920c3a9\"}]]"));
