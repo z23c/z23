@@ -586,15 +586,10 @@ static int mirror_source_open(struct mirror_source *s, bool operator_repair,
      * the shared progress_store_db() handle under progress_store_tx_lock, which
      * a multi-second scan would hold against the consensus reducer. WAL lets
      * this reader see the last committed snapshot; we never WRITE coins_kv. */
-    char pkv_path[PROGRESS_STORE_PATH_MAX];
-    if (!progress_store_path(pkv_path, sizeof(pkv_path)))
+    s->db = progress_store_open_reader();
+    if (!s->db)
         LOG_RETURN(UTXO_MIRROR_REBUILD_ERROR, "utxo_mirror",
-                   "rebuild: progress store path unavailable");
-    if (sqlite3_open_v2(pkv_path, &s->db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-        (void)mirror_source_close(s);
-        LOG_RETURN(UTXO_MIRROR_REBUILD_ERROR, "utxo_mirror",
-                   "rebuild: open ro progress.kv failed: %s", pkv_path);
-    }
+                   "rebuild: could not open the progress store snapshot reader");
     sqlite3_busy_timeout(s->db, 5000);
     /* ONE read snapshot for the frontier AND the scan (frontier read first so
      * WAL pins the snapshot there). */
