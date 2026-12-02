@@ -465,6 +465,37 @@ int t_make_ignores_ephemeral_lint_fixture_sources(void)
     return failures;
 }
 
+/* Two sub-makes that each decide one tool is out of date race on a shared
+ * temp file: the first mv takes it and the second fails, which ended a cold
+ * matrix with no verdict. A recipe may name "$@.tmp" only with a
+ * per-process suffix after it: the PID ("$@.tmp.$$$$") or a mktemp
+ * template ("$@.tmp.XXXXXX"). A bare name is the shared file. */
+static size_t fixed_tmp_names(const char *s)
+{
+    size_t hits = 0;
+    for (const char *p = strstr(s, "$@.tmp"); p; p = strstr(p + 1, "$@.tmp"))
+        if (p[6] != '.')
+            hits++;
+    return hits;
+}
+
+int t_make_recipes_never_name_a_fixed_tmp_output(void)
+{
+    int failures = 0;
+    char *buf = NULL;
+    char path[PATH_MAX];
+    TEST("a Makefile recipe never names a fixed $@.tmp output") {
+        ASSERT(repo_path(path, sizeof(path), "Makefile") == 0);
+        ASSERT(read_entire_file(path, &buf) == 0);
+        /* Not vacuous: the per-process forms are what the recipes use. */
+        ASSERT(count_occurrences(buf, "$@.tmp") >= 40);
+        ASSERT_EQ(fixed_tmp_names(buf), (size_t)0);
+        PASS();
+    } _test_next:;
+    free(buf);
+    return failures;
+}
+
 int t_production_comments_do_not_carry_refactor_scaffold_labels(void)
 {
     int failures = 0;

@@ -538,6 +538,7 @@ int t_boot_genesis_init_preserves_restored_authority_contract(void);
 int t_refold_from_anchor_explicit_span_gate_contract(void);
 int t_sha3_window_tool_check_contract(void);
 int t_make_ignores_ephemeral_lint_fixture_sources(void);
+int t_make_recipes_never_name_a_fixed_tmp_output(void);
 int t_block_index_flat_atomic_save_contract(void);
 int t_process_block_split_uses_reducer_language(void);
 int t_production_comments_do_not_carry_refactor_scaffold_labels(void);

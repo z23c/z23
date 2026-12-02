@@ -1278,6 +1278,7 @@ static const struct lint_gate_entry g_lint_gate_entries[] = {
     S_(t_refold_from_anchor_explicit_span_gate_contract),
     S_(t_sha3_window_tool_check_contract),
     S_(t_make_ignores_ephemeral_lint_fixture_sources),
+    S_(t_make_recipes_never_name_a_fixed_tmp_output),
     S_(t_block_index_flat_atomic_save_contract),
     S_(t_projection_deferral_is_not_block_rejected_contract),
     S_(t_trusted_peer_stall_guard_contract),
