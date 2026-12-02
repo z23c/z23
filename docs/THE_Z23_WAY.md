@@ -82,7 +82,8 @@ macOS keep the refusal.
    worker's checkout. Run heavy builds through `devbuild --wait` where a host
    has it; elsewhere run `make` directly. Build first with `make dev-bin`.
 2. **Brief.** `build/bin/z23 code guide <paths>` returns the nearest
-   `AGENTS.md` rules, test groups, wiki lessons and first commands. Then
+   `AGENTS.md` rules, test groups, the orientation facts anchored to lines
+   of those paths, wiki lessons and first commands. Then
    `code map`, `code owner <path>` and `code impact <path>`; search with
    `git grep`. Check [AGENT_TRAPS.md](agent/AGENT_TRAPS.md) before repairing
    something that may be intentional.

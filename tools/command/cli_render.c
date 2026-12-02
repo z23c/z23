@@ -1616,6 +1616,44 @@ static void code_guide_owners(struct buf *b, const struct zcl_cli_render_env *e,
     }
     if (owners->num_children > count) emit_kv_wrap(b, e, 6, "more", "Additional owners omitted from text.");
 }
+/* One fact: topic.key, the claim, and the literal a gate re-proves. */
+static void code_guide_fact(struct buf *b, const struct zcl_cli_render_env *e,
+                            const struct json_value *fact)
+{
+    const char *topic = json_get_str(json_get(fact, "topic"));
+    const char *key = json_get_str(json_get(fact, "key"));
+    const char *claim = json_get_str(json_get(fact, "claim"));
+    const char *anchor = json_get_str(json_get(fact, "anchor"));
+    char name[128];
+    if (topic && key && snprintf(name, sizeof name, "%s.%s", topic, key) > 0)
+        emit_kv_wrap(b, e, 6, "fact", name);
+    if (claim && claim[0]) emit_kv_wrap(b, e, 6, "claim", claim);
+    if (anchor && anchor[0]) emit_kv_wrap(b, e, 6, "anchor", anchor);
+}
+
+/* The orientation facts, each with the literal a gate re-proves, then how
+ * many more the paths name than the rows shown. */
+static void code_guide_facts(struct buf *b, const struct zcl_cli_render_env *e,
+                              const struct json_value *data)
+{
+    const struct json_value *facts = json_get(data, "facts");
+    if (facts && facts->type == JSON_ARR) {
+        size_t count = facts->num_children < 16 ? facts->num_children : 16;
+        for (size_t i = 0; i < count; ++i)
+            code_guide_fact(b, e, json_at(facts, i));
+        if (facts->num_children > count)
+            emit_kv_wrap(b, e, 6, "more", "Additional facts omitted from text.");
+    }
+    const struct json_value *facts_total = json_get(data, "facts_total");
+    if (facts_total && facts_total->type == JSON_INT) {
+        char note[160];
+        if (snprintf(note, sizeof note,
+                     "%lld orientation facts name these paths; dev agent orient "
+                     "--query=<path> lists them all.",
+                     (long long)json_get_int(facts_total)) > 0)
+            emit_kv_wrap(b, e, 6, "note", note);
+    }
+}
 static void code_guide_lessons(struct buf *b, const struct zcl_cli_render_env *e,
                                const struct json_value *lessons)
 {
@@ -1649,14 +1687,10 @@ static void code_guide_provenance(struct buf *b, const struct zcl_cli_render_env
         emit_kv_wrap(b, e, 6, "binding", failure_binding);
     code_guide_strings(b, e, json_get(failure, "failed_groups"), "failed_test");
 }
-static void render_code_guide_brief(struct buf *b, const struct zcl_cli_render_env *e,
-                                    const struct json_value *data)
+/* The notes under the sections: what was unmapped, unavailable, capped or cut. */
+static void code_guide_notes(struct buf *b, const struct zcl_cli_render_env *e,
+                              const struct json_value *data)
 {
-    code_guide_provenance(b, e, data);
-    code_guide_owners(b, e, json_get(data, "owners"));
-    code_guide_strings(b, e, json_get(data, "tests"), "test");
-    code_guide_lessons(b, e, json_get(data, "lessons"));
-    code_guide_strings(b, e, json_get(data, "next"), "next");
     const struct json_value *unmapped = json_get(data, "tests_unmapped");
     const char *unavailable = json_get_str(json_get(data, "lessons_unavailable"));
     if (unmapped && unmapped->type == JSON_BOOL && json_get_bool(unmapped))
@@ -1672,6 +1706,17 @@ static void render_code_guide_brief(struct buf *b, const struct zcl_cli_render_e
     if (truncated && truncated->type == JSON_BOOL && json_get_bool(truncated))
         emit_kv_wrap(b, e, 6, "note", "Guide is truncated; some context omitted.");
     code_guide_strings(b, e, json_get(data, "cut"), "cut");
+}
+static void render_code_guide_brief(struct buf *b, const struct zcl_cli_render_env *e,
+                                    const struct json_value *data)
+{
+    code_guide_provenance(b, e, data);
+    code_guide_owners(b, e, json_get(data, "owners"));
+    code_guide_strings(b, e, json_get(data, "tests"), "test");
+    code_guide_facts(b, e, data);
+    code_guide_lessons(b, e, json_get(data, "lessons"));
+    code_guide_strings(b, e, json_get(data, "next"), "next");
+    code_guide_notes(b, e, data);
 }
 
 /* Legacy code.guide retains its copyable recipe. */

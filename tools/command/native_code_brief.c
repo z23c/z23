@@ -5,7 +5,9 @@
  * names the nearest AGENTS.md owner of each path, the test groups the shared
  * impact rules route those paths to, the fleet-wiki lessons that concern those paths (at most 3, ranked exact
  * applies_to, directory prefix, file stem; public pages from keys without a
- * role are dropped), and the first commands to run. Local reads also resolve HEAD and inspect the
+ * role are dropped), the orientation facts whose anchor is a line of those
+ * paths (each with the literal a gate re-proves on every commit, so an edit
+ * that moves the line must move the anchor), and the first commands to run. Local reads also resolve HEAD and inspect the
  * latest test-run artifact; that artifact has no source revision, so its
  * failures are always labeled revision-unbound. AGENTS.md reads and wiki
  * searches retain their existing bounds; with no node the lessons are marked
@@ -40,13 +42,14 @@
 #define CB_MAX_PATHS 16
 #define CB_PATH_CAP 256
 #define CB_TOPIC_MAX 64
-#define CB_BUDGET_DEFAULT 2048
+#define CB_BUDGET_DEFAULT 4096 /* a complete brief of a fact-rich file is ~3.3 KiB */
 #define CB_BUDGET_MIN 256
 #define CB_BUDGET_MAX 8192
 #define CB_MAX_OWNERS 8
 #define CB_OWNER_RULES 4
 #define CB_RULE_CAP 200
 #define CB_MAX_TESTS 12
+#define CB_MAX_FACTS 16 /* orient facts one brief names; the rest are counted */
 #define CB_MAX_LESSONS 3
 #define CB_LESSON_DEFAULT 2 /* lessons returned when the caller sets no budget */
 #define CB_MAX_WITHHELD 16
@@ -82,6 +85,15 @@ struct cb_lesson {
     const char *stale_reason; /* NULL when fresh */
 };
 
+/* One orientation fact from engine/composition/facts/. Every field points
+ * into the compiled-in table, so a fact owns nothing. */
+struct cb_fact {
+    const char *topic;
+    const char *key;
+    const char *claim;
+    const char *anchor;
+};
+
 struct cb_brief {
     char paths[CB_MAX_PATHS][CB_PATH_CAP];
     size_t npaths;
@@ -92,6 +104,10 @@ struct cb_brief {
     char tests[CB_MAX_TESTS][ZCL_AGENT_IMPACT_GROUP_MAX];
     size_t ntests;
     bool unmapped, test_evidence_unavailable;
+    struct cb_fact facts[CB_MAX_FACTS];
+    size_t nfacts;
+    size_t facts_total; /* every fact the paths name; rows can fall short of it */
+    bool cut_facts;     /* rows removed to fit the budget */
     struct cb_lesson lessons[CB_MAX_LESSONS + 1];
     size_t nlessons;
     size_t lesson_limit; /* 0 = CB_MAX_LESSONS */
@@ -480,6 +496,43 @@ static void cb_collect_tests(struct cb_brief *b)
             cb_add_test(b, acc->groups[g]);
     }
     free(accs);
+}
+
+/* ── orientation facts ────────────────────────────────
+ * The fact table in engine/composition/facts/ is compiled into the binary,
+ * so a fact is four pointers into static storage and owns nothing. A fact is
+ * named when its file is a requested path or lies under a requested
+ * directory. check-orient-facts re-proves every anchor on each commit; the
+ * brief is where an editor learns, before editing, which lines carry one. */
+
+static bool cb_fact_applies(const struct cb_brief *b, const char *path)
+{
+    for (size_t i = 0; i < b->npaths; i++) {
+        size_t n = strlen(b->paths[i]);
+        if (strncmp(path, b->paths[i], n) == 0 &&
+            (path[n] == '\0' || path[n] == '/'))
+            return true;
+    }
+    return false;
+}
+
+static void cb_collect_facts(struct cb_brief *b)
+{
+#define ZCL_FACT_TOPIC(topic_, blurb_)
+#define ZCL_FACT(topic_, key_, claim_, path_, anchor_)                       \
+    if (cb_fact_applies(b, path_)) {                                          \
+        if (b->nfacts < CB_MAX_FACTS) {                                       \
+            b->facts[b->nfacts].topic = topic_;                               \
+            b->facts[b->nfacts].key = key_;                                   \
+            b->facts[b->nfacts].claim = claim_;                               \
+            b->facts[b->nfacts].anchor = anchor_;                             \
+            b->nfacts++;                                                      \
+        }                                                                     \
+        b->facts_total++;                                                     \
+    }
+#include "../../engine/composition/facts/index.def"
+#undef ZCL_FACT
+#undef ZCL_FACT_TOPIC
 }
 
 /* ── lessons ──────────────────────────────────────────────────────────── */
@@ -1326,9 +1379,9 @@ static bool cb_push_failure(struct json_value *data, const struct cb_brief *b)
 
 static bool cb_push_cut(struct json_value *data, const struct cb_brief *b)
 {
-    static const char *const names[] = {"lessons", "failure", "tests",
+    static const char *const names[] = {"lessons", "failure", "facts", "tests",
                                         "owner_rules", "owners", "revision", "next"};
-    const bool flags[] = {b->cut_lessons, b->cut_failure, b->cut_tests,
+    const bool flags[] = {b->cut_lessons, b->cut_failure, b->cut_facts, b->cut_tests,
                           b->cut_rules, b->cut_owners, b->cut_revision, b->cut_next};
     struct json_value arr;
     bool any = false, ok = true;
@@ -1357,6 +1410,34 @@ static bool cb_push_tests(struct json_value *data, const struct cb_brief *b)
     json_free(&arr);
     return ok && (!b->unmapped || json_push_kv_bool(data, "tests_unmapped", true)) &&
            (!b->test_evidence_unavailable || json_push_kv_bool(data, "test_evidence_unavailable", true));
+}
+
+/* Each fact with the literal a gate re-proves. Rows can fall short of the
+ * paths' facts by the cap or by the budget; either way facts_total says how
+ * many lines a gate re-proves, and it survives a cut that takes every row. */
+static bool cb_push_facts(struct json_value *data, const struct cb_brief *b)
+{
+    struct json_value arr;
+    bool ok = true;
+    if (b->facts_total == 0)
+        return true;
+    json_init(&arr);
+    json_set_array(&arr);
+    for (size_t i = 0; ok && i < b->nfacts; i++) {
+        struct json_value o;
+        json_init(&o);
+        json_set_object(&o);
+        ok = json_push_kv_str(&o, "topic", b->facts[i].topic) &&
+             json_push_kv_str(&o, "key", b->facts[i].key) &&
+             json_push_kv_str(&o, "claim", b->facts[i].claim) &&
+             json_push_kv_str(&o, "anchor", b->facts[i].anchor) &&
+             json_push_back(&arr, &o);
+        json_free(&o);
+    }
+    if (ok) ok = json_push_kv(data, "facts", &arr);
+    json_free(&arr);
+    return ok && (b->nfacts >= b->facts_total ||
+                  json_push_kv_int(data, "facts_total", (int64_t)b->facts_total));
 }
 
 static bool cb_push_next_cmds(struct json_value *data, const struct cb_brief *b)
@@ -1453,7 +1534,7 @@ static bool cb_build(const struct cb_brief *b, struct json_value *data)
     json_set_object(data);
     return json_push_kv_str(data, "schema", "zcl.code_guide_brief.v1") &&
            cb_push_provenance(data, b) && cb_push_routing(data, b) &&
-           cb_push_lesson_evidence(data, b) &&
+           cb_push_facts(data, b) && cb_push_lesson_evidence(data, b) &&
            ((b->cut_next && b->nnext == 0) || cb_push_next_cmds(data, b)) &&
            cb_push_cut(data, b);
 }
@@ -1469,6 +1550,9 @@ static bool cb_reduce(struct cb_brief *b)
         b->cut_failure = true;
     } else if (!b->cut_lessons) {
         b->cut_lessons = true;
+    } else if (b->nfacts) {
+        b->nfacts--;
+        b->cut_facts = true;
     } else if (b->ntests) {
         b->ntests--;
         b->cut_tests = true;
@@ -1546,6 +1630,7 @@ void zcl_code_brief_render(const struct zcl_command_request *request,
     cb_collect_revision(b);
     cb_collect_owners(b, zcl_native_source_root(request));
     cb_collect_tests(b);
+    cb_collect_facts(b);
     cb_collect_failure(b);
     cb_collect_lessons(request, b);
     cb_build_next(b);

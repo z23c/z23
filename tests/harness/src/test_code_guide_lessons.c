@@ -400,7 +400,8 @@ static int cgl_guide_cases(void)
         ASSERT(json_get(&r.data, "tests") != NULL);
         ASSERT(json_size(json_get(&r.data, "lessons")) == 2u &&
                json_write(json_get(&r.data, "lessons"), NULL, 0) < 700);
-        ASSERT(json_write(&r.data, NULL, 0) <= 2048);
+        /* The default call stays inside the default budget. */
+        ASSERT(json_write(&r.data, NULL, 0) <= 4096);
         zcl_command_reply_free(&r);
         ASSERT(cgl_guide(root, "engine/composition/src/boot_fleet_board.c", &r));
         ASSERT_EQ(json_size(json_get(&r.data, "lessons")), 3u);

@@ -11,7 +11,8 @@
  * reader that needed them and thrown away with that reader's context. Every
  * one of those maps is now a row in engine/composition/facts/, carrying the
  * path it was read from and a literal anchor that a lint gate re-proves on
- * every commit. This leaf is the only renderer of that table.
+ * every commit. This leaf answers queries over that table; code guide
+ * (native_code_brief.c) names the rows whose file is one of its paths.
  *
  * SOURCE. Include "../../engine/composition/facts/index.def" with
  * ZCL_FACT_TOPIC(topic, blurb) and ZCL_FACT(topic, key, claim, path, anchor)

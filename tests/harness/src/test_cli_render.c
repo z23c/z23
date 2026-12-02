@@ -1111,6 +1111,33 @@ static int test_code_guide_brief(void)
 }
 
 
+/* The orientation facts and their count render as text an editor reads. */
+static int test_code_guide_brief_facts(void)
+{
+    int failures = 0;
+    TEST("code.guide renders orientation facts, their anchor and the count") {
+        const char *doc = "{\"schema\":\"zcl.result.v1\",\"command\":\"code.guide\",\"ok\":true,\"data\":{"
+            "\"schema\":\"zcl.code_guide_brief.v1\","
+            "\"facts\":[{\"topic\":\"landing.queue\",\"key\":\"agentq_requeue_cap\","
+            "\"claim\":\"Requeues while under three attempts\",\"anchor\":\"r->attempt < 3\"}],"
+            "\"facts_total\":34}}";
+        const char *none = "{\"schema\":\"zcl.result.v1\",\"command\":\"code.guide\",\"ok\":true,\"data\":{"
+            "\"schema\":\"zcl.code_guide_brief.v1\",\"owners\":[]}}";
+        struct zcl_cli_render_env e = cr_env(80, false); char out[2048];
+        ASSERT(zcl_cli_render_doc(doc, strlen(doc), "code.guide", &e, out, sizeof(out)) > 0);
+        ASSERT(strstr(out, "landing.queue.agentq_requeue_cap"));
+        ASSERT(strstr(out, "r->attempt < 3"));
+        ASSERT(strstr(out, "Requeues while under three attempts"));
+        ASSERT(strstr(out, "34 orientation facts") && strstr(out, "dev agent orient"));
+        ASSERT(cr_max_line_width(out) <= 80);
+        ASSERT(zcl_cli_render_doc(none, strlen(none), "code.guide", &e, out, sizeof(out)) > 0);
+        ASSERT(!strstr(out, "anchor") && !strstr(out, "orient"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+
 /* ── unit: brief colorization ──────────────────────────────────────── */
 static int test_brief_render(void)
 {
@@ -1913,6 +1940,7 @@ int test_cli_render(void)
     failures += test_data_tree_render();
     failures += test_guide_tree_render();
     failures += test_code_guide_brief();
+    failures += test_code_guide_brief_facts();
     failures += test_app_hint_shell_words();
     failures += test_app_hint_program_path();
     failures += test_brief_render();

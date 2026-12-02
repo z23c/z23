@@ -2868,6 +2868,108 @@ static int test_code_territory_selected_root(void)
     return failures;
 }
 
+/* The brief names the orientation facts whose anchor is a line of the paths,
+ * so an editor learns which lines a gate re-proves before moving one. */
+static int test_code_guide_facts(void)
+{
+    int failures = 0;
+    TEST("guide names the orientation facts pinned to a file") {
+        char cwd[512];
+        struct zcl_command_reply guide;
+        const struct json_value *facts, *fact = NULL;
+        ASSERT(getcwd(cwd, sizeof cwd) != NULL);
+        cg_guide_paths(cwd, "tools/command/native_devagent_queue.c", &guide);
+        ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+        facts = json_get(&guide.data, "facts");
+        ASSERT(facts && facts->type == JSON_ARR && json_size(facts) > 0);
+        for (size_t i = 0; i < json_size(facts); i++) {
+            const struct json_value *f = json_at(facts, i);
+            if (strcmp(json_get_str(json_get(f, "key")), "agentq_requeue_cap") == 0)
+                fact = f;
+        }
+        ASSERT(fact != NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(fact, "topic")), "landing.queue");
+        ASSERT_STR_EQ(json_get_str(json_get(fact, "anchor")),
+                      "dvq_rate_limited(runtext) && r->attempt < 3");
+        ASSERT(strncmp(json_get_str(json_get(fact, "claim")),
+                       "dev.agent.queue requeues", 23) == 0);
+        ASSERT(json_get(&guide.data, "facts_total") == NULL);
+        zcl_command_reply_free(&guide);
+        PASS();
+    }
+    TEST("guide names no fact for a file none pins") {
+        char cwd[512];
+        struct zcl_command_reply guide;
+        ASSERT(getcwd(cwd, sizeof cwd) != NULL);
+        cg_guide_paths(cwd, "zz_no_impact_fixture.c", &guide);
+        ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT(json_get(&guide.data, "facts") == NULL);
+        ASSERT(json_get(&guide.data, "facts_total") == NULL);
+        zcl_command_reply_free(&guide);
+        PASS();
+    }
+    TEST("guide caps a directory's facts at sixteen and counts the rest") {
+        char cwd[512];
+        struct zcl_command_reply guide;
+        struct json_value input;
+        const struct json_value *facts, *total;
+        ASSERT(getcwd(cwd, sizeof cwd) != NULL);
+        json_init(&input);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "paths", "tools/command"));
+        ASSERT(json_push_kv_int(&input, "budget", 8192));
+        struct zcl_command_context ctx = {.source_root = cwd};
+        struct zcl_command_request request = {.input = &input, .context = &ctx};
+        zcl_command_reply_init(&guide, "zcl.test.code_guide.v1");
+        zcl_native_handle_code_guide(&request, &guide);
+        json_free(&input);
+        ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+        /* More than sixteen facts name files under tools/command; the count
+         * says how many, and it is not itself cut. */
+        facts = json_get(&guide.data, "facts");
+        total = json_get(&guide.data, "facts_total");
+        ASSERT(facts && json_size(facts) >= 1 && json_size(facts) <= 16);
+        ASSERT(total && json_get_int(total) > 16);
+        ASSERT(json_get_int(total) > (int64_t)json_size(facts));
+        zcl_command_reply_free(&guide);
+        PASS();
+    }
+    TEST("a tight budget cuts facts and still counts them") {
+        char cwd[512];
+        struct zcl_command_reply guide;
+        struct json_value input;
+        const struct json_value *facts, *cut, *total;
+        bool cut_facts = false;
+        ASSERT(getcwd(cwd, sizeof cwd) != NULL);
+        json_init(&input);
+        json_set_object(&input);
+        ASSERT(json_push_kv_str(&input, "paths", "tools/command/native_devagent_queue.c"));
+        ASSERT(json_push_kv_int(&input, "budget", 256));
+        struct zcl_command_context ctx = {.source_root = cwd};
+        struct zcl_command_request request = {.input = &input, .context = &ctx};
+        zcl_command_reply_init(&guide, "zcl.test.code_guide.v1");
+        zcl_native_handle_code_guide(&request, &guide);
+        json_free(&input);
+        ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+        /* Whatever rows the budget keeps, the count of lines a gate re-proves
+         * is whole, the cut is named, and the data object honors the budget. */
+        facts = json_get(&guide.data, "facts");
+        total = json_get(&guide.data, "facts_total");
+        ASSERT(total && json_get_int(total) == 5);
+        ASSERT(!facts || json_size(facts) < 5);
+        cut = json_get(&guide.data, "cut");
+        for (size_t i = 0; i < json_size(cut); i++)
+            if (strcmp(json_get_str(json_at(cut, i)), "facts") == 0)
+                cut_facts = true;
+        ASSERT(cut_facts);
+        ASSERT(json_write(&guide.data, NULL, 0) <= 256);
+        zcl_command_reply_free(&guide);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_code_impact(void)
 {
     int failures = 0;
@@ -2882,6 +2984,7 @@ int test_code_impact(void)
     failures += test_code_devagent_routes();
     failures += test_registration_gate_impact();
     failures += test_code_brief_selects_mcp_serve();
+    failures += test_code_guide_facts();
     failures += test_objectives_catalog_selects_dev_land();
     failures += test_command_table_selects_input_bounds();
     failures += test_code_route_completeness();
