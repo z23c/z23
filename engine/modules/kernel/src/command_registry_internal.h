@@ -62,10 +62,17 @@ bool command_registry_input_type_why(const char *key,
 
 /* ── command_registry_mcp_telemetry_input.c ───────────────────────────
  * Leaf-scoped types for the ops.telemetry.mcp.* keys; the last arm of
- * cr_leaf_special_descriptor's chain in command_registry_input_types.c. */
+ * command_registry_leaf_special_descriptor's chain in input_budget.c. */
 bool command_registry_mcp_telemetry_descriptor(
     const struct zcl_command_spec *spec, const char *key,
     struct zcl_command_input_descriptor *out);
+
+/* Leaf descriptors shared by schema/type validation and inbox refusal text.
+ * Internal callers supply non-NULL arguments and a zeroed output. */
+bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spec,
+    const char *key, struct zcl_command_input_descriptor *out);
+bool command_registry_board_inbox_descriptor(const struct zcl_command_spec *spec,
+    const char *key, struct zcl_command_input_descriptor *out);
 
 /* ── command_registry_input_validate.c ──────────────────────────────── */
 const char *command_registry_required_discovery_key(const char *path);

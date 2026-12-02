@@ -18,6 +18,7 @@
 #include "session/fleet_board_proto.h"
 
 #include <stdio.h>
+#include <inttypes.h>
 #include <string.h>
 
 const char *command_registry_required_discovery_key(const char *path)
@@ -47,9 +48,21 @@ bool command_registry_input_required_discovery(
     return false;
 }
 
+static bool cr_board_inbox_failure(const char *key,
+    const struct zcl_command_input_descriptor *d, char *why, size_t why_size)
+{
+    if (why && why_size)
+        snprintf(why, why_size, "input key '%s' must be a whole number from %" PRId64 " to %" PRId64,
+                 key, d->minimum, d->maximum);
+    return false;
+}
+
 static bool cr_input_failure(const struct zcl_command_spec *spec,
     const char *key, const struct json_value *value, char *why, size_t why_size)
 {
+    struct zcl_command_input_descriptor d = {0};
+    if (command_registry_board_inbox_descriptor(spec, key, &d))
+        return cr_board_inbox_failure(key, &d, why, why_size);
     if (!strcmp(spec->path, "app.edit") && !strcmp(key, "content")) {
         if (why && why_size) snprintf(why, why_size,
             "app.edit content must be a UTF-8 string of at most %u bytes (empty is allowed)",

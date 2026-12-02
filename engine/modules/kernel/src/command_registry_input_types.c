@@ -1326,23 +1326,6 @@ static bool cr_general_descriptor(
     return true;
 }
 
-/* Leaf-scoped descriptor specials that predate the general tables below. */
-static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
-                                       const char *key,
-                                       struct zcl_command_input_descriptor *out)
-{
-    if ((!strcmp(spec->path, "fleet.steer.evidence") && !strcmp(key, "owner_receipt")) ||
-        (!strcmp(spec->path, "discover.validate") && !strcmp(key, "example"))) {
-        out->type = JSON_OBJ; return true;
-    }
-    if ((!strcmp(spec->path, "ops.slot.install") && !strcmp(key, "release")) ||
-        (!strcmp(spec->path, "app.library") && !strcmp(key, "datadir")) ||
-        (!strcmp(spec->path, "ops.host.gc") && !strcmp(key, "epoch"))) {
-        out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
-    }
-    return command_registry_mcp_telemetry_descriptor(spec, key, out);
-}
-
 static bool cr_exact64_field(const struct zcl_command_spec *spec, const char *key)
 {
     return command_registry_board_list_text_key(spec->path, key) ||
@@ -1357,8 +1340,9 @@ bool zcl_command_registry_input_descriptor(
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     if (!cr_descriptor_declared(spec, key)) return false;
+    if (command_registry_board_inbox_descriptor(spec, key, out)) return true;
     if (command_registry_confined_descriptor(spec, key, out)) return true;
-    if (cr_leaf_special_descriptor(spec, key, out)) return true;
+    if (command_registry_leaf_special_descriptor(spec, key, out)) return true;
     if (command_registry_dev_control_descriptor(spec, key, out)) return true;
     if (!strcmp(spec->path, "fleet.board.list") && !strcmp(key, "before_created_at")) {
         out->type = JSON_INT; out->minimum = 1; out->maximum = INT64_MAX; return true;
@@ -1412,6 +1396,13 @@ static bool cr_descriptor_array_ok(const struct json_value *value,
     return cr_str_array(value, d->max_items, d->item_max_bytes, d->allows_empty_items);
 }
 
+static bool cr_descriptor_integer_ok(const struct json_value *value,
+                                     const struct zcl_command_input_descriptor *d)
+{
+    return (d->allows_string && cr_nonempty_str(value, d->max_bytes)) ||
+           cr_int_range(value, d->minimum, d->maximum);
+}
+
 static bool cr_descriptor_value_ok(const char *key,
                                     const struct json_value *value,
                                     const struct zcl_command_input_descriptor *d)
@@ -1424,7 +1415,7 @@ static bool cr_descriptor_value_ok(const char *key,
         return true;
     }
     if (d->type == JSON_INT)
-        return cr_int_range(value, d->minimum, d->maximum);
+        return cr_descriptor_integer_ok(value, d);
     if (d->type == JSON_BOOL)
         return value->type == JSON_BOOL;
     if (d->type == JSON_OBJ) return value->type == JSON_OBJ;

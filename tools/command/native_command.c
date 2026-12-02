@@ -536,14 +536,28 @@ static bool schema_array_shape(struct json_value *shape,
     return ok;
 }
 
+static bool schema_integer_shape(struct json_value *shape,
+                                  const struct zcl_command_input_descriptor *d)
+{
+    bool ok = json_push_kv_str(shape, "type", "integer") &&
+        json_push_kv_int(shape, "minimum", d->minimum) &&
+        json_push_kv_int(shape, "maximum", d->maximum);
+    if (!ok || !d->allows_string) return ok;
+    struct json_value alternate;
+    json_init(&alternate); json_set_object(&alternate);
+    ok = schema_string_shape(&alternate, 1, d->max_bytes) &&
+        json_push_kv_str(&alternate, "interpretation", "handler-coerced decimal integer") &&
+        json_push_kv(shape, "also_accepts", &alternate);
+    json_free(&alternate);
+    return ok;
+}
+
 static bool schema_known_shape(struct json_value *shape,
                                 const struct zcl_command_input_descriptor *d)
 {
     switch (d->type) {
     case JSON_INT:
-        return json_push_kv_str(shape, "type", "integer") &&
-               json_push_kv_int(shape, "minimum", d->minimum) &&
-               json_push_kv_int(shape, "maximum", d->maximum);
+        return schema_integer_shape(shape, d);
     case JSON_BOOL:
         return json_push_kv_str(shape, "type", "boolean");
     case JSON_OBJ:

@@ -1576,6 +1576,60 @@ static int t_land_forecast_width_dispatch(void)
     return failures;
 }
 
+static bool cib_json_shape(const char *path, const char *text);
+
+static bool cib_inbox_dispatch_ok(bool got, bool accepted,
+    enum zcl_command_exit code, const char *out, const char *key)
+{
+    if (!got) return false;
+    if (accepted) return code == ZCL_COMMAND_EXIT_OK && g_cib_handler_calls == 1;
+    return code == ZCL_COMMAND_EXIT_INVALID && !g_cib_handler_calls &&
+        strstr(out, key) && strstr(out, "whole number from");
+}
+
+static int cib_board_inbox_numbers(const char *path)
+{
+    int failures = 0;
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), path, NULL);
+    CIB_CHECK("board inbox leaf exists", spec != NULL);
+    if (!spec) return failures + 1;
+    struct zcl_command_spec stub = *spec;
+    stub.handler = cib_counting_handler;
+    const struct { const char *key; int64_t lo, hi; } bounds[] = {
+        {"text_max", 0, FLEET_BOARD_TEXT_MAX}, {"limit", 1, FLEET_BOARD_INBOX_ROWS_MAX},
+        {"after", 0, INT64_MAX},
+    };
+    static char out[65536];
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); ++i) {
+        struct zcl_command_input_descriptor d;
+        CIB_CHECK("board inbox exposes the node numeric bounds",
+            zcl_command_registry_input_descriptor(spec, bounds[i].key, &d) &&
+            d.type == JSON_INT && d.minimum == bounds[i].lo && d.maximum == bounds[i].hi &&
+            d.allows_string == !strcmp(bounds[i].key, "text_max"));
+        const int64_t values[] = {bounds[i].lo - 1, bounds[i].lo, bounds[i].hi};
+        for (size_t j = 0; j < 3; ++j) {
+            enum zcl_command_exit code;
+            g_cib_handler_calls = 0;
+            bool got = cib_execute_int(&stub, bounds[i].key, values[j], out, sizeof(out), &code);
+            CIB_CHECK("board inbox numeric boundaries reach dispatch or refuse precisely",
+                cib_inbox_dispatch_ok(got, j != 0, code, out, bounds[i].key));
+        }
+    }
+    CIB_CHECK("board inbox accepts the observed 220 byte request",
+        cib_json_shape(path, "{\"text_max\":220}"));
+    CIB_CHECK("board inbox refuses above text and row ceilings",
+        !cib_json_shape(path, "{\"text_max\":2049}") &&
+        !cib_json_shape(path, "{\"limit\":65}"));
+    CIB_CHECK("board inbox preserves handler-coerced legacy decimal strings",
+        cib_json_shape(path, "{\"text_max\":\"220\"}") &&
+        cib_json_shape(path, "{\"text_max\":\"-1\"}"));
+    CIB_CHECK("board inbox refuses nonnumeric JSON types",
+        !cib_json_shape(path, "{\"text_max\":true}") &&
+        !cib_json_shape(path, "{\"text_max\":1.5}"));
+    return failures;
+}
+
 static int t_execute_json_valid_call(void)
 {
     int failures = 0;
@@ -2467,6 +2521,8 @@ int test_command_input_bounds(void)
     printf("\n=== command_input_bounds: per-key input length rules ===\n");
     int failures = 0;
     failures += cib_land_send_offer();
+    failures += cib_board_inbox_numbers("fleet.board.inbox");
+    failures += cib_board_inbox_numbers("fleet.board.wait");
     failures += cib_factory_dispatch_bool();
     failures += t_receive_continuation_wire();
     failures += t_ops_state_explain_boolean();

@@ -46,6 +46,41 @@
 
 #include <string.h>
 
+/* Leaf-scoped descriptor specials that predate the general type tables. */
+bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spec,
+    const char *key, struct zcl_command_input_descriptor *out)
+{
+    if ((!strcmp(spec->path, "fleet.steer.evidence") && !strcmp(key, "owner_receipt")) ||
+        (!strcmp(spec->path, "discover.validate") && !strcmp(key, "example"))) {
+        out->type = JSON_OBJ; return true;
+    }
+    if ((!strcmp(spec->path, "ops.slot.install") && !strcmp(key, "release")) ||
+        (!strcmp(spec->path, "app.library") && !strcmp(key, "datadir")) ||
+        (!strcmp(spec->path, "ops.host.gc") && !strcmp(key, "epoch"))) {
+        out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
+    }
+    return command_registry_mcp_telemetry_descriptor(spec, key, out);
+}
+
+/* Match the node inbox RPC's numeric transport bounds. Caller zeroes out. */
+bool command_registry_board_inbox_descriptor(const struct zcl_command_spec *spec,
+    const char *key, struct zcl_command_input_descriptor *out)
+{
+    if (strcmp(spec->path, "fleet.board.inbox") && strcmp(spec->path, "fleet.board.wait")) return false;
+    if (!strcmp(key, "text_max")) {
+        out->maximum = FLEET_BOARD_TEXT_MAX;
+        /* The native handler has always coerced bounded decimal strings. */
+        out->allows_string = true;
+        out->max_bytes = zcl_command_registry_input_str_max(key);
+    } else if (!strcmp(key, "limit")) {
+        out->minimum = 1; out->maximum = FLEET_BOARD_INBOX_ROWS_MAX;
+    } else if (!strcmp(key, "after")) {
+        out->maximum = INT64_MAX;
+    } else return false;
+    out->type = JSON_INT;
+    return true;
+}
+
 size_t zcl_command_registry_input_str_max(const char *key)
 {
     if (!key || !key[0])

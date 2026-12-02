@@ -811,7 +811,6 @@ bool boot_fleet_board_observation_stage(
  * most, the text bytes a row shows by default, and the age at which a row
  * that reached this store after it was signed is marked late. */
 #define FLEET_BOARD_INBOX_ROWS_DEFAULT 20
-#define FLEET_BOARD_INBOX_ROWS_MAX 64
 #define FLEET_BOARD_INBOX_SCAN_MAX 256u
 #define FLEET_BOARD_INBOX_TEXT_DEFAULT 160
 #define FLEET_BOARD_INBOX_LATE_S 120

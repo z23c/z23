@@ -45,6 +45,7 @@ enum {
      * payloads. A wiki page is the one long form, because a page that cannot
      * hold a worked example is a page nobody writes. */
     FLEET_BOARD_TEXT_MAX = 2048,
+    FLEET_BOARD_INBOX_ROWS_MAX = 64,
     FLEET_BOARD_WIKI_TEXT_MAX = 16384,
 
     /* Ceiling for one canonical body; the wiki text dominates it. */
