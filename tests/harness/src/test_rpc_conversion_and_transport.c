@@ -936,9 +936,25 @@ static bool rpc_sapling_write_failures(const struct transaction *tx)
             !strcmp(json_get_str(&result), "TX rendering failed");
         json_free(&result);
     }
+    /* Exercise stream growth in the renderer's sizing and output passes.
+     * A successful reply must retain every byte, even under allocation faults. */
+    bool refused = false;
+    for (unsigned n = 1; ok && n <= 16; n++) {
+        struct json_value result = {0};
+        zcl_alloc_fault_fail_nth("stream_grow", n);
+        bool accepted = cmd->actor(&params, false, &result);
+        zcl_alloc_fault_clear();
+        if (accepted) {
+            ok = !strcmp(json_get_str(json_get(&result, "hex")), hex) &&
+                 rpc_json_int_is(json_get(&result, "size"), (int64_t)(length / 2));
+        } else if (result.type == JSON_STR && !strcmp(json_get_str(&result), "TX rendering failed")) {
+            refused = true;
+        }
+        json_free(&result);
+    }
     json_free(&params);
     json_free(&arg);
-    return ok;
+    return ok && refused;
 }
 
 static bool rpc_sapling_json_cases(void)

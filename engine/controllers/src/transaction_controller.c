@@ -287,11 +287,22 @@ static bool rpc_tx_output_amounts(const struct transaction *tx, struct json_valu
     return true;
 }
 
+static bool rpc_tx_complete_wire(const struct transaction *tx, size_t length)
+{
+    if (!length || length % 2) return false;
+    struct byte_stream wire;
+    stream_init(&wire, length / 2);
+    bool ok = !wire.error && transaction_serialize(tx, &wire) &&
+              !wire.error && wire.size == length / 2;
+    stream_free(&wire);
+    return ok;
+}
+
 static bool rpc_tx_wire_fields(const struct transaction *tx, struct json_value *entry)
 {
     const char *wire = json_get_str(json_get(entry, "hex"));
     size_t length = strlen(wire);
-    if (!length || length % 2 || !json_push_kv_int(entry, "size", (int64_t)(length / 2)) ||
+    if (!rpc_tx_complete_wire(tx, length) || !json_push_kv_int(entry, "size", (int64_t)(length / 2)) ||
         !json_push_kv_bool(entry, "overwintered", tx->overwintered)) return false;
     if (tx->overwintered) {
         char group[9];
