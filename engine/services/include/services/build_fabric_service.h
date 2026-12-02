@@ -6,6 +6,7 @@
 
 #include "base/result.h"
 #include "models/build_fabric.h"
+#include "vcs/zcode_dev.h"
 
 #include <stdint.h>
 
@@ -190,6 +191,8 @@ struct build_fabric_proof_evaluation {
     bool policy_satisfied;
     char output_root_sha3[BUILD_FABRIC_ID_HEX + 1];
     char proof_set_root_sha3[BUILD_FABRIC_ID_HEX + 1];
+    size_t proof_receipt_count;
+    uint8_t proof_receipt_roots[VCS_ZCODE_PROOF_SET_MAX_RECEIPTS][32];
 };
 
 /* Re-verify canonical receipt bytes from CAS, apply the task's exact proof

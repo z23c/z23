@@ -1119,6 +1119,8 @@ static struct zcl_result bf_publish_proof_set(const char *workspace,
                             workspace, proof_root, proof_wire, proof_len)))
         return ZCL_ERR(-1, "canonical proof set could not enter CAS");
     zcl_hex_encode(proof_root, 32, out->proof_set_root_sha3);
+    out->proof_receipt_count = proof_count;
+    memcpy(out->proof_receipt_roots, proof_roots, proof_count * 32);
     *have_proof = true;
     return ZCL_OK;
 }

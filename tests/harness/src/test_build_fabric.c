@@ -5100,6 +5100,8 @@ static int test_bf_proof_materialization(void)
         ASSERT_EQ(readonly.valid_receipts, 1);
         ASSERT_EQ(readonly.compile_receipts, 1);
         ASSERT(strlen(readonly.proof_set_root_sha3) == 64);
+        ASSERT_EQ(readonly.proof_receipt_count, 1);
+        ASSERT(memcmp(readonly.proof_receipt_roots[0], work_root, 32) == 0);
         struct build_fabric_proof_evaluation mapped = {0};
         ASSERT(zcl_native_work_map_evaluate(&ndb, dir, action.task_root_sha3,
             action.candidate_root_sha3, action.proof_policy_root_sha3,
@@ -5172,6 +5174,8 @@ static int test_bf_proof_materialization(void)
             VCS_ZCODE_DEV_OK);
         ASSERT_EQ(stored_count, 1);
         ASSERT(memcmp(stored_roots[0], work_root, 32) == 0);
+        ASSERT_EQ(materialized.proof_receipt_count, stored_count);
+        ASSERT(memcmp(materialized.proof_receipt_roots[0], stored_roots[0], 32) == 0);
         ASSERT(db_build_receipt_find(&ndb, row.receipt_id, &observed));
         ASSERT_STR_EQ(observed.trust_state, "REMOTE_OBSERVED");
 
