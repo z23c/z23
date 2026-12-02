@@ -1422,7 +1422,7 @@ IRONWOOD_PARAMS_DIR = engine/services/resources/ironwood
 IRONWOOD_PARAMS_INPUTS = $(addprefix $(IRONWOOD_PARAMS_DIR)/,ipa-generators.bin ipa-u-w.bin postnu63-custom-gates.bin postnu63-permutation-gates.bin postnu63-lookup-gates.bin sinsemilla-merkle-parameters.bin)
 # The staged Windows depfile includes the generated stem under the full epoch path.
 # Bind both source identities in one full digest so the compiler can open that path.
-IRONWOOD_PARAMS_KEY := $(if $(BUILD_EPOCH_CLEAN_ONLY),$(ZCL_ZERO_SHA256),$(shell printf '%s\n' '$(BUILD_SOURCE_ID)' '$(BUILD_MUTATION)' | sha256sum | awk '$$1 ~ /^[0-9a-f]{64}$$/ { print $$1 }'))
+IRONWOOD_PARAMS_KEY := $(if $(BUILD_EPOCH_CLEAN_ONLY),$(ZCL_ZERO_SHA256),$(shell printf '%s\n' '$(BUILD_SOURCE_ID)' '$(BUILD_MUTATION)' | sha256sum | awk 'length($$1) == 64 && $$1 !~ /[^0-9a-f]/ { print $$1 }'))
 ifeq ($(IRONWOOD_PARAMS_KEY),)
 $(error cannot hash the Ironwood parameter generator source identity)
 endif
