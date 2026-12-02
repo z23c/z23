@@ -263,6 +263,7 @@ static bool devagent_scoped_bool(const char *path, const char *key,
         const char *path;
         const char *key;
     } rows[] = {
+        { "fleet.board.list", "compact" },
         /* fleet.triggers.check's `--dry-run`: performs the same actions as
          * a real run but never advances a source's cursor. */
         { "fleet.triggers.check", "dry-run" },

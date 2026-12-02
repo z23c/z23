@@ -661,18 +661,45 @@ static void fb_post_line(const struct json_value *post, char *out, size_t cap)
                    has_ref ? ref : "");
 }
 
-static bool fb_page_rows(const struct json_value *posts, struct json_value *rows)
+static size_t fb_compact_line_len(const char *s, size_t max);
+
+/* A preview is not a signed post: keep its exact readback identity and cursor,
+ * but bound text to one UTF-8 line and omit the signature and duplicate line. */
+static bool fb_post_preview(const struct json_value *post, struct json_value *out)
+{
+    static const char *const keys[] = {
+        "id", "arrival", "created_at", "kind", "agent", "host", "scope", "room", "ref"
+    };
+    const char *text = json_get_str(json_get(post, "text"));
+    char summary[161];
+    size_t n = text ? fb_compact_line_len(text, sizeof(summary) - 1) : 0;
+    memcpy(summary, text ? text : "", n);
+    summary[n] = '\0';
+    json_set_object(out);
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const struct json_value *value = json_get(post, keys[i]);
+        if (value && !json_push_kv(out, keys[i], value)) return false;
+    }
+    return json_push_kv_str(out, "summary", summary) &&
+        json_push_kv_bool(out, "summary_truncated", text && text[n]);
+}
+
+static bool fb_page_rows(const struct json_value *posts, struct json_value *rows,
+                         bool compact)
 {
     json_set_array(rows);
     if (!posts || posts->type != JSON_ARR) return true;
     for (size_t i = 0; i < json_size(posts); i++) {
         char line[FLEET_BOARD_LINE_MAX];
-        fb_post_line(json_at(posts, i), line, sizeof(line));
-        struct json_value item;
+        if (!compact) fb_post_line(json_at(posts, i), line, sizeof(line));
+        struct json_value item, preview;
         json_init(&item); json_set_object(&item);
-        bool ok = json_push_kv_str(&item, "line", line) &&
-                  json_push_kv(&item, "post", json_at(posts, i)) &&
+        json_init(&preview);
+        bool ok = (!compact || fb_post_preview(json_at(posts, i), &preview)) &&
+                  (compact || json_push_kv_str(&item, "line", line)) &&
+                  json_push_kv(&item, "post", compact ? &preview : json_at(posts, i)) &&
                   json_push_back(rows, &item);
+        json_free(&preview);
         json_free(&item);
         if (!ok) return false;
     }
@@ -693,17 +720,17 @@ static bool fb_page_projection_valid(const struct json_value *posts,
 }
 
 static bool fb_page_selected(const struct json_value *items, struct json_value *data,
-                             struct json_value *selected)
+                             struct json_value *selected, bool compact)
 {
     struct json_value lines;
     json_init(&lines); json_set_array(&lines); json_set_array(selected);
     bool ok = true;
     for (size_t i = 0; ok && i < json_size(items); i++) {
         const struct json_value *item = json_at(items, i);
-        ok = json_push_back(&lines, json_get(item, "line")) &&
+        ok = (compact || json_push_back(&lines, json_get(item, "line"))) &&
              json_push_back(selected, json_get(item, "post"));
     }
-    ok = ok && json_push_kv(data, "lines", &lines) &&
+    ok = ok && (compact || json_push_kv(data, "lines", &lines)) &&
          json_push_kv(data, "posts", selected) &&
          json_push_kv_int(data, "returned", (int64_t)json_size(selected));
     json_free(&lines);
@@ -847,9 +874,9 @@ static bool fb_page_body_valid(const struct json_value *posts,
 }
 
 /* Project a node list reply into the command reply, lines first. */
-void zcl_native_fleet_board_project_list(
+static void fb_project_list(
     const struct zcl_command_request *request,
-    const struct json_value *body, struct zcl_command_reply *reply)
+    const struct json_value *body, struct zcl_command_reply *reply, bool compact)
 {
     const struct json_value *posts = json_get(body, "posts");
     bool board_list = fb_is_board_list(request);
@@ -857,7 +884,7 @@ void zcl_native_fleet_board_project_list(
     if (board_list && !fb_page_body_valid(posts, more, reply)) return;
     struct json_value rows;
     json_init(&rows);
-    if (!fb_page_rows(posts, &rows)) {
+    if (!fb_page_rows(posts, &rows, compact)) {
         json_free(&rows);
         fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
                 "BOARD_PAGE_ALLOC_FAILED", "serialize", false,
@@ -892,7 +919,8 @@ void zcl_native_fleet_board_project_list(
     json_init(&data);
     json_set_object(&data);
     json_init(&selected);
-    if (!fb_page_selected(items, &data, &selected)) {
+    if (!fb_page_selected(items, &data, &selected, compact) ||
+        (compact && !json_push_kv_bool(&data, "compact", true))) {
         json_free(&selected); json_free(&data);
         fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
                 "BOARD_PAGE_ALLOC_FAILED", "serialize", false,
@@ -910,6 +938,13 @@ void zcl_native_fleet_board_project_list(
     json_free(&selected);
     json_free(&reply->data);
     reply->data = data;
+}
+
+void zcl_native_fleet_board_project_list(
+    const struct zcl_command_request *request,
+    const struct json_value *body, struct zcl_command_reply *reply)
+{
+    fb_project_list(request, body, reply, false);
 }
 
 /* Copy every key of the node's reply except its transport envelope. */
@@ -1029,7 +1064,7 @@ static bool fb_list_cursor_valid(const struct zcl_command_request *request)
 }
 
 static void fb_list(const struct zcl_command_request *request,
-                     struct zcl_command_reply *reply, int64_t deadline_ms)
+                     struct zcl_command_reply *reply, int64_t deadline_ms, bool compact)
 {
     const struct json_value *in = request->input;
     if (!fb_list_cursor_valid(request)) {
@@ -1068,7 +1103,7 @@ static void fb_list(const struct zcl_command_request *request,
     json_free(&out);
     if (!ok)
         return;
-    zcl_native_fleet_board_project_list(request, &body, reply);
+    fb_project_list(request, &body, reply, compact);
     json_free(&body);
     (void)zcl_command_reply_add_next(
         reply, "fleet.board.show", "{}",
@@ -1079,7 +1114,7 @@ void zcl_native_handle_fleet_board_list(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
 {
-    fb_list(request, reply, 0);
+    fb_list(request, reply, 0, json_get_bool(json_get(request->input, "compact")));
 }
 
 void zcl_native_fleet_board_list_until(
@@ -1087,7 +1122,7 @@ void zcl_native_fleet_board_list_until(
     struct zcl_command_reply *reply, int64_t deadline_ms)
 {
     /* Unlike the direct leaf, this entry must never select generic defaults. */
-    fb_list(request, reply, deadline_ms > 0 ? deadline_ms : -1);
+    fb_list(request, reply, deadline_ms > 0 ? deadline_ms : -1, false);
 }
 
 /* ── fleet board show ───────────────────────────────────────────────── */
@@ -2017,13 +2052,13 @@ void zcl_native_handle_fleet_wiki_history(
  * (rules, ids, hosts, times) stays behind --view=normal or fleet wiki read. */
 #define FB_COMPACT_SUMMARY_MAX 100
 
-static size_t fb_compact_line_len(const char *s)
+static size_t fb_compact_line_len(const char *s, size_t max)
 {
     size_t n = 0;
     while (s[n] && s[n] != '\n' && s[n] != '\r')
         n++;
-    if (n > FB_COMPACT_SUMMARY_MAX) {
-        n = FB_COMPACT_SUMMARY_MAX;
+    if (n > max) {
+        n = max;
         while (n > 0 && ((unsigned char)s[n] & 0xC0u) == 0x80u)
             n--;
     }
@@ -2050,7 +2085,7 @@ static bool fb_compact_text(struct json_value *hit, const struct json_value *e)
     const char *summary = json_get_str(json_get(e, "summary"));
     const struct json_value *matched = json_get(e, "matched");
     char line[FB_COMPACT_SUMMARY_MAX + 1];
-    size_t n = summary ? fb_compact_line_len(summary) : 0;
+    size_t n = summary ? fb_compact_line_len(summary, FB_COMPACT_SUMMARY_MAX) : 0;
     memcpy(line, summary ? summary : "", n);
     line[n] = '\0';
     return (!n || json_push_kv_str(hit, "summary", line)) &&

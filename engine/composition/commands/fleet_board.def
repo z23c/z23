@@ -69,11 +69,15 @@ ZCL_COMMAND_READY_READ(
     "cursor: older pages take `before` (a post id) or before_created_at with "
     "before_id; `after` (an arrival number) reads forward, oldest first, for "
     "what is new. What is returned is what THIS node has gossiped; a post "
-    "another node holds and this one has not fetched is absent, never denied.",
+    "another node holds and this one has not fetched is absent, never denied. "
+    "compact=true returns previews with one UTF-8 summary line of at most "
+    "160 bytes per post, without duplicate lines or signatures. Use "
+    "fleet.board.show with the id to read the full signed post; cursors and "
+    "filters are the same in both modes. Full output remains the default.",
     ZCL_COMMAND_LARGE_LIST_BUDGET,
     "board,list,open,problems,needs,fleet,page,cursor,thread",
     "zcl.fleet_board_list_input.v1", "zcl.fleet_board_list.v1",
-    "kind,host,since,open,limit,scope,room,before_created_at,before_id,before,after,agent,ref,exclude_kind,exclude_agent,exclude_room", "",
+    "kind,host,since,open,limit,scope,room,before_created_at,before_id,before,after,agent,ref,exclude_kind,exclude_agent,exclude_room,compact", "",
     "z23 fleet board list --agent=NAME --limit=20",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,

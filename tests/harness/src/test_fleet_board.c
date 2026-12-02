@@ -19057,6 +19057,136 @@ static int test_fleet_board_list_cursors(void)
     return failures;
 }
 
+static bool flp_compact_header_ok(const struct json_value *data)
+{
+    return !json_get(data, "lines") && json_get_bool(json_get(data, "compact")) &&
+        json_write(data, NULL, 0) <= 4096;
+}
+
+static bool flp_compact_rows_ok(const struct json_value *data,
+                                const struct json_value *source, bool forward)
+{
+    const struct json_value *posts = json_get(data, "posts");
+    size_t kept = json_size(posts);
+    if (!kept || !flp_compact_header_ok(data) ||
+        !json_get_bool(json_get(data, "has_more")) ||
+        !json_get_bool(json_get(data, "truncated_by_budget"))) return false;
+    for (size_t i = 0; i < kept; i++) {
+        const struct json_value *p = json_at(posts, i);
+        const struct json_value *original = json_at(json_get(source, "posts"), i);
+        const char *summary = json_get_str(json_get(p, "summary"));
+        if (!summary || strlen(summary) != 159 || strchr(summary, '\n') ||
+            json_get(p, "text") || json_get(p, "signature") ||
+            !json_get_bool(json_get(p, "summary_truncated")) ||
+            strcmp(json_get_str(json_get(p, "agent")), "alpha") ||
+            strcmp(json_get_str(json_get(p, "id")),
+                   json_get_str(json_get(original, "id")))) return false;
+    }
+    return flp_budget_cursor_ok(data, json_at(posts, kept - 1), forward);
+}
+
+static bool flp_compact_canned(const struct zcl_command_request *req,
+                               const struct json_value *out, struct zcl_command_reply *reply)
+{
+    char wire[65536];
+    if (json_write(out, wire, sizeof(wire)) >= sizeof(wire)) return false;
+    fb_skew_body = wire;
+    node_rpc_client_set_test_hook(fb_skew_rpc);
+    zcl_native_handle_fleet_board_list(req, reply);
+    node_rpc_client_set_test_hook(NULL); fb_skew_body = NULL;
+    return reply->status == ZCL_COMMAND_STATUS_PASSED;
+}
+
+/* A long UTF-8 post must cost only one bounded preview. The last returned
+ * preview, not the node's unprojected page end, supplies either cursor. */
+static bool flp_compact_page(struct flp_world *w, bool forward)
+{
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(zcl_command_catalog(), "fleet.board.list", NULL);
+    struct json_value out, input;
+    json_init(&out); json_init(&input); json_set_object(&input);
+    struct flp_q q = {.agent = "alpha", .limit = 40, .after = forward ? 1 : 0};
+    bool ok = spec && flp_list(w, &q, &out);
+    char text[512];
+    memset(text, 'x', sizeof(text));
+    memcpy(text + 159, "\xe2\x82\xac\n", 4); text[sizeof(text) - 1] = '\0';
+    struct json_value *posts = (struct json_value *)json_get(&out, "posts");
+    for (size_t i = 0; ok && i < json_size(posts); i++) {
+        struct json_value *value = (struct json_value *)json_get(&posts->children[i], "text");
+        if (!value) { ok = false; break; }
+        json_set_str(value, text);
+        ok = json_get_str(value) != NULL;
+    }
+    struct zcl_command_request req = {.spec = spec, .input = &input, .budget_bytes = 4096};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_list.v1");
+    if (ok) zcl_native_fleet_board_project_list(&req, &out, &reply);
+    size_t full_count = json_size(json_get(&reply.data, "posts"));
+    ok = ok && json_get(&reply.data, "lines") && full_count > 0 &&
+        json_get(json_at(json_get(&reply.data, "posts"), 0), "signature");
+    zcl_command_reply_free(&reply);
+    ok = ok && json_push_kv_bool(&input, "compact", true);
+    zcl_command_reply_init(&reply, "zcl.fleet_board_list.v1");
+    ok = ok && flp_compact_canned(&req, &out, &reply) &&
+        json_size(json_get(&reply.data, "posts")) > full_count &&
+        flp_compact_rows_ok(&reply.data, &out, forward);
+    if (!ok) fprintf(stderr, "compact page forward=%d full=%zu kept=%zu status=%d code=%s bytes=%zu source=%zu\n",
+        forward, full_count, json_size(json_get(&reply.data, "posts")), reply.status,
+        reply.error.code, json_write(&reply.data, NULL, 0), json_write(&out, NULL, 0));
+    zcl_command_reply_free(&reply);
+    json_free(&input); json_free(&out);
+    return ok;
+}
+
+static bool flp_compact_entry_page(const struct zcl_command_spec *spec,
+                                  int64_t *after, size_t *got, bool *more)
+{
+    struct json_value input;
+    json_init(&input); json_set_object(&input);
+    bool ok = json_push_kv_bool(&input, "compact", true) &&
+        json_push_kv_str(&input, "agent", "alpha") &&
+        json_push_kv_int(&input, "after", *after) &&
+        json_push_kv_int(&input, "limit", 40);
+    struct zcl_command_request req = {.spec = spec, .input = &input, .budget_bytes = 4096};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_list.v1");
+    if (ok) zcl_native_handle_fleet_board_list(&req, &reply);
+    const struct json_value *posts = json_get(&reply.data, "posts");
+    ok = ok && reply.status == ZCL_COMMAND_STATUS_PASSED &&
+        flp_compact_header_ok(&reply.data);
+    for (size_t i = 0; ok && i < json_size(posts); i++) {
+        const struct json_value *p = json_at(posts, i);
+        int64_t arrival = json_get_int(json_get(p, "arrival"));
+        ok = !strcmp(json_get_str(json_get(p, "agent")), "alpha") && arrival > *after;
+        *after = arrival; (*got)++;
+    }
+    ok = ok && json_get_int(json_get(&reply.data, "next_after")) == *after;
+    *more = json_get_bool(json_get(&reply.data, "has_more"));
+    zcl_command_reply_free(&reply); json_free(&input);
+    return ok;
+}
+
+/* Exercise the command handler against the real local RPC fixture: filters
+ * must reach SQL and each byte-budgeted forward page must resume without gaps. */
+static bool flp_compact_entry(struct flp_world *w)
+{
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(zcl_command_catalog(), "fleet.board.list", NULL);
+    size_t expected = flp_count(w, &(struct flp_q){.agent = "alpha", .limit = 256});
+    size_t got = 0;
+    int64_t after = 0;
+    bool more = true, ok = spec && expected > 0;
+    size_t saved_wire_max = fb_native_wire_max;
+    fb_native_wire_max = 65536;
+    fb_native_test_table = &w->f.table;
+    node_rpc_client_set_test_hook(fb_native_rpc);
+    for (int page = 0; ok && more && page < 32; page++)
+        ok = flp_compact_entry_page(spec, &after, &got, &more);
+    node_rpc_client_set_test_hook(NULL); fb_native_test_table = NULL;
+    fb_native_wire_max = saved_wire_max;
+    return ok && !more && got == expected;
+}
+
 static int test_fleet_board_list_budget(void)
 {
     int failures = 0;
@@ -19067,6 +19197,9 @@ static int test_fleet_board_list_budget(void)
         ASSERT(flp_seed(&w));
         ASSERT(flp_budget_marker(&w, false));
         ASSERT(flp_budget_marker(&w, true));
+        ASSERT(flp_compact_page(&w, false));
+        ASSERT(flp_compact_page(&w, true));
+        ASSERT(flp_compact_entry(&w));
         fb_rpc_fixture_close(&w.f);
         ASSERT(test_rm_rf_recursive(w.f.dir) == 0);
         PASS();
