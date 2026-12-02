@@ -51,6 +51,7 @@ struct zwork_status_facts {
     bool standard_evidence;
     bool sanitizer_satisfied;
     bool review_pending;
+    bool review_objection;
     size_t sanitizer_receipts;
 };
 
@@ -89,6 +90,9 @@ static void zwork_status_lifecycle_facts(
 {
     facts->state = entry->expired ? "BLOCKED" : entry->state;
     facts->expired = entry->expired;
+    facts->review_objection =
+        entry->latest_review_verdict == VCS_ZCODE_REVIEW_REQUEST_CHANGES ||
+        entry->latest_review_verdict == VCS_ZCODE_REVIEW_REJECT;
     facts->confirmation_ready = confirmation_ready;
     facts->repair_needed =
         strcmp(facts->state, VCS_ZCODE_TASK_STATE_REPAIR_NEEDED) == 0;
@@ -142,6 +146,7 @@ static const char *zwork_status_stage(const struct zwork_status_facts *facts)
         facts->accepted ? "Accepted" :
         facts->repair_needed || facts->no_candidate
             ? "Creating missing code" :
+        facts->review_objection ? "Review findings need attention" :
         facts->confirmation_ready ? "Ready for your decision" :
         facts->admitted_stalled ? "Needs attention" :
         facts->admitted && !facts->proof_in_flight ? "Proof status unknown" :
@@ -221,6 +226,7 @@ static const char *zwork_status_next_safe_command(
             ? "zcode work start" :
         facts->repair_needed || facts->no_candidate
             ? "zcode work run" :
+        facts->review_objection ? "zcode work show" :
         facts->confirmation_ready ? "ask user to confirm exact candidate" :
         facts->review_pending ? "zcode work review" : "zcode work status";
 }
@@ -233,6 +239,8 @@ static const char *zwork_status_next_action(
         facts->accepted ? "Continue publishing this accepted version." :
         facts->repair_needed ? "Repair the named candidate failure." :
         facts->no_candidate ? "Produce one bounded candidate." :
+        facts->review_objection
+            ? "Read and address the latest signed review findings before deciding." :
         facts->confirmation_ready
             ? "Ask the user to confirm or cancel this exact candidate." :
         facts->admitted_stalled
@@ -256,6 +264,8 @@ static const char *zwork_status_lifecycle_risk(
         return "latest candidate failed confined package build or tests";
     if (facts->accepted) return "accepted version is not fully published";
     if (facts->no_candidate) return "candidate not admitted";
+    if (facts->review_objection)
+        return "latest signed review requests changes or rejects this candidate";
     if (facts->admitted_stalled)
         return "candidate execution produced no signed work receipt and no outstanding supervised proof";
     if (!proof->available)
@@ -393,6 +403,9 @@ static bool zwork_status_proof_flags_json(
                           proof->facts.policy_satisfied) &&
         json_push_kv_bool(proof_json, "receipt_roots_available",
                           receipt_roots_available) &&
+        json_push_kv_str(proof_json, "receipt_roots_source",
+            !receipt_roots_available ? "unavailable" :
+            proof->available ? "current_evaluation" : "historical_record") &&
         json_push_kv(proof_json, "receipt_roots", receipt_roots) &&
         json_push_kv_str(proof_json, "authority",
                          "canonical_readonly_receipt_evaluation");
@@ -409,7 +422,7 @@ static bool zwork_status_proof_json(
     json_init(&receipt_roots); json_set_array(&receipt_roots);
     bool receipt_roots_available = false;
     bool ok = (!details || zwork_proof_receipt_roots(
-                   workspace, proof_set_root, &receipt_roots,
+                   proof, workspace, proof_set_root, &receipt_roots,
                    &receipt_roots_available)) &&
         zwork_status_proof_counts_json(proof_json, proof, facts) &&
         zwork_status_proof_flags_json(proof_json, proof, facts,
@@ -601,7 +614,7 @@ static struct zwork_status_resume zwork_status_resume_from(
     resume.candidate = !facts->expired && !facts->accepted &&
         (facts->repair_needed || facts->no_candidate);
     resume.confirmation = !facts->expired && !facts->accepted &&
-        facts->confirmation_ready;
+        !facts->review_objection && facts->confirmation_ready;
     resume.publication = !facts->expired && facts->accepted;
     return resume;
 }

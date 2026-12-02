@@ -4665,7 +4665,7 @@ struct zpd_work_start_state {
     const struct json_value *repair_packet_path;
 };
 
-static bool zpd_work_start_setup(struct zpd_work_start_state *ws, int *failures_out)
+static bool zpd_work_start_setup(struct zpd_work_start_state *ws, int *failures_out, bool negative)
 {
     int failures = 0;
     {
@@ -4690,6 +4690,7 @@ static bool zpd_work_start_setup(struct zpd_work_start_state *ws, int *failures_
         char ws_a[131], ws_b[131];
         memset(ws_a, 'w', sizeof(ws_a) - 1); ws_a[sizeof(ws_a) - 1] = '\0';
         memset(ws_b, 'w', sizeof(ws_b) - 1); ws_b[sizeof(ws_b) - 1] = '\0';
+        if (negative) ws_b[0] = 'n';
         (void)snprintf(ws->root, sizeof(ws->root), "/tmp/%s/%s-%ld", ws_a, ws_b,
                        (long)getpid());
         {   /* directory_create is one level; zpd_fixture must create root itself */
@@ -5177,7 +5178,7 @@ _test_next:
     return false;
 }
 
-static bool zpd_work_start_repair_status(struct zpd_work_start_state *ws, int *failures_out)
+static bool zpd_work_start_repair_status(struct zpd_work_start_state *ws, int *failures_out, bool negative)
 {
     int failures = 0;
     {
@@ -5373,7 +5374,7 @@ static bool zpd_work_start_repair_status(struct zpd_work_start_state *ws, int *f
         ASSERT(json_push_kv_str(&ws->input, "workspace", ws->root));
         ASSERT(json_push_kv_str(&ws->input, "work", ws->saved_work_id));
         ASSERT(json_push_kv_str(&ws->input, "adapter", "manual"));
-        ASSERT(json_push_kv_str(&ws->input, "verdict", "approve"));
+        ASSERT(json_push_kv_str(&ws->input, "verdict", negative ? "request_changes" : "approve"));
         ASSERT(json_push_kv_str(&ws->input, "findings",
                                 "Declared build and tests support approval."));
         ws->request.input = &ws->input;
@@ -5381,10 +5382,10 @@ static bool zpd_work_start_repair_status(struct zpd_work_start_state *ws, int *f
         zcl_native_handle_zcode_work_review(&ws->request, &ws->reply);
         ASSERT(ws->reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(strcmp(json_get_str(json_get(&ws->reply.data, "verdict")),
-                      "approve") == 0);
+                      negative ? "request_changes" : "approve") == 0);
         ASSERT(json_get_bool(json_get(&ws->reply.data,
                                       "independent_reviewer")));
-        ASSERT(json_get_int(json_get(&ws->reply.data, "review_receipts")) == 1);
+        ASSERT(json_get_int(json_get(&ws->reply.data, "review_receipts")) == (negative ? 0 : 1));
         ASSERT(strlen(json_get_str(json_get(&ws->reply.data,
                                             "review_root"))) == 64);
         ASSERT(strlen(json_get_str(json_get(&ws->reply.data,
@@ -5442,6 +5443,7 @@ static bool zpd_work_start_confirmation(struct zpd_work_start_state *ws, int *fa
                json_size(proof_receipt_roots) > 0);
         uint8_t status_receipt_roots[VCS_ZCODE_PROOF_SET_MAX_RECEIPTS][32];
         size_t status_receipt_count = json_size(proof_receipt_roots);
+        ASSERT_EQ(status_receipt_count, 2);
         ASSERT(status_receipt_count <= VCS_ZCODE_PROOF_SET_MAX_RECEIPTS);
         for (size_t i = 0; i < status_receipt_count; i++) {
             const char *root_text = json_get_str(
@@ -6173,14 +6175,58 @@ _test_next:
     return false;
 }
 
+static bool zpd_work_start_negative_status(struct zpd_work_start_state *ws,
+                                           int *failures_out)
+{
+    int failures = 0;
+    {
+        json_init(&ws->input); json_set_object(&ws->input);
+        ASSERT(json_push_kv_str(&ws->input, "workspace", ws->root));
+        ASSERT(json_push_kv_str(&ws->input, "work", ws->saved_work_id));
+        ws->request.input = &ws->input;
+        zcl_command_reply_init(&ws->reply, "zcl.zcode_work_status_test.v1");
+        zcl_native_handle_zcode_work_status(&ws->request, &ws->reply);
+        ASSERT(ws->reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(strcmp(json_get_str(json_get(&ws->reply.data, "review_verdict")),
+                      "request_changes") == 0);
+        ASSERT(json_get_bool(json_get(&ws->reply.data, "confirmation_ready")));
+        ASSERT(strcmp(json_get_str(json_get(&ws->reply.data, "stage")),
+                      "Review findings need attention") == 0);
+        ASSERT(strstr(json_get_str(json_get(&ws->reply.data, "next_action")),
+                      "signed review findings") != NULL);
+        ASSERT(!zpd_next_is(&ws->reply, "app.presentation.release-confirm",
+                            ws->absolute_root, ws->saved_work_id, NULL));
+        zcl_command_reply_free(&ws->reply);
+        json_free(&ws->input);
+        char session_root[4400];
+        (void)snprintf(session_root, sizeof(session_root), "%s",
+                       ws->saved_candidate_workspace);
+        char *attempt = strrchr(session_root, '/');
+        ASSERT(attempt != NULL);
+        *attempt = '\0';
+        ASSERT(zcl_tree_remove(session_root).ok);
+        ASSERT(zcl_tree_remove(ws->root).ok);
+    }
+    *failures_out += failures;
+    return true;
+_test_next:
+    *failures_out += failures;
+    return false;
+}
+
 static __attribute__((unused)) int zpd_test_work_start(void)
 {
     int failures = 0;
     TEST("zcode work start: goal and profile compose existing task owners") {
+        struct zpd_work_start_state negative = {0};
+        if (!zpd_work_start_setup(&negative, &failures, true)) goto _test_next;
+        if (!zpd_work_start_admission(&negative, &failures)) goto _test_next;
+        if (!zpd_work_start_repair_status(&negative, &failures, true)) goto _test_next;
+        if (!zpd_work_start_negative_status(&negative, &failures)) goto _test_next;
         struct zpd_work_start_state ws = {0};
-        if (!zpd_work_start_setup(&ws, &failures)) goto _test_next;
+        if (!zpd_work_start_setup(&ws, &failures, false)) goto _test_next;
         if (!zpd_work_start_admission(&ws, &failures)) goto _test_next;
-        if (!zpd_work_start_repair_status(&ws, &failures)) goto _test_next;
+        if (!zpd_work_start_repair_status(&ws, &failures, false)) goto _test_next;
         if (!zpd_work_start_confirmation(&ws, &failures)) goto _test_next;
         if (!zpd_work_start_publication(&ws, &failures)) goto _test_next;
         if (!zpd_work_start_publish_close(&ws, &failures)) goto _test_next;

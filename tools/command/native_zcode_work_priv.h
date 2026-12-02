@@ -177,8 +177,8 @@ bool zwork_proof_required(const struct vcs_zcode_proof_policy_v1 *policy,
 bool zwork_confirmation_identity(
     const struct vcs_zcode_task_index_entry *entry,
     const struct zwork_proof_snapshot *proof, char identity[65]);
-bool zwork_proof_receipt_roots(const char *workspace,
-                               const char *proof_set_hex,
+bool zwork_proof_receipt_roots(const struct zwork_proof_snapshot *proof,
+                               const char *workspace, const char *proof_set_hex,
                                struct json_value *roots_json,
                                bool *available);
 

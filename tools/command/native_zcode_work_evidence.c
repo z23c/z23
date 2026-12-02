@@ -472,13 +472,28 @@ static bool zwork_proof_set_roots_load(
  * CAS bytes stay unavailable; this reader never reconstructs or stores a
  * substitute authority. */
 bool zwork_proof_receipt_roots(
+    const struct zwork_proof_snapshot *proof,
     const char *workspace, const char *proof_set_hex,
     struct json_value *roots_json, bool *available)
 {
-    if (!roots_json || !available) return false;
-    json_init(roots_json);
-    json_set_array(roots_json);
+    if (!proof || !roots_json || !available) return false;
     *available = false;
+    if (proof->available) {
+        size_t count = proof->facts.proof_receipt_count;
+        if (count > VCS_ZCODE_PROOF_SET_MAX_RECEIPTS) return false;
+        for (size_t i = 0; i < count; i++) {
+            char hex[65];
+            struct json_value value;
+            zcl_hex_encode(proof->facts.proof_receipt_roots[i], 32, hex);
+            json_init(&value);
+            json_set_str(&value, hex);
+            bool ok = json_get_str(&value) && json_push_back(roots_json, &value);
+            json_free(&value);
+            if (!ok) return false;
+        }
+        *available = count > 0;
+        return true;
+    }
     uint8_t expected[32];
     if (!workspace || !proof_set_hex ||
         !zcl_hex_decode_lower(proof_set_hex, expected, 32))
@@ -497,7 +512,7 @@ bool zwork_proof_receipt_roots(
         zcl_hex_encode(roots[i], 32, hex);
         json_init(&value);
         json_set_str(&value, hex);
-        ok = json_push_back(roots_json, &value);
+        ok = json_get_str(&value) && json_push_back(roots_json, &value);
         json_free(&value);
     }
     free(roots);
