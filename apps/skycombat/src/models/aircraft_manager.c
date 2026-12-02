@@ -711,10 +711,11 @@ static void steer_toward_target(managed_aircraft_t* ai, Vector3 to_target, float
     } else {
         to_target = Vector3Normalize(to_target);
     }
-    float target_yaw = atan2f(to_target.x, to_target.z) * RAD2DEG;
+    /* Round steering angles to binary32 after evaluating inverse trig in double. */
+    float target_yaw = (float)atan2((double)to_target.x, (double)to_target.z) * RAD2DEG;
     /* Clamp to_target.y to avoid domain error in asinf */
     float clamped_y = fmaxf(-1.0f, fminf(1.0f, to_target.y));
-    float target_pitch = -asinf(clamped_y) * RAD2DEG;
+    float target_pitch = -(float)asin((double)clamped_y) * RAD2DEG;
     
     /* Calculate turn difference */
     float yaw_diff = target_yaw - ai->aircraft->yaw;
