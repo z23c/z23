@@ -11,6 +11,7 @@
 #define json_set_bool jr_json_set_bool
 #define json_set_int jr_json_set_int
 #define json_set_real jr_json_set_real
+#define json_set_fixed8 jr_json_set_fixed8
 #define json_set_str jr_json_set_str
 #define json_set_array jr_json_set_array
 #define json_set_object jr_json_set_object
@@ -27,6 +28,7 @@
 #define json_size jr_json_size
 #define json_empty jr_json_empty
 #define json_get jr_json_get
+#define json_get_mut jr_json_get_mut
 #define json_at jr_json_at
 #define json_is_null jr_json_is_null
 #define json_get_bool jr_json_get_bool
