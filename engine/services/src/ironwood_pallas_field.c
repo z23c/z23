@@ -19,9 +19,19 @@ static uint64_t subtract(uint64_t out[4], const uint64_t a[4], const uint64_t b[
     }
     return borrow;
 }
-static void select_limbs(uint64_t out[4], const uint64_t a[4], const uint64_t b[4], uint64_t pick_b)
+/* A 0/all-ones selection mask, read through volatile. With its bits known, a
+ * compiler folds `(a & ~mask) | (b & mask)` into a select, and a select on a
+ * secret bit can become a branch (clang -O3 does this on the scalar bit in
+ * pallas_fp_mul), which makes the work depend on the secret. A volatile read
+ * has unknown bits, so the selection is emitted as the arithmetic written here. */
+static uint64_t secret_mask(uint64_t pick_b)
 {
     uint64_t mask = UINT64_C(0) - pick_b;
+    return *(const volatile uint64_t *)&mask;
+}
+static void select_limbs(uint64_t out[4], const uint64_t a[4], const uint64_t b[4], uint64_t pick_b)
+{
+    uint64_t mask = secret_mask(pick_b);
     for (size_t i = 0; i < 4; ++i) out[i] = (a[i] & ~mask) | (b[i] & mask);
 }
 struct zcl_result pallas_fp_read(struct pallas_fp *out, const uint8_t bytes[32])
@@ -52,7 +62,7 @@ void pallas_fp_add(struct pallas_fp *out, const struct pallas_fp *a, const struc
 void pallas_fp_sub(struct pallas_fp *out, const struct pallas_fp *a, const struct pallas_fp *b)
 {
     uint64_t difference[4], carry = 0;
-    uint64_t mask = UINT64_C(0) - subtract(difference, a->limb, b->limb);
+    uint64_t mask = secret_mask(subtract(difference, a->limb, b->limb));
     for (size_t i = 0; i < 4; ++i) {
         wide t = (wide)difference[i] + (modulus[i] & mask) + carry;
         out->limb[i] = (uint64_t)t; carry = (uint64_t)(t >> 64);
