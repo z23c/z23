@@ -19,7 +19,11 @@
  * pair has more than one attempt directory, regardless of timestamps.
  * trains{} counts distinct train_commit members (or seq for solo rows) per
  * known proof pair; missing or mixed member identities remain unmeasured.
- * notes{} counts repeated note chains;
+ * notes{} counts repeated note chains and first_pass{} reads the same notes
+ * as submissions — notes, how many landed on their first row (landed_first
+ * and permille), how many landed no row (unlanded), and lead_median_s, the
+ * nearest-rank median of submit to first landing over lead_rows notes; a
+ * row without a note is in neither;
  * screen is the short human report.
  *
  * Definitions, all from the row's own fields:
@@ -27,6 +31,14 @@
  *   duration  end - started for a row with started > 0 and end >= started;
  *             rows without both contribute no slot time.
  *   window    a row is in the window when its end >= now - hours * 3600.
+ *   note      a row is kept under its note in ledger order whenever it has
+ *             an end, before the window too: a note first submitted days
+ *             ago and landed today is a retry today. A note is measured
+ *             when any of its rows is in the window; its first row is its
+ *             earliest. A row without a note is anonymous: it counts in
+ *             totals{} and in neither notes{} nor first_pass{}. lead is the
+ *             end of the note's first landed row minus its first row's ts,
+ *             for a note with both; permille = landed_first * 1000 / notes.
  *   day       the UTC day a row ended on (a run across midnight is counted
  *             whole on the day it ended). busy_permille = busy_s / 86400
  *             for every day, including the current partial day.
@@ -123,6 +135,14 @@ struct ls_failed_ref {
     int64_t rows;
 };
 
+/* One ledger row as a submission of its note, in ledger order. */
+struct ls_note_row {
+    char *note;             /* own copy; empty for an anonymous row */
+    int64_t submitted, end; /* epoch seconds; submitted is 0 without a ts */
+    uint32_t seq;
+    uint8_t st, in_window;
+};
+
 struct ls_stats {
     /* Every byte of this reading comes from the reply's frame: nothing
      * here is freed by hand, and reply_free collects it on every path. */
@@ -142,9 +162,10 @@ struct ls_stats {
     size_t nlanded, cap_landed;
     int64_t *waits;
     size_t nwaits;
-    char **notes;
+    struct ls_note_row **note_rows;
     struct ls_pair_row *pairs;
-    size_t nnotes, npairs;
+    size_t nnote_rows, npairs;
+    uint32_t next_seq;
     int64_t unidentified_rows;
     int64_t unattributed, attributed, max_per_pair;
     int64_t unknown_seqs[LS_DETAIL_MAX];
@@ -158,6 +179,9 @@ struct ls_stats {
     int64_t train_unattributed;
     int64_t train_proofs, train_measured, train_unknown, train_median, train_max;
     int64_t notes_distinct, notes_repeated, notes_repeated_rows;
+    int64_t notes_named, notes_first_pass, notes_unlanded;
+    int64_t *leads;
+    size_t nleads, cap_leads;
     char failed_attempts_dir[LS_PATH];
     struct ls_failed_ref failed_refs[LS_FAILED_REFS_MAX];
     size_t nfailed_refs;
@@ -270,14 +294,46 @@ static void ls_note_landed(struct ls_stats *s, int64_t dur)
         s->landed_s[s->nlanded++] = dur;
 }
 
-static void ls_add_key(struct ls_stats *s, char **keys, size_t *n, const char *key)
+/* Keep the row as a submission of its note. Rows before the window are
+ * kept too: a note first submitted days ago and landed today is a retry
+ * today, not a first pass. */
+static void ls_note_row(struct ls_stats *s, const struct json_value *row,
+                        enum ls_state st, int64_t end, bool in_window)
 {
-    char *copy = zcl_frame_strndup(s->fr, key, SIZE_MAX, "dev_land_stats_key");
-    if (!copy) {
+    int64_t submitted = 0;
+    struct ls_note_row *r = zcl_frame_calloc(s->fr, 1, sizeof(*r), "dev_land_stats_note_row");
+    if (!r) {
         s->oom = true;
         return;
     }
-    keys[(*n)++] = copy;
+    r->note = zcl_frame_strndup(s->fr, ls_text(row, "note"), LS_LINE_MAX, "dev_land_stats_note");
+    if (!r->note) {
+        s->oom = true;
+        return;
+    }
+    if (zcl_objectives_parse_iso8601(ls_text(row, "ts"), &submitted))
+        r->submitted = submitted;
+    r->end = end;
+    r->st = (uint8_t)st;
+    r->in_window = in_window;
+    r->seq = s->next_seq++;
+    s->note_rows[s->nnote_rows++] = r;
+}
+
+/* The note's lead, submit to first landing; false when the frame cannot grow. */
+static bool ls_lead_add(struct ls_stats *s, int64_t lead)
+{
+    if (s->nleads == s->cap_leads) {
+        size_t want = s->cap_leads ? s->cap_leads * 2 : 64;
+        int64_t *grown = zcl_frame_grow(s->fr, s->leads, s->nleads * sizeof(*grown),
+                                        want * sizeof(*grown), "dev_land_stats_leads");
+        if (!grown)
+            return false;
+        s->leads = grown;
+        s->cap_leads = want;
+    }
+    s->leads[s->nleads++] = lead;
+    return true;
 }
 
 static void ls_unknown(struct ls_stats *s, int64_t seq)
@@ -387,7 +443,6 @@ static void ls_collect_extra(struct ls_stats *s, const struct json_value *row,
                              enum ls_state st, int64_t start)
 {
     int64_t submitted;
-    ls_add_key(s, s->notes, &s->nnotes, ls_text(row, "note"));
     if (start > 0 && zcl_objectives_parse_iso8601(ls_text(row, "ts"), &submitted) &&
         submitted <= start)
         s->waits[s->nwaits++] = start - submitted;
@@ -408,7 +463,9 @@ static void ls_row(struct ls_stats *s, const struct json_value *row)
     }
     if (s->oldest_end == 0 || end < s->oldest_end)
         s->oldest_end = end;
-    if (end < s->window_start || end > s->window_end)
+    bool in_window = end >= s->window_start && end <= s->window_end;
+    ls_note_row(s, row, st, end, in_window);
+    if (!in_window)
         return;
     ls_collect_extra(s, row, st, start);
     if (start > 0 && end >= start)
@@ -506,10 +563,12 @@ static int ls_cmp_i64(const void *a, const void *b)
     return *x < *y ? -1 : 1;
 }
 
-static int ls_cmp_key(const void *a, const void *b)
+static int ls_cmp_note_row(const void *a, const void *b)
 {
-    const char *const *x = a, *const *y = b;
-    return strcmp(*x, *y);
+    const struct ls_note_row *x = *(const struct ls_note_row *const *)a;
+    const struct ls_note_row *y = *(const struct ls_note_row *const *)b;
+    int order = strcmp(x->note, y->note);
+    return order ? order : (x->seq > y->seq) - (x->seq < y->seq);
 }
 
 static int ls_cmp_pair(const void *a, const void *b)
@@ -963,21 +1022,55 @@ static int64_t ls_pct(const int64_t *sorted, size_t n, int p)
     return sorted[(rank < 1 ? 1 : rank) - 1];
 }
 
+/* One note's rows, sorted by ledger order: first_pass{} reads them as one
+ * submission, notes{} as the chain notes{} always counted. */
+static void ls_note_group(struct ls_stats *s, size_t first, size_t end)
+{
+    const struct ls_note_row *head = s->note_rows[first];
+    size_t landed = end, rows = 0;
+    int64_t lead;
+    for (size_t i = first; i < end; i++) {
+        const struct ls_note_row *r = s->note_rows[i];
+        rows += r->in_window;
+        if (r->st == LS_LANDED && landed == end)
+            landed = i;
+    }
+    if (!rows)
+        return;
+    /* A row without a note is no chain: notes{} and first_pass{} read the
+     * same named notes. */
+    if (!head->note[0])
+        return;
+    s->notes_distinct++;
+    if (rows > 1) {
+        s->notes_repeated++;
+        s->notes_repeated_rows += (int64_t)rows;
+    }
+    s->notes_named++;
+    if (landed == end) {
+        s->notes_unlanded++;
+        return;
+    }
+    s->notes_first_pass += landed == first;
+    lead = s->note_rows[landed]->end - head->submitted;
+    if (head->submitted > 0 && lead >= 0 && !ls_lead_add(s, lead))
+        s->oom = true;
+}
+
 static void ls_note_groups(struct ls_stats *s)
 {
-    if (s->nnotes)
-        qsort(s->notes, s->nnotes, sizeof(*s->notes), ls_cmp_key);
-    for (size_t i = 0; i < s->nnotes;) {
+    if (s->nnote_rows)
+        qsort(s->note_rows, s->nnote_rows, sizeof(*s->note_rows), ls_cmp_note_row);
+    for (size_t i = 0; i < s->nnote_rows;) {
         size_t end = i + 1;
-        while (end < s->nnotes && strcmp(s->notes[i], s->notes[end]) == 0)
+        while (end < s->nnote_rows && strcmp(s->note_rows[i]->note, s->note_rows[end]->note) == 0)
             end++;
-        s->notes_distinct++;
-        if (end - i > 1) {
-            s->notes_repeated++;
-            s->notes_repeated_rows += (int64_t)(end - i);
-        }
+        ls_note_group(s, i, end);
         i = end;
     }
+    /* Sorted here, once: the JSON and the screen both read the median. */
+    if (s->nleads)
+        qsort(s->leads, s->nleads, sizeof(*s->leads), ls_cmp_i64);
 }
 
 static int64_t ls_train_size(const struct ls_pair_row *pairs, size_t first, size_t end)
@@ -1303,6 +1396,21 @@ static void ls_groups_json(const struct ls_stats *s, struct json_value *out)
     (void)json_push_kv_int(&v, "repeated", s->notes_repeated);
     (void)json_push_kv_int(&v, "rows_in_repeated", s->notes_repeated_rows);
     ls_attach(out, "notes", &v);
+    ls_new_obj(&v);
+    (void)json_push_kv_int(&v, "notes", s->notes_named);
+    (void)json_push_kv_int(&v, "landed_first", s->notes_first_pass);
+    if (s->notes_named)
+        (void)json_push_kv_int(&v, "permille", s->notes_first_pass * 1000 / s->notes_named);
+    else
+        ls_push_null(&v, "permille");
+    (void)json_push_kv_int(&v, "unlanded", s->notes_unlanded);
+    (void)json_push_kv_int(&v, "lead_rows", (int64_t)s->nleads);
+    if (s->nleads) {
+        (void)json_push_kv_int(&v, "lead_median_s", ls_pct(s->leads, s->nleads, 50));
+    } else {
+        ls_push_null(&v, "lead_median_s");
+    }
+    ls_attach(out, "first_pass", &v);
 }
 
 static bool ls_covered(const struct ls_stats *s, const struct ls_src *src)
@@ -1406,6 +1514,16 @@ static void ls_screen_extra(struct ls_buf *b, const struct ls_stats *s)
     ls_screen_trains(b, s);
     ls_put(b, "resubmits: %lld repeated notes, %lld rows\n",
            (long long)s->notes_repeated, (long long)s->notes_repeated_rows);
+    ls_put(b, "first pass: %lld of %lld notes", (long long)s->notes_first_pass,
+           (long long)s->notes_named);
+    if (s->notes_named)
+        ls_put(b, " (%lld permille), unlanded %lld",
+               (long long)(s->notes_first_pass * 1000 / s->notes_named),
+               (long long)s->notes_unlanded);
+    if (s->nleads)
+        ls_put(b, "; lead to main median %lld s over %lld notes",
+               (long long)ls_pct(s->leads, s->nleads, 50), (long long)s->nleads);
+    ls_put(b, "\n");
 }
 
 /* The short human screen, written to out (cap bytes, always terminated). */
@@ -1519,9 +1637,9 @@ static bool ls_path(const struct json_value *in, const char *key, const char *su
 static bool ls_alloc_extra(struct ls_stats *s)
 {
     s->waits = zcl_frame_calloc(s->fr, LS_ROWS_MAX, sizeof(*s->waits), "dev_land_stats_waits");
-    s->notes = zcl_frame_calloc(s->fr, LS_ROWS_MAX, sizeof(*s->notes), "dev_land_stats_notes");
+    s->note_rows = zcl_frame_calloc(s->fr, LS_ROWS_MAX, sizeof(*s->note_rows), "dev_land_stats_notes");
     s->pairs = zcl_frame_calloc(s->fr, LS_ROWS_MAX, sizeof(*s->pairs), "dev_land_stats_pairs");
-    return s->waits && s->notes && s->pairs;
+    return s->waits && s->note_rows && s->pairs;
 }
 
 void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,

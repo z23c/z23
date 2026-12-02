@@ -409,11 +409,14 @@ static bool dab_fill_deadlines(struct json_value *sec,
 /* dev.loop.land_stats over the window: the queue's own reading of its
  * ledger, copied as it reports it. The totals are the section; the
  * durations are absent when the window held no row to measure. The top
- * failure is the dimension that failed the most rows in the window. */
+ * failure is the dimension that failed the most rows in the window. The
+ * yield is the share of notes that landed on their first row, and lead the
+ * median submit to first landing. */
 static bool dab_fill_throughput(struct json_value *sec, const struct json_value *d)
 {
     const struct json_value *t = json_get(d, "totals");
     const struct json_value *by = json_get(d, "failures_by");
+    const struct json_value *fp = json_get(d, "first_pass");
     const char *top = "";
     int64_t top_rows = 0;
     static const char *const k_req[][2] = {
@@ -431,6 +434,8 @@ static bool dab_fill_throughput(struct json_value *sec, const struct json_value 
     (void)dab_copy_scalar(sec, "p90_s", json_get(d, "landed_duration"), "p90_s");
     (void)dab_copy_scalar(sec, "wait_s", json_get(d, "queue_wait"), "median_s");
     (void)dab_copy_scalar(sec, "resubmits", json_get(d, "notes"), "rows_in_repeated");
+    (void)dab_copy_scalar(sec, "first_pass_permille", fp, "permille");
+    (void)dab_copy_scalar(sec, "lead_s", fp, "lead_median_s");
     for (size_t i = 0; by && i < dab_count(d, "failures_by"); i++) {
         const struct json_value *row = json_at(by, i);
         int64_t rows = json_get_int(json_get(row, "rows"));

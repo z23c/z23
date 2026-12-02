@@ -2702,11 +2702,14 @@ ZCL_COMMAND_DEV_READ(
     "terminal_recorded_at minus started over 86400 s), the rows landed, "
     "failed, conflict and cancelled, the failure rate as failed over landed "
     "plus failed against the under-5% target, the failures by phase and "
-    "dimension with the slot minutes each burned, and the median and p90 "
-    "duration of landed rows (nearest rank), with a short screen. "
+    "dimension with the slot minutes each burned, the median and p90 "
+    "duration of landed rows (nearest rank), the first-pass yield of named "
+    "notes (how many landed on their first ledger row, per mille, with the "
+    "notes that landed no row) and the median lead from a note's first "
+    "submit to its first landing, with a short screen. "
     "outcomes overrides the ledger path and now the clock, for fixtures. "
     "It reads only and writes nothing.", 32768,
-    "land,stats,throughput,slot,failure,percentile,measure",
+    "land,stats,throughput,slot,failure,percentile,yield,lead,measure",
     "zcl.land_stats_input.v1", "zcl.land_stats.v1", "hours,now,outcomes,attempts", "",
     "z23-dev dev land stats --hours=168", ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,

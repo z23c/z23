@@ -32,7 +32,9 @@ static void fr_cleanse_count(void *ptr, size_t len)
     memset(ptr, 0, len);
 }
 
-int test_frame(void)
+/* What a frame hands out: validity, alignment, persistence, large blocks,
+ * zeroing, strndup and grow. */
+static int fr_block_cases(void)
 {
     int failures = 0;
     TEST("frame: a zeroed frame is valid and frees to empty") {
@@ -127,6 +129,15 @@ int test_frame(void)
         zcl_frame_free(&f);
         PASS();
     }
+_test_next:;
+    return failures;
+}
+
+/* How a frame lets go: one injected fault, cleansing before release, and
+ * the reply's own release path. */
+static int fr_release_cases(void)
+{
+    int failures = 0;
     TEST("frame: an injected fault fails exactly the allocation it names") {
         struct zcl_frame f = {0};
         void *p, *q;
@@ -182,6 +193,12 @@ int test_frame(void)
         PASS();
     }
 _test_next:;
+    return failures;
+}
+
+int test_frame(void)
+{
+    int failures = fr_block_cases() + fr_release_cases();
     if (failures == 0)
         printf("test_frame: all passed\n");
     else

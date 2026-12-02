@@ -612,6 +612,7 @@ static int dls_v2_happy(const char *ledger)
         const struct json_value *p = dls_sub(&c, "proof_steps");
         const struct json_value *t = dls_sub(&c, "trains");
         const struct json_value *n = dls_sub(&c, "notes");
+        const struct json_value *fp;
         ASSERT_EQ(dls_int(q, "rows"), 3);
         ASSERT_EQ(dls_int(q, "median_s"), 20);
         ASSERT_EQ(dls_int(q, "p90_s"), 30);
@@ -647,12 +648,23 @@ static int dls_v2_happy(const char *ledger)
         ASSERT_EQ(dls_int(n, "distinct"), 5);
         ASSERT_EQ(dls_int(n, "repeated"), 1);
         ASSERT_EQ(dls_int(n, "rows_in_repeated"), 2);
+        /* Every note here landed on its first row; solo4 carries no ts, so it
+         * has a yield and no lead. */
+        fp = dls_sub(&c, "first_pass");
+        ASSERT_EQ(dls_int(fp, "notes"), 5);
+        ASSERT_EQ(dls_int(fp, "landed_first"), 5);
+        ASSERT_EQ(dls_int(fp, "permille"), 1000);
+        ASSERT_EQ(dls_int(fp, "unlanded"), 0);
+        ASSERT_EQ(dls_int(fp, "lead_rows"), 4);
+        ASSERT_EQ(dls_int(fp, "lead_median_s"), 39600);
         const char *screen = json_get_str(dls_sub(&c, "screen"));
         ASSERT(strstr(screen, "queue wait: median 20 s, p90 30 s, 3 row(s)\n") != NULL);
         ASSERT(strstr(screen, "proof steps: alpha 1.167 s/attempt gamma 1.000 s/attempt "
                       "beta 0.667 s/attempt; attempts missing: 0\n") != NULL);
         ASSERT(strstr(screen, "trains: 3 proofs, 5 rows, max 3 per proof\n") != NULL);
         ASSERT(strstr(screen, "resubmits: 1 repeated notes, 2 rows\n") != NULL);
+        ASSERT(strstr(screen, "first pass: 5 of 5 notes (1000 permille), unlanded 0; "
+                      "lead to main median 39600 s over 4 notes\n") != NULL);
         dls_end(&c);
         PASS();
     }
@@ -1054,6 +1066,115 @@ _test_next:;
     return failures;
 }
 
+/* Four named notes and two anonymous rows around DLS_NOW (2026-11-15T12:00Z).
+ * alpha failed at 08:10 and landed on a retry at 09:20: a retry, 80 min
+ * lead. beta landed first time, 5 min. gamma failed and never landed.
+ * delta failed three days before the window and landed on a retry at 11:55:
+ * a retry today with a three-day lead. The anonymous rows count in totals
+ * only. */
+static void dls_first_pass_fixture(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f)
+        abort();
+    (void)fprintf(f, "{\"state\":\"failed\",\"ts\":\"2026-11-12T12:00:00Z\","
+                  "\"terminal_recorded_at\":%lld,\"note\":\"delta\"}\n",
+                  DLS_NOW - 3 * 86400 + 600);
+    (void)fprintf(f, "{\"state\":\"failed\",\"ts\":\"2026-11-15T08:00:00Z\","
+                  "\"terminal_recorded_at\":%lld,\"note\":\"alpha\"}\n", DLS_NOW - 13800);
+    (void)fprintf(f, "{\"state\":\"landed\",\"ts\":\"2026-11-15T09:00:00Z\","
+                  "\"terminal_recorded_at\":%lld,\"note\":\"alpha\"}\n", DLS_NOW - 9600);
+    (void)fprintf(f, "{\"state\":\"landed\",\"ts\":\"2026-11-15T10:00:00Z\","
+                  "\"terminal_recorded_at\":%lld,\"note\":\"beta\"}\n", DLS_NOW - 6900);
+    (void)fprintf(f, "{\"state\":\"failed\",\"ts\":\"2026-11-15T10:30:00Z\","
+                  "\"terminal_recorded_at\":%lld,\"note\":\"gamma\"}\n", DLS_NOW - 4800);
+    (void)fprintf(f, "{\"state\":\"landed\",\"ts\":\"2026-11-15T11:00:00Z\","
+                  "\"terminal_recorded_at\":%lld,\"note\":\"delta\"}\n", DLS_NOW - 300);
+    (void)fprintf(f, "{\"state\":\"failed\",\"terminal_recorded_at\":%lld}\n", DLS_NOW - 100);
+    (void)fprintf(f, "{\"state\":\"landed\",\"terminal_recorded_at\":%lld}\n", DLS_NOW - 50);
+    if (fclose(f) != 0)
+        abort();
+}
+
+static int dls_first_pass(const char *dir)
+{
+    int failures = 0;
+    char ledger[600];
+    struct dls_call c;
+    const struct json_value *t, *n, *fp;
+    const char *screen;
+    (void)snprintf(ledger, sizeof(ledger), "%s/first-pass.jsonl", dir);
+    dls_first_pass_fixture(ledger);
+    TEST("land.stats: first pass and lead time read each note as one submission") {
+        dls_run(&c, ledger, 24);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        /* delta's first row ended before the window: a retry today, not a row today. */
+        t = dls_sub(&c, "totals");
+        ASSERT_EQ(dls_int(t, "landed"), 4);
+        ASSERT_EQ(dls_int(t, "failed"), 3);
+        n = dls_sub(&c, "notes");
+        ASSERT_EQ(dls_int(n, "distinct"), 4);
+        ASSERT_EQ(dls_int(n, "repeated"), 1);
+        ASSERT_EQ(dls_int(n, "rows_in_repeated"), 2);
+        fp = dls_sub(&c, "first_pass");
+        ASSERT_EQ(dls_int(fp, "notes"), 4);
+        ASSERT_EQ(dls_int(fp, "landed_first"), 1);
+        ASSERT_EQ(dls_int(fp, "permille"), 250);
+        ASSERT_EQ(dls_int(fp, "unlanded"), 1);
+        /* beta 300 s, alpha 4800 s, delta 258900 s; gamma landed no row. */
+        ASSERT_EQ(dls_int(fp, "lead_rows"), 3);
+        ASSERT_EQ(dls_int(fp, "lead_median_s"), 4800);
+        screen = json_get_str(dls_sub(&c, "screen"));
+        ASSERT(strstr(screen, "first pass: 1 of 4 notes (250 permille), unlanded 1; "
+                      "lead to main median 4800 s over 3 notes\n") != NULL);
+        dls_end(&c);
+        PASS();
+    }
+    TEST("land.stats: a note first submitted before the window is a retry inside it") {
+        /* One hour back holds only delta's retry and the anonymous rows. */
+        dls_run(&c, ledger, 1);
+        fp = dls_sub(&c, "first_pass");
+        ASSERT_EQ(dls_int(fp, "notes"), 1);
+        ASSERT_EQ(dls_int(fp, "landed_first"), 0);
+        ASSERT_EQ(dls_int(fp, "permille"), 0);
+        ASSERT_EQ(dls_int(fp, "unlanded"), 0);
+        ASSERT_EQ(dls_int(fp, "lead_rows"), 1);
+        ASSERT_EQ(dls_int(fp, "lead_median_s"), 258900);
+        dls_end(&c);
+        PASS();
+    }
+    TEST("land.stats: no named note leaves the yield and the lead unmeasured") {
+        char empty[600];
+        FILE *f;
+        (void)snprintf(empty, sizeof(empty), "%s/first-pass-empty.jsonl", dir);
+        f = fopen(empty, "wb");
+        ASSERT(f != NULL);
+        (void)fclose(f);
+        dls_run(&c, empty, 24);
+        fp = dls_sub(&c, "first_pass");
+        ASSERT_EQ(dls_int(fp, "notes"), 0);
+        ASSERT(json_get(fp, "permille")->type == JSON_NULL);
+        ASSERT(json_get(fp, "lead_median_s")->type == JSON_NULL);
+        dls_end(&c);
+        PASS();
+    }
+    TEST("land.stats: a failed note allocation is a typed refusal on every label") {
+        static const char *const labels[] = {"dev_land_stats_note_row", "dev_land_stats_note",
+                                             "dev_land_stats_leads"};
+        for (size_t i = 0; i < sizeof labels / sizeof labels[0]; i++) {
+            zcl_alloc_fault_fail_next(labels[i]);
+            dls_run(&c, ledger, 24);
+            ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(c.reply.error.code, "INVALID_INPUT");
+            dls_end(&c);
+        }
+        zcl_alloc_fault_clear();
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_land_stats(void);
 int test_land_stats(void)
 {
@@ -1086,6 +1207,7 @@ int test_land_stats(void)
     failures += dls_cap_case(dir, ledger);
     dls_v2_fixture(v2, false);
     failures += dls_v2_happy(v2);
+    failures += dls_first_pass(dir);
     failures += dls_v2_registry(v2);
     dls_v2_fixture(v2, true);
     failures += dls_v2_missing(v2);

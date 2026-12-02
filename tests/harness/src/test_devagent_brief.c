@@ -78,6 +78,23 @@ static void dbx_plan(struct json_value *d, const char *title)
     json_free(&items);
 }
 
+/* The yield of notes as one object: the brief copies two of its fields. */
+static void dbx_first_pass(struct json_value *d)
+{
+    struct json_value o;
+    bool big = g_mode == DBX_HUGE;
+    json_init(&o);
+    json_set_object(&o);
+    (void)json_push_kv_int(&o, "notes", big ? 100000 : 49);
+    (void)json_push_kv_int(&o, "landed_first", big ? 99999 : 38);
+    (void)json_push_kv_int(&o, "permille", big ? 1000 : 776);
+    (void)json_push_kv_int(&o, "unlanded", big ? 1 : 2);
+    (void)json_push_kv_int(&o, "lead_rows", big ? 99999 : 47);
+    (void)json_push_kv_int(&o, "lead_median_s", big ? 86400 : 14088);
+    (void)json_push_kv(d, "first_pass", &o);
+    json_free(&o);
+}
+
 /* dev.loop.land_stats as the leaf reports it: totals always, and the
  * durations, waits, resubmits and failure rows only when the window held
  * something to measure. The failure rows are out of order on purpose: the
@@ -118,6 +135,7 @@ static void dbx_stats(struct json_value *d, const char *big)
     (void)json_push_kv_int(&o, "rows_in_repeated", 23);
     (void)json_push_kv(d, "notes", &o);
     json_free(&o);
+    dbx_first_pass(d);
     json_init(&by);
     json_set_array(&by);
     for (int i = 0; i < 2; i++) {
@@ -343,6 +361,8 @@ static int dbx_check_throughput(const struct json_value *env)
     ASSERT_EQ(dbx_int(env, "throughput", "p90_s"), 1136);
     ASSERT_EQ(dbx_int(env, "throughput", "wait_s"), 160);
     ASSERT_EQ(dbx_int(env, "throughput", "resubmits"), 23);
+    ASSERT_EQ(dbx_int(env, "throughput", "first_pass_permille"), 776);
+    ASSERT_EQ(dbx_int(env, "throughput", "lead_s"), 14088);
     ASSERT_STR_EQ(dbx_sec(env, "throughput", "top_failure"), "generation-vendor-ready");
 _test_next:;
     return failures;
