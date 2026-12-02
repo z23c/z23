@@ -30,12 +30,16 @@
 #include "command/native_command.h"
 #include "kernel/command_registry.h"
 #include "json/json.h"
+#include "dev_link_inputs.h"
 
 #include <errno.h>
 #include <stddef.h>
 #include <sqlite3.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 /* ── budget-shrink fixture ──────────────────────────────────────────────
  * A dedicated on-disk fixture (mirrors test_codeindex.c's mk_write/CG_FIX
@@ -1169,9 +1173,108 @@ static int test_code_plan_relations_root(void)
     return failures;
 }
 
+#define LINK_FIX "test-tmp/link_input_fix"
+#define LINK_HEX "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+static bool cap_link_fixture(void)
+{
+    return cap_budget_mk_write(LINK_FIX, "build/session",
+        "schema=zcl.build_epoch_session.v1\ncomplete=1\nsource_id=" LINK_HEX
+        "\nmutation=" LINK_HEX "\ncompiler_id=" LINK_HEX "\nepoch=" LINK_HEX
+        "\nprofile=fixture-dev\nflags_sha256=" LINK_HEX "\n") &&
+        cap_budget_mk_write(LINK_FIX, "tools/dev/dev_proof_history.c", "int history;\n") &&
+        cap_budget_mk_write(LINK_FIX, "tools/dev/devloop_cli.c", "int devonly;\n") &&
+        cap_budget_mk_write(LINK_FIX, "build/inputs.rsp",
+            "build/objects/tools/dev/dev_proof_history.o\nunsupported.a\n") &&
+        cap_budget_mk_write(LINK_FIX, "Makefile", "$(error navigation must never evaluate Make)\n");
+}
+
+static bool cap_link_capture(const char *role, const char *target, const char *extra)
+{
+    const char *extras[] = {extra};
+    char why[256], pending[128];
+    snprintf(pending, sizeof(pending), "build/%s.pending", role);
+    struct zcl_link_inputs_capture capture = {.root = LINK_FIX, .pending = pending,
+        .session = "build/session", .object_root = "build/objects",
+        .response_file = "build/inputs.rsp", .temporary_output = "build/tmp",
+        .target = target, .role = role, .source_id = LINK_HEX, .mutation = LINK_HEX,
+        .extra_objects = extras, .extra_count = extra ? 1 : 0};
+    return cap_budget_mk_write(LINK_FIX, "build/tmp", "linked bytes") &&
+        zcl_link_inputs_prepare(&capture, why, sizeof(why)) &&
+        cap_budget_mk_write(LINK_FIX, target, "linked bytes") &&
+        zcl_link_inputs_finalize(LINK_FIX, pending, why, sizeof(why));
+}
+
+static size_t cap_link_consumers(const char *source, struct zcl_command_reply *reply)
+{
+    struct json_value input; json_init(&input); json_set_object(&input);
+    (void)json_push_kv_str(&input, "path", source);
+    struct zcl_command_context context = {.source_root = LINK_FIX};
+    struct zcl_command_request request = {.input = &input, .context = &context};
+    const struct zcl_command_spec *spec = zcl_command_registry_find(
+        zcl_command_catalog(), "code.link-inputs", NULL);
+    zcl_command_reply_init(reply, "zcl.code_link_inputs.v1");
+    if (spec && spec->handler) spec->handler(&request, reply);
+    json_free(&input);
+    const struct json_value *items = json_get(&reply->data, "consumers");
+    return items && items->type == JSON_ARR ? items->num_children : 0;
+}
+
+static int test_code_link_inputs(void)
+{
+    int failures = 0;
+    TEST("code link-inputs: observed roles, unknown coverage, stale and invalid refusals") {
+        test_rm_rf_recursive(LINK_FIX);
+        ASSERT(cap_link_fixture());
+        ASSERT(cap_link_capture("release", "build/release", NULL));
+        ASSERT(cap_link_capture("wiki", "build/wiki", NULL));
+        ASSERT(cap_link_capture("dev", "build/dev", "build/objects/tools/dev/devloop_cli.o"));
+        struct zcl_command_reply reply;
+        ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 3);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(!json_get_bool(json_get(&reply.data, "coverage_complete")));
+        ASSERT(json_write(&reply.data, NULL, 0) < ZCL_COMMAND_LIST_BUDGET);
+        zcl_command_reply_free(&reply);
+        ASSERT(cap_link_consumers("tools/dev/devloop_cli.c", &reply) == 1);
+        zcl_command_reply_free(&reply);
+        ASSERT(cap_budget_mk_write(LINK_FIX, "build/release", "different output"));
+        ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 2);
+        ASSERT(json_get_int(json_get(&reply.data, "unusable_observations")) == 1);
+        zcl_command_reply_free(&reply);
+        ASSERT(cap_budget_mk_write(LINK_FIX, "build/link-inputs/wiki.json", "{}"));
+        ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 1);
+        zcl_command_reply_free(&reply);
+        ASSERT(cap_link_consumers("../escape.c", &reply) == 0);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+        zcl_command_reply_free(&reply);
+        char why[256];
+#ifndef _WIN32
+        ASSERT(link(LINK_FIX "/build/dev", LINK_FIX "/build/dev-alias") == 0);
+        ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 0);
+        zcl_command_reply_free(&reply);
+        ASSERT(zcl_link_inputs_finalize(LINK_FIX, "build/dev.pending", why, sizeof(why)));
+        ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 1);
+        zcl_command_reply_free(&reply);
+#endif
+        ASSERT(cap_budget_mk_write(LINK_FIX, "build/link-inputs/wiki.json", "{broken"));
+        ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 1);
+        ASSERT(json_get_int(json_get(&reply.data, "malformed_observations")) == 1);
+        zcl_command_reply_free(&reply);
+        ASSERT(cap_budget_mk_write(LINK_FIX, "build/dev", "other! bytes"));
+        ASSERT(!zcl_link_inputs_finalize(LINK_FIX, "build/dev.pending", why, sizeof(why)));
+        ASSERT(cap_link_consumers("tools/dev/dev_proof_history.c", &reply) == 0);
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "status")), "unknown");
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    test_rm_rf_recursive(LINK_FIX);
+    return failures;
+}
+
 int test_code_capsule(void)
 {
     int failures = 0;
+    failures += test_code_link_inputs();
     failures += test_code_body_small_function();
     failures += test_code_body_exact_definition();
     failures += test_code_body_selector_refusals();

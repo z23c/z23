@@ -451,6 +451,26 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_code_refs)
 
 ZCL_COMMAND_READY_READ(
+    "code.link-inputs", "code", "",
+    "Read observed source consumers from native links",
+    "For a normalized repo-relative path of at most 1024 bytes, positive "
+    "observations from the last successful normal release, wiki and dev "
+    "links. Captured binary digests are checked against unchanged file identity; "
+    "current source and configuration remain unknown. Coverage is incomplete: "
+    "missing or stale observations never prove absence. No Make evaluation or "
+    "build occurs; archive inputs do not imply retained symbols.", ZCL_COMMAND_LIST_BUDGET,
+    "code,link,consumer,binary,impact", "zcl.code_path_input.v1",
+    "zcl.code_link_inputs.v1", "path", "path",
+    "z23 code link-inputs tools/dev/dev_proof_history.c",
+    ZCL_COMMAND_LAYER_CODE, ZCL_COMMAND_SCOPE_LOCAL,
+    ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_TINY,
+    ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_code_link_inputs)
+
+ZCL_COMMAND_READY_READ(
     "code.impact", "code", "",
     "Measure one file's reverse dependencies",
     "The reverse-dependency closure of one changed file — every file "

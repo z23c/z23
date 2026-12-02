@@ -483,6 +483,7 @@ void zcl_native_handle_code_capsule(const struct zcl_command_request *, struct z
 void zcl_native_handle_code_change_plan(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_code_packet(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_code_refs(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_code_link_inputs(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_code_impact(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_code_find(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_code_have(const struct zcl_command_request *, struct zcl_command_reply *);

@@ -1236,6 +1236,7 @@ AGENT_IMPACT_RULE("tools/command/native_code_brief.c|tools/command/native_code_b
  * the capsule/structure/receive seams it calls, so an edit to any of them
  * re-proves the packet beside the readers' own groups. */
 AGENT_IMPACT_RULE("tools/command/native_code_packet.c|tools/command/native_code_packet_src.c|tools/command/native_code_packet_md.c|tools/command/native_code_packet_priv.h|tools/command/native_code_priv.h|tools/command/native_code_capsule.c|tools/command/native_code_structure.c|tools/command/native_devagent_receive.c|tests/harness/src/test_code_packet.c", "code_packet codeindex command_registry_catalog native_api_contract make_lint_gates")
+AGENT_IMPACT_RULE("tools/dev/dev_link_inputs.c|tools/dev/dev_link_inputs.h|tools/dev/dev_link_inputs_capture.c|tools/command/native_code_link_inputs.c", "code_capsule command_registry_catalog native_api_contract make_lint_gates")
 
 /* First-hour questions (M3): the code.owner / code.cost / code.recent leaves
  * and their hermetic fixture group. The registry groups stay in the union

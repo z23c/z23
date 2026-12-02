@@ -2144,6 +2144,7 @@ BUILD_EPOCH_OBJECT_TOOL = tools/dev/compile-epoch-object.sh
 BUILD_EPOCH_PUBLISH_BIN = $(BIN_DIR)/publish-build-alias$(ZCL_HOST_EXEEXT)
 BUILD_EPOCH_PUBLISH_TOOL = $(BUILD_EPOCH_PUBLISH_BIN)
 BUILD_EPOCH_SESSION_TOOL = tools/dev/build-epoch-session.sh
+LINK_INPUTS_BIN = $(BIN_DIR)/link-inputs$(if $(filter MINGW% MSYS% CYGWIN%,$(ZCL_BUILD_OS)),.exe,)
 BUILD_EPOCH_KEEP ?= 3
 
 # The native rollout covers every per-TU object tree (build-only, dev, node, test-fast,
@@ -6918,18 +6919,21 @@ $(Z23_DEV_BIN): $(Z23_DEV_UNSHIPPABLE_BIN)
 	$(if $(ZCL_HOST_WINDOWS),@tools/scripts/check_c23_node_binary.sh "$@")
 	@echo "dev-bin: $@ <= $< (hard-link watch-loop alias of unsippable z23.dev; regular file for O_NOFOLLOW proof open)"
 
-$(DEV_CANDIDATE_BIN): $(VIEW_GEN_HEADERS) $(BUILD_IDENTITY_STAMP) $(DEV_OBJ_COMPLETE) | $(VENDOR_LIBS)
+$(DEV_CANDIDATE_BIN): $(VIEW_GEN_HEADERS) $(BUILD_IDENTITY_STAMP) $(DEV_OBJ_COMPLETE) | $(VENDOR_LIBS) $(LINK_INPUTS_BIN)
 	@mkdir -p $(dir $@)
 	@set -eu; \
 	tmp="$$(mktemp "$@.link.XXXXXX")"; \
-	trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	trap 'rm -f "$$tmp" "$$tmp.link-inputs"' EXIT HUP INT TERM; \
 	$(CC) $(DEV_RESTART_CFLAGS) $(DEV_RESTART_LDFLAGS) -o "$$tmp" "@$(DEV_LINK_RSP)" $(DEV_LINK_LIBS); \
 	$(BUILD_EPOCH_SESSION_TOOL) verify "$(DEV_SESSION)" "$(DEV_LEASE)" \
 	  "$(DEV_OBJ_ROOT)" "$(BIN_DIR)/dev" "$(BUILD_EPOCH_KEEP)" \
 	  "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" "$(BUILD_COMPILER_ID)" \
 	  "$(DEV_COMPILE_EPOCH)" "$(DEV_PROFILE)" "$(DEV_EPOCH_COMPILE_FLAGS)" \
 	  "$(DEV_EPOCH_LINK_FLAGS)" "$(CC)" "$(CXX)" "$$PPID" >/dev/null; \
+	observed=0; $(LINK_INPUTS_BIN) prepare . "$$tmp.link-inputs" "$(DEV_SESSION)" "$(DEV_OBJ_DIR)" "$(DEV_LINK_RSP)" "$$tmp" "$@" dev "$(BUILD_SOURCE_ID)" "$(BUILD_MUTATION)" && observed=1; \
 	mv -f -- "$$tmp" "$@"; \
+	if test "$$observed" = 1; then $(LINK_INPUTS_BIN) finalize . "$$tmp.link-inputs" || :; fi; \
+	rm -f "$$tmp.link-inputs"; \
 	trap - EXIT HUP INT TERM
 
 DEV_LINK_RSP = $(DEV_OBJ_DIR)/link-inputs.rsp
@@ -8813,14 +8817,14 @@ release-deploy:
 # (stored name + CRC32) at link time.
 $(Z23_BIN): $(VIEW_GEN_HEADERS) $(BUILD_IDENTITY_STAMP) \
 		$(NODE_C23_OBJS) $(COMMAND_CATALOG_DEFS) \
-		$(C23_PORTABLE_RELINK) | $(NODE_VENDOR_LIBS)
+		$(C23_PORTABLE_RELINK) | $(NODE_VENDOR_LIBS) $(LINK_INPUTS_BIN)
 	@mkdir -p $(dir $@)
 	@$(if $(ZCL_MAKE_NO_EXEC),,$(file >$(NODE_C23_LINK_RSP),$(NODE_C23_OBJS))) set -eu; \
 	tmp="$$(mktemp "$@.link.XXXXXX")"; \
 	dbg="$@.debug"; \
 	dbgdir="$$(mktemp -d "$@.dbgdir.XXXXXX")"; \
 	test -s "$(NODE_C23_LINK_RSP)"; \
-	trap 'rm -rf "$$tmp" "$$dbgdir" "$(NODE_C23_LINK_RSP)"' EXIT HUP INT TERM; \
+	trap 'rm -rf "$$tmp" "$$tmp.link-inputs" "$$dbgdir" "$(NODE_C23_LINK_RSP)"' EXIT HUP INT TERM; \
 	$(CC) $(NODE_C23_CFLAGS) -Wno-deprecated-declarations $(LDFLAGS) -o "$$tmp" "@$(NODE_C23_LINK_RSP)" $(NODE_C23_TOR_LIBS) $(NODE_C23_LIBS); \
 	$(BUILD_EPOCH_SESSION_TOOL) verify "$(NODE_C23_SESSION)" "$(NODE_C23_LEASE)" \
 	  "$(NODE_C23_OBJ_ROOT)" - "$(BUILD_EPOCH_KEEP)" "$(BUILD_SOURCE_ID)" \
@@ -8838,7 +8842,10 @@ $(Z23_BIN): $(VIEW_GEN_HEADERS) $(BUILD_IDENTITY_STAMP) \
 	fi; \
 	tools/scripts/check_c23_node_binary.sh "$$tmp"; \
 	tools/dev/source-identity.sh verify-record "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" >/dev/null; \
+	observed=0; $(LINK_INPUTS_BIN) prepare . "$$tmp.link-inputs" "$(NODE_C23_SESSION)" "$(NODE_C23_OBJ_DIR)" "$(NODE_C23_LINK_RSP)" "$$tmp" "$@" release "$(BUILD_SOURCE_ID)" "$(BUILD_MUTATION)" && observed=1; \
 	mv -f -- "$$tmp" "$@"; \
+	if test "$$observed" = 1; then $(LINK_INPUTS_BIN) finalize . "$$tmp.link-inputs" || :; fi; \
+	rm -f "$$tmp.link-inputs"; \
 	mv -f -- "$$dbgdir/$$(basename "$$dbg")" "$$dbg"; \
 	rmdir "$$dbgdir"; \
 	rm -f -- "$(NODE_C23_LINK_RSP)"; \
@@ -14465,6 +14472,27 @@ GIT_HOOK_HDRS = tools/dev/dev_proof_coverage.h \
 	tools/dev/dev_proof_observation_walk.h tools/dev/dev_proof_receipt.h \
 	tools/dev/dev_proof_signer.h
 GIT_HOOK_LIBS =
+LINK_INPUTS_SRCS = tools/dev/dev_link_inputs.c tools/dev/dev_link_inputs_capture.c \
+	platform/modules/json/src/json.c core/modules/crypto/src/sha256.c \
+	platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/platform/src/positioned_file.c \
+	platform/modules/platform/src/private_file.c \
+	platform/modules/platform/src/private_directory.c \
+	platform/modules/platform/src/directory_transaction.c \
+	platform/modules/platform/src/private_acl_internal.c
+LINK_INPUTS_LIBS = $(if $(filter MINGW% MSYS% CYGWIN%,$(ZCL_BUILD_OS)),-ladvapi32,)
+LINK_INPUTS_CFLAGS = $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
+	-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
+	$(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
+	-ffunction-sections -fdata-sections \
+	-Itools/dev -Iplatform/modules/base/include -Iplatform/modules/platform/include \
+	-Iplatform/modules/util/include -Icore/modules/crypto/include -Iplatform/modules/json/include
+ifeq ($(ZCL_BUILD_OS),Darwin)
+LINK_INPUTS_LDFLAGS = -Wl,-dead_strip
+else
+LINK_INPUTS_LDFLAGS = -Wl,--gc-sections
+endif
 ifeq ($(ZCL_HOST_WINDOWS),1)
 GIT_HOOK_SRCS += platform/modules/platform/src/private_acl_internal.c \
 	core/modules/crypto/src/random_secret.c core/modules/core/src/random.c
@@ -14484,6 +14512,15 @@ GIT_HOOK_CFLAGS = -std=$(ZCL_C_STD) -O2 -Wall -Wextra -Werror -pedantic \
 
 .PHONY: git-hook git-hook-selftest install-hooks
 git-hook: $(GIT_HOOK_BIN)
+
+# Inert resolved-input recorder; invoked only inside the existing link recipes.
+$(LINK_INPUTS_BIN): $(LINK_INPUTS_SRCS) tools/dev/dev_link_inputs.h Makefile
+	@mkdir -p "$(dir $@)"
+	@set -eu; tmp="$$(mktemp "$@.link.XXXXXX")"; \
+	trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	$(or $(HOST_CC),cc) $(LINK_INPUTS_CFLAGS) -DZCL_LINK_INPUTS_STANDALONE \
+	  -o "$$tmp" $(LINK_INPUTS_SRCS) $(LINK_INPUTS_LDFLAGS) $(LINK_INPUTS_LIBS) -lm; \
+	mv -f "$$tmp" "$@"; trap - EXIT HUP INT TERM
 
 # The ELF collector drops ed25519's unused batch-verification path. PE/COFF
 # retains its RNG references, so the Windows sources above provide the real
@@ -19195,12 +19232,12 @@ export-native-tunnel: $(BIN_DIR)/native-tunnel-export
 z23-wiki-runtime: $(BIN_DIR)/z23-wiki-runtime
 $(BIN_DIR)/z23-wiki-runtime: $(VIEW_GEN_HEADERS) $(BUILD_IDENTITY_STAMP) \
 		$(NODE_C23_WIKI_RUNTIME_OBJ) $(NODE_C23_WIKI_RUNTIME_OBJS) \
-		$(COMMAND_CATALOG_DEFS) $(C23_PORTABLE_RELINK) | $(NODE_VENDOR_LIBS)
+		$(COMMAND_CATALOG_DEFS) $(C23_PORTABLE_RELINK) | $(NODE_VENDOR_LIBS) $(LINK_INPUTS_BIN)
 	@mkdir -p $(dir $@)
 	@$(if $(ZCL_MAKE_NO_EXEC),,$(file >$(NODE_C23_WIKI_RUNTIME_LINK_RSP),$(if $(NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED),,$(NODE_C23_WIKI_RUNTIME_OBJ)) $(NODE_C23_WIKI_RUNTIME_OBJS))) set -eu; \
 	tmp="$$(mktemp "$@.link.XXXXXX")"; archive_dir=""; \
 	test -s "$(NODE_C23_WIKI_RUNTIME_LINK_RSP)"; \
-	trap 'rm -f "$$tmp" "$(NODE_C23_WIKI_RUNTIME_LINK_RSP)"; if test -n "$$archive_dir"; then rm -f "$$archive_dir/node.a"; rmdir "$$archive_dir"; fi' EXIT HUP INT TERM; \
+	trap 'rm -f "$$tmp" "$$tmp.link-inputs" "$(NODE_C23_WIKI_RUNTIME_LINK_RSP)"; if test -n "$$archive_dir"; then rm -f "$$archive_dir/node.a"; rmdir "$$archive_dir"; fi' EXIT HUP INT TERM; \
 	if test '$(NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED)' = 1; then \
 	  archive_dir="$$(mktemp -d "$@.archive.XXXXXX")"; \
 	  archive_tool="$$($(CC) -print-prog-name=gcc-ar)"; \
@@ -19220,7 +19257,10 @@ $(BIN_DIR)/z23-wiki-runtime: $(VIEW_GEN_HEADERS) $(BUILD_IDENTITY_STAMP) \
 	  "$(NODE_C23_EPOCH_COMPILE_FLAGS)" "$(NODE_C23_EPOCH_LINK_FLAGS)" \
 	  "$(CC)" "$(CXX)" "$$PPID" >/dev/null; \
 	tools/dev/source-identity.sh verify-record "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" >/dev/null; \
+	observed=0; $(LINK_INPUTS_BIN) prepare . "$$tmp.link-inputs" "$(NODE_C23_SESSION)" "$(NODE_C23_OBJ_DIR)" "$(NODE_C23_WIKI_RUNTIME_LINK_RSP)" "$$tmp" "$@" wiki "$(BUILD_SOURCE_ID)" "$(BUILD_MUTATION)" $(if $(filter 1,$(NODE_C23_WIKI_RUNTIME_ARCHIVE_ENABLED)),$(NODE_C23_WIKI_RUNTIME_OBJ) $(NODE_C23_OBJ_DIR)/platform/modules/util/src/trace.o,) && observed=1; \
 	mv -f -- "$$tmp" "$@"; \
+	if test "$$observed" = 1; then $(LINK_INPUTS_BIN) finalize . "$$tmp.link-inputs" || :; fi; \
+	rm -f "$$tmp.link-inputs"; \
 	rm -f -- "$(NODE_C23_WIKI_RUNTIME_LINK_RSP)"; \
 	if test -n "$$archive_dir"; then rm -f "$$archive_dir/node.a"; rmdir "$$archive_dir"; fi; \
 	trap - EXIT HUP INT TERM
