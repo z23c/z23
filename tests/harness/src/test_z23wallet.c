@@ -2243,6 +2243,7 @@ static void test_reported_network_banner(void)
     s.m.have_chain = true;
     for (size_t page = 0; page < ZW_SCREEN_COUNT; page++) {
         snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "test");
+        scene_render(&s, page, 900, 600, 1.0f);
         uint64_t ordinary_key = zw_structure_key(&s.m, page);
         snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood-rel2");
         scene_render(&s, page, 900, 600, 1.0f);
