@@ -171,4 +171,28 @@ struct zcl_result zcl_dev_git_publication_check_with_dependencies(
     size_t dependency_count, uint64_t max_bundle_bytes, int timeout_ms,
     struct zcl_dev_git_publication_check *out);
 
+struct zcl_dev_git_source_pair_check {
+    struct zcl_dev_git_publication_check publication;
+    uint8_t task_root[32];
+    struct zcl_dev_git_source_check base;
+    bool verified;
+};
+
+/* Verify the existing signed publication/bundle/candidate/head binding, then
+ * verify its canonical task and candidate base-source binding and compare the
+ * exact Git base with the task's canonical source manifest. One deadline covers
+ * both observations. Gitlinks refuse; dependency-aware admission remains with
+ * the existing separate entry point. Refusal clears out. This read-only result
+ * grants neither proof eligibility nor publication authority, and does not yet
+ * persist a proof-request/attempt binding. Task/candidate time consistency is
+ * checked at candidate creation, not as a current task admission decision. */
+struct zcl_result zcl_dev_git_publication_check_source_pair(
+    const char *repo, const uint8_t publication_root[32],
+    const uint8_t attachment_root[32], const char *bundle_path,
+    const uint8_t publisher_signer[32],
+    const uint8_t expected_target_identity_root[32],
+    const char *expected_target_ref, const char *expected_base,
+    const char *head, uint64_t max_bundle_bytes, int timeout_ms,
+    struct zcl_dev_git_source_pair_check *out);
+
 #endif

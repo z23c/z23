@@ -1034,6 +1034,22 @@ static bool dgt_publication_candidate(const char *repo,
     return ok;
 }
 
+static bool dgt_publication_task(const char *repo,
+    const struct vcs_zcode_candidate_v1 *candidate, struct vcs_zcode_task_v1 *task)
+{
+    uint8_t *wire = NULL, checked_root[32];
+    size_t wire_len = 0;
+    bool ok = vcs_object_load_raw_bounded(repo, candidate->task_root,
+            VCS_ZCODE_TASK_WIRE_BYTES, &wire, &wire_len) == 0 &&
+        vcs_zcode_task_parse(wire, wire_len, task) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_task_root(task, checked_root) == VCS_ZCODE_DEV_OK &&
+        memcmp(checked_root, candidate->task_root, 32) == 0 &&
+        vcs_zcode_candidate_validate_for_task(task, candidate,
+            candidate->created_unix) == VCS_ZCODE_DEV_OK;
+    free(wire);
+    return ok;
+}
+
 static struct zcl_result dgt_publication_source(
     const char *repo, const char *expected_base, const char *head,
     const uint8_t source_root[32],
@@ -1158,6 +1174,50 @@ struct zcl_result zcl_dev_git_publication_check_with_dependencies(
     (void)snprintf(out->head, sizeof(out->head), "%s", head);
     out->source = source;
     out->verified = true;
+    return ZCL_OK;
+#endif
+}
+
+struct zcl_result zcl_dev_git_publication_check_source_pair(
+    const char *repo, const uint8_t publication_root[32],
+    const uint8_t attachment_root[32], const char *bundle_path,
+    const uint8_t publisher_signer[32],
+    const uint8_t expected_target_identity_root[32],
+    const char *expected_target_ref, const char *expected_base,
+    const char *head, uint64_t max_bundle_bytes, int timeout_ms,
+    struct zcl_dev_git_source_pair_check *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!out || timeout_ms <= 0)
+        return ZCL_ERR(-1, "git-source-pair: missing bounded output or deadline");
+#ifndef _WIN32
+    int64_t started = platform_time_monotonic_ms();
+#endif
+    struct zcl_dev_git_source_pair_check checked = {0};
+    struct zcl_result result = zcl_dev_git_publication_check(repo,
+        publication_root, attachment_root, bundle_path, publisher_signer,
+        expected_target_identity_root, expected_target_ref, expected_base,
+        head, max_bundle_bytes, timeout_ms, &checked.publication);
+    if (!result.ok) return result;
+#ifdef _WIN32
+    return ZCL_ERR(-1, "git-source-pair: native Git observation unavailable on Windows");
+#else
+    struct vcs_zcode_candidate_v1 candidate;
+    struct vcs_zcode_task_v1 task;
+    if (!dgt_publication_candidate(repo, checked.publication.candidate_root,
+                                    &candidate) ||
+        !dgt_publication_task(repo, &candidate, &task))
+        return ZCL_ERR(-1, "git-source-pair: canonical task/base binding unavailable");
+    int64_t left = timeout_ms - (platform_time_monotonic_ms() - started);
+    if (left <= 0)
+        return ZCL_ERR(-1, "git-source-pair: base comparison deadline exhausted");
+    result = zcl_dev_git_tree_check_source(repo, expected_base, task.source_root,
+        left > INT_MAX ? INT_MAX : (int)left, &checked.base);
+    if (!result.ok || !checked.base.complete_content_matches)
+        return ZCL_ERR(-1, "git-source-pair: committed base differs from task");
+    memcpy(checked.task_root, candidate.task_root, sizeof(checked.task_root));
+    checked.verified = true;
+    *out = checked;
     return ZCL_OK;
 #endif
 }

@@ -1166,6 +1166,113 @@ static bool dlx_source_publication_fixture(
     return true;
 }
 
+static bool dlx_source_pair_task(struct dlx_source_binding_state *st,
+    const char *base, bool wrong_base, uint8_t task_root[32], uint8_t base_root[32])
+{
+    struct zcl_dev_git_tree tree = {0};
+    if (!zcl_dev_git_tree_read(st->rig.clone, base, 10000, &tree).ok) return false;
+    uint8_t *wire = NULL;
+    size_t len = 0;
+    memcpy(base_root, tree.file_manifest_root, 32);
+    bool ok = tree.gitlinks == 0 && vcs_manifest_serialize(&tree.files, &wire, &len) &&
+        vcs_object_put_addressed(st->rig.clone, base_root, wire, len);
+    free(wire);
+    zcl_dev_git_tree_free(&tree);
+    if (!ok) return false;
+    struct vcs_zcode_task_v1 task = {
+        .schema_version = 1, .capabilities = VCS_ZCODE_TASK_CAP_SOURCE_READ |
+            VCS_ZCODE_TASK_CAP_CANDIDATE_WRITE,
+        .max_changed_files = 2, .max_patch_bytes = 1024, .max_context_bytes = 1024,
+        .max_cpu_seconds = 1, .max_memory_bytes = 1024u * 1024u,
+        .max_output_bytes = 1024, .expires_unix = 2000,
+    };
+    uint8_t *roots[] = {task.dependency_lock_root, task.toolchain_capsule_root,
+        task.write_scope_root, task.acceptance_tests_root, task.proof_policy_root,
+        task.model_policy_root, task.goal_root};
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) memset(roots[i], 1, 32);
+    memcpy(task.source_root, wrong_base ? st->source : base_root, 32);
+    uint8_t task_wire[VCS_ZCODE_TASK_WIRE_BYTES];
+    return vcs_zcode_task_root(&task, task_root) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_task_serialize(&task, task_wire) == VCS_ZCODE_DEV_OK &&
+        vcs_object_put_addressed(st->rig.clone, task_root, task_wire, sizeof(task_wire));
+}
+
+static bool dlx_source_pair_bind(struct dlx_source_binding_state *st,
+    struct vcs_zcode_publication_v1 *intent, const char *base, int mode,
+    uint8_t task_root[32], uint8_t base_root[32])
+{
+    if (!dlx_source_pair_task(st, base, mode == 1, task_root, base_root)) return false;
+    struct vcs_zcode_candidate_v1 candidate = {
+        .schema_version = 1, .sequence = 1, .created_unix = 1000,
+    };
+    memcpy(candidate.task_root, task_root, 32);
+    memcpy(candidate.base_source_root, mode ? st->source : base_root, 32);
+    memcpy(candidate.candidate_source_root, st->source, 32);
+    memset(candidate.patch_root, 3, 32);
+    memset(candidate.adapter_policy_root, 4, 32);
+    memcpy(candidate.author_pubkey, st->publisher_signer, 32);
+    uint8_t wire[VCS_ZCODE_CANDIDATE_WIRE_BYTES];
+    if (vcs_zcode_candidate_root(&candidate, intent->candidate_root) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_candidate_serialize(&candidate, wire) != VCS_ZCODE_DEV_OK ||
+        !vcs_object_put_addressed(st->rig.clone, intent->candidate_root, wire, sizeof(wire)))
+        return false;
+    return vcs_zcode_publication_seal(intent, st->publisher_secret,
+               st->publisher_signer) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_publication_store_verified(st->rig.clone, intent,
+            st->publisher_signer, st->publication_root) &&
+        dlx_source_attachment_store(st, intent, st->publication_root, st->attachment_root);
+}
+
+static struct zcl_result dlx_source_pair_check(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    struct zcl_dev_git_source_pair_check *checked)
+{
+    return zcl_dev_git_publication_check_source_pair(st->rig.clone,
+        st->publication_root, st->attachment_root, st->bundle_path,
+        st->publisher_signer, intent->target_identity_root, intent->target_ref,
+        base, st->rig.tip, 1024, 10000, checked);
+}
+
+static bool dlx_source_pair_binding(struct dlx_source_binding_state *st)
+{
+    struct vcs_zcode_publication_v1 intent;
+    char base[80];
+    if (!dlx_source_publication_fixture(st, &intent, base)) return false;
+    struct zcl_dev_git_source_pair_check checked;
+    memset(&checked, 0xa5, sizeof(checked));
+    if (dlx_source_pair_check(st, &intent, base, &checked).ok ||
+        zcl_bytes_any_set((const uint8_t *)&checked, sizeof(checked))) return false;
+    uint8_t task_root[32], base_root[32];
+    if (!dlx_source_pair_bind(st, &intent, base, 0, task_root, base_root)) return false;
+    if (!dlx_source_pair_check(st, &intent, base, &checked).ok || !checked.verified ||
+        !checked.publication.verified || !checked.base.complete_content_matches ||
+        memcmp(checked.task_root, task_root, 32) != 0 ||
+        memcmp(checked.base.source_root, base_root, 32) != 0 ||
+        memcmp(checked.publication.source_root, st->source, 32) != 0) return false;
+    return true;
+}
+
+static bool dlx_source_pair_refusals(struct dlx_source_binding_state *st)
+{
+    struct vcs_zcode_publication_v1 intent;
+    char base[80];
+    if (!dlx_source_publication_fixture(st, &intent, base)) return false;
+    for (int mode = 1; mode <= 2; mode++) {
+        uint8_t task_root[32], base_root[32];
+        if (!dlx_source_pair_bind(st, &intent, base, mode, task_root, base_root)) return false;
+        struct zcl_dev_git_publication_check legacy = {0};
+        if (!zcl_dev_git_publication_check(st->rig.clone, st->publication_root,
+                st->attachment_root, st->bundle_path, st->publisher_signer,
+                intent.target_identity_root, intent.target_ref, base, st->rig.tip,
+                1024, 10000, &legacy).ok || !legacy.verified) return false;
+        struct zcl_dev_git_source_pair_check checked;
+        memset(&checked, 0xa5, sizeof(checked));
+        if (dlx_source_pair_check(st, &intent, base, &checked).ok ||
+            zcl_bytes_any_set((const uint8_t *)&checked, sizeof(checked))) return false;
+    }
+    return true;
+}
+
 static bool dlx_source_publication_binding(struct dlx_source_binding_state *st)
 {
     struct vcs_zcode_publication_v1 intent;
@@ -1461,6 +1568,8 @@ int test_dev_land_source_binding(void)
         ASSERT(dlx_source_binding_bounds(&st));
         ASSERT(dlx_source_publication_binding(&st));
         ASSERT(dlx_source_publication_bundle_refusals(&st));
+        ASSERT(dlx_source_pair_binding(&st));
+        ASSERT(dlx_source_pair_refusals(&st));
         ASSERT(dlx_source_binding_drift(&st));
         ASSERT(dlx_source_publication_drift(&st));
         PASS();
