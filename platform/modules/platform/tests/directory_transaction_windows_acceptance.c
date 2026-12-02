@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winioctl.h>
 
 static int fail(const char *phase)
 {
@@ -76,6 +77,93 @@ struct directory_fixture {
     char move_target_path[MAX_PATH];
     struct platform_directory_child_info moved_before;
 };
+
+static bool fixture_empty_except(struct directory_fixture *f)
+{
+    f->phase = "empty retained directory and exact pending file";
+    const char *pending = ".z23-research-profile.pending";
+    struct platform_directory_transaction *d = &f->directory;
+    f->detail = "empty initial and invalid exception";
+    if (!platform_directory_transaction_empty_except(d, NULL) ||
+        !platform_directory_transaction_empty_except(d, pending) ||
+        platform_directory_transaction_empty_except(d, "../escape") ||
+        !platform_directory_child_create(d, pending, &f->stage)) return false;
+    platform_directory_child_close(&f->stage);
+    f->detail = "recognize exact pending file";
+    bool exact = platform_directory_transaction_empty_except(d, pending) &&
+        !platform_directory_transaction_empty_except(d, NULL) &&
+        !platform_directory_transaction_empty_except(d, ".Z23-research-profile.pending");
+    if (!exact || !platform_directory_child_create(d, "other", &f->stage)) return false;
+    platform_directory_child_close(&f->stage);
+    f->detail = "reject extra file";
+    bool extra = !platform_directory_transaction_empty_except(d, pending);
+    return platform_directory_child_unlink(d, "other", false) &&
+        platform_directory_child_unlink(d, pending, false) && extra;
+}
+
+/* Turn the fixture subdirectory into a junction without requiring symlink privileges. */
+static bool fixture_make_junction(const wchar_t *path, const wchar_t *target)
+{
+    struct {
+        DWORD tag;
+        USHORT length, reserved, substitute_offset, substitute_length, print_offset, print_length;
+        wchar_t names[MAX_PATH * 2 + 8];
+    } data = { .tag = IO_REPARSE_TAG_MOUNT_POINT };
+    size_t count = wcslen(target);
+    if (count >= MAX_PATH) return false;
+    memcpy(data.names, L"\\??\\", 4 * sizeof(wchar_t));
+    memcpy(data.names + 4, target, (count + 1) * sizeof(wchar_t));
+    data.substitute_length = (USHORT)((count + 4) * sizeof(wchar_t));
+    data.print_offset = data.substitute_length + sizeof(wchar_t);
+    data.print_length = (USHORT)(count * sizeof(wchar_t));
+    memcpy((BYTE *)data.names + data.print_offset, target, (count + 1) * sizeof(wchar_t));
+    data.length = (USHORT)(8 + data.print_offset + data.print_length + sizeof(wchar_t));
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &data, 8u + data.length,
+                              NULL, 0, &written, NULL) != 0;
+    CloseHandle(h);
+    return ok;
+}
+
+static bool fixture_empty_except_directory(struct directory_fixture *f)
+{
+    f->phase = "pending directory and junction are never empty";
+    f->detail = "";
+    wchar_t path[MAX_PATH];
+    if (swprintf(path, MAX_PATH, L"%ls\\pending", f->root_wide) <= 0 ||
+        !CreateDirectoryW(path, NULL)) return false;
+    bool ok = !platform_directory_transaction_empty_except(&f->directory, "pending") &&
+        fixture_make_junction(path, f->root_wide) &&
+        !platform_directory_transaction_empty_except(&f->directory, "pending");
+    return RemoveDirectoryW(path) && ok && platform_directory_transaction_empty_except(&f->directory, NULL);
+}
+
+static bool fixture_retained_scan(struct directory_fixture *f)
+{
+    f->phase = "scan the retained directory after the original path is replaced";
+    wchar_t path[MAX_PATH], moved[MAX_PATH];
+    if (swprintf(path, MAX_PATH, L"%ls\\scan", f->root_wide) <= 0 ||
+        swprintf(moved, MAX_PATH, L"%ls\\scan-moved", f->root_wide) <= 0) return false;
+    struct platform_directory_transaction original, replacement;
+    platform_directory_transaction_init(&original);
+    platform_directory_transaction_init(&replacement);
+    bool ok = platform_directory_transaction_open_child(&f->directory, "scan", true, &original) ==
+                  PLATFORM_DIRECTORY_OK &&
+              platform_directory_child_create(&original, "existing", &f->stage);
+    platform_directory_child_close(&f->stage);
+    ok = ok && MoveFileW(path, moved) &&
+        platform_directory_transaction_open_child(&f->directory, "scan", true, &replacement) == PLATFORM_DIRECTORY_OK &&
+        platform_directory_transaction_empty_except(&replacement, NULL) &&
+        !platform_directory_transaction_empty_except(&original, NULL);
+    if (original.native != UINTPTR_MAX)
+        ok = platform_directory_child_unlink(&original, "existing", true) && ok;
+    platform_directory_transaction_close(&original);
+    platform_directory_transaction_close(&replacement);
+    return RemoveDirectoryW(path) && RemoveDirectoryW(moved) && ok;
+}
 
 static bool fixture_exact_io(struct directory_fixture *f)
 {
@@ -659,6 +747,9 @@ int main(int argc, char **argv)
         goto cleanup;
 
     static bool (*const phases[])(struct directory_fixture *) = {
+        fixture_empty_except,
+        fixture_empty_except_directory,
+        fixture_retained_scan,
         fixture_exact_io,
         fixture_nested,
         fixture_locking,

@@ -54,6 +54,10 @@ bool platform_directory_transaction_open(struct platform_directory_transaction *
                                          const char *private_path);
 void platform_directory_transaction_close(struct platform_directory_transaction *d);
 bool platform_directory_transaction_flush(struct platform_directory_transaction *d);
+/* Inspect every entry of this retained directory. With NULL, require it to be
+ * empty. Otherwise permit only the exact named regular file. Errors refuse. */
+bool platform_directory_transaction_empty_except(
+    const struct platform_directory_transaction *d, const char *allowed_regular_leaf);
 enum platform_directory_result platform_directory_transaction_open_child(
     struct platform_directory_transaction *parent, const char *leaf,
     bool create, struct platform_directory_transaction *child);

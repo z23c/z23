@@ -399,21 +399,30 @@ static bool directory_identity_equal(const BY_HANDLE_FILE_INFORMATION *left,
            left->nFileIndexLow == right->nFileIndexLow;
 }
 
-/* Proves the reopened handle is the same plain directory, then flushes it. */
-static bool directory_reopen_flushed(HANDLE durable,
-                                     const BY_HANDLE_FILE_INFORMATION *before,
-                                     BY_HANDLE_FILE_INFORMATION *reopened)
+static HANDLE directory_reopen_id(const struct platform_directory_transaction *d,
+                                  const BY_HANDLE_FILE_INFORMATION *before, DWORD access)
 {
-    return durable != INVALID_HANDLE_VALUE &&
-           GetFileInformationByHandle(durable, reopened) &&
-           directory_identity_equal(before, reopened) &&
-           directory_plain_info(reopened) && FlushFileBuffers(durable);
+    FILE_ID_DESCRIPTOR id = {
+        .dwSize = sizeof(id), .Type = FileIdType,
+        .FileId = { .QuadPart = (LONGLONG)(((uint64_t)before->nFileIndexHigh << 32) |
+                                           before->nFileIndexLow) }
+    };
+    return OpenFileById(dh(d), &id, access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+}
+
+static bool directory_reopened_same(HANDLE handle, const BY_HANDLE_FILE_INFORMATION *before)
+{
+    BY_HANDLE_FILE_INFORMATION reopened;
+    return GetFileInformationByHandle(handle, &reopened) &&
+           directory_identity_equal(before, &reopened) && directory_plain_info(&reopened);
 }
 
 bool platform_directory_transaction_flush(struct platform_directory_transaction *d)
 {
     if (!d || d->native == UINTPTR_MAX) return false;
-    BY_HANDLE_FILE_INFORMATION before = {0}, reopened = {0}, after = {0};
+    BY_HANDLE_FILE_INFORMATION before = {0}, after = {0};
     if (!GetFileInformationByHandle(dh(d), &before) ||
         !directory_plain_info(&before))
         return false;
@@ -423,18 +432,7 @@ bool platform_directory_transaction_flush(struct platform_directory_transaction 
      * conflict. After the namespace mutation, OpenFileById uses that retained
      * handle as the volume hint and the already-observed NTFS file identity to
      * derive a temporary write/flush handle—never from a pathname. */
-    FILE_ID_DESCRIPTOR id = {
-        .dwSize = sizeof(id),
-        .Type = FileIdType,
-        .FileId = {.QuadPart =
-            ((LONGLONG)before.nFileIndexHigh << 32) |
-            (LONGLONG)before.nFileIndexLow}
-    };
-    HANDLE durable = OpenFileById(
-        dh(d), &id, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    HANDLE durable = directory_reopen_id(d, &before, FILE_WRITE_DATA);
     if (durable == INVALID_HANDLE_VALUE) {
         fprintf(stderr,  // obs-ok:directory-transaction-flush
                 "[directory_transaction] retained directory reopen for "
@@ -442,7 +440,7 @@ bool platform_directory_transaction_flush(struct platform_directory_transaction 
                 (unsigned long)GetLastError());
         return false;
     }
-    bool ok = directory_reopen_flushed(durable, &before, &reopened);
+    bool ok = directory_reopened_same(durable, &before) && FlushFileBuffers(durable);
     DWORD durability_error = ok ? NO_ERROR : GetLastError();
     if (durable != INVALID_HANDLE_VALUE)
         CloseHandle(durable);
@@ -1113,73 +1111,7 @@ void platform_directory_names_free(struct platform_directory_names *names)
 #include <stddef.h>
 #include <winternl.h>
 
-static inline bool directory_namespace_same(const BY_HANDLE_FILE_INFORMATION *a,
-                                            const BY_HANDLE_FILE_INFORMATION *b) {
-    return a->dwVolumeSerialNumber == b->dwVolumeSerialNumber &&
-           a->nFileIndexHigh == b->nFileIndexHigh &&
-           a->nFileIndexLow == b->nFileIndexLow;
-}
-static inline HANDLE
-directory_namespace_capable(struct platform_directory_transaction *d) {
-    if (!d || d->native == UINTPTR_MAX) {
-        errno = EINVAL;
-        return INVALID_HANDLE_VALUE;
-    }
-    BY_HANDLE_FILE_INFORMATION before, after;
-    if (!GetFileInformationByHandle((HANDLE)d->native, &before))
-        return INVALID_HANDLE_VALUE;
-    HANDLE h = INVALID_HANDLE_VALUE;
-    if (!DuplicateHandle(GetCurrentProcess(), (HANDLE)d->native, GetCurrentProcess(),
-                         &h, 0, FALSE, DUPLICATE_SAME_ACCESS))
-        return INVALID_HANDLE_VALUE;
-    if (h != INVALID_HANDLE_VALUE && GetFileInformationByHandle(h, &after) &&
-        directory_namespace_same(&before, &after) &&
-        (after.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-        !(after.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-        return h;
-    if (h != INVALID_HANDLE_VALUE)
-        CloseHandle(h);
-    return INVALID_HANDLE_VALUE;
-}
-/* Decode only records fully contained in the aligned native response. */
-static bool directory_namespace_entry(BYTE *buffer, size_t size, size_t offset,
-                                      FILE_ID_BOTH_DIR_INFO **entry)
-{
-    size_t header = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
-    if (offset > size || size - offset < header) {
-        errno = EIO;
-        return false;
-    }
-    FILE_ID_BOTH_DIR_INFO *found = (FILE_ID_BOTH_DIR_INFO *)(buffer + offset);
-    if (found->FileNameLength % sizeof(wchar_t) != 0 ||
-        found->FileNameLength > size - offset - header) {
-        errno = EIO;
-        return false;
-    }
-    *entry = found;
-    return true;
-}
-
-static bool directory_namespace_next(const FILE_ID_BOTH_DIR_INFO *entry,
-                                     size_t available, size_t *offset)
-{
-    size_t header = offsetof(FILE_ID_BOTH_DIR_INFO, FileName);
-    if (entry->NextEntryOffset < header + entry->FileNameLength ||
-        entry->NextEntryOffset % alignof(FILE_ID_BOTH_DIR_INFO) != 0 ||
-        entry->NextEntryOffset > available - header) {
-        errno = EIO;
-        return false;
-    }
-    *offset += entry->NextEntryOffset;
-    return true;
-}
-
-static bool directory_namespace_dot(const FILE_ID_BOTH_DIR_INFO *entry)
-{
-    size_t count = entry->FileNameLength / sizeof(wchar_t);
-    return (count == 1u && entry->FileName[0] == L'.') ||
-           (count == 2u && entry->FileName[0] == L'.' && entry->FileName[1] == L'.');
-}
+#include "directory_transaction_windows_scan_internal.h"
 
 static bool
 directory_namespace_remove_entry(struct platform_directory_transaction *directory,
@@ -1389,6 +1321,26 @@ enum platform_directory_result platform_directory_transaction_move_directory(
 #endif
 
 #if !defined(_WIN32)
+static bool directory_empty_except_platform(
+    const struct platform_directory_transaction *d, const char *allowed_regular_leaf)
+{
+    int fd = openat(dd(d), ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return false; }
+    bool ok = false;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) { ok = errno == 0; break; }
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        struct stat st;
+        if (!allowed_regular_leaf || strcmp(entry->d_name, allowed_regular_leaf) ||
+            fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) break;
+    }
+    return closedir(dir) == 0 && ok;
+}
+
 #ifdef ZCL_TESTING
 static bool g_directory_move_fail_durability;
 void platform_directory_transaction_move_directory_test_fail_durability_once(void)
@@ -1487,4 +1439,12 @@ enum platform_directory_result platform_directory_transaction_bootstrap_child(
     }
     return rc;
 #endif
+}
+
+bool platform_directory_transaction_empty_except(
+    const struct platform_directory_transaction *d, const char *allowed_regular_leaf)
+{
+    return d && d->native != UINTPTR_MAX &&
+           (!allowed_regular_leaf || valid_leaf(allowed_regular_leaf)) &&
+           directory_empty_except_platform(d, allowed_regular_leaf);
 }
