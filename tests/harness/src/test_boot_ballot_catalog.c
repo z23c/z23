@@ -4,6 +4,7 @@
 #include "chain/chainparams.h"
 #include "config/boot.h"
 #include "config/boot_ballot_catalog.h"
+#include "config/boot_error.h"
 #include "consensus/params.h"
 #include "crypto/sha3.h"
 #include "json/json.h"
@@ -382,6 +383,13 @@ int test_boot_ballot_catalog(void)
     CHECK(refusal_case(dir, arg, "research profile cannot be combined"));
     ctx.testnet = false;
     CHECK(unlink(path) == 0);
+    boot_error_reset_for_testing();
+    CHECK(refusal_case(dir, arg, "Cannot open ballot catalog file"));
+    CHECK(!strcmp(boot_error_first_code(), "BOOT_BALLOT_CATALOG_LOAD_FAILED"));
+    char detail[BOOT_ERROR_RENDER_MAX];
+    CHECK(boot_error_last_render(detail, sizeof(detail)) > 0);
+    CHECK(strstr(detail, "phase:    ballot_catalog") && strstr(detail, digest) && strstr(detail, dir));
+    boot_error_reset_for_testing();
     zcl_hex_encode(pin.digest, 32, digest);
     CHECK(snprintf(path, sizeof(path), "%s/%s.json", ballots, digest) > 0);
     file = fopen(path, "wb");

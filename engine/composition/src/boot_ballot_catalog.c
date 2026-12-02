@@ -2,6 +2,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #include "config/boot_ballot_catalog.h"
 #include "config/boot.h"
+#include "config/boot_error.h"
 #include "base/hex.h"
 #include "chain/chainparams.h"
 #include "consensus/params.h"
@@ -151,7 +152,10 @@ bool boot_ballot_catalog_load(struct app_context *ctx)
     struct zcl_result result = miner_signal_catalog_pin_load(
         ctx->datadir, digest, cp->consensus.hashGenesisBlock.data, &ctx->ballot_catalog_pin);
     if (!result.ok) {
-        fprintf(stderr, "FATAL: -testballotcatalog: %s\n", result.message);
+        boot_error_report(BOOT_ERROR_FATAL, "BOOT_BALLOT_CATALOG_LOAD_FAILED",
+                          "ballot_catalog", result.message, NULL, 0,
+                          "catalog=ballots/%s.json datadir=%s", digest,
+                          ctx->datadir ? ctx->datadir : "(unset)");
         return false;
     }
     if (research && !research_rules_install(cp, &ctx->ballot_catalog_pin)) {
