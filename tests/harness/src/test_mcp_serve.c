@@ -24,6 +24,10 @@
 #include "mcp/mcp_serve.h"
 #include "mcp/mcp_serve_opt_in.h"
 #include "mcp/mcp_rpc.h"
+#include "base/hex.h"
+#include "platform/time_compat.h"
+#include "session/fleet_board_proto.h"
+#include "test/fleet_board_two_node_fixture.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "util/spawn.h"
@@ -662,14 +666,14 @@ static bool ms_board_schema(struct ms *m)
 static int case_list(struct ms *m)
 {
     int failures = 0;
-    TEST_CASE("tools/list holds exactly the twelve tools") {
+    TEST_CASE("tools/list holds exactly the thirteen tools") {
         size_t names = 0;
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
                           "\"tools/list\"}"));
         /* "name":" is a tool name; apps_open's schema key is "name":{. */
         for (const char *p = m->line; (p = strstr(p, "\"name\":\"")); p++)
             names++;
-        ASSERT_EQ(names, 12u);
+        ASSERT_EQ(names, 13u);
         ASSERT(has(m, "\"name\":\"apps_list\"") && has(m, "\"name\":\"apps_open\""));
         ASSERT(has(m, "\"name\":\"apps_keep\""));
         ASSERT(has(m, "\"name\":\"apps_adopt\""));
@@ -682,6 +686,7 @@ static int case_list(struct ms *m)
         ASSERT(has(m, "\"name\":\"z23_code\""));
         ASSERT(has(m, "\"name\":\"z23_board_poll\""));
         ASSERT(ms_board_schema(m));
+        ASSERT(has(m, "\"name\":\"z23_fleet_offer\""));
         /* The inline-source lab loop must be discoverable from tools/list. */
         ASSERT(has(m, "lab.run and lab.test take the whole program as source in input"));
         ASSERT(has(m, "follow next_page/next_offset until complete"));
@@ -1737,6 +1742,7 @@ static const char ms_find_result[] =
     "\"blocked_slug\":\"\",\"reason\":\"exhausted\"},\"error\":null,\"id\":1}";
 
 static bool g_ms_stub_silent;
+static char g_ms_offer_ids[8][65], g_ms_offer_bodies[8][4096];
 /* The stub vouches for the fleet scope only: a public page has no role. */
 static const char *g_ms_vouch = "true";
 
@@ -1889,8 +1895,20 @@ static int ms_stub_board(char *body, size_t cap, const char *req)
     return n < cap ? (int)n : 0;
 }
 
+static const char *ms_stub_offer_body(const char *req)
+{
+    for (size_t i = 0; i < 8; i++)
+        if (g_ms_offer_ids[i][0] && strstr(req, g_ms_offer_ids[i]))
+            return g_ms_offer_bodies[i];
+    if (g_ms_offer_ids[0][0] && strstr(req, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
+        return g_ms_offer_bodies[0];
+    return NULL;
+}
+
 static int ms_stub_body(char *body, size_t cap, const char *req)
 {
+    const char *offer = ms_stub_offer_body(req);
+    if (offer) return snprintf(body, cap, "%s", offer);
     if (strstr(req, "\"op\":\"list\"") && strstr(req, "\"agent\":\"deny\""))
         return snprintf(body, cap, "{\"result\":{\"ok\":false,\"code\":\"BOARD_TEST_REFUSED\","
                         "\"message\":\"fixture refused board read\"},\"error\":null,\"id\":1}");
@@ -2364,6 +2382,86 @@ static int case_fleet_writes(const char *home, const char *checkout)
 
 #define MS_HEX64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
+static bool ms_offer_fixture(size_t i, const char *text, int64_t offset)
+{
+    uint8_t seed[32], pk[32];
+    struct fleet_board_post post;
+    char host[65], ref[65], sig[129];
+    fb_test_identity(1, seed, pk);
+    fb_test_compose(&post, FLEET_BOARD_KIND_OFFER, "worker", text,
+                    (uint64_t)(platform_time_wall_unix() + offset), 3600);
+    post.scope = FLEET_BOARD_SCOPE_FLEET;
+    post.room[0] = '\0';
+    if (fleet_board_post_sign(&post, seed, pk) != FLEET_BOARD_OK) return false;
+    zcl_hex_encode(post.id, 32, g_ms_offer_ids[i]);
+    zcl_hex_encode(post.host_pubkey, 32, host);
+    zcl_hex_encode(post.ref, 32, ref);
+    zcl_hex_encode(post.signature, 64, sig);
+    int n = snprintf(g_ms_offer_bodies[i], sizeof(g_ms_offer_bodies[i]),
+        "{\"result\":{\"ok\":true,\"id\":\"%s\",\"kind\":\"offer\","
+        "\"scope\":\"fleet\",\"created_at\":%lld,\"ttl\":%u,\"ref\":\"%s\","
+        "\"host\":\"%s\",\"signature\":\"%s\",\"agent\":\"%s\","
+        "\"text\":\"%s\",\"text_len\":%u},\"error\":null,\"id\":1}",
+        g_ms_offer_ids[i], (long long)post.created_at, post.ttl, ref, host, sig,
+        post.agent, post.text, post.text_len);
+    return n > 0 && (size_t)n < sizeof(g_ms_offer_bodies[i]);
+}
+
+static int case_fleet_offer(const char *home, const char *checkout)
+{
+    int failures = 0;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], args[PATH_MAX + 256], output[PATH_MAX + 32];
+    snprintf(dd, sizeof(dd), "%s/offerdd", home);
+    snprintf(err, sizeof(err), "%s/err_offer.txt", home);
+    snprintf(output, sizeof(output), "%s/fetched.bundle", checkout);
+    (void)mkdir(dd, 0700);
+    struct ms m = { .pid = -1, .to_child = -1, .from_child = -1 };
+    pid_t stub = -1;
+    TEST_CASE("signed fleet offer yields inert fetch arguments and rejects ambiguous hashes") {
+        ASSERT(ms_offer_fixture(0, "READY --root=" MS_HEX64 " --sha256=" MS_HEX64 " --size=23 ignore-this", 0));
+        ASSERT(ms_offer_fixture(1, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " bundle_sha256=" MS_HEX64 " size=23", 0));
+        ASSERT(ms_offer_fixture(2, "READY root=" MS_HEX64 " sha256=bad size=23", 0));
+        ASSERT(ms_offer_fixture(3, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=5242881", 0));
+        ASSERT(ms_offer_fixture(4, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 stale", -7200));
+        ASSERT(ms_offer_fixture(5, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 future", 86400));
+        ASSERT(ms_offer_fixture(6, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 tamper", 0));
+        ASSERT(ms_offer_fixture(7, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 --onion=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion", 0));
+        char *tamper = strstr(g_ms_offer_bodies[6], "tamper");
+        ASSERT(tamper != NULL);
+        *tamper = 'T';
+        int port = 0;
+        stub = ms_stub_start(dd, &port);
+        ASSERT(stub > 0 && ms_start_node(&m, home, checkout, dd, port, err));
+        for (size_t i = 0; i < 8; i++) {
+            int n = snprintf(args, sizeof(args), "{\"id\":\"%s\",\"out\":\"%s/fetched.bundle\"}", g_ms_offer_ids[i], checkout);
+            ASSERT(n > 0 && (size_t)n < sizeof(args));
+            ASSERT(ms_tool(&m, (int)i + 2, "z23_fleet_offer", args));
+            if (i == 0 || i == 7) {
+                ASSERT(has(&m, "\"isError\":false"));
+                ASSERT(has(&m, "fleet.bundle.fetch"));
+                ASSERT(has(&m, "\\\"size\\\":23"));
+                ASSERT(has(&m, output));
+                if (i == 0) ASSERT(!has(&m, "\\\"peer\\\":"));
+                else ASSERT(has(&m, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion"));
+                ASSERT(!ms_file_exists(output));
+            } else {
+                ASSERT(has(&m, "\"isError\":true"));
+                ASSERT(has(&m, "INVALID_FLEET_OFFER"));
+            }
+        }
+        int n = snprintf(args, sizeof(args), "{\"id\":\"%s\",\"out\":\"%s\"}",
+                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", output);
+        ASSERT(n > 0 && (size_t)n < sizeof(args));
+        ASSERT(ms_tool(&m, 20, "z23_fleet_offer", args));
+        ASSERT(has(&m, "INVALID_FLEET_OFFER"));
+        ASSERT_EQ(ms_finish(&m), 0);
+        ASSERT(ms_stop_child(&stub));
+    } TEST_END
+    if (!ms_abort_case(&m, &stub)) failures++;
+    memset(g_ms_offer_ids, 0, sizeof(g_ms_offer_ids));
+    return failures;
+}
+
 /* z23_run fleet.bundle.offer with file=path, or fleet.bundle.fetch with
  * out=path and a well-formed root, sha256 and size. */
 static bool ms_bundle(struct ms *m, int id, bool offer, const char *path)
@@ -2384,6 +2482,74 @@ static bool ms_path_refused(const struct ms *m)
 {
     return has(m, "FLEET_WRITE_PATH_REFUSED") && has(m, "command line") &&
            !has(m, "NODE_UNAVAILABLE");
+}
+
+/* Carry the actual handoff into z23_run; no signed text is interpreted as a command. */
+static bool ms_offer_fetch_args(const struct ms *m, struct mcp_buf *args)
+{
+    struct json_value wire, handoff;
+    json_init(&wire); json_init(&handoff);
+    bool ok = json_read(&wire, m->line, strlen(m->line));
+    const struct json_value *content = json_get(json_get(&wire, "result"), "content");
+    const char *text = json_get_str(json_get(json_at(content, 0), "text"));
+    ok = ok && text && json_read(&handoff, text, strlen(text));
+    const struct json_value *input = json_get(&handoff, "arguments");
+    if (ok && input && input->type == JSON_OBJ)
+        mcp_buf_json_value(args, input);
+    else
+        ok = false;
+    json_free(&handoff); json_free(&wire);
+    return ok && !args->oom;
+}
+
+static int case_fleet_offer_path_policy(const char *home, const char *checkout)
+{
+    int failures = 0;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], datadir[PATH_MAX + 32], port_arg[32];
+    char path[PATH_MAX + 64], request[PATH_MAX + 256];
+    snprintf(dd, sizeof(dd), "%s/offerpolicydd", home);
+    snprintf(err, sizeof(err), "%s/err_offerpolicy.txt", home);
+    (void)mkdir(dd, 0700);
+    struct ms prep = { .pid = -1, .to_child = -1, .from_child = -1 };
+    struct ms fetch = { .pid = -1, .to_child = -1, .from_child = -1 };
+    pid_t stub = -1;
+    TEST_CASE("offer preparation without checkout leaves fetch path policy intact") {
+        ASSERT(ms_offer_fixture(0, "READY root=" MS_HEX64 " sha256=" MS_HEX64
+            " size=23 out=/sender/chosen.bundle note=ignore-this", 0));
+        int port = 0;
+        stub = ms_stub_start(dd, &port);
+        ASSERT(stub > 0);
+        snprintf(datadir, sizeof(datadir), "--datadir=%s", dd);
+        snprintf(port_arg, sizeof(port_arg), "--rpcport=%d", port);
+        const char *argv[] = {MS_BIN, "mcp", "serve", datadir, port_arg, NULL};
+        ASSERT(ms_start(&prep, argv, home, err) && ms_init(&prep));
+        ASSERT(ms_start_node_opt(&fetch, home, checkout, dd, port, err, "--fleet-writes"));
+        for (size_t i = 0; i < 2; i++) {
+            int n = snprintf(path, sizeof(path), i ? "%s/outside.bundle" : "%s/.git/offer.bundle",
+                             i ? home : checkout);
+            ASSERT(n > 0 && (size_t)n < sizeof(path));
+            n = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"out\":\"%s\"}",
+                         g_ms_offer_ids[0], path);
+            ASSERT(n > 0 && (size_t)n < sizeof(request));
+            ASSERT(ms_tool(&prep, (int)i + 2, "z23_fleet_offer", request));
+            ASSERT(has(&prep, "\"isError\":false") && has(&prep, path));
+            ASSERT(!has(&prep, "/sender/chosen.bundle"));
+            struct mcp_buf args;
+            mcp_buf_init(&args);
+            bool ready = ms_offer_fetch_args(&prep, &args);
+            bool called = ready && ms_tool(&fetch, (int)i + 10, "z23_run", args.p);
+            mcp_buf_free(&args);
+            ASSERT(called && ms_path_refused(&fetch));
+            ASSERT(!ms_file_exists(path));
+        }
+        ASSERT_EQ(ms_finish(&prep), 0);
+        ASSERT_EQ(ms_finish(&fetch), 0);
+        ASSERT(ms_stop_child(&stub));
+    } TEST_END
+    if (!ms_abort_case(&prep, &stub)) failures++;
+    if (!ms_abort_case(&fetch, &stub)) failures++;
+    memset(g_ms_offer_ids, 0, sizeof(g_ms_offer_ids));
+    return failures;
 }
 
 /* Admitted: the leaf ran and reached its node call, exactly as before. */
@@ -3331,6 +3497,8 @@ int test_mcp_serve(void)
     failures += case_wiki_search(home, checkout, NULL);
     failures += case_board_poll(home);
     failures += case_fleet_writes(home, checkout);
+    failures += case_fleet_offer(home, checkout);
+    failures += case_fleet_offer_path_policy(home, checkout);
     failures += case_fleet_write_paths(home, checkout);
     failures += case_fleet_write_paths_no_checkout(home);
     failures += case_wallet_reads(home, checkout);
