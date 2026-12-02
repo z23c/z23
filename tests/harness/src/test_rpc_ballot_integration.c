@@ -455,6 +455,13 @@ static bool bf_membership_rpc(struct ballot_fixture *f, const char *method,
     return ok;
 }
 
+static bool bf_nested_transaction(const struct json_value *tx)
+{
+    return tx->type == JSON_OBJ && !json_get(tx, "confirmations") &&
+           !json_get(tx, "blockhash") && json_size(json_get(tx, "vin")) == 1 &&
+           json_size(json_get(tx, "vout")) == 1;
+}
+
 static bool bf_block_transactions(struct ballot_fixture *f, const struct uint256 *hash)
 {
     char block_hex[65], tx_hex[65];
@@ -472,9 +479,7 @@ static bool bf_block_transactions(struct ballot_fixture *f, const struct uint256
         const struct json_value *tx = json_at(rows, 0);
         ok = ok && json_size(rows) == 1 && tx;
         if (ok && verbosity == 2) {
-            ok = tx->type == JSON_OBJ && !json_get(tx, "confirmations") &&
-                 !json_get(tx, "blockhash") &&
-                 json_size(json_get(tx, "vin")) == 1 && json_size(json_get(tx, "vout")) == 1;
+            ok = bf_nested_transaction(tx);
             tx = json_get(tx, "txid");
         }
         ok = ok && tx && tx->type == JSON_STR && !strcmp(json_get_str(tx), tx_hex);
