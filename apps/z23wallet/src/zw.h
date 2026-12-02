@@ -25,6 +25,7 @@ enum zw_err {
 };
 
 enum zw_profile { ZW_PROFILE_AUTO, ZW_PROFILE_Z23, ZW_PROFILE_ZCLASSICD, ZW_PROFILE_RELEASE2 };
+enum zw_connection_choice { ZW_CONNECTION_LAUNCH, ZW_CONNECTION_ALTERNATE, ZW_CONNECTION_LOCAL_ZCLASSICD };
 
 struct zw_options {
     char datadir[ZW_PATH];
@@ -293,6 +294,8 @@ struct zw_act_view {
 struct zw_model {
     enum zw_conn conn;
     enum zw_profile requested; /* --node, for wording before anything answers */
+    enum zw_profile launch_profile;
+    enum zw_connection_choice connection_choice;
     char conn_msg[160];
     int fail_count;
     uint32_t generation;

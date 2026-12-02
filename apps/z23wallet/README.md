@@ -60,6 +60,10 @@ process startup to the first successful presentation of a live Home balance.
 It remains `-1` if the wallet exits before that frame. The metric records only
 elapsed time and also recognizes a confirmed response with a zero balance.
 
+Choose **Edit → Wallet connection → Use local zclassicd wallet** to connect to
+the running zclassicd for your existing wallet. It uses the ZClassic data folder
+and RPC configuration described below. Wallet keys stay with zclassicd.
+
 Choose **Edit → Wallet connection → Try Ironwood testnet** to switch
 this session to a private Ironwood testnet node. `--node=ironwood-rel2` remains a
 compatible alias for `--node=ironwood-testnet`. The wallet looks for its cookie and
@@ -67,7 +71,7 @@ compatible alias for `--node=ironwood-testnet`. The wallet looks for its cookie 
 The wallet verifies the RPC chain `ironwood-rel2` and genesis before reading
 wallet data.
 Sending and Sapling migration are unavailable on this connection.
-Choose **Return to ordinary wallet** in the same dialog to switch back.
+Choose **Return to launch settings** in the same dialog to switch back.
 Launch-time node folders and ports are restored when returning to that
 connection. Resolve any pending payment before switching.
 

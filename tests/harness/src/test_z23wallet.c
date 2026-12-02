@@ -2131,6 +2131,25 @@ static bool app_balance_reply(struct app *a)
     return true;
 }
 
+static bool chooser_click(struct app *a, const char *id)
+{
+    int at = gui_tree_find(a->tree, id);
+    if (at < 0) return false;
+    struct gui_rect r = a->tree->nodes[at].frame;
+    struct gui_event ev = { .type = GUI_EV_MOUSE_BUTTON };
+    ev.button.x = r.x + r.w / 2;
+    ev.button.y = r.y + r.h / 2;
+    ev.button.button = ev.button.clicks = 1;
+    ev.button.down = true;
+    struct gui_action act;
+    (void)gui_ui_event(a->ui, &ev, &act);
+    ev.button.down = false;
+    if (!gui_ui_event(a->ui, &ev, &act)) return false;
+    dispatch(a, &act);
+    render(a);
+    return true;
+}
+
 static void chooser_open(struct app *a)
 {
     dispatch(a, &(struct gui_action){ .name = "menu.edit" });
@@ -2162,11 +2181,12 @@ static void chooser_refuses_pending(struct app *a)
 
 static void chooser_research_fixture(struct node *n)
 {
-    const char *dir = TMP "/chooser-home/.zclassic-c23-ironwood-release2";
+    const char *dir = TMP "/fbprofile/.zclassic-c23-ironwood-release2";
     char port[16];
     snprintf(port, sizeof(port), "%u", (unsigned)n->port);
     mkdirs(dir);
-    set_env("HOME", TMP "/chooser-home");
+    set_env("HOME", TMP "/fbprofile");
+    set_env("APPDATA", TMP "/fbprofile/roaming");
     zw_mock_write_cookie(dir, COOKIE);
     write_file(dir, ".rpcport", port);
     write_file(n->dir, "getblockhash.json", "\"0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7\"");
@@ -2230,6 +2250,53 @@ static void chooser_wrong_network(struct app *a, struct node *research)
           a->model.profile == ZW_PROFILE_ZCLASSICD && a->model.have_wallet);
 }
 
+static bool click_connection(struct app *a, const char *button)
+{
+    return chooser_click(a, "menu_edit") && chooser_click(a, "me_settings") && chooser_click(a, button);
+}
+
+static void chooser_local_round_trip(struct app *a, const struct node *local)
+{
+    const struct zw_options *launch = a->o;
+    CHECK("Edit opens the existing local zclassicd wallet by click", click_connection(a, "connection_local"));
+    CHECK("the local preset clears the launch folder and port before discovery",
+          a->o->profile == ZW_PROFILE_ZCLASSICD && !a->o->datadir[0] && !a->o->rpcport && !a->model.have_wallet);
+    settle(a);
+    CHECK("local discovery reads its own wallet through authenticated loopback RPC",
+          a->model.port == local->port && !strcmp(a->model.datadir, LEGACY_HOME) && a->model.have_wallet &&
+          a->model.wallet.total == INT64_C(1590000000));
+    CHECK("the local wallet can switch directly to Ironwood", click_connection(a, "connection_switch"));
+    chooser_check_title("IRONWOOD TESTNET - Z23 Wallet v" ZW_VERSION);
+    CHECK("Ironwood can select the local zclassicd wallet again", click_connection(a, "connection_local"));
+    chooser_check_title("Z23 Wallet v" ZW_VERSION);
+    CHECK("Return restores the original launch folder and port after three switches",
+          click_connection(a, "connection_return") && a->o == launch);
+    settle(a);
+    CHECK("the original launch endpoint responds again", a->model.have_wallet && a->model.port == launch->rpcport &&
+          !strcmp(a->model.datadir, launch->datadir));
+}
+
+static void chooser_existing_wallet(struct app *a)
+{
+    struct node local;
+    if (!node_start(&local, "legacy_conf", "chooser_existing")) { CHECK("local wallet fixture starts", false); return; }
+    char conf[96];
+    snprintf(conf, sizeof(conf), "rpcuser=u\nrpcpassword=p\nrpcport=%u\n", (unsigned)local.port);
+    mkdirs(LEGACY_HOME);
+    write_file(LEGACY_HOME, "zclassic.conf", conf);
+    zw_mock_set_auth(local.mock, "u:p");
+    const struct zw_options *launch = a->o;
+    a->model.send->pend.active = true;
+    CHECK("an unresolved payment keeps the local-wallet click on its original connection",
+          click_connection(a, "connection_local") && a->screen == ZW_SCREEN_SEND && a->o == launch && a->model.send->pend.active);
+    a->model.send->pend.active = false;
+    chooser_local_round_trip(a, &local);
+    CHECK("selecting the existing wallet never sends or generates an address",
+          !zw_mock_calls(local.mock, "z_sendmany") && !zw_mock_calls(local.mock, "getnewaddress"));
+    node_stop(&local);
+    remove_file(LEGACY_HOME, "zclassic.conf");
+}
+
 static void test_connection_chooser(void)
 {
     struct app a;
@@ -2240,14 +2307,16 @@ static void test_connection_chooser(void)
     ready = node_start(&research, NULL, "chooser_research");
     CHECK("independent research node starts", ready);
     if (ready) {
-        struct zw_options alternate;
+        struct connection_options connections;
         ordinary.opt.qa_frames = 1; /* widget fixtures do not open an operator's payment store */
-        alternate_options(a.o, &alternate);
-        a.alternate = &alternate;
+        connection_options_init(&connections, a.o);
+        a.connections = &connections;
+        a.model.launch_profile = a.o->profile;
         chooser_research_fixture(&research);
         chooser_refuses_pending(&a);
         chooser_check_round_trip(&a, &research);
         chooser_wrong_network(&a, &research);
+        chooser_existing_wallet(&a);
         CHECK("switching sends no payment or new address request",
               !zw_mock_calls(research.mock, "z_sendmany") && !zw_mock_calls(research.mock, "getnewaddress"));
     }

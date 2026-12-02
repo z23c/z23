@@ -89,6 +89,27 @@ static void menubar(struct gui_tree *t)
     gui_end(t);
 }
 
+static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
+{
+    bool local = m->connection_choice == ZW_CONNECTION_LOCAL_ZCLASSICD;
+    bool alternate = m->connection_choice == ZW_CONNECTION_ALTERNATE;
+    const char *current = m->requested == ZW_PROFILE_RELEASE2 ? "Current connection: Ironwood testnet" :
+                          local ? "Current connection: local zclassicd wallet" : "Current connection: ordinary wallet";
+    gui_dialog(t, "connection", "Wallet connection", "menu.close");
+    gui_attr(t, GUI_A_W, 480);
+    gui_text(t, "connection_current", GS_BODY, current);
+    gui_text(t, "connection_info", GS_MUTED, "Ironwood testnet is read-only. Sending and Sapling migration are unavailable.");
+    gui_flag(t, GUI_F_WRAP);
+    gui_text(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
+    gui_flag(t, GUI_F_WRAP);
+    if (!local) gui_button(t, "connection_local", GS_BUTTON, "Use local zclassicd wallet", "connection.local");
+    const char *other = m->launch_profile == ZW_PROFILE_RELEASE2 ? "Use ordinary wallet" : "Try Ironwood testnet";
+    gui_button(t, "connection_switch", GS_BUTTON_PRIMARY, alternate ? "Return to launch settings" : other, "connection.switch");
+    if (local) gui_button(t, "connection_return", GS_BUTTON, "Return to launch settings", "connection.return");
+    gui_button(t, "connection_cancel", GS_BUTTON, "Cancel", "menu.close");
+    gui_end(t);
+}
+
 static void menu_popup(struct gui_tree *t, const struct zw_model *m)
 {
     char label[96];
@@ -108,22 +129,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
         gui_menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
         gui_end(t);
         break;
-    case ZW_MENU_CONNECTION: {
-        bool research = m->requested == ZW_PROFILE_RELEASE2;
-        gui_dialog(t, "connection", "Wallet connection", "menu.close");
-        gui_attr(t, GUI_A_W, 480);
-        gui_text(t, "connection_current", GS_BODY, research ? "Current connection: Ironwood testnet"
-                                                            : "Current connection: ordinary wallet");
-        gui_text(t, "connection_info", GS_MUTED, "Ironwood testnet is read-only. Sending and Sapling migration are unavailable.");
-        gui_flag(t, GUI_F_WRAP);
-        gui_text(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
-        gui_flag(t, GUI_F_WRAP);
-        gui_button(t, "connection_switch", GS_BUTTON_PRIMARY, research ? "Return to ordinary wallet"
-                                                                       : "Try Ironwood testnet", "connection.switch");
-        gui_button(t, "connection_cancel", GS_BUTTON, "Cancel", "menu.close");
-        gui_end(t);
-        break;
-    }
+    case ZW_MENU_CONNECTION: connection_dialog(t, m); break;
     case ZW_MENU_HELP:
         gui_dialog(t, "menu_help_pop", "", "menu.close");
         gui_menu_item(t, "mh_about", "About", "help.about", true);

@@ -23,9 +23,14 @@ enum { T_POLL = 1, T_BLINK, T_MSG, T_SHOT, T_QA, T_BENCH, T_WATCHDOG };
 #define MSG_MS 3000
 #define NARROW_CONTENT_PX 820
 
+struct connection_options {
+    const struct zw_options *launch;
+    struct zw_options alternate, local_zclassicd;
+};
+
 struct app {
     const struct zw_options *o;
-    const struct zw_options *alternate;
+    const struct connection_options *connections;
     struct gui_window *win;
     const char *title;
     struct gui_tree *tree;
@@ -47,7 +52,7 @@ static int64_t wall_s(void) { return (int64_t)time(NULL); }
 static void home_shield(struct app *a, const char *issued);
 static void set_screen(struct app *a, size_t s);
 static bool shield_snapshot(struct app *a);
-static bool switch_connection(struct app *a);
+static bool switch_connection(struct app *a, enum zw_connection_choice choice);
 static void page_poll(struct app *a);
 
 static const char *zw_window_title(const struct zw_model *m)
@@ -558,13 +563,24 @@ static bool dispatch_menu(struct app *a, const char *name)
     return true;
 }
 
+static void choose_connection(struct app *a, const char *action)
+{
+    if (a->model.menu != ZW_MENU_CONNECTION) return;
+    if (!strcmp(action, "connection.local")) (void)switch_connection(a, ZW_CONNECTION_LOCAL_ZCLASSICD);
+    else if (!strcmp(action, "connection.return")) (void)switch_connection(a, ZW_CONNECTION_LAUNCH);
+    else if (!strcmp(action, "connection.switch")) {
+        enum zw_connection_choice choice = a->model.connection_choice == ZW_CONNECTION_ALTERNATE ?
+                                           ZW_CONNECTION_LAUNCH : ZW_CONNECTION_ALTERNATE;
+        (void)switch_connection(a, choice);
+    }
+}
+
 static void dispatch(struct app *a, const struct gui_action *act)
 {
     char buf[1200];
     if (!strcmp(act->name, "connection.open")) set_menu(a, ZW_MENU_CONNECTION);
-    else if (!strcmp(act->name, "connection.switch")) {
-        if (a->model.menu == ZW_MENU_CONNECTION) (void)switch_connection(a);
-    } else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
+    else if (!strncmp(act->name, "connection.", 11)) choose_connection(a, act->name);
+    else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
     else if (!strcmp(act->name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
@@ -756,6 +772,7 @@ static void log_exit(const struct app *a)
 static bool prepare_session(struct app *a)
 {
     zw_model_init(&a->model, a->o->profile);
+    a->model.launch_profile = a->connections->launch->profile;
     a->tree = gui_tree_new();
     a->ui = a->tree ? gui_ui_new(a->tree) : NULL;
     a->worker = a->ui ? zw_worker_start(a->win, a->o) : NULL;
@@ -790,8 +807,9 @@ static void release_session(struct app *a)
     zw_model_free(&a->model);
 }
 
-static bool switch_connection(struct app *a)
+static bool switch_connection(struct app *a, enum zw_connection_choice choice)
 {
+    if (choice == a->model.connection_choice) return false;
     const struct zw_send *s = a->model.send;
     if (s && (s->pend.active || s->runner || s->checker)) {
         set_menu(a, ZW_MENU_NONE);
@@ -805,8 +823,9 @@ static bool switch_connection(struct app *a)
         return false;
     }
     next->win = a->win;
-    next->o = a->alternate;
-    next->alternate = a->o;
+    next->connections = a->connections;
+    next->o = choice == ZW_CONNECTION_LAUNCH ? a->connections->launch :
+              choice == ZW_CONNECTION_ALTERNATE ? &a->connections->alternate : &a->connections->local_zclassicd;
     next->running = a->running;
     next->frames = a->frames;
     next->bench = a->bench;
@@ -816,6 +835,7 @@ static bool switch_connection(struct app *a)
         show_msg(a, "Could not start the selected connection.");
         return false;
     }
+    next->model.connection_choice = choice;
     next->model.generation = a->model.generation + 1;
     gui_window_set_live_hook(a->win, NULL, NULL);
     gui_window_timer_cancel(a->win, T_POLL);
@@ -829,25 +849,28 @@ static bool switch_connection(struct app *a)
     return true;
 }
 
-/* Launch overrides belong to the network the operator specified. Both
- * option objects outlive both workers, including a switch back. */
-static void alternate_options(const struct zw_options *launch, struct zw_options *alternate)
+/* Each preset discovers its own endpoint. Keep the exact launch overrides
+ * separately for a return, including from a multi-step sequence of switches. */
+static void connection_options_init(struct connection_options *options, const struct zw_options *launch)
 {
-    *alternate = *launch;
-    alternate->profile = launch->profile == ZW_PROFILE_RELEASE2 ? ZW_PROFILE_AUTO : ZW_PROFILE_RELEASE2;
-    alternate->datadir[0] = 0;
-    alternate->rpcport = 0;
+    options->launch = launch;
+    options->alternate = *launch;
+    options->alternate.profile = launch->profile == ZW_PROFILE_RELEASE2 ? ZW_PROFILE_AUTO : ZW_PROFILE_RELEASE2;
+    options->alternate.datadir[0] = 0;
+    options->alternate.rpcport = 0;
+    options->local_zclassicd = options->alternate;
+    options->local_zclassicd.profile = ZW_PROFILE_ZCLASSICD;
 }
 
 int zw_app_run(const struct zw_options *o)
 {
     struct app *a = calloc(1, sizeof(*a));
     if (!a) return 3;
-    struct zw_options alternate;
-    alternate_options(o, &alternate);
+    struct connection_options connections;
+    connection_options_init(&connections, o);
     a->bench.first_balance_ms = -1;
     a->o = o;
-    a->alternate = &alternate;
+    a->connections = &connections;
     char err[160];
     int rc = 3;
     if (!open_window(a, err, sizeof(err))) {
