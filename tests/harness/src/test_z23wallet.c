@@ -1779,6 +1779,31 @@ static void test_pool_reports(struct node *n, struct scene *s)
           !node_of(s, "h_ironwood_coverage") && !strcmp(gui_ui_get(s->ui, "home.caption"), "PRIVATE BALANCE"));
 }
 
+static void check_genesis_wallet(struct node *n, struct scene *s)
+{
+    struct zw_result r = {.generation = s->m.generation};
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":0,\"headers\":0}");
+    write_file(n->dir, "walletsummary.err", "\"Chain tip unknown\"");
+    bool genesis = zw_query_run(n->rpc, ZW_Q_CHAIN, &r) == ZW_OK;
+    zw_model_apply(&s->m, &r);
+    r.generation = s->m.generation;
+    bool unavailable = zw_query_run(n->rpc, ZW_Q_WALLET, &r) == ZW_ERR_RPC;
+    zw_model_apply(&s->m, &r);
+    scene_render(s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("native Ironwood genesis error explains the unavailable balance on Home",
+          genesis && unavailable && !s->m.wallet.known && node_of(s, "h_hero_qualifier") &&
+          strstr(gui_ui_get(s->ui, "home.qualifier"), "at genesis") &&
+          !strcmp(gui_ui_get(s->ui, "home.total"), "Wallet balance unavailable"));
+    remove_file(n->dir, "walletsummary.err");
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":0.5}");
+    bool fractional = zw_query_run(n->rpc, ZW_Q_CHAIN, &r) == ZW_OK;
+    zw_model_apply(&s->m, &r);
+    scene_render(s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("a fractional height cannot identify the private genesis",
+          fractional && !s->m.chain.reports_genesis &&
+          !strstr(gui_ui_get(s->ui, "home.qualifier"), "genesis"));
+}
+
 /* A standard Z23 endpoint reports the Release2 chain in its normal RPC reply. */
 static void test_release2_home(void)
 {
@@ -1819,26 +1844,7 @@ static void test_release2_home(void)
     CHECK("Ironwood testnet Receive withholds the cached Sapling address",
           !strcmp(gui_ui_get(s.ui, "receive.address"), "") && strstr(gui_ui_get(s.ui, "receive.note"), "unavailable"));
     test_pool_reports(&n, &s);
-    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":0,\"headers\":0}");
-    write_file(n.dir, "walletsummary.err", "\"Chain tip unknown\"");
-    bool genesis = zw_query_run(n.rpc, ZW_Q_CHAIN, &r) == ZW_OK;
-    zw_model_apply(&s.m, &r);
-    r.generation = s.m.generation;
-    bool unavailable = zw_query_run(n.rpc, ZW_Q_WALLET, &r) == ZW_ERR_RPC;
-    zw_model_apply(&s.m, &r);
-    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
-    CHECK("native Ironwood genesis error explains the unavailable balance on Home",
-          genesis && unavailable && !s.m.wallet.known && node_of(&s, "h_hero_qualifier") &&
-          strstr(gui_ui_get(s.ui, "home.qualifier"), "at genesis") &&
-          !strcmp(gui_ui_get(s.ui, "home.total"), "Wallet balance unavailable"));
-    remove_file(n.dir, "walletsummary.err");
-    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":0.5}");
-    bool fractional = zw_query_run(n.rpc, ZW_Q_CHAIN, &r) == ZW_OK;
-    zw_model_apply(&s.m, &r);
-    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
-    CHECK("a fractional height cannot identify the private genesis",
-          fractional && !s.m.chain.reports_genesis &&
-          !strstr(gui_ui_get(s.ui, "home.qualifier"), "genesis"));
+    check_genesis_wallet(&n, &s);
     scene_free(&s);
     node_stop(&n);
 }

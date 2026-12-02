@@ -89,7 +89,7 @@ static enum zw_err parse_envelope(const char *method, struct zw_buf *reply, stru
         const struct json_value *c = json_get(err, "code");
         const struct json_value *m = err->type == JSON_STR ? err : json_get(err, "message");
         set_err(e, ZW_ERR_RPC, c ? (int)json_get_int(c) : 0,
-                m && m->type == JSON_STR ? json_get_str(m) : "");
+                json_get_str(m));
         if (e->code == -32601) {
             size_t len = strspn(method, "abcdefghijklmnopqrstuvwxyz0123456789_");
             const char *name = len && len < 48 && !method[len] ? method : "the requested method";
