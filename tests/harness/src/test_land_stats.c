@@ -29,6 +29,7 @@
 #define DLS_NOW 1794744000LL /* 2026-11-15T12:00:00Z */
 
 static char dls_attempts[600];
+static char dls_r2gate[600]; /* isolated custody for every call; a case repoints it */
 
 struct dls_call {
     struct json_value input;
@@ -42,6 +43,7 @@ static void dls_run(struct dls_call *c, const char *ledger, long long hours)
     json_set_object(&c->input);
     (void)json_push_kv_str(&c->input, "outcomes", ledger);
     (void)json_push_kv_str(&c->input, "attempts", dls_attempts);
+    (void)json_push_kv_str(&c->input, "r2gate", dls_r2gate);
     (void)json_push_kv_int(&c->input, "now", DLS_NOW);
     if (hours > 0)
         (void)json_push_kv_int(&c->input, "hours", hours);
@@ -1190,7 +1192,40 @@ _test_next:;
  * with one attempt directory of 32 maximal step names, and 140 landed rows
  * without a proof identity (with the day rows 171 unknown seqs: 128 kept,
  * 43 omitted). A 33rd step name is refused, never summed smaller. */
-enum { DLS_B_PAIRS = 200, DLS_B_UNATTR = 140, DLS_B_STEPS = 32, DLS_B_DAYS = 31 };
+/* One archived r2gate run under root, in the shape r2gate writes: the make
+ * verdict (rc and arguments), the source identity (commit and tree are git
+ * object ids, 40 lowercase hex each) and, when suite is not NULL, the suite
+ * verdict verbatim. */
+static void dls_matrix_run_fixture(const char *root, const char *run, const char *rc,
+                                   const char *args, const char *commit,
+                                   const char *suite)
+{
+    char dir[900], path[1000], tree[41];
+    FILE *f;
+    (void)snprintf(tree, sizeof(tree), "f%.39s", commit);
+    (void)snprintf(dir, sizeof(dir), "%s/%s", root, run);
+    if (platform_directory_create(dir, 0700) != 0)
+        abort();
+    (void)snprintf(dir, sizeof(dir), "%s/%s/archive", root, run);
+    if (platform_directory_create(dir, 0700) != 0)
+        abort();
+    (void)snprintf(path, sizeof(path), "%s/job-verdict.txt", dir);
+    f = fopen(path, "wb");
+    if (!f || fprintf(f, "make_rc=%s\narguments:\n%s\n", rc, args) < 0 || fclose(f) != 0)
+        abort();
+    (void)snprintf(path, sizeof(path), "%s/source-identity.txt", dir);
+    f = fopen(path, "wb");
+    if (!f || fprintf(f, "commit=%s\ntree=%s\n", commit, tree) < 0 || fclose(f) != 0)
+        abort();
+    if (!suite)
+        return;
+    (void)snprintf(path, sizeof(path), "%s/test-verdict.json", dir);
+    f = fopen(path, "wb");
+    if (!f || fprintf(f, "%s", suite) < 0 || fclose(f) != 0)
+        abort();
+}
+
+enum { DLS_B_PAIRS = 200, DLS_B_UNATTR = 140, DLS_B_STEPS = 32, DLS_B_DAYS = 31, DLS_B_RUNS = 9 };
 
 /* names step records with the widest name and numbers the reader takes. */
 static void dls_budget_phases(char *out, size_t cap, int names)
@@ -1265,6 +1300,33 @@ static void dls_budget_fixture(const char *dir, char *name, size_t name_cap,
         abort();
 }
 
+/* Nine full runs at the widest under budget-r2gate: eight failing groups
+ * of 64 digits each; the ninth is the newest and the one reported. */
+static void dls_budget_custody(const char *dir)
+{
+    char root[600], commit[41], suite[2048], groups[1024], name[80];
+    (void)snprintf(root, sizeof(root), "%s/budget-r2gate", dir);
+    if (platform_directory_create(root, 0700) != 0)
+        abort();
+    groups[0] = '\0';
+    for (int i = 0; i < 8; i++) {
+        size_t len = strlen(groups);
+        (void)snprintf(name, sizeof(name), "%064d", i);
+        (void)snprintf(groups + len, sizeof(groups) - len, "%s\"%s\"", i ? "," : "", name);
+    }
+    for (int i = 0; i < DLS_B_RUNS; i++) {
+        (void)snprintf(commit, sizeof(commit), "%010x%010x%010x%010x", i, i, i, i);
+        (void)snprintf(suite, sizeof(suite),
+            "{\"schema\":\"zcl.test_verdict.v1\",\"mode\":\"cold\",\"groups_total\":1727,"
+            "\"groups_ran\":1710,\"groups_cached\":0,\"self_skips\":19,\"groups_failed\":8,"
+            "\"failed_groups\":[%s],\"failed_groups_truncated\":false,\"ended_unix\":%lld}",
+            groups, (long long)DLS_NOW - 60 * (DLS_B_RUNS - i));
+        (void)snprintf(name, sizeof(name), "run.%08x", i);
+        dls_matrix_run_fixture(root, name, i == DLS_B_RUNS - 1 ? "1" : "0",
+                               "-j28\ntest-parallel", commit, suite);
+    }
+}
+
 static int dls_budget_case(const char *dir)
 {
     char ledger[600], root[600], name[200] = {0}, newest[200] = {0}, phases[8192], path[1200];
@@ -1275,9 +1337,11 @@ static int dls_budget_case(const char *dir)
     FILE *fp;
 
     dls_budget_fixture(dir, name, sizeof(name), newest, sizeof(newest));
+    dls_budget_custody(dir);
     (void)snprintf(ledger, sizeof(ledger), "%s/budget.jsonl", dir);
     (void)snprintf(root, sizeof(root), "%s/budget-attempts", dir);
     (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s", root);
+    (void)snprintf(dls_r2gate, sizeof(dls_r2gate), "%s/budget-r2gate", dir);
 
     TEST("land.stats: every capped list full, the reply fits its budget") {
         dls_run(&c, ledger, 720);
@@ -1316,6 +1380,10 @@ static int dls_budget_case(const char *dir)
                   DLS_B_DAYS + DLS_B_UNATTR);
         ASSERT_EQ((int)json_size(dls_sub(&c, "proof_steps")), DLS_B_STEPS);
         ASSERT(strlen(json_get_str(dls_sub(&c, "screen"))) > 0);
+        ASSERT_EQ(dls_int(dls_sub(&c, "matrix"), "full_runs"), DLS_B_RUNS);
+        ASSERT_EQ((int)json_size(json_get(dls_sub(&c, "matrix"), "recent")), 8);
+        ASSERT_EQ((int)json_size(json_get(json_get(dls_sub(&c, "matrix"), "latest"),
+                                          "failed_groups")), 8);
         dls_end(&c);
         PASS();
         printf("   worst case %zu of %zu budget bytes, %zu bindings shown\n", bytes,
@@ -1338,6 +1406,117 @@ static int dls_budget_case(const char *dir)
         PASS();
     }
     (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s/attempts", dir);
+    (void)snprintf(dls_r2gate, sizeof(dls_r2gate), "%s/r2gate-absent", dir);
+_test_next:;
+    return failures;
+}
+
+static int dls_matrix_case(const char *dir)
+{
+    char root[600], path[700], ledger[600];
+    struct dls_call c;
+    const struct json_value *m, *latest, *recent, *failed;
+    const char *c1 = "1111111111111111111111111111111111111111";
+    const char *c2 = "2222222222222222222222222222222222222222";
+    const char *c3 = "3333333333333333333333333333333333333333";
+    const char *c4 = "4444444444444444444444444444444444444444";
+    const char *c6 = "6666666666666666666666666666666666666666";
+    int failures = 0;
+
+    (void)snprintf(root, sizeof(root), "%s/r2gate", dir);
+    (void)snprintf(ledger, sizeof(ledger), "%s/outcomes.jsonl", dir);
+    if (platform_directory_create(root, 0700) != 0)
+        abort();
+    /* full and passed */
+    dls_matrix_run_fixture(root, "run.Aaaaaaa1", "0", "-j28\ntest-parallel", c1,
+        "{\"schema\":\"zcl.test_verdict.v1\",\"mode\":\"cold\",\"groups_total\":1727,"
+        "\"groups_ran\":1710,\"groups_cached\":0,\"self_skips\":19,\"groups_failed\":0,"
+        "\"failed_groups\":[],\"failed_groups_truncated\":false,\"ended_unix\":2000}");
+    /* one group only: not a matrix verdict, however green */
+    dls_matrix_run_fixture(root, "run.Bbbbbbb2", "0",
+        "-j28\ntest-parallel\nTEST_PARALLEL_ARGS=--exact=test_x", c2,
+        "{\"groups_failed\":0,\"ended_unix\":9000}");
+    /* another target */
+    dls_matrix_run_fixture(root, "run.Ccccccc3", "0", "-j28\nlint", c3, NULL);
+    /* full, failed, the newest */
+    dls_matrix_run_fixture(root, "run.Ddddddd4", "1", "-j28\ntest-parallel", c4,
+        "{\"mode\":\"cold\",\"groups_total\":1727,\"groups_ran\":1710,\"groups_cached\":0,"
+        "\"groups_failed\":2,\"failed_groups\":[\"test_a\",\"test_b\"],"
+        "\"failed_groups_truncated\":false,\"ended_unix\":3000}");
+    /* make returned 0 with no suite verdict: counted, neither passed nor failed */
+    dls_matrix_run_fixture(root, "run.Fffffff6", "0", "test-parallel", c6, NULL);
+    /* a run that never archived, and a directory that is not a run */
+    (void)snprintf(path, sizeof(path), "%s/run.Eeeeeee5", root);
+    if (platform_directory_create(path, 0700) != 0)
+        abort();
+    (void)snprintf(path, sizeof(path), "%s/detach.12345678", root);
+    if (platform_directory_create(path, 0700) != 0)
+        abort();
+    (void)snprintf(dls_r2gate, sizeof(dls_r2gate), "%s", root);
+
+    TEST("land.stats: the matrix block reads r2gate custody, newest full run first") {
+        dls_run(&c, ledger, 24);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        m = dls_sub(&c, "matrix");
+        ASSERT(dls_flag(m, "readable"));
+        ASSERT_EQ(dls_int(m, "runs"), 6);
+        ASSERT_EQ(dls_int(m, "with_verdict"), 5);
+        ASSERT_EQ(dls_int(m, "full_runs"), 3);
+        ASSERT_EQ(dls_int(m, "full_passed"), 1);
+        ASSERT_EQ(dls_int(m, "full_failed"), 1);
+        latest = json_get(m, "latest");
+        ASSERT_STR_EQ(json_get_str(json_get(latest, "run")), "run.Ddddddd4");
+        ASSERT_STR_EQ(json_get_str(json_get(latest, "commit")), c4);
+        ASSERT(strlen(json_get_str(json_get(latest, "tree"))) == 40);
+        {
+            char want[41];
+            (void)snprintf(want, sizeof(want), "f%.39s", c4);
+            ASSERT_STR_EQ(json_get_str(json_get(latest, "tree")), want);
+        }
+        ASSERT_STR_EQ(json_get_str(json_get(latest, "verdict")), "fail");
+        ASSERT_STR_EQ(json_get_str(json_get(latest, "mode")), "cold");
+        ASSERT_EQ(dls_int(latest, "groups_failed"), 2);
+        ASSERT_EQ(dls_int(latest, "groups_ran"), 1710);
+        ASSERT_EQ(dls_int(latest, "groups_total"), 1727);
+        ASSERT_EQ(dls_int(latest, "make_rc"), 1);
+        ASSERT_EQ(dls_int(latest, "ended_unix"), 3000);
+        ASSERT_EQ(dls_int(latest, "age_s"), DLS_NOW - 3000);
+        ASSERT(json_get(latest, "self_skips") && json_get(latest, "self_skips")->type == JSON_NULL);
+        ASSERT(!dls_flag(latest, "failed_groups_truncated"));
+        failed = json_get(latest, "failed_groups");
+        ASSERT(failed && failed->type == JSON_ARR);
+        ASSERT_EQ((int)json_size(failed), 2);
+        ASSERT_STR_EQ(json_get_str(json_at(failed, 0)), "test_a");
+        ASSERT_STR_EQ(json_get_str(json_at(failed, 1)), "test_b");
+        recent = json_get(m, "recent");
+        ASSERT(recent && recent->type == JSON_ARR);
+        ASSERT_EQ((int)json_size(recent), 3);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(recent, 0), "run")), "run.Ddddddd4");
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(recent, 1), "run")), "run.Aaaaaaa1");
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(recent, 2), "run")), "run.Fffffff6");
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(recent, 2), "verdict")), "none");
+        ASSERT(json_get(json_at(recent, 2), "ended_unix")->type == JSON_NULL);
+        ASSERT(json_get(json_at(recent, 2), "groups_failed")->type == JSON_NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(recent, 1), "verdict")), "pass");
+        ASSERT(strstr(json_get_str(dls_sub(&c, "screen")),
+                      "strict matrix: cold FAIL at 4444444444 (") != NULL);
+        dls_end(&c);
+        PASS();
+    }
+    TEST("land.stats: absent r2gate custody is said in the block, never a refusal") {
+        (void)snprintf(dls_r2gate, sizeof(dls_r2gate), "%s/r2gate-absent", dir);
+        dls_run(&c, ledger, 24);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        m = dls_sub(&c, "matrix");
+        ASSERT(!dls_flag(m, "readable"));
+        ASSERT_EQ(dls_int(m, "runs"), 0);
+        ASSERT(json_get(m, "latest") && json_get(m, "latest")->type == JSON_NULL);
+        ASSERT(json_get(m, "recent") && json_size(json_get(m, "recent")) == 0);
+        ASSERT(strstr(json_get_str(dls_sub(&c, "screen")),
+                      "strict matrix: r2gate custody unreadable") != NULL);
+        dls_end(&c);
+        PASS();
+    }
 _test_next:;
     return failures;
 }
@@ -1349,6 +1528,7 @@ int test_land_stats(void)
     char dir[512], ledger[600], v2[600];
     test_make_tmpdir(dir, sizeof(dir), "land_stats", "rig");
     (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s/attempts", dir);
+    (void)snprintf(dls_r2gate, sizeof(dls_r2gate), "%s/r2gate-absent", dir);
     if (platform_directory_create(dls_attempts, 0700) != 0)
         abort();
     dls_attempt_fixture(dls_attempts, "a-base.AAAAAA",
@@ -1403,6 +1583,7 @@ int test_land_stats(void)
     for (unsigned i = 0; i < 17; ++i) failures += dls_failed_cpu_case(dir, i);
 #endif
     failures += dls_budget_case(dir);
+    failures += dls_matrix_case(dir);
     if (failures == 0)
         printf("test_land_stats: all passed\n");
     else

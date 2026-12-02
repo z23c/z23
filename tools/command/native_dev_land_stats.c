@@ -6,7 +6,9 @@
  *
  * Input (zcl.land_stats_input.v1): hours (window, default 168 = 7 days,
  * 1..720), now (epoch override for tests), outcomes (ledger path override;
- * default <state root>/land/outcomes.jsonl), attempts (attempt directory override).
+ * default <state root>/land/outcomes.jsonl), attempts (attempt directory
+ * override), r2gate (r2gate custody directory override; the default is the
+ * r2gate-v2 sibling of the dev state root, where r2gate writes).
  *
  * Output (zcl.land_stats.v1): source{} says exactly what was read and whether
  * the read was capped; totals{} counts rows by state in the window and the
@@ -21,6 +23,11 @@
  * pair has more than one attempt directory, regardless of timestamps.
  * Every capped list is sized to fit the leaf's reply budget with all of
  * them full at once; test_land_stats.c fills them and serializes.
+ * matrix{} reads the local r2gate custody: every run directory counted,
+ * the full test-parallel runs counted passed and failed, the newest eight
+ * in recent[] and the newest one in latest{} with the suite's own counts,
+ * its age and the first failing groups. It says what r2gate brought back
+ * and nothing about the remote.
  * trains{} counts distinct train_commit members (or seq for solo rows) per
  * known proof pair; missing or mixed member identities remain unmeasured.
  * notes{} counts repeated note chains and first_pass{} reads the same notes
@@ -98,6 +105,9 @@
 #define LS_BINDING_BYTES 6144u
 #define LS_STEP_MAX 32u
 #define LS_STEP_NAME_MAX 64u
+#define LS_MATRIX_RECENT 8u
+#define LS_MATRIX_FAILED_MAX 8u
+#define LS_MATRIX_TEXT 16384u
 #define LS_FAILED_REFS_MAX 128u
 #define LS_FAILED_ROWS_MAX 4096u
 #define LS_FAILED_PHASE_BYTES (4u << 20)
@@ -145,6 +155,32 @@ struct ls_binding {
 struct ls_failed_ref {
     char attempt[144];
     int64_t rows;
+};
+
+enum ls_matrix_scope { LS_MATRIX_OTHER = 0, LS_MATRIX_PARTIAL = 1, LS_MATRIX_FULL = 2 };
+
+/* One offloaded make r2gate holds a verdict for: what orders and counts
+ * the runs. Strings are plain arrays: a run name is 12 bytes and a commit
+ * 40, so a record needs no frame block of its own. */
+struct ls_matrix_rec {
+    char run[16], commit[41];
+    int64_t ended_unix; /* 0 when the suite verdict carries none */
+    int64_t groups_failed, make_rc;
+    uint8_t verdict; /* 0 no suite verdict, 1 passed, 2 failed */
+};
+
+struct ls_matrix {
+    int64_t runs, with_verdict, full_runs, full_passed, full_failed;
+    struct ls_matrix_rec recent[LS_MATRIX_RECENT]; /* newest first */
+    size_t nrecent;
+    bool have_latest;
+    struct ls_matrix_rec latest;
+    char tree[41], mode[16];
+    int64_t groups_total, groups_ran, groups_cached, self_skips;
+    bool self_skips_known, failed_truncated;
+    char *failed[LS_MATRIX_FAILED_MAX]; /* frame copies of the failing group names */
+    size_t nfailed;
+    bool readable;
 };
 
 /* One ledger row as a submission of its note, in ledger order. */
@@ -203,6 +239,7 @@ struct ls_stats {
     int64_t failed_observed_rows, failed_observed_attempts, failed_unavailable_attempts;
     int64_t failed_overlap_rows;
     uint64_t failed_cpu_ms;
+    struct ls_matrix matrix;
     bool attempts_readable, attempt_error;
     struct ls_step *steps;
     size_t nsteps;
@@ -1229,6 +1266,282 @@ static void ls_new_obj(struct json_value *v)
     json_set_object(v);
 }
 
+/* ── Strict-matrix verdicts from r2gate custody ───────────────────────────
+ * r2gate leaves one run.XXXXXXXX directory per offloaded make under its
+ * evidence root and, once the make returned, an archive/ holding the source
+ * identity, the make arguments (job-verdict.txt) and, for a test target, the
+ * suite verdict (test-verdict.json). This reads that local custody and
+ * nothing else: no remote is asked, so the block is true exactly of what
+ * r2gate brought back. A full run is a test-parallel make with no --exact. */
+
+/* At most cap-1 bytes of path, terminated; false when absent, unreadable or
+ * larger (a verdict file is a few hundred bytes). */
+static bool ls_slurp(const char *path, char *out, size_t cap)
+{
+    FILE *fp = fopen(path, "rb");
+    size_t n;
+    if (!fp)
+        return false;
+    n = fread(out, 1, cap - 1, fp);
+    if (ferror(fp) || fclose(fp) != 0 || n == cap - 1) {
+        out[0] = '\0';
+        return false;
+    }
+    out[n] = '\0';
+    return true;
+}
+
+static bool ls_line_is(const char *line, size_t len, const char *word)
+{
+    return strlen(word) == len && strncmp(line, word, len) == 0;
+}
+
+static bool ls_line_starts(const char *line, size_t len, const char *prefix)
+{
+    return len > strlen(prefix) && strncmp(line, prefix, strlen(prefix)) == 0;
+}
+
+/* The scope of an archived run from its make arguments: the whole matrix (a
+ * test-parallel make with no --exact), part of it, another target, or -1
+ * when the file is not a make verdict. */
+static int ls_matrix_scope(const char *verdict, int64_t *make_rc)
+{
+    static const char args_head[] = "\narguments:\n";
+    const char *line = strchr(verdict, '\n'), *next;
+    bool test_parallel = false, exact = false;
+    long long rc;
+    size_t len;
+    if (!line || strncmp(line, args_head, sizeof(args_head) - 1) != 0 ||
+        sscanf(verdict, "make_rc=%lld", &rc) != 1)
+        return -1;
+    *make_rc = rc;
+    for (line += sizeof(args_head) - 1; *line; line = next) {
+        next = strchr(line, '\n');
+        len = next ? (size_t)(next - line) : strlen(line);
+        if (next)
+            next++;
+        if (ls_line_is(line, len, "test-parallel"))
+            test_parallel = true;
+        if (ls_line_starts(line, len, "--exact="))
+            exact = true;
+        if (ls_line_starts(line, len, "TEST_PARALLEL_ARGS="))
+            exact = exact || strstr(line, "--exact") != NULL;
+    }
+    return test_parallel ? (exact ? LS_MATRIX_PARTIAL : LS_MATRIX_FULL) : LS_MATRIX_OTHER;
+}
+
+/* commit= and tree= of source-identity.txt: git object ids, 40 lowercase
+ * hex each. */
+static bool ls_matrix_identity(const char *root, const char *name,
+                               struct ls_matrix_rec *r, char tree[41])
+{
+    char path[LS_PATH], identity[256];
+    (void)snprintf(path, sizeof(path), "%s/%s/archive/source-identity.txt", root, name);
+    return ls_slurp(path, identity, sizeof(identity)) &&
+           sscanf(identity, "commit=%40[0-9a-f]\ntree=%40[0-9a-f]", r->commit, tree) == 2 &&
+           strlen(r->commit) == 40 && strlen(tree) == 40;
+}
+
+/* The suite's own verdict when the archive holds one (v then holds the
+ * document; otherwise v is left a fresh JSON_NULL). A run passes only when
+ * make returned 0 and no group failed. */
+static bool ls_matrix_suite(const char *root, const char *name,
+                            struct ls_matrix_rec *r, struct json_value *v)
+{
+    char path[LS_PATH], text[LS_MATRIX_TEXT];
+    const struct json_value *f, *e;
+    (void)snprintf(path, sizeof(path), "%s/%s/archive/test-verdict.json", root, name);
+    if (!ls_slurp(path, text, sizeof(text)) || !json_read(v, text, strlen(text)))
+        return false;
+    f = json_get(v, "groups_failed");
+    e = json_get(v, "ended_unix");
+    if (!f || f->type != JSON_INT || !e || e->type != JSON_INT)
+        return false;
+    r->groups_failed = json_get_int(f);
+    r->ended_unix = json_get_int(e);
+    r->verdict = r->make_rc == 0 && r->groups_failed == 0 ? 1 : 2;
+    return true;
+}
+
+/* True when a is the newer record: the later end, ties by run name. */
+static bool ls_matrix_newer(const struct ls_matrix_rec *a, const struct ls_matrix_rec *b)
+{
+    if (a->ended_unix != b->ended_unix)
+        return a->ended_unix > b->ended_unix;
+    return strcmp(a->run, b->run) < 0;
+}
+
+static void ls_matrix_keep(struct ls_matrix *m, const struct ls_matrix_rec *r)
+{
+    size_t at = 0;
+    while (at < m->nrecent && ls_matrix_newer(&m->recent[at], r))
+        at++;
+    if (at >= LS_MATRIX_RECENT)
+        return;
+    if (m->nrecent < LS_MATRIX_RECENT)
+        m->nrecent++;
+    memmove(&m->recent[at + 1], &m->recent[at], (m->nrecent - at - 1) * sizeof(*r));
+    m->recent[at] = *r;
+}
+
+/* The newest full run keeps its detail from the suite document: counts as
+ * the suite wrote them and the first failing group names, frame copies. */
+static void ls_matrix_detail(struct ls_stats *s, const struct json_value *v, const char *tree)
+{
+    struct ls_matrix *m = &s->matrix;
+    const struct json_value *f = json_get(v, "failed_groups");
+    const struct json_value *t = json_get(v, "failed_groups_truncated");
+    const struct json_value *skips = json_get(v, "self_skips");
+    size_t total = f && f->type == JSON_ARR ? json_size(f) : 0, i;
+    char *copy;
+    (void)snprintf(m->tree, sizeof(m->tree), "%s", tree);
+    (void)snprintf(m->mode, sizeof(m->mode), "%s", ls_text(v, "mode"));
+    m->groups_total = ls_int(v, "groups_total");
+    m->groups_ran = ls_int(v, "groups_ran");
+    m->groups_cached = ls_int(v, "groups_cached");
+    m->self_skips_known = skips && skips->type == JSON_INT;
+    m->self_skips = ls_int(v, "self_skips");
+    for (i = 0; i < total && i < LS_MATRIX_FAILED_MAX; i++) {
+        const struct json_value *g = json_at(f, i);
+        if (!g || g->type != JSON_STR)
+            continue;
+        copy = zcl_frame_strndup(s->fr, json_get_str(g), 128, "dev_land_stats_matrix_failed");
+        if (!copy) {
+            s->oom = true;
+            return;
+        }
+        m->failed[m->nfailed++] = copy;
+    }
+    m->failed_truncated = total > LS_MATRIX_FAILED_MAX || (t && t->type == JSON_BOOL && json_get_bool(t));
+}
+
+static void ls_matrix_take(struct ls_stats *s, const struct ls_matrix_rec *r,
+                           const char *tree, const struct json_value *v)
+{
+    struct ls_matrix *m = &s->matrix;
+    m->latest = *r;
+    m->have_latest = true;
+    m->nfailed = 0;
+    m->failed_truncated = false;
+    m->tree[0] = m->mode[0] = '\0';
+    m->groups_total = m->groups_ran = m->groups_cached = m->self_skips = 0;
+    m->self_skips_known = false;
+    if (v)
+        ls_matrix_detail(s, v, tree);
+}
+
+static void ls_matrix_run(struct ls_stats *s, const char *root, const char *name)
+{
+    struct ls_matrix *m = &s->matrix;
+    char path[LS_PATH], verdict[4096], tree[41] = {0};
+    struct json_value v;
+    struct ls_matrix_rec r;
+    bool have_suite;
+    int scope;
+    m->runs++;
+    (void)snprintf(path, sizeof(path), "%s/%s/archive/job-verdict.txt", root, name);
+    memset(&r, 0, sizeof(r));
+    if (!ls_slurp(path, verdict, sizeof(verdict)))
+        return;
+    scope = ls_matrix_scope(verdict, &r.make_rc);
+    if (scope < 0 || !ls_matrix_identity(root, name, &r, tree))
+        return;
+    m->with_verdict++;
+    if (scope != LS_MATRIX_FULL)
+        return;
+    m->full_runs++;
+    (void)snprintf(r.run, sizeof(r.run), "%s", name);
+    json_init(&v);
+    have_suite = ls_matrix_suite(root, name, &r, &v);
+    m->full_passed += r.verdict == 1;
+    m->full_failed += r.verdict == 2;
+    ls_matrix_keep(m, &r);
+    if (!m->have_latest || ls_matrix_newer(&r, &m->latest))
+        ls_matrix_take(s, &r, tree, have_suite ? &v : NULL);
+    json_free(&v);
+}
+
+static void ls_matrix(struct ls_stats *s, const char *root)
+{
+    struct ls_matrix *m = &s->matrix;
+    struct dirent *entry;
+    DIR *dir = opendir(root);
+    if (!dir)
+        return;
+    m->readable = true;
+    errno = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strlen(entry->d_name) == 12 && strncmp(entry->d_name, "run.", 4) == 0)
+            ls_matrix_run(s, root, entry->d_name);
+        errno = 0;
+    }
+    if (errno || closedir(dir) != 0)
+        m->readable = false;
+}
+
+static const char *ls_verdict_name(const struct ls_matrix_rec *r)
+{
+    return r->verdict == 1 ? "pass" : r->verdict == 2 ? "fail" : "none";
+}
+
+static void ls_matrix_row(const struct ls_matrix_rec *r, struct json_value *row)
+{
+    ls_new_obj(row);
+    (void)json_push_kv_str(row, "run", r->run);
+    (void)json_push_kv_str(row, "commit", r->commit);
+    (void)json_push_kv_int_or_null(row, "ended_unix", r->ended_unix > 0, r->ended_unix);
+    (void)json_push_kv_int_or_null(row, "groups_failed", r->verdict != 0, r->groups_failed);
+    (void)json_push_kv_int(row, "make_rc", r->make_rc);
+    (void)json_push_kv_str(row, "verdict", ls_verdict_name(r));
+}
+
+static void ls_matrix_json(const struct ls_stats *s, int64_t now, struct json_value *out)
+{
+    const struct ls_matrix *m = &s->matrix;
+    struct json_value v, row, list, fails, val;
+    size_t i;
+    ls_new_obj(&v);
+    (void)json_push_kv_bool(&v, "readable", m->readable);
+    (void)json_push_kv_int(&v, "runs", m->runs);
+    (void)json_push_kv_int(&v, "with_verdict", m->with_verdict);
+    (void)json_push_kv_int(&v, "full_runs", m->full_runs);
+    (void)json_push_kv_int(&v, "full_passed", m->full_passed);
+    (void)json_push_kv_int(&v, "full_failed", m->full_failed);
+    if (m->have_latest) {
+        ls_matrix_row(&m->latest, &row);
+        (void)json_push_kv_str(&row, "tree", m->tree);
+        (void)json_push_kv_int_or_null(&row, "age_s", m->latest.ended_unix > 0,
+                                       now - m->latest.ended_unix);
+        (void)json_push_kv_str(&row, "mode", m->mode);
+        (void)json_push_kv_int(&row, "groups_total", m->groups_total);
+        (void)json_push_kv_int(&row, "groups_ran", m->groups_ran);
+        (void)json_push_kv_int(&row, "groups_cached", m->groups_cached);
+        (void)json_push_kv_int_or_null(&row, "self_skips", m->self_skips_known, m->self_skips);
+        (void)json_push_kv_bool(&row, "failed_groups_truncated", m->failed_truncated);
+        json_init(&fails);
+        json_set_array(&fails);
+        for (i = 0; i < m->nfailed; i++) {
+            json_init(&val);
+            json_set_str(&val, m->failed[i]);
+            (void)json_push_back(&fails, &val);
+            json_free(&val);
+        }
+        ls_attach(&row, "failed_groups", &fails);
+        ls_attach(&v, "latest", &row);
+    } else {
+        ls_push_null(&v, "latest");
+    }
+    json_init(&list);
+    json_set_array(&list);
+    for (i = 0; i < m->nrecent; i++) {
+        ls_matrix_row(&m->recent[i], &row);
+        (void)json_push_back(&list, &row);
+        json_free(&row);
+    }
+    ls_attach(&v, "recent", &list);
+    ls_attach(out, "matrix", &v);
+}
+
 static int64_t ls_mean_busy(const struct ls_stats *s)
 {
     int64_t sum = 0;
@@ -1574,6 +1887,37 @@ static void ls_screen_extra(struct ls_buf *b, const struct ls_stats *s)
     ls_put(b, "\n");
 }
 
+static void ls_screen_matrix(struct ls_buf *b, const struct ls_stats *s)
+{
+    const struct ls_matrix *m = &s->matrix;
+    int64_t age;
+    char when[32];
+    if (!m->readable) {
+        ls_put(b, "strict matrix: r2gate custody unreadable\n");
+        return;
+    }
+    if (!m->have_latest) {
+        ls_put(b, "strict matrix: no full run with a make verdict in %lld run(s)\n",
+               (long long)m->runs);
+        return;
+    }
+    age = m->latest.ended_unix > 0 ? s->window_end - m->latest.ended_unix : -1;
+    if (age < 0)
+        (void)snprintf(when, sizeof(when), "time unknown");
+    else if (age < 3600)
+        (void)snprintf(when, sizeof(when), "%lld min ago", (long long)(age / 60));
+    else if (age < 86400)
+        (void)snprintf(when, sizeof(when), "%lld h ago", (long long)(age / 3600));
+    else
+        (void)snprintf(when, sizeof(when), "%lld d ago", (long long)(age / 86400));
+    ls_put(b, "strict matrix: %s %s at %.10s (%s): ran %lld, failed %lld; "
+              "full runs %lld passed, %lld failed, %lld without a suite verdict\n",
+           m->mode, m->latest.verdict == 1 ? "PASS" : "FAIL", m->latest.commit, when,
+           (long long)m->groups_ran, (long long)m->latest.groups_failed,
+           (long long)m->full_passed, (long long)m->full_failed,
+           (long long)(m->full_runs - m->full_passed - m->full_failed));
+}
+
 /* The short human screen, written to out (cap bytes, always terminated). */
 static void ls_screen(const struct ls_stats *s, const struct ls_src *src,
                       int64_t hours, int64_t med, int64_t p90, char *out,
@@ -1600,6 +1944,7 @@ static void ls_screen(const struct ls_stats *s, const struct ls_src *src,
                (long long)src->bytes_read, (long long)src->bytes_total,
                ls_covered(s, src) ? "" : "; the window is only partly covered");
     ls_screen_extra(&b, s);
+    ls_screen_matrix(&b, s);
 }
 
 static void ls_report(struct ls_stats *s, const struct ls_src *src,
@@ -1629,6 +1974,7 @@ static void ls_report(struct ls_stats *s, const struct ls_src *src,
     ls_source(s, src, path, &source);
     ls_extra_json(s, &reply->data);
     ls_groups_json(s, &reply->data);
+    ls_matrix_json(s, now, &reply->data);
     ls_screen(s, src, hours, med, p90, screen, sizeof(screen));
     (void)json_push_kv_int(&reply->data, "hours", hours);
     (void)json_push_kv_int(&reply->data, "window_s", hours * 3600);
@@ -1682,6 +2028,24 @@ static bool ls_path(const struct json_value *in, const char *key, const char *su
            snprintf(out, cap, "%s/%s", root, suffix) < (int)cap;
 }
 
+/* r2gate writes its custody beside the dev state root (.../z23/r2gate-v2,
+ * a sibling of .../z23/dev); the override names any directory. */
+static bool ls_r2gate_path(const struct json_value *in, char *out, size_t cap)
+{
+    const struct json_value *v = in ? json_get(in, "r2gate") : NULL;
+    char root[512];
+    char *slash;
+    if (v && v->type == JSON_STR && json_get_str(v) && json_get_str(v)[0])
+        return snprintf(out, cap, "%s", json_get_str(v)) < (int)cap;
+    if (!platform_state_root(root, sizeof(root)))
+        return false;
+    slash = strrchr(root, '/');
+    if (!slash || slash == root)
+        return false;
+    *slash = '\0';
+    return snprintf(out, cap, "%s/r2gate-v2", root) < (int)cap;
+}
+
 /* The three row-indexed tables, each one frame block: zeroed, and collected
  * with the reply. */
 static bool ls_alloc_extra(struct ls_stats *s)
@@ -1699,7 +2063,7 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
     int64_t hours = LS_DEFAULT_HOURS, now;
     struct ls_stats *s;
     struct ls_src src = {0};
-    char path[LS_PATH], attempts[LS_PATH];
+    char path[LS_PATH], attempts[LS_PATH], r2gate[LS_PATH];
     if (!reply)
         return;
     now = (int64_t)platform_time_wall_unix();
@@ -1718,6 +2082,10 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
     if (!ls_path(in, "attempts", "land/wt/.cache/zcl-dev-proof/attempts",
                  attempts, sizeof(attempts))) {
         ls_invalid(reply, "the attempts directory path cannot be resolved", "input.attempts");
+        return;
+    }
+    if (!ls_r2gate_path(in, r2gate, sizeof(r2gate))) {
+        ls_invalid(reply, "the r2gate custody directory path cannot be resolved", "input.r2gate");
         return;
     }
     s = zcl_reply_alloc(reply, sizeof(*s), "dev_land_stats");
@@ -1744,6 +2112,9 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
         ls_attempts(s, attempts);
         ls_failed_phases(s);
         ls_train_groups(s);
+        /* Custody of offloaded runs is advisory: unreadable is reported in
+         * the block, never a refusal of the whole reading. */
+        ls_matrix(s, r2gate);
         if (s->oom)
             ls_invalid(reply, "out of memory collecting stats", "oom");
         else if (s->attempt_error)

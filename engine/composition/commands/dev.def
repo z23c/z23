@@ -2706,11 +2706,13 @@ ZCL_COMMAND_DEV_READ(
     "duration of landed rows (nearest rank), the first-pass yield of named "
     "notes (how many landed on their first ledger row, per mille, with the "
     "notes that landed no row) and the median lead from a note's first "
-    "submit to its first landing, with a short screen. "
-    "outcomes overrides the ledger path and now the clock, for fixtures. "
-    "It reads only and writes nothing.", 32768,
+    "submit to its first landing, with a short screen. matrix{} reads the "
+    "r2gate custody directory: every offloaded run, the full test-parallel "
+    "runs passed and failed, the newest with its age and failing groups. "
+    "outcomes, attempts and r2gate override those paths and now the clock, "
+    "for fixtures. It reads only and writes nothing.", 32768,
     "land,stats,throughput,slot,failure,percentile,yield,lead,measure",
-    "zcl.land_stats_input.v1", "zcl.land_stats.v1", "hours,now,outcomes,attempts", "",
+    "zcl.land_stats_input.v1", "zcl.land_stats.v1", "hours,now,outcomes,attempts,r2gate", "",
     "z23-dev dev land stats --hours=168", ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
     ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
