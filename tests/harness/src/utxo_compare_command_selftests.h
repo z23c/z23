@@ -281,19 +281,27 @@ static void ubvt_dispatch_child(int output[2], int diagnostic[2],
     if (fflush(stdout) != 0 || fflush(stderr) != 0) _exit(97);
     _exit(status);
 }
+static bool ubvt_manifest_values(const struct json_value *data, const struct csi_fixture *bundle)
+{
+    const struct json_value *supply = json_get(data, "total_supply_satoshi");
+    char block_hash[65]; zcl_hex_encode(bundle->block_hash, sizeof(bundle->block_hash), block_hash);
+    return supply && supply->type == JSON_INT && json_get_int(supply) == bundle->supply &&
+        ucod_string_is(data, "block_hash", block_hash);
+}
 static bool ubvt_dispatch_envelope(bool parsed, const struct ucod_capture *capture,
                                    const struct json_value *envelope,
-                                   const struct json_value *data)
+                                   const struct json_value *data,
+                                   const struct csi_fixture *bundle)
 {
     return parsed && WEXITSTATUS(capture->status) == ZCL_COMMAND_EXIT_OK &&
         ucod_envelope(envelope, "core.consensus.bundle.validate", true) && data &&
         ucod_string_is(data, "validation_scope", "artifact_semantics") &&
-        json_get(data, "whole_file_sha3_256");
+        json_get(data, "whole_file_sha3_256") && ubvt_manifest_values(data, bundle);
 }
-static bool ubvt_dispatch(const char *path, const char *directory)
+static bool ubvt_dispatch(const struct csi_fixture *bundle, const char *directory)
 {
     struct json_value input = {0}; json_set_object(&input);
-    bool built = json_push_kv_str(&input, "artifact_file", path);
+    bool built = json_push_kv_str(&input, "artifact_file", bundle->path);
     char raw[4096], argument[4128]; size_t n = json_write(&input, raw, sizeof raw);
     int len = n ? snprintf(argument, sizeof argument, "--input=%s", raw) : -1;
     json_free(&input);
@@ -306,14 +314,15 @@ static bool ubvt_dispatch(const char *path, const char *directory)
     struct json_value envelope = {0};
     bool parsed = captured && json_read(&envelope, capture.out.text, capture.out.used);
     const struct json_value *data = parsed ? json_get(&envelope, "data") : NULL;
-    bool ok = ubvt_dispatch_envelope(parsed, &capture, &envelope, data);
+    bool ok = ubvt_dispatch_envelope(parsed, &capture, &envelope, data, bundle);
     if (!ok) fprintf(stderr, "validator dispatch: captured=%d parsed=%d status=%d stdout=%.2048s stderr=%.2048s\n", captured, parsed, capture.status, capture.out.text, capture.err.text);
     json_free(&envelope); return ok;
 }
 static int csi_compare_command_cases(const char *dir, const struct csi_fixture *bundle)
 {
     int failures = csi_compare_runtime_cases();
-    CSI_CHECK("bundle validator standalone dispatcher receives cleanup scope", ubvt_dispatch(bundle->path, dir));
+    CSI_CHECK("bundle validator standalone dispatcher preserves hash bytes and integer satoshi supply",
+        ubvt_dispatch(bundle, dir));
     CSI_CHECK("bundle validator rejects malformed file", ubvt_malformed(dir));
     CSI_CHECK("bundle validator withholds result on busy cleanup", ubvt_busy(bundle->path));
     CSI_CHECK("bundle validator accepts fixture with checked cleanup", ubvt_case(bundle->path, false, NULL));

@@ -256,6 +256,7 @@ static bool ubv_report(struct json_value *out, const struct consensus_state_bund
         uco_hash(out, "whole_file_sha3_256", whole) &&
         uco_hash(out, "utxo_root", m->utxo_root) &&
         uco_u64(out, "utxo_count", m->utxo_count) &&
+        json_push_kv_int(out, "total_supply_satoshi", m->total_supply) &&
         uco_u64(out, "anchor_count", m->anchor_count) &&
         uco_u64(out, "nullifier_count", m->nullifier_count);
 }
