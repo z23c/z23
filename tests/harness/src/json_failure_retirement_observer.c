@@ -20,6 +20,7 @@
 #define json_push_kv_int jr_json_push_kv_int
 #define json_push_kv_int_or_null jr_json_push_kv_int_or_null
 #define json_push_kv_real jr_json_push_kv_real
+#define json_push_kv_fixed8 jr_json_push_kv_fixed8
 #define json_push_kv_bool jr_json_push_kv_bool
 #define json_copy jr_json_copy
 #define json_copy_checked jr_json_copy_checked
@@ -34,6 +35,7 @@
 #define json_get_str jr_json_get_str
 #define json_write jr_json_write
 #define json_read jr_json_read
+#define json_read_fixed8 jr_json_read_fixed8
 #define json_valid jr_json_valid
 #define diag_push_health jr_diag_push_health
 #define json_test_live_blocks jr_json_test_live_blocks
