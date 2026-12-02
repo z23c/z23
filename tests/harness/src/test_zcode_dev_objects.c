@@ -11804,6 +11804,8 @@ int test_zcode_dev_objects(void)
       failures += test_zcode_sealed_capsule_cases(); }
     { extern int test_zcode_physics_dispatch_cases(void);
       failures += test_zcode_physics_dispatch_cases(); }
+    { extern int test_zcode_world_epoch_cases(void);
+      failures += test_zcode_world_epoch_cases(); }
     { extern int test_zcode_hotswap_graph_cases(void);
       failures += test_zcode_hotswap_graph_cases(); }
     vcs_package_store_set_deferred_sync(zd_prior_store_sync);
