@@ -144,6 +144,12 @@ static void lab_err_reply(struct zcl_command_reply *reply, enum lab_err err)
         break;
     case LAB_E_UNSUPPORTED:
         lab_fail(reply, "LAB_UNSUPPORTED", "load", "the lab runs on Linux hosts only");
+#if !defined(__linux__)
+        /* The stub refuses before compile. Linux reuses this code when the
+         * state path cannot be formed, and that host can already run lab. */
+        snprintf(reply->error.next_action, sizeof(reply->error.next_action),
+                 "run code guide on this host; run lab on a Linux fleet host");
+#endif
         break;
     case LAB_E_STATE:
         lab_fail(reply, "LAB_STATE", "state",

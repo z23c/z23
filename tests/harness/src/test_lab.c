@@ -1487,6 +1487,9 @@ static int test_lab_unsupported(void)
         struct zcl_command_reply r;
         ASSERT(lt_run("hello.c", "", &r));
         ASSERT(lt_failed_with(&r, "LAB_UNSUPPORTED"));
+        ASSERT(strstr(r.error.message, "Linux hosts only") != NULL);
+        ASSERT(strstr(r.error.next_action, "code guide") != NULL);
+        ASSERT(strstr(r.error.next_action, "Linux fleet host") != NULL);
         zcl_command_reply_free(&r);
         PASS();
     } _test_next:;
