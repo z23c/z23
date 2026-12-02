@@ -60,6 +60,15 @@ static const char *zw_window_title(const struct zw_model *m)
     return "Z23 Wallet v" ZW_VERSION;
 }
 
+static void update_window_title(struct app *a)
+{
+    const char *title = zw_window_title(&a->model);
+    if (!a->title || strcmp(a->title, title)) {
+        gui_window_set_title(a->win, title);
+        a->title = title;
+    }
+}
+
 static bool rebuild(struct app *a)
 {
     uint32_t key = zw_structure_key(&a->model, a->screen);
@@ -127,11 +136,7 @@ static void render(struct app *a)
         if (zw_send_sync(a->model.send, &env)) a->model_dirty = true;
     }
     if (a->model_dirty) {
-        const char *title = zw_window_title(&a->model);
-        if (!a->title || strcmp(a->title, title)) {
-            gui_window_set_title(a->win, title);
-            a->title = title;
-        }
+        update_window_title(a);
         a->model.now_s = wall_s();
         rebuild(a);
         zw_model_publish(&a->model, a->ui, a->model.now_s);
