@@ -9,7 +9,9 @@
 1. **Prepare offline.** Record the landed build, signed carrier and seed package, network identity, rule revisions and fork parent (mainnet height and hash). Rehearse inherited balances, cross-network replay rejection, faucet funding and wallet confirmation from a clean installation. Keep the results with that exact release.
 2. **Start a new public trial.** At launch, compare the chosen recent parent on independent nodes. If the parent changes, qualify the inherited state at the new hash. Publish the pinned configuration and start one qualified seed at a time. Check discovery and a confirmed faucet payment from a separate network before announcing availability.
 3. **Restart the trial.** Reopen the same profile and data directory. Verify the saved network identity and fork parent, then check the tip against a peer at a common height. A new fork parent creates a new network generation.
-4. **Join a running trial.** A future **Ironwood testnet** setting in zclassicd or a wallet should select the published generation and its separate node and wallet stores. Switching back should reopen the original mainnet wallet.
+4. **Connect the Windows wallet to a private trial.** Start the Release2 node with its separate data directory. In the C23 wallet choose **Edit → Wallet connection → Try Ironwood testnet**, or launch `z23-wallet.exe --node=ironwood-testnet`. The wallet verifies the RPC chain `ironwood-rel2` and its genesis before displaying wallet data in read-only mode. Choose **Return to launch settings** to restore the original connection.
+
+On Windows node build `dc6692a054`, the isolated Release2 node reported one header and zero applied blocks. Its height-one hash was unavailable. The wallet selector uses a local node. Joining a public trial still requires a published generation, independently verified peer discovery and a confirmed faucet payment.
 
 The commands below exercise the private profile.
 
@@ -86,7 +88,7 @@ Set `profile_dir` to the resulting `ironwood-release2` child. Default P2P and RP
 z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getblockchaininfo
 z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getblockhash 0
 z23 "-datadir=$profile_dir" "-rpcport=$rpc_port" getpeerinfo
-z23-wallet --node=ironwood-rel2 "--datadir=$profile_dir" "--rpcport=$rpc_port"
+z23-wallet --node=ironwood-testnet "--datadir=$profile_dir" "--rpcport=$rpc_port"
 ```
 
 Start both nodes with `-noisetransport` for this check; it is off by default. Use an authenticated endpoint with its signed port. On the dialing node, to qualify a Noise peer, require a seed release that includes `test-seed-identity.json`. Inspect that member in the same verified snapshot. Compare its root with the seed root verified above. The identity member must come from an independently authenticated seed release; a fingerprint supplied by the peer alone is not a trust anchor. The following check uses `jq` and the saved variables above:
