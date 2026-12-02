@@ -232,6 +232,16 @@ static bool check_end_to_end_replacement(void)
     return ok;
 }
 
+static bool has_clean_receipt(const char *path)
+{
+    FILE *receipt = platform_file_stream_open_read(path);
+    if (!receipt) return false;
+    char bytes[512] = {0};
+    bool saved = fread(bytes, 1, sizeof(bytes) - 1, receipt) > 0 &&
+                 strstr(bytes, "outcome=clean") && strstr(bytes, "durable=1");
+    return fclose(receipt) == 0 && saved;
+}
+
 static bool check_unicode_datadir(void)
 {
     char root[256], dir[320], path[384], reason[64];
@@ -247,12 +257,7 @@ static bool check_unicode_datadir(void)
         ok = ok && shutdown_stagewatch_read_exit_reason(dir, reason, sizeof(reason), &forced) &&
              !strcmp(reason, "operator-stop") && !forced;
         snprintf(path, sizeof(path), "%s/shutdown-receipt.v1", dir);
-        FILE *receipt = platform_file_stream_open_read(path);
-        char bytes[512] = {0};
-        bool saved = receipt && fread(bytes, 1, sizeof(bytes) - 1, receipt) > 0 &&
-                     strstr(bytes, "outcome=clean") && strstr(bytes, "durable=1");
-        if (receipt && fclose(receipt) != 0) saved = false;
-        ok = ok && saved;
+        ok = ok && has_clean_receipt(path);
         ok = platform_private_file_unlink_missing_ok(path) && ok;
         snprintf(path, sizeof(path), "%s/boot-exit-reason.v1", dir);
         ok = platform_private_file_unlink_missing_ok(path) && ok;
