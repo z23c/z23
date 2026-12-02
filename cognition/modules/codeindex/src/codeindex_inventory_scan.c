@@ -4,13 +4,18 @@
 #define _GNU_SOURCE
 #include "codeindex_inventory_internal.h"
 
+#include "base/checked.h"
 #include "base/serialize_le.h"
+#include "platform/logical_cpu.h"
 #include "sha3/sha3.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -585,6 +590,13 @@ static bool inv_arm_line_trim(char *line, size_t cap)
     return true;
 }
 
+static int inv_arm_symbol_cmp(const void *a, const void *b)
+{
+    const struct inv_arm_symbol *x = a, *y = b;
+    int c = strcmp(x->path, y->path);
+    return c ? c : strcmp(x->name, y->name);
+}
+
 bool inv_read_arm_symbol_baseline(struct inv_scan *s)
 {
     char path[INV_PATH_MAX];
@@ -617,9 +629,13 @@ bool inv_read_arm_symbol_baseline(struct inv_scan *s)
                   "arm-symbol artifact lacks self-describing generated header; claims UNPROVEN");
         ok = false;
     }
-    if (!ok)
+    if (!ok) {
         LOG_ERROR("codeindex.inventory",
                   "arm-symbol artifact malformed or stale-looking; claims UNPROVEN");
+    } else if (s->arm_symbol_count > 1) {
+        qsort(s->arm_symbols, (size_t)s->arm_symbol_count,
+              sizeof(*s->arm_symbols), inv_arm_symbol_cmp);
+    }
     return ok;
 }
 
@@ -654,6 +670,394 @@ static bool inv_scan_one(struct inv_scan *s, int i, struct sha3_256_ctx *sha)
     return !s->failed;
 }
 
+enum {
+    INV_SCAN_MAX_WORKERS = 16,
+    INV_SCAN_WAVE_SIZE = 256,
+    INV_SCAN_PAR_MIN = 32
+};
+
+enum inv_wave_err {
+    INV_WAVE_OK = 0,
+    INV_WAVE_ERR_READ = 1,
+    INV_WAVE_ERR_SCAN = 2,
+    INV_WAVE_ERR_FAIL = 3
+};
+
+struct inv_wave_slot {
+    char *src;
+    size_t len;
+    char purpose[CI_FILE_PURPOSE_MAX];
+    int worker;
+    int occ_off;
+    int occ_cnt;
+    int ref_off;
+    int ref_cnt;
+    int inc_off;
+    int inc_cnt;
+    int body_off;
+    int body_cnt;
+    enum inv_wave_err err;
+    bool done;
+};
+
+struct inv_scan_pool;
+
+struct inv_scan_worker {
+    struct inv_scan ws[2];
+    struct inv_scan_pool *pool;
+    int id;
+    pthread_t thread;
+    bool started;
+};
+
+struct inv_scan_pool {
+    const struct inv_scan *root_scan;
+    struct inv_scan_worker workers[INV_SCAN_MAX_WORKERS];
+    struct inv_wave_slot slots[2][INV_SCAN_WAVE_SIZE];
+    int worker_count;
+    int bg_count;
+    int wave_bank;
+    int wave_base;
+    int wave_count;
+    atomic_int wave_next;
+    atomic_bool wave_failed;
+    pthread_mutex_t mu;
+    pthread_cond_t start_cv;
+    pthread_cond_t done_cv;
+    uint64_t wave_gen;
+    int active_bg;
+    bool stop;
+    bool mu_init;
+    bool start_cv_init;
+    bool done_cv_init;
+};
+
+static int inv_scan_worker_count(int path_count)
+{
+    if (path_count < INV_SCAN_PAR_MIN) return 1;
+    uint32_t cpus = platform_available_cpu_count();
+    if (cpus <= 1u) return 1;
+    if (cpus > (uint32_t)INV_SCAN_MAX_WORKERS)
+        cpus = (uint32_t)INV_SCAN_MAX_WORKERS;
+    if ((int)cpus > path_count) cpus = (uint32_t)path_count;
+    return (int)cpus;
+}
+
+static bool inv_append_slice(void **dst, int *count, int *cap,
+                             const void *src, int n, size_t elem_size,
+                             const char *label)
+{
+    if (n <= 0) return true;
+    if (n > INT_MAX - *count)
+        LOG_FAIL("codeindex.inventory", "scan array '%s' count overflow", label);
+    int need = *count + n;
+    if (need > *cap) {
+        int new_cap = *cap ? *cap : 1024;
+        while (new_cap < need) {
+            if (new_cap > INT_MAX / 2) { new_cap = need; break; }
+            new_cap *= 2;
+        }
+        size_t bytes = 0;
+        if (!zcl_size_mul((size_t)new_cap, elem_size, &bytes))
+            LOG_FAIL("codeindex.inventory",
+                     "scan array '%s' byte overflow", label);
+        void *p = zcl_realloc(*dst, bytes, label);
+        if (!p) return false;
+        *dst = p;
+        *cap = new_cap;
+    }
+    memcpy((unsigned char *)(*dst) + (size_t)(*count) * elem_size,
+           src, (size_t)n * elem_size);
+    *count = need;
+    return true;
+}
+
+static void inv_worker_scan_slot(struct inv_scan_worker *w, int bank, int idx)
+{
+    struct inv_scan_pool *p = w->pool;
+    struct inv_scan *ws = &w->ws[bank];
+    struct inv_wave_slot *slot = &p->slots[bank][idx];
+    int file_index = p->wave_base + idx;
+    const char *rel = p->root_scan->paths[file_index].path;
+    slot->worker = w->id;
+    slot->done = true;
+    if (!inv_read_stable(p->root_scan, file_index, &slot->src, &slot->len)) {
+        slot->err = INV_WAVE_ERR_READ;
+        atomic_store_explicit(&p->wave_failed, true, memory_order_relaxed);
+        return;
+    }
+    slot->occ_off = ws->occurrence_count;
+    slot->ref_off = ws->ref_count;
+    slot->inc_off = ws->include_count;
+    slot->body_off = ws->body_count;
+    char group[64];
+    inv_group_for_path(rel, group);
+    size_t rlen = strlen(rel);
+    bool is_header = rlen >= 2 && strcmp(rel + rlen - 2, ".h") == 0;
+    struct inv_cb_env env = { .scan = ws, .file_index = file_index };
+    bool scanned = ci_scan_text(slot->src, slot->len, rel, is_header, group,
+                                inv_symbol_cb, inv_ref_cb, &env, slot->purpose);
+    if (!scanned) {
+        slot->err = INV_WAVE_ERR_SCAN;
+        atomic_store_explicit(&p->wave_failed, true, memory_order_relaxed);
+        return;
+    }
+    if (!ws->failed)
+        inv_scan_includes_and_bodies(ws, file_index, slot->src, slot->len);
+    if (ws->failed) {
+        slot->err = INV_WAVE_ERR_FAIL;
+        atomic_store_explicit(&p->wave_failed, true, memory_order_relaxed);
+        return;
+    }
+    slot->occ_cnt = ws->occurrence_count - slot->occ_off;
+    slot->ref_cnt = ws->ref_count - slot->ref_off;
+    slot->inc_cnt = ws->include_count - slot->inc_off;
+    slot->body_cnt = ws->body_count - slot->body_off;
+}
+
+static void inv_worker_run_wave(struct inv_scan_worker *w, int bank)
+{
+    struct inv_scan_pool *p = w->pool;
+    for (;;) {
+        if (atomic_load_explicit(&p->wave_failed, memory_order_relaxed))
+            break;
+        int idx = atomic_fetch_add_explicit(&p->wave_next, 1,
+                                            memory_order_relaxed);
+        if (idx >= p->wave_count) break;
+        inv_worker_scan_slot(w, bank, idx);
+    }
+}
+
+static void *inv_worker_main(void *arg)
+{
+    struct inv_scan_worker *w = arg;
+    struct inv_scan_pool *p = w->pool;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        while (!p->stop && p->wave_gen == seen)
+            pthread_cond_wait(&p->start_cv, &p->mu);
+        if (p->stop) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        seen = p->wave_gen;
+        int bank = p->wave_bank;
+        pthread_mutex_unlock(&p->mu);
+
+        inv_worker_run_wave(w, bank);
+
+        pthread_mutex_lock(&p->mu);
+        p->active_bg--;
+        if (p->active_bg == 0)
+            pthread_cond_signal(&p->done_cv);
+        pthread_mutex_unlock(&p->mu);
+    }
+    return NULL;
+}
+
+static void inv_pool_destroy(struct inv_scan_pool *p)
+{
+    if (!p) return;
+    if (p->bg_count > 0) {
+        pthread_mutex_lock(&p->mu);
+        p->stop = true;
+        pthread_cond_broadcast(&p->start_cv);
+        pthread_mutex_unlock(&p->mu);
+        for (int i = 0; i < p->worker_count; i++)
+            if (p->workers[i].started)
+                (void)pthread_join(p->workers[i].thread, NULL);
+    }
+    for (int i = 0; i < p->worker_count; i++) {
+        for (int b = 0; b < 2; b++) {
+            free(p->workers[i].ws[b].occurrences);
+            free(p->workers[i].ws[b].refs);
+            free(p->workers[i].ws[b].includes);
+            free(p->workers[i].ws[b].bodies);
+        }
+    }
+    if (p->done_cv_init) pthread_cond_destroy(&p->done_cv);
+    if (p->start_cv_init) pthread_cond_destroy(&p->start_cv);
+    if (p->mu_init) pthread_mutex_destroy(&p->mu);
+    free(p);
+}
+
+static struct inv_scan_pool *inv_pool_create(const struct inv_scan *s,
+                                             int worker_count)
+{
+    struct inv_scan_pool *p = zcl_calloc(1, sizeof(*p), "ci_inventory_pool");
+    if (!p) return NULL;
+    p->root_scan = s;
+    p->worker_count = worker_count;
+    if (pthread_mutex_init(&p->mu, NULL) != 0) { inv_pool_destroy(p); return NULL; }
+    p->mu_init = true;
+    if (pthread_cond_init(&p->start_cv, NULL) != 0) { inv_pool_destroy(p); return NULL; }
+    p->start_cv_init = true;
+    if (pthread_cond_init(&p->done_cv, NULL) != 0) { inv_pool_destroy(p); return NULL; }
+    p->done_cv_init = true;
+    for (int i = 0; i < worker_count; i++) {
+        p->workers[i].id = i;
+        p->workers[i].pool = p;
+        for (int b = 0; b < 2; b++) {
+            p->workers[i].ws[b].root = s->root;
+            p->workers[i].ws[b].paths = s->paths;
+            p->workers[i].ws[b].path_count = s->path_count;
+        }
+        /* raw-pthread-ok: short-burst worker, joined by inv_pool_destroy */
+        if (pthread_create(&p->workers[i].thread, NULL, inv_worker_main,
+                           &p->workers[i]) == 0) {
+            p->workers[i].started = true;
+            p->bg_count++;
+        }
+    }
+    if (p->bg_count == 0) {
+        inv_pool_destroy(p);
+        return NULL;
+    }
+    return p;
+}
+
+static bool inv_merge_slot_data(struct inv_scan *s,
+                                const struct inv_scan *ws,
+                                const struct inv_wave_slot *slot)
+{
+    const void *occ = slot->occ_cnt ? ws->occurrences + slot->occ_off : NULL;
+    const void *ref = slot->ref_cnt ? ws->refs + slot->ref_off : NULL;
+    const void *inc = slot->inc_cnt ? ws->includes + slot->inc_off : NULL;
+    const void *bod = slot->body_cnt ? ws->bodies + slot->body_off : NULL;
+    return inv_append_slice((void **)&s->occurrences, &s->occurrence_count,
+                            &s->occurrence_cap, occ, slot->occ_cnt,
+                            sizeof(*s->occurrences), "ci_inventory_symbols") &&
+           inv_append_slice((void **)&s->refs, &s->ref_count, &s->ref_cap,
+                            ref, slot->ref_cnt,
+                            sizeof(*s->refs), "ci_inventory_refs") &&
+           inv_append_slice((void **)&s->includes, &s->include_count,
+                            &s->include_cap, inc, slot->inc_cnt,
+                            sizeof(*s->includes), "ci_inventory_includes") &&
+           inv_append_slice((void **)&s->bodies, &s->body_count, &s->body_cap,
+                            bod, slot->body_cnt,
+                            sizeof(*s->bodies), "ci_inventory_bodies");
+}
+
+static bool inv_merge_slot(struct inv_scan *s, struct inv_scan_pool *p,
+                           int bank, int base, int idx,
+                           struct sha3_256_ctx *sha)
+{
+    struct inv_wave_slot *slot = &p->slots[bank][idx];
+    int file_index = base + idx;
+    const char *rel = s->paths[file_index].path;
+    if (!slot->done || slot->err != INV_WAVE_OK) {
+        if (slot->err == INV_WAVE_ERR_READ)
+            LOG_ERROR("codeindex.inventory", "stable read failed: %s", rel);
+        else if (slot->err == INV_WAVE_ERR_SCAN)
+            LOG_ERROR("codeindex.inventory", "scanner setup failed: %s", rel);
+        return false;
+    }
+    sha3_256_write(sha, (const unsigned char *)rel, strlen(rel) + 1);
+    inv_sha_u64(sha, (uint64_t)slot->len);
+    if (slot->len) sha3_256_write(sha, (const unsigned char *)slot->src, slot->len);
+    if (!inv_file_push(s, file_index, slot->purpose)) return false;
+    return inv_merge_slot_data(s, &p->workers[slot->worker].ws[bank], slot);
+}
+
+static void inv_pool_launch_wave(struct inv_scan_pool *p, int bank,
+                                 int base, int n)
+{
+    memset(p->slots[bank], 0, (size_t)n * sizeof(p->slots[bank][0]));
+    for (int i = 0; i < p->worker_count; i++) {
+        struct inv_scan *ws = &p->workers[i].ws[bank];
+        ws->occurrence_count = 0;
+        ws->ref_count = 0;
+        ws->include_count = 0;
+        ws->body_count = 0;
+        ws->failed = false;
+    }
+    p->wave_bank = bank;
+    p->wave_base = base;
+    p->wave_count = n;
+    atomic_store_explicit(&p->wave_next, 0, memory_order_relaxed);
+    atomic_store_explicit(&p->wave_failed, false, memory_order_relaxed);
+    pthread_mutex_lock(&p->mu);
+    p->active_bg = p->bg_count;
+    p->wave_gen++;
+    pthread_cond_broadcast(&p->start_cv);
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void inv_pool_wait_wave(struct inv_scan_pool *p)
+{
+    pthread_mutex_lock(&p->mu);
+    while (p->active_bg > 0)
+        pthread_cond_wait(&p->done_cv, &p->mu);
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void inv_free_bank_srcs(struct inv_scan_pool *p, int bank, int n)
+{
+    for (int idx = 0; idx < n; idx++) {
+        free(p->slots[bank][idx].src);
+        p->slots[bank][idx].src = NULL;
+    }
+}
+
+static void inv_merge_bank(struct inv_scan *s, struct inv_scan_pool *p,
+                           int bank, int base, int n,
+                           struct sha3_256_ctx *sha, bool *ok)
+{
+    for (int idx = 0; idx < n; idx++) {
+        if (*ok) *ok = inv_merge_slot(s, p, bank, base, idx, sha);
+        free(p->slots[bank][idx].src);
+        p->slots[bank][idx].src = NULL;
+    }
+}
+
+static int inv_wave_len(int total, int base)
+{
+    int rem = total - base;
+    return rem > INV_SCAN_WAVE_SIZE ? INV_SCAN_WAVE_SIZE : rem;
+}
+
+static bool inv_scan_files_parallel(struct inv_scan *s,
+                                    struct sha3_256_ctx *sha,
+                                    int worker_count)
+{
+    struct inv_scan_pool *p = inv_pool_create(s, worker_count);
+    if (!p) {
+        for (int i = 0; i < s->path_count; i++)
+            if (!inv_scan_one(s, i, sha)) return false;
+        return true;
+    }
+    int cur_bank = 0, base = 0;
+    int n = inv_wave_len(s->path_count, base);
+    inv_pool_launch_wave(p, cur_bank, base, n);
+    inv_pool_wait_wave(p);
+    bool ok = true;
+    while (base + n < s->path_count) {
+        int next_bank = cur_bank ^ 1;
+        int next_base = base + n;
+        int next_n = inv_wave_len(s->path_count, next_base);
+        inv_pool_launch_wave(p, next_bank, next_base, next_n);
+        inv_merge_bank(s, p, cur_bank, base, n, sha, &ok);
+        inv_pool_wait_wave(p);
+        if (!ok) {
+            inv_free_bank_srcs(p, next_bank, next_n);
+            break;
+        }
+        cur_bank = next_bank;
+        base = next_base;
+        n = next_n;
+    }
+    if (ok) inv_merge_bank(s, p, cur_bank, base, n, sha, &ok);
+    if (ok) {
+        for (int i = 0; i < p->worker_count; i++)
+            s->scanner_partial_symbols +=
+                p->workers[i].ws[0].scanner_partial_symbols +
+                p->workers[i].ws[1].scanner_partial_symbols;
+    }
+    inv_pool_destroy(p);
+    return ok;
+}
+
 bool inv_scan_all(struct inv_scan *s, uint8_t source_root[32])
 {
     if (!s || !source_root || !inv_collect_paths(s)) return false;
@@ -661,8 +1065,13 @@ bool inv_scan_all(struct inv_scan *s, uint8_t source_root[32])
     static const char domain[] = "zcl.code_capability_inventory.source.v1";
     sha3_256_init(&sha);
     sha3_256_write(&sha, (const unsigned char *)domain, sizeof(domain));
-    for (int i = 0; i < s->path_count; i++)
-        if (!inv_scan_one(s, i, &sha)) return false;
+    int workers = inv_scan_worker_count(s->path_count);
+    if (workers <= 1) {
+        for (int i = 0; i < s->path_count; i++)
+            if (!inv_scan_one(s, i, &sha)) return false;
+    } else if (!inv_scan_files_parallel(s, &sha, workers)) {
+        return false;
+    }
     if (!inv_hash_extra(s, &sha, "tools/dev/test_group_catalog.def") ||
         !inv_hash_extra(s, &sha,
                         "tools/lint/arm_symbol_single_baseline.txt") ||

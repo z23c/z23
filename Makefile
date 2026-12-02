@@ -17211,7 +17211,7 @@ docs-api-reference: $(API_REFERENCE_TOOL)
 # build/gen/CAPABILITY_INVENTORY.jsonl (the old tracked path stays ignored).
 CAPABILITY_INVENTORY_PLATFORM_SRCS = $(if $(ZCL_HOST_WINDOWS), \
 	platform/modules/platform/src/directory_compat.c platform/modules/platform/src/positioned_file.c,)
-CAPABILITY_INVENTORY_PLATFORM_LIBS = $(if $(ZCL_HOST_WINDOWS),-ladvapi32,)
+CAPABILITY_INVENTORY_PLATFORM_LIBS = $(if $(ZCL_HOST_WINDOWS),-ladvapi32 -l:libwinpthread.a,$(if $(filter Android,$(ZCL_HOST_OS)),,-lpthread))
 CAPABILITY_INVENTORY_SRCS = tools/gen_capability_inventory.c \
 	cognition/modules/codeindex/src/codeindex_inventory.c \
 	cognition/modules/codeindex/src/codeindex_inventory_scan.c \
@@ -17220,6 +17220,7 @@ CAPABILITY_INVENTORY_SRCS = tools/gen_capability_inventory.c \
 	cognition/modules/codeindex/src/codeindex_inventory_evidence.c \
 	cognition/modules/codeindex/src/codeindex_scan.c \
 	cognition/modules/codeindex/src/codeindex_scan_doc.c \
+	platform/modules/platform/src/logical_cpu.c platform/modules/platform/src/os_proc_mem.c \
 	platform/modules/base/src/safe_alloc.c platform/modules/base/src/log_level.c platform/modules/sha3/src/sha3.c \
 	$(CAPABILITY_INVENTORY_PLATFORM_SRCS)
 

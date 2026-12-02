@@ -293,25 +293,35 @@ static const struct inv_body *inv_body_for(
 static bool inv_occurrence_is_baselined_arm(
     const struct inv_scan *scan, const struct inv_symbol_occurrence *occ)
 {
-    if (!occ->symbol.def_path[0]) return false;
-    for (int i = 0; i < scan->arm_symbol_count; i++)
-        if (strcmp(scan->arm_symbols[i].path, occ->symbol.def_path) == 0 &&
-            strcmp(scan->arm_symbols[i].name, occ->symbol.name) == 0)
-            return true;
+    if (!occ->symbol.def_path[0] || scan->arm_symbol_count <= 0) return false;
+    int lo = 0, hi = scan->arm_symbol_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        int c = strcmp(scan->arm_symbols[mid].path, occ->symbol.def_path);
+        if (!c) c = strcmp(scan->arm_symbols[mid].name, occ->symbol.name);
+        if (c < 0) lo = mid + 1;
+        else if (c > 0) hi = mid;
+        else return true;
+    }
     return false;
 }
 
 /* Sorted index over the baselined-arm occurrences, keyed by (kind, name), so
- * inv_multi_arm_definition_count can look up a symbol's arm count in
- * O(log n + matches) instead of rescanning every occurrence for every
- * function symbol -- the scan is O(symbols * occurrences) otherwise. */
-struct inv_arm_key { char kind; const char *name; };
+ * inv_multi_arm_definition_count and inv_derive_definition_arms can look up a
+ * symbol's arms in O(log n + matches) instead of rescanning every occurrence. */
+struct inv_arm_key {
+    char kind;
+    const char *name;
+    const struct inv_symbol_occurrence *occ;
+};
 
 static int inv_arm_key_cmp(const void *a, const void *b)
 {
     const struct inv_arm_key *x = a, *y = b;
     if (x->kind != y->kind) return (x->kind > y->kind) - (x->kind < y->kind);
-    return strcmp(x->name, y->name);
+    int c = strcmp(x->name, y->name);
+    if (c) return c;
+    return (x->occ > y->occ) - (x->occ < y->occ);
 }
 
 /* qsort's base is declared nonnull; sorting 0 or 1 entries is a no-op. */
@@ -412,8 +422,9 @@ static void inv_cap_scratch_index(const struct inv_scan *scan,
         if (inv_occurrence_is_baselined_arm(scan, &scan->occurrences[i])) {
             s->arm_keys[s->arm_key_count].kind =
                 scan->occurrences[i].symbol.kind;
-            s->arm_keys[s->arm_key_count++].name =
+            s->arm_keys[s->arm_key_count].name =
                 scan->occurrences[i].symbol.name;
+            s->arm_keys[s->arm_key_count++].occ = &scan->occurrences[i];
         }
     inv_def_order_sort(s->defs, s->def_count);
     inv_body_name_order_sort(s->bodies, scan->body_count);
@@ -1069,13 +1080,13 @@ static bool inv_derive_definition_arms(const struct inv_scan *scan,
             const struct ci_inventory_symbol *symbol = &report->symbols[i];
             if (!symbol->multi_arm_definition) continue;
             int found = 0;
-            for (int oi = 0; oi < scan->occurrence_count; oi++) {
+            int at = inv_arm_key_lower(index->arm_keys, index->arm_key_count,
+                                       symbol->kind, symbol->name);
+            for (; at < index->arm_key_count &&
+                   index->arm_keys[at].kind == symbol->kind &&
+                   strcmp(index->arm_keys[at].name, symbol->name) == 0; at++) {
                 const struct inv_symbol_occurrence *occ =
-                    &scan->occurrences[oi];
-                if (occ->symbol.kind != symbol->kind ||
-                    strcmp(occ->symbol.name, symbol->name) != 0 ||
-                    !inv_occurrence_is_baselined_arm(scan, occ))
-                    continue;
+                    index->arm_keys[at].occ;
                 const struct inv_body *body =
                     inv_body_for_occurrence(scan, index, occ);
                 if (!inv_definition_arm_push(report, cap, symbol, occ, body))

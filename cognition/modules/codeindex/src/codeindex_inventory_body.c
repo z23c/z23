@@ -183,8 +183,9 @@ static char *inv_clean_source(const char *src, size_t len)
     return out;
 }
 
-static bool inv_keyword(const char *token)
+static bool inv_keyword(const char *token, size_t len)
 {
+    if (len < 2 || len > 8) return false;
     static const char *const words[] = {
         "if", "else", "for", "while", "do", "switch", "case", "default",
         "return", "break", "continue", "goto", "sizeof", "alignof",
@@ -198,12 +199,43 @@ static bool inv_keyword(const char *token)
     return false;
 }
 
-static void inv_hash_token(struct sha3_256_ctx *sha, const char *token,
-                           size_t len)
+struct inv_sha_buf {
+    struct sha3_256_ctx ctx;
+    unsigned char buf[512];
+    size_t used;
+};
+
+static void inv_sha_buf_init(struct inv_sha_buf *b, const char *domain,
+                             size_t domain_size)
 {
-    sha3_256_write(sha, (const unsigned char *)token, len);
+    sha3_256_init(&b->ctx);
+    b->used = 0;
+    sha3_256_write(&b->ctx, (const unsigned char *)domain, domain_size);
     static const unsigned char sep = 0;
-    sha3_256_write(sha, &sep, 1);
+    sha3_256_write(&b->ctx, &sep, 1);
+}
+
+static void inv_sha_buf_write(struct inv_sha_buf *b, const char *data,
+                              size_t len)
+{
+    if (len > sizeof(b->buf) - b->used) {
+        if (b->used) {
+            sha3_256_write(&b->ctx, b->buf, b->used);
+            b->used = 0;
+        }
+        if (len >= sizeof(b->buf)) {
+            sha3_256_write(&b->ctx, (const unsigned char *)data, len);
+            return;
+        }
+    }
+    memcpy(b->buf + b->used, data, len);
+    b->used += len;
+}
+
+static void inv_sha_buf_finish(struct inv_sha_buf *b, uint8_t out[32])
+{
+    if (b->used) sha3_256_write(&b->ctx, b->buf, b->used);
+    sha3_256_finalize(&b->ctx, out);
 }
 
 static size_t inv_literal_end(const char *src, size_t len, size_t start,
@@ -240,12 +272,13 @@ static bool inv_constant_tokens(char tokens[64][32], int count,
     return true;
 }
 
-/* One normalized token: its exact text, its shape label, the exact byte
- * count of the text and the index of the byte that follows the token. */
+/* One normalized token: its exact text, its shape label, their byte counts,
+ * and the index of the byte that follows the token. */
 struct inv_fp_token {
     char exact[160];
     char shape[32];
     size_t exact_len;
+    size_t shape_len;
     size_t next;
 };
 
@@ -258,13 +291,21 @@ static void inv_token_text(struct inv_fp_token *t, const char *from, size_t len)
     t->exact_len = len;
 }
 
+static void inv_token_shape(struct inv_fp_token *t, const char *from, size_t len)
+{
+    if (len >= sizeof(t->shape)) len = sizeof(t->shape) - 1;
+    memcpy(t->shape, from, len);
+    t->shape[len] = '\0';
+    t->shape_len = len;
+}
+
 static void inv_literal_token(struct inv_fp_token *t, const char *src,
                               size_t end, size_t i, char c)
 {
     char quote = c == '@' ? '"' : '\'';
     t->next = inv_literal_end(src, end, i, quote);
     inv_token_text(t, src + i, t->next - i);
-    inv_cpy(t->shape, sizeof(t->shape), c == '@' ? "STR" : "CHR");
+    inv_token_shape(t, c == '@' ? "STR" : "CHR", 3);
 }
 
 /* True when the identifier at i follows `.` or `->` within [start, i). */
@@ -278,11 +319,14 @@ static bool inv_member_before(const char *clean, size_t start, size_t i)
 
 /* Shape label of a non-keyword identifier at i that ends at `next`. */
 static const char *inv_ident_shape(const char *clean, size_t start,
-                                   size_t end, size_t i, size_t next)
+                                   size_t end, size_t i, size_t next,
+                                   size_t *out_len)
 {
     size_t look = inv_skip_space(clean, next, end);
-    if (look < end && clean[look] == '(') return "CALL";
-    return inv_member_before(clean, start, i) ? "MEMBER" : "ID";
+    if (look < end && clean[look] == '(') { *out_len = 4; return "CALL"; }
+    if (inv_member_before(clean, start, i)) { *out_len = 6; return "MEMBER"; }
+    *out_len = 2;
+    return "ID";
 }
 
 static void inv_ident_token(struct inv_fp_token *t, const char *clean,
@@ -292,11 +336,13 @@ static void inv_ident_token(struct inv_fp_token *t, const char *clean,
     while (next < end && inv_ident_char((unsigned char)clean[next])) next++;
     t->next = next;
     inv_token_text(t, clean + i, next - i);
-    if (inv_keyword(t->exact))
-        inv_cpy(t->shape, sizeof(t->shape), t->exact);
-    else
-        inv_cpy(t->shape, sizeof(t->shape),
-                inv_ident_shape(clean, start, end, i, next));
+    if (inv_keyword(t->exact, t->exact_len)) {
+        inv_token_shape(t, t->exact, t->exact_len);
+    } else {
+        size_t slen = 0;
+        const char *sh = inv_ident_shape(clean, start, end, i, next, &slen);
+        inv_token_shape(t, sh, slen);
+    }
 }
 
 static void inv_number_token(struct inv_fp_token *t, const char *clean,
@@ -308,12 +354,13 @@ static void inv_number_token(struct inv_fp_token *t, const char *clean,
             clean[next] == '\'' || clean[next] == '_')) next++;
     t->next = next;
     inv_token_text(t, clean + i, next - i);
-    inv_cpy(t->shape, sizeof(t->shape), "NUM");
+    inv_token_shape(t, "NUM", 3);
 }
 
 /* True when `a` and `b` form one of the two-byte operators. */
 static bool inv_is_pair_op(char a, char b)
 {
+    if (b != '=' && b != a && !(a == '-' && b == '>')) return false;
     static const char *const pairs[] = {
         "==", "!=", "<=", ">=", "++", "--", "->", "&&", "||",
         "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
@@ -338,7 +385,7 @@ static void inv_punct_token(struct inv_fp_token *t, const char *clean,
         t->exact_len = 2;
         t->next++;
     }
-    inv_cpy(t->shape, sizeof(t->shape), t->exact);
+    inv_token_shape(t, t->exact, t->exact_len);
 }
 
 /* Classifies the non-space token that starts at clean[i]. */
@@ -357,12 +404,11 @@ static void inv_body_fingerprints(const char *src, const char *clean,
                                   size_t start, size_t end,
                                   struct inv_body *body)
 {
-    struct sha3_256_ctx exact, shape;
+    struct inv_sha_buf exact, shape;
     static const char exact_domain[] = "zcl.code_body.normalized.v1";
     static const char shape_domain[] = "zcl.code_body.alpha_shape.v1";
-    sha3_256_init(&exact); sha3_256_init(&shape);
-    inv_hash_token(&exact, exact_domain, sizeof(exact_domain));
-    inv_hash_token(&shape, shape_domain, sizeof(shape_domain));
+    inv_sha_buf_init(&exact, exact_domain, sizeof(exact_domain));
+    inv_sha_buf_init(&shape, shape_domain, sizeof(shape_domain));
     char small[64][32];
     int small_count = 0;
     int tokens = 0;
@@ -373,16 +419,14 @@ static void inv_body_fingerprints(const char *src, const char *clean,
         inv_next_token(&tok, src, clean, start, end, i);
         /* Token builders terminate both buffers; include that separator
          * in the write without changing the fingerprint byte stream. */
-        sha3_256_write(&exact, (const unsigned char *)tok.exact,
-                       tok.exact_len + 1);
-        sha3_256_write(&shape, (const unsigned char *)tok.shape,
-                       strlen(tok.shape) + 1);
+        inv_sha_buf_write(&exact, tok.exact, tok.exact_len + 1);
+        inv_sha_buf_write(&shape, tok.shape, tok.shape_len + 1);
         if (small_count < 64) inv_cpy(small[small_count++], 32, tok.exact);
         tokens++;
         i = tok.next;
     }
-    sha3_256_finalize(&exact, body->exact_sha3);
-    sha3_256_finalize(&shape, body->shape_sha3);
+    inv_sha_buf_finish(&exact, body->exact_sha3);
+    inv_sha_buf_finish(&shape, body->shape_sha3);
     body->token_count = tokens;
     body->constant_return = tokens == small_count &&
         inv_constant_tokens(small, small_count, body->constant_value);

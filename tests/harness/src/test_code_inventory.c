@@ -1419,6 +1419,98 @@ static void ci_arm_index_checks(void)
     if (!ci_failures) TEST_DISCARD(system("rm -rf " CI_ARM_FIX));
 }
 
+#define CI_PAR_FIX "test-tmp/code-inventory-parallel-fixture"
+enum { CI_PAR_UNITS = 140 };
+
+static bool ci_parallel_fixture_write_unit(int i)
+{
+    char hpath[256], cpath[256], hbody[256], cbody[2048];
+    int hn = snprintf(hpath, sizeof(hpath),
+                      CI_PAR_FIX "/platform/modules/par/include/par/u%03d.h", i);
+    int cn = snprintf(cpath, sizeof(cpath),
+                      CI_PAR_FIX "/platform/modules/par/src/u%03d.c", i);
+    int hbn = snprintf(hbody, sizeof(hbody),
+                       "/* purpose: unit %03d */\nint par_fn_%03d(int x);\n", i, i);
+    int cbn = snprintf(cbody, sizeof(cbody),
+                       "#include \"par/u%03d.h\"\n"
+                       "#include \"u%03d.h\"\n"
+                       "static int par_local(int x) { return x + %d; }\n"
+                       "int par_fn_%03d(int x) {\n"
+                       "    int s = par_local(x) + par_local(x) + par_local(x) + par_local(x);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    s += par_local(s) + par_local(s) + par_local(s) + par_local(s);\n"
+                       "    return s;\n}\n",
+                       i, (i + 1) % CI_PAR_UNITS, i, i);
+    return hn > 0 && (size_t)hn < sizeof(hpath) &&
+           cn > 0 && (size_t)cn < sizeof(cpath) &&
+           hbn > 0 && (size_t)hbn < sizeof(hbody) &&
+           cbn > 0 && (size_t)cbn < sizeof(cbody) &&
+           ci_write(hpath, hbody) && ci_write(cpath, cbody);
+}
+
+static bool ci_parallel_fixture(void)
+{
+    if (system("rm -rf " CI_PAR_FIX " && mkdir -p "
+        CI_PAR_FIX "/platform/modules/par/include/par "
+        CI_PAR_FIX "/platform/modules/par/src "
+        CI_PAR_FIX "/tests/harness/src "
+        CI_PAR_FIX "/tools/dev " CI_PAR_FIX "/tools/lint") != 0)
+        return false;
+    for (int i = 0; i < CI_PAR_UNITS; i++)
+        if (!ci_parallel_fixture_write_unit(i)) return false;
+    return ci_write(CI_PAR_FIX "/tests/harness/src/test_par_root.c",
+        "#include \"par/u000.h\"\n"
+        "int test_par_root(void) { return par_fn_000(1); }\n") &&
+        ci_write(CI_PAR_FIX "/tools/dev/test_group_catalog.def",
+        "ZCL_TEST_GROUP(par_root)\n") &&
+        ci_write(CI_PAR_FIX "/tools/lint/arm_symbol_single_baseline.txt",
+        "# z23-generated-artifact: zcl.generated_artifact.v1\n"
+        "# artifact-id: zcl.arm_symbol_single_baseline.v1\n"
+        "# asserts: multi_arm_definition(path,symbol)\n"
+        "# generated-by: build/bin/z23-lint check-arm-symbol-single\n"
+        "# regenerate: ZCL_LINT_MODE=UPDATE build/bin/z23-lint check-arm-symbol-single\n");
+}
+
+static void ci_parallel_wave_determinism(void)
+{
+    CI_ASSERT(ci_parallel_fixture());
+    struct ci_inventory_report *a = codeindex_inventory_analyze(CI_PAR_FIX);
+    ci_include_work_once();
+    struct ci_inventory_report *b = codeindex_inventory_analyze(CI_PAR_FIX);
+    ci_include_work_once();
+    CI_ASSERT(a != NULL && b != NULL);
+    if (a && b) {
+        CI_ASSERT(a->capability_count == CI_PAR_UNITS);
+        CI_ASSERT(a->files_scanned == CI_PAR_UNITS * 2 + 1);
+        CI_ASSERT(a->registered_test_roots_found == 1);
+        CI_ASSERT(memcmp(a->source_root_sha3, b->source_root_sha3, 32) == 0);
+        const struct ci_inventory_capability *u0 = ci_cap(
+            a, "platform/modules/par/include/par/u000.h");
+        const struct ci_inventory_symbol *fn0 = ci_symbol(a, u0, "par_fn_000");
+        CI_ASSERT(u0 && u0->production_use_files == 2 && u0->test_use_files == 1);
+        CI_ASSERT(fn0 && fn0->test_evidence == CI_INVENTORY_TEST_REGISTERED_REACHABLE);
+        char *ra = ci_render(a), *rb = ci_render(b);
+        CI_ASSERT(ra && rb && strcmp(ra, rb) == 0);
+        free(ra);
+        free(rb);
+    }
+    codeindex_inventory_free(a);
+    codeindex_inventory_free(b);
+    if (!ci_failures) TEST_DISCARD(system("rm -rf " CI_PAR_FIX));
+}
+
 int test_code_inventory(void)
 {
     ci_failures = 0;
@@ -1492,6 +1584,7 @@ int test_code_inventory(void)
     codeindex_inventory_free(changed);
     codeindex_inventory_free(first);
     ci_include_resolution_lifetime();
+    ci_parallel_wave_determinism();
     if (!ci_failures)  TEST_DISCARD(system("rm -rf " CI_FIX));
     printf("  code_inventory: %s\n", ci_failures ? "FAIL" : "PASS");
     return ci_failures ? 1 : 0;
