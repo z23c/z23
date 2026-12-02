@@ -73,6 +73,7 @@ void json_set_null(struct json_value *v);
 void json_set_bool(struct json_value *v, bool b);
 void json_set_int(struct json_value *v, int64_t i);
 void json_set_real(struct json_value *v, double d);
+void json_set_fixed8(struct json_value *v, int64_t scaled);
 void json_set_str(struct json_value *v, const char *s);
 void json_set_array(struct json_value *v);
 void json_set_object(struct json_value *v);
@@ -104,6 +105,7 @@ size_t json_size(const struct json_value *v);
 bool json_empty(const struct json_value *v);
 
 const struct json_value *json_get(const struct json_value *obj, const char *key);
+struct json_value *json_get_mut(struct json_value *obj, const char *key);
 const struct json_value *json_at(const struct json_value *v, size_t index);
 
 bool json_is_null(const struct json_value *v);

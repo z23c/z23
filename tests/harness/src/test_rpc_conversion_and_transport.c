@@ -8,6 +8,7 @@
  * sibling's fixtures stay private to its own scenarios. */
 
 #include "test/test_core.h"
+#include <inttypes.h>
 #include "base/hex.h"
 #include "services/ironwood_checked_wire.h"
 #include "keys/key.h"
@@ -814,12 +815,40 @@ static bool rpc_sapling_fields(const struct json_value *json, const struct trans
         rpc_json_int_is(balance, tx->value_balance) : !spends && !outputs && !balance;
 }
 
+static bool rpc_output_fields(const struct json_value *json, const struct transaction *tx)
+{
+    const struct json_value *outputs = json_get(json, "vout");
+    if (json_size(outputs) != tx->num_vout) return false;
+    for (size_t i = 0; i < tx->num_vout; i++) {
+        const struct json_value *row = json_at(outputs, i);
+        const struct json_value *value = json_get(row, "value");
+        if (!value || value->type != JSON_REAL || !value->has_fixed8 ||
+            value->fixed8 != tx->vout[i].value ||
+            !rpc_json_int_is(json_get(row, "valueZat"), tx->vout[i].value)) return false;
+    }
+    return true;
+}
+
+static bool rpc_wire_fields(const struct json_value *json, const struct transaction *tx)
+{
+    const struct json_value *flag = json_get(json, "overwintered");
+    const struct json_value *group = json_get(json, "versiongroupid");
+    if (!flag || flag->type != JSON_BOOL || flag->val.b != tx->overwintered ||
+        !rpc_json_int_is(json_get(json, "size"), (int64_t)(strlen(json_get_str(json_get(json, "hex"))) / 2)))
+        return false;
+    if (!tx->overwintered) return !group;
+    char expected[9];
+    snprintf(expected, sizeof(expected), "%08" PRIx32, tx->version_group_id);
+    return !strcmp(json_get_str(group), expected);
+}
+
 static bool rpc_expiry_fields(const struct json_value *json, const struct transaction *tx)
 {
     const struct json_value *expiry = json_get(json, "expiryheight");
     bool present = tx->overwintered &&
         (tx->version == OVERWINTER_TX_VERSION || tx->version == SAPLING_TX_VERSION);
-    return present ? rpc_json_int_is(expiry, (int64_t)tx->expiry_height) : !expiry;
+    return (present ? rpc_json_int_is(expiry, (int64_t)tx->expiry_height) : !expiry) &&
+           rpc_output_fields(json, tx) && rpc_wire_fields(json, tx);
 }
 
 static bool rpc_sapling_decode_case(const struct transaction *tx, bool present)
@@ -897,8 +926,8 @@ static bool rpc_sapling_write_failures(const struct transaction *tx)
     json_set_str(&arg, hex);
     bool ok = cmd && length > 0 && length < sizeof hex && json_push_back(&params, &arg);
     /* With no transparent inputs or outputs, tx_to_json writes six keys
-     * before the expiry and three Sapling keys. Fail each added write in turn. */
-    for (unsigned n = 7; ok && n <= 11; n++) {
+     * before size, Overwinter metadata, expiry and Sapling balances. */
+    for (unsigned n = 7; ok && n <= 14; n++) {
         struct json_value result = {0};
         zcl_alloc_fault_fail_nth("json_push_kv_key", n);
         bool accepted = cmd->actor(&params, false, &result);

@@ -9,6 +9,7 @@
 #include "models/tx_index.h"
 #include "services/txindex_projection_service.h"
 #include "services/research_rules_tip.h"
+#include <inttypes.h>
 
 struct rawtx_context g_rawtx_ctx = {0};
 
@@ -272,11 +273,40 @@ static bool rpc_getrawtransaction_find_in_coin_block(struct rawtx_context *ctx,
     return found;
 }
 
+static bool rpc_tx_output_amounts(const struct transaction *tx, struct json_value *entry)
+{
+    const struct json_value *outputs = json_get(entry, "vout");
+    if (!outputs || outputs->type != JSON_ARR || json_size(outputs) != tx->num_vout) return false;
+    for (size_t i = 0; i < tx->num_vout; i++) {
+        struct json_value *row = &outputs->children[i];
+        struct json_value *value = json_get_mut(row, "value");
+        if (!value) return false;
+        json_set_fixed8(value, tx->vout[i].value);
+        if (!json_push_kv_int(row, "valueZat", tx->vout[i].value)) return false;
+    }
+    return true;
+}
+
+static bool rpc_tx_wire_fields(const struct transaction *tx, struct json_value *entry)
+{
+    const char *wire = json_get_str(json_get(entry, "hex"));
+    size_t length = strlen(wire);
+    if (!length || length % 2 || !json_push_kv_int(entry, "size", (int64_t)(length / 2)) ||
+        !json_push_kv_bool(entry, "overwintered", tx->overwintered)) return false;
+    if (tx->overwintered) {
+        char group[9];
+        snprintf(group, sizeof(group), "%08" PRIx32, tx->version_group_id);
+        if (!json_push_kv_str(entry, "versiongroupid", group)) return false;
+    }
+    return rpc_tx_output_amounts(tx, entry);
+}
+
 /* Public v4 Sapling amounts are signed zatoshis; omit absent bundles. */
 static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *block,
                            struct json_value *result)
 {
     tx_to_json(tx, block, result);
+    if (!rpc_tx_wire_fields(tx, result)) return false;
     if (tx->overwintered && (tx->version == OVERWINTER_TX_VERSION ||
                             tx->version == SAPLING_TX_VERSION) &&
         !json_push_kv_int(result, "expiryheight", (int64_t)tx->expiry_height))

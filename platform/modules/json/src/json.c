@@ -307,9 +307,16 @@ bool json_push_kv_int(struct json_value *obj, const char *key, int64_t i)
 
 bool json_push_kv_fixed8(struct json_value *obj, const char *key, int64_t scaled)
 {
-    const struct json_value number = { .type = JSON_REAL, .has_fixed8 = true,
-        .val.d = (double)scaled / 100000000.0, .fixed8 = scaled };
+    struct json_value number = {0};
+    json_set_fixed8(&number, scaled);
     return json_push_kv(obj, key, &number);
+}
+
+void json_set_fixed8(struct json_value *v, int64_t scaled)
+{
+    json_set_real(v, (double)scaled / 100000000.0);
+    v->has_fixed8 = true;
+    v->fixed8 = scaled;
 }
 
 bool json_push_kv_real(struct json_value *obj, const char *key, double d)
@@ -342,13 +349,23 @@ bool json_empty(const struct json_value *v)
     return !v || v->num_children == 0;
 }
 
-const struct json_value *json_get(const struct json_value *obj, const char *key)
+static struct json_value *json_member(const struct json_value *obj, const char *key)
 {
     if (!obj || !key || obj->type != JSON_OBJ) return NULL;
     for (size_t i = 0; i < obj->num_children; i++)
         if (obj->keys[i] && strcmp(obj->keys[i], key) == 0)
             return &obj->children[i];
     return NULL;
+}
+
+const struct json_value *json_get(const struct json_value *obj, const char *key)
+{
+    return json_member(obj, key);
+}
+
+struct json_value *json_get_mut(struct json_value *obj, const char *key)
+{
+    return json_member(obj, key);
 }
 
 const struct json_value *json_at(const struct json_value *v, size_t index)
