@@ -2607,17 +2607,69 @@ static void test_receive_refuses(void)
     if (!bal) return;
     CHECK("offline receive address stays hidden", zw_receive_address(&m) == NULL);
     m.conn = ZW_CONN_ONLINE;
+    CHECK("the wallet waits for its chain before sharing an address", !zw_receive_address(&m));
+    m.have_chain = true;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "main");
     CHECK("online receive address is the stored sapling",
           bal && zw_receive_address(&m) == bal->rows[0].addr &&
           zw_addr_check(bal->rows[0].addr) == ZW_AT_SAPLING);
     snprintf(m.rcv.fresh_z, sizeof(m.rcv.fresh_z), "%s", SEND_Z0);
     CHECK("a freshly issued address is the one to share",
           zw_receive_address(&m) == m.rcv.fresh_z);
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "test");
+    CHECK("testnet hides both issued and funded mainnet addresses", !zw_receive_address(&m));
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "main");
     m.rcv.fresh_z[0] = '\0';
     snprintf(bal->rows[0].addr, sizeof(bal->rows[0].addr), "%s", SEND_T1);
     bal->rows[0].kind = ZW_ADDR_PUBLIC;
     CHECK("a public address is not a receive address", zw_receive_address(&m) == NULL);
     zw_model_free(&m);
+}
+
+static void test_receive_unfunded(void)
+{
+    struct node n;
+    bool ready = node_start(&n, NULL, "receive_unfunded");
+    CHECK("unfunded address fixture starts", ready);
+    if (!ready) { node_stop(&n); return; }
+    struct zw_model m;
+    struct zw_result r = {0};
+    zw_model_init(&m, ZW_PROFILE_Z23);
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":1}");
+    (void)zw_query_run(n.rpc, ZW_Q_CHAIN, &r);
+    (void)zw_model_apply(&m, &r);
+    write_file(n.dir, "z_listaddresses.json",
+               "[\"zregtestsapling19s49yhtrvew3m448t42ygurg9kwqju46hx89t5acdydt5pjnggpfa2vhhw44tnytkdx72zg4t0h\","
+               "\"" SEND_T1 "\",\"" SEND_Z1 "\"]");
+    m.testnet = true;
+    (void)zw_query_run(n.rpc, ZW_Q_RECEIVE, &r);
+    r.testnet = true;
+    CHECK("the observed main chain selects the receive prefix even if the locator flags testnet",
+          r.err == ZW_OK && zw_model_apply(&m, &r) && zw_receive_address(&m));
+    m.testnet = false;
+    CHECK("a wallet-owned Sapling address can receive without unspent notes",
+          !m.bal && zw_receive_address(&m) && !strcmp(zw_receive_address(&m), SEND_Z1));
+    write_file(n.dir, "z_listaddresses.json", "[]");
+    (void)zw_query_run(n.rpc, ZW_Q_RECEIVE, &r);
+    r.port++;
+    CHECK("a different endpoint cannot replace the displayed address",
+          !zw_model_apply(&m, &r) && zw_receive_address(&m));
+    r.port--;
+    CHECK("a successful empty lookup clears the old address",
+          zw_model_apply(&m, &r) && !zw_receive_address(&m) && !m.rcv.lookup_failed);
+    write_file(n.dir, "z_listaddresses.json", "{}");
+    CHECK("a malformed listing reports an unavailable lookup",
+          zw_query_run(n.rpc, ZW_Q_RECEIVE, &r) == ZW_ERR_BAD_REPLY &&
+          zw_model_apply(&m, &r) && m.rcv.lookup_failed && m.conn == ZW_CONN_ONLINE);
+    write_file(n.dir, "z_listaddresses.json", "[\"" SEND_Z1 "\"]");
+    (void)zw_query_run(n.rpc, ZW_Q_RECEIVE, &r);
+    (void)zw_model_apply(&m, &r);
+    (void)zw_query_run(n.rpc, ZW_Q_CHAIN, &r);
+    r.port++;
+    CHECK("a normal endpoint handover retires the previous wallet's receive address",
+          zw_model_apply(&m, &r) && !m.rcv.lookup_done && !zw_receive_address(&m));
+    zw_model_free(&m);
+    node_stop(&n);
 }
 
 static bool receive_copied(struct scene *s, const char *want)
@@ -2712,6 +2764,8 @@ static void test_receive_screen(void)
     zw_model_init(&s.m, ZW_PROFILE_Z23);
     s.m.conn = ZW_CONN_ONLINE;
     s.m.bal = receive_row(SEND_T1, ZW_ADDR_PUBLIC);
+    s.m.have_chain = true;
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
     if (s.m.bal) {
         s.m.bal->n = 2;
         snprintf(s.m.bal->rows[1].addr, sizeof(s.m.bal->rows[1].addr), "%s", SEND_Z1);
@@ -2738,6 +2792,7 @@ int test_z23wallet(void)
     test_ironwood_connection_banners();
     test_reported_network_banner();
     test_receive_refuses();
+    test_receive_unfunded();
     test_receive_network_switch();
     test_receive_screen();
     test_bench_host_memory();

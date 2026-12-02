@@ -3,15 +3,14 @@
  * holds so another person can pay it. Does not create an address, open a
  * socket, or draw a code. */
 #include "zw.h"
-#include "zw_send.h"
 
-static const char *listed_sapling(const struct zw_balances *list)
+static const char *listed_sapling(const struct zw_balances *list, int network)
 {
     if (!list) return NULL;
     for (size_t i = 0; i < list->n; i++) {
         const char *addr = list->rows[i].addr;
         if (list->rows[i].kind == ZW_ADDR_SAPLING &&
-            zw_addr_check(addr) == ZW_AT_SAPLING)
+            zw_receive_address_index(addr) == network)
             return addr;
     }
     return NULL;
@@ -20,10 +19,14 @@ static const char *listed_sapling(const struct zw_balances *list)
 const char *zw_receive_address(const struct zw_model *m)
 {
     const char *listed;
-    if (!m || m->conn != ZW_CONN_ONLINE || zw_ironwood_network_name(m)) return NULL;
-    if (zw_addr_check(m->rcv.fresh_z) == ZW_AT_SAPLING) return m->rcv.fresh_z;
-    listed = listed_sapling(m->rcv.list);
-    return listed ? listed : listed_sapling(m->bal);
+    if (!m || m->conn != ZW_CONN_ONLINE) return NULL;
+    int network = zw_receive_chain_index(m);
+    if (network < 0) return NULL;
+    if (zw_receive_address_index(m->rcv.fresh_z) == network) return m->rcv.fresh_z;
+    listed = listed_sapling(m->rcv.list, network);
+    if (!listed) listed = listed_sapling(m->bal, network);
+    if (listed) return listed;
+    return zw_receive_address_index(m->rcv.listed_z) == network ? m->rcv.listed_z : NULL;
 }
 
 static const char *receive_note(const struct zw_model *m, const char *addr)
@@ -34,7 +37,9 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
         return "Connect to your node to see a receive address.";
     if (zw_ironwood_network_name(m))
         return "An Ironwood private receive address is unavailable in this wallet.";
-    if (!m->bal && !m->rcv.list && m->rcv.fresh_z[0] == '\0')
+    if (zw_receive_chain_index(m) < 0) return "Waiting for a supported wallet network.";
+    if (m->rcv.lookup_failed) return "Could not look up your private receive address.";
+    if (!m->rcv.lookup_done)
         return "Looking up your receive address.";
     return "This wallet has no private receive address yet.";
 }

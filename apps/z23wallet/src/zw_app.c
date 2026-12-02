@@ -237,6 +237,8 @@ static void poll_tick(struct app *a)
 
 static void invalidate_spend_snapshot(struct app *a)
 {
+    a->model.rcv.listed_z[0] = '\0';
+    a->model.rcv.lookup_done = a->model.rcv.lookup_failed = false;
     a->bench_wallet_fresh = false;
     free(a->model.rcv.list);
     a->model.rcv.list = NULL;

@@ -380,6 +380,7 @@ enum zw_err zw_query_run(struct zw_rpc *r, enum zw_query q, struct zw_result *ou
     case ZW_Q_BALANCES: e = balances_query(r, out); break;
     case ZW_Q_INFO: e = info_query(r, out); break;
     case ZW_Q_ACTIVITY: e = zw_q_activity_run(r, out); break;
+    case ZW_Q_RECEIVE: e = zw_q_receive_run(r, out); break;
     default: e = wallet_query(r, out); break;
     }
     out->err = e;

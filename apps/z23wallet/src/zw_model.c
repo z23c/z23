@@ -35,6 +35,8 @@ void zw_model_free(struct zw_model *m)
  * reply of the stuck request is dropped instead of applied. */
 void zw_model_watchdog(struct zw_model *m, uint16_t port)
 {
+    m->rcv.listed_z[0] = '\0';
+    m->rcv.lookup_done = m->rcv.lookup_failed = false;
     if (m->conn == ZW_CONN_STARTING || m->conn == ZW_CONN_ONLINE) {
         m->conn = ZW_CONN_REFUSED;
         m->port = port;
@@ -137,10 +139,28 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
 }
 
 /* Activity owns the page state. Home owns the connection state. */
+static bool same_endpoint(const struct zw_model *m, const struct zw_result *r)
+{
+    return r->port == m->port && !strcmp(r->datadir, m->datadir) && r->profile == m->profile &&
+           r->testnet == m->testnet && r->regtest == m->regtest;
+}
+
+static bool apply_receive_result(struct zw_model *m, const struct zw_result *r)
+{
+    int network = zw_receive_chain_index(m);
+    if (!same_endpoint(m, r) || m->conn != ZW_CONN_ONLINE || network < 0) return false;
+    bool failed = r->err != ZW_OK;
+    const char *address = failed ? "" : r->receive_addresses[network];
+    bool changed = !m->rcv.lookup_done || m->rcv.lookup_failed != failed || strcmp(m->rcv.listed_z, address);
+    snprintf(m->rcv.listed_z, sizeof(m->rcv.listed_z), "%s", address);
+    m->rcv.lookup_done = true;
+    m->rcv.lookup_failed = failed;
+    return changed;
+}
+
 static bool apply_activity_result(struct zw_model *m, struct zw_result *r)
 {
-    if (r->port != m->port || strcmp(r->datadir, m->datadir) || r->profile != m->profile ||
-        r->testnet != m->testnet || r->regtest != m->regtest) {
+    if (!same_endpoint(m, r)) {
         zw_q_activity_done(r->generation);
         zw_q_activity_force();
         zw_result_release(r);
@@ -163,6 +183,8 @@ static bool node_changed(const struct zw_model *m, const struct zw_result *r)
 
 static void retire_network(struct zw_model *m)
 {
+    m->rcv.listed_z[0] = '\0';
+    m->rcv.lookup_done = m->rcv.lookup_failed = false;
     m->generation++;
     m->have_chain = m->have_net = m->have_wallet = m->have_info = false;
     m->wallet_cached = m->ever_synced = false;
@@ -185,6 +207,7 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
         return false;
     }
     if (r->kind == ZW_Q_ACTIVITY) return apply_activity_result(m, r);
+    if (r->kind == ZW_Q_RECEIVE) return apply_receive_result(m, r);
     struct zw_model before = *m;
     if (node_changed(m, r)) retire_network(m);
     bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;

@@ -192,7 +192,7 @@ bool zw_act_signed_amount(const struct json_value *v, int64_t *zat);
 bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
 
 /* ---- queries, worker, model ---- */
-enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_COUNT };
+enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_COUNT };
 
 struct zw_chain {
     int64_t blocks, headers, tiptime;
@@ -222,6 +222,7 @@ struct zw_balances {
 };
 enum zw_addr_kind zw_addr_kind_of(const char *addr);
 
+enum { ZW_RECEIVE_NETWORKS = 3 };
 struct zw_result {
     enum zw_query kind;
     uint32_t generation;
@@ -236,6 +237,7 @@ struct zw_result {
     struct zw_balances *bal; /* heap; ownership moves to the model on apply */
     struct zw_activity *act; /* heap; ownership moves to the model on apply (lane P3) */
     bool act_same;           /* the Activity fingerprint did not change: no rows sent */
+    char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
     struct zw_locate_report report;
     uint16_t port;
     bool testnet, regtest; /* testnet includes regtest for display */
@@ -276,6 +278,8 @@ struct zw_receive {
     bool fresh;               /* model.bal was accepted for the current node generation */
     bool creating;
     char fresh_z[100];
+    char listed_z[100];
+    bool lookup_done, lookup_failed;
 };
 
 struct zw_send; /* the Send page state (zw_send.h) */
@@ -384,6 +388,9 @@ bool zw_home_row_address(const struct zw_model *m, int64_t row, char *buf, size_
 /* Per-page query hooks; later lanes fill them. */
 void zw_q_send_poll(struct zw_worker *w, const struct zw_model *m);
 void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m);
+enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out);
+int zw_receive_chain_index(const struct zw_model *m);
+int zw_receive_address_index(const char *addr);
 void zw_q_activity_poll(struct zw_worker *w, const struct zw_model *m);
 /* Activity screen (lane P3): table source, popup menu, boxes, actions. */
 struct zw_act_effect { char copy[1200]; char msg[120]; bool dirty, open_send; };
