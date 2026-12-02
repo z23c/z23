@@ -37,6 +37,9 @@ extern "C" {
 /* Record the process argv once, at node-mode entry (engine/entry/main.c), so a later
  * re-exec can pass the identical command line. Idempotent; a NULL disarms. */
 void boot_self_respawn_set_argv(char **argv);
+#if defined(_WIN32)
+void boot_self_respawn_use_native_command_line(bool selected);
+#endif
 
 /* Record that the operator asked this process image to stop (SIGINT or
  * SIGTERM delivered to the process). Async-signal-safe: one lock-free atomic

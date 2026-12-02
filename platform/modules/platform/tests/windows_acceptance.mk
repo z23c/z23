@@ -201,7 +201,13 @@ ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS := \
 	platform/modules/base/src/result.c
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/platform/tests/datadir_privacy_windows_acceptance.c \
+	engine/entry/main_research.c \
+	platform/modules/platform/src/os_proc.c \
+	platform/modules/platform/src/os_proc_windows_relaunch.c \
 	platform/modules/util/src/util.c \
+	platform/modules/platform/src/directory_compat.c \
+	platform/modules/platform/src/directory_path_pin.c \
+	platform/modules/platform/src/directory_transaction.c \
 	platform/modules/platform/src/file_stream.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS) \
 	platform/modules/platform/src/private_directory.c \
@@ -209,7 +215,8 @@ ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/base/src/log_level.c
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_FLAGS := \
-	-ffunction-sections -fdata-sections
+	-Iengine/entry -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_LIBS := \
 	-Wl,--gc-sections -ladvapi32
 ZCL_WINDOWS_ACCEPTANCE_consensus_state_publication_cas_refusal_FLAGS := \

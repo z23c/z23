@@ -3,6 +3,7 @@
 #include "services/miner_signal_catalog_pin.h"
 #include "base/hex.h"
 #include "json/json.h"
+#include "platform/file_stream.h"
 #include "util/safe_alloc.h"
 #include <limits.h>
 #include <stdio.h>
@@ -94,7 +95,7 @@ struct zcl_result miner_signal_catalog_pin_select(
 
 static struct zcl_result pin_read(const char *path, char **out, size_t *out_len)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f = platform_file_stream_open_read(path);
     if (!f) return ZCL_ERR(-10, "Cannot open ballot catalog file");
     char *buf = zcl_malloc(BALLOT_MANIFEST_MAX_BYTES + 1u, "ballot catalog file");
     if (!buf) { fclose(f); return ZCL_ERR(-11, "Cannot allocate ballot catalog buffer"); }

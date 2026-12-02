@@ -767,6 +767,46 @@ static bool fixture_pin_child_paths(const wchar_t *root)
     return ok && MoveFileW(sub, moved) && RemoveDirectoryW(moved);
 }
 
+static bool fixture_created_config(struct platform_directory_transaction *dir, bool write)
+{
+    struct platform_directory_child config;
+    char bytes[4];
+    platform_directory_child_init(&config);
+    bool ok = write ? platform_directory_child_create(dir, "config", &config) &&
+                      platform_directory_child_write_exact(&config, "keep", sizeof(bytes), 0)
+                    : platform_directory_child_open(dir, "config", &config) &&
+                      platform_directory_child_read_exact(&config, bytes, sizeof(bytes), 0) &&
+                      !memcmp(bytes, "keep", sizeof(bytes));
+    platform_directory_child_close(&config);
+    return ok;
+}
+
+static bool fixture_child_creation_race(const char *parent)
+{
+    struct platform_directory_path_pin pin = {0};
+    struct platform_directory_transaction child, other, root;
+    platform_directory_transaction_init(&root);
+    platform_directory_transaction_init(&other);
+    platform_directory_transaction_init(&child);
+
+    bool ok = platform_directory_path_pin_parent(parent, &pin) &&
+        platform_directory_path_pin_child(&pin, "race", false, &child) == PLATFORM_DIRECTORY_MISSING &&
+        platform_directory_transaction_open(&root, parent) &&
+        platform_directory_transaction_create_child(&root, "race", &other) == PLATFORM_DIRECTORY_OK &&
+        fixture_created_config(&other, true) &&
+        platform_directory_path_pin_child(&pin, "race", true, &child) == PLATFORM_DIRECTORY_EXISTS &&
+        child.native == UINTPTR_MAX && fixture_created_config(&other, false) &&
+        platform_directory_transaction_empty_except(&other, "config");
+    bool removed = platform_directory_child_unlink(&other, "config", false);
+    platform_directory_transaction_close(&child);
+    platform_directory_transaction_close(&other);
+    removed = removed && platform_directory_transaction_open_child_namespace(&root, "race", false, &other) ==
+                         PLATFORM_DIRECTORY_OK && platform_directory_transaction_remove_retained(&other, 0);
+    platform_directory_transaction_close(&other);
+    platform_directory_transaction_close(&root);
+    platform_directory_path_pin_close(&pin);
+    return removed && ok;
+}
 static bool fixture_default_parent(const wchar_t *home, const wchar_t *root)
 {
     char parent[MAX_PATH * 3], leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u];
@@ -849,7 +889,8 @@ static bool fixture_path_pins(struct directory_fixture *f)
                  (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64()) <= 0 ||
         !WideCharToMultiByte(CP_UTF8, 0, root, -1, name, sizeof(name), NULL, NULL) ||
         !platform_private_directory_create(name)) return false;
-    bool ok = fixture_default_parent(home, root) && fixture_pin_child_paths(root) &&
+    bool ok = fixture_child_creation_race(name) &&
+        fixture_default_parent(home, root) && fixture_pin_child_paths(root) &&
         fixture_pin_refusals(root, home) && fixture_ancestor_delete_refused(root);
     return RemoveDirectoryW(root) && ok;
 }

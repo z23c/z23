@@ -25,7 +25,7 @@
 #include <stdatomic.h>
 #if defined(_WIN32)
 #include <windows.h>
-#include <shellapi.h>
+#include "platform/windows_path.h"
 #include <errno.h>
 #include <fcntl.h>   /* _O_RDONLY/_O_BINARY for os_proc_open_self_exe() */
 #include <io.h>      /* _open_osfhandle/_close, likewise */
@@ -701,9 +701,8 @@ enum os_proc_image_identity os_proc_self_exe_identity(void)
 }
 
 #if defined(_WIN32)
-static bool os_proc_windows_cmdline_has_token(const wchar_t *wide_token)
+static wchar_t **os_proc_windows_argv(int *argc)
 {
-    int argc = 0;
     /* Loading Shell32 eagerly prevents a low-integrity, UI-restricted worker
      * from reaching main. Load its parser only when needed, from System32. */
     HMODULE shell = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -717,12 +716,30 @@ static bool os_proc_windows_cmdline_has_token(const wchar_t *wide_token)
         if (shell) FreeLibrary(shell);
         fprintf(stderr, "os_proc: command-line parser unavailable win32=%lu\n",
                 (unsigned long)error);
-        return false;
+        return NULL;
     }
-    wchar_t **argv = parse(GetCommandLineW(), &argc);
+    wchar_t **argv = parse(GetCommandLineW(), argc);
     if (!argv)
         fprintf(stderr, "os_proc: command-line parsing failed win32=%lu\n",
                 (unsigned long)GetLastError());
+    FreeLibrary(shell);
+    return argv;
+}
+
+bool os_proc_windows_argument_utf8(int expected_argc, int index, char *out, size_t capacity)
+{
+    int argc = 0;
+    wchar_t **argv = os_proc_windows_argv(&argc);
+    bool ok = argv && argc == expected_argc && index >= 0 && index < argc &&
+              platform_windows_copy_utf8(argv[index], out, capacity);
+    if (argv) LocalFree(argv);
+    return ok;
+}
+
+static bool os_proc_windows_cmdline_has_token(const wchar_t *wide_token)
+{
+    int argc = 0;
+    wchar_t **argv = os_proc_windows_argv(&argc);
     bool found = false;
     for (int i = 0; argv && i < argc; i++) {
         if (wcscmp(argv[i], wide_token) == 0) {
@@ -732,7 +749,6 @@ static bool os_proc_windows_cmdline_has_token(const wchar_t *wide_token)
     }
     if (argv)
         LocalFree(argv);
-    FreeLibrary(shell);
     return found;
 }
 #endif

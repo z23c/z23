@@ -185,7 +185,9 @@ enum platform_directory_result platform_directory_path_pin_child(
     struct path_pin_state *s = pin ? pin->state : NULL;
     if (!path_child_request_valid(s, leaf, child)) return PLATFORM_DIRECTORY_INVALID;
     struct platform_directory_transaction parent = { .native = (uintptr_t)s->components[s->count - 1] };
-    enum platform_directory_result rc = platform_directory_transaction_open_child(&parent, leaf, create, child);
+    enum platform_directory_result rc = create
+        ? platform_directory_transaction_create_child(&parent, leaf, child)
+        : platform_directory_transaction_open_child(&parent, leaf, false, child);
     if (rc != PLATFORM_DIRECTORY_OK) return rc;
     HANDLE pinned = s->child ? s->child : path_pin_child_name(s->parent, leaf);
     if (pinned != INVALID_HANDLE_VALUE && path_child_bound(pinned, child) &&

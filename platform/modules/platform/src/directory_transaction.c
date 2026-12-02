@@ -222,6 +222,7 @@ static bool move_publication_durable(
 #ifndef FILE_OPEN
 #define FILE_OPEN 1u
 #define FILE_CREATE 2u
+#define FILE_OPEN_IF 3u
 #endif
 #ifndef FILE_NON_DIRECTORY_FILE
 #define FILE_NON_DIRECTORY_FILE 0x40u
@@ -463,7 +464,7 @@ bool platform_directory_transaction_flush(struct platform_directory_transaction 
 }
 static enum platform_directory_result directory_transaction_open_child_access(
     struct platform_directory_transaction *parent, const char *leaf,
-    bool create, struct platform_directory_transaction *child, bool namespace_rights)
+    ULONG disposition, struct platform_directory_transaction *child, bool namespace_rights)
 {
     nt_create_file_fn create_file = resolve_nt_create_file();
     wchar_t wide[260]; UNICODE_STRING name;
@@ -484,7 +485,7 @@ static enum platform_directory_result directory_transaction_open_child_access(
             (namespace_rights ? DELETE | FILE_LIST_DIRECTORY : 0),
         &attributes, &status, NULL, FILE_ATTRIBUTE_DIRECTORY,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        create ? 3u : FILE_OPEN,
+        disposition,
         FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT |
             FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     platform_private_acl_destroy(&acl);
@@ -499,11 +500,15 @@ static enum platform_directory_result directory_transaction_open_child_access(
 enum platform_directory_result platform_directory_transaction_open_child(
     struct platform_directory_transaction *parent, const char *leaf,
     bool create, struct platform_directory_transaction *child)
-{ return directory_transaction_open_child_access(parent, leaf, create, child, false); }
+{ return directory_transaction_open_child_access(parent, leaf, create ? FILE_OPEN_IF : FILE_OPEN, child, false); }
+enum platform_directory_result platform_directory_transaction_create_child(
+    struct platform_directory_transaction *parent, const char *leaf,
+    struct platform_directory_transaction *child)
+{ return directory_transaction_open_child_access(parent, leaf, FILE_CREATE, child, false); }
 enum platform_directory_result platform_directory_transaction_open_child_namespace(
     struct platform_directory_transaction *parent, const char *leaf,
     bool create, struct platform_directory_transaction *child)
-{ return directory_transaction_open_child_access(parent, leaf, create, child, true); }
+{ return directory_transaction_open_child_access(parent, leaf, create ? FILE_OPEN_IF : FILE_OPEN, child, true); }
 bool platform_directory_child_open(struct platform_directory_transaction *d,
                                    const char *leaf, struct platform_directory_child *f)
 { return child_open(d, leaf, FILE_OPEN, f); }
@@ -692,11 +697,8 @@ bool platform_directory_child_unlink(struct platform_directory_transaction *d,
     return result == PLATFORM_DIRECTORY_OK ||
            (missing_ok && result == PLATFORM_DIRECTORY_MISSING);
 }
-enum platform_directory_result platform_directory_child_unlink_result(
-    struct platform_directory_transaction *d, const char *leaf)
+static bool directory_child_mark_removed(struct platform_directory_child *f)
 {
-    struct platform_directory_child f; platform_directory_child_init(&f);
-    if (!platform_directory_child_open(d, leaf, &f)) return child_last_result;
     nt_set_information_file_fn set_info = resolve_nt_set_information_file();
     struct disposition_ex { ULONG flags; } disposition = {.flags = 1u | 2u};
     IO_STATUS_BLOCK status = {0};
@@ -705,9 +707,45 @@ enum platform_directory_result platform_directory_child_unlink_result(
      * the file delete-pending; on Windows another transient handle can then
      * keep the child visible after CloseHandle and make an immediately
      * following parent-directory removal fail with ERROR_DIR_NOT_EMPTY. */
-    bool ok = set_info && set_info(fh(&f), &status, &disposition,
+    return set_info && set_info(fh(f), &status, &disposition,
                                    sizeof(disposition),
                                    (FILE_INFORMATION_CLASS)64) >= 0;
+}
+
+bool platform_directory_child_remove_retained(struct platform_directory_transaction *d,
+                                             struct platform_directory_child *f)
+{
+    struct platform_directory_child_info info;
+    return platform_directory_child_info(f, &info) && info.current_user_only &&
+           info.link_count == 1 && move_source_bound(d, f, &info) == PLATFORM_DIRECTORY_OK &&
+           directory_child_mark_removed(f) && platform_directory_transaction_flush(d);
+}
+
+bool platform_directory_child_try_lock(struct platform_directory_child *child)
+{
+    OVERLAPPED range = {0};
+    return child && child->native != UINTPTR_MAX &&
+           LockFileEx(fh(child), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                      0, UINT32_MAX, UINT32_MAX, &range);
+}
+
+bool platform_directory_child_exact_name(const struct platform_directory_child *child)
+{
+    wchar_t path[32768], leaf[260];
+    UNICODE_STRING name;
+    if (!child || child->native == UINTPTR_MAX || !wide_leaf(child->leaf, leaf, &name)) return false;
+    DWORD n = GetFinalPathNameByHandleW(fh(child), path, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!n || n >= 32768) return false;
+    const wchar_t *separator = wcsrchr(path, L'\\');
+    return separator && !wcscmp(separator + 1, leaf);
+}
+
+enum platform_directory_result platform_directory_child_unlink_result(
+    struct platform_directory_transaction *d, const char *leaf)
+{
+    struct platform_directory_child f; platform_directory_child_init(&f);
+    if (!platform_directory_child_open(d, leaf, &f)) return child_last_result;
+    bool ok = directory_child_mark_removed(&f);
     platform_directory_child_close(&f);
     if (ok) ok = platform_directory_transaction_flush(d);
     return ok ? PLATFORM_DIRECTORY_OK : PLATFORM_DIRECTORY_IO;

@@ -1090,6 +1090,9 @@ static bool main_research_prepare(int argc, char ***args,
     }
     if (!main_research_scan(argc, argv, research) ||
         (research->profile && (!main_research_node_only(argc, argv) ||
+#if defined(_WIN32)
+         !main_research_native_datadir(argc, argv, research) ||
+#endif
          !main_research_path(argc, argv, research, path, capacity)))) {
         fprintf(stderr, "Invalid or unsafe testnet profile invocation.\n");
         return false;
@@ -1109,14 +1112,13 @@ static bool main_research_prepare(int argc, char ***args,
 }
 
 #include "config/boot_ballot_catalog.h"
-static bool main_research_bind(const struct main_research_selection *research,
+static bool main_research_bind(struct main_research_selection *research,
                                const char *path, int argc, char **argv)
 {
-    (void)path;
     if (is_cli_mode(argc, argv)) return true;
 #if defined(_WIN32)
     /* The parsed argument table bounds values independently of the argv scan. */
-    if (!main_research_parsed_dir_ok(research)) {
+    if (!main_research_parsed_dir_ok(research, path + 9)) {
         fprintf(stderr, "Research profile directory requires its selector.\n");
         return false;
     }
@@ -1130,18 +1132,16 @@ static bool main_research_bind(const struct main_research_selection *research,
     if (research->profile && !boot_ballot_catalog_consent_profile(research->profile)) {
         return false;
     }
-#if !defined(_WIN32)
     if (research->profile && research->profile->release &&
         strcmp(GetArg("-testballotcatalog", ""),
                research->profile->release->catalog_sha3_hex)) {
         fprintf(stderr, "FATAL: Ironwood testnet requires its selected ballot catalog\n");
         return false;
     }
-    if (research->profile && !main_research_identity(path + 9, research->profile)) {
+    if (research->profile && !main_research_bind_storage(path + 9, research)) {
         fprintf(stderr, "Research profile directory identity is missing or invalid.\n");
         return false;
     }
-#endif
     return true;
 }
 
@@ -1159,12 +1159,20 @@ static bool main_dispatch_reserved(int argc, char **argv, int *rc)
     return false;
 }
 
-int main(int argc, char **argv)
+static void main_read_node_config(int argc, char **argv, const struct main_research_selection *research)
+{
+    if (research->directory_missing) return;
+    char datadir[4096], path[4600];
+    (void)ArgvDataDir(argc, (const char *const *)argv, datadir, sizeof(datadir));
+    GetConfigFilePath(datadir, path, sizeof(path));
+    (void)ReadConfigFile(path);
+}
+
+static int main_run(int argc, char **argv, struct main_research_selection *research)
 {
     char **original_argv = argv;
-    struct main_research_selection research = {0};
     char research_arg[4106];
-    if (!main_research_prepare(argc, &argv, &research, research_arg, sizeof(research_arg)))
+    if (!main_research_prepare(argc, &argv, research, research_arg, sizeof(research_arg)))
         return 1;
     /* Reserved workers never fall through to device, node or config startup. */
     int rc = 0;
@@ -1189,17 +1197,8 @@ int main(int argc, char **argv)
      * invocation (`z23 zcode ... -datadir=DIR`) parses no flags at all and the
      * table would name the DEFAULT datadir — i.e. the operator's live node
      * rather than the instance they explicitly targeted. */
-    {
-        char conf_datadir[4096];
-        char conf_path[4600];
-        (void)ArgvDataDir(argc, (const char *const *)argv, conf_datadir,
-                          sizeof(conf_datadir));
-        GetConfigFilePath(conf_datadir, conf_path, sizeof(conf_path));
-        (void)ReadConfigFile(conf_path);
-        if (!main_research_bind(&research, research_arg, argc, argv)) {
-            return 1;
-        }
-    }
+    main_read_node_config(argc, argv, research);
+    if (!main_research_bind(research, research_arg, argc, argv)) return 1;
 
     apply_argv_loglevel();
 
@@ -1216,7 +1215,7 @@ int main(int argc, char **argv)
     main_init_node_context(&ctx, default_datadir, sizeof(default_datadir),
                            default_paramsdir, sizeof(default_paramsdir));
 
-    ctx.testnet_profile = research.profile;
+    ctx.testnet_profile = research->profile;
     bool show_metrics = true;
 
     /* Node-mode flag ladder lives in engine/composition/src/args.c. It fills ctx +
@@ -1286,6 +1285,9 @@ int main(int argc, char **argv)
      * shutdown exit point that calls it honors an armed request identically.
      * This must receive the REAL process argv — never a synthetic array. */
     boot_self_respawn_set_argv(original_argv);
+#if defined(_WIN32)
+    boot_self_respawn_use_native_command_line(ctx.testnet_profile != NULL);
+#endif
 
     int bootrc = main_check_boot_guards(&ctx);
     if (bootrc >= 0)
@@ -1319,4 +1321,14 @@ int main(int argc, char **argv)
     app_shutdown();
     boot_self_respawn_exec_or_return();
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    struct main_research_selection research = {0};
+    int result = main_run(argc, argv, &research);
+#if defined(_WIN32)
+    platform_directory_path_pin_close(&research.pin);
+#endif
+    return result;
 }

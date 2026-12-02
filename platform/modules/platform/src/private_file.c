@@ -33,6 +33,7 @@ static atomic_ulong g_pf_flush_events;
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "platform/windows_path.h"
 #include <sddl.h>
 #include "private_acl_internal.h"
 
@@ -81,14 +82,6 @@ static bool pf_wide(const char *utf8, wchar_t out[32768]) {
   }
   wmemcpy(out, plain, (size_t)n);
   return true;
-}
-
-static bool pf_utf8(const wchar_t *wide, char *out, size_t out_size) {
-  if (out_size > INT_MAX)
-    return false;
-  int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, out,
-                              (int)out_size, NULL, NULL);
-  return n > 0;
 }
 
 static PSECURITY_DESCRIPTOR pf_private_descriptor(void) {
@@ -552,12 +545,12 @@ static bool pf_parent_utf8_refused(const wchar_t *full, char *parent,
     if (length + 3 >= 32768)
       return true;
     wmemcpy(unc + 2, full + 8, length + 1);
-    if (!pf_utf8(unc, parent, ps))
+    if (!platform_windows_copy_utf8(unc, parent, ps))
       return true;
   } else {
     const wchar_t *canonical =
         wcsncmp(full, L"\\\\?\\", 4) == 0 ? full + 4 : full;
-    if (!pf_utf8(canonical, parent, ps))
+    if (!platform_windows_copy_utf8(canonical, parent, ps))
       return true;
   }
   return false;
@@ -598,7 +591,7 @@ bool platform_private_path_resolve(const char *path, char *resolved, size_t rs,
     return false;
   size_t used = strlen(parent);
   char leaf_utf8[32768];
-  if (!pf_utf8(leaf_copy, leaf_utf8, sizeof(leaf_utf8)))
+  if (!platform_windows_copy_utf8(leaf_copy, leaf_utf8, sizeof(leaf_utf8)))
     return false;
   int wrote = snprintf(resolved, rs, "%s\\%s", parent, leaf_utf8);
   return wrote > 0 && (size_t)wrote < rs && used > 0;

@@ -21,6 +21,15 @@
 /* Captured at node-mode entry (engine/entry/main.c). Only ever read/execv'd on the
  * single-threaded shutdown path, so a plain pointer is sufficient. */
 static char **g_respawn_argv = NULL;
+#if defined(_WIN32)
+#include <windows.h>
+static bool g_native_command_line;
+
+void boot_self_respawn_use_native_command_line(bool selected)
+{
+    g_native_command_line = selected;
+}
+#endif
 
 void boot_self_respawn_set_argv(char **argv)
 {
@@ -130,6 +139,16 @@ void boot_self_respawn_exec_or_return(void)
     }
     if (g_exec_fn)
         (void)g_exec_fn(exe, g_respawn_argv);
+#if defined(_WIN32)
+    else if (g_native_command_line) {
+        uintptr_t child = os_proc_windows_start_self_original();
+        if (child) {
+            CloseHandle((HANDLE)child);
+            _exit(0);
+        }
+        return;
+    }
+#endif
     else
         execv(exe, g_respawn_argv);
     /* execv only returns on error — fall through so a failed re-exec is at

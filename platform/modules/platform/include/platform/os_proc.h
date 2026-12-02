@@ -256,6 +256,12 @@ enum os_proc_image_identity os_proc_self_exe_identity(void);
 /* True iff this process's command line contains `token` as a WHOLE argument
  * (exact match, never a substring). */
 bool os_proc_cmdline_has_token(const char *token);
+#if defined(_WIN32)
+/* Launch this image with its original wide arguments. Caller closes the returned process handle. */
+uintptr_t os_proc_windows_start_self_original(void);
+/* Decode the original Windows argument only when the native argument count agrees. */
+bool os_proc_windows_argument_utf8(int expected_argc, int index, char *out, size_t capacity);
+#endif
 
 /* Resolve this process's cgroup v2 directory (e.g.
  * "/sys/fs/cgroup/user.slice/...") into `out`. Returns false if cgroup v2

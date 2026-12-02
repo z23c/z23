@@ -9,10 +9,18 @@
 #endif
 #include <windows.h>
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 #include <wchar.h>
+
+static inline bool platform_windows_copy_utf8(const wchar_t *wide, char *out, size_t capacity)
+{
+    return wide && out && capacity && capacity <= INT_MAX &&
+           WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
+                               out, (int)capacity, NULL, NULL) > 0;
+}
 
 /* A component that is exactly "." or "..". The \\?\ prefix disables the
  * Win32 normalization that would otherwise collapse these, and

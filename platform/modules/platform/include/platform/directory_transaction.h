@@ -65,12 +65,17 @@ enum platform_directory_result platform_directory_transaction_open_child(
 /* Pin a canonical drive path across config reading and startup. Initialize pin
  * to zero and child with platform_directory_transaction_init. All directory
  * opens are non-inheritable. A successful first child lookup fixes the leaf
- * until close. A missing child can be created in a later call. */
+ * until close. create=true requires a new child and returns EXISTS if a
+ * competing process created it following an earlier MISSING lookup. */
 struct platform_directory_path_pin { void *state; };
 bool platform_directory_path_pin_parent(const char *canonical_parent,
                                         struct platform_directory_path_pin *pin);
 enum platform_directory_result platform_directory_path_pin_child(
     struct platform_directory_path_pin *pin, const char *leaf, bool create,
+    struct platform_directory_transaction *child);
+/* Create one new private directory relative to the retained parent. */
+enum platform_directory_result platform_directory_transaction_create_child(
+    struct platform_directory_transaction *parent, const char *leaf,
     struct platform_directory_transaction *child);
 void platform_directory_path_pin_close(struct platform_directory_path_pin *pin);
 #endif
@@ -156,6 +161,14 @@ size_t platform_directory_names_test_take_sort_calls(void);
 void platform_directory_child_move_test_fail_durability_once(void);
 #endif
 #if defined(_WIN32)
+/* Hold an exclusive byte-range lock until the retained child is closed.
+ * A competing initializer cannot inspect or publish a half-written marker. */
+bool platform_directory_child_try_lock(struct platform_directory_child *child);
+/* Verify the filesystem spelling of the retained leaf, including case. */
+bool platform_directory_child_exact_name(const struct platform_directory_child *child);
+/* Remove only the single-link retained child still bound at its original leaf. */
+bool platform_directory_child_remove_retained(struct platform_directory_transaction *dir,
+                                              struct platform_directory_child *child);
 /* Narrow namespace capability: retained named no-reparse directory with
  * DELETE and enumeration rights. Ordinary open_child retains traverse only. */
 enum platform_directory_result platform_directory_transaction_open_child_namespace(
