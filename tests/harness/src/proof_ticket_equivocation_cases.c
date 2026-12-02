@@ -4,6 +4,7 @@
 
 #include "test/test_core.h"
 
+#include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "test/proof_ticket_fixture.h"
@@ -12,6 +13,51 @@
 
 #include <stdio.h>
 #include <string.h>
+
+/* Canonical v1 wires signed and hashed independently with OpenSSL and SHA3. */
+static const char peq_kat_ticket[] =
+    "5a3233504551310001000000010000005a323350544b31000100000001010200"
+    "0101010101010101010101010101010101010101010101010101010101010101"
+    "0202020202020202020202020202020202020202020202020202020202020202"
+    "0303030303030303030303030303030303030303030303030303030303030303"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0505050505050505050505050505050505050505050505050505050505050505"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0200000002000000010000000000000002000000000000000300000000000000"
+    "0400000000000000803bb16a00000000070000000000000079b5562e8fe654f9"
+    "4078b112e8a98ba7901f853ae695bed7e0e3910bad04966445b645b087633427"
+    "8c58cd3245543ee903004970d7407612e8c65d6fb9d43668a4051d2ab5871f57"
+    "fb26326f5f21a4c8ef39780be7dc45a893a6425865b923045a323350544b3100"
+    "0100000001010200010101010101010101010101010101010101010101010101"
+    "0101010101010101020202020202020202020202020202020202020202020202"
+    "0202020202020202030303030303030303030303030303030303030303030303"
+    "0303030303030303000000000000000000000000000000000000000000000000"
+    "0000000000000000040404040404040404040404040404040404040404040404"
+    "0404040404040404000000000000000000000000000000000000000000000000"
+    "0000000000000000020000000200000001000000000000000200000000000000"
+    "03000000000000000400000000000000803bb16a000000000700000000000000"
+    "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    "d558879aca8f002ea91b12caf9d7e752781ed997a577bb06485003232e5b3268"
+    "c4d6d34dc9de6294d8d065b99cea56ef1037fec51ac0a3ebadbd4b9c7e09f30f"
+    ;
+
+static const char peq_kat_checkpoint[] =
+    "5a3233504551310001000000020000005a323350434b31000100000000000000"
+    "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    "0700000000000000020202020202020202020202020202020202020202020202"
+    "0202020202020202030303030303030303030303030303030303030303030303"
+    "0303030303030303040404040404040404040404040404040404040404040404"
+    "0404040404040404803bb16a00000000277aadac1f96ebf494c2e2be93e27704"
+    "29a8696dbef4bcdd492e202ab2d43b373e315182ca5e4bc5e484e2aa4c1eab14"
+    "3da1625ed9aa27362279f1a18847b3005a323350434b31000100000000000000"
+    "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
+    "0700000000000000010101010101010101010101010101010101010101010101"
+    "0101010101010101030303030303030303030303030303030303030303030303"
+    "0303030303030303040404040404040404040404040404040404040404040404"
+    "0404040404040404803bb16a00000000a02595a560aea467a93157646fbd23ca"
+    "dd7abcb94548bd180eceef5cdb36b651ff74c1b57187a90a8c0c3e4664ae0012"
+    "8d94288010b00a34ca183c4652b30e07"
+    ;
 
 #define PEQ_CLASS_CAP 16u
 #define PEQ_HDR VCS_PROOF_EQUIVOCATION_HEADER_BYTES
@@ -55,6 +101,61 @@ static bool peq_make_signed_ticket(int signer, uint64_t seq, const char *unit,
     return vcs_proof_ticket_sign(&t, g_eq.seed[signer]) &&
            vcs_proof_ticket_encode(&t, wire) &&
            vcs_proof_ticket_observation_root(wire, PEQ_T_LEN, root);
+}
+
+/* Fixed external bytes and digests prevent a matching encoder/verifier error
+ * from making an internally generated round-trip appear interoperable. */
+static bool peq_kat_ingest(const uint8_t *wire, size_t len, const uint8_t issuer[32],
+                           const uint8_t fraud[32])
+{
+    uint8_t exported[PEQ_T_WIRE], ingest_root[32], export_root[32], ingest_issuer[32];
+    size_t exported_len = 0;
+    struct vcs_proof_receiver *receiver = vcs_proof_receiver_new();
+    if (!receiver) return false;
+    bool ok = vcs_proof_receiver_ingest_equivocation(receiver, wire, len, ingest_issuer, ingest_root) &&
+        memcmp(ingest_issuer, issuer, 32) == 0 && memcmp(ingest_root, fraud, 32) == 0 &&
+        vcs_proof_receiver_issuer_equivocating(receiver, issuer) &&
+        vcs_proof_receiver_export_equivocation(receiver, issuer, exported, &exported_len, export_root) &&
+        exported_len == len && memcmp(exported, wire, len) == 0 && memcmp(export_root, fraud, 32) == 0;
+    vcs_proof_receiver_free(receiver);
+    return ok;
+}
+
+static bool peq_kat_check(const char *hex, size_t len, enum vcs_proof_equivocation_kind kind,
+                          const char *first_hex, const char *second_hex, const char *fraud_hex)
+{
+    static const char issuer_hex[] = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+    uint8_t wire[PEQ_T_WIRE], issuer[32], first[32], second[32], fraud[32], verified_root[32];
+    struct vcs_proof_equivocation_v1 parsed;
+    if (!zcl_hex_decode_lower(hex, wire, len) ||
+        !zcl_hex_decode_lower(issuer_hex, issuer, sizeof issuer) ||
+        !zcl_hex_decode_lower(first_hex, first, sizeof first) ||
+        !zcl_hex_decode_lower(second_hex, second, sizeof second) ||
+        !zcl_hex_decode_lower(fraud_hex, fraud, sizeof fraud)) return false;
+    bool ok = vcs_proof_equivocation_verify_wire(wire, len, &parsed, verified_root) &&
+        parsed.kind == kind && memcmp(parsed.issuer_pubkey, issuer, 32) == 0 &&
+        memcmp(parsed.first_root, first, 32) == 0 && memcmp(parsed.second_root, second, 32) == 0 &&
+        memcmp(verified_root, fraud, 32) == 0;
+    ok = ok && peq_kat_ingest(wire, len, issuer, fraud);
+    wire[len - 1] ^= 1u;
+    ok = ok && !vcs_proof_equivocation_verify_wire(wire, len, NULL, NULL);
+    return ok;
+}
+
+static int peq_case_portable_kat(void)
+{
+    int failures = 0;
+    TEST_CASE("proof_equivocation: independent signed ticket and checkpoint vectors") {
+        ASSERT(peq_kat_check(peq_kat_ticket, PEQ_T_WIRE, VCS_PROOF_EQUIVOCATION_TICKET_SEQ,
+            "9d2a1e201633a0e2434c545b6e4a37e7d72a4cdcc3f386a8933be10a75a5383f",
+            "c33d1f2855d54d5c9f3f101d5d0102afac723417c4d0949fcff28c7509c0af29",
+            "81c2294e2b0b268ded8e53aa7a1d66fa7b66b58e50ebd800fcf2f5f0a14cfadc"));
+        ASSERT(peq_kat_check(peq_kat_checkpoint, PEQ_C_WIRE, VCS_PROOF_EQUIVOCATION_CHECKPOINT_FORK,
+            "19a608b8db95829716b46a9ac57005b674e561dfdf2eae7b94c5ebf1ad3e7fca",
+            "ffd008b33c117b7c39bfd0f6467c6b1246286131b1f5a89ff626a05b2b119621",
+            "c345aa458b4fb4f5f41b6050015769917c512ef4086bfa749d25797ecb54e861"));
+    } TEST_END
+    return failures;
 }
 
 static int peq_case_ticket_gossip_quarantine(void)
@@ -393,6 +494,7 @@ static int peq_case_replay_at_capacity(void)
 int ptf_equivocation_cases(void)
 {
     int failures = 0;
+    failures += peq_case_portable_kat();
     failures += peq_case_ticket_gossip_quarantine();
     failures += peq_case_checkpoint_canonical_order();
     failures += peq_case_refusals();
