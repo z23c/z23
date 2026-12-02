@@ -2611,6 +2611,33 @@ static void app_open_confirm(struct app *a)
     send_action(a, "send.review");
 }
 
+static void test_receive_reconnect(void)
+{
+    struct app a;
+    struct node n;
+    if (!app_case_up(&a, &n, "receive_reconnect")) {
+        CHECK("Receive reconnect fixture starts", false);
+        app_case_down(&a, &n);
+        return;
+    }
+    write_file(n.dir, "z_listaddresses.json", "[\"" SEND_Z1 "\"]");
+    set_screen(&a, ZW_SCREEN_RECEIVE);
+    settle(&a);
+    zw_mock_set_auth(n.mock, "other:fixture");
+    refresh_now(&a);
+    settle(&a);
+    CHECK("Receive hides its address when the session loses authentication",
+          a.model.conn != ZW_CONN_ONLINE && !zw_receive_address(&a.model));
+    size_t reads = zw_mock_calls(n.mock, "z_listaddresses");
+    zw_mock_set_auth(n.mock, "u:p");
+    refresh_now(&a);
+    settle(&a);
+    CHECK("the first successful reconnect refreshes the open Receive roster",
+          a.model.conn == ZW_CONN_ONLINE && zw_mock_calls(n.mock, "z_listaddresses") > reads &&
+          zw_receive_roster_has(&a.model.rcv, SEND_Z1));
+    app_case_down(&a, &n);
+}
+
 static void test_app_review_handover(void)
 {
     struct app a;
@@ -3517,6 +3544,7 @@ int test_z23wallet(void)
     test_status_refresh_menu();
     test_goldens();
     test_app_review_handover();
+    test_receive_reconnect();
     test_app_activity_refresh();
     test_app_home_handover();
     test_payment_link_actions();
