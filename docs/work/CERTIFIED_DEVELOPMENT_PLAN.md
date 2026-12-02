@@ -73,10 +73,16 @@ them so the hand measurement is retired, not repeated.
    frame: `zcl_reply_alloc` hands it out and the kernel collects it when the
    reply is freed, so a handler allocates and writes no `free`, on any
    return path. Memory that must outlive the call keeps an explicit owner,
-   a store, which releases it where it releases its own. The `raw-free`
-   ratchet counts every `free` in the handler layer and only goes down.
+   a store, which releases it where it releases its own. A loop scopes
+   its per-item scratch with a mark taken inside the loop body and
+   released at its end; the memory is handed out again, a mark is spent
+   by its release, and one collected early is refused before anything is
+   touched, so scopes nest without a lifetime walked by hand. The
+   `raw-free` ratchet counts every `free` in the handler layer and only
+   goes down.
  <!-- claim: symbol-present zcl_reply_alloc engine/modules/kernel/include/kernel/command_registry.h # the reply owns a scratch frame -->
  <!-- claim: symbol-present zcl_frame_free platform/modules/base/include/base/frame.h # one release point per frame -->
+ <!-- claim: symbol-present zcl_frame_mark platform/modules/base/include/base/frame.h # a loop scopes its per-item scratch -->
  <!-- claim: gate-passes check-hardening-ratchet # raw-free rows only shrink -->
 
 ## What stays

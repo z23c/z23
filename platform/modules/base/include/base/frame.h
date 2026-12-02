@@ -12,32 +12,80 @@
  * that carried key material leaves nothing behind. A frame belongs to one
  * caller and takes no lock. Each allocation carries its caller's label, so
  * fault injection by label still works and a failure names the caller's
- * file and line. */
+ * file and line.
+ *
+ * A loop takes a mark and releases to it: everything taken since the mark
+ * is cleansed and collected and its memory is handed out again, so scratch
+ * that is per item costs one item, not the whole run, and a secret lives
+ * only until the end of the scope that used it. A mark is spent by its
+ * release, so a loop takes its mark inside the loop body. A mark is
+ * registered with its frame, so a release out of order (a mark already
+ * collected, by its own earlier release or by an outer one) is refused
+ * before anything is touched. Forgetting a release costs memory until the
+ * frame is freed and nothing else. Using something taken since a mark
+ * after releasing to it is the one way to go wrong, the same as after any
+ * free. */
 
 #ifndef ZCL_BASE_FRAME_H
 #define ZCL_BASE_FRAME_H
 
 #include "base/safe_alloc.h"
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 /* Chunk size while a frame's own chunk is 0. */
 #define ZCL_FRAME_CHUNK 4096u
 
+/* Marks a frame keeps open at once. Past it a mark is not registered: its
+ * release collects nothing and the scope's scratch waits for the frame. */
+#define ZCL_FRAME_SCOPES 8u
+
 struct zcl_frame_chunk;
+
+/* Where the frame ended when a mark was taken. */
+struct zcl_frame_scope {
+    struct zcl_frame_chunk *head;
+    size_t nchunks;
+    size_t used;
+    uint64_t total;
+    uint64_t seq;                   /* which mark this record is */
+};
 
 struct zcl_frame {
     struct zcl_frame_chunk *chunks; /* most recent first */
     size_t nchunks;
     size_t chunk;                   /* 0 selects ZCL_FRAME_CHUNK */
-    uint64_t total;                 /* bytes handed out, alignment-rounded, since the frame was last empty */
+    uint64_t total;                 /* bytes live in the frame, alignment-rounded */
+    struct zcl_frame_scope scopes[ZCL_FRAME_SCOPES]; /* open marks, outermost first */
+    size_t nscopes;
+    uint64_t scope_seq;             /* nonce of the newest mark */
 };
+
+/* Which open scope of which frame. A plain value: copy it freely. */
+struct zcl_frame_mark {
+    const struct zcl_frame *owner;
+    size_t idx;
+    uint64_t seq;
+};
+
+/* Records where the frame ends. Everything taken after this is collected
+ * by zcl_frame_release_to with this mark. */
+struct zcl_frame_mark zcl_frame_mark(struct zcl_frame *frame);
+/* Collects everything taken since the mark, closing it and every mark
+ * taken inside it, and hands the memory out again. A mark that is not
+ * open on this frame (already collected, taken on another frame, or never
+ * registered) is named on stderr and leaves the frame as it is. */
+void zcl_frame_release_to(struct zcl_frame *frame, struct zcl_frame_mark mark);
 
 /* count x size zeroed bytes, aligned to _Alignof(max_align_t); never NULL
  * for a zero size. zcl_frame_alloc hands out the same kind of block without
  * promising zero (it is zero in practice: a chunk opens zeroed and only
- * bytes handed out are ever written). NULL when the label's fault is
+ * bytes handed out are ever written). A chunk opens zeroed and only bytes
+ * handed out are ever written, so calloc takes without a memset until a
+ * release hands memory out again; from then on it zeroes exactly the part
+ * of the block that was handed out before. NULL when the label's fault is
  * injected, the size cannot be served or the frame cannot grow. */
 void *zcl_frame_alloc_at(struct zcl_frame *frame, size_t size, const char *label,
                          const char *file, int line);
