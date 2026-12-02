@@ -168,7 +168,7 @@ static void sv_categories(void)
 static bool validates_to(const struct zw_send_plan *p, const struct zw_funds *f, bool syncing, const char *want)
 {
     char err[400];
-    bool ok = zw_send_validate(p, f, syncing, false, err, sizeof(err));
+    bool ok = zw_send_validate(p, f, syncing, false, "main", err, sizeof(err));
     if (want) return !ok && !strcmp(err, want);
     return ok;
 }
@@ -176,6 +176,27 @@ static bool validates_to(const struct zw_send_plan *p, const struct zw_funds *f,
 static void sv_validation(void)
 {
     struct zw_send_plan p;
+    char network_err[200];
+    const char *test_t = "tmDddJvU8KbjorUxUQyQAW6wpduLWnF6ZnG";
+    plan1(&p, Z0, ZR, "0.1", NULL);
+    CHECK("mainnet review rejects a checksummed regtest Sapling recipient",
+          !zw_send_validate(&p, NULL, false, false, "main", network_err, sizeof(network_err)) &&
+          strstr(network_err, "recipient address"));
+    plan1(&p, test_t, ZR, "0.1", NULL);
+    CHECK("regtest accepts its shielded destination and public test version",
+          zw_send_validate(&p, NULL, false, false, "regtest", network_err, sizeof(network_err)));
+    CHECK("testnet rejects regtest Sapling even with shared transparent version",
+          !zw_send_validate(&p, NULL, false, true, "test", network_err, sizeof(network_err)));
+    plan1(&p, ZR, T1, "0.1", NULL);
+    CHECK("regtest rejects mainnet transparent recipient",
+          !zw_send_validate(&p, NULL, false, false, "regtest", network_err, sizeof(network_err)));
+    plan1(&p, Z0, test_t, "0.1", NULL);
+    CHECK("regtest refuses a mainnet source",
+          !zw_send_validate(&p, NULL, false, false, "regtest", network_err, sizeof(network_err)) &&
+          strstr(network_err, "source address"));
+    plan1(&p, Z0, ZC, "0.1", NULL);
+    CHECK("mainnet still admits a valid Sprout recipient",
+          zw_send_validate(&p, NULL, false, false, "main", network_err, sizeof(network_err)));
     struct zw_funds f = { true, 1625000000, 1600000000 };
     plan1(&p, "", T1, "1", NULL);
     CHECK("1. From Address is Invalid", validates_to(&p, &f, false, "From Address is Invalid"));

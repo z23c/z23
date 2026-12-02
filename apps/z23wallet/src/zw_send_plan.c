@@ -359,13 +359,34 @@ bool zw_send_amounts(const struct zw_send_plan *p, int64_t *sum)
     return true;
 }
 
-static bool recipient_error(const struct zw_rcpt *r, char *err, size_t cap)
+/* beta15 chainparams: transparent and Sprout test/regtest versions coincide.
+ * Call after the regular address/checksum validation. */
+static bool on_payment_network(const char *address, int network)
+{
+    static const char *const hrp[] = {"zs1", "ztestsapling1", "zregtestsapling1"};
+    if (network < 0 || (size_t)network >= sizeof(hrp) / sizeof(hrp[0])) return false;
+    if (starts_ci(address, hrp[network]))
+        return bech32_sep(address, strlen(address)) + 1 == strlen(hrp[network]);
+    uint8_t raw[96];
+    size_t n = b58_decode(address, strlen(address), raw, sizeof(raw));
+    if (n < 2) return false;
+    uint16_t version = (uint16_t)((unsigned)raw[0] << 8 | raw[1]);
+    if (n == 70) return version == (network == 0 ? 0x169a : 0x16b6);
+    if (n != 26) return false;
+    return network == 0 ? version == 0x1cb8 || version == 0x1cbd : version == 0x1d25 || version == 0x1cba;
+}
+
+static bool recipient_error(const struct zw_rcpt *r, const char *chain, char *err, size_t cap)
 {
     char a[ZW_ADDR_MAX];
     trimmed_copy(r->addr, a, sizeof(a));
     if (zw_addr_check(a) == ZW_AT_INVALID) {
         if (!a[0]) snprintf(err, cap, "Recipient Address is Invalid");
         else snprintf(err, cap, "Recipient Address %.100s%s is Invalid", a, strlen(a) > 100 ? "..." : "");
+        return true;
+    }
+    if (chain && !on_payment_network(a, zw_receive_network_index(chain))) {
+        snprintf(err, cap, "This recipient address is not valid on the connected %s network.", chain);
         return true;
     }
     int64_t z;
@@ -411,8 +432,12 @@ bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bo
         snprintf(err, cap, "From Address is Invalid");
         return false;
     }
+    if (chain && !on_payment_network(p->from, zw_receive_network_index(chain))) {
+        snprintf(err, cap, "The selected source address is not valid on the connected %s network.", chain);
+        return false;
+    }
     for (size_t i = 0; i < p->n; i++)
-        if (recipient_error(&p->to[i], err, cap)) return false;
+        if (recipient_error(&p->to[i], chain, err, cap)) return false;
     int64_t sum = 0;
     if (!syncing && f && f->known && zw_send_amounts(p, &sum) && funds_error(sum + p->fee, f, testnet, err, cap))
         return false;

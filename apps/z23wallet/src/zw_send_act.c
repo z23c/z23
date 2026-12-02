@@ -277,7 +277,17 @@ static bool validate_form(struct zw_send *s, const struct zw_send_env *env)
 {
     char err[400];
     struct zw_funds f = funds_of(env->m, s->form.from);
-    if (zw_send_validate(&s->form, &f, zw_send_syncing(env->m, env->now_s), zw_test_coin_units(env->m), err, sizeof(err)))
+    const char *chain = NULL;
+    if (env->m->profile == ZW_PROFILE_ZCLASSICD) {
+        if (!env->m->have_chain || zw_receive_network_index(env->m->chain.chain) < 0) {
+            open_dlg(s, ZW_DLG_ERROR, "Wallet network unavailable", "Wait for the node to identify its payment network.");
+            gui_ui_focus(env->ui, "se_ok");
+            return false;
+        }
+        chain = env->m->chain.chain;
+    }
+    if (zw_send_validate(&s->form, &f, zw_send_syncing(env->m, env->now_s), zw_test_coin_units(env->m),
+                         chain, err, sizeof(err)))
         return true;
     open_dlg(s, ZW_DLG_ERROR, "Transaction Error", err);
     gui_ui_focus(env->ui, "se_ok");

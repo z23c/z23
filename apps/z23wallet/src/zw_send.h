@@ -67,7 +67,7 @@ size_t zw_trimmed(const char *s, const char **start);
 enum zw_send_cat zw_send_category(const struct zw_send_plan *p);
 /* doSendTxValidations, in beta13's order. False with the first message. */
 bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bool syncing, bool testnet,
-                      char *err, size_t cap);
+                      const char *chain, char *err, size_t cap);
 /* Sum of the recipients' amounts (zatoshi); false when one is not a number. */
 bool zw_send_amounts(const struct zw_send_plan *p, int64_t *sum);
 /* z_sendmany params as beta13 sends them: [from,[{address,amount,memo}]] and,
