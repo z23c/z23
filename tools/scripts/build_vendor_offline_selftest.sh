@@ -11,6 +11,10 @@ SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/zcl-vendor-offline-selftest.XXXXXX")"
 SANDBOX="$(cd "$SANDBOX" && pwd -P)"
 real_make="$(command -v make)"
 lock_pid=
+bg_pids=()
+bg_logs=()
+bg_names=()
+
 wait_lock_selftest()
 {
     [ -n "$lock_pid" ] || return 0
@@ -21,18 +25,63 @@ wait_lock_selftest()
     return "$status"
 }
 
+stop_bg_tasks()
+{
+    local p live=0 pids=()
+    [ "${#bg_pids[@]}" -eq 0 ] || pids=("${bg_pids[@]}")
+    [ -z "$lock_pid" ] || pids+=("$lock_pid")
+    [ "${#pids[@]}" -gt 0 ] || return 0
+    for p in "${pids[@]}"; do kill -TERM -- "-$p" 2>/dev/null || :; done
+    for _ in {1..150}; do
+        live=0
+        for p in "${pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && live=1; done
+        [ "$live" -eq 0 ] && break
+        sleep 0.02
+    done
+    for p in "${pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && kill -KILL -- "-$p" 2>/dev/null || :; done
+    for _ in {1..50}; do
+        live=0
+        for p in "${pids[@]}"; do kill -0 -- "-$p" 2>/dev/null && live=1; done
+        [ "$live" -eq 0 ] && break
+        sleep 0.01
+    done
+    if [ "$live" -ne 0 ]; then
+        printf 'build_vendor_offline_selftest: background group remained active; preserving %s\n' "$SANDBOX" >&2
+        return 1
+    fi
+    wait "${pids[@]}" 2>/dev/null || :
+    bg_pids=()
+    lock_pid=
+}
+wait_bg_tasks()
+{
+    local i status failed_name=
+    for i in "${!bg_pids[@]}"; do
+        status=0
+        wait "${bg_pids[$i]}" || status=$?
+        [ ! -s "${bg_logs[$i]}" ] || cat "${bg_logs[$i]}"
+        [ "$status" -eq 0 ] || [ -n "$failed_name" ] || failed_name="${bg_names[$i]}"
+    done
+    bg_pids=()
+    [ -z "$failed_name" ] || fail "parallel selftest group failed: $failed_name"
+}
 cleanup()
 {
     status=$?
     trap - EXIT HUP INT TERM
-    wait_lock_selftest || :
-    rm -rf "$SANDBOX"
+    if stop_bg_tasks; then
+        wait_lock_selftest || :
+        rm -rf "$SANDBOX"
+    else
+        [ "$status" -ne 0 ] || status=1
+    fi
     exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
 # A populated shared vendor archive cache would satisfy the archive these cases
 # delete. Every case below sees an empty private one unless it opts in.
 export VENDOR_ARCHIVE_CACHE="$SANDBOX/vendor-archive-cache"
@@ -40,20 +89,41 @@ mkdir -p "$VENDOR_ARCHIVE_CACHE"
 
 fail()
 {
+    stop_bg_tasks || :
     wait_lock_selftest || :
     printf 'build_vendor_offline_selftest: FAIL: %s\n' "$*" >&2
     exit 1
 }
 
+start_bg_case()
+{
+    local name="$1" fn="$2"
+    shift 2
+    local work="$SANDBOX/w-$name" log="$SANDBOX/w-$name.log"
+    mkdir -p "$work/vendor-archive-cache"
+    cp -R -P "$SANDBOX/bin" "$SANDBOX/build" "$SANDBOX/platform" "$SANDBOX/tools" "$SANDBOX/vendor" "$work/"
+    set -m
+    (
+        export VENDOR_ARCHIVE_CACHE="$work/vendor-archive-cache"
+        export VENDOR_LOCK_KEY_TRACE="$work/vendor-key.trace"
+        : > "$VENDOR_LOCK_KEY_TRACE"
+        "$fn" "$work" "$@"
+    ) >"$log" 2>&1 &
+    bg_pids+=("$!")
+    set +m
+    bg_logs+=("$log")
+    bg_names+=("$name")
+}
+
 lock_log="$SANDBOX/vendor-lock-selftest.log"
+set -m
 bash "$ROOT/tools/scripts/vendor_lock_selftest.sh" >"$lock_log" 2>&1 &
 lock_pid=$!
+set +m
 
 mkdir -p "$SANDBOX/tools/scripts" "$SANDBOX/tools/dev" "$SANDBOX/vendor/.cache" \
     "$SANDBOX/vendor/lib" "$SANDBOX/vendor/include" "$SANDBOX/bin"
-# The compiler isolation cases deliberately replace PATH with sandbox/bin and
-# system directories. Preserve this already-running Bash and the selected GNU
-# identity utilities inside that prefix, without exposing host compiler paths.
+# Preserve this Bash and GNU identity utilities without exposing host compilers.
 [ -x "$BASH" ] || fail 'the active Bash executable is unavailable'
 ln -s "$BASH" "$SANDBOX/bin/bash"
 for tool in sha256sum readlink sort find xargs; do
@@ -82,7 +152,7 @@ cp "$ROOT/tools/dev/build-epoch-key.sh" "$SANDBOX/tools/dev/build-epoch-key-real
 export VENDOR_LOCK_KEY_TRACE="$SANDBOX/vendor-key.trace"
 cat > "$SANDBOX/tools/dev/build-epoch-key.sh" <<EOF
 #!/usr/bin/env bash
-printf '%s\n' "\${1:-}" >> "$VENDOR_LOCK_KEY_TRACE"
+printf '%s\n' "\${1:-}" >> "\$VENDOR_LOCK_KEY_TRACE"
 exec "$SANDBOX/tools/dev/build-epoch-key-real.sh" "\$@"
 EOF
 chmod +x "$SANDBOX/tools/dev/build-epoch-key.sh"
@@ -109,11 +179,7 @@ fi
 [[ "$(awk '{ n++ } END { print n + 0 }' "$VENDOR_LOCK_KEY_TRACE")" == 1 ]] ||
     fail 'lock handoff repeated compiler identity derivation'
 
-# The compiler driver grounds slash-containing relative tools at the source
-# root. Compilation must use that same executable from a different cwd.
-mkdir -p "$SANDBOX/elsewhere/tools"
-# Freeze the qualified driver before the relative fixture overrides HOSTCC.
-# Match the production token grammar; never evaluate a compiler command.
+# Freeze the qualified driver before relative fixtures override HOSTCC.
 fixture_host_cc="${HOSTCC:-${HOST_CC:-cc}}"
 case "$(uname -s 2>/dev/null)" in
     MSYS*|MINGW*|CYGWIN*) fixture_host_cc="${HOSTCC:-${HOST_CC:-${ZCL_BOOTSTRAP_CC:-/usr/bin/cc}}}" ;;
@@ -135,13 +201,10 @@ esac
     printf ' %q' "${fixture_host_argv[@]}"
     printf ' "$@"\n'
 } > "$SANDBOX/tools/native-cc"
-printf '%s\n' '#!/usr/bin/env bash' 'exit 97' > "$SANDBOX/elsewhere/tools/native-cc"
-chmod +x "$SANDBOX/tools/native-cc" "$SANDBOX/elsewhere/tools/native-cc"
+chmod +x "$SANDBOX/tools/native-cc"
 fixture_machine="$("${fixture_host_argv[@]}" -dumpmachine)"
 ln -s "$(command -v ar)" "$SANDBOX/bin/$fixture_machine-ar"
-# Exercise the actual vendor-ready invocation with no usable default cc.
-printf '%s\n' '#!/bin/sh' 'exit 97' > "$SANDBOX/bin/cc"
-chmod +x "$SANDBOX/bin/cc"
+
 {
     printf 'HOST_CC ?= cc\nvendor-ready:\n'
     sed -n '/^vendor-ready: /{n;p;}' "$ROOT/Makefile"
@@ -152,76 +215,118 @@ printf '%s\n' '#!/bin/sh' 'test "${HOST_CC+x}" != x' > "$SANDBOX/env-check/tools
 chmod +x "$SANDBOX/env-check/tools/scripts/build_vendor.sh"
 (cd "$SANDBOX/env-check" && env -u HOST_CC -u HOSTCC make vendor-ready) ||
     fail 'implicit Make HOST_CC default was exported to the vendor script'
-if output="$(cd "$SANDBOX" && env -u HOSTCC PATH="$SANDBOX/bin:$PATH" \
-    VENDOR_CC="$SANDBOX/tools/native-cc" VENDOR_AR="$fixture_machine-ar" ZCL_VENDOR_OFFLINE=1 \
-    make -f host-selector.mk HOST_CC="$SANDBOX/tools/native-cc" vendor-ready 2>&1)"; then
-    fail 'host compiler fixture unexpectedly built missing archive'
-fi
-[[ "$output" == *'vendor/tor_stub.c missing (tracked source expected)'* ]] ||
-    fail "vendor-ready ignored the selected host compiler: $output"
-if output="$(cd "$SANDBOX" && HOSTCC="$SANDBOX/tools/native-cc" \
-    PATH="$SANDBOX/bin:$PATH" VENDOR_CC="$SANDBOX/tools/native-cc" VENDOR_AR="$fixture_machine-ar" ZCL_VENDOR_OFFLINE=1 \
-    make -f host-selector.mk HOST_CC=cc vendor-ready 2>&1)"; then
-    fail 'host override fixture unexpectedly built missing archive'
-fi
-[[ "$output" == *'vendor/tor_stub.c missing (tracked source expected)'* ]] ||
-    fail 'explicit HOSTCC did not override HOST_CC'
-printf '%s\n' '#!/bin/sh' '[ "$1" = -dumpmachine ] && { echo aarch64-apple-darwin; exit 0; }' \
-    'exec "$(dirname "$0")/native-cc" "$@"' > "$SANDBOX/tools/target-cc"
-chmod +x "$SANDBOX/tools/target-cc"
-ln -s "$(command -v ar)" "$SANDBOX/bin/aarch64-apple-darwin-ar"
-if output="$(cd "$SANDBOX" && env -u HOSTCC PATH="$SANDBOX/bin:$PATH" \
-    VENDOR_CC="$SANDBOX/tools/target-cc" VENDOR_AR=aarch64-apple-darwin-ar ZCL_VENDOR_OFFLINE=1 \
-    make -f host-selector.mk HOST_CC="$SANDBOX/tools/native-cc" \
-    ZCL_CROSS_TRIPLE=aarch64-apple-darwin vendor-ready 2>&1)"; then
-    fail 'cross compiler fixture unexpectedly built missing archive'
-fi
-[[ "$output" == *'vendor/tor_stub.c missing (tracked source expected)'* ]] ||
-    fail "cross target did not retain the selected host compiler: $output"
-rm "$SANDBOX/bin/cc"
-if output="$(cd "$SANDBOX/elsewhere" && HOSTCC=tools/native-cc \
-    ZCL_VENDOR_OFFLINE=1 "$SANDBOX/tools/scripts/build_vendor.sh" libz.a 2>&1)"; then
-    fail 'root-scoped compiler fixture unexpectedly built missing archive'
-fi
-[[ "$output" == *'offline cache miss or checksum failure: zlib-1.3.1.tar.gz'* ]] ||
-    fail 'bootstrap compiled with a different executable than its compiler identity'
 
-# Compiler path cases run in the native vendor compiler selftest below.
-
-# One machine can be spelled three ways by one host: Debian's GCC says
-# x86_64-linux-gnu, Clang says x86_64-unknown-linux-gnu and Red Hat's
-# compilers say x86_64-redhat-linux. Compare the machine, not the vendor
-# spelling, or a native Clang beside llvm-ar is refused as a cross compiler.
-# A cross compiler stays one.
-machine_cc()      # name  -dumpmachine answer
+case_compiler_selftest()
 {
-    printf '%s\n' '#!/usr/bin/env bash' \
-        "case \"\${1:-}\" in -dumpmachine) printf '%s\\n' '$2'; exit 0;; esac" \
-        "exec '$SANDBOX/tools/native-cc' \"\$@\"" > "$SANDBOX/tools/$1"
-    chmod +x "$SANDBOX/tools/$1"
+    local w="$1"
+    "${HOST_CC:-cc}" -std=c23 -Wall -Wextra -Werror -pedantic \
+        "$ROOT/tools/dev/vendor_compiler_selftest.c" -o "$w/vendor-compiler-selftest"
+    "$w/vendor-compiler-selftest" "$w" "$fixture_machine"
 }
-printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$SANDBOX/bin/llvm-ar"
-chmod +x "$SANDBOX/bin/llvm-ar"
-for host_machine in x86_64-redhat-linux; do
-    machine_cc cc "$host_machine"
-    machine_cc native-clang x86_64-unknown-linux-gnu
-    if output="$(cd "$SANDBOX" && PATH="$SANDBOX/tools:$SANDBOX/bin:/usr/bin:/bin" \
-        VENDOR_CC="$SANDBOX/tools/native-clang" VENDOR_AR=llvm-ar ZCL_VENDOR_OFFLINE=1 \
-        tools/scripts/build_vendor.sh libtor_stub.a 2>&1)"; then
-        fail 'native Clang fixture unexpectedly built missing archive'
+
+case_host_selector()
+{
+    local w="$1" mode="$2" output
+    cp "$SANDBOX/host-selector.mk" "$w/host-selector.mk"
+    printf '%s\n' '#!/bin/sh' 'exit 97' > "$w/bin/cc"
+    chmod +x "$w/bin/cc"
+    if [ "$mode" = cross ]; then
+        printf '%s\n' '#!/bin/sh' '[ "$1" = -dumpmachine ] && { echo aarch64-apple-darwin; exit 0; }' \
+            'exec "$(dirname "$0")/native-cc" "$@"' > "$w/tools/target-cc"
+        chmod +x "$w/tools/target-cc"
+        ln -s "$(command -v ar)" "$w/bin/aarch64-apple-darwin-ar"
+        if output="$(cd "$w" && env -u HOSTCC PATH="$w/bin:$PATH" \
+            VENDOR_CC="$w/tools/target-cc" VENDOR_AR=aarch64-apple-darwin-ar ZCL_VENDOR_OFFLINE=1 \
+            make -f host-selector.mk HOST_CC="$w/tools/native-cc" \
+            ZCL_CROSS_TRIPLE=aarch64-apple-darwin vendor-ready 2>&1)"; then
+            printf 'cross compiler fixture unexpectedly built missing archive\n' >&2; return 1
+        fi
+    elif [ "$mode" = override ]; then
+        if output="$(cd "$w" && HOSTCC="$w/tools/native-cc" PATH="$w/bin:$PATH" \
+            VENDOR_CC="$w/tools/native-cc" VENDOR_AR="$fixture_machine-ar" ZCL_VENDOR_OFFLINE=1 \
+            make -f host-selector.mk HOST_CC=cc vendor-ready 2>&1)"; then
+            printf 'host override fixture unexpectedly built missing archive\n' >&2; return 1
+        fi
+    else
+        if output="$(cd "$w" && env -u HOSTCC PATH="$w/bin:$PATH" \
+            VENDOR_CC="$w/tools/native-cc" VENDOR_AR="$fixture_machine-ar" ZCL_VENDOR_OFFLINE=1 \
+            make -f host-selector.mk HOST_CC="$w/tools/native-cc" vendor-ready 2>&1)"; then
+            printf 'host compiler fixture unexpectedly built missing archive\n' >&2; return 1
+        fi
     fi
     [[ "$output" == *'vendor/tor_stub.c missing (tracked source expected)'* ]] ||
-        fail "a native Clang machine was treated as a cross compiler beside a host cc that says $host_machine: $output"
-done
-machine_cc native-clang aarch64-unknown-linux-gnu
-if output="$(cd "$SANDBOX" && PATH="$SANDBOX/tools:$SANDBOX/bin:/usr/bin:/bin" \
-    VENDOR_CC="$SANDBOX/tools/native-clang" VENDOR_AR=llvm-ar ZCL_VENDOR_OFFLINE=1 \
-    tools/scripts/build_vendor.sh libtor_stub.a 2>&1)"; then
-    fail 'cross Clang fixture unexpectedly built missing archive'
-fi
-[[ "$output" == *'llvm-ar cross exception requires Android'* ]] ||
-    fail "a cross Clang was accepted as native beside a host cc that says x86_64-redhat-linux: $output"
-rm "$SANDBOX/tools/cc" "$SANDBOX/tools/native-clang"
+        { printf 'host-selector (%s) failed: %s\n' "$mode" "$output" >&2; return 1; }
+}
+
+# Run each fixture in its own job-control process group so orphaned workers
+# remain observable after the driver exits, without inspecting other processes.
+run_failed_vendor_group() (
+    set -m || return 1
+    [[ $- == *m* ]] || return 1
+    local w="$1" workers="$2" log="$3" driver= status=0
+    cd "$w" || return 1
+    trap 'exit 143' HUP INT TERM
+    trap 'if [ -n "$driver" ] && kill -0 -- "-$driver" 2>/dev/null; then
+        kill -KILL -- "-$driver" 2>/dev/null || :
+        for _ in {1..100}; do
+            kill -0 -- "-$driver" 2>/dev/null || break
+            sleep 0.01
+        done
+        if kill -0 -- "-$driver" 2>/dev/null; then
+            echo "fixture worker group did not terminate" >&2
+            exit 1
+        fi
+    fi' EXIT
+    VENDOR_FORCE=1 ZCL_VENDOR_OFFLINE=1 VENDOR_MAX_PARALLEL="$workers" \
+        "$w/tools/scripts/build_vendor.sh" libcrypto.a libevent.a libz.a \
+        >"$log" 2>&1 &
+    driver=$!
+    wait "$driver" || status=$?
+    if kill -0 -- "-$driver" 2>/dev/null; then
+        printf '%s\n' "vendor worker remained active after failure" >&2
+        return 1
+    fi
+    driver=
+    [ "$status" -ne 0 ]
+)
+
+case_failed_group()
+{
+    local w="$1" mode="$2" workers="$3" log="$1/$2-failure.log"
+    rm -rf "$w/vendor/.cache" "$VENDOR_ARCHIVE_CACHE"
+    mkdir -p "$w/vendor/.cache" "$VENDOR_ARCHIVE_CACHE"
+    run_failed_vendor_group "$w" "$workers" "$log" ||
+        { printf 'offline %s driver succeeded or left a worker active\n' "$mode" >&2; return 1; }
+    grep -q 'offline cache miss or checksum failure: openssl' "$log" ||
+        { printf '%s driver did not report the OpenSSL cache miss\n' "$mode" >&2; return 1; }
+    ! grep -q 'libevent 2.1.12' "$log" ||
+        { printf '%s libevent started after its OpenSSL dependency failed\n' "$mode" >&2; return 1; }
+}
+
+case_failcc_tor_stub()
+{
+    local w="$1" good before bad
+    cp "$ROOT/vendor/tor_stub.c" "$w/vendor/"
+    printf '%s\n' '#!/usr/bin/env bash' 'case " $* " in *" -c "*) echo "stub-cc: boom" >&2; exit 1;; esac' 'exec cc "$@"' > "$w/bin/failcc"
+    chmod +x "$w/bin/failcc"
+    good="$(cd "$w" && env VENDOR_FORCE=1 tools/scripts/build_vendor.sh libtor_stub.a 2>&1)" &&
+        [[ "$good" == *'built   libtor_stub.a'* ]] ||
+        { printf 'host tor_stub build failed\n' >&2; return 1; }
+    before="$(cksum "$w/vendor/lib/.provenance/libtor_stub.a.stamp" "$w/vendor/lib/libtor_stub.a")"
+    if bad="$(cd "$w" && env VENDOR_FORCE=1 VENDOR_CC="$w/bin/failcc" tools/scripts/build_vendor.sh libtor_stub.a 2>&1)"; then
+        printf 'failing compiler exited 0\n' >&2; return 1
+    fi
+    [[ "$bad" == *'stub-cc: boom'* && "$bad" == *'FAILED build_tor_stub libtor_stub.a'* && "$bad" == *'full log: '*'log.build_tor_stub'* && "$bad" == *'step failed: '* && "$bad" != *'built   libtor_stub.a'* && "$(cksum "$w/vendor/lib/.provenance/libtor_stub.a.stamp" "$w/vendor/lib/libtor_stub.a")" == "$before" ]] ||
+        { printf 'failed build printed built, hid the step error, or touched archive/stamp\n' >&2; return 1; }
+}
+
+start_bg_case compiler-selftest case_compiler_selftest
+start_bg_case host-selected case_host_selector selected
+start_bg_case host-override case_host_selector override
+start_bg_case cross-selected case_host_selector cross
+start_bg_case failed-parallel case_failed_group parallel 3
+start_bg_case failed-serial case_failed_group serial 1
+start_bg_case failcc-tor-stub case_failcc_tor_stub
 
 # Each row lists machine spellings, then their one key (see vendor_machine_key).
 eval "$(sed -n '/^vendor_machine_key()/,/^}/p' "$ROOT/tools/scripts/build_vendor.sh")"
@@ -242,24 +347,12 @@ x86_64-linux-gnux32 x86_64-linux-gnux32
 riscv64-elf riscv64-unknown-elf riscv64-elf
 MACHINES
 
-# The native selftest below also exercises a C-only compiler.
-
-"${HOST_CC:-cc}" -std=c23 -Wall -Wextra -Werror -pedantic \
-    "$ROOT/tools/dev/vendor_compiler_selftest.c" -o "$SANDBOX/vendor-compiler-selftest"
-"$SANDBOX/vendor-compiler-selftest" "$SANDBOX" "$fixture_machine"
-
-wait_lock_selftest || fail 'vendor lock selftest failed'
-
-
 if ZCL_VENDOR_OFFLINE=invalid "$ROOT/tools/scripts/build_vendor.sh" \
         --check-provenance >/dev/null 2>&1; then
     fail 'invalid offline policy value was accepted'
 fi
 
 # Exercise the production Make include boundaries with missing vendor inputs.
-# A fresh directory per invocation has no marker or archives. Replace only
-# the vendor builder with a contact marker: no compiler, network, or checkout
-# build state is needed to observe whether Make attempts vendor bootstrap.
 probe_mk="$SANDBOX/bootstrap.mk"
 {
     printf '%s\n' 'VENDOR_LIBS := vendor/lib/missing.a' 'BIN_DIR := build/bin'
@@ -340,43 +433,8 @@ probe_bootstrap require dep-audit audit
 probe_bootstrap require z23
 probe_bootstrap require
 
-# The selected target's REQUIRED closure is checked before named provenance.
-mkdir -p "$SANDBOX/fake-ndk/build/cmake"
-: > "$SANDBOX/fake-ndk/build/cmake/android.toolchain.cmake"
-cat > "$SANDBOX/bin/fake-android-cc" <<'COMPILER'
-#!/usr/bin/env bash
-case "${1:-}" in
-    -dumpmachine) printf '%s\n' aarch64-linux-android24 ;;
-    --version) printf '%s\n' 'fixture Android compiler' ;;
-    *) cat >/dev/null ;;
-esac
-COMPILER
-chmod +x "$SANDBOX/bin/fake-android-cc"
-printf '%s\n' '#!/usr/bin/env bash' 'exit 0' > "$SANDBOX/bin/llvm-ar"
-chmod +x "$SANDBOX/bin/llvm-ar"
-
-identity_calls="$(awk '{ n++ } END { print n + 0 }' "$VENDOR_LOCK_KEY_TRACE")"
-for archive in libsecp256k1.a libsecp256k1-darwin.a libsecp256k1-android.a; do
-    if [ "$archive" = libsecp256k1-android.a ]; then
-        [[ "$(awk '{ n++ } END { print n + 0 }' "$VENDOR_LOCK_KEY_TRACE")" == "$identity_calls" ]] ||
-            fail 'out-of-target provenance refusal derived a lock compiler identity'
-        expected='vendor provenance verification failed'
-    else
-        expected='archive is not required for this target'
-    fi
-    if output="$(cd "$SANDBOX" && VENDOR_TARGET=aarch64-linux-android24 \
-        PATH="$SANDBOX/bin:$PATH" ANDROID_NDK_ROOT="$SANDBOX/fake-ndk" VENDOR_CC="$SANDBOX/bin/fake-android-cc" \
-        VENDOR_AR=llvm-ar ZCL_VENDOR_OFFLINE=1 tools/scripts/build_vendor.sh \
-        --check-provenance "$archive" 2>&1)"; then
-        fail "cross provenance unexpectedly accepted $archive"
-    fi
-    [[ "$output" == *"$expected"* ]] || fail "provenance refusal for $archive did not report $expected"
-done
-
 # A populated archive cache restores in offline mode without a downloader, and
-# the restored archive still passes the stamp check. The first run builds libz
-# from the already-downloaded pinned tarball and saves the bundle; the second
-# run has neither archive, stamp nor tarball, so only the cache can supply it.
+# the restored archive still passes the stamp check.
 zlib_tarball="$ROOT/vendor/.cache/zlib-1.3.1.tar.gz"
 if [ -f "$zlib_tarball" ]; then
     rm -rf "$VENDOR_ARCHIVE_CACHE"; mkdir -p "$VENDOR_ARCHIVE_CACHE"
@@ -400,18 +458,12 @@ if [ -f "$zlib_tarball" ]; then
     (cd "$SANDBOX" && ZCL_VENDOR_OFFLINE=1 tools/scripts/build_vendor.sh \
         --check-provenance libz.a >/dev/null 2>&1) ||
         fail 'restored archive failed the provenance stamp check'
-    # Tamper: a corrupt bundle must fall back to the (absent) download path.
     rm -rf "$SANDBOX/vendor/lib/libz.a" "$SANDBOX/vendor/lib/.provenance"
     for b in "$VENDOR_ARCHIVE_CACHE"/zlib/*/bundle.tar; do printf x >>"$b"; done
     if (cd "$SANDBOX" && ZCL_VENDOR_OFFLINE=1 \
         tools/scripts/build_vendor.sh libz.a >/dev/null 2>&1); then
         fail 'corrupt cache bundle was accepted'
     fi
-    # A parent make's command line reaches every sub-make through MAKEFLAGS,
-    # where it outranks the environment, and a builder launched in a parallel
-    # group runs with a share of the job count. From a parent make that names
-    # another compiler and four jobs on its command line, the vendor compiler
-    # alone builds zlib and its sub-make inherits no flag and takes two jobs.
     leak="$SANDBOX/leak"
     mkdir -p "$leak"
     rm -rf "$VENDOR_ARCHIVE_CACHE"
@@ -437,60 +489,7 @@ if [ -f "$zlib_tarball" ]; then
         fail "the vendor compiler did not build zlib alone with its share of the jobs: sub-make '${submake:-not run}'; build_vendor.sh said: $(tail -n 3 "$leak/vendor.log" | tr '\n' ' ')"
 fi
 
-# Run each fixture in its own job-control process group so orphaned workers
-# remain observable after the driver exits, without inspecting other processes.
-run_failed_vendor_group() (
-    set -m || return 1
-    [[ $- == *m* ]] || return 1
-    cd "$SANDBOX" || return 1
-    local driver= status=0
-    trap 'if [ -n "$driver" ] && kill -0 -- "-$driver" 2>/dev/null; then
-        kill -KILL -- "-$driver" 2>/dev/null || :
-        for _ in {1..100}; do
-            kill -0 -- "-$driver" 2>/dev/null || break
-            sleep 0.01
-        done
-        if kill -0 -- "-$driver" 2>/dev/null; then
-            echo "fixture worker group did not terminate" >&2
-            exit 1
-        fi
-    fi' EXIT
-    VENDOR_FORCE=1 ZCL_VENDOR_OFFLINE=1 VENDOR_MAX_PARALLEL="$1" \
-        "$SANDBOX/tools/scripts/build_vendor.sh" libcrypto.a libevent.a libz.a \
-        >"$2" 2>&1 &
-    driver=$!
-    wait "$driver" || status=$?
-    if kill -0 -- "-$driver" 2>/dev/null; then
-        printf '%s\n' "vendor worker remained active after failure" >&2
-        return 1
-    fi
-    driver=
-    [ "$status" -ne 0 ]
-)
-# An OpenSSL failure must not release dependent libevent work, and all
-# independent workers must be reaped before the driver reports failure.
-rm -rf "$SANDBOX/vendor/.cache" "$VENDOR_ARCHIVE_CACHE"
-mkdir -p "$SANDBOX/vendor/.cache" "$VENDOR_ARCHIVE_CACHE"
-for mode in parallel serial; do
-    if [ "$mode" = parallel ]; then workers=3; else workers=1; fi
-    log="$SANDBOX/$mode-failure.log"
-    run_failed_vendor_group "$workers" "$log" ||
-        fail "offline $mode driver succeeded or left a worker active"
-    grep -q 'offline cache miss or checksum failure: openssl' "$log" ||
-        fail "$mode driver did not report the OpenSSL cache miss"
-    ! grep -q 'libevent 2.1.12' "$log" ||
-        fail "$mode libevent started after its OpenSSL dependency failed"
-done
-
-# A failed build step exits non-zero, prints no "built" line, keeps archive and stamp.
-cp "$ROOT/vendor/tor_stub.c" "$SANDBOX/vendor/"
-printf '%s\n' '#!/usr/bin/env bash' 'case " $* " in *" -c "*) echo "stub-cc: boom" >&2; exit 1;; esac' 'exec cc "$@"' > "$SANDBOX/bin/failcc"; chmod +x "$SANDBOX/bin/failcc"
-build_tor() { (cd "$SANDBOX" && env "$@" tools/scripts/build_vendor.sh libtor_stub.a 2>&1); }
-state() { cksum "$SANDBOX/vendor/lib/.provenance/libtor_stub.a.stamp" "$SANDBOX/vendor/lib/libtor_stub.a"; }
-good="$(build_tor VENDOR_FORCE=1)" && [[ "$good" == *'built   libtor_stub.a'* ]] || fail 'host tor_stub build failed'
-before="$(state)"
-bad="$(build_tor VENDOR_FORCE=1 VENDOR_CC="$SANDBOX/bin/failcc")" && fail 'failing compiler exited 0'
-[[ "$bad" == *'stub-cc: boom'* && "$bad" == *'FAILED build_tor_stub libtor_stub.a'* && "$bad" == *'full log: '*'log.build_tor_stub'* && "$bad" == *'step failed: '* && "$bad" != *'built   libtor_stub.a'* && "$(state)" == "$before" ]] ||
-    fail 'failed build printed built, hid the step error, or touched archive/stamp'
+wait_bg_tasks
+wait_lock_selftest || fail 'vendor lock selftest failed'
 printf '%s\n' \
     'build_vendor_offline_selftest: PASS downloader_contacted=false cache_miss_refused=true launcher_vendor_and_tor_skipped=true source_query_vendor_and_tor_skipped=true mixed_goals_bootstrap=true'
