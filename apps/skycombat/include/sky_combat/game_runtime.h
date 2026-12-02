@@ -18,6 +18,7 @@ void sky_game_runtime_reseed(void);
  * clock, one sky_game_runtime_tick per frame, so time is ticks / 60. */
 void sky_game_runtime_fix_step(void);
 void sky_game_runtime_tick(void);
+void sky_game_runtime_enable_ticks(void);
 bool sky_game_runtime_agent(void);
 uint64_t sky_game_runtime_ticks(void);
 double sky_game_runtime_time(void);

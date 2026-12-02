@@ -30,6 +30,8 @@ void sky_game_runtime_begin(bool agent, uint32_t seed)
     sky_game_runtime_reseed();
 }
 
+void sky_game_runtime_enable_ticks(void) { sky_runtime_stepped = true; }
+
 void sky_game_runtime_tick(void)
 {
     /* The agent protocol caps a session at 36000 ticks; a QA run at 3600. */

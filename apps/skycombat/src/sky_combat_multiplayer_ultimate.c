@@ -43,6 +43,7 @@
 #include "sky_combat/qa_timing.h"
 #include "sky_combat/agent_session.h"
 #include "sky_combat/game_runtime.h"
+#include "sky_combat/render_pacing.h"
 
 #include "../part/expr_use.h"
 
@@ -102,6 +103,12 @@ typedef struct {
     bool action_latched;
     bool agent_mode;
     bool qa_mode;
+    bool paced;
+    bool paced_action_pending;
+    bool paced_boost_pending;
+    bool paced_fire_pending;
+    bool paced_controller_boost_pending;
+    bool paced_boost_tick;
     bool metrics_enabled;
     double metric_previous;
     double metric_start;
@@ -562,7 +569,7 @@ struct game_option_input {
     char *hud_argv[3];
     int hud_argc;
     unsigned frames;
-    bool seen_frames, agent, resident_agent, seen_seed;
+    bool seen_frames, agent, resident_agent, seen_seed, render_120;
     const char *capture_path;
     const char *nonce;
     uint32_t seed;
@@ -614,7 +621,10 @@ static bool parse_game_argument(int argc, char **argv, int *index,
 {
     const char *argument = argv[*index];
     if (!argument) return false;
-    if (strncmp(argument, "--capture=", 10) == 0) {
+    if (strncmp(argument, "--render-fps=", 13) == 0) {
+        if (input->render_120 || strcmp(argument, "--render-fps=120") != 0) return false;
+        input->render_120 = true;
+    } else if (strncmp(argument, "--capture=", 10) == 0) {
         if (!parse_game_capture(argument, input)) return false;
     } else if (strncmp(argument, "--qa-frames=", 12) == 0) {
         char *qa_argv[2] = {argv[0], argv[*index]};
@@ -640,13 +650,14 @@ static bool parse_game_argument(int argc, char **argv, int *index,
 static bool parse_game_options(int argc, char **argv,
                                struct sky_expr_option *option, unsigned *frames,
                                bool *agent_mode, const char **nonce, uint32_t *seed,
-                               const char **capture_path)
+                               const char **capture_path, bool *render_120)
 {
     struct game_option_input input = {.hud_argv = {argv[0]}, .hud_argc = 1, .seed = 1};
     for (int i = 1; i < argc; ++i)
         if (!parse_game_argument(argc, argv, &i, &input)) return false;
     struct sky_expr_option candidate;
     if (input.agent && input.seen_frames) return false;
+    if (input.render_120 && (input.agent || input.seen_frames)) return false;
     if (input.capture_path && (input.agent || !input.seen_frames)) return false;
     if (input.resident_agent != (input.nonce != NULL) || (input.seen_seed && !input.agent && !input.seen_frames)) return false;
     if (!sky_expr_option_parse(input.hud_argc, input.hud_argv, &candidate)) return false;
@@ -656,6 +667,7 @@ static bool parse_game_options(int argc, char **argv,
     *nonce = input.nonce;
     *seed = input.seed;
     *capture_path = input.capture_path;
+    *render_120 = input.render_120;
     return true;
 }
 
@@ -713,13 +725,13 @@ static bool game_capture_save(const char *path, const struct sky_agent_capture *
 static int prepare_game_window(int argc, char **argv, unsigned *qa_frames,
                                struct sky_expr_option *option, bool *agent_mode,
                                struct sky_agent_session *session,
-                               const char **capture_path)
+                               const char **capture_path, bool *render_120)
 {
     const char *nonce = NULL;
     uint32_t seed;
     if (!parse_game_options(argc, argv, option, qa_frames, agent_mode, &nonce, &seed,
-                            capture_path)) {
-        fprintf(stderr, "Usage: z23-skycombat [--agent-stdio | --resident <64 lower hex nonce> --agent | --qa-frames=1..%u [--capture=PATH, needs --qa-frames]] [--seed=UINT32, default 1; agent or --qa-frames only] [--hud-part=<64 hex SHA-256>:<file> [--hud-pin-file=<file>]]\n",
+                            capture_path, render_120)) {
+        fprintf(stderr, "Usage: z23-skycombat [--agent-stdio | --resident <64 lower hex nonce> --agent | --qa-frames=1..%u [--capture=PATH, needs --qa-frames]] [--render-fps=120 (interactive only)] [--seed=UINT32, default 1; agent or --qa-frames only] [--hud-part=<64 hex SHA-256>:<file> [--hud-pin-file=<file>]]\n",
                 SKY_COMBAT_QA_FRAMES_MAX);
         return 2;
     }
@@ -739,7 +751,8 @@ static int prepare_game_window(int argc, char **argv, unsigned *qa_frames,
     }
     if (*agent_mode) SetTraceLogCallback(agent_trace_to_stderr);
     /* Initialize window */
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_VSYNC_HINT | FLAG_MSAA_4X_HINT);
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT |
+                   (*render_120 ? 0 : FLAG_VSYNC_HINT));
     InitWindow((*agent_mode || *qa_frames) ? 960 : SCREEN_WIDTH,
                (*agent_mode || *qa_frames) ? 540 : SCREEN_HEIGHT,
                "Sky Combat - Multiplayer Ultimate");
@@ -747,9 +760,10 @@ static int prepare_game_window(int argc, char **argv, unsigned *qa_frames,
         fprintf(stderr, "Sky Combat: window initialization failed\n");
         return 1;
     }
-    SetTargetFPS(TARGET_FPS);
+    SetTargetFPS(*render_120 ? 120 : TARGET_FPS);
     sky_game_runtime_begin(*agent_mode, seed);
     if (*qa_frames) sky_game_runtime_fix_step();
+    else if (*render_120) sky_game_runtime_enable_ticks();
     return 0;
 }
 static bool game_systems_ready(const multiplayer_game_t *game)
@@ -792,7 +806,8 @@ static void apply_boost_and_throttle(multiplayer_game_t *game,
     game->boost_timer -= dt;
 
     bool boost_pressed = input.speed_boost || 
-                       (!external && !game->input_system->model.connected && IsKeyPressed(KEY_SPACE));
+                       (game->paced ? game->paced_boost_tick :
+                        (!external && !game->input_system->model.connected && IsKeyPressed(KEY_SPACE)));
 
     if (boost_pressed && game->boost_timer <= 0) {
         game->boost_timer = 0.75f;
@@ -986,6 +1001,11 @@ static void render_ultimate_frame(multiplayer_game_t *game, float game_time,
 static bool game_action_pressed(multiplayer_game_t *game,
                                 const input_state_fast_t *input, bool external)
 {
+    if (game->paced) {
+        bool pressed = game->paced_action_pending;
+        game->paced_action_pending = false;
+        return pressed;
+    }
     bool down = input->fire_guns;
     if (!external)
         down = down || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_R) ||
@@ -1236,6 +1256,49 @@ static void qa_timing_report(const multiplayer_game_t *game)
     puts(line);
 }
 
+/* Poll once per presentation; retain one-shot input until a simulation tick. */
+static void advance_paced_frame(multiplayer_game_t *game,
+                                const struct sky_expr_option *option,
+                                struct sky_expr_hud *hud,
+                                struct sky_expr_notice *notice,
+                                struct sky_render_pacing *pacing,
+                                float *game_time, unsigned *rendered)
+{
+    float interval_ms;
+    double metric_start = game_metrics_begin(game, &interval_ms);
+    input_state_fast_t input = game_read_input(game, NULL);
+    game->paced_fire_pending |= input.fire_guns ||
+        (!game->input_system->model.connected && IsKeyDown(KEY_LEFT_CONTROL));
+    game->paced_controller_boost_pending |= input.speed_boost;
+    bool action = input.fire_guns || IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_R) ||
+                  IsKeyPressed(KEY_LEFT_CONTROL);
+    if (action && !game->action_latched) game->paced_action_pending = true;
+    game->action_latched = action;
+    if (!game->input_system->model.connected && IsKeyPressed(KEY_SPACE))
+        game->paced_boost_pending = true;
+    double elapsed = GetFrameTime();
+    unsigned ticks = sky_render_pacing_advance(pacing, elapsed);
+    poll_part_hud(option, game, hud, notice, (float)(isfinite(elapsed) && elapsed > 0
+                  ? fmin(elapsed, 0.1) : 0));
+    for (unsigned i = 0; i < ticks; ++i) {
+        sky_game_runtime_tick();
+        *game_time = (float)sky_game_runtime_time();
+        input_state_fast_t tick_input = input;
+        tick_input.fire_guns |= game->paced_fire_pending;
+        tick_input.speed_boost |= game->paced_controller_boost_pending;
+        game->paced_fire_pending = false;
+        game->paced_controller_boost_pending = false;
+        game->paced_boost_tick = game->paced_boost_pending;
+        game->paced_boost_pending = false;
+        game_handle_action(game, option, hud, notice, &tick_input, false, game_time);
+        game_simulate(game, tick_input, 1.0f / 60.0f, false);
+        game->paced_boost_tick = false;
+    }
+    render_ultimate_frame(game, *game_time, hud, notice, NULL);
+    game_metrics_end(game, metric_start, interval_ms, false);
+    ++*rendered;
+}
+
 /* The windowed (non-agent) loop. QA runs time each frame with a monotonic
  * clock into fixed storage; interactive runs take no timing at all. */
 static int run_frame_loop(multiplayer_game_t *game, const struct sky_expr_option *option,
@@ -1246,12 +1309,17 @@ static int run_frame_loop(multiplayer_game_t *game, const struct sky_expr_option
     struct sky_agent_capture shot = {0};
     float game_time = 0;
     unsigned rendered_frames = 0;
+    struct sky_render_pacing pacing = {0};
     while (game_frame_pending(qa_frames, rendered_frames)) {
         sky_game_raise_apply();
         bool last = capture_path && rendered_frames + 1 == qa_frames;
         uint64_t began = qa_frames ? sky_qa_now_us() : 0;
-        advance_ultimate_frame(game, option, part_hud, notice,
-                               &game_time, &rendered_frames, NULL, last ? &shot : NULL);
+        if (game->paced)
+            advance_paced_frame(game, option, part_hud, notice, &pacing,
+                                &game_time, &rendered_frames);
+        else
+            advance_ultimate_frame(game, option, part_hud, notice,
+                                   &game_time, &rendered_frames, NULL, last ? &shot : NULL);
         if (qa_frames) sky_qa_timing_record(&qa_timing, began, sky_qa_now_us());
     }
     int result = game_frame_result(qa_frames, rendered_frames);
@@ -1402,8 +1470,9 @@ int main(int argc, char **argv) {
     static struct sky_expr_hud part_hud;
     struct sky_expr_notice notice={0};
     const char *capture_path = NULL;
+    bool render_120 = false;
     int launch = prepare_game_window(argc, argv, &qa_frames, &option, &agent_mode, &session,
-                                     &capture_path);
+                                     &capture_path, &render_120);
     if (launch) { sky_agent_close(&session); return launch; }
     multiplayer_game_t game = {0};
     if (!game_init(&game, qa_frames, agent_mode, &option, &part_hud, &notice, capture_path)) {
@@ -1412,6 +1481,7 @@ int main(int argc, char **argv) {
         sky_agent_close(&session);
         return 1;
     }
+    game.paced = render_120;
     int result = game_run(&game, qa_frames, agent_mode, &session, &option,
                           &part_hud, &notice, capture_path);
     destroy_game_systems(&game);

@@ -4,6 +4,7 @@
 #include "test/host_tool_capture.h"
 #include "sky_combat/qa_frames.h"
 #include "sky_combat/qa_timing.h"
+#include "sky_combat/render_pacing.h"
 #include "../../../apps/skycombat/src/qa_timing.c"
 #include "platform/resident_launch.h"
 #include "json/json.h"
@@ -1113,6 +1114,59 @@ _test_next:;
     return failures;
 }
 
+static int skycombat_pacing_entry(void)
+{
+    int failures = 0;
+    const char *args[] = {QA_ENTRY, "--fixture-pace", "--render-fps=120", NULL};
+    char output[16384] = {0}, diagnostics[513] = {0};
+    TEST("interactive pacing: bounded accumulation ignores invalid time") {
+        struct sky_render_pacing pacing = {0};
+        ASSERT_EQ(sky_render_pacing_advance(&pacing, 1.0 / 120.0), 0u);
+        ASSERT_EQ(sky_render_pacing_advance(&pacing, 1.0 / 120.0), 1u);
+        ASSERT_EQ(sky_render_pacing_advance(&pacing, -1.0), 0u);
+        ASSERT_EQ(sky_render_pacing_advance(&pacing, NAN), 0u);
+        ASSERT_EQ(sky_render_pacing_advance(&pacing, 30.0), 6u);
+        PASS();
+    }
+    TEST("interactive pacing: normal entry presents render-only frames and advances fixed ticks") {
+        int rc = skycombat_agent_capture(args, output, sizeof(output), diagnostics);
+        if (rc || !strstr(output, "QA_PACING")) fprintf(stderr, "%s %s", output, diagnostics);
+        ASSERT_EQ(rc, 0);
+        ASSERT(strstr(output, "QA_PACING fps=120 frames=8 ticks=4 render_only=4 sim=4 guns=1 boosts=1"));
+        PASS();
+    }
+    const char *held[] = {QA_ENTRY, "--fixture-pace-catchup", "--render-fps=120", NULL};
+    memset(output, 0, sizeof output);
+    memset(diagnostics, 0, sizeof diagnostics);
+    TEST("interactive pacing: held fire survives bounded catch-up") {
+        int rc = skycombat_agent_capture(held, output, sizeof output, diagnostics);
+        if (rc || !strstr(output, "QA_PACING")) fprintf(stderr, "%s %s", output, diagnostics);
+        ASSERT_EQ(rc, 0);
+        ASSERT(strstr(output, "QA_PACING fps=120 frames=8 ticks=48 render_only=0 sim=48 guns=48"));
+        PASS();
+    }
+    const char *bad[] = {"--render-fps=0", "--render-fps=60", "--render-fps=0120", "--render-fps=120x"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        const char *invalid[] = {QA_ENTRY, bad[i], NULL};
+        memset(output, 0, sizeof output);
+        memset(diagnostics, 0, sizeof diagnostics);
+        TEST("interactive pacing: invalid rate refuses before window creation") {
+            ASSERT_EQ(skycombat_agent_capture(invalid, output, sizeof output, diagnostics), 2);
+            ASSERT(strstr(output, "windows=0"));
+            PASS();
+        }
+    }
+    const char *conflict[] = {QA_ENTRY, "--render-fps=120", "--qa-frames=1", NULL};
+    memset(output, 0, sizeof output);
+    TEST("interactive pacing: QA and interactive modes cannot combine") {
+        ASSERT_EQ(skycombat_agent_capture(conflict, output, sizeof output, diagnostics), 2);
+        ASSERT(strstr(output, "windows=0"));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_skycombat_qa_frames(void);
 int test_skycombat_qa_frames(void)
 {
@@ -1186,6 +1240,7 @@ _test_next:;
     failures += skycombat_capture_file();
     failures += skycombat_capture_colour();
     failures += skycombat_capture_usage();
+    failures += skycombat_pacing_entry();
     failures += skycombat_capture_write_failures();
     failures += skycombat_held_keyboard_fire();
     failures += skycombat_agent_session();

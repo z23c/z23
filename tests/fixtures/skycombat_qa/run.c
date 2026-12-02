@@ -24,6 +24,10 @@
 #endif
 static unsigned qa_windows, qa_frames, qa_closed, qa_destroyed, qa_unloads;
 static unsigned qa_keys, qa_polls, qa_ticks;
+static bool qa_paced_fixture, qa_paced_catchup;
+static unsigned qa_sonic_calls;
+static unsigned qa_target_fps, qa_render_only;
+static uint64_t qa_prior_tick;
 static unsigned qa_events;
 static bool qa_resident;
 static unsigned qa_original_closed;
@@ -204,7 +208,7 @@ void InitWindow(int width, int height, [[maybe_unused]] const char *title) {
     if (qa_resident) puts("QA_RESIDENT window stdout");
 }
 void SetRandomSeed(unsigned int seed) { ++qa_seed_calls; qa_last_seed = seed; }
-void SetTargetFPS([[maybe_unused]] int fps) {  }
+void SetTargetFPS(int fps) { qa_target_fps = (unsigned)fps; }
 aircraft_manager_t* aircraft_manager_create(void) { return &qa_aircraft; }
 powerup_manager_t* powerup_manager_create(void) { return &qa_powerups; }
 match_state_t* match_state_create([[maybe_unused]] match_type_t type) { return &qa_match; }
@@ -234,7 +238,7 @@ void cyberpunk_world_generate([[maybe_unused]] cyberpunk_world_t* world, [[maybe
 void cyberpunk_set_theme_blade_runner([[maybe_unused]] cyberpunk_world_t* world) {  }
 RenderTexture2D LoadRenderTexture([[maybe_unused]] int width, [[maybe_unused]] int height) { return (RenderTexture2D){0}; }
 bool WindowShouldClose(void) { return qa_frames >= qa_close_after; }
-float GetFrameTime(void) { return 1.0f / 60.0f; }
+float GetFrameTime(void) { return qa_paced_catchup ? 0.1f : qa_paced_fixture ? 1.0f / 120.0f : 1.0f / 60.0f; }
 double GetTime(void) { return (double)qa_frames / 60.0 + (double)qa_time_skew * (0.37 + 0.013 * (double)(qa_frames % 7)); }
 bool IsKeyDown(int key) {
     ++qa_keys;
@@ -244,11 +248,12 @@ void aircraft_update_responsive([[maybe_unused]] aircraft_t* aircraft, float sti
 bool IsKeyPressed(int key) {
     ++qa_keys;
     if (qa_hold_left_ctrl && key == KEY_LEFT_CONTROL) return qa_frames == 0;
+    if (qa_paced_fixture && key == KEY_ENTER) return qa_frames == 0;
     if (qa_agent) return true;
     return qa_hud_keys && ((key == KEY_F6 && qa_frames == 1) ||
         (key == KEY_F7 && (qa_frames == 2 || qa_frames == 3)));
 }
-void effects_sonic_boom([[maybe_unused]] effects_manager_t* manager, [[maybe_unused]] Vector3 pos, [[maybe_unused]] Vector3 direction) {  }
+void effects_sonic_boom([[maybe_unused]] effects_manager_t* manager, [[maybe_unused]] Vector3 pos, [[maybe_unused]] Vector3 direction) { ++qa_sonic_calls; }
 Vector3 aircraft_get_forward_vector([[maybe_unused]] aircraft_t* aircraft) { return (Vector3){0}; }
 void effects_screen_shake([[maybe_unused]] effects_manager_t* manager, [[maybe_unused]] float intensity, [[maybe_unused]] float duration) {  }
 void effects_screen_flash([[maybe_unused]] effects_manager_t* manager, [[maybe_unused]] Color color, [[maybe_unused]] float duration) {  }
@@ -277,14 +282,30 @@ void BeginDrawing(void) {
 }
 void DrawTextureRec([[maybe_unused]] Texture2D texture, [[maybe_unused]] Rectangle rec, [[maybe_unused]] Vector2 position, [[maybe_unused]] Color tint) {  }
 void effects_draw_ui([[maybe_unused]] effects_manager_t* manager, [[maybe_unused]] int screen_width, [[maybe_unused]] int screen_height) {  }
-void EndDrawing(void) { ++qa_frames; }
+void EndDrawing(void) {
+    uint64_t tick = sky_game_runtime_ticks();
+    if (qa_paced_fixture && tick == qa_prior_tick) ++qa_render_only;
+    qa_prior_tick = tick;
+    ++qa_frames;
+}
 void UnloadRenderTexture([[maybe_unused]] RenderTexture2D target) { ++qa_unloads; }
-void input_controller_fast_update([[maybe_unused]] input_controller_fast_t* controller) { ++qa_polls; }
+void input_controller_fast_update([[maybe_unused]] input_controller_fast_t* controller) {
+    ++qa_polls;
+    if (qa_paced_fixture) {
+        qa_input.model.connected = true;
+        qa_input.model.actions = (qa_paced_catchup || qa_frames == 0)
+            ? ACTION_FIRE_GUNS | ACTION_SPEED_BOOST : 0;
+    }
+}
 bool IsWindowReady(void) { return qa_windows > 0 && !qa_window_failed; }
 
 static bool qa_agent_flag(const char *arg, int *prefix)
 {
-    if (strcmp(arg, "--fixture-resize-fails") == 0) qa_resize_fails = true;
+    if (strcmp(arg, "--fixture-pace-catchup") == 0) {
+        qa_paced_fixture = qa_paced_catchup = true; qa_capture_ok = true; qa_close_after = 8;
+    } else if (strcmp(arg, "--fixture-pace") == 0) {
+        qa_paced_fixture = true; qa_capture_ok = true; qa_close_after = 8;
+    } else if (strcmp(arg, "--fixture-resize-fails") == 0) qa_resize_fails = true;
     else if (strcmp(arg, "--fixture-capture-ok") == 0) qa_capture_ok = true;
     else if (strcmp(arg, "--fixture-held-left-ctrl") == 0) {
         qa_hold_left_ctrl = true;
@@ -478,6 +499,9 @@ static int qa_finish(int result, FILE *agent_input)
         result, qa_windows, qa_frames, qa_closed, qa_destroyed, qa_unloads);
     qa_print_seed();
     qa_print_clock();
+    if (qa_paced_fixture) printf("QA_PACING fps=%u frames=%u ticks=%llu render_only=%u sim=%u guns=%u boosts=%u\n",
+        qa_target_fps, qa_frames, (unsigned long long)sky_game_runtime_ticks(),
+        qa_render_only, qa_ticks, qa_weapon_manager_calls, qa_sonic_calls);
     if (qa_agent && !(qa_original_closed & 4u)) fprintf(stderr, "QA_AGENT ticks=%u keys=%u polls=%u stick=%.3f,%.3f\n",
         qa_ticks, qa_keys, qa_polls, (double)qa_stick_x, (double)qa_stick_y);
     if (qa_resident && !(qa_original_closed & 4u)) fprintf(stderr, "QA_RESIDENT events=%u\n", qa_events);
