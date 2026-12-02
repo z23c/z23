@@ -2,6 +2,8 @@
 
 # z23-wallet
 
+Track Windows behavior against the pinned reference in the [beta15 wallet parity checklist](BETA15.md).
+
 A lightweight wallet window for a Z23 node or a legacy zclassicd, 100% C23: no
 C++, no Qt, no JavaScript, no web view. It draws its own pixels through
 `platform/modules/gui` and talks to the node over loopback JSON-RPC. It links
