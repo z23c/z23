@@ -4113,6 +4113,140 @@ static bool bf_package_action(struct node_db *ndb, struct db_build_job *job,
         db_build_action_save(ndb, action);
 }
 
+static bool bf_strict_package_fixture(struct node_db *ndb, const char *dir,
+    const struct test_accepted_work_fixture *source,
+    struct test_accepted_work_fixture *strict, struct db_build_job *job,
+    struct db_build_action *action)
+{
+    *strict = *source;
+    strict->accepted.policy.required_proofs |= VCS_ZCODE_PROOF_LOCAL_REPRODUCTION;
+    uint8_t policy_wire[VCS_ZCODE_PROOF_POLICY_WIRE_BYTES];
+    uint8_t task_wire[VCS_ZCODE_TASK_WIRE_BYTES];
+    uint8_t candidate_wire[VCS_ZCODE_CANDIDATE_WIRE_BYTES];
+    if (vcs_zcode_proof_policy_root(&strict->accepted.policy,
+            strict->accepted.proof_policy_root) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_proof_policy_serialize(&strict->accepted.policy, policy_wire) != VCS_ZCODE_DEV_OK ||
+        !vcs_object_put_addressed(dir, strict->accepted.proof_policy_root,
+                                  policy_wire, sizeof(policy_wire))) return false;
+    memcpy(strict->accepted.task.proof_policy_root, strict->accepted.proof_policy_root, 32);
+    if (vcs_zcode_task_root(&strict->accepted.task, strict->accepted.task_root) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_task_serialize(&strict->accepted.task, task_wire) != VCS_ZCODE_DEV_OK ||
+        !vcs_object_put_addressed(dir, strict->accepted.task_root, task_wire, sizeof(task_wire)))
+        return false;
+    memcpy(strict->accepted.candidate.task_root, strict->accepted.task_root, 32);
+    if (vcs_zcode_candidate_root(&strict->accepted.candidate,
+            strict->accepted.candidate_root) != VCS_ZCODE_DEV_OK ||
+        vcs_zcode_candidate_serialize(&strict->accepted.candidate, candidate_wire) != VCS_ZCODE_DEV_OK ||
+        !vcs_object_put_addressed(dir, strict->accepted.candidate_root,
+                                  candidate_wire, sizeof(candidate_wire))) return false;
+    zcl_hex_encode(strict->accepted.task_root, 32, action->task_root_sha3);
+    zcl_hex_encode(strict->accepted.candidate_root, 32, action->candidate_root_sha3);
+    zcl_hex_encode(strict->accepted.proof_policy_root, 32, action->proof_policy_root_sha3);
+    return bf_package_action(ndb, job, action);
+}
+
+static int test_bf_package_approved_quorum(
+    struct node_db *ndb, const char *dir, int64_t now,
+    const struct test_accepted_work_fixture *fixture,
+    const struct db_build_job *job, const struct db_build_action *action,
+    const struct vcs_zcode_work_receipt_v1 *work,
+    const struct db_build_receipt *row)
+{
+    int failures = 0;
+    bool transaction_open = false;
+    TEST("build_fabric: approved package quorum does not claim clean shadow") {
+        ASSERT(node_db_begin(ndb));
+        transaction_open = true;
+        struct db_build_job package_job = *job;
+        struct db_build_action package_action = *action;
+        ASSERT(bf_package_action(ndb, &package_job, &package_action));
+        struct vcs_zcode_work_receipt_v1 local = *work;
+        ASSERT(zcl_hex_decode_lower(package_action.action_id, local.action_root, 32));
+        struct db_build_receipt local_row = *row;
+        (void)snprintf(local_row.trust_state, sizeof(local_row.trust_state), "LOCAL_ACCEPTED");
+        ASSERT(bf_package_conflict_receipt(ndb, dir, fixture, &package_action,
+                                           &local, &local_row, false).ok);
+        struct build_fabric_proof_evaluation one = {0};
+        ASSERT(build_fabric_proof_evaluate_readonly(ndb, dir,
+            package_action.action_id, now, &one).ok);
+        ASSERT_EQ(one.compile_receipts, 1u);
+        struct test_accepted_work_fixture other = *fixture;
+        uint8_t seed[32]; memset(seed, 0x6e, sizeof(seed));
+        ed25519_keypair(other.signer_pubkey, other.signer_secret, seed);
+        struct db_build_worker worker;
+        bf_worker(&worker);
+        bf_worker_id_from_pubkey(other.signer_pubkey, worker.worker_id);
+        zcl_hex_encode(other.signer_pubkey, 32, worker.signer_pubkey);
+        worker.approved_at = now - 30; worker.last_seen_at = now - 30;
+        ASSERT(db_build_worker_save(ndb, &worker));
+        struct vcs_zcode_work_receipt_v1 remote = *work;
+        memcpy(remote.action_root, local.action_root, 32);
+        struct db_build_receipt remote_row = *row;
+        (void)snprintf(remote_row.worker_id, sizeof(remote_row.worker_id), "%s", worker.worker_id);
+        (void)snprintf(remote_row.trust_state, sizeof(remote_row.trust_state), "REMOTE_OBSERVED");
+        ASSERT(bf_package_conflict_receipt(ndb, dir, &other, &package_action,
+                                           &remote, &remote_row, false).ok);
+        struct build_fabric_proof_evaluation two = {0};
+        ASSERT(build_fabric_proof_evaluate_readonly(ndb, dir,
+            package_action.action_id, now, &two).ok);
+        ASSERT_EQ(two.valid_receipts, 3u);
+        ASSERT_EQ(two.compile_receipts, 2u);
+        ASSERT_EQ(two.matching_receipts, 2u);
+        ASSERT_EQ(two.test_receipts, 2u);
+        ASSERT_EQ(two.proof_receipt_count, 2u);
+        ASSERT(!two.local_reproduced);
+        worker.approved = 0;
+        ASSERT(db_build_worker_save(ndb, &worker));
+        struct build_fabric_proof_evaluation unapproved = {0};
+        ASSERT(build_fabric_proof_evaluate_readonly(ndb, dir,
+            package_action.action_id, now, &unapproved).ok);
+        ASSERT_EQ(unapproved.compile_receipts, 1u);
+        ASSERT_EQ(unapproved.proof_receipt_count, 1u);
+        ASSERT(!unapproved.local_reproduced);
+        worker.approved = 1;
+        ASSERT(db_build_worker_save(ndb, &worker));
+        struct test_accepted_work_fixture strict;
+        struct db_build_job strict_job = *job;
+        struct db_build_action strict_action = *action;
+        strict_action.sequence += 7;
+        ASSERT(bf_strict_package_fixture(ndb, dir, fixture, &strict,
+                                         &strict_job, &strict_action));
+        struct vcs_zcode_work_receipt_v1 strict_local = *work;
+        memcpy(strict_local.task_root, strict.accepted.task_root, 32);
+        memcpy(strict_local.candidate_root, strict.accepted.candidate_root, 32);
+        memcpy(strict_local.proof_policy_root, strict.accepted.proof_policy_root, 32);
+        ASSERT(zcl_hex_decode_lower(strict_action.action_id, strict_local.action_root, 32));
+        struct vcs_zcode_work_receipt_v1 strict_remote = strict_local;
+        ASSERT(bf_package_conflict_receipt(ndb, dir, &strict, &strict_action,
+                                           &strict_local, &local_row, false).ok);
+        struct test_accepted_work_fixture strict_other = strict;
+        memcpy(strict_other.signer_secret, other.signer_secret, 32);
+        memcpy(strict_other.signer_pubkey, other.signer_pubkey, 32);
+        ASSERT(bf_package_conflict_receipt(ndb, dir, &strict_other, &strict_action,
+                                           &strict_remote, &remote_row, false).ok);
+        struct build_fabric_proof_evaluation required_shadow = {0};
+        ASSERT(build_fabric_proof_evaluate_readonly(ndb, dir,
+            strict_action.action_id, now, &required_shadow).ok);
+        ASSERT_EQ(required_shadow.compile_receipts, 2u);
+        ASSERT(!required_shadow.local_reproduced);
+        ASSERT(!required_shadow.policy_satisfied);
+        struct vcs_zcode_work_receipt_v1 different = *work;
+        memcpy(different.action_root, local.action_root, 32);
+        memset(different.output_root, 0xe1, 32);
+        ASSERT(bf_package_conflict_receipt(ndb, dir, &other, &package_action,
+                                           &different, &remote_row, false).ok);
+        struct build_fabric_proof_evaluation conflict = {0};
+        struct zcl_result refused = build_fabric_proof_evaluate_readonly(
+            ndb, dir, package_action.action_id, now, &conflict);
+        ASSERT(!refused.ok);
+        ASSERT_STR_EQ(refused.message, "proof_observation_conflict");
+        ASSERT(!conflict.policy_satisfied);
+        PASS();
+    } _test_next:;
+    if (transaction_open && !node_db_rollback(ndb)) failures++;
+    return failures;
+}
+
 static int test_bf_package_proof_conflicts(
     struct node_db *ndb, const char *dir, int64_t now,
     const struct test_accepted_work_fixture *fixture,
@@ -5204,6 +5338,8 @@ static int test_bf_proof_materialization(void)
         for (unsigned scenario = 0; scenario < 4; scenario++)
             failures += test_bf_package_proof_conflicts(
                 &ndb, dir, now, &fixture, &job, &action, &work, &row, scenario);
+        failures += test_bf_package_approved_quorum(
+            &ndb, dir, now, &fixture, &job, &action, &work, &row);
         db_changes = sqlite3_total_changes(ndb.db);
 
         struct build_fabric_proof_evaluation authoritative = {0};

@@ -248,6 +248,7 @@ struct bf_verified_receipt {
     bool clean_shadow;
     bool review_approved;
     bool package_test_passed;
+    bool package_evidence;
 };
 
 static int bf_root_compare(const void *left, const void *right)
@@ -896,6 +897,8 @@ static struct zcl_result bf_read_row(const struct bf_eval_ctx *c,
     slot->approved = approved;
     slot->local = local;
     slot->package_test_passed = package_test_passed;
+    slot->package_evidence = strcmp(receipt_action.kind,
+                                    VCS_BUILD_ACTION_KIND_PACKAGE_V1) == 0;
     *accepted = true;
     return ZCL_OK;
 }
@@ -992,6 +995,11 @@ static bool bf_shadow_compare_remotes(struct node_db *ndb,
         struct bf_verified_receipt *remote = &snap->valid[i];
         if (remote->local || remote->work_kind != VCS_ZCODE_WORK_BUILD ||
             memcmp(remote->evidence_output, snap->selected_output, 32) != 0)
+            continue;
+        const struct bf_verified_receipt *local = &snap->valid[local_build];
+        if (local->package_evidence && remote->package_evidence &&
+            !local->row.observation_sha3[0] && !remote->row.observation_sha3[0] &&
+            memcmp(local->receipt.action_root, remote->receipt.action_root, 32) == 0)
             continue;
         struct build_fabric_shadow_match shadow = {0};
         remote->shadow_checked = true;
