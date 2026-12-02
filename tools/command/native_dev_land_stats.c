@@ -1997,6 +1997,22 @@ static void ls_refuse(struct zcl_command_reply *reply, int exit_code,
                            stage, false, false, msg, evidence);
 }
 
+static void ls_check_report_budget(const struct zcl_command_request *request,
+                                   struct zcl_command_reply *reply)
+{
+    size_t budget = request && request->spec && request->spec->budget_bytes > 0
+        ? (size_t)request->spec->budget_bytes : SIZE_MAX;
+    if (request && request->success_data_budget_provided &&
+        request->success_data_budget < budget)
+        budget = request->success_data_budget;
+    if (json_write(&reply->data, NULL, 0) > budget) {
+        json_set_object(&reply->data);
+        ls_refuse(reply, ZCL_COMMAND_EXIT_FAILED, "BUDGET_TOO_SMALL", "report",
+                  "the serialized land stats exceed the reply budget; try fewer hours",
+                  "dev.land.stats");
+    }
+}
+
 static void ls_invalid(struct zcl_command_reply *reply, const char *msg,
                        const char *evidence)
 {
@@ -2120,7 +2136,9 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
         else if (s->attempt_error)
             ls_refuse(reply, ZCL_COMMAND_EXIT_FAILED, "ATTEMPT_UNREADABLE", "read",
                       "an attempt's phases cannot be read", attempts);
-        else
+        else {
             ls_report(s, &src, path, hours, now, reply);
+            ls_check_report_budget(request, reply);
+        }
     }
 }

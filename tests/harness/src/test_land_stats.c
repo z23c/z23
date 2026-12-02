@@ -1546,6 +1546,29 @@ int test_land_stats(void)
     (void)snprintf(ledger, sizeof(ledger), "%s/outcomes.jsonl", dir);
     (void)snprintf(v2, sizeof(v2), "%s/v2.jsonl", dir);
     dls_fixture(ledger);
+    struct dls_call c;
+    dls_run(&c, ledger, 24);
+    size_t bytes = json_write(&c.reply.data, NULL, 0);
+    TEST("land.stats: caller allowance applies to serialized report bytes") {
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(bytes > 1);
+        c.request.success_data_budget_provided = true;
+        c.request.success_data_budget = bytes;
+        zcl_command_reply_free(&c.reply);
+        zcl_command_reply_init(&c.reply, "zcl.land_stats.v1");
+        zcl_native_handle_dev_land_stats(&c.request, &c.reply);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        c.request.success_data_budget--;
+        zcl_command_reply_free(&c.reply);
+        zcl_command_reply_init(&c.reply, "zcl.land_stats.v1");
+        zcl_native_handle_dev_land_stats(&c.request, &c.reply);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "BUDGET_TOO_SMALL");
+        ASSERT_EQ((int)json_size(&c.reply.data), 0);
+        PASS();
+    }
+_test_next:;
+    dls_end(&c);
     failures += dls_totals_case(ledger);
     failures += dls_window_case(ledger);
     failures += dls_read_error_case(dir);
