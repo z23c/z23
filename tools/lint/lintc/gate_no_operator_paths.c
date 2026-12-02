@@ -57,6 +57,9 @@ int nop_curn[NOP_ROWS];
 int nop_ncur;
 static char g_buf[NOP_BUF];
 static char g_ovr[NOP_OVR];
+static char g_pat_a[16];
+static char g_pat_b[16];
+static size_t g_pat_a_len, g_pat_b_len;
 static regex_t g_re_abs, g_re_host;
 static int g_re_ok;
 static int g_err;
@@ -124,19 +127,45 @@ static int nop_read_file(const char *path, size_t *len, int *binary)
         return 2;
     }
     size_t n = fread(g_buf, 1, (size_t)NOP_BUF - 1, f);
+    int more = !ferror(f) && n == (size_t)NOP_BUF - 1 && fgetc(f) != EOF;
     if (ferror(f)) {
         fclose(f);
         fprintf(stderr, "%s: read error on %s\n", nop_gate_name, path);
         return 2;
     }
-    if (n == (size_t)NOP_BUF - 1 && fgetc(f) != EOF) {
+    if (more) {
         fclose(f);
         return nop_ovf("file buffer", NOP_BUF);
     }
-    fclose(f);
+    if (fclose(f) != 0) {
+        fprintf(stderr, "%s: read error on %s\n", nop_gate_name, path);
+        return 2;
+    }
     g_buf[n] = '\0';
     *len = n;
     *binary = memchr(g_buf, '\0', n < 8000 ? n : 8000) != NULL;
+    return 0;
+}
+
+/* Bounds-safe raw-byte needle scan over [0..len), resilient to embedded NULs
+ * past byte 8000. Used as a prefilter before line-splitting and regexec. */
+static int nop_buf_has(const char *buf, size_t len, const char *pat,
+                       size_t plen)
+{
+    if (plen == 0 || len < plen)
+        return 0;
+    const unsigned char c0 = (unsigned char)pat[0];
+    size_t tail = plen - 1;
+    const char *cur = buf;
+    const char *lim = buf + len - tail;
+    while (cur < lim) {
+        const char *m = memchr(cur, c0, (size_t)(lim - cur));
+        if (!m)
+            return 0;
+        if (tail == 0 || memcmp(m + 1, pat + 1, tail) == 0)
+            return 1;
+        cur = m + 1;
+    }
     return 0;
 }
 
@@ -214,8 +243,10 @@ static void nop_host_hit(const char *m, size_t n, void *ctx)
 
 static void nop_p1_line(const char *line, void *ctx)
 {
-    nop_each_match(&g_re_abs, line, nop_abs_hit, ctx);
-    nop_each_match(&g_re_host, line, nop_host_hit, NULL);
+    if (strstr(line, g_pat_a) || strstr(line, g_pat_b))
+        nop_each_match(&g_re_abs, line, nop_abs_hit, ctx);
+    if (strstr(line, "\"host"))
+        nop_each_match(&g_re_host, line, nop_host_hit, NULL);
 }
 
 /* ── occurrence counting (manual, replicating grep -o semantics) ────────── */
@@ -298,18 +329,31 @@ static long nop_field_count(const char *line, const char *tok)
     return n;
 }
 
-struct nop_tokcnt { const char *tok; long total; };
+struct nop_batch {
+    const char *btok[NOP_TOKN];
+    size_t blen[NOP_TOKN];
+    size_t nb;
+    const char *ctok[NOP_TOKN];
+    size_t clen[NOP_TOKN];
+    size_t nc;
+};
 
-static void nop_word_line(const char *line, void *ctx)
-{
-    struct nop_tokcnt *c = ctx;
-    c->total += nop_word_count(line, c->tok);
-}
+struct nop_file_hits {
+    const char *btok[NOP_TOKN];
+    size_t nb;
+    const char *ctok[NOP_TOKN];
+    size_t nc;
+    long btotal;
+    long ctotal;
+};
 
-static void nop_field_line(const char *line, void *ctx)
+static void nop_batch_line(const char *line, void *ctx)
 {
-    struct nop_tokcnt *c = ctx;
-    c->total += nop_field_count(line, c->tok);
+    struct nop_file_hits *h = ctx;
+    for (size_t i = 0; i < h->nb; i++)
+        h->btotal += nop_word_count(line, h->btok[i]);
+    for (size_t i = 0; i < h->nc; i++)
+        h->ctotal += nop_field_count(line, h->ctok[i]);
 }
 
 /* ── current-count table ────────────────────────────────────────────────── */
@@ -393,6 +437,12 @@ static int nop_re_compile(void)
 {
     char pat[NOP_PAT];
     int rc;
+    int la = snprintf(g_pat_a, sizeof g_pat_a, "/%s/", k_root_a);
+    int lb = snprintf(g_pat_b, sizeof g_pat_b, "/%s/", k_root_b);
+    if (ovf(la, sizeof g_pat_a) || ovf(lb, sizeof g_pat_b))
+        return 2;
+    g_pat_a_len = (size_t)la;
+    g_pat_b_len = (size_t)lb;
     if (ovf(snprintf(pat, sizeof pat, "/(%s|%s)/[A-Za-z0-9][A-Za-z0-9._-]*",
                      k_root_a, k_root_b), sizeof pat))
         return 2;
@@ -424,6 +474,10 @@ static int nop_pass1_file(const char *path)
         return rc;
     if (bin)
         return 0;
+    if (!nop_buf_has(g_buf, len, g_pat_a, g_pat_a_len)
+        && !nop_buf_has(g_buf, len, g_pat_b, g_pat_b_len)
+        && !nop_buf_has(g_buf, len, "\"host", 5))
+        return 0;
     struct nop_p1 p = { 0 };
     nop_for_line(g_buf, len, nop_p1_line, &p);
     if (g_err)
@@ -445,43 +499,62 @@ static int nop_pass1(int override)
     return 0;
 }
 
-static int nop_count_token(const char *prong, const char *tok, int override)
+static void nop_collect_batch(struct nop_batch *b)
 {
-    int host = prong[0] == 'C';
-    for (size_t i = 0; i < g_nfiles; i++) {
-        if (!override && strcmp(g_files[i], nop_baseline) == 0)
+    b->nb = 0;
+    b->nc = 0;
+    for (size_t i = 0; i < g_natok; i++) {
+        if (!nop_tok_usable(g_atok[i]))
             continue;
-        size_t len;
-        int bin;
-        int rc = nop_read_file(g_files[i], &len, &bin);
-        if (rc)
-            return rc;
-        if (bin)
-            continue;
-        struct nop_tokcnt c = { tok, 0 };
-        nop_for_line(g_buf, len, host ? nop_field_line : nop_word_line, &c);
-        if (c.total > 0) {
-            rc = nop_cur_add(prong, g_files[i], (int)c.total);
-            if (rc)
-                return rc;
-        }
+        b->btok[b->nb] = g_atok[i];
+        b->blen[b->nb] = strlen(g_atok[i]);
+        b->nb++;
     }
+    for (size_t i = 0; i < g_nhtok; i++) {
+        if (!nop_host_usable(g_htok[i]))
+            continue;
+        b->ctok[b->nc] = g_htok[i];
+        b->clen[b->nc] = strlen(g_htok[i]);
+        b->nc++;
+    }
+}
+
+static int nop_count_file(const char *path, const struct nop_batch *b)
+{
+    size_t len;
+    int bin;
+    int rc = nop_read_file(path, &len, &bin);
+    if (rc || bin)
+        return rc;
+    struct nop_file_hits h = { .nb = 0, .nc = 0, .btotal = 0, .ctotal = 0 };
+    for (size_t k = 0; k < b->nb; k++)
+        if (nop_buf_has(g_buf, len, b->btok[k], b->blen[k]))
+            h.btok[h.nb++] = b->btok[k];
+    if (b->nc > 0 && nop_buf_has(g_buf, len, "\"host", 5)) {
+        for (size_t k = 0; k < b->nc; k++)
+            if (nop_buf_has(g_buf, len, b->ctok[k], b->clen[k]))
+                h.ctok[h.nc++] = b->ctok[k];
+    }
+    if (h.nb == 0 && h.nc == 0)
+        return 0;
+    nop_for_line(g_buf, len, nop_batch_line, &h);
+    if (h.btotal > 0 && nop_cur_add("B", path, (int)h.btotal) != 0)
+        return 2;
+    if (h.ctotal > 0 && nop_cur_add("C", path, (int)h.ctotal) != 0)
+        return 2;
     return 0;
 }
 
 static int nop_prong_counts(int override)
 {
-    for (size_t i = 0; i < g_natok; i++) {
-        if (!nop_tok_usable(g_atok[i]))
+    static struct nop_batch b;
+    nop_collect_batch(&b);
+    if (b.nb == 0 && b.nc == 0)
+        return 0;
+    for (size_t i = 0; i < g_nfiles; i++) {
+        if (!override && strcmp(g_files[i], nop_baseline) == 0)
             continue;
-        int rc = nop_count_token("B", g_atok[i], override);
-        if (rc)
-            return rc;
-    }
-    for (size_t i = 0; i < g_nhtok; i++) {
-        if (!nop_host_usable(g_htok[i]))
-            continue;
-        int rc = nop_count_token("C", g_htok[i], override);
+        int rc = nop_count_file(g_files[i], &b);
         if (rc)
             return rc;
     }
