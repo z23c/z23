@@ -17,6 +17,7 @@
 
 #include "config/boot_internal.h"
 #include "config/mesh_stream.h"
+#include "../../../engine/composition/src/boot_mesh_status_internal.h"
 #include "config/runtime.h"
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_stream_loopback.h"
@@ -34,6 +35,7 @@
 #include "platform/clock.h"
 #include "platform/private_directory.h"
 #include "services/p2p_node_noise.h"
+#include "vcs/zcode_dht_service.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -949,6 +951,96 @@ _test_next:
     return failures;
 }
 
+static void stream_test_clear_raw(struct p2p_node *node, struct send_segment *sentinel)
+{
+    zcl_mutex_lock(&node->cs_send);
+    while (sentinel->next) {
+        struct send_segment *next = sentinel->next;
+        sentinel->next = next->next;
+        send_segment_free(next);
+    }
+    node->send_tail = sentinel;
+    node->send_size = 0;
+    node->send_offset = 0;
+    zcl_mutex_unlock(&node->cs_send);
+}
+
+static int stream_test_case_least_queued(struct stream_multi *m,
+                                         struct net_manager *nm,
+                                         struct msg_processor *mp)
+{
+    int failures = 0;
+    const size_t busy = 0, quiet = 1;
+    TEST("mesh stream: choose the least queued authenticated session and bind it") {
+        const uint8_t pending[] = {1, 2, 3, 4, 5, 6, 7, 8};
+        struct p2p_node *list[] = {m->ia[busy], m->rb[busy], m->ia[quiet]};
+        stream_multi_order(nm, m, list, 3);
+        mesh_stream_test_reset();
+        stream_test_counters_reset();
+        struct noise_transport_snapshot selected = {0}, expected = {0};
+        ASSERT(boot_mesh_find_session_least_queued(nm, m->res_pub, &selected));
+        ASSERT(p2p_node_noise_snapshot(m->ia[busy], &expected));
+        ASSERT(memcmp(selected.transcript_hash, expected.transcript_hash, 32) == 0);
+        p2p_node_queue_raw(m->ia[busy], pending, sizeof pending);
+        ASSERT_EQ(m->ia[busy]->send_size, sizeof pending);
+        ASSERT_EQ(m->ia[quiet]->send_size, (size_t)0);
+        ASSERT(boot_mesh_find_session_least_queued(nm, m->res_pub, &selected));
+        ASSERT(p2p_node_noise_snapshot(m->ia[quiet], &expected));
+        ASSERT(memcmp(selected.remote_static, m->res_pub, 32) == 0);
+        ASSERT(memcmp(selected.transcript_hash, expected.transcript_hash, 32) == 0);
+        struct p2p_node *only[] = {m->ia[busy]};
+        stream_multi_order(nm, m, only, 1);
+        uint64_t id = UINT64_MAX;
+        ASSERT_EQ(mesh_stream_open_bound(STREAM_TEST_ECHO, m->res_pub, &selected,
+                    STREAM_TEST_WINDOW, (const uint8_t *)"hi", 2, NULL, &id),
+                  MESH_STREAM_REFUSED_PEER_NOT_CONNECTED);
+        ASSERT(boot_mesh_find_session_least_queued(nm, m->res_pub, &expected));
+        ASSERT(p2p_node_noise_snapshot(m->ia[busy], &selected));
+        ASSERT(memcmp(selected.transcript_hash, expected.transcript_hash, 32) == 0);
+        ASSERT(p2p_node_noise_snapshot(m->ia[quiet], &selected));
+        uint8_t stranger[32] = {0};
+        ASSERT(!boot_mesh_find_session_least_queued(nm, stranger, &expected));
+        stream_multi_order(nm, m, list, 3);
+        ASSERT_EQ(mesh_stream_open_bound(STREAM_TEST_ECHO, m->res_pub, &selected,
+                    STREAM_TEST_WINDOW, (const uint8_t *)"hi", 2, NULL, &id),
+                  MESH_STREAM_OK);
+        ASSERT_EQ(mesh_loop_pump(m->ia[quiet], m->iq[quiet], m->res[quiet], mp,
+                                 m->rb[quiet]), (size_t)1);
+        PASS();
+    }
+_test_next:
+    stream_test_clear_raw(m->ia[busy], m->iq[busy]);
+    mesh_loop_discard(m->rb[quiet], m->rq[quiet], m->ini[quiet]);
+    mesh_stream_test_reset();
+    return failures;
+}
+
+static int stream_test_case_eligibility_limit(struct stream_multi *m,
+                                               struct net_manager *nm)
+{
+    int failures = 0;
+    struct p2p_node **saved = nm->nodes;
+    size_t saved_count = nm->num_nodes;
+    struct p2p_node *nodes[VCS_ZCODE_DHT_SERVICE_MAX_PEERS + 1u];
+    TEST("mesh stream: least-queued selection preserves the ready-node bound") {
+        for (size_t i = 0; i < VCS_ZCODE_DHT_SERVICE_MAX_PEERS; i++)
+            nodes[i] = m->rb[0];
+        nodes[VCS_ZCODE_DHT_SERVICE_MAX_PEERS] = m->ia[0];
+        nm->nodes = nodes;
+        nm->num_nodes = VCS_ZCODE_DHT_SERVICE_MAX_PEERS + 1u;
+        struct noise_transport_snapshot snap = {0};
+        ASSERT(!boot_mesh_find_session_least_queued(nm, m->res_pub, &snap));
+        nodes[VCS_ZCODE_DHT_SERVICE_MAX_PEERS - 1u] = m->ia[0];
+        ASSERT(boot_mesh_find_session_least_queued(nm, m->res_pub, &snap));
+        ASSERT(memcmp(snap.remote_static, m->res_pub, 32) == 0);
+        PASS();
+    }
+_test_next:
+    nm->nodes = saved;
+    nm->num_nodes = saved_count;
+    return failures;
+}
+
 static int stream_test_case_multi_session(const char *dir,
                                           struct net_manager *nm,
                                           struct msg_processor *mp)
@@ -967,6 +1059,8 @@ static int stream_test_case_multi_session(const char *dir,
         failures += stream_test_case_bound_session_lost(&m, nm, mp);
         failures += stream_test_case_verdicts_other_session(&m, nm, mp);
         failures += stream_test_case_live_other_session(&m, nm, mp);
+        failures += stream_test_case_least_queued(&m, nm, mp);
+        failures += stream_test_case_eligibility_limit(&m, nm);
     }
 _test_next:
     nm->nodes = saved_nodes;

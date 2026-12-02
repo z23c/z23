@@ -598,6 +598,49 @@ static struct p2p_node *mesh_find_session(
     return found;
 }
 
+static void mesh_observe_release(struct net_manager *nm,
+                                 struct p2p_node *held[], size_t count);
+
+/* This is a per-node userspace queue observation, not a kernel TCP backlog.
+ * Capture references first; do not hold cs_nodes while taking cs_send. */
+bool boot_mesh_find_session_least_queued(
+    struct net_manager *nm, const uint8_t peer_noise[32],
+    struct noise_transport_snapshot *session_out)
+{
+    if (!nm || !peer_noise || !session_out) return false;
+    struct p2p_node *candidates[VCS_ZCODE_DHT_SERVICE_MAX_PEERS];
+    size_t count = 0;
+    zcl_mutex_lock(&nm->cs_nodes);
+    for (size_t i = 0; i < nm->num_nodes && count < VCS_ZCODE_DHT_SERVICE_MAX_PEERS; i++) {
+        struct p2p_node *node = nm->nodes[i];
+        if (!boot_zcode_dht_peer_ready(node)) continue;
+        candidates[count++] = node;
+        p2p_node_add_ref(node);
+    }
+    zcl_mutex_unlock(&nm->cs_nodes);
+
+    bool found = false;
+    size_t best_bytes = SIZE_MAX;
+    struct mesh_session_want want = {peer_noise, NULL, 0};
+    for (size_t i = 0; i < count; i++) {
+        struct p2p_node *node = candidates[i];
+        struct noise_transport_snapshot snapshot = {0};
+        if (!p2p_node_noise_snapshot(node, &snapshot) ||
+            !mesh_session_wanted(&snapshot, &want)) continue;
+        zcl_mutex_lock(&node->cs_send);
+        bool valid = node->send_size >= node->send_offset;
+        size_t queued = valid ? node->send_size - node->send_offset : 0;
+        zcl_mutex_unlock(&node->cs_send);
+        if (valid && (!found || queued < best_bytes)) {
+            found = true;
+            best_bytes = queued;
+            *session_out = snapshot;
+        }
+    }
+    mesh_observe_release(nm, candidates, count);
+    return found;
+}
+
 /* ── Complete session observation ─────────────────────────────────────── */
 
 /* Under cs_nodes, once: take a reference on every ready node, up to

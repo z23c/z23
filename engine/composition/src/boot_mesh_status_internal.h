@@ -62,6 +62,12 @@ bool boot_mesh_local_identity(struct node_db *ndb, const char *datadir,
 struct p2p_node *boot_mesh_find_session_peer(
     struct net_manager *nm, const uint8_t peer_noise[32],
     struct noise_transport_snapshot *session_out);
+/* Least userspace send backlog among ready sessions for this exact Noise static.
+ * Ties keep node-table order; the returned snapshot must bind any later OPEN.
+ * This observes queued bytes, not the kernel TCP buffer, and never dials. */
+bool boot_mesh_find_session_least_queued(
+    struct net_manager *nm, const uint8_t peer_noise[32],
+    struct noise_transport_snapshot *session_out);
 /* The bound variant: only the ready node whose session carries exactly this
  * transcript hash and connection generation (see boot_mesh_status.c). Use it
  * wherever a later step must stay on the session an earlier one chose. */

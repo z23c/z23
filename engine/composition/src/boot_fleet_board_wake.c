@@ -165,11 +165,9 @@ static bool wake_send(struct boot_svc_ctx *svc, const uint8_t peer[32])
     memset(&bind, 0, sizeof bind);
     if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr)
         return false;
-    struct p2p_node *node = boot_mesh_find_session_peer(
-        svc->msg_processor->net_mgr, peer, &snap);
-    if (!node)
+    if (!boot_mesh_find_session_least_queued(
+            svc->msg_processor->net_mgr, peer, &snap))
         return false;
-    p2p_node_release(node);
     memcpy(bind.transcript_hash, snap.transcript_hash, 32);
     bind.connection_generation = snap.connection_generation;
     bind.after = FLEET_BOARD_WAKE_AFTER;
@@ -178,8 +176,8 @@ static bool wake_send(struct boot_svc_ctx *svc, const uint8_t peer[32])
                                        frame))
         return false;
     /* One byte of credit: the proof rides the OPEN, and the peer closes. */
-    return mesh_stream_open(FLEET_BOARD_WAKE_SERVICE_NAME, peer, 1u, frame,
-                            sizeof frame, NULL, &id) == MESH_STREAM_OK;
+    return mesh_stream_open_bound(FLEET_BOARD_WAKE_SERVICE_NAME, peer, &snap,
+                                  1u, frame, sizeof frame, NULL, &id) == MESH_STREAM_OK;
 }
 
 static void wake_send_news(struct boot_svc_ctx *svc, struct node_db *store,

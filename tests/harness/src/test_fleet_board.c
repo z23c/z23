@@ -29,6 +29,8 @@
 #include "net/tor_integration.h"
 #include "util/fleet_role_check.h"
 #include "base/hex.h"
+#include "base/cleanse.h"
+#include "net/v2_identity.h"
 #include "base/safe_alloc.h"
 #include "crypto/ed25519.h"
 #include "models/database.h"
@@ -17946,6 +17948,122 @@ static int test_fleet_board_roster_wake(void)
     return failures;
 }
 
+struct fbc_wake_alt {
+    struct noise_transport *ini, *res;
+    struct p2p_node *asker, *answerer;
+    struct send_segment *ask_q, *answer_q;
+};
+
+static bool fbc_wake_alt_sessions(struct fbw *w, struct fbc_wake_alt *alt)
+{
+    char req[320], resp[320], error[160];
+    uint8_t a[32], b[32], ap[32], bp[32];
+    bool ok = snprintf(req, sizeof req, "%s/reqB", w->dir) < (int)sizeof req &&
+              snprintf(resp, sizeof resp, "%s/resp", w->dir) < (int)sizeof resp &&
+              v2_identity_load_or_create(req, a, ap, error, sizeof error) &&
+              v2_identity_load_or_create(resp, b, bp, error, sizeof error) &&
+              memcmp(ap, w->f.term_peer.noise_pub, 32) == 0 &&
+              memcmp(bp, w->f.resp_noise_pub, 32) == 0 &&
+              mesh_term_handshake(a, b, &alt->ini, &alt->res);
+    memory_cleanse(a, sizeof a);
+    memory_cleanse(b, sizeof b);
+    return ok;
+}
+
+static bool fbc_wake_alt_open(struct fbw *w, struct fbc_wake_alt *alt)
+{
+    if (!fbc_wake_alt_sessions(w, alt)) return false;
+    struct net_address addr = {0};
+    addr.svc.port = 18035;
+    alt->asker = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr, "wake-alt-ask", true);
+    alt->answerer = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr, "wake-alt-answer", false);
+    if (!alt->asker || !alt->answerer) return false;
+    alt->asker->transport = alt->ini;
+    alt->answerer->transport = alt->res;
+    alt->asker->state = PEER_HANDSHAKE_COMPLETE;
+    alt->answerer->state = PEER_HANDSHAKE_COMPLETE;
+    alt->ask_q = mesh_loop_sentinel(alt->asker);
+    alt->answer_q = mesh_loop_sentinel(alt->answerer);
+    return alt->ask_q && alt->answer_q;
+}
+
+static void fbc_wake_alt_close(struct fbc_wake_alt *alt)
+{
+    mesh_loop_free_queue(alt->asker, alt->ask_q);
+    mesh_loop_free_queue(alt->answerer, alt->answer_q);
+    if (alt->asker) p2p_node_free(alt->asker);
+    if (alt->answerer) p2p_node_free(alt->answerer);
+    free(alt->ask_q);
+    free(alt->answer_q);
+    noise_transport_free(alt->ini);
+    noise_transport_free(alt->res);
+}
+
+static int test_fleet_board_wake_least_queued(void)
+{
+    int failures = 0;
+    static struct fbw w;
+    struct fbc_wake_alt alt = {0};
+    struct zcl_fleet_role_checker checker = {
+        .allow = fbw_role_check, .name = "fleet-board-wake-queue-test" };
+    g_fbw_deny_read = false;
+    zcl_fleet_role_checker_install(&checker);
+    bool opened = fbw_open(&w);
+    TEST("fleet wake: the less queued session carries its own valid proof") {
+        ASSERT(opened);
+        ASSERT(fbc_wake_alt_open(&w, &alt));
+        boot_fleet_board_fleet_test_bind_authority(&w.f.term_peer.delegation,
+                                                   w.f.genesis, FBW_NOW);
+        boot_fleet_board_fleet_test_bind(&w.a);
+        fbr_install(FBR_ROOT, false);
+        ASSERT(fbc_plant(&w.a, &w.b, "answerbox", FBR_MEMBER, FBW_NOW));
+        ASSERT(fbc_plant(&w.a, &w.b, "askbox", FBR_PEER, FBW_NOW));
+        fbc_boxes(FBR_PEER, FBR_MEMBER);
+        struct fleet_board_post post; size_t frames = 0;
+        ASSERT(fbw_post(&w.a, FBR_MEMBER, FLEET_BOARD_SCOPE_FLEET, "wake fixture",
+                        2000, FBC_TTL, 2000, &post));
+        ASSERT(fbc_pull(&w, &w.b, &frames) != SIZE_MAX);
+        ASSERT(db_fleet_board_have(&w.b, post.id));
+        fbc_ask_begin(&w);
+        struct p2p_node *nodes[] = {w.answerer, alt.answerer, w.asker, alt.asker};
+        w.nm.nodes = nodes;
+        w.nm.num_nodes = sizeof nodes / sizeof nodes[0];
+        const uint8_t pending[] = {1, 2, 3, 4, 5, 6, 7, 8};
+        p2p_node_queue_raw(w.answerer, pending, sizeof pending);
+        ASSERT_EQ(w.answerer->send_size, sizeof pending);
+        ASSERT_EQ(alt.answerer->send_size, (size_t)0);
+        struct boot_fleet_board_wake_counts before, after;
+        boot_fleet_board_wake_counts(&before);
+        boot_fleet_board_wake_note();
+        boot_fleet_board_wake_tick(&w.svc, &w.a, FBW_NOW + 1);
+        uint8_t frame[MESH_LOOP_WIRE_MAX];
+        bool more = false;
+        size_t n = mesh_loop_take(alt.answerer, alt.answer_q, alt.ini,
+                                  frame, sizeof frame, &more);
+        ASSERT(more && fbc_wake_open_is_proof(frame, n));
+        ASSERT_EQ(w.answerer->send_size, sizeof pending);
+        ASSERT(mesh_stream_frame(&w.mp, alt.asker, frame, n, NULL));
+        boot_fleet_board_wake_counts(&after);
+        ASSERT_EQ(after.sent, before.sent + 1);
+        ASSERT_EQ(after.received, before.received + 1);
+        ASSERT_EQ(after.refused, before.refused);
+        PASS();
+    }
+_test_next:
+    w.nm.nodes = w.nodes;
+    w.nm.num_nodes = 2;
+    mesh_stream_test_reset();
+    fbc_wake_alt_close(&alt);
+    boot_fleet_board_fleet_test_roster_identity(1, NULL, NULL);
+    boot_fleet_board_fleet_test_roster_identity(2, NULL, NULL);
+    boot_fleet_board_fleet_test_roster_identity(
+        (int)FLEET_BOARD_ROSTER_SIDE_PUSH, NULL, NULL);
+    fbr_uninstall();
+    if (opened) fbw_close(&w);
+    zcl_fleet_role_checker_install_permissive_for_testing();
+    return failures;
+}
+
 /* The onion every stub line claims. A box is never its own peer here. */
 static bool fbc_endpoint_cb(const char *line, const uint8_t root[32],
                             char *onion, size_t cap, bool *self, void *ctx)
@@ -19672,6 +19790,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_roster_carriage();
     failures += test_fleet_board_roster_push_gap();
     failures += test_fleet_board_roster_wake();
+    failures += test_fleet_board_wake_least_queued();
     failures += test_fleet_board_roster_carriage_lane();
     failures += test_fleet_board_head_row_carriage();
     failures += test_fleet_board_head_row_bootstrap();
