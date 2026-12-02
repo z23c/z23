@@ -2545,6 +2545,27 @@ static bool ms_offer_fetch_args(const struct ms *m, struct mcp_buf *args)
     return ok && !args->oom;
 }
 
+static bool ms_noise_offer_roundtrip(struct ms *prep, struct ms *fetch,
+                                     const char *checkout)
+{
+    char path[PATH_MAX + 64], request[PATH_MAX + 256];
+    int n = snprintf(path, sizeof(path), "%s/noise-fetch.bundle", checkout);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    n = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"out\":\"%s\"}",
+                 g_ms_offer_ids[1], path);
+    if (n <= 0 || (size_t)n >= sizeof(request) ||
+        !ms_tool(prep, 30, "z23_fleet_offer", request) ||
+        !has(prep, "noise:" MS_HEX64)) return false;
+    struct mcp_buf args;
+    mcp_buf_init(&args);
+    bool ready = ms_offer_fetch_args(prep, &args);
+    bool called = ready && ms_tool(fetch, 31, "z23_run", args.p);
+    mcp_buf_free(&args);
+    return called && !has(fetch, "BAD_PEER") &&
+           !has(fetch, "FLEET_WRITE_PATH_REFUSED") &&
+           has(fetch, "NODE_UNAVAILABLE") && !ms_file_exists(path);
+}
+
 static int case_fleet_offer_path_policy(const char *home, const char *checkout)
 {
     int failures = 0;
@@ -2587,22 +2608,7 @@ static int case_fleet_offer_path_policy(const char *home, const char *checkout)
             ASSERT(called && ms_path_refused(&fetch));
             ASSERT(!ms_file_exists(path));
         }
-        int n = snprintf(path, sizeof(path), "%s/noise-fetch.bundle", checkout);
-        ASSERT(n > 0 && (size_t)n < sizeof(path));
-        n = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"out\":\"%s\"}",
-                     g_ms_offer_ids[1], path);
-        ASSERT(n > 0 && (size_t)n < sizeof(request));
-        ASSERT(ms_tool(&prep, 30, "z23_fleet_offer", request));
-        ASSERT(has(&prep, "noise:" MS_HEX64));
-        struct mcp_buf args;
-        mcp_buf_init(&args);
-        bool ready = ms_offer_fetch_args(&prep, &args);
-        bool called = ready && ms_tool(&fetch, 31, "z23_run", args.p);
-        mcp_buf_free(&args);
-        ASSERT(called && !has(&fetch, "BAD_PEER") &&
-               !has(&fetch, "FLEET_WRITE_PATH_REFUSED") &&
-               has(&fetch, "NODE_UNAVAILABLE"));
-        ASSERT(!ms_file_exists(path));
+        ASSERT(ms_noise_offer_roundtrip(&prep, &fetch, checkout));
         ASSERT_EQ(ms_finish(&prep), 0);
         ASSERT_EQ(ms_finish(&fetch), 0);
         ASSERT(ms_stop_child(&stub));
