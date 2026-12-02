@@ -431,6 +431,44 @@ static void zw_push_peer_transfer(struct json_value *row,
                            (int64_t)p->verified_from);
 }
 
+static bool zw_root_transfer_row(struct json_value *rows,
+                                 const struct vcs_swarm_root_transfer *entry)
+{
+    struct json_value row;
+    json_init(&row); json_set_object(&row);
+    bool ok = json_push_kv_int(&row, "peer", (int64_t)entry->peer) &&
+        json_push_kv_int(&row, "serialized_bytes_served", (int64_t)entry->serialized_bytes_served) &&
+        json_push_kv_int(&row, "verified_bytes_fetched", (int64_t)entry->verified_bytes_fetched) &&
+        json_push_back(rows, &row);
+    json_free(&row);
+    return ok;
+}
+
+static bool zw_push_root_transfers(struct zcl_command_reply *reply,
+    struct vcs_swarm_engine *engine, const uint8_t root[32])
+{
+    struct vcs_swarm_root_transfer entries[ZW_MAX_PEERS];
+    struct vcs_swarm_transfer_coverage coverage = {0};
+    size_t count = engine ? vcs_swarm_engine_root_transfers(engine, root,
+        entries, ZW_MAX_PEERS, &coverage) : 0;
+    struct json_value observation, rows;
+    json_init(&observation); json_set_object(&observation);
+    json_init(&rows); json_set_array(&rows);
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; i++) ok = zw_root_transfer_row(&rows, &entries[i]);
+    ok = ok && json_push_kv_bool(&observation, "observed", engine != NULL) &&
+        json_push_kv_int(&observation, "roots_per_peer", VCS_SWARM_TRANSFER_ROOTS_PER_PEER) &&
+        json_push_kv_int(&observation, "live_peers", (int64_t)coverage.live_peers) &&
+        json_push_kv_int(&observation, "matching_peers", (int64_t)coverage.matching_peers) &&
+        json_push_kv_int(&observation, "evicted_root_entries", (int64_t)coverage.evicted_roots) &&
+        json_push_kv_bool(&observation, "truncated", coverage.truncated) &&
+        json_push_kv(&observation, "rows", &rows) &&
+        json_push_kv_str(&observation, "note", "Live-session FIFO telemetry includes consumers without advertisements. Counters cover retained root intervals; missing rows are not zero-transfer evidence. Served bytes count serialized DATA, not delivery. Disconnected peers and evicted intervals are unavailable.") &&
+        json_push_kv(&reply->data, "root_transfers", &observation);
+    json_free(&rows); json_free(&observation);
+    return ok;
+}
+
 /* ── zcode package fetch ────────────────────────────────────────────── */
 
 /* Reply for a routed fetch that failed. Frees `routed`. */
@@ -769,6 +807,50 @@ static bool zw_peers_rows_valid(const struct json_value *rows)
     }
     return true;
 }
+static bool zw_root_transfer_nonnegative(const struct json_value *value, const char *key)
+{
+    const struct json_value *field = json_get(value, key);
+    return field && field->type == JSON_INT && json_get_int(field) >= 0;
+}
+
+static bool zw_root_transfer_counts_valid(const struct json_value *value, size_t rows)
+{
+    static const char *const integers[] = {"roots_per_peer", "live_peers", "matching_peers", "evicted_root_entries"};
+    for (size_t i = 0; i < sizeof(integers) / sizeof(integers[0]); i++)
+        if (!zw_root_transfer_nonnegative(value, integers[i])) return false;
+    int64_t live = json_get_int(json_get(value, "live_peers"));
+    int64_t matching = json_get_int(json_get(value, "matching_peers"));
+    int64_t evicted = json_get_int(json_get(value, "evicted_root_entries"));
+    return json_get_int(json_get(value, "roots_per_peer")) == VCS_SWARM_TRANSFER_ROOTS_PER_PEER &&
+        live <= VCS_SWARM_MAX_PEERS && matching <= live && rows <= (size_t)matching &&
+        evicted <= live * UINT32_MAX &&
+        json_get_bool(json_get(value, "truncated")) == (rows < (size_t)matching) &&
+        (json_get_bool(json_get(value, "observed")) || live == 0);
+}
+
+static bool zw_root_transfer_row_valid(const struct json_value *row)
+{
+    return zw_root_transfer_nonnegative(row, "peer") && json_get_int(json_get(row, "peer")) > 0 &&
+        zw_root_transfer_nonnegative(row, "serialized_bytes_served") &&
+        zw_root_transfer_nonnegative(row, "verified_bytes_fetched") &&
+        (json_get_int(json_get(row, "serialized_bytes_served")) > 0 ||
+         json_get_int(json_get(row, "verified_bytes_fetched")) > 0);
+}
+
+static bool zw_root_transfers_valid(const struct json_value *data)
+{
+    const struct json_value *value = json_get(data, "root_transfers");
+    if (!value) return true; /* Older resident: no root-specific observation. */
+    const struct json_value *rows = json_get(value, "rows");
+    if (!zw_peers_field(value, "observed", JSON_BOOL) ||
+        !zw_peers_field(value, "truncated", JSON_BOOL) || !rows ||
+        rows->type != JSON_ARR || json_size(rows) > ZW_MAX_PEERS ||
+        !zw_root_transfer_counts_valid(value, json_size(rows))) return false;
+    for (size_t i = 0; i < json_size(rows); i++)
+        if (!zw_root_transfer_row_valid(json_at(rows, i))) return false;
+    return true;
+}
+
 static bool zw_peers_data_valid(const struct json_value *data, const char *root)
 {
     const char *actual = data ? json_get_str(json_get(data, "package_root")) : NULL;
@@ -777,7 +859,7 @@ static bool zw_peers_data_valid(const struct json_value *data, const char *root)
         zw_peers_field(data, "live", JSON_BOOL) && zw_peers_field(data, "peer_count", JSON_INT) &&
         zw_peers_field(data, "peers_truncated", JSON_BOOL) && zw_peers_rows_valid(rows) &&
         json_get_int(json_get(data, "peer_count")) == (int64_t)json_size(rows) &&
-        zw_peers_possession_valid(json_get(data, "possession"));
+        zw_peers_possession_valid(json_get(data, "possession")) && zw_root_transfers_valid(data);
 }
 static void zw_peers_refusal(struct zcl_command_reply *reply, const struct json_value *body, bool parsed)
 {
@@ -806,6 +888,21 @@ static bool zw_peers_remote(const struct zcl_command_request *request, struct zc
     json_free(&body);
     return valid;
 }
+static bool zw_peers_observe(const struct zcl_command_request *request,
+    struct zcl_command_reply *reply, struct vcs_swarm_engine *engine,
+    const uint8_t root[32])
+{
+    bool own_store = false;
+    struct vcs_package_store *store = zw_observe_store(request, &own_store);
+    zw_push_possession(&reply->data, store, root);
+    if (own_store) vcs_package_store_close(store);
+    if (zw_push_root_transfers(reply, engine, root)) return true;
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+        "ROOT_TRANSFERS_ALLOC_FAILED", "serialize", true, false,
+        "cannot serialize root-specific transfer observations", "zcode.package.peers");
+    return false;
+}
+
 static void zw_peers_local(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -824,11 +921,7 @@ static void zw_peers_local(
     bool live = engine != NULL;
     (void)json_push_kv_bool(&reply->data, "live", live);
 
-    bool own_store = false;
-    struct vcs_package_store *store = zw_observe_store(request, &own_store);
-    zw_push_possession(&reply->data, store, root);
-    if (own_store)
-        vcs_package_store_close(store);
+    if (!zw_peers_observe(request, reply, engine, root)) return;
 
     if (!live) {
         struct json_value rows;

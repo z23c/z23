@@ -127,6 +127,9 @@ struct swarm_peer {
     uint8_t xfer_root[32];
     uint64_t xfer_served;
     uint64_t xfer_fetched;
+    struct vcs_swarm_transfer root_xfers[VCS_SWARM_TRANSFER_ROOTS_PER_PEER];
+    uint8_t root_xfer_count, root_xfer_next;
+    uint32_t root_xfer_evictions;
 };
 
 struct swarm_outbound {

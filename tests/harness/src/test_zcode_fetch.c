@@ -683,6 +683,34 @@ static void zf_peers_offer_mode(char *body, int mode)
         }
     }
 }
+static char *zf_peers_root_mode(char *body, int mode)
+{
+    if (!body || mode < 9 || mode > 17) return body;
+    static const struct {
+        bool observed; int live, matching; bool truncated; int served, fetched;
+    } cases[] = {
+        {true, 1, 1, false, 5, 7}, {true, 1, 0, false, 5, 7},
+        {false, 1, 1, false, 5, 7}, {true, 2, 2, false, 5, 7},
+        {true, 1, 1, false, -1, 7}, {true, 1, 1, false, 0, 0},
+        {true, 65, 1, false, 5, 7}, {true, 1, 2, true, 5, 7},
+        {true, 2, 2, true, 5, 7},
+    };
+    size_t i = (size_t)(mode - 9), len = strlen(body);
+    char extra[512];
+    int n = snprintf(extra, sizeof(extra),
+        ",\"root_transfers\":{\"observed\":%s,\"roots_per_peer\":8,\"live_peers\":%d,"
+        "\"matching_peers\":%d,\"evicted_root_entries\":0,\"truncated\":%s,"
+        "\"rows\":[{\"peer\":42,\"serialized_bytes_served\":%d,\"verified_bytes_fetched\":%d}]}}}",
+        cases[i].observed ? "true" : "false", cases[i].live, cases[i].matching,
+        cases[i].truncated ? "true" : "false", cases[i].served, cases[i].fetched);
+    size_t cap = len + sizeof(extra);
+    char *out = n > 0 && (size_t)n < sizeof(extra) && len >= 2
+        ? zcl_calloc(cap, 1, "test.peers.root") : NULL;
+    if (out) (void)snprintf(out, cap, "%.*s%s", (int)(len - 2), body, extra);
+    free(body);
+    return out;
+}
+
 static char *zf_peers_rpc_hook(const char *method, const char *params)
 {
     static const char root[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -694,14 +722,14 @@ static char *zf_peers_rpc_hook(const char *method, const char *params)
     if (body && zf_peers_mode == 4) *strstr(body, root) = 'b';
     if (body && zf_peers_mode == 5) *strstr(body, "inflight") = 'x';
     zf_peers_offer_mode(body, zf_peers_mode);
-    return body;
+    return zf_peers_root_mode(body, zf_peers_mode);
 }
 
 static int zf_t_peers_remote_refusals(void)
 {
     int failures = 0;
     TEST("zcode package peers refuses unavailable or malformed resident observations") {
-        static const int modes[] = {1, 2, 3, 4, 5, 8};
+        static const int modes[] = {1, 2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 15, 16};
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
             zf_peers_mode = modes[i];
             struct zf_cmd c;
@@ -726,7 +754,7 @@ static int zf_t_peers_resident(void)
 {
     int failures = 0;
     TEST("zcode package peers uses resident exact-root observation") {
-        static const int modes[] = {0, 6, 7};
+        static const int modes[] = {0, 6, 7, 9, 17};
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
             zf_peers_mode = modes[i];
             struct zf_cmd c;
@@ -744,6 +772,11 @@ static int zf_t_peers_resident(void)
             if (zf_peers_mode == 6) ASSERT(json_get(peer, "offer_expires_at") == NULL);
             else ASSERT_EQ(json_get_int(json_get(peer, "offer_expires_at")), zf_peers_mode == 7 ? 5 : 0);
             ASSERT(json_get_bool(json_get(zf_possession(&c), "would_serve")));
+            if (zf_peers_mode >= 9) {
+                const struct json_value *observation = json_get(&c.reply.data, "root_transfers");
+                ASSERT_EQ(json_size(json_get(observation, "rows")), 1);
+                ASSERT_EQ(json_get_bool(json_get(observation, "truncated")), zf_peers_mode == 17);
+            }
             zf_cmd_free(&c);
         }
         PASS();

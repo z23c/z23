@@ -236,6 +236,28 @@ bool vcs_swarm_engine_transfer_snapshot(
     struct vcs_swarm_engine *engine, uint64_t peer,
     struct vcs_swarm_transfer *out);
 
+/* Read-only telemetry, separate from the first-root receipt snapshot above.
+ * Each live peer retains eight roots with nonzero transfers, FIFO by first observation;
+ * updating a retained root does not refresh its position. Eviction and
+ * disconnect discard telemetry, never credit or receipt state. Counters are
+ * for the retained interval, not necessarily the whole session. */
+#define VCS_SWARM_TRANSFER_ROOTS_PER_PEER 8u
+struct vcs_swarm_root_transfer {
+    uint64_t peer;
+    uint64_t serialized_bytes_served; /* DATA serialized, not delivery acknowledged */
+    uint64_t verified_bytes_fetched;
+};
+struct vcs_swarm_transfer_coverage {
+    size_t live_peers;
+    size_t matching_peers;
+    uint64_t evicted_roots; /* sum across live peers; absence may mean eviction */
+    bool truncated;
+};
+size_t vcs_swarm_engine_root_transfers(
+    struct vcs_swarm_engine *engine, const uint8_t root[32],
+    struct vcs_swarm_root_transfer *out, size_t cap,
+    struct vcs_swarm_transfer_coverage *coverage);
+
 bool vcs_swarm_receipt_draft(
     const struct vcs_swarm_transfer *xfer,
     const uint8_t local_pub[33], const uint8_t remote_pub[33],

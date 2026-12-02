@@ -26,6 +26,7 @@
 #include "vcs/package_swarm_node.h"
 #include "vcs/package_transport.h"
 #include "vcs/service_receipt.h"
+#include "util/util.h"
 
 #include <secp256k1.h>
 
@@ -1173,9 +1174,131 @@ static int receipt_case_sign_and_accept(struct receipt_exchange_ctx *rc)
     return failures;
 }
 
-int t_swarm_receipt_exchange(void)
+static bool root_history_serve(struct sw_node *n, uint64_t peer,
+                                const uint8_t root[32], uint64_t id)
+{
+    struct vcs_package_swarm_message want = {.type = VCS_PACKAGE_SWARM_WANT};
+    want.body.want.request_id = id;
+    memcpy(want.body.want.package_root, root, 32);
+    want.body.want.object_kind = VCS_PACKAGE_SWARM_OBJECT_MANIFEST;
+    want.body.want.file_index = UINT32_MAX; want.body.want.chunk_index = UINT32_MAX;
+    uint8_t wire[512]; size_t len = 0;
+    if (!vcs_package_swarm_serialize(&want, wire, sizeof(wire), &len)) return false;
+    struct vcs_swarm_frame_result result = vcs_swarm_engine_handle_frame(
+        n->engine, peer, wire, len, SW_DAY, id);
+    struct vcs_package_swarm_message data;
+    bool ok = result.reply && vcs_package_swarm_parse(result.reply, result.reply_len, &data) &&
+        data.type == VCS_PACKAGE_SWARM_DATA && result.penalty == VCS_SWARM_PENALTY_NONE;
+    free(result.reply);
+    return ok;
+}
+
+static bool root_history_package(struct sw_node *n, uint8_t seed,
+                                  uint8_t root[32], size_t *bytes)
+{
+    struct sw_pkg p = {0};
+    if (!sw_make_package(&p, 2, seed)) return false;
+    char name[64]; snprintf(name, sizeof(name), "root-history-%u/fx", seed);
+    bool ok = vcs_package_store_put_manifest(n->store, p.wire, p.wire_len, NULL) == VCS_PACKAGE_STORE_OK;
+    for (size_t i = 0; ok && i < p.count; i++)
+        ok = vcs_package_store_put_chunk(n->store, p.root, p.manifest.files[i].path, 0,
+            p.contents[i], p.lens[i]) == VCS_PACKAGE_STORE_OK;
+    ok = ok && sw_publish_release(n->store, p.root, seed, name);
+    memcpy(root, p.root, 32); *bytes = p.wire_len;
+    sw_free_package(&p);
+    return ok;
+}
+
+static bool root_history_native(struct sw_node *n, const uint8_t root[32], size_t bytes)
+{
+    const char *args[] = {"z23-test", "-packagehost=1"};
+    ParseParameters(2, args); SetDataDir(n->datadir);
+    bool opened = vcs_package_store_open_global();
+    struct json_value input; json_init(&input); json_set_object(&input);
+    char hex[65]; zcl_hex_encode(root, 32, hex); json_push_kv_str(&input, "root", hex);
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply; zcl_command_reply_init(&reply, "zcl.zcode_package_peers.v1");
+    vcs_swarm_engine_set_global(n->engine);
+    if (opened) zcl_native_handle_zcode_package_peers(&request, &reply);
+    vcs_swarm_engine_set_global(NULL);
+    const struct json_value *observation = json_get(&reply.data, "root_transfers");
+    const struct json_value *rows = json_get(observation, "rows");
+    bool ok = opened && reply.status == ZCL_COMMAND_STATUS_PASSED && json_size(rows) == 2 &&
+        json_get_bool(json_get(observation, "observed")) && json_size(json_get(&reply.data, "peers")) == 0;
+    for (size_t i = 0; ok && i < json_size(rows); i++)
+        ok = json_get_int(json_get(json_at(rows, i), "serialized_bytes_served")) == (int64_t)bytes &&
+            json_get_int(json_get(json_at(rows, i), "verified_bytes_fetched")) == 0;
+    zcl_command_reply_free(&reply); json_free(&input); vcs_package_store_close_global();
+    const char *reset[] = {"z23-test"}; ParseParameters(1, reset); SetDataDir("");
+    return ok;
+}
+
+static int root_history_pair_checks(struct sw_node *n, const uint8_t roots[][32],
+                                    const size_t *bytes, uint64_t *request_id)
 {
     int failures = 0;
+    struct vcs_swarm_root_transfer rows[1]; struct vcs_swarm_transfer_coverage coverage;
+    struct vcs_swarm_transfer first;
+    SW_CHECK("root history: second root and second consumer", root_history_serve(n, 8102, roots[1], (*request_id)++) &&
+        vcs_swarm_engine_root_transfers(n->engine, roots[1], rows, 1, &coverage) == 1 &&
+        coverage.matching_peers == 2 && coverage.truncated && rows[0].serialized_bytes_served == bytes[1]);
+    SW_CHECK("root history: native view includes nonadvertising consumers", root_history_native(n, roots[1], bytes[1]));
+    SW_CHECK("root history: first receipt root unchanged", vcs_swarm_engine_transfer_snapshot(n->engine, 8101, &first) &&
+        !memcmp(first.package_root, roots[0], 32) && first.served == bytes[0]);
+    SW_CHECK("root history: repeated root updates without refreshing FIFO", root_history_serve(n, 8101, roots[0], (*request_id)++));
+    return failures;
+}
+
+static int root_history_final_checks(struct sw_node *n, const uint8_t roots[][32],
+                                     const size_t *bytes, const uint8_t key[33])
+{
+    int failures = 0;
+    struct vcs_swarm_root_transfer rows[2]; struct vcs_swarm_transfer_coverage coverage;
+    struct vcs_swarm_transfer first;
+    SW_CHECK("root history: FIFO eviction is explicit, not a zero row",
+        vcs_swarm_engine_root_transfers(n->engine, roots[0], rows, 2, &coverage) == 0 && coverage.evicted_roots == 1);
+    SW_CHECK("root history: retained second root is not peer-global total",
+        vcs_swarm_engine_root_transfers(n->engine, roots[1], rows, 2, &coverage) == 2 &&
+        rows[0].serialized_bytes_served == bytes[1] && rows[1].serialized_bytes_served == bytes[1]);
+    SW_CHECK("root history: eviction preserves first-root receipt counters",
+        vcs_swarm_engine_transfer_snapshot(n->engine, 8101, &first) &&
+        !memcmp(first.package_root, roots[0], 32) && first.served == 2 * bytes[0]);
+    vcs_swarm_engine_peer_drop(n->engine, 8101);
+    SW_CHECK("root history: disconnect removes observations and coverage",
+        vcs_swarm_engine_root_transfers(n->engine, roots[1], rows, 2, &coverage) == 1 &&
+        rows[0].peer == 8102 && coverage.evicted_roots == 0 && !vcs_swarm_engine_transfer_snapshot(n->engine, 8101, &first));
+    SW_CHECK("root history: reused session resets counters", vcs_swarm_engine_peer_add(n->engine, 8101, key) &&
+        vcs_swarm_engine_root_transfers(n->engine, roots[0], rows, 2, &coverage) == 0 && coverage.evicted_roots == 0);
+    return failures;
+}
+
+static int root_transfer_history_case(void)
+{
+    int failures = 0; struct sw_node n;
+    if (!sw_node_open(&n, "root-history", sw_score_contributor)) return 1;
+    uint8_t key[33], roots[VCS_SWARM_TRANSFER_ROOTS_PER_PEER + 1][32] = {{0}};
+    size_t bytes[VCS_SWARM_TRANSFER_ROOTS_PER_PEER + 1] = {0}; sw_key(81, key);
+    uint64_t request_id = 81000;
+    SW_CHECK("root history: consumer sessions added", vcs_swarm_engine_peer_add(n.engine, 8101, key) &&
+        vcs_swarm_engine_peer_add(n.engine, 8102, key));
+    struct vcs_swarm_root_transfer rows[2]; struct vcs_swarm_transfer_coverage coverage;
+    uint8_t absent[32] = {1}; struct vcs_swarm_transfer first;
+    SW_CHECK("root history: no unearned zero observation",
+        vcs_swarm_engine_root_transfers(n.engine, absent, rows, 2, &coverage) == 0 &&
+        coverage.matching_peers == 0 && !vcs_swarm_engine_transfer_snapshot(n.engine, 8101, &first));
+    for (size_t i = 0; i <= VCS_SWARM_TRANSFER_ROOTS_PER_PEER; i++) {
+        SW_CHECK("root history: package and manifest DATA", root_history_package(&n, (uint8_t)(90 + i), roots[i], &bytes[i]) &&
+            root_history_serve(&n, 8101, roots[i], request_id++));
+        if (i == 1) failures += root_history_pair_checks(&n, roots, bytes, &request_id);
+    }
+    failures += root_history_final_checks(&n, roots, bytes, key);
+    sw_node_close(&n); test_rm_rf_recursive(n.datadir);
+    return failures;
+}
+
+int t_swarm_receipt_exchange(void)
+{
+    int failures = root_transfer_history_case();
     struct sw_node n;
     struct sw_pkg p;
     uint8_t session_key[33];

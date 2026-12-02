@@ -171,11 +171,34 @@ static uint32_t book_offence(struct vcs_swarm_engine *engine,
     return totals.offence_total;
 }
 
+static struct vcs_swarm_transfer *root_xfer_slot(struct swarm_peer *peer,
+                                                const uint8_t root[32])
+{
+    for (size_t i = 0; i < peer->root_xfer_count; i++)
+        if (!memcmp(peer->root_xfers[i].package_root, root, 32))
+            return &peer->root_xfers[i];
+    size_t slot;
+    if (peer->root_xfer_count < VCS_SWARM_TRANSFER_ROOTS_PER_PEER)
+        slot = peer->root_xfer_count++;
+    else {
+        slot = peer->root_xfer_next;
+        peer->root_xfer_next = (uint8_t)((slot + 1) % VCS_SWARM_TRANSFER_ROOTS_PER_PEER);
+        if (peer->root_xfer_evictions < UINT32_MAX) peer->root_xfer_evictions++;
+    }
+    struct vcs_swarm_transfer *entry = &peer->root_xfers[slot];
+    memset(entry, 0, sizeof(*entry));
+    memcpy(entry->package_root, root, 32);
+    return entry;
+}
+
 static void xfer_note(struct swarm_peer *peer, const uint8_t root[32],
                       uint64_t bytes, bool upload)
 {
     if (!peer || !root || bytes == 0)
         return;
+    struct vcs_swarm_transfer *entry = root_xfer_slot(peer, root);
+    if (upload) entry->served += bytes;
+    else entry->fetched += bytes;
     if ((peer->xfer_served + peer->xfer_fetched) == 0 ||
         memcmp(peer->xfer_root, root, 32) == 0) {
         memcpy(peer->xfer_root, root, 32);
@@ -1466,6 +1489,35 @@ bool vcs_swarm_engine_transfer_snapshot(
     out->fetched = p->xfer_fetched;
     pthread_mutex_unlock(&engine->lock);
     return true;
+}
+
+size_t vcs_swarm_engine_root_transfers(
+    struct vcs_swarm_engine *engine, const uint8_t root[32],
+    struct vcs_swarm_root_transfer *out, size_t cap,
+    struct vcs_swarm_transfer_coverage *coverage)
+{
+    if (coverage) memset(coverage, 0, sizeof(*coverage));
+    if (!engine || !root || (!out && cap) || !coverage) return 0;
+    size_t count = 0;
+    pthread_mutex_lock(&engine->lock);
+    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++) {
+        const struct swarm_peer *peer = &engine->peers[i];
+        if (!peer->used) continue;
+        coverage->live_peers++;
+        coverage->evicted_roots += peer->root_xfer_evictions;
+        for (size_t j = 0; j < peer->root_xfer_count; j++) {
+            const struct vcs_swarm_transfer *entry = &peer->root_xfers[j];
+            if (memcmp(entry->package_root, root, 32)) continue;
+            coverage->matching_peers++;
+            if (count < cap) out[count++] = (struct vcs_swarm_root_transfer){
+                .peer = peer->id, .serialized_bytes_served = entry->served,
+                .verified_bytes_fetched = entry->fetched};
+            else coverage->truncated = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&engine->lock);
+    return count;
 }
 
 struct vcs_swarm_frame_result vcs_swarm_engine_handle_frame(
