@@ -1832,6 +1832,115 @@ static int bundle_case_timeout_facts(void)
     return failures;
 }
 
+static int bundle_selector_mode;
+static unsigned bundle_selector_fetches, bundle_selector_adds, bundle_selector_locals;
+static const char *bundle_selector_peer;
+static bool bundle_selector_bound;
+
+static char *bundle_selector_rpc(const char *method, const char *params)
+{
+    if (!strcmp(method, "fleet_bundle_fetch_local")) {
+        ++bundle_selector_locals;
+        if (bundle_selector_mode == 7)
+            return strdup("{\"ok\":false,\"code\":\"BAD_PEER\",\"message\":\"legacy resident selector refusal\",\"retryable\":false,\"mutated\":false}");
+        return strdup("{\"ok\":false,\"code\":\"LOCAL_MISS\",\"message\":\"missing\",\"retryable\":false,\"mutated\":false}");
+    }
+    if (!strcmp(method, "addnode")) { ++bundle_selector_adds; return strdup("null"); }
+    if (strcmp(method, "fleet_bundle_fetch")) return NULL;
+    ++bundle_selector_fetches;
+    bundle_selector_bound &= strstr(params, bundle_selector_peer) != NULL;
+    static const char *const responses[] = {
+        "{\"ok\":false,\"code\":\"BAD_PEER\",\"message\":\"legacy resident selector refusal\",\"retryable\":false,\"mutated\":false}",
+        "{\"ok\":false,\"code\":\"OTHER\",\"message\":\"legacy resident selector refusal\",\"retryable\":false,\"mutated\":false}",
+        "{\"ok\":\"false\",\"code\":\"BAD_PEER\",\"message\":\"legacy resident selector refusal\",\"retryable\":false,\"mutated\":false}",
+        "{\"ok\":false,\"code\":\"BAD_PEER\",\"message\":\"legacy resident selector refusal\",\"retryable\":false,\"mutated\":true}",
+        "{\"ok\":false,\"code\":\"BAD_PEER\",\"message\":\"legacy resident selector refusal\",\"retryable\":true,\"mutated\":false}",
+        "{\"ok\":false,\"ok\":true,\"code\":\"BAD_PEER\",\"message\":\"legacy resident selector refusal\",\"retryable\":false,\"mutated\":false}",
+        "{\"ok\":false,\"code\":\"BAD_PEER\",\"message\":\"legacy resident selector refusal\",\"retryable\":false}"
+    };
+    return strdup(responses[bundle_selector_mode < 7 ? bundle_selector_mode : 0]);
+}
+
+static bool bundle_selector_observation(const struct json_value *body, bool expected)
+{
+    const struct json_value *facts = json_get(json_get(body, "error"), "facts");
+    if (!expected) return !facts && bundle_timeout_next_step(json_at(json_get(body, "next"), 0),
+        "discover.describe", "path", "fleet.bundle.fetch");
+    const char *source = json_get_str(json_get(facts, "refusal_source"));
+    const char *support = json_get_str(json_get(facts, "resident_selector_support"));
+    const char *method = json_get_str(json_get(facts, "rpc_method"));
+    return source && !strcmp(source, "resident-rpc") && support && !strcmp(support, "unobserved") &&
+        method && !strcmp(method, bundle_selector_mode == 7 ? "fleet_bundle_fetch_local" : "fleet_bundle_fetch") &&
+        json_get_bool(json_get(facts, "local_selector_valid")) &&
+        bundle_timeout_next_step(json_at(json_get(body, "next"), 0),
+            "zcode.package.peers", "root", BUNDLE_TIMEOUT_ROOT);
+}
+
+static bool bundle_selector_result(const char *wire, size_t used, bool expected, bool local)
+{
+    struct json_value body = {0};
+    bool ok = json_read(&body, wire, used) && bundle_selector_observation(&body, expected);
+    const struct json_value *error = json_get(&body, "error");
+    const char *code = json_get_str(json_get(error, "code"));
+    const char *message = json_get_str(json_get(error, "message"));
+    ok = ok && code && !strcmp(code, bundle_selector_mode == 1 ? "OTHER" : "BAD_PEER");
+    if (!local) ok = ok && message && !strcmp(message, "legacy resident selector refusal") &&
+        json_get_bool(json_get(error, "mutated")) == (bundle_selector_mode == 3) &&
+        json_get_bool(json_get(error, "retryable")) == (bundle_selector_mode == 4);
+    json_free(&body);
+    return ok;
+}
+
+static bool bundle_selector_input(struct json_value *input, const char *peer)
+{
+    json_set_object(input);
+    return json_push_kv_str(input, "root", BUNDLE_TIMEOUT_ROOT) &&
+        json_push_kv_str(input, "sha256", BUNDLE_TIMEOUT_ROOT) &&
+        json_push_kv_int(input, "size", 1) && json_push_kv_str(input, "peer", peer) &&
+        json_push_kv_str(input, "out", "/nonexistent-zbundle-dir/resident-selector.bundle");
+}
+
+static bool bundle_selector_case(const char *peer, int mode, bool expected, bool local)
+{
+    const struct zcl_command_registry *catalog = zcl_command_catalog();
+    const struct zcl_command_spec *spec = zcl_command_registry_find(catalog, "fleet.bundle.fetch", NULL);
+    struct zcl_command_context context = {.registry = catalog, .granted_capabilities = UINT64_MAX,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
+    struct json_value input = {0};
+    bool ok = spec && bundle_selector_input(&input, peer);
+    bundle_selector_mode = mode; bundle_selector_peer = peer;
+    bundle_selector_fetches = bundle_selector_adds = bundle_selector_locals = 0;
+    bundle_selector_bound = true;
+    static char wire[8192]; enum zcl_command_exit code = ZCL_COMMAND_EXIT_OK;
+    node_rpc_client_set_test_hook(bundle_selector_rpc);
+    size_t used = ok ? zcl_command_registry_execute_json(catalog, spec, &context, &input,
+        false, spec->path, "normal", 0, 0, NULL, wire, sizeof(wire), &code) : 0;
+    node_rpc_client_set_test_hook(NULL);
+    ok = ok && used > 0 && code != ZCL_COMMAND_EXIT_OK &&
+        bundle_selector_fetches == (local || mode == 7 ? 0u : 1u) && bundle_selector_bound &&
+        bundle_selector_locals == (local ? 0u : 1u) &&
+        bundle_selector_adds == (!strcmp(peer, BUNDLE_ONION) ? 1u : 0u) &&
+        bundle_selector_result(wire, used, expected, local);
+    json_free(&input);
+    return ok;
+}
+
+static int bundle_case_resident_selector(void)
+{
+    int failures = 0;
+    SW_CHECK("bundle: typed resident refusal preserves failure and observes exact root without fallback",
+        bundle_selector_case(BUNDLE_NOISE_PEER, 0, true, false) &&
+        bundle_selector_case(BUNDLE_NOISE_PEER, 7, true, false));
+    SW_CHECK("bundle: local malformed selector and onion refusal are not Noise capability observations",
+        bundle_selector_case("noise:short", 0, false, true) &&
+        bundle_selector_case(BUNDLE_ONION, 0, false, false));
+    bool ordinary = true;
+    for (int mode = 1; mode <= 6; ++mode)
+        ordinary &= bundle_selector_case(BUNDLE_NOISE_PEER, mode, false, false);
+    SW_CHECK("bundle: other, malformed, mutated, retryable and duplicate remote failures remain unclassified", ordinary);
+    return failures;
+}
+
 static int bundle_case_inbound_tor_peers(void);
 static int bundle_case_direct_noise_peers(void);
 
@@ -1961,6 +2070,7 @@ int t_swarm_bundle_transfer(void)
     failures += bundle_case_timeout_messages();
     failures += bundle_case_summary_fits();
     failures += bundle_case_timeout_facts();
+    failures += bundle_case_resident_selector();
     return failures;
 }
 

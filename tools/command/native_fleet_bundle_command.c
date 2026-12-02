@@ -31,6 +31,7 @@
 #include "platform/private_file.h"
 #include "platform/time_compat.h"
 #include "rpc/protocol.h"
+#include "util/log_macros.h"
 #include "vcs/bundle_carry.h"
 #include "vcs/package_store.h"
 #include "vcs/package_swarm_node.h"
@@ -80,6 +81,60 @@ static void fbc_push_hex(struct json_value *obj, const char *key,
 
 /* ── forwarding to the node ──────────────────────────────────────── */
 
+static void fbc_fetch_observation_next(struct zcl_command_reply *reply,
+                                       const char *root, const char *reason);
+
+static bool fbc_refusal_fields_once(const struct json_value *body)
+{
+    static const char *const fields[] = {"ok", "code", "message", "retryable", "mutated"};
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        size_t count = 0;
+        for (size_t j = 0; j < json_size(body); ++j)
+            if (!strcmp(body->keys[j], fields[i])) ++count;
+        if (count != 1) return false;
+    }
+    return true;
+}
+
+static bool fbc_unmutated_refusal(const struct json_value *body)
+{
+    const struct json_value *ok = json_get(body, "ok");
+    const struct json_value *retryable = json_get(body, "retryable");
+    const struct json_value *mutated = json_get(body, "mutated");
+    return fbc_refusal_fields_once(body) && ok && ok->type == JSON_BOOL && !json_get_bool(ok) &&
+        retryable && retryable->type == JSON_BOOL && !json_get_bool(retryable) &&
+        mutated && mutated->type == JSON_BOOL && !json_get_bool(mutated);
+}
+
+static bool fbc_resident_noise_refusal(const char *method, const char *peer,
+                                      const struct json_value *body)
+{
+    const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
+    bool fetch = !strcmp(method, "fleet_bundle_fetch") || !strcmp(method, "fleet_bundle_fetch_local");
+    return fetch && fbc_unmutated_refusal(body) &&
+        zcl_fleet_bundle_peer_is_noise(peer, NULL) &&
+        code && !strcmp(code, "BAD_PEER") && message && message[0];
+}
+
+/* BAD_PEER identifies the resident's refusal, not its version or capabilities. */
+static void fbc_resident_selector_hint(const char *method, const char *peer, const char *root,
+                                       const struct json_value *body,
+                                       struct zcl_command_reply *reply)
+{
+    if (!fbc_resident_noise_refusal(method, peer, body)) return;
+    struct json_value facts = {0}; json_set_object(&facts);
+    bool ok = json_push_kv_str(&facts, "refusal_source", "resident-rpc") &&
+        json_push_kv_str(&facts, "rpc_method", method) &&
+        json_push_kv_str(&facts, "selector_kind", "noise") &&
+        json_push_kv_bool(&facts, "local_selector_valid", true) &&
+        json_push_kv_str(&facts, "resident_selector_support", "unobserved") &&
+        json_push_kv(&reply->data, "failure_facts", &facts);
+    if (!ok) LOG_WARN("fleet.bundle", "cannot attach resident selector refusal observations");
+    json_free(&facts);
+    fbc_fetch_observation_next(reply, root,
+        "resident rejected a locally valid Noise selector; inspect this root's observations");
+}
+
 /* Call `method` on the node with `fwd` as its one input object. True when
  * the node answered ok; `data` then holds its data object (caller frees).
  * Every other outcome fills `reply` with the refusal. */
@@ -124,6 +179,7 @@ static bool fbc_forward(const char *method, const struct json_value *fwd,
              message && message[0] ? message : "the node refused the step",
              json_get_bool_or(&body, "retryable", false),
              json_get_bool_or(&body, "mutated", false), command);
+    fbc_resident_selector_hint(method, fbc_str(fwd, "peer"), fbc_str(fwd, "root"), &body, reply);
     json_free(&body);
     return false;
 }
@@ -401,6 +457,7 @@ static enum fbc_local_result fbc_local_invalid(struct zcl_command_reply *reply)
 }
 
 static enum fbc_local_result fbc_local_refusal(const struct json_value *body,
+                                                const struct fbc_fetch_in *in,
                                                 struct zcl_command_reply *reply)
 {
     const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
@@ -412,6 +469,8 @@ static enum fbc_local_result fbc_local_refusal(const struct json_value *body,
         return FBC_LOCAL_MISS;
     fbc_fail(reply, code, message, retryable && json_get_bool(retryable),
              mutated && json_get_bool(mutated), FBC_FETCH_CMD);
+    char root[65]; zcl_hex_encode(in->args.root, 32, root);
+    fbc_resident_selector_hint("fleet_bundle_fetch_local", in->peer, root, body, reply);
     return FBC_LOCAL_ERROR;
 }
 
@@ -422,7 +481,7 @@ static enum fbc_local_result fbc_local_response(const struct json_value *body,
     const struct json_value *ok = json_get(body, "ok");
     if (!ok && fbc_local_old_node(body)) return FBC_LOCAL_MISS;
     if (!ok || ok->type != JSON_BOOL) return fbc_local_invalid(reply);
-    if (!json_get_bool(ok)) return fbc_local_refusal(body, reply);
+    if (!json_get_bool(ok)) return fbc_local_refusal(body, in, reply);
     const struct json_value *data = json_get(body, "data");
     if (!fbc_local_complete(data, in) || !json_copy_checked(&reply->data, data))
         return fbc_local_invalid(reply);
@@ -499,14 +558,14 @@ static void fbc_timeout_hint_facts(struct json_value *facts, int64_t selected)
     (void)json_push_kv_bool(facts, "ordinary_fetch_fallback", selected == 0);
 }
 
-static void fbc_timeout_next(struct zcl_command_reply *reply, const char *root)
+static void fbc_fetch_observation_next(struct zcl_command_reply *reply,
+                                       const char *root, const char *reason)
 {
     uint8_t decoded[32];
     if (!root || strlen(root) != 64 || !zcl_hex_decode_lower(root, decoded, sizeof(decoded))) return;
     char input[80];
     (void)snprintf(input, sizeof(input), "{\"root\":\"%s\"}", root);
-    if (zcl_command_reply_add_next(reply, "zcode.package.peers", input,
-            "inspect this root's current download and peer observations"))
+    if (zcl_command_reply_add_next(reply, "zcode.package.peers", input, reason))
         (void)zcl_command_reply_add_next(reply, "discover.describe",
             "{\"path\":\"fleet.bundle.fetch\"}",
             "inspect this command's contract and availability");
@@ -545,7 +604,8 @@ static void fbc_timeout_reply(
         json_free(&facts);
     }
     fbc_fail(reply, "FETCH_TIMEOUT", summary, true, false, FBC_FETCH_CMD);
-    fbc_timeout_next(reply, root);
+    fbc_fetch_observation_next(reply, root,
+        "inspect this root's current download and peer observations");
 }
 
 void zcl_native_fleet_bundle_timeout_reply(
