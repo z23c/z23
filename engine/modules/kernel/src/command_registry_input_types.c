@@ -1320,6 +1320,20 @@ static bool cr_general_descriptor(
     return true;
 }
 
+static bool cr_leaf_boolean_key(const char *path, const char *key)
+{
+    static const struct { const char *path; const char *key; } modes[] = {
+        { "app.discover", "yes" },
+        { "dev.index.ingest", "mail-history" },
+        { "dev.land.send", "offer" },
+    };
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        if (!strcmp(path, modes[i].path) && !strcmp(key, modes[i].key))
+            return true;
+    }
+    return false;
+}
+
 /* Leaf-scoped descriptor specials that predate the general tables below. */
 static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
                                        const char *key,
@@ -1335,9 +1349,7 @@ static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
         out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
     }
     /* Leaf-scoped boolean modes share validation and schema discovery. */
-    if ((!strcmp(spec->path, "app.discover") && !strcmp(key, "yes")) ||
-        (!strcmp(spec->path, "dev.land.send") && !strcmp(key, "offer")) ||
-        (!strcmp(spec->path, "dev.index.ingest") && !strcmp(key, "mail-history"))) {
+    if (cr_leaf_boolean_key(spec->path, key)) {
         out->type = JSON_BOOL; return true;
     }
     return command_registry_mcp_telemetry_descriptor(spec, key, out);
