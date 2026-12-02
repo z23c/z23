@@ -89,21 +89,30 @@ static void menubar(struct gui_tree *t)
     gui_end(t);
 }
 
+static const char *selected_connection(enum zw_profile profile)
+{
+    switch (profile) {
+    case ZW_PROFILE_RELEASE2: return "Selected: IRONWOOD TESTNET (read-only)";
+    case ZW_PROFILE_ZCLASSICD: return "Selected: zclassicd wallet";
+    case ZW_PROFILE_Z23: return "Selected: Z23 node";
+    case ZW_PROFILE_AUTO: return "Selected: automatic node discovery";
+    }
+    return "Selected connection unknown";
+}
+
 static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
 {
     bool local = m->connection_choice == ZW_CONNECTION_LOCAL_ZCLASSICD;
     bool alternate = m->connection_choice == ZW_CONNECTION_ALTERNATE;
-    const char *current = m->requested == ZW_PROFILE_RELEASE2 ? "Current connection: Ironwood testnet" :
-                          local ? "Current connection: local zclassicd wallet" : "Current connection: ordinary wallet";
     gui_dialog(t, "connection", "Wallet connection", "menu.close");
     gui_attr(t, GUI_A_W, 480);
-    gui_text(t, "connection_current", GS_BODY, current);
+    gui_text(t, "connection_current", GS_BODY, selected_connection(m->requested));
     gui_text(t, "connection_info", GS_MUTED, "Ironwood testnet is read-only. Sending and Sapling migration are unavailable.");
     gui_flag(t, GUI_F_WRAP);
     gui_text(t, "connection_scope", GS_MUTED, "Switching clears the current draft for this session.");
     gui_flag(t, GUI_F_WRAP);
     if (!local) gui_button(t, "connection_local", GS_BUTTON, "Use local zclassicd wallet", "connection.local");
-    const char *other = m->launch_profile == ZW_PROFILE_RELEASE2 ? "Use ordinary wallet" : "Try Ironwood testnet";
+    const char *other = m->launch_profile == ZW_PROFILE_RELEASE2 ? "Find a local node automatically" : "Try Ironwood testnet";
     gui_button(t, "connection_switch", GS_BUTTON_PRIMARY, alternate ? "Return to launch settings" : other, "connection.switch");
     if (local) gui_button(t, "connection_return", GS_BUTTON, "Return to launch settings", "connection.return");
     gui_button(t, "connection_cancel", GS_BUTTON, "Cancel", "menu.close");

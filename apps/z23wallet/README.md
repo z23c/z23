@@ -92,6 +92,8 @@ Sending and Sapling migration are unavailable on this connection.
 Choose **Return to launch settings** in the same dialog to switch back.
 Launch-time node folders and ports are restored when returning to that
 connection. Resolve any pending payment before switching.
+When launched in Ironwood mode, **Find a local node automatically** uses ordinary
+node discovery. **Use local zclassicd wallet** selects the existing zclassicd wallet.
 
 Node discovery records every folder it looks at with the reason it was
 rejected, so a "not found" screen always lists what was searched.
