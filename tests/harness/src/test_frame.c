@@ -82,6 +82,20 @@ int test_frame(void)
         zcl_frame_free(&f);
         PASS();
     }
+    TEST("frame: calloc is zero after written blocks in the same chunk") {
+        struct zcl_frame f = {0};
+        unsigned char *a = zcl_frame_alloc(&f, 40, "frame_mix");
+        unsigned char *b;
+        ASSERT(a != NULL);
+        memset(a, 0xFF, 40);
+        b = zcl_frame_calloc(&f, 3, 16, "frame_mix");
+        ASSERT(b != NULL);
+        ASSERT_EQ(f.nchunks, (size_t)1);
+        for (int i = 0; i < 48; i++)
+            ASSERT(b[i] == 0);
+        zcl_frame_free(&f);
+        PASS();
+    }
     TEST("frame: strndup copies at most max bytes and always terminates") {
         struct zcl_frame f = {0};
         char *a = zcl_frame_strndup(&f, "abcdef", 3, "frame_dup");

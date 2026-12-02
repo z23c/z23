@@ -34,10 +34,11 @@ struct zcl_frame {
     uint64_t total;                 /* bytes handed out, alignment-rounded, since the frame was last empty */
 };
 
-/* count x size bytes, aligned to _Alignof(max_align_t). zcl_frame_alloc
- * leaves them as they were; zcl_frame_calloc zeroes them; neither returns a
- * unique NULL for a zero size. NULL when the label's fault is injected, the
- * size cannot be served or the frame cannot grow. */
+/* count x size zeroed bytes, aligned to _Alignof(max_align_t); never NULL
+ * for a zero size. zcl_frame_alloc hands out the same kind of block without
+ * promising zero (it is zero in practice: a chunk opens zeroed and only
+ * bytes handed out are ever written). NULL when the label's fault is
+ * injected, the size cannot be served or the frame cannot grow. */
 void *zcl_frame_alloc_at(struct zcl_frame *frame, size_t size, const char *label,
                          const char *file, int line);
 void *zcl_frame_calloc_at(struct zcl_frame *frame, size_t count, size_t size,

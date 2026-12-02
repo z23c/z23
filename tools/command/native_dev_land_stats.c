@@ -124,6 +124,9 @@ struct ls_failed_ref {
 };
 
 struct ls_stats {
+    /* Every byte of this reading comes from the reply's frame: nothing
+     * here is freed by hand, and reply_free collects it on every path. */
+    struct zcl_frame *fr;
     int64_t window_start, window_end;
     int64_t rows[LS_NSTATES];
     int64_t busy_s;
@@ -242,21 +245,23 @@ static void ls_note_failure(struct ls_stats *s, const struct json_value *row,
     f->slot_s += dur;
 }
 
-/* Room for one more landed duration; false (and s->oom) when it cannot grow. */
+/* Room for one more landed duration; false (and s->oom) when it cannot grow.
+ * The block that was outgrown is collected with the frame. */
 static bool ls_landed_room(struct ls_stats *s)
 {
     size_t want = s->cap_landed == 0 ? 1024 : s->cap_landed * 2;
     int64_t *grown;
     if (s->nlanded < s->cap_landed)
         return true;
-    grown = zcl_realloc(s->landed_s, want * sizeof(*grown), "dev_land_stats_landed");
-    if (!grown)
+    grown = zcl_frame_grow(s->fr, s->landed_s, s->nlanded * sizeof(*grown),
+                           want * sizeof(*grown), "dev_land_stats_landed");
+    if (!grown) {
         s->oom = true;
-    if (grown) {
-        s->landed_s = grown;
-        s->cap_landed = want;
+        return false;
     }
-    return grown != NULL;
+    s->landed_s = grown;
+    s->cap_landed = want;
+    return true;
 }
 
 static void ls_note_landed(struct ls_stats *s, int64_t dur)
@@ -267,13 +272,11 @@ static void ls_note_landed(struct ls_stats *s, int64_t dur)
 
 static void ls_add_key(struct ls_stats *s, char **keys, size_t *n, const char *key)
 {
-    size_t len = strlen(key) + 1;
-    char *copy = zcl_malloc(len, "dev_land_stats_key");
+    char *copy = zcl_frame_strndup(s->fr, key, SIZE_MAX, "dev_land_stats_key");
     if (!copy) {
         s->oom = true;
         return;
     }
-    memcpy(copy, key, len);
     keys[(*n)++] = copy;
 }
 
@@ -298,7 +301,7 @@ static void ls_collect_attempt(struct ls_stats *s, const struct json_value *row)
         return;
     }
     len = strlen(local) + strlen(base) + 3;
-    key = zcl_malloc(len, "dev_land_stats_attempt");
+    key = zcl_frame_alloc(s->fr, len, "dev_land_stats_attempt");
     if (!key) {
         s->oom = true;
         return;
@@ -308,12 +311,9 @@ static void ls_collect_attempt(struct ls_stats *s, const struct json_value *row)
     pair->key = key;
     pair->seq = ls_int(row, "seq");
     if (*member) {
-        size_t member_len = strlen(member) + 1;
-        pair->member = zcl_malloc(member_len, "dev_land_stats_member");
+        pair->member = zcl_frame_strndup(s->fr, member, SIZE_MAX, "dev_land_stats_member");
         if (!pair->member)
             s->oom = true;
-        else
-            memcpy(pair->member, member, member_len);
     }
 }
 
@@ -467,11 +467,10 @@ static void ls_line(struct ls_stats *s, const char *line, size_t len)
 static bool ls_read(const char *path, struct ls_stats *s, struct ls_src *src)
 {
     FILE *fp = fopen(path, "rb");
-    char *buf = zcl_malloc(LS_LINE_MAX + 2u, "dev_land_stats_line");
+    char *buf = zcl_frame_alloc(s->fr, LS_LINE_MAX + 2u, "dev_land_stats_line");
     if (!fp || !buf) {
         if (fp)
             (void)fclose(fp);
-        free(buf);
         src->absent = true;
         return false;
     }
@@ -495,7 +494,6 @@ static bool ls_read(const char *path, struct ls_stats *s, struct ls_src *src)
         ls_line(s, buf, len);
     }
     bool ok = !src->absent && !ferror(fp);
-    free(buf);
     if (fclose(fp) != 0) ok = false;
     return ok;
 }
@@ -541,8 +539,8 @@ static struct ls_step *ls_step_for(struct ls_stats *s, const char *name)
     for (size_t i = 0; i < s->nsteps; i++)
         if (strcmp(s->steps[i].name, name) == 0)
             return &s->steps[i];
-    grown = zcl_realloc(s->steps, (s->nsteps + 1) * sizeof(*grown),
-                        "dev_land_stats_steps");
+    grown = zcl_frame_grow(s->fr, s->steps, s->nsteps * sizeof(*grown),
+                           (s->nsteps + 1) * sizeof(*grown), "dev_land_stats_steps");
     if (!grown) {
         s->oom = true;
         return NULL;
@@ -551,13 +549,11 @@ static struct ls_step *ls_step_for(struct ls_stats *s, const char *name)
     struct ls_step *step = &s->steps[s->nsteps];
     memset(step, 0, sizeof(*step));
     step->cpu_known = true;
-    size_t len = strlen(name) + 1;
-    step->name = zcl_malloc(len, "dev_land_stats_step_name");
+    step->name = zcl_frame_strndup(s->fr, name, SIZE_MAX, "dev_land_stats_step_name");
     if (!step->name) {
         s->oom = true;
         return NULL;
     }
-    memcpy(step->name, name, len);
     s->nsteps++;
     return step;
 }
@@ -717,12 +713,9 @@ static void ls_save_binding(struct ls_stats *s, const char *prefix, int64_t rows
     b->attempts = attempts;
     b->ambiguous = attempts > 1;
     if (attempts == 1) {
-        size_t len = strlen(sole) + 1;
-        b->newest = zcl_malloc(len, "dev_land_stats_newest");
+        b->newest = zcl_frame_strndup(s->fr, sole, SIZE_MAX, "dev_land_stats_newest");
         if (!b->newest)
             s->oom = true;
-        else
-            memcpy(b->newest, sole, len);
     }
 }
 
@@ -848,12 +841,12 @@ static char *ls_failed_snapshot(struct ls_stats *s, const char *attempt, size_t 
     platform_private_directory_close(held);
     if (!opened) return NULL;
     bool ok = ls_failed_file_ready(&f, &before);
-    char *body = ok ? zcl_malloc((size_t)before.size + 1, "land_stats_failed_phases") : NULL;
+    char *body = ok ? zcl_frame_alloc(s->fr, (size_t)before.size + 1, "land_stats_failed_phases") : NULL;
     if (ok && !body) s->oom = true;
     ok = ok && body && ls_failed_read_all(&f, body, (size_t)before.size) && platform_positioned_file_snapshot(&f, &after) &&
         platform_positioned_file_snapshot_equal(&before, &after) && ls_failed_owned_file(&f);
     platform_positioned_file_close(&f);
-    if (!ok) { free(body); return NULL; }
+    if (!ok) return NULL;
     body[before.size] = 0;
     *size = (size_t)before.size;
     return body;
@@ -920,7 +913,6 @@ static int ls_failed_phase(struct ls_stats *s, const char *attempt, uint64_t *cp
     char *body = ls_failed_snapshot(s, attempt, &size);
     if (!body) return 0;
     int result = ls_failed_scan(body, size, attempt, cpu_ms);
-    free(body);
     return result;
 }
 
@@ -1013,7 +1005,7 @@ static void ls_train_groups(struct ls_stats *s)
     int64_t *sizes;
     if (!s->npairs)
         return;
-    sizes = zcl_malloc(s->npairs * sizeof(*sizes), "dev_land_stats_train_sizes");
+    sizes = zcl_frame_alloc(s->fr, s->npairs * sizeof(*sizes), "dev_land_stats_train_sizes");
     if (!sizes) {
         s->oom = true;
         return;
@@ -1041,7 +1033,6 @@ static void ls_train_groups(struct ls_stats *s)
         s->train_median = ls_pct(sizes, n, 50);
         s->train_max = sizes[n - 1];
     }
-    free(sizes);
 }
 
 /* Rounded permille of num over den; den > 0. */
@@ -1523,30 +1514,14 @@ static bool ls_path(const struct json_value *in, const char *key, const char *su
            snprintf(out, cap, "%s/%s", root, suffix) < (int)cap;
 }
 
+/* The three row-indexed tables, each one frame block: zeroed, and collected
+ * with the reply. */
 static bool ls_alloc_extra(struct ls_stats *s)
 {
-    s->waits = zcl_calloc(LS_ROWS_MAX, sizeof(*s->waits), "dev_land_stats_waits");
-    s->notes = zcl_calloc(LS_ROWS_MAX, sizeof(*s->notes), "dev_land_stats_notes");
-    s->pairs = zcl_calloc(LS_ROWS_MAX, sizeof(*s->pairs), "dev_land_stats_pairs");
+    s->waits = zcl_frame_calloc(s->fr, LS_ROWS_MAX, sizeof(*s->waits), "dev_land_stats_waits");
+    s->notes = zcl_frame_calloc(s->fr, LS_ROWS_MAX, sizeof(*s->notes), "dev_land_stats_notes");
+    s->pairs = zcl_frame_calloc(s->fr, LS_ROWS_MAX, sizeof(*s->pairs), "dev_land_stats_pairs");
     return s->waits && s->notes && s->pairs;
-}
-
-static void ls_free_extra(struct ls_stats *s)
-{
-    for (size_t i = 0; i < s->nnotes; i++)
-        free(s->notes[i]);
-    for (size_t i = 0; i < s->npairs; i++) {
-        free(s->pairs[i].key);
-        free(s->pairs[i].member);
-    }
-    for (size_t i = 0; i < s->nbindings; i++)
-        free(s->bindings[i].newest);
-    for (size_t i = 0; i < s->nsteps; i++)
-        free(s->steps[i].name);
-    free(s->notes);
-    free(s->pairs);
-    free(s->steps);
-    free(s->waits);
 }
 
 void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
@@ -1577,15 +1552,14 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
         ls_invalid(reply, "the attempts directory path cannot be resolved", "input.attempts");
         return;
     }
-    s = zcl_calloc(1, sizeof(*s), "dev_land_stats");
+    s = zcl_reply_alloc(reply, sizeof(*s), "dev_land_stats");
     if (!s) {
         ls_invalid(reply, "cannot allocate the stats", "oom");
         return;
     }
+    s->fr = &reply->scratch;
     if (!ls_alloc_extra(s)) {
         ls_invalid(reply, "cannot allocate the stats", "oom");
-        ls_free_extra(s);
-        free(s);
         return;
     }
     if (!platform_directory_canonical_real(attempts, s->failed_attempts_dir, sizeof(s->failed_attempts_dir)))
@@ -1610,7 +1584,4 @@ void zcl_native_handle_dev_land_stats(const struct zcl_command_request *request,
         else
             ls_report(s, &src, path, hours, now, reply);
     }
-    ls_free_extra(s);
-    free(s->landed_s);
-    free(s);
 }

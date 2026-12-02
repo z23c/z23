@@ -46,7 +46,10 @@ static void *zcl_frame_refuse(bool injected, const char *what, size_t a, size_t 
 
 /* Room for need bytes at the head chunk, opening one when the head has no
  * room. A block larger than the chunk size opens a chunk of exactly its
- * size, so a large block wastes nothing. */
+ * size, so a large block wastes nothing. Chunks open zeroed and only bytes
+ * handed out are ever written, so the untouched tail of a chunk is zero:
+ * that is what makes zcl_frame_calloc a plain take, with no memset over
+ * pages calloc left lazy. */
 static void *zcl_frame_take(struct zcl_frame *f, size_t need, const char *label,
                             const char *file, int line)
 {
@@ -58,9 +61,10 @@ static void *zcl_frame_take(struct zcl_frame *f, size_t need, const char *label,
             cap = need;
         if (need > SIZE_MAX - sizeof *c)
             return zcl_frame_refuse(false, "alloc", need, 1, label, file, line);
-        c = zcl_malloc(sizeof *c + cap, ZCL_FRAME_CHUNK_LABEL);
+        /* zcl_calloc reports and notes a failure of its own. */
+        c = zcl_calloc(1, sizeof *c + cap, ZCL_FRAME_CHUNK_LABEL);
         if (!c)
-            return zcl_frame_refuse(false, "alloc", need, 1, label, file, line);
+            return NULL;
         c->next = f->chunks;
         c->used = 0;
         c->cap = cap;
@@ -91,15 +95,11 @@ void *zcl_frame_alloc_at(struct zcl_frame *f, size_t size, const char *label,
 void *zcl_frame_calloc_at(struct zcl_frame *f, size_t count, size_t size,
                           const char *label, const char *file, int line)
 {
-    void *p;
     if (count > 0 && size > 0 && zcl_alloc_fault_should_fail(label ? label : "zcl_frame"))
         return zcl_frame_refuse(true, "calloc", count, size, label, file, line);
     if (size > 0 && count > SIZE_MAX / size)
         return zcl_frame_refuse(false, "calloc", count, size, label, file, line);
-    p = zcl_frame_alloc_at(f, count * size, label, file, line);
-    if (p && count > 0 && size > 0)
-        memset(p, 0, count * size);
-    return p;
+    return zcl_frame_alloc_at(f, count * size, label, file, line);
 }
 
 char *zcl_frame_strndup_at(struct zcl_frame *f, const char *s, size_t max,
