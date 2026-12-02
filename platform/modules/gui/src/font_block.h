@@ -1,4 +1,5 @@
-/* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+/* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * Purpose: decode the wallet's bounded LZ4 block of embedded Inter font bytes. */
 #ifndef GUI_FONT_BLOCK_H
 #define GUI_FONT_BLOCK_H
 #include <stdbool.h>
