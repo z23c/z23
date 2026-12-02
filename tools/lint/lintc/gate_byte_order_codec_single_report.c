@@ -28,22 +28,37 @@ struct bo_oracle_ctx {
     struct bo_pathset *set;
 };
 
+static int bo_root_glob_match(const char *root, const char *path)
+{
+    char pat[RS_PATH + 8];
+    if (ovf(snprintf(pat, sizeof pat, "%s/*.c", root), sizeof pat))
+        return -2;
+    if (fnmatch(pat, path, 0) == 0)
+        return 1;
+    if (ovf(snprintf(pat, sizeof pat, "%s/*.h", root), sizeof pat))
+        return -2;
+    return fnmatch(pat, path, 0) == 0 ? 1 : 0;
+}
+
 static int bo_covered_default(const char (*roots)[RS_PATH], int nroots,
                               const char *path)
 {
-    char pat[RS_PATH + 8];
+    size_t pl = strlen(path);
+    if (pl < 3 || path[pl - 2] != '.'
+        || (path[pl - 1] != 'c' && path[pl - 1] != 'h'))
+        return 0;
     int matched = 0;
     for (int i = 0; i < nroots && !matched; i++) {
-        if (ovf(snprintf(pat, sizeof pat, "%s/*.c", roots[i]), sizeof pat))
-            return -2;
-        if (fnmatch(pat, path, 0) == 0)
-            matched = 1;
-        if (!matched) {
-            if (ovf(snprintf(pat, sizeof pat, "%s/*.h", roots[i]), sizeof pat))
-                return -2;
-            if (fnmatch(pat, path, 0) == 0)
-                matched = 1;
+        if (strpbrk(roots[i], "*?[\\") != NULL) {
+            int rc = bo_root_glob_match(roots[i], path);
+            if (rc < 0)
+                return rc;
+            matched = rc;
+            continue;
         }
+        size_t rl = strlen(roots[i]);
+        if (pl >= rl + 3 && memcmp(path, roots[i], rl) == 0 && path[rl] == '/')
+            matched = 1;
     }
     if (!matched)
         return 0;
@@ -107,13 +122,15 @@ int bo_coverage_check(const struct bo_pathset *scan, int allowance, FILE *err)
     int rc = bo_default_roots(def_roots, 256, &ndef);
     if (rc)
         return rc;
-    static struct bo_pathset oracle;
+    static struct bo_pathset oracle, sorted;
     rc = bo_oracle_build(def_roots, ndef, &oracle, err);
     if (rc)
         return rc;
+    sorted = *scan;
+    bo_pathset_sort(&sorted);
     int missing = 0;
     for (int i = 0; i < oracle.n; i++) {
-        if (!bo_pathset_has(scan, oracle.p[i]))
+        if (!bo_pathset_has_sorted(&sorted, oracle.p[i]))
             missing++;
     }
     if (missing > allowance) {

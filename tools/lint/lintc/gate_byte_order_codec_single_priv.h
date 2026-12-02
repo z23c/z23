@@ -31,10 +31,13 @@ int bo_split_ws(const char *s, char out[][RS_PATH], int max, int *n);
 int bo_comp_regexes(struct bo_regexes *r);
 void bo_drop_regexes(struct bo_regexes *r);
 int bo_line_hits(const struct bo_regexes *r, const char *line);
+int bo_finish_fd_buf(int close_rc, const char *path, char *fbuf, size_t got,
+                     const struct bo_regexes *r, int *hit);
 int bo_detect_file(const char *path, const struct bo_regexes *r, int *hit);
 int bo_collect(const char roots[][RS_PATH], int nroots, struct bo_pathset *set);
 int bo_pathset_add(struct bo_pathset *set, const char *path);
 int bo_pathset_has(const struct bo_pathset *set, const char *path);
+int bo_pathset_has_sorted(const struct bo_pathset *sorted, const char *path);
 void bo_pathset_sort(struct bo_pathset *set);
 int bo_find_hits(const struct bo_pathset *scan, const struct bo_regexes *r,
                  struct bo_pathset *found);

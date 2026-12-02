@@ -358,6 +358,25 @@ static int bo_st_scratch_base(char *buf, size_t cap)
     return ovf(snprintf(buf, cap, "%s", env_or("TMPDIR", def)), cap);
 }
 
+static int bo_st_close_err(void)
+{
+    struct bo_regexes r;
+    if (bo_comp_regexes(&r) != 0)
+        return 1;
+    char clean[32] = "int x = 1;\n";
+    int hit = 0;
+    int rc_fail = bo_finish_fd_buf(-1, "close_err.c", clean, 11, &r, &hit);
+    int rc_ok = bo_finish_fd_buf(0, "close_ok.c", clean, 11, &r, &hit);
+    bo_drop_regexes(&r);
+    if (rc_fail != 2 || rc_ok != 0 || hit != 0) {
+        fprintf(stderr, "byte-order close-error selftest failed "
+                        "(rc_fail=%d rc_ok=%d hit=%d)\n",
+                rc_fail, rc_ok, hit);
+        return 1;
+    }
+    return 0;
+}
+
 int check_byte_order_codec_single_selftest(void)
 {
     char td[4096];
@@ -374,6 +393,7 @@ int check_byte_order_codec_single_selftest(void)
         return die("z23-lint: mkdir failed: %s\n", td);
     int bad = bo_st_shapes(tmp);
     bad |= bo_st_narrowed(tmp);
+    bad |= bo_st_close_err();
     (void)rap_rm_rf(tmp);
     bad |= bo_st_coverage();
     return st_ok(bad, "check_byte_order_codec_single selftest: OK\n");

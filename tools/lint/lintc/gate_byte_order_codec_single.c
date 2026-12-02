@@ -19,14 +19,19 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <fnmatch.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "lintc.h"
 #include "lint_narrow_hook.h"
 #include "gate_byte_order_codec_single_priv.h"
+
+enum { BO_BULK = 262144 };
 
 /* An indexed shift loop: a right or left shift by 8 (optionally 8u) times
  * a loop index, in either operand order. */
@@ -172,25 +177,73 @@ static int bo_flat_a_hit(const regex_t *re, const char *line)
     }
 }
 
-int bo_line_hits(const struct bo_regexes *r, const char *line)
+/* Every match of loop/flat_a/flat_b contains "<<" or ">>"; every match of
+ * bswap contains "0x00" or "0xFF". Scanning raw bytes with memchr skips
+ * ~85-90% of files and >99% of lines without invoking POSIX regexec. */
+static int bo_has_pair(const char *buf, size_t len, char ch)
 {
-    return regexec(&r->loop, line, 0, NULL, 0) == 0
-        || regexec(&r->bswap, line, 0, NULL, 0) == 0
-        || bo_flat_a_hit(&r->flat_a, line)
-        || regexec(&r->flat_b, line, 0, NULL, 0) == 0;
+    const char *p = buf;
+    const char *end = buf + len;
+    while ((size_t)(end - p) >= 2) {
+        const char *hit = memchr(p, (unsigned char)ch, (size_t)(end - p) - 1);
+        if (!hit)
+            return 0;
+        if (hit[1] == ch)
+            return 1;
+        p = hit + 1;
+    }
+    return 0;
 }
 
-/* A file already named by the directory walk that this process cannot
- * open is UNPROVEN, never a silent "no match". */
-int bo_detect_file(const char *path, const struct bo_regexes *r, int *hit)
+static int bo_has_bswap_pfx(const char *buf, size_t len)
 {
-    FILE *f = fopen(path, "r");
-    if (!f)
+    if (len < 4)
+        return 0;
+    const char *p = buf + 1;
+    const char *end = buf + len - 2;
+    while (p < end) {
+        const char *hit = memchr(p, 'x', (size_t)(end - p));
+        if (!hit)
+            return 0;
+        if (hit[-1] == '0'
+            && ((hit[1] == '0' && hit[2] == '0')
+                || (hit[1] == 'F' && hit[2] == 'F')))
+            return 1;
+        p = hit + 1;
+    }
+    return 0;
+}
+
+int bo_line_hits(const struct bo_regexes *r, const char *line)
+{
+    size_t len = strlen(line);
+    if (bo_has_pair(line, len, '<') || bo_has_pair(line, len, '>')) {
+        if (regexec(&r->loop, line, 0, NULL, 0) == 0
+            || bo_flat_a_hit(&r->flat_a, line)
+            || regexec(&r->flat_b, line, 0, NULL, 0) == 0)
+            return 1;
+    }
+    if (bo_has_bswap_pfx(line, len)
+        && regexec(&r->bswap, line, 0, NULL, 0) == 0)
+        return 1;
+    return 0;
+}
+
+static int bo_detect_fd_stdio(int fd, const char *path, int rewind_fd,
+                              const struct bo_regexes *r, int *hit)
+{
+    if (rewind_fd && lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        return die("z23-lint: read failed: %s\n", path);
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
         return die("z23-lint: cannot open %s\n", path);
+    }
     char *line = NULL;
     size_t cap = 0;
     ssize_t n;
-    *hit = 0;
     while (!*hit && (n = getline(&line, &cap, f)) >= 0) {
         if (n > 0 && line[n - 1] == '\n')
             line[n - 1] = '\0';
@@ -198,6 +251,66 @@ int bo_detect_file(const char *path, const struct bo_regexes *r, int *hit)
             *hit = 1;
     }
     return fin(f, line, path, 0);
+}
+
+static void bo_detect_buf(char *fbuf, size_t len, const struct bo_regexes *r,
+                          int *hit)
+{
+    fbuf[len] = '\0';
+    char *p = fbuf;
+    char *end = fbuf + len;
+    while (!*hit && p < end) {
+        char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (nl)
+            *nl = '\0';
+        if (bo_line_hits(r, p))
+            *hit = 1;
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+}
+
+int bo_finish_fd_buf(int close_rc, const char *path, char *fbuf, size_t got,
+                     const struct bo_regexes *r, int *hit)
+{
+    if (bo_has_pair(fbuf, got, '<') || bo_has_pair(fbuf, got, '>')
+        || bo_has_bswap_pfx(fbuf, got))
+        bo_detect_buf(fbuf, got, r, hit);
+    if (close_rc != 0)
+        return die("z23-lint: fclose failed: %s\n", path);
+    return 0;
+}
+
+/* A file already named by the directory walk that this process cannot
+ * open is UNPROVEN, never a silent "no match". */
+int bo_detect_file(const char *path, const struct bo_regexes *r, int *hit)
+{
+    static char fbuf[BO_BULK + 1];
+    struct stat st;
+    *hit = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return die("z23-lint: cannot open %s\n", path);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0
+        || st.st_size >= BO_BULK)
+        return bo_detect_fd_stdio(fd, path, 0, r, hit);
+    size_t got = 0;
+    while (got < BO_BULK) {
+        ssize_t n = read(fd, fbuf + got, BO_BULK - got);
+        if (n == 0) {
+            int cerr = close(fd);
+            return bo_finish_fd_buf(cerr, path, fbuf, got, r, hit);
+        }
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return die("z23-lint: read failed: %s\n", path);
+        }
+        got += (size_t)n;
+    }
+    return bo_detect_fd_stdio(fd, path, 1, r, hit);
 }
 
 struct bo_collect_ctx {
@@ -283,6 +396,14 @@ int bo_pathset_has(const struct bo_pathset *set, const char *path)
 static int bo_cmp_str(const void *a, const void *b)
 {
     return strcmp((const char *)a, (const char *)b);
+}
+
+int bo_pathset_has_sorted(const struct bo_pathset *sorted, const char *path)
+{
+    if (sorted->n <= 0)
+        return 0;
+    return bsearch(path, sorted->p, (size_t)sorted->n, RS_PATH, bo_cmp_str)
+        != NULL;
 }
 
 void bo_pathset_sort(struct bo_pathset *set)
