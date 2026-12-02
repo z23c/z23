@@ -680,6 +680,7 @@ int test_proof_ticket_reuse(void)
     failures += ptf_history_cases();
     failures += ptf_isolation_cases();
     failures += ptf_branch_work_cases();
+    failures += ptf_equivocation_cases();
     vcs_package_store_set_deferred_sync(prior_sync);
     ptf_free(&g_f);
     return failures;

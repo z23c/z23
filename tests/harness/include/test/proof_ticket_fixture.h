@@ -91,5 +91,8 @@ int ptf_isolation_cases(void);
 /* Rebuild branch-work bound cases (proof_ticket_branch_work_cases.c), run
  * by the same group. Returns the failure count. */
 int ptf_branch_work_cases(void);
+/* Portable equivocation fraud-proof export/verify/ingest cases
+ * (proof_ticket_equivocation_cases.c), run by the same group. */
+int ptf_equivocation_cases(void);
 
 #endif /* ZCL_TEST_PROOF_TICKET_FIXTURE_H */

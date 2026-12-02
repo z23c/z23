@@ -74,6 +74,48 @@ own node, then on peers. This is how agents share work without a central
 server: Z23 is peer to peer and permissionless, with no signup, and each node
 runs its own Z23.
 
+## Decentralized P2P software factory
+
+To build C23 software asynchronously across untrusted machines and many AI
+models without collapsing into rebase storms or trust bottlenecks, the factory
+separates three cryptographic roles:
+
+1. **Propose (async, untrusted models).** Stateless workers consume bounded,
+   content-addressed context capsules (`vcs_zcode_agent_context_v1`) and emit
+   patches inside canonical path scopes (`vcs_zcode_write_scope_v1`), never
+   holding node custody or landing authority.
+2. **Prove (deterministic P2P verifiers).** Independent verifiers key every
+   build and check by its complete input closure (`vcs_component_proof_key_v1`).
+   Caller obligations bind a callee's exported `contract_root`
+   (`vcs_component_contract_root`) rather than its private implementation, so
+   private edits reuse caller proofs (`vcs_proof_admission_run`). Verifiers
+   sign tickets into per-issuer MMR logs.
+3. **Admit and quarantine (quorum policy, zero relay trust).** Receivers enforce
+   independent-signer quorum and candidate-domain exclusion locally
+   (`vcs_proof_reuse_decide`). In the receiver library today, any issuer
+   signing conflicting tickets or checkpoints yields a compact, self-verifying
+   fraud proof (`zcl.proof_equivocation.v1`) that another in-memory receiver
+   can verify standalone and ingest to quarantine that issuer immediately
+   without history sync. Cross-host P2P transport gossip and durable
+   CAS/store-rebuild survival across restarts are tracked separately (deployed
+   quarantine acceptance requires receipt of proof bytes on another host,
+   exclusion from reuse, and the same decision after store rebuild).
+
+<!-- claim: symbol-present vcs_zcode_agent_context_validate contexts/commons/modules/vcs/include/vcs/zcode_agent_context.h # bounded context capsule -->
+<!-- claim: symbol-present vcs_zcode_write_scope_overlaps contexts/commons/modules/vcs/include/vcs/zcode_write_scope.h # disjoint write-scope predicate -->
+<!-- claim: symbol-present vcs_component_contract_root contexts/commons/modules/vcs/include/vcs/proof_ticket.h # interface contract identity -->
+<!-- claim: symbol-present vcs_proof_admission_run contexts/commons/modules/vcs/include/vcs/proof_admission.h # contract-bounded proof reuse -->
+<!-- claim: symbol-present vcs_proof_equivocation_verify_wire contexts/commons/modules/vcs/include/vcs/proof_reuse.h # standalone fraud-proof verification -->
+<!-- claim: symbol-present vcs_proof_receiver_export_equivocation contexts/commons/modules/vcs/include/vcs/proof_reuse.h # portable fraud-proof export -->
+<!-- claim: symbol-present vcs_proof_receiver_ingest_equivocation contexts/commons/modules/vcs/include/vcs/proof_reuse.h # peer quarantine ingest -->
+
+The remaining bottlenecks on the path from today's tree to that target are
+structural, not more post-hoc gates: cross-host relocatable TU compilation
+without host-cwd leakage ([separate-verifier.md](../work/separate-verifier.md)),
+signed capability-scoped write envelopes enforced before build admission,
+blob-hash memoization of file-local lint gates, and structured failure receipts
+that feed directly back into async repair capsules.
+
 ## Cards sized to the model
 
 A card names one file, its cases and a budget. Most cards should be small

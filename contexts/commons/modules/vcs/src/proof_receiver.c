@@ -154,7 +154,7 @@ static bool pr_index_reserve(struct vcs_proof_receiver *r, size_t needed)
     return true;
 }
 
-static bool pr_entries_reserve(struct vcs_proof_receiver *r, size_t additional)
+bool pr_entries_reserve(struct vcs_proof_receiver *r, size_t additional)
 {
     if (additional > SIZE_MAX - r->count)
         LOG_RETURN(false, PRV_LOG, "receiver ticket count overflow");
@@ -354,28 +354,54 @@ static bool pr_done(struct vcs_proof_sync_report *out,
     return true;
 }
 
+bool pr_checkpoints_reserve(struct pr_issuer *is, size_t additional)
+{
+    if (additional > SIZE_MAX - is->cp_count)
+        LOG_RETURN(false, PRV_LOG, "checkpoints: capacity overflow");
+    size_t needed = is->cp_count + additional;
+    if (needed <= is->cp_cap) return true;
+    size_t cap = is->cp_cap ? is->cp_cap : 8u;
+    while (cap < needed) {
+        if (cap > SIZE_MAX / 2u) {
+            cap = needed;
+            break;
+        }
+        cap *= 2u;
+    }
+    if (cap > SIZE_MAX / sizeof(struct pr_checkpoint))
+        LOG_RETURN(false, PRV_LOG, "checkpoints: byte overflow");
+    struct pr_checkpoint *grown =
+        zcl_realloc(is->cps, cap * sizeof(*grown), "proof_checkpoints");
+    if (!grown) LOG_RETURN(false, PRV_LOG, "checkpoints: out of memory");
+    is->cps = grown;
+    is->cp_cap = cap;
+    return true;
+}
+
+bool pr_checkpoint_keep(struct pr_issuer *is,
+                        const struct vcs_proof_checkpoint_v1 *c,
+                        const uint8_t root[VCS_PROOF_ROOT_BYTES],
+                        const uint8_t wire[VCS_PROOF_CHECKPOINT_WIRE_BYTES],
+                        bool verified)
+{
+    for (size_t i = 0; i < is->cp_count; i++)
+        if (memcmp(is->cps[i].root, root, VCS_PROOF_ROOT_BYTES) == 0)
+            return true;
+    if (!pr_checkpoints_reserve(is, 1u)) return false;
+    struct pr_checkpoint *cp = &is->cps[is->cp_count++];
+    cp->verified = verified;
+    cp->leaf_count = c->leaf_count;
+    memcpy(cp->mmr_root, c->mmr_root, VCS_PROOF_ROOT_BYTES);
+    memcpy(cp->prev, c->prev_checkpoint_root, VCS_PROOF_ROOT_BYTES);
+    memcpy(cp->root, root, VCS_PROOF_ROOT_BYTES);
+    memcpy(cp->wire, wire, VCS_PROOF_CHECKPOINT_WIRE_BYTES);
+    return true;
+}
+
 static bool pr_retain(struct pr_issuer *is, const struct pr_sync *s,
                       bool verified)
 {
-    for (size_t i = 0; i < is->cp_count; i++)
-        if (memcmp(is->cps[i].root, s->root, VCS_PROOF_ROOT_BYTES) == 0)
-            return true;
-    if (is->cp_count == is->cp_cap) {
-        size_t cap = is->cp_cap ? is->cp_cap * 2u : 8u;
-        struct pr_checkpoint *grown =
-            zcl_realloc(is->cps, cap * sizeof(*grown), "proof_checkpoints");
-        if (!grown) LOG_RETURN(false, PRV_LOG, "checkpoints: out of memory");
-        is->cps = grown;
-        is->cp_cap = cap;
-    }
-    struct pr_checkpoint *cp = &is->cps[is->cp_count++];
-    cp->verified = verified;
-    cp->leaf_count = s->c.leaf_count;
-    memcpy(cp->mmr_root, s->c.mmr_root, VCS_PROOF_ROOT_BYTES);
-    memcpy(cp->prev, s->c.prev_checkpoint_root, VCS_PROOF_ROOT_BYTES);
-    memcpy(cp->root, s->root, VCS_PROOF_ROOT_BYTES);
-    memcpy(cp->wire, s->wire, VCS_PROOF_CHECKPOINT_WIRE_BYTES);
-    return true;
+    return pr_checkpoint_keep(is, &s->c, s->root, s->wire, verified);
 }
 
 static bool pr_equivocate(struct pr_sync *s)

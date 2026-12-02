@@ -71,6 +71,8 @@ size_t pr_entry_key_first(const struct vcs_proof_receiver *r,
                           const uint8_t key[VCS_PROOF_ROOT_BYTES]);
 size_t pr_entry_seq_first(const struct vcs_proof_receiver *r,
                           const uint8_t issuer[32], uint64_t seq);
+/* Pre-reserve ticket and index capacity for `additional` entries. */
+bool pr_entries_reserve(struct vcs_proof_receiver *r, size_t additional);
 /* Append (or find) the entry for a decoded ticket; NULL on allocation
  * failure (logged). */
 struct pr_entry *pr_entry_put(struct vcs_proof_receiver *r,
@@ -84,6 +86,14 @@ const struct pr_issuer *pr_issuer_find(const struct vcs_proof_receiver *r,
  * a returned issuer; a later pr_issuer_get may. */
 struct pr_issuer *pr_issuer_get(struct vcs_proof_receiver *r,
                                 const uint8_t pubkey[32]);
+/* Pre-reserve checkpoint capacity on an issuer for `additional` items. */
+bool pr_checkpoints_reserve(struct pr_issuer *is, size_t additional);
+/* Retain a signature-valid checkpoint on an issuer if not already present. */
+bool pr_checkpoint_keep(struct pr_issuer *is,
+                        const struct vcs_proof_checkpoint_v1 *c,
+                        const uint8_t root[VCS_PROOF_ROOT_BYTES],
+                        const uint8_t wire[VCS_PROOF_CHECKPOINT_WIRE_BYTES],
+                        bool verified);
 
 struct vcs_package_store;
 /* For each equivocating issuer in `view` that is one of `trust`'s verifiers

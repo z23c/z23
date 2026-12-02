@@ -410,4 +410,72 @@ bool vcs_proof_receiver_rebuild_with_policy(
     size_t max_catalog_rows, size_t *tickets, size_t *checkpoints,
     size_t *skipped, uint64_t *generation_out);
 
+/* ── Portable signed equivocation proofs (zcl.proof_equivocation.v1) ───
+ *
+ * Self-verifying fraud evidence that one proof issuer signed two mutually
+ * incompatible objects (two tickets at one issuer_seq, or two checkpoints
+ * sharing a parent, or equal leaf_count with differing mmr_root/peaks_root).
+ * Any peer can verify the wire standalone and ingest it into its receiver to
+ * quarantine that issuer immediately, without syncing history or trusting the
+ * relay.
+ *
+ * Fixed header (16 bytes, little-endian) + two canonical item wires ordered
+ * strictly ascending by their item root (so any peer discovering the same
+ * pair derives identical wire bytes and the same fraud_root):
+ *   0               magic[8]    = "Z23PEQ1\0"
+ *   8               version u32 = 1
+ *   12              kind u8     = TICKET_SEQ(1) | CHECKPOINT_FORK(2)
+ *   13              reserved[3] = 0
+ *   16              first[item_bytes]
+ *   16+item_bytes   second[item_bytes]
+ *
+ * fraud_root = SHA3-256("zcl.proof_equivocation_root.v1" || wire). */
+#define VCS_PROOF_EQUIVOCATION_HEADER_BYTES 16u
+#define VCS_PROOF_EQUIVOCATION_TICKET_WIRE_BYTES \
+    (VCS_PROOF_EQUIVOCATION_HEADER_BYTES + 2u * VCS_PROOF_TICKET_WIRE_BYTES)
+#define VCS_PROOF_EQUIVOCATION_CHECKPOINT_WIRE_BYTES \
+    (VCS_PROOF_EQUIVOCATION_HEADER_BYTES + 2u * VCS_PROOF_CHECKPOINT_WIRE_BYTES)
+#define VCS_PROOF_EQUIVOCATION_MAX_WIRE_BYTES \
+    VCS_PROOF_EQUIVOCATION_TICKET_WIRE_BYTES
+
+enum vcs_proof_equivocation_kind {
+    VCS_PROOF_EQUIVOCATION_TICKET_SEQ = 1,
+    VCS_PROOF_EQUIVOCATION_CHECKPOINT_FORK = 2,
+};
+
+struct vcs_proof_equivocation_v1 {
+    enum vcs_proof_equivocation_kind kind;
+    uint8_t issuer_pubkey[VCS_PROOF_PUBKEY_BYTES];
+    uint8_t first_root[VCS_PROOF_ROOT_BYTES];
+    uint8_t second_root[VCS_PROOF_ROOT_BYTES];
+    uint8_t first_wire[VCS_PROOF_TICKET_WIRE_BYTES];
+    uint8_t second_wire[VCS_PROOF_TICKET_WIRE_BYTES];
+    size_t item_len;
+};
+
+/* Verify a portable fraud proof wire standalone. Populates optional `out`
+ * and `fraud_root` on success; clears both on refusal. */
+bool vcs_proof_equivocation_verify_wire(
+    const uint8_t *wire, size_t wire_len,
+    struct vcs_proof_equivocation_v1 *out,
+    uint8_t fraud_root[VCS_PROOF_ROOT_BYTES]);
+
+/* Export the minimal canonical signed equivocation proof wire for one
+ * equivocating issuer in `r` (ticket-seq fork first, else checkpoint fork).
+ * Returns false if `issuer` is not equivocating or lacks a verifiable pair. */
+bool vcs_proof_receiver_export_equivocation(
+    const struct vcs_proof_receiver *r,
+    const uint8_t issuer[VCS_PROOF_PUBKEY_BYTES],
+    uint8_t out_wire[VCS_PROOF_EQUIVOCATION_MAX_WIRE_BYTES],
+    size_t *out_len, uint8_t fraud_root[VCS_PROOF_ROOT_BYTES]);
+
+/* Verify a portable fraud proof wire and immediately quarantine its issuer
+ * in `r`: retains both signed conflicting items and marks the issuer
+ * equivocating. Refuses invalid, forged, non-conflicting or non-canonical
+ * wires without mutating `r`. */
+bool vcs_proof_receiver_ingest_equivocation(
+    struct vcs_proof_receiver *r, const uint8_t *wire, size_t wire_len,
+    uint8_t issuer_out[VCS_PROOF_PUBKEY_BYTES],
+    uint8_t fraud_root_out[VCS_PROOF_ROOT_BYTES]);
+
 #endif /* ZCL_VCS_PROOF_REUSE_H */
