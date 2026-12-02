@@ -6072,6 +6072,144 @@ static bool zwn_focus_receipt(
                receipt, worker_secret, worker_key) == VCS_ZCODE_DEV_OK;
 }
 
+struct zwn_review_ring {
+    struct vcs_zcode_work_node *requester, *worker;
+    const uint8_t *requester_secret, *requester_key, *worker_secret, *worker_key;
+    uint8_t frame[VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
+    size_t frame_len;
+    uint64_t peer;
+};
+
+static bool zwn_review_ring_frame(struct zwn_review_ring *r, bool from_worker)
+{
+    struct vcs_zcode_work_node *from = from_worker ? r->worker : r->requester;
+    struct vcs_zcode_work_node *to = from_worker ? r->requester : r->worker;
+    return vcs_zcode_work_node_next_outbound(from, from_worker ? 41 : 31,
+               &r->peer, r->frame, &r->frame_len) &&
+        vcs_zcode_work_node_handle_frame(to, from_worker ? 31 : 41,
+            r->frame, r->frame_len, 2300) == VCS_ZCODE_WORK_NODE_OK;
+}
+
+static bool zwn_review_ring_setup(struct zwn_review_ring *r,
+                                  const struct vcs_zcode_work_request_v1 *base)
+{
+    if (!r->requester || !r->worker ||
+        !vcs_zcode_work_node_peer_add(r->requester, 31) ||
+        !vcs_zcode_work_node_peer_add(r->worker, 41)) return false;
+    struct vcs_zcode_work_capability_v1 cap = {0};
+    memcpy(cap.toolchain_capsule_root, base->toolchain_capsule_root, 32);
+    cap.work_kinds = (UINT32_C(1) << VCS_ZCODE_WORK_REVIEW) |
+                     (UINT32_C(1) << VCS_ZCODE_WORK_BUILD);
+    cap.target = VCS_ZCODE_WORK_TARGET_LINUX_X86_64_V3;
+    cap.confinement = VCS_ZCODE_WORK_CONFINEMENT_V1_MASK;
+    cap.max_cpu_seconds = 60; cap.max_memory_bytes = UINT64_C(256) * 1024u * 1024u;
+    cap.max_output_bytes = UINT64_C(8) * 1024u * 1024u;
+    cap.max_lease_seconds = 120; cap.slots = cap.queue_headroom = 2;
+    cap.expires_unix = 3000;
+    return vcs_zcode_work_capability_seal(&cap, r->worker_secret, r->worker_key) &&
+        vcs_zcode_work_node_set_local_signer(r->worker, r->worker_secret, r->worker_key) &&
+        vcs_zcode_work_node_set_local_capability(r->worker, &cap) &&
+        zwn_review_ring_frame(r, true);
+}
+
+static bool zwn_review_ring_admit(struct zwn_review_ring *r,
+    struct vcs_zcode_work_request_v1 *q, struct vcs_zcode_work_admission_v1 *admission)
+{
+    struct vcs_zcode_work_request_v1 drained;
+    return vcs_zcode_work_request_seal(q, r->requester_secret, r->requester_key) &&
+        vcs_zcode_work_node_submit(r->requester, 31, q, 2300) == VCS_ZCODE_WORK_NODE_OK &&
+        zwn_review_ring_frame(r, false) &&
+        vcs_zcode_work_node_next_request(r->worker, &r->peer, &drained) &&
+        vcs_zcode_work_node_mark_action_ready(r->worker, 41, q->request_id, 2300, 4096) &&
+        zwn_review_ring_frame(r, true) &&
+        vcs_zcode_work_node_next_admission(r->requester, &r->peer, admission);
+}
+
+static bool zwn_review_ring_publish_review(struct zwn_review_ring *r,
+    const struct vcs_zcode_work_request_v1 *q,
+    const struct vcs_zcode_work_admission_v1 *admission,
+    const struct vcs_zcode_work_result_v1 *result, size_t *queued)
+{
+    struct vcs_zcode_work_review_result_v1 review = {.result = *result};
+    zwn_focus_fill_root(review.carrier_root, 0xe5);
+    return vcs_zcode_work_review_lease_id(q, admission, r->worker_key,
+                                          review.result.receipt.lease_id) &&
+        vcs_zcode_work_receipt_seal(&review.result.receipt, r->worker_secret,
+                                     r->worker_key) == VCS_ZCODE_DEV_OK &&
+        vcs_zcode_work_review_result_seal(q, &review, r->worker_secret, r->worker_key) &&
+        vcs_zcode_work_node_publish_review_result(r->worker, 41, &review, 2300,
+                                                   queued) == VCS_ZCODE_WORK_NODE_OK;
+}
+
+static bool zwn_review_ring_send(struct zwn_review_ring *r,
+    const struct vcs_zcode_work_request_v1 *base, uint32_t i)
+{
+    struct vcs_zcode_work_request_v1 q = *base;
+    q.request_id = 10000u + i; q.deadline_unix = 2400;
+    zwn_focus_fill_root(q.action_root, (uint8_t)(i + 1u));
+    q.work_kind = i + 1u == VCS_ZCODE_WORK_NODE_MAX_RESULTS ?
+        VCS_ZCODE_WORK_BUILD : VCS_ZCODE_WORK_REVIEW;
+    struct vcs_zcode_work_admission_v1 admission;
+    if (!zwn_review_ring_admit(r, &q, &admission)) return false;
+    struct vcs_zcode_work_result_v1 result = {0};
+    result.request_id = q.request_id;
+    memcpy(result.task_root, q.task_root, 32);
+    memcpy(result.candidate_root, q.candidate_root, 32);
+    memcpy(result.action_root, q.action_root, 32);
+    if (!zwn_focus_receipt(&result.receipt, &q, 0xe1, r->worker_secret, r->worker_key))
+        return false;
+    memcpy(result.output_root, result.receipt.output_root, 32);
+    size_t queued = 0;
+    bool published = q.work_kind == VCS_ZCODE_WORK_REVIEW ?
+        zwn_review_ring_publish_review(r, &q, &admission, &result, &queued) :
+        vcs_zcode_work_node_publish_result(r->worker, 41, &result, &queued) ==
+            VCS_ZCODE_WORK_NODE_OK;
+    return published && queued == 1 && zwn_review_ring_frame(r, true);
+}
+
+static bool zwn_review_ring_drain(struct zwn_review_ring *r)
+{
+    if (vcs_zcode_work_node_result_count(r->requester) != VCS_ZCODE_WORK_NODE_MAX_RESULTS)
+        return false;
+    for (uint32_t i = 0; i + 1u < VCS_ZCODE_WORK_NODE_MAX_RESULTS; i++) {
+        struct vcs_zcode_work_review_result_v1 review;
+        if (!vcs_zcode_work_node_peek_review_result(r->requester, &r->peer, &review) ||
+            review.result.request_id != 10000u + i ||
+            vcs_zcode_work_node_defer_review_result(r->requester, r->peer, &review) !=
+                VCS_ZCODE_WORK_REVIEW_DEFER_MOVED ||
+            vcs_zcode_work_node_result_count(r->requester) != VCS_ZCODE_WORK_NODE_MAX_RESULTS)
+            return false;
+    }
+    struct vcs_zcode_work_result_v1 plain;
+    if (!vcs_zcode_work_node_next_result(r->requester, &r->peer, &plain) ||
+        plain.request_id != 10000u + VCS_ZCODE_WORK_NODE_MAX_RESULTS - 1u ||
+        vcs_zcode_work_node_result_count(r->requester) != VCS_ZCODE_WORK_NODE_MAX_RESULTS - 1u)
+        return false;
+    for (uint32_t i = 0; i + 1u < VCS_ZCODE_WORK_NODE_MAX_RESULTS; i++) {
+        struct vcs_zcode_work_review_result_v1 review;
+        if (!vcs_zcode_work_node_next_review_result(r->requester, &r->peer, &review) ||
+            review.result.request_id != 10000u + i) return false;
+    }
+    return vcs_zcode_work_node_result_count(r->requester) == 0;
+}
+
+static bool zwn_review_full_ring(const struct vcs_zcode_work_request_v1 *base,
+    const uint8_t requester_secret[32], const uint8_t requester_key[32],
+    const uint8_t worker_secret[32], const uint8_t worker_key[32])
+{
+    struct zwn_review_ring r = {
+        .requester = vcs_zcode_work_node_create(), .worker = vcs_zcode_work_node_create(),
+        .requester_secret = requester_secret, .requester_key = requester_key,
+        .worker_secret = worker_secret, .worker_key = worker_key,
+    };
+    bool ok = zwn_review_ring_setup(&r, base);
+    for (uint32_t i = 0; ok && i < VCS_ZCODE_WORK_NODE_MAX_RESULTS; i++)
+        ok = zwn_review_ring_send(&r, base, i);
+    if (ok) ok = zwn_review_ring_drain(&r);
+    vcs_zcode_work_node_free(r.requester); vcs_zcode_work_node_free(r.worker);
+    return ok;
+}
+
 static void zwn_focus_claim(struct vcs_zcode_focus_claim_v1 *claim,
                             const uint8_t situation_root[32],
                             const uint8_t write_scope_root[32],
@@ -6408,10 +6546,30 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
             &carrier_result, 2100, &result_queued), VCS_ZCODE_WORK_NODE_BINDING);
         ASSERT(vcs_zcode_work_node_mark_action_ready(review_worker, 21,
             carrier_request.request_id, 2100, 4096));
+        struct vcs_zcode_work_request_v1 lease_request;
+        struct vcs_zcode_work_admission_v1 worker_admission, requester_admission;
+        ASSERT(!vcs_zcode_work_node_request_admission(review_requester, 11,
+            carrier_request.request_id, &lease_request, &requester_admission));
+        ASSERT(vcs_zcode_work_node_review_admission(review_worker, 21,
+            carrier_request.request_id, 2100, &lease_request, &worker_admission));
+        ASSERT(vcs_zcode_work_review_lease_id(&lease_request, &worker_admission,
+            worker_a_key, carrier_result.result.receipt.lease_id));
+        struct vcs_zcode_work_admission_v1 tampered_admission = worker_admission;
+        tampered_admission.lease_generation++;
+        uint8_t invalid_lease[32];
+        ASSERT(!vcs_zcode_work_review_lease_id(&lease_request, &tampered_admission,
+                                                worker_a_key, invalid_lease));
+        ASSERT(!vcs_zcode_work_review_lease_id(&lease_request, &worker_admission,
+                                                worker_b_key, invalid_lease));
+        ASSERT_EQ(vcs_zcode_work_receipt_seal(&carrier_result.result.receipt,
+            worker_a_secret, worker_a_key), VCS_ZCODE_DEV_OK);
+        ASSERT(vcs_zcode_work_review_result_seal(&carrier_request, &carrier_result,
+                                                  worker_a_secret, worker_a_key));
         ASSERT(vcs_zcode_work_node_next_outbound(review_worker, 21, &node_peer,
                                                   node_frame, &node_frame_len));
-        ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
-            node_frame, node_frame_len, 2100), VCS_ZCODE_WORK_NODE_OK);
+        uint8_t admission_frame[VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
+        size_t admission_frame_len = node_frame_len;
+        memcpy(admission_frame, node_frame, admission_frame_len);
         struct vcs_zcode_work_request_v1 attached_review = carrier_request;
         attached_review.request_id++;
         ASSERT(vcs_zcode_work_request_seal(&attached_review, requester_secret,
@@ -6474,8 +6632,9 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
             &plain_build_result, &result_queued), VCS_ZCODE_WORK_NODE_OK);
         ASSERT(vcs_zcode_work_node_next_outbound(review_worker, 21, &node_peer,
                                                   node_frame, &node_frame_len));
-        ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
-            node_frame, node_frame_len, 2100), VCS_ZCODE_WORK_NODE_OK);
+        uint8_t plain_frame[VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
+        size_t plain_frame_len = node_frame_len;
+        memcpy(plain_frame, node_frame, plain_frame_len);
         ASSERT_EQ(vcs_zcode_work_node_publish_review_result(review_worker, 21,
             &carrier_result, 2100, &result_queued), VCS_ZCODE_WORK_NODE_OK);
         ASSERT_EQ(result_queued, 1u);
@@ -6483,11 +6642,31 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
                                                   node_frame, &node_frame_len));
         ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
             node_frame, node_frame_len, 2101), VCS_ZCODE_WORK_NODE_OK);
+        ASSERT(!vcs_zcode_work_node_request_admission(review_requester, 11,
+            carrier_request.request_id, &lease_request, &requester_admission));
+        ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
+            admission_frame, admission_frame_len, 2101), VCS_ZCODE_WORK_NODE_OK);
+        ASSERT(vcs_zcode_work_node_request_admission(review_requester, 11,
+            carrier_request.request_id, &lease_request, &requester_admission));
+        uint8_t requester_lease[32];
+        ASSERT(vcs_zcode_work_review_lease_id(&lease_request, &requester_admission,
+                                               worker_a_key, requester_lease));
+        ASSERT(memcmp(requester_lease, carrier_result.result.receipt.lease_id, 32) == 0);
         struct vcs_zcode_work_review_result_v1 received_review;
         struct vcs_zcode_work_result_v1 plain_received;
-        ASSERT(!vcs_zcode_work_node_peek_review_result(review_requester, &node_peer,
-                                                        &received_review));
-        ASSERT(vcs_zcode_work_node_peek_result(review_requester, &node_peer, &plain_received));
+        ASSERT(vcs_zcode_work_node_peek_review_result(review_requester, &node_peer,
+                                                       &received_review));
+        ASSERT_EQ(vcs_zcode_work_node_defer_review_result(review_requester, 12,
+            &received_review), VCS_ZCODE_WORK_REVIEW_DEFER_STALE);
+        ASSERT_EQ(vcs_zcode_work_node_defer_review_result(review_requester, 11,
+            &received_review), VCS_ZCODE_WORK_REVIEW_DEFER_ALONE);
+        ASSERT_EQ(vcs_zcode_work_node_handle_frame(review_requester, 11,
+            plain_frame, plain_frame_len, 2101), VCS_ZCODE_WORK_NODE_OK);
+        ASSERT_EQ(vcs_zcode_work_node_result_count(review_requester), 2u);
+        ASSERT(!vcs_zcode_work_node_peek_result(review_requester, &node_peer, &plain_received));
+        ASSERT_EQ(vcs_zcode_work_node_defer_review_result(review_requester, 11,
+            &received_review), VCS_ZCODE_WORK_REVIEW_DEFER_MOVED);
+        ASSERT_EQ(vcs_zcode_work_node_result_count(review_requester), 2u);
         ASSERT(vcs_zcode_work_node_next_result(review_requester, &node_peer, &plain_received));
         ASSERT_EQ(plain_received.request_id, plain_build.request_id);
         ASSERT(!vcs_zcode_work_node_peek_result(review_requester, &node_peer, &plain_received));
@@ -6518,6 +6697,22 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
         expired_result.result.request_id = expiring_review.request_id;
         ASSERT(vcs_zcode_work_review_result_seal(&expiring_review, &expired_result,
                                                   worker_a_secret, worker_a_key));
+        ASSERT_EQ(vcs_zcode_work_node_publish_review_result(review_worker, 21,
+            &expired_result, 2102, &result_queued), VCS_ZCODE_WORK_NODE_BINDING);
+        ASSERT_EQ(result_queued, 0u);
+        ASSERT(vcs_zcode_work_node_review_admission(review_worker, 21,
+            expiring_review.request_id, 2102, &lease_request, &worker_admission));
+        uint8_t next_lease[32];
+        ASSERT(vcs_zcode_work_review_lease_id(&lease_request, &worker_admission,
+                                               worker_a_key, next_lease));
+        ASSERT(memcmp(next_lease, carrier_result.result.receipt.lease_id, 32) != 0);
+        memcpy(expired_result.result.receipt.lease_id, next_lease, 32);
+        ASSERT_EQ(vcs_zcode_work_receipt_seal(&expired_result.result.receipt,
+            worker_a_secret, worker_a_key), VCS_ZCODE_DEV_OK);
+        ASSERT(vcs_zcode_work_review_result_seal(&expiring_review, &expired_result,
+                                                  worker_a_secret, worker_a_key));
+        ASSERT(!vcs_zcode_work_node_review_admission(review_worker, 21,
+            expiring_review.request_id, 2200, &lease_request, &worker_admission));
         ASSERT_EQ(vcs_zcode_work_node_publish_review_result(review_worker, 22,
             &expired_result, 2200, &result_queued), VCS_ZCODE_WORK_NODE_UNREQUESTED);
         ASSERT_EQ(vcs_zcode_work_node_publish_review_result(review_worker, 21,
@@ -6531,6 +6726,8 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
         vcs_zcode_work_node_free(review_requester2);
         vcs_zcode_work_node_free(review_worker);
 
+        ASSERT(zwn_review_full_ring(&carrier_request, requester_secret, requester_key,
+                                    worker_a_secret, worker_a_key));
         struct vcs_zcode_work_request_v1 review_request = request_a;
         review_request.work_kind = VCS_ZCODE_WORK_REVIEW;
         memcpy(review_request.input_root, review_request.candidate_root, 32);

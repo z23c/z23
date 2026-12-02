@@ -1017,3 +1017,29 @@ bool vcs_zcode_work_review_result_verify(
         vcs_signed_evidence_verify_root(root, result->signature,
             result->result.receipt.signer_pubkey, expected_signer);
 }
+
+bool vcs_zcode_work_review_lease_id(
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_admission_v1 *admission,
+    const uint8_t expected_signer[32], uint8_t out[32])
+{
+    if (!request || !admission || !expected_signer || !out ||
+        request->work_kind != VCS_ZCODE_WORK_REVIEW ||
+        (admission->disposition != VCS_ZCODE_WORK_ADMISSION_GRANTED &&
+         admission->disposition != VCS_ZCODE_WORK_ADMISSION_ATTACHED) ||
+        admission->deadline_unix > request->deadline_unix ||
+        !vcs_zcode_work_admission_verify_for_request(request, admission,
+                                                      expected_signer))
+        return false;
+    uint8_t body[32u + ZCWS_ADMISSION_BYTES];
+    if (!vcs_zcode_work_review_request_root(request, body)) return false;
+    struct vcs_zcode_work_swarm_message message = {
+        .type = VCS_ZCODE_WORK_SWARM_ADMISSION, .body.admission = *admission,
+    };
+    size_t len = 0;
+    if (!vcs_zcode_work_swarm_serialize(&message, body + 32,
+                                         ZCWS_ADMISSION_BYTES, &len) ||
+        len != ZCWS_ADMISSION_BYTES) return false;
+    static const char domain[] = "zcl.zcode.review.admitted_lease.v1";
+    return vcs_signed_evidence_root(domain, sizeof(domain), body, sizeof(body), out);
+}

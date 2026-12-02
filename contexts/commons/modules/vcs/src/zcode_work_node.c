@@ -360,7 +360,8 @@ static bool work_slot_has_active_track(const struct vcs_zcode_work_node *node,
 static bool work_queue_admission(
     struct vcs_zcode_work_node *node, uint64_t peer,
     const struct vcs_zcode_work_request_v1 *request, uint8_t disposition,
-    uint8_t reason, uint16_t slot, uint64_t generation, int64_t deadline)
+    uint8_t reason, uint16_t slot, uint64_t generation, int64_t deadline,
+    struct vcs_zcode_work_admission_v1 *admission_out)
 {
     if (!node->has_local_signer) return false;
     struct vcs_zcode_work_swarm_message message = {
@@ -379,7 +380,9 @@ static bool work_queue_admission(
             admission, node->local_signer_secret,
             node->local_signer_pubkey))
         return false;
-    return zcode_work_queue_frame_internal(node, peer, &message);
+    if (!zcode_work_queue_frame_internal(node, peer, &message)) return false;
+    if (admission_out) *admission_out = *admission;
+    return true;
 }
 
 struct work_track *zcode_work_find_track_internal(struct vcs_zcode_work_node *node,
@@ -901,7 +904,7 @@ static enum vcs_zcode_work_node_result work_replay_admission(
     if (existing->admission_disposition == VCS_ZCODE_WORK_ADMISSION_REFUSED)
         return work_queue_admission(
             node, peer, request, VCS_ZCODE_WORK_ADMISSION_REFUSED,
-            VCS_ZCODE_WORK_ADMISSION_REASON_POLICY, UINT16_MAX, 0, 0)
+            VCS_ZCODE_WORK_ADMISSION_REASON_POLICY, UINT16_MAX, 0, 0, NULL)
                 ? VCS_ZCODE_WORK_NODE_OK : VCS_ZCODE_WORK_NODE_FULL;
     if (existing->finished || existing->cancelled) return VCS_ZCODE_WORK_NODE_OK;
     if (!work_replay_slot_current(node, existing))
@@ -915,7 +918,7 @@ static enum vcs_zcode_work_node_result work_replay_admission(
         existing->expired ? UINT16_MAX : existing->worker_slot,
         existing->expired ? 0 : existing->lease_generation,
         existing->expired ? 0
-                          : node->slots[existing->worker_slot].deadline_unix)
+                          : node->slots[existing->worker_slot].deadline_unix, NULL)
             ? VCS_ZCODE_WORK_NODE_OK : VCS_ZCODE_WORK_NODE_FULL;
 }
 static bool work_attachment_fits(const struct work_slot *slot,
@@ -930,7 +933,7 @@ static enum vcs_zcode_work_node_result work_request_admission_result(
     uint8_t disposition, uint8_t reason)
 {
     return work_queue_admission(
-        node, peer, request, disposition, reason, UINT16_MAX, 0, 0)
+        node, peer, request, disposition, reason, UINT16_MAX, 0, 0, NULL)
             ? VCS_ZCODE_WORK_NODE_OK : VCS_ZCODE_WORK_NODE_FULL;
 }
 
@@ -1127,6 +1130,8 @@ static enum vcs_zcode_work_node_result work_handle_admission(
     track->admission_disposition = admission->disposition;
     track->worker_slot = admission->slot;
     track->lease_generation = admission->lease_generation;
+    track->signed_admission = *admission;
+    track->has_signed_admission = true;
     if (admission->disposition == VCS_ZCODE_WORK_ADMISSION_BUSY)
         node->peers[peer_at].busy_observed = true;
     if (admission->disposition == VCS_ZCODE_WORK_ADMISSION_BUSY ||
@@ -1340,10 +1345,11 @@ bool vcs_zcode_work_node_mark_action_ready(
         !work_queue_admission(
             node, peer, &track->request, track->admission_disposition,
             VCS_ZCODE_WORK_ADMISSION_REASON_NONE, track->worker_slot,
-            slot->generation, slot->deadline_unix))
+            slot->generation, slot->deadline_unix, &track->signed_admission))
         slot = NULL;
     if (slot) {
         track->admission_sent = true;
+        track->has_signed_admission = true;
         if (!slot->action_ready) slot->context_bytes = context_bytes;
         slot->action_ready = true;
         track->receiver_admitted = true;
@@ -1369,7 +1375,7 @@ bool vcs_zcode_work_node_refuse_inbound(
         !track->cancelled &&
         work_queue_admission(
             node, peer, &track->request, VCS_ZCODE_WORK_ADMISSION_REFUSED,
-            VCS_ZCODE_WORK_ADMISSION_REASON_POLICY, UINT16_MAX, 0, 0)) {
+            VCS_ZCODE_WORK_ADMISSION_REASON_POLICY, UINT16_MAX, 0, 0, NULL)) {
         track->admission_disposition = VCS_ZCODE_WORK_ADMISSION_REFUSED;
         track->admission_sent = true;
         track->finished = true;

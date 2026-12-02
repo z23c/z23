@@ -99,6 +99,14 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_result(
 /* RESULT has no transport acknowledgement. Retain the exact verified frame
  * and requeue it at a bounded interval until the request's signed deadline;
  * the requester accepts an exact duplicate idempotently. */
+bool vcs_zcode_work_node_review_admission(
+    struct vcs_zcode_work_node *node, uint64_t peer, uint64_t request_id,
+    int64_t now, struct vcs_zcode_work_request_v1 *request,
+    struct vcs_zcode_work_admission_v1 *admission);
+bool vcs_zcode_work_node_request_admission(
+    struct vcs_zcode_work_node *node, uint64_t peer, uint64_t request_id,
+    struct vcs_zcode_work_request_v1 *request,
+    struct vcs_zcode_work_admission_v1 *admission);
 enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_review_result(
     struct vcs_zcode_work_node *node, uint64_t peer,
     const struct vcs_zcode_work_review_result_v1 *result,
@@ -164,6 +172,15 @@ bool vcs_zcode_work_node_outbound_request(
 bool vcs_zcode_work_node_next_cancel(
     struct vcs_zcode_work_node *node, uint64_t *peer_out,
     struct vcs_zcode_work_cancel_v1 *out);
+enum vcs_zcode_work_review_defer {
+    VCS_ZCODE_WORK_REVIEW_DEFER_STALE = 0,
+    VCS_ZCODE_WORK_REVIEW_DEFER_ALONE,
+    VCS_ZCODE_WORK_REVIEW_DEFER_MOVED,
+};
+size_t vcs_zcode_work_node_result_count(struct vcs_zcode_work_node *node);
+enum vcs_zcode_work_review_defer vcs_zcode_work_node_defer_review_result(
+    struct vcs_zcode_work_node *node, uint64_t peer,
+    const struct vcs_zcode_work_review_result_v1 *expected);
 bool vcs_zcode_work_node_peek_review_result(
     struct vcs_zcode_work_node *node, uint64_t *peer_out,
     struct vcs_zcode_work_review_result_v1 *out);

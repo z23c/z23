@@ -221,6 +221,10 @@ bool vcs_zcode_work_result_verify(
     const uint8_t expected_signer[32]);
 bool vcs_zcode_work_review_request_root(
     const struct vcs_zcode_work_request_v1 *request, uint8_t out[32]);
+bool vcs_zcode_work_review_lease_id(
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_admission_v1 *admission,
+    const uint8_t expected_signer[32], uint8_t out[32]);
 bool vcs_zcode_work_review_result_seal(
     const struct vcs_zcode_work_request_v1 *request,
     struct vcs_zcode_work_review_result_v1 *result,

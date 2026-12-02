@@ -21,6 +21,8 @@ struct work_track {
     bool expired;
     bool receiver_admitted;
     bool admission_sent;
+    bool has_signed_admission;
+    struct vcs_zcode_work_admission_v1 signed_admission;
     uint64_t peer;
     uint8_t worker_signer[32];
     uint8_t progress_stage;
