@@ -27,6 +27,7 @@
 #include <regex.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,10 +40,17 @@ enum {
     FR_MAX = 4096,   /* headroom over the ~1154 rows the first sweep found */
     FR_WHY = 2048,   /* a why_ joined from adjacent literals */
     FR_DEF_BUF = 512 * 1024,
+    FR_HTAB_SLOTS = 8192,
+    FR_BULK_CAP = 262144,
+};
+
+struct fr_htab {
+    int slot[FR_HTAB_SLOTS]; /* 0 = empty, else row index + 1 */
 };
 
 struct fr_ctx {
     struct fr_row *rows;
+    const struct fr_htab *ht;
     int n;
     int files;
     int reads;
@@ -295,10 +303,36 @@ static int fr_expired(const char *expires, const char *head_date)
     return strcmp(expires, head_date) < 0;
 }
 
-static int fr_find(const struct fr_row *rows, int n, const char *name)
+static uint32_t fr_htab_slot(const struct fr_htab *ht, const struct fr_row *rows,
+                             const char *name)
 {
-    for (int i = 0; i < n; i++)
-        if (strcmp(rows[i].name, name) == 0)
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+        h = (h ^ *p) * 16777619u;
+    uint32_t k = h & (FR_HTAB_SLOTS - 1);
+    while (ht->slot[k] && strcmp(rows[ht->slot[k] - 1].name, name) != 0)
+        k = (k + 1) & (FR_HTAB_SLOTS - 1);
+    return k;
+}
+
+static void fr_htab_build(struct fr_htab *ht, const struct fr_row *rows, int n)
+{
+    memset(ht, 0, sizeof *ht);
+    for (int i = 0; i < n; i++) {
+        uint32_t k = fr_htab_slot(ht, rows, rows[i].name);
+        if (!ht->slot[k])
+            ht->slot[k] = i + 1;
+    }
+}
+
+static int fr_find(const struct fr_ctx *ctx, const char *name)
+{
+    if (ctx->ht) {
+        int s = ctx->ht->slot[fr_htab_slot(ctx->ht, ctx->rows, name)];
+        return s ? s - 1 : -1;
+    }
+    for (int i = 0; i < ctx->n; i++)
+        if (strcmp(ctx->rows[i].name, name) == 0)
             return i;
     return -1;
 }
@@ -391,7 +425,7 @@ static int fr_scan_line(struct fr_ctx *ctx, const regex_t *re, int grp,
         if (!fr_cap_one(re, cursor, name, sizeof name, &adv, &at, base, grp))
             return 0;
         ctx->reads++;
-        int idx = fr_find(ctx->rows, ctx->n, name);
+        int idx = fr_find(ctx, name);
         if (idx >= 0)
             fr_note_read(&ctx->rows[idx], ln,
                          (size_t)(cursor - ln->text) + at, name);
@@ -407,32 +441,125 @@ static int fr_scan_line(struct fr_ctx *ctx, const regex_t *re, int grp,
     }
 }
 
+static int fr_buf_has_zcl(const char *buf, size_t len)
+{
+    if (len < 4)
+        return 0;
+    const char *p = buf, *end = buf + len - 3;
+    while (p < end) {
+        const char *q = memchr(p, 'Z', (size_t)(end - p));
+        if (!q)
+            return 0;
+        if (memcmp(q, "ZCL_", 4) == 0)
+            return 1;
+        p = q + 1;
+    }
+    return 0;
+}
+
+static int fr_process_line(struct fr_ctx *ctx, const regex_t *re, int grp,
+                           struct fr_line *ln, const char *line)
+{
+    ln->lineno++;
+    ln->text = line;
+    if (ln->is_c && ln->c_state == FR_CODE)
+        ln->if0 = frl_c_if0(line, ln->if0);
+    int rc = strstr(line, "ZCL_") ? fr_scan_line(ctx, re, grp, ln) : 0;
+    if (rc == 0 && ln->is_c)
+        ln->c_state = frl_c_state_after(line, ln->c_state);
+    return rc;
+}
+
+static int fr_scan_fdopen(int fd, const char *path, struct fr_ctx *ctx,
+                          const regex_t *re, int grp, struct fr_line *ln)
+{
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        (void)close(fd);
+        return die("z23-lint: cannot open %s\n", path);
+    }
+    char *line = NULL;
+    size_t cap = 0;
+    int rc = 0;
+    while (getline(&line, &cap, f) >= 0) {
+        rc = fr_process_line(ctx, re, grp, ln, line);
+        if (rc)
+            break;
+    }
+    return fin(f, line, path, rc);
+}
+
+static int fr_scan_buf(const char *buf, size_t len, struct fr_ctx *ctx,
+                       const regex_t *re, int grp, struct fr_line *ln)
+{
+    static char lbuf[FR_BULK_CAP + 1];
+    size_t pos = 0;
+    while (pos < len) {
+        const char *nl = memchr(buf + pos, '\n', len - pos);
+        size_t n = nl ? (size_t)(nl - (buf + pos)) + 1 : len - pos;
+        memcpy(lbuf, buf + pos, n);
+        lbuf[n] = '\0';
+        int rc = fr_process_line(ctx, re, grp, ln, lbuf);
+        if (rc)
+            return rc;
+        pos += n;
+    }
+    return 0;
+}
+
+static int fr_read_bulk(int fd, char *buf, size_t cap, size_t *out_n)
+{
+    size_t total = 0;
+    while (total < cap) {
+        ssize_t n = read(fd, buf + total, cap - total);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0)
+            return -1;
+        if (n == 0)
+            break;
+        total += (size_t)n;
+    }
+    *out_n = total;
+    return 0;
+}
+
 static int fr_scan_file(const char *path, void *vctx)
 {
+    static char bulk[FR_BULK_CAP];
     struct fr_ctx *ctx = vctx;
     struct fr_line ln = { .path = path, .is_c = fr_is_c_path(path),
                           .c_state = FR_CODE };
     const regex_t *re = ln.is_c ? &g_fr_c_re : &g_fr_sh_re;
     int grp = ln.is_c ? 2 : 1;
-    FILE *f = fopen(path, "r");
-    if (!f)
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
         return die("z23-lint: cannot open %s\n", path);
     ctx->files++;
-    char *line = NULL;
-    size_t cap = 0;
-    int rc = 0;
-    while (getline(&line, &cap, f) >= 0) {
-        ln.lineno++;
-        ln.text = line;
-        if (ln.is_c && ln.c_state == FR_CODE)
-            ln.if0 = frl_c_if0(line, ln.if0);
-        rc = fr_scan_line(ctx, re, grp, &ln);
-        if (rc)
-            break;
-        if (ln.is_c)
-            ln.c_state = frl_c_state_after(line, ln.c_state);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) {
+        (void)close(fd);
+        return die("z23-lint: read failed: %s\n", path);
     }
-    return fin(f, line, path, rc);
+    if (!S_ISREG(st.st_mode) || st.st_size < 0
+        || (uintmax_t)st.st_size >= sizeof bulk)
+        return fr_scan_fdopen(fd, path, ctx, re, grp, &ln);
+    size_t total = 0;
+    if (fr_read_bulk(fd, bulk, sizeof bulk, &total) != 0) {
+        (void)close(fd);
+        return die("z23-lint: read failed: %s\n", path);
+    }
+    if (total == sizeof bulk) {
+        if (lseek(fd, 0, SEEK_SET) != 0) {
+            (void)close(fd);
+            return die("z23-lint: read failed: %s\n", path);
+        }
+        return fr_scan_fdopen(fd, path, ctx, re, grp, &ln);
+    }
+    if (close(fd) != 0)
+        return die("z23-lint: fclose failed: %s\n", path);
+    return fr_buf_has_zcl(bulk, total)
+        ? fr_scan_buf(bulk, total, ctx, re, grp, &ln) : 0;
 }
 
 /* ── post-scan reconciliation ────────────────────────────────────────── */
@@ -511,7 +638,9 @@ static int fr_run_impl(const char *def_path, const char *ls_cmd,
     if (vk)
         return vk;
 
-    struct fr_ctx ctx = { .rows = rows, .n = n, .out = out };
+    static struct fr_htab ht;
+    fr_htab_build(&ht, rows, n);
+    struct fr_ctx ctx = { .rows = rows, .ht = &ht, .n = n, .out = out };
     int rc = each_zpath(ls_cmd, fr_scan_file, &ctx);
     if (rc)
         return rc;
@@ -716,7 +845,9 @@ static int fr_run_auto(const char *def_path, const char *ls_cmd, FILE *out)
     if (fr_ensure_re() || fr_read_file(def_path, defbuf, sizeof defbuf)
         || fr_parse_def_buf(defbuf, rows, FR_MAX, &n))
         return 2;
-    struct fr_ctx ctx = { .rows = rows, .n = n, .out = out };
+    static struct fr_htab ht;
+    fr_htab_build(&ht, rows, n);
+    struct fr_ctx ctx = { .rows = rows, .ht = &ht, .n = n, .out = out };
     int rc = each_zpath(ls_cmd, fr_scan_file, &ctx);
     if (rc)
         return rc;
