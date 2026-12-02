@@ -349,6 +349,7 @@ ZCL_WINDOWS_ACCEPTANCE_dev_agent_mail_SOURCES := \
 	contexts/commons/packages/zutf8/src/zutf8.c \
 	platform/modules/json/src/json.c \
 	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/frame.c \
 	platform/modules/platform/src/directory_transaction.c \
 	platform/modules/platform/src/private_file.c \
 	platform/modules/platform/src/private_directory.c \

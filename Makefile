@@ -3199,6 +3199,7 @@ ZCL_WINDOWS_ACCEPTANCE_COUNT := $(words $(ZCL_WINDOWS_ACCEPTANCE_TESTS))
 
 define ZCL_WINDOWS_ACCEPTANCE_RULE
 $$(ZCL_WINDOWS_ACCEPTANCE_DIR)/$(1).exe: \
+	platform/modules/platform/tests/windows_acceptance.mk \
 	$$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES) $$(ZCL_WINDOWS_ACCEPTANCE_$(1)_LIBDEPS) \
 	$$(if $$(filter platform/modules/util/src/spawn_binary.c,$$(ZCL_WINDOWS_ACCEPTANCE_$(1)_SOURCES)),$$(SPAWN_BINARY_HEADERS))
 	@mkdir -p $$(@D)
@@ -7858,7 +7859,16 @@ lint-changed: $(EQUIHASH_FACT_TOOL) $(LINTC_TOOL) $(FILE_SIZE_POLICY_BIN) $(TOOL
 # check-fortify-masked-decls (~30 s on a loaded host, run in parallel) dropped
 # realpath callers from two stacked gates on 2026-10-31 (s385, s387): lanes
 # passed lint-fast, the stack fast check failed. It is in LINT_FAST_GATES.
+# check-windows-acceptance (22 s cold, 4 s warm on r1; 66 s inside a cold proof
+# generation) failed row 5077's proof lint on 2026-12-02:
+# tools/command/native_devagent_mail.c took the reply frame and its catalog row
+# in windows_acceptance.mk did not carry base/src/frame.c. The gate is
+# LINT_PRECHECK_HEAVY, so no focused route ran it; lint-fast-preflight passed
+# the exact bytes. Every handler that adopts base/frame.h and sits in a catalog
+# row fails the same way. The .exe rules depend on the catalog too, so a
+# persistent landing worktree relinks exactly the rows whose inputs changed.
 LINT_LAND_EXTRA_GATES := \
+    check-windows-acceptance \
     check-core-seal \
     check-remote-command-classes \
     check-api-reference-generated \
