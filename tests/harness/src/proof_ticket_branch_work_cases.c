@@ -6,6 +6,8 @@
 
 #include "test/test_core.h"
 
+#include "base/cleanse.h"
+#include "crypto/ed25519.h"
 #include "test/proof_ticket_fixture.h"
 #include "platform/time_compat.h"
 #include "vcs/package_store.h"
@@ -286,11 +288,242 @@ static int pbw_case_policy_skips_stranger_branches(void)
     return failures;
 }
 
+static int pbw_case_pq_slhdsa_and_policy(void)
+{
+    int failures = 0;
+    uint8_t sk[ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE] = {0};
+    uint8_t ed_sk[32] = {0};
+    TEST_CASE("proof_signature: pure SLH-DSA memoized verify and PQ-only ECC refusal") {
+        uint8_t pk[ZCL_SLHDSA_SHAKE_128S_PUBLIC_KEY_SIZE] = {0};
+        uint8_t sig[ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE];
+        uint8_t bad_sig[ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE];
+        const uint8_t ctx[] = "zcl.proof_ticket.pq.v1";
+        uint8_t bad_ctx[sizeof(ctx)];
+        uint8_t msg[64], bad_msg[64], bad_pk[sizeof(pk)];
+        memset(msg, 0x42, sizeof(msg));
+        memcpy(bad_msg, msg, sizeof(msg));
+        bad_msg[31] ^= 1u;
+        memcpy(bad_ctx, ctx, sizeof(ctx));
+        bad_ctx[0] ^= 1u;
+
+        ASSERT(vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, pk, sizeof(pk), sk, sizeof(sk)));
+        ASSERT(vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk, sizeof(sk), ctx, sizeof(ctx) - 1u,
+            msg, sizeof(msg), sig, sizeof(sig)));
+        memcpy(bad_sig, sig, sizeof(sig));
+        bad_sig[17] ^= 1u;
+        memcpy(bad_pk, pk, sizeof(pk));
+        bad_pk[0] ^= 1u;
+
+        vcs_proof_signature_policy_set(VCS_CRYPTO_POLICY_COMPAT);
+        vcs_proof_signature_forget();
+        struct vcs_proof_signature_stats base, now;
+        vcs_proof_signature_stats(&base);
+        ASSERT(vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig), ctx, sizeof(ctx) - 1u,
+            msg, sizeof(msg), pk, sizeof(pk)));
+        ASSERT(vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig), ctx, sizeof(ctx) - 1u,
+            msg, sizeof(msg), pk, sizeof(pk)));
+        vcs_proof_signature_stats(&now);
+        ASSERT_EQ(now.verified - base.verified, (uint64_t)1);
+        ASSERT_EQ(now.reused - base.reused, (uint64_t)1);
+        ASSERT_EQ(now.refused - base.refused, (uint64_t)0);
+
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, bad_sig, sizeof(bad_sig), ctx,
+            sizeof(ctx) - 1u, msg, sizeof(msg), pk, sizeof(pk)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig), bad_ctx,
+            sizeof(bad_ctx) - 1u, msg, sizeof(msg), pk, sizeof(pk)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig), ctx, sizeof(ctx) - 1u,
+            bad_msg, sizeof(bad_msg), pk, sizeof(pk)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig), ctx, sizeof(ctx) - 1u,
+            msg, sizeof(msg), bad_pk, sizeof(bad_pk)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_192S, sig, sizeof(sig), ctx, sizeof(ctx) - 1u,
+            msg, sizeof(msg), pk, sizeof(pk)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig) - 1u, ctx,
+            sizeof(ctx) - 1u, msg, sizeof(msg), pk, sizeof(pk)));
+
+        /* Prime Ed25519 in memo under COMPAT, then switch explicitly to PQ_ONLY
+         * and via invalid-enum clamping: both cached and uncached Ed25519 must
+         * refuse fail-closed, SLH-DSA passes, and COMPAT recovers cleanly. */
+        uint8_t ed_seed[32], ed_pk[32], ed_sig[64];
+        memset(ed_seed, 0x2a, sizeof(ed_seed));
+        ed25519_keypair(ed_pk, ed_sk, ed_seed);
+        ed25519_sign(ed_sig, msg, sizeof(msg), ed_sk, ed_pk);
+        ASSERT(vcs_proof_signature_verify(ed_sig, msg, sizeof(msg), ed_pk));
+
+        vcs_proof_signature_policy_set(VCS_CRYPTO_POLICY_PQ_ONLY);
+        ASSERT_EQ(vcs_proof_signature_policy_get(), VCS_CRYPTO_POLICY_PQ_ONLY);
+        vcs_proof_signature_stats(&base);
+        ASSERT(!vcs_proof_signature_verify(ed_sig, msg, sizeof(msg), ed_pk));
+        ASSERT(vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig), ctx, sizeof(ctx) - 1u,
+            msg, sizeof(msg), pk, sizeof(pk)));
+        vcs_proof_signature_forget();
+        ASSERT(!vcs_proof_signature_verify(ed_sig, msg, sizeof(msg), ed_pk));
+        vcs_proof_signature_policy_set((enum vcs_crypto_policy)99);
+        ASSERT_EQ(vcs_proof_signature_policy_get(), VCS_CRYPTO_POLICY_PQ_ONLY);
+        ASSERT(vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig, sizeof(sig), ctx, sizeof(ctx) - 1u,
+            msg, sizeof(msg), pk, sizeof(pk)));
+        vcs_proof_signature_stats(&now);
+        ASSERT_EQ(now.refused - base.refused, (uint64_t)2);
+        ASSERT_EQ(now.reused - base.reused, (uint64_t)1);
+        ASSERT_EQ(now.verified - base.verified, (uint64_t)1);
+
+        vcs_proof_signature_policy_set(VCS_CRYPTO_POLICY_COMPAT);
+        ASSERT(vcs_proof_signature_verify(ed_sig, msg, sizeof(msg), ed_pk));
+    } TEST_END
+    memory_cleanse(ed_sk, sizeof(ed_sk));
+    memory_cleanse(sk, sizeof(sk));
+    vcs_proof_signature_policy_set(VCS_CRYPTO_POLICY_COMPAT);
+    return failures;
+}
+
+static int pbw_case_pq_slhdsa_192s_and_bounds(void)
+{
+    int failures = 0;
+    uint8_t sk192[ZCL_SLHDSA_SHAKE_192S_SECRET_KEY_SIZE] = {0};
+    uint8_t sk128[ZCL_SLHDSA_SHAKE_128S_SECRET_KEY_SIZE] = {0};
+    TEST_CASE("proof_signature: SLH-DSA-192s, bounds, overlap safety, and ctx/msg separation") {
+        uint8_t pk192[ZCL_SLHDSA_SHAKE_192S_PUBLIC_KEY_SIZE] = {0};
+        uint8_t sig192[ZCL_SLHDSA_SHAKE_192S_SIGNATURE_SIZE];
+        uint8_t pk128[ZCL_SLHDSA_SHAKE_128S_PUBLIC_KEY_SIZE] = {0};
+        uint8_t sig128[ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE];
+        uint8_t over_ctx[ZCL_SLHDSA_MAX_CONTEXT_SIZE + 1u];
+        memset(over_ctx, 0x77, sizeof(over_ctx));
+
+        /* Full SHAKE-192s round-trip + memo reuse + tamper refusal */
+        const uint8_t msg192[] = "pq-192s-platform-payload";
+        const uint8_t ctx192[] = "zcl.proof.192s.v1";
+        ASSERT(vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_192S, pk192, sizeof(pk192), sk192, sizeof(sk192)));
+        ASSERT(vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_192S, sk192, sizeof(sk192), ctx192,
+            sizeof(ctx192) - 1u, msg192, sizeof(msg192) - 1u,
+            sig192, sizeof(sig192)));
+        vcs_proof_signature_forget();
+        struct vcs_proof_signature_stats base, now;
+        vcs_proof_signature_stats(&base);
+        ASSERT(vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_192S, sig192, sizeof(sig192), ctx192,
+            sizeof(ctx192) - 1u, msg192, sizeof(msg192) - 1u,
+            pk192, sizeof(pk192)));
+        ASSERT(vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_192S, sig192, sizeof(sig192), ctx192,
+            sizeof(ctx192) - 1u, msg192, sizeof(msg192) - 1u,
+            pk192, sizeof(pk192)));
+        vcs_proof_signature_stats(&now);
+        ASSERT_EQ(now.verified - base.verified, (uint64_t)1);
+        ASSERT_EQ(now.reused - base.reused, (uint64_t)1);
+
+        /* Invalid params, key lengths, NULL/context bounds, and non-clobbering overlap checks */
+        uint8_t guard[ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE];
+        uint8_t guard_ref[ZCL_SLHDSA_SHAKE_128S_SIGNATURE_SIZE];
+        memset(guard, 0xa5, sizeof(guard));
+        memset(guard_ref, 0xa5, sizeof(guard_ref));
+        ASSERT(!vcs_proof_signature_keygen_slhdsa(
+            (enum zcl_slhdsa_param)99, pk128, sizeof(pk128), sk128, sizeof(sk128)));
+        ASSERT(!vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, pk128, sizeof(pk128) - 1u, sk128, sizeof(sk128)));
+        ASSERT(!vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, pk128, sizeof(pk128), sk128, sizeof(sk128) - 1u));
+        ASSERT(!vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, NULL, sizeof(pk128), sk128, sizeof(sk128)));
+        ASSERT(!vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, pk128, sizeof(pk128), NULL, sizeof(sk128)));
+        ASSERT(!vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, guard, sizeof(pk128), guard, sizeof(sk128)));
+        ASSERT_EQ(memcmp(guard, guard_ref, sizeof(guard)), 0);
+
+        ASSERT(vcs_proof_signature_keygen_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, pk128, sizeof(pk128), sk128, sizeof(sk128)));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            (enum zcl_slhdsa_param)99, sk128, sizeof(sk128), NULL, 0,
+            msg192, 4, sig128, sizeof(sig128)));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk128, sizeof(sk128) - 1u, NULL, 0,
+            msg192, 4, sig128, sizeof(sig128)));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk128, sizeof(sk128), NULL, 0,
+            msg192, 4, sig128, sizeof(sig128) - 1u));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, NULL, sizeof(sk128), NULL, 0,
+            msg192, 4, sig128, sizeof(sig128)));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk128, sizeof(sk128), NULL, 0,
+            msg192, 4, NULL, sizeof(sig128)));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk128, sizeof(sk128), NULL, 1,
+            msg192, 4, sig128, sizeof(sig128)));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk128, sizeof(sk128), NULL, 0,
+            NULL, 1, sig128, sizeof(sig128)));
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, guard, sizeof(sk128), NULL, 0,
+            msg192, 4, guard, sizeof(guard)));
+        ASSERT_EQ(memcmp(guard, guard_ref, sizeof(guard)), 0);
+        ASSERT(!vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk128, sizeof(sk128), over_ctx,
+            sizeof(over_ctx), msg192, 4, sig128, sizeof(sig128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128), over_ctx,
+            sizeof(over_ctx), msg192, 4, pk128, sizeof(pk128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, NULL, sizeof(sig128), NULL, 0,
+            msg192, 4, pk128, sizeof(pk128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128), NULL, 0,
+            msg192, 4, NULL, sizeof(pk128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128) - 1u, NULL, 0,
+            msg192, 4, pk128, sizeof(pk128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128), NULL, 0,
+            msg192, 4, pk128, sizeof(pk128) - 1u));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128), NULL, 1,
+            msg192, 4, pk128, sizeof(pk128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128), NULL, 0,
+            NULL, 1, pk128, sizeof(pk128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            (enum zcl_slhdsa_param)99, sig128, sizeof(sig128), NULL, 0,
+            msg192, 4, pk128, sizeof(pk128)));
+
+        /* Context/message boundary shift must not collide in memo or verify */
+        const uint8_t c_ab[] = "ab", m_cd[] = "cd";
+        const uint8_t c_a[] = "a", m_bcd[] = "bcd";
+        ASSERT(vcs_proof_signature_sign_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sk128, sizeof(sk128), c_ab, 2,
+            m_cd, 2, sig128, sizeof(sig128)));
+        ASSERT(vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128), c_ab, 2,
+            m_cd, 2, pk128, sizeof(pk128)));
+        ASSERT(!vcs_proof_signature_verify_slhdsa(
+            ZCL_SLHDSA_SHAKE_128S, sig128, sizeof(sig128), c_a, 1,
+            m_bcd, 3, pk128, sizeof(pk128)));
+    } TEST_END
+    memory_cleanse(sk192, sizeof(sk192));
+    memory_cleanse(sk128, sizeof(sk128));
+    vcs_proof_signature_policy_set(VCS_CRYPTO_POLICY_COMPAT);
+    return failures;
+}
+
 int ptf_branch_work_cases(void)
 {
     int failures = 0;
     failures += pbw_case_keys_share_one_budget();
     failures += pbw_case_policy_skips_stranger_branches();
+    failures += pbw_case_pq_slhdsa_and_policy();
+    failures += pbw_case_pq_slhdsa_192s_and_bounds();
     ptf_free(&g_w);
     return failures;
 }

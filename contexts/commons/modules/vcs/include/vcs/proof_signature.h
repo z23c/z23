@@ -21,16 +21,51 @@
 #ifndef ZCL_VCS_PROOF_SIGNATURE_H
 #define ZCL_VCS_PROOF_SIGNATURE_H
 
+#include "slhdsa/slhdsa.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-/* Same verdict as ed25519_verify(sig, msg, msg_len, pubkey) on every input. */
+/* Platform verification policy for proof signatures:
+ * - VCS_CRYPTO_POLICY_COMPAT: accept both legacy Ed25519 and post-quantum
+ *   FIPS 205 SLH-DSA (migration default).
+ * - VCS_CRYPTO_POLICY_PQ_ONLY: refuse ECC (Ed25519) fail-closed even for
+ *   valid or previously memoized signatures; accept only hash-based SLH-DSA. */
+enum vcs_crypto_policy {
+    VCS_CRYPTO_POLICY_COMPAT = 0,
+    VCS_CRYPTO_POLICY_PQ_ONLY = 1
+};
+
+void vcs_proof_signature_policy_set(enum vcs_crypto_policy policy);
+enum vcs_crypto_policy vcs_proof_signature_policy_get(void);
+
+/* Same verdict as ed25519_verify(sig, msg, msg_len, pubkey) under COMPAT;
+ * always returns false (refused) under VCS_CRYPTO_POLICY_PQ_ONLY. */
 bool vcs_proof_signature_verify(const uint8_t sig[64], const uint8_t *msg,
                                 size_t msg_len, const uint8_t pubkey[32]);
 
-/* Process-lifetime counts. `verified` and `refused` are full Ed25519
- * verifications; `reused` are checks answered by the memo. */
+/* Pure FIPS 205 SLH-DSA (SHAKE-128s / SHAKE-192s) keygen, hedged sign, and
+ * memoized verify with zero ECC dependency. Permitted under both COMPAT and
+ * VCS_CRYPTO_POLICY_PQ_ONLY. */
+bool vcs_proof_signature_keygen_slhdsa(enum zcl_slhdsa_param param,
+                                       uint8_t *pk, size_t pk_len,
+                                       uint8_t *sk, size_t sk_len);
+
+bool vcs_proof_signature_sign_slhdsa(enum zcl_slhdsa_param param,
+                                     const uint8_t *sk, size_t sk_len,
+                                     const uint8_t *ctx, size_t ctx_len,
+                                     const uint8_t *msg, size_t msg_len,
+                                     uint8_t *sig, size_t sig_len);
+
+bool vcs_proof_signature_verify_slhdsa(enum zcl_slhdsa_param param,
+                                       const uint8_t *sig, size_t sig_len,
+                                       const uint8_t *ctx, size_t ctx_len,
+                                       const uint8_t *msg, size_t msg_len,
+                                       const uint8_t *pk, size_t pk_len);
+
+/* Process-lifetime counts. `verified` and `refused` are full verifications
+ * (or policy refusals); `reused` are checks answered by the memo. */
 struct vcs_proof_signature_stats {
     uint64_t verified;
     uint64_t refused;
