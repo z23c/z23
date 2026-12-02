@@ -74,7 +74,10 @@ static bool rebuild(struct app *a)
 {
     uint32_t key = zw_structure_key(&a->model, a->screen);
     uint32_t skey = a->screen == ZW_SCREEN_SEND ? zw_send_structure_key(a->model.send) : 0;
-    if (a->have_key && key == a->key && skey == a->send_key) return true;
+    /* The startup Activity summary contains the current funded-address count.
+     * Rebuild it on model changes until the first history table replaces it. */
+    bool cacheable = a->screen != ZW_SCREEN_ACTIVITY || a->model.av.loaded;
+    if (cacheable && a->have_key && key == a->key && skey == a->send_key) return true;
     char err[96];
     zw_shell_build(a->tree, &a->model, a->screen);
     if (!gui_tree_end(a->tree, err, sizeof(err))) {
@@ -83,7 +86,7 @@ static bool rebuild(struct app *a)
     }
     a->key = key;
     a->send_key = skey;
-    a->have_key = true;
+    a->have_key = cacheable;
     gui_ui_rebind(a->ui);
     return true;
 }

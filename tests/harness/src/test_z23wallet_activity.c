@@ -732,6 +732,7 @@ static void states_empty(void)
     scene_render(&s, 1100, 720, 1.0f);
     CHECK("[33] empty history: the table with a dim \"No transactions yet\"", s.m.act && s.m.act->n == 0 && node_of(&s, "a_table") &&
           node_of(&s, "a_state") && !strcmp(gui_ui_get(s.ui, "activity.state"), "No transactions yet"));
+    CHECK("accepted empty history replaces the account balance summary", !node_of(&s, "y_line"));
     if (s.m.act) {
         s.m.act->shielded_unavailable = true;
         zw_activity_publish(&s.m, s.ui);
