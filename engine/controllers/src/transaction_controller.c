@@ -285,7 +285,6 @@ static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *b
         tx->version_group_id == SAPLING_VERSION_GROUP_ID) {
         if (!json_push_kv_fixed8(result, "valueBalance", tx->value_balance)) {
             LOG_FAIL("tx", "could not render the Sapling valueBalance field");
-            return false;
         }
         if ((tx->num_shielded_spend || tx->num_shielded_output) &&
             !(json_push_kv_int(result, "sapling_spends", (int64_t)tx->num_shielded_spend) &&
