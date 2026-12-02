@@ -114,6 +114,7 @@
 #include "vcs/vcs_object.h"
 #include "vcs/zcode_work_review_output.h"
 #include "vcs/zcode_work_node.h"
+#include "vcs/zcode_work_review_ack.h"
 #include "vcs/zcode_c23_corpus.h"
 #include "vcs/zcode_commons.h"
 #include "vcs/zcode_dht_identity.h"
@@ -6565,6 +6566,36 @@ static int zwn_t_shared_focus_flight(const struct chain_params *params)
             worker_a_secret, worker_a_key), VCS_ZCODE_DEV_OK);
         ASSERT(vcs_zcode_work_review_result_seal(&carrier_request, &carrier_result,
                                                   worker_a_secret, worker_a_key));
+        struct vcs_zcode_work_review_ack_v1 ack, decoded_ack;
+        uint8_t ack_wire[VCS_ZCODE_WORK_REVIEW_ACK_WIRE_BYTES], ack_key[32], ack_key2[32];
+        ASSERT(vcs_zcode_work_review_ack_lookup(&carrier_request, &worker_admission,
+                                               &carrier_result, ack_key));
+        ASSERT(vcs_zcode_work_review_ack_seal(&carrier_request, &worker_admission,
+            &carrier_result, requester_secret, requester_key, &ack));
+        ASSERT(vcs_zcode_work_review_ack_serialize(&ack, ack_wire));
+        ASSERT(vcs_zcode_work_review_ack_parse(ack_wire, sizeof(ack_wire), &decoded_ack));
+        ASSERT(vcs_zcode_work_review_ack_verify(&carrier_request, &worker_admission,
+                                                &carrier_result, &decoded_ack));
+        ASSERT(vcs_zcode_work_review_ack_lookup(&carrier_request, &worker_admission,
+                                                &carrier_result, ack_key2));
+        ASSERT(memcmp(ack_key, ack_key2, 32) == 0);
+        ack_wire[72] ^= 1u;
+        ASSERT(!vcs_zcode_work_review_ack_parse(ack_wire, sizeof(ack_wire), &decoded_ack));
+        ASSERT(!vcs_zcode_work_review_ack_parse(ack_wire, sizeof(ack_wire) - 1, &decoded_ack));
+        ASSERT(!vcs_zcode_work_review_ack_seal(&carrier_request, &worker_admission,
+            &carrier_result, worker_a_secret, worker_a_key, &decoded_ack));
+        ASSERT(!vcs_zcode_work_review_ack_verify(&carrier_request, &tampered_admission,
+                                                 &carrier_result, &ack));
+        struct vcs_zcode_work_review_result_v1 other_result = carrier_result;
+        other_result.carrier_root[0] ^= 1u;
+        ASSERT(vcs_zcode_work_review_result_seal(&carrier_request, &other_result,
+                                                 worker_a_secret, worker_a_key));
+        ASSERT(vcs_zcode_work_review_ack_seal(&carrier_request, &worker_admission,
+            &other_result, requester_secret, requester_key, &decoded_ack));
+        ASSERT(vcs_zcode_work_review_ack_serialize(&decoded_ack, ack_wire));
+        ASSERT(vcs_zcode_work_review_ack_parse(ack_wire, sizeof(ack_wire), &decoded_ack));
+        ASSERT(!vcs_zcode_work_review_ack_verify(&carrier_request, &worker_admission,
+                                                 &carrier_result, &decoded_ack));
         ASSERT(vcs_zcode_work_node_next_outbound(review_worker, 21, &node_peer,
                                                   node_frame, &node_frame_len));
         uint8_t admission_frame[VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES];
