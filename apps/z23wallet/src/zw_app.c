@@ -237,6 +237,7 @@ static void poll_tick(struct app *a)
 
 static void invalidate_spend_snapshot(struct app *a)
 {
+    a->model.rcv.creating = a->model.rcv.create_failed = false;
     a->model.rcv.listed_z[0] = '\0';
     a->model.rcv.lookup_done = a->model.rcv.lookup_failed = false;
     a->bench_wallet_fresh = false;
@@ -605,6 +606,13 @@ static void dispatch(struct app *a, const struct gui_action *act)
     else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
+    else if (!strcmp(act->name, "receive.create") && a->screen == ZW_SCREEN_RECEIVE) {
+        if (zw_worker_create_sapling(a->worker, &a->model)) {
+            a->model.rcv.creating = true;
+            a->model.rcv.create_failed = false;
+            a->model_dirty = true;
+        }
+    }
     else if (!strcmp(act->name, "receive.copy")) copy_receive_address(a);
     else if (!strncmp(act->name, "home.", 5)) home_action(a, act->name);
     else if (!strcmp(act->name, "connect.retry")) {
@@ -804,6 +812,7 @@ static void start_session(struct app *a)
 {
     const struct zw_options *o = a->o;
     a->model.send = zw_send_new(); /* NULL: the Send page says it is unavailable */
+    a->model.owner_interactive = zw_receive_owner_mode(o);
     if (!o->script[0] && !o->shot[0] && !o->bench[0] && o->qa_frames <= 0) /* fixture runs record nothing, so never send */
         zw_send_open_store(a->model.send, NULL);
     gui_ui_set_window(a->ui, a->win);

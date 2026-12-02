@@ -2692,6 +2692,114 @@ static void test_receive_refuses(void)
     zw_model_free(&m);
 }
 
+static void test_create_owner_mode(void)
+{
+    struct zw_options o = {0};
+    o.script[0] = 's';
+    CHECK("scripted Receive cannot create addresses", !zw_receive_owner_mode(&o));
+    o.script[0] = 0;
+    o.shot[0] = 's';
+    CHECK("screenshot Receive cannot create addresses", !zw_receive_owner_mode(&o));
+    o.shot[0] = 0;
+    o.bench[0] = 'b';
+    CHECK("benchmark Receive cannot create addresses", !zw_receive_owner_mode(&o));
+    o.bench[0] = 0;
+    o.qa_frames = 1;
+    CHECK("QA frames cannot create addresses", !zw_receive_owner_mode(&o));
+    o.qa_frames = 0;
+    o.backend = GUI_BACKEND_HEADLESS;
+    CHECK("headless Receive cannot create addresses", !zw_receive_owner_mode(&o));
+}
+
+static void test_create_boundaries(struct node *n, struct zw_receive_request req)
+{
+    struct zw_result out = {0};
+    struct json_value v = {0};
+    CHECK("an ordinary RPC client cannot issue addresses",
+          zw_rpc_call(n->rpc, "z_getnewaddress", "[\"sapling\"]", &v, &out.rpc) == ZW_ERR_RPC);
+    n->opt.profile = ZW_PROFILE_RELEASE2;
+    zw_create_sapling_run(n->rpc, &req, &out);
+    CHECK("selected read-only Ironwood blocks issuance", out.err != ZW_OK);
+    n->opt.profile = ZW_PROFILE_ZCLASSICD;
+    req.port++;
+    zw_create_sapling_run(n->rpc, &req, &out);
+    CHECK("a changed endpoint blocks issuance", out.err != ZW_OK);
+    req.port--;
+    req.regtest = req.testnet = true;
+    n->rpc->ep.regtest = n->rpc->ep.testnet = true;
+    zw_create_sapling_run(n->rpc, &req, &out);
+    CHECK("reported chain and selected network flags must agree", out.err != ZW_OK);
+    req.regtest = req.testnet = false;
+    n->rpc->ep.regtest = n->rpc->ep.testnet = false;
+    write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":1}");
+    zw_create_sapling_run(n->rpc, &req, &out);
+    CHECK("same-endpoint chain change prevents issuance", out.err != ZW_OK);
+    CHECK("all refused paths leave the wallet untouched", !zw_mock_calls(n->mock, "z_getnewaddress"));
+    json_free(&v);
+}
+
+static void test_create_roster(struct node *n, const struct zw_receive_request *req)
+{
+    struct zw_result out = {0};
+    write_file(n->dir, "z_listaddresses.json", "[\"not-an-address\"]");
+    zw_create_sapling_run(n->rpc, req, &out);
+    CHECK("malformed roster cannot authorize creation", out.err == ZW_ERR_BAD_REPLY);
+    write_file(n->dir, "z_listaddresses.json",
+               "[\"zregtestsapling19s49yhtrvew3m448t42ygurg9kwqju46hx89t5acdydt5pjnggpfa2vhhw44tnytkdx72zg4t0h\"]");
+    zw_create_sapling_run(n->rpc, req, &out);
+    CHECK("wrong-network Sapling roster cannot authorize creation",
+          out.err == ZW_ERR_BAD_REPLY && !zw_mock_calls(n->mock, "z_getnewaddress"));
+    write_file(n->dir, "z_listaddresses.json", "[]");
+    write_file(n->dir, "z_getnewaddress.err", "-13 Wallet locked");
+    zw_create_sapling_run(n->rpc, req, &out);
+    CHECK("the daemon's lock refusal survives issuance", out.err == ZW_ERR_RPC && out.rpc.code == -13);
+    char path[256];
+    snprintf(path, sizeof(path), "%s/z_getnewaddress.err", n->dir);
+    (void)remove(path);
+}
+
+static void test_receive_create(void)
+{
+    struct node n;
+    bool ready = legacy_start(&n, NULL, "owner_receive", "rpcuser=a\nrpcpassword=pw\n", "a:pw");
+    CHECK("owner address creation fixture starts", ready);
+    if (!ready) { node_stop(&n); return; }
+    struct zw_result out = {0};
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_ZCLASSICD);
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":1}");
+    write_file(n.dir, "z_listaddresses.json", "[]");
+    write_file(n.dir, "z_getnewaddress.json", "\"" SEND_Z1 "\"");
+    (void)zw_query_run(n.rpc, ZW_Q_CHAIN, &out);
+    (void)zw_model_apply(&m, &out);
+    (void)zw_query_run(n.rpc, ZW_Q_RECEIVE, &out);
+    (void)zw_model_apply(&m, &out);
+    m.have_wallet = m.wallet.known = true;
+    CHECK("opening empty Receive never creates an address", !zw_mock_calls(n.mock, "z_getnewaddress"));
+    CHECK("owner action absent in an automated session", !zw_receive_can_create(&m));
+    m.owner_interactive = true;
+    CHECK("an owner can request the first private address", zw_receive_can_create(&m));
+    struct zw_receive_request req = { .port = n.port };
+    snprintf(req.chain, sizeof(req.chain), "main");
+    snprintf(req.datadir, sizeof(req.datadir), "%s", m.datadir);
+    test_create_boundaries(&n, req);
+    write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":1}");
+    test_create_roster(&n, &req);
+    m.rcv.creating = true;
+    CHECK("a pending creation prevents a second click", !zw_receive_can_create(&m));
+    zw_create_sapling_run(n.rpc, &req, &out);
+    CHECK("explicit issuance requests one Sapling address",
+          out.err == ZW_OK && zw_mock_calls(n.mock, "z_getnewaddress") == 2 &&
+          zw_mock_saw(n.mock, "\"z_getnewaddress\",\"params\":[\"sapling\"]"));
+    CHECK("the successful result is visible on Receive", zw_model_apply(&m, &out) &&
+          zw_receive_address(&m) && !strcmp(zw_receive_address(&m), SEND_Z1));
+    write_file(n.dir, "z_listaddresses.json", "[\"" SEND_Z1 "\"]");
+    zw_create_sapling_run(n.rpc, &req, &out);
+    CHECK("a now-owned address prevents a second issuance",
+          out.err == ZW_OK && zw_mock_calls(n.mock, "z_getnewaddress") == 2 && !zw_receive_can_create(&m));
+    node_stop(&n);
+}
+
 static void test_receive_unfunded(void)
 {
     struct node n;
@@ -2860,6 +2968,8 @@ int test_z23wallet(void)
     test_receive_refuses();
     test_receive_qr();
     test_receive_unfunded();
+    test_create_owner_mode();
+    test_receive_create();
     test_receive_network_switch();
     test_receive_screen();
     test_bench_host_memory();

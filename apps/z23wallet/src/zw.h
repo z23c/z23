@@ -192,7 +192,7 @@ bool zw_act_signed_amount(const struct json_value *v, int64_t *zat);
 bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
 
 /* ---- queries, worker, model ---- */
-enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_COUNT };
+enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_CREATE_SAPLING, ZW_Q_COUNT };
 
 struct zw_chain {
     int64_t blocks, headers, tiptime;
@@ -223,6 +223,11 @@ struct zw_balances {
 enum zw_addr_kind zw_addr_kind_of(const char *addr);
 
 enum { ZW_RECEIVE_NETWORKS = 3 };
+struct zw_receive_request {
+    char datadir[ZW_PATH], chain[16];
+    uint16_t port;
+    bool testnet, regtest;
+};
 struct zw_result {
     enum zw_query kind;
     uint32_t generation;
@@ -276,7 +281,7 @@ enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_R
 struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */
     bool fresh;               /* model.bal was accepted for the current node generation */
-    bool creating;
+    bool creating, create_failed, create_locked;
     char fresh_z[100];
     char listed_z[100];
     bool lookup_done, lookup_failed;
@@ -303,6 +308,7 @@ struct zw_model {
     char conn_msg[160];
     int fail_count;
     uint32_t generation;
+    bool owner_interactive;
     bool have_chain, have_net, have_wallet, have_info, wallet_cached;
     struct zw_chain chain;
     struct zw_net net;
@@ -387,8 +393,14 @@ bool zw_home_row_address(const struct zw_model *m, int64_t row, char *buf, size_
 
 /* Per-page query hooks; later lanes fill them. */
 void zw_q_send_poll(struct zw_worker *w, const struct zw_model *m);
+bool zw_receive_can_create(const struct zw_model *m);
+bool zw_receive_owner_mode(const struct zw_options *o);
+bool zw_worker_create_sapling(struct zw_worker *w, const struct zw_model *m);
+void zw_create_sapling_run(struct zw_rpc *r, const struct zw_receive_request *request, struct zw_result *out);
 void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m);
+enum zw_err zw_q_receive_before_create(struct zw_rpc *r, int network, struct zw_result *out);
 enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out);
+int zw_receive_network_index(const char *chain);
 int zw_receive_chain_index(const struct zw_model *m);
 int zw_receive_address_index(const char *addr);
 void zw_q_activity_poll(struct zw_worker *w, const struct zw_model *m);

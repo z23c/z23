@@ -38,6 +38,9 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
     if (zw_ironwood_network_name(m))
         return "An Ironwood private receive address is unavailable in this wallet.";
     if (zw_receive_chain_index(m) < 0) return "Waiting for a supported wallet network.";
+    if (m->rcv.creating) return "Creating your private receive address.";
+    if (m->rcv.create_failed && m->rcv.create_locked) return "Your node reports that the wallet is locked.";
+    if (m->rcv.create_failed) return "Could not confirm address creation. Check your wallet and try again.";
     if (m->rcv.lookup_failed) return "Could not look up your private receive address.";
     if (!m->rcv.lookup_done)
         return "Looking up your receive address.";
@@ -93,6 +96,8 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
         gui_end(t);
         gui_end(t);
     }
+    if (zw_receive_can_create(m))
+        gui_button(t, "r_create", GS_BUTTON_PRIMARY, "Create private address", "receive.create");
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);
 }

@@ -150,6 +150,10 @@ static bool release2_read_allowed(const char *method)
  * refusal of a non-allowlisted zclassicd call. */
 static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_error *e)
 {
+    if (!strcmp(method, "z_getnewaddress")) {
+        set_err(e, ZW_ERR_RPC, 0, "Use Create private address on the Receive screen");
+        return ZW_ERR_RPC;
+    }
     if (release2_requested(r) && !release2_read_allowed(method)) {
         set_err(e, ZW_ERR_RPC, 0, "The Ironwood testnet wallet connection supports reads only");
         return ZW_ERR_RPC;
@@ -203,7 +207,12 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
                      (unsigned)++r->next_id, method, params);
     struct zw_buf reply = {0};
     int status = 0;
-    enum zw_err err = post_with_auth_retry(r, body, (size_t)n, &reply, &status);
+    enum zw_err err;
+    if (!strcmp(method, "z_getnewaddress")) {
+        err = zw_http_post(&r->ep, body, (size_t)n, &reply, r->deadline_ms, &status, &r->phase, r->cancel);
+        zw_rpc_progress(r);
+        if (err == ZW_OK && status == 401) err = ZW_ERR_AUTH;
+    } else err = post_with_auth_retry(r, body, (size_t)n, &reply, &status);
     free(body);
     if (err == ZW_OK) {
         err = parse_envelope(method, &reply, result, e);
@@ -211,6 +220,56 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
     }
     zw_buf_free(&reply);
     return err;
+}
+
+/* A click binds the read worker's current legacy endpoint. A fresh chain and
+ * owned-address list are read before the single issuance request. */
+static bool receive_endpoint(const struct zw_rpc *r, const struct zw_receive_request *req)
+{
+    return r->ep.valid && r->ep.profile == ZW_PROFILE_ZCLASSICD &&
+           r->ep.port == req->port && !strcmp(r->ep.datadir, req->datadir) &&
+           r->ep.regtest == req->regtest && (r->ep.testnet || r->ep.regtest) == req->testnet;
+}
+
+static enum zw_err confirm_receive_chain(struct zw_rpc *r, const char *expected, struct zw_rpc_error *error)
+{
+    struct json_value v = {0};
+    enum zw_err e = exchange(r, "getblockchaininfo", "[]", &v, error);
+    const char *chain = json_get_str(json_get(&v, "chain"));
+    if (e == ZW_OK && (!chain || strcmp(chain, expected))) e = ZW_ERR_BAD_REPLY;
+    json_free(&v);
+    return e;
+}
+
+static enum zw_err issue_sapling(struct zw_rpc *r, int network, struct zw_result *out)
+{
+    struct json_value v = {0};
+    enum zw_err e = exchange(r, "z_getnewaddress", "[\"sapling\"]", &v, &out->rpc);
+    const char *addr = json_get_str(&v);
+    if (e == ZW_OK && zw_receive_address_index(addr) != network) e = ZW_ERR_BAD_REPLY;
+    if (e == ZW_OK) snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[0]), "%s", addr);
+    json_free(&v);
+    return e;
+}
+
+void zw_create_sapling_run(struct zw_rpc *r, const struct zw_receive_request *req, struct zw_result *out)
+{
+    out->kind = ZW_Q_CREATE_SAPLING;
+    out->profile = ZW_PROFILE_ZCLASSICD;
+    out->port = req->port;
+    out->testnet = req->testnet;
+    out->regtest = req->regtest;
+    snprintf(out->datadir, sizeof(out->datadir), "%s", req->datadir);
+    out->err = ZW_ERR_SEARCHING;
+    if (!zw_receive_owner_mode(r->opt) || !receive_endpoint(r, req)) return;
+    int network = zw_receive_network_index(req->chain);
+    const char *configured = req->regtest ? "regtest" : req->testnet ? "test" : "main";
+    if (network < 0 || strcmp(req->chain, configured)) return;
+    out->err = confirm_receive_chain(r, req->chain, &out->rpc);
+    if (out->err == ZW_OK) out->err = zw_q_receive_before_create(r, network, out);
+    if (out->err == ZW_OK && !out->receive_addresses[network][0] && receive_endpoint(r, req))
+        out->err = issue_sapling(r, network, out);
+    atomic_store(&r->phase, ZW_PHASE_IDLE);
 }
 
 /* The release shares genesis with original Ironwood. Require both facts before

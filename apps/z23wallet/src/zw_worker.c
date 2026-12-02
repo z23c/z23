@@ -5,6 +5,7 @@
  * publishes its phase (locate/connect/send/recv) for the UI's watchdog. */
 #include <pthread.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "base/safe_alloc.h"
@@ -18,6 +19,7 @@ struct zw_worker {
     pthread_cond_t cv;
     struct gui_window *win;
     struct zw_rpc *rpc;
+    struct zw_receive_request receive_request;
     uint32_t pending; /* bitmask of queries */
     uint32_t gens[ZW_Q_COUNT];
     struct zw_result *ring;
@@ -70,10 +72,13 @@ static void *worker_main(void *arg)
             w->rpc->z23_refused = false;
             w->reset_auth = false;
         }
+        struct zw_receive_request request;
+        if (q == ZW_Q_CREATE_SAPLING) request = w->receive_request;
         pthread_mutex_unlock(&w->mu);
         memset(res, 0, sizeof(*res));
         res->generation = gen;
-        (void)zw_query_run(w->rpc, q, res);
+        if (q == ZW_Q_CREATE_SAPLING) zw_create_sapling_run(w->rpc, &request, res);
+        else (void)zw_query_run(w->rpc, q, res);
         atomic_store(&w->port, (int)w->rpc->ep.port);
         pthread_mutex_lock(&w->mu);
         zw_rpc_progress(w->rpc);
@@ -116,16 +121,38 @@ fail:
     return NULL;
 }
 
-bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation)
+static bool enqueue_locked(struct zw_worker *w, enum zw_query q, uint32_t generation)
 {
-    pthread_mutex_lock(&w->mu);
     if (!w->busy && !w->pending) zw_rpc_progress(w->rpc); /* work arrives at an idle worker: its clock starts now */
     bool coalesced = (w->pending & (1u << q)) != 0;
     w->pending |= 1u << q;
     w->gens[q] = generation;
     pthread_cond_signal(&w->cv);
-    pthread_mutex_unlock(&w->mu);
     return !coalesced;
+}
+
+bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation)
+{
+    if (q >= ZW_Q_CREATE_SAPLING) return false;
+    pthread_mutex_lock(&w->mu);
+    bool queued = enqueue_locked(w, q, generation);
+    pthread_mutex_unlock(&w->mu);
+    return queued;
+}
+
+bool zw_worker_create_sapling(struct zw_worker *w, const struct zw_model *m)
+{
+    if (!w || !zw_receive_can_create(m)) return false;
+    pthread_mutex_lock(&w->mu);
+    struct zw_receive_request *req = &w->receive_request;
+    snprintf(req->datadir, sizeof(req->datadir), "%s", m->datadir);
+    snprintf(req->chain, sizeof(req->chain), "%s", m->chain.chain);
+    req->port = m->port;
+    req->regtest = m->regtest;
+    req->testnet = m->testnet;
+    bool queued = enqueue_locked(w, ZW_Q_CREATE_SAPLING, m->generation);
+    pthread_mutex_unlock(&w->mu);
+    return queued;
 }
 
 size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)
