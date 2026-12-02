@@ -258,6 +258,23 @@ static enum zw_err issue_address(struct zw_rpc *r, int network, struct zw_result
     return e;
 }
 
+static enum zw_err issue_after_chain_check(struct zw_rpc *r, const struct zw_receive_request *req,
+                                           int network, struct zw_result *out)
+{
+    if (out->additional_private && (req->transparent || zw_receive_address_index(req->previous_private) != network))
+        return ZW_ERR_BAD_REPLY;
+    if (!req->transparent) {
+        enum zw_err e = zw_q_receive_before_create(r, network, req->previous_private, out);
+        if (e != ZW_OK) return e;
+    }
+    if (!receive_endpoint(r, req)) return ZW_ERR_SEARCHING;
+    if (!req->transparent && !out->additional_private && out->receive_addresses[network][0]) return ZW_OK;
+    enum zw_err e = issue_address(r, network, out);
+    if (e == ZW_OK && out->additional_private && zw_receive_result_has(out, out->receive_addresses[network]))
+        return ZW_ERR_BAD_REPLY;
+    return e;
+}
+
 void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *req, struct zw_result *out)
 {
     out->kind = ZW_Q_CREATE_ADDRESS;
@@ -266,6 +283,7 @@ void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *re
     out->testnet = req->testnet;
     out->regtest = req->regtest;
     out->transparent_request = req->transparent;
+    out->additional_private = req->previous_private[0] != 0;
     out->issued_transparent[0] = 0;
     snprintf(out->datadir, sizeof(out->datadir), "%s", req->datadir);
     out->err = ZW_ERR_SEARCHING;
@@ -274,10 +292,7 @@ void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *re
     const char *configured = req->regtest ? "regtest" : req->testnet ? "test" : "main";
     if (network < 0 || strcmp(req->chain, configured)) return;
     out->err = confirm_receive_chain(r, req->chain, &out->rpc);
-    if (out->err == ZW_OK && !req->transparent) out->err = zw_q_receive_before_create(r, network, out);
-    if (out->err == ZW_OK && !receive_endpoint(r, req)) out->err = ZW_ERR_SEARCHING;
-    if (out->err == ZW_OK && (req->transparent || !out->receive_addresses[network][0]))
-        out->err = issue_address(r, network, out);
+    if (out->err == ZW_OK) out->err = issue_after_chain_check(r, req, network, out);
     atomic_store(&r->phase, ZW_PHASE_IDLE);
 }
 

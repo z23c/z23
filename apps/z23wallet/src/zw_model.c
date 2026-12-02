@@ -158,12 +158,18 @@ static bool apply_public_ownership(struct zw_receive *receive, const struct zw_r
     return before != receive->transparent_confirmed;
 }
 
-static bool finish_issuance(struct zw_receive *receive, const struct zw_result *r)
+static bool finish_issuance(struct zw_receive *receive, const struct zw_result *r, int network)
 {
     receive->creating = false;
     receive->create_failed = r->err != ZW_OK;
     receive->create_locked = r->err == ZW_ERR_RPC && r->rpc.code == -13;
     if (receive->create_failed) return true;
+    if (r->additional_private) {
+        snprintf(receive->selected, sizeof(receive->selected), "%s", r->receive_addresses[network]);
+        receive->choosing = false;
+        receive->revision++;
+        return true;
+    }
     if (!r->transparent_request) return false;
     snprintf(receive->transparent_address, sizeof(receive->transparent_address), "%s", r->issued_transparent);
     receive->transparent_confirmed = true;
@@ -180,7 +186,7 @@ static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
         m->rcv.lookup_done = false;
         return true;
     }
-    if (r->kind == ZW_Q_CREATE_ADDRESS && finish_issuance(&m->rcv, r)) return true;
+    if (r->kind == ZW_Q_CREATE_ADDRESS && finish_issuance(&m->rcv, r, network)) return true;
     bool public_changed = apply_public_ownership(&m->rcv, r);
     bool roster_changed = r->kind == ZW_Q_RECEIVE && zw_receive_apply_roster(&m->rcv, r, network);
     bool failed = r->err != ZW_OK;

@@ -2888,6 +2888,39 @@ static void test_transparent_issue(struct node *n, struct zw_model *m, struct zw
     CHECK("a rebind forgets the previous public destination", !m->rcv.transparent_address[0]);
 }
 
+static void test_add_private(struct node *n, struct zw_model *m, struct zw_receive_request req)
+{
+    struct zw_result r = {.generation = m->generation};
+    (void)zw_query_run(n->rpc, ZW_Q_RECEIVE, &r);
+    (void)zw_model_apply(m, &r);
+    CHECK("only a verified private address offers another private address",
+          zw_receive_can_add_private(m) && !zw_receive_can_create(m));
+    snprintf(req.previous_private, sizeof(req.previous_private), "%s", SEND_Z1);
+    size_t before = zw_mock_calls(n->mock, "z_getnewaddress");
+    write_file(n->dir, "z_listaddresses.json", "[]");
+    zw_create_address_run(n->rpc, &req, &r);
+    CHECK("a previously displayed address removed from the wallet cannot authorize issuance",
+          r.err != ZW_OK && (size_t)zw_mock_calls(n->mock, "z_getnewaddress") == before);
+    write_file(n->dir, "z_listaddresses.json", "[\"" SEND_Z1 "\"]");
+    write_file(n->dir, "z_getnewaddress.json", "\"" SEND_Z1 "\"");
+    zw_create_address_run(n->rpc, &req, &r);
+    CHECK("a duplicate returned as a new private address is rejected", r.err == ZW_ERR_BAD_REPLY);
+    write_file(n->dir, "z_getnewaddress.json", "\"" SEND_Z0 "\"");
+    m->rcv.creating = true;
+    CHECK("no prior address can be shared while a new address is being issued", !zw_receive_address(m));
+    zw_create_address_run(n->rpc, &req, &r);
+    CHECK("the explicit additional request issues exactly once and waits for the refreshed roster",
+          r.err == ZW_OK && (size_t)zw_mock_calls(n->mock, "z_getnewaddress") == before + 2 &&
+          zw_model_apply(m, &r) && !zw_receive_address(m));
+    write_file(n->dir, "z_listaddresses.json", "[\"" SEND_Z1 "\",\"" SEND_Z0 "\"]");
+    (void)zw_query_run(n->rpc, ZW_Q_RECEIVE, &r);
+    (void)zw_model_apply(m, &r);
+    const char *shown = zw_receive_address(m);
+    CHECK("the new selection and both owned destinations survive the roster refresh",
+          shown && !strcmp(shown, SEND_Z0) && m->rcv.count == 2 && zw_receive_roster_has(&m->rcv, SEND_Z1));
+    zw_receive_forget(&m->rcv, false);
+}
+
 static void test_create_roster(struct node *n, const struct zw_receive_request *req)
 {
     struct zw_result out = {0};
@@ -2958,6 +2991,7 @@ static void test_receive_create(void)
     CHECK("a now-owned address prevents a second issuance",
           out.err == ZW_OK && zw_mock_calls(n.mock, "z_getnewaddress") == 2 && !zw_receive_can_create(&m));
     test_transparent_issue(&n, &m, req);
+    test_add_private(&n, &m, req);
     node_stop(&n);
 }
 

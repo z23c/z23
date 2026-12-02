@@ -227,6 +227,7 @@ enum { ZW_RECEIVE_NETWORKS = 3, ZW_RECEIVE_PAGE = 5 };
 typedef char zw_receive_addr[100];
 struct zw_receive_request {
     char datadir[ZW_PATH], chain[16];
+    char previous_private[100]; /* selected address when requesting another one */
     uint16_t port;
     bool testnet, regtest, transparent;
 };
@@ -249,6 +250,7 @@ struct zw_result {
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
     char issued_transparent[36];
     bool transparent_request;
+    bool additional_private;
     char checked_transparent[36];
     bool public_list_read, public_address_owned;
     struct zw_locate_report report;
@@ -413,13 +415,15 @@ bool zw_receive_apply_roster(struct zw_receive *r, struct zw_result *result, int
 bool zw_receive_inventory_action(struct zw_model *m, struct gui_ui *ui, const struct gui_action *action);
 bool zw_receive_roster_has(const struct zw_receive *r, const char *address);
 bool zw_receive_can_create(const struct zw_model *m);
+bool zw_receive_can_add_private(const struct zw_model *m);
 bool zw_receive_can_issue(const struct zw_model *m);
 bool zw_receive_transparent_valid(const char *address, bool testnet);
 bool zw_receive_owner_mode(const struct zw_options *o);
-bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m);
+bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m, bool additional);
 void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *request, struct zw_result *out);
 void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m);
-enum zw_err zw_q_receive_before_create(struct zw_rpc *r, int network, struct zw_result *out);
+enum zw_err zw_q_receive_before_create(struct zw_rpc *r, int network, const char *previous, struct zw_result *out);
+bool zw_receive_result_has(const struct zw_result *r, const char *address);
 enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out);
 int zw_receive_network_index(const char *chain);
 int zw_receive_chain_index(const struct zw_model *m);

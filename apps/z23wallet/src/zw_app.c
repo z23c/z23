@@ -302,6 +302,7 @@ static void drain_result(struct app *a, struct zw_result *r)
     }
     update_wallet_freshness(a, kind, current && generation == a->model.generation, ok);
     if (!current || !ok) return;
+    if (kind == ZW_Q_CREATE_ADDRESS && r->additional_private) page_poll(a);
     if (kind == ZW_Q_ACTIVITY && a->model.act && a->model.act->partial)
         page_poll(a);
     record_successful_query(a, kind, before);
@@ -605,6 +606,24 @@ static void receive_mode(struct app *a, bool transparent)
     a->model_dirty = true;
 }
 
+static void create_receive_address(struct app *a, const char *name)
+{
+    bool additional = !strcmp(name, "receive.add_private");
+    if (additional) {
+        const char *address = zw_receive_address(&a->model);
+        const char *shown = gui_ui_get(a->ui, "receive.address");
+        if (!address || !shown || strcmp(address, shown) ||
+            gui_tree_find(a->tree, "r_add_private") < 0) return;
+    } else if (strcmp(name, a->model.rcv.transparent ? "receive.create_public" : "receive.create") ||
+               gui_tree_find(a->tree, "r_create") < 0) return;
+    if (zw_worker_create_address(a->worker, &a->model, additional)) {
+        if (a->model.rcv.transparent) a->model.rcv.transparent_address[0] = 0;
+        a->model.rcv.creating = true;
+        a->model.rcv.create_failed = false;
+        a->model_dirty = true;
+    }
+}
+
 static void receive_action(struct app *a, const struct gui_action *action)
 {
     const char *name = action->name;
@@ -616,14 +635,7 @@ static void receive_action(struct app *a, const struct gui_action *action)
         return;
     }
     if (zw_receive_inventory_action(&a->model, a->ui, action)) { a->model_dirty = true; return; }
-    if (strcmp(name, a->model.rcv.transparent ? "receive.create_public" : "receive.create") ||
-        gui_tree_find(a->tree, "r_create") < 0) return;
-    if (zw_worker_create_address(a->worker, &a->model)) {
-        if (a->model.rcv.transparent) a->model.rcv.transparent_address[0] = 0;
-        a->model.rcv.creating = true;
-        a->model.rcv.create_failed = false;
-        a->model_dirty = true;
-    }
+    create_receive_address(a, name);
 }
 
 static void dispatch(struct app *a, const struct gui_action *act)

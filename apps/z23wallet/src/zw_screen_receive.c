@@ -20,18 +20,19 @@ static const char *listed_sapling(const struct zw_balances *list, int network)
 
 const char *zw_receive_address(const struct zw_model *m)
 {
-    const char *listed;
     if (!m || m->conn != ZW_CONN_ONLINE) return NULL;
     int network = zw_receive_chain_index(m);
-    if (network < 0) return NULL;
+    if (network < 0 || m->rcv.creating) return NULL;
     if (m->rcv.transparent) return m->rcv.transparent_confirmed && m->rcv.transparent_address[0] ?
         m->rcv.transparent_address : NULL;
     if (m->rcv.selected[0])
         return zw_receive_roster_has(&m->rcv, m->rcv.selected) ? m->rcv.selected : NULL;
     if (zw_receive_address_index(m->rcv.fresh_z) == network) return m->rcv.fresh_z;
-    listed = m->rcv.fresh ? listed_sapling(m->rcv.list, network) : NULL;
-    if (!listed && m->rcv.fresh) listed = listed_sapling(m->bal, network);
-    if (listed) return listed;
+    if (m->rcv.fresh) {
+        const char *listed = listed_sapling(m->rcv.list, network);
+        if (!listed) listed = listed_sapling(m->bal, network);
+        if (listed) return listed;
+    }
     return zw_receive_address_index(m->rcv.listed_z) == network ? m->rcv.listed_z : NULL;
 }
 
@@ -50,13 +51,14 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
     if (!m || m->conn != ZW_CONN_ONLINE)
         return "Connect to your node to see a receive address.";
     if (m->rcv.transparent) return transparent_note(&m->rcv, addr);
-    if (addr) return "Share this private address. A payment to it does not reveal your other funds.";
     if (zw_ironwood_network_name(m))
         return "An Ironwood private receive address is unavailable in this wallet.";
     if (zw_receive_chain_index(m) < 0) return "Waiting for a supported wallet network.";
     if (m->rcv.creating) return "Creating your private receive address.";
     if (m->rcv.create_failed && m->rcv.create_locked) return "Your node reports that the wallet is locked.";
     if (m->rcv.create_failed) return "Could not confirm address creation. Check your wallet and try again.";
+    if (addr) return "Share this private address. A payment to it does not reveal your other funds.";
+    if (m->rcv.selected[0]) return "Checking that this wallet owns the selected private address.";
     if (m->rcv.lookup_failed) return "Could not look up your private receive address.";
     if (!m->rcv.lookup_done)
         return "Looking up your receive address.";
@@ -213,6 +215,8 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
     if (zw_receive_can_create(m))
         gui_button(t, "r_create", GS_BUTTON_PRIMARY, m->rcv.transparent ? "New transparent address" :
                    "Create private address", m->rcv.transparent ? "receive.create_public" : "receive.create");
+    else if (zw_receive_can_add_private(m))
+        gui_button(t, "r_add_private", GS_BUTTON_SECONDARY, "New private address", "receive.add_private");
     if (zw_receive_can_issue(m) || (m->rcv.transparent && !m->rcv.creating))
         gui_button(t, "r_kind", GS_BUTTON_SECONDARY, m->rcv.transparent ? "Private addresses" :
                    "Transparent addresses", m->rcv.transparent ? "receive.private" : "receive.transparent");

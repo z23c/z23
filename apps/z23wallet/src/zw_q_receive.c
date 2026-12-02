@@ -55,7 +55,8 @@ bool zw_receive_can_issue(const struct zw_model *m)
 bool zw_receive_can_create(const struct zw_model *m)
 {
     return zw_receive_can_issue(m) && (m->rcv.transparent ||
-           (m->rcv.lookup_done && !m->rcv.lookup_failed && !zw_receive_address(m)));
+           (m->rcv.lookup_done && !m->rcv.lookup_failed && !m->rcv.count &&
+            !m->rcv.selected[0] && !zw_receive_address(m)));
 }
 
 static int compare_address(const void *left, const void *right)
@@ -63,10 +64,25 @@ static int compare_address(const void *left, const void *right)
     return strcmp(left, right);
 }
 
+bool zw_receive_can_add_private(const struct zw_model *m)
+{
+    return zw_receive_can_issue(m) && !m->rcv.transparent && !m->rcv.lookup_failed &&
+           zw_receive_roster_has(&m->rcv, zw_receive_address(m));
+}
+
+static bool contains_address(const zw_receive_addr *rows, size_t count, const char *address)
+{
+    return count && address && *address && bsearch(address, rows, count, sizeof(*rows), compare_address);
+}
+
+bool zw_receive_result_has(const struct zw_result *r, const char *address)
+{
+    return contains_address(r->receive_roster, r->receive_count, address);
+}
+
 bool zw_receive_roster_has(const struct zw_receive *r, const char *address)
 {
-    return r->count && address && *address &&
-           bsearch(address, r->roster, r->count, sizeof(*r->roster), compare_address);
+    return contains_address(r->roster, r->count, address);
 }
 
 void zw_receive_forget(struct zw_receive *r, bool keep_choice)
@@ -128,7 +144,7 @@ static enum zw_err record_address(struct zw_result *out, const struct json_value
     if (required_network >= 0 && network != required_network && zw_addr_check(addr) != ZW_AT_SPROUT)
         return ZW_ERR_BAD_REPLY;
     if (network >= 0) {
-        if (required_network < 0)
+        if (out->receive_roster)
             snprintf(out->receive_roster[out->receive_count++], sizeof(*out->receive_roster), "%s", addr);
         if (!out->receive_addresses[network][0])
             snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[network]), "%s", addr);
@@ -136,14 +152,16 @@ static enum zw_err record_address(struct zw_result *out, const struct json_value
     return ZW_OK;
 }
 
-static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct zw_result *out)
+static enum zw_err receive_list(struct zw_rpc *r, int required_network, bool keep_roster, struct zw_result *out)
 {
     struct json_value v;
     json_init(&v);
     enum zw_err e = zw_rpc_call(r, "z_listaddresses", "[]", &v, &out->rpc);
+    free(out->receive_roster);
+    out->receive_roster = NULL;
     memset(out->receive_addresses, 0, sizeof(out->receive_addresses));
     if (e == ZW_OK && v.type != JSON_ARR) e = ZW_ERR_BAD_REPLY;
-    if (e == ZW_OK && required_network < 0 && json_size(&v)) {
+    if (e == ZW_OK && keep_roster && json_size(&v)) {
         out->receive_roster = calloc(json_size(&v), sizeof(*out->receive_roster));
         if (!out->receive_roster) e = ZW_ERR_NOMEM;
     }
@@ -158,7 +176,7 @@ static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct z
 
 enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out)
 {
-    enum zw_err roster = receive_list(r, -1, out);
+    enum zw_err roster = receive_list(r, -1, true, out);
     if (out->checked_transparent[0] && r->ep.profile == ZW_PROFILE_ZCLASSICD) {
         struct json_value addresses = {0};
         struct zw_rpc_error error = {0};
@@ -175,7 +193,9 @@ enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out)
     return roster;
 }
 
-enum zw_err zw_q_receive_before_create(struct zw_rpc *r, int network, struct zw_result *out)
+enum zw_err zw_q_receive_before_create(struct zw_rpc *r, int network, const char *previous, struct zw_result *out)
 {
-    return receive_list(r, network, out);
+    enum zw_err e = receive_list(r, network, previous[0] != 0, out);
+    if (e == ZW_OK && previous[0] && !zw_receive_result_has(out, previous)) return ZW_ERR_BAD_REPLY;
+    return e;
 }

@@ -144,9 +144,9 @@ bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation
     return queued;
 }
 
-bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m)
+bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m, bool additional)
 {
-    if (!w || !zw_receive_can_create(m)) return false;
+    if (!w || !(additional ? zw_receive_can_add_private(m) : zw_receive_can_create(m))) return false;
     pthread_mutex_lock(&w->mu);
     struct zw_receive_request *req = &w->receive_request;
     snprintf(req->datadir, sizeof(req->datadir), "%s", m->datadir);
@@ -155,6 +155,7 @@ bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m)
     req->regtest = m->regtest;
     req->testnet = m->testnet;
     req->transparent = m->rcv.transparent;
+    snprintf(req->previous_private, sizeof(req->previous_private), "%s", additional ? zw_receive_address(m) : "");
     bool queued = enqueue_locked(w, ZW_Q_CREATE_ADDRESS, m->generation);
     pthread_mutex_unlock(&w->mu);
     return queued;
