@@ -119,6 +119,19 @@ Z23WALLET_RES :=
 endif
 
 Z23WALLET_HEADERS := $(wildcard $(Z23WALLET_DIR)/src/*.h $(GUI_DIR)/include/gui/*.h $(GUI_DIR)/src/*.h)
+Z23WALLET_FONT_DIR := $(Z23WALLET_OBJ_DIR)/font-data
+Z23WALLET_FONT_PACK := $(BUILD_DIR)/z23wallet-tools/pack-fonts$(if $(ZCL_CROSS_TRIPLE),,$(ZCL_HOST_EXEEXT))
+$(Z23WALLET_FONT_PACK): $(Z23WALLET_DIR)/size/pack_fonts.c $(GUI_DIR)/src/font_block.h \
+    vendor/typography/inter_medium_ascii.inc vendor/typography/inter_semibold_ascii.inc
+	@mkdir -p $(dir $@)
+	$(or $(if $(ZCL_CROSS_TRIPLE),$(HOST_CC),$(CC)),cc) -std=$(ZCL_C_STD) -O2 -Wall -Wextra -Werror -pedantic $< -o $@
+
+$(Z23WALLET_FONT_DIR)/wallet_font_bytes.inc: $(Z23WALLET_FONT_PACK)
+	@mkdir -p $(dir $@)
+	@$< > $@.tmp && mv -f $@.tmp $@
+
+$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw_text.o: Z23WALLET_CFLAGS += -DGUI_PACKED_INTER -I$(Z23WALLET_FONT_DIR)
+$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw_text.o: $(Z23WALLET_FONT_DIR)/wallet_font_bytes.inc
 $(Z23WALLET_OBJ_DIR)/%.o: %.c $(Z23WALLET_HEADERS) $(Z23WALLET_DIR)/z23wallet.mk
 	@mkdir -p $(dir $@)
 	$(CC) $(Z23WALLET_CFLAGS) -c $< -o $@

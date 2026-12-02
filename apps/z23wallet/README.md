@@ -190,6 +190,10 @@ windows measured 0.0 ms.
 
 ## Release profile
 
+The wallet embeds both complete Inter font faces in a lossless LZ4 block.
+The host build checks that unpacking reproduces every byte of both pinned fonts.
+The GUI unpacks them once on first use. Their license is in `vendor/typography/LICENSE.inter`.
+
 `make z23-wallet` builds the release profile (`Z23WALLET_PROFILE=dev` keeps the
 old uniform `-O2 -s` link for quick rebuilds; both draw the same pixels). Cold
 code is `-Os`; the three raster files that paint every frame (`draw.c`,

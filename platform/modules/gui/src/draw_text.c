@@ -37,8 +37,32 @@ static double gui_sqrt_compat(double v)
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+#if defined(GUI_PACKED_INTER)
+#include <pthread.h>
+#include "font_block.h"
+#include "wallet_font_bytes.inc"
+static uint8_t inter_bytes[GUI_FONT_BYTES];
+static bool inter_loaded;
+static pthread_once_t inter_once = PTHREAD_ONCE_INIT;
+
+static void unpack_inter(void)
+{
+    inter_loaded = font_block_decode(gui_font_block, sizeof(gui_font_block), inter_bytes, sizeof(inter_bytes));
+}
+
+static const uint8_t *font_bytes(int strong)
+{
+    if (pthread_once(&inter_once, unpack_inter) != 0) return NULL;
+    return inter_loaded ? inter_bytes + (strong ? GUI_FONT_MEDIUM_BYTES : 0) : NULL;
+}
+#else
 #include "../../../../vendor/typography/inter_medium_ascii.inc"
 #include "../../../../vendor/typography/inter_semibold_ascii.inc"
+static const uint8_t *font_bytes(int strong)
+{
+    return strong ? g_zcl_inter_semibold_ascii : g_zcl_inter_medium_ascii;
+}
+#endif
 
 #define SLOTS 2048u
 #define ARENA_BYTES (1024u * 1024u)
@@ -75,8 +99,8 @@ static stbtt_fontinfo *font_info(enum gui_font f)
 {
     int i = f == GUI_FONT_STRONG ? 1 : 0;
     if (!g_font_ready[i]) {
-        const unsigned char *d = i ? g_zcl_inter_semibold_ascii : g_zcl_inter_medium_ascii;
-        if (!stbtt_InitFont(&g_font[i], d, 0)) return NULL;
+        const unsigned char *d = font_bytes(i);
+        if (!d || !stbtt_InitFont(&g_font[i], d, 0)) return NULL;
         g_font_ready[i] = true;
     }
     return &g_font[i];
