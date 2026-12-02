@@ -600,30 +600,30 @@ static bool fb_call(struct zcl_command_reply *reply, struct json_value *in,
 
 /* Copy `key` from the request input into the outgoing object, falling back to
  * an environment default and then to nothing. */
-static void fb_forward_str(struct json_value *out,
+static bool fb_forward_str(struct json_value *out,
                            const struct json_value *in, const char *key,
                            const char *env_name)
 {
     const char *v = json_get_str(json_get(in, key));
     if ((!v || !v[0]) && env_name)
         v = getenv(env_name);
-    if (v && v[0])
-        (void)json_push_kv_str(out, key, v);
+    return !v || !v[0] || json_push_kv_str(out, key, v);
 }
 
-static void fb_forward_int(struct json_value *out,
+static bool fb_forward_int(struct json_value *out,
                            const struct json_value *in, const char *key)
 {
     const struct json_value *v = json_get(in, key);
     if (v && v->type == JSON_INT)
-        (void)json_push_kv_int(out, key, json_get_int(v));
+        return json_push_kv_int(out, key, json_get_int(v));
     /* A shell caller who typed --ttl=3600 arrives as a string; accept that
      * rather than silently ignoring the flag the caller clearly meant. */
     else if (v && v->type == JSON_STR) {
         const char *s = json_get_str(v);
         if (s && s[0])
-            (void)json_push_kv_int(out, key, (int64_t)strtoll(s, NULL, 10));
+            return json_push_kv_int(out, key, (int64_t)strtoll(s, NULL, 10));
     }
+    return true;
 }
 
 /* A wiki index row has no body; its line reads "slug — summary". */
@@ -1007,6 +1007,18 @@ bool zcl_native_fleet_board_post_note(const char *text, char *why,
 }
 
 /* ── fleet board post ───────────────────────────────────────────────── */
+static bool fb_post_build(struct json_value *out, const struct json_value *in,
+                          const char *kind, const char *text)
+{
+    return json_push_kv_str(out, "op", "post") &&
+        json_push_kv_str(out, "kind", kind) && json_push_kv_str(out, "text", text) &&
+        fb_forward_str(out, in, "agent", FLEET_BOARD_AGENT_ENV) &&
+        fb_forward_str(out, in, "ref", FLEET_BOARD_REF_ENV) &&
+        fb_forward_str(out, in, "receipt", NULL) &&
+        fb_forward_str(out, in, "scope", NULL) &&
+        fb_forward_str(out, in, "room", NULL) && fb_forward_int(out, in, "ttl");
+}
+
 void zcl_native_handle_fleet_board_post(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -1021,18 +1033,25 @@ void zcl_native_handle_fleet_board_post(
                 "problem, need, offer, claim, result, note", "kind,text");
         return;
     }
+    const struct json_value *scope = json_get(in, "scope");
+    uint8_t scope_value;
+    if (scope && (scope->type != JSON_STR ||
+                  !fleet_board_scope_from_name(json_get_str(scope), &scope_value))) {
+        fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+                "BAD_SCOPE", "normalize", false,
+                "scope must be public or fleet; omit it for the default", "scope");
+        return;
+    }
     struct json_value out;
     json_init(&out);
     json_set_object(&out);
-    (void)json_push_kv_str(&out, "op", "post");
-    (void)json_push_kv_str(&out, "kind", kind);
-    (void)json_push_kv_str(&out, "text", text);
-    fb_forward_str(&out, in, "agent", FLEET_BOARD_AGENT_ENV);
-    fb_forward_str(&out, in, "ref", FLEET_BOARD_REF_ENV);
-    fb_forward_str(&out, in, "receipt", NULL);
-    fb_forward_str(&out, in, "scope", NULL);
-    fb_forward_str(&out, in, "room", NULL);
-    fb_forward_int(&out, in, "ttl");
+    if (!fb_post_build(&out, in, kind, text)) {
+        json_free(&out);
+        fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                "BOARD_POST_INPUT_ALLOC", "prepare", false,
+                "could not build the complete board post; retry", "fleet.board.post");
+        return;
+    }
 
     struct json_value body;
     json_init(&body);

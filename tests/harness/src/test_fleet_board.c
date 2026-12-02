@@ -2686,6 +2686,86 @@ static char *fb_skew_rpc(const char *method, const char *params)
     return fb_skew_body ? strdup(fb_skew_body) : NULL;
 }
 
+static int fb_post_capture_calls;
+static char fb_post_capture_params[4096];
+
+static char *fb_post_capture_rpc(const char *method, const char *params)
+{
+    (void)method;
+    fb_post_capture_calls++;
+    (void)snprintf(fb_post_capture_params, sizeof(fb_post_capture_params), "%s", params);
+    return strdup("{\"ok\":true}");
+}
+
+static bool fb_post_capture_run(const struct json_value *input, const char *scope,
+                                int64_t ttl)
+{
+    struct zcl_command_request request = {.input = input};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_post.v1");
+    fb_post_capture_calls = 0;
+    zcl_native_handle_fleet_board_post(&request, &reply);
+    struct json_value params;
+    json_init(&params);
+    bool ok = reply.status == ZCL_COMMAND_STATUS_PASSED && fb_post_capture_calls == 1 &&
+        json_read(&params, fb_post_capture_params, strlen(fb_post_capture_params));
+    const struct json_value *post = json_at(&params, 0), *actual = json_get(post, "scope");
+    ok = ok && (scope ? actual && actual->type == JSON_STR &&
+                       !strcmp(json_get_str(actual), scope) : actual == NULL) &&
+        json_get_int(json_get(post, "ttl")) == ttl;
+    json_free(&params); zcl_command_reply_free(&reply);
+    return ok;
+}
+
+static bool fb_post_fail_before_rpc(const struct json_value *input, const char *code,
+                                    unsigned fail_nth)
+{
+    struct zcl_command_request request = {.input = input};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_post.v1");
+    fb_post_capture_calls = 0;
+    if (fail_nth) zcl_alloc_fault_fail_nth("json_push_kv_key", fail_nth);
+    zcl_native_handle_fleet_board_post(&request, &reply);
+    bool hit = !fail_nth || zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    bool ok = hit && fb_post_capture_calls == 0 && reply.status == ZCL_COMMAND_STATUS_FAILED &&
+        !strcmp(reply.error.code, code);
+    zcl_command_reply_free(&reply);
+    return ok;
+}
+
+static int test_fleet_board_post_input_atomic(void)
+{
+    int failures = 0;
+    struct json_value input;
+    json_init(&input);
+    node_rpc_client_set_test_hook(fb_post_capture_rpc);
+    TEST("fleet board post: scope and every outgoing field fail closed") {
+        static const char *const invalid[] = {"null", "false", "4", "\"\"", "\"private\""};
+        char wire[256];
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            int n = snprintf(wire, sizeof(wire), "{\"kind\":\"note\",\"text\":\"x\",\"scope\":%s}", invalid[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(wire) && json_read(&input, wire, (size_t)n));
+            ASSERT(fb_post_fail_before_rpc(&input, "BAD_SCOPE", 0));
+            json_free(&input); json_init(&input);
+        }
+        static const char complete[] = "{\"kind\":\"note\",\"text\":\"x\",\"agent\":\"worker\","
+            "\"ref\":\"ref\",\"receipt\":\"receipt\",\"scope\":\"fleet\",\"room\":\"room\",\"ttl\":\"23\"}";
+        ASSERT(json_read(&input, complete, strlen(complete)));
+        for (unsigned i = 1; i <= 9; i++)
+            ASSERT(fb_post_fail_before_rpc(&input, "BOARD_POST_INPUT_ALLOC", i));
+        ASSERT(fb_post_capture_run(&input, "fleet", 23));
+        json_free(&input); json_init(&input);
+        static const char omitted[] = "{\"kind\":\"note\",\"text\":\"x\",\"ttl\":23}";
+        ASSERT(json_read(&input, omitted, strlen(omitted)));
+        ASSERT(fb_post_capture_run(&input, NULL, 23));
+        PASS();
+    } _test_next:;
+    zcl_alloc_fault_clear(); node_rpc_client_set_test_hook(NULL);
+    json_free(&input);
+    return failures;
+}
+
 static int test_fleet_board_peer_lacks_ready_op(void)
 {
     int failures = 0;
@@ -19409,6 +19489,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_rpc_fleet_page();
     failures += test_fleet_board_page_wait();
     failures += test_fleet_board_peer_lacks_ready_op();
+    failures += test_fleet_board_post_input_atomic();
     failures += test_fleet_board_native_busy();
     failures += test_fleet_board_native_status_filters();
     failures += test_fleet_board_native_lane_default();
