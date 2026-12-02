@@ -512,16 +512,7 @@ static bool fw_leaf_current(int dfd, const char *root,
     return fw_key_matches(&leaf->key, &st);
 }
 
-static bool fw_files_current(const char *root, const struct merkle_snapshot *f)
-{
-    int dfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0) return false;
-    bool ok = f->nleaves > 0;
-    for (uint32_t i = 0; ok && i < f->nleaves; i++)
-        ok = fw_leaf_current(dfd, root, &f->leaves[i]);
-    close(dfd);
-    return ok;
-}
+static bool fw_files_current(const char *root, const struct merkle_snapshot *f);
 
 /* Take the sealed snapshot's leaves, but only when its root is the digest
  * the walk just proved fresh; anything else is not recorded (stays a walk). */
@@ -605,14 +596,70 @@ static size_t fw_dep_par_min(void)
     return FW_DEP_PAR_MIN;
 }
 
-static bool fw_dep_thread_start(pthread_t *tid, struct fw_dep_job *job)
+static bool fw_stat_thread_start(pthread_t *tid, void *(*run)(void *), void *job)
 {
 #ifdef ZCL_TESTING
     if (atomic_load_explicit(&g_fw_dep_thread_fail, memory_order_relaxed))
         return false;
 #endif
-    /* raw-pthread-ok: short-burst worker, joined by fw_deps_current */
-    return pthread_create(tid, NULL, fw_dep_range, job) == 0;
+    /* raw-pthread-ok: short-burst worker, joined by fw_stat_ranges */
+    return pthread_create(tid, NULL, run, job) == 0;
+}
+
+/* Source leaves and depfiles share the bounded slicing/fallback machinery.
+ * Every range runs exactly once, including when a worker cannot start. */
+static void fw_stat_ranges(void *(*run)(void *), void **jobs, size_t slices)
+{
+    pthread_t tid[FW_DEP_THREADS];
+    bool started[FW_DEP_THREADS] = {false};
+    for (size_t t = 1; t < slices; t++)
+        started[t] = fw_stat_thread_start(&tid[t], run, jobs[t]);
+    run(jobs[0]);
+    for (size_t t = 1; t < slices; t++) {
+        if (started[t]) pthread_join(tid[t], NULL);
+        else run(jobs[t]);
+    }
+}
+
+struct fw_file_job {
+    int rootfd;
+    const char *root;
+    const struct merkle_snapshot *files;
+    size_t lo, hi;
+    atomic_bool *bad;
+    bool ok;
+};
+
+static void *fw_file_range(void *arg)
+{
+    struct fw_file_job *j = arg;
+    j->ok = true;
+    for (size_t i = j->lo; j->ok && i < j->hi; i++)
+        j->ok = !atomic_load_explicit(j->bad, memory_order_relaxed) &&
+            fw_leaf_current(j->rootfd, j->root, &j->files->leaves[i]);
+    if (!j->ok) atomic_store_explicit(j->bad, true, memory_order_relaxed);
+    return NULL;
+}
+
+static bool fw_files_current(const char *root, const struct merkle_snapshot *f)
+{
+    if (!f->nleaves) return false;
+    int rootfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootfd < 0) return false;
+    atomic_bool bad = false;
+    size_t slices = f->nleaves >= fw_dep_par_min() ? FW_DEP_THREADS : 1;
+    struct fw_file_job jobs[FW_DEP_THREADS];
+    void *ranges[FW_DEP_THREADS];
+    for (size_t t = 0; t < slices; t++) {
+        jobs[t] = (struct fw_file_job){rootfd, root, f, f->nleaves * t / slices,
+            f->nleaves * (t + 1) / slices, &bad, false};
+        ranges[t] = &jobs[t];
+    }
+    fw_stat_ranges(fw_file_range, ranges, slices);
+    bool ok = true;
+    for (size_t t = 0; t < slices; t++) ok = ok && jobs[t].ok;
+    close(rootfd);
+    return ok;
 }
 
 static bool fw_deps_current(const char *root, const struct ci_deps_keys *d)
@@ -622,22 +669,15 @@ static bool fw_deps_current(const char *root, const struct ci_deps_keys *d)
     atomic_bool bad = false;
     size_t slices = d->count >= fw_dep_par_min() ? FW_DEP_THREADS : 1;
     struct fw_dep_job jobs[FW_DEP_THREADS];
-    pthread_t tid[FW_DEP_THREADS];
-    bool started[FW_DEP_THREADS] = {false};
-    for (size_t t = 0; t < slices; t++)
+    void *ranges[FW_DEP_THREADS];
+    for (size_t t = 0; t < slices; t++) {
         jobs[t] = (struct fw_dep_job){rootfd, d, d->count * t / slices,
                                       d->count * (t + 1) / slices, &bad, false};
-    for (size_t t = 1; t < slices; t++)
-        started[t] = fw_dep_thread_start(&tid[t], &jobs[t]);
-    fw_dep_range(&jobs[0]);
-    bool ok = jobs[0].ok;
-    for (size_t t = 1; t < slices; t++) {
-        if (started[t])
-            pthread_join(tid[t], NULL);
-        else
-            fw_dep_range(&jobs[t]); /* no thread available: run it here */
-        ok = ok && jobs[t].ok;
+        ranges[t] = &jobs[t];
     }
+    fw_stat_ranges(fw_dep_range, ranges, slices);
+    bool ok = true;
+    for (size_t t = 0; t < slices; t++) ok = ok && jobs[t].ok;
     close(rootfd);
     return ok;
 }

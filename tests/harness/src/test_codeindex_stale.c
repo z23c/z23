@@ -918,6 +918,49 @@ static bool cis_alias_seen(struct codeindex *ci, const char *alias)
            codeindex_test_freshness_walks() == walks + 1;
 }
 
+/* Outside aliases change no watched directory. Exercise every source range
+ * with workers available and with every worker forced to run inline. */
+static int test_cis_memo_parallel_source_slices(void)
+{
+    enum { N = 12 };
+    int failures = 0;
+    char parent[] = "test-tmp/cistale-source-par-XXXXXX";
+    char root[512], path[512], alias[N][512];
+    bool owned = false;
+    struct codeindex *ci = NULL;
+    TEST("codeindex stale: parallel source slices and inline fallback see alias writes") {
+        ASSERT(mkdtemp(parent) != NULL);
+        owned = true;
+        ASSERT((size_t)snprintf(root, sizeof(root), "%s/tree", parent) < sizeof(root));
+        ASSERT(cis_seed(root));
+        for (int i = 0; i < N; i++) {
+            ASSERT(snprintf(path, sizeof(path), "tools/slice/f%02d.c", i) > 0);
+            ASSERT(cis_write(root, path, "int sample(void) { return 0; }\n"));
+            char full[512];
+            ASSERT((size_t)snprintf(full, sizeof(full), "%s/%s", root, path) < sizeof(full));
+            ASSERT((size_t)snprintf(alias[i], sizeof(alias[i]), "%s/alias%d.c", parent, i) < sizeof(alias[i]));
+            ASSERT(link(full, alias[i]) == 0);
+        }
+        codeindex_test_set_dep_par_min(4);
+        ci = codeindex_open(root);
+        ASSERT(ci != NULL && cis_prime_hit(ci));
+        for (int fallback = 0; fallback < 2; fallback++) {
+            codeindex_test_force_dep_thread_create_failure(fallback != 0);
+            for (int i = 0; i < N; i++) {
+                ASSERT(cis_alias_seen(ci, alias[i]));
+                ASSERT(codeindex_rebuild(ci));
+                ASSERT(cis_prime_hit(ci));
+            }
+        }
+        PASS();
+    } _test_next:;
+    codeindex_test_force_dep_thread_create_failure(false);
+    codeindex_test_set_dep_par_min(0);
+    codeindex_close(ci);
+    if (owned) test_rm_rf_recursive(parent);
+    return failures;
+}
+
 /* Eight depfiles in two build subdirectories with par_min=4: four slices of
  * two, so the parallel re-stat, the per-directory switch and the inline
  * fallback are all reached. Looping over every depfile covers every slice
@@ -1235,6 +1278,7 @@ int test_codeindex_stale(void)
 #endif
     failures += test_cis_memo_epoch_alias_and_replacement();
     failures += test_cis_memo_depfile_cap_overflow_walks();
+    failures += test_cis_memo_parallel_source_slices();
     failures += test_cis_memo_parallel_depfile_slices();
     failures += test_cis_memo_existing_shared_mapping();
 #endif
