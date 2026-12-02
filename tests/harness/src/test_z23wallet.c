@@ -2693,7 +2693,7 @@ static void test_receive_copy_button(struct scene *s, const char *want)
     dispatch(&a, &act);
     CHECK("a queued copy cannot substitute a newly selected address",
           gui_clipboard_get_text(s->win, clip, sizeof(clip)) == 5 && !strcmp(clip, "prior"));
-    uint32_t online_key = zw_structure_key(&a.model, a.screen);
+    uint64_t online_key = zw_structure_key(&a.model, a.screen);
     snprintf(a.model.chain.chain, sizeof(a.model.chain.chain), "ironwood-rel2");
     a.model.have_chain = true;
     dispatch(&a, &act);
