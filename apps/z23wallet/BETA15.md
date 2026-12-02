@@ -4,20 +4,35 @@
 
 Use the Windows beta15 wallet and its matching zclassicd as the reference. The pinned source is [v2.1.2-beta15 at c003d1a](https://github.com/ZClassicCommunity/zclassic/tree/c003d1a77c0b42294e817dc436813f5880a190a4/wallet/src). The main window installs pages, menus and conditional tools at runtime. Include those actions alongside the forms in `mainwindow.ui`.
 
-The table records the scope checked through Z23 revision `f707f419f0`. An open check needs a comparison using disposable wallets. A fixture result covers only the behavior named.
+Windows results below name the Z23 revision tested. Development revisions have their own checks and may still be awaiting release. Open checks need a comparison using disposable wallets.
 
 | Beta15 workflow | C23 evidence and remaining Windows checks |
 | --- | --- |
-| Home and connection | A local beta15 node supplied a real balance through authenticated loopback RPC. Switching between zclassicd and a private Ironwood node restored the selected endpoint. Check a locked wallet, rescanning, disconnect and reconnect, and large-font scrolling. |
+| Home and connection | A local beta15 node supplied a real balance through authenticated loopback RPC. Switching between zclassicd and a private Ironwood node restored the selected endpoint. On development revision `a8b214a7b1`, a hard disconnect hid the old Receive address. When a different beta15 wallet opened on the same port, the QR and clipboard matched the new wallet. Check a locked wallet, rescanning and large-font scrolling. |
 | Receive | For an existing unfunded Sapling address, the C23 clipboard and an independent QR decoder matched all 91 characters returned by beta15. Verify issuance on an empty wallet in a landed build. Compare transparent addresses, Previous and Next address selection, labels and payment requests. |
-| Send | A disposable transparent-to-Sapling payment from the C23 Send view and worker reached beta15 regtest block 102. The recipient amount and fee matched the review. Check each source pool, change, fees, multiple recipients, memos, failed or interrupted sends, and recovery after restart. |
+| Send | On published revision `9d2d3e53e5`, the C23 Send view and worker confirmed all four transparent and Sapling routes on isolated beta15 regtest. See the payment checks below. Compare fee changes, failure handling and wallet behavior during a reorg. |
 | Address book, payment URI and recurring payments | The C23 address-book menu opens from Send. Compare the full address-book page, file import, edits, removal and persistence after restart. Exercise URI input and recurring schedules through review, cancellation and duplicate prevention. |
-| Activity and export | C23 has a transaction table, memo view, reply and transaction details. Compare confirmed, pending, expired and reorged rows against the same node. Verify transaction-file export, contents, ordering and cancellation. |
+| Activity and export | C23 has a transaction table, memo view, reply and transaction details. Compare confirmed, pending, expired and reorged rows against the same node. On development revision `b020e162c2`, native Save As exported 550 synthetic payments to a Unicode filename. Cancelling made zero history reads. Compare the CSV with actual beta15 wallet history. |
 | Wallet backup, restore, key actions and Sapling turnstile | Compare the phrase-coverage report, phrase verification and restore, wallet-file backup, import and export menus, and migration progress with an isolated wallet. Require recovery after restart and the same ownership afterwards. Use disposable fixture material for every key operation. |
 | Settings, node and desktop | Compare the external and embedded daemon modes separately. Cover the hashrate chart, recent blocks and lookup, diagnostics, startup and shutdown, settings save and undo, repair, refresh, update check, About and tray actions. Include first launch and a second launch with saved settings. |
 | Tokens and Names | Beta15 installs these views conditionally. Check each with its index available and unavailable, including the user actions enabled by the indexed daemon. |
 
 Start a comparison with the [wallet build and test commands](README.md). Record the two binary versions, network, initial wallet state, user action, RPC result and visible outcome. For a payment, compare the reviewed amount and fee with the receiving wallet and confirmed transaction. For a wallet change, reopen the same disposable wallet and verify the resulting state.
+
+## Confirmed regtest payments
+
+On Windows, the C23 Send controls and worker at `9d2d3e53e5` submitted each payment to the beta15 daemon with zero peers. The daemon mined one block per payment. Each transaction paid a 0.0001 test ZCL fee.
+
+| Source | Destination | Confirmed amount (test ZCL) | Additional check |
+| --- | --- | ---: | --- |
+| Sapling | Transparent | 1.25 | Declining the disclosure warning and reviewing again produced one payment. |
+| Sapling | Sapling | 0.75 | The recipient recovered the exact UTF-8 memo and padding. |
+| Transparent | Transparent | 0.5 | The recipient received the reviewed amount. |
+| Transparent | Sapling | 0.4999 | Max used the 0.5 source balance and left zero after the fee. |
+
+A separate transaction paid two Sapling recipients 0.12 and 0.23 test ZCL. Both received the same transaction ID and their own byte-for-byte matching memo. The source balance fell from 0.4999 to 0.1498, including one fee.
+
+For interrupted sends, the driver closed the GUI after beta15 returned an operation ID. With the daemon still running, a fresh GUI process reopened the saved operation and **Check again** returned the original transaction ID. The mempool contained exactly that transaction before and after the check. In a second trial, the daemon confirmed the payment and restarted before the GUI reopened. Its operation queue was empty. **Check again** still returned the original confirmed transaction ID and the mempool stayed empty.
 
 ## Ironwood fork testnet
 
