@@ -3933,3 +3933,5 @@ AGENT_IMPACT_RULE("engine/services/src/ironwood_public_recipient.c|engine/servic
 AGENT_IMPACT_RULE("engine/services/src/ironwood_pallas_agreement.c|engine/services/src/ironwood_pallas_agreement.h|engine/services/src/ironwood_public_recipient.c|engine/services/src/ironwood_public_outgoing.c", "ironwood_pallas_agreement transaction_v6_inspect")
 AGENT_IMPACT_RULE("engine/services/src/ironwood_note_derive.c|engine/services/src/ironwood_pallas_agreement.c|engine/services/src/ironwood_pallas_agreement.h|engine/services/include/services/ironwood_public_recipient.h", "ironwood_note_commitment ironwood_pallas_agreement transaction_v6_inspect")
 AGENT_IMPACT_RULE("tools/command/native_lab_check_command.c|tools/command/native_lab_check_command.c.capabilities.def|tests/harness/src/test_lab_check.c", "lab_check")
+
+AGENT_IMPACT_RULE("engine/composition/src/boot_zcode_review_outbox.c|engine/composition/src/boot_zcode_review_outbox.h|tests/harness/src/test_zcode_review_outbox.c", "zcode_review_outbox make_lint_gates")
