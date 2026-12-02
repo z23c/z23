@@ -221,15 +221,6 @@ bool vcs_swarm_announce_root_due(const struct vcs_swarm_engine *engine,
                      (unsigned long long)drop_suppressed_);                 \
     } while (0)
 
-static inline bool vcs_swarm_peer_was_announced(const struct swarm_peer *peer,
-                                                const uint8_t root[32])
-{
-    for (size_t i = 0; i < peer->announced_count; i++)
-        if (memcmp(peer->announced[i], root, 32) == 0)
-            return true;
-    return false;
-}
-
 static inline enum vcs_swarm_fetch_result vcs_swarm_cached_fetch_result(
     const struct vcs_package_store_status *status, uint64_t ceiling)
 {
