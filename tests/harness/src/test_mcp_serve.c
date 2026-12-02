@@ -69,6 +69,19 @@ static bool ms_file_exists(const char *path)
 static const char *ms_child_cwd;
 static const char *ms_child_src;
 
+/* A second MCP server must not keep the first server's stdin open. */
+static bool ms_pipe(int ends[2])
+{
+    if (pipe(ends) != 0)
+        return false;
+    if (fcntl(ends[0], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(ends[1], F_SETFD, FD_CLOEXEC) == 0)
+        return true;
+    close(ends[0]);
+    close(ends[1]);
+    return false;
+}
+
 static pid_t ms_spawn(const char *const args[], const char *home,
                       const char *errfile, int *to_child, int *from_child)
 {
@@ -83,11 +96,17 @@ static pid_t ms_spawn(const char *const args[], const char *home,
                  ms_child_src);
         envp[3] = src_env;
     }
-    if (!realpath(MS_BIN, bin) || pipe(in) != 0 || pipe(out) != 0)
+    if (!realpath(MS_BIN, bin) || !ms_pipe(in))
         return -1;
+    if (!ms_pipe(out)) {
+        close(in[0]); close(in[1]);
+        return -1;
+    }
     pid_t pid = fork();
-    if (pid < 0)
+    if (pid < 0) {
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]);
         return -1;
+    }
     if (pid == 0) {
         int err = open(errfile, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (ms_child_cwd && chdir(ms_child_cwd) != 0)
