@@ -2091,6 +2091,11 @@ cj_update_app_manifest_v2() {
         cj_die "v2 top-level application version edit did not apply"
 }
 
+cj_active_selects_root() {
+    local active="$2/zcode/active/apps/wordcount"
+    cj_on "$1" test -d "$active" &&
+        [ "$(cj_on "$1" readlink "$active")" = "../../installed/$3" ]
+}
 # Both hosts independently install a changed same-name/same-key release,
 # then the native lifecycle restores the exact previous active generation.
 cj_journey_update_rollback() {
@@ -2123,8 +2128,8 @@ cj_journey_update_rollback() {
     [ "$(cj_field data.active_root "$commit_b")" = "$root_v2" ] ||
         cj_die "worker did not activate v2"
     cj_reproduce_package b "$root_v2"
-    [ "$(cj_on a readlink "$DHT_DD_A/zcode/active/apps/wordcount")" = "$DHT_DD_A/zcode/installed/$root_v2" ] &&
-        [ "$(cj_on b readlink "$DHT_DD_B/zcode/active/apps/wordcount")" = "$DHT_DD_B/zcode/installed/$root_v2" ] ||
+    cj_active_selects_root a "$DHT_DD_A" "$root_v2" &&
+        cj_active_selects_root b "$DHT_DD_B" "$root_v2" ||
         cj_die "both hosts must select v2 before either rollback"
     for node in a b; do
         case "$node" in
@@ -2149,7 +2154,7 @@ cj_journey_update_rollback() {
         # Observe the actual active pointer independently, then execute
         # through that selected generation; no use/reproduce after rollback.
         active="$dd/zcode/active/apps/wordcount"
-        [ "$(cj_on "$node" readlink "$active")" = "$dd/zcode/installed/$root_v1" ] ||
+        cj_active_selects_root "$node" "$dd" "$root_v1" ||
             cj_die "node $node active pointer did not restore v1"
         cj_pause_remote_for_local_build "$node"
         out="$(cj_scheduled_on "$node" "$active/bin/wordcount" "$sample")"
