@@ -289,6 +289,13 @@ static void publish_result_change(struct app *a, struct zw_result *r)
         gui_ui_mark_node(a->ui, "a_table");
 }
 
+static void resume_payment_uri(struct app *a)
+{
+    if (!a->uri_requested) return;
+    if (a->model.have_chain) a->uri_bound = true;
+    if (zw_send_uri_ready(&a->model)) open_uri(a);
+}
+
 static void drain_result(struct app *a, struct zw_result *r)
 {
     int64_t before = a->model.chain.blocks;
@@ -308,8 +315,7 @@ static void drain_result(struct app *a, struct zw_result *r)
     }
     update_wallet_freshness(a, kind, current && generation == a->model.generation, ok);
     if (!current || !ok) return;
-    if (a->uri_requested && a->model.have_chain) a->uri_bound = true;
-    if (a->uri_requested && zw_send_uri_ready(&a->model)) open_uri(a);
+    resume_payment_uri(a);
     if (kind == ZW_Q_CREATE_ADDRESS && r->additional_private) page_poll(a);
     if (kind == ZW_Q_ACTIVITY && a->model.act && a->model.act->partial)
         page_poll(a);
