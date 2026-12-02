@@ -16,6 +16,7 @@
 #include "models/block.h"
 #include "models/database.h"
 #include "chain/chain.h"
+#include "chain/chainparams.h"
 #include "core/uint256.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
@@ -344,6 +345,34 @@ static int rcn_phase_unresolved_tip(struct rcn_fixture *f)
     return failures;
 }
 
+static bool rcn_application_reply(const char *state, int height)
+{
+    struct json_value result;
+    bool ok;
+    rcn_call(rpc_getblockchaininfo, &result, &ok);
+    const struct json_value *route = json_get(&result, "ironwood_block_application");
+    bool matches = state ? rcn_str_is(route, state) : route == NULL;
+    bool resolved = json_get(&result, "bestblockhash") != NULL;
+    bool correct = ok && matches && json_get_int(json_get(&result, "blocks")) == height &&
+                   resolved == (height > 0);
+    json_free(&result);
+    return correct;
+}
+
+static int rcn_phase_application(int height)
+{
+    int failures = 0;
+    RCN_CHECK("Release2 reports held", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+              rcn_application_reply("held", height));
+    RCN_CHECK("rehearsal profile reports rehearsal", chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD) &&
+              rcn_application_reply("rehearsal", height));
+    const enum chain_network networks[] = { CHAIN_TESTNET, CHAIN_REGTEST, CHAIN_MAIN };
+    for (size_t i = 0; i < sizeof(networks) / sizeof(networks[0]); ++i) {
+        chain_params_select(networks[i]);
+        RCN_CHECK("ordinary network omits Ironwood application", rcn_application_reply(NULL, height));
+    }
+    return failures;
+}
 int test_rpc_chaininfo_nodb(void);
 int test_rpc_chaininfo_nodb(void)
 {
@@ -359,7 +388,11 @@ int test_rpc_chaininfo_nodb(void)
     if (!dbok) return failures;
     main_state_init(&f.ms);
 
+    rpc_blockchain_set_state(&f.ms, NULL, NULL);
+    reducer_frontier_provable_tip_set(0);
+    failures += rcn_phase_application(0);
     failures += rcn_fixture_build(&f);
+    failures += rcn_phase_application(2);
     failures += rcn_phase_provable_tip(&f);
     failures += rcn_phase_db_held(&f);
     failures += rcn_phase_db_only_hash(&f);

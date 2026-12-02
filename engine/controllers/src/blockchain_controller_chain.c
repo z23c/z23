@@ -32,6 +32,7 @@
 #include "event/event.h"
 #include "jobs/node_pace.h"
 #include "jobs/reducer_frontier.h"
+#include "jobs/utxo_apply_ironwood.h"
 #include "json/json.h"
 #include "net/connman.h"
 #include "primitives/block.h"
@@ -212,6 +213,16 @@ static void gbci_push_ibd(struct json_value *result, struct main_state *ms)
     json_free(&unavail);
 }
 
+static void gbci_push_ironwood_application(struct json_value *result,
+                                           const struct chain_params *params)
+{
+    const struct chain_research_descriptor *profile = chain_research_profile_current();
+    if (!profile) return;
+    enum utxo_ironwood_profile_route route = utxo_ironwood_profile_route(
+        profile, chain_research_profile_get(CHAIN_RESEARCH_IRONWOOD), params);
+    json_push_kv_str(result, "ironwood_block_application",
+                     route == UTXO_IRONWOOD_PROFILE_REHEARSAL ? "rehearsal" : "held");
+}
 bool rpc_getblockchaininfo(const struct json_value *params, bool help,
                                    struct json_value *result)
 {
@@ -227,6 +238,7 @@ bool rpc_getblockchaininfo(const struct json_value *params, bool help,
 
     json_set_object(result);
     json_push_kv_str(result, "chain", cp->strNetworkID);
+    gbci_push_ironwood_application(result, cp);
 
     /* Report the PROVABLE tip (H*), not the sync-window/lookahead active tip:
      * an external getblockchaininfo must never name a height we cannot prove or
