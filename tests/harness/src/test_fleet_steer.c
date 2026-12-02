@@ -1310,6 +1310,99 @@ _test_next:;
     return failures;
 }
 
+static int fmx_t_send_kind_duplicates(void)
+{
+    int failures = 0;
+    struct fmx_call send = {0};
+    struct json_value items, item;
+    json_init(&items); json_init(&item);
+    TEST("steer: duplicate kind is refused in either order without affecting siblings") {
+        char gid[64];
+        fmx_isolate("send_kind_duplicates");
+        ASSERT(fmx_mint("send", gid, sizeof(gid)));
+        long long before = fmx_mail_count();
+        json_set_array(&items);
+        for (size_t i = 0; i < 3; i++) {
+            char ref[32], key[32];
+            snprintf(ref, sizeof(ref), "duplicate-kind-%zu", i);
+            snprintf(key, sizeof(key), "duplicate-key-%zu", i);
+            fmx_item(&item, "field-agent", "inspect fixture", ref, key);
+            if (i == 1) ASSERT(json_push_kv_bool(&item, "kind", false));
+            else ASSERT(json_push_kv_str(&item, "kind", "directive"));
+            if (i == 0) ASSERT(json_push_kv_bool(&item, "kind", false));
+            else ASSERT(json_push_kv_str(&item, "kind", "result"));
+            ASSERT(json_push_back(&items, &item));
+            json_free(&item); json_init(&item);
+        }
+        fmx_item(&item, "field-agent", "inspect fixture", "duplicate-sibling", "duplicate-sibling-key");
+        ASSERT(json_push_back(&items, &item));
+        ASSERT(fmx_send(&send, gid, &items) && fmx_ok(&send));
+        ASSERT_EQ(fmx_int(&send, "accepted"), 1);
+        ASSERT_EQ(fmx_mail_count(), before + 1);
+        const struct json_value *rows = json_get(&send.reply.data, "items");
+        ASSERT_EQ(json_size(rows), 4u);
+        for (size_t i = 0; i < 3; i++) {
+            const struct json_value *row = json_at(rows, i);
+            ASSERT_STR_EQ(json_get_str(json_get(row, "state")), "refused");
+            ASSERT_STR_EQ(json_get_str(json_get(row, "error")), "BAD_INPUT");
+            ASSERT(strstr(json_get_str(json_get(row, "message")), "kind once") != NULL);
+        }
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(rows, 3), "state")), "queued");
+        PASS();
+    }
+_test_next:;
+    json_free(&item); json_free(&items); fmx_end(&send); fmx_restore();
+    return failures;
+}
+
+static int fmx_t_send_kind_shape(void)
+{
+    int failures = 0;
+    struct fmx_call send = {0}, evidence = {0};
+    struct json_value items, item, value;
+    json_init(&items); json_init(&item); json_init(&value);
+    TEST("steer: only an absent kind defaults; invalid siblings never reach mail") {
+        static const char *const invalid[] = {"null", "false", "42", "[]", "{}", "\"\"", "\"unknown\""};
+        char gid[64];
+        fmx_isolate("send_kind_shape");
+        ASSERT(fmx_mint("send", gid, sizeof(gid)));
+        long long before = fmx_mail_count();
+        json_set_array(&items);
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            char ref[32], key[32];
+            snprintf(ref, sizeof(ref), "bad-kind-%zu", i);
+            snprintf(key, sizeof(key), "bad-kind-key-%zu", i);
+            fmx_item(&item, "field-agent", "inspect fixture", ref, key);
+            ASSERT(json_read(&value, invalid[i], strlen(invalid[i])));
+            ASSERT(json_push_kv(&item, "kind", &value) && json_push_back(&items, &item));
+            json_free(&value); json_init(&value);
+            json_free(&item); json_init(&item);
+        }
+        fmx_item(&item, "field-agent", "inspect fixture", "default-kind", "default-kind-key");
+        ASSERT(json_push_back(&items, &item));
+        ASSERT(fmx_send(&send, gid, &items) && fmx_ok(&send));
+        ASSERT_EQ(fmx_int(&send, "accepted"), 1);
+        ASSERT_EQ(fmx_mail_count(), before + 1);
+        const struct json_value *rows = json_get(&send.reply.data, "items");
+        ASSERT_EQ(json_size(rows), 8u);
+        for (size_t i = 0; i < 7; i++) {
+            const struct json_value *row = json_at(rows, i);
+            ASSERT_STR_EQ(json_get_str(json_get(row, "state")), "refused");
+            ASSERT_STR_EQ(json_get_str(json_get(row, "error")), "BAD_INPUT");
+            ASSERT(strstr(json_get_str(json_get(row, "message")), "directive or result") != NULL);
+        }
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(rows, 7), "state")), "queued");
+        fmx_evidence(&evidence, NULL, "mail", "default-kind");
+        ASSERT(fmx_run(&evidence, zcl_native_handle_fleet_steer_evidence) && fmx_ok(&evidence));
+        ASSERT_STR_EQ(json_get_str(json_get(fmx_get(&evidence, "object"), "kind")), "directive");
+        PASS();
+    }
+_test_next:;
+    json_free(&value); json_free(&item); json_free(&items);
+    fmx_end(&evidence); fmx_end(&send); fmx_restore();
+    return failures;
+}
+
 static int fmx_t_brief_changes(void)
 {
     int failures = 0;
@@ -14195,6 +14288,8 @@ int test_fleet_steer(void)
     failures += fmx_t_observation_tail();
     failures += fmx_t_mailbox_access();
     failures += fmx_t_send_flow();
+    failures += fmx_t_send_kind_shape();
+    failures += fmx_t_send_kind_duplicates();
     failures += fmx_t_send_refusal_guidance(false);
     failures += fmx_t_send_refusal_guidance(true);
     failures += fmx_t_brief_changes();

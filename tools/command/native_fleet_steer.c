@@ -8055,6 +8055,20 @@ static const char *fmc_item_str(const struct json_value *it, const char *k)
     return json_get_str(v);
 }
 
+/* A repeated kind is ambiguous even when the first value is valid. */
+static bool fmc_item_kind(const struct json_value *it, const char **kind)
+{
+    bool seen = false;
+    *kind = "directive";
+    for (size_t i = 0; i < json_size(it); i++) {
+        if (strcmp(it->keys[i], "kind")) continue;
+        if (seen) return false;
+        seen = true;
+        *kind = json_get_str(&it->children[i]);
+    }
+    return !strcmp(*kind, "directive") || !strcmp(*kind, "result");
+}
+
 /* `error` always receives the code the caller should report, so a refusal
  * names which field was wrong instead of collapsing to one opaque code. */
 static bool fmc_item_shape_ok(const struct fmc_item_fields *f,
@@ -8088,11 +8102,13 @@ static bool fmc_item_shape_ok(const struct fmc_item_fields *f,
 static bool fmc_send_item_fields(const struct json_value *it,
                                  const char *from,
                                  struct fmc_item_fields *f,
-                                 const char **error)
+                                 const char **error, const char **message)
 {
     const char *ref;
     if (error)
         *error = "BAD_INPUT";
+    if (message)
+        *message = NULL;
     if (!it || it->type != JSON_OBJ || !f)
         return false;
     f->to = fmc_item_str(it, "to");
@@ -8105,11 +8121,10 @@ static bool fmc_send_item_fields(const struct json_value *it,
     f->ref = ref ? ref : "";
     /* A remote agent answers its directive with a `result` under the same
      * ref; this surface is the only path some agents have. Closed set. */
-    f->kind = fmc_item_str(it, "kind");
-    if (!f->kind)
-        f->kind = "directive";
-    if (strcmp(f->kind, "directive") != 0 && strcmp(f->kind, "result") != 0)
+    if (!fmc_item_kind(it, &f->kind)) {
+        if (message) *message = "supply kind once as directive or result; omit it to default to directive";
         return false;
+    }
     return fmc_item_shape_ok(f, from, error);
 }
 
@@ -8510,10 +8525,10 @@ static bool fmc_send_preflight(const struct json_value *it,
     struct fmc_send_reconcile *c, struct fmc_item_fields *f,
     const struct fmc_sender *sender)
 {
-    const char *error = "BAD_INPUT";
-    if (!fmc_send_item_fields(it, c->from, f, &error)) {
+    const char *error = "BAD_INPUT", *message = NULL;
+    if (!fmc_send_item_fields(it, c->from, f, &error, &message)) {
         const char *to = it && it->type == JSON_OBJ ? fmc_item_str(it, "to") : NULL;
-        fmc_send_item_refused(c->items, c->index, to, error);
+        fmc_send_item_refused_message(c->items, c->index, to, error, message);
         return false;
     }
     if (c->disposition && (!fmc_disposition_authorized(c->disposition, f, c->from, c->grant) ||
