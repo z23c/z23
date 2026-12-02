@@ -35,7 +35,7 @@ Preserve historical Sapling anchors when rehearsing the fork. Between heights 3,
 
 The Windows evidence packet has CAS root `9a7393f011457eb4921a517ac97e31f6e9b2a63f5e5621939177b45a6530f058`, file SHA-256 `cc6634e7702e21041dc0d9565903bf3536a872021145e73ec3e24f8fe885ed68`, and size 3,119 bytes. Use the signed offer to identify its provider. [Fleet bundle retrieval](../agent/FLEET_BOARD.md#hand-a-commit-over-onion)
 
-A second operator reproduced both full nullifier-set digests, commitment counts and serialized frontiers from its mainnet node. Its imported baseline metadata recorded height 3,176,324, while the recorded best block matched height 3,176,325. The comparison used active-chain block hashes to identify both observations. The separate operator packet has CAS root `250015e485732289717f147ea452d1aaf315349ffcca4112ba1a19a1b6ebd21d`, file SHA-256 `920ec3886a81d23069c250e08d02dbab57b7f850372da1589ba39f98978fe34f`, and size 6,597 bytes.
+A verifier on a second host reproduced both full nullifier-set digests, commitment counts and serialized frontiers from its mainnet node. Its imported baseline metadata recorded height 3,176,324, while the recorded best block matched height 3,176,325. The comparison used active-chain block hashes to identify both observations. The evidence packet from the second host has CAS root `250015e485732289717f147ea452d1aaf315349ffcca4112ba1a19a1b6ebd21d`, file SHA-256 `920ec3886a81d23069c250e08d02dbab57b7f850372da1589ba39f98978fe34f`, and size 6,597 bytes.
 
 ## Private Release2 qualification on 2026-11-29
 
