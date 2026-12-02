@@ -566,6 +566,7 @@ void zw_send_show_failure(struct zw_send *s, struct gui_ui *ui)
 static void sent_card(struct zw_send *s, const struct zw_model *m, const char *txid)
 {
     s->card = true;
+    s->card_mainnet = !strcmp(s->pend.chain, "main");
     snprintf(s->card_txid, sizeof(s->card_txid), "%s", zw_txid_ok(txid) ? txid : "");
     if (local_net(m)) {
         snprintf(s->card_title, sizeof(s->card_title), "Transaction created");
@@ -722,9 +723,18 @@ bool zw_send_close_requested(struct zw_send *s, const struct zw_send_env *env)
 
 /* ---- explorer link ---- */
 
+bool zw_send_card_explorer(const struct zw_send *s, const struct zw_model *m)
+{
+    return s && s->card && s->card_mainnet && zw_mainnet_explorer(m);
+}
+
 static void open_explorer(const struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
 {
     char url[160];
+    if (!zw_send_card_explorer(s, env->m)) {
+        say(out, "No block explorer is available for this transaction.", 3000);
+        return;
+    }
     if (!zw_txid_ok(s->card_txid)) { say(out, "There is no transaction id to look up.", 3000); return; }
     snprintf(url, sizeof(url), "https://explorer.zcl.zelcore.io/tx/%s", s->card_txid);
 #if defined(_WIN32)

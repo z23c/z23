@@ -160,7 +160,7 @@ static void fee_and_buttons(struct gui_tree *t, const struct zw_send_view *v)
     gui_end(t);
 }
 
-static void sent_card(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
+static void sent_card(struct gui_tree *t, const struct zw_send *s)
 {
     gui_box(t, "s_card", GUI_COL, GS_CARD);
     gui_attr(t, GUI_A_PAD, 12);
@@ -173,7 +173,7 @@ static void sent_card(struct gui_tree *t, const struct zw_send *s, const struct 
     gui_button(t, "s_card_copy", GS_BUTTON_SECONDARY, "Copy txid", "send.card.copy");
     gui_attr(t, GUI_A_H, 32);
     if (!s->card_txid[0]) gui_flag(t, GUI_F_DISABLED); /* only a 64-hex txid is ever kept */
-    if (!m->testnet) { /* there is no testnet explorer */
+    if (s->view.card_explorer) {
         gui_button(t, "s_card_view", GS_BUTTON_SECONDARY, "View on explorer", "send.card.explorer");
         gui_attr(t, GUI_A_H, 32);
         if (!s->card_txid[0]) gui_flag(t, GUI_F_DISABLED);
@@ -460,7 +460,7 @@ void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw
         gui_text(t, "s_other", GS_WARN_TEXT, v->other);
         gui_flag(t, GUI_F_WRAP);
     }
-    if (v->card) sent_card(t, s, m);
+    if (v->card) sent_card(t, s);
     if (m->requested == ZW_PROFILE_RELEASE2) {
         gui_text(t, "s_read_only", GS_BODY, "Sending is unavailable on the read-only Ironwood testnet connection.");
         gui_flag(t, GUI_F_WRAP);

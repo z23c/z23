@@ -309,7 +309,7 @@ static void act_copy(struct zw_act_effect *fx, const char *text, const char *msg
 
 static void act_explorer(const struct zw_model *m, const struct zw_tx *t, struct zw_act_effect *fx)
 {
-    if (!m->have_chain || strcmp(m->chain.chain, "main")) {
+    if (!zw_mainnet_explorer(m)) {
         snprintf(fx->msg, sizeof(fx->msg), "No block explorer is available for this network.");
         return;
     }

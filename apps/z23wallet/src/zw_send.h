@@ -194,7 +194,7 @@ enum zw_send_dlg { ZW_DLG_NONE, ZW_DLG_ERROR, ZW_DLG_INFO, ZW_DLG_SYNC_GATE, ZW_
  * zw_send_sync. It is plain data: its bytes are the page's structure key. */
 struct zw_send_view {
     char badge[160], from_label[160], avail[128], totals[160], fee[24];
-    uint8_t badge_style, nrcpt, max_on, from_open, can_add, card, connected;
+    uint8_t badge_style, nrcpt, max_on, from_open, can_add, card, connected, card_explorer;
     uint8_t addr_state[ZW_SEND_RCPT_MAX], amt_state[ZW_SEND_RCPT_MAX], memo_on[ZW_SEND_RCPT_MAX];
     uint8_t memo_dropped[ZW_SEND_RCPT_MAX]; /* a memo typed for a z-address, now under a t-address */
     char memo_preview[ZW_SEND_RCPT_MAX][160];
@@ -241,7 +241,7 @@ struct zw_send {
     size_t sent_shown;
     char other_note[400];         /* zw_send_other_records of the bound node's folder */
     char held_note[300];          /* the node changed while a payment was being sent: the binding waits */
-    bool card;
+    bool card, card_mainnet;
     char card_title[64], card_text[96], card_info[320], card_txid[80];
     char from_addr[ZW_FROM_ITEMS][100];
     struct zw_send_view view;
@@ -337,6 +337,7 @@ enum zw_shield_choice zw_send_home_shield(struct zw_send *s, const struct zw_sen
 void zw_send_clear_form(struct zw_send *s, struct gui_ui *ui);
 bool zw_send_activity_reply(struct zw_send *s, const struct zw_send_env *env);
 uint32_t zw_send_structure_key(const struct zw_send *s);
+bool zw_send_card_explorer(const struct zw_send *s, const struct zw_model *m);
 void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw_send *s);
 /* Test hooks: the plan the page would confirm, and the dialog shown. */
 const struct zw_send_plan *zw_send_form(const struct zw_send *s);

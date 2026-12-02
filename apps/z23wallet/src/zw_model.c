@@ -285,6 +285,11 @@ const char *zw_ironwood_network_name(const struct zw_model *m)
     return NULL;
 }
 
+bool zw_mainnet_explorer(const struct zw_model *m)
+{
+    return m->requested != ZW_PROFILE_RELEASE2 && m->have_chain && !strcmp(m->chain.chain, "main");
+}
+
 bool zw_test_coin_units(const struct zw_model *m)
 {
     /* Legacy getinfo.testnet is false for main and regtest, true for test. */

@@ -319,6 +319,7 @@ static void make_view(struct zw_send *s, const struct zw_model *m, struct gui_ui
 {
     struct zw_send_view *v = &s->view;
     memset(v, 0, sizeof(*v));
+    v->card_explorer = zw_send_card_explorer(s, m);
     snprintf(v->unit, sizeof(v->unit), "%s", zw_test_coin_units(m) ? "ZCT" : "ZCL");
     enum gui_style bs;
     snprintf(v->badge, sizeof(v->badge), "%s", zw_send_badge(&s->form, &bs));

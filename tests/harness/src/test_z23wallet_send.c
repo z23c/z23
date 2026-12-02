@@ -871,6 +871,28 @@ static void page_confirm(struct page *p)
 }
 
 /* De-shield acknowledgement, one send however often it is confirmed, the card. */
+static void page_explorer_network(struct page *p)
+{
+    struct zw_model *m = &p->n.m;
+    CHECK("a mainnet payment card exposes the mainnet explorer", has_node(p, "s_card_view"));
+    uint32_t main_key = zw_send_structure_key(p->s);
+    snprintf(m->chain.chain, sizeof(m->chain.chain), "ironwood-rel2");
+    m->testnet = false; /* An ordinary connection can report the private chain. */
+    page_frame(p, NULL);
+    CHECK("the reported Ironwood chain removes the explorer even on an ordinary connection",
+          !has_node(p, "s_card_view") && main_key != zw_send_structure_key(p->s));
+    p->s->card_txid[0] = 0; /* A regression must never launch a browser during the fixture. */
+    struct zw_send_out out;
+    zw_send_action(p->s, &p->env, "send.card.explorer", &out);
+    CHECK("a stale explorer action is refused at dispatch",
+          !strcmp(out.msg, "No block explorer is available for this transaction."));
+    snprintf(m->chain.chain, sizeof(m->chain.chain), "main");
+    p->s->card_mainnet = false;
+    page_frame(p, NULL);
+    CHECK("returning to mainnet cannot expose the explorer for another network's payment",
+          !has_node(p, "s_card_view"));
+}
+
 static void page_send(struct page *p)
 {
     act(p, "send.review", NULL);
@@ -1592,6 +1614,7 @@ static void sv_page_flow(void)
     page_review(&p);
     page_confirm(&p);
     page_send(&p);
+    page_explorer_network(&p);
     page_down(&p);
 }
 

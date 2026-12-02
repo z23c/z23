@@ -346,6 +346,7 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r);
 void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s);
 uint32_t zw_backoff_s(int fail_count);
 bool zw_test_coin_units(const struct zw_model *m);
+bool zw_mainnet_explorer(const struct zw_model *m);
 bool zw_home_send_limit_visible(const struct zw_model *m);
 bool zw_ironwood_chain(const struct zw_model *m);
 /* Display and Sapling availability on reported research networks. */
