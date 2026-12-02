@@ -131,6 +131,26 @@ static const char *proof_execution_state(const struct zcl_dev_proof_status *stat
     return "unknown";
 }
 
+static void proof_emit_failure_identity(struct zcl_command_reply *reply,
+    const struct zcl_dev_proof_status *status)
+{
+    const struct zcl_dev_proof_failure_identity *id = &status->failure_identity;
+    if (status->state != ZCL_DEV_PROOF_STATE_FAILED || !id->valid) return;
+    struct json_value object = {0};
+    json_set_object(&object);
+    bool ok = json_push_kv_str(&object, "canonical_root", id->canonical_root) &&
+        json_push_kv_str(&object, "attempt", id->attempt) &&
+        json_push_kv_str(&object, "request_sha3", id->request_sha3) &&
+        json_push_kv_str(&object, "archive_sha3", id->archive_sha3) &&
+        json_push_kv_bool(&object, "request_time_bound", id->request_source.present) &&
+        json_push_kv_str(&object, "binding_note", id->request_source.present
+            ? "v2 request records source roots; repair-packet still requires signed publication inputs"
+            : "v1 request is unbound; it cannot supply a v2 repair packet");
+    /* Status projects the native validated archive, not repair admission. */
+    if (ok) (void)json_push_kv(&reply->data, "failure_identity", &object);
+    json_free(&object);
+}
+
 static void proof_emit_status(struct zcl_command_reply *reply,
                               const struct zcl_dev_proof_status *status,
                               bool add_wait_next)
@@ -176,6 +196,7 @@ static void proof_emit_status(struct zcl_command_reply *reply,
     }
     (void)json_push_kv_bool(&reply->data, "receipt_reused",
                             status->receipt_reused);
+    proof_emit_failure_identity(reply, status);
     if (add_wait_next) proof_emit_next(reply, status);
 }
 

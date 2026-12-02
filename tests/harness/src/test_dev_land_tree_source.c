@@ -9,6 +9,7 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_proof_command.h"
 
 #if !defined(_WIN32)
 
@@ -1295,6 +1296,48 @@ static bool dlx_failed_source_identity(struct dlx_source_binding_state *st,
     return true;
 }
 
+static bool dlx_status_failure_fields(const struct json_value *data,
+    const struct zcl_dev_proof_failure_identity *expected)
+{
+    const struct json_value *identity = json_get(data, "failure_identity");
+    if (!expected) return identity == NULL;
+    const char *keys[] = {"canonical_root", "attempt", "request_sha3", "archive_sha3"};
+    const char *values[] = {expected->canonical_root, expected->attempt,
+        expected->request_sha3, expected->archive_sha3};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const char *text = json_get_str(json_get(identity, keys[i]));
+        if (!text || strcmp(text, values[i])) return false;
+    }
+    const char *note = json_get_str(json_get(identity, "binding_note"));
+    return json_get(identity, "request_time_bound") &&
+        json_get_bool(json_get(identity, "request_time_bound")) == expected->request_source.present &&
+        note && strstr(note, expected->request_source.present ? "signed publication inputs" : "v1 request is unbound");
+}
+
+static bool dlx_status_failure_command(struct dlx_source_binding_state *st, const char *base,
+    const struct zcl_dev_proof_failure_identity *expected, const char *next)
+{
+    struct dlx_call call;
+    dlx_begin(&call, NULL);
+    struct zcl_dev_proof_status status = {0};
+    /* The harness is not a dev binary. Exercise the same native reader and
+     * projection as proof.status; real CLI qualification covers dispatch. */
+    bool read = zcl_dev_proof_status_read(st->rig.clone, st->rig.tip, base, &status);
+    if (read) zcl_dev_proof_status_conclude(&call.reply, &status);
+    bool ok = read && dlx_status_failure_fields(&call.reply.data, expected) &&
+        call.reply.next_count == 1 && !strcmp(call.reply.next[0].command, next);
+    if (!ok) {
+        char data[8192];
+        size_t size = json_write(&call.reply.data, data, sizeof(data));
+        printf("[proof.status code=%s next_count=%zu next=%s expected=%s data=%.*s] ",
+            call.reply.error.code, call.reply.next_count,
+            call.reply.next_count ? call.reply.next[0].command : "none", next,
+            size < sizeof(data) ? (int)size : 0, data);
+    }
+    dlx_end(&call);
+    return ok;
+}
+
 static bool dlx_failed_source_data(const struct zcl_command_reply *reply,
     const struct zcl_dev_proof_failure_identity *expected)
 {
@@ -1819,7 +1862,8 @@ static bool dlx_repair_packet_settle(struct dlx_source_binding_state *st, const 
     char attempt[4096];
     return zcl_dev_proof_test_claim_request(st->rig.clone, st->rig.tip, base, attempt, sizeof(attempt)) &&
         zcl_dev_proof_test_failure_attempt_settle(st->rig.clone, st->rig.tip, base, attempt, reason) &&
-        dlx_failed_source_identity(st, base, identity);
+        dlx_failed_source_identity(st, base, identity) &&
+        dlx_status_failure_command(st, base, identity, "dev.proof.retry");
 }
 
 static bool dlx_repair_packet_equal_tree(struct dlx_source_binding_state *st,
@@ -1885,6 +1929,7 @@ static bool dlx_repair_packet_binding(struct dlx_source_binding_state *st)
     char base[80]; uint8_t task[32], source[32];
     if (!dlx_source_publication_fixture(st, &intent, base) ||
         !dlx_source_pair_bind(st, &intent, base, 0, task, source) ||
+        !dlx_status_failure_command(st, base, NULL, "dev.proof.wait") ||
         !dlx_enqueue_source_command(st, &intent, base, false, false, true) ||
         !dlx_repair_packet_settle(st, base,
             "proof_test_failed\ntest test_dev_proof_failure_source: isolated diagnostic", &first)) return false;
@@ -1916,7 +1961,8 @@ static bool dlx_repair_packet_legacy(struct dlx_source_binding_state *st)
     (void)snprintf(archive, sizeof(archive), "%s/.cache/zcl-dev-proof/attempts/%s/logs/failure.txt",
         st->rig.clone, identity.attempt);
     return dlx_write(archive, "legacy unbound diagnostic\n") && chmod(archive, 0600) == 0 &&
-        dlx_repair_packet_command(st, &intent, base, &identity, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false);
+        dlx_repair_packet_command(st, &intent, base, &identity, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false) &&
+        dlx_status_failure_command(st, base, NULL, "dev.proof.retry");
 }
 
 static bool dlx_proof_v2_oid_grammar(void)
