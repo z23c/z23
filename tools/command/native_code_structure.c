@@ -839,6 +839,50 @@ static int code_limit(const struct zcl_command_request *request, int def, int ma
 }
 
 /* ── code.refs ──────────────────────────────────────────────────────────── */
+static bool code_refs_append(struct json_value *rows, struct json_value *lines,
+                             const struct ci_ref *ref)
+{
+    struct json_value row = {0}, text = {0};
+    json_set_object(&row);
+    char location[300];
+    (void)snprintf(location, sizeof(location), "%s:%d", ref->ref_file, ref->ref_line);
+    json_set_str(&text, location);
+    bool ok = text.type == JSON_STR &&
+        json_push_kv_str(&row, "file", ref->ref_file) &&
+        json_push_kv_int(&row, "line", ref->ref_line) &&
+        (!ref->enclosing[0] || json_push_kv_str(&row, "enclosing", ref->enclosing)) &&
+        json_push_back(rows, &row) && json_push_back(lines, &text);
+    json_free(&row);
+    json_free(&text);
+    return ok;
+}
+
+static bool code_refs_page(struct json_value *data, const char *name,
+                           const struct ci_ref *refs, int count, int found, int limit)
+{
+    struct json_value rows = {0}, lines = {0};
+    json_set_array(&rows);
+    json_set_array(&lines);
+    bool ok = true;
+    for (int i = 0; i < count && ok; i++)
+        ok = code_refs_append(&rows, &lines, &refs[i]);
+    bool budget_cut = count < found && count < limit;
+    char summary[160];
+    const char *suffix = budget_cut ? " (response byte budget reached)" :
+                         count < found ? " (more not shown; raise --limit)" : "";
+    (void)snprintf(summary, sizeof(summary), "%d reference(s) to %s%s", count, name, suffix);
+    json_set_object(data);
+    ok = ok && json_push_kv_str(data, "name", name) &&
+        json_push_kv(data, "refs", &rows) && json_push_kv(data, "lines", &lines) &&
+        json_push_kv_int(data, "count", count) && json_push_kv_int(data, "limit", limit) &&
+        json_push_kv_bool(data, "truncated", count < found) &&
+        (!budget_cut || json_push_kv_bool(data, "truncated_by_budget", true)) &&
+        json_push_kv_str(data, "summary", summary);
+    json_free(&rows);
+    json_free(&lines);
+    return ok;
+}
+
 void zcl_native_handle_code_refs(const struct zcl_command_request *request,
                                  struct zcl_command_reply *reply)
 {
@@ -855,40 +899,36 @@ void zcl_native_handle_code_refs(const struct zcl_command_request *request,
     if (!ci) return;
 
     /* Fetch one extra to detect (and report) overflow past the cap. */
-    static struct ci_ref refs[CODE_REFS_MAX + 1];
     int want = limit + 1;
-    if (want > CODE_REFS_MAX + 1) want = CODE_REFS_MAX + 1;
-    int nr = codeindex_refs(ci, name, refs, want);
-    if (nr < 0) nr = 0;
-    bool truncated = nr > limit;
-    if (truncated) nr = limit;
-
-    struct json_value arr, lines;
-    json_init(&arr);   json_set_array(&arr);
-    json_init(&lines); json_set_array(&lines);
-    for (int i = 0; i < nr; i++) {
-        struct json_value o;
-        json_init(&o); json_set_object(&o);
-        (void)json_push_kv_str(&o, "file", refs[i].ref_file);
-        (void)json_push_kv_int(&o, "line", refs[i].ref_line);
-        code_push_obj(&arr, &o);
-        char l[300];
-        (void)snprintf(l, sizeof(l), "%s:%d", refs[i].ref_file, refs[i].ref_line);
-        code_push_line(&lines, l);
+    struct ci_ref *refs = zcl_reply_alloc(reply, (size_t)want * sizeof(*refs), "code.refs");
+    if (!refs) {
+        codeindex_close(ci);
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                               "OUT_OF_MEMORY", "allocate", true, false,
+                               "could not allocate reference rows", "code.refs");
+        return;
     }
-
-    (void)json_push_kv_str(&reply->data, "name", name);
-    (void)json_push_kv(&reply->data, "refs", &arr);
-    (void)json_push_kv(&reply->data, "lines", &lines);
-    (void)json_push_kv_int(&reply->data, "count", nr);
-    (void)json_push_kv_int(&reply->data, "limit", limit);
-    (void)json_push_kv_bool(&reply->data, "truncated", truncated);
-    char summary[160];
-    (void)snprintf(summary, sizeof(summary), "%d reference(s) to %s%s", nr, name,
-                   truncated ? " (more not shown; raise --limit)" : "");
-    (void)json_push_kv_str(&reply->data, "summary", summary);
-
-    json_free(&arr); json_free(&lines);
+    int nr = codeindex_refs(ci, name, refs, want);
+    if (nr < 0) {
+        codeindex_close(ci);
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+                               "REFERENCE_QUERY_FAILED", "query", true, false,
+                               "could not read references from the code index", "code.refs");
+        return;
+    }
+    /* Prefer the full page. At most CODE_REFS_MAX rows can require fitting
+     * to the envelope, including JSON escaping and the legacy lines array. */
+    size_t budget = request->success_data_budget_provided ?
+        request->success_data_budget : ZCL_COMMAND_LIST_BUDGET;
+    for (int count = nr < limit ? nr : limit; count >= 0; count--) {
+        if (!code_refs_page(&reply->data, name, refs, count, nr, limit)) {
+            zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+                                   "OUT_OF_MEMORY", "serialize", true, false,
+                                   "could not serialize the reference page", "code.refs");
+            break;
+        }
+        if (json_write(&reply->data, NULL, 0) <= budget) break;
+    }
     codeindex_close(ci);
 }
 

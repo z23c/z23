@@ -299,6 +299,8 @@ static int case_no_checkout(const char *home)
         ASSERT(has(&m, "NO_CHECKOUT"));
         ASSERT(ms_tool(&m, 7, "z23_code", "{\"sub\":\"body\",\"input\":{\"name\":\"answer\"}}"));
         ASSERT(has(&m, "NO_CHECKOUT"));
+        ASSERT(ms_tool(&m, 8, "z23_code", "{\"sub\":\"refs\",\"input\":{\"name\":\"answer\"}}"));
+        ASSERT(has(&m, "NO_CHECKOUT"));
         ASSERT(ms_finish(&m) == 0);
     } TEST_END
     return failures;
@@ -960,6 +962,44 @@ static int case_select(struct ms *m)
     return failures;
 }
 
+static bool ms_board_body(struct ms *m, struct json_value *body);
+
+static bool ms_write_long_refs(const char *dir)
+{
+    char file[143], caller[121], source[2048];
+    memset(file, 'p', 140);
+    memcpy(file + 140, ".c", 3);
+    memset(caller, 'q', 120);
+    caller[120] = '\0';
+    int n = snprintf(source, sizeof(source),
+        "int budget_target(int x)\n{\n    return x;\n}\nint %s(int x)\n{\n", caller);
+    if (n < 0 || (size_t)n >= sizeof(source)) return false;
+    const char call[] = "    x = budget_target(x);\n";
+    for (int i = 0; i < 20; i++) {
+        memcpy(source + n, call, sizeof(call) - 1);
+        n += (int)sizeof(call) - 1;
+    }
+    memcpy(source + n, "    return x;\n}\n", sizeof("    return x;\n}\n"));
+    return ms_write_page(dir, file, source);
+}
+
+static bool ms_check_long_refs(struct ms *m)
+{
+    if (!ms_tool(m, 30, "z23_code", "{\"sub\":\"refs\",\"input\":{\"name\":\"budget_target\",\"limit\":20}}"))
+        return false;
+    struct json_value body;
+    bool ok = ms_board_body(m, &body);
+    const struct json_value *data = json_get(&body, "data");
+    size_t count = json_size(json_get(data, "refs"));
+    ok = ok && count > 0 && count < 20 && count == json_size(json_get(data, "lines")) &&
+        json_get_int(json_get(data, "count")) == (int)count &&
+        json_get_int(json_get(data, "limit")) == 20 &&
+        json_get_bool(json_get(data, "truncated_by_budget")) &&
+        json_get_bool(json_get(data, "truncated"));
+    json_free(&body);
+    return ok;
+}
+
 static int case_code(struct ms *m, const char *checkout)
 {
     int failures = 0;
@@ -985,14 +1025,23 @@ static int case_code(struct ms *m, const char *checkout)
             "    return x;\n}\n");
         ASSERT(off < sizeof(source));
         ASSERT(ms_write_page(mcp, "mcp_rpc.c", source));
+        ASSERT(ms_write_page(mcp, "caller.c",
+            "int first_caller(int n)\n{\n    return mcp_rpc_answer(n);\n}\n"
+            "int second_caller(int n)\n{\n    return mcp_rpc_answer(n);\n}\n"));
+        ASSERT(ms_write_long_refs(mcp));
         ASSERT(ms_tool(m, 18, "z23_run", "{\"path\":\"code.map\"}"));
         ASSERT(has(m, "\"isError\":false"));
+        ASSERT(ms_check_long_refs(m));
         ASSERT(ms_tool(m, 27, "z23_code", "{\"sub\":\"find\",\"input\":{\"text\":\"mcp_rpc_answer\",\"limit\":1}}"));
         ASSERT(has(m, "\"isError\":false") && has(m, "mcp_rpc_answer"));
         ASSERT(has(m, "\\\"limit\\\":1"));
         ASSERT(ms_tool(m, 28, "z23_code", "{\"sub\":\"body\",\"input\":{\"name\":\"mcp_rpc_answer\"}}"));
         ASSERT(has(m, "\"isError\":false") && has(m, "mcp_rpc_answer"));
         ASSERT(has(m, "return x;"));
+        ASSERT(ms_tool(m, 29, "z23_code", "{\"sub\":\"refs\",\"input\":{\"name\":\"mcp_rpc_answer\",\"limit\":1}}"));
+        ASSERT(has(m, "\"isError\":false") && has(m, "tools/mcp/caller.c"));
+        ASSERT(has(m, "\\\"enclosing\\\":\\\"first_caller\\\"") && has(m, "\\\"line\\\":3"));
+        ASSERT(has(m, "\\\"truncated\\\":true") && has(m, "\\\"count\\\":1"));
         ASSERT(ms_tool(m, 19, "z23_code",
                        "{\"sub\":\"packet\",\"input\":{\"goal\":\"Compact MCP packet\","
                        "\"symbols\":[\"mcp_rpc_answer\"],"
