@@ -348,9 +348,11 @@ ZCL_COMMAND_READY_READ(
     "Print one function's source",
     "One function's source text from its definition line through its closing "
     "brace, read from the checkout; capped at 16384 bytes and 400 lines, cut at "
-    "a line boundary with truncated=true when either cap fires.", 65536,
-    "code,body,source,function,text,print", "zcl.code_name_input.v1",
-    "zcl.code_body.v1", "name", "name",
+    "a line boundary with truncated=true when either cap fires. Optional file "
+    "and line must be supplied together and select that exact indexed "
+    "definition; a mismatch refuses rather than selecting another body.", 65536,
+    "code,body,source,function,text,print", "zcl.code_body_input.v1",
+    "zcl.code_body.v1", "name,file,line", "name",
     "z23 code body code_limit",
     ZCL_COMMAND_LAYER_CODE, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_PUBLIC, ZCL_COMMAND_LATENCY_FAST,

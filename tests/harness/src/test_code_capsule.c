@@ -905,6 +905,93 @@ static int test_code_capsule_generation(void)
 
 #define CAP_EXACT_FIX "test-tmp/cap_exact_fix"
 
+#define BODY_SELECT_FILE "core/modules/net/src/conditional.c"
+
+static bool code_body_fixture_run(const char *args, struct zcl_command_reply *reply)
+{
+    struct json_value input;
+    json_init(&input);
+    bool ok = json_read(&input, args, strlen(args));
+    struct zcl_command_context ctx = {.source_root = CAP_EXACT_FIX};
+    struct zcl_command_request request = {.input = &input, .context = &ctx};
+    zcl_command_reply_init(reply, "zcl.code_body.v1");
+    if (ok) zcl_native_handle_code_body(&request, reply);
+    json_free(&input);
+    return ok;
+}
+
+static bool code_body_common_fixture(void)
+{
+    for (int i = 0; i < 70; i++) {
+        char path[128];
+        snprintf(path, sizeof(path), "core/modules/net/src/common_%02d.c", i);
+        if (!cap_budget_mk_write(CAP_EXACT_FIX, path,
+                "static int cap_platform(void) { return 0; }\n")) return false;
+    }
+    return true;
+}
+
+static int test_code_body_exact_definition(void)
+{
+    int failures = 0;
+    TEST("code_body: exact selectors distinguish conditional definitions in one file") {
+        test_rm_rf_recursive(CAP_EXACT_FIX);
+        ASSERT(code_body_common_fixture());
+        ASSERT(cap_budget_mk_write(CAP_EXACT_FIX, BODY_SELECT_FILE,
+            "#if defined(_WIN32)\n"
+            "static int cap_platform(void) { return 11; }\n"
+            "#else\n"
+            "static int cap_platform(void) { return 22; }\n"
+            "#endif\n"));
+        static const char *const names[] = {"cap_platform",
+            "fn:static:" BODY_SELECT_FILE ":cap_platform"};
+        for (int i = 0; i < 3; i++) {
+            char args[512];
+            int line = i ? 4 : 2;
+            snprintf(args, sizeof(args), "{\"name\":\"%s\",\"file\":\"%s\",\"line\":%d}",
+                names[i == 2], BODY_SELECT_FILE, line);
+            struct zcl_command_reply reply;
+            ASSERT(code_body_fixture_run(args, &reply));
+            ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+            ASSERT_EQ(json_get_int(json_get(&reply.data, "start_line")), line);
+            ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "file")), BODY_SELECT_FILE);
+            ASSERT(strstr(json_get_str(json_get(&reply.data, "text")), i ? "return 22" : "return 11"));
+            zcl_command_reply_free(&reply);
+        }
+        PASS();
+    } _test_next:;
+    test_rm_rf_recursive(CAP_EXACT_FIX);
+    return failures;
+}
+
+static int test_code_body_selector_refusals(void)
+{
+    int failures = 0;
+    TEST("code_body: partial, malformed and mismatching selectors never fall back") {
+        ASSERT(cap_budget_mk_write(CAP_EXACT_FIX, BODY_SELECT_FILE,
+            "static int cap_platform(void) { return 1; }\n"));
+        static const char *const cases[] = {
+            "{\"name\":\"cap_platform\",\"file\":\"" BODY_SELECT_FILE "\"}",
+            "{\"name\":\"cap_platform\",\"line\":1}",
+            "{\"name\":\"cap_platform\",\"file\":\"" BODY_SELECT_FILE "\",\"line\":0}",
+            "{\"name\":\"cap_platform\",\"file\":\"" BODY_SELECT_FILE "\",\"line\":\"1\"}",
+            "{\"name\":\"cap_platform\",\"file\":\"wrong.c\",\"line\":1}",
+            "{\"name\":\"cap_platform\",\"file\":\"" BODY_SELECT_FILE "\",\"line\":2}",
+            "{\"name\":\"fn:static:wrong.c:cap_platform\",\"file\":\"" BODY_SELECT_FILE "\",\"line\":1}"};
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            struct zcl_command_reply reply;
+            ASSERT(code_body_fixture_run(cases[i], &reply));
+            ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+            ASSERT_STR_EQ(reply.error.code, i < 4 ? "BAD_DEFINITION_SELECTOR" : "DEFINITION_NOT_FOUND");
+            ASSERT(json_get(&reply.data, "text") == NULL);
+            zcl_command_reply_free(&reply);
+        }
+        PASS();
+    } _test_next:;
+    test_rm_rf_recursive(CAP_EXACT_FIX);
+    return failures;
+}
+
 static bool write_cap_exact_fixture(void)
 {
     for (int i = 0; i < 8; i++) {
@@ -1086,6 +1173,8 @@ int test_code_capsule(void)
 {
     int failures = 0;
     failures += test_code_body_small_function();
+    failures += test_code_body_exact_definition();
+    failures += test_code_body_selector_refusals();
     failures += test_code_body_stable_id(
         "fn:static:tools/command/native_code_structure.c:code_limit", "code_limit",
         "tools/command/native_code_structure.c");

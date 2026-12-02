@@ -13,6 +13,7 @@
 #include "command/native_code_priv.h"
 
 #include "codeindex/codeindex.h"
+#include "codeindex/codeindex_docs.h"
 #include "codeindex/codeindex_merkle.h"
 #include "config/command_catalog.h"
 #include "config/command_handler_index.h"
@@ -25,6 +26,7 @@
 #include "util/safe_alloc.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -659,12 +661,66 @@ static void code_body_span_fill(const char *text, size_t len, size_t start,
 
 /* Resolve NAME to its indexed definition, or fail the reply with a typed
  * error: unknown name, declaration-only symbol, or a non-function kind. */
+static bool code_body_selector(const struct zcl_command_request *request,
+                               const char **file, int *line,
+                               struct zcl_command_reply *reply)
+{
+    const struct json_value *f = json_get(request->input, "file");
+    const struct json_value *l = json_get(request->input, "line");
+    *file = NULL; *line = 0;
+    if (!f && !l) return true;
+    const char *path = json_get_str(f);
+    if (!f || !l || !path || !path[0] || strlen(path) > 255 ||
+        l->type != JSON_INT || json_get_int(l) < 1 || json_get_int(l) > INT_MAX) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_INVALID, "BAD_DEFINITION_SELECTOR", "normalize",
+            false, false, "file and positive integer line must be supplied together",
+            "file,line");
+        return false;
+    }
+    *file = path; *line = (int)json_get_int(l);
+    return true;
+}
+
+static bool code_body_id_matches(const char *name, const struct ci_symbol *s)
+{
+    if (!strchr(name, ':')) return true;
+    char canonical[400];
+    return codeindex_symbol_record_id(s, canonical, sizeof(canonical)) >= 0 &&
+        !strcmp(canonical, name);
+}
+
+static bool code_body_exact(struct codeindex *ci, const char *name,
+                            const char *file, int line, struct ci_symbol *s,
+                            struct zcl_command_reply *reply)
+{
+    bool found = false;
+    if (!codeindex_symbol_at(ci, file, line, s, &found)) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+            ZCL_COMMAND_EXIT_FAILED, "DEFINITION_LOOKUP_UNAVAILABLE", "resolve",
+            true, false, "exact definition lookup is unavailable", name);
+        return false;
+    }
+    const char *plain = strrchr(name, ':');
+    plain = plain ? plain + 1 : name;
+    if (found && s->def_line == line && !strcmp(s->def_path, file) &&
+        !strcmp(s->name, plain) && code_body_id_matches(name, s)) return true;
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
+        ZCL_COMMAND_EXIT_INVALID, "DEFINITION_NOT_FOUND", "resolve", false,
+        false, "no indexed definition matches name, file and line", name);
+    return false;
+}
+
 static bool code_body_resolve(struct codeindex *ci, const char *name,
+                              const char *file, int line,
                               struct ci_symbol *s,
                               struct zcl_command_reply *reply)
 {
     bool found = false;
-    if (strchr(name, ':')) {
+    if (file) {
+        if (!code_body_exact(ci, name, file, line, s, reply)) return false;
+        found = true;
+    } else if (strchr(name, ':')) {
         (void)codeindex_symbol_by_id(ci, name, s, &found);
         char canonical[400];
         if (found &&
@@ -759,11 +815,14 @@ void zcl_native_handle_code_body(const struct zcl_command_request *request,
                                "code body requires a symbol name", "");
         return;
     }
+    const char *file;
+    int line;
+    if (!code_body_selector(request, &file, &line, reply)) return;
     struct codeindex *ci = code_open(request, reply);
     if (!ci) return;
 
     struct ci_symbol s;
-    if (code_body_resolve(ci, name, &s, reply))
+    if (code_body_resolve(ci, name, file, line, &s, reply))
         code_body_reply(zcl_native_source_root(request), &s, reply);
     codeindex_close(ci);
 }
