@@ -233,17 +233,26 @@ enum vcs_zcode_hotswap_result vcs_world_epoch_prepare(
     }
     return r;
 }
-bool vcs_world_epoch_publish(struct vcs_world_epoch *e)
+static bool publish_bound(struct vcs_world_epoch *e, const uint8_t *expected)
 {
     if (!e) return false;
     struct vcs_world_snapshot *s = atomic_exchange(&e->ready, NULL);
     if (!s) return false;
-    struct vcs_world_snapshot *expected = s->base;
-    bool ok = atomic_compare_exchange_strong(&e->active, &expected, s);
+    struct vcs_world_snapshot *base = s->base;
+    bool ok = (!expected || !memcmp(expected, s->tuple, 32)) &&
+              atomic_compare_exchange_strong(&e->active, &base, s);
     atomic_fetch_sub(&s->base->readers, 1);
     if (s->rollback && s->rollback != s->base) atomic_fetch_sub(&s->rollback->readers, 1);
     atomic_store(&e->pending, NULL); atomic_store(&s->reserved, false);
     return ok;
+}
+bool vcs_world_epoch_publish(struct vcs_world_epoch *e)
+{
+    return publish_bound(e, NULL);
+}
+bool vcs_world_epoch_publish_expected(struct vcs_world_epoch *e, const uint8_t expected_tuple[32])
+{
+    return expected_tuple && publish_bound(e, expected_tuple);
 }
 void vcs_world_epoch_cancel(struct vcs_world_epoch *e)
 {

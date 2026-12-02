@@ -36,6 +36,12 @@ enum vcs_zcode_hotswap_result vcs_world_epoch_prepare(
     const struct vcs_zcode_shadow_observation *observation,
     const struct vcs_zcode_hotswap_policy *policy, int64_t now);
 bool vcs_world_epoch_publish(struct vcs_world_epoch *epoch);
+/* Atomically consume the prepared candidate and publish only if its tuple
+ * matches the authenticated expected root and its base is still active.
+ * Failure consumes that candidate and leaves the active snapshot unchanged.
+ * The expected bytes must remain valid for the duration of the call. */
+bool vcs_world_epoch_publish_expected(struct vcs_world_epoch *epoch,
+                                      const uint8_t expected_tuple[32]);
 void vcs_world_epoch_cancel(struct vcs_world_epoch *epoch);
 bool vcs_world_epoch_retire(struct vcs_world_epoch *epoch, const char *slot);
 /* BUSY or BAD_INPUT means no health change was published; retry a fault. */

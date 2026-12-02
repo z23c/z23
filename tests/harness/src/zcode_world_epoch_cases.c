@@ -175,4 +175,86 @@ static int zwe_case_rollback(void)
     } TEST_END
     return failures;
 }
-int test_zcode_world_epoch_cases(void) { return zwe_case_rollback(); }
+static bool zwe_oracle(struct vcs_world_epoch *e, const uint64_t *x, const uint64_t *y,
+                       uint8_t root[32])
+{
+    if (vcs_world_epoch_prepare(e, 0, x, y, NULL, NULL, NULL, 0) != VCS_ZCODE_HS_OK ||
+        !vcs_world_epoch_publish(e)) return false;
+    const struct vcs_world_snapshot *s = vcs_world_epoch_acquire(e);
+    if (!s) return false;
+    vcs_world_snapshot_roots(s, NULL, root, NULL);
+    vcs_world_epoch_release(e, s); return true;
+}
+#if defined(__linux__) && defined(ZCL_TESTING)
+struct zwe_publisher { struct vcs_world_epoch *epoch; const uint8_t *root; bool ok; };
+static void *zwe_publish_expected(void *arg)
+{
+    struct zwe_publisher *p = arg;
+    p->ok = vcs_world_epoch_publish_expected(p->epoch, p->root); return NULL;
+}
+static bool zwe_competing_publishers(struct vcs_world_epoch *e, const uint8_t root[32])
+{
+    struct zwe_publisher a = { .epoch = e, .root = root }, b = { .epoch = e, .root = root };
+    pthread_t ta, tb;
+    if (pthread_create(&ta, NULL, zwe_publish_expected, &a)) return false;
+    if (pthread_create(&tb, NULL, zwe_publish_expected, &b)) { pthread_join(ta, NULL); return false; }
+    if (pthread_join(ta, NULL) || pthread_join(tb, NULL)) return false;
+    return a.ok != b.ok;
+}
+#endif
+static int zwe_case_expected(void)
+{
+    int failures = 0;
+    TEST_CASE("world epoch: authenticated prepared tuple and single-winner publication") {
+        const size_t count = VCS_WORLD_EPOCH_PAGES * VCS_WORLD_EPOCH_ITEMS;
+        uint64_t *x = calloc(count, sizeof(*x)), *y = calloc(count, sizeof(*y));
+        ASSERT(x && y);
+        uint8_t asset[32] = {1}, schema[32] = {2};
+        struct vcs_zcode_hotswap_slot_spec spec = { .slot_id = "sim", .max_frame_us = 2000 };
+        spec.abi_root[0] = 3; spec.initial_code_root[0] = 4;
+        struct vcs_zcode_hotswap_world world;
+        ASSERT_EQ(vcs_zcode_hotswap_world_init(&world, asset, schema, &spec, 1), VCS_ZCODE_HS_OK);
+        struct vcs_world_epoch *e = vcs_world_epoch_create(&world, x, y);
+        struct vcs_world_epoch *oracle = vcs_world_epoch_create(&world, x, y);
+        ASSERT(e && oracle);
+        const struct vcs_world_snapshot *old = vcs_world_epoch_acquire(e);
+        uint8_t before[32], expected[32], actual[32], wrong[32];
+        ASSERT(old);
+        vcs_world_snapshot_roots(old, NULL, before, NULL);
+        uint64_t changed[VCS_WORLD_EPOCH_ITEMS] = {1};
+        ASSERT(zwe_oracle(oracle, changed, y, expected));
+        memcpy(wrong, expected, 32); wrong[0] ^= 1;
+        ASSERT_EQ(vcs_world_epoch_prepare(e, 0, changed, y, NULL, NULL, NULL, 0), VCS_ZCODE_HS_OK);
+        vcs_world_epoch_cancel(e);
+        ASSERT(!vcs_world_epoch_publish_expected(e, expected));
+        ASSERT_EQ(vcs_world_epoch_prepare(e, 0, changed, y, NULL, NULL, NULL, 0), VCS_ZCODE_HS_OK);
+        ASSERT(!vcs_world_epoch_publish_expected(e, NULL));
+        ASSERT(!vcs_world_epoch_publish_expected(e, wrong));
+        ASSERT(!vcs_world_epoch_publish_expected(e, expected));
+        const struct vcs_world_snapshot *current = vcs_world_epoch_acquire(e);
+        ASSERT(current); vcs_world_snapshot_roots(current, NULL, actual, NULL);
+        ASSERT(memcmp(actual, before, 32) == 0); vcs_world_epoch_release(e, current);
+        ASSERT_EQ(vcs_world_epoch_prepare(e, 0, changed, y, NULL, NULL, NULL, 0), VCS_ZCODE_HS_OK);
+        ASSERT(vcs_world_epoch_publish_expected(e, expected));
+        changed[0] = 2;
+        ASSERT(zwe_oracle(oracle, changed, y, expected));
+        ASSERT_EQ(vcs_world_epoch_prepare(e, 0, changed, y, NULL, NULL, NULL, 0), VCS_ZCODE_HS_OK);
+        ASSERT_EQ(vcs_world_epoch_health(e, "sim", 0, 1), VCS_ZCODE_HS_NO_ROLLBACK);
+        ASSERT(!vcs_world_epoch_publish_expected(e, expected));
+        ASSERT_EQ(vcs_world_epoch_prepare(e, 0, changed, y, NULL, NULL, NULL, 0), VCS_ZCODE_HS_OK);
+#if defined(__linux__) && defined(ZCL_TESTING)
+        ASSERT(zwe_competing_publishers(e, expected));
+#else
+        ASSERT(vcs_world_epoch_publish_expected(e, expected));
+#endif
+        current = vcs_world_epoch_acquire(e);
+        ASSERT(current && vcs_world_snapshot_verify(current));
+        vcs_world_snapshot_roots(current, NULL, actual, NULL);
+        ASSERT(memcmp(actual, expected, 32) == 0);
+        vcs_world_epoch_release(e, current); vcs_world_epoch_release(e, old);
+        ASSERT(vcs_world_epoch_destroy(e)); ASSERT(vcs_world_epoch_destroy(oracle));
+        free(x); free(y);
+    } TEST_END
+    return failures;
+}
+int test_zcode_world_epoch_cases(void) { return zwe_case_rollback() + zwe_case_expected(); }
