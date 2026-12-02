@@ -13,11 +13,78 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "lint_compiler_argv.h"
 #include "lintc_text.h"
 #include "lintc.h"
 #include "gate_zcc_cache_priv.h"
 
 static const char ap_race_msg[] = "compiled; inputs changed during compilation";
+
+/* Check the compiler itself: relative inputs and outputs, including dependencies,
+ * must be reproducible when the logical working directory is prefix-mapped. */
+static int ap_prefix_map(void)
+{
+    char command[ZC_PATH];
+    const char *cc = env_or("CC", "clang");
+    if (strlen(cc) >= sizeof command) {
+        zc_fail("Apple prefix-map compiler command is too long");
+        return 1;
+    }
+    memcpy(command, cc, strlen(cc) + 1);
+    char *compiler[LINT_CC_MAX_ARGS];
+    size_t count = 0;
+    if (lint_parse_compiler_argv(command, compiler, &count)) {
+        zc_fail("Apple prefix-map compiler command is unsupported");
+        return 1;
+    }
+    static const char src[] = "#include \"probe.h\"\n"
+        "const char *apple_probe_file(void) { return __FILE__; }\n"
+        "int apple_probe_value(void) { return APPLE_PROBE_VALUE; }\n";
+    for (int i = 0; i < 2; i++) {
+        char suffix = i ? 'b' : 'a';
+        if (zc_put(zcf("apple-map.%c/probe.c", suffix), src) ||
+            zc_put(zcf("apple-map.%c/probe.h", suffix), "#define APPLE_PROBE_VALUE 23\n"))
+            return 1;
+    }
+    if (symlink(zcw("apple-map.a"), zcw("apple-map.alias")) != 0)
+        return 1;
+    for (int i = 0; i < 2; i++) {
+        const char *dir = zcw(i ? "apple-map.b" : "apple-map.alias");
+        const char *const env[] = { zcf("PWD=%s", dir), "ZCC_DISABLE=1",
+            "CCACHE_DISABLE=1", "SCCACHE_DISABLE=1", NULL };
+        const char *av[LINT_CC_MAX_ARGS + 11];
+        size_t n = 0;
+        for (size_t j = 0; j < count; j++)
+            av[n++] = compiler[j];
+        av[n++] = "-std=c23";
+        av[n++] = "-g";
+        av[n++] = "-MMD";
+        av[n++] = zcf("-ffile-prefix-map=%s=/zcl", dir);
+        av[n++] = "-c";
+        av[n++] = "probe.c";
+        av[n++] = "-o";
+        av[n++] = "probe.o";
+        av[n++] = "-MF";
+        av[n++] = "probe.d";
+        av[n] = NULL;
+        struct zc_cmd c = { .cwd = dir, .argv = av, .env = env };
+        if (zc_run(&c) != 0) {
+            zc_fail("Apple prefix-map direct compile failed");
+            return 1;
+        }
+        const char *dep = zcw("apple-map.%c/probe.d", i ? 'b' : 'a');
+        zc_want(zc_nonempty(zcw("apple-map.%c/probe.o", i ? 'b' : 'a')),
+                "Apple prefix-map compile produced an empty object");
+        zc_want(zc_nonempty(dep) && lct_file_has(dep, "probe.o:") &&
+                lct_file_has(dep, "probe.c") && lct_file_has(dep, "probe.h"),
+                "Apple prefix-map dependency missing target, source or header");
+    }
+    zc_want(zc_same(zcw("apple-map.a/probe.o"), zcw("apple-map.b/probe.o")),
+            "Apple prefix-map direct objects differ across logical directories");
+    zc_want(zc_same(zcw("apple-map.a/probe.d"), zcw("apple-map.b/probe.d")),
+            "Apple prefix-map direct dependencies differ across logical directories");
+    return 0;
+}
 
 /* A fixture file with an explicit mode (csr_write leaves the mode open). */
 static int ap_file(const char *name, const char *text, mode_t mode)
@@ -366,7 +433,7 @@ int zc_sec_apple(void)
 {
     if (!zc_on("Darwin"))
         return 0;
-    if (ap_backend_main() || ap_race_run(&ap_backend_race_spec) || ap_backend_path() ||
+    if (ap_prefix_map() || ap_backend_main() || ap_race_run(&ap_backend_race_spec) || ap_backend_path() ||
         ap_backend_unknown())
         return 1;
     const char *const av[] = { "cc", "-print-prog-name=as", NULL };
