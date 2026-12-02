@@ -127,8 +127,9 @@ static const struct mcp_tool mcp_tools[] = {
      "Read-only code intelligence over this checkout (needs --checkout). Before editing, call "
      "sub=guide with input {paths:[files you will touch], topic?, budget?}: one "
      "brief of AGENTS.md rules, test groups, wiki lessons and first commands. "
-     "sub is guide, capsule, tests, "
-     "impact or packet (when available); input is that leaf's input. Packet "
+     "sub is guide, capsule, tests, impact, packet, find or body (when available); "
+     "input is that leaf's input: find takes text and optional limit; "
+     "body takes name. Packet "
      "success is reused only while the exact input and source, dependency and "
      "last-test evidence match. Packet "
      "defaults to structured data without the duplicate Markdown field; use "
@@ -136,7 +137,7 @@ static const struct mcp_tool mcp_tools[] = {
      "select "
      "works as in z23_run." MCP_DATA_NOTE,
      "{\"type\":\"object\",\"properties\":{\"sub\":{\"type\":\"string\","
-     "\"enum\":[\"guide\",\"capsule\",\"tests\",\"impact\",\"packet\"]},\"input\":"
+     "\"enum\":[\"guide\",\"capsule\",\"tests\",\"impact\",\"packet\",\"find\",\"body\"]},\"input\":"
      "{\"type\":\"object\"},\"select\":{\"type\":\"array\",\"items\":"
      "{\"type\":\"string\"},\"minItems\":1,\"maxItems\":8},"
      "\"budget_bytes\":{\"type\":\"integer\","
@@ -927,13 +928,13 @@ static bool resolve_target(struct mcp_serve *s, const struct mcp_tool *tool,
     if (tool == &mcp_tools[T_CODE]) {
         const char *sub = arg_str(args, "sub");
         static const char *const allowed[] = {"guide", "capsule", "tests",
-                                              "impact", "packet"};
+                                              "impact", "packet", "find", "body"};
         bool known = false;
-        for (size_t i = 0; sub && i < 5; i++)
+        for (size_t i = 0; sub && i < sizeof(allowed) / sizeof(allowed[0]); i++)
             known = known || strcmp(sub, allowed[i]) == 0;
         if (!known)
             return refuse(why, "CODE_SUBCOMMAND_UNKNOWN",
-                          "sub must be guide, capsule, tests, impact or packet");
+                          "sub must be guide, capsule, tests, impact, packet, find or body");
         snprintf(s->code_path, sizeof(s->code_path), "code.%s", sub);
         path = s->code_path;
     } else {
