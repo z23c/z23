@@ -60,8 +60,8 @@ Z23WALLET_HOT_SRCS := $(GUI_DIR)/src/draw.c $(GUI_DIR)/src/draw_text.c $(GUI_DIR
 Z23WALLET_HOT_OBJS := $(patsubst %.c,$(Z23WALLET_OBJ_DIR)/%.o,$(Z23WALLET_HOT_SRCS))
 Z23WALLET_DARWIN := $(if $(filter Darwin,$(ZCL_HOST_OS)),1,)
 ifeq ($(Z23WALLET_PROFILE),release)
-# Windows cold code uses the compiler's smallest optimization level. Keep
-# the draw, text and paint translation units at their measured hot setting.
+# Windows cold code uses the compiler's smallest optimization level.
+# Keep the raster translation units on their measured speed settings.
 Z23WALLET_OPT := $(if $(ZCL_HOST_WINDOWS),-Oz,-Os)
 $(Z23WALLET_HOT_OBJS): Z23WALLET_OPT := -O3
 Z23WALLET_PROFILE_CFLAGS := -g -ffunction-sections -fno-ident -fstack-protector-strong \
@@ -75,6 +75,12 @@ ifneq ($(ZCL_HOST_WINDOWS),)
 # endbr64 bytes Windows never checks, so it stays off here.
 Z23WALLET_PROFILE_CFLAGS += $(ZCL_LTO_FLAG)
 Z23WALLET_PROFILE_LDFLAGS += $(ZCL_LTO_FLAG) -Wl,--gc-sections -Wl,--dynamicbase -Wl,--high-entropy-va -Wl,--nxcompat
+ifeq ($(ZCL_CC_IS_CLANG),)
+# GCC's single link partition shares more code across this small program.
+# The text rasterizer produces identical glyphs at -O2 without the -O3 expansion.
+$(Z23WALLET_OBJ_DIR)/$(GUI_DIR)/src/draw_text.o: Z23WALLET_OPT := -O2
+Z23WALLET_PROFILE_LDFLAGS += -flto-partition=one
+endif
 else ifneq ($(Z23WALLET_DARWIN),)
 # Apple clang and ld64: PIE and a non-executable stack are the platform
 # default, -fcf-protection does not exist on arm64 and -dead_strip is ld64's

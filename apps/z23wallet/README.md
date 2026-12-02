@@ -196,9 +196,10 @@ The GUI unpacks them once on first use. Their license is in `vendor/typography/L
 
 `make z23-wallet` builds the release profile (`Z23WALLET_PROFILE=dev` keeps the
 old uniform `-O2 -s` link for quick rebuilds; both draw the same pixels). Cold
-code uses `-Oz` on Windows and `-Os` elsewhere. The three raster files that paint every frame (`draw.c`,
-`draw_text.c`, `ui_paint.c`) are `-O3`, because vectorised blending there makes
-a full-page paint about 37% faster. The whole program is link-time optimised with
+code uses `-Oz` on Windows and `-Os` elsewhere. The raster files use `-O3` for
+vectorised painting. On Windows GCC, the Inter text renderer uses `-O2` and the
+linker uses one LTO partition. Both pinned faces retain identical glyph mapping,
+metrics and raster coverage. The whole program is link-time optimised with
 unused sections collected. On a UCRT toolchain the system CRT's C99
 `printf`/`strtod` replace the 64 KB of static mingw copies (amounts are integer
 zatoshi; nothing formats a float). Debug information goes to `z23-wallet.debug`
