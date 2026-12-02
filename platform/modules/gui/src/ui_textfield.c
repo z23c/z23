@@ -115,12 +115,12 @@ static size_t trim_clip(char *clip, size_t cl)
 
 static void do_paste(struct gui_ui *ui, struct gui_node *n, struct gui_input_state *s)
 {
-    char clip[1024], saved[1025];
+    char clip[4104], saved[4104]; /* include lookahead past a 4096-byte payment link */
     size_t cl = ui->win ? gui_clipboard_get_text(ui->win, clip, sizeof(clip)) : 0;
     if (n->ikind == GUI_IN_ADDRESS || n->ikind == GUI_IN_AMOUNT) cl = trim_clip(clip, cl);
     size_t a, b;
     sel_range(s, &a, &b);
-    if (s->len - (b - a) + cl > s->cap || s->len > 1024) {
+    if (s->len - (b - a) + cl > s->cap || s->len >= sizeof(saved)) {
         gui_ui_toast(ui, "That text is too long for this field", 3000);
         return;
     }

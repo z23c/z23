@@ -27,7 +27,10 @@ visible. **Private addresses** returns to the selected Sapling address. Scan the
 the displayed address. Activity lists transactions from the connected
 wallet, including pending and maturing payments. Open a row to inspect its
 details or memo. When a memo includes a reply address, Reply opens an editable
-Send draft. All amounts are
+Send draft. Open **File → Pay zclassic URI** to paste a payment request, or pass one
+as a positional argument to the wallet. A link with an amount opens the usual
+Send review after validation. A link with no amount leaves the recipient editable.
+All amounts are
 integer zatoshi from the RPC boundary on. It sends only from the Send page's
 confirm dialog, never exports keys, never starts or stops a node, and it refuses to start when `ZCL_AGENT_SESSION` is set
 (owner at the keyboard only).

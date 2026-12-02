@@ -6,10 +6,12 @@
 #include <string.h>
 
 #include "zw.h"
+#include "../../z23android/payment_code.h"
 
 const char *zw_args_help(void)
 {
     return "z23-wallet - lightweight Z23 wallet window\n"
+           "  zclassic:<address>  open a payment link for review\n"
            "  --datadir=<dir>     node data folder (holds .cookie)\n"
            "  --rpcport=<n>       node RPC port (default: .rpcport, then 18232)\n"
            "  --node=auto|z23|zclassicd|ironwood-testnet\n"
@@ -112,6 +114,15 @@ static bool parse_one(const char *name, const char *v, struct zw_options *o, cha
     return ok;
 }
 
+static bool take_payment_uri(struct zw_options *o, const char *uri, char *err, size_t cap)
+{
+    if (o->payment_uri || strlen(uri) > ZAPP_PAY_INPUT_MAX) {
+        snprintf(err, cap, "Pass one payment link of at most %d bytes.", ZAPP_PAY_INPUT_MAX);
+        return false;
+    }
+    o->payment_uri = uri;
+    return true;
+}
 bool zw_args_parse(int argc, char **argv, struct zw_options *o, char *err, size_t cap)
 {
     memset(o, 0, sizeof(*o));
@@ -124,6 +135,10 @@ bool zw_args_parse(int argc, char **argv, struct zw_options *o, char *err, size_
         if (!strcmp(a, "--version")) { o->version = true; continue; }
         if (!strcmp(a, "--help") || !strcmp(a, "-h")) { o->help = true; continue; }
         if (!strcmp(a, "--exit-after-shot")) { o->exit_after_shot = true; continue; }
+        if (!strncmp(a, "zclassic:", 9)) {
+            if (!take_payment_uri(o, a, err, cap)) return false;
+            continue;
+        }
         if (strncmp(a, "--", 2) != 0) { snprintf(err, cap, "unexpected argument %s", a); return false; }
         char name[32];
         const char *eq = strchr(a + 2, '=');

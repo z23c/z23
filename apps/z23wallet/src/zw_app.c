@@ -38,7 +38,8 @@ struct app {
     struct zw_model model;
     struct zw_worker *worker;
     struct zw_bench bench;
-    bool bench_wallet_fresh;
+    bool bench_wallet_fresh, uri_requested, uri_bound;
+    const char *launch_uri;
     size_t screen;
     uint64_t key;
     uint32_t send_key, receive_generation;
@@ -55,6 +56,7 @@ static void set_screen(struct app *a, size_t s);
 static bool shield_snapshot(struct app *a);
 static bool switch_connection(struct app *a, enum zw_connection_choice choice);
 static void page_poll(struct app *a);
+static void open_uri(struct app *a);
 
 static const char *zw_window_title(const struct zw_model *m)
 {
@@ -247,6 +249,10 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 
 static void wallet_handover(struct app *a)
 {
+    if (a->uri_bound) {
+        a->uri_requested = false;
+        a->launch_uri = NULL;
+    }
     invalidate_spend_snapshot(a, false);
     zw_activity_free(a->model.act);
     a->model.act = NULL;
@@ -302,6 +308,8 @@ static void drain_result(struct app *a, struct zw_result *r)
     }
     update_wallet_freshness(a, kind, current && generation == a->model.generation, ok);
     if (!current || !ok) return;
+    if (a->uri_requested && a->model.have_chain) a->uri_bound = true;
+    if (a->uri_requested && zw_send_uri_ready(&a->model)) open_uri(a);
     if (kind == ZW_Q_CREATE_ADDRESS && r->additional_private) page_poll(a);
     if (kind == ZW_Q_ACTIVITY && a->model.act && a->model.act->partial)
         page_poll(a);
@@ -554,6 +562,30 @@ static bool dispatch_activity(struct app *a, const struct gui_action *act)
     return true;
 }
 
+static void open_uri(struct app *a)
+{
+    set_menu(a, ZW_MENU_NONE);
+    if (a->model.requested == ZW_PROFILE_RELEASE2) return;
+    a->uri_bound = a->model.have_chain;
+    a->uri_requested = !zw_send_uri_ready(&a->model);
+    if (a->uri_requested) {
+        show_msg(a, "The payment link editor will open when your wallet balances are available.");
+        return;
+    }
+    struct zw_send_env env = send_env(a);
+    if (zw_send_open_uri(a->model.send, &env)) {
+        set_screen(a, ZW_SCREEN_SEND);
+        if (a->launch_uri) {
+            struct zw_send_out out;
+            zw_send_seed(a->ui, "s_uri_edit", a->launch_uri, ZW_URI_INPUT_CAP);
+            zw_send_action(a->model.send, &env, "send.uri.apply", &out);
+            send_apply(a, &out);
+        }
+        a->model_dirty = true;
+    } else show_msg(a, "Finish the current Send action before opening a payment link.");
+    a->launch_uri = NULL;
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
     if (!strcmp(name, "menu.file")) set_menu(a, ZW_MENU_FILE);
@@ -564,6 +596,7 @@ static bool dispatch_menu(struct app *a, const char *name)
         refresh_now(a);
     }
     else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
+    else if (!strcmp(name, "menu.uri")) open_uri(a);
     else if (!strcmp(name, "app.exit")) a->running = false;
     else if (!strcmp(name, "help.about")) { a->model.menu = ZW_MENU_NONE; a->model.about_open = true; a->model_dirty = true; }
     else if (!strcmp(name, "about.close")) { a->model.about_open = false; a->model_dirty = true; }
@@ -939,12 +972,16 @@ int zw_app_run(const struct zw_options *o)
     a->bench.first_balance_ms = -1;
     a->o = o;
     a->connections = &connections;
+    a->launch_uri = o->payment_uri;
+    a->uri_requested = o->payment_uri != NULL && o->profile != ZW_PROFILE_RELEASE2;
     char err[160];
     int rc = 3;
     if (!open_window(a, err, sizeof(err))) {
         zw_log("cannot open a window: %s", err);
     } else if (prepare_session(a)) {
         start_session(a);
+        if (o->payment_uri && o->profile == ZW_PROFILE_RELEASE2)
+            show_msg(a, "Ironwood testnet is read-only. Open this payment link in an ordinary wallet.");
         rc = o->script[0] ? run_script(a) : loop(a);
         if (o->bench[0]) zw_bench_write(o->bench, &a->bench);
         log_exit(a);

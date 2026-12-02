@@ -2253,6 +2253,53 @@ static bool chooser_click(struct app *a, const char *id)
     return true;
 }
 
+static void check_payment_link_menu(struct app *a)
+{
+    a->model_dirty = true;
+    render(a);
+    CHECK("File opens the Pay zclassic URI editor by click",
+          chooser_click(a, "menu_file") && chooser_click(a, "mf_uri") &&
+          a->screen == ZW_SCREEN_SEND && a->model.send->dlg == ZW_DLG_URI);
+    static const char uri[] = "zclassic:" SEND_Z0 "?msg=4869";
+    gui_clipboard_set_text(a->win, uri, sizeof(uri) - 1);
+    struct gui_event paste = { .type = GUI_EV_KEY, .mods = GUI_MOD_CTRL, .key = { GUI_KEY_V, 0, true, false } };
+    struct gui_action action;
+    if (gui_ui_event(a->ui, &paste, &action)) dispatch(a, &action);
+    CHECK("pasted payment link fills an editable draft",
+          chooser_click(a, "su_apply") && a->model.send->dlg == ZW_DLG_NONE &&
+          !strcmp(a->model.send->form.to[0].addr, SEND_Z0) && !strcmp(a->model.send->form.to[0].memo, "Hi"));
+}
+
+static void check_payment_link_launch(struct app *a)
+{
+    char *argv[] = {"z23-wallet", "zclassic:" SEND_T1 "?amount=0.125"};
+    struct zw_options options;
+    char error[160];
+    CHECK("positional payment link is accepted", zw_args_parse(2, argv, &options, error, sizeof(error)));
+    a->launch_uri = options.payment_uri;
+    a->model.wallet_cached = true;
+    open_uri(a);
+    CHECK("startup link waits for fresh balances", a->uri_requested && a->model.send->dlg == ZW_DLG_NONE);
+    a->model.wallet_cached = false;
+    CHECK("fresh balance opens draft replacement without losing the first recipient",
+          app_balance_reply(a) && !a->uri_requested && a->model.send->dlg == ZW_DLG_DISCARD &&
+          !strcmp(a->model.send->form.to[0].addr, SEND_Z0));
+}
+
+static void test_payment_link_actions(void)
+{
+    struct app a;
+    struct node n;
+    bool ready = app_case_up(&a, &n, "menu_uri");
+    CHECK("payment link fixture starts", ready);
+    if (ready) {
+        check_payment_link_menu(&a);
+        check_payment_link_launch(&a);
+        CHECK("click and startup link leave submission to the owner",
+              !zw_mock_saw(n.mock, "z_sendmany") && !zw_mock_saw(n.mock, "core.wallet.transaction.send"));
+        app_case_down(&a, &n);
+    }
+}
 static void chooser_open(struct app *a)
 {
     dispatch(a, &(struct gui_action){ .name = "menu.edit" });
@@ -3334,6 +3381,7 @@ int test_z23wallet(void)
     test_app_review_handover();
     test_app_activity_refresh();
     test_app_home_handover();
+    test_payment_link_actions();
     test_connection_chooser();
     test_node_line_send_wording();
     return g_fail;

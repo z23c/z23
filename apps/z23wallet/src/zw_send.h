@@ -10,6 +10,9 @@
 #define ZW_SEND_H
 
 #include "zw.h"
+#include "../../z23android/payment_code.h"
+
+#define ZW_URI_INPUT_CAP (ZAPP_PAY_INPUT_MAX + 1) /* distinguish a truncated paste from a usable link */
 
 #define ZW_SEND_RCPT_MAX 3     /* recipient boxes the page shows (the page scrolls) */
 #define ZW_MEMO_MAX 512        /* memo bytes (UTF-8), beta13's memo dialog limit */
@@ -190,7 +193,7 @@ void zw_q_send_on_block(struct zw_worker *w, const struct zw_model *m);
 #define ZW_FROM_ITEMS 16 /* pay-from choices listed; the rest are counted */
 enum zw_field { ZW_FIELD_EMPTY, ZW_FIELD_VALID, ZW_FIELD_INVALID };
 enum zw_send_dlg { ZW_DLG_NONE, ZW_DLG_ERROR, ZW_DLG_INFO, ZW_DLG_SYNC_GATE, ZW_DLG_CONFIRM, ZW_DLG_DESHIELD,
-                   ZW_DLG_MEMO, ZW_DLG_DISCARD, ZW_DLG_FAILED, ZW_DLG_UNKNOWN, ZW_DLG_ACK, ZW_DLG_QUIT };
+                   ZW_DLG_URI, ZW_DLG_MEMO, ZW_DLG_DISCARD, ZW_DLG_FAILED, ZW_DLG_UNKNOWN, ZW_DLG_ACK, ZW_DLG_QUIT };
 /* Everything the page shows, derived from the fields and the model by
  * zw_send_sync. It is plain data: its bytes are the page's structure key. */
 struct zw_send_view {
@@ -213,6 +216,7 @@ struct zw_send {
     bool from_user, from_open, max_on, reveal_open, reply_warned, details_open, fail_pending;
     enum zw_send_dlg dlg;
     bool reply_after_discard;
+    struct zw_rcpt uri_draft;
     bool shield_draft;
     size_t memo_for;
     char dlg_title[96], dlg_body[1200], dlg_detail[700];
@@ -336,6 +340,8 @@ enum zw_shield_choice { ZW_SHIELD_READY, ZW_SHIELD_EMPTY, ZW_SHIELD_WAIT, ZW_SHI
 const char *zw_shield_source(const struct zw_balances *bal);
 enum zw_shield_choice zw_send_home_shield(struct zw_send *s, const struct zw_send_env *env, const char *issued);
 void zw_send_clear_form(struct zw_send *s, struct gui_ui *ui);
+bool zw_send_uri_ready(const struct zw_model *m);
+bool zw_send_open_uri(struct zw_send *s, const struct zw_send_env *env);
 bool zw_send_activity_reply(struct zw_send *s, const struct zw_send_env *env);
 uint32_t zw_send_structure_key(const struct zw_send *s);
 bool zw_send_card_explorer(const struct zw_send *s, const struct zw_model *m);

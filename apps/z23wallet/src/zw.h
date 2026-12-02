@@ -36,6 +36,7 @@ struct zw_options {
     float scale;
     char script[ZW_PATH], shot[ZW_PATH], shot_dir[ZW_PATH], bench[ZW_PATH],
         log[ZW_PATH], z23[ZW_PATH];
+    const char *payment_uri; /* Borrowed UTF-8 argv for this launch only. */
     int32_t shot_after_ms, qa_frames;
     bool exit_after_shot, version, help;
 };

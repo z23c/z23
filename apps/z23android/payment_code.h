@@ -47,6 +47,7 @@ struct zapp_payment {
     enum zapp_pay_kind kind;
     bool has_amount;
     uint64_t amount_zat;                 /* valid when has_amount */
+    bool memo_omitted; /* Desktop link supplied a memo for a public address. */
     size_t memo_len;                     /* 0 when there is no memo */
     uint8_t memo[ZAPP_PAY_MEMO_MAX];     /* decoded bytes, not text */
     char label[ZAPP_PAY_TEXT_MAX + 1];   /* decoded and NUL-terminated; "" when absent */
@@ -64,6 +65,11 @@ bool zapp_pay_cp_hidden(uint32_t cp);
  * message are ignored unless their name starts with req- (any case), which is refused. */
 enum zapp_pay_refusal zapp_payment_parse(const char *text, size_t len, enum zapp_pay_network network,
                                          struct zapp_payment *out);
+
+/* beta15 desktop payment links use amt/amount and text or hexadecimal memo/message/msg.
+ * Unlike the ZIP 321 reader above, this entry requires the scheme and rejects unknown fields. */
+enum zapp_pay_refusal zapp_payment_parse_qt(const char *text, size_t len, enum zapp_pay_network network,
+                                           struct zapp_payment *out);
 
 /* The text a Receive screen shows: the bare address when has_amount is false, otherwise
  * zclassic:<address>?amount=<decimal> with the amount in ZCL and trailing zeros dropped. address

@@ -2132,6 +2132,85 @@ static void sv_persistence_boundaries(void)
     page_endpoint_substitution();
 }
 
+static struct zw_send_out uri_enter(struct page *p, const char *link)
+{
+    struct zw_send_out out;
+    zw_send_open_uri(p->s, &p->env);
+    page_frame(p, NULL);
+    struct gui_action a;
+    struct gui_event paste = {.type=GUI_EV_KEY, .mods=GUI_MOD_CTRL, .key={GUI_KEY_V,0,true,false}};
+    gui_clipboard_set_text(p->win,link,strlen(link));
+    gui_ui_event(p->ui,&paste,&a);
+    zw_send_action(p->s, &p->env, "send.uri.apply", &out);
+    return out;
+}
+
+static void payment_uri_boundaries(struct page *p)
+{
+    struct zw_send_out out;
+    zw_send_clear_form(p->s,p->ui);
+    const char prefix[] = "zclassic:" ZC "?memo=";
+    char uri[sizeof(prefix) + 2*ZW_MEMO_MAX];
+    memcpy(uri,prefix,sizeof(prefix)-1);
+    for (size_t i=0; i<ZW_MEMO_MAX; i++) memcpy(uri+sizeof(prefix)-1+2*i,"41",2);
+    uri[sizeof(uri)-1]=0;
+    uri_enter(p,uri);
+    CHECK("a full 512-byte hex memo pastes intact into a no-amount Sprout draft",
+          p->s->dlg==ZW_DLG_NONE && !strcmp(p->s->form.to[0].addr,ZC) &&
+          !p->s->form.to[0].amount[0] && strlen(p->s->form.to[0].memo)==ZW_MEMO_MAX);
+    out=uri_enter(p,"zclassic:" T1 "?memo=Hello");
+    CHECK("the public memo is left out and the user is told",
+          p->s->dlg==ZW_DLG_DISCARD && !p->s->uri_draft.memo[0] && out.msg_set && strstr(out.msg,"omitted"));
+    p->n.m.conn=ZW_CONN_REFUSED;
+    zw_send_action(p->s,&p->env,"send.discard.yes",&out);
+    CHECK("losing the wallet before accepting replacement keeps the old draft",
+          !strcmp(p->s->form.to[0].addr,ZC) && p->s->dlg==ZW_DLG_NONE && !zw_send_uri_ready(&p->n.m));
+    p->n.m.conn=ZW_CONN_ONLINE;
+    p->n.m.wallet_cached=true;
+    CHECK("a chain-only reconnect cannot open a payment link",
+          !zw_send_open_uri(p->s,&p->env));
+    p->n.m.wallet_cached=false;
+    uri_enter(p,"zclassic:" T1);
+    zw_send_cancel_review(p->s, p->ui);
+    zw_send_action(p->s,&p->env,"send.discard.yes",&out);
+    CHECK("a handover invalidates a queued URI replacement",
+          !p->s->uri_draft.addr[0] && !strcmp(p->s->form.to[0].addr,ZC));
+}
+
+static void page_payment_uri(void)
+{
+    struct page p;
+    if (!page_up(&p, "send_success", true, 1.0f)) {
+        CHECK("payment URI fixture starts", false); page_down(&p); return;
+    }
+    struct zw_send_out out;
+    uri_enter(&p, "zclassic:" Z0 "?AMT=0.00000001&MsG=4869");
+    CHECK("one zatoshi and the decoded hex memo open as an editable recipient",
+          p.s->dlg == ZW_DLG_CONFIRM && !strcmp(p.s->form.to[0].addr,Z0) &&
+          !strcmp(p.s->form.to[0].amount,"0.00000001") && !strcmp(p.s->form.to[0].memo,"Hi"));
+    zw_send_action(p.s, &p.env, "send.close", &out);
+    uri_enter(&p, "zclassic:" T1 "?amount=2&unknown=1");
+    CHECK("unsupported parameter leaves the original draft intact", p.s->dlg == ZW_DLG_URI &&
+          !strcmp(p.s->form.to[0].addr,Z0) && !strcmp(p.s->form.to[0].memo,"Hi"));
+    zw_send_action(p.s, &p.env, "send.close.uri", &out);
+    uri_enter(&p, "zclassic:" T1 "?amount=2");
+    CHECK("another link requires explicit discard", p.s->dlg == ZW_DLG_DISCARD && !strcmp(p.s->form.to[0].addr,Z0));
+    zw_send_action(p.s, &p.env, "send.close", &out);
+    CHECK("cancel keeps the old recipient and memo", !strcmp(p.s->form.to[0].addr,Z0) && !strcmp(p.s->form.to[0].memo,"Hi"));
+    uri_enter(&p, "zclassic:" T1 "?amount=2");
+    zw_send_action(p.s, &p.env, "send.discard.yes", &out);
+    CHECK("explicit discard opens ordinary Review for the replacement", p.s->dlg == ZW_DLG_CONFIRM &&
+          !strcmp(p.s->form.to[0].addr,T1) && !strcmp(p.s->form.to[0].amount,"2") && !p.s->form.to[0].memo[0]);
+    zw_send_action(p.s, &p.env, "send.close", &out);
+    p.s->pend.active = true;
+    CHECK("a pending payment prevents opening a link", !zw_send_open_uri(p.s,&p.env));
+    p.s->pend.active = false;
+    payment_uri_boundaries(&p);
+    CHECK("opening links and replacing drafts never submits", zw_mock_calls(p.n.mock,"z_sendmany") == 0 &&
+          zw_mock_calls(p.n.mock,"core.wallet.transaction.send") == 0);
+    page_down(&p);
+}
+
 int test_z23wallet_send(void)
 {
     printf("\n=== z23wallet_send ===\n");
@@ -2157,6 +2236,7 @@ int test_z23wallet_send(void)
     page_activity_reply();
     page_review_handover();
     page_release2_read_only();
+    page_payment_uri();
     sv_page_states();
     home_shield_draft();
     sv_poll_unavailable("send_poll_lost", false, "connection to the node was lost");

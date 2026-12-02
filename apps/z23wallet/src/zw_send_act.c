@@ -43,6 +43,7 @@ static void close_dlg(struct zw_send *s)
 {
     s->dlg = ZW_DLG_NONE;
     s->reply_after_discard = false;
+    memset(&s->uri_draft, 0, sizeof(s->uri_draft));
     s->reveal_open = s->details_open = false;
     s->dlg_title[0] = s->dlg_body[0] = s->dlg_detail[0] = 0;
 }
@@ -66,7 +67,8 @@ void zw_send_cancel_review(struct zw_send *s, struct gui_ui *ui)
 {
     if (!s) return;
     s->review_bound = false;
-    if (s->reply_after_discard) close_dlg(s);
+    if (s->dlg == ZW_DLG_URI) gui_ui_input_clear(ui, "s_uri_edit");
+    if (s->reply_after_discard || s->uri_draft.addr[0] || s->dlg == ZW_DLG_URI) close_dlg(s);
     if (s->shield_draft) zw_send_clear_form(s, ui);
     if (s->dlg != ZW_DLG_SYNC_GATE && s->dlg != ZW_DLG_CONFIRM && s->dlg != ZW_DLG_DESHIELD) return;
     close_dlg(s);
@@ -534,16 +536,86 @@ static void ask_discard(struct zw_send *s, const struct zw_send_env *env)
     gui_ui_focus(env->ui, "sx_no");
 }
 
+static bool has_recipients(const struct zw_send *s)
+{
+    for (size_t i = 0; i < s->shown; i++) {
+        const struct zw_rcpt *r = &s->form.to[i];
+        if (r->addr[0] || r->amount[0] || r->memo[0]) return true;
+    }
+    return false;
+}
+
+bool zw_send_uri_ready(const struct zw_model *m)
+{
+    return m->requested != ZW_PROFILE_RELEASE2 && m->conn == ZW_CONN_ONLINE &&
+           m->have_chain && m->have_wallet && m->wallet.known &&
+           !m->wallet_cached && m->bal;
+}
+
+bool zw_send_open_uri(struct zw_send *s, const struct zw_send_env *env)
+{
+    if (!s || !zw_send_uri_ready(env->m)) return false;
+    zw_send_sync(s, env);
+    if (unresolved(s) || s->dlg != ZW_DLG_NONE ||
+        !gui_ui_input_find(env->ui, "s_uri_edit", true, ZW_URI_INPUT_CAP)) return false;
+    gui_ui_input_clear(env->ui, "s_uri_edit");
+    bind_review(s, env->m);
+    open_dlg(s, ZW_DLG_URI, "Paste ZClassic URI", "");
+    gui_ui_focus(env->ui, "s_uri_edit");
+    return true;
+}
+
+static void fill_uri(struct zw_send *s, const struct zw_send_env *env)
+{
+    struct gui_ui *ui = env->ui;
+    if (!zw_send_uri_ready(env->m) || unresolved(s) || !zw_send_review_current(s, env->m)) { close_dlg(s); return; }
+    zw_send_clear_form(s, ui);
+    s->form.to[0] = s->uri_draft;
+    zw_send_seed(ui, "s_addr1", s->uri_draft.addr, ZW_PAY_TO_MAX);
+    struct gui_input_state *address = gui_ui_input_find(ui, "s_addr1", false, 0);
+    if (address) address->caret = address->anchor = address->scroll_x = 0;
+    zw_send_seed(ui, "s_amt1", s->uri_draft.amount, ZW_AMOUNT_TEXT);
+    close_dlg(s);
+    if (s->form.to[0].amount[0] && strcmp(s->form.to[0].amount, "0")) review(s, env);
+}
+
+static void apply_uri(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
+    const struct gui_input_state *field = gui_ui_input_find(env->ui, "s_uri_edit", false, 0);
+    if (!zw_send_uri_ready(env->m) || unresolved(s)) { say(out,"Wait for the wallet to reconnect.",5000); return; }
+    if (!field || !field->len) { close_dlg(s); return; }
+    static const enum zapp_pay_network networks[ZW_RECEIVE_NETWORKS] = {
+        ZAPP_PAY_MAINNET, ZAPP_PAY_TESTNET, ZAPP_PAY_REGTEST
+    };
+    int chain = zw_receive_chain_index(env->m);
+    if (chain < 0) { say(out, "Payment links are unavailable on this network.", 5000); return; }
+    if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return; }
+    struct zapp_payment p;
+    enum zapp_pay_refusal r = zapp_payment_parse_qt(field->buf, field->len, networks[chain], &p);
+    if (r != ZAPP_PAY_OK || zw_addr_check(p.address) == ZW_AT_INVALID) {
+        say(out, "Check the payment link's address, network, amount and memo.", 7000);
+        return;
+    }
+    gui_ui_input_clear(env->ui, "s_uri_edit");
+    zw_copy(s->uri_draft.addr, sizeof(s->uri_draft.addr), p.address);
+    if (p.has_amount) zw_decimal((int64_t)p.amount_zat, s->uri_draft.amount, sizeof(s->uri_draft.amount));
+    if (p.memo_omitted) {
+        say(out, "The memo was omitted. Only shielded addresses can receive memos.", 7000);
+    } else {
+        memcpy(s->uri_draft.memo, p.memo, p.memo_len);
+        s->uri_draft.memo[p.memo_len] = 0;
+    }
+    if (has_recipients(s)) ask_discard(s, env);
+    else fill_uri(s, env);
+}
+
 bool zw_send_activity_reply(struct zw_send *s, const struct zw_send_env *env)
 {
     if (!s || unresolved(s) || s->dlg != ZW_DLG_NONE || !zw_addr_is_z(env->m->av.reply)) return false;
-    for (size_t i = 0; i < s->shown; i++) {
-        const struct zw_rcpt *r = &s->form.to[i];
-        if (r->addr[0] || r->amount[0] || r->memo[0]) {
-            ask_discard(s, env);
-            s->reply_after_discard = true;
-            return true;
-        }
+    if (has_recipients(s)) {
+        ask_discard(s, env);
+        s->reply_after_discard = true;
+        return true;
     }
     fill_activity_reply(s, env);
     return true;
@@ -775,7 +847,8 @@ static bool act_steps(struct zw_send *s, const struct zw_send_env *env, const ch
         close_dlg(s);
         if (validate_form(s, env)) open_confirm(s, env);
     } else if (!strcmp(a, "send.discard.yes") && s->dlg == ZW_DLG_DISCARD) {
-        if (s->reply_after_discard) fill_activity_reply(s, env);
+        if (s->uri_draft.addr[0]) fill_uri(s, env);
+        else if (s->reply_after_discard) fill_activity_reply(s, env);
         else {
             zw_send_clear_form(s, env->ui);
             close_dlg(s);
@@ -867,6 +940,7 @@ static bool act_close(struct zw_send *s, const struct zw_send_env *env, const ch
     }
     if (strcmp(a, "send.close") && strncmp(a, "send.close.", 11)) return false;
     s->review_bound = false;
+    if (s->dlg == ZW_DLG_URI) gui_ui_input_clear(env->ui, "s_uri_edit");
     if (s->dlg == ZW_DLG_MEMO) gui_ui_input_clear(env->ui, "s_memo_edit");
     if (s->dlg == ZW_DLG_DESHIELD || s->dlg == ZW_DLG_CONFIRM) memset(&s->pending, 0, sizeof(s->pending));
     close_dlg(s);
@@ -982,6 +1056,7 @@ void zw_send_action(struct zw_send *s, const struct zw_send_env *env, const char
     out->dirty = true;
     bool read_only = env->m->requested == ZW_PROFILE_RELEASE2;
     if (read_only) zw_send_cancel_review(s, env->ui);
+    if (s->dlg == ZW_DLG_URI && !strcmp(name, "send.uri.apply")) { apply_uri(s, env, out); return; }
     if (act_steps(s, env, name, out) || act_unknown(s, env, name, out) || act_memo(s, env, name, out) ||
         act_close(s, env, name) || act_card(s, env, name, out))
         return;

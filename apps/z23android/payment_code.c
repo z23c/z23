@@ -474,6 +474,83 @@ enum zapp_pay_refusal zapp_payment_parse(const char *text, size_t len, enum zapp
     return r;
 }
 
+static enum zapp_pay_refusal qt_memo(const char *s, size_t n, struct zapp_payment *out)
+{
+    if (!n) return ZAPP_PAY_OK;
+    if (out->kind == ZAPP_PAY_PUBLIC) {
+        out->memo_omitted = true;
+        return ZAPP_PAY_OK;
+    }
+    size_t i = 0;
+    while (i < n && hex_value(s[i]) >= 0) i++;
+    if (i == n) {
+        if (n % 2) return ZAPP_PAY_REFUSE_MEMO_ENCODING;
+        if (n / 2 > sizeof(out->memo)) return ZAPP_PAY_REFUSE_MEMO_TOO_LONG;
+        for (i = 0; i < n; i += 2)
+            out->memo[i / 2] = (uint8_t)(hex_value(s[i]) * 16 + hex_value(s[i + 1]));
+        out->memo_len = n / 2;
+    } else {
+        if (n > sizeof(out->memo)) return ZAPP_PAY_REFUSE_MEMO_TOO_LONG;
+        memcpy(out->memo, s, n);
+        out->memo_len = n;
+    }
+    return text_is_clean(out->memo, out->memo_len) ? ZAPP_PAY_OK : ZAPP_PAY_REFUSE_MESSAGE_INVALID;
+}
+
+static bool qt_name(const char *s, size_t n, const char *name)
+{
+    return n == strlen(name) && starts_ci(s, n, name);
+}
+
+static enum zapp_pay_refusal qt_param(const char *field, size_t n, bool *have_memo, struct zapp_payment *out)
+{
+    const char *eq = memchr(field, '=', n);
+    if (!eq) return ZAPP_PAY_REFUSE_MALFORMED;
+    size_t key = (size_t)(eq - field), value = n - key - 1;
+    if (memchr(eq + 1, '=', value)) return ZAPP_PAY_REFUSE_MALFORMED;
+    if (qt_name(field, key, "amt") || qt_name(field, key, "amount"))
+        return out->has_amount ? ZAPP_PAY_REFUSE_DUPLICATE : apply_amount(eq + 1, value, out);
+    if (!qt_name(field, key, "memo") && !qt_name(field, key, "message") && !qt_name(field, key, "msg"))
+        return ZAPP_PAY_REFUSE_MALFORMED;
+    if (*have_memo) return ZAPP_PAY_REFUSE_DUPLICATE;
+    *have_memo = true;
+    return qt_memo(eq + 1, value, out);
+}
+
+static enum zapp_pay_refusal qt_address(const char *s, size_t n, enum zapp_pay_network network,
+                                        struct zapp_payment *out)
+{
+    if (n == 95 && (has_prefix(s, n, "zc") || has_prefix(s, n, "ztn"))) {
+        if ((network == ZAPP_PAY_MAINNET) != has_prefix(s, n, "zc")) return ZAPP_PAY_REFUSE_WRONG_NETWORK;
+        if (!in_charset(s, 0, n, BASE58_CHARS)) return ZAPP_PAY_REFUSE_BAD_ADDRESS;
+        store_address(out, s, n, ZAPP_PAY_PRIVATE);
+        return ZAPP_PAY_OK;
+    }
+    return bare_address(s, n, network, out);
+}
+
+enum zapp_pay_refusal zapp_payment_parse_qt(const char *text, size_t len, enum zapp_pay_network network,
+                                           struct zapp_payment *out)
+{
+    if (!out) return ZAPP_PAY_REFUSE_MALFORMED;
+    memset(out, 0, sizeof(*out));
+    if (len > ZAPP_PAY_INPUT_MAX) return ZAPP_PAY_REFUSE_INPUT_TOO_LONG;
+    if (!text || (unsigned)network > ZAPP_PAY_REGTEST || !has_prefix(text, len, URI_SCHEME))
+        return ZAPP_PAY_REFUSE_MALFORMED;
+    if (memchr(text, 0, len)) return ZAPP_PAY_REFUSE_EMBEDDED_NUL;
+    const char *addr = text + strlen(URI_SCHEME), *end = text + len;
+    const char *q = memchr(addr, '?', (size_t)(end - addr));
+    enum zapp_pay_refusal r = qt_address(addr, (size_t)((q ? q : end) - addr), network, out);
+    bool have_memo = false;
+    while (r == ZAPP_PAY_OK && q) {
+        const char *field = q + 1;
+        q = memchr(field, '&', (size_t)(end - field));
+        r = qt_param(field, (size_t)((q ? q : end) - field), &have_memo, out);
+    }
+    if (r != ZAPP_PAY_OK) memset(out, 0, sizeof(*out));
+    return r;
+}
+
 /* An address for the Receive screen: letters and digits only, so nothing can change the URI. */
 static bool plain_address(const char *a)
 {

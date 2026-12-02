@@ -442,6 +442,17 @@ static void dialogs(struct gui_tree *t, const struct zw_send *s, const struct zw
     case ZW_DLG_DESHIELD:
         gui_msgbox(t, "s_desh", "De-shield to a public address?", deshield_body, NULL, ack, 2, "send.close", 480);
         break;
+    case ZW_DLG_URI: {
+        gui_dialog_open(t, "s_uri", "Paste ZClassic URI", "send.close.uri", 560);
+        gui_input(t, "s_uri_edit", GUI_IN_TEXT, "", "zclassic:address?amount=1", ZW_URI_INPUT_CAP);
+        const struct gui_dialog_button buttons[] = {
+            { "su_cancel", "Cancel", "send.close.uri", GS_BUTTON_SECONDARY, false, false },
+            { "su_apply", "Open in Send", "send.uri.apply", GS_BUTTON_PRIMARY, true, false }
+        };
+        gui_dialog_buttons(t, "su_buttons", buttons, 2);
+        gui_dialog_close(t);
+        break;
+    }
     case ZW_DLG_MEMO: memo_dialog(t, s); break;
     case ZW_DLG_FAILED: failed_dialog(t, s); break;
     default: unknown_dialogs(t, s); break;

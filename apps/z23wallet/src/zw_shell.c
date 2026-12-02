@@ -116,7 +116,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
     switch (m->menu) {
     case ZW_MENU_FILE:
         gui_dialog(t, "menu_file_pop", "", "menu.close");
-        gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6 (coming)", "menu.none", false);
+        gui_menu_item(t, "mf_uri", "Pay zclassic URI\xE2\x80\xA6", "menu.uri", m->requested != ZW_PROFILE_RELEASE2);
         gui_menu_item(t, "mf_backup", "Back up my wallet\xE2\x80\xA6 (coming)", "menu.none", false);
         gui_menu_item(t, "mf_export", "Export transactions (coming)", "menu.none", false);
         gui_menu_item(t, "mf_import", "Import private key (coming)", "menu.none", false);
