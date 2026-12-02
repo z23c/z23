@@ -2786,6 +2786,16 @@ static void test_receive_create(void)
     write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"main\",\"blocks\":1}");
     test_create_roster(&n, &req);
     m.rcv.creating = true;
+    m.conn = ZW_CONN_REFUSED;
+    out.kind = ZW_Q_CREATE_SAPLING;
+    out.err = ZW_ERR_REFUSED;
+    CHECK("a disconnected completion permits a fresh lookup after reconnect",
+          zw_model_apply(&m, &out) && !m.rcv.creating && !m.rcv.lookup_done);
+    m.conn = ZW_CONN_ONLINE;
+    (void)zw_query_run(n.rpc, ZW_Q_RECEIVE, &out);
+    (void)zw_model_apply(&m, &out);
+    CHECK("the reconnected empty wallet can request creation", zw_receive_can_create(&m));
+    m.rcv.creating = true;
     CHECK("a pending creation prevents a second click", !zw_receive_can_create(&m));
     zw_create_sapling_run(n.rpc, &req, &out);
     CHECK("explicit issuance requests one Sapling address",

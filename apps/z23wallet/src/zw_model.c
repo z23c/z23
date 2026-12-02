@@ -149,7 +149,13 @@ static bool same_endpoint(const struct zw_model *m, const struct zw_result *r)
 static bool apply_receive_result(struct zw_model *m, const struct zw_result *r)
 {
     int network = zw_receive_chain_index(m);
-    if (!same_endpoint(m, r) || m->conn != ZW_CONN_ONLINE || network < 0) return false;
+    if (!same_endpoint(m, r)) return false;
+    if (m->conn != ZW_CONN_ONLINE || network < 0) {
+        if (r->kind != ZW_Q_CREATE_SAPLING || !m->rcv.creating) return false;
+        m->rcv.creating = false;
+        m->rcv.lookup_done = false;
+        return true;
+    }
     if (r->kind == ZW_Q_CREATE_SAPLING) {
         m->rcv.creating = false;
         m->rcv.create_failed = r->err != ZW_OK;
