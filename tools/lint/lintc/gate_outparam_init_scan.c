@@ -20,7 +20,7 @@
  * 1 found, 0 not a struct pointer, -1 type name too long. */
 static int op_param_type(const char *p, char *ty)
 {
-    if (op_has_word(p, "const") || !strchr(p, '*'))
+    if (!strchr(p, '*') || !strstr(p, "struct") || op_has_word(p, "const"))
         return 0;
     for (const char *q = strstr(p, "struct"); q; q = strstr(q + 1, "struct")) {
         size_t i = (size_t)(q - p), k = i + 6, a;
@@ -56,7 +56,10 @@ static int op_double_star(const char *p)
  * never matches: the address of the parameter is not the pointee. */
 static int op_init_call(const char *s, const char *nm)
 {
-    size_t i = 0, nl = strlen(nm);
+    size_t i = 0, nl;
+    if (!strstr(s, "_init"))
+        return 0;
+    nl = strlen(nm);
     while (s[i]) {
         size_t e, b, k, a;
         int amp;
@@ -374,6 +377,8 @@ static int op_scan_param(struct op_scan *s, const struct op_fn *f, const char *p
     if (r == 0)
         return 0;
     s->nparams++;
+    if (!op_in_scope(s, f, ty))
+        return 0;
     init = op_first_init(f, nm, &tag);
     if (init == 0)
         return 0;
@@ -389,6 +394,8 @@ int op_scan_emit(struct op_fn *f, void *ctx)
     if (!op_buf_str(&f->sig)[0] || f->nbody == 0)
         return 0;
     s->nfuncs++;
+    if (!strchr(f->sig.p, '*') || !strstr(f->sig.p, "struct"))
+        return 0;
     np = op_params(f->sig.p, &s->parms);
     if (np < 0)
         return 2;

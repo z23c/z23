@@ -18,10 +18,13 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "lintc.h"
 #include "gate_outparam_init_priv.h"
 
@@ -251,18 +254,20 @@ static void op_openers(struct op_fn *f, int slashes)
 static int op_strip(struct op_fn *f)
 {
     char *s = f->work.p;
-    char *c;
-    op_requote(s, '"', "\"\"");
+    if (strchr(s, '"'))
+        op_requote(s, '"', "\"\"");
     if (f->mode == OP_MODE_SCAN) {
-        op_requote(s, '\'', "CH");
-    } else {
-        c = strstr(s, "//");
+        if (strchr(s, '\''))
+            op_requote(s, '\'', "CH");
+    } else if (strchr(s, '/')) {
+        char *c = strstr(s, "//");
         if (c)
             *c = '\0';
     }
     if (f->incomment && op_comment_close(f))
         return 1;
-    op_openers(f, f->mode == OP_MODE_SCAN);
+    if (strchr(s, '/'))
+        op_openers(f, f->mode == OP_MODE_SCAN);
     return 0;
 }
 
@@ -293,6 +298,7 @@ void op_fn_begin(struct op_fn *f, const char *file)
     f->file = file;
     f->depth = 0;
     f->incomment = 0;
+    f->skip_body = 0;
     f->lineno = 0;
     f->nbody = 0;
     f->fnname[0] = '\0';
@@ -317,7 +323,9 @@ long op_body_lineno(const struct op_fn *f, size_t j)
     return f->ln[j - 1];
 }
 
-static int op_body_push(struct op_fn *f, const char *line)
+static int op_buf_reserve(struct op_buf *b, size_t need);
+
+static int op_body_push(struct op_fn *f, const char *line, size_t len)
 {
     if (f->nbody >= f->bodycap) {
         size_t cap = f->bodycap ? f->bodycap * 2 : 256;
@@ -335,8 +343,13 @@ static int op_body_push(struct op_fn *f, const char *line)
     f->off[f->nbody] = f->arena.n;
     f->ln[f->nbody] = f->lineno;
     f->nbody++;
-    /* the copied NUL stays in the arena as the line terminator */
-    return op_buf_put(&f->arena, line, strlen(line) + 1);
+    if (op_buf_reserve(&f->arena, f->arena.n + len + 2))
+        return 2;
+    memcpy(f->arena.p + f->arena.n, line, len);
+    f->arena.p[f->arena.n + len] = '\0';
+    f->arena.n += len + 1;
+    f->arena.p[f->arena.n] = '\0';
+    return 0;
 }
 
 static void op_reset_body(struct op_fn *f)
@@ -345,14 +358,17 @@ static void op_reset_body(struct op_fn *f)
     op_buf_clear(&f->arena);
 }
 
-static void op_count_braces(const char *s, int *nb, int *ne)
+static size_t op_count_braces(const char *s, int *nb, int *ne)
 {
-    *nb = 0;
-    *ne = 0;
-    for (; *s; s++) {
-        *nb += *s == '{';
-        *ne += *s == '}';
+    const char *p = s;
+    int b = 0, e = 0;
+    for (; *p; p++) {
+        b += *p == '{';
+        e += *p == '}';
     }
+    *nb = b;
+    *ne = e;
+    return (size_t)(p - s);
 }
 
 /* sigfull in the awk programs: the signature so far plus this line, runs of
@@ -417,6 +433,7 @@ static int op_close(struct op_fn *f)
     op_buf_clear(&f->sig);
     op_reset_body(f);
     f->depth = 0;
+    f->skip_body = 0;
     return rc;
 }
 
@@ -501,6 +518,7 @@ static int op_open_pub(struct op_fn *f, const char *line)
     if (op_nonfunc(f->full.p)) {
         op_buf_clear(&f->sig);
         op_reset_body(f);
+        f->skip_body = 1;
         if (f->depth < 0)
             f->depth = 0;
         return 0;
@@ -511,10 +529,14 @@ static int op_open_pub(struct op_fn *f, const char *line)
     op_buf_clear(&f->sig);
     if (op_buf_put(&f->sig, f->full.p, f->full.n))
         return 2;
+    f->skip_body = !strchr(f->sig.p, '*');
     if (f->depth > 0)
         return 0;
-    if (op_body_push(f, line))
+    if (f->skip_body) {
+        f->nbody++;
+    } else if (op_body_push(f, line, strlen(line))) {
         return 2;
+    }
     return op_close(f);
 }
 
@@ -524,17 +546,23 @@ static int op_open_std(struct op_fn *f)
     if (f->depth <= 0) {
         op_buf_clear(&f->sig);
         f->depth = 0;
+        f->skip_body = 0;
         return 0;
     }
     op_reset_body(f);
     if (op_nonfunc(f->full.p)) {
         op_buf_clear(&f->sig);
+        f->skip_body = f->mode == OP_MODE_SCAN;
         return 0;
     }
     if (op_set_fnname(f, f->full.p))
         return 2;
     op_buf_clear(&f->sig);
-    return op_buf_put(&f->sig, f->full.p, f->full.n);
+    if (op_buf_put(&f->sig, f->full.p, f->full.n))
+        return 2;
+    f->skip_body = f->mode == OP_MODE_SCAN
+        && (!strchr(f->sig.p, '*') || !strstr(f->sig.p, "struct"));
+    return 0;
 }
 
 /* depth == 0: a signature line, a declaration, or the line that opens one. */
@@ -548,63 +576,173 @@ static int op_top_line(struct op_fn *f, const char *line, int nb, int ne)
     return f->mode == OP_MODE_PUB ? op_open_pub(f, line) : op_open_std(f);
 }
 
+/* Single pass over raw[0..len): counts braces and returns 1 when the line
+ * contains no quote, slash, or embedded NUL (so op_strip is a no-op). */
+static const unsigned char k_op_line_cls[256] = {
+    ['\0'] = 1, ['"'] = 1, ['\''] = 1, ['/'] = 1,
+    ['{'] = 2, ['}'] = 4
+};
+
+static int op_scan_plain_line(const char *raw, size_t len, int *nb, int *ne)
+{
+    int b = 0, e = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char m = k_op_line_cls[(unsigned char)raw[i]];
+        if (m) {
+            if (m == 1)
+                return 0;
+            b += (m == 2);
+            e += (m == 4);
+        }
+    }
+    *nb = b;
+    *ne = e;
+    return 1;
+}
+
+static int op_fn_body_step(struct op_fn *f, const char *line, size_t len, int nb, int ne)
+{
+    f->depth += nb - ne;
+    if (f->skip_body) {
+        f->nbody++;
+    } else if (op_body_push(f, line, len)) {
+        return 2;
+    }
+    return f->depth > 0 ? 0 : op_close(f);
+}
+
 int op_fn_line(struct op_fn *f, const char *raw, size_t len)
 {
-    int nb, ne, rc;
+    int nb = 0, ne = 0;
+    size_t slen;
     f->lineno++;
     if (len > 0 && raw[len - 1] == '\n')
         len--;
+    if (!f->incomment && op_scan_plain_line(raw, len, &nb, &ne)) {
+        if (f->depth > 0)
+            return op_fn_body_step(f, raw, len, nb, ne);
+        if (nb == 0 && len == 0)
+            return 0;
+        op_buf_clear(&f->work);
+        if (op_buf_put(&f->work, raw, len))
+            return 2;
+        return op_top_line(f, f->work.p, nb, ne);
+    }
     op_buf_clear(&f->work);
     if (op_buf_put(&f->work, raw, len))
         return 2;
     if (op_strip(f))
         return 0;
-    op_count_braces(f->work.p, &nb, &ne);
+    slen = op_count_braces(f->work.p, &nb, &ne);
     if (f->depth == 0)
         return op_top_line(f, f->work.p, nb, ne);
-    f->depth += nb - ne;
-    rc = op_body_push(f, f->work.p);
-    if (rc || f->depth > 0)
-        return rc;
-    return op_close(f);
+    return op_fn_body_step(f, f->work.p, slen, nb, ne);
 }
 
-struct op_file_ctx {
-    struct op_fn *f;
-};
-
-static int op_file_line(void *ctx, const char *line, size_t len)
+static int op_buf_reserve(struct op_buf *b, size_t need)
 {
-    struct op_file_ctx *c = ctx;
-    return op_fn_line(c->f, line, len);
+    if (need <= b->cap)
+        return 0;
+    if (need > (SIZE_MAX >> 1))
+        return die("z23-lint: outparam-init: out of memory\n", "");
+    size_t cap = b->cap ? b->cap : 65536;
+    while (cap < need)
+        cap *= 2;
+    char *np = realloc(b->p, cap); // raw-alloc-ok:lint-runtime
+    if (!np)
+        return die("z23-lint: outparam-init: out of memory\n", "");
+    b->p = np;
+    b->cap = cap;
+    return 0;
+}
+
+static int op_read_fd_all(int fd, const char *path, struct op_buf *out)
+{
+    for (;;) {
+        if (op_buf_reserve(out, out->n + 65537))
+            return 2;
+        ssize_t n = read(fd, out->p + out->n, out->cap - out->n - 1);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            fprintf(stderr, "z23-lint: read failed: %s: %s\n", path, strerror(errno));
+            return 2;
+        }
+        if (n == 0)
+            break;
+        out->n += (size_t)n;
+    }
+    out->p[out->n] = '\0';
+    return 0;
+}
+
+int op_read_file(const char *path, struct op_buf *out)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    op_buf_clear(out);
+    if (fd < 0) {
+        fprintf(stderr, "z23-lint: cannot open %s: %s\n", path, strerror(errno));
+        return 2;
+    }
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        (void)close(fd);
+        fprintf(stderr, "z23-lint: read failed: %s: %s\n", path, strerror(e));
+        return 2;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        (void)close(fd);
+        fprintf(stderr, "z23-lint: read failed: %s: %s\n", path, strerror(EISDIR));
+        return 2;
+    }
+    if (S_ISREG(st.st_mode) && st.st_size > 0
+        && (uintmax_t)st.st_size < (uintmax_t)(SIZE_MAX >> 1)
+        && op_buf_reserve(out, (size_t)st.st_size + 1)) {
+        (void)close(fd);
+        return 2;
+    }
+    int rc = op_read_fd_all(fd, path, out);
+    if (close(fd) != 0 && rc == 0) {
+        fprintf(stderr, "z23-lint: read failed: %s: %s\n", path, strerror(errno));
+        return 2;
+    }
+    return rc;
+}
+
+int op_feed_buf(struct op_fn *f, const char *name, const char *data, size_t len,
+                int *final_depth)
+{
+    size_t pos = 0;
+    op_fn_begin(f, name);
+    while (pos < len) {
+        const char *nl = memchr(data + pos, '\n', len - pos);
+        size_t n = nl ? (size_t)(nl - (data + pos)) + 1 : len - pos;
+        int rc = op_fn_line(f, data + pos, n);
+        if (rc) {
+            fprintf(stderr, "z23-lint: line handler failed reading %s\n", name);
+            return rc;
+        }
+        pos += n;
+    }
+    *final_depth = op_fn_end(f);
+    return 0;
 }
 
 int op_fn_file(struct op_fn *f, const char *path, int *final_depth)
 {
-    struct op_file_ctx c = { f };
-    int rc;
-    op_fn_begin(f, path);
-    rc = lc_each_line(path, op_file_line, &c, 0);
+    struct op_buf tmp = { 0 };
+    int rc = op_read_file(path, &tmp);
     if (rc == 0)
-        *final_depth = op_fn_end(f);
+        rc = op_feed_buf(f, path, op_buf_str(&tmp), tmp.n, final_depth);
+    op_buf_free(&tmp);
     return rc;
 }
 
 int op_feed_text(struct op_fn *f, const char *name, const char *text,
                  int *final_depth)
 {
-    const char *p = text;
-    op_fn_begin(f, name);
-    while (*p) {
-        const char *nl = strchr(p, '\n');
-        size_t n = nl ? (size_t)(nl - p) + 1 : strlen(p);
-        int rc = op_fn_line(f, p, n);
-        if (rc)
-            return rc;
-        p += n;
-    }
-    *final_depth = op_fn_end(f);
-    return 0;
+    return op_feed_buf(f, name, text, strlen(text), final_depth);
 }
 
 

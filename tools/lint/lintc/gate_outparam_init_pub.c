@@ -37,7 +37,10 @@ static int op_tail_ident(const char *p, char *out, size_t cap)
  * its SINK in out. 1 matched, 0 none, -1 name too long. */
 static int op_sink_match(const char *line, const char *nm, char *out, size_t cap)
 {
-    size_t nl = strlen(nm);
+    size_t nl;
+    if (!strchr(line, '=') || !strchr(line, ';') || !strstr(line, nm))
+        return 0;
+    nl = strlen(nm);
     for (size_t s = 0; line[s]; s++) {
         size_t e = s, k;
         if (!op_id1((unsigned char)line[s]) || !op_word_before_ok(line, s))
@@ -115,7 +118,7 @@ int op_pubfind_emit(struct op_fn *f, void *ctx)
 {
     struct op_pub *p = ctx;
     int np, hit = 0, rc = 0;
-    if (!op_buf_str(&f->sig)[0] || f->nbody == 0)
+    if (!op_buf_str(&f->sig)[0] || f->nbody == 0 || !strchr(f->sig.p, '*'))
         return 0;
     np = op_params(f->sig.p, &p->parms);
     if (np < 0)
@@ -133,21 +136,32 @@ struct op_call {
     size_t idn, argn;
 };
 
+static int op_ident_before_paren(const char *s, size_t floor, size_t k,
+                                 size_t *b_out, size_t *e_out)
+{
+    size_t e = k, b;
+    while (e > floor && (s[e - 1] == ' ' || s[e - 1] == '\t'))
+        e--;
+    b = e;
+    while (b > floor && op_idc((unsigned char)s[b - 1]))
+        b--;
+    while (b < e && !op_id1((unsigned char)s[b]))
+        b++;
+    *b_out = b;
+    *e_out = e;
+    return b < e;
+}
+
 /* Leftmost /IDENT[ \t]*\([ \t]*[^(),]*\)/ at or after *pos; *pos moves past it. */
 static int op_next_call(const char *s, size_t *pos, struct op_call *c)
 {
-    for (size_t i = *pos; s[i]; i++) {
-        size_t b = i, e = i, k, z, a;
-        if (!op_id1((unsigned char)s[i]))
-            continue;
-        while (op_idc((unsigned char)s[e]))
-            e++;
-        i = e - 1;
-        k = op_skipws(s, e);
-        if (s[k] != '(')
+    size_t floor = *pos;
+    for (const char *lp = strchr(s + floor, '('); lp; lp = strchr(lp + 1, '(')) {
+        size_t k = (size_t)(lp - s), b, e, z, a;
+        if (!op_ident_before_paren(s, floor, k, &b, &e))
             continue;
         z = k + 1;
-        while (s[z] && !strchr("(),", s[z]))
+        while (s[z] && s[z] != '(' && s[z] != ')' && s[z] != ',')
             z++;
         if (s[z] != ')')
             continue;
@@ -231,6 +245,8 @@ static const char *const k_pf_suffix[] = {
  * name ahead of the suffix. 1 found, 0 none, -1 too long. */
 static int op_teardown(const char *s, char *td, size_t cap)
 {
+    if (!strchr(s, '_'))
+        return 0;
     for (size_t i = 0; s[i]; i++) {
         size_t e = i, k;
         if (!op_id1((unsigned char)s[i]))
@@ -263,6 +279,8 @@ static int op_cls_lower(int c)
  * at the first '.'. 1 found, 0 none, -1 too long. */
 static int op_free_call(const char *s, char *v, size_t cap)
 {
+    if (!strstr(s, "free"))
+        return 0;
     for (size_t u = 0; s[u]; u++) {
         size_t r = u, e, k, a;
         if (!op_word_before_ok(s, u))
@@ -369,6 +387,8 @@ static int op_pf_line(struct op_pub *p, const struct op_fn *f, size_t j)
     char td[OP_NAME];
     size_t pos = 0;
     int r;
+    if (!strchr(line, '('))
+        return 0;
     while (op_next_call(line, &pos, &c))
         if (op_pf_call(p, &c, j))
             return 2;

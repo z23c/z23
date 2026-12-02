@@ -68,7 +68,7 @@ struct op_fn {
     op_emit_fn emit;
     void *ctx;
     struct op_hset *objs; /* OP_MODE_PUB: file-scope pointer names, per file */
-    int depth, incomment;
+    int depth, incomment, skip_body;
     long lineno;
     struct op_buf sig, work, full, arena;
     size_t *off;
@@ -87,7 +87,12 @@ int op_fn_line(struct op_fn *f, const char *raw, size_t len);
 int op_fn_end(const struct op_fn *f);
 const char *op_body(const struct op_fn *f, size_t j); /* 1-based */
 long op_body_lineno(const struct op_fn *f, size_t j);
-/* Reads one tracked file through the lexer; false on any read failure. */
+/* Reads one tracked file into a reusable buffer (fail-closed on open/read/close). */
+int op_read_file(const char *path, struct op_buf *out);
+/* Feeds a raw byte buffer (may contain NULs) line-by-line through the lexer. */
+int op_feed_buf(struct op_fn *f, const char *name, const char *data, size_t len,
+                int *final_depth);
+/* Reads one tracked file through the lexer; nonzero on any read failure. */
 int op_fn_file(struct op_fn *f, const char *path, int *final_depth);
 /* Splits the parameter list of the current signature into a scratch copy
  * (NUL-separated); returns the part count, 0 for none. */

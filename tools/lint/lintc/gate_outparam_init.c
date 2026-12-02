@@ -61,9 +61,17 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include "lintc.h"
 #include "gate_outparam_init_priv.h"
 
@@ -73,7 +81,8 @@ enum {
     OP_MAXFILES = 16384,
     OP_MAXIMB = 256,
     OP_FREES_CAP = 16384,
-    OP_SET_CAP = 8192
+    OP_SET_CAP = 8192,
+    OP_MAXWORKERS = 8
 };
 
 static const char k_op_baseline[] = "tools/lint/outparam_init_baseline.txt";
@@ -138,40 +147,43 @@ static int op_is_prod(const char *path)
     return 1;
 }
 
-/* A maximal word of [a-z0-9_] ending in _free (a grep for the free-suffixed words). */
-static int op_free_line(void *ctx, const char *line, size_t len)
+static int op_free_record_at(struct op_hset *frees, const char *data, const char *q)
 {
-    struct op_hset *frees = ctx;
-    size_t i = 0;
-    while (i < len) {
-        size_t e = i;
-        int lower = 1;
-        if (!op_idc((unsigned char)line[i])) {
-            i++;
-            continue;
-        }
-        for (; e < len && op_idc((unsigned char)line[e]); e++)
-            lower &= !(line[e] >= 'A' && line[e] <= 'Z');
-        if (lower && e - i >= 6 && memcmp(line + e - 5, "_free", 5) == 0) {
-            char w[OP_NAME];
-            if (e - i >= sizeof w)
-                return die("z23-lint: outparam-init: %s\n", "a *_free word longer than 127 bytes");
-            memcpy(w, line + i, e - i);
-            w[e - i] = '\0';
-            if (op_hset_add(frees, w))
-                return 2;
-        }
-        i = e;
+    const char *b = q;
+    int lower = 1;
+    while (b > data && op_idc((unsigned char)b[-1])) {
+        b--;
+        lower &= !(b[0] >= 'A' && b[0] <= 'Z');
     }
-    return 0;
+    size_t wn = (size_t)((q + 5) - b);
+    if (!lower || wn < 6)
+        return 0;
+    if (wn >= OP_NAME)
+        return die("z23-lint: outparam-init: %s\n", "a *_free word longer than 127 bytes");
+    char w[OP_NAME];
+    memcpy(w, b, wn);
+    w[wn] = '\0';
+    return op_hset_add(frees, w) ? 2 : 0;
 }
 
-static int op_build_frees(struct op_hset *frees)
+/* Scan data[0..len) for maximal [a-z0-9_] words ending in "_free". */
+static int op_free_scan_buf(struct op_hset *frees, const char *data, size_t len)
 {
-    int rc = 0;
-    for (int i = 0; rc == 0 && i < g_op_nfiles; i++)
-        rc = lc_each_line(g_op_path[i], op_free_line, frees, 0);
-    return rc;
+    const char *p = data, *end = data + len;
+    while (p < end) {
+        const char *q = memchr(p, '_', (size_t)(end - p));
+        if (!q)
+            break;
+        if (q + 5 <= end && memcmp(q, "_free", 5) == 0
+            && (q + 5 == end || !op_idc((unsigned char)q[5]))) {
+            if (op_free_record_at(frees, data, q))
+                return 2;
+            p = q + 5;
+        } else {
+            p = q + 1;
+        }
+    }
+    return 0;
 }
 
 static int op_note_imbalance(const char *path, int depth)
@@ -184,18 +196,626 @@ static int op_note_imbalance(const char *path, int depth)
     return 0;
 }
 
-/* Leg 1 over every tracked .c file. */
-static int op_scan_all(struct op_fn *fn)
+/* Phase 1 slice [lo, hi): collect *_free names from tracked .c/.h files. */
+static int op_frees_range(int lo, int hi, struct op_hset *frees, struct op_buf *raw)
 {
     int rc = 0;
-    for (int i = 0; rc == 0 && i < g_op_nfiles; i++) {
+    for (int i = lo; rc == 0 && i < hi; i++) {
+        rc = op_read_file(g_op_path[i], raw);
+        if (rc == 0) {
+            rc = op_free_scan_buf(frees, op_buf_str(raw), raw->n);
+            if (rc != 0)
+                fprintf(stderr, "z23-lint: line handler failed reading %s\n", g_op_path[i]);
+        }
+    }
+    return rc;
+}
+
+/* Phase 2 slice [lo, hi): leg-1 out-parameter scan over tracked .c files. */
+static int op_scan_range(int lo, int hi, struct op_fn *fn_scan, struct op_buf *raw)
+{
+    int rc = 0;
+    for (int i = lo; rc == 0 && i < hi; i++) {
         int depth = 0;
         if (g_op_kind[i] != 'c')
             continue;
-        rc = op_fn_file(fn, g_op_path[i], &depth);
+        rc = op_read_file(g_op_path[i], raw);
+        if (rc == 0)
+            rc = op_feed_buf(fn_scan, g_op_path[i], op_buf_str(raw), raw->n, &depth);
         if (rc == 0 && depth != 0)
             rc = op_note_imbalance(g_op_path[i], depth);
     }
+    return rc;
+}
+
+/* Phase 3 slice [lo, hi): publisher derivation over tracked .c files. */
+static int op_pubfind_range(int lo, int hi, struct op_pub *pub,
+                            struct op_hset *objs, struct op_buf *raw)
+{
+    struct op_fn fn_pub;
+    int rc = 0, depth = 0;
+    op_fn_init(&fn_pub, OP_MODE_PUB, op_pubfind_emit, pub, objs);
+    for (int i = lo; rc == 0 && i < hi; i++) {
+        if (g_op_kind[i] != 'c')
+            continue;
+        rc = op_read_file(g_op_path[i], raw);
+        if (rc == 0)
+            rc = op_feed_buf(&fn_pub, g_op_path[i], op_buf_str(raw), raw->n, &depth);
+    }
+    op_fn_free(&fn_pub);
+    return rc;
+}
+
+/* Phase 4 slice [lo, hi): publish/free analyzer over production .c files. */
+static int op_pubfree_range(int lo, int hi, struct op_pub *pub,
+                            struct op_buf *raw, int *nprod_out)
+{
+    struct op_fn fn_free;
+    int rc = 0, nprod = 0;
+    op_fn_init(&fn_free, OP_MODE_FREE, op_pubfree_emit, pub, NULL);
+    for (int i = lo; rc == 0 && i < hi; i++) {
+        int depth = 0;
+        if (g_op_kind[i] != 'c' || !op_is_prod(g_op_path[i]))
+            continue;
+        nprod++;
+        rc = op_read_file(g_op_path[i], raw);
+        if (rc == 0)
+            rc = op_feed_buf(&fn_free, g_op_path[i], op_buf_str(raw), raw->n, &depth);
+    }
+    op_fn_free(&fn_free);
+    *nprod_out = nprod;
+    return rc;
+}
+
+static int op_write_all(int fd, const void *buf, size_t n)
+{
+    const char *p = buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return 2;
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return 0;
+}
+
+static int op_set_cloexec(int fd)
+{
+    return fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 ? 0 : 2;
+}
+
+static int op_close_fd(int *fd)
+{
+    int f = *fd;
+    *fd = -1;
+    return f >= 0 ? close(f) : 0;
+}
+
+static int op_make_pipe(int p[2])
+{
+    if (pipe(p) != 0)
+        return 2;
+    if (op_set_cloexec(p[0]) || op_set_cloexec(p[1])) {
+        (void)close(p[0]);
+        (void)close(p[1]);
+        return 2;
+    }
+    return 0;
+}
+
+static int op_worker_count(void)
+{
+    if (g_op_nfiles < 64)
+        return 1;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 1)
+        return 1;
+    return n > OP_MAXWORKERS ? OP_MAXWORKERS : (int)n;
+}
+
+typedef int (*op_worker_fn)(int lo, int hi, int out_fd, const void *ctx);
+
+static int op_drain_one(struct pollfd *pfd, struct op_buf *dst)
+{
+    char tmp[16384];
+    ssize_t n = read(pfd->fd, tmp, sizeof tmp);
+    if (n > 0)
+        return op_buf_put(dst, tmp, (size_t)n) ? -1 : 0;
+    if (n < 0 && errno == EINTR)
+        return 0;
+    int close_rc = op_close_fd(&pfd->fd);
+    return (n < 0 || close_rc != 0) ? -1 : 1;
+}
+
+static int op_drain_fds(int nfds, int *fds, struct op_buf *bufs)
+{
+    struct pollfd pfds[OP_MAXWORKERS * 2];
+    int open_n = nfds, io_err = 0;
+    for (int i = 0; i < nfds; i++) {
+        pfds[i].fd = fds[i];
+        pfds[i].events = POLLIN;
+        pfds[i].revents = 0;
+    }
+    while (open_n > 0) {
+        int rc = poll(pfds, (nfds_t)nfds, -1);
+        if (rc < 0) {
+            if (errno == EINTR)
+                continue;
+            io_err = 1;
+            break;
+        }
+        for (int i = 0; i < nfds; i++) {
+            if (pfds[i].fd < 0 || pfds[i].revents == 0)
+                continue;
+            int dr = op_drain_one(&pfds[i], &bufs[i]);
+            if (dr != 0) {
+                if (dr < 0) {
+                    io_err = 1;
+                    (void)op_close_fd(&pfds[i].fd);
+                }
+                open_n--;
+            }
+        }
+    }
+    for (int i = 0; i < nfds; i++)
+        if (op_close_fd(&pfds[i].fd) != 0)
+            io_err = 1;
+    return io_err;
+}
+
+static int op_reap_workers(int spawned, const pid_t *pids, int *w_fail)
+{
+    int any_fail = 0;
+    for (int i = 0; i < spawned; i++) {
+        int st = 0;
+        pid_t got;
+        do {
+            got = waitpid(pids[i], &st, 0);
+        } while (got < 0 && errno == EINTR);
+        w_fail[i] = (got != pids[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0);
+        any_fail |= w_fail[i];
+    }
+    return any_fail;
+}
+
+static void op_kill_all(int spawned, const pid_t *pids)
+{
+    for (int i = 0; i < spawned; i++)
+        if (pids[i] > 0)
+            (void)kill(pids[i], SIGKILL);
+}
+
+static void op_replay_stderr(int spawned, const struct op_buf *err, const int *w_fail)
+{
+    for (int i = 0; i < spawned; i++) {
+        if (err[i].n > 0)
+            (void)fwrite(err[i].p, 1, err[i].n, stderr);
+        if (w_fail[i])
+            break;
+    }
+}
+
+static int op_child_exec(op_worker_fn fn, int lo, int hi, const void *ctx,
+                         int out_wr, int err_wr)
+{
+    int rc = 0;
+    if (err_wr != STDERR_FILENO && dup2(err_wr, STDERR_FILENO) < 0)
+        rc = 2;
+    if (err_wr != STDERR_FILENO && close(err_wr) != 0)
+        rc = 2;
+    if (rc == 0)
+        rc = fn(lo, hi, out_wr, ctx);
+    if (fflush(stderr) != 0)
+        rc = 2;
+    if (close(out_wr) != 0)
+        rc = 2;
+    return rc ? 2 : 0;
+}
+
+static int op_par_spawn_one(int lo, int hi, op_worker_fn fn, const void *ctx,
+                            int *fds, pid_t *pids, int *spawned, int *close_err)
+{
+    int op[2], ep[2];
+    if (op_make_pipe(op))
+        return 2;
+    if (op_make_pipe(ep)) {
+        (void)close(op[0]);
+        (void)close(op[1]);
+        return 2;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        (void)close(op[0]);
+        (void)close(op[1]);
+        (void)close(ep[0]);
+        (void)close(ep[1]);
+        return 2;
+    }
+    if (pid == 0) {
+        for (int k = 0; k < (*spawned) * 2; k++)
+            (void)close(fds[k]);
+        (void)close(op[0]);
+        (void)close(ep[0]);
+        _exit(op_child_exec(fn, lo, hi, ctx, op[1], ep[1]));
+    }
+    pids[*spawned] = pid;
+    fds[(*spawned) * 2] = op[0];
+    fds[(*spawned) * 2 + 1] = ep[0];
+    (*spawned)++;
+    int c1 = close(op[1]);
+    int c2 = close(ep[1]);
+    if (c1 != 0 || c2 != 0)
+        *close_err = 1;
+    return *close_err ? 2 : 0;
+}
+
+static int op_par_run(int nw, op_worker_fn fn, const void *ctx, struct op_buf *out)
+{
+    pid_t pids[OP_MAXWORKERS];
+    int fds[OP_MAXWORKERS * 2];
+    int w_fail[OP_MAXWORKERS];
+    struct op_buf bufs[OP_MAXWORKERS * 2];
+    int spawned = 0, spawn_err = 0, close_err = 0;
+    memset(bufs, 0, sizeof bufs);
+    memset(w_fail, 0, sizeof w_fail);
+    if (fflush(NULL) != 0)
+        return 2;
+    for (int w = 0; w < nw; w++) {
+        int lo = (g_op_nfiles * w) / nw;
+        int hi = (g_op_nfiles * (w + 1)) / nw;
+        if (op_par_spawn_one(lo, hi, fn, ctx, fds, pids, &spawned, &close_err)) {
+            spawn_err = 1;
+            break;
+        }
+    }
+    int io_err = 0;
+    if (close_err) {
+        op_kill_all(spawned, pids);
+        for (int k = 0; k < spawned * 2; k++)
+            (void)close(fds[k]);
+    } else {
+        io_err = op_drain_fds(spawned * 2, fds, bufs);
+    }
+    int any_fail = op_reap_workers(spawned, pids, w_fail);
+    struct op_buf errs[OP_MAXWORKERS];
+    for (int i = 0; i < spawned; i++) {
+        out[i] = bufs[i * 2];
+        errs[i] = bufs[i * 2 + 1];
+    }
+    op_replay_stderr(spawned, errs, w_fail);
+    for (int i = 0; i < spawned; i++)
+        op_buf_free(&errs[i]);
+    return (spawn_err || close_err || io_err || any_fail) ? 2 : 0;
+}
+
+static int op_write_hset(int out_fd, const struct op_hset *h)
+{
+    int n = h->n;
+    if (op_write_all(out_fd, &n, sizeof n))
+        return 2;
+    return n > 0 ? op_write_all(out_fd, h->nm, (size_t)n * OP_NAME) : 0;
+}
+
+static int op_merge_hset(struct op_hset *dst, const struct op_buf *b, int max_n)
+{
+    int n = 0;
+    if (b->n < sizeof n)
+        return 2;
+    memcpy(&n, b->p, sizeof n);
+    if (n < 0 || n > max_n || b->n != sizeof n + (size_t)n * OP_NAME)
+        return 2;
+    const char *p = b->p + sizeof n;
+    for (int i = 0; i < n; i++, p += OP_NAME) {
+        if (!memchr(p, '\0', OP_NAME) || op_hset_add(dst, p))
+            return 2;
+    }
+    return 0;
+}
+
+static int op_frees_worker(int lo, int hi, int out_fd, const void *ctx)
+{
+    (void)ctx;
+    struct op_hset frees;
+    struct op_buf raw = { 0 };
+    memset(&frees, 0, sizeof frees);
+    int rc = op_hset_init(&frees, OP_FREES_CAP);
+    if (rc == 0)
+        rc = op_frees_range(lo, hi, &frees, &raw);
+    if (rc == 0)
+        rc = op_write_hset(out_fd, &frees);
+    op_buf_free(&raw);
+    op_hset_free(&frees);
+    return rc;
+}
+
+static int op_pubfind_worker(int lo, int hi, int out_fd, const void *ctx)
+{
+    (void)ctx;
+    struct op_hset pubs, objs;
+    struct op_pub pub;
+    struct op_buf raw = { 0 };
+    memset(&pubs, 0, sizeof pubs);
+    memset(&objs, 0, sizeof objs);
+    memset(&pub, 0, sizeof pub);
+    int rc = (op_hset_init(&pubs, OP_SET_CAP) || op_hset_init(&objs, OP_SET_CAP)) ? 2 : 0;
+    pub.found = &pubs;
+    if (rc == 0)
+        rc = op_pubfind_range(lo, hi, &pub, &objs, &raw);
+    if (rc == 0)
+        rc = op_write_hset(out_fd, &pubs);
+    op_buf_free(&raw);
+    op_pub_free(&pub);
+    op_hset_free(&objs);
+    op_hset_free(&pubs);
+    return rc;
+}
+
+struct op_scan_hdr {
+    long nfuncs, nparams;
+    int nfind, nimb;
+};
+
+struct op_imb_rec {
+    char file[OP_PATH];
+    int depth;
+};
+
+static int op_scan_worker(int lo, int hi, int out_fd, const void *ctx)
+{
+    struct op_scan scan;
+    struct op_fn fn_scan;
+    struct op_buf raw = { 0 };
+    memset(&scan, 0, sizeof scan);
+    g_op_nimb = 0;
+    scan.frees = ctx;
+    op_fn_init(&fn_scan, OP_MODE_SCAN, op_scan_emit, &scan, NULL);
+    int rc = op_scan_range(lo, hi, &fn_scan, &raw);
+    if (rc == 0) {
+        struct op_scan_hdr h = { scan.nfuncs, scan.nparams, scan.nfind, g_op_nimb };
+        rc = op_write_all(out_fd, &h, sizeof h);
+        if (rc == 0 && h.nfind > 0)
+            rc = op_write_all(out_fd, scan.find, (size_t)h.nfind * sizeof *scan.find);
+        for (int i = 0; rc == 0 && i < h.nimb; i++) {
+            struct op_imb_rec ir;
+            memset(&ir, 0, sizeof ir);
+            memcpy(ir.file, g_op_imb_file[i], OP_PATH);
+            ir.depth = g_op_imb_depth[i];
+            rc = op_write_all(out_fd, &ir, sizeof ir);
+        }
+    }
+    op_fn_free(&fn_scan);
+    op_buf_free(&raw);
+    op_scan_free(&scan);
+    return rc;
+}
+
+struct op_free_hdr {
+    long nfuncs;
+    int nprod, nhit;
+};
+
+static int op_pubfree_worker(int lo, int hi, int out_fd, const void *ctx)
+{
+    struct op_pub pub;
+    struct op_buf raw = { 0 };
+    int nprod = 0;
+    memset(&pub, 0, sizeof pub);
+    pub.known = ctx;
+    int rc = op_pubfree_range(lo, hi, &pub, &raw, &nprod);
+    if (rc == 0) {
+        struct op_free_hdr h = { pub.nfuncs, nprod, pub.nhit };
+        rc = op_write_all(out_fd, &h, sizeof h);
+        if (rc == 0 && h.nhit > 0)
+            rc = op_write_all(out_fd, pub.hit, (size_t)h.nhit * sizeof *pub.hit);
+    }
+    op_buf_free(&raw);
+    op_pub_free(&pub);
+    return rc;
+}
+
+static int op_add_nonneg(long *acc, long delta, long cap)
+{
+    if (delta < 0 || delta > cap - *acc)
+        return 2;
+    *acc += delta;
+    return 0;
+}
+
+static int op_vec_append(void **arr, int *len, int *cap_io, size_t elem_sz,
+                         int init_cap, const void *src, int n)
+{
+    if (n == 0)
+        return 0;
+    if (n < 0 || *len > (1 << 24) - n)
+        return 2;
+    if (*len + n > *cap_io) {
+        int cap = *cap_io ? *cap_io : init_cap;
+        while (cap < *len + n)
+            cap *= 2;
+        void *na = realloc(*arr, (size_t)cap * elem_sz); // raw-alloc-ok:lint-runtime
+        if (!na)
+            return die("z23-lint: outparam-init: out of memory\n", "");
+        *arr = na;
+        *cap_io = cap;
+    }
+    memcpy((char *)*arr + (size_t)*len * elem_sz, src, (size_t)n * elem_sz);
+    *len += n;
+    return 0;
+}
+
+static int op_check_findings(const char *p, int n)
+{
+    for (int i = 0; i < n; i++, p += sizeof(struct op_finding)) {
+        struct op_finding fd;
+        memcpy(&fd, p, sizeof fd);
+        if (!memchr(fd.key, '\0', sizeof fd.key)
+            || !memchr(fd.file, '\0', sizeof fd.file))
+            return 2;
+    }
+    return 0;
+}
+
+static int op_check_pubhits(const char *p, int n)
+{
+    for (int i = 0; i < n; i++, p += sizeof(struct op_pubhit)) {
+        struct op_pubhit ph;
+        memcpy(&ph, p, sizeof ph);
+        if (!memchr(ph.file, '\0', sizeof ph.file)
+            || !memchr(ph.fn, '\0', sizeof ph.fn)
+            || !memchr(ph.setter, '\0', sizeof ph.setter)
+            || !memchr(ph.obj, '\0', sizeof ph.obj))
+            return 2;
+    }
+    return 0;
+}
+
+static int op_merge_imbs(const char *p, int nimb)
+{
+    for (int i = 0; i < nimb; i++, p += sizeof(struct op_imb_rec)) {
+        struct op_imb_rec ir;
+        memcpy(&ir, p, sizeof ir);
+        if (!memchr(ir.file, '\0', OP_PATH) || op_note_imbalance(ir.file, ir.depth))
+            return 2;
+    }
+    return 0;
+}
+
+static int op_scan_merge(struct op_scan *scan, const struct op_buf *b)
+{
+    struct op_scan_hdr h;
+    if (b->n < sizeof h)
+        return 2;
+    memcpy(&h, b->p, sizeof h);
+    if (h.nfind < 0 || h.nimb < 0 || h.nimb > OP_MAXIMB)
+        return 2;
+    size_t rem = b->n - sizeof h;
+    if ((size_t)h.nfind > rem / sizeof(struct op_finding))
+        return 2;
+    size_t sz_find = (size_t)h.nfind * sizeof(struct op_finding);
+    rem -= sz_find;
+    if ((size_t)h.nimb > rem / sizeof(struct op_imb_rec)
+        || rem != (size_t)h.nimb * sizeof(struct op_imb_rec))
+        return 2;
+    if (op_add_nonneg(&scan->nfuncs, h.nfuncs, LONG_MAX)
+        || op_add_nonneg(&scan->nparams, h.nparams, LONG_MAX))
+        return 2;
+    const char *p = b->p + sizeof h;
+    if (op_check_findings(p, h.nfind))
+        return 2;
+    void *arr = scan->find;
+    int frc = h.nfind > 0 ? op_vec_append(&arr, &scan->nfind, &scan->capfind,
+                                          sizeof *scan->find, 512, p, h.nfind) : 0;
+    scan->find = arr;
+    if (frc)
+        return 2;
+    return op_merge_imbs(p + sz_find, h.nimb);
+}
+
+static int op_pubfree_merge(struct op_pub *pub, int *nprod, const struct op_buf *b)
+{
+    struct op_free_hdr h;
+    if (b->n < sizeof h)
+        return 2;
+    memcpy(&h, b->p, sizeof h);
+    if (h.nhit < 0)
+        return 2;
+    size_t rem = b->n - sizeof h;
+    if ((size_t)h.nhit > rem / sizeof(struct op_pubhit)
+        || rem != (size_t)h.nhit * sizeof(struct op_pubhit))
+        return 2;
+    long nprod_l = *nprod;
+    if (op_add_nonneg(&pub->nfuncs, h.nfuncs, LONG_MAX)
+        || op_add_nonneg(&nprod_l, h.nprod, INT_MAX))
+        return 2;
+    *nprod = (int)nprod_l;
+    const char *p = b->p + sizeof h;
+    if (op_check_pubhits(p, h.nhit))
+        return 2;
+    void *arr = pub->hit;
+    int hrc = h.nhit > 0 ? op_vec_append(&arr, &pub->nhit, &pub->caphit,
+                                         sizeof *pub->hit, 64, p, h.nhit) : 0;
+    pub->hit = arr;
+    return hrc ? 2 : 0;
+}
+
+static int op_build_frees(struct op_hset *frees)
+{
+    int nw = op_worker_count();
+    if (nw <= 1) {
+        struct op_buf raw = { 0 };
+        int rc = op_frees_range(0, g_op_nfiles, frees, &raw);
+        op_buf_free(&raw);
+        return rc;
+    }
+    struct op_buf out[OP_MAXWORKERS];
+    memset(out, 0, sizeof out);
+    int rc = op_par_run(nw, op_frees_worker, NULL, out);
+    for (int w = 0; rc == 0 && w < nw; w++)
+        rc = op_merge_hset(frees, &out[w], OP_FREES_CAP);
+    for (int w = 0; w < nw; w++)
+        op_buf_free(&out[w]);
+    return rc;
+}
+
+static int op_scan_all(struct op_fn *fn)
+{
+    int nw = op_worker_count();
+    if (nw <= 1) {
+        struct op_buf raw = { 0 };
+        int rc = op_scan_range(0, g_op_nfiles, fn, &raw);
+        op_buf_free(&raw);
+        return rc;
+    }
+    struct op_buf out[OP_MAXWORKERS];
+    struct op_scan *scan = fn->ctx;
+    memset(out, 0, sizeof out);
+    int rc = op_par_run(nw, op_scan_worker, scan->frees, out);
+    for (int w = 0; rc == 0 && w < nw; w++)
+        rc = op_scan_merge(scan, &out[w]);
+    for (int w = 0; w < nw; w++)
+        op_buf_free(&out[w]);
+    return rc;
+}
+
+static int op_pubfind_all(struct op_pub *pub, struct op_hset *objs)
+{
+    int nw = op_worker_count();
+    if (nw <= 1) {
+        struct op_buf raw = { 0 };
+        int rc = op_pubfind_range(0, g_op_nfiles, pub, objs, &raw);
+        op_buf_free(&raw);
+        return rc;
+    }
+    struct op_buf out[OP_MAXWORKERS];
+    memset(out, 0, sizeof out);
+    int rc = op_par_run(nw, op_pubfind_worker, NULL, out);
+    for (int w = 0; rc == 0 && w < nw; w++)
+        rc = op_merge_hset(pub->found, &out[w], OP_SET_CAP);
+    for (int w = 0; w < nw; w++)
+        op_buf_free(&out[w]);
+    return rc;
+}
+
+static int op_pubfree_all(struct op_pub *pub, int *nprod_out)
+{
+    int nw = op_worker_count();
+    *nprod_out = 0;
+    if (nw <= 1) {
+        struct op_buf raw = { 0 };
+        int rc = op_pubfree_range(0, g_op_nfiles, pub, &raw, nprod_out);
+        op_buf_free(&raw);
+        return rc;
+    }
+    struct op_buf out[OP_MAXWORKERS];
+    memset(out, 0, sizeof out);
+    int rc = op_par_run(nw, op_pubfree_worker, pub->known, out);
+    for (int w = 0; rc == 0 && w < nw; w++)
+        rc = op_pubfree_merge(pub, nprod_out, &out[w]);
+    for (int w = 0; w < nw; w++)
+        op_buf_free(&out[w]);
     return rc;
 }
 
@@ -272,42 +892,6 @@ static int op_check_imbalance(const struct op_hset *allow)
                     allow->nm[i], k_op_allow);
     }
     return bad > 0;
-}
-
-/* Publisher finder over every tracked .c file, then the publish/free analyzer
- * over the production ones. rc 0 or a fatal code; *failed set on a dangling
- * published pointer. */
-static int op_leg2(struct op_pub *pub, struct op_hset *pubs, struct op_hset *objs,
-                   long *scanned, int *failed)
-{
-    struct op_fn fn;
-    int rc = 0, depth, nprod = 0;
-    op_fn_init(&fn, OP_MODE_PUB, op_pubfind_emit, pub, objs);
-    for (int i = 0; rc == 0 && i < g_op_nfiles; i++)
-        if (g_op_kind[i] == 'c')
-            rc = op_fn_file(&fn, g_op_path[i], &depth);
-    op_fn_free(&fn);
-    if (rc == 0)
-        rc = gate_require_scanned(pubs->n, 20, OP_GATE,
-            "expected >=20 publisher functions (a store of a caller pointer into a file-scope var); the derivation is empty");
-    pub->known = pubs;
-    op_fn_init(&fn, OP_MODE_FREE, op_pubfree_emit, pub, NULL);
-    for (int i = 0; rc == 0 && i < g_op_nfiles; i++) {
-        if (g_op_kind[i] != 'c' || !op_is_prod(g_op_path[i]))
-            continue;
-        nprod++;
-        rc = op_fn_file(&fn, g_op_path[i], &depth);
-    }
-    op_fn_free(&fn);
-    if (rc == 0)
-        rc = gate_require_scanned(nprod, 1000, OP_GATE,
-            "expected >=1000 production .c files after excluding harnesses");
-    *scanned = pub->nfuncs;
-    if (rc == 0)
-        rc = gate_require_scanned((int)pub->nfuncs, 5000, OP_GATE,
-            "the publish/free analyzer walked almost no function bodies");
-    *failed = rc == 0 && pub->nhit > 0;
-    return rc;
 }
 
 static void op_report_pubfree(const struct op_pub *pub)
@@ -467,10 +1051,32 @@ static int op_gate_init(struct op_gate *g)
     return 0;
 }
 
-/* Floors, collection, both legs. rc nonzero is a fatal 2. */
+static int op_phase_leg2(struct op_gate *g, int *pub_failed, long *pub_scanned)
+{
+    int nprod = 0;
+    int rc = op_pubfind_all(&g->pub, &g->objs);
+    if (rc == 0)
+        rc = gate_require_scanned(g->pubs.n, 20, OP_GATE,
+            "expected >=20 publisher functions (a store of a caller pointer into a file-scope var); the derivation is empty");
+    g->pub.known = &g->pubs;
+    if (rc == 0)
+        rc = op_pubfree_all(&g->pub, &nprod);
+    if (rc == 0)
+        rc = gate_require_scanned(nprod, 1000, OP_GATE,
+            "expected >=1000 production .c files after excluding harnesses");
+    *pub_scanned = g->pub.nfuncs;
+    if (rc == 0)
+        rc = gate_require_scanned((int)g->pub.nfuncs, 5000, OP_GATE,
+            "the publish/free analyzer walked almost no function bodies");
+    *pub_failed = rc == 0 && g->pub.nhit > 0;
+    return rc;
+}
+
+/* Floors, collection, both legs in strict stock phase order. rc nonzero is fatal 2. */
 static int op_phase_scan(struct op_gate *g, int *imb_failed, int *pub_failed, long *pub_scanned)
 {
     int rc = op_collect();
+    g_op_nimb = 0;
     if (rc == 0)
         rc = gate_require_scanned(op_count_kind('c'), 2000, OP_GATE,
             "expected thousands of tracked .c files; the git ls-files producer is empty");
@@ -492,7 +1098,7 @@ static int op_phase_scan(struct op_gate *g, int *imb_failed, int *pub_failed, lo
     if (rc == 0)
         *imb_failed = op_check_imbalance(&g->allow);
     if (rc == 0)
-        rc = op_leg2(&g->pub, &g->pubs, &g->objs, pub_scanned, pub_failed);
+        rc = op_phase_leg2(g, pub_failed, pub_scanned);
     return rc;
 }
 
