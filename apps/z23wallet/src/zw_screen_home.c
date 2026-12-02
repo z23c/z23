@@ -232,6 +232,9 @@ static void banner_text(const struct zw_model *m, const struct sync_view *v, cha
 {
     bool behind = v->tip_age > 3600;
     switch (v->s) {
+    case ZW_SYNC_HELD:
+        snprintf(t, cap, "This node cannot apply blocks on this Ironwood network. Node tip %s.", v->h);
+        break;
     case ZW_SYNC_SYNCING:
         snprintf(t, cap, "Syncing blockchain\n%s %s%s%s%s", v->ironwood ? "Node tip" : "Validated block",
                  v->h, behind ? " " MID " " : "",

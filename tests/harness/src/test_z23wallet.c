@@ -1849,6 +1849,42 @@ static void test_release2_home(void)
     node_stop(&n);
 }
 
+static void test_ironwood_application_status(void)
+{
+    static const struct { const char *chain, *field; bool held; } cases[] = {
+        {"ironwood-rel2", ",\"ironwood_block_application\":\"held\"", true},
+        {"ironwood-rel2", ",\"ironwood_block_application\":\"rehearsal\"", false},
+        {"ironwood-rel2", "", false},
+        {"ironwood-rel2", ",\"ironwood_block_application\":true", false},
+        {"main", ",\"ironwood_block_application\":\"held\"", false},
+    };
+    struct scene s = {0};
+    struct node n;
+    if (!node_start(&n, NULL, "ironwood_hold")) {
+        CHECK("Ironwood block application fixture starts", false);
+        node_stop(&n);
+        return;
+    }
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char body[192];
+        snprintf(body, sizeof(body), "{\"chain\":\"%s\",\"blocks\":0,\"headers\":3%s}",
+                 cases[i].chain, cases[i].field);
+        write_file(n.dir, "getblockchaininfo.json", body);
+        struct zw_result r = {.generation = s.m.generation};
+        bool ok = zw_query_run(n.rpc, ZW_Q_CHAIN, &r) == ZW_OK;
+        zw_model_apply(&s.m, &r);
+        scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+        CHECK("only an explicit Ironwood hold replaces the sync banner and progress bar",
+              ok && (strstr(gui_ui_get(s.ui, "home.banner"), "cannot apply blocks") != NULL) == cases[i].held &&
+              (node_of(&s, "h_sync_bar") != NULL) != cases[i].held);
+        CHECK("the wallet status bar identifies a held Ironwood profile",
+              (strstr(gui_ui_get(s.ui, "status.label"), "on hold") != NULL) == cases[i].held);
+    }
+    scene_free(&s);
+    node_stop(&n);
+}
+
 static void test_reported_coin_units(void)
 {
     static const struct { const char *chain, *amount; bool locator_testnet; } cases[] = {
@@ -3039,6 +3075,7 @@ int test_z23wallet(void)
     test_wallet_balance_reports();
     test_home_synced();
     test_reported_coin_units();
+    test_ironwood_application_status();
     test_release2_home();
     test_home_states();
     test_home_no_node();

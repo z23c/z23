@@ -197,6 +197,7 @@ enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_
 struct zw_chain {
     int64_t blocks, headers, tiptime;
     int32_t progress_permille;
+    bool application_held;
     char chain[16];
     bool provisional, ibd, reports_genesis;
 };
@@ -275,7 +276,7 @@ void zw_watchdog_line(int phase, uint16_t port, char *buf, size_t cap);
 enum zw_conn { ZW_CONN_STARTING, ZW_CONN_NOT_FOUND, ZW_CONN_REFUSED, ZW_CONN_WARMING,
                ZW_CONN_AUTH, ZW_CONN_BAD_REPLY, ZW_CONN_ONLINE };
 enum zw_sync { ZW_SYNC_CONNECTING, ZW_SYNC_SYNCED, ZW_SYNC_SYNCING, ZW_SYNC_FINDING,
-               ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL };
+               ZW_SYNC_STALE, ZW_SYNC_PEERLESS, ZW_SYNC_SKEW, ZW_SYNC_LOCAL, ZW_SYNC_HELD };
 enum zw_menu { ZW_MENU_NONE, ZW_MENU_FILE, ZW_MENU_EDIT, ZW_MENU_HELP, ZW_MENU_ROW, ZW_MENU_CONNECTION, ZW_MENU_TXROW };
 
 struct zw_receive {

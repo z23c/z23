@@ -275,6 +275,7 @@ static void status_label(const struct zw_model *m, int64_t now_s, char *buf, siz
     }
     if (!m->have_chain) { snprintf(buf, cap, "Connected"); return; }
     switch (zw_sync_classify(m, now_s)) {
+    case ZW_SYNC_HELD: snprintf(buf, cap, "Ironwood validation on hold (block %s)", h); break;
     case ZW_SYNC_SYNCING: snprintf(buf, cap, "Syncing (%lld)", (long long)m->chain.blocks); break;
     case ZW_SYNC_FINDING: snprintf(buf, cap, "Syncing (block %lld)", (long long)m->chain.blocks); break;
     case ZW_SYNC_PEERLESS: snprintf(buf, cap, "No peers (block %s)", h); break;

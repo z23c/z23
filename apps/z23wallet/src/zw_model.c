@@ -245,6 +245,7 @@ enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s)
 {
     if (m->conn != ZW_CONN_ONLINE || !m->have_chain) return ZW_SYNC_CONNECTING;
     const struct zw_chain *c = &m->chain;
+    if (c->application_held && zw_ironwood_network_name(m)) return ZW_SYNC_HELD;
     if (!strcmp(c->chain, "regtest")) return ZW_SYNC_LOCAL;
     int64_t age = c->tiptime > 0 ? now_s - c->tiptime : -1;
     int64_t peers = peers_of(m);
@@ -347,9 +348,9 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
     k |= bit(m->profile == ZW_PROFILE_ZCLASSICD, 18);
     k |= bit(m->narrow, 19) | bit(m->about_open, 20) | bit(m->msg[0] != 0, 21);
     k |= bit(peers_of(m) == 0, 22) | bit(m->have_info && m->info.has_solps, 23);
-    k |= (uint32_t)(zw_sync_classify(m, m->now_s) & 7u) << 24;
+    uint64_t sync_key = (uint64_t)zw_sync_classify(m, m->now_s) << 40;
     if (screen == ZW_SCREEN_ACTIVITY) k |= zw_activity_key_bits(m);
-    return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
+    return sync_key | k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30) |
            bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31) |
            ((uint64_t)(zw_ironwood_network_name(m) != NULL) << 32) |

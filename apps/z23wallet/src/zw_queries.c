@@ -55,6 +55,7 @@ static bool parse_chain(const struct json_value *r, struct zw_chain *c)
     c->tiptime = zw_geti(r, "tiptime", zw_geti(r, "mediantime", 0));
     c->ibd = json_flag(r, "initialblockdownload");
     copy_str(c->chain, sizeof(c->chain), r, "chain");
+    c->application_held = !strcmp(json_get_str(json_get(r, "ironwood_block_application")), "held");
     const struct json_value *p = json_get(r, "verificationprogress");
     double d = p && p->type == JSON_REAL ? p->val.d : p && p->type == JSON_INT ? (double)p->val.i : 0.0;
     c->progress_permille = (int32_t)lround((d < 0 ? 0 : d > 1 ? 1 : d) * 1000.0);
