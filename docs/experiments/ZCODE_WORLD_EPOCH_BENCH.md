@@ -78,3 +78,12 @@ DEVBUILD_CLASS=light devbuild --wait "$out_dir/world-epoch-bench"
 
 Add `-DVCS_WORLD_EPOCH_TESTING` to run the contention and controlled
 interleaving checks. Timing depends on host load and scheduler admission.
+
+After adding `vcs_world_epoch_publish_expected`, the module source SHA-256 was
+`70e434eb341c6d68c37f6114547bf2eb27117092a2e151c5d8ae535a9b1012f8`.
+The benchmark was rebuilt byte-identically to the executable above: it calls
+unbound publication and the link discards the unused expected-root entry point.
+A second run at 2026-12-02T19:03:05Z measured publication p50/p99 of 40/150 ns
+and rollback p50/p99 of 11.041/16.461 us, with zero torn reads and 512 of 601
+full-workload deadlines missed under the observed load. These figures do not
+measure the expected-root comparison.
