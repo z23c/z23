@@ -6,14 +6,44 @@
 #include "controllers/network_controller.h"
 #include "controllers/strong_params.h"
 #include "json/json.h"
+#include "net/addrman.h"
 #include "net/connman.h"
 #include "net/netbase.h"
 #include "net/onion_stream.h"
+#include "net/protocol.h"
 #include "services/configured_sync_peers.h"
 #include "util/log_macros.h"
 
 #include <stdio.h>
 #include <string.h>
+
+/* Consult only synchronized capability observations whose writers hold the
+ * same lock (addrman.cs via addrman_find_info, and cs_nodes for
+ * addnode_statics). Reading cm->addnodes[] directly is avoided here because
+ * sealed core/modules/net/src/noise_upgrade.c writes it without a shared lock. */
+void network_addnode_preserve_known_services(struct connman *cm,
+                                             struct net_address *addr)
+{
+    if (!cm || !addr)
+        return;
+
+    struct addr_info info;
+    if (addrman_find_info(&cm->manager.addrman, &addr->svc, &info))
+        addr->nServices |= (info.addr.nServices & NODE_NOISE_HYBRID);
+
+    bool static_known = false;
+    zcl_mutex_lock(&cm->manager.cs_nodes);
+    for (int i = 0; i < MAX_ADDNODES; i++) {
+        if (cm->addnode_statics[i].known &&
+            net_service_eq(&cm->addnode_statics[i].svc, &addr->svc)) {
+            static_known = true;
+            break;
+        }
+    }
+    zcl_mutex_unlock(&cm->manager.cs_nodes);
+    if (static_known)
+        addr->nServices |= NODE_NOISE_HYBRID;
+}
 
 bool network_addnode_rpc(const struct json_value *params, bool help,
                          struct json_value *result)
@@ -88,6 +118,10 @@ bool network_addnode_rpc(const struct json_value *params, bool help,
             LOG_INFO("net", "onion addnode RPC queued target=%s cmd=%s",
                      node_str, cmd);
         }
+
+        /* Preserve learned NODE_NOISE_HYBRID capability from synchronized
+         * observations before direct dial. */
+        network_addnode_preserve_known_services(cm, &addr);
 
         /* Direct connect — don't rely on addrman random selection. */
         connman_open_connection(cm, &addr);

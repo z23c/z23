@@ -11,6 +11,7 @@
 
 struct connman;
 struct msg_processor;
+struct net_address;
 struct onion_stream_stages;
 struct peer_lifecycle_summary;
 
@@ -32,6 +33,12 @@ bool network_onion_remote_status_rpc(const struct json_value *params,
                                      bool help, struct json_value *result);
 bool network_addnode_rpc(const struct json_value *params, bool help,
                          struct json_value *result);
+/* Merge previously learned NODE_NOISE_HYBRID capability for addr->svc from
+ * synchronized capability tables (addrman under addrman.cs and learned Noise
+ * static keys under cs_nodes) so addnode add/onetry retries do not downgrade
+ * known Noise peers to plaintext. */
+void network_addnode_preserve_known_services(struct connman *cm,
+                                             struct net_address *addr);
 const char *network_onion_first_incomplete_stage(
     bool tor_enabled, bool tor_requested, bool dial_ready,
     const struct onion_stream_stages *stream,
