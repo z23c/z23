@@ -2054,15 +2054,44 @@ static bool dl_outbox_body(const struct dl_row *r, const char *event,
     return w > 0 && (size_t)w < cap;
 }
 
+/* Extract only a registered gate. The diagnostic suffix can carry local paths. */
+static const char *dl_mail_lint_gate(const struct dl_row *r)
+{
+    static const char *const names[] = {
+#define LINT_GATE(name, base, cmd, flags) name,
+#include "../lint/lintc/gates.def"
+#undef LINT_GATE
+    };
+    const char *line = r->detail;
+    if (strcmp(r->dimension, "lint") != 0) return "";
+    if (strncmp(line, "lint ", 5) == 0) line += 5;
+    if (strncmp(line, "FAIL ", 5) != 0) return "";
+    line += 5;
+    const char *end = strchr(line, ':');
+    if (!end) return "";
+    size_t n = (size_t)(end - line);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strlen(names[i]) == n && memcmp(names[i], line, n) == 0)
+            return names[i];
+    return "";
+}
+
 /* The row that always fits: alphabet-constrained fields only, so a body
  * that somehow will not compose never cancels the outcome. Same fail-safe
  * shape as the worker leaf's reduced result mail. */
 static void dl_outbox_body_reduced(const struct dl_row *r, const char *event,
                                    char *out, size_t cap)
 {
+    const char *dim = r->dimension;
+    if (strcmp(dim, "generated") && strcmp(dim, "compile") &&
+        strcmp(dim, "lint") && strcmp(dim, "test")) dim = "";
     (void)snprintf(out, cap,
-                   "land=%s\nstate=%s\ntip=%s\nattempt=%lld\nreduced=1\n",
-                   event, r->state, r->tip, r->attempt);
+                   "land=%s\nstate=%s\ntip=%s\nattempt=%lld\nreduced=1\n"
+                   "queue_seq=%lld\nlocal_commit=%s\nremote_base=%s\n"
+                   "dimension=%s\ngate=%s\n",
+                   event, r->state, r->tip, r->attempt, r->seq,
+                   dl_sha_ok(r->local) ? r->local : "",
+                   dl_sha_ok(r->base) ? r->base : "", dim, dl_mail_lint_gate(r));
 }
 
 static bool dl_mail_post(const char *body, const char *ref)

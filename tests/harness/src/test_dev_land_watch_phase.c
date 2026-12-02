@@ -9,6 +9,7 @@
 #endif
 
 #include "test/test_dev_land_common.h"
+#include "command/native_dev_land_internal.h"
 #include "command/native_dev_proof_command.h"
 #include "zutf8/zutf8.h"
 
@@ -796,6 +797,38 @@ int test_dev_land_phase_mail_quiet(void)
         ASSERT_EQ(dlx_pm_count("land=phase"), first);
         ASSERT(dlx_step_dim("producer_stale", "proving", "", NULL));
         ASSERT(dlx_pm_count("land=phase") > first);
+        dlx_restore();
+        PASS();
+    }
+    TEST("land: reduced outcome mail preserves queue pins and registered gate") {
+        struct dl_dirs d = {0};
+        struct dl_row r = {
+            .seq = 5120, .attempt = 1, .state = "failed", .dimension = "lint",
+            .tip = "1111111111111111111111111111111111111111",
+            .base = "2222222222222222222222222222222222222222",
+            .local = "3333333333333333333333333333333333333333",
+            .detail = "FAIL check-no-bare-tmp-fixture: /private/fixture"
+        };
+        char path[1400];
+        dlx_isolate("pm_reduced");
+        ASSERT(dlx_pm_outbox_path(path, sizeof(path)));
+        (void)snprintf(d.root, sizeof(d.root), "%s/z23/dev", g_dlx_state);
+        ASSERT(dl_board_post(&d, &r, "outcome"));
+        ASSERT_EQ(dlx_pm_count("land=outcome"), 1);
+        ASSERT_EQ(dlx_pm_count("reduced=1\\nqueue_seq=5120"), 1);
+        ASSERT_EQ(dlx_pm_count("local_commit=3333333333333333333333333333333333333333"), 1);
+        ASSERT_EQ(dlx_pm_count("remote_base=2222222222222222222222222222222222222222"), 1);
+        ASSERT_EQ(dlx_pm_count("dimension=lint\\ngate=check-no-bare-tmp-fixture\\n"), 1);
+        (void)snprintf(r.detail, sizeof(r.detail), "lint FAIL check-no-bare-tmp-fixture: /private/fixture");
+        ASSERT(dl_board_post(&d, &r, "outcome"));
+        (void)snprintf(r.detail, sizeof(r.detail), "FAIL check-no-bare-tmp-fixture-extra: /private/fixture");
+        ASSERT(dl_board_post(&d, &r, "outcome"));
+        (void)snprintf(r.dimension, sizeof(r.dimension), "private-dimension");
+        (void)snprintf(r.local, sizeof(r.local), "private-candidate");
+        ASSERT(dl_board_post(&d, &r, "outcome"));
+        ASSERT_EQ(dlx_pm_count("reduced=1"), 4);
+        ASSERT_EQ(dlx_pm_count("gate=check-no-bare-tmp-fixture"), 2);
+        ASSERT_EQ(dlx_pm_count("private"), 0);
         dlx_restore();
         PASS();
     }
