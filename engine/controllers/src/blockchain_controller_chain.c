@@ -141,8 +141,7 @@ static void gbci_push_value_pools(struct json_value *result,
             json_push_kv_str(&pool, "id", pool_defs[i].id);
             json_push_kv_bool(&pool, "monitored", pool_defs[i].monitored);
             if (pool_defs[i].monitored) {
-                json_push_kv_real(&pool, "chainValue",
-                                  (double)pool_defs[i].zat / 1e8);
+                json_push_kv_fixed8(&pool, "chainValue", pool_defs[i].zat);
                 json_push_kv_int(&pool, "chainValueZat", pool_defs[i].zat);
             }
             json_push_back(&pools, &pool);

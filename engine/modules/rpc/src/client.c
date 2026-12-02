@@ -298,6 +298,7 @@ static int rpc_cli_print_result_value(const struct json_value *res,
     } else if (res->type == JSON_INT) {
         fprintf(out, "%lld\n", (long long)json_get_int(res));
     } else if (res->type == JSON_REAL) {
+        if (res->has_fixed8) return rpc_cli_print_json_value(res, out, err);
         fprintf(out, "%.8f\n", json_get_real(res));
     } else if (res->type == JSON_BOOL) {
         fprintf(out, "%s\n", json_get_bool(res) ? "true" : "false");
@@ -321,7 +322,7 @@ int rpc_cli_print_json_result(const char *json_str, FILE *out, FILE *err)
     }
 
     struct json_value v;
-    if (!json_read(&v, json_str, strlen(json_str))) {
+    if (!json_read_fixed8(&v, json_str, strlen(json_str))) {
         fprintf(err, "Error: invalid JSON-RPC response: %.200s\n",
                 json_str);
         return 1;

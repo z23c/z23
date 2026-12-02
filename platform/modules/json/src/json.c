@@ -83,6 +83,7 @@ static void json_clear_children(struct json_value *v)
     v->keys = NULL;
     v->num_children = 0;
     v->children_cap = 0;
+    v->has_fixed8 = false;
 }
 
 void json_free(struct json_value *v)
@@ -204,7 +205,13 @@ bool json_copy_checked(struct json_value *dst, const struct json_value *src)
     switch (src->type) {
     case JSON_BOOL: dst->val.b = src->val.b; break;
     case JSON_INT:  dst->val.i = src->val.i; break;
-    case JSON_REAL: dst->val.d = src->val.d; break;
+    case JSON_REAL:
+        dst->val.d = src->val.d;
+        if (src->has_fixed8) {
+            dst->has_fixed8 = true;
+            dst->fixed8 = src->fixed8;
+        }
+        break;
     case JSON_STR:
         dst->val.s = json_heap_strdup(src->val.s, "json_copy_str");
         if (!dst->val.s) {
@@ -298,6 +305,13 @@ bool json_push_kv_int(struct json_value *obj, const char *key, int64_t i)
     return json_push_kv_owned(obj, key, &v);
 }
 
+bool json_push_kv_fixed8(struct json_value *obj, const char *key, int64_t scaled)
+{
+    const struct json_value number = { .type = JSON_REAL, .has_fixed8 = true,
+        .val.d = (double)scaled / 100000000.0, .fixed8 = scaled };
+    return json_push_kv(obj, key, &number);
+}
+
 bool json_push_kv_real(struct json_value *obj, const char *key, double d)
 {
     struct json_value v;
@@ -357,6 +371,7 @@ int64_t json_get_int(const struct json_value *v)
 {
     if (!v) return 0;
     if (v->type == JSON_INT) return v->val.i;
+    if (v->type == JSON_REAL && v->has_fixed8) return v->fixed8 / INT64_C(100000000);
     if (v->type == JSON_REAL) return (int64_t)v->val.d;
     return 0;
 }
@@ -429,6 +444,14 @@ static size_t json_write_literal(const char *s, size_t n, char *buf, size_t cap)
 static size_t json_write_number(const struct json_value *v, char *buf, size_t cap)
 {
     char tmp[64];
+    if (v->type == JSON_REAL && v->has_fixed8) {
+        uint64_t magnitude = (uint64_t)v->fixed8;
+        if (v->fixed8 < 0) magnitude = UINT64_C(0) - magnitude;
+        int n = snprintf(tmp, sizeof(tmp), "%s%" PRIu64 ".%08" PRIu64,
+                         v->fixed8 < 0 ? "-" : "", magnitude / UINT64_C(100000000),
+                         magnitude % UINT64_C(100000000));
+        return json_write_literal(tmp, (size_t)n, buf, cap);
+    }
     int n = v->type == JSON_INT ? snprintf(tmp, sizeof(tmp), "%" PRId64, v->val.i)
                                 : snprintf(tmp, sizeof(tmp), "%.8g", v->val.d);
     return json_write_literal(tmp, (size_t)n, buf, cap);
@@ -502,7 +525,7 @@ static const char *skip_ws(const char *p, const char *end)
 }
 
 static bool parse_value_r(struct json_value *v, const char **pp,
-                          const char *end, int depth);
+                          const char *end, int depth, bool exact_amounts);
 
 static void json_discard_span(char *s, size_t len)
 {
@@ -695,7 +718,25 @@ static bool json_number_span(const char **pp, const char *end, bool *real)
     return true;
 }
 
-static bool parse_number(struct json_value *v, const char **pp, const char *end)
+/* Preserve eight-place wire amounts through RPC clients that parse and reprint
+ * a reply. Other real numbers retain their existing formatting. */
+static void remember_fixed8(struct json_value *v, const char *text, size_t len)
+{
+    char digits[24];
+    if (len < 10 || len >= sizeof(digits) || text[len - 9] != '.' ||
+        strspn(text + len - 8, "0123456789") != 8) return;
+    memcpy(digits, text, len - 9);
+    memcpy(digits + len - 9, text + len - 8, 9);
+    char *end;
+    errno = 0;
+    int64_t amount = strtoll(digits, &end, 10);
+    if (!errno && !*end) {
+        v->has_fixed8 = true;
+        v->fixed8 = amount;
+    }
+}
+
+static bool parse_number(struct json_value *v, const char **pp, const char *end, bool exact_amounts)
 {
     const char *start = *pp, *p = start;
     bool is_real = false;
@@ -711,6 +752,7 @@ static bool parse_number(struct json_value *v, const char **pp, const char *end)
         v->type = JSON_REAL;
         v->val.d = strtod(tmp, &converted_end);
         if (errno == ERANGE || !isfinite(v->val.d)) return false;
+        if (exact_amounts) remember_fixed8(v, tmp, len);
     } else {
         v->type = JSON_INT;
         v->val.i = strtoll(tmp, &converted_end, 10);
@@ -755,7 +797,7 @@ static bool parse_member_key(char **key, const char **pp, const char *end)
 /* The members of an object whose '{' has been consumed. v is the object
  * being filled, or NULL for json_valid (no key, no child, no growth). */
 static bool parse_object_r(struct json_value *v, const char **pp,
-                           const char *end, int depth)
+                           const char *end, int depth, bool exact_amounts)
 {
     const char *p = skip_ws(*pp, end);
     if (p < end && *p == '}') { *pp = p + 1; return true; }
@@ -764,7 +806,7 @@ static bool parse_object_r(struct json_value *v, const char **pp,
         if (!parse_member_key(v ? &key : NULL, &p, end)) return false;
         struct json_value child;
         json_init(&child);
-        if (!parse_value_r(v ? &child : NULL, &p, end, depth + 1)) {
+        if (!parse_value_r(v ? &child : NULL, &p, end, depth + 1, exact_amounts)) {
             json_discard_string(key);
             if (v) json_discard_value(&child);
             return false;
@@ -780,14 +822,14 @@ static bool parse_object_r(struct json_value *v, const char **pp,
 
 /* The elements of an array whose '[' has been consumed; v as above. */
 static bool parse_array_r(struct json_value *v, const char **pp,
-                          const char *end, int depth)
+                          const char *end, int depth, bool exact_amounts)
 {
     const char *p = skip_ws(*pp, end);
     if (p < end && *p == ']') { *pp = p + 1; return true; }
     while (p < end) {
         struct json_value child;
         json_init(&child);
-        if (!parse_value_r(v ? &child : NULL, &p, end, depth + 1)) {
+        if (!parse_value_r(v ? &child : NULL, &p, end, depth + 1, exact_amounts)) {
             if (v) json_discard_value(&child);
             return false;
         }
@@ -813,14 +855,14 @@ static bool parse_value_string(struct json_value *v, bool keep, const char **pp,
 }
 
 static bool parse_value_container(struct json_value *v, bool keep, const char **pp,
-                                  const char *end, int depth)
+                                  const char *end, int depth, bool exact_amounts)
 {
     bool obj = **pp == '{';
     if (depth >= JSON_MAX_DEPTH) return false;
     (*pp)++;
     if (obj) json_set_object(v); else json_set_array(v);
-    return obj ? parse_object_r(keep ? v : NULL, pp, end, depth)
-               : parse_array_r(keep ? v : NULL, pp, end, depth);
+    return obj ? parse_object_r(keep ? v : NULL, pp, end, depth, exact_amounts)
+               : parse_array_r(keep ? v : NULL, pp, end, depth, exact_amounts);
 }
 
 static bool parse_value_literal(struct json_value *v, const char **pp,
@@ -840,7 +882,7 @@ static bool parse_value_literal(struct json_value *v, const char **pp,
 }
 
 static bool parse_value_r(struct json_value *v, const char **pp,
-                          const char *end, int depth)
+                          const char *end, int depth, bool exact_amounts)
 {
     const char *p = skip_ws(*pp, end);
     if (p >= end) return false;
@@ -856,27 +898,37 @@ static bool parse_value_r(struct json_value *v, const char **pp,
     if (*p == '{' || *p == '[') {
         if (depth >= JSON_MAX_DEPTH) return false;
         *pp = p;
-        return parse_value_container(v, keep, pp, end, depth);
+        return parse_value_container(v, keep, pp, end, depth, exact_amounts);
     }
     if (parse_value_literal(v, &p, end)) { *pp = p; return true; }
     if (*p == '-' || (*p >= '0' && *p <= '9')) {
         *pp = p;
-        return parse_number(v, pp, end);
+        return parse_number(v, pp, end, exact_amounts);
     }
     return false;
 }
 
-bool json_read(struct json_value *v, const char *raw, size_t len)
+static bool json_read_numbers(struct json_value *v, const char *raw, size_t len, bool exact_amounts)
 {
     json_init(v);
     const char *p = raw;
     const char *end = raw + len;
-    if (!parse_value_r(v, &p, end, 0) || skip_ws(p, end) != end) {
+    if (!parse_value_r(v, &p, end, 0, exact_amounts) || skip_ws(p, end) != end) {
         json_discard_value(v);
         json_init(v);
         return false;
     }
     return true;
+}
+
+bool json_read(struct json_value *v, const char *raw, size_t len)
+{
+    return json_read_numbers(v, raw, len, false);
+}
+
+bool json_read_fixed8(struct json_value *v, const char *raw, size_t len)
+{
+    return json_read_numbers(v, raw, len, true);
 }
 
 bool json_valid(const char *raw, size_t len)
@@ -885,7 +937,7 @@ bool json_valid(const char *raw, size_t len)
     if (!raw)
         return false;
     const char *end = raw + len;
-    return parse_value_r(NULL, &p, end, 0) && skip_ws(p, end) == end;
+    return parse_value_r(NULL, &p, end, 0, false) && skip_ws(p, end) == end;
 }
 
 void diag_push_health(struct json_value *out, bool ok, const char *reason)

@@ -804,6 +804,10 @@ static bool rpc_sapling_fields(const struct json_value *json, const struct trans
     const struct json_value *outputs = json_get(json, "sapling_outputs");
     const struct json_value *balance = json_get(json, "sapling_value_balance_zat");
     if (!rpc_sapling_descriptions_match(json, tx)) return false;
+    const struct json_value *amount = json_get(json, "valueBalance");
+    if (tx->overwintered && tx->version == SAPLING_TX_VERSION) {
+        if (!amount || !amount->has_fixed8 || amount->fixed8 != tx->value_balance) return false;
+    } else if (amount) return false;
     return present ?
         rpc_json_int_is(spends, (int64_t)tx->num_shielded_spend) &&
         rpc_json_int_is(outputs, (int64_t)tx->num_shielded_output) &&
@@ -894,7 +898,7 @@ static bool rpc_sapling_write_failures(const struct transaction *tx)
     bool ok = cmd && length > 0 && length < sizeof hex && json_push_back(&params, &arg);
     /* With no transparent inputs or outputs, tx_to_json writes six keys
      * before the expiry and three Sapling keys. Fail each added write in turn. */
-    for (unsigned n = 7; ok && n <= 10; n++) {
+    for (unsigned n = 7; ok && n <= 11; n++) {
         struct json_value result = {0};
         zcl_alloc_fault_fail_nth("json_push_kv_key", n);
         bool accepted = cmd->actor(&params, false, &result);

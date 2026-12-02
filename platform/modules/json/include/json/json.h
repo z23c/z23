@@ -22,6 +22,7 @@ enum json_type {
 
 struct json_value {
     enum json_type type;
+    bool has_fixed8; /* JSON_REAL retains the exact signed eight-place decimal. */
     union {
         bool b;
         int64_t i;
@@ -31,7 +32,10 @@ struct json_value {
     char **keys;
     struct json_value *children;
     size_t num_children;
-    size_t children_cap;
+    union {
+        size_t children_cap; /* Containers */
+        int64_t fixed8;      /* JSON_REAL when has_fixed8 is true */
+    };
 };
 
 /* Lifecycle: json_value is not self-initializing. Stack values must be
@@ -81,6 +85,7 @@ bool json_push_kv_int(struct json_value *obj, const char *key, int64_t i);
 bool json_push_kv_int_or_null(struct json_value *obj, const char *key,
                               bool known, int64_t i);
 bool json_push_kv_real(struct json_value *obj, const char *key, double d);
+bool json_push_kv_fixed8(struct json_value *obj, const char *key, int64_t scaled);
 bool json_push_kv_bool(struct json_value *obj, const char *key, bool b);
 
 /* Push the reserved `_health` object — { "ok": <ok>, "reason": <reason> } —
@@ -117,6 +122,8 @@ size_t json_write(const struct json_value *v, char *buf, size_t buflen);
  * accepted; any other suffix is rejected. On parse failure, returns false and
  * leaves v a fresh JSON_NULL (safe to json_free or reuse). */
 bool json_read(struct json_value *v, const char *raw, size_t len);
+/* Parse the same grammar, retaining exact eight-place numbers for RPC display. */
+bool json_read_fixed8(struct json_value *v, const char *raw, size_t len);
 
 /* Exactly json_read's grammar, depth limit included, with no allocation and
  * no tree: true iff json_read would accept raw[0..len) given the memory.

@@ -1062,6 +1062,37 @@ static int json_escape_output_cases(void)
     return ok ? 0 : 1;
 }
 
+static bool json_fixed8_case(int64_t scaled, const char *expected)
+{
+    struct json_value object = {0}, parsed = {0};
+    json_set_object(&object);
+    char text[80], number[32];
+    bool ok = json_push_kv_fixed8(&object, "valueBalance", scaled);
+    const struct json_value *value = json_get(&object, "valueBalance");
+    ok = ok && value && value->type == JSON_REAL &&
+         json_write(value, number, sizeof(number)) == strlen(expected) && !strcmp(number, expected);
+    size_t n = json_write(&object, text, sizeof(text));
+    ok = ok && n < sizeof(text) && json_read_fixed8(&parsed, text, n);
+    const struct json_value *copy = json_get(&parsed, "valueBalance");
+    ok = ok && copy && copy->has_fixed8 && copy->fixed8 == scaled &&
+         json_write(copy, number, sizeof(number)) == strlen(expected) && !strcmp(number, expected);
+    json_free(&object);
+    json_free(&parsed);
+    return ok;
+}
+
+static int json_fixed8_cases(void)
+{
+    static const struct { int64_t scaled; const char *text; } cases[] = {
+        {0, "0.00000000"}, {-1, "-0.00000001"}, {100000001, "1.00000001"},
+        {3298289568449, "32982.89568449"}, {INT64_MAX, "92233720368.54775807"},
+        {INT64_MIN, "-92233720368.54775808"}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        if (!json_fixed8_case(cases[i].scaled, cases[i].text)) return 1;
+    return 0;
+}
+
 int test_json(void)
 {
     int failures = json_unicode_cases() + json_number_cases() + json_heap_accounting_cases() + json_checked_copy_cases() + json_growth_cases() + json_append_target_cases() + cgo_decoder_tests() + cgo_passive_tests() + cga_goal_tests();
@@ -1083,6 +1114,7 @@ int test_json(void)
     failures += json_write_boundary_case();
     failures += json_write_null_probe_case() ? 0 : 1;
     failures += json_escape_output_cases();
+    failures += json_fixed8_cases();
     failures += json_scalar_boundary_case();
     failures += json_nesting_limit_and_copy_cases();
     failures += json_accessors_null_safe_case();
