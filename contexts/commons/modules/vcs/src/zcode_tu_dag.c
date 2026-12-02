@@ -5,6 +5,10 @@
 
 #include "vcs/zcode_tu_dag.h"
 
+#include "zcode_factory_internal.h"
+
+#include "base/bytes.h"
+
 #include "crypto/common.h"
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
@@ -35,14 +39,6 @@ const char *vcs_zcode_tu_result_string(enum vcs_zcode_tu_result result)
     };
     return (unsigned)result < sizeof(k_names) / sizeof(k_names[0])
         ? k_names[result] : "unknown";
-}
-
-static bool zctu_nonzero32(const uint8_t b[32])
-{
-    uint8_t acc = 0;
-    for (size_t i = 0; i < 32u; i++)
-        acc |= b[i];
-    return acc != 0;
 }
 
 static bool zctu_valid_seg(const char *s, size_t n)
@@ -80,10 +76,10 @@ enum vcs_zcode_tu_result vcs_zcode_tu_action_validate(
     if (!action)
         return VCS_ZCODE_TU_BAD_INPUT;
     if (action->schema_version != VCS_ZCODE_TU_DAG_VERSION ||
-        !zctu_nonzero32(action->toolchain_capsule_root) ||
-        !zctu_nonzero32(action->flags_root) ||
-        !zctu_nonzero32(action->source_sha3) ||
-        !zctu_nonzero32(action->header_closure_root) ||
+        !zcl_bytes_any_set(action->toolchain_capsule_root, 32u) ||
+        !zcl_bytes_any_set(action->flags_root, 32u) ||
+        !zcl_bytes_any_set(action->source_sha3, 32u) ||
+        !zcl_bytes_any_set(action->header_closure_root, 32u) ||
         !zctu_valid_c_path(action->rel_path, sizeof(action->rel_path)))
         return VCS_ZCODE_TU_BAD_ACTION;
     return VCS_ZCODE_TU_OK;
@@ -122,8 +118,8 @@ enum vcs_zcode_tu_result vcs_zcode_tu_action_root(
 
 static bool zctu_worker_usable(const struct vcs_zcode_tu_worker_v1 *w)
 {
-    return w->noise_established && zctu_nonzero32(w->worker_pubkey) &&
-           zctu_nonzero32(w->noise_fingerprint);
+    return w->noise_established && zcl_bytes_any_set(w->worker_pubkey, 32u) &&
+           zcl_bytes_any_set(w->noise_fingerprint, 32u);
 }
 
 static uint16_t zctu_worker_weight(uint16_t w)
@@ -200,37 +196,6 @@ static bool zctu_assign_one(const struct vcs_zcode_tu_action_v1 *action,
     return found;
 }
 
-static const uint8_t k_zctu_small_order[7][32] = {
-    {0x00},
-    {0x01},
-    {0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4,
-     0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6,
-     0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05},
-    {0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b,
-     0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39,
-     0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a},
-    {0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
-    {0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
-    {0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},
-};
-
-static bool zctu_pubkey_strong(const uint8_t key[32])
-{
-    uint8_t top = (uint8_t)(key[31] & 0x7fu);
-    for (size_t i = 0; i < 7u; i++) {
-        if (top == k_zctu_small_order[i][31] &&
-            memcmp(key, k_zctu_small_order[i], 31u) == 0)
-            return false;
-    }
-    return true;
-}
-
 enum vcs_zcode_tu_result vcs_zcode_tu_plan_assign(
     const struct vcs_zcode_tu_action_v1 *actions, size_t action_count,
     const struct vcs_zcode_tu_worker_v1 *workers, size_t worker_count,
@@ -259,10 +224,10 @@ enum vcs_zcode_tu_result vcs_zcode_tu_plan_assign(
 static bool zctu_receipt_fields_ok(const struct vcs_zcode_tu_receipt_v1 *r)
 {
     return r && r->schema_version == VCS_ZCODE_TU_DAG_VERSION &&
-           zctu_nonzero32(r->tu_action_root) &&
-           zctu_nonzero32(r->toolchain_capsule_root) &&
-           zctu_nonzero32(r->obj_sha3) && r->obj_bytes > 0 &&
-           r->compiled_unix > 0 && zctu_pubkey_strong(r->worker_pubkey);
+           zcl_bytes_any_set(r->tu_action_root, 32u) &&
+           zcl_bytes_any_set(r->toolchain_capsule_root, 32u) &&
+           zcl_bytes_any_set(r->obj_sha3, 32u) && r->obj_bytes > 0 &&
+           r->compiled_unix > 0 && zcode_factory_pubkey_strong(r->worker_pubkey);
 }
 
 static void zctu_encode_body(const struct vcs_zcode_tu_receipt_v1 *r,
@@ -295,7 +260,7 @@ enum vcs_zcode_tu_result vcs_zcode_tu_receipt_seal(
     struct vcs_zcode_tu_receipt_v1 *receipt,
     const uint8_t secret[32], const uint8_t pubkey[32])
 {
-    if (!receipt || !secret || !pubkey || !zctu_nonzero32(pubkey))
+    if (!receipt || !secret || !pubkey || !zcl_bytes_any_set(pubkey, 32u))
         return VCS_ZCODE_TU_BAD_INPUT;
     memcpy(receipt->worker_pubkey, pubkey, 32u);
     if (!zctu_receipt_fields_ok(receipt))
@@ -397,19 +362,6 @@ struct zctu_slot {
     size_t worker_count;
 };
 
-static bool zctu_worker_allowed(
-    const struct vcs_zcode_tu_assembly_policy_v1 *policy,
-    const uint8_t pubkey[32])
-{
-    if (!policy->require_allowlist)
-        return true;
-    for (size_t i = 0; i < policy->allowed_worker_count; i++) {
-        if (memcmp(policy->allowed_workers[i], pubkey, 32u) == 0)
-            return true;
-    }
-    return false;
-}
-
 static enum vcs_zcode_tu_result zctu_init_slots(
     const struct vcs_zcode_tu_action_v1 *actions, size_t action_count,
     struct zctu_slot *slots)
@@ -494,7 +446,8 @@ static enum vcs_zcode_tu_result zctu_check_receipt_meta(
     const struct vcs_zcode_tu_receipt_v1 *r,
     const struct vcs_zcode_tu_assembly_policy_v1 *policy, int64_t now_unix)
 {
-    if (!zctu_worker_allowed(policy, r->worker_pubkey))
+    if (!zcode_factory_key_allowed(policy->require_allowlist,
+            policy->allowed_workers, policy->allowed_worker_count, r->worker_pubkey))
         return VCS_ZCODE_TU_UNAUTHORIZED_WORKER;
     if (r->compiled_unix > now_unix)
         return VCS_ZCODE_TU_STALE_RECEIPT;

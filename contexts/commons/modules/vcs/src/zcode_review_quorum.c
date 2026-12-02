@@ -5,6 +5,8 @@
 
 #include "vcs/zcode_review_quorum.h"
 
+#include "zcode_factory_internal.h"
+
 #include "crypto/common.h"
 #include "crypto/sha3.h"
 #include "vcs/blob_store.h"
@@ -419,19 +421,6 @@ enum vcs_zcode_review_quorum_result vcs_zcode_review_envelope_verify(
     return VCS_ZCODE_REVIEW_QUORUM_OK;
 }
 
-static bool zcrq_reviewer_allowed(
-    const struct vcs_zcode_review_quorum_policy_v1 *policy,
-    const uint8_t pubkey[32])
-{
-    if (!policy->require_allowlist)
-        return true;
-    for (size_t i = 0; i < policy->allowed_reviewer_count; i++) {
-        if (memcmp(policy->allowed_reviewers[i], pubkey, 32u) == 0)
-            return true;
-    }
-    return false;
-}
-
 struct zcrq_seen_reviewer {
     uint8_t pubkey[32];
     uint8_t review_root[32];
@@ -556,7 +545,8 @@ static enum vcs_zcode_review_quorum_result zcrq_apply_envelope(
     if (er != VCS_ZCODE_REVIEW_QUORUM_OK)
         return er;
     const uint8_t *pk = env->review.reviewer_pubkey;
-    if (!zcrq_reviewer_allowed(quorum_policy, pk))
+    if (!zcode_factory_key_allowed(quorum_policy->require_allowlist,
+            quorum_policy->allowed_reviewers, quorum_policy->allowed_reviewer_count, pk))
         return VCS_ZCODE_REVIEW_QUORUM_UNAUTHORIZED;
     int idx = zcrq_find_seen(acc->seen, acc->seen_count, pk);
     if (idx >= 0) {
