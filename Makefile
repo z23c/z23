@@ -9113,6 +9113,9 @@ $(BIN_DIR)/corpus-census: tools/corpus_census.c \
 		contexts/commons/modules/vcs/src/vcs_object.c \
 		core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c \
 		platform/modules/sha3/src/sha3.c \
+		platform/modules/slhdsa/src/fors.c platform/modules/slhdsa/src/hash.c \
+		platform/modules/slhdsa/src/params.c platform/modules/slhdsa/src/slhdsa.c \
+		platform/modules/slhdsa/src/tree.c platform/modules/slhdsa/src/wots.c \
 		platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
 		platform/modules/base/src/safe_alloc.c \
 		platform/modules/codec/src/cursor.c platform/modules/json/src/json.c \
@@ -9133,7 +9136,7 @@ $(BIN_DIR)/corpus-census: tools/corpus_census.c \
 	    -D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) \
 	    -ffunction-sections -fdata-sections $(ZCL_GC_SECTIONS_LDFLAG) \
 	    -Icontexts/commons/modules/vcs/include -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -Icore/modules/crypto/include -Iplatform/modules/sha3/include -Iplatform/modules/codec/include \
+	    -Icore/modules/crypto/include -Iplatform/modules/sha3/include -Iplatform/modules/slhdsa/include -Iplatform/modules/codec/include \
 	    -Iplatform/modules/json/include -Iplatform/modules/platform/include -Iplatform/modules/support/include \
 	    -Icore/modules/core/include -Ivendor/include \
 	    -o $@ $^ -Lvendor/lib $(NODE_SECP_ARCHIVE) -lpthread -lm
@@ -9184,6 +9187,9 @@ $(BIN_DIR)/package-factory: tools/package_factory.c \
 		contexts/commons/modules/vcs/src/signed_evidence.c \
 		core/modules/crypto/src/ed25519.c core/modules/crypto/src/sha512.c \
 		platform/modules/sha3/src/sha3.c \
+		platform/modules/slhdsa/src/fors.c platform/modules/slhdsa/src/hash.c \
+		platform/modules/slhdsa/src/params.c platform/modules/slhdsa/src/slhdsa.c \
+		platform/modules/slhdsa/src/tree.c platform/modules/slhdsa/src/wots.c \
 		platform/modules/base/src/cleanse.c platform/modules/base/src/log_level.c \
 		platform/modules/base/src/safe_alloc.c \
 		platform/modules/codec/src/cursor.c platform/modules/json/src/json.c \
@@ -9194,7 +9200,7 @@ $(BIN_DIR)/package-factory: tools/package_factory.c \
 	    -D_POSIX_C_SOURCE=200809L $(ZCL_PLATFORM_CPPFLAGS) \
 	    -ffunction-sections -fdata-sections $(ZCL_GC_SECTIONS_LDFLAG) \
 	    -Icontexts/commons/modules/vcs/include -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -Icore/modules/crypto/include -Iplatform/modules/sha3/include -Iplatform/modules/codec/include \
+	    -Icore/modules/crypto/include -Iplatform/modules/sha3/include -Iplatform/modules/slhdsa/include -Iplatform/modules/codec/include \
 	    -Iplatform/modules/json/include -Iplatform/modules/platform/include -Iplatform/modules/support/include \
 	    -Icore/modules/core/include -Ivendor/include \
 	    -o $@ $^ -Lvendor/lib $(NODE_SECP_ARCHIVE) -lpthread -lm
