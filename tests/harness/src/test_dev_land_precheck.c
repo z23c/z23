@@ -1129,6 +1129,68 @@ static bool dlx_pc_order_log(const struct dlx_rig *rig, const char *detail,
     return ok;
 }
 
+static bool dlx_pc_standalone_make(const struct dlx_rig *rig)
+{
+    return dlx_write_dep(rig->clone, "Makefile",
+        ".PHONY: check-standalone-tools-link\n"
+        "check-standalone-tools-link: build/bin/gate_receipt\n"
+        "\t@printf 'selftest\\n' >> build/standalone-order\n"
+        "\t@./build/bin/z23-lint check-standalone-tools-link --selftest\n"
+        "\t@printf 'gate\\n' >> build/standalone-order\n"
+        "\t@./build/bin/z23-lint check-standalone-tools-link\n"
+        "build/bin/gate_receipt:\n"
+        "\t@printf 'prepare\\n' >> build/standalone-order\n"
+        "\t@test ! -e build/receipt-build-fail\n"
+        "\t@touch build/bin/gate_receipt\n");
+}
+
+static bool dlx_pc_standalone_verdict(const struct dlx_call *c, int mode)
+{
+    if (mode == 0 || mode == 3) return dlx_ok(c) && dlx_queue_has_one();
+    return !dlx_ok(c) && dlx_queue_empty() &&
+        !strcmp(dlx_err_code(c), "PRECHECK_FAILED") &&
+        !strcmp(dlx_str(c, "gate"), "check-standalone-tools-link") &&
+        (mode != 1 || !strcmp(dlx_str(c, "make_stopped_at"), "build/bin/gate_receipt"));
+}
+
+static bool dlx_pc_standalone_log(const struct dlx_rig *rig, int mode)
+{
+    char path[1400], log[256] = "";
+    (void)snprintf(path, sizeof(path), "%s/build/standalone-order", rig->clone);
+    size_t n = 0;
+    bool logged = dlx_slurp(path, log, sizeof(log) - 1, &n);
+    log[n] = '\0';
+    static const char *const want[] = {
+        "prepare\nselftest\ngate\n", "prepare\n", "prepare\nselftest\n", ""
+    };
+    bool ok = logged == (mode != 3) && !strcmp(log, want[mode]);
+    if (!ok) fprintf(stderr, "standalone precheck mode=%d order=%s\n", mode, log);
+    return ok;
+}
+
+static bool dlx_pc_standalone_case(int mode)
+{
+    struct dlx_rig rig;
+    struct dlx_call c;
+    char row[1024];
+    if (!dlx_pc_rig(&rig, "precheck_standalone", true,
+                    "check-standalone-tools-link\n") ||
+        !dlx_pc_standalone_make(&rig)) return false;
+    dlx_pc_row(row, sizeof(row), 1, "failed", "lint", 1,
+        mode == 3 ? "check-unknown-example" : "check-standalone-tools-link");
+    bool ok = dlx_pc_outcomes(row);
+    if (mode == 1) ok = ok && dlx_pc_file(&rig, "receipt-build-fail", "fail");
+    if (mode == 2) ok = ok && dlx_pc_file(&rig, "precheck-fail", "check-standalone-tools-link");
+    dlx_pc_submit(&c, &rig, NULL, NULL);
+    bool run = dlx_run(&c);
+    ok = ok && run && dlx_pc_standalone_verdict(&c, mode) &&
+        dlx_pc_standalone_log(&rig, mode);
+    if (!ok) fprintf(stderr, "standalone precheck mode=%d code=%s\n", mode, dlx_err_code(&c));
+    dlx_end(&c);
+    dlx_restore();
+    return ok;
+}
+
 static bool dlx_pc_order_case(const char *detail, bool fail_shell,
                               bool expect_shell, bool expect_standalone)
 {
@@ -1136,7 +1198,8 @@ static bool dlx_pc_order_case(const char *detail, bool fail_shell,
     struct dlx_call c;
     char row[1024];
     if (!dlx_pc_rig(&rig, "precheck_shell_order", true,
-                    "check-shell-host-assumptions\ncheck-standalone-tools-link\n"))
+                    "check-shell-host-assumptions\ncheck-standalone-tools-link\n") ||
+        !dlx_pc_standalone_make(&rig))
         return false;
     dlx_pc_row(row, sizeof(row), 1, "failed", "lint", 1, detail);
     bool ok = dlx_pc_outcomes(row) && (!fail_shell ||
@@ -2099,6 +2162,13 @@ int dlx_case_precheck(void)
         ASSERT(dlx_pc_order_case("check-standalone-tools-link check-shell-host-assumptions", false, true, true));
         ASSERT(dlx_pc_order_case("check-shell-host-assumptions", false, true, false));
         ASSERT(dlx_pc_order_case("check-standalone-tools-link check-unknown-example", false, false, true));
+        PASS();
+    }
+    TEST("land: selected standalone gate prepares its cold receipt before both gate passes") {
+        ASSERT(dlx_pc_standalone_case(0));
+        ASSERT(dlx_pc_standalone_case(1));
+        ASSERT(dlx_pc_standalone_case(2));
+        ASSERT(dlx_pc_standalone_case(3));
         PASS();
     }
     TEST("land: precheck skips and reports a gate the lane lint does not know") {

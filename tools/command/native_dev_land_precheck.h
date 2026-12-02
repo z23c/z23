@@ -27,6 +27,10 @@
  * Learned check-ship-remote-transaction uses its fixed three-command adapter,
  * even without a native lint entry. Missing prerequisites are unproven;
  * any nonzero executed script verdict, including exit 2, refuses submission.
+ * Selected check-standalone-tools-link uses its lane Makefile target so
+ * gate_receipt is prepared before its selftest and full gate. Both retain
+ * the same lane cwd, inherited toolchain and shared gate deadline. Any
+ * nonzero make verdict, including preparation failure, refuses submission.
  * Learned check-make-depfile-scope-selftest likewise runs the canonical
  * build/bin/depfile-scope-launch in the lane. Its checked source prerequisites
  * must be present; the launcher builds a fresh private fixture. Its resolved

@@ -45,6 +45,7 @@
 #define PC_DEPFILE_GATE "check-make-depfile-scope-selftest"
 #define PC_DEPFILE_BIN "build/bin/depfile-scope-launch"
 #define PC_MODEL_SQL_GATE "check-model-sql-literals"
+#define PC_STANDALONE_GATE "check-standalone-tools-link"
 /* Not a lint gate: compiles the lane's changed C sources under the land proof's
  * warning, fortify and optimisation profile (make proof-compile-changed), so
  * a -Werror diagnostic the bundle build would raise refuses here instead of
@@ -1240,6 +1241,11 @@ static int pc_gate_exec(struct pc_run *r, const char *gate, bool ship,
     if (strcmp(gate, PC_DEPFILE_GATE) == 0)
         return pc_run(r->wt, "./" PC_DEPFILE_BIN, NULL,
                       r->deadline, r->out, PC_OUT_CAP, &r->capture);
+    /* The canonical target prepares gate_receipt before either gate pass.
+     * Direct lint entry omits that prerequisite on a cold lane. */
+    if (strcmp(gate, PC_STANDALONE_GATE) == 0)
+        return pc_run(r->wt, "make", gate, r->deadline, r->out,
+                      PC_OUT_CAP, &r->capture);
     return pc_run(r->wt, r->bin, gate, r->deadline, r->out, PC_OUT_CAP, &r->capture);
 }
 
@@ -1446,6 +1452,12 @@ static void pc_unknown_gate(struct pc_run *r, const char *gate)
     }
 }
 
+static bool pc_unproven_can_skip(const char *gate, bool script)
+{
+    /* make exit 2 is a failed prerequisite/recipe, never lint's UNPROVEN. */
+    return !script && strcmp(gate, PC_STANDALONE_GATE) != 0;
+}
+
 static enum pc_gate_state pc_gate_one(struct pc_run *r, const char *gate,
                                       const char *list,
                                       struct zcl_command_reply *reply)
@@ -1475,7 +1487,7 @@ static enum pc_gate_state pc_gate_one(struct pc_run *r, const char *gate,
                 r->out);
         return PC_GATE_REFUSED;
     }
-    if (!script && rc == PC_EXIT_UNPROVEN) {
+    if (pc_unproven_can_skip(gate, script) && rc == PC_EXIT_UNPROVEN) {
         pc_note_unproven(r, gate);
         return PC_GATE_SKIPPED;
     }
