@@ -1589,6 +1589,7 @@ int test_zcode_recipe(void)
     failures += t_command();
     failures += t_bounded();
     failures += t_wordcount_cli();
+    { extern int t_zcode_merkle_memo(void); failures += t_zcode_merkle_memo(); }
     printf("=== zcode_recipe complete: %d failure(s) ===\n", failures);
     return failures;
 }
