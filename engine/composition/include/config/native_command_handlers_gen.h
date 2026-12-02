@@ -358,6 +358,7 @@ void zcl_native_handle_dev_verify_change(const struct zcl_command_request *, str
 void zcl_native_handle_dev_verify_change(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_verify_change(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_verify_change(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_dev_verify_change(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_change_plan(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_port_table(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_test_run(const struct zcl_command_request *, struct zcl_command_reply *);

@@ -829,6 +829,26 @@ ZCL_COMMAND_DEV_COMMAND(
     "z23-dev dev proof enqueue-source")
 
 ZCL_COMMAND_DEV_READ(
+    "dev.proof.repair-packet", "dev.proof", "",
+    "Project one exact v2 failed request into bounded advisory model input",
+    "Requires exact attempt/request_sha3/archive_sha3 and verifies retained native failure "
+    "bytes plus signed publication/task/source identities. V1 historical requests refuse. "
+    "Returns bounded archived feedback and an advisory currently registered test group; "
+    "unavailable groups remain unknown. It reads no mutable logs or worktree excerpts and "
+    "grants no model execution, patch, proof acceptance or publication authority.", 16384,
+    "dev,proof,repair,packet,failure,source,advisory",
+    "zcl.dev_proof_repair_packet_input.v1", "zcl.dev_proof_repair_packet.v1",
+    "root,local_commit,remote_base,attempt,request_sha3,archive_sha3,publication_root,attachment_root,bundle,publisher_signer,target_identity_root,target_ref", "",
+    "z23-dev dev proof repair-packet --root=/checkout --attempt=ATTEMPT --request_sha3=HASH --archive_sha3=HASH --publication_root=ROOT --attachment_root=ROOT --bundle=/bundle --publisher_signer=KEY --target_identity_root=ROOT --target_ref=refs/heads/main",
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT | ZCL_COMMAND_TRAIT_DEV_ONLY,
+    zcl_native_handle_dev_verify_change,
+    "verified repair diagnostics require the dev binary",
+    "z23-dev dev proof repair-packet")
+
+ZCL_COMMAND_DEV_READ(
     "dev.proof.failure-source", "dev.proof", "",
     "Verify a historical failed attempt against signed source and base",
     "Reads an exact native FAILED request/archive identity by an optional "

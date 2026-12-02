@@ -1689,6 +1689,236 @@ static bool dlx_enqueue_source_legacy(struct dlx_source_binding_state *st)
     return dlx_enqueue_source_legacy_retry(st, &intent, base, path);
 }
 
+static bool dlx_repair_packet_feedback(const struct dlx_call *call,
+    const struct zcl_dev_proof_failure_identity *expected)
+{
+    const char *kind = json_get_str(json_get(&call->reply.data, "packet_kind"));
+    const char *reason = json_get_str(json_get(&call->reply.data, "failure_reason"));
+    const char *feedback = json_get_str(json_get(&call->reply.data, "failure_feedback"));
+    struct zcl_dev_proof_history_failure history;
+    return kind && reason && feedback && !strcmp(kind, "zcl.dev_proof_repair_packet.v1") &&
+        zcl_dev_proof_history_failure_read(expected->canonical_root, expected->attempt, &history) &&
+        history.attempt_binding_valid && !strcmp(reason, history.reason) && !strcmp(feedback, history.digest);
+}
+
+static bool dlx_repair_packet_data(const struct dlx_call *call,
+    const struct zcl_dev_proof_failure_identity *expected, const char *group)
+{
+    const struct json_value *data = &call->reply.data;
+    const char *status = json_get_str(json_get(data, "test_group_status"));
+    const char *known = json_get_str(json_get(data, "suggested_test_group"));
+    if (!dlx_failed_source_data(&call->reply, expected) || !dlx_repair_packet_feedback(call, expected) || !status ||
+        !json_get_bool(json_get(data, "advisory_only")) ||
+        !json_get(data, "repair_execution_authority") ||
+        json_get_bool(json_get(data, "repair_execution_authority")) ||
+        json_get(data, "retry_safe") || json_get(data, "diagnostic")) return false;
+    if (group) return known && !strcmp(known, group) && !strcmp(status, "known");
+    return !json_get(data, "suggested_test_group") && !strcmp(status, "unknown");
+}
+
+static bool dlx_repair_packet_cli_data(const struct json_value *document,
+    const struct dlx_call *call)
+{
+    const struct json_value *data = json_get(document, "data");
+    return json_get_bool(json_get(document, "ok")) && data &&
+        !strcmp(json_get_str(json_get(data, "packet_kind")), "zcl.dev_proof_repair_packet.v1") &&
+        json_get_bool(json_get(data, "request_time_bound")) &&
+        json_get_bool(json_get(data, "advisory_only")) &&
+        json_get(data, "repair_execution_authority") &&
+        !json_get_bool(json_get(data, "repair_execution_authority")) &&
+        !strcmp(json_get_str(json_get(data, "test_group_status")), "unknown") &&
+        !json_get(data, "suggested_test_group") &&
+        !strcmp(json_get_str(json_get(data, "request_sha3")),
+            json_get_str(json_get(&call->input, "request_sha3"))) &&
+        !strcmp(json_get_str(json_get(data, "archive_sha3")),
+            json_get_str(json_get(&call->input, "archive_sha3")));
+}
+
+static bool dlx_repair_packet_cli(struct dlx_source_binding_state *st,
+    const struct dlx_call *call, const char *wire)
+{
+    /* Qualify the normal CLI before the test runner removes this fixture. */
+    const char *binary = getenv("ZCL_TEST_PROOF_REPAIR_PACKET_CLI");
+    if (!binary || !binary[0]) return true;
+    char input[8208];
+    int n = snprintf(input, sizeof(input), "--input=%s", wire);
+    if (binary[0] != '/' || n <= 0 || n >= (int)sizeof(input)) return false;
+    const char *argv[] = {binary, "dev", "proof", "repair-packet", input, NULL};
+    static struct zcl_devloop_process_result process;
+    struct json_value document; json_init(&document);
+    bool ok = zcl_devloop_process_run(st->rig.clone, argv, 15000, &process) &&
+        process.exit_code == 0 && !process.term_signal && !process.timed_out &&
+        !process.output_truncated && json_read(&document, process.output, process.output_len) &&
+        dlx_repair_packet_cli_data(&document, call);
+    if (ok) printf("\nrepair_packet_cli=%.*s\n", (int)process.output_len, process.output);
+    else printf("[repair-packet CLI rc=%d output=%.*s] ", process.exit_code,
+        (int)process.output_len, process.output);
+    json_free(&document);
+    return ok;
+}
+
+static bool dlx_repair_packet_capture(struct dlx_source_binding_state *st,
+    const struct dlx_call *call)
+{
+    char path[1400], wire[8192];
+    size_t n = json_write(&call->input, wire, sizeof(wire));
+    if (!n || n >= sizeof(wire)) return false;
+    wire[n] = 0;
+    (void)snprintf(path, sizeof(path), "%s/.zvcs/repair-packet-input.json", st->rig.clone);
+    if (!dlx_write(path, wire)) return false;
+    printf("\nrepair_packet_input=%s\n", path);
+    return dlx_repair_packet_cli(st, call, wire);
+}
+
+static void dlx_repair_packet_input(struct dlx_call *call, struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *expected)
+{
+    dlx_begin(call, NULL);
+    call->request.spec = zcl_command_registry_find(zcl_command_catalog(), "dev.proof.repair-packet", NULL);
+    const char *keys[] = {"root", "local_commit", "remote_base", "bundle", "target_ref",
+        "attempt", "request_sha3", "archive_sha3"};
+    const char *values[] = {st->rig.clone, st->rig.tip, base, st->bundle_path, intent->target_ref,
+        expected->attempt, expected->request_sha3, expected->archive_sha3};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+        (void)json_push_kv_str(&call->input, keys[i], values[i]);
+    const char *root_keys[] = {"publication_root", "attachment_root", "publisher_signer", "target_identity_root"};
+    const uint8_t *roots[] = {st->publication_root, st->attachment_root, st->publisher_signer, intent->target_identity_root};
+    for (size_t i = 0; i < 4; i++) {
+        char hex[65]; zcl_hex_encode(roots[i], 32, hex);
+        (void)json_push_kv_str(&call->input, root_keys[i], hex);
+    }
+}
+
+static bool dlx_repair_packet_command(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *expected, const char *group,
+    const char *error, bool capture)
+{
+    struct dlx_call call; char why[256] = {0}, wire[16384];
+    dlx_repair_packet_input(&call, st, intent, base, expected);
+    bool ok = call.request.spec && zcl_command_registry_input_validate(call.request.spec,
+        &call.input, why, sizeof(why));
+    if (ok) zcl_native_handle_dev_verify_change(&call.request, &call.reply);
+    if (error) ok = ok && call.reply.status == ZCL_COMMAND_STATUS_FAILED &&
+        !strcmp(call.reply.error.code, error) && !json_get(&call.reply.data, "packet_kind");
+    else ok = ok && dlx_repair_packet_data(&call, expected, group);
+    size_t n = json_write(&call.reply.data, wire, sizeof(wire));
+    ok = ok && n > 0 && n < sizeof(wire);
+    if (ok && capture) ok = dlx_repair_packet_capture(st, &call);
+    if (!ok) printf("[repair-packet status=%d error=%s expected=%s input=%s data=%.*s] ",
+        call.reply.status, call.reply.error.code, error ? error : "success", why,
+        n < sizeof(wire) ? (int)n : 0, wire);
+    dlx_end(&call);
+    return ok;
+}
+
+static bool dlx_repair_packet_settle(struct dlx_source_binding_state *st, const char *base,
+    const char *reason, struct zcl_dev_proof_failure_identity *identity)
+{
+    char attempt[4096];
+    return zcl_dev_proof_test_claim_request(st->rig.clone, st->rig.tip, base, attempt, sizeof(attempt)) &&
+        zcl_dev_proof_test_failure_attempt_settle(st->rig.clone, st->rig.tip, base, attempt, reason) &&
+        dlx_failed_source_identity(st, base, identity);
+}
+
+static bool dlx_repair_packet_equal_tree(struct dlx_source_binding_state *st,
+    struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *first)
+{
+    char original[sizeof(st->rig.tip)]; memcpy(original, st->rig.tip, sizeof(original));
+    const char *commit[] = {"-c", "user.name=land", "-c", "user.email=land@z23.invalid",
+        "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "same-tree successor", NULL};
+    const char *head[] = {"rev-parse", "HEAD", NULL};
+    uint8_t task[32], source[32];
+    if (dlx_git(st->rig.clone, commit) != 0 ||
+        dlx_git_out(st->rig.clone, head, st->rig.tip, sizeof(st->rig.tip)) != 0 ||
+        !strcmp(original, st->rig.tip) || !zcl_hex_decode_lower(st->rig.tip, intent->head_commit, 20) ||
+        !dlx_source_pair_bind(st, intent, base, 0, task, source)) return false;
+    struct zcl_dev_git_source_pair_check pair;
+    if (!dlx_source_pair_check(st, intent, base, &pair).ok ||
+        memcmp(pair.publication.source_root, st->source, 32) ||
+        !dlx_repair_packet_command(st, intent, base, first, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false))
+        return false;
+    memcpy(st->rig.tip, original, sizeof(st->rig.tip));
+    return zcl_hex_decode_lower(original, intent->head_commit, 20) &&
+        dlx_source_pair_bind(st, intent, base, 0, task, source);
+}
+
+static bool dlx_repair_packet_refusals(struct dlx_source_binding_state *st,
+    struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *first,
+    const struct zcl_dev_proof_failure_identity *second)
+{
+    struct zcl_dev_proof_failure_identity changed = *first;
+    changed.request_sha3[0] = changed.request_sha3[0] == '0' ? '1' : '0';
+    if (!dlx_repair_packet_command(st, intent, base, &changed, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false))
+        return false;
+    changed = *first;
+    memcpy(changed.attempt, second->attempt, sizeof(changed.attempt));
+    if (!dlx_repair_packet_command(st, intent, base, &changed, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false))
+        return false;
+    uint8_t task[32], source[32];
+    return dlx_source_pair_bind(st, intent, base, 3, task, source) &&
+        dlx_repair_packet_command(st, intent, base, first, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false) &&
+        dlx_source_pair_bind(st, intent, base, 0, task, source) &&
+        dlx_repair_packet_equal_tree(st, intent, base, first);
+}
+
+static bool dlx_repair_packet_archive_refusals(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *first)
+{
+    char archive[4600];
+    (void)snprintf(archive, sizeof(archive), "%s/.cache/zcl-dev-proof/attempts/%s/logs/failure.txt",
+        st->rig.clone, first->attempt);
+    return dlx_write(archive, "tampered model feedback\n") && chmod(archive, 0600) == 0 &&
+        dlx_repair_packet_command(st, intent, base, first, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false) &&
+        unlink(archive) == 0 &&
+        dlx_repair_packet_command(st, intent, base, first, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false);
+}
+
+static bool dlx_repair_packet_binding(struct dlx_source_binding_state *st)
+{
+    struct vcs_zcode_publication_v1 intent;
+    struct zcl_dev_proof_failure_identity first, second, unchanged;
+    char base[80]; uint8_t task[32], source[32];
+    if (!dlx_source_publication_fixture(st, &intent, base) ||
+        !dlx_source_pair_bind(st, &intent, base, 0, task, source) ||
+        !dlx_enqueue_source_command(st, &intent, base, false, false, true) ||
+        !dlx_repair_packet_settle(st, base,
+            "proof_test_failed\ntest test_dev_proof_failure_source: isolated diagnostic", &first)) return false;
+    if (!dlx_repair_packet_command(st, &intent, base, &first, "test_dev_proof_failure_source", NULL, false) ||
+        !dlx_enqueue_source_command(st, &intent, base, true, false, true) ||
+        !dlx_repair_packet_settle(st, base,
+            "proof_test_failed\ntest test_future_group_unavailable: isolated diagnostic", &second)) return false;
+    if (!dlx_repair_packet_command(st, &intent, base, &first, "test_dev_proof_failure_source", NULL, false) ||
+        !dlx_repair_packet_refusals(st, &intent, base, &first, &second) ||
+        !dlx_repair_packet_archive_refusals(st, &intent, base, &first)) return false;
+    return dlx_repair_packet_command(st, &intent, base, &second, NULL, NULL, true) &&
+        dlx_failed_source_identity(st, base, &unchanged) &&
+        !strcmp(unchanged.request_sha3, second.request_sha3) &&
+        !strcmp(unchanged.archive_sha3, second.archive_sha3);
+}
+
+static bool dlx_repair_packet_legacy(struct dlx_source_binding_state *st)
+{
+    struct vcs_zcode_publication_v1 intent;
+    struct zcl_dev_proof_failure_identity identity;
+    struct zcl_dev_proof_status status;
+    char base[80], archive[4600]; uint8_t task[32], source[32];
+    if (!dlx_source_publication_fixture(st, &intent, base) ||
+        !dlx_source_pair_bind(st, &intent, base, 0, task, source) ||
+        !zcl_dev_proof_ensure(st->rig.clone, st->rig.tip, base, &status) ||
+        !dlx_repair_packet_settle(st, base, "proof_test_failed", &identity) ||
+        !dlx_repair_packet_command(st, &intent, base, &identity, NULL, "REPAIR_PACKET_REQUIRES_V2", false))
+        return false;
+    (void)snprintf(archive, sizeof(archive), "%s/.cache/zcl-dev-proof/attempts/%s/logs/failure.txt",
+        st->rig.clone, identity.attempt);
+    return dlx_write(archive, "legacy unbound diagnostic\n") && chmod(archive, 0600) == 0 &&
+        dlx_repair_packet_command(st, &intent, base, &identity, NULL, "REPAIR_PACKET_SOURCE_REFUSED", false);
+}
+
 static bool dlx_proof_v2_oid_grammar(void)
 {
     const struct { size_t n; char changed; bool valid; } cases[] = {
@@ -2038,6 +2268,12 @@ int test_dev_proof_failure_source(void)
         struct dlx_source_binding_state legacy = {0};
         ASSERT(dlx_source_binding_setup(&legacy));
         ASSERT(dlx_enqueue_source_legacy(&legacy));
+        struct dlx_source_binding_state unbound = {0};
+        ASSERT(dlx_source_binding_setup(&unbound));
+        ASSERT(dlx_repair_packet_legacy(&unbound));
+        struct dlx_source_binding_state packet = {0};
+        ASSERT(dlx_source_binding_setup(&packet));
+        ASSERT(dlx_repair_packet_binding(&packet));
         PASS();
     } _test_next:;
     if (saved_process) setenv("ZCL_DEVLOOP_TEST_PROCESS", saved_process, 1);

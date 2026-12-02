@@ -125,7 +125,8 @@ bool command_registry_dev_control_descriptor(const struct zcl_command_spec *spec
                                   struct zcl_command_input_descriptor *out)
 {
     if ((!strcmp(spec->path, "dev.proof.failure-source") ||
-         !strcmp(spec->path, "dev.proof.enqueue-source")) && !strcmp(key, "attempt")) {
+         !strcmp(spec->path, "dev.proof.enqueue-source") ||
+         !strcmp(spec->path, "dev.proof.repair-packet")) && !strcmp(key, "attempt")) {
         out->type = JSON_STR; out->max_bytes = 143; return true;
     }
     if (!strcmp(spec->path, "dev.proof.enqueue-source") && !strcmp(key, "retry")) {
