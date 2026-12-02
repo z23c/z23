@@ -2274,7 +2274,21 @@ static bool bmx_directory_result(bool known, size_t count, bool truncated)
     }
     bool ok = got == known && json_size(&names) == count && cut == truncated &&
               !self && (!known || (b && c));
+    char local[FLEET_ENROL_NAME_MAX + 1] = "unverified";
+    bool observed = zcl_devagent_boardmail_directory_with_self(
+        &names, &cut, local, sizeof(local));
+    ok = ok && observed == known && json_size(&names) == count &&
+        cut == truncated && !strcmp(local, known ? "node-a" : "");
     json_free(&names); return ok;
+}
+
+static bool bmx_directory_identity(const struct json_value *dir, bool known)
+{
+    const struct json_value *self = json_get(dir, "self_label");
+    const struct json_value *scope = json_get(dir, "labels_scope");
+    if (!known) return !self && !scope;
+    return self && scope && !strcmp(json_get_str(self), "node-a") &&
+        !strcmp(json_get_str(scope), "other_verified_boxes");
 }
 
 static bool bmx_receiver_unknown(const struct json_value *dir)
@@ -2298,7 +2312,8 @@ static bool bmx_brief_directory(void)
         if (name) { b |= !strcmp(name, "node-b"); d |= !strcmp(name, "node-c"); }
     }
     bool ok = bmx_ok(&c) && state && !strcmp(state, "complete") &&
-        labels && json_size(labels) == 2u && b && d && json_size(dir) == 7u &&
+        labels && json_size(labels) == 2u && b && d && json_size(dir) == 9u &&
+        bmx_directory_identity(dir, true) &&
         bmx_receiver_unknown(dir) &&
         json_get(&c.reply.data, "agents") != NULL;
     bmx_end(&c); return ok;
@@ -2325,6 +2340,8 @@ static bool bmx_grant_directory(const char *scopes, const char *expected, size_t
     const char *state = json_get_str(json_get(dir, "state"));
     const struct json_value *labels = json_get(dir, "labels");
     ok = bmx_ok(&brief) && state && !strcmp(state, expected) && labels && json_size(labels) == count;
+    ok = ok && bmx_directory_identity(dir, !strcmp(expected, "complete") ||
+                                          !strcmp(expected, "truncated"));
     bmx_end(&brief); return ok;
 }
 
@@ -2359,6 +2376,7 @@ static int bmx_directory_budget_probe(size_t budget, bool *cut)
         *cut = state && !strcmp(state, "truncated") &&
             json_get_int(json_get(cuts, "mailbox_directory")) > 0;
         result = changes && json_size(changes) == 1 && token && token[0] && strcmp(token, "0|") != 0 &&
+                 bmx_directory_identity(dir, true) &&
                  json_write(&c.reply.data, NULL, 0) <= budget - 1024u ? 1 : -1;
     } else if (strcmp(c.reply.error.code, "BRIEF_PAGE_STALLED")) result = -1;
     bmx_end(&c); return result;
@@ -2483,7 +2501,49 @@ static int bmx_t_directory(void)
         ASSERT(bmx_grant_directory("brief,send", "complete", 2u));
         ASSERT(bmx_directory_expand());
         ASSERT(bmx_directory_result(true, 32u, true));
+        ASSERT(bmx_grant_directory("brief,send", "truncated", 32u));
+        ASSERT(bmx_grant_directory("brief", "withheld", 0u));
         ASSERT(bmx_directory_tight_page());
+        bmx_teardown(); PASS();
+    } _test_next:;
+    bmx_teardown(); return failures;
+}
+
+static int bmx_t_directory_self_aliases(void)
+{
+    int failures = 0;
+    TEST("boardmail: repeated self name is known but conflicting self labels are unknown") {
+        ASSERT(bmx_setup("directory_self_aliases")); bmx_use(BMX_A);
+        char line[FLEET_ENROL_MACHINE_TEXT_MAX]; const char *why = NULL;
+        ASSERT(bmx_roster_line("node-a", 0x41, 0x64, FLEET_ENROL_PORT_FIRST,
+                              line, sizeof(line)));
+        ASSERT(fleet_roster_append(line, &why));
+        ASSERT(bmx_directory_result(true, 2u, false));
+        ASSERT(bmx_grant_directory("brief,send", "complete", 2u));
+        struct json_value names; json_init(&names);
+        char small[1] = {'x'}; bool cut = true;
+        bool refused = !zcl_devagent_boardmail_directory_with_self(
+            &names, &cut, small, sizeof(small));
+        bool cleared = small[0] == '\0' && !cut && json_size(&names) == 0;
+        json_free(&names);
+        ASSERT(refused && cleared);
+        ASSERT(bmx_roster_line("node-renamed", 0x41, 0x61, FLEET_ENROL_PORT_FIRST,
+                              line, sizeof(line)));
+        ASSERT(fleet_roster_append(line, &why));
+        json_init(&names);
+        char local[FLEET_ENROL_NAME_MAX + 1] = "unverified";
+        bool unknown = !zcl_devagent_boardmail_directory_with_self(
+            &names, &cut, local, sizeof(local));
+        cleared = local[0] == '\0' && !cut && json_size(&names) == 0;
+        json_free(&names);
+        ASSERT(unknown && cleared);
+        ASSERT(bmx_grant_directory("brief,send", "unknown", 0u));
+        ASSERT(bmx_grant_directory("brief", "withheld", 0u));
+        json_init(&names);
+        bool legacy = zcl_devagent_boardmail_directory(&names, &cut);
+        bool preserved = legacy && json_size(&names) == 3u && !cut;
+        json_free(&names);
+        ASSERT(preserved);
         bmx_teardown(); PASS();
     } _test_next:;
     bmx_teardown(); return failures;
@@ -2630,6 +2690,7 @@ static int bmx_t_delivery(void)
         ASSERT(fputs("unverifiable roster row\n", roster) >= 0);
         ASSERT(fclose(roster) == 0);
         ASSERT(bmx_directory_result(false, 0u, false));
+        ASSERT(bmx_grant_directory("brief,send", "unknown", 0u));
         zcl_devagent_boardmail_observe("someagent", NULL, &route);
         ASSERT_STR_EQ(route.label, "unknown");
         bmx_teardown();
@@ -3615,6 +3676,7 @@ int test_devagent_boardmail(void)
     failures += bmx_t_tampered_mail();
     failures += bmx_t_presence_unenrolled();
     failures += bmx_t_directory();
+    failures += bmx_t_directory_self_aliases();
     failures += bmx_t_peer_name_memo();
     failures += bmx_t_directory_crowded();
     failures += bmx_t_append_retry();

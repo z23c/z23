@@ -425,21 +425,55 @@ static bool bm_directory_add(struct json_value *names, const char *name, bool *t
     json_free(&v); return ok;
 }
 
-bool zcl_devagent_boardmail_directory(struct json_value *names, bool *truncated)
+static bool bm_directory_self(const struct bm_roster *r,
+                               const uint8_t own[FLEET_ENROL_PUBKEY_BYTES],
+                               bool unique, const char **self)
 {
+    *self = NULL;
+    for (size_t i = 0; i < r->n; ++i) {
+        if (memcmp(r->p[i].box, own, FLEET_ENROL_PUBKEY_BYTES)) continue;
+        /* No canonical rename rule exists. Legacy inventory keeps last-row
+         * behavior; identity-bearing snapshots require a unique name. */
+        if (unique && *self && strcmp(*self, r->p[i].name)) return false;
+        *self = r->p[i].name;
+    }
+    return *self && (*self)[0];
+}
+
+static bool bm_directory_names(const struct bm_roster *r, const char *self,
+                                struct json_value *names, bool *truncated)
+{
+    for (size_t i = 0; i < r->n; ++i)
+        if (strcmp(r->p[i].name, self) &&
+            !bm_directory_add(names, r->p[i].name, truncated)) return false;
+    return true;
+}
+
+bool zcl_devagent_boardmail_directory_with_self(struct json_value *names,
+                                                bool *truncated,
+                                                char *self_label, size_t cap)
+{
+    if (self_label && cap) self_label[0] = '\0';
+    if ((self_label != NULL) != (cap != 0)) return false;
     if (!names || !truncated) return false;
     json_set_array(names); *truncated = false;
     struct bm_roster *r = zcl_calloc(1, sizeof(*r), "boardmail.directory");
     uint8_t own[FLEET_ENROL_PUBKEY_BYTES]; const char *self = NULL;
-    bool ok = r && bm_roster_load_checked(r, true) && bm_own_box(own, true);
-    if (ok) for (size_t i = 0; i < r->n; ++i)
-        if (!memcmp(r->p[i].box, own, sizeof(own))) self = r->p[i].name;
-    ok = ok && self && self[0];
-    if (ok) for (size_t i = 0; i < r->n && ok; ++i)
-        if (strcmp(r->p[i].name, self)) ok = bm_directory_add(names, r->p[i].name, truncated);
+    bool ok = r && bm_roster_load_checked(r, true) && bm_own_box(own, true) &&
+        bm_directory_self(r, own, self_label != NULL, &self);
+    if (ok) ok = bm_directory_names(r, self, names, truncated);
+    if (ok && self_label) {
+        ok = strlen(self) < cap;
+        if (ok) (void)snprintf(self_label, cap, "%s", self);
+    }
     free(r);
     if (!ok) { json_free(names); json_set_array(names); *truncated = false; }
     return ok;
+}
+
+bool zcl_devagent_boardmail_directory(struct json_value *names, bool *truncated)
+{
+    return zcl_devagent_boardmail_directory_with_self(names, truncated, NULL, 0);
 }
 
 /* Is `to` another enrolled box, not this one? This box is the roster entry

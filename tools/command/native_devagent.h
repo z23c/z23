@@ -717,6 +717,12 @@ void zcl_devagent_boardmail_delivery(const char *to, const char *ref,
 /* Read a bounded verified roster of outbound box labels; false means unknown.
  * Local and ref-based routes are outside this roster-only snapshot. */
 bool zcl_devagent_boardmail_directory(struct json_value *names, bool *truncated);
+/* Same verified roster observation, including this enrolled box's label.
+ * A nonempty output buffer requires one unambiguous label for the local key.
+ * False leaves that buffer empty; neither identity nor inventory proves liveness. */
+bool zcl_devagent_boardmail_directory_with_self(struct json_value *names,
+                                                bool *truncated,
+                                                char *self_label, size_t cap);
 /* Read-only snapshot: export_eligible is not delivery; unknown means incomplete inputs. */
 void zcl_devagent_boardmail_observe(const char *to, const char *ref,
                                     struct zcl_boardmail_delivery *out);

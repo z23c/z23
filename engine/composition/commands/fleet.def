@@ -724,7 +724,8 @@ ZCL_COMMAND_READY_READ(
     "One-call fleet brief: tasks, workers, blockers, capacity, candidates",
     "missing[]/ages name unavailable sources. "
     "agents: observed names, not liveness. mailbox_directory: "
-    "verified roster labels, not delivery; local/broadcast/ref routes omitted. "
+    "verified self_label and other_verified_boxes labels, not delivery or liveness; "
+    "local/broadcast/ref routes omitted. "
     "workers: newest16 and total/exact/truncated; receiver=/worker= evidence "
     "or local resident. working: running queue or claimed nonterminal ref; "
     "blocked: refusal, unclaimable queue or failed intake; idle: evidence "

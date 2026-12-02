@@ -6935,6 +6935,13 @@ static bool fmc_receiver_identity(struct json_value *directory, bool allowed, bo
 
 /* A verified local roster snapshot is not a receiver-liveness observation.
  * A brief-only grant does not gain the send scope's route-name disclosure. */
+static bool fmc_mailbox_self(struct json_value *directory, bool known,
+                             const char *self_label)
+{
+    return !known || (json_push_kv_str(directory, "self_label", self_label) &&
+        json_push_kv_str(directory, "labels_scope", "other_verified_boxes"));
+}
+
 static bool fmc_mailbox_directory(struct json_value *data, const struct fmc_caller *caller,
                                   int64_t now)
 {
@@ -6942,7 +6949,9 @@ static bool fmc_mailbox_directory(struct json_value *data, const struct fmc_call
     json_set_array(&names); json_set_object(&directory);
     bool allowed = fmc_routes_allowed(caller);
     bool truncated = false;
-    bool known = allowed && zcl_devagent_boardmail_directory(&names, &truncated);
+    char self_label[FLEET_ENROL_NAME_MAX + 1] = "";
+    bool known = allowed && zcl_devagent_boardmail_directory_with_self(
+        &names, &truncated, self_label, sizeof(self_label));
     const char *state = !allowed ? "withheld" : !known ? "unknown" : truncated ? "truncated" : "complete";
     char iso[32] = "";
     if (known && now > 0) fmc_now_iso(now, iso, sizeof(iso));
@@ -6951,6 +6960,7 @@ static bool fmc_mailbox_directory(struct json_value *data, const struct fmc_call
         json_push_kv_str(&directory, "freshness", known ? "local_snapshot" : "unknown") &&
         json_push_kv_str(&directory, "observed_at", iso) &&
         fmc_receiver_identity(&directory, allowed, known) &&
+        fmc_mailbox_self(&directory, known, self_label) &&
         json_push_kv(&directory, "labels", &names) && json_push_kv(data, "mailbox_directory", &directory);
     json_free(&names); json_free(&directory); return ok;
 }
