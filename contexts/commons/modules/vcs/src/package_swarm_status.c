@@ -63,11 +63,14 @@ bool vcs_swarm_download_push_json(struct json_value *out,
 static void push_advertised(struct json_value *out,
                             struct vcs_swarm_engine *engine)
 {
-    struct vcs_swarm_advertised rows[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
+    /* One extra unique root tells remote consumers that their 64-row public
+     * catalog is incomplete. advertised_count is bounded to this lookahead,
+     * not the total number of roots held across all peers. */
+    struct vcs_swarm_advertised rows[VCS_SWARM_MAX_LOCAL_ANNOUNCES + 1u];
     size_t n = 0;
     if (engine)
         n = vcs_swarm_engine_advertised(engine, rows,
-                                        VCS_SWARM_MAX_LOCAL_ANNOUNCES);
+                                        VCS_SWARM_MAX_LOCAL_ANNOUNCES + 1u);
     json_push_kv_int(out, "advertised_count", (int64_t)n);
     struct json_value advertised = {0};
     json_set_array(&advertised);

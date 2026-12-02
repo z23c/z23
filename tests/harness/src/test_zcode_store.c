@@ -552,6 +552,72 @@ static int store_case_swarm_dump_wired_snapshot(
     return failures;
 }
 
+/* Package roots enter through the engine's verified-offer API, not a crafted
+ * status JSON, so the boundary includes the real cross-peer union. */
+static bool store_swarm_offer_roots(struct vcs_swarm_engine *engine,
+                                    uint8_t roots[74][32], size_t begin, size_t end)
+{
+    static const char *const paths[] = {"src/probe.c"};
+    static const size_t lens[] = {16};
+    for (size_t i = begin; i < end; i++) {
+        struct zs_pkg p;
+        if (!zs_make_package(&p, 1, paths, lens, (uint8_t)i)) {
+            zs_free_package(&p);
+            return false;
+        }
+        memcpy(roots[i], p.root, 32);
+        zs_free_package(&p);
+        if (!vcs_swarm_engine_peer_offer(engine, i % 2 ? 11 : 7, roots[i], 1000, 1))
+            return false;
+    }
+    return true;
+}
+
+static bool store_swarm_advertised_check(const struct json_value *state,
+                                         const uint8_t duplicate[32], size_t count)
+{
+    const struct json_value *rows = json_get(state, "advertised");
+    if (!rows || rows->type != JSON_ARR || json_size(rows) != count ||
+        json_get_int(json_get(state, "advertised_count")) != (int64_t)count)
+        return false;
+    uint8_t previous[32] = {0};
+    bool found_duplicate = false;
+    for (size_t i = 0; i < count; i++) {
+        const struct json_value *row = json_at(rows, i);
+        const struct json_value *root = json_get(row, "root");
+        uint8_t decoded[32];
+        if (!root || root->type != JSON_STR ||
+            !zcl_hex_decode_lower(json_get_str(root), decoded, sizeof(decoded)) ||
+            (i && memcmp(previous, decoded, sizeof(decoded)) >= 0)) return false;
+        int64_t advertisers = json_get_int(json_get(row, "advertisers"));
+        bool duplicate_root = memcmp(decoded, duplicate, sizeof(decoded)) == 0;
+        if (advertisers != (duplicate_root ? 2 : 1)) return false;
+        found_duplicate = found_duplicate || duplicate_root;
+        memcpy(previous, decoded, sizeof(previous));
+    }
+    return found_duplicate;
+}
+
+static int store_case_swarm_advertised_lookahead(struct vcs_swarm_engine *engine)
+{
+    int failures = 0;
+    uint8_t roots[74][32] = {{0}};
+    bool ok = store_swarm_offer_roots(engine, roots, 0, 64) &&
+        vcs_swarm_engine_peer_offer(engine, 11, roots[0], 1000, 1);
+    struct json_value state;
+    json_init(&state);
+    ok = ok && vcs_package_swarm_status_dump_state_json(&state, NULL);
+    ZS_CHECK("swarm dump: exactly 64 unique roots and a second advertiser",
+             ok && store_swarm_advertised_check(&state, roots[0], 64));
+    json_free(&state); json_init(&state);
+    ok = ok && store_swarm_offer_roots(engine, roots, 64, 74) &&
+        vcs_package_swarm_status_dump_state_json(&state, NULL);
+    ZS_CHECK("swarm dump: more than 64 roots exposes one lookahead row",
+             ok && store_swarm_advertised_check(&state, roots[0], 65));
+    json_free(&state);
+    return failures;
+}
+
 static int t_swarm_engine_dump_state(void)
 {
     int failures = 0;
@@ -570,6 +636,7 @@ static int t_swarm_engine_dump_state(void)
         return failures;
     }
     failures += store_case_swarm_dump_wired_snapshot(engine);
+    failures += store_case_swarm_advertised_lookahead(engine);
 
     vcs_swarm_engine_set_global(NULL);
     vcs_swarm_engine_free(engine);
