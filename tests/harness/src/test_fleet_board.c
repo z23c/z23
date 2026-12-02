@@ -17873,6 +17873,67 @@ static int test_fleet_board_roster_wake(void)
         ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 1);
         PASS();
     }
+    TEST("fleet roster wake: failed opens retry once per second and expire") {
+        struct boot_svc_ctx unavailable = w.svc;
+        unavailable.msg_processor = NULL;
+        fbc_ask_begin(&w);
+        ASSERT(fbc_wake_proof(&w, FLEET_BOARD_WAKE_AFTER, proof));
+        ASSERT_EQ(fbc_wake_raw(&w, proof, sizeof proof, &answer_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        fbc_ask_begin(&w);
+        wake_pulls = boot_fleet_board_wake_test_pulls();
+        boot_fleet_board_wake_tick(&unavailable, &w.a, now + 5);
+        ASSERT_EQ(boot_fleet_board_wake_test_due(), 1);
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 5);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls);
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 6);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 1);
+        ASSERT_EQ(boot_fleet_board_wake_test_due(), 0);
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 6);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 1);
+
+        /* Repeated wakes coalesce; failure cannot hold a slot forever. */
+        ASSERT_EQ(fbc_wake_raw(&w, proof, sizeof proof, &answer_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        ASSERT_EQ(fbc_wake_raw(&w, proof, sizeof proof, &answer_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        ASSERT_EQ(boot_fleet_board_wake_test_due(), 1);
+        fbc_ask_begin(&w);
+        boot_fleet_board_wake_tick(&unavailable, &w.a, now + 8);
+        ASSERT_EQ(boot_fleet_board_wake_test_due(), 1);
+        ASSERT(board_open_roster_pull(&w.svc, w.f.term_peer.noise_pub));
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 30);
+        ASSERT_EQ(boot_fleet_board_wake_test_due(), 1);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 1);
+        fbc_ask_begin(&w);
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 31);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 2);
+
+        /* Fresh authenticated intent extends expiry, not the retry rate. */
+        ASSERT_EQ(fbc_wake_raw(&w, proof, sizeof proof, &answer_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        fbc_ask_begin(&w);
+        boot_fleet_board_wake_tick(&unavailable, &w.a, now + 40);
+        ASSERT_EQ(fbc_wake_raw(&w, proof, sizeof proof, &answer_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 40);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 2);
+        ASSERT_EQ(fbc_wake_raw(&w, proof, sizeof proof, &answer_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        boot_fleet_board_wake_tick(&unavailable, &w.a, now + 54);
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 55);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 3);
+
+        ASSERT_EQ(fbc_wake_raw(&w, proof, sizeof proof, &answer_len),
+                  MESH_STREAM_CLOSED_BY_SERVICE);
+        fbc_ask_begin(&w);
+        boot_fleet_board_wake_tick(&unavailable, &w.a, now + 60);
+        boot_fleet_board_wake_tick(&unavailable, &w.a, now + 75);
+        ASSERT_EQ(boot_fleet_board_wake_test_due(), 0);
+        boot_fleet_board_wake_tick(&w.svc, &w.a, now + 76);
+        ASSERT_EQ(boot_fleet_board_wake_test_pulls(), wake_pulls + 3);
+        PASS();
+    }
     _test_next:;
     g_fbw_deny_read = false;
     boot_fleet_board_fleet_test_roster_identity(1, NULL, NULL);

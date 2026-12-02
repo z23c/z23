@@ -24,10 +24,16 @@
 
 /* One Noise key due an early roster pull. The table is the peer cap, so a
  * wake cannot buy memory. */
-static struct {
+struct wake_due {
     uint8_t key[32];
+    int64_t next_attempt, expires;
     bool used;
-} g_due[FLEET_BOARD_FLEET_PEERS_MAX];
+};
+static struct wake_due g_due[FLEET_BOARD_FLEET_PEERS_MAX];
+
+/* A lost wake is repaired by the normal 15 s roster sweep. Retry only
+ * inside that interval, at most once per peer per second after a refusal. */
+#define WAKE_RETRY_LIFETIME_S INT64_C(15)
 
 static zcl_mutex_t g_due_lock;
 static zcl_once_t g_due_once = ZCL_ONCE_INIT;
@@ -80,12 +86,16 @@ static void wake_unlock(void)
 
 /* Remember one peer. A repeat is the same pull. A full table drops the new
  * key; the 15 s sweep still asks it. */
-static void wake_due_add(const uint8_t key[32])
+static void wake_due_add(const struct wake_due *due, bool fresh)
 {
     size_t free_slot = FLEET_BOARD_FLEET_PEERS_MAX;
     wake_lock();
     for (size_t i = 0; i < FLEET_BOARD_FLEET_PEERS_MAX; i++) {
-        if (g_due[i].used && memcmp(g_due[i].key, key, 32) == 0) {
+        if (g_due[i].used && memcmp(g_due[i].key, due->key, 32) == 0) {
+            if (fresh)
+                g_due[i].expires = 0;
+            else if (due->next_attempt > g_due[i].next_attempt)
+                g_due[i].next_attempt = due->next_attempt;
             wake_unlock();
             return;
         }
@@ -93,20 +103,20 @@ static void wake_due_add(const uint8_t key[32])
             free_slot = i;
     }
     if (free_slot < FLEET_BOARD_FLEET_PEERS_MAX) {
-        memcpy(g_due[free_slot].key, key, 32);
+        g_due[free_slot] = *due;
         g_due[free_slot].used = true;
     }
     wake_unlock();
 }
 
-static size_t wake_due_take(uint8_t (*out)[32], size_t cap)
+static size_t wake_due_take(struct wake_due *out, size_t cap, int64_t now)
 {
     size_t n = 0;
     wake_lock();
     for (size_t i = 0; i < FLEET_BOARD_FLEET_PEERS_MAX && n < cap; i++) {
-        if (!g_due[i].used)
+        if (!g_due[i].used || g_due[i].next_attempt > now)
             continue;
-        memcpy(out[n++], g_due[i].key, 32);
+        out[n++] = g_due[i];
         g_due[i].used = false;
     }
     wake_unlock();
@@ -197,24 +207,35 @@ static void wake_send_news(struct boot_svc_ctx *svc, struct node_db *store,
         wake_count(wake_send(svc, keys[i]) ? WC_SENT : WC_SEND_FAILED);
 }
 
-static void wake_pull_due(struct boot_svc_ctx *svc)
+static void wake_pull_due(struct boot_svc_ctx *svc, int64_t now)
 {
-    uint8_t keys[FLEET_BOARD_FLEET_PEERS_MAX][32];
-    size_t n = wake_due_take(keys, FLEET_BOARD_FLEET_PEERS_MAX);
+    struct wake_due due[FLEET_BOARD_FLEET_PEERS_MAX];
+    size_t n = wake_due_take(due, FLEET_BOARD_FLEET_PEERS_MAX, now);
     for (size_t i = 0; i < n; i++) {
-        struct wake_live live = { keys[i], false };
+        struct wake_live live = { due[i].key, false };
         mesh_stream_visit(FLEET_BOARD_ROSTER_SERVICE_NAME, wake_pull_live,
                           &live);
         if (live.found) {
-            wake_due_add(keys[i]);
+            due[i].expires = 0;
+            wake_due_add(&due[i], false);
             continue;
         }
-        if (board_open_roster_pull(svc, keys[i])) {
+        if (due[i].expires != 0 && now >= due[i].expires)
+            continue;
+        if (board_open_roster_pull(svc, due[i].key)) {
             wake_count(WC_PULLS);
 #ifdef ZCL_TESTING
             atomic_fetch_add_explicit(&g_test_wake_pulls, 1,
                                      memory_order_relaxed);
 #endif
+        } else {
+            if (due[i].expires == 0)
+                due[i].expires = now > INT64_MAX - WAKE_RETRY_LIFETIME_S
+                    ? INT64_MAX : now + WAKE_RETRY_LIFETIME_S;
+            if (now < INT64_MAX && now + 1 < due[i].expires) {
+                due[i].next_attempt = now + 1;
+                wake_due_add(&due[i], false);
+            }
         }
     }
 }
@@ -225,7 +246,7 @@ void boot_fleet_board_wake_tick(struct boot_svc_ctx *svc, struct node_db *store,
     if (now <= 0 || !svc || !store)
         return;
     wake_send_news(svc, store, now);
-    wake_pull_due(svc);
+    wake_pull_due(svc, now);
 }
 
 /* The proof only. A pull frame, a short frame, or a proof bound to any
@@ -265,7 +286,9 @@ static enum mesh_stream_refusal wake_on_open(struct mesh_stream *st,
         return MESH_STREAM_REFUSED_PEER_UNPAIRED;
     }
     wake_count(WC_RECEIVED);
-    wake_due_add(st->peer_static);
+    struct wake_due due = {0};
+    memcpy(due.key, st->peer_static, 32);
+    wake_due_add(&due, true);
     /* The slot must not linger open: a wake is one OPEN and a CLOSE. */
     mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
     return MESH_STREAM_OK;
