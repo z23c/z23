@@ -8,12 +8,12 @@
   "source_dir": "src",
   "dependencies": [
     {
-      "root": "9fab04842794bd094684b14e842ac21161e8345095a58723b7b69b3f5fc63380",
+      "root": "3ba502f0c75223925fdd53c4cc016ed7b8348b826473defe1adb94c180c42bf5",
       "name": "zclassic23/base",
       "semver": "0.1.0-dev.1"
     },
     {
-      "root": "752097b7368acb5c2bfdc4e3c2ff4986fd8869115f0fc8979e13adc8bd333df7",
+      "root": "7082c3f3dc9257e0447d2dfbe344352e8677ad44599b820aa01cd5bc76c55e46",
       "name": "zclassic23/rvemu",
       "semver": "0.1.0-dev.1"
     }

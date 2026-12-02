@@ -1406,3 +1406,7 @@ later lane flips it HARD.
 - 2026-12-01T18:25:24Z — REASON: Decode research Ironwood v6 transactions at RPC and P2P boundaries without changing production ZClassic -- owner unseal of 2026-11-28 (841d748e17) never landed; re-derived on the current tip as decode only. The checked-v6 serialize (eb0a0978e7) is not included: the landed design's ordinary disk writer relies on the legacy serializer refusing v6 (test_disk_block_io, private v6 block disk round-trip).
   old ROOT: f000178116b4d1f22cba5804c24f8a1fa7329f28d98b8ac15193760872fb0fde
   by: owner unseal ritual (make core-unseal)
+
+- 2026-12-02T00:49:01Z — REASON: Repin core/modules/crypto zclassic23/sha3 dependency root (sha3 pins zclassic23/base, whose root moved when base gained base/frame.h and frame.c, the scoped allocator the reply scratch frame is built on, with its marks); metadata only, no consensus predicate change; run by the r1-review lead, GLM 5.4, under the owner code-fearlessly direction, the case of 15820ad4c5 and 7bace9caa6
+  old ROOT: 1eb3b61bd67f5f260539d4bc02c97820e1cb9b8016e6203af3d3935500448ac5
+  by: owner unseal ritual (make core-unseal)
