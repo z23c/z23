@@ -15,8 +15,12 @@
  * landed_duration{} the median and p90; queue_wait{} the submit-to-start
  * percentiles (null without samples); proof_steps[] sums uniquely attributable
  * attempts once; attempts{} separates physical attempts from attributed and
- * unknown rows, with bounded pair bindings. A binding is ambiguous when its
+ * unknown rows; bindings[] is its detail, the proof pairs with the newest
+ * ledger row first, shown while they fit LS_BINDING_BYTES and the rest
+ * counted in bindings_omitted. A binding is ambiguous when its
  * pair has more than one attempt directory, regardless of timestamps.
+ * Every capped list is sized to fit the leaf's reply budget with all of
+ * them full at once; test_land_stats.c fills them and serializes.
  * trains{} counts distinct train_commit members (or seq for solo rows) per
  * known proof pair; missing or mixed member identities remain unmeasured.
  * notes{} counts repeated note chains and first_pass{} reads the same notes
@@ -87,6 +91,13 @@
 #define LS_FAIL_TARGET_PERMILLE 50
 #define LS_PATH 1024u
 #define LS_DETAIL_MAX 128u
+/* Every capped list full at once must still leave the reply inside the
+ * leaf's budget (test_land_stats.c fills them all and serializes). Lists
+ * of short rows are capped by count; the one whose rows carry two
+ * 105-byte keys is capped by the bytes it serializes to. */
+#define LS_BINDING_BYTES 6144u
+#define LS_STEP_MAX 32u
+#define LS_STEP_NAME_MAX 64u
 #define LS_FAILED_REFS_MAX 128u
 #define LS_FAILED_ROWS_MAX 4096u
 #define LS_FAILED_PHASE_BYTES (4u << 20)
@@ -127,6 +138,7 @@ struct ls_binding {
     const char *key;
     char *newest;
     int64_t rows, attempts;
+    int64_t seq; /* the group's newest ledger row: what orders the sample */
     bool ambiguous;
 };
 
@@ -171,9 +183,10 @@ struct ls_stats {
     int64_t unknown_seqs[LS_DETAIL_MAX];
     size_t nunknown_seqs;
     int64_t unknown_seqs_omitted;
-    struct ls_binding bindings[LS_DETAIL_MAX];
+    /* One per proof pair group, npairs big, all kept: which are shown is
+     * decided at report time, newest first within LS_BINDING_BYTES. */
+    struct ls_binding *bindings;
     size_t nbindings;
-    int64_t bindings_omitted;
     int64_t attempts_found, attempts_missing;
     int64_t attributed_attempts, proof_pairs_retried, proof_rows_unattributed_retried;
     int64_t train_unattributed;
@@ -592,12 +605,30 @@ static int ls_cmp_step(const void *a, const void *b)
     return strcmp(x->name, y->name);
 }
 
+/* The binding sample is the most recent proof pairs: newest ledger row
+ * first, ties by key so the same ledger gives the same bytes. */
+static int ls_cmp_binding(const void *a, const void *b)
+{
+    const struct ls_binding *x = a, *y = b;
+    if (x->seq != y->seq)
+        return x->seq > y->seq ? -1 : 1;
+    return strcmp(x->key, y->key);
+}
+
 static struct ls_step *ls_step_for(struct ls_stats *s, const char *name)
 {
     struct ls_step *grown;
     for (size_t i = 0; i < s->nsteps; i++)
         if (strcmp(s->steps[i].name, name) == 0)
             return &s->steps[i];
+    /* A retained phases file names a short, closed vocabulary (twelve
+     * names today). A longer name, or more names than the reply can carry,
+     * is not a step record this reading can sum: unreadable, never a
+     * smaller total. */
+    if (s->nsteps >= LS_STEP_MAX || strlen(name) >= LS_STEP_NAME_MAX) {
+        s->attempt_error = true;
+        return NULL;
+    }
     grown = zcl_frame_grow(s->fr, s->steps, s->nsteps * sizeof(*grown),
                            (s->nsteps + 1) * sizeof(*grown), "dev_land_stats_steps");
     if (!grown) {
@@ -759,17 +790,15 @@ static bool ls_attempt_is_directory(const char *root, const char *name)
            platform_directory_probe_real(path) == PLATFORM_DIRECTORY_PROBE_OK;
 }
 
+/* Every group gets a binding; the report picks which to show. */
 static void ls_save_binding(struct ls_stats *s, const char *prefix, int64_t rows,
-                            int64_t attempts, const char *sole)
+                            int64_t attempts, const char *sole, int64_t seq)
 {
-    if (s->nbindings >= LS_DETAIL_MAX) {
-        s->bindings_omitted++;
-        return;
-    }
     struct ls_binding *b = &s->bindings[s->nbindings++];
     b->key = prefix;
     b->rows = rows;
     b->attempts = attempts;
+    b->seq = seq;
     b->ambiguous = attempts > 1;
     if (attempts == 1) {
         b->newest = zcl_frame_strndup(s->fr, sole, SIZE_MAX, "dev_land_stats_newest");
@@ -823,7 +852,8 @@ static void ls_attempt_group(struct ls_stats *s, DIR *dir, const char *root,
         for (size_t i = first; i < end; i++)
             ls_unknown(s, s->pairs[i].seq);
     }
-    ls_save_binding(s, prefix, rows, count, sole);
+    /* The group is sorted by seq, so its last row is its newest. */
+    ls_save_binding(s, prefix, rows, count, sole, s->pairs[end - 1].seq);
 }
 
 static void ls_attempts(struct ls_stats *s, const char *root)
@@ -835,6 +865,13 @@ static void ls_attempts(struct ls_stats *s, const char *root)
         return;
     }
     s->attempts_readable = true;
+    s->bindings = zcl_frame_calloc(s->fr, s->npairs ? s->npairs : 1, sizeof(*s->bindings),
+                                   "dev_land_stats_bindings");
+    if (!s->bindings) {
+        s->oom = true;
+        (void)closedir(dir);
+        return;
+    }
     for (size_t i = 0; i < s->npairs;) {
         size_t end = i + 1;
         while (end < s->npairs && strcmp(s->pairs[i].key, s->pairs[end].key) == 0)
@@ -1288,10 +1325,14 @@ static void ls_attempt_json(const struct ls_stats *s, struct json_value *out)
         ls_push_null(&v, "max_per_pair");
     }
     if (s->attempts_readable) {
+        /* Sorted newest first already: show rows until the next would pass
+         * the byte budget; everything after it is counted, not shown. */
+        size_t shown = 0, used = 0;
         json_init(&list);
         json_set_array(&list);
-        for (size_t i = 0; i < s->nbindings; i++) {
-            const struct ls_binding *b = &s->bindings[i];
+        for (; shown < s->nbindings; shown++) {
+            const struct ls_binding *b = &s->bindings[shown];
+            size_t width;
             ls_new_obj(&row);
             (void)json_push_kv_str(&row, "pair_prefix", b->key);
             (void)json_push_kv_int(&row, "rows", b->rows);
@@ -1301,14 +1342,21 @@ static void ls_attempt_json(const struct ls_stats *s, struct json_value *out)
                 (void)json_push_kv_str(&row, "newest", b->newest);
             else
                 ls_push_null(&row, "newest");
+            width = json_write(&row, NULL, 0) + 1;
+            if (used + width > LS_BINDING_BYTES) {
+                json_free(&row);
+                break;
+            }
             (void)json_push_back(&list, &row);
             json_free(&row);
+            used += width;
         }
         ls_attach(&v, "bindings", &list);
+        (void)json_push_kv_int(&v, "bindings_omitted", (int64_t)(s->nbindings - shown));
     } else {
         ls_push_null(&v, "bindings");
+        (void)json_push_kv_int(&v, "bindings_omitted", 0);
     }
-    (void)json_push_kv_int(&v, "bindings_omitted", s->bindings_omitted);
     ls_attach(out, "attempts", &v);
 }
 
@@ -1565,6 +1613,8 @@ static void ls_report(struct ls_stats *s, const struct ls_src *src,
     qsort(s->fails, s->nfails, sizeof(s->fails[0]), ls_cmp_fail);
     if (s->nlanded)
         qsort(s->landed_s, s->nlanded, sizeof(*s->landed_s), ls_cmp_i64);
+    if (s->attempts_readable && s->nbindings)
+        qsort(s->bindings, s->nbindings, sizeof(*s->bindings), ls_cmp_binding);
     med = ls_pct(s->landed_s, s->nlanded, 50);
     p90 = ls_pct(s->landed_s, s->nlanded, 90);
     ls_new_obj(&totals);

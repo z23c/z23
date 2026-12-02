@@ -1041,6 +1041,14 @@ static int dls_repair_allocation(const char *dir)
         dls_end(&c);
         PASS();
     }
+    TEST("land.stats: a failed bindings allocation is a typed refusal") {
+        zcl_alloc_fault_fail_next("dev_land_stats_bindings");
+        dls_repair_run(&c, dir, "shared");
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "INVALID_INPUT");
+        dls_end(&c);
+        PASS();
+    }
 _test_next:;
     return failures;
 }
@@ -1175,6 +1183,165 @@ _test_next:;
     return failures;
 }
 
+/* Every capped list full at once: the reply must still serialize inside the
+ * leaf's declared budget, and the binding sample must be the newest pairs.
+ * The fixture writes every field at its widest: 31 day rows, 33 failure
+ * rows of full-width phase and dimension (32 kept), 200 proof pairs each
+ * with one attempt directory of 32 maximal step names, and 140 landed rows
+ * without a proof identity (with the day rows 171 unknown seqs: 128 kept,
+ * 43 omitted). A 33rd step name is refused, never summed smaller. */
+enum { DLS_B_PAIRS = 200, DLS_B_UNATTR = 140, DLS_B_STEPS = 32, DLS_B_DAYS = 31 };
+
+/* names step records with the widest name and numbers the reader takes. */
+static void dls_budget_phases(char *out, size_t cap, int names)
+{
+    out[0] = '\0';
+    for (int i = 0; i < names; i++) {
+        size_t len = strlen(out);
+        (void)snprintf(out + len, cap - len,
+                       "step=%06d-%055d elapsed_ms=18446744073709551 "
+                       "cpu_user_us=1844674407370955 cpu_system_us=1844674407370955\n", i, i);
+    }
+}
+
+/* Writes budget.jsonl and budget-attempts/ under dir: every field at its
+ * widest. Returns the newest pair's attempt directory in name and its key
+ * in newest. */
+static void dls_budget_fixture(const char *dir, char *name, size_t name_cap,
+                               char *newest, size_t newest_cap)
+{
+    char ledger[600], root[600], phases[8192];
+    const long long start = DLS_NOW - 720LL * 3600;
+    FILE *fp;
+
+    (void)snprintf(root, sizeof(root), "%s/budget-attempts", dir);
+    if (platform_directory_create(root, 0700) != 0)
+        abort();
+    (void)snprintf(ledger, sizeof(ledger), "%s/budget.jsonl", dir);
+    fp = fopen(ledger, "wb");
+    if (!fp)
+        abort();
+    dls_budget_phases(phases, sizeof(phases), DLS_B_STEPS);
+    for (int i = 0; i < DLS_B_DAYS; i++) {
+        long long end = start + (long long)i * 86400;
+        (void)fprintf(fp,
+            "{\"seq\":%d,\"ts\":\"2026-10-16T00:00:00Z\",\"state\":\"landed\","
+            "\"started\":%lld,\"terminal_recorded_at\":%lld,\"detail\":\"x\"}\n",
+            999000 + i, end - 500000, end);
+    }
+    for (int i = 0; i < 33; i++) {
+        char phase[24], dim[64];
+        long long end = start + 7200 + i;
+        (void)snprintf(phase, sizeof(phase), "phase-%017d", i);
+        (void)snprintf(dim, sizeof(dim), "dimension-%012d-%040d", i, i);
+        (void)fprintf(fp,
+            "{\"seq\":%d,\"state\":\"failed\",\"phase\":\"%s\",\"dimension\":\"%s\","
+            "\"started\":%lld,\"terminal_recorded_at\":%lld}\n",
+            995000 + i, phase, dim, end - 900, end);
+    }
+    for (int i = 0; i < DLS_B_PAIRS; i++) {
+        char local[41], base[65];
+        long long end = start + 10000 + i * 10;
+        (void)snprintf(local, sizeof(local), "%010x%010x%010x%010x",
+                       i, i * 7 + 1, i * 13 + 5, i + 2026);
+        (void)snprintf(base, sizeof(base), "%016llx%016llx%016llx%016llx",
+                       (unsigned long long)i, (unsigned long long)i * 3 + 1,
+                       (unsigned long long)i * 5 + 2, (unsigned long long)i * 11 + 3);
+        (void)fprintf(fp,
+            "{\"seq\":%d,\"state\":\"landed\",\"local\":\"%s\",\"base\":\"%s\","
+            "\"started\":%lld,\"terminal_recorded_at\":%lld}\n",
+            900000 + i, local, base, end - 3000, end);
+        (void)snprintf(name, name_cap, "%s-%s.AbC123", local, base);
+        dls_attempt_fixture(root, name, phases);
+        (void)snprintf(newest, newest_cap, "%s-%s.", local, base);
+    }
+    for (int i = 0; i < DLS_B_UNATTR; i++) {
+        long long end = start + 20000 + i * 10;
+        (void)fprintf(fp,
+            "{\"seq\":%d,\"state\":\"landed\",\"started\":%lld,"
+            "\"terminal_recorded_at\":%lld}\n", 997000 + i, end - 300, end);
+    }
+    if (fclose(fp) != 0)
+        abort();
+}
+
+static int dls_budget_case(const char *dir)
+{
+    char ledger[600], root[600], name[200] = {0}, newest[200] = {0}, phases[8192], path[1200];
+    struct dls_call c;
+    const struct json_value *bindings;
+    size_t bytes, n;
+    int failures = 0;
+    FILE *fp;
+
+    dls_budget_fixture(dir, name, sizeof(name), newest, sizeof(newest));
+    (void)snprintf(ledger, sizeof(ledger), "%s/budget.jsonl", dir);
+    (void)snprintf(root, sizeof(root), "%s/budget-attempts", dir);
+    (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s", root);
+
+    TEST("land.stats: every capped list full, the reply fits its budget") {
+        dls_run(&c, ledger, 720);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_PASSED);
+        bytes = json_write(&c.reply.data, NULL, 0);
+        ASSERT(bytes > 0);
+        if (!c.request.spec || !c.request.spec->budget_bytes) {
+            printf("land.stats: the leaf declares no budget\n");
+            ASSERT(false);
+        }
+        if (bytes > (size_t)c.request.spec->budget_bytes)
+            printf("land.stats: %zu bytes serialized, budget %zu\n", bytes,
+                   (size_t)c.request.spec->budget_bytes);
+        ASSERT(bytes <= (size_t)c.request.spec->budget_bytes);
+        ASSERT_EQ((int)json_size(dls_sub(&c, "days")), DLS_B_DAYS);
+        ASSERT_EQ((int)json_size(dls_sub(&c, "failures_by")), 32);
+        bindings = json_get(dls_sub(&c, "attempts"), "bindings");
+        ASSERT(bindings && bindings->type == JSON_ARR);
+        n = json_size(bindings);
+        /* About 245 bytes a row inside LS_BINDING_BYTES: a sample, and
+         * every one not shown is counted. */
+        ASSERT(n >= 16 && n <= 28);
+        ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "bindings_omitted"),
+                  DLS_B_PAIRS - (int)n);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(bindings, 0), "pair_prefix")), newest);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(bindings, 0), "newest")),
+                      name);
+        ASSERT_EQ(dls_int(json_at(bindings, 0), "rows"), 1);
+        ASSERT_EQ(dls_int(json_at(bindings, 0), "attempts"), 1);
+        ASSERT_EQ(dls_int(json_at(bindings, n - 1), "attempts"), 1);
+        ASSERT(strlen(json_get_str(json_get(json_at(bindings, n - 1), "newest"))) == 112);
+        ASSERT_EQ((int)json_size(json_get(dls_sub(&c, "attempts"), "unattributed_seqs")), 128);
+        ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "unattributed_seqs_omitted"),
+                  DLS_B_DAYS + DLS_B_UNATTR - 128);
+        ASSERT_EQ(dls_int(dls_sub(&c, "attempts"), "rows_unattributed"),
+                  DLS_B_DAYS + DLS_B_UNATTR);
+        ASSERT_EQ((int)json_size(dls_sub(&c, "proof_steps")), DLS_B_STEPS);
+        ASSERT(strlen(json_get_str(dls_sub(&c, "screen"))) > 0);
+        dls_end(&c);
+        PASS();
+        printf("   worst case %zu of %zu budget bytes, %zu bindings shown\n", bytes,
+               (size_t)c.request.spec->budget_bytes, n);
+    }
+
+    /* A 33rd step name cannot be summed: the reading is refused. The newest
+     * pair's file is rewritten in place. */
+    dls_budget_phases(phases, sizeof(phases), DLS_B_STEPS + 1);
+    (void)snprintf(path, sizeof(path), "%s/%s/phases.txt", root, name);
+    fp = fopen(path, "wb");
+    if (!fp || fputs(phases, fp) < 0 || fclose(fp) != 0)
+        abort();
+
+    TEST("land.stats: a step vocabulary past the cap is refused, not summed smaller") {
+        dls_run(&c, ledger, 720);
+        ASSERT_EQ((int)c.reply.status, (int)ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(c.reply.error.code, "ATTEMPT_UNREADABLE");
+        dls_end(&c);
+        PASS();
+    }
+    (void)snprintf(dls_attempts, sizeof(dls_attempts), "%s/attempts", dir);
+_test_next:;
+    return failures;
+}
+
 int test_land_stats(void);
 int test_land_stats(void)
 {
@@ -1235,6 +1402,7 @@ int test_land_stats(void)
 #if !defined(_WIN32)
     for (unsigned i = 0; i < 17; ++i) failures += dls_failed_cpu_case(dir, i);
 #endif
+    failures += dls_budget_case(dir);
     if (failures == 0)
         printf("test_land_stats: all passed\n");
     else
