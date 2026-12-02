@@ -224,6 +224,8 @@ void gui_ui_paint(struct gui_ui *ui, struct gui_surface *s,
                   const struct gui_rect *dirty, size_t n);
 bool gui_ui_event(struct gui_ui *ui, const struct gui_event *ev,
                   struct gui_action *out);
+/* A secondary press inside a visible widget while the main view owns input. */
+bool gui_ui_context_press(const struct gui_ui *ui, const struct gui_event *ev, const char *id);
 size_t gui_ui_take_dirty(struct gui_ui *ui, struct gui_rect *out, size_t cap);
 void gui_ui_toast(struct gui_ui *ui, const char *utf8, uint32_t ms);
 /* Called by the app on a timer; returns true if toast state changed. */

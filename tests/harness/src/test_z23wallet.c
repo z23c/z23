@@ -2048,6 +2048,34 @@ static void test_home_layout(void)
     scene_free(&s);
 }
 
+static void test_status_refresh_menu(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    struct gui_event ev = {.type = GUI_EV_MOUSE_BUTTON, .button = {540, 705, 2, true, 1}};
+    struct gui_action act;
+    (void)gui_ui_event(s.ui, &ev, &act);
+    CHECK("the status bar accepts a secondary press", gui_ui_context_press(s.ui, &ev, "statusbar"));
+    ev.button.down = false;
+    CHECK("releasing the button cannot reopen Refresh", !gui_ui_context_press(s.ui, &ev, "statusbar"));
+    ev.button.down = true;
+    s.m.menu = ZW_MENU_STATUS;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    const struct gui_node *item = node_of(&s, "ms_refresh");
+    CHECK("an open popup owns secondary clicks", !gui_ui_context_press(s.ui, &ev, "statusbar"));
+    if (item) {
+        ev.button.x = item->frame.x + 4;
+        ev.button.y = item->frame.y + item->frame.h / 2;
+        ev.button.button = 1;
+        (void)gui_ui_event(s.ui, &ev, &act);
+        ev.button.down = false;
+    }
+    CHECK("clicking Refresh emits the wallet refresh action",
+          item && gui_ui_event(s.ui, &ev, &act) && !strcmp(act.name, "status.refresh"));
+    scene_free(&s);
+}
+
 static void test_home_row_menu(void)
 {
     struct scene s = {0};
@@ -3301,6 +3329,7 @@ int test_z23wallet(void)
     test_home_no_node();
     test_home_layout();
     test_home_row_menu();
+    test_status_refresh_menu();
     test_goldens();
     test_app_review_handover();
     test_app_activity_refresh();

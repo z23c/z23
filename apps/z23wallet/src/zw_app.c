@@ -559,6 +559,10 @@ static bool dispatch_menu(struct app *a, const char *name)
     if (!strcmp(name, "menu.file")) set_menu(a, ZW_MENU_FILE);
     else if (!strcmp(name, "menu.edit")) set_menu(a, ZW_MENU_EDIT);
     else if (!strcmp(name, "menu.help")) set_menu(a, ZW_MENU_HELP);
+    else if (!strcmp(name, "status.refresh")) {
+        set_menu(a, ZW_MENU_NONE);
+        refresh_now(a);
+    }
     else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
     else if (!strcmp(name, "app.exit")) a->running = false;
     else if (!strcmp(name, "help.about")) { a->model.menu = ZW_MENU_NONE; a->model.about_open = true; a->model_dirty = true; }
@@ -719,6 +723,7 @@ static void handle_event(struct app *a, const struct gui_event *ev)
     default: break;
     }
     if (gui_ui_event(a->ui, ev, &act)) dispatch(a, &act);
+    else if (gui_ui_context_press(a->ui, ev, "statusbar")) set_menu(a, ZW_MENU_STATUS);
     gui_window_set_cursor(a->win, gui_ui_cursor(a->ui));
     bool blink = gui_ui_wants_blink(a->ui), blinking = a->blinking;
     if (blink && !blinking) gui_window_timer_set(a->win, T_BLINK, 530, true);

@@ -132,6 +132,16 @@ static int open_dialog(const struct gui_tree *t)
     return found;
 }
 
+bool gui_ui_context_press(const struct gui_ui *ui, const struct gui_event *ev, const char *id)
+{
+    if (!ui || !ev || !id || ev->type != GUI_EV_MOUSE_BUTTON || ev->button.button != 2 || !ev->button.down)
+        return false;
+    const struct gui_tree *t = ui->tree;
+    int at = gui_tree_find(t, id);
+    return at >= 0 && node_visible(t, (uint16_t)at) && open_dialog(t) < 0 &&
+           gui_rect_contains(t->nodes[at].frame, ev->button.x, ev->button.y);
+}
+
 static bool in_scope(const struct gui_tree *t, uint16_t i, int dialog)
 {
     if (dialog < 0) return true;

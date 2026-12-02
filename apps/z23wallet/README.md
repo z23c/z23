@@ -70,6 +70,8 @@ process startup to the first successful presentation of a live Home balance.
 It remains `-1` if the wallet exits before that frame. The metric records only
 elapsed time and also recognizes a confirmed response with a zero balance.
 
+Press **F5** or right-click the status bar and choose **Refresh** to query the current node again.
+
 Choose **Edit → Wallet connection → Use local zclassicd wallet** to connect to
 the running zclassicd for your existing wallet. It uses the ZClassic data folder
 and RPC configuration described below. Wallet keys stay with zclassicd.
@@ -279,8 +281,7 @@ Measured follow-ups, largest first (not in this profile):
 
 ## Remaining work
 
-* P1 follow-ups: the Back up card and menu actions (custody review), the
-  status-bar right-click "Refresh" menu (F5 works), page scrolling at the
+* P1 follow-ups: the Back up card and menu actions (custody review), page scrolling at the
   minimum window size, pill icons (shield/eye), z_listaddresses for zero-balance
   Sapling/Sprout classification, and Z23 reply shapes verified against an
   isolated regtest node.
@@ -306,8 +307,8 @@ Measured follow-ups, largest first (not in this profile):
   calls. The send runner and recovery checker have separate permissions.
   Tests use the mock nodes in `tests/fixtures/z23wallet/rpc/send_*` and
   the `z23wallet_send` group. Remaining work includes auto-shielding of
-  transparent change, the address book, custom fees, USD, more than three
-  recipients and the status-bar right-click menu.
+  transparent change, the address book, custom fees, USD and more than three
+  recipients.
 * Later lanes: receiving QR codes, transaction export, P5
   Advanced, menus, settings and backup, A agent dump/diff tools, X X11 and M
   macOS backends, M6a `.zui` markup, M7 GPU surface. See
