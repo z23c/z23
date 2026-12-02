@@ -1064,6 +1064,8 @@ static int dlt_single_cases(void)
             ASSERT(strstr(next, "--file=") != NULL);
             ASSERT(strstr(next, "root=") != NULL);
             ASSERT(strstr(next, "size=") != NULL);
+            ASSERT(strstr(next, "scope=fleet") != NULL);
+            ASSERT(strstr(next, "room fleet") == NULL);
             ASSERT(strstr(next, hex) != NULL);
             ASSERT(strstr(ready, "bundle_sha256=") != NULL);
         }
@@ -2321,10 +2323,262 @@ _test_next:;
     return failures;
 }
 
+/* ── dev.land.send --offer: zero-SSH swarm offer + private scope=fleet READY ─ */
+
+typedef void (*dlt_sub_fn)(const struct zcl_command_request *,
+                           struct zcl_command_reply *);
+extern void zcl_dev_land_remote_offer_hooks_for_test(dlt_sub_fn offer_fn,
+                                                     dlt_sub_fn post_fn);
+
+static struct {
+    int offer_calls;
+    int post_calls;
+    bool fail_post;
+    char post_kind[32];
+    char post_scope[32];
+    char post_agent[64];
+    char post_text[1024];
+    bool post_has_room;
+} g_dlt_off;
+
+static const char DLT_OFF_ROOT[] =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char DLT_OFF_PEER[] =
+    "motlbjlm5gwxnvjn52d2kz4xijsuli5qm2h263zbqqxhcvtnrejqqead.onion";
+
+static void dlt_stub_bundle_offer(const struct zcl_command_request *rq,
+                                  struct zcl_command_reply *rp)
+{
+    const char *file = json_get_str(json_get(rq->input, "file"));
+    char hex[65];
+    struct stat st;
+    g_dlt_off.offer_calls++;
+    if (!file || stat(file, &st) != 0 || !dlt_sha_file(file, hex)) {
+        zcl_command_reply_fail(rp, ZCL_COMMAND_STATUS_FAILED,
+                               ZCL_COMMAND_EXIT_INVALID, "OFFER_BAD_FILE",
+                               "offer", false, false, "unreadable bundle",
+                               "fleet.bundle.offer");
+        return;
+    }
+    (void)json_push_kv_str(&rp->data, "root", DLT_OFF_ROOT);
+    (void)json_push_kv_str(&rp->data, "sha256", hex);
+    (void)json_push_kv_int(&rp->data, "size", (int64_t)st.st_size);
+    (void)json_push_kv_str(&rp->data, "onion", DLT_OFF_PEER);
+    (void)json_push_kv_bool(&rp->data, "pinned", true);
+}
+
+static void dlt_stub_board_post(const struct zcl_command_request *rq,
+                                struct zcl_command_reply *rp)
+{
+    const char *k = json_get_str(json_get(rq->input, "kind"));
+    const char *sc = json_get_str(json_get(rq->input, "scope"));
+    const char *ag = json_get_str(json_get(rq->input, "agent"));
+    const char *tx = json_get_str(json_get(rq->input, "text"));
+    g_dlt_off.post_calls++;
+    g_dlt_off.post_has_room = json_get(rq->input, "room") != NULL;
+    (void)snprintf(g_dlt_off.post_kind, sizeof(g_dlt_off.post_kind), "%s", k ? k : "");
+    (void)snprintf(g_dlt_off.post_scope, sizeof(g_dlt_off.post_scope), "%s", sc ? sc : "");
+    (void)snprintf(g_dlt_off.post_agent, sizeof(g_dlt_off.post_agent), "%s", ag ? ag : "");
+    (void)snprintf(g_dlt_off.post_text, sizeof(g_dlt_off.post_text), "%s", tx ? tx : "");
+    if (g_dlt_off.fail_post) {
+        zcl_command_reply_fail(rp, ZCL_COMMAND_STATUS_FAILED,
+                               ZCL_COMMAND_EXIT_TRANSIENT, "BOARD_DOWN",
+                               "post", true, false, "board temporarily offline",
+                               "fleet.board.post");
+        return;
+    }
+    (void)json_push_kv_str(&rp->data, "id",
+                           "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+}
+
+static void dlt_call_offer(struct dlt_call *c, const struct dlt_rig *r,
+                           const char *commit, const char *out_path,
+                           const char *host, const char *note)
+{
+    dlt_begin(c, "dev.land.send");
+    (void)json_push_kv_bool(&c->input, "offer", true);
+    (void)json_push_kv_str(&c->input, "lane", "mac");
+    (void)json_push_kv_str(&c->input, "precheck", "skip");
+    if (commit)
+        (void)json_push_kv_str(&c->input, "commit", commit);
+    if (out_path)
+        (void)json_push_kv_str(&c->input, "bundle_out", out_path);
+    if (host)
+        (void)json_push_kv_str(&c->input, "host", host);
+    if (note)
+        (void)json_push_kv_str(&c->input, "note", note);
+    dlt_cd(r->sender);
+    zcl_native_handle_dev_land_remote(&c->request, &c->reply);
+}
+
+static int dlt_send_offer_cases(void)
+{
+    int failures = 0;
+    struct dlt_rig r;
+    struct dlt_call c;
+    char one[64], b1[900], b2[900], hex1[65], hex2[65];
+
+    if (!dlt_rig(&r, "offer"))
+        return 1;
+    ASSERT(dlt_commit(r.sender, "offer_test.txt", "private offer\n"));
+    ASSERT(DLT_GIT(one, sizeof(one), r.sender, "rev-parse", "HEAD") == 0);
+    one[strcspn(one, "\n")] = '\0';
+    zcl_dev_land_remote_offer_hooks_for_test(dlt_stub_bundle_offer,
+                                             dlt_stub_board_post);
+
+    TEST("land.send --offer: publishes private scope=fleet READY with zero SSH") {
+        memset(&g_dlt_off, 0, sizeof(g_dlt_off));
+        (void)snprintf(b1, sizeof(b1), "%s/priv.bundle", r.base);
+        dlt_call_offer(&c, &r, one, b1, NULL, "s1b");
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(access(r.log, F_OK) != 0);
+        ASSERT_EQ(g_dlt_off.offer_calls, 1);
+        ASSERT_EQ(g_dlt_off.post_calls, 1);
+        ASSERT_STR_EQ(g_dlt_off.post_kind, "offer");
+        ASSERT_STR_EQ(g_dlt_off.post_scope, "fleet");
+        ASSERT(!g_dlt_off.post_has_room);
+        ASSERT_STR_EQ(g_dlt_off.post_agent, "mac");
+        ASSERT(dlt_sha_file(b1, hex1));
+        ASSERT(strncmp(g_dlt_off.post_text, "READY root=", 11) == 0);
+        ASSERT(strstr(g_dlt_off.post_text, DLT_OFF_ROOT) != NULL);
+        ASSERT(strstr(g_dlt_off.post_text, hex1) != NULL);
+        ASSERT(strstr(g_dlt_off.post_text, DLT_OFF_PEER) != NULL);
+        ASSERT(strstr(g_dlt_off.post_text, "s1b") != NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "scope")), "fleet");
+        ASSERT_STR_EQ(json_get_str(json_get(&c.reply.data, "root")), DLT_OFF_ROOT);
+        ASSERT(!json_get_bool(json_get(&c.reply.data, "reused_bundle")));
+        dlt_end(&c);
+        PASS();
+    }
+
+    TEST("land.send --offer: retry after board-post failure preserves exact bundle identity and uses zero SSH") {
+        struct stat st1, st2;
+        memset(&g_dlt_off, 0, sizeof(g_dlt_off));
+        g_dlt_off.fail_post = true;
+        (void)snprintf(b2, sizeof(b2), "%s/retry.bundle", r.base);
+        dlt_call_offer(&c, &r, one, b2, NULL, "retry-note");
+        ASSERT(dlt_refused(&c, "SEND_BOARD_POST_FAILED"));
+        ASSERT(access(r.log, F_OK) != 0);
+        ASSERT(stat(b2, &st1) == 0);
+        ASSERT(dlt_sha_file(b2, hex1));
+        const struct json_value *ff = json_get(&c.reply.data, "failure_facts");
+        ASSERT(ff != NULL);
+        ASSERT_STR_EQ(json_get_str(json_get(ff, "bundle_sha256")), hex1);
+        ASSERT_STR_EQ(json_get_str(json_get(ff, "root")), DLT_OFF_ROOT);
+        dlt_end(&c);
+        /* Retry against the same bundle_out: exact inode + sha256 preserved. */
+        g_dlt_off.fail_post = false;
+        dlt_call_offer(&c, &r, one, b2, NULL, "retry-note");
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(access(r.log, F_OK) != 0);
+        ASSERT(stat(b2, &st2) == 0);
+        ASSERT(dlt_sha_file(b2, hex2));
+        ASSERT_EQ(st1.st_ino, st2.st_ino);
+        ASSERT_STR_EQ(hex1, hex2);
+        ASSERT(json_get_bool(json_get(&c.reply.data, "reused_bundle")));
+        ASSERT_STR_EQ(g_dlt_off.post_scope, "fleet");
+        ASSERT(!g_dlt_off.post_has_room);
+        dlt_end(&c);
+        /* Tampered existing bundle refuses SEND_BUNDLE_EXISTS without clobbering. */
+        ASSERT(dlt_flip(b2, b2));
+        ASSERT(dlt_sha_file(b2, hex1));
+        dlt_call_offer(&c, &r, one, b2, NULL, NULL);
+        ASSERT(dlt_refused(&c, "SEND_BUNDLE_EXISTS"));
+        ASSERT(dlt_sha_file(b2, hex2));
+        ASSERT_STR_EQ(hex1, hex2);
+        dlt_end(&c);
+        /* Paired bundle + manifest substitution: a valid bundle for a different
+         * commit off the same base with a matching manifest bundle_sha256 must
+         * still refuse SEND_BUNDLE_EXISTS because the bundle head != commit. */
+        {
+            char base_sha[64], offer_path[960], sub_manifest[512];
+            ASSERT(DLT_GIT(base_sha, sizeof(base_sha), r.sender,
+                           "rev-parse", "origin/main") == 0);
+            base_sha[strcspn(base_sha, "\n")] = '\0';
+            ASSERT(DLT_GIT(NULL, 0, r.sender, "checkout", "-q", "-b",
+                           "alt-sub", "origin/main") == 0);
+            ASSERT(dlt_commit(r.sender, "alt_sub.txt", "substituted\n"));
+            ASSERT(DLT_GIT(NULL, 0, r.sender, "bundle", "create", b2,
+                           "origin/main..HEAD") == 0);
+            ASSERT(DLT_GIT(NULL, 0, r.sender, "checkout", "-q", "-") == 0);
+            ASSERT(dlt_sha_file(b2, hex1));
+            (void)snprintf(offer_path, sizeof(offer_path), "%s.offer.json", b2);
+            (void)snprintf(sub_manifest, sizeof(sub_manifest),
+                           "{\"schema\":\"zcl.dev_land_offer.v1\","
+                           "\"commit\":\"%s\",\"base\":\"%s\","
+                           "\"bundle_sha256\":\"%s\",\"lane\":\"mac\"}\n",
+                           one, base_sha, hex1);
+            ASSERT(dlt_write(offer_path, sub_manifest, 0644));
+            dlt_call_offer(&c, &r, one, b2, NULL, NULL);
+            ASSERT(dlt_refused(&c, "SEND_BUNDLE_EXISTS"));
+            ASSERT(dlt_sha_file(b2, hex2));
+            ASSERT_STR_EQ(hex1, hex2);
+            dlt_end(&c);
+        }
+        PASS();
+    }
+
+    TEST("land.send --offer: rejects host and non-bool offer; default path works without bundle_out") {
+        memset(&g_dlt_off, 0, sizeof(g_dlt_off));
+        dlt_call_offer(&c, &r, one, NULL, "queue-host", NULL);
+        ASSERT(dlt_refused(&c, "SEND_BAD_ARGUMENT"));
+        dlt_end(&c);
+        dlt_begin(&c, "dev.land.send");
+        (void)json_push_kv_str(&c.input, "offer", "yes");
+        (void)json_push_kv_str(&c.input, "lane", "mac");
+        dlt_cd(r.sender);
+        zcl_native_handle_dev_land_remote(&c.request, &c.reply);
+        ASSERT(dlt_refused(&c, "BAD_INPUT"));
+        dlt_end(&c);
+        dlt_call_offer(&c, &r, one, NULL, NULL, NULL);
+        ASSERT(c.reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(strstr(json_get_str(json_get(&c.reply.data, "bundle")),
+                      ".cache/development-scratch/z23/land-out/mac-") != NULL);
+        ASSERT(access(r.log, F_OK) != 0);
+        dlt_end(&c);
+        PASS();
+    }
+
+    TEST("land.send --offer: blocks git SSH transport via protocol.ssh.allow=never before invoking ssh") {
+        char ssh_log[900], ssh_cmd[1024];
+        (void)snprintf(ssh_log, sizeof(ssh_log), "%s/git-ssh-ran", r.base);
+        (void)snprintf(ssh_cmd, sizeof(ssh_cmd), "sh -c 'echo ran >> \"%s\"; exit 1'", ssh_log);
+        ASSERT(setenv("GIT_SSH_COMMAND", ssh_cmd, 1) == 0);
+        ASSERT(DLT_GIT(NULL, 0, r.sender, "remote", "set-url", "origin",
+                       "git@example.invalid:z23/z23.git") == 0);
+        dlt_call_offer(&c, &r, one, NULL, NULL, NULL);
+        ASSERT(dlt_refused(&c, "SEND_FETCH_FAILED"));
+        ASSERT(access(ssh_log, F_OK) != 0);
+        dlt_end(&c);
+        /* Also test HTTPS rewritten to SSH via insteadOf. */
+        ASSERT(DLT_GIT(NULL, 0, r.sender, "remote", "set-url", "origin",
+                       "https://example.invalid/z23/z23.git") == 0);
+        ASSERT(DLT_GIT(NULL, 0, r.sender, "config",
+                       "url.ssh://git@example.invalid/.insteadOf",
+                       "https://example.invalid/") == 0);
+        dlt_call_offer(&c, &r, one, NULL, NULL, NULL);
+        ASSERT(dlt_refused(&c, "SEND_FETCH_FAILED"));
+        ASSERT(access(ssh_log, F_OK) != 0);
+        dlt_end(&c);
+        (void)unsetenv("GIT_SSH_COMMAND");
+        (void)DLT_GIT(NULL, 0, r.sender, "config", "--unset",
+                      "url.ssh://git@example.invalid/.insteadOf");
+        ASSERT(DLT_GIT(NULL, 0, r.sender, "remote", "set-url", "origin",
+                       r.origin) == 0);
+        PASS();
+    }
+
+_test_next:;
+    (void)unsetenv("GIT_SSH_COMMAND");
+    zcl_dev_land_remote_offer_hooks_for_test(NULL, NULL);
+    dlt_done(&r);
+    return failures;
+}
+
 int test_dev_land_remote(void);
 int test_dev_land_remote(void)
 {
-    int failures = dlt_forecast_unknown_case() + dlt_receive_cases() + dlt_send_cases() + dlt_relay_cases() + dlt_single_cases() +
+    int failures = dlt_forecast_unknown_case() + dlt_receive_cases() + dlt_send_cases() + dlt_send_offer_cases() + dlt_relay_cases() + dlt_single_cases() +
                    dlt_stack_offer_case() + dlt_offer_cases() + dlt_prereq_cases() +
                    dlt_receipt_cases() +
                    dlt_reverify_cases() + dlq_remote_cases();

@@ -2832,17 +2832,21 @@ ZCL_COMMAND_DEV_COMMAND(
     "commits refuse SEND_NOTHING_AHEAD. bundle_out=<absolute> writes without "
     "ssh/scp/host: data.bundle, bundle_sha256, commit, lane, offer "
     "(<bundle_out>.offer.json) and READY; existing paths refuse "
-    "SEND_BUNDLE_EXISTS or SEND_OFFER_EXISTS. scp/ssh also return data.commit "
-    "and data.bundle_sha256. host/lane/note/remote_cmd/inbox/remote_checkout "
-    "use [A-Za-z0-9 ._,:/()+=-]; each remote argument is single-quoted "
-    "(SEND_BAD_ARGUMENT). Absolute remote_checkout forwards --checkout for "
-    "installed receivers outside a checkout. Default precheck=run lints "
-    "first (PRECHECK_FAILED before bundle/ssh); precheck=skip marks the note "
-    " [precheck skipped]; all other values refuse BAD_INPUT.",
+    "SEND_BUNDLE_EXISTS or SEND_OFFER_EXISTS. offer=true runs without ssh/scp "
+    "(refuses host), composes fleet.bundle.offer into a signed kind=offer "
+    "scope=fleet READY post (root/sha256/size/peer), and reuses an identical "
+    "existing bundle+offer on retry after a board-post failure. scp/ssh also "
+    "return data.commit and data.bundle_sha256. host/lane/note/remote_cmd/"
+    "inbox/remote_checkout use [A-Za-z0-9 ._,:/()+=-]; each remote argument "
+    "is single-quoted (SEND_BAD_ARGUMENT). Absolute remote_checkout forwards "
+    "--checkout for installed receivers outside a checkout. Default "
+    "precheck=run lints first (PRECHECK_FAILED before bundle/ssh); "
+    "precheck=skip marks the note  [precheck skipped]; all other values "
+    "refuse BAD_INPUT.",
     65536,
-    "land,send,bundle,remote,ssh",
+    "land,send,bundle,remote,ssh,offer,swarm",
     "zcl.land_send_input.v1", "zcl.land_send.v1",
-    "host,lane,note,remote_cmd,inbox,remote_checkout,precheck,commit,bundle_out", "",
+    "host,lane,note,remote_cmd,inbox,remote_checkout,precheck,commit,bundle_out,offer", "",
     "z23-dev dev land send --host=queue-host [--lane=NAME]",
     ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
     ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
