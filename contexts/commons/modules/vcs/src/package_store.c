@@ -1316,6 +1316,8 @@ static bool store_status_locked(struct vcs_package_store *store,
     memset(out, 0, sizeof(*out));
     out->tracked = true;
     out->pinned = pkg->pinned;
+    out->announce_pending_observed = true;
+    out->announce_pending = pkg->pending_announce != 0;
     out->complete = store_package_complete(store, pkg);
     out->class_ = pkg->class_;
     out->pool = store_package_pool(store, pkg);
@@ -1336,6 +1338,10 @@ bool vcs_package_store_package_status(
     struct vcs_package_store *store, const uint8_t package_root[32],
     struct vcs_package_store_status *out)
 {
+    if (out) {
+        out->announce_pending_observed = false;
+        out->announce_pending = false;
+    }
     if (!store || !package_root || !out)
         return false;
     pthread_mutex_lock(&store->lock);

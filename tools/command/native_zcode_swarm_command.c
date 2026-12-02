@@ -331,8 +331,10 @@ static struct vcs_package_store *zw_observe_store(
  * count is invented. */
 static void zw_push_possession(struct json_value *obj,
                                struct vcs_package_store *store,
-                               const uint8_t root[32])
+                               const uint8_t root[32],
+                               struct vcs_package_store_status *snapshot)
 {
+    struct vcs_package_store_status st = {0};
     bool observed = false;
     bool tracked = false;
     bool complete = false;
@@ -346,8 +348,6 @@ static void zw_push_possession(struct json_value *obj,
 
     if (store && root) {
         observed = true;
-        struct vcs_package_store_status st;
-        memset(&st, 0, sizeof(st));
         if (vcs_package_store_package_status(store, root, &st) &&
             st.tracked) {
             tracked = true;
@@ -365,6 +365,8 @@ static void zw_push_possession(struct json_value *obj,
         rule = verdict.rule ? verdict.rule : "null-input";
     }
 
+    if (snapshot)
+        *snapshot = st;
     struct json_value local;
     json_init(&local);
     json_set_object(&local);
@@ -824,6 +826,19 @@ static bool zw_root_transfers_valid(const struct json_value *data)
     return true;
 }
 
+static bool zw_announce_intent_valid(const struct json_value *data)
+{
+    const struct json_value *value = json_get(data, "announce_intent");
+    if (!value) return true; /* Legacy resident: this observation is unknown. */
+    const char *scope = json_get_str(json_get(value, "scope"));
+    if (value->type != JSON_OBJ || !scope || strcmp(scope, "local_store_handle") ||
+        !zw_peers_field(value, "observed", JSON_BOOL) ||
+        !zw_peers_field(value, "note", JSON_STR)) return false;
+    const struct json_value *pending = json_get(value, "pending");
+    return json_get_bool(json_get(value, "observed"))
+        ? pending && pending->type == JSON_BOOL : pending == NULL;
+}
+
 static bool zw_peers_data_valid(const struct json_value *data, const char *root)
 {
     const char *actual = data ? json_get_str(json_get(data, "package_root")) : NULL;
@@ -832,7 +847,8 @@ static bool zw_peers_data_valid(const struct json_value *data, const char *root)
         zw_peers_field(data, "live", JSON_BOOL) && zw_peers_field(data, "peer_count", JSON_INT) &&
         zw_peers_field(data, "peers_truncated", JSON_BOOL) && zw_peers_rows_valid(rows) &&
         json_get_int(json_get(data, "peer_count")) == (int64_t)json_size(rows) &&
-        zw_peers_possession_valid(json_get(data, "possession")) && zw_root_transfers_valid(data);
+        zw_peers_possession_valid(json_get(data, "possession")) && zw_root_transfers_valid(data) &&
+        zw_announce_intent_valid(data);
 }
 static void zw_peers_refusal(struct zcl_command_reply *reply, const struct json_value *body, bool parsed)
 {
@@ -861,14 +877,39 @@ static bool zw_peers_remote(const struct zcl_command_request *request, struct zc
     json_free(&body);
     return valid;
 }
+static bool zw_push_announce_intent(struct zcl_command_reply *reply,
+    const struct vcs_package_store_status *snapshot)
+{
+    struct json_value intent;
+    json_init(&intent);
+    json_set_object(&intent);
+    bool ok = json_push_kv_bool(&intent, "observed", snapshot->announce_pending_observed) &&
+        json_push_kv_str(&intent, "scope", "local_store_handle") &&
+        (!snapshot->announce_pending_observed ||
+         json_push_kv_bool(&intent, "pending", snapshot->announce_pending)) &&
+        json_push_kv_str(&intent, "note",
+            "Transient intent in this process; not evidence of delivery or receiver acknowledgement.") &&
+        json_push_kv(&reply->data, "announce_intent", &intent);
+    json_free(&intent);
+    return ok;
+}
+
 static bool zw_peers_observe(const struct zcl_command_request *request,
     struct zcl_command_reply *reply, struct vcs_swarm_engine *engine,
     const uint8_t root[32])
 {
     bool own_store = false;
     struct vcs_package_store *store = zw_observe_store(request, &own_store);
-    zw_push_possession(&reply->data, store, root);
+    struct vcs_package_store_status snapshot = {0};
+    zw_push_possession(&reply->data, store, root, &snapshot);
+    bool intent_ok = zw_push_announce_intent(reply, &snapshot);
     if (own_store) vcs_package_store_close(store);
+    if (!intent_ok) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+            "ANNOUNCE_INTENT_ALLOC_FAILED", "serialize", true, false,
+            "cannot serialize local announcement intent", "zcode.package.peers");
+        return false;
+    }
     if (zw_push_root_transfers(reply, engine, root)) return true;
     zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
         "ROOT_TRANSFERS_ALLOC_FAILED", "serialize", true, false,
@@ -1731,7 +1772,7 @@ void zcl_native_handle_zcode_package_fastobj_export(
          * node hand the carrier to a stranger? Render the same possession
          * block the peers leaf renders — one classifier, one vocabulary;
          * a refused shape is an honest verdict, never an error. */
-        zw_push_possession(&reply->data, store, root);
+        zw_push_possession(&reply->data, store, root, NULL);
     }
     if (own_store)
         vcs_package_store_close(store);

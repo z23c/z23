@@ -153,6 +153,9 @@ struct vcs_package_store_status {
     uint32_t present_chunks;  /* unique-in-package chunks present */
     uint32_t total_chunks;    /* unique-in-package chunks committed */
     uint64_t mutation_generation; /* changes on byte/completion/pin mutation */
+    /* Transient intent in this local store handle, never a delivery receipt. */
+    bool announce_pending_observed;
+    bool announce_pending;
 };
 
 enum vcs_package_possession_failure {

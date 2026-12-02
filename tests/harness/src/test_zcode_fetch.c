@@ -662,6 +662,80 @@ static const struct json_value *zf_possession(const struct zf_cmd *c)
     return json_get(&c->reply.data, "possession");
 }
 
+static bool zf_announce_matches(const struct json_value *intent,
+                                bool observed, bool pending)
+{
+    const struct json_value *seen = json_get(intent, "observed");
+    const struct json_value *value = json_get(intent, "pending");
+    const char *scope = json_get_str(json_get(intent, "scope"));
+    const char *note = json_get_str(json_get(intent, "note"));
+    return seen &&
+        seen->type == JSON_BOOL && json_get_bool(seen) == observed &&
+        scope && !strcmp(scope, "local_store_handle") && note &&
+        strstr(note, "not evidence of delivery") &&
+        (observed ? value && value->type == JSON_BOOL &&
+                    json_get_bool(value) == pending : value == NULL);
+}
+
+static bool zf_announce_snapshot(const char *dd, const char *root,
+                                  bool observed, bool pending)
+{
+    struct zf_cmd c;
+    zf_cmd_init(&c, dd);
+    bool ok = json_push_kv_str(&c.input, "root", root);
+    if (ok) zcl_native_handle_zcode_package_peers(&c.request, &c.reply);
+    ok = ok && c.reply.status == ZCL_COMMAND_STATUS_PASSED &&
+        zf_announce_matches(json_get(&c.reply.data, "announce_intent"), observed, pending);
+    zf_cmd_free(&c);
+    return ok;
+}
+
+static int zf_t_announce_intent(void)
+{
+    int failures = 0;
+    bool own_store = false;
+    struct zf_pkg pkg = {0};
+    TEST("zcode package peers observes transient announce intent on the resident store") {
+        char dd[1024];
+        test_make_tmpdir(dd, sizeof(dd), "zcode_fetch", "announce-intent");
+        ASSERT(vcs_package_store_global() == NULL);
+        const char *argv[] = {"z23-test", "-packagehost=1"};
+        ParseParameters(2, argv);
+        SetDataDir(dd);
+        own_store = vcs_package_store_open_global();
+        ASSERT(own_store);
+        struct vcs_package_store *store = vcs_package_store_global();
+        ASSERT(zf_make_package(&pkg, 0x72));
+        ASSERT(zf_store_package(store, &pkg));
+        struct vcs_package_store_status status = {0};
+        ASSERT(vcs_package_store_package_status(store, pkg.root, &status));
+        ASSERT(status.announce_pending_observed && !status.announce_pending);
+        ASSERT(zf_announce_snapshot(dd, pkg.root_hex, true, false));
+        uint64_t ordinal = vcs_package_store_note_announce(store, pkg.root);
+        ASSERT(ordinal != 0);
+        ASSERT_EQ(vcs_package_store_note_announce(store, pkg.root), ordinal);
+        ASSERT(vcs_package_store_package_status(store, pkg.root, &status));
+        ASSERT(status.announce_pending_observed && status.announce_pending);
+        ASSERT(zf_announce_snapshot(dd, pkg.root_hex, true, true));
+        vcs_package_store_clear_announce(store, pkg.root, ordinal + 1);
+        ASSERT(zf_announce_snapshot(dd, pkg.root_hex, true, true));
+        vcs_package_store_clear_announce(store, pkg.root, ordinal);
+        ASSERT(zf_announce_snapshot(dd, pkg.root_hex, true, false));
+        uint8_t unknown[32] = {0};
+        ASSERT(!vcs_package_store_package_status(store, unknown, &status));
+        ASSERT(!status.announce_pending_observed && !status.announce_pending);
+        ASSERT(zf_announce_snapshot(dd,
+            "0000000000000000000000000000000000000000000000000000000000000000", false, false));
+        PASS();
+    } _test_next:;
+    zf_free_package(&pkg);
+    if (own_store) vcs_package_store_close_global();
+    const char *reset[] = {"z23-test"};
+    ParseParameters(1, reset);
+    SetDataDir("");
+    return failures;
+}
+
 static int zf_peers_mode;
 static unsigned zf_peers_calls;
 static void zf_peers_offer_mode(char *body, int mode)
@@ -711,6 +785,30 @@ static char *zf_peers_root_mode(char *body, int mode)
     return out;
 }
 
+static char *zf_peers_announce_mode(char *body, int mode)
+{
+    if (!body || mode < 18 || mode > 28) return body;
+    static const char *const values[] = {
+        "{\"scope\":\"local_store_handle\",\"observed\":true,\"pending\":true,\"note\":\"not evidence of delivery\"}",
+        "{\"scope\":\"local_store_handle\",\"observed\":true,\"pending\":false,\"note\":\"not evidence of delivery\"}",
+        "{\"scope\":\"local_store_handle\",\"observed\":false,\"note\":\"not evidence of delivery\"}",
+        "{\"scope\":\"local_store_handle\",\"observed\":false,\"pending\":false,\"note\":\"test\"}",
+        "{\"scope\":\"local_store_handle\",\"observed\":true,\"note\":\"test\"}",
+        "{\"scope\":\"local_store_handle\",\"observed\":\"true\",\"pending\":true,\"note\":\"test\"}",
+        "{\"scope\":\"local_store_handle\",\"observed\":true,\"pending\":\"true\",\"note\":\"test\"}",
+        "{\"scope\":\"resident\",\"observed\":true,\"pending\":true,\"note\":\"test\"}",
+        "{\"scope\":\"local_store_handle\",\"observed\":true,\"pending\":true,\"note\":false}",
+        "false",
+        "{\"observed\":true,\"pending\":true,\"note\":\"test\"}",
+    };
+    const char *value = values[mode - 18];
+    size_t len = strlen(body), cap = len + strlen(value) + 32;
+    char *out = len >= 2 ? zcl_calloc(cap, 1, "test.peers.announce") : NULL;
+    if (out) (void)snprintf(out, cap, "%.*s,\"announce_intent\":%s}}", (int)(len - 2), body, value);
+    free(body);
+    return out;
+}
+
 static char *zf_peers_rpc_hook(const char *method, const char *params)
 {
     static const char root[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -722,14 +820,15 @@ static char *zf_peers_rpc_hook(const char *method, const char *params)
     if (body && zf_peers_mode == 4) *strstr(body, root) = 'b';
     if (body && zf_peers_mode == 5) *strstr(body, "inflight") = 'x';
     zf_peers_offer_mode(body, zf_peers_mode);
-    return zf_peers_root_mode(body, zf_peers_mode);
+    return zf_peers_announce_mode(zf_peers_root_mode(body, zf_peers_mode), zf_peers_mode);
 }
 
 static int zf_t_peers_remote_refusals(void)
 {
     int failures = 0;
     TEST("zcode package peers refuses unavailable or malformed resident observations") {
-        static const int modes[] = {1, 2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 15, 16};
+        static const int modes[] = {1, 2, 3, 4, 5, 8, 10, 11, 12, 13, 14, 15, 16,
+                                    21, 22, 23, 24, 25, 26, 27, 28};
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
             zf_peers_mode = modes[i];
             struct zf_cmd c;
@@ -754,7 +853,7 @@ static int zf_t_peers_resident(void)
 {
     int failures = 0;
     TEST("zcode package peers uses resident exact-root observation") {
-        static const int modes[] = {0, 6, 7, 9, 17};
+        static const int modes[] = {0, 6, 7, 9, 17, 18, 19, 20};
         for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
             zf_peers_mode = modes[i];
             struct zf_cmd c;
@@ -772,7 +871,10 @@ static int zf_t_peers_resident(void)
             if (zf_peers_mode == 6) ASSERT(json_get(peer, "offer_expires_at") == NULL);
             else ASSERT_EQ(json_get_int(json_get(peer, "offer_expires_at")), zf_peers_mode == 7 ? 5 : 0);
             ASSERT(json_get_bool(json_get(zf_possession(&c), "would_serve")));
-            if (zf_peers_mode >= 9) {
+            if (zf_peers_mode < 18) ASSERT(json_get(&c.reply.data, "announce_intent") == NULL);
+            else ASSERT(zf_announce_matches(json_get(&c.reply.data, "announce_intent"),
+                                            zf_peers_mode != 20, zf_peers_mode == 18));
+            if (zf_peers_mode >= 9 && zf_peers_mode <= 17) {
                 const struct json_value *observation = json_get(&c.reply.data, "root_transfers");
                 ASSERT_EQ(json_size(json_get(observation, "rows")), 1);
                 ASSERT_EQ(json_get_bool(json_get(observation, "truncated")), zf_peers_mode == 17);
@@ -1653,6 +1755,7 @@ int test_zcode_fetch(void)
     failures += zf_t_peers_resident();
     failures += zf_t_peers_remote_refusals();
     failures += zf_t_peers_possession();
+    failures += zf_t_announce_intent();
     failures += zf_t_pin_roundtrip();
     failures += zf_t_pin_budget_refusal();
     failures += zf_t_offered_one_shot();
