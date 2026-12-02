@@ -1238,6 +1238,20 @@ static bool dgt_failed_identity_read(
         strcmp(expected->archive_sha3, row->archive_sha3) == 0;
 }
 
+static bool dgt_request_source_matches(const struct zcl_dev_proof_request_source *source,
+    const struct zcl_dev_git_source_pair_check *pair)
+{
+    if (!source->present) return true; /* historical v1 diagnostic */
+    const uint8_t *roots[] = {pair->publication.publication_root,
+        pair->publication.attachment_root, pair->publication.candidate_root,
+        pair->task_root, pair->publication.source_root, pair->base.source_root};
+    for (size_t i = 0; i < 6; i++) {
+        char hex[65]; zcl_hex_encode(roots[i], 32, hex);
+        if (strcmp(hex, source->roots[i])) return false;
+    }
+    return true;
+}
+
 struct zcl_result zcl_dev_git_publication_check_failed_pair(
     const char *repo, const struct zcl_dev_proof_failure_identity *expected,
     const uint8_t publication_root[32], const uint8_t attachment_root[32],
@@ -1263,6 +1277,8 @@ struct zcl_result zcl_dev_git_publication_check_failed_pair(
         expected_target_identity_root, expected_target_ref, before.base,
         before.local, max_bundle_bytes, left > INT_MAX ? INT_MAX : (int)left, &checked);
     if (!result.ok) return result;
+    if (!dgt_request_source_matches(&before.request_source, &checked))
+        return ZCL_ERR(-1, "git-failed-pair: persisted request source identity mismatch");
     if (!dgt_failed_identity_read(expected, &after) ||
         strcmp(before.local, after.local) || strcmp(before.base, after.base) ||
         platform_time_monotonic_ms() - started >= timeout_ms)
@@ -1272,6 +1288,7 @@ struct zcl_result zcl_dev_git_publication_check_failed_pair(
     (void)snprintf(failure_out->attempt, sizeof(failure_out->attempt), "%s", after.attempt);
     memcpy(failure_out->request_sha3, after.request_sha3, sizeof(after.request_sha3));
     memcpy(failure_out->archive_sha3, after.archive_sha3, sizeof(after.archive_sha3));
+    failure_out->request_source = after.request_source;
     failure_out->valid = true;
     *out = checked;
     return ZCL_OK;

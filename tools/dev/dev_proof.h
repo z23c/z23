@@ -115,6 +115,11 @@ enum zcl_dev_proof_state {
     ZCL_DEV_PROOF_STATE_NO_VERDICT,
 };
 
+struct zcl_dev_proof_request_source {
+    bool present;
+    /* publication, attachment, candidate, task, source, base source */
+    char roots[6][65];
+};
 struct zcl_dev_proof_failure_identity {
     bool valid;
     char canonical_root[4096], attempt[144];
@@ -122,7 +127,33 @@ struct zcl_dev_proof_failure_identity {
      * content identities only, no recording-time claim. Archive includes
      * its binding trailer. All fields zero unless validated FAILED evidence. */
     char request_sha3[65], archive_sha3[65];
+    struct zcl_dev_proof_request_source request_source;
 };
+/* Syntax decoded from immutable native request bytes, not caller authority. */
+#define ZCL_DEV_PROOF_REQUEST_MAX 1024u
+struct zcl_dev_proof_request {
+    char local[65], base[65];
+    int64_t wall, monotonic;
+    struct zcl_dev_proof_request_source source;
+};
+/* Strict v2 syntax only; existing native readers retain the legacy v1 grammar. */
+bool zcl_dev_proof_request_decode(const char *text, size_t size,
+    struct zcl_dev_proof_request *out);
+struct zcl_dev_git_source_pair_check;
+struct zcl_dev_proof_status;
+/* Verify signed publication/task and exact Git source pair before queue lock.
+ * Persist only that result in a new immutable request. Existing requests are
+ * never upgraded; non-null predecessor is revalidated against the exact current
+ * native FAILED identity under lock before replay or a new retry request.
+ * This schedules ordinary native proof, not model repair or proof acceptance. */
+bool zcl_dev_proof_enqueue_source(const char *repo,
+    const uint8_t publication_root[32], const uint8_t attachment_root[32],
+    const char *bundle_path, const uint8_t publisher_signer[32],
+    const uint8_t target_identity_root[32], const char *target_ref,
+    const char *base, const char *head, uint64_t max_bundle_bytes, int timeout_ms,
+    const struct zcl_dev_proof_failure_identity *predecessor,
+    struct zcl_dev_git_source_pair_check *verified,
+    struct zcl_dev_proof_status *out);
 struct zcl_dev_proof_status {
     enum zcl_dev_proof_state state;
     char root[4096];
@@ -189,6 +220,9 @@ struct zcl_dev_proof_history_failure {
     bool attempt_binding_valid;
     /* Same native content domains as failure_identity, full archive bytes. */
     char request_sha3[65], archive_sha3[65];
+    /* Recorded in this request; only attributable when attempt_binding_valid.
+     * Consumers must independently verify the signed identities before use. */
+    struct zcl_dev_proof_request_source request_source;
 };
 
 enum zcl_failure_priority_match {
@@ -215,6 +249,8 @@ enum zcl_failure_priority_match zcl_dev_proof_failure_priority_group(
     const char *const *selected_groups, size_t selected_count,
     char *group_out, size_t group_cap);
 #if defined(ZCL_TESTING)
+bool zcl_dev_proof_test_claim_request(const char *root, const char *local,
+    const char *base, char *attempt_out, size_t cap);
 bool zcl_dev_proof_test_screen_failed(const char *path, const char *group, int rc,
                                       int cause);
 bool zcl_dev_proof_test_failure_screen(const char *root, const char *logs, const char *binary,

@@ -16,6 +16,7 @@
 #endif
 
 #include "dev_proof.h"
+#include "dev_git_tree.h"
 #include "dependency_links.h"
 #include "dev_proof_budget.h"
 #include "dev_proof_retry_evidence.h"
@@ -626,6 +627,7 @@ static int proof_queue_run_next_platform(const char *repo_root,
     return -1;
 }
 
+
 static bool proof_wait_platform(const char *repo_root,
                                 const char *local_commit,
                                 const char *remote_base,
@@ -1218,17 +1220,15 @@ static size_t dp_request_split(char *text, char *lines[5])
     return count;
 }
 
-static bool dp_request_text_read(const char *path, char text[320])
+static bool dp_request_text_read(const char *path, char text[ZCL_DEV_PROOF_REQUEST_MAX])
 {
     FILE *file = fopen(path, "rb");
     if (!file) return false;
-    size_t n = fread(text, 1, 320, file);
-    bool ok = !ferror(file) && n < 320 && !memchr(text, 0, n);
+    size_t n = fread(text, 1, ZCL_DEV_PROOF_REQUEST_MAX, file);
+    bool ok = !ferror(file) && n < ZCL_DEV_PROOF_REQUEST_MAX && !memchr(text, 0, n);
     if (fclose(file) != 0) ok = false;
     if (!ok) return false;
     text[n] = 0;
-    if (n && text[n - 1] == '\n') text[--n] = 0;
-    if (n && text[n - 1] == '\r') text[--n] = 0;
     return true;
 }
 
@@ -1255,13 +1255,30 @@ static bool dp_request_stamps(const char *wall_text, const char *mono_text,
     return true;
 }
 
+static bool dp_request_v2_read(const char *text, size_t n,
+    char local[65], char base[65], int64_t *wall_out, int64_t *monotonic_out)
+{
+    struct zcl_dev_proof_request request;
+    if (!zcl_dev_proof_request_decode(text, n, &request)) return false;
+    memcpy(local, request.local, 65); memcpy(base, request.base, 65);
+    if (wall_out) *wall_out = request.wall;
+    if (monotonic_out) *monotonic_out = request.monotonic;
+    return true;
+}
+
 static bool proof_request_read(const char *path, char local[65], char base[65],
                                int64_t *wall_out, int64_t *monotonic_out)
 {
-    char text[320], *lines[5];
+    char text[ZCL_DEV_PROOF_REQUEST_MAX], *lines[5];
     if (!proof_private_regular(path) ||
         !dp_request_text_read(path, text))
         return false;
+    size_t n = strlen(text);
+    if (strncmp(text, "zcl.dev_proof_request.v2\n", 25) == 0)
+        return dp_request_v2_read(text, n, local, base, wall_out, monotonic_out);
+    if (n >= 320) return false;
+    if (n && text[n - 1] == '\n') text[--n] = 0;
+    if (n && text[n - 1] == '\r') text[--n] = 0;
     size_t count = dp_request_split(text, lines);
     if (!dp_request_shape_ok(lines, count)) return false;
     int64_t wall = 0, mono = 0;
@@ -1540,6 +1557,7 @@ static void dp_failure_identity_read(const struct proof_paths *paths, const uint
     memcpy(out->attempt, leaf, strlen(leaf) + 1);
     memcpy(out->request_sha3, request, sizeof(out->request_sha3));
     memcpy(out->archive_sha3, archive, sizeof(out->archive_sha3));
+    out->request_source = row.request_source;
     out->valid = true;
 }
 
@@ -16184,19 +16202,40 @@ static bool dp_failure_evidence(const struct proof_paths *paths, char *out,
 
 /* Read the exact captured request bytes, then validate the native five-line
  * projection against this attempt's pair. Hashing includes the final newline. */
+static bool dp_failure_request_v2(const struct proof_paths *paths,
+    const char *raw, size_t n, char local[65], char base[65])
+{
+    char key[132];
+    if (!dp_request_v2_read(raw, n, local, base, NULL, NULL)) return false;
+    (void)snprintf(key, sizeof(key), "%s-%s", local, base);
+    return strcmp(key, paths->key) == 0;
+}
+
+static bool dp_failure_request_bytes(const struct proof_paths *paths,
+    char raw[ZCL_DEV_PROOF_REQUEST_MAX], size_t *size)
+{
+    char path[PATH_MAX]; struct stat st;
+    if (snprintf(path, sizeof(path), "%s/request", paths->attempt) >= (int)sizeof(path) ||
+        lstat(path, &st) != 0 || st.st_size <= 0 || st.st_size >= ZCL_DEV_PROOF_REQUEST_MAX ||
+        !read_exact_file(path, (uint8_t *)raw, (size_t)st.st_size) ||
+        memchr(raw, 0, (size_t)st.st_size)) return false;
+    *size = (size_t)st.st_size;
+    return true;
+}
+
 static bool dp_failure_time_request(const struct proof_paths *paths,
                                      const char *domain, char local[65], char base[65], char root[65])
 {
-    char path[PATH_MAX], raw[320], parsed[320], *lines[5], key[132];
-    struct stat st;
-    if (snprintf(path, sizeof(path), "%s/request", paths->attempt) >= (int)sizeof(path) ||
-        lstat(path, &st) != 0 || st.st_size <= 0 || st.st_size >= (off_t)sizeof(raw) ||
-        !read_exact_file(path, (uint8_t *)raw, (size_t)st.st_size) ||
-        memchr(raw, 0, (size_t)st.st_size)) return false;
-    size_t n = (size_t)st.st_size;
+    char raw[ZCL_DEV_PROOF_REQUEST_MAX],
+        parsed[ZCL_DEV_PROOF_REQUEST_MAX], *lines[5], key[132];
+    size_t n;
+    if (!dp_failure_request_bytes(paths, raw, &n)) return false;
     uint8_t digest[32];
     hash_text(domain, raw, n, digest);
     zcl_hex_encode(digest, sizeof(digest), root);
+    if (n >= 25 && memcmp(raw, "zcl.dev_proof_request.v2\n", 25) == 0)
+        return dp_failure_request_v2(paths, raw, n, local, base);
+    if (n >= 320) return false;
     memcpy(parsed, raw, n);
     parsed[n] = 0;
     if (n && parsed[n - 1] == '\n') parsed[--n] = 0;
@@ -16775,6 +16814,23 @@ static int dp_queue_claim_locked(const char *repo_root, const char *requests,
     return 1;
 }
 
+#if defined(ZCL_TESTING)
+bool zcl_dev_proof_test_claim_request(const char *root, const char *local,
+    const char *base, char *attempt_out, size_t cap)
+{
+    struct proof_paths paths, pair, attempt;
+    char selected[PATH_MAX], actual_local[65], actual_base[65];
+    if (!attempt_out || !cap || !proof_paths_fill(root, local, base, &paths) ||
+        !proof_state_prepare(&paths)) return false;
+    int fd = proof_queue_lock_acquire(&paths);
+    if (fd < 0) return false;
+    int rc = dp_queue_claim_locked(root, paths.requests, paths.attempts, local, base,
+        selected, actual_local, actual_base, &pair, &attempt);
+    proof_queue_lock_release(fd);
+    return rc == 1 && snprintf(attempt_out, cap, "%s", attempt.attempt) < (int)cap;
+}
+#endif
+
 /* A sibling queue.lock is the existing landing-root marker. Inspect it
  * without following links so a broken marker cannot turn a landing proof
  * into an ordinary unguarded proof. The row lock itself is never held here. */
@@ -17140,8 +17196,43 @@ static bool dp_retry_marker_invalid(const char *root, const char *local, const c
 /* Called only while holding the queue's existing claim/publication lock.
  * The old pair marker remains until the normal worker replaces it; a
  * queued request already takes precedence in the status projection. */
-static bool dp_retry_locked(const struct proof_paths *paths,
+static bool dp_source_request_body(const char *local, const char *base,
+    const struct zcl_dev_proof_request_source *source,
+    char body[ZCL_DEV_PROOF_REQUEST_MAX], size_t *size)
+{
+    if (!source || !source->present) return proof_request_body(local, base, body, size);
+    int n = snprintf(body, ZCL_DEV_PROOF_REQUEST_MAX,
+        "zcl.dev_proof_request.v2\n%s\n%s\n%lld\n%lld\n%s\n%s\n%s\n%s\n%s\n%s\n",
+        local, base, (long long)platform_time_wall_unix(),
+        (long long)platform_time_monotonic_us(), source->roots[0], source->roots[1],
+        source->roots[2], source->roots[3], source->roots[4], source->roots[5]);
+    if (n <= 0 || n >= (int)ZCL_DEV_PROOF_REQUEST_MAX) return false;
+    struct zcl_dev_proof_request check;
+    if (!zcl_dev_proof_request_decode(body, (size_t)n, &check)) return false;
+    *size = (size_t)n;
+    return true;
+}
+
+static bool dp_retry_request_source(const struct proof_paths *paths,
+    const struct zcl_dev_proof_status *status, struct zcl_dev_proof_request_source *source)
+{
+    memset(source, 0, sizeof(*source));
+    uint8_t bytes[DP_FAILURE_RECORD_MAX]; size_t size;
+    struct zcl_dev_proof_failure_identity identity = {0};
+    if (!proof_failure_bytes(paths->failure, bytes, &size)) return false;
+    dp_failure_identity_read(paths, bytes, size, &identity,
+        status->state == ZCL_DEV_PROOF_STATE_NO_VERDICT);
+    char attempt[144], request[65]; size_t payload;
+    int binding = zcl_dev_proof_failure_binding_decode((const char *)bytes, size,
+        attempt, request, &payload);
+    if (binding < 0 || (binding == 1 && !identity.valid)) return false;
+    if (identity.valid) *source = identity.request_source;
+    return true;
+}
+
+static bool dp_retry_locked_source(const struct proof_paths *paths,
                              const char *local, const char *base,
+                             const struct zcl_dev_proof_request_source *requested_source,
                              struct zcl_dev_proof_status *out)
 {
     if (!zcl_dev_proof_status_read(paths->root, local, base, out)) return false;
@@ -17160,11 +17251,17 @@ static bool dp_retry_locked(const struct proof_paths *paths,
         proof_why(out->detail, sizeof(out->detail), refusal);
         return false;
     }
+    struct zcl_dev_proof_request_source retained;
+    if (!dp_retry_request_source(paths, out, &retained)) {
+        proof_why(out->detail, sizeof(out->detail), "proof_retry_request_binding_invalid");
+        return false;
+    }
     if (!dp_retry_archive_failure(paths, out->detail, sizeof(out->detail)))
         return false;
-    char body[320];
+    char body[ZCL_DEV_PROOF_REQUEST_MAX];
     size_t body_len = 0;
-    if (!proof_request_body(local, base, body, &body_len) ||
+    if (!dp_source_request_body(local, base, requested_source ? requested_source : &retained,
+            body, &body_len) ||
         !write_atomic(paths->request, body, body_len, 0600)) {
         proof_why(out->detail, sizeof(out->detail), "resident_proof_enqueue_failed");
         return false;
@@ -17212,9 +17309,120 @@ static bool proof_retry_platform(const char *repo_root,
         proof_why(out->detail, sizeof(out->detail), "proof_queue_lock_failed");
         return false;
     }
-    bool queued = dp_retry_locked(&paths, local, base, out);
+    bool queued = dp_retry_locked_source(&paths, local, base, NULL, out);
     proof_queue_lock_release(fd);
     return queued;
+}
+
+static void dp_source_from_pair(const struct zcl_dev_git_source_pair_check *pair,
+    struct zcl_dev_proof_request_source *source)
+{
+    memset(source, 0, sizeof(*source));
+    const uint8_t *roots[] = {pair->publication.publication_root,
+        pair->publication.attachment_root, pair->publication.candidate_root,
+        pair->task_root, pair->publication.source_root, pair->base.source_root};
+    for (size_t i = 0; i < 6; i++) zcl_hex_encode(roots[i], 32, source->roots[i]);
+    source->present = true;
+}
+
+static bool dp_source_request_matches(const char *path,
+    const char *local, const char *base,
+    const struct zcl_dev_proof_request_source *source)
+{
+    char text[ZCL_DEV_PROOF_REQUEST_MAX];
+    struct zcl_dev_proof_request request;
+    return proof_private_regular(path) &&
+        dp_request_text_read(path, text) &&
+        zcl_dev_proof_request_decode(text, strlen(text), &request) &&
+        strcmp(request.local, local) == 0 && strcmp(request.base, base) == 0 &&
+        memcmp(&request.source, source, sizeof(*source)) == 0;
+}
+
+static bool dp_source_replay(const struct proof_paths *paths,
+    const char *local, const char *base, const struct zcl_dev_proof_status *status,
+    const struct zcl_dev_proof_request_source *source)
+{
+    if (dp_source_request_matches(paths->request, local, base, source)) return true;
+    /* status.log_dir is populated only by the re-read live lease and validated
+     * private attempt locator. The queue lock also guards claim and settlement. */
+    size_t n = strlen(status->log_dir);
+    char request[PATH_MAX];
+    return status->worker_id > 1 && n > 5 &&
+        strcmp(status->log_dir + n - 5, "/logs") == 0 &&
+        snprintf(request, sizeof(request), "%.*s/request", (int)(n - 5), status->log_dir) <
+            (int)sizeof(request) && dp_source_request_matches(request, local, base, source);
+}
+
+static bool dp_source_predecessor(const struct proof_paths *paths,
+    const struct zcl_dev_proof_failure_identity *expected)
+{
+    if (!expected) return true;
+    if (!expected->valid || !memchr(expected->canonical_root, 0, sizeof(expected->canonical_root)) ||
+        !memchr(expected->attempt, 0, sizeof(expected->attempt)) ||
+        expected->request_sha3[64] || expected->archive_sha3[64] ||
+        strcmp(expected->canonical_root, paths->root)) return false;
+    uint8_t bytes[DP_FAILURE_RECORD_MAX]; size_t size;
+    struct zcl_dev_proof_failure_identity actual = {0};
+    if (!proof_failure_bytes(paths->failure, bytes, &size)) return false;
+    dp_failure_identity_read(paths, bytes, size, &actual, false);
+    return actual.valid && !strcmp(actual.attempt, expected->attempt) &&
+        !strcmp(actual.request_sha3, expected->request_sha3) &&
+        !strcmp(actual.archive_sha3, expected->archive_sha3);
+}
+
+static bool dp_source_enqueue_locked(const struct proof_paths *paths,
+    const char *local, const char *base,
+    const struct zcl_dev_proof_request_source *source,
+    const struct zcl_dev_proof_failure_identity *predecessor,
+    struct zcl_dev_proof_status *out)
+{
+    if (!zcl_dev_proof_status_read(paths->root, local, base, out)) return false;
+    if (!dp_source_predecessor(paths, predecessor)) {
+        proof_why(out->detail, sizeof(out->detail), "proof_source_retry_predecessor_mismatch");
+        return false;
+    }
+    if (out->state == ZCL_DEV_PROOF_STATE_RUNNING) {
+        if (dp_source_replay(paths, local, base, out, source)) return true;
+        proof_why(out->detail, sizeof(out->detail), "proof_source_existing_request_not_identical");
+        return false;
+    }
+    if (predecessor) return dp_retry_locked_source(paths, local, base, source, out);
+    if (out->state != ZCL_DEV_PROOF_STATE_MISSING || !dp_retry_absent(paths->request) ||
+        !dp_retry_absent(paths->failure) || !dp_retry_absent(paths->receipt)) {
+        proof_why(out->detail, sizeof(out->detail), "proof_source_new_request_required");
+        return false;
+    }
+    char body[ZCL_DEV_PROOF_REQUEST_MAX]; size_t size;
+    if (!dp_source_request_body(local, base, source, body, &size) ||
+        !write_atomic(paths->request, body, size, 0600)) {
+        proof_why(out->detail, sizeof(out->detail), "proof_source_enqueue_failed");
+        return false;
+    }
+    return zcl_dev_proof_status_read(paths->root, local, base, out);
+}
+
+static bool dp_source_enqueue(const char *repo,
+    const struct zcl_dev_git_source_pair_check *pair,
+    const struct zcl_dev_proof_failure_identity *predecessor,
+    struct zcl_dev_proof_status *out)
+{
+    struct proof_paths paths;
+    struct zcl_dev_proof_request_source source;
+    dp_source_from_pair(pair, &source);
+    if (!proof_paths_fill(repo, pair->publication.head, pair->publication.expected_base, &paths) ||
+        !proof_state_prepare(&paths)) {
+        proof_why(out->detail, sizeof(out->detail), "proof_source_state_unavailable");
+        return false;
+    }
+    int fd = proof_queue_lock_acquire(&paths);
+    if (fd < 0) {
+        proof_why(out->detail, sizeof(out->detail), "proof_queue_lock_failed");
+        return false;
+    }
+    bool ok = dp_source_enqueue_locked(&paths, pair->publication.head,
+        pair->publication.expected_base, &source, predecessor, out);
+    proof_queue_lock_release(fd);
+    return ok;
 }
 
 static bool proof_wait_platform(const char *repo_root,
@@ -17243,6 +17451,43 @@ static bool proof_wait_platform(const char *repo_root,
 }
 
 #endif /* _WIN32 */
+
+bool zcl_dev_proof_enqueue_source(const char *repo,
+    const uint8_t publication_root[32], const uint8_t attachment_root[32],
+    const char *bundle_path, const uint8_t publisher_signer[32],
+    const uint8_t target_identity_root[32], const char *target_ref,
+    const char *base, const char *head, uint64_t max_bundle_bytes, int timeout_ms,
+    const struct zcl_dev_proof_failure_identity *predecessor,
+    struct zcl_dev_git_source_pair_check *verified,
+    struct zcl_dev_proof_status *out)
+{
+    struct zcl_dev_proof_failure_identity expected = {0};
+    if (predecessor) { expected = *predecessor; predecessor = &expected; }
+    if (verified) memset(verified, 0, sizeof(*verified));
+    if (out) { memset(out, 0, sizeof(*out)); out->state = ZCL_DEV_PROOF_STATE_INVALID; }
+    if (!verified || !out) return false;
+#if defined(_WIN32)
+    (void)repo; (void)publication_root; (void)attachment_root; (void)bundle_path;
+    (void)publisher_signer; (void)target_identity_root; (void)target_ref;
+    (void)base; (void)head; (void)max_bundle_bytes; (void)timeout_ms; (void)predecessor;
+    proof_windows_unavailable(out);
+    return false;
+#else
+    struct zcl_dev_git_source_pair_check pair = {0};
+    struct zcl_result result = zcl_dev_git_publication_check_source_pair(repo,
+        publication_root, attachment_root, bundle_path, publisher_signer,
+        target_identity_root, target_ref, base, head, max_bundle_bytes, timeout_ms, &pair);
+    if (!result.ok) {
+        proof_why(out->detail, sizeof(out->detail), "proof_source_signed_pair_refused");
+        return false;
+    }
+    /* Only immutable verified roots enter the queue lock; bundle bytes are
+     * no longer consumed after verification. Native state is re-read there. */
+    if (!dp_source_enqueue(repo, &pair, predecessor, out)) return false;
+    *verified = pair;
+    return true;
+#endif
+}
 
 bool zcl_dev_proof_open_reused_executable(
     const char *repo_root, const char *local, const char *base,

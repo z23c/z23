@@ -16,6 +16,73 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool history_positive(const char *text, int64_t *value)
+{
+    if (!text[0]) return false;
+    for (const char *p = text; *p; p++)
+        if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    long long parsed = strtoll(text, &end, 10);
+    if (errno || !end || *end || parsed <= 0) return false;
+    *value = (int64_t)parsed;
+    return true;
+}
+
+static bool request_oid(const char *text)
+{
+    size_t n = strlen(text);
+    uint8_t decoded[32];
+    return (n == 40 || n == 64) && zcl_hex_decode_lower(text, decoded, n / 2);
+}
+
+static bool request_roots(char *const *lines, struct zcl_dev_proof_request *out)
+{
+    for (size_t i = 0; i < 6; i++) {
+        uint8_t decoded[32];
+        if (strlen(lines[5 + i]) != 64 ||
+            !zcl_hex_decode_lower(lines[5 + i], decoded, sizeof(decoded))) return false;
+        memcpy(out->source.roots[i], lines[5 + i], 65);
+    }
+    out->source.present = true;
+    return true;
+}
+
+static bool request_v2_lines(const char *text, size_t size,
+    char copy[ZCL_DEV_PROOF_REQUEST_MAX], char *lines[11])
+{
+    if (!text || !size || size >= ZCL_DEV_PROOF_REQUEST_MAX ||
+        memchr(text, 0, size) || text[size - 1] != '\n') return false;
+    memcpy(copy, text, size); copy[size] = 0;
+    char *next = copy;
+    for (size_t i = 0; i < 11; i++) {
+        lines[i] = next;
+        char *nl = strchr(next, '\n');
+        if (!nl) return false;
+        *nl = 0; next = nl + 1;
+    }
+    return !*next;
+}
+
+bool zcl_dev_proof_request_decode(const char *text, size_t size,
+    struct zcl_dev_proof_request *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!out) return false;
+    char copy[ZCL_DEV_PROOF_REQUEST_MAX], *lines[11];
+    if (!request_v2_lines(text, size, copy, lines)) return false;
+    struct zcl_dev_proof_request parsed = {0};
+    if (strcmp(lines[0], "zcl.dev_proof_request.v2") ||
+        !request_oid(lines[1]) || !request_oid(lines[2]) ||
+        !history_positive(lines[3], &parsed.wall) ||
+        !history_positive(lines[4], &parsed.monotonic) ||
+        !request_roots(lines, &parsed)) return false;
+    memcpy(parsed.local, lines[1], strlen(lines[1]) + 1);
+    memcpy(parsed.base, lines[2], strlen(lines[2]) + 1);
+    *out = parsed;
+    return true;
+}
+
 static bool dp_binding_leaf(const char *leaf)
 {
     size_t n = strcspn(leaf, "-");
@@ -235,19 +302,6 @@ static bool history_pair_leaf(const char *leaf,
     return true;
 }
 
-static bool history_positive(const char *text, int64_t *value)
-{
-    if (!text[0]) return false;
-    for (const char *p = text; *p; p++)
-        if (*p < '0' || *p > '9') return false;
-    errno = 0;
-    char *end = NULL;
-    long long parsed = strtoll(text, &end, 10);
-    if (errno || !end || *end || parsed <= 0) return false;
-    *value = (int64_t)parsed;
-    return true;
-}
-
 static void history_hash(const char *domain, const char *text, char out[65])
 {
     struct sha3_256_ctx sha;
@@ -275,10 +329,20 @@ static bool history_lines(char *text, char **lines, size_t count)
 static bool history_request(int fd, struct zcl_dev_proof_history_failure *out,
                              char root[65], char observation_root[65])
 {
-    char text[320], *lines[5];
+    char text[ZCL_DEV_PROOF_REQUEST_MAX], *lines[5];
     if (history_text(fd, "request", text, sizeof(text)) != 1) return false;
     history_hash("zcl.dev_proof_failure_recorded.request.v1", text, root);
     history_hash("zcl.dev_proof_failure_observed.request.v1", text, observation_root);
+    if (strncmp(text, "zcl.dev_proof_request.v2\n", 25) == 0) {
+        struct zcl_dev_proof_request request;
+        if (!zcl_dev_proof_request_decode(text, strlen(text), &request) ||
+            strcmp(request.local, out->local) || strcmp(request.base, out->base)) return false;
+        out->request_started_unix = request.wall;
+        out->request_started_monotonic_us = request.monotonic;
+        out->request_source = request.source;
+        return true;
+    }
+    if (strlen(text) >= 320) return false; /* retain the legacy v1 byte ceiling */
     return history_lines(text, lines, 5) &&
            strcmp(lines[0], "zcl.dev_proof_request.v1") == 0 &&
            strcmp(lines[1], out->local) == 0 &&

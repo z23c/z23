@@ -470,12 +470,9 @@ static bool proof_failure_source_emit_identity(struct zcl_command_reply *reply,
         json_push_kv_str(&reply->data, "remote_base", state->pair.publication.expected_base);
 }
 
-static bool proof_failure_source_emit(struct zcl_command_reply *reply,
+static bool proof_source_emit_roots(struct zcl_command_reply *reply,
     const struct proof_failure_source_state *state)
 {
-    if (!json_push_kv_bool(&reply->data, "historical_verification", true) ||
-        !json_push_kv_bool(&reply->data, "request_time_bound", false) ||
-        !proof_failure_source_emit_identity(reply, state)) return false;
     const char *keys[] = {"publication_root", "attachment_root", "candidate_root",
         "task_root", "source_root", "base_source_root"};
     const uint8_t *roots[] = {state->pair.publication.publication_root,
@@ -487,6 +484,24 @@ static bool proof_failure_source_emit(struct zcl_command_reply *reply,
         if (!json_push_kv_str(&reply->data, keys[i], hex)) return false;
     }
     return true;
+}
+
+static bool proof_failure_source_emit(struct zcl_command_reply *reply,
+    const struct proof_failure_source_state *state)
+{
+    return json_push_kv_bool(&reply->data, "historical_verification", true) &&
+        json_push_kv_bool(&reply->data, "request_time_bound", state->failure.request_source.present) &&
+        proof_failure_source_emit_identity(reply, state) && proof_source_emit_roots(reply, state);
+}
+
+static bool proof_enqueue_source_emit(struct zcl_command_reply *reply,
+    const struct proof_failure_source_state *state)
+{
+    return json_push_kv_bool(&reply->data, "request_time_bound", true) &&
+        json_push_kv_str(&reply->data, "state", zcl_dev_proof_state_name(state->status.state)) &&
+        json_push_kv_str(&reply->data, "local_commit", state->pair.publication.head) &&
+        json_push_kv_str(&reply->data, "remote_base", state->pair.publication.expected_base) &&
+        proof_source_emit_roots(reply, state);
 }
 #endif
 
@@ -552,6 +567,59 @@ static void proof_failure_source(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
             "OUT_OF_MEMORY", "serialize", true, false,
             "could not construct the complete historical failure/source diagnostic", "");
+    }
+#endif
+}
+
+static void proof_enqueue_source(const struct zcl_command_request *request,
+    struct zcl_command_reply *reply)
+{
+#if !defined(ZCL_DEV_BUILD) && !defined(ZCL_TESTING)
+    (void)request;
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
+        "DEV_BUILD_REQUIRED", "dispatch", false, false,
+        "verified source enqueue requires the dev binary", "make dev-bin");
+#else
+    struct proof_failure_source_state *state = zcl_reply_alloc(reply, sizeof(*state),
+        "proof-enqueue-source");
+    if (!state) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+            "OUT_OF_MEMORY", "allocate", true, false, "could not allocate verified enqueue state", "");
+        return;
+    }
+    const char *bad = proof_failure_source_inputs(request->input, state);
+    const char *local = proof_optional_text(request->input, "local_commit");
+    const char *base = proof_optional_text(request->input, "remote_base");
+    if (bad || !local || !base) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "BAD_INPUT", "normalize", false, false,
+            "signed publication inputs and exact Git pair are required", bad ? bad : "local_commit,remote_base");
+        return;
+    }
+    bool retry = json_get_bool(json_get(request->input, "retry"));
+    bool identity = json_get(request->input, "attempt") || json_get(request->input, "request_sha3") ||
+        json_get(request->input, "archive_sha3");
+    if ((retry && !proof_failure_source_exact(request->input, proof_source_root(request), state)) ||
+        (!retry && identity)) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "BAD_FAILURE_IDENTITY_INPUT", "normalize", false, false,
+            "retry requires exact predecessor attempt/request_sha3/archive_sha3; new enqueue omits them", "");
+        return;
+    }
+    if (!zcl_dev_proof_enqueue_source(proof_source_root(request), state->roots[0],
+        state->roots[1], state->bundle, state->roots[2], state->roots[3], state->target_ref,
+        base, local, UINT64_C(64) * 1024 * 1024, 10000,
+        retry ? &state->status.failure_identity : NULL, &state->pair, &state->status)) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+            "PROOF_SOURCE_ENQUEUE_REFUSED", "enqueue", false, false,
+            "verified source request was not enqueued", state->status.detail);
+        return;
+    }
+    if (!proof_enqueue_source_emit(reply, state)) {
+        json_free(&reply->data); json_init(&reply->data); json_set_object(&reply->data);
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+            "OUT_OF_MEMORY", "serialize", true, true,
+            "request queued but complete response allocation failed; inspect native status", "");
     }
 #endif
 }
@@ -1413,6 +1481,7 @@ void zcl_native_dev_proof_dispatch(
         {"dev.proof.ensure", proof_ensure},
         {"dev.proof.status", proof_status},
         {"dev.proof.failure-source", proof_failure_source},
+        {"dev.proof.enqueue-source", proof_enqueue_source},
         {"dev.proof.wait", proof_wait},
         {"dev.proof.retry", proof_retry},
         {"dev.proof.signer", proof_signer},

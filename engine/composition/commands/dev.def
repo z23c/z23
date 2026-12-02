@@ -805,6 +805,29 @@ ZCL_COMMAND_DEV_READ(
     "proof receipt status requires the dev binary",
     "z23-dev dev proof status")
 
+ZCL_COMMAND_DEV_COMMAND(
+    "dev.proof.enqueue-source", "dev.proof", "",
+    "Enqueue proof with a verified immutable source and task binding",
+    "Verifies signed publication, canonical task and exact Git source/base before "
+    "the queue lock, then atomically creates a v2 request retaining those identities. "
+    "Identical queued requests replay unchanged; existing v1 or differing requests "
+    "are never upgraded. retry=true requires exact predecessor attempt/request_sha3/archive_sha3 "
+    "and revalidates the current native failed identity under lock; stale retries refuse. "
+    "It preserves the old attempt, starts no service and grants no repair authority.", 16384,
+    "dev,proof,enqueue,source,task,request",
+    "zcl.dev_proof_enqueue_source_input.v1", "zcl.dev_proof_enqueue_source.v1",
+    "root,local_commit,remote_base,publication_root,attachment_root,bundle,publisher_signer,target_identity_root,target_ref,retry,attempt,request_sha3,archive_sha3", "",
+    "z23-dev dev proof enqueue-source --root=/checkout --local_commit=OID --remote_base=OID --publication_root=ROOT --attachment_root=ROOT --bundle=/bundle --publisher_signer=KEY --target_identity_root=ROOT --target_ref=refs/heads/main",
+    ZCL_COMMAND_EFFECT_MUTATE, ZCL_COMMAND_RISK_DEV_MUTATION,
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OWNER,
+    ZCL_COMMAND_MODE_SYNC, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_CONFIRM_NONE,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_WRITE,
+    ZCL_COMMAND_TRAIT_DEV_ONLY | ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    zcl_native_handle_dev_verify_change,
+    "verified source enqueue requires the dev binary",
+    "z23-dev dev proof enqueue-source")
+
 ZCL_COMMAND_DEV_READ(
     "dev.proof.failure-source", "dev.proof", "",
     "Verify a historical failed attempt against signed source and base",
@@ -812,7 +835,8 @@ ZCL_COMMAND_DEV_READ(
     "attempt/request_sha3/archive_sha3 set or the current pair status, verifies signed "
     "publication and canonical candidate/task source against its Git pair, "
     "then rechecks immutable failure bytes. Returns historical diagnostics, "
-    "not request-time binding, proof eligibility or repair authority. "
+    "with request-time binding only when exact v2 request roots also match; "
+    "it grants no proof eligibility or repair authority. "
     "Legacy unbound failures and gitlinks refuse without changing proof state.", 16384,
     "dev,proof,failure,source,archive,historical",
     "zcl.dev_proof_failure_source_input.v1", "zcl.dev_proof_failure_source.v1",
