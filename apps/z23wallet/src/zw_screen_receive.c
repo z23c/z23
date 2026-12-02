@@ -1,6 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Purpose: the Receive screen. Shows one private address the wallet already
- * holds, with a scannable QR encoding the exact displayed address. */
+ * Purpose: Receive address selection, payment requests and the scannable share card. */
 #include <string.h>
 #include "zw.h"
 #include "zw_send.h"
@@ -152,6 +151,7 @@ void zw_receive_publish(const struct zw_model *m, struct gui_ui *ui)
 {
     const char *addr = zw_receive_address(m);
     if (!ui) return;
+    (void)zw_receive_request_publish(m, ui);
     gui_ui_set(ui, "receive.address", addr ? addr : "");
     gui_ui_set(ui, "receive.note", receive_note(m, addr));
     if (inventory_available(m) && m->rcv.choosing) {
@@ -183,6 +183,18 @@ static void paint_receive_qr(struct gui_surface *surface, struct gui_rect frame,
     qr_matrix_free(&code);
 }
 
+static void request_controls(struct gui_tree *t, const struct zw_model *m)
+{
+    gui_input(t, "r_amount", GUI_IN_AMOUNT, "", zw_receive_chain_index(m) == 0 ? "Request amount (ZCL)" : "Request amount (ZCT)", 20);
+    gui_attr(t, GUI_A_H, 34);
+    if (!m->rcv.transparent) {
+        gui_input(t, "r_memo", GUI_IN_TEXT, "", "Note for the sender (optional)", ZW_MEMO_MAX);
+        gui_attr(t, GUI_A_H, 34);
+    }
+    if (m->rcv.request_ready)
+        gui_button(t, "r_copyreq", GS_BUTTON_SECONDARY, "Copy payment request", "receive.copy_request");
+}
+
 void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
 {
     zw_group_begin(t, "r_group", "Receive", 26, 17, true);
@@ -195,7 +207,7 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
     if (share) {
         gui_box(t, "r_share", GUI_ROW, GS_BODY);
         gui_attr(t, GUI_A_GAP, 14);
-        gui_qr(t, "r_qr", "receive.address", 196, paint_receive_qr);
+        gui_qr(t, "r_qr", "receive.qr", 196, paint_receive_qr);
         gui_box(t, "r_details", GUI_COL, GS_BODY);
         gui_attr(t, GUI_A_GROW, 1);
         gui_attr(t, GUI_A_GAP, 6);
@@ -207,6 +219,7 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
     if (share) {
         gui_button(t, "r_copy", GS_BUTTON, "Copy address", "receive.copy");
         gui_attr(t, GUI_A_W, 128);
+        request_controls(t, m);
         gui_end(t);
         gui_end(t);
     }

@@ -2782,6 +2782,80 @@ static bool receive_qr_matches(struct scene *s, const char *address)
     return ok;
 }
 
+static void fill_request_fields(struct app *a, const char *amount, const char *memo)
+{
+    (void)gui_ui_input_find(a->ui, "r_amount", true, 20);
+    (void)gui_ui_input_find(a->ui, "r_memo", true, ZW_MEMO_MAX);
+    gui_ui_input_set(a->ui, "r_amount", amount);
+    gui_ui_input_set(a->ui, "r_memo", memo);
+    render(a);
+}
+
+static void check_receive_to_send(struct app *a)
+{
+    static const char memo[] = "Hi & = \xc3\xa9";
+    static const char want[] = "zclassic:" SEND_Z0 "?amt=0.125&memo=48692026203d20c3a9";
+    char clip[1200] = "";
+    a->screen = ZW_SCREEN_RECEIVE;
+    a->model_dirty = true;
+    snprintf(a->model.rcv.fresh_z, sizeof(a->model.rcv.fresh_z), "%s", SEND_Z0);
+    render(a);
+    fill_request_fields(a, "0.12500000", memo);
+    struct scene view = {.win = a->win, .t = a->tree, .ui = a->ui};
+    CHECK("Receive paints the request URI including the hex UTF-8 memo", receive_qr_matches(&view, want));
+    CHECK("Copy address keeps the plain address with a request active", chooser_click(a, "r_copy") &&
+          gui_clipboard_get_text(a->win, clip, sizeof(clip)) == strlen(SEND_Z0) && !strcmp(clip, SEND_Z0));
+    CHECK("Copy payment request matches the scanned payload byte for byte", chooser_click(a, "r_copyreq") &&
+          gui_clipboard_get_text(a->win, clip, sizeof(clip)) == strlen(want) && !strcmp(clip, want));
+    CHECK("the payment link editor opens from the Receive screen", chooser_click(a, "menu_file") &&
+          chooser_click(a, "mf_uri") && a->model.send->dlg == ZW_DLG_URI);
+    struct gui_event paste = {.type = GUI_EV_KEY, .mods = GUI_MOD_CTRL, .key = {GUI_KEY_V, 0, true, false}};
+    struct gui_action action;
+    if (gui_ui_event(a->ui, &paste, &action)) dispatch(a, &action);
+    CHECK("the stale fixture chain requires the normal synchronization warning", chooser_click(a, "su_apply") &&
+          a->model.send->dlg == ZW_DLG_SYNC_GATE);
+    CHECK("Send reviews the exact request amount and memo after owner acknowledgement", chooser_click(a, "sg_yes") &&
+          a->model.send->dlg == ZW_DLG_CONFIRM && !strcmp(a->model.send->form.to[0].addr, SEND_Z0) &&
+          !strcmp(a->model.send->form.to[0].amount, "0.125") && !strcmp(a->model.send->form.to[0].memo, memo));
+}
+
+static void check_receive_request_limits(struct app *a)
+{
+    a->screen = ZW_SCREEN_RECEIVE;
+    a->model_dirty = true;
+    render(a);
+    fill_request_fields(a, "0", "unused");
+    CHECK("an invalid requested amount offers neither request nor scannable code",
+          !a->model.rcv.request_ready && !*gui_ui_get(a->ui, "receive.qr") && gui_tree_find(a->tree, "r_copyreq") < 0);
+    fill_request_fields(a, "", "");
+    CHECK("clearing the amount restores the raw address QR", !strcmp(gui_ui_get(a->ui, "receive.qr"), SEND_Z0));
+    a->model.rcv.transparent = a->model.rcv.transparent_confirmed = true;
+    snprintf(a->model.rcv.transparent_address, sizeof(a->model.rcv.transparent_address), "%s", SEND_T1);
+    a->have_key = false;
+    a->model_dirty = true;
+    render(a);
+    fill_request_fields(a, "0.00000001", "stale memo");
+    CHECK("transparent request omits memo and preserves one zatoshi", a->model.rcv.request_ready &&
+          !strcmp(gui_ui_get(a->ui, "receive.qr"), "zclassic:" SEND_T1 "?amt=0.00000001"));
+    snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "test");
+    render(a);
+    CHECK("a mainnet address cannot produce a testnet request", !a->model.rcv.request_ready);
+}
+
+static void test_receive_payment_request(void)
+{
+    struct app a;
+    struct node n;
+    bool up = app_case_up(&a, &n, "rcv_request");
+    CHECK("Receive payment request fixture starts", up);
+    if (!up) return;
+    check_receive_to_send(&a);
+    check_receive_request_limits(&a);
+    CHECK("sharing and opening a request never submitted it", !zw_mock_saw(n.mock, "z_sendmany") &&
+          !zw_mock_saw(n.mock, "sendpayment"));
+    app_case_down(&a, &n);
+}
+
 static void test_receive_reconnect_ownership(void)
 {
     struct zw_model m;
@@ -3382,6 +3456,7 @@ int test_z23wallet(void)
     test_app_activity_refresh();
     test_app_home_handover();
     test_payment_link_actions();
+    test_receive_payment_request();
     test_connection_chooser();
     test_node_line_send_wording();
     return g_fail;

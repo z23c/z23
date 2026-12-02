@@ -146,6 +146,17 @@ static void sync_send_before_render(struct app *a)
     }
 }
 
+static void sync_receive_request(struct app *a)
+{
+    if (a->screen != ZW_SCREEN_RECEIVE) return;
+    bool ready = zw_receive_request_publish(&a->model, a->ui);
+    if (ready != a->model.rcv.request_ready) {
+        a->model.rcv.request_ready = ready;
+        a->have_key = false;
+        a->model_dirty = true;
+    }
+}
+
 static void render(struct app *a)
 {
     int32_t w, h;
@@ -153,6 +164,7 @@ static void render(struct app *a)
     gui_window_size(a->win, &w, &h, &sc);
     update_narrow(a, w, sc);
     sync_send_before_render(a);
+    sync_receive_request(a);
     if (a->model_dirty) {
         update_window_title(a);
         a->model.now_s = wall_s();
@@ -240,6 +252,7 @@ static void poll_tick(struct app *a)
 
 static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
 {
+    zw_receive_request_clear(a->ui);
     zw_receive_forget(&a->model.rcv, keep_choice);
     a->bench_wallet_fresh = false;
     free(a->model.rcv.list);
@@ -673,6 +686,11 @@ static void receive_action(struct app *a, const struct gui_action *action)
     if (a->screen != ZW_SCREEN_RECEIVE) return;
     if (!strcmp(name, "receive.copy")) { copy_receive_address(a); return; }
     if (a->receive_generation != a->model.generation) return;
+    if (!strcmp(name, "receive.copy_request")) {
+        if (a->model.rcv.request_ready && zw_receive_request_publish(&a->model, a->ui))
+            copy_text(a, gui_ui_get(a->ui, "receive.qr"), "Payment request copied to clipboard");
+        return;
+    }
     if (!strcmp(name, "receive.transparent") || !strcmp(name, "receive.private")) {
         receive_mode(a, !strcmp(name, "receive.transparent"));
         return;

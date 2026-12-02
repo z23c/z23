@@ -297,7 +297,7 @@ struct zw_receive {
     char transparent_address[36];
     char fresh_z[100];
     char listed_z[100];
-    bool lookup_done, lookup_failed, choosing;
+    bool lookup_done, lookup_failed, choosing, request_ready;
     zw_receive_addr *roster;
     size_t count, page;
     uint32_t revision;
@@ -397,6 +397,8 @@ void zw_screen_send_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m);
 /* Sapling address already on the model, or NULL when none can be shared. */
 const char *zw_receive_address(const struct zw_model *m);
+void zw_receive_request_clear(struct gui_ui *ui);
+bool zw_receive_request_publish(const struct zw_model *m, struct gui_ui *ui);
 void zw_receive_publish(const struct zw_model *m, struct gui_ui *ui);
 void zw_screen_activity_build(struct gui_tree *t, const struct zw_model *m);
 void zw_screen_advanced_build(struct gui_tree *t, const struct zw_model *m);

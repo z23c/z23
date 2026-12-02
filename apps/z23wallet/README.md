@@ -30,6 +30,9 @@ details or memo. When a memo includes a reply address, Reply opens an editable
 Send draft. Open **File → Pay zclassic URI** to paste a payment request, or pass one
 as a positional argument to the wallet. A link with an amount opens the usual
 Send review after validation. A link with no amount leaves the recipient editable.
+On Receive, enter a positive amount to share a payment request by QR or with
+**Copy payment request**. Private addresses also accept a memo for the sender.
+**Copy address** always copies just the address.
 All amounts are
 integer zatoshi from the RPC boundary on. It sends only from the Send page's
 confirm dialog, never exports keys, never starts or stops a node, and it refuses to start when `ZCL_AGENT_SESSION` is set
