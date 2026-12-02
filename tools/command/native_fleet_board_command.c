@@ -1082,6 +1082,20 @@ static bool fb_list_cursor_valid(const struct zcl_command_request *request)
     return true;
 }
 
+/* A readback must name a post that survived the response projection. */
+static void fb_list_read_hint(struct zcl_command_reply *reply)
+{
+    if (reply->status != ZCL_COMMAND_STATUS_PASSED) return;
+    const struct json_value *posts = json_get(&reply->data, "posts");
+    const char *id = json_get_str(json_get(json_at(posts, 0), "id"));
+    uint8_t decoded[32];
+    if (!id || !zcl_hex_decode_lower(id, decoded, sizeof(decoded))) return;
+    char input[80];
+    (void)snprintf(input, sizeof(input), "{\"id\":\"%s\"}", id);
+    (void)zcl_command_reply_add_next(reply, "fleet.board.show", input,
+                                     "read one post whole, including its receipt");
+}
+
 static void fb_list(const struct zcl_command_request *request,
                      struct zcl_command_reply *reply, int64_t deadline_ms, bool compact)
 {
@@ -1124,9 +1138,7 @@ static void fb_list(const struct zcl_command_request *request,
         return;
     fb_project_list(request, &body, reply, compact);
     json_free(&body);
-    (void)zcl_command_reply_add_next(
-        reply, "fleet.board.show", "{}",
-        "read one post whole, including its receipt");
+    fb_list_read_hint(reply);
 }
 
 void zcl_native_handle_fleet_board_list(

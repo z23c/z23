@@ -19177,6 +19177,58 @@ static bool flp_compact_canned(const struct zcl_command_request *req,
     return reply->status == ZCL_COMMAND_STATUS_PASSED;
 }
 
+static bool flp_read_hint_result(const struct zcl_command_reply *reply, const char *id, bool expect)
+{
+    if (!expect) return reply->next_count == 0;
+    char expected[80];
+    (void)snprintf(expected, sizeof(expected), "{\"id\":\"%s\"}", id);
+    return json_size(json_get(&reply->data, "posts")) == 1 &&
+        reply->next_count == 1 && !strcmp(reply->next[0].command, "fleet.board.show") &&
+        !strcmp(reply->next[0].input_json, expected);
+}
+
+static bool flp_read_hint_case(const char *id, bool compact, bool summary, bool expect)
+{
+    const struct zcl_command_spec *spec =
+        zcl_command_registry_find(zcl_command_catalog(), "fleet.board.list", NULL);
+    struct json_value input, body, posts, post;
+    json_init(&input); json_set_object(&input);
+    json_init(&body); json_set_object(&body);
+    json_init(&posts); json_set_array(&posts);
+    json_init(&post); json_set_object(&post);
+    bool ok = spec && json_push_kv_bool(&input, "compact", compact) &&
+        json_push_kv_bool(&body, "ok", true) &&
+        json_push_kv_bool(&body, "has_more", false);
+    if (id) ok = ok && json_push_kv_str(&post, "id", id) &&
+        json_push_kv_int(&post, "created_at", 1) &&
+        json_push_kv_str(&post, "text", "fixture") && json_push_back(&posts, &post);
+    ok = ok && json_push_kv(&body, "posts", &posts);
+    struct zcl_command_request req = {.spec = spec, .input = &input,
+        .budget_bytes = 4096, .view = summary ? "summary" : "normal"};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_list.v1");
+    ok = ok && flp_compact_canned(&req, &body, &reply);
+    ok = ok && flp_read_hint_result(&reply, id, expect);
+    zcl_command_reply_free(&reply);
+    json_free(&post); json_free(&posts); json_free(&body); json_free(&input);
+    return ok;
+}
+
+static int test_fleet_board_read_hint(void)
+{
+    int failures = 0;
+    TEST("fleet board list: readback names a returned post only") {
+        static const char id[] = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        ASSERT(flp_read_hint_case(id, false, false, true));
+        ASSERT(flp_read_hint_case(id, true, false, true));
+        ASSERT(flp_read_hint_case(id, false, true, false));
+        ASSERT(flp_read_hint_case(NULL, false, false, false));
+        ASSERT(flp_read_hint_case("not-a-post-id", true, false, false));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* A long UTF-8 post must cost only one bounded preview. The last returned
  * preview, not the node's unprojected page end, supplies either cursor. */
 static bool flp_compact_page(struct flp_world *w, bool forward)
@@ -19476,6 +19528,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_list_filters();
     failures += test_fleet_board_list_cursors();
     failures += test_fleet_board_list_budget();
+    failures += test_fleet_board_read_hint();
     failures += test_fleet_board_rpc_scope_default();
     failures += test_fleet_board_rpc_show_projection();
     failures += test_fleet_board_rpc_show_store_offset();
