@@ -9,6 +9,7 @@
 
 #include "platform/time_compat.h"
 #include "platform/file_sync.h"
+#include "platform/file_stream.h"
 #include "platform/path_replace.h"
 #include "platform/private_file.h"
 #include "util/log_macros.h"
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #ifdef _WIN32
+#include "platform/windows_path.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -31,6 +33,22 @@
 #else
 #define STAGEWATCH_CLOEXEC O_CLOEXEC
 #endif
+
+/* The Windows watchdog runs on its own timer thread. POSIX alarm handlers
+ * keep the original async-signal-safe open. */
+static int stagewatch_open_output(const char *path, int flags)
+{
+#ifdef _WIN32
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return _wopen(wide, O_WRONLY | O_CREAT | STAGEWATCH_CLOEXEC | flags, 0644);
+#else
+    return open(path, O_WRONLY | O_CREAT | STAGEWATCH_CLOEXEC | flags, 0644);
+#endif
+}
 
 /* Bounded graces for a durability-critical stall: each grace re-arms alarm()
  * for GRACE_SECS and logs loudly, so a slow-but-progressing fsync finishes
@@ -410,7 +428,7 @@ static void write_terminal_receipt_signalsafe(enum shutdown_outcome outcome)
 {
     if (!atomic_load(&g_receipt_ok))
         return;
-    int fd = open(g_receipt_path, O_WRONLY | O_CREAT | O_TRUNC | STAGEWATCH_CLOEXEC, 0644);
+    int fd = stagewatch_open_output(g_receipt_path, O_TRUNC);
     if (fd < 0)
         return;
     (void)shutdown_stagewatch_write_terminal_receipt_fd(
@@ -434,8 +452,7 @@ static void mark_exit_reason_forced_signalsafe(void)
 {
     if (!atomic_load(&g_exit_reason_path_ok))
         return;
-    int fd = open(g_exit_reason_path,
-                 O_WRONLY | O_CREAT | O_APPEND | STAGEWATCH_CLOEXEC, 0644);
+    int fd = stagewatch_open_output(g_exit_reason_path, O_APPEND);
     if (fd < 0)
         return;
     static const char line[] = "forced=1\n";
@@ -518,7 +535,7 @@ static bool shutdown_stagewatch_complete(enum shutdown_outcome outcome)
             char tmp[1152];
             int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", g_receipt_path);
             if (tn > 0 && (size_t)tn < sizeof(tmp)) {
-                int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | STAGEWATCH_CLOEXEC, 0644);
+                int fd = stagewatch_open_output(tmp, O_TRUNC);
                 if (fd >= 0) {
                     bool ok = as_write_str(fd, content) == clen &&
                               platform_file_sync(fd) == 0;
@@ -529,7 +546,7 @@ static bool shutdown_stagewatch_complete(enum shutdown_outcome outcome)
                     if (ok && !stagewatch_sync_datadir())
                         ok = false;
                     if (!ok)
-                        (void)unlink(tmp);
+                        (void)platform_private_file_unlink_missing_ok(tmp);
                     durable = ok;
                 }
             }
@@ -585,7 +602,7 @@ void shutdown_stagewatch_write_exit_reason(const char *reason)
         return;
     }
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | STAGEWATCH_CLOEXEC, 0644);
+    int fd = stagewatch_open_output(tmp, O_TRUNC);
     if (fd < 0) {
         LOG_WARN("shutdown", "write_exit_reason: open(%s) failed: %s",
                  tmp, strerror(errno));
@@ -600,7 +617,7 @@ void shutdown_stagewatch_write_exit_reason(const char *reason)
     if (!ok) {
         LOG_WARN("shutdown", "write_exit_reason: write/rename of %s failed: %s",
                  g_exit_reason_path, strerror(errno));
-        (void)unlink(tmp);
+        (void)platform_private_file_unlink_missing_ok(tmp);
         return;
     }
     LOG_INFO("shutdown", "exit-reason breadcrumb written: reason=%s", reason);
@@ -650,7 +667,7 @@ bool shutdown_stagewatch_read_exit_reason(const char *datadir,
     if (pn <= 0 || (size_t)pn >= sizeof(path))
         return false;
 
-    FILE *f = fopen(path, "r");
+    FILE *f = platform_file_stream_open_read(path);
     if (!f)
         return false;   /* no breadcrumb — not an error, e.g. first-ever boot */
 

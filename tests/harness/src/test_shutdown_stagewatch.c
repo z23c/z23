@@ -24,6 +24,10 @@
  * files only. */
 
 #include "test/test_core.h"
+#include "platform/directory_compat.h"
+#include "platform/file_stream.h"
+#include "platform/private_directory.h"
+#include "platform/private_file.h"
 #include "util/shutdown_stagewatch.h"
 
 #include <fcntl.h>
@@ -228,6 +232,36 @@ static bool check_end_to_end_replacement(void)
     return ok;
 }
 
+static bool check_unicode_datadir(void)
+{
+    char root[256], dir[320], path[384], reason[64];
+    if (!test_mkdtemp(root, sizeof(root), "zcl_shutdown_utf8")) return false;
+    snprintf(dir, sizeof(dir), "%s/\xe6\x9d\x8e Jos\xc3\xa9", root);
+    bool ok = platform_directory_create(dir, 0700) == 0;
+    if (ok) {
+        shutdown_stagewatch_begin(dir);
+        shutdown_stagewatch_write_exit_reason("operator-stop");
+        shutdown_stagewatch_mark_durable();
+        ok = shutdown_stagewatch_complete_clean();
+        bool forced = true;
+        ok = ok && shutdown_stagewatch_read_exit_reason(dir, reason, sizeof(reason), &forced) &&
+             !strcmp(reason, "operator-stop") && !forced;
+        snprintf(path, sizeof(path), "%s/shutdown-receipt.v1", dir);
+        FILE *receipt = platform_file_stream_open_read(path);
+        char bytes[512] = {0};
+        bool saved = receipt && fread(bytes, 1, sizeof(bytes) - 1, receipt) > 0 &&
+                     strstr(bytes, "outcome=clean") && strstr(bytes, "durable=1");
+        if (receipt && fclose(receipt) != 0) saved = false;
+        ok = ok && saved;
+        ok = platform_private_file_unlink_missing_ok(path) && ok;
+        snprintf(path, sizeof(path), "%s/boot-exit-reason.v1", dir);
+        ok = platform_private_file_unlink_missing_ok(path) && ok;
+        ok = platform_private_directory_remove_empty(dir) && ok;
+    }
+    shutdown_stagewatch_reset_for_test();
+    return rmdir(root) == 0 && ok;
+}
+
 int test_shutdown_stagewatch(void)
 {
     int failures = 0;
@@ -286,5 +320,8 @@ int test_shutdown_stagewatch(void)
         if (ok) printf("OK\n"); else { printf("FAIL\n"); failures++; }
     }
 
+    printf("shutdown_stagewatch Unicode directory receipt and exit reason ... ");
+    if (check_unicode_datadir()) printf("OK\n");
+    else { printf("FAIL\n"); failures++; }
     return failures;
 }
