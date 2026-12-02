@@ -2199,14 +2199,15 @@ test-parallel-active test-parallel-fast-active test-parallel \
 $(BUILD_EPOCH_LOCK_WAIT_BIN): tools/dev/build_epoch_lock_wait.c \
 		tools/dev/build_epoch_lock_wait_main.c tools/dev/build_epoch_lock_wait.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/build_epoch_lock_wait.c \
+	    -o "$$tmp" tools/dev/build_epoch_lock_wait.c \
 	    tools/dev/build_epoch_lock_wait_main.c \
-	    platform/modules/platform/src/clock.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/clock.c && mv -f "$$tmp" "$@"
 $(CHECKOUT_LOCK_BIN): tools/dev/checkout_lock.c tools/dev/checkout_lock_main.c \
 		tools/dev/checkout_lock.h
 	@mkdir -p "$(dir $@)"
@@ -2220,6 +2221,7 @@ $(BUILD_EPOCH_PUBLISH_BIN): tools/dev/publish_build_alias.c \
 		tools/dev/publish_build_alias_main.c tools/dev/publish_build_alias.h \
 		tools/dev/build_epoch_lock_wait.c tools/dev/build_epoch_lock_wait.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	@set -eu; \
 	ZCL_SOURCE_IDENTITY_SESSION='$(ZCL_SOURCE_IDENTITY_SESSION)' tools/dev/source-identity.sh verify-record "$(BUILD_SOURCE_ID)" "$(BUILD_CLEAN)" "$(BUILD_MUTATION)" >/dev/null; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
@@ -2227,11 +2229,11 @@ $(BUILD_EPOCH_PUBLISH_BIN): tools/dev/publish_build_alias.c \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/publish_build_alias.c \
+	    -o "$$tmp" tools/dev/publish_build_alias.c \
 	    tools/dev/publish_build_alias_main.c \
 	    tools/dev/build_epoch_lock_wait.c \
 	    platform/modules/platform/src/clock.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 $(TEST_PARALLEL_BIN) $(TEST_PARALLEL_FAST_BIN) $(TEST_ASAN_BIN) $(TEST_TSAN_BIN) \
 	$(Z23_DEV_UNSHIPPABLE_BIN) $(DEV_ASAN_BIN) $(DEV_TSAN_BIN) \
 	$(RETRIEVAL_PAIR_BIN) $(COV_TEST_BIN): $(BUILD_EPOCH_PUBLISH_BIN)
@@ -2748,15 +2750,16 @@ $(BIN_DIR)/repro-network-policy-selftest: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/repro_network_policy.c \
+	    -o "$$tmp" tools/dev/repro_network_policy.c \
 	    tools/dev/repro_network_policy_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 check-vendor-provenance: tor-provenance-ready $(TOR_PROVENANCE_BIN) $(BIN_DIR)/z23-lint $(REPRO_NETWORK_POLICY_SELFTEST_BIN)
 	@tools/scripts/test_vendor_provenance.sh
@@ -3765,11 +3768,12 @@ worktree-prime-selftest: $(BIN_DIR)/copy-vendor-include
 $(BIN_DIR)/copy-vendor-include: tools/dev/copy_vendor_include.c \
 		tools/dev/copy_vendor_include_main.c tools/dev/copy_vendor_include.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
-	    -Itools/dev -o "$@.tmp" tools/dev/copy_vendor_include.c \
-	    tools/dev/copy_vendor_include_main.c && mv -f "$@.tmp" "$@"
+	    -Itools/dev -o "$$tmp" tools/dev/copy_vendor_include.c \
+	    tools/dev/copy_vendor_include_main.c && mv -f "$$tmp" "$@"
 
 # Cold-proof preflight: grades tools/dev/proof_dependencies.def against this
 # tree (artifact present or make rule visible in the Makefile text; make is
@@ -3778,11 +3782,12 @@ $(BIN_DIR)/land-preflight: tools/dev/land_preflight.c \
 		tools/dev/land_preflight_main.c tools/dev/land_preflight.h \
 		tools/dev/proof_dependencies.h tools/dev/proof_dependencies.def
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
-	    -Itools/dev -o "$@.tmp" tools/dev/land_preflight.c \
-	    tools/dev/land_preflight_main.c && mv -f "$@.tmp" "$@"
+	    -Itools/dev -o "$$tmp" tools/dev/land_preflight.c \
+	    tools/dev/land_preflight_main.c && mv -f "$$tmp" "$@"
 
 check-land-preflight: $(BIN_DIR)/land-preflight
 	@$(BIN_DIR)/land-preflight --selftest
@@ -5646,15 +5651,16 @@ $(BIN_DIR)/agent-baseline: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/agent_baseline.c \
+	    -o "$$tmp" tools/dev/agent_baseline.c \
 	    tools/dev/agent_baseline_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 agent-baseline: $(TEST_GROUP_LIST_BIN) $(BIN_DIR)/agent-baseline
 	@ZCL_BASELINE_LINT_GATES='$(words $(LINT_GATES))' \
@@ -6154,15 +6160,16 @@ $(BIN_DIR)/secure-release-regressions-selftest: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/secure_release_regressions.c \
+	    -o "$$tmp" tools/dev/secure_release_regressions.c \
 	    tools/dev/secure_release_regressions_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 # ── the front door ───────────────────────────────────────────────────────
 # `make commons-demo` is the one command that shows the whole product: a
@@ -6254,15 +6261,16 @@ $(BIN_DIR)/zcode-async-proof-perf-selftest: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/zcode_async_proof_perf_selftest.c \
+	    -o "$$tmp" tools/dev/zcode_async_proof_perf_selftest.c \
 	    tools/dev/zcode_async_proof_perf_selftest_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 zcode-async-proof-perf-selftest: $(BIN_DIR)/zcode-async-proof-perf-selftest
 	@$(BIN_DIR)/zcode-async-proof-perf-selftest
@@ -6287,15 +6295,16 @@ $(BIN_DIR)/arena-product-journey: tools/dev/arena_product_journey.c \
 		tools/dev/arena_product_journey_main.c tools/dev/arena_product_journey.h \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/arena_product_journey.c \
+	    -o "$$tmp" tools/dev/arena_product_journey.c \
 	    tools/dev/arena_product_journey_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 # One browser-free product proof for the AI-controlled native C23 UI. The two
 # exact semantic owners prove model sensitivity, provenance labels, bounded
@@ -6635,12 +6644,13 @@ $(BIN_DIR)/reflex-hotfork-transport-acceptance: \
 		tools/dev/reflex_hotfork_transport_main.c \
 		tools/dev/reflex_hotfork_source_bundle.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/reflex_hotfork_source_bundle.c \
-	    tools/dev/reflex_hotfork_transport_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/reflex_hotfork_source_bundle.c \
+	    tools/dev/reflex_hotfork_transport_main.c && mv -f "$$tmp" "$@"
 
 reflex-hotfork-source-bundle-acceptance: dev-bin $(BIN_DIR)/reflex-hotfork-source-bundle-acceptance
 	@$(BIN_DIR)/reflex-hotfork-source-bundle-acceptance
@@ -6649,12 +6659,13 @@ $(BIN_DIR)/reflex-hotfork-source-bundle-acceptance: \
 		tools/dev/reflex_hotfork_source_bundle_main.c \
 		tools/dev/reflex_hotfork_source_bundle.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/reflex_hotfork_source_bundle.c \
-	    tools/dev/reflex_hotfork_source_bundle_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/reflex_hotfork_source_bundle.c \
+	    tools/dev/reflex_hotfork_source_bundle_main.c && mv -f "$$tmp" "$@"
 
 reflex-hotfork-test-catalog-acceptance: dev-bin
 	@tools/dev/reflex-hotfork-test-catalog-acceptance.sh
@@ -6672,12 +6683,13 @@ $(BIN_DIR)/reflex-hotfork-shop-status-acceptance: \
 		tools/dev/reflex_hotfork_shop_status_main.c \
 		tools/dev/reflex_hotfork_shop.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/reflex_hotfork_shop.c \
-	    tools/dev/reflex_hotfork_shop_status_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/reflex_hotfork_shop.c \
+	    tools/dev/reflex_hotfork_shop_status_main.c && mv -f "$$tmp" "$@"
 
 reflex-hotfork-shop-reputation-acceptance: dev-bin $(BIN_DIR)/reflex-hotfork-shop-reputation-acceptance
 	@$(BIN_DIR)/reflex-hotfork-shop-reputation-acceptance
@@ -6686,12 +6698,13 @@ $(BIN_DIR)/reflex-hotfork-shop-reputation-acceptance: \
 		tools/dev/reflex_hotfork_shop_reputation_main.c \
 		tools/dev/reflex_hotfork_shop.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/reflex_hotfork_shop.c \
-	    tools/dev/reflex_hotfork_shop_reputation_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/reflex_hotfork_shop.c \
+	    tools/dev/reflex_hotfork_shop_reputation_main.c && mv -f "$$tmp" "$@"
 
 reflex-hotfork-zcode-work-acceptance: dev-bin $(BIN_DIR)/reflex-hotfork-zcode-work-acceptance
 	@$(BIN_DIR)/reflex-hotfork-zcode-work-acceptance
@@ -6700,12 +6713,13 @@ $(BIN_DIR)/reflex-hotfork-zcode-work-acceptance: \
 		tools/dev/reflex_hotfork_zcode_work_main.c \
 		tools/dev/reflex_hotfork_shop.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/reflex_hotfork_shop.c \
-	    tools/dev/reflex_hotfork_zcode_work_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/reflex_hotfork_shop.c \
+	    tools/dev/reflex_hotfork_zcode_work_main.c && mv -f "$$tmp" "$@"
 
 reflex-hotfork-watch-core-acceptance: dev-bin
 	@tools/dev/reflex-hotfork-watch-core-acceptance.sh
@@ -8067,17 +8081,18 @@ $(BIN_DIR)/native-dev-loop-wait-selftest: \
 		platform/modules/platform/src/os_proc.c \
 		platform/modules/sha3/src/sha3.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
 	    -Iplatform/modules/sha3/include \
-	    -o "$@.tmp" tools/dev/native_dev_loop_wait_selftest.c \
+	    -o "$$tmp" tools/dev/native_dev_loop_wait_selftest.c \
 	    tools/dev/native_dev_loop_wait_selftest_main.c \
 	    tools/dev/dev_script_dir.c \
 	    platform/modules/platform/src/os_proc.c \
-	    platform/modules/sha3/src/sha3.c && mv -f "$@.tmp" "$@"
+	    platform/modules/sha3/src/sha3.c && mv -f "$$tmp" "$@"
 
 native-dev-loop-wait-selftest: dev-bin $(BIN_DIR)/native-dev-loop-wait-selftest
 	@$(BIN_DIR)/native-dev-loop-wait-selftest
@@ -8089,15 +8104,16 @@ $(BIN_DIR)/watcher-session-stop-selftest: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/watcher_session_stop.c \
+	    -o "$$tmp" tools/dev/watcher_session_stop.c \
 	    tools/dev/watcher_session_stop_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 watcher-session-stop-selftest: dev-bin $(BIN_DIR)/watcher-session-stop-selftest
 	@$(BIN_DIR)/watcher-session-stop-selftest
@@ -8730,15 +8746,16 @@ $(BIN_DIR)/c23-portable-sysroot: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/c23_portable_sysroot.c \
+	    -o "$$tmp" tools/dev/c23_portable_sysroot.c \
 	    tools/dev/c23_portable_sysroot_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 c23-portable-toolchain: $(BIN_DIR)/c23-portable-sysroot
 	@$(BIN_DIR)/c23-portable-sysroot verify
@@ -8750,15 +8767,16 @@ $(BIN_DIR)/c23-portable-release: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/c23_portable_release.c \
+	    -o "$$tmp" tools/dev/c23_portable_release.c \
 	    tools/dev/c23_portable_release_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 c23-portable-release: $(BIN_DIR)/tor-stamp $(BIN_DIR)/c23-portable-release $(BIN_DIR)/c23-portable-sysroot
 	@$(BIN_DIR)/c23-portable-release
@@ -8951,7 +8969,7 @@ FBSH_PATCHED_SRCS := $(FBSH_GEN_DIR)/expand.c
 $(FBSH_GEN_DIR)/expand.c: $(FBSH_SH_DIR)/expand.c \
 	    vendor/patches/freebsd-sh-dirent-d-namlen.patch
 	@mkdir -p $(FBSH_GEN_DIR)
-	@set -eu; tmp="$@.tmp"; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	@set -eu; tmp="$@.tmp.$$$$"; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	sed 's/dp->d_namlen/strlen(dp->d_name)/' $< > "$$tmp"; \
 	grep -qF 'namlen = strlen(dp->d_name);' "$$tmp"; \
 	! grep -qF 'd_namlen' "$$tmp"; \
@@ -9652,17 +9670,19 @@ CLANG_FACTS_CC_STAMP = $(CLANG_FACTS_OUT_DIR)/.object-cc
 clang-facts: $(CLANG_FACTS_ZSMS)
 $(CLANG_FACTS_CC_STAMP): $(BIN_DIR)/z23-clang-manifest FORCE
 	@mkdir -p $(dir $@)
-	@$(BIN_DIR)/z23-clang-manifest object-cc --root . \
+	@tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	$(BIN_DIR)/z23-clang-manifest object-cc --root . \
 	    --cc $(firstword $(ZCL_OBJECT_CC)) \
-	    $(if $(CLANG_FACTS_TOOLCHAIN_ID),--toolchain-id $(CLANG_FACTS_TOOLCHAIN_ID)) > $@.tmp
-	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+	    $(if $(CLANG_FACTS_TOOLCHAIN_ID),--toolchain-id $(CLANG_FACTS_TOOLCHAIN_ID)) > "$$tmp"; \
+	if cmp -s "$$tmp" $@; then rm -f "$$tmp"; else mv -f "$$tmp" $@; fi
 # A pattern-built prerequisite is intermediate and deleted after the run;
 # the stamp must survive to compare the next run against.
 .PRECIOUS: $(CLANG_FACTS_OUT_DIR)/%.argv
 $(CLANG_FACTS_OUT_DIR)/%.argv: %.c FORCE
 	@mkdir -p $(dir $@)
-	@printf '%s\n' '$(subst ','\'',$(strip $(CLANG_FACTS_EMIT_ARGS)))' > $@.tmp
-	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+	@tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	printf '%s\n' '$(subst ','\'',$(strip $(CLANG_FACTS_EMIT_ARGS)))' > "$$tmp"; \
+	if cmp -s "$$tmp" $@; then rm -f "$$tmp"; else mv -f "$$tmp" $@; fi
 $(CLANG_FACTS_OUT_DIR)/%.zsm: %.c $(CLANG_FACTS_HDRS) $(BIN_DIR)/z23-clang-manifest \
 		$(CLANG_FACTS_OUT_DIR)/%.argv $(CLANG_FACTS_CC_STAMP)
 	$(if $(filter $(CLANG_FACTS_REFUSED),$<),@echo "clang-facts: refused: $@: its object bakes a build receipt no facts rule may name" >&2; exit 1)
@@ -10039,15 +10059,16 @@ $(BIN_DIR)/rom-bundle-replicate: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/rom_bundle_replicate.c \
+	    -o "$$tmp" tools/dev/rom_bundle_replicate.c \
 	    tools/dev/rom_bundle_replicate_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 .PHONY: rom-bundle-replicate
 rom-bundle-replicate: $(BIN_DIR)/rom_bundle_sha3 $(BIN_DIR)/rom-bundle-replicate
@@ -10330,12 +10351,13 @@ $(BIN_DIR)/simnet-replay-capsule: \
 		tools/dev/simnet_replay_capsule_main.c \
 		tools/dev/simnet_replay_capsule.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
-	    -Itools/dev -o "$@.tmp" \
+	    -Itools/dev -o "$$tmp" \
 	    tools/dev/simnet_replay_capsule.c \
-	    tools/dev/simnet_replay_capsule_main.c && mv -f "$@.tmp" "$@"
+	    tools/dev/simnet_replay_capsule_main.c && mv -f "$$tmp" "$@"
 
 .PHONY: simnet-replay
 simnet-replay: wire_sweep $(BIN_DIR)/simnet-replay-capsule
@@ -10789,15 +10811,16 @@ $(BIN_DIR)/retrieval-profile-sweep: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/retrieval_profile_sweep.c \
+	    -o "$$tmp" tools/dev/retrieval_profile_sweep.c \
 	    tools/dev/retrieval_profile_sweep_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 retrieval-profile-sweep-check: $(BIN_DIR)/retrieval-profile-sweep retrieval-eval jsonq agent-sha3
 	@$(BIN_DIR)/retrieval-profile-sweep --check
@@ -10865,15 +10888,16 @@ $(BIN_DIR)/retrieval-prefix-sweep: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/retrieval_prefix_sweep.c \
+	    -o "$$tmp" tools/dev/retrieval_prefix_sweep.c \
 	    tools/dev/retrieval_prefix_sweep_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 retrieval-prefix-sweep-check: $(BIN_DIR)/retrieval-prefix-sweep jsonq agent-sha3 retrieval-eval
 	@$(BIN_DIR)/retrieval-prefix-sweep --check
@@ -11031,15 +11055,16 @@ $(BIN_DIR)/check-fleet-source-status: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/fleet_source_status_selftest.c \
+	    -o "$$tmp" tools/dev/fleet_source_status_selftest.c \
 	    tools/dev/fleet_source_status_selftest_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 .PHONY: check-fleet-source-status
 check-fleet-source-status: $(BIN_DIR)/check-fleet-source-status
@@ -11270,15 +11295,16 @@ $(BIN_DIR)/c23-commons-beta: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/c23_commons_beta.c \
+	    -o "$$tmp" tools/dev/c23_commons_beta.c \
 	    tools/dev/c23_commons_beta_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 c23-commons-installed-acceptance: zcode-c23-commons-alpha $(BIN_DIR)/c23-commons-beta
 	@$(BIN_DIR)/c23-commons-beta
@@ -11298,16 +11324,17 @@ $(BIN_DIR)/sovereign-source-network-acceptance: \
 		tools/dev/dht_acceptance_launch.c tools/dev/dht_acceptance_launch.h \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/sovereign_source_network.c \
+	    -o "$$tmp" tools/dev/sovereign_source_network.c \
 	    tools/dev/sovereign_source_network_main.c \
 	    tools/dev/dht_acceptance_launch.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 # Two-role attestation flight over the same seven-identity DHT/Noise harness.
 # It proves that a signed ZCLATT attestation MOVES: the publisher mints one
@@ -11337,16 +11364,17 @@ $(BIN_DIR)/attestation-flight-acceptance: \
 		tools/dev/dht_acceptance_launch.c tools/dev/dht_acceptance_launch.h \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/attestation_flight.c \
+	    -o "$$tmp" tools/dev/attestation_flight.c \
 	    tools/dev/attestation_flight_main.c \
 	    tools/dev/dht_acceptance_launch.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 # B3 file-market trade acceptance: two isolated regtest daemons (395xx
 # quads + 20030/20031, loopback only). The seller (-externalip + file
@@ -11817,15 +11845,16 @@ $(BIN_DIR)/netdisrupt-two-node-run: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/netdisrupt_two_node_record.c \
+	    -o "$$tmp" tools/dev/netdisrupt_two_node_record.c \
 	    tools/dev/netdisrupt_two_node_record_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 .PHONY: netdisrupt-stopwatch
 netdisrupt-stopwatch: zclassic23 zcl-rpc $(BIN_DIR)/netdisrupt-two-node-run
@@ -12708,12 +12737,13 @@ $(BIN_DIR)/run-fuzz-ci: \
 		tools/dev/run_fuzz_ci_main.c \
 		tools/dev/run_fuzz_ci.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/run_fuzz_ci.c \
-	    tools/dev/run_fuzz_ci_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/run_fuzz_ci.c \
+	    tools/dev/run_fuzz_ci_main.c && mv -f "$$tmp" "$@"
 
 fuzz-ci: check-fuzz-ci-tools $(FUZZ_TARGETS) $(BIN_DIR)/run-fuzz-ci
 	@$(BIN_DIR)/run-fuzz-ci $(FUZZ_CI_TIME) $(FUZZ_CI_WALL_TIME) \
@@ -13390,12 +13420,13 @@ endef
 $(BIN_DIR)/tor-stamp: tools/dev/tor_stamp.c tools/dev/tor_stamp_main.c \
 		tools/dev/tor_stamp.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/tor_stamp.c tools/dev/tor_stamp_main.c \
-	    && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/tor_stamp.c tools/dev/tor_stamp_main.c \
+	    && mv -f "$$tmp" "$@"
 
 tor-stamp: $(BIN_DIR)/tor-stamp
 
@@ -13896,12 +13927,13 @@ $(BIN_DIR)/seed-anchor-snapshot: tools/dev/seed_anchor_snapshot.c \
 		tools/dev/seed_anchor_snapshot_main.c \
 		tools/dev/seed_anchor_snapshot.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/seed_anchor_snapshot.c \
-	    tools/dev/seed_anchor_snapshot_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/seed_anchor_snapshot.c \
+	    tools/dev/seed_anchor_snapshot_main.c && mv -f "$$tmp" "$@"
 
 seed-anchor-snapshot: $(BIN_DIR)/seed-anchor-snapshot
 	@$(BIN_DIR)/seed-anchor-snapshot
@@ -13939,15 +13971,16 @@ $(BIN_DIR)/agent-clear-stale-reindex: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/agent_clear_stale_reindex.c \
+	    -o "$$tmp" tools/dev/agent_clear_stale_reindex.c \
 	    tools/dev/agent_clear_stale_reindex_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 agent-clear-stale-dev-reindex: $(BIN_DIR)/agent-clear-stale-reindex
 	@$(BIN_DIR)/agent-clear-stale-reindex $(ARGS)
@@ -13963,11 +13996,12 @@ doctor-build: $(BIN_DIR)/doctor-build$(ZCL_HOST_EXEEXT)
 $(BIN_DIR)/doctor-build$(ZCL_HOST_EXEEXT): tools/dev/doctor_build.c \
 		tools/dev/doctor_build_main.c tools/dev/doctor_build.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
-	    -Itools/dev -o "$@.tmp" tools/dev/doctor_build.c \
-	    tools/dev/doctor_build_main.c && mv -f "$@.tmp" "$@"
+	    -Itools/dev -o "$$tmp" tools/dev/doctor_build.c \
+	    tools/dev/doctor_build_main.c && mv -f "$$tmp" "$@"
 
 stage-dev-bin agent-stage-dev:
 	@echo "agent-stage-dev: REFUSING — runtime publication is contained pending transactional epoch/proof/rollback receipts" >&2
@@ -14385,12 +14419,13 @@ $(BIN_DIR)/release: tools/dev/release_containment.c \
 		tools/dev/release_containment_main.c \
 		tools/dev/release_containment.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/release_containment.c \
-	    tools/dev/release_containment_main.c && mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/release_containment.c \
+	    tools/dev/release_containment_main.c && mv -f "$$tmp" "$@"
 
 release: $(BIN_DIR)/release
 	@$(BIN_DIR)/release
@@ -14458,15 +14493,16 @@ $(BIN_DIR)/refresh-git-hooks: tools/dev/refresh_git_hooks.c \
 		tools/dev/refresh_git_hooks_main.c tools/dev/refresh_git_hooks.h \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/refresh_git_hooks.c \
+	    -o "$$tmp" tools/dev/refresh_git_hooks.c \
 	    tools/dev/refresh_git_hooks_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 git-hook-selftest: $(GIT_HOOK_BIN)
 	@$(GIT_HOOK_BIN) --selftest
@@ -14491,15 +14527,16 @@ $(BIN_DIR)/hooks-status: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/hooks_status.c \
+	    -o "$$tmp" tools/dev/hooks_status.c \
 	    tools/dev/hooks_status_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 .PHONY: hooks-status
 hooks-status: $(BIN_DIR)/hooks-status
@@ -14547,16 +14584,17 @@ $(BIN_DIR)/worktree-init: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/worktree_init.c \
+	    -o "$$tmp" tools/dev/worktree_init.c \
 	    tools/dev/worktree_init_main.c \
 	    tools/dev/copy_vendor_include.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 .PHONY: worktree-init
 worktree-init: $(BIN_DIR)/worktree-init
@@ -14891,15 +14929,16 @@ $(BIN_DIR)/sovereign-source-identity-selftest: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/sovereign_source_identity_selftest.c \
+	    -o "$$tmp" tools/dev/sovereign_source_identity_selftest.c \
 	    tools/dev/sovereign_source_identity_selftest_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 check-vcs-no-sha1: $(LINTC_TOOL) $(BIN_DIR)/sovereign-source-identity-selftest
 	@echo "══ LINT: ZVCS/producer-source authority does not inherit Git SHA-1 ══"
@@ -15043,14 +15082,15 @@ $(BIN_DIR)/check-stable-publish-contained: tools/dev/stable_publish_containment.
 		tools/dev/stable_publish_containment_main.c \
 		tools/dev/stable_publish_containment.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/stable_publish_containment.c \
+	    -o "$$tmp" tools/dev/stable_publish_containment.c \
 	    tools/dev/stable_publish_containment_main.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 check-raw-malloc: $(LINTC_TOOL)
 	@echo "══ LINT: raw malloc/calloc/realloc in production code ══"
@@ -16911,12 +16951,13 @@ check-shell-host-assumptions: $(LINTC_TOOL) $(JSONQ_BIN) $(DEV_PACKAGE_VERIFY_BI
 $(BIN_DIR)/service-args: tools/dev/service_args.c tools/dev/service_args_main.c \
 		tools/dev/service_args.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev \
-	    -o "$@.tmp" tools/dev/service_args.c tools/dev/service_args_main.c && \
-	    mv -f "$@.tmp" "$@"
+	    -o "$$tmp" tools/dev/service_args.c tools/dev/service_args_main.c && \
+	    mv -f "$$tmp" "$@"
 
 $(BIN_DIR)/isolated-readiness-selftest: \
 		tools/dev/isolated_readiness_selftest.c \
@@ -16925,15 +16966,16 @@ $(BIN_DIR)/isolated-readiness-selftest: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/isolated_readiness_selftest.c \
+	    -o "$$tmp" tools/dev/isolated_readiness_selftest.c \
 	    tools/dev/isolated_readiness_selftest_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 $(BIN_DIR)/dev-wallet-credential: \
 		tools/dev/dev_wallet_credential.c \
@@ -16942,15 +16984,16 @@ $(BIN_DIR)/dev-wallet-credential: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/dev_wallet_credential.c \
+	    -o "$$tmp" tools/dev/dev_wallet_credential.c \
 	    tools/dev/dev_wallet_credential_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 # Sibling of the gate above, for two more shapes where the shell throws a
 # decision away. (A) A bare `! cmd` statement under `set -e`: bash does not
@@ -17356,14 +17399,15 @@ $(BIN_DIR)/binary-size: tools/dev/binary_size.c tools/dev/binary_size_main.c \
 		tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/binary_size.c tools/dev/binary_size_main.c \
+	    -o "$$tmp" tools/dev/binary_size.c tools/dev/binary_size_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 binary-size: $(BIN_DIR)/binary-size
 	@$(BIN_DIR)/binary-size
@@ -17536,15 +17580,16 @@ $(BIN_DIR)/build-epoch-integrity: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/build_epoch_integrity.c \
+	    -o "$$tmp" tools/dev/build_epoch_integrity.c \
 	    tools/dev/build_epoch_integrity_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 $(BIN_DIR)/make-depfile-scope-selftest: tools/dev/make_depfile_scope_selftest.c \
         tools/dev/make_depfile_scope_process.h
 	@mkdir -p "$(dir $@)"
@@ -17554,15 +17599,16 @@ $(BIN_DIR)/depfile-scope-launch: tools/dev/depfile_scope_launch.c \
         tools/dev/depfile_scope_launch_main.c tools/dev/depfile_scope_launch.h \
         tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/depfile_scope_launch.c \
+	    -o "$$tmp" tools/dev/depfile_scope_launch.c \
 	    tools/dev/depfile_scope_launch_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 check-build-epoch-integrity: $(LINTC_TOOL) $(BIN_DIR)/depfile-scope-launch
 	@echo "══ LINT: toolchain-keyed compile epochs + atomic publication ══"
@@ -17578,15 +17624,16 @@ $(BIN_DIR)/checkout-lock-selftest: \
 		tools/dev/dev_script_dir.c tools/dev/dev_script_dir.h \
 		platform/modules/platform/src/os_proc.c
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/checkout_lock_selftest.c \
+	    -o "$$tmp" tools/dev/checkout_lock_selftest.c \
 	    tools/dev/checkout_lock_selftest_main.c \
 	    tools/dev/dev_script_dir.c \
-	    platform/modules/platform/src/os_proc.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/os_proc.c && mv -f "$$tmp" "$@"
 
 .PHONY: test-guest-port test-guest-ssh-fixture test-rvmachine-public-fixtures \
         rvmachine-public-fixtures-testbin
@@ -19037,15 +19084,16 @@ $(BIN_DIR)/z23kernel-build: tools/dev/z23kernel_build.c \
 		tools/dev/z23kernel_build_main.c tools/dev/z23kernel_build.h \
 		tools/dev/build_epoch_lock_wait.c tools/dev/build_epoch_lock_wait.h
 	@mkdir -p "$(dir $@)"
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
 	$(or $(HOST_CC),cc) $(REPRO_CFLAGS) -std=c23 -O2 -Wall -Wextra -Werror -pedantic \
 	    -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
 	    $(if $(filter Darwin,$(ZCL_BUILD_OS)),-D_DARWIN_C_SOURCE,) \
 	    -Itools/dev -Iplatform/modules/platform/include \
 	    -Iplatform/modules/base/include -Iplatform/modules/util/include \
-	    -o "$@.tmp" tools/dev/z23kernel_build.c \
+	    -o "$$tmp" tools/dev/z23kernel_build.c \
 	    tools/dev/z23kernel_build_main.c \
 	    tools/dev/build_epoch_lock_wait.c \
-	    platform/modules/platform/src/clock.c && mv -f "$@.tmp" "$@"
+	    platform/modules/platform/src/clock.c && mv -f "$$tmp" "$@"
 $(BIN_DIR)/z23kernel.bin: apps/z23kernel/main.c apps/z23kernel/entry.S \
 		$(BIN_DIR)/z23kernel-build Makefile | $(BIN_DIR)
 	Z23KERNEL_CC="$(Z23KERNEL_CC)" Z23KERNEL_LD="$(Z23KERNEL_LD)" Z23KERNEL_OBJCOPY="$(Z23KERNEL_OBJCOPY)" \
@@ -19202,8 +19250,8 @@ endif
 z23-ship-lane-guard: $(BIN_DIR)/z23-ship-lane-guard
 $(BIN_DIR)/z23-ship-lane-guard: tools/dev/ship_lane_guard.c tools/dev/ship_lane_guard_main.c tools/dev/ship_lane_guard.h
 	@mkdir -p $(BIN_DIR)
-	$(CC) -std=c2x -Wall -Wextra -Werror -pedantic -O2 -o $@.tmp tools/dev/ship_lane_guard.c tools/dev/ship_lane_guard_main.c
-	@mv $@.tmp $@
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	$(CC) -std=c2x -Wall -Wextra -Werror -pedantic -O2 -o "$$tmp" tools/dev/ship_lane_guard.c tools/dev/ship_lane_guard_main.c && mv -f "$$tmp" $@
 
 # ship.sh's rollback gate: the one persistent-schema rule (compiled into the
 # node's dev.ship leaf too) behind a CLI both ship legs call, so a dry run
@@ -19213,8 +19261,8 @@ $(BIN_DIR)/z23-ship-lane-guard: tools/dev/ship_lane_guard.c tools/dev/ship_lane_
 z23-ship-gate: $(BIN_DIR)/z23-ship-gate
 $(BIN_DIR)/z23-ship-gate: tools/command/ship_schema_rule.c tools/command/ship_schema_rule.h tools/dev/ship_schema_gate.c tools/dev/ship_schema_gate.h tools/dev/ship_schema_gate_main.c
 	@mkdir -p $(BIN_DIR)
-	$(CC) -std=c2x -Wall -Wextra -Werror -pedantic -O2 -Itools -o $@.tmp tools/command/ship_schema_rule.c tools/dev/ship_schema_gate.c tools/dev/ship_schema_gate_main.c
-	@mv $@.tmp $@
+	tmp=$@.tmp.$$$$; trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	$(CC) -std=c2x -Wall -Wextra -Werror -pedantic -O2 -Itools -o "$$tmp" tools/command/ship_schema_rule.c tools/dev/ship_schema_gate.c tools/dev/ship_schema_gate_main.c && mv -f "$$tmp" $@
 
 .PHONY: check-ship-lane-guard
 check-ship-lane-guard: z23-ship-lane-guard
