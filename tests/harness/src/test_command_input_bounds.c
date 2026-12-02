@@ -2416,6 +2416,30 @@ static int t_adopt_tasks_generation(void)
     return failures;
 }
 
+static int cib_land_send_offer(void)
+{
+    int failures = 0;
+    const struct zcl_command_registry *catalog = zcl_command_catalog();
+    const struct zcl_command_spec *send =
+        zcl_command_registry_find(catalog, "dev.land.send", NULL);
+    const struct zcl_command_spec *host =
+        zcl_command_registry_find(catalog, "app.host.local", NULL);
+    struct zcl_command_input_descriptor descriptor;
+    CIB_CHECK("land send accepts a bare offer flag",
+        send && zcl_command_registry_input_key_is_boolean(send, "offer") &&
+        zcl_command_registry_input_descriptor(send, "offer", &descriptor) &&
+        descriptor.type == JSON_BOOL);
+    CIB_CHECK("land send offer accepts both JSON booleans",
+        cib_json_shape("dev.land.send", "{\"offer\":true}") &&
+        cib_json_shape("dev.land.send", "{\"offer\":false}"));
+    CIB_CHECK("land send refuses text in place of an offer flag",
+        !cib_json_shape("dev.land.send", "{\"offer\":\"true\"}"));
+    CIB_CHECK("app host keeps its string offer",
+        host && zcl_command_registry_input_descriptor(host, "offer", &descriptor) &&
+        descriptor.type == JSON_STR && !zcl_command_registry_input_key_is_boolean(host, "offer"));
+    return failures;
+}
+
 static int cib_factory_dispatch_bool(void)
 {
     int failures = 0;
@@ -2442,6 +2466,7 @@ int test_command_input_bounds(void)
 {
     printf("\n=== command_input_bounds: per-key input length rules ===\n");
     int failures = 0;
+    failures += cib_land_send_offer();
     failures += cib_factory_dispatch_bool();
     failures += t_receive_continuation_wire();
     failures += t_ops_state_explain_boolean();

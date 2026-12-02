@@ -1336,6 +1336,7 @@ static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
     }
     /* Leaf-scoped boolean modes share validation and schema discovery. */
     if ((!strcmp(spec->path, "app.discover") && !strcmp(key, "yes")) ||
+        (!strcmp(spec->path, "dev.land.send") && !strcmp(key, "offer")) ||
         (!strcmp(spec->path, "dev.index.ingest") && !strcmp(key, "mail-history"))) {
         out->type = JSON_BOOL; return true;
     }
