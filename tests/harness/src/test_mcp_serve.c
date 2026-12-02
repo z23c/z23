@@ -1773,7 +1773,7 @@ static const char ms_find_result[] =
     "\"blocked_slug\":\"\",\"reason\":\"exhausted\"},\"error\":null,\"id\":1}";
 
 static bool g_ms_stub_silent;
-static char g_ms_offer_ids[13][65], g_ms_offer_bodies[13][4096];
+static char g_ms_offer_ids[15][65], g_ms_offer_bodies[15][4096];
 /* The stub vouches for the fleet scope only: a public page has no role. */
 static const char *g_ms_vouch = "true";
 
@@ -2573,13 +2573,15 @@ static int case_fleet_offer(const char *home, const char *checkout)
         ASSERT(ms_offer_fixture(10, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 0));
         ASSERT(ms_offer_fixture(11, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:" MS_HEX64 " peer=noise:" MS_HEX64, 0));
         ASSERT(ms_offer_fixture(12, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:" MS_HEX64 "a", 0));
+        ASSERT(ms_offer_fixture(13, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 onion=noise:" MS_HEX64, 0));
+        ASSERT(ms_offer_fixture(14, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 --onion=noise:" MS_HEX64, 0));
         char *tamper = strstr(g_ms_offer_bodies[6], "tamper");
         ASSERT(tamper != NULL);
         *tamper = 'T';
         int port = 0;
         stub = ms_stub_start(dd, &port);
         ASSERT(stub > 0 && ms_start_node(&m, home, checkout, dd, port, err));
-        for (size_t i = 0; i < 13; i++) {
+        for (size_t i = 0; i < sizeof(g_ms_offer_ids) / sizeof(g_ms_offer_ids[0]); i++) {
             int n = snprintf(args, sizeof(args), "{\"id\":\"%s\",\"out\":\"%s/fetched.bundle\"}", g_ms_offer_ids[i], checkout);
             ASSERT(n > 0 && (size_t)n < sizeof(args));
             ASSERT(ms_tool(&m, (int)i + 2, "z23_fleet_offer", args));

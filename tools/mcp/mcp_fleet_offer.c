@@ -103,6 +103,12 @@ static bool offer_key(const char *s, size_t len, const char *key)
     return strlen(key) == len && memcmp(s, key, len) == 0;
 }
 
+/* The onion alias does not inherit peer's authenticated Noise grammar. */
+static bool offer_peer_alias_valid(const char *key, size_t key_len, const char *value)
+{
+    return !offer_key(key, key_len, "onion") || zcl_fleet_bundle_peer_is_onion(value);
+}
+
 static bool offer_token(struct offer_fields *f, const char *s, size_t n)
 {
     if (n >= 2 && s[0] == '-' && s[1] == '-') { s += 2; n -= 2; }
@@ -119,7 +125,7 @@ static bool offer_token(struct offer_fields *f, const char *s, size_t n)
     else return true;
     if ((f->seen & bit) || !len || len >= cap) return false;
     memcpy(dst, eq + 1, len); dst[len] = '\0'; f->seen |= bit;
-    return true;
+    return bit != 8 || offer_peer_alias_valid(s, k, dst);
 }
 
 static bool offer_parse(const char *text, struct offer_fields *f)
