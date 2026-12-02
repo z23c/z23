@@ -198,7 +198,7 @@ struct zw_chain {
     int64_t blocks, headers, tiptime;
     int32_t progress_permille;
     char chain[16];
-    bool provisional, ibd;
+    bool provisional, ibd, reports_genesis;
 };
 struct zw_net { int64_t connections, inbound, outbound, version; char subversion[64]; };
 struct zw_info { int64_t connections, version, solps; bool has_solps; };

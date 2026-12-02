@@ -1833,8 +1833,12 @@ static void test_release2_home(void)
           !strcmp(gui_ui_get(s.ui, "home.total"), "Wallet balance unavailable"));
     remove_file(n.dir, "walletsummary.err");
     write_file(n.dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":0.5}");
+    bool fractional = zw_query_run(n.rpc, ZW_Q_CHAIN, &r) == ZW_OK;
+    zw_model_apply(&s.m, &r);
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
     CHECK("a fractional height cannot identify the private genesis",
-          zw_query_run(n.rpc, ZW_Q_CHAIN, &r) == ZW_ERR_BAD_REPLY);
+          fractional && !s.m.chain.reports_genesis &&
+          !strstr(gui_ui_get(s.ui, "home.qualifier"), "genesis"));
     scene_free(&s);
     node_stop(&n);
 }

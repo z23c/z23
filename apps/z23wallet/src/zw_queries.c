@@ -48,8 +48,9 @@ static bool has_confirmations(const struct json_value *row)
 static bool parse_chain(const struct json_value *r, struct zw_chain *c)
 {
     const struct json_value *height = json_get(r, "blocks");
-    if (!height || height->type != JSON_INT) return false;
-    c->blocks = json_get_int(height);
+    if (!height) return false;
+    c->reports_genesis = height->type == JSON_INT && json_get_int(height) == 0;
+    c->blocks = zw_geti(r, "blocks", 0);
     c->headers = zw_geti(r, "headers", c->blocks);
     c->tiptime = zw_geti(r, "tiptime", zw_geti(r, "mediantime", 0));
     c->ibd = json_flag(r, "initialblockdownload");

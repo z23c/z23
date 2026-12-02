@@ -308,7 +308,7 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
         gui_ui_set(ui, "home.private", DASH);
         if (m->conn == ZW_CONN_ONLINE) {
             gui_ui_set(ui, "home.total", "Wallet balance unavailable");
-            bool at_genesis = zw_ironwood_release2_chain(m) && m->chain.blocks == 0 &&
+            bool at_genesis = zw_ironwood_release2_chain(m) && m->chain.reports_genesis &&
                               !strcmp(m->wallet.reason, "Chain tip unknown");
             gui_ui_set(ui, "home.qualifier", at_genesis
                        ? "The Ironwood node is at genesis. Wallet balances need a block after genesis."
