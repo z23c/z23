@@ -362,7 +362,18 @@ struct vcs_package_store_summary {
     uint32_t total_chunks;
     bool complete;
     bool pinned;
+    uint64_t pending_announce; /* transient scheduling hint, never canonical package data */
 };
+
+/* Finite local announcement intent on an already complete package. Repeats
+ * retain the same ordinal until fulfilled. Survives handle refresh, not restart;
+ * neither admission age nor persisted bytes change. Clear compares the ordinal. */
+uint64_t vcs_package_store_note_announce(struct vcs_package_store *store,
+                                        const uint8_t root[32]);
+void vcs_package_store_clear_announce(struct vcs_package_store *store,
+                                     const uint8_t root[32], uint64_t ordinal);
+size_t vcs_package_store_pending_announces(struct vcs_package_store *store,
+    struct vcs_package_store_summary *out, size_t max);
 
 /* A page is ordered by immutable manifest root. Pass NULL for after_root and
  * zero for expected_generation on the first call; then pass next_root and

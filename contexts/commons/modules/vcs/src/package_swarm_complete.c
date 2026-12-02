@@ -52,8 +52,31 @@ bool vcs_swarm_rebuild_have(struct vcs_swarm_engine *engine,
 /* Queue ANNOUNCE of `root` to known peers, optionally retrying due sends.
  * Caller holds engine->lock. Silent when the root is not
  * public-serveable or is not a complete tracked package. */
+static size_t announce_completed_peers(struct vcs_swarm_engine *engine,
+    const uint8_t root[32], const struct vcs_package_swarm_message *msg,
+    const struct vcs_package_store_summary *shelf, size_t shelf_n,
+    bool retries, uint64_t offer)
+{
+    size_t queued = 0;
+    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++) {
+        struct swarm_peer *peer = &engine->peers[i];
+        if (!peer->used || (offer && !vcs_swarm_announce_priority_open(peer)))
+            continue;
+        if (!vcs_swarm_announce_root_due(engine, peer, root, retries)) continue;
+        int keep = vcs_swarm_announce_plan(engine, peer, root, shelf, shelf_n);
+        if (keep < 0) continue;
+        if (!vcs_swarm_queue_frame(engine, peer->id, msg)) break;
+        vcs_swarm_announce_commit(peer, keep, root, offer, offer != 0);
+        peer->announced_tick[keep] = engine->ticked ? engine->last_tick : 0;
+        queued++;
+    }
+    vcs_swarm_announce_pending_done(engine, root, offer);
+    return queued;
+}
+
 static size_t announce_completed_root(struct vcs_swarm_engine *engine,
-                                      const uint8_t root[32], bool retries)
+                                      const uint8_t root[32], bool retries,
+                                      uint64_t offer)
 {
     if (!engine->store)
         return 0;
@@ -119,24 +142,14 @@ static size_t announce_completed_root(struct vcs_swarm_engine *engine,
     struct vcs_package_store_summary shelf[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     size_t shelf_n = vcs_package_store_list_announce_summaries(
         engine->store, shelf, VCS_SWARM_MAX_LOCAL_ANNOUNCES);
-    size_t queued = 0;
-    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++) {
-        struct swarm_peer *peer = &engine->peers[i];
-        if (!peer->used)
-            continue;
-        if (!vcs_swarm_announce_root_due(engine, peer, root, retries))
-            continue;
-        int keep = vcs_swarm_announce_plan(engine, peer, root, shelf,
-                                           shelf_n);
-        if (keep < 0)
-            continue;
-        if (!vcs_swarm_queue_frame(engine, peer->id, &msg))
-            break;
-        vcs_swarm_announce_commit(peer, keep, root);
-        peer->announced_tick[keep] = engine->ticked ? engine->last_tick : 0;
-        queued++;
+    /* An explicit offer must be eligible to displace an older remembered
+     * catalog entry even when it falls outside the ordinary shelf. */
+    if (offer) {
+        if (shelf_n == VCS_SWARM_MAX_LOCAL_ANNOUNCES) shelf_n--;
+        memset(&shelf[shelf_n], 0, sizeof(shelf[shelf_n]));
+        memcpy(shelf[shelf_n++].root, root, 32);
     }
-    return queued;
+    return announce_completed_peers(engine, root, &msg, shelf, shelf_n, retries, offer);
 }
 
 size_t vcs_swarm_engine_announce_root(struct vcs_swarm_engine *engine,
@@ -144,7 +157,12 @@ size_t vcs_swarm_engine_announce_root(struct vcs_swarm_engine *engine,
 {
     if (!engine || !root) return 0;
     pthread_mutex_lock(&engine->lock);
-    size_t queued = announce_completed_root(engine, root, true);
+    uint64_t offer = vcs_swarm_public_serveable(engine, root, NULL)
+        ? vcs_package_store_note_announce(engine->store, root) : 0;
+    struct vcs_package_store_summary oldest;
+    bool first = offer && vcs_package_store_pending_announces(engine->store, &oldest, 1) == 1 &&
+        oldest.pending_announce == offer;
+    size_t queued = first ? announce_completed_root(engine, root, true, offer) : 0;
     pthread_mutex_unlock(&engine->lock);
     return queued;
 }
@@ -155,7 +173,7 @@ void vcs_swarm_complete_download(struct vcs_swarm_engine *engine,
     vcs_swarm_cancel_outstanding(engine, dl);
     dl->state = VCS_SWARM_DL_COMPLETE;
     vcs_swarm_record_delete_dl(engine, dl);
-    (void)announce_completed_root(engine, dl->root, false);
+    (void)announce_completed_root(engine, dl->root, false, 0);
 }
 
 static enum vcs_swarm_fetch_result provider_input_result(

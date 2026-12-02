@@ -158,15 +158,31 @@ int vcs_swarm_announce_plan(struct vcs_swarm_engine *engine,
 }
 
 void vcs_swarm_announce_commit(struct swarm_peer *peer, int slot,
-                               const uint8_t root[32])
+                               const uint8_t root[32], uint64_t offer, bool priority)
 {
     memcpy(peer->announced[slot], root, 32);
+    peer->announced_offer[slot] = offer;
     if ((size_t)slot == peer->announced_count)
         peer->announced_count++;
     peer->ann_ring[peer->ann_ring_pos] = announce_now();
+    peer->ann_priority[peer->ann_ring_pos] = priority;
     peer->ann_ring_pos = (peer->ann_ring_pos + 1) % VCS_SWARM_MAX_LOCAL_ANNOUNCES;
     if (peer->ann_ring_count < VCS_SWARM_MAX_LOCAL_ANNOUNCES)
         peer->ann_ring_count++;
+}
+
+/* Priority consumes the SAME conservative ring, with at most half its slots.
+ * A continuous explicit-offer stream cannot consume the catalog's half. */
+bool vcs_swarm_announce_priority_open(const struct swarm_peer *peer)
+{
+    uint64_t now = announce_now();
+    size_t priority = 0;
+    for (size_t i = 0; i < peer->ann_ring_count; ++i)
+        if (peer->ann_priority[i] && (now < peer->ann_ring[i] ||
+            now - peer->ann_ring[i] < VCS_SWARM_ANNOUNCE_WINDOW_TICKS +
+                                        SWARM_ANNOUNCE_WINDOW_MARGIN))
+            priority++;
+    return priority < VCS_SWARM_MAX_LOCAL_ANNOUNCES / 2u;
 }
 
 static int peer_announced_index(const struct swarm_peer *peer,
@@ -176,6 +192,21 @@ static int peer_announced_index(const struct swarm_peer *peer,
         if (memcmp(peer->announced[i], root, 32) == 0)
             return (int)i;
     return -1;
+}
+
+void vcs_swarm_announce_pending_done(struct vcs_swarm_engine *engine,
+    const uint8_t root[32], uint64_t offer)
+{
+    if (!offer) return;
+    bool any = false;
+    for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; ++i) {
+        const struct swarm_peer *p = &engine->peers[i];
+        if (!p->used) continue;
+        int slot = peer_announced_index(p, root);
+        if (slot < 0 || p->announced_offer[slot] != offer) return;
+        any = true;
+    }
+    if (any) vcs_package_store_clear_announce(engine->store, root, offer);
 }
 
 static struct swarm_peer *announce_peer(struct vcs_swarm_engine *engine,
@@ -231,43 +262,95 @@ static bool announce_queue(struct vcs_swarm_engine *engine, uint64_t peer,
     return vcs_swarm_queue_frame(engine, peer, &msg);
 }
 
-size_t vcs_swarm_engine_announce_to(struct vcs_swarm_engine *engine,
-                                    uint64_t peer)
+static bool announce_shelf_contains(const struct vcs_package_store_summary *shelf,
+                                    size_t n, const uint8_t root[32])
+{
+    for (size_t i = 0; i < n; ++i)
+        if (!memcmp(shelf[i].root, root, 32)) return true;
+    return false;
+}
+
+static size_t announce_shelf_merge(struct vcs_package_store_summary *shelf,
+    const struct vcs_package_store_summary *pending, size_t count,
+    const struct vcs_package_store_summary *ordinary, size_t ordinary_count)
+{
+    memcpy(shelf, pending, count * sizeof(*shelf));
+    for (size_t i = 0; i < ordinary_count && count < VCS_SWARM_MAX_LOCAL_ANNOUNCES; ++i)
+        if (!announce_shelf_contains(shelf, count, ordinary[i].root))
+            shelf[count++] = ordinary[i];
+    return count;
+}
+
+static int announce_send(struct vcs_swarm_engine *engine, struct swarm_peer *peer,
+    const struct vcs_package_store_summary *summary,
+    const struct vcs_package_store_summary *shelf, size_t n, bool priority)
+{
+    if (priority && !vcs_swarm_announce_priority_open(peer)) return 0;
+    if (!vcs_swarm_public_serveable(engine, summary->root, NULL)) {
+        vcs_package_store_clear_announce(engine->store, summary->root, summary->pending_announce);
+        return 0;
+    }
+    int keep = vcs_swarm_announce_plan(engine, peer, summary->root, shelf, n);
+    if (keep < 0 || !announce_queue(engine, peer->id, summary)) return -1;
+    vcs_swarm_announce_commit(peer, keep, summary->root, summary->pending_announce, priority);
+    peer->announced_tick[keep] = engine->ticked ? engine->last_tick : 0;
+    vcs_swarm_announce_pending_done(engine, summary->root, summary->pending_announce);
+    return 1;
+}
+
+static size_t announce_pending(struct vcs_swarm_engine *engine, struct swarm_peer *p,
+    const struct vcs_package_store_summary *shelf, size_t pending, size_t n)
+{
+    size_t queued = 0;
+    for (size_t i = 0; i < pending; ++i) {
+        int slot = peer_announced_index(p, shelf[i].root);
+        if (slot >= 0 && p->announced_offer[slot] == shelf[i].pending_announce) {
+            vcs_swarm_announce_pending_done(engine, shelf[i].root, shelf[i].pending_announce);
+            continue;
+        }
+        if (!vcs_swarm_announce_root_due(engine, p, shelf[i].root, true)) continue;
+        int sent = announce_send(engine, p, &shelf[i], shelf, n, true);
+        if (sent < 0) break;
+        queued += (size_t)sent;
+    }
+    return queued;
+}
+
+static size_t announce_ordinary(struct vcs_swarm_engine *engine, struct swarm_peer *p,
+    const struct vcs_package_store_summary *shelf, size_t pending, size_t n)
+{
+    bool retries = !announce_has_new(engine, p, shelf + pending, n - pending);
+    size_t queued = 0;
+    for (size_t i = pending; i < n; ++i) {
+        if (!vcs_swarm_announce_root_due(engine, p, shelf[i].root, retries)) continue;
+        int sent = announce_send(engine, p, &shelf[i], shelf, n, false);
+        if (sent < 0) break;
+        queued += (size_t)sent;
+    }
+    return queued;
+}
+
+size_t vcs_swarm_engine_announce_to(struct vcs_swarm_engine *engine, uint64_t peer)
 {
     if (!engine || !engine->store || peer == 0)
         return 0;
-    struct vcs_package_store_summary summaries[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
-    size_t n = vcs_package_store_list_announce_summaries(
-        engine->store, summaries, VCS_SWARM_MAX_LOCAL_ANNOUNCES);
+    struct vcs_package_store_summary ordinary[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
+    struct vcs_package_store_summary pending[VCS_SWARM_MAX_LOCAL_ANNOUNCES / 2u];
+    struct vcs_package_store_summary shelf[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     pthread_mutex_lock(&engine->lock);
     struct swarm_peer *p = announce_peer(engine, peer);
     if (!p) {
         pthread_mutex_unlock(&engine->lock);
         return 0;
     }
-    bool retries = !announce_has_new(engine, p, summaries, n);
-    size_t queued = 0;
-    uint64_t announce_tick = engine->ticked ? engine->last_tick : 0;
-    for (size_t i = 0; i < n; i++) {
-        int announced = peer_announced_index(p, summaries[i].root);
-        if (announced >= 0 &&
-            !announce_retry_due(engine, p, announced, retries, announce_tick))
-            continue;
-        /* Advertise only what this node would actually serve. Announcing a
-         * root we would then refuse is worse than not announcing it: it
-         * spends the peer's request budget on an answer that cannot come. */
-        if (!vcs_swarm_public_serveable(engine, summaries[i].root, NULL))
-            continue;
-        /* New sends and retries share the sender's conservative rate budget:
-         * the receiver may have rejected the original at a full ad table. */
-        int keep = vcs_swarm_announce_plan(engine, p, summaries[i].root,
-                                           summaries, n);
-        if (keep < 0 || !announce_queue(engine, peer, &summaries[i]))
-            break;
-        vcs_swarm_announce_commit(p, keep, summaries[i].root);
-        p->announced_tick[keep] = announce_tick;
-        queued++;
-    }
+    /* Serialize snapshots with immediate explicit-offer registration. */
+    size_t normal = vcs_package_store_list_announce_summaries(
+        engine->store, ordinary, VCS_SWARM_MAX_LOCAL_ANNOUNCES);
+    size_t priority = vcs_package_store_pending_announces(
+        engine->store, pending, VCS_SWARM_MAX_LOCAL_ANNOUNCES / 2u);
+    size_t n = announce_shelf_merge(shelf, pending, priority, ordinary, normal);
+    size_t queued = announce_pending(engine, p, shelf, priority, n);
+    queued += announce_ordinary(engine, p, shelf, priority, n);
     pthread_mutex_unlock(&engine->lock);
     return queued;
 }

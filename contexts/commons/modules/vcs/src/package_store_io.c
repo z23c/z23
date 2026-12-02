@@ -303,6 +303,71 @@ void store_package_touch(struct vcs_package_store *store,
     pkg->mutation_generation = store->next_mutation_generation;
 }
 
+uint64_t vcs_package_store_note_announce(struct vcs_package_store *store,
+                                        const uint8_t root[32])
+{
+    if (!store || !root) return 0;
+    pthread_mutex_lock(&store->lock);
+    struct store_package *pkg = store_find(store, root, NULL);
+    uint64_t ordinal = 0;
+    if (pkg && store_package_complete(store, pkg)) {
+        if (!pkg->pending_announce) {
+            store_package_touch(store, pkg);
+            pkg->pending_announce = pkg->mutation_generation;
+        }
+        ordinal = pkg->pending_announce;
+    }
+    pthread_mutex_unlock(&store->lock);
+    return ordinal;
+}
+
+void vcs_package_store_clear_announce(struct vcs_package_store *store,
+                                     const uint8_t root[32], uint64_t ordinal)
+{
+    if (!store || !root || !ordinal) return;
+    pthread_mutex_lock(&store->lock);
+    struct store_package *pkg = store_find(store, root, NULL);
+    if (pkg && pkg->pending_announce == ordinal) pkg->pending_announce = 0;
+    pthread_mutex_unlock(&store->lock);
+}
+
+static size_t store_pending_select(struct store_package **selected, size_t n,
+                                    size_t cap, struct store_package *pkg)
+{
+    size_t at = 0;
+    while (at < n && selected[at]->pending_announce <= pkg->pending_announce) at++;
+    if (at == cap) return n;
+    if (n < cap) n++;
+    memmove(selected + at + 1, selected + at, (n - at - 1) * sizeof(*selected));
+    selected[at] = pkg;
+    return n;
+}
+
+size_t vcs_package_store_pending_announces(struct vcs_package_store *store,
+    struct vcs_package_store_summary *out, size_t max)
+{
+    if (!store || !out || !max) return 0;
+    pthread_mutex_lock(&store->lock);
+    size_t cap = max < store->pkg_count ? max : store->pkg_count;
+    struct store_package **selected = cap && cap <= SIZE_MAX / sizeof(*selected)
+        ? zcl_calloc(cap, sizeof(*selected), "store_pending_announces") : NULL;
+    if (!selected) {
+        pthread_mutex_unlock(&store->lock);
+        if (cap) LOG_ERROR(STORE_LOG, "allocate bounded pending announcement selection");
+        return 0;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < store->pkg_count; ++i) {
+        struct store_package *pkg = &store->pkgs[i];
+        if (pkg->pending_announce && store_package_complete(store, pkg))
+            n = store_pending_select(selected, n, cap, pkg);
+    }
+    for (size_t i = 0; i < n; ++i) store_fill_summary(store, selected[i], &out[i]);
+    free(selected);
+    pthread_mutex_unlock(&store->lock);
+    return n;
+}
+
 void store_packages_touch_hash(struct vcs_package_store *store,
                                const uint8_t hash[32])
 {

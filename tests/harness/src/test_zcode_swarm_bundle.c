@@ -1388,6 +1388,155 @@ static int bundle_case_timeout_messages(void)
     return failures;
 }
 
+static bool bundle_fair_put(struct sw_node *node, uint8_t tag, uint8_t index,
+                             uint8_t root[32])
+{
+    uint8_t bytes[] = {tag, index};
+    return vcs_bundle_put_to_no_evict(node->store, bytes, sizeof(bytes), root) ==
+               VCS_BUNDLE_OK &&
+        vcs_package_store_pin(node->store, root, true) == VCS_PACKAGE_STORE_OK;
+}
+
+struct bundle_fair_seen {
+    uint8_t roots[70][32], general[32];
+    size_t seen[70], count, general_seen, penalties;
+};
+
+static size_t bundle_fair_drain(struct bundle_pair *p, uint64_t now,
+                                 struct bundle_fair_seen *seen)
+{
+    uint8_t wire[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    size_t len = 0, frames = 0; uint64_t target = 0;
+    while (vcs_swarm_engine_next_outbound(p->seed.engine, BUNDLE_SEEDER_HANDLE,
+                                          &target, wire, &len)) {
+        struct vcs_package_swarm_message msg;
+        if (vcs_package_swarm_parse(wire, len, &msg) &&
+            msg.type == VCS_PACKAGE_SWARM_ANNOUNCE) {
+            for (size_t i = 0; i < seen->count; ++i)
+                seen->seen[i] += !memcmp(msg.body.announce.package_root, seen->roots[i], 32);
+            seen->general_seen += !memcmp(msg.body.announce.package_root, seen->general, 32);
+        }
+        struct vcs_swarm_frame_result r = vcs_swarm_engine_handle_frame(
+            p->leech.engine, BUNDLE_LEECH_HANDLE, wire, len, SW_DAY, now);
+        seen->penalties += r.penalty != VCS_SWARM_PENALTY_NONE;
+        free(r.reply); ++frames;
+    }
+    return frames;
+}
+
+static int bundle_case_deferred_exact_offer(void)
+{
+    int failures = 0; struct bundle_pair p; struct bundle_fair_seen seen = {.count = 2};
+    if (!bundle_pair_open(&p, "deferred_exact")) return 1;
+    enum { T0 = 3000000 };
+    bundle_mono_set(0); platform_clock_set_source(&g_bundle_clock);
+    bool ready = bundle_fair_put(&p.seed, 0xd1, 0, seen.general);
+    vcs_swarm_engine_tick(p.seed.engine, SW_DAY, T0);
+    ready = ready && vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE) == 1;
+    (void)bundle_fair_drain(&p, T0, &seen);
+    bundle_mono_set(3650);
+    ready = ready && bundle_fair_put(&p.seed, 0xd2, 0, seen.roots[0]) &&
+        bundle_fair_put(&p.seed, 0xd2, 1, seen.roots[1]);
+    for (size_t i = 0; ready && i < 64; ++i) {
+        uint8_t root[32]; ready = bundle_fair_put(&p.seed, 0xd3, (uint8_t)i, root);
+    }
+    vcs_swarm_engine_tick(p.seed.engine, SW_DAY, T0 + 3650);
+    ready = ready && vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE) == 63;
+    (void)bundle_fair_drain(&p, T0 + 3650, &seen);
+    SW_CHECK("offer fairness: exact X twice and Y defer at the full window", ready &&
+        vcs_swarm_engine_announce_root(p.seed.engine, seen.roots[0]) == 0 &&
+        vcs_swarm_engine_announce_root(p.seed.engine, seen.roots[0]) == 0 &&
+        vcs_swarm_engine_announce_root(p.seed.engine, seen.roots[1]) == 0);
+    bundle_mono_set(BUNDLE_WINDOW);
+    vcs_swarm_engine_tick(p.seed.engine, SW_DAY, T0 + BUNDLE_WINDOW);
+    (void)vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE);
+    SW_CHECK("offer fairness: one replenished slot queues X exactly once, Y stays pending",
+        bundle_fair_drain(&p, T0 + BUNDLE_WINDOW, &seen) == 1 &&
+        seen.seen[0] == 1 && seen.seen[1] == 0);
+    bundle_mono_set(3650 + BUNDLE_WINDOW);
+    vcs_swarm_engine_tick(p.seed.engine, SW_DAY, T0 + 3650 + BUNDLE_WINDOW);
+    (void)vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE);
+    (void)bundle_fair_drain(&p, T0 + 3650 + BUNDLE_WINDOW, &seen);
+    SW_CHECK("offer fairness: next opportunity queues Y without replaying fulfilled X",
+        seen.seen[0] == 1 && seen.seen[1] == 1 && seen.penalties == 0);
+    platform_clock_clear_source(); bundle_pair_close(&p);
+    return failures;
+}
+
+static int bundle_case_offer_disconnect(void)
+{
+    int failures = 0; struct bundle_pair p;
+    struct bundle_fair_seen seen = {.count = 1};
+    if (!bundle_pair_open(&p, "offer_disconnect")) return 1;
+    bundle_mono_set(0); platform_clock_set_source(&g_bundle_clock);
+    bool ready = bundle_put_shelf(&p.seed, 0xd7, 64);
+    ready = ready && vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE) == 64;
+    (void)bundle_fair_drain(&p, 5000000, &seen);
+    ready = ready && bundle_fair_put(&p.seed, 0xd8, 0, seen.roots[0]) &&
+        vcs_swarm_engine_announce_root(p.seed.engine, seen.roots[0]) == 0;
+    vcs_swarm_engine_peer_drop(p.seed.engine, BUNDLE_SEEDER_HANDLE);
+    struct vcs_package_store_summary pending[2];
+    SW_CHECK("offer fairness: disconnect before queue acceptance retains the intent",
+        ready && vcs_swarm_engine_announce_root(p.seed.engine, seen.roots[0]) == 0 &&
+        vcs_package_store_pending_announces(p.seed.store, pending, 2) == 1);
+    uint8_t key[33]; sw_key(81, key);
+    bundle_mono_set(BUNDLE_WINDOW);
+    ready = vcs_swarm_engine_peer_add(p.seed.engine, BUNDLE_SEEDER_HANDLE, key);
+    (void)vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE);
+    (void)bundle_fair_drain(&p, 5000000 + BUNDLE_WINDOW, &seen);
+    SW_CHECK("offer fairness: restored session accepts and fulfills the retained intent",
+        ready && seen.seen[0] == 1 && seen.penalties == 0 &&
+        vcs_package_store_pending_announces(p.seed.store, pending, 2) == 0);
+    platform_clock_clear_source(); bundle_pair_close(&p);
+    return failures;
+}
+
+static bool bundle_fair_fresh_calls(struct bundle_pair *p, size_t window)
+{
+    bool deferred = true;
+    for (size_t i = 0; i < 32; ++i) {
+        uint8_t root[32];
+        if (!bundle_fair_put(&p->seed, (uint8_t)(0xe0 + window), (uint8_t)i, root))
+            return false;
+        deferred &= vcs_swarm_engine_announce_root(p->seed.engine, root) == 0;
+    }
+    return deferred;
+}
+
+static int bundle_case_offer_burst_fairness(void)
+{
+    int failures = 0; struct bundle_pair p; struct bundle_fair_seen seen = {.count = 70};
+    if (!bundle_pair_open(&p, "offer_burst")) return 1;
+    enum { T0 = 4000000 };
+    bundle_mono_set(0); platform_clock_set_source(&g_bundle_clock);
+    bool ready = bundle_put_shelf(&p.seed, 0xd4, 64);
+    vcs_swarm_engine_tick(p.seed.engine, SW_DAY, T0);
+    ready = ready && vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE) == 64;
+    (void)bundle_fair_drain(&p, T0, &seen);
+    for (size_t i = 0; ready && i < seen.count; ++i)
+        ready = bundle_fair_put(&p.seed, 0xd5, (uint8_t)i, seen.roots[i]) &&
+            vcs_swarm_engine_announce_root(p.seed.engine, seen.roots[i]) == 0;
+    ready = ready && bundle_fair_put(&p.seed, 0xd6, 0, seen.general);
+    SW_CHECK("offer fairness: more than 64 distinct intents remain bounded by the store", ready);
+    for (size_t window = 1; window <= 4; ++window) {
+        bundle_mono_set(window * BUNDLE_WINDOW);
+        vcs_swarm_engine_tick(p.seed.engine, SW_DAY, T0 + window * BUNDLE_WINDOW);
+        SW_CHECK("offer fairness: fresh exact calls cannot jump the deferred FIFO",
+            bundle_fair_fresh_calls(&p, window));
+        size_t previous = seen.general_seen;
+        (void)vcs_swarm_engine_announce_to(p.seed.engine, BUNDLE_SEEDER_HANDLE);
+        size_t frames = bundle_fair_drain(&p, T0 + window * BUNDLE_WINDOW, &seen);
+        SW_CHECK("offer fairness: catalog progresses in every window within unchanged send budget",
+            frames <= VCS_SWARM_MAX_LOCAL_ANNOUNCES && seen.general_seen > previous &&
+            seen.penalties == 0);
+    }
+    bool all = true;
+    for (size_t i = 0; i < seen.count; ++i) all &= seen.seen[i] > 0;
+    SW_CHECK("offer fairness: all 70 explicit intents eventually queue", all);
+    platform_clock_clear_source(); bundle_pair_close(&p);
+    return failures;
+}
+
 #define BUNDLE_PEER_MAX_PORT BUNDLE_ONION ":65535"
 #define BUNDLE_TIMEOUT_ROOT \
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
@@ -1647,6 +1796,9 @@ static int bundle_exact_retry(struct sw_node n, const char *path,
 int t_swarm_bundle_transfer(void)
 {
     int failures = 0;
+    failures += bundle_case_deferred_exact_offer();
+    failures += bundle_case_offer_disconnect();
+    failures += bundle_case_offer_burst_fairness();
     failures += bundle_case_hint_timeout();
     failures += bundle_case_exact_offer_count();
     failures += bundle_case_terminal_continuation();

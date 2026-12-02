@@ -100,12 +100,14 @@ struct swarm_peer {
      * announced_tick permits a bounded retry after a lost queue/wire frame. */
     uint8_t announced[VCS_SWARM_MAX_LOCAL_ANNOUNCES][32];
     uint64_t announced_tick[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
+    uint64_t announced_offer[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     size_t announced_count;
     /* Sliding window over the receiver's hourly unique-root budget: monotonic
      * seconds of the last 64 new-root sends (ring; 512 bytes per peer, so
      * 32 KiB for VCS_SWARM_MAX_PEERS). A send needs the 64th-previous one
      * to be older than the window plus margin. */
     uint64_t ann_ring[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
+    bool ann_priority[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     size_t ann_ring_pos;
     size_t ann_ring_count;
     uint32_t inflight;
@@ -206,7 +208,10 @@ int vcs_swarm_announce_plan(struct vcs_swarm_engine *engine,
                             const struct vcs_package_store_summary *shelf,
                             size_t shelf_n);
 void vcs_swarm_announce_commit(struct swarm_peer *peer, int slot,
-                               const uint8_t root[32]);
+                               const uint8_t root[32], uint64_t offer, bool priority);
+bool vcs_swarm_announce_priority_open(const struct swarm_peer *peer);
+void vcs_swarm_announce_pending_done(struct vcs_swarm_engine *engine,
+    const uint8_t root[32], uint64_t offer);
 bool vcs_swarm_announce_root_due(const struct vcs_swarm_engine *engine,
                                  const struct swarm_peer *peer,
                                  const uint8_t root[32], bool retries);

@@ -56,6 +56,7 @@ struct store_package {
     size_t chunk_count;
     uint64_t mutation_generation;
     uint64_t admission_generation; /* local admission order; unchanged by touches */
+    uint64_t pending_announce; /* handle-local explicit offer ordinal; zero when fulfilled */
 };
 
 struct vcs_package_store {
@@ -259,5 +260,9 @@ bool store_package_materialize(struct vcs_package_store *store,
                                struct store_package *pkg);
 void store_package_release_hot(struct vcs_package_store *store,
                                struct store_package *pkg);
+
+void store_fill_summary(struct vcs_package_store *store,
+                        struct store_package *pkg,
+                        struct vcs_package_store_summary *s);
 
 #endif /* ZCL_VCS_PACKAGE_STORE_PRIV_H */

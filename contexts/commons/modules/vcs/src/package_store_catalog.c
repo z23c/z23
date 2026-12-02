@@ -491,6 +491,7 @@ bool vcs_package_store_refresh(struct vcs_package_store *store)
         same->last_access = old->last_access;
         same->mutation_generation = old->mutation_generation;
         same->admission_generation = old->admission_generation;
+        same->pending_announce = old->pending_announce;
     }
     struct vcs_package_store retired = {
         .pkgs = store->pkgs, .pkg_count = store->pkg_count,
@@ -530,7 +531,7 @@ enum vcs_package_store_result vcs_package_store_put_manifest_resync(
     return vcs_package_store_put_manifest(store, wire, wire_len, root_out);
 }
 
-static void store_fill_summary(struct vcs_package_store *store,
+void store_fill_summary(struct vcs_package_store *store,
                                struct store_package *pkg,
                                struct vcs_package_store_summary *s)
 {
@@ -542,6 +543,7 @@ static void store_fill_summary(struct vcs_package_store *store,
     s->total_chunks = pkg->total_chunks;
     s->complete = store_package_complete(store, pkg);
     s->pinned = pkg->pinned;
+    s->pending_announce = pkg->pending_announce;
 }
 
 static size_t store_page_after(const struct vcs_package_store *store,
@@ -805,7 +807,7 @@ size_t vcs_package_store_list_announce_summaries(
     }
     for (size_t i = 0; i < store->pkg_count; i++) {
         struct store_package *pkg = &store->pkgs[i];
-        if (!store_package_complete(store, pkg))
+        if (pkg->pending_announce || !store_package_complete(store, pkg))
             continue;
         n = store_announce_select(selected, n, cap, pkg);
     }
@@ -869,6 +871,7 @@ static enum vcs_package_store_result store_pin_change_locked(
     store_process_unlock(store);
     return VCS_PACKAGE_STORE_OK;
 }
+
 
 enum vcs_package_store_result vcs_package_store_pin(
     struct vcs_package_store *store, const uint8_t package_root[32],
