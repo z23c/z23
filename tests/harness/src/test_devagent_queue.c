@@ -2021,6 +2021,82 @@ _test_next:;
     return failures;
 }
 
+/* The reply's frame scopes what a handler reads per row. Many gated rows
+ * cost about one outcomes buffer, never one per row, and every mark a
+ * success path took is closed when the handler returns. */
+static int dvx_scoped_scratch(void)
+{
+    int failures = 0;
+    TEST("queue: gating many rows holds one outcomes buffer, not one per row") {
+        struct dvx_call c;
+        char qd[1100], file[1300], rows[4096];
+        size_t used = 0;
+        dvx_isolate("scoped-scratch");
+        ASSERT(dvx_encoding_setup(qd));
+        /* 24 queued rows held on a prerequisite whose newest attempt is
+         * still running: each one is gated by reading the outcomes. */
+        for (size_t i = 0; i < 24 && used < sizeof(rows); i++)
+            used += (size_t)snprintf(rows + used, sizeof(rows) - used,
+                "{\"seq\":%zu,\"ts\":\"fixed\",\"kind\":\"leaf\","
+                "\"name\":\"held%zu\",\"attempt\":1,\"state\":\"queued\","
+                "\"depends_on\":\"prereq\"}\n",
+                i + 1, i);
+        used += (size_t)snprintf(rows + used, sizeof(rows) - used,
+            "{\"seq\":100,\"ts\":\"fixed\",\"kind\":\"leaf\","
+            "\"name\":\"prereq\",\"attempt\":3,\"state\":\"running\"}\n");
+        ASSERT(used < sizeof(rows));
+        (void)snprintf(file, sizeof(file), "%s/queue.jsonl", qd);
+        ASSERT(dvx_write(file, rows));
+        (void)snprintf(file, sizeof(file), "%s/outcomes.jsonl", qd);
+        ASSERT(dvx_write(file,
+            "{\"ts\":\"fixed\",\"name\":\"prereq\",\"attempt\":1,"
+            "\"verdict\":\"PASS\",\"rc\":0}\n"
+            "{\"ts\":\"fixed\",\"name\":\"prereq\",\"attempt\":2,"
+            "\"verdict\":\"PASS\",\"rc\":0}\n"));
+        /* The JSON projection gates each row once; the screen twice. */
+        for (size_t v = 0; v < 2; v++) {
+            dvx_verb(&c, "status", v == 0);
+            ASSERT(dvx_run(&c));
+            ASSERT(dvx_ok(&c));
+            /* One buffer a row would be 24 MiB (48 on the screen): the
+             * frame holds the queue and one. */
+            ASSERT(c.reply.scratch.total < 3u * 1024u * 1024u);
+            ASSERT_EQ(c.reply.scratch.nscopes, (size_t)0);
+            dvx_end(&c);
+        }
+        dvx_restore();
+        PASS();
+    }
+    TEST("queue: a fault armed on a scratch label refuses through the frame") {
+        struct dvx_call c;
+        char qd[1100], file[1300];
+        dvx_isolate("scoped-fault");
+        ASSERT(dvx_encoding_setup(qd));
+        (void)snprintf(file, sizeof(file), "%s/queue.jsonl", qd);
+        ASSERT(dvx_write(file,
+            "{\"seq\":1,\"ts\":\"fixed\",\"kind\":\"leaf\",\"name\":\"one\","
+            "\"attempt\":1,\"state\":\"queued\"}\n"));
+        /* The queue file is read into the reply's frame under the leaf's
+         * own label, and the frame consults the same fault hook: a scratch
+         * allocation can still be failed by name, and the handler refuses
+         * as before. The hook clears itself when it fires, so an unarmed
+         * hook afterwards proves the fault reached this label. */
+        zcl_alloc_fault_fail_nth("devagent.queue.file", 1);
+        dvx_verb(&c, "status", true);
+        ASSERT(dvx_run(&c));
+        ASSERT(!dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "QUEUE_READ_FAILED");
+        ASSERT(zcl_alloc_fault_armed_label() == NULL);
+        dvx_end(&c);
+        zcl_alloc_fault_clear();
+        dvx_restore();
+        PASS();
+    }
+_test_next:;
+    dvx_restore();
+    return failures;
+}
+
 
 int test_devagent_queue(void);
 int test_devagent_queue(void)
@@ -2214,6 +2290,7 @@ int test_devagent_queue(void)
     failures += dvx_metadata_queued_case();
     failures += dvx_metadata_running_case();
     failures += dvx_metadata_oom_case();
+    failures += dvx_scoped_scratch();
 
     TEST("queue: the oldest queued row launches first") {
         struct dvx_call c;

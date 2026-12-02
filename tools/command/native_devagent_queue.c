@@ -138,6 +138,7 @@
 #include "command/native_devagent_queue_read.h"
 #include "command/native_dev_land_remote_shared.h"
 
+#include "base/frame.h"
 #include "base/safe_alloc.h"
 #include "base/hex.h"
 #include "crypto/sha256.h"
@@ -779,9 +780,10 @@ static bool dvq_snapshot_row(const char *line, struct dvq_row *r)
     return ok;
 }
 
-/* Missing files are empty; all other snapshots must be admitted in full. */
-static bool dvq_load_rows(const char *qpath, struct dvq_row **rows_out,
-                          size_t *n_out)
+/* Missing files are empty; all other snapshots must be admitted in full.
+ * The rows and the text they came from are scratch of fr. */
+static bool dvq_load_rows(struct zcl_frame *fr, const char *qpath,
+                          struct dvq_row **rows_out, size_t *n_out)
 {
     char *text;
     struct dvq_row *rows = NULL;
@@ -792,13 +794,12 @@ static bool dvq_load_rows(const char *qpath, struct dvq_row **rows_out,
         return false;
     *rows_out = NULL;
     *n_out = 0;
-    text = (char *)zcl_malloc(DVQ_FILE_CAP, "devagent.queue.file");
+    text = (char *)zcl_frame_alloc(fr, DVQ_FILE_CAP, "devagent.queue.file");
     if (!text)
         return false;
     errno = 0;
     if (!dvq_read_file(qpath, text, DVQ_FILE_CAP, &length)) {
         read_errno = errno;
-        free(text);
         return read_errno == ENOENT;
     }
     if (memchr(text, 0, length) != NULL) goto refused;
@@ -814,8 +815,8 @@ static bool dvq_load_rows(const char *qpath, struct dvq_row **rows_out,
             size_t ncap = cap == 0 ? 16 : cap * 2;
             if (ncap > 65536)
                 goto refused;
-            grow = (struct dvq_row *)zcl_realloc(
-                rows, ncap * sizeof(*rows), "devagent.queue.rows");
+            grow = (struct dvq_row *)zcl_frame_grow(
+                fr, rows, n * sizeof(*rows), ncap * sizeof(*rows), "devagent.queue.rows");
             if (!grow)
                 goto refused;
             rows = grow;
@@ -824,20 +825,17 @@ static bool dvq_load_rows(const char *qpath, struct dvq_row **rows_out,
         rows[n++] = r;
         line = next;
     }
-    free(text);
     *rows_out = rows;
     *n_out = n;
     return true;
 refused:
-    free(rows);
-    free(text);
     return false;
 }
 
 /* ── read-only view for projections (native_devagent_queue_read.h) ─────── */
 
-static bool dvq_view_push(struct zcl_dvq_row_view **rows, size_t *n,
-                          size_t *cap, const struct dvq_row *r)
+static bool dvq_view_push(struct zcl_frame *fr, struct zcl_dvq_row_view **rows,
+                          size_t *n, size_t *cap, const struct dvq_row *r)
 {
     struct zcl_dvq_row_view *v;
     if (*n == *cap) {
@@ -845,8 +843,8 @@ static bool dvq_view_push(struct zcl_dvq_row_view **rows, size_t *n,
         struct zcl_dvq_row_view *grow;
         if (ncap > 65536)
             return false;
-        grow = (struct zcl_dvq_row_view *)zcl_realloc(
-            *rows, ncap * sizeof(*grow), "devagent.queue.view");
+        grow = (struct zcl_dvq_row_view *)zcl_frame_grow(
+            fr, *rows, *n * sizeof(*grow), ncap * sizeof(*grow), "devagent.queue.view");
         if (!grow)
             return false;
         *rows = grow;
@@ -865,12 +863,12 @@ static bool dvq_view_push(struct zcl_dvq_row_view **rows, size_t *n,
     return true;
 }
 
-static bool dvq_view_lines(char *text, size_t length,
+static bool dvq_view_lines(struct zcl_frame *fr, char *text, size_t length,
                            struct zcl_dvq_row_view **rows, size_t *n,
                            size_t *skipped)
 {
     size_t cap = 0;
-    struct dvq_row *r = (struct dvq_row *)zcl_malloc(sizeof(*r), "devagent.queue.viewrow");
+    struct dvq_row *r = (struct dvq_row *)zcl_frame_alloc(fr, sizeof(*r), "devagent.queue.viewrow");
     bool ok = r != NULL;
     for (char *line = text; ok && line < text + length;) {
         char *end = memchr(line, '\n', (size_t)(text + length - line));
@@ -881,15 +879,15 @@ static bool dvq_view_lines(char *text, size_t length,
             if (!dvq_snapshot_row(line, r))
                 (*skipped)++;
             else
-                ok = dvq_view_push(rows, n, &cap, r);
+                ok = dvq_view_push(fr, rows, n, &cap, r);
         }
         line = next;
     }
-    free(r);
     return ok;
 }
 
-bool zcl_devagent_queue_rows_read(struct zcl_dvq_row_view **rows, size_t *n,
+bool zcl_devagent_queue_rows_read(struct zcl_frame *fr,
+                                  struct zcl_dvq_row_view **rows, size_t *n,
                                   size_t *skipped)
 {
     struct dvq_dirs *d;
@@ -903,28 +901,21 @@ bool zcl_devagent_queue_rows_read(struct zcl_dvq_row_view **rows, size_t *n,
     *n = 0;
     if (skipped)
         *skipped = 0;
-    d = (struct dvq_dirs *)zcl_malloc(sizeof(*d), "devagent.queue.viewdirs");
+    d = (struct dvq_dirs *)zcl_frame_alloc(fr, sizeof(*d), "devagent.queue.viewdirs");
     if (!d)
         return false;
     ok = dvq_dirs_resolve(d, false) &&
          snprintf(qpath, sizeof(qpath), "%s/queue.jsonl", d->queue) <
              (int)sizeof(qpath);
-    free(d);
     if (!ok)
         return true; /* no state root yet: an empty queue */
-    text = (char *)zcl_malloc(DVQ_FILE_CAP, "devagent.queue.viewfile");
+    text = (char *)zcl_frame_alloc(fr, DVQ_FILE_CAP, "devagent.queue.viewfile");
     if (!text)
         return false;
     errno = 0;
-    if (!dvq_read_file(qpath, text, DVQ_FILE_CAP, &length)) {
-        ok = errno == ENOENT;
-        free(text);
-        return ok;
-    }
-    ok = dvq_view_lines(text, length, rows, n, &skip);
-    free(text);
-    if (!ok) {
-        free(*rows);
+    if (!dvq_read_file(qpath, text, DVQ_FILE_CAP, &length))
+        return errno == ENOENT;
+    if (!dvq_view_lines(fr, text, length, rows, n, &skip)) {
         *rows = NULL;
         *n = 0;
         return false;
@@ -1360,7 +1351,6 @@ static bool dvq_post_check_admit(struct dvq_row *rows, size_t nrows,
     char evidence[128];
     if (!dvq_post_admit(rows, nrows, name, &code, &msg, evidence,
                         sizeof(evidence))) {
-        free(rows);
         dvq_unlock(lock);
         dvq_fail(reply, code, "post", msg, evidence);
         return false;
@@ -1449,7 +1439,7 @@ static void dvq_post(const struct zcl_command_request *req,
                  "cannot take the queue lock", qpath);
         return;
     }
-    if (!dvq_load_rows(qpath, &rows, &nrows)) {
+    if (!dvq_load_rows(&reply->scratch, qpath, &rows, &nrows)) {
         dvq_unlock(lock);
         dvq_fail(reply, "QUEUE_READ_FAILED", "post",
                  "cannot admit the complete queue snapshot", qpath);
@@ -1458,8 +1448,6 @@ static void dvq_post(const struct zcl_command_request *req,
     seq = dvq_post_next_seq(rows, nrows);
     if (!dvq_post_check_admit(rows, nrows, name, lock, reply))
         return;
-    free(rows);
-    rows = NULL;
     r.seq = seq;
     if (!dvq_post_append_row(reply, lock, &r, qpath, line, sizeof(line),
                              &len))
@@ -1645,7 +1633,7 @@ static bool dvq_snippet(const char *path, char *out, size_t cap)
 
 /* Append one bounded source file to the task, skipping it when absent: the
  * pool worktrees in tests are fixtures without real sources. */
-static bool dvq_task_cat(char *task, size_t cap, size_t *used,
+static bool dvq_task_cat(struct zcl_frame *fr, char *task, size_t cap, size_t *used,
                          const char *title, const char *path)
 {
     char *snippet;
@@ -1653,17 +1641,14 @@ static bool dvq_task_cat(char *task, size_t cap, size_t *used,
     size_t room;
     if (!task || !used || !title || !path)
         return false;
-    snippet = (char *)zcl_malloc(DVQ_SNIPPET_CAP, "devagent.queue.snippet");
+    snippet = (char *)zcl_frame_alloc(fr, DVQ_SNIPPET_CAP, "devagent.queue.snippet");
     if (!snippet)
         return false;
-    if (!dvq_snippet(path, snippet, DVQ_SNIPPET_CAP)) {
-        free(snippet);
+    if (!dvq_snippet(path, snippet, DVQ_SNIPPET_CAP))
         return true;
-    }
     room = cap > *used ? cap - *used : 0;
     w = snprintf(task + *used, room, "\n=== %s: %s ===\n%s", title, path,
                  snippet);
-    free(snippet);
     if (w <= 0 || (size_t)w >= room)
         return false;
     *used += (size_t)w;
@@ -1674,7 +1659,7 @@ static bool dvq_task_cat(char *task, size_t cap, size_t *used,
  * dispatch scripts: the contract stub plus pinned test for leaf-shaped
  * units, the brief for doc/file units, and the previous gate tail on a
  * retry. Missing sources are skipped, never fatal. */
-static bool dvq_task_prev(char *task, size_t cap, size_t *used,
+static bool dvq_task_prev(struct zcl_frame *fr, char *task, size_t cap, size_t *used,
                           const char *prevdir);
 
 static int dvq_compose_header(const struct dvq_row *r, char *task, size_t cap)
@@ -1703,7 +1688,7 @@ static int dvq_compose_header(const struct dvq_row *r, char *task, size_t cap)
     return w;
 }
 
-static bool dvq_compose_leaf(const struct dvq_row *r, const char *wt,
+static bool dvq_compose_leaf(struct zcl_frame *fr, const struct dvq_row *r, const char *wt,
                              const char *enginedir, char *task, size_t cap,
                              size_t *used)
 {
@@ -1712,21 +1697,21 @@ static bool dvq_compose_leaf(const struct dvq_row *r, const char *wt,
                    "%s/tools/command/native_devagent_%s.c", wt, r->name);
     (void)snprintf(tst, sizeof(tst),
                    "%s/tests/harness/src/test_devagent_%s.c", wt, r->name);
-    if (!dvq_task_cat(task, cap, used, "CURRENT", cur))
+    if (!dvq_task_cat(fr, task, cap, used, "CURRENT", cur))
         return false;
-    if (!dvq_task_cat(task, cap, used, "ACCEPTANCE TEST (read-only)", tst))
+    if (!dvq_task_cat(fr, task, cap, used, "ACCEPTANCE TEST (read-only)", tst))
         return false;
     if (r->attempt > 1) {
         (void)snprintf(prev, sizeof(prev), "%s/%s/a%lld", enginedir,
                        r->name, r->attempt - 1);
-        if (!dvq_task_prev(task, cap, used, prev))
+        if (!dvq_task_prev(fr, task, cap, used, prev))
             return false;
     }
     return true;
 }
 
-static bool dvq_compose_brief(const struct dvq_row *r, char *task, size_t cap,
-                              size_t *used)
+static bool dvq_compose_brief(struct zcl_frame *fr, const struct dvq_row *r, char *task,
+                              size_t cap, size_t *used)
 {
     char line[512];
     if (r->group[0]) {
@@ -1736,12 +1721,12 @@ static bool dvq_compose_brief(const struct dvq_row *r, char *task, size_t cap,
         memcpy(task + *used, line, strlen(line) + 1);
         *used += strlen(line);
     }
-    if (!dvq_task_cat(task, cap, used, "BRIEF", r->brief))
+    if (!dvq_task_cat(fr, task, cap, used, "BRIEF", r->brief))
         return false;
     return true;
 }
 
-static bool dvq_compose_task(const struct dvq_row *r, const char *wt,
+static bool dvq_compose_task(struct zcl_frame *fr, const struct dvq_row *r, const char *wt,
                              const char *st, const char *enginedir,
                              char *task, size_t cap, size_t *used_out)
 {
@@ -1755,10 +1740,10 @@ static bool dvq_compose_task(const struct dvq_row *r, const char *wt,
         return false;
     used = (size_t)w;
     if (strcmp(r->kind, "leaf") == 0 || strcmp(r->kind, "fix-gate") == 0) {
-        if (!dvq_compose_leaf(r, wt, enginedir, task, cap, &used))
+        if (!dvq_compose_leaf(fr, r, wt, enginedir, task, cap, &used))
             return false;
     } else {
-        if (!dvq_compose_brief(r, task, cap, &used))
+        if (!dvq_compose_brief(fr, r, task, cap, &used))
             return false;
     }
     *used_out = used;
@@ -1803,7 +1788,7 @@ static void dvq_task_emit_prev(char *task, size_t cap, size_t *used,
 
 /* Previous-attempt gate tail, the way the interim shell greps it: lines
  * naming an error, failure, or verdict, newest last, at most 30. */
-static bool dvq_task_prev(char *task, size_t cap, size_t *used,
+static bool dvq_task_prev(struct zcl_frame *fr, char *task, size_t cap, size_t *used,
                           const char *prevdir)
 {
     static const char *const needles[] = {
@@ -1818,7 +1803,7 @@ static bool dvq_task_prev(char *task, size_t cap, size_t *used,
         return false;
     (void)snprintf(runout, sizeof(runout), "%s/run.out", prevdir);
     (void)snprintf(gates, sizeof(gates), "%s/gates.log", prevdir);
-    text = (char *)zcl_malloc(DVQ_SNIPPET_CAP, "devagent.queue.snippet");
+    text = (char *)zcl_frame_alloc(fr, DVQ_SNIPPET_CAP, "devagent.queue.snippet");
     if (!text)
         return false;
     if (dvq_read_file(gates, text, DVQ_SNIPPET_CAP, NULL))
@@ -1842,7 +1827,6 @@ static bool dvq_task_prev(char *task, size_t cap, size_t *used,
         }
         dvq_task_emit_prev(task, cap, used, kept, nkept);
     }
-    free(text);
     return true;
 }
 
@@ -1886,19 +1870,17 @@ static bool dvq_push_count(struct json_value *obj, const char *key,
 
 /* NULL when `poolpath` was read into `text` (caller frees it), else the
  * reason it could not be, with `text` already freed and set to NULL. */
-static const char *dvq_pool_text(const char *poolpath, char **text)
+static const char *dvq_pool_text(struct zcl_frame *fr, const char *poolpath, char **text)
 {
     struct stat st;
-    *text = (char *)zcl_malloc(DVQ_POOL_CAP, "devagent.queue.pool");
+    *text = (char *)zcl_frame_alloc(fr, DVQ_POOL_CAP, "devagent.queue.pool");
     if (!*text)
         return DVQ_POOL_NOMEM;
     if (!poolpath || stat(poolpath, &st) != 0 || !S_ISREG(st.st_mode)) {
-        free(*text);
         *text = NULL;
         return DVQ_POOL_ABSENT;
     }
     if (!dvq_read_file(poolpath, *text, DVQ_POOL_CAP, NULL)) {
-        free(*text);
         *text = NULL;
         return DVQ_POOL_UNREADABLE;
     }
@@ -2004,12 +1986,13 @@ static const char *dvq_pool_blocked(const struct dvq_pool_census *c)
 /* Read pool.txt once and classify every entry. Never fabricates a zero: an
  * unreadable inventory sets reason and leaves every count at 0 with
  * known:false carrying that distinction to the caller. */
-static void dvq_pool_take(const char *poolpath, struct dvq_pool_census *c)
+static void dvq_pool_take(struct zcl_frame *fr, const char *poolpath,
+                          struct dvq_pool_census *c)
 {
     char *text;
     char *save = NULL, *line;
     memset(c, 0, sizeof(*c));
-    c->reason = dvq_pool_text(poolpath, &text);
+    c->reason = dvq_pool_text(fr, poolpath, &text);
     if (c->reason) {
         c->blocked = dvq_pool_blocked(c);
         return;
@@ -2020,7 +2003,6 @@ static void dvq_pool_take(const char *poolpath, struct dvq_pool_census *c)
         if (line[0])
             dvq_pool_entry(line, c);
     }
-    free(text);
     c->blocked = dvq_pool_blocked(c);
 }
 
@@ -2075,9 +2057,13 @@ static void dvq_unit_frag(const char *in, char *out, size_t cap)
 }
 
 /* Roll a failed launch back to queued: the row was marked running before
- * the spawn, and a row for a run that never started must not read busy. */
-static void dvq_unmark(const char *queuedir, const char *qpath, long long seq)
+ * the spawn, and a row for a run that never started must not read busy.
+ * A complete action on scratch: it takes a mark, and the whole queue it
+ * read is handed back before it returns. */
+static void dvq_unmark(struct zcl_frame *fr, const char *queuedir,
+                       const char *qpath, long long seq)
 {
+    struct zcl_frame_mark m;
     struct dvq_row *rows = NULL;
     size_t n = 0;
     int lock;
@@ -2086,7 +2072,8 @@ static void dvq_unmark(const char *queuedir, const char *qpath, long long seq)
     lock = dvq_lock(queuedir);
     if (lock < 0)
         return;
-    if (dvq_load_rows(qpath, &rows, &n)) {
+    m = zcl_frame_mark(fr);
+    if (dvq_load_rows(fr, qpath, &rows, &n)) {
         for (size_t i = 0; i < n; i++) {
             if (rows[i].seq == seq &&
                 strcmp(rows[i].state, "running") == 0) {
@@ -2100,7 +2087,7 @@ static void dvq_unmark(const char *queuedir, const char *qpath, long long seq)
         }
         (void)dvq_rewrite_rows(queuedir, qpath, rows, n);
     }
-    free(rows);
+    zcl_frame_release_to(fr, m);
     dvq_unlock(lock);
 }
 
@@ -2136,29 +2123,30 @@ static bool dvq_outcome_line_completed(const char *line, const char *name)
 }
 
 /* True when any outcome row completes name. A missing outcomes file
- * completes nothing. */
-static bool dvq_name_completed(const char *opath, const char *name)
+ * completes nothing. The outcomes are read into scratch the function
+ * owns: the answer is a bool, so the 1 MiB closes with the call and a
+ * queue of any size is gated on one buffer. */
+static bool dvq_name_completed(struct zcl_frame *fr, const char *opath,
+                               const char *name)
 {
+    struct zcl_frame_mark m;
     char *text;
     char *save = NULL, *line;
     bool done = false;
     if (!opath || !name)
         return false;
-    text = (char *)zcl_malloc(DVQ_FILE_CAP, "devagent.queue.claim");
-    if (!text)
-        return false;
-    if (!dvq_read_file(opath, text, DVQ_FILE_CAP, NULL)) {
-        free(text);
-        return false;
-    }
-    for (line = strtok_r(text, "\n", &save); line;
-         line = strtok_r(NULL, "\n", &save)) {
-        if (dvq_outcome_line_completed(line, name)) {
-            done = true;
-            break;
+    m = zcl_frame_mark(fr);
+    text = (char *)zcl_frame_alloc(fr, DVQ_FILE_CAP, "devagent.queue.claim");
+    if (text && dvq_read_file(opath, text, DVQ_FILE_CAP, NULL)) {
+        for (line = strtok_r(text, "\n", &save); line;
+             line = strtok_r(NULL, "\n", &save)) {
+            if (dvq_outcome_line_completed(line, name)) {
+                done = true;
+                break;
+            }
         }
     }
-    free(text);
+    zcl_frame_release_to(fr, m);
     return done;
 }
 
@@ -2177,15 +2165,22 @@ struct dvq_dep {
 };
 
 /* The newest outcome for name: its highest attempt, and the last line at
- * that attempt. attempt stays 0 when no outcome names it. */
-static void dvq_dep_outcome(const char *opath, const char *name,
-                            long long *attempt, char *verdict, size_t cap,
-                            long long *rc)
+ * that attempt. attempt stays 0 when no outcome names it. The outcomes
+ * are read into scratch the function owns; the answer is copied into the
+ * caller's storage, so the 1 MiB closes with the call. */
+static void dvq_dep_outcome(struct zcl_frame *fr, const char *opath,
+                            const char *name, long long *attempt,
+                            char *verdict, size_t cap, long long *rc)
 {
-    char *text = (char *)zcl_malloc(DVQ_FILE_CAP, "devagent.queue.dep");
+    struct zcl_frame_mark m;
+    char *text;
     char *save = NULL, *line;
-    if (!text)
+    m = zcl_frame_mark(fr);
+    text = (char *)zcl_frame_alloc(fr, DVQ_FILE_CAP, "devagent.queue.dep");
+    if (!text) {
+        zcl_frame_release_to(fr, m);
         return;
+    }
     if (!dvq_read_file(opath, text, DVQ_FILE_CAP, NULL))
         text[0] = '\0';
     for (line = strtok_r(text, "\n", &save); line;
@@ -2201,7 +2196,7 @@ static void dvq_dep_outcome(const char *opath, const char *name,
         (void)dvq_line_str(line, "verdict", verdict, cap);
         *rc = dvq_line_int(line, "rc", &lrc) ? lrc : -1;
     }
-    free(text);
+    zcl_frame_release_to(fr, m);
 }
 
 /* The live row (queued or running) with the highest attempt for name. */
@@ -2220,15 +2215,15 @@ static long dvq_live_newest(const struct dvq_row *rows, size_t n,
     return best;
 }
 
-static void dvq_dep_eval(const struct dvq_row *rows, size_t n,
-                         const char *opath, const char *dep,
+static void dvq_dep_eval(struct zcl_frame *fr, const struct dvq_row *rows,
+                         size_t n, const char *opath, const char *dep,
                          struct dvq_dep *out)
 {
     long long rc = -1;
     long live = dvq_live_newest(rows, n, dep);
     out->attempt = 0;
     out->verdict[0] = '\0';
-    dvq_dep_outcome(opath, dep, &out->attempt, out->verdict,
+    dvq_dep_outcome(fr, opath, dep, &out->attempt, out->verdict,
                     sizeof(out->verdict), &rc);
     if (live >= 0 && rows[live].attempt >= out->attempt) {
         out->state = strcmp(rows[live].state, "running") == 0 ? "running"
@@ -2250,15 +2245,15 @@ static void dvq_dep_eval(const struct dvq_row *rows, size_t n,
  * passed, and no row with its own name is already running (a ledger
  * written before post refused duplicates can still carry one). On false,
  * *ref names what holds it and dep says in what state. */
-static bool dvq_row_gate(const struct dvq_row *rows, size_t n, size_t i,
-                         const char *opath, struct dvq_dep *dep,
-                         const char **ref)
+static bool dvq_row_gate(struct zcl_frame *fr, const struct dvq_row *rows,
+                         size_t n, size_t i, const char *opath,
+                         struct dvq_dep *dep, const char **ref)
 {
     const struct dvq_row *r = &rows[i];
     long run;
     *ref = NULL;
     if (r->depends_on[0]) {
-        dvq_dep_eval(rows, n, opath, r->depends_on, dep);
+        dvq_dep_eval(fr, rows, n, opath, r->depends_on, dep);
         if (strcmp(dep->state, "passed") != 0) {
             *ref = r->depends_on;
             return false;
@@ -2278,8 +2273,8 @@ static bool dvq_row_gate(const struct dvq_row *rows, size_t n, size_t i,
  * lowest (priority, seq) that clears dvq_row_gate. With
  * skip_done, a row whose own name already completed is passed over and
  * named in done_name. Returns the row index, or -1 when nothing is READY. */
-static long dvq_pick_ready(const struct dvq_row *rows, size_t n,
-                           const char *opath, bool skip_done,
+static long dvq_pick_ready(struct zcl_frame *fr, const struct dvq_row *rows,
+                           size_t n, const char *opath, bool skip_done,
                            char *done_name)
 {
     long best = -1;
@@ -2293,13 +2288,13 @@ static long dvq_pick_ready(const struct dvq_row *rows, size_t n,
                           (r->priority == rows[best].priority &&
                            r->seq > rows[best].seq)))
             continue;
-        if (skip_done && dvq_name_completed(opath, r->name)) {
+        if (skip_done && dvq_name_completed(fr, opath, r->name)) {
             (void)snprintf(done_name, 80, "%s", r->name);
             continue;
         }
         /* Dependency met on its current attempt, and a name already
          * running is never handed out twice. */
-        if (!dvq_row_gate(rows, n, i, opath, &dep, &ref))
+        if (!dvq_row_gate(fr, rows, n, i, opath, &dep, &ref))
             continue;
         best = (long)i;
     }
@@ -2501,7 +2496,7 @@ static int dvq_claim_take(const struct dvq_dirs *d, const char *qpath,
                  "cannot take the queue lock", qpath);
         return -1;
     }
-    if (!dvq_load_rows(qpath, &rows, &nrows)) {
+    if (!dvq_load_rows(&reply->scratch, qpath, &rows, &nrows)) {
         dvq_unlock(lock);
         dvq_fail(reply, "QUEUE_READ_FAILED", "claim",
                  "cannot read the queue file", qpath);
@@ -2510,14 +2505,12 @@ static int dvq_claim_take(const struct dvq_dirs *d, const char *qpath,
     {
         int parked = dvq_park_waiting(d->queue, rows, nrows);
         if (parked < 0) {
-            free(rows);
             dvq_unlock(lock);
             dvq_fail(reply, "QUEUE_WRITE_FAILED", "claim",
                      "cannot persist an external wait", qpath);
             return -1;
         }
         if (parked > 0 && !dvq_rewrite_rows(d->queue, qpath, rows, nrows)) {
-            free(rows);
             dvq_unlock(lock);
             dvq_fail(reply, "QUEUE_WRITE_FAILED", "claim",
                      "cannot record WAITING_EXTERNAL", qpath);
@@ -2525,14 +2518,14 @@ static int dvq_claim_take(const struct dvq_dirs *d, const char *qpath,
         }
     }
     {
-        long at = dvq_pick_ready(rows, nrows, opath, true, done_name);
+        long at = dvq_pick_ready(&reply->scratch, rows, nrows, opath, true,
+                                 done_name);
         if (at >= 0) {
             *pick = rows[at];
             have_pick = true;
         }
     }
     if (!have_pick) {
-        free(rows);
         dvq_unlock(lock);
         if (done_name[0]) {
             dvq_fail(reply, "CLAIM_COMPLETED", "claim",
@@ -2559,7 +2552,6 @@ static int dvq_claim_take(const struct dvq_dirs *d, const char *qpath,
         }
     }
     rc = dvq_rewrite_rows(d->queue, qpath, rows, nrows) ? 1 : -1;
-    free(rows);
     dvq_unlock(lock);
     if (rc < 0) {
         dvq_fail(reply, "QUEUE_WRITE_FAILED", "claim",
@@ -2605,7 +2597,7 @@ static void dvq_claim(const struct zcl_command_request *req,
     /* The row is durable now; everything below can fail back to queued. */
     if (snprintf(rundir, sizeof(rundir), "%s/%s/a%lld", d.engine,
                  pick.name, pick.attempt) >= (int)sizeof(rundir)) {
-        dvq_unmark(d.queue, qpath, pick.seq);
+        dvq_unmark(&reply->scratch, d.queue, qpath, pick.seq);
         dvq_fail(reply, "DISPATCH_FAILED", "claim",
                  "the run path does not fit its buffer",
                  "platform_state_root too long");
@@ -2613,7 +2605,7 @@ static void dvq_claim(const struct zcl_command_request *req,
     }
     dvq_now_iso(ts);
     if (!dvq_claim_write(rundir, &pick, worker, session, model, ts)) {
-        dvq_unmark(d.queue, qpath, pick.seq);
+        dvq_unmark(&reply->scratch, d.queue, qpath, pick.seq);
         dvq_fail(reply, "STATE_DIR_FAILED", "claim",
                  "cannot persist the claim identity", rundir);
         return;
@@ -2754,7 +2746,7 @@ static void dvq_reprioritize(const struct zcl_command_request *req,
             "cannot take the queue lock", qpath);
         return;
     }
-    if (!dvq_load_rows(qpath, &rows, &nrows)) {
+    if (!dvq_load_rows(&reply->scratch, qpath, &rows, &nrows)) {
         code = "QUEUE_READ_FAILED";
         message = "cannot read the queue file";
         evidence = qpath;
@@ -2774,7 +2766,6 @@ static void dvq_reprioritize(const struct zcl_command_request *req,
             goto fail;
         }
     }
-    free(rows);
     dvq_unlock(lock);
     (void)json_push_kv_str(&reply->data, "leaf", DVQ_PRIORITY_LEAF);
     (void)json_push_kv_str(&reply->data, "state", "queued");
@@ -2788,7 +2779,6 @@ static void dvq_reprioritize(const struct zcl_command_request *req,
     reply->exit_code = 0;
     return;
 fail:
-    free(rows);
     dvq_unlock(lock);
     zcl_dlr_fail(reply, DVQ_PRIORITY_LEAF, code, "reprioritize", message, evidence);
 }
@@ -2808,11 +2798,14 @@ static bool dvq_cancel_terminate(const struct zcl_command_request *req)
     return v && v->type == JSON_BOOL && json_get_bool(v);
 }
 
+/* Drop the cancelled rows from rows in place: the kept rows are the first
+ * *nkept. Each kept row moves at most once, to an index never past the
+ * row being read, so no row is read after it has been overwritten. */
 static void dvq_cancel_filter(struct dvq_row *rows, size_t nrows,
                               const char *name, long long seq,
                               long long attempt, bool exact, bool terminate,
-                              struct dvq_row *kept, size_t *nkept,
-                              size_t *dropped, size_t *terminated, bool *live)
+                              size_t *nkept, size_t *dropped,
+                              size_t *terminated, bool *live)
 {
     size_t i;
     *nkept = 0;
@@ -2836,7 +2829,9 @@ static void dvq_cancel_filter(struct dvq_row *rows, size_t nrows,
             }
             *live = true;
         }
-        kept[(*nkept)++] = rows[i];
+        if (*nkept != i)
+            rows[*nkept] = rows[i];
+        (*nkept)++;
     }
 }
 
@@ -2844,11 +2839,11 @@ static void dvq_cancel_locked(const struct dvq_dirs *d, const char *qpath,
     const char *leaf, struct zcl_command_reply *reply, const char *name, long long seq,
     long long attempt, bool exact, bool terminate, int lock)
 {
-    struct dvq_row *rows = NULL, *kept = NULL;
+    struct dvq_row *rows = NULL;
     size_t nrows = 0, nkept = 0, dropped = 0, terminated = 0, at = 0;
     bool live = false;
     const char *code = NULL, *message = NULL, *evidence = NULL;
-    if (!dvq_load_rows(qpath, &rows, &nrows)) {
+    if (!dvq_load_rows(&reply->scratch, qpath, &rows, &nrows)) {
         dvq_unlock(lock);
         zcl_dlr_fail(reply, leaf, "QUEUE_READ_FAILED", "cancel",
                      "cannot read the queue file", qpath);
@@ -2856,34 +2851,19 @@ static void dvq_cancel_locked(const struct dvq_dirs *d, const char *qpath,
     }
     if (exact && !dvq_exact_select(rows, nrows, name, seq, attempt, &at,
         &code, &message, &evidence, qpath, true)) {
-        free(rows);
         dvq_unlock(lock);
         zcl_dlr_fail(reply, leaf, code, "cancel", message, evidence);
         return;
     }
-    if (nrows > 0) {
-        kept = zcl_malloc(nrows * sizeof(*kept), "devagent.queue.cancel");
-        if (!kept) {
-            free(rows);
-            dvq_unlock(lock);
-            zcl_dlr_fail(reply, leaf, "QUEUE_WRITE_FAILED", "cancel",
-                         "cannot stage the kept rows", qpath);
-            return;
-        }
-    }
     dvq_cancel_filter(rows, nrows, name, seq, attempt, exact, terminate,
-                      kept, &nkept, &dropped, &terminated, &live);
+                      &nkept, &dropped, &terminated, &live);
     if (dropped > 0 &&
-        !dvq_rewrite_rows(d->queue, qpath, kept, nkept)) {
-        free(rows);
-        free(kept);
+        !dvq_rewrite_rows(d->queue, qpath, rows, nkept)) {
         dvq_unlock(lock);
         zcl_dlr_fail(reply, leaf, "QUEUE_WRITE_FAILED", "cancel",
                      "cannot rewrite the queue file", qpath);
         return;
     }
-    free(rows);
-    free(kept);
     dvq_unlock(lock);
     if (dropped > 0) {
         (void)json_push_kv_str(&reply->data, "leaf", leaf);
@@ -3025,7 +3005,7 @@ static void dvq_emit_no_worktree(struct zcl_command_reply *reply,
 {
     struct dvq_pool_census census;
     const char *why;
-    dvq_pool_take(poolpath, &census);
+    dvq_pool_take(&reply->scratch, poolpath, &census);
     why = census.reason;
     (void)json_push_kv_str(&reply->data, "leaf", DVQ_LEAF);
     (void)json_push_kv_str(&reply->data, "state", "no_free_worktree");
@@ -3100,21 +3080,18 @@ static int dvq_unit_env_args(const char **sargv, int m, const char *zbenv,
 }
 
 /* The one refusal point of a pick before any state change: no free worktree,
- * or a unit PATH too long to pass. Each refusal replies here, frees the rows,
- * releases the queue lock, and leaves the row queued. Returns false after
- * replying. */
+ * or a unit PATH too long to pass. Each refusal replies here, releases the
+ * queue lock, and leaves the row queued. Returns false after replying. */
 static bool dvq_next_ready(struct zcl_command_reply *reply, int lock,
-                           struct dvq_row *rows, const char *poolpath,
-                           bool have_wt, int wtfd, char *psetenv, size_t pcap)
+                           const char *poolpath, bool have_wt, int wtfd,
+                           char *psetenv, size_t pcap)
 {
     if (!have_wt) {
-        free(rows);
         dvq_unlock(lock);
         dvq_emit_no_worktree(reply, poolpath);
         return false;
     }
     if (!dvq_unit_path(psetenv, pcap)) {
-        free(rows);
         dvq_unlock(lock);
         dvq_close_wt(wtfd);
         dvq_fail(reply, "QUEUE_PATH_TOO_LONG", "select",
@@ -3155,7 +3132,7 @@ static bool dvq_next_lock_rows(struct zcl_command_reply *reply,
                  "cannot take the queue lock", qpath);
         return false;
     }
-    if (!dvq_load_rows(qpath, rows, nrows)) {
+    if (!dvq_load_rows(&reply->scratch, qpath, rows, nrows)) {
         dvq_unlock(*lock);
         dvq_fail(reply, "QUEUE_READ_FAILED", "select",
                  "cannot read the queue file", qpath);
@@ -3164,7 +3141,7 @@ static bool dvq_next_lock_rows(struct zcl_command_reply *reply,
     return true;
 }
 
-static bool dvq_next_select_row(const struct dvq_dirs *d,
+static bool dvq_next_select_row(struct zcl_frame *fr, const struct dvq_dirs *d,
                                 const struct dvq_row *rows, size_t nrows,
                                 struct dvq_row *pick)
 {
@@ -3172,22 +3149,27 @@ static bool dvq_next_select_row(const struct dvq_dirs *d,
     long at = -1;
     if (snprintf(opath, sizeof(opath), "%s/outcomes.jsonl", d->queue) <
         (int)sizeof(opath))
-        at = dvq_pick_ready(rows, nrows, opath, false, unused);
+        at = dvq_pick_ready(fr, rows, nrows, opath, false, unused);
     if (at < 0)
         return false;
     *pick = rows[at];
     return true;
 }
 
+/* The first warm pool entry that takes a lock, copied into wt. The pool
+ * text is scratch the function owns: the scope closes before it returns. */
 static bool dvq_next_pick_worktree(struct zcl_command_reply *reply,
-                                   struct dvq_row *rows, int lock,
-                                   const char *poolpath, char *wt,
+                                   int lock, const char *poolpath, char *wt,
                                    size_t wtcap, int *wtfd)
 {
-    char *text = (char *)zcl_malloc(DVQ_POOL_CAP, "devagent.queue.pool");
+    struct zcl_frame_mark m;
+    char *text;
     char *save = NULL, *line;
+    m = zcl_frame_mark(&reply->scratch);
+    text = (char *)zcl_frame_alloc(&reply->scratch, DVQ_POOL_CAP,
+                                   "devagent.queue.pool");
     if (!text) {
-        free(rows);
+        zcl_frame_release_to(&reply->scratch, m);
         dvq_close_wt(*wtfd);
         dvq_unlock(lock);
         dvq_fail(reply, "QUEUE_READ_FAILED", "select",
@@ -3209,7 +3191,7 @@ static bool dvq_next_pick_worktree(struct zcl_command_reply *reply,
             }
         }
     }
-    free(text);
+    zcl_frame_release_to(&reply->scratch, m);
     return true;
 }
 
@@ -3258,7 +3240,6 @@ static bool dvq_next_persist_running(struct zcl_command_reply *reply,
                                      int lock, int wtfd)
 {
     if (!dvq_rewrite_rows(queue, qpath, rows, nrows)) {
-        free(rows);
         dvq_close_wt(wtfd);
         dvq_unlock(lock);
         dvq_fail(reply, "QUEUE_WRITE_FAILED", "dispatch",
@@ -3268,13 +3249,16 @@ static bool dvq_next_persist_running(struct zcl_command_reply *reply,
     return true;
 }
 
+/* Stage the run and write its task file. The task text is scratch the
+ * function owns: the scope closes before it returns. */
 static bool dvq_next_stage_run(struct zcl_command_reply *reply,
                                const struct dvq_dirs *d, const char *qpath,
                                const struct dvq_row *pick, const char *wt,
                                const char *st, const char *taskpath,
                                int wtfd)
 {
-    char *task = NULL;
+    struct zcl_frame_mark m;
+    char *task;
     size_t task_used = 0;
     {
         char namedir[4096 + 80];
@@ -3282,31 +3266,35 @@ static bool dvq_next_stage_run(struct zcl_command_reply *reply,
                        pick->name);
         if (!dvq_mkdir_one(namedir) || !dvq_mkdir_one(st)) {
             dvq_close_wt(wtfd);
-            dvq_unmark(d->queue, qpath, pick->seq);
+            dvq_unmark(&reply->scratch, d->queue, qpath, pick->seq);
             dvq_fail(reply, "STATE_DIR_FAILED", "dispatch",
                      "cannot create the run state dir", st);
             return false;
         }
     }
-    task = (char *)zcl_malloc(DVQ_TASK_CAP, "devagent.queue.task");
+    m = zcl_frame_mark(&reply->scratch);
+    task = (char *)zcl_frame_alloc(&reply->scratch, DVQ_TASK_CAP,
+                                   "devagent.queue.task");
     if (!task) {
+        zcl_frame_release_to(&reply->scratch, m);
         dvq_close_wt(wtfd);
-        dvq_unmark(d->queue, qpath, pick->seq);
+        dvq_unmark(&reply->scratch, d->queue, qpath, pick->seq);
         dvq_fail(reply, "DISPATCH_FAILED", "dispatch",
-                 "cannot allocate the task buffer", "malloc failed");
+                 "cannot allocate the task buffer",
+                 "the reply's scratch could not grow");
         return false;
     }
-    if (!dvq_compose_task(pick, wt, st, d->engine, task, DVQ_TASK_CAP,
-                          &task_used) ||
+    if (!dvq_compose_task(&reply->scratch, pick, wt, st, d->engine, task,
+                          DVQ_TASK_CAP, &task_used) ||
         !dvq_write_file(taskpath, task, task_used)) {
-        free(task);
+        zcl_frame_release_to(&reply->scratch, m);
         dvq_close_wt(wtfd);
-        dvq_unmark(d->queue, qpath, pick->seq);
+        dvq_unmark(&reply->scratch, d->queue, qpath, pick->seq);
         dvq_fail(reply, "DISPATCH_FAILED", "dispatch",
                  "cannot compose the task file", taskpath);
         return false;
     }
-    free(task);
+    zcl_frame_release_to(&reply->scratch, m);
     return true;
 }
 
@@ -3318,7 +3306,7 @@ static bool dvq_next_find_harness(struct zcl_command_reply *reply,
     if (dvq_find_harness(harness, cap))
         return true;
     dvq_close_wt(wtfd);
-    dvq_unmark(d->queue, qpath, pick->seq);
+    dvq_unmark(&reply->scratch, d->queue, qpath, pick->seq);
     dvq_fail(reply, "DISPATCH_NO_HARNESS", "dispatch",
              "z23-engine-unit is not on PATH and "
              "ZCL_ENGINE_UNIT_BIN is unset",
@@ -3483,6 +3471,7 @@ static void dvq_next(const struct zcl_command_request *req,
     int lock = -1, wtfd = -1;
     struct zcl_result zr;
     bool doc;
+    struct zcl_frame_mark rows_scope;
     (void)req;
 #if defined(_WIN32)
     dvq_fail(reply, "NEXT_WINDOWS_UNAVAILABLE", "select",
@@ -3493,11 +3482,15 @@ static void dvq_next(const struct zcl_command_request *req,
     if (!dvq_next_open_queue(reply, &d, qpath, sizeof(qpath), poolpath,
                              sizeof(poolpath)))
         return;
+    /* The queue snapshot is scoped: it is handed back once the row is
+     * durable, so the steps below, which may read the whole queue again
+     * to roll a launch back, take its memory. A refusal before then
+     * returns from the handler, and the kernel collects the frame. */
+    rows_scope = zcl_frame_mark(&reply->scratch);
     if (!dvq_next_lock_rows(reply, &d, qpath, &lock, &rows, &nrows))
         return;
-    have_pick = dvq_next_select_row(&d, rows, nrows, &pick);
+    have_pick = dvq_next_select_row(&reply->scratch, &d, rows, nrows, &pick);
     if (!have_pick) {
-        free(rows);
         dvq_unlock(lock);
         (void)json_push_kv_str(&reply->data, "leaf", DVQ_LEAF);
         (void)json_push_kv_str(&reply->data, "state", "empty");
@@ -3508,10 +3501,9 @@ static void dvq_next(const struct zcl_command_request *req,
     /* READY row held under the lock; now find it a free warm
      * worktree. Every probe below is a non-blocking local file op. */
     wt[0] = '\0';
-    if (!dvq_next_pick_worktree(reply, rows, lock, poolpath, wt, sizeof(wt),
-                                &wtfd))
+    if (!dvq_next_pick_worktree(reply, lock, poolpath, wt, sizeof(wt), &wtfd))
         return;
-    if (!dvq_next_ready(reply, lock, rows, poolpath, wt[0] != '\0', wtfd,
+    if (!dvq_next_ready(reply, lock, poolpath, wt[0] != '\0', wtfd,
                         psetenv, sizeof(psetenv)))
         return;
     /* Mark running before releasing the lock; the worktree fd stays open
@@ -3523,7 +3515,7 @@ static void dvq_next(const struct zcl_command_request *req,
     if (!dvq_next_persist_running(reply, d.queue, qpath, rows, nrows, lock,
                                   wtfd))
         return;
-    free(rows);
+    zcl_frame_release_to(&reply->scratch, rows_scope);
     rows = NULL;
     dvq_unlock(lock);
     /* The row is durable now; everything below can fail back to queued. */
@@ -3536,7 +3528,7 @@ static void dvq_next(const struct zcl_command_request *req,
         snprintf(lockpath, sizeof(lockpath), "%s/.eu-lock", wt) >=
             (int)sizeof(lockpath)) {
         dvq_close_wt(wtfd);
-        dvq_unmark(d.queue, qpath, pick.seq);
+        dvq_unmark(&reply->scratch, d.queue, qpath, pick.seq);
         dvq_fail(reply, "DISPATCH_FAILED", "dispatch",
                  "the run paths do not fit their buffers",
                  "platform_state_root too long");
@@ -3553,7 +3545,7 @@ static void dvq_next(const struct zcl_command_request *req,
     zr = dvq_next_spawn(hargv, have_zbin, zbenv, unit, wt, runout, lockpath,
                         psetenv, &wtfd);
     if (!zr.ok) {
-        dvq_unmark(d.queue, qpath, pick.seq);
+        dvq_unmark(&reply->scratch, d.queue, qpath, pick.seq);
         dvq_fail(reply, "DISPATCH_FAILED", "dispatch",
                  "the detached launch failed before handoff",
                  zr.message[0] ? zr.message : harness);
@@ -3572,33 +3564,37 @@ static void dvq_next(const struct zcl_command_request *req,
 /* ── reap ──────────────────────────────────────────────────────────────── */
 
 /* The run's numeric result: a trailing ^rc=N line (the interim shell's own
- * mark) or the harness's own trailing ^exit N line; -1 when neither fired. */
-static long long dvq_runout_rc(const char *text)
+ * mark) or the harness's own trailing ^exit N line; -1 when neither fired.
+ * The copy strtok_r walks is scratch the call owns: its scope closes
+ * before it returns. */
+static long long dvq_runout_rc(struct zcl_frame *fr, const char *text)
 {
     long long rc = -1, n;
     char *save = NULL, *line;
+    struct zcl_frame_mark m;
     char *copy;
     size_t len;
     if (!text)
         return -1;
     len = strlen(text) + 1;
-    copy = (char *)zcl_malloc(len, "devagent.queue.runout");
-    if (!copy)
-        return -1;
-    memcpy(copy, text, len);
-    for (line = strtok_r(copy, "\n", &save); line;
-         line = strtok_r(NULL, "\n", &save)) {
-        char *end = NULL;
-        if (strncmp(line, "rc=", 3) == 0)
-            n = strtoll(line + 3, &end, 10);
-        else if (strncmp(line, "exit ", 5) == 0)
-            n = strtoll(line + 5, &end, 10);
-        else
-            continue;
-        if (end && end != line + 3 && n >= 0)
-            rc = n;
+    m = zcl_frame_mark(fr);
+    copy = (char *)zcl_frame_alloc(fr, len, "devagent.queue.runout");
+    if (copy) {
+        memcpy(copy, text, len);
+        for (line = strtok_r(copy, "\n", &save); line;
+             line = strtok_r(NULL, "\n", &save)) {
+            char *end = NULL;
+            if (strncmp(line, "rc=", 3) == 0)
+                n = strtoll(line + 3, &end, 10);
+            else if (strncmp(line, "exit ", 5) == 0)
+                n = strtoll(line + 5, &end, 10);
+            else
+                continue;
+            if (end && end != line + 3 && n >= 0)
+                rc = n;
+        }
     }
-    free(copy);
+    zcl_frame_release_to(fr, m);
     return rc;
 }
 
@@ -4136,6 +4132,7 @@ static bool dvq_rows_encodable(const struct dvq_row *rows, size_t n)
 
 struct dvq_reap_scan {
     struct dvq_dirs dirs;
+    struct zcl_frame *fr; /* the reply's scratch: rows, the file buffers */
     struct dvq_row *rows;
     size_t nrows, caprows;
     char qpath[4096 + 32], opath[4096 + 32], stampp[4096 + 32];
@@ -4197,7 +4194,7 @@ static bool dvq_reap_append(struct dvq_reap_scan *s,
 static void dvq_reap_retry(struct dvq_reap_scan *s,
                            const struct dvq_row *r)
 {
-    /* Copy before realloc: r points into rows and can dangle after growth. */
+    /* Copy before growth: r points into rows and can dangle after it. */
     struct dvq_row back = *r;
     char line[DVQ_LINE_CAP], nts[64];
     struct dvq_row *grow;
@@ -4205,8 +4202,9 @@ static void dvq_reap_retry(struct dvq_reap_scan *s,
         size_t ncap = s->caprows == 0 ? 16 : s->caprows * 2;
         if (ncap > 65536)
             return;
-        grow = (struct dvq_row *)zcl_realloc(
-            s->rows, ncap * sizeof(*s->rows), "devagent.queue.rows");
+        grow = (struct dvq_row *)zcl_frame_grow(
+            s->fr, s->rows, s->nrows * sizeof(*s->rows),
+            ncap * sizeof(*s->rows), "devagent.queue.rows");
         if (!grow)
             return;
         s->rows = grow;
@@ -4230,10 +4228,13 @@ static void dvq_reap_retry(struct dvq_reap_scan *s,
     }
 }
 
+/* Record one finished run. *retry says the row earns a queued retry; the
+ * caller appends it, because that grows rows, which lives as long as the
+ * scan and so cannot be allocated inside the run's scope. */
 static bool dvq_reap_record(struct dvq_reap_scan *s, struct dvq_row *r,
                             struct dvq_reap_result *x, bool have_receipt,
                             const char *seen, const char *runtext,
-                            size_t runlen)
+                            size_t runlen, bool *retry)
 {
     char now[32];
     if (have_receipt) {
@@ -4255,16 +4256,18 @@ static bool dvq_reap_record(struct dvq_reap_scan *s, struct dvq_row *r,
     /* Mark seen before retrying, so a retry never double-records. */
     (void)snprintf(now, sizeof(now), "%lld", (long long)platform_time_wall_unix());
     (void)dvq_write_file(seen, now, strlen(now));
-    if (runlen > 0 && dvq_rate_limited(runtext) &&
-        r->attempt < 3) {
-        dvq_reap_retry(s, r);
-    }
+    *retry = runlen > 0 && dvq_rate_limited(runtext) && r->attempt < 3;
     return true;
 }
 
-/* Read and record one completed run; unfinished or already-seen runs skip. */
-static bool dvq_reap_run(struct dvq_reap_scan *s, size_t i)
+/* Read and record one completed run; unfinished or already-seen runs skip.
+ * The run's output is read into scratch the call owns: the scope closes
+ * before it returns, so a beat over any number of finished runs holds one
+ * 1 MiB buffer, not one per run. Only values leave the scope: *retry is
+ * the caller's to act on once the scope has closed. */
+static bool dvq_reap_run(struct dvq_reap_scan *s, size_t i, bool *retry)
 {
+    struct zcl_frame_mark m;
     struct dvq_row *r = &s->rows[i];
     char dir[4096 + 128], receipt[4096 + 160], runout[4096 + 160];
     char seen[4096 + 160];
@@ -4274,6 +4277,7 @@ static bool dvq_reap_run(struct dvq_reap_scan *s, size_t i)
     bool have_receipt, ok = true;
     struct dvq_reap_result x = {.rc = -1,
         .timing = {.seq = r->seq, .started_unix = r->started}};
+    *retry = false;
     dvq_usage_unknown(&x.usage);
     (void)snprintf(x.timing.queued_ts, sizeof(x.timing.queued_ts), "%s", r->ts);
     if (snprintf(dir, sizeof(dir), "%s/%s/a%lld", s->dirs.engine, r->name,
@@ -4292,16 +4296,21 @@ static bool dvq_reap_run(struct dvq_reap_scan *s, size_t i)
     /* >= includes a receipt written in the stamp's second. .seen excludes
      * already-recorded receipts, so this cannot double-record a run. */
     have_receipt = dvq_receipt_since(receipt, s->stamp);
-    runtext = (char *)zcl_malloc(DVQ_FILE_CAP, "devagent.queue.runout");
-    if (!runtext)
+    m = zcl_frame_mark(s->fr);
+    runtext = (char *)zcl_frame_alloc(s->fr, DVQ_FILE_CAP,
+                                      "devagent.queue.runout");
+    if (!runtext) {
+        zcl_frame_release_to(s->fr, m);
         return true;
+    }
     if (dvq_read_file(runout, runtext, DVQ_FILE_CAP, &runlen))
-        x.rc = dvq_runout_rc(runtext);
+        x.rc = dvq_runout_rc(s->fr, runtext);
     else
         runlen = 0;
     if (have_receipt || x.rc >= 0)
-        ok = dvq_reap_record(s, r, &x, have_receipt, seen, runtext, runlen);
-    free(runtext);
+        ok = dvq_reap_record(s, r, &x, have_receipt, seen, runtext, runlen,
+                             retry);
+    zcl_frame_release_to(s->fr, m);
     return ok;
 }
 
@@ -4333,10 +4342,17 @@ static bool dvq_reap_rows(struct dvq_reap_scan *s)
             s->maxseq = s->rows[i].seq;
     }
     for (size_t i = 0; i < s->nrows; i++) {
+        bool retry;
         if (strcmp(s->rows[i].state, "running") != 0)
             continue;
-        if (!dvq_reap_run(s, i))
+        /* The run's scope closes inside dvq_reap_run. The retry grows
+         * rows, which lives as long as the scan, so it is appended here,
+         * outside that scope: nothing allocated inside a scope may
+         * outlive it. */
+        if (!dvq_reap_run(s, i, &retry))
             return false;
+        if (retry)
+            dvq_reap_retry(s, &s->rows[i]);
     }
     /* Drop seen running rows; queued retries survive. */
     for (size_t i = 0; i < s->nrows; i++) {
@@ -4360,6 +4376,7 @@ static void dvq_reap(const struct zcl_command_request *req,
     int lock;
     bool ok;
     (void)req;
+    s.fr = &reply->scratch;
     if (!dvq_dirs_resolve(&s.dirs, true)) {
         dvq_fail(reply, "STATE_DIR_FAILED", "reap",
                  "cannot resolve the owner-private state root",
@@ -4385,7 +4402,7 @@ static void dvq_reap(const struct zcl_command_request *req,
                  "cannot take the queue lock", s.qpath);
         return;
     }
-    if (!dvq_load_rows(s.qpath, &s.rows, &s.nrows)) {
+    if (!dvq_load_rows(s.fr, s.qpath, &s.rows, &s.nrows)) {
         dvq_unlock(lock);
         dvq_fail(reply, "QUEUE_READ_FAILED", "reap",
                  "cannot read the queue file", s.qpath);
@@ -4405,7 +4422,6 @@ static void dvq_reap(const struct zcl_command_request *req,
         (void)snprintf(now, sizeof(now), "%lld", (long long)platform_time_wall_unix());
         (void)dvq_write_file(s.stampp, now, strlen(now));
     }
-    free(s.rows);
     dvq_unlock(lock);
     if (!ok) {
         json_free(&s.outcomes);
@@ -4548,15 +4564,15 @@ static bool dvq_push_row_metadata(struct json_value *item,
 
 /* One queued row with its READY verdict from the picker's own gates; a
  * READY row counts into *nready. */
-static bool dvq_push_queued(struct json_value *arr, const struct dvq_row *rows,
-                            size_t n, size_t i, const char *opath,
-                            long long *nready)
+static bool dvq_push_queued(struct json_value *arr, struct zcl_frame *fr,
+                            const struct dvq_row *rows, size_t n, size_t i,
+                            const char *opath, long long *nready)
 {
     const struct dvq_row *r = &rows[i];
     struct json_value item, blocker;
     struct dvq_dep dep;
     const char *ref = NULL;
-    bool ready = dvq_row_gate(rows, n, i, opath, &dep, &ref);
+    bool ready = dvq_row_gate(fr, rows, n, i, opath, &dep, &ref);
     bool ok;
     *nready += ready ? 1 : 0;
     dvq_blocker_json(&blocker, ref, &dep);
@@ -4582,14 +4598,15 @@ static bool dvq_push_queued(struct json_value *arr, const struct dvq_row *rows,
 /* The human line for one queued row: READY rows plain, held rows say
  * which ref holds them — blocked by a terminal or absent ref, waiting on
  * a pending one. Returns snprintf's count. */
-static int dvq_screen_queued(char *out, size_t cap, const struct dvq_row *rows,
-                             size_t n, size_t i, const char *opath)
+static int dvq_screen_queued(struct zcl_frame *fr, char *out, size_t cap,
+                             const struct dvq_row *rows, size_t n, size_t i,
+                             const char *opath)
 {
     const struct dvq_row *r = &rows[i];
     struct dvq_dep dep;
     const char *ref = NULL;
     bool pending;
-    if (dvq_row_gate(rows, n, i, opath, &dep, &ref))
+    if (dvq_row_gate(fr, rows, n, i, opath, &dep, &ref))
         return snprintf(out, cap, "  #%lld queued  %-12s %-13s a%-3lld\n", r->seq,
                         r->name, dvq_engine_label(r), r->attempt);
     if (dep.attempt <= 0)
@@ -4670,9 +4687,9 @@ static bool dvq_push_running(struct json_value *arr, const struct dvq_row *r,
 /* A warm entry whose NB lock holds right now counts as free. The probe
  * never holds the lock past this call. */
 /* One status screen row. 0 means this state is not shown. */
-static int dvq_screen_row(char *out, size_t cap, const struct dvq_row *rows,
-                          size_t nrows, size_t i, const char *opath,
-                          long long now)
+static int dvq_screen_row(struct zcl_frame *fr, char *out, size_t cap,
+                          const struct dvq_row *rows, size_t nrows, size_t i,
+                          const char *opath, long long now)
 {
     const struct dvq_row *r = &rows[i];
     long long age;
@@ -4691,12 +4708,12 @@ static int dvq_screen_row(char *out, size_t cap, const struct dvq_row *rows,
         return snprintf(out, cap, "  #%lld WAITING_EXTERNAL %-12s %-13s a%-3lld %s\n",
                         r->seq, r->name, dvq_engine_label(r), r->attempt, r->depends_on);
     if (strcmp(r->state, "queued") == 0)
-        return dvq_screen_queued(out, cap, rows, nrows, i, opath);
+        return dvq_screen_queued(fr, out, cap, rows, nrows, i, opath);
     return 0;
 }
 
 /* Human screen. False only when the header itself does not fit. */
-static bool dvq_status_screen(char *screen, size_t cap,
+static bool dvq_status_screen(struct zcl_frame *fr, char *screen, size_t cap,
                               const struct dvq_row *rows, size_t nrows,
                               const char *opath, long long queued_ready,
                               size_t nqueued, size_t nrunning,
@@ -4721,7 +4738,7 @@ static bool dvq_status_screen(char *screen, size_t cap,
                 used += (size_t)w;
             break;
         }
-        w = dvq_screen_row(screen + used, cap - used, rows, nrows, i, opath,
+        w = dvq_screen_row(fr, screen + used, cap - used, rows, nrows, i, opath,
                            now);
         if (w < 0 || (size_t)w >= cap - used)
             break;
@@ -4778,7 +4795,8 @@ static bool dvq_status_want_json(const struct zcl_command_request *req)
     return false;
 }
 
-static bool dvq_status_push_rows(const struct dvq_row *rows, size_t nrows,
+static bool dvq_status_push_rows(struct zcl_frame *fr,
+                                 const struct dvq_row *rows, size_t nrows,
                                  const char *opath, long long now,
                                  const char *engine, struct json_value *queued,
                                  struct json_value *running,
@@ -4786,7 +4804,8 @@ static bool dvq_status_push_rows(const struct dvq_row *rows, size_t nrows,
 {
     for (size_t i = 0; i < nrows; i++) {
         if (strcmp(rows[i].state, "queued") == 0) {
-            if (!dvq_push_queued(queued, rows, nrows, i, opath, queued_ready))
+            if (!dvq_push_queued(queued, fr, rows, nrows, i, opath,
+                                 queued_ready))
                 return false;
         } else if (strcmp(rows[i].state, "running") == 0) {
             if (!dvq_push_running(running, &rows[i], now, engine))
@@ -4796,12 +4815,20 @@ static bool dvq_status_push_rows(const struct dvq_row *rows, size_t nrows,
     return true;
 }
 
-static bool dvq_status_push_outcomes(const char *opath,
+/* Last 10 outcome rows into the outcomes array. The outcomes file is read
+ * into scratch the function owns: the scope closes before it returns. */
+static bool dvq_status_push_outcomes(struct zcl_frame *fr,
+                                     const char *opath,
                                      struct json_value *outcomes)
 {
-    char *text = (char *)zcl_malloc(DVQ_FILE_CAP, "devagent.queue.outcomes");
-    if (!text)
+    struct zcl_frame_mark m;
+    char *text;
+    m = zcl_frame_mark(fr);
+    text = (char *)zcl_frame_alloc(fr, DVQ_FILE_CAP, "devagent.queue.outcomes");
+    if (!text) {
+        zcl_frame_release_to(fr, m);
         return false;
+    }
     if (dvq_read_file(opath, text, DVQ_FILE_CAP, NULL)) {
         struct {
             char name[80];
@@ -4862,7 +4889,7 @@ static bool dvq_status_push_outcomes(const char *opath,
                 break;
         }
     }
-    free(text);
+    zcl_frame_release_to(fr, m);
     return true;
 }
 
@@ -4897,7 +4924,7 @@ static void dvq_status(const struct zcl_command_request *req,
                  "platform_state_root too long");
         return;
     }
-    if (!dvq_load_rows(qpath, &rows, &nrows)) {
+    if (!dvq_load_rows(&reply->scratch, qpath, &rows, &nrows)) {
         dvq_fail(reply, "QUEUE_READ_FAILED", "status",
                  "cannot read the queue file", qpath);
         return;
@@ -4910,13 +4937,13 @@ static void dvq_status(const struct zcl_command_request *req,
     json_set_array(&outcomes);
     json_init(&pool);
     json_set_object(&pool);
-    if (!dvq_status_push_rows(rows, nrows, opath, now, d.engine, &queued,
-                              &running, &queued_ready))
+    if (!dvq_status_push_rows(&reply->scratch, rows, nrows, opath, now,
+                              d.engine, &queued, &running, &queued_ready))
         goto fail;
     /* Last 10 outcome rows, oldest first. */
-    if (!dvq_status_push_outcomes(opath, &outcomes))
+    if (!dvq_status_push_outcomes(&reply->scratch, opath, &outcomes))
         goto fail;
-    dvq_pool_take(poolpath, &census);
+    dvq_pool_take(&reply->scratch, poolpath, &census);
     /* known FIRST, then every count, which are null — never 0 — when the pool
      * was not measured, so a consumer reading only the numbers cannot mistake
      * "nobody listed a pool here" for "the pool is empty". `blocked` names the
@@ -4925,12 +4952,10 @@ static void dvq_status(const struct zcl_command_request *req,
     if (!dvq_status_pool(&pool, &census))
         goto fail;
     if (!want_json &&
-        !dvq_status_screen(screen, sizeof(screen), rows, nrows, opath,
-                           queued_ready, queued.num_children,
+        !dvq_status_screen(&reply->scratch, screen, sizeof(screen), rows,
+                           nrows, opath, queued_ready, queued.num_children,
                            running.num_children, &census, now))
         goto fail;
-    free(rows);
-    rows = NULL;
     if (!dvq_status_emit(reply, &queued, &running, &outcomes, &pool,
                          queued_ready, want_json, screen))
         goto fail;
@@ -4946,7 +4971,6 @@ fail:
     json_free(&running);
     json_free(&outcomes);
     json_free(&pool);
-    free(rows);
     /* A failed status must not carry the partial projection an encode
      * failure leaves behind, and dvq_fail pushes its own leaf: reset the
      * reply body before the failure envelope. */

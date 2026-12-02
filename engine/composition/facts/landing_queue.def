@@ -121,7 +121,7 @@ ZCL_FACT("landing.queue", "agentq_reap_running_only",
 ZCL_FACT("landing.queue", "agentq_requeue_cap",
          "dev.agent.queue requeues a rate-limited run only while its attempt count is still below 3.",
          "tools/command/native_devagent_queue.c",
-         "r->attempt < 3) {")
+         "dvq_rate_limited(runtext) && r->attempt < 3")
 ZCL_FACT("landing.queue", "event_cond_timedwait",
          "The async event dispatcher blocks on pthread_cond_timedwait with a 1-second deadline, waking on signal or timeout.",
          "engine/modules/event/src/event.c",

@@ -185,7 +185,6 @@ raw-free tools/command/native_devagent_mailprobe.c 2
 raw-free tools/command/native_devagent_muse_executor.c 2
 raw-free tools/command/native_devagent_mutate_command.c 14
 raw-free tools/command/native_devagent_outcomes.c 5
-raw-free tools/command/native_devagent_queue.c 48
 raw-free tools/command/native_devagent_receive.c 2
 raw-free tools/command/native_devagent_reviewscore.c 10
 raw-free tools/command/native_devagent_ticketkey.c 21
@@ -201,7 +200,7 @@ raw-free tools/command/native_fleet_command.c 5
 raw-free tools/command/native_fleet_doctor.c 1
 raw-free tools/command/native_fleet_enrol_command.c 6
 raw-free tools/command/native_fleet_goals_delivery.c 5
-raw-free tools/command/native_fleet_mission_board.c 8
+raw-free tools/command/native_fleet_mission_board.c 7
 raw-free tools/command/native_fleet_objectives_brief.c 7
 raw-free tools/command/native_fleet_objectives_lanes.c 3
 raw-free tools/command/native_fleet_objectives_node.c 3

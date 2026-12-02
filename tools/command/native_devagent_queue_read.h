@@ -7,6 +7,8 @@
 #ifndef ZCL_NATIVE_DEVAGENT_QUEUE_READ_H
 #define ZCL_NATIVE_DEVAGENT_QUEUE_READ_H
 
+#include "base/frame.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -21,10 +23,12 @@ struct zcl_dvq_row_view {
     char state[24];
 };
 
-/* Fills *rows (caller frees; NULL when empty) in file order. A line that
- * does not parse is skipped and counted in *skipped (may be NULL). Returns
- * false only when the queue file exists but cannot be read within budget. */
-bool zcl_devagent_queue_rows_read(struct zcl_dvq_row_view **rows, size_t *n,
+/* Fills *rows from fr, which collects them (NULL when empty), in file order.
+ * A line that does not parse is skipped and counted in *skipped (may be
+ * NULL). Returns false only when the queue file exists but cannot be read
+ * within budget. */
+bool zcl_devagent_queue_rows_read(struct zcl_frame *fr,
+                                  struct zcl_dvq_row_view **rows, size_t *n,
                                   size_t *skipped);
 
 #endif

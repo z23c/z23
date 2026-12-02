@@ -12,6 +12,7 @@
 
 #include "command/native_command.h"
 
+#include "base/frame.h"
 #include "base/safe_alloc.h"
 #include "command/native_dev_land_read.h"
 #include "command/native_devagent_queue_read.h"
@@ -55,6 +56,7 @@ struct mb_col {
 };
 
 struct mb_board {
+    struct zcl_frame *fr; /* the reply's scratch: the queue rows it reads */
     struct mb_col col[MB_COLS];
     long long now, window;
     size_t limit, skipped;
@@ -178,7 +180,9 @@ static void mb_fill_queue(struct mb_board *b)
 {
     struct zcl_dvq_row_view *rows = NULL;
     size_t n = 0, skipped = 0;
-    if (!zcl_devagent_queue_rows_read(&rows, &n, &skipped)) {
+    /* The rows are scratch of the reply's frame: the kernel collects them
+     * when the call returns. */
+    if (!zcl_devagent_queue_rows_read(b->fr, &rows, &n, &skipped)) {
         mb_add(b, MB_BACKLOG, "queue unreadable");
         mb_add(b, MB_BUILDING, "queue unreadable");
         return;
@@ -190,7 +194,6 @@ static void mb_fill_queue(struct mb_board *b)
         else if (strcmp(rows[i].state, "running") == 0)
             mb_card_running(b, &rows[i]);
     }
-    free(rows);
 }
 
 /* ── land columns ──────────────────────────────────────────────────────── */
@@ -636,6 +639,7 @@ void zcl_native_handle_fleet_mission_board(
     b->now = (long long)platform_time_wall_unix();
     b->window = hours * 3600;
     b->limit = (size_t)limit;
+    b->fr = &reply->scratch;
     mb_fill_queue(b);
     mb_fill_land(b);
     mb_fill_steer(b);
