@@ -2880,7 +2880,7 @@ ZCL_COMMAND_DEV_COMMAND(
     "(refuses host), composes fleet.bundle.offer into a signed kind=offer "
     "scope=fleet READY post (root/sha256/size/peer), and reuses an identical "
     "existing bundle+offer on retry after a board-post failure. Fleet "
-    "scope limits who sees the READY post. Eligible package "
+    "scope limits READY readers. Eligible package "
     "swarm peers can fetch a publicly serveable bundle by root. SSH also "
     "returns data.commit and data.bundle_sha256. host/lane/note/remote_cmd/"
     "inbox/remote_checkout use [A-Za-z0-9 ._,:/()+=-]; each remote argument "
