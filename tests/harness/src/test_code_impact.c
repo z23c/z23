@@ -1132,6 +1132,45 @@ static int test_code_guide_long_cost(void)
     return failures;
 }
 
+static int test_code_guide_raw_free_next(void)
+{
+    int failures = 0;
+    TEST("guide names the raw frees a handler file still pins") {
+        char dir[4096];
+        struct zcl_command_reply guide;
+        static const char *const cases[][2] = {
+            { "tools/command/pinned.c",
+              "git grep -n -E '(^|[^A-Za-z0-9_.])free[[:space:]]*\\(' -- tools/command/pinned.c"
+              "  # 3 raw frees pinned (check-hardening-ratchet raw-free: shrink only)" },
+            { "tools/command/clean.c", NULL },
+            { "tools/command/unpinned.c", NULL },
+            { "tools/lint/lintc/gate_hardening_ratchet.c", NULL },
+            { "engine/modules/kernel/src/command_registry.c", NULL },
+        };
+        ASSERT(test_mkdtemp(dir, sizeof dir, "guide_raw_free"));
+        ASSERT(ci_impact_mk_write(dir, "tools/lint/hardening_ratchet_baseline.txt",
+                                  "# generated\nraw-free tools/command/pinned.c 3\n"
+                                  "raw-free tools/command/clean.c 0\n"));
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            cg_guide_paths(dir, cases[i][0], &guide);
+            ASSERT_EQ(guide.exit_code, ZCL_COMMAND_EXIT_OK);
+            const struct json_value *next = json_get(&guide.data, "next");
+            bool found = false;
+            for (size_t j = 0; j < json_size(next); j++) {
+                const char *cmd = json_get_str(json_at(next, j));
+                if (strncmp(cmd, "git grep -n -E", 14) != 0) continue;
+                found = true;
+                if (cases[i][1]) ASSERT_STR_EQ(cmd, cases[i][1]);
+            }
+            ASSERT(found == (cases[i][1] != NULL));
+            zcl_command_reply_free(&guide);
+        }
+        ASSERT_EQ(test_rm_rf_recursive(dir), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 void zcl_code_brief_test_render_fault(const char *label, unsigned nth, unsigned after);
 
 static int test_code_guide_render_fault(void)
@@ -3014,6 +3053,7 @@ int test_code_impact(void)
     failures += test_code_guide_handoff_family();
     failures += test_code_guide_revision_and_failures();
     failures += test_code_guide_long_cost();
+    failures += test_code_guide_raw_free_next();
     failures += test_code_guide_render_fault();
     failures += test_code_guide_render_sweep();
     failures += test_code_guide_lesson_provenance();

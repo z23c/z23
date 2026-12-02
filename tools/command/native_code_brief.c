@@ -1124,6 +1124,56 @@ static void cb_push_next(struct cb_brief *b, const char *fmt, const char *arg)
     b->nnext++;
 }
 
+/* The raw frees pinned for one handler file, read from the ratchet's own
+ * baseline: the one count the gate enforces, so the guide never carries a
+ * second definition of a raw free. 0 when the file has no row (or none). */
+static unsigned cb_raw_free_pinned(const char *root, const char *path)
+{
+    char full[CB_PATH_CAP + 1024], row[CB_PATH_CAP + 32], line[512];
+    if (!root ||
+        snprintf(full, sizeof(full), "%s/tools/lint/hardening_ratchet_baseline.txt",
+                 root) <= 0 ||
+        snprintf(row, sizeof(row), "raw-free %s ", path) <= 0)
+        return 0;
+    FILE *f = fopen(full, "r");
+    if (!f) return 0;
+    unsigned pinned = 0;
+    size_t prefix = strlen(row);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, row, prefix) != 0) continue;
+        pinned = (unsigned)strtoul(line + prefix, NULL, 10);
+        break;
+    }
+    (void)fclose(f);
+    return pinned;
+}
+
+/* A handler file that still pins raw frees gets one command that shows every
+ * site, so an edit there can move a free to the reply frame while the file is
+ * open. The first such requested path only: next is a short list. */
+static void cb_push_raw_free_next(struct cb_brief *b)
+{
+    char quoted[CB_NEXT_CAP], arg[CB_NEXT_CAP];
+    unsigned pinned = 0;
+    arg[0] = '\0';
+    for (size_t i = 0; i < b->npaths && !pinned; ++i) {
+        const char *p = b->paths[i];
+        size_t n = strlen(p);
+        if (strncmp(p, "tools/command/", 14) != 0 || n < 3 || strcmp(p + n - 2, ".c") != 0)
+            continue;
+        pinned = cb_raw_free_pinned(b->root, p);
+        if (pinned && cb_cost_arg(p, quoted))
+            (void)snprintf(arg, sizeof(arg),
+                           "git grep -n -E '(^|[^A-Za-z0-9_.])free[[:space:]]*\\(' -- %s"
+                           "  # %u raw frees pinned (check-hardening-ratchet raw-free: shrink only)",
+                           quoted, pinned);
+        else
+            pinned = 0;
+    }
+    if (pinned)
+        cb_push_next(b, "%s", arg);
+}
+
 static bool cb_first_group(const struct cb_brief *b,
                            char first[static CB_NEXT_CAP])
 {
@@ -1185,6 +1235,7 @@ static void cb_build_next(struct cb_brief *b)
         }
     }
 #endif
+    cb_push_raw_free_next(b);
     cb_push_next(b, "%s", "z23 ops host gc --apply=false");
 }
 
