@@ -102,7 +102,6 @@ raw-free tools/command/native_app_share_copy_command.c 4
 raw-free tools/command/native_app_source_command.c 5
 raw-free tools/command/native_builtin_kernel.c 1
 raw-free tools/command/native_builtin_kernel_pack.c 1
-raw-free tools/command/native_code_brief.c 5
 raw-free tools/command/native_code_context_command.c 8
 raw-free tools/command/native_code_cost_command.c 3
 raw-free tools/command/native_code_count_command.c 12

@@ -20,6 +20,7 @@
 #endif
 #include "command/native_code_brief.h"
 
+#include "base/frame.h"
 #include "base/safe_alloc.h"
 #include "codeindex/codeindex_focus.h"
 #include "command/native_code_priv.h"
@@ -33,6 +34,7 @@
 #include "util/spawn.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,6 +133,9 @@ struct cb_brief {
     bool failure_present, failure_unavailable, cut_failure, cut_revision;
     int64_t deadline_ms;
     const char *root;
+    /* Scratch comes from this frame and is collected with it: the reply's
+     * frame in the handler, the seam's own in a test. Nothing here frees. */
+    struct zcl_frame *fr;
 };
 
 /* ── text helpers ─────────────────────────────────────────────────────── */
@@ -463,6 +468,8 @@ static void cb_add_test(struct cb_brief *b, const char *group)
                    group);
 }
 
+static void cb_collect_routes(struct cb_brief *b);
+
 static void cb_collect_tests(struct cb_brief *b)
 {
     /* Brief presentation only: keep the path's exact proofs before broad
@@ -473,10 +480,17 @@ static void cb_collect_tests(struct cb_brief *b)
     for (size_t g = 0; g < literal.groups_len; g++)
         cb_add_test(b, literal.groups[g]);
     b->cut_tests = b->cut_tests || literal.groups_lost;
+    cb_collect_routes(b);
+}
+
+/* Each path's route, batched when the brief has a frame to batch in: one
+ * accumulator per path, collected with the frame. */
+static void cb_collect_routes(struct cb_brief *b)
+{
     const char *paths[CB_MAX_PATHS], *routes[CB_MAX_PATHS];
     bool risks[CB_MAX_PATHS];
-    struct agent_impact_acc *accs = b->npaths > 1
-        ? zcl_calloc(b->npaths, sizeof(*accs), "code_guide_routes") : NULL;
+    struct agent_impact_acc *accs = b->npaths > 1 && b->fr
+        ? zcl_frame_calloc(b->fr, b->npaths, sizeof(*accs), "code_guide_routes") : NULL;
     for (size_t i = 0; i < b->npaths; i++)
         paths[i] = b->paths[i];
     bool batched = accs && zcl_native_code_routes_many_at(b->root, paths, b->npaths, accs, routes, risks);
@@ -495,7 +509,6 @@ static void cb_collect_tests(struct cb_brief *b)
         for (size_t g = 0; g < acc->groups_len; g++)
             cb_add_test(b, acc->groups[g]);
     }
-    free(accs);
 }
 
 /* ── orientation facts ────────────────────────────────
@@ -970,16 +983,18 @@ static const char *cb_applies_changed(const struct cb_brief *b,
 const char *zcl_code_brief_test_freshness(const char *root, const char *revision,
                                           const char *path, int64_t deadline)
 {
-    struct cb_brief *b = zcl_calloc(1, sizeof(*b), "code_guide_freshness_test");
-    if (!b) return "allocation_failed";
+    struct zcl_frame fr = {0};
+    struct cb_brief *b = zcl_frame_calloc(&fr, 1, sizeof(*b), "code_guide_freshness_test");
+    const char *result;
     struct cb_lesson l = {0};
+    if (!b) return "allocation_failed";
     b->root = root;
     b->deadline_ms = deadline;
     (void)snprintf(b->revision, sizeof(b->revision), "%s", revision);
     (void)snprintf(l.applies[0], sizeof(l.applies[0]), "%s", path);
     l.napplies = 1;
-    const char *result = cb_applies_changed(b, &l, 1795305600);
-    free(b);
+    result = cb_applies_changed(b, &l, 1795305600);
+    zcl_frame_free(&fr);
     return result;
 }
 #endif
@@ -1224,13 +1239,12 @@ static void cb_build_next(struct cb_brief *b)
     for (size_t i = 0; i < b->npaths; ++i) {
         if (strcmp(b->paths[i], "tools/dev/build-epoch-session.sh") == 0 ||
             strcmp(b->paths[i], "tools/dev/build-epoch-selftest.sh") == 0) {
-            char arg[CB_NEXT_CAP];
-            char *root = realpath(b->root, NULL);
+            char arg[CB_NEXT_CAP], rootbuf[PATH_MAX];
+            const char *root = realpath(b->root, rootbuf);
             if (root && cb_cost_arg(root, arg))
                 cb_push_next(b, "z23 ops host gc --checkout=%s --epoch_keep=1", arg);
             else
                 b->cut_next = true;
-            free(root);
             break;
         }
     }
@@ -1368,6 +1382,7 @@ static bool cb_push_lessons(struct json_value *data, const struct cb_brief *b)
 
 #if defined(ZCL_TESTING)
 static bool cb_push_lesson_evidence(struct json_value *data, const struct cb_brief *b);
+static void cb_release_lessons(struct cb_brief *b);
 
 /* Exercise the lesson ranking, trust, staleness and size cap without a fleet
  * wiki service. Each entry may carry test_rank (0 exact, 1 prefix, 2 stem)
@@ -1376,7 +1391,9 @@ bool zcl_code_brief_test_collect_lessons(const struct json_value *entries,
                                           const char *prior_error, int64_t now,
                                           struct json_value *data)
 {
-    struct cb_brief *b = zcl_calloc(1, sizeof(*b), "code_guide_test_brief");
+    struct zcl_frame fr = {0};
+    struct cb_brief *b = zcl_frame_calloc(&fr, 1, sizeof(*b), "code_guide_test_brief");
+    bool ok;
     if (!b) return false;
     b->now = now;
     b->lesson_lost = prior_error != NULL;
@@ -1390,10 +1407,9 @@ bool zcl_code_brief_test_collect_lessons(const struct json_value *entries,
             break;
     }
     cb_finish_lessons(b);
-    bool ok = cb_push_lesson_evidence(data, b);
-    for (size_t i = 0; i < b->nlessons; i++)
-        json_free(&b->lessons[i].matched);
-    free(b);
+    ok = cb_push_lesson_evidence(data, b);
+    cb_release_lessons(b);
+    zcl_frame_free(&fr);
     return ok;
 }
 #endif
@@ -1653,29 +1669,30 @@ static void cb_fail(struct zcl_command_reply *reply, enum zcl_command_exit exit,
                            "validate", false, false, message, "code.guide");
 }
 
-static void cb_free(struct cb_brief *b)
+/* Lesson matches are JSON module values; json_free is their collector and
+ * runs when the brief is done. The brief itself is reply-owned scratch:
+ * zcl_command_reply_free collects it, so nothing here calls free. */
+static void cb_release_lessons(struct cb_brief *b)
 {
     for (size_t i = 0; i < b->nlessons; i++)
         json_free(&b->lessons[i].matched);
-    free(b);
 }
 
 void zcl_code_brief_render(const struct zcl_command_request *request,
                            struct zcl_command_reply *reply)
 {
-    struct cb_brief *b = zcl_malloc(sizeof(*b), "code_guide_brief");
+    struct cb_brief *b = zcl_reply_alloc(reply, sizeof(*b), "code_guide_brief");
     const char *err;
     if (!b) {
         cb_fail(reply, ZCL_COMMAND_EXIT_INTERNAL, "CODE_GUIDE_ALLOC",
                 "the brief could not be allocated");
         return;
     }
-    memset(b, 0, sizeof(*b));
+    b->fr = &reply->scratch;
     b->root = zcl_native_source_root(request);
     err = cb_parse(b, request->input);
     if (err) {
         cb_fail(reply, ZCL_COMMAND_EXIT_INVALID, "BAD_CODE_GUIDE_INPUT", err);
-        cb_free(b);
         return;
     }
     cb_collect_revision(b);
@@ -1694,5 +1711,5 @@ void zcl_code_brief_render(const struct zcl_command_request *request,
                 result == CB_FIT_ALLOC ? "the brief could not be allocated"
                                        : "the brief does not fit the budget");
     }
-    cb_free(b);
+    cb_release_lessons(b);
 }
