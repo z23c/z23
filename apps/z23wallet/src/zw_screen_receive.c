@@ -49,12 +49,15 @@ void zw_receive_publish(const struct zw_model *m, struct gui_ui *ui)
 
 void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
 {
-    (void)m;
     zw_group_begin(t, "r_group", "Receive", 26, 17, true);
     gui_text_bind(t, "r_note", GS_MUTED, "receive.note");
     gui_flag(t, GUI_F_WRAP);
     gui_text_bind(t, "r_address", GS_AMOUNT_MONO, "receive.address");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
+    if (zw_receive_address(m)) {
+        gui_button(t, "r_copy", GS_BUTTON, "Copy address", "receive.copy");
+        gui_attr(t, GUI_A_W, 128);
+    }
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);
 }

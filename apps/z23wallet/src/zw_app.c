@@ -366,6 +366,15 @@ static void copy_text(struct app *a, const char *s, const char *msg)
     show_msg(a, gui_clipboard_set_text(a->win, s, strlen(s)) ? msg : "Couldn't copy. Try again.");
 }
 
+static void copy_receive_address(struct app *a)
+{
+    if (a->screen != ZW_SCREEN_RECEIVE) return;
+    const char *address = zw_receive_address(&a->model);
+    const char *shown = gui_ui_get(a->ui, "receive.address");
+    if (address && shown && !strcmp(address, shown))
+        copy_text(a, address, "Address copied to clipboard");
+}
+
 /* What a Send action or send result asks of the window. */
 static void send_apply(struct app *a, const struct zw_send_out *out)
 {
@@ -585,6 +594,7 @@ static void dispatch(struct app *a, const struct gui_action *act)
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
     else if (!strcmp(act->name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
     else if (!strcmp(act->name, "home.receive")) set_screen(a, ZW_SCREEN_RECEIVE);
+    else if (!strcmp(act->name, "receive.copy")) copy_receive_address(a);
     else if (!strcmp(act->name, "home.shield")) home_shield(a, NULL);
     else if (!strcmp(act->name, "connect.retry")) {
         zw_worker_reset_auth(a->worker);

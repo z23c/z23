@@ -314,7 +314,8 @@ uint32_t zw_structure_key(const struct zw_model *m, size_t screen)
     if (screen == ZW_SCREEN_ACTIVITY) k |= zw_activity_key_bits(m);
     return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_network_name(m), 29) |
-           bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30);
+           bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30) |
+           bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

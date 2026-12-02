@@ -2552,9 +2552,9 @@ static void test_receive_network_switch(void)
     CHECK("mainnet publishes the cached receive address",
           !strcmp(gui_ui_get(s.ui, "receive.address"), SEND_Z0));
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
-    zw_receive_publish(&s.m, s.ui);
+    scene_render(&s, ZW_SCREEN_RECEIVE, 1100, 720, 1.0f);
     CHECK("switch to Ironwood clears the selectable Sapling address",
-          !strcmp(gui_ui_get(s.ui, "receive.address"), ""));
+          !strcmp(gui_ui_get(s.ui, "receive.address"), "") && !node_of(&s, "r_copy"));
     CHECK("Ironwood explains private receive availability",
           strstr(gui_ui_get(s.ui, "receive.note"), "Ironwood") != NULL);
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
@@ -2562,6 +2562,42 @@ static void test_receive_network_switch(void)
     CHECK("switch back restores the mainnet receive address",
           !strcmp(gui_ui_get(s.ui, "receive.address"), SEND_Z0));
     scene_free(&s);
+}
+
+static void test_receive_copy_button(struct scene *s, const char *want)
+{
+    struct app a = { .ui = s->ui, .win = s->win, .model = s->m, .screen = ZW_SCREEN_RECEIVE };
+    const struct gui_node *button = node_of(s, "r_copy");
+    CHECK("Receive offers a Copy address button", button != NULL);
+    if (!button) return;
+    struct gui_event click = { .type = GUI_EV_MOUSE_BUTTON };
+    click.button.x = button->frame.x + button->frame.w / 2;
+    click.button.y = button->frame.y + button->frame.h / 2;
+    click.button.button = click.button.clicks = 1;
+    click.button.down = true;
+    struct gui_action act = {0};
+    (void)gui_ui_event(s->ui, &click, &act);
+    click.button.down = false;
+    CHECK("one click emits the Receive copy action",
+          gui_ui_event(s->ui, &click, &act) && !strcmp(act.name, "receive.copy"));
+    char clip[128];
+    (void)gui_clipboard_set_text(s->win, "prior", 5);
+    dispatch(&a, &act);
+    CHECK("Copy address writes the entire displayed payment address",
+          gui_clipboard_get_text(s->win, clip, sizeof(clip)) == strlen(want) && !strcmp(clip, want));
+    (void)gui_clipboard_set_text(s->win, "prior", 5);
+    snprintf(a.model.rcv.fresh_z, sizeof(a.model.rcv.fresh_z), "%s", SEND_Z0);
+    dispatch(&a, &act);
+    CHECK("a queued copy cannot substitute a newly selected address",
+          gui_clipboard_get_text(s->win, clip, sizeof(clip)) == 5 && !strcmp(clip, "prior"));
+    uint32_t online_key = zw_structure_key(&a.model, a.screen);
+    snprintf(a.model.chain.chain, sizeof(a.model.chain.chain), "ironwood-rel2");
+    a.model.have_chain = true;
+    dispatch(&a, &act);
+    CHECK("switching to Ironwood removes Copy and preserves the clipboard",
+          zw_structure_key(&a.model, a.screen) != online_key &&
+          !zw_receive_address(&a.model) &&
+          gui_clipboard_get_text(s->win, clip, sizeof(clip)) == 5 && !strcmp(clip, "prior"));
 }
 
 static void test_receive_screen(void)
@@ -2587,7 +2623,8 @@ static void test_receive_screen(void)
           !strcmp(shown, want) && strcmp(shown, s.m.bal->rows[0].addr) != 0);
     CHECK("receive note tells the user the payment stays private",
           note && strstr(note, "does not reveal") != NULL);
-    CHECK("clicking the address copies it", receive_copied(&s, want));
+    CHECK("Ctrl+C copies the focused address", receive_copied(&s, want));
+    if (s.m.bal) test_receive_copy_button(&s, want);
     scene_free(&s);
 }
 
