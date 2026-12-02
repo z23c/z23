@@ -1874,12 +1874,15 @@ static void test_ironwood_application_status(void)
         struct zw_result r = {.generation = s.m.generation};
         bool ok = zw_query_run(n.rpc, ZW_Q_CHAIN, &r) == ZW_OK;
         zw_model_apply(&s.m, &r);
+        s.m.have_wallet = s.m.wallet.known = true;
         scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
         CHECK("only an explicit Ironwood hold replaces the sync banner and progress bar",
               ok && (strstr(gui_ui_get(s.ui, "home.banner"), "cannot apply blocks") != NULL) == cases[i].held &&
               (node_of(&s, "h_sync_bar") != NULL) != cases[i].held);
         CHECK("the wallet status bar identifies a held Ironwood profile",
               (strstr(gui_ui_get(s.ui, "status.label"), "on hold") != NULL) == cases[i].held);
+        CHECK("a held wallet balance is labeled as the last reported value",
+              (strstr(gui_ui_get(s.ui, "home.qualifier"), "last balance reported") != NULL) == cases[i].held);
     }
     scene_free(&s);
     node_stop(&n);

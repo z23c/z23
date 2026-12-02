@@ -302,6 +302,13 @@ static const char *publish_pool_scope(const struct zw_model *m, struct gui_ui *u
     return "Reported total";
 }
 
+static const char *balance_qualifier(const struct zw_model *m, int64_t now_s)
+{
+    if (m->conn != ZW_CONN_ONLINE || m->wallet_cached || zw_sync_classify(m, now_s) == ZW_SYNC_HELD)
+        return "Showing the last balance reported by this node.";
+    return "Updating" ELLIPSIS " not final yet";
+}
+
 static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
 {
     char a[64], t[200];
@@ -332,8 +339,7 @@ static void hero_texts(const struct zw_model *m, struct gui_ui *ui, int64_t now_
     } else snprintf(t, sizeof(t), "%s unavailable", total_label);
     gui_ui_set(ui, "home.total", t);
     if (zw_home_send_limit_visible(m)) publish_send_limit(m, ui);
-    gui_ui_set(ui, "home.qualifier", m->conn == ZW_CONN_ONLINE && !m->wallet_cached
-               ? "Updating" ELLIPSIS " not final yet" : "Showing the last balance reported by this node.");
+    gui_ui_set(ui, "home.qualifier", balance_qualifier(m, now_s));
 }
 
 void zw_home_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s)
