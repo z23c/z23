@@ -127,6 +127,9 @@ ZCL_WINDOWS_ACCEPTANCE_build_fabric_worker_refusal_SOURCES := \
 ZCL_WINDOWS_ACCEPTANCE_bundle_exporter_refusal_SOURCES := \
 	tests/harness/src/bundle_exporter_windows_refusal_acceptance.c \
 	engine/composition/src/bundle_exporter.c \
+	engine/modules/kernel/src/service_kernel.c \
+	platform/modules/platform/src/clock.c \
+	platform/modules/base/src/log_level.c \
 	platform/modules/json/src/json.c \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/safe_alloc.c

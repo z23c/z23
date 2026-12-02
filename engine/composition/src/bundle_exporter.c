@@ -89,12 +89,10 @@ bool bundle_exporter_start(sqlite3 *pdb, const char *datadir)
     return false;
 }
 void bundle_exporter_stop(void) {}
-bool bundle_exporter_register_service(struct zcl_service_kernel *kernel,
-                                      const char *datadir)
+static bool bx_service_start(void *ctx)
 {
-    (void)kernel;
-    (void)datadir;
-    return false;
+    /* Refuse before opening any store or path. Only this optional service fails. */
+    return bundle_exporter_start(NULL, ctx);
 }
 bool bundle_exporter_dump_state_json(struct json_value *out, const char *key)
 {
@@ -1081,23 +1079,6 @@ static bool bx_service_start(void *ctx)
     (void)bundle_exporter_start(progress_store_db(), datadir);
     return true;
 }
-static void bx_service_stop(void *ctx)
-{
-    (void)ctx;
-    bundle_exporter_stop();
-}
-bool bundle_exporter_register_service(struct zcl_service_kernel *kernel,
-                                      const char *datadir)
-{
-    const struct zcl_service_spec spec = {
-        .name = "bundle_exporter",
-        .start = bx_service_start,
-        .stop = bx_service_stop,
-        .ctx = (void *)datadir,
-        .flags = ZCL_SERVICE_OPTIONAL,
-    };
-    return zcl_service_kernel_register(kernel, &spec);
-}
 /* ── `z23 dumpstate bundle_exporter` ────────────────────── */
 bool bundle_exporter_dump_state_json(struct json_value *out, const char *key)
 {
@@ -1184,6 +1165,23 @@ bool bundle_exporter_dump_state_json(struct json_value *out, const char *key)
     return true;
 }
 #endif /* _WIN32 */
+static void bx_service_stop(void *ctx)
+{
+    (void)ctx;
+    bundle_exporter_stop();
+}
+bool bundle_exporter_register_service(struct zcl_service_kernel *kernel,
+                                      const char *datadir)
+{
+    const struct zcl_service_spec spec = {
+        .name = "bundle_exporter",
+        .start = bx_service_start,
+        .stop = bx_service_stop,
+        .ctx = (void *)datadir,
+        .flags = ZCL_SERVICE_OPTIONAL,
+    };
+    return zcl_service_kernel_register(kernel, &spec);
+}
 #ifdef ZCL_TESTING
 /* ── Recovery seams: ONE definition each, past the platform split ────
  * Both arms above expose only static halves, so none of these becomes a

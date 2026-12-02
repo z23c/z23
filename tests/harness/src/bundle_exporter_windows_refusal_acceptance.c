@@ -3,12 +3,24 @@
 #if defined(_WIN32)
 
 #include "config/bundle_exporter.h"
+#include "kernel/service_kernel.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <stdio.h>
 #include <windows.h>
+
+static bool sibling_start(void *ctx)
+{
+    *(bool *)ctx = true;
+    return true;
+}
+
+static void sibling_stop(void *ctx)
+{
+    *(bool *)ctx = false;
+}
 
 int main(void)
 {
@@ -29,6 +41,24 @@ int main(void)
     bundle_exporter_rotate_for_test(utf8, 0, utf8);
     bundle_exporter_set_rotate_skip_validate_for_test(false);
 #endif
+    struct zcl_service_kernel kernel;
+    bool running = false;
+    const struct zcl_service_spec sibling = {
+        .name = "sibling", .start = sibling_start, .stop = sibling_stop,
+        .ctx = &running,
+    };
+    zcl_service_kernel_init(&kernel);
+    if (!bundle_exporter_register_service(&kernel, utf8) ||
+        !zcl_service_kernel_register(&kernel, &sibling) ||
+        !zcl_service_kernel_start_all(&kernel) || !running)
+        return 5;
+    const struct zcl_service_entry *exporter =
+        zcl_service_kernel_find(&kernel, "bundle_exporter");
+    if (!exporter || exporter->state != ZCL_SERVICE_FAILED)
+        return 6;
+    zcl_service_kernel_stop_all(&kernel);
+    if (running)
+        return 7;
     bundle_exporter_stop();
     if (GetFileAttributesW(candidate) != INVALID_FILE_ATTRIBUTES)
         return 4;
