@@ -20,6 +20,7 @@ struct zw_worker {
     struct gui_window *win;
     struct zw_rpc *rpc;
     struct zw_receive_request receive_request;
+    char check_transparent[36];
     uint32_t pending; /* bitmask of queries */
     uint32_t gens[ZW_Q_CREATE_ADDRESS + 1];
     struct zw_result *ring;
@@ -75,8 +76,9 @@ static void *worker_main(void *arg)
         }
         struct zw_receive_request request;
         if (q == ZW_Q_CREATE_ADDRESS) request = w->receive_request;
-        pthread_mutex_unlock(&w->mu);
         memset(res, 0, sizeof(*res));
+        if (q == ZW_Q_RECEIVE) memcpy(res->checked_transparent, w->check_transparent, sizeof(w->check_transparent));
+        pthread_mutex_unlock(&w->mu);
         res->generation = gen;
         if (q == ZW_Q_CREATE_ADDRESS) zw_create_address_run(w->rpc, &request, res);
         else (void)zw_query_run(w->rpc, q, res);
@@ -124,6 +126,7 @@ fail:
 
 static bool enqueue_locked(struct zw_worker *w, enum zw_query q, uint32_t generation)
 {
+    if (generation != w->gens[ZW_Q_CREATE_ADDRESS]) w->pending &= ~(1u << ZW_Q_CREATE_ADDRESS);
     if (!w->busy && !w->pending) zw_rpc_progress(w->rpc); /* work arrives at an idle worker: its clock starts now */
     bool coalesced = (w->pending & (1u << q)) != 0;
     w->pending |= 1u << q;
@@ -136,7 +139,6 @@ bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation
 {
     if ((unsigned)q >= ZW_Q_COUNT) return false;
     pthread_mutex_lock(&w->mu);
-    if (generation != w->gens[ZW_Q_CREATE_ADDRESS]) w->pending &= ~(1u << ZW_Q_CREATE_ADDRESS);
     bool queued = enqueue_locked(w, q, generation);
     pthread_mutex_unlock(&w->mu);
     return queued;
@@ -156,6 +158,16 @@ bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m)
     bool queued = enqueue_locked(w, ZW_Q_CREATE_ADDRESS, m->generation);
     pthread_mutex_unlock(&w->mu);
     return queued;
+}
+
+void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m)
+{
+    if (!w || m->conn != ZW_CONN_ONLINE || zw_receive_chain_index(m) < 0) return;
+    pthread_mutex_lock(&w->mu);
+    snprintf(w->check_transparent, sizeof(w->check_transparent), "%s",
+             m->rcv.transparent ? m->rcv.transparent_address : "");
+    enqueue_locked(w, ZW_Q_RECEIVE, m->generation);
+    pthread_mutex_unlock(&w->mu);
 }
 
 size_t zw_worker_drain(struct zw_worker *w, struct zw_result *out, size_t cap)

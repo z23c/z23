@@ -145,6 +145,30 @@ static bool same_endpoint(const struct zw_model *m, const struct zw_result *r)
            r->testnet == m->testnet && r->regtest == m->regtest;
 }
 
+static bool apply_public_ownership(struct zw_receive *receive, const struct zw_result *r)
+{
+    if (!r->checked_transparent[0] || strcmp(r->checked_transparent, receive->transparent_address)) return false;
+    bool before = receive->transparent_confirmed;
+    receive->transparent_confirmed = r->public_list_read && r->public_address_owned;
+    if (r->public_list_read && !r->public_address_owned) {
+        receive->transparent_address[0] = 0;
+        return true;
+    }
+    return before != receive->transparent_confirmed;
+}
+
+static bool finish_issuance(struct zw_receive *receive, const struct zw_result *r)
+{
+    receive->creating = false;
+    receive->create_failed = r->err != ZW_OK;
+    receive->create_locked = r->err == ZW_ERR_RPC && r->rpc.code == -13;
+    if (receive->create_failed) return true;
+    if (!r->transparent_request) return false;
+    snprintf(receive->transparent_address, sizeof(receive->transparent_address), "%s", r->issued_transparent);
+    receive->transparent_confirmed = true;
+    return true;
+}
+
 static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
 {
     int network = zw_receive_chain_index(m);
@@ -155,16 +179,8 @@ static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
         m->rcv.lookup_done = false;
         return true;
     }
-    if (r->kind == ZW_Q_CREATE_ADDRESS) {
-        m->rcv.creating = false;
-        m->rcv.create_failed = r->err != ZW_OK;
-        m->rcv.create_locked = r->err == ZW_ERR_RPC && r->rpc.code == -13;
-        if (m->rcv.create_failed) return true;
-        if (r->transparent_request) {
-            snprintf(m->rcv.transparent_address, sizeof(m->rcv.transparent_address), "%s", r->issued_transparent);
-            return true;
-        }
-    }
+    if (r->kind == ZW_Q_CREATE_ADDRESS && finish_issuance(&m->rcv, r)) return true;
+    bool public_changed = apply_public_ownership(&m->rcv, r);
     bool roster_changed = r->kind == ZW_Q_RECEIVE && zw_receive_apply_roster(&m->rcv, r, network);
     bool failed = r->err != ZW_OK;
     const char *address = failed ? "" : r->receive_addresses[network];
@@ -172,7 +188,7 @@ static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
     snprintf(m->rcv.listed_z, sizeof(m->rcv.listed_z), "%s", address);
     m->rcv.lookup_done = true;
     m->rcv.lookup_failed = failed;
-    return changed;
+    return changed || public_changed;
 }
 
 static bool apply_activity_result(struct zw_model *m, struct zw_result *r)

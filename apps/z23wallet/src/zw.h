@@ -249,6 +249,8 @@ struct zw_result {
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
     char issued_transparent[36];
     bool transparent_request;
+    char checked_transparent[36];
+    bool public_list_read, public_address_owned;
     struct zw_locate_report report;
     uint16_t port;
     bool testnet, regtest; /* testnet includes regtest for display */
@@ -288,7 +290,7 @@ struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */
     bool fresh;               /* model.bal was accepted for the current node generation */
     bool creating, create_failed, create_locked;
-    bool transparent;
+    bool transparent, transparent_confirmed;
     char transparent_address[36];
     char fresh_z[100];
     char listed_z[100];

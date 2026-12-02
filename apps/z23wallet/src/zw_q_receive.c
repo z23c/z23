@@ -58,12 +58,6 @@ bool zw_receive_can_create(const struct zw_model *m)
            (m->rcv.lookup_done && !m->rcv.lookup_failed && !zw_receive_address(m)));
 }
 
-void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m)
-{
-    if (m->conn == ZW_CONN_ONLINE && zw_receive_chain_index(m) >= 0)
-        zw_worker_enqueue(w, ZW_Q_RECEIVE, m->generation);
-}
-
 static int compare_address(const void *left, const void *right)
 {
     return strcmp(left, right);
@@ -81,6 +75,7 @@ void zw_receive_forget(struct zw_receive *r, bool keep_choice)
     r->roster = NULL;
     r->count = 0;
     r->listed_z[0] = 0;
+    r->transparent_confirmed = false;
     r->creating = r->create_failed = r->lookup_done = r->lookup_failed = false;
     if (!keep_choice) {
         r->transparent = false;
@@ -161,7 +156,21 @@ static enum zw_err receive_list(struct zw_rpc *r, int required_network, struct z
 
 enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out)
 {
-    return receive_list(r, -1, out);
+    enum zw_err roster = receive_list(r, -1, out);
+    if (out->checked_transparent[0] && r->ep.profile == ZW_PROFILE_ZCLASSICD) {
+        struct json_value addresses = {0};
+        struct zw_rpc_error error = {0};
+        enum zw_err e = zw_rpc_call(r, "getaddressesbyaccount", "[\"\"]", &addresses, &error);
+        out->public_list_read = e == ZW_OK && addresses.type == JSON_ARR;
+        out->public_address_owned = false;
+        for (size_t i = 0; out->public_list_read && i < json_size(&addresses); i++) {
+            const char *address = json_get_str(json_at(&addresses, i));
+            if (!address) out->public_list_read = false;
+            else if (!strcmp(address, out->checked_transparent)) out->public_address_owned = true;
+        }
+        json_free(&addresses);
+    }
+    return roster;
 }
 
 enum zw_err zw_q_receive_before_create(struct zw_rpc *r, int network, struct zw_result *out)

@@ -24,7 +24,8 @@ const char *zw_receive_address(const struct zw_model *m)
     if (!m || m->conn != ZW_CONN_ONLINE) return NULL;
     int network = zw_receive_chain_index(m);
     if (network < 0) return NULL;
-    if (m->rcv.transparent) return m->rcv.transparent_address[0] ? m->rcv.transparent_address : NULL;
+    if (m->rcv.transparent) return m->rcv.transparent_confirmed && m->rcv.transparent_address[0] ?
+        m->rcv.transparent_address : NULL;
     if (m->rcv.selected[0])
         return zw_receive_roster_has(&m->rcv, m->rcv.selected) ? m->rcv.selected : NULL;
     if (zw_receive_address_index(m->rcv.fresh_z) == network) return m->rcv.fresh_z;
@@ -39,6 +40,7 @@ static const char *transparent_note(const struct zw_receive *r, const char *addr
     if (r->creating) return "Creating your transparent address.";
     if (r->create_failed) return r->create_locked ? "Your node reports that the wallet is locked." :
         "Could not confirm transparent address creation. Check your wallet before trying again.";
+    if (!address && r->transparent_address[0]) return "Checking that this wallet still owns the transparent address.";
     return address ? "Transparent address. Its balance and payments are publicly visible." :
         "Create a transparent address to receive a public payment.";
 }

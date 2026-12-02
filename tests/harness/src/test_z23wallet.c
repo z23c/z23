@@ -2807,6 +2807,23 @@ static void test_create_boundaries(struct node *n, struct zw_receive_request req
     json_free(&v);
 }
 
+static void test_public_refresh(struct node *n, struct zw_model *m)
+{
+    struct zw_result r = {.generation = m->generation};
+    m->rcv.transparent = true;
+    zw_receive_forget(&m->rcv, true);
+    CHECK("refresh hides the previously issued address until confirmed", !zw_receive_address(m));
+    snprintf(r.checked_transparent, sizeof(r.checked_transparent), "%s", SEND_T1);
+    write_file(n->dir, "getaddressesbyaccount.json", "[\"" SEND_T1 "\"]");
+    (void)zw_query_run(n->rpc, ZW_Q_RECEIVE, &r);
+    CHECK("refresh restores the same address only after the wallet lists it",
+          zw_model_apply(m, &r) && zw_receive_address(m) && !strcmp(zw_receive_address(m), SEND_T1));
+    write_file(n->dir, "getaddressesbyaccount.json", "[]");
+    (void)zw_query_run(n->rpc, ZW_Q_RECEIVE, &r);
+    CHECK("an address removed from the wallet disappears from QR and copy",
+          zw_model_apply(m, &r) && !zw_receive_address(m) && !m->rcv.transparent_address[0]);
+}
+
 static void test_transparent_issue(struct node *n, struct zw_model *m, struct zw_receive_request req)
 {
     req.transparent = true;
@@ -2829,6 +2846,7 @@ static void test_transparent_issue(struct node *n, struct zw_model *m, struct zw
     zw_create_address_run(n->rpc, &req, &out);
     CHECK("a private address returned to a public issuance is rejected",
           out.err == ZW_ERR_BAD_REPLY && !out.issued_transparent[0]);
+    test_public_refresh(n, m);
     zw_receive_forget(&m->rcv, false);
     CHECK("a rebind forgets the previous public destination", !m->rcv.transparent_address[0]);
 }
