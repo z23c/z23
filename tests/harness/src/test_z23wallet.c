@@ -1428,6 +1428,14 @@ static void test_model(void)
     zw_model_apply(&m, &r);
     zw_connect_text(&m, t, sizeof(t));
     CHECK("[22] the Z23 profile says Z23 node", starts(t, "Couldn't find a Z23 node on this computer.\n"));
+    zw_model_init(&m, ZW_PROFILE_RELEASE2);
+    snprintf(r.report.tried[0].path, sizeof(r.report.tried[0].path), "fixture-home/ironwood-release2");
+    snprintf(r.report.tried[0].reason, sizeof(r.report.tried[0].reason), "no .cookie");
+    zw_model_apply(&m, &r);
+    zw_connect_text(&m, t, sizeof(t));
+    CHECK("Ironwood connection recovery retains the verified testnet selection",
+          strstr(t, "private Ironwood testnet node") && strstr(t, "fixture-home/ironwood-release2") &&
+          strstr(t, "no .cookie") && strstr(t, "--node=ironwood-testnet --datadir="));
     zw_model_free(&m);
 }
 
@@ -2347,7 +2355,11 @@ static void chooser_wrong_network(struct app *a, struct node *research)
     CHECK("wrong-network diagnostics and selection banner remain visible together",
           gui_tree_find(a->tree, "c_text") >= 0 && ironwood_banner_visible(a->tree) &&
           strstr(gui_ui_get(a->ui, "connect.text"), "Expected the Ironwood testnet chain and genesis"));
-    chooser_apply(a);
+    CHECK("the Ironwood error card opens the connection chooser without switching wallets",
+          chooser_click(a, "c_connection") && a->model.menu == ZW_MENU_CONNECTION &&
+          a->o->profile == ZW_PROFILE_RELEASE2 && !a->model.have_wallet);
+    CHECK("return from the error card restores the launch settings",
+          chooser_click(a, "connection_switch"));
     settle(a);
     CHECK("an identity failure still permits returning to the original wallet",
           a->model.profile == ZW_PROFILE_ZCLASSICD && a->model.have_wallet);
