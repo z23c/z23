@@ -1369,11 +1369,12 @@ static int bundle_case_timeout_messages(void)
                                               ZCL_FLEET_PEER_ABSENT, root) &&
              strstr(msg, "was not connected after timeout_s expired") != NULL &&
              strstr(msg, BUNDLE_ONION) != NULL);
-    SW_CHECK("bundle: a connected peer that did not serve the root is said so",
+    SW_CHECK("bundle: a visible network address does not prove a serving request",
              zcl_fleet_bundle_timeout_message(msg, sizeof(msg), BUNDLE_ONION,
                                               ZCL_FLEET_PEER_CONNECTED,
                                               root) &&
-             strstr(msg, "is connected but did not serve root") != NULL &&
+             strstr(msg, "network address was observed") != NULL &&
+             strstr(msg, "did not serve") == NULL &&
              strstr(msg, root) != NULL);
     SW_CHECK("bundle: an unreadable peer list is unknown, never a claim",
              zcl_fleet_bundle_timeout_message(msg, sizeof(msg), BUNDLE_ONION,
@@ -1390,6 +1391,97 @@ static int bundle_case_timeout_messages(void)
 #define BUNDLE_PEER_MAX_PORT BUNDLE_ONION ":65535"
 #define BUNDLE_TIMEOUT_ROOT \
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+static int bundle_hint_mode;
+static unsigned bundle_hint_fetches;
+
+static char *bundle_hint_pending(const char *params)
+{
+    struct json_value request = {0}, body = {0}, data = {0}, hint = {0};
+    bool ok = json_read(&request, params, strlen(params));
+    const struct json_value *input = json_at(&request, 0);
+    json_set_object(&body); json_set_object(&data); json_set_object(&hint);
+    ok = ok && json_push_kv_bool(&body, "ok", true) &&
+        json_push_kv_str(&data, "state", "pending");
+    if (bundle_hint_mode == 3)
+        ok = ok && json_push_kv_str(&data, "root",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    else
+        ok = ok && json_push_kv(&data, "root", json_get(input, "root"));
+    if (bundle_hint_mode != 2) {
+        ok = ok && json_push_kv(&hint, "peer", json_get(input, "peer")) &&
+            json_push_kv_int(&hint, "count", bundle_hint_mode == 0 ? 0 : 1) &&
+            json_push_kv(&data, "provider_hint", &hint);
+    }
+    ok = ok && json_push_kv(&body, "data", &data);
+    char *wire = ok ? bundle_rpc_wire(&body) : NULL;
+    json_free(&hint); json_free(&data); json_free(&body); json_free(&request);
+    return wire;
+}
+
+static char *bundle_hint_rpc(const char *method, const char *params)
+{
+    if (!strcmp(method, "fleet_bundle_fetch_local"))
+        return strdup("{\"ok\":false,\"code\":\"LOCAL_MISS\",\"message\":\"missing\",\"retryable\":false,\"mutated\":false}");
+    if (!strcmp(method, "addnode")) return strdup("null");
+    if (!strcmp(method, "getpeerinfo"))
+        return strdup("[{\"addr\":\"" BUNDLE_ONION ":8033\"}]");
+    if (strcmp(method, "fleet_bundle_fetch")) return NULL;
+    ++bundle_hint_fetches;
+    return bundle_hint_pending(params);
+}
+
+static bool bundle_hint_network(const struct json_value *facts)
+{
+    const char *network = json_get_str(json_get(facts, "network_address_observation"));
+    const char *delivery = json_get_str(json_get(facts, "request_delivery"));
+    return network && !strcmp(network, "present") && delivery &&
+        !strcmp(delivery, "unobserved") && json_get_bool(json_get(facts, "peer_connected"));
+}
+
+static bool bundle_hint_facts(const struct zcl_command_reply *reply, int mode)
+{
+    const struct json_value *facts = json_get(&reply->data, "failure_facts");
+    const char *hint = json_get_str(json_get(facts, "swarm_peer_hint"));
+    bool observed = mode < 2;
+    const char *expected = observed ? mode ? "selected" : "none-eligible" : "unknown";
+    if (!bundle_hint_network(facts) || !hint || strcmp(hint, expected)) return false;
+    if (!observed) return json_get(facts, "provider_hint_count") == NULL &&
+                           json_get(facts, "ordinary_fetch_fallback") == NULL;
+    const struct json_value *count = json_get(facts, "provider_hint_count");
+    return count && count->type == JSON_INT && json_get_int(count) == mode &&
+        json_get_bool(json_get(facts, "ordinary_fetch_fallback")) == (mode == 0);
+}
+
+static int bundle_case_hint_timeout(void)
+{
+    int failures = 0;
+    struct bundle_pair p;
+    if (!bundle_pair_open(&p, "hint_timeout")) return 1;
+    char path[1200];
+    bundle_make_path(path, sizeof(path), &p.leech, "absent.bundle");
+    struct json_value input = {0}; json_set_object(&input);
+    json_push_kv_str(&input, "root", BUNDLE_TIMEOUT_ROOT);
+    json_push_kv_str(&input, "sha256", BUNDLE_TIMEOUT_ROOT);
+    json_push_kv_int(&input, "size", 1); json_push_kv_str(&input, "out", path);
+    json_push_kv_str(&input, "peer", BUNDLE_ONION); json_push_kv_int(&input, "timeout_s", 1);
+    struct zcl_command_request request = {.input = &input};
+    for (int mode = 0; mode < 4; ++mode) {
+        bundle_hint_mode = mode; bundle_hint_fetches = 0;
+        struct zcl_command_reply reply;
+        zcl_command_reply_init(&reply, "zcl.fleet_bundle_fetch.v1");
+        node_rpc_client_set_test_hook(bundle_hint_rpc);
+        zcl_native_handle_fleet_bundle_fetch(&request, &reply);
+        node_rpc_client_set_test_hook(NULL);
+        SW_CHECK("bundle timeout: network visibility stays separate from exact resident hints",
+            bundle_hint_fetches > 0 && !strcmp(reply.error.code, "FETCH_TIMEOUT") &&
+            !strstr(reply.error.message, "did not serve") &&
+            bundle_hint_facts(&reply, mode) && access(path, F_OK) != 0);
+        zcl_command_reply_free(&reply);
+    }
+    json_free(&input); bundle_pair_close(&p);
+    return failures;
+}
 
 static bool bundle_summary_fits(enum zcl_fleet_bundle_peer_state state,
                                 const char *peer, const char *ends_with)
@@ -1408,7 +1500,7 @@ static int bundle_case_summary_fits(void)
     int failures = 0;
     SW_CHECK("bundle: every timeout error.message fits 192 bytes, untruncated",
              bundle_summary_fits(ZCL_FLEET_PEER_CONNECTED, BUNDLE_PEER_MAX_PORT,
-                                 "fleet bundle offer") &&
+                                 "inspect swarm selection facts") &&
              bundle_summary_fits(ZCL_FLEET_PEER_ABSENT, BUNDLE_PEER_MAX_PORT,
                                  "then retry") &&
              bundle_summary_fits(ZCL_FLEET_PEER_UNKNOWN, BUNDLE_PEER_MAX_PORT,
@@ -1555,6 +1647,7 @@ static int bundle_exact_retry(struct sw_node n, const char *path,
 int t_swarm_bundle_transfer(void)
 {
     int failures = 0;
+    failures += bundle_case_hint_timeout();
     failures += bundle_case_exact_offer_count();
     failures += bundle_case_terminal_continuation();
     failures += bundle_case_delayed_provider();

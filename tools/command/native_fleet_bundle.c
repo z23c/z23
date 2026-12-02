@@ -388,9 +388,10 @@ bool zcl_fleet_bundle_timeout_message(char *out, size_t cap, const char *peer,
         n = snprintf(out, cap, "%s", ZFB_TIMEOUT_NO_PEER);
     else if (state == ZCL_FLEET_PEER_CONNECTED)
         n = snprintf(out, cap,
-                     "the named peer %s is connected but did not serve root "
-                     "%s within timeout_s; ask its operator to re-run fleet "
-                     "bundle offer while connected", peer, root);
+                     "peer %s network address was observed at timeout; "
+                     "bundle root %s is incomplete. Address visibility does "
+                     "not establish swarm selection or request delivery; "
+                     "inspect swarm selection facts", peer, root);
     else if (state == ZCL_FLEET_PEER_ABSENT)
         n = snprintf(out, cap,
                      "the named peer %s was not connected after timeout_s "
@@ -414,9 +415,8 @@ bool zcl_fleet_bundle_timeout_summary(char *out, size_t cap, const char *peer,
         n = snprintf(out, cap, "%s", ZFB_TIMEOUT_NO_PEER);
     else if (state == ZCL_FLEET_PEER_CONNECTED)
         n = snprintf(out, cap,
-                     "the named peer %s is connected but did not serve the "
-                     "root within timeout_s; ask its operator to re-run "
-                     "fleet bundle offer", peer);
+                     "peer %s network address was observed; bundle incomplete "
+                     "at timeout; inspect swarm selection facts", peer);
     else if (state == ZCL_FLEET_PEER_ABSENT)
         n = snprintf(out, cap,
                      "the named peer %s was not connected after timeout_s "

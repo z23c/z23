@@ -177,6 +177,7 @@ struct fbc_fetch_in {
     struct zcl_fleet_bundle_fetch_args args;
     const char *peer;
     int64_t timeout_s;
+    int64_t provider_hint_count;
 };
 
 static bool fbc_parse_hex32(const struct json_value *input, const char *key,
@@ -206,6 +207,7 @@ static bool fbc_parse_fetch(const struct json_value *input,
                             struct fbc_fetch_in *in)
 {
     memset(in, 0, sizeof(*in));
+    in->provider_hint_count = -1;
     if (!fbc_parse_hex32(input, "root", in->args.root)) {
         fbc_fail(reply, "BAD_ROOT", "root must be 64 lowercase hex chars",
                  false, false, FBC_FETCH_CMD);
@@ -329,6 +331,14 @@ static void fbc_fetch_resident(struct vcs_package_store *store,
         return;
     }
     fbc_render_step(reply, &in->args, &o);
+    if (in->peer && o.status == ZCL_FLEET_BUNDLE_PENDING) {
+        struct json_value hint;
+        json_init(&hint); json_set_object(&hint);
+        (void)json_push_kv_str(&hint, "peer", in->peer);
+        (void)json_push_kv_int(&hint, "count", (int64_t)in->args.provider_count);
+        (void)json_push_kv(&reply->data, "provider_hint", &hint);
+        json_free(&hint);
+    }
 }
 
 static bool fbc_fwd_object(const struct fbc_fetch_in *in,
@@ -462,9 +472,23 @@ static enum zcl_fleet_bundle_peer_state fbc_probe_peer(const char *peer,
 /* The FETCH_TIMEOUT reply. With --peer the peer's state goes in
  * data.failure_facts (the only data a failed envelope exports); the full
  * detail lives there because error.message is capped at 192 bytes. */
-void zcl_native_fleet_bundle_timeout_reply(
+static void fbc_timeout_hint_facts(struct json_value *facts, int64_t selected)
+{
+    (void)json_push_kv_str(facts, "swarm_peer_hint",
+                           selected < 0 ? "unknown" : selected ? "selected" : "none-eligible");
+    (void)json_push_kv_str(facts, "request_delivery", "unobserved");
+    if (selected < 0) return;
+    (void)json_push_kv_str(facts, "selection_basis", "last-resident-fetch-step");
+    (void)json_push_kv_int(facts, "provider_hint_count", selected);
+    /* This records the call made, not the persisted download restriction:
+     * an ordinary continuation can retain an earlier provider binding. */
+    (void)json_push_kv_bool(facts, "ordinary_fetch_fallback", selected == 0);
+}
+
+static void fbc_timeout_reply(
     struct zcl_command_reply *reply, const char *peer,
-    enum zcl_fleet_bundle_peer_state state, size_t count, const char *root)
+    enum zcl_fleet_bundle_peer_state state, size_t count, const char *root,
+    int64_t selected)
 {
     char summary[192];
     char detail[512];
@@ -479,6 +503,11 @@ void zcl_native_fleet_bundle_timeout_reply(
         json_set_object(&facts);
         (void)json_push_kv_str(&facts, "peer", peer);
         (void)json_push_kv_str(&facts, "detail", detail);
+        (void)json_push_kv_str(&facts, "network_address_observation",
+                               state == ZCL_FLEET_PEER_UNKNOWN ? "unknown" :
+                               state == ZCL_FLEET_PEER_CONNECTED ? "present" : "absent");
+        (void)json_push_kv_str(&facts, "network_address_basis", "getpeerinfo-at-timeout");
+        fbc_timeout_hint_facts(&facts, selected);
         if (state != ZCL_FLEET_PEER_UNKNOWN) {
             (void)json_push_kv_bool(&facts, "peer_connected",
                                     state == ZCL_FLEET_PEER_CONNECTED);
@@ -491,6 +520,13 @@ void zcl_native_fleet_bundle_timeout_reply(
     fbc_fail(reply, "FETCH_TIMEOUT", summary, true, false, FBC_FETCH_CMD);
 }
 
+void zcl_native_fleet_bundle_timeout_reply(
+    struct zcl_command_reply *reply, const char *peer,
+    enum zcl_fleet_bundle_peer_state state, size_t count, const char *root)
+{
+    fbc_timeout_reply(reply, peer, state, count, root, -1);
+}
+
 static void fbc_fail_timeout(const struct fbc_fetch_in *in,
                              struct zcl_command_reply *reply)
 {
@@ -500,7 +536,24 @@ static void fbc_fail_timeout(const struct fbc_fetch_in *in,
         state = fbc_probe_peer(in->peer, &count);
     char root[65];
     zcl_hex_encode(in->args.root, 32, root);
-    zcl_native_fleet_bundle_timeout_reply(reply, in->peer, state, count, root);
+    fbc_timeout_reply(reply, in->peer, state, count, root, in->provider_hint_count);
+}
+
+/* Only an exact successful resident step can supply a provider hint. Old
+ * residents and malformed or unrelated observations remain unknown. */
+static void fbc_observe_hint(struct fbc_fetch_in *in, const struct json_value *data)
+{
+    in->provider_hint_count = -1;
+    if (!in->peer) return;
+    const struct json_value *hint = json_get(data, "provider_hint");
+    const struct json_value *count = json_get(hint, "count");
+    const char *peer = fbc_str(hint, "peer"), *root = fbc_str(data, "root");
+    char expected[65];
+    zcl_hex_encode(in->args.root, 32, expected);
+    if (peer && !strcmp(peer, in->peer) && root && !strcmp(root, expected) &&
+        count && count->type == JSON_INT && json_get_int(count) >= 0 &&
+        json_get_int(count) <= FBC_BOUND_PEERS_MAX)
+        in->provider_hint_count = json_get_int(count);
 }
 
 /* One-shot CLI: poll the node's non-blocking step until complete or the
@@ -526,6 +579,8 @@ static void fbc_fetch_poll(struct fbc_fetch_in *in,
         bool complete = state && strcmp(state, "complete") == 0;
         if (complete)
             json_copy(&reply->data, &data);
+        else
+            fbc_observe_hint(in, &data);
         json_free(&data);
         if (complete)
             break;
