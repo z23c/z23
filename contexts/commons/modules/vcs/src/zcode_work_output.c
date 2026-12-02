@@ -134,9 +134,10 @@ static bool work_output_action_mismatch(
          memcmp(action, expected_action_root, 32) != 0);
 }
 
-enum vcs_zcode_work_output_result vcs_zcode_work_output_get(
+enum vcs_zcode_work_output_result vcs_zcode_work_output_get_bounded(
     struct vcs_package_store *store, const uint8_t package_root[32],
-    const uint8_t expected_action_root[32], uint8_t **out, size_t *out_len)
+    const uint8_t expected_action_root[32], size_t max_bytes,
+    uint8_t **out, size_t *out_len)
 {
     if (out) *out = NULL;
     if (out_len) *out_len = 0;
@@ -158,6 +159,10 @@ enum vcs_zcode_work_output_result vcs_zcode_work_output_get(
         if (parsed) vcs_package_manifest_free(&manifest);
         return VCS_ZCODE_WORK_OUTPUT_SHAPE;
     }
+    if (manifest.files[1].size > max_bytes) {
+        vcs_package_manifest_free(&manifest);
+        return VCS_ZCODE_WORK_OUTPUT_LIMIT;
+    }
     uint8_t *action = NULL;
     size_t action_len = 0;
     enum vcs_zcode_work_output_result result = work_output_read_file(
@@ -171,4 +176,13 @@ enum vcs_zcode_work_output_result vcs_zcode_work_output_get(
             store, package_root, &manifest, 1u, out, out_len);
     vcs_package_manifest_free(&manifest);
     return result;
+}
+
+enum vcs_zcode_work_output_result vcs_zcode_work_output_get(
+    struct vcs_package_store *store, const uint8_t package_root[32],
+    const uint8_t expected_action_root[32], uint8_t **out, size_t *out_len)
+{
+    return vcs_zcode_work_output_get_bounded(store, package_root,
+        expected_action_root, VCS_PACKAGE_STORE_MAX_PACKAGE_BYTES - 32u,
+        out, out_len);
 }

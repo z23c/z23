@@ -106,7 +106,7 @@ zcode_work_node_effective_capability_internal(
     return effective;
 }
 
-static bool work_queue_frame(struct vcs_zcode_work_node *node, uint64_t peer,
+bool zcode_work_queue_frame_internal(struct vcs_zcode_work_node *node, uint64_t peer,
                              const struct vcs_zcode_work_swarm_message *message)
 {
     if (node->outbound_count >= VCS_ZCODE_WORK_NODE_MAX_OUTBOUND) return false;
@@ -129,7 +129,7 @@ static bool work_advertise_locked(struct vcs_zcode_work_node *node,
         .type = VCS_ZCODE_WORK_SWARM_CAPABILITY,
     };
     message.body.capability = node->local_capability;
-    return work_queue_frame(node, peer, &message);
+    return zcode_work_queue_frame_internal(node, peer, &message);
 }
 
 bool vcs_zcode_work_node_peer_add(struct vcs_zcode_work_node *node,
@@ -379,10 +379,10 @@ static bool work_queue_admission(
             admission, node->local_signer_secret,
             node->local_signer_pubkey))
         return false;
-    return work_queue_frame(node, peer, &message);
+    return zcode_work_queue_frame_internal(node, peer, &message);
 }
 
-static struct work_track *work_find_track(struct vcs_zcode_work_node *node,
+struct work_track *zcode_work_find_track_internal(struct vcs_zcode_work_node *node,
                                           uint64_t peer, uint64_t request_id,
                                           bool inbound)
 {
@@ -604,7 +604,7 @@ static enum vcs_zcode_work_node_result work_submit_enqueue(
     struct vcs_zcode_work_swarm_message message = {
         .type = VCS_ZCODE_WORK_SWARM_REQUEST, .body.request = *request,
     };
-    if (!work_queue_frame(node, peer, &message))
+    if (!zcode_work_queue_frame_internal(node, peer, &message))
         return VCS_ZCODE_WORK_NODE_FULL;
     work_supersede_lost_binding(node, request);
     memset(track, 0, sizeof(*track));
@@ -627,7 +627,7 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_submit(
     enum vcs_zcode_work_node_result result =
         work_submit_peer_result(node, peer_at, now);
     struct work_track *existing = peer_at >= 0
-        ? work_find_track(node, peer, request->request_id, false) : NULL;
+        ? zcode_work_find_track_internal(node, peer, request->request_id, false) : NULL;
     bool capacity_retry = existing && existing->finished &&
         existing->admission_disposition == VCS_ZCODE_WORK_ADMISSION_BUSY &&
         node->peers[peer_at].capability.expires_unix >
@@ -654,7 +654,7 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_cancel(
     if (!node || !cancel || !vcs_zcode_work_cancel_verify(cancel))
         return VCS_ZCODE_WORK_NODE_MALFORMED;
     pthread_mutex_lock(&node->lock);
-    struct work_track *track = work_find_track(node, peer, cancel->request_id,
+    struct work_track *track = zcode_work_find_track_internal(node, peer, cancel->request_id,
                                                 false);
     enum vcs_zcode_work_node_result result = VCS_ZCODE_WORK_NODE_OK;
     if (!track) result = VCS_ZCODE_WORK_NODE_UNREQUESTED;
@@ -668,7 +668,7 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_cancel(
         struct vcs_zcode_work_swarm_message message = {
             .type = VCS_ZCODE_WORK_SWARM_CANCEL, .body.cancel = *cancel,
         };
-        if (!work_queue_frame(node, peer, &message))
+        if (!zcode_work_queue_frame_internal(node, peer, &message))
             result = VCS_ZCODE_WORK_NODE_FULL;
         else {
             track->cancelled = true;
@@ -689,7 +689,7 @@ static void work_result_count_set(size_t *out, size_t count)
 {
     if (out) *out = count;
 }
-static enum vcs_zcode_work_node_result work_result_precheck(
+enum vcs_zcode_work_node_result zcode_work_result_precheck_internal(
     const struct vcs_zcode_work_node *node,
     const struct work_track *track,
     const struct vcs_zcode_work_result_v1 *result_row)
@@ -752,7 +752,7 @@ static enum vcs_zcode_work_node_result work_result_fanout(
         if (!vcs_zcode_work_result_verify(
                 &recipient->request, &message.body.result,
                 node->local_capability.signer_pubkey) ||
-            !work_queue_frame(node, recipient->peer, &message))
+            !zcode_work_queue_frame_internal(node, recipient->peer, &message))
             return VCS_ZCODE_WORK_NODE_BINDING;
         recipient->finished = true;
         recipient->has_result = true;
@@ -768,11 +768,13 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_result(
 {
     work_result_count_set(result_requests_queued, 0);
     if (!node || !result_row) return VCS_ZCODE_WORK_NODE_MALFORMED;
+    if (result_row->receipt.work_kind == VCS_ZCODE_WORK_REVIEW)
+        return VCS_ZCODE_WORK_NODE_BINDING;
     pthread_mutex_lock(&node->lock);
-    struct work_track *track = work_find_track(
+    struct work_track *track = zcode_work_find_track_internal(
         node, peer, result_row->request_id, true);
     enum vcs_zcode_work_node_result result =
-        work_result_precheck(node, track, result_row);
+        zcode_work_result_precheck_internal(node, track, result_row);
     if (result == VCS_ZCODE_WORK_NODE_OK) {
         size_t recipients = work_result_recipient_count(node, track);
         result = work_result_fanout(node, track, result_row, recipients);
@@ -812,7 +814,11 @@ size_t vcs_zcode_work_node_requeue_results(
             .type = VCS_ZCODE_WORK_SWARM_RESULT,
             .body.result = track->result,
         };
-        if (!work_queue_frame(node, track->peer, &message)) continue;
+        if (track->has_review_result) {
+            message.type = VCS_ZCODE_WORK_SWARM_REVIEW_RESULT;
+            message.body.review_result = track->review_result;
+        }
+        if (!zcode_work_queue_frame_internal(node, track->peer, &message)) continue;
         track->result_last_queued = now;
         queued++;
     }
@@ -826,7 +832,7 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_progress(
 {
     if (!node || !progress) return VCS_ZCODE_WORK_NODE_MALFORMED;
     pthread_mutex_lock(&node->lock);
-    struct work_track *track = work_find_track(
+    struct work_track *track = zcode_work_find_track_internal(
         node, peer, progress->request_id, true);
     enum vcs_zcode_work_node_result result = VCS_ZCODE_WORK_NODE_OK;
     if (!node->has_local_capability)
@@ -849,7 +855,7 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_progress(
             .type = VCS_ZCODE_WORK_SWARM_PROGRESS,
             .body.progress = *progress,
         };
-        if (!work_queue_frame(node, peer, &message))
+        if (!zcode_work_queue_frame_internal(node, peer, &message))
             result = VCS_ZCODE_WORK_NODE_FULL;
         else
             track->progress_stage = progress->stage;
@@ -975,7 +981,7 @@ static enum vcs_zcode_work_node_result work_handle_request(
             node, peer, request, VCS_ZCODE_WORK_ADMISSION_REFUSED,
             VCS_ZCODE_WORK_ADMISSION_REASON_POLICY);
     }
-    struct work_track *existing = work_find_track(
+    struct work_track *existing = zcode_work_find_track_internal(
         node, peer, request->request_id, true);
     if (existing) return work_replay_admission(node, peer, request, existing);
     int action_slot = work_find_action_slot(node, request->action_root);
@@ -1015,7 +1021,7 @@ static enum vcs_zcode_work_node_result work_handle_cancel(
     struct vcs_zcode_work_node *node, uint64_t peer,
     const struct vcs_zcode_work_cancel_v1 *cancel)
 {
-    struct work_track *track = work_find_track(node, peer, cancel->request_id,
+    struct work_track *track = zcode_work_find_track_internal(node, peer, cancel->request_id,
                                                 true);
     if (!track) return VCS_ZCODE_WORK_NODE_UNREQUESTED;
     if (track->cancelled || track->finished)
@@ -1044,11 +1050,11 @@ static enum vcs_zcode_work_node_result work_handle_cancel(
     return VCS_ZCODE_WORK_NODE_OK;
 }
 
-static enum vcs_zcode_work_node_result work_handle_result(
+enum vcs_zcode_work_node_result zcode_work_handle_result_internal(
     struct vcs_zcode_work_node *node, int peer_at, uint64_t peer,
     const struct vcs_zcode_work_result_v1 *result_row, int64_t now)
 {
-    struct work_track *track = work_find_track(
+    struct work_track *track = zcode_work_find_track_internal(
         node, peer, result_row->request_id, false);
     if (!track) return VCS_ZCODE_WORK_NODE_UNREQUESTED;
     if (track->expired || now >= track->request.deadline_unix)
@@ -1074,6 +1080,7 @@ static enum vcs_zcode_work_node_result work_handle_result(
                   VCS_ZCODE_WORK_NODE_MAX_RESULTS;
     node->results[slot].peer = peer;
     node->results[slot].result = *result_row;
+    node->results[slot].has_review_result = false;
     node->result_count++;
     track->finished = true;
     track->has_result = true;
@@ -1095,7 +1102,7 @@ static enum vcs_zcode_work_node_result work_handle_admission(
     struct vcs_zcode_work_node *node, int peer_at, uint64_t peer,
     const struct vcs_zcode_work_admission_v1 *admission)
 {
-    struct work_track *track = work_find_track(
+    struct work_track *track = zcode_work_find_track_internal(
         node, peer, admission->request_id, false);
     if (!track) return VCS_ZCODE_WORK_NODE_UNREQUESTED;
     if (!node->peers[peer_at].has_capability)
@@ -1132,7 +1139,7 @@ static enum vcs_zcode_work_node_result work_handle_progress(
     struct vcs_zcode_work_node *node, int peer_at, uint64_t peer,
     const struct vcs_zcode_work_progress_v1 *progress, int64_t now)
 {
-    struct work_track *track = work_find_track(
+    struct work_track *track = zcode_work_find_track_internal(
         node, peer, progress->request_id, false);
     if (!track) return VCS_ZCODE_WORK_NODE_UNREQUESTED;
     if (now >= track->request.deadline_unix)
@@ -1182,8 +1189,13 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_handle_frame(
     } else if (message.type == VCS_ZCODE_WORK_SWARM_CANCEL) {
         result = work_handle_cancel(node, peer, &message.body.cancel);
     } else if (message.type == VCS_ZCODE_WORK_SWARM_RESULT) {
-        result = work_handle_result(node, peer_at, peer,
-                                    &message.body.result, now);
+        result = message.body.result.receipt.work_kind == VCS_ZCODE_WORK_REVIEW
+            ? VCS_ZCODE_WORK_NODE_BINDING
+            : zcode_work_handle_result_internal(node, peer_at, peer,
+                                                &message.body.result, now);
+    } else if (message.type == VCS_ZCODE_WORK_SWARM_REVIEW_RESULT) {
+        result = zcode_work_handle_review_result_internal(node, peer_at, peer,
+                                             &message.body.review_result, now);
     } else if (message.type == VCS_ZCODE_WORK_SWARM_PROGRESS) {
         result = work_handle_progress(node, peer_at, peer,
                                       &message.body.progress, now);
@@ -1249,8 +1261,6 @@ WORK_DRAIN(vcs_zcode_work_node_next_request, request,
            struct vcs_zcode_work_request_v1, VCS_ZCODE_WORK_NODE_MAX_REQUESTS)
 WORK_DRAIN(vcs_zcode_work_node_next_cancel, cancel,
            struct vcs_zcode_work_cancel_v1, VCS_ZCODE_WORK_NODE_MAX_REQUESTS)
-WORK_DRAIN(vcs_zcode_work_node_next_result, result,
-           struct vcs_zcode_work_result_v1, VCS_ZCODE_WORK_NODE_MAX_RESULTS)
 WORK_DRAIN(vcs_zcode_work_node_next_admission, admission,
            struct vcs_zcode_work_admission_v1,
            VCS_ZCODE_WORK_NODE_MAX_RESULTS)
@@ -1307,7 +1317,7 @@ static struct work_slot *work_ready_slot(
     struct vcs_zcode_work_node *node, uint64_t peer,
     uint64_t request_id, int64_t now)
 {
-    struct work_track *track = work_find_track(node, peer, request_id, true);
+    struct work_track *track = zcode_work_find_track_internal(node, peer, request_id, true);
     if (!track || track->finished || track->cancelled || track->expired ||
         track->worker_slot >= sizeof(node->slots) / sizeof(node->slots[0]))
         return NULL;
@@ -1325,7 +1335,7 @@ bool vcs_zcode_work_node_mark_action_ready(
     if (!node || peer == 0 || request_id == 0 || now < 0) return false;
     pthread_mutex_lock(&node->lock);
     struct work_slot *slot = work_ready_slot(node, peer, request_id, now);
-    struct work_track *track = work_find_track(node, peer, request_id, true);
+    struct work_track *track = zcode_work_find_track_internal(node, peer, request_id, true);
     if (slot && !track->admission_sent &&
         !work_queue_admission(
             node, peer, &track->request, track->admission_disposition,
@@ -1351,7 +1361,7 @@ bool vcs_zcode_work_node_refuse_inbound(
 {
     if (!node || peer == 0 || request_id == 0) return false;
     pthread_mutex_lock(&node->lock);
-    struct work_track *track = work_find_track(node, peer, request_id, true);
+    struct work_track *track = zcode_work_find_track_internal(node, peer, request_id, true);
     bool refused = false;
     if (work_already_refused(track))
         refused = true;
@@ -1414,7 +1424,7 @@ bool vcs_zcode_work_node_inbound_request(
 {
     if (!node || !out || peer == 0 || request_id == 0) return false;
     pthread_mutex_lock(&node->lock);
-    struct work_track *track = work_find_track(node, peer, request_id, true);
+    struct work_track *track = zcode_work_find_track_internal(node, peer, request_id, true);
     bool present = track != NULL;
     if (present) {
         *out = track->request;
@@ -1429,7 +1439,7 @@ bool vcs_zcode_work_node_cancel_still_current(
 {
     if (!node || !peer || !request_id || !action_root) return false;
     pthread_mutex_lock(&node->lock);
-    const struct work_track *track = work_find_track(
+    const struct work_track *track = zcode_work_find_track_internal(
         node, peer, request_id, true);
     bool current = track && track->inbound && track->cancelled &&
         memcmp(track->request.action_root, action_root, 32) == 0;
@@ -1450,11 +1460,9 @@ bool vcs_zcode_work_node_outbound_request(
 {
     if (!node || !out || peer == 0 || request_id == 0) return false;
     pthread_mutex_lock(&node->lock);
-    struct work_track *track = work_find_track(node, peer, request_id, false);
+    struct work_track *track = zcode_work_find_track_internal(node, peer, request_id, false);
     bool present = track != NULL;
     if (present) *out = track->request;
     pthread_mutex_unlock(&node->lock);
     return present;
 }
-WORK_PEEK(vcs_zcode_work_node_peek_result, result, results,
-          struct vcs_zcode_work_result_v1)

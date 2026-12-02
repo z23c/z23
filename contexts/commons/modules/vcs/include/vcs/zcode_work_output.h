@@ -38,6 +38,11 @@ enum vcs_zcode_work_output_result vcs_zcode_work_output_put(
 /* Reconstruct and re-verify a complete carrier. Allocates *out; caller frees.
  * The expected action root is mandatory and is checked before output bytes are
  * returned. */
+enum vcs_zcode_work_output_result vcs_zcode_work_output_get_bounded(
+    struct vcs_package_store *store, const uint8_t package_root[32],
+    const uint8_t expected_action_root[32], size_t max_bytes,
+    uint8_t **out, size_t *out_len);
+
 enum vcs_zcode_work_output_result vcs_zcode_work_output_get(
     struct vcs_package_store *store, const uint8_t package_root[32],
     const uint8_t expected_action_root[32], uint8_t **out, size_t *out_len);

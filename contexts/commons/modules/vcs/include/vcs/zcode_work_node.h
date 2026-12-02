@@ -99,6 +99,10 @@ enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_result(
 /* RESULT has no transport acknowledgement. Retain the exact verified frame
  * and requeue it at a bounded interval until the request's signed deadline;
  * the requester accepts an exact duplicate idempotently. */
+enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_review_result(
+    struct vcs_zcode_work_node *node, uint64_t peer,
+    const struct vcs_zcode_work_review_result_v1 *result,
+    int64_t now, size_t *result_requests_queued);
 size_t vcs_zcode_work_node_requeue_results(
     struct vcs_zcode_work_node *node, int64_t now);
 enum vcs_zcode_work_node_result vcs_zcode_work_node_publish_progress(
@@ -160,6 +164,12 @@ bool vcs_zcode_work_node_outbound_request(
 bool vcs_zcode_work_node_next_cancel(
     struct vcs_zcode_work_node *node, uint64_t *peer_out,
     struct vcs_zcode_work_cancel_v1 *out);
+bool vcs_zcode_work_node_peek_review_result(
+    struct vcs_zcode_work_node *node, uint64_t *peer_out,
+    struct vcs_zcode_work_review_result_v1 *out);
+bool vcs_zcode_work_node_next_review_result(
+    struct vcs_zcode_work_node *node, uint64_t *peer_out,
+    struct vcs_zcode_work_review_result_v1 *out);
 bool vcs_zcode_work_node_next_result(
     struct vcs_zcode_work_node *node, uint64_t *peer_out,
     struct vcs_zcode_work_result_v1 *out);

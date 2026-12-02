@@ -12,7 +12,7 @@
 
 #define VCS_ZCODE_WORK_SWARM_VERSION 1u
 #define VCS_ZCODE_WORK_SWARM_HEADER_BYTES 8u
-#define VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES 592u
+#define VCS_ZCODE_WORK_SWARM_MAX_WIRE_BYTES 720u
 #define VCS_ZCODE_WORK_SWARM_MAX_RESULTS 64u
 #define VCS_ZCODE_WORK_SWARM_MAX_APPROVED 64u
 
@@ -23,6 +23,7 @@ enum vcs_zcode_work_swarm_type {
     VCS_ZCODE_WORK_SWARM_CANCEL = 4,
     VCS_ZCODE_WORK_SWARM_PROGRESS = 5,
     VCS_ZCODE_WORK_SWARM_ADMISSION = 6,
+    VCS_ZCODE_WORK_SWARM_REVIEW_RESULT = 7,
 };
 
 enum vcs_zcode_work_admission_disposition {
@@ -108,6 +109,13 @@ struct vcs_zcode_work_result_v1 {
     struct vcs_zcode_work_receipt_v1 receipt;
 };
 
+struct vcs_zcode_work_review_result_v1 {
+    struct vcs_zcode_work_result_v1 result;
+    uint8_t request_root[32];
+    uint8_t carrier_root[32];
+    uint8_t signature[64];
+};
+
 struct vcs_zcode_work_cancel_v1 {
     uint64_t request_id;
     uint8_t task_root[32];
@@ -150,6 +158,7 @@ struct vcs_zcode_work_swarm_message {
         struct vcs_zcode_work_capability_v1 capability;
         struct vcs_zcode_work_request_v1 request;
         struct vcs_zcode_work_result_v1 result;
+        struct vcs_zcode_work_review_result_v1 review_result;
         struct vcs_zcode_work_cancel_v1 cancel;
         struct vcs_zcode_work_progress_v1 progress;
         struct vcs_zcode_work_admission_v1 admission;
@@ -209,6 +218,16 @@ bool vcs_zcode_work_admission_verify_for_request(
 bool vcs_zcode_work_result_verify(
     const struct vcs_zcode_work_request_v1 *request,
     const struct vcs_zcode_work_result_v1 *result,
+    const uint8_t expected_signer[32]);
+bool vcs_zcode_work_review_request_root(
+    const struct vcs_zcode_work_request_v1 *request, uint8_t out[32]);
+bool vcs_zcode_work_review_result_seal(
+    const struct vcs_zcode_work_request_v1 *request,
+    struct vcs_zcode_work_review_result_v1 *result,
+    const uint8_t secret[32], const uint8_t pubkey[32]);
+bool vcs_zcode_work_review_result_verify(
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_review_result_v1 *result,
     const uint8_t expected_signer[32]);
 size_t vcs_zcode_work_result_quorum(
     const struct vcs_zcode_work_request_v1 *request,

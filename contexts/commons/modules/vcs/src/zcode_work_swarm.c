@@ -6,6 +6,7 @@
 
 #include "base/bytes.h"
 #include "codec/cursor.h"
+#include "crypto/sha3.h"
 #include "util/log_macros.h"
 #include "vcs/signed_evidence.h"
 
@@ -16,6 +17,7 @@
 #define ZCWS_REQUEST_BODY_BYTES 308u
 #define ZCWS_REQUEST_BYTES 372u
 #define ZCWS_RESULT_BYTES 592u
+#define ZCWS_REVIEW_RESULT_BYTES 720u
 #define ZCWS_CANCEL_BODY_BYTES 80u
 #define ZCWS_CANCEL_BYTES 144u
 #define ZCWS_PROGRESS_BODY_BYTES 160u
@@ -209,6 +211,18 @@ static bool zcws_admission_valid(
         zcws_admission_disposition_valid(a);
 }
 
+static size_t zcws_extra_wire_size(const struct vcs_zcode_work_swarm_message *m)
+{
+    if (m->type == VCS_ZCODE_WORK_SWARM_ADMISSION)
+        return zcws_admission_valid(&m->body.admission) ? ZCWS_ADMISSION_BYTES : 0;
+    if (m->type != VCS_ZCODE_WORK_SWARM_REVIEW_RESULT) return 0;
+    const struct vcs_zcode_work_review_result_v1 *r = &m->body.review_result;
+    return zcws_result_shape(&r->result) &&
+        r->result.receipt.work_kind == VCS_ZCODE_WORK_REVIEW &&
+        zcl_bytes_any_set(r->request_root, 32) &&
+        zcl_bytes_any_set(r->carrier_root, 32) ? ZCWS_REVIEW_RESULT_BYTES : 0;
+}
+
 size_t vcs_zcode_work_swarm_wire_size(
     const struct vcs_zcode_work_swarm_message *m)
 {
@@ -225,10 +239,7 @@ size_t vcs_zcode_work_swarm_wire_size(
     if (m->type == VCS_ZCODE_WORK_SWARM_PROGRESS)
         return zcws_progress_valid(&m->body.progress)
             ? ZCWS_PROGRESS_BYTES : 0;
-    if (m->type == VCS_ZCODE_WORK_SWARM_ADMISSION)
-        return zcws_admission_valid(&m->body.admission)
-            ? ZCWS_ADMISSION_BYTES : 0;
-    return 0;
+    return zcws_extra_wire_size(m);
 }
 
 static bool zcws_write_capability(struct zcl_codec_writer *writer,
@@ -355,6 +366,21 @@ static bool zcws_write_header(struct zcl_codec_writer *writer,
         zcl_codec_write_u8(writer, 0);
 }
 
+static bool zcws_write_any_result(struct zcl_codec_writer *writer,
+    const struct vcs_zcode_work_swarm_message *m)
+{
+    bool review = m->type == VCS_ZCODE_WORK_SWARM_REVIEW_RESULT;
+    const struct vcs_zcode_work_result_v1 *r = review ?
+        &m->body.review_result.result : &m->body.result;
+    uint8_t receipt[VCS_ZCODE_WORK_RECEIPT_WIRE_BYTES];
+    if (vcs_zcode_work_receipt_serialize(&r->receipt, receipt) != VCS_ZCODE_DEV_OK ||
+        !zcws_write_result(writer, r, receipt)) return false;
+    return !review ||
+        (zcl_codec_write_bytes(writer, m->body.review_result.request_root, 32) &&
+         zcl_codec_write_bytes(writer, m->body.review_result.carrier_root, 32) &&
+         zcl_codec_write_bytes(writer, m->body.review_result.signature, 64));
+}
+
 bool vcs_zcode_work_swarm_serialize(
     const struct vcs_zcode_work_swarm_message *m,
     uint8_t *out, size_t out_cap, size_t *out_len)
@@ -368,13 +394,9 @@ bool vcs_zcode_work_swarm_serialize(
     struct zcl_codec_writer writer;
     zcl_codec_writer_init(&writer, out, out_cap);
     bool ok = zcws_write_header(&writer, m);
-    if (m->type == VCS_ZCODE_WORK_SWARM_RESULT) {
-        const struct vcs_zcode_work_result_v1 *r = &m->body.result;
-        uint8_t receipt[VCS_ZCODE_WORK_RECEIPT_WIRE_BYTES];
-        if (vcs_zcode_work_receipt_serialize(&r->receipt, receipt) !=
-                VCS_ZCODE_DEV_OK)
-            LOG_FAIL("vcs.work_swarm", "receipt serialization failed");
-        ok = ok && zcws_write_result(&writer, r, receipt);
+    if (m->type == VCS_ZCODE_WORK_SWARM_RESULT ||
+        m->type == VCS_ZCODE_WORK_SWARM_REVIEW_RESULT) {
+        ok = ok && zcws_write_any_result(&writer, m);
     } else {
         ok = ok && zcws_write_body(&writer, m);
     }
@@ -701,6 +723,18 @@ static bool zcws_parse_admission(struct zcl_codec_reader *reader,
         vcs_zcode_work_admission_verify(a);
 }
 
+static bool zcws_parse_review_result(struct zcl_codec_reader *reader,
+    struct vcs_zcode_work_review_result_v1 *review)
+{
+    return zcws_parse_result(reader, &review->result) &&
+        review->result.receipt.work_kind == VCS_ZCODE_WORK_REVIEW &&
+        zcl_codec_read_bytes(reader, review->request_root, 32) &&
+        zcl_codec_read_bytes(reader, review->carrier_root, 32) &&
+        zcl_codec_read_bytes(reader, review->signature, 64) &&
+        zcl_bytes_any_set(review->request_root, 32) &&
+        zcl_bytes_any_set(review->carrier_root, 32);
+}
+
 static bool zcws_parse_body(uint8_t type, size_t len,
     struct zcl_codec_reader *reader, struct vcs_zcode_work_swarm_message *out)
 {
@@ -711,6 +745,8 @@ static bool zcws_parse_body(uint8_t type, size_t len,
         return zcws_parse_request(reader, &out->body.request);
     if (type == VCS_ZCODE_WORK_SWARM_RESULT && len == ZCWS_RESULT_BYTES)
         return zcws_parse_result(reader, &out->body.result);
+    if (type == VCS_ZCODE_WORK_SWARM_REVIEW_RESULT && len == ZCWS_REVIEW_RESULT_BYTES)
+        return zcws_parse_review_result(reader, &out->body.review_result);
     if (type == VCS_ZCODE_WORK_SWARM_CANCEL && len == ZCWS_CANCEL_BYTES)
         return zcws_parse_cancel(reader, &out->body.cancel);
     if (type == VCS_ZCODE_WORK_SWARM_PROGRESS && len == ZCWS_PROGRESS_BYTES)
@@ -917,4 +953,67 @@ bool vcs_zcode_work_same_result(const struct vcs_zcode_work_result_v1 *a,
     return vcs_zcode_work_swarm_serialize(&ma, wa, sizeof(wa), &la) &&
         vcs_zcode_work_swarm_serialize(&mb, wb, sizeof(wb), &lb) &&
         la == lb && memcmp(wa, wb, la) == 0;
+}
+
+bool vcs_zcode_work_review_request_root(
+    const struct vcs_zcode_work_request_v1 *request, uint8_t out[32])
+{
+    if (!out || !vcs_zcode_work_request_verify(request)) return false;
+    struct vcs_zcode_work_swarm_message message = {
+        .type = VCS_ZCODE_WORK_SWARM_REQUEST, .body.request = *request,
+    };
+    uint8_t wire[ZCWS_REQUEST_BYTES];
+    size_t len = 0;
+    if (!vcs_zcode_work_swarm_serialize(&message, wire, sizeof(wire), &len) ||
+        len != sizeof(wire)) return false;
+    sha3_256(wire, len, out);
+    return true;
+}
+
+static bool zcws_review_locator_root(
+    const struct vcs_zcode_work_review_result_v1 *result, uint8_t out[32])
+{
+    static const char domain[] = "zcl.zcode.work_review_result.v1";
+    uint8_t body[160];
+    memcpy(body, result->request_root, 32);
+    if (vcs_zcode_work_receipt_id(&result->result.receipt, body + 32) !=
+        VCS_ZCODE_DEV_OK)
+        return false;
+    memcpy(body + 64, result->result.receipt.signature, 64);
+    memcpy(body + 128, result->carrier_root, 32);
+    return vcs_signed_evidence_root(domain, sizeof(domain), body,
+                                    sizeof(body), out);
+}
+
+bool vcs_zcode_work_review_result_seal(
+    const struct vcs_zcode_work_request_v1 *request,
+    struct vcs_zcode_work_review_result_v1 *result,
+    const uint8_t secret[32], const uint8_t pubkey[32])
+{
+    if (!request || !result || !secret || !pubkey ||
+        request->work_kind != VCS_ZCODE_WORK_REVIEW ||
+        !zcl_bytes_any_set(result->carrier_root, 32) ||
+        !vcs_zcode_work_result_verify(request, &result->result, pubkey) ||
+        !vcs_zcode_work_review_request_root(request, result->request_root))
+        return false;
+    uint8_t root[32];
+    return zcws_review_locator_root(result, root) &&
+        vcs_signed_evidence_seal_root(root, secret, pubkey, result->signature);
+}
+
+bool vcs_zcode_work_review_result_verify(
+    const struct vcs_zcode_work_request_v1 *request,
+    const struct vcs_zcode_work_review_result_v1 *result,
+    const uint8_t expected_signer[32])
+{
+    uint8_t request_root[32], root[32];
+    return request && result && expected_signer &&
+        request->work_kind == VCS_ZCODE_WORK_REVIEW &&
+        zcl_bytes_any_set(result->carrier_root, 32) &&
+        vcs_zcode_work_review_request_root(request, request_root) &&
+        memcmp(result->request_root, request_root, 32) == 0 &&
+        vcs_zcode_work_result_verify(request, &result->result, expected_signer) &&
+        zcws_review_locator_root(result, root) &&
+        vcs_signed_evidence_verify_root(root, result->signature,
+            result->result.receipt.signer_pubkey, expected_signer);
 }

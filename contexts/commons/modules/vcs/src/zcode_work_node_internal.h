@@ -30,8 +30,10 @@ struct work_track {
     int64_t worker_capability_expires;
     int64_t result_last_queued;
     bool has_result;
+    bool has_review_result;
     struct vcs_zcode_work_request_v1 request;
     struct vcs_zcode_work_result_v1 result;
+    struct vcs_zcode_work_review_result_v1 review_result;
 };
 
 struct work_slot {
@@ -58,6 +60,8 @@ struct work_cancel_event {
 struct work_result_event {
     uint64_t peer;
     struct vcs_zcode_work_result_v1 result;
+    bool has_review_result;
+    struct vcs_zcode_work_review_result_v1 review_result;
 };
 struct work_progress_event {
     uint64_t peer;
@@ -96,5 +100,20 @@ struct vcs_zcode_work_node {
 struct vcs_zcode_work_capability_v1
 zcode_work_node_effective_capability_internal(
     const struct vcs_zcode_work_node *node, int peer_at);
+
+struct work_track *zcode_work_find_track_internal(
+    struct vcs_zcode_work_node *node, uint64_t peer, uint64_t request_id,
+    bool inbound);
+enum vcs_zcode_work_node_result zcode_work_result_precheck_internal(
+    const struct vcs_zcode_work_node *node, const struct work_track *track,
+    const struct vcs_zcode_work_result_v1 *result);
+bool zcode_work_queue_frame_internal(struct vcs_zcode_work_node *node,
+    uint64_t peer, const struct vcs_zcode_work_swarm_message *message);
+enum vcs_zcode_work_node_result zcode_work_handle_result_internal(
+    struct vcs_zcode_work_node *node, int peer_at, uint64_t peer,
+    const struct vcs_zcode_work_result_v1 *result, int64_t now);
+enum vcs_zcode_work_node_result zcode_work_handle_review_result_internal(
+    struct vcs_zcode_work_node *node, int peer_at, uint64_t peer,
+    const struct vcs_zcode_work_review_result_v1 *result, int64_t now);
 
 #endif
