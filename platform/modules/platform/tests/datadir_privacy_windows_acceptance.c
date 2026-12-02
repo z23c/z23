@@ -2,6 +2,7 @@
  * Windows acceptance for the node datadir's owner-private boundary. */
 #include "chain/chainparams.h"
 #include "main_research.h"
+#include "main_cli_dispatch.h"
 #include "platform/directory_transaction.h"
 #include "platform/private_directory.h"
 #include "util/util.h"
@@ -15,6 +16,7 @@
 #include "platform/os_proc.h"
 #include <process.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 
@@ -201,6 +203,17 @@ static bool unicode_next_generation(void)
     return ok;
 }
 
+static bool unicode_cli_input(int argc, char **argv, const char *expected)
+{
+    char *original = argv[2], *storage = NULL;
+    char datadir[512];
+    bool ok = !cli_windows_datadir_args(argc, argv, &storage) &&
+              ArgvDataDir(argc, (const char *const *)argv, datadir, sizeof(datadir)) &&
+              !strcmp(datadir, expected);
+    argv[2] = original;
+    free(storage);
+    return ok;
+}
 static bool unicode_profile_child(int argc, char **argv)
 {
     struct main_research_selection selection = { .datadir_index = 2 };
@@ -208,7 +221,8 @@ static bool unicode_profile_child(int argc, char **argv)
         !strstr(selection.original_datadir_arg, "\xe6\x9d\x8e Jos\xc3\xa9")) return false;
     const char *parent = selection.original_datadir_arg + strlen("--datadir=");
     wchar_t wide[32768];
-    if (!platform_windows_wide_path(parent, wide) || !unicode_profile_case(argc, argv, true, parent))
+    if (!unicode_cli_input(argc, argv, parent) || !platform_windows_wide_path(parent, wide) ||
+        !unicode_profile_case(argc, argv, true, parent))
         return false;
     if (!SetEnvironmentVariableW(L"USERPROFILE", wide + 4) ||
         !SetEnvironmentVariableW(L"HOME", NULL) ||

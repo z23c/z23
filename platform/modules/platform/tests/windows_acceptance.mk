@@ -201,6 +201,8 @@ ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS := \
 	platform/modules/base/src/result.c
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/platform/tests/datadir_privacy_windows_acceptance.c \
+	engine/entry/main_cli_dispatch.c \
+	engine/composition/src/args.c \
 	engine/entry/main_research.c \
 	platform/modules/platform/src/os_proc.c \
 	platform/modules/platform/src/os_proc_windows_relaunch.c \
@@ -215,7 +217,7 @@ ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/base/src/log_level.c
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_FLAGS := \
-	-Iengine/entry -ffunction-sections -fdata-sections \
+	-Iengine/entry -Itools -ffunction-sections -fdata-sections \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_LIBS := \
 	-Wl,--gc-sections -ladvapi32

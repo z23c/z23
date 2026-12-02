@@ -15,6 +15,43 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include "base/safe_alloc.h"
+#include "platform/os_proc.h"
+
+static bool cli_datadir_arg(char *arg)
+{
+    return !strncmp(cli_flag_normalize_target(arg), "-datadir=", 9);
+}
+
+int cli_windows_datadir_args(int argc, char **argv, char **storage)
+{
+    size_t count = 0;
+    for (int i = 1; i < argc; ++i)
+        if (cli_datadir_arg(argv[i])) ++count;
+    if (!count) return 0;
+
+    char (*paths)[CLI_TARGET_DATADIR_CAP + sizeof("--datadir=")] =
+        zcl_calloc(count, sizeof(*paths), "cli_windows_datadirs");
+    if (!paths) return 1;
+    *storage = (char *)paths;
+    size_t used = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!cli_datadir_arg(argv[i])) continue;
+        char *original = cli_flag_normalize_target(argv[i]);
+        if (cli_flag_value_overflows_path_buffer(original))
+            return cli_refuse_overlong_datadir(original);
+        char *path = paths[used++];
+        if (!os_proc_windows_argument_utf8(argc, i, path, sizeof(*paths)) ||
+            !cli_datadir_arg(path)) {
+            fprintf(stderr, "error=INVALID_DATADIR detail=cannot decode the complete Windows -datadir argument\n");
+            return ZCL_COMMAND_EXIT_INVALID;
+        }
+        argv[i] = path;
+    }
+    return 0;
+}
+#endif
 enum { CLI_FLAG_NOT_MINE = -2 };
 
 int cli_profile_config_check(const char *datadir)

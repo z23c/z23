@@ -1326,7 +1326,17 @@ static int main_run(int argc, char **argv, struct main_research_selection *resea
 int main(int argc, char **argv)
 {
     struct main_research_selection research = {0};
+#if defined(_WIN32)
+    char *cli_paths = NULL;
+    int result = 0;
+    if (is_cli_mode(argc, argv) && !main_research_direct_mode(argc, argv) &&
+        !main_research_client_forbidden(argc, argv))
+        result = cli_windows_datadir_args(argc, argv, &cli_paths);
+    if (!result) result = main_run(argc, argv, &research);
+    free(cli_paths);
+#else
     int result = main_run(argc, argv, &research);
+#endif
 #if defined(_WIN32)
     platform_directory_path_pin_close(&research.pin);
 #endif

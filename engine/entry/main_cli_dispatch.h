@@ -51,6 +51,11 @@ int cli_profile_config_check(const char *datadir);
 /* True when argv carries the research selector's name in another letter case
  * than the one spelling; such an argument is refused on every route. */
 bool cli_selector_misspelled(int argc, char **argv);
+#if defined(_WIN32)
+/* Replace only original process datadir arguments with UTF-8 before reading
+ * config. Caller frees storage once all users of argv have returned. */
+int cli_windows_datadir_args(int argc, char **argv, char **storage);
+#endif
 int cli_parse_target_args(int argc, char **argv, struct cli_target_args *t);
 void cli_apply_env_operator_lane(enum zcl_operator_lane *lane);
 void cli_apply_env_rpcport(bool *rpcport_set, int *port);

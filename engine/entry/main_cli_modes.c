@@ -18,6 +18,7 @@
 #include "cli_compare_runtime.h"
 #include "command/native_app_compose.h"
 #include "main_cli_dispatch.h"
+#include "platform/file_stream.h"
 #include "config/boot.h"
 #include "config/boot_cold_start.h"     /* -cold-start staged driver */
 #include "hotswap/hotswap_module.h"
@@ -1419,26 +1420,22 @@ static bool cli_read_cookie(const char *datadir)
     char path[512];
     if (!zcl_path_join(path, sizeof(path), datadir, ".cookie"))
         return false;
-    FILE *f = fopen(path, "r");
+    FILE *f = platform_file_stream_open_read(path);
     if (!f) return false;
     size_t n = fread(cli_cookie, 1, sizeof(cli_cookie) - 1, f);
     fclose(f);
     cli_cookie[n] = 0;
     char *nl = strchr(cli_cookie, '\n');
+#ifdef _WIN32
+    if (nl && nl > cli_cookie && nl[-1] == '\r') --nl;
+#endif
     if (nl) *nl = 0;
     return n > 0;
 }
 
-/* ════════════════════════════════════════════════════════════════
- *  AUTH AUTO-DISCOVERY (E4) — `-rpcport=<N>` without `-datadir=<DIR>`
- *  would fall back to the DEFAULT datadir's cookie, which either misses
- *  entirely or sends the WRONG cookie to whatever owns <N>. Every datadir a node has actually
- *  bound RPC in records `<datadir>/.rpcport` (see rpc_http_start in
- *  engine/modules/rpc/src/httpserver.c) alongside its `.cookie`; scanning sibling
- *  `<HOME>/.zclassic-c23*` datadirs for the one whose recorded port
- *  matches recovers the right cookie without ever touching the network
- *  protocol. Explicit `-datadir=` always wins — this only runs when the
- *  operator did NOT name one. ════════════════════════════════════════ */
+/* Without an explicit datadir, -rpcport must resolve to the cookie belonging
+ * to that port. rpc_http_start records the bound port in <datadir>/.rpcport.
+ * Scan the sibling .zclassic-c23* directories for that record. */
 
 #define CLI_DATADIR_GLOB_PREFIX ".zclassic-c23"
 #define CLI_DATADIR_GLOB_MAX 256
