@@ -222,6 +222,20 @@ static void statusbar(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
+static void network_banner(struct gui_tree *t, const struct zw_model *m)
+{
+    const char *label = "Selected: IRONWOOD TESTNET  |  Read-only";
+    if (m->requested != ZW_PROFILE_RELEASE2) {
+        if (m->conn != ZW_CONN_ONLINE || !zw_ironwood_network_name(m)) return;
+        label = "Node reported: IRONWOOD TESTNET";
+    }
+    gui_box(t, "ironwood_banner", GUI_ROW, GS_BANNER_INFO);
+    gui_attr(t, GUI_A_PAD, 10);
+    gui_text(t, "ironwood_banner_text", GS_BANNER_INFO, label);
+    gui_flag(t, GUI_F_WRAP);
+    gui_end(t);
+}
+
 void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
 {
     if (screen >= ZW_SCREEN_COUNT) screen = ZW_SCREEN_HOME;
@@ -235,13 +249,7 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_PAD, 12);
     gui_attr(t, GUI_A_GAP, 8);
-    if (m->requested == ZW_PROFILE_RELEASE2) {
-        gui_box(t, "ironwood_banner", GUI_ROW, GS_BANNER_INFO);
-        gui_attr(t, GUI_A_PAD, 10);
-        gui_text(t, "ironwood_banner_text", GS_BANNER_INFO, "Selected: IRONWOOD TESTNET  |  Read-only");
-        gui_flag(t, GUI_F_WRAP);
-        gui_end(t);
-    }
+    network_banner(t, m);
     zw_screens[screen].build(t, m);
     gui_end(t);
     gui_end(t);

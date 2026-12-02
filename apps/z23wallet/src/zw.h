@@ -340,7 +340,7 @@ bool zw_ironwood_chain(const struct zw_model *m);
 /* Display and Sapling availability on reported research networks. */
 bool zw_ironwood_release2_chain(const struct zw_model *m);
 const char *zw_ironwood_network_name(const struct zw_model *m);
-uint32_t zw_structure_key(const struct zw_model *m, size_t screen);
+uint64_t zw_structure_key(const struct zw_model *m, size_t screen);
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap);
 enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s);
 bool zw_model_synced(const struct zw_model *m, int64_t now_s);

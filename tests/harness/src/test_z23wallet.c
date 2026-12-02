@@ -1761,7 +1761,7 @@ static void test_pool_reports(struct node *n, struct scene *s)
                        "Separate pool balances unavailable");
     CHECK("Ironwood testnet combined report has a scoped subtotal",
           !strcmp(gui_ui_get(s->ui, "home.total"), "Reported total: 6 ZCT"));
-    uint32_t release_key = zw_structure_key(&s->m, ZW_SCREEN_HOME);
+    uint64_t release_key = zw_structure_key(&s->m, ZW_SCREEN_HOME);
     snprintf(s->m.chain.chain, sizeof(s->m.chain.chain), "ironwood");
     CHECK("Home tree shape changes between the two reported Ironwood chains",
           release_key != zw_structure_key(&s->m, ZW_SCREEN_HOME));
@@ -1860,7 +1860,7 @@ static void test_home_public_funds(void)
           !strcmp(gui_tree_text(s.t, sh), "Shield my funds") &&
           !strcmp(gui_ui_get(s.ui, "home.fixit"), "3.4 ZCL is PUBLIC and visible to everyone."));
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "test");
-    uint32_t before = zw_structure_key(&s.m, ZW_SCREEN_HOME);
+    uint64_t before = zw_structure_key(&s.m, ZW_SCREEN_HOME);
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
     scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
     CHECK("Ironwood retains the public balance notice and removes the Sapling deposit action",
@@ -2232,6 +2232,38 @@ static void test_ironwood_connection_banners(void)
           ironwood_banner_visible(s.t) && node_of(&s, "h_banner") &&
           node_of(&s, "ironwood_banner")->frame.y < node_of(&s, "h_banner")->frame.y &&
           strstr(gui_ui_get(s.ui, "home.banner"), "finding the latest blocks"));
+    scene_free(&s);
+}
+
+static void test_reported_network_banner(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_AUTO);
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.have_chain = true;
+    for (size_t page = 0; page < ZW_SCREEN_COUNT; page++) {
+        snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "test");
+        uint64_t ordinary_key = zw_structure_key(&s.m, page);
+        snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood-rel2");
+        scene_render(&s, page, 900, 600, 1.0f);
+        const struct gui_node *n = node_of(&s, "ironwood_banner_text");
+        CHECK("node-reported Ironwood rebuilds each page and describes the connected network",
+              ordinary_key != zw_structure_key(&s.m, page) && n &&
+              !strcmp(gui_tree_text(s.t, n), "Node reported: IRONWOOD TESTNET"));
+        if (page == ZW_SCREEN_HOME)
+            CHECK("a node report preserves the ordinary Home controls", node_of(&s, "h_send"));
+        snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "test");
+        scene_render(&s, page, 900, 600, 1.0f);
+        CHECK("a different node report removes the Ironwood banner from each page",
+              ordinary_key == zw_structure_key(&s.m, page) && !node_of(&s, "ironwood_banner"));
+    }
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood");
+    scene_render(&s, ZW_SCREEN_HOME, 900, 600, 1.0f);
+    CHECK("original Ironwood also identifies itself by its reported network", node_of(&s, "ironwood_banner_text"));
+    s.m.conn = ZW_CONN_REFUSED;
+    scene_render(&s, ZW_SCREEN_HOME, 900, 600, 1.0f);
+    CHECK("ordinary offline connection shows its error without a cached network claim",
+          node_of(&s, "c_retry") && !node_of(&s, "ironwood_banner"));
     scene_free(&s);
 }
 
@@ -2703,6 +2735,7 @@ int test_z23wallet(void)
     printf("\n=== z23wallet ===\n");
     g_fail = 0;
     test_ironwood_connection_banners();
+    test_reported_network_banner();
     test_receive_refuses();
     test_receive_network_switch();
     test_receive_screen();

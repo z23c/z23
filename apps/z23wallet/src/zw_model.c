@@ -302,7 +302,7 @@ static uint32_t home_bits(const struct zw_model *m)
            bit(m->have_wallet && m->have_chain, 15);
 }
 
-uint32_t zw_structure_key(const struct zw_model *m, size_t screen)
+uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
 {
     uint32_t k = (uint32_t)m->conn | (uint32_t)screen << 3 | (uint32_t)m->menu << 6 | home_bits(m);
     k |= bit(m->conn != ZW_CONN_ONLINE && (m->have_wallet || m->have_chain), 16);
@@ -313,9 +313,9 @@ uint32_t zw_structure_key(const struct zw_model *m, size_t screen)
     k |= (uint32_t)(zw_sync_classify(m, m->now_s) & 7u) << 24;
     if (screen == ZW_SCREEN_ACTIVITY) k |= zw_activity_key_bits(m);
     return k | bit(zw_test_coin_units(m), 27) | bit(zw_home_send_limit_visible(m), 28) |
-           bit(screen == ZW_SCREEN_HOME && zw_ironwood_network_name(m), 29) |
            bit(screen == ZW_SCREEN_HOME && zw_ironwood_release2_chain(m), 30) |
-           bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31);
+           bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31) |
+           ((uint64_t)(zw_ironwood_network_name(m) != NULL) << 32);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

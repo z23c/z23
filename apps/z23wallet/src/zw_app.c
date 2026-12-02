@@ -40,7 +40,8 @@ struct app {
     struct zw_bench bench;
     bool bench_wallet_fresh;
     size_t screen;
-    uint32_t key, send_key;
+    uint64_t key;
+    uint32_t send_key;
     bool blinking, have_key, running, need_wallet, was_online, bench_data, model_dirty, watchdog_armed;
     int polls;
     int64_t last_wallet_ns;
@@ -77,7 +78,7 @@ static void update_window_title(struct app *a)
 
 static bool rebuild(struct app *a)
 {
-    uint32_t key = zw_structure_key(&a->model, a->screen);
+    uint64_t key = zw_structure_key(&a->model, a->screen);
     uint32_t skey = a->screen == ZW_SCREEN_SEND ? zw_send_structure_key(a->model.send) : 0;
     /* The startup Activity summary contains the current funded-address count.
      * Rebuild it on model changes until the first history table replaces it. */
