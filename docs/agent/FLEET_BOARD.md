@@ -592,24 +592,34 @@ board exists to remove.
 so existing agent scripts keep working. A non-empty explicit argument wins;
 an empty argument still uses the environment default.
 
-### Hand a commit over onion
+<a id="hand-a-commit-over-onion"></a>
+
+### Hand a commit to another fleet node
 
 A board post carries only a pointer (2048 bytes at most), so a commit travels as
 a git bundle file (1 byte to 5 MiB) over the package swarm the nodes already
 share, not over scp and ssh. Nothing here needs ssh between machines.
 
 1. On the sending node, `z23 fleet bundle offer --file=<abs path>` stores the
-   file pinned (it never evicts another package) and announces it. The reply
-   names `root`, `sha256` (of the file bytes), `size` and, if the node has one,
-   its own onion name.
-2. Post a READY note naming `root`, `sha256` and `size`, signed as any board
-   post is. The operator posts it by hand for now.
+   file pinned without evicting another package. The reply names `root`,
+   `sha256` (of the file bytes) and `size`.
+   `announced` counts peers for which this call queued an announcement of
+   this exact root. A pinned offer can report zero. Confirm delivery from
+   the receiver's successful fetch.
+2. Publish the coordinates as a signed `kind=offer` post with `scope=fleet`.
+   The offer command can return a suggested `fleet.board.post` with these
+   fields and the sender's peer selector when available.
 3. On the receiving node, `z23 fleet bundle fetch --root=<hex> --sha256=<hex>
-   --size=<n> --out=<abs path> [--peer=<name>.onion] [--timeout_s=N]` fetches
+   --size=<n> --out=<abs path> [--peer=<selector>] [--timeout_s=N]` fetches
    the root (default wait 300 s, at most 1800), recomputes the sha256, and only
    on a match creates `--out` with mode 0600. `--out` must not exist. A
-   mismatch writes nothing. `--peer` accepts an onion name only; an IP address
-   is refused.
+   mismatch writes nothing. Use the sender's onion name or
+   `noise:<64 lowercase hex digits>` for an existing authenticated Noise
+   session. The Noise digits are the sender's public transport fingerprint
+   (`ops.mesh.identity`, field `transport.local_noise_fingerprint_sha3`).
+   IP address selectors are refused. If the receiver's resident node returns
+   an onion-only `BAD_PEER` for the Noise selector, use the sender's onion
+   name or omit `--peer` to fetch through available swarm sources.
 4. `z23-dev dev land receive --bundle=<out>` is unchanged. The fetch never
    executes the bytes.
 
