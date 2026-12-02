@@ -54,6 +54,7 @@ static bool fmx_projection_prepare(void)
 #ifdef ZCL_TESTING
 void zcl_fleet_steer_test_set_before_history_copy(void (*hook)(void));
 void zcl_fleet_steer_test_set_brief_page(void (*hook)(struct json_value *));
+void zcl_fleet_steer_test_set_after_sent_lookup(void (*hook)(void));
 #endif
 bool zcl_presence_receiver_role(const char *receiver, char *role, size_t cap);
 const char *zcl_fmc_presence_value(const char *name, long long last_seen, long long now);
@@ -71,6 +72,8 @@ const char *zcl_fmc_presence_value(const char *name, long long last_seen, long l
 #else
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -14217,6 +14220,261 @@ _test_next:;
 }
 
 int fsd_deliver_checks(void);
+#ifdef ZCL_TESTING
+static const char *g_fmx_sent_append_line;
+static int g_fmx_sent_append_fired;
+
+static void fmx_sent_append_once(void)
+{
+    if (!g_fmx_sent_append_line || g_fmx_sent_append_fired != 0)
+        return;
+    fmx_state_file("steer", "sent.jsonl", g_fmx_sent_append_line, true);
+    g_fmx_sent_append_fired = 1;
+}
+
+static void fmx_sent_append_seed(const char *tag, const char *initial_sent)
+{
+    const char *row1 =
+        "{\"seq\":7,\"ts\":\"2026-01-01T00:00:02Z\",\"from\":\"" FMX_SENDER "\","
+        "\"to\":\"node-b\",\"kind\":\"directive\",\"body\":\"first\","
+        "\"ref\":\"ref-append-1\"}\n";
+    const char *row2 =
+        "{\"seq\":8,\"ts\":\"2026-01-01T00:00:04Z\",\"from\":\"" FMX_SENDER "\","
+        "\"to\":\"node-b\",\"kind\":\"directive\",\"body\":\"second\","
+        "\"ref\":\"ref-append-2\"}\n";
+    fmx_isolate(tag);
+    fmx_prime_mail();
+    fmx_state_file("mail", "outbox.jsonl", row1, false);
+    fmx_state_file("mail", "outbox.jsonl", row2, true);
+    if (initial_sent)
+        fmx_state_file("steer", "sent.jsonl", initial_sent, false);
+}
+
+static int fmx_t_sent_cache_append_between_lookups(void)
+{
+    int failures = 0;
+
+    TEST("steer: sent.jsonl append between own-row lookups renders queued, not delivered") {
+        struct fmx_call b;
+        fmx_sent_append_seed(
+            "sent_append_mid",
+            "{\"key\":\"k-1\",\"seq\":7,\"to\":\"node-b\",\"ref\":\"ref-append-1\"}\n");
+        g_fmx_sent_append_line =
+            "{\"key\":\"k-2\",\"seq\":8,\"to\":\"node-b\",\"ref\":\"ref-append-2\"}\n";
+        g_fmx_sent_append_fired = 0;
+        zcl_fleet_steer_test_set_after_sent_lookup(fmx_sent_append_once);
+        fmx_brief_all(&b, NULL, 0);
+        ASSERT(fmx_run(&b, zcl_native_handle_fleet_steer_brief));
+        zcl_fleet_steer_test_set_after_sent_lookup(NULL);
+        ASSERT(fmx_ok(&b));
+        ASSERT(g_fmx_sent_append_fired == 1);
+        ASSERT_STR_EQ(fmx_change_state(fmx_arr(&b, "changes"), FMX_SENDER,
+                                       "ref-append-1"), "queued");
+        ASSERT_STR_EQ(fmx_change_state(fmx_arr(&b, "changes"), FMX_SENDER,
+                                       "ref-append-2"), "queued");
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+
+    TEST("steer: sent.jsonl created from ENOENT between lookups reloads cleanly") {
+        struct fmx_call b;
+        fmx_sent_append_seed("sent_create_mid", NULL);
+        g_fmx_sent_append_line =
+            "{\"key\":\"k-2\",\"seq\":8,\"to\":\"node-b\",\"ref\":\"ref-append-2\"}\n";
+        g_fmx_sent_append_fired = 0;
+        zcl_fleet_steer_test_set_after_sent_lookup(fmx_sent_append_once);
+        fmx_brief_all(&b, NULL, 0);
+        ASSERT(fmx_run(&b, zcl_native_handle_fleet_steer_brief));
+        zcl_fleet_steer_test_set_after_sent_lookup(NULL);
+        ASSERT(fmx_ok(&b));
+        ASSERT(g_fmx_sent_append_fired == 1);
+        ASSERT_STR_EQ(fmx_change_state(fmx_arr(&b, "changes"), FMX_SENDER,
+                                       "ref-append-2"), "queued");
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+
+    TEST("steer: corrupt row appended to sent.jsonl between lookups fails closed") {
+        struct fmx_call b;
+        fmx_sent_append_seed(
+            "sent_corrupt_mid",
+            "{\"key\":\"k-1\",\"seq\":7,\"to\":\"node-b\",\"ref\":\"ref-append-1\"}\n"
+            "{\"key\":\"k-2\",\"seq\":8,\"to\":\"node-b\",\"ref\":\"ref-append-2\"}\n");
+        g_fmx_sent_append_line = "{corrupt\n";
+        g_fmx_sent_append_fired = 0;
+        zcl_fleet_steer_test_set_after_sent_lookup(fmx_sent_append_once);
+        fmx_brief_all(&b, NULL, 0);
+        ASSERT(fmx_run(&b, zcl_native_handle_fleet_steer_brief));
+        zcl_fleet_steer_test_set_after_sent_lookup(NULL);
+        ASSERT(fmx_ok(&b));
+        ASSERT(g_fmx_sent_append_fired == 1);
+        ASSERT_STR_EQ(fmx_change_state(fmx_arr(&b, "changes"), FMX_SENDER,
+                                       "ref-append-2"), "delivered");
+        fmx_end(&b);
+        fmx_restore();
+        PASS();
+    }
+
+_test_next:;
+    zcl_fleet_steer_test_set_after_sent_lookup(NULL);
+    g_fmx_sent_append_line = NULL;
+    fmx_restore();
+    return failures;
+}
+
+#if !defined(_WIN32)
+static void fmx_fifo_write_once_child(const char *fifo, const char *row)
+{
+    int fd = open(fifo, O_WRONLY);
+    if (fd < 0)
+        _exit(2);
+    size_t len = strlen(row), off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, row + off, len - off);
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0) {
+            (void)close(fd);
+            _exit(3);
+        }
+        off += (size_t)w;
+    }
+    _exit(close(fd) == 0 ? 0 : 4);
+}
+
+static void fmx_fifo_brief_reader_child(void)
+{
+    struct fmx_call b;
+    fmx_brief_all(&b, NULL, 0);
+    bool ran = fmx_run(&b, zcl_native_handle_fleet_steer_brief);
+    const char *st = (ran && fmx_ok(&b))
+        ? fmx_change_state(fmx_arr(&b, "changes"), FMX_SENDER, "ref-fifo-1")
+        : NULL;
+    int ok = (st != NULL && strcmp(st, "queued") == 0);
+    fmx_end(&b);
+    _exit(ok ? 0 : 5);
+}
+
+static void fmx_kill_reap(pid_t pid)
+{
+    int st = 0;
+    if (pid <= 0)
+        return;
+    (void)kill(pid, SIGKILL);
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+}
+
+static int fmx_wait_exited_ok(pid_t pid, int timed_out)
+{
+    int st = 0;
+    pid_t got;
+    if (timed_out) {
+        fmx_kill_reap(pid);
+        return 0;
+    }
+    do {
+        got = waitpid(pid, &st, 0);
+    } while (got < 0 && errno == EINTR);
+    return got == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static int fmx_pipe_hit_eof(struct pollfd *p)
+{
+    if (p->fd < 0 || p->revents == 0)
+        return 0;
+    char ch;
+    ssize_t n = read(p->fd, &ch, 1);
+    if (n == 0 || (n < 0 && errno != EINTR)) {
+        p->fd = -1;
+        return 1;
+    }
+    return 0;
+}
+
+static int fmx_wait_pair_pipes(pid_t w_pid, int w_fd, pid_t r_pid, int r_fd)
+{
+    struct pollfd pfds[2] = {
+        { .fd = w_fd, .events = POLLIN },
+        { .fd = r_fd, .events = POLLIN },
+    };
+    int open_n = 2;
+    for (int tries = 0; open_n > 0 && tries < 8; ) {
+        int rc = poll(pfds, 2, 5000);
+        if (rc < 0 && errno == EINTR) {
+            tries++;
+            continue;
+        }
+        if (rc <= 0)
+            break;
+        open_n -= fmx_pipe_hit_eof(&pfds[0]);
+        open_n -= fmx_pipe_hit_eof(&pfds[1]);
+    }
+    int w_ok = fmx_wait_exited_ok(w_pid, pfds[0].fd >= 0);
+    int r_ok = fmx_wait_exited_ok(r_pid, pfds[1].fd >= 0);
+    return w_ok && r_ok;
+}
+
+static int fmx_t_sent_cache_fifo_single_open(void)
+{
+    int failures = 0;
+    int wp[2] = { -1, -1 }, rp[2] = { -1, -1 };
+
+    TEST("steer: one-shot FIFO sent.jsonl is scanned on its single open without reopen") {
+        char dir[512], fifo[576];
+        const char *note_row =
+            "{\"seq\":7,\"ts\":\"2026-01-01T00:00:02Z\",\"from\":\"" FMX_SENDER "\","
+            "\"to\":\"node-b\",\"kind\":\"note\",\"body\":\"fifo check\","
+            "\"ref\":\"ref-fifo-1\"}\n";
+        const char *sent_row =
+            "{\"key\":\"k-fifo\",\"seq\":7,\"to\":\"node-b\",\"ref\":\"ref-fifo-1\"}\n";
+        fmx_isolate("sent_fifo_single_open");
+        fmx_prime_mail();
+        fmx_state_file("mail", "outbox.jsonl", note_row, false);
+        ASSERT(snprintf(dir, sizeof(dir), "%s/z23/dev/steer", g_fmx_state) < (int)sizeof(dir));
+        ASSERT(snprintf(fifo, sizeof(fifo), "%s/sent.jsonl", dir) < (int)sizeof(fifo));
+        ASSERT(mkdir(dir, 0700) == 0 || errno == EEXIST);
+        ASSERT(mkfifo(fifo, 0600) == 0);
+        ASSERT(pipe(wp) == 0 && pipe(rp) == 0);
+        ASSERT(fflush(NULL) == 0);
+        pid_t writer = fork();
+        if (writer == 0) {
+            (void)close(wp[0]);
+            (void)close(rp[0]);
+            (void)close(rp[1]);
+            fmx_fifo_write_once_child(fifo, sent_row);
+        }
+        pid_t reader = writer >= 0 ? fork() : -1;
+        if (reader == 0) {
+            (void)close(rp[0]);
+            (void)close(wp[0]);
+            (void)close(wp[1]);
+            fmx_fifo_brief_reader_child();
+        }
+        (void)close(wp[1]); wp[1] = -1;
+        (void)close(rp[1]); rp[1] = -1;
+        int ok = (writer >= 0 && reader >= 0)
+            ? fmx_wait_pair_pipes(writer, wp[0], reader, rp[0])
+            : (fmx_kill_reap(writer), 0);
+        (void)close(wp[0]); wp[0] = -1;
+        (void)close(rp[0]); rp[0] = -1;
+        ASSERT(writer >= 0 && reader >= 0 && ok);
+        fmx_restore();
+        PASS();
+    }
+
+_test_next:;
+    if (wp[0] >= 0) (void)close(wp[0]);
+    if (wp[1] >= 0) (void)close(wp[1]);
+    if (rp[0] >= 0) (void)close(rp[0]);
+    if (rp[1] >= 0) (void)close(rp[1]);
+    fmx_restore();
+    return failures;
+}
+#endif
+#endif
+
 int test_fleet_steer(void);
 int fmx_task_projection_checks(void);
 int test_fleet_steer(void)
@@ -14311,6 +14569,12 @@ int test_fleet_steer(void)
     failures += fmx_t_duplicate();
     failures += fmx_t_lifecycle();
     failures += fmx_t_sent_needs_receiver();
+#ifdef ZCL_TESTING
+    failures += fmx_t_sent_cache_append_between_lookups();
+#if !defined(_WIN32)
+    failures += fmx_t_sent_cache_fifo_single_open();
+#endif
+#endif
     failures += fmx_t_sent_local_ack();
     failures += fmx_t_sent_framing();
     failures += fmx_t_ack_framing();

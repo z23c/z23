@@ -1255,7 +1255,76 @@ static void fmc_payload_sum(const char *to, const char *body,
 /* Find the recorded accept for key. On hit, seq takes the delivery identity
  * and sum takes the recorded payload digest ("" when the row predates
  * digests, which the caller treats as unverifiable, never as a match). */
-static int fmc_revoke_read_line(FILE *f, char line[FMC_LINE_CAP]);
+enum { FMC_READ_BUF = 16384 };
+
+struct fmc_line_buf {
+    FILE *f;
+    size_t pos;
+    size_t len;
+    size_t bytes_read;
+    char buf[FMC_READ_BUF];
+};
+
+static void fmc_line_buf_init(struct fmc_line_buf *r, FILE *f)
+{
+    r->f = f;
+    r->pos = 0;
+    r->len = 0;
+    r->bytes_read = 0;
+}
+
+static bool fmc_line_buf_refill(struct fmc_line_buf *r)
+{
+    r->pos = 0;
+    r->len = fread(r->buf, 1, sizeof(r->buf), r->f);
+    if (r->len <= SIZE_MAX - r->bytes_read)
+        r->bytes_read += r->len;
+    else
+        r->bytes_read = SIZE_MAX;
+    return r->len > 0;
+}
+
+static int fmc_line_buf_finish(struct fmc_line_buf *r,
+                               char line[FMC_LINE_CAP], size_t out)
+{
+    bool over = out + 1 == FMC_LINE_CAP && line[out - 1] != '\n' &&
+                (r->pos < r->len || fmc_line_buf_refill(r));
+    if (ferror(r->f) || over) {
+        LOG_ERROR(FMC_LOG, "revoke: sent row unreadable or exceeds bound");
+        return -1;
+    }
+    line[out] = '\0';
+    if (out && !json_valid(line, out)) {
+        LOG_ERROR(FMC_LOG, "steer: malformed sent JSON record");
+        return -1;
+    }
+    return out ? 1 : 0;
+}
+
+/* 1: bounded JSON row, 0: EOF, -1: NUL, oversized row, read error or bad JSON. */
+static int fmc_line_buf_read(struct fmc_line_buf *r, char line[FMC_LINE_CAP])
+{
+    size_t out = 0;
+    while (out + 1 < FMC_LINE_CAP) {
+        if (r->pos == r->len && !fmc_line_buf_refill(r))
+            break;
+        size_t avail = r->len - r->pos;
+        size_t room = (FMC_LINE_CAP - 1) - out;
+        size_t take = avail < room ? avail : room;
+        const char *nl = memchr(r->buf + r->pos, '\n', take);
+        size_t seg = nl ? (size_t)(nl - (r->buf + r->pos)) + 1 : take;
+        if (memchr(r->buf + r->pos, '\0', seg) != NULL) {
+            LOG_ERROR(FMC_LOG, "revoke: NUL in sent row");
+            return -1;
+        }
+        memcpy(line + out, r->buf + r->pos, seg);
+        out += seg;
+        r->pos += seg;
+        if (nl)
+            break;
+    }
+    return fmc_line_buf_finish(r, line, out);
+}
 static bool fmc_sent_match(const char *line, const char *key, long long *seq,
                            char sum[17])
 {
@@ -1304,7 +1373,9 @@ static int fmc_sent_find(const char *path, const char *key, long long *seq,
     f = fopen(path, "rb");
     if (!f)
         return errno == ENOENT ? 0 : -1;
-    while ((read_rc = fmc_revoke_read_line(f, line)) > 0) {
+    struct fmc_line_buf r;
+    fmc_line_buf_init(&r, f);
+    while ((read_rc = fmc_line_buf_read(&r, line)) > 0) {
         long long candidate; char digest[17] = {0};
         if (fmc_sent_match(line, key, &candidate, digest)) {
             if (!fmc_sent_owner(line, grant, digest, keyed)) {
@@ -1339,25 +1410,280 @@ static bool fmc_sent_path_read(char *out, size_t cap)
     return n > 0 && (size_t)n < cap;
 }
 
-/* True when THIS host sent that exact mail row through steer: one
- * sent.jsonl receipt recording the same seq and the same recipient. The
- * recipient is compared too because inbox.<peer>.jsonl rows carry the
- * peer's own seq numbering, so seq alone could collide with ours. Such a
- * row is never reported "delivered" on the strength of our own outbox. */
-static bool fmc_sent_by_us(const char *path, long long seq, const char *to)
+struct fmc_sent_entry {
+    long long seq;
+    char to[FMC_NAME_MAX + 1];
+};
+
+struct fmc_sent_stamp {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    long long mtime_sec;
+    long mtime_nsec;
+    long long ctime_sec;
+    long ctime_nsec;
+};
+
+static void fmc_sent_stamp_fill(struct fmc_sent_stamp *out,
+                                const struct stat *st)
 {
-    FILE *f;
+    out->dev = st->st_dev;
+    out->ino = st->st_ino;
+    out->size = st->st_size;
+#if defined(__APPLE__)
+    out->mtime_sec = (long long)st->st_mtimespec.tv_sec;
+    out->mtime_nsec = st->st_mtimespec.tv_nsec;
+    out->ctime_sec = (long long)st->st_ctimespec.tv_sec;
+    out->ctime_nsec = st->st_ctimespec.tv_nsec;
+#elif defined(_WIN32)
+    out->mtime_sec = (long long)st->st_mtime;
+    out->mtime_nsec = 0;
+    out->ctime_sec = (long long)st->st_ctime;
+    out->ctime_nsec = 0;
+#else
+    out->mtime_sec = (long long)st->st_mtim.tv_sec;
+    out->mtime_nsec = st->st_mtim.tv_nsec;
+    out->ctime_sec = (long long)st->st_ctim.tv_sec;
+    out->ctime_nsec = st->st_ctim.tv_nsec;
+#endif
+}
+
+static bool fmc_sent_stamp_eq(const struct fmc_sent_stamp *a,
+                              const struct fmc_sent_stamp *b)
+{
+    if (a->dev != b->dev || a->ino != b->ino || a->size != b->size)
+        return false;
+    return a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
+           a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec;
+}
+
+/* Disposable request-local index of sent.jsonl for fleet.steer.brief.
+ * Loaded lazily on the first fmc_sent_by_us query within one brief pass and
+ * revalidated against stat(path) metadata (dev, ino, size, mtime/ctime ns) on
+ * every lookup so authorized appends, creations, truncations, or replacements
+ * between lookups invalidate and reload safely. Non-regular files and OOM
+ * disable the cache and fall back to the direct scan; mid-read mutations
+ * fall back conservatively on miss and reload on the next lookup. */
+static thread_local struct fmc_sent_cache {
+    bool active;
+    bool loaded;
+    bool valid;
+    bool has_stat;
+    bool missing_ok;
+    bool torn;
+    struct fmc_sent_stamp stamp;
+    char path[4096 + 32];
+    struct zcl_frame frame;
+    struct fmc_sent_entry *entries;
+    size_t count;
+    size_t cap;
+} s_fmc_sent_cache;
+
+#ifdef ZCL_TESTING
+static void (*s_fmc_after_sent_lookup)(void);
+void zcl_fleet_steer_test_set_after_sent_lookup(void (*hook)(void));
+void zcl_fleet_steer_test_set_after_sent_lookup(void (*hook)(void))
+{
+    s_fmc_after_sent_lookup = hook;
+}
+#endif
+
+static int fmc_sent_entry_cmp(const void *a, const void *b)
+{
+    const struct fmc_sent_entry *x = a;
+    const struct fmc_sent_entry *y = b;
+    if (x->seq < y->seq)
+        return -1;
+    if (x->seq > y->seq)
+        return 1;
+    return strcmp(x->to, y->to);
+}
+
+static void fmc_sent_cache_end(void)
+{
+    zcl_frame_free(&s_fmc_sent_cache.frame);
+    memset(&s_fmc_sent_cache, 0, sizeof(s_fmc_sent_cache));
+}
+
+static void fmc_sent_cache_reset_state(struct fmc_sent_cache *sc)
+{
+    sc->count = 0;
+    sc->loaded = false;
+    sc->valid = false;
+    sc->has_stat = false;
+    sc->missing_ok = false;
+    sc->torn = false;
+}
+
+static void fmc_sent_cache_begin(const char *path)
+{
+    fmc_sent_cache_end();
+    if (!path || !path[0])
+        return;
+    size_t n = strlen(path);
+    if (n >= sizeof(s_fmc_sent_cache.path))
+        return;
+    memcpy(s_fmc_sent_cache.path, path, n + 1);
+    s_fmc_sent_cache.active = true;
+}
+
+static bool fmc_sent_cache_fresh(const struct fmc_sent_cache *sc)
+{
+    struct stat cur;
+    if (!sc->loaded)
+        return false;
+    if (stat(sc->path, &cur) != 0)
+        return sc->missing_ok && errno == ENOENT;
+    if (!sc->has_stat || !S_ISREG(cur.st_mode))
+        return false;
+    struct fmc_sent_stamp now;
+    fmc_sent_stamp_fill(&now, &cur);
+    return fmc_sent_stamp_eq(&now, &sc->stamp);
+}
+
+static bool fmc_sent_cache_push(struct fmc_sent_cache *sc, long long seq,
+                                const char *to)
+{
+    if (sc->count == sc->cap) {
+        size_t next = sc->cap ? sc->cap * 2u : 256u;
+        if (next < sc->cap || next > SIZE_MAX / sizeof(*sc->entries))
+            return false;
+        struct fmc_sent_entry *grown = zcl_frame_grow(
+            &sc->frame, sc->entries, sc->cap * sizeof(*sc->entries),
+            next * sizeof(*sc->entries), "fleet_steer.sent_cache");
+        if (!grown)
+            return false;
+        sc->entries = grown;
+        sc->cap = next;
+    }
+    size_t n = strlen(to);
+    if (n > FMC_NAME_MAX)
+        return false;
+    sc->entries[sc->count].seq = seq;
+    memcpy(sc->entries[sc->count].to, to, n + 1);
+    sc->count++;
+    return true;
+}
+
+static int fmc_sent_cache_read_rows(struct fmc_sent_cache *sc, FILE *f,
+                                    size_t *bytes_read, bool *oom)
+{
+    struct fmc_line_buf r;
+    char line[FMC_LINE_CAP];
+    char rto[FMC_NAME_MAX + 1];
+    long long rseq = -1;
+    int read_rc;
+    *oom = false;
+    fmc_line_buf_init(&r, f);
+    while ((read_rc = fmc_line_buf_read(&r, line)) > 0) {
+        if (!fmc_grant_line_int(line, "seq", &rseq) || rseq < 0)
+            continue;
+        if (!fmc_grant_line_str(line, "to", rto, sizeof(rto)) || !rto[0])
+            continue;
+        if (!fmc_sent_cache_push(sc, rseq, rto)) {
+            *oom = true;
+            return -1;
+        }
+    }
+    *bytes_read = r.bytes_read;
+    return read_rc;
+}
+
+static void fmc_sent_cache_stamp_after(struct fmc_sent_cache *sc, FILE *f,
+                                       const struct fmc_sent_stamp *before,
+                                       bool failed, size_t bytes_read)
+{
+    struct stat after;
+    if (fstat(fileno(f), &after) != 0 || !S_ISREG(after.st_mode)) {
+        sc->torn = true;
+        return;
+    }
+    struct fmc_sent_stamp cur;
+    fmc_sent_stamp_fill(&cur, &after);
+    if (!fmc_sent_stamp_eq(before, &cur)) {
+        sc->torn = true;
+        return;
+    }
+    if (!failed) {
+        bool same_size = after.st_size >= 0 && bytes_read != SIZE_MAX &&
+                         (uintmax_t)after.st_size == (uintmax_t)bytes_read;
+        if (!same_size) {
+            sc->torn = true;
+            return;
+        }
+    }
+    sc->stamp = cur;
+    sc->has_stat = true;
+}
+
+static bool fmc_sent_cache_load(struct fmc_sent_cache *sc, FILE **passthrough)
+{
+    struct stat st_before;
+    struct fmc_sent_stamp before;
+    size_t bytes_read = 0;
+    bool oom = false;
+    *passthrough = NULL;
+    sc->loaded = true;
+    sc->valid = false;
+    FILE *f = fopen(sc->path, "rb");
+    if (!f) {
+        sc->missing_ok = (errno == ENOENT);
+        return true;
+    }
+    if (fstat(fileno(f), &st_before) != 0 || !S_ISREG(st_before.st_mode)) {
+        *passthrough = f;
+        return false;
+    }
+    fmc_sent_stamp_fill(&before, &st_before);
+    int read_rc = fmc_sent_cache_read_rows(sc, f, &bytes_read, &oom);
+    if (oom) {
+        (void)fclose(f);
+        return false;
+    }
+    bool io_err = ferror(f) != 0;
+    bool failed = read_rc < 0 || io_err;
+    if (!io_err)
+        fmc_sent_cache_stamp_after(sc, f, &before, failed, bytes_read);
+    if (fclose(f) != 0) {
+        failed = true;
+        sc->has_stat = false;
+        sc->torn = false;
+    }
+    if (!failed) {
+        if (sc->count > 1)
+            qsort(sc->entries, sc->count, sizeof(*sc->entries),
+                  fmc_sent_entry_cmp);
+        sc->valid = true;
+    }
+    return true;
+}
+
+static bool fmc_sent_cache_has(const struct fmc_sent_cache *sc,
+                               long long seq, const char *to)
+{
+    if (!sc->valid || sc->count == 0)
+        return false;
+    struct fmc_sent_entry key;
+    size_t n = strlen(to);
+    if (n > FMC_NAME_MAX)
+        return false;
+    key.seq = seq;
+    memcpy(key.to, to, n + 1);
+    return bsearch(&key, sc->entries, sc->count, sizeof(*sc->entries),
+                   fmc_sent_entry_cmp) != NULL;
+}
+
+static bool fmc_sent_by_us_scan_stream(FILE *f, long long seq, const char *to)
+{
+    struct fmc_line_buf r;
     char line[FMC_LINE_CAP];
     char rto[FMC_NAME_MAX + 1];
     long long rseq = -1;
     bool ours = false;
     int read_rc;
-    if (!path || !path[0] || seq < 0 || !to || !to[0])
-        return false;
-    f = fopen(path, "rb");
-    if (!f)
-        return false;
-    while ((read_rc = fmc_revoke_read_line(f, line)) > 0) {
+    fmc_line_buf_init(&r, f);
+    while ((read_rc = fmc_line_buf_read(&r, line)) > 0) {
         if (!fmc_grant_line_int(line, "seq", &rseq) || rseq != seq)
             continue;
         if (!fmc_grant_line_str(line, "to", rto, sizeof(rto)))
@@ -1367,6 +1693,54 @@ static bool fmc_sent_by_us(const char *path, long long seq, const char *to)
     bool failed = read_rc < 0 || ferror(f) != 0;
     failed |= fclose(f) != 0;
     return !failed && ours;
+}
+
+static bool fmc_sent_by_us_scan(const char *path, long long seq, const char *to)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return false;
+    return fmc_sent_by_us_scan_stream(f, seq, to);
+}
+
+static bool fmc_sent_by_us_lookup(const char *path, long long seq,
+                                  const char *to)
+{
+    struct fmc_sent_cache *sc = &s_fmc_sent_cache;
+    if (!sc->active || strcmp(sc->path, path) != 0)
+        return fmc_sent_by_us_scan(path, seq, to);
+    if (!fmc_sent_cache_fresh(sc)) {
+        FILE *passthrough = NULL;
+        fmc_sent_cache_reset_state(sc);
+        if (!fmc_sent_cache_load(sc, &passthrough)) {
+            fmc_sent_cache_end();
+            if (passthrough)
+                return fmc_sent_by_us_scan_stream(passthrough, seq, to);
+            return fmc_sent_by_us_scan(path, seq, to);
+        }
+    }
+    if (fmc_sent_cache_has(sc, seq, to))
+        return true;
+    if (sc->torn)
+        return fmc_sent_by_us_scan(path, seq, to);
+    return false;
+}
+
+/* True when THIS host sent that exact mail row through steer: one
+ * sent.jsonl receipt recording the same seq and the same recipient. The
+ * recipient is compared too because inbox.<peer>.jsonl rows carry the
+ * peer's own seq numbering, so seq alone could collide with ours. Such a
+ * row is never reported "delivered" on the strength of our own outbox. */
+static bool fmc_sent_by_us(const char *path, long long seq, const char *to)
+{
+    if (!path || !path[0] || seq < 0 || !to || !to[0])
+        return false;
+    bool ours = fmc_sent_by_us_lookup(path, seq, to);
+#ifdef ZCL_TESTING
+    if (s_fmc_after_sent_lookup)
+        s_fmc_after_sent_lookup();
+#endif
+    return ours;
 }
 
 /* ── in-process sibling calls ────────────────────────────────────────────
@@ -5765,6 +6139,7 @@ static bool fmc_brief_compact_history(const struct zcl_command_request *req,
     const char *fail = NULL;
     json_init(&history);
     json_set_array(&history);
+    fmc_sent_cache_begin(c->sent_path);
     if (!fmc_compact_collect_refs(fresh, c, &refs))
         fail = "history_ref_cap";
     else if (refs.count) {
@@ -5788,6 +6163,7 @@ static bool fmc_brief_compact_history(const struct zcl_command_request *req,
         fmc_brief_token_changes(c, fresh, &history, view);
         fmc_typed_index_end(c, &index);
     }
+    fmc_sent_cache_end();
     json_free(&history);
     return !fail;
 }
@@ -5938,6 +6314,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
     view->count = (long long)n;
     fmc_window_keep_presence(c->fr, &rows, &c->win);
     struct zcl_fleet_typed_index index;
+    fmc_sent_cache_begin(c->sent_path);
     fmc_typed_index_begin(c, &index, &rows);
     /* The pass feeds roster, tallies, candidates and the
      * stale-directive scan on every path. The changes feed differs: the
@@ -5964,6 +6341,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
         fmc_brief_resume_changes(req, c, missing, view, &rows, resume);
     fmc_stale_summary(c->blockers, c->stale, &c->ex);
     fmc_typed_index_end(c, &index);
+    fmc_sent_cache_end();
     json_free(&rows);
     return view->cursor;
 }
@@ -8461,7 +8839,9 @@ static int fmc_sent_ref_clash(const char *path, const char *ref, const char *key
     f = fopen(path, "rb");
     if (!f)
         return errno == ENOENT ? 0 : -1;
-    while ((read_rc = fmc_revoke_read_line(f, line)) > 0) {
+    struct fmc_line_buf r;
+    fmc_line_buf_init(&r, f);
+    while ((read_rc = fmc_line_buf_read(&r, line)) > 0) {
         int one = fmc_sent_line_clashes(line, ref, key);
         if (one < 0) {
             read_rc = -1;
@@ -9953,32 +10333,6 @@ static bool fmc_ref_seen(char refs[][FMC_REF_MAX + 1], size_t nrefs,
 static int fmc_ref_compare(const void *a, const void *b)
 { return strcmp(a, b); }
 
-/* 1: bounded text row, 0: EOF, -1: NUL, oversized row or read error. */
-static int fmc_revoke_read_line(FILE *f, char line[FMC_LINE_CAP])
-{
-    size_t len = 0;
-    int ch;
-    while (len + 1 < FMC_LINE_CAP && (ch = fgetc(f)) != EOF) {
-        if (ch == '\0') {
-            LOG_ERROR(FMC_LOG, "revoke: NUL in sent row");
-            return -1;
-        }
-        line[len++] = (char)ch;
-        if (ch == '\n') break;
-    }
-    if (ferror(f) || (len + 1 == FMC_LINE_CAP && line[len - 1] != '\n' &&
-                     (fgetc(f) != EOF || ferror(f)))) {
-        LOG_ERROR(FMC_LOG, "revoke: sent row unreadable or exceeds bound");
-        return -1;
-    }
-    line[len] = '\0';
-    if (len && !json_valid(line, len)) {
-        LOG_ERROR(FMC_LOG, "steer: malformed sent JSON record");
-        return -1;
-    }
-    return len ? 1 : 0;
-}
-
 /* Page distinct refs after the previous lexical cursor. Each read has a
  * 4096-row budget; SIZE_MAX refuses coverage. Rows without a grant
  * or ref are skipped; an absent store yields 0. */
@@ -9986,6 +10340,7 @@ static size_t fmc_revoke_refs(const char *sent_path, const char *grant_id,
                               char refs[][FMC_REF_MAX + 1], const char *after)
 {
     FILE *f;
+    struct fmc_line_buf r;
     char line[FMC_LINE_CAP];
     char grant[64], ref[FMC_REF_MAX + 1];
     size_t nrefs = 0, rows = 0, cap = 64;
@@ -9993,7 +10348,8 @@ static size_t fmc_revoke_refs(const char *sent_path, const char *grant_id,
     f = fopen(sent_path, "rb");
     if (!f)
         return errno == ENOENT ? 0 : SIZE_MAX;
-    while ((read_rc = fmc_revoke_read_line(f, line)) > 0) {
+    fmc_line_buf_init(&r, f);
+    while ((read_rc = fmc_line_buf_read(&r, line)) > 0) {
         if (++rows > 4096) { nrefs = SIZE_MAX; break; }
         if (!fmc_grant_line_str(line, "grant", grant, sizeof(grant)))
             continue;
