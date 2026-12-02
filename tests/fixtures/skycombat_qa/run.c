@@ -483,6 +483,13 @@ static void qa_print_clock(void)
         fprintf(stdout, "QA_CLOCK frames=%u ticks=%llu time=%.6f\n", qa_frames,
                 (unsigned long long)sky_game_runtime_ticks(), sky_game_runtime_time());
 }
+static void qa_print_pacing(void)
+{
+    if (qa_paced_fixture) printf("QA_PACING fps=%u frames=%u ticks=%llu render_only=%u sim=%u guns=%u boosts=%u\n",
+        qa_target_fps, qa_frames, (unsigned long long)sky_game_runtime_ticks(),
+        qa_render_only, qa_ticks, qa_weapon_manager_calls, qa_sonic_calls);
+}
+
 static int qa_finish(int result, FILE *agent_input)
 {
     if (qa_bad_stdio) result = 4;
@@ -499,9 +506,7 @@ static int qa_finish(int result, FILE *agent_input)
         result, qa_windows, qa_frames, qa_closed, qa_destroyed, qa_unloads);
     qa_print_seed();
     qa_print_clock();
-    if (qa_paced_fixture) printf("QA_PACING fps=%u frames=%u ticks=%llu render_only=%u sim=%u guns=%u boosts=%u\n",
-        qa_target_fps, qa_frames, (unsigned long long)sky_game_runtime_ticks(),
-        qa_render_only, qa_ticks, qa_weapon_manager_calls, qa_sonic_calls);
+    qa_print_pacing();
     if (qa_agent && !(qa_original_closed & 4u)) fprintf(stderr, "QA_AGENT ticks=%u keys=%u polls=%u stick=%.3f,%.3f\n",
         qa_ticks, qa_keys, qa_polls, (double)qa_stick_x, (double)qa_stick_y);
     if (qa_resident && !(qa_original_closed & 4u)) fprintf(stderr, "QA_RESIDENT events=%u\n", qa_events);

@@ -616,14 +616,20 @@ static bool parse_game_capture(const char *argument, struct game_option_input *i
     return true;
 }
 
+static bool parse_game_render(const char *argument, struct game_option_input *input)
+{
+    if (input->render_120 || strcmp(argument, "--render-fps=120") != 0) return false;
+    input->render_120 = true;
+    return true;
+}
+
 static bool parse_game_argument(int argc, char **argv, int *index,
                                 struct game_option_input *input)
 {
     const char *argument = argv[*index];
     if (!argument) return false;
     if (strncmp(argument, "--render-fps=", 13) == 0) {
-        if (input->render_120 || strcmp(argument, "--render-fps=120") != 0) return false;
-        input->render_120 = true;
+        return parse_game_render(argument, input);
     } else if (strncmp(argument, "--capture=", 10) == 0) {
         if (!parse_game_capture(argument, input)) return false;
     } else if (strncmp(argument, "--qa-frames=", 12) == 0) {
@@ -645,6 +651,15 @@ static bool parse_game_argument(int argc, char **argv, int *index,
     return true;
 }
 
+static bool game_options_compatible(const struct game_option_input *input)
+{
+    if (input->agent && input->seen_frames) return false;
+    if (input->render_120 && (input->agent || input->seen_frames)) return false;
+    if (input->capture_path && (input->agent || !input->seen_frames)) return false;
+    return input->resident_agent == (input->nonce != NULL) &&
+        !(input->seen_seed && !input->agent && !input->seen_frames);
+}
+
 /* Compose strict option contracts without opening a window on refusal.
  * Caller outputs change only after every option has been accepted. */
 static bool parse_game_options(int argc, char **argv,
@@ -656,10 +671,7 @@ static bool parse_game_options(int argc, char **argv,
     for (int i = 1; i < argc; ++i)
         if (!parse_game_argument(argc, argv, &i, &input)) return false;
     struct sky_expr_option candidate;
-    if (input.agent && input.seen_frames) return false;
-    if (input.render_120 && (input.agent || input.seen_frames)) return false;
-    if (input.capture_path && (input.agent || !input.seen_frames)) return false;
-    if (input.resident_agent != (input.nonce != NULL) || (input.seen_seed && !input.agent && !input.seen_frames)) return false;
+    if (!game_options_compatible(&input)) return false;
     if (!sky_expr_option_parse(input.hud_argc, input.hud_argv, &candidate)) return false;
     *option = candidate;
     *frames = input.frames;
@@ -721,6 +733,28 @@ static bool game_capture_save(const char *path, const struct sky_agent_capture *
     return ok;
 }
 
+static bool open_game_window(bool agent, unsigned qa_frames, bool render_120)
+{
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT |
+                   (render_120 ? 0 : FLAG_VSYNC_HINT));
+    InitWindow((agent || qa_frames) ? 960 : SCREEN_WIDTH,
+               (agent || qa_frames) ? 540 : SCREEN_HEIGHT,
+               "Sky Combat - Multiplayer Ultimate");
+    if (!IsWindowReady()) {
+        fprintf(stderr, "Sky Combat: window initialization failed\n");
+        return false;
+    }
+    SetTargetFPS(render_120 ? 120 : TARGET_FPS);
+    return true;
+}
+
+static void configure_game_clock(bool agent, uint32_t seed, unsigned qa_frames, bool render_120)
+{
+    sky_game_runtime_begin(agent, seed);
+    if (qa_frames) sky_game_runtime_fix_step();
+    else if (render_120) sky_game_runtime_enable_ticks();
+}
+
 /* Keep admission and completion checks separate from the gameplay loop. */
 static int prepare_game_window(int argc, char **argv, unsigned *qa_frames,
                                struct sky_expr_option *option, bool *agent_mode,
@@ -750,20 +784,8 @@ static int prepare_game_window(int argc, char **argv, unsigned *qa_frames,
         return 1;
     }
     if (*agent_mode) SetTraceLogCallback(agent_trace_to_stderr);
-    /* Initialize window */
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT |
-                   (*render_120 ? 0 : FLAG_VSYNC_HINT));
-    InitWindow((*agent_mode || *qa_frames) ? 960 : SCREEN_WIDTH,
-               (*agent_mode || *qa_frames) ? 540 : SCREEN_HEIGHT,
-               "Sky Combat - Multiplayer Ultimate");
-    if (!IsWindowReady()) {
-        fprintf(stderr, "Sky Combat: window initialization failed\n");
-        return 1;
-    }
-    SetTargetFPS(*render_120 ? 120 : TARGET_FPS);
-    sky_game_runtime_begin(*agent_mode, seed);
-    if (*qa_frames) sky_game_runtime_fix_step();
-    else if (*render_120) sky_game_runtime_enable_ticks();
+    if (!open_game_window(*agent_mode, *qa_frames, *render_120)) return 1;
+    configure_game_clock(*agent_mode, seed, *qa_frames, *render_120);
     return 0;
 }
 static bool game_systems_ready(const multiplayer_game_t *game)
