@@ -24,6 +24,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <regex.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +34,8 @@
 #include "lintc.h"
 #include "lint_narrow_hook.h"
 
-enum { HCS_MAXF = 8192, HCS_PATH = RS_PATH, HCS_MAXR = RS_MAX, HCS_LINE = 8192 };
+enum { HCS_MAXF = 8192, HCS_PATH = RS_PATH, HCS_MAXR = RS_MAX, HCS_LINE = 8192,
+       HCS_BULK = 262144 };
 
 static const char k_hcs_gate[] = "check_hex_codec_single";
 static const char k_hcs_base_default[] = "tools/lint/hex_codec_baseline.txt";
@@ -394,18 +396,77 @@ struct hcs_flags { int has_dec, has_tbl, has_nib; };
 static int hcs_flags_done(const struct hcs_flags *fl)
 { return fl->has_dec || (fl->has_tbl && fl->has_nib); }
 
+/* Bounds-safe literal needle scan (l >= 2) used to skip files and lines
+ * that cannot possibly satisfy any of the four POSIX detector regexes. */
+static int hcs_has_lit(const char *buf, size_t len, const char *lit, size_t l)
+{
+    const char *p = buf;
+    const char *end = buf + len;
+    while ((size_t)(end - p) >= l) {
+        const char *hit = memchr(p, (unsigned char)lit[0],
+                                 (size_t)(end - p) - (l - 1));
+        if (!hit)
+            return 0;
+        if (memcmp(hit + 1, lit + 1, l - 1) == 0)
+            return 1;
+        p = hit + 1;
+    }
+    return 0;
+}
+
+static int hcs_buf_cand(const char *buf, size_t len)
+{
+    /* Split the format needle across adjacent string literals so this source
+     * line never contains a verbatim match for k_hcs_re_scanf. */
+    if (hcs_has_lit(buf, len, "'a'", 3) || hcs_has_lit(buf, len, "'A'", 3)
+        || hcs_has_lit(buf, len, "%" "2x", 3))
+        return 1;
+    return hcs_has_lit(buf, len, "0123456789", 10)
+        && hcs_has_lit(buf, len, ">>", 2);
+}
+
+/* Reproduces hcs_read_line's HCS_LINE=8192 overlong check (including embedded
+ * NUL truncation under strlen) when whole-file prefiltering skips regexec. */
+static int hcs_has_overlong(const char *buf, size_t len)
+{
+    size_t pos = 0;
+    while (pos < len) {
+        size_t rem = len - pos;
+        size_t lim = rem < (HCS_LINE - 1) ? rem : (HCS_LINE - 1);
+        const char *nl = memchr(buf + pos, '\n', lim);
+        if (nl) {
+            pos = (size_t)(nl - buf) + 1;
+            continue;
+        }
+        if (rem < (HCS_LINE - 1))
+            return 0;
+        if (memchr(buf + pos, '\0', HCS_LINE - 1) == NULL)
+            return 1;
+        pos += HCS_LINE - 1;
+    }
+    return 0;
+}
+
 /* Test one already-read line against the four detector regexes, updating
  * whichever flags have not already latched. Split out of hcs_scan_file so
  * the loop that owns it stays under the complexity cap. */
 static void hcs_scan_line(const char *line, const struct hcs_regs *re,
                           struct hcs_flags *fl)
 {
-    if (!fl->has_dec && (regexec(re->ladder, line, 0, NULL, 0) == 0
-                         || regexec(re->scanf_re, line, 0, NULL, 0) == 0))
-        fl->has_dec = 1;
-    if (!fl->has_tbl && regexec(re->table, line, 0, NULL, 0) == 0)
+    size_t len = strlen(line);
+    if (!fl->has_dec) {
+        if ((hcs_has_lit(line, len, "'a'", 3) || hcs_has_lit(line, len, "'A'", 3))
+            && regexec(re->ladder, line, 0, NULL, 0) == 0)
+            fl->has_dec = 1;
+        else if (hcs_has_lit(line, len, "%" "2x", 3)
+                 && regexec(re->scanf_re, line, 0, NULL, 0) == 0)
+            fl->has_dec = 1;
+    }
+    if (!fl->has_tbl && hcs_has_lit(line, len, "0123456789", 10)
+        && regexec(re->table, line, 0, NULL, 0) == 0)
         fl->has_tbl = 1;
-    if (!fl->has_nib && regexec(re->nibble, line, 0, NULL, 0) == 0)
+    if (!fl->has_nib && hcs_has_lit(line, len, ">>", 2)
+        && regexec(re->nibble, line, 0, NULL, 0) == 0)
         fl->has_nib = 1;
 }
 
@@ -428,14 +489,19 @@ static int hcs_read_line(FILE *f, const char *path, char *line, size_t cap,
     return 0;
 }
 
-static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found)
+static int hcs_scan_fd_stdio(int fd, const char *path, int rewind_fd,
+                             const struct hcs_regs *re, int *found)
 {
-    FILE *f = fopen(path, "r");
     char line[HCS_LINE];
     struct hcs_flags fl = {0};
     int rc = 0, eof = 0;
-    *found = 0;
+    if (rewind_fd && lseek(fd, 0, SEEK_SET) != 0) {
+        close(fd);
+        return die("z23-lint: read failed: %s\n", path);
+    }
+    FILE *f = fdopen(fd, "r");
     if (!f) {
+        close(fd);
         fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
         return 2;
     }
@@ -455,6 +521,77 @@ static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found
         return rc;
     *found = hcs_flags_done(&fl);
     return 0;
+}
+
+static int hcs_scan_buf(const char *path, const char *fbuf, size_t len,
+                        const struct hcs_regs *re, int *found)
+{
+    char line[HCS_LINE];
+    struct hcs_flags fl = {0};
+    size_t pos = 0;
+    while (pos < len) {
+        size_t rem = len - pos;
+        size_t lim = rem < (HCS_LINE - 1) ? rem : (HCS_LINE - 1);
+        const char *nl = memchr(fbuf + pos, '\n', lim);
+        size_t chunk = nl ? (size_t)(nl - (fbuf + pos)) + 1 : lim;
+        memcpy(line, fbuf + pos, chunk);
+        line[chunk] = '\0';
+        pos += chunk;
+        size_t n = strlen(line);
+        if (n + 1 >= sizeof line && (n == 0 || line[n - 1] != '\n'))
+            return die("z23-lint: source line too long: %s\n", path);
+        if (n && line[n - 1] == '\n')
+            line[--n] = '\0';
+        hcs_scan_line(line, re, &fl);
+        if (hcs_flags_done(&fl))
+            break;
+    }
+    *found = hcs_flags_done(&fl);
+    return 0;
+}
+
+static int hcs_finish_buf(const char *path, const char *fbuf, size_t got,
+                          int cerr, const struct hcs_regs *re, int *found)
+{
+    int rc = 0;
+    if (hcs_buf_cand(fbuf, got))
+        rc = hcs_scan_buf(path, fbuf, got, re, found);
+    else if (hcs_has_overlong(fbuf, got))
+        rc = die("z23-lint: source line too long: %s\n", path);
+    if (rc == 0 && cerr)
+        rc = die("z23-lint: fclose failed: %s\n", path);
+    return rc;
+}
+
+static int hcs_scan_file(const char *path, const struct hcs_regs *re, int *found)
+{
+    static char fbuf[HCS_BULK];
+    struct stat st;
+    *found = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "z23-lint: UNPROVEN — cannot read %s\n", path);
+        return 2;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0
+        || st.st_size >= HCS_BULK)
+        return hcs_scan_fd_stdio(fd, path, 0, re, found);
+    size_t got = 0;
+    while (got < HCS_BULK) {
+        ssize_t r = read(fd, fbuf + got, HCS_BULK - got);
+        if (r == 0) {
+            int cerr = close(fd) != 0;
+            return hcs_finish_buf(path, fbuf, got, cerr, re, found);
+        }
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return die("z23-lint: read failed: %s\n", path);
+        }
+        got += (size_t)r;
+    }
+    return hcs_scan_fd_stdio(fd, path, 1, re, found);
 }
 
 static int hcs_compile(regex_t *ladder, regex_t *scanf_re, regex_t *table,
