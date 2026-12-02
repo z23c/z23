@@ -6258,6 +6258,7 @@ static bool fmx_dcount_has(const struct fmx_call *b, const char *key)
 static int fmx_t_brief_window_unresolved(void)
 {
     int failures = 0;
+    struct zcl_frame fr = {0};
 
     TEST("steer: a directive whose answer fell out of the window is unresolved, not overdue") {
         struct fmx_call b;
@@ -6527,7 +6528,7 @@ static int fmx_t_brief_window_unresolved(void)
          * so the older one is the first row the page shows. Its answer
          * is outside the window: the change row and its reply read
          * unresolved, as on the plain brief, with no queued age. */
-        ASSERT(zcl_devagent_mail_brief_window(start, sizeof(start),
+        ASSERT(zcl_devagent_mail_brief_window(&fr, start, sizeof(start),
                                               ZCL_DEVAGENT_MAIL_WINDOW_BYTES,
                                               NULL, &cut));
         ASSERT(cut);
@@ -6623,6 +6624,7 @@ static int fmx_t_brief_window_unresolved(void)
     }
 _test_next:;
     fmx_restore();
+    zcl_frame_free(&fr);
     return failures;
 }
 
@@ -9924,6 +9926,7 @@ static int fmx_t_clean_pull(void)
 static int fmx_t_span_gap(void)
 {
     int failures = 0;
+    struct zcl_frame fr = {0};
     TEST("steer: an unexplained first-row gap cannot advance a span cursor") {
         struct json_value rows, row, spans, span;
         json_init(&rows); json_set_array(&rows);
@@ -9939,13 +9942,14 @@ static int fmx_t_span_gap(void)
         ASSERT(json_push_kv_int(&span, "row_end", 15));
         ASSERT(json_push_back(&spans, &span));
         char token[256];
-        ASSERT(zcl_devagent_mail_cursor_prefix_spans(
+        ASSERT(zcl_devagent_mail_cursor_prefix_spans(&fr,
             "0|inbox.a.jsonl:0", "0|inbox.a.jsonl:30",
             &rows, &spans, true, token, sizeof(token)));
         ASSERT_STR_EQ(token, "0|inbox.a.jsonl:0");
         json_free(&span); json_free(&spans); json_free(&row); json_free(&rows);
         PASS();
     } _test_next:;
+    zcl_frame_free(&fr);
     return failures;
 }
 

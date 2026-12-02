@@ -20,6 +20,14 @@ int zcl_devagent_mail_test_read_line(FILE *f, char *buf, size_t cap);
 struct zcl_command_request;
 struct zcl_command_reply;
 struct json_value;
+struct zcl_frame;
+
+/* The mail helpers below take a frame first: the stream set and the page
+ * they build are scratch for one call, taken from that frame and collected
+ * with it, so a helper writes no free. A caller that holds a reply passes
+ * &reply->scratch; one deeper in a pass carries the frame its handler
+ * opened. A frame is valid when zero-initialized and is released by one
+ * zcl_frame_free (base/frame.h). */
 
 /* Internal authenticated steer entry: key digest is not public mail input. */
 void zcl_devagent_mail_steer_post(const struct zcl_command_request *request,
@@ -46,11 +54,11 @@ bool zcl_devagent_receive_admission(const char *ref, const char *body,
 
 /* Pure cursor projection for a native merge prefix. Rows must carry native
  * stream/start/end provenance; this grants no read or mutation authority. */
-bool zcl_devagent_mail_cursor_prefix(const char *resume, const char *end_token,
-    const struct json_value *rows, char *out, size_t cap);
-bool zcl_devagent_mail_cursor_prefix_spans(const char *resume, const char *end_token,
-    const struct json_value *rows, const struct json_value *spans, bool trailing,
-    char *out, size_t cap);
+bool zcl_devagent_mail_cursor_prefix(struct zcl_frame *fr, const char *resume,
+    const char *end_token, const struct json_value *rows, char *out, size_t cap);
+bool zcl_devagent_mail_cursor_prefix_spans(struct zcl_frame *fr, const char *resume,
+    const char *end_token, const struct json_value *rows, const struct json_value *spans,
+    bool trailing, char *out, size_t cap);
 
 /* Record that `agent` has read through a next_since token. This writes
  * mail/read.<agent> only. It does not move the ack cursor. */
@@ -76,9 +84,9 @@ bool zcl_devagent_mail_record_read(const char *agent, const char *token);
  * *cut false, when a stream cannot be named, opened or fitted, or `since`
  * is not a token this leaf hands out: the caller then reads everything
  * from the start and takes no window. Reads only; grants no authority. */
-bool zcl_devagent_mail_brief_window(char *token, size_t cap,
-                                    long long window, const char *since,
-                                    bool *cut);
+bool zcl_devagent_mail_brief_window(struct zcl_frame *fr, char *token,
+                                    size_t cap, long long window,
+                                    const char *since, bool *cut);
 
 /* One mail line, the pull's own cap. A presence line that does not fit
  * is not returned. */
@@ -95,9 +103,10 @@ bool zcl_devagent_mail_brief_window(char *token, size_t cap,
  * A worker who never posted stays unseen. Reads only; grants no authority. */
 #define ZCL_DEVAGENT_MAIL_PRESENCE_ROLES 16u
 #define ZCL_DEVAGENT_MAIL_PRESENCE_FROMS 64u
-bool zcl_devagent_mail_brief_presence(const char *stream, long long before,
-                                     void (*keep)(const char *line, void *ctx),
-                                     void *ctx);
+bool zcl_devagent_mail_brief_presence(struct zcl_frame *fr,
+                                      const char *stream, long long before,
+                                      void (*keep)(const char *line, void *ctx),
+                                      void *ctx);
 
 /* Internal nonpersisting mail drain. It skips global-max scans while pages
  * remain and replays the final page through the normal path; direct mail

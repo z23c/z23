@@ -25,6 +25,15 @@
  * lock around the size/write pair. Both
  * paths preserve complete row bytes without interleaving concurrent writes.
  *
+ * SCRATCH. A scan's state — its stream set, one page of rows, the pull
+ * state, a presence read — lives for one call and comes from the reply's
+ * frame: zcl_command_reply_free collects it on every return, so this file
+ * writes no free. A helper that holds no reply takes a frame first
+ * (native_devagent.h). Each allocation keeps its label, so a fault is
+ * still injected by name (devagent_mail.streams, .page, .pull, .window,
+ * .prefix, .span_prefix, .resume, .presence) and a failure names the
+ * caller's file and line.
+ *
  * INPUT (zcl.agent_mail_input.v1)
  *   action  required string: "post" | "pull" | "ack". First positional, so
  *           `dev agent mail post --to ...` maps post onto action.
@@ -178,6 +187,7 @@
 #include "command/native_devagent.h"
 
 #include "base/hex.h"
+#include "base/frame.h"
 #include "command/native_devagent_mail_projection.h"
 #include "sha3/sha3.h"
 #include "base/safe_alloc.h"
@@ -1623,6 +1633,8 @@ static bool dvm_pull_parse_filter(const struct zcl_command_request *req,
 
 /* ── streams ── */
 
+/* Close every open stream. The set itself is the frame's and is collected
+ * with the reply. */
 static void dvm_streams_close(struct dvm_pull_state *ps)
 {
     for (size_t i = 0; i < ps->nstreams; i++) {
@@ -1630,7 +1642,6 @@ static void dvm_streams_close(struct dvm_pull_state *ps)
             (void)fclose(ps->streams[i].f);
         ps->streams[i].f = NULL;
     }
-    free(ps->streams);
     ps->streams = NULL;
     ps->nstreams = 0;
 }
@@ -1715,8 +1726,9 @@ static bool dvm_streams_list(const char *maildir,
     }
     platform_private_directory_close(retained);
 #endif
-    ps->streams = (struct dvm_stream *)zcl_calloc(
-        DVM_STREAMS_MAX, sizeof(*ps->streams), "devagent_mail.streams");
+    ps->streams = (struct dvm_stream *)zcl_frame_calloc(
+        &reply->scratch, DVM_STREAMS_MAX, sizeof(*ps->streams),
+        "devagent_mail.streams");
     if (!ps->streams) {
         (void)closedir(d);
         dvm_fail(reply, "MAIL_READ_FAILED", "cannot allocate the stream set",
@@ -2281,8 +2293,10 @@ static bool dvm_token_build(const struct dvm_pull_state *ps, long long floor,
 }
 
 /* Park every current stream at its end. Floor stays 0: a positive scalar
- * floor is refused once a second stream exists. */
-static bool dvm_post_resume_token(const char *maildir, char *token, size_t cap)
+ * floor is refused once a second stream exists. The stream set is taken
+ * from fr and collected with it. */
+static bool dvm_post_resume_token(struct zcl_frame *fr, const char *maildir,
+                                  char *token, size_t cap)
 {
     DIR *d = opendir(maildir);
     struct dirent *ent;
@@ -2291,8 +2305,8 @@ static bool dvm_post_resume_token(const char *maildir, char *token, size_t cap)
     bool ok = false;
     if (!d) return false;
     memset(&ps, 0, sizeof(ps));
-    ps.streams = (struct dvm_stream *)zcl_calloc(
-        DVM_STREAMS_MAX, sizeof(*ps.streams), "devagent_mail.resume");
+    ps.streams = (struct dvm_stream *)zcl_frame_calloc(
+        fr, DVM_STREAMS_MAX, sizeof(*ps.streams), "devagent_mail.resume");
     if (!ps.streams) {
         closedir(d);
         return false;
@@ -2303,7 +2317,6 @@ static bool dvm_post_resume_token(const char *maildir, char *token, size_t cap)
         qsort(ps.streams, ps.nstreams, sizeof(*ps.streams), dvm_stream_name_cmp);
     if (add_ok && ps.nstreams > 0)
         ok = dvm_token_build(&ps, 0, token, cap);
-    free(ps.streams);
     closedir(d);
     return ok;
 }
@@ -2312,7 +2325,8 @@ static void dvm_post_attach_resume(struct zcl_command_reply *reply,
                                    const char *maildir)
 {
     char token[DVM_TOKEN_CAP];
-    if (!dvm_post_resume_token(maildir, token, sizeof(token))) return;
+    if (!dvm_post_resume_token(&reply->scratch, maildir, token, sizeof(token)))
+        return;
     (void)json_push_kv_str(&reply->data, "next_since", token);
 }
 
@@ -2467,7 +2481,8 @@ static bool dvm_window_cut(const struct dvm_pull_state *ps)
  * newest `window` bytes, in name order, the same shape a post returns:
  * the pull that resumes from it needs no other rule. Floor 0, as a
  * positive scalar floor is refused once a second stream exists. */
-bool zcl_devagent_mail_brief_window(char *token, size_t cap, long long window,
+bool zcl_devagent_mail_brief_window(struct zcl_frame *fr, char *token,
+                                    size_t cap, long long window,
                                     const char *since, bool *cut)
 {
     struct dvm_pull_state ps;
@@ -2478,8 +2493,8 @@ bool zcl_devagent_mail_brief_window(char *token, size_t cap, long long window,
     if (!token || !dvm_mail_dir(maildir, sizeof(maildir), false))
         return false;
     memset(&ps, 0, sizeof(ps));
-    ps.streams = (struct dvm_stream *)zcl_calloc(
-        DVM_STREAMS_MAX, sizeof(*ps.streams), "devagent_mail.window");
+    ps.streams = (struct dvm_stream *)zcl_frame_calloc(
+        fr, DVM_STREAMS_MAX, sizeof(*ps.streams), "devagent_mail.window");
     if (!ps.streams)
         return false;
     ok = window > 0 && dvm_window_list(maildir, window, &ps);
@@ -2490,7 +2505,6 @@ bool zcl_devagent_mail_brief_window(char *token, size_t cap, long long window,
          dvm_token_build(&ps, 0, token, cap);
     if (ok && cut)
         *cut = dvm_window_cut(&ps);
-    free(ps.streams);
     return ok;
 }
 
@@ -2750,17 +2764,16 @@ static bool dvm_presence_path(const char *stream, char *path, size_t cap)
     return w > 0 && (size_t)w < cap;
 }
 
-/* Bytes [start, start+span) of `f`, or NULL. The caller frees. */
-static char *dvm_presence_read(FILE *f, long long start, long long span,
-                               size_t *nread)
+/* Bytes [start, start+span) of `f` from fr, or NULL. */
+static char *dvm_presence_read(struct zcl_frame *fr, FILE *f, long long start,
+                               long long span, size_t *nread)
 {
-    char *buf = zcl_malloc((size_t)span + 1u, "devagent_mail.presence");
+    char *buf =
+        zcl_frame_alloc(fr, (size_t)span + 1u, "devagent_mail.presence");
     if (!buf)
         return NULL;
-    if (fseek(f, (long)start, SEEK_SET) != 0) {
-        free(buf);
+    if (fseek(f, (long)start, SEEK_SET) != 0)
         return NULL;
-    }
     *nread = fread(buf, 1, (size_t)span, f);
     buf[*nread] = '\0';
     return buf;
@@ -2828,9 +2841,10 @@ static bool dvm_presence_midline(FILE *f, long long start, bool *skip)
     return true;
 }
 
-bool zcl_devagent_mail_brief_presence(const char *stream, long long before,
-                                     void (*keep)(const char *line, void *ctx),
-                                     void *ctx)
+bool zcl_devagent_mail_brief_presence(struct zcl_frame *fr,
+                                      const char *stream, long long before,
+                                      void (*keep)(const char *line, void *ctx),
+                                      void *ctx)
 {
     char path[DVM_PATH_CAP];
     char line[DVM_LINE_CAP];
@@ -2848,45 +2862,32 @@ bool zcl_devagent_mail_brief_presence(const char *stream, long long before,
         return false;
     if (!stream || before <= 0 || !dvm_presence_path(stream, path, sizeof(path)))
         return false;
-    roles = zcl_malloc(sizeof(*roles) * ZCL_DEVAGENT_MAIL_PRESENCE_ROLES,
-                       "devagent_mail.presence.roles");
-    froms = zcl_malloc(sizeof(*froms) * ZCL_DEVAGENT_MAIL_PRESENCE_FROMS,
-                       "devagent_mail.presence.froms");
-    if (!roles || !froms) {
-        free(roles);
-        free(froms);
+    roles = zcl_frame_alloc(
+        fr, sizeof(*roles) * ZCL_DEVAGENT_MAIL_PRESENCE_ROLES,
+        "devagent_mail.presence.roles");
+    froms = zcl_frame_alloc(
+        fr, sizeof(*froms) * ZCL_DEVAGENT_MAIL_PRESENCE_FROMS,
+        "devagent_mail.presence.froms");
+    if (!roles || !froms)
         return false;
-    }
     start = before > ZCL_DEVAGENT_MAIL_WINDOW_BYTES
                 ? before - ZCL_DEVAGENT_MAIL_WINDOW_BYTES
                 : 0;
     span = before - start;
     f = fopen(path, "rb");
-    if (!f) {
-        free(roles);
-        free(froms);
+    if (!f)
         return false;
-    }
     if (!dvm_presence_midline(f, start, &skip)) {
         (void)fclose(f);
-        free(roles);
-        free(froms);
         return false;
     }
-    buf = dvm_presence_read(f, start, span, &nread);
+    buf = dvm_presence_read(fr, f, start, span, &nread);
     (void)fclose(f);
     if (!buf || !dvm_presence_scan(buf, nread, skip, sizeof(line), roles,
-                                   &nrole, froms, &nfrom)) {
-        free(buf);
-        free(roles);
-        free(froms);
+                                   &nrole, froms, &nfrom))
         return false;
-    }
     dvm_kept_emit(NULL, 0, roles, nrole, line, keep, ctx);
     dvm_kept_emit(roles, nrole, froms, nfrom, line, keep, ctx);
-    free(buf);
-    free(roles);
-    free(froms);
     return true;
 }
 
@@ -2971,8 +2972,8 @@ static bool dvm_prefix_input_ok(const char *resume, const char *end_token,
     return resume && end_token && rows && rows->type == JSON_ARR && out && cap > 0;
 }
 
-bool zcl_devagent_mail_cursor_prefix(const char *resume, const char *end_token,
-    const struct json_value *rows, char *out, size_t cap)
+bool zcl_devagent_mail_cursor_prefix(struct zcl_frame *fr, const char *resume,
+    const char *end_token, const struct json_value *rows, char *out, size_t cap)
 {
     if (!dvm_prefix_input_ok(resume, end_token, rows, out, cap)) return false;
     if (rows->num_children == 0) {
@@ -2982,7 +2983,8 @@ bool zcl_devagent_mail_cursor_prefix(const char *resume, const char *end_token,
     }
     if (rows->num_children > 256) return false;
     struct dvm_pull_state ps = {0};
-    ps.streams = zcl_calloc(DVM_STREAMS_MAX, sizeof(*ps.streams), "devagent_mail.prefix");
+    ps.streams = zcl_frame_calloc(fr, DVM_STREAMS_MAX, sizeof(*ps.streams),
+                                  "devagent_mail.prefix");
     if (!ps.streams) return false;
     long long floor = 0;
     bool ok = dvm_prefix_streams(&ps, end_token) && dvm_prefix_base(&ps, resume, &floor) && floor == ps.cursor;
@@ -2990,7 +2992,6 @@ bool zcl_devagent_mail_cursor_prefix(const char *resume, const char *end_token,
     /* Coverage is the stream prefix only. seq.max stays on pull tokens. */
     ps.have_seen_max = false;
     if (ok) ok = dvm_token_build(&ps, floor, out, cap);
-    free(ps.streams);
     return ok;
 }
 
@@ -3061,17 +3062,18 @@ static bool dvm_prefix_spans(struct dvm_pull_state *ps, const struct json_value 
     return true;
 }
 
-bool zcl_devagent_mail_cursor_prefix_spans(const char *resume, const char *end_token,
-    const struct json_value *rows, const struct json_value *spans, bool trailing,
-    char *out, size_t cap)
+bool zcl_devagent_mail_cursor_prefix_spans(struct zcl_frame *fr,
+    const char *resume, const char *end_token, const struct json_value *rows,
+    const struct json_value *spans, bool trailing, char *out, size_t cap)
 {
     if (!dvm_prefix_input_ok(resume, end_token, rows, out, cap) ||
         !spans || spans->type != JSON_ARR || json_size(rows) > 256 ||
         json_size(spans) > DVM_SKIPPED_SPANS_MAX) return false;
     if (!json_size(spans))
-        return zcl_devagent_mail_cursor_prefix(resume, end_token, rows, out, cap);
+        return zcl_devagent_mail_cursor_prefix(fr, resume, end_token, rows, out, cap);
     struct dvm_pull_state ps = {0};
-    ps.streams = zcl_calloc(DVM_STREAMS_MAX, sizeof(*ps.streams), "devagent_mail.span_prefix");
+    ps.streams = zcl_frame_calloc(fr, DVM_STREAMS_MAX, sizeof(*ps.streams),
+                                  "devagent_mail.span_prefix");
     if (!ps.streams) return false;
     long long floor = 0;
     bool ok = dvm_prefix_streams(&ps, end_token) &&
@@ -3085,7 +3087,6 @@ bool zcl_devagent_mail_cursor_prefix_spans(const char *resume, const char *end_t
     }
     ps.have_seen_max = false;
     if (ok) ok = dvm_token_build(&ps, floor, out, cap);
-    free(ps.streams);
     return ok;
 }
 
@@ -3368,6 +3369,7 @@ static void dvm_pull(const struct zcl_command_request *req,
     struct dvm_pull_filter filter;
     struct dvm_pull_state *ps;
     struct dvm_page pg;
+    struct zcl_frame_mark mark;
     char token[DVM_TOKEN_CAP];
     char stored[DVM_TOKEN_CAP];
     if (!dvm_pull_parse_filter(req, reply, &filter) ||
@@ -3376,14 +3378,17 @@ static void dvm_pull(const struct zcl_command_request *req,
         return;
     filter.keep = keep;
     filter.keep_ctx = keep_ctx;
-    ps = (struct dvm_pull_state *)zcl_calloc(1, sizeof(*ps),
-                                             "devagent_mail.pull");
+    /* One page's state, from the reply's frame. The re-run below releases
+     * to this mark first, so it hands the same page out again instead of
+     * holding two. */
+    mark = zcl_frame_mark(&reply->scratch);
+    ps = (struct dvm_pull_state *)zcl_frame_calloc(
+        &reply->scratch, 1, sizeof(*ps), "devagent_mail.pull");
     memset(&pg, 0, sizeof(pg));
-    pg.rows = (struct dvm_row *)zcl_calloc(DVM_PAGE_ROWS, sizeof(*pg.rows),
-                                           "devagent_mail.page");
+    pg.rows = (struct dvm_row *)zcl_frame_calloc(
+        &reply->scratch, DVM_PAGE_ROWS, sizeof(*pg.rows), "devagent_mail.page");
     if (!ps || !pg.rows) {
-        free(ps);
-        free(pg.rows);
+        zcl_frame_release_to(&reply->scratch, mark);
         dvm_fail(reply, "MAIL_READ_FAILED", "cannot allocate one page",
                  maildir);
         return;
@@ -3401,8 +3406,7 @@ static void dvm_pull(const struct zcl_command_request *req,
              * page through the public path so its max scan still precedes
              * the rows and token this internal drain returns. */
             dvm_streams_close(ps);
-            free(ps);
-            free(pg.rows);
+            zcl_frame_release_to(&reply->scratch, mark);
             dvm_pull(req, reply, maildir, false, keep, keep_ctx);
             return;
         }
@@ -3420,8 +3424,7 @@ static void dvm_pull(const struct zcl_command_request *req,
                      "the resume token exceeds its bound", maildir);
     }
     dvm_streams_close(ps);
-    free(ps);
-    free(pg.rows);
+    zcl_frame_release_to(&reply->scratch, mark);
 }
 
 /* ── ack ─────────────────────────────────────────────────────────────────── */

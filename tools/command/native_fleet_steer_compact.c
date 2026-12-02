@@ -185,7 +185,8 @@ static bool fcp_window_start(const char *end, const struct json_value *rows,
  * list), and the cursor resumes right after them: the next brief that
  * passes it as since returns every change left out, once. False, and
  * nothing cut, when the rows carry no exact stream position. */
-static bool fcp_changes_cursor(const struct json_value *data, size_t keep,
+static bool fcp_changes_cursor(struct zcl_frame *fr,
+                               const struct json_value *data, size_t keep,
                                char *out, size_t cap)
 {
     const struct json_value *rows = json_get(data, "changes");
@@ -200,7 +201,7 @@ static bool fcp_changes_cursor(const struct json_value *data, size_t keep,
     json_set_array(&kept);
     for (size_t i = n; ok && i > n - keep; i--)
         ok = json_push_back(&kept, json_at(rows, i - 1));
-    ok = ok && zcl_devagent_mail_cursor_prefix(start, end, &kept, out, cap);
+    ok = ok && zcl_devagent_mail_cursor_prefix(fr, start, end, &kept, out, cap);
     json_free(&kept);
     return ok;
 }
@@ -224,8 +225,8 @@ static void fcp_list_cut(const struct json_value *data, size_t i,
     st->dead[i] = (long long)(n - live - pinned);
 }
 
-static void fcp_cuts(const struct json_value *data, bool cap_changes,
-                     struct fcp_state *st)
+static void fcp_cuts(struct zcl_frame *fr, const struct json_value *data,
+                     bool cap_changes, struct fcp_state *st)
 {
     const struct json_value *window = json_get(data, "alive_window_s");
     st->window = window && window->type == JSON_INT ? json_get_int(window) : 900;
@@ -235,7 +236,7 @@ static void fcp_cuts(const struct json_value *data, bool cap_changes,
     }
     if (st->cut[FCP_CHANGES] <= 0)
         return;
-    if (fcp_changes_cursor(data, st->cap[FCP_CHANGES], st->cursor,
+    if (fcp_changes_cursor(fr, data, st->cap[FCP_CHANGES], st->cursor,
                            sizeof(st->cursor))) {
         st->skip[FCP_CHANGES] = (size_t)st->cut[FCP_CHANGES];
         return;
@@ -404,8 +405,8 @@ static bool fcp_member(struct json_value *out, const char *key,
     return handled || json_push_kv(out, key, v);
 }
 
-bool zcl_fmc_brief_compact(struct json_value *data, bool cap_changes,
-                           const struct json_value *open_work)
+bool zcl_fmc_brief_compact(struct zcl_frame *fr, struct json_value *data,
+                           bool cap_changes, const struct json_value *open_work)
 {
     struct fcp_state st;
     struct json_value out;
@@ -414,7 +415,7 @@ bool zcl_fmc_brief_compact(struct json_value *data, bool cap_changes,
         return false;
     memset(&st, 0, sizeof(st));
     st.open_work = open_work;
-    fcp_cuts(data, cap_changes, &st);
+    fcp_cuts(fr, data, cap_changes, &st);
     json_init(&st.unseen);
     json_set_array(&st.unseen);
     json_init(&out);

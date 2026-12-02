@@ -1864,6 +1864,7 @@ static int test_mail_partial_sources(void)
 static int test_mail_prefix_cursor(void)
 {
     int failures = 0;
+    struct zcl_frame fr = {0};
     struct json_value rows, row;
     json_init(&rows); json_set_array(&rows); json_init(&row); json_set_object(&row);
     TEST("mail: native prefix cursor preserves untouched streams and refuses mismatched floors") {
@@ -1874,14 +1875,14 @@ static int test_mail_prefix_cursor(void)
         char token[256];
         const char *start = "0|inbox.a.jsonl:5,inbox.b.jsonl:7";
         const char *end = "0|inbox.a.jsonl:25,inbox.b.jsonl:37";
-        ASSERT(zcl_devagent_mail_cursor_prefix(start, end, &rows, token, sizeof(token)));
+        ASSERT(zcl_devagent_mail_cursor_prefix(&fr, start, end, &rows, token, sizeof(token)));
         ASSERT_STR_EQ(token, "0|inbox.a.jsonl:15,inbox.b.jsonl:7");
-        ASSERT(zcl_devagent_mail_cursor_prefix(start, "0|inbox.a.jsonl:25", &rows, token, sizeof(token)));
+        ASSERT(zcl_devagent_mail_cursor_prefix(&fr, start, "0|inbox.a.jsonl:25", &rows, token, sizeof(token)));
         ASSERT_STR_EQ(token, "0|inbox.a.jsonl:15");
-        ASSERT(!zcl_devagent_mail_cursor_prefix("1|inbox.a.jsonl:5,inbox.b.jsonl:7", end, &rows, token, sizeof(token)));
-        ASSERT(!zcl_devagent_mail_cursor_prefix(start, "0|inbox.a.jsonl:10,inbox.b.jsonl:37", &rows, token, sizeof(token)));
+        ASSERT(!zcl_devagent_mail_cursor_prefix(&fr, "1|inbox.a.jsonl:5,inbox.b.jsonl:7", end, &rows, token, sizeof(token)));
+        ASSERT(!zcl_devagent_mail_cursor_prefix(&fr, start, "0|inbox.a.jsonl:10,inbox.b.jsonl:37", &rows, token, sizeof(token)));
         json_free(&rows); json_init(&rows); json_set_array(&rows);
-        ASSERT(zcl_devagent_mail_cursor_prefix(start, end, &rows, token, sizeof(token)));
+        ASSERT(zcl_devagent_mail_cursor_prefix(&fr, start, end, &rows, token, sizeof(token)));
         ASSERT_STR_EQ(token, start);
         /* A later returned row does not cover the bytes in front of it. */
         json_free(&rows); json_init(&rows); json_set_array(&rows);
@@ -1890,7 +1891,7 @@ static int test_mail_prefix_cursor(void)
         ASSERT(json_push_kv_int(&row, "row_offset", 20));
         ASSERT(json_push_kv_int(&row, "row_end", 40));
         ASSERT(json_push_back(&rows, &row));
-        ASSERT(zcl_devagent_mail_cursor_prefix("0|outbox.jsonl:0",
+        ASSERT(zcl_devagent_mail_cursor_prefix(&fr, "0|outbox.jsonl:0",
                                                "0|outbox.jsonl:40", &rows,
                                                token, sizeof(token)));
         ASSERT_STR_EQ(token, "0|outbox.jsonl:0");
@@ -1905,12 +1906,13 @@ static int test_mail_prefix_cursor(void)
         ASSERT(json_push_kv_int(&row, "row_offset", 30));
         ASSERT(json_push_kv_int(&row, "row_end", 40));
         ASSERT(json_push_back(&rows, &row));
-        ASSERT(zcl_devagent_mail_cursor_prefix("0|outbox.jsonl:0",
+        ASSERT(zcl_devagent_mail_cursor_prefix(&fr, "0|outbox.jsonl:0",
                                                "0|outbox.jsonl:40", &rows,
                                                token, sizeof(token)));
         ASSERT_STR_EQ(token, "0|outbox.jsonl:20");
         PASS();
     } _test_next:;
+    zcl_frame_free(&fr);
     json_free(&row); json_free(&rows);
     return failures;
 }
@@ -1925,6 +1927,7 @@ static int test_mail_prefix_cursor(void)
 static int test_mail_brief_window(void)
 {
     int failures = 0;
+    struct zcl_frame fr = {0};
     TEST("mail: the brief window token parks each stream on a line start") {
         char token[4096], want[256], dir[1024], path[1200];
         struct stat st;
@@ -1956,7 +1959,7 @@ static int test_mail_brief_window(void)
         short_size = (long long)st.st_size;
         /* Half the long stream: the cut falls inside its second row, so the
          * window is its third row; the short stream lies inside the window. */
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), size / 2, NULL, &cut));
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), size / 2, NULL, &cut));
         ASSERT(cut);
         (void)snprintf(want, sizeof(want),
                        "0|inbox.long.jsonl:%lld,inbox.short.jsonl:0", 2 * row);
@@ -1981,11 +1984,11 @@ static int test_mail_brief_window(void)
         dvx_end(&p);
         /* A window no shorter than either stream: nothing is cut. */
         cut = true;
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), size, NULL, &cut));
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), size, NULL, &cut));
         ASSERT(!cut);
         ASSERT_STR_EQ(token, "0|inbox.long.jsonl:0,inbox.short.jsonl:0");
         /* One row exactly: the cut already is a line start and stays one. */
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), row, NULL, &cut));
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), row, NULL, &cut));
         ASSERT(cut);
         (void)snprintf(want, sizeof(want),
                        "0|inbox.long.jsonl:%lld,inbox.short.jsonl:0", 2 * row);
@@ -1995,7 +1998,7 @@ static int test_mail_brief_window(void)
          * one inside the window moves back to the window's start. */
         (void)snprintf(since, sizeof(since),
                        "0|inbox.long.jsonl:%lld,inbox.short.jsonl:0", row);
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), row,
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), row,
                                               since, &cut));
         ASSERT(cut);
         (void)snprintf(want, sizeof(want),
@@ -2004,7 +2007,7 @@ static int test_mail_brief_window(void)
         (void)snprintf(since, sizeof(since),
                        "0|inbox.long.jsonl:%lld,inbox.short.jsonl:%lld",
                        2 * row, short_size);
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), 2 * row,
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), 2 * row,
                                               since, &cut));
         ASSERT_STR_EQ(token, want);
         /* A stream the token does not name is read whole by the resume, so
@@ -2012,7 +2015,7 @@ static int test_mail_brief_window(void)
          * changes nothing. */
         (void)snprintf(since, sizeof(since),
                        "0|inbox.gone.jsonl:5,inbox.long.jsonl:%lld", 2 * row);
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), 10,
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), 10,
                                               since, &cut));
         ASSERT(cut);
         (void)snprintf(want, sizeof(want),
@@ -2020,14 +2023,14 @@ static int test_mail_brief_window(void)
         ASSERT_STR_EQ(token, want);
         /* Not a token this leaf hands out: no window, nothing cut. */
         cut = true;
-        ASSERT(!zcl_devagent_mail_brief_window(token, sizeof(token), row,
+        ASSERT(!zcl_devagent_mail_brief_window(&fr, token, sizeof(token), row,
                                                "1|inbox.long.jsonl", &cut));
         ASSERT(!cut);
         (void)snprintf(since, sizeof(since),
                        "0|inbox.long.jsonl:%lld,inbox.long.jsonl:%lld",
                        row, row);
         cut = true;
-        ASSERT(!zcl_devagent_mail_brief_window(token, sizeof(token), row,
+        ASSERT(!zcl_devagent_mail_brief_window(&fr, token, sizeof(token), row,
                                                since, &cut));
         ASSERT(!cut);
         /* A pull token's seq.max hint is not a stream. The caller's
@@ -2038,7 +2041,7 @@ static int test_mail_brief_window(void)
                         "0|inbox.long.jsonl:%lld,inbox.short.jsonl:%lld,"
                         "seq.max:9", row, short_size);
         cut = false;
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), row,
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), row,
                                                since, &cut));
         ASSERT(cut);
         (void)snprintf(want, sizeof(want),
@@ -2051,19 +2054,65 @@ static int test_mail_brief_window(void)
         dvx_import_append("inbox.long",
             "{\"seq\":4,\"ts\":\"2020-01-01T00:00:03Z\",\"from\":\"C\",\"to\":\"*\","
             "\"kind\":\"note\",\"body\":\"row-4\",\"ref\":\"\"}");
-        ASSERT(zcl_devagent_mail_brief_window(token, sizeof(token), 10, NULL, &cut));
+        ASSERT(zcl_devagent_mail_brief_window(&fr, token, sizeof(token), 10, NULL, &cut));
         ASSERT(cut);
         (void)snprintf(want, sizeof(want),
                        "0|inbox.long.jsonl:0,inbox.short.jsonl:%lld", short_size);
         ASSERT_STR_EQ(token, want);
         /* No window asked: no token, and nothing said to be cut. */
         cut = true;
-        ASSERT(!zcl_devagent_mail_brief_window(token, sizeof(token), 0, NULL, &cut));
+        ASSERT(!zcl_devagent_mail_brief_window(&fr, token, sizeof(token), 0, NULL, &cut));
         ASSERT(!cut);
         dvx_restore();
         PASS();
     } _test_next:;
     dvx_restore();
+    zcl_frame_free(&fr);
+    return failures;
+}
+
+/* The scan's state comes from the reply's frame and its label is still the
+ * fault seam: a stream set or a page the frame refuses fails the pull by
+ * name, the hook clears itself when it fires, and with nothing armed the
+ * same pull answers. */
+static int test_mail_frame_scratch(void)
+{
+    int failures = 0;
+    TEST("mail: a stream set or page the frame cannot serve fails the pull by label") {
+        struct dvx_call c, p;
+        const struct json_value *rows;
+        dvx_isolate("frame_scratch");
+        dvx_post(&p, "alice", "bob", "note", "one row to pull");
+        ASSERT(dvx_run(&p));
+        ASSERT(dvx_ok(&p));
+        dvx_end(&p);
+        zcl_alloc_fault_fail_nth("devagent_mail.streams", 1);
+        dvx_pull(&c, 0, NULL, NULL);
+        ASSERT(dvx_run(&c));
+        ASSERT(!dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "MAIL_READ_FAILED");
+        ASSERT(zcl_alloc_fault_armed_label() == NULL);
+        dvx_end(&c);
+        zcl_alloc_fault_fail_nth("devagent_mail.page", 1);
+        dvx_pull(&c, 0, NULL, NULL);
+        ASSERT(dvx_run(&c));
+        ASSERT(!dvx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "MAIL_READ_FAILED");
+        ASSERT(zcl_alloc_fault_armed_label() == NULL);
+        dvx_end(&c);
+        zcl_alloc_fault_clear();
+        dvx_pull(&c, 0, NULL, NULL);
+        ASSERT(dvx_run(&c));
+        ASSERT(dvx_ok(&c));
+        rows = dvx_arr(&c, "rows");
+        ASSERT(rows != NULL);
+        ASSERT_EQ((long long)rows->num_children, 1);
+        dvx_end(&c);
+        dvx_restore();
+        PASS();
+    } _test_next:;
+    dvx_restore();
+    zcl_alloc_fault_clear();
     return failures;
 }
 
@@ -2966,6 +3015,7 @@ static int test_mail_read_side_checks(void)
     failures += test_mail_paging();
     failures += test_mail_brief_drain();
     failures += test_mail_brief_window();
+    failures += test_mail_frame_scratch();
     failures += test_mail_ref_filter_and_agent_resume();
     failures += test_mail_ref_escaped_and_skipped();
     failures += test_mail_filtered_crlf_hash();

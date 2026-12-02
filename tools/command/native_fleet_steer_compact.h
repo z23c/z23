@@ -44,8 +44,10 @@
  *   Fixed prose (directive_definition, sessions_active_basis,
  *     tasks_coverage_reason) is left out.
  * compact:true marks the reply. Returns false, leaving `data` unchanged,
- * when the copy cannot be built. */
-bool zcl_fmc_brief_compact(struct json_value *data, bool cap_changes,
-                           const struct json_value *open_work);
+ * when the copy cannot be built. `fr` is the reply's frame: the cursor
+ * projection's stream set is taken from it and collected with it. */
+struct zcl_frame;
+bool zcl_fmc_brief_compact(struct zcl_frame *fr, struct json_value *data,
+                           bool cap_changes, const struct json_value *open_work);
 
 #endif

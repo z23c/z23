@@ -179,7 +179,6 @@ raw-free tools/command/native_devagent_brief.c 4
 raw-free tools/command/native_devagent_claim.c 11
 raw-free tools/command/native_devagent_codex_observation.c 4
 raw-free tools/command/native_devagent_command.c 2
-raw-free tools/command/native_devagent_mail.c 24
 raw-free tools/command/native_devagent_mail_projection.c 4
 raw-free tools/command/native_devagent_mailprobe.c 2
 raw-free tools/command/native_devagent_muse_executor.c 2

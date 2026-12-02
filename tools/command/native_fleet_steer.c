@@ -4839,7 +4839,8 @@ static const char *fmc_mail_drain(const struct zcl_command_request *req,
  * none that cuts anything, or a cut start that fails is the walk from the
  * start as before: whole, cut false, and on failure no better than it
  * ever was (the cut start's reason is logged, not dropped). */
-static const char *fmc_mail_pass(const struct zcl_command_request *req,
+static const char *fmc_mail_pass(struct zcl_frame *fr,
+                                 const struct zcl_command_request *req,
                                  struct json_value *rows, long long *cursor,
                                  const char *resume, bool resumed,
                                  char *end_token, size_t end_cap,
@@ -4849,7 +4850,7 @@ static const char *fmc_mail_pass(const struct zcl_command_request *req,
 {
     const char *fail = NULL;
     start[0] = '\0';
-    if (zcl_devagent_mail_brief_window(start, start_cap,
+    if (zcl_devagent_mail_brief_window(fr, start, start_cap,
                                        ZCL_DEVAGENT_MAIL_WINDOW_BYTES,
                                        resumed ? resume : NULL, cut) && *cut) {
         fail = fmc_mail_drain_from(req, rows, cursor, start, end_token,
@@ -5236,6 +5237,8 @@ static void fmc_landing_note(struct fmc_landings *l,
 
 /* Everything the mail walk writes into, so each row is one call. */
 struct fmc_mail_ctx {
+    /* The brief's reply frame: every mail helper's scratch comes from it. */
+    struct zcl_frame *fr;
     bool projection_failed;
     bool observations;
     struct fmc_scan_completeness scan;
@@ -5836,25 +5839,25 @@ static void fmc_window_keep_cb(const char *line, void *ctx)
     (void)fmc_keep_presence_line(ctx, line);
 }
 
-static void fmc_window_keep_one(struct json_value *rows, const char *name,
-                                long long off)
+static void fmc_window_keep_one(struct zcl_frame *fr, struct json_value *rows,
+                                const char *name, long long off)
 {
     if (off <= 0 || !name || !name[0])
         return;
-    (void)zcl_devagent_mail_brief_presence(name, off, fmc_window_keep_cb, rows);
+    (void)zcl_devagent_mail_brief_presence(fr, name, off, fmc_window_keep_cb, rows);
 }
 
 /* Presence notes and each sender's newest row before a cut, appended
  * after the pass's own rows. The walk that follows uses the count taken
  * before this call, so those lines are not mail_count and not changes. */
-static void fmc_window_keep_presence(struct json_value *rows,
-                                    const struct fmc_window *w)
+static void fmc_window_keep_presence(struct zcl_frame *fr, struct json_value *rows,
+                                     const struct fmc_window *w)
 {
     size_t i;
     if (!rows || !w || !w->cut)
         return;
     for (i = 0; i < w->n; i++)
-        fmc_window_keep_one(rows, w->e[i].name, w->e[i].off);
+        fmc_window_keep_one(fr, rows, w->e[i].name, w->e[i].off);
 }
 
 static long long fmc_brief_mail(const struct zcl_command_request *req,
@@ -5911,7 +5914,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
     json_set_array(&scan_view.skipped_spans);
     scan_view.scan = &c->scan;
     t0 = clock_now_wall_ms();
-    fail = fmc_mail_pass(req, &rows, &view->cursor, resume,
+    fail = fmc_mail_pass(c->fr, req, &rows, &view->cursor, resume,
                          resume_state > 0, view->cursor_token,
                          sizeof(view->cursor_token), why, sizeof(why),
                          &view->window_cut, window_start,
@@ -5933,7 +5936,7 @@ static long long fmc_brief_mail(const struct zcl_command_request *req,
     fmc_mail_source_note(c, view);
     n = json_size(&rows);
     view->count = (long long)n;
-    fmc_window_keep_presence(&rows, &c->win);
+    fmc_window_keep_presence(c->fr, &rows, &c->win);
     struct zcl_fleet_typed_index index;
     fmc_typed_index_begin(c, &index, &rows);
     /* The pass feeds roster, tallies, candidates and the
@@ -7022,7 +7025,8 @@ static bool fmc_brief_counts_update(struct json_value *data,
 }
 
 /* 0 closed, 1 cursor projection failed, 2 budget metadata failed, 3 stalled. */
-static int fmc_brief_cursor_finish(struct json_value *data,
+static int fmc_brief_cursor_finish(struct zcl_frame *fr,
+    struct json_value *data,
     const struct fmc_mail_view *view, size_t budget, long long base_tasks_dropped,
     bool include_tasks)
 {
@@ -7033,7 +7037,7 @@ static int fmc_brief_cursor_finish(struct json_value *data,
         char token[FMC_MAIL_SINCE_CAP];
         long long cut = json_get_int(json_get(json_get(data, "budget_truncated"), "changes"));
         bool trailing = !view->truncated && cut == 0;
-        if (!zcl_devagent_mail_cursor_prefix_spans(view->start_token, view->cursor_token,
+        if (!zcl_devagent_mail_cursor_prefix_spans(fr, view->start_token, view->cursor_token,
                 changes, &view->skipped_spans, trailing, token, sizeof(token)) ||
             !fmc_brief_cursor_set(data, token) || !fmc_brief_changes_set(data, view) ||
             (include_tasks && !fmc_brief_counts_update(data, base_tasks_dropped)))
@@ -7287,7 +7291,8 @@ static bool fmc_brief_close_budget(struct zcl_command_reply *reply,
         return false;
     }
     if (mv && mv->forward) {
-        int rc = fmc_brief_cursor_finish(&reply->data, mv, budget, base_tasks_dropped,
+        int rc = fmc_brief_cursor_finish(&reply->scratch, &reply->data, mv,
+                                         budget, base_tasks_dropped,
                                          include_tasks);
         if (rc != 0) {
             if (report)
@@ -7420,7 +7425,8 @@ static bool fmc_brief_snapshot_tail(const struct zcl_command_request *req,
     }
     /* A caller's own limit keeps its changes count. */
     if (!fmc_brief_compacts(req, mv) ||
-        zcl_fmc_brief_compact(&reply->data, !json_get(req->input, "limit"),
+        zcl_fmc_brief_compact(&reply->scratch, &reply->data,
+                              !json_get(req->input, "limit"),
                               &l->open_work))
         return true;
     fmc_fail(reply, "BRIEF_PROJECTION_FAILED", "compact brief could not be copied", "all");
@@ -7750,6 +7756,7 @@ static void fmc_do_brief(const struct zcl_command_request *req,
     json_set_array(&mv.skipped_spans);
     fmc_board_observe(req, observation_deadline_ms, &board);
     memset(&mc, 0, sizeof(mc));
+    mc.fr = &reply->scratch;
     mc.observations = fmc_full_observations(req, changes_only);
     ro.dt.observations = mc.observations;
     json_init(&mc.refs);

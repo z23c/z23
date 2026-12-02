@@ -2527,16 +2527,17 @@ static void rcv_intake_code(const struct rcv_sub *sub, char *code, size_t ccap)
 }
 
 /* Advance `cover` to the prefix of rows this page returned. A gap leaves
- * it where it was, so a leading result stays uncovered. */
-static void rcv_cover_take(char *cover, size_t cover_cap, const char *raw,
-                           const struct json_value *rows)
+ * it where it was, so a leading result stays uncovered. The projection's
+ * stream set is scratch from fr, the page's own reply frame. */
+static void rcv_cover_take(struct zcl_frame *fr, char *cover, size_t cover_cap,
+                           const char *raw, const struct json_value *rows)
 {
     char covered[RCV_POS_MAX];
     const char *base = (cover && cover[0]) ? cover : "0";
     size_t n = (rows && rows->type == JSON_ARR) ? json_size(rows) : 0u;
     if (n == 0 || !cover || cover_cap == 0)
         return;
-    if (!zcl_devagent_mail_cursor_prefix(base, raw, rows, covered,
+    if (!zcl_devagent_mail_cursor_prefix(fr, base, raw, rows, covered,
                                          sizeof(covered)))
         return;
     if (!rcv_pos_ok(covered) || strlen(covered) >= cover_cap)
@@ -2568,7 +2569,7 @@ static bool rcv_intake_page(struct rcv_ctx *c, const char *since, char *next,
     }
     (void)snprintf(next, cap, "%s", raw);
     rows = json_get(&sub.reply.data, "rows");
-    rcv_cover_take(cover, cover_cap, raw, rows);
+    rcv_cover_take(&sub.reply.scratch, cover, cover_cap, raw, rows);
     n = (rows && rows->type == JSON_ARR) ? json_size(rows) : 0u;
     for (i = 0; i < n; i++)
         rcv_row_handle(c, json_at(rows, i));
