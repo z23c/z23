@@ -15,6 +15,28 @@ The proposed fork keeps normal ZClassic block timing, caps serialized blocks at 
 
 The wallet's **Migrate Sapling to Ironwood** action should accept a chosen amount or the full spendable Sapling balance. Before ordinary wallet authorization, show the network, amount leaving Sapling, the node's relay floor (100 zatoshis), the amount arriving in the user's Ironwood wallet after the fee, and remaining Sapling balance. No migration is fee-free: a migration that cannot pay the relay floor is refused at relay (2026-12-01). Track pending and verified status separately. Verify the recipient can recognize the note after reopening the wallet and a second synced node independently confirms its transaction. Exercise one zatoshi, a partial balance with change, and a full balance spanning multiple notes. Five test ZCL is the demonstration amount.
 
+## Historical mainnet state rehearsal on 2026-12-02
+
+These two mainnet observations are reference points for rehearsing inheritance. The public trial still needs a selected fork parent and fresh qualification at that exact hash.
+
+| Mainnet height and block hash | Sapling commitments | Spent Sapling nullifiers | Sapling pool (zatoshis) |
+| --- | ---: | ---: | ---: |
+| 3,339,599 · `00000b1efeaa1dbf89006c34086eb226da22713abe7ccbc65601a13a4445e75c` | 1,067,213 | 455,976 | 3,294,148,973,449 |
+| 3,339,699 · `000003354ac7f18ef45cffc3c273e461fc4d6fc314675cf38d47e77bc27843ec` | 1,067,217 | 455,977 | 3,298,289,568,449 |
+
+The Windows rehearsal matched the serialized Sapling frontiers from a C23 replay to the stored beta15 frontier bytes. It compared every spent nullifier from both block archives against a copy of beta15 chainstate after removing later spends. For a reproducible set digest, sort the 64-character lowercase display hashes lexicographically, append LF after each hash, and SHA-256 the resulting bytes.
+
+| Height | SHA-256 of serialized frontier | SHA-256 of sorted spent nullifiers |
+| --- | --- | --- |
+| 3,339,599 | `9f4e1dd87bc4dd7dadb7dd95ad344b583a273250c6b7ab4ab276e1d797b40536` | `e85faf9e141b983ada10936e5a5a1485653490d06f3918cc09f1e1dcf2ddcc85` |
+| 3,339,699 | `24c1a1027f0889da8fa4330bb02e9df33c051a2ddd9758ad88c5b95450314090` | `29091db3ad10017067349957285369eb318bd039a66eec3fdee241dfabb4eac2` |
+
+Preserve historical Sapling anchors when rehearsing the fork. Between heights 3,339,279 and 3,339,709, C23 verified 13 mainnet transactions containing Sapling spends. Two needed an anchor older than the immediately preceding block's root. A spend at 3,339,709 used the root from 3,339,699. Changing one authorization-signature byte caused that transaction to fail verification. Public testnet qualification still requires signed payments rejected across networks in both directions and confirmation of a fee-paying migration.
+
+The Windows evidence packet has CAS root `9a7393f011457eb4921a517ac97e31f6e9b2a63f5e5621939177b45a6530f058`, file SHA-256 `cc6634e7702e21041dc0d9565903bf3536a872021145e73ec3e24f8fe885ed68`, and size 3,119 bytes. Use the signed offer to identify its provider. [Fleet bundle retrieval](../agent/FLEET_BOARD.md#hand-a-commit-over-onion)
+
+A second operator reproduced both full nullifier-set digests, commitment counts and serialized frontiers from its mainnet node. Its imported baseline metadata recorded height 3,176,324, while the recorded best block matched height 3,176,325. The comparison used active-chain block hashes to identify both observations. The separate operator packet has CAS root `250015e485732289717f147ea452d1aaf315349ffcca4112ba1a19a1b6ebd21d`, file SHA-256 `920ec3886a81d23069c250e08d02dbab57b7f850372da1589ba39f98978fe34f`, and size 6,597 bytes.
+
 ## Private Release2 qualification on 2026-11-29
 
 The public trial is pending. The following observations used disposable wallets and the private Release2 node binary with SHA-256 `952599d3884d925c97ba3d31e6734e60153ced379476f8b4755fe6a4c3e4cab4`, except for the separately qualified size boundary. Heights below belong to individual test histories.
