@@ -1322,6 +1322,7 @@ ZCL_TEST_GROUP(science)
  * a log path, and that a base which moved mid-proof re-rebases instead of
  * landing evidence about a base nobody is on. */
 ZCL_TEST_GROUP(dev_land)
+ZCL_TEST_GROUP(dev_proof_failure_source)
 ZCL_TEST_GROUP(dev_land_shard_01)
 ZCL_TEST_GROUP(dev_land_shard_02)
 ZCL_TEST_GROUP(dev_land_shard_03)

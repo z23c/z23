@@ -57,6 +57,8 @@
  * this host requirement; forcing it still fails the test, never self-passes. */
 ZCL_TEST_GROUP_NEED("test_retrieval_pair_entrypoint", ZCL_HOST_NEED_ENV,
     "ZCL_POSIX_DESCRIPTOR_TESTS")
+ZCL_TEST_GROUP_NEED("test_dev_proof_failure_source", ZCL_HOST_NEED_ENV,
+    "ZCL_POSIX_DESCRIPTOR_TESTS")
 #endif
 
 #if defined(__linux__)

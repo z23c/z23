@@ -1273,6 +1273,209 @@ static bool dlx_source_pair_refusals(struct dlx_source_binding_state *st)
     return true;
 }
 
+static bool dlx_failed_source_read_text(const char *path, char *out, size_t cap)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    size_t n = fread(out, 1, cap - 1, file);
+    bool ok = !ferror(file) && feof(file);
+    out[n] = 0;
+    return fclose(file) == 0 && ok;
+}
+
+static bool dlx_failed_source_identity(struct dlx_source_binding_state *st,
+    const char *base, struct zcl_dev_proof_failure_identity *out)
+{
+    struct zcl_dev_proof_status status = {0};
+    if (!zcl_dev_proof_status_read(st->rig.clone, st->rig.tip, base, &status) ||
+        status.state != ZCL_DEV_PROOF_STATE_FAILED || !status.failure_identity.valid)
+        return false;
+    *out = status.failure_identity;
+    return true;
+}
+
+static bool dlx_failed_source_data(const struct zcl_command_reply *reply,
+    const struct zcl_dev_proof_failure_identity *expected)
+{
+    const char *attempt = json_get_str(json_get(&reply->data, "attempt"));
+    const char *request = json_get_str(json_get(&reply->data, "request_sha3"));
+    const char *archive = json_get_str(json_get(&reply->data, "archive_sha3"));
+    if (!attempt || !request || !archive) {
+        printf("[failure-source missing identity fields] ");
+        return false;
+    }
+    return reply->status == ZCL_COMMAND_STATUS_PASSED &&
+        json_get_bool(json_get(&reply->data, "historical_verification")) &&
+        json_get(&reply->data, "request_time_bound") != NULL &&
+        !json_get_bool(json_get(&reply->data, "request_time_bound")) &&
+        strcmp(attempt, expected->attempt) == 0 &&
+        strcmp(request, expected->request_sha3) == 0 &&
+        strcmp(archive, expected->archive_sha3) == 0;
+}
+
+static bool dlx_failed_source_command_mode(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *expected, const char *error,
+    unsigned binding)
+{
+    struct dlx_call call;
+    dlx_begin(&call, NULL);
+    call.request.spec = zcl_command_registry_find(zcl_command_catalog(),
+        "dev.proof.failure-source", NULL);
+    (void)json_push_kv_str(&call.input, "root", st->rig.clone);
+    (void)json_push_kv_str(&call.input, "local_commit", st->rig.tip);
+    (void)json_push_kv_str(&call.input, "remote_base", base);
+    (void)json_push_kv_str(&call.input, "bundle", st->bundle_path);
+    (void)json_push_kv_str(&call.input, "target_ref", intent->target_ref);
+    if (binding) {
+        (void)json_push_kv_str(&call.input, "attempt", expected->attempt);
+        if (binding == 1) {
+            (void)json_push_kv_str(&call.input, "request_sha3", expected->request_sha3);
+            (void)json_push_kv_str(&call.input, "archive_sha3", expected->archive_sha3);
+        }
+    }
+    const char *keys[] = {"publication_root", "attachment_root", "publisher_signer",
+        "target_identity_root"};
+    const uint8_t *roots[] = {st->publication_root, st->attachment_root,
+        st->publisher_signer, intent->target_identity_root};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        char hex[65]; zcl_hex_encode(roots[i], 32, hex);
+        (void)json_push_kv_str(&call.input, keys[i], hex);
+    }
+    char why[256] = {0};
+    bool ok = call.request.spec && zcl_command_registry_input_validate(
+        call.request.spec, &call.input, why, sizeof(why));
+    if (ok) zcl_native_handle_dev_verify_change(&call.request, &call.reply);
+    if (error) ok = ok && call.reply.status == ZCL_COMMAND_STATUS_FAILED &&
+        strcmp(call.reply.error.code, error) == 0 &&
+        json_get(&call.reply.data, "historical_verification") == NULL;
+    else ok = ok && dlx_failed_source_data(&call.reply, expected);
+    if (!ok) printf("[failure-source status=%d code=%s spec=%d input=%s expected=%s] ",
+                     call.reply.status, call.reply.error.code, call.request.spec != NULL,
+                     why, error ? error : "success");
+    dlx_end(&call);
+    return ok;
+}
+
+static bool dlx_failed_source_command(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *expected, const char *error)
+{
+    return dlx_failed_source_command_mode(st, intent, base, expected, error, 0);
+}
+
+static bool dlx_failed_source_api_refuses(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent,
+    const struct zcl_dev_proof_failure_identity *expected)
+{
+    struct zcl_dev_git_source_pair_check pair;
+    struct zcl_dev_proof_failure_identity failure;
+    memset(&pair, 0xa5, sizeof(pair)); memset(&failure, 0xa5, sizeof(failure));
+    struct zcl_result result = zcl_dev_git_publication_check_failed_pair(st->rig.clone,
+        expected, st->publication_root, st->attachment_root, st->bundle_path,
+        st->publisher_signer, intent->target_identity_root, intent->target_ref,
+        1024, 10000, &pair, &failure);
+    return !result.ok && !zcl_bytes_any_set((const uint8_t *)&pair, sizeof(pair)) &&
+        !zcl_bytes_any_set((const uint8_t *)&failure, sizeof(failure));
+}
+
+static bool dlx_failed_source_duplicate_checks(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    const struct zcl_dev_proof_failure_identity *first,
+    const struct zcl_dev_proof_failure_identity *second)
+{
+    return strcmp(first->request_sha3, second->request_sha3) == 0 &&
+        strcmp(first->archive_sha3, second->archive_sha3) != 0 &&
+        strcmp(first->attempt, second->attempt) != 0 &&
+        dlx_failed_source_command(st, intent, base, second, NULL) &&
+        dlx_failed_source_command_mode(st, intent, base, first, NULL, 1) &&
+        dlx_failed_source_command_mode(st, intent, base, second,
+            "BAD_FAILURE_IDENTITY_INPUT", 2);
+}
+
+static bool dlx_failed_source_duplicate(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    char attempt[4096], struct zcl_dev_proof_failure_identity *first,
+    struct zcl_dev_proof_failure_identity *second)
+{
+    char request_path[4300], request[320];
+    if (!zcl_dev_proof_test_failure_attempt_prepare(st->rig.clone, st->rig.tip,
+            base, attempt, 4096)) return false;
+    (void)snprintf(request_path, sizeof(request_path), "%s/request", attempt);
+    if (!dlx_failed_source_read_text(request_path, request, sizeof(request)) ||
+        !zcl_dev_proof_test_failure_attempt_settle(st->rig.clone, st->rig.tip,
+            base, attempt, "child_proof_failed_exit_2") ||
+        !dlx_failed_source_identity(st, base, first)) return false;
+    if (!dlx_failed_source_command(st, intent, base, first, NULL) ||
+        !zcl_dev_proof_test_failure_attempt_prepare(st->rig.clone, st->rig.tip,
+            base, attempt, 4096)) return false;
+    (void)snprintf(request_path, sizeof(request_path), "%s/request", attempt);
+    if (!dlx_write(request_path, request) || chmod(request_path, 0600) != 0 ||
+        !zcl_dev_proof_test_failure_attempt_settle(st->rig.clone, st->rig.tip,
+            base, attempt, "child_proof_failed_exit_2") ||
+        !dlx_failed_source_identity(st, base, second)) return false;
+    return dlx_failed_source_duplicate_checks(st, intent, base, first, second);
+}
+
+static bool dlx_failed_source_archive(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base,
+    const char *attempt, const struct zcl_dev_proof_failure_identity *identity)
+{
+    char path[4300], archive[2049];
+    (void)snprintf(path, sizeof(path), "%s/logs/failure.txt", attempt);
+    if (!dlx_failed_source_read_text(path, archive, sizeof(archive))) return false;
+    char leaf[144], request[65]; size_t payload = 0;
+    if (zcl_dev_proof_failure_binding_decode(archive, strlen(archive), leaf,
+            request, &payload) != 1) return false;
+    archive[payload] = 0;
+    if (!dlx_write(path, archive) || chmod(path, 0600) != 0 ||
+        !dlx_failed_source_command(st, intent, base, NULL, "FAILURE_SOURCE_UNBOUND"))
+        return false;
+    struct zcl_dev_proof_status legacy = {0};
+    if (!zcl_dev_proof_status_read(st->rig.clone, st->rig.tip, base, &legacy) ||
+        legacy.state != ZCL_DEV_PROOF_STATE_FAILED || legacy.failure_identity.valid)
+        return false;
+    if (!dlx_write(path, "tampered archive\n") || chmod(path, 0600) != 0 ||
+        !dlx_failed_source_api_refuses(st, intent, identity)) return false;
+    if (unlink(path) != 0 || !dlx_failed_source_api_refuses(st, intent, identity)) return false;
+    return dlx_failed_source_command(st, intent, base, NULL, "FAILURE_SOURCE_UNBOUND");
+}
+
+static bool dlx_failed_source_swapped(struct dlx_source_binding_state *st,
+    const struct vcs_zcode_publication_v1 *intent, const char *base)
+{
+    char attempt[4096];
+    if (!zcl_dev_proof_test_failure_attempt_prepare(st->rig.clone, base,
+            st->rig.tip, attempt, sizeof(attempt)) ||
+        !zcl_dev_proof_test_failure_attempt_settle(st->rig.clone, base,
+            st->rig.tip, attempt, "child_proof_failed_exit_2")) return false;
+    struct zcl_dev_proof_status status = {0};
+    return zcl_dev_proof_status_read(st->rig.clone, base, st->rig.tip, &status) &&
+        status.state == ZCL_DEV_PROOF_STATE_FAILED && status.failure_identity.valid &&
+        dlx_failed_source_api_refuses(st, intent, &status.failure_identity);
+}
+
+static bool dlx_failed_source_binding(struct dlx_source_binding_state *st)
+{
+    struct vcs_zcode_publication_v1 intent;
+    char base[80], attempt[4096];
+    uint8_t task_root[32], base_root[32];
+    if (!dlx_source_publication_fixture(st, &intent, base) ||
+        !dlx_source_pair_bind(st, &intent, base, 0, task_root, base_root)) return false;
+    struct zcl_dev_proof_failure_identity first, second;
+    if (!dlx_failed_source_duplicate(st, &intent, base, attempt, &first, &second)) return false;
+    struct zcl_dev_proof_failure_identity mixed = second;
+    memcpy(mixed.archive_sha3, first.archive_sha3, sizeof(mixed.archive_sha3));
+    if (!dlx_failed_source_api_refuses(st, &intent, &mixed)) return false;
+    if (!dlx_failed_source_command_mode(st, &intent, base, &mixed,
+            "FAILURE_SOURCE_REFUSED", 1)) return false;
+    if (!dlx_failed_source_swapped(st, &intent, base)) return false;
+    if (!dlx_source_pair_bind(st, &intent, base, 1, task_root, base_root) ||
+        !dlx_failed_source_command(st, &intent, base, NULL, "FAILURE_SOURCE_REFUSED")) return false;
+    if (!dlx_source_pair_bind(st, &intent, base, 0, task_root, base_root)) return false;
+    return dlx_failed_source_archive(st, &intent, base, attempt, &second);
+}
+
 static bool dlx_source_publication_binding(struct dlx_source_binding_state *st)
 {
     struct vcs_zcode_publication_v1 intent;
@@ -1574,6 +1777,23 @@ int test_dev_land_source_binding(void)
         ASSERT(dlx_source_publication_drift(&st));
         PASS();
     } _test_next:;
+#endif
+    return failures;
+}
+
+int test_dev_proof_failure_source(void)
+{
+    int failures = 0;
+#if !defined(_WIN32)
+    TEST("proof: historical signed source join selects immutable failed attempts") {
+        struct dlx_source_binding_state st = {0};
+        ASSERT(dlx_source_binding_setup(&st));
+        ASSERT(dlx_failed_source_binding(&st));
+        PASS();
+    } _test_next:;
+#else
+    printf("proof failure/source: native POSIX descriptor verification unavailable\n");
+    failures++;
 #endif
     return failures;
 }

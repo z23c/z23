@@ -124,6 +124,9 @@ static bool command_registry_land_decision_descriptor(
 bool command_registry_dev_control_descriptor(const struct zcl_command_spec *spec, const char *key,
                                   struct zcl_command_input_descriptor *out)
 {
+    if (!strcmp(spec->path, "dev.proof.failure-source") && !strcmp(key, "attempt")) {
+        out->type = JSON_STR; out->max_bytes = 143; return true;
+    }
     if (!strcmp(spec->path, "dev.fleet.job") && !strcmp(key, "no_cache")) {
         out->type = JSON_BOOL; return true;
     }

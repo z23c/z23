@@ -7,6 +7,11 @@
 #include "command/native_dev_land_cancel.h"
 
 #include "dev_proof.h"
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
+#include "base/hex.h"
+#include "dev_git_tree.h"
+#include "platform/directory_compat.h"
+#endif
 #ifdef ZCL_DEV_BUILD
 #include <errno.h>
 
@@ -391,6 +396,163 @@ static void proof_status(
         return;
     }
     zcl_dev_proof_status_conclude(reply, &status);
+#endif
+}
+
+#if defined(ZCL_DEV_BUILD) || defined(ZCL_TESTING)
+struct proof_failure_source_state {
+    struct zcl_dev_proof_status status;
+    struct zcl_dev_git_source_pair_check pair;
+    struct zcl_dev_proof_failure_identity failure;
+    uint8_t roots[4][32];
+    const char *bundle, *target_ref;
+};
+
+static const char *proof_failure_source_inputs(const struct json_value *input,
+    struct proof_failure_source_state *state)
+{
+    const char *keys[] = {"publication_root", "attachment_root",
+        "publisher_signer", "target_identity_root"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const char *text = proof_optional_text(input, keys[i]);
+        if (!text || strlen(text) != 64 ||
+            !zcl_hex_decode_lower(text, state->roots[i], 32)) return keys[i];
+    }
+    state->bundle = proof_optional_text(input, "bundle");
+    state->target_ref = proof_optional_text(input, "target_ref");
+    if (!state->bundle) return "bundle";
+    if (!state->target_ref) return "target_ref";
+    return NULL;
+}
+
+static bool proof_failure_source_exact(const struct json_value *input,
+    const char *root, struct proof_failure_source_state *state)
+{
+    const char *attempt = proof_optional_text(input, "attempt");
+    const char *request = proof_optional_text(input, "request_sha3");
+    const char *archive = proof_optional_text(input, "archive_sha3");
+    struct zcl_dev_proof_failure_identity *expected = &state->status.failure_identity;
+    if (!attempt || !request || !archive || strlen(attempt) >= sizeof(expected->attempt) ||
+        strlen(request) != 64 || strlen(archive) != 64) return false;
+    uint8_t decoded[32];
+    if (!zcl_hex_decode_lower(request, decoded, sizeof(decoded)) ||
+        !zcl_hex_decode_lower(archive, decoded, sizeof(decoded)) ||
+        !platform_directory_canonical_real(root, expected->canonical_root,
+            sizeof(expected->canonical_root))) return false;
+    (void)snprintf(expected->attempt, sizeof(expected->attempt), "%s", attempt);
+    memcpy(expected->request_sha3, request, sizeof(expected->request_sha3));
+    memcpy(expected->archive_sha3, archive, sizeof(expected->archive_sha3));
+    expected->valid = true; /* expectation only; native history is revalidated below */
+    return true;
+}
+
+static int proof_failure_source_identity(const struct zcl_command_request *request,
+    const char *root, struct proof_failure_source_state *state)
+{
+    if (json_get(request->input, "attempt") || json_get(request->input, "request_sha3") ||
+        json_get(request->input, "archive_sha3"))
+        return proof_failure_source_exact(request->input, root, state) ? 1 : -1;
+    return zcl_dev_proof_status_read(root,
+            proof_optional_text(request->input, "local_commit"),
+            proof_optional_text(request->input, "remote_base"), &state->status) &&
+        state->status.state == ZCL_DEV_PROOF_STATE_FAILED &&
+        state->status.failure_identity.valid ? 1 : 0;
+}
+
+static bool proof_failure_source_emit_identity(struct zcl_command_reply *reply,
+    const struct proof_failure_source_state *state)
+{
+    return json_push_kv_str(&reply->data, "canonical_root", state->failure.canonical_root) &&
+        json_push_kv_str(&reply->data, "attempt", state->failure.attempt) &&
+        json_push_kv_str(&reply->data, "request_sha3", state->failure.request_sha3) &&
+        json_push_kv_str(&reply->data, "archive_sha3", state->failure.archive_sha3) &&
+        json_push_kv_str(&reply->data, "local_commit", state->pair.publication.head) &&
+        json_push_kv_str(&reply->data, "remote_base", state->pair.publication.expected_base);
+}
+
+static bool proof_failure_source_emit(struct zcl_command_reply *reply,
+    const struct proof_failure_source_state *state)
+{
+    if (!json_push_kv_bool(&reply->data, "historical_verification", true) ||
+        !json_push_kv_bool(&reply->data, "request_time_bound", false) ||
+        !proof_failure_source_emit_identity(reply, state)) return false;
+    const char *keys[] = {"publication_root", "attachment_root", "candidate_root",
+        "task_root", "source_root", "base_source_root"};
+    const uint8_t *roots[] = {state->pair.publication.publication_root,
+        state->pair.publication.attachment_root, state->pair.publication.candidate_root,
+        state->pair.task_root, state->pair.publication.source_root, state->pair.base.source_root};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        char hex[65];
+        zcl_hex_encode(roots[i], 32, hex);
+        if (!json_push_kv_str(&reply->data, keys[i], hex)) return false;
+    }
+    return true;
+}
+#endif
+
+static void proof_failure_source(const struct zcl_command_request *request,
+    struct zcl_command_reply *reply)
+{
+#if !defined(ZCL_DEV_BUILD) && !defined(ZCL_TESTING)
+    (void)request;
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_BLOCKED, ZCL_COMMAND_EXIT_BLOCKED,
+        "DEV_BUILD_REQUIRED", "dispatch", false, false,
+        "historical failure/source verification requires the dev binary", "make dev-bin");
+#else
+    struct proof_failure_source_state *state = zcl_reply_alloc(reply, sizeof(*state),
+        "proof-failure-source");
+    if (!state) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+            "OUT_OF_MEMORY", "allocate", true, false,
+            "could not allocate historical failure/source verification state", "");
+        return;
+    }
+    const char *bad = proof_failure_source_inputs(request->input, state);
+    if (bad) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "BAD_INPUT", "normalize", false, false,
+            "required historical publication binding input is missing or invalid", bad);
+        return;
+    }
+    const char *root = proof_source_root(request);
+    int identity = proof_failure_source_identity(request, root, state);
+    if (identity < 0) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "BAD_FAILURE_IDENTITY_INPUT", "normalize", false, false,
+            "attempt, request_sha3 and archive_sha3 must be supplied as one exact set", "");
+        return;
+    }
+    if (!identity) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "FAILURE_SOURCE_UNBOUND", "resolve", false, false,
+            "an exact native bound FAILED attempt is required; legacy evidence stays unbound", "");
+        return;
+    }
+    struct zcl_result result = zcl_dev_git_publication_check_failed_pair(root,
+        &state->status.failure_identity, state->roots[0], state->roots[1], state->bundle,
+        state->roots[2], state->roots[3], state->target_ref, UINT64_C(64) * 1024 * 1024,
+        10000, &state->pair, &state->failure);
+    if (!result.ok) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+            "FAILURE_SOURCE_REFUSED", "verify", false, false,
+            "historical failure/source binding could not be verified", result.message);
+        return;
+    }
+    const char *local = proof_optional_text(request->input, "local_commit");
+    const char *base = proof_optional_text(request->input, "remote_base");
+    if ((local && strcmp(local, state->pair.publication.head)) ||
+        (base && strcmp(base, state->pair.publication.expected_base))) {
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "FAILURE_SOURCE_PAIR_MISMATCH", "verify", false, false,
+            "explicit failure identity does not match the requested Git pair", "");
+        return;
+    }
+    if (!proof_failure_source_emit(reply, state)) {
+        json_free(&reply->data); json_init(&reply->data); json_set_object(&reply->data);
+        zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+            "OUT_OF_MEMORY", "serialize", true, false,
+            "could not construct the complete historical failure/source diagnostic", "");
+    }
 #endif
 }
 
@@ -1250,6 +1412,7 @@ void zcl_native_dev_proof_dispatch(
         {"dev.proof.step", proof_step},
         {"dev.proof.ensure", proof_ensure},
         {"dev.proof.status", proof_status},
+        {"dev.proof.failure-source", proof_failure_source},
         {"dev.proof.wait", proof_wait},
         {"dev.proof.retry", proof_retry},
         {"dev.proof.signer", proof_signer},

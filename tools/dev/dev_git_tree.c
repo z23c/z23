@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: Observe exact committed Git blobs, paths and modes through isolated metadata. */
 #include "dev_git_tree.h"
+#include "dev_proof.h"
 #include "base/bytes.h"
 #include "base/hex.h"
 #include "base/serialize_le.h"
@@ -1220,4 +1221,58 @@ struct zcl_result zcl_dev_git_publication_check_source_pair(
     *out = checked;
     return ZCL_OK;
 #endif
+}
+
+static bool dgt_failed_identity_read(
+    const struct zcl_dev_proof_failure_identity *expected,
+    struct zcl_dev_proof_history_failure *row)
+{
+    if (!expected || !expected->valid ||
+        !memchr(expected->canonical_root, 0, sizeof(expected->canonical_root)) ||
+        !memchr(expected->attempt, 0, sizeof(expected->attempt)) ||
+        expected->request_sha3[64] || expected->archive_sha3[64]) return false;
+    return zcl_dev_proof_history_failure_read(expected->canonical_root,
+               expected->attempt, row) && row->attempt_binding_valid &&
+        row->classification == ZCL_PROOF_HISTORY_FAILURE &&
+        strcmp(expected->request_sha3, row->request_sha3) == 0 &&
+        strcmp(expected->archive_sha3, row->archive_sha3) == 0;
+}
+
+struct zcl_result zcl_dev_git_publication_check_failed_pair(
+    const char *repo, const struct zcl_dev_proof_failure_identity *expected,
+    const uint8_t publication_root[32], const uint8_t attachment_root[32],
+    const char *bundle_path, const uint8_t publisher_signer[32],
+    const uint8_t expected_target_identity_root[32], const char *expected_target_ref,
+    uint64_t max_bundle_bytes, int timeout_ms,
+    struct zcl_dev_git_source_pair_check *out,
+    struct zcl_dev_proof_failure_identity *failure_out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (failure_out) memset(failure_out, 0, sizeof(*failure_out));
+    if (!out || !failure_out || timeout_ms <= 0)
+        return ZCL_ERR(-1, "git-failed-pair: missing bounded outputs or deadline");
+    int64_t started = platform_time_monotonic_ms();
+    struct zcl_dev_proof_history_failure before = {0}, after = {0};
+    if (!dgt_failed_identity_read(expected, &before))
+        return ZCL_ERR(-1, "git-failed-pair: bound native FAILED identity unavailable");
+    int64_t left = timeout_ms - (platform_time_monotonic_ms() - started);
+    if (left <= 0) return ZCL_ERR(-1, "git-failed-pair: verification deadline exhausted");
+    struct zcl_dev_git_source_pair_check checked = {0};
+    struct zcl_result result = zcl_dev_git_publication_check_source_pair(repo,
+        publication_root, attachment_root, bundle_path, publisher_signer,
+        expected_target_identity_root, expected_target_ref, before.base,
+        before.local, max_bundle_bytes, left > INT_MAX ? INT_MAX : (int)left, &checked);
+    if (!result.ok) return result;
+    if (!dgt_failed_identity_read(expected, &after) ||
+        strcmp(before.local, after.local) || strcmp(before.base, after.base) ||
+        platform_time_monotonic_ms() - started >= timeout_ms)
+        return ZCL_ERR(-1, "git-failed-pair: failed evidence changed or deadline exhausted");
+    (void)snprintf(failure_out->canonical_root, sizeof(failure_out->canonical_root),
+                   "%s", expected->canonical_root);
+    (void)snprintf(failure_out->attempt, sizeof(failure_out->attempt), "%s", after.attempt);
+    memcpy(failure_out->request_sha3, after.request_sha3, sizeof(after.request_sha3));
+    memcpy(failure_out->archive_sha3, after.archive_sha3, sizeof(after.archive_sha3));
+    failure_out->valid = true;
+    *out = checked;
+    return ZCL_OK;
 }

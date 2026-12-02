@@ -195,4 +195,22 @@ struct zcl_result zcl_dev_git_publication_check_source_pair(
     const char *head, uint64_t max_bundle_bytes, int timeout_ms,
     struct zcl_dev_git_source_pair_check *out);
 
+struct zcl_dev_proof_failure_identity;
+/* Historical diagnostic join, not request-time persistence or repair authority.
+ * expected is an exact locator/hash constraint, never a trusted valid flag:
+ * the native FAILED request/archive binding is re-read before and after signed
+ * source-pair verification. Native request coordinates supply head and base.
+ * repo supplies Git objects; expected.canonical_root locates retained proof
+ * history. They may name independent equivalent checkouts; both Git commits
+ * must match the verified source pair. The command uses one canonical root.
+ * Both outputs clear on refusal; legacy/unbound failures refuse this join. */
+struct zcl_result zcl_dev_git_publication_check_failed_pair(
+    const char *repo, const struct zcl_dev_proof_failure_identity *expected,
+    const uint8_t publication_root[32], const uint8_t attachment_root[32],
+    const char *bundle_path, const uint8_t publisher_signer[32],
+    const uint8_t expected_target_identity_root[32], const char *expected_target_ref,
+    uint64_t max_bundle_bytes, int timeout_ms,
+    struct zcl_dev_git_source_pair_check *out,
+    struct zcl_dev_proof_failure_identity *failure_out);
+
 #endif

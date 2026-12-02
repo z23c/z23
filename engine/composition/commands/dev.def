@@ -805,6 +805,27 @@ ZCL_COMMAND_DEV_READ(
     "proof receipt status requires the dev binary",
     "z23-dev dev proof status")
 
+ZCL_COMMAND_DEV_READ(
+    "dev.proof.failure-source", "dev.proof", "",
+    "Verify a historical failed attempt against signed source and base",
+    "Reads an exact native FAILED request/archive identity by an optional "
+    "attempt/request_sha3/archive_sha3 set or the current pair status, verifies signed "
+    "publication and canonical candidate/task source against its Git pair, "
+    "then rechecks immutable failure bytes. Returns historical diagnostics, "
+    "not request-time binding, proof eligibility or repair authority. "
+    "Legacy unbound failures and gitlinks refuse without changing proof state.", 16384,
+    "dev,proof,failure,source,archive,historical",
+    "zcl.dev_proof_failure_source_input.v1", "zcl.dev_proof_failure_source.v1",
+    "root,local_commit,remote_base,attempt,request_sha3,archive_sha3,publication_root,attachment_root,bundle,publisher_signer,target_identity_root,target_ref", "",
+    "z23-dev dev proof failure-source --root=/checkout --local_commit=OID --remote_base=OID --publication_root=ROOT --attachment_root=ROOT --bundle=/bundle --publisher_signer=KEY --target_identity_root=ROOT --target_ref=refs/heads/main",
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR,
+    ZCL_COMMAND_LATENCY_FOREGROUND, ZCL_COMMAND_COST_LOW,
+    ZCL_COMMAND_LANE_LOCAL, ZCL_COMMAND_CAP_DEV_STATE_READ,
+    ZCL_COMMAND_TRAIT_IDEMPOTENT | ZCL_COMMAND_TRAIT_DEV_ONLY,
+    zcl_native_handle_dev_verify_change,
+    "historical failure/source verification requires the dev binary",
+    "z23-dev dev proof failure-source")
+
 ZCL_COMMAND_DEV_COMMAND(
     "dev.proof.wait", "dev.proof", "",
     "Wait for one exact commit/base receipt",
