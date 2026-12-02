@@ -2204,6 +2204,69 @@ static void chooser_check_title(const char *expected)
           !strcmp(observed_title, expected));
 }
 
+static bool ironwood_banner_visible(const struct gui_tree *tree)
+{
+    int i = gui_tree_find(tree, "ironwood_banner_text");
+    if (i < 0) return false;
+    const struct gui_node *n = &tree->nodes[i];
+    return n->style == GS_BANNER_INFO && n->frame.w > 0 && n->frame.h > 0 &&
+           strstr(gui_tree_text(tree, n), "IRONWOOD TESTNET") &&
+           strstr(gui_tree_text(tree, n), "Read-only");
+}
+
+static void test_ironwood_connection_banners(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_RELEASE2);
+    s.m.conn = ZW_CONN_REFUSED;
+    s.m.port = 28123;
+    scene_render(&s, ZW_SCREEN_HOME, 640, 420, 1.0f);
+    CHECK("offline Ironwood Home shows the banner, connection error and retry at minimum width",
+          ironwood_banner_visible(s.t) && node_of(&s, "c_retry") &&
+          strstr(gui_ui_get(s.ui, "connect.text"), "28123") && !node_of(&s, "h_send"));
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.have_chain = true;
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood-rel2");
+    scene_render(&s, ZW_SCREEN_HOME, 640, 420, 1.0f);
+    CHECK("Ironwood at genesis shows the selection above the sync banner",
+          ironwood_banner_visible(s.t) && node_of(&s, "h_banner") &&
+          node_of(&s, "ironwood_banner")->frame.y < node_of(&s, "h_banner")->frame.y &&
+          strstr(gui_ui_get(s.ui, "home.banner"), "finding the latest blocks"));
+    scene_free(&s);
+}
+
+static void check_ironwood_pages(struct app *a)
+{
+    CHECK("synced Ironwood Home retains both its read-only banner and verified tip",
+          ironwood_banner_visible(a->tree) && gui_tree_find(a->tree, "h_pill") >= 0);
+    CHECK("Ironwood Home offers no payment or shield action",
+          gui_tree_find(a->tree, "h_send") < 0 && gui_tree_find(a->tree, "h_shield") < 0);
+    set_menu(a, ZW_MENU_ROW);
+    render(a);
+    int row_send = gui_tree_find(a->tree, "mr_send");
+    CHECK("the balance row menu disables Send from", row_send >= 0 &&
+          (a->tree->nodes[row_send].flags & GUI_F_DISABLED));
+    dispatch(a, &(struct gui_action){ .name = "row.send" });
+    set_menu(a, ZW_MENU_NONE);
+    dispatch(a, &(struct gui_action){ .name = "home.send" });
+    dispatch(a, &(struct gui_action){ .name = "home.balances.open" });
+    dispatch(a, &(struct gui_action){ .name = "home.shield" });
+    CHECK("stale Home spend actions leave the read-only session on Home", a->screen == ZW_SCREEN_HOME);
+    for (size_t page = ZW_SCREEN_SEND; page <= ZW_SCREEN_ACTIVITY; page++) {
+        set_screen(a, page);
+        render(a);
+        CHECK("network selection stays prominent on each wallet page", ironwood_banner_visible(a->tree));
+    }
+    set_screen(a, ZW_SCREEN_SEND);
+    dispatch(a, &(struct gui_action){ .name = "send.review" });
+    render(a);
+    CHECK("Send review remains unavailable with the network banner visible",
+          ironwood_banner_visible(a->tree) && gui_tree_find(a->tree, "s_read_only") >= 0 &&
+          a->model.send->dlg != ZW_DLG_CONFIRM);
+    set_screen(a, ZW_SCREEN_HOME);
+    render(a);
+}
+
 static void chooser_check_round_trip(struct app *a, struct node *research)
 {
     const struct zw_options *ordinary = a->o;
@@ -2218,16 +2281,20 @@ static void chooser_check_round_trip(struct app *a, struct node *research)
     CHECK("retired wallet result cannot restore the old balance", !a->model.have_wallet);
     CHECK("selected read-only profile is visible before the first response",
           gui_tree_find(a->tree, "status_release2") >= 0);
+    CHECK("the Ironwood selection banner appears before verification", ironwood_banner_visible(a->tree));
     chooser_check_title("IRONWOOD TESTNET - Z23 Wallet v" ZW_VERSION);
     settle(a);
     CHECK("verified Ironwood testnet wallet and height come from the new loopback node",
           a->model.port == research->port && a->model.have_chain && a->model.chain.blocks == 29 &&
           !strcmp(a->model.chain.chain, "ironwood-rel2") && a->model.have_wallet &&
           a->model.wallet.spendable == 700000000);
+    check_ironwood_pages(a);
     chooser_apply(a);
     CHECK("switch back clears Ironwood testnet readings and restores the exact ordinary launch options",
           a->o == ordinary && !a->model.have_wallet && !a->model.have_chain);
     CHECK("ordinary status bar returns to its original layout", gui_tree_find(a->tree, "status_release2") < 0);
+    CHECK("returning to ordinary wallet removes the Ironwood banner",
+          gui_tree_find(a->tree, "ironwood_banner") < 0);
     chooser_check_title("Z23 Wallet v" ZW_VERSION);
     settle(a);
     CHECK("ordinary wallet reconnects to its own authenticated endpoint",
@@ -2244,6 +2311,9 @@ static void chooser_wrong_network(struct app *a, struct node *research)
     CHECK("original Ironwood cannot expose either wallet's balance through Ironwood testnet",
           !a->model.have_wallet && !a->model.have_chain &&
           zw_mock_calls(research->mock, "walletsummary") == calls);
+    CHECK("wrong-network diagnostics and selection banner remain visible together",
+          gui_tree_find(a->tree, "c_text") >= 0 && ironwood_banner_visible(a->tree) &&
+          strstr(gui_ui_get(a->ui, "connect.text"), "Expected the Ironwood testnet chain and genesis"));
     chooser_apply(a);
     settle(a);
     CHECK("an identity failure still permits returning to the original wallet",
@@ -2632,6 +2702,7 @@ int test_z23wallet(void)
 {
     printf("\n=== z23wallet ===\n");
     g_fail = 0;
+    test_ironwood_connection_banners();
     test_receive_refuses();
     test_receive_network_switch();
     test_receive_screen();

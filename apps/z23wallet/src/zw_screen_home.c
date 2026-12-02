@@ -164,14 +164,14 @@ static void summary(struct gui_tree *t, const struct zw_model *m)
 {
     zw_group_begin(t, "h_summary", "Summary", 26, 17, !m->narrow); /* stacked: natural height */
     hero(t, m);
-    quick_actions(t, m);
+    if (m->requested != ZW_PROFILE_RELEASE2) quick_actions(t, m);
     if (known(m) && m->wallet.publicf > 10) {
         gui_box(t, "h_fixit", GUI_COL, GS_CARD_AMBER);
         gui_attr(t, GUI_A_PAD, 12);
         gui_attr(t, GUI_A_GAP, 8);
         gui_text_bind(t, "h_fixit_text", GS_AMBER_TEXT, "home.fixit");
         gui_flag(t, GUI_F_WRAP);
-        if (!zw_ironwood_network_name(m)) {
+        if (m->requested != ZW_PROFILE_RELEASE2 && !zw_ironwood_network_name(m)) {
             gui_box(t, "h_fixit_row", GUI_ROW, GS_BODY);
             gui_button(t, "h_shield", GS_BUTTON_AMBER, "Shield my funds", "home.shield");
             gui_end(t);

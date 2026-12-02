@@ -519,6 +519,7 @@ static bool dispatch_row(struct app *a, const struct gui_action *act)
             copy_text(a, addr, "Copied to clipboard");
         a->model.menu = ZW_MENU_NONE;
     } else if (!strcmp(act->name, "row.send") || !strcmp(act->name, "home.balances.open")) {
+        if (a->model.requested == ZW_PROFILE_RELEASE2) return true;
         int64_t row = !strcmp(act->name, "row.send") ? a->model.menu_row : act->row;
         a->model.menu = ZW_MENU_NONE;
         a->model_dirty = true;
@@ -584,6 +585,15 @@ static void choose_connection(struct app *a, const char *action)
     }
 }
 
+static void home_action(struct app *a, const char *name)
+{
+    if (!strcmp(name, "home.receive")) set_screen(a, ZW_SCREEN_RECEIVE);
+    else if (a->model.requested == ZW_PROFILE_RELEASE2) return;
+    else if (!strcmp(name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
+    else if (!strcmp(name, "home.shield")) home_shield(a, NULL);
+    else zw_log("unhandled action %s", name);
+}
+
 static void dispatch(struct app *a, const struct gui_action *act)
 {
     char buf[1200];
@@ -592,10 +602,8 @@ static void dispatch(struct app *a, const struct gui_action *act)
     else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
-    else if (!strcmp(act->name, "home.send")) set_screen(a, ZW_SCREEN_SEND);
-    else if (!strcmp(act->name, "home.receive")) set_screen(a, ZW_SCREEN_RECEIVE);
     else if (!strcmp(act->name, "receive.copy")) copy_receive_address(a);
-    else if (!strcmp(act->name, "home.shield")) home_shield(a, NULL);
+    else if (!strncmp(act->name, "home.", 5)) home_action(a, act->name);
     else if (!strcmp(act->name, "connect.retry")) {
         zw_worker_reset_auth(a->worker);
         a->model.fail_count = 0;

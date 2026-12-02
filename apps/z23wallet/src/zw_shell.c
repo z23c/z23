@@ -141,7 +141,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
         char addr[100] = "";
         zw_home_row_address(m, m->menu_row, addr, sizeof(addr));
         snprintf(label, sizeof(label), "Send from %.40s...", addr);
-        gui_menu_item(t, "mr_send", label, "row.send", true);
+        gui_menu_item(t, "mr_send", label, "row.send", m->requested != ZW_PROFILE_RELEASE2);
         gui_end(t);
         break;
     case ZW_MENU_TXROW: zw_activity_menu(t, m); break;
@@ -235,6 +235,13 @@ void zw_shell_build(struct gui_tree *t, const struct zw_model *m, size_t screen)
     gui_attr(t, GUI_A_GROW, 1);
     gui_attr(t, GUI_A_PAD, 12);
     gui_attr(t, GUI_A_GAP, 8);
+    if (m->requested == ZW_PROFILE_RELEASE2) {
+        gui_box(t, "ironwood_banner", GUI_ROW, GS_BANNER_INFO);
+        gui_attr(t, GUI_A_PAD, 10);
+        gui_text(t, "ironwood_banner_text", GS_BANNER_INFO, "Selected: IRONWOOD TESTNET  |  Read-only");
+        gui_flag(t, GUI_F_WRAP);
+        gui_end(t);
+    }
     zw_screens[screen].build(t, m);
     gui_end(t);
     gui_end(t);
