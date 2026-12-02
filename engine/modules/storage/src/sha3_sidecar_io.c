@@ -15,6 +15,7 @@
 
 #include "platform/time_compat.h"
 #include "platform/file_sync.h"
+#include "platform/file_stream.h"
 #include "platform/path_replace.h"
 #include "platform/private_file.h"
 #include "storage/sha3_sidecar_io.h"
@@ -30,6 +31,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include "platform/windows_path.h"
+#endif
 
 /* ── Path helpers ───────────────────────────────────────────── */
 
@@ -47,13 +51,39 @@ static void ssio_sidecar_path(char *out, size_t cap,
 
 /* ── Streaming body hash ────────────────────────────────────── */
 
+static bool ssio_stat_size(const char *path, uint64_t *size)
+{
+#ifdef _WIN32
+    wchar_t wide[32768];
+    struct _stat64 st;
+    if (!platform_windows_wide_path(path, wide)) { errno = EINVAL; return false; }
+    if (_wstat64(wide, &st) != 0) return false;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+#endif
+    if (size) *size = (uint64_t)st.st_size;
+    return true;
+}
+
+static FILE *ssio_open_output(const char *path)
+{
+#ifdef _WIN32
+    wchar_t wide[32768];
+    if (!platform_windows_wide_path(path, wide)) { errno = EINVAL; return NULL; }
+    return _wfopen(wide, L"wbN");
+#else
+    return fopen(path, "wb");
+#endif
+}
+
 bool ssio_hash_body(const char *datadir, const struct ssio_spec *spec,
                     uint8_t out_hash[32], uint64_t *out_size)
 {
     char body_path[1024];
     ssio_body_path(body_path, sizeof(body_path), datadir, spec);
 
-    FILE *f = fopen(body_path, "rb");
+    FILE *f = platform_file_stream_open_read(body_path);
     if (!f) return false;
 
     struct sha3_256_ctx ctx;
@@ -176,8 +206,8 @@ struct zcl_result ssio_write_sidecar(const char *datadir,
     char body_path[1024];
     ssio_body_path(body_path, sizeof(body_path), datadir, spec);
 
-    struct stat st;
-    if (stat(body_path, &st) != 0)
+    uint64_t observed_size;
+    if (!ssio_stat_size(body_path, &observed_size))
         return ZCL_ERR(-2, "%s: stat %s: %s", spec->domain, body_path,
                        strerror(errno));
 
@@ -188,10 +218,10 @@ struct zcl_result ssio_write_sidecar(const char *datadir,
     /* stat size and streamed size must agree — disagreement means
      * something is truncating the file concurrently, which is a
      * bigger problem than this function can solve. */
-    if (hashed_size != (uint64_t)st.st_size)
+    if (hashed_size != observed_size)
         return ZCL_ERR(-4, "%s: size drift stat=%llu hashed=%llu",
                        spec->domain,
-                       (unsigned long long)st.st_size,
+                       (unsigned long long)observed_size,
                        (unsigned long long)hashed_size);
 
     return ssio_write_sidecar_raw(datadir, spec, hashed_size, body_sha3);
@@ -206,7 +236,7 @@ static struct zcl_result ssio_embedded_fail(FILE *f, const char *tmp_path,
     const struct ssio_spec *spec, const char *stage, int err)
 {
     if (f) fclose(f);
-    unlink(tmp_path);
+    (void)platform_private_file_unlink_missing_ok(tmp_path);
     char cause[160];
     ssio_cause(cause, sizeof(cause), err);
     return ZCL_ERR(-9, "%s: %s failed: %s", spec->domain, stage, cause);
@@ -226,9 +256,9 @@ struct zcl_result ssio_write_embedded(
     char tmp_path[1056];
     ssio_body_path(body_path, sizeof(body_path), datadir, spec);
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", body_path);
-    (void)unlink(tmp_path);
+    (void)platform_private_file_unlink_missing_ok(tmp_path);
 
-    FILE *f = fopen(tmp_path, "wb");
+    FILE *f = ssio_open_output(tmp_path);
     if (!f)
         return ZCL_ERR(-5, "%s: fopen %s: %s", spec->domain, tmp_path,
                        strerror(errno));
@@ -238,7 +268,7 @@ struct zcl_result ssio_write_embedded(
     struct ssio_sidecar_header hdr;
     memset(&hdr, 0, sizeof(hdr));
     if (fwrite(&hdr, sizeof(hdr), 1, f) != 1) {
-        fclose(f); unlink(tmp_path);
+        fclose(f); (void)platform_private_file_unlink_missing_ok(tmp_path);
         return ZCL_ERR(-6, "%s: header placeholder write failed", spec->domain);
     }
 
@@ -246,7 +276,7 @@ struct zcl_result ssio_write_embedded(
     uint64_t payload_size = 0;
     uint8_t payload_sha3[32];
     if (!emit_payload(f, ctx, &payload_size, payload_sha3)) {
-        fclose(f); unlink(tmp_path);
+        fclose(f); (void)platform_private_file_unlink_missing_ok(tmp_path);
         return ZCL_ERR(-8, "%s: payload emit failed", spec->domain);
     }
 
@@ -278,7 +308,7 @@ struct zcl_result ssio_write_embedded(
     if (platform_path_replace(tmp_path, body_path) != 0) {
         struct zcl_result r = ZCL_ERR(-7, "%s: replace %s -> %s: %s",
             spec->domain, tmp_path, body_path, strerror(errno));
-        unlink(tmp_path);
+        (void)platform_private_file_unlink_missing_ok(tmp_path);
         return r;
     }
 
@@ -290,7 +320,7 @@ struct zcl_result ssio_write_embedded(
      * effort — its absence is the correct steady state. */
     char side_path[1024];
     ssio_sidecar_path(side_path, sizeof(side_path), datadir, spec);
-    (void)unlink(side_path);
+    (void)platform_private_file_unlink_missing_ok(side_path);
 
     errno = 0;
     if (!platform_private_parent_flush(datadir)) {
@@ -373,7 +403,7 @@ enum ssio_read_verdict ssio_verify_embedded(const char *datadir,
 {
     char body_path[1024];
     ssio_body_path(body_path, sizeof(body_path), datadir, spec);
-    FILE *f = fopen(body_path, "rb");
+    FILE *f = platform_file_stream_open_read(body_path);
     if (!f) return errno == ENOENT ? SSIO_READ_MISSING : SSIO_READ_UNREADABLE;
     enum ssio_read_verdict result = ssio_verify_embedded_stream(f, spec, out,
                                                                out_payload_off);
@@ -390,7 +420,7 @@ enum ssio_read_verdict ssio_read_sidecar(const char *datadir,
     char side_path[1024];
     ssio_sidecar_path(side_path, sizeof(side_path), datadir, spec);
 
-    FILE *f = fopen(side_path, "rb");
+    FILE *f = platform_file_stream_open_read(side_path);
     if (!f) {
         if (errno == ENOENT) return SSIO_READ_MISSING;
         return SSIO_READ_UNREADABLE;
@@ -412,14 +442,23 @@ enum ssio_read_verdict ssio_read_sidecar(const char *datadir,
 static void ssio_rename_if_present(const char *src, int64_t ts,
                                    const char *domain, const char *label)
 {
-    struct stat st;
-    if (stat(src, &st) != 0) return;  /* nothing to do */
+    if (!ssio_stat_size(src, NULL)) return;
 
     char dst[1200];
     snprintf(dst, sizeof(dst), "%s.corrupt.%lld", src, (long long)ts);
     char tag[64];
     snprintf(tag, sizeof(tag), "%s_quarantine", domain);
-    if (rename(src, dst) != 0) {
+#ifdef _WIN32
+    wchar_t from[32768], to[32768];
+    int rc = -1;
+    if (platform_windows_wide_path(src, from) && platform_windows_wide_path(dst, to))
+        rc = _wrename(from, to);
+    else
+        errno = EINVAL;
+#else
+    int rc = rename(src, dst);
+#endif
+    if (rc != 0) {
         LOG_WARN(tag, "%s_quarantine: rename %s -> %s failed: %s",
                  domain, src, dst, strerror(errno));
         return;

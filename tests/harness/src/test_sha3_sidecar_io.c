@@ -464,8 +464,6 @@ static int case_replace_identity_mismatch_is_estale(void)
 }
 #endif
 
-#if !defined(_WIN32)
-
 /* ── mutation-gap closers: embedded format, sidecar read refusals, error
  * codes, hash-body I/O error, quarantine ─────────────────────────────── */
 
@@ -502,6 +500,33 @@ static bool emb_emit(FILE *f, void *ctx, uint64_t *out_size,
     return true;
 }
 
+static int case_unicode_peer_files(void)
+{
+    int failures = 0;
+    char dir[256], path[384];
+    test_make_tmpdir(dir, sizeof(dir), "ssio", "unicode");
+    struct ssio_spec spec = emb_spec();
+    spec.body_name = "\xe5\x86\xac Jos\xc3\xa9.dat";
+    spec.sidecar_name = "\xe5\x86\xac Jos\xc3\xa9.dat.sha3";
+    const uint8_t bytes[] = {0, 1, 0x1a, 0xff};
+    struct emb_payload p = {bytes, sizeof(bytes), false};
+    struct ssio_sidecar_header hdr = {0};
+    uint64_t offset = 0;
+    SS_CHECK("publish a peer file under a UTF-8 name", ssio_write_embedded(dir, &spec, emb_emit, &p).ok);
+    SS_CHECK("verify the embedded peer payload", ssio_verify_embedded(dir, &spec, &hdr, &offset) == SSIO_READ_OK &&
+             hdr.body_size == sizeof(bytes) && offset == SSIO_EMBEDDED_HEADER_BYTES);
+    SS_CHECK("hash and publish a UTF-8 detached sidecar", ssio_write_sidecar(dir, &spec).ok);
+    SS_CHECK("reopen the detached sidecar", ssio_read_sidecar(dir, &spec, &hdr) == SSIO_READ_OK &&
+             hdr.body_size == sizeof(bytes) + SSIO_EMBEDDED_HEADER_BYTES);
+    snprintf(path, sizeof(path), "%s/%s", dir, spec.body_name);
+    (void)platform_private_file_unlink_missing_ok(path);
+    snprintf(path, sizeof(path), "%s/%s", dir, spec.sidecar_name);
+    (void)platform_private_file_unlink_missing_ok(path);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+#if !defined(_WIN32)
 static void emb_fill(uint8_t *buf, size_t len)
 {
     for (size_t i = 0; i < len; i++)
@@ -1068,6 +1093,7 @@ int test_sha3_sidecar_io(void)
     failures += case_hash_body();
     failures += case_sidecar_round_trip();
     failures += case_write_sidecar_pipeline();
+    failures += case_unicode_peer_files();
     failures += case_write_sidecar_errno_reports_cause();
 #if !defined(_WIN32)
     failures += case_replace_failure_reports_errno_and_cleans_tmp();
