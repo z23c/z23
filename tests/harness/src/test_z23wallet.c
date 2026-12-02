@@ -2267,6 +2267,9 @@ static void chooser_local_round_trip(struct app *a, const struct node *local)
           a->model.wallet.total == INT64_C(1590000000));
     CHECK("the local wallet can switch directly to Ironwood", click_connection(a, "connection_switch"));
     chooser_check_title("IRONWOOD TESTNET - Z23 Wallet v" ZW_VERSION);
+    settle(a);
+    CHECK("Ironwood verifies its own chain after leaving the existing wallet",
+          a->model.have_chain && !strcmp(a->model.chain.chain, "ironwood-rel2") && a->model.have_wallet);
     CHECK("Ironwood can select the local zclassicd wallet again", click_connection(a, "connection_local"));
     chooser_check_title("Z23 Wallet v" ZW_VERSION);
     CHECK("Return restores the original launch folder and port after three switches",
@@ -2315,8 +2318,8 @@ static void test_connection_chooser(void)
         chooser_research_fixture(&research);
         chooser_refuses_pending(&a);
         chooser_check_round_trip(&a, &research);
-        chooser_wrong_network(&a, &research);
         chooser_existing_wallet(&a);
+        chooser_wrong_network(&a, &research);
         CHECK("switching sends no payment or new address request",
               !zw_mock_calls(research.mock, "z_sendmany") && !zw_mock_calls(research.mock, "getnewaddress"));
     }
