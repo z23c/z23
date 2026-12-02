@@ -42,6 +42,7 @@ bool zcl_mcp_serve_selected(int argc, char **argv)
 #include "config/command_catalog.h"
 #include "platform/private_file.h"
 #include "platform/time_compat.h"
+#include "session/fleet_board_proto.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -230,7 +231,7 @@ static const struct mcp_tool mcp_tools[] = {
      "(1..32). Omit cursors for newest first; after is the node-local arrival "
      "cursor for forward polling, before reads older posts. Keep next_after "
      "or next_before to continue a byte-limited page; head_arrival starts a "
-     "new poll. Agent and ref have fleet.board.list semantics. Previews are "
+     "new poll. Kind, agent and ref have fleet.board.list semantics. Previews are "
      "not signed posts: read a full post with z23_run fleet.board.show." MCP_DATA_NOTE,
      "{\"type\":\"object\",\"properties\":{"
      "\"scope\":{\"type\":\"string\",\"enum\":[\"fleet\",\"public\",\"legacy\",\"all\"],\"default\":\"fleet\"},"
@@ -239,6 +240,7 @@ static const struct mcp_tool mcp_tools[] = {
      "\"before\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64},"
      "\"before_created_at\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9223372036854775807},"
      "\"before_id\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64},"
+     "\"kind\":{\"type\":\"string\",\"description\":\"A fleet.board.list post kind, such as claim or offer\"},"
      "\"agent\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":64},"
      "\"ref\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64}},"
      "\"additionalProperties\":false}",
@@ -1389,6 +1391,10 @@ static bool board_poll_text_value(const char *key, const struct json_value *valu
 
 static bool board_poll_value(const char *key, const struct json_value *value)
 {
+    if (!strcmp(key, "kind")) {
+        uint8_t kind;
+        return fleet_board_kind_from_name(json_get_str(value), &kind);
+    }
     if (!strcmp(key, "scope")) {
         const char *scope = json_get_str(value);
         return scope && (!strcmp(scope, "fleet") || !strcmp(scope, "public") ||
@@ -1406,7 +1412,7 @@ static bool board_poll_fields(const struct json_value *args,
                                struct json_value *input, struct mcp_refusal *why)
 {
     static const char *const keys[] = {"scope", "limit", "after", "before",
-        "before_created_at", "before_id", "agent", "ref"};
+        "before_created_at", "before_id", "agent", "ref", "kind"};
     unsigned seen = 0;
     if (!args || args->type != JSON_OBJ)
         return refuse(why, "BAD_ARGUMENT", "z23_board_poll requires an object");
@@ -1416,7 +1422,7 @@ static bool board_poll_fields(const struct json_value *args,
         if (k == sizeof(keys) / sizeof(keys[0]) || (seen & (1u << k)))
             return refuse(why, "BAD_ARGUMENT", "unknown or duplicate board polling field");
         if (!board_poll_value(keys[k], &args->children[i]))
-            return refuse(why, "BAD_ARGUMENT", "invalid board polling field type, scope or bound");
+            return refuse(why, "BAD_ARGUMENT", "invalid board polling field type, kind, scope or bound");
         seen |= 1u << k;
         if (!json_push_kv(input, keys[k], &args->children[i]))
             return refuse(why, "OUT_OF_MEMORY", "cannot copy board polling input");

@@ -676,6 +676,7 @@ static bool ms_board_schema(struct ms *m)
         found = json_get_bool(json_get(json_get(tool, "annotations"), "readOnlyHint")) &&
             json_get_int(json_get(json_get(props, "limit"), "maximum")) == 32 &&
             !strcmp(json_get_str(json_get(json_get(props, "scope"), "default")), "fleet") &&
+            !strcmp(json_get_str(json_get(json_get(props, "kind"), "type")), "string") &&
             !json_get_bool(json_get(schema, "additionalProperties"));
     }
     json_free(&doc);
@@ -1838,6 +1839,7 @@ static bool ms_stub_board_row(struct json_value *posts,
     const char *who = json_get_str(json_get(input, "agent"));
     const char *scope = json_get_str(json_get(input, "scope"));
     const char *ref = json_get_str(json_get(input, "ref"));
+    const char *kind = json_get_str(json_get(input, "kind"));
     struct json_value row;
     json_init(&row); json_set_object(&row);
     bool ok = json_push_kv_str(&row, "id", id) &&
@@ -1847,7 +1849,7 @@ static bool ms_stub_board_row(struct json_value *posts,
         json_push_kv_str(&row, "scope", scope ? scope : "public") &&
         json_push_kv_str(&row, "ref", ref ? ref : id) &&
         json_push_kv_str(&row, "host", id) &&
-        json_push_kv_str(&row, "kind", "note") &&
+        json_push_kv_str(&row, "kind", kind ? kind : "note") &&
         json_push_kv_str(&row, "signature", "full-signature") &&
         json_push_kv_str(&row, "text", text) && json_push_back(posts, &row);
     json_free(&row);
@@ -2108,7 +2110,7 @@ static bool ms_board_forward(struct ms *m)
     static const char ref[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     char args[256];
     snprintf(args, sizeof(args), "{\"after\":7,\"limit\":32,\"scope\":\"public\","
-             "\"agent\":\"poll-worker\",\"ref\":\"%s\"}", ref);
+             "\"agent\":\"poll-worker\",\"kind\":\"claim\",\"ref\":\"%s\"}", ref);
     struct json_value body;
     bool ok = ms_tool(m, 70, "z23_board_poll", args) && ms_board_body(m, &body);
     if (!ok) return false;
@@ -2118,6 +2120,10 @@ static bool ms_board_forward(struct ms *m)
     ok = ms_board_rows(data, "public", "poll-worker", ref) && count < 32 &&
         json_get_bool(json_get(data, "truncated_by_budget")) &&
         after == json_get_int(json_get(json_at(posts, count - 1), "arrival"));
+    for (size_t i = 0; ok && i < count; i++) {
+        const char *kind = json_get_str(json_get(json_at(posts, i), "kind"));
+        ok = kind && strcmp(kind, "claim") == 0;
+    }
     json_free(&body);
     snprintf(args, sizeof(args), "{\"after\":%lld,\"limit\":2}", (long long)after);
     ok = ok && ms_tool(m, 71, "z23_board_poll", args) && ms_board_body(m, &body);
@@ -2134,6 +2140,7 @@ static bool ms_board_bad_args(struct ms *m)
 {
     static const char *const cases[] = {"{\"limit\":0}", "{\"limit\":33}", "{\"limit\":\"1\"}",
         "{\"scope\":false}", "{\"scope\":\"invalid\"}", "{\"agent\":[]}",
+        "{\"kind\":\"unknown\"}", "{\"kind\":false}", "{\"kind\":\"\"}",
         "{\"compact\":false}", "{\"path\":\"fleet.board.post\"}", "{\"datadir\":\"other\"}"};
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
         if (!ms_tool(m, 72, "z23_board_poll", cases[i]) || !has(m, "BAD_ARGUMENT") ||
