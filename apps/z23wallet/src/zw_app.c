@@ -597,16 +597,31 @@ static void home_action(struct app *a, const char *name)
     else zw_log("unhandled action %s", name);
 }
 
+static void receive_mode(struct app *a, bool transparent)
+{
+    if (gui_tree_find(a->tree, "r_kind") < 0 || a->model.rcv.creating ||
+        (transparent && !zw_receive_can_issue(&a->model))) return;
+    a->model.rcv.transparent = transparent;
+    a->model.rcv.create_failed = false;
+    a->model.rcv.revision++;
+    a->model_dirty = true;
+}
+
 static void receive_action(struct app *a, const struct gui_action *action)
 {
     const char *name = action->name;
     if (a->screen != ZW_SCREEN_RECEIVE) return;
     if (!strcmp(name, "receive.copy")) { copy_receive_address(a); return; }
     if (a->receive_generation != a->model.generation) return;
+    if (!strcmp(name, "receive.transparent") || !strcmp(name, "receive.private")) {
+        receive_mode(a, !strcmp(name, "receive.transparent"));
+        return;
+    }
     if (zw_receive_inventory_action(&a->model, a->ui, action)) { a->model_dirty = true; return; }
-    if (strcmp(name, "receive.create") || a->receive_generation != a->model.generation ||
+    if (strcmp(name, a->model.rcv.transparent ? "receive.create_public" : "receive.create") ||
         gui_tree_find(a->tree, "r_create") < 0) return;
-    if (zw_worker_create_sapling(a->worker, &a->model)) {
+    if (zw_worker_create_address(a->worker, &a->model)) {
+        if (a->model.rcv.transparent) a->model.rcv.transparent_address[0] = 0;
         a->model.rcv.creating = true;
         a->model.rcv.create_failed = false;
         a->model_dirty = true;

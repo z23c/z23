@@ -21,7 +21,7 @@ struct zw_worker {
     struct zw_rpc *rpc;
     struct zw_receive_request receive_request;
     uint32_t pending; /* bitmask of queries */
-    uint32_t gens[ZW_Q_CREATE_SAPLING + 1];
+    uint32_t gens[ZW_Q_CREATE_ADDRESS + 1];
     struct zw_result *ring;
     size_t head, count;
     struct zw_cancel *cancel;
@@ -74,11 +74,11 @@ static void *worker_main(void *arg)
             w->reset_auth = false;
         }
         struct zw_receive_request request;
-        if (q == ZW_Q_CREATE_SAPLING) request = w->receive_request;
+        if (q == ZW_Q_CREATE_ADDRESS) request = w->receive_request;
         pthread_mutex_unlock(&w->mu);
         memset(res, 0, sizeof(*res));
         res->generation = gen;
-        if (q == ZW_Q_CREATE_SAPLING) zw_create_sapling_run(w->rpc, &request, res);
+        if (q == ZW_Q_CREATE_ADDRESS) zw_create_address_run(w->rpc, &request, res);
         else (void)zw_query_run(w->rpc, q, res);
         atomic_store(&w->port, (int)w->rpc->ep.port);
         pthread_mutex_lock(&w->mu);
@@ -136,13 +136,13 @@ bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation
 {
     if ((unsigned)q >= ZW_Q_COUNT) return false;
     pthread_mutex_lock(&w->mu);
-    if (generation != w->gens[ZW_Q_CREATE_SAPLING]) w->pending &= ~(1u << ZW_Q_CREATE_SAPLING);
+    if (generation != w->gens[ZW_Q_CREATE_ADDRESS]) w->pending &= ~(1u << ZW_Q_CREATE_ADDRESS);
     bool queued = enqueue_locked(w, q, generation);
     pthread_mutex_unlock(&w->mu);
     return queued;
 }
 
-bool zw_worker_create_sapling(struct zw_worker *w, const struct zw_model *m)
+bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m)
 {
     if (!w || !zw_receive_can_create(m)) return false;
     pthread_mutex_lock(&w->mu);
@@ -152,7 +152,8 @@ bool zw_worker_create_sapling(struct zw_worker *w, const struct zw_model *m)
     req->port = m->port;
     req->regtest = m->regtest;
     req->testnet = m->testnet;
-    bool queued = enqueue_locked(w, ZW_Q_CREATE_SAPLING, m->generation);
+    req->transparent = m->rcv.transparent;
+    bool queued = enqueue_locked(w, ZW_Q_CREATE_ADDRESS, m->generation);
     pthread_mutex_unlock(&w->mu);
     return queued;
 }

@@ -150,16 +150,20 @@ static bool apply_receive_result(struct zw_model *m, struct zw_result *r)
     int network = zw_receive_chain_index(m);
     if (!same_endpoint(m, r)) return false;
     if (m->conn != ZW_CONN_ONLINE || network < 0) {
-        if (r->kind != ZW_Q_CREATE_SAPLING || !m->rcv.creating) return false;
+        if (r->kind != ZW_Q_CREATE_ADDRESS || !m->rcv.creating) return false;
         m->rcv.creating = false;
         m->rcv.lookup_done = false;
         return true;
     }
-    if (r->kind == ZW_Q_CREATE_SAPLING) {
+    if (r->kind == ZW_Q_CREATE_ADDRESS) {
         m->rcv.creating = false;
         m->rcv.create_failed = r->err != ZW_OK;
         m->rcv.create_locked = r->err == ZW_ERR_RPC && r->rpc.code == -13;
         if (m->rcv.create_failed) return true;
+        if (r->transparent_request) {
+            snprintf(m->rcv.transparent_address, sizeof(m->rcv.transparent_address), "%s", r->issued_transparent);
+            return true;
+        }
     }
     bool roster_changed = r->kind == ZW_Q_RECEIVE && zw_receive_apply_roster(&m->rcv, r, network);
     bool failed = r->err != ZW_OK;
@@ -219,7 +223,7 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
         return false;
     }
     if (r->kind == ZW_Q_ACTIVITY) return apply_activity_result(m, r);
-    if (r->kind == ZW_Q_RECEIVE || r->kind == ZW_Q_CREATE_SAPLING) {
+    if (r->kind == ZW_Q_RECEIVE || r->kind == ZW_Q_CREATE_ADDRESS) {
         bool changed = apply_receive_result(m, r);
         zw_result_release(r);
         return changed;
@@ -367,7 +371,8 @@ uint64_t zw_structure_key(const struct zw_model *m, size_t screen)
            bit(screen == ZW_SCREEN_RECEIVE && zw_receive_address(m), 31) |
            ((uint64_t)(zw_ironwood_network_name(m) != NULL) << 32) |
            ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_create(m)) << 33) |
-           (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 34 : 0);
+           ((uint64_t)(screen == ZW_SCREEN_RECEIVE && zw_receive_can_issue(m)) << 34) |
+           (screen == ZW_SCREEN_RECEIVE ? (uint64_t)m->rcv.revision << 35 : 0);
 }
 
 void zw_diagnostics(const struct zw_model *m, char *buf, size_t cap)

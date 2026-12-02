@@ -192,7 +192,7 @@ bool zw_act_signed_amount(const struct json_value *v, int64_t *zat);
 bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
 
 /* ---- queries, worker, model ---- */
-enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_COUNT, ZW_Q_CREATE_SAPLING };
+enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_COUNT, ZW_Q_CREATE_ADDRESS };
 
 struct zw_chain {
     int64_t blocks, headers, tiptime;
@@ -228,7 +228,7 @@ typedef char zw_receive_addr[100];
 struct zw_receive_request {
     char datadir[ZW_PATH], chain[16];
     uint16_t port;
-    bool testnet, regtest;
+    bool testnet, regtest, transparent;
 };
 struct zw_result {
     enum zw_query kind;
@@ -247,6 +247,8 @@ struct zw_result {
     zw_receive_addr *receive_roster; /* owned by the result until the model accepts it */
     size_t receive_count;
     char receive_addresses[ZW_RECEIVE_NETWORKS][100]; /* first owned Sapling address per network */
+    char issued_transparent[36];
+    bool transparent_request;
     struct zw_locate_report report;
     uint16_t port;
     bool testnet, regtest; /* testnet includes regtest for display */
@@ -286,6 +288,8 @@ struct zw_receive {
     struct zw_balances *list; /* Home's shield-target snapshot; owned by its caller */
     bool fresh;               /* model.bal was accepted for the current node generation */
     bool creating, create_failed, create_locked;
+    bool transparent;
+    char transparent_address[36];
     char fresh_z[100];
     char listed_z[100];
     bool lookup_done, lookup_failed, choosing;
@@ -407,9 +411,11 @@ bool zw_receive_apply_roster(struct zw_receive *r, struct zw_result *result, int
 bool zw_receive_inventory_action(struct zw_model *m, struct gui_ui *ui, const struct gui_action *action);
 bool zw_receive_roster_has(const struct zw_receive *r, const char *address);
 bool zw_receive_can_create(const struct zw_model *m);
+bool zw_receive_can_issue(const struct zw_model *m);
+bool zw_receive_transparent_valid(const char *address, bool testnet);
 bool zw_receive_owner_mode(const struct zw_options *o);
-bool zw_worker_create_sapling(struct zw_worker *w, const struct zw_model *m);
-void zw_create_sapling_run(struct zw_rpc *r, const struct zw_receive_request *request, struct zw_result *out);
+bool zw_worker_create_address(struct zw_worker *w, const struct zw_model *m);
+void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *request, struct zw_result *out);
 void zw_q_receive_poll(struct zw_worker *w, const struct zw_model *m);
 enum zw_err zw_q_receive_before_create(struct zw_rpc *r, int network, struct zw_result *out);
 enum zw_err zw_q_receive_run(struct zw_rpc *r, struct zw_result *out);

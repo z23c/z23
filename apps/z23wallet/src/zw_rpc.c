@@ -205,7 +205,7 @@ static enum zw_err exchange(struct zw_rpc *r, const char *method, const char *pa
     struct zw_buf reply = {0};
     int status = 0;
     enum zw_err err;
-    if (!strcmp(method, "z_getnewaddress")) {
+    if (!strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
         err = zw_http_post(&r->ep, body, (size_t)n, &reply, r->deadline_ms, &status, &r->phase, r->cancel);
         zw_rpc_progress(r);
         if (err == ZW_OK && status == 401) err = ZW_ERR_AUTH;
@@ -238,24 +238,35 @@ static enum zw_err confirm_receive_chain(struct zw_rpc *r, const char *expected,
     return e;
 }
 
-static enum zw_err issue_sapling(struct zw_rpc *r, int network, struct zw_result *out)
+static enum zw_err issue_address(struct zw_rpc *r, int network, struct zw_result *out)
 {
     struct json_value v = {0};
-    enum zw_err e = exchange(r, "z_getnewaddress", "[\"sapling\"]", &v, &out->rpc);
+    bool transparent = out->transparent_request;
+    enum zw_err e = exchange(r, transparent ? "getnewaddress" : "z_getnewaddress",
+                             transparent ? "[]" : "[\"sapling\"]", &v, &out->rpc);
     const char *addr = json_get_str(&v);
-    if (e == ZW_OK && zw_receive_address_index(addr) != network) e = ZW_ERR_BAD_REPLY;
-    if (e == ZW_OK) snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[0]), "%s", addr);
+    if (e == ZW_OK && transparent) {
+        if (zw_receive_transparent_valid(addr, out->testnet))
+            snprintf(out->issued_transparent, sizeof(out->issued_transparent), "%s", addr);
+        else e = ZW_ERR_BAD_REPLY;
+    } else if (e == ZW_OK) {
+        if (zw_receive_address_index(addr) == network)
+            snprintf(out->receive_addresses[network], sizeof(out->receive_addresses[0]), "%s", addr);
+        else e = ZW_ERR_BAD_REPLY;
+    }
     json_free(&v);
     return e;
 }
 
-void zw_create_sapling_run(struct zw_rpc *r, const struct zw_receive_request *req, struct zw_result *out)
+void zw_create_address_run(struct zw_rpc *r, const struct zw_receive_request *req, struct zw_result *out)
 {
-    out->kind = ZW_Q_CREATE_SAPLING;
+    out->kind = ZW_Q_CREATE_ADDRESS;
     out->profile = ZW_PROFILE_ZCLASSICD;
     out->port = req->port;
     out->testnet = req->testnet;
     out->regtest = req->regtest;
+    out->transparent_request = req->transparent;
+    out->issued_transparent[0] = 0;
     snprintf(out->datadir, sizeof(out->datadir), "%s", req->datadir);
     out->err = ZW_ERR_SEARCHING;
     if (!zw_receive_owner_mode(r->opt) || !receive_endpoint(r, req)) return;
@@ -263,9 +274,10 @@ void zw_create_sapling_run(struct zw_rpc *r, const struct zw_receive_request *re
     const char *configured = req->regtest ? "regtest" : req->testnet ? "test" : "main";
     if (network < 0 || strcmp(req->chain, configured)) return;
     out->err = confirm_receive_chain(r, req->chain, &out->rpc);
-    if (out->err == ZW_OK) out->err = zw_q_receive_before_create(r, network, out);
-    if (out->err == ZW_OK && !out->receive_addresses[network][0] && receive_endpoint(r, req))
-        out->err = issue_sapling(r, network, out);
+    if (out->err == ZW_OK && !req->transparent) out->err = zw_q_receive_before_create(r, network, out);
+    if (out->err == ZW_OK && !receive_endpoint(r, req)) out->err = ZW_ERR_SEARCHING;
+    if (out->err == ZW_OK && (req->transparent || !out->receive_addresses[network][0]))
+        out->err = issue_address(r, network, out);
     atomic_store(&r->phase, ZW_PHASE_IDLE);
 }
 
@@ -318,8 +330,8 @@ static enum zw_err rpc_call_once(struct zw_rpc *r, const char *method, const cha
 enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params_json,
                         struct json_value *result, struct zw_rpc_error *e)
 {
-    if (!strcmp(method, "z_getnewaddress")) {
-        set_err(e, ZW_ERR_RPC, 0, "Use Create private address on the Receive screen");
+    if (!strcmp(method, "z_getnewaddress") || !strcmp(method, "getnewaddress")) {
+        set_err(e, ZW_ERR_RPC, 0, "Create addresses on the Receive screen");
         return ZW_ERR_RPC;
     }
     bool handover = false;

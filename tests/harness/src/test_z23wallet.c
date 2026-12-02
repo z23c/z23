@@ -2783,41 +2783,70 @@ static void test_create_boundaries(struct node *n, struct zw_receive_request req
     struct json_value v = {0};
     CHECK("an ordinary RPC client cannot issue addresses",
           zw_rpc_call(n->rpc, "z_getnewaddress", "[\"sapling\"]", &v, &out.rpc) == ZW_ERR_RPC);
+    CHECK("transparent issuance also requires the owner action",
+          zw_rpc_call(n->rpc, "getnewaddress", "[]", &v, &out.rpc) == ZW_ERR_RPC &&
+          !zw_mock_calls(n->mock, "getnewaddress"));
     n->opt.profile = ZW_PROFILE_RELEASE2;
-    zw_create_sapling_run(n->rpc, &req, &out);
+    zw_create_address_run(n->rpc, &req, &out);
     CHECK("selected read-only Ironwood blocks issuance", out.err != ZW_OK);
     n->opt.profile = ZW_PROFILE_ZCLASSICD;
     req.port++;
-    zw_create_sapling_run(n->rpc, &req, &out);
+    zw_create_address_run(n->rpc, &req, &out);
     CHECK("a changed endpoint blocks issuance", out.err != ZW_OK);
     req.port--;
     req.regtest = req.testnet = true;
     n->rpc->ep.regtest = n->rpc->ep.testnet = true;
-    zw_create_sapling_run(n->rpc, &req, &out);
+    zw_create_address_run(n->rpc, &req, &out);
     CHECK("reported chain and selected network flags must agree", out.err != ZW_OK);
     req.regtest = req.testnet = false;
     n->rpc->ep.regtest = n->rpc->ep.testnet = false;
     write_file(n->dir, "getblockchaininfo.json", "{\"chain\":\"ironwood-rel2\",\"blocks\":1}");
-    zw_create_sapling_run(n->rpc, &req, &out);
+    zw_create_address_run(n->rpc, &req, &out);
     CHECK("same-endpoint chain change prevents issuance", out.err != ZW_OK);
     CHECK("all refused paths leave the wallet untouched", !zw_mock_calls(n->mock, "z_getnewaddress"));
     json_free(&v);
+}
+
+static void test_transparent_issue(struct node *n, struct zw_model *m, struct zw_receive_request req)
+{
+    req.transparent = true;
+    m->rcv.transparent = true;
+    struct zw_result out = { .generation = m->generation };
+    CHECK("selecting transparent shows no private address and issues no RPC",
+          !zw_receive_address(m) && !zw_mock_calls(n->mock, "getnewaddress"));
+    write_file(n->dir, "getnewaddress.json", "\"" SEND_T1 "\"");
+    zw_create_address_run(n->rpc, &req, &out);
+    CHECK("owner issue uses one parameterless getnewaddress request",
+          out.err == ZW_OK && zw_mock_calls(n->mock, "getnewaddress") == 1 &&
+          zw_mock_saw(n->mock, "\"getnewaddress\",\"params\":[]"));
+    CHECK("only this network's issued public address is displayed",
+          zw_model_apply(m, &out) && zw_receive_address(m) && !strcmp(zw_receive_address(m), SEND_T1) &&
+          !zw_receive_transparent_valid(SEND_T1, true));
+    m->rcv.transparent = false;
+    CHECK("returning to private restores its original address",
+          zw_receive_address(m) && !strcmp(zw_receive_address(m), SEND_Z1));
+    write_file(n->dir, "getnewaddress.json", "\"" SEND_Z1 "\"");
+    zw_create_address_run(n->rpc, &req, &out);
+    CHECK("a private address returned to a public issuance is rejected",
+          out.err == ZW_ERR_BAD_REPLY && !out.issued_transparent[0]);
+    zw_receive_forget(&m->rcv, false);
+    CHECK("a rebind forgets the previous public destination", !m->rcv.transparent_address[0]);
 }
 
 static void test_create_roster(struct node *n, const struct zw_receive_request *req)
 {
     struct zw_result out = {0};
     write_file(n->dir, "z_listaddresses.json", "[\"not-an-address\"]");
-    zw_create_sapling_run(n->rpc, req, &out);
+    zw_create_address_run(n->rpc, req, &out);
     CHECK("malformed roster cannot authorize creation", out.err == ZW_ERR_BAD_REPLY);
     write_file(n->dir, "z_listaddresses.json",
                "[\"zregtestsapling19s49yhtrvew3m448t42ygurg9kwqju46hx89t5acdydt5pjnggpfa2vhhw44tnytkdx72zg4t0h\"]");
-    zw_create_sapling_run(n->rpc, req, &out);
+    zw_create_address_run(n->rpc, req, &out);
     CHECK("wrong-network Sapling roster cannot authorize creation",
           out.err == ZW_ERR_BAD_REPLY && !zw_mock_calls(n->mock, "z_getnewaddress"));
     write_file(n->dir, "z_listaddresses.json", "[]");
     write_file(n->dir, "z_getnewaddress.err", "-13 Wallet locked");
-    zw_create_sapling_run(n->rpc, req, &out);
+    zw_create_address_run(n->rpc, req, &out);
     CHECK("the daemon's lock refusal survives issuance", out.err == ZW_ERR_RPC && out.rpc.code == -13);
     char path[256];
     snprintf(path, sizeof(path), "%s/z_getnewaddress.err", n->dir);
@@ -2853,7 +2882,7 @@ static void test_receive_create(void)
     test_create_roster(&n, &req);
     m.rcv.creating = true;
     m.conn = ZW_CONN_REFUSED;
-    out.kind = ZW_Q_CREATE_SAPLING;
+    out.kind = ZW_Q_CREATE_ADDRESS;
     out.err = ZW_ERR_REFUSED;
     CHECK("a disconnected completion permits a fresh lookup after reconnect",
           zw_model_apply(&m, &out) && !m.rcv.creating && !m.rcv.lookup_done);
@@ -2863,16 +2892,17 @@ static void test_receive_create(void)
     CHECK("the reconnected empty wallet can request creation", zw_receive_can_create(&m));
     m.rcv.creating = true;
     CHECK("a pending creation prevents a second click", !zw_receive_can_create(&m));
-    zw_create_sapling_run(n.rpc, &req, &out);
+    zw_create_address_run(n.rpc, &req, &out);
     CHECK("explicit issuance requests one Sapling address",
           out.err == ZW_OK && zw_mock_calls(n.mock, "z_getnewaddress") == 2 &&
           zw_mock_saw(n.mock, "\"z_getnewaddress\",\"params\":[\"sapling\"]"));
     CHECK("the successful result is visible on Receive", zw_model_apply(&m, &out) &&
           zw_receive_address(&m) && !strcmp(zw_receive_address(&m), SEND_Z1));
     write_file(n.dir, "z_listaddresses.json", "[\"" SEND_Z1 "\"]");
-    zw_create_sapling_run(n.rpc, &req, &out);
+    zw_create_address_run(n.rpc, &req, &out);
     CHECK("a now-owned address prevents a second issuance",
           out.err == ZW_OK && zw_mock_calls(n.mock, "z_getnewaddress") == 2 && !zw_receive_can_create(&m));
+    test_transparent_issue(&n, &m, req);
     node_stop(&n);
 }
 

@@ -24,6 +24,7 @@ const char *zw_receive_address(const struct zw_model *m)
     if (!m || m->conn != ZW_CONN_ONLINE) return NULL;
     int network = zw_receive_chain_index(m);
     if (network < 0) return NULL;
+    if (m->rcv.transparent) return m->rcv.transparent_address[0] ? m->rcv.transparent_address : NULL;
     if (m->rcv.selected[0])
         return zw_receive_roster_has(&m->rcv, m->rcv.selected) ? m->rcv.selected : NULL;
     if (zw_receive_address_index(m->rcv.fresh_z) == network) return m->rcv.fresh_z;
@@ -33,12 +34,21 @@ const char *zw_receive_address(const struct zw_model *m)
     return zw_receive_address_index(m->rcv.listed_z) == network ? m->rcv.listed_z : NULL;
 }
 
+static const char *transparent_note(const struct zw_receive *r, const char *address)
+{
+    if (r->creating) return "Creating your transparent address.";
+    if (r->create_failed) return r->create_locked ? "Your node reports that the wallet is locked." :
+        "Could not confirm transparent address creation. Check your wallet before trying again.";
+    return address ? "Transparent address. Its balance and payments are publicly visible." :
+        "Create a transparent address to receive a public payment.";
+}
+
 static const char *receive_note(const struct zw_model *m, const char *addr)
 {
-    if (addr)
-        return "Share this private address. A payment to it does not reveal your other funds.";
     if (!m || m->conn != ZW_CONN_ONLINE)
         return "Connect to your node to see a receive address.";
+    if (m->rcv.transparent) return transparent_note(&m->rcv, addr);
+    if (addr) return "Share this private address. A payment to it does not reveal your other funds.";
     if (zw_ironwood_network_name(m))
         return "An Ironwood private receive address is unavailable in this wallet.";
     if (zw_receive_chain_index(m) < 0) return "Waiting for a supported wallet network.";
@@ -53,7 +63,7 @@ static const char *receive_note(const struct zw_model *m, const char *addr)
 
 static bool inventory_available(const struct zw_model *m)
 {
-    return m && m->conn == ZW_CONN_ONLINE && zw_receive_chain_index(m) >= 0 &&
+    return m && !m->rcv.transparent && m->conn == ZW_CONN_ONLINE && zw_receive_chain_index(m) >= 0 &&
            m->rcv.lookup_done && !m->rcv.lookup_failed && m->rcv.count > 1;
 }
 
@@ -199,7 +209,11 @@ void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
     if (inventory_available(m))
         gui_button(t, "r_choose", GS_BUTTON_SECONDARY, "Choose address", "receive.choose");
     if (zw_receive_can_create(m))
-        gui_button(t, "r_create", GS_BUTTON_PRIMARY, "Create private address", "receive.create");
+        gui_button(t, "r_create", GS_BUTTON_PRIMARY, m->rcv.transparent ? "New transparent address" :
+                   "Create private address", m->rcv.transparent ? "receive.create_public" : "receive.create");
+    if (zw_receive_can_issue(m) || (m->rcv.transparent && !m->rcv.creating))
+        gui_button(t, "r_kind", GS_BUTTON_SECONDARY, m->rcv.transparent ? "Private addresses" :
+                   "Transparent addresses", m->rcv.transparent ? "receive.private" : "receive.transparent");
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);
 }

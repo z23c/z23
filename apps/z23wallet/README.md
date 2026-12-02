@@ -19,7 +19,10 @@ the keyed z_sendmany with status polling; see "Send" below). Receive shows an
 existing private receiving address. If the balance table has no Sapling address,
 Receive asks the connected wallet for its addresses so an unfunded address can
 receive its first payment. If the connected zclassicd wallet has none, the owner
-can choose Create private address on Receive. Scan the QR code or copy the displayed address. Activity lists transactions from the connected
+can choose Create private address on Receive. To receive publicly through zclassicd, choose
+**Transparent addresses**, then **New transparent address**. Its balance and payments are publicly
+visible. **Private addresses** returns to the selected Sapling address. Scan the QR code or copy
+the displayed address. Activity lists transactions from the connected
 wallet, including pending and maturing payments. Open a row to inspect its
 details or memo. When a memo includes a reply address, Reply opens an editable
 Send draft. All amounts are

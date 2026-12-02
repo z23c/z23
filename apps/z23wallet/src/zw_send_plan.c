@@ -168,14 +168,30 @@ static size_t b58_decode(const char *s, size_t n, uint8_t *out, size_t cap)
     return zeros + used;
 }
 
-static bool base58check_ok(const char *a, size_t n)
+static bool checksum_ok(const uint8_t *raw, size_t len)
 {
-    uint8_t raw[96], h1[32], h2[32];
-    size_t len = b58_decode(a, n, raw, sizeof(raw));
+    uint8_t h1[32], h2[32];
     if (len < 5) return false;
     zw_sha256(raw, len - 4, h1);
     zw_sha256(h1, sizeof(h1), h2);
     return !memcmp(h2, raw + len - 4, 4);
+}
+
+static bool base58check_ok(const char *a, size_t n)
+{
+    uint8_t raw[96];
+    size_t len = b58_decode(a, n, raw, sizeof(raw));
+    return checksum_ok(raw, len);
+}
+
+bool zw_receive_transparent_valid(const char *address, bool testnet)
+{
+    if (!address || strlen(address) != 35) return false;
+    uint8_t raw[26];
+    if (b58_decode(address, 35, raw, sizeof(raw)) != sizeof(raw)) return false;
+    /* getnewaddress issues P2PKH addresses. Regtest shares the testnet prefix. */
+    return raw[0] == (testnet ? 0x1d : 0x1c) && raw[1] == (testnet ? 0x25 : 0xb8) &&
+           checksum_ok(raw, sizeof(raw));
 }
 
 /* ^z[a-z0-9]{77}$ or ^z(regtest|test)sapling[a-z0-9]{76}, case-insensitive. */
