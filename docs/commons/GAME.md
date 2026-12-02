@@ -18,6 +18,12 @@ make game-check    # compiles the game and raylib to objects only, no window
 ./build/bin/z23-skycombat
 ```
 
+For a requested 120-frame-per-second interactive render loop with 60 Hz
+simulation ticks, run `z23-skycombat --render-fps=120`. The achieved
+presentation rate depends on the display and graphics environment. This
+option cannot be combined with `--qa-frames`, `--agent-stdio`, or resident
+agent mode.
+
 For a bounded launch health check on Linux, macOS or Windows, run the same
 native game binary with a frame count:
 

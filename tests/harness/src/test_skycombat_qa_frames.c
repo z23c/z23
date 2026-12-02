@@ -1124,7 +1124,7 @@ static int skycombat_pacing_entry(void)
         ASSERT_EQ(sky_render_pacing_advance(&pacing, 1.0 / 120.0), 0u);
         ASSERT_EQ(sky_render_pacing_advance(&pacing, 1.0 / 120.0), 1u);
         ASSERT_EQ(sky_render_pacing_advance(&pacing, -1.0), 0u);
-        ASSERT_EQ(sky_render_pacing_advance(&pacing, NAN), 0u);
+        ASSERT_EQ(sky_render_pacing_advance(&pacing, (double)NAN), 0u);
         ASSERT_EQ(sky_render_pacing_advance(&pacing, 30.0), 6u);
         PASS();
     }
