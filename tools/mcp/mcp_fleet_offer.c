@@ -134,7 +134,8 @@ static bool offer_parse(const char *text, struct offer_fields *f)
     uint8_t hash[32];
     return (f->seen & 7) == 7 && zcl_hex_decode_lower(f->root, hash, 32) &&
         zcl_hex_decode_lower(f->sha, hash, 32) &&
-        (!(f->seen & 8) || zcl_fleet_bundle_peer_is_onion(f->peer));
+        (!(f->seen & 8) || zcl_fleet_bundle_peer_is_onion(f->peer) ||
+         zcl_fleet_bundle_peer_is_noise(f->peer, NULL));
 }
 
 bool mcp_fleet_offer_prepare(const struct json_value *row, const char *id,

@@ -1773,7 +1773,7 @@ static const char ms_find_result[] =
     "\"blocked_slug\":\"\",\"reason\":\"exhausted\"},\"error\":null,\"id\":1}";
 
 static bool g_ms_stub_silent;
-static char g_ms_offer_ids[8][65], g_ms_offer_bodies[8][4096];
+static char g_ms_offer_ids[13][65], g_ms_offer_bodies[13][4096];
 /* The stub vouches for the fleet scope only: a public page has no role. */
 static const char *g_ms_vouch = "true";
 
@@ -1929,7 +1929,7 @@ static int ms_stub_board(char *body, size_t cap, const char *req)
 
 static const char *ms_stub_offer_body(const char *req)
 {
-    for (size_t i = 0; i < 8; i++)
+    for (size_t i = 0; i < sizeof(g_ms_offer_ids) / sizeof(g_ms_offer_ids[0]); i++)
         if (g_ms_offer_ids[i][0] && strstr(req, g_ms_offer_ids[i]))
             return g_ms_offer_bodies[i];
     if (g_ms_offer_ids[0][0] && strstr(req, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"))
@@ -2463,23 +2463,29 @@ static int case_fleet_offer(const char *home, const char *checkout)
         ASSERT(ms_offer_fixture(5, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 future", 86400));
         ASSERT(ms_offer_fixture(6, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 tamper", 0));
         ASSERT(ms_offer_fixture(7, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 --onion=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion", 0));
+        ASSERT(ms_offer_fixture(8, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:" MS_HEX64, 0));
+        ASSERT(ms_offer_fixture(9, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:xyz", 0));
+        ASSERT(ms_offer_fixture(10, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 0));
+        ASSERT(ms_offer_fixture(11, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:" MS_HEX64 " peer=noise:" MS_HEX64, 0));
+        ASSERT(ms_offer_fixture(12, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 peer=noise:" MS_HEX64 "a", 0));
         char *tamper = strstr(g_ms_offer_bodies[6], "tamper");
         ASSERT(tamper != NULL);
         *tamper = 'T';
         int port = 0;
         stub = ms_stub_start(dd, &port);
         ASSERT(stub > 0 && ms_start_node(&m, home, checkout, dd, port, err));
-        for (size_t i = 0; i < 8; i++) {
+        for (size_t i = 0; i < 13; i++) {
             int n = snprintf(args, sizeof(args), "{\"id\":\"%s\",\"out\":\"%s/fetched.bundle\"}", g_ms_offer_ids[i], checkout);
             ASSERT(n > 0 && (size_t)n < sizeof(args));
             ASSERT(ms_tool(&m, (int)i + 2, "z23_fleet_offer", args));
-            if (i == 0 || i == 7) {
+            if (i == 0 || i == 7 || i == 8) {
                 ASSERT(has(&m, "\"isError\":false"));
                 ASSERT(has(&m, "fleet.bundle.fetch"));
                 ASSERT(has(&m, "\\\"size\\\":23"));
                 ASSERT(has(&m, output));
                 if (i == 0) ASSERT(!has(&m, "\\\"peer\\\":"));
-                else ASSERT(has(&m, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion"));
+                else if (i == 7) ASSERT(has(&m, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion"));
+                else ASSERT(has(&m, "noise:" MS_HEX64));
                 ASSERT(!ms_file_exists(output));
             } else {
                 ASSERT(has(&m, "\"isError\":true"));
@@ -2553,6 +2559,8 @@ static int case_fleet_offer_path_policy(const char *home, const char *checkout)
     TEST_CASE("offer preparation without checkout leaves fetch path policy intact") {
         ASSERT(ms_offer_fixture(0, "READY root=" MS_HEX64 " sha256=" MS_HEX64
             " size=23 out=/sender/chosen.bundle note=ignore-this", 0));
+        ASSERT(ms_offer_fixture(1, "READY root=" MS_HEX64 " sha256=" MS_HEX64
+            " size=23 peer=noise:" MS_HEX64, 0));
         int port = 0;
         stub = ms_stub_start(dd, &port);
         ASSERT(stub > 0);
@@ -2579,6 +2587,22 @@ static int case_fleet_offer_path_policy(const char *home, const char *checkout)
             ASSERT(called && ms_path_refused(&fetch));
             ASSERT(!ms_file_exists(path));
         }
+        int n = snprintf(path, sizeof(path), "%s/noise-fetch.bundle", checkout);
+        ASSERT(n > 0 && (size_t)n < sizeof(path));
+        n = snprintf(request, sizeof(request), "{\"id\":\"%s\",\"out\":\"%s\"}",
+                     g_ms_offer_ids[1], path);
+        ASSERT(n > 0 && (size_t)n < sizeof(request));
+        ASSERT(ms_tool(&prep, 30, "z23_fleet_offer", request));
+        ASSERT(has(&prep, "noise:" MS_HEX64));
+        struct mcp_buf args;
+        mcp_buf_init(&args);
+        bool ready = ms_offer_fetch_args(&prep, &args);
+        bool called = ready && ms_tool(&fetch, 31, "z23_run", args.p);
+        mcp_buf_free(&args);
+        ASSERT(called && !has(&fetch, "BAD_PEER") &&
+               !has(&fetch, "FLEET_WRITE_PATH_REFUSED") &&
+               has(&fetch, "NODE_UNAVAILABLE"));
+        ASSERT(!ms_file_exists(path));
         ASSERT_EQ(ms_finish(&prep), 0);
         ASSERT_EQ(ms_finish(&fetch), 0);
         ASSERT(ms_stop_child(&stub));
