@@ -2067,6 +2067,8 @@ static void chooser_check_round_trip(struct app *a, struct node *research)
     CHECK("retired wallet result cannot restore the old balance", !a->model.have_wallet);
     CHECK("selected read-only profile is visible before the first response",
           gui_tree_find(a->tree, "status_release2") >= 0);
+    CHECK("window identifies Ironwood even before the node replies",
+          a->title && !strncmp(a->title, "IRONWOOD TESTNET", 16));
     settle(a);
     CHECK("verified Ironwood testnet wallet and height come from the new loopback node",
           a->model.port == research->port && a->model.have_chain && a->model.chain.blocks == 29 &&
@@ -2076,6 +2078,8 @@ static void chooser_check_round_trip(struct app *a, struct node *research)
     CHECK("switch back clears Ironwood testnet readings and restores the exact ordinary launch options",
           a->o == ordinary && !a->model.have_wallet && !a->model.have_chain);
     CHECK("ordinary status bar returns to its original layout", gui_tree_find(a->tree, "status_release2") < 0);
+    CHECK("ordinary wallet restores its window title",
+          a->title && !strcmp(a->title, "Z23 Wallet v" ZW_VERSION));
     settle(a);
     CHECK("ordinary wallet reconnects to its own authenticated endpoint",
           a->model.port == ordinary->rpcport && a->model.have_wallet &&

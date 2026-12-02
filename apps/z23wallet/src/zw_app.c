@@ -27,6 +27,7 @@ struct app {
     const struct zw_options *o;
     const struct zw_options *alternate;
     struct gui_window *win;
+    const char *title;
     struct gui_tree *tree;
     struct gui_ui *ui;
     struct zw_model model;
@@ -47,6 +48,17 @@ static void home_shield(struct app *a, const char *issued);
 static void set_screen(struct app *a, size_t s);
 static bool shield_snapshot(struct app *a);
 static bool switch_connection(struct app *a);
+
+static const char *zw_window_title(const struct zw_model *m)
+{
+    if (m->requested == ZW_PROFILE_RELEASE2 || zw_ironwood_network_name(m))
+        return "IRONWOOD TESTNET - Z23 Wallet v" ZW_VERSION;
+    if (m->have_chain && !strcmp(m->chain.chain, "regtest"))
+        return "REGTEST - Z23 Wallet v" ZW_VERSION;
+    if (zw_test_coin_units(m))
+        return "TESTNET - Z23 Wallet v" ZW_VERSION;
+    return "Z23 Wallet v" ZW_VERSION;
+}
 
 static bool rebuild(struct app *a)
 {
@@ -115,6 +127,11 @@ static void render(struct app *a)
         if (zw_send_sync(a->model.send, &env)) a->model_dirty = true;
     }
     if (a->model_dirty) {
+        const char *title = zw_window_title(&a->model);
+        if (!a->title || strcmp(a->title, title)) {
+            gui_window_set_title(a->win, title);
+            a->title = title;
+        }
         a->model.now_s = wall_s();
         rebuild(a);
         zw_model_publish(&a->model, a->ui, a->model.now_s);
@@ -617,7 +634,9 @@ static int run_script(struct app *a)
 
 static bool open_window(struct app *a, char *err, size_t cap)
 {
-    struct gui_window_desc d = { .title_utf8 = "Z23 Wallet v" ZW_VERSION, .width = a->o->width,
+    a->model.requested = a->o->profile;
+    a->title = zw_window_title(&a->model);
+    struct gui_window_desc d = { .title_utf8 = a->title, .width = a->o->width,
         .height = a->o->height, .min_width = 640, .min_height = 420,
         .flags = GUI_WINDOW_RESIZABLE, .surface = GUI_SURFACE_CPU, .backend = a->o->backend };
     if (!gui_window_open(&d, &a->win, err, cap)) return false;
