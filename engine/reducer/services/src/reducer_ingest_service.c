@@ -913,8 +913,8 @@ static bool reducer_private_rpc_applied(enum reducer_source source, int height,
 {
     const struct chain_research_descriptor *profile = chain_research_profile_current();
     if ((source != REDUCER_SRC_MINED && source != REDUCER_SRC_SUBMIT) ||
-        !profile || profile->id != CHAIN_RESEARCH_IRONWOOD ||
-        chain_params_get() != profile->chain) return true;
+        !profile) return true;
+    if (chain_params_get() != profile->chain) return false;
     progress_store_tx_lock();
     sqlite3 *db = progress_store_db();
     bool ok = db && tip_finalize_full_evidence_at(db, height, hash) == 1;

@@ -1062,6 +1062,10 @@ int test_reducer_block_ingest_gate(void)
     RBI_CHECK("restore applied fixture row", evidence_db &&
               sqlite3_exec(evidence_db, "ROLLBACK TO witness_test", NULL, NULL, NULL) == SQLITE_OK &&
               sqlite3_exec(evidence_db, "RELEASE witness_test", NULL, NULL, NULL) == SQLITE_OK);
+    RBI_CHECK("release2 submit and mining require applied evidence",
+              chain_research_profile_select(CHAIN_RESEARCH_IRONWOOD_RELEASE2) &&
+              !reducer_private_rpc_applied_for_testing(REDUCER_SRC_SUBMIT, 1, &wrong_hash) &&
+              !reducer_private_rpc_applied_for_testing(REDUCER_SRC_MINED, 999, &hash1));
     RBI_CHECK("private P2P retains existing path",
               reducer_private_rpc_applied_for_testing(REDUCER_SRC_P2P, 999, &wrong_hash));
     chain_params_select(CHAIN_REGTEST);
