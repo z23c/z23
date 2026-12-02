@@ -4773,10 +4773,43 @@ static bool api_schema_object_fixture(void)
 }
 #endif
 
+static bool api_schema_board_kind_values(const struct json_value *handler)
+{
+    const struct json_value *kind = json_get(json_get(handler, "fields"), "kind");
+    char accepted[128], recognized[128];
+    if (!json_write(json_get(kind, "accepted_values"), accepted, sizeof(accepted)) ||
+        !json_write(json_get(kind, "recognized_values"), recognized, sizeof(recognized))) return false;
+    const char *wiki = json_get_str(json_get(json_get(kind, "specialized_routes"), "wiki"));
+    return !strcmp(accepted, "[\"problem\",\"need\",\"offer\",\"claim\",\"result\",\"note\",\"agents\"]") &&
+        !strcmp(recognized, "[\"problem\",\"need\",\"offer\",\"claim\",\"result\",\"note\",\"wiki\",\"agents\"]") &&
+        wiki && !strcmp(wiki, "fleet.wiki.write");
+}
+
+static bool api_schema_board_kinds(void)
+{
+    struct json_value input = {0}; json_set_object(&input);
+    struct zcl_command_reply reply; zcl_command_reply_init(&reply, "zcl.command_schema.v1");
+    struct zcl_command_request request = {.input = &input};
+    bool ok = json_push_kv_str(&input, "path", "fleet.board.post");
+    if (ok) zcl_native_handle_discover_schema(&request, &reply);
+    const struct json_value *transport = json_get(&reply.data, "input_transport");
+    const struct json_value *shape = json_get(json_get(transport, "fields"), "kind");
+    const struct json_value *handler = json_get(&reply.data, "handler_input");
+    const char *scope = json_get_str(json_get(handler, "scope"));
+    ok = ok && reply.exit_code == ZCL_COMMAND_EXIT_OK && scope &&
+        !strcmp(scope, "partial_handler_constraints") && !json_get_bool(json_get(handler, "complete")) &&
+        !json_get_bool(json_get(shape, "represented")) &&
+        !json_get_bool(json_get(transport, "complete")) &&
+        !json_get_bool(json_get(transport, "handler_constraints_included")) &&
+        api_schema_board_kind_values(handler);
+    zcl_command_reply_free(&reply); json_free(&input); return ok;
+}
+
 static int test_discover_transport_projection(void)
 {
     int failures = 0;
     TEST("schema: claim files exposes validator array without handler acceptance") {
+        ASSERT(api_schema_board_kinds());
 #ifdef ZCL_TESTING
         ASSERT(api_schema_object_fixture());
 #endif

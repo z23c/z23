@@ -743,6 +743,12 @@ static int case_read_leaf(struct ms *m)
         ASSERT(has(m, "\"isError\":false"));
         ASSERT(has(m, "input_schema"));
         ASSERT(has(m, "authority"));
+        ASSERT(ms_tool(m, 53, "z23_run", "{\"path\":\"discover.schema\",\"input\":{\"path\":\"fleet.board.post\"}}"));
+        ASSERT(has(m, "\"isError\":false"));
+        ASSERT(has(m, "accepted_values\\\":[\\\"problem\\\",\\\"need\\\",\\\"offer\\\",\\\"claim\\\",\\\"result\\\",\\\"note\\\",\\\"agents\\\"]"));
+        ASSERT(has(m, "recognized_values\\\":[\\\"problem\\\",\\\"need\\\",\\\"offer\\\",\\\"claim\\\",\\\"result\\\",\\\"note\\\",\\\"wiki\\\",\\\"agents\\\"]"));
+        ASSERT(has(m, "fleet.wiki.write"));
+        ASSERT(has(m, "partial_handler_constraints"));
         ASSERT(ms_tool(m, 6, "z23_run",
                        "{\"path\":\"discover.search\",\"input\":"
                        "{\"query\":\"status brief\"}}"));

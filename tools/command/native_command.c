@@ -31,6 +31,7 @@
 #include "config/command_catalog.h"
 #include "framework/app_definition.h"
 #include "kernel/command_registry.h"
+#include "session/fleet_board_proto.h"
 #include "json/json.h"
 #include "zutf8/zutf8.h"
 #if defined(ZCL_TESTING) && !defined(ZCL_DEV_BUILD)
@@ -626,6 +627,45 @@ static bool schema_input_transport(struct json_value *doc,
     return ok;
 }
 
+static bool schema_board_kind_values(struct json_value *shape, const char *key,
+                                      bool generic_post)
+{
+    struct json_value values, item;
+    json_init(&values); json_init(&item); json_set_array(&values);
+    bool ok = true;
+    for (uint8_t kind = 1; ok && kind < FLEET_BOARD_KIND__COUNT; ++kind) {
+        /* The generic leaf cannot carry wiki's required slug/title fields. */
+        if (generic_post && kind == FLEET_BOARD_KIND_WIKI) continue;
+        json_set_str(&item, fleet_board_kind_name(kind));
+        ok = json_get_str(&item) && json_push_back(&values, &item);
+    }
+    ok = ok && json_push_kv(shape, key, &values);
+    json_free(&item); json_free(&values); return ok;
+}
+
+/* Handler hints are separate from transport descriptors: this is deliberately
+ * partial, and neither changes validation nor promises a successful write. */
+static bool schema_board_handler_input(struct json_value *doc,
+                                        const struct zcl_command_spec *spec)
+{
+    if (strcmp(spec->path, "fleet.board.post")) return true;
+    struct json_value handler, fields, kind, routes;
+    json_init(&handler); json_init(&fields); json_init(&kind); json_init(&routes);
+    json_set_object(&handler); json_set_object(&fields);
+    json_set_object(&kind); json_set_object(&routes);
+    bool ok = schema_board_kind_values(&kind, "accepted_values", true) &&
+        schema_board_kind_values(&kind, "recognized_values", false) &&
+        json_push_kv_str(&routes, fleet_board_kind_name(FLEET_BOARD_KIND_WIKI), "fleet.wiki.write") &&
+        json_push_kv(&kind, "specialized_routes", &routes) &&
+        json_push_kv(&fields, "kind", &kind) &&
+        json_push_kv_str(&handler, "scope", "partial_handler_constraints") &&
+        json_push_kv_bool(&handler, "complete", false) &&
+        json_push_kv(&handler, "fields", &fields) &&
+        json_push_kv(doc, "handler_input", &handler);
+    json_free(&routes); json_free(&kind); json_free(&fields); json_free(&handler);
+    return ok;
+}
+
 static bool schema_document(struct json_value *doc,
                               const struct zcl_command_spec *spec,
                               bool output)
@@ -634,7 +674,7 @@ static bool schema_document(struct json_value *doc,
         json_push_kv_str(doc, "side", output ? "output" : "input") &&
         json_push_kv_str(doc, "id", output ? spec->output_schema : spec->input_schema) &&
         json_push_kv_str(doc, "allowed_keys", spec->input_keys ? spec->input_keys : "") &&
-        (output || schema_input_transport(doc, spec));
+        (output || (schema_input_transport(doc, spec) && schema_board_handler_input(doc, spec)));
 }
 
 void zcl_native_handle_discover_validate(
