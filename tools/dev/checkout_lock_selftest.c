@@ -52,7 +52,7 @@ static const struct cls_pair k_pairs[] = {
     {"test-parallel-fast-active", "test-parallel-fast-active-locked",
      "dev-package-verifier-ensure"},
     {"t", "t-locked", "dev-package-verifier-ensure"},
-    {"t-fast", "t-fast-locked", "dev-package-verifier-ensure"},
+    {"t-fast", "t-fast-locked", "$(TEST_PARALLEL_FAST_CANDIDATE)"},
     {"t-fast-exact", "t-fast-exact-locked", "$(TEST_PARALLEL_FAST_CANDIDATE)"},
     {"test", "test-locked", "dev-package-verifier-ensure"},
     {"test-full", "test-full-locked", "test_zcl"},
@@ -555,18 +555,19 @@ static int cls_pairs(FILE *fp)
     return 0;
 }
 
-static int cls_exact(FILE *fp)
+static int cls_selected(FILE *fp, const char *target, const char *build,
+                        const char *run)
 {
     char line[2048];
     char block[16384];
     size_t used = 0;
-    const char *build;
     int seen = 0;
     block[0] = '\0';
     rewind(fp);
     while (fgets(line, sizeof line, fp) != NULL) {
         if (!seen) {
-            if (strncmp(line, "t-fast-exact-locked:", 20) != 0)
+            size_t len = strlen(target);
+            if (strncmp(line, target, len) != 0 || line[len] != ':')
                 continue;
             seen = 1;
         }
@@ -574,13 +575,13 @@ static int cls_exact(FILE *fp)
         if (line[0] == '\0')
             break;
         if (cls_append(block, sizeof block, &used, line) != 0)
-            return cls_fail("t-fast-exact-locked must build selected needs under the lock before running the same exact selection");
+            return cls_fail2(target, " selected-needs recipe is too long");
         if (cls_append(block, sizeof block, &used, "\n") != 0)
-            return cls_fail("t-fast-exact-locked must build selected needs under the lock before running the same exact selection");
+            return cls_fail2(target, " selected-needs recipe is too long");
     }
-    build = strstr(block, k_exact_build);
-    if (!seen || build == NULL || strstr(build, k_exact_run) == NULL)
-        return cls_fail("t-fast-exact-locked must build selected needs under the lock before running the same exact selection");
+    const char *found = strstr(block, build);
+    if (!seen || found == NULL || strstr(found, run) == NULL)
+        return cls_fail2(target, " must build selected needs before running the same selection");
     return 0;
 }
 
@@ -646,7 +647,11 @@ static int cls_body(struct cls_job *job)
     if (rc == 0)
         rc = cls_pairs(fp);
     if (rc == 0)
-        rc = cls_exact(fp);
+        rc = cls_selected(fp, "t-fast-exact-locked", k_exact_build, k_exact_run);
+    if (rc == 0)
+        rc = cls_selected(fp, "t-fast-locked",
+            "$(call ZCL_TEST_BUILD_NEEDS,$(TEST_PARALLEL_FAST_ACTIVE),--only=$(ONLY))",
+            "$(LINKED_TEST_ENV) $(TEST_PARALLEL_FAST_ACTIVE) --only=$(ONLY)");
     fclose(fp);
     if (rc != 0)
         return rc;

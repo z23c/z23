@@ -2195,7 +2195,7 @@ static int test_exact_default_parallel_jobs(void)
 static int test_exact_verifier_prerequisites(void)
 {
     int failures = 0;
-    TEST("exact storage selection avoids verifier; consumer ensure honors platform support") {
+    TEST("fast selections avoid eager verifier; consumer ensure honors platform support") {
         const char *true_bin = tgs_fixture_executable("/usr/bin/true", "/bin/true");
         const char *false_bin = tgs_fixture_executable("/usr/bin/false", "/bin/false");
         ASSERT(true_bin != NULL && false_bin != NULL);
@@ -2217,12 +2217,13 @@ static int test_exact_verifier_prerequisites(void)
             "TEST_PARALLEL_FAST_CANDIDATE=%s "
             "BUILD_EPOCH_KEY_TOOL=%s "
             "BUILD_SOURCE_RECORD='%s 1 %s' 2>/dev/null | "
-            "sed -n '/^t-fast-exact-locked: /p;"
+            "sed -n '/^t-fast-locked: /p;/^t-fast-exact-locked: /p;"
             "/^ZCL_EPOCH_PROFILES :=/p;/^ZCL_FROZEN_TOOLCHAIN_ARGS :=/p'",
             true_bin, false_bin, zcl_build_source_id_sha256(), zcl_build_source_mutation_sha256());
         ASSERT(n > 0 && (size_t)n < sizeof(command));
         ASSERT(capture_command(command, out, sizeof(out)) == 0);
         ASSERT(strstr(out, "t-fast-exact-locked:") != NULL);
+        ASSERT(strstr(out, "t-fast-locked:") != NULL);
         ASSERT(strstr(out, "dev-package-verifier-ensure") == NULL);
         ASSERT(strstr(out, "ZCL_EPOCH_PROFILES := \n") != NULL);
         ASSERT(strstr(out, "ZCL_FROZEN_TOOLCHAIN_ARGS := \n") != NULL);
@@ -2962,6 +2963,21 @@ static int test_runner_build_needs_selection(void)
             ASSERT_EQ(capture_command(command, out, sizeof(out)),
                       cases[i].status);
             ASSERT_STR_EQ(out, cases[i].stdout_text);
+        }
+        const char *modes[] = {"--only=", "--exact="};
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            int n = snprintf(command, sizeof(command),
+                             "'%s' --list-build-needs %stest_proof_ticket_reuse", exe, modes[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(command));
+            ASSERT_EQ(capture_command(command, out, sizeof(out)), 0);
+            ASSERT(strstr(out, "dev-package-verifier-ensure ") == NULL);
+            n = snprintf(command, sizeof(command),
+                         "'%s' --list-build-needs %stest_zcode_package_registry", exe, modes[i]);
+            ASSERT(n > 0 && (size_t)n < sizeof(command));
+            ASSERT_EQ(capture_command(command, out, sizeof(out)), 0);
+#if !defined(_WIN32)
+            ASSERT(strstr(out, "dev-package-verifier-ensure build/bin/z23-package-verify-dev\n") != NULL);
+#endif
         }
         PASS();
     } _test_next:;

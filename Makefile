@@ -6093,7 +6093,7 @@ t-fast:
 	    BUILD_SOURCE_RECORD='$(BUILD_SOURCE_RECORD)' \
 	    $(ZCL_FROZEN_TOOLCHAIN_ARGS)
 
-t-fast-locked: $(TEST_PARALLEL_FAST_CANDIDATE) dev-package-verifier-ensure \
+t-fast-locked: $(TEST_PARALLEL_FAST_CANDIDATE) \
 	$(BIN_DIR)/z23-git-hook$(ZCL_HOST_EXEEXT) $(BIN_DIR)/z23-lint \
 	$(BIN_DIR)/build-epoch-integrity
 	+@$(call ZCL_TEST_BUILD_NEEDS,$(TEST_PARALLEL_FAST_ACTIVE),--only=$(ONLY))
