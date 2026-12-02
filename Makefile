@@ -1420,8 +1420,14 @@ GUEST_KERNEL_TOOL_SRCS = tools/gen_guest_kernel.c tools/command/native_builtin_k
 COMMAND_SRCS += $(GUEST_KERNEL_GEN)
 IRONWOOD_PARAMS_DIR = engine/services/resources/ironwood
 IRONWOOD_PARAMS_INPUTS = $(addprefix $(IRONWOOD_PARAMS_DIR)/,ipa-generators.bin ipa-u-w.bin postnu63-custom-gates.bin postnu63-permutation-gates.bin postnu63-lookup-gates.bin sinsemilla-merkle-parameters.bin)
-IRONWOOD_PARAMS_GEN = build/gen/ironwood_resident_params_$(BUILD_SOURCE_ID)_$(BUILD_MUTATION).c
-IRONWOOD_PARAMS_TOOL = build/bin/gen_ironwood_params_$(BUILD_SOURCE_ID)_$(BUILD_MUTATION)
+# The staged Windows depfile includes the generated stem under the full epoch path.
+# Bind both source identities in one full digest so the compiler can open that path.
+IRONWOOD_PARAMS_KEY := $(if $(BUILD_EPOCH_CLEAN_ONLY),$(ZCL_ZERO_SHA256),$(shell printf '%s\n' '$(BUILD_SOURCE_ID)' '$(BUILD_MUTATION)' | sha256sum | awk '$$1 ~ /^[0-9a-f]{64}$$/ { print $$1 }'))
+ifeq ($(IRONWOOD_PARAMS_KEY),)
+$(error cannot hash the Ironwood parameter generator source identity)
+endif
+IRONWOOD_PARAMS_GEN = build/gen/iw_$(IRONWOOD_PARAMS_KEY).c
+IRONWOOD_PARAMS_TOOL = build/bin/gen_ironwood_params_$(IRONWOOD_PARAMS_KEY)
 COMMAND_SRCS += $(IRONWOOD_PARAMS_GEN)
 # Declarative rows and the boot owner's private header are C include inputs; the whole-program release
 # rules below do not emit depfiles.  Keep them as explicit prerequisites so a
