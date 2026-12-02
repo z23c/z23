@@ -1753,6 +1753,38 @@ static void bundle_timeout_handler(const struct zcl_command_request *request,
                                           BUNDLE_TIMEOUT_ROOT);
 }
 
+static void bundle_ordinary_timeout_handler(const struct zcl_command_request *request,
+                                            struct zcl_command_reply *reply)
+{
+    (void)request;
+    zcl_native_fleet_bundle_timeout_reply(reply, NULL, ZCL_FLEET_PEER_UNKNOWN, 0,
+                                          BUNDLE_TIMEOUT_ROOT);
+}
+
+static bool bundle_timeout_next_step(const struct json_value *step, const char *command,
+                                     const char *key, const char *value)
+{
+    const char *actual_command = json_get_str(json_get(step, "command"));
+    const char *actual_value = json_get_str(json_get(json_get(step, "input"), key));
+    return actual_command && !strcmp(actual_command, command) &&
+        actual_value && !strcmp(actual_value, value);
+}
+
+static bool bundle_timeout_next_matches(const char *wire, size_t used, bool directed)
+{
+    struct json_value body = {0};
+    bool ok = json_read(&body, wire, used);
+    const struct json_value *next = json_get(&body, "next");
+    const struct json_value *error = json_get(&body, "error");
+    ok = ok && json_size(next) == 2 &&
+        bundle_timeout_next_step(json_at(next, 0), "zcode.package.peers", "root", BUNDLE_TIMEOUT_ROOT) &&
+        bundle_timeout_next_step(json_at(next, 1), "discover.describe", "path", "fleet.bundle.fetch") &&
+        !json_get_bool(json_get(error, "mutated")) &&
+        (json_get(error, "facts") != NULL) == directed;
+    json_free(&body);
+    return ok;
+}
+
 static int bundle_case_timeout_facts(void)
 {
     int failures = 0;
@@ -1762,7 +1794,11 @@ static int bundle_case_timeout_facts(void)
     struct zcl_command_spec spec = original ? *original
                                             : (struct zcl_command_spec){ 0 };
     spec.handler = bundle_timeout_handler;
-    struct zcl_command_registry registry = { .commands = &spec, .count = 1 };
+    const struct zcl_command_spec *peers = zcl_command_registry_find(catalog, "zcode.package.peers", NULL);
+    const struct zcl_command_spec *describe = zcl_command_registry_find(catalog, "discover.describe", NULL);
+    if (!original || !peers || !describe) return 1;
+    struct zcl_command_spec specs[] = {spec, *peers, *describe};
+    struct zcl_command_registry registry = { .commands = specs, .count = 3 };
     struct zcl_command_context context = {
         .registry = catalog, .granted_capabilities = UINT64_MAX,
         .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
@@ -1773,9 +1809,8 @@ static int bundle_case_timeout_facts(void)
     static char out[8192];
     enum zcl_command_exit code = ZCL_COMMAND_EXIT_OK;
     size_t used = zcl_command_registry_execute_json(
-        &registry, &spec, &context, &input, false, spec.path, "normal", 0, 0,
+        &registry, &specs[0], &context, &input, false, spec.path, "normal", 0, 0,
         NULL, out, sizeof(out), &code);
-    json_free(&input);
     SW_CHECK("bundle: the failure facts reach the serialized failure reply",
              original && used > 0 && strstr(out, "\"ok\":false") != NULL &&
              strstr(out, "\"facts\":{") != NULL &&
@@ -1784,6 +1819,16 @@ static int bundle_case_timeout_facts(void)
              strstr(out, "was not connected after timeout_s expired") != NULL &&
              strstr(out, "it may be offline or still dialing over Tor") !=
                  NULL);
+    SW_CHECK("bundle: directed timeout first suggests read-only exact-root observation",
+             bundle_timeout_next_matches(out, used, true));
+    specs[0].handler = bundle_ordinary_timeout_handler;
+    used = zcl_command_registry_execute_json(
+        &registry, &specs[0], &context, &input, false, spec.path, "normal", 0, 0,
+        NULL, out, sizeof(out), &code);
+    SW_CHECK("bundle: ordinary timeout first suggests the same read-only exact-root observation",
+             used > 0 && code != ZCL_COMMAND_EXIT_OK &&
+             strstr(out, "\"code\":\"FETCH_TIMEOUT\"") && bundle_timeout_next_matches(out, used, false));
+    json_free(&input);
     return failures;
 }
 

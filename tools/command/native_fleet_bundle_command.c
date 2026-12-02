@@ -499,6 +499,19 @@ static void fbc_timeout_hint_facts(struct json_value *facts, int64_t selected)
     (void)json_push_kv_bool(facts, "ordinary_fetch_fallback", selected == 0);
 }
 
+static void fbc_timeout_next(struct zcl_command_reply *reply, const char *root)
+{
+    uint8_t decoded[32];
+    if (!root || strlen(root) != 64 || !zcl_hex_decode_lower(root, decoded, sizeof(decoded))) return;
+    char input[80];
+    (void)snprintf(input, sizeof(input), "{\"root\":\"%s\"}", root);
+    if (zcl_command_reply_add_next(reply, "zcode.package.peers", input,
+            "inspect this root's current download and peer observations"))
+        (void)zcl_command_reply_add_next(reply, "discover.describe",
+            "{\"path\":\"fleet.bundle.fetch\"}",
+            "inspect this command's contract and availability");
+}
+
 static void fbc_timeout_reply(
     struct zcl_command_reply *reply, const char *peer,
     enum zcl_fleet_bundle_peer_state state, size_t count, const char *root,
@@ -532,6 +545,7 @@ static void fbc_timeout_reply(
         json_free(&facts);
     }
     fbc_fail(reply, "FETCH_TIMEOUT", summary, true, false, FBC_FETCH_CMD);
+    fbc_timeout_next(reply, root);
 }
 
 void zcl_native_fleet_bundle_timeout_reply(
