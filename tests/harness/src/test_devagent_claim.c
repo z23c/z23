@@ -555,10 +555,51 @@ _test_next:;
     return failures;
 }
 
+static bool dvx_failure_wire(const struct dvx_call *call, struct json_value *doc)
+{
+    struct zcl_command_spec spec = *call->request.spec;
+    spec.handler = zcl_native_handle_dev_agent_claim;
+    char wire[8192];
+    enum zcl_command_exit exit_code;
+    size_t length = zcl_command_registry_execute_json(zcl_command_catalog(), &spec,
+        NULL, &call->input, false, spec.path, NULL, 0, 0, NULL,
+        wire, sizeof(wire), &exit_code);
+    return length > 0 && length <= ZCL_COMMAND_ERROR_BUDGET &&
+        exit_code == ZCL_COMMAND_EXIT_FAILED && json_read(doc, wire, length);
+}
+
 static int dvx_metadata_tests(void)
 {
     int failures = 0;
     static const char *const files_a[] = {"engine/a.c", NULL};
+    TEST("claim: bounded failure facts retain owner and count omitted conflicts") {
+        char repo[512], row[4096], story[400];
+        const char *files[] = {"engine/a.c", "engine/b.c", "engine/c.c",
+            "engine/d.c", "engine/e.c", "engine/f.c", NULL};
+        test_make_tmpdir(repo, sizeof(repo), "devagent_claim", "facts-bound");
+        ASSERT(dvx_fixture(repo));
+        memset(story, 120, sizeof(story) - 1);
+        story[sizeof(story) - 1] = 0;
+        (void)snprintf(row, sizeof(row),
+            "{\"worktree\":\"" DVX_FOREIGN "\",\"story\":\"%s\",\"files\":["
+            "\"engine/a.c\",\"engine/b.c\",\"engine/c.c\",\"engine/d.c\",\"engine/e.c\",\"engine/f.c\"]}\n", story);
+        ASSERT(dvx_write(repo, ".git/z23-agent-claims.jsonl", row));
+        struct dvx_call c;
+        dvx_claim(&c, repo, "facts-bound", files, false);
+        ASSERT(dvx_run(&c) && !dvx_ok(&c));
+        struct json_value wire;
+        json_init(&wire);
+        ASSERT(dvx_failure_wire(&c, &wire));
+        const struct json_value *facts = json_get(json_get(&wire, "error"), "facts");
+        const struct json_value *rows = json_get(facts, "conflicts");
+        ASSERT(rows && rows->num_children > 0 && rows->num_children < 6);
+        ASSERT_EQ((int64_t)rows->num_children + json_get_int(json_get(facts, "conflicts_omitted")), 6);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(rows, 0), "worktree")), DVX_FOREIGN);
+        json_free(&wire);
+        dvx_end(&c);
+        ASSERT_EQ(test_rm_rf_recursive(repo), 0);
+        PASS();
+    }
     TEST("claim: unavailable owner metadata remains empty without admitting overlap") {
         char repo[512];
         test_make_tmpdir(repo, sizeof(repo), "devagent_claim", "metadata");
@@ -585,6 +626,19 @@ static int dvx_metadata_tests(void)
             ASSERT_STR_EQ(c.reply.error.code, "CLAIM_OVERLAP");
             const struct json_value *conflicts = dvx_arr(&c, "conflicts");
             ASSERT(conflicts && conflicts->num_children == 1);
+            const struct json_value *facts = json_get(&c.reply.data, "failure_facts");
+            const struct json_value *exported = json_get(facts, "conflicts");
+            ASSERT(exported && exported->num_children == 1);
+            ASSERT_STR_EQ(json_get_str(json_get(json_at(exported, 0), "worktree")), "/foreign");
+            ASSERT_EQ(json_get_int(json_get(facts, "conflicts_omitted")), 0);
+            struct json_value wire;
+            json_init(&wire);
+            ASSERT(dvx_failure_wire(&c, &wire));
+            const struct json_value *wire_facts = json_get(json_get(&wire, "error"), "facts");
+            const struct json_value *wire_rows = json_get(wire_facts, "conflicts");
+            ASSERT(wire_rows && wire_rows->num_children == 1);
+            ASSERT_STR_EQ(json_get_str(json_get(json_at(wire_rows, 0), "worktree")), "/foreign");
+            json_free(&wire);
             ASSERT_STR_EQ(json_get_str(json_get(&conflicts->children[0],
                                                 "claimed_at")), "");
             ASSERT_STR_EQ(json_get_str(json_get(&conflicts->children[0],

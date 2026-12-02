@@ -52,7 +52,14 @@ static bool dlx_claim_metadata_file(const struct dlx_call *c, const char *owner,
     const char *file = row ? json_get_str(json_get(row, "file")) : NULL;
     const char *worktree = row ? json_get_str(json_get(row, "worktree")) : NULL;
     const char *story = row ? json_get_str(json_get(row, "story")) : NULL;
-    return file && worktree && story && strcmp(file, expected) == 0 &&
+    const struct json_value *facts = json_get(&c->reply.data, "failure_facts");
+    const struct json_value *wire_rows = json_get(facts, "conflicts");
+    const struct json_value *wire_row = json_at(wire_rows, 0);
+    const char *fact_file = json_get_str(json_get(wire_row, "file"));
+    const char *fact_owner = json_get_str(json_get(wire_row, "worktree"));
+    return fact_file && fact_owner && strcmp(fact_file, expected) == 0 &&
+           strcmp(fact_owner, owner) == 0 &&
+           file && worktree && story && strcmp(file, expected) == 0 &&
            strcmp(worktree, owner) == 0 && strcmp(story, "foreign-fixture") == 0;
 }
 

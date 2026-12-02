@@ -1364,7 +1364,7 @@ static void dvc_overlap_evidence(const struct json_value *conflicts,
     const char *worktree_value = dvc_evidence_present(dvc_evidence_value(first, "worktree"));
     const char *story_value = dvc_evidence_present(dvc_evidence_value(first, "story"));
     int written = snprintf(out, 256,
-                           "file=%s worktree=%s story=%s; all conflicts in reply data",
+                           "file=%s worktree=%s story=%s; bounded conflicts in error.facts",
                            file_value, worktree_value, story_value);
     if (written >= 0 && written < 256)
         return;
@@ -1372,8 +1372,34 @@ static void dvc_overlap_evidence(const struct json_value *conflicts,
     dvc_evidence_field(file_value, file, sizeof(file));
     dvc_evidence_field(worktree_value, worktree, sizeof(worktree));
     dvc_evidence_field(story_value, story, sizeof(story));
-    (void)snprintf(out, 256, "file=%s worktree=%s story=%s; all conflicts in reply data",
+    (void)snprintf(out, 256, "file=%s worktree=%s story=%s; bounded conflicts in error.facts",
                    file, worktree, story);
+}
+
+/* Export only bounded conflict facts through the failure envelope. */
+static void dvc_overlap_facts(struct zcl_command_reply *reply,
+                              const struct json_value *conflicts)
+{
+    struct json_value facts, rows;
+    json_init(&facts);
+    json_init(&rows);
+    json_set_object(&facts);
+    json_set_array(&rows);
+    size_t bytes = 2, kept = 0;
+    for (size_t i = 0; i < conflicts->num_children; i++) {
+        const struct json_value *row = json_at(conflicts, i);
+        size_t n = json_write(row, NULL, 0);
+        if (!n || n > 1024 || bytes + n + 1 > 1024) continue;
+        if (!json_push_back(&rows, row)) continue;
+        bytes += n + 1;
+        kept++;
+    }
+    if (json_push_kv(&facts, "conflicts", &rows) &&
+        json_push_kv_int(&facts, "conflicts_omitted",
+                         (int64_t)(conflicts->num_children - kept)))
+        (void)json_push_kv(&reply->data, "failure_facts", &facts);
+    json_free(&rows);
+    json_free(&facts);
 }
 
 /* Refuse when any requested file is live in another worktree's line. */
@@ -1405,6 +1431,7 @@ static bool dvc_check_overlap(const struct dvc_facts *facts,
         char evidence[256];
         dvc_overlap_evidence(&conflicts, evidence);
         (void)json_push_kv(&reply->data, "conflicts", &conflicts);
+        dvc_overlap_facts(reply, &conflicts);
         (void)json_push_kv_str(&reply->data, "ledger", facts->ledger);
         dvc_fail(reply, "CLAIM_OVERLAP", "claim",
                  "files already claimed by another worktree", evidence);
