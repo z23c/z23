@@ -14,6 +14,7 @@
 #endif
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <regex.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -23,11 +24,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
+#include <unistd.h>
 #include "base/safe_alloc.h"
 #include "gate_capability_closure_priv.h"
 #include "lintc.h"
 #include "lintc_text.h"
 #include "util/str_suffix.h"
+#include "zsha256/zsha256.h"
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
@@ -64,6 +67,7 @@ struct ccg_scan {
     const struct ccg_cfg *cfg;
     const char *root;
     char epoch[CCD_PATH];
+    char selected_iw[sizeof("build/gen/iw_") + 64 + 2];
     struct ccd_map sym, compiled, used, defined, undef, foreign, older;
     size_t n_sym;
     struct ccd_mods mods;
@@ -274,12 +278,140 @@ static int ccg_when(struct ccg_scan *s)
     return 0;
 }
 
+/* Make selects one generated Ironwood parameter unit for this source record.
+ * Only retire siblings when both link lists in the selected epoch agree.
+ * A missing, noncanonical or ambiguous response keeps the full census. */
+static const char ccg_iw_prefix[] = "build/gen/iw_";
+enum { CCG_IW_PATH = sizeof(ccg_iw_prefix) + 64 + 2 };
+
+static int ccg_iw_object(const char *rel)
+{
+    size_t pre = sizeof(ccg_iw_prefix) - 1;
+    return strncmp(rel, ccg_iw_prefix, pre) == 0 &&
+        strspn(rel + pre, "0123456789abcdef") == 64 &&
+        strcmp(rel + pre + 64, ".o") == 0;
+}
+
+static int ccg_iw_token(const char *word, const char *prefix, const char *selected, int *seen)
+{
+    size_t pre = strlen(prefix);
+    if (strncmp(word, prefix, pre) || !zcl_str_has_suffix(word, ".o") ||
+        word[strspn(word, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/")] ||
+        strstr(word, "//") || strstr(word, "/./") || strstr(word, "/../"))
+        return 0;
+    if (!ccg_iw_object(word + pre))
+        return 1;
+    if (*seen || strcmp(word + pre, selected))
+        return 0;
+    *seen = 1;
+    return 1;
+}
+
+static FILE *ccg_iw_open(const char *path, off_t *remaining)
+{
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    FILE *f = NULL;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 16 * 1024 * 1024) {
+        *remaining = st.st_size;
+        f = fdopen(fd, "rb");
+    }
+    if (!f)
+        close(fd);
+    return f;
+}
+
+static int ccg_iw_delimiter(int ch)
+{
+    return ch == EOF || ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r';
+}
+
+static int ccg_iw_response(const char *path, const char *prefix, const char *selected)
+{
+    off_t remaining = 0;
+    FILE *f = ccg_iw_open(path, &remaining);
+    if (!f)
+        return 0;
+    char word[CCD_PATH];
+    size_t len = 0;
+    int ch, seen = 0, valid = 1;
+    do {
+        ch = fgetc(f);
+        if (ch != EOF && --remaining < 0)
+            break;
+        if (ccg_iw_delimiter(ch)) {
+            word[len] = 0;
+            valid = !len || ccg_iw_token(word, prefix, selected, &seen);
+            len = 0;
+        } else if (len + 1 >= sizeof word || ch == 0) {
+            valid = 0;
+        } else {
+            word[len++] = (char)ch;
+        }
+    } while (valid && ch != EOF);
+    int complete = valid && remaining == 0 && seen && !ferror(f);
+    return fclose(f) == 0 && complete;
+}
+
+static int ccg_iw_linked(const struct ccg_scan *s, const char *selected)
+{
+    char prefix[CCD_PATH], path[CCD_PATH];
+    const char *epoch = strrchr(s->epoch, '/');
+    if (!epoch || snprintf(prefix, sizeof prefix, "build/dev-obj/epochs/%s/", epoch + 1) >= (int)sizeof prefix)
+        return 0;
+    const char *const lists[] = {"link-inputs.rsp", "package-verify-link-inputs.rsp"};
+    for (size_t i = 0; i < sizeof lists / sizeof lists[0]; i++) {
+        if (snprintf(path, sizeof path, "%s/%s", s->epoch, lists[i]) >= (int)sizeof path ||
+            !ccg_iw_response(path, prefix, selected))
+            return 0;
+    }
+    return 1;
+}
+
+static void ccg_select_iw(struct ccg_scan *s, const struct ccd_map *rel)
+{
+    const char *rec = s->cfg->record;
+    if (!rec || strlen(rec) != 131 || strspn(rec, "0123456789abcdef") != 64 ||
+        memcmp(rec + 64, " 1 ", 3) || strspn(rec + 67, "0123456789abcdef") != 64)
+        return;
+    char input[130], key[65], selected[CCG_IW_PATH];
+    memcpy(input, rec, 64);
+    input[64] = '\n';
+    memcpy(input + 65, rec + 67, 64);
+    input[129] = '\n';
+    zsha256_hex(input, sizeof input, key);
+    snprintf(selected, sizeof selected, "%s%s.o", ccg_iw_prefix, key);
+    char src[CCG_IW_PATH];
+    ccg_c_of(selected, src, sizeof src);
+    if (!ccd_map_get(rel, selected) || !ccg_is_file(s->root, src))
+        return;
+    for (size_t i = 0; i < rel->n; i++) {
+        const char *other = rel->ent[i].key;
+        if (ccg_iw_object(other) && strcmp(other, selected)) {
+            if (ccg_iw_linked(s, selected))
+                memcpy(s->selected_iw, selected, sizeof selected);
+            return;
+        }
+    }
+}
+
+static int ccg_retired_iw(const struct ccg_scan *s, const char *rel)
+{
+    return s->selected_iw[0] && ccg_iw_object(rel) && strcmp(s->selected_iw, rel);
+}
+
 /* Keeps an object whose translation unit exists here (or is generated under
  * build/); objects without a matching source are foreign and never graded. */
 static int ccg_grade_object(struct ccg_scan *s, const char *rel)
 {
     char src[CCD_PATH], abs[CCD_PATH];
     const char *slash = strrchr(rel, '/');
+    if (ccg_retired_iw(s, rel)) {
+        ccg_say(s, "  retired generated object: %s\n", rel);
+        return 0;
+    }
     if (strcmp(slash ? slash + 1 : rel, "restart-base.o") == 0)
         return 0;
     ccg_c_of(rel, src, sizeof src);
@@ -338,7 +470,7 @@ static int ccg_stale_scan(struct ccg_scan *s, const struct ccd_map *rel)
         const char *key = rel->ent[i].key;
         const char *slash = strrchr(key, '/');
         int st;
-        if (strcmp(slash ? slash + 1 : key, "restart-base.o") == 0)
+        if (ccg_retired_iw(s, key) || strcmp(slash ? slash + 1 : key, "restart-base.o") == 0)
             continue;
         st = ccg_is_stale(s, key);
         if (st == CCG_REPORTED)
@@ -377,8 +509,10 @@ static int ccg_objects(struct ccg_scan *s)
         return 2;
     }
     rc = ccg_walk(s, s->epoch, "", ".o", &rel);
-    if (rc == 0)
+    if (rc == 0) {
+        ccg_select_iw(s, &rel);
         rc = ccg_stale_scan(s, &rel);
+    }
     if (rc == 0 && s->older.n > 0) {
         ccg_stale_report(s);
         rc = CCG_REPORTED;

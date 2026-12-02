@@ -20,7 +20,7 @@
 #include "lintc_proc.h"
 #include "lintc_sig.h"
 
-enum { CGS_CASES = 35, CGS_FILLER = 500 };
+enum { CGS_CASES = 41, CGS_FILLER = 500 };
 
 static const char k_fx0[] = "build/dev-obj/epochs/fx0";
 
@@ -864,9 +864,72 @@ static int cgs_fortified_symbols(void)
     return ccs_say(ok, "fortified aliases have their exact capability classes");
 }
 
+/* Two generated parameter identities share a dev compilation epoch after
+ * a rebase. Reproduce the obsolete source being newer than its object. */
+static int cgs_iw_stale(const struct ccs_fx *fx, const char *unit)
+{
+    char rel[CCD_PATH], obj[CCD_PATH];
+    snprintf(rel, sizeof rel, "iw/%s/%.*so", k_fx0, (int)strlen(unit) - 1, unit);
+    ccs_path(fx, rel, obj);
+    const struct timespec times[2] = {{0, UTIME_OMIT}, {1, 0}};
+    return utimensat(AT_FDCWD, obj, times, 0);
+}
+
+static int cgs_iw_special(const struct ccs_fx *fx, struct ccg_cfg *cfg, const char *verifier, const char *const *stale)
+{
+    char path[CCD_PATH];
+    ccs_path(fx, verifier, path);
+    if (unlink(path) || symlink("link-inputs.rsp", path))
+        return ccs_say(0, "IW: symlink fixture");
+    int failures = cgs_check(fx, "iw", cfg, 2, stale, "IW: symlinked link list retains census");
+    if (unlink(path) || mkfifo(path, 0600))
+        return ccs_say(0, "IW: fifo fixture");
+    failures += cgs_check(fx, "iw", cfg, 2, stale, "IW: fifo link list retains census");
+    return unlink(path) ? ccs_say(0, "IW: remove fifo") : failures;
+}
+
+static int cgs_case_iw(const struct ccs_fx *fx)
+{
+    const char current[] = "build/gen/iw_248e90386669639b6f6402195dd8db8b7df156ed2f71cfddd689fa2880016d1b.c";
+    const char old[] = "build/gen/iw_aa02eba68dc939903a8f33a175e6ae7d64e04c54788a2da815bdcebf3faf35cb.c";
+    char path[CCD_PATH], token[CCD_PATH];
+    struct ccg_cfg cfg;
+    cgs_cfg(&cfg);
+    cfg.record = "8c7f52965babac564b6f9379ff2cf4f4f7e123bb54a078f94da8f09662178b39 1 "
+                 "657648ac46d2e51045e3cac9d18e053ffd9ebc85ed7f402be9e28ce23e308c9f";
+    if (cgs_base(fx, "iw", "") || cgs_unit(fx, "iw", current, k_plain, NULL) ||
+        cgs_unit(fx, "iw", old, k_use, NULL))
+        return ccs_say(0, "IW: fixture");
+    char source[CCD_PATH];
+    if (cgs_iw_stale(fx, old))
+        return ccs_say(0, "IW: stale former source");
+    snprintf(token, sizeof token, "%s/%.*so\n", k_fx0, (int)strlen(current)-1, current);
+    const char *const dev = "iw/build/dev-obj/epochs/fx0/link-inputs.rsp";
+    const char *const verifier = "iw/build/dev-obj/epochs/fx0/package-verify-link-inputs.rsp";
+    if (ccs_put(fx, dev, token) || ccs_put(fx, verifier, token))
+        return ccs_say(0, "IW: link inputs");
+    const char *const retired[] = {"retired generated object", NULL};
+    const char *const stale[] = {"older than their sources", NULL};
+    int failures = cgs_check(fx, "iw", &cfg, 0, retired, "IW: retired unlinked input");
+    failures += cgs_iw_special(fx, &cfg, verifier, stale);
+    snprintf(token, sizeof token, "%s/%.*so\n", k_fx0, (int)strlen(old)-1, old);
+    if (ccs_put(fx, verifier, token))
+        return ccs_say(0, "IW: verifier input");
+    failures += cgs_check(fx, "iw", &cfg, 2, stale, "IW: still-linked stale input refuses");
+    snprintf(token, sizeof token, "%s/%.*so\n", k_fx0, (int)strlen(current) - 1, current);
+    snprintf(path, sizeof path, "iw/%s", current);
+    ccs_path(fx, path, source);
+    if (ccs_put(fx, verifier, token) || cgs_iw_stale(fx, current))
+        return ccs_say(0, "IW: current input fixture");
+    failures += cgs_check(fx, "iw", &cfg, 2, stale, "IW: current stale input refuses");
+    if (unlink(source))
+        return ccs_say(0, "IW: remove fixture source");
+    return failures + cgs_check(fx, "iw", &cfg, 2, stale, "IW: missing current source retains census");
+}
+
 static int cgs_cases(const struct ccs_fx *fx)
 {
-    return cgs_fortified_symbols() + cgs_case_a(fx) + cgs_case_b(fx) + cgs_case_c(fx) + cgs_case_d(fx) + cgs_case_e(fx) + cgs_case_f(fx) +
+    return cgs_case_iw(fx) + cgs_fortified_symbols() + cgs_case_a(fx) + cgs_case_b(fx) + cgs_case_c(fx) + cgs_case_d(fx) + cgs_case_e(fx) + cgs_case_f(fx) +
            cgs_case_g(fx) + cgs_case_h() + cgs_case_i(fx) + cgs_case_j(fx) + cgs_case_k(fx) + cgs_case_l() +
            cgs_case_m(fx) + cgs_case_n1(fx) + cgs_case_n2(fx) + cgs_case_o(fx) + cgs_case_p(fx) + cgs_case_q(fx) +
            cgs_case_r(fx) + cgs_case_s(fx) + cgs_case_t(fx) + cgs_case_u(fx) + cgs_case_v(fx) + cgs_case_w(fx) +
