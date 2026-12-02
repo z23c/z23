@@ -1318,7 +1318,9 @@ static bool zc_commit_persist(struct zc_commit *c)
                 ZCL_COMMAND_EXIT_INTERNAL,
                 vcs_package_store_result_string(sres), "persist", false,
                 true, "release persistence failed",
-                vcs_package_accept_result_string(ar));
+                sres == VCS_PACKAGE_STORE_ERR_ACCEPT
+                    ? vcs_package_accept_result_string(ar)
+                    : vcs_package_store_result_string(sres));
             return false;
         }
     }
