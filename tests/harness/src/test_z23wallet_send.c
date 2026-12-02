@@ -2177,6 +2177,23 @@ static void payment_uri_boundaries(struct page *p)
           !p->s->uri_draft.addr[0] && !strcmp(p->s->form.to[0].addr,ZC));
 }
 
+static void payment_uri_replace_without_extras(struct page *p)
+{
+    struct zw_send_out out;
+    zw_send_clear_form(p->s, p->ui);
+    uri_enter(p, "zclassic:" Z0 "?amount=0.125&memo=4869");
+    CHECK("first link enters review with amount and memo", p->s->dlg == ZW_DLG_CONFIRM &&
+          !strcmp(p->s->form.to[0].amount, "0.125") && !strcmp(p->s->form.to[0].memo, "Hi"));
+    zw_send_action(p->s, &p->env, "send.close", &out);
+    uri_enter(p, "zclassic:" T1);
+    CHECK("bare-address replacement waits for discard approval", p->s->dlg == ZW_DLG_DISCARD &&
+          !strcmp(p->s->form.to[0].addr, Z0));
+    zw_send_action(p->s, &p->env, "send.discard.yes", &out);
+    page_frame(p, NULL);
+    CHECK("replacement without amount or memo clears both fields and stays editable",
+          p->s->dlg == ZW_DLG_NONE && !strcmp(p->s->form.to[0].addr, T1) &&
+          !p->s->form.to[0].amount[0] && !p->s->form.to[0].memo[0]);
+}
 static void page_payment_uri(void)
 {
     struct page p;
@@ -2206,6 +2223,7 @@ static void page_payment_uri(void)
     CHECK("a pending payment prevents opening a link", !zw_send_open_uri(p.s,&p.env));
     p.s->pend.active = false;
     payment_uri_boundaries(&p);
+    payment_uri_replace_without_extras(&p);
     CHECK("opening links and replacing drafts never submits", zw_mock_calls(p.n.mock,"z_sendmany") == 0 &&
           zw_mock_calls(p.n.mock,"core.wallet.transaction.send") == 0);
     page_down(&p);
