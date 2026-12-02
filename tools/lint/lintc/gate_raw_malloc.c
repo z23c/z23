@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <regex.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,7 +21,7 @@
 #include <unistd.h>
 #include "lintc.h"
 
-enum { RMA_MAX = 8192, RMA_LINE = 8192, RMA_HIT = 512 };
+enum { RMA_MAX = 8192, RMA_LINE = 8192, RMA_HIT = 512, RMA_BULK = 262144 };
 
 struct rma_set { char p[RMA_MAX][RS_PATH]; int n; };
 struct rma_idx { struct rma_set *s; const char (*roots)[RS_PATH]; int nr; };
@@ -79,6 +80,18 @@ static int rma_is_ch(const char *path)
         && (path[n - 1] == 'c' || path[n - 1] == 'h');
 }
 
+static int rma_add_sorted(struct rma_set *s, const char *path)
+{
+    size_t n;
+    if (s->n > 0 && strcmp(s->p[s->n - 1], path) == 0)
+        return 0;
+    n = strlen(path);
+    if (s->n >= RMA_MAX || n >= RS_PATH)
+        return die("z23-lint: raw-malloc overflow\n", "");
+    memcpy(s->p[s->n++], path, n + 1);
+    return 0;
+}
+
 static int rma_on_idx(const char *path, int stage, void *ctx)
 {
     struct rma_idx *c = ctx;
@@ -87,7 +100,7 @@ static int rma_on_idx(const char *path, int stage, void *ctx)
         return 0;
     if (!rma_under(path, c->roots, c->nr))
         return 0;
-    return rma_add(c->s, path);
+    return rma_add_sorted(c->s, path);
 }
 
 static int rma_on_walk(const char *path, void *ctx)
@@ -196,37 +209,145 @@ static int rma_skip_line(const char *line, size_t call_pos)
     return 0;
 }
 
+static int rma_unproven(const char *path)
+{
+    fprintf(stderr, "check_raw_malloc: UNPROVEN — cannot read %s\n", path);
+    return 2;
+}
+
+static void rma_check_line(const char *path, int lineno, char *buf, size_t n,
+                           const regex_t *re, const struct rma_set *allow,
+                           int *nallow, char viol[][RMA_LINE], int *nv)
+{
+    regmatch_t m;
+    if (n && buf[n - 1] == '\n')
+        buf[--n] = '\0';
+    if (!strstr(buf, "alloc"))
+        return;
+    if (regexec(re, buf, 1, &m, 0) != 0)
+        return;
+    if (rma_skip_line(buf, (size_t)m.rm_so))
+        return;
+    if (rma_has(allow, path)) {
+        (*nallow)++;
+        return;
+    }
+    if (*nv < RMA_HIT) {
+        viol_put(viol[*nv], RMA_LINE, "%s:%d:%s", path, lineno, buf);
+        (*nv)++;
+    }
+}
+
+static int rma_buf_has_alloc(const char *buf, size_t len)
+{
+    const char *p = buf, *end = len >= 5 ? buf + len - 4 : buf;
+    for (; p < end; p++) {
+        const char *q = memchr(p, 'a', (size_t)(end - p));
+        if (!q)
+            return 0;
+        if (memcmp(q, "alloc", 5) == 0)
+            return 1;
+        p = q;
+    }
+    return 0;
+}
+
+static int rma_scan_fdopen(int fd, const char *path, const regex_t *re,
+                           const struct rma_set *allow, int *nallow,
+                           char viol[][RMA_LINE], int *nv)
+{
+    FILE *f = fdopen(fd, "r");
+    char buf[RMA_LINE];
+    int lineno = 0;
+    if (!f) {
+        (void)close(fd);
+        return rma_unproven(path);
+    }
+    while (fgets(buf, (int)sizeof buf, f)) {
+        lineno++;
+        rma_check_line(path, lineno, buf, strlen(buf), re, allow, nallow,
+                       viol, nv);
+    }
+    int io_err = ferror(f) != 0;
+    if (fclose(f) != 0 || io_err)
+        return rma_unproven(path);
+    return 0;
+}
+
+static void rma_scan_buf(const char *path, const char *raw, size_t len,
+                         const regex_t *re, const struct rma_set *allow,
+                         int *nallow, char viol[][RMA_LINE], int *nv)
+{
+    char buf[RMA_LINE];
+    size_t pos = 0;
+    int lineno = 0;
+    while (pos < len) {
+        size_t max_n = len - pos < RMA_LINE - 1 ? len - pos : RMA_LINE - 1;
+        const char *nl = memchr(raw + pos, '\n', max_n);
+        size_t n = nl ? (size_t)(nl - (raw + pos)) + 1 : max_n;
+        memcpy(buf, raw + pos, n);
+        buf[n] = '\0';
+        lineno++;
+        rma_check_line(path, lineno, buf, n, re, allow, nallow, viol, nv);
+        pos += n;
+    }
+}
+
+/* Read up to cap bytes into raw; returns 0 on EOF (<cap), 1 if buffer filled
+ * (regular file grew), or -1 on read error. */
+static int rma_fill_bulk(int fd, char *raw, size_t cap, size_t *out_n)
+{
+    size_t total = 0;
+    for (;;) {
+        ssize_t n = read(fd, raw + total, cap - total);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (n == 0) {
+            *out_n = total;
+            return 0;
+        }
+        total += (size_t)n;
+        if (total == cap)
+            return 1;
+    }
+}
+
 static int rma_scan_file(const char *path, const regex_t *re,
                          const struct rma_set *allow, int *nallow,
                          char viol[][RMA_LINE], int *nv)
 {
-    FILE *f = fopen(path, "r");
-    char buf[RMA_LINE];
-    int lineno = 0;
-    if (!f) {
-        fprintf(stderr, "check_raw_malloc: UNPROVEN — cannot read %s\n", path);
-        return 2;
+    static char raw[RMA_BULK];
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return rma_unproven(path);
+    if (fstat(fd, &st) != 0 || S_ISDIR(st.st_mode)) {
+        (void)close(fd);
+        return rma_unproven(path);
     }
-    while (fgets(buf, (int)sizeof buf, f)) {
-        regmatch_t m;
-        size_t n = strlen(buf);
-        lineno++;
-        if (n && buf[n - 1] == '\n')
-            buf[--n] = '\0';
-        if (regexec(re, buf, 1, &m, 0) != 0)
-            continue;
-        if (rma_skip_line(buf, (size_t)m.rm_so))
-            continue;
-        if (rma_has(allow, path)) {
-            (*nallow)++;
-            continue;
-        }
-        if (*nv < RMA_HIT) {
-            viol_put(viol[*nv], RMA_LINE, "%s:%d:%s", path, lineno, buf);
-            (*nv)++;
-        }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0
+        || (uintmax_t)st.st_size >= sizeof raw)
+        return rma_scan_fdopen(fd, path, re, allow, nallow, viol, nv);
+    size_t total = 0;
+    int fr = rma_fill_bulk(fd, raw, sizeof raw, &total);
+    if (fr < 0) {
+        (void)close(fd);
+        return rma_unproven(path);
     }
-    fclose(f);
+    if (fr > 0) {
+        if (lseek(fd, 0, SEEK_SET) != 0) {
+            (void)close(fd);
+            return rma_unproven(path);
+        }
+        return rma_scan_fdopen(fd, path, re, allow, nallow, viol, nv);
+    }
+    if (close(fd) != 0)
+        return rma_unproven(path);
+    if (rma_buf_has_alloc(raw, total))
+        rma_scan_buf(path, raw, total, re, allow, nallow, viol, nv);
     return 0;
 }
 
