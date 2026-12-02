@@ -476,6 +476,25 @@ static bool zwork_start_compact(struct zcl_command_reply *reply,
     return true;
 }
 
+/* Keep the selected reuse and its task binding before dropping to the ID-only reply. */
+static bool zwork_start_reuse_summary(struct zcl_command_reply *reply,
+                                      const struct zwork_start_inputs *in,
+                                      const char *work_id, const char *task_hex,
+                                      const struct json_value *plan)
+{
+    if (!zwork_start_compact(reply, in, work_id)) return false;
+    struct json_value expert;
+    json_init(&expert); json_set_object(&expert);
+    bool ok = json_push_kv(&reply->data, "reuse_plan", plan) &&
+        (!in->details || (json_push_kv_str(&expert, "task_root", task_hex) &&
+                          json_push_kv(&reply->data, "expert", &expert)));
+    json_free(&expert);
+    if (ok && zwork_start_fits(reply, in->data_budget)) return true;
+    reply->next_count = 0;
+    return (ok && zwork_start_fits(reply, in->data_budget)) ||
+           zwork_start_compact(reply, in, work_id);
+}
+
 /* A task must never be stored when even its minimal ID reply cannot fit. */
 static bool zwork_start_budget_ready(const struct zwork_start_inputs *in,
                                      struct zcl_command_reply *reply)
@@ -519,7 +538,7 @@ static void zwork_start_admitted(
     if (valid_task && (!ok || !zwork_start_next_json(reply, in->workspace, work_id,
                                                      in->proof_datadir) ||
                        !zwork_start_fits(reply, in->data_budget)))
-        ok = zwork_start_compact(reply, in, work_id);
+        ok = zwork_start_reuse_summary(reply, in, work_id, task_hex, &reuse->plan);
     json_free(&expert); json_free(&context);
     if (!ok)
         zwork_fail(reply, "WORK_OUTPUT_FAILED", "render",

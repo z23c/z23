@@ -3187,8 +3187,10 @@ static int za_e2e_partial_reuse(struct za_e2e_fix *fx)
                          "Make harness call ring_push") &&
         json_push_kv_str(&work_input, "context_symbol", "harness") &&
         json_push_kv_str(&work_input, "profile", "quick") &&
+        json_push_kv_bool(&work_input, "details", true) &&
         json_push_kv_str(&work_input, "datadir", base);
-    struct zcl_command_request work_request = {.input = &work_input};
+    struct zcl_command_request work_request = { .input = &work_input,
+        .success_data_budget_provided = true, .success_data_budget = 1350u };
     struct zcl_command_reply work_reply;
     zcl_command_reply_init(&work_reply, "zcl.zcode_locked_context_start.v1");
     if (input_ready)
@@ -3201,6 +3203,12 @@ static int za_e2e_partial_reuse(struct za_e2e_fix *fx)
     ZA_CHECK("a partial reuse goal enters the existing bounded work lifecycle",
              za_e2e_partial_reuse_ok(input_ready, &work_reply,
                                      locked_work_id_text, workspace));
+    const struct json_value *expert = json_get(&work_reply.data, "expert");
+    const char *task = expert ? json_get_str(json_get(expert, "task_root")) : NULL;
+    ZA_CHECK("bounded reuse summary preserves the exact selected task",
+             work_reply.next_count == 0 &&
+             json_get_bool(json_get(&work_reply.data, "summary_truncated")) &&
+             task && strlen(task) == 64u && strncmp(task, locked_work_id_text + 5, 12) == 0);
     zcl_command_reply_free(&work_reply);
     json_free(&work_input);
     return failures;
