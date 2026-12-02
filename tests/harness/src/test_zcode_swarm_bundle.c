@@ -18,6 +18,9 @@
 #include "controllers/rpc_client.h"
 #include "platform/clock.h"
 #include "kernel/command_registry.h"
+#include "mcp/mcp_fleet_offer.h"
+#include "platform/time_compat.h"
+#include "test/fleet_board_two_node_fixture.h"
 #include "json/json.h"
 #include "rpc/server.h"
 #include "util/util.h"
@@ -1627,6 +1630,8 @@ static int bundle_case_offer_burst_fairness(void)
 #define BUNDLE_PEER_MAX_PORT BUNDLE_ONION ":65535"
 #define BUNDLE_TIMEOUT_ROOT \
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+#define BUNDLE_OFFER_SHA \
+    "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
 
 static int bundle_hint_mode;
 static unsigned bundle_hint_fetches;
@@ -2042,9 +2047,127 @@ static int bundle_exact_retry(struct sw_node n, const char *path,
     return failures;
 }
 
+static bool bundle_offer_exact_fields(const struct mcp_fleet_offer *offer, const char *peer)
+{
+    return !strcmp(offer->root, BUNDLE_TIMEOUT_ROOT) && offer->size == 23 &&
+        !strcmp(offer->sha, BUNDLE_OFFER_SHA) && !strcmp(offer->peer, peer);
+}
+
+static bool bundle_offer_signed_text(const char *text, const char *peer)
+{
+    struct fleet_board_post post; uint8_t seed[32], pk[32];
+    fb_test_identity(1, seed, pk);
+    fb_test_compose(&post, FLEET_BOARD_KIND_OFFER, "fixture", text,
+                    (uint64_t)platform_time_wall_unix(), 3600);
+    fb_test_scope(&post, FLEET_BOARD_SCOPE_FLEET, "");
+    if (fleet_board_post_sign(&post, seed, pk) != FLEET_BOARD_OK) return false;
+    struct json_value row = {0}; json_set_object(&row);
+    char id[65], host[65], ref[65], signature[129];
+    zcl_hex_encode(post.id, 32, id); zcl_hex_encode(post.host_pubkey, 32, host);
+    zcl_hex_encode(post.ref, 32, ref); zcl_hex_encode(post.signature, 64, signature);
+    bool ok = json_push_kv_str(&row, "id", id) && json_push_kv_str(&row, "host", host) &&
+        json_push_kv_str(&row, "ref", ref) && json_push_kv_str(&row, "signature", signature) &&
+        json_push_kv_str(&row, "kind", "offer") && json_push_kv_str(&row, "scope", "fleet") &&
+        json_push_kv_str(&row, "agent", post.agent) && json_push_kv_str(&row, "text", text) &&
+        json_push_kv_int(&row, "created_at", (int64_t)post.created_at) &&
+        json_push_kv_int(&row, "ttl", post.ttl);
+    struct mcp_fleet_offer offer;
+    ok = ok && mcp_fleet_offer_verify(&row, id, &offer) && bundle_offer_exact_fields(&offer, peer);
+    json_free(&row); return ok;
+}
+
+static const char *bundle_offer_onion, *bundle_offer_noise;
+static bool bundle_offer_pinned;
+static char *bundle_offer_rpc(const char *method, const char *params)
+{
+    (void)params;
+    if (strcmp(method, "fleet_bundle_offer")) return NULL;
+    struct json_value body = {0}, data = {0};
+    json_set_object(&body); json_set_object(&data);
+    bool ok = json_push_kv_bool(&body, "ok", true) &&
+        json_push_kv_str(&data, "root", BUNDLE_TIMEOUT_ROOT) &&
+        json_push_kv_str(&data, "sha256", BUNDLE_OFFER_SHA) &&
+        json_push_kv_int(&data, "size", 23) && json_push_kv_int(&data, "announced", 0) &&
+        json_push_kv_bool(&data, "pinned", bundle_offer_pinned);
+    if (bundle_offer_onion) ok = ok && json_push_kv_str(&data, "onion", bundle_offer_onion);
+    if (bundle_offer_noise) ok = ok && json_push_kv_str(&data, "noise_peer", bundle_offer_noise);
+    ok = ok && json_push_kv(&body, "data", &data);
+    char *wire = ok ? bundle_rpc_wire(&body) : NULL;
+    json_free(&data); json_free(&body); return wire;
+}
+
+static bool bundle_offer_next_check(const char *wire, size_t used, const char *peer, bool pinned)
+{
+    struct json_value body = {0}; bool ok = json_read(&body, wire, used);
+    const struct json_value *next = json_get(&body, "next");
+    if (!pinned) { ok = ok && json_size(next) == 0; json_free(&body); return ok; }
+    const struct json_value *step = json_at(next, 0), *input = json_get(step, "input");
+    const char *text = json_get_str(json_get(input, "text"));
+    ok = ok && json_get_bool(json_get(&body, "ok")) && json_size(next) == 1 &&
+        bundle_timeout_next_step(step, "fleet.board.post", "scope", "fleet") &&
+        !strcmp(json_get_str(json_get(input, "kind")), "offer") &&
+        !json_get(input, "agent") && text && !strstr(text, "private-file") &&
+        bundle_offer_signed_text(text, peer);
+    json_free(&body); return ok;
+}
+
+static int bundle_case_offer_board_next(void)
+{
+    int failures = 0;
+    const struct zcl_command_registry *catalog = zcl_command_catalog();
+    const struct zcl_command_spec *spec = zcl_command_registry_find(catalog, "fleet.bundle.offer", NULL);
+    struct zcl_command_context context = {.registry = catalog, .granted_capabilities = UINT64_MAX,
+        .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
+    struct json_value input = {0}; json_set_object(&input);
+    if (!spec || !json_push_kv_str(&input, "file", "/private-file")) return 1;
+    const char *const onions[] = {BUNDLE_ONION, NULL, "127.0.0.1", "bad\" peer=oops", NULL, BUNDLE_ONION};
+    const char *const noises[] = {BUNDLE_NOISE_PEER, BUNDLE_NOISE_PEER, NULL, NULL, "noise:bad", NULL};
+    const char *const peers[] = {BUNDLE_ONION, BUNDLE_NOISE_PEER, "", "", "", ""};
+    node_rpc_client_set_test_hook(bundle_offer_rpc);
+    for (size_t i = 0; i < sizeof(onions) / sizeof(onions[0]); ++i) {
+        bundle_offer_onion = onions[i]; bundle_offer_noise = noises[i]; bundle_offer_pinned = i != 5;
+        char wire[8192]; enum zcl_command_exit code;
+        size_t used = zcl_command_registry_execute_json(catalog, spec, &context, &input,
+            false, spec->path, "normal", 0, 0, NULL, wire, sizeof(wire), &code);
+        SW_CHECK("offer next: schema-valid private suggestion preserves only verified coordinates and safe peer",
+            code == ZCL_COMMAND_EXIT_OK && bundle_offer_next_check(wire, used, peers[i], bundle_offer_pinned));
+    }
+    node_rpc_client_set_test_hook(NULL); json_free(&input); return failures;
+}
+
+static int bundle_case_offer_direct_next(void)
+{
+    int failures = 0; struct sw_node n;
+    if (!sw_node_open(&n, "offernext", sw_score_contributor)) return 1;
+    const char *argv[] = {"z23-test", "-packagehost=1"}; ParseParameters(2, argv);
+    SetDataDir(n.datadir);
+    bool ready = vcs_package_store_open_global();
+    char path[512]; (void)snprintf(path, sizeof(path), "%s/private-file", n.datadir);
+    ready = ready && bundle_write_file(path, (const uint8_t *)"offer", 5);
+    struct json_value input = {0}; json_set_object(&input);
+    ready = ready && json_push_kv_str(&input, "file", path);
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply; zcl_command_reply_init(&reply, "zcl.fleet_bundle_offer.v1");
+    if (ready) zcl_native_handle_fleet_bundle_offer(&request, &reply);
+    struct json_value next = {0};
+    bool parsed = ready && reply.next_count == 1 &&
+        json_read(&next, reply.next[0].input_json, strlen(reply.next[0].input_json));
+    const char *text = json_get_str(json_get(&next, "text"));
+    const char *root = json_get_str(json_get(&reply.data, "root"));
+    SW_CHECK("offer next: resident path retains successful pinned result and adds path-free suggestion",
+        parsed && reply.status == ZCL_COMMAND_STATUS_PASSED && text && root &&
+        strstr(text, root) && strstr(text, "size=5") && !strstr(text, "private-file"));
+    json_free(&next); json_free(&input); zcl_command_reply_free(&reply);
+    vcs_package_store_close_global(); const char *reset[] = {"z23-test"};
+    ParseParameters(1, reset); SetDataDir(""); sw_node_close(&n); test_rm_rf_recursive(n.datadir);
+    return failures;
+}
+
 int t_swarm_bundle_transfer(void)
 {
     int failures = 0;
+    failures += bundle_case_offer_board_next();
+    failures += bundle_case_offer_direct_next();
     failures += bundle_case_deferred_exact_offer();
     failures += bundle_case_offer_disconnect();
     failures += bundle_case_offer_burst_fairness();

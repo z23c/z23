@@ -28,6 +28,7 @@
 #include "controllers/rpc_client.h"
 #include "controllers/rpc_params.h"
 #include "json/json.h"
+#include "net/tor_integration.h"
 #include "platform/private_file.h"
 #include "platform/time_compat.h"
 #include "rpc/protocol.h"
@@ -185,6 +186,48 @@ static bool fbc_forward(const char *method, const struct json_value *fwd,
 
 /* ── offer ───────────────────────────────────────────────────────── */
 
+static bool fbc_parse_hex32(const struct json_value *input, const char *key,
+                            uint8_t out[32]);
+
+static bool fbc_offer_coordinates(const struct json_value *data)
+{
+    uint8_t hash[32];
+    const struct json_value *size = json_get(data, "size");
+    const struct json_value *pinned = json_get(data, "pinned");
+    return fbc_parse_hex32(data, "root", hash) && fbc_parse_hex32(data, "sha256", hash) &&
+        size && size->type == JSON_INT && json_get_int(size) > 0 &&
+        json_get_int(size) <= VCS_BUNDLE_MAX_BYTES &&
+        pinned && pinned->type == JSON_BOOL && json_get_bool(pinned);
+}
+
+static void fbc_offer_board_next(struct zcl_command_reply *reply, const char *onion,
+                                const char *noise)
+{
+    if (!fbc_offer_coordinates(&reply->data)) return;
+    const char *peer = zcl_fleet_bundle_peer_is_onion(onion) ? onion :
+        zcl_fleet_bundle_peer_is_noise(noise, NULL) ? noise : NULL;
+    char input[512];
+    int n = snprintf(input, sizeof(input),
+        "{\"kind\":\"offer\",\"scope\":\"fleet\",\"text\":\"READY root=%s sha256=%s size=%lld%s%s\"}",
+        fbc_str(&reply->data, "root"), fbc_str(&reply->data, "sha256"),
+        (long long)json_get_int(json_get(&reply->data, "size")),
+        peer ? " peer=" : "", peer ? peer : "");
+    if (n <= 0 || (size_t)n >= sizeof(input) ||
+        !zcl_command_reply_add_next(reply, "fleet.board.post", input,
+            "share these pinned bytes on the private fleet board; add your agent identity if required"))
+        LOG_WARN("fleet.bundle", "cannot attach pinned offer board suggestion");
+}
+
+static void fbc_offer_local_next(struct zcl_command_reply *reply)
+{
+    char noise[71] = {0}; uint8_t fp[32];
+    if (boot_zcode_swarm_local_noise_fingerprint(fp)) {
+        memcpy(noise, "noise:", 6);
+        zcl_hex_encode(fp, sizeof(fp), noise + 6);
+    }
+    fbc_offer_board_next(reply, tor_integration_get_onion_address(), noise);
+}
+
 void zcl_native_handle_fleet_bundle_offer(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
@@ -211,6 +254,8 @@ void zcl_native_handle_fleet_bundle_offer(
             return;
         json_copy(&reply->data, &data);
         json_free(&data);
+        fbc_offer_board_next(reply, fbc_str(&reply->data, "onion"),
+                             fbc_str(&reply->data, "noise_peer"));
         return;
     }
     struct zcl_fleet_bundle_outcome o;
@@ -224,6 +269,7 @@ void zcl_native_handle_fleet_bundle_offer(
     (void)json_push_kv_int(&reply->data, "size", (int64_t)o.size);
     (void)json_push_kv_int(&reply->data, "announced", (int64_t)o.announced);
     (void)json_push_kv_bool(&reply->data, "pinned", true);
+    fbc_offer_local_next(reply);
 }
 
 /* ── fetch ───────────────────────────────────────────────────────── */
