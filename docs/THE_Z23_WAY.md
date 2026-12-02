@@ -118,8 +118,13 @@ macOS keep the refusal.
 A push is a checkpoint, not completion: fetch `origin/main`, integrate,
 continue. Fleet work coordinates through native tasks, claims and receipts,
 never GitHub issues. Volunteers send one commit on `origin/main` with
-`dev land send` and `fleet bundle offer`, and do not push a branch
+`dev land send --offer` for an existing private fleet connection, or the public
+`contrib` flow, and do not push a branch
 ([CONTRIBUTING.md](../.github/CONTRIBUTING.md)).
+The command offers the bundle and posts a signed READY without SSH. Read back
+any returned `post_id`; a missing id means uncertain delivery, and a post is not
+receiver acknowledgment or landing. The contributor guide owns the full recipe.
+<!-- claim: symbol-present dlr_send_offer_mode tools/command/native_dev_land_remote.c # composed private fleet READY handoff -->
 
 ## Boundaries
 

@@ -211,7 +211,8 @@ consensus, custody or production actions.
 ### Fleet coordination and access
 
 Use native tasks, candidates, actions and receipts for fleet coordination.
-Volunteers send a commit with `dev land send` and `fleet bundle offer`; see
+Use `dev land send --offer` for existing private fleet access, or the public
+`contrib` flow for volunteers; see
 [CONTRIBUTING.md](../../.github/CONTRIBUTING.md). Claim disjoint scopes, keep
 one primary writer per component and respect live leases. Silence does not
 establish an orphan. Preserve handoffs and obtain independent review.
@@ -1813,6 +1814,38 @@ signature from a signer the queue host trusts. An unsigned tip returns
 (`%G?` is `U`), the reply is `TIP_SIGNER_UNTRUSTED`. The queue operator can
 inspect the exact commit with `git verify-commit <tip>` on that host.
 
+For an existing private fleet connection, follow the combined
+[`dev land send --offer` recipe](../../.github/CONTRIBUTING.md#submit).
+Public volunteers can use that page's public `contrib` flow without private
+fleet access.
+
+`--offer` creates the bundle and its `.offer.json` sibling, calls
+`fleet.bundle.offer`, and posts a signed `kind=offer`, `scope=fleet` READY with
+root, SHA-256, size and an optional provider peer. It runs no SSH or scp and
+refuses `--host`; use an HTTPS `origin` because Git SSH transport is refused.
+Default prechecks still run. The explicit `--commit` must be exactly one commit
+ahead of fetched `origin/main`; this object-store mode permits unrelated dirty
+working files. The command returns the full `data.commit`, `bundle_sha256`,
+`root`, `size` and `ready`, plus `post_id` when the board reply supplies it.
+Read back that exact post with `fleet board show` and compare the READY identity
+fields before handing its id to a reviewer. A posted offer is
+not receiver acknowledgment, a queued submission or a landing.
+
+On `SEND_BOARD_POST_FAILED`, keep the bundle and manifest and retry the same
+commit and lane while their base and identity still match. The default bundle
+path is deterministic; an explicit `--bundle_out` must keep the same path. An
+identical pair is reused; mismatched existing files are refused rather than
+overwritten. The READY post itself is not deduplicated: after uncertain delivery
+(including a success reply without `post_id`),
+list `z23 fleet board list --scope=fleet --agent=change-name`, follow its paging
+metadata, and show the matching post before repeating the send. Retain the
+returned post id and the receiver's separate result or queue receipt.
+
+<!-- claim: symbol-present dlr_send_offer_mode tools/command/native_dev_land_remote.c # composed private fleet READY handoff -->
+<!-- claim: symbol-present dlt_send_offer_cases tests/harness/src/test_dev_land_remote.c # no-SSH publication and exact retry fixtures -->
+
+For an explicitly manual SSH transfer:
+
 ```
 z23-dev dev land send --host=<queue-host> --lane=NAME [--note=TEXT] \
     --remote_checkout=<queue-checkout>
@@ -1839,8 +1872,9 @@ it. `origin/main..<commit>` must be exactly that commit; a stack refuses
 (`git switch -c send/NAME origin/main && git cherry-pick -S <commit>`, then send
 the new commit). An already-landed commit refuses `SEND_NOTHING_AHEAD`.
 
-A machine with no ssh to the queue host passes `--bundle_out=<absolute path>`
-instead. `send` writes the bundle there (refusing `SEND_BUNDLE_EXISTS` when the
+For a manual file or public-board transfer, omit `--offer` and pass
+`--bundle_out=<absolute path>`. `send` writes the bundle there (refusing
+`SEND_BUNDLE_EXISTS` when the
 path exists), runs no `ssh` or `scp`, needs no `--host`, and returns
 `data.bundle`, `data.bundle_sha256`, `data.commit` and `data.lane`, a
 `data.ready` line `READY <lane> <commit> bundle_sha256=<hex>` that names no local path,
@@ -1870,8 +1904,8 @@ A commit run refuses (`RESULT_AUTHOR_REQUIRED`) without that line, and a plan
 run names it in `next_step`. More than 256 matching result
 replies on the board set `data.truncated` and say so in `data.next_step`.
 
-No ssh between the machines, or a contributor with no access? Hand the bundle
-over onion instead: `z23 fleet bundle offer` then `fleet bundle fetch` (see
+To hand a bundle over onion manually, use `z23 fleet bundle offer` then
+`fleet bundle fetch` (see
 "Hand a commit over onion" in docs/agent/FLEET_BOARD.md), then `receive --bundle`.
 
 ## 7. Continue while deep proof runs

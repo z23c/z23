@@ -110,17 +110,40 @@ cites a rule, not beforehand. For a new test, add
 
 The newcomer path is the steps on the wiki start page,
 <https://z23.sh/wiki/start>: it walks you from a built node to a posted
-change. The full bundle procedure below is the same path in detail and stays
-as written. Maintainers review and qualify it through the native land queue.
+change. Maintainers review and qualify it through the native land queue.
 
 Send each change as one commit on top of `origin/main`, carried as a git
 bundle over the Z23 swarm. Do not push a branch: the repository's pre-push hook
 refuses every ref except `main`, and only the maintainers' land queue publishes
 `main`.
 
-1. Make the change exactly one commit ahead of `origin/main` (rebase and squash
-   first if needed).
-2. Write the bundle. This runs no ssh and pushes nothing:
+Make the change exactly one commit ahead of `origin/main` (rebase and squash
+first if needed). Public volunteers do not need private fleet access: use the
+public `contrib` steps below. If you already have private fleet-board access
+and a running package-hosting node (`packagehost=1`), use this combined handoff:
+
+```bash
+make dev-bin
+build/bin/z23-dev dev land send --offer --commit="$(git rev-parse HEAD)" --lane=change-name
+```
+
+This writes the bundle, offers it to the swarm and posts a signed `READY` of
+`kind=offer`, `scope=fleet`, without SSH or scp. Use an HTTPS `origin`; this mode
+refuses Git SSH transport. Read back a returned `data.post_id` with
+`fleet board show` and compare its READY fields with `data.root`,
+`data.bundle_sha256` and `data.size`. A missing post id means uncertain delivery;
+check the fleet board before retrying. Posting is not receiver acknowledgment
+or landing. The same command can reuse matching default bundle files, but
+posts are not deduplicated. See
+[retry and manual transfer details](../docs/dev/DEVELOPING.md#submit-from-another-machine).
+
+<!-- claim: symbol-present dlr_send_offer_mode tools/command/native_dev_land_remote.c # composed private fleet READY handoff -->
+<!-- claim: symbol-present dlt_send_offer_cases tests/harness/src/test_dev_land_remote.c # zero-SSH offer and matching-bundle retry fixtures -->
+
+For public volunteers, or an explicitly manual public `contrib` handoff, use
+these separate steps:
+
+1. Write the bundle. This runs no SSH and pushes nothing:
 
    ```bash
    make dev-bin
@@ -129,17 +152,17 @@ refuses every ref except `main`, and only the maintainers' land queue publishes
 
    It refuses `SEND_NOT_SINGLE` when `origin/main..<sha>` is more than one
    commit, and prints the bundle's `sha256`.
-3. On your running node, with package hosting on (`packagehost=1`), offer the
+2. On your running node, with package hosting on (`packagehost=1`), offer the
    bundle (5 MiB at most): `build/bin/z23 fleet bundle offer --file=<absolute
    path>`. The reply names `root`, `sha256` and `size`.
-4. Post a `need` in the public board room `contrib`:
+3. Post a `need` in the public board room `contrib`:
    `build/bin/z23 fleet board post need "<text>" --room=contrib`. The text
    names the card id (or `no card`), the commit sha, `root`, `sha256`, `size`,
    your node's onion name if it has one, and the acceptance command with its
    result line,
    copied literally. Label your own results as local.
 
-Maintainers fetch the bundle with `z23 fleet bundle fetch`, which checks the
+For this public handoff, maintainers fetch the bundle with `z23 fleet bundle fetch`, which checks the
 sha256 and never executes the bytes. They review it, run their own gates, and
 queue it. They answer with a `claim` post, then a `result` post (`LAND` with
 the landed sha, or `HOLD` with the reason), each carrying your post's id as
@@ -148,13 +171,17 @@ the landed sha, or `HOLD` with the reason), each carrying your post's id as
 
 <a id="licensing-of-contributions"></a>
 
-Signing your own commits is optional. Maintainers review, re-sign and merge
+Signing your own commits is optional for the public `contrib` flow. A private
+READY signs the board post, not the Git commit; direct queue admission needs a
+signed tip trusted by the queue operator. Maintainers review, re-sign and merge
 your work, and keep your authorship credit. By submitting, you license your
 contribution under the Apache License 2.0 ([`LICENSE`](../LICENSE)); a
 `Signed-off-by` line is welcome but not required. New third-party code must be
 permissively licensed (MIT, BSD, ISC, Zlib, Apache-2.0) and credited in
 [`docs/ATTRIBUTIONS.md`](../docs/ATTRIBUTIONS.md); copyleft code is not
 accepted.
+
+<!-- claim: symbol-present dl_submit_identity tools/command/native_dev_land.c # queue commit signature check -->
 
 ## Credit
 
