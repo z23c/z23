@@ -303,7 +303,10 @@ static bool rpc_tx_wire_fields(const struct transaction *tx, struct json_value *
     const char *wire = json_get_str(json_get(entry, "hex"));
     size_t length = strlen(wire);
     if (!rpc_tx_complete_wire(tx, length) || !json_push_kv_int(entry, "size", (int64_t)(length / 2)) ||
-        !json_push_kv_bool(entry, "overwintered", tx->overwintered)) return false;
+        !json_push_kv_bool(entry, "overwintered", tx->overwintered)) {
+        LOG_FAIL("tx", "could not verify or render transaction wire metadata");
+        return false;
+    }
     if (tx->overwintered) {
         char group[9];
         snprintf(group, sizeof(group), "%08" PRIx32, tx->version_group_id);
