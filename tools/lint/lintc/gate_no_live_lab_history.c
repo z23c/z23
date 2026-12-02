@@ -175,11 +175,14 @@ static void nllh_child_fail(int efd)
     _exit(127);
 }
 
-/* Child side: stdout to wfd, stderr to /dev/null when quiet, then exec. */
-static void nllh_child_exec(char *const av[], int rfd, int wfd, int quiet,
-                            int efd)
+/* Child side: optional stdin from infd, stdout to wfd, stderr to /dev/null
+ * when quiet, then exec. */
+static void nllh_child_exec(char *const av[], int infd, int rfd, int wfd,
+                            int quiet, int efd)
 {
     close(rfd);
+    if (infd >= 0 && dup2(infd, 0) < 0)
+        nllh_child_fail(efd);
     if (quiet) {
         int nul = open("/dev/null", O_WRONLY);
         if (nul < 0 || dup2(nul, 2) < 0)
@@ -213,11 +216,11 @@ static int nllh_spawn_status(int efd, pid_t p)
     return 2;
 }
 
-/* Forks av (av[0] == "git") with stdout on wfd and, when quiet, stderr on
- * /dev/null. The child closes rfd. Returns 0 and sets *pid, or 2 when the
- * fork, pipe or exec fails (the message is printed). */
-static int nllh_spawn(char *const av[], int rfd, int wfd, int quiet,
-                      pid_t *pid)
+/* Forks av (av[0] == "git") with optional stdin infd (>=0), stdout on wfd
+ * and, when quiet, stderr on /dev/null. The child closes rfd. Returns 0 and
+ * sets *pid, or 2 when the fork, pipe or exec fails (the message is printed). */
+static int nllh_spawn_io(char *const av[], int infd, int rfd, int wfd,
+                         int quiet, pid_t *pid)
 {
     int ep[2];
     if (pipe(ep) != 0)
@@ -235,13 +238,19 @@ static int nllh_spawn(char *const av[], int rfd, int wfd, int quiet,
     }
     if (p == 0) {
         close(ep[0]);
-        nllh_child_exec(av, rfd, wfd, quiet, ep[1]);
+        nllh_child_exec(av, infd, rfd, wfd, quiet, ep[1]);
     }
     close(ep[1]);
     *pid = p;
     int rc = nllh_spawn_status(ep[0], p);
     close(ep[0]);
     return rc;
+}
+
+static int nllh_spawn(char *const av[], int rfd, int wfd, int quiet,
+                      pid_t *pid)
+{
+    return nllh_spawn_io(av, -1, rfd, wfd, quiet, pid);
 }
 
 /* Reads rfd to EOF into buf (cap bytes). Returns 0 with *len set, 2 on a
@@ -335,20 +344,6 @@ static int nllh_cat_file_ok(const char *rel)
     if (nllh_run_git(av, nllh_sink, sizeof nllh_sink, &len, &code, 1))
         return 2;
     return code == 0;
-}
-
-static int nllh_git_show(const char *rel, char *buf, size_t cap, size_t *len,
-                         int *code)
-{
-    char spec[NLLH_PLEN + 2];
-    char *av[4];
-    if (ovf(snprintf(spec, sizeof spec, ":%s", rel), sizeof spec))
-        return 2;
-    av[0] = (char *)"git";
-    av[1] = (char *)"show";
-    av[2] = spec;
-    av[3] = NULL;
-    return nllh_run_git(av, buf, cap, len, code, 0);
 }
 
 static int nllh_name_seen(const char *path, int *lab, int *micro, FILE *err)
@@ -448,35 +443,179 @@ int nllh_check_paths(const char *root, const char *const *paths, size_t n,
     return nllh_micro_template_wt(root, err);
 }
 
-static int nllh_idx_json(const char *path, FILE *err)
+struct nllh_reader {
+    int fd;
+    size_t pos;
+    size_t len;
+    int eof;
+    int premature_eof;
+    char buf[16384];
+};
+
+static int nllh_reader_fill(struct nllh_reader *r)
 {
-    char label[NLLH_PLEN + 32];
-    size_t len = 0;
-    int code = 0;
-    if (ovf(snprintf(label, sizeof label, "%s (Git index)", path),
-             sizeof label))
+    if (r->pos < r->len)
+        return 0;
+    if (r->eof)
+        return 1;
+    ssize_t got;
+    do
+        got = read(r->fd, r->buf, sizeof r->buf);
+    while (got < 0 && errno == EINTR);
+    if (got < 0)
+        return nllh_io_fail("read from git failed");
+    if (got == 0) {
+        r->eof = 1;
+        return 1;
+    }
+    r->pos = 0;
+    r->len = (size_t)got;
+    return 0;
+}
+
+static int nllh_reader_getline(struct nllh_reader *r, char *dst, size_t cap)
+{
+    size_t used = 0;
+    for (;;) {
+        int rc = nllh_reader_fill(r);
+        if (rc == 2)
+            return 2;
+        if (rc == 1) {
+            r->premature_eof = 1;
+            return 2;
+        }
+        while (r->pos < r->len) {
+            char c = r->buf[r->pos++];
+            if (c == '\n') {
+                dst[used] = '\0';
+                return 0;
+            }
+            if (used + 1 >= cap)
+                return nllh_io_fail("malformed git cat-file --batch header");
+            dst[used++] = c;
+        }
+    }
+}
+
+static int nllh_reader_exact(struct nllh_reader *r, char *dst, size_t want)
+{
+    size_t got = 0;
+    while (got < want) {
+        int rc = nllh_reader_fill(r);
+        if (rc == 2)
+            return 2;
+        if (rc == 1) {
+            r->premature_eof = 1;
+            return 2;
+        }
+        size_t avail = r->len - r->pos;
+        size_t take = avail < want - got ? avail : want - got;
+        memcpy(dst + got, r->buf + r->pos, take);
+        r->pos += take;
+        got += take;
+    }
+    return 0;
+}
+
+static int nllh_batch_write_specs(const char *const *paths, size_t n, FILE *in)
+{
+    /* nllh_collect() splits git ls-files on '\n', so tracked paths here never
+     * contain newlines; guard anyway so batch queries cannot desynchronize. */
+    for (size_t i = 0; i < n; i++) {
+        if (!nllh_json_file(paths[i]))
+            continue;
+        if (strchr(paths[i], '\n') || fprintf(in, ":%s\n", paths[i]) < 0)
+            return nllh_io_fail("failed writing git batch input");
+    }
+    if (fprintf(in, ":%s\n", nllh_micro_baseline) < 0 || fflush(in) != 0 ||
+        lseek(fileno(in), 0, SEEK_SET) != 0)
+        return nllh_io_fail("failed preparing git batch input");
+    return 0;
+}
+
+static int nllh_parse_batch_size(const char *s, size_t *out)
+{
+    if (!s || s[0] < '0' || s[0] > '9')
         return 2;
-    if (nllh_git_show(path, nllh_content, sizeof nllh_content, &len, &code))
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0')
         return 2;
-    if (code != 0) {
+    if (val >= sizeof nllh_content) {
+        fprintf(stderr,
+                "check-no-live-lab-history: git output exceeds %zu bytes\n",
+                sizeof nllh_content - 1);
+        return 2;
+    }
+    *out = (size_t)val;
+    return 0;
+}
+
+static int nllh_hdr_unreadable(const char *hdr, size_t hlen)
+{
+    return (hlen >= 8 && strcmp(hdr + hlen - 8, " missing") == 0) ||
+           (hlen >= 10 && strcmp(hdr + hlen - 10, " ambiguous") == 0);
+}
+
+static int nllh_batch_read_blob(struct nllh_reader *r, const char *path,
+                                size_t *len, FILE *err)
+{
+    char hdr[NLLH_PLEN + 128];
+    int rc = nllh_reader_getline(r, hdr, sizeof hdr);
+    if (rc)
+        return rc;
+    size_t hlen = strlen(hdr);
+    if (nllh_hdr_unreadable(hdr, hlen)) {
         nllh_fail(err, "cannot read indexed JSON content: ", path, NULL);
         return 1;
     }
-    return nllh_json_content_ok(label, nllh_content, len, err);
-}
-
-static int nllh_micro_template_idx(FILE *err)
-{
-    size_t len = 0;
-    int code = 0;
-    if (nllh_git_show(nllh_micro_baseline, nllh_content,
-                      sizeof nllh_content, &len, &code))
-        return 2;
-    if (code != 0) {
-        nllh_fail(err, "cannot read indexed JSON content: ",
-                  nllh_micro_baseline, NULL);
+    char *sp1 = strchr(hdr, ' ');
+    char *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
+    if (!sp1 || !sp2)
+        return nllh_io_fail("malformed git cat-file --batch header");
+    *sp2 = '\0';
+    if (strcmp(sp1 + 1, "blob") != 0) {
+        nllh_fail(err, "cannot read indexed JSON content: ", path, NULL);
         return 1;
     }
+    size_t sz = 0;
+    rc = nllh_parse_batch_size(sp2 + 1, &sz);
+    if (rc)
+        return rc;
+    if (sz > 0 && nllh_reader_exact(r, nllh_content, sz) != 0)
+        return 2;
+    char nl = '\0';
+    if (nllh_reader_exact(r, &nl, 1) != 0)
+        return 2;
+    if (nl != '\n')
+        return nllh_io_fail("truncated git cat-file --batch blob");
+    nllh_content[sz] = '\0';
+    *len = sz;
+    return 0;
+}
+
+static int nllh_batch_verify_all(struct nllh_reader *r,
+                                 const char *const *paths, size_t n, FILE *err)
+{
+    char label[NLLH_PLEN + 32];
+    size_t len = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!nllh_json_file(paths[i]))
+            continue;
+        if (ovf(snprintf(label, sizeof label, "%s (Git index)", paths[i]),
+                sizeof label))
+            return 2;
+        int rc = nllh_batch_read_blob(r, paths[i], &len, err);
+        if (rc)
+            return rc;
+        rc = nllh_json_content_ok(label, nllh_content, len, err);
+        if (rc)
+            return rc;
+    }
+    int rc = nllh_batch_read_blob(r, nllh_micro_baseline, &len, err);
+    if (rc)
+        return rc;
     if (nllh_count_nl(nllh_content, len) != 1) {
         nllh_fail(err, "indexed micro-lab baseline must remain a one-line template",
                   NULL, NULL);
@@ -487,7 +626,64 @@ static int nllh_micro_template_idx(FILE *err)
                   NULL, NULL);
         return 1;
     }
-    return 0;
+    int eof_rc = nllh_reader_fill(r);
+    if (eof_rc == 2)
+        return 2;
+    return eof_rc == 1 ? 0
+                       : nllh_io_fail("trailing output from git cat-file --batch");
+}
+
+static int nllh_batch_finish(pid_t pid, int rc, int premature_eof, FILE *err)
+{
+    if (rc == 0) {
+        int code = 0;
+        if (nllh_wait(pid, &code) != 0)
+            return 2;
+        if (code != 0) {
+            nllh_fail(err, "git cat-file --batch exited non-zero", NULL, NULL);
+            return 1;
+        }
+        return 0;
+    }
+    int st = 0;
+    pid_t got;
+    do
+        got = waitpid(pid, &st, 0);
+    while (got < 0 && errno == EINTR);
+    if (got != pid)
+        return nllh_io_fail("waitpid failed for git cat-file --batch");
+    if (premature_eof) {
+        if (WIFEXITED(st) && WEXITSTATUS(st) != 0) {
+            nllh_fail(err, "git cat-file --batch exited non-zero", NULL, NULL);
+            return 1;
+        }
+        return nllh_io_fail("unexpected EOF from git cat-file --batch");
+    }
+    return rc;
+}
+
+static int nllh_check_index_batch(const char *const *paths, size_t n, FILE *err)
+{
+    FILE *in = tmpfile();
+    if (!in)
+        return nllh_io_fail("tmpfile failed");
+    int rc = nllh_batch_write_specs(paths, n, in);
+    if (rc) { fclose(in); return rc; }
+    int fds[2];
+    if (pipe(fds) != 0) { fclose(in); return nllh_io_fail("pipe failed"); }
+    char *av[5] = {
+        (char *)"git", (char *)"cat-file", (char *)"--batch",
+        (char *)"--buffer", NULL
+    };
+    pid_t pid = -1;
+    rc = nllh_spawn_io(av, fileno(in), fds[0], fds[1], 0, &pid);
+    close(fds[1]);
+    fclose(in);
+    if (rc) { close(fds[0]); return rc; }
+    struct nllh_reader reader = { .fd = fds[0] };
+    rc = nllh_batch_verify_all(&reader, paths, n, err);
+    close(fds[0]);
+    return nllh_batch_finish(pid, rc, reader.premature_eof, err);
 }
 
 static int nllh_check_index(const char *const *paths, size_t n, FILE *err)
@@ -508,14 +704,7 @@ static int nllh_check_index(const char *const *paths, size_t n, FILE *err)
     }
     if (rc == 2)
         return 2;
-    for (size_t i = 0; i < n; i++) {
-        if (!nllh_json_file(paths[i]))
-            continue;
-        rc = nllh_idx_json(paths[i], err);
-        if (rc)
-            return rc;
-    }
-    return nllh_micro_template_idx(err);
+    return nllh_check_index_batch(paths, n, err);
 }
 
 static int nllh_collect(int *nout)

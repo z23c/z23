@@ -101,6 +101,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -503,6 +504,7 @@ struct db_st {
     char gate[4096], cc[4096], clean[4096], defs[4096], defparent[4096];
     char gate2[4096], cc2[4096], padded[4096];
     char gate3[4096], cc3[4096];
+    char defs4[4096], defparent4[4096], gate4[4096], cc4[4096], omitted[4096];
 };
 
 static int db_st_paths(struct db_st *p, const char *tmp)
@@ -526,6 +528,16 @@ static int db_st_paths(struct db_st *p, const char *tmp)
               sizeof p->gate3);
     rc |= ovf(snprintf(p->cc3, sizeof p->cc3, "%s/cc3.log", tmp),
               sizeof p->cc3);
+    rc |= ovf(snprintf(p->defs4, sizeof p->defs4, "%s/defs_omit/commands", tmp),
+              sizeof p->defs4);
+    rc |= ovf(snprintf(p->defparent4, sizeof p->defparent4, "%s/defs_omit", tmp),
+              sizeof p->defparent4);
+    rc |= ovf(snprintf(p->gate4, sizeof p->gate4, "%s/gate_omit", tmp),
+              sizeof p->gate4);
+    rc |= ovf(snprintf(p->cc4, sizeof p->cc4, "%s/cc4.log", tmp),
+              sizeof p->cc4);
+    rc |= ovf(snprintf(p->omitted, sizeof p->omitted, "%s/omitted.log", tmp),
+              sizeof p->omitted);
     return rc ? 2 : 0;
 }
 
@@ -863,18 +875,20 @@ static int db_drop_fleet_room(const char *defs)
 
 static int db_st_omitted(const struct db_srcs *srcs, const struct db_st *p)
 {
-    int rc = db_drop_fleet_room(p->defs);
+    int rc = db_copy_defs(p->defs4);
     if (rc == 0)
-        rc = db_compile(srcs, p->gate2, p->defparent, p->cc2);
+        rc = db_drop_fleet_room(p->defs4);
+    if (rc == 0)
+        rc = db_compile(srcs, p->gate4, p->defparent4, p->cc4);
     int code = 0;
     if (rc == 0)
-        rc = db_run_gate(p->gate2, p->padded, &code);
+        rc = db_run_gate(p->gate4, p->omitted, &code);
     if (rc != 0)
         return rc;
-    if (code == 0 || !db_log_contains(p->padded,
+    if (code == 0 || !db_log_contains(p->omitted,
                         "canonical fleet.steer.brief missing"))
         return db_st_fail("check_describe_budget selftest: FAIL — an omitted "
-                          "fleet room did not refuse:\n", NULL, p->padded);
+                          "fleet room did not refuse:\n", NULL, p->omitted);
     return 0;
 }
 
@@ -883,22 +897,222 @@ static int db_st_wait(pid_t pid)
     return lint_narrow_wait_pid(pid, "describe-budget");
 }
 
-static int db_st_late_parallel(const struct db_srcs *srcs, const struct db_st *p)
+static int db_replay_file(const char *path, FILE *dst)
 {
-    /* These checks use disjoint catalogs, binaries, and logs. */
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return die("z23-lint: cannot open worker stream %s\n", path);
+    char buf[4096];
+    size_t n;
+    int rc = 0;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+        if (fwrite(buf, 1, n, dst) != n) {
+            rc = die("z23-lint: replay write failed\n", "");
+            break;
+        }
+    }
+    if (rc == 0 && ferror(f))
+        rc = die("z23-lint: replay read failed: %s\n", path);
+    fclose(f);
+    if (rc == 0 && fflush(dst) != 0)
+        rc = die("z23-lint: replay flush failed\n", "");
+    return rc;
+}
+
+typedef int (*db_st_step_fn)(const void *ctx);
+
+static int db_redirect_fd(const char *path, int target_fd)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return -1;
+    int ok = dup2(fd, target_fd) >= 0 ? 0 : -1;
+    close(fd);
+    return ok;
+}
+
+static int db_st_fork(db_st_step_fn fn, const void *ctx,
+                      const char *out_path, const char *err_path, pid_t *out)
+{
     (void)fflush(NULL);
     pid_t pid = fork();
     if (pid < 0)
         return die("z23-lint: describe-budget fork failed: %s\n", strerror(errno));
     if (pid == 0) {
-        int rc = db_st_missing(srcs, p);
+        if (db_redirect_fd(out_path, STDOUT_FILENO) != 0 ||
+            db_redirect_fd(err_path, STDERR_FILENO) != 0)
+            _exit(2);
+        int rc = fn(ctx);
         if (fflush(NULL) != 0 && rc == 0)
             rc = die("z23-lint: child output flush failed: %s\n", strerror(errno));
         _exit(rc);
     }
-    int omitted = db_st_omitted(srcs, p);
-    int missing = db_st_wait(pid);
-    return missing != 0 ? missing : omitted;
+    *out = pid;
+    return 0;
+}
+
+static int db_replay_worker(const char *out_p, const char *err_p, int wrc)
+{
+    int rc = db_replay_file(out_p, stdout);
+    if (rc == 0)
+        rc = db_replay_file(err_p, stderr);
+    return rc != 0 ? rc : wrc;
+}
+
+/* Run 4 disjoint steps (step 0 in parent, steps 1..3 in parallel children),
+ * capturing both stdout and stderr per child and replaying them strictly in
+ * sequential order (0 -> 1 -> 2 -> 3), stopping replay at the first failure
+ * while always reaping every spawned child. */
+static int db_st_run_four(const char *tmp, const char *tag,
+                          const db_st_step_fn fns[4], const void *ctx)
+{
+    char out_log[3][4096], err_log[3][4096];
+    for (size_t i = 0; i < 3; i++) {
+        if (ovf(snprintf(out_log[i], sizeof out_log[i], "%s/%s-%zu.out",
+                         tmp, tag, i + 1), sizeof out_log[i]) ||
+            ovf(snprintf(err_log[i], sizeof err_log[i], "%s/%s-%zu.err",
+                         tmp, tag, i + 1), sizeof err_log[i]))
+            return 2;
+    }
+    pid_t pids[3] = { -1, -1, -1 };
+    int spawn_rc = 0;
+    for (size_t i = 0; i < 3 && spawn_rc == 0; i++)
+        spawn_rc = db_st_fork(fns[i + 1], ctx, out_log[i], err_log[i], &pids[i]);
+    int rc = spawn_rc == 0 ? fns[0](ctx) : spawn_rc;
+    if (rc == 0 && (fflush(stdout) != 0 || fflush(stderr) != 0))
+        rc = die("z23-lint: describe-budget flush failed\n", "");
+    for (size_t i = 0; i < 3; i++) {
+        if (pids[i] <= 0)
+            continue;
+        int wrc = db_st_wait(pids[i]);
+        if (rc == 0)
+            rc = db_replay_worker(out_log[i], err_log[i], wrc);
+    }
+    return rc;
+}
+
+struct db_st_ctx {
+    const struct db_srcs *srcs;
+    const struct db_st *p;
+    int combined;
+};
+
+static int db_step_clean(const void *v)
+{
+    const struct db_st_ctx *c = v;
+    int rc = db_st_clean(c->srcs, c->p);
+    if (rc == 0 && c->combined)
+        rc = db_main_log(c->p->clean, 0, 0);
+    return rc;
+}
+
+static int db_step_padded(const void *v)
+{
+    const struct db_st_ctx *c = v;
+    return db_st_padded(c->srcs, c->p);
+}
+
+static int db_step_missing(const void *v)
+{
+    const struct db_st_ctx *c = v;
+    return db_st_missing(c->srcs, c->p);
+}
+
+static int db_step_omitted(const void *v)
+{
+    const struct db_st_ctx *c = v;
+    return db_st_omitted(c->srcs, c->p);
+}
+
+static int db_st_parallel(const struct db_srcs *srcs, const struct db_st *p,
+                          const char *tmp, int combined)
+{
+    const struct db_st_ctx ctx = { .srcs = srcs, .p = p, .combined = combined };
+    const db_st_step_fn fns[4] = {
+        db_step_clean, db_step_padded, db_step_missing, db_step_omitted
+    };
+    return db_st_run_four(tmp, "child", fns, &ctx);
+}
+
+/* Self-check parallel stream ordering (noisy compiler stdout) and sequential
+ * failure precedence (multiple simultaneous failures). */
+static int db_ord_s0(const void *v)
+{ (void)v; fputs("S0\n", stdout); fputs("E0\n", stderr); return 0; }
+static int db_ord_s1(const void *v)
+{ (void)v; fputs("S1\n", stdout); fputs("E1\n", stderr); return 0; }
+static int db_ord_s2(const void *v)
+{ (void)v; fputs("S2\n", stdout); fputs("E2\n", stderr); return 0; }
+static int db_ord_s3(const void *v)
+{ (void)v; fputs("S3\n", stdout); fputs("E3\n", stderr); return 0; }
+
+static int db_fail_s0(const void *v) { (void)v; fputs("S0\n", stdout); return 0; }
+static int db_fail_s1(const void *v)
+{ (void)v; fputs("S1\n", stdout); fputs("E1\n", stderr); return 1; }
+static int db_fail_s2(const void *v)
+{ (void)v; fputs("S2\n", stdout); fputs("E2\n", stderr); return 2; }
+static int db_fail_s3(const void *v)
+{ (void)v; fputs("S3\n", stdout); fputs("E3\n", stderr); return 0; }
+
+static int db_read_small(const char *path, char *buf, size_t cap)
+{
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    size_t n = fread(buf, 1, cap - 1, f);
+    int bad = ferror(f) != 0;
+    fclose(f);
+    buf[n] = '\0';
+    return bad ? -1 : 0;
+}
+
+static int db_run_probe(const char *tmp, const char *tag,
+                        const db_st_step_fn fns[4], int want_rc,
+                        const char *want_out, const char *want_err)
+{
+    char out_p[4096], err_p[4096], got_out[256], got_err[256];
+    if (ovf(snprintf(out_p, sizeof out_p, "%s/%s.out", tmp, tag), sizeof out_p) ||
+        ovf(snprintf(err_p, sizeof err_p, "%s/%s.err", tmp, tag), sizeof err_p))
+        return 2;
+    (void)fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0)
+        return die("z23-lint: describe-budget probe fork failed: %s\n", strerror(errno));
+    if (pid == 0) {
+        if (db_redirect_fd(out_p, STDOUT_FILENO) != 0 ||
+            db_redirect_fd(err_p, STDERR_FILENO) != 0)
+            _exit(2);
+        int rc = db_st_run_four(tmp, tag, fns, NULL);
+        (void)fflush(NULL);
+        _exit(rc);
+    }
+    int got_rc = db_st_wait(pid);
+    if (got_rc != want_rc ||
+        db_read_small(out_p, got_out, sizeof got_out) != 0 ||
+        db_read_small(err_p, got_err, sizeof got_err) != 0 ||
+        strcmp(got_out, want_out) != 0 || strcmp(got_err, want_err) != 0) {
+        fprintf(stderr, "check_describe_budget selftest: FAIL — parallel "
+                "stream/precedence probe %s failed (rc=%d want=%d)\n",
+                tag, got_rc, want_rc);
+        return 1;
+    }
+    return 0;
+}
+
+static int db_fail0_s0(const void *v)
+{ (void)v; fputs("S0\n", stdout); fputs("E0\n", stderr); return 1; }
+
+static int db_st_parallel_selftest(const char *tmp)
+{
+    const db_st_step_fn ord_fns[4] = { db_ord_s0, db_ord_s1, db_ord_s2, db_ord_s3 };
+    const db_st_step_fn fail_fns[4] = { db_fail_s0, db_fail_s1, db_fail_s2, db_fail_s3 };
+    const db_st_step_fn fail0_fns[4] = { db_fail0_s0, db_fail_s1, db_fail_s2, db_fail_s3 };
+    int rc = db_run_probe(tmp, "probe-ord", ord_fns, 0,
+                          "S0\nS1\nS2\nS3\n", "E0\nE1\nE2\nE3\n");
+    if (rc == 0)
+        rc = db_run_probe(tmp, "probe-fail", fail_fns, 1, "S0\nS1\n", "E1\n");
+    if (rc == 0)
+        rc = db_run_probe(tmp, "probe-fail0", fail0_fns, 1, "S0\n", "E0\n");
+    return rc;
 }
 
 static int db_st_relevant(void);
@@ -908,13 +1122,9 @@ static int db_selftest_body(const struct db_srcs *srcs, const char *tmp, int com
     struct db_st p;
     int rc = db_st_paths(&p, tmp);
     if (rc == 0)
-        rc = db_st_clean(srcs, &p);
-    if (rc == 0 && combined)
-        rc = db_main_log(p.clean, 0, 0);
+        rc = db_st_parallel(srcs, &p, tmp, combined);
     if (rc == 0)
-        rc = db_st_padded(srcs, &p);
-    if (rc == 0)
-        rc = db_st_late_parallel(srcs, &p);
+        rc = db_st_parallel_selftest(tmp);
     if (rc == 0)
         rc = db_st_relevant();
     if (rc == 0)
