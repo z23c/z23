@@ -9,6 +9,57 @@
 #include "json/json.h"
 #include "util/log_macros.h"
 
+static bool push_download_traffic(struct json_value *obj,
+                                  const struct vcs_swarm_download_status *st)
+{
+    return json_push_kv_int(obj, "fetched_bytes", (int64_t)st->fetched_bytes) &&
+        json_push_kv_int(obj, "requested_bytes", (int64_t)st->requested_bytes) &&
+        json_push_kv_int(obj, "transferred_bytes", (int64_t)st->transferred_bytes) &&
+        json_push_kv_int(obj, "reused_bytes", (int64_t)st->reused_bytes) &&
+        json_push_kv_int(obj, "requested_objects", (int64_t)st->requested_objects) &&
+        json_push_kv_int(obj, "transferred_objects", (int64_t)st->transferred_objects) &&
+        json_push_kv_int(obj, "reused_objects", (int64_t)st->reused_objects) &&
+        json_push_kv_int(obj, "maximum_package_bytes", (int64_t)st->maximum_package_bytes);
+}
+
+static bool push_download_progress(struct json_value *obj,
+                                   const struct vcs_swarm_download_status *st)
+{
+    return json_push_kv_str(obj, "state", vcs_swarm_download_state_string(st->state)) &&
+        (!st->rule || json_push_kv_str(obj, "rule", st->rule)) &&
+        json_push_kv_int(obj, "advertisers", (int64_t)st->advertisers) &&
+        json_push_kv_int(obj, "inflight", (int64_t)st->inflight) &&
+        json_push_kv_int(obj, "present_chunks", (int64_t)st->present_chunks) &&
+        json_push_kv_int(obj, "total_chunks", (int64_t)st->total_chunks) &&
+        json_push_kv_int(obj, "present_bytes", (int64_t)st->present_bytes) &&
+        json_push_kv_int(obj, "total_bytes", (int64_t)st->total_bytes) &&
+        push_download_traffic(obj, st);
+}
+
+static int64_t chunk_count(uint64_t count)
+{
+    return count > INT64_MAX ? INT64_MAX : (int64_t)count;
+}
+
+bool vcs_swarm_download_push_json(struct json_value *out,
+                                  const struct vcs_swarm_download_status *st)
+{
+    struct json_value obj = {0};
+    json_set_object(&obj);
+    bool ok = push_download_progress(&obj, st) &&
+        json_push_kv_int(&obj, "chunk_timeouts", chunk_count(st->chunk_timeouts)) &&
+        json_push_kv_int(&obj, "chunk_invalid", chunk_count(st->chunk_invalid)) &&
+        json_push_kv_bool(&obj, "chunk_counts_clamped",
+                          st->chunk_timeouts > INT64_MAX || st->chunk_invalid > INT64_MAX) &&
+        json_push_kv_bool(&obj, "exhausted_chunk_known", st->exhausted_chunk_known);
+    if (ok && st->exhausted_chunk_known)
+        ok = json_push_kv_int(&obj, "exhausted_chunk", st->exhausted_chunk) &&
+             json_push_kv_int(&obj, "exhausted_attempts", st->exhausted_attempts);
+    ok = ok && json_push_kv(out, "download", &obj);
+    json_free(&obj);
+    return ok;
+}
+
 static void push_advertised(struct json_value *out,
                             struct vcs_swarm_engine *engine)
 {

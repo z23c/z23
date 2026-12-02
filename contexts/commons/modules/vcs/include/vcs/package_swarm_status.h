@@ -11,6 +11,12 @@
 #include <stdbool.h>
 
 struct json_value;
+struct vcs_swarm_download_status;
+
+/* Attach the complete download observation. Chunk counters above the JSON
+ * signed integer range are reported as lower bounds with an explicit flag. */
+bool vcs_swarm_download_push_json(struct json_value *out,
+                                  const struct vcs_swarm_download_status *status);
 
 /* See AGENTS.md "Adding state introspection". Reentrant-safe.
  * Reports {"enabled":false,"present":false} when no global engine is

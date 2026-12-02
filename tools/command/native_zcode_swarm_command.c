@@ -77,6 +77,7 @@
 #include "vcs/package_service.h"
 #include "vcs/package_store.h"
 #include "vcs/package_swarm_node.h"
+#include "vcs/package_swarm_status.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -284,37 +285,6 @@ static bool zw_resolve_fetch_root(const struct zcl_command_request *request,
     }
     memcpy(out, named ? from_name : from_root, 32);
     return true;
-}
-
-static void zw_push_status(struct json_value *obj,
-                           const struct vcs_swarm_download_status *st)
-{
-    (void)json_push_kv_str(obj, "state",
-                           vcs_swarm_download_state_string(st->state));
-    if (st->rule)
-        (void)json_push_kv_str(obj, "rule", st->rule);
-    (void)json_push_kv_int(obj, "advertisers", (int64_t)st->advertisers);
-    (void)json_push_kv_int(obj, "inflight", (int64_t)st->inflight);
-    (void)json_push_kv_int(obj, "present_chunks",
-                           (int64_t)st->present_chunks);
-    (void)json_push_kv_int(obj, "total_chunks", (int64_t)st->total_chunks);
-    (void)json_push_kv_int(obj, "present_bytes", (int64_t)st->present_bytes);
-    (void)json_push_kv_int(obj, "total_bytes", (int64_t)st->total_bytes);
-    (void)json_push_kv_int(obj, "fetched_bytes", (int64_t)st->fetched_bytes);
-    (void)json_push_kv_int(obj, "requested_bytes",
-                           (int64_t)st->requested_bytes);
-    (void)json_push_kv_int(obj, "transferred_bytes",
-                           (int64_t)st->transferred_bytes);
-    (void)json_push_kv_int(obj, "reused_bytes",
-                           (int64_t)st->reused_bytes);
-    (void)json_push_kv_int(obj, "requested_objects",
-                           (int64_t)st->requested_objects);
-    (void)json_push_kv_int(obj, "transferred_objects",
-                           (int64_t)st->transferred_objects);
-    (void)json_push_kv_int(obj, "reused_objects",
-                           (int64_t)st->reused_objects);
-    (void)json_push_kv_int(obj, "maximum_package_bytes",
-                           (int64_t)st->maximum_package_bytes);
 }
 
 /* Observe the datadir store without creating one as a READ side-effect
@@ -621,6 +591,16 @@ static const char *zw_fetch_refusal_code(enum vcs_swarm_fetch_result r)
     return code;
 }
 
+static bool zw_download_observation(struct zcl_command_reply *reply, bool observed,
+                                    const struct vcs_swarm_download_status *st)
+{
+    if (!observed || vcs_swarm_download_push_json(&reply->data, st)) return true;
+    zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+        "DOWNLOAD_OBSERVATION_FAILED", "serialize", true, false,
+        "cannot render package download observation", "download");
+    return false;
+}
+
 static void zw_fetch_push_result(struct zcl_command_reply *reply,
                                  const uint8_t root[32], bool live,
                                  enum vcs_swarm_fetch_result r,
@@ -636,14 +616,7 @@ static void zw_fetch_push_result(struct zcl_command_reply *reply,
                             r == VCS_SWARM_FETCH_ALREADY_COMPLETE);
     (void)json_push_kv_str(
         &reply->data, "result", vcs_swarm_fetch_result_string(r));
-    if (have_status) {
-        struct json_value sj;
-        json_init(&sj);
-        json_set_object(&sj);
-        zw_push_status(&sj, st);
-        (void)json_push_kv(&reply->data, "download", &sj);
-        json_free(&sj);
-    }
+    (void)zw_download_observation(reply, have_status, st);
 }
 
 static void zw_fetch_push_inert_note(const struct zcl_command_request *request,
@@ -983,14 +956,8 @@ static void zw_peers_local(
 
     struct vcs_swarm_download_status st;
     memset(&st, 0, sizeof(st));
-    if (vcs_swarm_engine_download_status(engine, root, &st)) {
-        struct json_value sj;
-        json_init(&sj);
-        json_set_object(&sj);
-        zw_push_status(&sj, &st);
-        (void)json_push_kv(&reply->data, "download", &sj);
-        json_free(&sj);
-    }
+    bool observed = vcs_swarm_engine_download_status(engine, root, &st);
+    if (!zw_download_observation(reply, observed, &st)) return;
 
     struct vcs_swarm_peer_info infos[ZW_MAX_PEERS];
     size_t count = vcs_swarm_engine_peers_for(engine, root, infos,

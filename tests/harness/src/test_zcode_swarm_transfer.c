@@ -255,22 +255,65 @@ static struct vcs_swarm_frame_result chunk_answer(struct sw_node *n, uint64_t pe
     return result;
 }
 
+static bool chunk_count_matches(const struct json_value *download, const char *name, uint64_t count)
+{
+    const struct json_value *v = json_get(download, name);
+    return v && v->type == JSON_INT && json_get_int(v) == (int64_t)count;
+}
+
+/* Exercise the resident package-status projection on real swarm snapshots. */
+static bool chunk_observation_matches(const struct vcs_swarm_download_status *st)
+{
+    struct json_value result = {0};
+    json_set_object(&result);
+    boot_zcode_package_download_render(&result, st);
+    const struct json_value *download = json_get(&result, "download");
+    const struct json_value *known = json_get(download, "exhausted_chunk_known");
+    const struct json_value *chunk = json_get(download, "exhausted_chunk");
+    const struct json_value *attempts = json_get(download, "exhausted_attempts");
+    bool ok = chunk_count_matches(download, "chunk_timeouts", st->chunk_timeouts) &&
+        chunk_count_matches(download, "chunk_invalid", st->chunk_invalid) &&
+        known && known->type == JSON_BOOL && json_get_bool(known) == st->exhausted_chunk_known;
+    if (st->exhausted_chunk_known)
+        ok = ok && chunk && attempts && json_get_int(chunk) == st->exhausted_chunk &&
+             json_get_int(attempts) == st->exhausted_attempts;
+    else
+        ok = ok && !chunk && !attempts;
+    json_free(&result);
+    return ok;
+}
+
+static bool chunk_counter_range(uint64_t timeouts, bool clamped)
+{
+    struct vcs_swarm_download_status st = {.chunk_timeouts = timeouts, .chunk_invalid = INT64_MAX};
+    struct json_value result = {0};
+    json_set_object(&result);
+    boot_zcode_package_download_render(&result, &st);
+    const struct json_value *download = json_get(&result, "download");
+    const struct json_value *flag = json_get(download, "chunk_counts_clamped");
+    bool ok = flag && flag->type == JSON_BOOL && json_get_bool(flag) == clamped &&
+        json_get_int(json_get(download, "chunk_timeouts")) == INT64_MAX &&
+        json_get_int(json_get(download, "chunk_invalid")) == INT64_MAX;
+    json_free(&result);
+    return ok;
+}
+
 static bool chunk_timeout_evidence(const struct vcs_swarm_download_status *s, bool mixed)
 {
     return s->state == VCS_SWARM_DL_FAILED && s->rule && !strcmp(s->rule, "chunk-attempts-exhausted") &&
         !s->exhausted_chunk_known && s->chunk_timeouts == VCS_SWARM_MAX_CHUNK_ATTEMPTS - (mixed ? 1u : 0u) &&
-        s->chunk_invalid == (mixed ? 1u : 0u);
+        s->chunk_invalid == (mixed ? 1u : 0u) && chunk_observation_matches(s);
 }
 static bool chunk_invalid_evidence(const struct vcs_swarm_download_status *s)
 {
     return s->state == VCS_SWARM_DL_FAILED && s->rule && !strcmp(s->rule, "chunk-attempts-exhausted") &&
         s->exhausted_chunk_known && s->exhausted_chunk == 0 &&
         s->exhausted_attempts == VCS_SWARM_MAX_CHUNK_ATTEMPTS &&
-        s->chunk_timeouts == 0 && s->chunk_invalid == VCS_SWARM_MAX_CHUNK_ATTEMPTS;
+        s->chunk_timeouts == 0 && s->chunk_invalid == VCS_SWARM_MAX_CHUNK_ATTEMPTS && chunk_observation_matches(s);
 }
 static bool chunk_evidence_reset(const struct vcs_swarm_download_status *s)
 {
-    return s->chunk_timeouts == 0 && s->chunk_invalid == 0 && !s->exhausted_chunk_known;
+    return s->chunk_timeouts == 0 && s->chunk_invalid == 0 && !s->exhausted_chunk_known && chunk_observation_matches(s);
 }
 static int chunk_final_result(struct sw_node *n, struct sw_pkg *p, uint64_t peer,
                               const uint8_t key[33], bool answer, bool mixed)
@@ -449,6 +492,8 @@ int t_swarm_timeout_retry(void)
             if (ids[i] == ids[j])
                 distinct = false;
     SW_CHECK("every retry uses a fresh request id", distinct);
+    SW_CHECK("chunk counter JSON preserves the signed limit and flags saturation",
+             chunk_counter_range(INT64_MAX, false) && chunk_counter_range(UINT64_MAX, true));
     sw_free_package(&p);
     sw_node_close(&n);
     test_rm_rf_recursive(n.datadir);
