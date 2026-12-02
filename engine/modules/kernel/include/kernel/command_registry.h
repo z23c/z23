@@ -8,6 +8,7 @@
 #ifndef ZCL_KERNEL_COMMAND_REGISTRY_H
 #define ZCL_KERNEL_COMMAND_REGISTRY_H
 
+#include "base/frame.h"
 #include "json/json.h"
 
 #include <stdbool.h>
@@ -351,6 +352,8 @@ struct zcl_command_reply {
     struct zcl_command_error error;
     struct zcl_command_next next[ZCL_COMMAND_MAX_NEXT];
     size_t next_count;
+    /* The call's scratch: released by zcl_command_reply_free. */
+    struct zcl_frame scratch;
 };
 
 typedef void (*zcl_command_handler_fn)(const struct zcl_command_request *request,
@@ -428,6 +431,12 @@ size_t zcl_command_registry_test_reply_wire_fixture(
 void zcl_command_reply_init(struct zcl_command_reply *reply,
                             const char *data_schema);
 void zcl_command_reply_free(struct zcl_command_reply *reply);
+/* Zeroed scratch that dies with the reply: a handler allocates from it and
+ * writes no free, because zcl_command_reply_free releases it on every path.
+ * Memory that must outlive the call keeps an explicit owner instead. The
+ * label is the handler's own, so fault injection by label still holds.
+ * NULL when reply is NULL or the frame cannot grow. */
+void *zcl_reply_alloc(struct zcl_command_reply *reply, size_t size, const char *label);
 void zcl_command_reply_fail(struct zcl_command_reply *reply,
                             enum zcl_command_status status,
                             enum zcl_command_exit exit_code,

@@ -1341,6 +1341,8 @@ ZCL_TEST_GROUP(dev_ship)
  * vendored dependencies cloned onto independent inodes (never hardlinked). */
 ZCL_TEST_GROUP(dev_lane)
 ZCL_TEST_GROUP(land_stats)
+/* base/frame: the scoped allocator and the reply's scratch frame. */
+ZCL_TEST_GROUP(frame)
 /* ops.host.gc: the host janitor over dev-proof worktree pools. The group
  * exists for one property — the sweep never deletes work. Three real git
  * worktree generations (one with a live process cwd'd inside, one locked,

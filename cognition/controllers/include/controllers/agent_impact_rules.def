@@ -3006,6 +3006,9 @@ AGENT_IMPACT_RULE("platform/modules/rvemu/src/*|platform/modules/rvemu/include/r
 AGENT_IMPACT_RULE("tools/command/native_dev_land_remote.c|tools/command/native_dev_land_offer.c|tools/command/native_dev_land_offer_verify.c|tools/command/native_dev_land_remote_shared.h|tests/harness/src/test_dev_land_remote.c|tests/harness/src/test_dev_land_remote_qualify.c|tests/harness/include/test/test_dev_land_remote_rig.h", "dev_land_remote make_lint_gates")
 AGENT_IMPACT_RULE("tools/command/native_dev_land_window.c|tests/harness/src/test_dev_land_window.c", "dev_land_window devagent_mail make_lint_gates")
 AGENT_IMPACT_RULE("tools/command/native_dev_land_stats.c|tests/harness/src/test_land_stats.c", "land_stats command_registry_catalog command_input_bounds make_lint_gates")
+/* base/frame: the scoped allocator, the reply field that owns one, and the
+ * group that proves both release paths. */
+AGENT_IMPACT_RULE("platform/modules/base/src/frame.c|platform/modules/base/include/base/frame.h|tests/harness/src/test_frame.c", "frame")
 AGENT_IMPACT_RULE("tools/command/native_devagent_boardmail.c|tests/harness/src/test_devagent_boardmail.c", "devagent_boardmail devagent_receive devagent_mail make_lint_gates")
 AGENT_IMPACT_RULE("tools/command/native_dev_ci_command.c|tests/harness/src/test_dev_ci.c", "dev_ci command_registry_catalog native_api_contract command_input_bounds")
 AGENT_IMPACT_RULE("tools/command/native_dev_ship.c|tests/harness/src/test_dev_ship.c", "dev_ship command_registry_catalog native_api_contract command_input_bounds")

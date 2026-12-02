@@ -508,7 +508,13 @@ void zcl_command_reply_free(struct zcl_command_reply *reply)
     if (!reply)
         return;
     json_free(&reply->data);
+    zcl_frame_free(&reply->scratch);
     memset(reply, 0, sizeof(*reply));
+}
+
+void *zcl_reply_alloc(struct zcl_command_reply *reply, size_t size, const char *label)
+{
+    return reply ? zcl_frame_calloc(&reply->scratch, size, 1, label) : NULL;
 }
 
 void zcl_command_reply_fail(struct zcl_command_reply *reply,
