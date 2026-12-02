@@ -8,17 +8,17 @@
   "source_dir": "src",
   "dependencies": [
     {
-      "root": "a4de0ccb82fd5e4d708e6624dd1fc529a5cb4b226caf1bf27bc196b9d99a9d11",
+      "root": "9fab04842794bd094684b14e842ac21161e8345095a58723b7b69b3f5fc63380",
       "name": "zclassic23/base",
       "semver": "0.1.0-dev.1"
     },
     {
-      "root": "ad4e1b5a3dc44387aa45005e02149ee6646b74df235a2fa64a1b82fd7406a899",
+      "root": "52a6cd24699658f81e3d4ea302794888bc357a485bd849405097ba8aa88e1733",
       "name": "zclassic23/codec",
       "semver": "0.1.0-dev.1"
     },
     {
-      "root": "04c12463f3ee9960e9cccd703c2111958a710276a12e0c791c451a73454e7140",
+      "root": "04b1ce0b3d6f2c32c8939b15c580a7f426d325345c95b82bd2f65d4085b4a641",
       "name": "zclassic23/json",
       "semver": "0.1.0-alpha.1"
     }

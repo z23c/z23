@@ -137,6 +137,7 @@ static const char *const k_db_extra_srcs[] = {
     "contexts/commons/packages/zutf8/src/zutf8.c",
     "platform/modules/json/src/json.c",
     "platform/modules/base/src/cleanse.c",
+    "platform/modules/base/src/frame.c",
     "core/modules/crypto/src/sha256.c",
     "platform/modules/base/src/safe_alloc.c",
     "platform/modules/base/src/log_level.c",

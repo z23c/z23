@@ -36,6 +36,9 @@ static const char *const ars_fixed[] = {
     "engine/modules/kernel/include/kernel/command_registry.h",
     "platform/modules/json/include/json/json.h",
     "platform/modules/base/include/base/cleanse.h",
+    /* command_registry.h carries the reply's scratch frame. */
+    "platform/modules/base/include/base/frame.h",
+    "platform/modules/base/include/base/safe_alloc.h",
 };
 
 static int ars_copy(const char *root, const char *rel)

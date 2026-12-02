@@ -8,17 +8,17 @@
   "source_dir": "src",
   "dependencies": [
     {
-      "root": "a4de0ccb82fd5e4d708e6624dd1fc529a5cb4b226caf1bf27bc196b9d99a9d11",
+      "root": "9fab04842794bd094684b14e842ac21161e8345095a58723b7b69b3f5fc63380",
       "name": "zclassic23/base",
       "semver": "0.1.0-dev.1"
     },
     {
-      "root": "4d2d6a689ef1924591b3dd300eb843de941d18c2bb0448066c5bf91c128eef6d",
+      "root": "124861e262cb91e351e6fd66aa189f0fe23a1bd6fd14e6ef0302402c76983ec5",
       "name": "zclassic23/fdt",
       "semver": "0.1.0-dev.1"
     },
     {
-      "root": "1549f2f48e1efb23226fde40199ac267578e01b8c9f5e5555b5048618415a9c1",
+      "root": "752097b7368acb5c2bfdc4e3c2ff4986fd8869115f0fc8979e13adc8bd333df7",
       "name": "zclassic23/rvemu",
       "semver": "0.1.0-dev.1"
     },
@@ -28,7 +28,7 @@
       "semver": "0.1.0-dev.1"
     },
     {
-      "root": "bd351c81d7e171367b3e9d0ec08f8bb744a8110e50167d11e2606c4520db38e4",
+      "root": "9b5cecb77a1ab7217d6d51c29919317912afdfe1a4a72bace0e7506b2e08ac17",
       "name": "zclassic23/rvvirtio",
       "semver": "0.1.0-dev.1"
     }

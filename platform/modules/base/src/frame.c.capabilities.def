@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("platform/modules/base/src/frame.c", CAP_FS_WRITE, "names a refused or injected allocation on stderr with fprintf, which the closure classifier counts as FS_WRITE; opens no file; spawns nothing")

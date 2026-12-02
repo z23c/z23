@@ -8,7 +8,7 @@
   "source_dir": "src",
   "dependencies": [
     {
-      "root": "ee1f8432a62e15de875a1cf5b45a5c13c4b6c53e754f3eb8f12f1c952baec603",
+      "root": "90cc36214d0040296d3c15944f4d032c58ef2283e047d8618627e1da2ae4e813",
       "name": "zclassic23/sha3",
       "semver": "0.1.0-dev.1"
     }
