@@ -191,14 +191,23 @@ ZCL_WINDOWS_ACCEPTANCE_consensus_state_publication_cas_refusal_SOURCES := \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/safe_alloc.c \
 	platform/modules/base/src/result.c
+ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS := \
+	core/chainparams/src/chainparamsbase.c \
+	core/chainparams/src/chainparams.c \
+	core/params/src/upgrades.c \
+	core/consensus/src/upgrades.c \
+	core/math/src/uint256.c \
+	platform/modules/encoding/src/utilstrencodings.c \
+	platform/modules/base/src/result.c
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_SOURCES := \
 	platform/modules/platform/tests/datadir_privacy_windows_acceptance.c \
 	platform/modules/util/src/util.c \
 	platform/modules/platform/src/file_stream.c \
-	core/chainparams/src/chainparamsbase.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS) \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
-	platform/modules/base/src/safe_alloc.c
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/base/src/log_level.c
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_FLAGS := \
 	-ffunction-sections -fdata-sections
 ZCL_WINDOWS_ACCEPTANCE_datadir_privacy_LIBS := \
@@ -384,7 +393,7 @@ ZCL_WINDOWS_ACCEPTANCE_devagent_worker_confine_SOURCES := \
 	platform/modules/platform/src/file_stream.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
-	core/chainparams/src/chainparamsbase.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS) \
 	platform/modules/json/src/json.c \
 	platform/modules/base/src/cleanse.c \
 	platform/modules/base/src/safe_alloc.c \
@@ -584,7 +593,7 @@ ZCL_WINDOWS_ACCEPTANCE_nat_gateway_SOURCES := \
 	platform/modules/util/src/log_json.c \
 	platform/modules/util/src/util.c \
 	platform/modules/platform/src/file_stream.c \
-	core/chainparams/src/chainparamsbase.c \
+	$(ZCL_WINDOWS_ACCEPTANCE_CHAIN_PARAMS) \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \
 	platform/modules/platform/src/clock.c \

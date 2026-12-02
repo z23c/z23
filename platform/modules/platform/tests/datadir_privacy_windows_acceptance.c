@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Windows acceptance for the node datadir's owner-private boundary. */
-#include "chain/chainparamsbase.h"
+#include "chain/chainparams.h"
 #include "platform/private_directory.h"
 #include "util/util.h"
 
@@ -59,6 +59,27 @@ static bool remove_datadir_fixture(const char *network,
     return true;
 }
 
+static bool research_directory_matches(enum chain_research_profile id, const char *root)
+{
+    if (!chain_research_profile_select(id))
+        return false;
+    const char *child = BaseParams()->strDataDir;
+    char selected[MAX_PATH], suffix[MAX_PATH], actual[MAX_PATH], option[MAX_PATH + 10];
+    if (!path_concat(suffix, sizeof(suffix), "\\", child) ||
+        !path_concat(selected, sizeof(selected), root, suffix) ||
+        !path_concat(option, sizeof(option), "-datadir=", selected) ||
+        !SetDataDir(selected))
+        return false;
+    GetDataDir(true, actual, sizeof(actual));
+    if (strcmp(actual, selected))
+        return false;
+    const char *argv[] = { "z23", option };
+    ClearDataDirCache();
+    ParseParameters(2, argv);
+    GetDataDir(true, actual, sizeof(actual));
+    return !strcmp(actual, selected) && RemoveDirectoryA(selected);
+}
+
 int main(void)
 {
     char root[MAX_PATH], permissive[MAX_PATH];
@@ -81,6 +102,10 @@ int main(void)
     if (!SetDataDir(private_path))
         return fail("SetDataDir refused a private directory");
 
+    if (!research_directory_matches(CHAIN_RESEARCH_IRONWOOD, root) ||
+        !research_directory_matches(CHAIN_RESEARCH_IRONWOOD_RELEASE2, root))
+        return fail("selected research directory changed when resolved for the network");
+    chain_params_select(CHAIN_MAIN);
     SetDataDir("");
     ClearDataDirCache();
     if (!remove_datadir_fixture(network, private_path, permissive, root))
