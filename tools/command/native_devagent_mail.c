@@ -731,17 +731,15 @@ static bool dvm_cursor_name_ok(const char *s)
 
 /* ── minimal per-line field extraction (pull skips malformed lines) ───────── */
 
-static bool dvm_line_int(const char *line, const char *key, long long *out)
+static bool dvm_line_int_pat(const char *line, const char *pat, size_t plen,
+                             long long *out)
 {
-    char pat[64];
-    const char *p;
+    const char *p = strstr(line, pat);
     char *end;
     long long n;
-    (void)snprintf(pat, sizeof(pat), "\"%s\":", key);
-    p = strstr(line, pat);
     if (!p)
         return false;
-    p += strlen(pat);
+    p += plen;
     while (*p == ' ' || *p == '\t')
         p++;
     errno = 0;
@@ -784,44 +782,57 @@ static char dvm_unescape_u(const char *hex)
     return (v > 0u && v < 0x80u) ? (char)v : '?';
 }
 
+static char dvm_decode_esc(const char **pp)
+{
+    const char *p = *pp;
+    /* Decode the two-character escapes to the bytes they name, so a
+     * multi-line body reads back as the writer wrote it. A \uXXXX
+     * escape carries its own byte when it names one below 0x80 (the
+     * form older rows used for newlines and tabs) and stays '?'
+     * above that, where ordering needs only stable bytes. */
+    if (p[1] == 'u' && isxdigit((unsigned char)p[2]) &&
+        isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4]) &&
+        isxdigit((unsigned char)p[5])) {
+        *pp = p + 6;
+        return dvm_unescape_u(p + 2);
+    }
+    *pp = p + 2;
+    return dvm_unescape_short(p[1]);
+}
+
+/* When out is NULL, validates exact unescaped length and closing quote
+ * without copying bytes. */
+static bool dvm_line_str_pat(const char *line, const char *pat, size_t plen,
+                             char *out, size_t cap)
+{
+    const char *p = strstr(line, pat);
+    size_t used = 0;
+    if (!p)
+        return false;
+    p += plen;
+    while (*p && *p != '"') {
+        if (used + 2 > cap)
+            return false;
+        char c = (*p == '\\' && p[1]) ? dvm_decode_esc(&p) : *p++;
+        if (out)
+            out[used] = c;
+        used++;
+    }
+    if (*p != '"')
+        return false;
+    if (out)
+        out[used] = '\0';
+    return true;
+}
+
 static bool dvm_line_str(const char *line, const char *key, char *out,
                          size_t cap)
 {
     char pat[64];
-    const char *p;
-    size_t used = 0;
-    (void)snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    p = strstr(line, pat);
-    if (!p)
+    int n = snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    if (n <= 0 || (size_t)n >= sizeof(pat))
         return false;
-    p += strlen(pat);
-    while (*p && *p != '"') {
-        if (used + 2 > cap)
-            return false;
-        if (*p == '\\' && p[1]) {
-            /* Decode the two-character escapes to the bytes they name, so a
-             * multi-line body reads back as the writer wrote it. A \uXXXX
-             * escape carries its own byte when it names one below 0x80 (the
-             * form older rows used for newlines and tabs) and stays '?'
-             * above that, where ordering needs only stable bytes. */
-            if (p[1] == 'u' && isxdigit((unsigned char)p[2]) &&
-                isxdigit((unsigned char)p[3]) &&
-                isxdigit((unsigned char)p[4]) &&
-                isxdigit((unsigned char)p[5])) {
-                out[used++] = dvm_unescape_u(p + 2);
-                p += 6;
-            } else {
-                out[used++] = dvm_unescape_short(p[1]);
-                p += 2;
-            }
-        } else {
-            out[used++] = *p++;
-        }
-    }
-    if (*p != '"')
-        return false;
-    out[used] = '\0';
-    return true;
+    return dvm_line_str_pat(line, pat, (size_t)n, out, cap);
 }
 
 struct dvm_row {
@@ -927,37 +938,63 @@ static bool dvm_observed_disposition(const char *line, struct dvm_row *r)
     return ok;
 }
 
+static bool dvm_observed_disposition_ok(const char *line)
+{
+    if (!strstr(line, "\"steer_disposition\""))
+        return true;
+    struct json_value raw;
+    json_init(&raw);
+    bool ok = json_read(&raw, line, strlen(line)) && raw.type == JSON_OBJ;
+    json_free(&raw);
+    return ok;
+}
+
+static bool dvm_row_valid_after_seq(const char *line)
+{
+    return dvm_line_str_pat(line, "\"ts\":\"", 6u, NULL,
+                            sizeof(((struct dvm_row *)0)->ts)) &&
+           dvm_line_str_pat(line, "\"from\":\"", 8u, NULL,
+                            sizeof(((struct dvm_row *)0)->from)) &&
+           dvm_line_str_pat(line, "\"to\":\"", 6u, NULL,
+                            sizeof(((struct dvm_row *)0)->to)) &&
+           dvm_line_str_pat(line, "\"kind\":\"", 8u, NULL,
+                            sizeof(((struct dvm_row *)0)->kind)) &&
+           dvm_line_str_pat(line, "\"body\":\"", 8u, NULL,
+                            sizeof(((struct dvm_row *)0)->body)) &&
+           dvm_observed_disposition_ok(line);
+}
+
 static bool dvm_parse_row(const char *line, struct dvm_row *r)
 {
     if (!line || !line[0] || !r)
         return false;
     memset(r, 0, sizeof(*r));
-    if (!dvm_line_int(line, "seq", &r->seq))
+    if (!dvm_line_int_pat(line, "\"seq\":", 6u, &r->seq))
         return false;
-    if (!dvm_line_str(line, "ts", r->ts, sizeof(r->ts)))
+    if (!dvm_line_str_pat(line, "\"ts\":\"", 6u, r->ts, sizeof(r->ts)))
         return false;
-    if (!dvm_line_str(line, "from", r->from, sizeof(r->from)))
+    if (!dvm_line_str_pat(line, "\"from\":\"", 8u, r->from, sizeof(r->from)))
         return false;
-    if (!dvm_line_str(line, "to", r->to, sizeof(r->to)))
+    if (!dvm_line_str_pat(line, "\"to\":\"", 6u, r->to, sizeof(r->to)))
         return false;
-    if (!dvm_line_str(line, "kind", r->kind, sizeof(r->kind)))
+    if (!dvm_line_str_pat(line, "\"kind\":\"", 8u, r->kind, sizeof(r->kind)))
         return false;
-    if (!dvm_line_str(line, "body", r->body, sizeof(r->body)))
+    if (!dvm_line_str_pat(line, "\"body\":\"", 8u, r->body, sizeof(r->body)))
         return false;
-    (void)dvm_line_str(line, "ref", r->ref, sizeof(r->ref));
+    (void)dvm_line_str_pat(line, "\"ref\":\"", 7u, r->ref, sizeof(r->ref));
     /* Optional by design: an older row, or one from a poster that stamped
      * nothing, keeps the empty binding. A reader that needs attribution
      * refuses on the empty value; nothing here guesses one. */
-    (void)dvm_line_str(line, "sender_binding", r->sender_binding,
-                       sizeof(r->sender_binding));
+    (void)dvm_line_str_pat(line, "\"sender_binding\":\"", 18u,
+                           r->sender_binding, sizeof(r->sender_binding));
     /* A value too long to be a post id or a host key reads back empty,
      * which leaves the pair partial: the receiver refuses a partial pair
      * as unsigned rather than guessing which half was meant. */
-    if (!dvm_line_str(line, "board_post", r->board_post,
-                      sizeof(r->board_post)))
+    if (!dvm_line_str_pat(line, "\"board_post\":\"", 14u, r->board_post,
+                          sizeof(r->board_post)))
         r->board_post[0] = '\0';
-    if (!dvm_line_str(line, "board_signer", r->board_signer,
-                      sizeof(r->board_signer)))
+    if (!dvm_line_str_pat(line, "\"board_signer\":\"", 16u, r->board_signer,
+                          sizeof(r->board_signer)))
         r->board_signer[0] = '\0';
     return dvm_observed_disposition(line, r);
 }
@@ -1116,7 +1153,7 @@ static bool dvm_post_next_seq(const char *outbox, long long *next)
         long long s;
         size_t len = strlen(buf);
         if (len == 0 || buf[len - 1] != '\n' ||
-            !dvm_line_int(buf, "seq", &s) || s < 0 || s == LLONG_MAX) {
+            !dvm_line_int_pat(buf, "\"seq\":", 6u, &s) || s < 0 || s == LLONG_MAX) {
             (void)fclose(f);
             return false;
         }
@@ -2119,7 +2156,6 @@ static void dvm_stream_max_seq(const struct dvm_stream *s,
     dvm_test_max_seq_scans++;
 #endif
     FILE *f = fopen(s->path, "rb");
-    struct dvm_row r;
     int placed;
     if (!f)
         return;
@@ -2136,9 +2172,11 @@ static void dvm_stream_max_seq(const struct dvm_stream *s,
             dvm_count_scan(start, end, s->off);
         if (k == DVM_LINE_EOF || k == DVM_LINE_PARTIAL)
             break;
-        if (k == DVM_LINE_OK && dvm_parse_row(ps->line, &r) &&
-            r.seq > ps->cursor)
-            ps->cursor = r.seq;
+        long long seq = -1;
+        if (k == DVM_LINE_OK &&
+            dvm_line_int_pat(ps->line, "\"seq\":", 6u, &seq) &&
+            seq > ps->cursor && dvm_row_valid_after_seq(ps->line))
+            ps->cursor = seq;
     }
     (void)fclose(f);
 }
@@ -2539,10 +2577,10 @@ static bool dvm_presence_role_of(const char *line, char *role, size_t cap)
     char ref[256];
     const char *suffix;
     size_t n;
-    if (!dvm_line_str(line, "kind", kind, sizeof(kind)) ||
+    if (!dvm_line_str_pat(line, "\"kind\":\"", 8u, kind, sizeof(kind)) ||
         strcmp(kind, "note") != 0)
         return false;
-    if (!dvm_line_str(line, "ref", ref, sizeof(ref)))
+    if (!dvm_line_str_pat(line, "\"ref\":\"", 7u, ref, sizeof(ref)))
         return false;
     if (strncmp(ref, "presence-", sizeof("presence-") - 1) != 0)
         return false;
