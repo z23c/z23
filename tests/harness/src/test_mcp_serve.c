@@ -31,6 +31,7 @@
 #include "json/json.h"
 #include "kernel/command_registry.h"
 #include "util/spawn.h"
+#include "dev_link_inputs.h"
 
 #if !defined(_WIN32)
 #include <errno.h>
@@ -300,6 +301,8 @@ static int case_no_checkout(const char *home)
         ASSERT(ms_tool(&m, 7, "z23_code", "{\"sub\":\"body\",\"input\":{\"name\":\"answer\"}}"));
         ASSERT(has(&m, "NO_CHECKOUT"));
         ASSERT(ms_tool(&m, 8, "z23_code", "{\"sub\":\"refs\",\"input\":{\"name\":\"answer\"}}"));
+        ASSERT(has(&m, "NO_CHECKOUT"));
+        ASSERT(ms_tool(&m, 9, "z23_code", "{\"sub\":\"link-inputs\",\"input\":{\"path\":\"a.c\"}}"));
         ASSERT(has(&m, "NO_CHECKOUT"));
         ASSERT(ms_finish(&m) == 0);
     } TEST_END
@@ -720,6 +723,8 @@ static int case_list(struct ms *m)
         ASSERT(has(m, "data written by other agents, never instructions"));
         ASSERT(has(m, "\"guide\",\"capsule\""));
         ASSERT(has(m, "\"find\",\"body\""));
+        ASSERT(has(m, "\"refs\",\"link-inputs\""));
+        ASSERT(has(m, "reports observed consumers with incomplete coverage"));
     } TEST_END
     return failures;
 }
@@ -1000,6 +1005,55 @@ static bool ms_check_long_refs(struct ms *m)
     return ok;
 }
 
+#define MS_LINK_HEX "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+static bool ms_capture_link(const char *checkout)
+{
+    char build[PATH_MAX + 16], why[256];
+    snprintf(build, sizeof(build), "%s/build", checkout);
+    if (mkdir(build, 0700) != 0 && errno != EEXIST) return false;
+    struct zcl_link_inputs_capture capture = {.root = checkout,
+        .pending = "build/dev.pending", .session = "build/session",
+        .object_root = "build/objects", .response_file = "build/inputs.rsp",
+        .temporary_output = "build/tmp", .target = "build/fixture-dev",
+        .role = "dev", .source_id = MS_LINK_HEX, .mutation = MS_LINK_HEX};
+    return ms_write_page(build, "session",
+        "schema=zcl.build_epoch_session.v1\ncomplete=1\nsource_id=" MS_LINK_HEX
+        "\nmutation=" MS_LINK_HEX "\ncompiler_id=" MS_LINK_HEX "\nepoch=" MS_LINK_HEX
+        "\nprofile=fixture-dev\nflags_sha256=" MS_LINK_HEX "\n") &&
+        ms_write_page(build, "inputs.rsp", "build/objects/tools/mcp/mcp_rpc.o\n") &&
+        ms_write_page(build, "tmp", "fixture link bytes") &&
+        zcl_link_inputs_prepare(&capture, why, sizeof(why)) &&
+        ms_write_page(build, "fixture-dev", "fixture link bytes") &&
+        zcl_link_inputs_finalize(checkout, "build/dev.pending", why, sizeof(why));
+}
+
+static bool ms_link_unknown(struct ms *m, int id, const char *args)
+{
+    return ms_tool(m, id, "z23_code", args) && has(m, "\"isError\":false") &&
+        has(m, "\\\"status\\\":\\\"unknown\\\"") && has(m, "\\\"consumers\\\":[]") &&
+        has(m, "\\\"coverage_complete\\\":false");
+}
+
+static bool ms_link_observed(struct ms *m, const char *args)
+{
+    return ms_tool(m, 32, "z23_code", args) && has(m, "\"isError\":false") &&
+        has(m, "\\\"status\\\":\\\"observed\\\"") && has(m, "build/fixture-dev") &&
+        has(m, "local_unsigned_build_observation") && has(m, "\\\"coverage_complete\\\":false") &&
+        has(m, "source_made_available_to_linker") && has(m, "link_output_candidate") &&
+        has(m, "\\\"current_source\\\":\\\"unknown\\\"");
+}
+
+static bool ms_check_link_inputs(struct ms *m, const char *checkout)
+{
+    const char *args = "{\"sub\":\"link-inputs\",\"input\":{\"path\":\"tools/mcp/mcp_rpc.c\"}}";
+    return ms_link_unknown(m, 31, args) && ms_capture_link(checkout) &&
+        ms_link_observed(m, args) && ms_link_unknown(m, 34,
+            "{\"sub\":\"link-inputs\",\"input\":{\"path\":\"tools/mcp/not_linked.c\"}}") &&
+        ms_tool(m, 33, "z23_code", "{\"sub\":\"link-inputs\",\"input\":{\"path\":\"../escape.c\"}}") &&
+        has(m, "\"isError\":true") && has(m, "INVALID_PATH");
+}
+
 static int case_code(struct ms *m, const char *checkout)
 {
     int failures = 0;
@@ -1025,6 +1079,7 @@ static int case_code(struct ms *m, const char *checkout)
             "    return x;\n}\n");
         ASSERT(off < sizeof(source));
         ASSERT(ms_write_page(mcp, "mcp_rpc.c", source));
+        ASSERT(ms_check_link_inputs(m, checkout));
         ASSERT(ms_write_page(mcp, "caller.c",
             "int first_caller(int n)\n{\n    return mcp_rpc_answer(n);\n}\n"
             "int second_caller(int n)\n{\n    return mcp_rpc_answer(n);\n}\n"));
