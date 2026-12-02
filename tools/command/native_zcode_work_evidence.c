@@ -468,9 +468,23 @@ static bool zwork_proof_set_roots_load(
     return exact;
 }
 
-/* Project the exact, already-canonical proof-set members. Missing or corrupt
- * CAS bytes stay unavailable; this reader never reconstructs or stores a
- * substitute authority. */
+static bool zwork_proof_roots_append(struct json_value *out,
+    const uint8_t (*roots)[32], size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        char hex[65];
+        struct json_value value;
+        zcl_hex_encode(roots[i], 32, hex);
+        json_init(&value);
+        json_set_str(&value, hex);
+        bool ok = json_get_str(&value) && json_push_back(out, &value);
+        json_free(&value);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* Historical roots are used only when the current evaluation is unavailable. */
 bool zwork_proof_receipt_roots(
     const struct zwork_proof_snapshot *proof,
     const char *workspace, const char *proof_set_hex,
@@ -480,17 +494,10 @@ bool zwork_proof_receipt_roots(
     *available = false;
     if (proof->available) {
         size_t count = proof->facts.proof_receipt_count;
-        if (count > VCS_ZCODE_PROOF_SET_MAX_RECEIPTS) return false;
-        for (size_t i = 0; i < count; i++) {
-            char hex[65];
-            struct json_value value;
-            zcl_hex_encode(proof->facts.proof_receipt_roots[i], 32, hex);
-            json_init(&value);
-            json_set_str(&value, hex);
-            bool ok = json_get_str(&value) && json_push_back(roots_json, &value);
-            json_free(&value);
-            if (!ok) return false;
-        }
+        if (count > VCS_ZCODE_PROOF_SET_MAX_RECEIPTS ||
+            !zwork_proof_roots_append(roots_json,
+                (const uint8_t (*)[32])proof->facts.proof_receipt_roots, count))
+            return false;
         *available = count > 0;
         return true;
     }
@@ -503,18 +510,9 @@ bool zwork_proof_receipt_roots(
         "zcode.work.proof_receipt_roots");
     if (!roots) return false;
     size_t count = 0;
-    bool exact = zwork_proof_set_roots_load(workspace, expected, roots,
-                                            &count);
-    bool ok = true;
-    for (size_t i = 0; exact && ok && i < count; i++) {
-        char hex[65];
-        struct json_value value;
-        zcl_hex_encode(roots[i], 32, hex);
-        json_init(&value);
-        json_set_str(&value, hex);
-        ok = json_get_str(&value) && json_push_back(roots_json, &value);
-        json_free(&value);
-    }
+    bool exact = zwork_proof_set_roots_load(workspace, expected, roots, &count);
+    bool ok = !exact || zwork_proof_roots_append(roots_json,
+        (const uint8_t (*)[32])roots, count);
     free(roots);
     if (exact && ok) *available = true;
     return ok;
