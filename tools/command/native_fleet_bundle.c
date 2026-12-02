@@ -10,27 +10,18 @@
 #include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/sha256.h"
+#include "platform/file_metadata.h"
+#include "platform/path_compat.h"
 #include "platform/private_file.h"
 #include "vcs/blob_store.h"
 #include "vcs/bundle_carry.h"
 #include "vcs/package_store.h"
 #include "vcs/package_swarm_node.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
-#endif
-#ifndef O_CLOEXEC
-#define O_CLOEXEC 0
-#endif
 
 #define ZFB_ONION_LABEL 56u
 
@@ -79,44 +70,45 @@ static enum zcl_fleet_bundle_status zfb_read_file(
     const char *path, uint8_t **buf, size_t *len,
     struct zcl_fleet_bundle_outcome *out)
 {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    if (!platform_private_file_open_observation(path, &file)) {
+        if (platform_file_shape_read(path) == PLATFORM_FILE_SHAPE_OTHER)
+            return zfb_refuse(out, "FILE_NOT_REGULAR",
+                              "the path is not a regular file", false, false);
         return zfb_refuse(out, "FILE_UNREADABLE",
                           "the file cannot be opened (missing, a symlink, "
                           "or not readable)", false, false);
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
+    }
+    uint64_t size = 0;
+    if (!platform_private_file_size(&file, &size)) {
+        platform_private_file_close(&file);
         return zfb_refuse(out, "FILE_NOT_REGULAR",
                           "the path is not a regular file", false, false);
     }
-    if (st.st_size <= 0) {
-        close(fd);
+    if (size == 0) {
+        platform_private_file_close(&file);
         return zfb_refuse(out, "FILE_EMPTY", "the file is empty", false,
                           false);
     }
-    if ((uint64_t)st.st_size > (uint64_t)VCS_BUNDLE_MAX_BYTES) {
-        close(fd);
+    if (size > (uint64_t)VCS_BUNDLE_MAX_BYTES) {
+        platform_private_file_close(&file);
         return zfb_refuse(out, "FILE_TOO_LARGE",
                           "the file is over the 5 MiB bundle cap", false,
                           false);
     }
-    size_t want = (size_t)st.st_size;
+    size_t want = (size_t)size;
     uint8_t *data = zcl_malloc(want, "fleet-bundle-offer");
     if (!data) {
-        close(fd);
+        platform_private_file_close(&file);
         return zfb_refuse(out, "NO_MEMORY", "allocation failed", true,
                           false);
     }
-    size_t got = 0;
-    while (got < want) {
-        ssize_t n = read(fd, data + got, want - got);
-        if (n <= 0)
-            break;
-        got += (size_t)n;
-    }
-    close(fd);
-    if (got != want) {
+    uint64_t after = 0;
+    bool read_ok = platform_private_file_read_at(&file, data, want, 0) &&
+                   platform_private_file_size(&file, &after) && after == size;
+    platform_private_file_close(&file);
+    if (!read_ok) {
         free(data);
         return zfb_refuse(out, "FILE_UNREADABLE",
                           "the file changed or could not be read in full",
@@ -150,7 +142,7 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_offer(
     memset(out, 0, sizeof(*out));
     if (!store)
         return zfb_put_refused(out, VCS_BUNDLE_ERR_NO_STORE);
-    if (!path || path[0] != '/')
+    if (!platform_path_is_absolute(path))
         return zfb_refuse(out, "BAD_FILE", "file must be an absolute path",
                           false, false);
     uint8_t *buf = NULL;
@@ -195,26 +187,25 @@ static enum zcl_fleet_bundle_status zfb_write_out(
     const char *path, const uint8_t *bytes, size_t len,
     struct zcl_fleet_bundle_outcome *out)
 {
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                  0600);
-    if (fd < 0)
-        return zfb_refuse(out, errno == EEXIST ? "OUT_EXISTS" : "OUT_UNWRITABLE",
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    if (!platform_private_file_create(path, &file))
+        return zfb_refuse(out,
+                          platform_file_shape_read(path) != PLATFORM_FILE_SHAPE_MISSING
+                              ? "OUT_EXISTS" : "OUT_UNWRITABLE",
                           "the output file could not be created exclusively",
                           false, false);
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = write(fd, bytes + done, len - done);
-        if (n <= 0)
-            break;
-        done += (size_t)n;
-    }
-    bool closed = close(fd) == 0;
-    if (done != len || !closed) {
-        (void)unlink(path);
+    bool written = platform_private_file_write_at(&file, bytes, len, 0) &&
+                   platform_private_file_flush(&file);
+    if (!written) {
+        if (!platform_private_file_retire(&file, path))
+            fprintf(stderr, "fleet bundle: could not retire incomplete output %s\n", path);
+        platform_private_file_close(&file);
         return zfb_refuse(out, "OUT_UNWRITABLE",
                           "the output file could not be written in full",
                           true, false);
     }
+    platform_private_file_close(&file);
     return ZCL_FLEET_BUNDLE_DONE;
 }
 
@@ -358,7 +349,7 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_fetch_step(
     memset(out, 0, sizeof(*out));
     if (!store)
         return zfb_put_refused(out, VCS_BUNDLE_ERR_NO_STORE);
-    if (!args || !args->out_path || args->out_path[0] != '/')
+    if (!args || !platform_path_is_absolute(args->out_path))
         return zfb_refuse(out, "BAD_OUT", "out must be an absolute path",
                           false, false);
     if (args->size < 1u || args->size > (uint64_t)VCS_BUNDLE_MAX_BYTES)

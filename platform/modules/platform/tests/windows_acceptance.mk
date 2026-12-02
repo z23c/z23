@@ -8,6 +8,7 @@ ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB := -l:libwinpthread.a
 
 ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	agent_lanes \
+	fleet_bundle \
 	block_swarm_scale \
 	boot_auto_install_bundle_refusal \
 	boot_export_refusal \
@@ -744,6 +745,17 @@ ZCL_WINDOWS_ACCEPTANCE_event_log_SOURCES := \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_event_log_LIBS := \
 	-ladvapi32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
+ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_SOURCES := \
+	platform/modules/platform/tests/fleet_bundle_windows_acceptance.c \
+	platform/modules/platform/src/private_file.c \
+	platform/modules/platform/src/private_acl_internal.c \
+	platform/modules/platform/src/file_metadata.c \
+	platform/modules/base/src/safe_alloc.c
+ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_FLAGS := \
+	-Itools -O2 -flto -ffunction-sections -fdata-sections
+# Included production source must invalidate the standalone fixture too.
+ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_LIBDEPS := tools/command/native_fleet_bundle.c
+ZCL_WINDOWS_ACCEPTANCE_fleet_bundle_LIBS := -Wl,--gc-sections -ladvapi32
 ZCL_WINDOWS_ACCEPTANCE_private_file_SOURCES := \
 	platform/modules/platform/tests/private_file_windows_acceptance.c \
 	platform/modules/platform/src/private_file.c \

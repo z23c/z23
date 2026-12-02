@@ -33,6 +33,7 @@
 #include "platform/time_compat.h"
 #include "rpc/protocol.h"
 #include "util/log_macros.h"
+#include "platform/path_compat.h"
 #include "vcs/bundle_carry.h"
 #include "vcs/package_store.h"
 #include "vcs/package_swarm_node.h"
@@ -235,7 +236,7 @@ void zcl_native_handle_fleet_bundle_offer(
     if (!request || !reply)
         return;
     const char *file = fbc_str(request->input, "file");
-    if (!file || file[0] != '/') {
+    if (!platform_path_is_absolute(file)) {
         fbc_fail(reply, "MISSING_FILE",
                  "file is required and must be an absolute path", false,
                  false, FBC_OFFER_CMD);
@@ -333,7 +334,7 @@ static bool fbc_parse_fetch(const struct json_value *input,
     }
     in->args.size = (uint64_t)json_get_int(size);
     in->args.out_path = fbc_str(input, "out");
-    if (!in->args.out_path || in->args.out_path[0] != '/') {
+    if (!platform_path_is_absolute(in->args.out_path)) {
         fbc_fail(reply, "MISSING_OUT",
                  "out is required and must be an absolute path", false,
                  false, FBC_FETCH_CMD);
@@ -753,7 +754,7 @@ static void fbc_fetch(
     }
     if (!platform_private_path_absent(in.args.out_path)) {
         fbc_fail(reply, "OUT_EXISTS",
-                 "out already exists; pick a path that does not exist",
+                 "out already exists (or cannot be checked); pick a path that does not exist",
                  false, false, FBC_FETCH_CMD);
         return;
     }
