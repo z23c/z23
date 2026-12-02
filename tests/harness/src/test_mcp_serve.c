@@ -204,11 +204,11 @@ static bool ms_init(struct ms *m)
 static bool ms_tool(struct ms *m, int id, const char *name, const char *args)
 {
     char req[4096];
-    snprintf(req, sizeof(req),
+    int n = snprintf(req, sizeof(req),
              "{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\","
              "\"params\":{\"name\":\"%s\",\"arguments\":%s}}",
              id, name, args);
-    return ms_call(m, req);
+    return n > 0 && (size_t)n < sizeof(req) && ms_call(m, req);
 }
 
 static bool ms_git(const char *dir, const char *const rest[], char *out,
@@ -2518,16 +2518,17 @@ static int case_fleet_writes(const char *home, const char *checkout)
 
 #define MS_HEX64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-static bool ms_offer_fixture(size_t i, const char *text, int64_t offset)
+static bool ms_offer_fixture_key(size_t i, const char *text, int64_t offset, uint8_t key)
 {
     uint8_t seed[32], pk[32];
     struct fleet_board_post post;
     char host[65], ref[65], sig[129];
-    fb_test_identity(1, seed, pk);
+    fb_test_identity(key, seed, pk);
     fb_test_compose(&post, FLEET_BOARD_KIND_OFFER, "worker", text,
                     (uint64_t)(platform_time_wall_unix() + offset), 3600);
     post.scope = FLEET_BOARD_SCOPE_FLEET;
     post.room[0] = '\0';
+    if (key == 2) memset(post.ref, 0x31, sizeof(post.ref));
     if (fleet_board_post_sign(&post, seed, pk) != FLEET_BOARD_OK) return false;
     zcl_hex_encode(post.id, 32, g_ms_offer_ids[i]);
     zcl_hex_encode(post.host_pubkey, 32, host);
@@ -2541,6 +2542,11 @@ static bool ms_offer_fixture(size_t i, const char *text, int64_t offset)
         g_ms_offer_ids[i], (long long)post.created_at, post.ttl, ref, host, sig,
         post.agent, post.text, post.text_len);
     return n > 0 && (size_t)n < sizeof(g_ms_offer_bodies[i]);
+}
+
+static bool ms_offer_fixture(size_t i, const char *text, int64_t offset)
+{
+    return ms_offer_fixture_key(i, text, offset, 1);
 }
 
 static int case_fleet_offer(const char *home, const char *checkout)
@@ -2598,6 +2604,100 @@ static int case_fleet_offer(const char *home, const char *checkout)
         ASSERT(has(&m, "INVALID_FLEET_OFFER"));
         ASSERT_EQ(ms_finish(&m), 0);
         ASSERT(ms_stop_child(&stub));
+    } TEST_END
+    if (!ms_abort_case(&m, &stub)) failures++;
+    memset(g_ms_offer_ids, 0, sizeof(g_ms_offer_ids));
+    return failures;
+}
+
+/* Escape fixture paths as JSON before handing them to the MCP client. */
+static bool ms_offer_compare_send(struct ms *m, int id, const char *primary,
+                                  const char *out, const char *key,
+                                  const char *value, bool raw, bool duplicate)
+{
+    struct mcp_buf args;
+    mcp_buf_init(&args);
+    mcp_buf_str(&args, "{\"id\":"); mcp_buf_json_str(&args, primary);
+    mcp_buf_str(&args, ",\"out\":"); mcp_buf_json_str(&args, out);
+    for (int i = 0; i < (duplicate ? 2 : 1); i++) {
+        mcp_buf_str(&args, ","); mcp_buf_json_str(&args, key); mcp_buf_str(&args, ":");
+        if (raw) mcp_buf_str(&args, value); else mcp_buf_json_str(&args, value);
+    }
+    mcp_buf_str(&args, "}");
+    bool ok = !args.oom && ms_tool(m, id, "z23_fleet_offer", args.p);
+    mcp_buf_free(&args);
+    return ok;
+}
+
+static bool ms_offer_compare_case(struct ms *m, const char *primary, const char *other,
+                                  const char *out,
+                                  bool same_signer, bool same_bundle)
+{
+    if (!ms_offer_compare_send(m, 30, primary, out, "compare_to", other, false, false)) return false;
+    struct json_value body;
+    if (!ms_board_body(m, &body)) return false;
+    const struct json_value *comparison = json_get(&body, "comparison");
+    const char *id = json_get_str(json_get(comparison, "post_id"));
+    const char *signer = json_get_str(json_get(comparison, "signer"));
+    const struct json_value *signer_flag = json_get(comparison, "same_signer");
+    const struct json_value *bundle_flag = json_get(comparison, "same_bundle");
+    const char *actual_out = json_get_str(json_get(json_get(json_get(&body, "arguments"), "input"), "out"));
+    bool ok = id && !strcmp(id, other) && signer && strlen(signer) == 64 &&
+        signer_flag && signer_flag->type == JSON_BOOL && json_get_bool(signer_flag) == same_signer &&
+        bundle_flag && bundle_flag->type == JSON_BOOL && json_get_bool(bundle_flag) == same_bundle &&
+        actual_out && !strcmp(actual_out, out);
+    json_free(&body);
+    return ok;
+}
+
+static bool ms_offer_compare_bad_args(struct ms *m, const char *id, const char *out)
+{
+    static const char *const values[] = {"null", "false", "\"\"", "\"bad\"",
+        "\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\""};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        if (!ms_offer_compare_send(m, 31, id, out, "compare_to", values[i], true, false) ||
+            !has(m, "BAD_ARGUMENT")) return false;
+    }
+    if (!ms_offer_compare_send(m, 32, id, out, "compare_to", id, false, true) ||
+        !has(m, "BAD_ARGUMENT")) return false;
+    return ms_offer_compare_send(m, 34, id, out, "compare_too", id, false, false) &&
+        has(m, "BAD_ARGUMENT");
+}
+
+static int case_fleet_offer_compare(const char *home, const char *checkout)
+{
+    int failures = 0, port = 0;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], datadir[PATH_MAX + 32], port_arg[32], out[PATH_MAX + 32];
+    struct ms m = { .pid = -1, .to_child = -1, .from_child = -1 };
+    pid_t stub = -1;
+    snprintf(dd, sizeof(dd), "%s/offercomparedd", home); (void)mkdir(dd, 0700);
+    snprintf(err, sizeof(err), "%s/err_offercompare.txt", home);
+    TEST_CASE("offer comparison verifies each post and compares signer and bundle") {
+        int out_len = snprintf(out, sizeof(out), "%s/selected.bundle", checkout);
+        ASSERT(out_len > 0 && (size_t)out_len < sizeof(out));
+        ASSERT(ms_offer_fixture(0, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23", 0));
+        ASSERT(ms_offer_fixture_key(1, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 --onion=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion", 0, 2));
+        ASSERT(ms_offer_fixture(2, "READY root=" MS_HEX64 " sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb size=23", 0));
+        ASSERT(ms_offer_fixture(3, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=24", 0));
+        ASSERT(ms_offer_fixture(4, "READY root=" MS_HEX64 " sha256=" MS_HEX64 " size=23 tamper", 0));
+        ASSERT(ms_offer_fixture(5, "READY root=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb sha256=" MS_HEX64 " size=23", 0));
+        char *tamper = strstr(g_ms_offer_bodies[4], "tamper");
+        ASSERT(tamper != NULL); *tamper = 'T';
+        stub = ms_stub_start(dd, &port); ASSERT(stub > 0);
+        snprintf(datadir, sizeof(datadir), "--datadir=%s", dd);
+        snprintf(port_arg, sizeof(port_arg), "--rpcport=%d", port);
+        const char *argv[] = {MS_BIN, "mcp", "serve", datadir, port_arg, NULL};
+        ASSERT(ms_start(&m, argv, home, err) && ms_init(&m));
+        ASSERT(ms_offer_compare_case(&m, g_ms_offer_ids[0], g_ms_offer_ids[0], out, true, true));
+        ASSERT(ms_offer_compare_case(&m, g_ms_offer_ids[0], g_ms_offer_ids[1], out, false, true));
+        ASSERT(ms_offer_compare_case(&m, g_ms_offer_ids[0], g_ms_offer_ids[2], out, true, false));
+        ASSERT(ms_offer_compare_case(&m, g_ms_offer_ids[0], g_ms_offer_ids[3], out, true, false));
+        ASSERT(ms_offer_compare_case(&m, g_ms_offer_ids[0], g_ms_offer_ids[5], out, true, false));
+        ASSERT(ms_offer_compare_send(&m, 33, g_ms_offer_ids[0], out, "compare_to", g_ms_offer_ids[4], false, false));
+        ASSERT(has(&m, "INVALID_COMPARE_OFFER") && has(&m, "\"isError\":true"));
+        ASSERT(!has(&m, "fleet.bundle.fetch"));
+        ASSERT(ms_offer_compare_bad_args(&m, g_ms_offer_ids[0], out));
+        ASSERT_EQ(ms_finish(&m), 0); ASSERT(ms_stop_child(&stub));
     } TEST_END
     if (!ms_abort_case(&m, &stub)) failures++;
     memset(g_ms_offer_ids, 0, sizeof(g_ms_offer_ids));
@@ -3665,6 +3765,7 @@ int test_mcp_serve(void)
     failures += case_run_cursor(home);
     failures += case_fleet_writes(home, checkout);
     failures += case_fleet_offer(home, checkout);
+    failures += case_fleet_offer_compare(home, checkout);
     failures += case_fleet_offer_path_policy(home, checkout);
     failures += case_fleet_write_paths(home, checkout);
     failures += case_fleet_write_paths_no_checkout(home);

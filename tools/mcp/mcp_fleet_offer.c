@@ -138,20 +138,48 @@ static bool offer_parse(const char *text, struct offer_fields *f)
          zcl_fleet_bundle_peer_is_noise(f->peer, NULL));
 }
 
-bool mcp_fleet_offer_prepare(const struct json_value *row, const char *id,
-                             const char *out, struct mcp_buf *reply)
+bool mcp_fleet_offer_verify(const struct json_value *row, const char *id,
+                            struct mcp_fleet_offer *offer)
 {
     struct fleet_board_post post;
     struct offer_fields f;
-    if (!out || out[0] != '/' || !verify_post(row, id, &post) || !offer_parse(post.text, &f))
+    if (!verify_post(row, id, &post) || !offer_parse(post.text, &f))
         return false;
-    mcp_buf_str(reply, "{\"ok\":true,\"post_id\":"); mcp_buf_json_str(reply, id);
-    mcp_buf_str(reply, ",\"signer\":"); mcp_buf_json_str(reply, json_get_str(json_get(row, "host")));
+    memcpy(offer->id, id, sizeof offer->id);
+    zcl_hex_encode(post.host_pubkey, 32, offer->signer);
+    memcpy(offer->root, f.root, sizeof f.root);
+    memcpy(offer->sha, f.sha, sizeof f.sha);
+    memcpy(offer->peer, f.peer, sizeof f.peer);
+    offer->size = f.size;
+    return true;
+}
+
+static void offer_comparison(struct mcp_buf *reply, const struct mcp_fleet_offer *a,
+                             const struct mcp_fleet_offer *b)
+{
+    bool same_bundle = strcmp(a->root, b->root) == 0 && strcmp(a->sha, b->sha) == 0 &&
+        a->size == b->size;
+    mcp_buf_str(reply, ",\"comparison\":{\"post_id\":"); mcp_buf_json_str(reply, b->id);
+    mcp_buf_str(reply, ",\"signer\":"); mcp_buf_json_str(reply, b->signer);
+    mcp_buf_str(reply, strcmp(a->signer, b->signer) == 0 ?
+        ",\"same_signer\":true" : ",\"same_signer\":false");
+    mcp_buf_str(reply, same_bundle ? ",\"same_bundle\":true}" : ",\"same_bundle\":false}");
+}
+
+bool mcp_fleet_offer_prepare(const struct mcp_fleet_offer *offer,
+                             const struct mcp_fleet_offer *comparison,
+                             const char *out, struct mcp_buf *reply)
+{
+    if (!out || out[0] != '/') return false;
+    mcp_buf_str(reply, "{\"ok\":true,\"post_id\":"); mcp_buf_json_str(reply, offer->id);
+    mcp_buf_str(reply, ",\"signer\":"); mcp_buf_json_str(reply, offer->signer);
     mcp_buf_str(reply, ",\"tool\":\"z23_run\",\"arguments\":{\"path\":\"fleet.bundle.fetch\",\"input\":{\"root\":");
-    mcp_buf_json_str(reply, f.root); mcp_buf_str(reply, ",\"sha256\":"); mcp_buf_json_str(reply, f.sha);
-    char size[32]; (void)snprintf(size, sizeof size, ",\"size\":%lld,\"out\":", (long long)f.size);
+    mcp_buf_json_str(reply, offer->root); mcp_buf_str(reply, ",\"sha256\":"); mcp_buf_json_str(reply, offer->sha);
+    char size[32]; (void)snprintf(size, sizeof size, ",\"size\":%lld,\"out\":", (long long)offer->size);
     mcp_buf_str(reply, size); mcp_buf_json_str(reply, out);
-    if (f.seen & 8) { mcp_buf_str(reply, ",\"peer\":"); mcp_buf_json_str(reply, f.peer); }
-    mcp_buf_str(reply, "}}}");
+    if (offer->peer[0]) { mcp_buf_str(reply, ",\"peer\":"); mcp_buf_json_str(reply, offer->peer); }
+    mcp_buf_str(reply, "}}");
+    if (comparison) offer_comparison(reply, offer, comparison);
+    mcp_buf_str(reply, "}");
     return !reply->oom;
 }
