@@ -457,7 +457,7 @@ static bool try_z23(const struct zw_options *o, const char *dir, struct zw_endpo
     ep->port = Z23_DEFAULT_PORT;
     if (o->rpcport) ep->port = o->rpcport;
     else if (o->profile == ZW_PROFILE_RELEASE2) {
-        if (!read_z23_port(dir, 28123, &ep->port)) {
+        if (!read_z23_port(ep->datadir, 28123, &ep->port)) {
             tried(rep, dir, "invalid .rpcport: fix file or set --rpcport");
             zw_endpoint_wipe(ep);
             ep->cred_src = ZW_CRED_NONE;
