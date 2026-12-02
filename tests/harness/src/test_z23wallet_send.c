@@ -919,11 +919,13 @@ static void page_send(struct page *p)
         zw_send_wake(p->s, &p->env, &out);
     }
     page_frame(p, "send_sent_card");
-    /* LIVE 9: the status bar shows a short txid that fits beside the block label (and no "right click to
-     * copy", which the status bar does not offer); the card holds the whole txid and copies it. */
+    /* The short status text and its transaction actions refer to the same payment. */
     CHECK("sent: the card with the whole txid, and a short txid status message", p->s->card && has_node(p, "s_card") &&
           !strcmp(p->s->card_txid, TX) &&
           !strcmp(out.msg, "Tx submitted, txid 5e5e5e5e\xE2\x80\xA6" "5e5e5e5e (Copy txid on the Send page)"));
+    CHECK("the submission carries its original txid, chain and endpoint",
+          !strcmp(out.submitted.txid, TX) && !strcmp(out.submitted.chain, "main") &&
+          !strcmp(out.submitted.endpoint, p->s->bound_endpoint));
     /* The bytes the node received are the plan the confirm dialog showed
      * (from the page's own fields), sent once however often it was confirmed. */
     CHECK("the node received exactly 1 z_sendmany, carrying the confirmed plan and a key",

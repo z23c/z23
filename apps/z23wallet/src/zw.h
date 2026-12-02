@@ -317,6 +317,10 @@ struct zw_act_view {
     size_t want;                /* rows the user has asked to have loaded */
 };
 
+struct zw_submitted_tx {
+    char txid[65], chain[16], endpoint[65];
+};
+
 struct zw_model {
     enum zw_conn conn;
     enum zw_profile requested; /* --node, for wording before anything answers */
@@ -349,6 +353,7 @@ struct zw_model {
     enum zw_menu menu;
     int64_t menu_row;
     char msg[120];            /* transient status-bar message */
+    struct zw_submitted_tx submitted;
     struct zw_send *send;     /* owned by the app; NULL when it could not be allocated */
     struct zw_activity *act;  /* owned; NULL until the first history answers */
     struct zw_act_view av;
@@ -363,6 +368,8 @@ void zw_model_publish(const struct zw_model *m, struct gui_ui *ui, int64_t now_s
 uint32_t zw_backoff_s(int fail_count);
 bool zw_test_coin_units(const struct zw_model *m);
 bool zw_mainnet_explorer(const struct zw_model *m);
+void zw_status_message(struct zw_model *m, const char *text);
+bool zw_status_tx_current(const struct zw_model *m);
 bool zw_home_send_limit_visible(const struct zw_model *m);
 bool zw_ironwood_chain(const struct zw_model *m);
 /* Display and Sapling availability on reported research networks. */

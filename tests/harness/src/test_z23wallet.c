@@ -2076,6 +2076,70 @@ static void test_status_refresh_menu(void)
     scene_free(&s);
 }
 
+static void fixture_submission(struct app *a, const char *chain)
+{
+    a->model.have_chain = true;
+    a->model.conn = ZW_CONN_ONLINE;
+    snprintf(a->model.chain.chain, sizeof(a->model.chain.chain), "%s", chain);
+    struct zw_send_out out = {.msg_set = true, .msg = "Tx submitted, txid 01234567..."};
+    snprintf(out.submitted.txid, sizeof(out.submitted.txid), "%064x", 23);
+    snprintf(out.submitted.chain, sizeof(out.submitted.chain), "%s", chain);
+    zw_send_endpoint_identity(&a->model, out.submitted.endpoint);
+    send_apply(a, &out);
+    set_menu(a, ZW_MENU_STATUS);
+}
+
+static void check_stale_status(struct app *a)
+{
+    char clip[100];
+    (void)gui_clipboard_set_text(a->win, "unchanged", 9);
+    fixture_submission(a, "main");
+    show_msg(a, "Another wallet message");
+    status_action(a, "status.copy");
+    CHECK("replacing a status closes the previous transaction popup",
+          a->model.menu == ZW_MENU_NONE && !a->model.submitted.txid[0] &&
+          gui_clipboard_get_text(a->win, clip, sizeof(clip)) == 9 && !strcmp(clip, "unchanged"));
+    fixture_submission(a, "main");
+    on_timer(a, T_MSG);
+    CHECK("expiration retires the transaction actions", !a->model.submitted.txid[0] && a->model.menu == ZW_MENU_NONE);
+    fixture_submission(a, "main");
+    struct zw_result r = {.kind = ZW_Q_CHAIN, .profile = a->model.profile, .generation = a->model.generation,
+                          .port = (uint16_t)(a->model.port + 1), .chain = {.chain = "main"}};
+    zw_model_apply(&a->model, &r);
+    status_action(a, "status.copy");
+    CHECK("a different node on the same chain retires copy and the popup",
+          !a->model.submitted.txid[0] && a->model.menu == ZW_MENU_NONE &&
+          gui_clipboard_get_text(a->win, clip, sizeof(clip)) == 9 && !strcmp(clip, "unchanged"));
+}
+
+static void test_submitted_status_menu(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    struct app a = {.win = s.win, .ui = s.ui, .model = s.m};
+    a.model.port = 18232;
+    fixture_submission(&a, "main");
+    s.m = a.model;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("submitted mainnet status offers copy, explorer and refresh",
+          node_of(&s, "ms_copy") && node_of(&s, "ms_explorer") && node_of(&s, "ms_refresh"));
+    char want[65], clip[100];
+    snprintf(want, sizeof(want), "%064x", 23);
+    status_action(&a, "status.copy");
+    CHECK("status copies the complete submitted id", gui_clipboard_get_text(s.win, clip, sizeof(clip)) == 64 &&
+          !strcmp(clip, want));
+    fixture_submission(&a, "regtest");
+    s.m = a.model;
+    scene_render(&s, ZW_SCREEN_HOME, 1100, 720, 1.0f);
+    CHECK("private transactions offer copy and refresh", node_of(&s, "ms_copy") && !node_of(&s, "ms_explorer"));
+    status_action(&a, "status.explorer");
+    CHECK("a private transaction rejects a synthetic explorer action",
+          !strcmp(a.model.msg, "No block explorer is available for this transaction."));
+    check_stale_status(&a);
+    scene_free(&s);
+}
+
 static void test_home_row_menu(void)
 {
     struct scene s = {0};
@@ -3541,6 +3605,7 @@ int test_z23wallet(void)
     test_home_layout();
     test_home_row_menu();
     test_status_refresh_menu();
+    test_submitted_status_menu();
     test_goldens();
     test_app_review_handover();
     test_receive_reconnect();

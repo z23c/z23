@@ -31,12 +31,20 @@ void zw_model_free(struct zw_model *m)
     m->act = NULL;
 }
 
+void zw_status_message(struct zw_model *m, const char *text)
+{
+    snprintf(m->msg, sizeof(m->msg), "%s", text);
+    m->submitted = (struct zw_submitted_tx){0};
+    if (m->menu == ZW_MENU_STATUS) m->menu = ZW_MENU_NONE;
+}
+
 /* R9 watchdog: no result for 6 s. A node that was (or was about to be) online
  * is shown as unreachable on its port, and the generation moves on so a late
  * reply of the stuck request is dropped instead of applied. */
 void zw_model_watchdog(struct zw_model *m, uint16_t port)
 {
     zw_receive_forget(&m->rcv, false);
+    if (m->submitted.txid[0]) zw_status_message(m, "");
     if (m->conn == ZW_CONN_STARTING || m->conn == ZW_CONN_ONLINE) {
         m->conn = ZW_CONN_REFUSED;
         m->port = port;
@@ -224,6 +232,7 @@ static bool node_changed(const struct zw_model *m, const struct zw_result *r)
 static void retire_network(struct zw_model *m)
 {
     zw_receive_forget(&m->rcv, false);
+    if (m->submitted.txid[0]) zw_status_message(m, "");
     m->generation++;
     m->have_chain = m->have_net = m->have_wallet = m->have_info = false;
     m->wallet_cached = m->ever_synced = false;
@@ -256,7 +265,10 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
     bool bal_changed = r->kind == ZW_Q_BALANCES && r->err == ZW_OK && r->bal;
     if (r->err != ZW_OK) apply_error(m, r);
     else apply_ok(m, r);
-    if (m->conn != ZW_CONN_ONLINE) m->wallet_cached = m->have_wallet;
+    if (m->conn != ZW_CONN_ONLINE) {
+        m->wallet_cached = m->have_wallet;
+        if (m->submitted.txid[0]) zw_status_message(m, "");
+    }
     if (before.conn == ZW_CONN_ONLINE && m->conn != ZW_CONN_ONLINE && before.generation == m->generation) {
         zw_receive_forget(&m->rcv, false);
         m->generation++;

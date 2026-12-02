@@ -77,6 +77,8 @@ It remains `-1` if the wallet exits before that frame. The metric records only
 elapsed time and also recognizes a confirmed response with a zero balance.
 
 Press **F5** or right-click the status bar and choose **Refresh** to query the current node again.
+While the status bar shows a submitted transaction, right-click it and choose **Copy txid** for the full
+transaction ID. A mainnet payment also offers **View tx on block explorer** while its original node is selected.
 
 Choose **Edit → Wallet connection → Use local zclassicd wallet** to connect to
 the running zclassicd for your existing wallet. It uses the ZClassic data folder

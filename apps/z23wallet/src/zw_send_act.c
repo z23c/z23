@@ -27,6 +27,7 @@ static const char k_not_connected[] =
 static void say(struct zw_send_out *out, const char *msg, uint32_t ms)
 {
     zw_copy(out->msg, sizeof(out->msg), msg);
+    out->submitted = (struct zw_submitted_tx){0};
     out->msg_set = true;
     out->msg_ms = ms;
 }
@@ -675,6 +676,9 @@ static void announce_sent(struct zw_send *s, const struct zw_send_env *env, stru
     snprintf(msg, sizeof(msg), "Tx submitted, txid %s (Copy txid on the Send page)", el);
     say(out, msg, 0);
     sent_card(s, env->m, txid);
+    zw_copy(out->submitted.txid, sizeof(out->submitted.txid), s->card_txid);
+    zw_copy(out->submitted.chain, sizeof(out->submitted.chain), s->pend.chain);
+    zw_copy(out->submitted.endpoint, sizeof(out->submitted.endpoint), s->pend.endpoint);
     out->refresh = true;
     pend_clear(s);
 }
@@ -809,15 +813,24 @@ bool zw_send_card_explorer(const struct zw_send *s, const struct zw_model *m)
     return s && s->card && s->card_mainnet && zw_mainnet_explorer(m);
 }
 
-static void open_explorer(const struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+bool zw_status_tx_current(const struct zw_model *m)
+{
+    if (!zw_txid_ok(m->submitted.txid) || m->conn != ZW_CONN_ONLINE || !m->have_chain ||
+        strcmp(m->submitted.chain, m->chain.chain) || !m->submitted.endpoint[0]) return false;
+    char endpoint[65];
+    zw_send_endpoint_identity(m, endpoint);
+    return !strcmp(endpoint, m->submitted.endpoint);
+}
+
+void zw_open_tx_explorer(const char *txid, bool mainnet_origin, const struct zw_send_env *env, struct zw_send_out *out)
 {
     char url[160];
-    if (!zw_send_card_explorer(s, env->m)) {
+    if (!mainnet_origin || !zw_mainnet_explorer(env->m)) {
         say(out, "No block explorer is available for this transaction.", 3000);
         return;
     }
-    if (!zw_txid_ok(s->card_txid)) { say(out, "There is no transaction id to look up.", 3000); return; }
-    snprintf(url, sizeof(url), "https://explorer.zcl.zelcore.io/tx/%s", s->card_txid);
+    if (!zw_txid_ok(txid)) { say(out, "There is no transaction id to look up.", 3000); return; }
+    snprintf(url, sizeof(url), "https://explorer.zcl.zelcore.io/tx/%s", txid);
 #if defined(_WIN32)
     wchar_t w[160];
     for (size_t i = 0; i < sizeof(w) / sizeof(w[0]); i++) {
@@ -962,7 +975,7 @@ static bool act_card(struct zw_send *s, const struct zw_send_env *env, const cha
         bool ok = zw_txid_ok(s->card_txid) && gui_clipboard_set_text(env->win, s->card_txid, strlen(s->card_txid));
         say(out, ok ? "Copied to clipboard" : "Couldn't copy. Try again.", 3000);
     } else if (!strcmp(a, "send.card.explorer")) {
-        open_explorer(s, env, out);
+        zw_open_tx_explorer(s->card_txid, s->card && s->card_mainnet, env, out);
     } else if (!strcmp(a, "send.card.close")) {
         s->card = false;
     } else {

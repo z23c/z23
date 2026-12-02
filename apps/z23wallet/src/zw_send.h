@@ -307,6 +307,7 @@ struct zw_send_out {
     bool quit;    /* "Close anyway" in the close warning */
     uint32_t msg_ms; /* 0: the message stays */
     char msg[120];
+    struct zw_submitted_tx submitted;
 };
 /* Mirror the page's fields into the state; true when the page must rebuild. */
 bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env);
@@ -345,6 +346,7 @@ bool zw_send_open_uri(struct zw_send *s, const struct zw_send_env *env);
 bool zw_send_activity_reply(struct zw_send *s, const struct zw_send_env *env);
 uint32_t zw_send_structure_key(const struct zw_send *s);
 bool zw_send_card_explorer(const struct zw_send *s, const struct zw_model *m);
+void zw_open_tx_explorer(const char *txid, bool mainnet_origin, const struct zw_send_env *env, struct zw_send_out *out);
 void zw_send_build(struct gui_tree *t, const struct zw_model *m, const struct zw_send *s);
 /* Test hooks: the plan the page would confirm, and the dialog shown. */
 const struct zw_send_plan *zw_send_form(const struct zw_send *s);

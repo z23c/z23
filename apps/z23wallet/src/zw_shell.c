@@ -119,6 +119,18 @@ static void connection_dialog(struct gui_tree *t, const struct zw_model *m)
     gui_end(t);
 }
 
+static void status_menu(struct gui_tree *t, const struct zw_model *m)
+{
+    gui_dialog(t, "status_menu_pop", "", "menu.close");
+    if (zw_status_tx_current(m)) {
+        gui_menu_item(t, "ms_copy", "Copy txid", "status.copy", true);
+        if (zw_mainnet_explorer(m))
+            gui_menu_item(t, "ms_explorer", "View tx on block explorer", "status.explorer", true);
+    }
+    gui_menu_item(t, "ms_refresh", "Refresh", "status.refresh", true);
+    gui_end(t);
+}
+
 static void menu_popup(struct gui_tree *t, const struct zw_model *m)
 {
     char label[96];
@@ -154,11 +166,7 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
         gui_end(t);
         break;
     case ZW_MENU_TXROW: zw_activity_menu(t, m); break;
-    case ZW_MENU_STATUS:
-        gui_dialog(t, "status_menu_pop", "", "menu.close");
-        gui_menu_item(t, "ms_refresh", "Refresh", "status.refresh", true);
-        gui_end(t);
-        break;
+    case ZW_MENU_STATUS: status_menu(t, m); break;
     default: break;
     }
 }

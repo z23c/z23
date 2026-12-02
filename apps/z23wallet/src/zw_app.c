@@ -136,7 +136,7 @@ static void sync_send_before_render(struct app *a)
 {
     struct zw_send_env benv = send_env(a);
     if (zw_send_bind(a->model.send, &benv)) { /* a payment of unknown outcome through this node */
-        snprintf(a->model.msg, sizeof(a->model.msg), "A payment's outcome is unknown: see the Send page");
+        zw_status_message(&a->model, "A payment's outcome is unknown: see the Send page");
         a->model_dirty = true;
     }
     if (a->screen == ZW_SCREEN_SEND && a->model.send) { /* mirror the fields; derive the page */
@@ -386,7 +386,7 @@ static void watchdog_fired(struct app *a)
 
 static void show_msg(struct app *a, const char *text)
 {
-    snprintf(a->model.msg, sizeof(a->model.msg), "%s", text);
+    zw_status_message(&a->model, text);
     gui_window_timer_set(a->win, T_MSG, MSG_MS, false);
     a->model_dirty = true;
 }
@@ -410,7 +410,9 @@ static void send_apply(struct app *a, const struct zw_send_out *out)
 {
     if (out->dirty) a->model_dirty = true;
     if (out->msg_set) {
-        snprintf(a->model.msg, sizeof(a->model.msg), "%s", out->msg);
+        zw_status_message(&a->model, out->msg);
+        a->model.submitted = out->submitted;
+        if (out->submitted.txid[0] && !zw_status_tx_current(&a->model)) zw_status_message(&a->model, "");
         if (out->msg_ms) gui_window_timer_set(a->win, T_MSG, out->msg_ms, false);
         else gui_window_timer_cancel(a->win, T_MSG); /* the message stays */
         a->model_dirty = true;
@@ -606,15 +608,29 @@ static void open_uri(struct app *a)
     a->launch_uri = NULL;
 }
 
+static void status_action(struct app *a, const char *name)
+{
+    if (a->model.menu != ZW_MENU_STATUS) return;
+    set_menu(a, ZW_MENU_NONE);
+    if (!strcmp(name, "status.refresh")) { refresh_now(a); return; }
+    if (!zw_status_tx_current(&a->model)) return;
+    const struct zw_submitted_tx *tx = &a->model.submitted;
+    if (!strcmp(name, "status.copy")) {
+        copy_text(a, tx->txid, "Transaction id copied to clipboard");
+    } else if (!strcmp(name, "status.explorer")) {
+        struct zw_send_env env = send_env(a);
+        struct zw_send_out out = {0};
+        zw_open_tx_explorer(tx->txid, !strcmp(tx->chain, "main"), &env, &out);
+        send_apply(a, &out);
+    }
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
     if (!strcmp(name, "menu.file")) set_menu(a, ZW_MENU_FILE);
     else if (!strcmp(name, "menu.edit")) set_menu(a, ZW_MENU_EDIT);
     else if (!strcmp(name, "menu.help")) set_menu(a, ZW_MENU_HELP);
-    else if (!strcmp(name, "status.refresh")) {
-        set_menu(a, ZW_MENU_NONE);
-        refresh_now(a);
-    }
+    else if (!strncmp(name, "status.", 7)) status_action(a, name);
     else if (!strcmp(name, "menu.close") || !strcmp(name, "menu.none")) set_menu(a, ZW_MENU_NONE);
     else if (!strcmp(name, "menu.uri")) open_uri(a);
     else if (!strcmp(name, "app.exit")) a->running = false;
@@ -754,7 +770,7 @@ static void on_timer(struct app *a, uint32_t id)
     switch (id) {
     case T_POLL: poll_tick(a); break;
     case T_BLINK: gui_ui_blink(a->ui); break;
-    case T_MSG: a->model.msg[0] = 0; a->model_dirty = true; break;
+    case T_MSG: zw_status_message(&a->model, ""); a->model_dirty = true; break;
     case T_WATCHDOG: watchdog_fired(a); break;
     case T_SHOT:
         write_shot(a, a->o->shot);
