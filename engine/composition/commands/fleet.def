@@ -1135,7 +1135,9 @@ ZCL_COMMAND_READY_COMMAND(
     "direct noise_peer id. A missing or unreadable file, one over 5 MiB, a store quota or "
     "eviction pressure, and package hosting being disabled are each "
     "refused by name. Post root, sha256 and size on the board; the "
-    "receiver runs `fleet bundle fetch`.",
+    "receiver runs `fleet bundle fetch`. Board scope controls who sees the "
+    "READY post. Eligible package swarm peers can fetch a "
+    "publicly serveable bundle by root.",
     0,
     "fleet,bundle,offer,swarm,onion,land,git,share,pointer",
     "zcl.fleet_bundle_offer.input.v1", "zcl.fleet_bundle_offer.v1",
