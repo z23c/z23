@@ -4,15 +4,20 @@
 #include "config/boot_zcode_async_proof.h"
 #include "config/boot_zcode_async_select.h"
 
+#include "base/cleanse.h"
 #include "base/hex.h"
 #include "command/native_command.h"
 #include "config/boot_internal.h"
 #include "config/runtime.h"
 #include "config/boot_zcode_swarm.h"
+#include "config/boot_zcode_swarm_membership.h"
 #include "controllers/strong_params.h"
 #include "kernel/command_registry.h"
 #include "models/build_fabric.h"
 #include "models/build_proof_event.h"
+#include "net/net.h"
+#include "net/netaddr.h"
+#include "net/noise_transport.h"
 #include "platform/time_compat.h"
 #include "rpc/server.h"
 #include "services/build_fabric_async.h"
@@ -640,6 +645,37 @@ static void async_dispatch_record(
              event->peer_id != 0 ? 1 : 0);
 }
 
+static bool async_peer_physics(
+    uint64_t peer_id, void *ctx, struct boot_zcode_peer_physics *out)
+{
+    struct boot_svc_ctx *svc = ctx;
+    struct net_manager *nm = svc && svc->msg_processor
+        ? svc->msg_processor->net_mgr : NULL;
+    if (!nm || !out)
+        return false;
+    memset(out, 0, sizeof(*out));
+    zcl_mutex_lock(&nm->cs_nodes);
+    for (size_t i = 0; i < nm->num_nodes; i++) {
+        struct p2p_node *node = nm->nodes[i];
+        if (!node || boot_zcode_swarm_peer_id(node) != peer_id)
+            continue;
+        out->known = true;
+        out->rtt_us = node->avg_latency_us;
+        out->via_tor = strstr(node->addr_name, ".onion") != NULL ||
+            (node->inbound && net_addr_is_operator_local(&node->addr.svc.addr));
+        struct noise_transport_snapshot snap;
+        zcl_mutex_lock(&node->cs_recv);
+        bool ok = node->transport &&
+                  noise_transport_snapshot(node->transport, &snap);
+        zcl_mutex_unlock(&node->cs_recv);
+        out->noise_established = ok && snap.established;
+        memory_cleanse(&snap, sizeof(snap));
+        break;
+    }
+    zcl_mutex_unlock(&nm->cs_nodes);
+    return out->known;
+}
+
 static void async_dispatch(
     struct boot_svc_ctx *svc, struct vcs_zcode_work_node *work,
     struct node_db *ndb, const struct db_build_proof_event *event,
@@ -671,8 +707,9 @@ static void async_dispatch(
     uint64_t peer = 0;
     struct vcs_zcode_work_capability_v1 capability;
     int64_t selection_started_us = platform_time_monotonic_us();
-    if (!boot_zcode_async_select_peer(work, event, &job, work_kind, now,
-                                      &peer, &capability)) {
+    if (!boot_zcode_async_select_peer_scored(
+            work, event, &job, work_kind, now, async_peer_physics, svc,
+            &peer, &capability)) {
         boot_zcode_async_log_no_peer(work, &job, event->action_id, now);
         return;
     }

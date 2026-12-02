@@ -11299,6 +11299,8 @@ int test_zcode_dev_objects(void)
     failures += test_zd_improve_command();
     failures += test_zd_task_index();
     failures += test_zd_async_no_peer_next();
+    { extern int test_zcode_async_select_cases(void);
+      failures += test_zcode_async_select_cases(); }
     vcs_package_store_set_deferred_sync(zd_prior_store_sync);
     printf("=== zcode_dev_objects: %d failures ===\n", failures);
     return failures;
