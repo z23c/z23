@@ -38,6 +38,7 @@
 #include "net/net.h"
 #include "net/peer_identity.h"
 #include "net/peer_scoring.h"
+#include "net/v2_identity.h"
 #include "support/log_throttle.h"
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
@@ -1042,14 +1043,14 @@ static void boot_zcode_swarm_drop_log(struct log_throttle *t,
                  "%llu)", reason, (unsigned long long)suppressed);
 }
 
-/* Swarm handles of the connected, swarm-eligible peers whose address names
- * `onion` (a v3 name, optional :port). The named peer is registered with the
- * engine on the spot so a fetch can bind to it before the next membership
- * sync. Returns the number written to ids[0..max). */
-size_t boot_zcode_swarm_peers_for_onion(const char *onion, uint64_t *ids,
-                                        size_t max)
+/* Swarm handles of the connected, swarm-eligible peers matching either an
+ * onion address or a Noise static identity fingerprint. Registered with the
+ * engine on the spot so a fetch can bind before the next membership sync. */
+static size_t boot_zcode_swarm_find_peers(const char *onion,
+                                          const uint8_t *noise_fp,
+                                          uint64_t *ids, size_t max)
 {
-    if (!onion || !ids || max == 0 || !s_lock_init)
+    if (!ids || max == 0 || !s_lock_init)
         return 0;
     boot_zcode_swarm_lock();
     struct net_manager *nm = s_svc && s_svc->msg_processor
@@ -1057,12 +1058,41 @@ size_t boot_zcode_swarm_peers_for_onion(const char *onion, uint64_t *ids,
     size_t n = 0;
     if (nm && s_engine && s_work) {
         zcl_mutex_lock(&nm->cs_nodes);
-        n = boot_zcode_swarm_onion_peers(nm, s_engine, s_work, onion, ids,
-                                         max);
+        n = noise_fp
+            ? boot_zcode_swarm_noise_peers(nm, s_engine, s_work, noise_fp,
+                                           ids, max)
+            : boot_zcode_swarm_onion_peers(nm, s_engine, s_work, onion, ids,
+                                           max);
         zcl_mutex_unlock(&nm->cs_nodes);
     }
     zcl_mutex_unlock(&s_lock);
     return n;
+}
+
+size_t boot_zcode_swarm_peers_for_onion(const char *onion, uint64_t *ids,
+                                        size_t max)
+{
+    return onion ? boot_zcode_swarm_find_peers(onion, NULL, ids, max) : 0;
+}
+
+size_t boot_zcode_swarm_peers_for_noise(const uint8_t fingerprint[32],
+                                        uint64_t *ids, size_t max)
+{
+    return fingerprint
+        ? boot_zcode_swarm_find_peers(NULL, fingerprint, ids, max) : 0;
+}
+
+bool boot_zcode_swarm_local_noise_fingerprint(uint8_t out[32])
+{
+    if (!out || !s_lock_init)
+        return false;
+    boot_zcode_swarm_lock();
+    struct net_manager *nm = s_svc && s_svc->msg_processor
+        ? s_svc->msg_processor->net_mgr : NULL;
+    bool ok = nm && nm->noise_enabled &&
+              v2_identity_public_fingerprint(nm->identity_pub, out);
+    zcl_mutex_unlock(&s_lock);
+    return ok;
 }
 
 bool boot_zcode_swarm_frame(struct msg_processor *mp, struct p2p_node *node,

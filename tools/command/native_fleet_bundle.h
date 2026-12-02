@@ -64,6 +64,7 @@ struct zcl_fleet_bundle_fetch_args {
      * a newer offer). Empty: ordinary discovery by ANNOUNCE. */
     const uint64_t *providers;
     size_t provider_count;
+    bool providers_required; /* fail closed (NO_NOISE_PEER) when provider_count == 0 */
     bool continuation; /* observe an existing fetch; do not restart failure */
     bool local_only; /* private RPC: refuse a miss without starting network work */
 };
@@ -81,17 +82,28 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_fetch_step(
  * optional ":port". An IP literal or a clearnet name is false. */
 bool zcl_fleet_bundle_peer_is_onion(const char *peer);
 
-/* What the node's getpeerinfo says about the named onion after a fetch
+/* A direct Noise/TCP intra-fleet peer identifier: "noise:" followed by 64
+ * lowercase hex chars naming the peer's Noise static SHA3-256 fingerprint
+ * (matching getpeerinfo's noise_peer_fingerprint_sha3). Writes the 32-byte
+ * fingerprint when `out` is non-NULL. IP literals and clearnet names are false. */
+bool zcl_fleet_bundle_peer_is_noise(const char *peer, uint8_t out[32]);
+
+/* What the node's getpeerinfo says about the named peer after a fetch
  * timed out. UNKNOWN means the peer list could not be read: never a claim. */
 enum zcl_fleet_bundle_peer_state {
     ZCL_FLEET_PEER_UNKNOWN = 0,
-    ZCL_FLEET_PEER_ABSENT,    /* read; the named onion is not connected */
-    ZCL_FLEET_PEER_CONNECTED, /* read; a connected addr names the onion */
+    ZCL_FLEET_PEER_ABSENT,    /* read; the named peer is not connected */
+    ZCL_FLEET_PEER_CONNECTED, /* read; a connected peer matches */
 };
 
 /* True when a getpeerinfo `addr` names the onion host of `peer` (a ":port"
  * on either side is ignored). False unless `peer` is a v3 onion name. */
 bool zcl_fleet_bundle_addr_is_peer(const char *peer, const char *addr);
+
+/* True when a getpeerinfo `noise_peer_fingerprint_sha3` matches a
+ * `noise:<64hex>` peer identifier. False for non-Noise peers. */
+bool zcl_fleet_bundle_noise_fp_is_peer(const char *peer,
+                                       const char *fingerprint_hex);
 
 /* The FETCH_TIMEOUT message into `out` (cap bytes). peer NULL gives the
  * no-peer text; otherwise the text names the peer by state. False when the

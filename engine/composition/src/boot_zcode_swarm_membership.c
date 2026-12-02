@@ -13,10 +13,12 @@
 #include "vcs/package_swarm_node.h"
 #include "vcs/zcode_work_node.h"
 
+#include "base/cleanse.h"
 #include "core/random.h"
 #include "crypto/common.h"
 #include "net/netaddr.h"
 #include "net/noise_transport.h"
+#include "net/v2_identity.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -202,6 +204,42 @@ size_t boot_zcode_swarm_onion_peers(
     for (size_t i = 0; i < nm->num_nodes && n < max; i++) {
         struct p2p_node *node = nm->nodes[i];
         if (!node || !strstr(node->addr_name, host) ||
+            !boot_zcode_swarm_add_peer(engine, work, node, false))
+            continue;
+        ids[n++] = boot_zcode_swarm_peer_id(node);
+    }
+    return n;
+}
+
+static bool boot_zcode_swarm_node_matches_noise(
+    struct p2p_node *node, const uint8_t fingerprint[32])
+{
+    struct noise_transport_snapshot snap;
+    zcl_mutex_lock(&node->cs_recv);
+    bool ok = node->transport &&
+              noise_transport_snapshot(node->transport, &snap);
+    zcl_mutex_unlock(&node->cs_recv);
+    if (!ok || !snap.established)
+        return false;
+    uint8_t fp[32];
+    bool match = v2_identity_public_fingerprint(snap.remote_static, fp) &&
+                 memcmp(fp, fingerprint, 32) == 0;
+    memory_cleanse(&snap, sizeof(snap));
+    memory_cleanse(fp, sizeof(fp));
+    return match;
+}
+
+size_t boot_zcode_swarm_noise_peers(
+    struct net_manager *nm, struct vcs_swarm_engine *engine,
+    struct vcs_zcode_work_node *work, const uint8_t fingerprint[32],
+    uint64_t *ids, size_t max)
+{
+    if (!nm || !engine || !work || !fingerprint || !ids || max == 0)
+        return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < nm->num_nodes && n < max; i++) {
+        struct p2p_node *node = nm->nodes[i];
+        if (!node || !boot_zcode_swarm_node_matches_noise(node, fingerprint) ||
             !boot_zcode_swarm_add_peer(engine, work, node, false))
             continue;
         ids[n++] = boot_zcode_swarm_peer_id(node);

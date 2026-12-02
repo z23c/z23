@@ -5,7 +5,9 @@
  *          here (tools/command/native_fleet_bundle_command.c). */
 
 #include "config/boot_zcode_dht.h"
+#include "config/boot_zcode_swarm.h"
 
+#include "base/hex.h"
 #include "command/native_command.h"
 #include "command/native_fleet_bundle.h"
 #include "json/json.h"
@@ -61,6 +63,13 @@ static bool bundle_rpc_run(
             const char *onion = tor_integration_get_onion_address();
             if (onion && onion[0])
                 json_push_kv_str(&reply.data, "onion", onion);
+            uint8_t fp[32];
+            if (boot_zcode_swarm_local_noise_fingerprint(fp)) {
+                char noise_peer[71];
+                memcpy(noise_peer, "noise:", 6);
+                zcl_hex_encode(fp, sizeof(fp), noise_peer + 6);
+                json_push_kv_str(&reply.data, "noise_peer", noise_peer);
+            }
         }
         json_push_kv(result, "data", &reply.data);
     } else {

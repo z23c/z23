@@ -176,6 +176,8 @@ void zcl_native_handle_fleet_bundle_offer(
 struct fbc_fetch_in {
     struct zcl_fleet_bundle_fetch_args args;
     const char *peer;
+    bool peer_is_noise;
+    uint8_t peer_noise_fp[32];
     int64_t timeout_s;
     int64_t provider_hint_count;
 };
@@ -237,11 +239,16 @@ static bool fbc_parse_fetch(const struct json_value *input,
         return false;
     }
     in->peer = fbc_str(input, "peer");
-    if (in->peer && !zcl_fleet_bundle_peer_is_onion(in->peer)) {
-        fbc_fail(reply, "BAD_PEER",
-                 "peer must be a v3 <56 chars>.onion name (an IP address or "
-                 "clearnet host is refused)", false, false, FBC_FETCH_CMD);
-        return false;
+    if (in->peer) {
+        in->peer_is_noise =
+            zcl_fleet_bundle_peer_is_noise(in->peer, in->peer_noise_fp);
+        if (!in->peer_is_noise && !zcl_fleet_bundle_peer_is_onion(in->peer)) {
+            fbc_fail(reply, "BAD_PEER",
+                     "peer must be a v3 <56 chars>.onion name or "
+                     "noise:<64 lowercase hex> (IP addresses and clearnet "
+                     "hosts are refused)", false, false, FBC_FETCH_CMD);
+            return false;
+        }
     }
     if (!fbc_parse_timeout(input, in)) {
         fbc_fail(reply, "BAD_TIMEOUT", "timeout_s must be 1 to 1800", false,
@@ -319,9 +326,13 @@ static void fbc_fetch_resident(struct vcs_package_store *store,
      * connected yet: fall back to discovery; the CLI poll retries. */
     uint64_t bound[FBC_BOUND_PEERS_MAX];
     if (in->peer && !in->args.local_only) {
-        in->args.provider_count = boot_zcode_swarm_peers_for_onion(
-            in->peer, bound, FBC_BOUND_PEERS_MAX);
+        in->args.provider_count = in->peer_is_noise
+            ? boot_zcode_swarm_peers_for_noise(
+                  in->peer_noise_fp, bound, FBC_BOUND_PEERS_MAX)
+            : boot_zcode_swarm_peers_for_onion(
+                  in->peer, bound, FBC_BOUND_PEERS_MAX);
         in->args.providers = bound;
+        in->args.providers_required = in->peer_is_noise;
     }
     struct zcl_fleet_bundle_outcome o;
     if (zcl_fleet_bundle_fetch_step(store, vcs_swarm_engine_global(),
@@ -457,9 +468,12 @@ static enum zcl_fleet_bundle_peer_state fbc_probe_peer(const char *peer,
         state = ZCL_FLEET_PEER_ABSENT;
         *count = json_size(arr);
         for (size_t i = 0; i < *count; i++) {
-            const char *addr =
-                json_get_str(json_get(json_at(arr, i), "addr"));
-            if (zcl_fleet_bundle_addr_is_peer(peer, addr)) {
+            const struct json_value *entry = json_at(arr, i);
+            const char *addr = json_get_str(json_get(entry, "addr"));
+            const char *fp = json_get_str(
+                json_get(entry, "noise_peer_fingerprint_sha3"));
+            if (zcl_fleet_bundle_addr_is_peer(peer, addr) ||
+                zcl_fleet_bundle_noise_fp_is_peer(peer, fp)) {
                 state = ZCL_FLEET_PEER_CONNECTED;
                 break;
             }
@@ -629,7 +643,7 @@ static void fbc_fetch(
     if (in.peer) {
         enum fbc_local_result local = fbc_check_local(&in, reply);
         if (local != FBC_LOCAL_MISS) return;
-        if (!fbc_add_peer(in.peer, reply)) return;
+        if (!in.peer_is_noise && !fbc_add_peer(in.peer, reply)) return;
     }
     fbc_fetch_poll(&in, reply);
 }

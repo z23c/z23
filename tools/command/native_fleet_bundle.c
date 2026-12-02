@@ -7,6 +7,7 @@
 #include "command/native_fleet_bundle.h"
 #include "vcs/app_offer.h"
 
+#include "base/hex.h"
 #include "base/safe_alloc.h"
 #include "crypto/sha256.h"
 #include "platform/private_file.h"
@@ -48,6 +49,17 @@ static enum zcl_fleet_bundle_status zfb_refuse(
 bool zcl_fleet_bundle_peer_is_onion(const char *peer)
 {
     return vcs_app_offer_peer_is_onion(peer);
+}
+
+bool zcl_fleet_bundle_peer_is_noise(const char *peer, uint8_t out[32])
+{
+    uint8_t decoded[32];
+    if (!peer || strncmp(peer, "noise:", 6) != 0 || strlen(peer) != 70u ||
+        !zcl_hex_decode_lower(peer + 6, decoded, 32))
+        return false;
+    if (out)
+        memcpy(out, decoded, 32);
+    return true;
 }
 
 static void zfb_sha256(const uint8_t *bytes, size_t len, uint8_t out[32])
@@ -277,6 +289,9 @@ static enum zcl_fleet_bundle_status zfb_start_or_continue(
     const struct zcl_fleet_bundle_fetch_args *args,
     struct zcl_fleet_bundle_outcome *out)
 {
+    if (args->providers_required && args->provider_count == 0u)
+        return zfb_refuse(out, "NO_NOISE_PEER",
+                          "the named Noise peer is not connected", true, false);
     const char *rule = NULL;
     enum vcs_swarm_fetch_result r = args->continuation
         ? vcs_swarm_engine_fetch_continue(engine, args->root, args->day,
@@ -377,6 +392,14 @@ bool zcl_fleet_bundle_addr_is_peer(const char *peer, const char *addr)
     return strstr(addr, host) != NULL;
 }
 
+bool zcl_fleet_bundle_noise_fp_is_peer(const char *peer,
+                                       const char *fingerprint_hex)
+{
+    if (!fingerprint_hex || !zcl_fleet_bundle_peer_is_noise(peer, NULL))
+        return false;
+    return strcmp(peer + 6, fingerprint_hex) == 0;
+}
+
 bool zcl_fleet_bundle_timeout_message(char *out, size_t cap, const char *peer,
                                       enum zcl_fleet_bundle_peer_state state,
                                       const char *root)
@@ -394,9 +417,15 @@ bool zcl_fleet_bundle_timeout_message(char *out, size_t cap, const char *peer,
                      "inspect swarm selection facts", peer, root);
     else if (state == ZCL_FLEET_PEER_ABSENT)
         n = snprintf(out, cap,
-                     "the named peer %s was not connected after timeout_s "
-                     "expired (it may be offline or still dialing over Tor); "
-                     "ask its operator to keep the node up, then retry", peer);
+                     zcl_fleet_bundle_peer_is_noise(peer, NULL)
+                         ? "the named peer %s was not connected after "
+                           "timeout_s expired (it may be offline or not "
+                           "directly connected over Noise); ask its operator "
+                           "to keep the node up, then retry"
+                         : "the named peer %s was not connected after "
+                           "timeout_s expired (it may be offline or still "
+                           "dialing over Tor); ask its operator to keep the "
+                           "node up, then retry", peer);
     else
         n = snprintf(out, cap,
                      "the named peer %s state is unknown: the node's peer "

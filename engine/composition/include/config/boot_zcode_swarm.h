@@ -71,6 +71,17 @@ void boot_zcode_swarm_request_tick(void);
 size_t boot_zcode_swarm_peers_for_onion(const char *onion, uint64_t *ids,
                                         size_t max);
 
+/* Handles of the connected swarm-eligible Noise peers whose authenticated
+ * remote static key hashes to `fingerprint` (v2_identity_public_fingerprint),
+ * registered with the engine so a direct intra-fleet fetch binds without Tor.
+ * 0 when none is connected or hosting is off. */
+size_t boot_zcode_swarm_peers_for_noise(const uint8_t fingerprint[32],
+                                        uint64_t *ids, size_t max);
+
+/* Write this node's local Noise static identity SHA3-256 fingerprint to `out`.
+ * False when Noise is disabled, unwired, or identity is not loaded. */
+bool boot_zcode_swarm_local_noise_fingerprint(uint8_t out[32]);
+
 /* Publish stable message callbacks and peer-link capability before connman
  * starts. This does not open the optional frontend services. */
 void boot_zcode_swarm_wire_network(struct boot_svc_ctx *svc);

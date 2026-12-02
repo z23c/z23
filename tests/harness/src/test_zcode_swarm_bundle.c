@@ -41,6 +41,9 @@
 #define BUNDLE_ROUNDS 96
 #define BUNDLE_ONION \
     "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx.onion"
+#define BUNDLE_NOISE_FP \
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define BUNDLE_NOISE_PEER "noise:" BUNDLE_NOISE_FP
 
 struct bundle_pair {
     struct sw_node seed;
@@ -391,6 +394,29 @@ static int bundle_local_no_store(const struct zcl_command_request *request)
     zcl_command_reply_free(&reply); return failures;
 }
 
+static int bundle_local_bridge_noise(const char *root, const char *sha,
+                                     const char *path)
+{
+    int failures = 0;
+    struct json_value input = {0};
+    json_set_object(&input);
+    json_push_kv_str(&input, "root", root); json_push_kv_str(&input, "sha256", sha);
+    json_push_kv_int(&input, "size", 1); json_push_kv_str(&input, "out", path);
+    json_push_kv_str(&input, "peer", BUNDLE_NOISE_PEER);
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply;
+    bundle_local_mode = 1; bundle_local_calls = bundle_add_calls = 0;
+    zcl_command_reply_init(&reply, "zcl.fleet_bundle_fetch.v1");
+    zcl_native_handle_fleet_bundle_fetch(&request, &reply);
+    SW_CHECK("bundle bridge: direct noise peer skips addnode on local miss",
+        bundle_local_calls == 1 && bundle_add_calls == 0 &&
+        reply.status == ZCL_COMMAND_STATUS_FAILED &&
+        !strcmp(reply.error.code, "NODE_UNAVAILABLE"));
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return failures;
+}
+
 static int bundle_case_local_bridge(void)
 {
     int failures = 0;
@@ -423,6 +449,7 @@ static int bundle_case_local_bridge(void)
         zcl_command_reply_free(&reply);
     }
     failures += bundle_local_no_store(&request);
+    failures += bundle_local_bridge_noise(root, sha, path);
     node_rpc_client_set_test_hook(NULL); json_free(&input);
     bundle_pair_close(&pair);
     return failures;
@@ -816,6 +843,29 @@ static bool bundle_handler_refuses(const char *peer, const char *root_hex,
     return ok;
 }
 
+static int bundle_case_noise_peer_rules(const char *good_root)
+{
+    int failures = 0;
+    uint8_t fp[32] = {0};
+    SW_CHECK("bundle: noise:<64hex> parses exact fingerprint",
+             zcl_fleet_bundle_peer_is_noise(BUNDLE_NOISE_PEER, fp) &&
+             fp[0] == 0x01u && fp[1] == 0x23u && fp[31] == 0xefu);
+    static const char *const bad[] = {
+        NULL, "noise:", "noise:0123", BUNDLE_NOISE_PEER ":8033",
+        "noise:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        "127.0.0.1", "example.com", BUNDLE_ONION
+    };
+    bool rejected = true;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        rejected = rejected && !zcl_fleet_bundle_peer_is_noise(bad[i], NULL);
+    SW_CHECK("bundle: invalid noise peers are rejected", rejected);
+    SW_CHECK("bundle: a malformed noise peer is refused by the handler",
+             bundle_handler_refuses("noise:short", good_root, "BAD_PEER") &&
+             bundle_handler_refuses(BUNDLE_NOISE_PEER ":8033", good_root,
+                                    "BAD_PEER"));
+    return failures;
+}
+
 static int bundle_case_peer_rules(void)
 {
     int failures = 0;
@@ -835,6 +885,7 @@ static int bundle_case_peer_rules(void)
              bundle_handler_refuses("example.com", good_root, "BAD_PEER"));
     SW_CHECK("bundle: a bad root is refused by the handler",
              bundle_handler_refuses(NULL, "zz", "BAD_ROOT"));
+    failures += bundle_case_noise_peer_rules(good_root);
     return failures;
 }
 
@@ -1344,6 +1395,33 @@ static int bundle_case_announce_priority(void)
     return failures;
 }
 
+static int bundle_timeout_messages_noise(const char *root)
+{
+    int failures = 0;
+    char msg[512];
+    SW_CHECK("bundle: noise fingerprint matches getpeerinfo field",
+             zcl_fleet_bundle_noise_fp_is_peer(BUNDLE_NOISE_PEER,
+                                               BUNDLE_NOISE_FP) &&
+             !zcl_fleet_bundle_noise_fp_is_peer(BUNDLE_NOISE_PEER, root) &&
+             !zcl_fleet_bundle_noise_fp_is_peer(BUNDLE_NOISE_PEER, NULL) &&
+             !zcl_fleet_bundle_noise_fp_is_peer(BUNDLE_ONION, BUNDLE_NOISE_FP));
+    SW_CHECK("bundle: absent noise peer names direct Noise, not Tor",
+             zcl_fleet_bundle_timeout_message(msg, sizeof(msg),
+                                              BUNDLE_NOISE_PEER,
+                                              ZCL_FLEET_PEER_ABSENT, root) &&
+             strstr(msg, "not directly connected over Noise") != NULL &&
+             strstr(msg, "dialing over Tor") == NULL);
+    SW_CHECK("bundle: connected noise peer keeps address observation separate",
+             zcl_fleet_bundle_timeout_message(msg, sizeof(msg),
+                                              BUNDLE_NOISE_PEER,
+                                              ZCL_FLEET_PEER_CONNECTED,
+                                              root) &&
+             strstr(msg, "network address was observed") != NULL &&
+             strstr(msg, "did not serve") == NULL &&
+             strstr(msg, BUNDLE_NOISE_PEER) != NULL);
+    return failures;
+}
+
 static int bundle_case_timeout_messages(void)
 {
     int failures = 0;
@@ -1359,6 +1437,7 @@ static int bundle_case_timeout_messages(void)
              !zcl_fleet_bundle_addr_is_peer(BUNDLE_ONION, "10.0.0.5:8033") &&
              !zcl_fleet_bundle_addr_is_peer(BUNDLE_ONION, NULL) &&
              !zcl_fleet_bundle_addr_is_peer("127.0.0.1", "127.0.0.1:8033"));
+    failures += bundle_timeout_messages_noise(root);
     SW_CHECK("bundle: no --peer keeps the timeout message unchanged",
              zcl_fleet_bundle_timeout_message(msg, sizeof(msg), NULL,
                                               ZCL_FLEET_PEER_UNKNOWN, root) &&
@@ -1654,6 +1733,12 @@ static int bundle_case_summary_fits(void)
                                  "then retry") &&
              bundle_summary_fits(ZCL_FLEET_PEER_UNKNOWN, BUNDLE_PEER_MAX_PORT,
                                  "; retry") &&
+             bundle_summary_fits(ZCL_FLEET_PEER_CONNECTED, BUNDLE_NOISE_PEER,
+                                 "inspect swarm selection facts") &&
+             bundle_summary_fits(ZCL_FLEET_PEER_ABSENT, BUNDLE_NOISE_PEER,
+                                 "then retry") &&
+             bundle_summary_fits(ZCL_FLEET_PEER_UNKNOWN, BUNDLE_NOISE_PEER,
+                                 "; retry") &&
              bundle_summary_fits(ZCL_FLEET_PEER_UNKNOWN, NULL,
                                  "--peer=<name>.onion)"));
     return failures;
@@ -1703,6 +1788,7 @@ static int bundle_case_timeout_facts(void)
 }
 
 static int bundle_case_inbound_tor_peers(void);
+static int bundle_case_direct_noise_peers(void);
 
 static bool bundle_exact_frame(struct sw_node *n, uint64_t peer,
                                 const uint8_t root[32])
@@ -1808,6 +1894,7 @@ int t_swarm_bundle_transfer(void)
     failures += bundle_case_local_only();
     failures += bundle_case_local_rpc();
     failures += bundle_case_inbound_tor_peers();
+    failures += bundle_case_direct_noise_peers();
     failures += bundle_case_roundtrip("1 B", "b1", 1u);
     failures += bundle_case_roundtrip("1 MiB + 1 B", "b2",
                                       (size_t)VCS_PACKAGE_CHUNK_BYTES + 1u);
@@ -1835,10 +1922,13 @@ int t_swarm_bundle_transfer(void)
 /* ── inbound Tor peers: one session key per connection ─────────────── */
 
 #include "config/boot_zcode_swarm_membership.h"
+#include "net/fast_sync.h"
 #include "net/net.h"
 #include "net/netaddr.h"
 #include "net/noise_transport.h"
+#include "net/v2_identity.h"
 #include "vcs/package_service.h"
+#include "vcs/zcode_work_node.h"
 
 static struct p2p_node *tor_peer_new(int64_t id, uint16_t port)
 {
@@ -2005,6 +2095,137 @@ static int bundle_case_inbound_tor_peers(void)
     }
     tor_fixture_close(&f);
     sw_free_package(&p);
+    sw_node_close(&n);
+    test_rm_rf_recursive(n.datadir);
+    return failures;
+}
+
+static struct p2p_node *direct_noise_peer_new(int64_t id, uint8_t ip_last,
+                                              uint8_t seed, bool with_noise,
+                                              bool established)
+{
+    struct p2p_node *n = calloc(1, sizeof(*n));
+    if (!n)
+        return NULL;
+    zcl_mutex_init(&n->cs_recv);
+    n->id = id;
+    n->inbound = false;
+    atomic_store(&n->state, PEER_HANDSHAKE_COMPLETE);
+    n->services = NODE_ZCL23;
+    unsigned char lan[4] = { 10, 0, 0, ip_last };
+    net_addr_set_ipv4(&n->addr.svc.addr, lan);
+    n->addr.svc.port = 8033;
+    (void)snprintf(n->addr_name, sizeof(n->addr_name), "10.0.0.%u:8033",
+                   (unsigned)ip_last);
+    if (!with_noise)
+        return n;
+    if (!tor_peer_noise(n, seed)) {
+        zcl_mutex_destroy(&n->cs_recv);
+        free(n);
+        return NULL;
+    }
+    if (!established)
+        n->transport->state = NOISE_KEY_RECV;
+    return n;
+}
+
+static void direct_noise_peer_free(struct p2p_node *n)
+{
+    if (!n)
+        return;
+    noise_transport_free(n->transport);
+    zcl_mutex_destroy(&n->cs_recv);
+    free(n);
+}
+
+static int bundle_direct_noise_missing_refuses(struct sw_node *n)
+{
+    int failures = 0;
+    char out_path[512];
+    (void)snprintf(out_path, sizeof(out_path), "%s/noise-missing.bundle",
+                   n->datadir);
+    uint64_t empty_providers[1] = { 0 };
+    struct zcl_fleet_bundle_fetch_args args;
+    memset(&args, 0, sizeof(args));
+    memset(args.root, 0x7a, sizeof(args.root));
+    memset(args.sha256, 0x5c, sizeof(args.sha256));
+    args.size = 128u;
+    args.out_path = out_path;
+    args.day = 20000;
+    args.now = 1796202500u;
+    args.providers = empty_providers;
+    args.provider_count = 0u;
+    args.providers_required = true;
+    struct zcl_fleet_bundle_outcome o;
+    enum zcl_fleet_bundle_status st =
+        zcl_fleet_bundle_fetch_step(n->store, n->engine, &args, &o);
+    struct vcs_swarm_download_status ds;
+    memset(&ds, 0, sizeof(ds));
+    (void)vcs_swarm_engine_download_status(n->engine, args.root, &ds);
+    SW_CHECK("direct noise: absent Noise peer fails closed without unrestricted fetch",
+             st == ZCL_FLEET_BUNDLE_REFUSED &&
+             strcmp(o.code, "NO_NOISE_PEER") == 0 &&
+             o.retryable && !o.mutated &&
+             ds.state == VCS_SWARM_DL_INACTIVE);
+    args.continuation = true;
+    st = zcl_fleet_bundle_fetch_step(n->store, n->engine, &args, &o);
+    SW_CHECK("direct noise: continuation with absent Noise peer stays fail-closed",
+             st == ZCL_FLEET_BUNDLE_REFUSED &&
+             strcmp(o.code, "NO_NOISE_PEER") == 0 && o.retryable);
+    return failures;
+}
+
+static int bundle_case_direct_noise_peers(void)
+{
+    int failures = 0;
+    struct sw_node n;
+    if (!sw_node_open(&n, "directnoise", sw_score_contributor))
+        return 1;
+    struct vcs_zcode_work_node *work = vcs_zcode_work_node_create();
+    struct p2p_node *pa = direct_noise_peer_new(21, 11, 0x31, true, true);
+    struct p2p_node *pb = direct_noise_peer_new(22, 12, 0x32, true, true);
+    struct p2p_node *pc = direct_noise_peer_new(23, 13, 0x00, false, false);
+    struct p2p_node *pd = direct_noise_peer_new(24, 14, 0x31, true, false);
+    uint8_t static_a[32], static_b[32], fp_a[32], fp_b[32], fp_miss[32];
+    memset(static_a, 0x31, sizeof(static_a));
+    memset(static_b, 0x32, sizeof(static_b));
+    memset(fp_miss, 0x99, sizeof(fp_miss));
+    bool ok = work && pa && pb && pc && pd &&
+              v2_identity_public_fingerprint(static_a, fp_a) &&
+              v2_identity_public_fingerprint(static_b, fp_b);
+    SW_CHECK("direct noise: fixture peers and fingerprints built", ok);
+    if (ok) {
+        struct p2p_node *nodes[4] = { pa, pb, pc, pd };
+        struct net_manager nm;
+        memset(&nm, 0, sizeof(nm));
+        nm.nodes = nodes;
+        nm.num_nodes = 4;
+        uint64_t ids[4] = { 0 };
+        size_t got_a = boot_zcode_swarm_noise_peers(
+            &nm, n.engine, work, fp_a, ids, 4);
+        SW_CHECK("direct noise: binds only established matching Noise peer",
+                 got_a == 1 && ids[0] == boot_zcode_swarm_peer_id(pa) &&
+                 vcs_swarm_engine_peer_known(n.engine, ids[0]) &&
+                 !vcs_swarm_engine_peer_known(n.engine,
+                                              boot_zcode_swarm_peer_id(pb)) &&
+                 !vcs_swarm_engine_peer_known(n.engine,
+                                              boot_zcode_swarm_peer_id(pc)) &&
+                 !vcs_swarm_engine_peer_known(n.engine,
+                                              boot_zcode_swarm_peer_id(pd)));
+        size_t got_b = boot_zcode_swarm_noise_peers(
+            &nm, n.engine, work, fp_b, ids, 4);
+        SW_CHECK("direct noise: binds second peer by its own fingerprint",
+                 got_b == 1 && ids[0] == boot_zcode_swarm_peer_id(pb));
+        SW_CHECK("direct noise: unknown fingerprint binds no peer",
+                 boot_zcode_swarm_noise_peers(&nm, n.engine, work, fp_miss,
+                                              ids, 4) == 0);
+        failures += bundle_direct_noise_missing_refuses(&n);
+    }
+    direct_noise_peer_free(pa);
+    direct_noise_peer_free(pb);
+    direct_noise_peer_free(pc);
+    direct_noise_peer_free(pd);
+    vcs_zcode_work_node_free(work);
     sw_node_close(&n);
     test_rm_rf_recursive(n.datadir);
     return failures;

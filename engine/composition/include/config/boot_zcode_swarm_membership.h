@@ -35,5 +35,12 @@ size_t boot_zcode_swarm_onion_peers(
     struct net_manager *nm, struct vcs_swarm_engine *engine,
     struct vcs_zcode_work_node *work, const char *onion, uint64_t *ids,
     size_t max);
+/* Register and return the swarm handles of the connected Noise peers whose
+ * authenticated remote static key hashes to `fingerprint` (SHA3-256 via
+ * v2_identity_public_fingerprint). Caller holds nm->cs_nodes. */
+size_t boot_zcode_swarm_noise_peers(
+    struct net_manager *nm, struct vcs_swarm_engine *engine,
+    struct vcs_zcode_work_node *work, const uint8_t fingerprint[32],
+    uint64_t *ids, size_t max);
 
 #endif /* ZCL_CONFIG_BOOT_ZCODE_SWARM_MEMBERSHIP_H */

@@ -1130,8 +1130,8 @@ ZCL_COMMAND_READY_COMMAND(
     "Puts one file (1 byte to 5 MiB) into this node's package store as an "
     "unsigned bundle package, pinned and never evicting anything, and "
     "announces it to the swarm peers. Returns the package root, the sha256 "
-    "of the file bytes, the size and, when the node has one, its own onion "
-    "name. A missing or unreadable file, one over 5 MiB, a store quota or "
+    "of the file bytes, the size and, when known, its own onion name and "
+    "direct noise_peer id. A missing or unreadable file, one over 5 MiB, a store quota or "
     "eviction pressure, and package hosting being disabled are each "
     "refused by name. Post root, sha256 and size on the board; the "
     "receiver runs `fleet bundle fetch`.",
@@ -1156,8 +1156,9 @@ ZCL_COMMAND_READY_COMMAND(
     "only on a match with the sha256 named, creates `out` (mode 0600, "
     "never overwriting). A sha256 mismatch writes nothing. out must not "
     "exist; size must be 1 to 5242880 and equal the package's size; an "
-    "optional peer must be a v3 .onion name (an IP address is refused) and "
-    "is added through the node's addnode path. The bytes are never "
+    "optional peer must be a v3 .onion name (added through addnode) or "
+    "noise:<64hex> for a connected Noise peer (IP addresses and clearnet "
+    "hosts are refused). The bytes are never "
     "executed: run `dev land receive --bundle=<out>` next.",
     0,
     "fleet,bundle,fetch,swarm,onion,land,git,sha256,verify",
