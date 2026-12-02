@@ -664,7 +664,16 @@ static bool code_body_resolve(struct codeindex *ci, const char *name,
                               struct zcl_command_reply *reply)
 {
     bool found = false;
-    (void)codeindex_symbol(ci, name, s, &found);
+    if (strchr(name, ':')) {
+        (void)codeindex_symbol_by_id(ci, name, s, &found);
+        char canonical[400];
+        if (found &&
+            (codeindex_symbol_record_id(s, canonical, sizeof(canonical)) < 0 ||
+             strcmp(canonical, name) != 0))
+            found = false;
+    } else {
+        (void)codeindex_symbol(ci, name, s, &found);
+    }
     if (!found) {
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "SYMBOL_NOT_FOUND",

@@ -750,6 +750,41 @@ static int test_code_body_small_function(void)
     return failures;
 }
 
+static int test_code_body_stable_id(const char *id, const char *name,
+                                     const char *path)
+{
+    int failures = 0;
+    TEST("code_body: stable id selects the qualified function definition") {
+        struct zcl_command_reply reply;
+        code_body_run(id, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "name")), name);
+        ASSERT_STR_EQ(json_get_str(json_get(&reply.data, "file")), path);
+        const char *text = json_get_str(json_get(&reply.data, "text"));
+        ASSERT(text && strstr(text, name));
+        ASSERT(!json_get_bool(json_get(&reply.data, "truncated")));
+        ASSERT(strlen(text) <= 16384);
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_code_body_stable_refusal(const char *id, const char *code)
+{
+    int failures = 0;
+    TEST("code_body: invalid or nonfunction stable id refuses without source") {
+        struct zcl_command_reply reply;
+        code_body_run(id, &reply);
+        ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+        ASSERT_STR_EQ(reply.error.code, code);
+        ASSERT(json_get(&reply.data, "text") == NULL);
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_code_body_unknown_name(void)
 {
     int failures = 0;
@@ -777,7 +812,8 @@ static int test_code_body_long_function_truncates(void)
         /* The mainnet chain parameter table: about 430 lines of data
          * initialisation, so it stays past the cap (the script interpreter
          * that used to serve here was split under the complexity cap). */
-        code_body_run("init_main_params", &reply);
+        code_body_run("fn:static:core/chainparams/src/chainparams.c:init_main_params",
+                      &reply);
 
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
         ASSERT(json_get_bool(json_get(&reply.data, "truncated")));
@@ -1050,6 +1086,19 @@ int test_code_capsule(void)
 {
     int failures = 0;
     failures += test_code_body_small_function();
+    failures += test_code_body_stable_id(
+        "fn:static:tools/command/native_code_structure.c:code_limit", "code_limit",
+        "tools/command/native_code_structure.c");
+    failures += test_code_body_stable_id(
+        "fn:static:engine/modules/storage/src/wallet_projection.c:ensure_schema",
+        "ensure_schema", "engine/modules/storage/src/wallet_projection.c");
+    failures += test_code_body_stable_refusal(
+        "fn:static:tools/command/native_code_structure.c:zz_no_such_symbol",
+        "SYMBOL_NOT_FOUND");
+    failures += test_code_body_stable_refusal("fn:static:malformed", "SYMBOL_NOT_FOUND");
+    failures += test_code_body_stable_refusal(
+        "fn:static:tools/mcp/mcp_serve.c:zcl_mcp_serve_main", "SYMBOL_NOT_FOUND");
+    failures += test_code_body_stable_refusal("macro:CODE_BODY_TEXT_MAX", "NOT_A_FUNCTION");
     failures += test_code_body_unknown_name();
     failures += test_code_body_long_function_truncates();
     failures += test_code_capsule_golden_symbol();
