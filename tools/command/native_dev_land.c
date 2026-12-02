@@ -3699,6 +3699,25 @@ static bool dl_submit_live_duplicate(const struct dl_dirs *d,
     return false;
 }
 
+static void dl_submit_claim_diagnostic(struct zcl_command_reply *reply,
+                                       const char *stage)
+{
+    if (!strcmp(reply->error.code, "CLAIM_OWNER_CONFLICT")) {
+        (void)snprintf(reply->error.next_action, sizeof(reply->error.next_action),
+            "For your own guarded claim, release it with the same exclusive_owner before submit; "
+            "otherwise coordinate with the claim holder.");
+        return;
+    }
+    if (strcmp(reply->error.code, "CLAIM_OVERLAP")) return;
+    for (size_t i = 0; i < reply->data.num_children; ++i) {
+        if (!strcmp(reply->data.keys[i], "failure_facts") &&
+            reply->data.children[i].type == JSON_OBJ) {
+            (void)json_push_kv_str(&reply->data.children[i], "claim_check_stage", stage);
+            return;
+        }
+    }
+}
+
 /* Finish admission under the same lock that loaded rows. Owns rows and lock
  * on every path so duplicate retries cannot race sequence assignment. */
 static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
@@ -3719,6 +3738,7 @@ static void dl_submit_loaded(const struct dl_dirs *d, struct dl_row *r,
         return;
     }
     if (!zcl_submit_claim_check(claim, reply)) {
+        dl_submit_claim_diagnostic(reply, "enqueue_locked");
         free(rows);
         dl_unlock(lock);
         zcl_submit_claim_free(claim);
@@ -4361,6 +4381,7 @@ static bool dl_submit_claim_early(struct dl_submission *s,
         zcl_command_reply_free(&checked);
         return true;
     }
+    dl_submit_claim_diagnostic(&checked, "before_prechecks");
     if (dl_submit_prelookup(&s->dirs, s->root, s->full, s->qpath,
                             sizeof(s->qpath), reply)) {
         zcl_command_reply_free(&checked);

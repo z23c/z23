@@ -22,7 +22,7 @@ void zcl_native_dev_land_submit_received(const struct zcl_command_request *,
                                          struct zcl_command_reply *);
 
 /* Use the real claim command against the isolated repository ledger. */
-static bool dlx_claim_fixture(const char *owner, const char *file)
+static bool dlx_claim_fixture_guarded(const char *owner, const char *file, const char *guard)
 {
     struct json_value input, files, item;
     struct zcl_command_request request = {0};
@@ -33,7 +33,8 @@ static bool dlx_claim_fixture(const char *owner, const char *file)
     bool ok = json_push_back(&files, &item) &&
               json_push_kv_str(&input, "cwd", owner) &&
               json_push_kv_str(&input, "story", "foreign-fixture") &&
-              json_push_kv(&input, "files", &files);
+              json_push_kv(&input, "files", &files) &&
+              (!guard || json_push_kv_str(&input, "exclusive_owner", guard));
     request.input = &input;
     request.spec = zcl_command_registry_find(zcl_command_catalog(), "dev.agent.claim", NULL);
     zcl_command_reply_init(&reply, "zcl.agent_claim.v1");
@@ -41,6 +42,38 @@ static bool dlx_claim_fixture(const char *owner, const char *file)
     else ok = false;
     ok = ok && reply.status == ZCL_COMMAND_STATUS_PASSED;
     zcl_command_reply_free(&reply); json_free(&item); json_free(&files); json_free(&input);
+    return ok;
+}
+
+static bool dlx_claim_fixture(const char *owner, const char *file)
+{
+    return dlx_claim_fixture_guarded(owner, file, NULL);
+}
+
+static bool dlx_claim_stage(const struct dlx_call *c, const char *stage)
+{
+    const struct zcl_command_spec *leaf = zcl_command_registry_find(
+        zcl_command_catalog(), "dev.land.submit", NULL);
+    if (!leaf) return false;
+    struct zcl_command_spec spec = *leaf;
+    spec.handler = dlx_captured_handler;
+    /* The legacy fixture carries action=submit without a leaf spec. Only
+     * render its captured reply here; do not redispatch that legacy input. */
+    struct json_value input = {0}; json_set_object(&input);
+    char wire[8192]; enum zcl_command_exit code;
+    g_dlx_captured_reply = &c->reply;
+    size_t length = zcl_command_registry_execute_json(zcl_command_catalog(),
+        &spec, NULL, &input, false, spec.path, NULL, 0, 0, NULL,
+        wire, sizeof(wire), &code);
+    g_dlx_captured_reply = NULL;
+    json_free(&input);
+    struct json_value body = {0};
+    bool ok = length && json_read(&body, wire, length);
+    const struct json_value *facts = json_get(json_get(&body, "error"), "facts");
+    const char *value = json_get_str(json_get(facts, "claim_check_stage"));
+    ok = ok && value && !strcmp(value, stage) &&
+        json_size(json_get(facts, "conflicts")) > 0;
+    json_free(&body);
     return ok;
 }
 
@@ -72,7 +105,8 @@ static bool dlx_claim_refused(const struct dlx_call *c, const struct dlx_rig *ri
                               const char *foreign)
 {
     return !dlx_ok(c) && strcmp(dlx_err_code(c), "CLAIM_OVERLAP") == 0 &&
-           dlx_claim_metadata(c, foreign) && !dlx_pc_ran(rig, "check-core-seal");
+           dlx_claim_metadata(c, foreign) && dlx_claim_stage(c, "before_prechecks") &&
+           !dlx_pc_ran(rig, "check-core-seal");
 }
 
 static bool dlx_claim_case_setup(struct dlx_rig *rig, unsigned mode, char *foreign,
@@ -153,11 +187,30 @@ static int dlx_claim_controls_test(void)
     return failures;
 }
 
+static bool dlx_claim_own_guard_hint(void)
+{
+    struct dlx_rig rig = {0}; struct dlx_call c;
+    bool ok = dlx_pc_rig(&rig, "land_claim_own_guard", true, "check-core-seal\n");
+    if (ok) ok = dlx_claim_fixture_guarded(rig.clone, "change.txt",
+        "0123456789abcdef0123456789abcdef");
+    if (ok) {
+        dlx_pc_submit(&c, &rig, NULL, "own guarded claim");
+        ok = dlx_run(&c) && !dlx_ok(&c) && !strcmp(dlx_err_code(&c), "CLAIM_OWNER_CONFLICT") &&
+            strstr(c.reply.error.next_action, "same exclusive_owner before submit") &&
+            !json_get(&c.reply.data, "failure_facts") && !dlx_pc_ran(&rig, "check-core-seal");
+        dlx_end(&c);
+        ok = ok && dlx_queue_empty();
+    }
+    zcl_dev_land_precheck_test_force(false); dlx_restore();
+    return ok;
+}
+
 static int dlx_claim_overlap_test(void)
 {
     int failures = 0;
     TEST("land: live foreign claim refuses before precheck and queue") {
         ASSERT(dlx_claim_submit_case(0));
+        ASSERT(dlx_claim_own_guard_hint());
         PASS();
     } _test_next:;
     return failures;
@@ -298,7 +351,7 @@ static bool dlx_claim_during_precheck(void)
         dlx_pc_submit(&c, &rig, NULL, "late claim");
         ok = dlx_run(&c) && !dlx_ok(&c) &&
              strcmp(dlx_err_code(&c), "CLAIM_OVERLAP") == 0 &&
-             dlx_claim_metadata(&c, foreign);
+             dlx_claim_metadata(&c, foreign) && dlx_claim_stage(&c, "enqueue_locked");
         dlx_end(&c);
         bool worker_ok = dlx_claim_late_wait(worker);
         ok = worker_ok && ok && dlx_file_exists(marker) && dlx_queue_empty();
