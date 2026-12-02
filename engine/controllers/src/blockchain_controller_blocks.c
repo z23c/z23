@@ -318,6 +318,7 @@ static void rpc_index_display_header(const struct block_index *bi,
     header->nTime = bi->nTime;
     header->nBits = bi->nBits;
     header->hashMerkleRoot = block_index_merkle_root(bi);
+    header->hashFinalSaplingRoot = bi->hashFinalSaplingRoot;
     header->nNonce = block_index_nonce(bi);
     if (bi->pprev && bi->pprev->phashBlock)
         header->hashPrevBlock = *bi->pprev->phashBlock;
@@ -344,6 +345,8 @@ static void block_header_to_json(const struct block_index *bi,
     json_push_kv_int(result, "version", header->nVersion);
     uint256_get_hex(&header->hashMerkleRoot, hex);
     json_push_kv_str(result, "merkleroot", hex);
+    uint256_get_hex(&header->hashFinalSaplingRoot, hex);
+    json_push_kv_str(result, "finalsaplingroot", hex);
     json_push_kv_int(result, "time", (int64_t)header->nTime);
     uint256_get_hex(&header->nNonce, hex);
     json_push_kv_str(result, "nonce", hex);

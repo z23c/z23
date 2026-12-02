@@ -181,6 +181,8 @@ static bool bf_body(struct ballot_fixture *f)
         return false;
     transaction_compute_hash(&b->vtx[0]);
     b->header.hashMerkleRoot = b->vtx[0].hash;
+    b->header.hashFinalSaplingRoot.data[0] = 0x13;
+    b->header.hashFinalSaplingRoot.data[31] = 0xa2;
     block_header_get_hash(&b->header, &f->hash[1]);
     f->hash[2].data[0] = 19;
     f->hash[3].data[0] = 20;
@@ -203,6 +205,7 @@ static bool bf_index(struct ballot_fixture *f)
                 &f->hash[h]))
             return false;
     }
+    f->index[1].hashFinalSaplingRoot = f->block.header.hashFinalSaplingRoot;
     block_index_disk_pos_store(&f->index[1], f->pos.nFile, f->pos.nPos);
     block_index_status_fetch_or(&f->index[1], BLOCK_HAVE_DATA);
     return true;
@@ -433,6 +436,11 @@ static bool bf_membership_rpc(struct ballot_fixture *f, const char *method,
     json_set_str(&arg, hex);
     bool ok = json_push_back(&params, &arg) &&
               rpc_table_execute(&f->table, method, &params, &result);
+    const char *root = json_get_str(json_get(&result, "finalsaplingroot"));
+    const char *want_root = uint256_eq(hash, &f->hash[1])
+        ? "a200000000000000000000000000000000000000000000000000000000000013"
+        : "a200000000000000000000000000000000000000000000000000000000000014";
+    ok = ok && !strcmp(root, want_root);
     const struct json_value *count = json_get(&result, "confirmations");
     const struct json_value *next_value = json_get(&result, "nextblockhash");
     ok = ok && count && count->type == JSON_INT && json_get_int(count) == confirmations;
@@ -460,6 +468,7 @@ static bool bf_membership_cases(struct ballot_fixture *f)
      * f->index[1], not the side block. Both bodies are locally readable. */
     struct block side = f->block;
     side.header.nTime++;
+    side.header.hashFinalSaplingRoot.data[0] = 0x14;
     struct uint256 side_hash;
     block_header_get_hash(&side.header, &side_hash);
     struct disk_block_pos pos;
@@ -471,6 +480,7 @@ static bool bf_membership_cases(struct ballot_fixture *f)
     block_index_init(&f->side_index);
     f->side_index.nHeight = 1;
     f->side_index.hashBlock = side_hash;
+    f->side_index.hashFinalSaplingRoot = side.header.hashFinalSaplingRoot;
     f->side_index.phashBlock = &f->side_index.hashBlock;
     f->side_index.pprev = &f->index[0];
     block_index_disk_pos_store(&f->side_index, pos.nFile, pos.nPos);
