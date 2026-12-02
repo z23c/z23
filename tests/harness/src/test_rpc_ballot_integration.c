@@ -455,8 +455,7 @@ static bool bf_membership_rpc(struct ballot_fixture *f, const char *method,
     return ok;
 }
 
-static bool bf_block_transactions(struct ballot_fixture *f, const struct uint256 *hash,
-                                  int confirmations)
+static bool bf_block_transactions(struct ballot_fixture *f, const struct uint256 *hash)
 {
     char block_hex[65], tx_hex[65];
     uint256_get_hex(hash, block_hex);
@@ -473,10 +472,8 @@ static bool bf_block_transactions(struct ballot_fixture *f, const struct uint256
         const struct json_value *tx = json_at(rows, 0);
         ok = ok && json_size(rows) == 1 && tx;
         if (ok && verbosity == 2) {
-            const struct json_value *count = json_get(tx, "confirmations");
-            ok = tx->type == JSON_OBJ && count && count->type == JSON_INT &&
-                 json_get_int(count) == confirmations &&
-                 !strcmp(json_get_str(json_get(tx, "blockhash")), block_hex) &&
+            ok = tx->type == JSON_OBJ && !json_get(tx, "confirmations") &&
+                 !json_get(tx, "blockhash") &&
                  json_size(json_get(tx, "vin")) == 1 && json_size(json_get(tx, "vout")) == 1;
             tx = json_get(tx, "txid");
         }
@@ -492,7 +489,7 @@ static bool bf_membership_pair(struct ballot_fixture *f, const struct uint256 *h
 {
     return bf_membership_rpc(f, "getblockheader", hash, confirmations, NULL) &&
            bf_membership_rpc(f, "getblock", hash, confirmations, successor) &&
-           bf_block_transactions(f, hash, confirmations);
+           bf_block_transactions(f, hash);
 }
 
 static bool bf_membership_cases(struct ballot_fixture *f)

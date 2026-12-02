@@ -21,8 +21,6 @@ void rpc_rawtx_set_connman(struct connman *cm);
 
 void register_rawtransaction_rpc_commands(struct rpc_table *t);
 
-bool rpc_render_located_tx(const struct transaction *tx, const struct uint256 *hash,
-                           const struct uint256 *block, int64_t confirmations,
-                           int verbose, struct json_value *result);
+bool rpc_render_block_tx(const struct transaction *tx, struct json_value *result);
 
 #endif

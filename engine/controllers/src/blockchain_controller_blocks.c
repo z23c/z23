@@ -512,20 +512,19 @@ static bool rpc_getblock_genesis_fallback(struct block *block,
     return rpc_getblock_genesis_decode(block, wire, len);
 }
 
-static bool rpc_getblock_push_transactions(const struct block *block, const struct uint256 *hash,
+static bool rpc_getblock_push_transactions(const struct block *block,
                                            bool details, struct json_value *result)
 {
     struct json_value txids;
     json_init(&txids);
     json_set_array(&txids);
     bool ok = true;
-    int64_t confirmations = json_get_int(json_get(result, "confirmations"));
     for (size_t i = 0; ok && i < block->num_vtx; i++) {
         const struct transaction *tx = &block->vtx[i];
         struct json_value item;
         json_init(&item);
         if (details) {
-            ok = rpc_render_located_tx(tx, &tx->hash, hash, confirmations, 1, &item);
+            ok = rpc_render_block_tx(tx, &item);
         } else {
             char txid[65];
             uint256_get_hex(&tx->hash, txid);
@@ -617,7 +616,7 @@ static bool rpc_getblock_verbose_body(const struct block_index *bi, const struct
 
     json_push_kv_int(result, "size", (int64_t)size);
     json_push_kv_int(result, "tx_count", (int64_t)block->num_vtx);
-    if (!rpc_getblock_push_transactions(block, bi->phashBlock, details, result)) {
+    if (!rpc_getblock_push_transactions(block, details, result)) {
         json_set_str(result, "Block transaction rendering failed");
         LOG_FAIL("blockchain", "getblock: could not render transactions for %s", hash_str);
     }

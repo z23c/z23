@@ -175,6 +175,7 @@ static bool lookup_fields(const char *hex, const struct v6_wire_view *view,
                           struct json_value *result)
 {
     if (render_wire(hex, view, result) != V6_RPC_OK) return false;
+    if (!block) return true; /* Nested getblock entries omit lookup metadata. */
     if (!uint256_is_null(block)) {
         char hash[65];
         uint256_get_hex(block, hash);
