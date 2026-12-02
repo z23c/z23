@@ -446,6 +446,7 @@ ZCL_WINDOWS_ACCEPTANCE_directory_compat_SOURCES := \
 	platform/modules/base/src/safe_alloc.c
 ZCL_WINDOWS_ACCEPTANCE_directory_transaction_SOURCES := \
 	platform/modules/platform/tests/directory_transaction_windows_acceptance.c \
+	platform/modules/platform/src/directory_path_pin.c \
 	platform/modules/platform/src/directory_transaction.c \
 	platform/modules/platform/src/private_directory.c \
 	platform/modules/platform/src/private_acl_internal.c \

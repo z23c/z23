@@ -1803,6 +1803,7 @@ ZCL_CAPABILITY_SYMBOL("CommandLineToArgvW", CAP_HARMLESS, "Parses caller-owned t
 ZCL_CAPABILITY_SYMBOL("ConnectNamedPipe", CAP_HARMLESS,
     "Local IPC twin of pipe; it cannot move data off-box.")
 ZCL_CAPABILITY_SYMBOL("ConvertSidToStringSidW", CAP_HARMLESS, "Identity formatting.")
+ZCL_CAPABILITY_SYMBOL("ConvertStringSidToSidW", CAP_HARMLESS, "Parses a SID value in memory.")
 ZCL_CAPABILITY_SYMBOL("ConvertStringSecurityDescriptorToSecurityDescriptorW", CAP_HARMLESS,
     "Parses a descriptor into caller-owned memory.")
 ZCL_CAPABILITY_SYMBOL("CreateBitmap", CAP_HARMLESS, "Local presentation object.")
@@ -1843,6 +1844,7 @@ ZCL_CAPABILITY_SYMBOL("EnumDisplayDevicesW", CAP_HARMLESS, "Local display invent
 ZCL_CAPABILITY_SYMBOL("EnumDisplayMonitors", CAP_HARMLESS, "Local display inventory.")
 ZCL_CAPABILITY_SYMBOL("EnumDisplaySettingsA", CAP_HARMLESS, "Local display inventory.")
 ZCL_CAPABILITY_SYMBOL("EnumDisplaySettingsW", CAP_HARMLESS, "Local display inventory.")
+ZCL_CAPABILITY_SYMBOL("IsWellKnownSid", CAP_HARMLESS, "Compares a SID with a well-known identity.")
 ZCL_CAPABILITY_SYMBOL("EqualSid", CAP_HARMLESS, "Compares identity values.")
 ZCL_CAPABILITY_SYMBOL("FindClose", CAP_HARMLESS,
     "Releases a search handle; FindFirst carries filesystem reach.")

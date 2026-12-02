@@ -61,6 +61,19 @@ bool platform_directory_transaction_empty_except(
 enum platform_directory_result platform_directory_transaction_open_child(
     struct platform_directory_transaction *parent, const char *leaf,
     bool create, struct platform_directory_transaction *child);
+#if defined(_WIN32)
+/* Pin a canonical drive path across config reading and startup. Initialize pin
+ * to zero and child with platform_directory_transaction_init. All directory
+ * opens are non-inheritable. A successful first child lookup fixes the leaf
+ * until close. A missing child can be created in a later call. */
+struct platform_directory_path_pin { void *state; };
+bool platform_directory_path_pin_parent(const char *canonical_parent,
+                                        struct platform_directory_path_pin *pin);
+enum platform_directory_result platform_directory_path_pin_child(
+    struct platform_directory_path_pin *pin, const char *leaf, bool create,
+    struct platform_directory_transaction *child);
+void platform_directory_path_pin_close(struct platform_directory_path_pin *pin);
+#endif
 /* Bootstrap one private child beneath an existing canonical owner-controlled
  * parent (POSIX: current uid, no group/other write bits; 0755 is allowed).
  * Never chmod the parent or an existing child. create=false does no writes

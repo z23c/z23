@@ -12,6 +12,8 @@
 #endif
 #include <windows.h>
 #include <winioctl.h>
+#include <sddl.h>
+#include <aclapi.h>
 
 static int fail(const char *phase)
 {
@@ -715,6 +717,143 @@ static bool fixture_compose_root_paths(struct directory_fixture *f)
                                f->root, sizeof(f->root), NULL, NULL) > 0;
 }
 
+static bool fixture_public_parent_refused(const wchar_t *wide, const char *name)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;FA;;;WD)", SDDL_REVISION_1, &sd, NULL)) return false;
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+    bool created = CreateDirectoryW(wide, &sa) != 0;
+    LocalFree(sd);
+    if (!created) return false;
+    struct platform_directory_path_pin pin = {0};
+    bool refused = !platform_directory_path_pin_parent(name, &pin);
+    platform_directory_path_pin_close(&pin);
+    return RemoveDirectoryW(wide) && refused;
+}
+
+static bool move_is_blocked(const wchar_t *from, const wchar_t *to)
+{
+    if (MoveFileW(from, to)) {
+        fprintf(stderr, "unexpectedly moved %ls\n", from);
+        (void)MoveFileW(to, from);
+        return false;
+    }
+    return GetLastError() == ERROR_SHARING_VIOLATION;
+}
+
+static bool fixture_pin_child_paths(const wchar_t *root)
+{
+    wchar_t sub[MAX_PATH], moved[MAX_PATH];
+    char parent[MAX_PATH * 3];
+    if (swprintf(sub, MAX_PATH, L"%ls\\profile", root) <= 0 ||
+        swprintf(moved, MAX_PATH, L"%ls-moved", root) <= 0 ||
+        !WideCharToMultiByte(CP_UTF8, 0, root, -1, parent, sizeof(parent), NULL, NULL))
+        return false;
+    struct platform_directory_path_pin pin = {0};
+    struct platform_directory_transaction dir;
+    platform_directory_transaction_init(&dir);
+    bool ok = platform_directory_path_pin_parent(parent, &pin) &&
+        platform_directory_path_pin_child(&pin, "profile", false, &dir) == PLATFORM_DIRECTORY_MISSING &&
+        GetFileAttributesW(sub) == INVALID_FILE_ATTRIBUTES &&
+        move_is_blocked(root, moved) &&
+        platform_directory_path_pin_child(&pin, "profile", true, &dir) == PLATFORM_DIRECTORY_OK;
+    platform_directory_transaction_close(&dir);
+    if (ok)
+        ok = move_is_blocked(sub, moved) &&
+             platform_directory_path_pin_child(&pin, "profile", false, &dir) == PLATFORM_DIRECTORY_OK;
+    platform_directory_transaction_close(&dir);
+    platform_directory_path_pin_close(&pin);
+    return ok && MoveFileW(sub, moved) && RemoveDirectoryW(moved);
+}
+
+static bool fixture_default_parent(const wchar_t *home, const wchar_t *root)
+{
+    char parent[MAX_PATH * 3], leaf[PLATFORM_DIRECTORY_CHILD_LEAF_MAX + 1u];
+    const wchar_t *base = wcsrchr(root, L'\\');
+    if (!base || !WideCharToMultiByte(CP_UTF8, 0, home, -1, parent, sizeof(parent), NULL, NULL) ||
+        !WideCharToMultiByte(CP_UTF8, 0, base + 1, -1, leaf, sizeof(leaf), NULL, NULL))
+        return false;
+    struct platform_directory_path_pin pin = {0};
+    struct platform_directory_transaction child;
+    platform_directory_transaction_init(&child);
+    bool ok = platform_directory_path_pin_parent(parent, &pin) &&
+              platform_directory_path_pin_child(&pin, leaf, false, &child) == PLATFORM_DIRECTORY_OK;
+    platform_directory_transaction_close(&child);
+    platform_directory_path_pin_close(&pin);
+    return ok;
+}
+static bool fixture_allow_delete_child(wchar_t *path)
+{
+    BYTE world[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(world);
+    PACL old = NULL, updated = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    if (!CreateWellKnownSid(WinWorldSid, NULL, world, &size) ||
+        GetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            NULL, NULL, &old, NULL, &sd) != ERROR_SUCCESS) return false;
+    EXPLICIT_ACCESSW access = {0};
+    access.grfAccessPermissions = FILE_DELETE_CHILD;
+    access.grfAccessMode = GRANT_ACCESS;
+    BuildTrusteeWithSidW(&access.Trustee, world);
+    bool ok = SetEntriesInAclW(1, &access, old, &updated) == ERROR_SUCCESS &&
+        SetNamedSecurityInfoW(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              NULL, NULL, updated, NULL) == ERROR_SUCCESS;
+    if (updated) LocalFree(updated);
+    LocalFree(sd);
+    return ok;
+}
+
+static bool fixture_ancestor_delete_refused(wchar_t *root)
+{
+    wchar_t parent[MAX_PATH], missing[MAX_PATH];
+    char utf8[MAX_PATH * 3];
+    if (swprintf(parent, MAX_PATH, L"%ls\\parent", root) <= 0 ||
+        swprintf(missing, MAX_PATH, L"%ls\\missing", parent) <= 0 ||
+        !WideCharToMultiByte(CP_UTF8, 0, parent, -1, utf8, sizeof(utf8), NULL, NULL) ||
+        !platform_private_directory_create(utf8)) return false;
+    struct platform_directory_path_pin pin = {0};
+    bool ok = platform_directory_path_pin_parent(utf8, &pin);
+    platform_directory_path_pin_close(&pin);
+    ok = ok && fixture_allow_delete_child(root) &&
+         !platform_directory_path_pin_parent(utf8, &pin) &&
+         GetFileAttributesW(missing) == INVALID_FILE_ATTRIBUTES &&
+         GetLastError() == ERROR_FILE_NOT_FOUND;
+    platform_directory_path_pin_close(&pin);
+    return RemoveDirectoryW(parent) && ok;
+}
+static bool fixture_pin_refusals(const wchar_t *root, const wchar_t *home)
+{
+    wchar_t entry[MAX_PATH] = {0};
+    char name[MAX_PATH * 3];
+    bool ok =
+        swprintf(entry, MAX_PATH, L"%ls\\fixture", root) > 0 &&
+        WideCharToMultiByte(CP_UTF8, 0, entry, -1, name, sizeof(name), NULL, NULL) &&
+        fixture_public_parent_refused(entry, name) &&
+        CreateDirectoryW(entry, NULL) && fixture_make_junction(entry, home);
+    struct platform_directory_path_pin pin = {0};
+    if (ok) ok = !platform_directory_path_pin_parent(name, &pin);
+    platform_directory_path_pin_close(&pin);
+    if (entry[0]) RemoveDirectoryW(entry);
+    return ok;
+}
+
+static bool fixture_path_pins(struct directory_fixture *f)
+{
+    f->phase = "qualified parent and retained path pins";
+    wchar_t home[MAX_PATH], root[MAX_PATH];
+    char name[MAX_PATH * 3];
+    DWORD count = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    if (!count || count >= MAX_PATH ||
+        swprintf(root, MAX_PATH, L"%ls\\z23-path-pin-%lu-%llu", home,
+                 (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64()) <= 0 ||
+        !WideCharToMultiByte(CP_UTF8, 0, root, -1, name, sizeof(name), NULL, NULL) ||
+        !platform_private_directory_create(name)) return false;
+    bool ok = fixture_default_parent(home, root) && fixture_pin_child_paths(root) &&
+        fixture_pin_refusals(root, home) && fixture_ancestor_delete_refused(root);
+    return RemoveDirectoryW(root) && ok;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--lock-child") == 0)
@@ -750,6 +889,7 @@ int main(int argc, char **argv)
         fixture_empty_except,
         fixture_empty_except_directory,
         fixture_retained_scan,
+        fixture_path_pins,
         fixture_exact_io,
         fixture_nested,
         fixture_locking,
