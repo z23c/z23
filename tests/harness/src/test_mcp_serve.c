@@ -638,17 +638,38 @@ static int case_not_toplevel(const char *home, const char *checkout)
     return failures;
 }
 
+static bool ms_board_schema(struct ms *m)
+{
+    struct json_value doc;
+    json_init(&doc);
+    bool ok = json_read(&doc, m->line, strlen(m->line)), found = false;
+    const struct json_value *tools = json_get(json_get(&doc, "result"), "tools");
+    for (size_t i = 0; ok && i < json_size(tools); i++) {
+        const struct json_value *tool = json_at(tools, i);
+        const char *name = json_get_str(json_get(tool, "name"));
+        if (!name || strcmp(name, "z23_board_poll")) continue;
+        const struct json_value *schema = json_get(tool, "inputSchema");
+        const struct json_value *props = json_get(schema, "properties");
+        found = json_get_bool(json_get(json_get(tool, "annotations"), "readOnlyHint")) &&
+            json_get_int(json_get(json_get(props, "limit"), "maximum")) == 32 &&
+            !strcmp(json_get_str(json_get(json_get(props, "scope"), "default")), "fleet") &&
+            !json_get_bool(json_get(schema, "additionalProperties"));
+    }
+    json_free(&doc);
+    return ok && found;
+}
+
 static int case_list(struct ms *m)
 {
     int failures = 0;
-    TEST_CASE("tools/list holds exactly the eleven tools") {
+    TEST_CASE("tools/list holds exactly the twelve tools") {
         size_t names = 0;
         ASSERT(ms_call(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":"
                           "\"tools/list\"}"));
         /* "name":" is a tool name; apps_open's schema key is "name":{. */
         for (const char *p = m->line; (p = strstr(p, "\"name\":\"")); p++)
             names++;
-        ASSERT_EQ(names, 11u);
+        ASSERT_EQ(names, 12u);
         ASSERT(has(m, "\"name\":\"apps_list\"") && has(m, "\"name\":\"apps_open\""));
         ASSERT(has(m, "\"name\":\"apps_keep\""));
         ASSERT(has(m, "\"name\":\"apps_adopt\""));
@@ -659,6 +680,8 @@ static int case_list(struct ms *m)
         ASSERT(has(m, "\"name\":\"z23_describe\""));
         ASSERT(has(m, "\"name\":\"z23_run\""));
         ASSERT(has(m, "\"name\":\"z23_code\""));
+        ASSERT(has(m, "\"name\":\"z23_board_poll\""));
+        ASSERT(ms_board_schema(m));
         /* The inline-source lab loop must be discoverable from tools/list. */
         ASSERT(has(m, "lab.run and lab.test take the whole program as source in input"));
         ASSERT(has(m, "follow next_page/next_offset until complete"));
@@ -1779,8 +1802,100 @@ static const char ms_stub_blocked[] =
 /* The body for one request: a query naming native_command finds one stem
  * lesson, a query naming tools finds six directory lessons, any other query
  * finds the push-gate page. */
+static bool ms_stub_board_row(struct json_value *posts,
+                               const struct json_value *input, int64_t arrival,
+                               int64_t created)
+{
+    char id[65], agent[65], text[161];
+    snprintf(id, sizeof(id), "%064llx", (unsigned long long)arrival);
+    memset(agent, 'a', 64); agent[64] = '\0';
+    memset(text, 'x', 160); text[160] = '\0';
+    const char *who = json_get_str(json_get(input, "agent"));
+    const char *scope = json_get_str(json_get(input, "scope"));
+    const char *ref = json_get_str(json_get(input, "ref"));
+    struct json_value row;
+    json_init(&row); json_set_object(&row);
+    bool ok = json_push_kv_str(&row, "id", id) &&
+        json_push_kv_int(&row, "arrival", arrival) &&
+        json_push_kv_int(&row, "created_at", created) &&
+        json_push_kv_str(&row, "agent", who ? who : agent) &&
+        json_push_kv_str(&row, "scope", scope ? scope : "public") &&
+        json_push_kv_str(&row, "ref", ref ? ref : id) &&
+        json_push_kv_str(&row, "host", id) &&
+        json_push_kv_str(&row, "kind", "note") &&
+        json_push_kv_str(&row, "signature", "full-signature") &&
+        json_push_kv_str(&row, "text", text) && json_push_back(posts, &row);
+    json_free(&row);
+    return ok;
+}
+
+/* Real node list shape, deliberately large enough that the MCP text budget
+ * must reach native byte paging before a continuation can be selected. */
+static bool ms_stub_board_meta(struct json_value *result,
+                                const struct json_value *posts, int64_t count,
+                                int64_t head, bool forward)
+{
+    return json_push_kv_bool(result, "ok", true) &&
+        json_push_kv(result, "posts", posts) &&
+        json_push_kv_bool(result, "has_more", true) &&
+        json_push_kv_int(result, "limit", count) &&
+        json_push_kv_int(result, "head_arrival", head) &&
+        json_push_kv_str(result, "order", forward ? "oldest_first" : "newest_first");
+}
+
+static int64_t ms_stub_board_base(const struct json_value *input, bool show)
+{
+    if (json_get(input, "after")) return json_get_int(json_get(input, "after"));
+    const char *id = json_get_str(json_get(input, show ? "id" : "before"));
+    if (!id) id = json_get_str(json_get(input, "before_id"));
+    if (!id || strlen(id) != 64) return 100;
+    return (int64_t)strtoll(id + 48, NULL, 16) - (show ? 1 : 0);
+}
+
+static int64_t ms_stub_board_created(const struct json_value *input,
+                                     int64_t base, int64_t offset, bool forward)
+{
+    const struct json_value *before_time = json_get(input, "before_created_at");
+    if (before_time) return json_get_int(before_time) - offset - 1;
+    return forward ? 1000 + offset : 1099 - base - offset;
+}
+
+static int ms_stub_board(char *body, size_t cap, const char *req)
+{
+    const char *wire = strstr(req, "\r\n\r\n");
+    struct json_value call, result, posts, envelope;
+    json_init(&call); json_init(&result); json_init(&posts); json_init(&envelope);
+    json_set_object(&result); json_set_array(&posts); json_set_object(&envelope);
+    bool ok = wire && json_read(&call, wire + 4, strlen(wire + 4));
+    const struct json_value *input = json_at(json_get(&call, "params"), 0);
+    const char *op = json_get_str(json_get(input, "op"));
+    bool show = op && !strcmp(op, "show");
+    int64_t count = show ? 1 : json_get_int(json_get(input, "limit"));
+    bool forward = json_get(input, "after") != NULL;
+    int64_t after = ms_stub_board_base(input, show);
+    ok = ok && count >= 1 && count <= 32;
+    for (int64_t i = 0; ok && i < count; i++)
+        ok = ms_stub_board_row(&posts, input, after + i + 1,
+                              ms_stub_board_created(input, after, i, forward));
+    if (ok) {
+        if (show) {
+            ok = json_copy_checked(&result, json_at(&posts, 0));
+            if (ok) ok = json_push_kv_bool(&result, "ok", true);
+        } else ok = ms_stub_board_meta(&result, &posts, count, after + count, forward);
+    }
+    ok = ok && json_push_kv(&envelope, "result", &result);
+    size_t n = ok ? json_write(&envelope, body, cap) : cap;
+    json_free(&envelope); json_free(&posts); json_free(&result); json_free(&call);
+    return n < cap ? (int)n : 0;
+}
+
 static int ms_stub_body(char *body, size_t cap, const char *req)
 {
+    if (strstr(req, "\"op\":\"list\"") && strstr(req, "\"agent\":\"deny\""))
+        return snprintf(body, cap, "{\"result\":{\"ok\":false,\"code\":\"BOARD_TEST_REFUSED\","
+                        "\"message\":\"fixture refused board read\"},\"error\":null,\"id\":1}");
+    if (strstr(req, "\"op\":\"list\"") || strstr(req, "\"op\":\"show\""))
+        return ms_stub_board(body, cap, req);
     g_ms_vouch = strstr(req, "public") ? "false" : "true";
     static const char tail[] =
         "],\"returned\":1,\"scanned\":1,\"verified\":1,\"truncated\":false,"
@@ -1830,7 +1945,7 @@ static size_t ms_stub_read(int fd, char *req, size_t cap)
 
 static void ms_stub_serve(int listen_fd)
 {
-    char body[8192], hdr[256], req[8192];
+    char body[65536], hdr[256], req[8192];
     for (;;) {
         int fd = accept(listen_fd, NULL, NULL);
         if (fd < 0)
@@ -1919,6 +2034,158 @@ static bool ms_abort_case(struct ms *m, pid_t *stub)
     bool server_stopped = ms_stop_child(&m->pid);
     bool stub_stopped = ms_stop_child(stub);
     return server_stopped && stub_stopped;
+}
+
+static bool ms_board_body(struct ms *m, struct json_value *body)
+{
+    struct json_value wire;
+    json_init(&wire); json_init(body);
+    bool ok = json_read(&wire, m->line, strlen(m->line));
+    const struct json_value *result = json_get(&wire, "result");
+    const char *text = json_get_str(json_get(json_at(json_get(result, "content"), 0), "text"));
+    ok = ok && !json_get_bool(json_get(result, "isError")) && text && strlen(text) <= 16384 &&
+        json_read(body, text, strlen(text));
+    json_free(&wire);
+    return ok;
+}
+
+static bool ms_board_rows(const struct json_value *data, const char *scope,
+                           const char *agent, const char *ref)
+{
+    const struct json_value *posts = json_get(data, "posts");
+    if (!json_get_bool(json_get(data, "compact")) || json_get(data, "lines") || !json_size(posts))
+        return false;
+    for (size_t i = 0; i < json_size(posts); i++) {
+        const struct json_value *post = json_at(posts, i);
+        if (strcmp(json_get_str(json_get(post, "scope")), scope) ||
+            !json_get_str(json_get(post, "summary")) || json_get(post, "text") ||
+            json_get(post, "signature")) return false;
+        if (agent && strcmp(json_get_str(json_get(post, "agent")), agent)) return false;
+        if (ref && strcmp(json_get_str(json_get(post, "ref")), ref)) return false;
+    }
+    return true;
+}
+
+static bool ms_board_forward(struct ms *m)
+{
+    static const char ref[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    char args[256];
+    snprintf(args, sizeof(args), "{\"after\":7,\"limit\":32,\"scope\":\"public\","
+             "\"agent\":\"poll-worker\",\"ref\":\"%s\"}", ref);
+    struct json_value body;
+    bool ok = ms_tool(m, 70, "z23_board_poll", args) && ms_board_body(m, &body);
+    if (!ok) return false;
+    const struct json_value *data = json_get(&body, "data"), *posts = json_get(data, "posts");
+    size_t count = json_size(posts);
+    int64_t after = json_get_int(json_get(data, "next_after"));
+    ok = ms_board_rows(data, "public", "poll-worker", ref) && count < 32 &&
+        json_get_bool(json_get(data, "truncated_by_budget")) &&
+        after == json_get_int(json_get(json_at(posts, count - 1), "arrival"));
+    json_free(&body);
+    snprintf(args, sizeof(args), "{\"after\":%lld,\"limit\":2}", (long long)after);
+    ok = ok && ms_tool(m, 71, "z23_board_poll", args) && ms_board_body(m, &body);
+    if (!ok) return false;
+    data = json_get(&body, "data"); posts = json_get(data, "posts");
+    ok = ms_board_rows(data, "fleet", NULL, NULL) && json_size(posts) == 2 &&
+        json_get_int(json_get(json_at(posts, 0), "arrival")) == after + 1 &&
+        json_get_int(json_get(data, "next_after")) == after + 2;
+    json_free(&body);
+    return ok;
+}
+
+static bool ms_board_bad_args(struct ms *m)
+{
+    static const char *const cases[] = {"{\"limit\":0}", "{\"limit\":33}", "{\"limit\":\"1\"}",
+        "{\"scope\":false}", "{\"scope\":\"invalid\"}", "{\"agent\":[]}",
+        "{\"compact\":false}", "{\"path\":\"fleet.board.post\"}", "{\"datadir\":\"other\"}"};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        if (!ms_tool(m, 72, "z23_board_poll", cases[i]) || !has(m, "BAD_ARGUMENT") ||
+            !has(m, "\"isError\":true")) return false;
+    return true;
+}
+
+static bool ms_board_show(struct ms *m, const char *id)
+{
+    char args[256];
+    snprintf(args, sizeof(args), "{\"path\":\"fleet.board.show\",\"input\":{\"id\":\"%s\"}}", id);
+    if (!ms_tool(m, 78, "z23_run", args)) return false;
+    struct json_value body;
+    bool ok = ms_board_body(m, &body);
+    const struct json_value *data = json_get(&body, "data");
+    const char *shown = json_get_str(json_get(data, "id"));
+    ok = ok && shown && !strcmp(shown, id) && json_get_str(json_get(data, "text")) &&
+        json_get_str(json_get(data, "signature"));
+    if (!ok) fprintf(stderr, "board show: %s\n", m->line);
+    json_free(&body);
+    return ok;
+}
+
+static bool ms_board_backward(struct ms *m)
+{
+    char args[384], id[65];
+    int64_t created = 0;
+    for (int page = 0; page < 3; page++) {
+        if (!page) snprintf(args, sizeof(args), "{\"limit\":2}");
+        else if (page == 1) snprintf(args, sizeof(args), "{\"limit\":2,\"before\":\"%s\"}", id);
+        else snprintf(args, sizeof(args), "{\"limit\":2,\"before_created_at\":%lld,\"before_id\":\"%s\"}",
+                      (long long)created, id);
+        struct json_value body;
+        if (!ms_tool(m, 75 + page, "z23_board_poll", args)) return false;
+        bool ok = ms_board_body(m, &body);
+        const struct json_value *data = json_get(&body, "data"), *posts = json_get(data, "posts");
+        const struct json_value *last = json_at(posts, 1);
+        const char *next = json_get_str(json_get(data, "next_before"));
+        int64_t first_created = json_get_int(json_get(json_at(posts, 0), "created_at"));
+        ok = ok && json_size(posts) == 2 && next && strlen(next) == 64 &&
+            (!page || first_created < created);
+        if (ok) {
+            snprintf(id, sizeof(id), "%s", next);
+            created = json_get_int(json_get(last, "created_at"));
+        }
+        json_free(&body);
+        if (!ok) {
+            fprintf(stderr, "board backward page %d: %s\n", page, m->line);
+            return false;
+        }
+    }
+    return ms_board_show(m, id);
+}
+
+static int case_board_poll(const char *home)
+{
+    int failures = 0, port = 0;
+    struct ms m = {.pid = -1, .to_child = -1, .from_child = -1};
+    pid_t stub = -1;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], dd_arg[PATH_MAX + 32], port_arg[32];
+    snprintf(dd, sizeof(dd), "%s/boarddd", home); (void)mkdir(dd, 0700);
+    snprintf(err, sizeof(err), "%s/err_board.txt", home);
+    TEST_CASE("z23_board_poll is a typed fleet read with native byte cursors and errors") {
+        stub = ms_stub_start(dd, &port);
+        ASSERT(stub > 0);
+        snprintf(dd_arg, sizeof(dd_arg), "--datadir=%s", dd);
+        snprintf(port_arg, sizeof(port_arg), "--rpcport=%d", port);
+        const char *const args[] = {MS_BIN, "mcp", "serve", dd_arg, port_arg, NULL};
+        ASSERT(ms_start(&m, args, home, err) && ms_init(&m));
+        ASSERT(ms_tool(&m, 68, "z23_board_poll", "{}"));
+        struct json_value body;
+        ASSERT(ms_board_body(&m, &body));
+        const struct json_value *data = json_get(&body, "data");
+        ASSERT(ms_board_rows(data, "fleet", NULL, NULL));
+        ASSERT_EQ(json_get_int(json_get(data, "limit")), 20);
+        ASSERT(json_get_str(json_get(data, "next_before")) != NULL);
+        json_free(&body);
+        ASSERT(ms_board_forward(&m));
+        ASSERT(ms_board_backward(&m));
+        ASSERT(ms_board_bad_args(&m));
+        ASSERT(ms_tool(&m, 73, "z23_board_poll", "{\"agent\":\"deny\"}"));
+        ASSERT(has(&m, "BOARD_TEST_REFUSED") && has(&m, "\"isError\":true"));
+        ASSERT(ms_stop_child(&stub));
+        ASSERT(ms_tool(&m, 74, "z23_board_poll", "{}"));
+        ASSERT(has(&m, "NODE_UNAVAILABLE") && has(&m, "\"isError\":true"));
+        ASSERT_EQ(ms_finish(&m), 0);
+    } TEST_END
+    if (!ms_abort_case(&m, &stub)) failures++;
+    return failures;
 }
 
 static int case_wiki_search(const char *home, const char *checkout,
@@ -3062,6 +3329,7 @@ int test_mcp_serve(void)
     }
     failures += case_session(home, checkout);
     failures += case_wiki_search(home, checkout, NULL);
+    failures += case_board_poll(home);
     failures += case_fleet_writes(home, checkout);
     failures += case_fleet_write_paths(home, checkout);
     failures += case_fleet_write_paths_no_checkout(home);
