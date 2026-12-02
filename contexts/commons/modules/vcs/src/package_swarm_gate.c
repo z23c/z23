@@ -208,6 +208,15 @@ static bool announce_retry_due(const struct vcs_swarm_engine *engine,
            announce_tick - previous >= VCS_SWARM_ANNOUNCE_RETRY_TICKS;
 }
 
+bool vcs_swarm_announce_root_due(const struct vcs_swarm_engine *engine,
+                                 const struct swarm_peer *peer,
+                                 const uint8_t root[32], bool retries)
+{
+    int announced = peer_announced_index(peer, root);
+    return announced < 0 || announce_retry_due(
+        engine, peer, announced, retries, engine->ticked ? engine->last_tick : 0);
+}
+
 static bool announce_queue(struct vcs_swarm_engine *engine, uint64_t peer,
                            const struct vcs_package_store_summary *summary)
 {

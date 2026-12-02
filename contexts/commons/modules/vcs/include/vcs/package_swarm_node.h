@@ -199,6 +199,13 @@ size_t vcs_swarm_engine_peer_ids(struct vcs_swarm_engine *engine,
 size_t vcs_swarm_engine_announce_to(struct vcs_swarm_engine *engine,
                                     uint64_t peer);
 
+/* Queue only this complete, publicly serveable root to registered peers,
+ * irrespective of catalog rank. Uses the existing per-peer dedupe and send
+ * budget and retry interval for already announced roots. Returns
+ * frames queued for this root, not delivery or remote possession evidence. */
+size_t vcs_swarm_engine_announce_root(struct vcs_swarm_engine *engine,
+                                      const uint8_t root[32]);
+
 /* Dual-signed verified-byte receipts sit beside the frozen v1 swarm
  * wire. The engine records the dominant verified transfer with a peer;
  * the caller supplies real secp256k1 identities (not transport

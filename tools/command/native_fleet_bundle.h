@@ -40,7 +40,7 @@ struct zcl_fleet_bundle_outcome {
     uint8_t root[32];
     uint8_t sha256[32];
     uint64_t size;
-    size_t announced;        /* offer: ANNOUNCE frames queued */
+    size_t announced;        /* offer: frames queued for this root; not delivery */
     uint32_t present_chunks; /* fetch PENDING: progress */
     uint32_t total_chunks;
 };

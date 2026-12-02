@@ -49,16 +49,16 @@ bool vcs_swarm_rebuild_have(struct vcs_swarm_engine *engine,
     return true;
 }
 
-/* Queue ANNOUNCE of `root` to every known peer that has not already
- * received it. Caller holds engine->lock. Silent when the root is not
+/* Queue ANNOUNCE of `root` to known peers, optionally retrying due sends.
+ * Caller holds engine->lock. Silent when the root is not
  * public-serveable or is not a complete tracked package. */
-static void announce_completed_root(struct vcs_swarm_engine *engine,
-                                    const uint8_t root[32])
+static size_t announce_completed_root(struct vcs_swarm_engine *engine,
+                                      const uint8_t root[32], bool retries)
 {
     if (!engine->store)
-        return;
+        return 0;
     if (!vcs_swarm_public_serveable(engine, root, NULL))
-        return;
+        return 0;
 
     struct vcs_package_store_summary summaries[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     size_t n = vcs_package_store_list_summaries(
@@ -90,7 +90,7 @@ static void announce_completed_root(struct vcs_swarm_engine *engine,
             free(wire);
             LOG_WARN(SWARM_COMPLETE_LOG,
                      "complete announce skipped: manifest unreadable");
-            return;
+            return 0;
         }
         struct vcs_package_manifest parsed;
         bool ok = vcs_package_manifest_parse(wire, wire_len, &parsed);
@@ -98,7 +98,7 @@ static void announce_completed_root(struct vcs_swarm_engine *engine,
             free(wire);
             LOG_WARN(SWARM_COMPLETE_LOG,
                      "complete announce skipped: manifest unparseable");
-            return;
+            return 0;
         }
         body.manifest_bytes = (uint32_t)wire_len;
         body.file_count = (uint32_t)parsed.count;
@@ -119,11 +119,12 @@ static void announce_completed_root(struct vcs_swarm_engine *engine,
     struct vcs_package_store_summary shelf[VCS_SWARM_MAX_LOCAL_ANNOUNCES];
     size_t shelf_n = vcs_package_store_list_announce_summaries(
         engine->store, shelf, VCS_SWARM_MAX_LOCAL_ANNOUNCES);
+    size_t queued = 0;
     for (size_t i = 0; i < VCS_SWARM_MAX_PEERS; i++) {
         struct swarm_peer *peer = &engine->peers[i];
         if (!peer->used)
             continue;
-        if (vcs_swarm_peer_was_announced(peer, root))
+        if (!vcs_swarm_announce_root_due(engine, peer, root, retries))
             continue;
         int keep = vcs_swarm_announce_plan(engine, peer, root, shelf,
                                            shelf_n);
@@ -133,7 +134,19 @@ static void announce_completed_root(struct vcs_swarm_engine *engine,
             break;
         vcs_swarm_announce_commit(peer, keep, root);
         peer->announced_tick[keep] = engine->ticked ? engine->last_tick : 0;
+        queued++;
     }
+    return queued;
+}
+
+size_t vcs_swarm_engine_announce_root(struct vcs_swarm_engine *engine,
+                                      const uint8_t root[32])
+{
+    if (!engine || !root) return 0;
+    pthread_mutex_lock(&engine->lock);
+    size_t queued = announce_completed_root(engine, root, true);
+    pthread_mutex_unlock(&engine->lock);
+    return queued;
 }
 
 void vcs_swarm_complete_download(struct vcs_swarm_engine *engine,
@@ -142,7 +155,7 @@ void vcs_swarm_complete_download(struct vcs_swarm_engine *engine,
     vcs_swarm_cancel_outstanding(engine, dl);
     dl->state = VCS_SWARM_DL_COMPLETE;
     vcs_swarm_record_delete_dl(engine, dl);
-    announce_completed_root(engine, dl->root);
+    (void)announce_completed_root(engine, dl->root, false);
 }
 
 static enum vcs_swarm_fetch_result provider_input_result(

@@ -171,7 +171,7 @@ enum zcl_fleet_bundle_status zcl_fleet_bundle_offer(
                           "the bundle is stored but the pins pool has no "
                           "room to keep it from eviction", true, true);
     if (engine)
-        out->announced = vcs_blob_announce_via(engine);
+        out->announced = vcs_swarm_engine_announce_root(engine, out->root);
     out->status = ZCL_FLEET_BUNDLE_DONE;
     return ZCL_FLEET_BUNDLE_DONE;
 }

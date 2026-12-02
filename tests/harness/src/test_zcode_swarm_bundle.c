@@ -1463,9 +1463,99 @@ static int bundle_case_timeout_facts(void)
 
 static int bundle_case_inbound_tor_peers(void);
 
+static bool bundle_exact_frame(struct sw_node *n, uint64_t peer,
+                                const uint8_t root[32])
+{
+    uint8_t wire[VCS_SWARM_OUTBOUND_FRAME_MAX];
+    uint64_t target = 0;
+    size_t len = 0;
+    struct vcs_package_swarm_message msg;
+    return vcs_swarm_engine_next_outbound(n->engine, peer, &target, wire, &len) &&
+           target == peer && vcs_package_swarm_parse(wire, len, &msg) &&
+           msg.type == VCS_PACKAGE_SWARM_ANNOUNCE &&
+           memcmp(msg.body.announce.package_root, root, 32) == 0 &&
+           !vcs_swarm_engine_next_outbound(n->engine, peer, &target, wire, &len);
+}
+
+static int bundle_exact_retry(struct sw_node n, const char *path,
+                               const uint8_t root[32]);
+
+static int bundle_case_exact_offer_count(void)
+{
+    int failures = 0;
+    struct sw_node n;
+    if (!sw_node_open(&n, "bundleexactoffer", sw_score_contributor)) return 1;
+    char path[1200];
+    bundle_make_path(path, sizeof(path), &n, "exact.bundle");
+    const uint8_t bytes[] = {0x17, 0x92, 0x51};
+    struct zcl_fleet_bundle_outcome o = {0};
+    bool ready = bundle_write_file(path, bytes, sizeof(bytes)) &&
+        zcl_fleet_bundle_offer(n.store, n.engine, path, &o) == ZCL_FLEET_BUNDLE_DONE;
+    SW_CHECK("exact offer: no peers still stores and pins with zero queued", ready &&
+             o.announced == 0);
+    uint8_t root[32];
+    memcpy(root, o.root, sizeof(root));
+    for (size_t i = 0; ready && i < 70; i++) {
+        uint8_t other[] = {0x83, (uint8_t)i}, other_root[32];
+        ready = vcs_bundle_put_to_no_evict(n.store, other, sizeof(other), other_root) ==
+                    VCS_BUNDLE_OK &&
+                vcs_package_store_pin(n.store, other_root, true) == VCS_PACKAGE_STORE_OK;
+    }
+    uint8_t key[33];
+    sw_key(101, key);
+    ready = ready && vcs_swarm_engine_peer_add(n.engine, 101, key);
+    sw_key(102, key);
+    ready = ready && vcs_swarm_engine_peer_add(n.engine, 102, key);
+    SW_CHECK("exact offer: old pin below 70 unrelated pins queues only its root per peer",
+             ready && zcl_fleet_bundle_offer(n.store, n.engine, path, &o) ==
+                 ZCL_FLEET_BUNDLE_DONE && o.announced == 2 &&
+             bundle_exact_frame(&n, 101, root) && bundle_exact_frame(&n, 102, root));
+    SW_CHECK("exact offer: immediate repeat does not count deduplicated frames",
+             zcl_fleet_bundle_offer(n.store, n.engine, path, &o) ==
+                 ZCL_FLEET_BUNDLE_DONE && o.announced == 0);
+    failures += bundle_exact_retry(n, path, root);
+    sw_node_close(&n);
+    test_rm_rf_recursive(n.datadir);
+    return failures;
+}
+
+static int bundle_exact_retry(struct sw_node n, const char *path,
+                               const uint8_t root[32])
+{
+    int failures = 0;
+    struct zcl_fleet_bundle_outcome o;
+    uint8_t key[33];
+    sw_key(103, key);
+    SW_CHECK("exact offer: a fresh peer alone contributes one queued frame",
+             vcs_swarm_engine_peer_add(n.engine, 103, key) &&
+             zcl_fleet_bundle_offer(n.store, n.engine, path, &o) ==
+                 ZCL_FLEET_BUNDLE_DONE && o.announced == 1 &&
+             bundle_exact_frame(&n, 103, root));
+    vcs_swarm_engine_peer_drop(n.engine, 101);
+    vcs_swarm_engine_peer_drop(n.engine, 102);
+    vcs_swarm_engine_tick(n.engine, SW_DAY, VCS_SWARM_ANNOUNCE_RETRY_TICKS - 1u);
+    SW_CHECK("exact offer: a lost frame is not retried before its interval",
+             zcl_fleet_bundle_offer(n.store, n.engine, path, &o) ==
+                 ZCL_FLEET_BUNDLE_DONE && o.announced == 0);
+    vcs_swarm_engine_tick(n.engine, SW_DAY, VCS_SWARM_ANNOUNCE_RETRY_TICKS);
+    SW_CHECK("exact offer: due re-offer retries the out-of-shelf root once",
+             zcl_fleet_bundle_offer(n.store, n.engine, path, &o) ==
+                 ZCL_FLEET_BUNDLE_DONE && o.announced == 1 &&
+             bundle_exact_frame(&n, 103, root));
+    SW_CHECK("exact offer: original and retry consume the shared send budget",
+             vcs_swarm_engine_announce_to(n.engine, 103) ==
+                 VCS_SWARM_MAX_LOCAL_ANNOUNCES - 2u);
+    vcs_swarm_engine_tick(n.engine, SW_DAY, 2u * VCS_SWARM_ANNOUNCE_RETRY_TICKS);
+    SW_CHECK("exact offer: a due retry cannot bypass the full send budget",
+             zcl_fleet_bundle_offer(n.store, n.engine, path, &o) ==
+                 ZCL_FLEET_BUNDLE_DONE && o.announced == 0);
+    return failures;
+}
+
 int t_swarm_bundle_transfer(void)
 {
     int failures = 0;
+    failures += bundle_case_exact_offer_count();
     failures += bundle_case_terminal_continuation();
     failures += bundle_case_delayed_provider();
     failures += bundle_case_command_poll();

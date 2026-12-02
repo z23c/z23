@@ -207,6 +207,9 @@ int vcs_swarm_announce_plan(struct vcs_swarm_engine *engine,
                             size_t shelf_n);
 void vcs_swarm_announce_commit(struct swarm_peer *peer, int slot,
                                const uint8_t root[32]);
+bool vcs_swarm_announce_root_due(const struct vcs_swarm_engine *engine,
+                                 const struct swarm_peer *peer,
+                                 const uint8_t root[32], bool retries);
 
 /* Log one rate-limited drop reason. `fmt` must not end in a period. */
 #define SWARM_DROP(why, fmt, ...)                                           \
