@@ -58,8 +58,68 @@ static bool ztc_verifier_name(const char **name_out)
 
 static bool ztc_show_input_rejected(const struct zcl_command_request *request)
 {
-    return request->input && request->input->type == JSON_OBJ &&
-           request->input->num_children != 0;
+    return request->input && (request->input->type != JSON_OBJ ||
+                              request->input->num_children != 0);
+}
+
+static bool ztc_supplied_capsule(const struct json_value *input,
+                                 struct vcs_toolchain_capsule_v1 *capsule,
+                                 uint8_t root[32])
+{
+    static const char *const fields[] = {
+        "compiler_driver_sha3", "compiler_backend_sha3", "assembler_sha3",
+        "sysroot_sha3", "target_probes_sha3", "abi_files_sha3", "link_files_sha3",
+        "target", "expected_target"
+    };
+    uint8_t *digests[] = {
+        capsule->compiler_driver_sha3, capsule->compiler_backend_sha3,
+        capsule->assembler_sha3, capsule->sysroot_sha3,
+        capsule->target_probes_sha3, capsule->abi_files_sha3, capsule->link_files_sha3
+    };
+    if (!input || input->type != JSON_OBJ || input->num_children != 9)
+        return false;
+    for (size_t i = 0; i < input->num_children; ++i) {
+        /* Exactly nine children and all nine distinct names present also
+         * rules out duplicates, without a second key traversal. */
+        const struct json_value *value = json_get(input, fields[i]);
+        if (!value || value->type != JSON_STR) return false;
+        if (i < 7 && !zcl_hex_decode_lower(json_get_str(value), digests[i], 32))
+            return false;
+    }
+    const char *target = json_get_str(json_get(input, "target"));
+    if (strlen(target) >= sizeof(capsule->target)) return false;
+    memcpy(capsule->target, target, strlen(target) + 1);
+    return vcs_toolchain_capsule_v1_observed_root(
+        capsule, json_get_str(json_get(input, "expected_target")), root);
+}
+
+static void ztc_observe_supplied(const struct zcl_command_request *request,
+                                  struct zcl_command_reply *reply)
+{
+    struct vcs_toolchain_capsule_v1 capsule = {0};
+    uint8_t root[32];
+    if (!ztc_supplied_capsule(request->input, &capsule, root)) {
+        zcl_command_reply_fail(
+            reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "BAD_TOOLCHAIN_SHOW_INPUT", "observe", false, false,
+            "supply exactly seven lowercase 64-hex component digests, target, "
+            "and an equal supported canonical expected_target",
+            "zcode.work.toolchain");
+        return;
+    }
+    char hex[65];
+    zcl_hex_encode(root, 32, hex);
+    if (!json_push_kv_str(&reply->data, "schema", "zcl.zcode_toolchain_show.v1") ||
+        !json_push_kv_str(&reply->data, "capsule_root", hex) ||
+        !json_push_kv_str(&reply->data, "target", capsule.target) ||
+        !json_push_kv_str(&reply->data, "source", "supplied") ||
+        !json_push_kv_bool(&reply->data, "execution_attested", false)) {
+        zcl_command_reply_fail(
+            reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+            "TOOLCHAIN_OBSERVATION_FAILED", "observe", false, false,
+            "could not render the supplied capsule observation",
+            "zcode.work.toolchain");
+    }
 }
 
 static int ztc_toolchain_capsule_status(
@@ -159,11 +219,7 @@ void zcl_native_handle_zcode_toolchain_show(
 {
     if (!request || !reply) return;
     if (ztc_show_input_rejected(request)) {
-        zcl_command_reply_fail(
-            reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
-            "BAD_TOOLCHAIN_SHOW_INPUT", "status", false, false,
-            "zcode work toolchain accepts no input keys",
-            "zcode.work.toolchain");
+        ztc_observe_supplied(request, reply);
         return;
     }
     struct vcs_toolchain_capsule_v1 capsule;
@@ -192,6 +248,14 @@ void zcl_native_handle_zcode_toolchain_show(
         (void)ztc_first_line(as_ver, as_version, sizeof(as_version));
     }
     (void)json_push_kv_str(&reply->data, "schema", "zcl.zcode_toolchain_show.v1");
+    if (!json_push_kv_str(&reply->data, "source", "host_capture")) {
+        zcl_command_reply_fail(
+            reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
+            "TOOLCHAIN_OBSERVATION_FAILED", "status", false, false,
+            "could not label the host capsule observation",
+            "zcode.work.toolchain");
+        return;
+    }
     (void)json_push_kv_str(&reply->data, "capsule_root", capsule_hex);
     (void)json_push_kv_str(&reply->data, "target", ztc_target_string(&capsule));
     (void)json_push_kv_str(&reply->data, "compiler", VCS_BUILD_COMPILER_V1);

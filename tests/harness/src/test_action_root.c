@@ -3494,6 +3494,57 @@ static void test_compile_observation(void)
 }
 #endif
 
+static void test_capsule_observation(void)
+{
+    static const char *const targets[] = {
+        "linux-x86_64-v3", "darwin-arm64", "darwin-x86_64", "windows-x86_64"
+    };
+    /* Independent SHA3-256 over the fixed domain NUL, seven 32-byte fields,
+     * LE64 target length and target bytes (OpenSSL cross-checked). */
+    static const char *const expected[] = {
+        "d4b180095986602e283ea8ad6b172bc3124e4d5ff63be80fe74e59a299041503",
+        "9c50f7419968d068263ffe6d9ef59c3d025effac1ddb60f30e012201d860049e",
+        "ab8e04a1c43b4bb9171c9bd977e1f615bff7a69878f53581a960ddc00e9c1656",
+        "dedd34bf07d66a50727ea1101fcb8cd09b1c0fefad36aab34c80b40458738af0"
+    };
+    struct vcs_toolchain_capsule_v1 capsule = {0};
+    uint8_t *fields[] = {
+        capsule.compiler_driver_sha3, capsule.compiler_backend_sha3,
+        capsule.assembler_sha3, capsule.sysroot_sha3, capsule.target_probes_sha3,
+        capsule.abi_files_sha3, capsule.link_files_sha3
+    };
+    for (size_t i = 0; i < 7; ++i) memset(fields[i], (int)i + 1, 32);
+    uint8_t root[32] = {0}, local[32] = {0}, kat[32] = {0};
+    for (size_t i = 0; i < 4; ++i) {
+        snprintf(capsule.target, sizeof(capsule.target), "%s", targets[i]);
+        bool ok = zcl_hex_decode_lower(expected[i], kat, 32) &&
+            vcs_toolchain_capsule_v1_observed_root(&capsule, targets[i], root) &&
+            memcmp(root, kat, 32) == 0;
+        AR_CHECK("capsule observation: canonical target fixed KAT", ok);
+        bool local_ok = vcs_toolchain_capsule_v1_root(&capsule, local);
+        AR_CHECK("capsule observation: original API remains local-only",
+            strcmp(targets[i], VCS_BUILD_TARGET_V1) == 0
+                ? local_ok && memcmp(local, root, 32) == 0 : !local_ok);
+        AR_CHECK("capsule observation: caller target pin required",
+            !vcs_toolchain_capsule_v1_observed_root(&capsule, NULL, root) &&
+            !vcs_toolchain_capsule_v1_observed_root(&capsule, "", root) &&
+            !vcs_toolchain_capsule_v1_observed_root(
+                &capsule, targets[(i + 1) % 4], root));
+    }
+    static const char *const invalid[] = {
+        "unknown", "darwin", "windows", "linux", "darwin-arm64 ",
+        "Darwin-arm64", "linux-x86_64", "windows-arm64"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        snprintf(capsule.target, sizeof(capsule.target), "%s", invalid[i]);
+        AR_CHECK("capsule observation: unsupported and near-miss targets refused",
+            !vcs_toolchain_capsule_v1_observed_root(&capsule, invalid[i], root));
+    }
+    memset(capsule.target, 'x', sizeof(capsule.target));
+    AR_CHECK("capsule observation: unterminated target refused",
+        !vcs_toolchain_capsule_v1_observed_root(&capsule, "darwin-arm64", root));
+}
+
 int test_action_root(void)
 {
 #if defined(__linux__) && ATOMIC_INT_LOCK_FREE == 2
@@ -3507,6 +3558,7 @@ int test_action_root(void)
     printf("action_root: zcl.action_preimage.v2 codec and derivation\n");
     int codec_failures = action_root_codec_checks();
     g_failures = 0;
+    test_capsule_observation();
     test_derivation();
     test_derive_snapshot_not_commit();
     test_builtin_dir_parse();

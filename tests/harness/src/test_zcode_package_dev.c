@@ -6677,9 +6677,119 @@ static int zpd_test_admitted_single_interpretation(void)
     return failures;
 }
 
-static int zpd_test_work_toolchain(void)
+static bool zpd_capsule_input(struct json_value *input, size_t host)
+{
+    static const char *const names[] = {
+        "compiler_driver_sha3", "compiler_backend_sha3", "assembler_sha3",
+        "sysroot_sha3", "target_probes_sha3", "abi_files_sha3", "link_files_sha3"
+    };
+    /* Public digest fields captured on actual Linux and Darwin hosts. These
+     * observations identify supplied bytes, not compiler execution evidence. */
+    static const char *const values[2][7] = {
+        {
+            "d678d6fef2af2d9fc7a3a799e60e6829ed1199d091e54c41a3b3b85a9f97189e",
+            "6de34680ea0a9bb28912a60cb529d59f50be9821aeb188f511173f982c806ba3",
+            "6f4b85f870d0e85dbe73fd18e006b966d4eeaa7bf239433e3044129efeefc68f",
+            "ab7917f7a8b93fdc9bc2b901f0c84ad021c6e1dd219c5f60a81e3028bb659245",
+            "5b2a4219eb4a22fc462e856baaa745dcf51729b640798391894607b4842be61e",
+            "c5915b769f6e10b224bc7ad156b0397b153692d14863acc225a06af5f7a02ac3",
+            "7e37da8dd14171f93ad6e09a206ce672f0fe7b0c273751765d68bc8dd9677f03"
+        }, {
+            "9f6c87fa26c10d8778d4b7c8cd88ded94e876acce2772bc48b10549c21b819cf",
+            "21849e133d565782c91015444032f02bc9716a9331a89fa3550d27a704d14b76",
+            "7b799ec458528ec7fcfdc37b11dcdb54f1b1daa9c7cba08700a3a14d81560aa7",
+            "7a0dd557e5148d2b68f7d2512b79155e61c72b2fe26b39e47a9e6c2bd856b0fd",
+            "6fe6534dc9b7ee64ba068fd8c42f99675b5990653aaa4b0b9f6b4d059a8e3d72",
+            "4c0ca3bac79e3b671903a6b526dc311c7e5c14b97e0363f8368a8b1400303034",
+            "1050c4b639921e8219d9dae5f4de020edf66e568a23e30df79c05a238269e10c"
+        }
+    };
+    const char *target = host ? "darwin-arm64" : "linux-x86_64-v3";
+    json_set_object(input);
+    for (size_t i = 0; i < 7; ++i)
+        if (!json_push_kv_str(input, names[i], values[host][i])) return false;
+    return json_push_kv_str(input, "target", target) &&
+           json_push_kv_str(input, "expected_target", target);
+}
+
+static int zpd_test_supplied_toolchain_refusals(void)
 {
     int failures = 0;
+    TEST("zcode work toolchain: supplied mode refuses incomplete or ambiguous input") {
+        for (size_t bad = 0; bad < 10; ++bad) {
+            struct json_value input;
+            json_init(&input);
+            ASSERT(zpd_capsule_input(&input, 1));
+            char *saved_key = input.keys[8];
+            switch (bad) {
+                case 0: json_set_null(&input.children[8]); break;
+                case 1: json_set_str(&input.children[8], "linux-x86_64-v3"); break;
+                case 2: json_set_str(&input.children[7], "darwin");
+                        json_set_str(&input.children[8], "darwin"); break;
+                case 3: json_set_str(&input.children[0], "a"); break;
+                case 4: json_set_int(&input.children[0], 1); break;
+                case 5: ASSERT(json_push_kv_str(&input, "expected_target",
+                                               "darwin-arm64")); break;
+                case 6: json_set_str(&input.children[0],
+                    "AF6c87fa26c10d8778d4b7c8cd88ded94e876acce2772bc48b10549c21b819cf");
+                         break;
+                case 7: input.keys[8] = input.keys[7]; break;
+                case 8: json_set_array(&input); break;
+                default: json_set_int(&input, 1); break;
+            }
+            struct zcl_command_request request = { .input = &input };
+            struct zcl_command_reply reply;
+            zcl_command_reply_init(&reply, "zcl.zcode_toolchain_show.v1");
+            zcl_native_handle_zcode_toolchain_show(&request, &reply);
+            ASSERT(reply.status == ZCL_COMMAND_STATUS_FAILED);
+            ASSERT(strcmp(reply.error.code, "BAD_TOOLCHAIN_SHOW_INPUT") == 0);
+            ASSERT(json_get(&reply.data, "capsule_root") == NULL);
+            zcl_command_reply_free(&reply);
+            if (bad == 7) input.keys[8] = saved_key;
+            json_free(&input);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zpd_test_supplied_toolchain(void)
+{
+    int failures = zpd_test_supplied_toolchain_refusals();
+    TEST("zcode work toolchain: supplied real-host vectors are observations") {
+        static const char *const roots[] = {
+            "af4c2c271b2cf268a4b20921eaec43d5930d2aea6c24f5e56af383100208c142",
+            "b3f20040a6be8fd13f63c2100412905ab96cf5bbd72be3ca032c32aa4c5d77ab"
+        };
+        for (size_t host = 0; host < 2; ++host) {
+            struct json_value input;
+            json_init(&input);
+            ASSERT(zpd_capsule_input(&input, host));
+            struct zcl_command_request request = { .input = &input };
+            struct zcl_command_reply reply;
+            zcl_command_reply_init(&reply, "zcl.zcode_toolchain_show.v1");
+            zcl_native_handle_zcode_toolchain_show(&request, &reply);
+            ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+            ASSERT(strcmp(json_get_str(json_get(&reply.data, "capsule_root")),
+                          roots[host]) == 0);
+            ASSERT(strcmp(json_get_str(json_get(&reply.data, "source")),
+                          "supplied") == 0);
+            const struct json_value *attested =
+                json_get(&reply.data, "execution_attested");
+            ASSERT(attested && attested->type == JSON_BOOL &&
+                   !json_get_bool(attested));
+            ASSERT(json_get(&reply.data, "can_prove") == NULL);
+            zcl_command_reply_free(&reply);
+            json_free(&input);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int zpd_test_work_toolchain(void)
+{
+    int failures = zpd_test_supplied_toolchain();
     TEST("zcode work toolchain: names capsule and whether this binary can prove") {
         struct json_value extra;
         json_init(&extra); json_set_object(&extra);
@@ -6693,10 +6803,13 @@ static int zpd_test_work_toolchain(void)
         zcl_command_reply_free(&reply);
         json_free(&extra);
 
-        request.input = NULL;
+        struct json_value empty = { .type = JSON_OBJ };
+        request.input = &empty;
         zcl_command_reply_init(&reply, "zcl.zcode_toolchain_show.v1");
         zcl_native_handle_zcode_toolchain_show(&request, &reply);
         ASSERT(reply.status == ZCL_COMMAND_STATUS_PASSED);
+        ASSERT(strcmp(json_get_str(json_get(&reply.data, "source")),
+                      "host_capture") == 0);
         const char *capsule = json_get_str(json_get(&reply.data, "capsule_root"));
         const char *blocker = json_get_str(json_get(&reply.data, "blocker"));
         const char *next = json_get_str(json_get(&reply.data, "next_action"));

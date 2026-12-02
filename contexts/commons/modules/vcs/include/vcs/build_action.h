@@ -158,6 +158,15 @@ bool vcs_build_input_closure_v1_root(
 
 bool vcs_toolchain_capsule_v1_root(
     const struct vcs_toolchain_capsule_v1 *capsule, uint8_t out[32]);
+
+/* Observational identity of supplied components for a caller-pinned canonical
+ * target. This neither authorizes execution nor attests a compiler ran.
+ * V1 accepts linux-x86_64-v3, darwin-arm64, darwin-x86_64, windows-x86_64.
+ * Additional targets require verifier support. The original root API
+ * continues to require this process's local target. */
+bool vcs_toolchain_capsule_v1_observed_root(
+    const struct vcs_toolchain_capsule_v1 *capsule,
+    const char *expected_target, uint8_t out[32]);
 /* Capture the toolchain capsule by content for the current platform:
  * driver, compiler backend, assembler --version identity, startup/sysroot
  * objects, target probe output, ABI/runtime libraries, and the link tools

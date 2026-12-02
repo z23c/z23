@@ -976,13 +976,9 @@ bool vcs_build_action_v1_fixed_environment_root_for_kind(
     return true;
 }
 
-bool vcs_toolchain_capsule_v1_root(
+static void build_toolchain_capsule_hash(
     const struct vcs_toolchain_capsule_v1 *capsule, uint8_t out[32])
 {
-    if (!capsule || !out ||
-        !build_text_valid(capsule->target, sizeof(capsule->target)) ||
-        strcmp(capsule->target, VCS_BUILD_TARGET_V1) != 0)
-        return false;
     static const char domain[] = "zcl.toolchain_capsule.v1";
     struct sha3_256_ctx sha;
     sha3_256_init(&sha);
@@ -996,6 +992,37 @@ bool vcs_toolchain_capsule_v1_root(
     sha3_256_write(&sha, capsule->link_files_sha3, 32);
     build_hash_text(&sha, capsule->target);
     sha3_256_finalize(&sha, out);
+}
+
+bool vcs_toolchain_capsule_v1_root(
+    const struct vcs_toolchain_capsule_v1 *capsule, uint8_t out[32])
+{
+    if (!capsule || !out ||
+        !build_text_valid(capsule->target, sizeof(capsule->target)) ||
+        strcmp(capsule->target, VCS_BUILD_TARGET_V1) != 0)
+        return false;
+    build_toolchain_capsule_hash(capsule, out);
+    return true;
+}
+
+bool vcs_toolchain_capsule_v1_observed_root(
+    const struct vcs_toolchain_capsule_v1 *capsule,
+    const char *expected_target, uint8_t out[32])
+{
+    /* Closed V1 observational wire-contract targets. Adding a host discovery
+     * spelling alone does not add receiver verifier support. */
+    static const char *const targets[] = {
+        "linux-x86_64-v3", "darwin-arm64", "darwin-x86_64", "windows-x86_64"
+    };
+    if (!capsule || !out || !expected_target ||
+        !build_text_valid(capsule->target, sizeof(capsule->target)) ||
+        strcmp(capsule->target, expected_target) != 0)
+        return false;
+    bool supported = false;
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i)
+        if (strcmp(expected_target, targets[i]) == 0) supported = true;
+    if (!supported) return false;
+    build_toolchain_capsule_hash(capsule, out);
     return true;
 }
 

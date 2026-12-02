@@ -704,12 +704,19 @@ ZCL_COMMAND_READY_READ(
     "restarting with -packagehost=1 -buildworker=1. Independent compile "
     "evidence requires the same capsule_root on the requester and the "
     "proving worker, and the confined verifier next to the worker binary. "
-    "Accepts no input. Does not write the datadir, start a worker, or "
-    "grant proof authority.",
+    "Without input captures this host as before (source=host_capture). "
+    "Alternatively supply target, the seven lowercase 64-hex component "
+    "digests and a required equal canonical expected_target to observe "
+    "their capsule_root (source=supplied). V1 supports linux-x86_64-v3, "
+    "darwin-arm64, darwin-x86_64 and windows-x86_64; additional targets "
+    "require verifier support. Supplied components do not attest "
+    "compiler execution, verify a receipt signature, or authorize local "
+    "execution of a foreign target. Does not write the datadir, start a "
+    "worker, or grant proof authority.",
     ZCL_COMMAND_RESULT_BUDGET,
     "zcode,work,toolchain,capsule,gcc,assembler,reproduce,agent,verifier,join,packagehost,buildworker",
     "zcl.zcode_toolchain_show.input.v1", "zcl.zcode_toolchain_show.v1",
-    "", "",
+    "target,expected_target,compiler_driver_sha3,compiler_backend_sha3,assembler_sha3,sysroot_sha3,target_probes_sha3,abi_files_sha3,link_files_sha3", "",
     "z23 zcode work toolchain",
     ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
