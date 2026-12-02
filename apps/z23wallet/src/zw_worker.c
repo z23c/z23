@@ -21,7 +21,7 @@ struct zw_worker {
     struct zw_rpc *rpc;
     struct zw_receive_request receive_request;
     uint32_t pending; /* bitmask of queries */
-    uint32_t gens[ZW_Q_COUNT];
+    uint32_t gens[ZW_Q_CREATE_SAPLING + 1];
     struct zw_result *ring;
     size_t head, count;
     struct zw_cancel *cancel;
@@ -133,8 +133,9 @@ static bool enqueue_locked(struct zw_worker *w, enum zw_query q, uint32_t genera
 
 bool zw_worker_enqueue(struct zw_worker *w, enum zw_query q, uint32_t generation)
 {
-    if (q >= ZW_Q_CREATE_SAPLING) return false;
+    if ((unsigned)q >= ZW_Q_COUNT) return false;
     pthread_mutex_lock(&w->mu);
+    if (generation != w->gens[ZW_Q_CREATE_SAPLING]) w->pending &= ~(1u << ZW_Q_CREATE_SAPLING);
     bool queued = enqueue_locked(w, q, generation);
     pthread_mutex_unlock(&w->mu);
     return queued;

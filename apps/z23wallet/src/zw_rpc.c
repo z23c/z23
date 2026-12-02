@@ -150,10 +150,6 @@ static bool release2_read_allowed(const char *method)
  * refusal of a non-allowlisted zclassicd call. */
 static enum zw_err precheck(struct zw_rpc *r, const char *method, struct zw_rpc_error *e)
 {
-    if (!strcmp(method, "z_getnewaddress")) {
-        set_err(e, ZW_ERR_RPC, 0, "Use Create private address on the Receive screen");
-        return ZW_ERR_RPC;
-    }
     if (release2_requested(r) && !release2_read_allowed(method)) {
         set_err(e, ZW_ERR_RPC, 0, "The Ironwood testnet wallet connection supports reads only");
         return ZW_ERR_RPC;
@@ -321,6 +317,10 @@ static enum zw_err rpc_call_once(struct zw_rpc *r, const char *method, const cha
 enum zw_err zw_rpc_call(struct zw_rpc *r, const char *method, const char *params_json,
                         struct json_value *result, struct zw_rpc_error *e)
 {
+    if (!strcmp(method, "z_getnewaddress")) {
+        set_err(e, ZW_ERR_RPC, 0, "Use Create private address on the Receive screen");
+        return ZW_ERR_RPC;
+    }
     bool handover = false;
     enum zw_err err = rpc_call_once(r, method, params_json, result, e, &handover);
     if (!handover) return err;

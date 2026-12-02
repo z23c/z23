@@ -192,7 +192,7 @@ bool zw_act_signed_amount(const struct json_value *v, int64_t *zat);
 bool zw_act_decode_memo(const char *hex, char *out, size_t cap, bool *is_hex);
 
 /* ---- queries, worker, model ---- */
-enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_CREATE_SAPLING, ZW_Q_COUNT };
+enum zw_query { ZW_Q_CHAIN, ZW_Q_NET, ZW_Q_WALLET, ZW_Q_BALANCES, ZW_Q_INFO, ZW_Q_ACTIVITY, ZW_Q_RECEIVE, ZW_Q_COUNT, ZW_Q_CREATE_SAPLING };
 
 struct zw_chain {
     int64_t blocks, headers, tiptime;

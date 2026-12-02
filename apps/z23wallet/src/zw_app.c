@@ -41,7 +41,7 @@ struct app {
     bool bench_wallet_fresh;
     size_t screen;
     uint64_t key;
-    uint32_t send_key;
+    uint32_t send_key, receive_generation;
     bool blinking, have_key, running, need_wallet, was_online, bench_data, model_dirty, watchdog_armed;
     int polls;
     int64_t last_wallet_ns;
@@ -78,6 +78,7 @@ static void update_window_title(struct app *a)
 
 static bool rebuild(struct app *a)
 {
+    if (a->screen == ZW_SCREEN_RECEIVE) a->receive_generation = a->model.generation;
     uint64_t key = zw_structure_key(&a->model, a->screen);
     uint32_t skey = a->screen == ZW_SCREEN_SEND ? zw_send_structure_key(a->model.send) : 0;
     /* The startup Activity summary contains the current funded-address count.
@@ -598,6 +599,19 @@ static void home_action(struct app *a, const char *name)
     else zw_log("unhandled action %s", name);
 }
 
+static void receive_action(struct app *a, const char *name)
+{
+    if (a->screen != ZW_SCREEN_RECEIVE) return;
+    if (!strcmp(name, "receive.copy")) { copy_receive_address(a); return; }
+    if (strcmp(name, "receive.create") || a->receive_generation != a->model.generation ||
+        gui_tree_find(a->tree, "r_create") < 0) return;
+    if (zw_worker_create_sapling(a->worker, &a->model)) {
+        a->model.rcv.creating = true;
+        a->model.rcv.create_failed = false;
+        a->model_dirty = true;
+    }
+}
+
 static void dispatch(struct app *a, const struct gui_action *act)
 {
     char buf[1200];
@@ -606,14 +620,7 @@ static void dispatch(struct app *a, const struct gui_action *act)
     else if (!strncmp(act->name, "nav.", 4)) set_screen(a, zw_screen_by_name(act->name + 4));
     else if (!strncmp(act->name, "send.", 5)) send_action(a, act->name);
     else if (dispatch_menu(a, act->name) || dispatch_row(a, act) || dispatch_activity(a, act)) return;
-    else if (!strcmp(act->name, "receive.create") && a->screen == ZW_SCREEN_RECEIVE) {
-        if (zw_worker_create_sapling(a->worker, &a->model)) {
-            a->model.rcv.creating = true;
-            a->model.rcv.create_failed = false;
-            a->model_dirty = true;
-        }
-    }
-    else if (!strcmp(act->name, "receive.copy")) copy_receive_address(a);
+    else if (!strncmp(act->name, "receive.", 8)) receive_action(a, act->name);
     else if (!strncmp(act->name, "home.", 5)) home_action(a, act->name);
     else if (!strcmp(act->name, "connect.retry")) {
         zw_worker_reset_auth(a->worker);

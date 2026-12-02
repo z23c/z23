@@ -38,13 +38,18 @@ bool zw_receive_owner_mode(const struct zw_options *o)
            !o->script[0] && !o->shot[0] && !o->bench[0] && o->qa_frames <= 0;
 }
 
+static bool receive_wallet_ready(const struct zw_model *m)
+{
+    return m->have_wallet && m->wallet.known && !m->wallet_cached && !m->wallet.locked &&
+           m->rcv.lookup_done && !m->rcv.lookup_failed && !m->rcv.creating;
+}
+
 bool zw_receive_can_create(const struct zw_model *m)
 {
     return m && m->owner_interactive && m->profile == ZW_PROFILE_ZCLASSICD &&
            m->conn == ZW_CONN_ONLINE && m->port && m->datadir[0] &&
-           m->have_wallet && m->wallet.known && !m->wallet_cached && !m->wallet.locked &&
-           m->rcv.lookup_done && !m->rcv.lookup_failed && !m->rcv.creating &&
-           zw_receive_chain_index(m) >= 0 && !strcmp(m->chain.chain, m->regtest ? "regtest" : m->testnet ? "test" : "main") &&
+           receive_wallet_ready(m) && zw_receive_chain_index(m) >= 0 &&
+           !strcmp(m->chain.chain, m->regtest ? "regtest" : m->testnet ? "test" : "main") &&
            !zw_receive_address(m);
 }
 
