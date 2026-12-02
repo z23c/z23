@@ -205,6 +205,14 @@ Wait until the recipient has applied block 102, then stop and restart it with th
 
 On one reviewed, landed build, repeat the two-host test with public discovery and a disposable faucet. Compare applied block hashes before and after a disconnected restart. Check that changed seeds, mainnet and the sibling rehearsal are refused.
 
-For shielded migration, test one zatoshi, a partial amount with change, and the full five-test-coin balance. Show network, destination, amount, the relay fee (100 zatoshis) and remaining Sapling balance before authorization. Confirm inclusion on the second node. Restart and rescan from before funding. Check 500,000,000 zatoshis of owned Ironwood credit for the full migration and verify that switching back opens the original wallet.
+Fund a disposable Sapling wallet with 500,000,000 zatoshis across multiple notes. Test each case from that starting balance. Set the fee to 100 zatoshis and pay it from the selected Sapling amount. Before authorization, show the network, recipient, amount leaving Sapling, fee, amount arriving in Ironwood and remaining Sapling balance.
+
+| Amount leaving Sapling (zatoshis) | Expected result | Remaining Sapling (zatoshis) |
+| ---: | --- | ---: |
+| 1 | Refuse the migration before submission because the fee exceeds the selected amount. | 500,000,000 |
+| 100,000,000 | Credit 99,999,900 zatoshis to the Ironwood recipient and return any Sapling change. | 400,000,000 |
+| 500,000,000 | Credit 499,999,900 zatoshis to the Ironwood recipient. | 0 |
+
+For each accepted migration, confirm the transaction and applied block hash on the second node. Restart the recipient wallet, rescan from before funding and verify that it recognizes the expected credit. Switch back and verify that the original wallet and network reopen.
 
 Read private trial results with `z23-dev fleet wiki read ironwood-public-trial-guide --scope=fleet`. Follow the [fork qualification](IRONWOOD_TESTNET.md) and native release process before deploying one host at a time.
