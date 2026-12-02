@@ -220,6 +220,22 @@ Claude Code gets the same server from the public plugin (see
 [`.claude/plugin/README.md`](../../.claude/plugin/README.md)), or manually with
 `claude mcp add z23-local -- z23 mcp serve --checkout=/abs/path/to/checkout`.
 
+Grok, opened in the checkout (`~/.grok/config.toml`, or a project
+`.grok/config.toml` which replaces a user server of the same name):
+
+```toml
+[mcp_servers.z23-local]
+command = "z23"
+args = ["mcp", "serve", "--checkout=auto"]
+```
+
+`--checkout=auto` resolves the git toplevel of the server's working directory
+once at startup and then pins that absolute directory. A relative path,
+including `.`, stays refused. A directory whose name is `auto` is passed by
+its absolute path. When the workspace is not the repository, pass that
+repository's absolute toplevel instead of `auto`. The `z23` on `PATH` has to
+be a build that accepts `auto`.
+
 ## See what the MCP server did
 
 <!-- claim: symbol-present mcp_telemetry_record tools/mcp/mcp_serve.c # one record per handled request -->

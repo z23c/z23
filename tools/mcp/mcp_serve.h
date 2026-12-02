@@ -24,7 +24,8 @@ extern "C" {
 
 /* argv is the full process argv; argv[1] is "mcp" and argv[2] "serve".
  * Reads newline-delimited JSON-RPC from stdin and writes replies to stdout
- * until EOF; logs go to stderr. Requires --checkout=<git toplevel>; optional
+ * until EOF; logs go to stderr. --checkout is an absolute git toplevel,
+ * or auto to pin the working directory's toplevel once; optional
  * --datadir=<dir> and --rpcport=<n> aim node-backed leaves. Returns 0 on EOF,
  * 2 for a refused start (a typed JSON error is printed on stderr). */
 int zcl_mcp_serve_main(int argc, char **argv);

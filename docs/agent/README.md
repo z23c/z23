@@ -12,6 +12,7 @@ supplies current work context. Public volunteers use
 
 | Need | Document |
 |---|---|
+| Connect Grok, Claude Code or Codex to this checkout | [Local MCP adapter](AGENT_API.md#local-mcp-adapter) |
 | Establish ownership and resume a lane | [Parallel worker protocol](agent-protocol.md) |
 | Assign work and report evidence | [Mission capsule and handoff](../dev/DEVELOPING.md#mission-capsules) |
 | Integrate through native receipt gates | [Train protocol](TRAIN_PROTOCOL.md) |

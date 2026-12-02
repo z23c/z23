@@ -32,6 +32,11 @@ struct mcp_identity {
 bool mcp_identity_resolve(const char *checkout, struct mcp_identity *id,
                           struct mcp_refusal *why);
 
+/* Write the absolute git toplevel of the current directory into out.
+ * --checkout=auto uses this once at startup; a relative path does not.
+ * Codes: CHECKOUT_NOT_FOUND, CHECKOUT_NOT_GIT, NO_CHECKOUT. */
+bool mcp_identity_cwd_toplevel(char *out, size_t cap, struct mcp_refusal *why);
+
 /* One-line JSON object describing id, NUL-terminated. Returns its length or
  * 0 when it does not fit. */
 size_t mcp_identity_json(const struct mcp_identity *id, char *out, size_t cap);

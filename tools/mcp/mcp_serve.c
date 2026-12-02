@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
- * `z23 mcp serve`: local stdio MCP adapter for Claude Code and Codex.
+ * `z23 mcp serve`: local stdio MCP adapter for Grok, Claude Code and Codex.
  * Newline-delimited JSON-RPC on stdin/stdout, one request at a time, no
  * threads, sleeps or polling; stderr carries logs only. Every handled
  * request is appended as one JSON line to <datadir>/mcp/telemetry/<day>.jsonl
@@ -514,34 +514,54 @@ static int parse_option(struct mcp_serve *s, const char *a, bool *have_checkout)
     return start_refused("MCP_USAGE", "unknown argument");
 }
 
+/* Resolve the auto token once. Any other checkout string is left for the
+ * absolute-path checks. */
+static int bind_checkout_auto(struct mcp_serve *s)
+{
+    struct mcp_refusal why = {0};
+    if (strcmp(s->checkout, "auto") != 0)
+        return 0;
+    if (mcp_identity_cwd_toplevel(s->checkout, sizeof(s->checkout), &why))
+        return 0;
+    return start_refused(why.code ? why.code : "CHECKOUT_NOT_GIT",
+                         why.message ? why.message
+                                     : "working directory is not a "
+                                       "git work tree");
+}
+
 static int parse_args(struct mcp_serve *s, int argc, char **argv)
 {
     bool have_checkout = false;
+    int rc;
     if (argc < 3 || strcmp(argv[2], "serve") != 0)
         return start_refused("MCP_USAGE", "usage: z23 mcp serve "
-                                          "[--checkout=<git toplevel>] "
+                                          "[--checkout=<git toplevel>|auto] "
                                           "[--fleet-writes] [--wallet-reads] "
                                           MCP_SERVE_OPT_IN_USAGE);
     for (int i = 3; i < argc; i++) {
-        int rc = parse_option(s, argv[i], &have_checkout);
+        rc = parse_option(s, argv[i], &have_checkout);
         if (rc != 0)
             return rc;
     }
     s->has_checkout = have_checkout;
     if (!have_checkout)
         return 0;
+    rc = bind_checkout_auto(s);
+    if (rc != 0)
+        return rc;
     if (!s->checkout[0])
         return start_refused("NO_CHECKOUT",
                              "--checkout is empty or too long; pass the "
-                             "absolute git toplevel or omit the option");
+                             "absolute git toplevel, auto, or omit the option");
     if (strncmp(s->checkout, "${", 2) == 0)
         return start_refused("CHECKOUT_UNEXPANDED",
                              "--checkout holds an unexpanded variable; the "
                              "launcher did not substitute it");
     if (s->checkout[0] != '/')
         return start_refused("CHECKOUT_NOT_ABSOLUTE",
-                             "--checkout must be an absolute path; a relative "
-                             "one would depend on the working directory");
+                             "--checkout must be an absolute path or auto; a "
+                             "relative one would depend on the working "
+                             "directory");
     return 0;
 }
 

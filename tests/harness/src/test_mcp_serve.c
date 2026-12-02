@@ -424,6 +424,88 @@ static int case_relative(const char *home)
     return failures;
 }
 
+static int case_auto(const char *home, const char *checkout, const char *head)
+{
+    int failures = 0;
+    char err[PATH_MAX + 32], sub[PATH_MAX], real[PATH_MAX];
+    char want[PATH_MAX + 64];
+    snprintf(err, sizeof(err), "%s/err_auto.txt", home);
+    TEST_CASE("checkout=auto pins the git toplevel of the working directory") {
+        struct ms m;
+        const char *const args[] = {MS_BIN, "mcp", "serve", "--checkout=auto",
+                                    NULL};
+        bool started;
+        snprintf(sub, sizeof(sub), "%s/nested", checkout);
+        ASSERT(mkdir(sub, 0700) == 0 || errno == EEXIST);
+        ASSERT(realpath(checkout, real) != NULL);
+        ms_child_cwd = sub;
+        started = ms_start(&m, args, home, err);
+        ms_child_cwd = NULL;
+        ASSERT(started);
+        ASSERT(ms_init(&m));
+        snprintf(want, sizeof(want), "\\\"checkout\\\":\\\"%s\\\"", real);
+        ASSERT(strstr(m.line, want) != NULL);
+        snprintf(want, sizeof(want), "\\\"head\\\":\\\"%s\\\"", head);
+        ASSERT(strstr(m.line, want) != NULL);
+        ASSERT(!has(&m, "CHECKOUT_NOT_TOPLEVEL"));
+        ASSERT(ms_finish(&m) == 0);
+        rmdir(sub);
+    } TEST_END
+    return failures;
+}
+
+/* Beside this repository. test-tmp is inside the work tree, so auto would
+ * pin that tree. The directory is removed before this function returns. */
+static bool ms_outside_repo(char *dir, size_t cap)
+{
+    char top[PATH_MAX];
+    const char *rev[] = {"rev-parse", "--show-toplevel", NULL};
+    char *slash;
+    int n;
+    if (!ms_git(".", rev, top, sizeof top))
+        return false;
+    top[strcspn(top, "\r\n")] = '\0';
+    slash = strrchr(top, '/');
+    if (!slash || slash == top)
+        return false;
+    *slash = '\0';
+    n = snprintf(dir, cap, "%s/z23-mcp-auto-XXXXXX", top);
+    if (n < 0 || (size_t)n >= cap)
+        return false;
+    return mkdtemp(dir) != NULL;
+}
+
+static int case_auto_outside(void)
+{
+    int failures = 0;
+    char dir[PATH_MAX];
+    char err[PATH_MAX] = {0};
+    char text[1024];
+    bool made = false;
+    TEST_CASE("checkout=auto outside a work tree is refused") {
+        struct ms m;
+        const char *const args[] = {MS_BIN, "mcp", "serve", "--checkout=auto",
+                                    NULL};
+        bool started;
+        ASSERT(ms_outside_repo(dir, sizeof dir));
+        made = true;
+        ASSERT(snprintf(err, sizeof err, "%s/err.txt", dir) < (int)sizeof err);
+        ms_child_cwd = dir;
+        started = ms_start(&m, args, dir, err);
+        ms_child_cwd = NULL;
+        ASSERT(started);
+        ASSERT(ms_finish(&m) == 2);
+        ASSERT(read_file(err, text, sizeof text));
+        ASSERT(strstr(text, "CHECKOUT_NOT_GIT") != NULL);
+        ASSERT(strstr(text, "CHECKOUT_NOT_ABSOLUTE") == NULL);
+    } TEST_END
+    if (err[0])
+        unlink(err);
+    if (made)
+        rmdir(dir);
+    return failures;
+}
+
 static int case_initialize(const char *home, const char *checkout,
                            const char *head)
 {
@@ -2947,6 +3029,8 @@ int test_mcp_serve(void)
     failures += case_lab_run(home);
     failures += case_unexpanded(home);
     failures += case_relative(home);
+    failures += case_auto(home, checkout, head);
+    failures += case_auto_outside();
     failures += case_args_refused(home);
     failures += case_initialize(home, checkout, head);
     failures += case_long_identity(home);

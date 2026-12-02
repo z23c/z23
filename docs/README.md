@@ -65,7 +65,9 @@ section of [Developing](dev/DEVELOPING.md). Use the
 for current ownership. [Forward plan](work/FORWARD_PLAN.md#now) supplies context.
 
 Fleet operations: [machines and roles](agent/FLEET.md),
-[joining, mail and wiki](agent/FLEET_GUIDE.md).
+[joining, mail and wiki](agent/FLEET_GUIDE.md). The one local MCP server
+for Grok, Claude Code and Codex is
+[`z23 mcp serve`](agent/AGENT_API.md#local-mcp-adapter).
 
 Product goals live in [Vision](agent/VISION.md). Detailed acceptance and design
 material belongs in the topic indexes below, away from the newcomer route.

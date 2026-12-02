@@ -109,7 +109,9 @@ server refuses with `CHECKOUT_UNEXPANDED`; a relative path is refused with
 claude mcp add z23-local -- z23 mcp serve --checkout=/abs/path/to/checkout
 ```
 
-### Codex
+### Codex and Grok
 
-The Codex `[mcp_servers.z23-local]` table and the full tool contract are in
+Codex and Grok use the same `z23 mcp serve` process. Grok, opened in the
+checkout, passes `--checkout=auto`, which pins the working directory's git
+toplevel once. The tables and the full tool contract are in
 [`docs/agent/AGENT_API.md`](../../docs/agent/AGENT_API.md#local-mcp-adapter).

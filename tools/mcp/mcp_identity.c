@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define MCP_GIT_TIMEOUT_MS 10000
 #define MCP_STATUS_CAP (256u * 1024u)
@@ -110,6 +111,26 @@ static void read_fingerprint(struct mcp_identity *id)
         id->fingerprint_stale = stale;
     }
     codeindex_close(ci);
+}
+
+bool mcp_identity_cwd_toplevel(char *out, size_t cap, struct mcp_refusal *why)
+{
+    char cwd[PATH_MAX];
+    char top[PATH_MAX];
+    if (!out || cap < 2)
+        return refuse(why, "CHECKOUT_NOT_FOUND",
+                      "checkout buffer is too small");
+    if (!getcwd(cwd, sizeof(cwd)))
+        return refuse(why, "CHECKOUT_NOT_FOUND",
+                      "the working directory is unreadable");
+    scrub_git_env();
+    if (!read_toplevel(cwd, top, why))
+        return false;
+    if (strlen(top) + 1 > cap)
+        return refuse(why, "NO_CHECKOUT",
+                      "--checkout=auto resolved a toplevel that does not fit");
+    memcpy(out, top, strlen(top) + 1);
+    return true;
 }
 
 bool mcp_identity_resolve(const char *checkout, struct mcp_identity *id,

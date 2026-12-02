@@ -49,6 +49,14 @@ enum lab_err lab_source_load(const char *path, struct lab_source *src)
     return LAB_E_UNSUPPORTED;
 }
 
+/* Same refusal as a file source. The bytes-holding body is Linux-only. */
+enum lab_err lab_source_inline(const char *text, struct lab_source *src)
+{
+    (void)text;
+    memset(src, 0, sizeof(*src));
+    return LAB_E_UNSUPPORTED;
+}
+
 void lab_source_free(struct lab_source *src)
 {
     (void)src;
