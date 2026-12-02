@@ -1174,14 +1174,20 @@ static bool cr_soak_descriptor(const struct zcl_command_spec *spec, const char *
     return false;
 }
 
-/* Derive discovery from the existing leaf-scoped boolean table; do not
- * duplicate its allowed paths or make these keys global. */
-static bool cr_execution_choice_descriptor(const struct zcl_command_spec *spec,
+/* Boolean modes belong to their declaring leaf. Execution consent uses its
+ * existing per-path validation rules. */
+static bool cr_leaf_boolean_descriptor(const struct zcl_command_spec *spec,
     const char *key, struct zcl_command_input_descriptor *out)
 {
-    if (!strcmp(spec->path, "app.receive") && !strcmp(key, "preview")) {
-        out->type = JSON_BOOL;
-        return true;
+    static const struct { const char *path; const char *key; } modes[] = {
+        { "app.receive", "preview" }, { "app.discover", "yes" },
+        { "dev.index.ingest", "mail-history" }, { "dev.land.send", "offer" },
+    };
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        if (!strcmp(spec->path, modes[i].path) && !strcmp(key, modes[i].key)) {
+            out->type = JSON_BOOL;
+            return true;
+        }
     }
     if (strcmp(key, "accept_execution") && strcmp(key, "local_only")) return false;
     const struct json_value probe = {.type = JSON_BOOL};
@@ -1320,20 +1326,6 @@ static bool cr_general_descriptor(
     return true;
 }
 
-static bool cr_leaf_boolean_key(const char *path, const char *key)
-{
-    static const struct { const char *path; const char *key; } modes[] = {
-        { "app.discover", "yes" },
-        { "dev.index.ingest", "mail-history" },
-        { "dev.land.send", "offer" },
-    };
-    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
-        if (!strcmp(path, modes[i].path) && !strcmp(key, modes[i].key))
-            return true;
-    }
-    return false;
-}
-
 /* Leaf-scoped descriptor specials that predate the general tables below. */
 static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
                                        const char *key,
@@ -1347,10 +1339,6 @@ static bool cr_leaf_special_descriptor(const struct zcl_command_spec *spec,
         (!strcmp(spec->path, "app.library") && !strcmp(key, "datadir")) ||
         (!strcmp(spec->path, "ops.host.gc") && !strcmp(key, "epoch"))) {
         out->type = JSON_STR; out->max_bytes = zcl_command_registry_input_str_max(key); return true;
-    }
-    /* Leaf-scoped boolean modes share validation and schema discovery. */
-    if (cr_leaf_boolean_key(spec->path, key)) {
-        out->type = JSON_BOOL; return true;
     }
     return command_registry_mcp_telemetry_descriptor(spec, key, out);
 }
@@ -1383,7 +1371,7 @@ bool zcl_command_registry_input_descriptor(
         return true;
     }
     if (cr_app_host_descriptor(spec, key, out) || cr_soak_descriptor(spec, key, out) ||
-        cr_execution_choice_descriptor(spec, key, out)) return true;
+        cr_leaf_boolean_descriptor(spec, key, out)) return true;
     return cr_general_descriptor(spec, key, out);
 }
 
