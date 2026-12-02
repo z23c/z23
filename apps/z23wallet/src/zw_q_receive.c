@@ -75,6 +75,8 @@ void zw_receive_forget(struct zw_receive *r, bool keep_choice)
     r->roster = NULL;
     r->count = 0;
     r->listed_z[0] = 0;
+    r->fresh_z[0] = 0;
+    r->fresh = false;
     r->transparent_confirmed = false;
     r->creating = r->create_failed = r->lookup_done = r->lookup_failed = false;
     if (!keep_choice) {

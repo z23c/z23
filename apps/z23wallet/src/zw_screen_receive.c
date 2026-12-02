@@ -29,8 +29,8 @@ const char *zw_receive_address(const struct zw_model *m)
     if (m->rcv.selected[0])
         return zw_receive_roster_has(&m->rcv, m->rcv.selected) ? m->rcv.selected : NULL;
     if (zw_receive_address_index(m->rcv.fresh_z) == network) return m->rcv.fresh_z;
-    listed = listed_sapling(m->rcv.list, network);
-    if (!listed) listed = listed_sapling(m->bal, network);
+    listed = m->rcv.fresh ? listed_sapling(m->rcv.list, network) : NULL;
+    if (!listed && m->rcv.fresh) listed = listed_sapling(m->bal, network);
     if (listed) return listed;
     return zw_receive_address_index(m->rcv.listed_z) == network ? m->rcv.listed_z : NULL;
 }

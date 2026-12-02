@@ -242,7 +242,6 @@ static void invalidate_spend_snapshot(struct app *a, bool keep_choice)
     a->bench_wallet_fresh = false;
     free(a->model.rcv.list);
     a->model.rcv.list = NULL;
-    a->model.rcv.fresh = false;
     zw_send_cancel_review(a->model.send, a->ui);
 }
 
@@ -262,7 +261,6 @@ static void update_wallet_freshness(struct app *a, enum zw_query kind, bool curr
     else if (current && kind == ZW_Q_WALLET) a->bench_wallet_fresh = ok;
     if (current && ok && kind == ZW_Q_BALANCES) {
         if (a->ui && a->screen == ZW_SCREEN_HOME) gui_ui_mark_node(a->ui, "h_balances");
-        a->model.rcv.fresh = true;
         (void)shield_snapshot(a);
     }
 }

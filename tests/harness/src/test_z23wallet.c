@@ -2707,6 +2707,42 @@ static bool receive_qr_matches(struct scene *s, const char *address)
     return ok;
 }
 
+static void test_receive_reconnect_ownership(void)
+{
+    struct zw_model m;
+    zw_model_init(&m, ZW_PROFILE_ZCLASSICD);
+    m.conn = ZW_CONN_ONLINE;
+    m.profile = ZW_PROFILE_ZCLASSICD;
+    m.have_chain = m.have_wallet = m.rcv.fresh = true;
+    snprintf(m.chain.chain, sizeof(m.chain.chain), "main");
+    m.port = 8232;
+    m.bal = receive_row(SEND_Z1, ZW_ADDR_SAPLING);
+    m.rcv.transparent = m.rcv.transparent_confirmed = true;
+    snprintf(m.rcv.transparent_address, sizeof(m.rcv.transparent_address), "%s", SEND_T1);
+    struct zw_result r = {.kind = ZW_Q_CHAIN, .profile = m.profile, .port = m.port,
+                          .err = ZW_ERR_REFUSED, .generation = m.generation};
+    uint32_t initial = m.generation;
+    (void)zw_model_apply(&m, &r);
+    CHECK("a refused connection retires the wallet session and retains the labeled offline balance",
+          m.conn == ZW_CONN_REFUSED && m.generation != initial && m.wallet_cached && m.bal);
+    r.err = ZW_OK;
+    snprintf(r.chain.chain, sizeof(r.chain.chain), "main");
+    CHECK("a late reply from the previous session cannot reconnect the wallet",
+          !zw_model_apply(&m, &r) && m.conn == ZW_CONN_REFUSED);
+    r.generation = m.generation;
+    (void)zw_model_apply(&m, &r);
+    CHECK("same-port chain response alone cannot publish a previous public destination",
+          m.conn == ZW_CONN_ONLINE && !zw_receive_address(&m));
+    m.rcv.transparent = false;
+    CHECK("old private balance rows cannot supply a destination after reconnect", !zw_receive_address(&m));
+    r.kind = ZW_Q_RECEIVE;
+    snprintf(r.receive_addresses[0], sizeof(r.receive_addresses[0]), "%s", SEND_Z0);
+    (void)zw_model_apply(&m, &r);
+    const char *fresh = zw_receive_address(&m);
+    CHECK("reconnected Receive displays the address from the new wallet read", fresh && !strcmp(fresh, SEND_Z0));
+    zw_model_free(&m);
+}
+
 static void test_receive_qr(void)
 {
     struct scene s = {0};
@@ -2735,6 +2771,7 @@ static void test_receive_refuses(void)
     struct zw_balances *bal = receive_row(SEND_Z1, ZW_ADDR_SAPLING);
     zw_model_init(&m, ZW_PROFILE_Z23);
     m.bal = bal;
+    m.rcv.fresh = true;
     CHECK("receive needs a balance list", bal != NULL);
     if (!bal) return;
     CHECK("offline receive address stays hidden", zw_receive_address(&m) == NULL);
@@ -3062,6 +3099,7 @@ static void test_receive_screen(void)
     zw_model_init(&s.m, ZW_PROFILE_Z23);
     s.m.conn = ZW_CONN_ONLINE;
     s.m.bal = receive_row(SEND_T1, ZW_ADDR_PUBLIC);
+    s.m.rcv.fresh = true;
     s.m.have_chain = true;
     snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
     if (s.m.bal) {
@@ -3186,6 +3224,7 @@ int test_z23wallet(void)
     test_reported_network_banner();
     test_receive_refuses();
     test_receive_qr();
+    test_receive_reconnect_ownership();
     test_receive_unfunded();
     test_receive_inventory();
     test_create_owner_mode();

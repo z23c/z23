@@ -133,6 +133,7 @@ static void apply_ok(struct zw_model *m, struct zw_result *r)
         free(m->bal);
         m->bal = r->bal;
         r->bal = NULL;
+        m->rcv.fresh = m->bal != NULL;
         break;
     default: m->wallet_cached = false; m->wallet = r->wallet; m->have_wallet = true; break;
     }
@@ -250,6 +251,10 @@ bool zw_model_apply(struct zw_model *m, struct zw_result *r)
     if (r->err != ZW_OK) apply_error(m, r);
     else apply_ok(m, r);
     if (m->conn != ZW_CONN_ONLINE) m->wallet_cached = m->have_wallet;
+    if (before.conn == ZW_CONN_ONLINE && m->conn != ZW_CONN_ONLINE && before.generation == m->generation) {
+        zw_receive_forget(&m->rcv, false);
+        m->generation++;
+    }
     zw_result_release(r);
     before.bal = m->bal; /* the table pointer alone is compared by bal_changed */
     return bal_changed || memcmp(&before, m, sizeof(*m)) != 0;
