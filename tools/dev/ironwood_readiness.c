@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #define PATH_CAP 1024
+#define REPLAY_DIR_TEMPLATE "build/ironwood-replay/run.XXXXXX"
 struct check {
   const char *name, *group, *mode;
   const char *status;
@@ -342,6 +343,19 @@ static bool linked_verdict_selftest(void) {
   return verdict_pass(linked, &present) && present &&
          !verdict_pass(module, &present) && present;
 }
+/* The externally supplied --run directory must leave room for every
+ * artifact name, its separator and the terminating NUL. */
+static bool group_dir_fits(const char *dir) {
+  size_t suffix = sizeof("/runner.sha256");
+  for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+    size_t length = strlen(checks[i].name) + sizeof("/.status");
+    if (length > suffix)
+      suffix = length;
+  }
+  return *dir && suffix <= PATH_CAP && strlen(dir) <= PATH_CAP - suffix;
+}
+
+
 static int selftest(void) {
   char path[PATH_CAP];
   const char *tmp = getenv("TMPDIR");
@@ -412,6 +426,11 @@ static int selftest(void) {
       "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
   ok &= banner_selftest(path);
   ok &= linked_verdict_selftest();
+  char long_dir[PATH_CAP];
+  memset(long_dir, 'x', sizeof(long_dir) - 1);
+  long_dir[sizeof(long_dir) - 1] = 0;
+  ok &= group_dir_fits(REPLAY_DIR_TEMPLATE) && !group_dir_fits("") &&
+        !group_dir_fits(long_dir);
   ok &= malformed_banner_selftest(path);
   ok &= fresh_sync_selftest(path);
   unlink(path);
@@ -527,6 +546,10 @@ static bool invalidate_group_results(const char *dir) {
   return true;
 }
 static int run_groups(const char *dir, const char *runner_path) {
+  if (!group_dir_fits(dir)) {
+    fputs("ironwood replay: invalid evidence directory length\n", stderr);
+    return 1;
+  }
   char path[PATH_CAP], initial_node[65], node[65], runner[65];
   snprintf(path, sizeof(path), "%s/node.sha256", dir);
   if (!read_line(path, initial_node, sizeof(initial_node)) ||
@@ -550,7 +573,7 @@ static int run_groups(const char *dir, const char *runner_path) {
   return ok ? 0 : 1;
 }
 struct replay {
-  char dir[PATH_CAP], before[256], after[256], head[64], node[65];
+  char dir[sizeof(REPLAY_DIR_TEMPLATE)], before[256], after[256], head[64], node[65];
   char runner[65], runner_path[PATH_CAP];
   const char *failure;
 };
@@ -643,7 +666,7 @@ static int replay(void) {
     perror("replay directory");
     return 1;
   }
-  struct replay r = {.dir = "build/ironwood-replay/run.XXXXXX",
+  struct replay r = {.dir = REPLAY_DIR_TEMPLATE,
                      .failure = "source_before"};
   if (!mkdtemp(r.dir)) {
     perror("mkdtemp");
