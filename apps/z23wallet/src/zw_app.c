@@ -355,6 +355,7 @@ static void drain(struct app *a)
         enqueue(a, ZW_Q_INFO);
         enqueue(a, ZW_Q_WALLET);
         enqueue(a, ZW_Q_BALANCES);
+        page_poll(a);
     }
     a->was_online = online;
     gui_window_timer_set(a->win, T_POLL, poll_delay_ms(a), false);
