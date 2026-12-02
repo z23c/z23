@@ -16,13 +16,10 @@ nothing from `core/` or `engine/`, and the node binary links nothing from it.
 make game          # links build/bin/z23-skycombat  (needs X11 + GL headers)
 make game-check    # compiles the game and raylib to objects only, no window
 ./build/bin/z23-skycombat
+# Request 120 fps rendering with 60 Hz simulation; actual rate depends on the display.
+# Interactive only: incompatible with --qa-frames, --agent-stdio and resident agent mode.
+./build/bin/z23-skycombat --render-fps=120
 ```
-
-For a requested 120-frame-per-second interactive render loop with 60 Hz
-simulation ticks, run `z23-skycombat --render-fps=120`. The achieved
-presentation rate depends on the display and graphics environment. This
-option cannot be combined with `--qa-frames`, `--agent-stdio`, or resident
-agent mode.
 
 For a bounded launch health check on Linux, macOS or Windows, run the same
 native game binary with a frame count:
