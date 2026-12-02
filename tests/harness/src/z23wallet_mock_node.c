@@ -177,6 +177,11 @@ static void hold_silent(struct zw_mock *m, int delay_ms)
 static void reply_error_text(platform_socket_t c, const char *text)
 {
     char out[9000];
+    if (text[0] == '"') { /* Native RPC can return a JSON string as the error. */
+        snprintf(out, sizeof(out), "{\"result\":null,\"error\":%s,\"id\":1}", text);
+        send_reply(c, 500, out);
+        return;
+    }
     int code = atoi(text);
     const char *tab = strchr(text, '\t');
     snprintf(out, sizeof(out), "{\"result\":null,\"error\":{\"code\":%d,\"message\":\"%s\"},\"id\":1}",
