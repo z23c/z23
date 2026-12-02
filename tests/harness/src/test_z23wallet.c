@@ -2620,7 +2620,6 @@ static void test_receive_reconnect(void)
         app_case_down(&a, &n);
         return;
     }
-    write_file(n.dir, "z_listaddresses.json", "[\"" SEND_Z1 "\"]");
     set_screen(&a, ZW_SCREEN_RECEIVE);
     settle(&a);
     zw_mock_set_auth(n.mock, "other:fixture");
