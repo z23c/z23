@@ -69,6 +69,15 @@ them so the hand measurement is retired, not repeated.
    and path. The facts table keeps only verified structural rules.
 6. **Hermetic by construction.** Every gate declares its inputs. An
    undeclared input, such as the network, is refused rather than retried.
+7. **Scope every lifetime.** Scratch for one call comes from the reply's
+   frame: `zcl_reply_alloc` hands it out and the kernel collects it when the
+   reply is freed, so a handler allocates and writes no `free`, on any
+   return path. Memory that must outlive the call keeps an explicit owner,
+   a store, which releases it where it releases its own. The `raw-free`
+   ratchet counts every `free` in the handler layer and only goes down.
+ <!-- claim: symbol-present zcl_reply_alloc engine/modules/kernel/include/kernel/command_registry.h # the reply owns a scratch frame -->
+ <!-- claim: symbol-present zcl_frame_free platform/modules/base/include/base/frame.h # one release point per frame -->
+ <!-- claim: gate-passes check-hardening-ratchet # raw-free rows only shrink -->
 
 ## What stays
 
@@ -103,7 +112,7 @@ Each lands alone and leaves the tree working.
 
 | # | Slice | Done when | Status on 2026-12-01 |
 |---|---|---|---|
-| 1 | Telemetry at orient | `lab brief` carries the 24 h throughput, and `dev land stats` reports first-pass yield and lead time | in flight |
+| 1 | Telemetry at orient | `lab brief` carries the 24 h throughput, and `dev land stats` reports first-pass yield and lead time | landed 2026-12-02 |
 | 2 | Hermetic proofs | every proof step declares its inputs and none opens the network | measured, not started |
 | 3 | Receipt schema | the proof emits a receipt per gate with its input hash, verdict and log hash; receipts append to an MMB whose root is published; nothing consumes it yet | not started |
 | 4 | Keys and policy | a qualified signer set and the per-class gate and quorum table live in a `.def`; the integrator accepts a qualified receipt | not started; the land-path design slice owns the first trust rule |
@@ -120,6 +129,9 @@ queue path and can land while it is being redesigned.
 - A change that makes `main` believe a location instead of a signature moves
   against this design.
 - A new gate declares its inputs in the same change.
+- A handler writes no `free`: its scratch comes from the reply's frame.
+  A new `free` in the handler layer moves against this design; lower a
+  `raw-free` row instead.
 - Replace a note that names a model, a host or a tier as the reason for a
   decision with a measurement, or delete it.
 - Measure before and after with `z23 dev land stats`. A slice that moves

@@ -12,11 +12,17 @@
  * Rules today:
  *   banned-str   calls to strcpy, strcat, sprintf, vsprintf, gets
  *   local-reader a struct definition named *_reader, *_cursor or *_rd
- * Scope: git-tracked *.c and *.h, minus vendor/, tests/ and tools/lint/.
+ *   raw-free     calls to free, in tools/command/ only: a handler's
+ *                scratch comes from the reply's frame (zcl_reply_alloc,
+ *                collected by zcl_command_reply_free), so a raw free there
+ *                is a lifetime managed by hand
+ * Scope: git-tracked *.c and *.h, minus vendor/, tests/ and tools/lint/;
+ * a rule may narrow that to a path prefix.
  * Escape: `// hardening-ok: <reason>` on the same line (reason required).
  *
  * Shrink-only: the baseline is also compared with its merge-base (origin/main)
  * version; a raised count or new row fails (as check_determinism_ratchet.sh).
+ * A rule with no row at that anchor starts its record with this baseline.
  * A line of 8192+ bytes is a hard FAIL (file:line), never a silent skip.
  *
  * Modes: (default) check | --write-baseline | --selftest (main.c).
@@ -33,7 +39,7 @@
 #include <sys/stat.h>
 #include "lintc.h"
 
-enum { HR_MAX = 8192, HR_PATH = 512, HR_LINES = 6, HR_RULES = 2,
+enum { HR_MAX = 8192, HR_PATH = 512, HR_LINES = 6, HR_RULES = 3,
        HR_FILE_FLOOR = 400 };
 
 struct hr_row {
@@ -49,7 +55,8 @@ struct hr_set {
 };
 
 typedef int (*hr_scan_fn)(const char *scrubbed, size_t n);
-struct hr_rule { const char *name; hr_scan_fn scan; };
+/* scope: a path prefix the rule counts in, or NULL for the whole scope. */
+struct hr_rule { const char *name; const char *scope; hr_scan_fn scan; };
 
 static const char k_baseline_default[] =
     "tools/lint/hardening_ratchet_baseline.txt";
@@ -154,9 +161,34 @@ static int hr_scan_reader(const char *s, size_t n)
     return hits;
 }
 
+/* ── rule raw-free ──────────────────────────────────
+ *
+ * The token `free` followed by `(`: a call to libc free, not a member
+ * call (p->free, ops.free) and not a longer name (json_free, xfree). */
+static int hr_scan_raw_free(const char *s, size_t n)
+{
+    int hits = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (!hr_idc((unsigned char)s[i])) {
+            i++;
+            continue;
+        }
+        size_t b = i;
+        while (i < n && hr_idc((unsigned char)s[i]))
+            i++;
+        size_t j = lc_skip_ws(s, i, n);
+        if (j < n && s[j] == '(' && i - b == 4 && memcmp(s + b, "free", 4) == 0
+            && (b == 0 || (s[b - 1] != '.' && s[b - 1] != '>')))
+            hits++;
+    }
+    return hits;
+}
+
 static const struct hr_rule k_rules[HR_RULES] = {
-    { "banned-str", hr_scan_banned },
-    { "local-reader", hr_scan_reader },
+    { "banned-str", NULL, hr_scan_banned },
+    { "local-reader", NULL, hr_scan_reader },
+    { "raw-free", "tools/command/", hr_scan_raw_free },
 };
 
 static int hr_rule_id(const char *name)
@@ -165,6 +197,12 @@ static int hr_rule_id(const char *name)
         if (strcmp(k_rules[i].name, name) == 0)
             return i;
     return -1;
+}
+
+/* Does the rule count in this file? */
+static int hr_rule_applies(const struct hr_rule *r, const char *path)
+{
+    return !r->scope || strncmp(path, r->scope, strlen(r->scope)) == 0;
 }
 
 /* ── escape comment ────────────────────────────────────────────────────── */
@@ -250,7 +288,10 @@ static int hr_scan_line(struct hr_set *s, struct cstrip *st, const char *path,
     if (hr_has_hatch(line))
         return 0;
     for (int r = 0; r < HR_RULES; r++) {
-        int hits = k_rules[r].scan(scrubbed, n);
+        int hits;
+        if (!hr_rule_applies(&k_rules[r], path))
+            continue;
+        hits = k_rules[r].scan(scrubbed, n);
         if (hits && hr_note(s, r, path, lineno, hits))
             return 2;
     }
@@ -390,7 +431,11 @@ static int hr_write_baseline(struct hr_set *live, const char *path)
           "# Adding a row or raising a number is not a fix; mark a justified\n"
           "# line in place with `// hardening-ok: <reason>` instead.\n"
           "# Rules: banned-str (strcpy strcat sprintf vsprintf gets),\n"
-          "#        local-reader (struct *_reader, *_cursor, *_rd definitions).\n"
+          "#        local-reader (struct *_reader, *_cursor, *_rd definitions),\n"
+          "#        raw-free (free() in tools/command/ only: a handler's scratch\n"
+          "#        comes from zcl_reply_alloc and is collected by\n"
+          "#        zcl_command_reply_free; a raw free there is a hand-managed\n"
+          "#        lifetime).\n"
           "# core/ rows are counted and frozen like the rest of core/.\n"
           "# Regenerate: z23-lint check-hardening-ratchet --write-baseline\n",
           f);
@@ -444,7 +489,11 @@ static int hr_judge(struct hr_set *live, struct hr_set *base, FILE *out)
     if (over) {
         fputs("  Use snprintf with a truncation check / a stream_read_* "
               "reader, or mark the line\n  // hardening-ok: <reason>. "
-              "Raising a baseline number is NOT a fix.\n", out);
+              "Raising a baseline number is NOT a fix.\n"
+              "  raw-free: a handler's scratch comes from "
+              "zcl_reply_alloc(reply, n, label) and is\n  collected by "
+              "zcl_command_reply_free; memory that outlives the call "
+              "belongs to a store.\n", out);
         return 1;
     }
     fprintf(out, "[check_hardening_ratchet] PASS (%d finding(s), %d row(s) "
@@ -459,14 +508,25 @@ static int hr_judge(struct hr_set *live, struct hr_set *base, FILE *out)
  * tools/lint/check_determinism_ratchet.sh: no flag, no commit-message
  * escape and no reason column admits growth; the in-place
  * `// hardening-ok: <reason>` on the offending line is the only exemption,
- * and it lives in the source, not the baseline. Returns 1 on growth. */
+ * and it lives in the source, not the baseline. Returns 1 on growth.
+ *
+ * A rule with no row at the anchor starts its record with this baseline,
+ * the same way a missing ancestor baseline is a first commit of the record.
+ * That cannot reset an existing rule: the anchor's file cannot be
+ * rewritten, and a rule's rows cannot be dropped while its findings remain,
+ * since hr_judge fails every finding over a baseline of 0. */
 static int hr_shrink_judge(struct hr_set *cur, struct hr_set *old, FILE *out)
 {
+    int at_anchor[HR_RULES] = { 0 };
     int grew = 0;
+    for (int i = 0; i < old->n; i++)
+        at_anchor[old->v[i].rule] = 1;
     for (int i = 0; i < cur->n; i++) {
         const struct hr_row *c = &cur->v[i];
         const struct hr_row *o = hr_find(old, c->rule, c->path);
         int was = o ? o->count : 0;
+        if (!at_anchor[c->rule])
+            continue;
         if (c->count <= was)
             continue;
         if (!grew)
@@ -686,6 +746,29 @@ static void hr_st_reader(void)
                "local-reader old/m.h");
 }
 
+static void hr_st_raw_free(void)
+{
+    hr_st_case("free in a handler file fails with no row", "tools/command/a.c",
+               "void f(char *p) { free(p); }\n", "", 1,
+               "raw-free tools/command/a.c: 1");
+    hr_st_case("free with space before ( and in a comment-free macro body",
+               "tools/command/b.c", "free (p);\nif (p) free(p); else free(q);\n",
+               "", 1, "3 finding(s), baseline 0");
+    hr_st_case("json_free xfree freed p->free ops.free do not match",
+               "tools/command/c.c",
+               "json_free(&v);\nxfree(p);\nfreed(p);\np->free(p);\nops.free(p);\n"
+               "int free_count = 1;\nchar *s = \"free(p)\";\n", "", 0, "PASS");
+    hr_st_case("free outside tools/command is not this rule's to count",
+               "engine/modules/kernel/src/x.c", "void f(char *p) { free(p); }\n",
+               "", 0, "PASS");
+    hr_st_case("raw-free baseline counts per file and may tighten",
+               "tools/command/d.c", "free(a);\nfree(b);\n",
+               "raw-free tools/command/d.c 2\n", 0, "PASS");
+    hr_st_case("hardening-ok with reason exempts a free", "tools/command/e.c",
+               "free(store->borrowed); /* hardening-ok: the store's own release */\n",
+               "", 0, "PASS");
+}
+
 /* Finding: a line the scrubber cannot take must FAIL, never be skipped. */
 static void hr_st_longline(void)
 {
@@ -744,6 +827,16 @@ static void hr_st_shrink(void)
     hr_st_shrink_case("baseline unchanged or lowered passes",
                       "banned-str a.c 2\n", "banned-str a.c 3\n"
                       "local-reader c.h 1\n", 0, NULL);
+    /* A rule new to the anchor starts its record here; an old rule does
+     * not get that admission by sitting beside a new one. */
+    hr_st_shrink_case("a rule with no row at the anchor starts its record",
+                      "banned-str a.c 1\nraw-free tools/command/x.c 7\n"
+                      "raw-free tools/command/y.c 2\n",
+                      "banned-str a.c 1\n", 0, NULL);
+    hr_st_shrink_case("a rule present at the anchor still admits no new row",
+                      "banned-str a.c 1\nraw-free tools/command/y.c 2\n",
+                      "banned-str a.c 1\nraw-free tools/command/x.c 7\n", 1,
+                      "raw-free tools/command/y.c: 0 -> 2 (new row)");
 }
 
 int check_hardening_ratchet_selftest(void)
@@ -753,6 +846,7 @@ int check_hardening_ratchet_selftest(void)
     hr_st_escape();
     hr_st_baseline();
     hr_st_reader();
+    hr_st_raw_free();
     hr_st_longline();
     hr_st_shrink();
     if (hr_st_fails) {

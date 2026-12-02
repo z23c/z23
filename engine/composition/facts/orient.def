@@ -57,3 +57,7 @@ ZCL_FACT("orient", "jsonq_shape",
          "jsonq takes get, raw, type, has, eq, count or keys and a PATH, not jq: there is no -r flag.",
          "tools/jsonq.c",
          "usage: jsonq get|raw|type|has|eq|count|keys PATH")
+ZCL_FACT("orient", "scratch_frame",
+         "A handler writes no free: scratch comes from zcl_reply_alloc(reply, n, label) and zcl_command_reply_free collects it; the raw-free ratchet only goes down.",
+         "engine/modules/kernel/include/kernel/command_registry.h",
+         "zcl_reply_alloc")

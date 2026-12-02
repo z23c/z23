@@ -340,7 +340,7 @@ assert green).
 | `check-pthread-create` | HARD | Thread spawns go through the sanctioned registry, not raw `pthread_create`, across `core/ engine/ contexts/ cognition/ platform/ tools/` (production C roots). Override `// raw-pthread-ok:<reason>`; sites the wider scan uncovered are pinned in `tools/lint/pthread_create_baseline.txt`. |
 | `check-posix-ere-only` | HARD | GNU regex-extension escapes in `tools/*.c` source text (`regcomp(REG_EXTENDED)` is POSIX ERE only; macOS libc rejects GNU `\b`). Override `// posix-ere-ok:<reason>`. |
 | `check-no-runtime-abort` | RATCHET | New runtime `assert(` / `abort(` in network-reachable modules. `_Static_assert` is NOT counted. Override `// abort-ok:<reason>`. |
-| `check-hardening-ratchet` | RATCHET | Per-file, per-rule shrink-only count of `banned-str` (`strcpy`/`strcat`/`sprintf`/`vsprintf`/`gets`) and `local-reader` (new `*_reader`/`*_cursor`/`*_rd` struct definitions) across tracked C. Override `// hardening-ok: <reason>`. |
+| `check-hardening-ratchet` | RATCHET | Per-file, per-rule shrink-only count of `banned-str` (`strcpy`/`strcat`/`sprintf`/`vsprintf`/`gets`), `local-reader` (new `*_reader`/`*_cursor`/`*_rd` struct definitions) and `raw-free` (`free()` in `tools/command/` only) across tracked C. Override `// hardening-ok: <reason>`. |
 
 ### Detailed gates
 
@@ -354,11 +354,19 @@ assert green).
   `can tighten: RULE PATH old->new`, so cleanup lanes never coordinate on the
   baseline. `core/` is counted like everything else. Rules today:
   `banned-str` (calls to `strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`;
-  comments and string literals ignored) and `local-reader` (a struct
-  *definition* named `*_reader`, `*_cursor` or `*_rd`; uses do not count).
+  comments and string literals ignored), `local-reader` (a struct
+  *definition* named `*_reader`, `*_cursor` or `*_rd`; uses do not count)
+  and `raw-free` (a call to `free`, in `tools/command/` only: a handler's
+  scratch comes from the reply's frame, `zcl_reply_alloc`, collected by
+  `zcl_command_reply_free`, so a raw free there is a lifetime managed by
+  hand; a member call such as `p->free` and a longer name such as
+  `json_free` do not count).
   Override on the same line: `// hardening-ok: <reason>` (reason required).
   A later rule is one scanner function and one rule-table row in the gate
-  source. `--write-baseline` regenerates the file; `--selftest` is mandatory.
+  source, with an optional path prefix for its scope. A rule with no row
+  at the merge-base anchor starts its record with the baseline that
+  introduces it and may only shrink after.
+  `--write-baseline` regenerates the file; `--selftest` is mandatory.
   <!-- claim: file-present tools/lint/lintc/gate_hardening_ratchet.c # the gate source -->
   <!-- claim: file-present tools/lint/hardening_ratchet_baseline.txt # the shrink-only baseline -->
   <!-- claim: gate-passes check-hardening-ratchet # the tree stays within its baseline -->
