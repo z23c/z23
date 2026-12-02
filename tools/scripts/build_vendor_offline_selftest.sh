@@ -6,6 +6,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/zcl-vendor-offline-selftest.XXXXXX")"
+# The native child changes directory before invoking the vendor script. Use
+# the same physical spelling for compiler paths and the resulting checkout.
+SANDBOX="$(cd "$SANDBOX" && pwd -P)"
 real_make="$(command -v make)"
 lock_pid=
 wait_lock_selftest()
@@ -48,6 +51,16 @@ lock_pid=$!
 
 mkdir -p "$SANDBOX/tools/scripts" "$SANDBOX/tools/dev" "$SANDBOX/vendor/.cache" \
     "$SANDBOX/vendor/lib" "$SANDBOX/vendor/include" "$SANDBOX/bin"
+# The compiler isolation cases deliberately replace PATH with sandbox/bin and
+# system directories. Preserve this already-running Bash and the selected GNU
+# identity utilities inside that prefix, without exposing host compiler paths.
+[ -x "$BASH" ] || fail 'the active Bash executable is unavailable'
+ln -s "$BASH" "$SANDBOX/bin/bash"
+for tool in sha256sum readlink sort find xargs; do
+    selected="$(command -v "$tool")" || fail "required identity tool not found: $tool"
+    case "$selected" in /*) ;; *) fail "identity tool is not an absolute path: $tool" ;; esac
+    ln -s "$selected" "$SANDBOX/bin/$tool"
+done
 cp "$ROOT/tools/scripts/build_vendor.sh" \
     "$ROOT/tools/scripts/vendor_provenance_lib.sh" \
     "$ROOT/tools/scripts/source_identity_lib.sh" "$SANDBOX/tools/scripts/"

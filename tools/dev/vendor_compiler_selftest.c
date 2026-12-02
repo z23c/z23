@@ -1,5 +1,8 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
  * purpose: Exercise compiler path normalization and native machine identity. */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
 #include <errno.h>
 #include <ftw.h>
@@ -487,10 +490,11 @@ static void external_fixture_cleanup(const struct external_fixture *fixture)
 static bool external_compiler_cases(const char *root, const struct compiler_fixture *compiler)
 {
     const char *tmpdir = external_tmpdir();
-    if (!tmpdir) return false;
+    char physical_tmpdir[PATH_MAX];
+    if (!tmpdir || !realpath(tmpdir, physical_tmpdir)) return false;
     struct external_fixture fixture = {0};
     if (snprintf(fixture.outside, sizeof fixture.outside, "%s/zcl-vendor-outside.XXXXXX",
-                 tmpdir) >= (int)sizeof fixture.outside) return false;
+                 physical_tmpdir) >= (int)sizeof fixture.outside) return false;
     if (!mkdtemp(fixture.outside)) { perror("mkdtemp"); return false; }
     bool ok = external_fixture_setup(&fixture, compiler->path_cc);
     if (ok) ok = external_fixture_probes(root, compiler, &fixture);
