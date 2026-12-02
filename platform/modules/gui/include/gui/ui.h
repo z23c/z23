@@ -25,7 +25,7 @@
 
 enum gui_kind {
     GUI_BOX, GUI_TEXT, GUI_BUTTON, GUI_INPUT, GUI_TABLE, GUI_PROGRESS,
-    GUI_QR,   /* reserved: M2 */
+    GUI_QR,
     GUI_TABS, /* reserved: nav rail is built from buttons in M1 */
     GUI_SPACER, GUI_DIALOG,
     GUI_MENU  /* reserved: context menus land with the Activity screen */
@@ -97,6 +97,7 @@ struct gui_node {
     struct gui_rect frame; /* computed, physical px */
     int32_t nat_w, nat_h;
     uint8_t depth;
+    void (*paint_qr)(struct gui_surface *, struct gui_rect, const char *);
 };
 
 #define GUI_NONE 0xFFFFu
@@ -131,6 +132,9 @@ void gui_input(struct gui_tree *t, const char *id, enum gui_input_kind kind,
 void gui_table(struct gui_tree *t, const char *id, const char *bind,
                const struct gui_column *cols, size_t n);
 void gui_progress(struct gui_tree *t, const char *id, const char *bind);
+/* Paint the current bound payload at the laid-out physical size. */
+void gui_qr(struct gui_tree *t, const char *id, const char *bind, int16_t side,
+            void (*paint)(struct gui_surface *, struct gui_rect, const char *));
 void gui_spacer(struct gui_tree *t, int16_t grow);
 void gui_dialog(struct gui_tree *t, const char *id, const char *title,
                 const char *cancel_action);

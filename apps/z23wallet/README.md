@@ -16,7 +16,7 @@ with memos, the privacy badge, beta13's validations, the confirm dialog and
 the keyed z_sendmany with status polling; see "Send" below). Receive shows an
 existing private receiving address. If the balance table has no Sapling address,
 Receive asks the connected wallet for its addresses so an unfunded address can
-receive its first payment. Activity lists transactions from the connected
+receive its first payment. Scan the QR code or copy the displayed address. Activity lists transactions from the connected
 wallet, including pending and maturing payments. Open a row to inspect its
 details or memo. When a memo includes a reply address, Reply opens an editable
 Send draft. All amounts are

@@ -119,7 +119,8 @@ comparing the canonical `gui_tree_dump` text. Decision:
 
 * Text coverage is Basic Latin (the vendored Inter subsets); other code points
   draw `?`. A later font lane adds a C23 subsetter. UI strings are ASCII.
-* Reserved, not implemented: `GUI_QR` (M2), `GUI_TABS`, `GUI_MENU`, scrolling
+* `GUI_QR` paints its bound payload through the supplied QR renderer.
+* Reserved, not implemented: `GUI_TABS`, `GUI_MENU`, scrolling
   boxes, word-wise double-click selection (double-click selects all), IME
   composition, accessibility provider, light theme.
 * `-ffp-contract=off` is required for byte-identical goldens; goldens are pinned

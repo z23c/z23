@@ -10,7 +10,8 @@
 # The program links neither core/ nor engine/: platform modules only.
 Z23WALLET_DIR := apps/z23wallet
 Z23WALLET_APP_SRCS := $(sort $(wildcard $(Z23WALLET_DIR)/src/*.c))
-Z23WALLET_SRCS := $(Z23WALLET_APP_SRCS) $(GUI_SRCS) $(GUI_DEP_SRCS)
+Z23WALLET_SRCS := $(Z23WALLET_APP_SRCS) $(GUI_SRCS) $(GUI_DEP_SRCS) \
+    platform/modules/encoding/src/qr.c platform/modules/encoding/src/qrcodegen_backend.c
 # main.c owns main(); the test binary supplies its own.
 Z23WALLET_TEST_SRCS := $(filter-out $(Z23WALLET_DIR)/src/main.c,$(Z23WALLET_APP_SRCS))
 Z23WALLET_TEST_INCLUDES = -I$(Z23WALLET_DIR)/src
@@ -24,7 +25,7 @@ Z23WALLET_DEBUG := $(BIN_DIR)/z23-wallet.debug
 Z23WALLET_INC := -I$(Z23WALLET_DIR)/src -Iplatform/modules/gui/include -Iplatform/modules/gui/src \
 	-Iplatform/modules/base/include -Iplatform/modules/json/include \
 	-Iplatform/modules/util/include -Iplatform/modules/sha3/include \
-	-Iplatform/modules/platform/include
+	-Iplatform/modules/platform/include -Iplatform/modules/encoding/include
 
 # ---- release profile --------------------------------------------------------
 # Measured on the integrated wallet (every page), Windows 10, MSYS2 UCRT64 gcc

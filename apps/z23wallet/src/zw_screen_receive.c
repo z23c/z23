@@ -1,8 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: the Receive screen. Shows one private address the wallet already
- * holds so another person can pay it. Does not create an address, open a
- * socket, or draw a code. */
+ * holds, with a scannable QR encoding the exact displayed address. */
 #include "zw.h"
+#include "encoding/qr.h"
 
 static const char *listed_sapling(const struct zw_balances *list, int network)
 {
@@ -52,16 +52,46 @@ void zw_receive_publish(const struct zw_model *m, struct gui_ui *ui)
     gui_ui_set(ui, "receive.note", receive_note(m, addr));
 }
 
+static void paint_receive_qr(struct gui_surface *surface, struct gui_rect frame, const char *address)
+{
+    struct qr_matrix code;
+    if (!address || !*address || !qr_matrix_encode(address, &code, NULL, 0)) return;
+    int32_t width = (int32_t)code.width;
+    int32_t available = frame.w < frame.h ? frame.w : frame.h;
+    int32_t module = available / (width + 2 * (int32_t)ZCL_QR_QUIET_MODULES);
+    int32_t side = module * (width + 2 * (int32_t)ZCL_QR_QUIET_MODULES);
+    struct gui_rect card = {frame.x + (frame.w - side) / 2, frame.y + (frame.h - side) / 2, side, side};
+    gui_fill_rect(surface, card, 0xffffff);
+    int32_t x0 = card.x + module * (int32_t)ZCL_QR_QUIET_MODULES;
+    int32_t y0 = card.y + module * (int32_t)ZCL_QR_QUIET_MODULES;
+    for (int32_t y = 0; y < width; ++y)
+        for (int32_t x = 0; x < width; ++x)
+            if (code.modules[y * width + x])
+                gui_fill_rect(surface, (struct gui_rect){x0 + x * module, y0 + y * module, module, module}, 0);
+    qr_matrix_free(&code);
+}
+
 void zw_screen_receive_build(struct gui_tree *t, const struct zw_model *m)
 {
     zw_group_begin(t, "r_group", "Receive", 26, 17, true);
+    bool share = zw_receive_address(m) != NULL;
+    if (share) {
+        gui_box(t, "r_share", GUI_ROW, GS_BODY);
+        gui_attr(t, GUI_A_GAP, 14);
+        gui_qr(t, "r_qr", "receive.address", 196, paint_receive_qr);
+        gui_box(t, "r_details", GUI_COL, GS_BODY);
+        gui_attr(t, GUI_A_GROW, 1);
+        gui_attr(t, GUI_A_GAP, 6);
+    }
     gui_text_bind(t, "r_note", GS_MUTED, "receive.note");
     gui_flag(t, GUI_F_WRAP);
     gui_text_bind(t, "r_address", GS_AMOUNT_MONO, "receive.address");
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-    if (zw_receive_address(m)) {
+    if (share) {
         gui_button(t, "r_copy", GS_BUTTON, "Copy address", "receive.copy");
         gui_attr(t, GUI_A_W, 128);
+        gui_end(t);
+        gui_end(t);
     }
     gui_spacer(t, 1);
     zw_group_end(t, 25, 12);

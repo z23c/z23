@@ -190,6 +190,16 @@ void gui_progress(struct gui_tree *t, const char *id, const char *bind)
     if (n && !put_str(n->bind, sizeof(n->bind), bind)) fail(t, "bind key too long");
 }
 
+void gui_qr(struct gui_tree *t, const char *id, const char *bind, int16_t side,
+            void (*paint)(struct gui_surface *, struct gui_rect, const char *))
+{
+    struct gui_node *n = add(t, GUI_QR, id, GS_BODY);
+    if (!n) return;
+    if (!put_str(n->bind, sizeof(n->bind), bind)) fail(t, "bind key too long");
+    n->w = n->h = side;
+    n->paint_qr = paint;
+}
+
 void gui_spacer(struct gui_tree *t, int16_t grow)
 {
     struct gui_node *n = add(t, GUI_SPACER, "", GS_BODY);

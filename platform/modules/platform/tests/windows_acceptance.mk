@@ -519,6 +519,7 @@ ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_SOURCES := \
 	tests/harness/src/z23wallet_headless_windows_acceptance.c \
 	tests/harness/src/z23wallet_mock_node.c \
 	$(filter-out apps/z23wallet/src/main.c,$(wildcard apps/z23wallet/src/*.c)) \
+	platform/modules/encoding/src/qr.c platform/modules/encoding/src/qrcodegen_backend.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_GUI_DEPS)
 ZCL_WINDOWS_ACCEPTANCE_z23wallet_headless_LIBS := -luser32 -lgdi32 -lshell32 -lws2_32 $(ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB)
 # ── The Windows-only headless process launcher ──────────────────────────────

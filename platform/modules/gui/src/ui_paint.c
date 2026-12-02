@@ -357,6 +357,9 @@ static void paint_node(struct gui_ui *ui, struct gui_surface *s, uint16_t i)
     case GUI_INPUT: gui_ui_input_paint(ui, s, n); break;
     case GUI_TABLE: gui_ui_table_paint(ui, s, n); break;
     case GUI_PROGRESS: paint_progress(ui, s, n); break;
+    case GUI_QR:
+        if (n->paint_qr) n->paint_qr(s, n->frame, gui_ui_get(ui, n->bind));
+        break;
     default: break;
     }
 }

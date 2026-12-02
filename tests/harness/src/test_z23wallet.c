@@ -6,6 +6,7 @@
  * model and sync verdict, the beta13 Home shell geometry and the screen
  * goldens rendered headless from fixture replies. Isolated temp directories
  * only; no real node, key, address or balance is touched. */
+#include "encoding/qr.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2609,6 +2610,59 @@ static struct zw_balances *receive_row(const char *addr, uint8_t kind)
     return bal;
 }
 
+static bool receive_qr_pixels(const struct gui_surface *s, struct gui_rect f, const struct qr_matrix *q)
+{
+    int width = (int)q->width, quiet = (int)ZCL_QR_QUIET_MODULES;
+    int grid = width + 2 * quiet;
+    int module = (f.w < f.h ? f.w : f.h) / grid, side = grid * module;
+    int left = f.x + (f.w - side) / 2, top = f.y + (f.h - side) / 2;
+    if (module < 2 || left < 0 || top < 0 || left + side > s->w || top + side > s->h) return false;
+    for (int y = 0; y < side; ++y) {
+        int row = y / module - quiet;
+        for (int x = 0; x < side; ++x) {
+            int col = x / module - quiet;
+            bool black = row >= 0 && row < width && col >= 0 && col < width && q->modules[row * width + col];
+            if ((s->px[(top + y) * s->stride + left + x] & 0xffffffu) != (black ? 0u : 0xffffffu)) return false;
+        }
+    }
+    return true;
+}
+
+static bool receive_qr_matches(struct scene *s, const char *address)
+{
+    struct gui_cpu_frame frame;
+    struct qr_matrix expected;
+    const struct gui_node *node = node_of(s, "r_qr");
+    if (!node || !gui_cpu_acquire(s->win, &frame) || !qr_matrix_encode(address, &expected, NULL, 0)) return false;
+    struct gui_surface surf = gui_surface_from_frame(&frame);
+    gui_ui_paint(s->ui, &surf, NULL, 0);
+    bool ok = receive_qr_pixels(&surf, node->frame, &expected);
+    qr_matrix_free(&expected);
+    return ok;
+}
+
+static void test_receive_qr(void)
+{
+    struct scene s = {0};
+    zw_model_init(&s.m, ZW_PROFILE_Z23);
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.have_chain = true;
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
+    snprintf(s.m.rcv.fresh_z, sizeof(s.m.rcv.fresh_z), "%s", SEND_Z0);
+    scene_render(&s, ZW_SCREEN_RECEIVE, 640, 420, 0.5f);
+    CHECK("minimum Receive view paints whole modules and four quiet modules", receive_qr_matches(&s, SEND_Z0));
+    snprintf(s.m.rcv.fresh_z, sizeof(s.m.rcv.fresh_z), "%s", SEND_Z1);
+    zw_receive_publish(&s.m, s.ui);
+    CHECK("repainting the same tree uses the newly displayed address", receive_qr_matches(&s, SEND_Z1));
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "test");
+    scene_render(&s, ZW_SCREEN_RECEIVE, 640, 420, 1.5f);
+    CHECK("switching networks hides the previous QR", !node_of(&s, "r_qr"));
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "main");
+    s.m.conn = ZW_CONN_REFUSED;
+    scene_render(&s, ZW_SCREEN_RECEIVE, 640, 420, 1.0f);
+    CHECK("disconnecting hides the previous QR", !node_of(&s, "r_qr"));
+    scene_free(&s);
+}
 static void test_receive_refuses(void)
 {
     struct zw_model m;
@@ -2804,6 +2858,7 @@ int test_z23wallet(void)
     test_ironwood_connection_banners();
     test_reported_network_banner();
     test_receive_refuses();
+    test_receive_qr();
     test_receive_unfunded();
     test_receive_network_switch();
     test_receive_screen();
