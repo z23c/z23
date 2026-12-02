@@ -74,7 +74,6 @@ engine/composition/src/boot_mint_anchor_preflight.c	boot_mint_anchor_preflight_d
 engine/composition/src/bundle_exporter.c	bundle_exporter_at_tip_ok_for_test
 engine/composition/src/bundle_exporter.c	bundle_exporter_dump_state_json
 engine/composition/src/bundle_exporter.c	bundle_exporter_export_due_for_test
-engine/composition/src/bundle_exporter.c	bundle_exporter_register_service
 engine/composition/src/bundle_exporter.c	bundle_exporter_source_identity_is_exact_for_test
 engine/composition/src/bundle_exporter.c	bundle_exporter_start
 engine/composition/src/bundle_exporter.c	bundle_exporter_stop
