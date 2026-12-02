@@ -428,7 +428,7 @@ static bool funds_error(int64_t total, const struct zw_funds *f, bool testnet, c
 }
 
 bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bool syncing, bool testnet,
-                      char *err, size_t cap)
+                      const char *chain, char *err, size_t cap)
 {
     if (p->fee < 0 || p->fee > ZW_MAX_MONEY) {
         snprintf(err, cap, "Enter a valid network fee with up to eight decimal places.");
