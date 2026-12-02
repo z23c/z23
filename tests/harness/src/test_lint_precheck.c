@@ -13,6 +13,7 @@
 #include "lint/lintc/lintc_commands.h"
 #include "lint/lintc/precheck_base.h"
 #include "util/spawn.h"
+#include "platform/os_proc.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -20,6 +21,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utime.h>
 
 #if !defined(_WIN32)
 
@@ -377,13 +379,139 @@ static int test_lsel_precheck_no_origin(void)
     return failures;
 }
 
+static bool lsel_pc_image_copy(const char *source, const char *target, int marker)
+{
+    const char *argv[] = {"cp", source, target, NULL};
+    char output[256]; struct zcl_spawn_evidence evidence = {0};
+    if (zcl_spawn_capture_evidence(argv, output, sizeof output, 30000, &evidence) != 0)
+        return false;
+    FILE *file = fopen(target, "ab");
+    if (!file) return false;
+    bool ok = fputc(marker, file) != EOF;
+    if (fclose(file) != 0) ok = false;
+    return ok && chmod(target, 0700) == 0;
+}
+
+static bool lsel_pc_image_time(const char *path, long value)
+{
+    struct utimbuf times = {.actime = value, .modtime = value};
+    return utime(path, &times) == 0;
+}
+
+static int lsel_pc_native_image(const struct lsel_pc_fx *fx, const char *repo)
+{
+    char output[4096];
+    if (chdir(repo) != 0) return -1;
+    /* The valid native image is a sibling of the fixture repository. */
+    const char *argv[] = {"../lint-image", "precheck", "--gates=check-no-python", "--jobs=1", "--json", NULL};
+    struct zcl_spawn_evidence evidence = {0};
+    int rc = zcl_spawn_capture_evidence(argv, output, sizeof output, 30000, &evidence);
+    if (chdir(fx->cwd) != 0) return -1;
+    return evidence.exit_observed && !evidence.timed_out ? rc : -1;
+}
+
+static int lsel_pc_image_cache_count(const char *root)
+{
+    char path[PATH_MAX + 80];
+    snprintf(path, sizeof path, "%s/cache/%s", root, lsel_pc_key(root));
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    int count = 0; struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        size_t n = strlen(entry->d_name);
+        if (n > 16 && !strncmp(entry->d_name, "base-native-", 12) &&
+            !strcmp(entry->d_name + n - 4, ".txt")) count++;
+    }
+    return closedir(dir) == 0 ? count : -1;
+}
+
+static int test_lsel_precheck_image_identity(void)
+{
+    int failures = 0;
+    TEST_CASE("lint_precheck: native executable bytes key reuse, not size or mtime") {
+        char tag[PRECHECK_BASE_TAG_CAP], tiny[8];
+        ASSERT(precheck_base_binary_tag(tiny, sizeof tiny) == NULL && !tiny[0]);
+        ASSERT(precheck_base_binary_tag(tag, sizeof tag) != NULL);
+        if (os_proc_self_exe_identity() != OS_PROC_IMAGE_IDENTITY_RUNNING_IMAGE) {
+            ASSERT(!strncmp(tag, "unknown-", 8));
+        } else {
+            struct lsel_pc_fx fx; char repo[PATH_MAX], image[PATH_MAX + 16], binary[PATH_MAX], sha[80];
+            ASSERT(!strncmp(tag, "sha256-v1-", 10) && strlen(tag) == 74);
+            ASSERT(realpath("build/bin/z23-lint", binary) != NULL);
+            ASSERT(lsel_pc_plant(&fx));
+            ASSERT(lsel_pc_git_repo(&fx, repo, sizeof repo) && lsel_pc_commit(repo));
+            const char *head[] = {"rev-parse", "HEAD", NULL};
+            ASSERT_EQ(precheck_base_git(repo, head, sha, sizeof sha), 0);
+            const char *ref[] = {"update-ref", "refs/remotes/origin/main", sha, NULL};
+            ASSERT_EQ(precheck_base_git(repo, ref, NULL, 0), 0);
+            snprintf(image, sizeof image, "%s/lint-image", fx.root);
+            /* Appended non-loaded ELF data preserves a valid native executable. */
+            ASSERT(lsel_pc_image_copy(binary, image, 'A') && lsel_pc_image_time(image, 1700000000));
+            size_t size = lsel_pc_file_size(image);
+            ASSERT_EQ(lsel_pc_native_image(&fx, repo), 0);
+            ASSERT_EQ(lsel_pc_image_cache_count(fx.root), 1);
+            ASSERT(lsel_pc_image_time(image, 1700000001));
+            ASSERT_EQ(lsel_pc_native_image(&fx, repo), 0);
+            ASSERT_EQ(lsel_pc_image_cache_count(fx.root), 1);
+            ASSERT(lsel_pc_image_copy(binary, image, 'B') && lsel_pc_image_time(image, 1700000001));
+            ASSERT_EQ(lsel_pc_file_size(image), size);
+            ASSERT_EQ(lsel_pc_native_image(&fx, repo), 0);
+            ASSERT_EQ(lsel_pc_image_cache_count(fx.root), 2);
+            unsetenv("ZCL_PRECHECK_CACHE"); test_rm_rf_recursive(fx.root);
+        }
+        PASS();
+    } TEST_END
+    return failures;
+}
+
+static bool lsel_pc_unverified_results(const char *path)
+{
+    const char *record = "check-no-python 7\n", *names[] = {"check-no-python"};
+    struct precheck_base base = {.cache_results = false};
+    snprintf(base.results, sizeof base.results, "%s", path);
+    if (!lsel_pc_file(path, record)) return false;
+    int result = 123, values[] = {0};
+    return precheck_base_lookup(&base, names[0], &result) == 1 && result == 123 &&
+        precheck_base_store(&base, names, values, 1) == 0 &&
+        lsel_pc_file_size(path) == strlen(record);
+}
+
+static int test_lsel_precheck_image_read_failures(void)
+{
+    int failures = 0;
+    TEST_CASE("lint_precheck: incomplete or unreadable image bytes cannot produce a digest") {
+        FILE *file = tmpfile(); char digest[65];
+        ASSERT(file != NULL && fputs("abc", file) >= 0 && fflush(file) == 0);
+        rewind(file);
+        ASSERT(precheck_base_digest_stream(file, 3, digest));
+        ASSERT_STR_EQ(digest, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        rewind(file); ASSERT(!precheck_base_digest_stream(file, 4, digest) && !digest[0]);
+        rewind(file); ASSERT(!precheck_base_digest_stream(file, 2, digest) && !digest[0]);
+        rewind(file); ASSERT(!precheck_base_digest_stream(file, 0, digest) && !digest[0]);
+        ASSERT(!precheck_base_digest_stream(file, UINT64_MAX, digest) && !digest[0]);
+        ASSERT(!precheck_base_digest_stream(NULL, 3, digest) && !digest[0]);
+        fclose(file);
+        struct lsel_pc_fx fx; char path[PATH_MAX + 16];
+        ASSERT(lsel_pc_plant(&fx));
+        snprintf(path, sizeof path, "%s/write-only", fx.root);
+        file = fopen(path, "w");
+        ASSERT(file != NULL && fputs("abc", file) >= 0 && fflush(file) == 0);
+        ASSERT(!precheck_base_digest_stream(file, 3, digest) && !digest[0]);
+        fclose(file);
+        ASSERT(lsel_pc_unverified_results(path));
+        test_rm_rf_recursive(fx.root);
+        PASS();
+    } TEST_END
+    return failures;
+}
+
 static int test_lsel_precheck_auto_base(void)
 {
     int failures = 0;
     TEST_CASE("lint_selection: precheck auto base is the merge-base and its results are cached") {
         struct lsel_pc_fx fx;
         char repo[PATH_MAX], out[512], cnt[PATH_MAX + 16], res[PATH_MAX * 2];
-        char sha[72], text[64] = "", tag[48];
+        char sha[72], text[64] = "", tag[PRECHECK_BASE_TAG_CAP];
         const char *head[] = { "rev-parse", "HEAD", NULL };
         char *argv[] = { (char *)"--gates=check-no-python,check-count" };
         ASSERT(lsel_pc_plant(&fx));
@@ -402,14 +530,17 @@ static int test_lsel_precheck_auto_base(void)
         (void)snprintf(res, sizeof(res), "%s/cache/%s/base-native-%s-%s.txt", fx.root, lsel_pc_key(fx.root), sha,
                        precheck_base_binary_tag(tag, sizeof(tag)));
         FILE *f = fopen(res, "r");
-        ASSERT(f != NULL);
-        ASSERT(fread(text, 1, sizeof(text) - 1, f) > 0);
-        fclose(f);
-        ASSERT(strstr(text, "check-no-python 0\n") != NULL);
+        bool reusable = !strncmp(tag, "sha256-v1-", 10);
+        ASSERT((f != NULL) == reusable);
+        if (f) {
+            ASSERT(fread(text, 1, sizeof(text) - 1, f) > 0);
+            fclose(f);
+            ASSERT(strstr(text, "check-no-python 0\n") != NULL);
+        }
         /* Second call: the cached base rcs are used, only the tree here reruns. */
         ASSERT_EQ(lsel_pc_run(&fx, repo, argv, 1, out, sizeof(out)), 1);
         ASSERT(strstr(out, "NEW check-no-python rc=1\n") != NULL);
-        ASSERT_EQ(lsel_pc_file_size(cnt), 6U);
+        ASSERT_EQ(lsel_pc_file_size(cnt), reusable ? 6U : 8U);
         /* The cached base tree outliving its git metadata (a worktree prune)
          * must heal, not turn every later precheck into a skip. */
         (void)snprintf(res, sizeof(res), "%s/.git/worktrees", repo);
@@ -593,6 +724,8 @@ int test_lint_precheck(void)
     failures += test_lsel_precheck_usage();
     failures += test_lsel_precheck_no_origin();
     failures += test_lsel_precheck_auto_base();
+    failures += test_lsel_precheck_image_identity();
+    failures += test_lsel_precheck_image_read_failures();
     failures += test_lsel_precheck_argv();
     failures += test_lsel_precheck_repo_root();
     failures += test_lsel_precheck_first_line();

@@ -12,6 +12,9 @@
 #endif
 #include "lintc.h"
 #include "precheck_base.h"
+#include "platform/os_proc.h"
+#include "base/hex.h"
+#include "zsha256/zsha256.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -19,9 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__linux__)
-#include <sys/auxv.h>
-#endif
+#include <stdatomic.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -220,43 +221,67 @@ static int pb_ensure_tree(const struct precheck_base *b)
     return pb_add_tree(b);
 }
 
-/* The running binary's stat, taken before main(). AT_EXECFN may be relative
- * to the directory the program was started in, and the precheck (and its
- * tests) chdir into trees later, so a stat at tag time missed the file and
- * fell back to a pid tag the cache could never match (10-30, r1 verify). */
-static struct stat g_exe_st;
-static bool g_exe_st_ok;
-
-__attribute__((constructor)) static void precheck_base_stat_exe(void)
+bool precheck_base_digest_stream(FILE *file, uint64_t size, char out[65])
 {
-#if defined(__linux__)
-    const char *exe = (const char *)getauxval(AT_EXECFN);
-    g_exe_st_ok = exe && stat(exe, &g_exe_st) == 0;
-#endif
+    if (!out) return false;
+    out[0] = '\0';
+    if (!file || !size || size > 512u * 1024u * 1024u) return false;
+    zsha256_ctx ctx; zsha256_init(&ctx);
+    unsigned char bytes[8192], digest[32];
+    while (size) {
+        size_t want = size < sizeof bytes ? (size_t)size : sizeof bytes;
+        size_t got = fread(bytes, 1, want, file);
+        if (got != want) return false;
+        zsha256_update(&ctx, bytes, got);
+        size -= got;
+    }
+    if (fgetc(file) != EOF || ferror(file)) return false;
+    zsha256_final(&ctx, digest);
+    zcl_hex_encode(digest, sizeof digest, out);
+    return true;
 }
 
-/* The base gates run in-process, so cached rcs are only valid for the lint
- * binary that produced them: key the cache on this binary's size and mtime. */
+static bool pb_image_digest(char out[65])
+{
+    if (os_proc_self_exe_identity() != OS_PROC_IMAGE_IDENTITY_RUNNING_IMAGE)
+        return false;
+    FILE *file = os_proc_open_self_exe();
+    if (!file) return false;
+    struct stat before, after;
+    bool ok = fstat(fileno(file), &before) == 0 && S_ISREG(before.st_mode) &&
+        before.st_size > 0 && precheck_base_digest_stream(file, (uint64_t)before.st_size, out) &&
+        fstat(fileno(file), &after) == 0 && before.st_dev == after.st_dev &&
+        before.st_ino == after.st_ino && before.st_size == after.st_size &&
+        before.st_mtime == after.st_mtime && before.st_ctime == after.st_ctime;
+    if (fclose(file) != 0) ok = false;
+    if (!ok) out[0] = '\0';
+    return ok;
+}
+
+/* Hash only when precheck needs an identity, once per process. A concurrent
+ * first caller or an unresolved image gets no cross-process cache reuse. */
 const char *precheck_base_binary_tag(char *out, size_t cap)
 {
-    if (!g_exe_st_ok) {
-        /* no AT_EXECFN, or it could not be read: pid-keyed tag, never reused */
-        snprintf(out, cap, "unknown-%ld", (long)getpid());
-        return out;
+    static atomic_flag started = ATOMIC_FLAG_INIT;
+    static atomic_bool ready;
+    static char digest[65];
+    if (!out || cap < PRECHECK_BASE_TAG_CAP) {
+        if (out && cap) out[0] = '\0';
+        return NULL;
     }
-#if defined(__APPLE__)
-    const struct timespec *mt = &g_exe_st.st_mtimespec;
-#else
-    const struct timespec *mt = &g_exe_st.st_mtim;
-#endif
-    snprintf(out, cap, "%llx-%llx%llx", (unsigned long long)g_exe_st.st_size,
-             (unsigned long long)mt->tv_sec, (unsigned long long)mt->tv_nsec);
+    if (!atomic_flag_test_and_set(&started)) {
+        (void)pb_image_digest(digest);
+        atomic_store(&ready, true);
+    }
+    const char *hash = atomic_load(&ready) ? digest : "";
+    if (hash[0]) snprintf(out, cap, "sha256-v1-%s", hash);
+    else snprintf(out, cap, "unknown-%ld", (long)getpid());
     return out;
 }
 
 int precheck_base_open(struct precheck_base *b, char *why, size_t wcap)
 {
-    char cache[PATH_MAX - 64], tag[48], key[24];
+    char cache[PATH_MAX - 64], tag[PRECHECK_BASE_TAG_CAP], key[24];
     memset(b, 0, sizeof *b);
     b->lock_fd = -1;
     if (pb_resolve_sha(b, why, wcap) != 0)
@@ -267,8 +292,14 @@ int precheck_base_open(struct precheck_base *b, char *why, size_t wcap)
         return 3;
     }
     snprintf(b->tree, sizeof b->tree, "%s/base-tree", cache);
+    const char *identity = precheck_base_binary_tag(tag, sizeof tag);
+    if (!identity) {
+        snprintf(why, wcap, "cannot encode the lint image identity");
+        return 3;
+    }
+    b->cache_results = !strncmp(identity, "sha256-v1-", 10);
     int n = snprintf(b->results, sizeof b->results, "%s/base-native-%s-%s.txt",
-                     cache, b->sha, precheck_base_binary_tag(tag, sizeof tag));
+                     cache, b->sha, identity);
     if (n < 0 || (size_t)n >= sizeof b->results) {
         snprintf(why, wcap, "the precheck cache path is too long");
         return 3;
@@ -296,6 +327,7 @@ void precheck_base_close(struct precheck_base *b)
 int precheck_base_lookup(const struct precheck_base *b, const char *name,
                          int *rc)
 {
+    if (!b->cache_results) return 1;
     FILE *f = fopen(b->results, "r");
     char line[PB_NAME_MAX + 32], key[PB_NAME_MAX + 1];
     int got, hit = 1;
@@ -331,6 +363,7 @@ static int pb_copy_old(const struct precheck_base *b, FILE *out)
 int precheck_base_store(const struct precheck_base *b,
                         const char *const *names, const int *rcs, size_t n)
 {
+    if (!b->cache_results) return 0;
     char tmp[PATH_MAX + 32];
     int have;
     snprintf(tmp, sizeof tmp, "%s.tmp%ld", b->results, (long)getpid());

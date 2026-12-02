@@ -7,7 +7,7 @@
  * that sha. <cache> is $ZCL_PRECHECK_CACHE, default
  * $HOME/.cache/development-scratch/z23/precheck, each with a subdirectory per
  * clone (hash of the git common dir). Base gate results are kept in
- * <cache>/base-native-<sha>-<binary>.txt (binary = lint exe size+mtime), one
+ * <cache>/base-native-<sha>-<binary>.txt (binary = verified running-image digest), one
  * `gate rc` line each.
  */
 #ifndef LINTC_PRECHECK_BASE_H
@@ -15,15 +15,24 @@
 
 #include <limits.h>
 #include <stddef.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
 
 struct precheck_base {
     int lock_fd;
+    bool cache_results;
     char sha[72];
     char tree[PATH_MAX];
     char results[PATH_MAX];
 };
 
-/* The <binary> part of the results name for the running executable. */
+#define PRECHECK_BASE_TAG_CAP 80
+/* Bounded complete-stream hashing only; this establishes no image authority. */
+bool precheck_base_digest_stream(FILE *file, uint64_t size, char out[65]);
+/* The <binary> part of the results name. Unverified images use a PID tag
+ * for diagnostics only: their baseline results are neither loaded nor stored;
+ * an insufficient buffer returns NULL, never a truncated reusable identity. */
 const char *precheck_base_binary_tag(char *out, size_t cap);
 /* 0 on success; else 3 (base unavailable) with a one-line reason in why. */
 int precheck_base_open(struct precheck_base *b, char *why, size_t wcap);

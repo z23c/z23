@@ -7703,6 +7703,7 @@ LINTC_NODE_SRCS = platform/modules/sha3/src/sha3.c contexts/commons/packages/zsh
     platform/modules/util/src/spawn.c platform/modules/util/src/spawn_binary.c platform/modules/platform/src/clock.c \
     platform/modules/platform/src/toolchain.c \
     platform/modules/platform/src/logical_cpu.c platform/modules/platform/src/os_proc_mem.c \
+    platform/modules/platform/src/os_proc.c \
     platform/modules/base/src/log_level.c platform/modules/base/src/result.c \
     platform/modules/base/src/safe_alloc.c \
     cognition/modules/kpi/src/kpi_metrics.c cognition/modules/kpi/src/kpi_cmd.c \
