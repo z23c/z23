@@ -499,6 +499,41 @@ void zw_send_other_records(const char *dir, const char *this_path, char *out, si
 #endif
 }
 
+static bool fee_preference_path(const struct zw_send *s, char path[ZW_PATH])
+{
+    int n = snprintf(path, ZW_PATH, "%s/allow-custom-fees", s->store_dir);
+    return s->store_dir[0] && n > 0 && n < ZW_PATH;
+}
+
+static bool read_custom_fees(const struct zw_send *s)
+{
+    char path[ZW_PATH];
+    FILE *f = fee_preference_path(s, path) ? zw_fopen_read(path) : NULL;
+    if (!f) return false;
+    bool enabled = fgetc(f) == '1' && fgetc(f) == EOF && !ferror(f);
+    return fclose(f) == 0 && enabled;
+}
+
+bool zw_send_set_custom_fees(struct zw_send *s, bool enabled)
+{
+    char path[ZW_PATH], tmp[ZW_PATH + 32];
+    if (!fee_preference_path(s, path)) return false;
+#if defined(_WIN32)
+    unsigned long pid = GetCurrentProcessId();
+#else
+    unsigned long pid = (unsigned long)getpid();
+#endif
+    snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", path, pid);
+    make_parents(path);
+    FILE *f = open_private_new(tmp);
+    if (!f) return false;
+    bool ok = fputc(enabled ? '1' : '0', f) != EOF && fflush(f) == 0 && sync_file(f);
+    ok = fclose(f) == 0 && ok;
+    if (!ok || !replace_file(tmp, path)) { remove_file(tmp); return false; }
+    s->form.explicit_fee = enabled;
+    return true;
+}
+
 void zw_send_open_store(struct zw_send *s, const char *dir)
 {
     char def[ZW_PATH];
@@ -506,5 +541,6 @@ void zw_send_open_store(struct zw_send *s, const char *dir)
     if (!dir) dir = zw_send_store_default(def, sizeof(def)) ? def : "";
     snprintf(s->store_dir, sizeof(s->store_dir), "%s", dir);
     s->store_open = true;
+    s->form.explicit_fee = read_custom_fees(s);
     if (!dir[0]) zw_log("send: no home folder is known, so the wallet cannot record payments and will not send");
 }

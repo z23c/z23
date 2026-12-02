@@ -117,7 +117,7 @@ void zw_send_clear_form(struct zw_send *s, struct gui_ui *ui)
     }
     s->shield_draft = false;
     s->shown = s->form.n = 1;
-    s->form.fee = ZW_DEFAULT_FEE;
+    zw_send_reset_fee(s, ui);
     s->max_on = false;
 }
 
@@ -323,6 +323,7 @@ static bool review_refused(struct zw_send *s, const struct zw_send_env *env)
 static void review(struct zw_send *s, const struct zw_send_env *env)
 {
     char body[600];
+    if (s->form.explicit_fee) zw_send_sync_fee(s, env);
     bind_review(s, env->m);
     s->from_open = false;
     if (review_refused(s, env) || !validate_form(s, env)) return;

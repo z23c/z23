@@ -200,6 +200,7 @@ struct zw_send_view {
     char badge[160], from_label[160], avail[128], totals[160], fee[24];
     uint8_t badge_style, nrcpt, max_on, from_open, can_add, card, connected, card_explorer;
     uint8_t addr_state[ZW_SEND_RCPT_MAX], amt_state[ZW_SEND_RCPT_MAX], memo_on[ZW_SEND_RCPT_MAX];
+    bool custom_fee;
     uint8_t memo_dropped[ZW_SEND_RCPT_MAX]; /* a memo typed for a z-address, now under a t-address */
     char memo_preview[ZW_SEND_RCPT_MAX][160];
     char look[ZW_SEND_RCPT_MAX][160];
@@ -265,9 +266,12 @@ struct zw_send_env;
  * Support/z23-wallet, or $XDG_STATE_HOME (else ~/.local/state)/z23-wallet;
  * false when no home folder is known. */
 bool zw_send_store_default(char *dir, size_t cap);
-/* Use dir (NULL: the default). Nothing is read yet: a record belongs to one
- * node, so it is loaded by zw_send_bind once the node is known. */
+/* Load owner preferences from dir (NULL: the default). Payment records are
+ * loaded by zw_send_bind once the node is known. */
 void zw_send_open_store(struct zw_send *s, const char *dir);
+bool zw_send_set_custom_fees(struct zw_send *s, bool enabled);
+void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui);
+void zw_send_sync_fee(struct zw_send *s, const struct zw_send_env *env);
 /* The node a payment goes through: profile, chain and data folder (or port). */
 void zw_send_endpoint_identity(const struct zw_model *m, char out[65]);
 void zw_send_node_identity(const struct zw_model *m, char *out, size_t cap);

@@ -2255,6 +2255,47 @@ static void page_payment_uri(void)
     page_down(&p);
 }
 
+static void page_review_custom_fee(struct page *p)
+{
+    type(p, "s_addr1", Z1);
+    type(p, "s_amt1", "1.5");
+    type(p, "s_fee", "0.000000001");
+    act(p, "send.review", NULL);
+    CHECK("overprecision blocks review and submission", p->s->dlg == ZW_DLG_ERROR &&
+          strstr(p->s->dlg_body, "valid network fee") && !sends_of(p));
+    act(p, "send.close", NULL);
+    type(p, "s_fee", "0");
+    CHECK("explicit zero fee is accepted in the draft", p->s->form.fee == 0);
+    type(p, "s_fee", "0.00025");
+    CHECK("draft total includes the custom fee", strstr(p->s->view.totals, "1.50025"));
+    act(p, "send.max", NULL);
+    CHECK("Max spends the balance less the edited fee", !strcmp(p->s->form.to[0].amount, "12.49975"));
+    type(p, "s_fee", "0.0003");
+    CHECK("editing a fee updates an active Max amount", !strcmp(p->s->form.to[0].amount, "12.4997"));
+    act(p, "send.review", NULL);
+    CHECK("review binds the custom fee and explains its privacy impact", p->s->dlg == ZW_DLG_CONFIRM &&
+          p->s->pending.fee == 30000 && has_node(p, "sc_fee_privacy") && !sends_of(p));
+    act(p, "send.close", NULL);
+}
+
+static void page_custom_fees(void)
+{
+    struct page p;
+    if (!page_up(&p, "send_success", true, 1.0f)) { CHECK("fee fixture opens", false); page_down(&p); return; }
+    CHECK("fee editor defaults to read-only", !p.s->form.explicit_fee && node_disabled(&p, "s_fee"));
+    CHECK("owner preference is saved", zw_send_set_custom_fees(p.s, true));
+    page_restart(&p);
+    page_frame(&p, NULL);
+    CHECK("restart restores the owner's editable fee preference", p.s->form.explicit_fee && !node_disabled(&p, "s_fee"));
+    page_review_custom_fee(&p);
+    CHECK("opt-out is persisted", zw_send_set_custom_fees(p.s, false));
+    page_frame(&p, NULL);
+    CHECK("opt-out restores read-only default fee", node_disabled(&p, "s_fee") && p.s->form.fee == ZW_DEFAULT_FEE);
+    page_restart(&p);
+    CHECK("restart preserves opt-out", !p.s->form.explicit_fee);
+    page_down(&p);
+}
+
 int test_z23wallet_send(void)
 {
     printf("\n=== z23wallet_send ===\n");
@@ -2278,6 +2319,7 @@ int test_z23wallet_send(void)
     sv_runner_executing();
     page_beta15_lock();
     sv_page_flow();
+    page_custom_fees();
     page_activity_reply();
     page_review_handover();
     page_release2_read_only();

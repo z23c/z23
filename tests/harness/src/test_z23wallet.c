@@ -2364,6 +2364,28 @@ static void test_payment_link_actions(void)
         app_case_down(&a, &n);
     }
 }
+
+static void test_fee_menu(void)
+{
+    struct app a;
+    struct node n;
+    if (!app_case_up(&a, &n, "owner_fee")) { CHECK("fee menu fixture opens", false); return; }
+    const char *dir = TMP "/fee_preference";
+    mkdirs(dir);
+    remove_file(dir, "allow-custom-fees");
+    zw_send_open_store(a.model.send, dir);
+    a.model.owner_interactive = true;
+    a.model_dirty = true;
+    render(&a);
+    CHECK("Edit enables the owner's custom fee", chooser_click(&a, "menu_edit") && chooser_click(&a, "me_fees") &&
+          a.model.send->form.explicit_fee && a.model.menu == ZW_MENU_NONE);
+    dispatch(&a, &(struct gui_action){ .name = "menu.customfees" });
+    CHECK("stale action outside Edit preserves the preference", a.model.send->form.explicit_fee);
+    CHECK("Edit restores the default fee", chooser_click(&a, "menu_edit") && chooser_click(&a, "me_fees") &&
+          !a.model.send->form.explicit_fee && a.model.send->form.fee == ZW_DEFAULT_FEE);
+    app_case_down(&a, &n);
+}
+
 static void chooser_open(struct app *a)
 {
     dispatch(a, &(struct gui_action){ .name = "menu.edit" });
@@ -3614,6 +3636,7 @@ int test_z23wallet(void)
     test_payment_link_actions();
     test_receive_payment_request();
     test_connection_chooser();
+    test_fee_menu();
     test_node_line_send_wording();
     return g_fail;
 }

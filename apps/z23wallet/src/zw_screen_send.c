@@ -140,10 +140,9 @@ static void fee_and_buttons(struct gui_tree *t, const struct zw_send_view *v)
 {
     row_begin(t, "s_fee_row");
     label(t, "s_fee_lbl", "Network fee", 0);
-    /* Read-only (custom fees are off): zw_send_sync keeps its text. */
     gui_input(t, "s_fee", GUI_IN_AMOUNT, "", "", ZW_AMOUNT_TEXT - 6);
     gui_attr(t, GUI_A_W, 120);
-    gui_flag(t, GUI_F_DISABLED);
+    if (!v->custom_fee) gui_flag(t, GUI_F_DISABLED);
     label(t, "s_fee_unit", v->unit, 0);
     gui_spacer(t, 1);
     gui_end(t);
@@ -282,6 +281,10 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
 
 static void confirm_warnings(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
 {
+    if (s->pending.fee != ZW_DEFAULT_FEE) {
+        gui_text(t, "sc_fee_privacy", GS_WARN_TEXT, "Transaction fees are public. A custom fee can make this payment easier to identify.");
+        gui_flag(t, GUI_F_WRAP);
+    }
     int64_t peers = m->have_net ? m->net.connections : m->info.connections;
     bool local = !strcmp(m->chain.chain, "regtest") || zw_sync_classify(m, m->now_s) == ZW_SYNC_LOCAL;
     if (peers == 0 && !local) {

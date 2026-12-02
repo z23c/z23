@@ -320,9 +320,13 @@ Measured follow-ups, largest first (not in this profile):
   while the first holds the payment record.
   The ordinary RPC reader excludes the send, status, journal and mempool
   calls. The send runner and recovery checker have separate permissions.
+  The network fee defaults to 0.0001 ZCL. Choose **Edit → Allow custom fees**
+  to edit the fee on Send. Max and the payment total update as you type.
+  Review explains the privacy impact of a nondefault fee. **Edit → Use
+  default network fee** restores the standard fee and locks the field.
   Tests use the mock nodes in `tests/fixtures/z23wallet/rpc/send_*` and
   the `z23wallet_send` group. Remaining work includes auto-shielding of
-  transparent change, the address book, custom fees, USD and more than three
+  transparent change, the address book, USD and more than three
   recipients.
 * Later lanes: receiving QR codes, transaction export, P5
   Advanced, menus, settings and backup, A agent dump/diff tools, X X11 and M

@@ -625,9 +625,23 @@ static void status_action(struct app *a, const char *name)
     }
 }
 
+static void toggle_custom_fees(struct app *a)
+{
+    struct zw_send *s = a->model.send;
+    if (a->model.menu != ZW_MENU_EDIT || !a->model.owner_interactive || !s || s->dlg != ZW_DLG_NONE) return;
+    set_menu(a, ZW_MENU_NONE);
+    if (!zw_send_set_custom_fees(s, !s->form.explicit_fee)) {
+        show_msg(a, "Could not save the custom fee preference.");
+        return;
+    }
+    zw_send_reset_fee(s, a->ui);
+    show_msg(a, s->form.explicit_fee ? "You can edit the network fee on Send." : "Default network fee restored.");
+}
+
 static bool dispatch_menu(struct app *a, const char *name)
 {
     if (!strcmp(name, "menu.file")) set_menu(a, ZW_MENU_FILE);
+    else if (!strcmp(name, "menu.customfees")) toggle_custom_fees(a);
     else if (!strcmp(name, "menu.edit")) set_menu(a, ZW_MENU_EDIT);
     else if (!strcmp(name, "menu.help")) set_menu(a, ZW_MENU_HELP);
     else if (!strncmp(name, "status.", 7)) status_action(a, name);

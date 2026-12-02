@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "zw.h"
+#include "zw_send.h"
 
 const struct zw_screen_row zw_screens[ZW_SCREEN_COUNT] = {
 #define ZW_SCREEN(id, name, label, build) { name, label, build },
@@ -148,6 +148,9 @@ static void menu_popup(struct gui_tree *t, const struct zw_model *m)
         gui_dialog(t, "menu_edit_pop", "", "menu.close");
         gui_menu_item(t, "me_book", "Address book", "menu.book", true);
         gui_menu_item(t, "me_settings", "Wallet connection\xE2\x80\xA6", "connection.open", true);
+        if (m->send && m->owner_interactive)
+            gui_menu_item(t, "me_fees", m->send->form.explicit_fee ? "Use default network fee" : "Allow custom fees",
+                          "menu.customfees", true);
         gui_end(t);
         break;
     case ZW_MENU_CONNECTION: connection_dialog(t, m); break;

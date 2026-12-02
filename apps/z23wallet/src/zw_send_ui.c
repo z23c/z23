@@ -189,7 +189,7 @@ static void read_fields(struct zw_send *s, struct gui_ui *ui)
 /* recomputeMaxIfChecked: spendable minus the other amounts and the fee. */
 static void apply_max(struct zw_send *s, const struct zw_send_env *env)
 {
-    if (!s->max_on) return;
+    if (!s->max_on || s->form.fee < 0) return;
     int64_t others = s->form.fee;
     for (size_t i = 1; i < s->form.n; i++) {
         int64_t z;
@@ -328,6 +328,7 @@ static void make_view(struct zw_send *s, const struct zw_model *m, struct gui_ui
     view_from(s, m, v);
     view_avail(s, m, v);
     zw_send_totals(&s->form, zw_test_coin_units(m), v->totals, sizeof(v->totals));
+    v->custom_fee = s->form.explicit_fee;
     zw_decimal(s->form.fee, v->fee, sizeof(v->fee));
     v->nrcpt = (uint8_t)s->shown;
     for (size_t i = 0; i < s->shown; i++) view_recipient(s, m, i, v);
@@ -356,6 +357,32 @@ void zw_send_seed(struct gui_ui *ui, const char *id, const char *text, size_t ca
     gui_ui_mark_node(ui, id);
 }
 
+void zw_send_reset_fee(struct zw_send *s, struct gui_ui *ui)
+{
+    char text[ZW_AMOUNT_TEXT];
+    s->form.fee = ZW_DEFAULT_FEE;
+    zw_decimal(s->form.fee, text, sizeof(text));
+    zw_send_seed(ui, "s_fee", text, ZW_AMOUNT_TEXT - 6);
+}
+
+static void sync_fee(struct zw_send *s, struct gui_ui *ui)
+{
+    char text[ZW_AMOUNT_TEXT];
+    if (!s->form.explicit_fee || !gui_ui_input_find(ui, "s_fee", false, 0)) {
+        zw_send_reset_fee(s, ui);
+        return;
+    }
+    if (!gui_ui_input_text(ui, "s_fee", text, sizeof(text)) ||
+        !zw_amount_parse(text, strlen(text), &s->form.fee))
+        s->form.fee = -1;
+}
+
+void zw_send_sync_fee(struct zw_send *s, const struct zw_send_env *env)
+{
+    sync_fee(s, env->ui);
+    apply_max(s, env);
+}
+
 bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env)
 {
     if (!s) return false;
@@ -369,10 +396,7 @@ bool zw_send_sync(struct zw_send *s, const struct zw_send_env *env)
     read_fields(s, env->ui);
     if (s->from_user && env->m->bal && !row_of(env->m, s->form.from)) s->from_user = false;
     if (!s->from_user) default_from(s, env->m);
-    apply_max(s, env);
-    char fee[40];
-    zw_decimal(s->form.fee, fee, sizeof(fee));
-    zw_send_seed(env->ui, "s_fee", fee, ZW_AMOUNT_TEXT - 6);
+    zw_send_sync_fee(s, env);
     if (s->fail_pending && s->dlg == ZW_DLG_NONE) zw_send_show_failure(s, env->ui);
     if (s->focus_unknown && s->dlg == ZW_DLG_UNKNOWN) gui_ui_focus(env->ui, "su_close"); /* loaded by zw_send_bind */
     s->focus_unknown = false;

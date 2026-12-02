@@ -403,6 +403,10 @@ static bool funds_error(int64_t total, const struct zw_funds *f, bool testnet, c
 bool zw_send_validate(const struct zw_send_plan *p, const struct zw_funds *f, bool syncing, bool testnet,
                       char *err, size_t cap)
 {
+    if (p->fee < 0 || p->fee > ZW_MAX_MONEY) {
+        snprintf(err, cap, "Enter a valid network fee with up to eight decimal places.");
+        return false;
+    }
     if (zw_addr_check(p->from) == ZW_AT_INVALID) {
         snprintf(err, cap, "From Address is Invalid");
         return false;
@@ -425,6 +429,7 @@ void zw_send_totals(const struct zw_send_plan *p, bool testnet, char *buf, size_
         if (zw_amount_text(p->to[i].amount, &z) == ZW_AMT_OK) { sum += z; any = true; }
     }
     buf[0] = 0;
+    if (p->fee < 0) { snprintf(buf, cap, "Enter a valid network fee."); return; }
     if (!any) return;
     char a[48], f[48], t[48];
     zw_money(sum, testnet, a, sizeof(a));
@@ -530,6 +535,7 @@ static void put_recipient(struct jbuf *b, const struct zw_rcpt *r)
 bool zw_send_params(const struct zw_send_plan *p, const char *key, char *out, size_t cap)
 {
     struct jbuf b = { out, cap, 0, cap > 0 };
+    if (p->fee < 0 || p->fee > ZW_MAX_MONEY) return false;
     if (!plain_token(p->from) || (key && !plain_token(key)) || !p->n) return false;
     jput(&b, "[\"");
     jput(&b, p->from);
