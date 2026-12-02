@@ -672,6 +672,7 @@ static void create_receive_address(struct app *a, const char *name)
             gui_tree_find(a->tree, "r_add_private") < 0) return;
     } else if (strcmp(name, a->model.rcv.transparent ? "receive.create_public" : "receive.create") ||
                gui_tree_find(a->tree, "r_create") < 0) return;
+    a->model.now_s = wall_s();
     if (zw_worker_create_address(a->worker, &a->model, additional)) {
         if (a->model.rcv.transparent) a->model.rcv.transparent_address[0] = 0;
         a->model.rcv.creating = true;

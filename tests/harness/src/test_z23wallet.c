@@ -3097,6 +3097,35 @@ static void test_create_roster(struct node *n, const struct zw_receive_request *
     (void)remove(path);
 }
 
+static void test_receive_expired_click(struct node *n, const struct zw_model *model)
+{
+    struct app a = { .tree = gui_tree_new(), .screen = ZW_SCREEN_RECEIVE, .model = *model,
+                     .receive_generation = model->generation };
+    char err[96];
+    a.model.have_info = a.model.info.reports_encryption = true;
+    a.model.info.unlocked_until = wall_s() - 1;
+    a.model.now_s = a.model.info.unlocked_until - 1;
+    CHECK("Receive expiry fixture has a tree", a.tree != NULL);
+    if (!a.tree) return;
+    zw_shell_build(a.tree, &a.model, a.screen);
+    CHECK("Receive offers creation in the last unlocked frame",
+          gui_tree_end(a.tree, err, sizeof(err)) && gui_tree_find(a.tree, "r_create") >= 0);
+    a.worker = zw_worker_start(NULL, &n->opt);
+    CHECK("Receive expiry fixture has a worker", a.worker != NULL);
+    struct gui_action act = { .name = "receive.create" };
+    dispatch(&a, &act);
+    CHECK("the owner click checks expiry before queueing issuance", !a.model.rcv.creating &&
+          a.model.now_s >= a.model.info.unlocked_until && !zw_mock_calls(n->mock, "z_getnewaddress"));
+    if (a.worker) zw_worker_stop(a.worker);
+    gui_tree_free(a.tree);
+    struct zw_result r = {0};
+    write_file(n->dir, "getinfo.json", "[]");
+    (void)zw_query_run(n->rpc, ZW_Q_INFO, &r);
+    (void)zw_model_apply(&a.model, &r);
+    CHECK("a malformed getinfo preserves the prior lock",
+          r.err == ZW_ERR_BAD_REPLY && zw_beta15_locked(&a.model, wall_s()));
+}
+
 static void test_receive_create(void)
 {
     struct node n;
@@ -3118,6 +3147,7 @@ static void test_receive_create(void)
     CHECK("owner action absent in an automated session", !zw_receive_can_create(&m));
     m.owner_interactive = true;
     CHECK("an owner can request the first private address", zw_receive_can_create(&m));
+    test_receive_expired_click(&n, &m);
     struct zw_receive_request req = { .port = n.port };
     snprintf(req.chain, sizeof(req.chain), "main");
     snprintf(req.datadir, sizeof(req.datadir), "%s", m.datadir);

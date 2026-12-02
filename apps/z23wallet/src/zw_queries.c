@@ -334,6 +334,10 @@ static enum zw_err info_query(struct zw_rpc *r, struct zw_result *out)
     struct json_value v;
     json_init(&v);
     enum zw_err e = zw_rpc_call(r, "getinfo", "[]", &v, &out->rpc);
+    if (e == ZW_OK && v.type != JSON_OBJ) {
+        e = ZW_ERR_BAD_REPLY;
+        snprintf(out->rpc.message, sizeof(out->rpc.message), "getinfo");
+    }
     if (e == ZW_OK && v.type == JSON_OBJ) {
         out->info.connections = zw_geti(&v, "connections", 0);
         out->info.version = zw_geti(&v, "version", 0);
