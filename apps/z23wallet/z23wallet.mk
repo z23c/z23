@@ -60,11 +60,13 @@ Z23WALLET_HOT_SRCS := $(GUI_DIR)/src/draw.c $(GUI_DIR)/src/draw_text.c $(GUI_DIR
 Z23WALLET_HOT_OBJS := $(patsubst %.c,$(Z23WALLET_OBJ_DIR)/%.o,$(Z23WALLET_HOT_SRCS))
 Z23WALLET_DARWIN := $(if $(filter Darwin,$(ZCL_HOST_OS)),1,)
 ifeq ($(Z23WALLET_PROFILE),release)
-Z23WALLET_OPT := -Os
+# Windows cold code uses the compiler's smallest optimization level. Keep
+# the draw, text and paint translation units at their measured hot setting.
+Z23WALLET_OPT := $(if $(ZCL_HOST_WINDOWS),-Oz,-Os)
 $(Z23WALLET_HOT_OBJS): Z23WALLET_OPT := -O3
 Z23WALLET_PROFILE_CFLAGS := -g -ffunction-sections -fno-ident -fstack-protector-strong \
 	-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
-Z23WALLET_PROFILE_LDFLAGS := -Os -g -fstack-protector-strong
+Z23WALLET_PROFILE_LDFLAGS := $(Z23WALLET_OPT) -g -fstack-protector-strong
 Z23WALLET_SPLIT_DEBUG := $(if $(Z23WALLET_DARWIN),,1)
 ifneq ($(ZCL_HOST_WINDOWS),)
 # The GNU ld defaults since 2.36, stated so a toolchain change cannot drop them:

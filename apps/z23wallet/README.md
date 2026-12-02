@@ -196,7 +196,7 @@ The GUI unpacks them once on first use. Their license is in `vendor/typography/L
 
 `make z23-wallet` builds the release profile (`Z23WALLET_PROFILE=dev` keeps the
 old uniform `-O2 -s` link for quick rebuilds; both draw the same pixels). Cold
-code is `-Os`; the three raster files that paint every frame (`draw.c`,
+code uses `-Oz` on Windows and `-Os` elsewhere. The three raster files that paint every frame (`draw.c`,
 `draw_text.c`, `ui_paint.c`) are `-O3`, because vectorised blending there makes
 a full-page paint about 37% faster. The whole program is link-time optimised with
 unused sections collected. On a UCRT toolchain the system CRT's C99
