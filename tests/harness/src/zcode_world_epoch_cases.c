@@ -53,35 +53,45 @@ static void *zwe_health(void *arg)
     atomic_store(&c->ok, vcs_world_epoch_health(c->epoch, "sim", 0, 0) == VCS_ZCODE_HS_OK);
     atomic_store(&c->done, true); return NULL;
 }
-static bool zwe_concurrency(struct vcs_world_epoch *e, const uint64_t *x, const uint64_t *y)
+static bool zwe_publish_busy(struct zwe_concurrent *c)
 {
-    struct zwe_concurrent c = { .epoch = e, .x = x, .y = y };
     pthread_t a, b;
-    if (vcs_world_epoch_prepare(e, 0, x, y, NULL, NULL, NULL, 0) != VCS_ZCODE_HS_OK ||
-        pthread_create(&a, NULL, zwe_hold, &c)) return false;
-    if (!zwe_wait(&c.held)) { atomic_store(&c.release, true); pthread_join(a, NULL); return false; }
-    if (pthread_create(&b, NULL, zwe_publish, &c)) { atomic_store(&c.release, true); pthread_join(a, NULL); return false; }
-    bool ok = zwe_wait(&c.done) && atomic_load(&c.ok);
-    atomic_store(&c.release, true); pthread_join(a, NULL); pthread_join(b, NULL);
-    if (!ok) return false;
-    atomic_store(&c.done, false); atomic_store(&c.ok, false); vcs_world_epoch_test_pause(true);
-    if (pthread_create(&a, NULL, zwe_prepare, &c)) { vcs_world_epoch_test_pause(false); return false; }
+    if (vcs_world_epoch_prepare(c->epoch, 0, c->x, c->y, NULL, NULL, NULL, 0) != VCS_ZCODE_HS_OK ||
+        pthread_create(&a, NULL, zwe_hold, c)) return false;
+    if (!zwe_wait(&c->held)) { atomic_store(&c->release, true); pthread_join(a, NULL); return false; }
+    if (pthread_create(&b, NULL, zwe_publish, c)) { atomic_store(&c->release, true); pthread_join(a, NULL); return false; }
+    bool ok = zwe_wait(&c->done) && atomic_load(&c->ok);
+    atomic_store(&c->release, true); pthread_join(a, NULL); pthread_join(b, NULL); return ok;
+}
+static bool zwe_prepare_paused(struct zwe_concurrent *c)
+{
+    pthread_t a, b; atomic_store(&c->done, false); atomic_store(&c->ok, false);
+    vcs_world_epoch_test_pause(true);
+    if (pthread_create(&a, NULL, zwe_prepare, c)) { vcs_world_epoch_test_pause(false); return false; }
     int64_t end = clock_now_monotonic_ns() + 1000000000LL;
     while (!vcs_world_epoch_test_waiting() && clock_now_monotonic_ns() < end) { }
     if (!vcs_world_epoch_test_waiting()) { vcs_world_epoch_test_pause(false); pthread_join(a, NULL); return false; }
-    if (pthread_create(&b, NULL, zwe_reader, &c)) { vcs_world_epoch_test_pause(false); pthread_join(a, NULL); return false; }
-    ok = zwe_wait(&c.done) && atomic_load(&c.ok);
-    vcs_world_epoch_test_pause(false); pthread_join(a, NULL); pthread_join(b, NULL); vcs_world_epoch_cancel(e);
-    if (!ok) return false;
-    atomic_store(&c.done, false); atomic_store(&c.ok, false);
-    if (vcs_world_epoch_prepare(e, 0, x, y, NULL, NULL, NULL, 0) != VCS_ZCODE_HS_OK) return false;
+    if (pthread_create(&b, NULL, zwe_reader, c)) { vcs_world_epoch_test_pause(false); pthread_join(a, NULL); return false; }
+    bool ok = zwe_wait(&c->done) && atomic_load(&c->ok);
+    vcs_world_epoch_test_pause(false); pthread_join(a, NULL); pthread_join(b, NULL);
+    vcs_world_epoch_cancel(c->epoch); return ok;
+}
+static bool zwe_source_switch(struct zwe_concurrent *c)
+{
+    pthread_t a; atomic_store(&c->done, false); atomic_store(&c->ok, false);
+    if (vcs_world_epoch_prepare(c->epoch, 0, c->x, c->y, NULL, NULL, NULL, 0) != VCS_ZCODE_HS_OK) return false;
     vcs_world_epoch_test_pause_copy(true);
-    if (pthread_create(&a, NULL, zwe_health, &c)) { vcs_world_epoch_test_pause_copy(false); return false; }
-    end = clock_now_monotonic_ns() + 1000000000LL;
+    if (pthread_create(&a, NULL, zwe_health, c)) { vcs_world_epoch_test_pause_copy(false); return false; }
+    int64_t end = clock_now_monotonic_ns() + 1000000000LL;
     while (!vcs_world_epoch_test_copy_waiting() && clock_now_monotonic_ns() < end) { }
-    ok = vcs_world_epoch_test_copy_waiting() && vcs_world_epoch_publish(e);
+    bool ok = vcs_world_epoch_test_copy_waiting() && vcs_world_epoch_publish(c->epoch);
     vcs_world_epoch_test_pause_copy(false); pthread_join(a, NULL);
-    return ok && atomic_load(&c.done) && atomic_load(&c.ok);
+    return ok && atomic_load(&c->done) && atomic_load(&c->ok);
+}
+static bool zwe_concurrency(struct vcs_world_epoch *e, const uint64_t *x, const uint64_t *y)
+{
+    struct zwe_concurrent c = { .epoch = e, .x = x, .y = y };
+    return zwe_publish_busy(&c) && zwe_prepare_paused(&c) && zwe_source_switch(&c);
 }
 #endif
 static int zwe_case_rollback(void)

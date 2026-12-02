@@ -1,6 +1,8 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * purpose: Bounded immutable world state publication and rollback. */
 #include "vcs/zcode_world_epoch.h"
 #include "base/serialize_le.h"
+#include "base/safe_alloc.h"
 #include "sha3/sha3.h"
 #include "util/sync.h"
 #include <stdatomic.h>
@@ -133,7 +135,7 @@ struct vcs_world_epoch *vcs_world_epoch_create(const struct vcs_zcode_hotswap_wo
     uint8_t root[32];
     if (!initial_world_valid(world) || !x || !y || vcs_zcode_hotswap_world_root(world, root) != VCS_ZCODE_HS_OK ||
         memcmp(root, world->world_root, 32)) return NULL;
-    struct vcs_world_epoch *e = calloc(1, sizeof(*e)); if (!e) return NULL;
+    struct vcs_world_epoch *e = zcl_calloc(1, sizeof(*e), "world_epoch"); if (!e) return NULL;
     zcl_mutex_init(&e->mutex);
     atomic_init(&e->pending, NULL); atomic_init(&e->ready, NULL);
     for (size_t i = 0; i < SLOT_COUNT; ++i) { atomic_init(&e->slots[i].readers, 0); atomic_init(&e->slots[i].reserved, false); }
@@ -171,6 +173,40 @@ void vcs_world_epoch_release(struct vcs_world_epoch *e, const struct vcs_world_s
     }
     zcl_mutex_unlock(&e->mutex);
 }
+static struct vcs_world_snapshot *reserve_snapshot(struct vcs_world_epoch *e, size_t page,
+                                                    const uint64_t *x, const uint64_t *y,
+                                                    bool transition)
+{
+    zcl_mutex_lock(&e->mutex);
+    struct vcs_world_snapshot *old = atomic_load(&e->active);
+    struct vcs_world_snapshot *s = NULL;
+    if (!atomic_load(&e->pending) && !(transition && old->rollback) && old->publication != UINT64_MAX &&
+        atomic_load(&old->readers) != UINT_MAX && (!old->rollback || atomic_load(&old->rollback->readers) != UINT_MAX))
+        s = copy_slot(e, old);
+    if (s && !update_page(e, s, page, x, y)) { clear_slot(s); s = NULL; }
+    if (s) {
+        s->base = old; atomic_fetch_add(&old->readers, 1);
+        if (s->rollback) atomic_fetch_add(&s->rollback->readers, 1);
+        atomic_store(&e->pending, s);
+    }
+    zcl_mutex_unlock(&e->mutex); return s;
+}
+static enum vcs_zcode_hotswap_result prepare_graph(
+    struct vcs_world_snapshot *s, const struct vcs_zcode_plugin_module_v1 *module,
+    const struct vcs_zcode_shadow_observation *obs, const struct vcs_zcode_hotswap_policy *policy,
+    int64_t now)
+{
+    if (!module) return VCS_ZCODE_HS_OK;
+    enum vcs_zcode_hotswap_result r = vcs_zcode_hotswap_stage(&s->world, module, obs, policy, now);
+    if (r == VCS_ZCODE_HS_OK)
+        r = vcs_zcode_hotswap_commit_frame(&s->world, module->slot_id, policy, 0, 0, 0, 0, 0, NULL);
+    if (r == VCS_ZCODE_HS_OK && !memcmp(s->world.world_root, s->base->world.world_root, 32))
+        return VCS_ZCODE_HS_BAD_INPUT;
+    if (r == VCS_ZCODE_HS_OK) {
+        s->rollback = s->base; memcpy(s->rollback_slot, module->slot_id, sizeof(s->rollback_slot));
+    }
+    return r;
+}
 enum vcs_zcode_hotswap_result vcs_world_epoch_prepare(
     struct vcs_world_epoch *e, size_t page, const uint64_t *x, const uint64_t *y,
     const struct vcs_zcode_plugin_module_v1 *module,
@@ -178,37 +214,22 @@ enum vcs_zcode_hotswap_result vcs_world_epoch_prepare(
     int64_t now)
 {
     if (!e || !x || !y || page >= VCS_WORLD_EPOCH_PAGES || (module && !policy)) return VCS_ZCODE_HS_BAD_INPUT;
-    zcl_mutex_lock(&e->mutex);
-    struct vcs_world_snapshot *old = atomic_load(&e->active);
-    struct vcs_world_snapshot *s = NULL;
-    if (!atomic_load(&e->pending) && !(module && old->rollback) && old->publication != UINT64_MAX &&
-        atomic_load(&old->readers) != UINT_MAX && (!old->rollback || atomic_load(&old->rollback->readers) != UINT_MAX))
-        s = copy_slot(e, old);
-    if (!s || !update_page(e, s, page, x, y)) {
-        if (s) clear_slot(s);
-        zcl_mutex_unlock(&e->mutex); return VCS_WORLD_EPOCH_BUSY;
-    }
-    s->base = old; atomic_fetch_add(&old->readers, 1); if (s->rollback) atomic_fetch_add(&s->rollback->readers, 1); atomic_store(&e->pending, s);
-    zcl_mutex_unlock(&e->mutex);
+    struct vcs_world_snapshot *s = reserve_snapshot(e, page, x, y, module != NULL);
+    if (!s) return VCS_WORLD_EPOCH_BUSY;
 #if defined(VCS_WORLD_EPOCH_TESTING) || defined(ZCL_TESTING)
     atomic_store(&test_waiting, true);
     while (atomic_load(&test_pause)) { }
     atomic_store(&test_waiting, false);
 #endif
     hash_page(s->pages[page], s->pages[page]->root);
-    enum vcs_zcode_hotswap_result r = VCS_ZCODE_HS_OK;
-    if (module) r = vcs_zcode_hotswap_stage(&s->world, module, obs, policy, now);
-    if (module && r == VCS_ZCODE_HS_OK)
-        r = vcs_zcode_hotswap_commit_frame(&s->world, module->slot_id, policy, 0, 0, 0, 0, 0, NULL);
-    if (module && r == VCS_ZCODE_HS_OK && !memcmp(s->world.world_root, old->world.world_root, 32))
-        r = VCS_ZCODE_HS_BAD_INPUT;
+    enum vcs_zcode_hotswap_result r = prepare_graph(s, module, obs, policy, now);
     if (r == VCS_ZCODE_HS_OK) {
-        if (module) { s->rollback = old; memcpy(s->rollback_slot, module->slot_id, sizeof(s->rollback_slot)); }
         s->publication++; hash_state(s, false, s->state); hash_tuple(s, s->tuple);
         atomic_store(&e->ready, s);
     } else {
-        atomic_fetch_sub(&old->readers, 1); if (s->rollback) atomic_fetch_sub(&s->rollback->readers, 1); atomic_store(&e->pending, NULL);
-        atomic_store(&s->reserved, false);
+        atomic_fetch_sub(&s->base->readers, 1);
+        if (s->rollback) atomic_fetch_sub(&s->rollback->readers, 1);
+        atomic_store(&e->pending, NULL); atomic_store(&s->reserved, false);
     }
     return r;
 }

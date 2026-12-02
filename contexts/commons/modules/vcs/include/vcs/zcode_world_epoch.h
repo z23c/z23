@@ -1,4 +1,5 @@
-/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * purpose: Bounded immutable world state publication and rollback. */
 #ifndef VCS_ZCODE_WORLD_EPOCH_H
 #define VCS_ZCODE_WORLD_EPOCH_H
 #include "vcs/zcode_hotswap_graph.h"
