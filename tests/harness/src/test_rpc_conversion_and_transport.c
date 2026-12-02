@@ -799,12 +799,31 @@ static bool rpc_sapling_descriptions_match(const struct json_value *json, const 
     return strlen(json_get_str(sig)) == 128 && !strncmp(json_get_str(sig), "ae", 2);
 }
 
+static bool rpc_joinsplits_match(const struct json_value *json, const struct transaction *tx)
+{
+    const struct json_value *list = json_get(json, "vjoinsplit");
+    if (!list || list->type != JSON_ARR || json_size(list) != tx->num_joinsplit) return false;
+    for (size_t i = 0; i < tx->num_joinsplit; i++) {
+        const struct js_description *js = &tx->v_joinsplit[i];
+        const struct json_value *row = json_at(list, i);
+        const struct json_value *amount = json_get(row, "vpub_new");
+        const char *proof = json_get_str(json_get(row, "proof"));
+        char anchor[65];
+        uint256_get_hex(&js->anchor, anchor);
+        if (!amount || !amount->has_fixed8 || amount->fixed8 != js->vpub_new ||
+            strcmp(json_get_str(json_get(row, "anchor")), anchor) ||
+            strlen(proof) != 2 * (js->use_groth ? GROTH_PROOF_SIZE : PHGR_PROOF_SIZE) ||
+            json_size(json_get(row, "ciphertexts")) != ZC_NUM_JS_OUTPUTS) return false;
+    }
+    return true;
+}
+
 static bool rpc_sapling_fields(const struct json_value *json, const struct transaction *tx, bool present)
 {
     const struct json_value *spends = json_get(json, "sapling_spends");
     const struct json_value *outputs = json_get(json, "sapling_outputs");
     const struct json_value *balance = json_get(json, "sapling_value_balance_zat");
-    if (!rpc_sapling_descriptions_match(json, tx)) return false;
+    if (!rpc_sapling_descriptions_match(json, tx) || !rpc_joinsplits_match(json, tx)) return false;
     const struct json_value *amount = json_get(json, "valueBalance");
     if (tx->overwintered && tx->version == SAPLING_TX_VERSION) {
         if (!amount || !amount->has_fixed8 || amount->fixed8 != tx->value_balance) return false;
@@ -957,6 +976,24 @@ static bool rpc_sapling_write_failures(const struct transaction *tx)
     return ok && refused;
 }
 
+static bool rpc_joinsplit_cases(void)
+{
+    struct transaction tx;
+    transaction_init(&tx);
+    struct js_description js = {0};
+    js.vpub_new = 123456789;
+    js.anchor.data[0] = 0xb7;
+    tx.v_joinsplit = &js;
+    tx.num_joinsplit = 1;
+    tx.version = 2;
+    if (!rpc_sapling_decode_case(&tx, false)) return false;
+    tx.overwintered = true;
+    tx.version = SAPLING_TX_VERSION;
+    tx.version_group_id = SAPLING_VERSION_GROUP_ID;
+    js.use_groth = true;
+    return rpc_sapling_decode_case(&tx, false);
+}
+
 static bool rpc_sapling_json_cases(void)
 {
     struct transaction tx;
@@ -1085,7 +1122,7 @@ int check_rpc_tx_to_json(void)
         printf("FAIL (expiry RPC fields)\n");
         failures++;
     }
-    if (!rpc_sapling_json_cases()) {
+    if (!rpc_sapling_json_cases() || !rpc_joinsplit_cases()) {
         printf("FAIL (Sapling RPC fields)\n");
         failures++;
     }

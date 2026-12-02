@@ -320,6 +320,9 @@ static bool rpc_tx_to_json(const struct transaction *tx, const struct uint256 *b
 {
     tx_to_json(tx, block, result);
     if (!rpc_tx_wire_fields(tx, result)) return false;
+    if (!rpc_push_joinsplit_descriptions(result, tx)) {
+        LOG_FAIL("tx", "could not render public JoinSplit descriptions");
+    }
     if (tx->overwintered && (tx->version == OVERWINTER_TX_VERSION ||
                             tx->version == SAPLING_TX_VERSION) &&
         !json_push_kv_int(result, "expiryheight", (int64_t)tx->expiry_height))
