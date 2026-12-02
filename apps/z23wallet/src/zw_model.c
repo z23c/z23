@@ -241,12 +241,9 @@ static int64_t peers_of(const struct zw_model *m)
     return m->have_info ? m->info.connections : -1;
 }
 
-enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s)
+static enum zw_sync chain_sync_progress(const struct zw_model *m, int64_t now_s)
 {
-    if (m->conn != ZW_CONN_ONLINE || !m->have_chain) return ZW_SYNC_CONNECTING;
     const struct zw_chain *c = &m->chain;
-    if (c->application_held && zw_ironwood_network_name(m)) return ZW_SYNC_HELD;
-    if (!strcmp(c->chain, "regtest")) return ZW_SYNC_LOCAL;
     int64_t age = c->tiptime > 0 ? now_s - c->tiptime : -1;
     int64_t peers = peers_of(m);
     if (c->tiptime > 0 && age < -CLOCK_SKEW_S) return ZW_SYNC_SKEW;
@@ -255,6 +252,14 @@ enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s)
     if (c->blocks + 2 < c->headers) return ZW_SYNC_SYNCING;
     if (c->ibd || age > FRESH_TIP_S) return m->ever_synced && peers > 0 ? ZW_SYNC_STALE : ZW_SYNC_SYNCING;
     return ZW_SYNC_SYNCED;
+}
+
+enum zw_sync zw_sync_classify(const struct zw_model *m, int64_t now_s)
+{
+    if (m->conn != ZW_CONN_ONLINE || !m->have_chain) return ZW_SYNC_CONNECTING;
+    if (m->chain.application_held && zw_ironwood_network_name(m)) return ZW_SYNC_HELD;
+    if (!strcmp(m->chain.chain, "regtest")) return ZW_SYNC_LOCAL;
+    return chain_sync_progress(m, now_s);
 }
 
 bool zw_model_synced(const struct zw_model *m, int64_t now_s)
