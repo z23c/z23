@@ -2825,8 +2825,15 @@ static void check_receive_request_limits(struct app *a)
     a->model_dirty = true;
     render(a);
     fill_request_fields(a, "0", "unused");
-    CHECK("an invalid requested amount offers neither request nor scannable code",
-          !a->model.rcv.request_ready && !*gui_ui_get(a->ui, "receive.qr") && gui_tree_find(a->tree, "r_copyreq") < 0);
+    struct scene view = {.win = a->win, .t = a->tree, .ui = a->ui};
+    char clip[1200] = "";
+    CHECK("zero amount displays the owned address QR and hides request copy",
+          !a->model.rcv.request_ready && receive_qr_matches(&view, SEND_Z0) && gui_tree_find(a->tree, "r_copyreq") < 0);
+    CHECK("Copy address matches the zero-amount QR", chooser_click(a, "r_copy") &&
+          gui_clipboard_get_text(a->win, clip, sizeof(clip)) == strlen(SEND_Z0) && !strcmp(clip, SEND_Z0));
+    fill_request_fields(a, ".", "unused");
+    CHECK("an incomplete decimal keeps the owned address QR", !a->model.rcv.request_ready &&
+          receive_qr_matches(&view, SEND_Z0) && gui_tree_find(a->tree, "r_copyreq") < 0);
     fill_request_fields(a, "", "");
     CHECK("clearing the amount restores the raw address QR", !strcmp(gui_ui_get(a->ui, "receive.qr"), SEND_Z0));
     a->model.rcv.transparent = a->model.rcv.transparent_confirmed = true;

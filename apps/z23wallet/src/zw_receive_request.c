@@ -39,7 +39,7 @@ bool zw_receive_request_publish(const struct zw_model *m, struct gui_ui *ui)
     (void)gui_ui_input_text(ui, "r_amount", amount, sizeof(amount));
     (void)gui_ui_input_text(ui, "r_memo", memo, sizeof(memo));
     bool ready = address && amount[0] && make_request(m, address, amount, memo, uri, sizeof(uri));
-    const char *payload = ready ? uri : address && !amount[0] ? address : "";
+    const char *payload = ready ? uri : address ? address : "";
     (void)gui_ui_set(ui, "receive.qr", payload);
     const char *bound = gui_ui_get(ui, "receive.qr");
     return ready && bound && !strcmp(bound, uri);
