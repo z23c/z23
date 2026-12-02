@@ -28,6 +28,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <regex.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -818,47 +819,115 @@ static int wps_compile_start(const char *root, struct wps_env *e, int i,
     return wps_spawn_start(argv, 0, process);
 }
 
+enum { WPS_JOBS_MAX = 16, WPS_RC_READ = 3, WPS_RC_OVF = 4 };
+struct wps_slot { struct wps_process process; int source, active; size_t len; };
+
+static int wps_job_limit(int nsrcs)
+{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    int lim = n < 4 ? 4 : (n > WPS_JOBS_MAX ? WPS_JOBS_MAX : (int)n);
+    return nsrcs < lim ? (nsrcs > 0 ? nsrcs : 1) : lim;
+}
+
+static int wps_slot_finish(struct wps_slot *s, int rd_err)
+{
+    int st = 0, rc = wps_spawn_finish(&s->process, NULL, 0, &st);
+    s->active = 0;
+    return rd_err ? rd_err : rc;
+}
+
+static int wps_slot_read(struct wps_slot *s, char *buf, int *done_rc)
+{
+    char tmp[4096];
+    ssize_t r;
+    do { r = read(s->process.outfd, tmp, sizeof tmp); } while (r < 0 && errno == EINTR);
+    if (r < 0) { *done_rc = wps_slot_finish(s, WPS_RC_READ); return 1; }
+    if (r == 0) { buf[s->len] = '\0'; *done_rc = wps_slot_finish(s, 0); return 1; }
+    if (s->len + (size_t)r >= WPS_OUTBUF) { *done_rc = wps_slot_finish(s, WPS_RC_OVF); return 1; }
+    memcpy(buf + s->len, tmp, (size_t)r);
+    s->len += (size_t)r;
+    return 0;
+}
+
+static int wps_poll_step(struct wps_slot jobs[WPS_JOBS_MAX], int nslots,
+                         char outs[WPS_SRCS][WPS_OUTBUF], int src_rc[WPS_SRCS],
+                         int src_done[WPS_SRCS], int *active)
+{
+    struct pollfd pfds[WPS_JOBS_MAX];
+    int map[WPS_JOBS_MAX], nfds = 0, pr, bad = 0;
+    for (int k = 0; k < nslots; k++)
+        if (jobs[k].active) {
+            pfds[nfds] = (struct pollfd){ .fd = jobs[k].process.outfd, .events = POLLIN };
+            map[nfds++] = k;
+        }
+    do { pr = poll(pfds, (nfds_t)nfds, -1); } while (pr < 0 && errno == EINTR);
+    if (pr < 0) return wps_fail("poll failed: %s", strerror(errno));
+    for (int m = 0; m < nfds; m++) {
+        if (!pfds[m].revents) continue;
+        struct wps_slot *s = &jobs[map[m]];
+        int drc = 0;
+        if (wps_slot_read(s, outs[s->source], &drc)) {
+            src_rc[s->source] = drc; src_done[s->source] = 1; (*active)--; bad |= drc != 0;
+        }
+    }
+    return bad ? -1 : 0;
+}
+
+static int wps_launch_slots(const char *root, struct wps_env *e, int lim,
+                            struct wps_slot jobs[WPS_JOBS_MAX],
+                            char outs[WPS_SRCS][WPS_OUTBUF], int *next, int *active)
+{
+    for (int k = 0; *next < e->nsrcs && *active < lim && k < lim; k++) {
+        if (jobs[k].active) continue;
+        jobs[k].source = *next; jobs[k].len = 0; outs[*next][0] = '\0';
+        if (wps_compile_start(root, e, *next, &jobs[k].process) != 0) return 2;
+        jobs[k].active = 1; (*active)++; (*next)++;
+    }
+    return 0;
+}
+
+static int wps_report_src_err(const struct wps_env *e, int rc)
+{
+    if (rc == 1) fprintf(stderr, "%s: compiler '%s' disappeared mid-run\n", WPS_GATE, e->cc);
+    else if (rc == WPS_RC_READ) (void)wps_fail("read error on child output");
+    else if (rc == WPS_RC_OVF) (void)wps_fail("child output over %zu bytes", (size_t)WPS_OUTBUF);
+    return 2;
+}
+
+static int wps_extract_all(struct wps_env *e, int count, char outs[WPS_SRCS][WPS_OUTBUF],
+                           const int src_rc[WPS_SRCS], const int src_done[WPS_SRCS],
+                           const regex_t *re, FILE *err)
+{
+    int result = 0;
+    for (int i = 0; result == 0 && i < count; i++)
+        result = (!src_done[i] || src_rc[i] != 0) ? wps_report_src_err(e, src_rc[i])
+                                                  : wps_extract_sites(outs[i], re, e, i, err);
+    return result;
+}
+
 static int wps_scan(const char *root, struct wps_env *e, FILE *err)
 {
-    enum { WPS_JOBS = 4 };
-    static struct {
-        struct wps_process process;
-        int source;
-        char out[WPS_OUTBUF];
-    } jobs[WPS_JOBS];
+    static struct wps_slot jobs[WPS_JOBS_MAX];
+    static char outs[WPS_SRCS][WPS_OUTBUF];
+    int src_rc[WPS_SRCS] = {0}, src_done[WPS_SRCS] = {0}, r;
     regex_t re;
-    int r;
-    if ((r = regcomp(&re, WPS_DIAG_RE, REG_EXTENDED)) != 0)
-        return reg_fail(&re, r);
-    int next = 0, oldest = 0, active = 0, result = 0;
-    while (next < e->nsrcs || active > 0) {
-        while (result == 0 && active < WPS_JOBS && next < e->nsrcs) {
-            int slot = (oldest + active) % WPS_JOBS;
-            jobs[slot].source = next;
-            result = wps_compile_start(root, e, next, &jobs[slot].process);
-            if (result != 0)
-                break;
-            active++;
-            next++;
+    int lim = wps_job_limit(e->nsrcs), next = 0, active = 0, result = 0, stop = 0;
+    if ((r = regcomp(&re, WPS_DIAG_RE, REG_EXTENDED)) != 0) return reg_fail(&re, r);
+    memset(jobs, 0, sizeof jobs);
+    while ((!stop && next < e->nsrcs) || active > 0) {
+        if (!stop && wps_launch_slots(root, e, lim, jobs, outs, &next, &active) != 0) {
+            result = 2; stop = 1;
         }
-        if (active == 0)
-            break;
-        int st = 0;
-        int rc = wps_spawn_finish(&jobs[oldest].process, jobs[oldest].out,
-                                  sizeof jobs[oldest].out, &st);
-        if (rc == 1 && result == 0)
-            fprintf(stderr, "%s: compiler '%s' disappeared mid-run\n", WPS_GATE,
-                    e->cc);
-        if (result == 0) {
-            if (rc == 0)
-                result = wps_extract_sites(jobs[oldest].out, &re, e,
-                                           jobs[oldest].source, err);
-            else
-                result = 2;
-        }
-        active--;
-        oldest = (oldest + 1) % WPS_JOBS;
+        if (active == 0) break;
+        int pr = wps_poll_step(jobs, lim, outs, src_rc, src_done, &active);
+        if (pr > 0) {
+            result = pr; stop = 1;
+            for (int k = 0; k < lim; k++)
+                if (jobs[k].active) { (void)wps_slot_finish(&jobs[k], 0); active--; }
+        } else if (pr < 0) stop = 1;
     }
+    if (result == 0)
+        result = wps_extract_all(e, next, outs, src_rc, src_done, &re, err);
     regfree(&re);
     return result;
 }

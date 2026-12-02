@@ -406,29 +406,12 @@ static int ws2_narrow_suite(const char *base)
     return 0;
 }
 
-static int ws2_overlap_prepare(const char *root)
+static int ws2_overlap_setup(const char *base, const char *cc_name,
+                             const char *script, char root[WS2_PATH])
 {
     char cc[WS2_PATH];
-    static const char script[] =
-        "#!/bin/sh\n"
-        "for source in \"$@\"; do :; done\n"
-        "case \"$source\" in\n"
-        "    */a.c)\n"
-        "        attempts=0\n"
-        "        while [ ! -f \"$WS2_OVERLAP_DIR/b-called\" ] && [ \"$attempts\" -lt 200 ]; do\n"
-        "            sleep 0.005\n"
-        "            attempts=$((attempts + 1))\n"
-        "        done\n"
-        "        [ -f \"$WS2_OVERLAP_DIR/b-called\" ] || exit 91\n"
-        "        printf '%s\\n' 'a.c:1:1: warning: A'\n"
-        "        ;;\n"
-        "    */b.c)\n"
-        "        printf '%s\\n' 'b.c:2:1: warning: B'\n"
-        "        : > \"$WS2_OVERLAP_DIR/b-called\"\n"
-        "        ;;\n"
-        "    *) exec cat \"$@\" ;;\n"
-        "esac\n";
-    if (ovf(snprintf(cc, sizeof cc, "%s/overlap-cc", root), sizeof cc) ||
+    if (ws2_case_root(base, root, WS2_PATH) ||
+        ovf(snprintf(cc, sizeof cc, "%s/%s", root, cc_name), sizeof cc) ||
         ws2_write_makefile(root, 0) || ws2_write_srcs(root) ||
         ws2_write_incs(root) || ws2_write_baseline(root, 0) ||
         csr_write(cc, script) != 0 || chmod(cc, 0700) != 0 ||
@@ -438,16 +421,16 @@ static int ws2_overlap_prepare(const char *root)
     return 0;
 }
 
-static int ws2_overlap_suite(const char *base)
+static int ws2_run_overlap(const char *base, const char *cc_name,
+                           const char *script, int check_f, const char *ok_msg)
 {
-    char root[WS2_PATH];
-    if (ws2_case_root(base, root, sizeof root) || ws2_overlap_prepare(root))
+    char root[WS2_PATH], text[4096];
+    if (ws2_overlap_setup(base, cc_name, script, root))
         return 2;
     FILE *sink = tmpfile();
     if (!sink)
         return 2;
     int rc = wps_check_root(root, NULL, sink, sink, WS2_SITES);
-    char text[4096];
     rewind(sink);
     size_t len = fread(text, 1, sizeof text - 1, sink);
     if (ferror(sink))
@@ -456,11 +439,127 @@ static int ws2_overlap_suite(const char *base)
     fclose(sink);
     const char *a = strstr(text, "a.c:1:1: warning: A");
     const char *b = strstr(text, "b.c:2:1: warning: B");
-    if (rc == 0 && a && b && a < b) {
-        puts("  selftest ok: parallel compiles preserve source-order diagnostics");
+    const char *f = check_f ? strstr(text, "f.c:6:1: warning: F") : b;
+    if (rc == 0 && a && b && a < b && (!check_f || (f && b < f))) {
+        puts(ok_msg);
         return 0;
     }
     fprintf(stderr, "parallel compile fixture: rc=%d output=%s\n", rc, text);
+    return 1;
+}
+
+static int ws2_overlap_suite(const char *base)
+{
+    static const char script[] =
+        "#!/bin/sh\nfor source in \"$@\"; do :; done\n"
+        "case \"$source\" in\n"
+        "    */a.c)\n"
+        "        attempts=0\n"
+        "        while [ ! -f \"$WS2_OVERLAP_DIR/b-called\" ] && [ \"$attempts\" -lt 200 ]; do\n"
+        "            sleep 0.005; attempts=$((attempts + 1))\n        done\n"
+        "        [ -f \"$WS2_OVERLAP_DIR/b-called\" ] || exit 91\n"
+        "        printf '%s\\n' 'a.c:1:1: warning: A' ;;\n"
+        "    */b.c) printf '%s\\n' 'b.c:2:1: warning: B'; : > \"$WS2_OVERLAP_DIR/b-called\" ;;\n"
+        "    *) exec cat \"$@\" ;;\nesac\n";
+    return ws2_run_overlap(base, "overlap-cc", script, 0,
+                           "  selftest ok: parallel compiles preserve source-order diagnostics");
+}
+
+static int ws2_wide_overlap_suite(const char *base)
+{
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 6)
+        return 0;
+    static const char script[] =
+        "#!/bin/sh\nfor source in \"$@\"; do :; done\n"
+        "case \"$source\" in\n"
+        "    */a.c)\n"
+        "        attempts=0\n"
+        "        while [ ! -f \"$WS2_OVERLAP_DIR/f-called\" ] && [ \"$attempts\" -lt 200 ]; do\n"
+        "            sleep 0.005; attempts=$((attempts + 1))\n        done\n"
+        "        [ -f \"$WS2_OVERLAP_DIR/f-called\" ] || exit 91\n"
+        "        printf '%s\\n' 'a.c:1:1: warning: A' ;;\n"
+        "    */b.c) printf '%s\\n' 'b.c:2:1: warning: B' ;;\n"
+        "    */f.c) printf '%s\\n' 'f.c:6:1: warning: F'; : > \"$WS2_OVERLAP_DIR/f-called\" ;;\n"
+        "    *) exec cat \"$@\" ;;\nesac\n";
+    return ws2_run_overlap(base, "wide-cc", script, 1,
+                           "  selftest ok: >4-way parallel pool preserves source-order diagnostics");
+}
+
+static int ws2_failure_order_suite(const char *base)
+{
+    char root[WS2_PATH], text[4096];
+    static const char script[] =
+        "#!/bin/sh\nfor source in \"$@\"; do :; done\n"
+        "case \"$source\" in\n"
+        "    */a.c)\n"
+        "        attempts=0\n"
+        "        while [ ! -f \"$WS2_OVERLAP_DIR/b-ovf\" ] && [ \"$attempts\" -lt 200 ]; do\n"
+        "            sleep 0.005; attempts=$((attempts + 1))\n        done\n"
+        "        [ -f \"$WS2_OVERLAP_DIR/b-ovf\" ] || exit 91\n"
+        "        awk 'BEGIN { printf \"a.c:1:1: warning: \"; for (i = 0; i < 600; i++) printf \"z\"; print \"\" }' ;;\n"
+        "    */b.c) awk 'BEGIN { for (i = 0; i < 70000; i++) printf \"x\" }' || :; : > \"$WS2_OVERLAP_DIR/b-ovf\" ;;\n"
+        "    *) exec cat \"$@\" ;;\nesac\n";
+    if (ws2_overlap_setup(base, "order-err-cc", script, root))
+        return 2;
+    FILE *sink = tmpfile();
+    int saved_err = sink ? dup(STDERR_FILENO) : -1;
+    if (!sink || saved_err < 0) {
+        if (sink) fclose(sink);
+        return 2;
+    }
+    fflush(stderr);
+    dup2(fileno(sink), STDERR_FILENO);
+    alarm(5);
+    int rc = wps_check_root(root, NULL, sink, sink, WS2_SCAN);
+    alarm(0);
+    fflush(stderr);
+    dup2(saved_err, STDERR_FILENO);
+    close(saved_err);
+    rewind(sink);
+    size_t len = fread(text, 1, sizeof text - 1, sink);
+    text[len] = '\0';
+    fclose(sink);
+    if (rc == 2 && strstr(text, "diagnostic line exceeds 512") &&
+        !strstr(text, "child output over 65536 bytes")) {
+        puts("  selftest ok: competing failure precedence keeps earlier source error first");
+        return 0;
+    }
+    fprintf(stderr, "failure precedence fixture: rc=%d output=%s\n", rc, text);
+    return 1;
+}
+
+static int ws2_boundary_suite(const char *base)
+{
+    char root[WS2_PATH];
+    static const char ok_script[] =
+        "#!/bin/sh\nfor source in \"$@\"; do :; done\n"
+        "case \"$source\" in\n"
+        "    */a.c) exec awk 'BEGIN { for (i = 0; i < 65535; i++) printf \"\\n\" }' ;;\n"
+        "    *) exec cat \"$@\" ;;\nesac\n";
+    static const char ovf_script[] =
+        "#!/bin/sh\nfor source in \"$@\"; do :; done\n"
+        "case \"$source\" in\n"
+        "    */a.c) exec awk 'BEGIN { for (i = 0; i < 65536; i++) printf \"\\n\" }' ;;\n"
+        "    *) exec cat \"$@\" ;;\nesac\n";
+    if (ws2_overlap_setup(base, "bnd-ok-cc", ok_script, root))
+        return 2;
+    FILE *sink = tmpfile();
+    if (!sink)
+        return 2;
+    int rc_ok = wps_check_root(root, NULL, sink, sink, WS2_SCAN);
+    fclose(sink);
+    if (ws2_overlap_setup(base, "bnd-ovf-cc", ovf_script, root))
+        return 2;
+    sink = tmpfile();
+    if (!sink)
+        return 2;
+    int rc_ovf = wps_check_root(root, NULL, sink, sink, WS2_SCAN);
+    fclose(sink);
+    if (rc_ok == 0 && rc_ovf == 2) {
+        puts("  selftest ok: exact WPS_OUTBUF boundary (65535 pass, 65536 overflow)");
+        return 0;
+    }
+    fprintf(stderr, "boundary fixture: rc_ok=%d rc_ovf=%d\n", rc_ok, rc_ovf);
     return 1;
 }
 
@@ -510,6 +609,12 @@ int check_windows_platform_seam_selftest(void)
         bad = ws2_narrow_suite(base);
     if (!bad)
         bad = ws2_overlap_suite(base);
+    if (!bad)
+        bad = ws2_wide_overlap_suite(base);
+    if (!bad)
+        bad = ws2_failure_order_suite(base);
+    if (!bad)
+        bad = ws2_boundary_suite(base);
     if (!bad)
         bad = ws2_overflow_suite(base);
     ws2_restore_env();
