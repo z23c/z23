@@ -2230,6 +2230,36 @@ static void fb_wiki_find_compact(struct zcl_command_reply *reply)
     json_free(&out);
 }
 
+static bool fb_wiki_find_filter_valid(const struct json_value *input,
+                                      const char *key,
+                                      struct zcl_command_reply *reply)
+{
+    const struct json_value *value = json_get(input, key);
+    if (!value)
+        return true;
+    if (value->type == JSON_STR && value->val.s && value->val.s[0])
+        return true;
+    fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+            "BAD_QUERY", "normalize", false,
+            "a supplied topic or applies_to must be a nonempty string", key);
+    return false;
+}
+
+static bool fb_wiki_find_fields(struct json_value *out,
+                                const struct json_value *input, size_t budget)
+{
+    static const char *const keys[] = {
+        "q", "topic", "applies_to", "after_slug", "scope"
+    };
+    if (!json_push_kv_str(out, "op", "wiki_find"))
+        return false;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (!fb_forward_str(out, input, keys[i], NULL))
+            return false;
+    }
+    return json_push_kv_int(out, "response_budget", (int64_t)budget);
+}
+
 static bool fb_wiki_find_request(const struct zcl_command_request *request,
     struct zcl_command_reply *reply, struct json_value *out)
 {
@@ -2241,13 +2271,15 @@ static bool fb_wiki_find_request(const struct zcl_command_request *request,
             "wiki queries require at least 2048 response bytes", "budget_bytes");
         return false;
     }
-    fb_forward_str(out, request->input, "q", NULL);
-    fb_forward_str(out, request->input, "topic", NULL);
-    fb_forward_str(out, request->input, "applies_to", NULL);
-    fb_forward_str(out, request->input, "after_slug", NULL);
-    fb_forward_str(out, request->input, "scope", NULL);
-    (void)json_push_kv_int(out, "response_budget", (int64_t)budget);
-    return true;
+    if (!fb_wiki_find_filter_valid(request->input, "applies_to", reply) ||
+        !fb_wiki_find_filter_valid(request->input, "topic", reply))
+        return false;
+    if (fb_wiki_find_fields(out, request->input, budget))
+        return true;
+    fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INTERNAL,
+            "WIKI_PREPARE", "prepare", false,
+            "cannot build the wiki find request", "fleet.wiki.find");
+    return false;
 }
 
 /* Point at the exact revision of the first hit (the full view only: the compact
@@ -2276,7 +2308,6 @@ static void fb_wiki_find(const struct zcl_command_request *request,
     struct json_value out;
     json_init(&out);
     json_set_object(&out);
-    (void)json_push_kv_str(&out, "op", "wiki_find");
     if (!fb_wiki_find_request(request, reply, &out)) {
         json_free(&out);
         return;

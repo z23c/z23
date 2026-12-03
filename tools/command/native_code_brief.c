@@ -798,7 +798,7 @@ static void cb_wiki_run(const struct zcl_command_request *request,
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INTERNAL, "WIKI_UNAVAILABLE",
                                "prepare", false, false, "query", "");
-    else if (request->context &&
+    else if (!request->context ||
              request->context->authority_ceiling < spec->authority)
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED,
                                ZCL_COMMAND_EXIT_INVALID, "AUTHORITY_DENIED",

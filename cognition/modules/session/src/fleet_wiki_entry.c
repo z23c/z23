@@ -325,16 +325,49 @@ bool fleet_wiki_entry_matches(const struct json_value *entry,
     return fleet_wiki_entry_matched_fields(entry, NULL, needle, fields) > 0;
 }
 
+static bool wiki_path_segment_ok(const char *segment, size_t len)
+{
+    if (!len || (len == 1 && segment[0] == '.') ||
+        (len == 2 && !memcmp(segment, "..", 2)))
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)segment[i];
+        if (c < 0x20 || c == 0x7f || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+/* Repository-relative segments, optionally followed by one directory slash. */
+static bool wiki_prefix_path_ok(const char *path)
+{
+    while (*path) {
+        size_t len = strcspn(path, "/");
+        if (!wiki_path_segment_ok(path, len))
+            return false;
+        path += len;
+        if (*path == '/')
+            path++;
+    }
+    return true;
+}
+
 static bool wiki_query_applies(const struct json_value *entry, const char *exact)
 {
     if (!exact || !exact[0]) return true;
-    /* A filter ending in '/' is a directory prefix: any applies_to under it. */
     size_t len = strlen(exact);
     bool prefix = exact[len - 1] == '/';
+    if (prefix && !wiki_prefix_path_ok(exact))
+        return false;
     const struct json_value *applies = json_get(entry, "applies_to");
     for (size_t i = 0; i < json_size(applies); i++) {
-        const char *a = json_get_str(json_at(applies, i));
-        if (prefix ? !strncmp(a, exact, len) : !strcmp(a, exact)) return true;
+        const char *label = json_get_str(json_at(applies, i));
+        if (prefix) {
+            if (!strncmp(label, exact, len) && wiki_prefix_path_ok(label))
+                return true;
+        } else if (!strcmp(label, exact)) {
+            return true;
+        }
     }
     return false;
 }

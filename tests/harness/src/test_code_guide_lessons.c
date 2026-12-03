@@ -530,6 +530,183 @@ static int cgl_guide_cases(void)
     return failures;
 }
 
+static unsigned cgl_unexpected_calls;
+
+static char *cgl_unexpected_rpc(const char *method, const char *params)
+{
+    (void)method;
+    (void)params;
+    cgl_unexpected_calls++;
+    return NULL;
+}
+
+static bool cgl_invalid_find(const char *key, const char *value_json)
+{
+    char wire[96];
+    struct json_value input;
+    struct zcl_command_reply reply;
+    int n = snprintf(wire, sizeof(wire), "{\"%s\":%s}", key, value_json);
+    json_init(&input);
+    zcl_command_reply_init(&reply, "zcl.fleet_wiki_find.v1");
+    bool ok = n > 0 && (size_t)n < sizeof(wire) &&
+              json_read(&input, wire, (size_t)n);
+    struct zcl_command_request request = {.input = &input};
+    cgl_unexpected_calls = 0;
+    node_rpc_client_set_test_hook(cgl_unexpected_rpc);
+    if (ok)
+        zcl_native_handle_fleet_wiki_find(&request, &reply);
+    node_rpc_client_set_test_hook(cgl_rpc);
+    ok = ok && cgl_unexpected_calls == 0 &&
+         reply.exit_code == ZCL_COMMAND_EXIT_INVALID &&
+         !strcmp(reply.error.code, "BAD_QUERY");
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static int cgl_find_filter_cases(void)
+{
+    int failures = 0;
+    static const char *const values[] = {
+        "\"\"", "null", "false", "0", "1.5", "[]", "{}"
+    };
+    TEST("fleet.wiki.find rejects each supplied invalid filter before RPC") {
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+            ASSERT(cgl_invalid_find("applies_to", values[i]));
+            ASSERT(cgl_invalid_find("topic", values[i]));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* In this fixture each lookup below has either zero or one expected hit. */
+static bool cgl_public_find(const char *filter, const char *expected_slug)
+{
+    struct json_value input;
+    struct zcl_command_reply reply;
+    json_init(&input);
+    json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "applies_to", filter);
+    struct zcl_command_request request = {.input = &input, .view = "normal"};
+    zcl_command_reply_init(&reply, "zcl.fleet_wiki_find.v1");
+    if (ok)
+        zcl_native_handle_fleet_wiki_find(&request, &reply);
+    const struct json_value *entries = json_get(&reply.data, "entries");
+    ok = ok && reply.exit_code == ZCL_COMMAND_EXIT_OK &&
+         entries && entries->type == JSON_ARR;
+    if (expected_slug) {
+        const struct json_value *row = json_at(entries, 0);
+        ok = ok && json_size(entries) == 1 &&
+             !strcmp(json_get_str(json_get(row, "slug")), expected_slug);
+    } else {
+        ok = ok && json_size(entries) == 0;
+    }
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static int cgl_literal_label_cases(void)
+{
+    int failures = 0;
+    const char *updated = "2026-10-12T09:00:00Z";
+    TEST("fleet.wiki.find confines directory matching and preserves literal labels") {
+        ASSERT(cgl_write("s98-child", "public", "s98/tree/sub/ok.c",
+                         updated, "Read the child."));
+        ASSERT(cgl_write("s98-dotdot", "public", "s98/tree/../outside.c",
+                         updated, "Read the literal label."));
+        ASSERT(cgl_write("s98-private", "fleet", "s98/tree/sub/private.c",
+                         updated, "Read the fleet child."));
+        ASSERT(cgl_public_find("s98/tree/", "s98-child"));
+        ASSERT(cgl_public_find("s98/tree/../", NULL));
+        ASSERT(cgl_public_find("s98/tree/../outside.c", "s98-dotdot"));
+        ASSERT(cgl_public_find("s98/outside.c", NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool cgl_scoped_prefix(const struct zcl_command_reply *reply,
+                              const char *slug, const char *scope)
+{
+    const struct json_value *lessons = json_get(&reply->data, "lessons");
+    for (size_t i = 0; i < json_size(lessons); i++) {
+        const struct json_value *row = json_at(lessons, i);
+        if (!strcmp(json_get_str(json_get(row, "slug")), slug))
+            return !strcmp(json_get_str(json_get(row, "scope")), scope) &&
+                   !strcmp(json_get_str(json_get(row, "match")), "prefix");
+    }
+    return false;
+}
+
+static bool cgl_wiki_denied(const struct zcl_command_context *context)
+{
+    struct json_value input;
+    struct zcl_command_reply reply;
+    json_init(&input);
+    json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "paths", "tools/command/s98_probe.c");
+    struct zcl_command_request request = {.context = context, .input = &input};
+    zcl_command_reply_init(&reply, "zcl.test.code_guide.v1");
+    cgl_unexpected_calls = 0;
+    node_rpc_client_set_test_hook(cgl_unexpected_rpc);
+    if (ok)
+        zcl_native_handle_code_guide(&request, &reply);
+    node_rpc_client_set_test_hook(cgl_rpc);
+    ok = ok && cgl_unexpected_calls == 0 &&
+         reply.exit_code == ZCL_COMMAND_EXIT_OK &&
+         json_size(json_get(&reply.data, "lessons")) == 0 &&
+         !strcmp(json_get_str(json_get(&reply.data, "lessons_unavailable")),
+                 "AUTHORITY_DENIED");
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static int cgl_directory_scope_cases(const char *root)
+{
+    int failures = 0;
+    struct zcl_command_reply reply;
+    const char *updated = "2026-10-12T09:00:00Z";
+    struct zcl_command_context public_ctx = {
+        .source_root = root, .authority_ceiling = ZCL_COMMAND_AUTH_PUBLIC
+    };
+
+    TEST("code.guide finds signed directory lessons within caller authority") {
+        ASSERT(cgl_write("s98-command-fleet", "fleet", "tools/command",
+                         updated, "Check the command receipt."));
+        ASSERT(cgl_write("s98-command-public", "public", "tools/command",
+                         updated, "Check the command schema."));
+        ASSERT(cgl_write("s98-near-name", "fleet", "tools/commandish",
+                         updated, "Check the separate directory."));
+        ASSERT(cgl_write("s98-module", "fleet", "platform/modules",
+                         updated, "Check the module interface."));
+
+        ASSERT(cgl_guide_budget(root, "tools/command/s98_probe.c", 0, &reply));
+        ASSERT_EQ(reply.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT(cgl_scoped_prefix(&reply, "s98-command-fleet", "fleet"));
+        ASSERT(cgl_scoped_prefix(&reply, "s98-command-public", "public"));
+        zcl_command_reply_free(&reply);
+
+        ASSERT(cgl_guide(root, "tools/command/s98_probe.c", &reply));
+        ASSERT_EQ(reply.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT_EQ(json_size(json_get(&reply.data, "lessons")), 2u);
+        ASSERT(!cgl_has(&reply, "s98-near-name", NULL));
+        zcl_command_reply_free(&reply);
+
+        ASSERT(cgl_guide(root, "platform/modules/example/src/s98_probe.c", &reply));
+        ASSERT_EQ(reply.exit_code, ZCL_COMMAND_EXIT_OK);
+        ASSERT(cgl_scoped_prefix(&reply, "s98-module", "fleet"));
+        zcl_command_reply_free(&reply);
+
+        ASSERT(cgl_wiki_denied(&public_ctx));
+        ASSERT(cgl_wiki_denied(NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int cgl_run_cases(void)
 {
     int failures = cgl_unavailable_history_cases() + cgl_ranking_cases() + cgl_trust_stale_cases() + cgl_plain_page_cases() + cgl_drop_overflow_case() + cgl_cap_cases();
@@ -554,6 +731,11 @@ int cgl_run_cases(void)
         cgl_table = &table;
         node_rpc_client_set_test_hook(cgl_rpc);
         failures += cgl_guide_cases();
+        cgl_role_ok = true;
+        cgl_role_worker = false;
+        failures += cgl_find_filter_cases();
+        failures += cgl_literal_label_cases();
+        failures += cgl_directory_scope_cases(dir);
     } else {
         TEST("code.guide lessons: the in-memory store opens") { ASSERT(opened); PASS(); }
         _test_next:;
