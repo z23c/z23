@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(MVAP_RECEIPT_ID_LEN == 32, "receipt hex buffer holds 32 bytes");
+
 void resp_init(struct mvap_response *response,
                const struct mvap_request *request, int32_t status)
 {
@@ -25,8 +27,9 @@ void resp_body(struct mvap_response *response, const char *format, ...)
     int written = vsnprintf(response->body, sizeof(response->body), format,
                             arguments);
     va_end(arguments);
-    if (written < 0)
-        response->body[0] = '\0';
+    if (written < 0 || (size_t)written >= sizeof(response->body))
+        (void)snprintf(response->body, sizeof(response->body),
+                       "{\"body_omitted\":\"response body formatting failed\"}");
 }
 
 #if !defined(_WIN32)

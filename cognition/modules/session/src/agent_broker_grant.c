@@ -39,6 +39,9 @@
 
 #define GRANT_TAG "agent.grant"
 
+_Static_assert(MVAP_VERB__COUNT <= 32, "query verbs must fit the grant mask");
+_Static_assert(MVAP_KIND__COUNT <= 32, "kinds must fit the grant mask");
+
 /* ── building a grant ───────────────────────────────────────────────────── */
 
 void agent_grant_allow_action(struct agent_grant *g, uint32_t verb)
@@ -55,7 +58,7 @@ void agent_grant_allow_action(struct agent_grant *g, uint32_t verb)
     enum metaverse_action action;
     if (mvap_verb_row_action(row, &action))
         g->actions_mask |= metaverse_action_bit(action);
-    else if (row->verb_class == MVAP_VERB_CLASS_QUERY)
+    else if (row->verb_class == MVAP_VERB_CLASS_QUERY && verb < 32)
         g->queries_mask |= (uint32_t)1u << verb;
 }
 
@@ -102,26 +105,34 @@ void agent_broker_scope_from_grant(const struct agent_grant *g,
     out->max_value_zats = g->max_value_zats;
 }
 
+static bool scope_property_matches(const struct agent_broker_scope *sc,
+                                    const struct mvap_request *req,
+                                    const struct mvap_verb_row *row)
+{
+    if (mvap_property_id_is_zero(req->property_id))
+        return row->allows_zero_property_id;
+    if (sc->n_properties == 0)
+        return true;
+    for (size_t i = 0; i < sc->n_properties; i++)
+        if (memcmp(sc->properties[i], req->property_id,
+                   MVAP_PROPERTY_ID_LEN) == 0)
+            return true;
+    return false;
+}
+
 int32_t agent_broker_scope_check(const struct agent_broker_scope *sc,
                                  const struct mvap_request *req)
 {
     if (!sc || !req)
         return MVAP_ERR_INTERNAL;
+    if (req->kind >= MVAP_KIND__COUNT)
+        return MVAP_ERR_DENIED_KIND;
     const struct mvap_verb_row *row = mvap_verb_row(req->verb);
     if (!row)
         return MVAP_ERR_UNKNOWN_VERB;
 
-    if (mvap_property_id_is_zero(req->property_id)) {
-        if (!row->allows_zero_property_id)
-            return MVAP_ERR_DENIED_PROPERTY;
-    } else if (sc->n_properties > 0) {
-        bool hit = false;
-        for (size_t i = 0; i < sc->n_properties && !hit; i++)
-            hit = memcmp(sc->properties[i], req->property_id,
-                         MVAP_PROPERTY_ID_LEN) == 0;
-        if (!hit)
-            return MVAP_ERR_DENIED_PROPERTY;
-    }
+    if (!scope_property_matches(sc, req, row))
+        return MVAP_ERR_DENIED_PROPERTY;
 
     /* Kind scope. Checked whenever the request names a kind; the broker calls
      * this a second time with the catalog's authoritative kind so a request
@@ -228,13 +239,13 @@ static bool project_counterparties(const char *list, struct metaverse_grant *mg)
         size_t len = (size_t)(p - start);
         if (mg->counterparty_count >= METAVERSE_GRANT_COUNTERPARTIES_MAX)
             return false;
-        if (len > METAVERSE_PRINCIPAL_MAX)
+        if (len >= sizeof(mg->counterparties[0]))
             return false;
         memcpy(mg->counterparties[mg->counterparty_count], start, len);
         mg->counterparties[mg->counterparty_count][len] = '\0';
         mg->counterparty_count++;
     }
-    return true;
+    return mg->counterparty_count > 0;
 }
 
 /* Every kind, so the canonical scope check never fires. The broker evaluates
@@ -425,6 +436,8 @@ int32_t agent_grant_authorize(const struct agent_grant *g,
 {
     if (!g || !req)
         return MVAP_ERR_INTERNAL;
+    if (now_ms <= 0)
+        return MVAP_ERR_DENIED_EXPIRED;
     /* "No grant installed" and "a grant with nobody to act for" are session
      * facts, not vocabulary: a canonical grant cannot even be built without
      * them, so they fail closed here. */

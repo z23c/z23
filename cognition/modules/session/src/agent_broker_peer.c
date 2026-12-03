@@ -83,6 +83,27 @@ bool agent_broker_peercred(int fd, struct agent_peer_cred *out)
     return true;
 #endif
 }
+#if !defined(_WIN32) && !defined(__APPLE__)
+static bool sender_control_cred(struct msghdr *msg, struct agent_peer_cred *out)
+{
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
+        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS ||
+            c->cmsg_len != CMSG_LEN(sizeof(struct ucred)))
+            continue;
+        struct ucred uc;
+        memcpy(&uc, CMSG_DATA(c), sizeof(uc));
+        if (uc.pid <= 0)
+            LOG_FAIL(BROKER_TAG, "invalid sender pid=%d", uc.pid);
+        out->pid = uc.pid;
+        out->uid = uc.uid;
+        out->gid = uc.gid;
+        out->valid = true;
+        return true;
+    }
+    return false;
+}
+#endif
+
 bool agent_broker_sender_cred(int fd, struct agent_peer_cred *out)
 {
 #if defined(_WIN32)
@@ -123,18 +144,8 @@ bool agent_broker_sender_cred(int fd, struct agent_peer_cred *out)
     if (r <= 0)
         LOG_FAIL(BROKER_TAG, "nothing to attribute on fd=%d: %s", fd,
                  r == 0 ? "peer closed without sending" : strerror(errno));
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS ||
-            c->cmsg_len != CMSG_LEN(sizeof(struct ucred)))
-            continue;
-        struct ucred uc;
-        memcpy(&uc, CMSG_DATA(c), sizeof(uc));
-        out->pid   = uc.pid;
-        out->uid   = uc.uid;
-        out->gid   = uc.gid;
-        out->valid = true;
+    if (sender_control_cred(&msg, out))
         return true;
-    }
     LOG_FAIL(BROKER_TAG,
              "the kernel attached no credentials to the message on fd=%d "
              "(SO_PASSCRED must be set before the peer sends)", fd);
@@ -151,13 +162,21 @@ bool agent_broker_identify_peer(int fd, struct agent_peer_cred *out)
         LOG_FAIL(BROKER_TAG, "null out for fd=%d", fd);
     if (!agent_broker_peercred(fd, out))
         LOG_FAIL(BROKER_TAG, "no socket credentials on fd=%d", fd);
+    if (out->pid <= 0) {
+        memset(out, 0, sizeof(*out));
+        LOG_FAIL(BROKER_TAG, "invalid socket peer pid on fd=%d", fd);
+    }
     /* SO_PEERCRED just named the socket's CREATOR. When that is us, this is a
      * socketpair we made and both ends carry our pid — an answer about the
      * broker, not about the peer. Ask who actually sent instead. */
     if (out->pid == getpid()) {
         struct agent_peer_cred sender;
-        if (agent_broker_sender_cred(fd, &sender) && sender.valid)
-            *out = sender;
+        if (!agent_broker_sender_cred(fd, &sender) || !sender.valid ||
+            sender.pid <= 0 || sender.pid == getpid()) {
+            memset(out, 0, sizeof(*out));
+            LOG_FAIL(BROKER_TAG, "no distinct sender credentials on fd=%d", fd);
+        }
+        *out = sender;
     }
     return true;
 #endif

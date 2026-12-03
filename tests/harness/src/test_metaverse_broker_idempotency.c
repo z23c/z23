@@ -27,6 +27,7 @@
 #include "test/test_core.h"
 
 #include "base/hex.h"
+#include "json/json.h"
 #include "metaverse/property_action.h"
 #include "metaverse/property_grant.h"
 #include "metaverse/property_id.h"
@@ -37,6 +38,7 @@
 #include "session/agent_broker_vocab.h"
 #include "vcs/blob_store.h"
 #include "vcs/package_store.h"
+#include "../../../cognition/modules/session/src/agent_broker_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -725,6 +727,126 @@ static int tr_replay_is_distinguishable(void)
 
 /* ── entry point ────────────────────────────────────────────────────────────*/
 
+static int bi_replay_unsafe_scalar(void)
+{
+    int failures = 0;
+    const char *const unsafe[] = {
+        "\"quoted\"", "x\",\"replayed\":false,\"x\":\"y",
+        "back\\slash", "line\nbreak", "tab\t", "control\x01",
+    };
+    for (size_t i = 0; i < sizeof(unsafe) / sizeof(unsafe[0]); i++) {
+        struct mvap_response r = {0};
+        snprintf(r.body, sizeof(r.body), "%s", unsafe[i]);
+        agent_broker_idem_label_replay(&r);
+        BI_CHECK("unsafe scalar is omitted as valid labelled JSON",
+                 strcmp(r.body, "{\"replayed\":true,\"body_omitted\":"
+                                "\"non-object body\"}") == 0);
+        BI_CHECK("replay wrapper parses and cannot carry a false label",
+                 json_valid(r.body, strlen(r.body)) &&
+                 strstr(r.body, "\"replayed\":false") == NULL);
+    }
+    struct mvap_response r = {0};
+    snprintf(r.body, sizeof(r.body), "42");
+    agent_broker_idem_label_replay(&r);
+    BI_CHECK("safe scalar survives the replay wrapper",
+             strcmp(r.body, "{\"replayed\":true,\"body\":\"42\"}") == 0);
+    return failures;
+}
+
+static int bi_kind_and_response_bounds(void)
+{
+    int failures = 0;
+    BI_CHECK("unknown nonempty kind is invalid, never ANY",
+             mvap_kind_from_name("contnet") == MVAP_KIND__COUNT);
+    BI_CHECK("omitted, empty and explicit any retain wildcard semantics",
+             mvap_kind_from_name(NULL) == MVAP_KIND_ANY &&
+             mvap_kind_from_name("") == MVAP_KIND_ANY &&
+             mvap_kind_from_name("ANY") == MVAP_KIND_ANY);
+    struct agent_broker_scope scope = { .kinds_mask = UINT32_MAX };
+    struct mvap_request req = { .verb = MVAP_VERB_LIST };
+    const uint16_t invalid[] = { MVAP_KIND__COUNT, 32, UINT16_MAX };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        req.kind = invalid[i];
+        BI_CHECK("scope rejects invalid kind before shifting full mask",
+                 agent_broker_scope_check(&scope, &req) == MVAP_ERR_DENIED_KIND);
+    }
+    struct mvap_response r = {0};
+    char body[MVAP_BODY_MAX + 2];
+    memset(body, 'x', sizeof(body) - 1);
+    body[sizeof(body) - 1] = '\0';
+    resp_body(&r, "\"%s\"", body);
+    BI_CHECK("format truncation produces valid omission JSON",
+             strcmp(r.body, "{\"body_omitted\":"
+                            "\"response body formatting failed\"}") == 0 &&
+             json_valid(r.body, strlen(r.body)));
+    return failures;
+}
+
+static int bi_slot_collision(bool committed)
+{
+    int failures = 0;
+    struct agent_broker_session s = {0};
+    struct mvap_request req = { .verb = MVAP_VERB_HOST, .request_id = 5 };
+    struct agent_idem_identity original, collision;
+    uint8_t digest[32], other[32];
+    mvap_request_identity(&req, "", &original);
+    mvap_identity_digest(&original, digest);
+    agent_broker_idem_claim(&s, &original, digest);
+    struct mvap_response first = { .verb = req.verb, .request_id = 5 };
+    snprintf(first.body, sizeof(first.body), "{\"first\":true}");
+    first.receipt_id[0] = 0x42;
+    if (committed)
+        agent_broker_idem_commit(&s, &original, digest, &first, digest);
+    struct agent_idem_slot saved = s.idem[5];
+    req.request_id += AGENT_IDEMPOTENCY_SLOTS;
+    mvap_request_identity(&req, "", &collision);
+    mvap_identity_digest(&collision, other);
+    const struct agent_idem_slot *hit = &s.idem[5];
+    BI_CHECK("modulo collision is a conflict with no replay slot",
+             agent_broker_idem_lookup(&s, &collision, other, &hit) ==
+                 AGENT_IDEM_CONFLICT && hit == NULL);
+    agent_broker_idem_claim(&s, &collision, other);
+    agent_broker_idem_commit(&s, &collision, other, &first, other);
+    BI_CHECK("direct collision cannot replace a claimed or committed slot",
+             memcmp(&saved, &s.idem[5], sizeof(saved)) == 0);
+    struct mvap_response refused;
+    agent_broker_handle(&s, &req, &refused);
+    BI_CHECK("broker refuses collision before authorization or dispatch",
+             refused.status == MVAP_ERR_REQUEST_ID_REUSED);
+    BI_CHECK("collision leaves the first slot unchanged",
+             memcmp(&saved, &s.idem[5], sizeof(saved)) == 0);
+    BI_CHECK("original request retains its replay or claim",
+             agent_broker_idem_lookup(&s, &original, digest, &hit) ==
+                 (committed ? AGENT_IDEM_REPLAY : AGENT_IDEM_CLAIMED));
+    return failures;
+}
+
+static int bi_commit_requires_claim(void)
+{
+    int failures = 0;
+    struct agent_broker_session s = {0};
+    struct mvap_request req = { .verb = MVAP_VERB_HOST, .request_id = 1 };
+    struct agent_idem_identity id;
+    uint8_t digest[32], wrong[32] = {0};
+    mvap_request_identity(&req, "", &id);
+    mvap_identity_digest(&id, digest);
+    struct mvap_response r = {0};
+    agent_broker_idem_commit(&s, &id, digest, &r, NULL);
+    BI_CHECK("unclaimed commit is refused", !s.idem[1].used);
+    agent_broker_idem_claim(&s, &id, digest);
+    agent_broker_idem_commit(&s, &id, wrong, &r, NULL);
+    BI_CHECK("commit with wrong digest leaves the claim",
+             s.idem[1].outcome == AGENT_IDEM_OUTCOME_CLAIMED);
+    agent_broker_idem_commit(&s, &id, digest, &r, NULL);
+    struct agent_idem_slot saved = s.idem[1];
+    agent_broker_idem_claim(&s, &id, digest);
+    r.status = MVAP_ERR_INTERNAL;
+    agent_broker_idem_commit(&s, &id, digest, &r, wrong);
+    BI_CHECK("committed answer cannot be demoted or overwritten",
+             memcmp(&saved, &s.idem[1], sizeof(saved)) == 0);
+    return failures;
+}
+
 int test_metaverse_broker_idempotency(void)
 {
     int failures = 0;
@@ -736,6 +858,11 @@ int test_metaverse_broker_idempotency(void)
     failures += t8_reused_id_with_any_changed_field();
     failures += t9_query_cannot_outlive_revocation();
     failures += tr_replay_is_distinguishable();
+    failures += bi_replay_unsafe_scalar();
+    failures += bi_kind_and_response_bounds();
+    failures += bi_slot_collision(false);
+    failures += bi_slot_collision(true);
+    failures += bi_commit_requires_claim();
 
     property_grant_service_reset();
     property_grant_service_configure(NULL);

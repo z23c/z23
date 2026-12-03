@@ -129,12 +129,12 @@ uint32_t mvap_verb_from_name(const char *name)
 
 uint16_t mvap_kind_from_name(const char *name)
 {
-    if (!name)
+    if (!name || !name[0])
         return MVAP_KIND_ANY;
-    for (uint16_t i = 1; i < MVAP_KIND__COUNT; i++)
+    for (uint16_t i = 0; i < MVAP_KIND__COUNT; i++)
         if (ieq(name, k_kind_names[i]))
             return i;
-    return MVAP_KIND_ANY;
+    return MVAP_KIND__COUNT;
 }
 
 /* Indexed by wire value; 0 means "no such verb". Pasted from the same table as

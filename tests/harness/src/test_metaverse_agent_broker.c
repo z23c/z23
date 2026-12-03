@@ -1,47 +1,8 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
- * The confined-agent boundary (session/agent_broker.h), tested adversarially.
- *
- * The claim under test is NOT "our code chooses not to read the wallet". It is
- * "a hostile confined process CANNOT read it", and "a process that is not the
- * agent CANNOT be answered as if it were". So the reachability assertions run a
- * real spawned child that deliberately tries, and they require the kernel's
- * EACCES — never ENOENT, which would prove only that a file happened to be
- * missing.
- *
- * Coverage:
- *   (a) wire codec: round-trip, and every malformed frame rejected
- *   (b) grant evaluator: one assertion per refusal reason
- *   (c) audit log: hash-chained + signed, and each way of tampering detected
- *   (d) SO_PEERCRED, as a predicate: an expectation that constrains nothing
- *       fails closed, and a self-asserted uid changes nothing. Plus the trap
- *       the option carries — on a socketpair it names the socket's CREATOR, so
- *       a broker trusting it would be verifying itself; the broker identifies
- *       the peer from the kernel's per-message credentials instead.
- *   (e) SO_PEERCRED, END TO END over a real listening socket: a live local
- *       process that is not the expected agent is refused — once on uid, once
- *       on pid — before a single verb is dispatched, even though the request it
- *       sent was well-formed and inside the grant. The same request from the
- *       expected peer is then served, so the refusal is discriminating rather
- *       than blanket.
- *   (f) a REAL confined child: Landlock denies /etc/passwd, /etc/shadow, /root
- *       and /home with EACCES, and denies the BROKER's own directory — the
- *       audit key and an operator secret sitting one directory away
- *   (g) the grant is absent from the child's /proc/<pid>/environ and
- *       /proc/<pid>/cmdline, read from the PARENT while the child is alive
- *   (h) the broker refuses an out-of-scope property and a disallowed action
- *       even though the wire happily carried both
- *   (i) idempotency: a replayed request_id mints no second receipt
- *
- * Every destructive confinement assertion happens in the SPAWNED child, so the
- * test-group process is never confined and later assertions still run.
- */
-
+ * Adversarial codec, grant, audit, kernel peer identity and confinement tests. */
 #define _GNU_SOURCE
-
 #include "test/test_core.h"
 #include "platform/socket_compat.h"
-
 #include "controllers/rpc_client.h"
 #include "platform/os_proc.h"
 #include "platform/clock.h"
@@ -50,7 +11,6 @@
 #include "services/metaverse_agent_service.h"
 #include "session/agent_broker.h"
 #include "session/agent_broker_proto.h"
-
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -428,19 +388,11 @@ static void mb_demo_grant(struct agent_grant *g)
     g->expires_unix_ms = mb_now_ms() + 3600000;
     g->rate_limit = 64;
     g->window_seconds = 60;
-    /* Space-separated, which is the form allowlist_contains() splits on. */
     snprintf(g->counterparty_allowlist, sizeof(g->counterparty_allowlist),
              "buyer-one buyer-two");
 }
 
-/* Bind a session to the demo grant THROUGH THE PROVIDER, which is the only way
- * a session can acquire authority now: `struct agent_broker_session` holds no
- * grant to assign one to. The reference is a file static deliberately — the
- * session borrows it and must not outlive it.
- *
- * The authority itself lives in the fixture provider, so the revocation and
- * clock tests below move the REAL authority a running session reads, not a
- * copy the session took at bind time. */
+/* Sessions borrow fixture authority; revocation and clocks remain live. */
 static struct agent_authority_ref mb_authority;
 
 static bool mb_bind_demo(struct agent_broker_session *s)
@@ -530,9 +482,7 @@ static int mb_grant(void)
     MB_CHECK("delegation refused when the grant forbids it",
              agent_grant_authorize(&g, &r, mb_now_ms()) != MVAP_OK);
 
-    /* The fingerprint identifies the AUTHORITY, so spending against it must
-     * not change it — otherwise `metaverse agent status` would report a
-     * different grant after every action. */
+    /* Spending must not change the authority fingerprint. */
     struct agent_grant a, b;
     mb_demo_grant(&a);
     mb_demo_grant(&b);
@@ -549,6 +499,32 @@ static int mb_grant(void)
     agent_grant_fingerprint(&b, fb);
     MB_CHECK("fingerprint changes when the authority changes",
              memcmp(fa, fb, sizeof(fa)) != 0);
+    return failures;
+}
+
+static int mb_grant_invalid(void)
+{
+    int failures = 0;
+    struct agent_grant g;
+    struct mvap_request r;
+    mb_demo_grant(&g);
+    mb_req(&r, MVAP_VERB_INSPECT, 0);
+    MB_CHECK("zero clock refused",
+             agent_grant_authorize(&g, &r, 0) == MVAP_ERR_DENIED_EXPIRED);
+    MB_CHECK("negative clock refused",
+             agent_grant_authorize(&g, &r, -1) == MVAP_ERR_DENIED_EXPIRED);
+    const uint16_t kinds[] = { MVAP_KIND__COUNT, 32, UINT16_MAX };
+    g.kinds_mask = UINT32_MAX;
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        r.kind = kinds[i];
+        MB_CHECK("invalid kind refused despite full mask",
+                 agent_grant_authorize(&g, &r, mb_now_ms()) != MVAP_OK);
+    }
+    mb_req(&r, MVAP_VERB_SELL, 0);
+    snprintf(r.param, sizeof(r.param), "buyer-one");
+    snprintf(g.counterparty_allowlist, sizeof(g.counterparty_allowlist), "   ");
+    MB_CHECK("space-only allowlist refuses counterparty",
+             agent_grant_authorize(&g, &r, mb_now_ms()) != MVAP_OK);
     return failures;
 }
 
@@ -857,16 +833,14 @@ static int mb_peercred(void)
              !agent_broker_peer_authorized(&c, &e, why, sizeof(why)) &&
              strstr(why, "uid mismatch") != NULL);
 
-    /* A peer that claims an identity in its own payload changes nothing: the
-     * credentials come from the kernel, not the wire. */
+    /* Payload identity claims do not alter kernel credentials. */
     struct agent_peer_cred forged = c;
     forged.uid = 0;
     e.uid = getuid();
     MB_CHECK("a self-claimed uid does not satisfy the expectation",
              !agent_broker_peer_authorized(&forged, &e, why, sizeof(why)));
 
-    /* A socket the kernel supplied no credentials for is refused, not trusted
-     * by default. */
+    /* Missing kernel credentials fail closed. */
     struct agent_peer_cred none;
     memset(&none, 0, sizeof(none));
     none.uid = getuid();
@@ -881,11 +855,7 @@ static int mb_peercred(void)
 
 /* ── (d2) the socketpair trap: SO_PEERCRED names the socket's CREATOR ───── */
 
-/* On an accept()ed connection SO_PEERCRED names the peer, which is the answer
- * the broker wants. On a socketpair(2) it names whoever called socketpair() —
- * the broker, on BOTH ends — so a broker that trusted it would be verifying
- * itself and would accept any process holding the other end. This proves the
- * trap is real on this kernel AND that the broker does not fall into it. */
+/* Socketpairs name their creator; message credentials must name the child. */
 static int mb_sender_cred(void)
 {
 #if defined(__APPLE__)
@@ -948,6 +918,32 @@ static int mb_sender_cred(void)
     (void)waitpid(kid, &st, 0);
     return failures;
 #endif
+}
+
+static int mb_peer_fail_closed(void)
+{
+    int failures = 0;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return 1;
+    (void)close(sv[1]);
+    struct agent_peer_cred c;
+    MB_CHECK("closed socketpair cannot identify the broker as peer",
+             !agent_broker_identify_peer(sv[0], &c) && !c.valid);
+    (void)close(sv[0]);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return failures + 1;
+#if defined(__linux__)
+    int on = 1;
+    MB_CHECK("same-process fixture enables sender credentials",
+             setsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) == 0);
+#endif
+    MB_CHECK("same-process fixture sends a byte", write(sv[1], "x", 1) == 1);
+    MB_CHECK("same-process sender cannot identify the broker as peer",
+             !agent_broker_identify_peer(sv[0], &c) && !c.valid);
+    (void)close(sv[0]);
+    (void)close(sv[1]);
+    return failures;
 }
 
 /* ── (e) SO_PEERCRED end to end over a real listening socket ────────────── */
@@ -1019,8 +1015,19 @@ static int32_t mb_client_read_status(int fd)
     return resp.status;
 }
 
-/* One round against the listener: connect as THIS process, send an in-grant
- * request, and let the broker apply `expect`. */
+static void mb_listen_client(const char *sock, int lfd, uint32_t request_id,
+                             int32_t want_status)
+{
+    (void)close(lfd);
+    int c = mb_connect(sock);
+    if (c < 0)
+        _exit(1);
+    bool sent = mb_client_inspect(c, request_id) == MVAP_OK;
+    int32_t status = mb_client_read_status(c);
+    (void)close(c);
+    _exit(sent && status == want_status ? 0 : 1);
+}
+
 static int mb_listen_round(const char *sock, int lfd,
                            struct agent_audit_log *log,
                            const struct agent_peer_expectation *expect,
@@ -1035,25 +1042,22 @@ static int mb_listen_round(const char *sock, int lfd,
     s.audit = log;
     s.expect = *expect;
 
-    int c = mb_connect(sock);
-    if (c < 0) {
-        printf("agent_broker: %s — connect failed\n", label);
+    pid_t kid = fork();
+    if (kid == 0)
+        mb_listen_client(sock, lfd, request_id, want_status);
+    if (kid < 0)
         return 1;
-    }
-    if (mb_client_inspect(c, request_id) != MVAP_OK) {
-        printf("agent_broker: %s — could not send the request\n", label);
-        (void)close(c);
-        return 1;
-    }
+    if (s.expect.require_pid && s.expect.pid == 0)
+        s.expect.pid = kid;
 
     (void)agent_broker_accept_once(&s, lfd, 5000);
-    int32_t status = mb_client_read_status(c);
-    (void)close(c);
+    int status = 0;
+    pid_t reaped = waitpid(kid, &status, 0);
 
     char name[160];
     snprintf(name, sizeof(name), "%s: the peer got %s", label,
              mvap_status_name(want_status));
-    MB_CHECK(name, status == want_status);
+    MB_CHECK(name, reaped == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
     snprintf(name, sizeof(name), "%s: %s", label,
              want_dispatch ? "the verb was dispatched"
@@ -1061,10 +1065,9 @@ static int mb_listen_round(const char *sock, int lfd,
     MB_CHECK(name, want_dispatch ? s.requests_served == 1
                                  : s.requests_served == 0);
 
-    /* Whatever the verdict, the kernel — not the wire — named the peer. */
-    snprintf(name, sizeof(name), "%s: the kernel attributed this process",
+    snprintf(name, sizeof(name), "%s: the kernel attributed the child",
              label);
-    MB_CHECK(name, s.peer.valid && s.peer.pid == getpid() &&
+    MB_CHECK(name, s.peer.valid && s.peer.pid == kid &&
              s.peer.uid == getuid());
     return failures;
 }
@@ -1076,11 +1079,7 @@ static int mb_socket_identity(const char *root)
     snprintf(dir, sizeof(dir), "%s/listener", root);
     (void)mkdir(dir, 0700);
 
-    /* AF_UNIX caps a bound path at sizeof(sun_path) (108) and
-     * agent_broker_listen() refuses a longer one outright — correctly. The
-     * audit log can sit at any depth, but the socket cannot, so it gets its
-     * own short-named directory instead of nesting under the group root;
-     * otherwise a deep checkout path alone defeats the identity round. */
+    /* Keep the socket path below the AF_UNIX path limit. */
     char sockdir[PATH_MAX], sock[PATH_MAX];
     if (!test_mksockdir(sockdir, sizeof(sockdir), "mvs",
                         sizeof("a.sock") - 1)) {
@@ -1101,9 +1100,7 @@ static int mb_socket_identity(const char *root)
     memset(&log, 0, sizeof(log));
     MB_CHECK("the listener's audit log opens", agent_audit_open(&log, dir));
 
-    /* A listening socket is reachable by ANY local process, which is exactly
-     * why the credential check runs before the verb dispatch. This process is
-     * that arbitrary local process. */
+    /* Credential checks precede dispatch for every local process. */
     struct agent_peer_expectation e;
 
     memset(&e, 0, sizeof(e));
@@ -1117,7 +1114,7 @@ static int mb_socket_identity(const char *root)
     e.require_uid = true;
     e.uid = getuid();
     e.require_pid = true;
-    e.pid = getpid() + 1;              /* right uid, wrong process          */
+    e.pid = getpid();                  /* parent cannot be the child        */
     failures += mb_listen_round(sock, lfd, &log, &e, 5102,
                                 MVAP_ERR_DENIED_PEER_IDENTITY, false,
                                 "a peer of the right uid but the wrong pid");
@@ -1126,7 +1123,7 @@ static int mb_socket_identity(const char *root)
     e.require_uid = true;
     e.uid = getuid();
     e.require_pid = true;
-    e.pid = getpid();                  /* the peer the broker is expecting  */
+    e.pid = 0;                        /* round binds the exact child PID   */
     failures += mb_listen_round(sock, lfd, &log, &e, 5103, MVAP_OK, true,
                                 "the expected peer");
 
@@ -1134,7 +1131,6 @@ static int mb_socket_identity(const char *root)
     (void)unlink(sock);
     (void)rmdir(sockdir);
 
-    /* Both refusals are on the record, and the record still verifies. */
     struct agent_audit_verdict v;
     memset(&v, 0, sizeof(v));
     MB_CHECK("both refusals were audited and the log verifies",
@@ -1736,11 +1732,15 @@ int test_metaverse_agent_broker(void)
 
     failures += mb_codec();
     failures += mb_grant();
+    failures += mb_grant_invalid();
     failures += mb_audit();
     failures += mb_money_portfolio();
     failures += mb_status_path_bounds();
     failures += mb_peercred();
     failures += mb_sender_cred();
+#if !defined(_WIN32)
+    failures += mb_peer_fail_closed();
+#endif
     failures += mb_socket_identity(g_dir);
 #if !defined(_WIN32)
     failures += mb_socket_identity_deep_root();

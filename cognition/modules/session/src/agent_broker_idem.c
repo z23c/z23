@@ -252,7 +252,10 @@ enum agent_idem_verdict agent_broker_idem_lookup(
                    ? AGENT_IDEM_REPLAY
                    : AGENT_IDEM_CLAIMED;
     }
-    return AGENT_IDEM_FRESH;
+    /* A different id at the destination is still occupied. Refuse before
+     * dispatch: silently dropping a claim would allow an untracked mutation. */
+    return s->idem[id->request_id % AGENT_IDEMPOTENCY_SLOTS].used
+               ? AGENT_IDEM_CONFLICT : AGENT_IDEM_FRESH;
 }
 
 void agent_broker_idem_claim(struct agent_broker_session *s,
@@ -263,12 +266,13 @@ void agent_broker_idem_claim(struct agent_broker_session *s,
         return;
     struct agent_idem_slot *slot =
         &s->idem[id->request_id % AGENT_IDEMPOTENCY_SLOTS];
-    /* Re-claiming what is already committed would DISCARD the answer a replay
-     * owes, so a claim never demotes a commit. */
-    if (slot->used && slot->request_id == id->request_id &&
-        slot->outcome == AGENT_IDEM_OUTCOME_COMMITTED &&
-        slot_is(slot, id, digest))
+    /* Occupied slots are immutable until a matching claim commits. This
+     * preserves both in-flight identities and the first committed answer. */
+    if (slot->used) {
+        if (slot->request_id != id->request_id || !slot_is(slot, id, digest))
+            LOG_WARN(IDEM_TAG, "claim collision for request_id=%u", id->request_id);
         return;
+    }
     slot_bind(slot, id, digest);
     slot->outcome = AGENT_IDEM_OUTCOME_CLAIMED;
 }
@@ -283,7 +287,13 @@ void agent_broker_idem_commit(struct agent_broker_session *s,
         return;
     struct agent_idem_slot *slot =
         &s->idem[id->request_id % AGENT_IDEMPOTENCY_SLOTS];
-    slot_bind(slot, id, digest);
+    if (!slot->used || slot->request_id != id->request_id ||
+        !slot_is(slot, id, digest) ||
+        slot->outcome != AGENT_IDEM_OUTCOME_CLAIMED) {
+        LOG_WARN(IDEM_TAG, "commit without matching claim for request_id=%u",
+                 id->request_id);
+        return;
+    }
     slot->outcome = AGENT_IDEM_OUTCOME_COMMITTED;
     slot->resp    = *resp;
     if (action_receipt_id)
@@ -291,6 +301,18 @@ void agent_broker_idem_commit(struct agent_broker_session *s,
 }
 
 /* ── labelling a replay ─────────────────────────────────────────────────── */
+
+static bool replay_scalar_is_safe(const char *body, size_t len)
+{
+    if (len > MVAP_BODY_MAX)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)body[i];
+        if (c == '"' || c == '\\' || c < 0x20)
+            return false;
+    }
+    return true;
+}
 
 void agent_broker_idem_label_replay(struct mvap_response *resp)
 {
@@ -309,8 +331,11 @@ void agent_broker_idem_label_replay(struct mvap_response *resp)
         n = (body_len == 2)
                 ? snprintf(tmp, sizeof(tmp), "%s}", lead)
                 : snprintf(tmp, sizeof(tmp), "%s,%s", lead, body + 1);
-    } else {
+    } else if (replay_scalar_is_safe(body, body_len)) {
         n = snprintf(tmp, sizeof(tmp), "%s,\"body\":\"%s\"}", lead, body);
+    } else {
+        n = snprintf(tmp, sizeof(tmp),
+                     "%s,\"body_omitted\":\"non-object body\"}", lead);
     }
     /* A body that will not fit the label loses the BODY, never the label: an
      * unlabelled replay is an event an agent counts twice. */
