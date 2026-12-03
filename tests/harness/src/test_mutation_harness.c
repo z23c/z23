@@ -764,9 +764,30 @@ static int tmh_owner_finish(void)
 
 #endif
 
-static int tmh_operator_tests(void)
+static int tmh_integer_decimal_tests(void)
 {
     int failures = 0;
+    TEST("mutation integers: checked conversion preserves bounded decimal literals") {
+        const char src[] = "x = 999999999999999999;";
+        struct zcl_mut_site sites[2];
+        errno = ERANGE;
+        ASSERT_EQ(zcl_mut_enumerate(src, sizeof(src) - 1, sites, 2), (size_t)2);
+        ASSERT_STR_EQ(sites[0].after, "1000000000000000000");
+        ASSERT_STR_EQ(sites[1].after, "999999999999999998");
+        const char oversized[] = "x = 18446744073709551616;";
+        ASSERT_EQ(zcl_mut_enumerate(oversized, sizeof(oversized) - 1, sites, 2), (size_t)0);
+        const char signed_source[] = "x = -1;";
+        ASSERT_EQ(zcl_mut_enumerate(signed_source, sizeof(signed_source) - 1, sites, 2), (size_t)2);
+        ASSERT_STR_EQ(sites[0].before, "1");
+        ASSERT_STR_EQ(sites[0].after, "2");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int tmh_operator_tests(void)
+{
+    int failures = tmh_integer_decimal_tests();
     TEST("a mutation inside a string, a comment or an #include never fires") {
         const char *src =
             "#include <stdio.h>\n"

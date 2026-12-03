@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +22,97 @@
 static char g_bel_saved[64];
 static int g_bel_had;
 static pid_t g_bel_holder = -1;
+
+#define main bel_cli_main
+#include "../../../tools/dev/build_epoch_lock_wait_main.c"
+#undef main
+
+/* This CLI harness is not a semantic leaf: it also exercises the standalone
+ * fleet observer without adding source includes to test_fleet_observe.c. */
+#define main fo_cli_main
+#include "../../../tools/dev/fleet_observe_main.c"
+#undef main
+
+static int test_fleet_observe_days(void)
+{
+    int failures = 0;
+    char ledger[PATH_MAX] = "", output[PATH_MAX] = "";
+    const char *bad[] = {"10abc", "-1", "+1", " 1", "\t1", "1\n", "", "0",
+        "2147483648", "999999999999999999999999999999"};
+    TEST("fleet observe refuses malformed days before writing output") {
+        char ledger_arg[PATH_MAX + 16], output_arg[PATH_MAX + 16], days[128];
+        int fd = test_mkstemp(ledger, sizeof ledger, "fo_cli_ledger");
+        ASSERT(fd >= 0);
+        /* An empty ledger is valid and keeps this CLI test independent of
+         * observation classification; malformed days must still refuse. */
+        ASSERT_EQ(close(fd), 0);
+        fd = test_mkstemp(output, sizeof output, "fo_cli_output");
+        ASSERT(fd >= 0);
+        ASSERT_EQ(close(fd), 0);
+        ASSERT_EQ(unlink(output), 0);
+        snprintf(ledger_arg, sizeof ledger_arg, "--ledger=%s", ledger);
+        snprintf(output_arg, sizeof output_arg, "--out=%s", output);
+        char *args[] = {"z23-fleet-observe", ledger_arg, output_arg, days, NULL};
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            snprintf(days, sizeof days, "--days=%s", bad[i]);
+            ASSERT_EQ(fo_cli_main(4, args), 2);
+            ASSERT_EQ(access(output, F_OK), -1);
+        }
+        snprintf(days, sizeof days, "--days=%d", INT_MAX);
+        errno = ERANGE;
+        ASSERT_EQ(fo_cli_main(4, args), 0);
+        ASSERT_EQ(access(output, F_OK), 0);
+        PASS();
+    } _test_next:;
+    if (ledger[0]) (void)unlink(ledger);
+    if (output[0]) (void)unlink(output);
+    return failures;
+}
+
+static int test_bel_lease_numbers(void)
+{
+    int failures = 0;
+    const char *bad[] = {"10abc", "-1", "+1", " 1", "\t1", "0",
+        "2147483648", "999999999999999999999999999999"};
+    TEST("epoch lease PID requires an exact positive int32 decimal") {
+        char lease[128];
+        long pid;
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            snprintf(lease, sizeof lease, "pid=%s\nstart=abcd\n", bad[i]);
+            ASSERT(!lease_pid(lease, (ssize_t)strlen(lease), &pid));
+        }
+        const char valid[] = "pid=2147483647\nstart=abcd\n";
+        errno = ERANGE;
+        ASSERT(lease_pid(valid, sizeof valid - 1, &pid));
+        ASSERT_EQ(pid, INT32_MAX);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_bel_fd_numbers(const char *root)
+{
+    int failures = 0, fd = -1;
+    char lock[512], number[128];
+    const char *bad[] = {"-1", "+%d", " %d", "%dabc",
+        "2147483648", "999999999999999999999999999999"};
+    TEST("epoch CLI rejects malformed descriptor text") {
+        snprintf(lock, sizeof lock, "%s/fd-numbers.lock", root);
+        fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        ASSERT(fd >= 0);
+        char *args[] = {"build-epoch-lock-wait", "fixture", number, lock, "kind", NULL};
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            snprintf(number, sizeof number, bad[i], fd);
+            ASSERT_EQ(bel_cli_main(5, args), 1);
+        }
+        snprintf(number, sizeof number, "%d", fd);
+        errno = ERANGE;
+        ASSERT_EQ(bel_cli_main(5, args), 0);
+        PASS();
+    } _test_next:;
+    if (fd >= 0) (void)close(fd);
+    return failures;
+}
 
 static void bel_holder_stop(void)
 {
@@ -95,6 +187,37 @@ static int bel_other_blocked(const char *lock)
     if (waitpid(pid, &st, 0) < 0)
         return -1;
     return WIFEXITED(st) && WEXITSTATUS(st) == 1;
+}
+
+static int test_build_epoch_lock_wait_numbers(const char *root)
+{
+    static const char *bad[] = {
+        "garbage", "-1", "+1", " 1", "1 ", "1x", "01", "0",
+        "2147483648", "4294967297", "999999999999999999999999999999"
+    };
+    int failures = 0, fd = -1;
+    char lock[512], err[1024], limit[32];
+    (void)snprintf(lock, sizeof lock, "%s/numbers.lock", root);
+    (void)snprintf(limit, sizeof limit, "%d", INT_MAX);
+    bel_env_clear();
+    TEST("epoch timeout rejects malformed and overflowing decimals") {
+        fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        ASSERT(fd >= 0);
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            ASSERT(setenv("ZCL_BUILD_EPOCH_LOCK_TIMEOUT", bad[i], 1) == 0);
+            ASSERT_EQ(bel_capture("numbers", fd, lock, "kind", err, sizeof err), 1);
+            ASSERT(strstr(err, "invalid ZCL_BUILD_EPOCH_LOCK_TIMEOUT=") != NULL);
+        }
+        ASSERT(setenv("ZCL_BUILD_EPOCH_LOCK_TIMEOUT", "1", 1) == 0);
+        ASSERT_EQ(bel_capture("numbers", fd, lock, "kind", err, sizeof err), 0);
+        ASSERT(setenv("ZCL_BUILD_EPOCH_LOCK_TIMEOUT", limit, 1) == 0);
+        ASSERT_EQ(bel_capture("numbers", fd, lock, "kind", err, sizeof err), 0);
+        PASS();
+    } _test_next:;
+    if (fd >= 0)
+        (void)close(fd);
+    bel_env_restore();
+    return failures;
 }
 
 static int test_build_epoch_lock_wait_cases(const char *root)
@@ -354,6 +477,10 @@ int test_build_epoch_lock_wait(void)
     int failures;
     test_make_tmpdir(root, sizeof root, "epoch_lock", "root");
     failures = test_build_epoch_lock_wait_cases(root);
+    failures += test_build_epoch_lock_wait_numbers(root);
+    failures += test_bel_lease_numbers();
+    failures += test_bel_fd_numbers(root);
+    failures += test_fleet_observe_days();
     failures += test_build_epoch_lock_wait_relative(root);
 #if defined(__linux__)
     failures += test_build_epoch_lock_wait_deleted(root);

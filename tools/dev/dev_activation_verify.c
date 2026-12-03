@@ -38,10 +38,11 @@ long dev_activation_verify_timeout_seconds(bool recovery_boot)
     if (recovery_boot && DEV_ACTIVATION_RECOVERY_VERIFY_TIMEOUT_S > timeout_s)
         timeout_s = DEV_ACTIVATION_RECOVERY_VERIFY_TIMEOUT_S;
     const char *ev = getenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S");
-    if (ev && *ev) {
+    if (ev && *ev >= '0' && *ev <= '9') {
         char *end = NULL;
+        errno = 0;
         long v = strtol(ev, &end, 10);
-        if (end && *end == '\0' && v >= 0 && v <= 3600)
+        if (errno == 0 && *end == '\0' && v >= 0 && v <= 3600)
             timeout_s = v;
     }
     return timeout_s;

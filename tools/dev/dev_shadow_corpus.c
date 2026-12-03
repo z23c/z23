@@ -8,6 +8,7 @@
 #include "base/safe_alloc.h"
 #include "sha3/sha3.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,9 +173,10 @@ static int shadow_weight_cmp(enum zcl_shadow_obligation ak, const char *an,
 static bool shadow_parse_u32(const char *s, uint32_t *out)
 {
     char *end = NULL;
-    if (!s[0]) return false;
+    if (s[0] < '0' || s[0] > '9') return false;
+    errno = 0;
     unsigned long v = strtoul(s, &end, 10);
-    if (!end || *end || v > UINT32_MAX) return false;
+    if (errno || end == s || *end || v > UINT32_MAX) return false;
     *out = (uint32_t)v;
     return true;
 }

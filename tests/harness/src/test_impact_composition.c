@@ -5916,6 +5916,36 @@ static int test_ic_proof_ceiling_env_raises_only(void)
     return failures;
 }
 
+static int test_ic_proof_decimal_inputs(void)
+{
+    int failures = 0;
+    TEST("proof budget: decimal inputs refuse signs, whitespace and suffixes") {
+        const char *const invalid[] = {"+5400000", " 5400000", "\t5400000",
+            "5400000x", "9223372036854775808", "-5400000"};
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            ASSERT(setenv("ZCL_PROOF_TIMEOUT_MS", invalid[i], 1) == 0);
+            ASSERT(zcl_dev_proof_ceiling_ms() == PROOF_TIMEOUT_MS);
+        }
+        char state[4096];
+        ic_budget_fixture("decimal", state);
+        ASSERT(zcl_dev_proof_timing_note(state, "valid", 123));
+        ASSERT(zcl_dev_proof_timing_note(state, "valid", 456));
+        ASSERT(zcl_dev_proof_timing_allowance_ms(state, "valid", 7) == 60912);
+        ASSERT(ic_write(state, "timing/table.tsv",
+            "zero\t0\nedge\t9223372036854775807\n"
+            "suffix\t1junk\nsign\t1 +2\nnegative\t1 -2\n"
+            "space\t1  2\noverflow\t9223372036854775808\n"));
+        ASSERT(zcl_dev_proof_timing_allowance_ms(state, "zero", 7) == 60000);
+        ASSERT(zcl_dev_proof_timing_allowance_ms(state, "edge", 7) == INT64_MAX);
+        const char *const keys[] = {"suffix", "sign", "negative", "space", "overflow"};
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            ASSERT(zcl_dev_proof_timing_allowance_ms(state, keys[i], 7) == 7);
+        PASS();
+    } _test_next:;
+    unsetenv("ZCL_PROOF_TIMEOUT_MS");
+    return failures;
+}
+
 static int test_ic_proof_verdict_watches_progress_not_the_clock(void)
 {
     int failures = 0;
@@ -19279,6 +19309,7 @@ static int ic_run_remainder(bool include_bundle)
     failures += test_ic_proof_budget_grows_with_groups();
     failures += test_ic_proof_budget_learns_from_this_checkout();
     failures += test_ic_proof_ceiling_env_raises_only();
+    failures += test_ic_proof_decimal_inputs();
     failures += test_ic_proof_verdict_watches_progress_not_the_clock();
     failures += test_ic_proof_ceiling_speaks_before_silence();
     failures += test_ic_proof_interruption_is_not_a_verdict();

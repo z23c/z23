@@ -72,14 +72,25 @@ const char *zcl_dev_proof_kill_cause_name(enum zcl_dev_proof_kill_cause cause)
     return "unknown";
 }
 
+static bool proof_decimal(const char *text, char **end, int64_t *out)
+{
+    if (*text < '0' || *text > '9') return false;
+    errno = 0;
+    long long value = strtoll(text, end, 10);
+    if (errno || *end == text || value < 0 || value > INT64_MAX)
+        return false;
+    *out = (int64_t)value;
+    return true;
+}
+
 int64_t zcl_dev_proof_ceiling_ms(void)
 {
     const char *text = getenv("ZCL_PROOF_TIMEOUT_MS");
     if (!text || !*text) return PROOF_TIMEOUT_MS;
     char *end = NULL;
-    errno = 0;
-    long long value = strtoll(text, &end, 10);
-    if (errno || !end || *end || value <= 0) return PROOF_TIMEOUT_MS;
+    int64_t value;
+    if (!proof_decimal(text, &end, &value) || *end || value == 0)
+        return PROOF_TIMEOUT_MS;
     /* Raise only. A machine may say a step deserves longer than an hour; no
      * machine gets to make the ceiling shorter than the shipped one. */
     if (value < PROOF_TIMEOUT_MS) return PROOF_TIMEOUT_MS;
@@ -124,6 +135,32 @@ static bool timing_paths(const char *state_dir, char dir[PATH_MAX],
                PATH_MAX;
 }
 
+static bool timing_samples(const char *scan, struct timing_row *row)
+{
+    for (;;) {
+        char *end = NULL;
+        int64_t value;
+        if (row->count == PROOF_HISTORY_MAX ||
+            !proof_decimal(scan, &end, &value)) return false;
+        row->samples[row->count++] = value;
+        if (*end == '\0' || strcmp(end, "\n") == 0) return true;
+        if (*end != ' ') return false;
+        scan = end + 1;
+    }
+}
+
+static bool timing_parse_row(char *line, struct timing_row *row)
+{
+    char *tab = strchr(line, '\t');
+    if (!tab) return false;
+    *tab = '\0';
+    size_t key_len = strlen(line);
+    if (key_len == 0 || key_len >= PROOF_TIMING_KEY_MAX) return false;
+    memset(row, 0, sizeof(*row));
+    memcpy(row->key, line, key_len + 1);
+    return timing_samples(tab + 1, row);
+}
+
 static void timing_load(const char *table_path, struct timing_table *out)
 {
     out->count = 0;
@@ -131,24 +168,8 @@ static void timing_load(const char *table_path, struct timing_table *out)
     if (!f) return;
     char line[TIMING_LINE_MAX];
     while (out->count < TIMING_ROWS_MAX && fgets(line, sizeof(line), f)) {
-        char *tab = strchr(line, '\t');
-        if (!tab) continue;
-        *tab = '\0';
-        size_t key_len = strlen(line);
-        if (key_len == 0 || key_len >= PROOF_TIMING_KEY_MAX) continue;
         struct timing_row *row = &out->rows[out->count];
-        memset(row, 0, sizeof(*row));
-        memcpy(row->key, line, key_len + 1);
-        const char *scan = tab + 1;
-        while (row->count < PROOF_HISTORY_MAX) {
-            char *end = NULL;
-            errno = 0;
-            long long value = strtoll(scan, &end, 10);
-            if (errno || end == scan || value < 0) break;
-            row->samples[row->count++] = (int64_t)value;
-            scan = end;
-        }
-        if (row->count) out->count++;
+        if (timing_parse_row(line, row)) out->count++;
     }
     fclose(f);
 }

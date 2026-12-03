@@ -3516,6 +3516,39 @@ static bool fe_tamper_record(bool flip_op, const char *seq_text)
     return fe_put_leaf("roster.head.seq", out);
 }
 
+static int test_fe_head_sequence_decimal(void)
+{
+    int failures = 0;
+    TEST("fleet head: sequence watermark requires an exact unsigned decimal") {
+        char text[FLEET_ENROL_HEAD_TEXT_MAX];
+        struct fleet_head head;
+        uint8_t seed[32], pub[32];
+        const uint8_t signer[1] = {0x83};
+        const char *why = NULL;
+        bool changed = false;
+        fe_isolate("head-decimal");
+        fe_key(0x81, seed, pub);
+        ASSERT(fe_head_line(0x81, 9, signer, 1, text, sizeof(text)));
+        ASSERT(fleet_head_import(text, pub, false, &head, &changed, &why));
+        ASSERT(fe_tamper_record(true, NULL));
+        ASSERT(fe_restore_record());
+        const char *const invalid[] = {"+9", "-9", " 9", "9 ", "9x",
+            "18446744073709551616"};
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            ASSERT(fe_tamper_record(false, invalid[i]));
+            ASSERT_EQ(fleet_head_load(pub, &head, &why), FLEET_HEAD_BAD);
+            ASSERT_STR_EQ(fe_s(why), FLEET_ENROL_WHY_HEAD_HWM);
+        }
+        ASSERT(fe_tamper_record(false, "18446744073709551615"));
+        ASSERT_EQ(fleet_head_load(pub, &head, &why), FLEET_HEAD_BAD);
+        ASSERT_STR_EQ(fe_s(why), FLEET_ENROL_WHY_HEAD_TORN);
+        ASSERT(fe_restore_record());
+        ASSERT_EQ(fleet_head_load(pub, &head, &why), FLEET_HEAD_OK);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_fe_head_floor_integrity(void)
 {
     int failures = 0;
@@ -5059,6 +5092,7 @@ int test_fleet_enrol(void)
     failures += test_fe_import_partial_is_honest();
     failures += test_fe_head_revokes_signer();
     failures += test_fe_head_floor_integrity();
+    failures += test_fe_head_sequence_decimal();
     failures += test_fe_head_revokes_every_signer();
     failures += test_fe_head_revokes_import();
     failures += test_fe_head_fails_closed();

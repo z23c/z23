@@ -13,6 +13,7 @@
 #include "platform/clock.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -63,7 +64,8 @@ static void bel_line(int fd, const char *text)
 static int bel_timeout(char *raw, size_t raw_cap)
 {
     const char *env = getenv("ZCL_BUILD_EPOCH_LOCK_TIMEOUT");
-    const char *p;
+    char *end;
+    long value;
     if (!env || !env[0]) {
         (void)snprintf(raw, raw_cap, "%s", "120");
         return 120;
@@ -71,11 +73,11 @@ static int bel_timeout(char *raw, size_t raw_cap)
     (void)snprintf(raw, raw_cap, "%s", env);
     if (env[0] < '1' || env[0] > '9')
         return -1;
-    for (p = env + 1; *p; p++) {
-        if (*p < '0' || *p > '9')
-            return -1;
-    }
-    return atoi(env);
+    errno = 0;
+    value = strtol(env, &end, 10);
+    if (errno != 0 || *end != '\0' || value > INT_MAX)
+        return -1;
+    return (int)value;
 }
 
 #if !defined(_WIN32)

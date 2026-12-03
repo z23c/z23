@@ -17,6 +17,8 @@
  */
 #include "fleet_observe.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -123,6 +125,19 @@ static int fo_check_committed_def(const char *out_arg,
     return 1;
 }
 
+static bool fo_window_days(const char *text, int *days)
+{
+    char *end;
+    if (text[0] < '0' || text[0] > '9')
+        return false;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    if (errno != 0 || *end != '\0' || value < 1 || value > INT_MAX)
+        return false;
+    *days = (int)value;
+    return true;
+}
+
 int main(int argc, char **argv)
 {
     const char *ledger_arg = NULL;
@@ -138,9 +153,7 @@ int main(int argc, char **argv)
     if (!fo_parse_cli_args(argc, argv, &ledger_arg, &out_arg, &days_arg,
                            &check_mode))
         return 2;
-    if (days_arg)
-        window_days = atoi(days_arg);
-    if (window_days <= 0) {
+    if (days_arg && !fo_window_days(days_arg, &window_days)) {
         (void)fprintf(stderr, "z23-fleet-observe: --days must be positive\n");
         return 2;
     }

@@ -4,6 +4,9 @@
 
 #include "build_epoch_lock_wait.h"
 
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -19,20 +22,25 @@
 /* A lease is removable only when its record is complete and kill reports
  * ESRCH. Every unreadable, malformed or otherwise uncertain entry protects
  * the generation. The caller holds the epoch GC lock. */
+static bool lease_start(const char *start, const char *limit)
+{
+    size_t digits = strspn(start, "0123456789abcdef");
+    return digits > 0 && digits <= 64 && start[digits] == '\n' &&
+           start + digits + 1 == limit;
+}
+
 static bool lease_pid(const char *buf, ssize_t n, long *pid)
 {
     char expected[32], *end;
     if (strncmp(buf, "pid=", 4) != 0) return false;
+    if (buf[4] < '0' || buf[4] > '9') return false;
     errno = 0;
     *pid = strtol(buf + 4, &end, 10);
-    if (errno || *pid <= 0 || *pid > INT_MAX || strncmp(end, "\nstart=", 7) != 0)
+    if (errno || *pid <= 0 || *pid > INT32_MAX || strncmp(end, "\nstart=", 7) != 0)
         return false;
     int len = snprintf(expected, sizeof(expected), "pid=%ld", *pid);
     if (len != end - buf || memcmp(expected, buf, (size_t)len) != 0) return false;
-    const char *start = end + 7;
-    size_t digits = strspn(start, "0123456789abcdef");
-    return digits > 0 && digits <= 64 && start[digits] == '\n' &&
-           start + digits + 1 == buf + n;
+    return lease_start(end + 7, buf + n);
 }
 
 static int retire_dead_lease(int dirfd, const char *name)
@@ -96,8 +104,10 @@ int main(int argc, char **argv)
                 "TAG FD LOCK_FILE KIND\n");
         return 2;
     }
+    errno = 0;
     fd = strtol(argv[2], &end, 10);
-    if (!end || *end || fd < 0 || fd > 1023)
+    if (argv[2][0] < '0' || argv[2][0] > '9' || errno != 0 ||
+        *end != '\0' || fd < 0 || fd > INT_MAX)
         return zcl_build_epoch_flock_bounded(argv[1], -1, argv[3], argv[4],
                                              STDERR_FILENO);
     return zcl_build_epoch_flock_bounded(argv[1], (int)fd, argv[3], argv[4],

@@ -24,7 +24,7 @@ static bool history_positive(const char *text, int64_t *value)
     errno = 0;
     char *end = NULL;
     long long parsed = strtoll(text, &end, 10);
-    if (errno || !end || *end || parsed <= 0) return false;
+    if (errno || end == text || *end || parsed <= 0 || parsed > INT64_MAX) return false;
     *value = (int64_t)parsed;
     return true;
 }

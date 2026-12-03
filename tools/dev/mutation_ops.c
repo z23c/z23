@@ -19,6 +19,8 @@
 #include "base/safe_alloc.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -660,7 +662,11 @@ static size_t mut_scan_integer(struct mut_scan *s, size_t i)
     char buf[32];
     memcpy(buf, s->text + i, digits);
     buf[digits] = '\0';
-    unsigned long long v = strtoull(buf, NULL, 10);
+    if (buf[0] < '0' || buf[0] > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(buf, &end, 10);
+    if (errno || end == buf || *end || v == ULLONG_MAX) return 0;
     char after[32];
     (void)snprintf(after, sizeof after, "%llu", v + 1ull);
     mut_emit(s, i, digits, ZCL_MUT_CLASS_BOUNDARY, "int_inc", after);

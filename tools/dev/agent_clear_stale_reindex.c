@@ -30,42 +30,25 @@ static int acr_copy(char *out, size_t cap, const char *text)
     return 0;
 }
 
-static int acr_digits(const char *text, int neg_ok)
-{
-    if (text == NULL || text[0] == '\0')
-        return 0;
-    if (neg_ok && text[0] == '-')
-        text++;
-    if (text[0] < '0' || text[0] > '9')
-        return 0;
-    while (*text >= '0' && *text <= '9')
-        text++;
-    return *text == '\0';
-}
-
-static int acr_le0(const char *text)
+static int acr_number(const char *text, long long *out)
 {
     char *end = NULL;
     long long value;
+    if (text == NULL || text[0] < '0' || text[0] > '9')
+        return -1;
     errno = 0;
     value = strtoll(text, &end, 10);
-    if (end == NULL || *end != '\0' || errno == ERANGE)
-        return 1;
-    return value <= 0;
+    if (*end != '\0' || errno != 0 || value < 0)
+        return -1;
+    *out = value;
+    return 0;
 }
 
 static int acr_below(const char *height, const char *anchor, int *below)
 {
-    char *end = NULL;
     long long served;
     long long marked;
-    errno = 0;
-    served = strtoll(height, &end, 10);
-    if (end == height || *end != '\0' || errno == ERANGE)
-        return -1;
-    errno = 0;
-    marked = strtoll(anchor, &end, 10);
-    if (end == anchor || *end != '\0' || errno == ERANGE)
+    if (acr_number(height, &served) != 0 || acr_number(anchor, &marked) != 0)
         return -1;
     *below = served < marked;
     return 0;
@@ -187,6 +170,7 @@ static int acr_words(const char *path, char *anchor, size_t anchor_cap, char *co
 
 static int acr_marker(const struct acr_cfg *cfg, struct acr_out *out)
 {
+    long long anchor, count;
     if (access(cfg->marker, F_OK) != 0)
         return acr_stop(out, "noop", "marker_absent", 0);
     if (access(cfg->marker, R_OK) != 0)
@@ -194,9 +178,10 @@ static int acr_marker(const struct acr_cfg *cfg, struct acr_out *out)
     if (acr_words(cfg->marker, out->anchor, sizeof out->anchor, out->count,
                   sizeof out->count) != 0)
         return acr_stop(out, "refused", "marker_read_failed", 1);
-    if (!acr_digits(out->anchor, 1) || !acr_digits(out->count, 1))
+    if (acr_number(out->anchor, &anchor) != 0 ||
+        acr_number(out->count, &count) != 0)
         return acr_stop(out, "refused", "marker_malformed", 1);
-    if (acr_le0(out->count))
+    if (count == 0)
         return acr_stop(out, "noop", "marker_not_pending", 0);
     return 0;
 }
@@ -465,10 +450,11 @@ static int acr_prove(const struct acr_cfg *cfg, struct acr_out *out)
     acr_height(cfg, height, sizeof height);
     if (acr_copy(out->height, sizeof out->height, height) != 0)
         return acr_stop(out, "refused", "rpc_height_unavailable", 1);
-    if (!acr_digits(height, 0))
-        return acr_stop(out, "refused", "rpc_height_unavailable", 1);
     {
+        long long served;
         int below = 0;
+        if (acr_number(height, &served) != 0)
+            return acr_stop(out, "refused", "rpc_height_unavailable", 1);
         if (acr_below(height, out->anchor, &below) != 0 || below)
             return acr_stop(out, "refused", "marker_anchor_above_served_height", 1);
     }

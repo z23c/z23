@@ -1056,6 +1056,34 @@ static int ss_test_corpus_weights_nul(void)
     return failures;
 }
 
+static int ss_test_decimal_weights(void)
+{
+    int failures = 0;
+    struct zcl_shadow_weights w = {0};
+    TEST("shadow weights: decimal fields reject signs and overflow") {
+        const char *const invalid[] = {"+1", "-1", " 1", "1 ", "1x",
+            "4294967296", "18446744073709551616"};
+        char row[128], why[64];
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            snprintf(row, sizeof(row), "test_group\ttest_a\t%s\t1\n", invalid[i]);
+            ASSERT(!zcl_shadow_weights_parse(row, strlen(row), &w, why, sizeof(why)));
+            snprintf(row, sizeof(row), "test_group\ttest_a\t1\t%s\n", invalid[i]);
+            ASSERT(!zcl_shadow_weights_parse(row, strlen(row), &w, why, sizeof(why)));
+        }
+        const char valid[] = "test_group\ttest_a\t0\t4294967295\n";
+        ASSERT(zcl_shadow_weights_parse(valid, sizeof(valid) - 1, &w, why, sizeof(why)));
+        ASSERT_EQ(w.rows[0].mean_ms, (uint32_t)0);
+        ASSERT_EQ(w.rows[0].samples, UINT32_MAX);
+        zcl_shadow_weights_free(&w);
+        const char maximum[] = "test_group\ttest_a\t4294967295\t1\n";
+        ASSERT(zcl_shadow_weights_parse(maximum, sizeof(maximum) - 1, &w, why, sizeof(why)));
+        ASSERT_EQ(w.rows[0].mean_ms, UINT32_MAX);
+        PASS();
+    } _test_next:;
+    zcl_shadow_weights_free(&w);
+    return failures;
+}
+
 int test_dev_shadow_select(void)
 {
     int failures = 0;
@@ -1064,6 +1092,7 @@ int test_dev_shadow_select(void)
     failures += ss_test_corpus_frozen();
     failures += ss_test_missing_patch();
     failures += ss_test_weights();
+    failures += ss_test_decimal_weights();
     failures += ss_test_synthetic_facts();
     failures += ss_test_contract_tokens();
     failures += ss_test_reuse_rule();

@@ -17,7 +17,9 @@
 
 #ifdef ZCL_DEV_BUILD
 
+#include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -125,6 +127,24 @@ static int dev_op_active(void *ctx)
     return dev_run_argv(req->repo_root, argv, 30000, &res);
 }
 
+/* systemctl emits one decimal PID, optionally followed by one newline. */
+static int dev_main_pid_parse(const char *text, long *pid_out)
+{
+    char *end;
+    if (text[0] < '0' || text[0] > '9')
+        return -1;
+    errno = 0;
+    long pid = strtol(text, &end, 10);
+    if (errno != 0 || pid < 1 || pid > INT32_MAX)
+        return -1;
+    if (*end == '\n')
+        end++;
+    if (*end != '\0')
+        return -1;
+    *pid_out = pid;
+    return 0;
+}
+
 static int dev_op_main_pid(void *ctx, long *pid_out)
 {
     const struct dev_activation_request *req = ctx;
@@ -133,8 +153,7 @@ static int dev_op_main_pid(void *ctx, long *pid_out)
     struct zcl_devloop_process_result res = {0};
     if (dev_run_argv(req->repo_root, argv, 30000, &res) != 0)
         return -1;
-    *pid_out = strtol(res.output, NULL, 10);
-    return 0;
+    return dev_main_pid_parse(res.output, pid_out);
 }
 
 static int dev_op_running_exe(void *ctx, long pid, char *out, size_t out_sz)

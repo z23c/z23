@@ -355,8 +355,8 @@ static int test_acr_marker(const char *root)
                out);
         ASSERT(acr_put(dir, "data/auto_reindex_request", "100 -2\n") == 0);
         rc = acr_drive(dir, "text", 0, out, sizeof out, err, sizeof err);
-        ASSERT_EQ(rc, 0);
-        ASSERT(strstr(out, "reason=marker_not_pending") != NULL);
+        ASSERT_EQ(rc, 1);
+        ASSERT(strstr(out, "reason=marker_malformed") != NULL);
         ASSERT(strstr(out, "count=-2\n") != NULL);
         ASSERT(snprintf(path, sizeof path, "%s/data/auto_reindex_request", dir) > 0);
         ASSERT(acr_put(dir, "data/auto_reindex_request", "100 2\n") == 0);
@@ -371,6 +371,36 @@ static int test_acr_marker(const char *root)
         rc = acr_drive(dir, "text", 0, out, sizeof out, err, sizeof err);
         ASSERT_EQ(rc, 1);
         ASSERT(strstr(out, "reason=marker_read_failed") != NULL);
+        PASS();
+    }
+    _test_next:;
+    return failures;
+}
+
+static int test_acr_numbers(const char *root)
+{
+    static const char *bad[] = {
+        "-1 2\n", "+1 2\n", "1x 2\n", "1 +2\n", "1 2x\n",
+        "9223372036854775808 2\n", "1 9223372036854775808\n",
+        "999999999999999999999999999999999999 2\n"
+    };
+    int failures = 0;
+    char dir[PATH_MAX], out[1024], err[256];
+    TEST("marker decimals reject signs, suffixes and overflow before clearing") {
+        ASSERT(acr_case(root, "numbers", dir, sizeof dir) == 0);
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            ASSERT(acr_put(dir, "data/auto_reindex_request", bad[i]) == 0);
+            ASSERT_EQ(acr_drive(dir, "text", 1, out, sizeof out, err, sizeof err), 1);
+            ASSERT(strstr(out, "status=refused") != NULL);
+        }
+        ASSERT(acr_put(dir, "data/auto_reindex_request", "0 9223372036854775807\n") == 0);
+        ASSERT(acr_put(dir, "data/height", "0\n") == 0);
+        ASSERT_EQ(acr_drive(dir, "text", 1, out, sizeof out, err, sizeof err), 0);
+        ASSERT(strstr(out, "status=would_clear") != NULL);
+        ASSERT(acr_put(dir, "data/auto_reindex_request", "9223372036854775807 1\n") == 0);
+        ASSERT(acr_put(dir, "data/height", "9223372036854775807\n") == 0);
+        ASSERT_EQ(acr_drive(dir, "text", 1, out, sizeof out, err, sizeof err), 0);
+        ASSERT(strstr(out, "status=would_clear") != NULL);
         PASS();
     }
     _test_next:;
@@ -514,6 +544,7 @@ int test_agent_clear_stale_reindex(void)
     failures += test_acr_home(root);
     failures += test_acr_absent(root);
     failures += test_acr_marker(root);
+    failures += test_acr_numbers(root);
     failures += test_acr_prove(root);
     failures += test_acr_clear(root);
     (void)test_rm_rf_recursive(root);

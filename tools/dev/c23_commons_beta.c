@@ -62,6 +62,7 @@ echo "=== $PRODUCT_LABEL: PASSED ==="
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -258,6 +259,19 @@ static int cbb_slurp(const char *path, char *buf, size_t cap, size_t *n)
     return 0;
 }
 
+static int cbb_pid(const char *name, long *pid)
+{
+    char *end;
+    if (name[0] < '0' || name[0] > '9')
+        return 0;
+    errno = 0;
+    long value = strtol(name, &end, 10);
+    if (errno != 0 || *end != '\0' || value < 1 || value > INT32_MAX)
+        return 0;
+    *pid = value;
+    return 1;
+}
+
 static int cbb_ui_match(const char *name, const char *want, const char *runtime,
                         long *pid)
 {
@@ -265,10 +279,8 @@ static int cbb_ui_match(const char *name, const char *want, const char *runtime,
     char env_path[PATH_MAX];
     char cmd[PATH_MAX];
     char envbuf[8192];
-    char *end = NULL;
     size_t n = 0;
-    *pid = strtol(name, &end, 10);
-    if (end == name || *end != '\0' || *pid <= 0)
+    if (!cbb_pid(name, pid))
         return 0;
     if (snprintf(cmd_path, sizeof cmd_path, "/proc/%s/cmdline", name) >=
         (int)sizeof cmd_path)

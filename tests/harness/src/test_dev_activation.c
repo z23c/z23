@@ -1383,6 +1383,84 @@ static int test_full_datadir_readiness_timeout(void)
     return failures;
 }
 
+/* Compile the real PID adapter with a fixed-output process runner. No service
+ * action or external process is reached by these parser cases. */
+static const char *numeric_pid_output;
+static bool numeric_pid_process(const char *cwd, const char *const argv[],
+                                 int timeout_ms,
+                                 struct zcl_devloop_process_result *out)
+{
+    (void)cwd;
+    (void)argv;
+    (void)timeout_ms;
+    memset(out, 0, sizeof(*out));
+    snprintf(out->output, sizeof(out->output), "%s", numeric_pid_output);
+    return true;
+}
+
+#ifndef ZCL_DEV_BUILD
+#define ZCL_DEV_BUILD
+#define NUMERIC_TEST_DEV_BUILD
+#endif
+#define zcl_devloop_process_run numeric_pid_process
+#define dev_activation_default_ops numeric_default_ops
+#include "../../../tools/dev/dev_activation_ops.c"
+#undef dev_activation_default_ops
+#undef zcl_devloop_process_run
+#ifdef NUMERIC_TEST_DEV_BUILD
+#undef ZCL_DEV_BUILD
+#undef NUMERIC_TEST_DEV_BUILD
+#endif
+
+static int test_main_pid_numeric(void)
+{
+    int failures = 0;
+    const char *bad[] = {"10abc", "-1", "+1", " 1", "\t1", "", "0",
+        "1\nextra", "1\n\n", "2147483648", "999999999999999999999999999999"};
+    TEST("activation PID adapter requires one bounded decimal output line") {
+        struct dev_activation_request req = {.repo_root = ".", .unit = "fixture"};
+        struct dev_activation_ops ops;
+        long pid = 99;
+        numeric_default_ops(&req, &ops);
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            numeric_pid_output = bad[i];
+            ASSERT_EQ(ops.service_main_pid(ops.ctx, &pid), -1);
+            ASSERT_EQ(pid, 99);
+        }
+        numeric_pid_output = "2147483647\n";
+        errno = ERANGE;
+        ASSERT_EQ(ops.service_main_pid(ops.ctx, &pid), 0);
+        ASSERT_EQ(pid, INT32_MAX);
+        numeric_pid_output = "1";
+        ASSERT_EQ(ops.service_main_pid(ops.ctx, &pid), 0);
+        ASSERT_EQ(pid, 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_verify_timeout_numeric(void)
+{
+    int failures = 0;
+    const char *bad[] = {"10abc", "-1", "+7", " 7", "\t7", "7\n",
+        "3601", "999999999999999999999999999999"};
+    TEST("activation timeout rejects malformed and overflowing decimal text") {
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            ASSERT_EQ(setenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S", bad[i], 1), 0);
+            ASSERT_EQ(dev_activation_verify_timeout_seconds(false),
+                      DEV_ACTIVATION_VERIFY_TIMEOUT_S);
+        }
+        ASSERT_EQ(setenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S", "0", 1), 0);
+        errno = ERANGE;
+        ASSERT_EQ(dev_activation_verify_timeout_seconds(false), 0);
+        ASSERT_EQ(setenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S", "3600", 1), 0);
+        ASSERT_EQ(dev_activation_verify_timeout_seconds(true), 3600);
+        PASS();
+    } _test_next:;
+    unsetenv("ZCL_DEV_ACTIVATION_VERIFY_TIMEOUT_S");
+    return failures;
+}
+
 static int test_stale_in_progress_refused(void)
 {
     int failures = 0;
@@ -2309,6 +2387,8 @@ int test_dev_activation(void)
     failures += test_auto_reindex_pending_blocks();
     failures += test_auto_reindex_override_allows();
     failures += test_full_datadir_readiness_timeout();
+    failures += test_verify_timeout_numeric();
+    failures += test_main_pid_numeric();
     failures += test_stale_in_progress_refused();
     failures += test_in_progress_marker_cleared();
     failures += test_stage_failure_names_substep();

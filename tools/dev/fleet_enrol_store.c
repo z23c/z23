@@ -750,8 +750,11 @@ static bool fe_hwm_parse(char *text, size_t len, struct fe_hwm *m)
         text[hex + 1u] < '0' || text[hex + 1u] > '9')
         return false;
     errno = 0;
-    m->seq = strtoull(text + hex + 1u, &end, 10);
-    return errno == 0 && end && *end == '\0';
+    unsigned long long seq = strtoull(text + hex + 1u, &end, 10);
+    if (errno || end != text + len - hex - 1u || seq > UINT64_MAX)
+        return false;
+    m->seq = (uint64_t)seq;
+    return true;
 }
 
 static enum fe_hwm_state fe_hwm_read_mode(struct fe_hwm *m, bool readonly)
