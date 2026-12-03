@@ -14,6 +14,8 @@
 #include "storage/progress_store.h"
 #include "storage/projection_store.h"
 #include "util/hw_profile.h"
+#include "platform/clock.h"
+#include "supervisors/staged_sync_supervisor.h"
 
 #include <sqlite3.h>
 #include <pthread.h>
@@ -146,11 +148,98 @@ static int mp_check_publication(void)
     return failures;
 }
 
+static int64_t mp_retry_now;
+static int mp_retry_calls;
+static bool mp_retry_ok, mp_retry_last;
+
+static int64_t mp_retry_clock(void *ctx)
+{
+    return *(int64_t *)ctx;
+}
+
+static bool mp_retry_set(bool steady)
+{
+    mp_retry_calls++;
+    mp_retry_last = steady;
+    return mp_retry_ok;
+}
+
+static void mp_retry_begin(void)
+{
+    static const clock_iface_t clock = {
+        .now_monotonic_ns = mp_retry_clock, .self = &mp_retry_now
+    };
+    mp_retry_now = INT64_C(1000000000);
+    mp_retry_calls = 0;
+    mp_retry_ok = false;
+    staged_sync_supervisor_test_memory_profile_reset();
+    clock_set_default(&clock);
+}
+
+static int mp_check_retry_deadline(void)
+{
+    int failures = 0;
+    mp_retry_begin();
+    MP_CHECK("failed steady attempt does not latch",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == -1 &&
+        mp_retry_calls == 1 && mp_retry_last);
+    MP_CHECK("next tick does not retry",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == -1 &&
+        mp_retry_calls == 1);
+    mp_retry_ok = true;
+    mp_retry_now += INT64_C(59999999999);
+    MP_CHECK("no retry just before 60 seconds",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == -1 &&
+        mp_retry_calls == 1);
+    mp_retry_now++;
+    MP_CHECK("retry at 60 seconds latches success",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == 1 &&
+        mp_retry_calls == 2 && mp_retry_last);
+    mp_retry_now += INT64_C(60000000000);
+    MP_CHECK("successful profile stays a no-op",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == 1 &&
+        mp_retry_calls == 2);
+    clock_reset_default();
+    staged_sync_supervisor_test_memory_profile_reset();
+    return failures;
+}
+
+static int mp_check_retry_transition(void)
+{
+    int failures = 0;
+    mp_retry_begin();
+    MP_CHECK("steady failure starts backoff",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == -1);
+    mp_retry_ok = true;
+    MP_CHECK("folding request bypasses steady backoff immediately",
+        staged_sync_supervisor_test_memory_profile(0, mp_retry_set) == 0 &&
+        mp_retry_calls == 2 && !mp_retry_last);
+    mp_retry_ok = false;
+    MP_CHECK("failed return to steady invalidates possibly partial profile",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == -1 &&
+        mp_retry_calls == 3);
+    mp_retry_ok = true;
+    MP_CHECK("return to folding reapplies after partial failure immediately",
+        staged_sync_supervisor_test_memory_profile(0, mp_retry_set) == 0 &&
+        mp_retry_calls == 4 && !mp_retry_last);
+    MP_CHECK("new steady transition bypasses the older steady deadline",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == 1 &&
+        mp_retry_calls == 5 && mp_retry_last);
+    MP_CHECK("next successful steady tick is a no-op",
+        staged_sync_supervisor_test_memory_profile(1, mp_retry_set) == 1 &&
+        mp_retry_calls == 5);
+    clock_reset_default();
+    staged_sync_supervisor_test_memory_profile_reset();
+    return failures;
+}
+
 int test_storage_memory_profile(void);
 int test_storage_memory_profile(void)
 {
     printf("\n=== storage memory profile tests ===\n");
     int failures = 0;
+    failures += mp_check_retry_deadline();
+    failures += mp_check_retry_transition();
     failures += mp_check_publication();
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "storage_memory_profile", "main");

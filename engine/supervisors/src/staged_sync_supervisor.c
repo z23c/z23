@@ -30,6 +30,7 @@
 #include "validation/main_logic.h"
 
 #include "platform/time_compat.h"  /* platform_time_monotonic_us */
+#include "platform/clock.h"
 #include "util/supervisor.h"
 #include "storage/memory_profile.h"
 #include "storage/block_index_projection.h"
@@ -276,18 +277,36 @@ static void staged_sync_apply_progress_durability(struct main_state *ms)
  * only on a transition. PRAGMA-only: no byte read or written changes. -1 = not
  * yet applied. */
 static _Atomic int g_memory_profile_steady = -1;
+static _Atomic int g_memory_profile_retry_want = -1;
+static _Atomic int64_t g_memory_profile_retry_ns;
+
+/* Supervisor ticks are serialized. Retry failed attempts once per minute,
+ * or immediately on a new demand. A failure can leave stores partly changed,
+ * so even the previously successful profile must be reapplied on demand. */
+static void staged_sync_memory_profile_update(int want, bool (*set)(bool))
+{
+    if (atomic_load(&g_memory_profile_retry_want) != want) {
+        atomic_store(&g_memory_profile_retry_want, want);
+        atomic_store(&g_memory_profile_retry_ns, 0);
+    }
+    if (atomic_load(&g_memory_profile_steady) == want) return;
+    int64_t now = clock_now_monotonic_ns();
+    if (now < atomic_load(&g_memory_profile_retry_ns)) return;
+    if (!set(want != 0)) {
+        atomic_store(&g_memory_profile_steady, -1);
+        atomic_store(&g_memory_profile_retry_ns, now + INT64_C(60000000000));
+        return;
+    }
+    atomic_store(&g_memory_profile_steady, want);
+    atomic_store(&g_memory_profile_retry_ns, 0);
+}
 
 static void staged_sync_apply_memory_profile(struct main_state *ms)
 {
     if (!ms) return;
     int want = (!is_initial_block_download(ms) && !refold_cadence_active())
                    ? 1 : 0;
-    if (atomic_load(&g_memory_profile_steady) == want) return;
-    /* Record the transition even when a PRAGMA failed: the setter already
-     * logged it, the effect is memory-only, and retrying every tick would
-     * repeat the log line until the next real transition. */
-    (void)storage_memory_profile_set(want != 0);
-    atomic_store(&g_memory_profile_steady, want);
+    staged_sync_memory_profile_update(want, storage_memory_profile_set);
 }
 
 /* Steady-node RSS discipline (util/rss_trim.h). Same is_initial_block_download()
@@ -823,6 +842,19 @@ void staged_sync_supervisor_register(struct main_state *ms)
 }
 
 #ifdef ZCL_TESTING
+int staged_sync_supervisor_test_memory_profile(int want, bool (*set)(bool))
+{
+    staged_sync_memory_profile_update(want, set);
+    return atomic_load(&g_memory_profile_steady);
+}
+
+void staged_sync_supervisor_test_memory_profile_reset(void)
+{
+    atomic_store(&g_memory_profile_steady, -1);
+    atomic_store(&g_memory_profile_retry_want, -1);
+    atomic_store(&g_memory_profile_retry_ns, 0);
+}
+
 void staged_sync_supervisor_test_reset_runtime(void)
 {
     staged_sync_supervisor_shutdown_stages();

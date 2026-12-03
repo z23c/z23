@@ -44,6 +44,11 @@ void staged_sync_supervisor_shutdown_stages(void);
 #ifdef ZCL_TESTING
 #include "util/rss_trim.h"
 
+/* Drive the production profile retry gate with a fake setter and the platform
+ * injectable clock. Returns the successfully applied profile (-1 if unset). */
+int staged_sync_supervisor_test_memory_profile(int want, bool (*set)(bool));
+void staged_sync_supervisor_test_memory_profile_reset(void);
+
 /* Test-only reset for this module's file-static child IDs. Call after
  * supervisor_reset_for_testing() so no registry entry still points at the
  * contracts being cleared. */
