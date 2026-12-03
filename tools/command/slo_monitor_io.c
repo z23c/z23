@@ -34,6 +34,9 @@ enum {
 };
 
 static const char k_live_default[] = "canonical,dev";
+static const struct { const char *name, *unit; } monitored_units[] = {
+    { "canonical", "z23-node.service" }, { "dev", "zcl23-dev.service" },
+};
 
 static long timeout_ms(const char *text, int64_t fallback_sec)
 {
@@ -314,11 +317,31 @@ static void systemd_show(const char *unit, char *out, size_t cap)
         zcl_spawn_capture(plain, out, cap, (int)host_ms());
 }
 
+static bool main_pid_text(const char *text)
+{
+    return text[0] && strspn(text, "0123456789") == strlen(text) &&
+           slo_parse_i64(text, 0) > 0;
+}
+
+bool slo_io_instance_rss(const char *name, struct os_proc_rss *rss)
+{
+    for (size_t i = 0; i < sizeof monitored_units / sizeof monitored_units[0]; i++) {
+        if (strcmp(name, monitored_units[i].name) != 0) continue;
+        char show[IO_SHOW_MAX], pid[64];
+        systemd_show(monitored_units[i].unit, show, sizeof(show));
+        uint64_t id = 0;
+        if (prop_value(show, "MainPID", pid, sizeof(pid)) && main_pid_text(pid))
+            id = (uint64_t)slo_parse_i64(pid, 0);
+        *rss = os_proc_pid_rss(id);
+        return true;
+    }
+    return false;
+}
+
 static void read_rss(const char *pid_text, struct slo_host_facts *out)
 {
     char path[48], text[IO_SHOW_MAX];
-    if (!pid_text[0] || strspn(pid_text, "0123456789") != strlen(pid_text) ||
-        strcmp(pid_text, "0") == 0)
+    if (!main_pid_text(pid_text))
         return;
     snprintf(path, sizeof(path), "/proc/%s/status", pid_text);
     FILE *f = fopen(path, "r");
@@ -536,15 +559,15 @@ static void bind_canonical(struct slo_instance *at, const char *home)
     if (env_port && env_port[0])
         snprintf(port_text, sizeof(port_text), "%s", env_port);
     if (!datadir[0] || !port_text[0]) {
-        unit_exec_start("z23-node.service", show, sizeof(show));
+        unit_exec_start(monitored_units[0].unit, show, sizeof(show));
         if (!datadir[0])
             (void)slo_unit_exec_arg(show, "datadir", datadir, sizeof(datadir));
         if (!port_text[0])
             (void)slo_unit_exec_arg(show, "rpcport", port_text,
                                     sizeof(port_text));
     }
-    set_instance(at, "canonical", port_or(port_text, IO_CANON_PORT),
-                 datadir[0] ? datadir : fallback, "z23-node.service");
+    set_instance(at, monitored_units[0].name, port_or(port_text, IO_CANON_PORT),
+                 datadir[0] ? datadir : fallback, monitored_units[0].unit);
 }
 
 static int oracle_port(const char *datadir, const char *show,
@@ -599,8 +622,8 @@ bool slo_io_probe_config(struct slo_probe_config *cfg)
     cfg->blind_streak = slo_parse_i64(getenv("ZCL_SLO_BLIND_STREAK"), 10);
     bind_canonical(&cfg->inst[0], home);
     snprintf(dev_dir, sizeof(dev_dir), "%s/.zclassic-c23-dev", home);
-    set_instance(&cfg->inst[1], "dev", IO_DEV_PORT, dev_dir,
-                 "zcl23-dev.service");
+    set_instance(&cfg->inst[1], monitored_units[1].name, IO_DEV_PORT, dev_dir,
+                 monitored_units[1].unit);
     cfg->ninst = 2;
     bind_oracle(&cfg->oracle, home);
     return true;

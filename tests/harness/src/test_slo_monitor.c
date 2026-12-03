@@ -7,6 +7,7 @@
 #include "test/test_core.h"
 
 #include "command/slo_monitor_io.h"
+#include "json/json.h"
 #include "services/slo_monitor.h"
 
 #include <stdio.h>
@@ -853,6 +854,24 @@ static bool scalar_parsers(void)
            v == 2048 && !slo_io_rss_parse("Name:\tz23\n", &v);
 }
 
+static bool memory_report(void)
+{
+    struct json_value obj = {0};
+    struct os_proc_rss rss = { 65536, 49152, -1, 0 };
+    slo_rss_report(&obj, "canonical", &rss);
+    const struct json_value *file = json_get(&obj, "rss_file_kib");
+    const struct json_value *shmem = json_get(&obj, "rss_shmem_kib");
+    bool ok = obj.num_children == 5 &&
+              strcmp(json_get_str(json_get(&obj, "instance")), "canonical") == 0 &&
+              json_get_int(json_get(&obj, "rss_kib")) == 64 &&
+              json_get_int(json_get(&obj, "rss_anon_kib")) == 48 &&
+              file && json_is_null(file) && shmem && shmem->type == JSON_INT &&
+              json_get_int(shmem) == 0 &&
+              !slo_io_instance_rss("/proc/self/status", &rss);
+    json_free(&obj);
+    return ok;
+}
+
 static bool observer_parsers(void)
 {
     return chain_parsers() && scalar_parsers();
@@ -896,6 +915,7 @@ int test_slo_monitor(void)
     MON_CHECK("conf rpcport takes the last exact assignment",
               conf_rpcport_last_exact_wins());
     MON_CHECK("chain, peer, epoch and rss parsers", observer_parsers());
+    MON_CHECK("one instance memory JSON preserves zero and unknown", memory_report());
     MON_CHECK("node self-report parsing", self_report_parsing());
 
     MON_CHECK("pager: advancing canonical pages nothing",

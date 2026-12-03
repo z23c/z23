@@ -54,15 +54,51 @@ static void fail(struct zcl_command_reply *reply,
                            message, evidence);
 }
 
+static struct slo_opt rss_kib(int64_t bytes)
+{
+    return (struct slo_opt){ bytes >= 0, bytes / 1024 };
+}
+
+void slo_rss_report(struct json_value *obj, const char *instance,
+                    const struct os_proc_rss *rss)
+{
+    json_set_object(obj);
+    (void)json_push_kv_str(obj, "instance", instance);
+    push_opt(obj, "rss_kib", rss_kib(rss->total));
+    push_opt(obj, "rss_anon_kib", rss_kib(rss->anon));
+    push_opt(obj, "rss_file_kib", rss_kib(rss->file));
+    push_opt(obj, "rss_shmem_kib", rss_kib(rss->shmem));
+}
+
+static void probe_memory(const struct json_value *selection,
+                         struct zcl_command_reply *reply)
+{
+    const char *name = json_get_str(selection);
+    struct os_proc_rss rss;
+    if (!name || !slo_io_instance_rss(name, &rss)) {
+        fail(reply, ZCL_COMMAND_EXIT_FAILED, "SLO_INSTANCE", "validate",
+             "memory_instance must be canonical or dev", "memory_instance");
+        return;
+    }
+    slo_rss_report(&reply->data, name, &rss);
+    reply->status = ZCL_COMMAND_STATUS_PASSED;
+    reply->exit_code = ZCL_COMMAND_EXIT_OK;
+}
+
 void zcl_native_handle_ops_host_slo_probe(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
 {
-    (void)request;
+    const struct json_value *selection =
+        json_get(request ? request->input : NULL, "memory_instance");
     struct slo_probe_config cfg;
     struct slo_probe_result res;
     if (!reply)
         return;
+    if (selection) {
+        probe_memory(selection, reply);
+        return;
+    }
     if (!slo_io_probe_config(&cfg)) {
         fail(reply, ZCL_COMMAND_EXIT_BLOCKED, "SLO_NO_HOME", "resolve",
              "HOME is not set, so the instance table cannot be resolved",

@@ -26,6 +26,12 @@ New here: read [`../../AGENTS.md`](../../AGENTS.md), then [`../../docs/THE_Z23_W
   `zclassic23-slo-pager` and `zclassic23-hold-certifier` timers (absent units
   are tolerated); two probers on one ledger would double every row and halve
   the BLIND threshold.
+  Run `z23 ops host slo probe --memory_instance=canonical` for a read-only
+  Linux sample from that unit’s MainPID. Use `dev` for the development unit.
+  The JSON fields report current total, anonymous, file-backed and shared
+  resident memory in KiB. An unavailable field is null. File-backed memory
+  includes every resident file mapping. Anonymous memory includes stacks.
+  This mode skips the node RPCs, datadir walk and SLO ledger.
 - **Landing.** `z23-land-step.service` / `.timer` drive the native land queue, one
   `dev land drive --prove` row per tick. The timer uses the earlier of 30
   seconds after the prior start and 20 seconds after its finish; short idle

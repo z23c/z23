@@ -155,6 +155,12 @@ const char *os_proc_environment_string(enum os_proc_environment environment);
  * installed, returns a copy of it and always true. */
 bool os_proc_mem_read(struct os_proc_mem *out);
 
+/* Current process RSS components in bytes. Unavailable fields are -1. */
+struct os_proc_rss {
+    int64_t total, anon, file, shmem;
+};
+struct os_proc_rss os_proc_pid_rss(uint64_t pid);
+
 /* Check root-only control-file shape; this does not authenticate the
  * filesystem or establish a complete hierarchy on its own. */
 bool os_proc_cgroup_root_controls_match(const char *root);

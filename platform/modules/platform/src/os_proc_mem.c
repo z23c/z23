@@ -386,6 +386,28 @@ bool os_proc_cgroup_mem_stat_read(const char *dir,
 
 /* ── Public API ───────────────────────────────────────────────────── */
 
+struct os_proc_rss os_proc_pid_rss(uint64_t pid)
+{
+    struct os_proc_rss rss = { -1, -1, -1, -1 };
+#if defined(__linux__)
+    char path[64];
+    if (pid == 0) return rss;
+    snprintf(path, sizeof(path), "/proc/%llu/status", (unsigned long long)pid);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        struct os_proc_mem mem;
+        os_proc_status_mem_read(f, &mem);
+        if (!ferror(f))
+            rss = (struct os_proc_rss){ mem.rss_bytes, mem.rss_anon_bytes,
+                mem.rss_file_bytes, mem.rss_shmem_bytes };
+        fclose(f);
+    }
+#else
+    (void)pid;
+#endif
+    return rss;
+}
+
 bool os_proc_mem_read(struct os_proc_mem *out)
 {
     if (!out)

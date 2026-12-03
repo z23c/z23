@@ -1084,9 +1084,10 @@ ZCL_COMMAND_READY_COMMAND(
     "node is recorded as data with its consecutive-miss streak; the call "
     "fails only when the ledger cannot be written. Rotates the ledger at "
     "ZCL_SLO_ROTATE_BYTES. Reads no wallet or key and writes no node "
-    "datadir.", 8192,
+    "datadir. With memory_instance=canonical or dev, reads only the selected "
+    "unit's current RSS components in KiB. Missing values are null.", 8192,
     "slo,probe,uptime,ledger,monitor,timer,reachability,oracle",
-    "zcl.ops_slo_probe.input.v1", "zcl.slo_probe.v1", "", "",
+    "zcl.ops_slo_probe.input.v1", "zcl.slo_probe.v1", "memory_instance", "",
     "z23 ops host slo probe",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_EFFECT_MUTATE,
     ZCL_COMMAND_RISK_APP_WRITE, ZCL_COMMAND_SCOPE_LOCAL,

@@ -8,6 +8,13 @@
 #define ZCL_COMMAND_SLO_MONITOR_IO_H
 
 #include "services/slo_monitor.h"
+#include "platform/os_proc.h"
+
+struct json_value;
+/* Resolve only an instance from the probe's monitored unit table. */
+bool slo_io_instance_rss(const char *name, struct os_proc_rss *rss);
+void slo_rss_report(struct json_value *obj, const char *instance,
+                    const struct os_proc_rss *rss);
 
 /* Instance table and thresholds, from the unit files and ZCL_SLO_* env. */
 /* One legacy-node RPC call on loopback; caller frees. Bounded by ZCL_SLO_RPC_TIMEOUT_SEC. */
