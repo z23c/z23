@@ -1165,6 +1165,7 @@ static const char *test_only_from_argv(int argc, char **argv)
 /* Full-suite part 1: foundation tests through the soak harness. */
 static void run_full_suite_foundation(int *failures)
 {
+    { extern int test_crc32c(void); *failures += test_crc32c(); }
     { extern int test_base_foundation(void);
       *failures += test_base_foundation(); }
     { extern int test_codec_cursor(void); *failures += test_codec_cursor(); }
