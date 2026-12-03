@@ -50,6 +50,7 @@ static bool writer_decimal(const char *s, uint64_t *out)
             return false;
         value = value * 10u + (uint64_t)(*s - '0');
     }
+    if (value > INT32_MAX) return false;
     *out = value;
     return true;
 }
@@ -116,6 +117,25 @@ static bool writer_fd_is_target(uint64_t pid, const char *name,
 
 /* True when /proc/<pid>/fdinfo/<name> reports write access in `flags:`
  * (octal open flags; O_ACCMODE is O_RDONLY for read-only openers). */
+static bool writer_flags_writable(const char *start)
+{
+    while (*start == ' ' || *start == '\t') ++start;
+    if (*start < '0' || *start > '7') return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long flags = strtoul(start, &end, 8);
+    if (errno != 0 || end == start) return false;
+    if (*end != '\0' && *end != '\n' && *end != '\r' &&
+        *end != ' ' && *end != '\t') return false;
+    return ((unsigned long)O_ACCMODE & flags) != (unsigned long)O_RDONLY;
+}
+
+bool os_proc_flags_writable_for_test(const char *value);
+bool os_proc_flags_writable_for_test(const char *value)
+{
+    return writer_flags_writable(value);
+}
+
 static bool writer_fd_writable(uint64_t pid, const char *name)
 {
     char info[128];
@@ -129,11 +149,7 @@ static bool writer_fd_writable(uint64_t pid, const char *name)
     while (fgets(line, sizeof line, f)) {
         if (strncmp(line, "flags:", 6) != 0)
             continue;
-        errno = 0;
-        char *end = NULL;
-        unsigned long flags = strtoul(line + 6, &end, 8);
-        writable = errno == 0 && end != line + 6 &&
-                   ((unsigned long)O_ACCMODE & flags) != (unsigned long)O_RDONLY;
+        writable = writer_flags_writable(line + 6);
         break;
     }
     fclose(f);

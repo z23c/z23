@@ -6,16 +6,13 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * os_proc — Linux procfs and native Darwin process implementations. */
-
 /* syscall(SYS_gettid) for os_proc_self_tid(): glibc guards it behind
  * __USE_MISC, which an explicit -D_POSIX_C_SOURCE would otherwise switch off. */
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
 #endif
-
 #include "platform/os_proc.h"
 #include "os_proc_fdclose_internal.h"
-
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -37,18 +34,15 @@
 #include <sys/types.h>
 #include <unistd.h>
 #endif
-
 #if !defined(_WIN32)
 #include <dirent.h>
 #endif
-
 #if defined(__linux__)
 #include <sys/prctl.h>     /* PR_SET_PDEATHSIG, for os_proc_bind_parent_death() */
 #include <fcntl.h>         /* O_DIRECTORY, for os_proc_fd_dir_open() */
 #include <sys/syscall.h>   /* SYS_gettid, for os_proc_self_tid() */
 #include <unistd.h>
 #endif
-
 #if defined(__APPLE__)
 #include <crt_externs.h>
 #include <libproc.h>
@@ -57,20 +51,39 @@
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #endif
-
 #if defined(__linux__)
+static bool os_proc_decimal_token(const char *p, char **end, uint64_t *out)
+{
+    if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    unsigned long long v = strtoull(p, end, 10);
+    if (errno == ERANGE || *end == p) return false;
+    *out = (uint64_t)v;
+    return true;
+}
+static bool os_proc_decimal_field(const char *p, char **end, uint64_t *out)
+{
+    if (!os_proc_decimal_token(p, end, out)) return false;
+    return **end == ' ' || **end == '\0' || **end == '\n';
+}
+static uint64_t os_proc_counter_sum(uint64_t a, uint64_t b)
+{
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
 static bool os_proc_capability_line_zero(const char *line)
 {
     const char *value = strchr(line, ':');
     if (!value) return false;
+    ++value;
+    while (*value == ' ' || *value == '\t') ++value;
+    if (*value < '0' || *value > '9') return false;
     errno = 0;
     char *end = NULL;
-    unsigned long long bits = strtoull(value + 1, &end, 16);
-    return errno == 0 && end != value + 1 && bits == 0 &&
+    unsigned long long bits = strtoull(value, &end, 16);
+    return errno == 0 && end != value && bits == 0 &&
            (*end == '\n' || *end == '\0');
 }
 #endif
-
 bool os_proc_unprivileged_no_capabilities(void)
 {
 #if defined(__linux__)
@@ -97,7 +110,6 @@ bool os_proc_unprivileged_no_capabilities(void)
     return false;
 #endif
 }
-
 static bool os_proc_ascii_contains_ci(const char *text, const char *needle)
 {
     if (!text || !needle || !needle[0])
@@ -118,7 +130,6 @@ static bool os_proc_ascii_contains_ci(const char *text, const char *needle)
     }
     return false;
 }
-
 enum os_proc_environment
 os_proc_environment_classify_kernel_release(const char *release)
 {
@@ -129,7 +140,6 @@ os_proc_environment_classify_kernel_release(const char *release)
         return OS_PROC_ENVIRONMENT_WSL;
     return OS_PROC_ENVIRONMENT_NATIVE;
 }
-
 enum os_proc_environment os_proc_environment_observe(void)
 {
 #if defined(_WIN32)
@@ -152,7 +162,6 @@ enum os_proc_environment os_proc_environment_observe(void)
     return OS_PROC_ENVIRONMENT_UNKNOWN;
 #endif
 }
-
 const char *os_proc_environment_string(enum os_proc_environment environment)
 {
     switch (environment) {
@@ -163,7 +172,6 @@ const char *os_proc_environment_string(enum os_proc_environment environment)
     }
     return "unknown";
 }
-
 enum os_proc_liveness os_proc_pid_liveness(uint64_t pid)
 {
     if (pid == 0 || pid > UINT32_MAX)
@@ -190,7 +198,6 @@ enum os_proc_liveness os_proc_pid_liveness(uint64_t pid)
                           : OS_PROC_LIVENESS_UNKNOWN;
 #endif
 }
-
 uint64_t os_proc_current_pid(void)
 {
 #if defined(_WIN32)
@@ -199,7 +206,6 @@ uint64_t os_proc_current_pid(void)
     return (uint64_t)getpid();
 #endif
 }
-
 #if defined(_WIN32)
 static bool os_proc_pid_start_token_win(uint64_t pid, uint64_t *token)
 {
@@ -231,9 +237,8 @@ static bool os_proc_pid_start_token_linux(uint64_t pid, uint64_t *token)
     for (int field = 3; field < 22; ++field) {
         p = strchr(p, ' '); if (!p) return false; ++p;
     }
-    char *end = NULL; unsigned long long value = strtoull(p, &end, 10);
-    if (!end || (end == p)) return false;
-    *token = (uint64_t)value; return true;
+    char *end = NULL;
+    return os_proc_decimal_field(p, &end, token);
 }
 #elif defined(__APPLE__)
 static bool os_proc_pid_start_token_apple(uint64_t pid, uint64_t *token)
@@ -252,7 +257,6 @@ static bool os_proc_pid_start_token_apple(uint64_t pid, uint64_t *token)
     return *token != 0;
 }
 #endif
-
 bool os_proc_pid_start_token(uint64_t pid, uint64_t *token)
 {
     if (!token || pid == 0 || pid > UINT32_MAX) return false;
@@ -266,7 +270,6 @@ bool os_proc_pid_start_token(uint64_t pid, uint64_t *token)
     (void)pid; return false;
 #endif
 }
-
 bool os_proc_io_bytes(uint64_t *out)
 {
     if (!out) return false;
@@ -297,7 +300,6 @@ bool os_proc_io_bytes(uint64_t *out)
     return true;
 #endif
 }
-
 #if defined(_WIN32)
 static int64_t os_proc_uptime_seconds_win(void)
 {
@@ -342,7 +344,6 @@ static int64_t os_proc_uptime_seconds_procfs(void)
         return -1; // raw-return-ok:optional-uptime-unavailable
     }
     fclose(f);
-
     /* Process start time (field 22 of /proc/self/stat) */
     f = fopen("/proc/self/stat", "r");
     if (!f)
@@ -353,7 +354,6 @@ static int64_t os_proc_uptime_seconds_procfs(void)
     if (n == 0)
         return -1; // raw-return-ok:optional-uptime-unavailable
     buf[n] = '\0';
-
     /* Skip past the comm field (contains parens, may have embedded
      * spaces). */
     const char *p = strrchr(buf, ')');
@@ -369,7 +369,6 @@ static int64_t os_proc_uptime_seconds_procfs(void)
     long long starttime = 0;
     if (sscanf(p, "%lld", &starttime) != 1)
         return -1; // raw-return-ok:optional-uptime-unavailable
-
     long clk = sysconf(_SC_CLK_TCK);
     if (clk <= 0) clk = 100;
     double proc_start_sec = (double)starttime / (double)clk;
@@ -377,7 +376,6 @@ static int64_t os_proc_uptime_seconds_procfs(void)
     return age > 0 ? (int64_t)age : 0;
 }
 #endif
-
 int64_t os_proc_uptime_seconds(void)
 {
 #if defined(_WIN32)
@@ -388,7 +386,6 @@ int64_t os_proc_uptime_seconds(void)
     return os_proc_uptime_seconds_procfs();
 #endif
 }
-
 int64_t os_proc_system_uptime_seconds(void)
 {
 #if defined(__linux__)
@@ -412,7 +409,6 @@ int64_t os_proc_system_uptime_seconds(void)
     return -1; // raw-return-ok:platform-cannot-answer
 #endif
 }
-
 int64_t os_proc_load1_centi(void)
 {
 #if defined(__linux__)
@@ -437,12 +433,10 @@ int64_t os_proc_load1_centi(void)
     return -1; // raw-return-ok:platform-cannot-answer
 #endif
 }
-
 bool os_proc_exe_path(char *buf, size_t n)
 {
     if (!buf || n == 0)
         return false; // raw-return-ok:null-arg
-
 #if defined(_WIN32)
     wchar_t wide[32768];
     DWORD length = GetModuleFileNameW(NULL, wide,
@@ -479,7 +473,6 @@ bool os_proc_exe_path(char *buf, size_t n)
     return true;
 #endif
 }
-
 bool os_proc_self_exe_open_path(char *buf, size_t n)
 {
     if (!buf || n == 0)
@@ -494,7 +487,6 @@ bool os_proc_self_exe_open_path(char *buf, size_t n)
     return os_proc_exe_path(buf, n);
 #endif
 }
-
 #if defined(_WIN32)
 static bool os_proc_pid_exe_path_win(uint64_t pid, char *buf, size_t n)
 {
@@ -538,7 +530,6 @@ static bool os_proc_pid_exe_path_linux(uint64_t pid, char *buf, size_t n)
     return true;
 }
 #endif
-
 bool os_proc_pid_exe_path(uint64_t pid, char *buf, size_t n)
 {
     if (pid == 0 || pid > UINT32_MAX || !buf || n == 0) return false;
@@ -550,7 +541,6 @@ bool os_proc_pid_exe_path(uint64_t pid, char *buf, size_t n)
     return os_proc_pid_exe_path_linux(pid, buf, n);
 #endif
 }
-
 #if defined(_WIN32)
 /* GetModuleFileNameW can hand back more than MAX_PATH characters, and a
  * plain CreateFileW on such a string fails unless the process happens to be
@@ -585,7 +575,6 @@ static bool os_proc_win_extend_path(const wchar_t *in, size_t len,
     return true;
 }
 #endif
-
 FILE *os_proc_open_self_exe(void)
 {
 #if defined(_WIN32)
@@ -683,7 +672,6 @@ FILE *os_proc_open_self_exe(void)
     return NULL;
 #endif
 }
-
 /* The rung the arm above actually reached. Deliberately derived from the
  * SAME preprocessor ladder, immediately below it, so a platform cannot
  * acquire an implementation without its label moving with it, and cannot
@@ -699,7 +687,6 @@ enum os_proc_image_identity os_proc_self_exe_identity(void)
     return OS_PROC_IMAGE_IDENTITY_UNAVAILABLE;
 #endif
 }
-
 #if defined(_WIN32)
 static wchar_t **os_proc_windows_argv(int *argc)
 {
@@ -725,7 +712,6 @@ static wchar_t **os_proc_windows_argv(int *argc)
     FreeLibrary(shell);
     return argv;
 }
-
 bool os_proc_windows_argument_utf8(int expected_argc, int index, char *out, size_t capacity)
 {
     int argc = 0;
@@ -735,7 +721,6 @@ bool os_proc_windows_argument_utf8(int expected_argc, int index, char *out, size
     if (argv) LocalFree(argv);
     return ok;
 }
-
 static bool os_proc_windows_cmdline_has_token(const wchar_t *wide_token)
 {
     int argc = 0;
@@ -752,12 +737,10 @@ static bool os_proc_windows_cmdline_has_token(const wchar_t *wide_token)
     return found;
 }
 #endif
-
 bool os_proc_cmdline_has_token(const char *token)
 {
     if (!token || !*token)
         return false; // raw-return-ok:null-arg
-
 #if defined(_WIN32)
     wchar_t wide_token[32768];
     int wide_token_len = MultiByteToWideChar(
@@ -807,7 +790,18 @@ static bool os_proc_close_inherited_fd(int fd, int own)
     return true;
 }
 #endif
-
+#if !defined(_WIN32)
+static bool os_proc_fd_name(const char *name, long *number)
+{
+    if (*name < '0' || *name > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(name, &end, 10);
+    if (errno == ERANGE || *end || value < 0 || value > INT32_MAX) return false;
+    *number = value;
+    return true;
+}
+#endif
 bool os_proc_close_inherited_fds(void)
 {
 #if defined(_WIN32)
@@ -826,9 +820,8 @@ bool os_proc_close_inherited_fds(void)
             break;
         }
         if (entry->d_name[0] == '.') continue;
-        char *end = NULL;
-        long number = strtol(entry->d_name, &end, 10);
-        if (errno || !end || *end || number < 0 || number > INT_MAX) {
+        long number = 0;
+        if (!os_proc_fd_name(entry->d_name, &number)) {
             errno = EINVAL;
             ok = false;
             break;
@@ -868,10 +861,8 @@ static bool os_proc_close_fd_except_entry(const struct dirent *entry,
                                           int own, int keep_fd)
 {
     if (entry->d_name[0] == '.') return true;
-    char *end = NULL;
-    errno = 0;
-    long number = strtol(entry->d_name, &end, 10);
-    if (errno || !end || *end || number < 0 || number > INT_MAX) {
+    long number = 0;
+    if (!os_proc_fd_name(entry->d_name, &number)) {
         errno = EINVAL;
         return false;
     }
@@ -880,7 +871,6 @@ static bool os_proc_close_fd_except_entry(const struct dirent *entry,
     return close(fd) == 0 || errno == EBADF;
 }
 #endif
-
 #if defined(__linux__)
 /* Allocation-free child descriptor census; never trusts RLIMIT_NOFILE. */
 static bool op_fd_kept(const int *keep, size_t n, int fd)
@@ -989,7 +979,6 @@ bool os_proc_linux_close_fds_kept(const int *keep, size_t n, bool try_range)
     return ok;
 }
 #endif
-
 bool os_proc_close_inherited_fds_except(int keep_fd)
 {
 #if defined(_WIN32)
@@ -1068,7 +1057,6 @@ bool os_proc_parse_seccomp_filters_for_test(const char *status, uint32_t *out)
 }
 #endif
 #endif
-
 bool os_proc_seccomp_filters(uint64_t pid, uint32_t *out)
 {
     if (!out)
@@ -1173,7 +1161,15 @@ long os_proc_self_tid(void)
 #define OS_PROC_TW_UTIME  (14 - 4)
 #define OS_PROC_TW_STIME  (15 - 4)
 
-static bool os_proc_tw_parse_stat(const char *line,
+static bool os_proc_stat_token(const char *p, int idx, char **end, uint64_t *v)
+{
+    /* tty_nr and tpgid are signed Linux fields; a detached tpgid is -1. */
+    if ((idx == 3 || idx == 4) && *p == '-') ++p;
+    return os_proc_decimal_field(p, end, v);
+}
+
+bool os_proc_tw_parse_stat(const char *line, struct os_proc_thread_work *out);
+bool os_proc_tw_parse_stat(const char *line,
                                   struct os_proc_thread_work *out)
 {
     const char *p = strrchr(line, ')');
@@ -1191,8 +1187,8 @@ static bool os_proc_tw_parse_stat(const char *line,
         if (*p == '\0')
             return false; // raw-return-ok:platform-cannot-answer
         char *end = NULL;
-        unsigned long long v = strtoull(p, &end, 10);
-        if (end == p)
+        uint64_t v = 0;
+        if (!os_proc_stat_token(p, idx, &end, &v))
             return false; // raw-return-ok:platform-cannot-answer
         if (idx == OS_PROC_TW_MAJFLT) majflt = (uint64_t)v;
         if (idx == OS_PROC_TW_UTIME)  utime  = (uint64_t)v;
@@ -1200,8 +1196,19 @@ static bool os_proc_tw_parse_stat(const char *line,
         p = end;
     }
     out->major_faults = majflt;
-    out->cpu_ticks    = utime + stime;
+    out->cpu_ticks    = os_proc_counter_sum(utime, stime);
     return true;
+}
+
+uint64_t os_proc_io_add(const char *v, uint64_t total);
+uint64_t os_proc_io_add(const char *v, uint64_t total)
+{
+    while (*v == ' ' || *v == '\t') ++v;
+    char *end = NULL;
+    uint64_t value = 0;
+    if (!os_proc_decimal_token(v, &end, &value)) return total;
+    if (*end != '\0' && *end != '\n' && *end != '\r') return total;
+    return os_proc_counter_sum(total, value);
 }
 
 /* read_bytes/write_bytes need CONFIG_TASK_IO_ACCOUNTING. When the file is
@@ -1223,7 +1230,7 @@ static void os_proc_tw_read_io(long tid, struct os_proc_thread_work *out)
         else if (strncmp(line, "write_bytes:", 12) == 0)
             v = line + 12;
         if (v)
-            total += strtoull(v, NULL, 10);
+            total = os_proc_io_add(v, total);
     }
     fclose(f);
     out->io_bytes = total;
@@ -1314,7 +1321,6 @@ void os_proc_test_path_capacity(unsigned capacity)
     atomic_store(&g_path_capacity, capacity);
 }
 #endif
-
 static unsigned os_proc_path_capacity(unsigned normal)
 {
 #ifdef ZCL_TESTING
@@ -1403,7 +1409,6 @@ bool os_proc_test_visit_pid_paths(uint64_t pid, os_proc_path_visitor visitor,
 }
 #endif
 #endif
-
 bool os_proc_visit_paths(os_proc_path_visitor visitor, void *opaque)
 {
 #if defined(__APPLE__)
@@ -1440,11 +1445,8 @@ static size_t os_proc_task_ids_scan(DIR *d, long *out, size_t max,
     size_t n = 0, all = 0;
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
-        char *end = NULL;
-        if (e->d_name[0] < '0' || e->d_name[0] > '9')
-            continue;
-        long tid = strtol(e->d_name, &end, 10);
-        if (*end != '\0')
+        long tid = 0;
+        if (!os_proc_fd_name(e->d_name, &tid) || tid <= 0)
             continue;
         all++;
         if (out && n < max)
@@ -1454,7 +1456,6 @@ static size_t os_proc_task_ids_scan(DIR *d, long *out, size_t max,
     return n;
 }
 #endif
-
 size_t os_proc_self_task_ids(long *out, size_t max, size_t *total)
 {
     if (total) *total = 0;

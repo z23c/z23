@@ -1103,7 +1103,6 @@ struct zcl_result os_sandbox_seccomp_allow(const int *allowed, size_t n_allowed)
 }
 
 /* ── rlimits ───────────────────────────────────────────────────────────── */
-
 struct os_sandbox_rlimits os_sandbox_session_rlimits(void)
 {
     return (struct os_sandbox_rlimits){
@@ -1146,6 +1145,23 @@ struct zcl_result os_sandbox_set_rlimits(const struct os_sandbox_rlimits *lim)
 }
 
 /* ── process budget ────────────────────────────────────────────────────── */
+static long sandbox_proc_pid(const char *name) {
+    if (!name || name[0] < '0' || name[0] > '9') return 0;
+    char *end = NULL; errno = 0;
+    long pid = strtol(name, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || pid <= 0 ||
+        pid > INT32_MAX) return 0;
+    return pid;
+}
+
+bool os_sandbox_parse_pid_for_test(const char *name, long *out);
+bool os_sandbox_parse_pid_for_test(const char *name, long *out) {
+    if (!out) return false;
+    long pid = sandbox_proc_pid(name);
+    if (!pid) return false;
+    *out = pid;
+    return true;
+}
 
 uint64_t os_sandbox_uid_task_count(void)
 {
@@ -1155,9 +1171,8 @@ uint64_t os_sandbox_uid_task_count(void)
     uint64_t total = 0;
     struct dirent *ent;
     while ((ent = readdir(proc)) != NULL) {
-        char *end = NULL;
-        long pid = strtol(ent->d_name, &end, 10);
-        if (!end || *end != '\0' || pid <= 0) continue;
+        long pid = sandbox_proc_pid(ent->d_name);
+        if (!pid) continue;
         char tpath[64];
         int n = snprintf(tpath, sizeof(tpath), "/proc/%ld/task", pid);
         if (n <= 0 || (size_t)n >= sizeof(tpath)) continue;
@@ -1167,7 +1182,7 @@ uint64_t os_sandbox_uid_task_count(void)
         if (!tasks) continue;
         struct dirent *te;
         while ((te = readdir(tasks)) != NULL)
-            if (te->d_name[0] >= '0' && te->d_name[0] <= '9') total++;
+            if (sandbox_proc_pid(te->d_name)) total++;
         closedir(tasks);
     }
     closedir(proc);
@@ -1228,9 +1243,8 @@ static int sandbox_census_read(const char *path, char *buf, size_t cap)
 
 static int sandbox_census_entry(const char *name, pid_t pgid)
 {
-    char *end = NULL;
-    long pid = strtol(name, &end, 10);
-    if (!end || *end != '\0' || pid <= 0) return 0;
+    long pid = sandbox_proc_pid(name);
+    if (!pid) return 0;
     char path[64], buf[512];
     int n = snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
     if (n <= 0 || (size_t)n >= sizeof(path)) return -1;
@@ -1261,7 +1275,6 @@ uint64_t os_sandbox_process_group_census(pid_t pgid)
     return total;
 }
 /* ── namespaces ────────────────────────────────────────────────────────── */
-
 int os_sandbox_session_ns_flags(void)
 {
     return CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWPID |
@@ -1276,7 +1289,6 @@ static struct zcl_result write_proc_file(pid_t pid, const char *leaf,
         snprintf(path, sizeof(path), "/proc/self/%s", leaf);
     else
         snprintf(path, sizeof(path), "/proc/%d/%s", (int)pid, leaf);
-
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0)
         return ZCL_ERR(OS_SANDBOX_ERR_USERNS_MAP,
@@ -1298,23 +1310,18 @@ struct zcl_result os_sandbox_write_userns_maps(pid_t pid, unsigned inside_uid,
     /* setgroups must be denied before gid_map may be written by an
      * unprivileged process (kernel >= 3.19 requirement). */
     ZCL_CHECK(write_proc_file(pid, "setgroups", "deny"));
-
     uid_t outer_uid = getuid();
     gid_t outer_gid = getgid();
     char buf[64];
-
     snprintf(buf, sizeof(buf), "%u %u 1\n", inside_uid, (unsigned)outer_uid);
     ZCL_CHECK(write_proc_file(pid, "uid_map", buf));
-
     snprintf(buf, sizeof(buf), "%u %u 1\n", inside_gid, (unsigned)outer_gid);
     ZCL_CHECK(write_proc_file(pid, "gid_map", buf));
     return ZCL_OK;
 }
 
 /* ── capability probe ──────────────────────────────────────────────────── */
-
 /* Exit 0 requires a user namespace with its identity map, not just unshare. */
-
 struct os_sandbox_caps os_sandbox_probe_caps(void)
 {
     struct os_sandbox_caps caps = {
@@ -1326,7 +1333,6 @@ struct os_sandbox_caps os_sandbox_probe_caps(void)
         .seccomp = false,
 #endif
     };
-
     pid_t pid = fork();
     if (pid == 0) {
         _exit(os_sandbox_userns_identity_probe() ? 0 : 1);
@@ -1348,7 +1354,6 @@ bool os_sandbox_userns_available(void)
 }
 
 /* ── named profiles ────────────────────────────────────────────────────── */
-
 struct os_sandbox_profile os_sandbox_session_child_profile(
     const struct os_sandbox_path_rule *fs_rules, size_t n_fs_rules)
 {
@@ -1456,25 +1461,20 @@ struct os_sandbox_profile os_sandbox_node_confine_serving_profile(
 }
 
 /* ── enter (the one-correct-order composer) ────────────────────────────── */
-
 struct zcl_result os_sandbox_enter(const struct os_sandbox_profile *p)
 {
     if (!p) return ZCL_ERR(OS_SANDBOX_ERR_INVALID_ARG, "profile==NULL");
-
     /* 1. no_new_privs — unlocks rootless Landlock + seccomp. */
     if (p->no_new_privs && !os_sandbox_no_new_privs())
         return ZCL_ERR(OS_SANDBOX_ERR_NO_NEW_PRIVS,
                        "no_new_privs step failed for profile '%s'",
                        p->name ? p->name : "?");
-
     /* 2. rlimits — cheap, and cannot be re-raised once seccomp is in. */
     if (p->apply_rlimits)
         ZCL_CHECK(os_sandbox_set_rlimits(&p->rlimits));
-
     /* 3. Landlock — fds the child needs are already pre-opened by the caller. */
     if (p->landlock)
         ZCL_CHECK(os_sandbox_landlock_restrict(p->fs_rules, p->n_fs_rules));
-
     /* 4. seccomp LAST — the setup above needs syscalls a deny-list/allow-list
      *    would otherwise have to special-case (openat for Landlock O_PATH,
      *    etc.). An allow-list profile (the -confine mode) installs the strict

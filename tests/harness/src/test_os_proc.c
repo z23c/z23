@@ -60,6 +60,82 @@
     else { printf("FAIL\n"); failures++; } \
 } while (0)
 
+#if defined(__linux__)
+extern bool os_proc_tw_parse_stat(const char *, struct os_proc_thread_work *);
+extern uint64_t os_proc_io_add(const char *, uint64_t);
+extern bool os_proc_flags_writable_for_test(const char *);
+extern bool os_sandbox_parse_pid_for_test(const char *, long *);
+
+static int os_proc_bad_numeric_checks(void)
+{
+    int failures = 0;
+    const char *bad[] = {"-1", "+123", "123junk", "99999999999999999999999"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        char stat[256];
+        snprintf(stat, sizeof(stat), "1 (name (with) spaces) R 1 1 1 0 -1 0 0 0 %s 0 2 3", bad[i]);
+        struct os_proc_thread_work work = {0};
+        long pid = 99;
+        OSPROC_CHECK("stat rejects malformed unsigned counter",
+                     !os_proc_tw_parse_stat(stat, &work));
+        OSPROC_CHECK("io ignores malformed value without changing total",
+                     os_proc_io_add(bad[i], 7) == 7);
+        OSPROC_CHECK("flags rejects malformed octal value",
+                     !os_proc_flags_writable_for_test(bad[i]));
+        OSPROC_CHECK("pid rejects malformed value without changing output",
+                     !os_sandbox_parse_pid_for_test(bad[i], &pid) && pid == 99);
+    }
+    return failures;
+}
+
+static int os_proc_valid_numeric_checks(void)
+{
+    int failures = 0;
+    struct os_proc_thread_work work = {0};
+    OSPROC_CHECK("valid signed tty/tpgid and parenthesized comm",
+        os_proc_tw_parse_stat("1 (name (with) spaces) R 1 1 1 -1 -1 0 0 0 4294967297 0 2 3\n", &work) &&
+        work.major_faults == UINT64_C(4294967297) && work.cpu_ticks == 5);
+    OSPROC_CHECK("io accepts Linux whitespace and CR delimiter",
+        os_proc_io_add(" \t4294967297\r", 1) == UINT64_C(4294967298));
+    OSPROC_CHECK("io saturates sum",
+        os_proc_io_add("18446744073709551615\n", 1) == UINT64_MAX);
+    OSPROC_CHECK("flags accepts writable Linux octal format",
+        os_proc_flags_writable_for_test("\t0100002\n"));
+    OSPROC_CHECK("flags rejects junk following writable bits",
+        !os_proc_flags_writable_for_test("0100002junk"));
+    OSPROC_CHECK("flags respects read-only bits",
+        !os_proc_flags_writable_for_test("0100000\n"));
+    return failures;
+}
+
+static int os_proc_pid_numeric_checks(void)
+{
+    int failures = 0;
+    const char *bad[] = {"", "0", " 123", "2147483648", "4294967297", "123\n"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        long pid = 99;
+        OSPROC_CHECK("pid requires complete positive int32",
+            !os_sandbox_parse_pid_for_test(bad[i], &pid) && pid == 99);
+    }
+    long pid = 0;
+    errno = ERANGE;
+    OSPROC_CHECK("valid pid clears stale errno",
+        os_sandbox_parse_pid_for_test("123", &pid) && pid == 123);
+    OSPROC_CHECK("maximum signed int32 pid accepted",
+        os_sandbox_parse_pid_for_test("2147483647", &pid) && pid == INT32_MAX);
+    return failures;
+}
+#endif
+
+static int os_proc_numeric_parser_checks(void)
+{
+#if defined(__linux__)
+    return os_proc_bad_numeric_checks() + os_proc_valid_numeric_checks() +
+           os_proc_pid_numeric_checks();
+#else
+    return 0;
+#endif
+}
+
 /* Write `body` as the memory.stat of a fixture cgroup directory. */
 static bool write_cgroup_memory_stat(const char *dir, const char *body)
 {
@@ -1194,6 +1270,7 @@ int test_os_proc(void)
     failures += os_proc_cgroup_dir_checks();
     failures += os_proc_mem_override_seam_checks();
     failures += os_proc_thread_work_counter_checks();
+    failures += os_proc_numeric_parser_checks();
     failures += os_proc_arena_cap_default_checks();
 
     /* Final defensive reset so later tests in the same process never see a
