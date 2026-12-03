@@ -28,6 +28,7 @@
 #include "net/connman.h"
 #include "net/tor_integration.h"
 #include "util/fleet_role_check.h"
+#include "dev/fleet_roles.h"
 #include "base/hex.h"
 #include "base/cleanse.h"
 #include "net/v2_identity.h"
@@ -2686,6 +2687,159 @@ static char *fb_skew_rpc(const char *method, const char *params)
     }
     json_free(&input);
     return fb_skew_body ? strdup(fb_skew_body) : NULL;
+}
+
+static bool fb_delivery_check_status(struct fb_rpc_fixture *f, const char *id,
+                                     const char *status, struct json_value *out)
+{
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    json_init(out);
+    bool ok = json_push_kv_str(&input, "op", "delivery") &&
+              json_push_kv_str(&input, "id", id) && fb_rpc_call(f, &input, out) &&
+              json_get_bool(json_get(out, "ok")) &&
+              strcmp(json_get_str(json_get(json_get(out, "receiver_role_check"),
+                                           "status")), status) == 0;
+    json_free(&input);
+    return ok;
+}
+
+static bool fb_delivery_fixture_deny(const uint8_t key[32], const char *leaf,
+                                      const char *kind, char *why,
+                                      size_t why_cap, void *ctx)
+{
+    (void)key; (void)leaf; (void)kind; (void)why; (void)why_cap; (void)ctx;
+    return false;
+}
+
+static bool fb_delivery_native_check(const struct json_value *out, const char *id,
+                                      const char *expected)
+{
+    char body[8192];
+    if (json_write(out, body, sizeof(body)) >= sizeof(body)) return false;
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "id", id);
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_delivery.v1");
+    fb_skew_body = body;
+    node_rpc_client_set_test_hook(fb_skew_rpc);
+    zcl_native_handle_fleet_board_delivery(&request, &reply);
+    node_rpc_client_set_test_hook(NULL);
+    fb_skew_body = NULL;
+    ok = ok && reply.status == ZCL_COMMAND_STATUS_PASSED &&
+         !strcmp(fb_skew_seen_op, "delivery") &&
+         !strcmp(json_get_str(json_get(json_get(json_get(&reply.data,
+             "receiver_role_check"), "input"), "fp")), expected);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static bool fb_delivery_role_cases(struct fb_rpc_fixture *f)
+{
+    uint8_t seed[32], author[32], local[32], fp[32];
+    char id[65], expected[65], other[65];
+    fb_test_identity(72, seed, author);
+    struct fleet_board_post post;
+    fb_test_compose(&post, FLEET_BOARD_KIND_WIKI, "remote-scribe", "fixture page",
+                    1000, 3600);
+    snprintf(post.slug, sizeof(post.slug), "%s", "delivery-role-check");
+    snprintf(post.title, sizeof(post.title), "%s", "Delivery role check");
+    if (fleet_board_post_sign(&post, seed, author) != FLEET_BOARD_OK ||
+        db_fleet_board_post_ingest(&f->db, &post, 1000, NULL) != FLEET_BOARD_OK)
+        return false;
+    zcl_hex_encode(post.id, 32, id);
+    zcl_role_fingerprint(author, fp);
+    zcl_hex_encode(fp, 32, expected);
+    struct db_fleet_board_delivery row = {.verdict = FLEET_BOARD_DELIVERY_DEFERRED,
+                                          .at = 1001};
+    memcpy(row.post_id, post.id, 32);
+    fb_test_identity(73, seed, row.peer);
+    if (boot_fleet_board_identity_create_if_absent(f->dir, local) !=
+            VCS_DHT_IDENTITY_CREATED || !boot_fleet_board_public_identity(local))
+        return false;
+    zcl_role_fingerprint(local, fp);
+    zcl_hex_encode(fp, 32, other);
+    if (!strcmp(expected, other)) return false;
+    zcl_role_fingerprint(row.peer, fp);
+    zcl_hex_encode(fp, 32, other);
+    if (!strcmp(expected, other)) return false;
+    struct zcl_fleet_role_checker checker = {
+        .allow = fb_delivery_fixture_deny, .fingerprint = zcl_role_fingerprint,
+        .name = "delivery-role-fixture"};
+    zcl_fleet_role_checker_install(&checker);
+    static const int64_t verdicts[] = {FLEET_BOARD_DELIVERY_DEFERRED,
+        FLEET_BOARD_DELIVERY_REFUSED, FLEET_BOARD_DELIVERY_UNKNOWN,
+        FLEET_BOARD_DELIVERY_STORED};
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(verdicts) / sizeof(verdicts[0]); i++) {
+        row.verdict = verdicts[i];
+        snprintf(row.reason, sizeof(row.reason), "%s", "no_role");
+        struct json_value out;
+        json_init(&out);
+        ok = db_fleet_board_delivery_save(&f->db, &row) &&
+             fb_delivery_check_status(f, id, i < 2 ? "available" : "not_needed", &out);
+        if (ok && i < 2) {
+            const struct json_value *check = json_get(&out, "receiver_role_check");
+            const struct json_value *input = json_get(check, "input");
+            ok = !strcmp(json_get_str(json_get(input, "fp")), expected) &&
+                 !strcmp(json_get_str(json_get(input, "leaf")), "fleet.board.post") &&
+                 !strcmp(json_get_str(json_get(input, "kind")), "wiki") &&
+                 !strcmp(json_get_str(json_get(check, "path")), "fleet.roles.check") &&
+                 !strcmp(json_get_str(json_get(check, "run_on")), "receiver_reporting_no_role");
+            if (i == 0) ok = ok && fb_delivery_native_check(&out, id, expected);
+        }
+        json_free(&out);
+    }
+    /* A separate peer avoids the store's intentional stored-over-deferred rule. */
+    fb_test_identity(75, seed, row.peer);
+    row.verdict = FLEET_BOARD_DELIVERY_REFUSED;
+    snprintf(row.reason, sizeof(row.reason), "%s", "expired");
+    struct json_value out;
+    json_init(&out);
+    ok = ok && db_fleet_board_delivery_save(&f->db, &row) &&
+         fb_delivery_check_status(f, id, "not_needed", &out) &&
+         !json_get(json_get(&out, "receiver_role_check"), "input");
+    json_free(&out);
+    snprintf(row.reason, sizeof(row.reason), "%s", "no_role");
+    checker.fingerprint = NULL;
+    zcl_fleet_role_checker_install(&checker);
+    json_init(&out);
+    ok = ok && db_fleet_board_delivery_save(&f->db, &row) &&
+         fb_delivery_check_status(f, id, "fingerprint_unavailable", &out) &&
+         !json_get(json_get(&out, "receiver_role_check"), "input");
+    json_free(&out);
+    row.post_id[0] ^= 1;
+    zcl_hex_encode(row.post_id, 32, id);
+    ok = ok && db_fleet_board_delivery_save(&f->db, &row) &&
+         fb_delivery_check_status(f, id, "post_not_held", &out) &&
+         !json_get(json_get(&out, "receiver_role_check"), "input");
+    json_free(&out);
+    row.post_id[0] ^= 2;
+    zcl_hex_encode(row.post_id, 32, id);
+    ok = ok && fb_delivery_check_status(f, id, "not_needed", &out) &&
+         !json_get(json_get(&out, "receiver_role_check"), "input");
+    json_free(&out);
+    zcl_fleet_role_checker_install_permissive_for_testing();
+    return ok;
+}
+
+static int test_fleet_board_delivery_role_check(void)
+{
+    int failures = 0;
+    struct fb_rpc_fixture f;
+    bool opened = fb_rpc_fixture_open(&f, "delivery-role-check");
+    bool ok = opened && fb_delivery_role_cases(&f);
+    if (opened) fb_rpc_fixture_close(&f);
+    TEST("fleet board: delivery checks the signed author's role on the receiver") {
+        ASSERT(ok);
+        PASS();
+    } _test_next:;
+    return failures;
 }
 
 static int fb_post_capture_calls;
@@ -19677,6 +19831,7 @@ int test_fleet_board(void)
      * test_fleet_board_public_no_grant_needed() and fleet_roles. */
     zcl_fleet_role_checker_install_permissive_for_testing();
     failures += test_fleet_board_menu_from_ops();
+    failures += test_fleet_board_delivery_role_check();
     failures += test_fleet_wiki_scope_hint_public();
     failures += test_fleet_wiki_scope_hint_unknown();
     failures += test_fleet_wiki_scope_hint_fleet();

@@ -42,6 +42,7 @@
 #include "net/v2_identity.h"
 #include "platform/time_compat.h"
 #include "util/sync.h"
+#include "util/fleet_role_check.h"
 #include "util/thread_registry.h"
 
 #include <stdio.h>
@@ -605,6 +606,55 @@ static const char *fb_delivery_note(bool held, uint8_t scope, int n,
            "local observations, not peer replies, so the peer may or may not have it";
 }
 
+static bool fb_delivery_role_denied(const struct db_fleet_board_delivery *rows, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (!fleet_board_delivery_is_local(&rows[i]) &&
+            (rows[i].verdict == FLEET_BOARD_DELIVERY_DEFERRED ||
+             rows[i].verdict == FLEET_BOARD_DELIVERY_REFUSED) &&
+            strcmp(rows[i].reason, "no_role") == 0)
+            return true;
+    return false;
+}
+
+static bool fb_delivery_role_check(struct json_value *result,
+                                   const struct db_fleet_board_post *post,
+                                   bool held, bool denied)
+{
+    uint8_t fp[32];
+    char hex[65];
+    const char *status = "not_needed";
+    if (denied) {
+        status = "post_not_held";
+        if (held)
+            status = zcl_fleet_role_key_fingerprint(post->post.host_pubkey, fp)
+                         ? "available" : "fingerprint_unavailable";
+    }
+    struct json_value check, input;
+    json_init(&check);
+    json_init(&input);
+    json_set_object(&check);
+    json_set_object(&input);
+    bool ok = json_push_kv_str(&check, "status", status);
+    if (strcmp(status, "available") == 0) {
+        zcl_hex_encode(fp, sizeof(fp), hex);
+        ok = ok && json_push_kv_str(&input, "fp", hex) &&
+             json_push_kv_str(&input, "leaf", ZCL_FLEET_LEAF_BOARD_POST) &&
+             json_push_kv_str(&input, "kind", fleet_board_kind_name(post->post.kind)) &&
+             json_push_kv_str(&check, "path", "fleet.roles.check") &&
+             json_push_kv(&check, "input", &input) &&
+             json_push_kv_str(&check, "run_on", "receiver_reporting_no_role") &&
+             json_push_kv_str(&check, "note",
+                 "Run this check on the receiving host. The fingerprint identifies "
+                 "the signed post's author. If the role permits this kind, check "
+                 "the receiver's roster policy.");
+    }
+    ok = ok && json_push_kv(result, "receiver_role_check", &check);
+    json_free(&input);
+    json_free(&check);
+    return ok;
+}
+
 static bool fb_delivery_render(struct json_value *result, const char *id,
                                const struct db_fleet_board_post *post, bool held,
                                const struct db_fleet_board_delivery *rows, int n)
@@ -625,6 +675,7 @@ static bool fb_delivery_render(struct json_value *result, const char *id,
                                     fleet_board_scope_name(post->post.scope))) &&
          json_push_kv(result, "peers", &peers) &&
          fb_delivery_counts(result, counts) &&
+         fb_delivery_role_check(result, post, held, fb_delivery_role_denied(rows, n)) &&
          json_push_kv_int(result, "notes_dropped", (int64_t)dropped) &&
          json_push_kv_str(result, "note",
                           fb_delivery_note(held, post->post.scope, n, dropped));
