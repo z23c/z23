@@ -75,23 +75,37 @@ static bool ensure_meta_schema(projection_consumer_t *pc)
         "insert last_consumed_offset");
 }
 
-projection_consumer_t *projection_consumer_open(
-    const char *projection_path, event_log_t *log,
-    const struct projection_consumer_spec *spec)
+static bool valid_open_args(const char *path, event_log_t *log,
+                            const struct projection_consumer_spec *spec)
 {
-    if (!projection_path || !projection_path[0] || !log ||
-        !spec || !spec->apply_event)
-        LOG_NULL("projection_consumer", "open: invalid args path=%p log=%p spec=%p",
-                 (const void *)projection_path, (void *)log, (const void *)spec);
+    return path && path[0] && log && spec && spec->apply_event;
+}
 
+static sqlite3 *open_projection_db(const char *projection_path)
+{
     sqlite3 *db = NULL;
     int rc = sqlite3_open_v2(projection_path, &db,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
     if (rc != SQLITE_OK) {
         const char *msg = db ? sqlite3_errmsg(db) : sqlite3_errstr(rc);
+        char errbuf[256];
+        snprintf(errbuf, sizeof(errbuf), "%s", msg ? msg : "unknown");
         if (db) sqlite3_close(db);
-        LOG_NULL("projection_consumer", "sqlite open failed: %s", msg);
+        LOG_NULL("projection_consumer", "sqlite open failed: %s", errbuf);
     }
+    return db;
+}
+
+projection_consumer_t *projection_consumer_open(
+    const char *projection_path, event_log_t *log,
+    const struct projection_consumer_spec *spec)
+{
+    if (!valid_open_args(projection_path, log, spec))
+        LOG_NULL("projection_consumer", "open: invalid args path=%p log=%p spec=%p",
+                 (const void *)projection_path, (void *)log, (const void *)spec);
+
+    sqlite3 *db = open_projection_db(projection_path);
+    if (!db) return NULL;
 
     projection_consumer_t *pc = zcl_malloc(sizeof(*pc), "projection_consumer");
     if (!pc) {
@@ -199,6 +213,7 @@ uint64_t projection_consumer_catch_up(projection_consumer_t *pc)
     pc->events_consumed_total += ctx.handled_count;
     int64_t elapsed = now_ms() - start_ms;
     pc->last_catch_up_ms = elapsed > 0 ? (uint64_t)elapsed : 0;
+    (void)sqlite3_db_release_memory(pc->db);
     return pc->last_consumed_offset;
 }
 

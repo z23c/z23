@@ -84,6 +84,17 @@ static bool append_fixture_event(event_log_t *log, uint8_t tail)
            UINT64_MAX;
 }
 
+static bool fixture_cache_bounded(sqlite3 *db)
+{
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA cache_size", -1, &s, NULL) != SQLITE_OK)
+        return false;
+    bool ok = sqlite3_step(s) == SQLITE_ROW &&  // raw-sql-ok:test-fixture
+              sqlite3_column_int(s, 0) == -512;
+    sqlite3_finalize(s);
+    return ok;
+}
+
 static int t_open_close_empty(void)
 {
     int failures = 0;
@@ -102,6 +113,11 @@ static int t_open_close_empty(void)
     };
     projection_consumer_t *pc = projection_consumer_open(proj_path, log, &spec);
     PC_CHECK("open handles", log && pc);
+    PC_CHECK("auxiliary cache bounded to 512 KiB",
+             fixture_cache_bounded(projection_consumer_db(pc)));
+    projection_consumer_t *bad = projection_consumer_open(dir, log, &spec);
+    PC_CHECK("directory database path rejects cleanly", log && bad == NULL);
+    projection_consumer_close(bad);
     PC_CHECK("empty row count", fixture_row_count(projection_consumer_db(pc)) == 0);
     PC_CHECK("bad args reject", projection_consumer_open(NULL, log, &spec) == NULL);
     projection_consumer_close(pc);
@@ -133,7 +149,10 @@ static int t_rebuild_replays_from_zero(void)
              append_fixture_event(log, 1) && append_fixture_event(log, 2) &&
              append_fixture_event(log, 3));
     uint64_t off3 = projection_consumer_catch_up(pc);
-    PC_CHECK("catch_up 3 events", off3 != UINT64_MAX);
+    PC_CHECK("catch_up 3 events exact offset",
+             off3 == 3 * (EVENT_LOG_FRAME_OVERHEAD + 4));
+    PC_CHECK("idle catch_up preserves exact offset",
+             projection_consumer_catch_up(pc) == off3);
     PC_CHECK("row count 3", fixture_row_count(projection_consumer_db(pc)) == 3);
     PC_CHECK("apply_calls 3", fx.apply_calls == 3);
 
@@ -163,8 +182,8 @@ static int t_rebuild_replays_from_zero(void)
     PC_CHECK("append 2 more events",
              append_fixture_event(log, 4) && append_fixture_event(log, 5));
     uint64_t off5 = projection_consumer_catch_up(pc);
-    PC_CHECK("catch_up after rebuild advances", off5 != UINT64_MAX &&
-                                                off5 > rebuilt_off);
+    PC_CHECK("catch_up after rebuild exact offset",
+             off5 == 5 * (EVENT_LOG_FRAME_OVERHEAD + 4));
     PC_CHECK("row count 5 after further catch_up", fixture_row_count(db) == 5);
 
     projection_consumer_close(pc);
@@ -180,7 +199,7 @@ static int t_rebuild_replays_from_zero(void)
     PC_CHECK("reopen handles", log && pc);
     PC_CHECK("reopen preserved row count", fixture_row_count(projection_consumer_db(pc)) == 5);
     PC_CHECK("idempotent catch_up after reopen",
-             projection_consumer_catch_up(pc) != UINT64_MAX);
+             projection_consumer_catch_up(pc) == off5);
     PC_CHECK("idempotent catch_up did not duplicate rows",
              fixture_row_count(projection_consumer_db(pc)) == 5);
 

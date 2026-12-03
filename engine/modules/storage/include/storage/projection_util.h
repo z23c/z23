@@ -59,6 +59,7 @@ static inline bool apply_pragmas(sqlite3 *db)
 {
     return exec_sql(db, "PRAGMA journal_mode=WAL", "journal_mode") &&
            exec_sql(db, "PRAGMA synchronous=NORMAL", "synchronous") &&
+           exec_sql(db, "PRAGMA cache_size=-512", "cache_size") &&
            exec_sql(db, "PRAGMA busy_timeout=5000", "busy_timeout");
 }
 
