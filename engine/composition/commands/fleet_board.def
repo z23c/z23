@@ -231,6 +231,22 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_board_show)
 
 ZCL_COMMAND_READY_READ(
+    "fleet.board.inspect_offer", "fleet.board", "",
+    "Verify signed bundle and source pins without fetching",
+    "Read the raw post by exact id, verify its signature and current time, "
+    "then parse its advertised pins. Scope defaults to fleet; public requires "
+    "explicit scope=public. Optional host pins the signer. Source pins yield "
+    "a zcl.dev_land_offer.v1 manifest; legacy transport-only offers remain readable. "
+    "This does not verify a bundle, owner signature, authorization or acceptance.", 0,
+    "board,offer,signature,pins", "zcl.fleet_offer_input.v1", "zcl.fleet_offer.v1",
+    "id,scope,host", "id", "z23 fleet board inspect_offer <id> --scope=public",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL | ZCL_COMMAND_LANE_ALL_NODE,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_board_inspect_offer)
+
+ZCL_COMMAND_READY_READ(
     "fleet.board.status", "fleet.board", "",
     "How much board this node is carrying",
     "Post count and stored bytes against their caps, the oldest and newest "

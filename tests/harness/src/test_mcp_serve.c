@@ -2055,6 +2055,12 @@ static const char ms_stub_blocked[] =
 /* The body for one request: a query naming native_command finds one stem
  * lesson, a query naming tools finds six directory lessons, any other query
  * finds the push-gate page. */
+static const char *ms_stub_board_host(const struct json_value *input, const char *fallback)
+{
+    const struct json_value *host = json_get(input, "host");
+    return host ? json_get_str(host) : fallback;
+}
+
 static bool ms_stub_board_row(struct json_value *posts,
                                const struct json_value *input, int64_t arrival,
                                int64_t created)
@@ -2075,7 +2081,7 @@ static bool ms_stub_board_row(struct json_value *posts,
         json_push_kv_str(&row, "agent", who ? who : agent) &&
         json_push_kv_str(&row, "scope", scope ? scope : "public") &&
         json_push_kv_str(&row, "ref", ref ? ref : id) &&
-        json_push_kv_str(&row, "host", id) &&
+        json_push_kv_str(&row, "host", ms_stub_board_host(input, id)) &&
         json_push_kv_str(&row, "kind", kind ? kind : "note") &&
         json_push_kv_str(&row, "signature", "full-signature") &&
         json_push_kv_str(&row, "text", text) && json_push_back(posts, &row);
@@ -2462,11 +2468,26 @@ static bool ms_board_forward(struct ms *m)
     return ok;
 }
 
+static bool ms_board_host(struct ms *m)
+{
+    static const char host[] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    char args[128];
+    snprintf(args, sizeof args, "{\"host\":\"%s\",\"limit\":1}", host);
+    struct json_value body;
+    bool ok = ms_tool(m, 76, "z23_board_poll", args) && ms_board_body(m, &body);
+    if (!ok) return false;
+    const struct json_value *posts = json_get(json_get(&body, "data"), "posts");
+    ok = json_size(posts) == 1 && !strcmp(json_get_str(json_get(json_at(posts, 0), "host")), host);
+    json_free(&body);
+    return ok;
+}
+
 static bool ms_board_bad_args(struct ms *m)
 {
     static const char *const cases[] = {"{\"limit\":0}", "{\"limit\":33}", "{\"limit\":\"1\"}",
         "{\"scope\":false}", "{\"scope\":\"invalid\"}", "{\"agent\":[]}",
         "{\"kind\":\"unknown\"}", "{\"kind\":false}", "{\"kind\":\"\"}",
+        "{\"host\":\"bad\"}", "{\"host\":false}",
         "{\"compact\":false}", "{\"path\":\"fleet.board.post\"}", "{\"datadir\":\"other\"}"};
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
         if (!ms_tool(m, 72, "z23_board_poll", cases[i]) || !has(m, "BAD_ARGUMENT") ||
@@ -2545,6 +2566,7 @@ static int case_board_poll(const char *home)
         ASSERT(json_get_str(json_get(data, "next_before")) != NULL);
         json_free(&body);
         ASSERT(ms_board_forward(&m));
+        ASSERT(ms_board_host(&m));
         ASSERT(ms_board_backward(&m));
         ASSERT(ms_board_bad_args(&m));
         ASSERT(ms_tool(&m, 73, "z23_board_poll", "{\"agent\":\"deny\"}"));
@@ -2734,7 +2756,8 @@ static int case_fleet_writes(const char *home, const char *checkout)
 
 #define MS_HEX64 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-static bool ms_offer_fixture_key(size_t i, const char *text, int64_t offset, uint8_t key)
+static bool ms_offer_fixture_scoped(size_t i, const char *text, int64_t offset,
+                                    uint8_t key, uint8_t scope)
 {
     uint8_t seed[32], pk[32];
     struct fleet_board_post post;
@@ -2742,22 +2765,31 @@ static bool ms_offer_fixture_key(size_t i, const char *text, int64_t offset, uin
     fb_test_identity(key, seed, pk);
     fb_test_compose(&post, FLEET_BOARD_KIND_OFFER, "worker", text,
                     (uint64_t)(platform_time_wall_unix() + offset), 3600);
-    post.scope = FLEET_BOARD_SCOPE_FLEET;
+    post.scope = scope;
     post.room[0] = '\0';
+    if (scope == FLEET_BOARD_SCOPE_PUBLIC) snprintf(post.room, sizeof post.room, "general");
     if (key == 2) memset(post.ref, 0x31, sizeof(post.ref));
     if (fleet_board_post_sign(&post, seed, pk) != FLEET_BOARD_OK) return false;
     zcl_hex_encode(post.id, 32, g_ms_offer_ids[i]);
     zcl_hex_encode(post.host_pubkey, 32, host);
     zcl_hex_encode(post.ref, 32, ref);
     zcl_hex_encode(post.signature, 64, sig);
-    int n = snprintf(g_ms_offer_bodies[i], sizeof(g_ms_offer_bodies[i]),
+    struct mcp_buf quoted;
+    mcp_buf_init(&quoted); mcp_buf_json_str(&quoted, post.text);
+    int n = quoted.oom ? -1 : snprintf(g_ms_offer_bodies[i], sizeof(g_ms_offer_bodies[i]),
         "{\"result\":{\"ok\":true,\"id\":\"%s\",\"kind\":\"offer\","
-        "\"scope\":\"fleet\",\"created_at\":%lld,\"ttl\":%u,\"ref\":\"%s\","
+        "\"scope\":\"%s\",\"room\":\"%s\",\"created_at\":%lld,\"ttl\":%u,\"ref\":\"%s\","
         "\"host\":\"%s\",\"signature\":\"%s\",\"agent\":\"%s\","
-        "\"text\":\"%s\",\"text_len\":%u},\"error\":null,\"id\":1}",
-        g_ms_offer_ids[i], (long long)post.created_at, post.ttl, ref, host, sig,
-        post.agent, post.text, post.text_len);
+        "\"text\":%s,\"text_len\":%u},\"error\":null,\"id\":1}",
+        g_ms_offer_ids[i], fleet_board_scope_name(scope), post.room, (long long)post.created_at, post.ttl, ref, host, sig,
+        post.agent, quoted.p, post.text_len);
+    mcp_buf_free(&quoted);
     return n > 0 && (size_t)n < sizeof(g_ms_offer_bodies[i]);
+}
+
+static bool ms_offer_fixture_key(size_t i, const char *text, int64_t offset, uint8_t key)
+{
+    return ms_offer_fixture_scoped(i, text, offset, key, FLEET_BOARD_SCOPE_FLEET);
 }
 
 static bool ms_offer_fixture(size_t i, const char *text, int64_t offset)
@@ -2825,6 +2857,75 @@ static int case_fleet_offer(const char *home, const char *checkout)
     } TEST_END
     if (!ms_abort_case(&m, &stub)) failures++;
     memset(g_ms_offer_ids, 0, sizeof(g_ms_offer_ids));
+    return failures;
+}
+
+#define MS_HEX40 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+#define MS_OFFER_TRANSPORT " bundle_root=\"" MS_HEX64 "\" sha256=" MS_HEX64 " size=23"
+#define MS_OFFER_SOURCE " commit=" MS_HEX40 " base=" MS_HEX40
+
+static int case_fleet_offer_manifest(const char *home, const char *checkout)
+{
+    int failures = 0;
+    char dd[PATH_MAX + 16], err[PATH_MAX + 32], args[PATH_MAX + 512];
+    snprintf(dd, sizeof dd, "%s/offer-manifest", home);
+    snprintf(err, sizeof err, "%s/err_offer_manifest.txt", home);
+    (void)mkdir(dd, 0700);
+    struct ms m = { .pid = -1, .to_child = -1, .from_child = -1 };
+    pid_t stub = -1;
+    TEST_CASE("signed source manifests preserve scope, quote and legacy contracts") {
+        ASSERT(ms_offer_fixture_scoped(0, "READY parser-lane:" MS_OFFER_TRANSPORT MS_OFFER_SOURCE,
+                                       0, 1, FLEET_BOARD_SCOPE_PUBLIC));
+        ASSERT(ms_offer_fixture(1, "READY" MS_OFFER_TRANSPORT " base=" MS_HEX40 " tip=" MS_HEX40, 0));
+        ASSERT(ms_offer_fixture(2, "READY parser-lane:" MS_OFFER_TRANSPORT " root=" MS_HEX64, 0));
+        ASSERT(ms_offer_fixture(3, "READY parser-lane: bundle_root=\"" MS_HEX64 " sha256=" MS_HEX64 " size=23", 0));
+        ASSERT(ms_offer_fixture(4, "READY parser-lane:" MS_OFFER_TRANSPORT " commit=bad", 0));
+        ASSERT(ms_offer_fixture(5, "READY parser-lane:" MS_OFFER_TRANSPORT MS_OFFER_SOURCE " commit=" MS_HEX40, 0));
+        ASSERT(ms_offer_fixture(6, "READY parser-lane:" MS_OFFER_TRANSPORT MS_OFFER_SOURCE " lane=other-lane", 0));
+        ASSERT(ms_offer_fixture(7, "READY" MS_OFFER_TRANSPORT MS_OFFER_SOURCE " lane=parser-lane", 0));
+        ASSERT(ms_offer_fixture(8, "READY bundle_root=" MS_HEX64 " sha256=" MS_HEX64 " announced=9", 0));
+        ASSERT(ms_offer_fixture(9, "READY parser-lane |" MS_OFFER_TRANSPORT MS_OFFER_SOURCE, 0));
+        ASSERT(ms_offer_fixture(10, "READY parser-lane |" MS_OFFER_TRANSPORT MS_OFFER_SOURCE " lane=other-lane", 0));
+        int port = 0;
+        stub = ms_stub_start(dd, &port);
+        ASSERT(stub > 0 && ms_start_node(&m, home, checkout, dd, port, err));
+        for (size_t i = 0; i < 11; i++) {
+            snprintf(args, sizeof args, "{\"id\":\"%s\",\"out\":\"%s/fetched.bundle\"%s}",
+                g_ms_offer_ids[i], checkout, i == 0 ? ",\"scope\":\"public\"" : "");
+            ASSERT(ms_tool(&m, (int)i + 40, "z23_fleet_offer", args));
+            if (i == 0 || i == 1 || i == 7 || i == 9) {
+                ASSERT(has(&m, "\"isError\":false"));
+                ASSERT(has(&m, "fleet.bundle.fetch"));
+                ASSERT(has(&m, "zcl.dev_land_offer.v1") == (i != 1));
+            } else ASSERT(has(&m, "INVALID_FLEET_OFFER"));
+        }
+        snprintf(args, sizeof args, "{\"id\":\"%s\",\"out\":\"%s/fetched.bundle\"}", g_ms_offer_ids[0], checkout);
+        ASSERT(ms_tool(&m, 60, "z23_fleet_offer", args));
+        ASSERT(has(&m, "INVALID_FLEET_OFFER"));
+        snprintf(args, sizeof args, "{\"id\":\"%s\",\"out\":\"%s/fetched.bundle\",\"scope\":\"public\",\"host\":\"%s\"}",
+            g_ms_offer_ids[0], checkout, MS_HEX64);
+        ASSERT(ms_tool(&m, 61, "z23_fleet_offer", args));
+        ASSERT(has(&m, "INVALID_FLEET_OFFER"));
+        snprintf(args, sizeof args, "{\"path\":\"fleet.board.inspect_offer\",\"input\":{\"id\":\"%s\",\"scope\":\"public\"}}", g_ms_offer_ids[0]);
+        ASSERT(ms_tool(&m, 62, "z23_run", args));
+        ASSERT(has(&m, "\"isError\":false"));
+        ASSERT(has(&m, "zcl.dev_land_offer.v1"));
+        snprintf(args, sizeof args, "{\"path\":\"fleet.board.inspect_offer\",\"input\":{\"id\":\"%s\"}}", g_ms_offer_ids[1]);
+        ASSERT(ms_tool(&m, 63, "z23_run", args));
+        ASSERT(has(&m, "\"isError\":false"));
+        ASSERT(!has(&m, "zcl.dev_land_offer.v1"));
+        snprintf(args, sizeof args, "{\"path\":\"fleet.board.inspect_offer\",\"input\":{\"id\":\"%s\"}}", g_ms_offer_ids[8]);
+        ASSERT(ms_tool(&m, 65, "z23_run", args));
+        ASSERT(has(&m, "OFFER_MISSING_SIZE"));
+        snprintf(args, sizeof args, "{\"path\":\"fleet.board.show\",\"input\":{\"id\":\"%s\"}}", g_ms_offer_ids[0]);
+        ASSERT(ms_tool(&m, 64, "z23_run", args));
+        ASSERT(has(&m, "\"isError\":false"));
+        ASSERT(has(&m, "READY parser-lane:"));
+        ASSERT_EQ(ms_finish(&m), 0);
+        ASSERT(ms_stop_child(&stub));
+    } TEST_END
+    if (!ms_abort_case(&m, &stub)) failures++;
+    memset(g_ms_offer_ids, 0, sizeof g_ms_offer_ids);
     return failures;
 }
 
@@ -3984,6 +4085,7 @@ int test_mcp_serve(void)
     failures += case_run_cursor(home);
     failures += case_fleet_writes(home, checkout);
     failures += case_fleet_offer(home, checkout);
+    failures += case_fleet_offer_manifest(home, checkout);
     failures += case_fleet_offer_compare(home, checkout);
     failures += case_fleet_offer_path_policy(home, checkout);
     failures += case_fleet_write_paths(home, checkout);

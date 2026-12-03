@@ -18,7 +18,7 @@
 #include "controllers/rpc_client.h"
 #include "platform/clock.h"
 #include "kernel/command_registry.h"
-#include "mcp/mcp_fleet_offer.h"
+#include "command/native_fleet_offer.h"
 #include "platform/time_compat.h"
 #include "test/fleet_board_two_node_fixture.h"
 #include "json/json.h"
@@ -2047,7 +2047,7 @@ static int bundle_exact_retry(struct sw_node n, const char *path,
     return failures;
 }
 
-static bool bundle_offer_exact_fields(const struct mcp_fleet_offer *offer, const char *peer)
+static bool bundle_offer_exact_fields(const struct zcl_fleet_offer *offer, const char *peer)
 {
     return !strcmp(offer->root, BUNDLE_TIMEOUT_ROOT) && offer->size == 23 &&
         !strcmp(offer->sha, BUNDLE_OFFER_SHA) && !strcmp(offer->peer, peer);
@@ -2071,8 +2071,8 @@ static bool bundle_offer_signed_text(const char *text, const char *peer)
         json_push_kv_str(&row, "agent", post.agent) && json_push_kv_str(&row, "text", text) &&
         json_push_kv_int(&row, "created_at", (int64_t)post.created_at) &&
         json_push_kv_int(&row, "ttl", post.ttl);
-    struct mcp_fleet_offer offer;
-    ok = ok && mcp_fleet_offer_verify(&row, id, &offer) && bundle_offer_exact_fields(&offer, peer);
+    struct zcl_fleet_offer offer;
+    ok = ok && zcl_fleet_offer_verify(&row, id, NULL, NULL, &offer, NULL) && bundle_offer_exact_fields(&offer, peer);
     json_free(&row); return ok;
 }
 

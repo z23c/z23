@@ -831,6 +831,7 @@ void zcl_native_handle_fleet_board_retry_result(const struct zcl_command_request
 void zcl_native_handle_fleet_board_delivery(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_board_thread(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_board_show(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_fleet_board_inspect_offer(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_board_status(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_wiki_write(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_fleet_wiki_read(const struct zcl_command_request *, struct zcl_command_reply *);
