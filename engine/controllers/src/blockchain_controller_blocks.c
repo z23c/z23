@@ -19,6 +19,7 @@
 #include "chain/chainparams.h"
 #include "chain/pow.h"
 #include "core/arith_uint256.h"
+#include "core/core_io.h"
 #include "core/serialize.h"
 #include "core/uint256.h"
 #include "domain/consensus/check_block.h"
@@ -246,7 +247,9 @@ bool rpc_getblockhash(const struct json_value *params, bool help,
     struct rpc_params p;
     rpc_params_init(&p, params);
     rpc_params_expect(&p, 1, 1);
-    int height = (int)rpc_require_int(&p, 0, "height");
+    /* Range-check the full 64-bit value: narrowing first would wrap 2^32
+     * to height 0 and answer with the genesis hash. */
+    int64_t height = rpc_require_int(&p, 0, "height");
     if (rpc_params_invalid(&p)) {
         rpc_params_error(&p, result);
         LOG_FAIL("blockchain", "getblockhash: invalid params");
@@ -259,15 +262,15 @@ bool rpc_getblockhash(const struct json_value *params, bool help,
     if (height < 0 || height > hstar) {
         json_set_str(result, "Block height out of range");
         LOG_FAIL("blockchain",
-                 "getblockhash: height %d outside provable range hstar=%d",
-                 height, hstar);
+                 "getblockhash: height %lld outside provable range hstar=%d",
+                 (long long)height, hstar);
     }
     char hex[65];
-    if (!rpc_provable_hash_by_height(ctx, height, hex)) {
+    if (!rpc_provable_hash_by_height(ctx, (int)height, hex)) {
         json_set_str(result, "Block height out of range");
         LOG_FAIL("blockchain",
                  "getblockhash: height %d unresolved in active chain/node db",
-                 height);
+                 (int)height);
     }
     json_set_str(result, hex);
     return true;
@@ -407,6 +410,20 @@ static bool rpc_raw_header(struct blockchain_context *ctx,
     return true;
 }
 
+/* Look up a block by hash argument, which is exactly 64 hex digits. On a
+ * miss *missing names the reason for the caller's reply. */
+static struct block_index *rpc_block_index_by_hash(
+    struct blockchain_context *ctx, const char *hash_str,
+    const char **missing)
+{
+    struct uint256 hash;
+    if (!parse_hash_str(hash_str, &hash)) {
+        *missing = "Invalid block hash format";
+        return NULL;
+    }
+    return block_map_find(&ctx->main_state->map_block_index, &hash);
+}
+
 bool rpc_getblockheader(const struct json_value *params, bool help,
                                 struct json_value *result)
 {
@@ -434,13 +451,13 @@ bool rpc_getblockheader(const struct json_value *params, bool help,
         json_set_str(result, "Not initialized");
         LOG_FAIL("blockchain", "getblockheader: main_state not initialized");
     }
-    struct uint256 hash;
-    uint256_set_hex(&hash, hash_str);
-
-    struct block_index *bi = block_map_find(&ctx->main_state->map_block_index, &hash);
+    const char *missing = "Block not found";
+    struct block_index *bi =
+        rpc_block_index_by_hash(ctx, hash_str, &missing);
     if (!bi || !bi->phashBlock) {
-        json_set_str(result, "Block not found");
-        LOG_FAIL("blockchain", "getblockheader: block %s not found", hash_str);
+        json_set_str(result, missing);
+        LOG_FAIL("blockchain", "getblockheader: block %s not found (%s)",
+                 hash_str, missing);
     }
     int32_t hstar = -1;
     if (!rpc_block_within_provable_range(bi, &hstar)) {
@@ -644,6 +661,7 @@ bool rpc_getblock(const struct json_value *params, bool help,
         LOG_FAIL("blockchain", "getblock: main_state not initialized");
     }
     struct block_index *bi;
+    const char *missing = "Block not found";
     if (strlen(hash_str) < 64) {
         int height;
         if (!rpc_getblock_height(hash_str, &height)) {
@@ -656,13 +674,12 @@ bool rpc_getblock(const struct json_value *params, bool help,
             LOG_FAIL("blockchain", "getblock: height %d out of range", height);
         }
     } else {
-        struct uint256 hash;
-        uint256_set_hex(&hash, hash_str);
-        bi = block_map_find(&ctx->main_state->map_block_index, &hash);
+        bi = rpc_block_index_by_hash(ctx, hash_str, &missing);
     }
     if (!bi) {
-        json_set_str(result, "Block not found");
-        LOG_FAIL("blockchain", "getblock: block %s not found", hash_str);
+        json_set_str(result, missing);
+        LOG_FAIL("blockchain", "getblock: block %s not found (%s)", hash_str,
+                 missing);
     }
     int32_t hstar = -1;
     if (!rpc_block_within_provable_range(bi, &hstar)) {

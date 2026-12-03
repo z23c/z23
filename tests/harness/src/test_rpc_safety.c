@@ -2286,6 +2286,151 @@ static int rs_case_sparse_getblockhash(void)
     return failures;
 }
 
+/* getblockhash must range-check the full 64-bit height (pre-fix 2^32 narrowed
+ * to height 0 and 2^32+1 to height 1), and getblockheader / getblock must
+ * refuse a malformed hash before it becomes a block-index search key. */
+struct rs_hashform_fx {
+    struct main_state ms;
+    struct block_index *blocks[3];
+    struct rpc_table tbl;
+    char genesis_hex[65];
+    char tip_hex[65];
+    bool ok;
+};
+
+static void rs_hashform_setup(struct rs_hashform_fx *fx)
+{
+    test_reset_shared_globals();
+    ensure_rpc_warmup_finished_once();
+
+    fx->ok = rpc_safety_build_chain(&fx->ms, fx->blocks, 3);
+    rpc_blockchain_set_state(&fx->ms, NULL, "/tmp");
+    reducer_frontier_provable_tip_set(1);
+
+    rpc_table_init(&fx->tbl);
+    register_blockchain_rpc_commands(&fx->tbl);
+
+    if (fx->blocks[0] && fx->blocks[0]->phashBlock)
+        uint256_get_hex(fx->blocks[0]->phashBlock, fx->genesis_hex);
+    if (fx->blocks[1] && fx->blocks[1]->phashBlock)
+        uint256_get_hex(fx->blocks[1]->phashBlock, fx->tip_hex);
+    fx->ok = fx->ok && fx->genesis_hex[0] && fx->tip_hex[0];
+}
+
+/* expect == NULL: the call must be refused as out of range. */
+static bool rs_hashform_getblockhash(struct rs_hashform_fx *fx, int64_t height,
+                                     const char *expect)
+{
+    struct json_value params = {0};
+    struct json_value result = {0};
+    init_single_int_param(&params, height);
+    json_init(&result);
+    bool accepted = rpc_table_execute(&fx->tbl, "getblockhash", &params,
+                                      &result);
+    bool ok = accepted == (expect != NULL) && result.type == JSON_STR &&
+              strcmp(json_get_str(&result),
+                     expect ? expect : "Block height out of range") == 0;
+    json_free(&result);
+    json_free(&params);
+    return ok;
+}
+
+static bool rs_hashform_refuses(struct rs_hashform_fx *fx, const char *method,
+                                const char *arg, const char *message)
+{
+    struct json_value params = {0};
+    struct json_value result = {0};
+    init_single_str_param(&params, arg);
+    json_init(&result);
+    bool ok = !rpc_table_execute(&fx->tbl, method, &params, &result) &&
+              result.type == JSON_STR &&
+              strcmp(json_get_str(&result), message) == 0;
+    json_free(&result);
+    json_free(&params);
+    return ok;
+}
+
+static bool rs_hashform_accepts_header(struct rs_hashform_fx *fx,
+                                       const char *hash)
+{
+    struct json_value params = {0};
+    struct json_value result = {0};
+    init_single_str_param(&params, hash);
+    json_init(&result);
+    bool ok = rpc_table_execute(&fx->tbl, "getblockheader", &params, &result);
+    json_free(&result);
+    json_free(&params);
+    return ok;
+}
+
+static void rs_hashform_height_checks(struct rs_hashform_fx *fx)
+{
+    static const int64_t wide[] = {
+        -1, INT64_MAX, (int64_t)1 << 31, (int64_t)1 << 32,
+        ((int64_t)1 << 32) + 1,
+    };
+    for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); i++)
+        fx->ok = rs_hashform_getblockhash(fx, wide[i], NULL) && fx->ok;
+    fx->ok = rs_hashform_getblockhash(fx, 0, fx->genesis_hex) && fx->ok;
+    fx->ok = rs_hashform_getblockhash(fx, 1, fx->tip_hex) && fx->ok;
+    fx->ok = rs_hashform_getblockhash(fx, 2, NULL) && fx->ok;
+    fx->ok = rs_hashform_refuses(fx, "getblockhash", "4294967296",
+                                 "Block height out of range") && fx->ok;
+}
+
+static void rs_hashform_hash_checks(struct rs_hashform_fx *fx)
+{
+    /* getblock reads a string shorter than 64 chars as a height, so the hash
+     * forms shared by both methods are all at least 64 chars long. */
+    static const char *bad_hash[] = {
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        /* 65 hex digits: */
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
+        "0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    };
+    static const char *bad_header_hash[] = {"", "zz"};
+    static const char *hash_methods[] = {"getblockheader", "getblock"};
+    for (size_t i = 0; i < sizeof(hash_methods) / sizeof(hash_methods[0]); i++)
+        for (size_t j = 0; j < sizeof(bad_hash) / sizeof(bad_hash[0]); j++)
+            fx->ok = rs_hashform_refuses(fx, hash_methods[i], bad_hash[j],
+                                         "Invalid block hash format") && fx->ok;
+    for (size_t j = 0; j < sizeof(bad_header_hash) / sizeof(bad_header_hash[0]); j++) {
+        fx->ok = rs_hashform_refuses(fx, "getblockheader", bad_header_hash[j],
+                                     "Invalid block hash format") && fx->ok;
+        fx->ok = rs_hashform_refuses(fx, "getblock", bad_header_hash[j],
+                                     "Invalid block height parameter") && fx->ok;
+    }
+    fx->ok = rs_hashform_accepts_header(fx, fx->tip_hex) && fx->ok;
+
+    /* One digit prepended to a real hash: the lenient parser used to drop
+     * the leading digit and find the block. */
+    char overlong[66];
+    snprintf(overlong, sizeof(overlong), "0%s", fx->tip_hex);
+    for (size_t i = 0; i < sizeof(hash_methods) / sizeof(hash_methods[0]); i++)
+        fx->ok = rs_hashform_refuses(fx, hash_methods[i], overlong,
+                                     "Invalid block hash format") && fx->ok;
+}
+
+static int rs_case_blockhash_width_and_hash_form(void)
+{
+    struct rs_hashform_fx fx = {0};
+    int failures = 0;
+
+    printf("rpc_safety: getblockhash keeps the 64-bit height, block hash forms... ");
+    rs_hashform_setup(&fx);
+    rs_hashform_height_checks(&fx);
+    rs_hashform_hash_checks(&fx);
+
+    rpc_blockchain_set_state(NULL, NULL, NULL);
+    reducer_frontier_provable_tip_reset();
+    main_state_free(&fx.ms);
+    test_reset_shared_globals();
+
+    if (fx.ok) printf("OK\n");
+    else    { printf("FAIL\n"); failures++; }
+    return failures;
+}
+
 /* Shared state for the "gettxoutsetinfo reports coin frontier" phases. */
 struct rs_coin_fx {
     char dir[256];
@@ -2815,7 +2960,9 @@ static bool rs_recovery_hash_call(struct rpc_table *tbl, const char *method,
 static int rs_recovery_hash_inputs(void)
 {
     static const char *bad[] = {
-        "", "0", "0x1234", " 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "", "zz", "0", "0x1234",
+        " 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0",
     };
@@ -3092,6 +3239,7 @@ int test_rpc_safety(void)
     failures += rs_case_getbestblockhash();
     failures += rs_case_genesis_body_fallback();
     failures += rs_case_sparse_getblockhash();
+    failures += rs_case_blockhash_width_and_hash_form();
     failures += rs_case_txoutsetinfo();
     failures += rs_case_summary_tip();
     failures += rs_recovery_hash_inputs();
