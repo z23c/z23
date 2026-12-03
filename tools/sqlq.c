@@ -13,8 +13,10 @@
  *   build/bin/sqlq <db-path> <SELECT ...>
  *
  * Opens SQLITE_OPEN_READONLY (never creates, never writes, WAL-reader
- * safe against a live node). Prints rows tab-separated, NULL as "NULL",
- * BLOBs as lowercase hex. Exit 0 on success, 1 on usage/open/SQL error.
+ * safe against a live node). An empty path is refused because SQLite opens
+ * a private temporary database for it. Prints rows tab-separated, NULL as
+ * "NULL", BLOBs as lowercase hex. Exit 0 on success, 1 on usage/open/SQL
+ * error.
  */
 
 #include "multicall.h"
@@ -114,64 +116,85 @@ static bool sqlq_allowed_prefix(const char *sql)
            strncasecmp(sql, "PRAGMA", 6) == 0;
 }
 
+/* Opens the database read-only. Returns NULL after reporting why the
+ * handle cannot be used. */
+static sqlite3 *sqlq_open(const char *path)
+{
+    if (!*path) {
+        fputs("sqlq: empty database path\n", stderr);
+        return NULL;
+    }
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        fprintf(stderr, "sqlq: open failed: %s\n",
+                db ? sqlite3_errmsg(db) : "out of memory");
+        sqlite3_close_v2(db);
+        return NULL;
+    }
+    sqlite3_busy_timeout(db, 2000);
+    return db;
+}
+
+static bool sqlq_print_row(sqlite3_stmt *st)
+{
+    int n = sqlite3_column_count(st);
+    for (int i = 0; i < n; i++) {
+        if (i) fputc('\t', stdout);
+        switch (sqlite3_column_type(st, i)) {
+        case SQLITE_NULL:
+            fputs("NULL", stdout);
+            break;
+        case SQLITE_BLOB:
+            if (!sqlq_print_blob(st, i)) return false;
+            break;
+        default:
+            if (!sqlq_print_text(st, i)) return false;
+        }
+    }
+    fputc('\n', stdout);
+    return !ferror(stdout);
+}
+
+/* Steps one statement, printing each row until it completes or a row
+ * cannot be written. Returns SQLITE_DONE, the step error code, or
+ * SQLQ_OUTPUT_FAILED. */
+enum { SQLQ_OUTPUT_FAILED = 0 };
+
+static int sqlq_rows(sqlite3_stmt *st)
+{
+    int rc;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) // raw-sql-ok:read-only-diagnostic-cli
+        if (!sqlq_print_row(st))
+            return SQLQ_OUTPUT_FAILED;
+    return rc;
+}
+
 int sqlq_main(int argc, char **argv)
 {
     if (argc != 3) {
-        fprintf(stderr, "usage: sqlq <db-path> <SELECT ...>\n");
+        fputs("usage: sqlq <db-path> <SELECT ...>\n", stderr);
         return 1;
     }
-    const char *sql = argv[2];
-    if (!sqlq_allowed_prefix(sql)) {
-        fprintf(stderr, "sqlq: read-only — SELECT/PRAGMA only\n");
+    if (!sqlq_allowed_prefix(argv[2])) {
+        fputs("sqlq: read-only — SELECT/PRAGMA only\n", stderr);
         return 1;
     }
-
-    sqlite3 *db = NULL;
-    if (sqlite3_open_v2(argv[1], &db, SQLITE_OPEN_READONLY, NULL) !=
-        SQLITE_OK) {
-        fprintf(stderr, "sqlq: open failed: %s\n",
-                db ? sqlite3_errmsg(db) : "out of memory");
-        sqlite3_close(db);
+    sqlite3 *db = sqlq_open(argv[1]);
+    if (!db)
         return 1;
-    }
-    sqlite3_busy_timeout(db, 2000);
-
-    sqlite3_stmt *st = sqlq_prepare(db, sql);
-    if (!st) {
-        sqlite3_close(db);
-        return 1;
-    }
-
-    int rc;
-    while ((rc = sqlite3_step(st)) == SQLITE_ROW) { // raw-sql-ok:read-only-diagnostic-cli
-        int n = sqlite3_column_count(st);
-        for (int i = 0; i < n; i++) {
-            if (i) fputc('\t', stdout);
-            switch (sqlite3_column_type(st, i)) {
-            case SQLITE_NULL:
-                fputs("NULL", stdout);
-                break;
-            case SQLITE_BLOB:
-                if (!sqlq_print_blob(st, i)) {
-                    sqlite3_finalize(st);
-                    sqlite3_close(db);
-                    return finish_stdout(1);
-                }
-                break;
-            default:
-                if (!sqlq_print_text(st, i)) {
-                    sqlite3_finalize(st);
-                    sqlite3_close(db);
-                    return finish_stdout(1);
-                }
-            }
+    sqlite3_stmt *st = sqlq_prepare(db, argv[2]);
+    bool ok = false;
+    if (st) {
+        int rc = sqlq_rows(st);
+        ok = rc == SQLITE_DONE;
+        if (!ok && rc != SQLQ_OUTPUT_FAILED)
+            fprintf(stderr, "sqlq: step failed: %s\n", sqlite3_errmsg(db));
+        int final = sqlite3_finalize(st);
+        if (ok && final != SQLITE_OK) {
+            fprintf(stderr, "sqlq: finalize failed: %s\n", sqlite3_errmsg(db));
+            ok = false;
         }
-        fputc('\n', stdout);
     }
-    int ok = (rc == SQLITE_DONE);
-    if (!ok)
-        fprintf(stderr, "sqlq: step failed: %s\n", sqlite3_errmsg(db));
-    sqlite3_finalize(st);
-    sqlite3_close(db);
+    sqlite3_close_v2(db);
     return finish_stdout(ok ? 0 : 1);
 }

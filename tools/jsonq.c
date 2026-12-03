@@ -19,6 +19,8 @@
  *
  * PATH: dotted keys and [index] from the document root. Leading '.' is
  * optional. Example: result.items[1].id
+ * Each '.' must join two segments and each ']' must end the path or precede
+ * '.' or '[': a. and [0]x are usage errors, not aliases of a and [0].
  *
  * get/raw print the value and exit 0. Missing path exits 1. Malformed
  * JSON or usage exits 2. unwrap prints result when the envelope is a
@@ -117,9 +119,9 @@ static bool path_denotes_root(const char *p)
 }
 
 /* Parses one "[index]" segment starting at '[', stores it in s and
- * advances the cursor past the ']' and any following '.'. Returns 0 on
- * success, 1 when no digit follows '[', 2 when ']' is missing, or -1
- * when parse_array_index_digits already reported the failure. */
+ * advances the cursor past the ']'. Returns 0 on success, 1 when no digit
+ * follows '[', 2 when ']' is missing, or -1 when
+ * parse_array_index_digits already reported the failure. */
 static int parse_index_segment(const char **cursor, path_seg *s)
 {
     const char *p = *cursor + 1;
@@ -130,19 +132,16 @@ static int parse_index_segment(const char **cursor, path_seg *s)
         return -1;
     if (*p != ']')
         return 2;
-    p++;
     s->kind = SEG_INDEX;
     s->index = idx;
     s->key_len = 0;
-    if (*p == '.')
-        p++;
-    *cursor = p;
+    *cursor = p + 1;
     return 0;
 }
 
-/* Parses one dotted key segment, stores it in s and advances the cursor
- * past the key and any following '.'. Returns 0 on success, or 1 when
- * the segment is empty or oversized. */
+/* Parses one key segment, stores it in s and advances the cursor to the
+ * '.' or '[' that ends it. Returns 0 on success, or 1 when the segment is
+ * empty or oversized. */
 static int parse_key_segment(const char **cursor, path_seg *s)
 {
     const char *p = *cursor;
@@ -157,12 +156,33 @@ static int parse_key_segment(const char **cursor, path_seg *s)
     s->key[n] = '\0';
     s->key_len = n;
     s->index = 0;
-    if (*p == '.')
-        p++;
     *cursor = p;
     return 0;
 }
 
+/* After a segment the path must end or continue with '['. A '.' must join
+ * two segments, so it refuses when nothing follows it. Returns 0 when the
+ * cursor is already at the next segment, -1 after reporting a refusal. */
+static int parse_separator(const char **cursor)
+{
+    const char *p = *cursor;
+    if (*p == '\0' || *p == '[')
+        return 0;
+    if (*p != '.') {
+        fputs("jsonq: expected '.' or '[' after ']'\n", stderr);
+        return -1;
+    }
+    if (!*++p) {
+        fputs("jsonq: path ends with '.'\n", stderr);
+        return -1;
+    }
+    *cursor = p;
+    return 0;
+}
+
+/* Parses PATH into g_segs. Leading '.' is optional; parse_separator rules
+ * on what joins two segments. Returns 0 on success, -1 after reporting a
+ * malformed path. */
 static int parse_path(const char *path)
 {
     const char *p = path;
@@ -177,39 +197,108 @@ static int parse_path(const char *path)
             return -1;
         }
         path_seg *s = &g_segs[g_nsegs];
-        if (*p == '[') {
-            int rc = parse_index_segment(&p, s);
-            if (rc == 1) {
-                fputs("jsonq: expected array index\n", stderr);
-                return -1;
-            }
-            if (rc == 2) {
-                fputs("jsonq: missing ]\n", stderr);
-                return -1;
-            }
-            if (rc < 0)
-                return -1;
-            g_nsegs++;
-            continue;
-        }
-        if (parse_key_segment(&p, s) != 0) {
-            fputs("jsonq: empty or oversized path segment\n", stderr);
+        int rc = 0;
+        if (*p == '[')
+            rc = parse_index_segment(&p, s);
+        else
+            rc = parse_key_segment(&p, s);
+        if (rc == 1) {
+            fputs(*p == '[' ? "jsonq: expected array index\n"
+                            : "jsonq: empty or oversized path segment\n",
+                  stderr);
             return -1;
         }
+        if (rc == 2) {
+            fputs("jsonq: missing ]\n", stderr);
+            return -1;
+        }
+        if (rc < 0)
+            return -1;
         g_nsegs++;
+        if (parse_separator(&p) != 0)
+            return -1;
     }
     return 0;
 }
 
-static bool decode_key(const char *text, const zjsonp_event *ev,
-                       char *out, size_t cap, size_t *len_out)
+enum { DECODE_REFUSED = -1, DECODE_EXHAUSTED = 0, DECODE_PIECE = 1 };
+
+/* Streaming decoder over one key or string payload. */
+typedef struct {
+    const char *text;
+    const zjsonp_event *ev;
+    size_t next;
+} decode_stream;
+
+/* Produces the next decoded piece in g_decode, at most DECODE_CAP bytes. A
+ * payload is never cut by the parser, but a piece of DECODE_CAP raw bytes
+ * can end inside an escape or a UTF-8 sequence: the decoder refuses such a
+ * piece and it is shortened until it ends on a scalar boundary, which every
+ * validated payload has. Returns DECODE_PIECE, DECODE_EXHAUSTED when the
+ * payload is spent, or DECODE_REFUSED when no boundary exists. */
+static int decode_next(decode_stream *s, size_t *len)
 {
-    size_t n = zjsonp_str_decode(text, ev, out, cap);
-    if (n == SIZE_MAX || n >= cap)
+    if (s->next == s->ev->len)
+        return DECODE_EXHAUSTED;
+    zjsonp_event piece = {.kind = s->ev->kind, .off = s->ev->off + s->next};
+    piece.len = s->ev->len - s->next;
+    if (piece.len > DECODE_CAP)
+        piece.len = DECODE_CAP;
+    size_t n;
+    while ((n = zjsonp_str_decode(s->text, &piece, g_decode, DECODE_CAP)) ==
+               SIZE_MAX &&
+           --piece.len > 0)
+        ;
+    if (n == SIZE_MAX)
+        return DECODE_REFUSED;
+    s->next += piece.len;
+    *len = n;
+    return DECODE_PIECE;
+}
+
+typedef bool decode_piece(void *ctx, const char *bytes, size_t len);
+
+/* Hands the decoded pieces of one payload to sink. Returns 0 when every
+ * piece was delivered, 1 when the sink refused one, 2 when the decoder
+ * refused a piece. */
+static int decode_each(const char *text, const zjsonp_event *ev,
+                       decode_piece *sink, void *ctx)
+{
+    decode_stream s = {text, ev, 0};
+    size_t n;
+    int piece;
+    while ((piece = decode_next(&s, &n)) == DECODE_PIECE)
+        if (!sink(ctx, g_decode, n))
+            return 1;
+    return piece == DECODE_EXHAUSTED ? 0 : 2;
+}
+
+static bool write_piece(void *ctx, const char *bytes, size_t len)
+{
+    (void)ctx;
+    return fwrite(bytes, 1, len, stdout) == len;
+}
+
+/* Byte-for-byte comparison of a decoded payload with want. */
+typedef struct {
+    const char *want;
+    size_t len, at;
+} text_compare;
+
+static bool compare_piece(void *ctx, const char *bytes, size_t len)
+{
+    text_compare *c = ctx;
+    if (len > c->len - c->at || memcmp(c->want + c->at, bytes, len) != 0)
         return false;
-    out[n] = '\0';
-    *len_out = n;
+    c->at += len;
     return true;
+}
+
+static bool line_safe_piece(void *ctx, const char *bytes, size_t len)
+{
+    (void)ctx;
+    return !memchr(bytes, '\0', len) && !memchr(bytes, '\r', len) &&
+           !memchr(bytes, '\n', len);
 }
 
 static bool selector_eq(const frame *fr, const path_seg *want)
@@ -265,35 +354,27 @@ static bool decoded_text_equals(const char *text, size_t length, const char *exp
     return length == strlen(expected) && memcmp(text, expected, length) == 0;
 }
 
-static int emit_scalar(const char *text, const zjsonp_event *ev, bool raw)
+static int emit_raw_range(const char *text, size_t start, size_t end)
 {
-    if (ev->kind == ZJRP_STR) {
-        if (raw) {
-            if (ev->off == 0)
-                return -1;
-            fwrite(text + ev->off - 1, 1, ev->len + 2, stdout);
-            fputc('\n', stdout);
-            return 0;
-        }
-        size_t n = zjsonp_str_decode(text, ev, g_decode, sizeof g_decode);
-        if (n == SIZE_MAX || n >= sizeof g_decode)
-            return -1;
-        fwrite(g_decode, 1, n, stdout);
-        fputc('\n', stdout);
-        return 0;
-    }
-    fwrite(text + ev->off, 1, ev->len, stdout);
+    if (end < start || end > JSONQ_MAX_INPUT)
+        return 2;
+    fwrite(text + start, 1, end - start, stdout);
     fputc('\n', stdout);
     return 0;
 }
 
-static int emit_raw_range(const char *text, size_t start, size_t end)
+/* Prints one scalar; raw prints a string with its quotes and escapes. A
+ * decoded string is streamed, so its size is bounded only by the input. */
+static int emit_scalar(const char *text, const zjsonp_event *ev, bool raw)
 {
-    if (end < start || end > JSONQ_MAX_INPUT)
-        return -1;
-    fwrite(text + start, 1, end - start, stdout);
+    if (ev->kind != ZJRP_STR)
+        return emit_raw_range(text, ev->off, ev->off + ev->len);
+    if (raw)
+        /* ev->off is the byte after the opening quote. */
+        return emit_raw_range(text, ev->off - 1, ev->off + ev->len + 1);
+    int rc = decode_each(text, ev, write_piece, NULL);
     fputc('\n', stdout);
-    return 0;
+    return rc == 0 ? 0 : 2;
 }
 
 static bool is_close_event(const zjsonp *p, const zjsonp_event *ev,
@@ -342,6 +423,34 @@ static int count_container(zjsonp *p, const zjsonp_event *open,
     }
 }
 
+/* Compares a decoded payload with cmp->want: 0 when equal, 1 when it
+ * differs, 2 when the decoder refuses. Every piece must be accepted and
+ * must consume the whole wanted text; either alone misjudges a value that
+ * is shorter than wanted, or a refused first piece of an empty want. */
+static int decoded_equals(const char *text, const zjsonp_event *ev,
+                          text_compare *cmp)
+{
+    cmp->at = 0;
+    int rc = decode_each(text, ev, compare_piece, cmp);
+    if (rc != 0) return rc == 2 ? 2 : 1;
+    return cmp->at == cmp->len ? 0 : 1;
+}
+
+/* Decodes one member key: lists it, or counts it when it equals cmp->want.
+ * Returns 2 when the decoder refuses the key. */
+static int member_key(const char *text, const zjsonp_event *ev,
+                      text_compare *cmp, size_t *matches)
+{
+    if (!cmp->want) {
+        if (decode_each(text, ev, write_piece, NULL) == 2) return 2;
+        fputc('\n', stdout);
+        return 0;
+    }
+    int rc = decoded_equals(text, ev, cmp);
+    *matches += rc == 0;
+    return rc == 2 ? 2 : 0;
+}
+
 /* List direct decoded keys, or count exact byte matches when wanted is set.
  * Nested containers are skipped whole; key delimiters never affect counting. */
 static int keys_container(zjsonp *p, const char *text,
@@ -350,7 +459,8 @@ static int keys_container(zjsonp *p, const char *text,
 {
     if (open->kind != ZJRP_OBJ_OPEN)
         return 1;
-    size_t matches = 0, wanted_len = wanted ? strlen(wanted) : 0;
+    size_t matches = 0;
+    text_compare cmp = {wanted, wanted ? strlen(wanted) : 0, 0};
     for (;;) {
         zjsonp_event ev;
         zjsonp_status st = zjsonp_next(p, &ev);
@@ -360,22 +470,12 @@ static int keys_container(zjsonp *p, const char *text,
             if (wanted) printf("%zu\n", matches);
             return 0;
         }
-        if (ev.kind == ZJRP_OBJ_OPEN || ev.kind == ZJRP_ARR_OPEN) {
-            if (skip_container(p, p->depth) != 0)
-                return 2;
-            continue;
-        }
         if (ev.kind == ZJRP_KEY) {
-            size_t kn = 0;
-            if (!decode_key(text, &ev, g_decode, sizeof g_decode, &kn))
+            if (member_key(text, &ev, &cmp, &matches) != 0)
                 return 2;
-            if (wanted) {
-                if (kn == wanted_len && memcmp(g_decode, wanted, kn) == 0)
-                    matches++;
-            } else {
-                fwrite(g_decode, 1, kn, stdout);
-                fputc('\n', stdout);
-            }
+        } else if ((ev.kind == ZJRP_OBJ_OPEN || ev.kind == ZJRP_ARR_OPEN) &&
+                   skip_container(p, p->depth) != 0) {
+            return 2;
         }
     }
 }
@@ -414,26 +514,20 @@ static int finish_matched_container(zjsonp *p, const char *text,
 static int scalar_equals(const char *text, const zjsonp_event *ev, const char *eq)
 {
     if (!eq) return 2;
-    if (ev->kind == ZJRP_STR) {
-        size_t n = zjsonp_str_decode(text, ev, g_decode, sizeof g_decode);
-        if (n == SIZE_MAX || n >= sizeof g_decode) return 2;
-        g_decode[n] = 0;
-        return decoded_text_equals(g_decode, n, eq) ? 0 : 1;
-    }
-    if (ev->len >= DECODE_CAP) return 2;
-    memcpy(g_decode, text + ev->off, ev->len);
-    g_decode[ev->len] = 0;
-    return strcmp(g_decode, eq) == 0 ? 0 : 1;
+    if (ev->kind != ZJRP_STR)
+        return decoded_text_equals(text + ev->off, ev->len, eq) ? 0 : 1;
+    text_compare cmp = {eq, strlen(eq), 0};
+    return decoded_equals(text, ev, &cmp);
 }
 
+/* Lines refuses CR, LF and NUL in the decoded string; the whole string is
+ * checked before any of it is written. */
 static int string_line(const char *text, const zjsonp_event *ev, bool emit)
 {
     if (ev->kind != ZJRP_STR) return 1;
-    size_t n = zjsonp_str_decode(text, ev, g_decode, sizeof g_decode);
-    if (n == SIZE_MAX || n >= sizeof g_decode) return 2;
-    if (memchr(g_decode, '\0', n) || memchr(g_decode, '\r', n) ||
-        memchr(g_decode, '\n', n)) return 2;
-    if (emit && (fwrite(g_decode, 1, n, stdout) != n || fputc('\n', stdout) == EOF))
+    if (decode_each(text, ev, line_safe_piece, NULL) != 0) return 2;
+    if (!emit) return 0;
+    if (decode_each(text, ev, write_piece, NULL) != 0 || fputc('\n', stdout) == EOF)
         return 2;
     return 0;
 }
@@ -509,8 +603,9 @@ static int handle_stack_event(const char *text, const zjsonp_event *ev,
         if (g_depth <= 0)
             return 2;
         frame *fr = &g_stack[g_depth - 1];
-        if (!decode_key(text, ev, fr->key, sizeof fr->key, &fr->key_len))
-            return 2;
+        /* A key too long for the frame is kept by length alone: no path
+         * segment can spell it, so it can never be selected. */
+        fr->key_len = zjsonp_str_decode(text, ev, fr->key, sizeof fr->key);
         fr->have_key = true;
         return 0;
     }
