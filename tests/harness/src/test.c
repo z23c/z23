@@ -1427,6 +1427,8 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_device_host_bridge(); }
     { extern int test_shake_wrap(void);
       *failures += test_shake_wrap(); }
+    { extern int test_shake_kdf(void);
+      *failures += test_shake_kdf(); }
     { extern int test_device_host_psk(void);
       *failures += test_device_host_psk(); }
     { extern int test_device_host_shell(void);
