@@ -1,7 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
  * SQLite-backed coins view over node.db `utxos`.
- *
  * AUTHORITY NOTE: node.db `utxos`
  * and the node_state 'coins_best_block' key are a PROJECTION (rebuildable
  * cache) of the canonical coins_kv store in progress.kv
@@ -10,18 +8,12 @@
  * recovery DECISIONS derive the coins-best fact via
  * reducer_frontier_derive_coins_best, never from here. The writes below
  * are projection maintenance.
- *
  * Implements coins_view_vtable so coins_view_cache can flush here.
  * No LevelDB needed at runtime — LevelDB is import-only.
  *
- * Raw-SQL opt-out (DEFENSIVE_CODING.md §1).  This file is the UTXO
- * persistence infrastructure — the very file §1 names as the
- * motivating "we need AR enforcement" example.  Every raw
- * sqlite3_step below is intentional: coins_view_sqlite does not own
- * a `struct node_db` handle (it borrows the sqlite3* directly) and
- * cannot use the AR_* helpers, which are model-side conveniences.
- * Every writer rc is observed and turned into a ROLLBACK on the
- * shared connection, which is what AR_STEP_DONE would do anyway. */
+ * Raw-SQL opt-out (DEFENSIVE_CODING.md §1): UTXO persistence infrastructure
+ * borrows sqlite3* without owning node_db, so model-side AR_* helpers cannot
+ * apply. Every writer rc is checked and triggers ROLLBACK on failure. */
 #define ZCL_AR_RAW_SQL
 
 #include <time.h>
@@ -36,9 +28,80 @@
 #include "util/ar_step_readonly.h"
 #include "util/db_txn_trace.h"
 #include "util/log_macros.h"
+#include "util/mem_pressure.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Pin handles throughout release-memory; removal drains callbacks before close. */
+static pthread_mutex_t g_coins_pressure_mutex = PTHREAD_MUTEX_INITIALIZER;
+static sqlite3 *g_coins_pressure_dbs[4];
+
+static unsigned coins_pressure_shrink(int level)
+{
+    if (level < MEM_HIGH)
+        return 0;
+    unsigned calls = 0;
+    pthread_mutex_lock(&g_coins_pressure_mutex);
+    for (size_t i = 0; i < 4; i++) {
+        if (g_coins_pressure_dbs[i]) {
+            sqlite3_db_release_memory(g_coins_pressure_dbs[i]);
+            calls++;
+        }
+    }
+    pthread_mutex_unlock(&g_coins_pressure_mutex);
+    return calls;
+}
+
+static void coins_pressure_sink_shrink(enum mem_pressure_level level, void *ctx)
+{
+    (void)ctx;
+    (void)coins_pressure_shrink(level);
+}
+
+static struct mem_pressure_sink g_coins_pressure_sink = {
+    .name = "coins_sqlite",
+    .shrink = coins_pressure_sink_shrink,
+};
+
+static void coins_pressure_add(struct coins_view_sqlite *cvs)
+{
+    if (!cvs->owns_db || !cvs->db || !sqlite3_db_mutex(cvs->db))
+        return;
+    /* The registry walks callbacks under its own mutex: never register
+     * while holding the handle mutex, which callbacks also acquire. */
+    if (!mem_pressure_register_sink(&g_coins_pressure_sink)) {
+        LOG_WARN("coins_view", "pressure sink registration failed");
+        return;
+    }
+    pthread_mutex_lock(&g_coins_pressure_mutex);
+    for (size_t i = 0; i < 4; i++) {
+        if (!g_coins_pressure_dbs[i]) {
+            g_coins_pressure_dbs[i] = cvs->db;
+            pthread_mutex_unlock(&g_coins_pressure_mutex);
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_coins_pressure_mutex);
+    LOG_WARN("coins_view", "pressure handle slots full; skipping connection");
+}
+
+static void coins_pressure_remove(sqlite3 *db)
+{
+    pthread_mutex_lock(&g_coins_pressure_mutex);
+    for (size_t i = 0; i < 4; i++) {
+        if (g_coins_pressure_dbs[i] == db)
+            g_coins_pressure_dbs[i] = NULL;
+    }
+    pthread_mutex_unlock(&g_coins_pressure_mutex);
+}
+
+#if defined(ZCL_TESTING)
+unsigned coins_view_sqlite_pressure_shrink_for_testing(int level)
+{
+    return coins_pressure_shrink(level);
+}
+#endif
 
 /* ── vtable implementations ────────────────────────────────────── */
 
@@ -354,39 +417,13 @@ rollback:
     return -1;
 }
 
-/* Legacy-datadir-only reconciliation rung; unreachable on canonical datadirs,
- * where the derived gate in check_tip_consistency already passes
- * (coins_applied_height present => PASS, no reconcile).
- *
- * Boot-time commitment-validated reconciliation of a STALE coins_best_block
- * anchor reset far below the real applied UTXO frontier (e.g. anchor resolves
- * to height 200 while `utxos` holds millions of rows). The strict
- * tip-consistency check below
- * correctly refuses a blind fast-forward; this routine is the ONLY sanctioned
- * way to heal it, and it heals ONLY under cryptographic proof.
- *
- * Why a blind "advance the anchor to the highest cursor" heal is UNSAFE (and
- * is deliberately NOT done here):
- *   - The tip cursors (cec.utxo_max_height, sync_projection_tip_height,
- *     blocks-table status>=3 tip) are NOT independent witnesses: each is a
- *     copy of the same optimistic `new_tip->nHeight` promotion stamp, so a
- *     single bad promotion forges a "quorum".
- *   - MAX(utxos.height) is an output's CREATION height; a torn flush that
- *     dropped SPENDS (lazy/batched coins flush) does not move the max, so a
- *     double-spendable set looks fine by row counts.
- *   - height->hash via `blocks WHERE height=H AND status>=3` can name a losing
- *     orphan sibling after a mid-reorg crash.
- * The only check that survives all three is a content-bearing, height-stamped
- * commitment recompute-match: recompute the canonical SHA3 UTXO commitment
- * over the live `utxos` table and require an exact hash+count match against a
- * previously-stored trusted commitment. A dropped spend changes the hash; a
- * partial future block changes the count or hash.
- *
- * Returns true (anchor healed, caller may continue boot) ONLY when that proof
- * holds. Returns false in every other case (no stored commitment, height not
- * usable, rows above the committed height, recompute mismatch, or anchor hash
- * unresolvable), so the caller keeps the strict FATAL — the gate is never
- * weakened. Never trusts a cursor; never deletes UTXOs. */
+/* Legacy-only stale-anchor reconciliation; canonical datadirs pass the derived
+ * coins_applied_height gate without entering this rung. Healing requires a
+ * trusted, height-stamped SHA3 commitment matching the entire live UTXO set.
+ * Tip cursors share one promotion stamp and are not independent witnesses;
+ * MAX(height) misses dropped spends, and blocks/status may name an orphan.
+ * Missing or unusable commitment, above-height rows, hash/count mismatch or
+ * unresolved anchor all preserve FATAL. Never trusts cursors or deletes UTXOs. */
 /* 0 and *rows_above set from the count (left unchanged when the step yields
  * no row).
  * -1 when the count statement cannot be prepared. */
@@ -540,28 +577,11 @@ static bool coins_reconcile_stale_anchor(sqlite3 *db,
     return true;
 }
 
-/* Boot-time integrity check: the UTXO set (`utxos` table) must not be
- * strictly ahead of the coins-flush anchor (`coins_best_block`).  This
- * guards against the class of crash-mid-flush corruption where UTXOs
- * landed but the tip pointer didn't — a silent heal here would
- * de-sync the node from consensus and potentially double-spend on
- * restart.
- *
- * Returns true on OK (consistent OR successfully auto-rewound), false
- * on unrecoverable mismatch; the caller must halt on false.
- *
- * Semantics:
- *   (a) no UTXOs, no tip                 → fresh/clean
- *   (b) UTXOs present, no tip            → MISMATCH (orphan UTXOs)
- *   (c) tip set, no UTXOs                → benign (post-wipe anchor)
- *   (d) tip hash not yet in blocks table → soft WARN (block index lag)
- *   (e) max_utxo_height == tip_height+1
- *       AND count(height > tip_height) <= COINS_AUTO_REWIND_MAX_ROWS
- *                                        → AUTO-REWIND + OK
- *   (f) max_utxo_height > tip_height+1
- *       OR count exceeds the auto-rewind guard
- *                                        → MISMATCH (UTXOs ahead)
- */
+/* Boot integrity: UTXOs ahead of coins_best_block can expose a torn flush
+ * and double spends. Fresh/anchor-only DBs pass; orphan UTXOs fail; an
+ * unresolved block hash warns. Only one-block, bounded-row overshoot may
+ * auto-rewind. Larger mismatches fail unless commitment-proven reconciliation
+ * succeeds. The caller must halt on false. */
 static bool coins_tip_db_is_proven_authority(int32_t *applied)
 {
     sqlite3 *pdb = progress_store_db();
@@ -856,55 +876,42 @@ static int coins_view_sqlite_prepare_statements(struct coins_view_sqlite *cvs)
     return SQLITE_OK;
 }
 
-bool coins_view_sqlite_open(struct coins_view_sqlite *cvs, sqlite3 *db)
+static bool coins_sqlite_configure_dedicated(sqlite3 *db)
 {
-    if (!db)
-        LOG_FAIL("coins_view", "open: db handle is NULL");
-    memset(cvs, 0, sizeof(*cvs));
-    cvs->view.vtable = &cvs_vtable;
-    cvs->view.impl = cvs;
-    pthread_mutex_init(&cvs->mutex, NULL);
+    int rc = sqlite3_exec(db,
+        "PRAGMA journal_mode=WAL;"
+        "PRAGMA synchronous=NORMAL;"
+        "PRAGMA temp_store=MEMORY;"
+        "PRAGMA foreign_keys=ON;"
+        "PRAGMA cache_size=-4096;"
+        "PRAGMA mmap_size=0;",
+        NULL, NULL, NULL);
+    if (rc == SQLITE_OK)
+        rc = sqlite3_busy_timeout(db, 30000);
+    if (rc != SQLITE_OK) {
+        LOG_WARN("coins_view", "dedicated configuration failed: %s",
+                 sqlite3_errmsg(db));
+        return false;
+    }
+    return true;
+}
 
-    /* prefer a dedicated sqlite3 handle on the same file.
-     *
-     * SAVEPOINT on the SHARED handle returns SQLITE_BUSY
-     * ("cannot open savepoint - SQL statements in progress")
-     * whenever any other subsystem's writer VDBE has
-     * `nVdbeWrite>0`.  The busy handler is NOT invoked for that
-     * guard — the flush bails immediately, the DIRTY+pruned
-     * tombstone is retained in RAM but never reaches disk, and
-     * the next cache eviction re-reads the stale row → BIP30
-     * trip loop.
-     *
-     * A dedicated handle puts BEGIN IMMEDIATE on a separate
-     * `nVdbeWrite` counter.  Cross-connection WAL writer
-     * contention is still possible, but that shape IS handled by
-     * sqlite3_busy_timeout — unlike the same-connection
-     * SAVEPOINT guard.  Cost: one extra SQLite page cache (~MB).
-     *
-     * Fallback: if the input handle has no backing file
-     * (`:memory:` — used only by a handful of unit tests that
-     * open a throwaway DB), share the handle with SAVEPOINT
-     * nesting.  Production always hits the dedicated-connection
-     * path. */
+static void coins_sqlite_select_connection(struct coins_view_sqlite *cvs,
+                                           sqlite3 *db)
+{
+    /* Dedicated BEGIN IMMEDIATE avoids the shared handle's nVdbeWrite
+     * SAVEPOINT guard, which bypasses the busy handler and can retain dirty
+     * tombstones until stale rows reappear as BIP30 failures. Cross-handle
+     * WAL contention does honor busy_timeout. In-memory DBs and failed
+     * dedicated opens retain shared-handle SAVEPOINT nesting. */
     const char *fname = sqlite3_db_filename(db, "main");
     bool opened_dedicated = false;
     if (fname && fname[0] != '\0') {
         sqlite3 *cdb = NULL;
-        int rc = sqlite3_open(fname, &cdb);
-        if (rc == SQLITE_OK && cdb) {
-            /* Mirror node_db's pragmas so the dedicated handle
-             * has matching journal / sync / busy behavior. */
-            sqlite3_exec(cdb,
-                "PRAGMA journal_mode=WAL;"
-                "PRAGMA synchronous=NORMAL;"
-                "PRAGMA temp_store=MEMORY;"
-                "PRAGMA foreign_keys=ON",
-                NULL, NULL, NULL);
-            /* 30s matches the flush-time timeout we bump below;
-             * long enough for node_db's normal writes to commit
-             * even under heavy IBD pressure. */
-            sqlite3_busy_timeout(cdb, 30000);
+        int rc = sqlite3_open_v2(fname, &cdb,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+            NULL);
+        if (rc == SQLITE_OK && cdb && coins_sqlite_configure_dedicated(cdb)) {
             cvs->db = cdb;
             cvs->owns_db = true;
             opened_dedicated = true;
@@ -926,6 +933,17 @@ bool coins_view_sqlite_open(struct coins_view_sqlite *cvs, sqlite3 *db)
         cvs->owns_db = false;
         printf("coins_view_sqlite: using shared connection (SAVEPOINT mode)\n");
     }
+}
+
+bool coins_view_sqlite_open(struct coins_view_sqlite *cvs, sqlite3 *db)
+{
+    if (!db)
+        LOG_FAIL("coins_view", "open: db handle is NULL");
+    memset(cvs, 0, sizeof(*cvs));
+    cvs->view.vtable = &cvs_vtable;
+    cvs->view.impl = cvs;
+    pthread_mutex_init(&cvs->mutex, NULL);
+    coins_sqlite_select_connection(cvs, db);
 
     /* Cap WAL size to 100MB to prevent unbounded growth.
      * A 6GB WAL was observed when flush failures accumulated.
@@ -945,6 +963,7 @@ bool coins_view_sqlite_open(struct coins_view_sqlite *cvs, sqlite3 *db)
         return false;
     }
 
+    coins_pressure_add(cvs);
     return true;
 
 fail:
@@ -954,9 +973,8 @@ fail:
     return false;
 }
 
-void coins_view_sqlite_close(struct coins_view_sqlite *cvs)
+static void coins_sqlite_finalize_statements(struct coins_view_sqlite *cvs)
 {
-    pthread_mutex_lock(&cvs->mutex);
     if (cvs->stmt_get)        { sqlite3_finalize(cvs->stmt_get);        cvs->stmt_get = NULL; }
     if (cvs->stmt_have)       { sqlite3_finalize(cvs->stmt_have);       cvs->stmt_have = NULL; }
     if (cvs->stmt_insert)     { sqlite3_finalize(cvs->stmt_insert);     cvs->stmt_insert = NULL; }
@@ -965,6 +983,13 @@ void coins_view_sqlite_close(struct coins_view_sqlite *cvs)
     if (cvs->stmt_best_set)   { sqlite3_finalize(cvs->stmt_best_set);   cvs->stmt_best_set = NULL; }
     if (cvs->stmt_commit_get) { sqlite3_finalize(cvs->stmt_commit_get); cvs->stmt_commit_get = NULL; }
     if (cvs->stmt_commit_set) { sqlite3_finalize(cvs->stmt_commit_set); cvs->stmt_commit_set = NULL; }
+}
+
+void coins_view_sqlite_close(struct coins_view_sqlite *cvs)
+{
+    coins_pressure_remove(cvs->db);
+    pthread_mutex_lock(&cvs->mutex);
+    coins_sqlite_finalize_statements(cvs);
     if (cvs->owns_db && cvs->db) {
         zcl_db_txn_trace_unregister(cvs->db);
         sqlite3_close(cvs->db);

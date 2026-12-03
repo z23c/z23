@@ -17,9 +17,11 @@
 #include "test/test_core.h"
 #include "storage/coins_view_sqlite.h"
 #include "models/database.h"
+#include "util/mem_pressure.h"
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -609,6 +611,103 @@ static int t_commitment_blob_lifetime(void)
 }
 
 
+static bool cva_pragma_is(sqlite3 *db, const char *sql, int expected)
+{
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
+    if (ok)
+        ok = sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_int(stmt, 0) == expected;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+static int cva_cache_bytes(sqlite3 *db)
+{
+    int current = -1, peak = 0;
+    if (sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_USED, &current, &peak, 0) != SQLITE_OK)
+        return -1;
+    return current;
+}
+
+/* Populate clean, persisted pages, then read them through the dedicated cache.
+ * A completed statement leaves no pinned cursor pages. */
+static bool cva_warm_cache(sqlite3 *db)
+{
+    return sqlite3_exec(db,
+        "CREATE TABLE IF NOT EXISTS pressure_pages(payload BLOB);"
+        "INSERT INTO pressure_pages WITH RECURSIVE n(x) AS "
+        "(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<256) "
+        "SELECT zeroblob(4096) FROM n;"
+        "PRAGMA wal_checkpoint(TRUNCATE);"
+        "SELECT sum(length(payload)) FROM pressure_pages;",
+        NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static bool cva_pressure_release(sqlite3 *db, int level, unsigned calls)
+{
+    if (!cva_warm_cache(db)) return false;
+    int before = cva_cache_bytes(db);
+    unsigned observed = coins_view_sqlite_pressure_shrink_for_testing(level);
+    int after = cva_cache_bytes(db);
+    return observed == calls && after >= 0 && after < before;
+}
+
+static bool cva_pressure_caps(sqlite3 *db)
+{
+    return sqlite3_db_mutex(db) &&
+        cva_pragma_is(db, "PRAGMA cache_size", -4096) &&
+        cva_pragma_is(db, "PRAGMA mmap_size", 0) &&
+        coins_view_sqlite_pressure_shrink_for_testing(MEM_ELEVATED) == 0;
+}
+
+static bool cva_pressure_instances(sqlite3 *db)
+{
+    struct coins_view_sqlite first = {0}, second = {0};
+    bool opened_first = false, opened_second = false;
+    bool ok = opened_first = coins_view_sqlite_open(&first, db);
+    if (ok) ok = opened_second = coins_view_sqlite_open(&second, db);
+    if (ok) ok = first.owns_db && cva_pressure_caps(first.db);
+    if (ok) ok = cva_pressure_release(first.db, MEM_HIGH, 2);
+    if (opened_first) coins_view_sqlite_close(&first);
+    if (ok) ok = cva_pressure_release(second.db, MEM_CRITICAL, 1);
+    if (opened_second) coins_view_sqlite_close(&second);
+    if (ok) ok = coins_view_sqlite_pressure_shrink_for_testing(MEM_CRITICAL) == 0;
+    return ok;
+}
+
+static int t_pressure_lifecycle(void)
+{
+    sqlite3 *db = NULL;
+    char path[1024];
+    int fd = test_mkstemp(path, sizeof(path), "s204-pressure");
+    if (fd < 0) return 1;
+    close(fd);
+    bool ok = build_min_db(&db, path);
+    if (ok) ok = cva_pressure_instances(db);
+    sqlite3_close(db);
+    (void)unlink(path);
+    printf("cva: dedicated caps, real cache release, multiple handles and close drain: %s\n",
+           ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int t_pressure_shared_ignored(void)
+{
+    sqlite3 *db = NULL;
+    struct coins_view_sqlite cvs = {0};
+    bool opened = false;
+    bool ok = build_min_db(&db, ":memory:");
+    if (ok) ok = sqlite3_exec(db, "PRAGMA cache_size=-1234", NULL, NULL, NULL) == SQLITE_OK;
+    if (ok) ok = opened = coins_view_sqlite_open(&cvs, db);
+    if (ok) ok = !cvs.owns_db &&
+        coins_view_sqlite_pressure_shrink_for_testing(MEM_HIGH) == 0;
+    if (opened) coins_view_sqlite_close(&cvs);
+    if (ok) ok = cva_pragma_is(db, "PRAGMA cache_size", -1234);
+    sqlite3_close(db);
+    printf("cva: shared in-memory handle excluded and remains open: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int test_coins_view_atomicity(void);
 
 int test_coins_view_atomicity(void)
@@ -617,6 +716,8 @@ int test_coins_view_atomicity(void)
     int failures = 0;
     mkdir_p("./test-tmp");
     failures += t_commitment_blob_lifetime();
+    failures += t_pressure_lifecycle();
+    failures += t_pressure_shared_ignored();
     failures += t_fresh_db_opens();
     failures += t_utxos_without_tip_rejected();
     failures += t_matching_tip_accepted();

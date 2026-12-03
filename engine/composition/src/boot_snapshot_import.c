@@ -835,15 +835,20 @@ static bool snapshot_import_checkpoint_mismatch(struct node_db *ndb,
     return true;
 }
 
-static const char *snapshot_import_open_reason(sqlite3 *src)
+static bool snapshot_import_open_source(const char *path, sqlite3 **out)
 {
-    return src ? sqlite3_errmsg(src) : "n/a";
-}
-
-static void snapshot_import_close_if_open(sqlite3 *src)
-{
-    if (src)
-        sqlite3_close(src);
+    sqlite3 *src = NULL;
+    if (sqlite3_open_v2(path, &src, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_exec(src, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;",
+                     NULL, NULL, NULL) == SQLITE_OK) {
+        *out = src;
+        return true;
+    }
+    /* SQLite's error string belongs to the handle: log before closing it. */
+    LOG_ERROR("boot_snapshot_import", "open/cap ro %s: %s", path,
+              src ? sqlite3_errmsg(src) : "n/a");
+    if (src) sqlite3_close(src);
+    return false;
 }
 
 /* True when the installed set is rejected at the checkpoint; the caller logs.
@@ -927,11 +932,8 @@ static void snapshot_import_complete_and_publish(struct node_db *ndb,
                                         out_best_hash, best_hash);
 }
 
-bool boot_import_snapshot_db(struct node_db *ndb,
-                              const char *snapshot_path,
-                              int64_t *out_utxo_count,
-                              int64_t *out_snap_height,
-                              uint8_t out_best_hash[32])
+static bool snapshot_import_source_eligible(struct node_db *ndb,
+                                            const char *snapshot_path)
 {
     if (!snapshot_import_args_ok(ndb, snapshot_path))
         LOG_FAIL("boot_snapshot_import", "null inputs");
@@ -946,15 +948,20 @@ bool boot_import_snapshot_db(struct node_db *ndb,
         LOG_FAIL("boot_snapshot_import",
                  "snapshot too small (%lld bytes) — likely truncated",
                  (long long)st.st_size);
+    return true;
+}
 
+bool boot_import_snapshot_db(struct node_db *ndb,
+                              const char *snapshot_path,
+                              int64_t *out_utxo_count,
+                              int64_t *out_snap_height,
+                              uint8_t out_best_hash[32])
+{
+    if (!snapshot_import_source_eligible(ndb, snapshot_path))
+        return false;
     sqlite3 *src = NULL;
-    if (sqlite3_open_v2(snapshot_path, &src,
-                        SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-        const char *m = snapshot_import_open_reason(src);
-        snapshot_import_close_if_open(src);
-        LOG_FAIL("boot_snapshot_import", "open ro %s: %s",
-                 snapshot_path, m);
-    }
+    if (!snapshot_import_open_source(snapshot_path, &src))
+        return false;
 
     bool integrity_ok = snapshot_import_src_integrity_ok(src);
     if (!integrity_ok) {

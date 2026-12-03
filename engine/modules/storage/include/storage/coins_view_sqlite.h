@@ -70,6 +70,9 @@ bool coins_view_sqlite_read_commitment(struct coins_view_sqlite *cvs,
 int coins_rewind_above_tip(sqlite3 *db, int64_t tip_height, int64_t max_rows);
 
 #if defined(ZCL_TESTING)
+/* Drive the production pressure walk; returns dedicated DB calls made. */
+unsigned coins_view_sqlite_pressure_shrink_for_testing(int level);
+
 /* How many times the utxos MAX/COUNT scan has run since the last reset.
  * Absent from production builds. */
 void coins_view_sqlite_test_reset_utxo_max_count_runs(void);

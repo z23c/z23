@@ -580,7 +580,9 @@ cdb_migrate_read_source(const char *ppath,
     sqlite3 *src = NULL;
     if (sqlite3_open_v2(ppath, &src,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
-                        NULL) != SQLITE_OK) {
+                        NULL) != SQLITE_OK ||
+        sqlite3_exec(src, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
         cdb_set_err(errbuf, errcap, "consensus_db: open source %s failed: %s",
                     ppath, src ? sqlite3_errmsg(src) : "(open)");
         if (src) sqlite3_close(src);
@@ -703,7 +705,9 @@ static bool cdb_migrate_build_tmp(const char *tpath, const char *ppath,
     if (sqlite3_open_v2(tpath, &dst,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
                             SQLITE_OPEN_FULLMUTEX,
-                        NULL) != SQLITE_OK) {
+                        NULL) != SQLITE_OK ||
+        sqlite3_exec(dst, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
         cdb_set_err(errbuf, errcap, "consensus_db: create %s failed: %s", tpath,
                     dst ? sqlite3_errmsg(dst) : "(open)");
         if (dst) sqlite3_close(dst);
@@ -788,7 +792,9 @@ static bool cdb_drop_open(const char *ppath, sqlite3 **pdb_out, char *errbuf,
 #endif
     if (sqlite3_open_v2(ppath, &pdb,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
-                        NULL) != SQLITE_OK) {
+                        NULL) != SQLITE_OK ||
+        sqlite3_exec(pdb, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;",
+                     NULL, NULL, NULL) != SQLITE_OK) {
         cdb_set_err(errbuf, errcap, "consensus_db: drop open %s failed: %s",
                     ppath, pdb ? sqlite3_errmsg(pdb) : "(open)");
         if (pdb) sqlite3_close(pdb);
