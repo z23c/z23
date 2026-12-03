@@ -10,6 +10,7 @@
 #include "slhdsa/slhdsa.h"
 #include "slhdsa/slhdsa_kat.h"
 #include "base/hex.h"
+#include "sha3/sha3.h"
 #include "../src/slhdsa_internal.h"
 
 #include <stdio.h>
@@ -294,6 +295,33 @@ static uint8_t g_pk[ZCL_SLHDSA_MAX_PUBLIC_KEY_SIZE],
     g_sk[ZCL_SLHDSA_MAX_SECRET_KEY_SIZE], g_sig[SLHT_MAX_SIG],
     g_bad[SLHT_MAX_SIG];
 
+/* NIST ACVP sigGen external deterministic group 29, case 258. The digest
+ * covers all 29792 signature bytes in the pinned sigGen file in slhdsa_vectors.h. */
+static int check_siggen_256s(void)
+{
+    static const char sk_hex[] =
+        "6705B2CAB38FA544B712861C1AA4877F960F50BBE0E7D8567D3EC441B978EEFF"
+        "A4B28B349C75C1DB79782021FFF609ACCABBE05D4B34D4FF6997E509A0AF0DB5"
+        "7434FB6F47C43595944506BBC106C5E96459C751471A3BEF9A8C6FA1AE2B80D21A"
+        "66AFFE7B401EDB089F7268A5CFF4708FD754CA6FEF8CC0FCB2CF9AEA343826";
+    static const char ctx_hex[] =
+        "39887B56A6A94E3AEB4C2D9576AF85A222CB5E730EDBAE73E4AC025D6C393B9F08";
+    static const char digest_hex[] =
+        "5fed6430e68c972e2389d8f72032207e44a74ff505011b227f678eb06da75442";
+    const uint8_t message[] = {0xd9};
+    uint8_t sk[ZCL_SLHDSA_SHAKE_256S_SECRET_KEY_SIZE], ctx[33];
+    uint8_t expected[SHA3_256_OUTPUT_SIZE], digest[SHA3_256_OUTPUT_SIZE];
+    size_t signature_size = ZCL_SLHDSA_SHAKE_256S_SIGNATURE_SIZE;
+    CHECK(zcl_hex_decode(sk_hex, sk, sizeof(sk)));
+    CHECK(zcl_hex_decode(ctx_hex, ctx, sizeof(ctx)));
+    CHECK(zcl_hex_decode(digest_hex, expected, sizeof(expected)));
+    CHECK(zcl_slhdsa_sign_deterministic(ZCL_SLHDSA_SHAKE_256S, sk, sizeof(sk),
+          message, sizeof(message), ctx, sizeof(ctx), g_sig, signature_size) == ZCL_SLHDSA_OK);
+    zcl_sha3_256(g_sig, signature_size, digest);
+    CHECK(memcmp(digest, expected, sizeof(digest)) == 0);
+    return 0;
+}
+
 static const char *param_label(enum zcl_slhdsa_param param)
 {
     if (param == ZCL_SLHDSA_SHAKE_128S)
@@ -449,7 +477,7 @@ int main(void)
           ZCL_SLHDSA_SHAKE_256S_SECRET_KEY_SIZE);
     CHECK(zcl_slhdsa_signature_size(ZCL_SLHDSA_SHAKE_256S) ==
           ZCL_SLHDSA_SHAKE_256S_SIGNATURE_SIZE);
-    if (check_vectors() || check_keygen_256s() ||
+    if (check_vectors() || check_keygen_256s() || check_siggen_256s() ||
         check_param(ZCL_SLHDSA_SHAKE_128S) ||
         check_param(ZCL_SLHDSA_SHAKE_192S) ||
         check_param(ZCL_SLHDSA_SHAKE_256S))
