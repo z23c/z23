@@ -152,7 +152,9 @@ struct vcs_world_epoch *vcs_world_epoch_create(const struct vcs_zcode_hotswap_wo
 }
 bool vcs_world_epoch_destroy(struct vcs_world_epoch *e)
 {
-    if (!e) return false; zcl_mutex_lock(&e->mutex);
+    if (!e)
+        return false;
+    zcl_mutex_lock(&e->mutex);
     for (size_t i = 0; i < SLOT_COUNT; ++i) if (e->slots[i].readers) {
         zcl_mutex_unlock(&e->mutex); return false;
     }
@@ -160,14 +162,18 @@ bool vcs_world_epoch_destroy(struct vcs_world_epoch *e)
 }
 const struct vcs_world_snapshot *vcs_world_epoch_acquire(struct vcs_world_epoch *e)
 {
-    if (!e) return NULL; zcl_mutex_lock(&e->mutex);
+    if (!e)
+        return NULL;
+    zcl_mutex_lock(&e->mutex);
     struct vcs_world_snapshot *s = atomic_load_explicit(&e->active, memory_order_acquire);
     if (atomic_load(&s->readers) == UINT_MAX) { zcl_mutex_unlock(&e->mutex); return NULL; }
     atomic_fetch_add(&s->readers, 1); zcl_mutex_unlock(&e->mutex); return s;
 }
 void vcs_world_epoch_release(struct vcs_world_epoch *e, const struct vcs_world_snapshot *s)
 {
-    if (!e || !s) return; zcl_mutex_lock(&e->mutex);
+    if (!e || !s)
+        return;
+    zcl_mutex_lock(&e->mutex);
     for (size_t i = 0; i < SLOT_COUNT; ++i) if (s == &e->slots[i] && e->slots[i].readers) {
         --e->slots[i].readers; break;
     }
@@ -322,8 +328,14 @@ bool vcs_world_snapshot_page(const struct vcs_world_snapshot *s, size_t page,
 }
 void vcs_world_snapshot_roots(const struct vcs_world_snapshot *s, uint8_t state[32], uint8_t tuple[32], uint64_t *publication)
 {
-    if (!s) return; if (state) memcpy(state, s->state, 32);
-    if (tuple) memcpy(tuple, s->tuple, 32); if (publication) *publication = s->publication;
+    if (!s)
+        return;
+    if (state)
+        memcpy(state, s->state, 32);
+    if (tuple)
+        memcpy(tuple, s->tuple, 32);
+    if (publication)
+        *publication = s->publication;
 }
 bool vcs_world_epoch_pointer_lock_free(struct vcs_world_epoch *e)
 {
