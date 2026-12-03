@@ -1805,6 +1805,36 @@ static int test_mail_exact_nul(void)
     return failures;
 }
 
+static int test_mail_max_seq_boundaries(void)
+{
+    int failures = 0;
+    TEST("mail: max sequence ignores NUL, oversized and unfinished rows") {
+        dvx_isolate("max_seq_boundaries");
+        dvx_import_stream("inbox.a", "");
+        char dir[1024], path[1200]; dvx_maildir(dir, sizeof(dir));
+        (void)snprintf(path, sizeof(path), "%s/inbox.a.jsonl", dir);
+        FILE *f = fopen(path, "wb"); ASSERT(f != NULL);
+        const char valid[] = "{\"seq\":42,\"ts\":\"t\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"x\",\"ref\":\"a\"}\n";
+        const char next[] = "{\"seq\":43,\"ts\":\"t\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"y\",\"ref\":\"b\"}\n";
+        const char edge[] = "{\"seq\":44,\"ts\":\"t\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"z\",\"ref\":\"c\"}";
+        const char nul[] = "{\"seq\":999,\"ts\":\"t\",\"from\":\"a\",\"to\":\"b\",\"kind\":\"note\",\"body\":\"x\",\"ref\":\"a\"}\0\n";
+        bool ok = fwrite(valid, 1, sizeof(valid)-1, f) == sizeof(valid)-1 &&
+                  fwrite(nul, 1, sizeof(nul)-1, f) == sizeof(nul)-1;
+        for (size_t i = 0; ok && i < 10000; ++i) ok = fputc('x', f) != EOF;
+        ok = ok && fputc('\n', f) != EOF && fwrite(next, 1, sizeof(next)-1, f) == sizeof(next)-1 &&
+             fwrite(edge, 1, sizeof(edge)-1, f) == sizeof(edge)-1;
+        for (size_t i = sizeof(edge)-1; ok && i < 8190; ++i) ok = fputc(' ', f) != EOF;
+        ok = ok && fputc('\n', f) != EOF && fputs("{\"seq\":10000", f) >= 0;
+        ok = fclose(f) == 0 && ok; ASSERT(ok);
+        struct dvx_call p; dvx_pull(&p, 0, NULL, NULL);
+        ASSERT(dvx_run(&p) && dvx_ok(&p));
+        ASSERT_EQ(dvx_int(&p, "cursor"), 44);
+        ASSERT_EQ(dvx_int(&p, "count"), 3);
+        dvx_end(&p); dvx_restore(); PASS();
+    } _test_next:;
+    dvx_restore(); return failures;
+}
+
 static int test_mail_nul_line_reader(void)
 {
     int failures = 0;
@@ -3009,6 +3039,7 @@ static int test_mail_read_side_checks(void)
     failures += test_mail_exact_maximum();
     failures += test_mail_exact_malformed();
     failures += test_mail_exact_nul();
+    failures += test_mail_max_seq_boundaries();
     failures += test_mail_nul_line_reader();
     failures += test_mail_partial_sources();
     failures += test_mail_prefix_cursor();

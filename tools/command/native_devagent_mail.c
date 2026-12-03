@@ -2147,6 +2147,60 @@ static int dvm_max_seq_position(FILE *f, const struct dvm_stream *s,
     return 1;
 }
 
+struct dvm_scan_buffer {
+    unsigned char bytes[8192];
+    size_t at;
+    size_t end;
+};
+
+/* Count and assemble a row from bounded blocks. */
+static enum dvm_line_kind dvm_scan_line(FILE *f, struct dvm_scan_buffer *in,
+                                        char *buf, size_t cap, uint64_t *consumed)
+{
+    size_t n = 0;
+    bool invalid = false;
+    *consumed = 0;
+    for (;;) {
+        if (in->at == in->end) {
+            in->at = 0;
+            in->end = fread(in->bytes, 1, sizeof(in->bytes), f);
+            if (!in->end) break;
+        }
+        const unsigned char *p = in->bytes + in->at;
+        size_t available = in->end - in->at;
+        const unsigned char *nl = memchr(p, '\n', available);
+        size_t span = nl ? (size_t)(nl - p) + 1 : available;
+        if (span > UINT64_MAX - *consumed) return DVM_LINE_PARTIAL;
+        *consumed += span;
+        size_t take = span < cap - 1 - n ? span : cap - 1 - n;
+        memcpy(buf + n, p, take);
+        n += take;
+        if (take != span || memchr(p, 0, span)) invalid = true;
+        in->at += span;
+        if (nl) { buf[n] = 0; return invalid ? DVM_LINE_LONG : DVM_LINE_OK; }
+    }
+    buf[n] = 0;
+    /* fgets reports an error before filling its buffer as EOF; after a
+     * full buffer the existing drain path reports a partial final row. */
+    if (ferror(f) && *consumed < cap - 1) return DVM_LINE_EOF;
+    return *consumed ? DVM_LINE_PARTIAL : DVM_LINE_EOF;
+}
+
+static void dvm_max_seq_legacy(FILE *f, const struct dvm_stream *s,
+                               struct dvm_pull_state *ps)
+{
+    for (;;) {
+        long long start = (long long)ftell(f);
+        enum dvm_line_kind k = dvm_read_line(f, ps->line, sizeof(ps->line));
+        long long end = (long long)ftell(f);
+        if (start >= 0 && end >= start) dvm_count_scan(start, end, s->off);
+        if (k == DVM_LINE_EOF || k == DVM_LINE_PARTIAL) break;
+        long long seq = -1;
+        if (k == DVM_LINE_OK && dvm_line_int_pat(ps->line, "\"seq\":", 6u, &seq) &&
+            seq > ps->cursor && dvm_row_valid_after_seq(ps->line)) ps->cursor = seq;
+    }
+}
+
 /* The largest seq in one stream. A token that already carries seq.max reads
  * only the suffix after the resume offset; the first page still reads all. */
 static void dvm_stream_max_seq(const struct dvm_stream *s,
@@ -2164,12 +2218,24 @@ static void dvm_stream_max_seq(const struct dvm_stream *s,
         (void)fclose(f);
         return;
     }
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        dvm_max_seq_legacy(f, s, ps);
+        (void)fclose(f);
+        return;
+    }
+    struct dvm_scan_buffer in = {0};
+    long long pos = ps->have_seen_max && s->off > 0 ? s->off : 0;
     for (;;) {
-        long long start = (long long)ftell(f);
-        enum dvm_line_kind k = dvm_read_line(f, ps->line, sizeof(ps->line));
-        long long end = (long long)ftell(f);
-        if (start >= 0 && end >= start)
-            dvm_count_scan(start, end, s->off);
+        uint64_t consumed = 0;
+        enum dvm_line_kind k = dvm_scan_line(f, &in, ps->line, sizeof(ps->line), &consumed);
+        if (consumed > (unsigned long long)(LLONG_MAX - pos)) {
+            ps->read_failed = true;
+            break;
+        }
+        long long end = pos + (long long)consumed;
+        dvm_count_scan(pos, end, s->off);
+        pos = end;
         if (k == DVM_LINE_EOF || k == DVM_LINE_PARTIAL)
             break;
         long long seq = -1;
