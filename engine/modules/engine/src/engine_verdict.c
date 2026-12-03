@@ -13,6 +13,7 @@
 
 #include "base/log_macros.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,12 +44,71 @@ bool engine_verdict_is_terminal(enum engine_verdict v)
 }
 
 /* Read `key=<number>` out of one line. Absent leaves *out untouched. */
-static void field(const char *line, const char *key, long *out)
+static const char *verdict_token(const char *line, const char *key)
 {
-    const char *at = strstr(line, key);
-    if (!at)
+    const char *at = line;
+    while ((at = strstr(at, key)) != NULL) {
+        if (at > line && at[-1] == ' ')
+            return at + strlen(key);
+        at++;
+    }
+    return NULL;
+}
+
+static bool verdict_field_end(char c)
+{
+    return c == ' ' || c == '\r' || c == '\0';
+}
+
+static bool parse_verdict_field(const char *line, const char *key, long *out)
+{
+    const char *start = line;
+    while ((start = verdict_token(start, key)) != NULL) {
+        if (*start < '0' || *start > '9')
+            return false;
+        errno = 0;
+        char *end;
+        long value = strtol(start, &end, 10);
+        if (errno == ERANGE || end == start || !verdict_field_end(*end))
+            return false;
+        *out = value;
+        start = end;
+    }
+    return true;
+}
+
+static bool verdict_cached(const char *line)
+{
+    const char *at = line;
+    while ((at = verdict_token(at, "mode=cached")) != NULL) {
+        if (verdict_field_end(*at))
+            return true;
+    }
+    return false;
+}
+
+static void keep_verdict_line(const char *line, size_t n, char *keep, size_t cap)
+{
+    if (n < 13 || memcmp(line, "SUITE VERDICT", 13) != 0)
         return;
-    *out = strtol(at + strlen(key), NULL, 10);
+    if (n != 13 && line[13] != ' ')
+        return;
+    keep[0] = '\0';
+    if (n >= cap || memchr(line, '\0', n) != NULL)
+        return;
+    memcpy(keep, line, n);
+    keep[n] = '\0';
+}
+
+static bool parse_verdict_line(const char *line, struct engine_gate_reading *out)
+{
+    out->cached_mode = verdict_cached(line);
+    return parse_verdict_field(line, "groups_total=", &out->groups_total) &&
+        parse_verdict_field(line, "groups_ran=", &out->groups_ran) &&
+        parse_verdict_field(line, "groups_cached=", &out->groups_cached) &&
+        parse_verdict_field(line, "groups_failed=", &out->groups_failed) &&
+        parse_verdict_field(line, "self_skips=", &out->self_skips) &&
+        parse_verdict_field(line, "env_unobserved=", &out->env_unobserved);
 }
 
 /* Is `hay[0..n)` a whole-token occurrence of `needle` that is NOT immediately
@@ -102,22 +162,12 @@ bool engine_gate_read(const char *log, size_t len,
         const char *nl = memchr(cur, '\n', (size_t)(end - cur));
         const char *line_end = nl ? nl : end;
         const size_t n = (size_t)(line_end - cur);
-        if (n >= 13 && n < sizeof(keep) && memcmp(cur, "SUITE VERDICT", 13) == 0) {
-            memcpy(keep, cur, n);
-            keep[n] = '\0';
-        }
+        keep_verdict_line(cur, n, keep, sizeof(keep));
         cur = nl ? nl + 1 : end;
     }
 
     if (keep[0]) {
-        out->saw_verdict_line = true;
-        out->cached_mode = strstr(keep, "mode=cached") != NULL;
-        field(keep, "groups_total=", &out->groups_total);
-        field(keep, "groups_ran=", &out->groups_ran);
-        field(keep, "groups_cached=", &out->groups_cached);
-        field(keep, "groups_failed=", &out->groups_failed);
-        field(keep, "self_skips=", &out->self_skips);
-        field(keep, "env_unobserved=", &out->env_unobserved);
+        out->saw_verdict_line = parse_verdict_line(keep, out);
     }
     out->saw_pass_token = has_cold_pass_token(log, len);
     out->saw_fail_token = contains(log, len, "SOME TESTS FAILED");

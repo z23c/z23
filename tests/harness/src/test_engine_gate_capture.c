@@ -11,6 +11,67 @@
 #if !defined(_WIN32)
 #include <sys/stat.h>
 
+static int capture_verdict_integrity(void)
+{
+#define VERDICT_CASE(text, seen, verdict, ran, cached) \
+    {text, sizeof(text) - 1, seen, verdict, ran, cached}
+    static const struct {
+        const char *log;
+        size_t length;
+        bool seen;
+        enum engine_verdict verdict;
+        long ran;
+        bool cached;
+    } cases[] = {
+        VERDICT_CASE("SUITE VERDICT mode=cold groups_total=10 groups_ran=1 "
+            "groups_cached=0 groups_failed=0 self_skips=0 env_unobserved=0\n"
+            "ALL TESTS PASSED\n", true, ENGINE_VERDICT_PASS, 1, false),
+        VERDICT_CASE("SUITE VERDICT mode=cold groups_ran=1 groups_failed=0\0"
+            " groups_failed=5\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 0, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_failed=abc\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 1, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_failed=0xyz\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 1, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=999999999999999999999999\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 0, false),
+        VERDICT_CASE("SUITE VERDICT x_groups_ran=1 groups_failed=0\nALL TESTS PASSED\n",
+            true, ENGINE_VERDICT_HOLLOW, 0, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_failed=+0\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 1, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_failed=-1\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 1, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_failed=\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 1, false),
+        VERDICT_CASE("SUITE VERDICT_FAKE groups_ran=1 groups_failed=0\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 0, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_cached=1 x_mode=cached\n"
+            "ALL TESTS PASSED\n", true, ENGINE_VERDICT_PASS, 1, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_cached=1 mode=cachedxyz\n"
+            "ALL TESTS PASSED\n", true, ENGINE_VERDICT_PASS, 1, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_cached=1 mode=cached\r\n"
+            "ALL TESTS PASSED\n", true, ENGINE_VERDICT_HOLLOW, 1, true),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_failed=0\n"
+            "SUITE VERDICT groups_ran=1\0 mode=cached\nALL TESTS PASSED\n",
+            false, ENGINE_VERDICT_REFUSED, 0, false),
+        VERDICT_CASE("SUITE VERDICT groups_ran=1 groups_failed=0 groups_failed=abc\n"
+            "ALL TESTS PASSED\n", false, ENGINE_VERDICT_REFUSED, 1, false),
+    };
+#undef VERDICT_CASE
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct engine_gate_reading reading;
+        bool ok = engine_gate_read(cases[i].log, cases[i].length, &reading) &&
+            reading.saw_verdict_line == cases[i].seen &&
+            reading.groups_ran == cases[i].ran &&
+            reading.cached_mode == cases[i].cached &&
+            engine_verdict_of(&reading, 1, false, true) == cases[i].verdict;
+        printf("engine_gate_capture: verdict integrity %zu... %s\n", i, ok ? "OK" : "FAIL");
+        if (!ok) failures++;
+    }
+    return failures;
+}
+
 struct capture_fixture {
     char directory[512];
     char bin[640], executable[768], task[640], reply[640];
@@ -195,7 +256,7 @@ int test_engine_gate_capture(void)
     return 1;
 #else
     struct capture_fixture fixture = {0};
-    int failures = 0;
+    int failures = capture_verdict_integrity();
     if (!capture_setup(&fixture)) {
         fprintf(stderr, "engine_gate_capture: fixture setup failed\n");
         test_rm_rf(fixture.directory);
