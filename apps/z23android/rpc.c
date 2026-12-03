@@ -103,12 +103,40 @@ static bool send_all(int fd, const char *data, size_t length, int64_t deadline)
 
 static const char *head_value(const char *head, size_t length, const char *name);
 
+/* Decimal digits followed only by optional horizontal whitespace and a bounded CRLF. */
+static bool rpc_length_digits(const char *value, const char *end, uint64_t *out)
+{
+    uint64_t length = 0;
+    const char *p = value;
+    while (p < end && *p >= '0' && *p <= '9') {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (length > (UINT64_MAX - digit) / 10) return false;
+        length = length * 10 + digit;
+    }
+    if (p == value) return false;
+    while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    if (p != end) return false;
+    *out = length;
+    return true;
+}
+
+static bool rpc_parse_content_length(const char *value, const char *head_end, uint64_t *out)
+{
+    const char *end = memmem(value, (size_t)(head_end - value), "\r\n", 2);
+    if (!end) return false;
+    if (head_value(end + 2, (size_t)(head_end - end - 2), "Content-Length")) return false;
+    while (value < end && (*value == ' ' || *value == '\t')) ++value;
+    return rpc_length_digits(value, end, out);
+}
+
 /* True once the reply head names a Content-Length and that many body bytes have arrived. */
 static bool reply_complete(const char *reply, size_t used)
 {
     const char *split = memmem(reply, used, "\r\n\r\n", 4);
     const char *declared = split ? head_value(reply, (size_t)(split - reply) + 2, "Content-Length") : NULL;
-    return declared && used - (size_t)(split + 4 - reply) >= strtoull(declared, NULL, 10);
+    uint64_t length = 0;
+    if (!declared || !rpc_parse_content_length(declared, split + 2, &length)) return false;
+    return used - (size_t)(split + 4 - reply) >= length;
 }
 
 /* Reads until the reply is complete or the node closes the connection. False on error, timeout or a
@@ -148,12 +176,27 @@ static const char *head_value(const char *head, size_t length, const char *name)
     return NULL;
 }
 
+/* Parse exactly three status digits, bounded by the status line and its separating space. */
+static int rpc_status(const char *out, size_t used)
+{
+    if (used < 15) return 0;
+    if (memcmp(out, "HTTP/1.1 ", 9) && memcmp(out, "HTTP/1.0 ", 9)) return 0;
+    if (out[12] != ' ' && out[12] != '\r') return 0;
+    if (out[12] == '\r' && out[13] != '\n') return 0;
+    int code = 0;
+    for (size_t i = 9; i < 12; ++i) {
+        if (out[i] < '0' || out[i] > '9') return 0;
+        code = code * 10 + out[i] - '0';
+    }
+    return code;
+}
+
 /* Moves the body of a complete 200 reply to the start of out. Names the problem in why otherwise. */
 static bool reply_body(char *out, size_t used, char *why, size_t why_cap)
 {
     char *split = memmem(out, used, "\r\n\r\n", 4);
-    if (!split || used < 12 || (memcmp(out, "HTTP/1.1 200", 12) && memcmp(out, "HTTP/1.0 200", 12))) {
-        int code = used > 9 ? atoi(out + 9) : 0;
+    int code = rpc_status(out, used);
+    if (!split || code != 200) {
         if (split && code) snprintf(why, why_cap, "the node answered HTTP %d", code);
         else snprintf(why, why_cap, "the node sent a reply that is not HTTP");
         return false;
@@ -163,7 +206,9 @@ static bool reply_body(char *out, size_t used, char *why, size_t why_cap)
     size_t length = used - (size_t)(body - out);
     const char *encoding = head_value(out, head, "Transfer-Encoding");
     const char *declared = head_value(out, head, "Content-Length");
-    if (encoding || (declared && strtoull(declared, NULL, 10) != length)) {
+    uint64_t expected = 0;
+    bool bad_length = declared && !rpc_parse_content_length(declared, split + 2, &expected);
+    if (encoding || bad_length || (declared && expected != length)) {
         snprintf(why, why_cap, "the node reply is chunked or incomplete");
         return false;
     }

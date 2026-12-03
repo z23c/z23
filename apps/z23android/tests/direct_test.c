@@ -19,8 +19,9 @@
     "{\"result\":{\"subsystem\":\"status_frontdoor\",\"state\":{\"provable_tip\":120,\"max_peer_height\":130," \
     "\"peers\":7,\"pace\":\"gentle\"}},\"error\":null,\"id\":1}"
 
-enum mode { SERVE_OK, SERVE_HTTP_401, SERVE_RPC_ERROR, SERVE_GARBAGE, SERVE_SILENT, SERVE_CHUNKED, SERVE_SHORT, SERVE_LARGE, SERVE_KEEPALIVE, SERVE_WRONG_ID };
+enum mode { SERVE_OK, SERVE_HTTP_401, SERVE_RPC_ERROR, SERVE_GARBAGE, SERVE_SILENT, SERVE_CHUNKED, SERVE_SHORT, SERVE_LARGE, SERVE_KEEPALIVE, SERVE_WRONG_ID, SERVE_RAW };
 static atomic_int mode;
+static _Atomic(const char *) raw_reply;
 static int listener;
 static pthread_mutex_t seen_lock = PTHREAD_MUTEX_INITIALIZER;
 static char seen[4096];
@@ -77,6 +78,11 @@ static void serve(int fd)
     snprintf(seen, sizeof(seen), "%s", request);
     pthread_mutex_unlock(&seen_lock);
     int mode_now = atomic_load(&mode);
+    if (mode_now == SERVE_RAW) {
+        const char *raw = atomic_load(&raw_reply);
+        (void)send(fd, raw, strlen(raw), MSG_NOSIGNAL);
+        return;
+    }
     if (mode_now == SERVE_SILENT) { usleep(600000); return; }
     const char *reply = reply_body(mode_now, scratch, sizeof(scratch));
     if (mode_now == SERVE_HTTP_401) snprintf(out, sizeof(out), "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
@@ -152,10 +158,54 @@ static int cli_child(int argc, char **argv)
     return 2;
 }
 
+static void malformed_reply_cases(const char *directory)
+{
+    static const struct { const char *head; bool valid; } cases[] = {
+        {"HTTP/1.1 200 OK\r\nContent-Length: garbage", false},
+        {"HTTP/1.1 200 OK\r\nContent-Length: -1", false},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 5abc", false},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999", false},
+        {"HTTP/1.1 200 OK\r\nContent-Length: ", false},
+        {"HTTP/1.1 200 OK\r\nContent-Length: +5", false},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 5 \t", true},
+        {"HTTP/1.0 200 OK\r\nContent-Length: 5", true},
+        {"HTTP/1.1 200\r\nContent-Length:\t5", true},
+        {"HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-length: 5", false},
+        {"HTTP/1.1 2000 OK\r\nContent-Length: 5", false},
+        {"HTTP/1.1 200\rX\r\nContent-Length: 5", false},
+        {"HTTP/1.1 200abc\r\nContent-Length: 5", false},
+        {"HTTP/1.1 +200 OK\r\nContent-Length: 5", false},
+        {"HTTP/1.1 20 OK\r\nContent-Length: 5", false},
+        {"HTTP/1.1 2x0 OK\r\nContent-Length: 5", false},
+        {"HTTP/1.1 999999999999999999999 OK\r\nContent-Length: 5", false}
+    };
+    char raw[512], out[1024], why[160];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *body = i == 0 || i == 4 ? "" : "hello";
+        snprintf(raw, sizeof(raw), "%s\r\n\r\n%s", cases[i].head, body);
+        atomic_store(&raw_reply, raw);
+        atomic_store(&mode, SERVE_RAW);
+        enum zapp_rpc_result result = zapp_rpc_call(directory, "dumpstate", "[]", 2000, out, sizeof(out), why, sizeof(why));
+        assert(result == (cases[i].valid ? ZAPP_RPC_OK : ZAPP_RPC_FAILED));
+        if (cases[i].valid) assert(!strcmp(out, "hello"));
+    }
+}
+
+static void reasonless_status_case(const char *directory)
+{
+    char out[1024], why[160];
+    atomic_store(&raw_reply, "HTTP/1.1 500\r\nContent-Length: 0\r\n\r\n");
+    atomic_store(&mode, SERVE_RAW);
+    assert(zapp_rpc_call(directory, "dumpstate", "[]", 2000, out, sizeof(out), why, sizeof(why)) == ZAPP_RPC_FAILED);
+    assert(strstr(why, "HTTP 500"));
+}
+
 static void protocol_cases(const char *directory, unsigned port)
 {
     char out[8192], why[160];
     announce(directory, port);
+    malformed_reply_cases(directory);
+    reasonless_status_case(directory);
     atomic_store(&mode, SERVE_OK);
     assert(zapp_rpc_call(directory, "dumpstate", "[\"status_frontdoor\"]", 2000, out, sizeof(out), why, sizeof(why)) == ZAPP_RPC_OK);
     assert(!strcmp(out, STATUS_REPLY));

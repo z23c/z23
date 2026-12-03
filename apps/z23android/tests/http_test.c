@@ -12,6 +12,8 @@
 #include <unistd.h>
 
 bool zapp_relay_client_alive(int fd) { (void)fd; return true; }
+#define CHUNKED "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+#define LENGTH(v) "HTTP/1.1 200 OK\r\nContent-Length: " v "\r\n\r\n"
 static const char *const replies[] = {
     "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
     "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
@@ -20,6 +22,28 @@ static const char *const replies[] = {
     "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\ntoo long body",
     "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\ntoo long body",
     "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nZZ\r\nbad\r\n0\r\n\r\n",
+    CHUNKED "4;ext=1\r\ntest\r\n0\r\n\r\n",
+    CHUNKED "4\r\ntest\r\n0\r\nX-Trailer: ok\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Length:\t5\r\n\r\nhello",
+    CHUNKED "4\r\ntestXX0\r\n\r\n",
+    CHUNKED "-1\r\n",
+    CHUNKED "0x4\r\ntest\r\n0\r\n\r\n",
+    CHUNKED "ffffffffffffffffffff\r\n",
+    CHUNKED "4",
+    CHUNKED "4\r\ntes",
+    CHUNKED "4\r\ntest\r\n",
+    CHUNKED "0\r\n",
+    CHUNKED " 4\r\ntest\r\n0\r\n\r\n",
+    CHUNKED ";ext=1\r\n",
+    LENGTH("garbage"),
+    LENGTH("-1"),
+    LENGTH("5abc") "hello",
+    LENGTH("99999999999999999999999"),
+    LENGTH(""),
+    LENGTH("5 0") "hello",
+    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nhello",
+    CHUNKED "4\r\ntest\r\n0\r\nX-Trailer: ok\r\n",
+    LENGTH("5 \t") "hello",
 };
 static int listener;
 static void *serve(void *unused)
@@ -57,6 +81,15 @@ static const struct stream_case stream_cases[] = {
     {{"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcd"}, false, "", 0, 0},
     {{"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail"}, false, "", 0, 0},
     {{"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n0\r\n\r\n"}, false, "", 0, 4},
+    {{LENGTH("garbage")}, false, "", 0, 0},
+    {{LENGTH("-1")}, false, "", 0, 0},
+    {{LENGTH("5abc") "hello"}, false, "", 0, 0},
+    {{LENGTH("99999999999999999999999")}, false, "", 0, 0},
+    {{LENGTH("")}, false, "", 0, 0},
+    {{LENGTH("5 0") "hello"}, false, "", 0, 0},
+    {{"HTTP/1.1 200 OK\r\nContent-Length:\t5\r\n\r\nhello"}, true, "hello", 0, 0},
+    {{"HTTP/1.1 200 OK\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\nhello"}, false, "", 0, 0},
+    {{LENGTH("5 \t") "hello"}, true, "hello", 0, 0},
 };
 #define STREAM_CASES (sizeof(stream_cases) / sizeof(stream_cases[0]))
 static void *serve_pieces(void *unused)
@@ -125,6 +158,20 @@ static uint16_t open_listener(void)
         !getsockname(listener, (struct sockaddr *)&a, &n));
     return ntohs(a.sin_port);
 }
+static void hardened_exchanges(uint16_t port)
+{
+    for (size_t i = 7; i < sizeof(replies) / sizeof(replies[0]); ++i) {
+        unsigned char *body = NULL;
+        size_t size = 0;
+        bool valid = i == 7 || i == 8 || i == 9 || i == sizeof(replies) / sizeof(replies[0]) - 1;
+        assert(exchange(port, true, 64, &body, &size) == valid);
+        if (valid) {
+            const char *expected = i <= 8 ? "test" : "hello";
+            assert(size == strlen(expected) && !memcmp(body, expected, size));
+            free(body);
+        } else assert(!body && !size);
+    }
+}
 int main(void)
 {
     uint16_t port = open_listener();
@@ -137,6 +184,7 @@ int main(void)
     assert(!exchange(port, true, 12, &body, &size) && !body);
     assert(exchange(port, true, 13, &body, &size) && size == 13 && !strcmp((char *)body, "too long body")); free(body);
     assert(!exchange(port, true, 64, &body, &size) && !body);
+    hardened_exchanges(port);
     pthread_join(thread, NULL);
     stream_cases_run(port);
     close(listener);

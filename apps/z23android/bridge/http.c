@@ -103,18 +103,60 @@ static const char *header(const char *head, size_t length, const char *name)
     }
     return NULL;
 }
+static int hex_value(unsigned char c);
+static bool chunk_size(const unsigned char *begin, const unsigned char *end, size_t *out)
+{
+    size_t value = 0;
+    const unsigned char *p = begin;
+    for (; p < end && *p != ';'; ++p) {
+        int digit = hex_value(*p);
+        if (digit < 0 || value > (SIZE_MAX - (size_t)digit) / 16) return false;
+        value = value * 16 + (size_t)digit;
+    }
+    *out = value;
+    return p != begin;
+}
+static bool length_digits(const char *value, const char *end, uint64_t *out)
+{
+    while (end > value && (end[-1] == ' ' || end[-1] == '\t')) --end;
+    if (end == value) return false;
+    uint64_t v = 0;
+    for (const char *p = value; p < end; ++p) {
+        unsigned digit = (unsigned char)*p - (unsigned)'0';
+        if (digit > 9 || v > (UINT64_MAX - digit) / 10) return false;
+        v = v * 10 + digit;
+    }
+    *out = v;
+    return true;
+}
+static bool parse_content_length(const char *value, const char *head_end, uint64_t *out)
+{
+    const char *end = memmem(value, (size_t)(head_end - value), "\r\n", 2);
+    if (!end) return false;
+    if (header(end + 2, (size_t)(head_end - end - 2), "Content-Length")) return false;
+    while (value < end && (*value == ' ' || *value == '\t')) ++value;
+    return length_digits(value, end, out);
+}
+static bool chunk_trailers(const unsigned char *body, size_t size)
+{
+    return (size == 2 && !memcmp(body, "\r\n", 2)) ||
+        (size >= 4 && !memcmp(body + size - 4, "\r\n\r\n", 4));
+}
 static bool dechunk(unsigned char *body, size_t *size)
 {
     size_t in = 0, out = 0;
     for (;;) {
-        char *end = NULL;
-        unsigned long chunk = strtoul((const char *)body + in, &end, 16);
-        if (!end || end == (char *)body + in) return false;
-        const unsigned char *crlf = end ? memmem(end, *size - (size_t)((unsigned char *)end - body), "\r\n", 2) : NULL;
-        if (!crlf) return false;
+        if (in >= *size) return false;
+        const unsigned char *crlf = memmem(body + in, *size - in, "\r\n", 2);
+        size_t chunk = 0;
+        if (!crlf || !chunk_size(body + in, crlf, &chunk)) return false;
         in = (size_t)(crlf - body) + 2;
-        if (!chunk) { *size = out; return true; }
+        if (!chunk) {
+            if (!chunk_trailers(body + in, *size - in)) return false;
+            *size = out; return true;
+        }
         if (chunk > *size - in || *size - in - chunk < 2) return false;
+        if (body[in + chunk] != '\r' || body[in + chunk + 1] != '\n') return false;
         memmove(body + out, body + in, chunk);
         out += chunk; in += chunk + 2;
     }
@@ -136,7 +178,8 @@ static bool parse_response(unsigned char *raw, size_t used, size_t *offset, size
     const char *encoding = header((const char *)raw, head, "Transfer-Encoding");
     if (encoding && !strncasecmp(encoding, "chunked", 7)) return dechunk(raw + *offset, size);
     const char *length = header((const char *)raw, head, "Content-Length");
-    return !length || strtoull(length, NULL, 10) == *size;
+    uint64_t parsed = 0;
+    return !length || (parse_content_length(length, (const char *)raw + head, &parsed) && parsed == *size);
 }
 static bool format_head(const struct zapp_http_request *r, char *head, size_t cap, size_t *length)
 {
@@ -256,12 +299,16 @@ static bool body_done(const struct body *s)
 {
     return s->mode == BODY_LENGTH ? s->left == 0 : s->mode == BODY_CHUNKED && s->state == CK_DONE;
 }
-static void body_init(struct body *s, const char *head, size_t length)
+static bool body_init(struct body *s, const char *head, size_t length)
 {
     const char *encoding = header(head, length, "Transfer-Encoding");
     const char *size = header(head, length, "Content-Length");
     if (encoding && !strncasecmp(encoding, "chunked", 7)) s->mode = BODY_CHUNKED;
-    else if (size) { s->mode = BODY_LENGTH; s->left = strtoull(size, NULL, 10); }
+    else if (size) {
+        s->mode = BODY_LENGTH;
+        return parse_content_length(size, head + length, &s->left);
+    }
+    return true;
 }
 static void announce_type(const struct zapp_http_request *r, const char *head, size_t length, void *ctx)
 {
@@ -304,7 +351,7 @@ static bool stream_response(const struct zapp_http_request *r, int fd, unsigned 
         head_split(buf, used) : NULL;
     if (!split) return false;
     size_t head = (size_t)(split - buf) + 2, offset = head + 2;
-    body_init(s, (const char *)buf, head);
+    if (!body_init(s, (const char *)buf, head)) return false;
     announce_type(r, (const char *)buf, head, s->ctx);
     return body_feed(s, buf + offset, used - offset) &&
         stream_pump(fd, s, buf, deadline, r->alive_fd);
