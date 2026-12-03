@@ -333,14 +333,29 @@ static bool debug_bundle_name_is_bundle(const char *name)
 
 /* Split "debug-bundle-<utc>[-<n>].json" into the stem length (through the
  * timestamp) and the numeric collision suffix (0 when absent). */
-static size_t debug_bundle_name_split(const char *name, unsigned long *seq)
+static bool debug_bundle_name_split(const char *name, size_t *stem_out,
+                                     unsigned long *seq)
 {
     size_t total = strlen(name) - 5;   /* without ".json" */
     size_t stem = sizeof("debug-bundle-") - 1;
     while (stem < total && name[stem] != '-')
         stem++;
-    *seq = stem < total ? strtoul(name + stem + 1, NULL, 10) : 0;
-    return stem;
+    *stem_out = stem;
+    *seq = 0;
+    if (stem == total) return true;
+    /* Parse only the sequence, excluding the already checked extension. */
+    size_t len = total - stem - 1;
+    char digits[32];
+    if (len == 0 || len >= sizeof(digits)) return false;
+    memcpy(digits, name + stem + 1, len);
+    digits[len] = '\0';
+    if (digits[0] < '0' || digits[0] > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long parsed = strtoul(digits, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return false;
+    *seq = parsed;
+    return true;
 }
 
 /* Order by timestamp, then by the collision suffix compared numerically, so
@@ -350,8 +365,9 @@ static int debug_bundle_name_cmp(const void *a, const void *b)
     const char *x = *(const char *const *)a;
     const char *y = *(const char *const *)b;
     unsigned long sx, sy;
-    size_t lx = debug_bundle_name_split(x, &sx);
-    size_t ly = debug_bundle_name_split(y, &sy);
+    size_t lx, ly;
+    (void)debug_bundle_name_split(x, &lx, &sx);
+    (void)debug_bundle_name_split(y, &ly, &sy);
     int c = strncmp(x, y, lx < ly ? lx : ly);
     if (c != 0) return c;
     if (lx != ly) return lx < ly ? -1 : 1;
@@ -398,9 +414,13 @@ void debug_bundle_prune_keeping(const char *datadir, size_t keep,
     const char **names = list.count
         ? zcl_malloc(list.count * sizeof(*names), "debug_bundle_prune") : NULL;
     size_t n = 0;
-    for (size_t i = 0; names && i < list.count; i++)
-        if (debug_bundle_name_is_bundle(list.entries[i].name))
+    for (size_t i = 0; names && i < list.count; i++) {
+        size_t stem;
+        unsigned long seq;
+        if (debug_bundle_name_is_bundle(list.entries[i].name) &&
+            debug_bundle_name_split(list.entries[i].name, &stem, &seq))
             names[n++] = list.entries[i].name;
+    }
     if (n > 1)
         qsort(names, n, sizeof(*names), debug_bundle_name_cmp);
     debug_bundle_unlink_oldest(datadir, names, n, n > keep ? n - keep : 0,

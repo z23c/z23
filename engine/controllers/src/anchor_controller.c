@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -79,25 +80,31 @@ static const char *anchor_str_field(const struct json_value *params,
     return (v && v->type == JSON_STR) ? json_get_str(v) : NULL;
 }
 
-static int64_t anchor_int_field(const struct json_value *params,
-                                size_t idx, const char *key, int64_t def)
+static int64_t anchor_parse_json_i64(const struct json_value *v, int64_t def)
 {
-    if (!params) return def;
-    const struct json_value *p0 = json_size(params) > 0 ? json_at(params, 0)
-                                                        : NULL;
-    if (p0 && p0->type == JSON_OBJ) {
-        const struct json_value *v = json_get(p0, key);
-        if (!v) return def;
-        if (v->type == JSON_INT) return json_get_int(v);
-        if (v->type == JSON_STR) return strtoll(json_get_str(v), NULL, 10);
-        return def;
-    }
-    const struct json_value *v = json_size(params) > idx ? json_at(params, idx)
-                                                         : NULL;
     if (!v) return def;
     if (v->type == JSON_INT) return json_get_int(v);
-    if (v->type == JSON_STR) return strtoll(json_get_str(v), NULL, 10);
-    return def;
+    if (v->type != JSON_STR) return def;
+    const char *s = json_get_str(v);
+    const char *digits = s;
+    if (*digits == '-') digits++;
+    if (!*digits) return def;
+    for (const char *p = digits; *p; p++)
+        if (*p < '0' || *p > '9') return def;
+    errno = 0;
+    char *end = NULL;
+    int64_t n = strtoll(s, &end, 10);
+    return errno == ERANGE || !end || *end ? def : n;
+}
+
+static int64_t anchor_int_field(const struct json_value *params,
+                                  size_t idx, const char *key, int64_t def)
+{
+    if (!params) return def;
+    const struct json_value *p0 = json_at(params, 0);
+    const struct json_value *v = p0 && p0->type == JSON_OBJ
+                                    ? json_get(p0, key) : json_at(params, idx);
+    return anchor_parse_json_i64(v, def);
 }
 
 /* "sha2"/"sha2-256"/"1" → SHA2, "sha3"/"sha3-256"/"2" → SHA3, else 0. */

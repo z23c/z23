@@ -318,6 +318,38 @@ static int debug_bundle_check_prune_suffix_order(void)
     return failures;
 }
 
+/* Malformed collision suffixes are not retention candidates. */
+static int debug_bundle_check_prune_invalid_suffix(void)
+{
+    int failures = 0;
+    char pdir[256];
+    test_fmt_tmpdir(pdir, sizeof(pdir), "debug_bundle", "invalid_suffix");
+    mkdir("./test-tmp", 0755);
+    mkdir(pdir, 0755);
+    static const char *const suffixes[] = {
+        "abc", "5junk", "+5", " 5", "99999999999999999999999",
+        "-5", "", "5 ", "18446744073709551616"
+    };
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char path[384];
+        snprintf(path, sizeof(path), "%s/debug-bundle-20260102T000100Z-%s.json",
+                 pdir, suffixes[i]);
+        FILE *fp = fopen(path, "wb");
+        if (fp) fclose(fp);
+        else failures++;
+    }
+    debug_bundle_prune(pdir, 0);
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char path[384];
+        snprintf(path, sizeof(path), "%s/debug-bundle-20260102T000100Z-%s.json",
+                 pdir, suffixes[i]);
+        struct stat sb;
+        DBB_CHECK("prune: malformed suffix remains untouched", stat(path, &sb) == 0);
+    }
+    test_rm_rf(pdir);
+    return failures;
+}
+
 /* Retention: only the newest 3 bundles survive. */
 static int debug_bundle_check_prune(void)
 {
@@ -364,6 +396,7 @@ static int debug_bundle_check_prune(void)
     }
     failures += debug_bundle_check_prune_protect();
     failures += debug_bundle_check_prune_suffix_order();
+    failures += debug_bundle_check_prune_invalid_suffix();
     return failures;
 }
 

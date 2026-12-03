@@ -29,6 +29,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -310,11 +311,40 @@ static int test_dominant_blocker_skips_capability_only(void)
     return ok ? 0 : 1;
 }
 
+long zcl_status_test_front_door_deadline_ms(void);
+
+static int test_status_deadline_decimal(void)
+{
+    static const struct { const char *text; long want; } cases[] = {
+        {"abc", 250}, {"5junk", 250}, {"+50", 250}, {" 50", 250},
+        {"99999999999999999999999", 250}, {"", 250}, {"-50", 250},
+        {"9", 250}, {"60001", 250}, {"10", 10}, {"50", 50},
+        {"60000", 60000}, {"050", 50}, {"50 ", 250}
+    };
+    const char *old = getenv("ZCL_STATUS_DEADLINE_MS");
+    char saved[8192];
+    if (old && strlen(old) >= sizeof(saved)) return 1;
+    if (old) strcpy(saved, old);
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (setenv("ZCL_STATUS_DEADLINE_MS", cases[i].text, 1) != 0 ||
+            zcl_status_test_front_door_deadline_ms() != cases[i].want)
+            failures++;
+    }
+    int restored = old ? setenv("ZCL_STATUS_DEADLINE_MS", saved, 1)
+                       : unsetenv("ZCL_STATUS_DEADLINE_MS");
+    if (restored != 0) failures++;
+    printf("status_frontdoor: strict decimal deadline... %s\n",
+           failures ? "FAIL" : "OK");
+    return failures;
+}
+
 int test_status_frontdoor(void);
 int test_status_frontdoor(void)
 {
     printf("\n=== status_frontdoor (Program O2 single-round-trip status) ===\n");
     int failures = 0;
+    failures += test_status_deadline_decimal();
     failures += test_basic_shape();
     failures += test_completes_under_held_lock();
     failures += test_peer_survey_counts_sync_states_as_ready();

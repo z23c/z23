@@ -23,6 +23,7 @@
 #include "util/log_macros.h"
 
 #include <limits.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -94,14 +95,23 @@ static bool status_schema_known_family_mismatch(const struct json_value *obj,
 static long status_front_door_deadline_ms(void)
 {
     const char *v = getenv("ZCL_STATUS_DEADLINE_MS");
-    if (v && v[0]) {
+    if (v && v[0] >= '0' && v[0] <= '9') {
         char *end = NULL;
+        errno = 0;
         long parsed = strtol(v, &end, 10);
-        if (end && *end == 0 && parsed >= 10 && parsed <= 60000)
+        if (errno != ERANGE && end && *end == '\0' && parsed >= 10 && parsed <= 60000)
             return parsed;
     }
     return ZCL_STATUS_DEADLINE_MS_DEFAULT;
 }
+
+#ifdef ZCL_TESTING
+long zcl_status_test_front_door_deadline_ms(void);
+long zcl_status_test_front_door_deadline_ms(void)
+{
+    return status_front_door_deadline_ms();
+}
+#endif
 
 /* zcl.public_status.v2 carries a numeric sentinel beside an explicit
  * `<field>_known` bit.  The bit is authoritative: an unavailable height is a

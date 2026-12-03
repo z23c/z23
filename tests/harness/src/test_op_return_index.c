@@ -1483,9 +1483,57 @@ static int test_typed_rebuild(void)
 
 /* ── Entry point ──────────────────────────────────────────────────── */
 
+/* Check integer parsing through both public RPC parameter forms. */
+static bool oprindex_integer_case(struct rpc_table *table, const char *text,
+                               int64_t expected, bool object)
+{
+    struct json_value params = {0}, value = {0}, obj = {0}, result = {0};
+    json_set_array(&params);
+    if (text) json_set_str(&value, text);
+    else json_set_int(&value, 7);
+    if (object) {
+        json_set_object(&obj);
+        json_push_kv(&obj, "limit", &value);
+        json_push_back(&params, &obj);
+    } else {
+        for (size_t i = 0; i < 3; i++) json_push_back(&params, &obj);
+        json_push_back(&params, &value);
+    }
+    const struct rpc_command *cmd = rpc_table_find(table, "oprindex_list");
+    bool ok = cmd && cmd->actor(&params, false, &result);
+    ok = ok && json_get_int(json_get(&result, "limit")) == expected;
+    json_free(&params); json_free(&value); json_free(&obj); json_free(&result);
+    return ok;
+}
+
+static int oprindex_integer_input_failures(void)
+{
+    static const struct { const char *text; int64_t expected; } cases[] = {
+        {"abc", 20}, {"5junk", 20}, {"+5", 20}, {" 5", 20},
+        {"99999999999999999999999", 20}, {"9223372036854775808", 20}, {"-9223372036854775809", 20},
+        {"", 20}, {"-", 20}, {"5 ", 20}, {"5", 5}, {"-5", 1},
+        {"9223372036854775807", 100}, {"-9223372036854775808", 1},
+        {"0", 1}, {NULL, 7}
+    };
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_op_return_index_rpc_commands(&table);
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int form = 0; form < 2; form++) {
+            if (!oprindex_integer_case(&table, cases[i].text, cases[i].expected, form != 0)) {
+                printf("FAIL oprindex_list integer input case %zu form %d\n", i, form);
+                failures++;
+            }
+        }
+    }
+    return failures;
+}
+
 int test_op_return_index(void)
 {
     int failures = 0;
+    failures += oprindex_integer_input_failures();
     printf("\n=== OP_RETURN Catalog (op_return_index) Tests ===\n");
     failures += test_extract_pure();
     failures += test_explorer_wiring();
