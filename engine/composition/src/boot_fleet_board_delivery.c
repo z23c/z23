@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The sender's record of a fleet push, per post and peer. The push
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The sender's record of a fleet push, per post and peer. The push
  * stream's close callback runs under the stream lane lock, where nothing may
  * touch the store, so it only copies the receipt into a small bounded ring;
  * the board lane tick, which already owns the store, writes the ring into
@@ -150,33 +151,34 @@ static void delivery_receipt_answer(const struct board_push_receipt *rc,
         *reason = delivery_result_name(rc->rec[i].result);
 }
 
+void board_delivery_record(const uint8_t peer[32], const uint8_t ids[][32], uint8_t n,
+                           const struct board_push_receipt *receipt, const char *reason,
+                           int64_t at, const struct board_transport_stats *stats)
+{
+    if (!peer || !ids || (receipt && receipt->code >= FLEET_BOARD_PUSH_CODES))
+        return;
+    delivery_lock();
+    for (unsigned i = 0; i < n && i < FLEET_BOARD_PUSH_POSTS_MAX; i++) {
+        uint8_t verdict = FLEET_BOARD_DELIVERY_UNKNOWN;
+        if (receipt) delivery_receipt_answer(receipt, i, &verdict, &reason);
+        delivery_put_locked(peer, ids[i], verdict, reason, at);
+        if (stats)
+            g_ring[(g_ring_head + g_ring_len - 1) % FLEET_BOARD_DELIVERY_RING].stats = *stats;
+    }
+    zcl_mutex_unlock(&g_delivery_lock);
+}
+
 void board_delivery_note_receipt(const uint8_t peer[32], const uint8_t ids[][32],
                                  uint8_t n, const struct board_push_receipt *rc,
                                  int64_t at)
 {
-    if (!peer || !ids || !rc || rc->code >= FLEET_BOARD_PUSH_CODES)
-        return;
-    delivery_lock();
-    for (unsigned i = 0; i < n && i < FLEET_BOARD_PUSH_POSTS_MAX; i++) {
-        uint8_t verdict;
-        const char *reason;
-        delivery_receipt_answer(rc, i, &verdict, &reason);
-        delivery_put_locked(peer, ids[i], verdict, reason, at);
-    }
-    zcl_mutex_unlock(&g_delivery_lock);
+    if (rc) board_delivery_record(peer, ids, n, rc, "", at, NULL);
 }
 
 void board_delivery_note_unanswered(const uint8_t peer[32], const uint8_t ids[][32],
                                     uint8_t n, const char *reason, int64_t at)
 {
-    if (!peer || !ids || !reason)
-        return;
-    delivery_lock();
-    /* No receipt: the receiver may have committed just before the deadline,
-     * so its state is unknown, not "deferred". */
-    for (unsigned i = 0; i < n && i < FLEET_BOARD_PUSH_POSTS_MAX; i++)
-        delivery_put_locked(peer, ids[i], FLEET_BOARD_DELIVERY_UNKNOWN, reason, at);
-    zcl_mutex_unlock(&g_delivery_lock);
+    if (reason) board_delivery_record(peer, ids, n, NULL, reason, at, NULL);
 }
 
 /* A pre-open observation must never evict or block a pending peer answer. */

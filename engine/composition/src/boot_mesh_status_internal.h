@@ -1,4 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
  *
  * Purpose: the mesh-status lane's private cross-TU contract. The combined
  * file passed the 800-line shape ceiling, so the requester lane (begin:
@@ -59,6 +60,10 @@ bool boot_mesh_local_identity(struct node_db *ndb, const char *datadir,
                               uint8_t master_out[32],
                               uint8_t online_pub_out[32],
                               uint8_t online_seed_out[32]);
+/* A positively identified ready session, including inbound direct TCP. */
+struct p2p_node *boot_mesh_find_transport_peer(
+    struct net_manager *nm, const uint8_t peer_noise[32], bool direct,
+    struct noise_transport_snapshot *session_out);
 struct p2p_node *boot_mesh_find_session_peer(
     struct net_manager *nm, const uint8_t peer_noise[32],
     struct noise_transport_snapshot *session_out);

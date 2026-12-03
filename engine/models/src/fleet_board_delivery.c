@@ -1,4 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Persist validated board delivery receipts and transport observations.
  *
  * fleet_board_delivery model — see models/fleet_board_delivery.h. A bounded,
  * replace-on-answer record of what each peer said about a pushed post. */
@@ -62,6 +64,10 @@ bool db_fleet_board_delivery_validate(const struct db_fleet_board_delivery *d,
     validates_custom(errors, delivery_reason_ok(d->reason), "reason",
                      "at most 40 bytes of a-z, 0-9 and _");
     validates_non_negative(errors, d, at);
+    validates_range(errors, d, stats.transport, BOARD_TRANSPORT_UNKNOWN, BOARD_TRANSPORT_TOR);
+    validates_non_negative(errors, d, stats.direct_pushes);
+    validates_non_negative(errors, d, stats.tor_pushes);
+    validates_non_negative(errors, d, stats.rtt_plus_one);
     return !ar_errors_any(errors);
 }
 
@@ -138,6 +144,10 @@ bool db_fleet_board_delivery_save(struct node_db *ndb,
     qb_value_int(&q, QB_C_fleet_board_deliveries_verdict, d->verdict);
     qb_value_text(&q, QB_C_fleet_board_deliveries_reason, d->reason);
     qb_value_int(&q, QB_C_fleet_board_deliveries_at, d->at);
+    qb_value_int(&q, QB_C_fleet_board_deliveries_transport, d->stats.transport);
+    qb_value_int(&q, QB_C_fleet_board_deliveries_rtt_plus_one, d->stats.rtt_plus_one);
+    qb_value_int(&q, QB_C_fleet_board_deliveries_direct_pushes, d->stats.direct_pushes);
+    qb_value_int(&q, QB_C_fleet_board_deliveries_tor_pushes, d->stats.tor_pushes);
     /* ar-lifecycle-ok:qb-adhoc-save-expands-to-AR_BEGIN_SAVE-and-AR_FINISH_SAVE */
     QB_ADHOC_SAVE(ndb, &q, s, cbs, "fleet_board_delivery", d,
                   db_fleet_board_delivery_validate);

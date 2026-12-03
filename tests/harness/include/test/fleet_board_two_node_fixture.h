@@ -1,4 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Share the board stores and loopback Noise session fixtures.
  *
  * Two-node fleet-board fixture: two board stores joined by one paired mesh
  * stream over the loopback wire, with the production "board" service
@@ -49,6 +51,15 @@ struct fbw {
     bool registered;
     bool partitioned; /* pulls cannot reach the answering box */
 };
+
+struct fbc_wake_alt {
+    struct noise_transport *ini, *res;
+    struct p2p_node *asker, *answerer;
+    struct send_segment *ask_q, *answer_q;
+};
+
+bool fbc_wake_alt_open(struct fbw *w, struct fbc_wake_alt *alt);
+void fbc_wake_alt_close(struct fbc_wake_alt *alt);
 
 extern bool g_fbw_deny_read;
 extern bool g_fbw_deny_post;

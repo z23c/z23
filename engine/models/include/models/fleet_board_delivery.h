@@ -1,4 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Describe per-post, per-peer board delivery evidence.
  *
  * Fleet board delivery record (schema v93): what each paired peer answered
  * when this box pushed it one of its own posts. One row per (post, peer),
@@ -40,7 +42,19 @@ enum fleet_board_delivery_verdict {
     FLEET_BOARD_DELIVERY_VERDICTS
 };
 
+enum board_transport {
+    BOARD_TRANSPORT_UNKNOWN, BOARD_TRANSPORT_DIRECT, BOARD_TRANSPORT_TOR
+};
+
+struct board_transport_stats {
+    int64_t transport;
+    int64_t rtt_plus_one; /* zero is unknown, one is a measured zero ms */
+    int64_t direct_pushes;
+    int64_t tor_pushes;
+};
+
 struct db_fleet_board_delivery {
+    struct board_transport_stats stats;
     uint8_t post_id[32];
     uint8_t peer[32];   /* the peer's Noise static key: who answered */
     int64_t verdict;    /* enum fleet_board_delivery_verdict */

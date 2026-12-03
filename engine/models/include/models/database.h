@@ -1,4 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Declare the node database handle and its schema compatibility limits.
  * Distributed under the MIT software license, see the accompanying
  * file COPYING or http://www.opensource.org/licenses/mit-license.php. */
 
@@ -15,7 +17,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NODE_DB_SCHEMA_LATEST 93
+#define NODE_DB_SCHEMA_LATEST 94
 
 struct node_db_status {
     bool open;

@@ -1,13 +1,15 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The push's sending round as its two files share it: the queue
- * entry, the per-peer table a round builds and the steps that judge
- * and batch a post, defined in boot_fleet_board_push.c, and the fan-out walk
- * over every connected peer, in boot_fleet_board_push_fanout.c. Nothing
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The push's sending round as its two files share it: the queue
+ * entry, the per-peer table a round builds and the steps that judge, batch
+ * and hold a post, shared across boot_fleet_board_push.c and
+ * boot_fleet_board_push_fanout.c, with the fan-out walk in the latter. Nothing
  * outside the push half includes this. */
 
 #ifndef ZCL_BOOT_FLEET_BOARD_PUSH_ROUND_INTERNAL_H
 #define ZCL_BOOT_FLEET_BOARD_PUSH_ROUND_INTERNAL_H
 
+#include "boot_fleet_board_authority_internal.h"
 #include "config/boot_fleet_board.h"
 #include "models/mesh_pairing.h"
 
@@ -49,6 +51,10 @@ struct push_queued {
  * built for it, so one peer gets one push however many rows it has. */
 struct push_peer {
     struct db_mesh_pairing row;
+    struct board_route route;
+    struct db_mesh_pairing authorized;
+    bool route_checked;
+    char route_pairing[MESH_PAIRING_ID_HEX + 1];
     uint8_t online[32];
     struct push_peer *lead; /* this row's Noise key's newest row */
     int ready;              /* lead only: PUSH_UNASKED until judged */
@@ -83,6 +89,7 @@ struct push_round {
     size_t roster_unpushed;
 };
 
+int board_push_link(const struct push_round *r, struct push_peer *p);
 bool board_push_id_zero(const uint8_t id[32]);
 int board_push_resolve(struct push_round *r, const struct push_queued *q, uint8_t to[32]);
 int board_push_match(struct push_round *r, const uint8_t to[32], struct push_peer **out);
@@ -99,13 +106,13 @@ bool board_push_round_ready(struct push_round *r);
 /* This session answered the push type as an older node does. */
 bool board_push_session_unsupported(const uint8_t peer_static[32],
                                     const struct noise_transport_snapshot *snap);
+/* ── boot_fleet_board_push_fanout.c ──────────────────────────────────── */
+
 /* Add the round's resolved post to `p`'s push: PUSH_OK, PUSH_HOLD when the
  * push is full, PUSH_UNASKED when already batched (a no-op), or the skip
  * reason. */
 int board_push_batch_add(struct push_round *r, struct push_peer *p,
                          const struct push_queued *q);
-
-/* ── boot_fleet_board_push_fanout.c ──────────────────────────────────── */
 
 /* Keep `q` for the next round while `p`'s push is open, within
  * FLEET_BOARD_PUSH_WAIT_S of its queueing; else it is left to the pull. */

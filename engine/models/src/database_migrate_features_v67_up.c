@@ -1,4 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Apply the node database's additive feature migrations.
  * App-feature schema migrations v67+, split at the E1 file-size ceiling.
  * ar-validate-skip:connection-handle-not-a-row */
 
@@ -729,6 +731,32 @@ static int db_migrate_wallet_additive(struct node_db *ndb, int version, int *cur
     return 0;
 }
 
+static int db_migrate_board_transport(struct node_db *ndb, int *current_ver,
+                                      int *floor_ver, int *applied)
+{
+    if (*current_ver < 94) {
+        int columns = 0;
+        if (!db_migrate_inspect_scalar(ndb,
+                "WITH columns AS (SELECT * FROM pragma_table_xinfo('fleet_board_deliveries','main') "
+                "WHERE name COLLATE NOCASE IN ('transport','rtt_plus_one','direct_pushes','tor_pushes')) "
+                "SELECT CASE WHEN count(*)=0 THEN 0 WHEN count(*)=4 AND "
+                "sum(upper(trim(type))='INTEGER' AND \"notnull\"=1 AND dflt_value='0' AND hidden=0)=4 "
+                "THEN 4 ELSE -1 END FROM columns",
+                &columns))
+            return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+        if (columns != 0 && columns != 4) return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+        if (db_migrate_additive_sql(ndb, current_ver, floor_ver, applied, 94,
+                columns ? "SELECT 1" :
+                "ALTER TABLE fleet_board_deliveries ADD COLUMN transport INTEGER NOT NULL DEFAULT 0;"
+                "ALTER TABLE fleet_board_deliveries ADD COLUMN rtt_plus_one INTEGER NOT NULL DEFAULT 0;"
+                "ALTER TABLE fleet_board_deliveries ADD COLUMN direct_pushes INTEGER NOT NULL DEFAULT 0;"
+                "ALTER TABLE fleet_board_deliveries ADD COLUMN tor_pushes INTEGER NOT NULL DEFAULT 0",
+                "INSERT OR IGNORE INTO schema_migrations(version) VALUES('094')") < 0)
+            return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    }
+    return 0;
+}
+
 static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
                                 int *floor_ver, int *applied,
                                 int *version_out, int *floor_out)
@@ -785,6 +813,8 @@ static int db_migrate_finish_87(struct node_db *ndb, int *current_ver,
             "CREATE INDEX IF NOT EXISTS idx_fleet_board_deliveries_at "
             "ON fleet_board_deliveries(at)",
             "INSERT OR IGNORE INTO schema_migrations(version) VALUES('093')") < 0)
+        return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
+    if (db_migrate_board_transport(ndb, current_ver, floor_ver, applied) < 0)
         return DB_MIGRATE_SCHEMA_FAILED_PROPAGATE;
     *version_out = *current_ver;
     *floor_out = *floor_ver;

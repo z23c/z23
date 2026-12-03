@@ -1,4 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Connect board stores over authenticated loopback sessions for tests.
  *
  * Two-node fleet-board fixture: see test/fleet_board_two_node_fixture.h. */
 
@@ -10,6 +12,11 @@
 #include "crypto/ed25519.h"
 #include "models/fleet_board_post.h"
 #include "net/noise_transport.h"
+#include "net/connman.h"
+#include "net/v2_identity.h"
+#include "base/cleanse.h"
+#include "base/safe_alloc.h"
+#include "config/boot.h"
 #include "platform/clock.h"
 #include "test/mesh_stream_fixture.h"
 #include "test/mesh_stream_loopback.h"
@@ -85,6 +92,8 @@ static bool fbw_nodes_open(struct fbw *w)
     struct net_address addr;
     memset(&addr, 0, sizeof(addr));
     addr.svc.port = 18035;
+    addr.svc.addr.has_torv3 = true;
+    memset(addr.svc.addr.torv3, 0x37, sizeof addr.svc.addr.torv3);
     w->asker = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr,
                                "board-ask", true);
     w->answerer = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr,
@@ -104,6 +113,53 @@ static bool fbw_nodes_open(struct fbw *w)
     return w->ask_q && w->answer_q;
 }
 
+static bool fbc_wake_alt_sessions(struct fbw *w, struct fbc_wake_alt *alt)
+{
+    char req[320], resp[320], error[160];
+    uint8_t a[32], b[32], ap[32], bp[32];
+    bool ok = snprintf(req, sizeof req, "%s/reqB", w->dir) < (int)sizeof req &&
+              snprintf(resp, sizeof resp, "%s/resp", w->dir) < (int)sizeof resp &&
+              v2_identity_load_or_create(req, a, ap, error, sizeof error) &&
+              v2_identity_load_or_create(resp, b, bp, error, sizeof error) &&
+              memcmp(ap, w->f.term_peer.noise_pub, 32) == 0 &&
+              memcmp(bp, w->f.resp_noise_pub, 32) == 0 &&
+              mesh_term_handshake(a, b, &alt->ini, &alt->res);
+    memory_cleanse(a, sizeof a);
+    memory_cleanse(b, sizeof b);
+    return ok;
+}
+
+bool fbc_wake_alt_open(struct fbw *w, struct fbc_wake_alt *alt)
+{
+    if (!fbc_wake_alt_sessions(w, alt)) return false;
+    struct net_address addr = {0};
+    addr.svc.port = 18035;
+    alt->asker = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr, "wake-alt-ask", true);
+    alt->answerer = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr, "wake-alt-answer", false);
+    if (!alt->asker || !alt->answerer) return false;
+    alt->asker->transport = alt->ini;
+    alt->answerer->transport = alt->res;
+    alt->asker->state = PEER_HANDSHAKE_COMPLETE;
+    alt->answerer->state = PEER_HANDSHAKE_COMPLETE;
+    alt->ask_q = mesh_loop_sentinel(alt->asker);
+    alt->answer_q = mesh_loop_sentinel(alt->answerer);
+    return alt->ask_q && alt->answer_q;
+}
+
+void fbc_wake_alt_close(struct fbc_wake_alt *alt)
+{
+    mesh_loop_free_queue(alt->asker, alt->ask_q);
+    mesh_loop_free_queue(alt->answerer, alt->answer_q);
+    if (alt->asker) alt->asker->transport = NULL;
+    if (alt->answerer) alt->answerer->transport = NULL;
+    if (alt->asker) p2p_node_free(alt->asker);
+    if (alt->answerer) p2p_node_free(alt->answerer);
+    free(alt->ask_q);
+    free(alt->answer_q);
+    noise_transport_free(alt->ini);
+    noise_transport_free(alt->res);
+}
+
 bool fbw_open(struct fbw *w)
 {
     memset(w, 0, sizeof(*w));
@@ -111,6 +167,16 @@ bool fbw_open(struct fbw *w)
     w->fixture_open = mesh_term_fixture_open(&w->f, w->dir);
     if (!w->fixture_open || !fbw_nodes_open(w))
         return false;
+    static const struct app_context policy = {0};
+    struct node_signals signals = {0};
+    struct connman *cm = zcl_calloc(1, sizeof *cm, "fbw_connman");
+    if (!cm) return false;
+    if (!connman_init(cm, chain_params_get(), &signals)) {
+        free(cm);
+        return false;
+    }
+    w->svc.connman = cm;
+    w->svc.app_ctx = &policy;
     w->mp.net_mgr = &w->nm;
     w->mp.params = chain_params_get();
     w->svc.msg_processor = &w->mp;
@@ -144,6 +210,11 @@ void fbw_close(struct fbw *w)
     p2p_node_free(w->answerer);
     free(w->ask_q);
     free(w->answer_q);
+    if (w->svc.connman) {
+        connman_free(w->svc.connman);
+        free(w->svc.connman);
+        w->svc.connman = NULL;
+    }
     if (w->nodes_inited) {
         zcl_mutex_destroy(&w->nm.cs_nodes);
         zcl_mutex_destroy(&w->nm.cs_last_node_id);

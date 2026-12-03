@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: What the "board" stream lane (boot_fleet_board_fleet.c) and its
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: What the "board" stream lane (boot_fleet_board_fleet.c) and its
  * push half (boot_fleet_board_push.c) share: the state tag every board
  * stream state starts with, and the push half's callbacks and lane-tick
  * entry. The authority questions both ask are in
@@ -36,6 +37,13 @@ enum board_state_tag {
 
 /* A store refusal that can clear (role not yet granted, clock, quota, a full
  * or busy store): the pull offers the post again. */
+struct board_transport_stats;
+struct board_push_receipt;
+void board_push_opened(struct mesh_stream *st);
+void board_delivery_record(const uint8_t peer[32], const uint8_t ids[][32], uint8_t n,
+                           const struct board_push_receipt *receipt, const char *reason,
+                           int64_t at, const struct board_transport_stats *stats);
+void board_request_tick(void);
 bool board_refusal_retryable(enum fleet_board_result r);
 
 /* ── the push half (boot_fleet_board_push.c) ─────────────────────────── */

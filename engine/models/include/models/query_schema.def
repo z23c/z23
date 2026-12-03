@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
  *
- * The CLOSED identifier set for the typed model query builder.
+ * Purpose: Declare the closed identifier set for the typed model query builder.
  *
  * This file is the ONLY place a table or column name may enter SQL text.
  * models/query_builder.h turns each row here into an enum constant, and
@@ -213,6 +214,10 @@ QB_COLUMN(fleet_board_deliveries, peer)
 QB_COLUMN(fleet_board_deliveries, verdict)
 QB_COLUMN(fleet_board_deliveries, reason)
 QB_COLUMN(fleet_board_deliveries, at)
+QB_COLUMN(fleet_board_deliveries, transport)
+QB_COLUMN(fleet_board_deliveries, rtt_plus_one)
+QB_COLUMN(fleet_board_deliveries, direct_pushes)
+QB_COLUMN(fleet_board_deliveries, tor_pushes)
 
 /* wallet_send_once - engine/models/src/database_schema.c */
 QB_TABLE(wallet_send_once)

@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * Focused app-model tests. */
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Exercise app models and additive board transport migrations. */
 
 #include "test/test_core.h"
 #include "models/peer.h"
@@ -11,6 +12,7 @@
 #include "models/zmsg.h"
 #include "models/hodl_wave.h"
 #include "models/wallet_label.h"
+#include "models/database_internal.h"
 #include <unistd.h>
 
 /* Fixture cleanup without a shell: the path is absolute and may contain
@@ -711,9 +713,147 @@ static bool models_app_db_case(const char *leaf, enum models_app_case kind)
     return ok;
 }
 
+static bool board_transport_stamp_v93(struct node_db *db)
+{
+    int32_t version = 93;
+    if (!node_db_exec(db, "DELETE FROM schema_migrations WHERE version='094'"))
+        return false;
+    return node_db_state_set(db, "schema_version", &version, sizeof(version));
+}
+
+static int board_transport_scalar(struct node_db *db, const char *sql)
+{
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db->db, sql, -1, &stmt, NULL) != SQLITE_OK)
+        return -1;
+    int result = -1;
+    if (sqlite3_step(stmt) == SQLITE_ROW)
+        result = sqlite3_column_int(stmt, 0);
+    if (sqlite3_finalize(stmt) != SQLITE_OK)
+        return -1;
+    return result;
+}
+
+static int board_transport_deny_stamp(void *unused, int action,
+    const char *first, const char *second, const char *database,
+    const char *trigger)
+{
+    (void)unused; (void)second; (void)database; (void)trigger;
+    if (action != SQLITE_INSERT) return SQLITE_OK;
+    if (!first) return SQLITE_OK;
+    return !strcmp(first, "schema_migrations") ? SQLITE_DENY : SQLITE_OK;
+}
+
+/* Rebuild only this derived local-evidence table to obtain an exact v93
+ * fixture. Every case has a separate in-memory database. */
+static bool board_transport_fixture(struct node_db *db, const char *columns,
+                                     bool populated)
+{
+    char sql[2048];
+    if (!node_db_exec(db, "DROP TABLE fleet_board_deliveries")) return false;
+    int n = snprintf(sql, sizeof(sql),
+        "CREATE TABLE fleet_board_deliveries("
+        "post_id BLOB NOT NULL CHECK(length(post_id)=32),"
+        "peer BLOB NOT NULL CHECK(length(peer)=32),"
+        "verdict INTEGER NOT NULL CHECK(verdict BETWEEN 0 AND 4),"
+        "reason TEXT NOT NULL DEFAULT '' CHECK(length(reason)<=40),"
+        "at INTEGER NOT NULL CHECK(at>=0)%s,"
+        "PRIMARY KEY(post_id,peer)) WITHOUT ROWID;"
+        "CREATE INDEX idx_fleet_board_deliveries_at ON fleet_board_deliveries(at)", columns);
+    if (n < 0 || (size_t)n >= sizeof(sql)) return false;
+    if (!node_db_exec(db, sql)) return false;
+    if (!board_transport_stamp_v93(db)) return false;
+    if (!populated) return true;
+    return node_db_exec(db,
+        "INSERT INTO fleet_board_deliveries(post_id,peer,verdict,reason,at) "
+        "VALUES(zeroblob(32),zeroblob(32),1,'held',123)");
+}
+
+static bool board_transport_success(struct node_db *db, bool populated)
+{
+    if (node_db_migrate(db, NULL) <= 0) return false;
+    if (node_db_schema_version(db) != NODE_DB_SCHEMA_LATEST) return false;
+    if (board_transport_scalar(db, "SELECT count(*) FROM fleet_board_deliveries") != (int)populated)
+        return false;
+    if (populated && board_transport_scalar(db,
+        "SELECT count(*) FROM fleet_board_deliveries WHERE verdict=1 AND reason='held' AND at=123 "
+        "AND transport=0 AND rtt_plus_one=0 AND direct_pushes=0 AND tor_pushes=0") != 1)
+        return false;
+    if (!node_db_exec(db, "UPDATE fleet_board_deliveries SET transport=1,"
+                           "rtt_plus_one=8,direct_pushes=2,tor_pushes=3"))
+        return false;
+    /* An older binary's version stamp must accept the exact existing shape
+     * without changing evidence when the newer binary runs again. */
+    if (!board_transport_stamp_v93(db)) return false;
+    if (node_db_migrate(db, NULL) <= 0) return false;
+    if (board_transport_scalar(db,
+        "SELECT count(*) FROM fleet_board_deliveries WHERE transport=1 "
+        "AND rtt_plus_one=8 AND direct_pushes=2 AND tor_pushes=3") != (int)populated)
+        return false;
+    return node_db_migrate(db, NULL) == 0;
+}
+
+static bool board_transport_refusal(struct node_db *db, bool deny_stamp)
+{
+    int before = board_transport_scalar(db,
+        "SELECT count(*) FROM pragma_table_xinfo('fleet_board_deliveries')");
+    if (deny_stamp)
+        sqlite3_set_authorizer(db->db, board_transport_deny_stamp, NULL);
+    int result = node_db_migrate(db, NULL);
+    sqlite3_set_authorizer(db->db, NULL, NULL);
+    if (result != -1) return false;
+    if (node_db_schema_version(db) != 93) return false;
+    if (board_transport_scalar(db,
+        "SELECT count(*) FROM schema_migrations WHERE version='094'") != 0)
+        return false;
+    return board_transport_scalar(db,
+        "SELECT count(*) FROM pragma_table_xinfo('fleet_board_deliveries')") == before;
+}
+
+#define BOARD_TRANSPORT_TAIL ",rtt_plus_one INTEGER NOT NULL DEFAULT 0" \
+    ",direct_pushes INTEGER NOT NULL DEFAULT 0,tor_pushes INTEGER NOT NULL DEFAULT 0"
+
+static int board_transport_migration_cases(void)
+{
+    static const struct {
+        const char *name, *columns;
+        bool accepted, populated, deny_stamp;
+    } cases[] = {
+        {"fresh v93", "", true, false, false},
+        {"populated v93 defaults", "", true, true, false},
+        {"case-insensitive exact columns", ",TRANSPORT integer NOT NULL DEFAULT 0" BOARD_TRANSPORT_TAIL, true, true, false},
+        {"partial columns", ",transport INTEGER NOT NULL DEFAULT 0", false, false, false},
+        {"wrong type", ",transport TEXT NOT NULL DEFAULT 0" BOARD_TRANSPORT_TAIL, false, false, false},
+        {"nullable", ",transport INTEGER DEFAULT 0" BOARD_TRANSPORT_TAIL, false, false, false},
+        {"wrong default", ",transport INTEGER NOT NULL DEFAULT 1" BOARD_TRANSPORT_TAIL, false, false, false},
+        {"missing default", ",transport INTEGER NOT NULL" BOARD_TRANSPORT_TAIL, false, false, false},
+        {"generated column", ",transport INTEGER GENERATED ALWAYS AS (0) VIRTUAL NOT NULL" BOARD_TRANSPORT_TAIL, false, false, false},
+        {"stamp refusal rolls back additions", "", false, true, true},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        printf("Board transport migration %s... ", cases[i].name);
+        struct node_db db = {0};
+        bool ok = node_db_open(&db, ":memory:");
+        if (ok) ok = board_transport_fixture(&db, cases[i].columns, cases[i].populated);
+        if (ok) {
+            if (cases[i].accepted) ok = board_transport_success(&db, cases[i].populated);
+            else ok = board_transport_refusal(&db, cases[i].deny_stamp);
+        }
+        if (ok && cases[i].deny_stamp) ok = board_transport_success(&db, true);
+        if (db.open) node_db_close(&db);
+        printf("%s\n", ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+#undef BOARD_TRANSPORT_TAIL
+
 int test_model_app(void)
 {
     int failures = 0;
+    failures += board_transport_migration_cases();
 
     failures += !swap_contract_rejects_empty_accepts_valid();
     failures += !swap_contract_rejects_non_hex_and_zero_amount();

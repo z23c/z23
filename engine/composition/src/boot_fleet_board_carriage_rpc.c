@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The "carriage" object of the read-only `fleet_board op=status`
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The "carriage" object of the read-only `fleet_board op=status`
  * reply: the fleet carriage lane's pull and push counters
  * (struct boot_fleet_board_fleet_counts), each under its own name, so an
  * operator sees pushes queued, opened, stored, held, deferred, refused and
@@ -178,6 +179,23 @@ static bool carriage_push_in(struct json_value *into,
  * peer_master_fingerprint `ops mesh pair list` shows), the last pull tried and the last answer drained (0: never),
  * its counts, and the reason the last pull did not happen or land ("" when
  * none is on record). */
+bool board_transport_json(struct json_value *out, const struct board_transport_stats *s)
+{
+    struct json_value nil;
+    json_init(&nil);
+    json_set_null(&nil);
+    bool ok = s->transport == BOARD_TRANSPORT_UNKNOWN
+        ? json_push_kv(out, "transport", &nil)
+        : json_push_kv_str(out, "transport",
+              s->transport == BOARD_TRANSPORT_DIRECT ? "direct_tcp" : "tor");
+    if (ok) ok = s->rtt_plus_one > 0
+        ? json_push_kv_int(out, "last_rtt_ms", s->rtt_plus_one - 1)
+        : json_push_kv(out, "last_rtt_ms", &nil);
+    json_free(&nil);
+    return ok && json_push_kv_int(out, "direct_pushes", s->direct_pushes) &&
+                 json_push_kv_int(out, "tor_pushes", s->tor_pushes);
+}
+
 static bool carriage_peer_row(struct json_value *peers,
                               const struct board_carriage_peer *p)
 {
@@ -191,7 +209,8 @@ static bool carriage_peer_row(struct json_value *peers,
     struct json_value o;
     json_init(&o);
     json_set_object(&o);
-    bool ok = json_push_kv_str(&o, "peer", hex) &&
+    bool ok = board_transport_json(&o, &p->stats) &&
+              json_push_kv_str(&o, "peer", hex) &&
               json_push_kv_int(&o, "last_pull_attempt_at",
                                p->last_pull_attempt_at) &&
               json_push_kv_int(&o, "last_answer_at", p->last_answer_at) &&

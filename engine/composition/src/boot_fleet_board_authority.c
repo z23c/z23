@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: Who the "board" stream lane serves, pulls from and pushes to:
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Who the "board" stream lane serves, pulls from and pushes to:
  * the pairing rows, the peer's delegation and whether it is current, the read
  * role and the fleet roster, each asked the same way by the answering half
  * (boot_fleet_board_fleet.c), the asking half and the push
@@ -16,6 +17,14 @@
 #include "boot_fleet_board_authority_internal.h"
 
 #include "boot_mesh_status_internal.h"
+#include "boot_fleet_board_roster_internal.h"
+#include "config/mesh_stream.h"
+#include "config/boot.h"
+#include "config/boot_internal.h"
+#include "config/boot_mesh_route.h"
+#include "models/fleet_board_delivery.h"
+#include "net/msgprocessor.h"
+#include "net/net.h"
 #include "config/boot_fleet_roster.h"
 #include "config/boot_zcode_dht.h"
 #include "config/boot_zcode_dht_access.h"
@@ -34,6 +43,58 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* A live authenticated direct link needs no published dial endpoint. Only
+ * soft route outcomes reach here; hard refusals always take precedence. */
+static struct p2p_node *board_existing_route(struct boot_svc_ctx *svc,
+    const struct db_mesh_pairing *row, struct board_route *route, bool allow_tor)
+{
+    struct net_manager *nm = svc->msg_processor->net_mgr;
+    struct p2p_node *peer = boot_mesh_find_transport_peer(
+        nm, row->peer_noise_pubkey, true, &route->session);
+    if (peer) {
+        route->transport = BOARD_TRANSPORT_DIRECT;
+        return peer;
+    }
+    if (!allow_tor || !svc->app_ctx || svc->app_ctx->no_tor)
+        return NULL;
+    peer = boot_mesh_find_transport_peer(nm, row->peer_noise_pubkey, false, &route->session);
+    if (peer) route->transport = BOARD_TRANSPORT_TOR;
+    return peer;
+}
+
+/* Purpose: Bind the board decision to one authenticated transport. */
+bool board_select_route(struct boot_svc_ctx *svc, const struct db_mesh_pairing *row,
+                        int64_t now, struct board_route *route)
+{
+    *route = (struct board_route){.verdict = BOOT_MESH_ROUTE_UNAVAILABLE};
+    int64_t ms = platform_time_monotonic_ms();
+    if (now <= 0 || ms <= 0 || !mesh_pairing_allows(row, MESH_PAIRING_CAP_STATUS_READ, now))
+        return false;
+    struct p2p_node *peer = NULL;
+    enum boot_mesh_route_result verdict = boot_mesh_route_acquire(
+        svc, row, (uint64_t)now, (uint64_t)ms, &peer, &route->session);
+    route->verdict = verdict;
+    switch (verdict) {
+    case BOOT_MESH_ROUTE_ACQUIRED:
+        route->transport = BOARD_TRANSPORT_DIRECT;
+        break;
+    case BOOT_MESH_ROUTE_NO_ENDPOINT:
+    case BOOT_MESH_ROUTE_EXHAUSTED:
+        peer = board_existing_route(svc, row, route, true);
+        break;
+    case BOOT_MESH_ROUTE_PENDING:
+    case BOOT_MESH_ROUTE_RESOURCE_DEFERRED:
+        peer = board_existing_route(svc, row, route, false);
+        break;
+    default:
+        return false;
+    }
+    if (!peer) return false;
+    route->over_budget = net_send_over_budget(peer);
+    p2p_node_release(peer);
+    return true;
+}
 
 static _Atomic uint64_t g_delegation_refused;
 static _Atomic uint64_t g_role_refused;
@@ -415,7 +476,8 @@ static enum fleet_board_push_refusal board_disclosure_row(
  * `record` the newest is judged again recording (only when it is not the
  * only row, which is judged recording at once). No allowing row: PAIRING. */
 static enum fleet_board_push_refusal board_disclosure(
-    const uint8_t peer_noise_static[32], bool record, uint8_t online_out[32])
+    const uint8_t peer_noise_static[32], bool record, uint8_t online_out[32],
+    struct db_mesh_pairing *authorized)
 {
     struct node_db *ndb = app_runtime_node_db();
     if (!ndb || !app_runtime_node_db_handle_open(ndb))
@@ -432,8 +494,10 @@ static enum fleet_board_push_refusal board_disclosure(
         enum fleet_board_push_refusal r = board_disclosure_row(
             ndb, &rows[i], peer_noise_static, now, record && n == 1,
             online_out);
-        if (r == FLEET_BOARD_PUSH_REFUSALS)
+        if (r == FLEET_BOARD_PUSH_REFUSALS) {
+            if (authorized) *authorized = rows[i];
             return r;
+        }
         if (i == 0)
             newest = r;
     }
@@ -445,14 +509,20 @@ static enum fleet_board_push_refusal board_disclosure(
 
 bool board_accept_authorized(const uint8_t peer_noise_static[32])
 {
-    return board_disclosure(peer_noise_static, true, NULL) ==
+    return board_disclosure(peer_noise_static, true, NULL, NULL) ==
            FLEET_BOARD_PUSH_REFUSALS;
 }
 
 enum fleet_board_push_refusal board_push_disclosure(
     const uint8_t peer_noise_static[32], uint8_t online_out[32])
 {
-    return board_disclosure(peer_noise_static, false, online_out);
+    return board_disclosure(peer_noise_static, false, online_out, NULL);
+}
+
+enum fleet_board_push_refusal board_push_authorized_row(
+    const uint8_t noise[32], uint8_t online[32], struct db_mesh_pairing *row)
+{
+    return board_disclosure(noise, false, online, row);
 }
 
 void board_authority_counts(struct boot_fleet_board_fleet_counts *out)
@@ -520,3 +590,31 @@ bool board_author_may_post(struct board_author_memo *m,
     }
     return m->allowed;
 }
+
+#ifdef ZCL_TESTING
+bool boot_fleet_board_fleet_test_pull(const uint8_t peer_noise[32],
+                                      const uint8_t peer_box_id[32])
+{
+    struct boot_svc_ctx *svc = mesh_stream_test_context();
+    struct noise_transport_snapshot snap;
+    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr) return false;
+    struct p2p_node *node = boot_mesh_find_session_peer(
+        svc->msg_processor->net_mgr, peer_noise, &snap);
+    if (!node) return board_open_pull(peer_noise, peer_box_id, NULL);
+    p2p_node_release(node);
+    return board_open_pull(peer_noise, peer_box_id, &snap);
+}
+
+void boot_fleet_board_fleet_test_pull_paired(int64_t now)
+{
+    if (now > 0)
+        board_pull_paired_peers(mesh_stream_test_context(), now);
+}
+
+bool boot_fleet_board_fleet_test_pull_roster(struct boot_svc_ctx *svc,
+                                             const uint8_t peer_noise[32])
+{
+    return board_open_roster_pull(svc, peer_noise);
+}
+
+#endif

@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The "board" mesh stream service for FLEET-scope posts between
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The "board" mesh stream service for FLEET-scope posts between
  * PAIRED peers (config/boot_fleet_board.h). One registration serves both
  * halves; the tick verifies and stores. The push rides the same tick.
  */
@@ -96,7 +97,12 @@ static struct board_inbox_slot g_inbox[FLEET_BOARD_FLEET_INBOX_MAX];
 static struct board_cursor g_cursors[FLEET_BOARD_FLEET_CURSOR_SLOTS];
 static bool g_cursors_loaded;
 static struct liveness_contract g_contract;
-static supervisor_child_id g_child = SUPERVISOR_INVALID_ID;
+static _Atomic supervisor_child_id g_child = SUPERVISOR_INVALID_ID;
+
+void board_request_tick(void)
+{
+    supervisor_request_tick(atomic_load(&g_child));
+}
 static int64_t g_last_pull;
 static int64_t g_last_second; /* the once-a-second work last ran here */
 static int64_t g_last_roster_publish;
@@ -575,6 +581,7 @@ bool boot_fleet_board_fleet_register_service(void)
      * read role checked in on_open is what narrows it. */
     service.required_pairing_capability = MESH_PAIRING_CAP_STATUS_READ;
     service.on_open = board_service_open;
+    service.on_local_open = board_push_opened;
     service.on_data = board_service_data;
     service.on_close = board_service_close;
     service.on_tick = board_service_tick;
@@ -1017,24 +1024,28 @@ static bool board_live_visitor(struct mesh_stream *st, void *ctx)
 /* Open one pull stream, which owns `p` from here on when it opens. */
 static bool board_stream_open(const char *service,
                               const uint8_t peer_noise[32],
+                              const struct noise_transport_snapshot *session,
                               const uint8_t *frame, size_t frame_len,
                               struct board_pull_state *p)
 {
+    const struct board_ask ask = p->ask;
+    bool paired = !ask.roster;
     uint64_t stream_id = 0;
-    if (!p->ask.roster)
-        board_observe(p->ask.peer_box_id, NULL, p->ask.after, 0, 0,
+    if (paired)
+        board_observe(ask.peer_box_id, NULL, ask.after, 0, 0,
                       FLEET_BOARD_OBS_OPEN_ATTEMPT, false, false, NULL);
-    enum mesh_stream_refusal refusal = mesh_stream_open(
-        service, peer_noise, 0, frame, frame_len, p, &stream_id);
-    if (!p->ask.roster)
-        board_carriage_pull(p->ask.peer_box_id, board_now(),
+    enum mesh_stream_refusal refusal = session
+        ? mesh_stream_open_bound(service, peer_noise, session, 0, frame, frame_len, p, &stream_id)
+        : MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
+    if (paired)
+        board_carriage_pull(ask.peer_box_id, board_now(),
                             refusal == MESH_STREAM_OK,
                             refusal == MESH_STREAM_REFUSED_PEER_NOT_CONNECTED,
                             mesh_stream_refusal_string(refusal));
     if (refusal == MESH_STREAM_OK)
         return true;
-    if (!p->ask.roster)
-        board_observe(p->ask.peer_box_id, NULL, p->ask.after, 0, (int)refusal,
+    if (paired)
+        board_observe(ask.peer_box_id, NULL, ask.after, 0, (int)refusal,
                       FLEET_BOARD_OBS_OPEN_FAILURE, false, false, NULL);
     if (refusal != MESH_STREAM_REFUSED_PEER_NOT_CONNECTED)
         boot_fleet_board_stage_warn("fleet pull not opened", BOARD_STAGE_STREAM,
@@ -1045,8 +1056,8 @@ static bool board_stream_open(const char *service,
 
 /* The one PULL this protocol has, toward a peer the caller has already
  * verified. The lane and the loopback test both enter here. */
-static bool board_open_pull(const uint8_t peer_noise[32],
-                            const uint8_t peer_box_id[32])
+bool board_open_pull(const uint8_t peer_noise[32], const uint8_t peer_box_id[32],
+                     const struct noise_transport_snapshot *session)
 {
     struct board_pull_state *p =
         zcl_calloc(1, sizeof *p, "fleet_board_pull");
@@ -1057,7 +1068,7 @@ static bool board_open_pull(const uint8_t peer_noise[32],
     board_plan_pull(&p->ask);
     uint8_t frame[FLEET_BOARD_FLEET_PULL_BYTES];
     size_t frame_len = board_pull_encode(p->ask.after, frame);
-    return board_stream_open(FLEET_BOARD_FLEET_SERVICE_NAME, peer_noise, frame,
+    return board_stream_open(FLEET_BOARD_FLEET_SERVICE_NAME, peer_noise, session, frame,
                              frame_len, p);
 }
 
@@ -1097,7 +1108,7 @@ bool board_open_roster_pull(struct boot_svc_ctx *svc,
         return false;
     }
     frame_len += FLEET_BOARD_ROSTER_PROOF_BYTES;
-    return board_stream_open(FLEET_BOARD_ROSTER_SERVICE_NAME, peer_noise, frame,
+    return board_stream_open(FLEET_BOARD_ROSTER_SERVICE_NAME, peer_noise, &snap, frame,
                              frame_len, p);
 }
 
@@ -1132,7 +1143,7 @@ eligible:
     return !probe.found;
 }
 
-static void board_pull_paired_peers(int64_t now)
+void board_pull_paired_peers(struct boot_svc_ctx *svc, int64_t now)
 {
     struct node_db *ndb = app_runtime_node_db();
     if (!ndb || !app_runtime_node_db_handle_open(ndb))
@@ -1144,9 +1155,13 @@ static void board_pull_paired_peers(int64_t now)
     int count = db_mesh_pairing_list(ndb, rows, FLEET_BOARD_FLEET_PEERS_MAX);
     for (int i = 0; i < count; i++) {
         struct vcs_zcode_dht_delegation peer;
-        if (board_peer_due(ndb, &rows[i], now, &peer))
-            (void)board_open_pull(rows[i].peer_noise_pubkey,
-                                  peer.doc.master_pubkey);
+        if (!board_peer_due(ndb, &rows[i], now, &peer))
+            continue;
+        struct board_route route;
+        bool found = board_select_route(svc, &rows[i], now, &route);
+        if (board_open_pull(rows[i].peer_noise_pubkey, peer.doc.master_pubkey,
+                            found ? &route.session : NULL))
+            board_transport_pulled(peer.doc.master_pubkey, route.transport);
     }
     free(rows);
 }
@@ -1250,7 +1265,7 @@ static void board_tick_at(struct boot_svc_ctx *svc, int64_t now)
     struct vcs_package_store *host_store = vcs_package_store_global();
     if (host_store) (void)boot_app_host_tick(ndb, host_store, now);
     board_publish_roster_due(ndb, now);
-    board_pull_paired_peers(now);
+    board_pull_paired_peers(svc, now);
     (void)board_pull_roster_peers(svc, ndb, now);
 }
 
@@ -1352,30 +1367,17 @@ void boot_fleet_board_fleet_shutdown(void)
 }
 
 #ifdef ZCL_TESTING
+bool boot_fleet_board_test_tick_requested(void)
+{
+    return atomic_load(&g_contract.tick_pending);
+}
+
 void boot_fleet_board_fleet_test_bind(struct node_db *serve_db)
 {
     board_lock();
     g_test_db = serve_db;
     board_forget_locked();
     board_unlock();
-}
-
-bool boot_fleet_board_fleet_test_pull(const uint8_t peer_noise[32],
-                                      const uint8_t peer_box_id[32])
-{
-    return board_open_pull(peer_noise, peer_box_id);
-}
-
-void boot_fleet_board_fleet_test_pull_paired(int64_t now)
-{
-    if (now > 0)
-        board_pull_paired_peers(now);
-}
-
-bool boot_fleet_board_fleet_test_pull_roster(struct boot_svc_ctx *svc,
-                                             const uint8_t peer_noise[32])
-{
-    return board_open_roster_pull(svc, peer_noise);
 }
 
 size_t boot_fleet_board_fleet_test_pull_roster_lane(struct boot_svc_ctx *svc,

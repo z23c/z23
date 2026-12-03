@@ -1,4 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
  * Purpose: Prove bounded, identity-pinned direct mesh route acquisition. */
 
 #include "test/test_core.h"
@@ -122,7 +123,9 @@ static int route_test_match(struct connman *cm)
     return failures;
 }
 
-static int route_test_exhaustion(struct connman *cm)
+static int route_test_exhaustion(struct connman *cm,
+                                 enum boot_mesh_route_observation fresh,
+                                 enum boot_mesh_route_result expected)
 {
     int failures = 0;
     TEST_CASE("mesh route: three bounded attempts exhaust without fallback") {
@@ -151,6 +154,8 @@ static int route_test_exhaustion(struct connman *cm)
         ASSERT_EQ(boot_mesh_route_test_step(
                       id, &endpoint, BOOT_MESH_ROUTE_OBS_NONE, true, 16100,
                       cm, &attempts), BOOT_MESH_ROUTE_EXHAUSTED);
+        ASSERT_EQ(boot_mesh_route_test_step(id, &endpoint, fresh, true, 16200,
+                                           cm, &attempts), expected);
     } TEST_END
     return failures;
 }
@@ -197,7 +202,12 @@ int test_mesh_route(void)
     int failures = route_test_admission(&cm) + route_test_queue(&cm) +
                    route_test_terminal_recovery(&cm) +
                    route_test_downgrade(&cm) + route_test_match(&cm) +
-                   route_test_exhaustion(&cm) +
+                   route_test_exhaustion(&cm, BOOT_MESH_ROUTE_OBS_WRONG_NOISE,
+                                         BOOT_MESH_ROUTE_IDENTITY_MISMATCH) +
+                   route_test_exhaustion(&cm, BOOT_MESH_ROUTE_OBS_PLAINTEXT,
+                                         BOOT_MESH_ROUTE_DOWNGRADE) +
+                   route_test_exhaustion(&cm, BOOT_MESH_ROUTE_OBS_MATCHED_NOISE,
+                                         BOOT_MESH_ROUTE_ACQUIRED) +
                    route_test_abandoned_reclaim(&cm);
     boot_mesh_route_reset();
     connman_free(&cm);

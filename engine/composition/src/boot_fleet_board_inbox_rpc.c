@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The board's per-agent read views on the `fleet_board` RPC:
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The board's per-agent read views on the `fleet_board` RPC:
  * `inbox` (replies, mail and mentions for this agent),
  * `inbox_wait` (the same, held open until a row arrives) and `delivery`
  * (what each peer answered when this box pushed it a post).
@@ -37,6 +38,7 @@
 #include "base/hex.h"
 #include "json/json.h"
 #include "models/fleet_board_delivery.h"
+#include "boot_fleet_board_carriage_peers_internal.h"
 #include "models/fleet_board_inbox.h"
 #include "models/fleet_board_post.h"
 #include "net/v2_identity.h"
@@ -590,24 +592,31 @@ void fb_op_inbox_wait(struct node_db *ndb, const struct json_value *in,
 
 /* ── delivery ──────────────────────────────────────────────────────────── */
 
-static bool fb_delivery_row(struct json_value *peers,
-                            const struct db_fleet_board_delivery *d,
-                            int64_t counts[FLEET_BOARD_DELIVERY_VERDICTS])
+static bool fb_delivery_peer_key(struct json_value *item,
+                                 const struct db_fleet_board_delivery *d)
 {
     char peer[65], fingerprint_hex[65];
     uint8_t fingerprint[32];
     zcl_hex_encode(d->peer, 32, peer);
     bool has_fingerprint = v2_identity_public_fingerprint(d->peer, fingerprint);
     if (has_fingerprint) zcl_hex_encode(fingerprint, sizeof(fingerprint), fingerprint_hex);
+    return json_push_kv_str(item, "peer", peer) &&
+           (!has_fingerprint || json_push_kv_str(item, "peer_noise_fingerprint_sha3", fingerprint_hex));
+}
+
+static bool fb_delivery_row(struct json_value *peers,
+                            const struct db_fleet_board_delivery *d,
+                            int64_t counts[FLEET_BOARD_DELIVERY_VERDICTS])
+{
     struct json_value item;
     json_init(&item);
     json_set_object(&item);
-    bool ok = json_push_kv_str(&item, "peer", peer) &&
-              (!has_fingerprint || json_push_kv_str(&item, "peer_noise_fingerprint_sha3", fingerprint_hex)) &&
+    bool ok = fb_delivery_peer_key(&item, d) &&
               json_push_kv_str(&item, "verdict",
                                fleet_board_delivery_verdict_name(d->verdict)) &&
               (!d->reason[0] || json_push_kv_str(&item, "reason", d->reason)) &&
               (!fleet_board_delivery_is_local(d) || json_push_kv_str(&item, "source", "local_observation")) &&
+              board_transport_json(&item, &d->stats) &&
               json_push_kv_int(&item, "at", d->at) &&
               json_push_back(peers, &item);
     json_free(&item);

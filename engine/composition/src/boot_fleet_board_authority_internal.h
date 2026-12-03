@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The "board" stream lane's authority questions
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The "board" stream lane's authority questions
  * (boot_fleet_board_authority.c), shared by the answering and asking halves
  * (boot_fleet_board_fleet.c) and the push (boot_fleet_board_push.c), so each
  * asks exactly the same thing. */
@@ -12,6 +13,27 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "config/boot_mesh_route.h"
+#include "net/noise_transport.h"
+
+struct board_route {
+    struct noise_transport_snapshot session;
+    int transport;
+    bool over_budget;
+    enum boot_mesh_route_result verdict;
+};
+struct boot_svc_ctx;
+struct db_mesh_pairing;
+/* Open a verified paired pull on the selected authenticated session. */
+bool board_open_pull(const uint8_t peer_noise[32], const uint8_t peer_box_id[32],
+                     const struct noise_transport_snapshot *session);
+/* Run one due-pull pass over the pairing rows. */
+void board_pull_paired_peers(struct boot_svc_ctx *svc, int64_t now);
+bool board_select_route(struct boot_svc_ctx *svc, const struct db_mesh_pairing *row,
+                        int64_t now, struct board_route *route);
+enum fleet_board_push_refusal board_push_authorized_row(
+    const uint8_t noise[32], uint8_t online[32], struct db_mesh_pairing *row);
 
 struct fleet_board_post;
 struct db_mesh_pairing;

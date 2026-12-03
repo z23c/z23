@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: Fleet board / wiki gossip — inventory, fetch, and post delivery,
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Fleet board / wiki gossip — inventory, fetch, and post delivery,
  * multiplexed on the existing `zpkgswm` frame.
  *
  * The board adds NO P2P command of its own. It rides the swarm frame the
@@ -743,6 +744,8 @@ void boot_fleet_board_fleet_test_bind_third_peer(
     const struct vcs_zcode_dht_delegation *peer_delegation);
 size_t boot_fleet_board_fleet_test_push_send(struct boot_svc_ctx *svc,
                                              struct node_db *store);
+bool boot_fleet_board_test_tick_requested(void);
+void board_push_test_clock_us(int64_t us);
 size_t boot_fleet_board_fleet_test_push_commit(struct node_db *store);
 void boot_fleet_board_fleet_test_pre_push_dispatch(bool on);
 void boot_fleet_board_fleet_test_push_forget_inbox(void);

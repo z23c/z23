@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The push's fan-out (config/boot_fleet_board.h, PUSH). A new FLEET
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The push's fan-out (config/boot_fleet_board.h, PUSH). A new FLEET
  * post from the local post path is offered, in the same sending round as its
  * addressed push, to every paired peer that has a live session now and that
  * the answering half's own disclosure decision (board_push_disclosure: the
@@ -23,6 +24,8 @@
 
 #include "boot_fleet_board_push_round_internal.h"
 #include "boot_fleet_board_push_internal.h"
+#include "boot_fleet_board_frame_internal.h"
+#include "base/safe_alloc.h"
 
 #include "boot_fleet_board_authority_internal.h"
 #include "boot_fleet_board_roster_internal.h"
@@ -39,6 +42,56 @@
 
 #include <stdatomic.h>
 #include <string.h>
+
+/* The pull's own disclosure decision for `lead`'s Noise key
+ * (board_push_disclosure), counted as a push judgment when it refuses; its
+ * row must prove `to`. Then the link: connected, under its send budget, not
+ * an older node this session, and no push to it already open. */
+int board_push_link(const struct push_round *r, struct push_peer *p)
+{
+    if (!p->route_checked) {
+        p->route_checked = true;
+        memcpy(p->route_pairing, p->authorized.pairing_id, sizeof p->route_pairing);
+        (void)board_select_route(r->svc, &p->authorized, r->now, &p->route);
+    }
+    if (strcmp(p->route_pairing, p->authorized.pairing_id) != 0) {
+        p->route.transport = BOARD_TRANSPORT_UNKNOWN;
+        p->route.verdict = BOOT_MESH_ROUTE_IDENTITY_MISMATCH;
+        p->n = 0;
+    }
+    if (!p->route.transport) {
+        switch (p->route.verdict) {
+        case BOOT_MESH_ROUTE_PENDING:
+        case BOOT_MESH_ROUTE_BUSY:
+        case BOOT_MESH_ROUTE_RESOURCE_DEFERRED:
+            return PUSH_HOLD;
+        default:
+            return FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED;
+        }
+    }
+    return p->route.over_budget ? FLEET_BOARD_PUSH_SKIP_OVER_BUDGET : PUSH_OK;
+}
+
+/* Add the resolved post to the peer's push. A push that is full waits for
+ * the next tick; a post that cannot ride an OPEN alone is never pushed. */
+int board_push_batch_add(struct push_round *r, struct push_peer *p,
+                         const struct push_queued *q)
+{
+    for (size_t i = 0; i < p->n; ++i)
+        if (!memcmp(p->ids[i], q->id, 32)) return PUSH_UNASKED;
+    if (!p->frame) {
+        p->frame = zcl_malloc(FLEET_BOARD_PUSH_MAX, "fleet_board_push_frame");
+        if (!p->frame)
+            return FLEET_BOARD_PUSH_SKIP_OPEN_FAILED;
+        board_push_begin(p->frame);
+        p->len = FLEET_BOARD_PUSH_HEAD;
+    }
+    if (board_push_append_post(p->frame, &p->len, &r->row->post)) {
+        memcpy(p->ids[p->n++], q->id, 32);
+        return PUSH_OK;
+    }
+    return p->n == 0 ? FLEET_BOARD_PUSH_SKIP_TOO_LARGE : PUSH_HOLD;
+}
 
 static _Atomic uint64_t g_fanout;
 static _Atomic uint64_t g_fanout_refused[FLEET_BOARD_PUSH_REFUSALS];
@@ -70,20 +123,20 @@ static int fanout_link(const struct push_round *r, const uint8_t noise[32],
 static int fanout_judge(const struct push_round *r, struct push_peer *lead)
 {
     const uint8_t *noise = lead->row.peer_noise_pubkey;
-    struct noise_transport_snapshot snap;
-    int link = fanout_link(r, noise, &snap);
-    if (link == FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED)
-        return link;
+    struct noise_transport_snapshot any;
+    if (fanout_link(r, noise, &any) == FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED)
+        return FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED;
     enum fleet_board_push_refusal refusal =
-        board_push_disclosure(noise, lead->fan_to);
+        board_push_authorized_row(noise, lead->fan_to, &lead->authorized);
     if (refusal != FLEET_BOARD_PUSH_REFUSALS) {
         atomic_fetch_add_explicit(&g_fanout_refused[refusal], 1,
                                   memory_order_relaxed);
         return FLEET_BOARD_PUSH_SKIP_INELIGIBLE;
     }
+    int link = board_push_link(r, lead);
     if (link != PUSH_OK)
         return link;
-    if (board_push_session_unsupported(noise, &snap))
+    if (board_push_session_unsupported(noise, &lead->route.session))
         return FLEET_BOARD_PUSH_SKIP_UNSUPPORTED;
     return board_push_out_live(noise) ? PUSH_HOLD : PUSH_OK;
 }

@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The fleet board's per-peer carriage state: for each paired peer
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The fleet board's per-peer carriage state: for each paired peer
  * the lane decided about, when it last tried a pull, when it last drained
  * an answer, how many of each, and the one named reason the most recent
  * pull did not happen or did not land. Read by `fleet board status`
@@ -10,6 +11,7 @@
 #define ZCL_BOOT_FLEET_BOARD_CARRIAGE_PEERS_INTERNAL_H
 
 #include "config/boot_fleet_board.h"
+#include "models/fleet_board_delivery.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -35,6 +37,7 @@ enum board_carriage_reason {
 #define BOARD_CARRIAGE_DETAIL_MAX 96u
 
 struct board_carriage_peer {
+    struct board_transport_stats stats;
     uint8_t peer[32];             /* the peer's master key, as the lane names it */
     int64_t last_pull_attempt_at; /* 0: never */
     int64_t last_answer_at;       /* 0: never */
@@ -45,6 +48,12 @@ struct board_carriage_peer {
     uint64_t stored;  /* posts those answers added */
     uint64_t refused; /* answers refused, or pulls closed without one */
 };
+
+struct json_value;
+bool board_transport_json(struct json_value *out, const struct board_transport_stats *s);
+void board_transport_opened(const uint8_t master[32], struct board_transport_stats *s);
+void board_transport_pulled(const uint8_t master[32], int transport);
+void board_transport_receipt(const uint8_t master[32], int64_t rtt_plus_one);
 
 /* The reason name: "pairing_window_closed" ... ("" for none). */
 const char *board_carriage_reason_name(enum board_carriage_reason r);

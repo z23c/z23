@@ -1,4 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Exercise board replication across selected live Noise sessions.
  *
  * Fleet-board replication between two nodes under faults: the pull, the
  * cursor and the ingest, with the stage of every refusal named. Then
@@ -18,6 +20,11 @@
 #include "chain/chainparams.h"
 #include "config/boot_fleet_board.h"
 #include "config/mesh_stream.h"
+#include "config/boot_mesh_route.h"
+#include "base/hex.h"
+#include "config/boot.h"
+#include "../../../engine/composition/src/boot_fleet_board_carriage_peers_internal.h"
+#include "../../../engine/composition/src/boot_fleet_board_push_internal.h"
 #include "json/json.h"
 #include "models/fleet_board_post.h"
 #include "models/mesh_pairing.h"
@@ -1458,6 +1465,8 @@ static bool rfo_third_node(struct rfo *o)
     struct net_address addr;
     memset(&addr, 0, sizeof addr);
     addr.svc.port = 18036;
+    addr.svc.addr.has_torv3 = true;
+    memset(addr.svc.addr.torv3, 0x41, sizeof addr.svc.addr.torv3);
     o->third_node = p2p_node_create(&o->w.nm, ZCL_INVALID_SOCKET, &addr,
                                     "board-third", false);
     if (!o->third_node)
@@ -1979,6 +1988,263 @@ static int test_rep_push_skip_bounds(void)
     return failures;
 }
 
+enum rep_path { REP_DIRECT, REP_INBOUND, REP_INBOUND_PENDING, REP_TOR, REP_EXHAUSTED,
+    REP_WRONG, REP_PLAIN, REP_AMBIGUOUS, REP_DISABLED };
+
+static bool rep_direct(enum rep_path mode)
+{
+    return mode == REP_DIRECT || mode == REP_INBOUND || mode == REP_INBOUND_PENDING;
+}
+
+static bool rep_can_open(enum rep_path mode)
+{
+    return rep_direct(mode) || mode == REP_TOR || mode == REP_EXHAUSTED;
+}
+
+struct rep_paths {
+    struct fbc_wake_alt alt;
+    struct p2p_node *nodes[5];
+    struct net_address endpoint;
+};
+
+static bool rep_route_setup(struct rfo *o, struct rep_paths *p, enum rep_path mode)
+{
+    bool missing = mode == REP_TOR || mode == REP_DISABLED || mode == REP_INBOUND;
+    boot_mesh_route_test_lookup(o->addressee.doc.master_pubkey,
+                                missing ? NULL : &p->endpoint, mode == REP_AMBIGUOUS);
+    if (mode != REP_EXHAUSTED) return true;
+    uint8_t attempts = 0;
+    uint64_t ms = (uint64_t)platform_time_monotonic_ms();
+    struct db_mesh_pairing rows[FLEET_BOARD_FLEET_PEERS_MAX];
+    int n = db_mesh_pairing_list(&o->w.f.ndb, rows, FLEET_BOARD_FLEET_PEERS_MAX);
+    const struct db_mesh_pairing *row = NULL;
+    for (int i = 0; i < n; i++)
+        if (!memcmp(rows[i].peer_master_pubkey, o->addressee.doc.master_pubkey, 32))
+            row = &rows[i];
+    if (!row) return false;
+    (void)boot_mesh_route_test_step(row->pairing_id, &p->endpoint,
+        BOOT_MESH_ROUTE_OBS_NONE, false, ms, o->w.svc.connman, &attempts);
+    return boot_mesh_route_test_step(row->pairing_id, &p->endpoint,
+        BOOT_MESH_ROUTE_OBS_NONE, false, ms + BOOT_MESH_ROUTE_LIFETIME_MS,
+        o->w.svc.connman, &attempts) == BOOT_MESH_ROUTE_EXHAUSTED;
+}
+
+static bool rep_paths_open(struct rfo *o, struct rep_paths *p, enum rep_path mode)
+{
+    struct fbw *w = &o->w;
+    if (!fbc_wake_alt_open(w, &p->alt)) return false;
+    const uint8_t ip[4] = {127, 0, 0, 13};
+    net_address_init(&p->endpoint);
+    net_addr_set_ipv4(&p->endpoint.svc.addr, ip);
+    p->endpoint.svc.port = 18039;
+    p->alt.asker->inbound = false;
+    p->alt.answerer->inbound = true;
+    p->alt.asker->addr = p->endpoint;
+    if (mode == REP_INBOUND || mode == REP_INBOUND_PENDING) {
+        p->alt.asker->inbound = true;
+        p->alt.answerer->inbound = false;
+    }
+    if (mode == REP_TOR || mode == REP_EXHAUSTED || mode == REP_DISABLED)
+        p->alt.asker->disconnect = true;
+    p->nodes[0] = w->asker;
+    p->nodes[1] = p->alt.asker;
+    p->nodes[2] = w->answerer;
+    p->nodes[3] = p->alt.answerer;
+    p->nodes[4] = o->third_node;
+    w->nm.nodes = p->nodes;
+    w->nm.num_nodes = 5;
+    if (mode == REP_WRONG) {
+        p->alt.asker->addr.svc.port++;
+        o->third_node->addr = p->endpoint;
+    }
+    if (mode == REP_PLAIN) p->alt.asker->transport = NULL;
+    static const struct app_context disabled = {.no_tor = true};
+    if (mode == REP_DISABLED) w->svc.app_ctx = &disabled;
+    return rep_route_setup(o, p, mode);
+}
+
+static bool rep_paths_quiet(const struct rfo *o, const struct rep_paths *p)
+{
+    return !o->w.ask_q->next && !o->w.answer_q->next && !p->alt.ask_q->next &&
+           !p->alt.answer_q->next && !o->third_q->next;
+}
+
+static bool rep_json_stats(const struct json_value *row, enum rep_path mode, int64_t ms)
+{
+    const struct json_value *rtt = json_get(row, "last_rtt_ms");
+    const char *transport = json_get_str(json_get(row, "transport"));
+    if (!rtt || !transport) return false;
+    if (ms < 0 ? !json_is_null(rtt) : rtt->type != JSON_INT || json_get_int(rtt) != ms)
+        return false;
+    bool direct = rep_direct(mode);
+    return strcmp(transport, direct ? "direct_tcp" : "tor") == 0 &&
+           json_get_int(json_get(row, "direct_pushes")) == direct &&
+           json_get_int(json_get(row, "tor_pushes")) == !direct;
+}
+
+static bool rep_status_matches(enum rep_path mode, int64_t ms)
+{
+    struct json_value result;
+    json_init(&result);
+    json_set_object(&result);
+    bool ok = fb_render_carriage(&result);
+    const struct json_value *rows = json_get(json_get(&result, "carriage"), "peers");
+    ok = ok && rows && rows->num_children == 1 && rep_json_stats(&rows->children[0], mode, ms);
+    json_free(&result);
+    return ok;
+}
+
+static bool rep_delivery_matches(struct node_db *db, const uint8_t id[32], enum rep_path mode)
+{
+    char hex[65];
+    zcl_hex_encode(id, 32, hex);
+    struct json_value in, out;
+    json_init(&in);
+    json_init(&out);
+    json_set_object(&in);
+    bool ok = json_push_kv_str(&in, "id", hex);
+    if (ok) fb_op_delivery(db, &in, &out);
+    const struct json_value *rows = json_get(&out, "peers");
+    ok = ok && rows && rows->num_children == 1 && rep_json_stats(&rows->children[0], mode, 7);
+    json_free(&out);
+    json_free(&in);
+    return ok;
+}
+
+static bool rep_receipt_replay(struct fbw *w, const struct fbc_wake_alt *link)
+{
+    uint8_t frame[MESH_LOOP_WIRE_MAX];
+    bool more = false;
+    size_t n = mesh_loop_take(link->answerer, link->answer_q, link->ini,
+                              frame, sizeof frame, &more);
+    uint8_t kind = 0;
+    if (!more || !mesh_stream_test_read_header(frame, n, &kind, NULL) ||
+        kind != MESH_STREAM_KIND_CLOSE) return false;
+    if (!mesh_stream_frame(&w->mp, link->asker, frame, n, NULL)) return false;
+    board_push_test_clock_us(1033000);
+    return mesh_stream_frame(&w->mp, link->asker, frame, n, NULL);
+}
+
+static bool rep_push_receipt(struct rfo *o, const struct fbc_wake_alt *link,
+                             enum rep_path mode, const uint8_t id[32])
+{
+    struct fbw *w = &o->w;
+    if (!rep_status_matches(mode, -1)) return false;
+    if (mesh_loop_pump(link->asker, link->ask_q, link->res, &w->mp, link->answerer) != 1)
+        return false;
+    if (boot_fleet_board_fleet_test_push_commit(&w->a) != 2) return false;
+    board_push_test_clock_us(1007000);
+    if (!rep_receipt_replay(w, link)) return false;
+    return board_delivery_flush(&w->b) == 2 && rep_delivery_matches(&w->b, id, mode) &&
+           rep_status_matches(mode, 7);
+}
+
+static bool rep_pull_page(struct rfo *o, const struct fbc_wake_alt *link)
+{
+    struct fbw *w = &o->w;
+    struct fleet_board_post post;
+    if (!fbw_post(&w->a, RFO_ADDRESSEE, FLEET_BOARD_SCOPE_FLEET,
+                  "pull this post", 2002, 3600, 2101, &post)) return false;
+    boot_fleet_board_fleet_test_pull_paired(FBW_NOW);
+    uint8_t frame[MESH_LOOP_WIRE_MAX];
+    bool more = false;
+    size_t n = mesh_loop_take(link->asker, link->ask_q, link->res, frame, sizeof frame, &more);
+    uint8_t kind = 0;
+    if (!more || !mesh_stream_test_read_header(frame, n, &kind, NULL) ||
+        kind != MESH_STREAM_KIND_OPEN) return false;
+    if (!mesh_stream_frame(&w->mp, link->answerer, frame, n, NULL)) return false;
+    boot_fleet_board_fleet_test_serve();
+    boot_fleet_board_fleet_test_serve();
+    if (mesh_loop_pump(link->answerer, link->answer_q, link->ini, &w->mp, link->asker) < 2)
+        return false;
+    return boot_fleet_board_fleet_test_drain_into(&w->b) == 1 &&
+           db_fleet_board_have(&w->b, post.id);
+}
+
+static bool rep_unopened(const struct rfo *o)
+{
+    struct board_carriage_peer peers[FLEET_BOARD_FLEET_PEERS_MAX];
+    size_t n = board_carriage_snapshot(peers, FLEET_BOARD_FLEET_PEERS_MAX);
+    for (size_t i = 0; i < n; ++i) {
+        if (memcmp(peers[i].peer, o->addressee.doc.master_pubkey, 32)) continue;
+        return peers[i].stats.transport == BOARD_TRANSPORT_UNKNOWN &&
+               peers[i].stats.direct_pushes == 0 && peers[i].stats.tor_pushes == 0 &&
+               peers[i].stats.rtt_plus_one == 0;
+    }
+    return false;
+}
+
+static inline bool rep_batch(struct rfo *o, struct fleet_board_post *post)
+{
+    return rfo_post_offered(o, "first in batch", post) &&
+           rfo_post_offered(o, "second in batch", post);
+}
+
+static bool rep_check_paths(struct rfo *o, struct rep_paths *p, enum rep_path mode)
+{
+    struct fbw *w = &o->w;
+    struct fleet_board_post post;
+    if (!rep_batch(o, &post)) return false;
+    size_t pushed = boot_fleet_board_fleet_test_push_send_at(&w->svc, &w->b, FBW_NOW);
+    if (!rep_can_open(mode)) {
+        boot_fleet_board_fleet_test_pull_paired(FBW_NOW);
+        return pushed == 0 && rep_paths_quiet(o, p) && rep_unopened(o);
+    }
+    struct fbc_wake_alt tor = {.ini = w->f.term_peer.ini, .res = w->f.res_term,
+        .asker = w->asker, .answerer = w->answerer, .ask_q = w->ask_q, .answer_q = w->answer_q};
+    const struct fbc_wake_alt *link = rep_direct(mode) ? &p->alt : &tor;
+    struct send_segment *unused = rep_direct(mode) ? tor.ask_q : p->alt.ask_q;
+    if (pushed != 1 || unused->next || !rep_push_receipt(o, link, mode, post.id))
+        return false;
+    return rep_pull_page(o, link) && !unused->next;
+}
+
+static int test_rep_bound_path(enum rep_path mode)
+{
+    int failures = 0;
+    struct rep_paths paths = {0};
+    struct rfo *o = &g_rfo;
+    bool opened = rfo_open(o, RFO_UNPAIRED);
+    board_carriage_test_reset();
+    boot_mesh_route_reset();
+    board_push_test_clock_us(1000000);
+    TEST("fleet board paired push and pull bind the selected route") {
+        ASSERT(opened);
+        ASSERT(rep_paths_open(o, &paths, mode));
+        ASSERT(rep_check_paths(o, &paths, mode));
+        PASS();
+    } _test_next:;
+    boot_mesh_route_test_lookup(NULL, NULL, false);
+    boot_mesh_route_reset();
+    board_push_test_clock_us(0);
+    mesh_stream_test_reset();
+    o->w.nm.nodes = o->nodes;
+    o->w.nm.num_nodes = 3;
+    fbc_wake_alt_close(&paths.alt);
+    rfo_close(o);
+    return failures;
+}
+
+static int test_rep_enqueue_wakes(void)
+{
+    int failures = 0;
+    struct rfo *o = &g_rfo;
+    bool opened = rfo_open(o, RFO_UNPAIRED);
+    TEST("fleet board enqueue marks its supervised child due immediately") {
+        ASSERT(opened);
+        boot_fleet_board_fleet_shutdown();
+        boot_fleet_board_fleet_wire(&o->w.svc);
+        ASSERT(!boot_fleet_board_test_tick_requested());
+        struct fleet_board_post p;
+        ASSERT(rfo_post_offered(o, "wake the board child", &p));
+        ASSERT(boot_fleet_board_test_tick_requested());
+        PASS();
+    } _test_next:;
+    boot_fleet_board_fleet_shutdown();
+    rfo_close(o);
+    return failures;
+}
+
 int test_fleet_board_replication(void)
 {
     return test_rep_cursor_atomic_roundtrip() +
@@ -1998,5 +2264,11 @@ int test_fleet_board_replication(void)
            test_rep_public_relay_flood_bound() + test_rep_fanout_eligible() +
            test_rep_fanout_ineligible() + test_rep_fanout_pull_repairs() +
            test_rep_fanout_held_counted() + test_rep_fanout_measure() +
-           test_rep_push_duplicate_batch() + test_rep_push_skip_bounds();
+           test_rep_push_duplicate_batch() + test_rep_push_skip_bounds() +
+           test_rep_bound_path(REP_DIRECT) + test_rep_bound_path(REP_TOR) +
+           test_rep_bound_path(REP_INBOUND) + test_rep_bound_path(REP_INBOUND_PENDING) +
+           test_rep_bound_path(REP_EXHAUSTED) +
+           test_rep_bound_path(REP_WRONG) + test_rep_bound_path(REP_PLAIN) +
+           test_rep_bound_path(REP_AMBIGUOUS) + test_rep_bound_path(REP_DISABLED) +
+           test_rep_enqueue_wakes();
 }

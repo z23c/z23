@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: One multiplexed stream primitive over the authenticated peer
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: One multiplexed stream primitive over the authenticated peer
  * link, and the service registry that dispatches its frames.
  *
  * A stream is an ordered, credit-bounded byte channel between two paired
@@ -204,6 +205,8 @@ struct mesh_stream_service {
     void (*on_tick)(struct mesh_stream *st, int64_t now_unix, void *ctx);
     void (*on_release)(struct mesh_stream *st, void *ctx);
     void *ctx;
+    /* After a successful queued OPEN, under the stream lock; no store I/O. */
+    void (*on_local_open)(struct mesh_stream *st);
 };
 
 /* Register one service. Names are unique; a second registration of the
@@ -300,6 +303,7 @@ bool mesh_stream_test_frame_as(struct msg_processor *mp, struct p2p_node *node,
  * processor over a net manager holding both peers) WITHOUT registering a
  * supervised drain, so a test can put real frames on the wire. Pass NULL
  * to unbind. */
+struct boot_svc_ctx *mesh_stream_test_context(void);
 void mesh_stream_test_bind(struct boot_svc_ctx *svc);
 void mesh_stream_test_pump_tick(void);
 #endif

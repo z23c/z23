@@ -1,4 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
  * Purpose: Bounded direct route acquisition without endpoint trust. */
 
 #include "config/boot_mesh_route.h"
@@ -93,36 +94,10 @@ static struct mesh_route_slot *route_slot(const char *pairing_id,
     return free_slot;
 }
 
-static enum boot_mesh_route_result route_step_locked(
-    struct mesh_route_slot *slot, enum boot_mesh_route_observation observation,
-    bool resource_admitted, uint64_t now_ms, struct connman *connman)
+static enum boot_mesh_route_result route_queue_attempt(
+    struct mesh_route_slot *slot, bool resource_admitted, uint64_t now_ms,
+    struct connman *connman)
 {
-    if (!slot || !connman)
-        return BOOT_MESH_ROUTE_UNAVAILABLE;
-    if (slot->terminal)
-        return slot->terminal_result;
-    if (observation == BOOT_MESH_ROUTE_OBS_MATCHED_NOISE) {
-        memset(slot, 0, sizeof(*slot));
-        return BOOT_MESH_ROUTE_ACQUIRED;
-    }
-    if (observation == BOOT_MESH_ROUTE_OBS_WRONG_NOISE ||
-        observation == BOOT_MESH_ROUTE_OBS_PLAINTEXT) {
-        slot->terminal = true;
-        slot->terminal_result =
-            observation == BOOT_MESH_ROUTE_OBS_WRONG_NOISE
-                ? BOOT_MESH_ROUTE_IDENTITY_MISMATCH
-                : BOOT_MESH_ROUTE_DOWNGRADE;
-        slot->deadline_ms = now_ms + BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS;
-        return slot->terminal_result;
-    }
-    if (observation == BOOT_MESH_ROUTE_OBS_CONNECTING)
-        return BOOT_MESH_ROUTE_PENDING;
-    if (now_ms >= slot->deadline_ms) {
-        slot->terminal = true;
-        slot->terminal_result = BOOT_MESH_ROUTE_EXHAUSTED;
-        slot->deadline_ms = now_ms + BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS;
-        return slot->terminal_result;
-    }
     if (slot->attempts >= BOOT_MESH_ROUTE_MAX_ATTEMPTS)
         return BOOT_MESH_ROUTE_PENDING;
     if (now_ms < slot->next_attempt_ms)
@@ -138,6 +113,41 @@ static enum boot_mesh_route_result route_step_locked(
     uint64_t delay = ROUTE_BACKOFF_BASE_MS << (slot->attempts - 1u);
     slot->next_attempt_ms = now_ms + delay;
     return BOOT_MESH_ROUTE_PENDING;
+}
+
+static enum boot_mesh_route_result route_step_locked(
+    struct mesh_route_slot *slot, enum boot_mesh_route_observation observation,
+    bool resource_admitted, uint64_t now_ms, struct connman *connman)
+{
+    if (!slot || !connman)
+        return BOOT_MESH_ROUTE_UNAVAILABLE;
+    if (slot->terminal && slot->terminal_result != BOOT_MESH_ROUTE_EXHAUSTED)
+        return slot->terminal_result;
+    if (observation == BOOT_MESH_ROUTE_OBS_MATCHED_NOISE) {
+        memset(slot, 0, sizeof(*slot));
+        return BOOT_MESH_ROUTE_ACQUIRED;
+    }
+    if (observation == BOOT_MESH_ROUTE_OBS_WRONG_NOISE ||
+        observation == BOOT_MESH_ROUTE_OBS_PLAINTEXT) {
+        slot->terminal = true;
+        slot->terminal_result =
+            observation == BOOT_MESH_ROUTE_OBS_WRONG_NOISE
+                ? BOOT_MESH_ROUTE_IDENTITY_MISMATCH
+                : BOOT_MESH_ROUTE_DOWNGRADE;
+        slot->deadline_ms = now_ms + BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS;
+        return slot->terminal_result;
+    }
+    if (slot->terminal)
+        return slot->terminal_result;
+    if (observation == BOOT_MESH_ROUTE_OBS_CONNECTING)
+        return BOOT_MESH_ROUTE_PENDING;
+    if (now_ms >= slot->deadline_ms) {
+        slot->terminal = true;
+        slot->terminal_result = BOOT_MESH_ROUTE_EXHAUSTED;
+        slot->deadline_ms = now_ms + BOOT_MESH_ROUTE_TERMINAL_RETENTION_MS;
+        return slot->terminal_result;
+    }
+    return route_queue_attempt(slot, resource_admitted, now_ms, connman);
 }
 
 static size_t route_collect_candidate_peers(
@@ -172,22 +182,24 @@ static enum boot_mesh_route_observation route_classify_peer_snapshots(
         memset(&snapshot, 0, sizeof(snapshot));
         if (p2p_node_noise_snapshot(peer, &snapshot) &&
             snapshot.established) {
-            if (memcmp(snapshot.remote_static, expected_static, 32) == 0 &&
-                !matched) {
-                matched = peer;
-                *session_out = snapshot;
-                observed = BOOT_MESH_ROUTE_OBS_MATCHED_NOISE;
+            if (memcmp(snapshot.remote_static, expected_static, 32) == 0) {
+                if (!matched) {
+                    matched = peer;
+                    *session_out = snapshot;
+                }
+                if (observed != BOOT_MESH_ROUTE_OBS_WRONG_NOISE &&
+                    observed != BOOT_MESH_ROUTE_OBS_PLAINTEXT)
+                    observed = BOOT_MESH_ROUTE_OBS_MATCHED_NOISE;
                 continue;
             }
-            if (!matched)
-                observed = BOOT_MESH_ROUTE_OBS_WRONG_NOISE;
+            observed = BOOT_MESH_ROUTE_OBS_WRONG_NOISE;
             (void)p2p_node_request_disconnect(
                 peer, P2P_DISCONNECT_APPLICATION,
                 P2P_DISCONNECT_SOURCE_APPLICATION,
                 peer->endpoint_generation);
         } else if (atomic_load_explicit(&peer->state, memory_order_acquire) >=
                        PEER_HANDSHAKE_COMPLETE) {
-            if (!matched)
+            if (observed != BOOT_MESH_ROUTE_OBS_WRONG_NOISE)
                 observed = BOOT_MESH_ROUTE_OBS_PLAINTEXT;
             (void)p2p_node_request_disconnect(
                 peer, P2P_DISCONNECT_APPLICATION,
@@ -242,6 +254,46 @@ static bool route_acquire_args_valid(
     return true;
 }
 
+#ifdef ZCL_TESTING
+static _Thread_local const uint8_t *route_test_master;
+static _Thread_local const struct net_address *route_test_endpoint;
+static _Thread_local bool route_test_ambiguous;
+
+void boot_mesh_route_test_lookup(const uint8_t master[32],
+                                 const struct net_address *endpoint, bool ambiguous)
+{
+    route_test_master = master;
+    route_test_endpoint = endpoint;
+    route_test_ambiguous = ambiguous;
+}
+#endif
+
+static enum boot_mesh_route_result route_endpoint_lookup(
+    const struct db_mesh_pairing *pairing, uint64_t wall, uint64_t ms,
+    struct net_address *endpoint)
+{
+#ifdef ZCL_TESTING
+    if (route_test_master) {
+        if (memcmp(route_test_master, pairing->peer_master_pubkey, 32) ||
+            route_test_ambiguous)
+            return BOOT_MESH_ROUTE_AMBIGUOUS_ENDPOINT;
+        if (!route_test_endpoint) return BOOT_MESH_ROUTE_NO_ENDPOINT;
+        *endpoint = *route_test_endpoint;
+        return BOOT_MESH_ROUTE_ACQUIRED;
+    }
+#endif
+    struct vcs_zcode_dht_time now = {.wall_unix = wall, .monotonic_s = ms / 1000u};
+    if (!boot_zcode_dht_reachability_refresh(pairing->network_genesis, now))
+        return BOOT_MESH_ROUTE_UNAVAILABLE;
+    switch (boot_zcode_dht_reachability_direct_for_master(pairing->peer_master_pubkey,
+                                                           endpoint)) {
+    case BOOT_ZCODE_DHT_DIRECT_FOUND: return BOOT_MESH_ROUTE_ACQUIRED;
+    case BOOT_ZCODE_DHT_DIRECT_MISSING: return BOOT_MESH_ROUTE_NO_ENDPOINT;
+    case BOOT_ZCODE_DHT_DIRECT_AMBIGUOUS: return BOOT_MESH_ROUTE_AMBIGUOUS_ENDPOINT;
+    default: return BOOT_MESH_ROUTE_UNAVAILABLE;
+    }
+}
+
 enum boot_mesh_route_result boot_mesh_route_acquire(
     struct boot_svc_ctx *svc, const struct db_mesh_pairing *pairing,
     uint64_t wall_unix, uint64_t monotonic_ms, struct p2p_node **peer_out,
@@ -254,19 +306,10 @@ enum boot_mesh_route_result boot_mesh_route_acquire(
         return BOOT_MESH_ROUTE_UNAVAILABLE;
 
     struct net_address endpoint;
-    struct vcs_zcode_dht_time now = {
-        .wall_unix = wall_unix,
-        .monotonic_s = monotonic_ms / 1000u,
-    };
-    if (!boot_zcode_dht_reachability_refresh(pairing->network_genesis, now))
-        return BOOT_MESH_ROUTE_UNAVAILABLE;
-    enum boot_zcode_dht_direct_lookup lookup =
-        boot_zcode_dht_reachability_direct_for_master(
-            pairing->peer_master_pubkey, &endpoint);
-    if (lookup == BOOT_ZCODE_DHT_DIRECT_MISSING)
-        return BOOT_MESH_ROUTE_NO_ENDPOINT;
-    if (lookup == BOOT_ZCODE_DHT_DIRECT_AMBIGUOUS)
-        return BOOT_MESH_ROUTE_AMBIGUOUS_ENDPOINT;
+    enum boot_mesh_route_result lookup = route_endpoint_lookup(
+        pairing, wall_unix, monotonic_ms, &endpoint);
+    if (lookup != BOOT_MESH_ROUTE_ACQUIRED)
+        return lookup;
 
     struct p2p_node *matched = NULL;
     enum boot_mesh_route_observation observation = route_observe_peer(

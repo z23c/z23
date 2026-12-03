@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: PUSH on the paired "board" stream service
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: PUSH on the paired "board" stream service
  * (config/boot_fleet_board.h). The sending half: a bounded queue of post ids
  * this box signed and stored, filled in O(1) from the publish path and
  * drained on the board lane's tick into one-shot streams whose whole payload
@@ -31,6 +32,7 @@
 #include "base/safe_alloc.h"
 #include "models/fleet_board_post.h"
 #include "models/fleet_board_delivery.h"
+#include "boot_fleet_board_carriage_peers_internal.h"
 #include "models/mesh_pairing.h"
 #include "net/msgprocessor.h"
 #include "net/net.h"
@@ -54,6 +56,9 @@ static_assert(FLEET_BOARD_PUSH_RECEIPT_MAX <= MESH_STREAM_SERVICE_REPLY_MAX,
 /* The sending half's per-stream state: which posts rode the OPEN. */
 struct board_push_out_state {
     enum board_state_tag tag; /* BOARD_STATE_PUSH_OUT; first, always */
+    uint8_t master[32];
+    struct board_transport_stats stats;
+    int64_t sent_us;
     bool self_closed;         /* this box ended it: there is no receipt */
     uint8_t n;
     uint8_t ids[FLEET_BOARD_PUSH_POSTS_MAX][32];
@@ -327,6 +332,7 @@ static void push_queue_put(const struct push_queued *q)
     push_unlock();
     push_bump(&g_send_gen, 1);
     push_bump(&g_queued, 1);
+    board_request_tick();
     if (dropped)
         board_push_skip(FLEET_BOARD_PUSH_SKIP_QUEUE_FULL, 1);
 }
@@ -401,15 +407,20 @@ enum fleet_board_push_hint boot_fleet_board_fleet_push_enqueue_all(
     return push_enqueue(post, own_key, push_to, true);
 }
 
+static bool push_retry_valid(const struct fleet_board_post *post,
+                             const uint8_t own[32], const uint8_t target[32])
+{
+    return post && own && target && post->scope == FLEET_BOARD_SCOPE_FLEET &&
+           post->kind == FLEET_BOARD_KIND_RESULT && !memcmp(post->host_pubkey, own, 32) &&
+           !board_push_id_zero(post->ref) && memcmp(own, target, 32) != 0;
+}
+
 /* Queue one explicit result reoffer without evicting existing work. The caller
  * supplies the referenced author; resolve checks that binding again at send. */
 int boot_fleet_board_fleet_retry_result(const struct fleet_board_post *post,
     const uint8_t own[32], const uint8_t target[32], int64_t now)
 {
-    if (!post || !own || !target || post->scope != FLEET_BOARD_SCOPE_FLEET ||
-        post->kind != FLEET_BOARD_KIND_RESULT || memcmp(post->host_pubkey, own, 32) ||
-        board_push_id_zero(post->ref) || memcmp(own, target, 32) == 0)
-        return 0;
+    if (!push_retry_valid(post, own, target)) return 0;
     struct push_queued q = {0};
     memcpy(q.id, post->id, 32);
     memcpy(q.ref, post->ref, 32);
@@ -436,6 +447,7 @@ int boot_fleet_board_fleet_retry_result(const struct fleet_board_post *post,
     zcl_mutex_unlock(&g_push_lock);
     push_bump(&g_send_gen, 1);
     push_bump(&g_queued, 1);
+    board_request_tick();
     return 1;
 }
 
@@ -597,59 +609,24 @@ bool board_push_out_live(const uint8_t peer_static[32])
     return probe.found;
 }
 
-/* The pull's own disclosure decision for `lead`'s Noise key
- * (board_push_disclosure), counted as a push judgment when it refuses; its
- * row must prove `to`. Then the link: connected, under its send budget, not
- * an older node this session, and no push to it already open. */
 static int push_peer_judge(const struct push_round *r,
-                           const struct push_peer *lead, const uint8_t to[32])
+                           struct push_peer *lead, const uint8_t to[32])
 {
     const uint8_t *noise = lead->row.peer_noise_pubkey;
     uint8_t served[32];
-    enum fleet_board_push_refusal refusal = board_push_disclosure(noise, served);
+    enum fleet_board_push_refusal refusal = board_push_authorized_row(noise, served, &lead->authorized);
     if (refusal != FLEET_BOARD_PUSH_REFUSALS) {
         push_refused(true, refusal);
         return FLEET_BOARD_PUSH_SKIP_INELIGIBLE;
     }
     if (memcmp(served, to, 32) != 0)
         return FLEET_BOARD_PUSH_SKIP_UNRESOLVED;
-    struct noise_transport_snapshot snap;
-    memset(&snap, 0, sizeof snap);
-    struct p2p_node *node =
-        r->svc && r->svc->msg_processor && r->svc->msg_processor->net_mgr
-            ? boot_mesh_find_session_peer(r->svc->msg_processor->net_mgr,
-                                          noise, &snap)
-            : NULL;
-    if (!node)
-        return FLEET_BOARD_PUSH_SKIP_NOT_CONNECTED;
-    bool over = net_send_over_budget(node);
-    p2p_node_release(node);
-    if (over)
-        return FLEET_BOARD_PUSH_SKIP_OVER_BUDGET;
-    if (board_push_session_unsupported(noise, &snap))
+    int link = board_push_link(r, lead);
+    if (link != PUSH_OK)
+        return link;
+    if (board_push_session_unsupported(noise, &lead->route.session))
         return FLEET_BOARD_PUSH_SKIP_UNSUPPORTED;
     return board_push_out_live(noise) ? PUSH_HOLD : PUSH_OK;
-}
-
-/* Add the resolved post to the peer's push. A push that is full waits for
- * the next tick; a post that cannot ride an OPEN alone is never pushed. */
-int board_push_batch_add(struct push_round *r, struct push_peer *p,
-                         const struct push_queued *q)
-{
-    for (size_t i = 0; i < p->n; ++i)
-        if (!memcmp(p->ids[i], q->id, 32)) return PUSH_UNASKED;
-    if (!p->frame) {
-        p->frame = zcl_malloc(FLEET_BOARD_PUSH_MAX, "fleet_board_push_frame");
-        if (!p->frame)
-            return FLEET_BOARD_PUSH_SKIP_OPEN_FAILED;
-        board_push_begin(p->frame);
-        p->len = FLEET_BOARD_PUSH_HEAD;
-    }
-    if (board_push_append_post(p->frame, &p->len, &r->row->post)) {
-        memcpy(p->ids[p->n++], q->id, 32);
-        return PUSH_OK;
-    }
-    return p->n == 0 ? FLEET_BOARD_PUSH_SKIP_TOO_LARGE : PUSH_HOLD;
 }
 
 static int push_addressed(struct push_round *r, const struct push_queued *q,
@@ -705,7 +682,30 @@ void board_push_offer_addressed(struct push_round *r,
         board_push_fanout(r, q, p, roster_matched ? roster : NULL);
 }
 
-/* Open one push. The stream owns the state once it opens. */
+#ifdef ZCL_TESTING
+static _Atomic int64_t g_push_clock_us;
+void board_push_test_clock_us(int64_t us)
+{
+    atomic_store(&g_push_clock_us, us);
+}
+#endif
+static int64_t push_clock_us(void)
+{
+#ifdef ZCL_TESTING
+    int64_t us = atomic_load(&g_push_clock_us);
+    if (us) return us;
+#endif
+    return platform_time_monotonic_us();
+}
+void board_push_opened(struct mesh_stream *st)
+{
+    struct board_push_out_state *s = st->service_state;
+    if (s && *(enum board_state_tag *)st->service_state == BOARD_STATE_PUSH_OUT) {
+        s->sent_us = push_clock_us();
+        board_transport_opened(s->master, &s->stats);
+    }
+}
+
 static void push_open(const struct push_peer *p)
 {
     struct board_push_out_state *s =
@@ -716,10 +716,12 @@ static void push_open(const struct push_peer *p)
     }
     s->tag = BOARD_STATE_PUSH_OUT;
     s->n = p->n;
+    memcpy(s->master, p->authorized.peer_master_pubkey, 32);
+    s->stats.transport = p->route.transport;
     memcpy(s->ids, p->ids, sizeof s->ids);
     uint64_t stream_id = 0;
-    enum mesh_stream_refusal refusal = mesh_stream_open(
-        FLEET_BOARD_FLEET_SERVICE_NAME, p->row.peer_noise_pubkey,
+    enum mesh_stream_refusal refusal = mesh_stream_open_bound(
+        FLEET_BOARD_FLEET_SERVICE_NAME, p->row.peer_noise_pubkey, &p->route.session,
         FLEET_BOARD_PUSH_WINDOW, p->frame, p->len, s, &stream_id);
     if (refusal == MESH_STREAM_OK) {
         push_bump(&g_opened, 1);
@@ -786,7 +788,7 @@ static size_t push_send_round(struct boot_svc_ctx *svc, struct node_db *store,
         board_push_offer(r, &taken[i]);
     uint64_t before = atomic_load_explicit(&g_opened, memory_order_relaxed);
     for (size_t i = 0; i < r->n_peers; i++)
-        if (r->peers[i].n > 0)
+        if (r->peers[i].n > 0 && r->peers[i].route.transport)
             push_open(&r->peers[i]);
     push_requeue(r->held, r->n_held);
     push_round_free(r);
@@ -885,6 +887,7 @@ enum mesh_stream_refusal board_push_accept(struct mesh_stream *st,
     }
     s->tag = BOARD_STATE_PUSH_IN;
     st->service_state = s;
+    board_request_tick();
     return MESH_STREAM_OK;
 }
 
@@ -1169,6 +1172,8 @@ void board_push_lane_tick(struct boot_svc_ctx *svc, struct node_db *store,
 {
     if (atomic_load_explicit(&g_inbox_filled, memory_order_relaxed) > 0)
         (void)push_commit_one(store);
+    if (atomic_load_explicit(&g_inbox_filled, memory_order_relaxed))
+        board_request_tick();
     (void)board_delivery_flush(store);
     if (atomic_load_explicit(&g_queue_count, memory_order_relaxed) > 0)
         (void)push_send_round(svc, store, now);
@@ -1179,8 +1184,12 @@ void board_push_lane_tick(struct boot_svc_ctx *svc, struct node_db *store,
 
 void board_push_data_refused(struct mesh_stream *st, enum board_state_tag tag)
 {
-    if (tag == BOARD_STATE_PUSH_OUT)
-        ((struct board_push_out_state *)st->service_state)->self_closed = true;
+    if (tag == BOARD_STATE_PUSH_OUT) {
+        struct board_push_out_state *s = st->service_state;
+        s->self_closed = true;
+        board_delivery_record(st->peer_static, s->ids, s->n, NULL, "unexpected_data",
+                              board_now(), &s->stats);
+    }
     push_bump(&g_data_refused, 1);
     uint64_t skipped = 0;
     if (push_log_due(PUSH_LOG_IN, &skipped))
@@ -1223,8 +1232,8 @@ void board_push_stream_tick(struct mesh_stream *st, enum board_state_tag tag,
     struct board_push_out_state *s = st->service_state;
     s->self_closed = true;
     board_push_skip(FLEET_BOARD_PUSH_SKIP_NO_RECEIPT, s->n);
-    board_delivery_note_unanswered(st->peer_static, s->ids, s->n, "no_receipt",
-                                   now);
+    board_delivery_record(st->peer_static, s->ids, s->n, NULL, "no_receipt",
+                                   now, &s->stats);
     mesh_stream_close(st, MESH_STREAM_CLOSED_BY_SERVICE, NULL, 0);
 }
 
@@ -1270,9 +1279,18 @@ static void push_out_closed(struct mesh_stream *st,
     s->self_closed = true;
     struct board_push_receipt rc;
     if (board_push_receipt_decode(payload, len, &rc)) {
-        if (board_push_receipt_seen(s->ids, s->n, &rc))
-            board_delivery_note_receipt(st->peer_static, s->ids, s->n, &rc,
-                                        board_now());
+        if (board_push_receipt_seen(s->ids, s->n, &rc)) {
+            int64_t end = push_clock_us();
+            if (s->sent_us > 0 && end >= s->sent_us) {
+                s->stats.rtt_plus_one = 1 + (end - s->sent_us) / 1000;
+                board_transport_receipt(s->master, s->stats.rtt_plus_one);
+            }
+            board_delivery_record(st->peer_static, s->ids, s->n, &rc, "",
+                                  board_now(), &s->stats);
+        } else {
+            board_delivery_record(st->peer_static, s->ids, s->n, NULL,
+                                  "malformed_receipt", board_now(), &s->stats);
+        }
         return;
     }
     if (reason == MESH_STREAM_REFUSED_MALFORMED && len == 0) {
@@ -1280,13 +1298,13 @@ static void push_out_closed(struct mesh_stream *st,
          * session, so it is not asked again while it lasts. */
         push_session_mark_unsupported(st);
         board_push_skip(FLEET_BOARD_PUSH_SKIP_UNSUPPORTED, s->n);
-        board_delivery_note_unanswered(st->peer_static, s->ids, s->n,
-                                       "peer_unsupported", board_now());
+        board_delivery_record(st->peer_static, s->ids, s->n, NULL,
+                                       "peer_unsupported", board_now(), &s->stats);
         return;
     }
     push_bump(&g_closed[(unsigned)reason & 15u], 1);
-    board_delivery_note_unanswered(st->peer_static, s->ids, s->n, "no_receipt",
-                                   board_now());
+    board_delivery_record(st->peer_static, s->ids, s->n, NULL, "no_receipt",
+                                   board_now(), &s->stats);
     uint64_t skipped = 0;
     if (push_log_due(PUSH_LOG_RECEIPT, &skipped))
         LOG_INFO("fleet.board", "fleet push ended with no receipt: %s (%llu "
@@ -1302,6 +1320,7 @@ void board_push_stream_close(struct mesh_stream *st, enum board_state_tag tag,
     if (tag == BOARD_STATE_PUSH_OUT) {
         push_out_closed(st, reason, payload, len);
         push_bump(&g_send_gen, 1); /* a post held for this peer may go now */
+        board_request_tick();
         return;
     }
     const struct board_push_in_state *s = st->service_state;

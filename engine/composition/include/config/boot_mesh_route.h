@@ -1,4 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
  * Purpose: Bounded identity-pinned direct route acquisition for paired peers. */
 #ifndef ZCL_CONFIG_BOOT_MESH_ROUTE_H
 #define ZCL_CONFIG_BOOT_MESH_ROUTE_H
@@ -52,6 +53,7 @@ enum boot_mesh_route_result boot_mesh_route_acquire(
 void boot_mesh_route_reset(void);
 
 #ifdef ZCL_TESTING
+void boot_mesh_route_test_lookup(const uint8_t master[32], const struct net_address *endpoint, bool ambiguous);
 enum boot_mesh_route_result boot_mesh_route_test_step(
     const char pairing_id[65], const struct net_address *endpoint,
     enum boot_mesh_route_observation observation, bool resource_admitted,

@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The fleet board's per-peer carriage state (see
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The fleet board's per-peer carriage state (see
  * boot_fleet_board_carriage_peers_internal.h). One small table under its own
  * lock, written by the lane tick and the stream close callback, read by the
  * status RPC. It records what the lane already decided; it decides nothing.
@@ -66,6 +67,37 @@ static struct board_carriage_peer *carriage_entry(const uint8_t peer[32])
         return NULL;
     memcpy(g_peers[g_count].peer, peer, 32);
     return &g_peers[g_count++];
+}
+
+void board_transport_opened(const uint8_t master[32], struct board_transport_stats *s)
+{
+    carriage_lock();
+    struct board_carriage_peer *e = carriage_entry(master);
+    if (e) {
+        e->stats.transport = s->transport;
+        int64_t *count = s->transport == BOARD_TRANSPORT_DIRECT
+            ? &e->stats.direct_pushes : &e->stats.tor_pushes;
+        if (*count < INT64_MAX) ++*count;
+        *s = e->stats;
+        s->rtt_plus_one = 0;
+    }
+    carriage_unlock();
+}
+
+void board_transport_pulled(const uint8_t master[32], int transport)
+{
+    carriage_lock();
+    struct board_carriage_peer *e = carriage_entry(master);
+    if (e) e->stats.transport = transport;
+    carriage_unlock();
+}
+
+void board_transport_receipt(const uint8_t master[32], int64_t rtt_plus_one)
+{
+    carriage_lock();
+    struct board_carriage_peer *e = carriage_entry(master);
+    if (e) e->stats.rtt_plus_one = rtt_plus_one;
+    carriage_unlock();
 }
 
 /* Reasons that are the lane working normally, not something to log. */

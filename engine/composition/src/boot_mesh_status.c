@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: Mesh status wire: pairing-bound request responder and bounded
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: Mesh status wire: pairing-bound request responder and bounded
  * pending-request lifecycle, multiplexed on zpkgswm (see the header). */
 
 // one-result-type-ok:closed-security-verdict — the decide/compose/accept
@@ -520,6 +521,7 @@ struct mesh_session_want {
     const uint8_t *peer_noise;
     const uint8_t *transcript;
     uint64_t generation;
+    int transport; /* 0 any, 1 Tor, 2 direct TCP */
 };
 
 static bool mesh_session_wanted(const struct noise_transport_snapshot *s,
@@ -537,6 +539,25 @@ static struct p2p_node *mesh_find_session(
     struct net_manager *nm, const struct mesh_session_want *want,
     struct noise_transport_snapshot *session_out);
 
+static size_t mesh_capture_ready(struct net_manager *nm, struct p2p_node **candidates,
+                                 int transport)
+{
+    size_t count = 0;
+    zcl_mutex_lock(&nm->cs_nodes);
+    for (size_t i = 0;
+         i < nm->num_nodes && count < VCS_ZCODE_DHT_SERVICE_MAX_PEERS; i++) {
+        struct p2p_node *node = nm->nodes[i];
+        if (!boot_zcode_dht_peer_ready(node))
+            continue;
+        if (transport && net_addr_is_tor(&node->addr.svc.addr) != (transport == 1))
+            continue;
+        candidates[count++] = node;
+        p2p_node_add_ref(node);
+    }
+    zcl_mutex_unlock(&nm->cs_nodes);
+    return count;
+}
+
 /* Snapshot connected peers under cs_nodes, then return the first whose
  * established Noise session names the paired Noise static. Caller releases
  * the returned reference. Never dials. Shared with the mesh terminal lane
@@ -548,7 +569,15 @@ struct p2p_node *boot_mesh_find_session_peer(
     struct net_manager *nm, const uint8_t peer_noise[32],
     struct noise_transport_snapshot *session_out)
 {
-    struct mesh_session_want want = {peer_noise, NULL, 0};
+    struct mesh_session_want want = {.peer_noise = peer_noise};
+    return mesh_find_session(nm, &want, session_out);
+}
+
+struct p2p_node *boot_mesh_find_transport_peer(
+    struct net_manager *nm, const uint8_t peer_noise[32], bool direct,
+    struct noise_transport_snapshot *session_out)
+{
+    struct mesh_session_want want = {.peer_noise = peer_noise, .transport = direct ? 2 : 1};
     return mesh_find_session(nm, &want, session_out);
 }
 
@@ -562,8 +591,8 @@ struct p2p_node *boot_mesh_find_session_bound(
     const uint8_t transcript_hash[32], uint64_t connection_generation,
     struct noise_transport_snapshot *session_out)
 {
-    struct mesh_session_want want = {peer_noise, transcript_hash,
-                                     connection_generation};
+    struct mesh_session_want want = {.peer_noise = peer_noise,
+        .transcript = transcript_hash, .generation = connection_generation};
     return mesh_find_session(nm, &want, session_out);
 }
 
@@ -572,17 +601,7 @@ static struct p2p_node *mesh_find_session(
     struct noise_transport_snapshot *session_out)
 {
     struct p2p_node *candidates[VCS_ZCODE_DHT_SERVICE_MAX_PEERS];
-    size_t count = 0;
-    zcl_mutex_lock(&nm->cs_nodes);
-    for (size_t i = 0;
-         i < nm->num_nodes && count < VCS_ZCODE_DHT_SERVICE_MAX_PEERS; i++) {
-        struct p2p_node *node = nm->nodes[i];
-        if (!boot_zcode_dht_peer_ready(node))
-            continue;
-        candidates[count++] = node;
-        p2p_node_add_ref(node);
-    }
-    zcl_mutex_unlock(&nm->cs_nodes);
+    size_t count = mesh_capture_ready(nm, candidates, want->transport);
     struct p2p_node *found = NULL;
     for (size_t i = 0; i < count; i++) {
         struct noise_transport_snapshot snapshot;
@@ -609,19 +628,11 @@ bool boot_mesh_find_session_least_queued(
 {
     if (!nm || !peer_noise || !session_out) return false;
     struct p2p_node *candidates[VCS_ZCODE_DHT_SERVICE_MAX_PEERS];
-    size_t count = 0;
-    zcl_mutex_lock(&nm->cs_nodes);
-    for (size_t i = 0; i < nm->num_nodes && count < VCS_ZCODE_DHT_SERVICE_MAX_PEERS; i++) {
-        struct p2p_node *node = nm->nodes[i];
-        if (!boot_zcode_dht_peer_ready(node)) continue;
-        candidates[count++] = node;
-        p2p_node_add_ref(node);
-    }
-    zcl_mutex_unlock(&nm->cs_nodes);
+    size_t count = mesh_capture_ready(nm, candidates, false);
 
     bool found = false;
     size_t best_bytes = SIZE_MAX;
-    struct mesh_session_want want = {peer_noise, NULL, 0};
+    struct mesh_session_want want = {.peer_noise = peer_noise};
     for (size_t i = 0; i < count; i++) {
         struct p2p_node *node = candidates[i];
         struct noise_transport_snapshot snapshot = {0};

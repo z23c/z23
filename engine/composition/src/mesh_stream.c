@@ -1,5 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- * purpose: The multiplexed stream primitive on zpkgswm ("ZSTRM"): frame
+ * SPDX-License-Identifier: Apache-2.0
+ * Purpose: The multiplexed stream primitive on zpkgswm ("ZSTRM"): frame
  * codec, the one stream table both sides share, credit accounting, the
  * service registry, and the single supervised drain (see the header). */
 
@@ -848,6 +849,24 @@ static struct p2p_node *stream_find_open_peer(
     return boot_mesh_find_session_peer(nm, peer, snap);
 }
 
+static enum mesh_stream_refusal stream_local_slot(
+    struct p2p_node *peer, const struct noise_transport_snapshot *snap,
+    struct mesh_stream **slot, uint64_t *id)
+{
+    if (!snap->established) return MESH_STREAM_REFUSED_LINK_NOT_NOISE;
+    if (!stream_has_room_locked(snap->remote_static)) return MESH_STREAM_REFUSED_CAP;
+    *slot = stream_pick_slot_locked();
+    if (!*slot) return MESH_STREAM_REFUSED_CAP;
+    if (!stream_pick_local_id_locked(stream_local_parity(peer), snap, id))
+        return MESH_STREAM_REFUSED_ID_IN_USE;
+    return MESH_STREAM_OK;
+}
+
+static inline bool stream_network_ready(const struct boot_svc_ctx *svc)
+{
+    return svc && svc->msg_processor && svc->msg_processor->net_mgr;
+}
+
 static enum mesh_stream_refusal stream_open_impl(
     const char *service_name, const uint8_t peer_noise_static[32],
     const struct noise_transport_snapshot *expected, uint32_t initial_window,
@@ -866,7 +885,7 @@ static enum mesh_stream_refusal stream_open_impl(
 
     stream_lock();
     struct boot_svc_ctx *svc = g_stream_svc;
-    if (!svc || !svc->msg_processor || !svc->msg_processor->net_mgr) {
+    if (!stream_network_ready(svc)) {
         zcl_mutex_unlock(&g_stream_lock);
         return MESH_STREAM_REFUSED_UNAVAILABLE;
     }
@@ -884,28 +903,13 @@ static enum mesh_stream_refusal stream_open_impl(
         zcl_mutex_unlock(&g_stream_lock);
         return MESH_STREAM_REFUSED_PEER_NOT_CONNECTED;
     }
-    if (!snap.established) {
-        p2p_node_release(peer);
-        zcl_mutex_unlock(&g_stream_lock);
-        return MESH_STREAM_REFUSED_LINK_NOT_NOISE;
-    }
-    if (!stream_has_room_locked(snap.remote_static)) {
-        p2p_node_release(peer);
-        zcl_mutex_unlock(&g_stream_lock);
-        return MESH_STREAM_REFUSED_CAP;
-    }
-    struct mesh_stream *slot = stream_pick_slot_locked();
-    if (!slot) {
-        p2p_node_release(peer);
-        zcl_mutex_unlock(&g_stream_lock);
-        return MESH_STREAM_REFUSED_CAP;
-    }
-
+    struct mesh_stream *slot = NULL;
     uint64_t id = 0;
-    if (!stream_pick_local_id_locked(stream_local_parity(peer), &snap, &id)) {
+    enum mesh_stream_refusal space = stream_local_slot(peer, &snap, &slot, &id);
+    if (space != MESH_STREAM_OK) {
         p2p_node_release(peer);
         zcl_mutex_unlock(&g_stream_lock);
-        return MESH_STREAM_REFUSED_ID_IN_USE;
+        return space;
     }
 
     /* The lane lock is held across the send, so no answer can be handled
@@ -934,6 +938,7 @@ static enum mesh_stream_refusal stream_open_impl(
     slot->opened_unix = now;
     slot->last_activity_unix = now;
     slot->service_state = service_state;
+    if (g_services[index].on_local_open) g_services[index].on_local_open(slot);
     atomic_fetch_add(&g_streams_opened, 1);
     if (stream_id_out)
         *stream_id_out = id;
@@ -1374,6 +1379,11 @@ void mesh_stream_test_reset(void)
         mesh_stream_release(&g_streams[i]);
     stream_open_rate_clear_locked();
     zcl_mutex_unlock(&g_stream_lock);
+}
+
+struct boot_svc_ctx *mesh_stream_test_context(void)
+{
+    return g_stream_svc;
 }
 
 void mesh_stream_test_bind(struct boot_svc_ctx *svc)

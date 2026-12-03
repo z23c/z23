@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
+ * SPDX-License-Identifier: Apache-2.0
  *
- * The fleet AI message board and wiki: codec, signature, caps, store, and the
+ * Purpose: Test fleet AI board and wiki codec, signature, caps, store, and the
  * two-node gossip path.
  *
  * The gossip proof drives two independent node databases through the real
@@ -18577,57 +18578,6 @@ static int test_fleet_board_roster_wake(void)
     fbw_close(&w);
     zcl_fleet_role_checker_install_permissive_for_testing();
     return failures;
-}
-
-struct fbc_wake_alt {
-    struct noise_transport *ini, *res;
-    struct p2p_node *asker, *answerer;
-    struct send_segment *ask_q, *answer_q;
-};
-
-static bool fbc_wake_alt_sessions(struct fbw *w, struct fbc_wake_alt *alt)
-{
-    char req[320], resp[320], error[160];
-    uint8_t a[32], b[32], ap[32], bp[32];
-    bool ok = snprintf(req, sizeof req, "%s/reqB", w->dir) < (int)sizeof req &&
-              snprintf(resp, sizeof resp, "%s/resp", w->dir) < (int)sizeof resp &&
-              v2_identity_load_or_create(req, a, ap, error, sizeof error) &&
-              v2_identity_load_or_create(resp, b, bp, error, sizeof error) &&
-              memcmp(ap, w->f.term_peer.noise_pub, 32) == 0 &&
-              memcmp(bp, w->f.resp_noise_pub, 32) == 0 &&
-              mesh_term_handshake(a, b, &alt->ini, &alt->res);
-    memory_cleanse(a, sizeof a);
-    memory_cleanse(b, sizeof b);
-    return ok;
-}
-
-static bool fbc_wake_alt_open(struct fbw *w, struct fbc_wake_alt *alt)
-{
-    if (!fbc_wake_alt_sessions(w, alt)) return false;
-    struct net_address addr = {0};
-    addr.svc.port = 18035;
-    alt->asker = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr, "wake-alt-ask", true);
-    alt->answerer = p2p_node_create(&w->nm, ZCL_INVALID_SOCKET, &addr, "wake-alt-answer", false);
-    if (!alt->asker || !alt->answerer) return false;
-    alt->asker->transport = alt->ini;
-    alt->answerer->transport = alt->res;
-    alt->asker->state = PEER_HANDSHAKE_COMPLETE;
-    alt->answerer->state = PEER_HANDSHAKE_COMPLETE;
-    alt->ask_q = mesh_loop_sentinel(alt->asker);
-    alt->answer_q = mesh_loop_sentinel(alt->answerer);
-    return alt->ask_q && alt->answer_q;
-}
-
-static void fbc_wake_alt_close(struct fbc_wake_alt *alt)
-{
-    mesh_loop_free_queue(alt->asker, alt->ask_q);
-    mesh_loop_free_queue(alt->answerer, alt->answer_q);
-    if (alt->asker) p2p_node_free(alt->asker);
-    if (alt->answerer) p2p_node_free(alt->answerer);
-    free(alt->ask_q);
-    free(alt->answer_q);
-    noise_transport_free(alt->ini);
-    noise_transport_free(alt->res);
 }
 
 static int test_fleet_board_wake_least_queued(void)
