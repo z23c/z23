@@ -1,6 +1,9 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * Purpose: command-line option table and parsing (UTF-8 argv). */
 #include <stddef.h>
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,12 +42,22 @@ static bool copy_path(char *dst, const char *v, char *err, size_t cap, const cha
     return true;
 }
 
+static long size_component(const char *v, char **end)
+{
+    if (*v < '0' || *v > '9') return 0;
+    errno = 0;
+    long n = strtol(v, end, 10);
+    return errno == ERANGE ? 0 : n;
+}
+
 static bool parse_size(const char *v, struct zw_options *o)
 {
     char *x;
-    long w = strtol(v, &x, 10);
+    long w = size_component(v, &x);
+    if (!w) return false;
     if (*x != 'x' && *x != 'X') return false;
-    long h = strtol(x + 1, &x, 10);
+    long h = size_component(x + 1, &x);
+    if (!h) return false;
     if (*x || w < 320 || h < 240 || w > 7680 || h > 4320) return false;
     o->width = (int32_t)w;
     o->height = (int32_t)h;
@@ -72,12 +85,34 @@ static bool parse_enum(const char *name, const char *v, struct zw_options *o, ch
     return ok;
 }
 
+static bool parse_integer(const char *v, long min, long max, long *out)
+{
+    if (*v < '0' || *v > '9') return false;
+    char *end;
+    errno = 0;
+    long n = strtol(v, &end, 10);
+    if (errno == ERANGE || *end || n < min || n > max) return false;
+    *out = n;
+    return true;
+}
+
+static bool parse_scale(const char *v, struct zw_options *o)
+{
+    if (*v < '0' || *v > '9') return false;
+    char *end;
+    errno = 0;
+    double s = strtod(v, &end);
+    if (errno == ERANGE || *end || !isfinite(s) || s < 0.5 || s > 4.0) return false;
+    o->scale = (float)s;
+    return true;
+}
+
 static bool parse_numeric(const char *name, const char *v, struct zw_options *o, char *err, size_t cap, bool *known)
 {
     *known = true;
     if (!strcmp(name, "rpcport")) {
-        long p = strtol(v, NULL, 10);
-        if (p < 1 || p > 65535) { snprintf(err, cap, "--rpcport must be 1..65535"); return false; }
+        long p;
+        if (!parse_integer(v, 1, 65535, &p)) { snprintf(err, cap, "--rpcport must be 1..65535"); return false; }
         o->rpcport = (uint16_t)p;
         return true;
     }
@@ -86,12 +121,20 @@ static bool parse_numeric(const char *name, const char *v, struct zw_options *o,
         return true;
     }
     if (!strcmp(name, "scale")) {
-        o->scale = (float)atof(v);
-        if (o->scale < 0.5f || o->scale > 4.0f) { snprintf(err, cap, "--scale must be 0.5..4"); return false; }
+        if (!parse_scale(v, o)) { snprintf(err, cap, "--scale must be 0.5..4"); return false; }
         return true;
     }
-    if (!strcmp(name, "shot-after-ms")) { o->shot_after_ms = atoi(v); return o->shot_after_ms >= 0; }
-    if (!strcmp(name, "qa-frames")) { o->qa_frames = atoi(v); return o->qa_frames > 0; }
+    long n;
+    if (!strcmp(name, "shot-after-ms")) {
+        if (!parse_integer(v, 0, INT_MAX, &n)) return false;
+        o->shot_after_ms = (int)n;
+        return true;
+    }
+    if (!strcmp(name, "qa-frames")) {
+        if (!parse_integer(v, 1, INT_MAX, &n)) return false;
+        o->qa_frames = (int)n;
+        return true;
+    }
     *known = false;
     return false;
 }

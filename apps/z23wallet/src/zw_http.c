@@ -8,6 +8,7 @@
  * bodies only (chunked or oversized replies are BAD_REPLY). The
  * authorization value lives on the stack for one send and is cleansed. */
 #include <stdatomic.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -145,6 +146,34 @@ static enum zw_err connect_loopback(const struct zw_endpoint *ep, uint64_t deadl
     return ZW_OK;
 }
 
+static bool reply_status(const char *p, int *status)
+{
+    for (size_t i = 9; i < 12; i++)
+        if (p[i] < '0' || p[i] > '9') return false;
+    if (p[12] != ' ' && p[12] != '\r') return false;
+    *status = (p[9] - '0') * 100 + (p[10] - '0') * 10 + p[11] - '0';
+    return true;
+}
+
+static bool reply_length(const char *p, size_t have, size_t *length)
+{
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return false;
+    char *end;
+    errno = 0;
+    unsigned long long n = strtoull(p, &end, 10);
+    if (errno == ERANGE || n > ZW_REPLY_MAX || n > have) return false;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end && strncmp(end, "\r\n", 2)) return false;
+    *length = (size_t)n;
+    return true;
+}
+
+static void lowercase_headers(char *p)
+{
+    for (; *p; p++) *p = (char)((*p >= 'A' && *p <= 'Z') ? *p + 32 : *p);
+}
+
 /* Parse the status line and framing headers of a complete reply. */
 static enum zw_err parse_reply(struct zw_buf *raw, struct zw_buf *reply, int *status)
 {
@@ -153,17 +182,15 @@ static enum zw_err parse_reply(struct zw_buf *raw, struct zw_buf *reply, int *st
     if (!raw->data || raw->len < 12 || strncmp(raw->data, "HTTP/1.", 7) != 0) return ZW_ERR_BAD_REPLY;
     char *end = strstr(raw->data, "\r\n\r\n");
     if (!end) return ZW_ERR_BAD_REPLY;
-    *status = atoi(raw->data + 9);
+    if (!reply_status(raw->data, status)) return ZW_ERR_BAD_REPLY;
     *end = 0;
-    for (char *p = raw->data; *p; p++) *p = (char)((*p >= 'A' && *p <= 'Z') ? *p + 32 : *p);
-    if (strstr(raw->data, "transfer-encoding: chunked")) return ZW_ERR_BAD_REPLY;
-    char *cl = strstr(raw->data, "content-length:");
+    lowercase_headers(raw->data);
+    if (strstr(raw->data, "\r\ntransfer-encoding:")) return ZW_ERR_BAD_REPLY;
+    char *cl = strstr(raw->data, "\r\ncontent-length:");
     char *body = end + 4;
     size_t have = raw->len - (size_t)(body - raw->data);
     if (cl) {
-        size_t want = (size_t)strtoull(cl + 15, NULL, 10);
-        if (want > ZW_REPLY_MAX || have < want) return ZW_ERR_BAD_REPLY;
-        have = want;
+        if (!reply_length(cl + 17, have, &have)) return ZW_ERR_BAD_REPLY;
     }
     /* The headers were lowercased in place; the body was not touched. */
     return buf_add(reply, body, have) ? ZW_OK : ZW_ERR_NOMEM;

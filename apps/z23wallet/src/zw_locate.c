@@ -195,6 +195,16 @@ static void conf_network_flag(const char *key, const char *value, struct conf *c
     }
 }
 
+static long parse_port(const char *v)
+{
+    if (*v < '0' || *v > '9') return 0;
+    char *end;
+    errno = 0;
+    long port = strtol(v, &end, 10);
+    if (errno == ERANGE || *end || port < 1 || port > 65535) return 0;
+    return port;
+}
+
 static void conf_line(struct conf *c, char *line)
 {
     char *h = strchr(line, '#');
@@ -208,7 +218,7 @@ static void conf_line(struct conf *c, char *line)
         conf_str(c->pass, sizeof(c->pass), &c->has_pass, v);
         if (c->pass[0]) zw_log_secret(c->pass);
     } else if (!strcmp(k, "datadir")) conf_str(c->datadir, sizeof(c->datadir), &c->has_datadir, v);
-    else if (!strcmp(k, "rpcport") && !c->has_port) { c->has_port = true; c->port = strtol(v, NULL, 10); }
+    else if (!strcmp(k, "rpcport") && !c->has_port) { c->has_port = true; c->port = parse_port(v); }
     else conf_network_flag(k, v, c);
 }
 
@@ -286,6 +296,18 @@ static bool legacy_creds(struct zw_endpoint *ep, struct conf *c, const char *dir
     return false;
 }
 
+static bool legacy_port_valid(const struct zw_options *o, const struct conf *c)
+{
+    return !c->has_port || c->port || o->rpcport;
+}
+
+static uint16_t legacy_port(const struct zw_options *o, const struct conf *c)
+{
+    if (o->rpcport) return o->rpcport;
+    if (c->port) return (uint16_t)c->port;
+    return (uint16_t)(c->testnet || c->regtest ? LEGACY_TESTNET_PORT : LEGACY_PORT);
+}
+
 static bool locate_legacy(const struct zw_options *o, struct zw_endpoint *ep, struct zw_locate_report *rep)
 {
     char dir[ZW_PATH];
@@ -297,15 +319,14 @@ static bool locate_legacy(const struct zw_options *o, struct zw_endpoint *ep, st
     parse_conf(ep->conf_path, c);
     snprintf(ep->datadir, sizeof(ep->datadir), "%s", c->datadir[0] ? c->datadir : dir);
     ep->cookie_dir[0] = 0;
-    bool ok = legacy_creds(ep, c, dir, rep);
+    bool ok = legacy_port_valid(o, c);
+    if (!ok) tried(rep, dir, "invalid rpcport: fix config or set --rpcport");
+    if (ok) ok = legacy_creds(ep, c, dir, rep);
     if (ok) {
         ep->profile = ZW_PROFILE_ZCLASSICD;
         ep->testnet = c->testnet;
         ep->regtest = c->regtest;
-        long port = c->port;
-        ep->port = o->rpcport ? o->rpcport
-                 : port > 0 && port < 65536 ? (uint16_t)port
-                 : (uint16_t)(c->testnet || c->regtest ? LEGACY_TESTNET_PORT : LEGACY_PORT);
+        ep->port = legacy_port(o, c);
         if (!c->found) ep->conf_path[0] = 0;
     }
     conf_wipe(c);
@@ -435,9 +456,8 @@ static bool read_z23_port(const char *dir, uint16_t default_port, uint16_t *port
         return true;
     }
     if (!zw_read_text(f, buf, sizeof(buf))) return false;
-    char *value = trim(buf), *end;
-    long number = strtol(value, &end, 10);
-    if (*end || number < 1 || number > 65535) return false;
+    long number = parse_port(trim(buf));
+    if (!number) return false;
     *port = (uint16_t)number;
     return true;
 }
@@ -464,8 +484,14 @@ static bool try_z23(const struct zw_options *o, const char *dir, struct zw_endpo
             return false;
         }
     } else if (read_small(dir, ".rpcport", buf, sizeof(buf), &len)) {
-        long p = strtol(buf, NULL, 10);
-        if (p > 0 && p < 65536) ep->port = (uint16_t)p;
+        long p = parse_port(trim(buf));
+        if (!p) {
+            tried(rep, dir, "invalid .rpcport: fix file or set --rpcport");
+            zw_endpoint_wipe(ep);
+            ep->cred_src = ZW_CRED_NONE;
+            return false;
+        }
+        ep->port = (uint16_t)p;
     }
     return true;
 }
