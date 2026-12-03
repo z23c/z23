@@ -71,13 +71,13 @@ static bool parse_identity(const char *text, unsigned long long limit,
     *out = 0;
     if (!text)
         return true;
-    if (!text[0] || strspn(text, "0123456789") != strlen(text))
-        LOG_FAIL(MODES_TAG, "identity must be nonempty decimal digits");
+    if (text[0] < '0' || text[0] > '9')
+        LOG_FAIL(MODES_TAG, "numeric option must start with an ASCII digit");
     errno = 0;
     char *end = NULL;
     unsigned long long value = strtoull(text, &end, 10);
     if (errno == ERANGE || *end || value > limit)
-        LOG_FAIL(MODES_TAG, "identity is outside the supported range");
+        LOG_FAIL(MODES_TAG, "numeric option is outside the supported range");
     *out = value;
     return true;
 }
@@ -218,9 +218,9 @@ static int broker_listen(struct agent_broker_session *s, const char *dir,
 
 static int broker_pair(struct agent_broker_session *s,
                        const struct agent_spawn_result *spawned,
-                       uid_t expected_uid, const char *reqs
+                       uid_t expected_uid, unsigned long long max
 #ifdef ZCL_TESTING
-                       , const char *revoke_s
+                       , unsigned long long revoke_after
 #endif
                        , int *served)
 {
@@ -232,9 +232,7 @@ static int broker_pair(struct agent_broker_session *s,
     s->expect.require_uid = true;
     s->expect.uid = expected_uid;
 
-    uint64_t max = reqs ? strtoull(reqs, NULL, 10) : 0;
 #ifdef ZCL_TESTING
-    uint64_t revoke_after = revoke_s ? strtoull(revoke_s, NULL, 10) : 0;
     bool revoked_once = false;
 #endif
 
@@ -344,6 +342,25 @@ static void broker_finish(const char *dir, const char *scratch,
     (void)fflush(stdout);
 }
 
+struct broker_numbers {
+    unsigned long long agent_id, expected_id, max, revoke_after;
+};
+
+static bool parse_broker_numbers(const char *auid, const char *euid,
+                                 const char *reqs, struct broker_numbers *n
+#ifdef ZCL_TESTING
+                                 , const char *revoke
+#endif
+                                 )
+{
+    if (!parse_identities(auid, euid, &n->agent_id, &n->expected_id) ||
+        !parse_identity(reqs, UINT64_MAX, &n->max)) return false;
+#ifdef ZCL_TESTING
+    if (!parse_identity(revoke, UINT64_MAX, &n->revoke_after)) return false;
+#endif
+    return true;
+}
+
 static int broker_run(int argc, char **argv, const char *dir,
                       const char *script, const char *canary,
                       const char *reqs, const char *euid_s, const char *auid_s,
@@ -353,9 +370,12 @@ static int broker_run(int argc, char **argv, const char *dir,
 #endif
                       )
 {
-    unsigned long long agent_id = 0, expected_id = 0;
-    if (!parse_identities(auid_s, euid_s, &agent_id, &expected_id))
-        return 2;
+    struct broker_numbers n = {0};
+    if (!parse_broker_numbers(auid_s, euid_s, reqs, &n
+#ifdef ZCL_TESTING
+                             , revoke_s
+#endif
+                             )) return 2;
     char scratch[448];
     if (!prepare_broker_dir(dir, scratch, sizeof(scratch)) || !ensure_dir(scratch))
         return 3;
@@ -378,8 +398,8 @@ static int broker_run(int argc, char **argv, const char *dir,
         .scratch_dir  = scratch,
         .script       = script,
         .canary       = canary,
-        .confined_uid = (uid_t)agent_id,
-        .confined_gid = (gid_t)agent_id,
+        .confined_uid = (uid_t)n.agent_id,
+        .confined_gid = (gid_t)n.agent_id,
     };
     struct agent_spawn_result spawned;
     if (listen_mode) {
@@ -417,11 +437,11 @@ static int broker_run(int argc, char **argv, const char *dir,
     char sockpath[512] = { 0 };
 
     int rc = listen_mode
-        ? broker_listen(&s, dir, euid_s ? (uid_t)expected_id : getuid(),
+        ? broker_listen(&s, dir, euid_s ? (uid_t)n.expected_id : getuid(),
                         sockpath, sizeof(sockpath), &served)
-        : broker_pair(&s, &spawned, auid_s ? (uid_t)agent_id : getuid(), reqs
+        : broker_pair(&s, &spawned, auid_s ? (uid_t)n.agent_id : getuid(), n.max
 #ifdef ZCL_TESTING
-                      , revoke_s
+                      , n.revoke_after
 #endif
                       , &served);
     if (rc)

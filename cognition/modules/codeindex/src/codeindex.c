@@ -16,6 +16,7 @@
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 
+#include <errno.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,9 +280,11 @@ static bool ci_cold_receipt_usable(bool ms_found, size_t ms_len,
  * whole text and a receipt never records a negative timing or file count. */
 static bool ci_receipt_parse_nonneg(const char *text, long long *out)
 {
+    if (text[0] < '0' || text[0] > '9') return false;
     char *end = NULL;
+    errno = 0;
     long long v = strtoll(text, &end, 10);
-    if (!end || *end != '\0' || v < 0) return false;
+    if (errno == ERANGE || *end != '\0' || v < 0) return false;
     *out = v;
     return true;
 }
@@ -309,9 +312,8 @@ bool codeindex_seed_receipt(struct codeindex *ci, char kind_out[32],
         return false;
     kind[kind_len] = '\0';
     files_text[files_len] = '\0';
-    char *end = NULL;
-    long long files = strtoll(files_text, &end, 10);
-    if (!end || *end != '\0' || files < 0) return false;
+    long long files = 0;
+    if (!ci_receipt_parse_nonneg(files_text, &files)) return false;
     memcpy(kind_out, kind, kind_len + 1);
     *files_out = files;
     return true;
@@ -345,9 +347,8 @@ static bool ci_meta_i64(struct ci_store *s, const char *key, int64_t *out)
         !found || len == 0 || len >= sizeof(text))
         return false;
     text[len] = '\0';
-    char *end = NULL;
-    long long v = strtoll(text, &end, 10);
-    if (!end || end == text || *end != '\0') return false;
+    long long v = 0;
+    if (!ci_receipt_parse_nonneg(text, &v) || v > INT64_MAX) return false;
     *out = (int64_t)v;
     return true;
 }

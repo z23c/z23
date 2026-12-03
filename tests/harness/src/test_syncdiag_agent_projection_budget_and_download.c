@@ -12,6 +12,26 @@
 
 #include "test/syncdiag_rpc_fixture.h"
 #include "test/test_syncdiag_agent_projection_priv.h"
+#include <errno.h>
+
+static bool sd_agent_invalid_budget_offsets(struct rpc_table *tbl,
+                                          const struct json_value *params)
+{
+    const char *bad[] = {"60000abc", "-1", "+60000", " 60000", "60000 ",
+                         "9223372036854775808"};
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct json_value result;
+        json_init(&result);
+        if (setenv("ZCL_AGENT_TEST_ELAPSED_OFFSET_MS", bad[i], 1) != 0)
+            return false;
+        errno = ERANGE;
+        bool executed = rpc_table_execute(tbl, "agent", params, &result);
+        ok = executed && json_get(&result, "resources") != NULL && ok;
+        json_free(&result);
+    }
+    return ok;
+}
 
 static bool sd_agent_budget_bound_partial_result(const struct json_value *result,
                                         bool executed)
@@ -69,6 +89,7 @@ bool sd_agent_budget_bound_scenario(void)
     bool executed = rpc_table_execute(&tbl, "agent", &params, &result);
     bool ok = sd_agent_budget_bound_partial_result(&result, executed);
     ok = sd_agent_budget_bound_deferred_and_always_on(&result, ok);
+    ok = sd_agent_invalid_budget_offsets(&tbl, &params) && ok;
 
     unsetenv("ZCL_AGENT_TEST_ELAPSED_OFFSET_MS");
     json_free(&params);

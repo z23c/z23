@@ -897,6 +897,68 @@ static int receipt_extent_check(const char *key, int len, bool fits, bool seed)
     return failures;
 }
 
+static int receipt_number_check(const char *key, const char *text,
+                                 bool valid, long long expected, bool seed)
+{
+    int failures = 0;
+    CI_CHECK("write numeric receipt fixture",
+             receipt_extent_write(key, text, (int)strlen(text)));
+    struct codeindex *ci = codeindex_open_existing(RECEIPT_FIX);
+    CI_CHECK("open numeric receipt fixture", ci != NULL);
+    if (!ci) return failures;
+    long long ms = -1, files = -1;
+    char kind[32] = "sentinel";
+    errno = ERANGE;
+    bool ok = seed ? codeindex_seed_receipt(ci, kind, &files)
+                   : codeindex_build_cold_ms(ci, &ms, &files);
+    CI_CHECK("numeric receipt validity", ok == valid);
+    long long value = strcmp(key, "build_cold_ms") == 0 ? ms : files;
+    CI_CHECK("numeric receipt exact value or cleared output",
+             value == (valid ? expected : 0));
+    if (!valid && seed) CI_CHECK("invalid seed clears donor", kind[0] == '\0');
+    codeindex_close(ci);
+    return failures;
+}
+
+static int receipt_metric_number_check(const char *text, bool valid,
+                                        long long expected, int64_t actual)
+{
+    int failures = 0;
+    CI_CHECK("write numeric metric fixture", receipt_extent_write(
+        "metrics_n_files", text, (int)strlen(text)));
+    struct codeindex *ci = codeindex_open_existing(RECEIPT_FIX);
+    CI_CHECK("open numeric metric fixture", ci != NULL);
+    if (!ci) return failures;
+    int64_t files = -1, symbols = -1, refs = -1, groups = -1;
+    errno = ERANGE;
+    CI_CHECK("metric numeric parsing or SQL fallback",
+        codeindex_table_counts(ci, &files, &symbols, &refs, &groups) &&
+        files == (valid ? expected : actual));
+    codeindex_close(ci);
+    return failures;
+}
+
+static int receipt_number_tests(void)
+{
+    int failures = 0;
+    const char *keys[] = {"build_cold_ms", "build_cold_files", "build_seed_files"};
+    const struct { const char *text; bool valid; long long value; } cases[] = {
+        {"0", true, 0}, {"10", true, 10},
+        {"9223372036854775807", true, 9223372036854775807LL},
+        {"10abc", false, 0}, {"-1", false, 0}, {"+10", false, 0},
+        {" 10", false, 0}, {"10 ", false, 0},
+        {"9223372036854775808", false, 0}, {"", false, 0},
+    };
+    for (size_t j = 0; j < sizeof(cases) / sizeof(cases[0]); j++) {
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            failures += receipt_number_check(keys[i], cases[j].text,
+                cases[j].valid, cases[j].value, i == 2);
+        failures += receipt_metric_number_check(cases[j].text,
+            cases[j].valid, cases[j].value, 1);
+    }
+    return failures;
+}
+
 static int receipt_extent_tests(void)
 {
     int failures = 0;
@@ -921,6 +983,7 @@ static int receipt_extent_tests(void)
     failures += receipt_extent_check(keys[1], 23, true, false);
     failures += receipt_extent_check(keys[2], 31, true, true);
     failures += receipt_extent_check(keys[3], 23, true, true);
+    failures += receipt_number_tests();
     CI_CHECK("remove isolated receipt fixture", test_rm_rf_recursive(RECEIPT_FIX) == 0);
     return failures;
 }

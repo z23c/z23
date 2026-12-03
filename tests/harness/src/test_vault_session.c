@@ -44,6 +44,7 @@
 #include "platform/time_compat.h"
 #include "services/agent_session_service.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -520,11 +521,51 @@ static int test_handler_revoke(void)
     return failures;
 }
 
+static bool vsf_numeric_mint(const char *value, bool accepted)
+{
+    char wire[1024];
+    snprintf(wire, sizeof(wire),
+        "[\"mint\",{\"account\":\"%s\",\"wallet_scope\":\"dev\","
+        "\"max_per_tx_zat\":10,\"max_per_window_zat\":100,"
+        "\"window_seconds\":\"%s\"}]", k_account, value);
+    struct json_value params, result;
+    json_init(&params);
+    json_init(&result);
+    bool read = json_read(&params, wire, strlen(wire));
+    errno = ERANGE;
+    bool executed = read && rpc_table_execute(&g_vsf_rpc_table,
+        "agentsession", &params, &result);
+    bool ok = executed && json_get_bool(json_get(&result, "ok")) == accepted;
+    json_free(&params);
+    json_free(&result);
+    return ok;
+}
+
+static int vsf_numeric_strings(void)
+{
+    int failures = 0;
+    struct vsf_fixture f;
+    TEST("session RPC numeric strings reject signs, junk and overflow") {
+        ASSERT(vsf_open(&f, "numeric"));
+        const char *bad[] = {"10abc", "-1", "+10", " 10", "10 ", "",
+                             "9223372036854775808"};
+        bool ok = true;
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+            ok = vsf_numeric_mint(bad[i], false) && ok;
+        ok = vsf_numeric_mint("10", true) && ok;
+        vsf_close(&f);
+        ASSERT(ok);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_vault_session(void);
 int test_vault_session(void)
 {
     printf("\n=== vault session mint/presentation tests ===\n");
     int failures = 0;
+    failures += vsf_numeric_strings();
     failures += test_service_mint_and_find();
     failures += test_service_mint_missing_principal();
     failures += test_service_list_and_revoke();

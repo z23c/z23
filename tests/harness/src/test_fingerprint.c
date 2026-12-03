@@ -23,6 +23,8 @@
 
 #include "fingerprint/fingerprint.h"
 #include "fingerprint/fp_runtime.h"
+#include <errno.h>
+#include <limits.h>
 #if defined(__linux__)
 #define main fx_scanner_fixture_main
 #include "../../../tools/fingerprint_scan.c"
@@ -490,6 +492,54 @@ static int fx_check_selection_accounting(const struct fp_candidate *cands,
 }
 
 /* ── candidate selection over a real fixture tree ── */
+static int fx_extent_number_check(const char *extent, const char *token,
+                                   bool macro)
+{
+    char dir[PATH_MAX], body[2048];
+    const char *files[] = {"extent.h"};
+    struct fp_candidate candidates[2] = {0};
+    size_t tally[FP_V_COUNT] = {0};
+    test_make_tmpdir(dir, sizeof dir, "fingerprint", "extent-number");
+    snprintf(body, sizeof(body),
+        "#define EXTENT %s\nint extent_number(const int x[%s]) { return x[0]; }\n",
+        extent, macro ? "EXTENT" : extent);
+    bool written = fx_write(dir, files[0], body);
+    struct fp_index *ix = written ? fp_index_build(dir, files, 1) : NULL;
+    errno = ERANGE;
+    long n = ix ? fp_index_select(ix, candidates, 2, tally) : -1;
+    const struct fp_candidate *candidate = fx_find(candidates, n, "extent_number");
+    bool ok = candidate && strstr(candidate->shape_text, token) != NULL;
+    printf("fingerprint extent %s (%s)... %s\n", extent,
+           macro ? "macro" : "literal", ok ? "OK" : "FAIL");
+    fp_index_free(ix);
+    test_cleanup_tmpdir(dir);
+    return ok ? 0 : 1;
+}
+
+static int fx_extent_numbers(void)
+{
+    int failures = 0;
+    const struct { const char *text; const char *token; } valid[] = {
+        {"0", "a0,"}, {"10", "a10,"}, {"0x10UL", "a16,"},
+        {"010u", "a8,"}, {" 10 ", "a10,"},
+    };
+    const char *invalid[] = {"10abc", "-1", "+10", "18446744073709551616"};
+    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        failures += fx_extent_number_check(valid[i].text, valid[i].token, false);
+        failures += fx_extent_number_check(valid[i].text, valid[i].token, true);
+    }
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        failures += fx_extent_number_check(invalid[i], "a?", false);
+        failures += fx_extent_number_check(invalid[i], "a?", true);
+    }
+    char maximum[64], token[80];
+    snprintf(maximum, sizeof(maximum), "%luUL", ULONG_MAX);
+    snprintf(token, sizeof(token), "a%lu,", ULONG_MAX);
+    failures += fx_extent_number_check(maximum, token, false);
+    failures += fx_extent_number_check(maximum, token, true);
+    return failures;
+}
+
 static int fx_scan_fixture_tree(void)
 {
     char dir[PATH_MAX];
@@ -892,6 +942,7 @@ int test_fingerprint(void)
     failures += fx_check_reproducible_fingerprints(shape, &a1, &a2);
     failures += fx_check_fingerprint_separation(shape, a1, a2);
     failures += fx_scan_fixture_tree();
+    failures += fx_extent_numbers();
 
     return failures;
 }

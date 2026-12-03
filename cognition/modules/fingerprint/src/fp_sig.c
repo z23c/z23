@@ -33,6 +33,7 @@
 #include "fp_priv.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -171,6 +172,20 @@ static void fp_resolve_typedef(struct fp_index *ix, char *t, size_t cap)
  * constant that is one. Unknown extents keep their source text: the compiler
  * evaluates them in the generated harness, and only the shape string (which
  * decides which functions are compared with each other) loses precision. */
+static bool fp_extent_literal(const char *text, unsigned long *out)
+{
+    if (text[0] < '0' || text[0] > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long value = strtoul(text, &end, 0);
+    if (errno == ERANGE) return false;
+    while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L')
+        end++;
+    if (*end != '\0') return false;
+    *out = value;
+    return true;
+}
+
 static bool fp_eval_extent(struct fp_index *ix, const char *txt,
                            unsigned long *out)
 {
@@ -178,8 +193,6 @@ static bool fp_eval_extent(struct fp_index *ix, const char *txt,
     char cur[FP_MAX_TYPE];
     snprintf(cur, sizeof cur, "%s", txt);
     for (round = 0; round < 6; round++) {
-        char *end = NULL;
-        unsigned long v;
         size_t b = 0;
         size_t e = strlen(cur);
         int idx;
@@ -188,12 +201,7 @@ static bool fp_eval_extent(struct fp_index *ix, const char *txt,
         cur[e - b] = '\0';
         if (cur[0] == '\0')
             return false;
-        v = strtoul(cur, &end, 0);
-        if (end != cur) {
-            while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L')
-                end++;
-            if (*end == '\0') { *out = v; return true; }
-        }
+        if (fp_extent_literal(cur, out)) return true;
         idx = fp_sym_lookup(ix, cur, strlen(cur), FP_SYM_MACRO);
         if (idx < 0)
             return false;

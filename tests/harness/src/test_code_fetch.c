@@ -30,12 +30,15 @@
 #include "command/native_command.h"
 #include "kernel/command_registry.h"
 #include "codeindex/codeindex.h"
+#include "codeindex/codeindex_fetch.h"
 #include "base/safe_alloc.h"
 #include "json/json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sqlite3.h>
 
 #if !defined(_WIN32)
 
@@ -234,6 +237,62 @@ static int test_fetch_adopts(void)
         ASSERT(dev_before == dev_after && ino_before == ino_after);
         PASS();
     } _test_next:;
+    return failures;
+}
+
+static bool fetch_receipt_write(const char *key, const char *text)
+{
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_open(FETCH_A "/.codeindex/index.kv", &db) == SQLITE_OK;
+    if (ok) ok = sqlite3_exec(db, "UPDATE meta SET v='7' WHERE k IN "
+        "('build_cold_ms','build_cold_files')", NULL, NULL, NULL) == SQLITE_OK;
+    if (ok) ok = sqlite3_prepare_v2(db, "UPDATE meta SET v=? WHERE k=?",
+                                   -1, &stmt, NULL) == SQLITE_OK;
+    if (ok) ok = sqlite3_bind_text(stmt, 1, text, -1, SQLITE_TRANSIENT) == SQLITE_OK;
+    if (ok) ok = sqlite3_bind_text(stmt, 2, key, -1, SQLITE_TRANSIENT) == SQLITE_OK;
+    if (ok) ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    if (db && sqlite3_close(db) != SQLITE_OK) ok = false;
+    return ok;
+}
+
+static int fetch_receipt_number_check(const char *key, const char *text,
+                                       bool valid, long long expected)
+{
+    int failures = 0;
+    TEST("code_fetch: numeric receipt is exact or absent") {
+        ASSERT(fetch_receipt_write(key, text));
+        ASSERT(test_rm_rf_recursive(FETCH_B "/.codeindex") == 0);
+        struct codeindex_fetch_report report = {0};
+        errno = ERANGE;
+        ASSERT(codeindex_fetch_install(FETCH_B, FETCH_A, &report));
+        ASSERT(report.receipt_present == valid);
+        long long value = strcmp(key, "build_cold_ms") == 0
+            ? report.build_cold_ms : report.build_cold_files;
+        ASSERT(value == (valid ? expected : 0));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fetch_receipt_numbers(void)
+{
+    int failures = 0;
+    /* The bounded-stack case edits B; receipt adoption needs twins again. */
+    if (!write_fetch_fixture()) return 1;
+    const char *keys[] = {"build_cold_ms", "build_cold_files"};
+    const struct { const char *text; bool valid; long long value; } cases[] = {
+        {"0", true, 0}, {"10", true, 10},
+        {"9223372036854775807", true, 9223372036854775807LL},
+        {"10abc", false, 0}, {"-1", false, 0}, {"+10", false, 0},
+        {" 10", false, 0}, {"10 ", false, 0},
+        {"9223372036854775808", false, 0}, {"", false, 0},
+    };
+    for (size_t j = 0; j < sizeof(cases) / sizeof(cases[0]); j++)
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
+            failures += fetch_receipt_number_check(keys[i], cases[j].text,
+                cases[j].valid, cases[j].value);
     return failures;
 }
 
@@ -446,6 +505,7 @@ int test_code_fetch(void)
     failures += test_fetch_from_spellings();
     failures += test_fetch_copy_allocation_failure();
     failures += test_fetch_bounded_worker_stack();
+    failures += test_fetch_receipt_numbers();
 #if !defined(__linux__)
     failures += test_incremental_copy_allocation_failure();
 #endif

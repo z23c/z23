@@ -1678,6 +1678,12 @@ static int mb_identity_options(void)
     failures += mb_identity_invalid(dir_arg, "--expect-uid=", uid_max);
     failures += mb_identity_valid(dir_arg, "--agent-uid=", agent_max);
     failures += mb_identity_valid(dir_arg, "--expect-uid=", uid_max);
+    failures += mb_identity_invalid(dir_arg, "--requests=", ULLONG_MAX);
+    failures += mb_identity_valid(dir_arg, "--requests=", ULLONG_MAX);
+#ifdef ZCL_TESTING
+    failures += mb_identity_invalid(dir_arg, "--revoke-after=", ULLONG_MAX);
+    failures += mb_identity_valid(dir_arg, "--revoke-after=", ULLONG_MAX);
+#endif
     struct stat st;
     MB_CHECK("identity fixture remains a file", lstat(parent, &st) == 0 && S_ISREG(st.st_mode));
     MB_CHECK("identity creates no child directory", lstat(dir, &st) < 0 && errno == ENOTDIR);

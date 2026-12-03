@@ -43,6 +43,7 @@
 #include "util/clientversion.h"
 #include "validation/chainstate.h"
 #include "validation/main_state.h"
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -76,11 +77,12 @@ static int agent_fast_served_height(bool *published_out, bool *known_out)
 static int64_t agent_fast_test_elapsed_offset_ms(void)
 {
     const char *env = getenv("ZCL_AGENT_TEST_ELAPSED_OFFSET_MS");
-    if (!env || !env[0])
+    if (!env || env[0] < '0' || env[0] > '9')
         return 0;
     char *end = NULL;
+    errno = 0;
     long long value = strtoll(env, &end, 10);
-    if (end == env || value <= 0)
+    if (errno == ERANGE || *end != '\0' || value <= 0)
         return 0;
     if (value > 60000)
         return 60000;

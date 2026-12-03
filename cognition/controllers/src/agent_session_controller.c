@@ -27,6 +27,7 @@
 #include "util/safe_alloc.h"
 #include "wallet/wallet.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -60,10 +61,11 @@ static int64_t ags_int(const struct json_value *o, const char *key,
         return json_get_int(v);
     if (v->type == JSON_STR) {
         const char *s = json_get_str(v);
-        if (s && s[0]) {
+        if (s && s[0] >= '0' && s[0] <= '9') {
             char *end = NULL;
+            errno = 0;
             long long n = strtoll(s, &end, 10);
-            if (end && !*end)
+            if (errno != ERANGE && !*end && n <= INT64_MAX)
                 return (int64_t)n;
         }
     }

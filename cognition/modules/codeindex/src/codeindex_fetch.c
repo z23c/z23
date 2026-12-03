@@ -379,6 +379,16 @@ static bool fetch_verify_roots(struct ci_store *image, struct fetch_metadata *m,
     return true;
 }
 
+static long long fetch_receipt_number(const char *text)
+{
+    if (text[0] < '0' || text[0] > '9') return -1;
+    char *end = NULL;
+    errno = 0;
+    long long value = strtoll(text, &end, 10);
+    if (errno == ERANGE || *end != '\0') return -1;
+    return value;
+}
+
 static void fetch_copy_receipt(struct fetch_metadata *m,
                                struct codeindex_fetch_report *report)
 {
@@ -388,11 +398,9 @@ static void fetch_copy_receipt(struct fetch_metadata *m,
         m->cold_files_len > 0) {
         m->cold_ms_text[m->cold_ms_len] = '\0';
         m->cold_files_text[m->cold_files_len] = '\0';
-        char *end_ms = NULL, *end_files = NULL;
-        long long ms = strtoll(m->cold_ms_text, &end_ms, 10);
-        long long files = strtoll(m->cold_files_text, &end_files, 10);
-        if (end_ms && *end_ms == '\0' && end_files && *end_files == '\0' &&
-            ms >= 0 && files >= 0) {
+        long long ms = fetch_receipt_number(m->cold_ms_text);
+        long long files = fetch_receipt_number(m->cold_files_text);
+        if (ms >= 0 && files >= 0) {
             report->receipt_present = true;
             report->build_cold_ms = ms;
             report->build_cold_files = files;
