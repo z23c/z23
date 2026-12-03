@@ -51,7 +51,7 @@ static int64_t bs_now(void)
 }
 
 /* One page shows at most this many posts, newest first. A room page body is
- * a fixed stack buffer; the row loop stops early rather than truncate a
+ * a bounded heap buffer; the row loop stops early rather than truncate a
  * post mid-tag. */
 #define BS_PAGE_POSTS 64
 /* OFFER text is limited to the ordinary text cap, not the wiki cap. The
@@ -69,6 +69,12 @@ static_assert(BS_APPS_BODY_MAX + 256u < 65536u, "onion response bound");
 #define BS_BODY_MAX 49152
 /* html_escape widens one byte to at most "&quot;" (6 bytes). */
 #define BS_ESC_FACTOR 6
+#define BS_SECURITY_HEADERS \
+    "X-Content-Type-Options: nosniff\r\n" \
+    "Referrer-Policy: no-referrer\r\n"
+#define BS_HTML_POLICY \
+    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; " \
+    "base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n"
 /* Room-card stop margin: one card is at most BS_TEXT_LEAD escaped bytes
  * plus its fixed rows and links. */
 #define BS_CARD_RESERVE 4096
@@ -128,6 +134,7 @@ static size_t bs_wrap_response(const char *status, const char *body,
     int n = snprintf((char *)resp, max,
         "HTTP/1.1 %s\r\n"
         "Content-Type: text/html; charset=utf-8\r\n"
+        BS_SECURITY_HEADERS BS_HTML_POLICY
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n"
         "%.*s",
@@ -177,7 +184,7 @@ static size_t bs_handle_index(struct node_db *ndb, uint8_t *resp, size_t max)
             "room creates it.</p></div>");
     }
     for (int i = 0; i < n_rooms && off < sizeof(body) - 1024; i++) {
-        char safe_room[FLEET_BOARD_ROOM_MAX * 4 + 1];
+        char safe_room[FLEET_BOARD_ROOM_MAX * BS_ESC_FACTOR + 1];
         html_escape(safe_room, sizeof(safe_room), rooms[i]);
         SITE_APPEND(off, body, sizeof(body),
             "<div class='card'><h3><a href='/board/room/%s'>%s</a></h3>"
@@ -255,43 +262,54 @@ static size_t bs_append_room_card(char *body, size_t max, size_t off,
     return off;
 }
 
-static size_t bs_handle_room(struct node_db *ndb, const char *room,
-                             uint8_t *resp, size_t max)
+static size_t bs_render_room(const char *room, const struct db_fleet_board_post *rows,
+                             int n, char *body, uint8_t *resp, size_t max)
 {
-    struct fleet_board_filter filter;
-    memset(&filter, 0, sizeof(filter));
-    (void)snprintf(filter.room, sizeof(filter.room), "%s", room);
-    struct db_fleet_board_post rows[BS_PAGE_POSTS];
-    int64_t now = bs_now();
-    int n = db_fleet_board_list(ndb, &filter, now, rows, BS_PAGE_POSTS);
-
-    char safe_room[FLEET_BOARD_ROOM_MAX * 4 + 1];
+    char safe_room[FLEET_BOARD_ROOM_MAX * BS_ESC_FACTOR + 1];
     html_escape(safe_room, sizeof(safe_room), room);
-
-    char body[BS_BODY_MAX];
     char title[128];
     (void)snprintf(title, sizeof(title), "Board room %s", safe_room);
-    size_t off = bs_body_start(body, sizeof(body), title);
-    SITE_APPEND(off, body, sizeof(body),
+    size_t off = bs_body_start(body, BS_BODY_MAX, title);
+    SITE_APPEND(off, body, BS_BODY_MAX,
         "<h1>Room: %s</h1>"
         "<p class='meta'>%d post%s shown, newest first. Every row below "
         "re-verified its own signature on the way out of the store.</p>",
         safe_room, n, n == 1 ? "" : "s");
     if (n == 0) {
-        SITE_APPEND(off, body, sizeof(body),
+        SITE_APPEND(off, body, BS_BODY_MAX,
             "<div class='card'><p>No posts this node holds in this room. "
             "What is here is what this node has gossiped; a post another "
             "node holds is absent, never denied.</p></div>");
     }
-    for (int i = 0; i < n && off < sizeof(body) - BS_CARD_RESERVE; i++)
-        off = bs_append_room_card(body, sizeof(body), off, &rows[i].post);
+    for (int i = 0; i < n && off < BS_BODY_MAX - BS_CARD_RESERVE; i++)
+        off = bs_append_room_card(body, BS_BODY_MAX, off, &rows[i].post);
     if (n == BS_PAGE_POSTS) {
-        SITE_APPEND(off, body, sizeof(body),
+        SITE_APPEND(off, body, BS_BODY_MAX,
             "<p class='meta'>Page cap reached; older posts are one "
             "<code>fleet board list --room=%s</code> away.</p>", safe_room);
     }
-    off += bs_body_end(body + off, sizeof(body) - off);
+    off += bs_body_end(body + off, BS_BODY_MAX - off);
     return bs_wrap_response("200 OK", body, off, resp, max);
+}
+
+static size_t bs_handle_room(struct node_db *ndb, const char *room,
+                             uint8_t *resp, size_t max)
+{
+    struct fleet_board_filter filter = {0};
+    (void)snprintf(filter.room, sizeof(filter.room), "%s", room);
+    struct db_fleet_board_post *rows = zcl_calloc(BS_PAGE_POSTS, sizeof(*rows), "board room rows");
+    char *body = zcl_malloc(BS_BODY_MAX, "board room body");
+    size_t result;
+    if (!rows || !body)
+        result = bs_simple_error("503 Service Unavailable", "Board unavailable",
+                                  "room allocation failed", resp, max);
+    else {
+        int n = db_fleet_board_list(ndb, &filter, bs_now(), rows, BS_PAGE_POSTS);
+        result = bs_render_room(room, rows, n, body, resp, max);
+    }
+    free(body);
+    free(rows);
+    return result;
 }
 
 /* ── /board/post/<id> — one post, whole ───────────────────────────── */
@@ -329,8 +347,16 @@ static bool bs_post_listed(struct node_db *ndb, const uint8_t id[32],
                            struct db_fleet_board_post *out)
 {
     const struct fleet_board_post *p = &found->post;
+    if ((p->scope != FLEET_BOARD_SCOPE_PUBLIC && p->scope != FLEET_BOARD_SCOPE_LEGACY_PUBLIC) ||
+        !fleet_board_room_valid(fleet_board_room_name(p)))
+        return false;
     struct fleet_board_filter filter;
     memset(&filter, 0, sizeof(filter));
+    /* Scope equality preserves the signed legacy-public default room. */
+    filter.scope_set = true;
+    filter.scope = FLEET_BOARD_SCOPE_PUBLIC;
+    if (p->scope == FLEET_BOARD_SCOPE_LEGACY_PUBLIC)
+        filter.scope = FLEET_BOARD_SCOPE_LEGACY_PUBLIC;
     (void)snprintf(filter.room, sizeof(filter.room), "%s",
                    fleet_board_room_name(p));
     filter.kind = p->kind;
@@ -418,9 +444,11 @@ static size_t bs_render_post(const struct db_fleet_board_post *row,
     SITE_APPEND(off, body, BS_POST_BODY_MAX,
         "<pre style='white-space:pre-wrap;overflow-wrap:anywhere'>");
     off = bs_put_escaped(body, BS_POST_BODY_MAX, off, row->post.text);
+    char safe_room[FLEET_BOARD_ROOM_MAX * BS_ESC_FACTOR + 1];
+    html_escape(safe_room, sizeof(safe_room), fleet_board_room_name(&row->post));
     SITE_APPEND(off, body, BS_POST_BODY_MAX,
         "</pre><p><a href='/board/room/%s'>&larr; back to the room</a></p>",
-        fleet_board_room_name(&row->post));
+        safe_room);
     off += bs_body_end(body + off, BS_POST_BODY_MAX - off);
     size_t n = bs_wrap_response("200 OK", body, off, resp, max);
     free(body);
@@ -469,6 +497,7 @@ static size_t bs_apps_response(const char *status, const char *body, bool head,
     size_t len = strlen(body);
     int n = snprintf((char *)resp, max,
         "HTTP/1.1 %s\r\nContent-Type: application/json\r\n"
+        BS_SECURITY_HEADERS
         "Content-Length: %zu\r\nConnection: close\r\n\r\n", status, len);
     if (n < 0 || (size_t)n >= max || (!head && len >= max - (size_t)n))
         return 0;
@@ -479,12 +508,14 @@ static size_t bs_apps_response(const char *status, const char *body, bool head,
     return (size_t)n;
 }
 
+static bool bs_single_input_valid(const struct fleet_board_post *post, int64_t now);
+
 static bool bs_apps_frame(const struct fleet_board_post *p, char *out,
                           size_t cap, int64_t now)
 {
     uint8_t wire[BS_APP_FRAME_MAX];
     size_t len = 0;
-    if (!p || !memchr(p->room, 0, sizeof(p->room)) || p->text_len > FLEET_BOARD_TEXT_MAX ||
+    if (!bs_single_input_valid(p, now) || p->text_len > FLEET_BOARD_TEXT_MAX ||
         p->scope != FLEET_BOARD_SCOPE_PUBLIC ||
         p->kind != FLEET_BOARD_KIND_OFFER || strcmp(p->room, "apps") != 0 ||
         fleet_board_post_check_time(p, now) != FLEET_BOARD_OK ||
@@ -495,6 +526,17 @@ static bool bs_apps_frame(const struct fleet_board_post *p, char *out,
     zcl_hex_encode(wire, len, out);
     return true;
 }
+
+#ifdef ZCL_TESTING
+bool board_site_app_frame_valid_for_testing(const struct fleet_board_post *post,
+                                            int64_t now);
+bool board_site_app_frame_valid_for_testing(const struct fleet_board_post *post,
+                                            int64_t now)
+{
+    char frame[2u * BS_APP_FRAME_MAX + 1u];
+    return bs_apps_frame(post, frame, sizeof(frame), now);
+}
+#endif
 
 static bool bs_apps_frames(const struct db_fleet_board_post *rows, int count,
                            char *body, size_t *off, int64_t now)
@@ -538,6 +580,8 @@ static size_t bs_apps_reply(struct node_db *ndb, const char *id, bool head,
 {
     const char *missing = "{\"schema\":\"zcl.board_apps.v1\",\"error\":\"not_found\"}";
     const char *unavailable = "{\"schema\":\"zcl.board_apps.v1\",\"error\":\"unavailable\"}";
+    if (!ndb || !ndb->open)
+        return bs_apps_response("503 Service Unavailable", unavailable, head, response, max);
     struct fleet_board_filter filter = {0};
     filter.scope_set = true;
     filter.scope = FLEET_BOARD_SCOPE_PUBLIC;
@@ -634,12 +678,39 @@ size_t board_site_handle_app_post(const char *method, const char *path,
 
 /* ── router ─────────────────────────────────────────────────────────── */
 
+static size_t bs_html_route(const char *method, const char *route,
+                            uint8_t *response, size_t response_max)
+{
+    /* Preserve the board HTML contract: GET and HEAD render identically. */
+    if (!method || (strcmp(method, "GET") && strcmp(method, "HEAD")))
+        return bs_simple_error("405 Method Not Allowed", "Read-only board",
+                               "use GET or HEAD", response, response_max);
+
+    struct node_db *ndb = app_runtime_node_db();
+    if (!ndb || !ndb->open)
+        return bs_simple_error("503 Service Unavailable",
+                               "Board unavailable",
+                               "the node database is not open; the board "
+                               "lives in it",
+                               response, response_max);
+
+    if (bs_path_eq(route, "/board") || bs_path_eq(route, "/board/"))
+        return bs_handle_index(ndb, response, response_max);
+    if (strncmp(route, "/board/room/", 12) == 0)
+        return bs_route_room(ndb, route + 12, response, response_max);
+    if (strncmp(route, "/board/post/", 12) == 0)
+        return bs_handle_post(ndb, route + 12, response, response_max);
+    return bs_simple_error("404 Not Found", "Unknown board route",
+                           "routes are /board, /board/room/<name> and "
+                           "/board/post/<id>",
+                           response, response_max);
+}
+
 size_t board_site_handle_request(const char *method, const char *path,
                                  const uint8_t *body, size_t body_len,
                                  uint8_t *response, size_t response_max,
                                  const char *datadir)
 {
-    (void)method;  /* read-only surface: GET and HEAD render identically */
     (void)body;
     (void)body_len;
     (void)datadir; /* the board lives in the node db, not in files */
@@ -670,22 +741,5 @@ size_t board_site_handle_request(const char *method, const char *path,
             return wiki;
     }
 
-    struct node_db *ndb = app_runtime_node_db();
-    if (!ndb || !ndb->open)
-        return bs_simple_error("503 Service Unavailable",
-                               "Board unavailable",
-                               "the node database is not open; the board "
-                               "lives in it",
-                               response, response_max);
-
-    if (bs_path_eq(route, "/board") || bs_path_eq(route, "/board/"))
-        return bs_handle_index(ndb, response, response_max);
-    if (strncmp(route, "/board/room/", 12) == 0)
-        return bs_route_room(ndb, route + 12, response, response_max);
-    if (strncmp(route, "/board/post/", 12) == 0)
-        return bs_handle_post(ndb, route + 12, response, response_max);
-    return bs_simple_error("404 Not Found", "Unknown board route",
-                           "routes are /board, /board/room/<name> and "
-                           "/board/post/<id>",
-                           response, response_max);
+    return bs_html_route(method, route, response, response_max);
 }

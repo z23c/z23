@@ -364,8 +364,10 @@ static bool ws_describe(struct ws_row *r, const struct db_fleet_board_post *p)
     json_init(&entry);
     enum fleet_wiki_parse_status st = fleet_wiki_entry_parse_checked(
         p->post.text, p->post.text_len, &entry, NULL);
-    if (st == FLEET_WIKI_PARSE_ALLOC_FAILED)
+    if (st == FLEET_WIKI_PARSE_ALLOC_FAILED) {
+        json_free(&entry);
         return false;
+    }
     if (st == FLEET_WIKI_PARSE_ENTRY) {
         r->entry = true;
         const char *topic = ws_str(&entry, "topic");
@@ -379,6 +381,7 @@ static bool ws_describe(struct ws_row *r, const struct db_fleet_board_post *p)
     (void)ws_clean(r->title, sizeof(r->title), p->post.title,
                    strlen(p->post.title));
     ws_first_line(r->summary, sizeof(r->summary), p->post.text);
+    json_free(&entry);
     return true;
 }
 
@@ -471,8 +474,9 @@ static size_t ws_index_row_html(char *buf, size_t max, size_t off,
     fleet_board_id_to_hex(r->id, rev);
     fleet_board_id_to_hex(r->host, who);
     ws_iso(r->created_at, when);
-    SITE_APPEND(off, buf, max, "<tr><td class='mono'><a href='%s/%s'>",
-                base, r->slug);
+    SITE_APPEND(off, buf, max, "<tr><td class='mono'><a href='%s/", base);
+    off = ws_put_esc(buf, max, off, r->slug);
+    SITE_APPEND(off, buf, max, "'>");
     off = ws_put_esc(buf, max, off, r->slug);
     SITE_APPEND(off, buf, max, "</a></td><td>");
     off = ws_put_esc(buf, max, off, r->title);
@@ -584,14 +588,14 @@ static char *ws_json_body(const struct json_value *doc, size_t cap,
 
 /* One index costs up to FLEET_BOARD_LIST_MAX signature checks, and the
  * request is unauthenticated, so the rendered index is kept for
- * WS_CACHE_TTL_MS in a process-local cache: two effective-mount slots, both
- * forms, bounded to 4 bodies of at most WIKI_SITE_BODY_MAX bytes. The mutex
+ * WS_CACHE_TTL_MS in a process-local cache: two fixed mounts and one shared
+ * author-bound slot, both forms, at most 6 WIKI_SITE_BODY_MAX bodies. The mutex
  * is held across a rebuild on purpose: a burst of requests then verifies
  * once, not once per thread. No thread is added; the lock is leaf-level and
  * never held while a response is written to a socket (the handler only
  * copies into the caller's buffer). */
 #define WS_CACHE_TTL_MS 30000
-#define WS_CACHE_SLOTS 2
+#define WS_CACHE_SLOTS 3
 
 struct ws_cache_slot {
     int64_t built_ms;
@@ -608,17 +612,11 @@ static struct ws_cache_slot g_ws_cache[WS_CACHE_SLOTS];
 static unsigned g_ws_cache_builds;
 #endif
 
-/* Two slots bound memory; use an empty slot or evict the oldest index. */
+/* Untrusted signer mounts can replace only the shared author slot. */
 static struct ws_cache_slot *ws_cache_slot(const struct ws_request *rq)
 {
-    struct ws_cache_slot *oldest = &g_ws_cache[0];
-    for (size_t i = 0; i < WS_CACHE_SLOTS; i++) {
-        struct ws_cache_slot *s = &g_ws_cache[i];
-        if (s->html && strcmp(s->base, rq->base) == 0) return s;
-        if (!s->html) return s;
-        if (s->built_ms < oldest->built_ms) oldest = s;
-    }
-    return oldest;
+    if (rq->author_bound) return &g_ws_cache[2];
+    return &g_ws_cache[strcmp(rq->base, "/wiki") == 0 ? 0 : 1];
 }
 
 static void ws_cache_drop(struct ws_cache_slot *s)
@@ -866,6 +864,12 @@ static char *ws_page_body(const struct ws_page *pg, bool json,
     return out;
 }
 
+static const char *ws_page_content_type(const struct ws_request *rq)
+{
+    return rq->json ? "application/json"
+         : rq->txt ? "text/plain; charset=utf-8" : "text/html; charset=utf-8";
+}
+
 static size_t ws_serve_page(struct node_db *ndb, const struct ws_request *rq,
                             bool head_only, size_t cap, uint8_t *resp,
                             size_t max)
@@ -896,8 +900,8 @@ static size_t ws_serve_page(struct node_db *ndb, const struct ws_request *rq,
         row->post.text, row->post.text_len, &entry, NULL);
     pg.entry = st == FLEET_WIKI_PARSE_ENTRY ? &entry : NULL;
     (void)ws_clean(pg.title, sizeof(pg.title), row->post.title,
-                   strlen(row->post.title));
-    size_t tlen = strlen(row->post.text);
+                   strnlen(row->post.title, sizeof(row->post.title)));
+    size_t tlen = strnlen(row->post.text, sizeof(row->post.text));
     pg.text = zcl_malloc(tlen * 3 + 1, "wiki site page text");
     char *body = NULL;
     size_t len = 0;
@@ -918,10 +922,7 @@ static size_t ws_serve_page(struct node_db *ndb, const struct ws_request *rq,
     if (!body)
         return ws_page_error(rq, "503 Service Unavailable",
                              "wiki_unavailable", head_only, resp, max);
-    size_t out = ws_respond("200 OK",
-                            rq->json ? "application/json"
-                            : rq->txt ? "text/plain; charset=utf-8"
-                                      : "text/html; charset=utf-8",
+    size_t out = ws_respond("200 OK", ws_page_content_type(rq),
                             body, len, head_only, resp, max);
     free(body);
     return out;

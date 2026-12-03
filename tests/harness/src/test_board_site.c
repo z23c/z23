@@ -1238,6 +1238,125 @@ static int test_board_site_wiki_author(void)
     return failures;
 }
 
+static int test_board_site_public_post_scope(void)
+{
+    int failures = 0;
+    TEST("public post scopes preserve the legacy default-room href") {
+        struct node_db db = {0};
+        ASSERT(node_db_open(&db, ":memory:"));
+        uint8_t seed[32], pk[32];
+        bs_identity(25, seed, pk);
+        struct fleet_board_post post;
+        struct db_service service = {.node_db = &db, .started = true};
+        struct app_runtime_context runtime = {.db_service = &service};
+        app_runtime_set_current(&runtime);
+        board_site_set_now_for_testing(1800000000);
+        static const uint8_t scopes[] = {FLEET_BOARD_SCOPE_LEGACY_PUBLIC,
+            FLEET_BOARD_SCOPE_PUBLIC, FLEET_BOARD_SCOPE_FLEET};
+        for (size_t i = 0; i < sizeof(scopes); i++) {
+            bs_compose(&post, FLEET_BOARD_KIND_NOTE, scopes[i],
+                scopes[i] == FLEET_BOARD_SCOPE_PUBLIC ? "general" : "",
+                "scope", "scope body", 1800000000 + i, 3600);
+            ASSERT(bsp_sign_ingest(&db, &post, seed, pk, 1800000000));
+            char id[65], path[96];
+            fleet_board_id_to_hex(post.id, id);
+            snprintf(path, sizeof(path), "/board/post/%s", id);
+            const char *resp = bs_get(path, NULL);
+            if (scopes[i] == FLEET_BOARD_SCOPE_FLEET) {
+                ASSERT(strstr(resp, "404 Not Found"));
+                ASSERT(!strstr(resp, "scope body"));
+            } else {
+                ASSERT(strstr(resp, "200 OK"));
+                ASSERT(strstr(resp, "href='/board/room/general'>&larr; back to the room"));
+            }
+        }
+        app_runtime_set_current(NULL);
+        node_db_close(&db);
+        board_site_set_now_for_testing(0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+extern bool board_site_app_frame_valid_for_testing(const struct fleet_board_post *, int64_t);
+static int test_board_site_boundaries(void)
+{
+    int failures = 0;
+    TEST("board refuses unsafe time arithmetic and unavailable catalog stores") {
+        struct fleet_board_post post;
+        ASSERT(bs_single_post(&post, 1800000000));
+        ASSERT(board_site_app_frame_valid_for_testing(&post, 1800000000));
+        uint8_t seed[32], pk[32];
+        bs_identity(7, seed, pk);
+        post.created_at = (uint64_t)INT64_MAX - 5u;
+        ASSERT_EQ(fleet_board_post_sign(&post, seed, pk), FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_post_verify(&post), FLEET_BOARD_OK);
+        ASSERT(!board_site_app_frame_valid_for_testing(&post,
+            INT64_MAX - FLEET_BOARD_FUTURE_SKEW_MAX));
+        post.created_at = (uint64_t)INT64_MAX;
+        ASSERT(!board_site_app_frame_valid_for_testing(&post, 1800000000));
+        post.created_at = UINT64_MAX - post.ttl + 1u;
+        ASSERT(!board_site_app_frame_valid_for_testing(&post, 1800000000));
+        ASSERT(strstr(bs_single("GET", "/board/apps/v1", &post, 1800000000, 0, NULL),
+                       "503 Service Unavailable"));
+        ASSERT(bs_single_post(&post, 1800000000));
+        ASSERT(strstr(bs_single("GET", "/board/apps/v1", &post, INT64_MAX, 0, NULL),
+                       "503 Service Unavailable"));
+        struct node_db db = {0};
+        struct db_service service = {.node_db = &db, .started = true};
+        struct app_runtime_context runtime = {.db_service = &service};
+        app_runtime_set_current(&runtime);
+        ASSERT(strstr(bs_get("/board/apps/v1", NULL), "503 Service Unavailable"));
+        const char *resp = bs_get("/board", NULL);
+        ASSERT(strstr(resp, "X-Content-Type-Options: nosniff"));
+        ASSERT(strstr(resp, "Referrer-Policy: no-referrer"));
+        ASSERT(strstr(resp, "Content-Security-Policy: default-src 'none'"));
+        size_t n = board_site_handle_request("POST", "/board", NULL, 0,
+                                              g_resp, sizeof(g_resp) - 1, NULL);
+        g_resp[n] = 0;
+        ASSERT(strstr((char *)g_resp, "405 Method Not Allowed"));
+        app_runtime_set_current(NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_board_site_cache_isolation(void)
+{
+    int failures = 0;
+    TEST("wiki author indexes cannot evict either public mount") {
+        struct node_db db = {0};
+        ASSERT(node_db_open(&db, ":memory:"));
+        uint8_t seed[32], pk[32], id[32];
+        bs_identity(24, seed, pk);
+        ASSERT(bsw_add(&db, seed, pk, "cached", "Cached", "cache", "body",
+                       FLEET_BOARD_SCOPE_PUBLIC, 1800000000, NULL, id));
+        struct db_service service = {.node_db = &db, .started = true};
+        struct app_runtime_context runtime = {.db_service = &service};
+        app_runtime_set_current(&runtime);
+        wiki_site_cache_reset_for_testing();
+        ASSERT(strstr(bsw_get("GET", "/wiki"), "Cached"));
+        ASSERT(strstr(bsw_get("GET", "/board/wiki"), "Cached"));
+        ASSERT_EQ(wiki_site_index_builds_for_testing(), 2u);
+        char author[65], path[128];
+        fleet_board_id_to_hex(pk, author);
+        snprintf(path, sizeof(path), "/wiki/@%s", author);
+        ASSERT(strstr(bsw_get("GET", path), "Cached"));
+        snprintf(path, sizeof(path), "/board/wiki/@%s", author);
+        ASSERT(strstr(bsw_get("GET", path), "Cached"));
+        unsigned builds = wiki_site_index_builds_for_testing();
+        ASSERT_EQ(builds, 4u);
+        ASSERT(strstr(bsw_get("GET", "/wiki"), "href='/wiki/cached'"));
+        ASSERT(strstr(bsw_get("HEAD", "/board/wiki"), "200 OK"));
+        ASSERT_EQ(wiki_site_index_builds_for_testing(), builds);
+        app_runtime_set_current(NULL);
+        node_db_close(&db);
+        wiki_site_cache_reset_for_testing();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_board_site(void)
 {
     int failures = 0;
@@ -1352,6 +1471,9 @@ int test_board_site(void)
         PASS();
     } _test_next:;
     failures += test_board_site_post_page();
+    failures += test_board_site_cache_isolation();
+    failures += test_board_site_public_post_scope();
+    failures += test_board_site_boundaries();
     failures += test_board_site_post_page_old_post();
     failures += test_board_site_apps();
     failures += test_board_site_single_post();
