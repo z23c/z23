@@ -101,7 +101,8 @@ const char *zcsv_status_str(zcsv_status st);
 size_t zcsv_header_index(const zcsv_field *header, size_t nfields,
                          const char *name);
 
-/* Compare a field view with a NUL-terminated string. */
+/* Compare a field view with a NUL-terminated string. Null arguments compare
+ * false; a null field pointer with zero length represents an empty field. */
 bool zcsv_field_equals(const zcsv_field *f, const char *cstr);
 
 /* --- writer --- */
@@ -113,7 +114,10 @@ bool zcsv_field_needs_quotes(const char *f, size_t len);
 
 /* Write one field, quoting and doubling '"' as needed.  Returns the number
  * of bytes the full rendering requires; if the return value exceeds cap the
- * output was truncated and must be discarded.  Never NUL-terminates. */
+ * output was truncated and must be discarded. Never NUL-terminates. A null
+ * output performs a sizing pass regardless of cap. Null input is allowed
+ * only for an empty field. SIZE_MAX indicates invalid input or a required
+ * length that cannot be represented (and the output must be discarded). */
 size_t zcsv_write_field(char *out, size_t cap, const char *f, size_t len);
 
 /* Write one full record: comma-joined fields followed by CRLF.  Same

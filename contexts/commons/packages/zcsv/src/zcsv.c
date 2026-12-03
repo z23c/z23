@@ -185,18 +185,22 @@ const char *zcsv_status_str(zcsv_status st) {
 
 size_t zcsv_header_index(const zcsv_field *header, size_t nfields,
                          const char *name) {
-  size_t name_len = strlen(name);
+  if (!header || !name)
+    return SIZE_MAX;
   for (size_t i = 0; i < nfields; i++) {
-    if (header[i].len == name_len &&
-        memcmp(header[i].ptr, name, name_len) == 0)
+    if (zcsv_field_equals(&header[i], name))
       return i;
   }
   return SIZE_MAX;
 }
 
 bool zcsv_field_equals(const zcsv_field *f, const char *cstr) {
+  if (!f || !cstr)
+    return false;
   size_t n = strlen(cstr);
-  return f->len == n && memcmp(f->ptr, cstr, n) == 0;
+  if (f->len != n)
+    return false;
+  return n == 0 || (f->ptr && memcmp(f->ptr, cstr, n) == 0);
 }
 
 bool zcsv_field_needs_quotes(const char *f, size_t len) {
@@ -209,12 +213,14 @@ bool zcsv_field_needs_quotes(const char *f, size_t len) {
 }
 
 static size_t emit(char *out, size_t cap, size_t at, char c) {
-  if (at < cap)
+  if (out && at < cap)
     out[at] = c;
-  return at + 1;
+  return at == SIZE_MAX ? SIZE_MAX : at + 1;
 }
 
 size_t zcsv_write_field(char *out, size_t cap, const char *f, size_t len) {
+  if ((!f && len) || len == SIZE_MAX)
+    return SIZE_MAX;
   size_t at = 0;
   bool quoted = zcsv_field_needs_quotes(f, len);
   if (quoted)
@@ -229,16 +235,28 @@ size_t zcsv_write_field(char *out, size_t cap, const char *f, size_t len) {
   return at;
 }
 
+static size_t write_next_field(char *out, size_t cap, size_t at,
+                               const char *field, const size_t *lens,
+                               size_t index) {
+  if (!field && !lens)
+    return SIZE_MAX;
+  size_t offset = at < cap ? at : cap;
+  return zcsv_write_field(out ? out + offset : NULL, cap - offset, field,
+                          lens ? lens[index] : strlen(field));
+}
+
 size_t zcsv_write_row(char *out, size_t cap, const char *const *fields,
                       const size_t *lens, size_t nfields) {
+  if (nfields && !fields)
+    return SIZE_MAX;
   size_t at = 0;
   for (size_t i = 0; i < nfields; i++) {
     if (i > 0)
       at = emit(out, cap, at, ',');
     /* Render each field into the remaining space. */
-    size_t need = zcsv_write_field(out + (at < cap ? at : cap),
-                                   cap - (at < cap ? at : cap), fields[i],
-                                   lens ? lens[i] : strlen(fields[i]));
+    size_t need = write_next_field(out, cap, at, fields[i], lens, i);
+    if (need == SIZE_MAX || need > SIZE_MAX - at)
+      return SIZE_MAX;
     at += need;
   }
   at = emit(out, cap, at, '\r');

@@ -355,7 +355,71 @@ static void test_table_layout(void) {
   CHECK(guarded[0] == '?' && guarded[COL_WIDTH_MAX + 1] == '?');
 }
 
+static void test_writer_limits(void) {
+  const char *fields[] = {"a,b", "\r\n\"", ""};
+  char out[32];
+  size_t need = zcsv_write_row(out, sizeof(out), fields, NULL, 3);
+  CHECK(zcsv_write_row(NULL, 0, fields, NULL, 3) == need);
+  CHECK(zcsv_write_row(NULL, sizeof(out), fields, NULL, 3) == need);
+  for (size_t cap = 0; cap <= need; cap++) {
+    char guarded[34];
+    memset(guarded, '?', sizeof(guarded));
+    CHECK(zcsv_write_row(guarded + 1, cap, fields, NULL, 3) == need);
+    CHECK(memcmp(guarded + 1, out, cap) == 0);
+    CHECK(guarded[0] == '?' && guarded[cap + 1] == '?');
+  }
+  CHECK(zcsv_write_field(NULL, 0, "x", SIZE_MAX) == SIZE_MAX);
+  CHECK(zcsv_write_field(NULL, 0, NULL, 1) == SIZE_MAX);
+  CHECK(zcsv_write_field(NULL, 0, NULL, 0) == 0);
+  CHECK(zcsv_write_row(NULL, 0, NULL, NULL, 1) == SIZE_MAX);
+}
+
+static void test_nullable_views(void) {
+  zcsv_field empty = {NULL, 0}, invalid = {NULL, 1};
+  CHECK(zcsv_field_equals(&empty, ""));
+  CHECK(!zcsv_field_equals(&invalid, "x"));
+  CHECK(!zcsv_field_equals(NULL, ""));
+  CHECK(!zcsv_field_equals(&empty, NULL));
+  CHECK(zcsv_header_index(NULL, 1, "x") == SIZE_MAX);
+  CHECK(zcsv_header_index(&empty, 1, NULL) == SIZE_MAX);
+}
+
+static void test_binary_chunks(void) {
+  const char binary[] = {'"', 'a', '\0', (char)0xff, '\r', '\n', '"', ',', '\r', '\n'};
+  char scratch[5];
+  zcsv_field fields[2];
+  collector c = {0};
+  zcsv_parser p;
+  zcsv_init(&p, scratch, sizeof(scratch), fields, 2, collect, &c);
+  CHECK(zcsv_feed(&p, NULL, 0) == ZCSV_OK);
+  for (size_t i = 0; i < sizeof(binary); i++)
+    CHECK(zcsv_feed(&p, binary + i, 1) == ZCSV_OK);
+  CHECK(zcsv_finish(&p) == ZCSV_OK);
+  CHECK(c.nrows == 1 && c.nfields_total == 2);
+  CHECK(c.fields[0].len == 5 && memcmp(c.fields[0].ptr, binary + 1, 5) == 0);
+  CHECK(c.fields[1].len == 0);
+  char rendered[16];
+  const char *values[] = {binary + 1, ""};
+  const size_t lengths[] = {5, 0};
+  CHECK(zcsv_write_row(rendered, sizeof(rendered), values, lengths, 2) == sizeof(binary));
+  CHECK(memcmp(rendered, binary, sizeof(binary)) == 0);
+}
+
+static void test_quote_edges(void) {
+  collector c;
+  CHECK(parse_chunked("\"\"\"\"", 1, &c) == ZCSV_OK);
+  CHECK(field_is(&c, 0, 0, "\""));
+  CHECK(parse_chunked("\"\"\"", 1, &c) == ZCSV_ERR_UNTERMINATED);
+  CHECK(parse_chunked("\"x\"junk", 1, &c) == ZCSV_ERR_STRAY_QUOTE);
+  CHECK(parse_chunked("a\rb\r\n\r", 1, &c) == ZCSV_OK);
+  CHECK(c.nrows == 3);
+}
+
 int main(void) {
+  test_writer_limits();
+  test_nullable_views();
+  test_binary_chunks();
+  test_quote_edges();
   test_basic_rows();
   test_no_trailing_newline();
   test_empty_input_no_rows();

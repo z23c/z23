@@ -44,7 +44,9 @@
 typedef struct zini zini;
 
 /* Parse diagnostic.  On failure zini_parse() returns NULL and, when err is
- * non-NULL, fills it: line is 1-based, message is a short static string. */
+ * non-NULL, fills it: line is 1-based, or 0 for an argument/allocation
+ * error before parsing, and message is a short static string. A NULL text
+ * pointer is accepted only with zero length. */
 typedef struct {
   size_t line;
   const char *message;
@@ -55,13 +57,14 @@ typedef struct {
 void zini_destroy(zini *ini);
 
 /* Lookup; section NULL means the global (pre-section) section.  Returns a
- * borrowed pointer or NULL when absent. */
+ * borrowed pointer or NULL when absent or ini/key is NULL. */
 const char *zini_get(const zini *ini, const char *section, const char *key);
 
-/* Total number of key/value entries across all sections. */
+/* Total number of key/value entries across all sections, or 0 for NULL. */
 size_t zini_count(const zini *ini);
 
-/* Visit every entry in deterministic sorted order (see header notes). */
+/* Visit every entry in deterministic sorted order (see header notes).
+ * A NULL ini or callback is ignored. */
 typedef void (*zini_entry_fn)(void *ctx, const char *section, const char *key,
                               const char *value);
 void zini_foreach(const zini *ini, zini_entry_fn fn, void *ctx);

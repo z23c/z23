@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_INPUT (16u * 1024u * 1024u)
+#define CSVTAB_MAX_INPUT (16u * 1024u * 1024u)
 #define ROW_DATA_CAP (64u * 1024u)
 #define ROW_FIELD_CAP 1024u
 #define COL_WIDTH_MAX 40u
@@ -147,7 +147,7 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  static char input[MAX_INPUT];
+  static char input[CSVTAB_MAX_INPUT];
   size_t len = 0;
   if (read_input(stdin, input, sizeof(input), &len) != 0)
     return 2;

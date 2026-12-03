@@ -82,6 +82,12 @@ static void test_comments(void) {
   v = zini_get(ini, "s", "h");
   CHECK(v && strcmp(v, "a#b") == 0);
   zini_destroy(ini);
+  ini = must_parse("a= # comment\nb=\t; comment\nc=#data\n");
+  CHECK(ini != nullptr);
+  CHECK(strcmp(zini_get(ini, nullptr, "a"), "") == 0);
+  CHECK(strcmp(zini_get(ini, nullptr, "b"), "") == 0);
+  CHECK(strcmp(zini_get(ini, nullptr, "c"), "#data") == 0);
+  zini_destroy(ini);
 }
 
 static void test_duplicate_keys_last_wins(void) {
@@ -121,6 +127,8 @@ static void test_malformed_lines(void) {
       "= novaluekey\n",         /* empty key */
       "[unterminated\n",        /* no closing bracket */
       "[s] extra\n",            /* junk after ']' */
+      "[\n",                    /* incomplete one-byte header */
+      "[s] extra]\n",          /* first closing bracket ends header */
   };
   for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
     zini *ini = zini_parse(bad[i], strlen(bad[i]), &err);
@@ -149,6 +157,17 @@ static void test_empty_input(void) {
   CHECK(ini != nullptr);
   CHECK(zini_count(ini) == 0);
   zini_destroy(ini);
+  zini_error err = {0, nullptr};
+  ini = zini_parse(nullptr, 0, &err);
+  CHECK(ini != nullptr);
+  zini_foreach(ini, nullptr, nullptr);
+  CHECK(zini_get(ini, nullptr, nullptr) == nullptr);
+  zini_destroy(ini);
+  CHECK(zini_parse(nullptr, 1, &err) == nullptr);
+  CHECK(err.line == 0 && err.message != nullptr);
+  CHECK(zini_get(nullptr, nullptr, "key") == nullptr);
+  CHECK(zini_count(nullptr) == 0);
+  zini_foreach(nullptr, nullptr, nullptr);
 }
 
 /* --- iteration determinism: sorted by (section, key) --- */

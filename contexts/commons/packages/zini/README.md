@@ -20,6 +20,8 @@ depends on `zmap/zmap`.
 - **Duplicate keys:** last wins, both within a section and across repeated
   sections of the same name.
 - No value quoting, no line continuation, no nesting.
+- Non-comment lines containing NUL bytes are rejected, including bytes after
+  an inline comment marker. Full-line comments may contain NUL bytes.
 
 ## Iteration order
 
@@ -42,6 +44,9 @@ The returned `zini` owns copies of all sections/keys/values; the input bytes
 may be freed right after `zini_parse`. `zini_get` returns a borrowed pointer
 valid until `zini_destroy`. On parse failure `zini_parse` returns NULL and
 fills `zini_error` with a 1-based line number and a static message.
+An invalid NULL input with nonzero length reports line 0; NULL with zero
+length is accepted as empty input. NULL lookups return NULL, and counting a
+NULL parser returns zero.
 
 ## Example
 

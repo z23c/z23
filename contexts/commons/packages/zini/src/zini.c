@@ -10,6 +10,7 @@
 
 #include "zmap/zmap.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -68,7 +69,8 @@ static zmap *section_map(struct parser *p) {
  * error message, or nullptr. */
 static const char *parse_section(struct parser *p, const char *line, size_t i,
                                  size_t body) {
-  if (line[body - 1] != ']')
+  if (line[body - 1] != ']' ||
+      memchr(line + i + 1, ']', body - i - 2))
     return "malformed section header";
   size_t name_len = body - i - 2;
   const char *name = line + i + 1;
@@ -144,9 +146,11 @@ static const char *parse_key_value(struct parser *p, const char *line,
 
   /* Value: trim, then strip an inline comment. */
   size_t vstart = (size_t)(eq - line) + 1;
-  while (vstart < body && is_blank(line[vstart]))
-    vstart++;
   size_t vlen = value_length(line, vstart, body - vstart);
+  while (vlen > 0 && is_blank(line[vstart])) {
+    vstart++;
+    vlen--;
+  }
 
   zmap *kv = section_map(p);
   if (!kv)
@@ -186,7 +190,18 @@ static const char *parse_line(struct parser *p, const char *line,
   return parse_key_value(p, line, i, body);
 }
 
+static const char *input_or_empty(const char *text, size_t len, zini_error *err) {
+  if (!text && len != 0) {
+    (void)fail(nullptr, nullptr, err, 0, "null input");
+    return nullptr;
+  }
+  return text ? text : "";
+}
+
 zini *zini_parse(const char *text, size_t len, zini_error *err) {
+  text = input_or_empty(text, len, err);
+  if (!text)
+    return nullptr;
   zini *ini = calloc(1, sizeof(*ini));
   if (!ini)
     return fail(nullptr, nullptr, err, 0, "out of memory");
@@ -229,13 +244,15 @@ void zini_destroy(zini *ini) {
 }
 
 const char *zini_get(const zini *ini, const char *section, const char *key) {
+  if (!ini || !key)
+    return nullptr;
   zmap *kv = zmap_get(ini->sections, section ? section : "");
   if (!kv)
     return nullptr;
   return zmap_get(kv, key);
 }
 
-size_t zini_count(const zini *ini) { return ini->count; }
+size_t zini_count(const zini *ini) { return ini ? ini->count : 0; }
 
 /* --- deterministic sorted iteration --- */
 
@@ -253,8 +270,10 @@ static int flat_cmp(const void *va, const void *vb) {
 }
 
 void zini_foreach(const zini *ini, zini_entry_fn fn, void *ctx) {
+  if (!ini || !fn)
+    return;
   size_t n = ini->count;
-  if (n == 0)
+  if (n == 0 || n > SIZE_MAX / sizeof(zini_flat))
     return;
   zini_flat *flat = malloc(n * sizeof(*flat));
   if (!flat) {
