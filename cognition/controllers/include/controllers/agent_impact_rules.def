@@ -279,6 +279,7 @@ AGENT_IMPACT_RULE("platform/modules/util/src/self_backtrace.c|platform/modules/u
 AGENT_IMPACT_RULE("platform/modules/util/src/thread_liveness.c|platform/modules/util/include/util/thread_liveness.h|platform/modules/util/src/supervisor.c|platform/modules/util/include/util/supervisor.h|tests/harness/src/test_supervisor_production_tree.c|tests/harness/src/test_supervisor.c", "supervisor supervisor_domains supervisor_production_tree thread_registry make_lint_gates")
 AGENT_IMPACT_RULE("engine/modules/health/src/heartbeat.c|engine/modules/metrics/src/metrics.c|engine/modules/event/src/event.c|engine/modules/rpc/src/rpc_timeout.c|engine/composition/src/db_service.c|tools/lint/lintc/gate_thread_supervision.c|tools/lint/thread_supervision_baseline.txt", "supervisor supervisor_production_tree time_authority make_lint_gates")
 AGENT_IMPACT_RULE("engine/modules/health/src/heartbeat.c|engine/modules/health/include/health/heartbeat.h|tests/harness/src/test_heartbeat.c", "heartbeat make_lint_gates")
+AGENT_IMPACT_RULE("engine/modules/health/src/memory_pressure.c|engine/modules/health/include/health/memory_pressure.h|tests/harness/src/test_memory_pressure.c", "memory_pressure make_lint_gates")
 /* time-discipline organ: the ONE operational deadline/interval clock +
  * wall-vs-CLOCK_MONOTONIC_RAW skew/step telemetry, sampled from the
  * heartbeat sweeper tick (covered by the rule above) and consumed as an

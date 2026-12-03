@@ -689,6 +689,7 @@ int test_wallet_witness_advance(void);
 int test_catchup_lifecycle_service(void);
 int test_sync_state_fsm(void);
 int test_heartbeat(void);
+int test_memory_pressure(void);
 int test_block_source_policy(void);
 int test_block_source_policy_status_json(void);
 int test_snapshot_sync_service(void);

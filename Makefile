@@ -4064,6 +4064,7 @@ plugin-builtin-pack: $(PLUGIN_BUILTIN_BINS) | $(Z23_BIN)
 	    --dir=$(PLUGIN_BUILTIN_DIR)/dist || exit 1; \
 	done
 
+# Health memory_pressure and test_memory_pressure use the module/test source globs.
 TEST_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(wildcard tests/harness/src/*.c))
 TEST_SRCS += contexts/commons/packages/zmap/src/zmap.c

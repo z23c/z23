@@ -1591,6 +1591,7 @@ static void run_full_suite_consensus_edges(int *failures)
     *failures += test_catchup_lifecycle_service();
     *failures += test_sync_state_fsm();
     *failures += test_heartbeat();
+    *failures += test_memory_pressure();
     *failures += test_block_source_policy();
     { extern int test_chain_advance_atomicity(void);
       *failures += test_chain_advance_atomicity(); }
