@@ -183,24 +183,29 @@ enum zslp_validity_status zslp_validity_get(
     return validity_existing(ndb, txid, NULL, NULL, reason, reason_size);
 }
 
-static bool read_slp_script(struct node_db *ndb, const uint8_t txid[32],
+/* 1 = declaration found, 0 = absent/unreadable payload, -1 = database error. */
+static int read_slp_script(struct node_db *ndb, const uint8_t txid[32],
                             uint8_t script[ZSLP_VALIDITY_SCRIPT_MAX],
                             size_t *script_len, int32_t *height)
 {
     sqlite3_stmt *s = NULL;
     if (sqlite3_prepare_v2(ndb->db,
             "SELECT script,block_height FROM op_returns "
-            "WHERE txid=? AND is_slp=1", -1, &s, NULL) != SQLITE_OK || !s)
-        LOG_FAIL("zslp_validity", "read_slp_script: prepare failed");
+            "WHERE txid=? AND is_slp=1", -1, &s, NULL) != SQLITE_OK || !s) {
+        LOG_WARN("zslp_validity", "read_slp_script: prepare failed: %s",
+                 sqlite3_errmsg(ndb->db));
+        return -1;
+    }
     AR_BIND_BLOB(s, 1, txid, 32);
-    bool found = false;
-    if (AR_STEP_ROW(s)) {
+    enum zcl_step step = ar_step_checked(s, "zslp script", NULL);
+    int found = step == ZCL_STEP_ERROR ? -1 : 0;
+    if (step == ZCL_STEP_ROW) {
         int n = AR_COL_BYTES(s, 0);
         if (n > 0 && n <= ZSLP_VALIDITY_SCRIPT_MAX) {
             AR_READ_BLOB(s, 0, script, (size_t)n);
             *script_len = (size_t)n;
             *height = (int32_t)AR_COL_INT(s, 1);
-            found = true;
+            found = 1;
         }
     }
     AR_FINALIZE(s);
@@ -296,15 +301,44 @@ static void validity_inputs_enrich_row(struct node_db *ndb,
         sqlite3_stmt *ps = NULL;
         if (sqlite3_prepare_v2(ndb->db,
                 "SELECT 1 FROM zslp_transfers WHERE txid=? AND token_id=? "
+                "AND NOT EXISTS(SELECT 1 FROM zslp_validity WHERE txid=?) "
                 "LIMIT 1", -1, &ps, NULL) == SQLITE_OK && ps) {
             AR_BIND_BLOB(ps, 1, row->prev_txid, 32);
             AR_BIND_BLOB(ps, 2, target, 32);
+            AR_BIND_BLOB(ps, 3, row->prev_txid, 32);
             if (AR_STEP_ROW(ps)) {
                 row->parent_same_token = true;
                 row->parent_status = ZSLP_VALIDITY_UNKNOWN;
             }
             AR_FINALIZE(ps);
         }
+    }
+}
+
+/* A live parent declaration may precede its validity and ledger projection. */
+static void validity_live_parent_pending(struct node_db *ndb,
+                                         struct zslp_input_row *row)
+{
+    if (row->has_ledger || row->parent_same_token)
+        return;
+    uint8_t token[32];
+    bool has_token = false;
+    enum zslp_validity_status status = validity_existing(
+        ndb, row->prev_txid, token, &has_token, NULL, 0);
+    if (has_token || status == ZSLP_VALIDITY_INVALID ||
+        status == ZSLP_VALIDITY_VALID) return;
+    sqlite3_stmt *s = NULL;
+    enum zcl_step step = ZCL_STEP_ERROR;
+    if (sqlite3_prepare_v2(ndb->db,
+            "SELECT 1 FROM op_returns WHERE txid=? AND is_slp=1",
+            -1, &s, NULL) == SQLITE_OK && s) {
+        AR_BIND_BLOB(s, 1, row->prev_txid, 32);
+        step = ar_step_checked(s, "zslp live parent declaration", NULL);
+    }
+    AR_FINALIZE(s);
+    if (step != ZCL_STEP_DONE) {
+        row->parent_same_token = true;
+        row->parent_status = ZSLP_VALIDITY_UNKNOWN;
     }
 }
 
@@ -347,26 +381,8 @@ static size_t inputs_read_live(struct node_db *ndb,
         memset(&rows[i], 0, sizeof(rows[i]));
         memcpy(rows[i].prev_txid, tx->vin[i].prevout.hash.data, 32);
         rows[i].prev_vout = (int32_t)tx->vin[i].prevout.n;
-        sqlite3_stmt *s = NULL;
-        if (sqlite3_prepare_v2(ndb->db,
-                "SELECT token_id,amount,role FROM zslp_ledger "
-                "WHERE txid=? AND vout=?", -1, &s, NULL) == SQLITE_OK && s) {
-            AR_BIND_BLOB(s, 1, rows[i].prev_txid, 32);
-            AR_BIND_INT(s, 2, rows[i].prev_vout);
-            if (AR_STEP_ROW(s) && AR_COL_BYTES(s, 0) == 32) {
-                rows[i].has_ledger = true;
-                AR_READ_BLOB(s, 0, rows[i].token_id, 32);
-                rows[i].amount = AR_COL_INT(s, 1);
-                rows[i].role = (int32_t)AR_COL_INT(s, 2);
-            }
-            AR_FINALIZE(s);
-        }
-        uint8_t parent_token[32];
-        bool parent_has_token = false;
-        rows[i].parent_status = validity_existing(
-            ndb, rows[i].prev_txid, parent_token, &parent_has_token, NULL, 0);
-        rows[i].parent_same_token =
-            parent_has_token && memcmp(parent_token, target, 32) == 0;
+        validity_inputs_enrich_row(ndb, &rows[i], target);
+        validity_live_parent_pending(ndb, &rows[i]);
     }
     return count;
 }
@@ -684,6 +700,7 @@ enum zslp_walk_result {
     ZSLP_WALK_OK,
     ZSLP_WALK_TOO_DEEP,
     ZSLP_WALK_TOO_WIDE,
+    ZSLP_WALK_DATABASE_ERROR,
 };
 
 /* All of a walk's state lives here, on the heap. `rows` holds one transaction's
@@ -720,28 +737,30 @@ static int32_t walk_find(const struct zslp_walk *w, const uint8_t txid[32],
     return -1;
 }
 
-/* Reads the inputs a stored transaction would walk; false past the bound. A
+/* Reads the inputs a stored transaction would walk, reporting bounds/errors. A
  * transaction with no readable declaration has none, as it is judged alone. */
-static bool walk_read_edges(struct zslp_walk *w, struct zslp_walk_node *node)
+static enum zslp_walk_result walk_read_edges(struct zslp_walk *w,
+                                              struct zslp_walk_node *node)
 {
     uint8_t script[ZSLP_VALIDITY_SCRIPT_MAX];
     size_t script_len = 0;
     int32_t height = 0;
     struct slp_message msg;
-    if (!read_slp_script(w->ndb, node->txid, script, &script_len, &height) ||
-        !slp_parse(script, script_len, &msg))
-        return true;
+    int read = read_slp_script(w->ndb, node->txid, script, &script_len, &height);
+    if (read < 0) return ZSLP_WALK_DATABASE_ERROR;
+    if (read == 0 || !slp_parse(script, script_len, &msg))
+        return ZSLP_WALK_OK;
     bool truncated = false;
     size_t count = inputs_select_db(w->ndb, node->txid, w->rows,
                                     ZSLP_VALIDITY_MAX_INPUTS, &truncated);
     if (count > ZSLP_VALIDITY_WALK_MAX_INPUTS - w->edge_count)
-        return false;
+        return ZSLP_WALK_TOO_WIDE;
     for (size_t i = 0; i < count; i++)
         memcpy(w->edges[w->edge_count + i], w->rows[i].prev_txid, 32);
     node->edge_start = w->edge_count;
     node->edge_count = (uint32_t)count;
     w->edge_count += (uint32_t)count;
-    return true;
+    return ZSLP_WALK_OK;
 }
 
 static enum zslp_walk_result walk_push(struct zslp_walk *w,
@@ -759,8 +778,9 @@ static enum zslp_walk_result walk_push(struct zslp_walk *w,
     memcpy(node->txid, txid, 32);
     node->longest = 1;
     node->on_path = true;
-    if (!walk_read_edges(w, node))
-        return ZSLP_WALK_TOO_WIDE;
+    enum zslp_walk_result read = walk_read_edges(w, node);
+    if (read != ZSLP_WALK_OK)
+        return read;
     w->slots[slot] = (uint16_t)(index + 1);
     w->node_count++;
     w->path[w->path_len++] = index;
@@ -768,7 +788,7 @@ static enum zslp_walk_result walk_push(struct zslp_walk *w,
 }
 
 /* A parent needs judging unless it holds a verdict or declares no token. */
-static bool walk_parent_unsettled(struct node_db *ndb, const uint8_t txid[32])
+static int walk_parent_unsettled(struct node_db *ndb, const uint8_t txid[32])
 {
     enum zslp_validity_status status =
         validity_existing(ndb, txid, NULL, NULL, NULL, 0);
@@ -787,9 +807,11 @@ static enum zslp_walk_result walk_follow_edge(struct zslp_walk *w,
     node->edge_next++;
     uint32_t slot = 0;
     int32_t seen = walk_find(w, parent, &slot);
-    if (seen < 0)
-        return walk_parent_unsettled(w->ndb, parent) ? walk_push(w, parent)
-                                                     : ZSLP_WALK_OK;
+    if (seen < 0) {
+        int pending = walk_parent_unsettled(w->ndb, parent);
+        if (pending < 0) return ZSLP_WALK_DATABASE_ERROR;
+        return pending ? walk_push(w, parent) : ZSLP_WALK_OK;
+    }
     /* On the path means the damaged inputs form a loop; no real chain can,
      * and the depth cap is what has always ended one. */
     const struct zslp_walk_node *known = &w->nodes[seen];
@@ -900,8 +922,9 @@ static bool validity_judge_stored(struct node_db *ndb, const uint8_t txid[32],
     uint8_t script[ZSLP_VALIDITY_SCRIPT_MAX];
     size_t script_len = 0;
     int32_t height = 0;
-    if (!read_slp_script(ndb, txid, script, &script_len, &height))
-        return false; // raw-return-ok:caller records missing ancestry
+    int read = read_slp_script(ndb, txid, script, &script_len, &height);
+    if (read <= 0)
+        return read == 0; // raw-return-ok:absence is not a database failure
     const bool cross = g_fold_height >= 0 && height != g_fold_height;
     struct zslp_validity_fingerprint before;
     if (cross)
@@ -938,9 +961,10 @@ static bool validity_refuse_walk(struct node_db *ndb, const uint8_t txid[32],
     size_t script_len = 0;
     int32_t height = 0;
     struct slp_message msg;
-    if (!read_slp_script(ndb, txid, script, &script_len, &height) ||
-        !slp_parse(script, script_len, &msg))
-        return false; // raw-return-ok:only a parsed transaction has a walk
+    int read = read_slp_script(ndb, txid, script, &script_len, &height);
+    if (read <= 0) return read == 0;
+    if (!slp_parse(script, script_len, &msg))
+        return true; // raw-return-ok:only a parsed transaction has a walk
     if (msg.type == SLP_TX_GENESIS)
         return validate_message(ndb, txid, NULL, &msg, height, rows);
     struct zslp_validity_row row;
@@ -971,7 +995,7 @@ static bool validity_refused_at_height(struct node_db *ndb,
 
 /* Walks one transaction: judges its unsettled ancestry when the walk fits, and
  * records a refusal only if asked. False only when the walk's memory is
- * unavailable: nothing was stored, so the height can retry. */
+ * unavailable or a database read/save fails; the height can retry. */
 static bool validity_walk(struct node_db *ndb, const uint8_t txid[32],
                           int32_t height, bool record_refusal, bool *fits)
 {
@@ -981,15 +1005,16 @@ static bool validity_walk(struct node_db *ndb, const uint8_t txid[32],
     w->ndb = ndb;
     enum zslp_walk_result result = walk_plan(w, txid);
     *fits = result == ZSLP_WALK_OK;
+    bool ok = result != ZSLP_WALK_DATABASE_ERROR;
     if (*fits) {
-        for (uint32_t i = 0; i < w->order_count; i++)
-            (void)validity_judge_stored(ndb, w->nodes[w->order[i]].txid,
-                                        w->rows);
-    } else if (record_refusal) {
-        (void)validity_refuse_walk(ndb, txid, result, w->rows);
+        for (uint32_t i = 0; ok && i < w->order_count; i++)
+            ok = validity_judge_stored(ndb, w->nodes[w->order[i]].txid,
+                                       w->rows);
+    } else if (ok && record_refusal) {
+        ok = validity_refuse_walk(ndb, txid, result, w->rows);
     }
     free(w);
-    return true;
+    return ok;
 }
 
 /* Settles one transaction in the height's scan. */
@@ -1107,23 +1132,32 @@ static bool validity_sweep_refused(struct node_db *ndb, sqlite3_stmt *s,
     return true;
 }
 
-static void validity_apply_height_spends(struct node_db *ndb, sqlite3_stmt *s,
+static bool validity_apply_height_spends(struct node_db *ndb, sqlite3_stmt *s,
                                          int32_t height)
 {
-    while (AR_STEP_ROW(s)) {
+    enum zcl_step step;
+    while ((step = ar_step_checked(s, "validity_apply_height_spends", NULL)) ==
+           ZCL_STEP_ROW) {
         if (AR_COL_BYTES(s, 0) != 32 || AR_COL_BYTES(s, 2) != 32) continue;
         uint8_t prev[32], spender[32];
         AR_READ_BLOB(s, 0, prev, 32);
         int32_t vout = (int32_t)AR_COL_INT(s, 1);
         AR_READ_BLOB(s, 2, spender, 32);
-        (void)zslp_ledger_mark_valid_spent(ndb, prev, vout, spender, height);
+        if (!zslp_ledger_mark_valid_spent(ndb, prev, vout, spender, height)) {
+            AR_FINALIZE(s);
+            return false; // raw-return-ok:ledger logged failure
+        }
     }
+    AR_FINALIZE(s);
+    return step == ZCL_STEP_DONE;
 }
 
-static void validity_apply_height_digest(struct sha3_256_ctx *ctx,
+static bool validity_apply_height_digest(struct sha3_256_ctx *ctx,
                                          sqlite3_stmt *s)
 {
-    while (AR_STEP_ROW(s)) {
+    enum zcl_step step;
+    while ((step = ar_step_checked(s, "validity_apply_height_digest", NULL)) ==
+           ZCL_STEP_ROW) {
         if (AR_COL_BYTES(s, 0) != 32) continue;
         sha3_256_write(ctx,
                        (const uint8_t *)sqlite3_column_blob(s, 0), 32);
@@ -1133,6 +1167,24 @@ static void validity_apply_height_digest(struct sha3_256_ctx *ctx,
         for (int col = 3; col <= 6; col++)
             digest_le64(ctx, (uint64_t)AR_COL_INT(s, col));
     }
+    return step == ZCL_STEP_DONE;
+}
+
+/* Every transparent spend consumes a token/baton, including explicit burns. */
+static bool validity_spend_height(struct node_db *ndb, int32_t height)
+{
+    sqlite3_stmt *s = NULL;
+    if (!validity_scan_prepare(ndb->db,
+            "SELECT prev_txid,prev_vout,txid FROM tx_inputs "
+            "WHERE block_height=? AND EXISTS (SELECT 1 FROM zslp_ledger l "
+            "WHERE l.txid=prev_txid AND l.vout=prev_vout) "
+            "ORDER BY txid,vin_index", &s)) {
+        LOG_ERROR("zslp_validity", "apply_height: spend scan failed h=%d",
+                 height);
+        return false; // raw-return-ok:prepare failure logged above
+    }
+    AR_BIND_INT(s, 1, height);
+    return validity_apply_height_spends(ndb, s, height);
 }
 
 static bool validity_apply_height_impl(struct node_db *ndb, int32_t height,
@@ -1154,16 +1206,8 @@ static bool validity_apply_height_impl(struct node_db *ndb, int32_t height,
     if (!applied)
         return false; // raw-return-ok:apply_tx logged and the height retries
 
-    /* Every transparent spend consumes a token/baton outpoint even when the
-     * spender carries no valid ZSLP declaration (that is an explicit burn). */
-    if (!validity_scan_prepare(ndb->db,
-            "SELECT prev_txid,prev_vout,txid FROM tx_inputs "
-            "WHERE block_height=? ORDER BY txid,vin_index", &s))
-        LOG_FAIL("zslp_validity", "apply_height: spend scan failed h=%d",
-                 height);
-    AR_BIND_INT(s, 1, height);
-    validity_apply_height_spends(ndb, s, height);
-    AR_FINALIZE(s);
+    if (!validity_spend_height(ndb, height))
+        return false; // raw-return-ok:spend failure logged
 
     struct sha3_256_ctx ctx;
     sha3_256_init(&ctx);
@@ -1176,8 +1220,9 @@ static bool validity_apply_height_impl(struct node_db *ndb, int32_t height,
         LOG_FAIL("zslp_validity", "apply_height: digest scan failed h=%d",
                  height);
     AR_BIND_INT(s, 1, height);
-    validity_apply_height_digest(&ctx, s);
+    bool digested = validity_apply_height_digest(&ctx, s);
     AR_FINALIZE(s);
+    if (!digested) return false; // raw-return-ok:digest failure logged
     sha3_256_finalize(&ctx, out_digest);
     return true;
 }
@@ -1223,7 +1268,7 @@ static void reason_set(char *reason, size_t reason_size, const char *text)
 }
 
 /* Per-vin ledger probe: 1 = token and role match, 0 = no ledger row for the
- * outpoint (including a failed prepare), -1 = token or role mismatch. */
+ * outpoint, -1 = token or role mismatch, -2 = database error. */
 static int validity_input_vin_ledger_check(struct node_db *ndb,
                                            const struct transaction *tx,
                                            size_t vin_index,
@@ -1234,11 +1279,12 @@ static int validity_input_vin_ledger_check(struct node_db *ndb,
     if (!validity_scan_prepare(ndb->db,
             "SELECT token_id,role FROM zslp_ledger "
             "WHERE txid=? AND vout=?", &s))
-        return 0;
+        return -2;
     AR_BIND_BLOB(s, 1, tx->vin[vin_index].prevout.hash.data, 32);
     AR_BIND_INT(s, 2, tx->vin[vin_index].prevout.n);
-    int result = 0;
-    if (AR_STEP_ROW(s) && AR_COL_BYTES(s, 0) == 32) {
+    enum zcl_step step = ar_step_checked(s, "zslp input ledger", NULL);
+    int result = step == ZCL_STEP_ERROR ? -2 : 0;
+    if (step == ZCL_STEP_ROW && AR_COL_BYTES(s, 0) == 32) {
         uint8_t got[32];
         AR_READ_BLOB(s, 0, got, 32);
         int role = (int)AR_COL_INT(s, 1);
@@ -1267,7 +1313,8 @@ bool zslp_validity_inputs_match(struct node_db *ndb,
         int check = validity_input_vin_ledger_check(
             ndb, tx, i, token_id, (int)required_role);
         if (check < 0) {
-            reason_set(reason, reason_size, "input_token_or_role_mismatch");
+            reason_set(reason, reason_size, check == -2 ? "database_error"
+                       : "input_token_or_role_mismatch");
             return false;
         }
         matches += check;

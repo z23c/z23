@@ -20,6 +20,7 @@
 #include "models/database.h"
 #include "models/zslp_ledger.h"
 #include "models/zslp_validity.h"
+#include "primitives/transaction.h"
 #include "services/zslp_ledger_backfill_service.h"
 #include "zslp/slp.h"
 
@@ -1295,6 +1296,167 @@ static int wk_case_allocation_failure(void)
     return failures;
 }
 
+/* Live validation must notice declared ancestry before its projection settles.
+ * These parents deliberately have no transfer, validity or ledger rows. */
+static int wk_case_live_unsettled(int type)
+{
+    struct node_db ndb = {0};
+    if (!node_db_open(&ndb, ":memory:"))
+        return wk_check("live unsettled fixture opens", false);
+    uint8_t parent[32], script[256];
+    wk_txid(parent, WK_GENESIS_A, 0);
+    size_t len = slp_build_genesis(script, sizeof(script), "U", "Unsettled",
+                                   "", NULL, 0, 2, 10);
+    wk_ins_script(&ndb, parent, 1, script, len);
+    struct transaction tx;
+    transaction_init(&tx);
+    bool ready = transaction_alloc(&tx, 1, 3);
+    struct slp_message msg = {0};
+    msg.type = type;
+    wk_wire_token(parent, &msg.token_id);
+    msg.num_outputs = 1;
+    msg.output_quantities[0] = 1;
+    msg.additional_quantity = 1;
+    if (ready) {
+        wk_txid(tx.hash.data, WK_SEND_A, 0);
+        memcpy(tx.vin[0].prevout.hash.data, parent, 32);
+        tx.vin[0].prevout.n = type == SLP_TX_MINT ? 2 : 1;
+    }
+    int failures = wk_check("unsettled live parent remains UNKNOWN",
+        ready && zslp_validity_apply_live(&ndb, &tx, &msg, 2) &&
+        wk_is(&ndb, WK_SEND_A, 0, ZSLP_VALIDITY_UNKNOWN,
+              type == SLP_TX_MINT ? "mint_parent_unknown" : "send_parent_unknown"));
+    failures += wk_check("unsettled live ancestry creates no token outputs",
+        wk_count(&ndb, "SELECT COUNT(*) FROM zslp_ledger") == 0);
+    transaction_free(&tx);
+    node_db_close(&ndb);
+    return failures;
+}
+
+/* An old transfer is a hint, never authority to erase a settled verdict. */
+static int wk_case_invalid_transfer_parent(void)
+{
+    struct node_db ndb = {0};
+    if (!node_db_open(&ndb, ":memory:"))
+        return wk_check("invalid transfer fixture opens", false);
+    uint8_t parent[32], child[32], token[32], digest[32] = {0}, next[32];
+    uint64_t one[1] = {1};
+    static const uint8_t malformed[] = {0x6a, 0x00};
+    wk_txid(parent, WK_MALFORMED, 0);
+    wk_txid(child, WK_SEND_A, 0);
+    wk_txid(token, WK_GENESIS_A, 0);
+    wk_ins_script(&ndb, parent, 1, malformed, sizeof(malformed));
+    wk_ins_transfer(&ndb, parent, 1, token, SLP_TX_SEND, 1, 1);
+    bool settled = zslp_validity_apply_height(&ndb, 1, digest, next);
+    wk_seed_send(&ndb, child, 2, token, one, 1);
+    wk_spend(&ndb, child, 0, parent, 1, 2);
+    int failures = wk_check("malformed parent is settled with NULL token",
+        settled && wk_is(&ndb, WK_MALFORMED, 0, ZSLP_VALIDITY_INVALID,
+                         "malformed_slp") &&
+        wk_count(&ndb, "SELECT COUNT(*) FROM zslp_validity WHERE status=2 "
+                       "AND token_id IS NULL") == 1);
+    failures += wk_check("transfer hint preserves settled INVALID ancestry",
+        zslp_validity_apply_height(&ndb, 2, next, digest) &&
+        wk_is(&ndb, WK_SEND_A, 0, ZSLP_VALIDITY_INVALID,
+              "send_ancestry_invalid"));
+    node_db_close(&ndb);
+    return failures;
+}
+
+static bool wk_abort_save(struct node_db *ndb, const uint8_t txid[32])
+{
+    char hex[65], sql[384];
+    wk_hex(txid, hex);
+    snprintf(sql, sizeof(sql), "CREATE TEMP TRIGGER wk_abort_save "
+        "BEFORE INSERT ON zslp_validity WHEN NEW.txid=x'%s' "
+        "BEGIN SELECT RAISE(ABORT,'injected validity save failure'); END", hex);
+    return node_db_exec(ndb, sql);
+}
+
+/* A failed ancestor save must stop before judging its descendant. */
+static int wk_case_ancestor_save_failure(void)
+{
+    struct node_db ndb = {0};
+    if (!node_db_open(&ndb, ":memory:"))
+        return wk_check("ancestor save fixture opens", false);
+    uint8_t parent[32], child[32], digest[32] = {0}, next[32];
+    uint64_t one[1] = {1};
+    wk_txid(parent, WK_GENESIS_A, 0);
+    wk_txid(child, WK_SEND_A, 0);
+    wk_seed_genesis(&ndb, parent, 1, 1, 0);
+    wk_seed_send(&ndb, child, 2, parent, one, 1);
+    wk_spend(&ndb, child, 0, parent, 1, 2);
+    bool armed = wk_abort_save(&ndb, parent);
+    int failures = wk_check("ancestor save failure refuses the height",
+        armed && !zslp_validity_apply_height(&ndb, 2, digest, next));
+    failures += wk_check("ancestor save failure stores no descendant verdict",
+        wk_count(&ndb, "SELECT COUNT(*) FROM zslp_validity") == 0);
+    failures += wk_check("ancestor save failure permits a successful retry",
+        node_db_exec(&ndb, "DROP TRIGGER wk_abort_save") &&
+        zslp_validity_apply_height(&ndb, 2, digest, next) &&
+        wk_is(&ndb, WK_SEND_A, 0, ZSLP_VALIDITY_VALID, "valid_send"));
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int wk_case_refusal_save_failure(void)
+{
+    struct node_db ndb = {0};
+    if (!node_db_open(&ndb, ":memory:"))
+        return wk_check("refusal save fixture opens", false);
+    uint8_t txid[32], digest[32] = {0}, next[32];
+    uint64_t one[1] = {1};
+    wk_txid(txid, WK_SELF_LOOP, 0);
+    wk_seed_send(&ndb, txid, 1, txid, one, 1);
+    wk_spend(&ndb, txid, 0, txid, 1, 1);
+    bool armed = wk_abort_save(&ndb, txid);
+    int failures = wk_check("refusal save failure refuses the height",
+        armed && !zslp_validity_apply_height(&ndb, 1, digest, next));
+    failures += wk_check("failed refusal stores no verdict",
+        wk_count(&ndb, "SELECT COUNT(*) FROM zslp_validity") == 0);
+    failures += wk_check("refusal save failure permits a successful retry",
+        node_db_exec(&ndb, "DROP TRIGGER wk_abort_save") &&
+        zslp_validity_apply_height(&ndb, 1, digest, next) &&
+        wk_is(&ndb, WK_SELF_LOOP, 0, ZSLP_VALIDITY_UNKNOWN,
+              "ancestry_depth_exceeded"));
+    node_db_close(&ndb);
+    return failures;
+}
+
+static int wk_deny_ledger_read(void *ctx, int action, const char *table,
+                                const char *column, const char *db,
+                                const char *trigger)
+{
+    (void)ctx;
+    (void)column;
+    (void)db;
+    (void)trigger;
+    return action == SQLITE_READ && table && strcmp(table, "zslp_ledger") == 0
+        ? SQLITE_DENY : SQLITE_OK;
+}
+
+static int wk_case_inputs_match_database_error(void)
+{
+    struct node_db ndb = {0};
+    if (!node_db_open(&ndb, ":memory:"))
+        return wk_check("inputs match error fixture opens", false);
+    struct transaction tx;
+    transaction_init(&tx);
+    uint8_t token[32];
+    char reason[96] = {0};
+    wk_txid(token, WK_GENESIS_A, 0);
+    bool ready = transaction_alloc(&tx, 1, 0);
+    bool armed = sqlite3_set_authorizer(ndb.db, wk_deny_ledger_read, NULL) == SQLITE_OK;
+    bool matched = ready && zslp_validity_inputs_match(&ndb, &tx, token,
+        ZSLP_LEDGER_TOKEN, reason, sizeof(reason));
+    sqlite3_set_authorizer(ndb.db, NULL, NULL);
+    int failures = wk_check("ledger prepare denial reports database_error",
+        ready && armed && !matched && strcmp(reason, "database_error") == 0);
+    transaction_free(&tx);
+    node_db_close(&ndb);
+    return failures;
+}
+
 int zslp_validity_walk_tests(void)
 {
     int failures = 0;
@@ -1313,5 +1475,11 @@ int zslp_validity_walk_tests(void)
     failures += wk_case_sweep_passes();
     failures += wk_case_cycle();
     failures += wk_case_allocation_failure();
+    failures += wk_case_live_unsettled(SLP_TX_SEND);
+    failures += wk_case_live_unsettled(SLP_TX_MINT);
+    failures += wk_case_invalid_transfer_parent();
+    failures += wk_case_ancestor_save_failure();
+    failures += wk_case_refusal_save_failure();
+    failures += wk_case_inputs_match_database_error();
     return failures;
 }

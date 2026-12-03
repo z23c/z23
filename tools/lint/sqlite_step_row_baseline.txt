@@ -34,7 +34,7 @@ contexts/market/models/src/market_payment_claim.c 3
 contexts/market/models/src/shop_fulfill.c 2
 contexts/market/models/src/shop_want.c 1
 contexts/market/models/src/zslp.c 8
-contexts/market/models/src/zslp_validity.c 14
+contexts/market/models/src/zslp_validity.c 9
 contexts/market/models/src/zswap_ad.c 2
 contexts/wallet/models/src/vault_intent.c 3
 contexts/wallet/models/src/wallet_key.c 4
