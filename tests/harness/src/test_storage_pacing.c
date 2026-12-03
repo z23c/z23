@@ -137,6 +137,33 @@ static int test_forced_class(void)
 
 /* ── the resolution ordering ───────────────────────────────────────── */
 
+static int test_numeric_overrides(void)
+{
+    static const char *const invalid[] = {
+        "100GB", "+100", " 100", "100 ", "-100", "", "999999999999999999999"
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        storage_pacing_reset_for_testing();
+        setenv("ZCL_WAL_TRUNCATE_MB", invalid[i], 1);
+        setenv("ZCL_MAINTENANCE_GAP_MS", invalid[i], 1);
+        storage_pacing_force_class_for_testing(PLATFORM_STORAGE_CLASS_ROTATIONAL);
+        const struct storage_pacing *p = storage_pacing();
+        SPC("invalid byte override keeps default", p->wal_truncate_bytes == 64LL * 1024 * 1024);
+        SPC("invalid integer override keeps default", p->maintenance_gap_ms == 250);
+    }
+    storage_pacing_reset_for_testing();
+    setenv("ZCL_WAL_TRUNCATE_MB", "256", 1);
+    setenv("ZCL_MAINTENANCE_GAP_MS", "0", 1);
+    storage_pacing_force_class_for_testing(PLATFORM_STORAGE_CLASS_ROTATIONAL);
+    SPC("valid byte override is accepted", storage_pacing()->wal_truncate_bytes == 256LL * 1024 * 1024);
+    SPC("valid zero gap is accepted", storage_pacing()->maintenance_gap_ms == 0);
+    unsetenv("ZCL_WAL_TRUNCATE_MB");
+    unsetenv("ZCL_MAINTENANCE_GAP_MS");
+    storage_pacing_reset_for_testing();
+    return failures;
+}
+
 static int test_override_wins(void)
 {
     int failures = 0;
@@ -1138,6 +1165,7 @@ int test_storage_pacing(void)
     failures += test_pacing_per_class();
     failures += test_forced_class();
     failures += test_override_wins();
+    failures += test_numeric_overrides();
     failures += test_class_from_median();
     failures += test_probe_measures_and_refuses();
     failures += test_maintenance_token();

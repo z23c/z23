@@ -119,6 +119,65 @@ static int64_t dumped_state_int(const char *key)
     return value;
 }
 
+static int test_threshold_overrides(void)
+{
+    static const char *const invalid[] = {
+        "89oops", "+89", " 89", "89 ", "-89", "", "999999999999999999999999"
+    };
+    const char *name = "ZCL_MEM_PRESSURE_HIGH_PCT";
+    const char *old = getenv("ZCL_MEM_PRESSURE_HIGH_PCT");
+    char saved[4096];
+    int failures = 0;
+    if (old && strlen(old) >= sizeof(saved)) {
+        MP_CHECK("save high threshold environment", false);
+        return failures;
+    }
+    if (old) memcpy(saved, old, strlen(old) + 1);
+    set_override(800, -1, -1, -1, 1000, 200);
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        (void)setenv(name, invalid[i], 1);
+        mem_pressure_poll_tick();
+        MP_CHECK("invalid high threshold keeps default",
+                 mem_pressure_current() == MEM_HIGH &&
+                 dumped_state_int("high_pct") == 75);
+    }
+    (void)setenv(name, "89", 1);
+    mem_pressure_poll_tick();
+    MP_CHECK("valid high threshold remains configurable",
+             mem_pressure_current() == MEM_ELEVATED &&
+             dumped_state_int("high_pct") == 89);
+    if (old) (void)setenv(name, saved, 1);
+    else (void)unsetenv(name);
+    return failures;
+}
+
+static int test_elevated_overrides(void)
+{
+    static const char *const invalid[] = {
+        "+60", " 60", "60%", "999999999999999999999"
+    };
+    const char *name = "ZCL_MEM_PRESSURE_ELEVATED_PCT";
+    const char *old = getenv(name);
+    char saved[4096];
+    int failures = 0;
+    if (old && strlen(old) >= sizeof(saved)) {
+        MP_CHECK("save elevated threshold environment", false);
+        return failures;
+    }
+    if (old) memcpy(saved, old, strlen(old) + 1);
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        (void)setenv(name, invalid[i], 1);
+        MP_CHECK("invalid elevated threshold keeps default",
+                 dumped_state_int("elevated_pct") == 50);
+    }
+    (void)setenv(name, "60", 1);
+    MP_CHECK("valid elevated threshold remains configurable",
+             dumped_state_int("elevated_pct") == 60);
+    if (old) (void)setenv(name, saved, 1);
+    else (void)unsetenv(name);
+    return failures;
+}
+
 int test_mem_pressure(void);
 int test_mem_pressure(void)
 {
@@ -155,29 +214,8 @@ int test_mem_pressure(void)
                  mem_pressure_current() == MEM_NOMINAL);
     }
 
-    /* Invalid suffixes must not silently delay the high-pressure shrink. */
-    {
-        const char *old = getenv("ZCL_MEM_PRESSURE_HIGH_PCT");
-        char *saved = old ? strdup(old) : NULL;
-        if (old && !saved) {
-            MP_CHECK("save high threshold environment", false);
-        } else {
-            set_override(800, -1, -1, -1, 1000, 200);
-            (void)setenv("ZCL_MEM_PRESSURE_HIGH_PCT", "89oops", 1);
-            mem_pressure_poll_tick();
-            MP_CHECK("malformed high threshold falls back to 75",
-                     mem_pressure_current() == MEM_HIGH &&
-                     dumped_state_int("high_pct") == 75);
-            (void)setenv("ZCL_MEM_PRESSURE_HIGH_PCT", "89", 1);
-            mem_pressure_poll_tick();
-            MP_CHECK("valid high threshold remains configurable",
-                     mem_pressure_current() == MEM_ELEVATED &&
-                     dumped_state_int("high_pct") == 89);
-            if (saved) (void)setenv("ZCL_MEM_PRESSURE_HIGH_PCT", saved, 1);
-            else (void)unsetenv("ZCL_MEM_PRESSURE_HIGH_PCT");
-            free(saved);
-        }
-    }
+    failures += test_threshold_overrides();
+    failures += test_elevated_overrides();
 
     /* ── Android: MemAvailable leaves out cached apps lmkd reclaims ──── */
     {

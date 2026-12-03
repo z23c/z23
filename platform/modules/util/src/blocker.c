@@ -8,6 +8,8 @@
 #include "util/log_macros.h"
 
 #include <pthread.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -850,15 +852,23 @@ int blocker_supervisor_sweep(void)
 
 /* ── Lifecycle ─────────────────────────────────────────────────────── */
 
+static int blocker_configured_rate_limit(void)
+{
+    const char *env = getenv("ZCL_BLOCKER_RATE_LIMIT_MS");
+    if (!env || *env < '0' || *env > '9') return BLOCKER_DEFAULT_RATE_LIMIT_MS;
+    if (env[strspn(env, "0123456789")] != '\0') return BLOCKER_DEFAULT_RATE_LIMIT_MS;
+    char *end;
+    errno = 0;
+    long value = strtol(env, &end, 10);
+    if (errno == ERANGE || *end || value < 0 || value > INT_MAX)
+        return BLOCKER_DEFAULT_RATE_LIMIT_MS;
+    return (int)value;
+}
+
 bool blocker_module_init(void)
 {
     if (atomic_exchange(&g_module_inited, true)) return true;
-    int configured_rate_limit_ms = BLOCKER_DEFAULT_RATE_LIMIT_MS;
-    const char *env = getenv("ZCL_BLOCKER_RATE_LIMIT_MS");
-    if (env) {
-        int v = atoi(env);
-        if (v >= 0) configured_rate_limit_ms = v;
-    }
+    int configured_rate_limit_ms = blocker_configured_rate_limit();
     pthread_mutex_lock(&g_lock);
     memset(g_slots, 0, sizeof(g_slots));
     memset(g_escapes, 0, sizeof(g_escapes));

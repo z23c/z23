@@ -10,6 +10,7 @@
 #include "platform/time_compat.h"
 #include "util/log_macros.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,10 +32,11 @@ struct mem_pressure_thresholds {
 static int env_pct(const char *name, int fallback)
 {
     const char *v = getenv(name);
-    if (!v || !*v) return fallback;
+    if (!v || *v < '0' || *v > '9') return fallback;
     char *end = NULL;
+    errno = 0;
     long parsed = strtol(v, &end, 10);
-    if (end == v || *end != 0 || parsed <= 0 || parsed > 100) return fallback;
+    if (errno == ERANGE || !end || end == v || *end != 0 || parsed <= 0 || parsed > 100) return fallback;
     return (int)parsed;
 }
 

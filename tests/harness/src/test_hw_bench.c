@@ -54,7 +54,8 @@ static bool hwb_plant_sample_file(const char *dir)
 
 /* Rewrite the "fingerprint=" line of a cache file so the next load sees a
  * mismatch (forcing a re-probe) without touching any other field. */
-static bool hwb_corrupt_cache_fingerprint(const char *cache_path)
+static bool hwb_rewrite_cache_field(const char *cache_path,
+                                    const char *key, const char *value)
 {
     FILE *in = fopen(cache_path, "r");
     if (!in) return false;
@@ -66,14 +67,35 @@ static bool hwb_corrupt_cache_fingerprint(const char *cache_path)
     FILE *out = fopen(cache_path, "w");
     if (!out) return false;
     for (int i = 0; i < n; i++) {
-        if (strncmp(lines[i], "fingerprint=", 12) == 0) {
-            fprintf(out, "fingerprint=deadbeefdeadbeef\n");
+        if (strncmp(lines[i], key, strlen(key)) == 0) {
+            fprintf(out, "%s%s\n", key, value);
         } else {
             fputs(lines[i], out);
         }
     }
     fclose(out);
     return true;
+}
+
+static int hwb_check_cache_numbers(const char *root, const char *path)
+{
+    int failures = 0;
+    const char *keys[] = {"fsync_us=", "pread_us=", "measured_at=",
+                          "fsync_us=", "fsync_us=", "fsync_us=", "fsync_us="};
+    const char *bad[] = {"corrupt", "100junk", "999999999999999999999",
+                         "-1", "+1", " 1", "9223372036854775808"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        HWB_CHECK("write valid nonnegative cache fixture",
+                  hwb_rewrite_cache_field(path, keys[i], "0"));
+        hw_bench_reset_for_testing();
+        HWB_CHECK("valid nonnegative cache loads", hw_bench_init(root));
+        HWB_CHECK("valid nonnegative number is from cache", hw_bench_from_cache());
+        HWB_CHECK("write invalid cache number", hwb_rewrite_cache_field(path, keys[i], bad[i]));
+        hw_bench_reset_for_testing();
+        HWB_CHECK("invalid number causes reprobe", hw_bench_init(root));
+        HWB_CHECK("invalid number is not from cache", !hw_bench_from_cache());
+    }
+    return failures;
 }
 
 /* ── fixture helpers for the hw_profile rotational-probe test ──── */
@@ -321,8 +343,9 @@ int test_hw_bench(void)
                           strcmp(hw_bench_fingerprint_hex(), fp1) == 0);
 
                 /* A corrupted cached fingerprint must not be trusted. */
+                failures += hwb_check_cache_numbers(root, cache_path);
                 HWB_CHECK("corrupt cached fingerprint",
-                          hwb_corrupt_cache_fingerprint(cache_path));
+                          hwb_rewrite_cache_field(cache_path, "fingerprint=", "deadbeefdeadbeef"));
                 hw_bench_reset_for_testing();
                 HWB_CHECK("init after fingerprint corruption returns true",
                           hw_bench_init(root));

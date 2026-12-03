@@ -26,6 +26,7 @@
 #include "util/log_macros.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -142,38 +143,51 @@ static bool cache_path(const char *datadir, char *out, size_t outsz)
     return n > 0 && (size_t)n < outsz;
 }
 
+static bool hw_bench_parse_nonneg_i64(const char *text, int64_t *out)
+{
+    if (!text || *text < '0' || *text > '9') return false;
+    char *end;
+    errno = 0;
+    long long value = strtoll(text, &end, 10);
+    if (errno == ERANGE || !end || *end || value < 0 || value > INT64_MAX) return false;
+    *out = (int64_t)value;
+    return true;
+}
+
+static void hw_bench_cache_field(char *line, struct hw_bench_state *st,
+                                 bool have[4])
+{
+    char *eq = strchr(line, '=');
+    if (!eq) return;
+    *eq = '\0';
+    const char *val = eq + 1;
+    if (strcmp(line, "fingerprint") == 0) {
+        snprintf(st->fingerprint, sizeof(st->fingerprint), "%s", val);
+        have[0] = strlen(st->fingerprint) == 16;
+    } else if (strcmp(line, "measured_at") == 0) {
+        have[1] = hw_bench_parse_nonneg_i64(val, &st->measured_at_unix);
+    } else if (strcmp(line, "fsync_us") == 0) {
+        have[2] = hw_bench_parse_nonneg_i64(val, &st->fsync_us);
+    } else if (strcmp(line, "pread_us") == 0) {
+        have[3] = hw_bench_parse_nonneg_i64(val, &st->pread_us);
+    }
+}
+
 static bool load_cache(const char *path, struct hw_bench_state *st)
 {
     FILE *f = fopen(path, "r");
     if (!f) return false;
 
-    bool have_fp = false, have_ts = false, have_fsync = false, have_pread = false;
+    bool have[4] = {false};
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
             line[--len] = '\0';
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        const char *key = line;
-        const char *val = eq + 1;
-        if (strcmp(key, "fingerprint") == 0) {
-            snprintf(st->fingerprint, sizeof(st->fingerprint), "%s", val);
-            have_fp = strlen(st->fingerprint) == 16;
-        } else if (strcmp(key, "measured_at") == 0) {
-            st->measured_at_unix = strtoll(val, NULL, 10);
-            have_ts = true;
-        } else if (strcmp(key, "fsync_us") == 0) {
-            st->fsync_us = strtoll(val, NULL, 10);
-            have_fsync = true;
-        } else if (strcmp(key, "pread_us") == 0) {
-            st->pread_us = strtoll(val, NULL, 10);
-            have_pread = true;
-        }
+        hw_bench_cache_field(line, st, have);
     }
     fclose(f);
-    return have_fp && have_ts && have_fsync && have_pread;
+    return have[0] && have[1] && have[2] && have[3];
 }
 
 /* Best-effort, never fatal: a failed save just means next boot re-measures. */

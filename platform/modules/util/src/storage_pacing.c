@@ -16,6 +16,7 @@
 #include "util/hw_profile.h"
 #include "util/log_macros.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -88,11 +89,12 @@ struct storage_pacing storage_pacing_for_class(enum platform_storage_class klass
 static void override_bytes_mb(const char *name, int64_t *field)
 {
     const char *v = getenv(name);
-    if (!v || !v[0])
+    if (!v || v[0] < '0' || v[0] > '9')
         return;
     char *end = NULL;
+    errno = 0;
     long long mb = strtoll(v, &end, 10);
-    if (end == v || mb <= 0 || mb > (1LL << 20))
+    if (errno == ERANGE || !end || end == v || *end != 0 || mb <= 0 || mb > (1LL << 20))
         return;
     *field = mb * MiB;
 }
@@ -101,11 +103,17 @@ static void override_i64(const char *name, int64_t *field, int64_t lo,
                          int64_t hi)
 {
     const char *v = getenv(name);
-    if (!v || !v[0])
+    if (!v)
+        return;
+    const char *digits = v;
+    if (lo < 0 && *digits == '-')
+        digits++;
+    if (*digits < '0' || *digits > '9')
         return;
     char *end = NULL;
+    errno = 0;
     long long n = strtoll(v, &end, 10);
-    if (end == v || (int64_t)n < lo || (int64_t)n > hi)
+    if (errno == ERANGE || !end || end == v || *end != 0 || (int64_t)n < lo || (int64_t)n > hi)
         return;
     *field = (int64_t)n;
 }

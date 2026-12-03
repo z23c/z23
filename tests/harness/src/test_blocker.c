@@ -33,6 +33,7 @@
 #include <time.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define BCK_CHECK(name, expr) do { \
@@ -1227,12 +1228,42 @@ static int check_exact_lookup(void)
     return failures;
 }
 
+static int check_rate_limit_environment(void)
+{
+    int failures = 0;
+    const char *values[] = {"abc", "50ms", "4294967296", "+50", " 50", "-1",
+                            "999999999999999999999999", "", "0", "50", "2147483647"};
+    const int expected[] = {BLOCKER_DEFAULT_RATE_LIMIT_MS, BLOCKER_DEFAULT_RATE_LIMIT_MS,
+        BLOCKER_DEFAULT_RATE_LIMIT_MS, BLOCKER_DEFAULT_RATE_LIMIT_MS,
+        BLOCKER_DEFAULT_RATE_LIMIT_MS, BLOCKER_DEFAULT_RATE_LIMIT_MS,
+        BLOCKER_DEFAULT_RATE_LIMIT_MS, BLOCKER_DEFAULT_RATE_LIMIT_MS, 0, 50, 2147483647};
+    const char *old = getenv("ZCL_BLOCKER_RATE_LIMIT_MS");
+    char saved[4096];
+    if (old && strlen(old) >= sizeof(saved)) return 1;
+    if (old) snprintf(saved, sizeof(saved), "%s", old);
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        blocker_module_shutdown();
+        BCK_CHECK("set rate-limit fixture", setenv("ZCL_BLOCKER_RATE_LIMIT_MS", values[i], 1) == 0);
+        blocker_module_init();
+        int rate = -1;
+        struct blocker_snapshot snapshot;
+        blocker_snapshot_all_with_meta(&snapshot, 1, NULL, NULL, &rate);
+        BCK_CHECK(values[i], rate == expected[i]);
+    }
+    if (old) TEST_DISCARD(setenv("ZCL_BLOCKER_RATE_LIMIT_MS", saved, 1));
+    else TEST_DISCARD(unsetenv("ZCL_BLOCKER_RATE_LIMIT_MS"));
+    blocker_module_shutdown();
+    blocker_module_init();
+    return failures;
+}
+
 int test_blocker(void)
 {
     printf("\n=== blocker tests ===\n");
     int failures = 0;
 
     blocker_module_init();
+    failures += check_rate_limit_environment();
     failures += check_exact_lookup();
 #if defined(__linux__) && !defined(__ANDROID__)
     BCK_CHECK("publication completes while diagnostic sink is paused", check_paused_diagnostic());
