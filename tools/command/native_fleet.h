@@ -12,6 +12,8 @@
 struct zcl_command_request;
 struct zcl_command_reply;
 struct json_value;
+int64_t zcl_fleet_board_wait_delay_ms(const char *agent, uint32_t attempt,
+                                     int64_t remaining_ms);
 
 void zcl_native_handle_fleet_ledger_add(
     const struct zcl_command_request *request,

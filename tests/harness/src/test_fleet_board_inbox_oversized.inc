@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
-static int test_fbi_cli_oversized_wire(void)
+static int test_fbi_cli_oversized_wire(const char *command)
 {
     int failures = 0;
     TEST("board inbox CLI: serialized oversized first row refuses without a partial page") {
@@ -29,7 +29,7 @@ static int test_fbi_cli_oversized_wire(void)
         node_rpc_client_set_test_hook(fbi_hook);
         const struct zcl_command_registry *reg = zcl_command_catalog();
         const struct zcl_command_spec *spec =
-            zcl_command_registry_find(reg, "fleet.board.inbox", NULL);
+            zcl_command_registry_find(reg, command, NULL);
         struct zcl_command_context ctx = {.registry = reg,
             .granted_capabilities = ~(uint64_t)0, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
         ASSERT(spec);
@@ -39,7 +39,7 @@ static int test_fbi_cli_oversized_wire(void)
                json_push_kv_str(&input, "text_max", "2048"));
         enum zcl_command_exit rc;
         size_t n = zcl_command_registry_execute_json(reg, spec, &ctx, &input,
-            false, "fleet.board.inbox", "normal", 4096, 0, NULL,
+            false, command, "normal", 4096, 0, NULL,
             wire, sizeof(wire), &rc);
         fprintf(stderr, "oversized inbox wire=%zu rc=%d: %s\n", n, (int)rc, wire);
         ASSERT(n > 0 && n <= 4096 && rc == ZCL_COMMAND_EXIT_FAILED);
@@ -50,6 +50,10 @@ static int test_fbi_cli_oversized_wire(void)
         ASSERT_STR_EQ(json_get_str(json_get(error, "message")),
                       "the inbox page could not fit or be allocated; lower text_max");
         ASSERT(!json_get(&result, "data"));
+        const struct json_value *next = json_get(&result, "next");
+        ASSERT_EQ(json_size(next), 1u);
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(next, 0), "command")),
+                      "discover.describe");
         fprintf(stderr, "oversized inbox refusal: %s\n", json_get_str(json_get(error, "message")));
         json_free(&result);
         json_free(&input);
@@ -57,7 +61,7 @@ static int test_fbi_cli_oversized_wire(void)
         json_set_object(&input);
         ASSERT(json_push_kv_str(&input, "agent", "lane-a"));
         n = zcl_command_registry_execute_json(reg, spec, &ctx, &input,
-            false, "fleet.board.inbox", "normal", 4096, 0, NULL,
+            false, command, "normal", 4096, 0, NULL,
             wire, sizeof(wire), &rc);
         ASSERT(n > 0 && n <= 4096 && rc == ZCL_COMMAND_EXIT_OK);
         json_init(&result);

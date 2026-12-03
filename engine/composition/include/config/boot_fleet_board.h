@@ -820,8 +820,8 @@ bool boot_fleet_board_observation_stage(
  * chains slices up to FLEET_BOARD_WAIT_MAX_MS. At most FLEET_BOARD_WAIT_SLOTS
  * waits run at once in the node (one per agent label), so waits can never
  * hold more than half the RPC workers. A wait refused a slot answers the
- * plain inbox page in the same call, and the CLI asks again after
- * FLEET_BOARD_WAIT_RETRY_MS, doubling to FLEET_BOARD_WAIT_RETRY_MAX_MS: an
+ * plain inbox page in the same call, and the CLI staggers retries between
+ * FLEET_BOARD_WAIT_RETRY_MS and FLEET_BOARD_WAIT_RETRY_MAX_MS: an
  * agent without a slot costs one short read a second or two, never a busy
  * loop. A waiter sleeps FLEET_BOARD_WAIT_TICK_MS between looks at the
  * arrival counter and reads the store only when the counter moved. */

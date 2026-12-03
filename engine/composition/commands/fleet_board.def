@@ -120,17 +120,13 @@ ZCL_COMMAND_READY_READ(
 ZCL_COMMAND_READY_READ(
     "fleet.board.wait", "fleet.board", "",
     "Block until a row for you arrives, instead of polling",
-    "The fleet.board.inbox page for the same agent, after and ref, returned "
-    "as soon as one row matches, or a typed WAIT_TIMEOUT failure after "
-    "timeout_ms (1..60000, default 30000) whose next step carries the "
-    "advanced cursor (and says when the node had not read up to the newest "
-    "row, has_more). The node holds one call open for at most 5 s and the "
-    "leaf chains calls; at most 2 waits run in the node at once, one per "
-    "agent, and a wait refused a slot gets the plain inbox page in the same "
-    "reply (wait_busy) and asks again after 1 s, then every 2 s. Rows are "
-    "previews; for the full post, signer and ref, run z23 fleet board show "
-    "with the row id. It never "
-    "posts and never consumes a row.",
+    "Returns a byte-budgeted inbox page for agent, after and ref. Resume "
+    "from next_after. WAIT_TIMEOUT carries the advanced cursor and flags "
+    "unread rows (has_more). timeout_ms is 1..60000, default 30000. The "
+    "node holds up to two 5 s waits, one per agent. A busy wait reads the "
+    "inbox immediately, then staggers empty retries within 1-2 s and the "
+    "remaining timeout. Use fleet.board.show for full posts. Reads never "
+    "consume rows.",
     0,
     "board,inbox,wait,long-poll,cursor,agent",
     "zcl.fleet_board_wait_input.v1", "zcl.fleet_board_inbox.v1",

@@ -11,7 +11,7 @@
  * carrying the cursor forward between slices, for at most
  * FLEET_BOARD_WAIT_MAX_MS in all. When the node's few wait slots are taken
  * the node answers the plain inbox page in the same call and the leaf asks
- * again after FLEET_BOARD_WAIT_RETRY_MS, doubling to
+ * again after a staggered delay bounded by
  * FLEET_BOARD_WAIT_RETRY_MAX_MS, so a busy node makes a wait slower, never
  * wrong, and never a busy loop. It never posts and never consumes.
  *
@@ -435,15 +435,23 @@ static int64_t fbi_left(int64_t timeout_ms, int64_t start)
     return left > 0 ? left : 0;
 }
 
-/* Between slices: read on at once when the last page stopped short
- * (has_more); after a refused slot, back off (doubling to the ceiling). */
-static void fbi_wait_pause(enum fbi_slice got, bool has_more, int64_t left,
-                           int64_t *retry_ms)
+/* Reduce at each step so even the longest label and largest attempt fit.
+ * Mix the final slot to disperse labels with adjacent trailing digits. */
+int64_t zcl_fleet_board_wait_delay_ms(const char *agent, uint32_t attempt,
+                                     int64_t remaining_ms)
 {
-    if (got != FBI_SLICE_BUSY || has_more)
-        return;
-    platform_sleep_ms((int)fbi_min(left, *retry_ms));
-    *retry_ms = fbi_min(*retry_ms * 2, FLEET_BOARD_WAIT_RETRY_MAX_MS);
+    if (remaining_ms <= 0)
+        return 0;
+    const int64_t first = FLEET_BOARD_WAIT_RETRY_MS;
+    const int64_t last = FLEET_BOARD_WAIT_RETRY_MAX_MS;
+    const int64_t middle = first + (last - first) / 2;
+    const int64_t low = attempt ? middle : first;
+    const int64_t slots = (attempt ? last : middle) - low + 1;
+    int64_t slot = 0;
+    for (const unsigned char *p = (const unsigned char *)agent; *p; ++p)
+        slot = (31 * slot + *p) % slots;
+    slot = (37 * slot + 97 * (attempt % slots)) % slots;
+    return fbi_min(remaining_ms, low + slot);
 }
 
 void zcl_native_handle_fleet_board_wait(const struct zcl_command_request *request,
@@ -456,14 +464,15 @@ void zcl_native_handle_fleet_board_wait(const struct zcl_command_request *reques
         !fbi_parse(request, reply, &r))
         return;
     int64_t start = platform_time_monotonic_ms();
-    int64_t retry_ms = FLEET_BOARD_WAIT_RETRY_MS;
+    uint32_t attempt = 0;
     bool has_more = false;
     for (;;) {
-        enum fbi_slice got = fbi_slice(
-            &r, fbi_min(fbi_left(timeout_ms, start), FLEET_BOARD_WAIT_SLICE_MS),
-            reply, &body);
-        if (got == FBI_SLICE_ROWS && fbi_project(reply, &body)) {
-            r.after = fbi_next_after(&body, r.after);
+        int64_t left = fbi_left(timeout_ms, start);
+        if (left == 0)
+            break;
+        enum fbi_slice got = fbi_slice(&r, fbi_min(left, FLEET_BOARD_WAIT_SLICE_MS),
+                                       reply, &body);
+        if (got == FBI_SLICE_ROWS && fbi_page_project(request, reply, &body, &r)) {
             fbi_next(reply, "fleet.board.wait", &r, "wait for the row after these");
         }
         if (got == FBI_SLICE_ROWS || got == FBI_SLICE_FAILED) {
@@ -473,10 +482,12 @@ void zcl_native_handle_fleet_board_wait(const struct zcl_command_request *reques
         has_more = json_get_bool(json_get(&body, "has_more"));
         r.after = fbi_next_after(&body, r.after);
         json_free(&body);
-        int64_t left = fbi_left(timeout_ms, start);
-        if (left <= 0)
-            break;
-        fbi_wait_pause(got, has_more, left, &retry_ms);
+        if (got == FBI_SLICE_BUSY && !has_more) {
+            left = fbi_left(timeout_ms, start);
+            platform_sleep_ms((int)zcl_fleet_board_wait_delay_ms(r.agent, attempt, left));
+            if (attempt < UINT32_MAX)
+                ++attempt;
+        }
     }
     fbi_wait_timed_out(reply, &r, platform_time_monotonic_ms() - start, has_more);
 }

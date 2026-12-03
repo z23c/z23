@@ -18,6 +18,7 @@
 #include "config/runtime.h"
 #include "base/hex.h"
 #include "command/native_command.h"
+#include "command/native_fleet.h"
 #include "controllers/rpc_client.h"
 #include "json/json.h"
 #include "models/database.h"
@@ -1404,7 +1405,9 @@ static bool fbi_seed_worst(struct fbi_fixture *f, char *agent, char *ref,
                            struct fleet_board_post posts[30])
 {
     struct fleet_board_post parent;
-    char text[181];
+    char text[181], author[FLEET_BOARD_AGENT_MAX + 1];
+    memset(author, '"', FLEET_BOARD_AGENT_MAX);
+    author[FLEET_BOARD_AGENT_MAX] = '\0';
     memset(agent, 'a', FLEET_BOARD_AGENT_MAX);
     agent[FLEET_BOARD_AGENT_MAX] = '\0';
     if (!fbi_post(f, 1, FLEET_BOARD_KIND_PROBLEM, FLEET_BOARD_SCOPE_PUBLIC,
@@ -1412,10 +1415,11 @@ static bool fbi_seed_worst(struct fbi_fixture *f, char *agent, char *ref,
         return false;
     fleet_board_id_to_hex(parent.id, ref);
     for (unsigned i = 0; i < 30; i++) {
-        memset(text, 'a' + (int)(i % 26), sizeof(text) - 1);
+        memset(text, '"', sizeof(text) - 1);
+        text[0] = (char)('a' + (int)(i % 26));
         text[sizeof(text) - 1] = '\0';
         if (!fbi_post(f, 5, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
-                      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                      author,
                       text, parent.id, NULL, f->now + i, f->now + i, &posts[i]))
             return false;
     }
@@ -1434,108 +1438,128 @@ static bool fbi_worst_input(struct json_value *input, const char *agent,
            json_push_kv_int(input, "after", after);
 }
 
-/* On refusal, measure the rejected projection with a widened serializer cap. */
-static size_t fbi_rejected_wire(const struct zcl_command_registry *reg,
-                                const struct zcl_command_spec *spec,
-                                const struct json_value *input)
+/* Both registry leaves must preserve the projected cursor in both places. */
+static bool fbi_wire_cursor(const struct json_value *result, int64_t after)
 {
-    struct zcl_command_request request = {.spec = spec, .input = input,
-        .budget_bytes = 4096, .success_data_budget_provided = true,
-        .success_data_budget = 3800};
-    struct zcl_command_reply reply;
-    zcl_command_reply_init(&reply, spec->output_schema);
-    zcl_native_handle_fleet_board_inbox(&request, &reply);
-    struct zcl_command_spec wide = *spec;
-    wide.budget_bytes = 8192;
-    struct zcl_command_budget_fixture fixture = {.budget_bytes = 8192};
-    char wire[8193];
-    size_t n = zcl_command_registry_test_reply_wire_fixture(reg, &wide, &reply,
-                                                           &fixture, wire, sizeof(wire));
-    zcl_command_reply_free(&reply);
-    return n;
+    const struct json_value *next = json_at(json_get(result, "next"), 0);
+    return json_get_int(json_get(json_get(result, "data"), "next_after")) == after &&
+           json_get_int(json_get(json_get(next, "input"), "after")) == after;
 }
 
-static int test_fbi_cli_worst_budget(void)
+static bool fbi_worst_rows(const struct json_value *data,
+                           const struct fleet_board_post posts[30],
+                           size_t *seen, int64_t *after)
+{
+    const struct json_value *rows = json_get(data, "rows");
+    size_t count = json_size(rows);
+    if (!count || count != (size_t)json_get_int(json_get(data, "returned")))
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        const struct json_value *row = json_at(rows, i);
+        int64_t arrival = json_get_int(json_get(row, "arrival"));
+        if (*seen >= 30 || !fbi_id_is(json_get_str(json_get(row, "id")), &posts[*seen]) ||
+            json_get_bool(json_get(row, "author_role")) || arrival <= *after)
+            return false;
+        *after = arrival;
+        ++*seen;
+    }
+    return true;
+}
+
+static bool fbi_worst_page(const char *command, size_t budget,
+                           const struct json_value *input, struct json_value *result)
+{
+    const struct zcl_command_registry *reg = zcl_command_catalog();
+    const struct zcl_command_spec *spec = zcl_command_registry_find(reg, command, NULL);
+    struct zcl_command_context ctx = {.registry = reg,
+        .granted_capabilities = ~(uint64_t)0, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
+    char wire[8192];
+    enum zcl_command_exit rc;
+    if (!spec)
+        return false;
+    size_t n = zcl_command_registry_execute_json(reg, spec, &ctx, input,
+        false, command, "normal", budget, 0, NULL, wire, sizeof(wire), &rc);
+    return n > 0 && n <= budget && rc == ZCL_COMMAND_EXIT_OK &&
+           json_read(result, wire, n);
+}
+
+static bool fbi_worst_metadata(const struct json_value *data, size_t page)
+{
+    const char *stop = json_get_str(json_get(data, "stopped_by"));
+    if (!stop || !json_get(data, "trust_note"))
+        return false;
+    bool more = json_get_bool(json_get(data, "has_more"));
+    bool cut = json_get_bool(json_get(data, "truncated_by_budget"));
+    if (!page)
+        return more && cut && !strcmp(stop, "byte_budget");
+    return more || (!strcmp(stop, "end") && !cut && !json_get(data, "notice"));
+}
+
+static bool fbi_worst_node(struct fbi_fixture *f, const char *agent,
+                           const struct fleet_board_post *post)
+{
+    struct json_value node;
+    json_init(&node);
+    bool ok = fbi_inbox(f, "inbox", agent, 0, 0, post->ref, -1, &node);
+    ok = ok && json_get_bool(json_get(&node, "has_more")) &&
+         json_size(json_get(&node, "rows")) == 20;
+    json_free(&node);
+    return ok;
+}
+
+static bool fbi_worst_drain(const char *command, size_t budget,
+                            const char *agent, const char *ref,
+                            const struct fleet_board_post posts[30])
+{
+    int64_t after = 0;
+    size_t seen = 0, pages = 0;
+    bool more = true, ok = true;
+    while (more && ok && pages < 30) {
+        struct json_value input, result;
+        json_init(&result);
+        ok = fbi_worst_input(&input, agent, ref, after) &&
+             fbi_worst_page(command, budget, &input, &result);
+        const struct json_value *data = json_get(&result, "data");
+        ok = ok && fbi_worst_rows(data, posts, &seen, &after) &&
+             fbi_wire_cursor(&result, after) && fbi_worst_metadata(data, pages);
+        more = json_get_bool(json_get(data, "has_more"));
+        ++pages;
+        json_free(&result);
+        json_free(&input);
+    }
+    return ok && !more && seen == 30 && pages > 1;
+}
+
+static int test_fbi_cli_worst_budget(const char *command, size_t budget)
 {
     int failures = 0;
-    TEST("board inbox CLI: worst identifiers and unvouched rows fit every wire page") {
+    struct fbi_fixture f;
+    bool opened = false;
+    TEST("board CLI: worst escaped identifiers and unvouched rows drain within wire budget") {
         static const uint8_t denied = 5;
-        struct fbi_fixture f;
         struct fleet_board_post posts[30];
-        char agent[FLEET_BOARD_AGENT_MAX + 1], ref[65], wire[8192];
-        struct json_value input, result, node;
-        ASSERT(fbi_open(&f, "worst-budget"));
+        char agent[FLEET_BOARD_AGENT_MAX + 1], ref[65];
+        opened = fbi_open(&f, "worst-budget");
+        ASSERT(opened);
         ASSERT(fbi_seed_worst(&f, agent, ref, posts));
         fbi_roles_deny(&denied);
         g_fbi_table = &f.table;
         node_rpc_client_set_test_hook(fbi_hook);
-        ASSERT(fbi_inbox(&f, "inbox", agent, 0, 0, posts[0].ref, -1, &node));
-        ASSERT(json_get_bool(json_get(&node, "has_more")));
-        ASSERT_EQ(json_size(json_get(&node, "rows")), 20u);
-        json_free(&node);
-        const struct zcl_command_registry *reg = zcl_command_catalog();
-        const struct zcl_command_spec *spec =
-            zcl_command_registry_find(reg, "fleet.board.inbox", NULL);
-        struct zcl_command_context ctx = {.registry = reg,
-            .granted_capabilities = ~(uint64_t)0, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
-        ASSERT(spec);
-        int64_t after = 0;
-        size_t seen = 0, pages = 0;
-        bool more;
-        do {
-            ASSERT(fbi_worst_input(&input, agent, ref, after));
-            enum zcl_command_exit rc;
-            size_t n = zcl_command_registry_execute_json(reg, spec, &ctx, &input,
-                false, "fleet.board.inbox", "normal", 4096, 0, NULL,
-                wire, sizeof(wire), &rc);
-            fprintf(stderr, "worst inbox page=%zu wire=%zu rc=%d\n", pages + 1, n, (int)rc);
-            if (rc != ZCL_COMMAND_EXIT_OK)
-                fprintf(stderr, "rejected projection wire=%zu cap=4096\n",
-                        fbi_rejected_wire(reg, spec, &input));
-            ASSERT(n > 0 && n <= 4096 && rc == ZCL_COMMAND_EXIT_OK);
-            json_init(&result);
-            ASSERT(json_read(&result, wire, n));
-            const struct json_value *data = json_get(&result, "data");
-            const struct json_value *rows = json_get(data, "rows");
-            size_t count = json_size(rows);
-            ASSERT(count > 0 && count == (size_t)json_get_int(json_get(data, "returned")));
-            ASSERT(json_get(data, "trust_note"));
-            if (pages == 0) {
-                ASSERT_STR_EQ(json_get_str(json_get(data, "stopped_by")), "byte_budget");
-                ASSERT(json_get_bool(json_get(data, "truncated_by_budget")));
-                ASSERT(json_get_bool(json_get(data, "has_more")));
-            }
-            for (size_t i = 0; i < count; i++) {
-                const struct json_value *row = json_at(rows, i);
-                ASSERT(seen < 30 && fbi_id_is(json_get_str(json_get(row, "id")), &posts[seen]));
-                ASSERT(!json_get_bool(json_get(row, "author_role")));
-                int64_t arrival = json_get_int(json_get(row, "arrival"));
-                ASSERT(arrival > after);
-                after = arrival;
-                seen++;
-            }
-            ASSERT_EQ(json_get_int(json_get(data, "next_after")), after);
-            more = json_get_bool(json_get(data, "has_more"));
-            if (!more)
-                ASSERT_STR_EQ(json_get_str(json_get(data, "stopped_by")), "end");
-            pages++;
-            ASSERT(pages <= 30);
-            json_free(&result);
-            json_free(&input);
-        } while (more);
-        ASSERT_EQ(seen, 30u);
-        node_rpc_client_set_test_hook(NULL);
-        g_fbi_table = NULL;
-        fbi_close(&f);
+        ASSERT(fbi_worst_node(&f, agent, posts));
+        ASSERT(fbi_worst_drain(command, budget, agent, ref, posts));
         PASS();
     } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    g_fbi_table = NULL;
+    if (opened)
+        fbi_close(&f);
     return failures;
 }
 
-static int test_fbi_cli_no_row_budget(void)
+static int test_fbi_cli_no_row_budget(bool wait)
 {
     int failures = 0;
-    TEST("board inbox CLI: a first row that cannot fit fails in the handler") {
+    TEST("board CLI: a first row that cannot fit fails without continuation") {
         struct fbi_fixture f;
         struct fbi_board b;
         struct json_value input;
@@ -1547,10 +1571,14 @@ static int test_fbi_cli_no_row_budget(void)
         ASSERT(fbi_worst_input(&input, "lane-a", "", 0));
         struct zcl_command_request request = {.input = &input, .budget_bytes = 256};
         zcl_command_reply_init(&reply, "zcl.fleet_board_inbox.v1");
-        zcl_native_handle_fleet_board_inbox(&request, &reply);
+        if (wait)
+            zcl_native_handle_fleet_board_wait(&request, &reply);
+        else
+            zcl_native_handle_fleet_board_inbox(&request, &reply);
         ASSERT_EQ(reply.status, ZCL_COMMAND_STATUS_FAILED);
         ASSERT_STR_EQ(reply.error.code, "BOARD_PAGE_BUDGET");
         ASSERT(!json_get(&reply.data, "rows"));
+        ASSERT_EQ(reply.next_count, 0u);
         zcl_command_reply_free(&reply);
         json_free(&input);
         node_rpc_client_set_test_hook(NULL);
@@ -1632,6 +1660,169 @@ static int test_fbi_retry_result(void)
     return failures;
 }
 
+static bool fbi_retry_window(uint32_t attempt, int64_t low, int64_t high)
+{
+    bool used[FLEET_BOARD_WAIT_RETRY_MAX_MS + 1] = {false};
+    int64_t earliest = high, latest = low;
+    for (unsigned i = 0; i < 50; ++i) {
+        char agent[24];
+        (void)snprintf(agent, sizeof(agent), "lane-%u", i);
+        int64_t delay = zcl_fleet_board_wait_delay_ms(agent, attempt, 60000);
+        if (delay < low || delay > high || used[delay])
+            return false;
+        if (delay != zcl_fleet_board_wait_delay_ms(agent, attempt, 60000) ||
+            zcl_fleet_board_wait_delay_ms(agent, attempt, 17) != 17)
+            return false;
+        used[delay] = true;
+        if (delay < earliest)
+            earliest = delay;
+        if (delay > latest)
+            latest = delay;
+    }
+    return latest - earliest >= (high - low) * 4 / 5;
+}
+
+static int test_fbi_wait_stagger(void)
+{
+    int failures = 0;
+    TEST("board wait: all 50 labels have distinct bounded deterministic retry slots") {
+        ASSERT(fbi_retry_window(0, 1000, 1500));
+        ASSERT(fbi_retry_window(1, 1500, 2000));
+        ASSERT(fbi_retry_window(2, 1500, 2000));
+        ASSERT(fbi_retry_window(UINT32_MAX, 1500, 2000));
+        ASSERT_EQ(zcl_fleet_board_wait_delay_ms("lane-0", 0, 0), 0);
+        ASSERT_EQ(zcl_fleet_board_wait_delay_ms("lane-0", 0, -1), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static unsigned g_fbi_script_calls;
+static bool g_fbi_script_bad_cursor;
+
+/* Three busy scans advance through unrelated arrivals before a matching row.
+ * lane-0 exercises real backoff twice; the rest exercise immediate read-on. */
+static const char *fbi_busy_script(const struct json_value *call)
+{
+    const char *agent = json_get_str(json_get(call, "agent"));
+    int64_t after = json_get_int(json_get(call, "after"));
+    unsigned step = g_fbi_script_calls++;
+    if (!agent || after != 7 + (int64_t)step * 10 || step > 3) {
+        g_fbi_script_bad_cursor = true;
+        return NULL;
+    }
+    if (step == 3)
+        return "{\"ok\":true,\"wait_busy\":true,\"rows\":["
+               "{\"id\":\"arrival-38\",\"arrival\":38,\"author_role\":true}],"
+               "\"has_more\":false,\"next_after\":38}";
+    if (step == 0)
+        return "{\"ok\":true,\"wait_busy\":true,\"rows\":[],"
+               "\"has_more\":true,\"next_after\":17}";
+    if (step == 1)
+        return !strcmp(agent, "lane-0")
+            ? "{\"ok\":true,\"wait_busy\":true,\"rows\":[],\"has_more\":false,\"next_after\":27}"
+            : "{\"ok\":true,\"wait_busy\":true,\"rows\":[],\"has_more\":true,\"next_after\":27}";
+    return !strcmp(agent, "lane-0")
+        ? "{\"ok\":true,\"wait_busy\":true,\"rows\":[],\"has_more\":false,\"next_after\":37}"
+        : "{\"ok\":true,\"wait_busy\":true,\"rows\":[],\"has_more\":true,\"next_after\":37}";
+}
+
+static char *fbi_busy_hook(const char *method, const char *params)
+{
+    struct json_value args;
+    json_init(&args);
+    const char *response = NULL;
+    if (!strcmp(method, "fleet_board") && json_read(&args, params, strlen(params)))
+        response = fbi_busy_script(json_at(&args, 0));
+    json_free(&args);
+    return response ? strdup(response) : NULL;
+}
+
+static bool fbi_reply_cursor(const struct zcl_command_reply *reply, int64_t after)
+{
+    struct json_value input;
+    json_init(&input);
+    bool ok = reply->next_count == 1 &&
+        json_read(&input, reply->next[0].input_json, strlen(reply->next[0].input_json)) &&
+        json_get_int(json_get(&input, "after")) == after;
+    json_free(&input);
+    return ok;
+}
+
+static bool fbi_resume_label(unsigned i)
+{
+    char agent[24];
+    (void)snprintf(agent, sizeof(agent), "lane-%u", i);
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    struct zcl_command_request request = {.input = &input, .budget_bytes = 4096};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_inbox.v1");
+    g_fbi_script_calls = 0;
+    g_fbi_script_bad_cursor = false;
+    bool ok = json_push_kv_str(&input, "agent", agent) &&
+              json_push_kv_int(&input, "after", 7) &&
+              json_push_kv_int(&input, "timeout_ms", 5000);
+    if (ok)
+        zcl_native_handle_fleet_board_wait(&request, &reply);
+    const char *id = fbi_row_id(&reply.data, 0);
+    ok = ok && reply.status == ZCL_COMMAND_STATUS_PASSED &&
+         id && !strcmp(id, "arrival-38") && g_fbi_script_calls == 4 &&
+         !g_fbi_script_bad_cursor && fbi_reply_cursor(&reply, 38) &&
+         json_get_int(json_get(&reply.data, "next_after")) == 38;
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static int test_fbi_wait_busy_resume(void)
+{
+    int failures = 0;
+    TEST("board wait: 50 readers recover from repeated busy scans with both cursors") {
+        node_rpc_client_set_test_hook(fbi_busy_hook);
+        for (unsigned i = 0; i < 50; ++i)
+            ASSERT(fbi_resume_label(i));
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    return failures;
+}
+
+static char *fbi_deadline_hook(const char *method, const char *params)
+{
+    (void)method;
+    (void)params;
+    ++g_fbi_script_calls;
+    return strdup("{\"ok\":true,\"wait_busy\":true,\"rows\":[],"
+                  "\"has_more\":false,\"next_after\":47}");
+}
+
+static int test_fbi_wait_deadline(void)
+{
+    int failures = 0;
+    struct json_value input;
+    json_init(&input);
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_board_inbox.v1");
+    TEST("board wait: deadline-clipped busy sleep starts no subsequent RPC") {
+        ASSERT(fbi_worst_input(&input, "lane-0", "", 7));
+        ASSERT(json_push_kv_int(&input, "timeout_ms", 20));
+        struct zcl_command_request request = {.input = &input};
+        g_fbi_script_calls = 0;
+        node_rpc_client_set_test_hook(fbi_deadline_hook);
+        zcl_native_handle_fleet_board_wait(&request, &reply);
+        ASSERT_STR_EQ(reply.error.code, "WAIT_TIMEOUT");
+        ASSERT_EQ(g_fbi_script_calls, 1u);
+        ASSERT(fbi_reply_cursor(&reply, 47));
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(NULL);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return failures;
+}
+
 #include "test_fleet_board_inbox_oversized.inc"
 
 int test_fleet_board_inbox(void)
@@ -1655,8 +1846,16 @@ int test_fleet_board_inbox(void)
     failures += test_fbi_delivery_dropped();
     failures += test_fbi_cli();
     failures += test_fbi_cli_budget();
-    failures += test_fbi_cli_worst_budget();
-    failures += test_fbi_cli_no_row_budget();
-    failures += test_fbi_cli_oversized_wire();
+    failures += test_fbi_cli_worst_budget("fleet.board.inbox", 4096);
+    failures += test_fbi_cli_worst_budget("fleet.board.wait", 4096);
+    failures += test_fbi_cli_worst_budget("fleet.board.inbox", 3584);
+    failures += test_fbi_cli_worst_budget("fleet.board.wait", 3584);
+    failures += test_fbi_cli_no_row_budget(false);
+    failures += test_fbi_cli_no_row_budget(true);
+    failures += test_fbi_cli_oversized_wire("fleet.board.inbox");
+    failures += test_fbi_cli_oversized_wire("fleet.board.wait");
+    failures += test_fbi_wait_stagger();
+    failures += test_fbi_wait_busy_resume();
+    failures += test_fbi_wait_deadline();
     return failures;
 }
