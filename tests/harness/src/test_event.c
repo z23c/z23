@@ -6,6 +6,7 @@
 #include "sync/sync_state.h"
 #include "json/json.h"
 #include <string.h>
+#include <limits.h>
 #include <stdio.h>
 #include <pthread.h>
 #include <time.h>
@@ -1247,6 +1248,107 @@ static int test_peer_state_illegal_clamps_observer_length(void)
     return failures;
 }
 
+static int test_error_ring_null_safety(void)
+{
+    int failures = 0;
+    TEST("error ring NULL arguments are safe") {
+        struct error_ring ring;
+        char buf[64] = "unchanged";
+        error_ring_init(NULL);
+        error_ring_observer(EV_DB_ERROR, 0, "ignored", 7, NULL);
+        ASSERT_EQ(error_ring_total(NULL), 0);
+        ASSERT(error_ring_last(NULL) == NULL);
+        ASSERT_EQ(error_ring_dump_json(NULL, buf, sizeof(buf)), 0);
+        ASSERT_STR_EQ(buf, "unchanged");
+        error_ring_init(&ring);
+        ASSERT(error_ring_last(&ring) == NULL);
+        ASSERT_EQ(error_ring_dump_json(&ring, NULL, sizeof(buf)), 0);
+        ASSERT(error_ring_global() != NULL);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_error_ring_total_saturation(void)
+{
+    int failures = 0;
+    struct json_value doc;
+    json_init(&doc);
+    TEST("error ring lifetime count saturates at INT_MAX") {
+        struct error_ring ring;
+        error_ring_init(&ring);
+        atomic_store(&ring.total_count, INT_MAX - 1);
+        error_ring_observer(EV_DB_ERROR, 0, "first", 5, &ring);
+        ASSERT_EQ(error_ring_total(&ring), INT_MAX);
+        error_ring_observer(EV_DB_ERROR, 0, "second", 6, &ring);
+        ASSERT_EQ(error_ring_total(&ring), INT_MAX);
+        ASSERT_STR_EQ(error_ring_last(&ring)->message, "second");
+        char buf[4096];
+        size_t len = error_ring_dump_json(&ring, buf, sizeof(buf));
+        ASSERT(len > 0);
+        ASSERT(json_read(&doc, buf, len));
+        ASSERT_EQ(json_get_int(json_get(&doc, "total")), INT_MAX);
+        const struct json_value *errors = json_get(&doc, "errors");
+        ASSERT(errors != NULL);
+        ASSERT_EQ(errors->num_children, ERROR_RING_SIZE);
+        PASS();
+    } _test_next:;
+    json_free(&doc);
+    return failures;
+}
+
+static int test_error_ring_extreme_cursor(int start)
+{
+    int failures = 0;
+    struct json_value doc;
+    json_init(&doc);
+    TEST("error ring extreme signed cursors retain chronological order") {
+        struct error_ring ring;
+        error_ring_init(&ring);
+        atomic_store(&ring.write_pos, start);
+        unsigned int slot = (unsigned int)start % ERROR_RING_SIZE;
+        /* Seed a full ring, oldest to newest, independently of dump logic. */
+        for (int i = 0; i < ERROR_RING_SIZE; i++) {
+            snprintf(ring.entries[slot].message,
+                     sizeof(ring.entries[slot].message), "seed%d", i);
+            slot = (slot + 1u) % ERROR_RING_SIZE;
+        }
+        atomic_store(&ring.total_count, ERROR_RING_SIZE);
+        ASSERT_STR_EQ(error_ring_last(&ring)->message, "seed9");
+        for (int step = 0; step <= ERROR_RING_SIZE + 2; step++) {
+            char buf[4096];
+            size_t len = error_ring_dump_json(&ring, buf, sizeof(buf));
+            ASSERT(len > 0);
+            ASSERT(json_read(&doc, buf, len));
+            const struct json_value *errors = json_get(&doc, "errors");
+            ASSERT(errors != NULL);
+            ASSERT_EQ(errors->num_children, ERROR_RING_SIZE);
+            for (int i = 0; i < ERROR_RING_SIZE; i++) {
+                int sequence = step + i;
+                char expected[32];
+                snprintf(expected, sizeof(expected), "%s%d",
+                         sequence < ERROR_RING_SIZE ? "seed" : "new",
+                         sequence < ERROR_RING_SIZE ? sequence :
+                         sequence - ERROR_RING_SIZE);
+                ASSERT_STR_EQ(json_get_str(json_get(json_at(errors, (size_t)i),
+                                                   "msg")), expected);
+            }
+            json_free(&doc);
+            char message[32];
+            snprintf(message, sizeof(message), "new%d", step);
+            error_ring_observer(EV_DB_ERROR, 0, message,
+                                (uint32_t)strlen(message), &ring);
+            ASSERT_STR_EQ(ring.entries[slot].message, message);
+            ASSERT(error_ring_last(&ring) == &ring.entries[slot]);
+            slot = (slot + 1u) % ERROR_RING_SIZE;
+            ASSERT_EQ(atomic_load(&ring.write_pos), (int)slot);
+        }
+        PASS();
+    } _test_next:;
+    json_free(&doc);
+    return failures;
+}
+
 int test_event(void)
 {
     int failures = 0;
@@ -1285,6 +1387,11 @@ int test_event(void)
     failures += test_error_ring_dump_json_invalid_utf8();
     failures += test_error_ring_dump_json_capacity();
     failures += test_error_ring_dump_json_tiny_buffer();
+    failures += test_error_ring_null_safety();
+    failures += test_error_ring_total_saturation();
+    failures += test_error_ring_extreme_cursor(INT_MAX);
+    failures += test_error_ring_extreme_cursor(INT_MIN);
+    failures += test_error_ring_extreme_cursor(-1);
 
     return failures;
 }

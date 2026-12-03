@@ -10,11 +10,38 @@
 #include "zutf8/zutf8.h"
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 
 static struct error_ring g_error_ring;
 
+/* The ring has ten slots, so wrapping an unsigned counter would shift its
+ * phase. Normalize before arithmetic and keep newly reserved cursors bounded. */
+static unsigned int error_ring_index(int pos)
+{
+    return (unsigned int)pos % (unsigned int)ERROR_RING_SIZE;
+}
+
+static unsigned int error_ring_reserve(struct error_ring *r)
+{
+    int pos = atomic_load(&r->write_pos);
+    unsigned int index;
+    do {
+        index = error_ring_index(pos);
+    } while (!atomic_compare_exchange_weak(&r->write_pos, &pos,
+                 (int)((index + 1u) % ERROR_RING_SIZE)));
+    return index;
+}
+
+static void error_ring_increment(struct error_ring *r)
+{
+    int total = atomic_load(&r->total_count);
+    while (total < INT_MAX &&
+           !atomic_compare_exchange_weak(&r->total_count, &total, total + 1)) {}
+}
+
 void error_ring_init(struct error_ring *r)
 {
+    if (!r) return;
     memset(r, 0, sizeof(*r));
     atomic_store(&r->write_pos, 0);
     atomic_store(&r->total_count, 0);
@@ -25,7 +52,8 @@ void error_ring_observer(enum event_type type, uint32_t peer_id,
 {
     (void)peer_id;
     struct error_ring *r = (struct error_ring *)ctx;
-    int pos = atomic_fetch_add(&r->write_pos, 1) % ERROR_RING_SIZE;
+    if (!r) return;
+    unsigned int pos = error_ring_reserve(r);
     struct error_entry *e = &r->entries[pos];
 
     e->timestamp_us = platform_time_realtime_us();
@@ -38,19 +66,21 @@ void error_ring_observer(enum event_type type, uint32_t peer_id,
     } else {
         e->message[0] = '\0';
     }
-    atomic_fetch_add(&r->total_count, 1);
+    error_ring_increment(r);
 }
 
 int error_ring_total(const struct error_ring *r)
 {
-    return atomic_load(&r->total_count);
+    return r ? atomic_load(&r->total_count) : 0;
 }
 
 const struct error_entry *error_ring_last(const struct error_ring *r)
 {
+    if (!r) return NULL;
     int total = atomic_load(&r->total_count);
     if (total == 0) return NULL;
-    int pos = (atomic_load(&r->write_pos) - 1 + ERROR_RING_SIZE) % ERROR_RING_SIZE;
+    unsigned int pos = (error_ring_index(atomic_load(&r->write_pos)) +
+                        ERROR_RING_SIZE - 1u) % ERROR_RING_SIZE;
     return &r->entries[pos];
 }
 
@@ -96,7 +126,7 @@ size_t error_ring_dump_json(const struct error_ring *r, char *buf, size_t sz)
 
     int total = atomic_load(&r->total_count);
     int count = total < ERROR_RING_SIZE ? total : ERROR_RING_SIZE;
-    int wp = atomic_load(&r->write_pos);
+    unsigned int wp = error_ring_index(atomic_load(&r->write_pos));
 
     /* snprintf reports the would-be length. Never advance on truncation. */
     size_t off = 0;
@@ -104,7 +134,8 @@ size_t error_ring_dump_json(const struct error_ring *r, char *buf, size_t sz)
     if (!error_json_advance(wr, sz, &off)) goto refused;
 
     for (int i = 0; i < count; i++) {
-        int idx = (wp - count + i + ERROR_RING_SIZE) % ERROR_RING_SIZE;
+        unsigned int idx = (wp + ERROR_RING_SIZE - (unsigned int)count +
+                            (unsigned int)i) % ERROR_RING_SIZE;
         const struct error_entry *e = &r->entries[idx];
         /* Separator only BETWEEN entries: an unconditional comma here
          * emits {"errors":[,{...}]}, which is not JSON, and the one
