@@ -6,7 +6,6 @@
 
 #include "rpc/httpserver.h"
 #include "rpc/protocol.h"
-#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #if !defined(_WIN32)
@@ -70,6 +69,30 @@ bool rpc_http_test_fastlane_allows(const char *method, const char *params_json)
     return ok;
 }
 
+static bool fastlane_ows(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+static long fastlane_length_value(const char *p, const char *end)
+{
+    while (p < end && fastlane_ows(*p))
+        p++;
+    const char *digits = p;
+    long value = 0;
+    while (p < end && *p >= '0' && *p <= '9') {
+        int digit = *p++ - '0';
+        if (value > (FASTLANE_PEEK_CAP - digit) / 10)
+            return -1;
+        value = value * 10 + digit;
+    }
+    if (p == digits)
+        return -1;
+    while (p < end && fastlane_ows(*p))
+        p++;
+    return p == end ? value : -1;
+}
+
 /* Content-Length of the header block [buf, buf+hdr_len), or -1. A repeated
  * Content-Length (even an equal one) is ambiguous: the general dispatch path
  * keeps the last value, so a first value that passes this classifier can
@@ -80,13 +103,18 @@ static long fastlane_content_length(const char *buf, size_t hdr_len)
     bool seen = false;
     for (const char *p = buf; p < buf + hdr_len; ) {
         const char *eol = memchr(p, '\n', (size_t)(buf + hdr_len - p));
-        if (eol == NULL)
-            break;
+        if (eol == NULL || eol == p || eol[-1] != '\r')
+            return -1;
+        if ((size_t)(eol - p) >= 18 &&
+            strncasecmp(p, "Transfer-Encoding:", 18) == 0)
+            return -1;
         if ((size_t)(eol - p) >= 15 && strncasecmp(p, "Content-Length:", 15) == 0) {
             if (seen)
                 return -1;
             seen = true;
-            found = strtol(p + 15, NULL, 10);
+            found = fastlane_length_value(p + 15, eol - 1);
+            if (found < 0)
+                return -1;
         }
         p = eol + 1;
     }
@@ -107,15 +135,25 @@ static bool fastlane_body_allowed(const char *body, size_t len)
     return allowed;
 }
 
-/* Classifies the peeked bytes [buf, buf+got); buf[got] must be 0. */
+/* Locate the terminator in the received bytes, including past any NUL so
+ * the entire header block can be checked before interpreting its fields. */
+static size_t fastlane_header_length(const char *buf, size_t got)
+{
+    for (size_t i = 0; i + 4 <= got; i++) {
+        if (memcmp(buf + i, "\r\n\r\n", 4) == 0)
+            return i + 4;
+    }
+    return 0;
+}
+
+/* Classifies the peeked bytes [buf, buf+got). */
 static bool fastlane_peek_matches(const char *buf, size_t got)
 {
     if (got < 5 || strncmp(buf, "POST ", 5) != 0)
         return false;
-    const char *end = strstr(buf, "\r\n\r\n");
-    if (end == NULL)
+    size_t hdr_len = fastlane_header_length(buf, got);
+    if (hdr_len == 0 || memchr(buf, '\0', hdr_len) != NULL)
         return false;
-    size_t hdr_len = (size_t)(end - buf) + 4;
     long clen = fastlane_content_length(buf, hdr_len);
     if (clen <= 0 || (size_t)clen > got - hdr_len)
         return false;

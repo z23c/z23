@@ -129,6 +129,18 @@ static void sim_close(struct sim_client *c)
 }
 
 #if !defined(_WIN32)
+static int rfs_tcp_connect(const struct sockaddr_in *addr)
+{
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0)
+        return -1;
+    if (connect(client, (const struct sockaddr *)addr, sizeof(*addr)) != 0) {
+        close(client);
+        return -1;
+    }
+    return client;
+}
+
 /* One real TCP loopback pair: [client] sends and closes, [server] is the end
  * the listener accepted. Unlike socketpair(2), a TCP close with unread bytes
  * pending reports POLLIN alone — no POLLHUP until the data is drained — so
@@ -152,15 +164,9 @@ static bool tcp_pair_open(int *client_fd, int *server_fd)
         ok = false;
     int client = -1;
     if (ok) {
-        client = socket(AF_INET, SOCK_STREAM, 0);
+        client = rfs_tcp_connect(&addr);
         if (client < 0)
             ok = false;
-        else if (connect(client, (struct sockaddr *)&addr,
-                         sizeof(addr)) != 0) {
-            close(client);
-            client = -1;
-            ok = false;
-        }
     }
     int server = -1;
     if (ok) {
@@ -780,6 +786,7 @@ static bool rfs_case_drains_halfclosed_loopback(void)
  * other key is not allowlisted and must wait behind the workers. */
 #if !defined(_WIN32)
 #include <pthread.h>
+#include "../../../engine/modules/rpc/src/httpserver_fastlane.h"
 
 #define RFS_LANE_BLOCKERS 4
 #define RFS_LANE_REPLY_MS 5000  /* real-clock: upper bound on a loopback reply */
@@ -960,18 +967,30 @@ static bool rfs_case_fast_lane_serves_status(void)
 static bool rfs_case_fast_lane_allowlist(void)
 {
     printf("frontdoor fast lane allowlist is exactly status_frontdoor... ");
-    bool ok = rpc_http_test_fastlane_allows("dumpstate", "[\"status_frontdoor\"]") &&
-        !rpc_http_test_fastlane_allows("dumpstate", "[\"peers\"]") &&
-        !rpc_http_test_fastlane_allows("dumpstate", "[]") &&
-        !rpc_http_test_fastlane_allows("dumpstate", "[\"status_frontdoor\",1]") &&
-        !rpc_http_test_fastlane_allows("dumpstate", "{\"k\":\"status_frontdoor\"}") &&
-        !rpc_http_test_fastlane_allows("getinfo", "[\"status_frontdoor\"]") &&
-        rpc_http_test_fastlane_allows("getblockcount", "[]") &&
-        rpc_http_test_fastlane_allows("getbestblockhash", "[]") &&
-        rpc_http_test_fastlane_allows("getconnectioncount", "[]") &&
-        !rpc_http_test_fastlane_allows("getblockcount", "[1]") &&
-        !rpc_http_test_fastlane_allows("getnetworkinfo", "[]") &&
-        !rpc_http_test_fastlane_allows("getblock", "[]");
+    static const struct {
+        const char *method;
+        const char *params;
+        bool allowed;
+    } cases[] = {
+        { "dumpstate", "[\"status_frontdoor\"]", true },
+        { "dumpstate", "[\"peers\"]", false },
+        { "dumpstate", "[]", false },
+        { "dumpstate", "[\"status_frontdoor\",1]", false },
+        { "dumpstate", "{\"k\":\"status_frontdoor\"}", false },
+        { "getinfo", "[\"status_frontdoor\"]", false },
+        { "getblockcount", "[]", true },
+        { "getbestblockhash", "[]", true },
+        { "getconnectioncount", "[]", true },
+        { "getblockcount", "[1]", false },
+        { "getnetworkinfo", "[]", false },
+        { "getblock", "[]", false },
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (rpc_http_test_fastlane_allows(cases[i].method, cases[i].params)
+            != cases[i].allowed)
+            ok = false;
+    }
     printf(ok ? "OK\n" : "FAIL\n");
     return ok;
 }
@@ -979,6 +998,11 @@ static bool rfs_case_fast_lane_allowlist(void)
 /* The general dispatch path keeps the last Content-Length, so a repeated
  * header must never be fast-lane classified: the first value could fit the
  * peeked bytes while the worker would wait for the second, larger body. */
+static bool rfs_format_fits(int n, size_t capacity)
+{
+    return n > 0 && (size_t)n < capacity;
+}
+
 static bool rfs_case_fast_lane_repeated_content_length(void)
 {
     static const char body[] =
@@ -999,14 +1023,104 @@ static bool rfs_case_fast_lane_repeated_content_length(void)
     int n4 = snprintf(dup_empty, sizeof(dup_empty),
         "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %zu\r\n"
         "Content-Length:\nX-Pad: 1\r\n\r\n%s", strlen(body), body);
-    bool ok = n1 > 0 && n2 > 0 && n3 > 0 && n4 > 0 &&
-        (size_t)n1 < sizeof(one) && (size_t)n2 < sizeof(dup_big) &&
-        (size_t)n3 < sizeof(dup_equal) && (size_t)n4 < sizeof(dup_empty) &&
+    bool ok = rfs_format_fits(n1, sizeof(one)) &&
+        rfs_format_fits(n2, sizeof(dup_big)) &&
+        rfs_format_fits(n3, sizeof(dup_equal)) &&
+        rfs_format_fits(n4, sizeof(dup_empty)) &&
         rpc_http_test_fastlane_peek_matches(one) &&
         !rpc_http_test_fastlane_peek_matches(dup_big) &&
         !rpc_http_test_fastlane_peek_matches(dup_equal) &&
         !rpc_http_test_fastlane_peek_matches(dup_empty);
     printf(ok ? "OK\n" : "FAIL\n");
+    return ok;
+}
+
+/* Use the real body length in malformed prefixes too: a rejection must
+ * exercise framing, rather than merely an incomplete peeked body. */
+static bool rfs_case_fast_lane_framing(void)
+{
+    static const char body[] =
+        "{\"method\":\"getblockcount\",\"params\":[]}";
+    static const struct {
+        const char *headers;
+        bool matches;
+    } cases[] = {
+        { "Content-Length: %zu\r\n", true },
+        { "cOnTeNt-LeNgTh:\t %zu \t\r\n", true },
+        { "Content-Length: %zu\r\nTransfer-Encoding: chunked\r\n", false },
+        { "tRaNsFeR-EnCoDiNg: chunked\r\nContent-Length: %zu\r\n", false },
+        { "Transfer-Encoding: chunked\r\n", false },
+        { "Content-Length: +%zu\r\n", false },
+        { "Content-Length: %zuxyz\r\n", false },
+        { "Content-Length: %zu, 42\r\n", false },
+        { "Content-Length: +42\r\n", false },
+        { "Content-Length: 42xyz\r\n", false },
+        { "Content-Length: 42, 42\r\n", false },
+        { "Content-Length:\r\n", false },
+        { "Content-Length: \t\r\n", false },
+        { "Content-Length: abc\r\n", false },
+        { "Content-Length: -1\r\n", false },
+        { "Content-Length: 999999999999999999999999999\r\n", false },
+        { "Content-Length: 4097\r\n", false },
+        { "Content-Length: %zu\n", false },
+        { "X-Pad: x\nContent-Length: %zu\r\n", false },
+        { "Content-Length: %zu\r\nX-Pad: x\n", false },
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char headers[256], raw[512];
+        int h = snprintf(headers, sizeof(headers), cases[i].headers,
+                         strlen(body));
+        int n = snprintf(raw, sizeof(raw), "POST / HTTP/1.1\r\n%s\r\n%s",
+                         headers, body);
+        bool pass = h > 0 && (size_t)h < sizeof(headers) &&
+            n > 0 && (size_t)n < sizeof(raw) &&
+            rpc_http_test_fastlane_peek_matches(raw) == cases[i].matches;
+        printf("frontdoor fast lane framing case %zu... %s\n", i,
+               pass ? "OK" : "FAIL");
+        if (!pass)
+            ok = false;
+    }
+    return ok;
+}
+
+/* Unlike the string hook, the production MSG_PEEK path sees bytes after
+ * an embedded NUL. Each fixture gets a fresh socket and a complete write. */
+static bool rfs_fast_lane_wire_matches(const char *raw, size_t len, bool expected)
+{
+    struct sim_client c;
+    if (!sim_open(&c))
+        return false;
+    struct rpc_conn conn = { .fd = c.server };
+    bool ok = write(c.client, raw, len) == (ssize_t)len;
+    if (ok)
+        ok = rpc_http_fastlane_conn_matches(&conn) == expected;
+    sim_close(&c);
+    return ok;
+}
+
+static bool rfs_case_fast_lane_header_nul(void)
+{
+    static const char body[] =
+        "{\"method\":\"getblockcount\",\"params\":[]}";
+    char raw[512];
+    int n = snprintf(raw, sizeof(raw),
+        "POST / HTTP/1.1\r\nX-Pad: x\r\nContent-Length: %zu\r\n\r\n%s",
+        strlen(body), body);
+    if (!rfs_format_fits(n, sizeof(raw)))
+        return false;
+    bool ok = rfs_fast_lane_wire_matches(raw, (size_t)n, true);
+    size_t offsets[] = { 0, 16, (size_t)n - strlen(body) - 4 };
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        char saved = raw[offsets[i]];
+        raw[offsets[i]] = '\0';
+        bool rejected = rfs_fast_lane_wire_matches(raw, (size_t)n, false);
+        raw[offsets[i]] = saved;
+        if (!rejected)
+            ok = false;
+    }
+    printf("frontdoor fast lane refuses header NUL bytes on the wire... %s\n",
+           ok ? "OK" : "FAIL");
     return ok;
 }
 #endif
@@ -1042,15 +1156,22 @@ int test_rpc_frontdoor_slots(void)
     if (!rfs_case_reclaims_partial_close(cap, &st)) failures++;
     if (!rfs_case_survives_partial_close_run(cap, &st)) failures++;
 #endif
-    if (!rfs_case_drains_halfclosed_loopback()) failures++;
+    static bool (*const fast_lane_cases[])(void) = {
+        rfs_case_drains_halfclosed_loopback,
 #if !defined(_WIN32)
-    if (!rfs_case_fast_lane_allowlist()) failures++;
-    if (!rfs_case_fast_lane_repeated_content_length()) failures++;
-    if (!rfs_case_fast_lane_serves_status()) failures++;
+        rfs_case_fast_lane_allowlist,
+        rfs_case_fast_lane_repeated_content_length,
+        rfs_case_fast_lane_framing,
+        rfs_case_fast_lane_header_nul,
+        rfs_case_fast_lane_serves_status,
 #endif
+    };
+    for (size_t i = 0; i < sizeof(fast_lane_cases) / sizeof(fast_lane_cases[0]); i++) {
+        if (!fast_lane_cases[i]()) failures++;
+    }
 
     rpc_http_test_queue_reset(-1);
 
-    printf("\n%d rpc front-door slot tests, %d failed\n", 11, failures);
+    printf("\n%d rpc front-door slot tests, %d failed\n", 13, failures);
     return failures;
 }
