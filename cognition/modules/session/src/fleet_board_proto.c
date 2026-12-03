@@ -12,7 +12,27 @@
 #include "crypto/ed25519.h"
 #include "crypto/sha3.h"
 
+#include <stdatomic.h>
 #include <string.h>
+
+static _Atomic int g_board_crypto_policy = FLEET_BOARD_CRYPTO_COMPAT;
+
+void fleet_board_crypto_policy_set(enum fleet_board_crypto_policy policy)
+{
+    int normalized = (policy == FLEET_BOARD_CRYPTO_COMPAT)
+        ? FLEET_BOARD_CRYPTO_COMPAT
+        : FLEET_BOARD_CRYPTO_PQ_ONLY;
+    atomic_store_explicit(&g_board_crypto_policy, normalized,
+                          memory_order_release);
+}
+
+enum fleet_board_crypto_policy fleet_board_crypto_policy_get(void)
+{
+    int raw = atomic_load_explicit(&g_board_crypto_policy, memory_order_acquire);
+    return (raw == FLEET_BOARD_CRYPTO_COMPAT)
+        ? FLEET_BOARD_CRYPTO_COMPAT
+        : FLEET_BOARD_CRYPTO_PQ_ONLY;
+}
 
 static const uint8_t k_zero_id[FLEET_BOARD_ID_BYTES] = {0};
 
@@ -441,6 +461,8 @@ enum fleet_board_result fleet_board_post_sign(
 {
     if (!post || !secret_seed || !host_pubkey)
         return FLEET_BOARD_ERR_ARGS;
+    if (fleet_board_crypto_policy_get() != FLEET_BOARD_CRYPTO_COMPAT)
+        return FLEET_BOARD_ERR_SIGNATURE;
     memcpy(post->host_pubkey, host_pubkey, FLEET_BOARD_PUBKEY_BYTES);
     enum fleet_board_result r = fleet_board_post_compute_id(post, post->id);
     if (r != FLEET_BOARD_OK)
@@ -457,6 +479,8 @@ enum fleet_board_result fleet_board_post_verify(
 {
     if (!post)
         return FLEET_BOARD_ERR_ARGS;
+    if (fleet_board_crypto_policy_get() != FLEET_BOARD_CRYPTO_COMPAT)
+        return FLEET_BOARD_ERR_SIGNATURE;
     uint8_t id[32];
     enum fleet_board_result r = fleet_board_post_compute_id(post, id);
     if (r != FLEET_BOARD_OK)

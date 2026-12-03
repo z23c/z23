@@ -220,15 +220,30 @@ enum fleet_board_result fleet_board_post_canonical(
 enum fleet_board_result fleet_board_post_compute_id(
     const struct fleet_board_post *post, uint8_t out_id[32]);
 
+/* Process-wide crypto policy for fleet board signature operations.
+ * COMPAT (default) allows legacy Ed25519 and pure-PQ SLH-DSA-SHAKE-128s posts.
+ * PQ_ONLY refuses legacy Ed25519 sign/verify/decode with
+ * FLEET_BOARD_ERR_SIGNATURE before any curve arithmetic while permitting
+ * pure-PQ SLH-DSA posts (zero ECC). Unknown enum values fail closed to PQ_ONLY. */
+enum fleet_board_crypto_policy {
+    FLEET_BOARD_CRYPTO_COMPAT = 0,
+    FLEET_BOARD_CRYPTO_PQ_ONLY = 1,
+};
+
+void fleet_board_crypto_policy_set(enum fleet_board_crypto_policy policy);
+enum fleet_board_crypto_policy fleet_board_crypto_policy_get(void);
+
 /* Fill id and signature from a host Ed25519 keypair. `post` must already be
- * shape-valid; the id is recomputed here, never trusted from the caller. */
+ * shape-valid; the id is recomputed here, never trusted from the caller.
+ * Refused with FLEET_BOARD_ERR_SIGNATURE when PQ_ONLY is active. */
 enum fleet_board_result fleet_board_post_sign(
     struct fleet_board_post *post, const uint8_t secret_seed[32],
     const uint8_t host_pubkey[32]);
 
 /* Re-derive the id from the bytes and check the signature against the id.
  * A post whose stated id does not match its bytes is refused before any
- * curve arithmetic runs. */
+ * curve arithmetic runs. Refused with FLEET_BOARD_ERR_SIGNATURE when PQ_ONLY
+ * is active. */
 enum fleet_board_result fleet_board_post_verify(
     const struct fleet_board_post *post);
 

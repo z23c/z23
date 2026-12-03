@@ -4,7 +4,11 @@
 #include <stdio.h>
 
 #if !defined(_WIN32)
+#include "base/cleanse.h"
+#include "crypto/ed25519.h"
 #include "json/json.h"
+#include "platform/rng.h"
+#include "session/fleet_board_proto_pq.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -322,6 +326,303 @@ static int test_fleet_board_bridge_post_file_bound(void)
     } _test_next:;
     return failures;
 }
+
+static bool fbpq_test_all_byte(const uint8_t *buf, size_t len, uint8_t val)
+{
+    for (size_t i = 0; i < len; i++)
+        if (buf[i] != val)
+            return false;
+    return true;
+}
+
+static bool fbpq_test_fail_rng(void *self, uint8_t *out, size_t len)
+{
+    (void)self;
+    (void)out;
+    (void)len;
+    return false;
+}
+
+static void fbpq_test_fill_note(struct fleet_board_post *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->kind = FLEET_BOARD_KIND_NOTE;
+    p->scope = FLEET_BOARD_SCOPE_FLEET;
+    p->created_at = UINT64_C(1800000200);
+    p->ttl = FLEET_BOARD_TTL_DEFAULT;
+    strcpy(p->agent, "gemini-r2");
+    strcpy(p->text, "pure-PQ SLH-DSA fleet board post");
+    p->text_len = (uint32_t)strlen(p->text);
+}
+
+static void fbpq_test_fill_wiki(struct fleet_board_post *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->kind = FLEET_BOARD_KIND_WIKI;
+    p->scope = FLEET_BOARD_SCOPE_PUBLIC;
+    p->created_at = UINT64_C(1800000300);
+    p->ttl = FLEET_BOARD_TTL_MAX;
+    strcpy(p->room, "general");
+    strcpy(p->agent, "gemini-r2");
+    strcpy(p->slug, "pq-platform-doctrine");
+    strcpy(p->title, "Post-Quantum No-ECC Platform");
+    strcpy(p->text, "SLH-DSA-SHAKE-128s signs board and wiki posts without ECC.");
+    p->text_len = (uint32_t)strlen(p->text);
+}
+
+static int test_fleet_board_pq_roundtrip_and_wiki(void)
+{
+    int failures = 0;
+    uint8_t pk[FLEET_BOARD_PQ_PUBKEY_BYTES] = {0};
+    uint8_t sk[FLEET_BOARD_PQ_SECRET_BYTES] = {0};
+    static struct fleet_board_post_pq pq_in, pq_out;
+    static uint8_t wire[FLEET_BOARD_PQ_WIRE_MAX];
+    static uint8_t frame[FLEET_BOARD_FRAME_PQ_MAX];
+    TEST_CASE("pure-PQ SLH-DSA fleet board note and wiki posts round-trip") {
+        ASSERT_EQ(fleet_board_pq_keygen(pk, sk), FLEET_BOARD_OK);
+        ASSERT(memcmp(sk + FLEET_BOARD_PQ_PUBKEY_BYTES, pk, sizeof(pk)) == 0);
+
+        memset(&pq_in, 0, sizeof(pq_in));
+        fbpq_test_fill_note(&pq_in.post);
+        ASSERT_EQ(fleet_board_post_pq_sign(&pq_in, sk, pk), FLEET_BOARD_OK);
+        ASSERT(fbpq_test_all_byte(pq_in.post.signature,
+                                  sizeof(pq_in.post.signature), 0));
+        ASSERT_EQ(fleet_board_post_pq_verify(&pq_in), FLEET_BOARD_OK);
+
+        /* Pure-PQ post id must be domain-separated from legacy id. */
+        uint8_t legacy_id[FLEET_BOARD_ID_BYTES];
+        ASSERT_EQ(fleet_board_post_compute_id(&pq_in.post, legacy_id),
+                  FLEET_BOARD_OK);
+        ASSERT(memcmp(legacy_id, pq_in.post.id, sizeof(legacy_id)) != 0);
+
+        /* Size query + exact wire encode/decode. */
+        size_t need = 0, used = 0;
+        ASSERT_EQ(fleet_board_post_pq_encode(&pq_in, NULL, 0, &need),
+                  FLEET_BOARD_ERR_CAPACITY);
+        ASSERT(need > FLEET_BOARD_PQ_SIG_BYTES);
+        ASSERT_EQ(fleet_board_post_pq_encode(&pq_in, wire, need - 1u, &used),
+                  FLEET_BOARD_ERR_CAPACITY);
+        ASSERT_EQ(used, need);
+        ASSERT_EQ(fleet_board_post_pq_encode(&pq_in, wire, need, &used),
+                  FLEET_BOARD_OK);
+        ASSERT_EQ(used, need);
+        ASSERT_EQ(fleet_board_post_pq_decode(wire, used, &pq_out),
+                  FLEET_BOARD_OK);
+        ASSERT(memcmp(pq_out.post.id, pq_in.post.id, FLEET_BOARD_ID_BYTES) == 0);
+        ASSERT_STR_EQ(pq_out.post.text, pq_in.post.text);
+
+        /* Wiki post over ZFBQ gossip frame (distinct from legacy ZFB1). */
+        memset(&pq_in, 0, sizeof(pq_in));
+        fbpq_test_fill_wiki(&pq_in.post);
+        ASSERT_EQ(fleet_board_post_pq_sign(&pq_in, sk, pk), FLEET_BOARD_OK);
+        size_t fneed = 0, fused = 0;
+        ASSERT_EQ(fleet_board_frame_encode_pq_post(&pq_in, NULL, 0, &fneed),
+                  FLEET_BOARD_ERR_CAPACITY);
+        ASSERT_EQ(fleet_board_frame_encode_pq_post(&pq_in, frame, fneed, &fused),
+                  FLEET_BOARD_OK);
+        ASSERT_EQ(fused, fneed);
+        ASSERT(fleet_board_frame_is_pq(frame, fused));
+        ASSERT(!fleet_board_frame_is_board(frame, fused));
+        ASSERT_EQ(fleet_board_frame_decode_pq_post(frame, fused, &pq_out),
+                  FLEET_BOARD_OK);
+        ASSERT_STR_EQ(pq_out.post.slug, "pq-platform-doctrine");
+        ASSERT_STR_EQ(pq_out.post.room, "general");
+    } TEST_END
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
+
+static int test_fleet_board_pq_policy_and_tamper(void)
+{
+    int failures = 0;
+    uint8_t pk[FLEET_BOARD_PQ_PUBKEY_BYTES] = {0};
+    uint8_t sk[FLEET_BOARD_PQ_SECRET_BYTES] = {0};
+    uint8_t ed_seed[32], ed_pk[32], ed_sk[64];
+    static struct fleet_board_post_pq pq, bad_pq, decoded;
+    static uint8_t wire[FLEET_BOARD_PQ_WIRE_MAX + 4u];
+    static uint8_t frame[FLEET_BOARD_FRAME_PQ_MAX];
+    TEST_CASE("pure-PQ policy blocks Ed25519 and rejects tamper/framing faults") {
+        ASSERT_EQ(fleet_board_pq_keygen(pk, sk), FLEET_BOARD_OK);
+        memset(&pq, 0, sizeof(pq));
+        fbpq_test_fill_note(&pq.post);
+        ASSERT_EQ(fleet_board_post_pq_sign(&pq, sk, pk), FLEET_BOARD_OK);
+
+        /* Legacy Ed25519 sign/verify/decode/frame-decode all respect PQ_ONLY. */
+        memset(ed_seed, 0x33, sizeof(ed_seed));
+        ed25519_keypair(ed_pk, ed_sk, ed_seed);
+        struct fleet_board_post legacy, legacy_dec;
+        uint8_t legacy_wire[FLEET_BOARD_BODY_MAX + FLEET_BOARD_SIG_BYTES];
+        uint8_t legacy_frame[FLEET_BOARD_BODY_MAX + FLEET_BOARD_SIG_BYTES + 8u];
+        size_t legacy_wlen = 0, legacy_flen = 0;
+        fbpq_test_fill_note(&legacy);
+        ASSERT_EQ(fleet_board_post_sign(&legacy, ed_seed, ed_pk),
+                  FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_post_encode(&legacy, legacy_wire,
+                                          sizeof(legacy_wire), &legacy_wlen),
+                  FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_frame_encode_post(&legacy, legacy_frame,
+                                                sizeof(legacy_frame),
+                                                &legacy_flen),
+                  FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_crypto_policy_get(), FLEET_BOARD_CRYPTO_COMPAT);
+        ASSERT_EQ(fleet_board_post_verify(&legacy), FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_post_decode(legacy_wire, legacy_wlen, &legacy_dec),
+                  FLEET_BOARD_OK);
+        fleet_board_crypto_policy_set(FLEET_BOARD_CRYPTO_PQ_ONLY);
+        ASSERT_EQ(fleet_board_post_verify(&legacy), FLEET_BOARD_ERR_SIGNATURE);
+        ASSERT_EQ(fleet_board_post_sign(&legacy_dec, ed_seed, ed_pk),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        ASSERT_EQ(fleet_board_post_decode(legacy_wire, legacy_wlen, &legacy_dec),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        ASSERT_EQ(fleet_board_frame_decode_post(legacy_frame, legacy_flen,
+                                                &legacy_dec),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        ASSERT_EQ(fleet_board_post_pq_verify(&pq), FLEET_BOARD_OK);
+        /* Unknown enum clamps fail-closed to PQ_ONLY. */
+        fleet_board_crypto_policy_set((enum fleet_board_crypto_policy)99);
+        ASSERT_EQ(fleet_board_crypto_policy_get(), FLEET_BOARD_CRYPTO_PQ_ONLY);
+        ASSERT_EQ(fleet_board_post_verify(&legacy), FLEET_BOARD_ERR_SIGNATURE);
+
+        /* Signature-context substitution (empty ctx on exact id) must fail. */
+        bad_pq = pq;
+        ASSERT_EQ(zcl_slhdsa_sign_deterministic(
+                      ZCL_SLHDSA_SHAKE_128S, sk, sizeof(sk),
+                      bad_pq.post.id, sizeof(bad_pq.post.id),
+                      NULL, 0, bad_pq.pq_signature, sizeof(bad_pq.pq_signature)),
+                  ZCL_SLHDSA_OK);
+        ASSERT_EQ(fleet_board_post_pq_verify(&bad_pq), FLEET_BOARD_ERR_SIGNATURE);
+
+        /* Tamper signature, id, legacy sig field, and mismatched sk/pk. */
+        bad_pq = pq;
+        bad_pq.pq_signature[0] ^= 1u;
+        ASSERT_EQ(fleet_board_post_pq_verify(&bad_pq), FLEET_BOARD_ERR_SIGNATURE);
+        bad_pq = pq;
+        bad_pq.post.id[0] ^= 1u;
+        ASSERT_EQ(fleet_board_post_pq_verify(&bad_pq), FLEET_BOARD_ERR_ID);
+        bad_pq = pq;
+        bad_pq.post.signature[0] = 1u;
+        ASSERT_EQ(fleet_board_post_pq_verify(&bad_pq), FLEET_BOARD_ERR_SIGNATURE);
+        size_t wlen = 0;
+        ASSERT_EQ(fleet_board_post_pq_encode(&bad_pq, wire, sizeof(wire), &wlen),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        uint8_t wrong_pk[FLEET_BOARD_PQ_PUBKEY_BYTES];
+        memcpy(wrong_pk, pk, sizeof(wrong_pk));
+        wrong_pk[0] ^= 1u;
+        ASSERT_EQ(fleet_board_post_pq_sign(&bad_pq, sk, wrong_pk),
+                  FLEET_BOARD_ERR_SIGNATURE);
+
+        /* Wire tamper, malformed inner body, truncation, trailing, bad frame. */
+        ASSERT_EQ(fleet_board_post_pq_encode(&pq, wire, sizeof(wire), &wlen),
+                  FLEET_BOARD_OK);
+        wire[FLEET_BOARD_PQ_HEADER_BYTES] ^= 1u;
+        memset(&decoded, 0xa5, sizeof(decoded));
+        ASSERT_EQ(fleet_board_post_pq_decode(wire, wlen, &decoded),
+                  FLEET_BOARD_ERR_KIND);
+        ASSERT(fbpq_test_all_byte((const uint8_t *)&decoded, sizeof(decoded), 0));
+        wire[FLEET_BOARD_PQ_HEADER_BYTES] ^= 1u;
+        wire[wlen - 1u] ^= 1u;
+        memset(&decoded, 0xa5, sizeof(decoded));
+        ASSERT_EQ(fleet_board_post_pq_decode(wire, wlen, &decoded),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        ASSERT(fbpq_test_all_byte((const uint8_t *)&decoded, sizeof(decoded), 0));
+        wire[wlen - 1u] ^= 1u;
+        ASSERT_EQ(fleet_board_post_pq_decode(wire, wlen - 1u, &decoded),
+                  FLEET_BOARD_ERR_TRUNCATED);
+        wire[wlen] = 0;
+        ASSERT_EQ(fleet_board_post_pq_decode(wire, wlen + 1u, &decoded),
+                  FLEET_BOARD_ERR_TRAILING);
+
+        size_t flen = 0;
+        ASSERT_EQ(fleet_board_frame_encode_pq_post(&pq, frame, sizeof(frame),
+                                                   &flen),
+                  FLEET_BOARD_OK);
+        frame[3] = '1';
+        ASSERT(!fleet_board_frame_is_pq(frame, flen));
+        ASSERT_EQ(fleet_board_frame_decode_pq_post(frame, flen, &decoded),
+                  FLEET_BOARD_ERR_KIND);
+        ASSERT_EQ(fleet_board_frame_decode_pq_post(frame, 3u, &decoded),
+                  FLEET_BOARD_ERR_TRUNCATED);
+
+        /* LEGACY_PUBLIC scope is refused in pure-PQ mode. */
+        bad_pq = pq;
+        bad_pq.post.scope = FLEET_BOARD_SCOPE_LEGACY_PUBLIC;
+        ASSERT_EQ(fleet_board_post_pq_sign(&bad_pq, sk, pk),
+                  FLEET_BOARD_ERR_SCOPE);
+        ASSERT_EQ(fleet_board_post_pq_verify(&bad_pq), FLEET_BOARD_ERR_SCOPE);
+    } TEST_END
+    fleet_board_crypto_policy_set(FLEET_BOARD_CRYPTO_COMPAT);
+    memory_cleanse(sk, sizeof(sk));
+    memory_cleanse(ed_seed, sizeof(ed_seed));
+    memory_cleanse(ed_sk, sizeof(ed_sk));
+    return failures;
+}
+
+static int test_fleet_board_pq_overlap_and_rng_failure(void)
+{
+    int failures = 0;
+    uint8_t adj[FLEET_BOARD_PQ_PUBKEY_BYTES + FLEET_BOARD_PQ_SECRET_BYTES];
+    uint8_t pk[FLEET_BOARD_PQ_PUBKEY_BYTES];
+    uint8_t sk[FLEET_BOARD_PQ_SECRET_BYTES];
+    static struct fleet_board_post_pq pq;
+    TEST_CASE("pure-PQ rejects overlap/NULL and cleanses on RNG failure") {
+        uint8_t *adj_pk = adj;
+        uint8_t *adj_sk = adj + FLEET_BOARD_PQ_PUBKEY_BYTES;
+        ASSERT_EQ(fleet_board_pq_keygen(adj_pk, adj_sk), FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_pq_keygen(NULL, adj_sk), FLEET_BOARD_ERR_ARGS);
+        ASSERT_EQ(fleet_board_pq_keygen(adj_pk, adj_sk - 1),
+                  FLEET_BOARD_ERR_ARGS);
+
+        memset(&pq, 0, sizeof(pq));
+        fbpq_test_fill_note(&pq.post);
+        ASSERT_EQ(fleet_board_post_pq_compute_id(&pq.post, pq.post.id),
+                  FLEET_BOARD_ERR_ARGS);
+        ASSERT_EQ(fleet_board_post_pq_sign(NULL, adj_sk, adj_pk),
+                  FLEET_BOARD_ERR_ARGS);
+        ASSERT_EQ(fleet_board_post_pq_sign(&pq, adj_sk, pq.post.host_pubkey),
+                  FLEET_BOARD_ERR_ARGS);
+
+        /* Decode NULL and overlap refusals must clear pre-populated output. */
+        memset(&pq, 0xa5, sizeof(pq));
+        ASSERT_EQ(fleet_board_post_pq_decode(NULL, 64u, &pq),
+                  FLEET_BOARD_ERR_ARGS);
+        ASSERT(fbpq_test_all_byte((const uint8_t *)&pq, sizeof(pq), 0));
+        memset(&pq, 0xa5, sizeof(pq));
+        ASSERT_EQ(fleet_board_post_pq_decode((const uint8_t *)&pq, 64u, &pq),
+                  FLEET_BOARD_ERR_ARGS);
+        ASSERT(fbpq_test_all_byte((const uint8_t *)&pq, sizeof(pq), 0));
+        memset(&pq, 0xa5, sizeof(pq));
+        ASSERT_EQ(fleet_board_frame_decode_pq_post(NULL, 64u, &pq),
+                  FLEET_BOARD_ERR_ARGS);
+        ASSERT(fbpq_test_all_byte((const uint8_t *)&pq, sizeof(pq), 0));
+        memset(&pq, 0xa5, sizeof(pq));
+        ASSERT_EQ(fleet_board_frame_decode_pq_post((const uint8_t *)&pq, 64u,
+                                                   &pq),
+                  FLEET_BOARD_ERR_ARGS);
+        ASSERT(fbpq_test_all_byte((const uint8_t *)&pq, sizeof(pq), 0));
+        fbpq_test_fill_note(&pq.post);
+
+        static const rng_iface_t fail_rng = {
+            .fill = fbpq_test_fail_rng,
+            .self = NULL,
+        };
+        memset(pk, 0xa5, sizeof(pk));
+        memset(sk, 0xa5, sizeof(sk));
+        memset(pq.post.id, 0xa5, sizeof(pq.post.id));
+        memset(pq.pq_signature, 0xa5, sizeof(pq.pq_signature));
+        rng_set_default(&fail_rng);
+        ASSERT_EQ(fleet_board_pq_keygen(pk, sk), FLEET_BOARD_ERR_SIGNATURE);
+        ASSERT(fbpq_test_all_byte(pk, sizeof(pk), 0));
+        ASSERT(fbpq_test_all_byte(sk, sizeof(sk), 0));
+        ASSERT_EQ(fleet_board_post_pq_sign(&pq, adj_sk, adj_pk),
+                  FLEET_BOARD_ERR_SIGNATURE);
+        ASSERT(fbpq_test_all_byte(pq.post.id, sizeof(pq.post.id), 0));
+        ASSERT(fbpq_test_all_byte(pq.pq_signature, sizeof(pq.pq_signature), 0));
+    } TEST_END
+    rng_reset_default();
+    memory_cleanse(adj, sizeof(adj));
+    memory_cleanse(sk, sizeof(sk));
+    return failures;
+}
 #endif /* !_WIN32: the bridge requires POSIX child and filesystem semantics. */
 
 int test_fleet_board_bridge(void)
@@ -333,6 +634,9 @@ int test_fleet_board_bridge(void)
 #else
     return test_fleet_board_bridge_basics()+test_fleet_board_bridge_merge()+
            test_fleet_board_bridge_merge_bounds()+test_fleet_board_bridge_post_file_bound()+
-           test_fleet_board_bridge_stdout();
+           test_fleet_board_bridge_stdout()+
+           test_fleet_board_pq_roundtrip_and_wiki()+
+           test_fleet_board_pq_policy_and_tamper()+
+           test_fleet_board_pq_overlap_and_rng_failure();
 #endif
 }
