@@ -243,6 +243,40 @@ static int cdss_self_check(void)
     return 0;
 }
 
+/* The glob matches nothing. A floor that is unset or not a whole non-negative
+ * number is the glob default of 1, so the empty scan is refused — never
+ * atoi's 0, which would pass it. A whole number is honored as written. */
+static int cdss_floor_cases(const char *root)
+{
+    static const char *const junk[] = { "x", "1x", "99999999999", "-3",
+                                        "1 ", "1.0" };
+    char glob[CDS_PATH], files[1][CDS_PATH];
+    size_t n;
+    int fl, rc, i, bad = 0;
+    if (ovf(snprintf(glob, sizeof glob, "%s/nope-*.sh", root), sizeof glob))
+        return 2;
+    setenv("ZCL_DISCARD_GATE_SCAN_GLOB", glob, 1);
+    unsetenv("ZCL_DISCARD_GATE_FILE_FLOOR");
+    rc = cds_files_collect(files, 1, &n, &fl);
+    bad |= rc != 2 || n != 0 || fl != 1;
+    for (i = 0; i < (int)(sizeof junk / sizeof junk[0]); i++) {
+        setenv("ZCL_DISCARD_GATE_FILE_FLOOR", junk[i], 1);
+        rc = cds_files_collect(files, 1, &n, &fl);
+        bad |= rc != 2 || n != 0 || fl != 1;
+    }
+    setenv("ZCL_DISCARD_GATE_FILE_FLOOR", "0", 1);
+    rc = cds_files_collect(files, 1, &n, &fl);
+    bad |= rc != 0 || fl != 0;
+    unsetenv("ZCL_DISCARD_GATE_SCAN_GLOB");
+    unsetenv("ZCL_DISCARD_GATE_FILE_FLOOR");
+    if (bad)
+        return cdss_fail("a floor that is not a whole non-negative number was "
+                         "not the glob default of 1");
+    printf("  selftest ok: a junk floor is the glob default (an empty glob "
+           "scan is refused); a whole number is honored\n");
+    return 0;
+}
+
 int check_discarded_status_selftest(void)
 {
     char root[CDS_PATH];
@@ -261,6 +295,10 @@ int check_discarded_status_selftest(void)
         }
     }
     if (cdss_self_check()) {
+        rap_rm_rf(root);
+        return 2;
+    }
+    if (cdss_floor_cases(root)) {
         rap_rm_rf(root);
         return 2;
     }

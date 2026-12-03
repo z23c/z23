@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_blocker_handoff_declared_priv.h"
 
 static const char k_bhd_gate[] = "check_blocker_handoff_declared";
@@ -561,14 +562,36 @@ static int bh_stage_tables(FILE *err)
     if (bh_load_table_kind(0))
         return 2;
     if (bh_floor(err, bh_nremedy,
-                 atoi(env_or("ZCL_BLOCKER_HANDOFF_REMEDY_FLOOR", "80")),
+                 lct_env_int("ZCL_BLOCKER_HANDOFF_REMEDY_FLOOR", 80),
                  "parsed too few ZCL_BLOCKER_REMEDY rows"))
         return 2;
     if (bh_load_table_kind(1))
         return 2;
     return bh_floor(err, bh_ndecide,
-                    atoi(env_or("ZCL_BLOCKER_HANDOFF_DECISION_FLOOR", "1")),
+                    lct_env_int("ZCL_BLOCKER_HANDOFF_DECISION_FLOOR", 1),
                     "parsed zero ZCL_BLOCKER_DECISION rows");
+}
+
+/* Collect and scan the sources, refusing a hollow scan at each floor. 0, or
+ * 2 after a message on err. */
+static int bh_scan_set(FILE *err)
+{
+    const char *roots = env_or("ZCL_BLOCKER_HANDOFF_SCAN_ROOTS",
+                               "core engine contexts cognition platform");
+    if (bh_collect_files(roots))
+        return 2;
+    if (bh_floor(err, bh_nfiles,
+                 lct_env_int("ZCL_BLOCKER_HANDOFF_FILE_FLOOR", 200),
+                 "no production .c/.h under: core engine contexts cognition platform"))
+        return 2;
+    if (bh_wrapper_check(err))
+        return 2;
+    if (bh_scan_all())
+        return 2;
+    return bh_floor(err, bh_nsites,
+                    lct_env_int("ZCL_BLOCKER_HANDOFF_SITE_FLOOR", 100),
+                    "raise-site extraction collapsed — the awk pass matched "
+                    "almost nothing");
 }
 
 int bhd_run_gate(const char *root, FILE *out, FILE *err)
@@ -580,22 +603,7 @@ int bhd_run_gate(const char *root, FILE *out, FILE *err)
     memset(bh_base_hit, 0, sizeof bh_base_hit);
     if (bh_set_root(root) || bh_stage_paths(root, err))
         return 2;
-    const char *roots = env_or("ZCL_BLOCKER_HANDOFF_SCAN_ROOTS",
-                               "core engine contexts cognition platform");
-    if (bh_collect_files(roots))
-        return 2;
-    if (bh_floor(err, bh_nfiles,
-                 atoi(env_or("ZCL_BLOCKER_HANDOFF_FILE_FLOOR", "200")),
-                 "no production .c/.h under: core engine contexts cognition platform"))
-        return 2;
-    if (bh_wrapper_check(err))
-        return 2;
-    if (bh_scan_all())
-        return 2;
-    if (bh_floor(err, bh_nsites,
-                 atoi(env_or("ZCL_BLOCKER_HANDOFF_SITE_FLOOR", "100")),
-                 "raise-site extraction collapsed — the awk pass matched "
-                 "almost nothing"))
+    if (bh_scan_set(err))
         return 2;
     if (bh_stage_tables(err))
         return 2;

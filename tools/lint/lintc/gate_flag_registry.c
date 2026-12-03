@@ -338,10 +338,10 @@ static int fr_find(const struct fr_ctx *ctx, const char *name)
 }
 
 /* ── read-site scanning: getenv("ZCL_..."), the lint runtime's env_or /
- * env_int_or wrappers and zcl_env_positive_int (util/parse_num.h) in C;
- * ${ZCL_...}/$ZCL_... in shell and Makefile text. A wrapper read is a read:
- * scanning only getenv() would call a flag that only the lint gates consume
- * dead and demand its row be deleted.
+ * env_int_or / lct_env_int wrappers and zcl_env_positive_int
+ * (util/parse_num.h) in C; ${ZCL_...}/$ZCL_... in shell and Makefile text.
+ * A wrapper read is a read: scanning only getenv() would call a flag that
+ * only the lint gates consume dead and demand its row be deleted.
  * The C regex captures the name in group 2 (group 1 is the reader's name),
  * the shell regex in group 1; an enum/status identifier such as ZCL_OK never
  * follows a '$' or one of those call prefixes, so neither pattern ever
@@ -355,7 +355,7 @@ static int fr_ensure_re(void)
     if (g_fr_re_ok)
         return 0;
     int cr = pair_comp(&g_fr_c_re, REG_EXTENDED,
-                        "(getenv|env_or|env_int_or|zcl_env_positive_int)"
+                        "(getenv|env_or|env_int_or|lct_env_int|zcl_env_positive_int)"
                         "\\(\"(ZCL_[A-Z0-9_]+)\"",
                         "", "", "",
                         &g_fr_sh_re, REG_EXTENDED,
@@ -382,7 +382,8 @@ static int fr_report_unreg(struct fr_ctx *ctx, const char *path, int lineno,
 }
 
 /* grp is the capture group holding the flag name: 2 for the C regex (whose
- * first group is the reader — getenv, env_or or env_int_or), 1 for shell.
+ * first group is the reader — getenv, env_or, env_int_or, lct_env_int or
+ * zcl_env_positive_int), 1 for shell.
  * *at is where the whole match (the reader token, or the '$') starts. */
 static int fr_cap_one(const regex_t *re, const char *cursor, char *name, size_t cap,
                       size_t *adv, size_t *at, int base, int grp)
@@ -929,7 +930,7 @@ static int fr_st_case(const char *def_text, const char *src_name,
 }
 
 /* The eight core parsing/registration/reconciliation cases: unregistered
- * reads (direct and through the env_or/env_int_or wrappers), a clean
+ * reads (direct and through the env_or/env_int_or/lct_env_int wrappers), a clean
  * registration, a comment that must not be mistaken for a live row, a
  * stale row, an expired row, and a hollow scan. None of these rows carry
  * a first-use pointer. */
@@ -952,20 +953,23 @@ static int fr_st_core_cases(FILE *out, char *ob, size_t obcap)
                       "sites, 0 unregistered, 0 expired, 0 first-use "
                       "pointers verified") == NULL;
 
-    /* A read through the lint runtime's env_or / env_int_or wrappers, or the
-     * product's zcl_env_positive_int, is a read. Without this the gate calls
-     * a flag read only through a wrapper dead and demands its row be deleted. */
+    /* A read through the lint runtime's env_or / env_int_or / lct_env_int
+     * wrappers, or the product's zcl_env_positive_int, is a read. Without
+     * this the gate calls a flag read only through a wrapper dead and
+     * demands its row be deleted. */
     bad |= fr_st_case(
             "Z23_FLAG(\"ZCL_KNOWN_X\", \"env_runtime\", \"-\", \"-\",\n \"why\")\n"
             "Z23_FLAG(\"ZCL_KNOWN_Y\", \"env_runtime\", \"-\", \"-\",\n \"why\")\n"
-            "Z23_FLAG(\"ZCL_KNOWN_Z\", \"env_runtime\", \"-\", \"-\",\n \"why\")\n",
+            "Z23_FLAG(\"ZCL_KNOWN_Z\", \"env_runtime\", \"-\", \"-\",\n \"why\")\n"
+            "Z23_FLAG(\"ZCL_KNOWN_W\", \"env_runtime\", \"-\", \"-\",\n \"why\")\n",
             "./w.c",
             "int f(void){ return *env_or(\"ZCL_KNOWN_X\", \"d\")\n"
             "                  + env_int_or(\"ZCL_KNOWN_Y\", 1)\n"
-            "                  + zcl_env_positive_int(\"ZCL_KNOWN_Z\", 1); }\n",
+            "                  + zcl_env_positive_int(\"ZCL_KNOWN_Z\", 1)\n"
+            "                  + lct_env_int(\"ZCL_KNOWN_W\", 5); }\n",
             "2026-01-01", "printf '%s\\0' w.c", out, ob, obcap, &rc);
     bad |= rc != 0
-        || strstr(ob, "check_flag_registry: OK — 3 flags registered, 3 read "
+        || strstr(ob, "check_flag_registry: OK — 4 flags registered, 4 read "
                       "sites, 0 unregistered, 0 expired, 0 first-use "
                       "pointers verified") == NULL;
 

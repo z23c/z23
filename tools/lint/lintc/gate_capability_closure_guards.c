@@ -13,6 +13,7 @@
 #include "base/safe_alloc.h"
 #include "gate_capability_closure_priv.h"
 #include "lintc_proc.h"
+#include "lintc_text.h"
 
 /* make -s print-CFLAGS in root with an empty MAKEFLAGS; the text, or NULL when
  * make failed. The repository's own query reuses the source record the parent
@@ -116,8 +117,11 @@ static char *ccg_guard_names(const char *line)
             p++;
         while (ccg_ident((unsigned char)p[n], 0))
             n++;
-        if (n && !ccg_directive_word(p, n))
-            len += (size_t)snprintf(joined + len, cap - len, "%s%.*s", len ? "," : "", (int)n, p);
+        if (n && !ccg_directive_word(p, n) &&
+            lct_appendf(joined, cap, &len, "%s%.*s", len ? "," : "", (int)n, p)) {
+            free(joined);
+            return NULL;
+        }
         p += n;
     }
     if (joined && len == 0) {

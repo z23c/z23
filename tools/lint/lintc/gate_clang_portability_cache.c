@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,7 @@
 #include <unistd.h>
 #include "util/safe_alloc.h"
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_clang_portability_priv.h"
 
 static const char k_cpc_gate[] = "check-clang-portability";
@@ -375,15 +377,14 @@ static int cp_entry_read(const char *ent, int *rc, int *haslog)
     fclose(f);
     if (!ok)
         return 1;
-    char a[32], b[32];
-    if (sscanf(line, "%31s %31s", a, b) != 2)
-        return 1;
-    if (!a[0] || strspn(a, "0123456789") != strlen(a))
+    char a[32], b[32], extra[2];
+    if (sscanf(line, "%31s %31s %1s", a, b, extra) != 2)
         return 1;
     if (strcmp(b, "0") != 0 && strcmp(b, "1") != 0)
         return 1;
-    *rc = atoi(a);
-    *haslog = atoi(b);
+    if (!lct_parse_int(a, 0, INT_MAX, rc))
+        return 1;
+    *haslog = b[0] - '0';
     return 0;
 }
 
@@ -645,12 +646,16 @@ int cp_cache_summary(const struct cp_ctx *c)
     if (f) {
         char line[64];
         while (fgets(line, sizeof line, f)) {
-            if (line[0] == 'H')
-                h += atoi(line + 1);
-            else if (line[0] == 'M')
-                m += atoi(line + 1);
-            else if (line[0] == 's')
+            int n = 0;
+            line[strcspn(line, "\n")] = '\0';
+            if (line[0] == 's')
                 s++;
+            else if (lct_parse_int(line + 1, 0, INT_MAX, &n)) {
+                if (line[0] == 'H')
+                    h = n > INT_MAX - h ? INT_MAX : h + n;
+                if (line[0] == 'M')
+                    m = n > INT_MAX - m ? INT_MAX : m + n;
+            }
         }
         fclose(f);
     }

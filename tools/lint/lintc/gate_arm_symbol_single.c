@@ -56,6 +56,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_arm_symbol_single_priv.h"
 
 enum { ASY_LINE = 8192, ASY_NAME = 256, ASY_SIG = 4096 };
@@ -393,9 +394,9 @@ static void asy_ctx_load(struct asy_ctx *c)
     c->mode = env_or("ZCL_LINT_MODE", "FAIL");
     c->baseline = env_or("ZCL_ARM_SYMBOL_BASELINE", k_asy_baseline_default);
     c->roots_env = getenv("ZCL_ARM_SYMBOL_SCAN_ROOTS");
-    c->floor = atoi(env_or("ZCL_ARM_SYMBOL_FILE_FLOOR", "2500"));
+    c->floor = lct_env_int("ZCL_ARM_SYMBOL_FILE_FLOOR", 2500);
     c->cov_on = strcmp(env_or("ZCL_ARM_SYMBOL_COVERAGE", "1"), "1") == 0;
-    c->cov_allow = atoi(env_or("ZCL_ARM_SYMBOL_COVERAGE_ALLOWANCE", "0"));
+    c->cov_allow = lct_env_int("ZCL_ARM_SYMBOL_COVERAGE_ALLOWANCE", 0);
 }
 
 /* Resolves roots, collects and sorts the scan set, enforces the hollow-scan

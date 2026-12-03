@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "base/safe_alloc.h"
+#include "lintc_text.h"
 #include "gate_lib_module_order_graph.h"
 #include "gate_lib_module_order_priv.h"
 
@@ -408,10 +409,14 @@ static char *lmg_group_line(const struct lmg_graph *g, size_t lo, size_t hi)
     size_t cap = strlen(from) + strlen(to) + len + 64;
     char *line = zcl_malloc(cap, "lmg_group");
     if (line) {
-        int off = snprintf(line, cap, "%s -> %s\t%zu\t", from, to, ns);
-        for (size_t i = 0; i < ns; i++)
-            off += snprintf(line + off, cap - (size_t)off, "%s%s", i ? "," : "",
-                            sy[i]);
+        size_t off = 0;
+        int over = lct_appendf(line, cap, &off, "%s -> %s\t%zu\t", from, to, ns);
+        for (size_t i = 0; !over && i < ns; i++)
+            over = lct_appendf(line, cap, &off, "%s%s", i ? "," : "", sy[i]);
+        if (over) {
+            free(line);
+            line = NULL;
+        }
     }
     free(sy);
     return line;

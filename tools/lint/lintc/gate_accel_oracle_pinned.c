@@ -47,6 +47,7 @@
 #include <sys/stat.h>
 #include "gate_accel_oracle_pinned_priv.h"
 #include "lintc.h"
+#include "lintc_text.h"
 
 #define AOP_GATE "check-accel-oracle-pinned"
 
@@ -234,15 +235,15 @@ static int aop_module_dirs(struct aop_vec *dirs)
         struct stat st;
         if (stat(k_aop_tops[i], &st) != 0 || !S_ISDIR(st.st_mode))
             continue;
-        used += (size_t)snprintf(cmd + used, sizeof cmd - used, " %s",
-                                 k_aop_tops[i]);
+        if (lct_appendf(cmd, sizeof cmd, &used, " %s", k_aop_tops[i]))
+            return 2;
         any = 1;
     }
     if (!any)
         return 0;
-    if (ovf(snprintf(cmd + used, sizeof cmd - used,
-                     " -mindepth 2 -maxdepth 4 -type d -path '*/modules/*'"
-                     " -print0 2>/dev/null"), sizeof cmd - used))
+    if (lct_appendf(cmd, sizeof cmd, &used,
+                    " -mindepth 2 -maxdepth 4 -type d -path '*/modules/*'"
+                    " -print0 2>/dev/null"))
         return 2;
     rc = each_zpath_st(cmd, 1, aop_module_cb, dirs);
     aop_vec_sort_uniq(dirs);

@@ -137,14 +137,35 @@ static bool fv_row_starts(const char *line)
     return strncmp(line, "FLEET_VITAL(", 12) == 0;
 }
 
+/* Copy one tab-delimited field of p into dst and return p past the
+ * delimiter run; the last field takes the remainder without its trailing
+ * tabs. A field longer than dst is cut to fit. */
+static const char *fv_field_take(const char *p, int last, char *dst)
+{
+    const char *start = p, *end;
+    if (last) {
+        end = p + strlen(p);
+        while (end > start && end[-1] == '\t') end--;
+    } else {
+        while (*p && *p != '\t') p++;
+        end = p;
+        while (*p == '\t') p++;
+    }
+    size_t len = (size_t)(end - start);
+    if (len >= FV_FIELD) len = FV_FIELD - 1;
+    memcpy(dst, start, len);
+    dst[len] = '\0';
+    return p;
+}
+
 /* Join the four strings and the cadence TSV, then split the way the
  * script's `IFS=$'\t' read` did: tab is an IFS-whitespace character, so
  * leading and trailing tab runs are stripped and every RUN of tabs is ONE
  * delimiter — an empty string field therefore shifts every later field,
  * exactly as the script's read shifted them. The fifth field takes the
- * verbatim remainder. */
-static void fv_row_fields(char parts[][FV_FIELD], const char *cadence,
-                          struct fv_row *r)
+ * verbatim remainder. Returns 0, or 2 when the join does not fit. */
+static int fv_row_fields(char parts[][FV_FIELD], const char *cadence,
+                         struct fv_row *r)
 {
     static char joined[FV_LINEBUF + 6 * FV_FIELD];
     char *f[5] = { r->id, r->unit, r->agg, r->cadence, r->why };
@@ -153,27 +174,16 @@ static void fv_row_fields(char parts[][FV_FIELD], const char *cadence,
     joined[0] = '\0';
     for (int i = 0; i < 4; i++) {
         const char *s = (i == 3) ? cadence : parts[i];
-        used += (size_t)snprintf(joined + used, sizeof joined - used,
-                                 "%s\t", s);
+        if (lct_appendf(joined, sizeof joined, &used, "%s\t", s))
+            return 2;
     }
-    snprintf(joined + used, sizeof joined - used, "%s", parts[3]);
+    if (lct_appendf(joined, sizeof joined, &used, "%s", parts[3]))
+        return 2;
     p = joined;
     while (*p == '\t') p++;
-    for (int i = 0; i < 5; i++) {
-        const char *start = p, *end;
-        if (i == 4) {
-            end = p + strlen(p);
-            while (end > start && end[-1] == '\t') end--;
-        } else {
-            while (*p && *p != '\t') p++;
-            end = p;
-            while (*p == '\t') p++;
-        }
-        size_t len = (size_t)(end - start);
-        if (len >= FV_FIELD) len = FV_FIELD - 1;
-        memcpy(f[i], start, len);
-        f[i][len] = '\0';
-    }
+    for (int i = 0; i < 5; i++)
+        p = fv_field_take(p, i == 4, f[i]);
+    return 0;
 }
 
 /* Close one collected row: extract, cadence, TSV-split — or MALFORMED. */
@@ -188,8 +198,8 @@ static void fv_close_row(const char *buf, struct fv_row *r)
     fv_find_cadence(buf, cadence, sizeof cadence);
     if (np != 4 || cadence[0] == '\0')
         r->malformed = true;
-    else
-        fv_row_fields(parts, cadence, r);
+    else if (fv_row_fields(parts, cadence, r))
+        r->malformed = true;
     if (r->malformed)
         r->id[0] = r->unit[0] = r->agg[0] = r->cadence[0]
             = r->why[0] = '\0';
@@ -462,8 +472,7 @@ static const char *fv_doc_rel(void)
 { return env_or("ZCL_FLEET_VITALS_DOC", k_fv_doc_default); }
 static int fv_floor(void)
 {
-    const char *e = getenv("ZCL_FLEET_VITALS_FLOOR");
-    return (e && e[0]) ? atoi(e) : 30;
+    return lct_env_int("ZCL_FLEET_VITALS_FLOOR", 30);
 }
 
 /* The doc table must list exactly the catalog's ids in catalog order. An
@@ -687,6 +696,93 @@ static int fv_selftest_setup(void)
     return fv_mkdirs();
 }
 
+/* ── selftest: the bounded append and the widest row join ────────────── */
+
+/* 0 when lct_appendf never moves *used past what fit, else nonzero. */
+static int fv_append_cases(void)
+{
+    char buf[8];
+    size_t used = 0;
+    int bad = 0;
+    buf[0] = '\0';
+    bad |= lct_appendf(buf, sizeof buf, &used, "ab") != 0;
+    bad |= used != 2;
+    bad |= lct_appendf(buf, sizeof buf, &used, "%d", 34567) != 0;
+    bad |= used != 7;
+    bad |= strcmp(buf, "ab34567") != 0;
+    bad |= lct_appendf(buf, sizeof buf, &used, "x") != 2;
+    bad |= used != 7;
+    bad |= strcmp(buf, "ab34567") != 0;
+    /* Cut text leaves its prefix and the NUL inside the buffer, and the next
+     * call starts at the same *used: cap - *used never underflows. */
+    bad |= lct_appendf(buf, sizeof buf, &used, "yz") != 2;
+    bad |= lct_appendf(buf, sizeof buf, &used, "z") != 2;
+    bad |= used != 7;
+    bad |= strcmp(buf, "ab34567") != 0;
+    /* A count at or past the cap is refused without touching the buffer. */
+    used = sizeof buf + 1;
+    bad |= lct_appendf(buf, sizeof buf, &used, "q") != 2;
+    bad |= used != sizeof buf + 1;
+    used = sizeof buf;
+    bad |= lct_appendf(buf, sizeof buf, &used, "q") != 2;
+    bad |= buf[7] != '\0';
+    used = 0;
+    bad |= lct_appendf(buf, 0, &used, "q") != 2;
+    bad |= used != 0;
+    return bad;
+}
+
+/* 0 when f holds FV_FIELD-1 copies of c (nothing, for c == 0). */
+static int fv_field_is(const char *f, char c)
+{
+    if (!c)
+        return f[0] != '\0';
+    for (size_t i = 0; i < FV_FIELD - 1; i++)
+        if (f[i] != c)
+            return 1;
+    return f[FV_FIELD - 1] != '\0';
+}
+
+/* 0 when the widest row joins whole and an empty field still shifts every
+ * later one, else nonzero. */
+static int fv_join_cases(void)
+{
+    char parts[8][FV_FIELD], cadence[FV_FIELD];
+    struct fv_row r;
+    int bad = 0;
+    memset(parts, 'a', sizeof parts);
+    memset(cadence, 'c', sizeof cadence);
+    cadence[FV_FIELD - 1] = '\0';
+    for (int i = 0; i < 8; i++)
+        parts[i][FV_FIELD - 1] = '\0';
+    memset(parts[1], 'b', FV_FIELD - 1);
+    memset(parts[3], 'd', FV_FIELD - 1);
+    bad |= fv_row_fields(parts, cadence, &r) != 0;
+    bad |= fv_field_is(r.id, 'a') | fv_field_is(r.unit, 'b') |
+           fv_field_is(r.agg, 'a') | fv_field_is(r.cadence, 'c') |
+           fv_field_is(r.why, 'd');
+    /* An empty unit shifts every later field one slot early: agg, cadence
+     * and why each take the next string, and why ends empty. */
+    parts[1][0] = '\0';
+    bad |= fv_row_fields(parts, cadence, &r) != 0;
+    bad |= fv_field_is(r.id, 'a') | fv_field_is(r.unit, 'a') |
+           fv_field_is(r.agg, 'c') | fv_field_is(r.cadence, 'd') |
+           fv_field_is(r.why, 0);
+    return bad;
+}
+
+static int fv_hardening_selftest(void)
+{
+    int bad = fv_append_cases() | fv_join_cases();
+    if (bad)
+        fv_err_line("%s: SELFTEST FAILED \xE2\x80\x94 a full buffer advanced "
+                    "its count, or the widest row did not split\n", k_fv_gate);
+    else
+        fv_out_line("  selftest ok: a full buffer refuses the append without "
+                    "moving its count; the widest row joins and splits\n");
+    return bad;
+}
+
 /* One expecting-failure case: writes def+doc, requires a nonzero rc. */
 static int fv_case_reject(const char *def, const char *doc,
                           const char *ok, const char *fail)
@@ -699,6 +795,22 @@ static int fv_case_reject(const char *def, const char *doc,
         return 0;
     }
     fv_err_line("%s: SELFTEST FAILED \xE2\x80\x94 %s", k_fv_gate, fail);
+    return 1;
+}
+
+/* The sound catalog must pass: 0, or 1 after a failure line. */
+static int fv_sound_case(const char *def, const char *doc)
+{
+    if (fv_write("engine/composition/fleet_vitals.def", def) == 0
+        && fv_write("docs/agent/FLEET_LEDGER.md", doc) == 0
+        && fv_stub("engine/composition/fleet_vitals.def",
+                   "docs/agent/FLEET_LEDGER.md", 1) == 0) {
+        fv_out_line("  selftest ok: a complete row with a matching doc "
+                    "table");
+        return 0;
+    }
+    fv_err_line("%s: SELFTEST FAILED \xE2\x80\x94 a sound catalog did "
+                "not pass", k_fv_gate);
     return 1;
 }
 
@@ -736,18 +848,9 @@ int check_fleet_vitals_selftest(void)
         return 1;
     }
     if (g_fv_signal) { fv_cleanup_and_raise(); return 1; }
+    fails += fv_hardening_selftest();
 
-    if (fv_write("engine/composition/fleet_vitals.def", good_def) == 0
-        && fv_write("docs/agent/FLEET_LEDGER.md", good_doc) == 0
-        && fv_stub("engine/composition/fleet_vitals.def",
-                   "docs/agent/FLEET_LEDGER.md", 1) == 0)
-        fv_out_line("  selftest ok: a complete row with a matching doc "
-                    "table");
-    else {
-        fv_err_line("%s: SELFTEST FAILED \xE2\x80\x94 a sound catalog did "
-                    "not pass", k_fv_gate);
-        fails++;
-    }
+    fails += fv_sound_case(good_def, good_doc);
     if (g_fv_signal) { fv_cleanup_and_raise(); return 1; }
     fails += fv_case_reject(dup_def, dup_doc, "a duplicate id",
                             "a duplicate id passed");

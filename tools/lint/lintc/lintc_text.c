@@ -7,12 +7,44 @@
 #endif
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include "lintc.h"
 #include "lintc_text.h"
+#include "util/parse_num.h"
+
+int lct_appendf(char *buf, size_t cap, size_t *used, const char *fmt, ...)
+{
+    if (*used > cap)
+        return 2;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *used, cap - *used, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= cap - *used)
+        return 2;
+    *used += (size_t)n;
+    return 0;
+}
+
+int lct_parse_int(const char *s, int lo, int hi, int *out)
+{
+    int64_t v;
+    if (!zcl_parse_i64(s, &v) || v < lo || v > hi)
+        return 0;
+    *out = (int)v;
+    return 1;
+}
+
+int lct_env_int(const char *name, int fallback)
+{
+    int v;
+    return lct_parse_int(getenv(name), INT_MIN, INT_MAX, &v) ? v : fallback;
+}
 
 bool lct_is_digits(const char *s)
 {

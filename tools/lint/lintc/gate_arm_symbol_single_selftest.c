@@ -247,6 +247,34 @@ static int asy_cov_case(int want_rc, const char *msg, const char *const *keys,
 
 /* ── entry point ────────────────────────────────────────────────────────── */
 
+/* The three environment-driven cases over the whole sandbox. */
+static int asy_env_cases(const char *sandbox)
+{
+    const char *k1[1] = { "ZCL_LINT_MODE" };
+    const char *v1[1] = { "FAIL" };
+    int rc = asy_cov_case(0,
+        "the complete scan did not pass its coverage expectation", k1, v1, 1);
+    if (rc)
+        return rc;
+    const char *k2[2] = { "ZCL_ARM_SYMBOL_SCAN_ROOTS",
+                          "ZCL_ARM_SYMBOL_FILE_FLOOR" };
+    const char *v2[2] = { "core engine contexts cognition platform", "1" };
+    rc = asy_cov_case(2,
+        "a scan missing a whole declared root was not UNPROVEN", k2, v2, 2);
+    if (rc)
+        return rc;
+    /* Coverage off, the few sandbox files clear a floor of 0 (atoi's read
+     * of "x": they then reach the baseline verdict) but never the 2500
+     * default a non-number must fall back to. */
+    const char *k3[3] = { "ZCL_ARM_SYMBOL_SCAN_ROOTS",
+                          "ZCL_ARM_SYMBOL_FILE_FLOOR",
+                          "ZCL_ARM_SYMBOL_COVERAGE" };
+    const char *v3[3] = { sandbox, "x", "0" };
+    return asy_cov_case(2,
+        "a floor that is not a whole number was read as 0 instead of the 2500 default",
+        k3, v3, 3);
+}
+
 int check_arm_symbol_single_selftest(void)
 {
     const char *base = getenv("TMPDIR");
@@ -294,8 +322,8 @@ int check_arm_symbol_single_selftest(void)
         "    return n < 4;\n"
         "}\n"
         "#endif\n");
-    if (rc) { (void)rap_rm_rf(sandbox); return rc; }
 
+    /* Each clean case writes its own file, so one failure does not stop the rest. */
     rc |= asy_expect_clean(sandbox,
         "a function-defining macro invoked under two different names was flagged",
         "macro.c",
@@ -309,8 +337,6 @@ int check_arm_symbol_single_selftest(void)
         "\n"
         "void fs_server_start(const char *datadir, uint16_t port)\n"
         "{ (void)datadir; (void)port; }\n");
-    if (rc) { (void)rap_rm_rf(sandbox); return rc; }
-
     rc |= asy_expect_clean(sandbox,
         "an __attribute__-prefixed function was flagged / misnamed",
         "attr.c",
@@ -324,8 +350,6 @@ int check_arm_symbol_single_selftest(void)
         "{\n"
         "    (void)state; (void)data;\n"
         "}\n");
-    if (rc) { (void)rap_rm_rf(sandbox); return rc; }
-
     rc |= asy_expect_clean(sandbox, "a singly-defined function was flagged",
         "clean.c",
         "bool fs_parse_once(const uint8_t *p, uint32_t n)\n"
@@ -334,21 +358,7 @@ int check_arm_symbol_single_selftest(void)
         "}\n");
     if (rc) { (void)rap_rm_rf(sandbox); return rc; }
 
-    {
-        const char *k[1] = { "ZCL_LINT_MODE" };
-        const char *v[1] = { "FAIL" };
-        rc = asy_cov_case(0,
-            "the complete scan did not pass its coverage expectation", k, v, 1);
-    }
-    if (rc) { (void)rap_rm_rf(sandbox); return rc; }
-
-    {
-        const char *k[2] = { "ZCL_ARM_SYMBOL_SCAN_ROOTS",
-                             "ZCL_ARM_SYMBOL_FILE_FLOOR" };
-        const char *v[2] = { "core engine contexts cognition platform", "1" };
-        rc = asy_cov_case(2,
-            "a scan missing a whole declared root was not UNPROVEN", k, v, 2);
-    }
+    rc = asy_env_cases(sandbox);
     if (rc) { (void)rap_rm_rf(sandbox); return rc; }
 
     {

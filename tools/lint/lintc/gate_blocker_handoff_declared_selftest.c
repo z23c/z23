@@ -110,14 +110,14 @@ static int bhx_fixture(const char *root, int kind)
     return rc;
 }
 
-static void bhx_set_env(int kind)
+static void bhx_set_env(int kind, const char *file_floor)
 {
     bhx_env("ZCL_BLOCKER_HANDOFF_SCAN_ROOTS", "fsrc");
     bhx_env("ZCL_BLOCKER_HANDOFF_REMEDY_TABLE",
             kind == BHX_MISSING ? "tables/absent.def" : "tables/remedy.def");
     bhx_env("ZCL_BLOCKER_HANDOFF_DECISION_TABLE", "tables/decisions.def");
     bhx_env("ZCL_BLOCKER_HANDOFF_BASELINE", "base.txt");
-    bhx_env("ZCL_BLOCKER_HANDOFF_FILE_FLOOR", "1");
+    bhx_env("ZCL_BLOCKER_HANDOFF_FILE_FLOOR", file_floor ? file_floor : "1");
     bhx_env("ZCL_BLOCKER_HANDOFF_SITE_FLOOR", "1");
     bhx_env("ZCL_BLOCKER_HANDOFF_REMEDY_FLOOR", "1");
     bhx_env("ZCL_BLOCKER_HANDOFF_DECISION_FLOOR", "1");
@@ -140,20 +140,30 @@ static int bhx_baseline_has(const char *root, const char *needle)
     return found;
 }
 
-static const struct { const char *name; int kind; int want; } k_bhx_cases[] = {
-    { "clean fixture passes", BHX_CLEAN, 0 },
-    { "new unbaselined empty-escape id fails", BHX_VIOLATION, 1 },
-    { "stale baseline entry fails", BHX_STALE, 1 },
-    { "wrapper assigning escape_action aborts", BHX_WRAPPER, 2 },
-    { "missing remedy table fails closed", BHX_MISSING, 2 },
-    { "UPDATE mode rewrites the baseline", BHX_UPDATE, 0 },
+/* file_floor: the ZCL_BLOCKER_HANDOFF_FILE_FLOOR text, "1" when NULL. The
+ * fixture holds one source file, so a floor that falls back to the 200
+ * default refuses the scan instead of passing off a junk floor as 0. */
+static const struct { const char *name; int kind; int want;
+                      const char *file_floor; } k_bhx_cases[] = {
+    { "clean fixture passes", BHX_CLEAN, 0, NULL },
+    { "new unbaselined empty-escape id fails", BHX_VIOLATION, 1, NULL },
+    { "stale baseline entry fails", BHX_STALE, 1, NULL },
+    { "wrapper assigning escape_action aborts", BHX_WRAPPER, 2, NULL },
+    { "missing remedy table fails closed", BHX_MISSING, 2, NULL },
+    { "UPDATE mode rewrites the baseline", BHX_UPDATE, 0, NULL },
+    { "a floor that is not a whole number is the default, not 0", BHX_CLEAN,
+      2, "x" },
+    { "a floor with trailing text is the default, not atoi's prefix",
+      BHX_CLEAN, 2, "200x" },
+    { "a floor past INT_MAX is the default, not atoi's overflow", BHX_CLEAN,
+      2, "99999999999" },
 };
 
 static int bhx_run_case(const char *root, int i)
 {
     if (bhx_fixture(root, k_bhx_cases[i].kind))
         return 2;
-    bhx_set_env(k_bhx_cases[i].kind);
+    bhx_set_env(k_bhx_cases[i].kind, k_bhx_cases[i].file_floor);
     FILE *sink = tmpfile();
     if (!sink)
         return die("z23-lint: tmpfile failed\n", "");

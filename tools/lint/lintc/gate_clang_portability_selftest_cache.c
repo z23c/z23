@@ -14,8 +14,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <limits.h>
 #include "util/safe_alloc.h"
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_clang_portability_priv.h"
 
 static int cpt_copy_dir(const char *src, const char *dst);
@@ -168,12 +170,16 @@ static int cpt_counts_read(const struct cp_ctx *c, struct cpt_counts *o)
         return 0;
     char line[64];
     while (fgets(line, sizeof line, f)) {
-        if (line[0] == 'H')
-            o->h += atoi(line + 1);
-        else if (line[0] == 'M')
-            o->m += atoi(line + 1);
-        else if (line[0] == 's')
+        int n = 0;
+        line[strcspn(line, "\n")] = '\0';
+        if (line[0] == 's')
             o->s++;
+        else if (lct_parse_int(line + 1, 0, INT_MAX, &n)) {
+            if (line[0] == 'H')
+                o->h = n > INT_MAX - o->h ? INT_MAX : o->h + n;
+            if (line[0] == 'M')
+                o->m = n > INT_MAX - o->m ? INT_MAX : o->m + n;
+        }
     }
     fclose(f);
     return 0;
@@ -408,6 +414,60 @@ static int cpt_warm(struct cpt_st *st)
     return cpt_run_want(st, st->n, 0, 0, "third run was not 16/0");
 }
 
+/* (2b) a stored exit status past INT_MAX is an unreadable entry, not a hit:
+ * atoi's overflow would have replayed it. The TU is compiled and stored. */
+static int cpt_rc_overflow(struct cpt_st *st)
+{
+    char u7[CP_PATH], sha[CP_SHA], ent[CP_PATH * 2];
+    if (cps_snp(u7, "%s/src/u7.c", st->root) || cp_sha256_file(u7, sha) != 0 ||
+        cps_snp(ent, "%s/%s.%s", st->c->cache_dir, u7, sha))
+        return 2;
+    cps_static_write(ent, "99999999999 1\n");
+    return cpt_run_want(st, st->n - 1, 1, 1,
+                        "an exit status past INT_MAX was replayed as a hit");
+}
+
+/* (2c) the summary counts whole "H n" and "M n" rows only: a junk, trailing
+ * or overflowing count adds nothing. Captures stdout around the call. */
+static int cpt_summary_case(struct cpt_st *st)
+{
+    static const char text[] =
+        "H 3\nM 2\ns\nh 9\nH 4\nM x\nH 99999999999999999999\nH \n"
+        "H 5 junk\nM 3\ns with a tail\nM 7x\nH4\n";
+    static const char want[] = "tu-cache: 11 hit, 5 miss, 2 stored";
+    char path[CP_PATH], cap[CP_PATH], keep[CP_PATH], line[128];
+    int rc = 2, bad = 0;
+    if (cps_snp(path, "%s.junk", st->c->events) ||
+        cps_snp(cap, "%s.summary", st->c->events) ||
+        cps_static_write(path, text) != 0)
+        return cpt_fail("cannot write the junk events fixture");
+    fflush(stdout);
+    int saved = dup(1);
+    if (saved >= 0 && freopen(cap, "w", stdout)) {
+        cps_snp(keep, "%s", st->c->events);
+        cps_snp(st->c->events, "%s", path);
+        rc = cp_cache_summary(st->c);
+        cps_snp(st->c->events, "%s", keep);
+        fflush(stdout);
+        dup2(saved, 1);
+    }
+    if (saved >= 0)
+        close(saved);
+    if (rc == 0) {
+        FILE *f = fopen(cap, "r");
+        if (f) {
+            while (fgets(line, sizeof line, f))
+                bad |= strstr(line, want) == NULL ? 0 : 1;
+            fclose(f);
+        }
+    } else
+        bad = 0;
+    unlink(path);
+    unlink(cap);
+    return bad ? 0 : cpt_fail("the summary counted a junk hit/miss row, or "
+                              "printed no total");
+}
+
 /* (3b) editing an included C body busts every entry */
 static int cpt_included(struct cpt_st *st)
 {
@@ -586,6 +646,10 @@ int cp_tu_cache_selftest(struct cp_ctx *c, const char *self, const char *real_sr
         rc = cpt_cold(&st);
     if (!rc)
         rc = cpt_warm(&st);
+    if (!rc)
+        rc = cpt_rc_overflow(&st);
+    if (!rc)
+        rc = cpt_summary_case(&st);
     if (!rc)
         rc = cpt_included(&st);
     if (!rc)

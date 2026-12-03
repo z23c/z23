@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_byte_order_codec_single_priv.h"
 #include "lint_narrow_hook.h"
 
@@ -371,12 +372,10 @@ static int bo_opts_default(struct bo_eval_opts *opts)
         return rc;
     opts->baseline = env_or("ZCL_BYTE_ORDER_BASELINE", k_bo_baseline_default);
     opts->mode = clock_mode();
-    const char *floor_env = getenv("ZCL_BYTE_ORDER_FILE_FLOOR");
-    opts->floor = floor_env && floor_env[0] ? atoi(floor_env) : 800;
+    opts->floor = lct_env_int("ZCL_BYTE_ORDER_FILE_FLOOR", 800);
     const char *cov_env = getenv("ZCL_BYTE_ORDER_COVERAGE");
     opts->coverage = !(cov_env && strcmp(cov_env, "0") == 0);
-    const char *allow_env = getenv("ZCL_BYTE_ORDER_COVERAGE_ALLOWANCE");
-    opts->coverage_allowance = allow_env && allow_env[0] ? atoi(allow_env) : 0;
+    opts->coverage_allowance = lct_env_int("ZCL_BYTE_ORDER_COVERAGE_ALLOWANCE", 0);
     return 0;
 }
 

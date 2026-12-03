@@ -34,6 +34,7 @@
 #endif
 #include <dirent.h>
 #include <fnmatch.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +43,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_discarded_status_priv.h"
 #include "gate_no_wallclock_assertion_priv.h"
 
@@ -957,12 +959,12 @@ int cds_scan_list(char files[][CDS_PATH], size_t n, struct cds_rows *r)
 
 /* ── scan-set collection ───────────────────────────────────────────── */
 
+/* -1 when unset, empty or not a whole number: the caller's default floor. */
 static int cds_floor_env(void)
 {
-    const char *v = getenv("ZCL_DISCARD_GATE_FILE_FLOOR");
-    if (!v || !v[0])
-        return -1;
-    return atoi(v);
+    int fl = -1;
+    lct_parse_int(getenv("ZCL_DISCARD_GATE_FILE_FLOOR"), 0, INT_MAX, &fl);
+    return fl;
 }
 
 static int cds_store_path(char out[][CDS_PATH], size_t cap, size_t *n,

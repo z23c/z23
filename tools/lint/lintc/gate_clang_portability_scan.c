@@ -10,12 +10,14 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <sys/utsname.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_clang_portability_priv.h"
 
 static const char k_cp_gate[] = "check-clang-portability";
@@ -366,10 +368,8 @@ static int cp_oracle_raw(struct cp_ctx *c, const char *out)
     joined[0] = '\0';
     size_t jl = 0;
     for (size_t i = 0; i < sizeof spec / sizeof spec[0]; i++)
-        jl += (size_t)snprintf(joined + jl, sizeof joined - jl, "%s%s",
-                               i ? " " : "", spec[i]);
-    if (ovf((int)jl, sizeof joined))
-        return 2;
+        if (lct_appendf(joined, sizeof joined, &jl, "%s%s", i ? " " : "", spec[i]))
+            return 2;
     char *av[4 + 8 + 1];
     int a = 0;
     av[a++] = (char *)"git";
@@ -471,8 +471,9 @@ static int cp_load_expected(const char *expected, char exp[][CP_PATH])
 static int cp_coverage_allowance(void)
 {
     const char *a = getenv("ZCL_CLANG_PORTABILITY_COVERAGE_ALLOWANCE");
-    int allow = a && *a ? atoi(a) : 0;
-    return allow < 0 ? 0 : allow;
+    int allow = 0;
+    lct_parse_int(a, 0, INT_MAX, &allow);
+    return allow;
 }
 
 static int cp_cov_unproven(struct cp_ctx *c, int ne, int missing, int allow,

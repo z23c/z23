@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_doc_claims_priv.h"
 
 char dc_root[DC_PATH] = ".";
@@ -522,17 +523,24 @@ static void dc_print_help(void)
     puts("       --list | --selftest | --scan DIR | --help]");
 }
 
-int check_doc_claims_run(int argc, char **argv)
+/* The three tunables from the environment, each at its default unless it is
+ * a positive whole number. */
+static void dc_load_tunables(void)
 {
-    dc_gate_timeout = atoi(env_or("ZCL_DOC_CLAIMS_GATE_TIMEOUT", "1200"));
-    dc_gate_cpu = atoi(env_or("ZCL_DOC_CLAIMS_GATE_CPU", "180"));
-    dc_verdict_wait = atoi(env_or("ZCL_DOC_CLAIMS_VERDICT_WAIT", "180"));
+    dc_gate_timeout = lct_env_int("ZCL_DOC_CLAIMS_GATE_TIMEOUT", 1200);
+    dc_gate_cpu = lct_env_int("ZCL_DOC_CLAIMS_GATE_CPU", 180);
+    dc_verdict_wait = lct_env_int("ZCL_DOC_CLAIMS_VERDICT_WAIT", 180);
     if (dc_gate_timeout <= 0)
         dc_gate_timeout = 1200;
     if (dc_verdict_wait <= 0)
         dc_verdict_wait = 180;
     if (dc_gate_cpu <= 0)
         dc_gate_cpu = 180;
+}
+
+int check_doc_claims_run(int argc, char **argv)
+{
+    dc_load_tunables();
     int prc = dc_parse_args(argc, argv);
     if (prc == 1) {
         dc_print_help();

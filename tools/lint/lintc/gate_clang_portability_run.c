@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #if defined(__linux__)
 #include <sched.h>
@@ -25,6 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 #include "gate_clang_portability_priv.h"
 
 
@@ -453,11 +455,11 @@ static int cpr_infra_one(const struct cp_ctx *c, const char *src, FILE *inf)
         return 2;
     rcstr[0] = '\0';
     cp_first_line(rcf, rcstr, sizeof rcstr);
-    if (!rcstr[0] || strspn(rcstr, "0123456789") != strlen(rcstr)) {
+    int rc = 0;
+    if (!lct_parse_int(rcstr, 0, 255, &rc)) {
         fprintf(inf, "%s|%s\n", src, rcstr[0] ? rcstr : "missing");
         return 1;
     }
-    int rc = atoi(rcstr);
     if (cp_compiler_result_proven(log, rc))
         return 0;
     fprintf(inf, "%s|%d\n", src, rc);
@@ -553,12 +555,21 @@ static int cpr_update(struct cp_ctx *c, int nfiles, int total_sites)
 
 /* ── gate body ───────────────────────────────────────────────────────── */
 
+/* The whole positive number e names, or 0 when it is unset, empty or not a
+ * whole number. */
+static long cp_env_long(const char *e)
+{
+    int v = 0;
+    if (!lct_parse_int(e, 1, INT_MAX, &v))
+        v = 0;
+    return v;
+}
+
 /* What coreutils nproc prints: OMP_NUM_THREADS, else the CPUs this process
  * may run on, then capped by OMP_THREAD_LIMIT. */
 static long cp_nproc(void)
 {
-    const char *e = getenv("OMP_NUM_THREADS");
-    long n = e && *e ? strtol(e, NULL, 10) : 0;
+    long n = cp_env_long(getenv("OMP_NUM_THREADS"));
 #if defined(__linux__)
     cpu_set_t set;
     if (n <= 0 && sched_getaffinity(0, sizeof set, &set) == 0)
@@ -566,15 +577,13 @@ static long cp_nproc(void)
 #endif
     if (n <= 0)
         n = sysconf(_SC_NPROCESSORS_ONLN);
-    e = getenv("OMP_THREAD_LIMIT");
-    long lim = e && *e ? strtol(e, NULL, 10) : 0;
+    long lim = cp_env_long(getenv("OMP_THREAD_LIMIT"));
     return lim > 0 && lim < n ? lim : n;
 }
 
 static void cp_pick_jobs(struct cp_ctx *c)
 {
-    const char *j = getenv("ZCL_CC_JOBS");
-    long jobs = j && *j ? strtol(j, NULL, 10) : 0;
+    long jobs = cp_env_long(getenv("ZCL_CC_JOBS"));
     if (jobs <= 0)
         jobs = cp_nproc();
     if (jobs < 1)

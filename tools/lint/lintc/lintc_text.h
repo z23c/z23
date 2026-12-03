@@ -6,7 +6,23 @@
 #ifndef LINTC_TEXT_H
 #define LINTC_TEXT_H
 
+#include <stdarg.h>
 #include <stddef.h>
+
+/* Append the formatted text to buf[0..cap) at *used, the length of the text
+ * already there. Returns 0 and moves *used past the new text; 2 when it does
+ * not fit or cannot be formatted — the buffer stays NUL-terminated inside
+ * cap and *used is unchanged, so a caller that keeps going never underflows
+ * cap - *used. *used above cap is refused without touching buf. */
+int lct_appendf(char *buf, size_t cap, size_t *used, const char *fmt, ...);
+
+/* 1 and *out when s is one whole base-10 number inside [lo, hi]; else 0 and
+ * *out untouched (s NULL or empty, trailing text, or an out-of-range value). */
+int lct_parse_int(const char *s, int lo, int hi, int *out);
+
+/* The whole number the environment variable name holds, or fallback when it
+ * is unset, empty or not a number that fits an int. */
+int lct_env_int(const char *name, int fallback);
 
 /* True when s is one or more ASCII digits and nothing else. */
 bool lct_is_digits(const char *s);

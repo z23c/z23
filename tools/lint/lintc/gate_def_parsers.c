@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 /* The shared parser supports 128 calls and refuses additional input. A
  * template kind must occupy at least one call, so its distinct-kind bound
@@ -30,11 +31,6 @@ enum {
 struct def_call { char raw[DEF_RAW]; char lit[DEF_LITS][DEF_LIT_W]; int n_lit; };
 struct def_calls { struct def_call row[DEF_CALLS]; int n; };
 
-static int env_int_or(const char *name, int fallback)
-{
-    const char *e = getenv(name);
-    return (e && e[0]) ? atoi(e) : fallback;
-}
 
 static void crush_ht(char *s)
 {
@@ -350,7 +346,7 @@ int check_persona_resolves_run(int argc, char **argv)
     (void)argc; (void)argv;
     return pr_run_at(env_or("ZCL_PERSONA_DEF",
                             "engine/modules/engine/include/engine/personas.def"),
-                     env_int_or("ZCL_PERSONA_ROW_FLOOR", 3));
+                     lct_env_int("ZCL_PERSONA_ROW_FLOOR", 3));
 }
 
 static int hush_run(int (*fn)(int, char **))
@@ -651,7 +647,7 @@ int check_prompt_templates_run(int argc, char **argv)
                              "engine/composition/prompt_templates.def"),
                       env_or("ZCL_PROMPT_SECTIONS_DEF",
                              "engine/modules/engine/include/engine/prompt_sections.def"),
-                      env_int_or("ZCL_PROMPT_TEMPLATE_ROW_FLOOR", 8));
+                      lct_env_int("ZCL_PROMPT_TEMPLATE_ROW_FLOOR", 8));
 }
 
 static const char k_prt_secs[] =

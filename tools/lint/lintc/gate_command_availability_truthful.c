@@ -45,12 +45,14 @@
 #endif
 #include <ctype.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "lintc.h"
+#include "lintc_text.h"
 
 enum {
     CAT_MAX_FILES = 4096,
@@ -384,11 +386,6 @@ static int cat_cmp(const void *a, const void *b)
     return strcmp((const char *)a, (const char *)b);
 }
 
-static int cat_env_int_or(const char *name, int fallback)
-{
-    const char *e = getenv(name);
-    return (e && e[0]) ? atoi(e) : fallback;
-}
 
 static int cat_read_file(const char *path, char **out_buf, size_t *out_sz)
 {
@@ -491,8 +488,8 @@ int check_command_availability_truthful_run(int argc, char **argv)
 {
     (void)argc; (void)argv;
     const char *dir = env_or("ZCL_COMMAND_AVAILABILITY_DIR", "engine/composition/commands");
-    int ready_floor = cat_env_int_or("ZCL_COMMAND_AVAILABILITY_READY_FLOOR", 160);
-    int planned_floor = cat_env_int_or("ZCL_COMMAND_AVAILABILITY_PLANNED_FLOOR", 18);
+    int ready_floor = lct_env_int("ZCL_COMMAND_AVAILABILITY_READY_FLOOR", 160);
+    int planned_floor = lct_env_int("ZCL_COMMAND_AVAILABILITY_PLANNED_FLOOR", 18);
     const char *mode = env_or("ZCL_LINT_MODE", "FAIL");
     return cat_run_at(dir, ready_floor, planned_floor, mode, stdout, stderr);
 }
@@ -560,10 +557,106 @@ static int cat_st_bad(void)
     return rc != 1;
 }
 
+static int cat_st_env_run(void)
+{
+    return check_command_availability_truthful_run(0, NULL);
+}
+
+/* 0 when this gate's own PLANNED floor flag yields a whole number and
+ * otherwise its 18 default, and holds its old text again afterwards. */
+static int cat_st_floor_env(void)
+{
+    static const char *const k = "ZCL_COMMAND_AVAILABILITY_PLANNED_FLOOR";
+    /* The flag's text (NULL: unset) and what lct_env_int must return. */
+    static const struct { const char *v; int want; } e[] = {
+        { NULL, 18 }, { "", 18 }, { "12x", 18 },
+        { "99999999999999999999", 18 }, { "7", 7 },
+    };
+    const char *cur = getenv(k);
+    char *old = cur ? strdup(cur) : NULL;
+    int bad = cur != NULL && old == NULL;
+    for (size_t i = 0; i < sizeof e / sizeof e[0]; i++) {
+        if (e[i].v)
+            setenv(k, e[i].v, 1);
+        else
+            unsetenv(k);
+        bad |= lct_env_int(k, 18) != e[i].want;
+    }
+    if (old)
+        setenv(k, old, 1);
+    else
+        unsetenv(k);
+    free(old);
+    if (bad)
+        fputs("check_command_availability_truthful selftest: the PLANNED "
+              "floor flag did not read as a whole number or its 18 default\n",
+              stderr);
+    return bad;
+}
+
+/* 0 when lct_parse_int accepts only a whole in-range number (leaving *out
+ * alone otherwise) and lct_env_int falls back on anything else. */
+static int cat_st_parse(void)
+{
+    /* s, whether [0, INT_MAX] accepts it, and the value it then yields. */
+    static const struct { const char *s; int ok; int val; } k[] = {
+        { "0", 1, 0 }, { "7", 1, 7 }, { "2147483647", 1, INT_MAX },
+        { NULL, 0, 0 }, { "", 0, 0 }, { "7x", 0, 0 }, { "x7", 0, 0 },
+        { "7 ", 0, 0 }, { "0x7", 0, 0 }, { "-1", 0, 0 },
+        { "2147483648", 0, 0 }, { "99999999999", 0, 0 },
+        { "99999999999999999999", 0, 0 },
+    };
+    int bad = 0, v;
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) {
+        v = -5;
+        bad |= lct_parse_int(k[i].s, 0, INT_MAX, &v) != k[i].ok;
+        bad |= v != (k[i].ok ? k[i].val : -5);
+    }
+    bad |= !lct_parse_int("-1", -2, 2, &v) || v != -1;
+    bad |= lct_parse_int("3", -2, 2, &v) != 0;
+    bad |= cat_st_floor_env();
+    if (bad)
+        fputs("check_command_availability_truthful selftest: a number that "
+              "is not whole and in range was parsed, or *out was touched\n",
+              stderr);
+    return bad;
+}
+
+/* A floor that is not a whole number is the default, not atoi's number
+ * prefix: the one-row fixture cannot meet the 160 default, so the gate
+ * refuses instead of passing off "1x" as a floor of 1. */
+static int cat_st_malformed_floor(void)
+{
+    static const char *const k[2] = { "ZCL_COMMAND_AVAILABILITY_DIR",
+                                      "ZCL_COMMAND_AVAILABILITY_READY_FLOOR" };
+    const char *o0 = getenv(k[0]), *o1 = getenv(k[1]);
+    char *old[2] = { o0 ? strdup(o0) : NULL, o1 ? strdup(o1) : NULL };
+    if (cat_st_prep(k_cat_clean))
+        return 1;
+    setenv(k[0], g_cat_st_dir, 1);
+    setenv(k[1], "1x", 1);
+    int rc = cat_hush(cat_st_env_run);
+    (void)rap_rm_rf(g_cat_st_dir);
+    for (int i = 0; i < 2; i++) {
+        if (old[i])
+            setenv(k[i], old[i], 1);
+        else
+            unsetenv(k[i]);
+        free(old[i]);
+    }
+    if (rc != 2)
+        fprintf(stderr, "check_command_availability_truthful selftest: a "
+                "READY floor of \"1x\" did not fall back to 160 (rc=%d)\n",
+                rc);
+    return rc != 2;
+}
+
 int check_command_availability_truthful_selftest(void)
 {
     int bad = 0;
     bad |= cat_st_clean();
     bad |= cat_st_bad();
+    bad |= cat_st_parse();
+    bad |= cat_st_malformed_floor();
     return st_ok(bad, "check_command_availability_truthful selftest: OK\n");
 }
