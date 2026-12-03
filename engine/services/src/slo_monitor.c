@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -199,9 +200,16 @@ bool slo_monitor_write_atomic(const char *path, const char *text)
     return ok;
 }
 
+static bool slo_numeric_start(const char *text)
+{
+    if (!text) return false;
+    if (text[0] == '-') text++;
+    return text[0] >= '0' && text[0] <= '9';
+}
+
 int64_t slo_parse_i64(const char *text, int64_t fallback)
 {
-    if (!text || !text[0])
+    if (!slo_numeric_start(text))
         return fallback;
     errno = 0;
     char *end = NULL;
@@ -211,12 +219,12 @@ int64_t slo_parse_i64(const char *text, int64_t fallback)
 
 double slo_parse_double(const char *text, double fallback)
 {
-    if (!text || !text[0])
+    if (!slo_numeric_start(text))
         return fallback;
     errno = 0;
     char *end = NULL;
     double v = strtod(text, &end);
-    return (errno == 0 && end && *end == '\0') ? v : fallback;
+    return (errno == 0 && end && *end == '\0' && isfinite(v)) ? v : fallback;
 }
 
 

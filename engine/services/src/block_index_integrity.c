@@ -25,6 +25,7 @@
 // refusal).
 
 #include "platform/time_compat.h"
+#include <errno.h>
 #include "util/boot_phase.h"
 #include "util/log_macros.h"
 #include "services/block_index_integrity.h"
@@ -226,11 +227,12 @@ static size_t bii_pprev_repair_max_reads(void)
     char *end = NULL;
     long parsed;
 
-    if (!env || env[0] == '\0')
+    if (!env || env[0] < '0' || env[0] > '9')
         return 0;
 
+    errno = 0;
     parsed = strtol(env, &end, 10);
-    if (end == env || *end != '\0' || parsed < 0)
+    if (errno == ERANGE || !end || *end != '\0' || parsed < 0)
         return 0;
 
     return (size_t)parsed;

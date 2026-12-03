@@ -10,6 +10,7 @@
 #include "platform/time_compat.h"
 #include "platform/barrier.h"
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 #include "services/ibd_throttle.h"
 #include "event/event.h"
 
@@ -66,7 +67,27 @@ static void *it_acquire_worker(void *a)
     return NULL;
 }
 
-int test_ibd_throttle(void)
+static int it_numeric_tokens(void)
+{
+    int failures = 0;
+    const struct { const char *text; int64_t rate; int64_t burst; } rows[] = {
+        {"+10", 500, 50}, {" 10", 500, 50},
+        {"9999999999999999999999", 500, 50}, {"0", 500, 50},
+        {"10x", 500, 50}, {"10", 10, 10},
+        {"9223372036854775807", INT64_MAX, INT64_MAX},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        IT_CHECK("it: set rate", setenv("ZCL_IBD_BLOCKS_PER_SEC", rows[i].text, 1) == 0);
+        IT_CHECK("it: set burst", setenv("ZCL_IBD_BURST", rows[i].text, 1) == 0);
+        struct ibd_throttle_config cfg;
+        ibd_throttle_config_from_env(&cfg);
+        IT_CHECK("it: strict rate token", cfg.blocks_per_sec == rows[i].rate);
+        IT_CHECK("it: strict burst token", cfg.burst == rows[i].burst);
+    }
+    return failures;
+}
+
+static int it_tests(void)
 {
     printf("\n=== ibd_throttle tests ===\n");
     int failures = 0;
@@ -343,4 +364,18 @@ int test_ibd_throttle(void)
     printf("ibd_throttle tests: %s (%d failures)\n",
            failures == 0 ? "OK" : "FAIL", failures);
     return failures + ZCL_TEST_SETUP_FAILURES();
+}
+
+int test_ibd_throttle(void)
+{
+    struct fixture_env rate = {0}, burst = {0};
+    if (!fixture_env_save(&rate, "ZCL_IBD_BLOCKS_PER_SEC")) return 1;
+    if (!fixture_env_save(&burst, "ZCL_IBD_BURST")) {
+        (void)fixture_env_restore(&rate);
+        return 1;
+    }
+    int failures = it_tests() + it_numeric_tokens();
+    if (!fixture_env_restore(&burst)) failures++;
+    if (!fixture_env_restore(&rate)) failures++;
+    return failures;
 }

@@ -76,7 +76,8 @@ static int test_mirror_env_integer_tokens(void)
             {"9223372036854775808", 20}, {"-9223372036854775809", 20},
             {"", 20}, {"junk", 20}, {"0", 20}, {"-1", 20},
             {"1", 1}, {"100", 100}, {"101", 100},
-            {"2147483647", 100}, {"  +7", 7}, {"1 ", 20},
+            {"2147483647", 100}, {"  +7", 20}, {"1 ", 20},
+            {"+10", 20}, {" 10", 20}, {"9999999999999999999999", 20},
         };
         ASSERT(unsetenv(name) == 0);
         ASSERT(lms_env_int(name, 20, 1, 100) == 20);
@@ -84,6 +85,10 @@ static int test_mirror_env_integer_tokens(void)
             ASSERT(setenv(name, rows[i].text, 1) == 0);
             ASSERT(lms_env_int(name, 20, 1, 100) == rows[i].expected);
         }
+        ASSERT(setenv(name, "-10", 1) == 0);
+        ASSERT(lms_env_int(name, 20, -100, 100) == -10);
+        ASSERT(setenv(name, "-", 1) == 0);
+        ASSERT(lms_env_int(name, 20, -100, 100) == 20);
     } TEST_END
     if (had_prior) {
         if (setenv(name, saved, 1) != 0) failures++;

@@ -9,6 +9,7 @@
  */
 
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 #include "test/test_block_map.h"
 #include "json/json.h"
 
@@ -1670,19 +1671,26 @@ static int t_mg_pprev_scan_set(void)
 static bool pp_env_case(const char *val, int n, int expect)
 {
     struct pp_fx fx;
+    struct fixture_env saved = {0};
+    if (!fixture_env_save(&saved, "ZCL_PPREV_REPAIR_MAX_READS")) return false;
     bool ok = false;
+    int rc;
     if (val)
-        setenv("ZCL_PPREV_REPAIR_MAX_READS", val, 1);
+        rc = setenv("ZCL_PPREV_REPAIR_MAX_READS", val, 1);
     else
-        unsetenv("ZCL_PPREV_REPAIR_MAX_READS");
+        rc = unsetenv("ZCL_PPREV_REPAIR_MAX_READS");
+    if (rc != 0) {
+        (void)fixture_env_restore(&saved);
+        return false;
+    }
     if (pp_init(&fx, n) && pp_put_default(&fx)) {
         pp_detach_all(&fx);
         int r = block_index_repair_pprev(&fx.ms, fx.dir, -1, NULL);
         ok = r == expect && pp_linked(&fx) == expect;
     }
     pp_free(&fx);
-    unsetenv("ZCL_PPREV_REPAIR_MAX_READS");
-    return ok;
+    bool restored = fixture_env_restore(&saved);
+    return ok && restored;
 }
 
 static int t_mg_pprev_max_reads_env(void)
@@ -1704,6 +1712,10 @@ static int t_mg_pprev_max_reads_env(void)
             pp_env_case("-1", 12, 11));
     BII_RUN("bii: pprev max-reads 0 means no limit",
             pp_env_case("0", 12, 11));
+    const char *bad[] = {"+10", " 10", "9999999999999999999999"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        BII_RUN("bii: malformed max-reads falls back to unlimited",
+                pp_env_case(bad[i], 12, 11));
     return failures;
 }
 

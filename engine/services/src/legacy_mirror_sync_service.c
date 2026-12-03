@@ -202,10 +202,17 @@ static void lms_record_unknown_comparison(const char *code, const char *msg)
         (void)blocker_set(&secondary);
 }
 
+static bool lms_numeric_start(const char *s, int min)
+{
+    if (!s) return false;
+    if (s[0] == '-' && min < 0) s++;
+    return s[0] >= '0' && s[0] <= '9';
+}
+
 int lms_env_int(const char *name, int fallback, int min, int max)
 {
     const char *s = getenv(name);
-    if (!s || !s[0]) return fallback;
+    if (!lms_numeric_start(s, min)) return fallback;
     char *end = NULL;
     errno = 0;
     long n = strtol(s, &end, 10);

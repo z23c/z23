@@ -953,9 +953,27 @@ static bool self_report_parsing(void)
            s.onion_enabled.v == 0 && !s.blocker_count.has;
 }
 
+static bool strict_numeric_tokens(void)
+{
+    const char *bad[] = {"+10", " 10", "nan", "inf", "-inf", "NaN",
+                         "+1.5", " 1.5", "", "-", ".5", "-.5", "10x"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        if (slo_parse_i64(bad[i], 42) != 42) return false;
+        if (slo_parse_double(bad[i], 42.0) != 42.0) return false;
+    }
+    return slo_parse_i64("9999999999999999999999", 42) == 42 &&
+           slo_parse_double("1e9999", 42.0) == 42.0 &&
+           slo_parse_i64("10", 42) == 10 &&
+           slo_parse_i64("-10", 42) == -10 &&
+           slo_parse_double("1.5", 42.0) == 1.5 &&
+           slo_parse_double("-1.5", 42.0) == -1.5;
+}
+
 int test_slo_monitor(void)
 {
     int failures = 0;
+
+    MON_CHECK("numeric tokens are strict and finite", strict_numeric_tokens());
 
     MON_CHECK("probe row format is byte-stable",
               probe_row_format_is_stable());
