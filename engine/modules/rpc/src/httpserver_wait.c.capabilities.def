@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("engine/modules/rpc/src/httpserver_wait.c", CAP_NETWORK, "sends and receives reactor wakeups on a nonblocking socket pair")

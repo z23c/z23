@@ -1874,6 +1874,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_rpc_error_envelope();
     { extern int test_rpc_frontdoor_slots(void);
       *failures += test_rpc_frontdoor_slots(); }
+    { extern int test_httpserver_wait(void);
+      *failures += test_httpserver_wait(); }
     *failures += test_tx_property();
     *failures += test_workpool();
     *failures += test_app_context();
