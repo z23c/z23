@@ -785,6 +785,122 @@ static int64_t alerts_fixed_clock(void *self)
     return 1700000000000;
 }
 
+static int test_webhook_urls(void)
+{
+    int failures = 0;
+    TEST("alerts: webhook URL validation and configuration fail closed") {
+        const char *valid[] = {
+            "http://localhost", "https://example.com/hook?x=1&y=2",
+            "http://127.0.0.1:8080/", "https://[::1]/"
+        };
+        const char *invalid[] = {
+            NULL, "", "-o", "file:///etc/passwd", "ftp://example.com",
+            "https://", "http://", "https:///path", "https://?query",
+            "https://#fragment", "https:// host", "https://host/path space",
+            "https://user@/hook", "https://user@:443/hook",
+            "https://host/\r\nX:yes", "https://host/\t", "https://host/\x7f",
+            "https://host/\xc2\xa2", "https://host/\x01"
+        };
+        for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++)
+            ASSERT(alerts_webhook_url_valid(valid[i]));
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+            ASSERT(!alerts_webhook_url_valid(invalid[i]));
+        char long_url[ALERT_WEBHOOK_LEN + 1];
+        memset(long_url, 'a', sizeof(long_url));
+        memcpy(long_url, "https://", 8);
+        long_url[ALERT_WEBHOOK_LEN] = '\0';
+        ASSERT(!alerts_webhook_url_valid(long_url));
+        long_url[ALERT_WEBHOOK_LEN - 1] = '\0';
+        ASSERT(alerts_webhook_url_valid(long_url));
+        alerts_shutdown();
+        unsetenv("ZCL_ALERTS_DISABLE");
+        ASSERT(setenv("ZCL_ALERT_WEBHOOK_URL", "file:///etc/passwd", 1) == 0);
+        alerts_init();
+        char report[4096];
+        bool refused = alerts_report_json(report, sizeof(report)) > 0 &&
+                       contains(report, "\"webhook\":false");
+        alerts_shutdown();
+        ASSERT(setenv("ZCL_ALERT_WEBHOOK_URL", valid[0], 1) == 0);
+        alerts_init();
+        bool enabled = alerts_report_json(report, sizeof(report)) > 0 &&
+                       contains(report, "\"webhook\":true");
+        alerts_shutdown();
+        unsetenv("ZCL_ALERT_WEBHOOK_URL");
+        ASSERT(refused); ASSERT(enabled);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_webhook_json_roundtrip(void)
+{
+    int failures = 0;
+    TEST("alerts: webhook escapes both strings and preserves JSON values") {
+        const char *name = "rule\"\\\n\t\b\f\r\x01\x1f\xc2\xa2";
+        const char *payload = "@file\",\"injected\":true,\\\n\t\b\f\r\x02\x1e\xe2\x82\xac";
+        char body[1024];
+        size_t len = 0;
+        ASSERT(alerts_format_webhook_body(name, payload, INT64_MIN,
+                                          body, sizeof(body), &len));
+        ASSERT(len == strlen(body));
+        ASSERT(contains(body, "\\\"") && contains(body, "\\\\"));
+        ASSERT(contains(body, "\\n") && contains(body, "\\t"));
+        struct json_value doc = {0};
+        bool parsed = json_read(&doc, body, len);
+        bool exact = parsed && doc.type == JSON_OBJ && json_size(&doc) == 3 &&
+            strcmp(json_get_str(json_get(&doc, "alert")), name) == 0 &&
+            strcmp(json_get_str(json_get(&doc, "message")), payload) == 0 &&
+            json_get_int(json_get(&doc, "ts")) == INT64_MIN;
+        json_free(&doc);
+        ASSERT(exact);
+        char exact_body[1024];
+        ASSERT(alerts_format_webhook_body(name, payload, INT64_MIN,
+                                          exact_body, len + 1, NULL));
+        ASSERT(strcmp(exact_body, body) == 0);
+        ASSERT(alerts_format_webhook_body("", "", INT64_MAX,
+                                          body, sizeof(body), NULL));
+        ASSERT(strcmp(body, "{\"alert\":\"\",\"message\":\"\",\"ts\":9223372036854775807}") == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_webhook_json_refusal(void)
+{
+    int failures = 0;
+    TEST("alerts: webhook refuses malformed UTF-8 and partial output") {
+        char body[256];
+        size_t len = 123;
+        ASSERT(!alerts_format_webhook_body("\xff", "ok", 0,
+                                           body, sizeof(body), &len));
+        ASSERT(body[0] == 0 && len == 0);
+        ASSERT(!alerts_format_webhook_body("ok", "\xc0\xaf", 0,
+                                           body, sizeof(body), &len));
+        ASSERT(body[0] == 0 && len == 0);
+        ASSERT(!alerts_format_webhook_body("ok", "\xe2\x82", 0,
+                                           body, sizeof(body), NULL));
+        ASSERT(body[0] == 0);
+        ASSERT(alerts_format_webhook_body("a", "b", 0,
+                                          body, sizeof(body), &len));
+        size_t needed = len;
+        for (size_t cap = 1; cap <= needed; cap++) {
+            body[0] = 'x'; len = 123;
+            ASSERT(!alerts_format_webhook_body("a", "b", 0, body, cap, &len));
+            ASSERT(body[0] == 0 && len == 0);
+        }
+        ASSERT(!alerts_format_webhook_body(NULL, "b", 0, body, sizeof(body), NULL));
+        ASSERT(body[0] == 0);
+        ASSERT(!alerts_format_webhook_body("a", NULL, 0, body, sizeof(body), NULL));
+        ASSERT(body[0] == 0);
+        ASSERT(!alerts_format_webhook_body("a", "b", 0, NULL, 1, &len));
+        body[0] = 'x';
+        ASSERT(!alerts_format_webhook_body("a", "b", 0, body, 0, &len));
+        ASSERT(body[0] == 'x' && len == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_alerts(void);
 
 int test_alerts(void)
@@ -797,6 +913,10 @@ int test_alerts(void)
     const clock_iface_t *saved_clock = clock_default();
     clock_set_default(&fixed_clock);
     event_log_init();
+
+    failures += test_webhook_urls();
+    failures += test_webhook_json_roundtrip();
+    failures += test_webhook_json_refusal();
 
     failures += test_seed_rules_registered();
     failures += test_disable_flag();

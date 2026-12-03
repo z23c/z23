@@ -51,6 +51,16 @@ void alerts_init(void);
 /* Shut down: uninstall observers, clear state. */
 void alerts_shutdown(void);
 
+/* Validate a terminated HTTP(S) URL without truncation or userinfo. Bytes after the C
+ * string terminator are outside this interface's extent. */
+bool alerts_webhook_url_valid(const char *url);
+
+/* Allocation-free JSON serialization. On failure, clear buf when cap > 0
+ * and buf is non-NULL. Optional out_len receives zero on failure. */
+bool alerts_format_webhook_body(const char *rule_name, const char *payload,
+                                int64_t ts, char *buf, size_t cap,
+                                size_t *out_len);
+
 /* Add a custom rule at runtime.  Returns false if the table is full
  * or the rule name is a duplicate. */
 bool alerts_add_rule(const struct alert_rule *rule);

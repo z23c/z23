@@ -9,6 +9,7 @@
 #include "event/event.h"
 #include "core/utiltime.h"
 #include "zutf8/zutf8.h"
+#include "json/json.h"
 
 #include <pthread.h>
 #include <stdarg.h>
@@ -48,6 +49,65 @@ static char              g_operator_needed_detail[
 
 /* ── Sinks ───────────────────────────────────────────────────── */
 
+static bool webhook_host_valid(const char *host)
+{
+    /* Webhooks use a host authority, without userinfo. Do not mistake a
+     * username for a host in inputs such as https://user@/path. */
+    size_t authority_len = strcspn(host, "/?#");
+    if (memchr(host, '@', authority_len)) return false;
+    return *host && strchr(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789[",
+        *host) != NULL;
+}
+
+bool alerts_webhook_url_valid(const char *url)
+{
+    if (!url) return false;
+    size_t len = strnlen(url, ALERT_WEBHOOK_LEN);
+    if (len == ALERT_WEBHOOK_LEN) return false;
+    size_t host = 0;
+    if (strncmp(url, "http://", 7) == 0) host = 7;
+    else if (strncmp(url, "https://", 8) == 0) host = 8;
+    else return false;
+    if (!webhook_host_valid(url + host)) return false;
+    for (size_t i = host; i < len; i++) {
+        unsigned char c = (unsigned char)url[i];
+        if (c < 0x21 || c > 0x7e) return false;
+    }
+    return true;
+}
+
+bool alerts_format_webhook_body(const char *rule_name, const char *payload,
+                                int64_t ts, char *buf, size_t cap,
+                                size_t *out_len)
+{
+    if (out_len) *out_len = 0;
+    if (!buf || cap == 0) return false;
+    buf[0] = '\0';
+    if (!rule_name || !payload) return false;
+    if (!zutf8_validate_n(rule_name, strlen(rule_name)) ||
+        !zutf8_validate_n(payload, strlen(payload))) return false;
+
+    /* Borrow these values only for synchronous serialization; no ownership
+     * transfers and no JSON allocation or freeing occurs. */
+    char *keys[] = { "alert", "message", "ts" };
+    struct json_value values[] = {
+        { .type = JSON_STR, .val.s = (char *)rule_name },
+        { .type = JSON_STR, .val.s = (char *)payload },
+        { .type = JSON_INT, .val.i = ts }
+    };
+    const struct json_value object = {
+        .type = JSON_OBJ, .keys = keys, .children = values, .num_children = 3
+    };
+    size_t len = json_write(&object, buf, cap);
+    if (len >= cap) {
+        buf[0] = '\0';
+        return false;
+    }
+    if (out_len) *out_len = len;
+    return true;
+}
+
 static void sink_log(const char *rule_name, const char *payload)
 {
     fprintf(stderr,  // obs-ok:alert-log-sink-is-the-observable-surface
@@ -65,7 +125,7 @@ static void sink_log(const char *rule_name, const char *payload)
 static void sink_webhook(const char *url, const char *rule_name,
                           const char *payload)
 {
-    if (!url || !*url) return;
+    if (!alerts_webhook_url_valid(url)) return;
 
 #if defined(_WIN32)
     /* External notification remains disabled until Windows process launch is
@@ -83,15 +143,13 @@ static void sink_webhook(const char *url, const char *rule_name,
     /* Build a small JSON body inline so we don't malloc in the
      * critical section.  Cap at a reasonable size. */
     char body[1024];
-    int n = snprintf(body, sizeof(body),
-        "{\"alert\":\"%s\",\"message\":\"%s\",\"ts\":%lld}",
-        rule_name, payload, (long long)(GetTime()));
-    if (n < 0 || (size_t)n >= sizeof(body)) return;
+    if (!alerts_format_webhook_body(rule_name, payload, GetTime(),
+                                    body, sizeof(body), NULL)) return;
 
     const char *const argv[] = {
         "curl", "-s", "-X", "POST",
         "-H", "Content-Type: application/json",
-        "-d", body, "--max-time", "5", url, NULL
+        "--data-raw", body, "--max-time", "5", "--", url, NULL
     };
     ZCL_IGNORE_RESULT(zcl_spawn_detached(argv, NULL),
                       "best-effort notification; the alert is already in the "
@@ -355,7 +413,7 @@ void alerts_init(void)
 
     /* Configure webhook */
     const char *url = getenv("ZCL_ALERT_WEBHOOK_URL");
-    if (url && *url) {
+    if (alerts_webhook_url_valid(url)) {
         snprintf(g_webhook_url, sizeof(g_webhook_url), "%s", url);
         g_webhook_enabled = true;
     }
