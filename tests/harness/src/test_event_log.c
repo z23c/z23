@@ -18,6 +18,7 @@
 #include "services/reducer_ingest_service.h"
 #include "storage/event_log.h"
 #include "storage/event_log_singleton.h"
+#include "util/safe_alloc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1658,6 +1659,154 @@ static void run_prefix_digest(int *failures_out)
 }
 
 
+static bool rejected_record_preserves_outputs(event_log_t *log, uint64_t offset)
+{
+    enum event_log_type type = EV_BLOCK_STATUS;
+    size_t len = 777;
+    uint8_t payload[4] = {9, 9, 9, 9}, expected[4] = {9, 9, 9, 9};
+    return event_log_read(log, offset, &type, payload, sizeof(payload), &len) == -1 &&
+        type == EV_BLOCK_STATUS && len == 777 && !memcmp(payload, expected, sizeof(payload));
+}
+
+static int run_verified_read_failures(void)
+{
+    int failures = 0;
+    char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "event_log", "verified_read");
+    snprintf(path, sizeof(path), "%s/events.log", dir);
+    event_log_t *log = event_log_open(path);
+    EL_CHECK("verified read fixture opens", log != NULL);
+    if (!log) { test_cleanup_tmpdir(dir); return failures; }
+    uint64_t first = event_log_append(log, EV_BLOCK_HEADER, "abc", 3);
+    uint64_t empty = event_log_append(log, EV_PEER_DROPPED, NULL, 0);
+    int fd = event_log_test_fd(log);
+    uint8_t saved = 0, bad = 0;
+    bool read_crc = pread(fd, &saved, 1, (off_t)(first + 12)) == 1;
+    bad = saved ^ 1u;
+    EL_CHECK("CRC failure preserves fields and payload", read_crc &&
+        pwrite(fd, &bad, 1, (off_t)(first + 12)) == 1 && rejected_record_preserves_outputs(log, first));
+    EL_CHECK("restore CRC", pwrite(fd, &saved, 1, (off_t)(first + 12)) == 1);
+    bool read_sent = pread(fd, &saved, 1, (off_t)(first + 19)) == 1;
+    bad = saved ^ 1u;
+    EL_CHECK("sentinel failure preserves fields and payload", read_sent &&
+        pwrite(fd, &bad, 1, (off_t)(first + 19)) == 1 && rejected_record_preserves_outputs(log, first));
+    EL_CHECK("restore sentinel", pwrite(fd, &saved, 1, (off_t)(first + 19)) == 1);
+    bad = 1;
+    EL_CHECK("empty CRC corruption written", pwrite(fd, &bad, 1, (off_t)(empty + 12)) == 1);
+    EL_CHECK("empty CRC failure preserves outputs", rejected_record_preserves_outputs(log, empty));
+    struct stream_ctx c = {.ordered = true};
+    EL_CHECK("stream rejects corrupt empty CRC without callback",
+        event_log_stream(log, empty, stream_cb, &c) == -1 && c.count == 0);
+    bad = 0;
+    EL_CHECK("restore empty CRC", pwrite(fd, &bad, 1, (off_t)(empty + 12)) == 1);
+    enum event_log_type type = 0; size_t length = 0;
+    EL_CHECK("verified undersized read publishes verified fields",
+        event_log_read(log, first, &type, NULL, 0, &length) == -1 && type == EV_BLOCK_HEADER && length == 3);
+    event_log_close(log); test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static int run_overlong_paths(void)
+{
+    int failures = 0; char root[256], path[1200];
+    test_make_tmpdir(root, sizeof(root), "event_log", "long_path");
+    snprintf(path, sizeof(path), "%s", root);
+    bool nested = true;
+    while (nested && strlen(path) < 1030) {
+        strcat(path, "/nested_directory_0123456789");
+        nested = mkdir(path, 0700) == 0;
+    }
+    EL_CHECK("long path fixture has valid nested components", nested);
+    strcat(path, "/events.log");
+    enum event_log_read_result result = EVENT_LOG_READ_OK;
+    event_log_t *log = nested ? event_log_open(path) : NULL;
+    EL_CHECK("overlong writable path refused before creation", nested && !log && access(path, F_OK) != 0);
+    event_log_close(log);
+    log = nested ? event_log_open_keep_torn(path) : NULL;
+    EL_CHECK("overlong keep-torn path refused before creation", nested && !log && access(path, F_OK) != 0);
+    event_log_close(log);
+    FILE *file = nested ? fopen(path, "wb") : NULL;
+    EL_CHECK("long existing empty log fixture created", file != NULL);
+    if (file) fclose(file);
+    log = event_log_open_readonly_result(path, &result);
+    EL_CHECK("overlong readonly path refused", !log && result == EVENT_LOG_READ_ERROR);
+    event_log_close(log);
+    test_cleanup_tmpdir(root);
+    return failures;
+}
+
+static bool recovery_fixture_bytes(const char *path, void *bytes, size_t size)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && st.st_size == (off_t)size &&
+        read(fd, bytes, size) == (ssize_t)size;
+    close(fd); return ok;
+}
+
+static event_log_t *recovery_open_mode(const char *path, unsigned mode)
+{
+    if (mode == 0) return event_log_open(path);
+    if (mode == 1) return event_log_open_keep_torn(path);
+    return event_log_open_readonly(path);
+}
+
+static bool recovery_oom_preserves(const char *path, unsigned mode, bool receipt)
+{
+    char side[600]; snprintf(side, sizeof(side), "%s.verified", path);
+    if (!receipt && unlink(side) != 0) return false;
+    unsigned char before[35], after[35], side_before[96], side_after[96];
+    bool ok = recovery_fixture_bytes(path, before, sizeof(before));
+    if (receipt) ok = recovery_fixture_bytes(side, side_before, sizeof(side_before)) && ok;
+    zcl_alloc_fault_fail_next("event_log/recover");
+    event_log_t *log = recovery_open_mode(path, mode);
+    bool consumed = zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    ok = ok && !log && consumed;
+    event_log_close(log);
+    bool unchanged = recovery_fixture_bytes(path, after, sizeof(after)) && !memcmp(before, after, sizeof(before));
+    if (receipt) unchanged = recovery_fixture_bytes(side, side_after, sizeof(side_after)) &&
+        !memcmp(side_before, side_after, sizeof(side_before)) && unchanged;
+    return ok && unchanged;
+}
+
+static int run_receipt_open_failure(void)
+{
+    int failures = 0; char dir[256], path[512], side[600];
+    test_make_tmpdir(dir, sizeof(dir), "event_log", "receipt_open_failure");
+    snprintf(path, sizeof(path), "%s/events.log", dir);
+    snprintf(side, sizeof(side), "%s.verified", path);
+    event_log_t *log = event_log_open(path);
+    EL_CHECK("sidecar failure fixture opens", log != NULL);
+    EL_CHECK("sidecar failure fixture append", log && event_log_append(log, EV_BLOCK_HEADER, "abc", 3) == 0);
+    event_log_close(log);
+    EL_CHECK("replace sidecar with dangling symlink", unlink(side) == 0 && symlink("missing-receipt", side) == 0);
+    log = event_log_open(path);
+    EL_CHECK("unopenable sidecar falls back to full walk", log && event_log_size(log) == 35 &&
+        !event_log_test_last_open_used_receipt() && event_log_test_last_open_walked_bytes() == 35);
+    event_log_close(log);
+    test_cleanup_tmpdir(dir); return failures;
+}
+
+static int run_recovery_oom(void)
+{
+    int failures = 0; char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "event_log", "recovery_oom");
+    snprintf(path, sizeof(path), "%s/events.log", dir);
+    for (unsigned mode = 0; mode < 3; mode++) {
+        event_log_t *log = event_log_open(path);
+        EL_CHECK("OOM fixture opens", log != NULL);
+        if (!log) break;
+        if (event_log_size(log) == 0)
+            EL_CHECK("OOM fixture append", event_log_append(log, EV_BLOCK_HEADER, "abc", 3) == 0);
+        event_log_close(log);
+        EL_CHECK("receipt record OOM preserves log and sidecar", recovery_oom_preserves(path, mode, true));
+        EL_CHECK("full-walk OOM preserves log", recovery_oom_preserves(path, mode, false));
+    }
+    test_cleanup_tmpdir(dir); return failures;
+}
+
 static int test_event_log_platform_arm(void)
 {
     printf("\n=== event_log tests ===\n");
@@ -1675,6 +1824,10 @@ static int test_event_log_platform_arm(void)
     run_targeted_recovery(&failures);
     run_receipt(&failures);
     run_crc32c_dispatch(&failures);
+    failures += run_verified_read_failures();
+    failures += run_overlong_paths();
+    failures += run_recovery_oom();
+    failures += run_receipt_open_failure();
 
     printf("event_log: %d failures\n", failures);
     return failures;

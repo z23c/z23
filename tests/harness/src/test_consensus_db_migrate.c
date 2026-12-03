@@ -29,6 +29,7 @@
 #include <sqlite3.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define CK(name, expr) do {                                                 \
@@ -218,11 +219,71 @@ static bool cdbt_source_stats(const char *dir,
     return ok;
 }
 
+static int cdbt_interrupt(void *unused)
+{
+    (void)unused;
+    return 1;
+}
+
+struct cdbt_count_fault { sqlite3 *db; bool step; bool schema; };
+
+static int cdbt_deny_count(void *ctx, int op, const char *a, const char *b,
+                          const char *schema, const char *trigger)
+{
+    struct cdbt_count_fault *fault = ctx;
+    (void)a; (void)schema; (void)trigger;
+    if (fault->schema && op == SQLITE_READ)
+        return SQLITE_DENY;
+    if (op != SQLITE_FUNCTION || !b || strcmp(b, "count") != 0)
+        return SQLITE_OK;
+    if (!fault->step)
+        return SQLITE_DENY;
+    sqlite3_progress_handler(fault->db, 1, cdbt_interrupt, NULL);
+    return SQLITE_OK;
+}
+
+/* Inject prepare, step and schema-probe failures without corrupting fixtures. */
+static bool cdbt_stats_fail_closed(bool step, bool schema)
+{
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    struct consensus_db_kernel_stats stats;
+    bool ok = cdbt_ensure_source_schemas(db);
+    struct cdbt_count_fault fault = {db, step, schema};
+    sqlite3_set_authorizer(db, cdbt_deny_count, &fault);
+    if (ok) ok = !consensus_db_read_kernel_stats(db, &stats, NULL, 0);
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    sqlite3_set_authorizer(db, NULL, NULL);
+    sqlite3_close(db);
+    return ok;
+}
+
+static bool cdbt_stale_tmp_refused(void)
+{
+    char dir[256], stale[320], dest[320], err[256];
+    test_make_tmpdir(dir, sizeof(dir), "consensus_db_migrate", "stale_tmp");
+    snprintf(stale, sizeof(stale), "%s/consensus.db.tmp-wal", dir);
+    snprintf(dest, sizeof(dest), "%s/consensus.db", dir);
+    bool ok = cdbt_build_source(dir) && mkdir(stale, 0700) == 0;
+    if (ok) ok = !consensus_db_migrate_from_progress(dir, err, sizeof(err));
+    ok = ok && access(dest, F_OK) != 0 && access(stale, F_OK) == 0;
+    test_cleanup_tmpdir(dir);
+    return ok;
+}
+
 int test_consensus_db_migrate(void);
 int test_consensus_db_migrate(void)
 {
     int failures = 0;
     char err[256];
+
+    CK("count prepare errors fail closed", cdbt_stats_fail_closed(false, false));
+    CK("count step errors fail closed", cdbt_stats_fail_closed(true, false));
+    CK("schema probe errors fail closed", cdbt_stats_fail_closed(false, true));
+    CK("stale tmp family cleanup errors refuse migration", cdbt_stale_tmp_refused());
 
     CK("Ironwood checkpoint rows and indexes survive migration",
        cdbt_ironwood_migration());
@@ -264,6 +325,8 @@ int test_consensus_db_migrate(void)
         if (cdb) sqlite3_close(cdb);
     }
 
+    CK("progress_meta includes migration count", dst_stats.table_rows[5] == src_stats.table_rows[5] + 1);
+    dst_stats.table_rows[5]--; /* The verified-copy receipt is destination-only. */
     err[0] = '\0';
     CK("migrated fingerprint matches source byte-for-byte",
        consensus_db_kernel_stats_match(&src_stats, &dst_stats, err, sizeof(err)));

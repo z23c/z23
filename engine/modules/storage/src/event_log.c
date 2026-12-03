@@ -5,33 +5,17 @@
  * See storage/event_log.h for the wire format, threading model, and
  * recovery contract.
  *
- * - Pure pwrite + fsync. The on-disk format is frozen, and the recovery
- *   scan is what keeps any future append backend safe.
- * - The CRC is Castagnoli (CRC-32C, polynomial 0x1EDC6F41), reflected
- *   form, init 0xFFFFFFFF, final xor 0xFFFFFFFF. The software table is
- *   the reference implementation; x86 hosts with SSE4.2 use hardware
- *   CRC32C after a startup self-check matches reference output.
- * - On open() the file is scanned from the tail to detect partial
- *   trailing writes (crash between header-fsync and sentinel-fsync, or
- *   sentinel write torn). Any partial event is TRUNCATED so the file
- *   only contains complete, durable events.
- *
- * - Mutex around append serializes writers; readers use pread and are
- *   safe under one appender + many readers because all writes are
- *   strictly append-only and durable before the offset is published. */
-
+ * Frozen framing uses CRC32C and durable sentinels. Append is serialized;
+ * readers observe complete published spans. Recovery cuts proven torn tails. */
 #include "storage/event_log.h"
 #include "storage/event_log_pending.h"
-
 #include "base/hex.h"
 #include "platform/private_file.h"
 #include "platform/time_compat.h"   /* platform_time_monotonic_us */
 #include "util/crc32c.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
-
 #include "crypto/sha3.h"
-
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -39,24 +23,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
 /* ── on-disk constants ─────────────────────────────────────────────── */
-
 #define EVT_HDR_LEN       16u    /* 4 + 4 + 4 + 4 */
 #define EVT_SENTINEL_LEN  16u    /* 8 magic + 8 offset */
-
 /* ── crc32c (Castagnoli) ────────────────────────────────────────────
  *
  * The implementation lives in platform/modules/util/src/crc32c.c so the event log and
  * the C23 LevelDB reader share one set of bytes. This file keeps only the
  * thin names it already used. */
-
 #define crc32c(data, len)    zcl_crc32c((data), (len))
 #define crc32c_sw(data, len) zcl_crc32c_sw((data), (len))
-
-
 /* ── little-endian byte helpers ─────────────────────────────────────── */
-
 static void put_u32_le(uint8_t *dst, uint32_t v)
 {
     dst[0] = (uint8_t)(v        & 0xFF);
@@ -64,7 +41,6 @@ static void put_u32_le(uint8_t *dst, uint32_t v)
     dst[2] = (uint8_t)((v >> 16) & 0xFF);
     dst[3] = (uint8_t)((v >> 24) & 0xFF);
 }
-
 static uint32_t get_u32_le(const uint8_t *src)
 {
     return (uint32_t)src[0]
@@ -72,13 +48,11 @@ static uint32_t get_u32_le(const uint8_t *src)
         | ((uint32_t)src[2] << 16)
         | ((uint32_t)src[3] << 24);
 }
-
 static void put_u64_le(uint8_t *dst, uint64_t v)
 {
     for (int i = 0; i < 8; i++)
         dst[i] = (uint8_t)((v >> (i * 8)) & 0xFF);
 }
-
 static uint64_t get_u64_le(const uint8_t *src)
 {
     uint64_t v = 0;
@@ -86,9 +60,7 @@ static uint64_t get_u64_le(const uint8_t *src)
         v |= (uint64_t)src[i] << (i * 8);
     return v;
 }
-
 /* ── struct ─────────────────────────────────────────────────────────── */
-
 struct event_log {
     struct platform_private_file file;
     pthread_mutex_t lock;
@@ -209,8 +181,10 @@ static bool walk_scratch_reserve(struct walk_scratch *s, size_t need)
     while (ncap < need)
         ncap *= 2;               /* need <= EVENT_LOG_MAX_PAYLOAD: no wrap */
     uint8_t *nbuf = (uint8_t *)zcl_realloc(s->buf, ncap, "event_log/recover");
-    if (!nbuf)
+    if (!nbuf) {
+        errno = ENOMEM;
         return false;
+    }
     s->buf = nbuf;
     s->cap = ncap;
     return true;
@@ -221,49 +195,61 @@ static bool walk_scratch_reserve(struct walk_scratch *s, size_t need)
  * checks and their order are the original recovery walk's, so the walked
  * region truncates at exactly the same point. On success *need_out is the
  * whole frame length and *crc_out the payload CRC. */
-static bool verify_record_at(struct platform_private_file *file,
+enum el_verify_result { EL_VERIFY_OK, EL_VERIFY_TORN, EL_VERIFY_IO_ERR };
+static bool verify_io_error(const char *path, uint64_t offset)
+{
+    LOG_ERROR("event_log", "I/O error path=%s offset=%llu errno=%d (%s)",
+              path, (unsigned long long)offset, errno, strerror(errno));
+    return false;
+}
+static bool record_span_fits(uint64_t cursor, uint64_t need, uint64_t size)
+{ return cursor <= size && need <= size - cursor; }
+
+static enum el_verify_result verify_record_at(struct platform_private_file *file,
                              uint64_t cursor, uint64_t size,
                              struct walk_scratch *scratch,
                              uint64_t *need_out, uint32_t *crc_out)
 {
     uint8_t hdr[EVT_HDR_LEN];
+    if (!record_span_fits(cursor, EVT_HDR_LEN, size))
+        return EL_VERIFY_TORN;
     if (full_pread(file, hdr, EVT_HDR_LEN, cursor) < 0)
-        return false;
+        return EL_VERIFY_IO_ERR;
     uint32_t plen = get_u32_le(hdr + 0);
 
     /* Defensive bound — anything pathological → truncate. */
     if (plen > EVENT_LOG_MAX_PAYLOAD)
-        return false;
+        return EL_VERIFY_TORN;
 
     uint64_t need = (uint64_t)EVT_HDR_LEN + plen + EVT_SENTINEL_LEN;
-    if (cursor + need > size)
-        return false;
+    if (need > size - cursor)
+        return EL_VERIFY_TORN;
 
     /* Validate sentinel. */
     uint8_t sent[EVT_SENTINEL_LEN];
     if (full_pread(file, sent, EVT_SENTINEL_LEN,
                    cursor + EVT_HDR_LEN + plen) < 0)
-        return false;
+        return EL_VERIFY_IO_ERR;
     if (get_u64_le(sent + 0) != EVENT_LOG_SENTINEL_MAGIC ||
         get_u64_le(sent + 8) != cursor)
-        return false;
+        return EL_VERIFY_TORN;
 
     /* Validate CRC over the payload. */
     uint32_t crc_disk = get_u32_le(hdr + 12);
     const uint8_t *payload = NULL;
     if (plen > 0) {
         if (!walk_scratch_reserve(scratch, plen))
-            return false;
+            return EL_VERIFY_IO_ERR;
         if (full_pread(file, scratch->buf, plen, cursor + EVT_HDR_LEN) < 0)
-            return false;
+            return EL_VERIFY_IO_ERR;
         payload = scratch->buf;
     }
     if (crc_disk != crc32c(payload, plen))
-        return false;
+        return EL_VERIFY_TORN;
 
     *need_out = need;
     *crc_out  = crc_disk;
-    return true;
+    return EL_VERIFY_OK;
 }
 
 /* ── verified-prefix receipt ────────────────────────────────────────────
@@ -387,60 +373,64 @@ static bool receipt_remove(const char *log_path)
     return true;
 }
 
-static bool receipt_read(const char *side, struct receipt *r)
+static enum el_verify_result receipt_read(const char *side, struct receipt *r)
 {
     struct platform_private_file f;
     platform_private_file_init(&f);
     if (!platform_private_file_open_observation(side, &f))
-        return false;
+        return EL_VERIFY_TORN;
     uint64_t sz = 0;
     uint8_t raw[RCPT_LEN];
-    bool ok = platform_private_file_size(&f, &sz) && sz == RCPT_LEN &&
-              full_pread(&f, raw, RCPT_LEN, 0) == 0 &&
-              receipt_decode(raw, r);
+    enum el_verify_result result = EL_VERIFY_TORN;
+    if (platform_private_file_size(&f, &sz)) {
+        if (sz != RCPT_LEN) result = EL_VERIFY_TORN;
+        else if (full_pread(&f, raw, RCPT_LEN, 0) == 0)
+            result = receipt_decode(raw, r) ? EL_VERIFY_OK : EL_VERIFY_TORN;
+    }
     platform_private_file_close(&f);
-    return ok;
+    return result;
 }
 
 /* Does the receipt still describe `file`? Identity, size, and a fresh
  * re-verification of the one record that ends exactly at verified_end. */
-static bool receipt_matches(struct platform_private_file *file, uint64_t size,
+static enum el_verify_result receipt_matches(struct platform_private_file *file, uint64_t size,
                             const struct receipt *r,
                             struct walk_scratch *scratch)
 {
     struct platform_private_file_identity id;
-    if (!platform_private_file_identity(file, &id) ||
-        id.volume != r->dev || id.file != r->ino)
-        return false;
+    if (!platform_private_file_identity(file, &id)) return EL_VERIFY_IO_ERR;
+    if (id.volume != r->dev || id.file != r->ino) return EL_VERIFY_TORN;
     if (r->records == 0 || r->verified_end > size ||
         r->verified_end < (uint64_t)EVT_HDR_LEN + EVT_SENTINEL_LEN ||
         r->last_start >= r->verified_end)
-        return false;
+        return EL_VERIFY_TORN;
     uint64_t need = 0;
     uint32_t crc = 0;
-    if (!verify_record_at(file, r->last_start, r->verified_end, scratch,
-                          &need, &crc))
-        return false;
-    return r->last_start + need == r->verified_end && crc == r->last_crc;
+    enum el_verify_result result = verify_record_at(file, r->last_start,
+        r->verified_end, scratch, &need, &crc);
+    if (result != EL_VERIFY_OK) return result;
+    return r->last_start + need == r->verified_end && crc == r->last_crc
+        ? EL_VERIFY_OK : EL_VERIFY_TORN;
 }
 
 /* Load and validate the sidecar for `log_path`. A sidecar that exists but does
  * not validate is removed so it cannot match a recycled inode later. */
-static bool receipt_try(struct platform_private_file *file, const char *log_path,
+static enum el_verify_result receipt_try(struct platform_private_file *file, const char *log_path,
                         uint64_t size, struct walk_scratch *scratch,
                         struct receipt *r)
 {
     char side[1100];
     if (!receipt_path(log_path, RCPT_SUFFIX, side, sizeof(side)) ||
         platform_private_path_absent(side))
-        return false;
-    if (receipt_read(side, r) && receipt_matches(file, size, r, scratch))
-        return true;
+        return EL_VERIFY_TORN;
+    enum el_verify_result result = receipt_read(side, r);
+    if (result == EL_VERIFY_OK) result = receipt_matches(file, size, r, scratch);
+    if (result != EL_VERIFY_TORN) return result;
     fprintf(stderr,  // obs-ok:event-log-lifecycle
             "[event_log] stale or invalid receipt %s: full recovery walk\n",
             side);
     (void)receipt_remove(log_path);
-    return false;
+    return EL_VERIFY_TORN;
 }
 
 /* Publish the receipt: tmp + fsync + rename + dir fsync. Best effort — a
@@ -504,10 +494,12 @@ static uint64_t walk_good_records(struct platform_private_file *file,
                                   struct recover_out *out)
 {
     while (cursor + EVT_HDR_LEN + EVT_SENTINEL_LEN <= size) {
+        out->end = cursor;
         uint64_t need = 0;
         uint32_t crc = 0;
-        if (!verify_record_at(file, cursor, size, scratch, &need, &crc))
-            break;
+        enum el_verify_result result = verify_record_at(file, cursor, size, scratch, &need, &crc);
+        if (result == EL_VERIFY_IO_ERR) return UINT64_MAX;
+        if (result == EL_VERIFY_TORN) break;
         /* Event is well-formed and durable. */
         out->last_start = cursor;
         out->last_crc   = crc;
@@ -536,8 +528,10 @@ static bool recover_truncate_partial(struct platform_private_file *file,
     uint64_t cursor = 0;
     memset(out, 0, sizeof(*out));
 
-    struct receipt r;
-    if (receipt_try(file, path, size, &scratch, &r)) {
+    struct receipt r = {0};
+    enum el_verify_result receipt_result = receipt_try(file, path, size, &scratch, &r);
+    if (receipt_result == EL_VERIFY_IO_ERR) { verify_io_error(path, r.last_start); free(scratch.buf); return false; }
+    if (receipt_result == EL_VERIFY_OK) {
         cursor = r.verified_end;
         out->records    = r.records;
         out->last_start = r.last_start;
@@ -549,6 +543,7 @@ static bool recover_truncate_partial(struct platform_private_file *file,
     cursor = walk_good_records(file, cursor, size, &scratch, out);
     const uint64_t last_good_end = cursor;
     free(scratch.buf);
+    if (cursor == UINT64_MAX) return verify_io_error(path, out->end);
 
     atomic_store_explicit(&g_last_open_walked, cursor - walk_from,
                           memory_order_relaxed);
@@ -630,11 +625,13 @@ static event_log_t *event_log_handle_new(struct platform_private_file *file,
 }
 
 /* ── public API ─────────────────────────────────────────────────────── */
+static bool event_log_path_valid(const char *path)
+{ return path && path[0] && strlen(path) < sizeof(((event_log_t *)0)->path); }
 
 event_log_t *event_log_open(const char *path)
 {
-    if (!path || !path[0])
-        LOG_NULL("event_log", "open: empty path");
+    if (!event_log_path_valid(path))
+        LOG_NULL("event_log", "open: empty or overlong path");
 
     struct platform_private_file file;
     platform_private_file_init(&file);
@@ -780,18 +777,19 @@ static bool keep_torn_cut(struct platform_private_file *file, const char *path,
                  strerror(errno));
     struct walk_scratch scratch = {0};
     struct recover_out rec = {0};
-    struct receipt r;
-    uint64_t from = receipt_try(file, path, *size, &scratch, &r)
-                        ? r.verified_end : 0;
+    struct receipt r = {0};
+    enum el_verify_result result = receipt_try(file, path, *size, &scratch, &r);
+    if (result == EL_VERIFY_IO_ERR) { verify_io_error(path, r.last_start); free(scratch.buf); return false; }
+    uint64_t from = result == EL_VERIFY_OK ? r.verified_end : 0;
     *cut = walk_good_records(file, from, *size, &scratch, &rec);
     free(scratch.buf);
-    return true;
+    return *cut != UINT64_MAX || verify_io_error(path, rec.end);
 }
 
 event_log_t *event_log_open_keep_torn(const char *path)
 {
-    if (!path || !path[0])
-        LOG_NULL("event_log", "open_keep_torn: empty path");
+    if (!event_log_path_valid(path))
+        LOG_NULL("event_log", "open_keep_torn: empty or overlong path");
 
     struct platform_private_file file;
     platform_private_file_init(&file);
@@ -817,11 +815,17 @@ event_log_t *event_log_open_keep_torn(const char *path)
     return event_log_handle_new(&file, path, &rec, false);
 }
 
+static bool readonly_walk_io_failed(const char *path, bool sized, uint64_t end, uint64_t offset)
+{
+    if (sized && end != UINT64_MAX) return false;
+    verify_io_error(path, offset);
+    return true;
+}
 event_log_t *event_log_open_readonly_result(const char *path, enum event_log_read_result *result)
 {
     if (result) *result = EVENT_LOG_READ_ERROR;
-    if (!path || !path[0])
-        LOG_NULL("event_log", "open_readonly: empty path");
+    if (!event_log_path_valid(path))
+        LOG_NULL("event_log", "open_readonly: empty or overlong path");
 
     struct platform_private_file file;
     platform_private_file_init(&file);
@@ -839,9 +843,14 @@ event_log_t *event_log_open_readonly_result(const char *path, enum event_log_rea
     struct recover_out rec = {0};
     struct walk_scratch scratch = {0};
     bool sized = platform_private_file_size(&file, &size) && size <= INT64_MAX;
-    rec.end = sized ? walk_good_records(&file, 0, size, &scratch, &rec) : 0;
+    uint64_t end = sized ? walk_good_records(&file, 0, size, &scratch, &rec) : 0;
     free(scratch.buf);
-    if (!sized || rec.end != size) {
+    if (readonly_walk_io_failed(path, sized, end, rec.end)) {
+        platform_private_file_close(&file);
+        return NULL;
+    }
+    rec.end = end;
+    if (rec.end != size) {
         fprintf(stderr,  // obs-ok:event-log-open-failure
                 "[event_log] read-only open refused %s: only %llu of %llu "
                 "bytes are whole records; nothing was truncated\n",
@@ -1143,9 +1152,9 @@ static int event_log_read_payload(event_log_t *log, uint64_t offset,
                                   uint32_t plen, uint32_t crc_d,
                                   void *buf, size_t buf_cap)
 {
-    /* Empty-payload event — still validate sentinel below. */
+    /* Empty payloads have a CRC too. */
     if (plen == 0)
-        return 0;
+        return crc_d == crc32c(NULL, 0) ? 0 : 3;
     uint8_t *tmp = (uint8_t *)zcl_malloc(plen, "event_log/read");
     if (!tmp)
         return 1;
@@ -1177,7 +1186,7 @@ int event_log_read(event_log_t *log, uint64_t offset,
     uint64_t end = log->end_offset;
     pthread_mutex_unlock(&log->lock);
 
-    if (offset + EVT_HDR_LEN > end) {
+    if (offset > end || end - offset < EVT_HDR_LEN) {
         fprintf(stderr,  // obs-ok:event-log-read-failure
                 "[event_log] read: offset %llu past end %llu\n",
                 (unsigned long long)offset, (unsigned long long)end);
@@ -1206,8 +1215,15 @@ int event_log_read(event_log_t *log, uint64_t offset,
         return -1;
     }
 
-    event_log_read_fill_outputs(type_out, type, out_len, plen);
-
+    /* Verify the sentinel before any caller-visible bytes or fields. */
+    int src = event_log_check_sentinel(&log->file,
+        offset + EVT_HDR_LEN + plen, offset);
+    if (src != 0) {
+        fprintf(stderr,  // obs-ok:event-log-read-failure
+                "[event_log] read: sentinel verification failed at off=%llu (code=%d)\n",
+                (unsigned long long)offset, src);
+        return -1;
+    }
     int prc = event_log_read_payload(log, offset, plen, crc_d, buf, buf_cap);
     if (prc == 3) {
         fprintf(stderr,  // obs-ok:event-log-read-failure
@@ -1215,25 +1231,9 @@ int event_log_read(event_log_t *log, uint64_t offset,
                 (unsigned long long)offset);
         return -1;
     }
-    if (prc != 0)
-        return -1;
-
-    /* Validate sentinel. */
-    int src = event_log_check_sentinel(&log->file,
-                                       offset + EVT_HDR_LEN + plen, offset);
-    if (src == 1) {
-        fprintf(stderr,  // obs-ok:event-log-read-failure
-                "[event_log] read: sentinel pread at off=%llu\n",
-                (unsigned long long)offset);
-        return -1;
-    }
-    if (src != 0) {
-        fprintf(stderr,  // obs-ok:event-log-read-failure
-                "[event_log] read: bad sentinel at off=%llu\n",
-                (unsigned long long)offset);
-        return -1;
-    }
-    return 0;
+    if (prc != 0 && prc != 4) return -1;
+    event_log_read_fill_outputs(type_out, type, out_len, plen);
+    return prc == 0 ? 0 : -1;
 }
 
 /* Read and validate the one record framed at `cursor` inside [0, end):
@@ -1270,10 +1270,8 @@ static int event_log_stream_read_record(struct platform_private_file *file,
         if (full_pread(file, *buf, plen,
                        cursor + EVT_HDR_LEN) < 0)
             return 5;
-        uint32_t crcc = crc32c(*buf, plen);
-        if (crcc != crcd)
-            return 6;
     }
+    if (crc32c(plen ? *buf : NULL, plen) != crcd) return 6;
     *plen_out = plen;
     *type_out = get_u32_le(hdr + 4);
     /* Sentinel validation (cheap, catches in-flight corruption). */
@@ -1320,7 +1318,7 @@ static bool event_log_prefix_record(event_log_t *log, uint64_t end, uint64_t cur
     uint64_t need = 0; uint32_t crc = 0;
     if (end - cursor < EVT_HDR_LEN + EVT_SENTINEL_LEN ||
         full_pread(&log->file, before, sizeof(before), cursor) < 0 ||
-        !verify_record_at(&log->file, cursor, end, scratch, &need, &crc) ||
+        verify_record_at(&log->file, cursor, end, scratch, &need, &crc) != EL_VERIFY_OK ||
         full_pread(&log->file, after, sizeof(after), cursor) < 0 ||
         memcmp(before, after, sizeof(before)) != 0) return false;
     uint32_t length = get_u32_le(before);
@@ -1369,6 +1367,20 @@ uint64_t event_log_size(event_log_t *log)
  * shutdown request is honoured within milliseconds. */
 #define AUDIT_POLL_RECORDS 4096u
 
+static int audit_finish(event_log_t *log, int rc, uint64_t cursor, uint64_t end)
+{
+    if (rc == 0 && cursor != end) {
+        LOG_ERROR("event_log", "audit record boundary %llu differs from receipt %llu (%s)",
+            (unsigned long long)cursor, (unsigned long long)end, log->path);
+        rc = -1;
+    }
+    if (rc == -1) {
+        atomic_store_explicit(&log->receipt_poisoned, true, memory_order_relaxed);
+        (void)receipt_remove(log->path);
+    }
+    return rc == -2 ? -1 : rc;
+}
+
 int event_log_audit_prefix(event_log_t *log, bool (*should_stop)(void),
                            uint64_t *audited_bytes)
 {
@@ -1390,7 +1402,9 @@ int event_log_audit_prefix(event_log_t *log, bool (*should_stop)(void),
         uint32_t crc = 0;
         /* Reads only: the handle's descriptor is used for pread, never
          * written, and nothing here can truncate. */
-        if (!verify_record_at(&log->file, cursor, end, &scratch, &need, &crc)) {
+        enum el_verify_result result = verify_record_at(&log->file, cursor, end, &scratch, &need, &crc);
+        if (result == EL_VERIFY_IO_ERR) { verify_io_error(log->path, cursor); rc = -2; break; }
+        if (result != EL_VERIFY_OK) {
             fprintf(stderr,  // obs-ok:event-log-audit-failure
                     "[event_log] AUDIT FAILED: record at off=%llu inside the "
                     "receipt-vouched prefix [0,%llu) is damaged (%s); dropping "
@@ -1409,19 +1423,7 @@ int event_log_audit_prefix(event_log_t *log, bool (*should_stop)(void),
     free(scratch.buf);
     if (audited_bytes)
         *audited_bytes = cursor;
-    if (rc == 0 && cursor != end) {
-        fprintf(stderr,  // obs-ok:event-log-audit-failure
-                "[event_log] AUDIT FAILED: records end at %llu, receipt "
-                "claimed %llu (%s)\n", (unsigned long long)cursor,
-                (unsigned long long)end, log->path);
-        rc = -1;
-    }
-    if (rc < 0) {
-        atomic_store_explicit(&log->receipt_poisoned, true,
-                              memory_order_relaxed);
-        (void)receipt_remove(log->path);
-    }
-    return rc;
+    return audit_finish(log, rc, cursor, end);
 }
 
 #ifdef ZCL_TESTING

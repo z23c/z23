@@ -13,6 +13,7 @@
 #include "storage/consensus_db.h"
 
 #include "base/hex.h"
+#include "platform/private_file.h"
 #include "storage/anchor_kv.h"
 #include "storage/coins_kv.h"
 #include "storage/nullifier_kv.h"
@@ -158,21 +159,20 @@ static bool cdb_scan_failed(sqlite3 *db, const char *what, char *errbuf,
     return false;
 }
 
-/* Durable row count of `table`. A missing table (or a prepare error) yields 0
- * so a source that never created an optional kernel table compares equal to a
- * freshly schema-ensured, empty destination table. */
+/* Only confirmed absence of an optional table counts as zero. */
 static int64_t cdb_table_count(sqlite3 *db, const char *table)
 {
-    if (!cdb_table_exists(db, table))
-        return 0;
+    enum zcl_step present = cdb_table_presence(db, table);
+    if (present != ZCL_STEP_ROW)
+        return present == ZCL_STEP_DONE ? 0 : -1;
     char sql[96];
     /* `table` is only ever from the fixed KERNEL_TABLES list — no injection. */
     snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM %s", table);
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
-        return 0;
-    int64_t n = 0;
-    if (sqlite3_step(st) == SQLITE_ROW) // raw-sql-ok:progress-kv-kernel-store
+        return -1;
+    int64_t n = -1;
+    if (ar_step_checked(st, "consensus_db: kernel count", NULL) == ZCL_STEP_ROW)
         n = sqlite3_column_int64(st, 0);
     sqlite3_finalize(st);
     return n;
@@ -203,8 +203,14 @@ bool consensus_db_read_kernel_stats(sqlite3 *db,
         return false;
     }
 
-    for (size_t i = 0; i < CONSENSUS_DB_KERNEL_TABLE_COUNT; i++)
+    for (size_t i = 0; i < CONSENSUS_DB_KERNEL_TABLE_COUNT; i++) {
         out->table_rows[i] = cdb_table_count(db, KERNEL_TABLES[i]);
+        if (out->table_rows[i] < 0) {
+            cdb_set_err(errbuf, errcap, "consensus_db: %s count failed: %s",
+                        KERNEL_TABLES[i], sqlite3_errmsg(db));
+            return false;
+        }
+    }
 
     return true;
 }
@@ -307,7 +313,7 @@ static int64_t cdb_qualified_count(sqlite3 *db, const char *schema,
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK)
         return -1;
     int64_t n = -1;
-    if (sqlite3_step(st) == SQLITE_ROW) // raw-sql-ok:progress-kv-kernel-store
+    if (ar_step_checked(st, "consensus_db: qualified count", NULL) == ZCL_STEP_ROW)
         n = sqlite3_column_int64(st, 0);
     sqlite3_finalize(st);
     return n;
@@ -506,7 +512,7 @@ static bool cdb_verify_nonstay_counts(sqlite3 *db, char *errbuf, size_t errcap)
             continue;
         int64_t sc = cdb_qualified_count(db, "src", name);
         int64_t dc = cdb_qualified_count(db, "main", name);
-        if (sc != dc) {
+        if (sc < 0 || dc < 0 || sc != dc) {
             cdb_set_err(errbuf, errcap,
                         "consensus_db: %s row count mismatch src=%lld dst=%lld",
                         name, (long long)sc, (long long)dc);
@@ -557,16 +563,18 @@ static bool cdb_verify_extra_tables(sqlite3 *db, char *errbuf, size_t errcap)
     return ok;
 }
 
-static void cdb_unlink_family(const char *base)
+static bool cdb_unlink_family(const char *base)
 {
-    char p[1200];
-    (void)unlink(base);
-    snprintf(p, sizeof(p), "%s-wal", base);
-    (void)unlink(p);
-    snprintf(p, sizeof(p), "%s-shm", base);
-    (void)unlink(p);
-    snprintf(p, sizeof(p), "%s-journal", base);
-    (void)unlink(p);
+    static const char *const suffixes[] = {"", "-wal", "-shm", "-journal"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        char p[1200];
+        int n = snprintf(p, sizeof(p), "%s%s", base, suffixes[i]);
+        if (n < 0 || (size_t)n >= sizeof(p))
+            return false;
+        if (unlink(p) != 0 && errno != ENOENT)
+            return false;
+    }
+    return true;
 }
 
 enum cdb_source_probe { CDB_SRC_FAIL, CDB_SRC_READY, CDB_SRC_SKIP };
@@ -690,6 +698,14 @@ static bool cdb_migrate_fill(sqlite3 *dst, const char *ppath,
      *    AND every copied table's row count EQUAL the source. */
     if (ok)
         ok = cdb_migrate_verify(dst, src_stats, errbuf, errcap);
+    if (ok) {
+        char sql[256];
+        snprintf(sql, sizeof(sql), "INSERT OR REPLACE INTO progress_meta(key,value) "
+                 "VALUES('migrated_progress_coins_count',%lld)",
+                 (long long)src_stats->table_rows[0]);
+        ok = sqlite3_exec(dst, sql, NULL, NULL, NULL) == SQLITE_OK;
+        if (!ok) cdb_set_err(errbuf, errcap, "consensus_db: migration count write failed");
+    }
 
     (void)sqlite3_exec(dst, "DETACH DATABASE src", NULL, NULL, NULL);
     return ok;
@@ -700,7 +716,11 @@ static bool cdb_migrate_build_tmp(const char *tpath, const char *ppath,
                                   const struct consensus_db_kernel_stats *src_stats,
                                   char *errbuf, size_t errcap)
 {
-    cdb_unlink_family(tpath);
+    if (!cdb_unlink_family(tpath)) {
+        cdb_set_err(errbuf, errcap, "consensus_db: stale tmp cleanup failed: %s",
+                    strerror(errno));
+        return false;
+    }
     sqlite3 *dst = NULL;
     if (sqlite3_open_v2(tpath, &dst,
                         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE |
@@ -728,29 +748,50 @@ static bool cdb_migrate_build_tmp(const char *tpath, const char *ppath,
     return true;
 }
 
+static bool cdb_publish_flush(const char *cpath, const char *datadir,
+                               char *errbuf, size_t errcap)
+{
+    struct platform_private_file file;
+    platform_private_file_init(&file);
+    bool ok = platform_private_file_open_locked(cpath, &file) &&
+              platform_private_file_authority_flush(&file);
+    platform_private_file_close(&file);
+    if (ok)
+        ok = platform_private_parent_flush(datadir);
+    if (!ok)
+        cdb_set_err(errbuf, errcap, "consensus_db: publish sync failed: %s",
+                    strerror(errno));
+    return ok;
+}
+
+static bool cdb_migrate_paths(const char *datadir, char cpath[1024],
+                               char ppath[1024], char tpath[1040])
+{
+    int n = snprintf(cpath, 1024, "%s/%s", datadir,
+                     CONSENSUS_DB_FILENAME);
+    if (n <= 0 || n >= 1024)
+        LOG_FAIL("consensus_db", "migrate: consensus.db path too long");
+    n = snprintf(ppath, 1024, "%s/progress.kv", datadir);
+    if (n <= 0 || n >= 1024)
+        LOG_FAIL("consensus_db", "migrate: progress.kv path too long");
+    n = snprintf(tpath, 1040, "%s.tmp", cpath);
+    if (n <= 0 || n >= 1040)
+        LOG_FAIL("consensus_db", "migrate: tmp path too long");
+    return true;
+}
+
 bool consensus_db_migrate_from_progress(const char *datadir, char *errbuf,
                                         size_t errcap)
 {
     if (!datadir || !datadir[0])
         LOG_FAIL("consensus_db", "migrate: empty datadir");
-
-    char cpath[1024];
-    char ppath[1024];
-    char tpath[1040];
-    int n = snprintf(cpath, sizeof(cpath), "%s/%s", datadir,
-                     CONSENSUS_DB_FILENAME);
-    if (n <= 0 || (size_t)n >= sizeof(cpath))
-        LOG_FAIL("consensus_db", "migrate: consensus.db path too long");
-    n = snprintf(ppath, sizeof(ppath), "%s/progress.kv", datadir);
-    if (n <= 0 || (size_t)n >= sizeof(ppath))
-        LOG_FAIL("consensus_db", "migrate: progress.kv path too long");
-    n = snprintf(tpath, sizeof(tpath), "%s.tmp", cpath);
-    if (n <= 0 || (size_t)n >= sizeof(tpath))
-        LOG_FAIL("consensus_db", "migrate: tmp path too long");
+    char cpath[1024], ppath[1024], tpath[1040];
+    if (!cdb_migrate_paths(datadir, cpath, ppath, tpath))
+        return false;
 
     /* Idempotent: already migrated. */
     if (access(cpath, F_OK) == 0)
-        return true;
+        return cdb_publish_flush(cpath, datadir, errbuf, errcap);
 
     /* Fresh node: no progress.kv to migrate — boot creates consensus.db. */
     if (access(ppath, F_OK) != 0)
@@ -778,7 +819,7 @@ bool consensus_db_migrate_from_progress(const char *datadir, char *errbuf,
         cdb_unlink_family(tpath);
         return false;
     }
-    return true;
+    return cdb_publish_flush(cpath, datadir, errbuf, errcap);
 }
 
 /* Open progress.kv for the drop pass. On failure the handle is closed and the
@@ -804,6 +845,37 @@ static bool cdb_drop_open(const char *ppath, sqlite3 **pdb_out, char *errbuf,
     return true;
 }
 
+/* A present source coins table may be dropped only after a matching copy.
+ * Once drained, absence is a clean retry; a failed probe is never absence. */
+static bool cdb_migrated_count_match(sqlite3 *pdb, int64_t count)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(pdb, "SELECT value FROM cdb.progress_meta WHERE "
+            "key='migrated_progress_coins_count'", -1, &st, NULL) != SQLITE_OK)
+        return false;
+    enum zcl_step step = ar_step_checked(st, "consensus_db: migrated count", NULL);
+    bool ok = step == ZCL_STEP_DONE ||
+              (step == ZCL_STEP_ROW && sqlite3_column_type(st, 0) == SQLITE_INTEGER &&
+               sqlite3_column_int64(st, 0) == count);
+    sqlite3_finalize(st);
+    return ok;
+}
+
+static bool cdb_drop_coins_match(sqlite3 *pdb)
+{
+    int64_t dest = cdb_qualified_count(pdb, "cdb", "coins");
+    if (dest < 0)
+        return false;
+    enum zcl_step source = cdb_table_presence(pdb, "coins");
+    if (source == ZCL_STEP_DONE)
+        return true;
+    if (source != ZCL_STEP_ROW)
+        return false;
+    int64_t count = cdb_table_count(pdb, "coins");
+    return count >= 0 && (count == 0 || dest > 0) &&
+           cdb_migrated_count_match(pdb, count);
+}
+
 /* ATTACH consensus.db as `cdb` and prove it carries the kernel (coins). */
 static bool cdb_drop_attach_check(sqlite3 *pdb, const char *cpath, char *errbuf,
                                   size_t errcap)
@@ -818,9 +890,9 @@ static bool cdb_drop_attach_check(sqlite3 *pdb, const char *cpath, char *errbuf,
     if (err) { sqlite3_free(err); err = NULL; }
 
     /* consensus.db must carry the kernel (coins) — proof it is the authority. */
-    if (ok && cdb_qualified_count(pdb, "cdb", "coins") < 0) {
+    if (ok && !cdb_drop_coins_match(pdb)) {
         cdb_set_err(errbuf, errcap,
-                    "consensus_db: refusing drop — consensus.db has no coins");
+                    "consensus_db: refusing drop — consensus.db coins count unverified");
         ok = false;
     }
     return ok;
@@ -833,27 +905,29 @@ static bool cdb_drop_collect(sqlite3 *pdb, char (*names)[128], size_t cap,
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(
             pdb,
-            "SELECT name FROM main.sqlite_schema "
-            "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT s.name FROM main.sqlite_schema AS s "
+            "JOIN cdb.sqlite_schema AS d ON d.name=s.name AND d.type='table' "
+            "WHERE s.type='table' AND s.name NOT LIKE 'sqlite_%' ORDER BY s.name",
             -1, &st, NULL) != SQLITE_OK) {
         cdb_set_err(errbuf, errcap, "consensus_db: drop enumerate failed: %s",
                     sqlite3_errmsg(pdb));
         return false;
     }
-    while (sqlite3_step(st) == SQLITE_ROW && // raw-sql-ok:progress-kv-kernel-store
-           *ndrop < cap) {
+    enum zcl_step step;
+    while ((step = ar_step_checked(st, "consensus_db: drop enumerate", NULL)) == ZCL_STEP_ROW) {
+        if (*ndrop == cap) break;
         const unsigned char *nm = sqlite3_column_text(st, 0);
-        if (!nm) continue;
+        if (!nm || strlen((const char *)nm) >= sizeof(names[0])) break;
         char name[128];
         snprintf(name, sizeof(name), "%s", (const char *)nm);
         if (cdb_is_projection_stay(name))
             continue;                        /* Class C — keep */
-        if (cdb_qualified_count(pdb, "cdb", name) < 0)
-            continue;                        /* not migrated — keep */
         snprintf(names[*ndrop], sizeof(names[*ndrop]), "%s", name);
         (*ndrop)++;
     }
     sqlite3_finalize(st);
+    if (step != ZCL_STEP_DONE)
+        return cdb_scan_failed(pdb, "drop enumerate incomplete", errbuf, errcap);
     return true;
 }
 

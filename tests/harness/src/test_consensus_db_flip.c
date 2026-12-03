@@ -583,10 +583,98 @@ static int flip_check_downgrade_refusal(void)
     return failures;
 }
 
+static bool flip_marker_absent(sqlite3 *db)
+{
+    uint8_t value[4]; size_t size = 0; bool found = true;
+    return progress_meta_get(db, CONSENSUS_DB_SCHEMA_VERSION_KEY,
+                             value, sizeof(value), &size, &found) && !found;
+}
+
+/* More than the drop-name capacity must fail before any DROP or marker. */
+static bool flip_many_tables(sqlite3 *db)
+{
+    for (unsigned i = 0; i < 65; i++) {
+        char sql[80];
+        snprintf(sql, sizeof(sql), "CREATE TABLE extra_%u(value INTEGER)", i);
+        if (!flip_exec(db, sql)) return false;
+    }
+    return true;
+}
+
+static bool flip_build_many_source(const char *dir, const char *ppath, bool overflow)
+{
+    if (!flip_build_source(dir)) return false;
+    if (!overflow) return true;
+    sqlite3 *db = NULL;
+    bool ok = sqlite3_open(ppath, &db) == SQLITE_OK && flip_many_tables(db);
+    if (db) sqlite3_close(db);
+    return ok;
+}
+
+static bool flip_refuses_incomplete(bool overflow)
+{
+    char dir[256], ppath[300], cpath[300], err[256];
+    test_make_tmpdir(dir, sizeof(dir), "consensus_db_flip", overflow ? "overflow" : "empty_dst");
+    snprintf(ppath, sizeof(ppath), "%s/progress.kv", dir);
+    snprintf(cpath, sizeof(cpath), "%s/consensus.db", dir);
+    bool ok = flip_build_many_source(dir, ppath, overflow);
+    sqlite3 *db = NULL;
+    if (ok) ok = consensus_db_migrate_from_progress(dir, err, sizeof(err));
+    if (ok) ok = sqlite3_open(cpath, &db) == SQLITE_OK;
+    if (ok && !overflow) ok = flip_exec(db, "DELETE FROM coins");
+    if (ok) ok = !consensus_db_finalize_flip(dir, db, err, sizeof(err));
+    if (ok) ok = flip_marker_absent(db) && flip_count(ppath, "coins") == 3;
+    if (db) sqlite3_close(db);
+    test_cleanup_tmpdir(dir);
+    return ok;
+}
+
+static bool flip_deferred_retry(unsigned mode)
+{
+    char dir[256], cpath[300], ppath[300], err[256];
+    test_make_tmpdir(dir, sizeof(dir), "consensus_db_flip", "deferred");
+    snprintf(cpath, sizeof(cpath), "%s/consensus.db", dir);
+    snprintf(ppath, sizeof(ppath), "%s/progress.kv", dir);
+    sqlite3 *db = NULL;
+    bool ok = flip_build_source(dir) && consensus_db_migrate_from_progress(dir, err, sizeof(err));
+    if (ok) ok = sqlite3_open(cpath, &db) == SQLITE_OK;
+    if (ok) ok = flip_exec(db, "DELETE FROM coins WHERE txid=(SELECT min(txid) FROM coins)");
+    if (ok && mode == 1) ok = flip_exec(db,
+        "DELETE FROM progress_meta WHERE key='migrated_progress_coins_count'");
+    if (ok && mode == 2) ok = flip_exec(db,
+        "UPDATE progress_meta SET value=99 WHERE key='migrated_progress_coins_count'");
+    if (db) sqlite3_close(db);
+    if (ok) ok = consensus_db_drop_migrated_from_progress(dir, err, sizeof(err)) == (mode != 2);
+    if (ok) ok = flip_table_exists(ppath, "coins") == (mode == 2);
+    test_cleanup_tmpdir(dir);
+    return ok;
+}
+
+static bool flip_empty_kernel(void)
+{
+    char dir[256], ppath[300], err[256]; sqlite3 *db = NULL;
+    test_make_tmpdir(dir, sizeof(dir), "consensus_db_flip", "empty_kernel");
+    snprintf(ppath, sizeof(ppath), "%s/progress.kv", dir);
+    bool ok = sqlite3_open(ppath, &db) == SQLITE_OK && flip_ensure_source_schemas(db);
+    if (db) sqlite3_close(db);
+    if (ok) ok = consensus_db_migrate_from_progress(dir, err, sizeof(err));
+    if (ok) ok = consensus_db_drop_migrated_from_progress(dir, err, sizeof(err));
+    if (ok) ok = !flip_table_exists(ppath, "coins");
+    test_cleanup_tmpdir(dir);
+    return ok;
+}
+
 static int test_consensus_db_flip_platform_arm(void);
 static int test_consensus_db_flip_platform_arm(void)
 {
     int failures = 0;
+
+    CKF("empty destination refuses drop and marker", flip_refuses_incomplete(false));
+    CKF("deferred flip succeeds after live coin spend", flip_deferred_retry(0));
+    CKF("legacy deferred flip succeeds after live coin spend", flip_deferred_retry(1));
+    CKF("mismatching migrated source count refuses drop", flip_deferred_retry(2));
+    CKF("schema scan overflow refuses drop and marker", flip_refuses_incomplete(true));
+    CKF("matching empty kernels migrate and drop", flip_empty_kernel());
 
     failures += flip_check_fresh_noop();
     failures += flip_check_populated_split();
