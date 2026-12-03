@@ -6,8 +6,9 @@
  * commit. check_offer onward were moved out of native_dev_land_remote.c
  * (which keeps send and receive).
  *
- * check_offer (any machine, read-only) takes --bundle and --offer (absolute
- *          paths) and optional --repo (default: the checkout above the
+ * check_offer (any machine, read-only) takes --bundle and --offer (an absolute
+ *          manifest path or a structured v1 object) and optional --repo
+ *          (default: the checkout above the
  *          current directory). It queues nothing, fetches nothing and
  *          touches no worktree. Refusals: OFFER_BAD_MANIFEST (wrong schema,
  *          malformed commit, base or sha), OFFER_SHA_MISMATCH (the bundle's
@@ -323,16 +324,31 @@ static struct dlr_offer *dlr_offer_checked(const struct zcl_command_request *req
     struct dlr_offer *o;
     const char *bundle = zcl_dlr_str(req, "bundle");
     const char *offer = zcl_dlr_str(req, "offer");
+    const struct json_value *inline_offer = json_get(req ? req->input : NULL, "offer");
+    bool check = strcmp(leaf, DLR_CHECK_LEAF) == 0;
+    bool structured = check && inline_offer &&
+                      inline_offer->type == JSON_OBJ;
     bool ok;
-    if (!bundle || !offer) {
+    if (!bundle || (!offer && !structured)) {
         dlr_offer_fail(leaf, reply, "OFFER_BAD_ARGUMENT", "input",
-                       "bundle and offer must each name a file",
+                       check ? "bundle must name a file and offer must be a manifest path or object"
+                             : "bundle and offer must each name a file",
                        "input.bundle or input.offer missing");
         return NULL;
     }
     o = zcl_calloc(1, sizeof(*o), "dev_land_remote.offer");
     o->leaf = leaf;
-    ok = dlr_offer_read(offer, o, reply) && dlr_offer_root(req, o, reply);
+    if (structured) {
+        ok = json_write(inline_offer, NULL, 0) < DLR_OFFER_MAX &&
+             dlr_offer_fields(inline_offer, o);
+        if (!ok)
+            dlr_offer_fail(leaf, reply, "OFFER_BAD_MANIFEST", "manifest",
+                           "offer must be a bounded zcl.dev_land_offer.v1 object with valid commit, base, bundle_sha256 and lane",
+                           "input.offer");
+    } else {
+        ok = dlr_offer_read(offer, o, reply);
+    }
+    ok = ok && dlr_offer_root(req, o, reply);
     if (!ok || !dlr_offer_run(o, bundle, reply)) {
         free(o);
         return NULL;

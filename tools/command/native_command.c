@@ -513,6 +513,19 @@ static bool schema_string_shape(struct json_value *shape, size_t min_bytes, size
            json_push_kv_int(shape, "max_bytes", (int64_t)max_bytes);
 }
 
+static bool schema_also_string(struct json_value *shape,
+                                const struct zcl_command_input_descriptor *d)
+{
+    if (!d->allows_string) return true;
+    struct json_value item;
+    json_init(&item);
+    json_set_object(&item);
+    bool ok = schema_string_shape(&item, 1, d->max_bytes) &&
+              json_push_kv(shape, "also_accepts", &item);
+    json_free(&item);
+    return ok;
+}
+
 static bool schema_array_shape(struct json_value *shape,
                                 const struct zcl_command_input_descriptor *d)
 {
@@ -526,14 +539,7 @@ static bool schema_array_shape(struct json_value *shape,
                          : schema_string_shape(&item, d->allows_empty_items ? 0 : 1, d->item_max_bytes)) &&
         json_push_kv(shape, "items", &item);
     json_free(&item);
-    if (!ok || !d->allows_string)
-        return ok;
-    json_init(&item);
-    json_set_object(&item);
-    ok = schema_string_shape(&item, 1, d->max_bytes) &&
-         json_push_kv(shape, "also_accepts", &item);
-    json_free(&item);
-    return ok;
+    return ok && schema_also_string(shape, d);
 }
 
 static bool schema_integer_shape(struct json_value *shape,
@@ -561,7 +567,7 @@ static bool schema_known_shape(struct json_value *shape,
     case JSON_BOOL:
         return json_push_kv_str(shape, "type", "boolean");
     case JSON_OBJ:
-        return json_push_kv_str(shape, "type", "object");
+        return json_push_kv_str(shape, "type", "object") && schema_also_string(shape, d);
     case JSON_ARR:
         return schema_array_shape(shape, d);
     case JSON_STR:

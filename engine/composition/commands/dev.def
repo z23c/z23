@@ -2907,7 +2907,8 @@ ZCL_COMMAND_DEV_COMMAND(
 ZCL_COMMAND_DEV_COMMAND(
     "dev.land.check_offer", "dev.land", "",
     "Check a sent bundle against its offer, read-only",
-    "Reads <bundle_out>.offer.json and checks the bundle, queueing and "
+    "Accepts offer as a manifest file path or a structured zcl.dev_land_offer.v1 "
+    "object (schema, commit, base, bundle_sha256, lane), and checks the bundle, queueing and "
     "touching nothing: OFFER_BAD_MANIFEST (schema, commit, base or sha), "
     "OFFER_SHA_MISMATCH, OFFER_BAD_BUNDLE (git bundle verify in repo, "
     "default the checkout above the cwd), OFFER_HEAD_MISMATCH (one head, "

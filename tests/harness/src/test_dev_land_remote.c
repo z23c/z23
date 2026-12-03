@@ -1171,6 +1171,79 @@ static bool dlt_manifest(const char *path, const char *schema,
     return dlt_write(path, body, 0644);
 }
 
+static void dlt_check_inline(struct dlt_call *c, const char *cwd,
+                             const char *bundle, const char *body,
+                             const char *leaf)
+{
+    struct json_value offer;
+    json_init(&offer);
+    (void)json_read(&offer, body, strlen(body));
+    dlt_begin(c, leaf);
+    (void)json_push_kv_str(&c->input, "bundle", bundle);
+    (void)json_push_kv(&c->input, "offer", &offer);
+    json_free(&offer);
+    dlt_cd(cwd);
+    zcl_native_handle_dev_land_remote(&c->request, &c->reply);
+}
+
+static int dlt_inline_offer_cases(const struct dlt_rig *r, const char *bundle,
+                                  const char *tip, const char *sha)
+{
+    int failures = 0;
+    struct dlt_call c;
+    struct { const char *schema, *commit, *base, *sha, *lane, *code; } cases[] = {
+        { "zcl.dev_land_offer.v1", tip, r->base_sha, sha, "mac", NULL },
+        { "zcl.other.v1", tip, r->base_sha, sha, "mac", "OFFER_BAD_MANIFEST" },
+        { "zcl.dev_land_offer.v1", "xyz", r->base_sha, sha, "mac", "OFFER_BAD_MANIFEST" },
+        { "zcl.dev_land_offer.v1", tip, r->base_sha, sha, "../mac", "OFFER_BAD_MANIFEST" },
+        { "zcl.dev_land_offer.v1", tip, r->base_sha,
+          "0000000000000000000000000000000000000000000000000000000000000000",
+          "mac", "OFFER_SHA_MISMATCH" },
+        { "zcl.dev_land_offer.v1", r->base_sha, r->base_sha, sha, "mac", "OFFER_HEAD_MISMATCH" },
+        { "zcl.dev_land_offer.v1", tip, tip, sha, "mac", "OFFER_BASE_MISMATCH" }
+    };
+    TEST("land.check_offer: structured manifests preserve all identity checks") {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+            char body[600];
+            (void)snprintf(body, sizeof(body),
+                "{\"schema\":\"%s\",\"commit\":\"%s\",\"base\":\"%s\","
+                "\"bundle_sha256\":\"%s\",\"lane\":\"%s\"}",
+                cases[i].schema, cases[i].commit, cases[i].base, cases[i].sha, cases[i].lane);
+            dlt_check_inline(&c, r->queue, bundle, body, "dev.land.check_offer");
+            bool accepted = c.reply.status == ZCL_COMMAND_STATUS_PASSED;
+            bool matches = cases[i].code ? dlt_refused(&c, cases[i].code) : accepted;
+            if (accepted) matches = matches &&
+                !strcmp(json_get_str(json_get(&c.reply.data, "commit")), tip) &&
+                !strcmp(json_get_str(json_get(&c.reply.data, "base")), r->base_sha) &&
+                !strcmp(json_get_str(json_get(&c.reply.data, "bundle_sha256")), sha);
+            dlt_end(&c);
+            ASSERT(matches);
+        }
+        char oversized[4600], padding[4096];
+        memset(padding, 'x', sizeof(padding) - 1);
+        padding[sizeof(padding) - 1] = 0;
+        (void)snprintf(oversized, sizeof(oversized),
+            "{\"schema\":\"zcl.dev_land_offer.v1\",\"commit\":\"%s\",\"base\":\"%s\","
+            "\"bundle_sha256\":\"%s\",\"lane\":\"mac\",\"extra\":\"%s\"}",
+            tip, r->base_sha, sha, padding);
+        dlt_check_inline(&c, r->queue, bundle, oversized, "dev.land.check_offer");
+        bool bounded = dlt_refused(&c, "OFFER_BAD_MANIFEST");
+        dlt_end(&c);
+        ASSERT(bounded);
+        dlt_check_inline(&c, r->queue, bundle, "{}", "dev.land.check_offer");
+        bool malformed = dlt_refused(&c, "OFFER_BAD_MANIFEST");
+        dlt_end(&c);
+        ASSERT(malformed);
+        dlt_check_inline(&c, r->queue, bundle, "{}", "dev.land.attest_offer");
+        bool file_only = dlt_refused(&c, "OFFER_BAD_ARGUMENT");
+        dlt_end(&c);
+        ASSERT(file_only);
+        PASS();
+    }
+_test_next:
+    return failures;
+}
+
 /* Copies src to dst with the last byte flipped. */
 static bool dlt_flip(const char *src, const char *dst)
 {
@@ -1281,6 +1354,8 @@ static int dlt_offer_cases(void)
         dlt_end(&c);
         PASS();
     }
+
+    failures += dlt_inline_offer_cases(&r, b, tip, bsha);
 
     TEST("land.check_offer: one flipped bundle byte refuses OFFER_SHA_MISMATCH") {
         ASSERT(dlt_flip(b, bad));

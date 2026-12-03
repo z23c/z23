@@ -50,6 +50,12 @@
 bool command_registry_leaf_special_descriptor(const struct zcl_command_spec *spec,
     const char *key, struct zcl_command_input_descriptor *out)
 {
+    if (!strcmp(spec->path, "dev.land.check_offer") && !strcmp(key, "offer")) {
+        out->type = JSON_OBJ;
+        out->allows_string = true;
+        out->max_bytes = zcl_command_registry_input_str_max(key);
+        return true;
+    }
     if ((!strcmp(spec->path, "fleet.steer.evidence") && !strcmp(key, "owner_receipt")) ||
         (!strcmp(spec->path, "discover.validate") && !strcmp(key, "example"))) {
         out->type = JSON_OBJ; return true;

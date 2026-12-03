@@ -1657,6 +1657,57 @@ static int t_execute_json_valid_call(void)
     return failures;
 }
 
+static int t_land_offer_input(void)
+{
+    int failures = 0;
+    const char *path = "dev.land.check_offer";
+    const struct zcl_command_spec *spec = zcl_command_registry_find(zcl_command_catalog(), path, NULL);
+    struct zcl_command_input_descriptor d;
+    CIB_CHECK("check_offer exposes object and legacy path shapes",
+        spec && zcl_command_registry_input_descriptor(spec, "offer", &d) &&
+        d.type == JSON_OBJ && d.allows_string && d.max_bytes > 0);
+    CIB_CHECK("check_offer accepts structured and file inputs",
+        cib_json_shape(path, "{\"offer\":{}}") &&
+        cib_json_shape(path, "{\"offer\":\"/not-used/offer.json\"}"));
+    CIB_CHECK("check_offer refuses unrelated types",
+        !cib_json_shape(path, "{\"offer\":42}") &&
+        !cib_json_shape(path, "{\"offer\":[]}") &&
+        !cib_json_shape(path, "{\"offer\":null}"));
+    CIB_CHECK("attest_offer remains file-only",
+        !cib_json_shape("dev.land.attest_offer", "{\"offer\":{}}") &&
+        cib_json_shape("dev.land.attest_offer", "{\"offer\":\"/not-used/offer.json\"}"));
+    return failures;
+}
+
+static int t_land_offer_dispatch(void)
+{
+    int failures = 0;
+    const char *path = "dev.land.check_offer";
+    const struct zcl_command_spec *spec = zcl_command_registry_find(zcl_command_catalog(), path, NULL);
+    struct json_value input, envelope;
+    json_init(&input); json_init(&envelope);
+    bool ready = json_read(&input, "{\"bundle\":\"/unused.bundle\",\"offer\":{}}", 38);
+    struct zcl_command_context ctx = { .registry = zcl_command_catalog(),
+        .granted_capabilities = ~(uint64_t)0, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER,
+        .dev_build = true };
+    enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_INTERNAL;
+    char out[8192];
+    /* The public test catalog leaves dev-only handlers unbound. Recreate the
+     * developer binary's binding while retaining the real transport contract. */
+    struct zcl_command_spec bound = {0};
+    if (spec) { bound = *spec; bound.handler = zcl_native_handle_dev_land_remote; }
+    size_t n = ready && spec ? zcl_command_registry_execute_json(zcl_command_catalog(),
+        &bound, &ctx, &input, false, path, "normal", 0, 0, NULL, out, sizeof(out), &exit_code) : 0;
+    bool parsed = n && json_read(&envelope, out, n);
+    const char *code = json_get_str(json_get(json_get(&envelope, "error"), "code"));
+    if (!code || strcmp(code, "OFFER_BAD_MANIFEST"))
+        printf("  check_offer dispatch diagnostic: %.*s\n", (int)n, out);
+    CIB_CHECK("normal dispatch reaches manifest validation without file or git access",
+        parsed && code && !strcmp(code, "OFFER_BAD_MANIFEST"));
+    json_free(&envelope); json_free(&input);
+    return failures;
+}
+
 static int t_execute_json_validates_input(void)
 {
     int failures = 0;
@@ -2571,6 +2622,8 @@ int test_command_input_bounds(void)
     failures += t_offline_compare_limit_descriptor();
     failures += t_offline_compare_limit_isolation();
     failures += t_land_forecast_width_dispatch();
+    failures += t_land_offer_input();
+    failures += t_land_offer_dispatch();
     failures += t_execute_json_validates_input();
     printf("=== command_input_bounds complete: %d failure(s) ===\n", failures);
     return failures;

@@ -1403,6 +1403,13 @@ static bool cr_descriptor_integer_ok(const struct json_value *value,
            cr_int_range(value, d->minimum, d->maximum);
 }
 
+static bool cr_descriptor_object_ok(const struct json_value *value,
+                                     const struct zcl_command_input_descriptor *d)
+{
+    return value->type == JSON_OBJ ||
+           (d->allows_string && cr_nonempty_str(value, d->max_bytes));
+}
+
 static bool cr_descriptor_value_ok(const char *key,
                                     const struct json_value *value,
                                     const struct zcl_command_input_descriptor *d)
@@ -1418,7 +1425,8 @@ static bool cr_descriptor_value_ok(const char *key,
         return cr_descriptor_integer_ok(value, d);
     if (d->type == JSON_BOOL)
         return value->type == JSON_BOOL;
-    if (d->type == JSON_OBJ) return value->type == JSON_OBJ;
+    if (d->type == JSON_OBJ)
+        return cr_descriptor_object_ok(value, d);
     if (d->type == JSON_ARR)
         return cr_descriptor_array_ok(value, d);
     return cr_default_string(key, value);
