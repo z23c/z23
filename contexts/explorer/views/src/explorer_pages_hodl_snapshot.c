@@ -216,6 +216,33 @@ void hodl_view_snapshot_base(struct hodl_wave_snapshot *out, int64_t tip)
     snprintf(out->status, sizeof(out->status), "ok");
 }
 
+static bool hodl_view_decimal(char **cursor, const char *prefix,
+                              const char *suffix, int64_t *out)
+{
+    char *p = *cursor;
+    if (!p || strncmp(p, prefix, strlen(prefix)) != 0)
+        return false;
+    p += strlen(prefix);
+    if (*p < '0' || *p > '9')
+        return false;
+    errno = 0;
+    char *end = NULL;
+    long long value = strtoll(p, &end, 10);
+    if (errno == ERANGE || value > INT64_MAX ||
+        strncmp(end, suffix, strlen(suffix)) != 0)
+        return false;
+    if (!*suffix && *end)
+        return false;
+    *out = (int64_t)value;
+    *cursor = end + strlen(suffix);
+    return true;
+}
+
+static bool hodl_view_line_field(char *line, const char *prefix, int64_t *out)
+{
+    return hodl_view_decimal(&line, prefix, "", out);
+}
+
 static bool hodl_view_disk_cache_parse_identity(
     char **cursor,
     int64_t *cached_tip,
@@ -229,8 +256,7 @@ static bool hodl_view_disk_cache_parse_identity(
         return false;
     line = hodl_view_next_line(cursor);
     bool height_ok = line != NULL &&
-        sscanf(line, "tip_height=%" SCNd64, cached_tip) == 1 &&
-        *cached_tip >= 0;
+        hodl_view_line_field(line, "tip_height=", cached_tip);
 
     if (!height_ok)
         return false;
@@ -250,28 +276,28 @@ static bool hodl_view_disk_cache_parse_summary(
 {
     char *line = hodl_view_next_line(cursor);
     bool ok = line != NULL &&
-        sscanf(line, "total_value=%" SCNd64, total_value) == 1;
+        hodl_view_line_field(line, "total_value=", total_value);
 
     if (!ok)
         return false;
     line = hodl_view_next_line(cursor);
     ok = line != NULL &&
-        sscanf(line, "total_count=%" SCNd64, total_count) == 1;
+        hodl_view_line_field(line, "total_count=", total_count);
     if (!ok)
         return false;
     line = hodl_view_next_line(cursor);
     ok = line != NULL &&
-        sscanf(line, "skipped_rows=%" SCNd64, skipped_rows) == 1;
+        hodl_view_line_field(line, "skipped_rows=", skipped_rows);
     if (!ok)
         return false;
     line = hodl_view_next_line(cursor);
     ok = line != NULL &&
-        sscanf(line, "older_than_1y_value=%" SCNd64, older_value) == 1;
+        hodl_view_line_field(line, "older_than_1y_value=", older_value);
     if (!ok)
         return false;
     line = hodl_view_next_line(cursor);
     return line != NULL &&
-        sscanf(line, "older_than_1y_count=%" SCNd64, older_count) == 1;
+        hodl_view_line_field(line, "older_than_1y_count=", older_count);
 }
 
 static bool hodl_view_disk_cache_parse_bucket(
@@ -280,13 +306,14 @@ static bool hodl_view_disk_cache_parse_bucket(
     int64_t *value,
     int64_t *count)
 {
-    int idx = -1;
+    int64_t idx = -1;
     char *line = hodl_view_next_line(cursor);
 
     return line != NULL &&
-        sscanf(line, "bucket %d value=%" SCNd64 " count=%" SCNd64,
-               &idx, value, count) == 3 &&
-        idx == expected && *value >= 0 && *count >= 0;
+        hodl_view_decimal(&line, "bucket ", " value=", &idx) &&
+        idx == expected &&
+        hodl_view_decimal(&line, "", " count=", value) &&
+        hodl_view_decimal(&line, "", "", count);
 }
 
 static bool hodl_view_disk_cache_parse_buckets(

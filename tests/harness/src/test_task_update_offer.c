@@ -24,6 +24,36 @@
     if (!ok) ++failures; \
 } while (0)
 
+bool task_update_child_record_for_test(const char *record);
+bool task_update_preview_reply_for_test(const char *reply);
+bool task_update_view_row_for_test(const char *row, uint64_t expected);
+
+static int offer_numeric_records(void)
+{
+    int failures = 0;
+    const char *bad_children[] = { "-1 1", "+1 1", " 1 1", "2147483648 1",
+        "18446744073709551616 1", "1 -1", "1 18446744073709551616",
+        "1 1 junk", "1  1", "1 1\nextra", "0 1", "1 0" };
+    OFFER_CHECK("child PID and token boundaries", task_update_child_record_for_test("2147483647 18446744073709551615\n"));
+    for (size_t i = 0; i < sizeof(bad_children) / sizeof(bad_children[0]); ++i)
+        OFFER_CHECK("malformed child record refused", !task_update_child_record_for_test(bad_children[i]));
+    const char *bad_replies[] = { "app-preview-ok -1 1 test-nonce 0 1",
+        "app-preview-ok 2147483648 1 test-nonce 0 1",
+        "app-preview-ok 1 9223372036854775808 test-nonce 0 1",
+        "app-preview-ok 1 1 test-nonce -1 1",
+        "app-preview-ok 1 1 test-nonce 9223372036854775808 1",
+        "app-preview-ok 1 1 test-nonce 0 18446744073709551616",
+        "app-preview-ok 1 1 test-nonce 0 1 junk",
+        "app-preview-ok 1 1 wrong-nonce 0 1" };
+    OFFER_CHECK("preview boundaries", task_update_preview_reply_for_test("app-preview-ok 2147483647 9223372036854775807 test-nonce 0 10000000\n"));
+    for (size_t i = 0; i < sizeof(bad_replies) / sizeof(bad_replies[0]); ++i)
+        OFFER_CHECK("malformed preview refused", !task_update_preview_reply_for_test(bad_replies[i]));
+    OFFER_CHECK("maximum task identity", task_update_view_row_for_test("18446744073709551615 title\n", UINT64_MAX));
+    OFFER_CHECK("overflow task identity refused", !task_update_view_row_for_test("18446744073709551616 title\n", 0));
+    OFFER_CHECK("signed task identity refused", !task_update_view_row_for_test("-1 title\n", UINT64_MAX));
+    return failures;
+}
+
 static int offer_refuse_commit(void *context) { (void)context; return 1; }
 
 static int offer_panel_reopen(const char *directory, struct package_resident_store *store,
@@ -266,7 +296,7 @@ static int offer_restart_checks(const char *directory, char *path, size_t path_s
 
 int test_task_update_offer(void)
 {
-    int failures = 0;
+    int failures = offer_numeric_records();
     /* The resident-store gate rejects group-writable checkout ancestors.
      * Use an isolated owner-private child of the system temp directory, as
      * the resident fixtures do; the store still validates all ancestors. */

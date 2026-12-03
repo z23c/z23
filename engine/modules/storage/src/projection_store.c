@@ -34,10 +34,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -174,6 +176,64 @@ static bool projection_receipt_path(char *out, size_t out_n,
     return n > 0 && (size_t)n < out_n;
 }
 
+/* Validate the range before scanf: its integer conversions cannot report
+ * overflow, and unsigned conversions also accept negative spellings. */
+static bool projection_receipt_number(const char **cursor, bool signed_value,
+                                      unsigned long long maximum)
+{
+    const char *start = *cursor;
+    const char *digits = start;
+    if (signed_value && *digits == '-')
+        digits++;
+    if (*digits < '0' || *digits > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    if (signed_value)
+        (void)strtoll(start, &end, 10);
+    else if (strtoull(start, &end, 10) > maximum)
+        return false;
+    if (errno == ERANGE || *end != '\n')
+        return false;
+    *cursor = end + 1;
+    return true;
+}
+
+static bool projection_receipt_digest_syntax(const char *cursor,
+                                            const char *end)
+{
+    static const char key[] = "content_sha3=";
+    if (strncmp(cursor, key, sizeof(key) - 1) != 0)
+        return false;
+    cursor += sizeof(key) - 1;
+    if (strspn(cursor, "0123456789abcdef") != 64)
+        return false;
+    return cursor[64] == '\n' && cursor + 65 == end;
+}
+
+static bool projection_receipt_syntax(const char *text, size_t length)
+{
+    static const char prefix[] =
+        "magic=" PROJECTION_CLEAN_RECEIPT_MAGIC "\n"
+        "version=" PROJECTION_STRINGIFY(PROJECTION_CLEAN_RECEIPT_VERSION) "\n";
+    static const char *const keys[] = {
+        "dev=", "ino=", "size=", "mtime_sec=", "mtime_nsec=",
+        "ctime_sec=", "ctime_nsec=", "change_counter=", "version_valid_for="};
+    if (strncmp(text, prefix, sizeof(prefix) - 1) != 0)
+        return false;
+    const char *cursor = text + sizeof(prefix) - 1;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        size_t key_length = strlen(keys[i]);
+        if (strncmp(cursor, keys[i], key_length) != 0)
+            return false;
+        cursor += key_length;
+        if (!projection_receipt_number(&cursor, i >= 2 && i <= 6,
+                                       i >= 7 ? UINT_MAX : ULLONG_MAX))
+            return false;
+    }
+    return projection_receipt_digest_syntax(cursor, text + length);
+}
+
 /* A receipt is single-use and binds the full post-close file content. File
  * timestamps can coincide across rapid writes, so metadata alone cannot
  * qualify a clean reopen. The digest covers every page. A non-empty WAL is
@@ -194,10 +254,11 @@ static bool projection_clean_receipt_consume(const char *path)
     if (!eof || nr == 0 || nr >= sizeof(buf) - 1)
         return false;
     buf[nr] = '\0';
+    if (!projection_receipt_syntax(buf, nr))
+        return false;
 
     struct projection_file_identity want;
     memset(&want, 0, sizeof(want));
-    int consumed = 0;
     int fields = sscanf(
         buf,
         "magic=" PROJECTION_CLEAN_RECEIPT_MAGIC "\n"
@@ -205,13 +266,12 @@ static bool projection_clean_receipt_consume(const char *path)
         "dev=%llu\nino=%llu\nsize=%lld\n"
         "mtime_sec=%lld\nmtime_nsec=%lld\n"
         "ctime_sec=%lld\nctime_nsec=%lld\n"
-        "change_counter=%u\nversion_valid_for=%u\ncontent_sha3=%64[0-9a-f]\n%n",
+        "change_counter=%u\nversion_valid_for=%u\ncontent_sha3=%64[0-9a-f]\n",
         &want.dev, &want.ino, &want.size,
         &want.mtime_sec, &want.mtime_nsec,
         &want.ctime_sec, &want.ctime_nsec,
-        &want.change_counter, &want.version_valid_for, want.content_sha3, &consumed);
-    if (fields != 10 || strlen(want.content_sha3) != 64 ||
-        consumed <= 0 || (size_t)consumed != nr)
+        &want.change_counter, &want.version_valid_for, want.content_sha3);
+    if (fields != 10)
         return false;
 
     struct projection_file_identity have;

@@ -1054,6 +1054,82 @@ static void ex_case_12_check(struct ex_hodl_cache_fx *fx)
                     "verified cached transparent UTXO set") != NULL;
 }
 
+static bool ex_hodl_replace_field(const char *path, const char *text,
+                                  const char *field, const char *replacement)
+{
+    const char *start = strstr(text, field);
+    if (!start)
+        return false;
+    const char *end = strchr(start, '\n');
+    if (!end)
+        return false;
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+        return false;
+    bool ok = fprintf(fp, "%.*s%s\n%s", (int)(start - text), text,
+                      replacement, end + 1) > 0;
+    return fclose(fp) == 0 && ok;
+}
+
+static bool ex_hodl_cache_text(const char *path, char text[4096], size_t *n)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        return false;
+    *n = fread(text, 1, 4095, fp);
+    bool ok = !ferror(fp);
+    fclose(fp);
+    text[*n] = '\0';
+    return ok;
+}
+
+static bool ex_hodl_cache_restore(const char *path, const char *text, size_t n)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+        return false;
+    bool ok = fwrite(text, 1, n, fp) == n;
+    return fclose(fp) == 0 && ok;
+}
+
+static bool ex_hodl_reject_numbers(struct ex_hodl_cache_fx *fx)
+{
+    static const struct { const char *field, *replacement; } cases[] = {
+        { "tip_height=", "tip_height=10junk" },
+        { "tip_height=", "tip_height=9223372036854775808" },
+        { "tip_height=", "tip_height=+10" },
+        { "tip_height=", "tip_height= 10" },
+        { "total_value=", "total_value=-1" },
+        { "total_count=", "total_count=1junk" },
+        { "skipped_rows=", "skipped_rows=-1" },
+        { "older_than_1y_value=", "older_than_1y_value=9223372036854775808" },
+        { "older_than_1y_count=", "older_than_1y_count=-1" },
+        { "bucket 0 ", "bucket 4294967296 value=0 count=0" },
+        { "bucket 0 ", "bucket 0 value=9223372036854775808 count=0" },
+        { "bucket 0 ", "bucket 0 value=0 count=0junk" },
+        { "bucket 0 ", "bucket  0 value=0 count=0" },
+    };
+    char text[4096], hash[HODL_VIEW_CACHE_HASH_MAX];
+    size_t n = 0;
+    if (!ex_hodl_cache_text(fx->cachepath, text, &n))
+        return false;
+    sqlite3 *db = NULL;
+    struct hodl_wave_snapshot snapshot;
+    bool ok = sqlite3_open(fx->dbpath, &db) == SQLITE_OK &&
+        hodl_view_disk_cache_load_verified(fx->dbdir, db, 10,
+                                                  &snapshot, hash, NULL);
+    for (size_t i = 0; ok && i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        ok = ex_hodl_replace_field(fx->cachepath, text, cases[i].field,
+                                   cases[i].replacement) &&
+             !hodl_view_disk_cache_load_verified(fx->dbdir, db, 10,
+                                                  &snapshot, hash, NULL);
+    }
+    if (db)
+        sqlite3_close(db);
+    /* Restore the valid cache for the existing cache identity checks. */
+    return ex_hodl_cache_restore(fx->cachepath, text, n) && ok;
+}
+
 static int ex_case_12(void)
 {
     int failures = 0;
@@ -1074,6 +1150,7 @@ static int ex_case_12(void)
 
         ex_case_12_seed(&fx);
         ex_case_12_view1(&fx);
+        fx.ok = ex_hodl_reject_numbers(&fx) && fx.ok;
         ex_case_12_view2(&fx);
         ex_case_12_view3(&fx);
         ex_case_12_view4(&fx);

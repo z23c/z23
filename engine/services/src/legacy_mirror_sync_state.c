@@ -23,6 +23,9 @@
 #include "util/log_macros.h"
 #include "validation/mirror_consensus.h"
 
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -90,10 +93,20 @@ static bool lms_hash_disagreement_recovered(
 
 static int lms_rpc_error_code(const char *err)
 {
-    int code = 0;
-    if (err && sscanf(err, "rpc error %d", &code) == 1)
-        return code;
-    return 0;
+    if (!err || strncmp(err, "rpc error ", 10) != 0)
+        return 0;
+    const char *p = err + 10;
+    const char *digits = *p == '-' ? p + 1 : p;
+    if (*digits < '0' || *digits > '9')
+        return 0;
+    errno = 0;
+    char *end = NULL;
+    long code = strtol(p, &end, 10);
+    if (errno == ERANGE || code < INT_MIN || code > INT_MAX)
+        return 0;
+    if (*end != '\0' && *end != ' ' && *end != ':')
+        return 0;
+    return (int)code;
 }
 
 static bool lms_error_implies_transport_reachable(const char *err)

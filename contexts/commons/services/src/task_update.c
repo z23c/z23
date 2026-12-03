@@ -195,6 +195,33 @@ static struct zcl_result tu_inputs(struct task_update_job *job)
     return tu_write(job->scratch, "view", NULL, 0);
 }
 
+static bool tu_number(const char **cursor, uint64_t limit, uint64_t *value)
+{
+    const char *start = *cursor;
+    if (*start < '0' || *start > '9') return false;
+    const char *digits_end = start;
+    while (*digits_end >= '0' && *digits_end <= '9') ++digits_end;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long parsed = strtoull(start, &end, 10);
+    if (errno == ERANGE || end != digits_end || parsed > limit) return false;
+    *cursor = end;
+    *value = (uint64_t)parsed;
+    return true;
+}
+
+static bool tu_record_end(const char *cursor)
+{
+    return *cursor == '\0' || (*cursor == '\n' && cursor[1] == '\0');
+}
+
+static bool tu_view_row(const char *line, const char *end, uint64_t expected)
+{
+    uint64_t id = 0;
+    return tu_number(&line, UINT64_MAX, &id) && id == expected &&
+        *line == ' ' && line + 1 < end;
+}
+
 static struct zcl_result tu_view(struct task_update_job *job)
 {
     size_t size = 0;
@@ -206,10 +233,7 @@ static struct zcl_result tu_view(struct task_update_job *job)
     const char *line = job->view;
     for (uint32_t i = 0; i < job->checkpoint.document.state.count; ++i) {
         const char *end = strchr(line, '\n');
-        unsigned long long id = 0;
-        int consumed = 0;
-        if (!end || sscanf(line, "%llu %n", &id, &consumed) != 1 || consumed <= 0 ||
-            line + consumed >= end || id != job->checkpoint.document.state.tasks[i].id)
+        if (!end || !tu_view_row(line, end, job->checkpoint.document.state.tasks[i].id))
             return ZCL_ERR(-1, "Preview task rows do not match current task identities.");
         line = end + 1;
     }
@@ -237,6 +261,15 @@ static struct zcl_result tu_compatible(struct task_update_job *job)
 /* This supervisor-owned record is published before candidate release. A dead
  * helper cannot strand a live leaf merely by losing its process group. Never
  * signal a recycled PID whose kernel birth token differs. */
+static bool tu_child_record(const unsigned char *record, size_t length,
+    uint64_t *pid, uint64_t *token)
+{
+    const char *cursor = (const char *)record;
+    return strlen(cursor) == length &&
+        tu_number(&cursor, INT32_MAX, pid) && *pid && *cursor++ == ' ' &&
+        tu_number(&cursor, UINT64_MAX, token) && *token && tu_record_end(cursor);
+}
+
 static struct zcl_result tu_stop_orphan(struct task_update_job *job)
 {
     unsigned char record[128];
@@ -249,10 +282,8 @@ static struct zcl_result tu_stop_orphan(struct task_update_job *job)
         if (lstat(path, &st) != 0 && errno == ENOENT) return ZCL_OK;
         return ZCL_ERR(-1, "Preview cleanup could not read the supervisor identity.");
     }
-    unsigned long long pid = 0, token = 0;
-    char extra;
-    if (sscanf((const char *)record, "%llu %llu %c", &pid, &token, &extra) != 2 ||
-        !pid || pid > INT32_MAX || !token)
+    uint64_t pid = 0, token = 0;
+    if (!tu_child_record(record, length, &pid, &token))
         return ZCL_ERR(-1, "Preview supervisor record is invalid; execution was refused.");
     uint64_t actual = 0;
     if (os_proc_pid_liveness(pid) == OS_PROC_LIVENESS_DEAD) return ZCL_OK;
@@ -262,6 +293,54 @@ static struct zcl_result tu_stop_orphan(struct task_update_job *job)
     if (kill((pid_t)pid, SIGKILL) != 0 && errno != ESRCH)
         return ZCL_ERR(-1, "Preview cleanup could not stop the interrupted child.");
     return ZCL_OK;
+}
+
+static bool tu_preview_times(struct task_update_job *job, const char *cursor,
+    uint64_t token)
+{
+    uint64_t entered = 0, confined = 0;
+    if (*cursor++ != ' ' || !tu_number(&cursor, INT64_MAX, &entered) || *cursor++ != ' ' ||
+        !tu_number(&cursor, UINT64_C(10000000), &confined) || !tu_record_end(cursor))
+        return false;
+    if ((int64_t)entered < job->step_started_us || (int64_t)entered > platform_time_monotonic_us())
+        return false;
+    job->token = token;
+    job->helper_startup_us = (int64_t)entered - job->step_started_us;
+    job->confined_us = (int64_t)confined;
+    return true;
+}
+
+static bool tu_preview_reply(struct task_update_job *job, const char *reply)
+{
+    const char prefix[] = "app-preview-ok ";
+    if (strncmp(reply, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char *cursor = reply + sizeof(prefix) - 1;
+    uint64_t pid = 0, token = 0;
+    if (!tu_number(&cursor, INT32_MAX, &pid) || !pid || *cursor++ != ' ' ||
+        !tu_number(&cursor, INT64_MAX, &token) || !token || *cursor++ != ' ')
+        return false;
+    size_t nonce_length = strlen(job->nonce);
+    if (strncmp(cursor, job->nonce, nonce_length) != 0) return false;
+    return tu_preview_times(job, cursor + nonce_length, token);
+}
+
+bool task_update_child_record_for_test(const char *record)
+{
+    uint64_t pid = 0, token = 0;
+    return tu_child_record((const unsigned char *)record, strlen(record), &pid, &token);
+}
+
+bool task_update_preview_reply_for_test(const char *reply)
+{
+    struct task_update_job job = {0};
+    (void)snprintf(job.nonce, sizeof(job.nonce), "test-nonce");
+    return tu_preview_reply(&job, reply);
+}
+
+bool task_update_view_row_for_test(const char *row, uint64_t expected)
+{
+    const char *end = strchr(row, '\n');
+    return end && tu_view_row(row, end, expected);
 }
 
 static struct zcl_result tu_execute(struct task_update_job *job, struct package_resident *image)
@@ -284,16 +363,8 @@ static struct zcl_result tu_execute(struct task_update_job *job, struct package_
         return ZCL_ERR(-1, "Preview cancelled. Working version and data retained.");
     if (rc == 4)
         return ZCL_ERR(-1, "Safe execution could not be verified. Your Tasks, data and Undo history were retained.");
-    unsigned long long pid = 0, token = 0, confined_us = 0;
-    long long entered_us = 0;
-    char returned_nonce[65], trailing;
-    if (rc != 0 || sscanf(reply, "app-preview-ok %llu %llu %64s %lld %llu %c", &pid, &token, returned_nonce, &entered_us, &confined_us, &trailing) != 5 ||
-        !pid || !token || token > INT64_MAX || strcmp(returned_nonce, job->nonce) != 0 ||
-        entered_us < job->step_started_us || entered_us > platform_time_monotonic_us() || confined_us > UINT64_C(10000000))
+    if (rc != 0 || !tu_preview_reply(job, reply))
         return ZCL_ERR(-1, "Program did not demonstrate compatibility with current tasks and undo. Working version retained.");
-    job->token = (uint64_t)token;
-    job->helper_startup_us = entered_us - job->step_started_us;
-    job->confined_us = (int64_t)confined_us;
     tu_stage(job, TASK_UPDATE_COMPATIBILITY);
     return tu_compatible(job);
 }

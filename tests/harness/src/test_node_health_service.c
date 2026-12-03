@@ -2138,9 +2138,42 @@ static int health_test_stale_peer_heights_keep_header_lag(void)
     return failures;
 }
 
+static int health_test_rpc_error_numbers(void)
+{
+    static const struct { const char *text; int expected; } cases[] = {
+        { "rpc error -5", -5 },
+        { "rpc error -28: warming up", -28 },
+        { "rpc error 2147483647 message", INT_MAX },
+        { "rpc error -2147483648: message", INT_MIN },
+        { "rpc error 99999999999999", 0 },
+        { "rpc error -999999999999999999999999", 0 },
+        { "rpc error 2147483648", 0 },
+        { "rpc error -2147483649", 0 },
+        { "rpc error -5abc", 0 },
+        { "rpc error -5.0", 0 },
+        { "rpc error +5", 0 },
+        { "rpc error  -5", 0 },
+        { "rpc error -", 0 },
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        struct legacy_mirror_sync_stats input = {0}, output;
+        legacy_mirror_sync_reset_for_test();
+        snprintf(input.last_error, sizeof(input.last_error), "%s", cases[i].text);
+        legacy_mirror_sync_test_set_stats(&input, NULL);
+        legacy_mirror_sync_stats_cached_snapshot(&output);
+        if (output.zclassicd_rpc_error_code != cases[i].expected)
+            failures++;
+    }
+    legacy_mirror_sync_reset_for_test();
+    printf("node_health: strict RPC error numbers... %s\n", failures ? "FAIL" : "OK");
+    return failures;
+}
+
 int test_node_health_service(void)
 {
     int failures = 0;
+    failures += health_test_rpc_error_numbers();
 
     failures += health_test_resolve_network_tip_modal_clamp();
     failures += health_test_idle_snapshot_without_peers();

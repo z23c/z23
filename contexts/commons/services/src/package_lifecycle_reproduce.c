@@ -33,6 +33,7 @@
 #include "util/spawn.h"
 #include "vcs/package_reproduce.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -112,6 +113,48 @@ static bool pkgl_fast_cache_blank(const char *s)
  * Parse the FIRST such line into the report. A worker that printed none
  * (a refusal, or a run the cache never applied to) leaves the counters at
  * zero — reported as zero, never silently dropped. */
+static bool pkgl_fast_counter(const char **cursor, const char *label, uint64_t *out)
+{
+    size_t length = strlen(label);
+    if (strncmp(*cursor, label, length) != 0) return false;
+    const char *digits = *cursor + length;
+    if (*digits < '0' || *digits > '9') return false;
+    const char *digits_end = digits;
+    while (*digits_end >= '0' && *digits_end <= '9') ++digits_end;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(digits, &end, 10);
+    if (errno == ERANGE || end != digits_end || value > UINT64_MAX) return false;
+    *out = (uint64_t)value;
+    *cursor = end;
+    return true;
+}
+
+static bool pkgl_fast_stats_line(struct package_lifecycle_reproduce_report *out,
+    const char *line, size_t length)
+{
+    const char prefix[] = "zbuild-package-fast-cache=v1";
+    if (length >= 1024 || strncmp(line, prefix, sizeof(prefix) - 1) != 0) return false;
+    const char *cursor = line + sizeof(prefix) - 1;
+    uint64_t hits = 0, misses = 0, bytes = 0;
+    if (!pkgl_fast_counter(&cursor, " hits=", &hits) ||
+        !pkgl_fast_counter(&cursor, " misses=", &misses) ||
+        !pkgl_fast_counter(&cursor, " reused_bytes=", &bytes) ||
+        strncmp(cursor, " admission=", 11) != 0) return false;
+    cursor += 11;
+    const char *end = line + length;
+    size_t admission_length = (size_t)(end - cursor);
+    if (!admission_length || admission_length >= sizeof(out->fast_cache_admission)) return false;
+    for (const char *p = cursor; p < end; ++p)
+        if ((unsigned char)*p <= 32 || (unsigned char)*p > 126) return false;
+    out->fast_cache_hits = hits;
+    out->fast_cache_misses = misses;
+    out->fast_cache_reused_bytes = bytes;
+    memcpy(out->fast_cache_admission, cursor, admission_length);
+    out->fast_cache_admission[admission_length] = '\0';
+    return true;
+}
+
 static void pkgl_fast_stats_consume(
     struct package_lifecycle_reproduce_report *out, const char *vout)
 {
@@ -119,25 +162,17 @@ static void pkgl_fast_stats_consume(
     while (line && *line) {
         const char *nl = strchr(line, '\n');
         size_t len = nl ? (size_t)(nl - line) : strlen(line);
-        unsigned long long h = 0, m = 0, b = 0;
-        char admission[32];
-        admission[0] = '\0';
-        if (len < 1024 &&
-            strncmp(line, "zbuild-package-fast-cache=v1", 28) == 0 &&
-            sscanf(line,
-                   "zbuild-package-fast-cache=v1 hits=%llu misses=%llu "
-                   "reused_bytes=%llu admission=%31s",
-                   &h, &m, &b, admission) == 4) {
-            out->fast_cache_hits = h;
-            out->fast_cache_misses = m;
-            out->fast_cache_reused_bytes = b;
-            (void)snprintf(out->fast_cache_admission,
-                           sizeof(out->fast_cache_admission), "%s",
-                           admission);
-            return;
-        }
+        if (pkgl_fast_stats_line(out, line, len)) return;
         line = nl ? nl + 1 : NULL;
     }
+}
+
+bool package_lifecycle_fast_stats_for_test(const char *line, uint64_t *hits)
+{
+    struct package_lifecycle_reproduce_report report = {0};
+    bool valid = pkgl_fast_stats_line(&report, line, strlen(line));
+    *hits = report.fast_cache_hits;
+    return valid;
 }
 
 /* One --dep=<hex>,<installed-dir> argv slot per committed dependency root,

@@ -14,9 +14,11 @@
 #include "util/shutdown_stagewatch.h"
 
 #include <sqlite3.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -232,6 +234,114 @@ static int pr_test_clean_roundtrip(const char *dir)
     return failures;
 }
 
+static bool pr_write_text(const char *path, const char *text, size_t size)
+{
+    FILE *fp = fopen(path, "wb");
+    if (!fp)
+        return false;
+    bool ok = fwrite(text, 1, size, fp) == size;
+    return fclose(fp) == 0 && ok;
+}
+
+static const char *pr_wrapped_value(const char *value, const char *replacement,
+                                    char wrapped[64])
+{
+    unsigned long long number = strtoull(value, NULL, 10);
+    if (!replacement) {
+        snprintf(wrapped, 64, "%llu", number + 4294967296ULL);
+        return wrapped;
+    }
+    if (strcmp(replacement, "-") == 0) {
+        snprintf(wrapped, 64, "-%llu", 0ULL - number);
+        return wrapped;
+    }
+    return replacement;
+}
+
+static bool pr_replace_field(const char *receipt, const char *key,
+                              const char *replacement)
+{
+    char text[768], changed[1024];
+    if (!pr_read_all(receipt, text, sizeof(text)))
+        return false;
+    char *value = strstr(text, key);
+    if (!value)
+        return false;
+    value += strlen(key);
+    char *end = strchr(value, '\n');
+    if (!end)
+        return false;
+    /* The wrapped value would be accepted by the old %u conversion. */
+    char wrapped[64];
+    replacement = pr_wrapped_value(value, replacement, wrapped);
+    int n = snprintf(changed, sizeof(changed), "%.*s%s%s",
+                     (int)(value - text), text, replacement, end);
+    if (n <= 0 || (size_t)n >= sizeof(changed))
+        return false;
+    return pr_write_text(receipt, changed, (size_t)n);
+}
+
+static int pr_test_negative_timestamp(const char *dir, const char *path,
+                                      const char *receipt)
+{
+    int failures = 0;
+    bool seeded = pr_seed(dir) && projection_store_open(dir);
+    const struct timespec times[2] = {{.tv_sec = -1}, {.tv_sec = -1}};
+    bool stamped = utimensat(AT_FDCWD, path, times, 0) == 0;
+    projection_store_close();
+    char text[768];
+    bool negative = pr_read_all(receipt, text, sizeof(text)) &&
+                    strstr(text, "mtime_sec=-1\n") != NULL;
+    bool owes = true;
+    bool opened = pr_reopen_owes_scan(dir, &owes);
+    PR_CHECK("negative signed timestamp roundtrip skips scan",
+             seeded && stamped && negative && opened && !owes);
+    return failures;
+}
+
+static int pr_test_malformed_numbers(const char *dir, const char *receipt)
+{
+    static const struct { const char *key; const char *value; } cases[] = {
+        {"dev=", "-"}, {"ino=", "18446744073709551616"},
+        {"size=", "9223372036854775808"},
+        {"mtime_sec=", "-9223372036854775809"},
+        {"change_counter=", NULL}, {"version_valid_for=", "-1"},
+        {"change_counter=", " 0"}, {"size=", "+0"},
+        {"mtime_nsec=", "0\n\n"}, {"ctime_nsec=", "0junk"},
+        {"content_sha3=", "0123"},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool seeded = pr_seed(dir);
+        bool rewritten = pr_replace_field(receipt, cases[i].key, cases[i].value);
+        bool owes = false;
+        bool opened = pr_reopen_owes_scan(dir, &owes);
+        PR_CHECK("malformed receipt rejects and owes scan",
+                 seeded && rewritten && opened && owes);
+        PR_CHECK("malformed receipt consumed", access(receipt, F_OK) != 0);
+    }
+    return failures;
+}
+
+static int pr_test_trailing_bytes(const char *dir, const char *receipt)
+{
+    int failures = 0;
+    static const char suffixes[] = {'\n', 'x', '\0'};
+    for (size_t i = 0; i < sizeof(suffixes); i++) {
+        char text[768] = {0};
+        bool seeded = pr_seed(dir);
+        bool read = pr_read_all(receipt, text, sizeof(text));
+        size_t length = strlen(text);
+        text[length] = suffixes[i];
+        bool written = pr_write_text(receipt, text, length + 1);
+        bool owes = false;
+        bool opened = pr_reopen_owes_scan(dir, &owes);
+        PR_CHECK("trailing receipt byte rejects and owes scan",
+                 seeded && read && written && opened && owes);
+    }
+    return failures;
+}
+
 /* ---- Close budget: the shutdown stage bounds the digest ----------------
  * The stage hands the close the stagewatch clock. With a clock whose every
  * reading is one second later, the first sampled chunk projects a whole
@@ -322,6 +432,9 @@ int test_projection_receipt(void)
     projection_store_receipt_chunk_bytes_for_test(0);
     failures += pr_test_old_version_rejected(dir, fpath, receipt);
     failures += pr_test_clean_roundtrip(dir);
+    failures += pr_test_malformed_numbers(dir, receipt);
+    failures += pr_test_negative_timestamp(dir, fpath, receipt);
+    failures += pr_test_trailing_bytes(dir, receipt);
     failures += pr_test_stage_budget(dir, fpath, receipt);
     test_cleanup_tmpdir(dir);
     return failures;

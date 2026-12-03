@@ -4879,10 +4879,34 @@ static int za_worker_failure_diagnostics(void)
 }
 #endif /* !_WIN32 */
 
+bool package_lifecycle_fast_stats_for_test(const char *line, uint64_t *hits);
+
+static int za_fast_stats_numeric(void)
+{
+    int failures = 0;
+    uint64_t hits = 0;
+    ZA_CHECK("cache uint64 boundaries", package_lifecycle_fast_stats_for_test(
+        "zbuild-package-fast-cache=v1 hits=18446744073709551615 misses=0 reused_bytes=18446744073709551615 admission=ok", &hits) && hits == UINT64_MAX);
+    const char *invalid[] = {
+        "zbuild-package-fast-cache=v1 hits=-1 misses=0 reused_bytes=0 admission=ok",
+        "zbuild-package-fast-cache=v1 hits=+1 misses=0 reused_bytes=0 admission=ok",
+        "zbuild-package-fast-cache=v1 hits= 1 misses=0 reused_bytes=0 admission=ok",
+        "zbuild-package-fast-cache=v1 hits=18446744073709551616 misses=0 reused_bytes=0 admission=ok",
+        "zbuild-package-fast-cache=v1 hits=0 misses=18446744073709551616 reused_bytes=0 admission=ok",
+        "zbuild-package-fast-cache=v1 hits=0 misses=0 reused_bytes=18446744073709551616 admission=ok",
+        "zbuild-package-fast-cache=v1 hits=0 misses=0 reused_bytes=0 admission=ok junk",
+        "zbuild-package-fast-cache=v1 hits=0 misses=0 reused_bytes=0 admission=",
+        "zbuild-package-fast-cache=v1 hits=0x1 misses=0 reused_bytes=0 admission=ok" };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        ZA_CHECK("malformed cache stats refused without partial counters",
+            !package_lifecycle_fast_stats_for_test(invalid[i], &hits) && hits == 0);
+    return failures;
+}
+
 int test_zcode_add(void)
 {
     printf("\n=== zcode_add: package install lifecycle ===\n");
-    int failures = 0;
+    int failures = za_fast_stats_numeric();
     failures += t_deps_error_strings();
     failures += t_worker_literal_path();
     failures += t_package_build_error_strings();
