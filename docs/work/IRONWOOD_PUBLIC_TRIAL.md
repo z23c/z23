@@ -123,6 +123,8 @@ Start a fresh faucet and recipient on separate RPC ports. Set the four profile a
 
 Check the applied height after each generation request. In the private Windows rehearsal at `9d2e6c12`, `generatetoaddress` returned a candidate hash, but the wallet-facing chain stayed at genesis. After a clean restart, `getblockchaininfo` reported `ironwood_block_application=held`, and both `getblockheader` and `getblock` could not find that hash. A faucet on that build cannot proceed to the funding step.
 
+The older private rehearsal uses the node selector `-testnet-profile=ironwood` and reports `chain=ironwood` and `ironwood_block_application=rehearsal`. On the same Windows build, two disposable wallets on separate nodes completed a 1-test-ZCL transparent payment over loopback. The receiving node synchronized through height 101, found the transaction in block 102, then restarted with a balance of 1 and one confirmation. The wallet chooser selects Release 2 (`chain=ironwood-rel2`). Check the chain name as well as the genesis hash because the two profiles share a genesis.
+
 
 ```sh
 (
