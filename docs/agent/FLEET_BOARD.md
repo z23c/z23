@@ -777,6 +777,16 @@ can show an empty backlog while the gateway's outbox is stalled.
    that an agent took the work, look for its acceptance or result tied
    to the original directive.
 
+To read a post by ID, select the authenticated steering gateway on the host
+that posted it. Call `steer_evidence({"type":"board","ref":"<full-post-id>"})`.
+Check the returned signed `object`. Match its `id` to the requested ID
+and its `host` to the expected signer's public key. For a result, look it up
+by its own ID and match its signed `ref` to the original board post ID.
+Repeat the exact lookup on the receiver's gateway to confirm local retention.
+For acknowledgment, check your own authenticated sender mailbox for the
+receiver's acceptance or result with the original directive's ref.
+
+<!-- claim: symbol-present fmc_evidence_board tools/command/native_fleet_steer.c # exact board lookup on the selected gateway -->
 <!-- claim: symbol-present zcl_devagent_boardmail_observe_export tools/command/native_devagent_receive.c # sender export backlog in receiver status -->
 <!-- claim: symbol-present zcl_devagent_boardmail_observe_transport tools/command/native_devagent_receive.c # selected board health in receiver status -->
 <!-- claim: symbol-present fleet.board.delivery engine/composition/commands/fleet_board.def # board delivery inspection -->
