@@ -31,6 +31,15 @@ static void landing_refusal(struct zcl_command_reply *reply,
                            result == ZCL_FLEET_LANDING_PEER_BAD_INPUT ?
                              ZCL_COMMAND_EXIT_INVALID : ZCL_COMMAND_EXIT_FAILED,
                            code, "observe", retry, false, reason, "dev.land.status");
+    if (result == ZCL_FLEET_LANDING_PEER_REFUSED) {
+        const char *peer_code = json_get_str(json_get(&reply->data, "code"));
+        const char *message = json_get_str(json_get(&reply->data, "message"));
+        (void)snprintf(reply->error.evidence, sizeof reply->error.evidence,
+                       "Peer %.63s: %.175s%s", peer_code, message,
+                       strlen(message) > 175 ? "..." : "");
+        (void)snprintf(reply->error.next_action, sizeof reply->error.next_action,
+                       "Check the peer queue or supply --peer_binary with the absolute z23-dev path.");
+    }
 }
 
 static bool landing_title(const struct json_value *data, char *out, size_t cap)
@@ -91,15 +100,6 @@ void zcl_native_handle_dev_fleet_landing(const struct zcl_command_request *reque
         zcl_fleet_landing_peer_read(peer, json_get_str(slot), seq, &reply->data);
     if (result != ZCL_FLEET_LANDING_PEER_OK) {
         landing_refusal(reply, result);
-        if (result == ZCL_FLEET_LANDING_PEER_REFUSED) {
-            const char *code = json_get_str(json_get(&reply->data, "code"));
-            const char *message = json_get_str(json_get(&reply->data, "message"));
-            (void)snprintf(reply->error.evidence, sizeof reply->error.evidence,
-                           "Peer %.63s: %.175s%s", code, message,
-                           strlen(message) > 175 ? "..." : "");
-            (void)snprintf(reply->error.next_action, sizeof reply->error.next_action,
-                           "Check the peer queue or supply --peer_binary with the absolute z23-dev path.");
-        }
         return;
     }
     if (!json_push_kv_str(&reply->data, "peer", peer) ||

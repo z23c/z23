@@ -57,7 +57,7 @@ static int flpt_valid(void)
 
 static int flpt_preserved(void)
 {
-    static const char wire[] = FLPT_PREFIX "{\"mine\":{\"seq\":5276,\"where\":\"in_flight\",\"state\":\"proving\",\"hint\":\"waiting\",\"proof_status_request\":{\"command\":\"dev.proof.status\",\"input\":{\"root\":\"/home/rhett/z23\",\"local_commit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"remote_base\":\"cccccccccccccccccccccccccccccccccccccccc\"}}},\"in_flight\":{\"seq\":5276,\"phase\":\"prove\",\"elapsed_s\":9}}}";
+    static const char wire[] = FLPT_PREFIX "{\"mine\":{\"seq\":5276,\"where\":\"in_flight\",\"state\":\"proving\",\"hint\":\"waiting\",\"proof_status_request\":{\"command\":\"dev.proof.status\",\"input\":{\"root\":\"/work/checkout\",\"local_commit\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"remote_base\":\"cccccccccccccccccccccccccccccccccccccccc\"}}},\"in_flight\":{\"seq\":5276,\"phase\":\"prove\",\"elapsed_s\":9}}}";
     struct json_value out = {0}; flpt_wire = wire; flpt_exit = 0; flpt_timeout = flpt_overflow = false;
     bool ok = zcl_fleet_landing_peer_read("r1", "", 5276, &out) == ZCL_FLEET_LANDING_PEER_OK;
     const struct json_value *mine = json_get(&out, "mine");
@@ -67,7 +67,7 @@ static int flpt_preserved(void)
     ok = ok && json_get_int(json_get(mine, "seq")) == 5276 &&
          !strcmp(json_get_str(json_get(mine, "hint")), "waiting") &&
          !strcmp(json_get_str(json_get(proof, "command")), "dev.proof.status") &&
-         !strcmp(json_get_str(json_get(input, "root")), "/home/rhett/z23") &&
+         !strcmp(json_get_str(json_get(input, "root")), "/work/checkout") &&
          !strcmp(json_get_str(json_get(input, "local_commit")), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") &&
          !strcmp(json_get_str(json_get(input, "remote_base")), "cccccccccccccccccccccccccccccccccccccccc") &&
          json_get_int(json_get(flight, "seq")) == 5276 && json_get_int(json_get(flight, "elapsed_s")) == 9;
@@ -194,7 +194,7 @@ int test_dev_fleet_landing_peer(void)
     failures += flpt_handler_refusal();
     struct json_value out = {0}; unsigned before = flpt_calls;
     if (zcl_fleet_landing_peer_read("-bad", "", 5276, &out) != ZCL_FLEET_LANDING_PEER_BAD_INPUT || flpt_calls != before) ++failures;
-    if (zcl_fleet_landing_peer_read("r1", "/tmp/../z23-dev", 5276, &out) != ZCL_FLEET_LANDING_PEER_BAD_INPUT || flpt_calls != before) ++failures;
+    if (zcl_fleet_landing_peer_read("r1", "/work/../z23-dev", 5276, &out) != ZCL_FLEET_LANDING_PEER_BAD_INPUT || flpt_calls != before) ++failures;
     if (zcl_fleet_landing_peer_read("r1", "", 0, &out) != ZCL_FLEET_LANDING_PEER_BAD_INPUT || flpt_calls != before) ++failures;
     json_free(&out); zcl_fleet_landing_peer_set_test_transport(NULL);
     printf("fleet landing peer: %s\n", failures ? "FAIL" : "PASS"); return failures;

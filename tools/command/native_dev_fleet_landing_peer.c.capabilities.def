@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("tools/command/native_dev_fleet_landing_peer.c", CAP_PROCESS, "Runs one fixed bounded SSH status query against the selected peer")
+ZCL_MODULE_CAPABILITY("tools/command/native_dev_fleet_landing_peer.c", CAP_NONE, "The fixed peer query uses the in-tree binary capture adapter, which declares the process capability")
