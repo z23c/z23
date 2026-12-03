@@ -10,6 +10,7 @@
  */
 
 #include "models/database_internal.h"
+#include "models/query_builder.h"
 #include "platform/fd_path.h"
 
 #include <errno.h>
@@ -621,6 +622,10 @@ struct node_db_schema_preflight node_db_schema_preflight_existing(
                                    &sidecars);
         out = preflight_result(NODE_DB_SCHEMA_PREFLIGHT_UNKNOWN, 0,
             "SCHEMA_VERSION_UNKNOWN: read-only SQLite open failed");
+    } else if (sqlite3_exec(db, qb_schema_sql(QB_S_auxiliary_memory_caps),
+                            NULL, NULL, NULL) != SQLITE_OK) {
+        out = preflight_result(NODE_DB_SCHEMA_PREFLIGHT_UNKNOWN, 0,
+            "SCHEMA_VERSION_UNKNOWN: cannot bound preflight memory");
     } else if (sqlite3_busy_timeout(db, 10000) != SQLITE_OK) {
         out = preflight_result(NODE_DB_SCHEMA_PREFLIGHT_UNKNOWN, 0,
             "SCHEMA_VERSION_UNKNOWN: cannot bound preflight lock wait");

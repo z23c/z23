@@ -545,6 +545,7 @@ static int promote_open_producer(const char *producer_datadir, char *src_path,
         if (src) sqlite3_close(src);
         return 2;
     }
+    (void)sqlite3_exec(src, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;", NULL, NULL, NULL);
     (void)sqlite3_exec(src, "PRAGMA query_only=ON", NULL, NULL, NULL);
     *src_out = src;
     return 0;

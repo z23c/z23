@@ -426,6 +426,7 @@ static bool mirror_open_progress_ro(const char *pkv_path, sqlite3 **rdb)
         *rdb = NULL;
         return false;
     }
+    (void)sqlite3_exec(*rdb, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;", NULL, NULL, NULL);
     sqlite3_busy_timeout(*rdb, 5000);
     return true;
 }

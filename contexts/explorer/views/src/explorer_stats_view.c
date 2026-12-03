@@ -524,6 +524,17 @@ static void gather_stats_derived(int tip, double diff, int64_t tip_time,
 
 /* ── Main stats builder ──────────────────────────────────── */
 
+static void stats_log_open_failure(const char *db_path)
+{
+    sqlite3 *db = NULL;
+    /* Re-open only to recover SQLite's diagnostic after the shared opener
+     * has closed and cleared its failed handle. */
+    int open_rc = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL);
+    LOG_WARN("explorer", "Stats: failed to open %s: %s (rc=%d)",
+             db_path, db ? sqlite3_errmsg(db) : "null", open_rc);
+    if (db) sqlite3_close(db);
+}
+
 size_t explorer_stats_build(uint8_t *r, size_t buf_max, const char *datadir)
 {
     if (!r || buf_max == 0 || !datadir)
@@ -537,16 +548,10 @@ size_t explorer_stats_build(uint8_t *r, size_t buf_max, const char *datadir)
     char db_path[1024];
     snprintf(db_path, sizeof(db_path), "%s/node.db", datadir);
     if (!explorer_open_readonly_db(datadir, &db)) {
-        /* explorer_open_readonly_db() already ran the real open attempt
-         * and closed/NULLed db on failure; re-open here only to recover
-         * the sqlite rc/errmsg for the diagnostic below. */
-        int open_rc = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL);
-        LOG_WARN("explorer",
-                 "Stats: failed to open %s: %s (rc=%d)",
-                 db_path, db ? sqlite3_errmsg(db) : "null", open_rc);
-        if (db) sqlite3_close(db);
+        stats_log_open_failure(db_path);
         return 0;
     }
+    (void)sqlite3_exec(db, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;", NULL, NULL, NULL);
     sqlite3_exec(db, "PRAGMA query_only=ON", NULL, NULL, NULL);
 
     /* ════════════════════════════════════════════════════════

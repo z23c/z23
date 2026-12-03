@@ -282,6 +282,9 @@ QB_COLUMN(resident_serving, consumed_ticket)
 /* Fixed schema/migration operations have no caller-supplied SQL. Keep them
  * alongside the closed identifiers; ordinary row access uses the builder. */
 #ifdef QB_SCHEMA_STATEMENT
+/* Connection-local limits for short-lived auxiliary handles, including writers. */
+QB_SCHEMA_STATEMENT(auxiliary_memory_caps,
+    "PRAGMA cache_size=-512; PRAGMA mmap_size=0;")
 QB_SCHEMA_STATEMENT(resident_create,
     "CREATE TABLE IF NOT EXISTS resident_serving("
     "id INTEGER PRIMARY KEY,app TEXT NOT NULL UNIQUE,revision INTEGER NOT NULL,"

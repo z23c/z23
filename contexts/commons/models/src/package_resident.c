@@ -508,6 +508,7 @@ static struct zcl_result pr_schema_migrate(struct package_resident_store *store)
 
 static struct zcl_result pr_schema(struct package_resident_store *store, bool tasks)
 {
+    ZCL_CHECK(pr_sql(store, qb_schema_sql(QB_S_auxiliary_memory_caps)));
     ZCL_CHECK(pr_sql(store, qb_schema_sql(QB_S_resident_durable_begin)));
     struct zcl_result result = pr_sql(store, qb_schema_sql(QB_S_resident_create));
     if (result.ok) result = pr_schema_migrate(store);
@@ -609,7 +610,9 @@ struct zcl_result package_resident_store_open_app_readonly(
         return ZCL_ERR(-1, "resident-store: rollback-only reader refused database or sidecars");
     int flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW;
     if (sqlite3_open_v2(path, &store->db, flags, "unix") != SQLITE_OK ||
-        !pr_readonly_locking_mode(store->db) || !pr_readonly_rollback_header(store->db)) {
+        !pr_readonly_locking_mode(store->db) ||
+        !pr_readonly_rollback_header(store->db) ||
+        !pr_sql(store, qb_schema_sql(QB_S_auxiliary_memory_caps)).ok) {
         struct zcl_result cleanup = package_resident_store_close(store);
         if (!cleanup.ok) return cleanup;
         return ZCL_ERR(-1, "resident-store: existing database open refused");

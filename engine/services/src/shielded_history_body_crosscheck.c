@@ -112,6 +112,7 @@ static sqlite3 *xck_open_ro(const char *datadir, const char *fname)
             sqlite3_close(db);
         return NULL;
     }
+    (void)sqlite3_exec(db, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;", NULL, NULL, NULL);
     /* Belt-and-braces: refuse any accidental write on this handle. */
     (void)sqlite3_exec(db, "PRAGMA query_only=ON", NULL, NULL, NULL);
     return db;

@@ -17,6 +17,7 @@
 #include "util/log_macros.h"
 #include "models/database.h"
 #include "models/database_internal.h"
+#include "models/query_builder.h"
 #include "platform/time_compat.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -172,6 +173,17 @@ static int node_db_state_set_detached_write(sqlite3 *db, const char *key,
     return rc;
 }
 
+static void detached_open_failed(struct node_db *ndb, const char *key,
+                                 sqlite3 *db, int rc)
+{
+    LOG_WARN("node_db",
+             "detached state_set open failed key=%s path=%s rc=%d: %s",
+             key, ndb->path, rc, db ? sqlite3_errmsg(db) : "no handle");
+    if (db)
+        sqlite3_close(db);
+    node_db_note_activity(ndb, "state_set_detached_open", rc);
+}
+
 bool node_db_state_set_detached(struct node_db *ndb, const char *key,
                                 const void *value, size_t len)
 {
@@ -198,14 +210,10 @@ bool node_db_state_set_detached(struct node_db *ndb, const char *key,
                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
                              NULL);
     if (rc != SQLITE_OK || !db) {
-        LOG_WARN("node_db",
-                 "detached state_set open failed key=%s path=%s rc=%d: %s",
-                 key, ndb->path, rc, db ? sqlite3_errmsg(db) : "no handle");
-        if (db)
-            sqlite3_close(db);
-        node_db_note_activity(ndb, "state_set_detached_open", rc);
+        detached_open_failed(ndb, key, db, rc);
         return false;
     }
+    (void)sqlite3_exec(db, qb_schema_sql(QB_S_auxiliary_memory_caps), NULL, NULL, NULL);
     sqlite3_busy_timeout(db, NODE_DB_DETACHED_BUSY_TIMEOUT_MS);
 
     atomic_fetch_add(&g_detached_in_flight, 1);

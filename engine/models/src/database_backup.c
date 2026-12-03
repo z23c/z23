@@ -20,6 +20,7 @@
 #include "util/log_macros.h"
 #include "models/database.h"
 #include "models/database_internal.h"
+#include "models/query_builder.h"
 #include "platform/disk_space.h"
 #include <sqlite3.h>
 #include <stdint.h>
@@ -96,7 +97,9 @@ static bool backup_copy_to_tmp_and_rename(struct node_db *ndb,
                                           const char *tmp_path)
 {
     sqlite3 *dest = NULL;
-    if (sqlite3_open(tmp_path, &dest) != SQLITE_OK) {
+    if (sqlite3_open(tmp_path, &dest) != SQLITE_OK ||
+        sqlite3_exec(dest, qb_schema_sql(QB_S_auxiliary_memory_caps),
+                     NULL, NULL, NULL) != SQLITE_OK) {
         const char *errmsg = dest ? sqlite3_errmsg(dest) : "sqlite3_open failed";
         LOG_WARN("db", "migrate: backup: could not create %s: %s", tmp_path,
                  errmsg);

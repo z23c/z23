@@ -104,10 +104,28 @@ static int pr_test_cleanup(struct pr_test_state *t)
     return failures;
 }
 
+static bool pr_test_memory_caps(sqlite3 *db)
+{
+    sqlite3_stmt *statement = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA cache_size", -1, &statement, NULL) != SQLITE_OK)
+        return false;
+    bool cache_ok = sqlite3_step(statement) == SQLITE_ROW &&
+        sqlite3_column_int(statement, 0) == -512;
+    sqlite3_finalize(statement);
+    statement = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA mmap_size", -1, &statement, NULL) != SQLITE_OK)
+        return false;
+    bool mmap_ok = sqlite3_step(statement) == SQLITE_ROW &&
+        sqlite3_column_int64(statement, 0) == 0;
+    sqlite3_finalize(statement);
+    return cache_ok && mmap_ok;
+}
+
 static int pr_test_legacy_0(struct pr_test_state *t)
 {
     int failures = 0;
     PR_CHECK("isolated owner opens", package_resident_store_open(&t->store, t->directory).ok);
+    PR_CHECK("writable auxiliary cache and mmap caps", pr_test_memory_caps(t->store.db));
     PR_CHECK("first acceptance reserves and commits", package_resident_record_begin(&t->store, t->row.generation, &t->row).ok &&
         package_resident_record_commit(&t->store, t->row.revision, 0, &t->a, &t->row).ok);
     t->generation_a = t->row.generation;
@@ -507,6 +525,7 @@ static int pr_test_readonly_absent(struct pr_test_state *t)
     PR_CHECK("empty database fixture closes", sqlite3_close(empty) == SQLITE_OK);
     PR_CHECK("readonly opens existing empty database",
         package_resident_store_open_app_readonly(&reader, t->directory, "local/tasks").ok);
+    PR_CHECK("readonly auxiliary cache and mmap caps", pr_test_memory_caps(reader.db));
     struct package_resident_record row = {0};
     PR_CHECK("readonly refuses missing schema", !package_resident_record_read(&reader, &row).ok);
     PR_CHECK("readonly closes empty database", package_resident_store_close(&reader).ok);

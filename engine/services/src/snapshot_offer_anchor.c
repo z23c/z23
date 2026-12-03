@@ -212,6 +212,7 @@ struct zcl_result snapshot_offer_anchor_read(const char *db_path,
         sqlite3_close(db);
         return r;
     }
+    (void)sqlite3_exec(db, "PRAGMA cache_size=-512; PRAGMA mmap_size=0;", NULL, NULL, NULL);
     sqlite3_busy_timeout(db, 30000);
 
     /* Without this each statement sees its own moment: the writers run on. */
