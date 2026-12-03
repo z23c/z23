@@ -24,6 +24,8 @@
 #define ZCL_CONTROLLERS_STRONG_PARAMS_H
 
 #include "json/json.h"
+#include "util/parse_num.h"
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,6 +68,70 @@ static inline void rpc_params_error(const struct rpc_params *p,
     json_set_str(result, p->error);
 }
 
+/* ── Integer Coercion (shared by require and permit) ──────────── */
+
+/* 2^63, the first double past int64_t: every finite double from INT64_MIN
+ * up to it is a whole number an int64_t holds. */
+#define RPC_INT64_DOUBLE_LIMIT 9223372036854775808.0
+
+static inline bool rpc_is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+/* Decimal integer text: an optional sign, then digits through the end of the
+ * string. False for empty or partial text and for values beyond int64_t. */
+static inline bool rpc_int_parse_text(const char *s, int64_t *out)
+{
+    const char *d = (*s == '+' || *s == '-') ? s + 1 : s;
+    if (!rpc_is_digit(*d)) return false;
+    for (const char *c = d + 1; *c; c++) {
+        if (!rpc_is_digit(*c)) return false;
+    }
+    return zcl_parse_i64(s, out);
+}
+
+/* Position idx of raw as an integer: an integral JSON number, or decimal
+ * integer text, which is how the CLI delivers argv. Returns NULL with *out
+ * set; any other value returns the reason it was refused. */
+static inline const char *rpc_int_at(const struct json_value *raw,
+                                     size_t idx,
+                                     int64_t *out)
+{
+    const struct json_value *v = json_at(raw, idx);
+    if (v->type == JSON_INT) {
+        *out = json_get_int(v);
+        return NULL;
+    }
+    if (v->type == JSON_STR)
+        return rpc_int_parse_text(json_get_str(v), out)
+                   ? NULL : "must be a decimal integer";
+    if (v->type != JSON_REAL) return "must be numeric";
+    double d = json_get_real(v);
+    if (!isfinite(d) || d < (double)INT64_MIN || d >= RPC_INT64_DOUBLE_LIMIT)
+        return "is out of integer range";
+    *out = (int64_t)d;
+    return (double)*out == d ? NULL : "must be a whole number";
+}
+
+/* Reads position idx as an integer. A refused value records
+ * "Parameter <name> <reason>" and returns fallback. */
+static inline int64_t rpc_int_param(struct rpc_params *p,
+                                    size_t idx,
+                                    const char *name,
+                                    int64_t fallback)
+{
+    int64_t n = 0;
+    const char *why = rpc_int_at(p->raw, idx, &n);
+    if (why) {
+        char buf[RPC_PARAM_ERROR_MAX];
+        snprintf(buf, sizeof(buf), "Parameter %s %s", name, why);
+        rpc_params_set_error(p, buf);
+        return fallback;
+    }
+    return n;
+}
+
 /* ── Required Parameters ──────────────────────────────────────── */
 
 /* Require a string at position idx. Returns NULL on error. */
@@ -102,14 +168,7 @@ static inline int64_t rpc_require_int(struct rpc_params *p,
         rpc_params_set_error(p, buf);
         return 0;
     }
-    const struct json_value *v = json_at(p->raw, idx);
-    if (v->type == JSON_INT) return json_get_int(v);
-    if (v->type == JSON_REAL) return (int64_t)json_get_real(v);
-    if (v->type == JSON_STR) return strtoll(json_get_str(v), NULL, 10);
-    char buf[RPC_PARAM_ERROR_MAX];
-    snprintf(buf, sizeof(buf), "Parameter %s must be numeric", name);
-    rpc_params_set_error(p, buf);
-    return 0;
+    return rpc_int_param(p, idx, name, 0);
 }
 
 /* Require a boolean at position idx. Returns false on error. */
@@ -160,15 +219,8 @@ static inline int64_t rpc_permit_int(struct rpc_params *p,
 {
     if (!p->valid) return default_val;
     if (json_size(p->raw) <= idx) return default_val;
-    const struct json_value *v = json_at(p->raw, idx);
-    if (v->type == JSON_NULL) return default_val;
-    if (v->type == JSON_INT) return json_get_int(v);
-    if (v->type == JSON_REAL) return (int64_t)json_get_real(v);
-    if (v->type == JSON_STR) return strtoll(json_get_str(v), NULL, 10);
-    char buf[RPC_PARAM_ERROR_MAX];
-    snprintf(buf, sizeof(buf), "Parameter %s must be numeric", name);
-    rpc_params_set_error(p, buf);
-    return default_val;
+    if (json_at(p->raw, idx)->type == JSON_NULL) return default_val;
+    return rpc_int_param(p, idx, name, default_val);
 }
 
 static inline bool rpc_permit_bool(struct rpc_params *p,
@@ -190,38 +242,88 @@ static inline bool rpc_permit_bool(struct rpc_params *p,
 
 /* ── Amount Parsing (satoshi-safe) ────────────────────────────── */
 
-static inline int64_t rpc_amount_parse_string(const char *s)
+#define RPC_ZCL_SATOSHIS 100000000LL
+
+/* The MoneyRange bound of core/amount.h (MAX_MONEY): a spend of more would
+ * overflow value + fee downstream. */
+#define RPC_AMOUNT_MAX_ZAT (21000000LL * RPC_ZCL_SATOSHIS)
+
+/* Whole-ZCL digits at *ps, stopping before the first non-digit. False once
+ * the count could not fit the satoshi range. */
+static inline bool rpc_amount_whole(const char **ps, int64_t *out)
 {
-    int64_t satoshis = 0;
-    /* Capture the sign explicitly: strtoll applies it to the integer part,
-     * but "-0.5" has an integer part of 0, so the sign would be lost and a
-     * negative amount silently become a positive send. Detect a leading '-'
-     * and negate the full result so negatives reach the rejection below. */
-    const char *t = s;
-    while (*t == ' ' || *t == '\t') t++;
-    bool negative = (*t == '-');
-    const char *dot = strchr(s, '.');
-    if (dot) {
-        int64_t whole = strtoll(s, NULL, 10);
-        if (whole < 0) whole = -whole; /* magnitude; sign applied below */
-        int64_t frac = 0;
-        int digits = 0;
-        for (const char *c = dot + 1; *c >= '0' && *c <= '9' && digits < 8; c++, digits++)
-            frac = frac * 10 + (*c - '0');
-        for (int i = digits; i < 8; i++)
-            frac *= 10;
-        satoshis = whole * 100000000LL + frac;
-    } else {
-        satoshis = strtoll(s, NULL, 10) * 100000000LL;
-        if (satoshis < 0) satoshis = -satoshis; /* magnitude */
+    int64_t n = 0;
+    for (; rpc_is_digit(**ps); (*ps)++) {
+        if (n > (INT64_MAX / RPC_ZCL_SATOSHIS - (**ps - '0')) / 10)
+            return false;
+        n = n * 10 + (**ps - '0');
     }
-    if (negative)
-        satoshis = -satoshis;
-    return satoshis;
+    *out = n;
+    return true;
+}
+
+/* Fraction digits at *ps as satoshis; one to eight of them, all counted. */
+static inline bool rpc_amount_fraction(const char **ps, int64_t *out)
+{
+    if (!rpc_is_digit(**ps)) return false;
+    int64_t n = 0;
+    for (int64_t scale = RPC_ZCL_SATOSHIS / 10; rpc_is_digit(**ps); (*ps)++) {
+        if (scale == 0) return false;
+        n += (**ps - '0') * scale;
+        scale /= 10;
+    }
+    *out = n;
+    return true;
+}
+
+/* Satoshis named by ZCL amount text: an optional sign, digits on at least one
+ * side of an optional dot, and one to eight digits after the dot — the
+ * grammar of vault_intent_parse_zcl_amount. False for any other shape and for
+ * a magnitude beyond int64_t. */
+static inline bool rpc_amount_parse_string(const char *s, int64_t *out)
+{
+    bool negative = (*s == '-');
+    if (*s == '+' || *s == '-') s++;
+    const char *t = s;
+    int64_t whole = 0;
+    if (!rpc_amount_whole(&s, &whole)) return false;
+    bool any = s != t;
+    int64_t frac = 0;
+    if (*s == '.') {
+        s++;
+        if (!rpc_amount_fraction(&s, &frac)) return false;
+        any = true;
+    }
+    if (!any || *s) return false;
+    if (whole > (INT64_MAX - frac) / RPC_ZCL_SATOSHIS) return false;
+    *out = whole * RPC_ZCL_SATOSHIS + frac;
+    if (negative) *out = -*out;
+    return true;
+}
+
+/* Satoshis named by a JSON number. False when the scaled value would fall
+ * outside int64_t, where the conversion would be undefined. */
+static inline bool rpc_amount_number(const struct json_value *v, int64_t *out)
+{
+    if (v->type == JSON_INT) {
+        int64_t zcl = json_get_int(v);
+        if (zcl > INT64_MAX / RPC_ZCL_SATOSHIS ||
+            zcl < INT64_MIN / RPC_ZCL_SATOSHIS)
+            return false;
+        *out = zcl * RPC_ZCL_SATOSHIS;
+        return true;
+    }
+    double scaled = json_get_real(v) * (double)RPC_ZCL_SATOSHIS;
+    if (!isfinite(scaled) || scaled <= -(double)RPC_AMOUNT_MAX_ZAT - 0.5 ||
+        scaled >= (double)RPC_AMOUNT_MAX_ZAT + 0.5)
+        return false;
+    *out = (int64_t)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+    return true;
 }
 
 /* Parse a ZCL amount from string or number, returning satoshis.
- * Handles both "0.001" (string) and 0.001 (number) forms. */
+ * Handles both "0.001" (string) and 0.001 (number) forms. Refuses anything
+ * outside [-RPC_AMOUNT_MAX_ZAT, RPC_AMOUNT_MAX_ZAT] as out of range. */
 static inline int64_t rpc_require_amount(struct rpc_params *p,
                                           size_t idx,
                                           const char *name)
@@ -235,16 +337,25 @@ static inline int64_t rpc_require_amount(struct rpc_params *p,
     }
     const struct json_value *v = json_at(p->raw, idx);
     int64_t satoshis = 0;
-    if (v->type == JSON_INT) {
-        satoshis = json_get_int(v) * 100000000LL;
-    } else if (v->type == JSON_REAL) {
-        double d = json_get_real(v);
-        satoshis = (int64_t)(d * 100000000.0 + 0.5);
-    } else if (v->type == JSON_STR) {
-        satoshis = rpc_amount_parse_string(json_get_str(v));
-    } else {
+    if (v->type == JSON_INT || v->type == JSON_REAL) {
+        if (!rpc_amount_number(v, &satoshis)) {
+            char buf[RPC_PARAM_ERROR_MAX];
+            snprintf(buf, sizeof(buf), "Parameter %s: amount is out of range",
+                     name);
+            rpc_params_set_error(p, buf);
+            return 0;
+        }
+    } else if (v->type != JSON_STR ||
+               !rpc_amount_parse_string(json_get_str(v), &satoshis)) {
         char buf[RPC_PARAM_ERROR_MAX];
         snprintf(buf, sizeof(buf), "Parameter %s must be a valid amount", name);
+        rpc_params_set_error(p, buf);
+        return 0;
+    }
+    if (satoshis > RPC_AMOUNT_MAX_ZAT || satoshis < -RPC_AMOUNT_MAX_ZAT) {
+        char buf[RPC_PARAM_ERROR_MAX];
+        snprintf(buf, sizeof(buf), "Parameter %s: amount is out of range",
+                 name);
         rpc_params_set_error(p, buf);
         return 0;
     }
