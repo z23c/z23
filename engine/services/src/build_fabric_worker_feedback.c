@@ -6,6 +6,7 @@
 #include "services/build_fabric_worker_feedback.h"
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -72,16 +73,32 @@ static const char *feedback_strip_source_root(const char *path,
     return path;
 }
 
+static bool feedback_decimal(const char *text, const char *end,
+                             const char **after, uint32_t *value)
+{
+    const char *digits = text;
+    while (digits < end && *digits >= '0' && *digits <= '9') digits++;
+    if (digits == text || digits == end) return false;
+    if (*digits != ':' && *digits != ' ') return false;
+    errno = 0;
+    char *parsed_end = NULL;
+    unsigned long parsed = strtoul(text, &parsed_end, 10);
+    if (errno == ERANGE || parsed > UINT32_MAX || parsed_end != digits)
+        return false;
+    *after = digits;
+    *value = (uint32_t)parsed;
+    return true;
+}
+
 static const char *feedback_parse_column(
     struct build_fabric_worker_feedback *out, const char *cursor,
     const char *end)
 {
     if (*cursor == ':') {
-        char *column_end = NULL;
-        unsigned long column = strtoul(cursor + 1u, &column_end, 10);
-        if (column_end != cursor + 1u && column_end < end &&
-            (*column_end == ':' || *column_end == ' ')) {
-            out->column = column <= UINT32_MAX ? (uint32_t)column : 0;
+        const char *column_end = NULL;
+        uint32_t column = 0;
+        if (feedback_decimal(cursor + 1u, end, &column_end, &column)) {
+            out->column = column;
             cursor = column_end;
         }
     }
@@ -103,14 +120,12 @@ static const char *feedback_parse_location(
     const char *at, const char *end)
 {
     const char *line_sep = strchr(path, ':');
-    char *line_end = NULL;
-    unsigned long line = line_sep
-        ? strtoul(line_sep + 1u, &line_end, 10) : 0;
-    if (line_sep && line_end != line_sep + 1u && line_end < end &&
-        (*line_end == ':' || *line_end == ' ')) {
+    const char *line_end = NULL;
+    uint32_t line = 0;
+    if (line_sep && feedback_decimal(line_sep + 1u, end, &line_end, &line)) {
         feedback_text(out->path, sizeof(out->path), path,
                       (size_t)(line_sep - path));
-        out->line = line <= UINT32_MAX ? (uint32_t)line : 0;
+        out->line = line;
         const char *cursor = feedback_parse_column(out, line_end, end);
         return feedback_skip_message_prefix(cursor, end);
     }

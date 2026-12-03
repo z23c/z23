@@ -13,6 +13,8 @@
  */
 
 #include "test/test_core.h"
+#include "rpc/legacy_chain_oracle.h"
+#include "chain/mmb.h"
 #include "services/header_probe.h"
 #include "config/boot_internal.h"
 #include "controllers/wallet_helpers.h"
@@ -37,6 +39,36 @@
     if ((expr)) printf("OK\n");              \
     else { printf("FAIL\n"); failures++; }   \
 } while (0)
+
+static int hp_test_mmb_bits(void)
+{
+    static const struct { const char *bits; bool valid; uint32_t value; } rows[] = {
+        {"1d00ffff", true, 0x1d00ffff}, {"1D00FFFF", true, 0x1d00ffff},
+        {"1", true, 1}, {"00000001", true, 1},
+        {"ffffffff", true, UINT32_MAX}, {"0", true, 0},
+        {"", false, 0}, {"zzzz", false, 0}, {"+1d00ffff", false, 0},
+        {"1d00ffffxyz", false, 0}, {"123456789", false, 0},
+        {" 1", false, 0}, {"0x1", false, 0}, {"-1", false, 0}, {"1 ", false, 0}
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char response[512];
+        snprintf(response, sizeof(response),
+            "HTTP/1.1 200 OK\r\n\r\n"
+            "{\"result\":{\"hash\":\"01\",\"height\":1,\"time\":2,"
+            "\"bits\":\"%s\",\"chainwork\":\"01\"}}", rows[i].bits);
+        struct mmb_leaf leaf, before;
+        memset(&leaf, 0xa5, sizeof(leaf));
+        memcpy(&before, &leaf, sizeof(leaf));
+        bool ok = legacy_chain_rpc_parse_mmb_leaf(response, &leaf);
+        HP_CHECK(rows[i].bits, ok == rows[i].valid);
+        HP_CHECK("decoded bits value", !ok || leaf.nBits == rows[i].value);
+        if (!rows[i].valid)
+            HP_CHECK("rejected header leaves output untouched",
+                     memcmp(&leaf, &before, sizeof(leaf)) == 0);
+    }
+    return failures;
+}
 
 static int64_t hp_dump_int(const char *key)
 {
@@ -741,7 +773,7 @@ static int hp_test_reinit_clears_credentials(const struct chain_params *params)
 int test_header_probe(void)
 {
     printf("\n=== header probe service tests ===\n");
-    int failures = 0;
+    int failures = hp_test_mmb_bits();
 
     const struct chain_params *params = chain_params_get();
     if (!params) {

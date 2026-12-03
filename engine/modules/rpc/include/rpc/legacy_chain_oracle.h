@@ -18,6 +18,8 @@ struct mmb_leaf;
 
 bool legacy_chain_rpc_get_block_hash_hex(int height, char out_hex[65]);
 bool legacy_chain_rpc_get_mmb_leaf(int height, struct mmb_leaf *leaf);
+/* Parse an advisory RPC header response; failure leaves the leaf untouched. */
+bool legacy_chain_rpc_parse_mmb_leaf(const char *response, struct mmb_leaf *leaf);
 bool legacy_chain_rpc_get_chainwork(const uint8_t block_hash[32],
                                     uint8_t chain_work[32]);
 

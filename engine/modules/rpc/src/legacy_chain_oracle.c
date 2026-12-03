@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
 #include "rpc/legacy_chain_oracle.h"
+#include "base/hex.h"
 
 #include "chain/mmb.h"
 #include "chain/mmr.h"                  /* MMR_COMMITMENT_INTERVAL boundary */
@@ -53,6 +54,16 @@ bool legacy_chain_rpc_get_block_hash_hex(int height, char out_hex[65])
     return ok;
 }
 
+static bool lco_bits_ok(const char *text)
+{
+    char padded[9] = "00000000";
+    uint8_t bytes[4];
+    size_t len = strlen(text);
+    if (len == 0 || len > 8) return false;
+    memcpy(padded + 8 - len, text, len);
+    return zcl_hex_decode(padded, bytes, sizeof(bytes));
+}
+
 static bool lco_mmb_header_fields_ok(const struct json_value *jh,
                                      const struct json_value *jheight,
                                      const struct json_value *jtime,
@@ -65,7 +76,7 @@ static bool lco_mmb_header_fields_ok(const struct json_value *jh,
         !jbits || jbits->type != JSON_STR ||
         !jchainwork || jchainwork->type != JSON_STR)
         return false;
-    return true;
+    return lco_bits_ok(json_get_str(jbits));
 }
 
 static void lco_mmb_fill_leaf_from_header(struct mmb_leaf *leaf,
@@ -121,9 +132,17 @@ bool legacy_chain_rpc_get_mmb_leaf(int height, struct mmb_leaf *leaf)
     if (!legacy_rpc_authenticated_call(req, &resp, err, sizeof(err)))
         return false;
 
+    ok = legacy_chain_rpc_parse_mmb_leaf(resp, leaf);
+    free(resp);
+    return ok;
+}
+
+bool legacy_chain_rpc_parse_mmb_leaf(const char *response, struct mmb_leaf *leaf)
+{
+    if (!response || !leaf) return false;
     struct json_value root = {0};
     const struct json_value *obj = NULL;
-    ok = lco_rpc_result_obj(resp, &root, &obj);
+    bool ok = lco_rpc_result_obj(response, &root, &obj);
     if (ok) {
         const struct json_value *jh = json_get(obj, "hash");
         const struct json_value *jheight = json_get(obj, "height");
@@ -140,7 +159,6 @@ bool legacy_chain_rpc_get_mmb_leaf(int height, struct mmb_leaf *leaf)
         }
     }
     json_free(&root);
-    free(resp);
     return ok;
 }
 

@@ -15,6 +15,8 @@
 #include "services/build_fabric_proof_recovery.h"
 #include "services/subordinate_work_admission.h"
 #include "services/build_fabric_worker.h"
+#include "services/build_fabric_worker_feedback.h"
+#include <errno.h>
 #include "services/build_fabric_worker_evidence.h"
 #include "config/db_service.h"
 #include "config/boot_zcode_async_proof.h"
@@ -6357,10 +6359,51 @@ int bf_proof_history_cases(void);
 int bf_proof_wiring_cases(void);
 bool bf_proof_wiring_partition_valid(void);
 
+static int bf_feedback_bounds(void)
+{
+    struct build_fabric_worker_feedback out;
+    build_fabric_worker_feedback_capture(&out,
+        "build-failure-detail=cc: file.c:4294967295:4294967295: error: broken",
+        NULL);
+    if (out.line != UINT32_MAX || out.column != UINT32_MAX) return 1;
+    build_fabric_worker_feedback_capture(&out,
+        "build-failure-detail=cc: file.c:000:007: error: broken", NULL);
+    return out.line != 0 || out.column != 7;
+}
+
+static int bf_feedback_numbers(void)
+{
+    static const char *bad[] = {
+        "4294967296", "184467440737095516160000", "+42", "-1",
+        " 42", "42x", "", "0x42"
+    };
+    struct build_fabric_worker_feedback out;
+    int failures = bf_feedback_bounds();
+    errno = ERANGE;
+    build_fabric_worker_feedback_capture(&out,
+        "build-failure-detail=cc: file.c:42:7: error: broken", NULL);
+    if (!out.present || strcmp(out.path, "file.c") != 0 ||
+        out.line != 42 || out.column != 7 || strcmp(out.message, "broken") != 0)
+        failures++;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char capture[256];
+        snprintf(capture, sizeof(capture),
+            "build-failure-detail=cc: file.c:%s:7: error: broken", bad[i]);
+        build_fabric_worker_feedback_capture(&out, capture, NULL);
+        if (out.line != 0 || out.column != 0 || out.path[0] != '\0') failures++;
+        snprintf(capture, sizeof(capture),
+            "build-failure-detail=cc: file.c:42:%s: error: broken", bad[i]);
+        build_fabric_worker_feedback_capture(&out, capture, NULL);
+        if (out.line != 42 || out.column != 0) failures++;
+    }
+    printf("feedback strict decimal coordinates: %d failures\n", failures);
+    return failures;
+}
+
 static int bf_original_cases(bool wiring)
 {
     if (!bf_proof_wiring_partition_valid()) return 1;
-    int failures = 0;
+    int failures = bf_feedback_numbers();
     failures += test_bf_production_verifier_selection();
     failures += test_bf_input_closure_root();
     failures += test_bf_migration();
