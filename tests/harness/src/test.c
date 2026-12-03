@@ -1923,6 +1923,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_boot_odelta_scan();
     *failures += test_path_check();
     *failures += test_parse_num();
+    { extern int test_duration_parse(void);
+      *failures += test_duration_parse(); }
     *failures += test_boot_progress();
     *failures += test_supervisor();
     *failures += test_supervisor_domains();

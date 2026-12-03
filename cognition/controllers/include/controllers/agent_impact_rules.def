@@ -3958,3 +3958,4 @@ AGENT_IMPACT_RULE("platform/modules/util/include/util/json_pointer.h|platform/mo
 
 /* Standalone SemVer utility and its bounded local fixtures. */
 AGENT_IMPACT_RULE("platform/modules/util/include/util/semver.h|platform/modules/util/src/semver.c|tests/harness/src/test_semver.c", "semver")
+AGENT_IMPACT_RULE("platform/modules/util/include/util/duration_parse.h|platform/modules/util/src/duration_parse.c|tests/harness/src/test_duration_parse.c", "duration_parse")
