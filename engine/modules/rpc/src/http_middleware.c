@@ -8,6 +8,9 @@
 #include "util/log_macros.h"
 
 #include <stdio.h>
+#include <errno.h>
+#include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -67,10 +70,11 @@ void rpc_http_middleware_destroy(struct rpc_http_middleware *mw)
 static int read_env_int(const char *name, int fallback, int min, int max)
 {
     const char *v = getenv(name);
-    if (!v || !*v) return fallback;
+    if (!v || !*v || isspace((unsigned char)*v)) return fallback;
     char *end = NULL;
+    errno = 0;
     long parsed = strtol(v, &end, 10);
-    if (end == v) return fallback;
+    if (errno == ERANGE || end == v || *end != '\0') return fallback;
     if (parsed < (long)min) parsed = (long)min;
     if (parsed > (long)max) parsed = (long)max;
     return (int)parsed;
@@ -188,6 +192,17 @@ static bool is_banned_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
 
 static void issue_ban_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
 {
+    int64_t now = now_unix();
+    prune_expired_bans_locked(mw, now);
+    int64_t expires = now > INT64_MAX - mw->ban_seconds
+        ? INT64_MAX : now + mw->ban_seconds;
+    for (size_t i = 0; i < mw->num_bans; i++) {
+        if (mw->bans[i].ip_be == ip_be) {
+            mw->bans[i].expires_unix = expires;
+            /* Refreshes do not issue a new ban or increment bans_issued. */
+            return;
+        }
+    }
     if (mw->num_bans >= RPC_HTTP_MW_MAX_BANS) {
         /* Replace the soonest-to-expire entry. */
         size_t soonest = 0;
@@ -196,16 +211,25 @@ static void issue_ban_locked(struct rpc_http_middleware *mw, uint32_t ip_be)
                 soonest = i;
         }
         mw->bans[soonest].ip_be        = ip_be;
-        mw->bans[soonest].expires_unix = now_unix() + mw->ban_seconds;
+        mw->bans[soonest].expires_unix = expires;
     } else {
         mw->bans[mw->num_bans].ip_be        = ip_be;
-        mw->bans[mw->num_bans].expires_unix = now_unix() + mw->ban_seconds;
+        mw->bans[mw->num_bans].expires_unix = expires;
         mw->num_bans++;
     }
     mw->stat_bans_issued++;
 }
 
 /* ── Public API ─────────────────────────────────────────────── */
+
+static void refund_global_locked(struct rpc_http_middleware *mw)
+{
+    if (mw->global_rps > 0 && mw->global_burst > 0) {
+        mw->global_bucket += 1.0;
+        if (mw->global_bucket > (double)mw->global_burst)
+            mw->global_bucket = (double)mw->global_burst;
+    }
+}
 
 enum rpc_http_decision rpc_http_middleware_check(
     struct rpc_http_middleware *mw, uint32_t client_ip_be)
@@ -247,9 +271,7 @@ enum rpc_http_decision rpc_http_middleware_check(
             /* Refund the global token so a single bursty client doesn't
              * also drain the global bucket they've already been kicked
              * off of. */
-            mw->global_bucket += 1.0;
-            if (mw->global_bucket > (double)mw->global_burst)
-                mw->global_bucket = (double)mw->global_burst;
+            refund_global_locked(mw);
             pthread_mutex_unlock(&mw->lock);
             return RPC_HTTP_RATE_LIMITED_PER_IP;
         }
@@ -271,7 +293,7 @@ void rpc_http_middleware_record_auth_fail(
     mw->stat_auth_failures++;
     struct rpc_http_mw_ip_entry *e =
         get_or_create_ip_locked(mw, client_ip_be);
-    e->auth_fails++;
+    if (e->auth_fails < INT_MAX) e->auth_fails++;
     e->last_seen_us = mono_us();
     if (e->auth_fails >= mw->auth_fail_threshold)
         issue_ban_locked(mw, client_ip_be);

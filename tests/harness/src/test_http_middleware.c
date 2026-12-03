@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <limits.h>
 
 /* htonl-style constructor — keep tests independent of <arpa/inet.h>
  * for portability. */
@@ -385,6 +386,164 @@ static int test_stats_snapshot_mirrors_struct(void)
     return failures;
 }
 
+static int test_ban_refresh_unique(void)
+{
+    int failures = 0;
+    TEST("rpc_http_mw: repeated failures refresh one ban without eviction") {
+        fresh();
+        mw.auth_fail_threshold = 1;
+        uint32_t attacker = ip_be(192, 0, 2, 1);
+        for (int i = 0; i < RPC_HTTP_MW_MAX_BANS + 10; i++)
+            rpc_http_middleware_record_auth_fail(&mw, attacker);
+        ASSERT(rpc_http_middleware_active_bans(&mw) == 1);
+        ASSERT(mw.stat_bans_issued == 1);
+        uint32_t other = ip_be(192, 0, 2, 2);
+        rpc_http_middleware_record_auth_fail(&mw, other);
+        /* Force an older expiration to prove refresh updates it in place. */
+        mw.bans[0].expires_unix = INT64_MAX;
+        for (int i = 0; i < RPC_HTTP_MW_MAX_BANS + 10; i++)
+            rpc_http_middleware_record_auth_fail(&mw, attacker);
+        ASSERT(mw.bans[0].expires_unix < INT64_MAX);
+        ASSERT(rpc_http_middleware_active_bans(&mw) == 2);
+        ASSERT(rpc_http_middleware_is_banned(&mw, other));
+        ASSERT(mw.stat_bans_issued == 2);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+/* Populate a full table without sleeps or reliance on wall-clock boundaries. */
+static void full_ban_fixture(void)
+{
+    fresh();
+    mw.auth_fail_threshold = 1;
+    mw.num_bans = RPC_HTTP_MW_MAX_BANS;
+    for (size_t i = 0; i < mw.num_bans; i++) {
+        mw.bans[i].ip_be = ip_be(10, 1, (uint8_t)(i / 256), (uint8_t)i);
+        mw.bans[i].expires_unix = INT64_MAX;
+    }
+}
+
+static int test_ban_capacity_refresh(void)
+{
+    int failures = 0;
+    TEST("rpc_http_mw: full distinct ban table survives duplicate flood") {
+        full_ban_fixture();
+        uint32_t attacker = mw.bans[RPC_HTTP_MW_MAX_BANS - 1].ip_be;
+        for (int i = 0; i < RPC_HTTP_MW_MAX_BANS + 10; i++)
+            rpc_http_middleware_record_auth_fail(&mw, attacker);
+        ASSERT(mw.num_bans == RPC_HTTP_MW_MAX_BANS);
+        ASSERT(mw.stat_bans_issued == 0);
+        for (size_t i = 0; i < mw.num_bans; i++)
+            ASSERT(mw.bans[i].ip_be ==
+                   ip_be(10, 1, (uint8_t)(i / 256), (uint8_t)i));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ban_prune_before_insert(void)
+{
+    int failures = 0;
+    TEST("rpc_http_mw: insertion prunes all expired bans before capacity check") {
+        full_ban_fixture();
+        mw.bans[1].expires_unix = 0;
+        mw.bans[3].expires_unix = 0;
+        uint32_t client = ip_be(192, 0, 2, 3);
+        rpc_http_middleware_record_auth_fail(&mw, client);
+        /* Inspect before any query can independently prune the table. */
+        ASSERT(mw.num_bans == RPC_HTTP_MW_MAX_BANS - 1);
+        ASSERT(mw.bans[0].ip_be == ip_be(10, 1, 0, 0));
+        ASSERT(mw.bans[1].ip_be == ip_be(10, 1, 0, 2));
+        ASSERT(rpc_http_middleware_is_banned(&mw, client));
+        ASSERT(mw.stat_bans_issued == 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_ban_distinct_eviction(void)
+{
+    int failures = 0;
+    TEST("rpc_http_mw: a distinct ban evicts only the earliest active ban") {
+        full_ban_fixture();
+        uint32_t oldest = mw.bans[7].ip_be;
+        mw.bans[7].expires_unix = INT64_MAX - 1;
+        uint32_t client = ip_be(192, 0, 2, 4);
+        rpc_http_middleware_record_auth_fail(&mw, client);
+        ASSERT(mw.num_bans == RPC_HTTP_MW_MAX_BANS);
+        ASSERT(mw.bans[7].ip_be == client);
+        ASSERT(!rpc_http_middleware_is_banned(&mw, oldest));
+        ASSERT(mw.stat_bans_issued == 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_env_malformed_defaults(void)
+{
+    int failures = 0;
+    TEST("rpc_http_mw: malformed integers retain safe rate defaults") {
+        const char *values[] = {"0abc", "50ms", "9999999999999999999999999999",
+                                " 0", "\t0", "0 ", "-9999999999999999999999999999"};
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+            int global_rc = setenv("ZCL_RPC_RPS", values[i], 1);
+            int per_ip_rc = setenv("ZCL_RPC_PER_IP_RPS", values[i], 1);
+            fresh();
+            rpc_http_middleware_load_from_env(&mw);
+            /* Restore env even if an assertion below fails. */
+            unsetenv("ZCL_RPC_RPS");
+            unsetenv("ZCL_RPC_PER_IP_RPS");
+            ASSERT(global_rc == 0);
+            ASSERT(per_ip_rc == 0);
+            ASSERT(mw.global_rps == 50);
+            ASSERT(mw.per_ip_rps == 5);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_auth_counter_saturation(void)
+{
+    int failures = 0;
+    TEST("rpc_http_mw: auth failure counter saturates at INT_MAX") {
+        fresh();
+        uint32_t client = ip_be(192, 0, 2, 5);
+        rpc_http_middleware_record_auth_fail(&mw, client);
+        mw.ips[0].auth_fails = INT_MAX - 1;
+        rpc_http_middleware_record_auth_fail(&mw, client);
+        rpc_http_middleware_record_auth_fail(&mw, client);
+        ASSERT(rpc_http_middleware_ip_auth_fails(&mw, client) == INT_MAX);
+        ASSERT(rpc_http_middleware_active_bans(&mw) == 1);
+        ASSERT(mw.stat_bans_issued == 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_disabled_global_refund(void)
+{
+    int failures = 0;
+    TEST("rpc_http_mw: per-IP rejection leaves disabled global bucket untouched") {
+        for (int mode = 0; mode < 2; mode++) {
+            fresh();
+            if (mode == 0) mw.global_rps = 0;
+            else mw.global_burst = 0;
+            mw.global_bucket = 7.0;
+            uint32_t client = ip_be(192, 0, 2, 6);
+            ASSERT(rpc_http_middleware_check(&mw, client) == RPC_HTTP_ALLOW);
+            mw.ips[0].bucket = 0.0;
+            /* Pin refill to the future to avoid time-dependent token recovery. */
+            mw.ips[0].last_refill_us = INT64_MAX;
+            ASSERT(rpc_http_middleware_check(&mw, client) == RPC_HTTP_RATE_LIMITED_PER_IP);
+            ASSERT(mw.global_bucket == 7.0);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* ── Entry point ────────────────────────────────────────────── */
 
 int test_http_middleware(void);
@@ -408,6 +567,13 @@ int test_http_middleware(void)
     failures += test_global_handle();
     failures += test_stats_snapshot_null_safe();
     failures += test_stats_snapshot_mirrors_struct();
+    failures += test_ban_refresh_unique();
+    failures += test_ban_capacity_refresh();
+    failures += test_ban_prune_before_insert();
+    failures += test_ban_distinct_eviction();
+    failures += test_env_malformed_defaults();
+    failures += test_auth_counter_saturation();
+    failures += test_disabled_global_refund();
 
     if (mw.initialized) rpc_http_middleware_destroy(&mw);
     /* Leave the global pointer NULL so downstream tests see the inactive path. */
