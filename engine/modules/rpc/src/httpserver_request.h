@@ -9,6 +9,18 @@
 #include "rpc/server.h"
 #include <stdbool.h>
 
+#define HTTP_MAX_BODY_BYTES (10u * 1024u * 1024u)
+
+enum rpc_http_content_length_status {
+    RPC_HTTP_LENGTH_VALID,
+    RPC_HTTP_LENGTH_INVALID,
+    RPC_HTTP_LENGTH_TOO_LARGE
+};
+
+/* NUL-terminated field value; output is set only for VALID. */
+enum rpc_http_content_length_status rpc_http_parse_content_length(
+    const char *value, size_t *length);
+
 struct rpc_http_request_context {
     const struct rpc_table *table;
     struct rpc_http_middleware *middleware;

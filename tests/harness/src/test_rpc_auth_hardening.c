@@ -16,6 +16,8 @@
 #include "rpc/http_middleware.h"
 #include "rpc/httpserver.h"
 #include "encoding/utilstrencodings.h"
+#include "../../../engine/modules/rpc/src/httpserver_request.h"
+#include "../../../engine/modules/rpc/src/httpserver_auth.h"
 
 #include "platform/socket_compat.h"
 #include <stdio.h>
@@ -581,6 +583,108 @@ static int test_metrics_auth_required(void)
     return failures;
 }
 
+static int test_strict_content_length(void)
+{
+    static const struct {
+        const char *value;
+        enum rpc_http_content_length_status status;
+        size_t length;
+    } cases[] = {
+        {" \t0010\t ", RPC_HTTP_LENGTH_VALID, 10},
+        {"0", RPC_HTTP_LENGTH_VALID, 0},
+        {"10485760", RPC_HTTP_LENGTH_VALID, HTTP_MAX_BODY_BYTES},
+        {"10485761", RPC_HTTP_LENGTH_TOO_LARGE, 0},
+        {"999999999999999999999999999999", RPC_HTTP_LENGTH_TOO_LARGE, 0},
+        {"+10", RPC_HTTP_LENGTH_INVALID, 0},
+        {"-5", RPC_HTTP_LENGTH_INVALID, 0},
+        {"10xyz", RPC_HTTP_LENGTH_INVALID, 0},
+        {"10, 10", RPC_HTTP_LENGTH_INVALID, 0},
+        {"", RPC_HTTP_LENGTH_INVALID, 0},
+        {" \t", RPC_HTTP_LENGTH_INVALID, 0},
+        {"10\v", RPC_HTTP_LENGTH_INVALID, 0},
+        {"999999999999999999999999999999x", RPC_HTTP_LENGTH_INVALID, 0},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t length = 123;
+        enum rpc_http_content_length_status status =
+            rpc_http_parse_content_length(cases[i].value, &length);
+        size_t expected = cases[i].status == RPC_HTTP_LENGTH_VALID
+            ? cases[i].length : 123;
+        bool ok = status == cases[i].status && length == expected;
+        printf("strict Content-Length [%s]... %s\n", cases[i].value,
+               ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+/* Exercise the production request handler over real sockets, without a
+ * listener, worker threads, live node, or body allocation for rejected input. */
+static bool framing_reply(const char *headers, const char *auth,
+                           const char *expected)
+{
+    platform_socket_t pair[2];
+    if (!platform_socket_pair(pair)) return false;
+    char request[1024];
+    int n = snprintf(request, sizeof(request),
+        "POST / HTTP/1.1\r\nAuthorization: Basic %s\r\n%s\r\n", auth, headers);
+    bool ok = n > 0 && (size_t)n < sizeof(request);
+    if (ok) ok = platform_socket_send_all(pair[0], request, (size_t)n);
+    if (ok) {
+        struct rpc_table table;
+        rpc_table_init(&table);
+        const struct rpc_http_request_context context = {.table = &table};
+        rpc_http_request_handle((struct rpc_conn){.fd = pair[1]}, &context);
+        pair[1] = PLATFORM_SOCKET_INVALID; /* handler closed its owned end */
+        char response[1024];
+        (void)platform_socket_set_receive_timeout(pair[0], 2000);
+        int received = platform_socket_receive(pair[0], response,
+                                               sizeof(response) - 1);
+        ok = received > 0;
+        if (ok) {
+            response[received] = '\0';
+            ok = strstr(response, expected) == response;
+        }
+    }
+    platform_socket_close(pair[0]);
+    if (pair[1] != PLATFORM_SOCKET_INVALID) platform_socket_close(pair[1]);
+    return ok;
+}
+
+static int test_post_framing(void)
+{
+    static const struct {
+        const char *headers;
+        const char *expected;
+    } cases[] = {
+        {"Content-Length: 2\r\nContent-Length: 2\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 2\r\ncOnTeNt-LeNgTh: 3\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Transfer-Encoding: chunked\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 2\r\ntRaNsFeR-EnCoDiNg: chunked\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: +10\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 10xyz\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 10, 10\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length:\r\n", "HTTP/1.1 400 Bad Request"},
+        {"Content-Length: 10485761\r\n", "HTTP/1.1 413 Payload Too Large"},
+        {"Content-Length: 999999999999999999999999999999\r\n", "HTTP/1.1 413 Payload Too Large"},
+        {"Content-Length: 10485761\r\nContent-Length: 2\r\n", "HTTP/1.1 400 Bad Request"},
+    };
+    int failures = 0;
+    rpc_http_auth_configure("u", "p", NULL, 0);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool authenticated = framing_reply(cases[i].headers, "dTpw", cases[i].expected);
+        bool unauthorized = framing_reply(cases[i].headers, "eDp5", "HTTP/1.1 401 Unauthorized");
+        bool missing = framing_reply(cases[i].headers, "", "HTTP/1.1 401 Unauthorized");
+        bool ok = authenticated && unauthorized && missing;
+        printf("POST framing case %zu (valid/bad/missing auth)... %s\n",
+               i, ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    rpc_http_auth_stop();
+    return failures;
+}
+
 /* ── Entry point ──────────────────────────────────────────────── */
 
 int test_rpc_auth_hardening(void);
@@ -600,6 +704,8 @@ int test_rpc_auth_hardening(void)
     failures += test_banned_ip_rejected_consistently();
     failures += test_loopback_subnet_exemption();
     failures += test_metrics_auth_required();
+    failures += test_strict_content_length();
+    failures += test_post_framing();
 
     if (mw.initialized) rpc_http_middleware_destroy(&mw);
 

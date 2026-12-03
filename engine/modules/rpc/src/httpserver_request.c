@@ -281,7 +281,51 @@ static bool http_handle_events_route(
     return false;
 }
 
-/* Scan the POST request headers for Content-Length and Authorization.
+static const char *http_skip_ows(const char *value)
+{
+    while (*value == ' ' || *value == '\t') value++;
+    return value;
+}
+
+enum rpc_http_content_length_status rpc_http_parse_content_length(
+    const char *value, size_t *length)
+{
+    value = http_skip_ows(value);
+    if (*value < '0' || *value > '9') return RPC_HTTP_LENGTH_INVALID;
+    size_t n = 0;
+    bool too_large = false;
+    while (*value >= '0' && *value <= '9') {
+        unsigned digit = (unsigned)(*value++ - '0');
+        if (n > (HTTP_MAX_BODY_BYTES - digit) / 10u)
+            too_large = true;
+        else if (!too_large)
+            n = n * 10u + digit;
+    }
+    value = http_skip_ows(value);
+    if (*value != '\0') return RPC_HTTP_LENGTH_INVALID;
+    if (too_large) return RPC_HTTP_LENGTH_TOO_LARGE;
+    *length = n;
+    return RPC_HTTP_LENGTH_VALID;
+}
+
+struct http_post_framing {
+    bool seen_content_length;
+    bool invalid_framing;
+    bool body_too_large;
+};
+
+static void http_post_content_length(struct http_post_framing *framing,
+                                      const char *value, size_t *length)
+{
+    if (framing->seen_content_length) framing->invalid_framing = true;
+    framing->seen_content_length = true;
+    enum rpc_http_content_length_status status =
+        rpc_http_parse_content_length(value, length);
+    if (status == RPC_HTTP_LENGTH_INVALID) framing->invalid_framing = true;
+    if (status == RPC_HTTP_LENGTH_TOO_LARGE) framing->body_too_large = true;
+}
+
+/* Scan the POST request headers for framing and Authorization.
  * Returns false only on the header-count guard, which is terminal for
  * the caller. Keeps its own HTTP_MAX_REQUEST_HEADERS counter. */
 static bool http_post_read_headers(
@@ -290,29 +334,42 @@ static bool http_post_read_headers(
     size_t line_sz,
     size_t *content_length,
     char *auth_value,
-    size_t auth_value_sz)
+    size_t auth_value_sz,
+    struct http_post_framing *framing)
 {
     int post_hdrs = 0;
     while (read_line(conn, line, line_sz)) {
         if (line[0] == '\0') break;
         if (++post_hdrs > HTTP_MAX_REQUEST_HEADERS) return false;
         if (strncasecmp(line, "Content-Length:", 15) == 0) {
-            char *endp = NULL;
-            long v = strtol(line + 15, &endp, 10);
-            if (endp == line + 15 || v < 0 || v > 10 * 1024 * 1024)
-                *content_length = 0;
-            else
-                *content_length = (size_t)v;
+            http_post_content_length(framing, line + 15, content_length);
         }
+        if (strncasecmp(line, "Transfer-Encoding:", 18) == 0)
+            framing->invalid_framing = true;
         if (strncasecmp(line, "Authorization:", 14) == 0)
             snprintf(auth_value, auth_value_sz, "%s", line + 14);
     }
     return true;
 }
 
+static bool http_post_framing_valid(struct rpc_conn *conn,
+                                    const struct http_post_framing *framing)
+{
+    if (!framing->invalid_framing && !framing->body_too_large) return true;
+    bool invalid = framing->invalid_framing;
+    char errbuf[256];
+    size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
+        RPC_INVALID_REQUEST,
+        invalid ? "Invalid request framing" : "Request body too large",
+        NULL, NULL);
+    rpc_conn_send_response(conn, invalid ? 400 : 413,
+        invalid ? "Bad Request" : "Payload Too Large", errbuf, elen);
+    return false;
+}
+
 /* Non-POST rejection, POST header scan, Basic-auth gate and the body
  * bounds check. Returns false when the caller must go to its single
- * exit; only the oversize-body branch sends a response first. */
+ * exit; framing errors are reported only after authentication. */
 static bool http_parse_and_authenticate_post(
     struct rpc_conn *conn,
     const struct rpc_http_request_context *context,
@@ -334,8 +391,9 @@ static bool http_parse_and_authenticate_post(
     }
 
     char auth_value[512] = {0};
+    struct http_post_framing framing = {0};
     if (!http_post_read_headers(conn, line, line_sz, content_length,
-                                auth_value, sizeof(auth_value)))
+                                auth_value, sizeof(auth_value), &framing))
         return false;
 
     if (!rpc_http_auth_check(auth_value[0] ? auth_value : NULL)) {
@@ -352,19 +410,8 @@ static bool http_parse_and_authenticate_post(
         rpc_http_middleware_record_success(context->middleware,
                                            client_ip_be);
 
-    if (*content_length == 0 || *content_length > 10 * 1024 * 1024) {
-        if (*content_length > 10 * 1024 * 1024) {
-            char errbuf[256];
-            size_t elen = json_rpc_error_response(errbuf, sizeof(errbuf),
-                RPC_INVALID_REQUEST, "Request body too large", NULL,
-                NULL);
-            rpc_conn_send_response(conn, 413, "Payload Too Large",
-                          errbuf, elen);
-        }
-        return false;
-    }
-
-    return true;
+    if (!http_post_framing_valid(conn, &framing)) return false;
+    return *content_length != 0;
 }
 
 /* A request that reached the fast lane but is not allowlisted (the
