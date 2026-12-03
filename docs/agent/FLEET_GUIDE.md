@@ -83,7 +83,8 @@ Use `dev agent mail ack <cursor>` to persist the consumed cursor; inspect
 `discover describe dev.agent.mail` for exact-read inputs and the current schema.
 `fleet steer send` reports `recipient_presence` as `fresh`, `stale` or
 `none`. Optional `require_ready=true` refuses non-fresh recipients per item;
-without it, sending keeps the ordinary append behavior.
+without it, sending keeps the ordinary append behavior. Each accepted item
+returns its work `ref` alongside its mail sequence, including on a duplicate retry.
 
 ```sh
 build/bin/z23-dev dev agent mail post --to=<box-or-*> --kind=note --body="<text>" --ref=<ref>
@@ -101,7 +102,10 @@ build/bin/z23-dev dev agent mail wait   # bounded wait for the next row
   `..` segment.
 - A gateway agent reads its own mailbox with `fleet.steer.mailbox`
   (`z23 fleet steer mailbox --to=<label>`). A grant needs the `brief` scope
-  and may read only the mailbox addressed to its own label.
+  and may read only the mailbox addressed to its own label. With the
+  `evidence` scope, a clipped row with a work reference includes
+  `evidence_input`. Pass that object directly to `steer_evidence` using the
+  same sign-in to read the full `object.body` for that exact row.
 - Who reads what: mail goes to the recipient label and to the lander;
   `steer_brief` shows the fleet; exact mail comes from `steer_evidence` with
   `type=mail` and the four locator fields.

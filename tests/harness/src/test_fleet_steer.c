@@ -1849,6 +1849,7 @@ static int fmx_t_duplicate(void)
         ASSERT_STR_EQ(json_get_str(json_get(row, "route_snapshot")), "local");
         v = json_get(row, "seq");
         ASSERT(v && v->type == JSON_INT);
+        ASSERT_STR_EQ(json_get_str(json_get(row, "ref")), "pump-check");
         seq1 = json_get_int(v);
         fmx_end(&s);
         before = fmx_mail_count();
@@ -1866,6 +1867,7 @@ static int fmx_t_duplicate(void)
         out = fmx_arr(&s, "items");
         row = json_at(out, 0);
         ASSERT_STR_EQ(json_get_str(json_get(row, "route_snapshot")), "local");
+        ASSERT_STR_EQ(json_get_str(json_get(row, "ref")), "pump-check");
         v = json_get(row, "seq");
         ASSERT(v && v->type == JSON_INT);
         seq2 = json_get_int(v);
@@ -8010,13 +8012,10 @@ static void fmx_mbox_seed(void)
 static bool fmx_mbox_exact_body(const char *grant, const struct json_value *row)
 {
     struct fmx_call e;
-    const char *keys[] = {"stream", "row_offset", "seq", "row_sha3"};
-    fmx_evidence(&e, grant, "mail", "big-1");
-    bool ok = true;
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        const struct json_value *v = json_get(row, keys[i]);
-        ok = ok && v && json_push_kv(&e.input, keys[i], v);
-    }
+    const struct json_value *input = json_get(row, "evidence_input");
+    fmx_begin(&e, FMX_EVIDENCE_PATH, "zcl.fleet_steer_evidence.v1");
+    bool ok = input && json_size(input) == 6 && json_copy_checked(&e.input, input) &&
+        json_push_kv_str(&e.input, "grant", grant);
     ok = ok && fmx_run(&e, zcl_native_handle_fleet_steer_evidence) && fmx_ok(&e);
     const struct json_value *obj = ok ? fmx_get(&e, "object") : NULL;
     const char *body = obj ? fmx_wstr(obj, "body") : "";
@@ -8503,6 +8502,7 @@ static int fmx_t_mailbox(void)
                     ASSERT_EQ((int)json_get_int(json_get(r, "body_bytes")), 2000);
                     ASSERT(fmx_mbox_exact_body(grant, r));
                 } else {
+                    ASSERT(json_get(r, "evidence_input") == NULL);
                     ASSERT(strlen(json_get_str(json_get(r, "body"))) < 480);
                 }
             }
@@ -8553,6 +8553,14 @@ static int fmx_t_mailbox(void)
         ASSERT(fmx_ok(&c));
         ASSERT_EQ((int)fmx_int(&c, "count"), 5);
         ASSERT(fmx_bool(&c, "more"));
+        fmx_end(&c);
+        fmx_mbox_call(&c, grant, "alice", NULL, 5);
+        (void)json_push_kv_str(&c.input, "ref", "big-1");
+        ASSERT(fmx_run(&c, zcl_native_handle_fleet_steer_mailbox));
+        ASSERT(fmx_ok(&c));
+        const struct json_value *clipped = json_at(fmx_arr(&c, "rows"), 0);
+        ASSERT(clipped && json_get_bool(json_get(clipped, "body_truncated")));
+        ASSERT(json_get(clipped, "evidence_input") == NULL);
         fmx_end(&c);
         fmx_mbox_call(&c, grant, "carol", NULL, 5);
         ASSERT(fmx_run(&c, zcl_native_handle_fleet_steer_mailbox));

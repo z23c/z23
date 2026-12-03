@@ -8968,6 +8968,7 @@ static void fmc_send_item_accept(struct json_value *items, size_t index,
     json_set_object(&item);
     (void)json_push_kv_int(&item, "index", (long long)index);
     (void)json_push_kv_str(&item, "to", f->to);
+    (void)json_push_kv_str(&item, "ref", f->ref ? f->ref : "");
     fmc_payload_sum(f->to, f->body, f->ref, from, f->kind, sum);
     if (!fmc_escape(f->ref ? f->ref : "", eref, sizeof(eref)))
         eref[0] = '\0';
@@ -9782,15 +9783,23 @@ static bool fmc_evidence_kind_match(const struct zcl_command_request *req,
            strcmp(json_get_str(value), kind) == 0;
 }
 
+static bool fmc_copy_mail_selector(struct json_value *dst, const struct json_value *src)
+{
+    static const char *const keys[] = {"ref", "stream", "row_offset", "seq", "row_sha3"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const struct json_value *value = json_get(src, keys[i]);
+        if (!value || !json_push_kv(dst, keys[i], value)) return false;
+    }
+    return true;
+}
+
 static void fmc_evidence_mail_exact(const struct zcl_command_request *req,
     struct zcl_command_reply *reply)
 {
     struct fmc_sub sub;
     fmc_sub_begin(&sub, "zcl.agent_mail.v1", req, "dev.agent.mail");
-    const char *const keys[] = {"ref", "stream", "row_offset", "seq", "row_sha3"};
-    bool ready = sub.valid && json_push_kv_str(&sub.input, "action", "exact");
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++)
-        ready = json_push_kv(&sub.input, keys[i], json_get(req->input, keys[i])) && ready;
+    bool ready = sub.valid && json_push_kv_str(&sub.input, "action", "exact") &&
+        fmc_copy_mail_selector(&sub.input, req->input);
     if (ready) fmc_mail_invoke(&sub, false);
     if (!ready || sub.reply.status != ZCL_COMMAND_STATUS_PASSED)
         fmc_fail(reply, "EVIDENCE_UNAVAILABLE", "exact retained mail did not match or answer", "dev.agent.mail");
@@ -11243,6 +11252,7 @@ struct fmc_mbox {
     size_t emitted;
     size_t limit;
     size_t bodies_truncated;
+    bool evidence_available;
 };
 
 static void fmc_mbox_screen_line(struct fmc_mbox *m, const struct fmc_row *v)
@@ -11292,6 +11302,18 @@ static bool fmc_mbox_fields(struct json_value *o, const struct fmc_row *v,
         fmc_row_locator(o, v);
 }
 
+static bool fmc_mbox_evidence_input(struct json_value *row, bool eligible)
+{
+    if (!eligible) return true;
+    struct json_value input;
+    json_init(&input);
+    json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "type", "mail") &&
+        fmc_copy_mail_selector(&input, row) && json_push_kv(row, "evidence_input", &input);
+    json_free(&input);
+    return ok;
+}
+
 /* Append one row; false when the row bytes would pass the page bound (the
  * caller stops BEFORE this row so the cursor stays exact). */
 static bool fmc_mbox_add(struct fmc_mbox *m, const struct fmc_row *v)
@@ -11305,7 +11327,8 @@ static bool fmc_mbox_add(struct fmc_mbox *m, const struct fmc_row *v)
     body[take] = '\0';
     json_init(&o);
     json_set_object(&o);
-    ok = fmc_mbox_fields(&o, v, body, take, full);
+    ok = fmc_mbox_fields(&o, v, body, take, full) &&
+        fmc_mbox_evidence_input(&o, m->evidence_available && take < full && v->ref[0]);
     size = ok ? json_write(&o, NULL, 0) + 1 : 0;
     if (!ok || (m->emitted > 0 && m->bytes + size > FMC_MBOX_ROW_BYTES) ||
         !json_push_back(&m->rows, &o)) {
@@ -11531,6 +11554,7 @@ static void fmc_do_mailbox(const struct zcl_command_request *req,
     const char *why = NULL;
     memset(&m, 0, sizeof(m));
     json_init(&m.rows);
+    m.evidence_available = !who->grant || fmc_scope_has(who->scopes, "evidence");
     json_set_array(&m.rows);
     if (!fmc_mbox_inputs(req, reply, &m, &r.to, &r.from, &r.prefix))
         goto done;
