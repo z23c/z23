@@ -11336,11 +11336,15 @@ static bool fmc_mbox_since_push(struct json_value *input, const char *tok)
     return json_push_kv_str(input, "since", tok);
 }
 
-/* One mail-leaf page for (tok, to, from) into sub. NULL on success. */
+/* One mail-leaf page for (tok, to, from) into sub. NULL on success.
+ * Uses brief_drain=true so intermediate pages skip redundant full-file
+ * max-seq scans (mailbox reads only rows, next_since and truncated; the
+ * final page still falls back to the public path inside dev.agent.mail). */
 static const char *fmc_mbox_pull(struct fmc_sub *sub,
                                  const struct zcl_command_request *req,
                                  const char *tok, const char *to,
-                                 const char *from)
+                                 const char *from, char *why_buf,
+                                 size_t why_cap)
 {
     const struct json_value *next, *arr, *tr;
     fmc_sub_begin(sub, "zcl.agent_mail.v1", req, "dev.agent.mail");
@@ -11351,14 +11355,14 @@ static const char *fmc_mbox_pull(struct fmc_sub *sub,
         !json_push_kv_str(&sub->input, "to", to) ||
         (from && from[0] && !json_push_kv_str(&sub->input, "from", from)))
         return "allocation_failed";
-    fmc_mail_invoke(sub, false);
+    fmc_mail_invoke(sub, true);
     sub->ran = true;
     next = json_get(&sub->reply.data, "next_since");
     arr = json_get(&sub->reply.data, "rows");
     tr = json_get(&sub->reply.data, "truncated");
     if (!fmc_mail_page_valid(sub, next && next->type == JSON_STR
                                       ? json_get_str(next) : NULL, arr, tr))
-        return "sibling_refused";
+        return fmc_mail_page_why(sub, why_buf, why_cap);
     return NULL;
 }
 
@@ -11407,13 +11411,15 @@ struct fmc_mbox_run {
  * names the row to resume on. NULL on success, else the refusal reason. */
 static const char *fmc_mbox_scan(struct fmc_mbox *m,
                                  const struct zcl_command_request *req,
-                                 struct fmc_mbox_run *r)
+                                 struct fmc_mbox_run *r, char *why_buf,
+                                 size_t why_cap)
 {
     struct fmc_sub sub;
     const struct json_value *arr;
     char next[FMC_MAIL_SINCE_CAP];
     size_t n, i, matched = 0, plen = r->prefix ? strlen(r->prefix) : 0;
-    const char *why = fmc_mbox_pull(&sub, req, r->tok, r->to, r->from);
+    const char *why = fmc_mbox_pull(&sub, req, r->tok, r->to, r->from,
+                                    why_buf, why_cap);
     if (why) {
         fmc_sub_end(&sub);
         return why;
@@ -11451,12 +11457,25 @@ static const char *fmc_mbox_scan(struct fmc_mbox *m,
     return NULL;
 }
 
+static void fmc_mbox_fail(struct zcl_command_reply *reply, const char *why)
+{
+    if (why && strcmp(why, "MAIL_CURSOR_STALE") == 0) {
+        fmc_fail(reply, "MAIL_CURSOR_STALE",
+                 "the mailbox cursor is stale; replay from the start",
+                 "dev.agent.mail");
+        return;
+    }
+    fmc_fail(reply, "MAILBOX_UNAVAILABLE", "the mail store did not answer",
+             (why && why[0]) ? why : "dev.agent.mail");
+}
+
 static void fmc_do_mailbox(const struct zcl_command_request *req,
                            struct zcl_command_reply *reply,
                            const struct fmc_caller *who)
 {
     struct fmc_mbox m;
     struct fmc_mbox_run r = {.more = true};
+    char why_buf[64] = "";
     const char *why = NULL;
     memset(&m, 0, sizeof(m));
     json_init(&m.rows);
@@ -11479,10 +11498,9 @@ static void fmc_do_mailbox(const struct zcl_command_request *req,
     (void)snprintf(r.out, sizeof(r.out), "%s", r.tok);
     for (int page = 0; page < FMC_MBOX_PAGES_MAX && r.more && !r.full && !why;
          page++)
-        why = fmc_mbox_scan(&m, req, &r);
+        why = fmc_mbox_scan(&m, req, &r, why_buf, sizeof(why_buf));
     if (why) {
-        fmc_fail(reply, "MAILBOX_UNAVAILABLE", "the mail store did not answer",
-                 "dev.agent.mail");
+        fmc_mbox_fail(reply, why);
         goto done;
     }
     fmc_mbox_finish(reply, &m, r.to, r.out, r.more,

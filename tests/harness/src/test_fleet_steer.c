@@ -8554,6 +8554,53 @@ static int fmx_t_mailbox(void)
     return failures;
 }
 
+static int fmx_t_mailbox_drain_and_stale(void)
+{
+    int failures = 0;
+    TEST("mailbox: brief_drain skips intermediate max-seq scans and surfaces MAIL_CURSOR_STALE") {
+        struct fmx_call c;
+        char cursor[512] = "";
+        char ref[32];
+        fmx_isolate("mailbox_drain_stale");
+        fmx_prime_mail();
+        for (int i = 1; i <= 150; i++) {
+            (void)snprintf(ref, sizeof(ref), "%s-%03d", i == 150 ? "hit" : "miss", i);
+            fmx_seed_inbox("peer", "2026-09-19T00:00:00Z", i, "bob", "alice",
+                           "note", "mailbox payload", ref);
+        }
+        (void)zcl_devagent_mail_test_max_seq_scans(true);
+        fmx_mbox_call(&c, NULL, "alice", NULL, 20);
+        (void)json_push_kv_str(&c.input, "ref", "hit-");
+        ASSERT(fmx_run(&c, zcl_native_handle_fleet_steer_mailbox));
+        ASSERT(fmx_ok(&c));
+        size_t scans = zcl_devagent_mail_test_max_seq_scans(false);
+        ASSERT_EQ((int)fmx_int(&c, "count"), 1);
+        ASSERT(!fmx_bool(&c, "more"));
+        /* Three 64-row pages drained across 2 streams (inbox.prime + inbox.peer);
+         * only the final-page public fallback scans each stream for max seq
+         * (2 scans total, instead of 3 pages * 2 streams = 6). */
+        ASSERT_EQ(scans, (size_t)2);
+        (void)snprintf(cursor, sizeof(cursor), "%s", fmx_str(&c, "cursor_token"));
+        ASSERT(strchr(cursor, '|') != NULL);
+        fmx_end(&c);
+
+        /* Truncating/replacing the stream after a valid cursor must return
+         * MAIL_CURSOR_STALE rather than generic MAILBOX_UNAVAILABLE. */
+        fmx_state_file("mail", "inbox.peer.jsonl", "\n", false);
+        fmx_mbox_call(&c, NULL, "alice", cursor, 20);
+        ASSERT(fmx_run(&c, zcl_native_handle_fleet_steer_mailbox));
+        ASSERT(!fmx_ok(&c));
+        ASSERT_STR_EQ(c.reply.error.code, "MAIL_CURSOR_STALE");
+        ASSERT(strstr(c.reply.error.message, "stale") != NULL);
+        ASSERT(strstr(c.reply.error.message, "replay from the start") != NULL);
+        fmx_end(&c);
+        fmx_restore();
+        PASS();
+    } _test_next:;
+    fmx_restore();
+    return failures;
+}
+
 static int fmx_t_candidate_reports(void)
 {
     int failures = 0;
@@ -14704,6 +14751,7 @@ int test_fleet_steer(void)
     failures += fmx_t_disposition_hint();
     failures += fmx_t_disposition_invalid();
     failures += fmx_t_mailbox();
+    failures += fmx_t_mailbox_drain_and_stale();
     failures += fmx_t_peer_grants();
     failures += fmx_t_revoke_cancels_queued();
     failures += fmx_t_revoke_running();
