@@ -11,6 +11,7 @@
 
 #include "storage/event_log.h"
 #include "storage/projection_consumer.h"
+#include "storage/projection_util.h"
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -25,6 +26,39 @@
 struct fixture_ctx {
     int apply_calls;
 };
+
+static bool exec_sql(sqlite3 *db, const char *sql, const char *ctx)
+{
+    (void)ctx;
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static int t_metadata_numbers(void)
+{
+    int failures = 0;
+    sqlite3 *db = NULL;
+    PC_CHECK("metadata fixture open", sqlite3_open(":memory:", &db) == SQLITE_OK);
+    PC_CHECK("metadata fixture schema", exec_sql(db,
+        "CREATE TABLE projection_meta(k TEXT PRIMARY KEY,v TEXT)", "fixture"));
+    const char *values[] = {"-1", "+5", " 5", "123junk", "",
+        "18446744073709551616", "123\0junk", "0", "0005",
+        "18446744073709551615"};
+    const int lengths[] = {2, 2, 2, 7, 0, 20, 8, 1, 4, 20};
+    const uint64_t expected[] = {0, 0, 0, 0, 0, 0, 0, 0, 5, UINT64_MAX};
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        sqlite3_stmt *s = NULL;
+        int rc = sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO projection_meta VALUES('number',?)",
+            -1, &s, NULL);
+        PC_CHECK("metadata fixture prepare", rc == SQLITE_OK);
+        sqlite3_bind_text(s, 1, values[i], lengths[i], SQLITE_STATIC);
+        PC_CHECK("metadata fixture write", sqlite3_step(s) == SQLITE_DONE); // raw-sql-ok:test-fixture
+        sqlite3_finalize(s);
+        PC_CHECK("strict metadata number", meta_get_u64(db, "number") == expected[i]);
+    }
+    sqlite3_close(db);
+    return failures;
+}
 
 static bool fixture_ensure_schema(sqlite3 *db, void *ctx)
 {
@@ -221,6 +255,7 @@ static int t_rebuild_null_safe(void)
 int test_projection_consumer(void)
 {
     int failures = 0;
+    failures += t_metadata_numbers();
     printf("\n=== projection_consumer tests ===\n");
     failures += t_open_close_empty();
     failures += t_rebuild_replays_from_zero();

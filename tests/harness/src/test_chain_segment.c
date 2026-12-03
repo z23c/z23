@@ -492,11 +492,52 @@ static int cs_absent_dir_store_empty(void)
     return failures;
 }
 
+static int cs_filename_case(const char *name, bool stored, bool parsed)
+{
+    int failures = 0;
+    char dir[256], path[512], err[256];
+    test_make_tmpdir(dir, sizeof(dir), "chain_segment", "filename");
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    CS_CHECK("filename fixture created", f != NULL);
+    if (f) CS_CHECK("filename fixture closed", fclose(f) == 0);
+    struct chain_segment_store *store = NULL;
+    enum cseg_status st = chain_segment_store_open(dir, &store, err, sizeof(err));
+    CS_CHECK(name, st == CSEG_OK && chain_segment_store_have(store) == stored);
+    chain_segment_store_close(store);
+    st = chain_segment_manifest_rebuild(dir, err, sizeof(err));
+    CS_CHECK("collector parses exact filename", parsed ? st != CSEG_OK
+                                                     : st == CSEG_OK);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int cs_filename_parsing(void)
+{
+    const char *invalid[] = {
+        "seg-0-100.dat.bak.t", "seg--1-100.dat", "seg-+1-100.dat",
+        "seg- 1-100.dat", "seg-999999999999-100.dat",
+        "seg-1--1.dat", "seg-1-+1.dat", "seg-1- 1.dat",
+        "seg-1-4294967296.dat", "seg-18446744073709551616-1.dat",
+        "seg-1-18446744073709551616.dat", "seg-4294967295-1.dat",
+        "seg-1-1.datx", "seg-1-1.da", "seg--1.dat", "seg-1-.dat"
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        failures += cs_filename_case(invalid[i], false, false);
+    failures += cs_filename_case("seg-0-100.dat", true, true);
+    failures += cs_filename_case("seg-4294967294-1.dat", true, true);
+    failures += cs_filename_case("seg-0001-0002.dat", true, true);
+    failures += cs_filename_case("seg-0-0.dat", false, true);
+    return failures;
+}
+
 int test_chain_segment(void);
 int test_chain_segment(void)
 {
     printf("\n=== chain_segment tests ===\n");
     int failures = 0;
+    failures += cs_filename_parsing();
     failures += cs_index_bounds();
     failures += cs_roundtrip_read_back();
     failures += cs_manifest_root_stability();

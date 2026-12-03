@@ -3084,6 +3084,73 @@ static int t_marker_failure_reopens_from_bootstrap(void)
     return failures;
 }
 
+/* A minimal store isolates the ledger parser from migration execution. */
+static bool db_mig_numeric_ledger_fixture(const char *path, const char *value)
+{
+    sqlite3 *raw = NULL;
+    bool ok = sqlite3_open(path, &raw) == SQLITE_OK;
+    if (ok)
+        ok = db_mig_exec_raw(raw,
+            "CREATE TABLE node_state(key TEXT PRIMARY KEY,value BLOB);"
+            "INSERT INTO node_state VALUES('schema_version',X'00000000');"
+            "CREATE TABLE schema_migrations(version TEXT)") &&
+            db_mig_stamp_schema(raw, NODE_DB_SCHEMA_LATEST);
+    char sql[256];
+    int n = snprintf(sql, sizeof(sql),
+        "INSERT INTO schema_migrations VALUES(%s)", value);
+    if (ok)
+        ok = n > 0 && (size_t)n < sizeof(sql) && db_mig_exec_raw(raw, sql);
+    sqlite3_close(raw);
+    return ok;
+}
+
+static int db_mig_numeric_ledger_case(const char *value, const char *detail)
+{
+    int failures = 0;
+    char dir[256], path[512];
+    db_mig_path(dir, sizeof(dir), "numeric_ledger");
+    mkdir_p(dir);
+    snprintf(path, sizeof(path), "%s/node.db", dir);
+    TEST("db_mig: migration ledger numeric text is parsed exactly") {
+        ASSERT(db_mig_numeric_ledger_fixture(path, value));
+        struct db_mig_family_snapshot before, after;
+        ASSERT(db_mig_snapshot_family(path, &before));
+        struct node_db_schema_preflight pf =
+            node_db_schema_preflight_existing(path);
+        fprintf(stderr, "migration ledger value=%s detail=%s\n", value, pf.detail);
+        ASSERT_EQ(pf.state, detail ? NODE_DB_SCHEMA_PREFLIGHT_UNKNOWN :
+                                   NODE_DB_SCHEMA_PREFLIGHT_SUPPORTED);
+        if (detail)
+            ASSERT_STR_EQ(pf.detail, detail);
+        ASSERT(db_mig_snapshot_family(path, &after));
+        ASSERT(db_mig_family_same(&before, &after));
+        PASS();
+    } _test_next:;
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static int t_numeric_migration_ledger_preflight(void)
+{
+    int failures = 0;
+    const char *malformed = "SCHEMA_VERSION_UNKNOWN: malformed migration ledger";
+    static const char *invalid[] = {
+        "''", "' 1'", "'1 '", "'+1'", "'-1'", "'1x'", "'1.0'",
+        "'1e0'", "'0x1'", "'2147483648'", "'4294967296'",
+        "'9999999999'", "'00000000000'", "'999999999999999999999999999999'",
+        "CAST(X'310032' AS TEXT)", "CAST(X'FF' AS TEXT)"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        failures += db_mig_numeric_ledger_case(invalid[i], malformed);
+    failures += db_mig_numeric_ledger_case("'0'", NULL);
+    failures += db_mig_numeric_ledger_case("'0000000001'", NULL);
+    /* INT_MAX parses successfully; it is refused only because it exceeds
+     * the supported schema marker, with a distinct contradiction verdict. */
+    failures += db_mig_numeric_ledger_case("'2147483647'",
+        "SCHEMA_VERSION_UNKNOWN: marker contradicts migration ledger");
+    return failures;
+}
+
 int test_db_migration_idempotent(void);
 
 int test_db_migration_idempotent(void)
@@ -3091,6 +3158,7 @@ int test_db_migration_idempotent(void)
     printf("\n=== db_migration_idempotent tests ===\n");
     int failures = 0;
     mkdir_p("./test-tmp");
+    failures += t_numeric_migration_ledger_preflight();
     failures += t_marker_failure_reopens_from_bootstrap();
     failures += t_v40_duplicate_purchase_orders();
     failures += t_fresh_reaches_latest();

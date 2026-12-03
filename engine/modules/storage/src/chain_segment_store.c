@@ -65,14 +65,25 @@ struct chain_segment_store {
  * writer's parse_seg_name is static in chain_segment.c). */
 static bool css_parse_name(const char *name, uint32_t *fh, uint32_t *cnt)
 {
-    unsigned f = 0, c = 0;
-    char tail = 0;
-    if (sscanf(name, "seg-%u-%u.da%c", &f, &c, &tail) == 3 && tail == 't' &&
-        name[strlen(name) - 1] == 't') {
-        *fh = f; *cnt = c;
-        return true;
+    if (strncmp(name, "seg-", 4) != 0) return false;
+    const char *p = name + 4;
+    uint32_t values[2];
+    for (unsigned i = 0; i < 2; i++) {
+        if (*p < '0' || *p > '9') return false;
+        char *end = NULL;
+        errno = 0;
+        unsigned long long value = strtoull(p, &end, 10);
+        if (errno == ERANGE || value > UINT32_MAX) return false;
+        values[i] = (uint32_t)value;
+        if (i == 0) {
+            if (*end != '-') return false;
+            p = end + 1;
+        } else if (strcmp(end, ".dat") != 0) return false;
     }
-    return false;
+    if (values[1] > UINT32_MAX - values[0]) return false;
+    *fh = values[0];
+    *cnt = values[1];
+    return true;
 }
 
 static int css_entry_cmp(const void *a, const void *b)

@@ -35,6 +35,7 @@
 #include "json/json.h"
 #include "platform/time_compat.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <sqlite3.h>
 #include <stdbool.h>
@@ -75,7 +76,14 @@ static inline uint64_t meta_get_u64(sqlite3 *db, const char *key)
     rc = sqlite3_step(s);  // raw-sql-ok:projection-primitive
     if (rc == SQLITE_ROW) {
         const unsigned char *txt = sqlite3_column_text(s, 0);
-        if (txt) v = (uint64_t)strtoull((const char *)txt, NULL, 10);
+        int len = sqlite3_column_bytes(s, 0);
+        if (txt && len > 0 && txt[0] >= '0' && txt[0] <= '9') {
+            char *end = NULL;
+            errno = 0;
+            unsigned long long parsed = strtoull((const char *)txt, &end, 10);
+            if (errno != ERANGE && end == (const char *)txt + len)
+                v = (uint64_t)parsed;
+        }
     }
     sqlite3_finalize(s);
     return v;
