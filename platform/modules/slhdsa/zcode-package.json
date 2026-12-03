@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "zclassic23/slhdsa",
-  "semver": "0.1.0-dev.1",
+  "semver": "0.1.0-dev.2",
   "language": "c23",
   "license": "Apache-2.0",
   "include_dir": "include",

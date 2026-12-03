@@ -5776,7 +5776,8 @@ $(ZCODE_PACKAGE_MLKEM_TEST_BIN): platform/modules/mlkem/tests/test_mlkem.c \
 zcode-package-slhdsa-test: $(ZCODE_PACKAGE_SLHDSA_TEST_BIN)
 	@$(ZCODE_PACKAGE_SLHDSA_TEST_BIN)
 $(ZCODE_PACKAGE_SLHDSA_TEST_BIN): platform/modules/slhdsa/tests/test_slhdsa.c \
-		$(wildcard platform/modules/slhdsa/src/*.c) platform/modules/slhdsa/src/slhdsa_internal.h \
+		$(wildcard platform/modules/slhdsa/src/*.c) $(wildcard platform/modules/slhdsa/include/slhdsa/*.h) \
+		platform/modules/slhdsa/src/slhdsa_internal.h \
 		platform/modules/slhdsa/tests/slhdsa_vectors.h platform/modules/slhdsa/tests/slhdsa_verify_vectors.h platform/modules/sha3/src/sha3.c \
 		platform/modules/base/src/cleanse.c
 	@mkdir -p $(dir $@)
@@ -5842,7 +5843,8 @@ $(ZCODE_PACKAGE_MLKEM_ASAN_BIN): platform/modules/mlkem/tests/test_mlkem.c \
 	    -Iplatform/modules/base/include -o $@ $(filter %.c,$^)
 
 $(ZCODE_PACKAGE_SLHDSA_ASAN_BIN): platform/modules/slhdsa/tests/test_slhdsa.c \
-		$(wildcard platform/modules/slhdsa/src/*.c) platform/modules/slhdsa/src/slhdsa_internal.h \
+		$(wildcard platform/modules/slhdsa/src/*.c) $(wildcard platform/modules/slhdsa/include/slhdsa/*.h) \
+		platform/modules/slhdsa/src/slhdsa_internal.h \
 		platform/modules/slhdsa/tests/slhdsa_vectors.h platform/modules/slhdsa/tests/slhdsa_verify_vectors.h platform/modules/sha3/src/sha3.c \
 		platform/modules/base/src/cleanse.c
 	@mkdir -p $(dir $@)

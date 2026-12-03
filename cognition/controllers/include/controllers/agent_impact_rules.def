@@ -50,6 +50,8 @@ AGENT_IMPACT_RULE("tests/harness/src/test_scratch_reap_cases.c", "boot_shutdown_
 AGENT_IMPACT_RULE("tests/harness/src/test_semantic_manifest.c", "test_semantic_manifest test_semantic_sensor")
 AGENT_IMPACT_RULE("tests/harness/src/test_simnet_trace.c", "test_simnet_trace")
 AGENT_IMPACT_RULE("tests/harness/src/test_slhdsa.c", "boot_shutdown_marker make_lint_gates test_group_selector test_slhdsa test_test_group_selector")
+AGENT_IMPACT_RULE("tests/harness/src/test_slhdsa_envelope.c", "slhdsa_envelope")
+AGENT_IMPACT_RULE("platform/modules/slhdsa/", "slhdsa slhdsa_envelope")
 AGENT_IMPACT_RULE("tests/harness/src/test_snapshot_shielded_mutants.c", "boot_shutdown_marker coins fold_inram_crash_proof make_lint_gates snapshot_apply_coins_kv snapshot_shielded test_group_selector test_test_group_selector utxo_snapshot_loader")
 AGENT_IMPACT_RULE("tests/harness/src/test_soak_harness.c", "boot_shutdown_marker make_lint_gates test_group_selector test_soak_harness test_test_group_selector")
 AGENT_IMPACT_RULE("tests/harness/src/test_store_e2e_gate.c", "boot_shutdown_marker make_lint_gates test_group_selector test_store_e2e_gate test_store_e2e_shielded test_test_group_selector")

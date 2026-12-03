@@ -1173,6 +1173,7 @@ static void run_full_suite_foundation(int *failures)
     { extern int test_test_fdt(void); *failures += test_test_fdt(); }
     { extern int test_mlkem(void); *failures += test_mlkem(); }
     { extern int test_slhdsa(void); *failures += test_slhdsa(); }
+    { extern int test_slhdsa_envelope(void); *failures += test_slhdsa_envelope(); }
     { extern int test_onion_vanity(void); *failures += test_onion_vanity(); }
     *failures += test_rvvirtio();
     { extern int test_zcode_creation_attribution(void);
