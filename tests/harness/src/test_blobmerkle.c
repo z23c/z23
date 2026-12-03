@@ -10,6 +10,9 @@ static struct bmerk_item bmt_items[BMERK_MAX_LEAVES];
 static uint8_t bmt_names[BMERK_MAX_LEAVES][6];
 static uint8_t bmt_work[BMERK_MAX_LEAVES][32];
 static uint8_t bmt_long_path[BMERK_MAX_PATH];
+static int bmt_chunk_codec(void);
+static int bmt_chunk_receive(void);
+static int bmt_chunk_bounds(void);
 
 static void bmt_fixture(void)
 {
@@ -345,5 +348,180 @@ int test_blobmerkle(void)
     failures += bmt_bounds();
     failures += bmt_aliases();
     failures += bmt_storage();
+    failures += bmt_chunk_codec();
+    failures += bmt_chunk_receive();
+    failures += bmt_chunk_bounds();
+    return failures;
+}
+
+static uint8_t bmt_chunks[5][3] = {{1,2,3},{4,5,6},{7,8,9},{10,11,12},{13,0,0}};
+
+static void bmt_chunk_oracle(uint8_t root[32])
+{
+    uint8_t leaves[5][32];
+    for (uint8_t i = 0; i < 5; ++i) {
+        uint8_t preimage[42] = {3,'Z','2','3','B','M','/','c','h','u','n','k','/','v','1'};
+        size_t length = i == 4 ? 1 : 3;
+        preimage[15] = i;
+        preimage[19] = 5;
+        preimage[23] = 13;
+        preimage[31] = (uint8_t)length;
+        memcpy(preimage + 39, bmt_chunks[i], length);
+        sha3_256(preimage, 39 + length, leaves[i]);
+    }
+    bmt_oracle_node(leaves[0], leaves[1], leaves[0]);
+    bmt_oracle_node(leaves[2], leaves[3], leaves[1]);
+    bmt_oracle_node(leaves[0], leaves[1], leaves[0]);
+    bmt_oracle_node(leaves[0], leaves[4], root);
+}
+
+static bool bmt_chunk_proof(uint32_t index, struct blobmerkle_proof *p,
+                             uint8_t root[32])
+{
+    for (uint32_t i = 0; i < 5; ++i)
+        if (!blobmerkle_chunk_leaf(i, 5, 13, bmt_chunks[i],
+                                   i == 4 ? 1 : 3, bmt_work[i])) return false;
+    return blobmerkle_prove(bmt_work, 5, 5, 13, index, p, root);
+}
+
+static int bmt_chunk_codec(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: chunk proof codec strict canonical framing") {
+        struct blobmerkle_proof p, decoded, before;
+        uint8_t root[32], bytes[BLOBMERKLE_PROOF_MAX_BYTES + 1];
+        size_t length = 0;
+        ASSERT(bmt_chunk_proof(4, &p, root));
+        uint8_t oracle[32];
+        bmt_chunk_oracle(oracle);
+        ASSERT(memcmp(root, oracle, 32) == 0);
+        ASSERT_EQ(p.depth, 1u);
+        ASSERT(blobmerkle_proof_encode(&p, bytes, sizeof(bytes), &length));
+        ASSERT_EQ(length, 50u);
+        ASSERT_EQ(bytes[0], 1u);
+        ASSERT_EQ(bytes[1], 4u);
+        ASSERT_EQ(bytes[5], 5u);
+        ASSERT_EQ(bytes[9], 13u);
+        ASSERT_EQ(bytes[17], 1u);
+        uint8_t expected[50] = {1,4,0,0,0,5,0,0,0,13};
+        expected[17] = 1;
+        memcpy(expected + 18, p.siblings[0], 32);
+        ASSERT(memcmp(expected, bytes, sizeof(expected)) == 0);
+        ASSERT(blobmerkle_proof_decode(bytes, length, &decoded));
+        ASSERT(memcmp(&decoded, &p, sizeof(p)) == 0);
+        before = decoded;
+        for (size_t n = 0; n < length; ++n) {
+            ASSERT(!blobmerkle_proof_decode(bytes, n, &decoded));
+            ASSERT(memcmp(&decoded, &before, sizeof(before)) == 0);
+        }
+        ASSERT(!blobmerkle_proof_decode(bytes, length + 1, &decoded));
+        bytes[0] = 2;
+        ASSERT(!blobmerkle_proof_decode(bytes, length, &decoded));
+        bytes[0] = 1; bytes[17] = 17;
+        ASSERT(!blobmerkle_proof_decode(bytes, length, &decoded));
+        bytes[17] = 2;
+        ASSERT(!blobmerkle_proof_decode(bytes, length, &decoded));
+        bytes[17] = 1; bytes[5] = 0;
+        ASSERT(!blobmerkle_proof_decode(bytes, length, &decoded));
+        bytes[5] = 5; bytes[9] = 4;
+        ASSERT(!blobmerkle_proof_decode(bytes, length, &decoded));
+        length = 777;
+        ASSERT(!blobmerkle_proof_encode(&p, bytes, 49, &length));
+        ASSERT_EQ(length, 777u);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool bmt_chunk_poison(struct blobmerkle_recv *recv,
+                              const struct blobmerkle_proof *p)
+{
+    struct blobmerkle_recv before = *recv;
+    struct blobmerkle_proof bad = *p;
+    bad.siblings[0][0] ^= 1;
+    if (blobmerkle_recv_accept_chunk(recv, p->index, bmt_chunks[p->index], 3, &bad)) return false;
+    if (memcmp(recv, &before, sizeof(before)) != 0) return false;
+    bad = *p; bad.total_bytes++;
+    if (blobmerkle_recv_accept_chunk(recv, p->index, bmt_chunks[p->index], 3, &bad)) return false;
+    bad = *p; bad.index = bad.count;
+    if (blobmerkle_recv_accept_chunk(recv, p->index, bmt_chunks[p->index], 3, &bad)) return false;
+    if (blobmerkle_recv_accept_chunk(recv, p->index + 1, bmt_chunks[p->index], 3, p)) return false;
+    uint8_t corrupt[3];
+    memcpy(corrupt, bmt_chunks[p->index], sizeof(corrupt));
+    corrupt[0] ^= 1;
+    if (blobmerkle_recv_accept_chunk(recv, p->index, corrupt, 3, p)) return false;
+    if (blobmerkle_recv_accept_chunk(recv, p->index, bmt_chunks[p->index], 2, p)) return false;
+    return memcmp(recv, &before, sizeof(before)) == 0;
+}
+
+static int bmt_chunk_receive(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: out of order receive poisoning cannot consume slots") {
+        struct blobmerkle_proof p;
+        struct blobmerkle_recv recv;
+        uint8_t root[32];
+        ASSERT(bmt_chunk_proof(0, &p, root));
+        ASSERT(blobmerkle_recv_init(&recv, root, 13, 3));
+        ASSERT_EQ(blobmerkle_recv_next_missing(&recv, 0), 0u);
+        ASSERT(bmt_chunk_poison(&recv, &p));
+        ASSERT_EQ(blobmerkle_recv_next_missing(&recv, 2), 2u);
+        ASSERT(bmt_chunk_proof(4, &p, root));
+        struct blobmerkle_recv before = recv;
+        ASSERT(!blobmerkle_recv_accept_chunk(&recv, 4, bmt_chunks[4], 3, &p));
+        ASSERT(memcmp(&recv, &before, sizeof(recv)) == 0);
+        static const uint32_t order[] = {4,3,1,0,2};
+        for (size_t i = 0; i < 5; ++i) {
+            uint32_t index = order[i];
+            ASSERT(bmt_chunk_proof(index, &p, root));
+            size_t length = index == 4 ? 1 : 3;
+            ASSERT(blobmerkle_recv_accept_chunk(&recv, index, bmt_chunks[index], length, &p));
+            ASSERT(!blobmerkle_recv_accept_chunk(&recv, index, bmt_chunks[index], length, &p));
+            ASSERT_EQ(blobmerkle_recv_missing_count(&recv), 4u - i);
+            ASSERT_EQ(blobmerkle_recv_complete(&recv), i == 4);
+        }
+        ASSERT(blobmerkle_recv_complete(&recv));
+        ASSERT_EQ(blobmerkle_recv_next_missing(&recv, 0), 5u);
+        ASSERT_EQ(blobmerkle_recv_next_missing(&recv, UINT32_MAX), 5u);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int bmt_chunk_bounds(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: empty single maximum and overflow geometry") {
+        struct blobmerkle_recv recv, before;
+        struct bmerk_result empty;
+        struct blobmerkle_proof p = {.count=1,.total_bytes=1};
+        uint8_t root[32], byte = 1;
+        ASSERT(bmerk_root(NULL, 0, NULL, 0, &empty));
+        memset(&recv, 0, sizeof(recv));
+        ASSERT(!blobmerkle_recv_init(&recv, empty.root, 0, 3));
+        ASSERT(!blobmerkle_recv_complete(&recv));
+        ASSERT(!blobmerkle_recv_accept_chunk(&recv, 0, &byte, 1, &p));
+        ASSERT(blobmerkle_chunk_leaf(0, 1, 1, &byte, 1, root));
+        ASSERT(blobmerkle_recv_init(&recv, root, 1, 3));
+        ASSERT(blobmerkle_recv_accept_chunk(&recv, 0, &byte, 1, &p));
+        ASSERT(blobmerkle_recv_complete(&recv));
+        before = recv;
+        ASSERT(!blobmerkle_recv_init(&recv, root, UINT64_MAX, 1));
+        ASSERT(memcmp(&before, &recv, sizeof(recv)) == 0);
+        ASSERT(!blobmerkle_recv_init(&recv, root, 1, 0));
+        ASSERT(!blobmerkle_recv_init(&recv, root, 0, 1));
+        ASSERT(!blobmerkle_recv_init(&recv, root, BMERK_MAX_LEAVES+1u, 1));
+        ASSERT(blobmerkle_recv_init(&recv, root, BMERK_MAX_LEAVES, 1));
+        ASSERT_EQ(blobmerkle_recv_missing_count(&recv), BMERK_MAX_LEAVES);
+        p.count = BMERK_MAX_LEAVES; p.total_bytes = BMERK_MAX_LEAVES;
+        p.index = BMERK_MAX_LEAVES - 1; p.depth = BMERK_MAX_DEPTH;
+        uint8_t wire[BLOBMERKLE_PROOF_MAX_BYTES]; size_t written;
+        ASSERT(blobmerkle_proof_encode(&p, wire, sizeof(wire), &written));
+        ASSERT_EQ(written, sizeof(wire));
+        ASSERT(blobmerkle_proof_decode(wire, written, &p));
+        ASSERT(!blobmerkle_chunk_leaf(0, 1, 1, &byte, SIZE_MAX, root));
+        ASSERT(!blobmerkle_chunk_leaf(0, 1, 1, NULL, 1, root));
+        PASS();
+    } _test_next:;
     return failures;
 }
