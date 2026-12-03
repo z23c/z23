@@ -2122,7 +2122,7 @@ static int bundle_case_offer_board_next(void)
     if (!spec || !json_push_kv_str(&input, "file", "/private-file")) return 1;
     const char *const onions[] = {BUNDLE_ONION, NULL, "127.0.0.1", "bad\" peer=oops", NULL, BUNDLE_ONION};
     const char *const noises[] = {BUNDLE_NOISE_PEER, BUNDLE_NOISE_PEER, NULL, NULL, "noise:bad", NULL};
-    const char *const peers[] = {BUNDLE_ONION, BUNDLE_NOISE_PEER, "", "", "", ""};
+    const char *const peers[] = {BUNDLE_NOISE_PEER, BUNDLE_NOISE_PEER, "", "", "", ""};
     node_rpc_client_set_test_hook(bundle_offer_rpc);
     for (size_t i = 0; i < sizeof(onions) / sizeof(onions[0]); ++i) {
         bundle_offer_onion = onions[i]; bundle_offer_noise = noises[i]; bundle_offer_pinned = i != 5;
@@ -2133,6 +2133,185 @@ static int bundle_case_offer_board_next(void)
             code == ZCL_COMMAND_EXIT_OK && bundle_offer_next_check(wire, used, peers[i], bundle_offer_pinned));
     }
     node_rpc_client_set_test_hook(NULL); json_free(&input); return failures;
+}
+
+#define BUNDLE_DIRECT_ENDPOINT "[2001:db8::5]:65535"
+
+static unsigned bundle_endpoint_calls, bundle_endpoint_dials, bundle_endpoint_steps;
+static bool bundle_endpoint_bad_request;
+static const char *bundle_endpoint_peer;
+
+static char *bundle_endpoint_rpc(const char *method, const char *params)
+{
+    ++bundle_endpoint_calls;
+    if (!strcmp(method, "fleet_bundle_fetch_local"))
+        return bundle_local_rpc(method, params);
+    if (!strcmp(method, "getpeerinfo"))
+        return strdup("[{\"addr\":\"" BUNDLE_DIRECT_ENDPOINT "\",\"noise_peer_fingerprint_sha3\":\"" BUNDLE_NOISE_FP "\"}]");
+    struct json_value args = {0};
+    if (!json_read(&args, params, strlen(params))) return NULL;
+    const struct json_value *first = json_at(&args, 0);
+    char *result = NULL;
+    if (!strcmp(method, "addnode")) {
+        ++bundle_endpoint_dials;
+        bundle_endpoint_bad_request |= strcmp(json_get_str(first), BUNDLE_DIRECT_ENDPOINT) != 0 ||
+            strcmp(json_get_str(json_at(&args, 1)), "add") != 0 || bundle_endpoint_calls != 2;
+        result = strdup("null");
+    } else if (!strcmp(method, "fleet_bundle_fetch")) {
+        ++bundle_endpoint_steps;
+        const char *peer = json_get_str(json_get(first, "peer"));
+        bundle_endpoint_bad_request |= strcmp(peer, bundle_endpoint_peer) != 0 ||
+            json_get(first, "continuation") || json_get(first, "endpoint") || bundle_endpoint_dials != 1;
+        if (bundle_endpoint_steps > 1 && !strcmp(peer, BUNDLE_NOISE_PEER))
+            result = strdup("{\"ok\":true,\"data\":{\"state\":\"complete\"}}");
+        else
+            result = strdup("{\"ok\":false,\"code\":\"NO_NOISE_PEER\",\"message\":\"not connected\",\"retryable\":true,\"mutated\":false}");
+    }
+    json_free(&args);
+    return result;
+}
+
+static void bundle_endpoint_input(struct json_value *input, const char *peer, const char *endpoint)
+{
+    json_set_object(input);
+    json_push_kv_str(input, "root", BUNDLE_TIMEOUT_ROOT);
+    json_push_kv_str(input, "sha256", BUNDLE_OFFER_SHA);
+    json_push_kv_int(input, "size", 1);
+    json_push_kv_str(input, "out", "/nonexistent-zbundle-dir/endpoint.bundle");
+    if (peer) json_push_kv_str(input, "peer", peer);
+    if (endpoint) json_push_kv_str(input, "endpoint", endpoint);
+    else json_push_kv_bool(input, "endpoint", true);
+}
+
+static bool bundle_endpoint_refused(const char *endpoint, const char *peer, bool offer)
+{
+    struct json_value input = {0};
+    bundle_endpoint_input(&input, peer, endpoint);
+    json_push_kv_str(&input, "file", "/private-file");
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, offer ? "zcl.fleet_bundle_offer.v1" : "zcl.fleet_bundle_fetch.v1");
+    bundle_endpoint_calls = 0;
+    if (offer) zcl_native_handle_fleet_bundle_offer(&request, &reply);
+    else zcl_native_handle_fleet_bundle_fetch(&request, &reply);
+    bool ok = reply.status == ZCL_COMMAND_STATUS_FAILED &&
+        !strcmp(reply.error.code, "BAD_ENDPOINT") && bundle_endpoint_calls == 0;
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok;
+}
+
+static int bundle_case_endpoint_validation(void)
+{
+    int failures = 0;
+    const char *const invalid[] = {
+        NULL, "", "0.0.0.0:1", "[::]:1", "[0:0:0:0:0:0:0:0]:1",
+        "1.2.3.4:0", "1.2.3.4:080", "1.2.3.4:000001", "1.2.3.4:65536",
+        "1.2.3.4:-1", "1.2.3.4:+1", "1.2.3.4:", "host:443", "tcp://1.2.3.4:443",
+        "1.2.3.4:443/path", " 1.2.3.4:443", "1.2.3.4:443\n", "1.2.3.4:\t1",
+        "[fe80::1%eth0]:2", "1.2.3:1", "256.1.2.3:4", "1.2.3.4.5:1", "::1:2",
+        "[::1]2", "[gg::1]:1"
+    };
+    node_rpc_client_set_test_hook(bundle_endpoint_rpc);
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        SW_CHECK("invalid fetch endpoint refused before RPC",
+                 bundle_endpoint_refused(invalid[i], BUNDLE_NOISE_PEER, false));
+        SW_CHECK("invalid offer endpoint refused before RPC",
+                 bundle_endpoint_refused(invalid[i], NULL, true));
+    }
+    SW_CHECK("endpoint requires a valid Noise selector before RPC",
+        bundle_endpoint_refused(BUNDLE_DIRECT_ENDPOINT, NULL, false) &&
+        bundle_endpoint_refused(BUNDLE_DIRECT_ENDPOINT, BUNDLE_ONION, false) &&
+        bundle_endpoint_refused(BUNDLE_DIRECT_ENDPOINT, "noise:short", false));
+    node_rpc_client_set_test_hook(NULL);
+    return failures;
+}
+
+static bool bundle_endpoint_fetch(const char *peer, bool cached, bool matches)
+{
+    struct json_value input = {0};
+    bundle_endpoint_input(&input, peer, cached ? "127.0.0.1:1" : BUNDLE_DIRECT_ENDPOINT);
+    json_push_kv_int(&input, "timeout_s", matches ? 10 : 1);
+    struct zcl_command_request request = {.input = &input};
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_bundle_fetch.v1");
+    bundle_local_mode = cached ? 0 : 1;
+    bundle_endpoint_peer = peer;
+    bundle_endpoint_calls = bundle_endpoint_dials = bundle_endpoint_steps = 0;
+    bundle_endpoint_bad_request = false;
+    node_rpc_client_set_test_hook(bundle_endpoint_rpc);
+    zcl_native_handle_fleet_bundle_fetch(&request, &reply);
+    node_rpc_client_set_test_hook(NULL);
+    bool ok = matches ? reply.status == ZCL_COMMAND_STATUS_PASSED &&
+        !strcmp(json_get_str(json_get(&reply.data, "state")), "complete") :
+        reply.status == ZCL_COMMAND_STATUS_FAILED && !strcmp(reply.error.code, "FETCH_TIMEOUT");
+    if (cached) ok = ok && bundle_endpoint_calls == 1 && bundle_endpoint_dials == 0;
+    else ok = ok && bundle_endpoint_dials == 1 && bundle_endpoint_steps >= (matches ? 2u : 1u);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return ok && !bundle_endpoint_bad_request;
+}
+
+static int bundle_case_endpoint_fetch(void)
+{
+    int failures = 0;
+    SW_CHECK("cached direct fetch skips dial", bundle_endpoint_fetch(BUNDLE_NOISE_PEER, true, true));
+    SW_CHECK("direct fetch waits for paired handshake", bundle_endpoint_fetch(BUNDLE_NOISE_PEER, false, true));
+    SW_CHECK("other identity at dial address times out",
+             bundle_endpoint_fetch("noise:" BUNDLE_OFFER_SHA, false, false));
+    return failures;
+}
+
+static char *bundle_endpoint_offer_rpc(const char *method, const char *params)
+{
+    struct json_value args = {0};
+    if (!json_read(&args, params, strlen(params))) return NULL;
+    const char *endpoint = json_get_str(json_get(json_at(&args, 0), "endpoint"));
+    bool ok = !strcmp(endpoint, BUNDLE_DIRECT_ENDPOINT);
+    json_free(&args);
+    return ok ? bundle_offer_rpc(method, params) : NULL;
+}
+
+static bool bundle_endpoint_aliases(const struct json_value *data)
+{
+    const struct json_value *queued = json_get(data, "announce_frames_queued");
+    return !strcmp(json_get_str(json_get(data, "package_root")), BUNDLE_TIMEOUT_ROOT) &&
+        !strcmp(json_get_str(json_get(data, "file_sha256")), BUNDLE_OFFER_SHA) &&
+        json_get_int(json_get(data, "file_size_bytes")) == 23 &&
+        !strcmp(json_get_str(json_get(data, "peer_identity")), BUNDLE_NOISE_PEER) &&
+        !strcmp(json_get_str(json_get(data, "endpoint")), BUNDLE_DIRECT_ENDPOINT) &&
+        !strcmp(json_get_str(json_get(data, "transport")), "direct_tcp") &&
+        queued && queued->type == JSON_INT && json_get_int(queued) == 0;
+}
+
+static int bundle_case_endpoint_offer(void)
+{
+    int failures = 0;
+    struct json_value input = {0}, next = {0};
+    json_set_object(&input);
+    json_push_kv_str(&input, "file", "/private-file");
+    json_push_kv_str(&input, "endpoint", BUNDLE_DIRECT_ENDPOINT);
+    bundle_offer_onion = BUNDLE_ONION;
+    bundle_offer_noise = BUNDLE_NOISE_PEER;
+    bundle_offer_pinned = true;
+    struct zcl_command_reply reply;
+    zcl_command_reply_init(&reply, "zcl.fleet_bundle_offer.v1");
+    struct zcl_command_request request = {.input = &input};
+    node_rpc_client_set_test_hook(bundle_endpoint_offer_rpc);
+    zcl_native_handle_fleet_bundle_offer(&request, &reply);
+    node_rpc_client_set_test_hook(NULL);
+    SW_CHECK("offer forwards endpoint and reports plain-English aliases",
+        reply.status == ZCL_COMMAND_STATUS_PASSED && bundle_endpoint_aliases(&reply.data));
+    bool parsed = reply.next_count == 1 &&
+        json_read(&next, reply.next[0].input_json, strlen(reply.next[0].input_json));
+    const char *text = json_get_str(json_get(&next, "text"));
+    SW_CHECK("board hint gives paired identity and direct route without onion",
+        parsed && strstr(text, " peer=" BUNDLE_NOISE_PEER " endpoint=" BUNDLE_DIRECT_ENDPOINT) &&
+        !strstr(text, ".onion"));
+    json_free(&next);
+    zcl_command_reply_free(&reply);
+    json_free(&input);
+    return failures;
 }
 
 static int bundle_case_offer_direct_next(void)
@@ -2166,6 +2345,9 @@ static int bundle_case_offer_direct_next(void)
 int t_swarm_bundle_transfer(void)
 {
     int failures = 0;
+    failures += bundle_case_endpoint_validation();
+    failures += bundle_case_endpoint_fetch();
+    failures += bundle_case_endpoint_offer();
     failures += bundle_case_offer_board_next();
     failures += bundle_case_offer_direct_next();
     failures += bundle_case_deferred_exact_offer();

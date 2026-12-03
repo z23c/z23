@@ -5,17 +5,12 @@
  *          here (tools/command/native_fleet_bundle_command.c). */
 
 #include "config/boot_zcode_dht.h"
-#include "config/boot_zcode_swarm.h"
 
-#include "base/hex.h"
 #include "command/native_command.h"
 #include "command/native_fleet_bundle.h"
 #include "json/json.h"
-#include "net/tor_integration.h"
 #include "rpc/server.h"
 #include "vcs/package_store.h"
-
-#include <string.h>
 
 static void bundle_rpc_refuse(struct json_value *result, const char *code,
                               const char *message)
@@ -33,8 +28,7 @@ static bool bundle_rpc_run(
     const struct json_value *params, struct json_value *result,
     const char *schema,
     void (*handler)(const struct zcl_command_request *,
-                    struct zcl_command_reply *),
-    bool add_onion)
+                    struct zcl_command_reply *))
 {
     const struct json_value *input =
         params && json_size(params) ? json_at(params, 0) : NULL;
@@ -59,18 +53,6 @@ static bool bundle_rpc_run(
     json_set_object(result);
     json_push_kv_bool(result, "ok", passed);
     if (passed) {
-        if (add_onion) {
-            const char *onion = tor_integration_get_onion_address();
-            if (onion && onion[0])
-                json_push_kv_str(&reply.data, "onion", onion);
-            uint8_t fp[32];
-            if (boot_zcode_swarm_local_noise_fingerprint(fp)) {
-                char noise_peer[71];
-                memcpy(noise_peer, "noise:", 6);
-                zcl_hex_encode(fp, sizeof(fp), noise_peer + 6);
-                json_push_kv_str(&reply.data, "noise_peer", noise_peer);
-            }
-        }
         json_push_kv(result, "data", &reply.data);
     } else {
         json_push_kv_str(result, "code", reply.error.code);
@@ -87,11 +69,11 @@ static bool bundle_offer(const struct json_value *params, bool help,
                          struct json_value *result)
 {
     if (help) {
-        json_set_str(result, "fleet_bundle_offer {file}");
+        json_set_str(result, "fleet_bundle_offer {file,endpoint?} (numeric IP:port or [IPv6]:port)");
         return true;
     }
     return bundle_rpc_run(params, result, "zcl.fleet_bundle_offer.v1",
-                          zcl_native_handle_fleet_bundle_offer, true);
+                          zcl_native_handle_fleet_bundle_offer);
 }
 
 static bool bundle_fetch(const struct json_value *params, bool help,
@@ -109,7 +91,7 @@ static bool bundle_fetch(const struct json_value *params, bool help,
     }
     return bundle_rpc_run(params, result, "zcl.fleet_bundle_fetch.v1",
                           continuation && json_get_bool(continuation) ?
-                              zcl_native_fleet_bundle_fetch_continue : zcl_native_handle_fleet_bundle_fetch, false);
+                              zcl_native_fleet_bundle_fetch_continue : zcl_native_handle_fleet_bundle_fetch);
 }
 
 static bool bundle_fetch_local(const struct json_value *params, bool help,
@@ -122,7 +104,7 @@ static bool bundle_fetch_local(const struct json_value *params, bool help,
         bundle_rpc_refuse(result, "BAD_LOCAL_ONLY", "local_only must be true"); return true;
     }
     return bundle_rpc_run(params, result, "zcl.fleet_bundle_fetch.v1",
-                          zcl_native_fleet_bundle_fetch_local, false);
+                          zcl_native_fleet_bundle_fetch_local);
 }
 
 void boot_fleet_bundle_register_rpc(struct rpc_table *table)

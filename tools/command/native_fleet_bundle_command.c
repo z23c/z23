@@ -30,6 +30,7 @@
 #include "json/json.h"
 #include "net/tor_integration.h"
 #include "platform/private_file.h"
+#include "platform/socket_compat.h" /* supplies inet_pton via arpa/inet.h (POSIX) / ws2tcpip.h (Win32) */
 #include "platform/time_compat.h"
 #include "rpc/protocol.h"
 #include "util/log_macros.h"
@@ -66,6 +67,49 @@ static void fbc_fail(struct zcl_command_reply *reply, const char *code,
                            command);
 }
 
+static bool fbc_port_ok(const char *s)
+{
+    if (!s || *s < '1' || *s > '9') return false;
+    unsigned port = 0;
+    size_t digits = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9' || ++digits > 5u) return false;
+        port = port * 10u + (unsigned)(*s - '0');
+        if (port > 65535u) return false;
+    }
+    return port != 0;
+}
+
+static bool fbc_endpoint_ok(const char *s)
+{
+    if (!s || !*s) return false;
+    bool v6 = *s == '[';
+    const char *host = v6 ? s + 1 : s;
+    const char *end = strchr(host, v6 ? ']' : ':');
+    char address[INET6_ADDRSTRLEN];
+    if (!end || (size_t)(end - host) >= sizeof(address)) return false;
+    const char *colon = v6 ? end + 1 : end;
+    if (*colon != ':' || !fbc_port_ok(colon + 1)) return false;
+    memcpy(address, host, (size_t)(end - host));
+    address[end - host] = '\0';
+    if (v6) {
+        struct in6_addr ip;
+        return inet_pton(AF_INET6, address, &ip) == 1 && !IN6_IS_ADDR_UNSPECIFIED(&ip);
+    }
+    struct in_addr ip;
+    return inet_pton(AF_INET, address, &ip) == 1 && ip.s_addr != 0;
+}
+
+static bool fbc_parse_endpoint(const struct json_value *input, const char **endpoint,
+                               struct zcl_command_reply *reply, const char *command)
+{
+    *endpoint = fbc_str(input, "endpoint");
+    if (!json_get(input, "endpoint") || fbc_endpoint_ok(*endpoint)) return true;
+    fbc_fail(reply, "BAD_ENDPOINT", "endpoint must be a numeric IP address and port",
+             false, false, command);
+    return false;
+}
+
 static void fbc_fail_outcome(struct zcl_command_reply *reply,
                              const struct zcl_fleet_bundle_outcome *o,
                              const char *command)
@@ -98,13 +142,13 @@ static bool fbc_refusal_fields_once(const struct json_value *body)
     return true;
 }
 
-static bool fbc_unmutated_refusal(const struct json_value *body)
+static bool fbc_unmutated_refusal(const struct json_value *body, bool can_retry)
 {
     const struct json_value *ok = json_get(body, "ok");
     const struct json_value *retryable = json_get(body, "retryable");
     const struct json_value *mutated = json_get(body, "mutated");
     return fbc_refusal_fields_once(body) && ok && ok->type == JSON_BOOL && !json_get_bool(ok) &&
-        retryable && retryable->type == JSON_BOOL && !json_get_bool(retryable) &&
+        retryable && retryable->type == JSON_BOOL && json_get_bool(retryable) == can_retry &&
         mutated && mutated->type == JSON_BOOL && !json_get_bool(mutated);
 }
 
@@ -112,7 +156,7 @@ static bool fbc_resident_noise_refusal(const char *method, const char *peer,
                                       const struct json_value *body)
 {
     const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
-    return !strcmp(method, "fleet_bundle_fetch") && fbc_unmutated_refusal(body) &&
+    return !strcmp(method, "fleet_bundle_fetch") && fbc_unmutated_refusal(body, false) &&
         zcl_fleet_bundle_peer_is_noise(peer, NULL) &&
         code && !strcmp(code, "BAD_PEER") && message && message[0];
 }
@@ -136,12 +180,29 @@ static void fbc_resident_selector_hint(const char *method, const char *peer, con
         "resident rejected a locally valid Noise selector; inspect this root's observations");
 }
 
-/* Call `method` on the node with `fwd` as its one input object. True when
- * the node answered ok; `data` then holds its data object (caller frees).
- * Every other outcome fills `reply` with the refusal. */
+static bool fbc_waiting_for_noise(const struct json_value *body)
+{
+    const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
+    return code && !strcmp(code, "NO_NOISE_PEER") && message && *message &&
+        fbc_unmutated_refusal(body, true);
+}
+
+static void fbc_forward_refusal(const char *method, const struct json_value *fwd,
+                                const struct json_value *body, struct zcl_command_reply *reply,
+                                const char *command)
+{
+    const char *code = fbc_str(body, "code"), *message = fbc_str(body, "message");
+    fbc_fail(reply, code && *code ? code : "NODE_REFUSED",
+             message && *message ? message : "the node refused the step",
+             json_get_bool_or(body, "retryable", false),
+             json_get_bool_or(body, "mutated", false), command);
+    fbc_resident_selector_hint(method, fbc_str(fwd, "peer"), fbc_str(fwd, "root"), body, reply);
+}
+
+/* A waiting response leaves the reply clean so the exact request can be retried. */
 static bool fbc_forward(const char *method, const struct json_value *fwd,
                         struct zcl_command_reply *reply, struct json_value *data,
-                        const char *command)
+                        const char *command, bool *waiting)
 {
     struct rpc_arg_builder args;
     rpc_arg_builder_init(&args);
@@ -174,13 +235,12 @@ static bool fbc_forward(const char *method, const struct json_value *fwd,
         json_free(&body);
         return true;
     }
-    const char *code = json_get_str(json_get(&body, "code"));
-    const char *message = json_get_str(json_get(&body, "message"));
-    fbc_fail(reply, code && code[0] ? code : "NODE_REFUSED",
-             message && message[0] ? message : "the node refused the step",
-             json_get_bool_or(&body, "retryable", false),
-             json_get_bool_or(&body, "mutated", false), command);
-    fbc_resident_selector_hint(method, fbc_str(fwd, "peer"), fbc_str(fwd, "root"), &body, reply);
+    if (waiting && fbc_waiting_for_noise(&body)) {
+        *waiting = true;
+        json_free(&body);
+        return false;
+    }
+    fbc_forward_refusal(method, fwd, &body, reply, command);
     json_free(&body);
     return false;
 }
@@ -201,32 +261,66 @@ static bool fbc_offer_coordinates(const struct json_value *data)
         pinned && pinned->type == JSON_BOOL && json_get_bool(pinned);
 }
 
-static void fbc_offer_board_next(struct zcl_command_reply *reply, const char *onion,
-                                const char *noise)
+static void fbc_offer_board_next(struct zcl_command_reply *reply, const char *peer,
+                                 const char *endpoint)
 {
     if (!fbc_offer_coordinates(&reply->data)) return;
-    const char *peer = zcl_fleet_bundle_peer_is_onion(onion) ? onion :
-        zcl_fleet_bundle_peer_is_noise(noise, NULL) ? noise : NULL;
     char input[512];
     int n = snprintf(input, sizeof(input),
-        "{\"kind\":\"offer\",\"scope\":\"fleet\",\"text\":\"READY root=%s sha256=%s size=%lld%s%s\"}",
+        "{\"kind\":\"offer\",\"scope\":\"fleet\",\"text\":\"READY root=%s sha256=%s size=%lld%s%s%s%s\"}",
         fbc_str(&reply->data, "root"), fbc_str(&reply->data, "sha256"),
         (long long)json_get_int(json_get(&reply->data, "size")),
-        peer ? " peer=" : "", peer ? peer : "");
+        peer ? " peer=" : "", peer ? peer : "",
+        endpoint ? " endpoint=" : "", endpoint ? endpoint : "");
     if (n <= 0 || (size_t)n >= sizeof(input) ||
         !zcl_command_reply_add_next(reply, "fleet.board.post", input,
             "share these pinned bytes on the private fleet board; add your agent identity if required"))
         LOG_WARN("fleet.bundle", "cannot attach pinned offer board suggestion");
 }
 
-static void fbc_offer_local_next(struct zcl_command_reply *reply)
+static bool fbc_optional_string(struct json_value *data, const char *key, const char *value)
 {
-    char noise[71] = {0}; uint8_t fp[32];
+    const struct json_value none = {0};
+    return value ? json_push_kv_str(data, key, value) : json_push_kv(data, key, &none);
+}
+
+static bool fbc_offer_aliases(struct json_value *data, const char *noise,
+                              const char *endpoint, const char *transport)
+{
+    return json_push_kv_str(data, "package_root", fbc_str(data, "root")) &&
+        json_push_kv_str(data, "file_sha256", fbc_str(data, "sha256")) &&
+        json_push_kv_int(data, "file_size_bytes", json_get_int(json_get(data, "size"))) &&
+        json_push_kv_int(data, "announce_frames_queued", json_get_int(json_get(data, "announced"))) &&
+        fbc_optional_string(data, "peer_identity", noise) &&
+        fbc_optional_string(data, "endpoint", endpoint) &&
+        json_push_kv_str(data, "transport", transport);
+}
+
+static void fbc_offer_finish(struct zcl_command_reply *reply, const char *endpoint)
+{
+    struct json_value *data = &reply->data;
+    const char *noise = fbc_str(data, "noise_peer"), *onion = fbc_str(data, "onion");
+    if (!zcl_fleet_bundle_peer_is_noise(noise, NULL)) noise = NULL;
+    if (!zcl_fleet_bundle_peer_is_onion(onion)) onion = NULL;
+    const char *transport = endpoint ? "direct_tcp" : (onion && !noise) ? "onion" : "unspecified";
+    /* Current residents supply aliases. Fill them locally for older residents. */
+    if (!json_get(data, "package_root") && !fbc_offer_aliases(data, noise, endpoint, transport)) {
+        fbc_fail(reply, "RESULT_BUILD_FAILED", "could not encode the offer", false, true, FBC_OFFER_CMD);
+        return;
+    }
+    fbc_offer_board_next(reply, noise ? noise : onion, noise ? endpoint : NULL);
+}
+
+static void fbc_offer_local_identity(struct json_value *data)
+{
+    const char *onion = tor_integration_get_onion_address();
+    if (onion && *onion) json_push_kv_str(data, "onion", onion);
+    char noise[71]; uint8_t fp[32];
     if (boot_zcode_swarm_local_noise_fingerprint(fp)) {
         memcpy(noise, "noise:", 6);
         zcl_hex_encode(fp, sizeof(fp), noise + 6);
+        json_push_kv_str(data, "noise_peer", noise);
     }
-    fbc_offer_board_next(reply, tor_integration_get_onion_address(), noise);
 }
 
 void zcl_native_handle_fleet_bundle_offer(
@@ -235,6 +329,8 @@ void zcl_native_handle_fleet_bundle_offer(
 {
     if (!request || !reply)
         return;
+    const char *endpoint;
+    if (!fbc_parse_endpoint(request->input, &endpoint, reply, FBC_OFFER_CMD)) return;
     const char *file = fbc_str(request->input, "file");
     if (!platform_path_is_absolute(file)) {
         fbc_fail(reply, "MISSING_FILE",
@@ -247,16 +343,20 @@ void zcl_native_handle_fleet_bundle_offer(
         struct json_value fwd, data;
         json_init(&fwd);
         json_set_object(&fwd);
-        (void)json_push_kv_str(&fwd, "file", file);
+        if (!json_push_kv_str(&fwd, "file", file) ||
+            (endpoint && !json_push_kv_str(&fwd, "endpoint", endpoint))) {
+            json_free(&fwd);
+            fbc_fail(reply, "ARG_BUILD_FAILED", "could not encode the offer", false, false, FBC_OFFER_CMD);
+            return;
+        }
         bool ok = fbc_forward("fleet_bundle_offer", &fwd, reply, &data,
-                              FBC_OFFER_CMD);
+                              FBC_OFFER_CMD, NULL);
         json_free(&fwd);
         if (!ok)
             return;
         json_copy(&reply->data, &data);
         json_free(&data);
-        fbc_offer_board_next(reply, fbc_str(&reply->data, "onion"),
-                             fbc_str(&reply->data, "noise_peer"));
+        fbc_offer_finish(reply, endpoint);
         return;
     }
     struct zcl_fleet_bundle_outcome o;
@@ -270,7 +370,8 @@ void zcl_native_handle_fleet_bundle_offer(
     (void)json_push_kv_int(&reply->data, "size", (int64_t)o.size);
     (void)json_push_kv_int(&reply->data, "announced", (int64_t)o.announced);
     (void)json_push_kv_bool(&reply->data, "pinned", true);
-    fbc_offer_local_next(reply);
+    fbc_offer_local_identity(&reply->data);
+    fbc_offer_finish(reply, endpoint);
 }
 
 /* ── fetch ───────────────────────────────────────────────────────── */
@@ -278,6 +379,7 @@ void zcl_native_handle_fleet_bundle_offer(
 struct fbc_fetch_in {
     struct zcl_fleet_bundle_fetch_args args;
     const char *peer;
+    const char *endpoint;
     bool peer_is_noise;
     uint8_t peer_noise_fp[32];
     int64_t timeout_s;
@@ -302,6 +404,25 @@ static bool fbc_parse_timeout(const struct json_value *input,
         json_get_int(t) > FBC_TIMEOUT_MAX_S)
         return false;
     in->timeout_s = json_get_int(t);
+    return true;
+}
+
+static bool fbc_parse_selector(const struct json_value *input, struct zcl_command_reply *reply,
+                               struct fbc_fetch_in *in)
+{
+    in->peer = fbc_str(input, "peer");
+    in->peer_is_noise = zcl_fleet_bundle_peer_is_noise(in->peer, in->peer_noise_fp);
+    if (!fbc_parse_endpoint(input, &in->endpoint, reply, FBC_FETCH_CMD)) return false;
+    if (in->endpoint && !in->peer_is_noise) {
+        fbc_fail(reply, "BAD_ENDPOINT", "endpoint requires a paired noise:<64 lowercase hex> peer",
+                 false, false, FBC_FETCH_CMD);
+        return false;
+    }
+    if (in->peer && !in->peer_is_noise && !zcl_fleet_bundle_peer_is_onion(in->peer)) {
+        fbc_fail(reply, "BAD_PEER", "peer must be a v3 .onion name or noise:<64 lowercase hex>",
+                 false, false, FBC_FETCH_CMD);
+        return false;
+    }
     return true;
 }
 
@@ -340,18 +461,7 @@ static bool fbc_parse_fetch(const struct json_value *input,
                  false, FBC_FETCH_CMD);
         return false;
     }
-    in->peer = fbc_str(input, "peer");
-    if (in->peer) {
-        in->peer_is_noise =
-            zcl_fleet_bundle_peer_is_noise(in->peer, in->peer_noise_fp);
-        if (!in->peer_is_noise && !zcl_fleet_bundle_peer_is_onion(in->peer)) {
-            fbc_fail(reply, "BAD_PEER",
-                     "peer must be a v3 <56 chars>.onion name or "
-                     "noise:<64 lowercase hex> (IP addresses and clearnet "
-                     "hosts are refused)", false, false, FBC_FETCH_CMD);
-            return false;
-        }
-    }
+    if (!fbc_parse_selector(input, reply, in)) return false;
     if (!fbc_parse_timeout(input, in)) {
         fbc_fail(reply, "BAD_TIMEOUT", "timeout_s must be 1 to 1800", false,
                  false, FBC_FETCH_CMD);
@@ -380,7 +490,7 @@ static void fbc_render_step(struct zcl_command_reply *reply,
                            (int64_t)o->total_chunks);
 }
 
-/* Add the onion peer through the node's addnode RPC (the same call
+/* Dial the supplied route through the node's addnode RPC (the same call
  * `network peer add` makes). */
 static bool fbc_add_peer(const char *peer, struct zcl_command_reply *reply)
 {
@@ -412,7 +522,7 @@ static bool fbc_add_peer(const char *peer, struct zcl_command_reply *reply)
     json_free(&body);
     if (refused)
         fbc_fail(reply, "PEER_ADD_REFUSED",
-                 "the node did not accept the onion peer", true, false,
+                 "the node did not accept the peer address", true, false,
                  FBC_FETCH_CMD);
     return !refused;
 }
@@ -423,9 +533,8 @@ static void fbc_fetch_resident(struct vcs_package_store *store,
 {
     in->args.now = (uint64_t)platform_time_wall_unix();
     in->args.day = (int64_t)(in->args.now / 86400u);
-    /* A named peer binds the download to it: the peer's ANNOUNCE inventory
-     * may be full, in which case a new offer is never announced to us. Not
-     * connected yet: fall back to discovery; the CLI poll retries. */
+    /* Noise selection requires a matched session, even while the endpoint dial
+     * is pending. Legacy onion selection supplies a provider hint. */
     uint64_t bound[FBC_BOUND_PEERS_MAX];
     if (in->peer && !in->args.local_only) {
         in->args.provider_count = in->peer_is_noise
@@ -687,6 +796,27 @@ static void fbc_observe_hint(struct fbc_fetch_in *in, const struct json_value *d
         in->provider_hint_count = json_get_int(count);
 }
 
+static bool fbc_poll_again(struct fbc_fetch_in *in, struct json_value *fwd,
+                           struct zcl_command_reply *reply)
+{
+    struct json_value data;
+    bool waiting = false;
+    if (!fbc_forward("fleet_bundle_fetch", fwd, reply, &data, FBC_FETCH_CMD,
+                     in->endpoint ? &waiting : NULL))
+        return waiting;
+    const char *state = fbc_str(&data, "state");
+    bool complete = state && !strcmp(state, "complete");
+    if (complete) json_copy(&reply->data, &data);
+    else fbc_observe_hint(in, &data);
+    json_free(&data);
+    if (complete) return false;
+    if (!json_get(fwd, "continuation") && !json_push_kv_bool(fwd, "continuation", true)) {
+        fbc_fail(reply, "ARG_BUILD_FAILED", "could not encode continuation", false, false, FBC_FETCH_CMD);
+        return false;
+    }
+    return true;
+}
+
 /* One-shot CLI: poll the node's non-blocking step until complete or the
  * bounded wait ends. */
 static void fbc_fetch_poll(struct fbc_fetch_in *in,
@@ -699,35 +829,15 @@ static void fbc_fetch_poll(struct fbc_fetch_in *in,
         fbc_fail(reply, "ARG_BUILD_FAILED", "could not encode the request", false, false, FBC_FETCH_CMD);
         return;
     }
-    uint64_t deadline =
-        (uint64_t)platform_time_wall_unix() + (uint64_t)in->timeout_s;
-    bool continuing = false;
-    for (;;) {
-        struct json_value data;
-        if (!fbc_forward("fleet_bundle_fetch", &fwd, reply, &data,
-                         FBC_FETCH_CMD))
-            break;
-        const char *state = json_get_str(json_get(&data, "state"));
-        bool complete = state && strcmp(state, "complete") == 0;
-        if (complete)
-            json_copy(&reply->data, &data);
-        else
-            fbc_observe_hint(in, &data);
-        json_free(&data);
-        if (complete)
-            break;
-        if (!continuing) {
-            if (!json_push_kv_bool(&fwd, "continuation", true)) {
-                fbc_fail(reply, "ARG_BUILD_FAILED", "could not encode continuation", false, false, FBC_FETCH_CMD);
-                break;
-            }
-            continuing = true;
-        }
-        if ((uint64_t)platform_time_wall_unix() >= deadline) {
+    int64_t deadline = platform_time_monotonic_ms() + in->timeout_s * 1000;
+    while (fbc_poll_again(in, &fwd, reply)) {
+        int64_t remaining = deadline - platform_time_monotonic_ms();
+        if (remaining > 0)
+            platform_sleep_ms(remaining < FBC_POLL_MS ? (int)remaining : FBC_POLL_MS);
+        if (platform_time_monotonic_ms() >= deadline) {
             fbc_fail_timeout(in, reply);
             break;
         }
-        platform_sleep_ms(FBC_POLL_MS);
     }
     json_free(&fwd);
 }
@@ -761,7 +871,8 @@ static void fbc_fetch(
     if (in.peer) {
         enum fbc_local_result local = fbc_check_local(&in, reply);
         if (local != FBC_LOCAL_MISS) return;
-        if (!in.peer_is_noise && !fbc_add_peer(in.peer, reply)) return;
+        const char *route = in.peer_is_noise ? in.endpoint : in.peer;
+        if (route && !fbc_add_peer(route, reply)) return;
     }
     fbc_fetch_poll(&in, reply);
 }
