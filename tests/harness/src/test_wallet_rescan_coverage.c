@@ -59,6 +59,7 @@
 #include "platform/directory_compat.h"
 
 #include "controllers/wallet_controller.h"
+#include "controllers/wallet_helpers.h"
 #include "controllers/wallet_rescan_controller.h"
 #include "controllers/wallet_scan.h"
 #include "config/boot_cursor_state.h"
@@ -480,6 +481,30 @@ static int wrc_accounting_overflow(struct wrc_f *f, struct wallet_tx *wtx)
     return failures;
 }
 
+static int wrc_history_categories(struct tx_out *owned)
+{
+    static const struct { int depth; bool coinbase, from_me; const char *category; } cases[] = {
+        {0, false, false, "receive"}, {1, false, false, "receive"},
+        {-1, true, false, "orphan"}, {0, true, false, "orphan"},
+        {1, true, false, "immature"}, {100, true, false, "immature"},
+        {101, true, false, "generate"}, {101, true, true, "generate"}
+    };
+    struct tx_in in = {0};
+    struct transaction tx = {.vin = &in, .num_vin = 1, .vout = owned, .num_vout = 1};
+    int failures = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        outpoint_set_null(&in.prevout);
+        if (!cases[i].coinbase) in.prevout.n = 0;
+        struct json_value rows = {0};
+        json_set_array(&rows);
+        bool ok = wallet_append_tx_entry(&tx, cases[i].from_me, 0, cases[i].depth, 1, &rows);
+        WRC_CHECK(cases[i].category, ok && json_size(&rows) == 1 &&
+                  !strcmp(json_get_str(json_get(json_at(&rows, 0), "category")), cases[i].category));
+        json_free(&rows);
+    }
+    return failures;
+}
+
 static int wrc_accounting_boundary(struct wrc_f *f, struct wallet *original)
 {
     int failures = 0;
@@ -503,6 +528,7 @@ static int wrc_accounting_boundary(struct wrc_f *f, struct wallet *original)
             script_for_p2pkh(&wtx->tx.vout[i].script_pub_key, &kid);
         }
         rpc_wallet_set_state(w, f->ms, f->datadir, f->ws, f->mempool, NULL);
+        failures += wrc_history_categories(&wtx->tx.vout[0]);
         wtx->tx.num_vout = 4095;
         WRC_CHECK("accounting RPC includes 4095 outputs", wrc_accounting_balance(f, 4095));
         wtx->tx.num_vout = 4096;

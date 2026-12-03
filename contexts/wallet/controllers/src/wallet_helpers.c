@@ -7,6 +7,7 @@
 #include "controllers/sync_controller.h"
 #include "controllers/wallet_send_once.h"
 #include "controllers/wallet_private_broadcast.h"
+#include "controllers/wallet_activity.h"
 #include "views/format_helpers.h"
 #include "wallet/wallet.h"
 #include "wallet/wallet_sqlite.h"
@@ -630,6 +631,13 @@ void append_one_entry(struct json_value *result,
     json_free(&entry);
 }
 
+static const char *received_category(bool coinbase, int confirmations)
+{
+    if (!coinbase) return "receive";
+    if (confirmations < 1) return "orphan";
+    return confirmations <= WALLET_COINBASE_MATURITY ? "immature" : "generate";
+}
+
 bool wallet_append_tx_entry(const struct transaction *tx,
                             bool from_me, int64_t fee,
                             int confirmations, int64_t time_received,
@@ -640,7 +648,8 @@ bool wallet_append_tx_entry(const struct transaction *tx,
     char txid[65];
     uint256_get_hex(&tx->hash, txid);
 
-    if (from_me) {
+    bool coinbase = transaction_is_coinbase(tx);
+    if (from_me && !coinbase) {
         bool fee_emitted = false;
         for (size_t j = 0; j < tx->num_vout; j++) {
             struct tx_destination dest;
@@ -677,7 +686,7 @@ bool wallet_append_tx_entry(const struct transaction *tx,
                 wallet_encode_destination(&dest, addr, sizeof(addr));
 
             append_one_entry(result, txid, (int)j,
-                             confirmations > 0 ? "receive" : "immature",
+                             received_category(coinbase, confirmations),
                              addr[0] ? addr : NULL,
                              (int64_t)tx->vout[j].value, 0,
                              confirmations, time_received);
