@@ -88,6 +88,26 @@ static int case_process_budget(void)
     return case_process_budget_parse() + case_process_budget_remaining();
 }
 
+static int case_engine_timeout_numeric(void)
+{
+    int failures = 0;
+    char out[64];
+    const struct ci_process_budget budget = {.started_us = 1, .deadline_us = INT64_MAX};
+    struct ci_process_engine engine = {.env = "/bin/true", .binary = "", .engine = "",
+        .worktree = "", .unit = "", .task = "", .fixture = ""};
+    const char *bad[] = {"", "0", "-1", "+1", " 1", "1 ", "1x", "86401",
+        "999999999999999999999999999999"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        engine.timeout = bad[i];
+        CI_CHECK("malformed engine timeout refuses before spawn",
+                 ci_process_engine_run(&budget, &engine, out, sizeof out) == -1);
+    }
+    engine.timeout = "86400";
+    CI_CHECK("maximum engine timeout accepted",
+             ci_process_engine_run(&budget, &engine, out, sizeof out) == 0);
+    return failures;
+}
+
 static const char CI_BIN[] = "build/bin/z23-contrib-inbox";
 static const char CI_ENGINE[] = "build/bin/z23-engine-unit";
 /* Public node keys of the maintainer hosts, as the tool classifies them. */
@@ -720,6 +740,51 @@ static int case_daily_cap(void)
              ci_events_count(&e, "ANSWERED") == 1 && ci_state_has(&e, "seen.txt", s));
     CI_CHECK("admitted answer is not repeated", ci_pass(&e) == 0 &&
              ci_events_count(&e, "ANSWERED") == 1);
+    return failures;
+}
+
+static int case_daily_counter_numeric(void)
+{
+    struct ci_env e;
+    char id[65], path[700], day[16];
+    struct tm tm;
+    time_t now = time(NULL);
+    int failures = 0;
+    ci_hex64(id, '8');
+    if (!ci_setup_list_one(&e, "counter-numeric", id, CI_OUTSIDE, "outsider", "question", "how to build?") ||
+        !gmtime_r(&now, &tm) || !strftime(day, sizeof day, "%Y%m%d", &tm)) return 1;
+    (void)mkdir(e.state, 0700);
+    (void)snprintf(path, sizeof path, "%s/calls-%s", e.state, day);
+    const char *bad[] = {"-1\n", "+1\n", " 1\n", "1junk\n", "1\n2\n",
+        "999999999999999999999999999999\n"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        CI_CHECK("invalid daily counter fixture", ci_wf(path, bad[i]));
+        CI_CHECK("invalid daily counter leaves question pending", ci_pass(&e) == 0 &&
+            !ci_state_has(&e, "seen.txt", id) && !ci_has_events(&e, "engine rc="));
+        CI_CHECK("invalid daily counter preserved", ci_file_has(path, bad[i]));
+    }
+    return failures;
+}
+
+static int case_telegram_group_numeric(void)
+{
+    struct ci_env e;
+    int failures = 0;
+    if (!ci_setup(&e, "group-numeric")) return 1;
+    CI_CHECK("empty Telegram fixture", ci_wf(e.list,
+        "{\"ok\":true,\"data\":{\"schema\":\"zcl.telegram.inbox.v1\",\"bot_id\":7,"
+        "\"count\":0,\"dropped\":0,\"more\":false,\"next_offset\":0,\"messages\":[]}}"));
+    struct ci_run_opts opts = {.fsize = -1};
+    const char *bad[] = {"+1", "-1x", " -1", "-1 ", "--1", "-0",
+        "-9223372036854775809", "-999999999999999999999999999999"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        opts.telegram_group = bad[i];
+        CI_CHECK("malformed Telegram group refused", ci_pass_with(&e, &opts) == 1);
+    }
+    opts.telegram_group = "-100123";
+    CI_CHECK("negative Telegram group accepted", ci_pass_with(&e, &opts) == 0);
+    opts.telegram_group = "-9223372036854775808";
+    CI_CHECK("minimum signed Telegram group accepted", ci_pass_with(&e, &opts) == 0);
     return failures;
 }
 
@@ -1768,6 +1833,8 @@ int test_contrib_inbox(void)
     failures += case_escalate_reply();
     failures += case_repeat_quiet();
     failures += case_daily_cap();
+    failures += case_daily_counter_numeric();
+    failures += case_telegram_group_numeric();
     failures += case_four_per_pass();
     failures += case_pages_followed();
     failures += case_live_cursor();
@@ -1791,6 +1858,7 @@ int test_contrib_inbox(void)
     failures += case_telegram_busy_model();
     failures += case_telegram_git_deadline();
     failures += case_process_budget();
+    failures += case_engine_timeout_numeric();
     failures += case_telegram_unresolved_cleanup();
     failures += case_telegram_batch_bound();
     failures += case_telegram_ack_failure();

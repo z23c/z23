@@ -132,12 +132,17 @@ static bool aj_role_peer(const char *s)
     return port > 0;
 }
 
+static bool aj_decimal_long(const char *s, long min, long max, long *out)
+{
+    if (!s || s[0] < '0' || s[0] > '9') return false;
+    char *end; errno = 0; long n = strtol(s, &end, 10);
+    if (errno || end == s || *end || n < min || n > max) return false;
+    *out = n; return true;
+}
+
 static bool aj_role_number(const char *s, long *out)
 {
-    if (!s || !*s) return false;
-    char *end; errno = 0; long n = strtol(s, &end, 10);
-    if (errno || *end || n < 1 || n > 86400) return false;
-    *out = n; return true;
+    return aj_decimal_long(s, 1, 86400, out);
 }
 
 static bool aj_role_flag(struct aj_role_args *r, const char *a)
@@ -228,10 +233,8 @@ static void aj_fail(const char *fmt, ...);
 static long aj_env_long(const char *name, long fallback)
 {
     const char *v = getenv(name);
-    if (!v || !*v) return fallback;
-    char *end = NULL;
-    long n = strtol(v, &end, 10);
-    return end && !*end && n > 0 ? n : fallback;
+    long n;
+    return aj_decimal_long(v, 1, LONG_MAX, &n) ? n : fallback;
 }
 
 static int aj_mkdir_p(const char *path)
@@ -383,18 +386,22 @@ static bool aj_line_value(const char *text, const char *key, char *out, size_t c
 
 /* The resident-launch line the open/get verbs print: "opened <name> pid N".
  * Copies N. Returns false when no opened line carries a pid. */
+static bool aj_opened_pid_value(const char *pid, char *out, size_t cap)
+{
+    size_t n = strcspn(pid, "\n");
+    if (!n || n >= cap) return false;
+    memcpy(out, pid, n); out[n] = '\0';
+    long value;
+    return aj_decimal_long(out, 2, INT32_MAX, &value);
+}
+
 static bool aj_opened_pid(const char *text, char *out, size_t cap)
 {
     const char *line = strstr(text, "opened ");
     while (line) {
         const char *pid = strstr(line, " pid ");
         const char *eol = strchr(line, '\n');
-        if (pid && (!eol || pid < eol)) {
-            size_t n = 0;
-            for (const char *p = pid + 5; *p >= '0' && *p <= '9' && n + 1 < cap; p++)
-                out[n++] = *p;
-            if (n > 0) { out[n] = '\0'; return true; }
-        }
+        if (pid && (!eol || pid < eol) && aj_opened_pid_value(pid + 5, out, cap)) return true;
         line = eol ? strstr(eol, "opened ") : NULL;
     }
     return false;
@@ -755,7 +762,9 @@ static bool aj_probe_onion(void *p)
 static bool aj_wait(bool (*probe)(void *), void *ctx, long budget_s,
                     const char *what)
 {
-    long deadline = aj_now_s() + budget_s;
+    long start = aj_now_s();
+    if (start <= 0 || budget_s <= 0 || budget_s > LONG_MAX - start) return false;
+    long deadline = start + budget_s;
     for (;;) {
         if (probe(ctx)) return true;
         if (aj_now_s() >= deadline) {
@@ -868,6 +877,8 @@ static bool aj_fixture(void)
 static bool aj_wait_ready_kill(const char *home, const char *pid_str,
                                const char *who)
 {
+    long pid;
+    if (!aj_decimal_long(pid_str, 2, INT32_MAX, &pid)) return false;
     char app_log[1100];
     if (!aj_path_join(app_log, sizeof(app_log), home,
                       ".local/state/z23/apps/tinyapp-1.log"))
@@ -879,7 +890,7 @@ static bool aj_wait_ready_kill(const char *home, const char *pid_str,
         if (aj_slurp(app_log, body, sizeof(body)) > 0)
             ran = strstr(body, "tinyapp ready boost=2") != NULL;
     }
-    if (!g_role_worker) (void)kill((pid_t)strtol(pid_str, NULL, 10), SIGKILL);
+    if (!g_role_worker) (void)kill((pid_t)pid, SIGKILL);
     if (!ran) {
         aj_fail("%s's modified app never printed its ready line", who);
         return false;
@@ -1061,13 +1072,12 @@ static bool aj_gui_image_hash(int fd)
 
 static bool aj_gui_process(const char *pid_text, uint64_t *token)
 {
-    char *end = NULL; errno = 0;
-    unsigned long long pid = strtoull(pid_text, &end, 10);
-    if (errno || !end || *end || pid < 2 || pid > INT_MAX || !os_proc_pid_start_token(pid, token)) return false;
-    char path[80]; if (snprintf(path, sizeof(path), "/proc/%llu/exe", pid) >= (int)sizeof(path)) return false;
+    long pid;
+    if (!aj_decimal_long(pid_text, 2, INT32_MAX, &pid) || !os_proc_pid_start_token((uint64_t)pid, token)) return false;
+    char path[80]; if (snprintf(path, sizeof(path), "/proc/%ld/exe", pid) >= (int)sizeof(path)) return false;
     int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
     uint64_t after = 0;
-    return aj_gui_image_hash(fd) && os_proc_pid_start_token(pid, &after) && *token == after;
+    return aj_gui_image_hash(fd) && os_proc_pid_start_token((uint64_t)pid, &after) && *token == after;
 }
 
 static bool aj_gui_png_valid(const char *frame)
@@ -2832,8 +2842,8 @@ static enum platform_supervised_state aj_role_drain(struct platform_supervised_p
 static bool aj_gui_display_parse(char *text, size_t n)
 {
     if (!n || text[n] != '\n') return false;
-    text[n] = 0; char *end = NULL; long value = strtol(text, &end, 10);
-    return end && !*end && value >= 0 && value <= 65535 &&
+    text[n] = 0; long value;
+    return strlen(text) == n && aj_decimal_long(text, 0, 65535, &value) &&
         snprintf(g_private_display, sizeof(g_private_display), ":%ld", value) < (int)sizeof(g_private_display);
 }
 

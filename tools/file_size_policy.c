@@ -86,6 +86,8 @@
 #include "base/safe_alloc.h"
 
 #include <stdbool.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -343,6 +345,17 @@ static void append_baseline_row(struct policy_run *run, const char *path,
 
 /* Load `<path> <max-loc>` rows. A missing baseline file is not an error —
  * a tree with nothing over the limit legitimately has no baseline. */
+static long parse_baseline_count(const char *num)
+{
+    if (*num < '0' || *num > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    long recorded = strtol(num, &end, 10);
+    if (errno || recorded < 1 || recorded > INT_MAX) return 0;
+    end += strspn(end, " \t\r\n");
+    return *end == '\0' ? recorded : 0;
+}
+
 static bool load_baseline(struct policy_run *run, const char *file)
 {
     char abs_path[PATH_MAX_LEN];
@@ -361,8 +374,13 @@ static bool load_baseline(struct policy_run *run, const char *file)
         if (path_len >= PATH_MAX_LEN) continue;
         char *num = skip_blank_columns(end_of_path);
         path_start[path_len] = '\0';
-        long recorded = strtol(num, NULL, 10);
-        if (recorded <= 0) continue;
+        long recorded = parse_baseline_count(num);
+        if (recorded == 0) {
+            fprintf(stderr, GATE_NAME ": FATAL — invalid baseline count for %s\n",
+                    path_start);
+            run->walk_failed = true;
+            continue;
+        }
         long ceiling = legacy_ceiling_for(path_start);
         if (enforce_closed_set && (ceiling < 0 || recorded > ceiling)) {
             fprintf(stderr, GATE_NAME ": FATAL — baseline row is not a "

@@ -487,6 +487,22 @@ static bool ci_day_path(const struct ci *t, char *out, size_t cap)
     return ci_fmt(out, cap, "%s/calls-%s", O(t, CI_O_STATE), day);
 }
 
+static bool ci_call_count(const char *path, long *used)
+{
+    char text[32], *end;
+    size_t length;
+    errno = 0;
+    if (!ci_read_file(path, text, sizeof text, &length)) return errno == ENOENT;
+    if (!length || text[0] < '0' || text[0] > '9' || memchr(text, '\0', length)) return false;
+    errno = 0;
+    long count = strtol(text, &end, 10);
+    if (errno || count < 0 || count > CI_DAY_CAP) return false;
+    if (*end == '\n') ++end;
+    if (*end) return false;
+    *used = count;
+    return true;
+}
+
 /* One model call against the UTC-day counter; false at the cap. */
 static bool ci_take_call(const struct ci *t)
 {
@@ -494,13 +510,7 @@ static bool ci_take_call(const struct ci *t)
     if (!ci_day_path(t, path, sizeof(path)))
         return false;
     long used = 0;
-    FILE *f = fopen(path, "r");
-    if (f) {
-        if (fscanf(f, "%ld", &used) != 1)
-            used = 0;
-        (void)fclose(f);
-    }
-    if (used >= CI_DAY_CAP)
+    if (!ci_call_count(path, &used) || used >= CI_DAY_CAP)
         return false;
     if (!ci_fmt(num, sizeof(num), "%ld\n", used + 1))
         return false;

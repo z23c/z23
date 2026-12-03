@@ -24,6 +24,45 @@
 #include "../../../contexts/commons/packages/zdogview/src/zdogview.c"
 #include "../../../tools/arena_hud.c"
 
+int arena_frame_test_main(int argc, char **argv);
+#define main arena_frame_test_main
+#include "../../../tools/arena_frame.c"
+#undef main
+
+static int arena_tick_numeric_regressions(void)
+{
+    int failures = 0;
+    TEST("arena tick parser refuses nondecimal and overflowing values") {
+        static const char *const bad[] = {
+            "", "-1", "+1", " 1", "\t1", "\n1", "1 ", "1x", "0x10",
+            "18446744073709551616", "999999999999999999999999999999999"
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            uint64_t tick = 17;
+            bool have_tick = false;
+            ASSERT_EQ(af_parse_tick_text(bad[i], &tick, &have_tick), 2);
+            ASSERT_EQ(tick, 17u);
+            ASSERT(!have_tick);
+        }
+        PASS();
+    }
+    TEST("arena tick parser accepts zero and exact u64 maximum with stale errno") {
+        uint64_t tick = 17;
+        bool have_tick = false;
+        errno = ERANGE;
+        ASSERT_EQ(af_parse_tick_text("0", &tick, &have_tick), 0);
+        ASSERT_EQ(tick, 0u);
+        ASSERT(have_tick);
+        errno = ERANGE;
+        ASSERT_EQ(af_parse_tick_text("18446744073709551615", &tick,
+                                    &have_tick), 0);
+        ASSERT_EQ(tick, UINT64_MAX);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static void wr_u32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)v;
@@ -91,7 +130,7 @@ static void sha3_bytes(const uint8_t *data, size_t len, uint8_t out[32])
 int test_arena_view(void);
 int test_arena_view(void)
 {
-    int failures = 0;
+    int failures = arena_tick_numeric_regressions();
 
     TEST("bundled Inter subsets rasterize Basic Latin") {
         ASSERT(arena_hud_fonts_ready());

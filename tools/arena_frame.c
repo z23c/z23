@@ -241,11 +241,14 @@ struct af_verified {
 static int af_parse_tick_text(const char *text, uint64_t *tick, bool *have_tick)
 {
     char *end = NULL;
-    *tick = strtoull(text, &end, 10);
-    if (!end || *end) {
+    errno = 0;
+    const unsigned long long value = strtoull(text, &end, 10);
+    if (text[0] < '0' || text[0] > '9' || errno != 0 ||
+        end == text || *end != '\0' || value > UINT64_MAX) {
         af_err("--tick needs a non-negative integer", text);
         return 2;
     }
+    *tick = (uint64_t)value;
     *have_tick = true;
     return 0;
 }

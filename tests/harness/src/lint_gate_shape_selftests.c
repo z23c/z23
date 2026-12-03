@@ -425,6 +425,27 @@ static int e1_iso_grown_case(int wrote_baseline, const char *baseline_abs,
  *   - growing it by five lines FAILS (the baseline is shrink-only);
  *   - pointing the scan at an empty directory exits 2. A gate that scanned
  *     nothing must never report clean — that is worse than no gate. */
+static int e1_invalid_baseline_counts(const char *baseline_abs)
+{
+    static const char *const bad[] = {
+        "10abc", "-1", "+1700", "184467440737095516160000", "0",
+        "2147483648", "1700 junk"
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char row[PATH_MAX + 80];
+        snprintf(row, sizeof(row), "%s %s\n", E1_ISO_LEGACY_REL, bad[i]);
+        if (write_file(baseline_abs, row) != 0) return 1;
+        int rc = run_gate_script_with_env2(E1_GATE_REL,
+            E1_BASELINE_ENV, baseline_abs, E1_SCAN_ROOTS_ENV, E1_ISO_SCAN_DIR_REL);
+        if (rc != 2) {
+            fprintf(stderr, "E1 invalid count '%s': expected 2, got %d\n", bad[i], rc);
+            failures++;
+        }
+    }
+    return failures;
+}
+
 int t_e1_file_size_baseline_and_hollow_scan(void)
 {
     int gate_present = e1_gate_binary_present();
@@ -468,6 +489,7 @@ int t_e1_file_size_baseline_and_hollow_scan(void)
         : -1;
 
     int partial_rc = e1_iso_partial_roots_gate_run(setup, baseline_abs);
+    int invalid_counts = setup == 0 ? e1_invalid_baseline_counts(baseline_abs) : 1;
 
     unlink_rel(E1_ISO_LEGACY_REL);
     unlink_rel(E1_ISO_BASELINE_REL);
@@ -498,6 +520,7 @@ int t_e1_file_size_baseline_and_hollow_scan(void)
             fprintf(stderr, "[lint-gate] E1: one populated root plus one "
                             "missing root must exit 2, got %d\n", partial_rc);
         ASSERT(partial_rc == 2);
+        ASSERT(invalid_counts == 0);
         PASS();
     } _test_next:;
     free(grown_out);

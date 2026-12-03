@@ -13,15 +13,21 @@
 
 enum { CI_TELEGRAM_BATCH_MAX = 1024 * 1024 };
 
+static bool ci_tg_canonical_group(const char *text, long long n)
+{
+    char canonical[32];
+    int length = snprintf(canonical, sizeof canonical, "%lld", n);
+    return length > 0 && (size_t)length < sizeof canonical && !strcmp(text, canonical);
+}
+
 bool ci_telegram_group_parse(const char *text, int64_t *group)
 {
-    if (!text || !group) return false;
-    char *end, canonical[32];
+    if (!text || !group || text[0] != '-' || text[1] < '0' || text[1] > '9') return false;
+    char *end;
     errno = 0;
     long long n = strtoll(text, &end, 10);
-    int length = snprintf(canonical, sizeof canonical, "%lld", n);
-    if (errno || end == text || *end || n >= 0 || length <= 0 ||
-        (size_t)length >= sizeof canonical || strcmp(text, canonical)) return false;
+    if (errno || *end || n < INT64_MIN || n >= 0) return false;
+    if (!ci_tg_canonical_group(text, n)) return false;
     *group = (int64_t)n;
     return true;
 }

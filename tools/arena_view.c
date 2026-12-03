@@ -37,6 +37,7 @@
  * labels refuse; they are never substituted.
  */
 
+#include <errno.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1172,21 +1173,43 @@ static int av_cli_parse(av_cli *c, int argc, char **argv)
     return AV_CONT;
 }
 
+static bool av_parse_positive(const char *text, long *out)
+{
+    if (text[0] < '0' || text[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    const long value = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value < 1)
+        return false;
+    *out = value;
+    return true;
+}
+
+static bool av_parse_seek(const char *text, unsigned long long *out)
+{
+    if (text[0] < '0' || text[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    const unsigned long long value = strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || value > UINT64_MAX)
+        return false;
+    *out = value;
+    return true;
+}
+
 /* First half of the value checks: frames, seek, camera, replay, screenshot. */
 static int av_cli_check_a(av_cli *c)
 {
     if (c->frames_s) {
-        char *end = NULL;
-        c->frames_limit = strtol(c->frames_s, &end, 10);
-        if (!end || *end || c->frames_limit < 1) {
+        if (!av_parse_positive(c->frames_s, &c->frames_limit)) {
             av_err("--frames needs a positive integer", c->frames_s);
             return 2;
         }
     }
     if (c->seek_s) {
-        char *end = NULL;
-        c->seek_to = strtoull(c->seek_s, &end, 10);
-        if (!end || *end) {
+        if (!av_parse_seek(c->seek_s, &c->seek_to)) {
             av_err("--seek needs a non-negative integer", c->seek_s);
             return 2;
         }
@@ -1209,9 +1232,7 @@ static int av_cli_check_a(av_cli *c)
 static int av_cli_check_b(av_cli *c)
 {
     if (c->shot_every_s) {
-        char *end = NULL;
-        c->shot_every = strtol(c->shot_every_s, &end, 10);
-        if (!end || *end || c->shot_every < 1) {
+        if (!av_parse_positive(c->shot_every_s, &c->shot_every)) {
             av_err("--screenshot-every needs a positive integer",
                    c->shot_every_s);
             return 2;

@@ -13,6 +13,7 @@
 #include "json/json.h"
 #include "zutf8/zutf8.h"
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,14 +162,36 @@ static int rpc_balance_number(const struct json_value *obj,
     return 1;
 }
 
+static int rpc_info_integer(const char *value)
+{
+    if (*value < '0' || *value > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    long number = strtol(value, &end, 10);
+    if (errno || number < 0 || number > INT_MAX) return 0;
+    end += strspn(end, " \t\r\n");
+    if (*end && *end != ',' && *end != '}') return 0;
+    return (int)number;
+}
+
+static int rpc_info_field(const char *info, const char *key)
+{
+    const char *p = strstr(info, key);
+    if (!p) return 0;
+    p += strlen(key);
+    p += strspn(p, " \t\r\n");
+    if (*p != ':') return 0;
+    p++;
+    p += strspn(p, " \t\r\n");
+    return rpc_info_integer(p);
+}
+
 static void rpc_query_info(void)
 {
     char info[4096] = "";
     if (wv_rpc_call("getinfo", "[]", info, sizeof(info)) > 0) {
-        const char *h = strstr(info, "\"blocks\"");
-        const char *p = strstr(info, "\"connections\"");
-        if (h) rpc_height = (int)strtol(h + 9, NULL, 10);
-        if (p) rpc_peers = (int)strtol(p + 14, NULL, 10);
+        rpc_height = rpc_info_field(info, "\"blocks\"");
+        rpc_peers = rpc_info_field(info, "\"connections\"");
     }
 }
 

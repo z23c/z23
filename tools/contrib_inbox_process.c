@@ -5,6 +5,7 @@
 #include "util/spawn.h"
 
 #include <limits.h>
+#include <errno.h>
 #include <stdlib.h>
 
 bool ci_process_budget_start_at(struct ci_process_budget *budget,
@@ -60,8 +61,12 @@ int ci_process_run(const struct ci_process_budget *budget,
 int ci_process_engine_run(const struct ci_process_budget *budget,
     const struct ci_process_engine *engine, char *out, size_t cap)
 {
-    long seconds = strtol(engine->timeout, NULL, 10);
-    if (seconds <= 0 || seconds > 86400) return -1;
+    if (!engine || !engine->timeout || engine->timeout[0] < '0' ||
+        engine->timeout[0] > '9') return -1;
+    char *end;
+    errno = 0;
+    long seconds = strtol(engine->timeout, &end, 10);
+    if (errno || *end || seconds <= 0 || seconds > 86400) return -1;
     const char *argv[] = {engine->env, "-u", "CLAUDECODE", "-u", "CLAUDE_CODE_ENTRYPOINT",
         engine->binary, "--engine", engine->engine, "--kind", "contrib-help",
         "--task", engine->task, "--no-group", "--worktree", engine->worktree,

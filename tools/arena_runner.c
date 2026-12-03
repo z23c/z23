@@ -438,12 +438,12 @@ static void ar_print_pilot_status(const char *label, const struct ar_pilot *p)
 
 static bool ar_parse_u64(const char *s, uint64_t *out)
 {
-    if (!s || !*s || s[0] == '-' || s[0] == '+')
+    if (!s || s[0] < '0' || s[0] > '9')
         return false;
     errno = 0;
     char *end = NULL;
     unsigned long long v = strtoull(s, &end, 10);
-    if (errno != 0 || !end || *end != '\0')
+    if (errno != 0 || end == s || *end != '\0' || v > UINT64_MAX)
         return false;
     *out = (uint64_t)v;
     return true;

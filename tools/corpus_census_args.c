@@ -27,22 +27,22 @@
 
 static bool parse_u64(const char *s, uint64_t *out)
 {
-    if (!s || !*s) return false;
+    if (!s || *s < '0' || *s > '9') return false;
     errno = 0;
     char *end = NULL;
     unsigned long long v = strtoull(s, &end, 10);
-    if (errno || !end || *end) return false;
+    if (errno || *end || v > UINT64_MAX) return false;
     *out = (uint64_t)v;
     return true;
 }
 
 static bool parse_i64(const char *s, int64_t *out)
 {
-    if (!s || !*s) return false;
+    if (!s || *s < '0' || *s > '9') return false;
     errno = 0;
     char *end = NULL;
     long long v = strtoll(s, &end, 10);
-    if (errno || !end || *end) return false;
+    if (errno || *end || v < 0 || v > INT64_MAX) return false;
     *out = (int64_t)v;
     return true;
 }
