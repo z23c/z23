@@ -60,23 +60,57 @@ static void lrc_trim_val_tail(char *val)
         *--vend = '\0';
 }
 
-/* Applies one trimmed key/value pair to the caller's outputs. */
-static void lrc_apply_conf_pair(const char *key, const char *val,
+static bool lrc_parse_port(const char *val, int *out_port)
+{
+    unsigned port = 0;
+    if (!val || !*val || !out_port) return false;
+    for (; *val; val++) {
+        if (*val < '0' || *val > '9') return false;
+        unsigned digit = (unsigned)(*val - '0');
+        if (port > (65535u - digit) / 10u) return false;
+        port = port * 10u + digit;
+    }
+    if (!port) return false;
+    *out_port = (int)port;
+    return true;
+}
+
+static bool lrc_store_cred(const char *val, char *out, size_t size,
+                           bool *got)
+{
+    if (!out || !size || !*val || strlen(val) >= size) return false;
+    memcpy(out, val, strlen(val) + 1);
+    *got = true;
+    return true;
+}
+
+static void lrc_cleanse_creds(char *user, size_t user_sz,
+                               char *pass, size_t pass_sz)
+{
+    if (user && user_sz) memory_cleanse(user, user_sz);
+    if (pass && pass_sz) memory_cleanse(pass, pass_sz);
+}
+
+/* Invalid credentials invalidate the entire stream, including duplicates. */
+static bool lrc_apply_conf_pair(const char *key, const char *val,
                                 char *out_user, size_t user_sz,
                                 char *out_pass, size_t pass_sz,
                                 int *out_port,
                                 bool *got_user, bool *got_pass)
 {
     if (strcmp(key, "rpcuser") == 0) {
-        snprintf(out_user, user_sz, "%s", val);
-        *got_user = true;
+        return lrc_store_cred(val, out_user, user_sz, got_user);
     } else if (strcmp(key, "rpcpassword") == 0) {
-        snprintf(out_pass, pass_sz, "%s", val);
-        *got_pass = true;
+        return lrc_store_cred(val, out_pass, pass_sz, got_pass);
     } else if (strcmp(key, "rpcport") == 0 && out_port) {
-        int n = atoi(val);
-        if (n > 0 && n < 65536) *out_port = n;
+        (void)lrc_parse_port(val, out_port);
     }
+    return true;
+}
+
+static bool lrc_conf_ignored(const char *p)
+{
+    return *p == '#' || *p == ';' || *p == '\n' || *p == '\0';
 }
 
 static bool legacy_rpc_parse_conf_stream(FILE *f, char *out_user, size_t user_sz,
@@ -86,9 +120,14 @@ static bool legacy_rpc_parse_conf_stream(FILE *f, char *out_user, size_t user_sz
 
     char line[512];
     bool got_user = false, got_pass = false;
+    bool valid = true;
     while (fgets(line, sizeof(line), f)) {
+        if (strlen(line) == sizeof(line) - 1 && line[sizeof(line) - 2] != '\n') {
+            valid = false;
+            break;
+        }
         char *p = lrc_skip_spaces_tabs(line);
-        if (*p == '#' || *p == ';' || *p == '\n' || *p == '\0') continue;
+        if (lrc_conf_ignored(p)) continue;
 
         char *eq = strchr(p, '=');
         if (!eq) continue;
@@ -99,12 +138,17 @@ static bool legacy_rpc_parse_conf_stream(FILE *f, char *out_user, size_t user_sz
         val = lrc_skip_spaces_tabs(val);
         lrc_trim_val_tail(val);
 
-        lrc_apply_conf_pair(key, val, out_user, user_sz, out_pass, pass_sz,
-                            out_port, &got_user, &got_pass);
+        if (!lrc_apply_conf_pair(key, val, out_user, user_sz, out_pass, pass_sz,
+                                 out_port, &got_user, &got_pass)) valid = false;
     }
+    if (ferror(f)) valid = false;
     fclose(f);
     memory_cleanse(line, sizeof(line));
-    return got_user && got_pass;
+    if (!valid || !got_user || !got_pass) {
+        lrc_cleanse_creds(out_user, user_sz, out_pass, pass_sz);
+        return false;
+    }
+    return true;
 }
 
 bool legacy_rpc_parse_conf_file(const char *path, char *out_user, size_t user_sz,
@@ -152,12 +196,14 @@ bool legacy_rpc_parse_conf(char *out_user, size_t user_sz,
     char path[512];
     const char *explicit_conf = getenv("ZCL_LEGACY_ORACLE_CONF");
     const char *home = getenv("HOME");
+    int n;
     if (explicit_conf && explicit_conf[0]) {
-        snprintf(path, sizeof(path), "%s", explicit_conf);
+        n = snprintf(path, sizeof(path), "%s", explicit_conf);
     } else {
         if (!home || !home[0]) return false;
-        snprintf(path, sizeof(path), "%s/.zclassic/zclassic.conf", home);
+        n = snprintf(path, sizeof(path), "%s/.zclassic/zclassic.conf", home);
     }
+    if (n < 0 || (size_t)n >= sizeof(path)) return false;
     if (explicit_conf && explicit_conf[0])
         return legacy_rpc_parse_conf_checked(path, out_user, user_sz, out_pass,
                                              pass_sz, out_port);
@@ -228,6 +274,7 @@ bool legacy_rpc_authenticated_call_with_timeout(const char *body_json,
     }
     if (!legacy_rpc_parse_conf(user, sizeof(user), pass, sizeof(pass),
                                &port)) {
+        lrc_cleanse_creds(user, sizeof(user), pass, sizeof(pass));
         if (err && err_sz)
             snprintf(err, err_sz, "missing zclassicd rpc credentials");
         return false;

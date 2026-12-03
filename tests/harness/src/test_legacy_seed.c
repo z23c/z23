@@ -781,6 +781,108 @@ static bool lst_mode_conf(const char *path, const char *user, const char *pass,
     return lst_conf(path, user, pass) && chmod(path, mode) == 0;
 }
 
+static bool lst_zeroed(const char *buf, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+        if (buf[i] != 0) return false;
+    return true;
+}
+
+static int test_conf_ports(const char *root)
+{
+    int failures = 0;
+    TEST("legacy conf: decimal ports are bounded and malformed ports preserve defaults") {
+        const char *values[] = {"8023", "1", "65535", "8023abc", "+8023",
+                                "-1", "0", "65536", "4294975319", ""};
+        const int expected[] = {8023, 1, 65535, 1234, 1234,
+                                1234, 1234, 1234, 1234, 1234};
+        char path[LST_PATH], u[16], p[16];
+        snprintf(path, sizeof(path), "%s/ports.conf", root);
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+            FILE *f = fopen(path, "w");
+            ASSERT(f != NULL);
+            fprintf(f, "rpcuser=user\nrpcpassword=pass\nrpcport=%s\n", values[i]);
+            ASSERT_EQ(fclose(f), 0);
+            int port = 1234;
+            ASSERT(legacy_rpc_parse_conf_file(path, u, sizeof(u), p, sizeof(p), &port));
+            ASSERT_STR_EQ(u, "user");
+            ASSERT_STR_EQ(p, "pass");
+            ASSERT_EQ(port, expected[i]);
+        }
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_conf_credentials(const char *root)
+{
+    int failures = 0;
+    TEST("legacy conf: incomplete, empty and oversized credentials fail and cleanse every byte") {
+        const char *texts[] = {
+            "rpcuser=12345678\nrpcpassword=p\n",
+            "rpcuser=u\nrpcpassword=12345678\n",
+            "rpcuser=u\n", "rpcpassword=p\n",
+            "rpcuser=\nrpcpassword=p\n", "rpcuser=u\nrpcpassword=\n",
+            "rpcuser=12345678\nrpcuser=u\nrpcpassword=p\n"
+        };
+        char path[LST_PATH], u[8], p[8];
+        snprintf(path, sizeof(path), "%s/credentials.conf", root);
+        for (size_t i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+            FILE *f = fopen(path, "w");
+            ASSERT(f != NULL);
+            ASSERT(fputs(texts[i], f) >= 0);
+            ASSERT_EQ(fclose(f), 0);
+            memset(u, 'U', sizeof(u));
+            memset(p, 'P', sizeof(p));
+            ASSERT(!legacy_rpc_parse_conf_file(path, u, sizeof(u), p, sizeof(p), NULL));
+            ASSERT(lst_zeroed(u, sizeof(u)));
+            ASSERT(lst_zeroed(p, sizeof(p)));
+        }
+        ASSERT(lst_conf(path, "u", "p"));
+        ASSERT(!legacy_rpc_parse_conf_file(path, NULL, 8, p, sizeof(p), NULL));
+        ASSERT(lst_zeroed(p, sizeof(p)));
+        ASSERT(!legacy_rpc_parse_conf_file(path, u, sizeof(u), NULL, 8, NULL));
+        ASSERT(lst_zeroed(u, sizeof(u)));
+        ASSERT(!legacy_rpc_parse_conf_file(path, u, 0, p, sizeof(p), NULL));
+        ASSERT(!legacy_rpc_parse_conf_file(path, u, sizeof(u), p, 0, NULL));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int test_conf_long_path(const char *root)
+{
+    int failures = 0;
+    /* The first 511 bytes name a real readable conf: truncation would succeed. */
+    char rel[512], path[513], u[8], p[8];
+    size_t len = 511 - strlen(root) - 1;
+    memset(rel, 'a', len);
+    rel[len] = '\0';
+    for (size_t i = 100; i < len; i += 101) rel[i] = '/';
+    bool ready = lst_put(root, rel, 0, 0);
+    snprintf(path, sizeof(path), "%s/%s", root, rel);
+    ready = ready && lst_mode_conf(path, "u", "p", 0600);
+    path[511] = 'x';
+    path[512] = '\0';
+    const char *env = getenv("ZCL_LEGACY_ORACLE_CONF");
+    char saved[ LST_PATH ];
+    bool had_env = env != NULL;
+    snprintf(saved, sizeof(saved), "%s", env ? env : "");
+    bool set = setenv("ZCL_LEGACY_ORACLE_CONF", path, 1) == 0;
+    bool parsed = legacy_rpc_parse_conf(u, sizeof(u), p, sizeof(p), NULL);
+    if (had_env) setenv("ZCL_LEGACY_ORACLE_CONF", saved, 1);
+    else unsetenv("ZCL_LEGACY_ORACLE_CONF");
+    TEST("legacy conf: oversized explicit path cannot open its truncated prefix") {
+        ASSERT(ready && set);
+        ASSERT(!parsed);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 static int test_mirror_creds(const char *root)
 {
     int failures = 0;
@@ -1119,6 +1221,9 @@ int test_legacy_seed(void)
     failures += test_seed_handler(root);
     failures += test_status(root);
     failures += test_mirror_creds(root);
+    failures += test_conf_ports(root);
+    failures += test_conf_credentials(root);
+    failures += test_conf_long_path(root);
     failures += test_registry_dispatch(root);
     failures += test_no_peers(root);
     failures += test_seed_lock_missing(root);
