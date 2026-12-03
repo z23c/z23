@@ -2205,3 +2205,4 @@ ZCL_TEST_GROUP(remote_command_request)
 
 ZCL_TEST_GROUP(lab_check)
 ZCL_TEST_GROUP(source_edits)
+ZCL_TEST_GROUP(tar_header)
