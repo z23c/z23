@@ -1009,9 +1009,60 @@ static int test_rom_compile_dump_anchor_blocker_alone(void)
     return failures;
 }
 
+extern void boot_mint_stages_format_for_test(char *, size_t, const char *[8],
+                                             const int64_t[8]);
+extern void db_wrapper_format_hex_for_test(char *, size_t,
+                                           const unsigned char *, size_t,
+                                           size_t);
+extern void rom_compile_hex_prefix_for_test(const uint8_t *, size_t, char *,
+                                            size_t);
+
+static int test_rom_format_buffer_bounds(void)
+{
+    int failures = 0;
+    TEST("ROM diagnostics formatters preserve small-buffer bounds") {
+        const size_t caps[] = {0, 1, 8, 16};
+        const unsigned char bytes[] = {0, 0x12, 0xab, 0xff, 0x80, 0x23, 0x45, 0x67};
+        const char *names[8] = {"ha", "vh", "bf", "bp", "sv", "pv", "ua", "tf"};
+        const int64_t values[8] = {INT64_MAX, INT64_MIN, 0, 1, 2, 3, 4, 5};
+        for (size_t c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
+            size_t cap = caps[c];
+            for (size_t len = 0; len <= sizeof(bytes); len += sizeof(bytes)) {
+                unsigned char box[18];
+                memset(box, 0xa5, sizeof(box));
+                db_wrapper_format_hex_for_test((char *)box + 1, cap, bytes, len, 8);
+                ASSERT_EQ(box[0], 0xa5);
+                ASSERT_EQ(box[cap + 1], 0xa5);
+                ASSERT(cap == 0 || memchr(box + 1, 0, cap) != NULL);
+                memset(box, 0xa5, sizeof(box));
+                rom_compile_hex_prefix_for_test(bytes, len, (char *)box + 1, cap);
+                ASSERT_EQ(box[0], 0xa5);
+                ASSERT_EQ(box[cap + 1], 0xa5);
+                ASSERT(cap == 0 || memchr(box + 1, 0, cap) != NULL);
+            }
+            unsigned char box[18];
+            memset(box, 0xa5, sizeof(box));
+            boot_mint_stages_format_for_test((char *)box + 1, cap, names, values);
+            ASSERT_EQ(box[0], 0xa5);
+            ASSERT_EQ(box[cap + 1], 0xa5);
+            ASSERT(cap == 0 || memchr(box + 1, 0, cap) != NULL);
+        }
+        char full[512];
+        db_wrapper_format_hex_for_test(full, sizeof(full), bytes, sizeof(bytes), 3);
+        ASSERT_STR_EQ(full, " 00 12 ab");
+        rom_compile_hex_prefix_for_test(bytes, sizeof(bytes), full, 8);
+        ASSERT_STR_EQ(full, "0012ab");
+        boot_mint_stages_format_for_test(full, sizeof(full), names, values);
+        ASSERT_STR_EQ(full, "stages=[ha:9223372036854775807us vh:-9223372036854775808us bf:0us bp:1us sv:2us pv:3us ua:4us tf:5us]");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_rom_compile_status(void)
 {
     int failures = 0;
+    failures += test_rom_format_buffer_bounds();
     failures += test_rom_compile_dump_idle_shape();
     failures += test_rom_compile_dump_active_mode();
     failures += test_rom_compile_dump_shielded_import_transition();

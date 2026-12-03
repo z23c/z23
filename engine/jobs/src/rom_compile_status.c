@@ -6,6 +6,7 @@
  * refold_progress_dump_state_json already uses for the identical key). */
 
 #include "jobs/rom_compile_status.h"
+#include "base/hex.h"
 
 #include "jobs/reducer_frontier.h"
 #include "jobs/refold_progress.h"
@@ -76,11 +77,20 @@ static void rcs_sample(int32_t height, double *out_rate_blk_s)
 
 static void hex_prefix(const uint8_t *bytes, size_t n, char *out, size_t cap)
 {
-    size_t w = 0;
-    for (size_t i = 0; i < n && w + 2 < cap; i++)
-        w += (size_t)snprintf(out + w, cap - w, "%02x", bytes[i]);
-    if (cap > 0) out[w < cap ? w : cap - 1] = '\0';
+    if (cap == 0) return;
+    size_t available = (cap - 1) / 2;
+    if (n > available) n = available;
+    zcl_hex_encode(bytes, n, out);
 }
+
+#ifdef ZCL_TESTING
+void rom_compile_hex_prefix_for_test(const uint8_t *, size_t, char *, size_t);
+void rom_compile_hex_prefix_for_test(const uint8_t *bytes, size_t n,
+                                     char *out, size_t cap)
+{
+    hex_prefix(bytes, n, out, cap);
+}
+#endif
 
 static void eta_human(int64_t eta_s, char *out, size_t cap)
 {

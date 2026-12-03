@@ -28,6 +28,40 @@ static char *meta_native_oom(struct zcl_native_body_err *err, size_t cap,
 
 /* ── Metrics command body ─────────────────────────────────────────────────── */
 
+static void meta_metrics_envelope(const char *raw, size_t n,
+                                  char *out, size_t out_cap)
+{
+    if (out_cap == 0)
+        return;
+    static const char prefix[] = "{\"format\":\"prometheus\",\"text\":\"";
+    int written = snprintf(out, out_cap, "%s", prefix);
+    if (written < 0) {
+        out[0] = '\0';
+        return;
+    }
+    if ((size_t)written >= out_cap)
+        return;
+    size_t pos = (size_t)written;
+    for (size_t i = 0; i < n && out_cap - pos > 4; i++) {
+        char c = raw[i];
+        if (c == '"')       { out[pos++] = '\\'; out[pos++] = '"'; }
+        else if (c == '\\') { out[pos++] = '\\'; out[pos++] = '\\'; }
+        else if (c == '\n') { out[pos++] = '\\'; out[pos++] = 'n'; }
+        else if (c == '\r') { out[pos++] = '\\'; out[pos++] = 'r'; }
+        else if (c == '\t') { out[pos++] = '\\'; out[pos++] = 't'; }
+        else                { out[pos++] = c; }
+    }
+    (void)snprintf(out + pos, out_cap - pos, "\"}");
+}
+
+#ifdef ZCL_TESTING
+void meta_test_metrics_envelope(const char *raw, size_t n, char *out, size_t cap);
+void meta_test_metrics_envelope(const char *raw, size_t n, char *out, size_t cap)
+{
+    meta_metrics_envelope(raw, n, out, cap);
+}
+#endif
+
 char *zcl_native_metrics_body(const struct json_value *args,
                               struct zcl_native_body_err *err)
 {
@@ -38,27 +72,16 @@ char *zcl_native_metrics_body(const struct json_value *args,
         return meta_native_oom(err, cap, "metrics buffer");
     size_t n = metrics_prometheus_render_prometheus(raw, cap);
 
-    /* Wrap the Prometheus text in the native command's JSON envelope.
-     * Escape quotes and newlines. */
+    /* n is bounded by the fixed raw buffer, so doubling cannot overflow. */
+    if (n >= cap)
+        n = cap - 1;
     size_t out_cap = n * 2 + 128;
     char *out = zcl_malloc(out_cap, "metrics_json_body");
     if (!out) {
         free(raw);
         return meta_native_oom(err, out_cap, "metrics JSON envelope");
     }
-    size_t pos = 0;
-    pos += (size_t)snprintf(out + pos, out_cap - pos,
-        "{\"format\":\"prometheus\",\"text\":\"");
-    for (size_t i = 0; i < n && pos + 4 < out_cap; i++) {
-        char c = raw[i];
-        if (c == '"')       { out[pos++] = '\\'; out[pos++] = '"'; }
-        else if (c == '\\') { out[pos++] = '\\'; out[pos++] = '\\'; }
-        else if (c == '\n') { out[pos++] = '\\'; out[pos++] = 'n'; }
-        else if (c == '\r') { out[pos++] = '\\'; out[pos++] = 'r'; }
-        else if (c == '\t') { out[pos++] = '\\'; out[pos++] = 't'; }
-        else                { out[pos++] = c; }
-    }
-    pos += (size_t)snprintf(out + pos, out_cap - pos, "\"}");
+    meta_metrics_envelope(raw, n, out, out_cap);
 
     free(raw);
     return out;

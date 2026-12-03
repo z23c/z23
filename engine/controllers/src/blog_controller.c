@@ -13,6 +13,7 @@
 #endif
 
 #include "controllers/blog_controller.h"
+#include "base/hex.h"
 #include "models/database.h"
 #include "models/onion_announcement.h"
 #include "models/onion_directory.h"
@@ -482,6 +483,27 @@ int blog_discover_onion_peers(const char *datadir,
 
 /* ── Auto-announce .onion address on-chain ─────────────────── */
 
+static void blog_script_hex(const uint8_t *script, size_t slen,
+                            char *out, size_t cap)
+{
+    if (cap == 0)
+        return;
+    size_t count = (cap - 1) / 2;
+    if (count > slen)
+        count = slen;
+    zcl_hex_encode(script, count, out);
+}
+
+#ifdef ZCL_TESTING
+void blog_test_script_hex(const uint8_t *script, size_t slen,
+                           char *out, size_t cap);
+void blog_test_script_hex(const uint8_t *script, size_t slen,
+                           char *out, size_t cap)
+{
+    blog_script_hex(script, slen, out, cap);
+}
+#endif
+
 bool blog_auto_announce_onion(const char *datadir, const char *onion_address)
 {
     struct node_db ndb;
@@ -516,13 +538,7 @@ bool blog_auto_announce_onion(const char *datadir, const char *onion_address)
 
     memset(&ann, 0, sizeof(ann));
     snprintf(ann.onion_address, sizeof(ann.onion_address), "%s", onion_address);
-    {
-        size_t off = 0;
-        for (size_t i = 0; i < slen && off + 2 < sizeof(ann.script_hex); i++)
-            off += (size_t)snprintf(ann.script_hex + off,
-                                    sizeof(ann.script_hex) - off,
-                                    "%02x", script[i]);
-    }
+    blog_script_hex(script, slen, ann.script_hex, sizeof(ann.script_hex));
 
     bool ok = db_onion_announcement_save(&ndb, &ann);
     node_db_close(&ndb);

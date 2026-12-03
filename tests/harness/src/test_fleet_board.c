@@ -16698,9 +16698,56 @@ static const char *fst_body(const uint8_t *page)
     return body ? body + 4 : "";
 }
 
+#ifdef ZCL_TESTING
+extern int fleet_tip_test_body(const struct fleet_status_local *chain, bool has_at,
+                               int64_t at, const char *at_hash, const char *hash,
+                               char *body, size_t cap);
+extern void meta_test_metrics_envelope(const char *raw, size_t n,
+                                       char *out, size_t cap);
+
+static int test_fleet_tip_body_bounds(void)
+{
+    int failures = 0;
+    TEST("fleet tip and native metrics: tiny formatter capacities stay bounded") {
+        const size_t caps[] = {0, 1, 8, 16};
+        char hash[65];
+        char body[512];
+        fst_hash(4000, false, hash);
+        for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) {
+            memset(body, 0x5a, sizeof body);
+            ASSERT_EQ(fleet_tip_test_body(&g_fst_chain, true, 4000, hash, hash,
+                                          body, caps[i]), 0);
+            ASSERT_EQ(body[caps[i]], 0x5a);
+            if (caps[i] > 0)
+                ASSERT_EQ(body[caps[i] - 1], 0);
+            memset(body, 0x5a, sizeof body);
+            meta_test_metrics_envelope("\"\\\n\r\t", 5, body, caps[i]);
+            ASSERT_EQ(body[caps[i]], 0x5a);
+            if (caps[i] > 0)
+                ASSERT_EQ(body[caps[i] - 1], 0);
+        }
+        int n = fleet_tip_test_body(&g_fst_chain, true, 4000, hash, hash,
+                                    body, sizeof body);
+        ASSERT(n > 0);
+        ASSERT_EQ(fleet_tip_test_body(&g_fst_chain, true, 4000, hash, hash,
+                                      body, (size_t)n), 0);
+        ASSERT_EQ(fleet_tip_test_body(&g_fst_chain, true, 4000, hash, hash,
+                                      body, (size_t)n + 1), n);
+        meta_test_metrics_envelope("\"\\\n\r\t", 5, body, sizeof body);
+        ASSERT_STR_EQ(body, "{\"format\":\"prometheus\",\"text\":\"\\\"\\\\\\n\\r\\t\"}");
+        PASS();
+    }
+    _test_next:;
+    return failures;
+}
+#endif
+
 static int test_fleet_tip_route(void)
 {
     int failures = 0;
+#ifdef ZCL_TESTING
+    failures += test_fleet_tip_body_bounds();
+#endif
     TEST("fleet tip: the route answers the tip, the block at an asked "
          "height at or below it, and nothing for a bad height") {
         uint8_t page[512];
@@ -16737,6 +16784,26 @@ static int test_fleet_tip_route(void)
                                     sizeof page), (size_t)0);
         ASSERT_EQ(fleet_tip_respond(NULL, NULL, page, sizeof page), (size_t)0);
         ASSERT_EQ(fleet_tip_respond(&g_fst_chain, NULL, page, 40), (size_t)0);
+        const size_t caps[] = {0, 1, 8, 16};
+        for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) {
+            memset(page, 0xa5, sizeof page);
+            ASSERT_EQ(fleet_tip_respond(&g_fst_chain, "4000", page, caps[i]),
+                      (size_t)0);
+            ASSERT_EQ(page[caps[i]], (uint8_t)0xa5);
+            if (caps[i] > 0)
+                ASSERT_EQ(page[caps[i] - 1], (uint8_t)0);
+        }
+        n = fleet_tip_respond(&g_fst_chain, "4000", page, sizeof page);
+        ASSERT(n > 0 && n + 1 < sizeof page);
+        size_t complete = n;
+        memset(page, 0xa5, sizeof page);
+        ASSERT_EQ(fleet_tip_respond(&g_fst_chain, "4000", page, complete),
+                  (size_t)0);
+        ASSERT_EQ(page[complete - 1], (uint8_t)0);
+        ASSERT_EQ(page[complete], (uint8_t)0xa5);
+        ASSERT_EQ(fleet_tip_respond(&g_fst_chain, "4000", page, complete + 1),
+                  complete);
+        ASSERT_EQ(page[complete], (uint8_t)0);
         PASS();
     }
     TEST("fleet tip: a node with no chain answers nothing, so the caller "

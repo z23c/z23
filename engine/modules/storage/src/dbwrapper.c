@@ -154,10 +154,27 @@ static void db_wrapper_format_hex(char *hex, size_t cap,
                                   const unsigned char *bytes, size_t len,
                                   size_t limit)
 {
+    if (cap == 0) return;
+    hex[0] = '\0';
     size_t off = 0;
-    for (size_t i = 0; i < len && i < limit; i++)
-        off += (size_t)snprintf(hex + off, cap - off, " %02x", bytes[i]);
+    for (size_t i = 0; i < len && i < limit; i++) {
+        int written = snprintf(hex + off, cap - off, " %02x", bytes[i]);
+        if (written < 0) { hex[off] = '\0'; return; }
+        if ((size_t)written >= cap - off) return;
+        off += (size_t)written;
+    }
 }
+
+#ifdef ZCL_TESTING
+void db_wrapper_format_hex_for_test(char *, size_t, const unsigned char *,
+                                    size_t, size_t);
+void db_wrapper_format_hex_for_test(char *out, size_t cap,
+                                    const unsigned char *bytes, size_t len,
+                                    size_t limit)
+{
+    db_wrapper_format_hex(out, cap, bytes, len, limit);
+}
+#endif
 
 /* The stored value is a length-prefixed key only when the prefix fits both
  * the 32-byte wrapper field and the value it was read from. */

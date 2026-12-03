@@ -43,6 +43,7 @@
 
 #include "net/onion_ratelimit.h"
 #include "net/site_routes.h"
+#include "models/database.h"
 #include "views/site_layout.h"
 
 #include <stdio.h>
@@ -472,6 +473,49 @@ static bool sr_names_gateway_registry_split(char key[32])
 
 /* ── The group ───────────────────────────────────────────────────────── */
 
+size_t yardsale_test_render_index(struct node_db *ndb, uint8_t *out,
+                                  size_t cap);
+
+static bool sr_yardsale_tiny_buffers(void)
+{
+    const size_t caps[] = {0, 1, 8, 16};
+    struct node_db ndb = {0};
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+        uint8_t buf[18];
+        memset(buf, 0xa5, sizeof(buf));
+        size_t cap = caps[i];
+        size_t n = yardsale_test_render_index(&ndb, buf + 1, cap);
+        if (buf[0] != 0xa5 || buf[cap + 1] != 0xa5)
+            return false;
+        if (cap == 0) {
+            if (n != 0) return false;
+        } else if (n != cap - 1 || buf[n + 1] != 0 ||
+                   strlen((char *)buf + 1) != n) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sr_yardsale_section_boundaries(void)
+{
+    struct node_db ndb = {0};
+    uint8_t full[4096], box[4098];
+    size_t total = yardsale_test_render_index(&ndb, full, sizeof(full));
+    if (total >= sizeof(full) - 1 ||
+        strstr((char *)full, "Known sellers") == NULL ||
+        strstr((char *)full, "</body></html>") == NULL)
+        return false;
+    for (size_t cap = 1; cap <= total + 1; cap++) {
+        memset(box, 0xa5, sizeof(box));
+        size_t n = yardsale_test_render_index(&ndb, box + 1, cap);
+        if (n != cap - 1 || box[0] != 0xa5 || box[cap + 1] != 0xa5 ||
+            box[n + 1] != 0 || memcmp(box + 1, full, n) != 0)
+            return false;
+    }
+    return true;
+}
+
 int test_site_routes(void)
 {
     printf("\n=== site route registry tests ===\n");
@@ -581,6 +625,8 @@ int test_site_routes(void)
     SR_CHECK("names gateway vs registry split",
              sr_names_gateway_registry_split(key));
 
+    SR_CHECK("yardsale bounded index buffers", sr_yardsale_tiny_buffers());
+    SR_CHECK("yardsale section truncation boundaries", sr_yardsale_section_boundaries());
     if (failures == 0)
         printf("site_routes: all checks passed\n");
     return failures;

@@ -99,14 +99,32 @@ static void mint_progress_stages_format(char *stages_buf, size_t n,
                                         const char *stage_abbrev[8],
                                         const int64_t stage_ewma[8])
 {
-    int  off = snprintf(stages_buf, n, "stages=[");
-    for (int i = 0; i < 8 && off > 0 && (size_t)off < n; i++)
-        off += snprintf(stages_buf + off, n - (size_t)off,
+    if (n == 0) return;
+    int written = snprintf(stages_buf, n, "stages=[");
+    if (written < 0) { stages_buf[0] = '\0'; return; }
+    if ((size_t)written >= n) return;
+    size_t off = (size_t)written;
+    for (int i = 0; i < 8; i++) {
+        written = snprintf(stages_buf + off, n - off,
                         "%s%s:%lldus", i == 0 ? "" : " ", stage_abbrev[i],
                         (long long)stage_ewma[i]);
-    if (off > 0 && (size_t)off < n)
-        snprintf(stages_buf + off, n - (size_t)off, "]");
+        if (written < 0) { stages_buf[off] = '\0'; return; }
+        if ((size_t)written >= n - off) return;
+        off += (size_t)written;
+    }
+    snprintf(stages_buf + off, n - off, "]");
 }
+
+#ifdef ZCL_TESTING
+void boot_mint_stages_format_for_test(char *, size_t, const char *[8],
+                                      const int64_t[8]);
+void boot_mint_stages_format_for_test(char *out, size_t cap,
+                                      const char *names[8],
+                                      const int64_t values[8])
+{
+    mint_progress_stages_format(out, cap, names, values);
+}
+#endif
 
 /* Append one throttled progress line to the on-disk mint-progress.log so a
  * long fold is observable FROM DISK. Throttled to ~every 5s of wall time; the

@@ -17,6 +17,7 @@
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
 #include "util/template.h"
+#include "views/site_layout.h"
 #include "znam/znam.h"
 #include "zswap/zswap_ceremony.h"
 
@@ -36,12 +37,14 @@ static size_t yardsale_render_known_sellers(struct node_db *ndb, int64_t now,
 static size_t yardsale_render_index(struct node_db *ndb, int64_t now,
                                     uint8_t *out, size_t out_cap)
 {
+    if (out_cap == 0)
+        return 0;
     struct zswap_yardsale_ad ads[ZSWAP_YARDSALE_QUERY_CAP];
     int count = db_zswap_ad_list_live(ndb, now, ads,
                                       ZSWAP_YARDSALE_QUERY_CAP);
 
     size_t off = 0;
-    int n = snprintf((char *)out, out_cap,
+    SITE_APPEND(off, out, out_cap,
         "<!doctype html><html><head><title>ZClassic Yardsale</title>"
         "<style>" YARDSALE_PAGE_STYLE "</style></head><body>"
         "<h1>The Yardsale</h1>"
@@ -52,10 +55,9 @@ static size_t yardsale_render_index(struct node_db *ndb, int64_t now,
         "<table><tr><th>sign</th><th>token</th><th>amount</th>"
         "<th>price (sats)</th><th>seller</th><th>expires</th>"
         "<th>seen</th></tr>");
-    if (n > 0)
-        off = (size_t)n;
-
-    for (int i = 0; i < count && off < out_cap - 512; i++) {
+    if (off == out_cap - 1)
+        return off;
+    for (int i = 0; i < count && out_cap - off > 512; i++) {
         const struct zswap_yardsale_ad *ad = &ads[i];
         char root_hex[65], root_short[40], token_short[40], seller_short[40];
         zcl_hex_encode(ad->quote_root, 32, root_hex);
@@ -64,7 +66,7 @@ static size_t yardsale_render_index(struct node_db *ndb, int64_t now,
                   sizeof(token_short));
         hex_short(ad->quote.seller_pubkey, 32, 8, seller_short,
                   sizeof(seller_short));
-        n = snprintf((char *)out + off, out_cap - off,
+        SITE_APPEND(off, out, out_cap,
             "<tr><td><a href='/yardsale/ad/%s'>%s</a></td><td>%s</td>"
             "<td>%llu</td><td>%llu</td><td>%s</td>"
             "<td>%llds</td><td>%llu</td></tr>",
@@ -74,22 +76,17 @@ static size_t yardsale_render_index(struct node_db *ndb, int64_t now,
             seller_short,
             (long long)(ad->quote.expires_unix - now),
             (unsigned long long)ad->seen_count);
-        if (n < 0)
-            break;
-        off += (size_t)n;
     }
     if (count == 0)
-        off += (size_t)snprintf((char *)out + off, out_cap - off,
+        SITE_APPEND(off, out, out_cap,
             "<tr><td colspan='7'>no live signs — the yard is empty"
             " — pin your own sign: `z23 discover help yardsale` "
             "(seller commands)</td></tr>");
-    int closed = snprintf((char *)out + off, out_cap - off, "</table>");
-    if (closed > 0)
-        off += (size_t)closed;
+    SITE_APPEND(off, out, out_cap, "</table>");
     off += yardsale_render_known_sellers(ndb, now, out, out_cap, off);
-    snprintf((char *)out + off, out_cap - off,
+    SITE_APPEND(off, out, out_cap,
         "<p><a href='/'>Home</a></p></body></html>");
-    return strlen((const char *)out);
+    return off;
 }
 
 /* ── Known sellers (peer-directory read, discovery hints only) ───────
@@ -108,11 +105,11 @@ static size_t yardsale_render_known_sellers(struct node_db *ndb, int64_t now,
                                             uint8_t *out, size_t out_cap,
                                             size_t off)
 {
+    if (off >= out_cap)
+        return 0;
     size_t start = off;
-    int n = snprintf((char *)out + off, out_cap - off,
+    SITE_APPEND(off, out, out_cap,
         "<h2>Known sellers</h2>");
-    if (n > 0)
-        off += (size_t)n;
 
     struct onion_directory_app_peer peers[YARDSALE_KNOWN_SELLERS_CAP];
     int n_peers = onion_directory_app_peers_db(ndb->db, "yardsale", now,
@@ -120,7 +117,7 @@ static size_t yardsale_render_known_sellers(struct node_db *ndb, int64_t now,
                                                YARDSALE_KNOWN_SELLERS_CAP);
 
     int shown = 0;
-    for (int i = 0; i < n_peers && off + 768 < out_cap; i++) {
+    for (int i = 0; i < n_peers && out_cap - off > 768; i++) {
         /* The ZNAM label join that already exists for directory rows: a
          * name is a label for an address, never a substitute, so the raw
          * .onion the buyer would dial is always shown beside it. */
@@ -133,27 +130,32 @@ static size_t yardsale_render_known_sellers(struct node_db *ndb, int64_t now,
         html_escape(esc_name, sizeof(esc_name), name);
         html_escape(esc_apps, sizeof(esc_apps), peers[i].apps);
         bool named = name[0] != '\0';
-        n = snprintf((char *)out + off, out_cap - off,
+        SITE_APPEND(off, out, out_cap,
             "<div class='seller'><a href='http://%s/yardsale'>%s</a>"
             "<div class='desc'>%s &middot; serves: %s</div></div>",
             esc_onion, named ? esc_name : esc_onion,
             named ? esc_onion : "this node",
             esc_apps);
-        if (n < 0)
-            break;
-        off += (size_t)n;
         shown++;
     }
 
     if (shown == 0) {
-        n = snprintf((char *)out + off, out_cap - off,
+        SITE_APPEND(off, out, out_cap,
             "<p>no sellers discovered yet &mdash; ads still propagate "
             "by gossip.</p>");
-        if (n > 0)
-            off += (size_t)n;
     }
     return off - start;
 }
+
+#ifdef ZCL_TESTING
+size_t yardsale_test_render_index(struct node_db *ndb, uint8_t *out,
+                                  size_t cap);
+size_t yardsale_test_render_index(struct node_db *ndb, uint8_t *out,
+                                  size_t cap)
+{
+    return yardsale_render_index(ndb, 0, out, cap);
+}
+#endif
 
 /* ── GET /yardsale/ad/<root> — one sign + the buy form ───────────── */
 

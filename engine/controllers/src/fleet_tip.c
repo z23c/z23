@@ -68,17 +68,40 @@ static int tip_body(const struct fleet_status_local *chain, bool has_at,
                     int64_t at, const char *at_hash, const char *hash,
                     char *body, size_t cap)
 {
+    if (cap == 0)
+        return 0;
     int blen = snprintf(body, cap,
                         "{\"schema\":\"zcl.tip.v1\",\"height\":%lld,"
                         "\"hash\":\"%s\"", (long long)chain->tip, hash);
-    if (blen > 0 && (size_t)blen < cap && has_at)
-        blen += snprintf(body + blen, cap - (size_t)blen,
+    if (blen < 0 || (size_t)blen >= cap)
+        return 0;
+    if (has_at) {
+        size_t remaining = cap - (size_t)blen;
+        int n = snprintf(body + blen, remaining,
                          ",\"at\":{\"height\":%lld,\"hash\":\"%s\"}",
                          (long long)at, at_hash);
-    if (blen > 0 && (size_t)blen < cap)
-        blen += snprintf(body + blen, cap - (size_t)blen, "}");
-    return blen > 0 && (size_t)blen < cap ? blen : 0;
+        if (n < 0 || (size_t)n >= remaining)
+            return 0;
+        blen += n;
+    }
+    if (cap - (size_t)blen < 2)
+        return 0;
+    body[blen++] = '}';
+    body[blen] = '\0';
+    return blen;
 }
+
+#ifdef ZCL_TESTING
+int fleet_tip_test_body(const struct fleet_status_local *chain, bool has_at,
+                        int64_t at, const char *at_hash, const char *hash,
+                        char *body, size_t cap);
+int fleet_tip_test_body(const struct fleet_status_local *chain, bool has_at,
+                        int64_t at, const char *at_hash, const char *hash,
+                        char *body, size_t cap)
+{
+    return tip_body(chain, has_at, at, at_hash, hash, body, cap);
+}
+#endif
 
 /* This node's block hash at `height`, 64 hex digits, or false. */
 static bool chain_hash(const struct fleet_status_local *chain, int64_t height,

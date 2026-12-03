@@ -29,6 +29,12 @@
 #include "wallet/wallet_lock.h"
 #include <unistd.h>
 
+#ifdef ZCL_TESTING
+extern void blog_test_script_hex(const uint8_t *script, size_t slen,
+                                  char *out, size_t cap);
+static bool test_blog_script_hex_bounds(void);
+#endif
+
 /* db_service owns two background pthreads (zcl_db_worker, zcl_db_ckpt). An
  * ASSERT() bailout (goto _test_next) between db_service_start() and the
  * matching stop would leave them running against a dead stack frame. Attach
@@ -900,6 +906,10 @@ static bool test_blog_serve_traversal_403(void)
 
 static bool test_blog_serve_rejects_null_and_small_buffer(void)
 {
+#ifdef ZCL_TESTING
+    if (!test_blog_script_hex_bounds())
+        return false;
+#endif
     char out[4096];
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "blog_serve", "nullin");
@@ -932,6 +942,26 @@ static bool test_blog_announce_rejects_invalid(void)
     return ok;
 }
 
+#ifdef ZCL_TESTING
+static bool test_blog_script_hex_bounds(void)
+{
+    const uint8_t bytes[] = {0x00, 0x12, 0xab, 0xff, 0x34, 0xcd, 0x56, 0xef};
+    const size_t caps[] = {0, 1, 8, 16};
+    for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) {
+        char out[18];
+        memset(out, 0x5a, sizeof out);
+        blog_test_script_hex(bytes, sizeof bytes, out, caps[i]);
+        if (out[caps[i]] != 0x5a)
+            return false;
+        if (caps[i] > 0) {
+            size_t n = ((caps[i] - 1) / 2) * 2;
+            if (out[n] != '\0' || strncmp(out, "0012abff34cd56ef", n) != 0)
+                return false;
+        }
+    }
+    return true;
+}
+#endif
 static bool test_blog_announce_skips_repeat_address(void)
 {
     char dir[256];
