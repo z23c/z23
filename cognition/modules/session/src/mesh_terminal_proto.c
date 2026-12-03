@@ -7,6 +7,7 @@
 #include "base/cleanse.h"
 #include "base/serialize_le.h"
 #include "crypto/ed25519.h"
+#include "crypto/chacha20poly1305.h"
 #include "crypto/sha3.h"
 
 #include <string.h>
@@ -731,4 +732,242 @@ enum mesh_terminal_proto_error mesh_terminal_close_v1_decode(
         return MESH_TERMINAL_PROTO_FIELD;
     }
     return MESH_TERMINAL_PROTO_OK;
+}
+
+/* Hash-only stream: fixed-size RFC 7539 MAC workspace avoids the one-shot
+ * AEAD helper's heap fallback. No new cipher or authenticator primitive. */
+static const uint8_t pq_stream_domain[] = "z23.mesh.stream.pq.v1";
+
+static bool pq_overlap(const void *a, size_t an, const void *b, size_t bn)
+{
+    if (!an || !bn)
+        return false;
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x <= y ? y - x < an : x - y < bn;
+}
+
+void mesh_pq_stream_clear(struct mesh_pq_stream_ctx *ctx)
+{
+    if (ctx)
+        memory_cleanse(ctx, sizeof(*ctx));
+}
+
+static void pq_hash_session(const uint8_t *id, size_t len, uint8_t out[64])
+{
+    struct sha3_512_ctx sha;
+    uint8_t length[8];
+    zcl_write_u64_le(length, len);
+    sha3_512_init(&sha);
+    sha3_512_write(&sha, pq_stream_domain, sizeof(pq_stream_domain));
+    sha3_512_write(&sha, length, sizeof(length));
+    sha3_512_write(&sha, id, len);
+    sha3_512_finalize(&sha, out);
+    memory_cleanse(&sha, sizeof(sha));
+    memory_cleanse(length, sizeof(length));
+}
+
+static void pq_derive(const uint8_t *psk, size_t len,
+    const uint8_t salt[32], const uint8_t session[64], uint8_t direction,
+    uint8_t key[32], uint8_t prefix[4])
+{
+    struct sha3_512_ctx sha;
+    uint8_t digest[64], fields[9];
+    fields[0] = direction;
+    zcl_write_u64_le(fields + 1, len);
+    sha3_512_init(&sha);
+    sha3_512_write(&sha, pq_stream_domain, sizeof(pq_stream_domain));
+    sha3_512_write(&sha, fields, sizeof(fields));
+    sha3_512_write(&sha, psk, len);
+    sha3_512_write(&sha, salt, 32);
+    sha3_512_write(&sha, session, 64);
+    sha3_512_finalize(&sha, digest);
+    memcpy(key, digest, 32);
+    memcpy(prefix, digest + 32, 4);
+    memory_cleanse(digest, sizeof(digest));
+    memory_cleanse(fields, sizeof(fields));
+    memory_cleanse(&sha, sizeof(sha));
+}
+
+static bool pq_inputs_valid(const uint8_t *psk, size_t psk_len,
+    const uint8_t *salt, const uint8_t *id, size_t id_len)
+{
+    if (!psk || !salt || !id || !id_len)
+        return false;
+    if (psk_len < 32 || psk_len > 64)
+        return false;
+    return bytes_nonzero(psk, psk_len) && bytes_nonzero(salt, 32);
+}
+
+bool mesh_pq_stream_init(struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *psk, size_t psk_len, const uint8_t session_salt[32],
+    const uint8_t *session_id, size_t session_id_len, bool is_initiator)
+{
+    if (!ctx)
+        return false;
+    if (pq_overlap(ctx, sizeof(*ctx), psk, psk_len) ||
+        pq_overlap(ctx, sizeof(*ctx), session_salt, 32) ||
+        pq_overlap(ctx, sizeof(*ctx), session_id, session_id_len))
+        return false;
+    mesh_pq_stream_clear(ctx);
+    if (!pq_inputs_valid(psk, psk_len, session_salt, session_id, session_id_len))
+        return false;
+    pq_hash_session(session_id, session_id_len, ctx->session_hash);
+    /* 0 = INITIATOR_TO_RESPONDER, 1 = RESPONDER_TO_INITIATOR. */
+    ctx->tx_direction = is_initiator ? 0 : 1;
+    ctx->rx_direction = ctx->tx_direction ^ 1u;
+    pq_derive(psk, psk_len, session_salt, ctx->session_hash,
+              ctx->tx_direction, ctx->tx_key, ctx->tx_nonce_prefix);
+    pq_derive(psk, psk_len, session_salt, ctx->session_hash,
+              ctx->rx_direction, ctx->rx_key, ctx->rx_nonce_prefix);
+    ctx->initialized = true;
+    return true;
+}
+
+/* A transcript commitment gives fixed-size AEAD AAD even for long caller AAD.
+ * Domain suffix separates this use from the KDF and session commitment. */
+static void pq_frame_aad(const struct mesh_pq_stream_ctx *ctx,
+    uint8_t direction, uint64_t seq, size_t plen,
+    const uint8_t *aad, size_t aad_len, uint8_t out[64])
+{
+    struct sha3_512_ctx sha;
+    uint8_t fields[26] = {2, direction};
+    zcl_write_u64_le(fields + 2, seq);
+    zcl_write_u64_le(fields + 10, plen);
+    zcl_write_u64_le(fields + 18, aad_len);
+    sha3_512_init(&sha);
+    sha3_512_write(&sha, pq_stream_domain, sizeof(pq_stream_domain));
+    sha3_512_write(&sha, ctx->session_hash, sizeof(ctx->session_hash));
+    sha3_512_write(&sha, fields, sizeof(fields));
+    if (aad_len)
+        sha3_512_write(&sha, aad, aad_len);
+    sha3_512_finalize(&sha, out);
+    memory_cleanse(&sha, sizeof(sha));
+    memory_cleanse(fields, sizeof(fields));
+}
+
+struct pq_region { const void *ptr; size_t len; };
+
+static bool pq_io_valid(struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *in, size_t in_len, const uint8_t *aad, size_t aad_len,
+    uint8_t *out, size_t cap, size_t *len)
+{
+    if (!ctx || !in || !out || !len)
+        return false;
+    if (!aad && aad_len)
+        return false;
+    const struct pq_region regions[] = {
+        {ctx, sizeof(*ctx)}, {in, in_len}, {aad, aad_len},
+        {out, cap}, {len, sizeof(*len)},
+    };
+    /* Only the two read-only inputs may overlap each other. */
+    for (size_t i = 0; i < 5; i++) {
+        for (size_t j = i + 1; j < 5; j++) {
+            if (i == 1 && j == 2)
+                continue;
+            if (pq_overlap(regions[i].ptr, regions[i].len,
+                           regions[j].ptr, regions[j].len))
+                return false;
+        }
+    }
+    *len = 0;
+    return ctx->initialized;
+}
+
+static void pq_nonce(uint8_t nonce[12], const uint8_t prefix[4], uint64_t seq)
+{
+    memcpy(nonce, prefix, 4);
+    zcl_write_u64_le(nonce + 4, seq);
+}
+
+static void pq_tag(const uint8_t key[32], const uint8_t nonce[12],
+    const uint8_t aad[64], const uint8_t *cipher, size_t plen,
+    uint8_t tag[16])
+{
+    uint8_t block[64];
+    uint8_t mac[64 + ((MESH_PQ_STREAM_PLAINTEXT_MAX + 15u) & ~15u) + 16];
+    size_t padded = (plen + 15u) & ~(size_t)15u;
+    chacha20_block(key, 0, nonce, block);
+    memcpy(mac, aad, 64);
+    memcpy(mac + 64, cipher, plen);
+    memset(mac + 64 + plen, 0, padded - plen);
+    zcl_write_u64_le(mac + 64 + padded, 64);
+    zcl_write_u64_le(mac + 72 + padded, plen);
+    poly1305_mac(mac, 80 + padded, block, tag);
+    memory_cleanse(block, sizeof(block));
+    memory_cleanse(mac, sizeof(mac));
+}
+
+bool mesh_pq_stream_seal(struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *plaintext, size_t plaintext_len,
+    const uint8_t *aad, size_t aad_len,
+    uint8_t *frame_out, size_t frame_cap, size_t *frame_len)
+{
+    if (!pq_io_valid(ctx, plaintext, plaintext_len, aad, aad_len,
+                      frame_out, frame_cap, frame_len))
+        return false;
+    if (plaintext_len > MESH_PQ_STREAM_PLAINTEXT_MAX ||
+        frame_cap < plaintext_len + MESH_PQ_STREAM_OVERHEAD ||
+        ctx->tx_seq == UINT64_MAX)
+        return false;
+    uint8_t nonce[12], binding[64];
+    pq_nonce(nonce, ctx->tx_nonce_prefix, ctx->tx_seq);
+    pq_frame_aad(ctx, ctx->tx_direction, ctx->tx_seq, plaintext_len,
+                  aad, aad_len, binding);
+    bool ok = chacha20_encrypt(ctx->tx_key, 1, nonce, plaintext,
+                               plaintext_len, frame_out + 8);
+    if (ok) {
+        pq_tag(ctx->tx_key, nonce, binding, frame_out + 8, plaintext_len,
+               frame_out + 8 + plaintext_len);
+        zcl_write_u64_le(frame_out, ctx->tx_seq);
+        ctx->tx_seq++;
+        *frame_len = plaintext_len + MESH_PQ_STREAM_OVERHEAD;
+    }
+    memory_cleanse(nonce, sizeof(nonce));
+    memory_cleanse(binding, sizeof(binding));
+    return ok;
+}
+
+static bool pq_authenticate(const struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *frame, size_t plen, const uint8_t nonce[12],
+    const uint8_t binding[64])
+{
+    uint8_t tag[16], difference = 0;
+    pq_tag(ctx->rx_key, nonce, binding, frame + 8, plen, tag);
+    for (size_t i = 0; i < sizeof(tag); i++)
+        difference |= tag[i] ^ frame[8 + plen + i];
+    memory_cleanse(tag, sizeof(tag));
+    return difference == 0;
+}
+
+bool mesh_pq_stream_open(struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *frame, size_t frame_len, const uint8_t *aad, size_t aad_len,
+    uint8_t *plaintext_out, size_t plaintext_cap, size_t *plaintext_len)
+{
+    if (!pq_io_valid(ctx, frame, frame_len, aad, aad_len,
+                      plaintext_out, plaintext_cap, plaintext_len))
+        return false;
+    if (frame_len < MESH_PQ_STREAM_OVERHEAD ||
+        frame_len > MESH_PQ_STREAM_PLAINTEXT_MAX + MESH_PQ_STREAM_OVERHEAD)
+        return false;
+    size_t plen = frame_len - MESH_PQ_STREAM_OVERHEAD;
+    if (plaintext_cap < plen || ctx->rx_expected_seq == UINT64_MAX ||
+        zcl_read_u64_le(frame) != ctx->rx_expected_seq)
+        return false;
+    uint8_t nonce[12], binding[64];
+    pq_nonce(nonce, ctx->rx_nonce_prefix, ctx->rx_expected_seq);
+    pq_frame_aad(ctx, ctx->rx_direction, ctx->rx_expected_seq, plen,
+                  aad, aad_len, binding);
+    bool ok = pq_authenticate(ctx, frame, plen, nonce, binding);
+    if (ok)
+        ok = chacha20_encrypt(ctx->rx_key, 1, nonce, frame + 8, plen,
+                              plaintext_out);
+    memory_cleanse(nonce, sizeof(nonce));
+    memory_cleanse(binding, sizeof(binding));
+    if (!ok) {
+        memory_cleanse(plaintext_out, plen);
+        return false;
+    }
+    ctx->rx_expected_seq++;
+    *plaintext_len = plen;
+    return true;
 }

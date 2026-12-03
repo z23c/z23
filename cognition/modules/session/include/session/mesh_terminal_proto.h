@@ -201,4 +201,39 @@ enum mesh_terminal_proto_error mesh_terminal_close_v1_decode(
     struct mesh_terminal_close_v1 *out, const uint8_t *wire,
     size_t wire_len);
 
+/* Hash-PSK stream v1. Callers supply a fresh random salt for every session;
+ * never copy/restore an active context or reuse (PSK, salt, session_id).
+ * One serialized owner per context. No key agreement or identity signature.
+ * AEAD AAD is SHA3-512 of the length-delimited domain/session/direction/
+ * sequence/plaintext-length/caller-AAD transcript. Frames are le64(seq),
+ * ciphertext, tag[16]. Payloads include complete terminal wire frames. */
+#define MESH_PQ_STREAM_PLAINTEXT_MAX MESH_TERMINAL_DATA_V1_MAX_WIRE_BYTES
+#define MESH_PQ_STREAM_OVERHEAD 24u
+struct mesh_pq_stream_ctx {
+    uint8_t tx_key[32], rx_key[32];
+    uint8_t tx_nonce_prefix[4], rx_nonce_prefix[4];
+    uint8_t session_hash[64];
+    uint64_t tx_seq, rx_expected_seq;
+    uint8_t tx_direction, rx_direction;
+    bool initialized;
+};
+
+/* False leaves counters unchanged. Aliased writable regions are refused
+ * before writing anything; validated disjoint I/O sets output length to zero
+ * before checking initialization, capacity, sequence or authentication.
+ * Init inputs must not overlap ctx. Invalid init clears a nonaliased ctx.
+ * Open wipes the payload region on authentication failure. */
+bool mesh_pq_stream_init(struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *psk, size_t psk_len, const uint8_t session_salt[32],
+    const uint8_t *session_id, size_t session_id_len, bool is_initiator);
+bool mesh_pq_stream_seal(struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *plaintext, size_t plaintext_len,
+    const uint8_t *aad, size_t aad_len,
+    uint8_t *frame_out, size_t frame_cap, size_t *frame_len);
+bool mesh_pq_stream_open(struct mesh_pq_stream_ctx *ctx,
+    const uint8_t *frame, size_t frame_len,
+    const uint8_t *aad, size_t aad_len,
+    uint8_t *plaintext_out, size_t plaintext_cap, size_t *plaintext_len);
+void mesh_pq_stream_clear(struct mesh_pq_stream_ctx *ctx);
+
 #endif /* ZCL_SESSION_MESH_TERMINAL_PROTO_H */

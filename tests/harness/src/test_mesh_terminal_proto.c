@@ -7,7 +7,10 @@
 
 #include "test/test_core.h"
 
+#include "base/serialize_le.h"
+#include "crypto/chacha20poly1305.h"
 #include "crypto/ed25519.h"
+#include "crypto/sha3.h"
 #include "models/mesh_pairing.h"
 #include "session/mesh_terminal_proto.h"
 
@@ -709,6 +712,383 @@ static int close_roundtrip_and_bounds(void)
     return failures;
 }
 
+/* S352: directional, ordered PSK-derived terminal streams. */
+struct pq_stream_fixture {
+    struct mesh_pq_stream_ctx a, b;
+    uint8_t psk[64], salt[32], id[32];
+    uint8_t frame[128], plain[128];
+    size_t frame_len, plain_len;
+};
+
+static bool pq_fixture(struct pq_stream_fixture *f)
+{
+    memset(f, 0, sizeof(*f));
+    fill_bytes(f->psk, 0x11);
+    fill_bytes(f->psk + 32, 0x31);
+    fill_bytes(f->salt, 0x51);
+    fill_bytes(f->id, 0x71);
+    return mesh_pq_stream_init(&f->a, f->psk, 32, f->salt,
+                              f->id, sizeof(f->id), true) &&
+           mesh_pq_stream_init(&f->b, f->psk, 32, f->salt,
+                              f->id, sizeof(f->id), false);
+}
+
+static bool pq_seal(struct pq_stream_fixture *f)
+{
+    return mesh_pq_stream_seal(&f->a, (const uint8_t *)"hello", 5,
+                              f->id, 32, f->frame, sizeof(f->frame),
+                              &f->frame_len);
+}
+
+static bool pq_open(struct pq_stream_fixture *f)
+{
+    return mesh_pq_stream_open(&f->b, f->frame, f->frame_len, f->id, 32,
+                              f->plain, sizeof(f->plain), &f->plain_len);
+}
+
+static int pq_stream_roundtrips(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: directional keys and bidirectional ordered frames") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        ASSERT(memcmp(f.a.tx_key, f.b.rx_key, 32) == 0);
+        ASSERT(memcmp(f.a.rx_key, f.b.tx_key, 32) == 0);
+        ASSERT(memcmp(f.a.tx_key, f.a.rx_key, 32) != 0);
+        ASSERT(memcmp(f.a.tx_nonce_prefix, f.b.rx_nonce_prefix, 4) == 0);
+        ASSERT(memcmp(f.a.rx_nonce_prefix, f.b.tx_nonce_prefix, 4) == 0);
+        for (size_t i = 0; i < 3; i++) {
+            ASSERT(pq_seal(&f));
+            ASSERT_EQ(f.frame_len, 29);
+            ASSERT_EQ(f.frame[0], i);
+            ASSERT(bytes_are_zero(f.frame + 1, 7));
+            ASSERT(pq_open(&f));
+            ASSERT_EQ(f.plain_len, 5);
+            ASSERT(memcmp(f.plain, "hello", 5) == 0);
+            ASSERT(mesh_pq_stream_seal(&f.b, f.plain, 5, f.id, 32,
+                                      f.frame, sizeof(f.frame), &f.frame_len));
+            ASSERT(mesh_pq_stream_open(&f.a, f.frame, f.frame_len, f.id, 32,
+                                      f.plain, sizeof(f.plain), &f.plain_len));
+            ASSERT(memcmp(f.plain, "hello", 5) == 0);
+        }
+        ASSERT_EQ(f.a.tx_seq, 3);
+        ASSERT_EQ(f.b.rx_expected_seq, 3);
+        ASSERT_EQ(f.b.tx_seq, 3);
+        ASSERT_EQ(f.a.rx_expected_seq, 3);
+        ASSERT(mesh_pq_stream_seal(&f.a, f.plain, 0, NULL, 0,
+                                  f.frame, sizeof(f.frame), &f.frame_len));
+        ASSERT_EQ(f.frame_len, 24);
+        ASSERT(mesh_pq_stream_open(&f.b, f.frame, f.frame_len, NULL, 0,
+                                  f.plain, sizeof(f.plain), &f.plain_len));
+        ASSERT_EQ(f.plain_len, 0);
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_ordering(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: reflection replay reorder refuse without consuming sequence") {
+        struct pq_stream_fixture f;
+        uint8_t first[128];
+        size_t first_len;
+        ASSERT(pq_fixture(&f));
+        ASSERT(pq_seal(&f));
+        ASSERT(!mesh_pq_stream_open(&f.a, f.frame, f.frame_len, f.id, 32,
+                                   f.plain, sizeof(f.plain), &f.plain_len));
+        ASSERT_EQ(f.a.rx_expected_seq, 0);
+        first_len = f.frame_len;
+        memcpy(first, f.frame, first_len);
+        ASSERT(pq_seal(&f));
+        ASSERT(!pq_open(&f));
+        ASSERT_EQ(f.b.rx_expected_seq, 0);
+        ASSERT(mesh_pq_stream_open(&f.b, first, first_len, f.id, 32,
+                                  f.plain, sizeof(f.plain), &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, first, first_len, f.id, 32,
+                                   f.plain, sizeof(f.plain), &f.plain_len));
+        ASSERT_EQ(f.b.rx_expected_seq, 1);
+        ASSERT(pq_open(&f));
+        ASSERT_EQ(f.b.rx_expected_seq, 2);
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_tampering(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: sequence ciphertext tag and AAD tampering recover") {
+        struct pq_stream_fixture f;
+        const size_t offsets[] = {0, 8, 28};
+        ASSERT(pq_fixture(&f));
+        ASSERT(pq_seal(&f));
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+            f.frame[offsets[i]] ^= 1;
+            memset(f.plain, 0xa5, sizeof(f.plain));
+            ASSERT(!pq_open(&f));
+            if (i != 0) {
+                ASSERT(bytes_are_zero(f.plain, 5));
+            }
+            ASSERT_EQ(f.b.rx_expected_seq, 0);
+            f.frame[offsets[i]] ^= 1;
+        }
+        f.id[0] ^= 1;
+        memset(f.plain, 0xa5, sizeof(f.plain));
+        ASSERT(!pq_open(&f));
+        ASSERT(bytes_are_zero(f.plain, 5));
+        ASSERT_EQ(f.b.rx_expected_seq, 0);
+        f.id[0] ^= 1;
+        ASSERT(pq_open(&f));
+        ASSERT(memcmp(f.plain, "hello", 5) == 0);
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_wrong_context(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: changed PSK salt and session identity cannot decrypt") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        ASSERT(pq_seal(&f));
+        for (size_t i = 0; i < 3; i++) {
+            uint8_t *field = i == 0 ? f.psk : (i == 1 ? f.salt : f.id);
+            field[0] ^= 1;
+            ASSERT(mesh_pq_stream_init(&f.b, f.psk, 32, f.salt, f.id, 32, false));
+            field[0] ^= 1;
+            ASSERT(!pq_open(&f));
+            ASSERT_EQ(f.b.rx_expected_seq, 0);
+        }
+        ASSERT(mesh_pq_stream_init(&f.b, f.psk, 32, f.salt, f.id, 32, false));
+        ASSERT(pq_open(&f));
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_init_bounds(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: initialization bounds nonzero inputs and full clear") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        for (size_t n = 32; n <= 64; n++) {
+            ASSERT(mesh_pq_stream_init(&f.a, f.psk, n, f.salt, f.id, 1, true));
+        }
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 31, f.salt, f.id, 32, true));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 65, f.salt, f.id, 32, true));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 32, f.salt, f.id, 0, true));
+        ASSERT(!mesh_pq_stream_init(&f.a, NULL, 32, f.salt, f.id, 32, true));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 32, NULL, f.id, 32, true));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 32, f.salt, NULL, 32, true));
+        ASSERT(!mesh_pq_stream_init(NULL, f.psk, 32, f.salt, f.id, 32, true));
+        memset(f.psk, 0, sizeof(f.psk));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 32, f.salt, f.id, 32, true));
+        fill_bytes(f.psk, 1);
+        memset(f.salt, 0, sizeof(f.salt));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 32, f.salt, f.id, 32, true));
+        memset(&f.a, 0xa5, sizeof(f.a));
+        mesh_pq_stream_clear(&f.a);
+        ASSERT(bytes_are_zero(&f.a, sizeof(f.a)));
+        mesh_pq_stream_clear(NULL);
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_exhaustion(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: counters exhaust without wrapping") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        f.a.tx_seq = UINT64_MAX - 1;
+        f.b.rx_expected_seq = UINT64_MAX - 1;
+        ASSERT(pq_seal(&f));
+        ASSERT_EQ(f.frame[0], 0xfe);
+        ASSERT(pq_open(&f));
+        ASSERT_EQ(f.a.tx_seq, UINT64_MAX);
+        ASSERT_EQ(f.b.rx_expected_seq, UINT64_MAX);
+        ASSERT(!pq_seal(&f));
+        memset(f.frame, 0xff, 8);
+        ASSERT(!pq_open(&f));
+        ASSERT_EQ(f.a.tx_seq, UINT64_MAX);
+        ASSERT_EQ(f.b.rx_expected_seq, UINT64_MAX);
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_seal_refusals(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: seal refuses invalid buffers capacity and overlaps") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        ASSERT(!mesh_pq_stream_seal(NULL, f.plain, 5, NULL, 0,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, NULL, 0, NULL, 0,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, NULL, 1,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, NULL, 0,
+                                   NULL, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, NULL, 0,
+                                   f.frame, 128, NULL));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, NULL, 0,
+                                   f.frame, 28, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.frame + 1, 5, NULL, 0,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, f.frame + 1, 5,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, NULL, 0,
+                                   (uint8_t *)&f.a, sizeof(f.a), &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, NULL, 0,
+                                   f.frame, 128, (size_t *)(void *)&f.a.tx_seq));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, NULL, 0,
+                                   f.frame, 128, (size_t *)(void *)f.frame));
+        ASSERT_EQ(f.a.tx_seq, 0);
+        ASSERT(pq_seal(&f));
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_open_refusals(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: open refuses invalid buffers capacity and overlaps") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        ASSERT(pq_seal(&f));
+        ASSERT(!mesh_pq_stream_open(NULL, f.frame, f.frame_len, NULL, 0,
+                                   f.plain, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, NULL, f.frame_len, NULL, 0,
+                                   f.plain, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, 23, NULL, 0,
+                                   f.plain, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, NULL, 1,
+                                   f.plain, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   NULL, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   f.plain, 128, NULL));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   f.plain, 4, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   f.frame + 8, 5, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   f.id, 32, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   (uint8_t *)&f.b, sizeof(f.b), &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   f.plain, 128, (size_t *)(void *)&f.b.rx_expected_seq));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   f.plain, 128, (size_t *)(void *)f.plain));
+        ASSERT_EQ(f.b.rx_expected_seq, 0);
+        ASSERT(pq_open(&f));
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_init_aliases(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: initialization refuses context aliases") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.a.tx_key, 32,
+                                   f.salt, f.id, 32, true));
+        ASSERT(pq_fixture(&f));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 32,
+                                   f.a.tx_key, f.id, 32, true));
+        ASSERT(pq_fixture(&f));
+        ASSERT(!mesh_pq_stream_init(&f.a, f.psk, 32,
+                                   f.salt, f.a.rx_key, 32, true));
+    } TEST_END
+    return failures;
+}
+
+static int pq_stream_context_aliases(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: context input and length input aliases refuse") {
+        struct pq_stream_fixture f;
+        ASSERT(pq_fixture(&f));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.a.tx_key, 5, NULL, 0,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain, 5, f.a.rx_key, 5,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, (uint8_t *)&f.plain_len, 5, NULL, 0,
+                                   f.frame, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_seal(&f.a, f.plain,
+                                   MESH_PQ_STREAM_PLAINTEXT_MAX + 1, NULL, 0,
+                                   f.frame, 128, &f.frame_len));
+        ASSERT_EQ(f.a.tx_seq, 0);
+        ASSERT(pq_seal(&f));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.b.rx_key, f.frame_len, f.id, 32,
+                                   f.plain, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.b.tx_key, 5,
+                                   f.plain, 128, &f.plain_len));
+        ASSERT(!mesh_pq_stream_open(&f.b, f.frame, f.frame_len, f.id, 32,
+                                   f.plain, 128, (size_t *)(void *)f.frame));
+        ASSERT_EQ(f.b.rx_expected_seq, 0);
+        ASSERT(pq_open(&f));
+    } TEST_END
+    return failures;
+}
+
+static bool pq_reference_seal(const struct mesh_pq_stream_ctx *ctx,
+                              const uint8_t *input, size_t len,
+                              const uint8_t aad[32], uint8_t *out)
+{
+    static const uint8_t domain[] = "z23.mesh.stream.pq.v1";
+    uint8_t fields[26] = {2, 0}, binding[64], nonce[12];
+    struct sha3_512_ctx sha;
+    fields[1] = ctx->tx_direction;
+    zcl_write_u64_le(fields + 2, ctx->tx_seq);
+    zcl_write_u64_le(fields + 10, len);
+    zcl_write_u64_le(fields + 18, 32);
+    sha3_512_init(&sha);
+    sha3_512_write(&sha, domain, sizeof(domain));
+    sha3_512_write(&sha, ctx->session_hash, 64);
+    sha3_512_write(&sha, fields, sizeof(fields));
+    sha3_512_write(&sha, aad, 32);
+    sha3_512_finalize(&sha, binding);
+    memcpy(nonce, ctx->tx_nonce_prefix, 4);
+    zcl_write_u64_le(nonce + 4, ctx->tx_seq);
+    return chacha20poly1305_encrypt(input, len, binding, sizeof(binding),
+                                    nonce, ctx->tx_key, out);
+}
+
+static int pq_stream_payload_sizes(void)
+{
+    int failures = 0;
+    TEST_CASE("PQ stream: payload padding boundaries maximum and cleared refusal") {
+        struct pq_stream_fixture f;
+        uint8_t input[MESH_PQ_STREAM_PLAINTEXT_MAX];
+        uint8_t output[MESH_PQ_STREAM_PLAINTEXT_MAX];
+        uint8_t wire[MESH_PQ_STREAM_PLAINTEXT_MAX + MESH_PQ_STREAM_OVERHEAD];
+        uint8_t reference[MESH_PQ_STREAM_PLAINTEXT_MAX + 16];
+        const size_t sizes[] = {0, 1, 15, 16, 17, sizeof(input)};
+        size_t wire_len = 0, output_len = 0;
+        ASSERT(pq_fixture(&f));
+        memset(input, 0xa7, sizeof(input));
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            ASSERT(pq_reference_seal(&f.a, input, sizes[i], f.id, reference));
+            ASSERT(mesh_pq_stream_seal(&f.a, input, sizes[i], f.id, 32,
+                                      wire, sizeof(wire), &wire_len));
+            ASSERT_EQ(wire_len, sizes[i] + MESH_PQ_STREAM_OVERHEAD);
+            ASSERT(memcmp(wire + 8, reference, sizes[i] + 16) == 0);
+            ASSERT(mesh_pq_stream_open(&f.b, wire, wire_len, f.id, 32,
+                                      output, sizeof(output), &output_len));
+            ASSERT_EQ(output_len, sizes[i]);
+            ASSERT(memcmp(input, output, output_len) == 0);
+        }
+        mesh_pq_stream_clear(&f.a);
+        mesh_pq_stream_clear(&f.b);
+        ASSERT(!pq_seal(&f));
+        ASSERT(!mesh_pq_stream_open(&f.b, wire, wire_len, f.id, 32,
+                                   output, sizeof(output), &output_len));
+    } TEST_END
+    return failures;
+}
+
 int test_mesh_terminal_proto(void)
 {
     int failures = 0;
@@ -725,6 +1105,17 @@ int test_mesh_terminal_proto(void)
     failures += data_frame_decode_refusals();
     failures += resize_roundtrip_and_bounds();
     failures += close_roundtrip_and_bounds();
+    failures += pq_stream_roundtrips();
+    failures += pq_stream_ordering();
+    failures += pq_stream_tampering();
+    failures += pq_stream_wrong_context();
+    failures += pq_stream_init_bounds();
+    failures += pq_stream_init_aliases();
+    failures += pq_stream_exhaustion();
+    failures += pq_stream_seal_refusals();
+    failures += pq_stream_open_refusals();
+    failures += pq_stream_context_aliases();
+    failures += pq_stream_payload_sizes();
     printf("Mesh terminal proto: %d failures\n", failures);
     return failures;
 }
