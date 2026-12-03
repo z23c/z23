@@ -1888,11 +1888,23 @@ static void test_ironwood_application_status(void)
     node_stop(&n);
 }
 
+static bool request_has_unit(struct scene *s, const char *expected)
+{
+    s->m.rcv.transparent = true;
+    s->m.rcv.transparent_confirmed = true;
+    const char *address = !strcmp(s->m.chain.chain, "main") ? "t1KRqwQhktLV4BjbNLiuH6pb3AMoszZKcQB" :
+                                                              "tmLRMgaNqwsNhJcQ725cbgiGr2HJ5FSnqV5";
+    snprintf(s->m.rcv.transparent_address, sizeof(s->m.rcv.transparent_address), "%s", address);
+    zw_shell_build(s->t, &s->m, ZW_SCREEN_RECEIVE);
+    int at = gui_tree_find(s->t, "r_amount");
+    return expected ? at >= 0 && !strcmp(gui_tree_text(s->t, &s->t->nodes[at]), expected) : at < 0;
+}
+
 static void test_reported_coin_units(void)
 {
-    static const struct { const char *chain, *amount; bool locator_testnet; } cases[] = {
-        {"main", "12.5 ZCL", true}, {"regtest", "12.5 ZCL", true},
-        {"test", "12.5 ZCT", false}, {"ironwood", "12.5 ZCT", false}
+    static const struct { const char *chain, *amount; bool locator_testnet; const char *request; } cases[] = {
+        {"main", "12.5 ZCL", true, "Request amount (ZCL)"}, {"regtest", "12.5 ZCL", true, "Request amount (ZCL)"},
+        {"test", "12.5 ZCT", false, "Request amount (ZCT)"}, {"ironwood", "12.5 ZCT", false, NULL}
     };
     struct scene s = {0};
     model_from(&s.m, "home_synced", "reported_units", ZW_PROFILE_AUTO);
@@ -1914,11 +1926,17 @@ static void test_reported_coin_units(void)
         CHECK("reported chain repaints funded amounts and static units, preserving the endpoint",
               s.m.testnet == cases[i].locator_testnet && before != zw_structure_key(&s.m, ZW_SCREEN_SEND) &&
               !strcmp(gui_ui_get(s.ui, "home.private"), cases[i].amount));
+        CHECK("Receive requests use the reported denomination on supported networks", request_has_unit(&s, cases[i].request));
         s.m.conn = ZW_CONN_REFUSED;
         zw_home_publish(&s.m, s.ui, NOW_S);
         CHECK("cached balance keeps its reported denomination during a disconnect",
               !strcmp(gui_ui_get(s.ui, "home.private"), cases[i].amount));
     }
+    s.m.conn = ZW_CONN_ONLINE;
+    s.m.requested = ZW_PROFILE_RELEASE2;
+    snprintf(s.m.chain.chain, sizeof(s.m.chain.chain), "ironwood-rel2");
+    CHECK("the explicit Release2 chooser uses test units and hides earlier Receive request controls",
+          zw_test_coin_units(&s.m) && request_has_unit(&s, NULL));
     scene_free(&s);
 }
 

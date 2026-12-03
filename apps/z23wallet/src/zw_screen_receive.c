@@ -187,7 +187,7 @@ static void paint_receive_qr(struct gui_surface *surface, struct gui_rect frame,
 
 static void request_controls(struct gui_tree *t, const struct zw_model *m)
 {
-    gui_input(t, "r_amount", GUI_IN_AMOUNT, "", zw_receive_chain_index(m) == 0 ? "Request amount (ZCL)" : "Request amount (ZCT)", 20);
+    gui_input(t, "r_amount", GUI_IN_AMOUNT, "", zw_test_coin_units(m) ? "Request amount (ZCT)" : "Request amount (ZCL)", 20);
     gui_attr(t, GUI_A_H, 34);
     if (!m->rcv.transparent) {
         gui_input(t, "r_memo", GUI_IN_TEXT, "", "Note for the sender (optional)", ZW_MEMO_MAX);
