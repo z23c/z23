@@ -34,6 +34,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -220,20 +221,24 @@ void mempool_limits_set_clock_fn(mempool_limits_clock_fn fn)
 static int64_t env_i64(const char *name, int64_t fallback)
 {
     const char *v = getenv(name);
-    if (!v || !*v) return fallback;
+    if (!v || v[0] < '0' || v[0] > '9') return fallback;
     char *end = NULL;
+    errno = 0;
     long long parsed = strtoll(v, &end, 10);
-    if (end == v || parsed <= 0) return fallback;
+    if (errno == ERANGE || end == v || *end != '\0' ||
+        parsed <= 0 || parsed > INT64_MAX) return fallback;
     return (int64_t)parsed;
 }
 
 static int env_int(const char *name, int fallback)
 {
     const char *v = getenv(name);
-    if (!v || !*v) return fallback;
+    if (!v || v[0] < '0' || v[0] > '9') return fallback;
     char *end = NULL;
+    errno = 0;
     long parsed = strtol(v, &end, 10);
-    if (end == v || parsed <= 0) return fallback;
+    if (errno == ERANGE || end == v || *end != '\0' ||
+        parsed <= 0 || parsed > INT_MAX) return fallback;
     return (int)parsed;
 }
 

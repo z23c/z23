@@ -18,6 +18,8 @@
 #include "util/mem_pressure.h"
 
 #include <stdatomic.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -158,6 +160,69 @@ static int mlt_env_overrides_limits_config(void)
         if (ok) printf("OK\n"); else { printf("FAIL\n"); failures++; }
     }
     return failures;
+}
+
+static bool mlt_set_config_env(const char *value)
+{
+    static const char *const names[] = {
+        "ZCL_MEMPOOL_MAX_BYTES", "ZCL_MEMPOOL_MAX_TXS",
+        "ZCL_MEMPOOL_EXPIRY_SECONDS", "ZCL_MIN_RELAY_FEE_ZAT",
+        "ZCL_MEMPOOL_LIMITS_TICK_SEC",
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        int rc = value ? setenv(names[i], value, 1) : unsetenv(names[i]);
+        if (rc != 0) ok = false;
+    }
+    return ok;
+}
+
+static bool mlt_env_case(const char *value, int64_t wide, int tick)
+{
+    bool ok = mlt_set_config_env(value);
+    struct mempool_limits_config cfg;
+    errno = ERANGE; /* A stale conversion error must not reject valid digits. */
+    mempool_limits_config_defaults(&cfg);
+    if (!mlt_set_config_env(NULL)) ok = false;
+    const int64_t bytes = mempool_limits_class_default_max_bytes(
+        hw_profile_ram_class_of(hw_profile_ram_bytes()));
+    if (cfg.max_bytes != (wide ? wide : bytes)) ok = false;
+    if (cfg.max_tx_count != (wide ? wide : MEMPOOL_LIMITS_DEFAULT_MAX_TX_COUNT)) ok = false;
+    if (cfg.expiry_seconds != (wide ? wide : MEMPOOL_LIMITS_DEFAULT_EXPIRY_SEC)) ok = false;
+    if (cfg.min_relay_fee_zat != (wide ? wide : MEMPOOL_LIMITS_DEFAULT_MIN_RELAY)) ok = false;
+    if (cfg.tick_seconds != (tick ? tick : MEMPOOL_LIMITS_DEFAULT_TICK_SEC)) ok = false;
+    return ok;
+}
+
+static int mlt_env_rejects_invalid_decimals(void)
+{
+    static const char *const invalid[] = {
+        NULL, "", "100MB", "300m", "500abc", " 1000", "\t1000",
+        "+1000", "-100", "0", "000", "1000 ", "10+0", "1.5",
+        "9223372036854775808", "99999999999999999999999",
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        bool ok = mlt_env_case(invalid[i], 0, 0);
+        printf("mempool_limits: invalid decimal [%s]... %s\n",
+               invalid[i] ? invalid[i] : "unset", ok ? "OK" : "FAIL");
+        if (!ok) failures++;
+    }
+    return failures;
+}
+
+static int mlt_env_decimal_boundaries(void)
+{
+    char int_max[32];
+    snprintf(int_max, sizeof(int_max), "%d", INT_MAX);
+    bool ok = mlt_env_case("1", 1, 1);
+    ok = mlt_env_case("001000", 1000, 1000) && ok;
+    ok = mlt_env_case(int_max, INT_MAX, INT_MAX) && ok;
+    ok = mlt_env_case("2147483648", INT64_C(2147483648), 0) && ok;
+    ok = mlt_env_case("4294967297", INT64_C(4294967297), 0) && ok;
+    ok = mlt_env_case("9223372036854775807", INT64_MAX, 0) && ok;
+    printf("mempool_limits: decimal boundaries... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
 }
 
 /* ── 2b. class-default byte caps (pure anchors) ───────── */
@@ -613,6 +678,8 @@ int test_mempool_limits(void)
 
     failures += mlt_defaults_match_builtin();
     failures += mlt_env_overrides_limits_config();
+    failures += mlt_env_rejects_invalid_decimals();
+    failures += mlt_env_decimal_boundaries();
     failures += mlt_class_defaults_anchor();
     failures += mlt_enforce_keeps_pool_under_caps();
     failures += mlt_enforce_drops_lowest_fee_per_byte();
