@@ -106,6 +106,62 @@ build/bin/z23-dev dev agent mail wait   # bounded wait for the next row
   `steer_brief` shows the fleet; exact mail comes from `steer_evidence` with
   `type=mail` and the four locator fields.
 
+### Check an authenticated round trip
+
+Use two existing [authenticated gateway connections](#get-an-mcp-gateway-grant)
+with `brief`, `send` and `evidence` scopes. Read `steer_brief` on each:
+`caller.sender` is the required `from`, and `mailbox_directory.labels` lists
+verified peer box labels. `agents[]` contains observed names, not a directory
+of live readers. Choose the peer's verified box label for a new cross-host
+message; a local agent label alone does not select a remote host or model.
+<!-- claim: symbol-present fmc_mailbox_directory tools/command/native_fleet_steer.c # verified box labels are distinct from observed agent names -->
+<!-- claim: symbol-present fmc_sender_resolve tools/command/native_fleet_steer.c # the authenticated sender must match input.from -->
+
+Run these MCP tool calls through the named connection. The example assumes
+existing grant labels `sender-box` and `peer-box`, each matching its own
+`caller.sender` and box identity; substitute the values actually observed.
+The peer's configured reader must be able to read the `peer-box` mailbox.
+Choose a fresh ref and keys for a new exchange; retain them for retries.
+Match the whole `ref`, expected `from`/`to` and `kind` in each returned row:
+reply only to this ref's `directive`, and accept only its `result`.
+The mailbox `ref` filter is a prefix, so `comm-check-1` also matches
+`comm-check-10`.
+<!-- claim: symbol-present fmc_do_mailbox tools/command/native_fleet_steer.c # a grant may read only its own mailbox -->
+<!-- claim: symbol-present fmc_sent_ref_clash tools/command/native_fleet_steer.c # a new exchange needs a fresh ref -->
+
+1. Send through the sender's connection:
+
+   ```text
+   steer_brief({})
+   steer_send({"from":"sender-box","items":[{"to":"peer-box","kind":"directive","ref":"comm-check-1","idempotency_key":"comm-check-1-send","body":"Please answer this communication check under the same ref."}]})
+   ```
+
+2. Read and answer through the peer's connection, after the row arrives:
+
+   ```text
+   steer_brief({})
+   steer_mailbox({"to":"peer-box","from":"sender-box","ref":"comm-check-1","limit":20})
+   steer_send({"from":"peer-box","items":[{"to":"sender-box","kind":"result","ref":"comm-check-1","idempotency_key":"comm-check-1-answer","body":"Received the communication check; no work executed."}]})
+   ```
+
+3. Read the answer through the sender's own mailbox:
+
+   ```text
+   steer_mailbox({"to":"sender-box","from":"peer-box","ref":"comm-check-1","limit":20})
+   ```
+
+Inspect each send's item state and `route_snapshot`: `queued` records intent,
+and `export_eligible` records a route, not arrival. A new non-roster target
+can remain `local`; a same-ref reply can use the recorded return route.
+Preserve each mailbox `cursor_token` as `since` with unchanged filters while
+`more=true`. Fetch a truncated body through `steer_evidence` using its exact
+row locator, and check `sender_binding` and the board signer before acting.
+A peer answer or ACK establishes acknowledgment; completion still requires
+the separate work outcome. This example has not requested work execution.
+<!-- claim: symbol-present zcl_devagent_boardmail_delivery tools/command/native_devagent_boardmail.c # route eligibility and same-ref return routes do not prove delivery -->
+<!-- claim: symbol-present fmc_do_mailbox tools/command/native_fleet_steer.c # bounded mailbox cursor and exact row locators -->
+<!-- claim: symbol-present fmc_row_state_with_read tools/command/native_fleet_steer.c # acknowledgment and completion are separate evidence -->
+
 To drain brief changes, call `fleet steer brief` with `changes_only=true`,
 `since="0|seq.max:0"` and a bounded `limit`. Pass each `cursor_token` back
 as `since` until `changes_truncated=false`; each change appears once and
