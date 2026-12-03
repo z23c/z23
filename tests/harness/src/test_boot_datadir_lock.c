@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #if !defined(_WIN32)
+#include <sys/file.h>
 #include <sys/wait.h>
 #endif
 #include <unistd.h>
@@ -648,9 +649,49 @@ static int bdl_check_held_pid_text(void)
     return failures;
 }
 
+static bool bdl_pid_case(const char *dir, const char *path,
+                          const char *text, const char *expected)
+{
+    if (!bdl_write_file(path, text)) return false;
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return false;
+    bool locked = flock(fd, LOCK_EX | LOCK_NB) == 0;
+    boot_error_reset_for_testing();
+    bool refused = !boot_datadir_lock_acquire(dir);
+    bool matched = bdl_render_has(expected);
+    close(fd);
+    if (!refused) boot_datadir_lock_release();
+    return locked && refused && matched;
+}
+
+static int bdl_check_pid_grammar(void)
+{
+    static const char *const bad[] = {"+1", " 1", "0", "-1", "2147483648",
+        "1junk", "1\n\n", "1\n\r", "000000000000000000000000000000001",
+        "4294967297\n", "999junk\n"};
+    static const char *const good[] = {"1", "1\r", "1\n", "1\r\n"};
+    int failures = 0;
+    char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "boot_datadir_lock", "pid_grammar");
+    snprintf(path, sizeof(path), "%s/zclassic23.pid", dir);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        BDL_CHECK("malformed holder pid is unknown",
+            bdl_pid_case(dir, path, bad[i], "holder_pid=unknown"));
+    }
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        BDL_CHECK("valid holder pid is rendered",
+            bdl_pid_case(dir, path, good[i], "holder_pid=1 lockfile="));
+    }
+    BDL_CHECK("holder pid accepts INT32_MAX", bdl_pid_case(dir, path,
+        "2147483647", "holder_pid=2147483647 lockfile="));
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 static int test_boot_datadir_lock_platform_arm(void)
 {
     int failures = 0;
+    failures += bdl_check_pid_grammar();
 
     failures += bdl_check_acquire_writes_pid();
 

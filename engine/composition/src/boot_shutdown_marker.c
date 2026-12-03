@@ -12,6 +12,7 @@
 #include "platform/time_compat.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,8 +174,8 @@ static bool marker_find_kv(const char *text, size_t len,
             text[line_start + key_len] == '=') {
             const char *v = text + line_start + key_len + 1;
             size_t v_len = line_len - key_len - 1;
-            if (v_len >= val_n)
-                v_len = val_n - 1;
+            if (v_len >= val_n || memchr(v, '\0', v_len))
+                return false;
             memcpy(val, v, v_len);
             val[v_len] = '\0';
             return true;
@@ -191,16 +192,25 @@ static bool marker_value_equals(const char *text, size_t len,
            strcmp(value, expected) == 0;
 }
 
+static bool marker_decimal(const char *value, bool nonnegative)
+{
+    if (!nonnegative && *value == '-') value++;
+    if (*value < '0' || *value > '9') return false;
+    while (*value >= '0' && *value <= '9') value++;
+    return *value == '\0';
+}
+
 static bool marker_parse_i64(const char *text, size_t len, const char *key,
                              bool nonnegative, int64_t *out)
 {
     char value[64];
     char *end = NULL;
-    if (!marker_find_kv(text, len, key, value, sizeof(value)))
+    if (!marker_find_kv(text, len, key, value, sizeof(value)) ||
+        !marker_decimal(value, nonnegative))
         return false;
     errno = 0;
     long long parsed = strtoll(value, &end, 10);
-    if (errno != 0 || end == value || (nonnegative && parsed < 0))
+    if (errno != 0 || *end != '\0')
         return false;
     *out = (int64_t)parsed;
     return true;
@@ -211,11 +221,12 @@ static bool marker_parse_u32(const char *text, size_t len, const char *key,
 {
     char value[64];
     char *end = NULL;
-    if (!marker_find_kv(text, len, key, value, sizeof(value)))
+    if (!marker_find_kv(text, len, key, value, sizeof(value)) ||
+        !marker_decimal(value, true))
         return false;
     errno = 0;
     unsigned long parsed = strtoul(value, &end, 10);
-    if (errno != 0 || end == value)
+    if (errno != 0 || *end != '\0' || parsed > UINT32_MAX)
         return false;
     *out = (uint32_t)parsed;
     return true;
@@ -227,11 +238,12 @@ static void marker_parse_schema_version(const char *text, size_t len,
     char value[64];
     char *end = NULL;
     out->schema_version = -1;
-    if (!marker_find_kv(text, len, "schema_version", value, sizeof(value)))
+    if (!marker_find_kv(text, len, "schema_version", value, sizeof(value)) ||
+        !marker_decimal(value, false))
         return;
     errno = 0;
     long parsed = strtol(value, &end, 10);
-    if (errno == 0 && end != value)
+    if (errno == 0 && *end == '\0' && parsed >= INT_MIN && parsed <= INT_MAX)
         out->schema_version = (int)parsed;
 }
 

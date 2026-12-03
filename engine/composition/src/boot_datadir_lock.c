@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -155,6 +156,21 @@ static bool write_all(int fd, const char *buf, size_t len)
     return true;
 }
 
+static long lock_holder_pid_parse(char *buf)
+{
+    if (buf[0] < '0' || buf[0] > '9')
+        return 0;
+
+    char *end = NULL;
+    errno = 0;
+    long pid = strtol(buf, &end, 10);
+    if (errno != 0 || pid <= 0 || pid > INT32_MAX)
+        return 0;
+    if (*end == '\r') end++;
+    if (*end == '\n') end++;
+    return *end == '\0' ? pid : 0;
+}
+
 static long lock_holder_pid(int fd)
 {
     char buf[32] = {0};
@@ -162,15 +178,10 @@ static long lock_holder_pid(int fd)
     do {
         n = pread(fd, buf, sizeof(buf) - 1, 0);
     } while (n < 0 && errno == EINTR);
-    if (n <= 0)
+    if (n <= 0 || n == (ssize_t)sizeof(buf) - 1 ||
+        memchr(buf, '\0', (size_t)n))
         return 0;
-
-    char *end = NULL;
-    errno = 0;
-    long pid = strtol(buf, &end, 10);
-    if (errno != 0 || end == buf || pid <= 0)
-        return 0;
-    return pid;
+    return lock_holder_pid_parse(buf);
 }
 
 /* The suggestion every "this datadir is unavailable" refusal shares: a second

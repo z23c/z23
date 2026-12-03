@@ -7,6 +7,8 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 #include <unistd.h>
 
 static bool boot_stale_locks_path(char *out, size_t out_n,
@@ -20,6 +22,22 @@ static bool boot_stale_locks_path(char *out, size_t out_n,
     return n >= 0 && (size_t)n < out_n;
 }
 
+static bool boot_stale_locks_parse_pid(char *pidbuf, long *pid_out)
+{
+    if (pidbuf[0] < '0' || pidbuf[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    long pid = strtol(pidbuf, &end, 10);
+    if (errno != 0 || pid <= 0 || pid > INT32_MAX)
+        return false;
+    if (*end == '\r') end++;
+    if (*end == '\n') end++;
+    if (*end != '\0') return false;
+    *pid_out = pid;
+    return true;
+}
+
 static bool boot_stale_locks_read_pid(struct platform_private_file *lock,
                                       long *pid_out)
 {
@@ -28,19 +46,11 @@ static bool boot_stale_locks_read_pid(struct platform_private_file *lock,
     uint64_t size = 0;
     if (!platform_private_file_size(lock, &size) || size == 0 || size >= 32)
         return false;
-
     char pidbuf[32] = {0};
-    if (!platform_private_file_read_at(lock, pidbuf, (size_t)size, 0))
+    if (!platform_private_file_read_at(lock, pidbuf, (size_t)size, 0) ||
+        memchr(pidbuf, '\0', (size_t)size))
         return false;
-
-    char *end = NULL;
-    errno = 0;
-    long pid = strtol(pidbuf, &end, 10);
-    if (errno != 0 || !end || end == pidbuf || pid <= 0)
-        return false;
-
-    *pid_out = pid;
-    return true;
+    return boot_stale_locks_parse_pid(pidbuf, pid_out);
 }
 
 static void boot_stale_locks_check_pid_lock(const char *path,

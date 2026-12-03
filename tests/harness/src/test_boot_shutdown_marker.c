@@ -12,6 +12,7 @@
 #include "sha3/sha3.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -844,9 +845,101 @@ static int bsm_check_capture_decision(void)
     return failures;
 }
 
+static bool bsm_numeric_parse(const char *key, const char *value,
+                               struct shutdown_clean_binding *out)
+{
+    char text[1024];
+    int n = snprintf(text, sizeof(text),
+        "magic=ZCLSHUT\nversion=2\nwal_checkpointed=1\n%s=%s\n"
+        "node_db_size=0\nnode_db_change_counter=0\n"
+        "node_db_version_valid_for=0\nschema_version=0\n", key, value);
+    return n > 0 && (size_t)n < sizeof(text) &&
+           boot_shutdown_marker_parse(text, (size_t)n, out);
+}
+
+static int bsm_check_numeric_grammar(void)
+{
+    static const char *const bad[] = {"", "+1", " 1", "1 ", "1junk",
+        "-", "9223372036854775808", "00000000000000000000000000000000000000000000000000000000000000001"};
+    int failures = 0;
+    struct shutdown_clean_binding got;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        BSM_CHECK("size rejects malformed decimal",
+            !bsm_numeric_parse("node_db_size", bad[i], &got));
+        BSM_CHECK("counter rejects malformed decimal",
+            !bsm_numeric_parse("node_db_change_counter", bad[i], &got));
+        BSM_CHECK("schema rejects malformed decimal",
+            bsm_numeric_parse("schema_version", bad[i], &got) && got.schema_version == -1);
+    }
+    return failures;
+}
+
+static int bsm_check_numeric_limits(void)
+{
+    int failures = 0;
+    struct shutdown_clean_binding got;
+    BSM_CHECK("size accepts INT64_MAX", bsm_numeric_parse("node_db_size",
+        "9223372036854775807", &got) && got.node_db_size == INT64_MAX);
+    BSM_CHECK("size rejects minus zero", !bsm_numeric_parse("node_db_size", "-0", &got));
+    return failures;
+}
+
+static int bsm_check_u32_limits(void)
+{
+    int failures = 0;
+    struct shutdown_clean_binding got;
+    BSM_CHECK("counter accepts UINT32_MAX", bsm_numeric_parse("node_db_change_counter",
+        "4294967295", &got) && got.change_counter == UINT32_MAX);
+    BSM_CHECK("counter rejects overflow", !bsm_numeric_parse("node_db_change_counter",
+        "4294967296", &got));
+    BSM_CHECK("counter rejects negative", !bsm_numeric_parse("node_db_change_counter", "-1", &got));
+    return failures;
+}
+
+static int bsm_check_schema_limits(void)
+{
+    int failures = 0;
+    struct shutdown_clean_binding got;
+    char value[32];
+    snprintf(value, sizeof(value), "%d", INT_MIN);
+    BSM_CHECK("schema accepts INT_MIN", bsm_numeric_parse("schema_version", value, &got) && got.schema_version == INT_MIN);
+    snprintf(value, sizeof(value), "%d", INT_MAX);
+    BSM_CHECK("schema accepts INT_MAX", bsm_numeric_parse("schema_version", value, &got) && got.schema_version == INT_MAX);
+    BSM_CHECK("schema rejects narrowing", bsm_numeric_parse("schema_version", "4294967296", &got) && got.schema_version == -1);
+    return failures;
+}
+
+static bool bsm_signed_value(const char *value, bool expected)
+{
+    struct shutdown_clean_binding b = {.valid = true, .fr_valid = true};
+    char text[2048];
+    int prefix = snprintf(text, sizeof(text), "fr_tip_height=%s\n", value);
+    if (prefix <= 0 || (size_t)prefix >= sizeof(text)) return false;
+    int n = boot_shutdown_marker_format(text + prefix, sizeof(text) - (size_t)prefix, 0, &b);
+    struct shutdown_clean_binding got;
+    return n > 0 && (size_t)n < sizeof(text) - (size_t)prefix &&
+        boot_shutdown_marker_parse(text, (size_t)(prefix + n), &got) && got.fr_valid == expected;
+}
+
+static int bsm_check_signed_grammar(void)
+{
+    int failures = 0;
+    BSM_CHECK("signed field accepts minus one", bsm_signed_value("-1", true));
+    BSM_CHECK("signed field accepts INT64_MIN", bsm_signed_value("-9223372036854775808", true));
+    BSM_CHECK("signed field rejects underflow", bsm_signed_value("-9223372036854775809", false));
+    BSM_CHECK("signed field rejects suffix", bsm_signed_value("100junk", false));
+    BSM_CHECK("signed field rejects plus", bsm_signed_value("+1", false));
+    return failures;
+}
+
 int test_boot_shutdown_marker(void)
 {
     int failures = 0;
+    failures += bsm_check_numeric_grammar();
+    failures += bsm_check_numeric_limits();
+    failures += bsm_check_u32_limits();
+    failures += bsm_check_schema_limits();
+    failures += bsm_check_signed_grammar();
 
     failures += bsm_check_wal_without_marker();
     failures += bsm_check_clean_marker_consumed();
