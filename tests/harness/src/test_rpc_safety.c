@@ -3004,11 +3004,72 @@ static int rs_case_genesis_body_fallback(void)
     return ok ? 0 : 1;
 }
 
+extern bool repair_script_hex_for_test(const char *, uint8_t *, size_t *);
+extern bool repair_remote_height_for_test(const char *, uint64_t *);
+extern bool repair_prevout_for_test(const char *, uint8_t *, uint32_t *);
+
+static int rs_strict_repair_hex(void)
+{
+    uint8_t bytes[10000];
+    size_t len = 99;
+    int failures = 0;
+    if (!repair_script_hex_for_test(": \"aA01\"", bytes, &len)) failures++;
+    if (len != 2 || bytes[0] != 0xaa || bytes[1] != 1) failures++;
+    if (!repair_script_hex_for_test(": \"\"", bytes, &len) || len != 0) failures++;
+    const char *bad[] = {": \"a\"", ": \"ag\"", ": \"+1\"", ": \"ab"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        if (repair_script_hex_for_test(bad[i], bytes, &len)) failures++;
+    return failures;
+}
+
+static int rs_strict_repair_heights(void)
+{
+    const char *bad[] = {"+100", "-1", "100abc", "2147483648", "999999999999999999999999", "null"};
+    int failures = 0;
+    uint64_t height = 0;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char body[128];
+        snprintf(body, sizeof(body), "{\"result\":%s}", bad[i]);
+        if (repair_remote_height_for_test(body, &height)) failures++;
+    }
+    if (!repair_remote_height_for_test("{\"result\":2147483647}", &height) || height != INT32_MAX) failures++;
+    if (repair_remote_height_for_test("{}", &height)) failures++;
+    return failures;
+}
+
+static int rs_strict_repair_prevouts(void)
+{
+    char txid[66];
+    memset(txid, '0', 64);
+    txid[0] = 'a'; txid[1] = 'B'; txid[64] = '\0';
+    const char *vouts[] = {"4294967295", "4294967296", "+1", "1abc", "99999999999999999999999"};
+    int failures = 0;
+    uint8_t bytes[32];
+    uint32_t vout = 0;
+    char body[256];
+    for (size_t i = 0; i < sizeof(vouts) / sizeof(vouts[0]); i++) {
+        snprintf(body, sizeof(body), "{\"txid\":\"%s\",\"vout\":%s}", txid, vouts[i]);
+        bool ok = repair_prevout_for_test(body, bytes, &vout);
+        if (ok != (i == 0)) failures++;
+        if (i == 0 && (vout != UINT32_MAX || bytes[31] != 0xab || bytes[0] != 0)) failures++;
+    }
+    txid[0] = 'g';
+    snprintf(body, sizeof(body), "{\"txid\":\"%s\",\"vout\":0}", txid);
+    if (repair_prevout_for_test(body, bytes, &vout)) failures++;
+    txid[0] = '0'; txid[64] = '0'; txid[65] = '\0';
+    snprintf(body, sizeof(body), "{\"txid\":\"%s\",\"vout\":0}", txid);
+    if (repair_prevout_for_test(body, bytes, &vout)) failures++;
+    return failures;
+}
+
 int test_rpc_safety(void);
 int test_rpc_safety(void)
 {
     int failures = 0;
     bool aborted = false;
+    failures += rs_strict_repair_hex();
+    failures += rs_strict_repair_heights();
+    failures += rs_strict_repair_prevouts();
 
     failures += t_parse_amount_bounds();
     failures += t_parse_amount_int_money_range();

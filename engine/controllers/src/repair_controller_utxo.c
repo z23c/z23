@@ -5,6 +5,37 @@
  * repairutxos RPC and UTXO refetch/insert helpers. */
 
 #include "controllers/repair_controller_internal.h"
+#include "base/hex.h"
+#include <errno.h>
+
+static bool repair_parse_uint(const char *text, uint64_t max, uint64_t *out)
+{
+    if (*text < '0' || *text > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 10);
+    if (errno == ERANGE || !end || end == text || value > max) return false;
+    if (*end && !strchr(",}] \t\r\n", *end)) return false;
+    *out = value;
+    return true;
+}
+
+static bool repair_remote_height(const char *body, uint64_t *height)
+{
+    const char *p = strstr(body, "\"result\"");
+    if (!p) return false;
+    p += 8;
+    while (*p == ' ' || *p == ':') p++;
+    return repair_parse_uint(p, INT32_MAX, height);
+}
+
+static bool repair_decode_txid(const char *hex, uint8_t bytes[32])
+{
+    uint8_t decoded[32];
+    if (!zcl_hex_decode(hex, decoded, sizeof(decoded))) return false;
+    for (size_t i = 0; i < sizeof(decoded); i++) bytes[31 - i] = decoded[i];
+    return true;
+}
 
 /* Parse a scriptPubKey hex run starting at `sph` (just past the "hex"
  * key) into script/script_len. `*hex_bytes` always receives the decoded
@@ -13,38 +44,34 @@
 static bool repair_parse_script_hex(const char *sph, uint8_t *script,
                                     size_t *script_len, size_t *hex_bytes)
 {
-    while (*sph == ' ' || *sph == ':' || *sph == '"') sph++;
+    while (*sph == ' ' || *sph == ':') sph++;
+    if (*sph++ != '"') return false;
     const char *sp = sph;
     size_t slen = 0;
     while (*sp && *sp != '"') { slen++; sp++; }
-    slen /= 2;
-    *hex_bytes = slen;
-    if (slen > 10000) return false;
-    for (size_t i = 0; i < slen; i++) {
-        char hx[3] = { sph[i*2], sph[i*2+1], '\0' };
-        script[i] = (uint8_t)strtoul(hx, NULL, 16);
-    }
-    *script_len = slen;
+    *hex_bytes = slen / 2;
+    if (*sp != '"' || slen > 20000 || slen % 2) return false;
+    char hex[20001];
+    memcpy(hex, sph, slen);
+    hex[slen] = '\0';
+    if (!zcl_hex_decode(hex, script, slen / 2)) return false;
+    *script_len = slen / 2;
     return true;
 }
 
 /* Compute the UTXO height from "confirmations" and the remote tip. */
-static void repair_height_from_confirmations(int port, const char *creds,
+static bool repair_height_from_confirmations(int port, const char *creds,
                                              const char *res, int *height)
 {
     int64_t confs = repair_json_int(res, "confirmations");
     char resp2[4096];
     int rc2 = rpc_call_local(port, creds, "getblockcount", "[]",
                               resp2, sizeof(resp2));
-    if (rc2 > 0) {
-        const char *b2 = rpc_http_body(resp2);
-        const char *r2 = strstr(b2, "\"result\"");
-        if (r2) {
-            r2 += 8;
-            while (*r2 == ' ' || *r2 == ':') r2++;
-            *height = (int)(strtoll(r2, NULL, 10) - confs + 1);
-        }
-    }
+    uint64_t tip = 0;
+    if (rc2 <= 0 || !repair_remote_height(rpc_http_body(resp2), &tip)) return false;
+    if (confs < 1 || confs > (int64_t)tip + 1) return false;
+    *height = (int)((int64_t)tip - confs + 1);
+    return true;
 }
 
 static bool fetch_utxo_gettxout(int port, const char *creds,
@@ -82,15 +109,14 @@ static bool fetch_utxo_gettxout(int port, const char *creds,
     size_t hex_bytes = 0;
     if (!repair_parse_script_hex(sph, script, script_len, &hex_bytes))
         LOG_FAIL("repair",
-                 "gettxout script too large (%zu bytes) for %s:%u",
+                 "gettxout invalid or oversized script hex (%zu bytes) for %s:%u",
                  hex_bytes, txid_hex, vout);
 
     *coinbase = (strstr(res, "\"coinbase\":true") != NULL ||
                  strstr(res, "\"coinbase\": true") != NULL);
 
     /* Compute UTXO height from confirmations */
-    repair_height_from_confirmations(port, creds, res, height);
-    return true;
+    return repair_height_from_confirmations(port, creds, res, height);
 }
 
 /* Locate the opening '{' of the vout object whose "n" is `vout`.
@@ -219,7 +245,7 @@ static bool fetch_utxo_rawtx(int port, const char *creds,
     if (st == REPAIR_RAWTX_OUTPUT_SCRIPT_TOO_LARGE) {
         free(resp);
         LOG_FAIL("repair",
-                 "getrawtransaction script too large (%zu bytes) "
+                 "getrawtransaction invalid or oversized script hex (%zu bytes) "
                  "for %s:%u",
                  hex_bytes, txid_hex, vout);
     }
@@ -381,20 +407,16 @@ static bool repairutxos_compute_scan_range(int port, const char *creds,
     char resp[4096];
     int rc = rpc_call_local(port, creds, "getblockcount", "[]",
                              resp, sizeof(resp));
-    if (rc > 0) {
-        const char *body = rpc_http_body(resp);
-        const char *rp = strstr(body, "\"result\"");
-        if (rp) {
-            rp += 8;
-            while (*rp == ' ' || *rp == ':') rp++;
-            int remote_tip = (int)strtol(rp, NULL, 10);
-            if (remote_tip > 0 && *scan_end > remote_tip)
-                *scan_end = remote_tip;
-        }
-    } else {
+    if (rc <= 0) {
         json_set_str(result, "Cannot connect to zclassicd — is it running?");
         return false;
     }
+    uint64_t remote_tip = 0;
+    if (!repair_remote_height(rpc_http_body(resp), &remote_tip)) {
+        json_set_str(result, "zclassicd returned an invalid chain height");
+        return false;
+    }
+    if (*scan_end > (int)remote_tip) *scan_end = (int)remote_tip;
     return true;
 }
 
@@ -471,7 +493,7 @@ static const char *repairutxos_read_txid(const char *tid, char hex[65],
     size_t ti2 = 0;
     while (*tid && *tid != '"' && ti2 < 64) hex[ti2++] = *tid++;
     hex[ti2] = '\0';
-    *quoted = true;
+    *quoted = (*tid == '"');
     *len = ti2;
     return tid;
 }
@@ -487,6 +509,19 @@ static bool repairutxos_vin_is_coinbase(const char *vp, const char *arr_end,
 
 /* Advance one input inside a vin array. On SKIP/PREVOUT `*next_vp` is
  * the original's `vp = tid` resume point. */
+static bool repairutxos_read_vout(const char *tid, const char *arr_end,
+                                 uint32_t *vout)
+{
+    const char *vn = strstr(tid, "\"vout\"");
+    if (!vn || (arr_end && vn > arr_end)) return false;
+    vn += 6;
+    while (*vn == ' ' || *vn == ':') vn++;
+    uint64_t parsed = 0;
+    if (!repair_parse_uint(vn, UINT32_MAX, &parsed)) return false;
+    *vout = (uint32_t)parsed;
+    return true;
+}
+
 static enum repairutxos_vin_step repairutxos_next_prevout(
     const char *vp, const char **next_vp, char prev_txid_hex[65],
     uint32_t *prev_vout)
@@ -504,11 +539,7 @@ static enum repairutxos_vin_step repairutxos_next_prevout(
     if (!quoted) return REPAIRUTXOS_VIN_SKIP;
 
     /* Extract prevout vout */
-    const char *vn = strstr(tid, "\"vout\"");
-    if (!vn || (arr_end && vn > arr_end)) return REPAIRUTXOS_VIN_SKIP;
-    vn += 6;
-    while (*vn == ' ' || *vn == ':') vn++;
-    *prev_vout = (uint32_t)strtoul(vn, NULL, 10);
+    if (!repairutxos_read_vout(tid, arr_end, prev_vout)) return REPAIRUTXOS_VIN_SKIP;
 
     /* Skip coinbase inputs (ti2==0) and reject malformed
      * txids whose length != 64 hex chars — a short txid
@@ -516,11 +547,34 @@ static enum repairutxos_vin_step repairutxos_next_prevout(
      * the hex->byte loop below (prev_txid_hex[bi*2] past
      * the '\0'). Defensive only: valid 64-char txids are
      * unaffected. */
-    if (ti2 == 0 || ti2 != 64) return REPAIRUTXOS_VIN_SKIP;
+    if (ti2 != 64) return REPAIRUTXOS_VIN_SKIP;
     if (repairutxos_vin_is_coinbase(vp, arr_end, tid))
         return REPAIRUTXOS_VIN_SKIP;
     return REPAIRUTXOS_VIN_PREVOUT;
 }
+
+#ifdef ZCL_TESTING
+bool repair_script_hex_for_test(const char *, uint8_t *, size_t *);
+bool repair_script_hex_for_test(const char *text, uint8_t *out, size_t *len)
+{
+    size_t bytes = 0;
+    return repair_parse_script_hex(text, out, len, &bytes);
+}
+bool repair_remote_height_for_test(const char *, uint64_t *);
+bool repair_remote_height_for_test(const char *text, uint64_t *height)
+{
+    return repair_remote_height(text, height);
+}
+bool repair_prevout_for_test(const char *, uint8_t *, uint32_t *);
+bool repair_prevout_for_test(const char *text, uint8_t *bytes, uint32_t *vout)
+{
+    const char *next = text;
+    char hex[65];
+    if (repairutxos_next_prevout(text, &next, hex, vout) != REPAIRUTXOS_VIN_PREVOUT)
+        return false;
+    return repair_decode_txid(hex, bytes);
+}
+#endif
 
 /* Coins cache first, then SQLite — the original's lookup order. */
 static bool repairutxos_prevout_exists(struct repair_context *ctx,
@@ -620,11 +674,7 @@ static void repairutxos_scan_block_vins(const char *bbody,
 
             /* Convert hex txid to internal byte order (reversed) */
             uint8_t prev_txid_bytes[32];
-            for (int bi = 0; bi < 32; bi++) {
-                char hx[3] = { prev_txid_hex[bi*2],
-                               prev_txid_hex[bi*2+1], '\0' };
-                prev_txid_bytes[31 - bi] = (uint8_t)strtoul(hx, NULL, 16);
-            }
+            if (!repair_decode_txid(prev_txid_hex, prev_txid_bytes)) continue;
 
             if (repairutxos_prevout_exists(ctx, prev_txid_bytes, prev_vout))
                 continue;

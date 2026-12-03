@@ -679,6 +679,16 @@ static bool snapshot_import_src_integrity_ok(sqlite3 *src)
     return integrity_ok;
 }
 
+static int64_t snapshot_import_parse_height(const char *text)
+{
+    if (!text || text[0] < '0' || text[0] > '9') return -1;
+    char *end = NULL;
+    errno = 0;
+    long long value = strtoll(text, &end, 10);
+    if (errno != 0 || !end || end == text || *end != '\0' || value < 0) return -1;
+    return value;
+}
+
 static int64_t snapshot_import_src_height(sqlite3 *src)
 {
     int64_t snap_height = -1;
@@ -689,13 +699,21 @@ static int64_t snapshot_import_src_height(sqlite3 *src)
                 -1, &q, NULL) == SQLITE_OK && q) {
             if (sqlite3_step(q) == SQLITE_ROW) {  // raw-sql-ok:read-only-snapshot
                 const unsigned char *v = sqlite3_column_text(q, 0);
-                if (v) snap_height = strtoll((const char *)v, NULL, 10);
+                if (v) snap_height = snapshot_import_parse_height((const char *)v);
             }
             sqlite3_finalize(q);
         }
     }
     return snap_height;
 }
+
+#ifdef ZCL_TESTING
+int64_t snapshot_import_src_height_for_test(sqlite3 *src);
+int64_t snapshot_import_src_height_for_test(sqlite3 *src)
+{
+    return snapshot_import_src_height(src);
+}
+#endif
 
 static bool snapshot_import_src_best_hash(sqlite3 *src, int64_t snap_height,
                                           uint8_t best_hash[32])

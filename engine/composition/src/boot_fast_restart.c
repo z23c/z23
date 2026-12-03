@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
 #include "config/boot_fast_restart.h"
+#include <errno.h>
 
 #include "config/boot_shutdown_marker.h"
 #include "models/database.h"
@@ -502,6 +503,18 @@ static int boot_bg_quick_check_progress(void *arg)
 
 /* Collect up to BG_QC_MAX_TREES distinct "Tree <N> page" roots from the
  * (possibly multi-line) result text. Returns the count. */
+static bool boot_bg_quick_check_root(const char *p, sqlite3_int64 *root)
+{
+    if (*p < '0' || *p > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    long long value = strtoll(p, &end, 10);
+    if (errno == ERANGE || !end || end == p || value <= 0) return false;
+    if (strncmp(end, " page", 5) != 0) return false;
+    *root = value;
+    return true;
+}
+
 static int boot_bg_quick_check_parse_roots(const char *txt,
                                            sqlite3_int64 *roots)
 {
@@ -509,10 +522,8 @@ static int boot_bg_quick_check_parse_roots(const char *txt,
     const char *p = txt;
     while (p && n < BG_QC_MAX_TREES && (p = strstr(p, "Tree ")) != NULL) {
         p += 5;
-        char *end = NULL;
-        long long v = strtoll(p, &end, 10);
-        if (end == p || v <= 0 || strncmp(end, " page", 5) != 0)
-            continue;
+        sqlite3_int64 v = 0;
+        if (!boot_bg_quick_check_root(p, &v)) continue;
         bool seen = false;
         for (int i = 0; i < n; i++)
             seen = seen || roots[i] == v;
@@ -521,6 +532,14 @@ static int boot_bg_quick_check_parse_roots(const char *txt,
     }
     return n;
 }
+
+#ifdef ZCL_TESTING
+int boot_bg_quick_check_roots_for_test(const char *text, sqlite3_int64 *roots);
+int boot_bg_quick_check_roots_for_test(const char *text, sqlite3_int64 *roots)
+{
+    return boot_bg_quick_check_parse_roots(text, roots);
+}
+#endif
 
 static void boot_bg_quick_check_append(char *dst, size_t cap, const char *s)
 {

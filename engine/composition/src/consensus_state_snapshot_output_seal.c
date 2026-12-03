@@ -44,21 +44,38 @@ bool consensus_export_seal_readonly(
 
 /* True when the directory entry names an open descriptor other than
  * readonly_fd that has write access to the exact inode in identity. */
-static bool fd_entry_is_writable_alias(const char *name, int readonly_fd,
-                                       const struct stat *identity)
+static bool fd_entry_number(const char *name, int *fd)
 {
+    if (!name || name[0] < '0' || name[0] > '9') return false;
     char *end = NULL;
     errno = 0;
     long candidate = strtol(name, &end, 10);
-    if (errno != 0 || !end || *end != '\0' || candidate < 0 ||
-        candidate > INT_MAX || candidate == readonly_fd)
+    if (errno != 0 || !end || end == name || *end != '\0' || candidate < 0 ||
+        candidate > INT_MAX)
         return false;
+    *fd = (int)candidate;
+    return true;
+}
+
+static bool fd_entry_is_writable_alias(const char *name, int readonly_fd,
+                                       const struct stat *identity)
+{
+    int candidate = -1;
+    if (!fd_entry_number(name, &candidate) || candidate == readonly_fd) return false;
     struct stat st;
     int flags = fcntl((int)candidate, F_GETFL);
     return flags >= 0 && (flags & O_ACCMODE) != O_RDONLY &&
         fstat((int)candidate, &st) == 0 &&
         st.st_dev == identity->st_dev && st.st_ino == identity->st_ino;
 }
+
+#ifdef ZCL_TESTING
+bool consensus_export_fd_name_for_test(const char *name, int *fd);
+bool consensus_export_fd_name_for_test(const char *name, int *fd)
+{
+    return fd_entry_number(name, fd);
+}
+#endif
 
 /* An O_TMPFILE is private by name, but a callback or another in-process
  * subsystem could retain a duplicate of its original O_RDWR descriptor.

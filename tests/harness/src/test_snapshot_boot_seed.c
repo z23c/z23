@@ -1061,9 +1061,58 @@ static int sb_mirror_commit_sigkill_test(void)
 static int sb_mirror_commit_sigkill_test(void) { return 0; }
 #endif
 
+extern int64_t snapshot_import_src_height_for_test(sqlite3 *src);
+extern int boot_bg_quick_check_roots_for_test(const char *, sqlite3_int64 *);
+
+static int sb_strict_numeric_metadata(void)
+{
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) return 1;
+    int failures = 0;
+    if (sqlite3_exec(db, "CREATE TABLE _snapshot_meta(key,value)", NULL, NULL, NULL)
+        != SQLITE_OK) failures++;
+    const char *bad[] = {"corrupt", "100abc", "+100", "999999999999999999999999"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char sql[256];
+        snprintf(sql, sizeof(sql), "DELETE FROM _snapshot_meta; INSERT INTO _snapshot_meta VALUES('height','%s')", bad[i]);
+        if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) failures++;
+        if (snapshot_import_src_height_for_test(db) != -1) failures++;
+    }
+    if (sqlite3_exec(db, "DELETE FROM _snapshot_meta; INSERT INTO _snapshot_meta VALUES('height','100')", NULL, NULL, NULL) != SQLITE_OK) failures++;
+    if (snapshot_import_src_height_for_test(db) != 100) failures++;
+    sqlite3_close(db);
+    return failures;
+}
+
+static int sb_strict_quick_check_roots(void)
+{
+    sqlite3_int64 roots[8] = {0};
+    int n = boot_bg_quick_check_roots_for_test(
+        "Tree +5 page 1; Tree 99999999999999999999999 page 2; Tree 7 page 3; Tree 7 page 4", roots);
+    return n != 1 || roots[0] != 7;
+}
+
+#if !defined(_WIN32)
+extern bool consensus_export_fd_name_for_test(const char *, int *);
+static int sb_strict_fd_names(void)
+{
+    const char *bad[] = {NULL, "", "+5", "-1", "5abc", "99999999999999999999999"};
+    int failures = 0, fd = -1;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        if (consensus_export_fd_name_for_test(bad[i], &fd)) failures++;
+    if (!consensus_export_fd_name_for_test("5", &fd) || fd != 5) failures++;
+    return failures;
+}
+#endif
+
 int test_snapshot_boot_seed(void)
 {
     int failures = sb_mirror_commit_sigkill_test();
+    failures += sb_strict_numeric_metadata();
+    failures += sb_strict_quick_check_roots();
+#if !defined(_WIN32)
+    failures += sb_strict_fd_names();
+#endif
     test_reset_shared_globals();
     printf("\n=== snapshot_boot_seed tests ===\n");
 
