@@ -30,6 +30,7 @@
  * rollback sequence; one that leaks the dup()ed descriptor fails the fd census.
  */
 
+#define _GNU_SOURCE
 #if !defined(__linux__)
 
 /* Declares realpath() under the fortify inline; must precede every include. */
@@ -67,6 +68,14 @@ int test_hotswap_rollback(void)
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <signal.h>
+#include <sys/ptrace.h>
+#include <linux/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <dirent.h>
 
 /* The status controller row of config/hotswap_swappable.def. Its declared
  * probe leaf in engine/composition/hotswap_eligible.def is core.status, and both leaves
@@ -686,6 +695,228 @@ static bool rb_write_bad_image(const char *dir, char path[PATH_MAX])
     return ok;
 }
 
+static bool rb_copy_pin_image(const char *path, int mutation)
+{
+    size_t size = 0;
+    unsigned char *image = rb_slurp(g_so_a, &size);
+    if (!image) return false;
+    bool found = mutation < 0;
+    for (size_t i = 0; i + 65 <= size; i++) {
+        if (memcmp(image + i, ZCL_CORE_SEAL_ROOT, 65) != 0) continue;
+        found = true;
+        if (mutation >= 0)
+            image[i + (size_t)mutation] = mutation == 64 ? 'a' : mutation == 63 ? 0 : 'G';
+    }
+    FILE *file = found ? fopen(path, "wb") : NULL;
+    bool ok = file && fwrite(image, 1, size, file) == size;
+    if (file) ok = fclose(file) == 0 && ok;
+    free(image);
+    return ok;
+}
+
+static bool rb_wait_trace(pid_t child, int *status)
+{
+    pid_t got;
+    do { got = waitpid(child, status, 0); } while (got < 0 && errno == EINTR);
+    return got == child;
+}
+
+static int rb_trace_open_event(const struct ptrace_syscall_info *info,
+                               bool after_open, bool *opening)
+{
+    if (info->op == PTRACE_SYSCALL_INFO_ENTRY) {
+        *opening = info->entry.nr == SYS_openat &&
+            info->entry.args[2] == (O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (*opening && !after_open) return 1;
+    }
+    if (*opening && info->op == PTRACE_SYSCALL_INFO_EXIT)
+        return info->exit.rval >= 0 ? 1 : -1;
+    return 0;
+}
+
+/* Stop at the actual source open, after the string precheck, without sleeps. */
+static bool rb_trace_open(pid_t child, bool after_open)
+{
+    int status;
+    if (!rb_wait_trace(child, &status) || !WIFSTOPPED(status)) return false;
+    if (ptrace(PTRACE_SETOPTIONS, child, NULL,
+               (void *)(uintptr_t)PTRACE_O_TRACESYSGOOD) != 0) return false;
+    bool opening = false;
+    for (unsigned step = 0; step < 10000; step++) {
+        if (ptrace(PTRACE_SYSCALL, child, NULL, NULL) != 0 ||
+            !rb_wait_trace(child, &status) || !WIFSTOPPED(status)) return false;
+        struct ptrace_syscall_info info = {0};
+        if (ptrace(PTRACE_GET_SYSCALL_INFO, child, sizeof(info), &info) < 0)
+            return false;
+        int event = rb_trace_open_event(&info, after_open, &opening);
+        if (event) return event > 0;
+    }
+    return false;
+}
+
+static void rb_path_child(const char *path)
+{
+    alarm(15);
+    if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0 || raise(SIGSTOP) != 0)
+        _exit(2);
+    struct hotswap_activate_report report;
+    bool ok = hotswap_activate(path, g_datadir, false, NULL, &report);
+    _exit(!ok && !report.activated && strcmp(report.stage, "precheck") == 0 &&
+          strstr(report.error, "opened so_path") ? 0 : 3);
+}
+
+static bool rb_redirect_open(const char *root, bool deleted, const char *route)
+{
+    char target[PATH_MAX];
+    if (deleted) {
+        snprintf(target, sizeof(target), "%s/build/hotswap/candidate.so", root);
+        return unlink(target) == 0;
+    }
+    snprintf(target, sizeof(target), "%s/outside", root);
+    return unlink(route) == 0 && symlink(target, route) == 0;
+}
+
+static bool rb_path_race(const char *root, bool deleted)
+{
+    char route[PATH_MAX], path[PATH_MAX], target[PATH_MAX];
+    snprintf(route, sizeof(route), "%s/route", root);
+    snprintf(path, sizeof(path), "%s/route/candidate.so", root);
+    snprintf(target, sizeof(target), "%s/build/hotswap", root);
+    if (symlink(target, route) != 0) return false;
+    pid_t child = fork();
+    if (child == 0) rb_path_child(path);
+    if (child < 0) { unlink(route); return false; }
+    bool stopped = rb_trace_open(child, deleted);
+    stopped = stopped && rb_redirect_open(root, deleted, route);
+    int status = 0;
+    bool resumed = stopped && ptrace(PTRACE_CONT, child, NULL, NULL) == 0;
+    if (!resumed) (void)kill(child, SIGKILL);
+    bool waited = rb_wait_trace(child, &status);
+    unlink(route);
+    return resumed && waited && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool rb_path_scratch(char root[PATH_MAX])
+{
+    /* HOME is redirected by this group; use its saved original for scratch.
+     * Unlike /tmp, this root can supply a genuinely forbidden source path. */
+    const char *parts[] = {".cache", ".cache/development-scratch",
+        ".cache/development-scratch/z23", ".cache/development-scratch/z23/s270"};
+    char path[PATH_MAX];
+    for (size_t i = 0; i < 4; i++) {
+        int n = snprintf(path, sizeof(path), "%s/%s", g_home_saved, parts[i]);
+        if (n < 0 || (size_t)n >= sizeof(path)) return false;
+        if (mkdir(path, 0700) != 0 && errno != EEXIST) return false;
+    }
+    int n = snprintf(root, PATH_MAX, "%s/paths-XXXXXX", path);
+    return n >= 0 && n < PATH_MAX && mkdtemp(root) != NULL;
+}
+
+static bool rb_path_fixture(char root[PATH_MAX])
+{
+    if (!rb_path_scratch(root)) return false;
+    const char *dirs[] = {"build", "build/hotswap", "outside"};
+    char path[PATH_MAX];
+    for (size_t i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%s", root, dirs[i]);
+        if (mkdir(path, 0700) != 0) return false;
+    }
+    snprintf(path, sizeof(path), "%s/build/hotswap/candidate.so", root);
+    if (!rb_copy_pin_image(path, -1)) return false;
+    snprintf(path, sizeof(path), "%s/outside/candidate.so", root);
+    if (!rb_copy_pin_image(path, -1)) return false;
+    char why[256];
+    return !hotswap_path_is_acceptable(path, why, sizeof(why));
+}
+
+static int t_opened_path_confinement(void)
+{
+    int failures = 0;
+    char root[PATH_MAX] = "", path[PATH_MAX];
+    TEST("fd canonical confinement rejects parent redirection and deleted open inode") {
+        ASSERT(g_fixture_ready);
+        ASSERT(rb_path_fixture(root));
+        snprintf(path, sizeof(path), "%s/build/hotswap/candidate.so", root);
+        struct hotswap_activate_report report;
+        ASSERT(hotswap_activate(path, g_datadir, false, NULL, &report));
+        ASSERT(rb_path_race(root, false));
+        ASSERT(rb_path_race(root, true));
+        PASS();
+    } _test_next:;
+    if (root[0]) test_rm_rf_recursive(root);
+    return failures;
+}
+
+static int t_malformed_pin_refused(void)
+{
+    int failures = 0;
+    char root[PATH_MAX] = "", path[PATH_MAX];
+    TEST("malformed consensus pins publish no handlers") {
+        ASSERT(g_fixture_ready);
+        rb_reset();
+        ASSERT(rb_path_fixture(root));
+        snprintf(path, sizeof(path), "%s/build/hotswap/candidate.so", root);
+        const int mutations[] = {0, 63, 64};
+        uint32_t generation = zcl_command_registry_active_generation();
+        for (size_t i = 0; i < 3; i++) {
+            ASSERT(rb_copy_pin_image(path, mutations[i]));
+            struct hotswap_activate_report report;
+            ASSERT(!hotswap_activate(path, g_datadir, false, NULL, &report));
+            ASSERT(!report.activated);
+            ASSERT_STR_EQ(report.stage, "shape");
+            ASSERT(report.error[0]);
+            ASSERT_EQ(zcl_command_registry_active_generation(), generation);
+        }
+        PASS();
+    } _test_next:;
+    if (root[0]) test_rm_rf_recursive(root);
+    rb_release();
+    return failures;
+}
+
+static bool rb_sealed_fds_secure(void)
+{
+    DIR *fds = opendir("/proc/self/fd");
+    if (!fds) return false;
+    unsigned images = 0;
+    bool secure = true;
+    struct dirent *entry;
+    const int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    while ((entry = readdir(fds)) != NULL) {
+        char target[128];
+        ssize_t n = readlinkat(dirfd(fds), entry->d_name, target, sizeof(target) - 1);
+        if (n < 0) continue;
+        target[n] = '\0';
+        if (strcmp(target, "/memfd:zcl-hotswap-image (deleted)") != 0) continue;
+        int fd = (int)strtol(entry->d_name, NULL, 10);
+        secure = secure && fcntl(fd, F_GET_SEALS) == seals &&
+                 (fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0;
+        images++;
+    }
+    closedir(fds);
+    return secure && images >= 2;
+}
+
+static int t_retained_fd_security(void)
+{
+    int failures = 0;
+    TEST("live, shelf and rollback image descriptors remain sealed and CLOEXEC") {
+        ASSERT(g_fixture_ready);
+        rb_reset();
+        struct hotswap_publish_hooks hooks;
+        rb_hooks(&hooks);
+        struct hotswap_activate_report report;
+        ASSERT(hotswap_activate(g_so_a, g_datadir, true, &hooks, &report));
+        ASSERT(hotswap_activate(g_so_b, g_datadir, true, &hooks, &report));
+        ASSERT(rb_sealed_fds_secure());
+        ASSERT(hotswap_rollback(RB_TU, &hooks, &report));
+        ASSERT(rb_sealed_fds_secure());
+        PASS();
+    } _test_next:;
+    rb_release();
+    return failures;
+}
+
 static int t_undeclared_import_refused_before_map(void)
 {
     int failures = 0;
@@ -754,6 +985,9 @@ int test_hotswap_rollback(void)
     failures += t_rollback_toggles_dispatch();
     failures += t_refused_rollback_changes_nothing();
     failures += t_undeclared_import_refused_before_map();
+    failures += t_opened_path_confinement();
+    failures += t_malformed_pin_refused();
+    failures += t_retained_fd_security();
 
     rb_release();
     rb_env_end();

@@ -50,6 +50,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#endif
 
 /* ── swappable allowlist, compiled from engine/composition/hotswap_swappable.def ───────
  * ONE row per source TU; `leaves` is the space-separated set of canonical
@@ -442,6 +445,8 @@ bool hotswap_module_admit(const struct zcl_hotswap_module *module,
 
 /* ── activation telemetry state (written only on the dev activate path) ──── */
 #define HOTSWAP_ACT_MAX_SLOTS 32
+_Static_assert(HOTSWAP_ACT_MAX_SLOTS >= SWAPPABLE_COUNT,
+               "activation slots must cover every swappable source");
 
 /* The datadir a slot's live image was admitted under, kept so a rollback can
  * re-run the SAME authorization the forward swap ran instead of inventing a
@@ -758,6 +763,15 @@ static const char *str_or(const char *s, const char *dflt)
 static void close_fd_if_open(int fd)
 {
     if (fd >= 0) close(fd);
+}
+
+static int image_dup_cloexec(int fd)
+{
+#if defined(_WIN32)
+    return dup(fd);
+#else
+    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+#endif
 }
 
 /* Fill report->leaves / leaf_count / handler_name from an admitted module. */
@@ -1135,36 +1149,31 @@ bool hotswap_reclaim_retained_now(void)
     return hotswap_reclaim_pending(NULL);
 }
 
-/* Release a superseded image, but ONLY once both gates are cleared:
- *
- *   DRAIN      no in-flight dispatch is still inside a retired snapshot;
- *   REFERENCE  no leaf this image published is still owned by this image's
- *              own generation, i.e. the live snapshot cannot reach it.
- *
- * On doubt the mapping is KEPT — always memory-safe — but NAMED, and queued
- * for a reclaim retry. The old behaviour kept it mapped behind one LOG_WARN,
- * which at a high swap rate is a mapping + fd leaked per swap with no operator
- * signal; and it ran only the drain gate, which is why a retirement that
- * raced a concurrent publish could release the mapping the live snapshot was
- * still dispatching into. See hotswap/hotswap_shelf.h. */
-static void retire_candidate(struct hotswap_retire_candidate *cand)
+/* Release requires BOTH retired-snapshot drain and no live leaf references.
+ * Doubt retains the mapping under a named blocker with reclaim retry.
+ * See hotswap/hotswap_shelf.h for the publication-race proof. */
+static bool image_drain(const struct hotswap_retire_candidate *cand)
 {
-    if (!cand->handle) {
-        close_fd_if_open(cand->fd);
-        return;
-    }
-
-    bool drained = false;
     /* ~2 s worst case: cheap sched_yield spin, escalating to a 1 ms sleep. */
-    for (int i = 0; cand->quiesced_cb && i < 20000; i++) {
-        if (cand->quiesced_cb(cand->ctx)) { drained = true; break; }
-        if (i % 1000 == 999) {
+    for (int i = 0; cand->quiesced_cb && i < 2032; i++) {
+        if (cand->quiesced_cb(cand->ctx)) return true;
+        if (i >= 32) {
             struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 };
             nanosleep(&ts, NULL);
         } else {
             sched_yield();
         }
     }
+    return false;
+}
+
+static void retire_candidate(struct hotswap_retire_candidate *cand)
+{
+    if (!cand->handle) {
+        close_fd_if_open(cand->fd);
+        return;
+    }
+    bool drained = image_drain(cand);
 
     pthread_mutex_lock(&g_act_lock);
     bool referenced = image_referenced_locked(&cand->leaves, cand->generation);
@@ -1207,14 +1216,19 @@ static void retire_candidate(struct hotswap_retire_candidate *cand)
  * See hotswap/hotswap_shelf.h for the full argument. In short: the registry
  * generation, not this function's arrival order, decides which image is live,
  * and nothing is unmapped without the reference proof above. */
-bool hotswap_commit_image(const struct hotswap_commit_image *req)
+static bool image_commit_input_ok(const struct hotswap_commit_image *req)
 {
     if (!req || !req->source_tu || !req->source_tu[0]) {
         if (req && req->fd >= 0)
             close(req->fd);
         return false;
     }
+    return true;
+}
 
+bool hotswap_commit_image(const struct hotswap_commit_image *req)
+{
+    if (!image_commit_input_ok(req)) return false;
     struct hotswap_leafset mine;
     leafset_capture(&mine, req->leaves, req->leaf_count);
 
@@ -1231,23 +1245,20 @@ bool hotswap_commit_image(const struct hotswap_commit_image *req)
     bool stale = false;
 
     pthread_mutex_lock(&g_act_lock);
+    live_leaf_publish_locked(&mine, req->generation);
     struct hotswap_act_slot *slot = slot_for_source_locked(req->source_tu);
     if (!slot) {
         pthread_mutex_unlock(&g_act_lock);
-        /* Committed but untrackable (table full): the caller keeps its own
-         * mapping and nothing is retired. */
-        atomic_fetch_add_explicit(&g_retained_mapped_count, 1,
-                                  memory_order_relaxed);
+        /* Already published: retain under the same reference/drain proof. */
+        cand.handle = req->handle;
+        cand.fd = req->fd;
+        cand.generation = req->generation;
+        cand.leaves = mine;
+        retire_candidate(&cand);
         LOG_WARN("hotswap.activate",
                  "activation slot table full; keeping module image mapped");
         return false;
     }
-
-    /* Record leaf ownership FIRST and unconditionally. A stale committer's
-     * leaves were genuinely published at its generation, and owner_gen is a
-     * MAX, so recording it can only ever make a LATER image look referenced —
-     * never make an earlier one look free. */
-    live_leaf_publish_locked(&mine, req->generation);
 
     if (req->generation > slot->generation) {
         /* We won the registry race for this source: we are the live image and
@@ -1257,21 +1268,10 @@ bool hotswap_commit_image(const struct hotswap_commit_image *req)
         cand.generation = slot->generation;
         cand.leaves = slot->leaves;
 
-        /* ── SHELVE THE SUPERSEDED IMAGE (depth 1) ─────────────────────────
-         * dup() BEFORE the outgoing descriptor becomes the retire candidate's,
-         * so the shelf and the retire path own one descriptor each and neither
-         * can close the other's. dup() is an fd-table operation with no I/O;
-         * nothing on the dispatch path takes g_act_lock, so doing it here
-         * cannot add dispatch latency.
-         *
-         * A dup() failure (EMFILE) must NEVER fail the activation: the swap
-         * the operator asked for has already committed. The shelf entry is
-         * simply absent — and any entry already there is dropped rather than
-         * left describing something that is no longer the immediately previous
-         * image, so an entry is never reported present without a descriptor
-         * behind it. */
+        /* Shelf owns a CLOEXEC duplicate; failure drops the old shelf without
+         * undoing the already-published activation. Retirement owns cand.fd. */
         if (cand.fd >= 0) {
-            int dup_fd = dup(cand.fd);
+            int dup_fd = image_dup_cloexec(cand.fd);
             evicted_shelf_fd = slot->shelf_fd;
             if (dup_fd < 0) {
                 dup_errno = errno;
@@ -1387,7 +1387,6 @@ void hotswap_activation_reset_for_testing(void)
 #if (defined(__linux__) || defined(__APPLE__)) && !defined(_WIN32)
 
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <sys/stat.h>
 
 #include "base/hex.h"
@@ -1404,6 +1403,46 @@ void hotswap_activation_reset_for_testing(void)
 #define HOTSWAP_PINNED_FMT         "/proc/self/fd/%d"
 #endif
 
+/* Finish the byte-immutable helper's seal set at the mapping boundary. */
+static bool image_prepare_fd(int fd)
+{
+#if defined(__linux__) && defined(F_GET_SEALS)
+    const int bytes = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
+    int seals = fcntl(fd, F_GET_SEALS);
+    if (seals < 0 || (seals & bytes) != bytes) return false;
+    if (!(seals & F_SEAL_SEAL) && fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL) < 0)
+        return false;
+    seals = fcntl(fd, F_GET_SEALS);
+    if (seals < 0 || (seals & (bytes | F_SEAL_SEAL)) != (bytes | F_SEAL_SEAL))
+        return false;
+#endif
+    return fcntl(fd, F_SETFD, FD_CLOEXEC) == 0;
+}
+
+static bool image_source_path_ok(int fd, char *why, size_t cap)
+{
+    char canon[PATH_MAX];
+    act_copy(why, cap, "opened artifact path unavailable or deleted");
+#if defined(__APPLE__)
+    if (fcntl(fd, F_GETPATH, canon) != 0) return false;
+#else
+    char pinned[64];
+    if (!platform_fd_path(pinned, sizeof(pinned), fd, NULL)) return false;
+    ssize_t n = readlink(pinned, canon, sizeof(canon) - 1);
+    if (n < 0 || (size_t)n >= sizeof(canon) - 1) return false;
+    canon[n] = '\0';
+    if (strstr(canon, " (deleted)")) return false;
+#endif
+    if (!hotswap_path_is_acceptable(canon, why, cap)) return false;
+    struct stat opened, resolved;
+    if (fstat(fd, &opened) != 0 || stat(canon, &resolved) != 0 ||
+        opened.st_dev != resolved.st_dev || opened.st_ino != resolved.st_ino) {
+        act_copy(why, cap, "opened artifact path changed during validation");
+        return false;
+    }
+    return true;
+}
+
 static bool artifact_sha256_fd(int fd, char hex_out[65])
 {
     if (fd < 0 || !hex_out || lseek(fd, 0, SEEK_SET) < 0)
@@ -1411,7 +1450,7 @@ static bool artifact_sha256_fd(int fd, char hex_out[65])
     hex_out[0] = '\0';
     struct sha256_ctx ctx;
     sha256_init(&ctx);
-    unsigned char buf[64 * 1024];
+    uint8_t buf[16384];
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n > 0) { sha256_write(&ctx, buf, (size_t)n); continue; }
@@ -1436,6 +1475,8 @@ static void *hotfork_map_fd(int image_fd, const char *expected_sha256,
     struct stat st;
     if (fstat(image_fd, &st) != 0 || !S_ISREG(st.st_mode))
         return *why = "image is not a regular file", NULL;
+    if (!image_prepare_fd(image_fd))
+        return *why = "image seals or close-on-exec unavailable", NULL;
     if (!artifact_sha256_fd(image_fd, actual_sha256) ||
         strcmp(actual_sha256, expected_sha256) != 0)
         return *why = "image digest mismatch", NULL;
@@ -1469,37 +1510,12 @@ bool zcl_hotswap_hotfork_visit_fd(
         why = "artifact exports no HOT_FORK capsule";
     }
     bool ok = capsule && visit(capsule, ctx);
-    if (!capsule) act_copy(err, err_cap, why ? why : "dlopen failed");
+    act_copy(err, err_cap, ok ? "" : capsule ? "HOT_FORK visitor refused capsule" : why);
     if (handle) (void)dlclose(handle);
     return ok;
 }
 
-/* ── the consensus pin ─────────────────────────────────────────────────────
- *
- * A module .so is compiled from ONE shape-leaf TU; the resident supplies every
- * other body it calls. The admit gauntlet below checks abi_version, fields,
- * capacity, the allowlist row, duplicates and the probe leaf — six stages, none
- * of which is about the consensus layer the two halves share. Nothing was.
- *
- * That matters because the sealed core ships `static inline` bodies, consensus
- * arithmetic among them (consensus_last_founders_reward_height(),
- * consensus_subsidy_slow_start_shift(), the compact-size sizing in
- * core/serialize.h). A controller that includes one of those headers compiles a
- * PRIVATE COPY into its .so. Re-cut the seal, rebuild the node, and a module
- * built before the change still mounted, still passed all six stages, and still
- * ran its stale copy — a cloned ledger reached through a dlopen.
- *
- * So the artifact carries the ZCL_CORE_SEAL_ROOT its compile saw, and the
- * resident compares it to its own before admitting anything. dlopen may have
- * run ELF constructors already, so this prevents stale leaf publication, not
- * arbitrary module execution. The pin is the
- * SEAL ROOT, deliberately, not a whole-tree build id: editing a controller must
- * not invalidate a module — that is the fast loop — while editing consensus
- * must invalidate every one of them.
- *
- * A missing symbol is a rejection, not a pass. Absence is exactly what an
- * artifact built before the pin existed looks like, and those are the ones
- * whose consensus vintage cannot be established. */
+/* Pin the module to the resident sealed-core ROOT before publication. */
 static bool module_consensus_pin_ok(void *handle, char *stage, size_t stage_cap,
                                     char *err, size_t err_cap)
 {
@@ -1523,7 +1539,7 @@ static bool module_consensus_pin_ok(void *handle, char *stage, size_t stage_cap,
                        ZCL_HOTSWAP_MODULE_CORE_SEAL_ROOT_SYMBOL);
         return false;
     }
-    if (strncmp(mod, host, 65) != 0) {
+    if (!is_seal_digest(mod) || strcmp(mod, host) != 0) {
         act_copy(stage, stage_cap, "consensus");
         (void)snprintf(err, err_cap,
                        "sealed-core ROOT mismatch: artifact=%.64s resident=%s "
@@ -1555,16 +1571,20 @@ static bool activate_from_sealed_fd(int fd,
                                     const struct hotswap_publish_hooks *hooks,
                                     struct hotswap_activate_report *report);
 
-/* The dlopen half: confinement, authorization, pin+hash, dlopen/dlsym. The
- * admit -> probe -> ONE batch commit half is hotswap_module_publish(), which
- * compiles in every build and is unit-tested directly with fabricated modules
- * (tests/harness/src/test_hotswap_module_v2.c).
- *
- * PATH ENTRANCE. This function is everything that is specific to "the bytes
- * arrived as a file at so_path": path confinement, the datadir/authorization
- * gate, opening the inode, and copying it into a sealed image. From the sealed
- * image onward there is nothing path-shaped left to check, and the rest is
- * activate_from_sealed_fd() — the SAME code the shelf rollback re-enters. */
+static bool image_authorized(const char *datadir, bool activate, bool require,
+                              struct hotswap_activate_report *report)
+{
+    char why[256];
+    if (!hotswap_datadir_is_dev(datadir))
+        return act_reject(report, "precheck",
+            "hot-swap requires the exact dev datadir ~/.zclassic-c23-dev, got '%s'",
+            datadir ? datadir : "");
+    if (require && activate && !hotswap_activation_authorized(datadir, why, sizeof(why)))
+        return act_reject(report, "authorize", "%s", why);
+    return true;
+}
+
+/* Path entrance: fd-bound confinement and sealing precede the shared gauntlet. */
 static bool activate_run(const char *so_path, const char *resolved_datadir,
                          bool request_activate, bool require_authorization,
                          const struct hotswap_publish_hooks *hooks,
@@ -1578,42 +1598,20 @@ static bool activate_run(const char *so_path, const char *resolved_datadir,
     char why[256] = {0};
     if (!hotswap_path_is_acceptable(so_path, why, sizeof(why)))
         return act_reject(report, "precheck", "rejected so_path: %s", why);
-    if (!hotswap_datadir_is_dev(resolved_datadir))
-        return act_reject(report, "precheck",
-            "hot-swap requires the exact dev datadir ~/.zclassic-c23-dev, got '%s'",
-            resolved_datadir ? resolved_datadir : "");
+    if (!image_authorized(resolved_datadir, request_activate, require_authorization, report))
+        return false;
 
-    if (require_authorization && request_activate &&
-        !hotswap_activation_authorized(resolved_datadir, why, sizeof(why)))
-        return act_reject(report, "authorize", "%s", why);
-
-    /* ── LOAD ORDER IS THE SECURITY PROPERTY ───────────────────────────────
-     * seal -> probe -> hash -> map, and every step after the seal reads the
-     * SAME immutable image.
-     *
-     * Sealing first is what makes the rest meaningful. The previous order
-     * (open, hash the fd, dlopen /proc/self/fd/N) is redirect-proof but not
-     * tamper-proof: dlopen re-reads the inode, so a writer overwriting that
-     * inode in place between the hash and the map makes the node hash bytes A
-     * and run bytes B. A sealed memfd cannot change
-     * after F_SEAL_WRITE, so "the bytes I checked" and "the bytes I ran" stop
-     * being two different questions.
-     *
-     * Identity facts are read from the file before mapping, not via dlsym:
-     * mapping runs ELF constructors, and a packaged artifact built elsewhere
-     * never passed our constructor lint. This makes it "check it, then run
-     * it".
-     *
-     * This is still not an isolation boundary: admitted leaf handlers execute
-     * inside this process after publication. It does ensure an artifact
-     * rejected before publication has no DT_INIT/init-array opportunity to run
-     * first. */
+    /* Bind confinement to the opened inode, then seal -> probe -> hash -> map. */
     int src_fd = open(so_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     struct stat st;
     if (src_fd < 0 || fstat(src_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         if (src_fd >= 0) close(src_fd);
         return act_reject(report, "dlopen",
                           "could not pin a regular module artifact");
+    }
+    if (!image_source_path_ok(src_fd, why, sizeof(why))) {
+        close(src_fd);
+        return act_reject(report, "precheck", "rejected opened so_path: %s", why);
     }
 
     char seal_err[200];
@@ -1711,19 +1709,16 @@ static bool activate_from_sealed_fd(int fd,
     if (fd < 0)
         return act_reject(report, "seal", "no sealed module image to admit");
 
-    char why[256] = {0};
-    if (!hotswap_datadir_is_dev(resolved_datadir)) {
+    if (!image_authorized(resolved_datadir, request_activate, require_authorization, report)) {
         close(fd);
-        return act_reject(report, "precheck",
-            "hot-swap requires the exact dev datadir ~/.zclassic-c23-dev, got '%s'",
-            resolved_datadir ? resolved_datadir : "");
-    }
-    if (require_authorization && request_activate &&
-        !hotswap_activation_authorized(resolved_datadir, why, sizeof(why))) {
-        close(fd);
-        return act_reject(report, "authorize", "%s", why);
+        return false;
     }
 
+    /* Authorization precedes image checks; no mapping precedes this proof. */
+    if (!image_prepare_fd(fd)) {
+        close(fd);
+        return act_reject(report, "seal", "image seals or close-on-exec unavailable");
+    }
     /* Pre-map shape check, against the sealed image. */
     char probe_err[200];
     if (!HOTSWAP_PROBE_AND_ADMIT_FD(
@@ -1841,7 +1836,7 @@ static void rollback_claim_slot(const char *source_tu, struct rollback_claim *c)
             c->outcome = CLAIM_EMPTY;
         else if (s->rollback_in_flight)
             c->outcome = CLAIM_BUSY;
-        else if ((c->fd = dup(s->shelf_fd)) < 0) {
+        else if ((c->fd = image_dup_cloexec(s->shelf_fd)) < 0) {
             c->dup_errno = errno;
             c->outcome = CLAIM_DUP;
         } else {
@@ -1979,6 +1974,11 @@ static int verify_seal_probe_hash(int vsrc_fd,
     char vseal_err[200];
     int fd = hotswap_sealed_image_from_fd(vsrc_fd, vseal_err, sizeof(vseal_err));
     (void)close(vsrc_fd);
+    if (fd >= 0 && !image_prepare_fd(fd)) {
+        close(fd);
+        fd = -1;
+        act_copy(vseal_err, sizeof(vseal_err), "image seals or close-on-exec unavailable");
+    }
     if (fd < 0) {
         act_copy(report->stage, sizeof(report->stage), "seal");
         act_copy(report->error, sizeof(report->error), vseal_err);

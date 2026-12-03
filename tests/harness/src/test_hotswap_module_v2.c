@@ -22,6 +22,7 @@
  *     node no longer runs).
  */
 
+#define _GNU_SOURCE
 #include "test/test_helpers.h"
 
 #include "hotswap/hotswap.h"
@@ -29,6 +30,8 @@
 #include "hotswap/hotswap_module.h"
 #include "hotswap/hotswap_sealed_image.h"
 #include "hotswap/hotfork_capsule.h"
+#include "crypto/sha256.h"
+#include "base/hex.h"
 #include "kernel/command_registry.h"
 #include "json/json.h"
 
@@ -1468,6 +1471,60 @@ static int t_pure_hotfork_real_capsule(void)
     return failures;
 }
 
+struct pure_visit_state { int fd; bool called, accept; };
+
+static bool pure_visit_security(const struct zcl_hotfork_capsule_v1 *capsule,
+                                 void *ctx)
+{
+    struct pure_visit_state *state = ctx;
+    const int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    state->called = capsule && (fcntl(state->fd, F_GETFD) & FD_CLOEXEC) != 0 &&
+                    fcntl(state->fd, F_GET_SEALS) == seals;
+    return state->called && state->accept;
+}
+
+static int t_hotfork_fd_security(void)
+{
+    int failures = 0, fd = -1;
+    struct pure_test_image image = {0};
+    TEST("HOT_FORK refuses mutable fds, finalizes seals and reports visitor refusal") {
+        ASSERT(pure_test_compile(&image, ""));
+        struct sha256_ctx hash;
+        unsigned char digest[SHA256_OUTPUT_SIZE];
+        char expected[65], actual[65], err[256] = "stale error";
+        sha256_init(&hash);
+        sha256_write(&hash, image.bytes, image.size);
+        sha256_finalize(&hash, digest);
+        zcl_hex_encode(digest, sizeof(digest), expected);
+        fd = open(image.artifact, O_RDONLY | O_CLOEXEC);
+        ASSERT(fd >= 0);
+        struct pure_visit_state state = {.fd = fd, .accept = true};
+        ASSERT(!zcl_hotswap_hotfork_visit_fd(fd, expected, pure_visit_security,
+                                           &state, actual, err, sizeof(err)));
+        ASSERT(!state.called);
+        ASSERT(strstr(err, "seals") != NULL);
+        close(fd);
+        fd = pure_test_seal(&image, err);
+        ASSERT(fd >= 0);
+        ASSERT_EQ(fcntl(fd, F_SETFD, 0), 0);
+        state.fd = fd;
+        ASSERT(zcl_hotswap_hotfork_visit_fd(fd, expected, pure_visit_security,
+                                          &state, actual, err, sizeof(err)));
+        ASSERT(state.called);
+        ASSERT_STR_EQ(actual, expected);
+        ASSERT_STR_EQ(err, "");
+        state.accept = false;
+        snprintf(err, sizeof(err), "stale error");
+        ASSERT(!zcl_hotswap_hotfork_visit_fd(fd, expected, pure_visit_security,
+                                           &state, actual, err, sizeof(err)));
+        ASSERT_STR_EQ(err, "HOT_FORK visitor refused capsule");
+        PASS();
+    } _test_next:;
+    if (fd >= 0) close(fd);
+    pure_test_release(&image);
+    return failures;
+}
+
 /* These helpers locate tables only in the compiler-produced positive fixture.
  * They are test mutation coordinates, never receiver parsing authority. */
 static uint64_t pure_test_read(const unsigned char *p, size_t bytes)
@@ -1704,6 +1761,7 @@ int test_hotswap_module_v2(void)
     failures += t_pure_hotfork_refuses_generic_module();
 #if defined(__linux__)
     failures += t_pure_hotfork_real_capsule();
+    failures += t_hotfork_fd_security();
     failures += t_pure_hotfork_mutations();
     failures += t_pure_hotfork_duplicate_export();
 #endif
