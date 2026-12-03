@@ -34,9 +34,14 @@
 static int64_t parse_capsule_time(const char *name)
 {
     if (!name) return 0;
+    if (name[0] < '0' || name[0] > '9') return 0;
     char *end = NULL;
+    errno = 0;
     long long v = strtoll(name, &end, 10);
-    if (end == name) return 0;
+    if (errno == ERANGE || !end || end == name) return 0;
+    /* Capture tags use '-' or '_'; untagged inventories retain .cap[.gz]. */
+    if (*end && *end != '-' && *end != '_' &&
+        strcmp(end, ".cap") != 0 && strcmp(end, ".cap.gz") != 0) return 0;
     return (int64_t)v;
 }
 
@@ -96,6 +101,29 @@ static int find_oldest_entry(const struct postmortem_capsule_entry *entries,
     return (int)oldest;
 }
 
+static bool manifest_integer_start(const char *p)
+{
+    if (*p == '-') p++;
+    return *p >= '0' && *p <= '9';
+}
+
+static bool manifest_integer_end(char c)
+{
+    return c == '\0' || strchr(",}] \t\r\n", c) != NULL;
+}
+
+static int64_t parse_manifest_number(const char *p, int64_t fallback)
+{
+    while (*p == ' ' || *p == '\t') p++;
+    if (!manifest_integer_start(p)) return fallback;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(p, &end, 10);
+    if (errno == ERANGE || !end || end == p) return fallback;
+    if (!manifest_integer_end(*end)) return fallback;
+    return (int64_t)v;
+}
+
 static int64_t parse_manifest_i64(const char *manifest, const char *key,
                                   int64_t fallback)
 {
@@ -103,13 +131,7 @@ static int64_t parse_manifest_i64(const char *manifest, const char *key,
     const char *p = strstr(manifest, key);
     if (!p) return fallback;
     p = strchr(p, ':');
-    if (!p) return fallback;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    char *end = NULL;
-    long long v = strtoll(p, &end, 10);
-    if (end == p) return fallback;
-    return (int64_t)v;
+    return p ? parse_manifest_number(p + 1, fallback) : fallback;
 }
 
 static void read_manifest_summary(struct postmortem_capsule_entry *entry)

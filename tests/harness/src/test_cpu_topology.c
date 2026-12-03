@@ -252,6 +252,131 @@ static void cpt_write_file(const char *dir, const char *name, const char *text)
     }
 }
 
+/* Exercise private sysfs parsers through the existing root override. */
+static void cpt_sysfs_fixture(const char *root)
+{
+    static const char *const dirs[] = {
+        "cpu0", "cpu0/topology", "cpu0/cache", "cpu0/cache/index0"
+    };
+    char path[640];
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        snprintf(path, sizeof path, "%s/%s", root, dirs[i]);
+        (void)mkdir(path, 0700);
+    }
+    snprintf(path, sizeof path, "%s/cpu0/topology", root);
+    cpt_write_file(path, "physical_package_id", "-1\n");
+    cpt_write_file(path, "core_id", "0\n");
+    snprintf(path, sizeof path, "%s/cpu0/cache/index0", root);
+    cpt_write_file(path, "shared_cpu_list", "0\n");
+}
+
+static int64_t cpt_sysfs_cache_size(const char *root, const char *level,
+                                   const char *size)
+{
+    char path[640];
+    snprintf(path, sizeof path, "%s/cpu0/cache/index0", root);
+    cpt_write_file(path, "level", level);
+    cpt_write_file(path, "size", size);
+    cpu_topology_reset_for_testing();
+    cpu_topology_set_sysfs_root_for_testing(root);
+    if (!cpu_topology_init()) return -1;
+    struct cpu_topology_domain domain;
+    if (!cpu_topology_domain_at(0, &domain)) return -1;
+    return domain.l3_size_bytes;
+}
+
+static int cpt_sysfs_numeric_checks(const char *root)
+{
+    int failures = 0;
+    static const char *const bad_levels[] = {
+        "3garbage", "+3", " 3", "3 0", "4294967299",
+        "-4294967293", "999999999999999999999999999999", "-", ""
+    };
+    for (size_t i = 0; i < sizeof bad_levels / sizeof bad_levels[0]; i++)
+        CPT_CHECK("malformed sysfs integer rejected",
+                  cpt_sysfs_cache_size(root, bad_levels[i], "1K") == 0);
+    static const char *const bad_sizes[] = {
+        "+1K", "-1K", " 1K", "1 K", "1KB", "1x", "1KK",
+        "9223372036854775807G", "32Kjunk", "+32K", " 32K",
+        "9223372036854775808", "9007199254740992K", "8589934592G",
+        "18446744073709551616K", "999999999999999999999999999999", ""
+    };
+    for (size_t i = 0; i < sizeof bad_sizes / sizeof bad_sizes[0]; i++)
+        CPT_CHECK("malformed or overflowing cache size rejected",
+                  cpt_sysfs_cache_size(root, "3", bad_sizes[i]) == 0);
+    return failures;
+}
+
+static int cpt_sysfs_size_checks(const char *root)
+{
+    int failures = 0;
+    static const struct { const char *text; int64_t bytes; } cases[] = {
+        {"1", 1}, {"1K", 1024}, {"1k", 1024}, {"32K", 32768},
+        {"1M", 1048576}, {"1m", 1048576},
+        {"1G", 1073741824}, {"1g", 1073741824},
+        {"9223372036854775807", INT64_MAX},
+        {"9007199254740991K", INT64_MAX - 1023}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        CPT_CHECK("valid cache size preserved",
+                  cpt_sysfs_cache_size(root, "3\n", cases[i].text) == cases[i].bytes);
+    return failures;
+}
+
+static int cpt_sysfs_smt_width(void)
+{
+    struct json_value value;
+    json_init(&value);
+    if (!cpu_topology_dump_state_json(&value, NULL)) {
+        json_free(&value);
+        return -1;
+    }
+    int width = (int)json_get_int(json_get(&value, "smt_threads_per_core"));
+    json_free(&value);
+    return width;
+}
+
+static int cpt_sysfs_list_checks(const char *root)
+{
+    int failures = 0;
+    char path[640];
+    snprintf(path, sizeof path, "%s/cpu0/topology", root);
+    static const struct { const char *text; int width; } cases[] = {
+        {"0", 1}, {"0-2,4", 4}, {"0-9223372036854775807", 64},
+        {"1-9223372036854775807", 64},
+        {"999999999999999999999999999999", 0},
+        {"0-999999999999999999999999999999", 0},
+        {"2147483647-9223372036854775807", 0},
+        {"1000-999999999999", 24}, {"0-999999999999", 64},
+        {"abc", 0}, {"0-bad", 0}, {"0-3,8", 5},
+        {"abc,0-bad,0-3,8", 5},
+        {"-1", 0}, {"+1", 0}, {" 1", 0}, {"1 2", 0},
+        {"1garbage", 0}, {"1-", 0}, {"2-1", 0}, {"1--2", 0},
+        {",1", 1}, {"1,", 1}
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        cpt_write_file(path, "thread_siblings_list", cases[i].text);
+        (void)cpt_sysfs_cache_size(root, "3", "1K");
+        CPT_CHECK("strict CPU list has bounded expansion",
+                  cpt_sysfs_smt_width() == cases[i].width);
+    }
+    return failures;
+}
+
+static int cpt_sysfs_parser_checks(void)
+{
+    char root[200];
+    test_make_tmpdir(root, sizeof root, "cpu_topology", "sysfs");
+    cpt_sysfs_fixture(root);
+    int failures = cpt_sysfs_numeric_checks(root);
+    failures += cpt_sysfs_size_checks(root);
+    failures += cpt_sysfs_list_checks(root);
+    cpu_topology_reset_for_testing();
+    cpu_topology_set_sysfs_root_for_testing(NULL);
+    test_rm_rf_recursive(root);
+    return failures;
+}
+
 static int cpt_memory_headroom_checks(void)
 {
     int failures = 0;
@@ -578,6 +703,7 @@ int test_cpu_topology(void)
     failures += cpt_cpu_max_parse_checks();
 #if defined(__linux__)
     failures += cpt_cpu_quota_live_checks();
+    failures += cpt_sysfs_parser_checks();
 #endif
 #if defined(__linux__)
     failures += cpt_cpu_quota_walk_checks();

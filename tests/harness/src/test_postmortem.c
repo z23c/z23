@@ -45,6 +45,55 @@ static bool write_text_file(const char *path, const char *text)
     return fclose(fp) == 0;
 }
 
+static int inventory_parser_case(const char *dir, const char *name,
+                                  const char *number, int64_t timestamp,
+                                  size_t tape_size)
+{
+    int failures = 0;
+    char path[512], manifest[576], json[256];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    PM_CHECK("parser fixture directory", mkdir(path, 0700) == 0);
+    snprintf(manifest, sizeof(manifest), "%s/manifest.json", path);
+    snprintf(json, sizeof(json), "{\"crash_signal\":%s,\"tape_size_bytes\":%s}",
+             number, number);
+    PM_CHECK("parser fixture manifest", write_text_file(manifest, json));
+    struct postmortem_capsule_entry entry = {0};
+    size_t count = 0;
+    int rc = postmortem_capsule_list(dir, &entry, 1, &count);
+    PM_CHECK("inventory strict timestamp", rc == 0 && count == 1 &&
+             entry.crash_unix == timestamp);
+    PM_CHECK("inventory strict manifest integer", entry.tape_size_bytes == tape_size);
+    PM_CHECK("inventory signal fallback", entry.crash_signal == (int)tape_size);
+    PM_CHECK("parser fixture manifest cleanup", unlink(manifest) == 0);
+    PM_CHECK("parser fixture directory cleanup", rmdir(path) == 0);
+    return failures;
+}
+
+static int test_inventory_parsers(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "postmortem", "parsers");
+    static const char *const invalid[] = {
+        "9223372036854775808", "-9223372036854775809", "+7", "abc",
+        "7junk", "7.5", "7e2", "--7", "-", "- 7",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+        failures += inventory_parser_case(dir, "123-tag.cap", invalid[i], 123, 0);
+    static const char *const names[] = {
+        "9223372036854775808.cap", "-123.cap", "+123.cap", " 123.cap",
+        "123junk.cap", "abc.cap",
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        failures += inventory_parser_case(dir, names[i], "7", 0, 7);
+    failures += inventory_parser_case(dir, "123.cap", "7", 123, 7);
+    failures += inventory_parser_case(dir, "123_tag.cap", "7\t", 123, 7);
+    failures += inventory_parser_case(dir, "123-tag.cap", "7\r\n", 123, 7);
+    failures += inventory_parser_case(dir, "123-tag.cap", "-0", 123, 0);
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 static int test_postmortem_install_validates_dir(void)
 {
     int failures = 0;
@@ -742,6 +791,7 @@ static int test_postmortem_platform_arm(void)
     test_rm_rf_recursive(dir);
     failures += test_capsule_compress();
     failures += test_capsule_prune();
+    failures += test_inventory_parsers();
     failures += test_postmortem_install_validates_dir();
     failures += test_signal_handler_capsule();
     failures += test_boot_postmortem_install();

@@ -116,13 +116,28 @@ static bool sysfs_read_line(const char *path, char *buf, size_t bufsz)
     return n > 0;
 }
 
+static bool ascii_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool decimal_text(const char *s)
+{
+    if (!ascii_digit(*s)) return false;
+    while (ascii_digit(*s)) s++;
+    return *s == '\0';
+}
+
 static bool sysfs_read_int(const char *path, int *out)
 {
     char buf[64];
     if (!sysfs_read_line(path, buf, sizeof(buf))) return false;
+    if (!decimal_text(buf + (buf[0] == '-'))) return false;
     char *end = NULL;
+    errno = 0;
     long v = strtol(buf, &end, 10);
-    if (end == buf) return false;
+    if (errno == ERANGE || *end != '\0' || v < INT_MIN || v > INT_MAX)
+        return false;
     *out = (int)v;
     return true;
 }
@@ -130,17 +145,54 @@ static bool sysfs_read_int(const char *path, int *out)
 /* Parse the kernel cache "size" file: digits followed by an optional
  * K/M/G unit suffix (observed on Linux: always "<digits>K"). Returns 0 on
  * a malformed/absent value — callers treat 0 as "unknown", not fatal. */
+static int64_t cache_size_multiplier(const char *suffix)
+{
+    if (*suffix == '\0') return 1;
+    if (suffix[1] != '\0') return 0;
+    switch (*suffix) {
+    case 'K': case 'k': return INT64_C(1024);
+    case 'M': case 'm': return INT64_C(1024) * 1024;
+    case 'G': case 'g': return INT64_C(1024) * 1024 * 1024;
+    default: return 0;
+    }
+}
+
 static int64_t parse_size_bytes(const char *s)
 {
-    if (!s || !*s) return 0;
+    if (!s || !ascii_digit(*s)) return 0;
     char *end = NULL;
+    errno = 0;
     long long v = strtoll(s, &end, 10);
-    if (end == s || v < 0) return 0;
-    int64_t mult = 1;
-    if (*end == 'K' || *end == 'k') mult = 1024;
-    else if (*end == 'M' || *end == 'm') mult = 1024 * 1024;
-    else if (*end == 'G' || *end == 'g') mult = 1024 * 1024 * 1024;
+    if (errno == ERANGE || v < 0) return 0;
+    int64_t mult = cache_size_multiplier(end);
+    if (mult == 0 || v > INT64_MAX / mult) return 0;
     return (int64_t)v * mult;
+}
+
+static bool cpu_list_number(const char **cursor, unsigned long *value)
+{
+    if (!ascii_digit(**cursor)) return false;
+    char *end = NULL;
+    errno = 0;
+    *value = strtoul(*cursor, &end, 10);
+    if (errno == ERANGE) return false;
+    *cursor = end;
+    return true;
+}
+
+static bool cpu_list_range(const char **cursor, unsigned long *lo,
+                            unsigned long *hi)
+{
+    if (!cpu_list_number(cursor, lo)) return false;
+    *hi = *lo;
+    if (**cursor == '-') {
+        (*cursor)++;
+        if (!cpu_list_number(cursor, hi)) return false;
+    }
+    if (**cursor != '\0' && **cursor != ',') return false;
+    if (*lo > *hi || *lo >= CPU_TOPOLOGY_MAX_CPUS) return false;
+    if (*hi >= CPU_TOPOLOGY_MAX_CPUS) *hi = CPU_TOPOLOGY_MAX_CPUS - 1;
+    return true;
 }
 
 /* Expand a Linux "list" string ("0-7,16-23" or "3" or "0,2,4-6") into
@@ -153,25 +205,12 @@ static void expand_cpu_list(const char *list, int *out, int cap, int *count)
     const char *p = list;
     while (p && *p) {
         const char *comma = strchr(p, ',');
-        size_t tok_len = comma ? (size_t)(comma - p) : strlen(p);
-        char tok[32];
-        if (tok_len >= sizeof(tok)) tok_len = sizeof(tok) - 1;
-        memcpy(tok, p, tok_len);
-        tok[tok_len] = '\0';
-
-        char *dash = strchr(tok, '-');
-        long lo, hi;
-        if (dash) {
-            *dash = '\0';
-            lo = strtol(tok, NULL, 10);
-            hi = strtol(dash + 1, NULL, 10);
-        } else {
-            lo = hi = strtol(tok, NULL, 10);
-        }
-        for (long c = lo; c <= hi; c++) {
-            if (*count >= cap) return;
-            if (c < 0 || c >= CPU_TOPOLOGY_MAX_CPUS) continue;
-            out[(*count)++] = (int)c;
+        unsigned long lo, hi;
+        if (cpu_list_range(&p, &lo, &hi)) {
+            for (unsigned long c = lo; c <= hi; c++) {
+                if (*count >= cap) return;
+                out[(*count)++] = (int)c;
+            }
         }
         p = comma ? comma + 1 : NULL;
     }

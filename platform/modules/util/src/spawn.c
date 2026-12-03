@@ -157,10 +157,18 @@ static void spawn_measure_usage(struct zcl_spawn_measure *m,
     m->in_blocks = (int64_t)usage->ru_inblock;
     m->out_blocks = (int64_t)usage->ru_oublock;
 }
-
 #if defined(__linux__)
-/* Read the kernel's I/O accounting for an exited, not yet reaped child. A
- * reaped descendant's counters were folded into it when it waited. */
+static bool spawn_parse_io_value(const char *val, uint64_t *slot)
+{
+    if (val[0] < '0' || val[0] > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(val, &end, 10);
+    if (errno == ERANGE || !end || end == val || *end != '\0') return false;
+    *slot = value;
+    return true;
+}
+/* Read I/O accounting before reaping; waited descendants are folded in. */
 static void spawn_measure_io(pid_t pid, struct zcl_spawn_measure *m)
 {
     char path[48], text[640];
@@ -172,12 +180,10 @@ static void spawn_measure_io(pid_t pid, struct zcl_spawn_measure *m)
     close(fd);
     if (n <= 0) { m->io_error = n < 0 ? read_error : ENODATA; return; }
     text[n] = '\0';
-    static const char *const keys[] = {
-        "rchar: ", "wchar: ", "read_bytes: ", "write_bytes: ",
-    };
+    static const char *const keys[] = { "rchar: ", "wchar: ",
+                                      "read_bytes: ", "write_bytes: " };
     uint64_t *slots[] = {
-        &m->read_bytes, &m->write_bytes,
-        &m->storage_read_bytes, &m->storage_write_bytes,
+        &m->read_bytes, &m->write_bytes, &m->storage_read_bytes, &m->storage_write_bytes,
     };
     unsigned seen = 0;
     for (char *line = text; line && *line;) {
@@ -186,8 +192,8 @@ static void spawn_measure_io(pid_t pid, struct zcl_spawn_measure *m)
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             size_t len = strlen(keys[i]);
             if (strncmp(line, keys[i], len) != 0) continue;
-            *slots[i] = strtoull(line + len, NULL, 10);
-            seen |= 1u << i;
+            if (spawn_parse_io_value(line + len, slots[i]))
+                seen |= 1u << i;
         }
         line = next;
     }
@@ -195,9 +201,7 @@ static void spawn_measure_io(pid_t pid, struct zcl_spawn_measure *m)
     if (!m->io_observed) m->io_error = EPROTO;
 }
 #endif
-
-/* Reap `pid` like spawn_reap(), recording host accounting when asked: the
- * exited child is inspected before wait4() releases it. */
+/* Reap after inspecting the exited child's host accounting, when requested. */
 static bool spawn_reap_measured(pid_t pid, int *status,
                                 struct zcl_spawn_measure *m)
 {
