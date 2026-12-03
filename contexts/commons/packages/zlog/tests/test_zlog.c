@@ -195,7 +195,13 @@ static void test_cli_output_refusal(void)
     char *tag[] = {"zlog", "-t", "net", "warn", "retry", NULL};
     char *level[] = {"zlog", "-l", "trace", "error", "stop", NULL};
     char *filtered[] = {"zlog", "debug", "hidden", NULL};
+    char *words[] = {"zlog", "info", "%s", "%n", "done", NULL};
+    char *bad_threshold[] = {"zlog", "-l", "typo", "info", "hello", NULL};
+    char *mixed_off[] = {"zlog", "-l", "OfF", "info", "hidden", NULL};
     for (int mode = 0; mode < 3; mode++) {
+        exercise_cli(words, 5, "INFO %s %n done\n", mode, 0);
+        exercise_cli(bad_threshold, 5, "zlog: unknown threshold typo\n", mode, 2);
+        exercise_cli(mixed_off, 5, "", mode, 0);
         fprintf(stderr, "CLI row plain mode=%d\n", mode);
         exercise_cli(plain, 3, "INFO hello\n", mode, 0);
         fprintf(stderr, "CLI row tag mode=%d\n", mode);

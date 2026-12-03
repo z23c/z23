@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Purpose: formatter regression tests including scaled floating-point bounds.
  */
@@ -8,6 +11,9 @@
 #include <string.h>
 #include <limits.h>
 #include <errno.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -146,6 +152,21 @@ static void test_double_scaled_range(void)
     zfmt_reset(&f);
     CHECK(zfmt_double(&f, 0x1p53, 1));
     expect(&f, "9007199254740992.0");
+    zfmt_reset(&f);
+    CHECK(zfmt_double(&f, 9007199254740991.0, 0));
+    expect(&f, "9007199254740991");
+    zfmt_reset(&f);
+    CHECK(zfmt_double(&f, -4503599627370497.0, 0));
+    expect(&f, "-4503599627370497");
+    zfmt_reset(&f);
+    CHECK(zfmt_double(&f, 0x1.fffffffffffffp-2, 0));
+    expect(&f, "0");
+    zfmt_reset(&f);
+    CHECK(zfmt_double(&f, -0x1.fffffffffffffp-2, 0));
+    expect(&f, "-0");
+    zfmt_reset(&f);
+    CHECK(zfmt_double(&f, 0.5, 0));
+    expect(&f, "1");
 
     char tiny[4];
     zfmt_init(&f, tiny, sizeof tiny);
@@ -195,6 +216,16 @@ static void test_repeat_and_compose(void)
 
     CHECK(zfmt_repeat(&f, '=', 5));
     expect(&f, "=====");
+
+    zfmt_reset(&f);
+    CHECK(!zfmt_repeat(&f, 'x', SIZE_MAX));
+    CHECK(zfmt_len(&f) == sizeof buf - 1 && buf[sizeof buf - 1] == '\0');
+    CHECK(!zfmt_repeat(&f, 'x', 0));
+    zfmt_reset(&f);
+    CHECK(zfmt_str(&f, "abc"));
+    /* Explicit spans can overlap the append destination. */
+    CHECK(zfmt_span(&f, buf, 5));
+    CHECK(zfmt_len(&f) == 8 && memcmp(buf, "abcabc\0xx", 8) == 0);
 
     /* Compose a realistic line. */
     zfmt_reset(&f);
@@ -362,7 +393,8 @@ static void cli_normal(void)
     snprintf(maxwant, sizeof maxwant, "%s\n", maximum);
     snprintf(minwant, sizeof minwant, "%s\n", minimum);
     char *u64[] = {"zfmt", "u64", maximum, "ignored", NULL};
-    cli_case(4, u64, 0, maxwant);
+    cli_case(4, u64, 2, "");
+    cli_case(3, u64, 0, maxwant);
     char *i64[] = {"zfmt", "i64", minimum, NULL};
     cli_case(3, i64, 0, minwant);
     char signed_max[64], signed_want[80];
@@ -405,12 +437,19 @@ static void cli_output_failure(const char *command, bool buffered)
 #else
     const char *null_path = "/dev/null";
 #endif
-    FILE *sink = fopen(buffered ? "/dev/full" : null_path, buffered ? "w" : "r");
+    FILE *sink = fopen(null_path, buffered ? "w" : "r");
     CHECK(sink != NULL);
     char buffer[4096];
-    if (buffered) { CHECK(setvbuf(sink, buffer, _IOFBF, sizeof buffer) == 0); }
+    if (buffered) {
+        CHECK(setvbuf(sink, buffer, _IOFBF, sizeof buffer) == 0);
+#if !defined(_WIN32)
+        CHECK(close(fileno(sink)) == 0);
+#endif
+    }
     char *args[] = {"zfmt", (char *)command, "1", "2", NULL};
-    CHECK(cli_invoke(sink, 4, args) == 1 && ferror(sink));
+    int argc = strcmp(command, "u64") == 0 || strcmp(command, "i64") == 0 ||
+               strcmp(command, "hex") == 0 ? 3 : 4;
+    CHECK(cli_invoke(sink, argc, args) == 1 && ferror(sink));
     (void)fclose(sink);
 }
 static void cli_no_output(void)
@@ -435,7 +474,7 @@ static void test_cli(void)
     const char *commands[] = {"u64", "i64", "hex", "pad", "double", "template"};
     for (size_t i = 0; i < 6; i++) {
         cli_output_failure(commands[i], false);
-#ifdef __linux__
+#if !defined(_WIN32)
         cli_output_failure(commands[i], true);
 #endif
     }

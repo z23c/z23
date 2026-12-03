@@ -23,6 +23,15 @@ static int finish_output(FILE *out, int status)
     return status;
 }
 
+static bool parse_level(const char *text, zlog_level *out)
+{
+    *out = zlog_level_parse(text);
+    if (*out != ZLOG_OFF) return true;
+    return (text[0] == 'o' || text[0] == 'O') &&
+           (text[1] == 'f' || text[1] == 'F') &&
+           (text[2] == 'f' || text[2] == 'F') && text[3] == '\0';
+}
+
 int main(int argc, char **argv)
 {
     const char *tag = NULL;
@@ -40,14 +49,29 @@ int main(int argc, char **argv)
     }
 
     zlog_level level = zlog_level_parse(argv[i]);
-    if (level == ZLOG_OFF && strcmp(argv[i], "off") != 0
-        && strcmp(argv[i], "OFF") != 0) {
+    if (!parse_level(argv[i], &level)) {
         fprintf(stderr, "zlog: unknown level %s\n", argv[i]);
         return 2;
     }
 
-    zlog_sink sink = { stderr_emit, NULL, zlog_level_parse(threshold),
+    zlog_level minimum;
+    if (!parse_level(threshold, &minimum)) {
+        fprintf(stderr, "zlog: unknown threshold %s\n", threshold);
+        return 2;
+    }
+
+    /* Match the sink's bounded truncation while retaining all message args. */
+    char message[256];
+    size_t used = 0;
+    for (int arg = i + 1; arg < argc && used < sizeof message - 1; arg++) {
+        if (arg > i + 1) message[used++] = ' ';
+        for (const char *p = argv[arg]; *p && used < sizeof message - 1; p++)
+            message[used++] = *p;
+    }
+    message[used] = '\0';
+
+    zlog_sink sink = { stderr_emit, NULL, minimum,
                        true, tag };
-    zlog_write(&sink, level, argv[i + 1]);
+    zlog_write(&sink, level, message);
     return finish_output(stderr, 0);
 }

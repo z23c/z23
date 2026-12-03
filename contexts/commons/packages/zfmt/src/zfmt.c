@@ -22,7 +22,7 @@ static bool append_raw(zfmt *f, const char *p, size_t n)
         /* Truncate to keep a valid partial string. */
         size_t room = f->cap - f->len - 1;
         if (room > 0 && p) {
-            memcpy(f->buf + f->len, p, room);
+            memmove(f->buf + f->len, p, room);
             f->len += room;
             f->buf[f->len] = '\0';
         }
@@ -30,7 +30,7 @@ static bool append_raw(zfmt *f, const char *p, size_t n)
         return false;
     }
     if (n > 0) {
-        memcpy(f->buf + f->len, p, n);
+        memmove(f->buf + f->len, p, n);
         f->len += n;
         f->buf[f->len] = '\0';
     }
@@ -127,10 +127,14 @@ bool zfmt_double(zfmt *f, double v, unsigned precision)
 
     uint64_t scale = 1;
     for (unsigned i = 0; i < precision; i++) scale *= 10;
-    double rounded = v * (double)scale + 0.5; /* round half up */
+    double rounded = v * (double)scale;
     /* UINT64_MAX rounds to 2^64 as double: reject at that exact boundary. */
     if (rounded >= 0x1p64) return append_raw(f, "huge", 4);
     uint64_t scaled = (uint64_t)rounded;
+    /* Compare the fraction instead of adding 0.5: that addition can
+     * change an integral value or round a value just below a half up.
+     * Below 2^64 the largest double leaves ample room for this increment. */
+    scaled += (uint64_t)(rounded - (double)scaled >= 0.5);
     uint64_t whole = scaled / scale;
     uint64_t frac = scaled % scale;
 
@@ -147,10 +151,14 @@ bool zfmt_double(zfmt *f, double v, unsigned precision)
 bool zfmt_repeat(zfmt *f, char c, size_t count)
 {
     if (!f) return false;
-    bool ok = true;
-    for (size_t i = 0; i < count; i++)
-        ok = zfmt_char(f, c) && ok;
-    return ok && !f->failed;
+    if (f->failed) return false;
+    size_t room = f->cap - f->len - 1;
+    size_t n = count < room ? count : room;
+    memset(f->buf + f->len, c, n);
+    f->len += n;
+    f->buf[f->len] = '\0';
+    if (count > room) f->failed = true;
+    return !f->failed;
 }
 
 void zfmt_reset(zfmt *f)

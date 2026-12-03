@@ -79,7 +79,7 @@ static int format_integer(zfmt *f, const char *command, const char *text)
 
 static int format_option(zfmt *f, int argc, char **argv)
 {
-    if (argc < 4) return usage();
+    if (argc != 4) return usage();
     uint64_t option;
     if (!parse_unsigned(argv[3], UINT_MAX, &option)) return bad_value("width or precision");
     if (strcmp(argv[1], "pad") == 0) {
@@ -96,7 +96,7 @@ static int format_option(zfmt *f, int argc, char **argv)
 
 static int format_template(zfmt *f, int argc, char **argv)
 {
-    if (argc < 4) return usage();
+    if (argc != 4) return usage();
     uint64_t count;
     if (!parse_unsigned(argv[3], UINT64_MAX, &count)) return bad_value("count");
     zfmt_str(f, "hello ");
@@ -123,7 +123,7 @@ int main(int argc, char **argv)
     zfmt_init(&f, buf, sizeof buf);
     int result;
     if (strcmp(argv[1], "u64") == 0 || strcmp(argv[1], "i64") == 0 || strcmp(argv[1], "hex") == 0)
-        result = format_integer(&f, argv[1], argv[2]);
+        result = argc == 3 ? format_integer(&f, argv[1], argv[2]) : usage();
     else if (strcmp(argv[1], "pad") == 0 || strcmp(argv[1], "double") == 0)
         result = format_option(&f, argc, argv);
     else if (strcmp(argv[1], "template") == 0) result = format_template(&f, argc, argv);

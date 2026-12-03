@@ -1,16 +1,22 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0
  * Purpose: regression tests for human-readable byte and duration formatting and parsing.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "zhuman/zhuman.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 static FILE *cli_real_stderr(void) { return stderr; }
 static FILE *cli_out, *cli_err;
 #undef stderr
 #define stderr cli_err
+#undef stdout
+#define stdout cli_out
 #define printf(...) fprintf(cli_out, __VA_ARGS__)
 #define puts(s) (fputs((s), cli_out) == EOF ? EOF : fputc('\n', cli_out))
 #define main zhuman_cli_main
@@ -19,6 +25,7 @@ static FILE *cli_out, *cli_err;
 #undef puts
 #undef printf
 #undef stderr
+#undef stdout
 #define stderr cli_real_stderr()
 
 #define CHECK(cond) do { \
@@ -233,7 +240,16 @@ static void test_duration(void)
 
     /* Small buffer rejected. */
     char tiny[3];
-    CHECK(zhuman_format_duration(60000, tiny, sizeof tiny) == ZHUMAN_ERR_SMALL);
+    CHECK(zhuman_format_duration(60000, tiny, sizeof tiny) == ZHUMAN_OK);
+    CHECK(strcmp(tiny, "1m") == 0);
+    CHECK(zhuman_format_duration(60000, tiny, 2) == ZHUMAN_ERR_SMALL);
+    memset(tiny, 'x', sizeof tiny);
+    CHECK(zhuman_format_duration(0, tiny, sizeof tiny) == ZHUMAN_ERR_SMALL);
+    CHECK(tiny[0] == '\0');
+    char exact[6];
+    CHECK(zhuman_format_duration(61000, exact, sizeof exact) == ZHUMAN_OK);
+    CHECK(strcmp(exact, "1m 1s") == 0);
+    CHECK(zhuman_format_duration(61000, exact, 5) == ZHUMAN_ERR_SMALL);
 }
 
 static void test_err_str(void)
@@ -291,11 +307,12 @@ static bool cli_case(int argc, char **argv, int status, const char *out,
     return ok;
 }
 
-static void test_cli_numeric(void)
-{
-    const char *usage_text = "usage: zhuman bytes [--si] <n>\n"
+static const char *usage_text = "usage: zhuman bytes [--si] <n>\n"
         "       zhuman parse-bytes <s>\n       zhuman duration <ms>\n"
         "       zhuman parse-duration <s>\n";
+
+static void test_cli_numeric(void)
+{
     char *invalid[] = {"", " ", "-1", " -0", "18446744073709551616", "1x"};
     for (size_t mode = 0; mode < 3; mode++) {
         for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
@@ -320,9 +337,57 @@ static void test_cli_numeric(void)
     }
 }
 
+static void test_cli_arguments(void)
+{
+    char *modes[] = {"bytes", "parse-bytes", "duration", "parse-duration"};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        char *extra[] = {"zhuman", modes[i], "1", "extra", NULL};
+        CHECK(cli_case(4, extra, 2, "", usage_text));
+    }
+    char *extra_si[] = {"zhuman", "bytes", "--si", "1", "extra", NULL};
+    CHECK(cli_case(5, extra_si, 2, "", usage_text));
+    char *missing_si[] = {"zhuman", "bytes", "--si", NULL};
+    CHECK(cli_case(3, missing_si, 2, "", usage_text));
+}
+
+static void test_cli_output_failure(void)
+{
+    char *modes[] = {"bytes", "parse-bytes", "duration", "parse-duration"};
+    /* A read-only stream reliably fails writes, including on macOS. */
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        char *args[] = {"zhuman", modes[i], i == 3 ? "1s" : "1", NULL};
+#ifdef _WIN32
+        cli_out = fopen("NUL", "r");
+#else
+        cli_out = fopen("/dev/null", "r");
+#endif
+        cli_err = tmpfile();
+        CHECK(cli_out && cli_err);
+        CHECK(zhuman_cli_main(3, args) == 1);
+        CHECK(cli_text(cli_err, "zhuman: output write failed\n"));
+        CHECK(fclose(cli_out) == 0);
+        CHECK(fclose(cli_err) == 0);
+
+#if !defined(_WIN32)
+        char buffer[256];
+        cli_out = fopen("/dev/null", "w");
+        cli_err = tmpfile();
+        CHECK(cli_out && cli_err);
+        CHECK(setvbuf(cli_out, buffer, _IOFBF, sizeof buffer) == 0);
+        CHECK(close(fileno(cli_out)) == 0);
+        CHECK(zhuman_cli_main(3, args) == 1);
+        CHECK(cli_text(cli_err, "zhuman: output write failed\n"));
+        (void)fclose(cli_out);
+        CHECK(fclose(cli_err) == 0);
+#endif
+    }
+}
+
 int main(void)
 {
     test_cli_numeric();
+    test_cli_arguments();
+    test_cli_output_failure();
     test_format_bytes();
     test_parse_bytes();
     test_duration();

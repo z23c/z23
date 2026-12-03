@@ -29,7 +29,7 @@
     },
     {
       "name": "zfmt/zfmt",
-      "root": "254c0e22cbf88c86a9cabfc1cac7beb95751ab7a4dcb63fd5837fff498dba33e",
+      "root": "50f2f232f06df18715ca1b1c7186a33599d3bbab0948a1c28a5dd1ca997ae118",
       "semver": "0.1.0"
     },
     {
@@ -54,7 +54,7 @@
     },
     {
       "name": "zlog/zlog",
-      "root": "b69afbe84d344e488d674b768a72531d481f03baad3b431145826125ddc36bae",
+      "root": "fa4daad3fad03478c91a059a70a789fe8e7d78f603c134daeca7e98396626fe4",
       "semver": "0.1.0"
     },
     {

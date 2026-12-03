@@ -145,27 +145,24 @@ static zhuman_err append_duration_unit(char *out, size_t cap, size_t *off,
                                        uint64_t value, const char *fmt)
 {
     if (value == 0) return ZHUMAN_OK;
-    int n = snprintf(out + *off, cap - *off, fmt, (unsigned long long)value);
+    int n = snprintf(out + *off, cap - *off, fmt, *off ? " " : "",
+                     (unsigned long long)value);
     if (n < 0 || (size_t)n >= cap - *off) return ZHUMAN_ERR_SMALL;
     *off += (size_t)n;
     return ZHUMAN_OK;
 }
 
-/* Appends the final seconds field, dropping the trailing space when it is
- * skipped. */
+/* Appends the final seconds field, with a separator when needed. */
 static zhuman_err append_duration_seconds(char *out, size_t cap, size_t *off,
                                           uint64_t s, uint64_t rem)
 {
-    if (s == 0 && rem == 0 && *off > 0) {
-        (*off)--; /* drop trailing space */
-        return ZHUMAN_OK;
-    }
+    if (s == 0 && rem == 0 && *off > 0) return ZHUMAN_OK;
     int n;
     if (rem > 0)
-        n = snprintf(out + *off, cap - *off, "%llu.%03llus",
+        n = snprintf(out + *off, cap - *off, "%s%llu.%03llus", *off ? " " : "",
                      (unsigned long long)s, (unsigned long long)rem);
     else
-        n = snprintf(out + *off, cap - *off, "%llus",
+        n = snprintf(out + *off, cap - *off, "%s%llus", *off ? " " : "",
                      (unsigned long long)s);
     if (n < 0 || (size_t)n >= cap - *off) return ZHUMAN_ERR_SMALL;
     *off += (size_t)n;
@@ -175,6 +172,7 @@ static zhuman_err append_duration_seconds(char *out, size_t cap, size_t *off,
 zhuman_err zhuman_format_duration(uint64_t ms, char *out, size_t cap)
 {
     if (!out || cap == 0) return ZHUMAN_ERR_NULL;
+    out[0] = '\0';
     if (ms == 0) {
         if (cap < 5) return ZHUMAN_ERR_SMALL;
         memcpy(out, "0 ms", 5);
@@ -187,11 +185,11 @@ zhuman_err zhuman_format_duration(uint64_t ms, char *out, size_t cap)
     uint64_t s = ms / 1000;     uint64_t rem = ms % 1000;
 
     size_t off = 0;
-    zhuman_err err = append_duration_unit(out, cap, &off, d, "%llud ");
+    zhuman_err err = append_duration_unit(out, cap, &off, d, "%s%llud");
     if (err != ZHUMAN_OK) return err;
-    err = append_duration_unit(out, cap, &off, h, "%lluh ");
+    err = append_duration_unit(out, cap, &off, h, "%s%lluh");
     if (err != ZHUMAN_OK) return err;
-    err = append_duration_unit(out, cap, &off, m, "%llum ");
+    err = append_duration_unit(out, cap, &off, m, "%s%llum");
     if (err != ZHUMAN_OK) return err;
     err = append_duration_seconds(out, cap, &off, s, rem);
     if (err != ZHUMAN_OK) return err;
