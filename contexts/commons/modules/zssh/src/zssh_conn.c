@@ -861,6 +861,20 @@ static bool live(const struct zssh_impl *s)
     return s->state != ZSSH_STATE_FAILED && s->state != ZSSH_STATE_CLOSED;
 }
 
+/* Draining output can admit a packet whose bytes were already consumed. */
+static enum zssh_error resume_rx(struct zssh_impl *s)
+{
+    enum zssh_error e = ZSSH_E_NONE;
+    while (e == ZSSH_E_NONE && live(s) && s->version_done && pkt_complete(s) &&
+           zssh_txq_room(&s->txq) >= ZSSH_TXQ_RESERVE) {
+        size_t used = 0;
+        bool blocked = false;
+        e = pkt_step(s, (const uint8_t *)"", 0, &used, &blocked);
+        if (blocked) break;
+    }
+    return e;
+}
+
 static void input_core(struct zssh_impl *s, const uint8_t *d, size_t n, size_t *consumed)
 {
     static const uint8_t none[1] = { 0 };
@@ -892,7 +906,7 @@ static enum zssh_status status_of(const struct zssh_impl *s, bool stopped)
 {
     if (s->state == ZSSH_STATE_FAILED) return ZSSH_STATUS_FAILED;
     if (s->state == ZSSH_STATE_CLOSED) return ZSSH_CLOSED;
-    if (stopped || zssh_txq_pending(&s->txq) > 0) return ZSSH_NEED_OUTPUT;
+    if (stopped || zssh_txq_pending(&s->txq) > 0 || pkt_complete(s)) return ZSSH_NEED_OUTPUT;
     return s->state == ZSSH_STATE_CHANNEL ? ZSSH_CHANNEL_READY : ZSSH_NEED_INPUT;
 }
 
@@ -920,6 +934,27 @@ enum zssh_status zssh_input(struct zssh_conn *conn, const uint8_t *data, size_t 
     return status_of(s, *consumed < n);
 }
 
+/* A resumed packet may queue replies, including a final DISCONNECT. Copy
+ * those too while capacity remains; never consume the caller's input tail. */
+static size_t pump_output(struct zssh_impl *s, uint8_t *out, size_t cap)
+{
+    size_t produced = 0;
+    do {
+        const uint8_t *p = nullptr;
+        size_t pending = 0;
+        zssh_txq_peek(&s->txq, &p, &pending);
+        size_t k = pending < cap - produced ? pending : cap - produced;
+        if (k > 0) {
+            memcpy(out + produced, p, k);
+            (void)zssh_txq_consume(&s->txq, k);
+            produced += k;
+        }
+        enum zssh_error e = resume_rx(s);
+        if (e != ZSSH_E_NONE) (void)fail_err(s, e);
+    } while (produced < cap && zssh_txq_pending(&s->txq) > 0);
+    return produced;
+}
+
 enum zssh_status zssh_pump(struct zssh_conn *conn, const uint8_t *in, size_t in_len,
                            size_t *consumed, uint8_t *out, size_t out_cap, size_t *produced)
 {
@@ -929,15 +964,7 @@ enum zssh_status zssh_pump(struct zssh_conn *conn, const uint8_t *in, size_t in_
     if (!s || !consumed || !produced || (in_len > 0 && !in) || (out_cap > 0 && !out))
         return ZSSH_STATUS_BAD_CALL;
     input_core(s, in, in_len, consumed);
-    const uint8_t *p = nullptr;
-    size_t pend = 0;
-    zssh_txq_peek(&s->txq, &p, &pend);
-    size_t k = pend < out_cap ? pend : out_cap;
-    if (k > 0) {
-        memcpy(out, p, k);
-        (void)zssh_txq_consume(&s->txq, k);
-    }
-    *produced = k;
+    *produced = pump_output(s, out, out_cap);
     return status_of(s, *consumed < in_len);
 }
 
@@ -956,7 +983,9 @@ enum zssh_result zssh_output_consume(struct zssh_conn *conn, size_t n)
 {
     struct zssh_impl *s = impl_ok(conn);
     if (!s || n > zssh_txq_pending(&s->txq)) return ZSSH_BAD_CALL;
-    return zssh_txq_consume(&s->txq, n) ? ZSSH_OK : ZSSH_BAD_CALL;
+    if (!zssh_txq_consume(&s->txq, n)) return ZSSH_BAD_CALL;
+    enum zssh_error e = resume_rx(s);
+    return e == ZSSH_E_NONE ? ZSSH_OK : api_fail(s, e);
 }
 
 /* ======================================================================== *
