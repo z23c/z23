@@ -250,14 +250,47 @@ static void amount_row(struct gui_tree *t, const char *id, const char *left, con
     gui_end(t);
 }
 
+/* Match the submitted memo's whitespace trimming. The renderer has an ASCII
+ * fallback, so quote other bytes and literal backslashes reversibly. */
+static void confirm_memo(struct gui_tree *t, size_t row, const char *memo)
+{
+    static const char digits[] = "0123456789abcdef";
+    const char *text;
+    size_t n = zw_trimmed(memo, &text);
+    if (!n) return;
+    char shown[4 * ZW_MEMO_MAX + 1], id[GUI_ID_MAX];
+    size_t used = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x20 || c > 0x7e) {
+            shown[used++] = '\\';
+            shown[used++] = 'x';
+            shown[used++] = digits[c >> 4];
+            shown[used++] = digits[c & 15];
+        } else {
+            if (c == '\\') shown[used++] = '\\';
+            shown[used++] = (char)c;
+        }
+    }
+    shown[used] = 0;
+    if (used != n) {
+        snprintf(id, sizeof(id), "sc_memo_key%zu", row);
+        gui_text(t, id, GS_MUTED, "Memo uses \\xHH for UTF-8 bytes and \\\\ for a backslash.");
+        gui_flag(t, GUI_F_WRAP);
+    }
+    snprintf(id, sizeof(id), "sc_memo%zu", row);
+    gui_text(t, id, GS_MUTED, shown);
+    gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
+}
+
 /* The recipients a payment pays, without the auto-shielded change output. */
 static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const struct zw_model *m)
 {
     char id[GUI_ID_MAX], addr[2 * ZW_ADDR_MAX], amt[48];
     int64_t total = s->pending.fee;
     for (size_t i = 0; i < s->pending.n; i++) {
-        const char *a, *mm;
-        size_t n = zw_trimmed(s->pending.to[i].addr, &a), ml = zw_trimmed(s->pending.to[i].memo, &mm);
+        const char *a;
+        size_t n = zw_trimmed(s->pending.to[i].addr, &a);
         char trimmed[ZW_ADDR_MAX];
         snprintf(trimmed, sizeof(trimmed), "%.*s", (int)(n < sizeof(trimmed) ? n : sizeof(trimmed) - 1), a);
         int64_t z = 0;
@@ -267,11 +300,7 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
         zw_money(z, zw_test_coin_units(m), amt, sizeof(amt));
         snprintf(id, sizeof(id), "sc_to%zu", i + 1);
         amount_row(t, id, addr, amt, GS_BODY);
-        if (trimmed[0] == 'z' && ml) {
-            snprintf(id, sizeof(id), "sc_memo%zu", i + 1);
-            gui_text(t, id, GS_MUTED, s->pending.to[i].memo);
-            gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
-        }
+        if (trimmed[0] == 'z') confirm_memo(t, i + 1, s->pending.to[i].memo);
     }
     zw_money(s->pending.fee, zw_test_coin_units(m), amt, sizeof(amt));
     amount_row(t, "sc_fee", "Miner Fee", amt, GS_BODY);

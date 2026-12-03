@@ -2234,6 +2234,23 @@ static void payment_uri_boundaries(struct page *p)
           !p->s->uri_draft.addr[0] && !strcmp(p->s->form.to[0].addr,ZC));
 }
 
+static void payment_uri_review_memo(struct page *p)
+{
+    static const char hex[] = "3f205c78633320c3a909f09f9982";
+    struct zw_send_out out;
+    zw_send_clear_form(p->s, p->ui);
+    uri_enter(p, "zclassic:" Z0 "?amt=0.125&memo=3f205c78633320c3a909f09f9982");
+    page_frame(p, NULL);
+    const struct zw_rcpt *recipient = &p->s->pending.to[0];
+    char wire[2 * ZW_MEMO_MAX + 1];
+    CHECK("confirmation distinguishes literal question mark and escape from accented, control and emoji bytes",
+          p->s->dlg == ZW_DLG_CONFIRM && gui_tree_find(p->t, "sc_memo_key1") >= 0 &&
+          !strcmp(node_label(p, "sc_memo1"), "? \\\\xc3 \\xc3\\xa9\\x09\\xf0\\x9f\\x99\\x82"));
+    CHECK("review leaves the exact outgoing memo bytes intact",
+          zw_memo_hex(recipient, wire, sizeof(wire)) && !strcmp(wire, hex));
+    zw_send_action(p->s, &p->env, "send.close", &out);
+}
+
 static void payment_uri_replace_without_extras(struct page *p)
 {
     struct zw_send_out out;
@@ -2281,6 +2298,7 @@ static void page_payment_uri(void)
     p.s->pend.active = false;
     payment_uri_boundaries(&p);
     payment_uri_replace_without_extras(&p);
+    payment_uri_review_memo(&p);
     CHECK("opening links and replacing drafts never submits", zw_mock_calls(p.n.mock,"z_sendmany") == 0 &&
           zw_mock_calls(p.n.mock,"core.wallet.transaction.send") == 0);
     page_down(&p);
