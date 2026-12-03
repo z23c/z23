@@ -33,6 +33,18 @@ struct bs_record {
     char scope[128], project[16], class_name[16];
 };
 
+static bool bs_decimal(const char *text, char delimiter,
+                        unsigned long long max, unsigned long long *value)
+{
+    char *end;
+    if (text[0] < '0' || text[0] > '9') return false;
+    errno = 0;
+    unsigned long long n = strtoull(text, &end, 10);
+    if (errno != 0 || *end != delimiter || n > max) return false;
+    *value = n;
+    return true;
+}
+
 static bool bs_one_of(const char *value, const char *csv)
 {
     char pattern[64];
@@ -116,9 +128,8 @@ static int bs_wrapper_live(const struct bs_record *r, uid_t uid)
         if (!at) return -1;
         at++;
     }
-    char *end;
-    unsigned long long tick = strtoull(at, &end, 10);
-    return end != at && tick == r->tick;
+    unsigned long long tick;
+    return bs_decimal(at, ' ', ULLONG_MAX, &tick) && tick == r->tick;
 }
 
 static int bs_scope_local(const char *scope, uid_t uid, void *context)
@@ -392,11 +403,13 @@ static void bs_scan_process(struct bs_view *v, const char *name)
 {
     char dir[64], path[128];
     DIR *fds;
+    unsigned long long pid;
+    if (!bs_decimal(name, '\0', INT32_MAX, &pid) || pid == 0) return;
     (void)snprintf(dir, sizeof(dir), "/proc/%s/fdinfo", name);
     fds = opendir(dir);
     for (struct dirent *e = fds ? readdir(fds) : NULL; e; e = readdir(fds))
         if (e->d_name[0] != '.' && bs_join(path, sizeof(path), dir, e->d_name))
-            bs_scan_file(v, path, atoi(name));
+            bs_scan_file(v, path, (int)pid);
     if (fds)
         closedir(fds);
 }
@@ -576,16 +589,17 @@ static bool bs_ticket_held(const char *path)
 static int bs_ticket_pid(const char *name)
 {
     const char *dash = strchr(name, '-');
-    char *end = NULL;
-    long pid;
-    if (!dash)
-        return 0;
-    errno = 0;
-    pid = strtol(dash + 1, &end, 10);
-    if (errno != 0 || end == dash + 1 || *end != '\0' || pid <= 0 ||
-        pid > INT_MAX)
-        return 0;
-    return (int)pid;
+    unsigned long long pid;
+    return dash && bs_decimal(dash + 1, '\0', INT32_MAX, &pid) && pid > 0
+        ? (int)pid : 0;
+}
+
+static int64_t bs_ticket_time(const char *name)
+{
+    unsigned long long ns;
+    return bs_decimal(name, '-', LLONG_MAX, &ns) &&
+           strcspn(name, "-") > 9 && bs_ticket_pid(name) > 0
+        ? (int64_t)(ns / 1000000000ULL) : 0;
 }
 
 /* Waiters of one directory in ticket order; entries nobody holds are stale
@@ -604,7 +618,6 @@ static size_t bs_push_waiters(struct json_value *out, const char *key,
         char path[BA_PATH_MAX];
         int pids[4] = {0};
         bool write;
-        size_t digits = strcspn(names[i], "-");
         struct json_value row;
         if (!bs_join(path, sizeof(path), dir, names[i]))
             continue;
@@ -619,8 +632,7 @@ static size_t bs_push_waiters(struct json_value *out, const char *key,
         (void)json_push_kv_int(&row, "position", (int64_t)++live);
         (void)json_push_kv_str(&row, "ticket", names[i]);
         (void)json_push_kv_int(&row, "enqueued",
-                               digits > 9 ? strtoll(names[i], NULL, 10) /
-                                   1000000000LL : 0);
+                               bs_ticket_time(names[i]));
         bs_push_process(&row, pids[0]);
         (void)json_push_back(&rows, &row);
         json_free(&row);

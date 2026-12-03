@@ -836,6 +836,14 @@ static int hbt_reserve_env_tests(void)
         ASSERT_EQ(ba_reserve_gib_from_env(), 30u);
         (void)setenv("DEVBUILD_RESERVE_GIB", "", 1);
         ASSERT_EQ(ba_reserve_gib_from_env(), 30u);
+        const char *bad[] = {"+7", " 7", "7 ", "\t7", "1048577",
+                             "18446744073709551616", "-18446744073709551615"};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            (void)setenv("DEVBUILD_RESERVE_GIB", bad[i], 1);
+            ASSERT_EQ(ba_reserve_gib_from_env(), 30u);
+        }
+        (void)setenv("DEVBUILD_RESERVE_GIB", "1048576", 1);
+        ASSERT_EQ(ba_reserve_gib_from_env(), 1048576u);
         if (saved)
             (void)setenv("DEVBUILD_RESERVE_GIB", keep, 1);
         else
@@ -1055,6 +1063,50 @@ _test_next:;
 }
 #endif
 
+#ifdef __linux__
+static bool hbt_ticket_value(const char *state, const char *name, int64_t expected)
+{
+    char path[HBT_PATH + 96];
+    (void)snprintf(path, sizeof(path), "%s/z23.fifo/%s", state, name);
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_SH | LOCK_NB) == 0;
+    struct json_value doc;
+    json_init(&doc); json_set_object(&doc);
+    bool ok = held && ba_status_test_empty_locks(state, geteuid(), &doc);
+    const struct json_value *row = json_at(json_get(&doc, "queued"), 0);
+    ok = ok && row && json_get_int(json_get(row, "enqueued")) == expected;
+    json_free(&doc);
+    close(fd);
+    (void)unlink(path);
+    return ok;
+}
+
+static int hbt_ticket_numeric_tests(const char *tmp)
+{
+    int failures = 0;
+    char dir[HBT_PATH], fifo[HBT_PATH + 32];
+    struct ba_config cfg;
+    TEST("host build: ticket timestamps reject overflow and malformed numeric tokens") {
+        (void)snprintf(dir, sizeof(dir), "%s/ticket-numbers", tmp);
+        ASSERT(mkdir(dir, 0700) == 0 && hbt_config(&cfg, dir, 1));
+        ASSERT(mkdir(cfg.state_dir, 0700) == 0);
+        (void)snprintf(fifo, sizeof(fifo), "%s/z23.fifo", cfg.state_dir);
+        ASSERT(mkdir(fifo, 0700) == 0);
+        ASSERT(hbt_ticket_value(cfg.state_dir, "9223372036854775807-1", 9223372036LL));
+        ASSERT(hbt_ticket_value(cfg.state_dir, "9223372036854775808-1", 0));
+        ASSERT(hbt_ticket_value(cfg.state_dir, "18446744073709551616-1", 0));
+        ASSERT(hbt_ticket_value(cfg.state_dir, "+10000000000-1", 0));
+        ASSERT(hbt_ticket_value(cfg.state_dir, "10000000000x-1", 0));
+        ASSERT(hbt_ticket_value(cfg.state_dir, "10000000000-2147483648", 0));
+        ASSERT(hbt_ticket_value(cfg.state_dir, "10000000000-+1", 0));
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif
+
 int test_host_build(void)
 {
     int failures = 0;
@@ -1068,6 +1120,7 @@ int test_host_build(void)
         return failures + 1;
     }
     failures += hbt_scope_tests(&cfg, tmp);
+    failures += hbt_ticket_numeric_tests(tmp);
     failures += hbt_reserve_tests(&cfg, tmp);
     failures += hbt_limit_tests(tmp);
     failures += hbt_order_tests(tmp);

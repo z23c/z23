@@ -128,9 +128,27 @@ static int test_error_prose_wraps_without_placeholder(void)
     return failures;
 }
 
+static int test_columns_decimal_bounds(void)
+{
+    int failures = 0;
+    TEST("columns: accept only bounded unsigned decimal text") {
+#if !defined(_WIN32)
+        const char *invalid[] = {"10abc", "-1", "+10", " 10", "10 ", "",
+            "99999999999999999999999999999999999999", "2147483648"};
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++)
+            ASSERT_EQ(columns_width(invalid[i]), 0);
+        errno = ERANGE;
+        ASSERT_EQ(columns_width("120"), 120);
+#endif
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int cli_render_bounds_cases(void)
 {
     return test_command_key_bound() + test_table_header_bound() +
            test_table_column_bound() + test_trunc_sequence_bound() +
-           test_error_prose_wraps_without_placeholder();
+           test_error_prose_wraps_without_placeholder() +
+           test_columns_decimal_bounds();
 }

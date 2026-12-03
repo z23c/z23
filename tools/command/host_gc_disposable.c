@@ -29,6 +29,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,6 +158,30 @@ static bool hg_id_is_ours_or_root(unsigned long id)
     return id == 0 || id == (unsigned long)geteuid() ||
            id == (unsigned long)getuid();
 }
+
+static bool hg_foreign_uid(const char *p, char **end)
+{
+    if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    unsigned long id = strtoul(p, end, 10);
+    return errno == 0 && id <= UINT_MAX && !hg_id_is_ours_or_root(id);
+}
+
+static bool hg_foreign_uid_fields(const char *p)
+{
+    for (int seen = 0; seen < HG_UID_FIELDS; seen++) {
+        p += strspn(p, " \t");
+        char *end;
+        if (!hg_foreign_uid(p, &end)) return false;
+        if (seen < HG_UID_FIELDS - 1) {
+            if (*end != ' ' && *end != '\t') return false;
+        } else if (strcmp(end, "\n") != 0 && *end != '\0') {
+            return false;
+        }
+        p = end;
+    }
+    return true;
+}
 #endif
 
 bool hg_proc_foreign(const char *procdir)
@@ -174,17 +199,9 @@ bool hg_proc_foreign(const char *procdir)
     if (!f)
         return false;
     while (!foreign && fgets(line, (int)sizeof(line), f)) {
-        char *p = line + 4, *end;
-        int seen = 0;
         if (strncmp(line, "Uid:", 4) != 0)
             continue;
-        for (; seen < HG_UID_FIELDS; seen++) {
-            unsigned long id = strtoul(p, &end, 10);
-            if (end == p || hg_id_is_ours_or_root(id))
-                break;
-            p = end;
-        }
-        foreign = seen == HG_UID_FIELDS;
+        foreign = hg_foreign_uid_fields(line + 4);
         break;
     }
     (void)fclose(f);

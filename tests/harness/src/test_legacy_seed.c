@@ -1202,6 +1202,44 @@ _test_next:;
     return failures;
 }
 
+static bool lst_numeric_fixture(const char *root)
+{
+    const char *names[] = {"blocks/blk0.dat", "blocks/blk1.dat",
+        "blocks/blk+10.dat", "blocks/blk-1.dat", "blocks/blk10abc.dat",
+        "blocks/blk999999999999999999999999999999999999.dat",
+        "chainstate/1.ldb", "chainstate/+10.ldb", "chainstate/-1.ldb",
+        "chainstate/10abc.ldb", "chainstate/99999999999999999999999999999999999.ldb"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!lst_put(root, names[i], 1, 0)) return false;
+    return true;
+}
+
+static int test_seed_numeric_names(void)
+{
+    int failures = 0;
+    char root[LST_PATH] = "", why[256];
+    TEST("legacy numeric filenames reject signs, suffixes and overflow") {
+        ASSERT(test_mkdtemp(root, sizeof(root), "legacy_numbers"));
+        ASSERT(lst_numeric_fixture(root));
+        int fd = open(root, O_RDONLY | O_DIRECTORY);
+        ASSERT(fd >= 0);
+        struct lseed_tree tree;
+        enum lseed_refusal result = lseed_walk(fd, &tree, why, sizeof(why));
+        close(fd);
+        ASSERT_EQ(result, LSEED_OK);
+        bool ok = tree.tail_pair == 1;
+        for (size_t i = 0; i < tree.n; i++) {
+            if (!tree.e[i].dir && strncmp(tree.e[i].rel, "chainstate/", 11) == 0)
+                ok = ok && (tree.e[i].force == (strcmp(tree.e[i].rel, "chainstate/1.ldb") == 0));
+        }
+        lseed_tree_free(&tree);
+        ASSERT(ok);
+        PASS();
+    } _test_next:;
+    if (root[0]) (void)test_rm_rf_recursive(root);
+    return failures;
+}
+
 int test_legacy_seed(void)
 {
     int failures = 0;
@@ -1229,6 +1267,7 @@ int test_legacy_seed(void)
     failures += test_seed_lock_missing(root);
     failures += test_seed_swapped_dir();
     failures += test_seed_plan_binding(root);
+    failures += test_seed_numeric_names();
     lst_reset_hooks();
     (void)test_rm_rf_recursive(root);
     printf(failures == 0 ? "test_legacy_seed: all passed\n"

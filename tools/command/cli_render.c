@@ -16,6 +16,8 @@
 #include "json/json.h"
 
 #include <stdarg.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +102,18 @@ static bool fd_is_tty(int fd)
 #endif
 }
 
+#if !defined(_WIN32)
+static int columns_width(const char *text)
+{
+    if (!text || text[0] < '0' || text[0] > '9')
+        return 0;
+    char *end;
+    errno = 0;
+    long value = strtol(text, &end, 10);
+    return errno || *end || value <= 0 || value > INT_MAX ? 0 : (int)value;
+}
+#endif
+
 static void resolve_width(int fd, struct zcl_cli_render_env *env)
 {
 #if defined(_WIN32)
@@ -121,12 +135,9 @@ static void resolve_width(int fd, struct zcl_cli_render_env *env)
     if (fd >= 0 && ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0)
         env->width = ws.ws_col;
     else {
-        const char *cols = getenv("COLUMNS");
-        if (cols && cols[0]) {
-            int c = atoi(cols);
-            if (c > 0)
-                env->width = c;
-        }
+        int columns = columns_width(getenv("COLUMNS"));
+        if (columns > 0)
+            env->width = columns;
     }
 #endif
 }

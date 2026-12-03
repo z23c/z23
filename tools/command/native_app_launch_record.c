@@ -49,7 +49,8 @@ static bool app_record_validate(const struct app_launch_record *rec,
     validates_custom(errors, strspn(rec->id, "abcdefghijklmnopqrstuvwxyz"
                                              "0123456789-") == strlen(rec->id),
                      "id", "must be a-z, 0-9 and -");
-    validates_custom(errors, rec->pid > 1, "pid", "must be a process id");
+    validates_custom(errors, rec->pid > 1 && rec->pid <= INT32_MAX,
+                     "pid", "must be a process id");
     validates_custom(errors, rec->start_time > 0, "start_time",
                      "must be the kernel start time");
     validates_custom(errors, rec->executable[0] == '/', "executable",
@@ -166,17 +167,31 @@ static bool app_record_write(const char *state_dir,
     return true;
 }
 
-static bool app_record_field(struct app_launch_record *rec, const char *line)
+static bool app_record_decimal(const char *text, uint64_t max, uint64_t *value)
 {
+    size_t digits = strspn(text, "0123456789");
+    if (!digits || text[digits] != '\0')
+        return false;
     char *end = NULL;
     errno = 0;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (errno || end != text + digits || parsed == 0 || parsed > max)
+        return false;
+    *value = (uint64_t)parsed;
+    return true;
+}
+
+static bool app_record_field(struct app_launch_record *rec, const char *line)
+{
+    uint64_t value;
     if (strncmp(line, "pid=", 4) == 0) {
-        rec->pid = strtol(line + 4, &end, 10);
-        return errno == 0 && end && *end == '\0';
+        if (!app_record_decimal(line + 4, INT32_MAX, &value))
+            return false;
+        rec->pid = (long)value;
+        return true;
     }
     if (strncmp(line, "start_time=", 11) == 0) {
-        rec->start_time = (uint64_t)strtoull(line + 11, &end, 10);
-        return errno == 0 && end && *end == '\0';
+        return app_record_decimal(line + 11, UINT64_MAX, &rec->start_time);
     }
     if (strncmp(line, "executable=", 11) == 0) {
         size_t len = strlen(line + 11);

@@ -33,6 +33,7 @@
 #include "kernel/command_registry.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -337,6 +338,16 @@ static void nc_peer_order(const struct json_value *body, size_t *ord, size_t n)
 /* Shared by both nc_project_array and zcl_native_bridge_project: `--cursor`
  * is honored in normal and full view, ignored in summary view (which always
  * restarts from the top and reports omissions instead of paging). */
+static size_t nc_cursor_number(const char *text)
+{
+    if (text[0] < '0' || text[0] > '9')
+        return 0;
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 10);
+    return errno || *end || value > SIZE_MAX ? 0 : (size_t)value;
+}
+
 static size_t nc_project_cursor_start(const struct zcl_command_request *request,
                                       bool summary)
 {
@@ -346,11 +357,9 @@ static size_t nc_project_cursor_start(const struct zcl_command_request *request,
     if (summary)
         return 0;
     if (request->cursor && request->cursor[0]) {
-        char *end = NULL;
-        unsigned long long c = strtoull(request->cursor, &end, 10);
-        if (end && !*end)
-            start = (size_t)c;
-    } else if (typed && typed->type == JSON_INT && json_get_int(typed) > 0) {
+        start = nc_cursor_number(request->cursor);
+    } else if (typed && typed->type == JSON_INT && json_get_int(typed) > 0 &&
+               (uint64_t)json_get_int(typed) <= SIZE_MAX) {
         start = (size_t)json_get_int(typed);
     }
     return start;

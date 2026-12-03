@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -90,10 +91,23 @@ unsigned ba_reserve_gib_from_env(void)
     const char *v = getenv("DEVBUILD_RESERVE_GIB");
     char *end = NULL;
     unsigned long n;
-    if (!v || !v[0])
+    if (!v || !v[0] || strspn(v, "0123456789") != strlen(v))
         return BA_DEFAULT_RESERVE_GIB;
+    errno = 0;
     n = strtoul(v, &end, 10);
-    return (*end || n > (1ul << 20)) ? BA_DEFAULT_RESERVE_GIB : (unsigned)n;
+    return (errno != 0 || *end || n > (1ul << 20))
+        ? BA_DEFAULT_RESERVE_GIB : (unsigned)n;
+}
+
+static bool ba_other_pid(const char *name)
+{
+    char *end;
+    if (!name[0] || strspn(name, "0123456789") != strlen(name))
+        return false;
+    errno = 0;
+    long pid = strtol(name, &end, 10);
+    return errno == 0 && *end == '\0' && pid > 0 && pid <= INT32_MAX &&
+           pid != (long)getpid();
 }
 
 static int ba_disk_admit(const struct ba_config *cfg)
@@ -247,8 +261,7 @@ static bool ba_scratch_in_use(const char *dir)
     for (struct dirent *e = readdir(proc); e; e = readdir(proc)) {
         char path[64];
         struct stat sb;
-        if (e->d_name[0] < '1' || e->d_name[0] > '9' ||
-            atoi(e->d_name) == (int)getpid())
+        if (!ba_other_pid(e->d_name))
             continue;
         (void)snprintf(path, sizeof(path), "/proc/%s", e->d_name);
         if (stat(path, &sb) == 0 && sb.st_uid == geteuid() &&

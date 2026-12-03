@@ -547,6 +547,79 @@ _test_next:;
     return failures;
 }
 
+static int case_record_numbers(struct al_fx *f)
+{
+    int failures = 0;
+    static const struct { const char *pid, *start; bool ok; } rows[] = {
+        {"2", "1", true}, {"2147483647", "18446744073709551615", true},
+        {"2147483648", "1", false}, {"18446744073709551616", "1", false},
+        {"-2", "1", false}, {"+2", "1", false}, {" 2", "1", false},
+        {"", "1", false}, {"2x", "1", false}, {"0", "1", false},
+        {"2", "-1", false}, {"2", "+1", false}, {"2", " 1", false},
+        {"2", "", false}, {"2", "1x", false}, {"2", "0", false},
+        {"2", "18446744073709551616", false}
+    };
+    TEST("pid records require bounded unsigned decimal identity fields") {
+        char path[APP_LAUNCH_PATH_MAX], text[2048];
+        struct app_launch_record rec;
+        ASSERT(snprintf(path, sizeof(path), "%s/numbers.pid", f->env.state_dir) <
+               (int)sizeof(path));
+        for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            ASSERT(snprintf(text, sizeof(text), "zcl.app_pid.v1\npid=%s\n"
+                "start_time=%s\nexecutable=/fixture\n", rows[i].pid, rows[i].start) <
+                (int)sizeof(text));
+            ASSERT(al_write_file(path, text, 0600));
+            errno = ERANGE; /* a previous conversion must not poison this one */
+            ASSERT(app_launch_record_load(f->env.state_dir, "numbers", &rec) == rows[i].ok);
+            if (i == 1) {
+                ASSERT_EQ(rec.pid, INT32_MAX);
+                ASSERT(rec.start_time == UINT64_MAX);
+            }
+        }
+        ASSERT(unlink(path) == 0);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+#if defined(__linux__)
+bool zcl_test_app_proc_number(const char *, unsigned, uint64_t *);
+static int case_process_numbers(void)
+{
+    int failures = 0;
+    static const struct { const char *text; unsigned kind; bool ok; } rows[] = {
+        {"1", 0, true}, {"2147483647", 0, true}, {"2147483648", 0, false},
+        {"0", 0, false}, {"-2", 0, false}, {"+2", 0, false}, {" 2", 0, false},
+        {"2x", 0, false}, {"", 0, false}, {"18446744073709551616", 0, false},
+        {"0", 1, true}, {"2147483647", 1, true}, {"2147483648", 1, false},
+        {"-1", 1, false}, {"+1", 1, false}, {" 1", 1, false}, {"1x", 1, false},
+        {"1 ", 2, true}, {"18446744073709551615 ", 2, true},
+        {"18446744073709551616 ", 2, false}, {"-1 ", 2, false},
+        {"+1 ", 2, false}, {" 1 ", 2, false}, {"0 ", 2, false},
+        {"1x ", 2, false}, {"1", 2, false}
+    };
+    TEST("process identifiers, descriptors and start times reject malformed tokens") {
+        for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            uint64_t value = 42;
+            errno = ERANGE;
+            ASSERT(zcl_test_app_proc_number(rows[i].text, rows[i].kind, &value) == rows[i].ok);
+            if (!rows[i].ok) ASSERT_EQ(value, 42);
+        }
+        uint64_t value = 0;
+        ASSERT(zcl_test_app_proc_number("2147483647", 0, &value));
+        ASSERT(value == INT32_MAX);
+        ASSERT(zcl_test_app_proc_number("2147483647", 1, &value));
+        ASSERT(value == INT_MAX);
+        ASSERT(zcl_test_app_proc_number("18446744073709551615 ", 2, &value));
+        ASSERT(value == UINT64_MAX);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+#endif
+
 static int case_stale_record(struct al_fx *f)
 {
     int failures = 0;
@@ -4503,6 +4576,10 @@ _test_next:
     failures += case_raise_declaration(&f);
     failures += case_unsafe_tsv(&f);
     failures += case_stale_record(&f);
+    failures += case_record_numbers(&f);
+#if defined(__linux__)
+    failures += case_process_numbers();
+#endif
     failures += case_process_env(&f);
     failures += case_handlers(&f);
     failures += case_open_notice();

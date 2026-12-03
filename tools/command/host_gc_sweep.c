@@ -466,6 +466,22 @@ static int hg_identity_index(const char *line)
     return -1;
 }
 
+static int64_t hg_completed_value(const char *text)
+{
+    char *end;
+    if (!text[0] || strspn(text, "0123456789") != strlen(text)) return 0;
+    errno = 0;
+    long long value = strtoll(text, &end, 10);
+    return errno == 0 && *end == '\0' && value > 0 ? (int64_t)value : 0;
+}
+
+static void hg_marker_chomp(char *line)
+{
+    size_t n = strlen(line);
+    if (n && line[n - 1] == '\n') line[--n] = '\0';
+    if (n && line[n - 1] == '\r') line[n - 1] = '\0';
+}
+
 /* One `key=value` marker line: an identity field lands in its slot of the
  * key, `completed=` in m->completed; anything else is ignored. */
 static void hg_marker_line(struct hg_marker *m, char *slots, unsigned *seen,
@@ -479,7 +495,7 @@ static void hg_marker_line(struct hg_marker *m, char *slots, unsigned *seen,
         return;
     }
     if (strncmp(line, "completed=", 10) == 0)
-        m->completed = strtoll(line + 10, NULL, 10);
+        m->completed = hg_completed_value(line + 10);
 }
 
 /* The identity key: the five slots joined by newlines, so two generations
@@ -514,11 +530,11 @@ static bool hg_marker_read(const char *wt, struct hg_marker *m)
         return false;
     ok = fgets(line, (int)sizeof(line), f) != NULL;
     if (ok) {
-        hg_strip(line);
+        hg_marker_chomp(line);
         ok = strcmp(line, hg_marker_schema) == 0;
     }
     while (ok && fgets(line, (int)sizeof(line), f)) {
-        hg_strip(line);
+        hg_marker_chomp(line);
         hg_marker_line(m, slots, &seen, line);
     }
     (void)fclose(f);

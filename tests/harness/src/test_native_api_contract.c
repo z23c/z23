@@ -1629,6 +1629,33 @@ static int test_leaf_json_contract(void)
     return failures;
 }
 
+static int test_projection_cursor_decimal_bounds(void)
+{
+    int failures = 0;
+    TEST_CASE("projection cursors reject signs, suffixes and overflow") {
+        const char *cursors[] = {"10abc", "-1", "+10", " 10", "10 ",
+            "99999999999999999999999999999999999999", "1"};
+        struct json_value body, row;
+        json_init(&body); json_set_array(&body);
+        json_init(&row); json_set_int(&row, 7);
+        ASSERT(json_push_back(&body, &row));
+        for (size_t i = 0; i < sizeof(cursors) / sizeof(cursors[0]); i++) {
+            struct zcl_command_request request = {.cursor = cursors[i]};
+            struct zcl_command_reply reply;
+            zcl_command_reply_init(&reply, "test");
+            errno = ERANGE;
+            zcl_native_bridge_project(&request, &body, &reply);
+            const struct json_value *items = json_get(&reply.data, "items");
+            bool ok = items && items->num_children == (i == 6 ? 0u : 1u);
+            zcl_command_reply_free(&reply);
+            ASSERT(ok);
+        }
+        json_free(&row); json_free(&body);
+        PASS();
+    } TEST_END;
+    return failures;
+}
+
 static int test_agent_cursor_input_refused(void)
 {
     int failures = 0, rc = -1;
@@ -5206,6 +5233,7 @@ int test_native_api_contract(void)
     failures += test_packet_input_recovery();
     failures += test_leaf_json_contract();
     failures += test_agent_cursor_input_refused();
+    failures += test_projection_cursor_decimal_bounds();
     failures += test_uniform_input_file();
     failures += test_uniform_input_file_refusals();
     failures += test_format_flag_binds_leaf_input();

@@ -18,6 +18,7 @@
 #include "util/log_macros.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,40 @@ extern char **environ;
 /* Each public app_proc_* function is defined ONCE, at the end of this file;
  * the per-platform bodies are static app_os_* helpers. */
 #if !defined(_WIN32)
+
+/* Decimal tokens never accept signs or locale-dependent whitespace. */
+static bool app_proc_decimal(const char *text, char delimiter, uint64_t max,
+                             uint64_t *value)
+{
+    size_t digits = strspn(text, "0123456789");
+    if (!digits || text[digits] != delimiter)
+        return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long parsed = strtoull(text, &end, 10);
+    if (errno || end != text + digits || parsed > max)
+        return false;
+    *value = (uint64_t)parsed;
+    return true;
+}
+
+[[maybe_unused]] static bool app_proc_fd(const char *name, int *fd)
+{
+    uint64_t value;
+    if (!app_proc_decimal(name, '\0', INT_MAX, &value))
+        return false;
+    *fd = (int)value;
+    return true;
+}
+
+[[maybe_unused]] static bool app_proc_start(const char *text, uint64_t *start_time)
+{
+    uint64_t value;
+    if (!app_proc_decimal(text, ' ', UINT64_MAX, &value) || value == 0)
+        return false;
+    *start_time = value;
+    return true;
+}
 
 /* Reap pid when it is an exited child of this process (an MCP server keeps
  * its spawned apps as children); true when it is gone. */
@@ -82,13 +117,7 @@ static bool app_proc_stat(long pid, char *state, uint64_t *start_time)
     }
     if (!p)
         return false;
-    char *end = NULL;
-    errno = 0;
-    unsigned long long v = strtoull(p, &end, 10);
-    if (errno || end == p || v == 0) /* 0 cannot tell one process from another */
-        return false;
-    *start_time = (uint64_t)v;
-    return true;
+    return app_proc_start(p, start_time);
 }
 
 static bool app_proc_exe(long pid, char exe[APP_LAUNCH_PATH_MAX])
@@ -119,12 +148,32 @@ static bool app_os_identity(long pid, char exe[APP_LAUNCH_PATH_MAX],
 
 static bool app_proc_numeric(const char *name, long *pid)
 {
-    char *end = NULL;
-    if (name[0] < '1' || name[0] > '9')
+    uint64_t value;
+    if (!app_proc_decimal(name, '\0', INT32_MAX, &value) || value == 0)
         return false;
-    *pid = strtol(name, &end, 10);
-    return end && *end == '\0' && *pid > 1;
+    *pid = (long)value;
+    return true;
 }
+
+#if defined(ZCL_TESTING)
+bool zcl_test_app_proc_number(const char *text, unsigned kind, uint64_t *value);
+bool zcl_test_app_proc_number(const char *text, unsigned kind, uint64_t *value)
+{
+    long pid;
+    int fd;
+    if (kind == 0) {
+        if (!app_proc_numeric(text, &pid)) return false;
+        *value = (uint64_t)pid;
+        return true;
+    }
+    if (kind == 1) {
+        if (!app_proc_fd(text, &fd)) return false;
+        *value = (uint64_t)fd;
+        return true;
+    }
+    return app_proc_start(text, value);
+}
+#endif
 
 static long app_os_scan(const char *exe)
 {
@@ -325,6 +374,21 @@ static enum app_raise_outcome app_os_raise(long pid, char *note,
 
 /* ── spawn ────────────────────────────────────────────────────────────── */
 
+[[maybe_unused]] static unsigned app_spawn_fds(int fds[256])
+{
+    unsigned count = 0;
+    DIR *d = opendir("/dev/fd");
+    if (!d) return 0;
+    int self = dirfd(d);
+    for (struct dirent *de = readdir(d); de && count < 256; de = readdir(d)) {
+        int fd;
+        if (app_proc_fd(de->d_name, &fd) && fd > 2 && fd != self)
+            fds[count++] = fd;
+    }
+    (void)closedir(d);
+    return count;
+}
+
 static bool app_spawn_actions(posix_spawn_file_actions_t *fa, int logfd)
 {
     bool ok =
@@ -337,17 +401,7 @@ static bool app_spawn_actions(posix_spawn_file_actions_t *fa, int logfd)
     /* Close every descriptor this process holds above 2 (the log fd is
      * O_CLOEXEC; its duplicates on 1 and 2 are not). */
     int fds[256];
-    unsigned nfds = 0;
-    DIR *d = opendir("/dev/fd");
-    if (d) {
-        int self = dirfd(d);
-        for (struct dirent *de = readdir(d); de && nfds < 256; de = readdir(d)) {
-            int fd = atoi(de->d_name);
-            if (fd > 2 && fd != self)
-                fds[nfds++] = fd;
-        }
-        (void)closedir(d);
-    }
+    unsigned nfds = app_spawn_fds(fds);
     for (unsigned i = 0; ok && i < nfds; i++)
         ok = posix_spawn_file_actions_addclose(fa, fds[i]) == 0;
 #endif

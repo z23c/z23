@@ -209,8 +209,11 @@ static int64_t lseed_pair_number(const char *rel)
     const char *name = rel + 7;
     if (strncmp(name, "blk", 3) != 0 && strncmp(name, "rev", 3) != 0)
         return -1;
-    long n = strtol(name + 3, &end, 10);
-    return (end != name + 3 && strcmp(end, ".dat") == 0 && n >= 0) ? n : -1;
+    if (name[3] < '0' || name[3] > '9')
+        return -1;
+    errno = 0;
+    long long n = strtoll(name + 3, &end, 10);
+    return (!errno && strcmp(end, ".dat") == 0 && n <= INT64_MAX) ? n : -1;
 }
 
 static void lseed_mark_tail(struct lseed_tree *t)
@@ -233,8 +236,11 @@ static void lseed_mark_tail(struct lseed_tree *t)
 static int64_t lseed_ldb_number(const char *name, int *kind)
 {
     char *end;
-    long n = strtol(name, &end, 10);
-    if (end == name || n < 0)
+    if (name[0] < '0' || name[0] > '9')
+        return -1;
+    errno = 0;
+    long long n = strtoll(name, &end, 10);
+    if (errno || n > INT64_MAX)
         return -1;
     *kind = (strcmp(end, ".ldb") == 0 || strcmp(end, ".sst") == 0) ? 1
             : strcmp(end, ".log") == 0                             ? 2

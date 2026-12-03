@@ -1534,6 +1534,26 @@ _test_next:;
     return failures;
 }
 
+static bool hgt_bad_uid_inventory(struct host_gc_request *req, const char *reap)
+{
+    static const char *const bad[] = {
+        "+4242", "-4242", "4242junk", "4294967296",
+        "18446744073709551616", "-18446744073709551615"
+    };
+    char path[HGT_PATH + 32], body[256];
+    struct host_gc_report report;
+    (void)snprintf(path, sizeof(path), "%s/2/status", req->proc_root);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        (void)snprintf(body, sizeof(body), "Uid:\t%s\t%s\t%s\t%s\n",
+                       bad[i], bad[i], bad[i], bad[i]);
+        if (!hgt_write(path, body) || !host_gc_run(req, &report)) return false;
+        const char *reason = hgt_refusal(&report, reap);
+        if (!reason || strcmp(reason, "process_inventory_incomplete") != 0)
+            return false;
+    }
+    return true;
+}
+
 static int hgt_disp_inventory(struct hgt_disp *d)
 {
     struct host_gc_request req;
@@ -1550,6 +1570,7 @@ static int hgt_disp_inventory(struct hgt_disp *d)
         cls = hgt_class(&report, "gate");
         ASSERT(cls != NULL && cls->reapable == 3);
         ASSERT(hgt_refusal(&report, d->reap) == NULL);
+        ASSERT(hgt_bad_uid_inventory(&req, d->reap));
         ASSERT(hgt_fake_proc(req.proc_root, "2", (unsigned)geteuid()));
         ASSERT(host_gc_run(&req, &report));
         reason = hgt_refusal(&report, d->reap);
