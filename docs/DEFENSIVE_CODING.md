@@ -1386,6 +1386,7 @@ add/remove a gate.
 - `check-no-hardlink-seeding`
 - `check-toolgen`
 - `check-hardening-ratchet`
+- `check-hash-pq-only`
 - `check-hex-codec-single`
 - `check-sqlite-step-row`
 - `check-one-result-type`

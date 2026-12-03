@@ -7749,6 +7749,7 @@ EQUIHASH_FACT_SRCS = tools/equihash_params_fact.c \
     platform/modules/base/src/log_level.c platform/modules/base/src/result.c
 
 LINT_FAST_GATES := \
+    check-hash-pq-only \
     check-toolgen \
     check-no-bare-tmp-fixture \
     check-no-stray-untracked-source \
@@ -16040,6 +16041,12 @@ check-hardening-ratchet: $(LINTC_TOOL)
 	@./build/bin/z23-lint check-hardening-ratchet --selftest
 	@./build/bin/z23-lint check-hardening-ratchet
 
+.PHONY: check-hash-pq-only
+check-hash-pq-only: $(LINTC_TOOL)
+	@echo "══ LINT: post-quantum hash/signature-only ratchet (SLH-DSA/SHA-3/SHAKE256) ══"
+	@$(LINTC_TOOL) check-hash-pq-only --selftest
+	@$(LINTC_TOOL) check-hash-pq-only
+
 check-no-runtime-abort: $(LINTC_TOOL)
 	@echo "══ LINT: no runtime abort primitive ══"
 	@./build/bin/z23-lint check-no-runtime-abort
@@ -18026,6 +18033,7 @@ ZCL_LINT_JOBS ?= $(shell j=$$(( $(ZCL_HOST_JOBS) * 3 / 4 )); \
                    if [ "$$j" -lt 8 ]; then j=8; fi; \
                    if [ "$$j" -gt 24 ]; then j=24; fi; echo "$$j")
 LINT_GATES := \
+    check-hash-pq-only \
     check-lint-gate-wiring \
     check-toolchain \
     check-build-epoch-integrity \

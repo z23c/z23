@@ -157,29 +157,42 @@ static int gate_command_main(int argc, char **argv)
     return rc;
 }
 
+static const struct lint_gate *find_gate(const char *name)
+{
+    for (size_t i = 0; i < sizeof k_gates / sizeof k_gates[0]; i++) {
+        if (strcmp(name, k_gates[i].name) == 0)
+            return &k_gates[i];
+    }
+    return NULL;
+}
+
+static int dispatch_gate(const struct lint_gate *g, int argc, char **argv)
+{
+    if (argc >= 3 && strcmp(argv[2], "--selftest") == 0) {
+        if (argc > 3 && strcmp(argv[1], "check-hash-pq-only") == 0)
+            return g->run(argc - 2, argv + 2);
+        return g->selftest();
+    }
+    return g->run(argc - 2, argv + 2);
+}
+
 int main(int argc, char **argv)
 {
     g_lint_argv0 = argc > 0 ? argv[0] : NULL;
-    if (argc >= 2 && strcmp(argv[1], "--list") == 0)
-        return list_main();
-    if (argc >= 2 && strcmp(argv[1], "--gate-command") == 0)
-        return gate_command_main(argc, argv);
-    if (argc >= 2 && strcmp(argv[1], "--families") == 0)
-        return lint_families_ledger();
     if (argc < 2)
         return die("z23-lint: usage: z23-lint <gate-name> [--selftest] | z23-lint <gate-name> [args...] | --list | --list-heavy | --families | --gate-command <gate-name>\n",
                    "");
+    if (strcmp(argv[1], "--list") == 0)
+        return list_main();
+    if (strcmp(argv[1], "--gate-command") == 0)
+        return gate_command_main(argc, argv);
+    if (strcmp(argv[1], "--families") == 0)
+        return lint_families_ledger();
     int (*tool)(int, char **) = find_tool(argv[1]);
     if (tool)
         return tool(argc - 2, argv + 2);
-    const struct lint_gate *g = NULL;
-    for (size_t i = 0; i < sizeof k_gates / sizeof k_gates[0]; i++) {
-        if (strcmp(argv[1], k_gates[i].name) == 0)
-            g = &k_gates[i];
-    }
+    const struct lint_gate *g = find_gate(argv[1]);
     if (!g)
         return die("z23-lint: unknown gate: %s\n", argv[1]);
-    if (argc >= 3 && strcmp(argv[2], "--selftest") == 0)
-        return g->selftest();
-    return g->run(argc - 2, argv + 2);
+    return dispatch_gate(g, argc, argv);
 }

@@ -214,6 +214,7 @@ LINT_GATE("check-hotswap-swappable-shape", check_hotswap_swappable_shape, LINT_C
 LINT_GATE("check-no-snapshot-struct-memcmp", check_no_snapshot_struct_memcmp, LINT_CMD_NONE, 0)
 LINT_GATE("check-remote-command-classes", check_remote_command_classes, LINT_CMD_PAIR, 0)
 LINT_GATE("check-hardening-ratchet", check_hardening_ratchet, LINT_CMD_PAIR, 0)
+LINT_GATE("check-hash-pq-only", check_hash_pq_only, LINT_CMD_PAIR, 0)
 LINT_GATE("check-no-runtime-abort", check_no_runtime_abort, LINT_CMD_PLAIN, 0)
 LINT_GATE("check-model-sql-literals", check_model_sql_literals, LINT_CMD_PAIR, 0)
 LINT_GATE("check-windows-acceptance-guard", check_windows_acceptance_guard, LINT_CMD_PAIR, 0)
