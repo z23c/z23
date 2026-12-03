@@ -35,12 +35,11 @@ uint64_t db_fleet_board_arrival_generation(void)
     return atomic_load_explicit(&s_board_arrival_gen, memory_order_acquire);
 }
 
-/* The candidate predicate: a reply to one of the reader's posts, or a
- * FLEET-scope mail note (the only shape board mail travels as; a public note
- * carrying the receipt string is never a candidate as mail); in thread mode,
- * a reply to the one post named. */
+/* Normal mode selects reply, mail and literal @label candidates. The visitor
+ * classifies verified rows. Thread mode selects replies to one post. */
 static void inbox_where(struct qb *q, struct qb *sub, struct qb *mail,
-                        const struct fleet_board_inbox_query *iq)
+                        const struct fleet_board_inbox_query *iq,
+                        char mention[FLEET_BOARD_AGENT_MAX + 2])
 {
     if (iq->ref_set) {
         qb_where_blob(q, QB_C_fleet_board_posts_ref, QB_EQ, iq->ref, 32);
@@ -59,6 +58,12 @@ static void inbox_where(struct qb *q, struct qb *sub, struct qb *mail,
     qb_group_begin(q, QB_OR);
     qb_where_in_select(q, QB_C_fleet_board_posts_ref, false, sub);
     qb_where_in_select(q, QB_C_fleet_board_posts_id, false, mail);
+    size_t n = strlen(iq->agent);
+    if (n <= FLEET_BOARD_AGENT_MAX) {
+        mention[0] = '@';
+        memcpy(mention + 1, iq->agent, n + 1);
+        qb_where_contains(q, QB_C_fleet_board_posts_text, mention);
+    }
     qb_group_end(q);
 }
 
@@ -107,7 +112,9 @@ int db_fleet_board_inbox_scan(struct node_db *ndb, int64_t now,
     qb_where_int(&q, QB_C_fleet_board_posts_arrival, QB_GT, iq->after);
     fleet_board_where_discoverable(&q, now);
     qb_where_text(&q, QB_C_fleet_board_posts_agent, QB_NE, iq->agent);
-    inbox_where(&q, &sub, &mail, iq);
+    /* Text binds are borrowed until QB_PREPARE. */
+    char mention[FLEET_BOARD_AGENT_MAX + 2];
+    inbox_where(&q, &sub, &mail, iq, mention);
     qb_order_by(&q, QB_C_fleet_board_posts_arrival, QB_ASC);
     qb_limit(&q, (int64_t)iq->limit);
     sqlite3_stmt *s = NULL;

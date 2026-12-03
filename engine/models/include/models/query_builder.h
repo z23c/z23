@@ -260,6 +260,9 @@ void qb_set_unix_now(struct qb *q, enum qb_column c);
 void qb_where_int(struct qb *q, enum qb_column c, enum qb_op op, int64_t v);
 void qb_where_text(struct qb *q, enum qb_column c, enum qb_op op,
                    const char *v);
+/* Case-sensitive literal substring; no LIKE wildcard interpretation.
+ * Like other text predicates, borrows v until preparation. */
+void qb_where_contains(struct qb *q, enum qb_column c, const char *v);
 void qb_where_blob(struct qb *q, enum qb_column c, enum qb_op op,
                    const void *p, size_t n);
 void qb_where_null(struct qb *q, enum qb_column c, bool is_null);

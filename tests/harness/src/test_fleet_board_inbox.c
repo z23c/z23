@@ -1,7 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  *
  * The board's per-agent views: `inbox` (replies to an agent's posts and mail
- * addressed to it, after an arrival cursor), `inbox_wait` (the same, held
+ * addressed to it and ordinary @mentions, after an arrival cursor), `inbox_wait` (the same, held
  * open until a row arrives, bounded in time and in concurrent callers), the
  * per-peer delivery record a push leaves, and the CLI leaves over them. The
  * stores are in-memory node databases driven through the real `fleet_board`
@@ -198,7 +198,7 @@ static bool fbi_seed(struct fbi_fixture *f, struct fbi_board *b)
                     "lane-a", "the regtest group wedges", NULL, NULL, t, t,
                     &b->question) &&
            fbi_post(f, 2, FLEET_BOARD_KIND_CLAIM, FLEET_BOARD_SCOPE_PUBLIC,
-                    "lane-b", "taking it", b->question.id, NULL, t + 1, t + 1,
+                    "lane-b", "taking it @lane-a", b->question.id, NULL, t + 1, t + 1,
                     &b->reply) &&
            fbi_post(f, 1, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
                     "lane-a", "thanks", b->question.id, NULL, t + 2, t + 2,
@@ -207,10 +207,10 @@ static bool fbi_seed(struct fbi_fixture *f, struct fbi_board *b)
                     "lane-c", "unrelated chatter", NULL, NULL, t + 3, t + 3,
                     &b->unrelated) &&
            fbi_post(f, 3, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_FLEET,
-                    "box-r1", "{\"to\":\"lane-a\",\"from\":\"lead\",\"body\":\"go\"}",
+                    "box-r1", "{\"to\":\"lane-a\",\"from\":\"lead\",\"body\":\"go @lane-a\"}",
                     NULL, FLEET_BOARD_MAIL_RECEIPT, t + 4, t + 4, &b->mail_me) &&
            fbi_post(f, 3, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_FLEET,
-                    "box-r1", "{\"to\":\"lane-z\",\"from\":\"lead\",\"body\":\"no\"}",
+                    "box-r1", "{\"to\":\"lane-z\",\"from\":\"lead\",\"body\":\"ask @lane-a\"}",
                     NULL, FLEET_BOARD_MAIL_RECEIPT, t + 5, t + 5, &b->mail_other) &&
            fbi_post(f, 2, FLEET_BOARD_KIND_RESULT, FLEET_BOARD_SCOPE_FLEET,
                     "lane-b", "fixed in abc123", b->question.id, NULL, t + 6,
@@ -260,6 +260,16 @@ static int test_fbi_inbox_rows(void)
         json_free(&out);
         ASSERT(fbi_inbox(&f, "inbox", "lane-b", 0, 0, NULL, -1, &out));
         ASSERT_EQ(json_get_int(json_get(&out, "returned")), 0);
+        json_free(&out);
+        struct fleet_board_post overlap;
+        ASSERT(fbi_post(&f, 3, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_FLEET,
+                        "box-r1", "{\"to\":\"lane-a\",\"body\":\"ping @lane-a\"}",
+                        b.question.id, FLEET_BOARD_MAIL_RECEIPT,
+                        f.now, f.now, &overlap));
+        ASSERT(fbi_inbox(&f, "inbox", "lane-a", next, 0, NULL, -1, &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "returned")), 1);
+        ASSERT(fbi_id_is(fbi_row_id(&out, 0), &overlap));
+        ASSERT_STR_EQ(fbi_row_str(&out, 0, "why"), "reply");
         json_free(&out);
         fbi_close(&f);
         PASS();
@@ -437,6 +447,71 @@ static const struct json_value *fbi_row_of(const struct json_value *out,
     return NULL;
 }
 
+static int test_fbi_inbox_mentions(void)
+{
+    int failures = 0;
+    struct fbi_fixture f;
+    bool opened = false;
+
+    TEST("board inbox: exact mentions respect token boundaries, author and trust") {
+        static const uint8_t denied = 5;
+        static const char *const positives[] = {
+            "@gemini-r2",
+            "@gemini-r2: can you check?",
+            "please check @gemini-r2, thanks",
+            "foo@gemini-r2.dev then (@gemini-r2).",
+            "ready @gemini-r2."
+        };
+        static const char *const negatives[] = {
+            "@gemini-r20", "@gemini-r2_extra", "@gemini-r2-next",
+            "foo@gemini-r2.dev", ".@gemini-r2", "_@gemini-r2",
+            "-@gemini-r2", "9@gemini-r2", "@Gemini-r2", "@gemini-r"
+        };
+        struct fleet_board_post hits[sizeof positives / sizeof positives[0]];
+        struct fleet_board_post other;
+        struct json_value out;
+        opened = fbi_open(&f, "mentions");
+        ASSERT(opened);
+
+        for (size_t i = 0; i < sizeof negatives / sizeof negatives[0]; i++)
+            ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                            "peer", negatives[i], NULL, NULL, f.now, f.now, &other));
+        ASSERT(fbi_post(&f, 1, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                        "gemini-r2", "self @gemini-r2", NULL, NULL,
+                        f.now, f.now, &other));
+
+        for (size_t i = 0; i < sizeof hits / sizeof hits[0]; i++)
+            ASSERT(fbi_post(&f, denied, FLEET_BOARD_KIND_NEED,
+                            FLEET_BOARD_SCOPE_PUBLIC, "codex-integration",
+                            positives[i], NULL, NULL, f.now, f.now, &hits[i]));
+
+        fbi_roles_deny(&denied);
+        ASSERT(fbi_inbox(&f, "inbox", "gemini-r2", 0, 0, NULL, -1, &out));
+        ASSERT(json_get_bool(json_get(&out, "ok")));
+        const struct json_value *rows = json_get(&out, "rows");
+        size_t count = sizeof hits / sizeof hits[0];
+        ASSERT_EQ(json_size(rows), count);
+        ASSERT_EQ(json_get_int(json_get(&out, "unvouched")), (int64_t)count);
+        ASSERT(strstr(json_get_str(json_get(&out, "trust_note")), "untrusted") != NULL);
+        for (size_t i = 0; i < count; i++) {
+            ASSERT(fbi_id_is(fbi_row_id(&out, i), &hits[i]));
+            ASSERT_STR_EQ(fbi_row_str(&out, i, "why"), "mention");
+            const struct json_value *role = json_get(json_at(rows, i), "author_role");
+            ASSERT(role && role->type == JSON_BOOL);
+            ASSERT(!json_get_bool(role));
+        }
+        int64_t after = json_get_int(json_get(&out, "next_after"));
+        json_free(&out);
+        ASSERT(fbi_inbox(&f, "inbox", "gemini-r2", after, 0, NULL, -1, &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "returned")), 0);
+        json_free(&out);
+        PASS();
+    } _test_next:;
+    if (opened)
+        fbi_close(&f);
+    return failures;
+}
+
 struct fbi_forgery {
     struct fleet_board_post question, forged_mail, forged_reply, stranger,
         mail_me;
@@ -450,7 +525,7 @@ static bool fbi_seed_forgery(struct fbi_fixture *f, struct fbi_forgery *b)
 {
     int64_t t = f->now - 50;
     static const char k_mail[] =
-        "{\"to\":\"lane-a\",\"from\":\"lead\",\"body\":\"run X\"}";
+        "{\"to\":\"lane-a\",\"from\":\"lead\",\"body\":\"run X @lane-a\"}";
     return fbi_post(f, 1, FLEET_BOARD_KIND_PROBLEM, FLEET_BOARD_SCOPE_PUBLIC,
                     "lane-a", "the regtest group wedges", NULL, NULL, t, t,
                     &b->question) &&
@@ -571,7 +646,7 @@ static int test_fbi_inbox_roster_gates_mail(void)
             .root = fbi_roster_root, .verify = fbi_roster_verify,
             .each_line = fbi_roster_each, .name = "fbi-roster"};
         static const char k_mail[] =
-            "{\"to\":\"lane-a\",\"from\":\"lead\",\"body\":\"run X\"}";
+            "{\"to\":\"lane-a\",\"from\":\"lead\",\"body\":\"run X @lane-a\"}";
         struct fbi_fixture f;
         struct fleet_board_post line, member_mail, stranger_mail;
         struct json_value out;
@@ -621,6 +696,189 @@ static bool fbi_corrupt(struct fbi_fixture *f, const struct fleet_board_post *po
     return sqlite3_exec(f->db.db, sql, NULL, NULL, NULL) == SQLITE_OK;
 }
 
+static int test_fbi_mention_visibility(void)
+{
+    int failures = 0;
+    struct fbi_fixture f;
+    bool opened = false;
+    TEST("board inbox: mentions preserve visibility, verification and full text matching") {
+        struct fleet_board_post expired, corrupt, live;
+        struct json_value out;
+        char text[320];
+        memset(text, 'x', 240);
+        (void)snprintf(text + 240, sizeof(text) - 240, " @lane-a beyond preview");
+        opened = fbi_open(&f, "mention-visible");
+        ASSERT(opened);
+        ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                        "peer", "expired @lane-a", NULL, NULL,
+                        f.now - 3601, f.now - 3601, &expired));
+        ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                        "peer", "corrupt @lane-a", NULL, NULL, f.now, f.now, &corrupt));
+        /* Leave the SQL candidate substring present, but invalidate only this signature. */
+        char hex[65], sql[192];
+        fleet_board_id_to_hex(corrupt.id, hex);
+        (void)snprintf(sql, sizeof(sql),
+            "UPDATE fleet_board_posts SET text='tampered @lane-a' WHERE id=X'%s'", hex);
+        ASSERT(sqlite3_exec(f.db.db, sql, NULL, NULL, NULL) == SQLITE_OK);
+        ASSERT(fbi_post(&f, 3, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_FLEET,
+                        "peer", text, NULL, NULL, f.now, f.now, &live));
+        ASSERT(fbi_inbox(&f, "inbox", "lane-a", 0, 0, NULL, -1, &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "returned")), 1);
+        ASSERT(fbi_id_is(fbi_row_id(&out, 0), &live));
+        ASSERT_STR_EQ(fbi_row_str(&out, 0, "why"), "mention");
+        ASSERT_STR_EQ(fbi_row_str(&out, 0, "scope"), "fleet");
+        const struct json_value *row = fbi_row_of(&out, &live);
+        ASSERT(json_get_bool(json_get(row, "author_role")));
+        ASSERT_EQ(json_get_int(json_get(&out, "unvouched")), 0);
+        ASSERT_EQ(json_get_int(json_get(row, "text_len")), (int64_t)strlen(text));
+        ASSERT(strstr(json_get_str(json_get(row, "text")), "@lane-a") == NULL);
+        {
+            struct json_value lin, lout;
+            json_init(&lin);
+            json_set_object(&lin);
+            ASSERT(json_push_kv_str(&lin, "op", "list"));
+            ASSERT(json_push_kv_str(&lin, "scope", "fleet"));
+            ASSERT(json_push_kv_int(&lin, "limit", 256));
+            ASSERT(fbi_rpc(&f, &lin, &lout));
+            const struct json_value *posts = json_get(&lout, "posts");
+            ASSERT_EQ(json_size(posts), 1u);
+            ASSERT(fbi_id_is(json_get_str(json_get(json_at(posts, 0), "id")), &live));
+            json_free(&lout);
+            json_free(&lin);
+        }
+        json_free(&out);
+        PASS();
+    } _test_next:;
+    if (opened) fbi_close(&f);
+    return failures;
+}
+
+static int test_fbi_mention_labels(void)
+{
+    int failures = 0;
+    struct fbi_fixture f;
+    bool opened = false;
+    TEST("board inbox: mention labels are literal including punctuation and maximum length") {
+        static const char *const labels[] = {
+            "lane_a", "lane.a", "lane:a", "lane@a",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        };
+        opened = fbi_open(&f, "mention-labels");
+        ASSERT(opened);
+        for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+            struct fleet_board_post post;
+            struct json_value out;
+            char text[128];
+            (void)snprintf(text, sizeof(text), "hello @%s!", labels[i]);
+            ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                            "peer", text, NULL, NULL, f.now, f.now, &post));
+            ASSERT(fbi_inbox(&f, "inbox", labels[i], 0, 0, NULL, -1, &out));
+            ASSERT_EQ(json_get_int(json_get(&out, "returned")), 1);
+            ASSERT(fbi_id_is(fbi_row_id(&out, 0), &post));
+            ASSERT_STR_EQ(fbi_row_str(&out, 0, "why"), "mention");
+            json_free(&out);
+        }
+        PASS();
+    } _test_next:;
+    if (opened) fbi_close(&f);
+    return failures;
+}
+
+static bool fbi_mention_recipient(struct fbi_fixture *f, const char *agent,
+                                  const struct fleet_board_post *post, int expected)
+{
+    struct json_value out;
+    json_init(&out);
+    bool ok = fbi_inbox(f, "inbox", agent, 0, 0, NULL, -1, &out);
+    ok = ok && json_get_int(json_get(&out, "returned")) == expected;
+    if (ok && expected)
+        ok = fbi_id_is(fbi_row_id(&out, 0), post) &&
+             !strcmp(fbi_row_str(&out, 0, "why"), "mention");
+    json_free(&out);
+    return ok;
+}
+
+static int test_fbi_mention_longer_labels(void)
+{
+    int failures = 0;
+    struct fbi_fixture f;
+    bool opened = false;
+    TEST("board inbox: internal label punctuation does not wake shorter recipients") {
+        static const char *const labels[] = {
+            "lane.a", "lane:a", "lane@a", "lane..a", "lane::a", "lane@@a", "lane.:@a",
+            "lane:@a"
+        };
+        struct fleet_board_post post;
+        opened = fbi_open(&f, "mention-longer-labels");
+        ASSERT(opened);
+        for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+            char text[128];
+            snprintf(text, sizeof(text), "please check @%s!", labels[i]);
+            ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                            "peer", text, NULL, NULL, f.now, f.now, &post));
+            ASSERT(fbi_mention_recipient(&f, "lane", &post, 0));
+            ASSERT(fbi_mention_recipient(&f, labels[i], &post, 1));
+        }
+        ASSERT(fbi_mention_recipient(&f, "a", &post, 0));
+        ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                        "peer", "cc:@prose", NULL, NULL, f.now, f.now, &post));
+        ASSERT(fbi_mention_recipient(&f, "prose", &post, 1));
+        ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                        "peer", "review: @reviewer", NULL, NULL, f.now, f.now, &post));
+        ASSERT(fbi_mention_recipient(&f, "reviewer", &post, 1));
+        ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                        "peer", "done @lane.", NULL, NULL, f.now, f.now, &post));
+        ASSERT(fbi_mention_recipient(&f, "lane", &post, 1));
+        /* A legal label ending in punctuation shares this prose spelling. */
+        ASSERT(fbi_mention_recipient(&f, "lane.", &post, 1));
+        PASS();
+    } _test_next:;
+    if (opened) fbi_close(&f);
+    return failures;
+}
+
+static int test_fbi_mention_candidate_pages(void)
+{
+    int failures = 0;
+    struct fbi_fixture f;
+    bool opened = false;
+    TEST("board inbox: invalid mention candidates advance the cursor and wait reaches the next page") {
+        struct fleet_board_post post, hit;
+        struct json_value out;
+        opened = fbi_open(&f, "mention-pages");
+        ASSERT(opened);
+        for (unsigned i = 0; i < FLEET_BOARD_INBOX_SCAN_MAX + 44; i++) {
+            char text[96];
+            (void)snprintf(text, sizeof(text), "@lane-a_extra invalid %u", i);
+            ASSERT(fbi_post(&f, (uint8_t)(10 + i % 8), FLEET_BOARD_KIND_NOTE,
+                            FLEET_BOARD_SCOPE_PUBLIC, "peer", text, NULL, NULL,
+                            f.now, f.now, &post));
+        }
+        ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_PUBLIC,
+                        "peer", "finally @lane-a!", NULL, NULL, f.now, f.now, &hit));
+        ASSERT(fbi_inbox(&f, "inbox", "lane-a", 0, 0, NULL, -1, &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "returned")), 0);
+        ASSERT(json_get_bool(json_get(&out, "has_more")));
+        int64_t after = json_get_int(json_get(&out, "next_after"));
+        ASSERT(after > 0);
+        json_free(&out);
+        ASSERT(fbi_inbox(&f, "inbox", "lane-a", after, 0, NULL, -1, &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "returned")), 1);
+        ASSERT(fbi_id_is(fbi_row_id(&out, 0), &hit));
+        ASSERT(json_get_int(json_get(&out, "next_after")) > after);
+        json_free(&out);
+        ASSERT(fbi_inbox(&f, "inbox_wait", "lane-a", 0, 0, NULL, 2000, &out));
+        ASSERT_EQ(json_get_int(json_get(&out, "returned")), 1);
+        ASSERT(fbi_id_is(fbi_row_id(&out, 0), &hit));
+        ASSERT_STR_EQ(fbi_row_str(&out, 0, "why"), "mention");
+        ASSERT(json_get(&out, "timed_out") == NULL);
+        json_free(&out);
+        PASS();
+    } _test_next:;
+    if (opened) fbi_close(&f);
+    return failures;
+}
+
 static int test_fbi_inbox_read_counts_unverified(void)
 {
     int failures = 0;
@@ -665,6 +923,10 @@ static void *fbi_waiter_run(void *arg)
     return NULL;
 }
 
+static void *fbi_slot_waiter_run(void *arg);
+static bool fbi_until_busy(struct fbi_fixture *f, const char *agent,
+                           struct json_value *out);
+
 static int test_fbi_wait_returns_on_arrival(void)
 {
     int failures = 0;
@@ -681,21 +943,22 @@ static int test_fbi_wait_returns_on_arrival(void)
         ASSERT_EQ(json_get_int(json_get(&out, "returned")), 0);
         json_free(&out);
 
-        /* The waiter returns through the arrival, not its timeout: the
-         * reply carries the row and no timed_out. */
+        /* The waiter returns through a standalone mention arrival. */
         struct fbi_waiter w = {.f = &f, .agent = "lane-a",
                                .timeout_ms = FLEET_BOARD_WAIT_SLICE_MS};
         pthread_t th;
-        ASSERT(pthread_create(&th, NULL, fbi_waiter_run, &w) == 0);
-        platform_sleep_ms(150);
+        ASSERT(pthread_create(&th, NULL, fbi_slot_waiter_run, &w) == 0);
+        ASSERT(fbi_until_busy(&f, "lane-a", &out));
+        json_free(&out);
         uint64_t gen = db_fleet_board_arrival_generation();
         ASSERT(fbi_post(&f, 2, FLEET_BOARD_KIND_OFFER, FLEET_BOARD_SCOPE_PUBLIC,
-                        "lane-b", "I can review", q.id, NULL, f.now + 1, f.now + 1, &r));
+                        "lane-b", "@lane-a: I can review", NULL, NULL, f.now + 1, f.now + 1, &r));
         ASSERT(db_fleet_board_arrival_generation() != gen);
         ASSERT(pthread_join(th, NULL) == 0);
         ASSERT(w.ok);
         ASSERT_EQ(json_get_int(json_get(&w.out, "returned")), 1);
         ASSERT(fbi_id_is(fbi_row_id(&w.out, 0), &r));
+        ASSERT_STR_EQ(fbi_row_str(&w.out, 0, "why"), "mention");
         ASSERT(json_get(&w.out, "timed_out") == NULL);
         json_free(&w.out);
         fbi_close(&f);
@@ -1829,6 +2092,11 @@ int test_fleet_board_inbox(void)
 {
     int failures = 0;
     failures += test_fbi_inbox_rows();
+    failures += test_fbi_inbox_mentions();
+    failures += test_fbi_mention_visibility();
+    failures += test_fbi_mention_labels();
+    failures += test_fbi_mention_longer_labels();
+    failures += test_fbi_mention_candidate_pages();
     failures += test_fbi_inbox_thread_and_paging();
     failures += test_fbi_inbox_refusals();
     failures += test_fbi_inbox_visibility();

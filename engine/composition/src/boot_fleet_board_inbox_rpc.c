@@ -1,6 +1,6 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
  * purpose: The board's per-agent read views on the `fleet_board` RPC:
- * `inbox` (rows that answer this agent's posts, or mail addressed to it),
+ * `inbox` (replies, mail and mentions for this agent),
  * `inbox_wait` (the same, held open until a row arrives) and `delivery`
  * (what each peer answered when this box pushed it a post).
  *
@@ -57,6 +57,13 @@ struct fb_inbox_in {
     unsigned text_max;
 };
 
+static inline bool fb_inbox_name_char(unsigned char c)
+{
+    static const char chars[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    return c != 0 && strchr(chars, c) != NULL;
+}
+
 /* Labels are descriptive, never identity; the alphabet keeps the next
  * command copy-pasteable into a shell without quoting. */
 static bool fb_inbox_agent_ok(const char *agent)
@@ -66,9 +73,7 @@ static bool fb_inbox_agent_ok(const char *agent)
         return false;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)agent[i];
-        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-                  c == '.' || c == ':' || c == '@';
+        bool ok = fb_inbox_name_char(c) || c == '.' || c == ':' || c == '@';
         if (!ok)
             return false;
     }
@@ -193,7 +198,7 @@ static bool fb_inbox_mail_signer(const struct fb_inbox_page *p,
 }
 
 /* Whether the row's ref names a stored post signed under the reader's
- * label: how a candidate that is not mail can still be a reply. */
+ * label. */
 static bool fb_inbox_refs_reader(const struct fb_inbox_page *p,
                                  const struct db_fleet_board_post *row)
 {
@@ -207,6 +212,45 @@ static bool fb_inbox_refs_reader(const struct fb_inbox_page *p,
            strcmp(parent.post.agent, p->in->agent) == 0;
 }
 
+static bool fb_inbox_mention_start(const char *text, const char *at)
+{
+    if (at == text) return true;
+    if (at[-1] == '.' || fb_inbox_name_char((unsigned char)at[-1]))
+        return false;
+    /* Preserve prose such as cc:@lane, but reject a nested @ in one label. */
+    for (const char *p = at; p > text; p--) {
+        unsigned char c = (unsigned char)p[-1];
+        if (c == '@') return false;
+        if (!fb_inbox_name_char(c) && c != '.' && c != ':') break;
+    }
+    return true;
+}
+
+static bool fb_inbox_mention_continues(const char *tail)
+{
+    /* Internal punctuation runs belong to the longer label. At the end of
+     * a token they remain prose punctuation, which is inherently ambiguous
+     * with a legal label that itself ends in punctuation. */
+    while (*tail == '.' || *tail == ':' || *tail == '@') tail++;
+    return fb_inbox_name_char((unsigned char)*tail);
+}
+
+static bool fb_inbox_mentions(const char *text, const char *agent)
+{
+    const size_t len = strlen(agent);
+
+    for (const char *at = strchr(text, '@'); at; at = strchr(at + 1, '@')) {
+        if (!fb_inbox_mention_start(text, at))
+            continue;
+
+        const char *name = at + 1;
+        if (strncmp(name, agent, len) == 0 &&
+            !fb_inbox_mention_continues(name + len))
+            return true;
+    }
+    return false;
+}
+
 /* Why this candidate concerns the reader, or NULL when it does not. */
 static const char *fb_inbox_why(const struct fb_inbox_page *p,
                                 const struct db_fleet_board_post *row,
@@ -214,12 +258,17 @@ static const char *fb_inbox_why(const struct fb_inbox_page *p,
 {
     if (p->in->q.ref_set)
         return "thread";
-    if (strcmp(row->post.receipt, FLEET_BOARD_MAIL_RECEIPT) != 0)
+    if (fb_inbox_refs_reader(p, row))
         return "reply";
-    if (fb_inbox_mail_signer(p, row, author_role) &&
-        fb_inbox_mail_to(row, p->in->agent))
-        return "mail";
-    return fb_inbox_refs_reader(p, row) ? "reply" : NULL;
+
+    if (strcmp(row->post.receipt, FLEET_BOARD_MAIL_RECEIPT) == 0) {
+        if (fb_inbox_mail_signer(p, row, author_role) &&
+            fb_inbox_mail_to(row, p->in->agent))
+            return "mail";
+        return NULL;
+    }
+
+    return fb_inbox_mentions(row->post.text, p->in->agent) ? "mention" : NULL;
 }
 
 /* Cut to at most `max` bytes without splitting a UTF-8 sequence. */

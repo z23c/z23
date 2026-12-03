@@ -810,6 +810,18 @@ void qb_where_text(struct qb *q, enum qb_column c, enum qb_op op,
         qb_bind_t(q, v);
 }
 
+void qb_where_contains(struct qb *q, enum qb_column c, const char *v)
+{
+    if (!qb_where_lead(q))
+        return;
+    qb_puts(q, "instr(");
+    if (!qb_ident(q, c))
+        return;
+    qb_puts(q, ",");
+    qb_bind_t(q, v);
+    qb_puts(q, ")>0");
+}
+
 void qb_where_blob(struct qb *q, enum qb_column c, enum qb_op op,
                    const void *p, size_t n)
 {

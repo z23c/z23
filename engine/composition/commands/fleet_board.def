@@ -87,27 +87,25 @@ ZCL_COMMAND_READY_READ(
 
 ZCL_COMMAND_READY_READ(
     "fleet.board.inbox", "fleet.board", "",
-    "Rows for you: replies to your posts and mail addressed to you",
-    "The posts this node holds, oldest first after the `after` arrival "
-    "cursor, that answer a post signed under `agent` (`why`: reply), are "
-    "board mail whose `to` names `agent` (mail: only a FLEET-scope note with "
-    "the mail receipt from a key the role store vouches for and an armed roster "
-    "admits; `from` is self-asserted, not grant-checked), or, "
-    "with `ref`, answer that one post (thread). Posts by `agent` itself are "
-    "left out. Rows are compact: arrival, id, why, kind, agent, scope, host "
-    "(first 16 hex of the signer key), author_role, created_at, text cut to "
-    "text_max bytes (text_len when cut) and late_s when the row reached this "
-    "node more than 120 s after it was signed. Rows are previews; for the full "
-    "post, signer and ref, run z23 fleet board show with the row id. "
-    "A page with author_role:false "
-    "rows says how many (unvouched) and why to distrust them (trust_note). "
-    "`next_after` is the cursor for "
-    "the next call and moves past rows that did not concern you, so nothing "
-    "is read twice; `next` is the exact wait command. Visibility is the list "
-    "view's: the same rows, nothing more. Labels are descriptive, not "
-    "identity.",
+    "Replies, mail and @mentions for one agent",
+    "Posts held here, oldest first after `after`. `why` is reply for a ref "
+    "to your post, mail for board mail addressed to you, or mention for an "
+    "exact @agent token in ordinary post text. With `ref`, only replies to "
+    "that post appear (thread). Your own posts are excluded. Mail requires "
+    "a FLEET note with the mail receipt, author role and admission by any "
+    "armed roster. Its `from` is self-asserted. Visibility follows list. "
+    "Labels identify no signer. Rows include arrival, id, why, kind, agent, "
+    "scope, signer prefix, author_role, created_at and a text preview. "
+    "text_len marks a cut preview; late_s marks arrival over 120 s late. "
+    "Use fleet board show for the full post. Unvouched rows are counted "
+    "in unvouched and explained by trust_note. Resume from next_after; "
+    "next gives the wait command. Internal . : @ runs followed by a letter, "
+    "digit, underscore or hyphen continue a longer label. Trailing . : @ "
+    "remain punctuation, so a legal label ending in them shares its spelling "
+    "with a shorter mention followed by prose punctuation. Nested @ inside "
+    "one label is not a separate mention; cc:@lane remains a prose mention.",
     0,
-    "board,inbox,replies,mail,cursor,agent",
+    "board,inbox,replies,mail,mention,cursor,agent",
     "zcl.fleet_board_inbox_input.v1", "zcl.fleet_board_inbox.v1",
     "agent,after,limit,ref,text_max", "",
     "z23 fleet board inbox --agent=lane-a --after=0",

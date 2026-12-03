@@ -289,6 +289,142 @@ _test_next:;
     return failures;
 }
 
+static int qb_contains_text_cases(void)
+{
+    int failures = 0;
+    TEST("qb contains: literal values stay in binds, with exact SQL") {
+        const char *values[] = { QB_ATTACK_DROP, QB_ATTACK_TAUT, "%_\\" };
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+            struct qb q;
+            qb_select(&q, QB_T_auth_challenges);
+            qb_select_column(&q, QB_C_auth_challenges_address);
+            qb_where_contains(&q, QB_C_auth_challenges_address, values[i]);
+            ASSERT(qb_ok(&q));
+            ASSERT_STR_EQ(qb_sql(&q),
+                "SELECT address FROM auth_challenges WHERE instr(address,?)>0");
+            ASSERT_EQ(qb_bind_count(&q), 1);
+            ASSERT_EQ(qb_count_char(qb_sql(&q), '?'), 1);
+            ASSERT(q.binds[0].kind == QB_BIND_TEXT);
+            ASSERT_STR_EQ((const char *)q.binds[0].p, values[i]);
+        }
+        PASS();
+    }
+    TEST("qb contains: OR group preserves surrounding AND predicates") {
+        struct qb q;
+        qb_select(&q, QB_T_auth_challenges);
+        qb_select_column(&q, QB_C_auth_challenges_address);
+        qb_where_int(&q, QB_C_auth_challenges_consumed, QB_EQ, 0);
+        qb_group_begin(&q, QB_OR);
+        qb_where_contains(&q, QB_C_auth_challenges_address, "Agent");
+        qb_where_text(&q, QB_C_auth_challenges_nonce_hex, QB_EQ, "abc");
+        qb_group_end(&q);
+        qb_where_int(&q, QB_C_auth_challenges_expires_at, QB_GT, 100);
+        ASSERT(qb_ok(&q));
+        ASSERT_STR_EQ(qb_sql(&q),
+            "SELECT address FROM auth_challenges WHERE consumed=? AND "
+            "(instr(address,?)>0 OR nonce_hex=?) AND expires_at>?");
+        ASSERT_EQ(qb_bind_count(&q), 4);
+        ASSERT_EQ(q.binds[0].i, 0);
+        ASSERT_STR_EQ((const char *)q.binds[1].p, "Agent");
+        ASSERT_STR_EQ((const char *)q.binds[2].p, "abc");
+        ASSERT_EQ(q.binds[3].i, 100);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int qb_contains_rejection_cases(void)
+{
+    int failures = 0;
+    TEST("qb contains: invalid and foreign columns fail closed") {
+        struct node_db ndb;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        const enum qb_column columns[] = {
+            (enum qb_column)-1, (enum qb_column)999999, QB_C_peers_source
+        };
+        for (size_t i = 0; i < sizeof(columns) / sizeof(columns[0]); i++) {
+            struct qb q;
+            qb_select(&q, QB_T_auth_challenges);
+            qb_select_column(&q, QB_C_auth_challenges_address);
+            qb_where_contains(&q, columns[i], "Agent");
+            ASSERT(!qb_ok(&q));
+            ASSERT_STR_EQ(qb_sql(&q), "");
+            sqlite3_stmt *s = NULL;
+            ASSERT(!QB_PREPARE(&ndb, &q, s));
+            ASSERT(s == NULL);
+        }
+        node_db_close(&ndb);
+        PASS();
+    }
+    TEST("qb contains: predicate after tail fails closed") {
+        struct qb q;
+        qb_select(&q, QB_T_auth_challenges);
+        qb_select_column(&q, QB_C_auth_challenges_address);
+        qb_limit(&q, 1);
+        qb_where_contains(&q, QB_C_auth_challenges_address, "Agent");
+        ASSERT(!qb_ok(&q));
+        ASSERT_STR_EQ(qb_sql(&q), "");
+        ASSERT(strstr(qb_error(&q), "tail") != NULL);
+        PASS();
+    }
+    TEST("qb contains: bind overflow fails closed") {
+        struct qb q;
+        qb_select(&q, QB_T_auth_challenges);
+        qb_select_column(&q, QB_C_auth_challenges_address);
+        for (size_t i = 0; i < QB_MAX_BINDS; i++)
+            qb_where_text(&q, QB_C_auth_challenges_address, QB_EQ, "x");
+        ASSERT(qb_ok(&q));
+        ASSERT_EQ(qb_bind_count(&q), QB_MAX_BINDS);
+        qb_where_contains(&q, QB_C_auth_challenges_address, "Agent");
+        ASSERT(!qb_ok(&q));
+        ASSERT_STR_EQ(qb_sql(&q), "");
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
+static int qb_contains_live_cases(void)
+{
+    int failures = 0;
+    TEST("qb contains LIVE: injections and wildcard characters are literal") {
+        struct node_db ndb;
+        ASSERT(node_db_open(&ndb, ":memory:"));
+        struct db_auth_challenge c = {0};
+        snprintf(c.nonce_hex, sizeof(c.nonce_hex), "%s", "cafe");
+        snprintf(c.address, sizeof(c.address), "prefix %s %s %%_\\ Agent suffix",
+                 QB_ATTACK_DROP, QB_ATTACK_TAUT);
+        c.issued_at = 1000;
+        c.expires_at = 2000;
+        ASSERT(db_auth_challenge_save(&ndb, &c));
+        const char *needles[] = {
+            QB_ATTACK_DROP, QB_ATTACK_TAUT, "%_\\", "Agent", "agent",
+            "%missing", "_missing", "\\missing"
+        };
+        for (size_t i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+            struct qb q;
+            qb_select(&q, QB_T_auth_challenges);
+            qb_select_column(&q, QB_C_auth_challenges_address);
+            qb_where_contains(&q, QB_C_auth_challenges_address, needles[i]);
+            sqlite3_stmt *s = NULL;
+            ASSERT(QB_PREPARE(&ndb, &q, s));
+            int step = sqlite3_step(s);
+            ASSERT_EQ(step, i < 4 ? SQLITE_ROW : SQLITE_DONE);
+            if (step == SQLITE_ROW) {
+                ASSERT_STR_EQ((const char *)sqlite3_column_text(s, 0), c.address);
+                ASSERT_EQ(sqlite3_step(s), SQLITE_DONE);
+            }
+            sqlite3_finalize(s);
+        }
+        ASSERT_EQ(db_auth_challenge_pending_count(&ndb), 1);
+        node_db_close(&ndb);
+        PASS();
+    }
+_test_next:;
+    return failures;
+}
+
 int test_activerecord_query_builder(void);
 int test_activerecord_query_builder(void)
 {
@@ -298,6 +434,9 @@ int test_activerecord_query_builder(void)
     failures += qb_join_bound_cases();
     failures += qb_join_self_cases();
     failures += qb_join_capacity_cases();
+    failures += qb_contains_text_cases();
+    failures += qb_contains_rejection_cases();
+    failures += qb_contains_live_cases();
 
     /* ── 1. Emitted text is exactly what the builder chose ─────────── */
 
