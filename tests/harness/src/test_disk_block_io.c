@@ -3,6 +3,7 @@
 
 #include "test/test_core.h"
 #include "storage/disk_block_io.h"
+#include "platform/temp_directory.h"
 #include "services/research_block_size.h"
 #include "services/reducer_ingest_service.h"
 #include "primitives/transaction_v6_decode.h"
@@ -1569,6 +1570,161 @@ static int test_research_v6_disk(enum chain_research_profile profile, const char
     return ok ? 0 : 1;
 }
 
+/* S290 fixtures live outside the checkout; each component is below NAME_MAX. */
+static bool s290_long_directory(char path[4096])
+{
+    if (!platform_temp_directory_create("s290-long-", path, 4096)) return false;
+    if (strlen(path) >= 4096 - 6 * 91) return false;
+    for (int i = 0; i < 6; i++) {
+        size_t used = strlen(path);
+        path[used++] = '/';
+        memset(path + used, 'a' + i, 90);
+        path[used + 90] = '\0';
+        if (mkdir(path, 0755) != 0) return false;
+    }
+    return true;
+}
+
+static void s290_remove_directory(char *path)
+{
+    char *component;
+    for (int i = 0; i < 7; i++) {
+        TEST_DISCARD(rmdir(path));
+        component = strrchr(path, '/');
+        if (!component) return;
+        *component = '\0';
+    }
+}
+
+static bool s290_long_roundtrip(const char *dir, char path[4096])
+{
+    struct disk_block_pos first, second, third;
+    disk_block_pos_init(&first); disk_block_pos_init(&second); disk_block_pos_init(&third);
+    if (!write_test_block(dir, &first, 901)) return false;
+    disk_block_io_set_deferred_sync(true);
+    bool ok = write_test_block(dir, &second, 902) && write_test_block(dir, &third, 903);
+    disk_block_io_set_deferred_sync(false);
+    if (!disk_block_io_sync_pending()) ok = false;
+    if (!get_block_pos_filename(path, 4096, dir, &first, "blk")) return false;
+    if (!ok || second.nPos <= first.nPos || third.nPos <= second.nPos) return false;
+    struct block decoded;
+    disk_block_io_read_fd_cache_enter();
+    ok = read_block_from_disk_pread(&decoded, &first, dir);
+    if (ok) ok = decoded.header.nTime == 901;
+    block_free(&decoded);
+    disk_block_io_read_fd_cache_exit();
+    unsigned char magic[4];
+    return ok && disk_block_pread(dir, &(struct disk_block_pos){.nFile=0, .nPos=0},
+        "blk", magic, sizeof magic) == 4 && !memcmp(magic, TEST_MSG_START, 4);
+}
+
+static int test_s290_long_paths(void)
+{
+    char dir[4096] = {0}, path[4096] = {0};
+    bool made = s290_long_directory(dir);
+    bool ok = made && strlen(dir) > 500 && s290_long_roundtrip(dir, path);
+    disk_block_io_close_cache();
+    if (path[0]) TEST_DISCARD(unlink(path));
+    if (made) {
+        snprintf(path, sizeof path, "%s/blocks", dir);
+        TEST_DISCARD(rmdir(path));
+        s290_remove_directory(dir);
+    }
+    if (!ok) fprintf(stderr, "FAIL: S290 long datadir append/read/sync\n");
+    return ok ? 0 : 1;
+}
+
+static int test_s290_path_refusal(void)
+{
+    char dir[4200], path[4096];
+    memset(dir, 'x', sizeof dir - 1); dir[sizeof dir - 1] = '\0';
+    struct disk_block_pos pos = {.nFile=0, .nPos=0};
+    bool ok = !get_block_pos_filename(path, sizeof path, dir, &pos, "blk") && !path[0];
+    FILE *f = open_block_file(dir, &pos, false);
+    if (f) { fclose(f); ok = false; }
+    disk_block_pos_init(&pos);
+    if (write_test_block(dir, &pos, 904)) ok = false;
+    if (pos.nFile != -1) ok = false;
+    char small[8];
+    if (get_block_pos_filename(small, sizeof small, "/fixture", &pos, "blk") || small[0]) ok = false;
+    if (!ok) fprintf(stderr, "FAIL: S290 path overflow refusal\n");
+    return ok ? 0 : 1;
+}
+
+static void s290_cleanup_files(const char *dir)
+{
+    char path[4096];
+    for (int i = 0; i < 2; i++) {
+        struct disk_block_pos pos = {.nFile=i, .nPos=0};
+        if (get_block_pos_filename(path, sizeof path, dir, &pos, "blk"))
+            TEST_DISCARD(unlink(path));
+    }
+    snprintf(path, sizeof path, "%s/blocks", dir);
+    TEST_DISCARD(rmdir(path));
+    TEST_DISCARD(rmdir(dir));
+}
+
+#if !defined(_WIN32)
+static int test_s290_rotation_wrap(void)
+{
+    char dir[512], path[4096];
+    if (!platform_temp_directory_create("s290-rotation-", dir, sizeof dir)) return 1;
+    struct disk_block_pos pos = {.nFile=0, .nPos=0};
+    get_block_pos_filename(path, sizeof path, dir, &pos, "blk");
+    FILE *f = open_block_file(dir, &pos, false);
+    bool ok = f != NULL;
+    if (f) {
+        ok = fseeko(f, (off_t)UINT32_MAX - 17, SEEK_SET) == 0 && fputc(0, f) != EOF;
+        if (fclose(f)) ok = false;
+    }
+    disk_block_pos_init(&pos);
+    if (ok) ok = write_test_block(dir, &pos, 905);
+    ok = ok && pos.nFile == 1 && pos.nPos == 8;
+    s290_cleanup_files(dir);
+    if (!ok) fprintf(stderr, "FAIL: S290 rotation near UINT32_MAX\n");
+    return ok ? 0 : 1;
+}
+#endif
+
+static bool s290_pinned_failure_preserves_suffix(const char *dir,
+    const char *path, const struct disk_block_pos *tail)
+{
+    struct stat before = {0}, after = {0};
+    if (stat(path, &before)) return false;
+    struct disk_block_pos pinned = {.nFile=0, .nPos=0};
+    disk_block_io_test_set_partial_write(true);
+    bool refused = !write_test_block(dir, &pinned, 906);
+    disk_block_io_test_set_partial_write(false);
+    if (!refused || stat(path, &after) || before.st_size != after.st_size) return false;
+    struct block decoded;
+    bool ok = read_block_from_disk_pread(&decoded, tail, dir);
+    if (ok) ok = decoded.header.nTime == 908;
+    block_free(&decoded);
+    return ok;
+}
+
+static int test_s290_torn_tail(void)
+{
+    char dir[512], path[4096];
+    if (!platform_temp_directory_create("s290-tail-", dir, sizeof dir)) return 1;
+    struct disk_block_pos pos; disk_block_pos_init(&pos);
+    bool ok = write_test_block(dir, &pos, 906);
+    get_block_pos_filename(path, sizeof path, dir, &pos, "blk");
+    struct stat before = {0}, after = {0};
+    if (stat(path, &before)) ok = false;
+    disk_block_pos_init(&pos);
+    disk_block_io_test_set_partial_write(true);
+    bool refused = !write_test_block(dir, &pos, 907);
+    disk_block_io_test_set_partial_write(false);
+    ok = ok && refused && stat(path, &after) == 0 && after.st_size == before.st_size;
+    disk_block_pos_init(&pos);
+    if (ok) ok = write_test_block(dir, &pos, 908) && pos.nPos == (uint32_t)before.st_size + 8;
+    if (ok) ok = s290_pinned_failure_preserves_suffix(dir, path, &pos);
+    s290_cleanup_files(dir);
+    if (!ok) fprintf(stderr, "FAIL: S290 failed frame tail rollback\n");
+    return ok ? 0 : 1;
+}
+
 int test_disk_block_io(void)
 {
     printf("\n=== disk_block_io (pread thread safety) ===\n");
@@ -1578,6 +1734,12 @@ int test_disk_block_io(void)
         "tests/fixtures/ironwood/private-release-2-withdrawal.v6", 9200);
     if (research_failures) return research_failures;
     int failures = 0;
+    failures += test_s290_long_paths();
+    failures += test_s290_path_refusal();
+    failures += test_s290_torn_tail();
+#if !defined(_WIN32)
+    failures += test_s290_rotation_wrap();
+#endif
     failures += test_open_missing_file();
 #if !defined(_WIN32)
     failures += test_open_error_preserves_frames(EIO);

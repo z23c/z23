@@ -12,7 +12,8 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-void get_block_pos_filename(char *buf, size_t buflen,
+/* Refuses truncation and clears a nonempty output buffer on failure. */
+bool get_block_pos_filename(char *buf, size_t buflen,
                             const char *datadir,
                             const struct disk_block_pos *pos,
                             const char *prefix);
@@ -196,6 +197,8 @@ void disk_block_io_quiesce_have_data_hook(void);
 #if defined(ZCL_TESTING)
 /* Test-only, thread-local failure injection before the CRT open. */
 void disk_block_io_test_set_open_error(int (*hook)(const char *, const char *));
+/* Fail after writing a partial frame body, before the durability step. */
+void disk_block_io_test_set_partial_write(bool enabled);
 /* Invoke the real completion hook once, exactly as storage does. Tests only;
  * production callers use the internal fire site. */
 void disk_block_io_test_fire_have_data_hook(void);

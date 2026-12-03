@@ -74,6 +74,11 @@ static FILE *block_fopen_wide(const char *path, const char *mode)
 
 #if defined(ZCL_TESTING)
 static _Thread_local int (*g_test_open_error)(const char *, const char *);
+static _Thread_local bool g_test_partial_write;
+void disk_block_io_test_set_partial_write(bool enabled)
+{
+    g_test_partial_write = enabled;
+}
 void disk_block_io_test_set_open_error(int (*hook)(const char *, const char *))
 {
     g_test_open_error = hook;
@@ -185,16 +190,9 @@ void disk_block_io_test_fire_have_data_hook(void)
  * behavior. Long-lived readers must own their datadir bytes. */
 static struct log_throttle g_datadir_invalid_throttle = LOG_THROTTLE_INIT;
 
-void get_block_pos_filename(char *buf, size_t buflen,
-                            const char *datadir,
-                            const struct disk_block_pos *pos,
-                            const char *prefix)
+static void log_invalid_block_datadir(const struct disk_block_pos *pos,
+                                      const char *prefix)
 {
-    if (!datadir || !datadir[0]) {
-        /* Fail closed: an empty path opens/stats/unlinks nowhere, so every
-         * caller's existing refusal fires instead of touching a wrong file. */
-        if (buflen)
-            buf[0] = '\0';
         uint64_t reps = 0;
         if (log_throttle_should_emit(&g_datadir_invalid_throttle, 0u,
                                      platform_time_wall_unix(), 60, &reps))
@@ -204,17 +202,41 @@ void get_block_pos_filename(char *buf, size_t buflen,
                       "(%llu suppressed repeats)",
                       pos ? pos->nFile : -1, prefix ? prefix : "(nil)",
                       (unsigned long long)reps);
-        return;
+}
+
+bool get_block_pos_filename(char *buf, size_t buflen,
+                            const char *datadir,
+                            const struct disk_block_pos *pos,
+                            const char *prefix)
+{
+    if (!buf || !buflen) return false;
+    buf[0] = '\0';
+    if (!datadir || !datadir[0]) {
+        log_invalid_block_datadir(pos, prefix);
+        return false;
     }
-    if (pos->nFile == 255)
-        snprintf(buf, buflen, "%s/blocks/%s_sync.dat", datadir, prefix);
-    else
-        snprintf(buf, buflen, "%s/blocks/%s%05d.dat", datadir, prefix, pos->nFile);
+    if (!pos || !prefix) return false;
+    int n = pos->nFile == 255
+        ? snprintf(buf, buflen, "%s/blocks/%s_sync.dat", datadir, prefix)
+        : snprintf(buf, buflen, "%s/blocks/%s%05d.dat", datadir, prefix, pos->nFile);
+    if (n < 0 || (size_t)n >= buflen) {
+        buf[0] = '\0';
+        return false;
+    }
+    return true;
 }
 
 static bool ensure_directory(const char *path)
 {
     return platform_directory_ensure(path, 0755);
+}
+
+static bool ensure_blocks_directory(const char *datadir)
+{
+    if (!datadir || !datadir[0]) return false;
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/blocks", datadir);
+    return n >= 0 && (size_t)n < sizeof(path) && ensure_directory(path);
 }
 
 /* A hardlinked blk file may have a live foreign appender. Warn once per file;
@@ -233,7 +255,7 @@ static uint8_t g_hardlink_warned[10000 / 8 + 1];
 static bool g_append_hint_valid;
 static int g_append_hint_file = -1;
 static unsigned int g_append_hint_size;
-static char g_append_hint_datadir[512];
+static char g_append_hint_datadir[4096];
 
 static void append_hint_invalidate(void)
 {
@@ -250,12 +272,13 @@ static bool append_hint_try(struct disk_block_pos *pos, uint32_t block_size,
         strcmp(g_append_hint_datadir, datadir) != 0)
         return false;
 
-    char path[512];
+    char path[4096];
     struct disk_block_pos probe = {
         .nFile = g_append_hint_file,
         .nPos = 0
     };
-    get_block_pos_filename(path, sizeof(path), datadir, &probe, "blk");
+    if (!get_block_pos_filename(path, sizeof(path), datadir, &probe, "blk"))
+        return false;
     struct platform_file_metadata metadata = {0};
     if (platform_file_metadata_read(path, &metadata) !=
             PLATFORM_FILE_METADATA_OK ||
@@ -299,29 +322,14 @@ static void hardlink_warn_once(int file_idx, const char *path,
             path, nlink);
 }
 
-static bool choose_append_block_pos(struct disk_block_pos *pos,
-                                    uint32_t block_size,
-                                    const char *datadir,
-                                    bool allow_hint)
+static bool scan_append_tail(const char *datadir, int *last_file,
+                              unsigned int *last_size, bool *last_shared)
 {
-    if (!pos || !datadir)
-        return false;
-
-    char blocks_dir[4096];
-    snprintf(blocks_dir, sizeof(blocks_dir), "%s/blocks", datadir);
-    if (!ensure_directory(blocks_dir))
-        return false;
-
-    if (allow_hint && append_hint_try(pos, block_size, datadir))
-        return true;
-
-    int last_file = 0;
-    unsigned int last_size = 0;
-    bool last_shared = false;
     for (int i = 0; i <= 9999; i++) {
-        char path[512];
+        char path[4096];
         struct disk_block_pos probe = { .nFile = i, .nPos = 0 };
-        get_block_pos_filename(path, sizeof(path), datadir, &probe, "blk");
+        if (!get_block_pos_filename(path, sizeof(path), datadir, &probe, "blk"))
+            return false;
         struct platform_file_metadata metadata = {0};
         enum platform_file_metadata_result metadata_result =
             platform_file_metadata_read(path, &metadata);
@@ -330,14 +338,29 @@ static bool choose_append_block_pos(struct disk_block_pos *pos,
         if (metadata_result != PLATFORM_FILE_METADATA_OK ||
             metadata.size > UINT32_MAX)
             return false;
-        last_shared = metadata.links > 1;
-        if (last_shared)
+        *last_shared = metadata.links > 1;
+        if (*last_shared)
             hardlink_warn_once(i, path, (unsigned long)metadata.links);
-        last_file = i;
-        last_size = (unsigned int)metadata.size;
+        *last_file = i;
+        *last_size = (unsigned int)metadata.size;
     }
+    return true;
+}
 
-    if (last_shared || last_size + block_size + 8u > 0x8000000u) {
+static bool choose_append_block_pos(struct disk_block_pos *pos,
+                                    uint32_t block_size,
+                                    const char *datadir,
+                                    bool allow_hint)
+{
+    if (!pos || !datadir) return false;
+    if (!ensure_blocks_directory(datadir)) return false;
+    if (allow_hint && append_hint_try(pos, block_size, datadir)) return true;
+    int last_file = 0;
+    unsigned int last_size = 0;
+    bool last_shared = false;
+    if (!scan_append_tail(datadir, &last_file, &last_size, &last_shared)) return false;
+
+    if (last_shared || (uint64_t)last_size + (uint64_t)block_size + 8u > 0x8000000u) {
         last_file++;
         last_size = 0;
     }
@@ -369,7 +392,7 @@ static char  g_cached_prefix[8] = {0};
  * inline sync rather than dropping a file on the floor. */
 #define DEFERRED_MAX_FILES 64
 static bool g_deferred_sync = false;
-static char g_pending_paths[DEFERRED_MAX_FILES][512];
+static char g_pending_paths[DEFERRED_MAX_FILES][4096];
 static int  g_pending_count = 0;
 
 /* Add `path` to the pending set (dedup). Caller holds g_file_cache_mutex.
@@ -541,9 +564,10 @@ FILE *open_disk_file(const char *datadir,
     if (pos->nFile < 0)
         return NULL;
 
-    char blocks_dir[4096];
-    snprintf(blocks_dir, sizeof(blocks_dir), "%s/blocks", datadir);
-    ensure_directory(blocks_dir);
+    char path[4096];
+    if (!get_block_pos_filename(path, sizeof(path), datadir, pos, prefix) ||
+        !ensure_blocks_directory(datadir))
+        return NULL;
 
     /* Try the read-only cache: same file number and prefix → reuse handle */
     if (read_only) {
@@ -556,9 +580,6 @@ FILE *open_disk_file(const char *datadir,
      * stale stdio buffers after the write handle modifies the file. */
     if (!read_only)
         drop_cached_handle_for_write(pos, prefix);
-
-    char path[4096];
-    get_block_pos_filename(path, sizeof(path), datadir, pos, prefix);
 
     FILE *file = open_block_file_at_path(path, read_only);
     if (!file) {
@@ -608,11 +629,10 @@ static bool opened_blk_file_is_safe(FILE *file, const char *datadir,
     /* UCRT's stat/fstat reports st_nlink=1 for an NTFS hard link.  Ask the
      * UTF-8 -> CreateFileW metadata seam for the real handle-backed link
      * count; ordinary POSIX hosts retain fstat's race-free answer. */
-    char opened_path[512];
+    char opened_path[4096];
     struct platform_file_metadata opened_metadata = {0};
-    get_block_pos_filename(opened_path, sizeof(opened_path), datadir, pos,
-                           "blk");
     opened_safe = opened_safe &&
+        get_block_pos_filename(opened_path, sizeof(opened_path), datadir, pos, "blk") &&
         platform_file_metadata_read(opened_path, &opened_metadata) ==
             PLATFORM_FILE_METADATA_OK;
     *links_out = (unsigned long)opened_metadata.links;
@@ -657,6 +677,14 @@ static enum block_write_result write_block_frame(FILE *file,
         return BLOCK_WRITE_DATA_POS_RANGE;
     }
 
+#if defined(ZCL_TESTING)
+    if (g_test_partial_write) {
+        size_t partial = s->size / 2;
+        if (fwrite(s->data, 1, partial, file) != partial) // disk-io-lock: held (internal)
+            return BLOCK_WRITE_DATA_FAILED;
+        return BLOCK_WRITE_DATA_FAILED;
+    }
+#endif
     if (fwrite(s->data, 1, s->size, file) != s->size) // disk-io-lock: held (internal)
         return BLOCK_WRITE_DATA_FAILED;
 
@@ -690,8 +718,9 @@ static enum block_sync_result flush_and_sync_block_file(FILE *file,
         return BLOCK_SYNC_FFLUSH_FAILED;
     bool sync_now = true;
     if (g_deferred_sync) {
-        char wpath[512];
-        get_block_pos_filename(wpath, sizeof(wpath), datadir, pos, "blk");
+        char wpath[4096];
+        if (!get_block_pos_filename(wpath, sizeof(wpath), datadir, pos, "blk"))
+            return BLOCK_SYNC_DATASYNC_FAILED;
         if (deferred_record_pending_locked(wpath))
             sync_now = false; /* synced later at the drain-batch boundary */
     }
@@ -716,6 +745,32 @@ static void finish_block_write(struct disk_block_pos *pos, long data_pos,
     fclose(file);
     pthread_mutex_unlock(&g_file_cache_mutex);
     stream_free(s);
+}
+
+/* Flush before truncation so fclose cannot later re-emit buffered tail bytes.
+ * A failed rollback is reported: storage failure can prevent even recovery. */
+static void rollback_block_tail(FILE *file, long start, int64_t original_size)
+{
+    append_hint_invalidate();
+    int fd = dup(fileno(file));
+    (void)fflush(file);
+    (void)fclose(file); /* no buffered bytes can be emitted after truncation */
+    if (fd < 0) {
+        LOG_ERROR("disk_block_io", "write_block: rollback descriptor duplication failed");
+        return;
+    }
+    /* Explicit pinned writes can replace existing bytes. Never destroy their
+     * valid suffix; rollback can only undo a write that began at EOF. */
+    if (start >= 0 && (int64_t)start == original_size) {
+#if defined(_WIN32)
+        int error = _chsize_s(fd, (int64_t)start);
+#else
+        int error = ftruncate(fd, (off_t)start);
+#endif
+        if (error != 0 || platform_data_sync(fd) != 0)
+            LOG_ERROR("disk_block_io", "write_block: tail rollback failed at %ld", start);
+    }
+    close(fd);
 }
 
 static bool write_block_stream(struct byte_stream *s, struct disk_block_pos *pos,
@@ -753,51 +808,32 @@ static bool write_block_stream(struct byte_stream *s, struct disk_block_pos *pos
                  opened_links);
     }
 
+    long start = ftell(file);
     long data_pos = 0;
     enum block_write_result write_result =
+        start < 0 ? BLOCK_WRITE_FTELL_FAILED :
         write_block_frame(file, message_start, nSize, s, &data_pos);
-    if (write_result == BLOCK_WRITE_FTELL_FAILED) {
-        fclose(file);
+    if (write_result != BLOCK_WRITE_OK) {
+        rollback_block_tail(file, start, (int64_t)opened.st_size);
         pthread_mutex_unlock(&g_file_cache_mutex);
         stream_free(s);
-        LOG_FAIL("disk_block_io", "write_block: ftell failed");
-    }
-
-    if (write_result == BLOCK_WRITE_HEADER_FAILED) {
-        fclose(file);
-        pthread_mutex_unlock(&g_file_cache_mutex);
-        stream_free(s);
-        LOG_FAIL("disk_block_io", "write_block: fwrite header failed for file=%d", pos->nFile);
-    }
-
-    if (write_result == BLOCK_WRITE_DATA_POS_RANGE) {
-        fclose(file);
-        pthread_mutex_unlock(&g_file_cache_mutex);
-        stream_free(s);
-        LOG_FAIL("disk_block_io", "write_block: data position out of range (pos=%ld)", data_pos);
-    }
-
-    if (write_result == BLOCK_WRITE_DATA_FAILED) {
-        fclose(file);
-        pthread_mutex_unlock(&g_file_cache_mutex);
-        stream_free(s);
-        LOG_FAIL("disk_block_io", "write_block: fwrite block data failed (size=%u)", nSize);
+        LOG_FAIL("disk_block_io", "write_block: frame failed step=%d file=%d", write_result, pos->nFile);
     }
 
     enum block_sync_result sync_result =
         flush_and_sync_block_file(file, datadir, pos);
     if (sync_result == BLOCK_SYNC_FFLUSH_FAILED) {
+        rollback_block_tail(file, start, (int64_t)opened.st_size);
         fprintf(stderr, "write_block_to_disk: fflush failed: %s\n",
                 strerror(errno));
-        fclose(file);
         pthread_mutex_unlock(&g_file_cache_mutex);
         stream_free(s);
         return false;
     }
     if (sync_result == BLOCK_SYNC_DATASYNC_FAILED) {
+        rollback_block_tail(file, start, (int64_t)opened.st_size);
         fprintf(stderr, "write_block_to_disk: fdatasync failed: %s\n",
                 strerror(errno));
-        fclose(file);
         pthread_mutex_unlock(&g_file_cache_mutex);
         stream_free(s);
         return false;
@@ -881,8 +917,9 @@ void disk_block_io_advise_range(const char *datadir, int nFile,
     if (!datadir || !datadir[0] || nFile < 0 || length <= 0)
         return;
     struct disk_block_pos pos = { .nFile = nFile, .nPos = 0 };
-    char path[512];
-    get_block_pos_filename(path, sizeof(path), datadir, &pos, prefix);
+    char path[4096];
+    if (!get_block_pos_filename(path, sizeof(path), datadir, &pos, prefix))
+        return;
     int fd = block_open(path, O_RDONLY);
     if (fd < 0)
         return;
@@ -899,8 +936,9 @@ ssize_t disk_block_pread(const char *datadir, const struct disk_block_pos *pos,
         LOG_ERR("disk_block_io", "pread: invalid arguments (datadir=%p pos=%p buf=%p)",
                 (const void *)datadir, (const void *)pos, (const void *)buf);
 
-    char path[512];
-    get_block_pos_filename(path, sizeof(path), datadir, pos, prefix);
+    char path[4096];
+    if (!get_block_pos_filename(path, sizeof(path), datadir, pos, prefix))
+        return -1;
 
     int fd = block_open(path, O_RDONLY);
     if (fd < 0) {
@@ -940,7 +978,7 @@ ssize_t disk_block_pread(const char *datadir, const struct disk_block_pos *pos,
  * reused path can never be read through a stale fd. */
 struct read_fd_cache {
     int  fd;
-    char path[512];
+    char path[4096];
 };
 static pthread_key_t  g_read_fd_key;
 static pthread_once_t g_read_fd_once = PTHREAD_ONCE_INIT;
@@ -1032,25 +1070,19 @@ bool read_block_from_disk_pread(struct block *b,
     return read_block_from_disk_pread_profiled(b, pos, datadir, NULL, NULL);
 }
 
-bool read_block_from_disk_pread_profiled(struct block *b,
-                                         const struct disk_block_pos *pos,
-                                         const char *datadir,
-                                         uint64_t *read_us_out,
-                                         uint64_t *parse_us_out)
+static int open_block_pread_fd(const char *datadir,
+                               const struct disk_block_pos *pos, bool *fd_cached)
 {
-    int64_t read_started = platform_time_monotonic_us();
-    block_init(b);
-
     if (!datadir || !pos || pos->nFile < 0)
-        LOG_FAIL("disk_block_io",
+        LOG_ERR("disk_block_io",
                  "read_block_pread: invalid arguments (datadir=%p pos=%p)",
                  (const void *)datadir, (const void *)pos);
 
-    char path[512];
-    get_block_pos_filename(path, sizeof(path), datadir, pos, "blk");
+    char path[4096];
+    if (!get_block_pos_filename(path, sizeof(path), datadir, pos, "blk"))
+        return -1;
 
-    bool fd_cached = false;
-    int fd = read_fd_cache_get(path, &fd_cached);
+    int fd = read_fd_cache_get(path, fd_cached);
     if (fd < 0) {
         /* Throttled: a blocks-less bundle would otherwise emit this per block
          * (~3.1M lines). Still logs context (the path) on the throttled emit. */
@@ -1061,8 +1093,21 @@ bool read_block_from_disk_pread_profiled(struct block *b,
             fprintf(stderr, "[disk_block_io] read_block_pread: cannot open %s "
                     "(%llu suppressed repeats since last log)\n",
                     path, (unsigned long long)reps);
-        return false;
     }
+    return fd;
+}
+
+bool read_block_from_disk_pread_profiled(struct block *b,
+                                         const struct disk_block_pos *pos,
+                                         const char *datadir,
+                                         uint64_t *read_us_out,
+                                         uint64_t *parse_us_out)
+{
+    int64_t read_started = platform_time_monotonic_us();
+    block_init(b);
+    bool fd_cached = false;
+    int fd = open_block_pread_fd(datadir, pos, &fd_cached);
+    if (fd < 0) return false;
 
     uint32_t payload_pos = pos->nPos;
     size_t bufsize = 2000000u;
