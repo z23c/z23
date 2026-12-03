@@ -51,9 +51,19 @@ static bool zao_name(const char *s)
            zao_name_half(slash + 1, len - head - 1u);
 }
 
+static bool zao_terminated(const struct zcl_app_offer *o)
+{
+    return memchr(o->name, 0, sizeof o->name) &&
+           memchr(o->root, 0, sizeof o->root) &&
+           memchr(o->publisher, 0, sizeof o->publisher) &&
+           memchr(o->carrier, 0, sizeof o->carrier) &&
+           memchr(o->sha256, 0, sizeof o->sha256) &&
+           memchr(o->onion, 0, sizeof o->onion);
+}
+
 bool zcl_app_offer_valid(const struct zcl_app_offer *o)
 {
-    return o && zao_name(o->name) && vcs_app_offer_hex_valid(o->root, 32) &&
+    return o && zao_terminated(o) && zao_name(o->name) && vcs_app_offer_hex_valid(o->root, 32) &&
            vcs_app_offer_hex_valid(o->publisher, 33) && vcs_app_offer_hex_valid(o->carrier, 32) &&
            vcs_app_offer_hex_valid(o->sha256, 32) && o->size >= 1 &&
            o->size <= (int64_t)ZCL_APP_OFFER_SIZE_MAX &&

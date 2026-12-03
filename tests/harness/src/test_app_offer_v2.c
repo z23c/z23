@@ -203,10 +203,35 @@ static int aoff2_bounds_tests(void)
     return 0;
 }
 
+static int aoff2_legacy_bounds_tests(void)
+{
+    struct zcl_app_offer good;
+    AOFF2_CHECK(zcl_app_offer_parse(AOFF2_OLD, sizeof(AOFF2_OLD) - 1, &good));
+    struct { size_t offset, size; } fields[] = {
+#define AOFF2_FIELD(f) {offsetof(struct zcl_app_offer, f), sizeof(good.f)}
+        AOFF2_FIELD(name), AOFF2_FIELD(root), AOFF2_FIELD(publisher),
+        AOFF2_FIELD(carrier), AOFF2_FIELD(sha256),
+        /* Poison trailing padding too so ASan detects a scan past onion. */
+        {offsetof(struct zcl_app_offer, onion),
+         sizeof(good) - offsetof(struct zcl_app_offer, onion)}
+#undef AOFF2_FIELD
+    };
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        struct zcl_app_offer bad = good;
+        memset((unsigned char *)&bad + fields[i].offset, 'a', fields[i].size);
+        char wire[ZCL_APP_OFFER_TEXT_MAX + 1u];
+        AOFF2_CHECK(!zcl_app_offer_valid(&bad));
+        AOFF2_CHECK(!zcl_app_offer_format(&bad, wire, sizeof(wire)));
+        AOFF2_CHECK(wire[0] == 0);
+    }
+    return 0;
+}
+
 int test_app_offer_v2(void);
 int test_app_offer_v2(void)
 {
     return aoff2_legacy_tests() + aoff2_round_trip_tests()
          + aoff2_bad_wire_tests() + aoff2_endpoint_tests()
-         + aoff2_mutation_tests() + aoff2_bounds_tests();
+         + aoff2_mutation_tests() + aoff2_bounds_tests()
+         + aoff2_legacy_bounds_tests();
 }

@@ -139,6 +139,59 @@ static int hsw_wait_shutdown_case(void)
     return 0;
 }
 
+static int hsw_wait_limit_case(void)
+{
+    struct hsw_wait_table t = {0};
+    struct hsw_wait_id id, retired[ZCL_HTTP_WAIT_SLOTS];
+    HSW_WAIT_CHECK(hsw_wait_admit(&t, "limit", INT64_MAX - 2, 5000, &id) == HSW_WAIT_OK);
+    HSW_WAIT_CHECK(hsw_wait_poll_ms(&t, INT64_MAX - 2) == 2);
+    HSW_WAIT_CHECK(hsw_wait_expire(&t, INT64_MAX - 1, retired) == 0);
+    HSW_WAIT_CHECK(hsw_wait_expire(&t, INT64_MAX, retired) == 1);
+    HSW_WAIT_CHECK(hsw_wait_admit(&t, "zero", 0, 0, &id) == HSW_WAIT_OK);
+    HSW_WAIT_CHECK(!hsw_wait_claim(&t, 0, &id));
+    HSW_WAIT_CHECK(hsw_wait_poll_ms(&t, 0) == 0);
+    HSW_WAIT_CHECK(hsw_wait_expire(&t, 0, retired) == 1);
+    return 0;
+}
+
+static bool hsw_wait_pair_open(platform_socket_t pair[2])
+{
+    if (!platform_socket_runtime_init() || !platform_socket_pair(pair)) return false;
+    if (platform_socket_set_nonblocking(pair[0], true) &&
+        platform_socket_set_nonblocking(pair[1], true)) return true;
+    platform_socket_close(pair[0]);
+    platform_socket_close(pair[1]);
+    return false;
+}
+
+static int hsw_wait_socket_case(void)
+{
+    platform_socket_t pair[2];
+    HSW_WAIT_CHECK(hsw_wait_pair_open(pair));
+    bool empty = hsw_wait_consume(pair[1]);
+    bool sent = hsw_wait_notify(pair[0]);
+    platform_socket_pollfd p = {.fd = pair[1], .events = PLATFORM_SOCKET_POLL_READ};
+    int ready = platform_socket_poll(&p, 1, 1000);
+    bool consumed = hsw_wait_consume(pair[1]);
+    int quiet = platform_socket_poll(&p, 1, 0);
+    bool drained = hsw_wait_consume(pair[1]);
+    platform_socket_close(pair[1]);
+    /* Windows uses loopback TCP: local shutdown avoids racing peer FIN. */
+    bool shut = platform_socket_shutdown_both(pair[0]) == 0;
+    /* A broken wakeup channel must report failure without raising SIGPIPE. */
+    bool closed = hsw_wait_notify(pair[0]);
+    platform_socket_close(pair[0]);
+    HSW_WAIT_CHECK(empty);
+    HSW_WAIT_CHECK(sent);
+    HSW_WAIT_CHECK(ready == 1);
+    HSW_WAIT_CHECK(consumed);
+    HSW_WAIT_CHECK(quiet == 0);
+    HSW_WAIT_CHECK(drained);
+    HSW_WAIT_CHECK(shut);
+    HSW_WAIT_CHECK(!closed);
+    return 0;
+}
+
 int test_httpserver_wait(void);
 int test_httpserver_wait(void)
 {
@@ -146,5 +199,7 @@ int test_httpserver_wait(void)
     failures += hsw_wait_reuse_case();
     failures += hsw_wait_deadline_case();
     failures += hsw_wait_exhaustion_case();
-    return failures + hsw_wait_shutdown_case();
+    failures += hsw_wait_shutdown_case();
+    failures += hsw_wait_limit_case();
+    return failures + hsw_wait_socket_case();
 }
