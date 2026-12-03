@@ -403,16 +403,17 @@ static bool bfi_write_header(struct bfi *b, uint64_t payload_size,
            platform_file_sync(b->fd) == 0;
 }
 
-static void bfi_sync_dir(const char *datadir)
+static bool bfi_sync_dir(const char *datadir)
 {
     char side[1100];
-    snprintf(side, sizeof(side), "%s/block_index.bin.sha3", datadir);
+    int len = snprintf(side, sizeof(side), "%s/block_index.bin.sha3", datadir);
+    if (len < 0 || (size_t)len >= sizeof(side)) return false;
     (void)unlink(side); /* legacy sidecar is redundant, as in the full path */
     int dfd = open(datadir, O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-        (void)platform_file_sync(dfd);
-        close(dfd);
-    }
+    if (dfd < 0) return false;
+    bool synced = platform_file_sync(dfd) == 0;
+    bool closed = close(dfd) == 0;
+    return synced && closed;
 }
 
 /* Crash-order argument. The old header (offset 0..47) commits to the OLD
@@ -437,15 +438,15 @@ static bool bfi_publish(struct bfi *b, const char *datadir,
     if (g_block_index_flat_inplace_fault) { b->crashed = true; return false; }
 #endif
     if (!bfi_write_header(b, payload_size, sha3)) return false;
-    bfi_sync_dir(datadir);
-    return true;
+    return bfi_sync_dir(datadir);
 }
 
 static bool bfi_open(struct bfi *b, const char *datadir, size_t n)
 {
     char path[1100];
     struct stat st;
-    snprintf(path, sizeof(path), "%s/block_index.bin", datadir);
+    int len = snprintf(path, sizeof(path), "%s/block_index.bin", datadir);
+    if (len < 0 || (size_t)len >= sizeof(path)) return false;
     b->fd = open(path, O_RDWR | O_CLOEXEC);
     if (b->fd < 0) return false;
     if (fstat(b->fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
@@ -457,11 +458,12 @@ static bool bfi_open(struct bfi *b, const char *datadir, size_t n)
     return b->runs && b->enc && b->enc2 && b->old && bfi_old_shape_ok(b);
 }
 
-static void bfi_close(struct bfi *b)
+static bool bfi_close(struct bfi *b)
 {
-    if (b->fd >= 0) close(b->fd);
+    bool ok = b->fd < 0 || close(b->fd) == 0;
     free(b->runs); free(b->enc); free(b->enc2); free(b->old);
     free(b->hashes);
+    return ok;
 }
 
 /* The file about to be replaced, when this process's full hash proved it:
@@ -522,7 +524,10 @@ enum bif_inplace block_index_flat_save_inplace(
                 bfi_keep_delta(&b, &base, ident);
         }
     }
-    bfi_close(&b);
+    if (!bfi_close(&b) && verdict == BIF_INPLACE_DONE) {
+        block_index_flat_delta_forget();
+        verdict = BIF_INPLACE_FAILED;
+    }
     return verdict;
 }
 

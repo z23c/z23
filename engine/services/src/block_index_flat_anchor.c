@@ -52,27 +52,59 @@ static bool bifa_header_from_index(const struct block_index *bi,
     return uint256_eq(&got, bi->phashBlock);
 }
 
-static struct block_index *bifa_select(struct main_state *ms,
-                                       struct block_index **sorted,
-                                       size_t count)
+static bool bifa_prepared_header_matches(struct block_index *bi)
+{
+    return g_prepared && bi && bi->phashBlock &&
+           g_prepared_height == bi->nHeight &&
+           uint256_eq(&g_prepared_hash, bi->phashBlock);
+}
+
+static bool bifa_header_from_db(struct block_index *bi,
+                                 struct block_header *hdr)
+{
+    if (!bi || !bi->phashBlock ||
+        !node_db_runtime_load_header_by_hash_height(
+            bi->nHeight, bi->phashBlock->data, hdr))
+        return false;
+    struct uint256 got;
+    block_header_get_hash(hdr, &got);
+    return uint256_eq(&got, bi->phashBlock);
+}
+
+static struct block_index *bifa_checkpoint(struct main_state *ms)
 {
     const struct sha3_utxo_checkpoint *cp = get_sha3_utxo_checkpoint();
     if (cp && cp->height >= 0) {
         struct uint256 hash;
         memcpy(hash.data, cp->block_hash, sizeof(hash.data));
         struct block_index *bi = block_map_find(&ms->map_block_index, &hash);
-        if (bi && bi->nHeight == cp->height)
+        struct block_header hdr;
+        if (bi && bi->nHeight == cp->height &&
+            (bifa_header_from_index(bi, &hdr) ||
+             bifa_prepared_header_matches(bi) ||
+             bifa_header_from_db(bi, &hdr)))
             return bi;
     }
+    return NULL;
+}
+
+static struct block_index *bifa_select(struct main_state *ms,
+                                       struct block_index **sorted,
+                                       size_t count)
+{
+    struct block_index *checkpoint = bifa_checkpoint(ms);
+    if (checkpoint)
+        return checkpoint;
     for (size_t i = count; i > 0; i--) {
         struct block_index *bi = sorted[i - 1];
-        if (bi && block_index_has_solution(bi))
+        struct block_header hdr;
+        if (bifa_header_from_index(bi, &hdr))
             return bi;
     }
     if (g_prepared) {
         struct block_index *bi =
             block_map_find(&ms->map_block_index, &g_prepared_hash);
-        if (bi && bi->nHeight == g_prepared_height)
+        if (bifa_prepared_header_matches(bi))
             return bi;
     }
     return NULL;
@@ -80,21 +112,17 @@ static struct block_index *bifa_select(struct main_state *ms,
 
 static struct block_index *bifa_select_for_prepare(struct main_state *ms)
 {
-    const struct sha3_utxo_checkpoint *cp = get_sha3_utxo_checkpoint();
-    if (cp && cp->height >= 0) {
-        struct uint256 hash;
-        memcpy(hash.data, cp->block_hash, sizeof(hash.data));
-        struct block_index *bi = block_map_find(&ms->map_block_index, &hash);
-        if (bi && bi->nHeight == cp->height)
-            return bi;
-    }
+    struct block_index *checkpoint = bifa_checkpoint(ms);
+    if (checkpoint)
+        return checkpoint;
 
     struct block_index *best = NULL;
     size_t iter = 0;
     struct block_index *bi = NULL;
     while (block_map_next(&ms->map_block_index, &iter, NULL, &bi)) {
-        if (bi && block_index_has_solution(bi) &&
-            (!best || bi->nHeight > best->nHeight))
+        struct block_header hdr;
+        if (bi && (!best || bi->nHeight > best->nHeight) &&
+            bifa_header_from_index(bi, &hdr))
             best = bi;
     }
     return best;
@@ -149,12 +177,6 @@ static bool bifa_encode_args_valid(struct main_state *ms,
            out_cap >= BIFA_ENVELOPE_SIZE;
 }
 
-static bool bifa_prepared_header_matches(struct block_index *bi)
-{
-    return g_prepared && g_prepared_height == bi->nHeight &&
-           uint256_eq(&g_prepared_hash, bi->phashBlock);
-}
-
 static bool bifa_serialize_anchor_within_bound(struct block_header *hdr,
                                                struct byte_stream *s,
                                                size_t out_cap)
@@ -178,8 +200,12 @@ struct zcl_result block_index_flat_anchor_encode(
     }
 
     struct block_index *bi = bifa_select(ms, sorted, count);
-    if (!bi || !bi->phashBlock)
+    if (!bi)
         return ZCL_OK;
+    if (!bi->phashBlock) {
+        LOG_WARN(BIFA_SUBSYS, "anchor encode refused: candidate has no hash");
+        return ZCL_ERR(-3, "flat anchor encode: candidate has no hash");
+    }
 
     struct block_header hdr;
     bool have = bifa_header_from_index(bi, &hdr);
@@ -190,12 +216,10 @@ struct zcl_result block_index_flat_anchor_encode(
     if (!have)
         have = node_db_runtime_load_header_by_hash_height(
             bi->nHeight, bi->phashBlock->data, &hdr);
-    if (!have)
-        return ZCL_OK;
-
-    struct uint256 got;
-    block_header_get_hash(&hdr, &got);
-    if (!uint256_eq(&got, bi->phashBlock)) {
+    struct uint256 got = {0};
+    if (have)
+        block_header_get_hash(&hdr, &got);
+    if (!have || !uint256_eq(&got, bi->phashBlock)) {
         LOG_WARN(BIFA_SUBSYS,
                  "anchor encode refused h=%d: complete header is not hash-bound",
                  bi->nHeight);

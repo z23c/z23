@@ -643,8 +643,9 @@ static struct zcl_result export_snapshot_source_utxo_floor(const char *src_path)
                 src_utxos = sqlite3_column_int64(q, 0);
             sqlite3_finalize(q);
         }
-        sqlite3_close(probe);
     }
+    if (probe)
+        sqlite3_close(probe);
     if (src_utxos < 1000) {
         return ZCL_ERR(
             -3,
@@ -662,16 +663,24 @@ static struct zcl_result export_snapshot_open_pair(
     bool *src_opened, bool *dst_opened)
 {
     if (sqlite3_open_v2(src_path, src_db, SQLITE_OPEN_READONLY, NULL)
-        != SQLITE_OK || !*src_db)
+        != SQLITE_OK || !*src_db) {
+        if (*src_db)
+            sqlite3_close(*src_db);
+        *src_db = NULL;
         return ZCL_ERR(-4, "export_snapshot: cannot open source db %s",
                        src_path);
+    }
     *src_opened = true;
 
     if (sqlite3_open_v2(dst_path, dst_db,
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK ||
-        !*dst_db)
+        !*dst_db) {
+        if (*dst_db)
+            sqlite3_close(*dst_db);
+        *dst_db = NULL;
         return ZCL_ERR(-5, "export_snapshot: cannot create destination db %s",
                        dst_path);
+    }
     *dst_opened = true;
     return export_snapshot_apply_open_pragmas(*dst_db);
 }

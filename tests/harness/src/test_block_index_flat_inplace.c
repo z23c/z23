@@ -10,10 +10,16 @@
 #include "test/test_core.h"
 #include "services/block_index_loader.h"
 #include "services/block_index_integrity.h"
+#include "services/block_index_flat_anchor.h"
+#include "../../../engine/services/src/block_index_flat_internal.h"
+#include "base/serialize_le.h"
+#include "chain/checkpoints.h"
 #include "storage/block_index_projection.h"
 #include "storage/event_log.h"
 #include "storage/event_log_payloads.h"
 #include "storage/sha3_sidecar_io.h"
+#include "storage/node_db_runtime.h"
+#include "models/block.h"
 #include "validation/main_state.h"
 #include "chain/chain.h"
 #include "validation/accept_block_header.h"
@@ -577,6 +583,196 @@ static int bfip_rebind(const char *dir)
     return failures;
 }
 
+static void bfip_anchor_row(struct block_index *bi, struct block_header *hdr)
+{
+    bi->nVersion = hdr->nVersion;
+    bi->nTime = hdr->nTime;
+    bi->nBits = hdr->nBits;
+    bi->hashFinalSaplingRoot = hdr->hashFinalSaplingRoot;
+    block_header_get_hash(hdr, &bi->hashBlock);
+}
+
+static int bfip_anchor_fallback(void)
+{
+    int failures = 0;
+    struct bfip_fixture f;
+    bool ok = bfip_open(&f, 3);
+    if (!ok) { bfip_close(&f); return 1; }
+    struct block_header hdr;
+    bfip_fill_header(&hdr);
+    bfip_anchor_row(&f.arena[0], &hdr);
+    ok = block_index_set_hdrext(&f.arena[0], &hdr.hashMerkleRoot,
+                                &hdr.nNonce, hdr.nSolution, hdr.nSolutionSize);
+    hdr.hashPrevBlock = f.arena[0].hashBlock;
+    bfip_anchor_row(&f.arena[1], &hdr);
+    ok = ok && block_index_set_hdrext(&f.arena[1], &hdr.hashMerkleRoot,
+                                      &hdr.nNonce, hdr.nSolution, hdr.nSolutionSize);
+    ok = ok && bfip_insert_to(&f, 3);
+    struct sha3_utxo_checkpoint cp = { .height = 2 };
+    memcpy(cp.block_hash, f.arena[2].phashBlock->data, 32);
+    checkpoints_set_sha3_override_for_test(&cp);
+    struct block_index *sorted[] = { &f.arena[0], &f.arena[1], &f.arena[2] };
+    uint8_t out[BIFA_TRAILER_MAX];
+    size_t len = 0;
+    (void)block_index_flat_anchor_prepare(NULL); /* discard prior test state */
+    bool encoded = block_index_flat_anchor_encode(&f.ms, sorted, 3, out,
+                                                  sizeof(out), &len).ok;
+    BFIP_CHECK("solution-free checkpoint falls back to highest complete row",
+               ok && encoded && len > 12 && zcl_read_i32_le(out + 4) == 1);
+    bool prepared = block_index_flat_anchor_prepare(&f.ms).ok;
+    block_index_hdrext_free(&f.arena[0]);
+    block_index_hdrext_free(&f.arena[1]);
+    encoded = block_index_flat_anchor_encode(&f.ms, sorted, 3, out,
+                                             sizeof(out), &len).ok;
+    BFIP_CHECK("prepare falls back and retains that header after eviction",
+               ok && prepared && encoded && len > 12 &&
+               zcl_read_i32_le(out + 4) == 1);
+    (void)block_index_flat_anchor_prepare(NULL);
+    encoded = block_index_flat_anchor_encode(&f.ms, sorted, 3, out,
+                                             sizeof(out), &len).ok;
+    BFIP_CHECK("no candidate remains a compatible empty anchor", encoded && len == 0);
+    checkpoints_reset_sha3_override_for_test();
+    bfip_close(&f);
+    return failures;
+}
+
+static struct node_db bfip_anchor_db;
+
+static bool bfip_db_header(int height, const uint8_t hash[32],
+                            struct block_header *out)
+{
+    return db_block_load_header_by_hash_height(&bfip_anchor_db, height, hash, out);
+}
+
+static bool bfip_encoded_checkpoint(bool encoded, const uint8_t *out, size_t len)
+{
+    return encoded && len > 12 && zcl_read_i32_le(out + 4) == 0;
+}
+
+static int bfip_anchor_db_checkpoint(void)
+{
+    static const struct node_db_runtime_port port = {
+        .load_header_by_hash_height = bfip_db_header
+    };
+    int failures = 0;
+    struct bfip_fixture f;
+    bool ok = bfip_open(&f, 2);
+    if (!ok) { bfip_close(&f); return 1; }
+    struct block_header hdr;
+    bfip_fill_header(&hdr);
+    bfip_anchor_row(&f.arena[0], &hdr);
+    struct db_block row = { .height = 0, .status = 3 };
+    memcpy(row.hash, f.arena[0].hashBlock.data, 32);
+    memcpy(row.prev_hash, hdr.hashPrevBlock.data, 32);
+    memcpy(row.merkle_root, hdr.hashMerkleRoot.data, 32);
+    memcpy(row.sapling_root, hdr.hashFinalSaplingRoot.data, 32);
+    memcpy(row.nonce, hdr.nNonce.data, 32);
+    row.version = hdr.nVersion; row.time = hdr.nTime; row.bits = hdr.nBits;
+    row.solution = hdr.nSolution; row.solution_len = hdr.nSolutionSize;
+    bool opened = node_db_open(&bfip_anchor_db, ":memory:");
+    ok = opened && db_block_save(&bfip_anchor_db, &row);
+    hdr.hashPrevBlock = f.arena[0].hashBlock;
+    bfip_anchor_row(&f.arena[1], &hdr);
+    ok = ok && block_index_set_hdrext(&f.arena[1], &hdr.hashMerkleRoot,
+                                      &hdr.nNonce, hdr.nSolution, hdr.nSolutionSize);
+    ok = ok && bfip_insert_to(&f, 2);
+    struct sha3_utxo_checkpoint cp = { .height = 0 };
+    memcpy(cp.block_hash, row.hash, 32);
+    checkpoints_set_sha3_override_for_test(&cp);
+    node_db_runtime_port_set(&port);
+    (void)block_index_flat_anchor_prepare(NULL);
+    struct block_index *sorted[] = { &f.arena[0], &f.arena[1] };
+    uint8_t out[BIFA_TRAILER_MAX];
+    size_t len = 0;
+    bool encoded = block_index_flat_anchor_encode(&f.ms, sorted, 2, out,
+                                                  sizeof(out), &len).ok;
+    BFIP_CHECK("DB checkpoint beats higher in-memory solution before prepare",
+               ok && !block_index_has_solution(&f.arena[0]) &&
+               bfip_encoded_checkpoint(encoded, out, len));
+    bool prepared = block_index_flat_anchor_prepare(&f.ms).ok;
+    node_db_runtime_port_set(NULL);
+    if (opened) node_db_close(&bfip_anchor_db);
+    encoded = block_index_flat_anchor_encode(&f.ms, sorted, 2, out,
+                                             sizeof(out), &len).ok;
+    BFIP_CHECK("prepared DB checkpoint beats higher solution after DB close",
+               ok && prepared && bfip_encoded_checkpoint(encoded, out, len));
+    BFIP_CHECK("encoded DB checkpoint restores the hash-bound solution",
+               encoded && block_index_flat_anchor_apply(&f.ms, out, len).ok &&
+               block_index_has_solution(&f.arena[0]));
+    (void)block_index_flat_anchor_prepare(NULL);
+    checkpoints_reset_sha3_override_for_test();
+    bfip_close(&f);
+    return failures;
+}
+
+static int bfip_anchor_invalid_candidate(void)
+{
+    int failures = 0;
+    struct bfip_fixture f;
+    bool ok = bfip_open(&f, 1);
+    if (!ok) { bfip_close(&f); return 1; }
+    unsigned char solution = 1;
+    ok = block_index_set_solution(&f.arena[0], &solution, 1) && bfip_insert_to(&f, 1);
+    struct block_index *sorted[] = { &f.arena[0] };
+    uint8_t out[BIFA_TRAILER_MAX];
+    size_t len = 77;
+    (void)block_index_flat_anchor_prepare(NULL);
+    struct zcl_result encoded = block_index_flat_anchor_encode(
+        &f.ms, sorted, 1, out, sizeof(out), &len);
+    BFIP_CHECK("fallback skips a header with a mismatched hash",
+               ok && encoded.ok && len == 0);
+    f.arena[0].phashBlock = NULL;
+    encoded = block_index_flat_anchor_encode(&f.ms, sorted, 1, out,
+                                             sizeof(out), &len);
+    BFIP_CHECK("fallback skips a header without a hash", encoded.ok && len == 0);
+    bfip_close(&f);
+    return failures;
+}
+
+static bool bfip_long_dir(const char *root, char dir[1200])
+{
+    size_t used = strlen(root);
+    if (used >= 1083) return false;
+    memcpy(dir, root, used + 1);
+    while (used < 1084) {
+        size_t left = 1084 - used;
+        size_t span = left > 200 ? 199 : left;
+        dir[used++] = '/';
+        memset(dir + used, 'd', span - 1);
+        used += span - 1;
+        dir[used] = '\0';
+        if (mkdir(dir, 0700) != 0) return false;
+    }
+    return true;
+}
+
+static int bfip_overlong_datadir(const char *root)
+{
+    int failures = 0;
+    struct bfip_fixture f;
+    bool ok = bfip_open(&f, 8) && bfip_insert_to(&f, 8);
+    char dir[1200];
+    ok = ok && save_block_index_flat_identity(root, &f.ms, NULL).ok &&
+         bfip_long_dir(root, dir);
+    char src[1100], alias[1100];
+    snprintf(src, sizeof(src), "%s/block_index.bin", root);
+    /* Plant a valid flat at precisely the truncated name old bfi_open used. */
+    int width = ok ? snprintf(alias, sizeof(alias), "%s/block_index.bin", dir) : 0;
+    ok = ok && width >= (int)sizeof(alias) && rename(src, alias) == 0;
+    BFIP_CHECK("overlong datadir has a valid flat at the truncated alias", ok);
+    if (!ok) { bfip_close(&f); return failures + 1; }
+    struct block_index *sorted[8];
+    for (size_t i = 0; i < 8; i++) sorted[i] = &f.arena[i];
+    struct block_index_flat_identity id = { .row_count = 77 };
+    uint64_t rewritten = 88;
+    enum bif_inplace verdict = block_index_flat_save_inplace(
+        dir, &f.ms, sorted, 8, &id, &rewritten);
+    BFIP_CHECK("overlong datadir declines without publishing an identity",
+               verdict == BIF_INPLACE_DECLINED && id.row_count == 77 && rewritten == 88);
+    bfip_close(&f);
+    return failures;
+}
+
 int test_block_index_flat_inplace(void)
 {
     int failures = 0;
@@ -593,6 +789,10 @@ int test_block_index_flat_inplace(void)
     failures += bfip_crash_and_fallback(dc);
     failures += bfip_roundtrip_no_ext(dd);
     failures += bfip_live_header_ext();
+    failures += bfip_anchor_fallback();
+    failures += bfip_anchor_db_checkpoint();
+    failures += bfip_anchor_invalid_candidate();
+    failures += bfip_overlong_datadir(da);
     failures += bfip_rebind(de);
     return failures;
 }

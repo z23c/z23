@@ -69,7 +69,7 @@
 /* Room for "<staging_dir>/<name>" plus the ".part.journal" the download layer
  * appends; the download layer's own path buffers are 1200/1264, so a staging
  * directory that fits here fits there. */
-#define SBF_PATH_MAX 1024
+#define SBF_PATH_MAX 1088
 
 /* Directory-listing reply buffer. The serve side bounds its own body at
  * FS_ROM_LIST_ARTS_MAX + 64 (core/modules/net/src/file_service.c); this is comfortably
@@ -113,20 +113,26 @@ static bool sbf_budget_left(int64_t start_us)
            spent < (int64_t)SOURCE_BUNDLE_FETCH_BUDGET_MS * INT64_C(1000);
 }
 
+static bool sbf_join(char *out, size_t n, const char *dir,
+                     const char *name, const char *suffix)
+{
+    int w = snprintf(out, n, "%s/%s%s", dir, name, suffix);
+    return w > 0 && (size_t)w < n;
+}
+
 /* Remove every file the download layer may have left under `staging_dir` for
  * `name`: the staged-complete file, its .part and the .part.journal. Called on
  * EVERY path out of a candidate attempt, so a refused candidate leaves the
  * staging directory exactly as it found it and cannot seed a later resume. */
 static void sbf_staging_clear(const char *staging_dir, const char *name)
 {
-    char path[SBF_PATH_MAX + 64];
-    if (snprintf(path, sizeof(path), "%s/%s", staging_dir, name) > 0)
+    char path[SBF_PATH_MAX];
+    if (sbf_join(path, sizeof(path), staging_dir, name, ""))
         (void)remove(path);
-    if (snprintf(path, sizeof(path), "%s/%s%s", staging_dir, name,
-                 ROM_FETCH_PART_SUFFIX) > 0)
+    if (sbf_join(path, sizeof(path), staging_dir, name, ROM_FETCH_PART_SUFFIX))
         (void)remove(path);
-    if (snprintf(path, sizeof(path), "%s/%s%s.journal", staging_dir, name,
-                 ROM_FETCH_PART_SUFFIX) > 0)
+    if (sbf_join(path, sizeof(path), staging_dir, name,
+                 ROM_FETCH_PART_SUFFIX ".journal"))
         (void)remove(path);
 }
 
@@ -316,9 +322,9 @@ static uint8_t *sbf_download_candidate(const struct sbf_candidate *c,
         return NULL;
     }
 
-    char staged[SBF_PATH_MAX + 64];
+    char staged[SBF_PATH_MAX];
     uint8_t *wire = NULL;
-    if (snprintf(staged, sizeof(staged), "%s/%s", staging_dir, name) > 0)
+    if (sbf_join(staged, sizeof(staged), staging_dir, name, ""))
         wire = sbf_read_staged(staged, m.size_bytes, len_out);
     sbf_staging_clear(staging_dir, name);
     return wire;
@@ -355,8 +361,8 @@ static void sbf_init_outputs(uint8_t **wire_out, size_t *wire_len_out,
 
 /* The caller-facing argument contract in one predicate: at least one peer
  * inside the array cap, a content root, a non-empty staging directory that
- * fits SBF_PATH_MAX, and both out-params. Same conditions in the same
- * short-circuit order as before, so strlen() never sees a NULL staging_dir;
+ * fits the staging path including its longest suffix, and both out-params.
+ * Same short-circuit order as before, so strlen() never sees a NULL staging_dir;
  * the caller logs the named refusal. */
 static bool sbf_arguments_valid(const struct rom_fetch_peer *peers,
                                 size_t npeers, const uint8_t source_root[32],
@@ -366,7 +372,8 @@ static bool sbf_arguments_valid(const struct rom_fetch_peer *peers,
     return peers && npeers != 0 &&
            npeers <= SOURCE_BUNDLE_FETCH_MAX_PEERS && source_root &&
            staging_dir && staging_dir[0] && wire_out && wire_len_out &&
-           strlen(staging_dir) < SBF_PATH_MAX;
+           strlen(staging_dir) < sizeof(char[SBF_PATH_MAX]) -
+               (1u + 11u + 64u + 19u);
 }
 
 /* The discovery sweep: walk the caller's peer list, ask every usable peer
