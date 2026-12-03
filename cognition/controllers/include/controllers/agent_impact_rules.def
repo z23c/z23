@@ -8,6 +8,7 @@ AGENT_IMPACT_RULE("platform/modules/util/include/util/sponge_aead.h|platform/mod
  *   AGENT_IMPACT_RULE("path-pattern|other-pattern", "group other_group")
  *
  * Patterns use shell/fnmatch syntax. Keep groups space-separated. */
+AGENT_IMPACT_RULE("platform/modules/util/include/util/varint_codec.h|platform/modules/util/src/varint_codec.c|tests/harness/src/test_varint_codec.c", "varint_codec")
 AGENT_IMPACT_RULE("engine/composition/commands/*.def|engine/modules/kernel/src/command_registry_input_types.c", "leaf_smoke")
 AGENT_IMPACT_RULE("tests/harness/src/test_dandelion_mutants.c", "dandelion")
 AGENT_IMPACT_RULE("tests/harness/src/test_app_host_intent.c", "boot_shutdown_marker make_lint_gates models test_group_selector test_test_group_selector")
