@@ -404,8 +404,8 @@ import_block_index_next_row(struct db_iterator *it,
     /* Trust hardening: hash-bind this row to the LevelDB key
      * that named it, and check its PoW target — see import_row_verify()
      * doc comment above. A row failing either is quarantined (skipped,
-     * counted, typed blocker) — the bulk import CONTINUES rather than
-     * aborting on one bad legacy row. */
+     * counted, typed blocker). Finish collecting diagnostics, but a selected
+     * chain with any quarantined row cannot complete the import. */
     char reason[64];
     if (!snapshot_import_row_verify(dbi, block_hash, cp,
                                     rom_checkpoint_height,
@@ -493,10 +493,11 @@ static void import_block_index_finalize(struct node_db *ndb,
                                         int64_t t_start,
                                         struct block_index_import_args *a)
 {
-    if (!ok) {
+    if (!ok || a->quarantined > 0) {
         if (tx_open)
             snapshot_tx_rollback_best_effort(ndb, "T1 rollback after failure");
-        LOG_WARN("snapshot", "T1: import failed after %d rows", a->count);
+        LOG_WARN("snapshot", "T1: import failed after %d rows (%d selected-chain "
+                 "rows quarantined)", a->count, a->quarantined);
         import_block_index_restore_after_failure(ndb);
         import_block_index_close_sources(dbw, chain, ndb);
         return;
@@ -818,6 +819,7 @@ static bool snapshot_import_job_succeeded(const struct snapshot_import_job *job)
     if (!job)
         return false;
     return job->block_index_args.result == 0 &&
+           job->block_index_args.quarantined == 0 &&
            job->utxo_args.result == 0 &&
            job->wallet_args.result == 0;
 }
@@ -890,12 +892,38 @@ static void *import_wallet_thread(void *arg)
 
     node_db_close(&ndb);
 
+    if (a->count < 0) {
+        LOG_WARN("snapshot", "T3: legacy wallet scan failed from %s; "
+                 "refusing snapshot import", a->snapshot_dir);
+        return NULL;
+    }
+
     printf("T3: wallet scan complete: %d transactions\n", a->count);
     fflush(stdout);
 
     a->result = 0;
     return NULL;
 }
+
+#ifdef ZCL_TESTING
+bool snapshot_import_job_succeeded_for_test(int quarantined)
+{
+    struct snapshot_import_job job = {0};
+    job.block_index_args.quarantined = quarantined;
+    return snapshot_import_job_succeeded(&job);
+}
+
+int snapshot_import_wallet_for_test(const char *snapshot_dir, const char *db_path,
+                                    struct wallet *wallet, int *out_count)
+{
+    struct wallet_import_args args = {
+        .snapshot_dir = snapshot_dir, .db_path = db_path, .wallet = wallet,
+    };
+    import_wallet_thread(&args);
+    *out_count = args.count;
+    return args.result;
+}
+#endif
 
 /* ---- Main import orchestrator ---- */
 

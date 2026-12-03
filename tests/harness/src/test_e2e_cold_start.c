@@ -13,8 +13,8 @@
  *   (2) Cold start of a fresh datadir with header_only=true, then hydrate:
  *       the map has N entries and the tip pprev-walks N hops to the root.
  *   (3) A poisoned source row (merkle root mutated) is quarantined at import
- *       by import_row_verify, the import continues, the quarantine counter
- *       advances, and the loader declines to bridge the gap.
+ *       by import_row_verify, the import fails, the quarantine counter
+ *       advances, and the loader refuses the rolled-back empty table.
  *
  * Not covered: a forked `z23` serving boot (boot loader-rung
  * ordering, `z23 status`), left to the heavy self-skipping child-process
@@ -361,9 +361,8 @@ static int e2e_run_clean_import_and_hydrate_scenario(const char *base)
     return failures;
 }
 
-/* Scenario B, check (3c): open the freshly-imported poisoned target,
- * hydrate it through the real boot entry point and prove the poisoned row
- * never seeds a map entry while the quarantined gap is left unbridged.
+/* Scenario B, check (3c): open the failed poisoned target and prove the
+ * real boot entry point refuses its empty rolled-back table.
  * Returns the number of failed checks. */
 static int e2e_hydrate_poisoned_target_and_check_gap(char *target_db,
                                                      struct e2e_fixture *fx,
@@ -374,7 +373,7 @@ static int e2e_hydrate_poisoned_target_and_check_gap(char *target_db,
 
     struct node_db ndb;
     memset(&ndb, 0, sizeof(ndb));
-    bool opened = import_ok && node_db_open(&ndb, target_db);
+    bool opened = !import_ok && node_db_open(&ndb, target_db);
 
     struct main_state ms;
     main_state_init(&ms);
@@ -388,19 +387,15 @@ static int e2e_hydrate_poisoned_target_and_check_gap(char *target_db,
         /* The poisoned height's hash must be absent from the map. */
         poison_absent = block_map_find(&ms.map_block_index,
                                        &fx->hash[poison_h]) == NULL;
-        /* The loader declines to bridge the quarantined gap: the missing
-         * height's child keeps pprev NULL. */
+        /* The rollback also removed the poisoned height's child. */
         struct block_index *child = block_map_find(&ms.map_block_index,
                                                    &fx->hash[poison_h + 1]);
-        gap_not_bridged = child && child->pprev == NULL;
+        gap_not_bridged = child == NULL;
     }
-    E2E_CHECK("(3c) the poisoned SOURCE row never seeds a map entry: "
-              "hydrate loads the surviving N-1 rows (.ok), the poisoned "
-              "height is ABSENT from the map, and the loader declines to "
-              "bridge the gap (its child's pprev stays NULL) — no partial "
-              "linked map is seeded across the poison",
-              opened && hydrate_ok &&
-              hydrated == (size_t)(E2E_N_BLOCKS - 1) &&
+    E2E_CHECK("(3c) failed poisoned import rolls back its tail; "
+              "hydrate cannot seed a partial map across the poison",
+              opened && !hydrate_ok &&
+              hydrated == 0 &&
               poison_absent && gap_not_bridged);
 
     if (opened) node_db_close(&ndb);
@@ -438,10 +433,10 @@ static int e2e_run_poison_quarantine_scenario(const char *base)
     uint64_t q_after = snapshot_import_block_index_quarantine_total();
     E2E_CHECK("(3b) lane C4 hash-binds every row at import: the poisoned "
               "row (its stored merkle_root no longer hashes to its LevelDB "
-              "key) is QUARANTINED at import — the batch CONTINUES (import "
-              "ok), count == N-1, and the quarantine counter advances by "
+              "key) is QUARANTINED at import — the import FAILS, "
+              "count == N-1, and the quarantine counter advances by "
               "exactly 1; it never enters `blocks`",
-              import_ok && count == E2E_N_BLOCKS - 1 &&
+              !import_ok && count == E2E_N_BLOCKS - 1 &&
               (q_after - q_before) == 1);
 
     failures += e2e_hydrate_poisoned_target_and_check_gap(target_db, fx,

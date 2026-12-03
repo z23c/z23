@@ -20,11 +20,8 @@ static void import_row_build_header(const struct disk_block_index *dbi,
     out->nTime = dbi->nTime;
     out->nBits = dbi->nBits;
     out->nNonce = dbi->nNonce;
-    size_t sol_len = dbi->nSolutionSize;
-    if (sol_len > sizeof(out->nSolution))
-        sol_len = sizeof(out->nSolution);
-    memcpy(out->nSolution, dbi->nSolution, sol_len);
-    out->nSolutionSize = sol_len;
+    memcpy(out->nSolution, dbi->nSolution, dbi->nSolutionSize);
+    out->nSolutionSize = dbi->nSolutionSize;
 }
 
 bool snapshot_import_row_verify(const struct disk_block_index *dbi,
@@ -33,6 +30,14 @@ bool snapshot_import_row_verify(const struct disk_block_index *dbi,
                                 int64_t rom_checkpoint_height,
                                 char *out_reason, size_t out_reason_size)
 {
+    if (dbi->nSolutionSize > sizeof(dbi->nSolution)) {
+        snprintf(out_reason, out_reason_size, "invalid-solution-size");
+        return false;
+    }
+
+    /* Hash binding and CheckProofOfWork (including compact-target bounds)
+     * are unconditional in block_row_verify. Only Equihash is sampled below
+     * the trusted ROM checkpoint; every row above it takes the full check. */
     bool full_check =
         (dbi->nHeight > 0 && (dbi->nHeight % IMPORT_ROW_POW_STRIDE) == 0) ||
         (rom_checkpoint_height >= 0 && dbi->nHeight > rom_checkpoint_height);

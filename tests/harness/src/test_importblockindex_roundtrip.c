@@ -19,7 +19,8 @@
  *
  * Scenario C covers per-row import-time trust: every row must hash-bind to its
  * own LevelDB key and pass the PoW target check, or it is quarantined
- * (skipped, counted, typed blocker) while the batch continues. Because the
+ * (skipped, counted, typed blocker) and the selected-chain import fails.
+ * Because the
  * hash-bind needs a REAL header hash, the fixture "mines" each row (bumps
  * nTime until CheckProofOfWork passes at the mainnet powLimit, ~8192 expected
  * SHA256d tries).
@@ -46,6 +47,8 @@
 #include "test/importblockindex_fixture.h"
 #include "util/blocker.h"
 #include "util/thread_registry.h"
+#include "wallet/wallet.h"
+#include "../../../engine/controllers/src/snapshot_import_row_verify.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -55,6 +58,10 @@
 #include <unistd.h>
 
 #define IBR_N_BLOCKS 32
+
+extern bool snapshot_import_job_succeeded_for_test(int quarantined);
+extern int snapshot_import_wallet_for_test(const char *snapshot_dir,
+    const char *db_path, struct wallet *wallet, int *out_count);
 
 #define IBR_CHECK(name, expr) do {                              \
     printf("importblockindex_roundtrip: %s... ", (name));       \
@@ -611,8 +618,7 @@ static int ibr_c_check_import(const char *base, const char *src_dir_c)
                                              &count_c);
     uint64_t q_after = snapshot_import_block_index_quarantine_total();
 
-    IBR_CHECK("scenario C: import returns ok DESPITE two bad rows "
-              "(quarantine, not abort)", ok_c);
+    IBR_CHECK("scenario C: selected-chain quarantine fails import", !ok_c);
     IBR_CHECK("scenario C: only the 2 good rows (h=0,3) imported",
               count_c == 2);
     IBR_CHECK("scenario C: quarantine counter advanced by exactly 2",
@@ -623,17 +629,20 @@ static int ibr_c_check_import(const char *base, const char *src_dir_c)
     IBR_CHECK("scenario C: target node.db opens", opened_c);
     if (opened_c) {
         struct db_block row;
-        IBR_CHECK("scenario C: h=0 landed",
-                  db_block_find_by_height(&ndb_c, 0, &row));
+        IBR_CHECK("scenario C: tail transaction rolled back",
+                  !db_block_find_by_height(&ndb_c, 0, &row));
         IBR_CHECK("scenario C: h=1 (bad hash-bind) did NOT land",
                   !db_block_find_by_height(&ndb_c, 1, &row));
         IBR_CHECK("scenario C: h=2 (bad PoW-target) did NOT land",
                   !db_block_find_by_height(&ndb_c, 2, &row));
-        IBR_CHECK("scenario C: h=3 landed (import continued past "
-                  "both bad rows)",
-                  db_block_find_by_height(&ndb_c, 3, &row));
-        IBR_CHECK("scenario C: exactly 2 rows total in target",
-                  db_block_count(&ndb_c) == 2);
+        IBR_CHECK("scenario C: later good row also rolled back",
+                  !db_block_find_by_height(&ndb_c, 3, &row));
+        IBR_CHECK("scenario C: no partial tail rows in target",
+                  db_block_count(&ndb_c) == 0);
+        int64_t cursor;
+        IBR_CHECK("scenario C: neither fast-boot cursor is stamped",
+                  !node_db_state_get_int(&ndb_c, "pprev_repaired_height", &cursor) &&
+                  !node_db_state_get_int(&ndb_c, "shielded_backfill_height", &cursor));
         node_db_close(&ndb_c);
     }
 
@@ -723,8 +732,7 @@ static int ibr_d_check_import(const char *base, const char *src_dir_d)
                                              &count_d);
     uint64_t q_after = snapshot_import_block_index_quarantine_total();
 
-    IBR_CHECK("scenario D: import returns ok (quarantine, not abort)",
-              ok_d);
+    IBR_CHECK("scenario D: bad selected-chain solution fails import", !ok_d);
     IBR_CHECK("scenario D: the bad-solution row did NOT import",
               count_d == 0);
     IBR_CHECK("scenario D: quarantine counter advanced by exactly 1 "
@@ -900,8 +908,11 @@ static int ibr_scenario_f(const char *base)
             fork.nUndoPos = 9500;
             fork.nVersion = 4;
             fork.hashMerkleRoot.data[0] = 0xF2;
-            built = ibr_mine_pow(&fork, ibr_pow_limit_bits(), &fork_hash) &&
-                    ibr_write_row(&dbw, &fork, fork_hash.data);
+            built = ibr_mine_pow(&fork, ibr_pow_limit_bits(), &fork_hash);
+            /* Corrupt a non-selected sibling: it must still be excluded
+             * before verification and cannot poison the selected chain. */
+            fork.hashMerkleRoot.data[0] ^= 1;
+            built = built && ibr_write_row(&dbw, &fork, fork_hash.data);
             db_wrapper_close(&dbw);
         } else {
             built = false;
@@ -991,6 +1002,89 @@ static int ibr_turbo_cache_clamp(void)
     return failures;
 }
 
+static int ibr_row_verify_bounds(void)
+{
+    int failures = 0;
+    const struct chain_params *cp = chain_params_get();
+    struct disk_block_index row;
+    disk_block_index_init(&row);
+    row.nHeight = 1;
+    const uint32_t bad_bits[] = {0, 0x1f080000u, 0x1f87ffffu, 0x23010000u};
+    for (size_t i = 0; i < sizeof(bad_bits) / sizeof(bad_bits[0]); i++) {
+        struct uint256 hash;
+        char reason[64] = {0};
+        row.nBits = bad_bits[i];
+        disk_block_index_get_hash(&row, &hash);
+        bool ok = snapshot_import_row_verify(&row, hash.data, cp, 100000,
+                                             reason, sizeof(reason));
+        IBR_CHECK("row verify: invalid compact target rejected below checkpoint",
+                  !ok && strcmp(reason, "high-hash") == 0);
+    }
+    struct uint256 hash;
+    bool mined = ibr_mine_pow(&row, ibr_pow_limit_bits(), &hash);
+    IBR_CHECK("row verify: mine stride control", mined);
+    if (mined) {
+        char reason[64] = {0};
+        IBR_CHECK("row verify: below-checkpoint non-stride control admitted",
+                  snapshot_import_row_verify(&row, hash.data, cp, 100000,
+                                              reason, sizeof(reason)));
+        row.nHeight = 10000;
+        IBR_CHECK("row verify: stride enforces full Equihash below checkpoint",
+                  !snapshot_import_row_verify(&row, hash.data, cp, 100000,
+                                               reason, sizeof(reason)) &&
+                  strcmp(reason, "invalid-equihash-solution") == 0);
+        row.nSolutionSize = sizeof(row.nSolution) + 1;
+        IBR_CHECK("row verify: oversized solution rejected without truncation",
+                  !snapshot_import_row_verify(&row, hash.data, cp, 100000,
+                                               reason, sizeof(reason)) &&
+                  strcmp(reason, "invalid-solution-size") == 0);
+    }
+    return failures;
+}
+
+static int ibr_wallet_failure(const char *base)
+{
+    int failures = 0;
+    char db_path[380];
+    snprintf(db_path, sizeof(db_path), "%s/wallet_failure.db", base);
+    char src[380], blocks[400], file_path[420];
+    snprintf(src, sizeof(src), "%s/wallet-src", base);
+    snprintf(blocks, sizeof(blocks), "%s/blocks", src);
+    snprintf(file_path, sizeof(file_path), "%s/blk00000.dat", blocks);
+    IBR_CHECK("wallet failure: create source", ibr_mkdir_p(src) == 0);
+    IBR_CHECK("wallet failure: create block directory", ibr_mkdir_p(blocks) == 0);
+    FILE *file = fopen(file_path, "wb");
+    bool file_ok = false;
+    if (file) {
+        file_ok = fputc(0, file) != EOF;
+        if (fclose(file) != 0)
+            file_ok = false;
+    }
+    IBR_CHECK("wallet failure: create inert file for scan allocation", file_ok);
+    if (!file_ok)
+        return failures;
+    struct wallet *wallet = zcl_calloc(1, sizeof(*wallet), "s321 wallet fixture");
+    IBR_CHECK("wallet failure: allocate fixture", wallet != NULL);
+    if (!wallet)
+        return failures;
+    /* A used key forces the real scan; fail its first file-match allocation. */
+    wallet->keystore.num_keys = 1;
+    wallet->keystore.keys[0].used = true;
+    int count = 0;
+    zcl_alloc_fault_fail_nth("legacy file match flags", 1);
+    int result = snapshot_import_wallet_for_test(src, db_path, wallet, &count);
+    bool fired = zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    IBR_CHECK("wallet failure: real legacy_import returned negative", fired && count < 0);
+    IBR_CHECK("wallet failure: job result stays failed", result == -1);
+    free(wallet);
+    IBR_CHECK("job success: clean workers succeed",
+              snapshot_import_job_succeeded_for_test(0));
+    IBR_CHECK("job success: selected-chain quarantine refuses file sync",
+              !snapshot_import_job_succeeded_for_test(1));
+    return failures;
+}
+
 int test_importblockindex_roundtrip(void)
 {
     int failures = 0;
@@ -1022,6 +1116,8 @@ int test_importblockindex_roundtrip(void)
     failures += ibr_turbo_cache_clamp();
 
     failures += ibr_test_shutdown_abort();
+    failures += ibr_row_verify_bounds();
+    failures += ibr_wallet_failure(base);
 
     return failures;
 }
