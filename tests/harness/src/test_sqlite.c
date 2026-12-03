@@ -5403,8 +5403,127 @@ static bool normal_mode_refusal_case(int action)
 }
 
 
+/* Exercise the real worker through its separate connection. Auto-extension
+ * hooks apply only while this isolated fixture is running. */
+extern void *backfill_addresses_thread(void *arg);
+static int sqlite_backfill_fault;
+
+static void sqlite_backfill_stop(sqlite3_context *ctx, int argc, sqlite3_value **argv)
+{
+    (void)argc;
+    (void)argv;
+    thread_registry_request_shutdown();
+    sqlite3_result_null(ctx);
+}
+
+static int sqlite_backfill_refuse_commit(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static int sqlite_backfill_extension(sqlite3 *db, char **err,
+                                     const sqlite3_api_routines *api)
+{
+    (void)err;
+    (void)api;
+    if (sqlite_backfill_fault == 3)
+        sqlite3_commit_hook(db, sqlite_backfill_refuse_commit, NULL);
+    return sqlite3_create_function(db, "backfill_stop", 0, SQLITE_UTF8,
+                                   NULL, sqlite_backfill_stop, NULL, NULL);
+}
+
+static bool sqlite_backfill_fixture(sqlite3 *db, int fault)
+{
+    const char *seed =
+        "CREATE TABLE utxos(address_hash BLOB,script_type INTEGER,value INTEGER,height INTEGER);"
+        "CREATE TABLE node_state(key TEXT PRIMARY KEY,value BLOB);"
+        "CREATE TABLE addresses(address_hash BLOB PRIMARY KEY,script_type INTEGER,"
+        "balance INTEGER,utxo_count INTEGER,first_seen_height INTEGER,last_seen_height INTEGER);"
+        "CREATE INDEX idx_utxo_address ON utxos(address_hash) WHERE address_hash IS NOT NULL;"
+        "INSERT INTO utxos VALUES(X'01',1,30,8),(X'01',2,70,3),(X'02',1,9,12),"
+        "(NULL,1,999,1);";
+    if (sqlite3_exec(db, seed, NULL, NULL, NULL) != SQLITE_OK) return false;
+    const char *sql = "SELECT 1";
+    if (fault == 1)
+        sql = "CREATE TRIGGER refuse_backfill BEFORE INSERT ON addresses BEGIN SELECT RAISE(ABORT,'backfill test'); END";
+    if (fault == 2)
+        sql = "CREATE TRIGGER stop_backfill AFTER INSERT ON addresses BEGIN SELECT backfill_stop(); END";
+    if (fault == 4)
+        sql = "DROP TABLE utxos";
+    if (fault == 6)
+        sql = "WITH RECURSIVE n(x) AS (VALUES(3) UNION ALL SELECT x+1 FROM n WHERE x<10001) "
+              "INSERT INTO utxos SELECT CAST(printf('%08d',x) AS BLOB),1,x,x FROM n";
+    return sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static bool sqlite_backfill_verify(sqlite3 *db, int fault)
+{
+    bool complete = fault == 0 || fault == 6;
+    int64_t marked = sqlite_test_pragma_i64(db,
+        "SELECT count(*) FROM node_state WHERE key='addresses_backfilled' AND value=X'01'");
+    int64_t rows = sqlite_test_pragma_i64(db, "SELECT count(*) FROM addresses");
+    int64_t expected = complete ? (fault == 6 ? 10001 : 2) : (fault == 2 ? 1 : 0);
+    if (marked != (complete ? 1 : 0) || rows != expected) return false;
+    if (!complete) return true;
+    return sqlite_test_pragma_i64(db,
+        "SELECT count(*) FROM addresses WHERE address_hash=X'01' AND script_type=2 "
+        "AND balance=100 AND utxo_count=2 AND first_seen_height=3 AND last_seen_height=8") == 1 &&
+        sqlite_test_pragma_i64(db,
+        "SELECT count(*) FROM addresses WHERE address_hash=X'02' AND script_type=1 "
+        "AND balance=9 AND utxo_count=1 AND first_seen_height=12 AND last_seen_height=12") == 1;
+}
+
+static bool sqlite_backfill_drive(const char *path, int fault)
+{
+    sqlite_backfill_fault = fault;
+    bool hooked = sqlite3_auto_extension((void (*)(void))sqlite_backfill_extension) == SQLITE_OK;
+    thread_registry_reset_for_test();
+    if (fault == 5) thread_registry_request_shutdown();
+    if (hooked) backfill_addresses_thread((void *)path);
+    sqlite3_cancel_auto_extension((void (*)(void))sqlite_backfill_extension);
+    thread_registry_reset_for_test();
+    return hooked;
+}
+
+/* An interrupted partial write is replaced, never added again on retry. */
+static bool sqlite_backfill_retry(sqlite3 *db, const char *path)
+{
+    if (sqlite3_exec(db, "DROP TRIGGER stop_backfill", NULL, NULL, NULL) != SQLITE_OK)
+        return false;
+    backfill_addresses_thread((void *)path);
+    return sqlite_backfill_verify(db, 0);
+}
+
+static bool sqlite_backfill_case(int fault)
+{
+    char dir[256], path[512];
+    char *made = test_mkdtemp(dir, sizeof(dir), "address-backfill");
+    if (!made) return false;
+    snprintf(path, sizeof(path), "%s/node.db", dir);
+    sqlite3 *db = NULL;
+    bool ok = sqlite3_open(path, &db) == SQLITE_OK;
+    ok = ok && sqlite_backfill_fixture(db, fault);
+    if (ok) ok = sqlite_backfill_drive(path, fault);
+    if (ok) ok = sqlite_backfill_verify(db, fault);
+    if (ok && fault == 2) ok = sqlite_backfill_retry(db, path);
+    if (sqlite3_close(db) != SQLITE_OK) ok = false;
+    cleanup_temp_db_dir(dir);
+    printf("SQLite address backfill case %d: %s\n", fault, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static int sqlite_address_backfill_tests(void)
+{
+    int failures = 0;
+    for (int fault = 0; fault <= 6; ++fault)
+        if (!sqlite_backfill_case(fault)) ++failures;
+    return failures;
+}
+
 int test_sqlite(void) {
     int failures = v47_refusal_tests() + v35_refusal_tests() + v39_refusal_tests() + ordinary_refusal_tests() + legacy_refusal_tests();
+    failures += sqlite_address_backfill_tests();
     if (!normal_mode_refusal_case(SQLITE_PRAGMA) || !normal_mode_refusal_case(SQLITE_CREATE_INDEX)) failures++;
 
 #if defined(_WIN32)
