@@ -261,8 +261,10 @@ static void the_clear_retries_until_the_app_has_focus(void)
 
 /* The copy mark: what survives a dead process, and when a later start clears the clipboard. */
 #define MINUTE_MS 60000
+static void mark_parser_tests(const char *dir);
 static void mark_files_hold_only_the_stamp(const char *dir)
 {
+    mark_parser_tests(dir);
     char path[256];
     snprintf(path, sizeof(path), "%s/%s", dir, ZAPP_CLIP_MARK_FILE);
     struct zapp_clip_mark mark = {100, 5000}, back;
@@ -330,6 +332,36 @@ static void recover_leaves_someone_elses_clip(const char *dir)
     assert(access(path, F_OK) != 0);
     assert(zapp_clip_recover(&ops, path, 1000 + 5 * MINUTE_MS) && b.clears == 0);   /* no mark: nothing to do */
     assert(!zapp_clip_recover(NULL, path, 0));
+}
+
+static void write_mark_fixture(const char *path, const char *text, size_t length)
+{
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    assert(fwrite(text, 1, length, f) == length);
+    assert(fclose(f) == 0);
+}
+static void mark_parser_tests(const char *dir)
+{
+    static const char *const bad[] = {"+1 2\n", "1 +2\n", "9223372036854775808 2\n",
+        "-9223372036854775809 2\n", "1 9223372036854775808\n", "1 -9223372036854775809\n",
+        "1 2 junk", "1 2\njunk", "1 2\n\n", "1  2\n", " 1 2\n", "1-2\n"};
+    char path[256];
+    snprintf(path, sizeof(path), "%s/parser-mark", dir);
+    struct zapp_clip_mark mark;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        write_mark_fixture(path, bad[i], strlen(bad[i]));
+        assert(!zapp_clip_mark_load(path, &mark));
+    }
+    write_mark_fixture(path, "1 2\0junk", sizeof("1 2\0junk") - 1);
+    assert(!zapp_clip_mark_load(path, &mark));
+    char oversized[128];
+    memset(oversized, '0', sizeof(oversized));
+    write_mark_fixture(path, oversized, sizeof(oversized));
+    assert(!zapp_clip_mark_load(path, &mark));
+    assert(zapp_clip_mark_save(path, &(struct zapp_clip_mark){INT64_MIN, INT64_MAX}));
+    assert(zapp_clip_mark_load(path, &mark) && mark.stamp == INT64_MIN && mark.copied_ms == INT64_MAX);
+    assert(unlink(path) == 0);
 }
 
 int main(int argc, char **argv)

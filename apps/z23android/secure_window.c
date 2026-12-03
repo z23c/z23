@@ -7,6 +7,9 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
 
 static struct zapp_touch_gate gate;
 
@@ -96,6 +99,29 @@ bool zapp_clip_mark_save(const char *path, const struct zapp_clip_mark *mark)
     if (!ok) (void)unlink(tmp);
     return ok;
 }
+static bool mark_integer(const char **text, int64_t *value)
+{
+    const char *digits = *text;
+    if (*digits == '-') digits++;
+    if (*digits < '0' || *digits > '9') return false;
+    char *end;
+    errno = 0;
+    long long parsed = strtoll(*text, &end, 10);
+    if (errno == ERANGE || parsed < INT64_MIN || parsed > INT64_MAX) return false;
+    *value = (int64_t)parsed;
+    *text = end;
+    return true;
+}
+static bool mark_parse(const char *text, struct zapp_clip_mark *mark)
+{
+    struct zapp_clip_mark parsed;
+    if (!mark_integer(&text, &parsed.stamp) || *text++ != ' ') return false;
+    if (!mark_integer(&text, &parsed.copied_ms)) return false;
+    if (*text == '\n') text++;
+    if (*text) return false;
+    *mark = parsed;
+    return true;
+}
 bool zapp_clip_mark_load(const char *path, struct zapp_clip_mark *mark)
 {
     char text[MARK_TEXT_MAX];
@@ -103,10 +129,9 @@ bool zapp_clip_mark_load(const char *path, struct zapp_clip_mark *mark)
     if (fd < 0) return false;
     ssize_t got = read(fd, text, sizeof(text) - 1);
     (void)close(fd);
-    if (got <= 0) return false;
+    if (got <= 0 || got == (ssize_t)sizeof(text) - 1 || memchr(text, '\0', (size_t)got)) return false;
     text[got] = '\0';
-    int consumed = 0;
-    return sscanf(text, "%" SCNd64 " %" SCNd64 "%n", &mark->stamp, &mark->copied_ms, &consumed) == 2 && consumed > 0;
+    return mark_parse(text, mark);
 }
 void zapp_clip_mark_forget(const char *path, int64_t stamp)
 {

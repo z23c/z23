@@ -20,6 +20,7 @@
 #include <string.h>
 #include <math.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #if defined(_WIN32)
@@ -457,17 +458,38 @@ static bool score_store_path(char *out, size_t cap, bool create)
     return n > 0 && (size_t)n < cap - used;
 }
 
+static bool score_store_suffix(const char *suffix)
+{
+    if (*suffix == '\r') suffix++;
+    if (*suffix == '\n') suffix++;
+    return *suffix == '\0';
+}
+
+static int score_store_parse(const char *line)
+{
+    if (strncmp(line, "v1 ", 3) != 0) return 0;
+    const char *digits = line + 3;
+    if (*digits < '0' || *digits > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    long score = strtol(digits, &end, 10);
+    if (errno == ERANGE || score < 0 || score > INT_MAX || score > 1000000)
+        return 0;
+    return score_store_suffix(end) ? (int)score : 0;
+}
+
 static int score_store_load(void)
 {
-    char path[512], line[64], extra;
+    char path[512], line[64];
     if (!score_store_path(path, sizeof(path), false)) return 0;
     FILE *file = fopen(path, "rb");
     if (!file) return 0;
-    bool ok = fgets(line, sizeof(line), file) != NULL;
-    if (file && fclose(file) != 0) ok = false;
-    int score = 0;
-    return ok && sscanf(line, "v1 %d %c", &score, &extra) == 1 &&
-        score >= 0 && score <= 1000000 ? score : 0;
+    size_t size = fread(line, 1, sizeof(line), file);
+    bool ok = !ferror(file) && size < sizeof(line);
+    if (fclose(file) != 0) ok = false;
+    if (!ok || memchr(line, '\0', size) != NULL) return 0;
+    line[size] = '\0';
+    return score_store_parse(line);
 }
 
 static int score_lock(const char *path)

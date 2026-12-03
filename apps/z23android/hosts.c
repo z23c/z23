@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 
 static const char *text_of(const struct json_value *row, const char *key)
 {
@@ -316,10 +319,26 @@ const char *zapp_fleet_line(const char *report, bool stale, bool paired, char *o
     else snprintf(out, cap, "%s", paired && !n ? "Fleet · checking" : "");
     return out;
 }
+static bool report_count(const char **text, unsigned *value)
+{
+    if (**text < '0' || **text > '9') return false;
+    char *end;
+    errno = 0;
+    unsigned long long parsed = strtoull(*text, &end, 10);
+    if (errno == ERANGE || parsed > UINT_MAX) return false;
+    *text = end;
+    *value = (unsigned)parsed;
+    return true;
+}
 int zapp_fleet_attention(const char *report)
 {
     unsigned healthy = 0, total = 0;
-    if (!report || sscanf(report, "%u of %u hosts in sync", &healthy, &total) != 2 || healthy > total) return 0;
+    if (!report || !report_count(&report, &healthy) || strncmp(report, " of ", 4)) return 0;
+    report += 4;
+    if (!report_count(&report, &total) || strncmp(report, " hosts in sync", 14)) return 0;
+    report += 14;
+    if (*report && *report != '\n') return 0;
+    if (healthy > total || total - healthy > INT_MAX) return 0;
     return (int)(total - healthy);
 }
 /* Label of the first host row a zapp_hosts_format report shows out of sync, or "". */

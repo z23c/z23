@@ -46,7 +46,10 @@ static void refusals(void)
         "confirm r1 0123456789abcdef0123456789abcde", "confirm r1 0123456789ABCDEF0123456789ABCDEF",
         "confirm r1 0123456789abcdef0123456789abcdef0", "confirm r1 '; touch x; '0123456789abcdef",
         "confirm r1  " ID, "confirm  r1 " ID, "errors r1111111111111111",
-        "plugins", "plugins r3", "plugins r1 ", "plugins r1;id", "plugin r1"};
+        "plugins", "plugins r3", "plugins r1 ", "plugins r1;id", "plugin r1",
+        "errorsr1", "errors\tr1", "errors  r1", "errors\nr1",
+        "abcdefghijklmnop r1", "errors abcdefghijklmnop", "errors r1!",
+        "confirm r1 " ID " junk", "errors r1\r"};
     struct fake f = {0};
     struct zapp_ops ops = {.exec = fake_exec, .ctx = &f};
     for (size_t i = 0; i < sizeof(refused) / sizeof(*refused); i++) {

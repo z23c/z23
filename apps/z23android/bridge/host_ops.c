@@ -17,23 +17,39 @@ static bool plan_id_valid(const char *id)
 {
     return strlen(id) == ZAPP_OPS_PLAN_ID && strspn(id, "0123456789abcdef") == ZAPP_OPS_PLAN_ID;
 }
+static const char *scope_tokens(const char *scope, char word[16], char *label, size_t cap)
+{
+    size_t n = strspn(scope, "abcdefghijklmnopqrstuvwxyz");
+    if (!n || n >= 16 || scope[n] != ' ') return NULL;
+    memcpy(word, scope, n);
+    word[n] = 0;
+    scope += n + 1;
+    n = strspn(scope, "abcdefghijklmnopqrstuvwxyz0123456789-");
+    if (!n || n >= cap) return NULL;
+    memcpy(label, scope, n);
+    label[n] = 0;
+    return scope + n;
+}
+static bool scope_plan(size_t kind, const char *rest, char plan_id[ZAPP_OPS_PLAN_ID + 1])
+{
+    if (kind != ZAPP_OPS_CONFIRM) return *rest == 0;
+    if (*rest++ != ' ' || !plan_id_valid(rest)) return false;
+    memcpy(plan_id, rest, ZAPP_OPS_PLAN_ID + 1);
+    return true;
+}
 const struct zapp_fleet_host *zapp_ops_parse(const struct zapp_fleet_host *hosts, size_t count,
                                              const char *scope, enum zapp_ops_action *action,
                                              char plan_id[ZAPP_OPS_PLAN_ID + 1])
 {
     char word[16], label[sizeof(hosts->label)];
-    int used = 0;
     plan_id[0] = 0;
-    if (!hosts || !scope || strlen(scope) > 80 || count > ZAPP_OPS_HOSTS ||
-        sscanf(scope, "%15[a-z] %15[a-z0-9-]%n", word, label, &used) < 2) return NULL;
+    if (!hosts || !scope || strlen(scope) > 80 || count > ZAPP_OPS_HOSTS) return NULL;
+    const char *rest = scope_tokens(scope, word, label, sizeof(label));
+    if (!rest) return NULL;
     size_t kind = 0;
     while (kind < sizeof(action_words) / sizeof(action_words[0]) && strcmp(word, action_words[kind])) kind++;
-    const char *rest = scope + used;
     if (kind == sizeof(action_words) / sizeof(action_words[0])) return NULL;
-    if (kind == ZAPP_OPS_CONFIRM) {
-        if (*rest++ != ' ' || !plan_id_valid(rest)) return NULL;
-        memcpy(plan_id, rest, ZAPP_OPS_PLAN_ID + 1);
-    } else if (*rest) return NULL;
+    if (!scope_plan(kind, rest, plan_id)) return NULL;
     for (size_t i = 0; i < count; i++)
         if (!strcmp(hosts[i].label, label)) { *action = (enum zapp_ops_action)kind; return &hosts[i]; }
     plan_id[0] = 0;

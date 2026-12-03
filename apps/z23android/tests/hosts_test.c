@@ -5,11 +5,32 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
+
+static void attention_parser_tests(void)
+{
+    static const char *const bad[] = {"-1 of 5 hosts in sync", "+1 of 5 hosts in sync",
+        "4294967296 of 1 hosts in sync", "1 of 4294967296 hosts in sync",
+        "18446744073709551616 of 5 hosts in sync", "1 of 2 hosts in sync junk",
+        "1 of 2", "1 of 2 hosts in synced", "1  of 2 hosts in sync",
+        "1 of +2 hosts in sync", "1 of -2 hosts in sync", " 1 of 2 hosts in sync",
+        "3 of 2 hosts in sync", "1 of 2 hosts in sync\rjunk"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) assert(zapp_fleet_attention(bad[i]) == 0);
+    assert(zapp_fleet_attention(NULL) == 0);
+    assert(zapp_fleet_attention("1 of 2 hosts in sync") == 1);
+    assert(zapp_fleet_attention("1 of 2 hosts in sync\nr1 · not synced\n") == 1);
+    char report[128];
+    snprintf(report, sizeof(report), "%u of %u hosts in sync", UINT_MAX - 1, UINT_MAX);
+    assert(zapp_fleet_attention(report) == 1);
+    snprintf(report, sizeof(report), "0 of %u hosts in sync", UINT_MAX);
+    assert(zapp_fleet_attention(report) == 0);
+}
 
 /* A busy node may answer its status without the synced field; only "no" holds a host apart. A host
  * that answers the probe while its node gives no height says that its node is not answering. */
 static void sync_rule_tests(void)
 {
+    attention_parser_tests();
     static const char unsure[] = "{\"hosts\":["
         "{\"host\":\"a\",\"reachable\":true,\"synced\":\"unknown\",\"blocker\":\"STATUS_SOURCE_UNAVAILABLE\","
         "\"height\":3301698,\"reference_height\":3301698,\"disk_free_gb\":50},"
