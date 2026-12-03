@@ -101,6 +101,10 @@ zcl_fleet_row_pq_validate(const struct zcl_fleet_row_pq *row)
     if (row->version != ZCL_FLEET_ROW_PQ_VERSION ||
         row->alg != ZCL_FLEET_PQ_ALG_SLHDSA_SHAKE_192S)
         return ZCL_FLEET_MALFORMED;
+    uint8_t derived[ZCL_FLEET_ID_BYTES];
+    zcl_fleet_pq_box_id(row->signer_pk, derived);
+    if (!pq_ct_memeq(derived, row->box_id, sizeof derived))
+        return ZCL_FLEET_NOT_OWNER;
     const struct zcl_fleet_row_fields fields = {
         .seq = row->seq,
         .kind = row->kind,

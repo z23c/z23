@@ -918,6 +918,8 @@ static bool fl_replay_routes(void)
     return true;
 }
 
+static int fl_security_boundaries(const char *root);
+
 static int fl_history_cases(const char *root)
 {
     int failures = 0;
@@ -987,6 +989,7 @@ static int fl_history_cases(const char *root)
     }
 _test_next:
     fl_box_close(&b);
+    failures += fl_security_boundaries(root);
     return failures;
 }
 
@@ -1877,11 +1880,11 @@ static int fl_row_hash_pq_tamper_cases(const struct zcl_fleet_row_pq *signed_row
 
         *tamper = *signed_row;
         tamper->signer_pk[ZCL_FLEET_PQ_PK_BYTES - 1u] ^= 0x80;
-        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_NOT_OWNER);
 
         *tamper = *signed_row;
         tamper->box_id[0] ^= 0x04;
-        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_NOT_OWNER);
 
         *tamper = *signed_row;
         tamper->prev_hash[31] ^= 0x02;
@@ -1909,6 +1912,42 @@ static int fl_row_hash_pq_tamper_cases(const struct zcl_fleet_row_pq *signed_row
         PASS();
     } _test_next:;
     free(tamper);
+    return failures;
+}
+
+static int fl_pq_owner_spoof(const struct zcl_fleet_row_pq *row,
+                            const uint8_t *sk)
+{
+    int failures = 0;
+    struct zcl_fleet_row_pq forged = *row, decoded;
+    uint8_t wire[ZCL_FLEET_ROW_PQ_MAX_BYTES];
+    TEST("fleet ledger PQ: valid signature cannot claim another box") {
+        size_t n = zcl_fleet_row_pq_encode(row, wire, sizeof wire);
+        ASSERT(n > ZCL_FLEET_PQ_SIG_BYTES);
+        size_t body = n - ZCL_FLEET_PQ_SIG_BYTES;
+        wire[24] ^= 1; /* first box_id byte, after counts, seq and time */
+        forged.box_id[0] ^= 1;
+        const uint8_t *ctx = (const uint8_t *)ZCL_FLEET_ROW_PQ_DOMAIN;
+        size_t ctx_len = sizeof(ZCL_FLEET_ROW_PQ_DOMAIN) - 1;
+        ASSERT_EQ(zcl_slhdsa_sign_deterministic(ZCL_SLHDSA_SHAKE_192S,
+            sk, ZCL_FLEET_PQ_SK_BYTES, wire, body, ctx, ctx_len,
+            forged.sig, sizeof forged.sig), ZCL_SLHDSA_OK);
+        ASSERT_EQ(zcl_slhdsa_verify(ZCL_SLHDSA_SHAKE_192S,
+            row->signer_pk, sizeof row->signer_pk, wire, body, ctx, ctx_len,
+            forged.sig, sizeof forged.sig), ZCL_SLHDSA_OK);
+        memcpy(wire + body, forged.sig, sizeof forged.sig);
+        ASSERT_EQ(zcl_fleet_row_pq_validate(&forged), ZCL_FLEET_NOT_OWNER);
+        ASSERT_EQ(zcl_fleet_row_pq_verify(&forged), ZCL_FLEET_NOT_OWNER);
+        size_t consumed = 99;
+        ASSERT_EQ(zcl_fleet_row_pq_decode(wire, n, &decoded, &consumed),
+                  ZCL_FLEET_NOT_OWNER);
+        ASSERT_EQ(consumed, (size_t)0);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)&decoded, sizeof decoded));
+        ASSERT_EQ(zcl_fleet_row_pq_sign_deterministic(&forged, sk),
+                  ZCL_FLEET_NOT_OWNER);
+        ASSERT(fl_bytes_all_zero(forged.sig, sizeof forged.sig));
+        PASS();
+    } _test_next:;
     return failures;
 }
 
@@ -2084,6 +2123,7 @@ static int fl_row_hash_pq_192s(void)
     if (have_signed) {
         failures += fl_row_hash_pq_decode_negatives(wire, wire_len);
         failures += fl_row_hash_pq_tamper_cases(r1);
+        failures += fl_pq_owner_spoof(r1, sk);
         failures += fl_row_hash_pq_policy_cases(r1, sk);
     }
 
@@ -2093,6 +2133,207 @@ static int fl_row_hash_pq_192s(void)
     free(dec);
     free(r2);
     free(r1);
+    return failures;
+}
+
+static int fl_read_boundaries(const char *root)
+{
+    int failures = 0;
+    struct fl_box b = {0};
+    TEST("fleet ledger: read cursors and unknown boxes never create files") {
+        ASSERT(fl_box_open(&b, root, "read-boundaries", 0x81));
+        uint8_t unknown[32] = {0x99}, wire[1024];
+        char hex[65], path[480];
+        zcl_hex_encode(unknown, sizeof unknown, hex);
+        ASSERT((size_t)snprintf(path, sizeof path, "%s/peer/%s.chainlog",
+                               b.dir, hex) < sizeof path);
+        size_t len = 99;
+        uint64_t last = 99;
+        ASSERT_EQ(zcl_fleet_ledger_read_since(b.ledger, unknown, 0,
+            wire, sizeof wire, &len, &last), ZCL_FLEET_ARGUMENT);
+        ASSERT_EQ(len, (size_t)0);
+        ASSERT_EQ(last, UINT64_C(0));
+        ASSERT(access(path, F_OK) != 0);
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_MUSE, 7, 3, "read"),
+                  ZCL_FLEET_OK);
+        ASSERT_EQ(zcl_fleet_ledger_read_since(b.ledger, b.box_id, UINT64_MAX,
+            wire, sizeof wire, &len, &last), ZCL_FLEET_ARGUMENT);
+        ASSERT_EQ(len, (size_t)0);
+        ASSERT_EQ(last, UINT64_MAX);
+        ASSERT((size_t)snprintf(path, sizeof path, "%s/self.chainlog", b.dir)
+               < sizeof path);
+        ASSERT(chmod(path, 0400) == 0);
+        ASSERT_EQ(zcl_fleet_ledger_read_since(b.ledger, b.box_id, 0,
+            wire, sizeof wire, &len, &last), ZCL_FLEET_OK);
+        ASSERT(len > 0);
+        ASSERT_EQ(last, UINT64_C(1));
+        ASSERT(chmod(path, 0600) == 0);
+        ASSERT(unlink(path) == 0);
+        ASSERT_EQ(zcl_fleet_ledger_read_since(b.ledger, b.box_id, 0,
+            wire, sizeof wire, &len, &last), ZCL_FLEET_IO);
+        ASSERT(access(path, F_OK) != 0);
+        PASS();
+    } _test_next:;
+    fl_box_close(&b);
+    return failures;
+}
+
+/* A real chainlog frame, including its outer checksum, so replay alone
+ * must reject extra bytes after a valid signed row. */
+static bool fl_raw_frame(struct fl_box *b, const uint8_t *wire, size_t len)
+{
+    char path[400];
+    if ((size_t)snprintf(path, sizeof path, "%s/self.chainlog", b->dir) >= sizeof path)
+        return false;
+    uint8_t stream[32];
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, (const unsigned char *)"zcl.fleet_ledger.chain.v1",
+                   sizeof("zcl.fleet_ledger.chain.v1"));
+    sha3_256_write(&ctx, b->box_id, sizeof b->box_id);
+    sha3_256_finalize(&ctx, stream);
+    struct zcl_chainlog_report report;
+    struct zcl_chainlog *log = zcl_chainlog_open(path, stream, &report);
+    if (!log) return false;
+    bool ok = zcl_chainlog_append(log, 1, wire, len, NULL, NULL) == ZCL_CHAINLOG_OK;
+    zcl_chainlog_close(log);
+    return ok;
+}
+
+static int fl_frame_boundary(const char *root)
+{
+    int failures = 0;
+    struct fl_box b = {0};
+    TEST("fleet ledger: replay rejects trailing bytes in a signed row frame") {
+        ASSERT(fl_box_open(&b, root, "frame-boundary", 0x82));
+        ASSERT_EQ(fl_add_vital(&b, "box.load1", 7), ZCL_FLEET_OK);
+        uint8_t wire[ZCL_FLEET_ROW_MAX_BYTES + 1];
+        size_t n = fl_rows_of(&b, wire, sizeof wire);
+        ASSERT(n > 0);
+        struct zcl_fleet_row row;
+        ASSERT_EQ(zcl_fleet_row_decode(wire, n, &row, NULL), ZCL_FLEET_OK);
+        row.seq = 2;
+        zcl_fleet_row_hash(wire, n, row.prev_hash);
+        ASSERT_EQ(zcl_fleet_row_sign(&row, b.seed), ZCL_FLEET_OK);
+        n = zcl_fleet_row_encode(&row, wire, sizeof wire);
+        ASSERT(n > 0);
+        wire[n++] = 0x5a;
+        ASSERT(fl_raw_frame(&b, wire, n));
+        fl_box_close(&b);
+        struct zcl_fleet_report report;
+        b.ledger = zcl_fleet_ledger_open(b.dir, b.box_id, b.signer, &report);
+        ASSERT(b.ledger == NULL);
+        ASSERT_EQ(report.status, ZCL_FLEET_MALFORMED);
+        ASSERT_EQ(report.first_bad_seq, UINT64_C(2));
+        struct zcl_fleet_vitals_history page;
+        ASSERT_EQ(zcl_fleet_ledger_vitals_history_readonly(b.dir, b.box_id,
+            b.signer, b.box_id, -1, 0, 64, &page, &report), ZCL_FLEET_MALFORMED);
+        ASSERT(fl_history_page_unpublished(&page));
+        PASS();
+    } _test_next:;
+    fl_box_close(&b);
+    return failures;
+}
+
+static int fl_self_alias(const char *root)
+{
+    int failures = 0;
+    struct fl_box b = {0};
+    TEST("fleet ledger: peer self alias is ignored without double indexing") {
+        ASSERT(fl_box_open(&b, root, "self-alias", 0x83));
+        ASSERT_EQ(fl_add_usage(&b, ZCL_FLEET_PROVIDER_MUSE, 7, 3, "self"),
+                  ZCL_FLEET_OK);
+        char hex[65], path[480];
+        zcl_hex_encode(b.box_id, sizeof b.box_id, hex);
+        ASSERT((size_t)snprintf(path, sizeof path, "%s/peer/%s.chainlog",
+                               b.dir, hex) < sizeof path);
+        FILE *alias = fopen(path, "wb");
+        ASSERT(alias != NULL);
+        ASSERT_EQ(fclose(alias), 0);
+        fl_box_close(&b);
+        struct zcl_fleet_report report;
+        b.ledger = zcl_fleet_ledger_open(b.dir, b.box_id, b.signer, &report);
+        ASSERT(b.ledger);
+        ASSERT_EQ(report.boxes, UINT64_C(1));
+        ASSERT_EQ(report.rows, UINT64_C(1));
+        struct zcl_fleet_box_status box;
+        ASSERT_EQ(zcl_fleet_ledger_boxes(b.ledger, &box, 1), (size_t)1);
+        ASSERT_EQ(box.rows, UINT64_C(1));
+        struct zcl_fleet_bucket bucket;
+        ASSERT(fl_usage_bucket(b.ledger, ZCL_FLEET_PROVIDER_MUSE, b.box_id,
+                               &bucket, NULL));
+        ASSERT_EQ(bucket.rows, UINT64_C(1));
+        ASSERT_EQ(bucket.value[ZCL_FLEET_PAIR_TOKENS_IN], INT64_C(7));
+        PASS();
+    } _test_next:;
+    fl_box_close(&b);
+    return failures;
+}
+
+#if !defined(_WIN32)
+static int fl_future_aging(const char *root)
+{
+    int failures = 0;
+    struct fl_box b = {0}, peer = {0};
+    const clock_iface_t *saved = clock_default();
+    const clock_iface_t fixed = { .now_wall_ms = fl_latest_wall,
+        .now_monotonic_ns = fl_export_monotonic_ns };
+    fl_latest_wall_ms = INT64_C(1800000000000);
+    clock_set_default(&fixed);
+    TEST("fleet ledger: future peer rows preserve today's cells across replay") {
+        ASSERT(fl_box_open(&b, root, "future-aging", 0x84));
+        ASSERT(fl_box_open(&peer, root, "future-source", 0x85));
+        ASSERT_EQ(fl_add_vital(&b, "box.load1", 7), ZCL_FLEET_OK);
+        ASSERT_EQ(fl_add_vital(&peer, "box.load1", 9), ZCL_FLEET_OK);
+        uint8_t wire[ZCL_FLEET_ROW_MAX_BYTES];
+        size_t n = fl_rows_of(&peer, wire, sizeof wire);
+        ASSERT(n > 0);
+        struct zcl_fleet_row row;
+        ASSERT_EQ(zcl_fleet_row_decode(wire, n, &row, NULL), ZCL_FLEET_OK);
+        row.ts_unix = INT64_C(4294967296);
+        ASSERT_EQ(zcl_fleet_row_sign(&row, peer.seed), ZCL_FLEET_OK);
+        n = zcl_fleet_row_encode(&row, wire, sizeof wire);
+        ASSERT(n > 0);
+        size_t accepted = 0;
+        ASSERT_EQ(zcl_fleet_ledger_replicate(b.ledger, peer.box_id, peer.signer,
+            wire, n, &accepted), ZCL_FLEET_OK);
+        ASSERT_EQ(accepted, (size_t)1);
+        struct zcl_fleet_query q = {.kind = ZCL_FLEET_KIND_VITALS,
+            .days = 1, .now_unix = INT64_C(1800000000)};
+        struct zcl_fleet_bucket bucket[2];
+        size_t count = 0;
+        for (unsigned pass = 0; pass < 2; pass++) {
+            ASSERT_EQ(zcl_fleet_ledger_query(b.ledger, &q, bucket, 2, &count, NULL),
+                      ZCL_FLEET_OK);
+            ASSERT_EQ(count, (size_t)1);
+            ASSERT_EQ(bucket[0].value[ZCL_FLEET_PAIR_VALUE], INT64_C(7));
+            fl_box_close(&b);
+            struct zcl_fleet_report report;
+            b.ledger = zcl_fleet_ledger_open(b.dir, b.box_id, b.signer, &report);
+            ASSERT(b.ledger);
+        }
+        q.now_unix = row.ts_unix;
+        ASSERT_EQ(zcl_fleet_ledger_query(b.ledger, &q, bucket, 2, &count, NULL),
+                  ZCL_FLEET_OK);
+        ASSERT_EQ(count, (size_t)1);
+        ASSERT_EQ(bucket[0].value[ZCL_FLEET_PAIR_VALUE], INT64_C(9));
+        PASS();
+    } _test_next:;
+    clock_set_default(saved);
+    fl_box_close(&peer);
+    fl_box_close(&b);
+    return failures;
+}
+#endif
+
+static int fl_security_boundaries(const char *root)
+{
+    int failures = fl_read_boundaries(root);
+    failures += fl_frame_boundary(root);
+    failures += fl_self_alias(root);
+#if !defined(_WIN32)
+    failures += fl_future_aging(root);
+#endif
     return failures;
 }
 

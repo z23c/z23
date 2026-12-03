@@ -32,7 +32,10 @@ enum zcl_fleet_status fleet_replay_verify_row(const uint8_t *buf, size_t len,
     uint64_t seq, const uint8_t *box, const uint8_t *expect,
     struct zcl_fleet_row *row)
 {
-    enum zcl_fleet_status status = zcl_fleet_row_decode(buf, len, row, NULL);
+    size_t consumed = 0;
+    enum zcl_fleet_status status = zcl_fleet_row_decode(buf, len, row, &consumed);
+    if (status == ZCL_FLEET_OK && consumed != len)
+        return ZCL_FLEET_MALFORMED;
     if (status == ZCL_FLEET_OK && row->seq != seq)
         status = ZCL_FLEET_SEQUENCE;
     if (status == ZCL_FLEET_OK &&

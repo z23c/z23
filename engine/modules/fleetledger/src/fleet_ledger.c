@@ -387,8 +387,12 @@ static void index_row(struct zcl_fleet_ledger *l, uint8_t box,
 {
     latest_index_row(l, box, row);
     uint32_t day = zcl_fleet_day_of(row->ts_unix);
-    if (day > l->newest_day) {
-        l->newest_day = day;
+    /* Retain the recorded day, but never let a peer's future clock evict
+     * present-day cells, including when rebuilding the index from disk. */
+    uint32_t today = zcl_fleet_day_of((int64_t)platform_time_wall_time_t());
+    uint32_t aging_day = day < today ? day : today;
+    if (aging_day > l->newest_day) {
+        l->newest_day = aging_day;
         index_age_out(l);
     }
     bool in_window = l->newest_day + 1 < ZCL_FLEET_INDEX_DAYS ||
@@ -636,6 +640,21 @@ static bool ledger_directory(const char *path, bool read_only)
 /* Every peer replica in `<dir>/peer` whose name is a 64-hex box id. A name
  * that is not one is not adopted: a file this store did not write is not a
  * box, and guessing would let anything dropped in the directory become one. */
+static bool peer_file_id(const struct zcl_fleet_ledger *l, const char *name,
+                          uint8_t id[ZCL_FLEET_ID_BYTES])
+{
+    static const char suffix[] = ".chainlog";
+    if (!name || strlen(name) != 2 * ZCL_FLEET_ID_BYTES + sizeof suffix - 1 ||
+        strcmp(name + 2 * ZCL_FLEET_ID_BYTES, suffix) != 0)
+        return false;
+    char hex[2 * ZCL_FLEET_ID_BYTES + 1];
+    memcpy(hex, name, 2 * ZCL_FLEET_ID_BYTES);
+    hex[2 * ZCL_FLEET_ID_BYTES] = '\0';
+    if (!zcl_hex_decode_lower(hex, id, ZCL_FLEET_ID_BYTES))
+        return false;
+    return !l->have_self || memcmp(id, l->self_id, ZCL_FLEET_ID_BYTES) != 0;
+}
+
 static enum zcl_fleet_status load_peers(struct zcl_fleet_ledger *l,
                                         struct zcl_fleet_report *report)
 {
@@ -654,18 +673,9 @@ static enum zcl_fleet_status load_peers(struct zcl_fleet_ledger *l,
         return ZCL_FLEET_IO;
 
     enum zcl_fleet_status status = ZCL_FLEET_OK;
-    static const char suffix[] = ".chainlog";
-    const size_t name_len = 2 * ZCL_FLEET_ID_BYTES + sizeof suffix - 1;
     for (size_t i = 0; i < files.count && status == ZCL_FLEET_OK; i++) {
-        const char *name = files.entries[i].name;
-        if (!name || strlen(name) != name_len ||
-            strcmp(name + 2 * ZCL_FLEET_ID_BYTES, suffix) != 0)
-            continue;
-        char hex[2 * ZCL_FLEET_ID_BYTES + 1];
-        memcpy(hex, name, 2 * ZCL_FLEET_ID_BYTES);
-        hex[2 * ZCL_FLEET_ID_BYTES] = '\0';
         uint8_t id[ZCL_FLEET_ID_BYTES];
-        if (!zcl_hex_decode_lower(hex, id, ZCL_FLEET_ID_BYTES))
+        if (!peer_file_id(l, files.entries[i].name, id))
             continue;
         struct fleet_box *box = box_intern(l, id, false);
         if (!box) {
@@ -964,6 +974,31 @@ uint64_t zcl_fleet_ledger_peer_seq(const struct zcl_fleet_ledger *ledger,
     return box ? box->last_seq : 0;
 }
 
+static enum zcl_fleet_status chain_read_since(struct zcl_chainlog *log,
+    uint64_t since_seq, uint8_t *out, size_t cap, size_t *len,
+    uint64_t *last_seq)
+{
+    uint64_t total = zcl_chainlog_count(log);
+    size_t written = 0;
+    uint64_t sent = 0;
+    for (uint64_t seq = since_seq + 1;
+         seq <= total && sent < ZCL_FLEET_BATCH_MAX; seq++) {
+        size_t row_len = 0;
+        uint8_t buf[ZCL_FLEET_ROW_MAX_BYTES];
+        if (!chain_frame_read(log, seq, buf, sizeof buf, &row_len))
+            return ZCL_FLEET_IO;
+        if (row_len > cap - written)
+            break; /* a short answer, not a truncated row */
+        memcpy(out + written, buf, row_len);
+        written += row_len;
+        sent++;
+        if (last_seq)
+            *last_seq = seq;
+    }
+    *len = written;
+    return ZCL_FLEET_OK;
+}
+
 enum zcl_fleet_status zcl_fleet_ledger_read_since(
     struct zcl_fleet_ledger *ledger, const uint8_t box_id[ZCL_FLEET_ID_BYTES],
     uint64_t since_seq, uint8_t *out, size_t cap, size_t *len,
@@ -974,42 +1009,25 @@ enum zcl_fleet_status zcl_fleet_ledger_read_since(
     *len = 0;
     if (last_seq)
         *last_seq = since_seq;
+    if (since_seq == UINT64_MAX || !box_find(ledger, box_id))
+        return ZCL_FLEET_ARGUMENT;
     char path[600];
     if (!chain_path(ledger, box_id, path, sizeof path))
         return ZCL_FLEET_ARGUMENT;
     uint8_t stream[32];
     chain_stream(box_id, stream);
     struct zcl_chainlog_report rep;
-    struct zcl_chainlog *log = ledger_chain_open(ledger, path, stream, &rep);
+    struct zcl_chainlog *log = zcl_chainlog_open_readonly(path, stream, &rep);
     if (!log)
         return ZCL_FLEET_IO;
-
-    enum zcl_fleet_status status = ZCL_FLEET_OK;
-    uint64_t total = zcl_chainlog_count(log);
-    size_t written = 0;
-    uint64_t sent = 0;
-    for (uint64_t seq = since_seq + 1;
-         seq <= total && sent < ZCL_FLEET_BATCH_MAX; seq++) {
-        uint32_t kind = 0;
-        size_t row_len = 0;
-        uint8_t buf[ZCL_FLEET_ROW_MAX_BYTES];
-        if (zcl_chainlog_read(log, seq, &kind, buf, sizeof buf, &row_len) !=
-                ZCL_CHAINLOG_OK ||
-            kind != FLEET_CHAINLOG_KIND) {
-            status = ZCL_FLEET_IO;
-            break;
-        }
-        if (written + row_len > cap)
-            break; /* a short answer, not a truncated row */
-        memcpy(out + written, buf, row_len);
-        written += row_len;
-        sent++;
-        if (last_seq)
-            *last_seq = seq;
+    if (rep.torn_bytes) {
+        zcl_chainlog_close(log);
+        return ZCL_FLEET_IO;
     }
+
+    enum zcl_fleet_status status = chain_read_since(log, since_seq, out, cap,
+                                                   len, last_seq);
     zcl_chainlog_close(log);
-    if (status == ZCL_FLEET_OK)
-        *len = written;
     return status;
 }
 
@@ -1173,7 +1191,7 @@ static enum zcl_fleet_status replicate_store(
         stored++;
     }
     zcl_chainlog_close(log);
-    if (status == ZCL_FLEET_OK && accepted)
+    if (accepted)
         *accepted = stored;
     return status;
 }
