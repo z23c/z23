@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -158,6 +159,23 @@ bool boot_consensus_bundle_marker_exists(const char *datadir)
            PLATFORM_FILE_METADATA_OK;
 }
 
+static bool marker_parse_height(const char *line, int32_t *height)
+{
+    if (strncmp(line, "height=", 7) != 0)
+        return false;
+    if (line[7] < '0' || line[7] > '9')
+        return false;
+    errno = 0;
+    char *end = NULL;
+    long long value = strtoll(line + 7, &end, 10);
+    if (errno == ERANGE || value < 0 || value > INT32_MAX)
+        return false;
+    if (*end != '\0' && *end != '\n' && *end != '\r')
+        return false;
+    *height = (int32_t)value;
+    return true;
+}
+
 bool boot_consensus_bundle_marker_height(const char *datadir, int32_t *height)
 {
     char path[1200];
@@ -170,11 +188,7 @@ bool boot_consensus_bundle_marker_height(const char *datadir, int32_t *height)
     bool found = false;
     int lines = 0;
     while (!found && lines++ < 8 && fgets(line, sizeof(line), fp)) {
-        long long h = 0;
-        if (sscanf(line, "height=%lld", &h) == 1 && h >= 0 && h <= INT32_MAX) {
-            *height = (int32_t)h;
-            found = true;
-        }
+        found = marker_parse_height(line, height);
     }
     fclose(fp);
     return found;

@@ -19,6 +19,7 @@
 
 #include "storage/census_read.h"
 
+#include "base/hex.h"
 #include "net/netaddr.h"
 #include "util/ar_step_readonly.h"
 #include "util/log_macros.h"
@@ -626,39 +627,52 @@ bool census_read_graph(census_reader *r, struct census_graph_stats *out)
 /* ── test fixture helpers ────────────────────────────────────────────── */
 
 #ifdef ZCL_TESTING
+static bool census_ip_group(const char **cursor, unsigned int base,
+                            unsigned int *value)
+{
+    unsigned int digits = 0;
+    unsigned int max_digits = base == 10 ? 3 : 4;
+    *value = 0;
+    int digit;
+    while ((digit = zcl_hex_nibble((unsigned char)**cursor, true)) >= 0) {
+        if ((unsigned int)digit >= base || digits == max_digits)
+            return false;
+        *value = *value * base + (unsigned int)digit;
+        ++*cursor;
+        ++digits;
+    }
+    return digits != 0 && *value <= (base == 10 ? 255u : 65535u);
+}
+
 /* Parse a display ip string (dotted IPv4, or the 8-group hex IPv6 form
  * net_addr_to_string emits) into the 16-byte blob node_census/census_observations
  * store. Returns false on a malformed address. */
 static bool census_ip_to_blob(const char *ip, unsigned char out[16])
 {
-    if (!ip || !ip[0])
+    if (!ip)
         return false;
-    if (strchr(ip, ':')) {
-        /* net_addr_to_string always emits exactly 8 colon-separated hex groups
-         * (no "::" compression), so parse that exact form. */
-        unsigned int g[8];
-        int n = sscanf(ip, "%x:%x:%x:%x:%x:%x:%x:%x",
-                       &g[0], &g[1], &g[2], &g[3], &g[4], &g[5], &g[6], &g[7]);
-        if (n != 8)
+    bool ipv6 = strchr(ip, ':') != NULL;
+    unsigned int groups = ipv6 ? 8 : 4;
+    unsigned int base = ipv6 ? 16 : 10;
+    char separator = ipv6 ? ':' : '.';
+    if (!ipv6)
+        memcpy(out, pchIPv4Prefix, 12);
+    for (unsigned int i = 0; i < groups; ++i) {
+        unsigned int value;
+        if (!census_ip_group(&ip, base, &value))
             return false;
-        for (int i = 0; i < 8; i++) {
-            if (g[i] > 0xffff)
-                return false;
-            out[i * 2] = (unsigned char)(g[i] >> 8);
-            out[i * 2 + 1] = (unsigned char)(g[i] & 0xff);
+        if (ipv6) {
+            out[i * 2] = (unsigned char)(value >> 8);
+            out[i * 2 + 1] = (unsigned char)value;
+        } else {
+            out[12 + i] = (unsigned char)value;
         }
-        return true;
+        if (i + 1 == groups)
+            return *ip == '\0';
+        if (*ip++ != separator)
+            return false;
     }
-    unsigned int a, b, c, d;
-    if (sscanf(ip, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
-        a > 255 || b > 255 || c > 255 || d > 255)
-        return false;
-    memcpy(out, pchIPv4Prefix, 12);
-    out[12] = (unsigned char)a;
-    out[13] = (unsigned char)b;
-    out[14] = (unsigned char)c;
-    out[15] = (unsigned char)d;
-    return true;
+    return false;
 }
 
 static sqlite3 *census_open_rw(const char *path)

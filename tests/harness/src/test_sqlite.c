@@ -1078,6 +1078,51 @@ static void check_sqlite_18_sqlite_second_process_cannot_boot_open_a(int *failur
     else { printf("FAIL\n"); (*failures)++; }
 }
 
+static _Atomic unsigned snapshot_readonly_tuning_seen;
+
+static int snapshot_readonly_tuning_trace(unsigned event, void *ctx,
+                                         void *stmt, void *sql)
+{
+    (void)ctx;
+    (void)stmt;
+    if (event == SQLITE_TRACE_STMT && sql &&
+        strncmp(sql, "PRAGMA mmap_size=", 17) == 0)
+        atomic_fetch_add(&snapshot_readonly_tuning_seen, 1);
+    return 0;
+}
+
+static int snapshot_readonly_tuning_extension(sqlite3 *db, char **error,
+                                              const sqlite3_api_routines *api)
+{
+    (void)error;
+    (void)api;
+    if (sqlite3_db_readonly(db, "main") == 1)
+        return sqlite3_trace_v2(db, SQLITE_TRACE_STMT,
+                                snapshot_readonly_tuning_trace, NULL);
+    return SQLITE_OK;
+}
+
+static bool snapshot_readonly_tuned_job(const char *dir_path)
+{
+    struct snapshot_tx_index_job job;
+    int result = -1;
+    snapshot_tx_index_job_init(&job);
+    atomic_store(&snapshot_readonly_tuning_seen, 0);
+    bool ok = !snapshot_tx_index_job_is_started(&job) &&
+        sqlite3_auto_extension(
+            (void (*)(void))snapshot_readonly_tuning_extension) == SQLITE_OK;
+    if (ok)
+        ok = snapshot_tx_index_job_start(&job, dir_path);
+    bool started = snapshot_tx_index_job_is_started(&job);
+    if (started)
+        ok = snapshot_tx_index_job_join(&job, &result) && ok;
+    sqlite3_cancel_auto_extension(
+        (void (*)(void))snapshot_readonly_tuning_extension);
+    return ok && started && result == 0 &&
+        !snapshot_tx_index_job_is_started(&job) &&
+        atomic_load(&snapshot_readonly_tuning_seen) > 0;
+}
+
 static void check_sqlite_19_sqlite_snapshot_tx_index_job_starts_and_(int *failures)
 {
     printf("SQLite snapshot tx-index job starts and joins cleanly... ");
@@ -1085,27 +1130,17 @@ static void check_sqlite_19_sqlite_snapshot_tx_index_job_starts_and_(int *failur
     char *dir_path = test_mkdtemp(dir_template, sizeof dir_template, "zclassic23-tx-index-job");
     char db_path[1024];
     struct node_db ndb;
-    struct snapshot_tx_index_job job;
-    int result = -1;
     bool ok = dir_path != NULL;
 
     memset(&ndb, 0, sizeof(ndb));
-    snapshot_tx_index_job_init(&job);
-    ok = ok && !snapshot_tx_index_job_is_started(&job);
     if (ok) {
         snprintf(db_path, sizeof(db_path), "%s/node.db", dir_path);
         ok = node_db_open(&ndb, db_path);
     }
     if (ok) {
         node_db_close(&ndb);
-        ok = snapshot_tx_index_job_start(&job, dir_path);
+        ok = snapshot_readonly_tuned_job(dir_path);
     }
-    if (ok)
-        ok = snapshot_tx_index_job_is_started(&job);
-    if (ok)
-        ok = snapshot_tx_index_job_join(&job, &result);
-    ok = ok && !snapshot_tx_index_job_is_started(&job);
-    ok = ok && result == 0;
 
     if (ndb.open)
         node_db_close(&ndb);

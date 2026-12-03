@@ -26,12 +26,74 @@
 #include "util/log_macros.h"
 
 #include <limits.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 static _Atomic uint32_t g_ar_stage_seq;
+
+static bool ar_integer(const char **cursor, int32_t *out)
+{
+    const char *start = *cursor + strspn(*cursor, " \t\r\n\v\f");
+    char *end;
+    errno = 0;
+    long value = strtol(start, &end, 10);
+    if (end == start || errno == ERANGE || value < INT32_MIN ||
+        value > INT32_MAX || (*end && !strchr(" \t\r\n\v\f", *end)))
+        return false;
+    *out = (int32_t)value;
+    *cursor = end;
+    return true;
+}
+
+static bool ar_parse(const char *raw, int32_t *anchor, int *count, int *reason)
+{
+    int32_t a, c, r = BOOT_AUTO_REINDEX_REASON_UNSPECIFIED;
+    if (!ar_integer(&raw, &a) || !ar_integer(&raw, &c))
+        return false;
+    raw += strspn(raw, " \t\r\n\v\f");
+    if (*raw && !ar_integer(&raw, &r))
+        return false;
+    if (raw[strspn(raw, " \t\r\n\v\f")] != '\0')
+        return false;
+    *anchor = a;
+    *count = c;
+    *reason = r;
+    return true;
+}
+
+static bool ep_signature(const char **cursor, uint64_t *sig)
+{
+    const char *raw = *cursor;
+    raw += strspn(raw, " \t\r\n\v\f");
+    if (*raw < '0' || *raw > '9')
+        return false;
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(raw, &end, 10);
+    if (errno == ERANGE || value == 0 || value > UINT64_MAX ||
+        !*end || !strchr(" \t\r\n\v\f", *end))
+        return false;
+    *sig = (uint64_t)value;
+    *cursor = end;
+    return true;
+}
+
+static bool ep_parse(const char *raw, uint64_t *sig, int *attempts)
+{
+    uint64_t value;
+    if (!ep_signature(&raw, &value))
+        return false;
+    int32_t a;
+    if (!ar_integer(&raw, &a) || a <= 0 ||
+        raw[strspn(raw, " \t\r\n\v\f")] != '\0')
+        return false;
+    *sig = value;
+    *attempts = a;
+    return true;
+}
 
 /* ── Test-harness containment ─────────────────────────────────────────────
  * The test runners export ZCL_TEST_HARNESS=1 and
@@ -148,17 +210,14 @@ static bool ar_read(const char *path, int32_t *anchor, int *count, int *reason)
               platform_positioned_file_snapshot(&file, &after) &&
               platform_positioned_file_snapshot_equal(&before, &after);
     platform_positioned_file_close(&file);
-    if (ok) {
+    if (ok && !memchr(buf, '\0', (size_t)before.size)) {
         buf[before.size] = '\0';
         /* Two fields is the legacy request; three carries the reason class.
          * Accept both — refusing the legacy shape would silently drop an
          * in-flight budget across the upgrade and re-arm the loop this module
          * exists to bound. */
-        int fields = sscanf(buf, "%d %d %d", anchor, count, reason);
-        if (fields == 2)
-            *reason = BOOT_AUTO_REINDEX_REASON_UNSPECIFIED;
-        ok = fields >= 2;
-    }
+        ok = ar_parse(buf, anchor, count, reason);
+    } else { ok = false; }
     if (!ok) {
         *anchor = 0;
         *count = 0;
@@ -452,16 +511,10 @@ static bool ep_read(const char *path, uint64_t *sig, int *attempts)
               platform_positioned_file_snapshot(&file, &after) &&
               platform_positioned_file_snapshot_equal(&before, &after);
     platform_positioned_file_close(&file);
-    if (ok) {
+    if (ok && !memchr(buf, '\0', (size_t)before.size)) {
         buf[before.size] = '\0';
-        unsigned long long s = 0;
-        int a = 0;
-        ok = sscanf(buf, "%llu %d", &s, &a) == 2 && s != 0 && a > 0;
-        if (ok) {
-            *sig = (uint64_t)s;
-            *attempts = a;
-        }
-    }
+        ok = ep_parse(buf, sig, attempts);
+    } else { ok = false; }
     if (!ok) {
         *sig = 0;
         *attempts = 0;

@@ -438,7 +438,7 @@ static bool snapshot_tx_index_open_read_db(const char *db_path,
                         NULL) != SQLITE_OK || !*read_db)
         return false; // raw-return-ok:thread logs the open failure with the sqlite errmsg
     sqlite3_busy_timeout(*read_db, 30000);
-    return true;
+    return node_db_apply_readonly_tuning(*read_db);
 }
 
 /* Everything before the row walk: completion marker, additive configure,

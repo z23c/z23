@@ -521,11 +521,53 @@ static int test_crawler_default_gate(void)
     return failures;
 }
 
+static int test_census_fixture_ip_validation(void)
+{
+    int failures = 0;
+    TEST("census_read: fixture IP parser accepts only complete bounded addresses") {
+        char dir[256];
+        census_tmpdir(dir, sizeof(dir), "net_census_ip", "main");
+        ASSERT(census_read_test_create_schema(dir));
+        static const char *const valid[] = {
+            "0.0.0.0", "255.255.255.255", "203.0.113.1",
+            "0:0:0:0:0:0:0:0", "FFFF:ffff:0:1:2:3:4:abcd"
+        };
+        for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i) {
+            struct census_node n = mknode(valid[i], 8033, "/fixture/", 1, 1, 1);
+            ASSERT(census_read_test_insert_node(dir, &n));
+            ASSERT(census_read_test_insert_observation(dir, valid[i], 8033,
+                                                       1, 1, "/fixture/", 1, 1));
+        }
+        static const char *const invalid[] = {
+            "", "+1.2.3.4", "-1.2.3.4", " 1.2.3.4", "1.2.3.4 ",
+            "1.2.3.4junk", "1.2.3.4.5", "1.2.3", "1..3.4",
+            "256.2.3.4", "4294967297.2.3.4", "1.2.3.4294967297",
+            "1.2.3.0000", "1.2.3.\t4", "1.2.3.\xff",
+            "::1", "0:0:0:0:0:0:0", "0:0:0:0:0:0:0:0:0",
+            "+1:0:0:0:0:0:0:0", "-1:0:0:0:0:0:0:0",
+            " 1:0:0:0:0:0:0:0", "0:0:0:0:0:0:0:0 ",
+            "0:0:0:0:0:0:0:0junk", "0:0:0:0:0:0:0:10000",
+            "0:0:0:0:0:0:0:100000000", "0:0:0:0:0:0:0:00000",
+            "0:0:0:0:0:0:0:0x1", "0:0:0:0:0:0::1",
+            "0:0:0:0:0:0:0:g", "0:0:0:0:0:0:0:\t1"
+        };
+        for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+            struct census_node n = mknode(invalid[i], 8033, "/fixture/", 1, 1, 1);
+            ASSERT(!census_read_test_insert_node(dir, &n));
+            ASSERT(!census_read_test_insert_observation(dir, invalid[i], 8033,
+                                                        1, 1, "/fixture/", 1, 1));
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_net_census(void);
 int test_net_census(void)
 {
     int failures = 0;
     failures += test_census_schema_parity();
+    failures += test_census_fixture_ip_validation();
     failures += test_crawler_default_gate();
     failures += test_census_empty_degradation();
     failures += test_census_tables_absent();

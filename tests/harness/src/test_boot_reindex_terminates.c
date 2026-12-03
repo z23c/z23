@@ -799,6 +799,78 @@ static int br_term_reindex_verb(void)
     return failures;
 }
 
+static int br_strict_record(bool episode)
+{
+    int failures = 0;
+    char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "boot_reindex_term", "strict");
+    snprintf(path, sizeof(path), "%s/%s", dir,
+             episode ? "boot_repair_episode" : "auto_reindex_request");
+    const char *bad[] = { "4294967297 1", "1 4294967297", "1 1junk",
+                          "1 1 0 junk", "1+1", "999999999999999999999999 1",
+                          "1 -2147483649", "1 1 4294967297" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        FILE *f = fopen(path, "w");
+        const char *raw = episode && i == 0 ? "-1 1" : bad[i];
+        bool wrote = f && fputs(raw, f) >= 0;
+        if (f) fclose(f);
+        int32_t anchor = 9;
+        uint64_t sig = 9;
+        int count = 9;
+        bool ok = episode ? boot_repair_episode_status(dir, &sig, &count)
+                          : boot_auto_reindex_status(dir, &anchor, &count);
+        BR_CHECK("strict record rejects overflow/junk and clears count",
+                 wrote && !ok && count == 0);
+    }
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static int br_valid_record(bool episode)
+{
+    int failures = 0;
+    char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "boot_reindex_term", "valid_strict");
+    snprintf(path, sizeof(path), "%s/%s", dir,
+             episode ? "boot_repair_episode" : "auto_reindex_request");
+    FILE *f = fopen(path, "w");
+    const char *raw = episode ? " \t18446744073709551615 2147483647\r\n"
+                             : " \t2147483647 -1 2147483647\r\n";
+    bool wrote = f && fputs(raw, f) >= 0;
+    if (f) fclose(f);
+    int32_t anchor = 0;
+    uint64_t sig = 0;
+    int count = 0;
+    bool ok = episode ? boot_repair_episode_status(dir, &sig, &count)
+                      : boot_auto_reindex_status(dir, &anchor, &count);
+    BR_CHECK("strict record accepts boundary values and whitespace",
+             wrote && ok && count == (episode ? INT32_MAX : -1));
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+static int br_negative_signature(void)
+{
+    int failures = 0;
+    char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "boot_reindex_term", "negative_sig");
+    snprintf(path, sizeof(path), "%s/boot_repair_episode", dir);
+    const char *bad[] = { "-1 1", "+1 1", "18446744073709551616 1",
+                          "1 0", "1 -1" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        FILE *f = fopen(path, "w");
+        bool wrote = f && fputs(bad[i], f) >= 0;
+        if (f) fclose(f);
+        uint64_t sig = 9;
+        int count = 9;
+        BR_CHECK("episode rejects signed/overflow signature or nonpositive count",
+                 wrote && !boot_repair_episode_status(dir, &sig, &count) &&
+                 sig == 0 && count == 0);
+    }
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_boot_reindex_terminates(void);
 int test_boot_reindex_terminates(void)
 {
@@ -821,6 +893,11 @@ int test_boot_reindex_terminates(void)
     failures += br_term_reindex_verb();
 
     failures += br_writer_guard();
+    failures += br_strict_record(false);
+    failures += br_strict_record(true);
+    failures += br_negative_signature();
+    failures += br_valid_record(false);
+    failures += br_valid_record(true);
 
     return failures;
 }

@@ -1323,9 +1323,119 @@ static int nw_cold_stage_case(void)
     nw_cold_close(&f); return failures;
 }
 
+static int nw_refold_strict_record(void)
+{
+    int failures = 0;
+    char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "recovery_no_worse", "strict_refold");
+    snprintf(path, sizeof(path), "%s/auto_refold_request", dir);
+    const char *bad[] = { "4294967297 1", "1 4294967297", "1 1junk",
+                          "1 1 0", "1+1", "999999999999999999999999 1",
+                          "-2147483649 1", "1 -2147483649" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        FILE *f = fopen(path, "w");
+        bool wrote = f && fputs(bad[i], f) >= 0;
+        if (f) fclose(f);
+        (void)chmod(path, 0600);
+        int32_t anchor = 9;
+        int count = 9;
+        NW_CHECK("refold rejects malformed/overflow record and clears outputs",
+                 wrote && !boot_auto_refold_status(dir, &anchor, &count) &&
+                 anchor == 0 && count == 0);
+    }
+    FILE *f = fopen(path, "w");
+    if (f) { (void)fputs(" \t2147483647 -1\r\n", f); fclose(f); }
+    int32_t anchor = 0;
+    int count = 0;
+    NW_CHECK("refold accepts whitespace and terminal count at int32 boundary",
+             boot_auto_refold_status(dir, &anchor, &count) &&
+             anchor == INT32_MAX && count == -1);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+/* SECTION D — auto_refold sentinel: bounded-budget convergence. */
+static int nw_refold_bounded_episode(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "recovery_no_worse",
+                     "refold_sentinel");
+    const int32_t ANCHOR = 3056758;
+
+    int n1 = boot_auto_refold_request(dir, ANCHOR);
+    NW_CHECK("D: fresh arm -> count 1, pending, not terminal",
+             n1 == 1 && boot_auto_refold_pending(dir) &&
+             !boot_auto_refold_is_terminal(dir));
+
+    /* Re-arming at the SAME anchor before any consume must NOT climb the
+     * count — only a real boot attempt spends budget. */
+    NW_CHECK("D: re-arm before consume does not climb the budget",
+             boot_auto_refold_request(dir, ANCHOR) == 1);
+
+    bool climbs = true;
+    for (int i = 1; i <= BOOT_AUTO_REFOLD_MAX; i++) {
+        NW_CHECK("D: consume within budget returns true",
+                 boot_auto_refold_consume(dir));
+        int32_t a = 0;
+        int cnt = -1;
+        boot_auto_refold_status(dir, &a, &cnt);
+        climbs &= (cnt == i && a == ANCHOR);
+    }
+    NW_CHECK("D: attempts climb 1..MAX at CONSUME time (never at arm time)",
+             climbs);
+
+    /* The MAX+1'th boot's consume: budget exhausted -> a NAMED terminal
+     * marker, never an unbounded destructive retry loop. */
+    NW_CHECK("D: exhausted consume returns false (never retries past "
+             "budget)", !boot_auto_refold_consume(dir));
+    NW_CHECK("D: terminal marker persisted, no longer pending",
+             boot_auto_refold_is_terminal(dir) &&
+             !boot_auto_refold_pending(dir));
+
+    /* No-worse (3): many further simulated reboots — durably immutable,
+     * never silently re-arming a fresh destructive attempt. */
+    bool durable = true;
+    for (int i = 0; i < 25; i++) {
+        durable &= (boot_auto_refold_request(dir, ANCHOR) ==
+                        BOOT_AUTO_REFOLD_TERMINAL) &&
+                   !boot_auto_refold_consume(dir) &&
+                   boot_auto_refold_is_terminal(dir);
+    }
+    NW_CHECK("D: 25 simulated reboots never re-arm the exhausted budget",
+             durable);
+
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
+/* Section D companion: a genuinely RECOVERED episode is not falsely
+ * exhausted — the reindex sentinel's proven pattern, for refold. */
+static int nw_refold_recovered_episode(void)
+{
+    int failures = 0;
+    char dir[256];
+    test_make_tmpdir(dir, sizeof(dir), "recovery_no_worse",
+                     "refold_recover");
+    const int32_t A1 = 111, A2 = 222;
+
+    NW_CHECK("D2: fresh arm", boot_auto_refold_request(dir, A1) == 1);
+    NW_CHECK("D2: attempt 1 consumes", boot_auto_refold_consume(dir));
+    boot_auto_refold_clear(dir);  /* the refold reset committed: success */
+    NW_CHECK("D2: clear -> not pending, not terminal",
+             !boot_auto_refold_pending(dir) &&
+             !boot_auto_refold_is_terminal(dir));
+    NW_CHECK("D2: a genuinely-new episode starts fresh at count 1",
+             boot_auto_refold_request(dir, A2) == 1);
+
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_recovery_no_worse(void);
 int test_recovery_no_worse(void)
 {
+    int strict_failures = nw_refold_strict_record();
     printf("\n=== recovery_no_worse: RECOVERY NEVER MAKES IT WORSE ===\n");
     int failures = 0;
     failures += nw_pending_restore_case();
@@ -1412,80 +1522,9 @@ int test_recovery_no_worse(void)
         test_rm_rf(dir);
     }
 
-    /* ════════════════════════════════════════════════════════════════
-     * SECTION D — auto_refold sentinel: bounded-budget convergence.
-     * The boot_auto_refold sibling of the proven auto_reindex sentinel.
-     * ════════════════════════════════════════════════════════════════ */
-    {
-        char dir[256];
-        test_make_tmpdir(dir, sizeof(dir), "recovery_no_worse",
-                         "refold_sentinel");
-        const int32_t ANCHOR = 3056758;
-
-        int n1 = boot_auto_refold_request(dir, ANCHOR);
-        NW_CHECK("D: fresh arm -> count 1, pending, not terminal",
-                 n1 == 1 && boot_auto_refold_pending(dir) &&
-                 !boot_auto_refold_is_terminal(dir));
-
-        /* Re-arming at the SAME anchor before any consume must NOT climb the
-         * count — only a real boot attempt spends budget. */
-        NW_CHECK("D: re-arm before consume does not climb the budget",
-                 boot_auto_refold_request(dir, ANCHOR) == 1);
-
-        bool climbs = true;
-        for (int i = 1; i <= BOOT_AUTO_REFOLD_MAX; i++) {
-            NW_CHECK("D: consume within budget returns true",
-                     boot_auto_refold_consume(dir));
-            int32_t a = 0;
-            int cnt = -1;
-            boot_auto_refold_status(dir, &a, &cnt);
-            climbs &= (cnt == i && a == ANCHOR);
-        }
-        NW_CHECK("D: attempts climb 1..MAX at CONSUME time (never at arm time)",
-                 climbs);
-
-        /* The MAX+1'th boot's consume: budget exhausted -> a NAMED terminal
-         * marker, never an unbounded destructive retry loop. */
-        NW_CHECK("D: exhausted consume returns false (never retries past "
-                 "budget)", !boot_auto_refold_consume(dir));
-        NW_CHECK("D: terminal marker persisted, no longer pending",
-                 boot_auto_refold_is_terminal(dir) &&
-                 !boot_auto_refold_pending(dir));
-
-        /* No-worse (3): many further simulated reboots — durably immutable,
-         * never silently re-arming a fresh destructive attempt. */
-        bool durable = true;
-        for (int i = 0; i < 25; i++) {
-            durable &= (boot_auto_refold_request(dir, ANCHOR) ==
-                            BOOT_AUTO_REFOLD_TERMINAL) &&
-                       !boot_auto_refold_consume(dir) &&
-                       boot_auto_refold_is_terminal(dir);
-        }
-        NW_CHECK("D: 25 simulated reboots never re-arm the exhausted budget",
-                 durable);
-
-        test_cleanup_tmpdir(dir);
-    }
-
-    /* Section D companion: a genuinely RECOVERED episode is not falsely
-     * exhausted — the reindex sentinel's proven pattern, for refold. */
-    {
-        char dir[256];
-        test_make_tmpdir(dir, sizeof(dir), "recovery_no_worse",
-                         "refold_recover");
-        const int32_t A1 = 111, A2 = 222;
-
-        NW_CHECK("D2: fresh arm", boot_auto_refold_request(dir, A1) == 1);
-        NW_CHECK("D2: attempt 1 consumes", boot_auto_refold_consume(dir));
-        boot_auto_refold_clear(dir);  /* the refold reset committed: success */
-        NW_CHECK("D2: clear -> not pending, not terminal",
-                 !boot_auto_refold_pending(dir) &&
-                 !boot_auto_refold_is_terminal(dir));
-        NW_CHECK("D2: a genuinely-new episode starts fresh at count 1",
-                 boot_auto_refold_request(dir, A2) == 1);
-
-        test_cleanup_tmpdir(dir);
-    }
+    failures += nw_refold_bounded_episode();
+    failures += nw_refold_recovered_episode();
+    failures += strict_failures;
 
     if (failures == 0)
         printf("=== recovery_no_worse: ALL PASS ===\n\n");

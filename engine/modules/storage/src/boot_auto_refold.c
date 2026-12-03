@@ -18,9 +18,31 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 static _Atomic uint64_t g_arf_temp_sequence;
+
+static bool arf_parse(const char *raw, int32_t *anchor, int *count)
+{
+    int32_t values[2];
+    for (size_t i = 0; i < 2; i++) {
+        raw += strspn(raw, " \t\r\n\v\f");
+        char *end;
+        errno = 0;
+        long value = strtol(raw, &end, 10);
+        if (end == raw || errno == ERANGE || value < INT32_MIN ||
+            value > INT32_MAX || (*end && !strchr(" \t\r\n\v\f", *end)))
+            return false;
+        values[i] = (int32_t)value;
+        raw = end;
+    }
+    if (raw[strspn(raw, " \t\r\n\v\f")] != '\0')
+        return false;
+    *anchor = values[0];
+    *count = values[1];
+    return true;
+}
 
 static void arf_path(const char *datadir, char *out, size_t n)
 {
@@ -69,10 +91,10 @@ static bool arf_read(const char *path, int32_t *anchor, int *count)
     char raw[64];
     bool stable = arf_read_stable(&file, &before, raw);
     platform_positioned_file_close(&file);
-    if (!stable)
+    if (!stable || memchr(raw, '\0', (size_t)before.size))
         return false;
     raw[before.size] = '\0';
-    bool ok = sscanf(raw, "%d %d", anchor, count) == 2;
+    bool ok = arf_parse(raw, anchor, count);
     if (!ok) {
         *anchor = 0;
         *count = 0;

@@ -619,12 +619,53 @@ static int bsfm_argument_guards(void)
     return failures;
 }
 
+static bool bsfm_marker_height_result(const char *dir, int32_t expected)
+{
+    int32_t height = -7;
+    bool found = boot_consensus_bundle_marker_height(dir, &height);
+    if (expected >= 0)
+        return found && height == expected;
+    return !found && height == -7;
+}
+
+static int bsfm_marker_height_strict(void)
+{
+    static const struct { const char *body; int32_t expected; } cases[] = {
+        {"height=0", 0}, {"height=2147483647\n", INT32_MAX},
+        {"height=42\r\n", 42}, {"height=00042\n", 42},
+        {"height=3056758junk\n", -1}, {"height=+42\n", -1},
+        {"height=-0\n", -1}, {"height= 42\n", -1},
+        {"height=\t42\n", -1}, {" height=42\n", -1},
+        {"height=\n", -1}, {"height=42 \n", -1},
+        {"height=2147483648\n", -1},
+        {"height=9223372036854775808\n", -1},
+        {"height=18446744073709551616\n", -1},
+        {"height=9999999999999999999999999999999999999999\n", -1}
+    };
+    int failures = 0;
+    char dir[256], path[512];
+    test_make_tmpdir(dir, sizeof(dir), "boot_snapshot_failure", "height");
+    snprintf(path, sizeof(path), "%s/%s", dir,
+             BOOT_CONSENSUS_BUNDLE_MARKER_NAME);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        FILE *fp = fopen(path, "w");
+        if (!fp) { ++failures; continue; }
+        bool written = fputs(cases[i].body, fp) >= 0;
+        written = fclose(fp) == 0 && written;
+        BSFM_CHECK(cases[i].body, written &&
+                   bsfm_marker_height_result(dir, cases[i].expected));
+    }
+    test_rm_rf_recursive(dir);
+    return failures;
+}
+
 static int bsfm_mutation_followups(void)
 {
     return bsfm_explicit_cap_boundary() + bsfm_autodetect_cap_boundary() +
            bsfm_explicit_unwritable_marker() + bsfm_explicit_beats_autodetect() +
            bsfm_seed_height_parse() + bsfm_one_char_paths() +
-           bsfm_backslash_datadir_quarantine() + bsfm_argument_guards();
+           bsfm_backslash_datadir_quarantine() + bsfm_argument_guards() +
+           bsfm_marker_height_strict();
 }
 
 int test_boot_snapshot_failure_memory(void)
