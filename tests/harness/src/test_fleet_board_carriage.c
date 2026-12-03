@@ -29,8 +29,11 @@
 #include "models/fleet_board_delivery.h"
 #include "test/fleet_board_two_node_fixture.h"
 #include "test/mesh_stream_loopback.h"
+#include "session/fleet_board_proto.h"
+#include "net/onion_v3_address.h"
 #include "../../../engine/composition/src/boot_fleet_board_roster_internal.h"
 #include "../../../engine/composition/src/boot_fleet_board_push_internal.h"
+#include "../../../engine/composition/src/boot_fleet_board_frame_internal.h"
 #define FBC_TTL 3600u
 
 #include <stdio.h>
@@ -1004,6 +1007,164 @@ static int frc_burst_cases(void)
     return failures;
 }
 
+struct frc_publication {
+    size_t calls;
+    size_t owners;
+};
+
+static void frc_published(const struct mesh_stream *st, void *ctx)
+{
+    struct frc_publication *p = ctx;
+    p->calls++;
+    if (st->service_state)
+        p->owners++;
+}
+
+/* Keep the production proof and record encoding; only stream allocation is
+ * synthetic, so four distinct inbound peers can fill the bounded inbox. */
+static bool frc_direct_open(struct fbw *w, struct mesh_stream *st,
+                             const struct fleet_board_post *post, uint8_t peer)
+{
+    uint8_t body[FLEET_BOARD_PUSH_MAX];
+    uint8_t wire[FLEET_BOARD_PUSH_MAX + FLEET_BOARD_ROSTER_PROOF_BYTES];
+    uint8_t proof[FLEET_BOARD_ROSTER_PROOF_BYTES];
+    struct fleet_board_roster_bind bind = {
+        .connection_generation = peer,
+        .after = FLEET_BOARD_ROSTER_PUSH_AFTER,
+    };
+    size_t len = FLEET_BOARD_PUSH_HEAD;
+    memset(st, 0, sizeof *st);
+    memset(st->peer_static, peer, 32);
+    memset(st->transcript_hash, peer, 32);
+    st->connection_generation = peer;
+    memcpy(bind.network_genesis, w->f.genesis, 32);
+    memcpy(bind.transcript_hash, st->transcript_hash, 32);
+    frc_sign_as(FLEET_BOARD_ROSTER_SIDE_PUSH, FBR_MEMBER);
+    board_push_begin(body);
+    if (!fleet_board_roster_proof_make(FLEET_BOARD_ROSTER_SIDE_PUSH,
+                                       &bind, proof) ||
+        !board_push_append_post(body, &len, post))
+        return false;
+    memcpy(wire, body, FLEET_BOARD_PUSH_HEAD);
+    memcpy(wire + FLEET_BOARD_PUSH_HEAD, proof, sizeof proof);
+    memcpy(wire + FLEET_BOARD_PUSH_HEAD + sizeof proof,
+           body + FLEET_BOARD_PUSH_HEAD, len - FLEET_BOARD_PUSH_HEAD);
+    return boot_fleet_board_roster_push_test_open(st, wire,
+               len + sizeof proof) == MESH_STREAM_OK;
+}
+
+static int frc_inbox_case(void)
+{
+    int failures = 0;
+    static struct frc_burst_fixture f;
+    struct mesh_stream streams[4] = {0};
+    struct fleet_board_post posts[4];
+    struct frc_publication publication = {0};
+    memset(&f, 0, sizeof f);
+    bool opened = fbw_open(&f.w);
+    TEST("roster push publishes receipt owners and drains all inbox slots once") {
+        ASSERT(opened);
+        ASSERT(frc_burst_prepare(&f));
+        boot_fleet_board_roster_push_test_published(frc_published, &publication);
+        for (size_t i = 0; i < 4; i++) {
+            char text[48];
+            (void)snprintf(text, sizeof text, "distinct inbox slot %zu", i);
+            ASSERT(fbw_post(&f.w.a, FBR_MEMBER, FLEET_BOARD_SCOPE_FLEET,
+                            text, FBW_NOW, FBC_TTL, FBW_NOW, &posts[i]));
+            ASSERT(frc_direct_open(&f.w, &streams[i], &posts[i],
+                                    (uint8_t)(0x40 + i)));
+            ASSERT(!db_fleet_board_have(&f.w.b, posts[i].id));
+        }
+        ASSERT_EQ(publication.calls, (size_t)4);
+        ASSERT_EQ(publication.owners, publication.calls);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&f.w.b), (size_t)4);
+        for (size_t i = 0; i < 4; i++)
+            ASSERT(db_fleet_board_have(&f.w.b, posts[i].id));
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&f.w.b), (size_t)0);
+        PASS();
+    } _test_next:;
+    boot_fleet_board_roster_push_test_published(NULL, NULL);
+    for (size_t i = 0; i < 4; i++)
+        boot_fleet_board_roster_push_test_release(&streams[i]);
+    frc_burst_close(&f);
+    return failures;
+}
+
+static char g_frc_cache_line[FLEET_ENROL_MACHINE_TEXT_MAX];
+static char g_frc_cache_onion[80];
+
+static bool frc_cache_endpoint(const char *line, const uint8_t root[32],
+                                char *onion, size_t cap, bool *self, void *ctx)
+{
+    (void)root;
+    (void)ctx;
+    (void)snprintf(onion, cap, "%s",
+                   strcmp(line, g_frc_cache_line) == 0 ? g_frc_cache_onion : "");
+    *self = false;
+    return true;
+}
+
+static bool frc_cache_post(struct fleet_board_post *post)
+{
+    uint8_t seed[32], key[32];
+    if (!fbr_line(FBR_ROOT, "new-dial-target", FBR_STRANGER,
+                   g_frc_cache_line, sizeof g_frc_cache_line))
+        return false;
+    fb_test_identity(FBR_MEMBER, seed, key);
+    fb_test_compose(post, FLEET_BOARD_KIND_NOTE, BOOT_FLEET_ROSTER_AGENT,
+                    g_frc_cache_line, FBW_NOW, FBC_TTL);
+    fb_test_scope(post, FLEET_BOARD_SCOPE_FLEET, "");
+    return fleet_board_post_sign(post, seed, key) == FLEET_BOARD_OK;
+}
+
+static int frc_cache_case(void)
+{
+    int failures = 0;
+    static struct frc_burst_fixture f;
+    struct mesh_stream stream = {0};
+    struct fleet_board_post post;
+    uint8_t targets[2][32], key[32];
+    static const struct zcl_fleet_roster_provider provider = {
+        .root = fbr_root_cb, .verify = fbr_verify_cb, .head = fbr_head_cb,
+        .each_line = fbr_each_cb, .endpoint = frc_cache_endpoint,
+        .name = "roster-push-cache-test",
+    };
+    memset(&f, 0, sizeof f);
+    bool opened = fbw_open(&f.w);
+    TEST("roster push invalidates cached dial targets at the same lane time") {
+        ASSERT(opened);
+        ASSERT(frc_burst_prepare(&f));
+        ASSERT(frc_cache_post(&post));
+        fbr_key(FBR_STRANGER, key);
+        ASSERT(onion_v3_address_from_pubkey(key, g_frc_cache_onion));
+        ASSERT(net_addr_from_onion(g_frc_cache_onion,
+                                    &f.w.asker->addr.svc.addr));
+        zcl_fleet_roster_provider_install(&provider);
+        fleet_board_roster_forget();
+        boot_fleet_roster_invalidate();
+        ASSERT_EQ(fleet_board_roster_targets(&f.w.svc, &f.w.f.ndb,
+                    &f.w.b, FBW_NOW, targets, 2), (size_t)0);
+        ASSERT(frc_direct_open(&f.w, &stream, &post, 0x50));
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&f.w.b), (size_t)1);
+        ASSERT(db_fleet_board_have(&f.w.b, post.id));
+        ASSERT_EQ(fleet_board_roster_targets(&f.w.svc, &f.w.f.ndb,
+                    &f.w.b, FBW_NOW, targets, 2), (size_t)1);
+        PASS();
+    } _test_next:;
+    boot_fleet_board_roster_push_test_release(&stream);
+    frc_burst_close(&f);
+    return failures;
+}
+
+static bool frc_malformed_close(struct mesh_stream *st, void *ctx)
+{
+    (void)ctx;
+    if (!st->local_initiator)
+        return true;
+    mesh_stream_close(st, MESH_STREAM_REFUSED_MALFORMED, NULL, 0);
+    return false;
+}
+
 static int frc_addressed_cases(void)
 {
     int failures = 0;
@@ -1114,6 +1275,24 @@ static int frc_addressed_cases(void)
         g_fbw_deny_read = false;
         PASS();
     }
+    TEST("malformed empty roster push close keeps the session supported") {
+        uint64_t unsupported = boot_fleet_board_roster_push_test_unsupported();
+        ASSERT_EQ(frc_offer(&w, "malformed close", 2506, &post, false), (size_t)0);
+        ASSERT_EQ(mesh_stream_test_live_count(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME),
+                  (size_t)1);
+        mesh_stream_visit(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME,
+                           frc_malformed_close, NULL);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_unsupported(), unsupported);
+        frc_ask_begin(&w);
+        ASSERT_EQ(frc_offer(&w, "retry after malformed", 2507, &second, false),
+                  (size_t)0);
+        ASSERT_EQ(frc_to_asker(&w), (size_t)1);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_commit(&w.b), (size_t)1);
+        ASSERT(db_fleet_board_have(&w.b, second.id));
+        ASSERT(frc_to_answerer(&w) >= 1);
+        ASSERT_EQ(boot_fleet_board_roster_push_test_unsupported(), unsupported);
+        PASS();
+    }
     TEST("addressed roster push leaves unsupported recipients to pull") {
         boot_fleet_board_roster_push_test_unknown(true);
         ASSERT_EQ(frc_offer(&w, "unsupported", 2506, &post, false), (size_t)0);
@@ -1152,6 +1331,8 @@ int test_fleet_board_carriage(void)
     failures += fbc_disabled_roster_revoked();
     failures += frc_addressed_cases();
     failures += frc_burst_cases();
+    failures += frc_inbox_case();
+    failures += frc_cache_case();
     board_carriage_test_reset();
     return failures;
 }

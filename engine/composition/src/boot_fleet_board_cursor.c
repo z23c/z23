@@ -11,9 +11,11 @@
 #include "base/serialize_le.h"
 #include "platform/positioned_file.h"
 #include "platform/private_file.h"
+#include "platform/rng.h"
 #include "util/log_macros.h"
 
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 /* One durable cursor record. Fixed width so a short or long file is
@@ -63,11 +65,36 @@ static bool board_cursor_unpack(const uint8_t *in, struct board_cursor *out)
     return true;
 }
 
+static bool board_cursor_save(const char *path, const uint8_t *buf, size_t bytes)
+{
+    char resolved[4096], parent[4096], leaf[64];
+    uint8_t nonce[16];
+    struct platform_private_staging staging;
+    if (!platform_private_destination_resolve(path, resolved, sizeof resolved,
+                                              parent, sizeof parent) ||
+        !rng_fill(nonce, sizeof nonce))
+        return false;
+    memcpy(leaf, ".board-cursor-", 14);
+    for (size_t i = 0; i < sizeof nonce; i++)
+        (void)snprintf(leaf + 14 + i * 2, 3, "%02x", nonce[i]);
+    const char *destination = resolved + strlen(parent);
+    if (*destination == '/' || *destination == '\\')
+        destination++;
+    platform_private_staging_init(&staging);
+    bool ok = platform_private_staging_create(&staging, parent, leaf) &&
+              platform_private_file_write_at(&staging.file, buf, bytes, 0) &&
+              platform_private_file_authority_flush(&staging.file) &&
+              platform_private_staging_replace(&staging, destination);
+    if (!ok && staging.file.native != UINTPTR_MAX)
+        (void)platform_private_staging_retire(&staging);
+    platform_private_staging_close(&staging);
+    return ok;
+}
+
 void board_cursor_write(const char *path, const struct board_cursor *rows,
                         size_t n)
 {
     uint8_t *buf = NULL;
-    struct platform_private_file file;
     size_t bytes = 8u + n * BOARD_CURSOR_REC;
     buf = zcl_malloc(bytes, "fleet-board-cursors");
     if (!buf)
@@ -76,16 +103,8 @@ void board_cursor_write(const char *path, const struct board_cursor *rows,
     zcl_write_u32_be(buf + 4, (uint32_t)n);
     for (size_t i = 0; i < n; i++)
         board_cursor_pack(&rows[i], buf + 8u + i * BOARD_CURSOR_REC);
-    platform_private_file_init(&file);
-    if (platform_private_file_open_locked_create(path, &file)) {
-        bool ok = platform_private_file_truncate(&file, 0) &&
-                  platform_private_file_write_at(&file, buf, bytes, 0) &&
-                  platform_private_file_authority_flush(&file);
-        platform_private_file_close(&file);
-        if (!ok)
-            LOG_WARN("fleet.board",
-                     "fleet pull cursor was not saved: path=%s", path);
-    }
+    if (!board_cursor_save(path, buf, bytes))
+        LOG_WARN("fleet.board", "fleet pull cursor was not saved: path=%s", path);
     free(buf);
 }
 

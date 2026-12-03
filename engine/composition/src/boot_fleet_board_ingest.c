@@ -3,7 +3,7 @@
  * RAW signed board post frame fetched by a first-contact discovery client
  * (`app discover --offer`). There is exactly one write path here: the frame
  * is decoded and its signature is verified by the frame decoder, the PUBLIC
- * scope is refused up front, and the post is inserted ONLY through
+ * scope alone is accepted up front, and the post is inserted ONLY through
  * db_fleet_board_post_ingest, whose chain re-checks shape, time window,
  * signature, role, held-id and quota. No raw store insert, no second path.
  *
@@ -62,6 +62,24 @@ static void fbi_inserted(struct json_value *result,
     json_push_kv_int(result, "created_at", (int64_t)post->created_at);
 }
 
+static bool fbi_ingest(struct node_db *ndb, const struct fleet_board_post *post,
+                        struct json_value *result)
+{
+    bool stored = false;
+    enum fleet_board_result r =
+        db_fleet_board_post_ingest(ndb, post,
+                                   (int64_t)platform_time_wall_time_t(),
+                                   &stored);
+    if (r != FLEET_BOARD_OK && !stored) {
+        char message[640];
+        fb_error(result, r == FLEET_BOARD_ERR_BUSY ? "BOARD_BUSY" : "BOARD_REFUSED",
+                 boot_fleet_board_write_message(r, message, sizeof(message)));
+        return true;
+    }
+    fbi_inserted(result, post, stored);
+    return true;
+}
+
 static bool rpc_fleet_board_ingest(const struct json_value *params, bool help,
                                    struct json_value *result)
 {
@@ -76,7 +94,7 @@ static bool rpc_fleet_board_ingest(const struct json_value *params, bool help,
         return true;
     }
     struct node_db *ndb = app_runtime_node_db();
-    if (!ndb || !ndb->open) {
+    if (!ndb || !app_runtime_node_db_handle_open(ndb)) {
         fb_error(result, "NODE_DB_UNAVAILABLE",
                  "the node database is not open; the board lives in it");
         return true;
@@ -93,7 +111,7 @@ static bool rpc_fleet_board_ingest(const struct json_value *params, bool help,
         fb_error(result, "BOARD_BUSY", "frame allocation failed");
         return true;
     }
-    struct fleet_board_post post;
+    struct fleet_board_post post = {0};
     bool decoded = fbi_decode(hex, &post, wire, chars / 2u);
     free(wire);
     if (!decoded) {
@@ -106,19 +124,7 @@ static bool rpc_fleet_board_ingest(const struct json_value *params, bool help,
                  "discovery ingests PUBLIC posts only");
         return true;
     }
-    bool stored = false;
-    enum fleet_board_result r =
-        db_fleet_board_post_ingest(ndb, &post,
-                                   (int64_t)platform_time_wall_time_t(),
-                                   &stored);
-    if (r != FLEET_BOARD_OK && !stored) {
-        char message[640];
-        fb_error(result, r == FLEET_BOARD_ERR_BUSY ? "BOARD_BUSY" : "BOARD_REFUSED",
-                 boot_fleet_board_write_message(r, message, sizeof(message)));
-        return true;
-    }
-    fbi_inserted(result, &post, stored);
-    return true;
+    return fbi_ingest(ndb, &post, result);
 }
 
 void boot_fleet_board_ingest_register_rpc(struct rpc_table *table)

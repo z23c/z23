@@ -70,6 +70,7 @@ static zcl_once_t g_lock_once = ZCL_ONCE_INIT;
 static struct learned_peer g_learned[FLEET_BOARD_FLEET_PEERS_MAX];
 static size_t g_learned_next;
 static struct onion_set g_onions;
+static uint64_t g_cache_generation;
 /* The head row to lead an answer with, found on the lane tick. No index leads
  * with the agent, so looking for it costs a walk of the store, which the frame
  * loop must not pay on every OPEN. Guarded by g_lock. */
@@ -158,7 +159,9 @@ static bool proof_identity(enum fleet_board_roster_side side, uint8_t seed[32],
 #endif
     if (boot_fleet_board_identity(seed, pub, why, sizeof why))
         return true;
-    LOG_WARN("fleet.board", "cannot prove roster membership: %s", why);
+    if (boot_fleet_roster_log_due(BOOT_FLEET_ROSTER_LOG_PEER_REFUSED,
+                                   board_now(), NULL))
+        LOG_WARN("fleet.board", "cannot prove roster membership: %s", why);
     return false;
 }
 
@@ -234,14 +237,14 @@ static bool roster_standing(struct node_db *pairings, struct node_db *store,
 {
     if (!pairings || !store || !peer_noise || !key)
         return false;
-    if (pairing_row_held(pairings, peer_noise, now)) {
-        if (record)
-            roster_refuse("peer_has_pairing_row", now);
-        return false;
-    }
     if (!boot_fleet_roster_carries_peer(store, key, now)) {
         if (record)
             roster_refuse("not_a_member_of_an_armed_roster", now);
+        return false;
+    }
+    if (pairing_row_held(pairings, peer_noise, now)) {
+        if (record)
+            roster_refuse("peer_has_pairing_row", now);
         return false;
     }
     return true;
@@ -378,6 +381,7 @@ void fleet_board_roster_learn(const uint8_t peer_noise[32],
 void fleet_board_roster_forget(void)
 {
     roster_lock();
+    g_cache_generation++;
     memset(g_learned, 0, sizeof g_learned);
     memset(&g_onions, 0, sizeof g_onions);
     memset(&g_pin, 0, sizeof g_pin);
@@ -385,18 +389,32 @@ void fleet_board_roster_forget(void)
     roster_unlock();
 }
 
+void fleet_board_roster_invalidate_cache(void)
+{
+    roster_lock();
+    g_cache_generation++;
+    memset(&g_onions, 0, sizeof g_onions);
+    memset(&g_pin, 0, sizeof g_pin);
+    roster_unlock();
+}
+
 void fleet_board_roster_pin_refresh(struct node_db *store, int64_t now)
 {
+    roster_lock();
+    uint64_t generation = g_cache_generation;
+    roster_unlock();
     struct db_fleet_board_post *row =
         zcl_calloc(1, sizeof *row, "fleet_board_pin");
     if (!row)
         return;
     bool have = boot_fleet_roster_newest_head_row(store, now, row);
     roster_lock();
-    g_pin.have = have;
-    g_pin.built_at = now;
-    g_pin.arrival = have ? row->arrival : 0;
-    memcpy(g_pin.id, row->post.id, 32);
+    if (generation == g_cache_generation) {
+        g_pin.have = have;
+        g_pin.built_at = now;
+        g_pin.arrival = have ? row->arrival : 0;
+        memcpy(g_pin.id, row->post.id, 32);
+    }
     roster_unlock();
     free(row);
 }
@@ -461,19 +479,29 @@ static void onion_visit(const struct boot_fleet_roster_machine *m, void *user)
 static void onions_refresh(struct node_db *store, int64_t now)
 {
     roster_lock();
+    uint64_t generation = g_cache_generation;
     bool fresh = g_onions.valid && now >= g_onions.built_at &&
                  now - g_onions.built_at < ONIONS_REUSE_S;
     roster_unlock();
     if (fresh)
         return;
+    /* An expired set must not survive a failed walk or allocation. */
+    roster_lock();
+    if (generation == g_cache_generation)
+        memset(&g_onions, 0, sizeof g_onions);
+    roster_unlock();
     struct onion_set *set = zcl_calloc(1, sizeof *set, "fleet_board_onions");
     if (!set)
         return;
-    (void)boot_fleet_roster_each_machine(store, now, onion_visit, set);
+    if (!boot_fleet_roster_each_machine(store, now, onion_visit, set)) {
+        free(set);
+        return;
+    }
     set->valid = true;
     set->built_at = now;
     roster_lock();
-    g_onions = *set;
+    if (generation == g_cache_generation)
+        g_onions = *set;
     roster_unlock();
     free(set);
 }

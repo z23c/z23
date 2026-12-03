@@ -74,6 +74,8 @@ static _Atomic uint64_t g_unsupported;
 
 #ifdef ZCL_TESTING
 static bool g_test_unknown;
+static void (*g_test_published)(const struct mesh_stream *, void *);
+static void *g_test_published_ctx;
 #endif
 
 static void rp_lock_init(void)
@@ -196,6 +198,10 @@ static uint8_t rp_inbox_put(struct mesh_stream *st, const uint8_t author[32],
         code = FLEET_BOARD_PUSH_CODE_COMMITTED;
     }
     rp_unlock();
+#ifdef ZCL_TESTING
+    if (code == FLEET_BOARD_PUSH_CODE_COMMITTED && g_test_published)
+        g_test_published(st, g_test_published_ctx);
+#endif
     return code;
 }
 
@@ -254,14 +260,17 @@ static enum mesh_stream_refusal rp_on_open(struct mesh_stream *st,
                          MESH_STREAM_REFUSED_UNAVAILABLE, reply, reply_cap,
                          reply_len);
     }
+    /* Publish the receipt owner before the inbox becomes visible to tick.
+     * The zeroed sequence cannot match an already published slot. */
+    st->service_state = in;
     code = rp_inbox_put(st, proof, norm, nlen, in);
     if (code != FLEET_BOARD_PUSH_CODE_COMMITTED) {
+        st->service_state = NULL;
         free(norm);
         free(in);
         return rp_refuse(code, MESH_STREAM_CLOSED_BY_SERVICE, reply, reply_cap,
                          reply_len);
     }
-    st->service_state = in;
     return MESH_STREAM_OK;
 }
 
@@ -292,6 +301,13 @@ static uint8_t rp_screen(const struct board_push_record *rec,
     return FLEET_BOARD_PUSH_CODE_COMMITTED;
 }
 
+static uint8_t rp_ingest_result(enum fleet_board_result r)
+{
+    return (r == FLEET_BOARD_ERR_BUSY || r == FLEET_BOARD_ERR_CAPACITY ||
+            r == FLEET_BOARD_ERR_STORAGE || r == FLEET_BOARD_ERR_WIKI_QUOTA)
+               ? (uint8_t)FLEET_BOARD_OK : (uint8_t)r;
+}
+
 static uint8_t rp_ingest(struct node_db *store, const struct fleet_board_post *post,
                          int64_t now, uint8_t *result)
 {
@@ -301,12 +317,11 @@ static uint8_t rp_ingest(struct node_db *store, const struct fleet_board_post *p
         db_fleet_board_post_prepare_nowait();
         r = db_fleet_board_post_ingest_nowait(store, post, now, &stored);
     }
-    if (r == FLEET_BOARD_OK && stored && boot_fleet_roster_is_row(post))
+    if (r == FLEET_BOARD_OK && stored && boot_fleet_roster_is_row(post)) {
         boot_fleet_roster_invalidate();
-    *result = (r == FLEET_BOARD_ERR_BUSY || r == FLEET_BOARD_ERR_CAPACITY ||
-               r == FLEET_BOARD_ERR_STORAGE || r == FLEET_BOARD_ERR_WIKI_QUOTA)
-                  ? (uint8_t)FLEET_BOARD_OK
-                  : (uint8_t)r;
+        fleet_board_roster_invalidate_cache();
+    }
+    *result = rp_ingest_result(r);
     if (r == FLEET_BOARD_OK) {
         if (stored)
             atomic_fetch_add_explicit(&g_stored, 1, memory_order_relaxed);
@@ -399,16 +414,13 @@ static bool rp_take(struct rp_slot *out, uint32_t *slot, uint32_t *seq)
     return found;
 }
 
-void boot_fleet_board_roster_push_tick(struct node_db *store)
+static void rp_commit_slot(struct node_db *store, struct rp_slot *slot,
+                            uint32_t index, uint32_t seq)
 {
-    struct rp_slot slot;
-    uint32_t index = 0, seq = 0;
     struct board_push_receipt rc;
     uint8_t receipt[FLEET_BOARD_PUSH_RECEIPT_MAX];
     struct rp_answer answer;
-    if (!rp_take(&slot, &index, &seq))
-        return;
-    rp_fill_receipt(store, &slot, &rc);
+    rp_fill_receipt(store, slot, &rc);
     rc.commit_ms = rp_now_ms();
     answer.slot = index;
     answer.seq = seq;
@@ -416,7 +428,15 @@ void boot_fleet_board_roster_push_tick(struct node_db *store)
     answer.len = board_push_receipt_encode(&rc, receipt);
     mesh_stream_visit(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME, rp_answer_visit,
                       &answer);
-    free(slot.bytes);
+    free(slot->bytes);
+}
+
+void boot_fleet_board_roster_push_tick(struct node_db *store)
+{
+    struct rp_slot slot;
+    uint32_t index = 0, seq = 0;
+    for (size_t n = 0; n < RP_INBOX && rp_take(&slot, &index, &seq); n++)
+        rp_commit_slot(store, &slot, index, seq);
 }
 
 static bool rp_unsupported(const uint8_t peer[32], const uint8_t transcript[32],
@@ -519,8 +539,7 @@ static void rp_out_closed(struct mesh_stream *st, enum mesh_stream_refusal reaso
                                     board_now());
         return;
     }
-    if (reason == MESH_STREAM_REFUSED_SERVICE_UNKNOWN ||
-        (reason == MESH_STREAM_REFUSED_MALFORMED && len == 0))
+    if (reason == MESH_STREAM_REFUSED_SERVICE_UNKNOWN)
         rp_mark_unsupported(st->peer_static, st->transcript_hash,
                             st->connection_generation);
     board_delivery_note_unanswered(st->peer_static, s->ids, s->n,
@@ -624,8 +643,7 @@ static bool rp_target_allowed(const uint8_t peer[32],
 
 static int rp_open_post(const uint8_t peer[32],
                          const struct fleet_board_post *post,
-                         const struct noise_transport_snapshot *snap,
-                         const uint8_t target[32])
+                         const struct noise_transport_snapshot *snap)
 {
     struct fleet_board_roster_bind bind = {0};
     struct rp_out_state *out;
@@ -650,11 +668,6 @@ static int rp_open_post(const uint8_t peer[32],
     }
     out->n = 1;
     memcpy(out->ids[0], post->id, 32);
-    if (!rp_target_allowed(peer, snap, target)) {
-        free(wire);
-        free(out);
-        return 0;
-    }
     opened = mesh_stream_open_bound(FLEET_BOARD_ROSTER_PUSH_SERVICE_NAME,
                                     peer, snap, FLEET_BOARD_PUSH_WINDOW,
                                     wire, wlen, out, &id);
@@ -685,7 +698,8 @@ static int rp_offer(struct boot_svc_ctx *svc, const uint8_t peer[32],
         return 0;
     if (boot_fleet_board_roster_push_out_live(peer))
         return 2;
-    return rp_open_post(peer, post, &snap, target);
+    /* This sole caller checks standing before any allocation or signing. */
+    return rp_open_post(peer, post, &snap);
 }
 
 int boot_fleet_board_roster_push_offer(struct boot_svc_ctx *svc,
@@ -705,6 +719,26 @@ int boot_fleet_board_roster_push_offer_bound(
 }
 
 #ifdef ZCL_TESTING
+int boot_fleet_board_roster_push_test_open(struct mesh_stream *st,
+                                           const uint8_t *payload, size_t len)
+{
+    uint8_t reply[FLEET_BOARD_PUSH_RECEIPT_MAX];
+    size_t reply_len = 0;
+    return (int)rp_on_open(st, payload, len, reply, sizeof reply, &reply_len, NULL);
+}
+
+void boot_fleet_board_roster_push_test_release(struct mesh_stream *st)
+{
+    rp_on_release(st, NULL);
+}
+
+void boot_fleet_board_roster_push_test_published(
+    void (*visit)(const struct mesh_stream *, void *), void *ctx)
+{
+    g_test_published = visit;
+    g_test_published_ctx = ctx;
+}
+
 void boot_fleet_board_roster_push_test_enable(bool on)
 {
     g_enabled = on;

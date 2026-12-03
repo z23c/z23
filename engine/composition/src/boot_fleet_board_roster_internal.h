@@ -80,6 +80,8 @@ void fleet_board_roster_learn(const uint8_t peer_noise[32],
                               const uint8_t transcript[32],
                               uint64_t generation);
 void fleet_board_roster_forget(void);
+/* A committed roster row makes dial addresses and the pinned head stale. */
+void fleet_board_roster_invalidate_cache(void);
 
 /* The push's sending half asks what the roster answer would decide for this
  * exact session, counting and logging nothing: the key its peer proved here
@@ -139,14 +141,14 @@ struct fleet_board_post;
  * reason, and -1 when the session is already known unsupported. A held
  * fan-out offer retains its original deadline, Noise identity, transcript,
  * generation and board key; it never falls back to addressed routing.
- * tick commits one received push into `store` and closes with its receipt. */
+ * tick drains at most the inbox capacity into `store`, closing each receipt. */
 bool boot_fleet_board_roster_push_register(void);
 void boot_fleet_board_roster_push_forget(void);
 int boot_fleet_board_roster_push_offer(struct boot_svc_ctx *svc,
                                        const uint8_t peer[32],
                                        const struct fleet_board_post *post);
 /* Bind an offer to this exact live session and board key. Standing and read
- * authority are checked before reporting busy and again before OPEN. */
+ * authority are checked before reporting busy or building the OPEN. */
 struct noise_transport_snapshot;
 int boot_fleet_board_roster_push_offer_bound(
     struct boot_svc_ctx *svc, const uint8_t peer[32],
@@ -156,6 +158,12 @@ bool boot_fleet_board_roster_push_out_live(const uint8_t peer[32]);
 void boot_fleet_board_roster_push_tick(struct node_db *store);
 
 #ifdef ZCL_TESTING
+struct mesh_stream;
+int boot_fleet_board_roster_push_test_open(struct mesh_stream *st,
+                                           const uint8_t *payload, size_t len);
+void boot_fleet_board_roster_push_test_release(struct mesh_stream *st);
+void boot_fleet_board_roster_push_test_published(
+    void (*visit)(const struct mesh_stream *, void *), void *ctx);
 void boot_fleet_board_roster_push_test_enable(bool on);
 void boot_fleet_board_roster_push_test_unknown(bool on);
 uint64_t boot_fleet_board_roster_push_test_unsupported(void);

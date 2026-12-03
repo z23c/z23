@@ -27,6 +27,9 @@
 #include "net/peer_scoring.h"
 #include "net/protocol.h"
 #include "platform/time_compat.h"
+#include "platform/rng.h"
+#include "platform/positioned_file.h"
+#include "platform/private_file.h"
 #include "rpc/server.h"
 #include "validation/main_constants.h"
 #include "vcs/zcode_dht_delegation.h"
@@ -39,12 +42,18 @@
 #include "../../../engine/composition/src/boot_fleet_board_rpc_internal.h"
 #include "../../../engine/composition/src/boot_fleet_board_frame_internal.h"
 #include "../../../engine/composition/src/boot_fleet_board_push_round_internal.h"
+#include "../../../engine/composition/src/boot_fleet_board_cursor_internal.h"
 
 #include <stdio.h>
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
 
 #define REP_POSTS 40
 #define REP_SOON INT64_C(3000) /* a pairing window that closes before REP_LATE */
@@ -310,6 +319,141 @@ static bool rep_cursor_restore(const struct rep *r, const uint8_t *buf,
     if (f)
         ok = fclose(f) == 0 && ok;
     return ok;
+}
+
+static int test_rep_cursor_atomic_roundtrip(void)
+{
+    int failures = 0;
+    struct board_cursor row = { .used = true, .epoch_known = true,
+        .sweep_active = true, .sweep_turn = true, .next = 100,
+        .carry_min = 12, .sweep_pos = 23, .sweep_end = 99 }, readback = {0};
+    struct platform_positioned_file prior;
+    uint8_t old[256], held[256];
+    bool opened = rep_open(&g_rep, FBW_PAIRING_EXPIRES, FBW_NOW);
+    platform_positioned_file_init(&prior);
+    TEST("fleet board cursor: atomic replacement roundtrips every durable field") {
+        ASSERT(opened);
+        memset(row.peer_box_id, 0x27, sizeof row.peer_box_id);
+        memset(row.epoch, 0x39, sizeof row.epoch);
+        board_cursor_write(g_rep.cursor_path, &row, 1);
+        size_t n = rep_cursor_save(&g_rep, old, sizeof old);
+        ASSERT(n > 0);
+        ASSERT(platform_positioned_file_open(&prior, g_rep.cursor_path));
+        row.next++;
+        board_cursor_write(g_rep.cursor_path, &row, 1);
+        ASSERT_EQ(board_cursor_read(g_rep.cursor_path, &readback, 1), (size_t)1);
+        ASSERT(readback.used && readback.epoch_known &&
+               readback.sweep_active && readback.sweep_turn);
+        ASSERT_EQ(memcmp(row.peer_box_id, readback.peer_box_id, 32), 0);
+        ASSERT_EQ(memcmp(row.epoch, readback.epoch, sizeof row.epoch), 0);
+        ASSERT_EQ(readback.next, row.next);
+        ASSERT_EQ(readback.carry_min, row.carry_min);
+        ASSERT_EQ(readback.sweep_pos, row.sweep_pos);
+        ASSERT_EQ(readback.sweep_end, row.sweep_end);
+        /* An already-open reader retains the complete prior generation. */
+        ASSERT_EQ(platform_positioned_file_read(&prior, held, sizeof held, 0),
+                  (int64_t)n);
+        ASSERT_EQ(memcmp(old, held, n), 0);
+        PASS();
+    } _test_next:;
+    platform_positioned_file_close(&prior);
+    rep_close(&g_rep);
+    return failures;
+}
+
+static bool rep_cursor_zero_rng(void *self, uint8_t *out, size_t n)
+{
+    (void)self;
+    memset(out, 0, n);
+    return true;
+}
+
+static int test_rep_cursor_failed_save_preserves_prior(void)
+{
+    int failures = 0;
+    struct board_cursor row = { .used = true, .next = 41 }, loaded = {0};
+    static const rng_iface_t zero_rng = { .fill = rep_cursor_zero_rng };
+    const rng_iface_t *saved_rng = rng_default();
+    char obstacle[400];
+    FILE *block = NULL;
+    bool opened = rep_open(&g_rep, FBW_PAIRING_EXPIRES, FBW_NOW);
+    (void)snprintf(obstacle, sizeof obstacle,
+        "%s/.board-cursor-00000000000000000000000000000000", g_rep.w.dir);
+    TEST("fleet board cursor: refused staging leaves prior cursor intact") {
+        ASSERT(opened);
+        board_cursor_write(g_rep.cursor_path, &row, 1);
+        block = fopen(obstacle, "wb");
+        ASSERT(block);
+        ASSERT_EQ(fclose(block), 0);
+        block = NULL;
+        rng_set_default(&zero_rng);
+        row.next = 42;
+        board_cursor_write(g_rep.cursor_path, &row, 1);
+        rng_set_default(saved_rng);
+        ASSERT_EQ(board_cursor_read(g_rep.cursor_path, &loaded, 1), (size_t)1);
+        ASSERT_EQ(loaded.next, (int64_t)41);
+        ASSERT(access(obstacle, F_OK) == 0); /* foreign sibling is preserved */
+        PASS();
+    } _test_next:;
+    rng_set_default(saved_rng);
+    if (block) (void)fclose(block);
+    (void)unlink(obstacle);
+    rep_close(&g_rep);
+    return failures;
+}
+
+#ifndef _WIN32
+static bool rep_cursor_limited_write(const char *path)
+{
+    static const rng_iface_t zero_rng = { .fill = rep_cursor_zero_rng };
+    (void)fflush(NULL);
+    pid_t child = fork();
+    if (child < 0)
+        return false;
+    if (child == 0) {
+        struct rlimit limit = { 1, 1 };
+        struct board_cursor row = { .used = true, .next = 42 };
+        if (signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
+            setrlimit(RLIMIT_FSIZE, &limit) != 0)
+            _exit(2);
+        rng_set_default(&zero_rng);
+        unsigned long before = platform_private_flush_events();
+        board_cursor_write(path, &row, 1);
+        /* Retirement's directory barrier proves staging was created, so
+         * this is an actual short write, not a pre-write refusal. */
+        _exit(platform_private_flush_events() > before ? 0 : 3);
+    }
+    int status = 0;
+    return waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0;
+}
+#endif
+
+static int test_rep_cursor_short_write_preserves_prior(void)
+{
+    int failures = 0;
+#ifndef _WIN32
+    struct board_cursor row = { .used = true, .next = 41 };
+    uint8_t before[256], after[256];
+    char staging[400];
+    bool opened = rep_open(&g_rep, FBW_PAIRING_EXPIRES, FBW_NOW);
+    (void)snprintf(staging, sizeof staging,
+        "%s/.board-cursor-00000000000000000000000000000000", g_rep.w.dir);
+    TEST("fleet board cursor: actual short write preserves prior bytes and retires staging") {
+        ASSERT(opened);
+        board_cursor_write(g_rep.cursor_path, &row, 1);
+        size_t n = rep_cursor_save(&g_rep, before, sizeof before);
+        ASSERT(n > 1);
+        ASSERT(access(staging, F_OK) != 0);
+        ASSERT(rep_cursor_limited_write(g_rep.cursor_path));
+        ASSERT_EQ(rep_cursor_save(&g_rep, after, sizeof after), n);
+        ASSERT_EQ(memcmp(before, after, n), 0);
+        ASSERT(access(staging, F_OK) != 0);
+        PASS();
+    } _test_next:;
+    rep_close(&g_rep);
+#endif
+    return failures;
 }
 
 static int test_rep_cursor_missing_or_behind(void)
@@ -1837,7 +1981,10 @@ static int test_rep_push_skip_bounds(void)
 
 int test_fleet_board_replication(void)
 {
-    return test_rep_happy_path() + test_rep_restart_midway() +
+    return test_rep_cursor_atomic_roundtrip() +
+           test_rep_cursor_failed_save_preserves_prior() +
+           test_rep_cursor_short_write_preserves_prior() +
+           test_rep_happy_path() + test_rep_restart_midway() +
            test_rep_partition() + test_rep_cursor_missing_or_behind() +
            test_rep_cursor_ahead() + test_rep_expired() +
            test_rep_duplicate_delivery() + test_rep_stage_text() +
