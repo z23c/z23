@@ -227,6 +227,10 @@ void qb_join_self(struct qb *q, enum qb_table t,
  * a caller projects or filters the far side of a self-join without any
  * entry point that takes identifier text. No-op without a self-join. */
 void qb_self_alias(struct qb *q, bool on);
+/* Compare the same closed-schema column on the base and self-joined
+ * instances, independently of qb_self_alias(). Requires an existing
+ * self-join and a column belonging to its table; otherwise fails closed. */
+void qb_where_self_equal(struct qb *q, enum qb_column c);
 
 /* ── INSERT values ───────────────────────────────────────────────────── */
 

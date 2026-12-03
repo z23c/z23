@@ -797,6 +797,20 @@ static bool qb_where_col_op(struct qb *q, enum qb_column c, enum qb_op op)
     return !q->failed;
 }
 
+void qb_where_self_equal(struct qb *q, enum qb_column c)
+{
+    if (!qb_column_valid(q, c))
+        return;
+    if (!q->has_self_join || k_col[c].table != q->self_table) {
+        qb_fail(q, "self equality requires a column of the self-joined table");
+        return;
+    }
+    if (!qb_where_lead(q) || !qb_ident_as(q, c, false))
+        return;
+    qb_puts(q, "=");
+    (void)qb_ident_as(q, c, true);
+}
+
 void qb_where_int(struct qb *q, enum qb_column c, enum qb_op op, int64_t v)
 {
     if (qb_where_col_op(q, c, op))

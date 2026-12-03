@@ -38,6 +38,7 @@
 #include "models/fleet_board_post.h"
 #include "models/fleet_board_delivery.h"
 #include "models/fleet_board_post_internal.h"
+#include "models/query_builder.h"
 #include "command/native_command.h"
 #include "command/native_fleet.h"
 #include "controllers/rpc_client.h"
@@ -4425,6 +4426,379 @@ static int fb_open_count(struct node_db *db, int64_t now)
     f.open_only = true;
     struct db_fleet_board_post rows[8];
     return db_fleet_board_list(db, &f, now, rows, 8);
+}
+
+/* Modes:
+ * 0 live fleet answer; 1 answer expired exactly now; 2 other scope;
+ * 3 pinned public query, other room; 4 unpinned public query, same room;
+ * 5 unpinned public query, other room.
+ */
+struct fb_s97_mode {
+    uint8_t scope;
+    const char *room;
+    uint8_t reply_scope;
+    const char *reply_room;
+    uint32_t reply_ttl;
+    const char *query_room;
+};
+
+static const struct fb_s97_mode fb_s97_modes[] = {
+    {
+        FLEET_BOARD_SCOPE_FLEET, "",
+        FLEET_BOARD_SCOPE_FLEET, "", 3600, "",
+    },
+    {
+        FLEET_BOARD_SCOPE_FLEET, "",
+        FLEET_BOARD_SCOPE_FLEET, "", 60, "",
+    },
+    {
+        FLEET_BOARD_SCOPE_FLEET, "",
+        FLEET_BOARD_SCOPE_PUBLIC, "general", 3600, "",
+    },
+    {
+        FLEET_BOARD_SCOPE_PUBLIC, "ops",
+        FLEET_BOARD_SCOPE_PUBLIC, "general", 3600, "ops",
+    },
+    {
+        FLEET_BOARD_SCOPE_PUBLIC, "ops",
+        FLEET_BOARD_SCOPE_PUBLIC, "ops", 3600, "",
+    },
+    {
+        FLEET_BOARD_SCOPE_PUBLIC, "ops",
+        FLEET_BOARD_SCOPE_PUBLIC, "general", 3600, "",
+    },
+};
+
+static bool fb_s97_closed(uint8_t kind, uint8_t answer, unsigned mode)
+{
+    if (mode == 1 || mode == 2 || mode == 3)
+        return false;
+    if (mode == 5 && kind == FLEET_BOARD_KIND_CLAIM)
+        return false;
+    if (answer == FLEET_BOARD_KIND_RESULT)
+        return true;
+    if (kind == FLEET_BOARD_KIND_CLAIM)
+        return answer == FLEET_BOARD_KIND_OFFER;
+    return answer == FLEET_BOARD_KIND_CLAIM;
+}
+
+static void fb_s97_filter(struct fleet_board_filter *filter, uint8_t scope,
+                          const char *room, uint8_t kind)
+{
+    uint8_t seed[32], pk[32];
+    fb_test_identity(1, seed, pk);
+    memset(filter, 0, sizeof(*filter));
+    filter->scope_set = true;
+    filter->scope = scope;
+    filter->host_set = true;
+    memcpy(filter->host_pubkey, pk, sizeof(pk));
+    filter->kind = kind;
+    (void)snprintf(filter->room, sizeof(filter->room), "%s", room);
+}
+
+static bool fb_s97_rpc_response(const struct json_value *result,
+                                int expected, const uint8_t id[32], bool has_more)
+{
+    const struct json_value *posts = json_get(result, "posts");
+    const struct json_value *more = json_get(result, "has_more");
+    if (!json_get_bool(json_get(result, "ok")) ||
+        json_get_int(json_get(result, "returned")) != expected ||
+        !posts || posts->type != JSON_ARR ||
+        json_size(posts) != (size_t)expected)
+        return false;
+    if (!more || more->type != JSON_BOOL || json_get_bool(more) != has_more)
+        return false;
+    if (expected == 0)
+        return true;
+    char wanted[65];
+    fleet_board_id_to_hex(id, wanted);
+    const struct json_value *item = json_at(posts, 0);
+    const char *got = json_get_str(json_get(item, "id"));
+    return got && strcmp(got, wanted) == 0;
+}
+
+static bool fb_s97_rpc_matches(struct node_db *db,
+                               const struct fleet_board_filter *filter,
+                               int64_t now, int expected,
+                               const uint8_t id[32])
+{
+    struct json_value input, result;
+    json_init(&input);
+    json_init(&result);
+    json_set_object(&input);
+    char host[65];
+    fleet_board_id_to_hex(filter->host_pubkey, host);
+    bool ok = json_push_kv_str(&input, "host", host) &&
+              json_push_kv_str(&input, "scope",
+                               fleet_board_scope_name(filter->scope)) &&
+              json_push_kv_bool(&input, "open", filter->open_only) &&
+              json_push_kv_int(&input, "limit", 1);
+    if (filter->kind)
+        ok = ok && json_push_kv_str(&input, "kind",
+                                    fleet_board_kind_name(filter->kind));
+    if (filter->room[0])
+        ok = ok && json_push_kv_str(&input, "room", filter->room);
+    if (ok) {
+        fb_op_list(db, &input, &result, now);
+        ok = fb_s97_rpc_response(&result, expected, id, false);
+    }
+    json_free(&result);
+    json_free(&input);
+    return ok;
+}
+
+static bool fb_s97_matches(struct node_db *db,
+                           const struct fleet_board_filter *filter,
+                           int64_t now, int expected,
+                           const uint8_t id[32])
+{
+    struct db_fleet_board_post row;
+    bool complete = false, more = false;
+    int count = db_fleet_board_list_page(db, filter, now, &row, 1,
+                                         &complete, &more);
+    if (!complete || more || count != expected)
+        return false;
+    if (count == 1 && memcmp(row.post.id, id, 32) != 0)
+        return false;
+    return fb_s97_rpc_matches(db, filter, now, expected, id);
+}
+
+static int test_fleet_board_s97_case(uint8_t kind, uint8_t answer,
+                                    unsigned mode, bool explicit_kind)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("fleet board S97: open selection preserves questions and projects claims") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        const int64_t at = 100000;
+        const int64_t now = at + 61;
+        const struct fb_s97_mode *config = &fb_s97_modes[mode];
+        struct fleet_board_post target, reply;
+        ASSERT(fb_open_put(&db, &target, kind, "S97 target", at, 7200,
+                           config->scope, config->room, NULL, 1));
+        if (answer) {
+            ASSERT(fb_open_put(&db, &reply, answer, "S97 reply", at + 1,
+                               config->reply_ttl, config->reply_scope,
+                               config->reply_room, target.id, 2));
+        }
+
+        struct fleet_board_filter filter;
+        fb_s97_filter(&filter, config->scope, config->query_room,
+                       explicit_kind ? kind : 0);
+
+        /* Ordinary listings retain targets after closing replies. */
+        ASSERT(fb_s97_matches(&db, &filter, now, 1, target.id));
+
+        filter.open_only = true;
+        int expected = 1;
+        if (kind == FLEET_BOARD_KIND_CLAIM && !explicit_kind)
+            expected = 0;
+        if (fb_s97_closed(kind, answer, mode))
+            expected = 0;
+        ASSERT(fb_s97_matches(&db, &filter, now, expected, target.id));
+
+        /* Target expiry is strict in ordinary and open listings. */
+        ASSERT(fb_s97_matches(&db, &filter, at + 7200, 0, target.id));
+        filter.open_only = false;
+        ASSERT(fb_s97_matches(&db, &filter, at + 7200, 0, target.id));
+        PASS();
+    } _test_next:;
+    if (db.open)
+        node_db_close(&db);
+    return failures;
+}
+
+static bool fb_s97_model_page(struct node_db *db, struct fleet_board_filter *filter,
+                              int64_t now, const uint8_t *id, bool has_more)
+{
+    struct db_fleet_board_post row;
+    bool complete = false, more = false;
+    int n = db_fleet_board_list_page(db, filter, now, &row, 1, &complete, &more);
+    if (n != 1 || !complete || more != has_more || memcmp(row.post.id, id, 32))
+        return false;
+    filter->before_set = true;
+    filter->before_created_at = row.post.created_at;
+    memcpy(filter->before_id, row.post.id, 32);
+    return true;
+}
+
+static bool fb_s97_cursor_pages(struct node_db *db, struct fleet_board_filter *filter,
+                                int64_t now, const uint8_t *first, const uint8_t *second)
+{
+    struct json_value request = {0}, result = {0};
+    const char query[] = "{\"kind\":\"claim\",\"open\":true,\"limit\":1}";
+    bool ok = json_read(&request, query, sizeof(query) - 1);
+    const uint8_t *ids[] = {first, second};
+    for (int page = 0; ok && page < 2; page++) {
+        bool more = page == 0;
+        fb_op_list(db, &request, &result, now);
+        ok = fb_s97_rpc_response(&result, 1, ids[page], more) &&
+             fb_s97_model_page(db, filter, now, ids[page], more);
+        if (ok && more) {
+            const struct json_value *time = json_get(&result, "next_created_at");
+            const struct json_value *id = json_get(&result, "next_id");
+            char expected[65];
+            fleet_board_id_to_hex(first, expected);
+            ok = json_get_int(time) == filter->before_created_at &&
+                 strcmp(json_get_str(id), expected) == 0 &&
+                 json_push_kv(&request, "before_created_at", time) &&
+                 json_push_kv(&request, "before_id", id);
+        }
+    }
+    json_free(&request);
+    json_free(&result);
+    return ok;
+}
+
+static int test_fleet_board_s97_invalid_filters(void)
+{
+    int failures = 0;
+    const struct { const char *json, *code; } cases[] = {
+        {"{\"open\":\"true\"}", "BAD_OPEN"}, {"{\"open\":1}", "BAD_OPEN"},
+        {"{\"open\":true,\"kind\":\"offer\"}", "BAD_OPEN"}, {"{\"kind\":1}", "BAD_KIND"}
+    };
+    struct node_db db = {0};
+    struct json_value input = {0}, result = {0};
+    TEST("fleet board S97: reject malformed or incompatible list selectors") {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            json_free(&input);
+            ASSERT(json_read(&input, cases[i].json, strlen(cases[i].json)));
+            fb_op_list(&db, &input, &result, 100000);
+            const struct json_value *ok = json_get(&result, "ok");
+            ASSERT(ok && ok->type == JSON_BOOL && !ok->val.b);
+            ASSERT(strcmp(json_get_str(json_get(&result, "code")), cases[i].code) == 0);
+        }
+        PASS();
+    } _test_next:;
+    json_free(&input);
+    json_free(&result);
+    return failures;
+}
+
+static int test_fleet_board_s97_pagination(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    TEST("fleet board S97: close newer claim before applying limit one") {
+        ASSERT(node_db_open(&db, ":memory:"));
+        const int64_t at = 100000;
+        struct fleet_board_post older, newer, reply;
+        ASSERT(fb_open_put(&db, &older, FLEET_BOARD_KIND_CLAIM,
+                           "S97 older open", at, 7200,
+                           FLEET_BOARD_SCOPE_FLEET, "", NULL, 1));
+        ASSERT(fb_open_put(&db, &newer, FLEET_BOARD_KIND_CLAIM,
+                           "S97 newer closed", at + 1, 7200,
+                           FLEET_BOARD_SCOPE_FLEET, "", NULL, 1));
+        ASSERT(fb_open_put(&db, &reply, FLEET_BOARD_KIND_OFFER,
+                           "S97 close newer", at + 2, 3600,
+                           FLEET_BOARD_SCOPE_FLEET, "", newer.id, 2));
+
+        struct fleet_board_filter filter;
+        fb_s97_filter(&filter, FLEET_BOARD_SCOPE_FLEET, "",
+                       FLEET_BOARD_KIND_CLAIM);
+
+        /* Both claims are candidates under the same selected host. */
+        struct db_fleet_board_post rows[2];
+        bool complete = false, more = true;
+        ASSERT_EQ(db_fleet_board_list_page(&db, &filter, at + 3, rows, 2,
+                                            &complete, &more), 2);
+        ASSERT(complete);
+        ASSERT(!more);
+        ASSERT(memcmp(rows[0].post.id, newer.id, 32) == 0);
+        ASSERT(memcmp(rows[1].post.id, older.id, 32) == 0);
+
+        /* Model and RPC must return older, with has_more=false, at limit=1. */
+        filter.open_only = true;
+
+        ASSERT(fb_s97_matches(&db, &filter, at + 3, 1, older.id));
+
+        struct fleet_board_post tied;
+        ASSERT(fb_open_put(&db, &tied, FLEET_BOARD_KIND_CLAIM, "S97 tied open",
+                           at, 7200, FLEET_BOARD_SCOPE_FLEET, "", NULL, 1));
+        int order = memcmp(older.id, tied.id, 32);
+        ASSERT(order != 0);
+        ASSERT(fb_s97_cursor_pages(&db, &filter, at + 3, order > 0 ? older.id : tied.id,
+                                   order > 0 ? tied.id : older.id));
+        PASS();
+    } _test_next:;
+    if (db.open)
+        node_db_close(&db);
+    return failures;
+}
+
+static int test_fleet_board_s97_self_equal(void)
+{
+    int failures = 0;
+    TEST("fleet board S97: typed self equality validates columns and aliases") {
+        struct qb q;
+        for (unsigned alias = 0; alias < 2; alias++) {
+            qb_select(&q, QB_T_fleet_board_posts);
+            qb_join_self(&q, QB_T_fleet_board_posts,
+                          QB_C_fleet_board_posts_ref,
+                          QB_C_fleet_board_posts_id);
+            qb_select_column(&q, QB_C_fleet_board_posts_id);
+            qb_self_alias(&q, alias != 0);
+            qb_where_self_equal(&q, QB_C_fleet_board_posts_room);
+            const char *sql = qb_sql(&q);
+            ASSERT(qb_ok(&q));
+            ASSERT(strstr(sql,
+                "fleet_board_posts.room=fleet_board_posts__2.room") != NULL);
+            ASSERT_EQ(q.self_alias, alias != 0);
+            ASSERT_EQ(q.nbinds, 0);
+        }
+
+        qb_select(&q, QB_T_fleet_board_posts);
+        qb_where_self_equal(&q, QB_C_fleet_board_posts_room);
+        ASSERT(!qb_ok(&q));
+
+        qb_select(&q, QB_T_fleet_board_posts);
+        qb_join_self(&q, QB_T_fleet_board_posts,
+                      QB_C_fleet_board_posts_ref,
+                      QB_C_fleet_board_posts_id);
+        qb_where_self_equal(&q, (enum qb_column)QB_COLUMN_COUNT);
+        ASSERT(!qb_ok(&q));
+
+        qb_select(&q, QB_T_fleet_board_posts);
+        qb_join_self(&q, QB_T_fleet_board_posts,
+                      QB_C_fleet_board_posts_ref,
+                      QB_C_fleet_board_posts_id);
+        qb_join(&q, QB_T_peers, QB_C_fleet_board_posts_seq, QB_C_peers_id);
+        ASSERT(qb_ok(&q));
+        qb_where_self_equal(&q, QB_C_peers_id);
+        ASSERT(!qb_ok(&q));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fleet_board_s97(void)
+{
+    static const uint8_t kinds[] = {
+        FLEET_BOARD_KIND_PROBLEM,
+        FLEET_BOARD_KIND_NEED,
+        FLEET_BOARD_KIND_CLAIM,
+    };
+    static const uint8_t answers[] = {
+        0,
+        FLEET_BOARD_KIND_NOTE,
+        FLEET_BOARD_KIND_CLAIM,
+        FLEET_BOARD_KIND_OFFER,
+        FLEET_BOARD_KIND_RESULT,
+    };
+    int failures = 0;
+    for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++)
+        for (size_t a = 0; a < sizeof(answers) / sizeof(answers[0]); a++)
+            for (unsigned mode = 0;
+                 mode < sizeof(fb_s97_modes) / sizeof(fb_s97_modes[0]);
+                 mode++)
+                for (unsigned explicit_kind = 0; explicit_kind < 2;
+                     explicit_kind++)
+                    failures += test_fleet_board_s97_case(
+                        kinds[k], answers[a], mode, explicit_kind != 0);
+    failures += test_fleet_board_s97_pagination();
+    failures += test_fleet_board_s97_invalid_filters();
+    failures += test_fleet_board_s97_self_equal();
+    return failures;
 }
 
 static int test_fleet_board_open_cross_scope_claim(void)
@@ -19927,6 +20301,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_peer_inventory_cursor();
     failures += test_fleet_board_scope_codec();
     failures += test_fleet_board_scope_store();
+    failures += test_fleet_board_s97();
     failures += test_fleet_board_open_cross_scope_claim();
     failures += test_fleet_board_open_expired_claim();
     failures += test_fleet_board_open_live_claim_hides();

@@ -189,7 +189,12 @@ static bool fb_list_ref(const struct json_value *in, struct json_value *result,
 static bool fb_list_kind_name(const struct json_value *in, const char *key,
                               struct json_value *result, uint8_t *out)
 {
-    const char *kind = fb_str(in, key, NULL);
+    const struct json_value *v = json_get(in, key);
+    if (v && v->type != JSON_STR) {
+        fb_error(result, "BAD_KIND", "kind must be a string");
+        return false;
+    }
+    const char *kind = json_get_str(v);
     if (kind && kind[0] && !fleet_board_kind_from_name(kind, out)) {
         fb_error(result, "BAD_KIND", "unknown post kind");
         return false;
@@ -249,6 +254,25 @@ static bool fb_list_filter_selectors(const struct json_value *in,
            fb_list_ref(in, result, filter);
 }
 
+static bool fb_list_open(const struct json_value *in, struct json_value *result,
+                         struct fleet_board_filter *filter)
+{
+    const struct json_value *v = json_get(in, "open");
+    if (v && v->type != JSON_BOOL) {
+        fb_error(result, "BAD_OPEN", "open must be a boolean");
+        return false;
+    }
+    filter->open_only = v && v->val.b;
+    if (filter->open_only && filter->kind != 0 &&
+        filter->kind != FLEET_BOARD_KIND_PROBLEM &&
+        filter->kind != FLEET_BOARD_KIND_NEED &&
+        filter->kind != FLEET_BOARD_KIND_CLAIM) {
+        fb_error(result, "BAD_OPEN", "open applies only to problem, need, or claim");
+        return false;
+    }
+    return true;
+}
+
 static bool fb_list_filter(struct node_db *ndb, const struct json_value *in,
                            struct json_value *result, int64_t now,
                            struct fleet_board_filter *out)
@@ -257,10 +281,10 @@ static bool fb_list_filter(struct node_db *ndb, const struct json_value *in,
     if (!fb_list_cursor(in, result, &filter) ||
         !fb_list_before_post(ndb, in, result, now, &filter) ||
         !fb_list_after(in, result, &filter) ||
-        !fb_list_filter_selectors(in, result, &filter))
+        !fb_list_filter_selectors(in, result, &filter) ||
+        !fb_list_open(in, result, &filter))
         return false;
     filter.since = fb_int(in, "since", 0);
-    filter.open_only = fb_bool(in, "open");
     (void)snprintf(filter.slug, sizeof(filter.slug), "%s",
                    fb_str(in, "slug", ""));
     if (!fb_list_scope(in, result, &filter) ||

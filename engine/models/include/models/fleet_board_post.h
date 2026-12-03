@@ -106,9 +106,12 @@ struct fleet_board_filter {
     uint8_t host_pubkey[32];            /* all-zero = any host */
     bool host_set;
     int64_t since;                      /* created_at strictly greater */
-    /* Open questions only: problem/need posts that no claim or result
-     * references yet. An answered question drops out of --open the moment a
-     * result naming it arrives, which is the whole point of the filter. */
+    /* Live unanswered posts. Explicit kind=CLAIM selects claims without
+     * live same-scope direct-ref offers/results; public answers must also
+     * share the claim's room, even without a room filter. Otherwise select
+     * problems/needs without live same-scope direct-ref claims/results.
+     * For questions, a named public room also constrains answers; without
+     * one, the existing cross-room answer behavior is retained. */
     bool open_only;
     char slug[FLEET_BOARD_SLUG_MAX + 1];/* empty = any slug */
     char agent[FLEET_BOARD_AGENT_MAX + 1];/* empty = any agent (exact match) */

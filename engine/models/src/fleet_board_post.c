@@ -1156,22 +1156,18 @@ bool db_fleet_board_post_find(struct node_db *ndb, const uint8_t id[32],
     return db_fleet_board_post_lookup_checked(ndb, id, out) == FLEET_BOARD_LOOKUP_FOUND;
 }
 
-/* The `--open` predicate as subqueries: the ids that a LIVE claim or result
- * already answers. An answer counts only while it is discoverable now (an
- * expired claim must not hide the work) and only when it sits in the same
- * scope as the post it answers: a public-room claim is not an answer to a
- * fleet-private need, and must not hide it. The query builder cannot compare
- * two columns, so the scope match is one subquery per scope, each pinning
- * both the answering row and its target (the aliased self-join) to a
- * constant scope. For the public scope the room is pinned too when the
- * caller named one; with no room named, rooms cannot be matched row to row
- * and a public answer in any room counts. Built here so both the list and
- * the status count ask the same question. */
+/* Live direct answers suppress their target only in the same scope.
+ * Claims are answered by offers/results; questions by claims/results.
+ * Public claims always require matching signed rooms. Questions retain
+ * their existing room rule: pin both rows only when a room was requested.
+ * Both listing and the status question count use this predicate. */
 static void board_answered_subquery(struct qb *sub, int64_t scope,
-                                    const char *room, int64_t now)
+                                    const char *room, int64_t now,
+                                    bool claims)
 {
-    static const int64_t k_answer_kinds[] = {
-        FLEET_BOARD_KIND_CLAIM, FLEET_BOARD_KIND_RESULT,
+    const int64_t k_answer_kinds[] = {
+        claims ? FLEET_BOARD_KIND_OFFER : FLEET_BOARD_KIND_CLAIM,
+        FLEET_BOARD_KIND_RESULT,
     };
     const bool pin_room = room && room[0] &&
                           scope == FLEET_BOARD_SCOPE_PUBLIC;
@@ -1190,16 +1186,35 @@ static void board_answered_subquery(struct qb *sub, int64_t scope,
     if (pin_room)
         qb_where_text(sub, QB_C_fleet_board_posts_room, QB_EQ, room);
     qb_self_alias(sub, false);
+    if (claims && scope == FLEET_BOARD_SCOPE_PUBLIC)
+        qb_where_self_equal(sub, QB_C_fleet_board_posts_room);
 }
 
-/* Hide every need that a live same-scope answer already covers. */
 static void board_where_unanswered(struct qb *q, const char *room,
-                                   int64_t now, struct qb *sub_storage)
+                                   int64_t now, struct qb *sub_storage,
+                                   bool claims)
 {
     for (int64_t scope = 0; scope < FLEET_BOARD_SCOPE__COUNT; scope++) {
-        board_answered_subquery(sub_storage, scope, room, now);
+        board_answered_subquery(sub_storage, scope, room, now, claims);
         qb_where_in_select(q, QB_C_fleet_board_posts_id, true, sub_storage);
     }
+}
+
+static void board_apply_open(struct qb *q,
+                             const struct fleet_board_filter *filter,
+                             int64_t now, struct qb *sub_storage)
+{
+    if (!filter->open_only)
+        return;
+    const bool claims = filter->kind == FLEET_BOARD_KIND_CLAIM;
+    if (!claims) {
+        static const int64_t k_open_kinds[] = {
+            FLEET_BOARD_KIND_PROBLEM, FLEET_BOARD_KIND_NEED,
+        };
+        qb_where_in_int(q, QB_C_fleet_board_posts_kind, k_open_kinds,
+                        sizeof(k_open_kinds) / sizeof(k_open_kinds[0]));
+    }
+    board_where_unanswered(q, filter->room, now, sub_storage, claims);
 }
 
 void board_apply_filter(struct qb *q,
@@ -1256,14 +1271,7 @@ void board_apply_filter(struct qb *q,
                           filter->room);
         }
     }
-    if (filter->open_only) {
-        static const int64_t k_open_kinds[] = {
-            FLEET_BOARD_KIND_PROBLEM, FLEET_BOARD_KIND_NEED,
-        };
-        qb_where_in_int(q, QB_C_fleet_board_posts_kind, k_open_kinds,
-                        sizeof(k_open_kinds) / sizeof(k_open_kinds[0]));
-        board_where_unanswered(q, filter->room, now, sub_storage);
-    }
+    board_apply_open(q, filter, now, sub_storage);
 }
 
 int db_fleet_board_wiki_history(struct node_db *ndb, const char *slug,
