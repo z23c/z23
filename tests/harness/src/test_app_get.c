@@ -2798,6 +2798,42 @@ static int tag_endpoint_limit(struct tag_world *w)
     return failures;
 }
 
+static int tag_independent_fallback(struct tag_world *w, bool corrupt)
+{
+    int failures = 0;
+    TEST("app get: exact-root fetch falls back from unavailable or corrupt first holder to an independent holder") {
+        struct zcl_app_offer first = w->offer, second = w->offer;
+        char a[TAG_TEXT], b[TAG_TEXT];
+        /* A distinct endpoint and signing host hold the same source identity. */
+        second.onion[0] = second.onion[0] == 'a' ? 'b' : 'a';
+        if (corrupt) first.sha256[0] = first.sha256[0] == 'a' ? 'b' : 'a';
+        ASSERT(zcl_app_offer_format(&first, a, sizeof(a)));
+        ASSERT(zcl_app_offer_format(&second, b, sizeof(b)));
+        const struct tag_post_spec author = {a, "apps", FLEET_BOARD_KIND_OFFER, false};
+        const struct tag_post_spec peer = {b, "apps", FLEET_BOARD_KIND_OFFER, false};
+        tag_board_reset();
+        ASSERT(tag_board_add_as(&peer, 60, 0x6b));
+        ASSERT(tag_board_add_as(&author, 30, 0x5a));
+        int fetches = g_tag.fetches, offers = g_tag.offers, posts = g_tag.posts;
+        g_tag.fetch_failures = corrupt ? 0 : 1;
+        struct asf_leaf leaf; asf_open(&leaf);
+        bool input = json_push_kv_str(&leaf.in, "datadir", w->j.b_datadir) &&
+            json_push_kv_str(&leaf.in, "name", w->name) &&
+            json_push_kv_str(&leaf.in, "root", w->offer.root) &&
+            json_push_kv_str(&leaf.in, "publisher", w->offer.publisher);
+        bool passed = input && asf_pass("app.get", &leaf);
+        bool exact = !strcmp(asf_get(&leaf, "package_root"), w->offer.root);
+        asf_close(&leaf); g_tag.fetch_failures = 0;
+        ASSERT(passed && exact);
+        ASSERT_EQ(g_tag.fetches, fetches + 2);
+        ASSERT(!strncmp(g_tag.fetch_peer, second.onion, strlen(second.onion)));
+        ASSERT_EQ(g_tag.offers, offers); ASSERT_EQ(g_tag.posts, posts);
+        PASS();
+    } _test_next:;
+    g_tag.fetch_failures = 0;
+    return failures;
+}
+
 static bool tag_exact_input(struct asf_leaf *l, const struct tag_world *w,
                             const char *id, const char *root, const char *publisher)
 {
@@ -6910,7 +6946,8 @@ static int tag_rehost_failures(struct tag_world *w)
         ASSERT(stopped); PASS();
     }
     TEST("app get: changed staged bytes are never pinned") {
-        static struct asf_door run; char home[TAG_PATH], datadir[TAG_PATH]; int offers = g_tag.offers;
+        static struct asf_door run; char home[TAG_PATH], datadir[TAG_PATH];
+        int offers = g_tag.offers, posts = g_tag.posts;
         ASSERT(snprintf(home, sizeof(home), "%s/changed-home", w->root) > 0);
         ASSERT(snprintf(datadir, sizeof(datadir), "%s/datadir", home) > 0);
         ASSERT(mkdir(home, 0700) == 0 && mkdir(datadir, 0700) == 0);
@@ -6919,7 +6956,11 @@ static int tag_rehost_failures(struct tag_world *w)
         asf_door_run(home, home, datadir, "get", w->name, ZCL_CLI_CONFIRM_ASK, &run);
         g_tag.change_staged_after_receive = false;
         ASSERT_EQ(run.rc, 0); ASSERT(strstr(run.text, "no pin attempted: staged carrier changed") != NULL);
-        ASSERT_EQ(g_tag.offers, offers); ASSERT(asf_alive_then_stop(asf_door_pid(run.text))); PASS();
+        ASSERT_EQ(g_tag.offers, offers);
+        /* The verified rebuild report triggers this corruption seam. No
+         * carrier offer may follow that result post. */
+        ASSERT_EQ(g_tag.posts, posts + 1); ASSERT_STR_EQ(g_tag.kind, "result");
+        ASSERT(asf_alive_then_stop(asf_door_pid(run.text))); PASS();
     } _test_next:;
     g_tag.onion_unavailable = g_tag.onion_changed = g_tag.change_after_offer = false;
     g_tag.bad_host_offer = g_tag.fail_host_post = g_tag.change_staged_after_receive = false;
@@ -7035,6 +7076,21 @@ static int tag_tor_deadline_cases(struct tag_world *w)
     return failures;
 }
 
+static int tag_reseed_cases(struct tag_world *w)
+{
+    int failures = tag_independent_fallback(w, false);
+    if (!failures) failures += tag_independent_fallback(w, true);
+    if (!failures) failures += tag_rehost_failures(w);
+    if (!failures) failures += tag_rebuild_open_failure(w);
+    if (!failures) failures += tag_rehost_build_failure(w);
+    if (!failures) failures += tag_public_pages(w);
+    if (!failures) failures += tag_paged_discover_case(w, 1);
+    if (!failures) failures += tag_paged_discover_case(w, 2);
+    if (!failures) failures += tag_paged_discover_case(w, 3);
+    if (!failures) failures += tag_paged_discover_case(w, 5);
+    return failures;
+}
+
 static int tag_world_cases(struct tag_world *w)
 {
     int failures = 0;
@@ -7081,14 +7137,7 @@ static int tag_world_cases(struct tag_world *w)
     failures += tag_b_journeys(w);
     if (failures == 0) failures += tag_exact_tests(w);
     if (failures == 0) failures += tag_rebuild_outcomes(w);
-    if (failures == 0) failures += tag_rehost_failures(w);
-    if (failures == 0) failures += tag_rebuild_open_failure(w);
-    if (failures == 0) failures += tag_rehost_build_failure(w);
-    if (failures == 0) failures += tag_public_pages(w);
-    if (failures == 0) failures += tag_paged_discover_case(w, 1);
-    if (failures == 0) failures += tag_paged_discover_case(w, 2);
-    if (failures == 0) failures += tag_paged_discover_case(w, 3);
-    if (failures == 0) failures += tag_paged_discover_case(w, 5);
+    if (failures == 0) failures += tag_reseed_cases(w);
     return failures;
 }
 int test_app_get(void);

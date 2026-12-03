@@ -25,6 +25,7 @@
 #include "base/hex.h"
 #include "chain/chainparams.h"
 #include "command/app_image.h"
+#include "command/app_copy_build.h"
 #include "command/app_build_make.h"
 #include "command/app_toolchain.h"
 #include "command/lab_exec.h"
@@ -39,6 +40,8 @@
 #include "plugin/plugin_pack.h"
 #include "sha3/sha3.h"
 #include "util/spawn.h"
+#include "util/path_util.h"
+#include "util/file_tree_ops.h"
 #include "vcs/package_prepare.h"
 #include "vcs/package_release.h"
 #include "vcs/vcs.h"
@@ -1773,39 +1776,114 @@ static int abc_workspace_nested(void)
     return failures;
 }
 
+static int abc_copy_paths(void)
+{
+    int failures = 0;
+    char dir[512] = {0}, path[700], alias[700], out[APP_COPY_BUILD_PATH];
+    struct abc_leaf leaf; abc_open(&leaf);
+    TEST("copy build: traversal and symlink aliases are refused") {
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "s347-copy"));
+        ASSERT(snprintf(path, sizeof(path), "%s/child", dir) > 0 && mkdir(path, 0700) == 0);
+        ASSERT(app_copy_build_dir(dir, path, out, sizeof(out), &leaf.out));
+        ASSERT(snprintf(alias, sizeof(alias), "%s/link", dir) > 0 && symlink(path, alias) == 0);
+        ASSERT(!app_copy_build_dir(dir, alias, out, sizeof(out), &leaf.out));
+        ASSERT(snprintf(alias, sizeof(alias), "%s/child/..", dir) > 0);
+        ASSERT(!app_copy_build_dir(dir, alias, out, sizeof(out), &leaf.out));
+        ASSERT(!app_copy_build_dir(dir, "..", out, sizeof(out), &leaf.out));
+        ASSERT(!app_copy_build_dir(dir, "..\\escape", out, sizeof(out), &leaf.out));
+        PASS();
+    } _test_next:;
+    abc_close(&leaf);
+    if (dir[0]) (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static bool abc_carry_fixture(const char *dir, struct app_copy_build_store *store,
+    struct app_copy_build_keys *from, char image[APP_COPY_BUILD_PATH], struct abc_leaf *leaf)
+{
+    uint8_t fork[32] = {1};
+    struct app_image_build rec;
+    memset(&rec, 1, sizeof(rec));
+    memset(from, 1, sizeof(*from)); from->hit = true;
+    char hex[65];
+    if (!app_copy_build_store(dir, fork, store, &leaf->out) ||
+        !zcl_mkdir_p(store->images, 0700).ok || !zcl_mkdir_p(store->records, 0700).ok ||
+        !abc_put(dir, "image", "verified bytes\n")) return false;
+    (void)snprintf(image, APP_COPY_BUILD_PATH, "%s/image", dir);
+    if (chmod(image, 0700) != 0 || !app_image_capture(image, &rec).ok) return false;
+    zcl_hex_encode(rec.image_sha3, 32, hex);
+    char final[APP_COPY_BUILD_PATH];
+    int n = snprintf(final, sizeof(final), "%s/%s", store->images, hex);
+    if (n < 0 || (size_t)n >= sizeof(final) || rename(image, final) != 0) return false;
+    (void)snprintf(image, APP_COPY_BUILD_PATH, "%s", final);
+    return app_image_build_save(store->records, &rec, NULL, 0).ok;
+}
+
+static int abc_carry_verifies(void)
+{
+    int failures = 0; char dir[512] = {0}, image[APP_COPY_BUILD_PATH];
+    struct app_copy_build_store store;
+    struct app_copy_build_keys from, to;
+    struct abc_leaf leaf; abc_open(&leaf);
+    TEST("copy build: carry rechecks image bytes before publishing a new source claim") {
+        uint8_t fork[32] = {1};
+        ASSERT(test_mkdtemp(dir, sizeof(dir), "s347-carry"));
+        ASSERT(abc_carry_fixture(dir, &store, &from, image, &leaf));
+        to = from; to.package_root[0] = 2;
+        ASSERT(app_copy_build_carry(dir, fork, &from, &to, &leaf.out));
+        int fd = open(image, O_WRONLY); ASSERT(fd >= 0);
+        bool changed = pwrite(fd, "X", 1, 0) == 1;
+        ASSERT(close(fd) == 0 && changed);
+        to.package_root[0] = 3;
+        ASSERT(!app_copy_build_carry(dir, fork, &from, &to, &leaf.out));
+        ASSERT_STR_EQ(leaf.out.error.code, "RECORD_INVALID");
+        struct app_image_build rec; bool hit = true;
+        ASSERT(app_image_build_load(store.records, to.package_root, to.env_root,
+            to.dependency_root, &rec, &hit).ok && !hit);
+        PASS();
+    } _test_next:;
+    abc_close(&leaf);
+    if (dir[0]) (void)test_rm_rf_recursive(dir);
+    return failures;
+}
+
+static int abc_build_cases(struct abc_world *w)
+{
+    int failures = abc_mcp_plan_first(w);
+    failures += abc_refuses_unadopted(w);
+    failures += abc_refuses_wrong_deps(w);
+    failures += abc_builds_v1_then_v2(w);
+    if (!failures) failures += abc_friend_builds(w);
+    if (!failures) {
+        failures += abc_cache_controls(w);
+        failures += abc_refuses_dirty(w);
+        failures += abc_refuses_bad_builds(w);
+        failures += abc_closure_launch_status(w);
+        if (!failures) failures += abc_failure_serialization(w);
+        if (!failures) failures += abc_failure_escaped(w);
+        failures += abc_landlock_contains(w);
+    }
+    if (!failures) {
+        failures += abc_dep_alias_controls(w);
+        failures += abc_dep_store_controls(w);
+        failures += abc_builds_alias_include(w);
+    }
+    if (!failures) failures += abc_builds_saved_snapshot(w);
+    return failures;
+}
+
 int test_app_build_copy(void)
 {
     int failures = 0;
     struct abc_world w;
     chain_params_select(CHAIN_MAIN);
+    failures += abc_copy_paths();
+    failures += abc_carry_verifies();
     TEST("app.build: publish and adopt a one-file stub app") {
         ASSERT(abc_world_init(&w));
         PASS();
     } _test_next:;
-    if (!failures) {
-        failures += abc_mcp_plan_first(&w);
-        failures += abc_refuses_unadopted(&w);
-        failures += abc_refuses_wrong_deps(&w);
-        failures += abc_builds_v1_then_v2(&w);
-    }
-    if (!failures)
-        failures += abc_friend_builds(&w);
-    if (!failures) {
-        failures += abc_cache_controls(&w);
-        failures += abc_refuses_dirty(&w);
-        failures += abc_refuses_bad_builds(&w);
-        failures += abc_closure_launch_status(&w);
-        if (!failures) failures += abc_failure_serialization(&w);
-        if (!failures) failures += abc_failure_escaped(&w);
-        failures += abc_landlock_contains(&w);
-    }
-    if (!failures) {
-        failures += abc_dep_alias_controls(&w);
-        failures += abc_dep_store_controls(&w);
-        failures += abc_builds_alias_include(&w);
-    }
-    if (!failures)
-        failures += abc_builds_saved_snapshot(&w);
+    if (!failures) failures += abc_build_cases(&w);
     if (w.saved_home[0])
         (void)setenv("HOME", w.saved_home, 1);
     if (!failures)

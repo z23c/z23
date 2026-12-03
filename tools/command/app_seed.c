@@ -17,6 +17,7 @@
 #include "vcs/package_manifest.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,6 +93,28 @@ static bool as_plain_dir(const char *path)
            platform_directory_probe_real(path) == PLATFORM_DIRECTORY_PROBE_OK;
 }
 
+/* Never merge a new seed with retained inputs from an earlier attempt. */
+static bool as_empty_stage(struct as_ctx *c)
+{
+    if (!as_plain_dir(c->dest))
+        return as_fail(c->out, "SEED_NOT_REGULAR", "staging directory must be a plain directory: %s", c->dest);
+    DIR *dir = opendir(c->dest);
+    if (!dir) return as_fail(c->out, "SEED_IO", "cannot list staging directory %s", c->dest);
+    bool empty = true;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..")) {
+            empty = false;
+            break;
+        }
+    }
+    bool ok = errno == 0;
+    if (closedir(dir) != 0) ok = false;
+    if (!ok) return as_fail(c->out, "SEED_IO", "cannot read staging directory %s", c->dest);
+    return empty || as_fail(c->out, "SEED_COLLISION", "staging directory is not empty: %s", c->dest);
+}
+
 static bool as_copy_entry(struct as_ctx *c, const char *name)
 {
     char src[AS_PATH], dst[AS_PATH];
@@ -127,10 +150,14 @@ static bool as_copy_app(struct as_ctx *c)
     bool ok = dh != NULL;
     if (!ok)
         return as_fail(c->out, "SEED_IO", "cannot list %s", c->app_dir);
-    while (ok && (e = readdir(dh)) != NULL)
+    errno = 0;
+    while (ok && (e = readdir(dh)) != NULL) {
         if (!as_skipped(e->d_name))
             ok = as_copy_entry(c, e->d_name);
-    (void)closedir(dh);
+        if (ok) errno = 0;
+    }
+    if (ok && errno) ok = as_fail(c->out, "SEED_IO", "cannot finish listing %s", c->app_dir);
+    if (closedir(dh) != 0 && ok) ok = as_fail(c->out, "SEED_IO", "cannot close listing %s", c->app_dir);
     return ok;
 }
 
@@ -193,9 +220,10 @@ static bool as_repo_file(struct as_ctx *c, const char *rel, char *abs,
 
 static bool as_under_store(const char *tree)
 {
-    static const char *const stores[] = {"build/", ".zvcs/", ".codeindex/"};
+    static const char *const stores[] = {"build", ".zvcs", ".codeindex"};
     for (size_t i = 0; i < sizeof(stores) / sizeof(stores[0]); i++)
-        if (strncmp(tree, stores[i], strlen(stores[i])) == 0)
+        if (strncmp(tree, stores[i], strlen(stores[i])) == 0 &&
+            (tree[strlen(stores[i])] == '/' || tree[strlen(stores[i])] == '\0'))
             return true;
     return false;
 }
@@ -263,7 +291,8 @@ static bool as_copy_def(struct as_ctx *c)
         return as_fail(c->out, "SEED_DEF_INVALID", "%s is not a readable "
                        "regular file of at most %u bytes", path,
                        APP_SEED_DEF_BYTES_MAX);
-    bool ok = true;
+    bool ok = memchr(text, '\0', len) == NULL;
+    if (!ok) (void)as_fail(c->out, "SEED_DEF_INVALID", "%s contains an embedded NUL", path);
     size_t lineno = 0;
     char *save = NULL;
     for (char *line = strtok_r(text, "\n", &save); ok && line;
@@ -305,6 +334,6 @@ bool app_seed_stage(const char *repo_root, const char *app, const char *dest,
     if (!app_seed_name_valid(app))
         return as_fail(out, "BAD_APP", "app must be 1..%u of [a-z0-9_-], "
                        "starting with a letter or digit", APP_SEED_NAME_MAX);
-    return as_locate(&c, app) && as_entrypoint(&c) && as_copy_app(&c) &&
+    return as_locate(&c, app) && as_entrypoint(&c) && as_empty_stage(&c) && as_copy_app(&c) &&
            as_copy_def(&c) && as_closure(&c);
 }

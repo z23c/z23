@@ -170,9 +170,18 @@ static int sel_invalid(const char *dir, struct app_selection input)
             bad = input; memset(bad.image, 0, sizeof(bad.image));
             ASSERT(app_selection_save(dir, 3, &bad, &saved) == APP_SELECTION_INVALID);
             (void)snprintf(file, sizeof(file), "%s/skycombat.selection", dir);
+            char alias[600];
+            (void)snprintf(alias, sizeof(alias), "%s/other.selection", dir);
+            ASSERT(link(file, alias) == 0);
+            ASSERT(app_selection_load(dir, "other", &loaded) == APP_SELECTION_INVALID);
+            struct app_selection zero = {0};
+            ASSERT(!memcmp(&loaded, &zero, sizeof(loaded)));
+            ASSERT(unlink(alias) == 0);
             int fd = open(file, O_WRONLY);
             ASSERT(fd >= 0 && write(fd, "x", 1) == 1 && close(fd) == 0);
             ASSERT(app_selection_load(dir, input.app, &loaded) == APP_SELECTION_INVALID);
+            struct app_selection empty = {0};
+            ASSERT(!memcmp(&loaded, &empty, sizeof(loaded)));
             fd = open(file, O_WRONLY | O_TRUNC);
             ASSERT(fd >= 0 && write(fd, "bad", 3) == 3 && close(fd) == 0);
             ASSERT(app_selection_load(dir, input.app, &loaded) == APP_SELECTION_INVALID);

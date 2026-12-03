@@ -154,6 +154,7 @@ static bool asd_apps(const struct asd_world *w)
            asd_app(w, "linkfile", "lib/link.h host/link.h\n", mk) &&
            asd_app(w, "linkdir", "linkdir/secret.h host/s.h\n", mk) &&
            asd_app(w, "collide", "lib/shared/extra.h src/main.c\n", mk) &&
+           asd_app(w, "storefile", "lib/shared/extra.h build\n", mk) &&
            asd_app(w, "nomk", good, NULL) &&
            asd_app(w, "notargets", good, k_makefile_no_targets) &&
            asd_app(w, "absentinput", good, k_makefile_absent_input);
@@ -280,6 +281,49 @@ static int asd_staging_deterministic(struct asd_world *w)
         PASS();
     } _test_next:;
     return failures;
+}
+
+static int asd_binary_definition(const struct asd_world *w)
+{
+    int failures = 0;
+    TEST("app.seed: embedded NUL cannot hide mapping bytes from verification") {
+        static const char definition[] = "# valid prefix\n\0../outside/secret.h hidden.h\n";
+        char path[ASD_PATH], stage[ASD_PATH];
+        struct app_seed_stage result;
+        ASSERT(asd_app(w, "nuldef", "", k_makefile));
+        (void)snprintf(path, sizeof(path), "%s/apps/nuldef/zcode-seed.def", w->repo);
+        FILE *file = fopen(path, "wb"); ASSERT(file != NULL);
+        bool wrote = fwrite(definition, 1, sizeof(definition) - 1u, file) == sizeof(definition) - 1u;
+        ASSERT(fclose(file) == 0 && wrote);
+        (void)snprintf(stage, sizeof(stage), "%s/nuldef-stage", w->root);
+        ASSERT(mkdir(stage, 0700) == 0);
+        ASSERT(!app_seed_stage(w->repo, "nuldef", stage, &result));
+        ASSERT_STR_EQ(result.code, "SEED_DEF_INVALID");
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int asd_contaminated_stage(const struct asd_world *w)
+{
+    int failures = 0;
+    TEST("app.seed: contaminated and symlink staging destinations never merge source") {
+        char stage[ASD_PATH], alias[ASD_PATH], source[ASD_PATH];
+        struct app_seed_stage result;
+        (void)snprintf(stage, sizeof(stage), "%s/contaminated-stage", w->root);
+        (void)snprintf(alias, sizeof(alias), "%s/stage-alias", w->root);
+        (void)snprintf(source, sizeof(source), "%s/src", stage);
+        ASSERT(mkdir(stage, 0700) == 0 && asf_put(stage, "stale.o", "poison\n"));
+        ASSERT(!app_seed_stage(w->repo, "tiny", stage, &result));
+        ASSERT_STR_EQ(result.code, "SEED_COLLISION");
+        ASSERT(access(source, F_OK) != 0);
+        ASSERT(symlink(stage, alias) == 0);
+        ASSERT(!app_seed_stage(w->repo, "tiny", alias, &result));
+        ASSERT_STR_EQ(result.code, "SEED_NOT_REGULAR");
+        ASSERT(access(source, F_OK) != 0);
+        PASS();
+    } _test_next:;
+    return failures + asd_binary_definition(w);
 }
 
 /* ── the leaf ────────────────────────────────────────────────────────── */
@@ -840,6 +884,7 @@ static int asd_refusals_app(const struct asd_world *w)
     TEST("app.seed: a collision, a missing Makefile, one without package "
          "targets, an undelivered input and an unknown app are refused") {
         ASSERT(asd_refused(w, "collide", "SEED_COLLISION"));
+        ASSERT(asd_refused(w, "storefile", "SEED_PATH_ESCAPE"));
         ASSERT(asd_refused(w, "nomk", "NO_PACKAGE_ENTRYPOINT"));
         ASSERT(asd_refused(w, "notargets", "NO_PACKAGE_TARGETS"));
         ASSERT(asd_refused(w, "absentinput", "NO_PACKAGE_TARGETS"));
@@ -1093,6 +1138,8 @@ int test_app_seed(void)
 #endif
     if (!failures)
         failures += asd_staging_deterministic(&w);
+    if (!failures)
+        failures += asd_contaminated_stage(&w);
     if (!failures)
         failures += asd_seeds_and_reseeds(&w);
     if (!failures)

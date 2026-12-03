@@ -7,11 +7,11 @@
 #include "command/native_app_compose.h"
 
 #include "base/hex.h"
-#include "base/safe_alloc.h"
 #include "json/json.h"
 #include "platform/directory_compat.h"
 #include "util/path_util.h"
 #include "vcs/package_deps.h"
+#include "vcs/package_manifest.h"
 #include "vcs/package_prepare.h"
 #include "vcs/package_release.h"
 
@@ -21,14 +21,34 @@
 
 #define ACB_STORE "app_build"
 
+static bool acb_absolute_valid(const char *path)
+{
+    if (path[0] != '/' || strnlen(path, APP_COPY_BUILD_PATH) == APP_COPY_BUILD_PATH)
+        return false;
+    for (const char *part = path + 1; *part;) {
+        size_t n = strcspn(part, "/");
+        if (!n || (n == 1 && part[0] == '.') ||
+            (n == 2 && part[0] == '.' && part[1] == '.')) return false;
+        part += n;
+        if (*part && !*++part) return false;
+    }
+    return true;
+}
+
+static bool acb_copy_valid(const char *copy, bool named)
+{
+    if (!copy || !copy[0]) return false;
+    if (!named) return acb_absolute_valid(copy);
+    return copy[0] != '.' && vcs_package_path_valid(copy) &&
+        strlen(copy) <= ZCL_PACKAGE_ADOPT_NAME_MAX;
+}
+
 bool app_copy_build_dir(const char *datadir, const char *copy, char *out,
                         size_t cap, struct zcl_command_reply *reply)
 {
     char raw[APP_COPY_BUILD_PATH];
     bool named = copy && !strchr(copy, '/');
-    if (!copy || (!named && copy[0] != '/') ||
-        (named && (copy[0] == '.' ||
-                   strlen(copy) > ZCL_PACKAGE_ADOPT_NAME_MAX))) {
+    if (!acb_copy_valid(copy, named)) {
         zcl_package_copy_fail(reply, "BAD_COPY", false, "copy must be an "
                               "absolute directory or a copy name under "
                               "<datadir>/copies", copy ? copy : "");
@@ -37,6 +57,7 @@ bool app_copy_build_dir(const char *datadir, const char *copy, char *out,
     int n = named ? snprintf(raw, sizeof(raw), "%s/copies/%s", datadir, copy)
                   : snprintf(raw, sizeof(raw), "%s", copy);
     if (n <= 0 || (size_t)n >= sizeof(raw) ||
+        platform_directory_probe_real(raw) != PLATFORM_DIRECTORY_PROBE_OK ||
         !platform_directory_canonical_real(raw, out, cap)) {
         zcl_package_copy_fail(reply, "COPY_MISSING", false,
                               "no such copy directory", raw);
@@ -131,6 +152,27 @@ bool app_copy_build_keys(const char *datadir, const char *copy_dir,
     return ok;
 }
 
+/* Carrying a record is a new publication of its image claim. Recheck the
+ * exact stored inode and digest before giving that claim a new source key. */
+static bool acb_carry_image(const struct app_copy_build_store *store,
+                            const struct app_image_build *rec)
+{
+    char hex[65], path[APP_COPY_BUILD_PATH];
+    zcl_hex_encode(rec->image_sha3, 32, hex);
+    if (!zcl_path_join(path, sizeof(path), store->images, hex)) return false;
+    struct app_image_build captured = {0};
+    struct zcl_result result = app_image_capture_executable(path, &captured, rec);
+    return result.ok && !memcmp(captured.image_sha3, rec->image_sha3, 32);
+}
+
+static bool acb_carry_inputs(const struct app_copy_build_keys *from,
+                              const struct app_copy_build_keys *to)
+{
+    return from->hit && !memcmp(from->closure_root, to->closure_root, 32) &&
+        !memcmp(from->env_root, to->env_root, 32) &&
+        !memcmp(from->dependency_root, to->dependency_root, 32);
+}
+
 bool app_copy_build_carry(const char *datadir, const uint8_t fork[32],
                           const struct app_copy_build_keys *from,
                           const struct app_copy_build_keys *to,
@@ -139,33 +181,29 @@ bool app_copy_build_carry(const char *datadir, const uint8_t fork[32],
     struct app_copy_build_store *store;
     struct app_image_build rec;
     bool hit = false;
-    if (!from->hit || memcmp(from->closure_root, to->closure_root, 32) != 0 ||
-        memcmp(from->env_root, to->env_root, 32) != 0 ||
-        memcmp(from->dependency_root, to->dependency_root, 32) != 0) {
+    if (!acb_carry_inputs(from, to)) {
         zcl_package_copy_fail(reply, "NOT_CARRIED", false, "the copy had no "
                               "current build, or a build input changed",
                               datadir);
         return false;
     }
-    store = zcl_calloc(1, sizeof(*store), "app_copy_build.carry");
+    store = zcl_reply_alloc(reply, sizeof(*store), "app_copy_build.carry");
     if (!store) {
         zcl_package_copy_fail(reply, "ALLOC", false, "build store paths",
                               datadir);
         return false;
     }
-    if (!app_copy_build_store(datadir, fork, store, reply)) {
-        free(store);
-        return false;
-    }
+    if (!app_copy_build_store(datadir, fork, store, reply)) return false;
     struct zcl_result r = app_image_build_load(
         store->records, from->package_root, from->env_root,
         from->dependency_root, &rec, &hit);
     bool ok = r.ok && hit &&
-              memcmp(rec.closure_root, to->closure_root, 32) == 0;
+              memcmp(rec.closure_root, to->closure_root, 32) == 0 &&
+              acb_carry_image(store, &rec);
     if (!ok)
         zcl_package_copy_fail(reply, "RECORD_INVALID", false, "the build "
-                              "record to carry is missing or names another "
-                              "closure", r.ok ? store->records : r.message);
+                              "record to carry is missing, names another "
+                              "closure or has an unverified image", r.ok ? store->records : r.message);
     if (ok) {
         memcpy(rec.package_root, to->package_root, 32);
         memcpy(rec.dependency_root, to->dependency_root, 32);
@@ -176,6 +214,5 @@ bool app_copy_build_carry(const char *datadir, const uint8_t fork[32],
                                   r.message);
         ok = r.ok;
     }
-    free(store);
     return ok;
 }

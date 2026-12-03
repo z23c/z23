@@ -194,9 +194,11 @@ static enum app_selection_result as_read_part(int dirfd, const char *app, struct
         (st.st_size != AS_WIRE && st.st_size != AS_V2_WIRE)) {
         close(fd); return APP_SELECTION_INVALID;
     }
-    enum app_selection_result result = previous ? as_read_previous_fd(fd, st.st_size, app, out)
-                                                 : as_read_current_fd(fd, app, out);
+    struct app_selection decoded;
+    enum app_selection_result result = previous ? as_read_previous_fd(fd, st.st_size, app, &decoded)
+                                                 : as_read_current_fd(fd, app, &decoded);
     if (close(fd) != 0) return APP_SELECTION_IO;
+    if (result == APP_SELECTION_OK) *out = decoded;
     return result;
 }
 static enum app_selection_result as_read_fd(int dirfd, const char *app, struct app_selection *out)
