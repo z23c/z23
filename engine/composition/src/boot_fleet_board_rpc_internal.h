@@ -69,4 +69,14 @@ bool fb_status_filter_parse(const struct json_value *in, struct json_value *resu
                             struct fb_status_filter *filter);
 bool fb_status_observations(struct json_value *result,
                             const uint8_t peer[32], const uint8_t post[32]);
+void fb_op_thread(
+    struct node_db *ndb, const struct json_value *in,
+    struct json_value *result, int64_t now);
+
+#ifdef ZCL_TESTING
+void fb_test_board_dispatch_at(
+    struct node_db *ndb, const struct json_value *params,
+    struct json_value *result, int64_t now);
+#endif
+
 #endif

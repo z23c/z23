@@ -188,6 +188,28 @@ ZCL_COMMAND_READY_READ(
     ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_board_delivery)
 
 ZCL_COMMAND_READY_READ(
+    "fleet.board.thread", "fleet.board", "",
+    "Read a conversation and descriptive status",
+    "Unexpired root and direct replies held here, with full post fields. "
+    "Replies sort by created_at then id, ascending. limit is 1..32, default "
+    "32; offset is 0..10000, default zero. Counts and latest claim/offer "
+    "cover all replies. State precedence is result, offer, claim, open. "
+    "Labels and state establish neither ownership nor gate acceptance. "
+    "All kinds use strict expiry; corrupt matching rows fail the read. "
+    "Continue at next_offset while has_more; calls share no snapshot. "
+    "Oversized pages refuse without advancing; retry a smaller limit.",
+    ZCL_COMMAND_LARGE_LIST_BUDGET,
+    "board,thread,conversation,claim,offer,result",
+    "zcl.fleet_board_thread_input.v1", "zcl.fleet_board_thread.v1",
+    "id,limit,offset", "id",
+    "z23 fleet board thread <id> --limit=32",
+    ZCL_COMMAND_LAYER_APP, ZCL_COMMAND_SCOPE_NODE,
+    ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_NONE, ZCL_COMMAND_TRAIT_IDEMPOTENT,
+    ZCL_COMMAND_TRANSPORT_NATIVE, zcl_native_handle_fleet_board_thread)
+
+ZCL_COMMAND_READY_READ(
     "fleet.board.show", "fleet.board", "",
     "Show one post by id",
     "One whole post — its kind, host, agent, text, any ref or receipt it "

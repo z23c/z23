@@ -17,12 +17,14 @@
  * fleet.board.wait is the leaf whose op is inbox_wait. */
 static const char *const k_ops[] = {
     "post",       "list",        "inbox",       "inbox_wait",
-    "delivery",   "retry_result", "show",        "fleet_page",  "status",
+    "delivery",   "retry_result", "show",       "thread",
+    "fleet_page", "status",
     "wiki_write", "wiki_read",   "wiki_list",   "wiki_find",
     "wiki_history",
     "app_host_status", "app_host_list", "app_host_stop",
     "app_host_resume", "app_host_local", "app_host_enable",
 };
+
 
 bool boot_fleet_board_op_known(const char *op)
 {

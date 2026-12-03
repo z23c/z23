@@ -1404,11 +1404,13 @@ static void fb_op_wiki_find(struct node_db *ndb, const struct json_value *in,
 
 /* The wiki ops, then the per-agent views. Returns false when `op` is none
  * of them. */
-static bool fb_dispatch_more(struct node_db *ndb, const char *op,
-                             const struct json_value *in,
-                             struct json_value *result, int64_t now)
+static bool fb_dispatch_more(
+    struct node_db *ndb, const char *op,
+    const struct json_value *in, struct json_value *result, int64_t now)
 {
-    if (strcmp(op, "retry_result") == 0)
+    if (strcmp(op, "thread") == 0)
+        fb_op_thread(ndb, in, result, now);
+    else if (strcmp(op, "retry_result") == 0)
         fb_op_retry_result(ndb, in, result, now);
     else if (strcmp(op, "wiki_read") == 0)
         fb_op_wiki_read(ndb, in, result);
@@ -1418,39 +1420,72 @@ static bool fb_dispatch_more(struct node_db *ndb, const char *op,
         fb_op_wiki_find(ndb, in, result);
     else if (strcmp(op, "wiki_history") == 0)
         fb_op_wiki_history(ndb, in, result);
-    else return fb_dispatch_views(ndb, op, in, result, now);
+    else
+        return fb_dispatch_views(ndb, op, in, result, now);
     return true;
 }
 
-static bool rpc_fleet_board(const struct json_value *params, bool help,
-                            struct json_value *result)
+static void fb_dispatch_node(
+    struct node_db *ndb, const char *op, const struct json_value *in,
+    struct json_value *result, int64_t now)
+{
+    if (boot_app_host_rpc_dispatch(ndb, op, in, result, now))
+        return;
+    if (strcmp(op, "post") == 0)
+        fb_op_post(ndb, in, result, now);
+    else if (strcmp(op, "wiki_write") == 0)
+        fb_op_wiki_write(ndb, in, result, now);
+    else if (strcmp(op, "list") == 0)
+        fb_op_list(ndb, in, result, now);
+    else if (strcmp(op, "show") == 0)
+        fb_op_show(ndb, in, result);
+    else if (strcmp(op, "fleet_page") == 0)
+        fb_op_fleet_page(ndb, in, result, now);
+    else if (strcmp(op, "status") == 0)
+        fb_op_status(ndb, in, result, now);
+    else if (!fb_dispatch_more(ndb, op, in, result, now))
+        fb_unknown_op(result, op);
+}
+
+static bool fb_dispatch_at(
+    struct node_db *ndb, const struct json_value *params, bool help,
+    struct json_value *result, int64_t now)
 {
     const struct json_value *in = NULL;
     const char *op = NULL;
-    /* Names live in boot_fleet_board_ops.c. A new branch below is added there
-     * too, or the menu offers an op this build does not answer. */
     if (boot_fleet_board_answer_catalog(params, help, result, &in, &op))
         return true;
-    struct node_db *ndb = app_runtime_node_db();
+    if (!boot_fleet_board_op_known(op)) {
+        fb_unknown_op(result, op);
+        return true;
+    }
     if (!ndb || !ndb->open) {
         fb_error(result, "NODE_DB_UNAVAILABLE",
                  "the node database is not open; the board lives in it");
         return true;
     }
-    int64_t now = (int64_t)platform_time_wall_time_t();
-
-    if (boot_app_host_rpc_dispatch(ndb, op, in, result, now)) return true;
-    if (strcmp(op, "post") == 0)            fb_op_post(ndb, in, result, now);
-    else if (strcmp(op, "wiki_write") == 0) fb_op_wiki_write(ndb, in, result, now);
-    else if (strcmp(op, "list") == 0)       fb_op_list(ndb, in, result, now);
-    else if (strcmp(op, "show") == 0)       fb_op_show(ndb, in, result);
-    else if (strcmp(op, "fleet_page") == 0)
-        fb_op_fleet_page(ndb, in, result, now);
-    else if (strcmp(op, "status") == 0)     fb_op_status(ndb, in, result, now);
-    else if (!fb_dispatch_more(ndb, op, in, result, now))
-        fb_unknown_op(result, op);
+    fb_dispatch_node(ndb, op, in, result, now);
     return true;
 }
+
+static bool rpc_fleet_board(
+    const struct json_value *params, bool help, struct json_value *result)
+{
+    return fb_dispatch_at(
+        app_runtime_node_db(), params, help, result,
+        (int64_t)platform_time_wall_time_t());
+}
+
+#ifdef ZCL_TESTING
+void fb_test_board_dispatch_at(
+    struct node_db *ndb, const struct json_value *params,
+    struct json_value *result, int64_t now)
+{
+    bool answered = fb_dispatch_at(ndb, params, false, result, now);
+    if (!answered)
+        fb_error(result, "TEST_DISPATCH_FAILED", "board dispatch failed");
+}
+#endif
 
 void boot_fleet_board_register_rpc(struct rpc_table *table)
 {

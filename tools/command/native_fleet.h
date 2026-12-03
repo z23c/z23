@@ -342,4 +342,8 @@ void zcl_fleet_steer_test_set_mail_pull(
     void (*hook)(const struct zcl_command_request *, struct zcl_command_reply *));
 #endif
 
+void zcl_native_handle_fleet_board_thread(
+    const struct zcl_command_request *request,
+    struct zcl_command_reply *reply);
+
 #endif /* ZCL_NATIVE_FLEET_H */

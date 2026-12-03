@@ -759,19 +759,19 @@ static const struct cr_int_bound *cr_app_customize_bound(const char *path,
     return cr_bound_in(key, bounds, sizeof bounds / sizeof bounds[0]);
 }
 
-static const struct cr_int_bound *cr_read_bound(const char *path,
-                                                const char *key)
+static const struct cr_int_bound *cr_read_bound(const char *path, const char *key)
 {
-    static const struct cr_int_bound history[] = {
-        { "after_seq", 0, INT64_MAX }, { "limit", 1, 64 }
-    };
+    static const struct cr_int_bound history[] = {{"after_seq", 0, INT64_MAX}, {"limit", 1, 64}};
     static const struct cr_int_bound docs[] = {
-        { "offset", 0, INT64_MAX }, { "bytes", 1, 16384 }
+        {"offset", 0, INT64_MAX}, {"bytes", 1, 16384}
     };
+    static const struct cr_int_bound thread[] = {{"offset", 0, 10000}, {"limit", 1, 32}};
     if (strcmp(path, "fleet.vitals.history") == 0)
         return cr_bound_in(key, history, sizeof history / sizeof history[0]);
     if (strcmp(path, "discover.read") == 0)
         return cr_bound_in(key, docs, sizeof docs / sizeof docs[0]);
+    if (strcmp(path, "fleet.board.thread") == 0)
+        return cr_bound_in(key, thread, sizeof thread / sizeof thread[0]);
     return NULL;
 }
 
