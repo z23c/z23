@@ -1934,6 +1934,8 @@ static void run_full_suite_crypto_and_wallet(int *failures)
       *failures += test_mem_pressure(); }
     { extern int test_rss_trim(void);
       *failures += test_rss_trim(); }
+    { extern int test_token_bucket(void);
+      *failures += test_token_bucket(); }
     { extern int test_validation_pack_conditions(void);
       *failures += test_validation_pack_conditions(); }
     { extern int test_sticky_escalator(void);
