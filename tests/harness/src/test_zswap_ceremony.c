@@ -224,6 +224,8 @@ static bool zsc_assembly(struct zswap_quote_v1 *ad,
                          struct zswap_seller_accept *seller,
                          struct zswap_assembly *out)
 {
+    /* Fixture construction starts a fresh output; later direct calls test reuse. */
+    memset(out, 0, sizeof(*out));
     return zsc_ad(ad) && zsc_buyer(buyer) && zsc_seller(seller) &&
            zswap_assemble(ad, buyer, seller, out) == ZSWAP_ASSEMBLY_OK;
 }
@@ -331,7 +333,7 @@ static int t_kat(void)
 
     /* Byte-identical re-assembly: the whole point of the deterministic
      * assembler. */
-    struct zswap_assembly again;
+    struct zswap_assembly again = {0};
     ZSC_CHECK("kat: re-assembly is byte-identical",
               zswap_assemble(&ad, &buyer, &seller, &again) ==
                   ZSWAP_ASSEMBLY_OK);

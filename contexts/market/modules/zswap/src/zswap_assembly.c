@@ -13,6 +13,7 @@
 #include "base/bytes.h"
 #include "base/serialize_le.h"
 #include "chain/chainparams.h"
+#include "core/amount.h"
 #include "core/serialize.h"
 #include "crypto/sha3.h"
 #include "keys/key_io.h"
@@ -340,14 +341,15 @@ static enum zswap_assembly_error zswap_assemble_check_amounts(
 {
     /* Money math in int64 (values are int64 on the tx; the ad's amounts are
      * uint64, so guard the casts before any arithmetic). */
-    if (ad->zcl_amount > (uint64_t)INT64_MAX ||
+    if (ad->zcl_amount > (uint64_t)MAX_MONEY ||
+        token_input_value > MAX_MONEY ||
         buyer->fee_sats > (uint64_t)INT64_MAX)
         return ZSWAP_ASSEMBLY_ERR_OVERFLOW;
     *zcl_amount = (int64_t)ad->zcl_amount;
     *fee = (int64_t)buyer->fee_sats;
     int64_t buyer_total = 0;
     for (size_t i = 0; i < num_buyer; i++) {
-        if (buyer_inputs[i].value_sats > INT64_MAX - buyer_total)
+        if (buyer_inputs[i].value_sats > MAX_MONEY - buyer_total)
             return ZSWAP_ASSEMBLY_ERR_OVERFLOW;
         buyer_total += buyer_inputs[i].value_sats;
     }
@@ -357,6 +359,12 @@ static enum zswap_assembly_error zswap_assemble_check_amounts(
         return ZSWAP_ASSEMBLY_ERR_INSUFFICIENT;
     *buyer_change = buyer_total - *zcl_amount - *fee;
     *seller_change = token_input_value - ZSWAP_TOKEN_DUST_ZAT;
+    /* Each term is bounded above by an already checked input total, so
+     * this sum fits int64 even when it exceeds the consensus money cap. */
+    if (!MoneyRange(*buyer_change) || !MoneyRange(*seller_change) ||
+        !MoneyRange(ZSWAP_TOKEN_DUST_ZAT + *zcl_amount +
+                    *seller_change + *buyer_change))
+        return ZSWAP_ASSEMBLY_ERR_OVERFLOW;
     return ZSWAP_ASSEMBLY_OK;
 }
 
@@ -486,6 +494,9 @@ enum zswap_assembly_error zswap_assemble(
 {
     if (!ad || !buyer || !seller || !out)
         return ZSWAP_ASSEMBLY_ERR_NULL;
+    /* All callers initialize out to zero before first use. Release an
+     * existing assembly before replacing it, including on validation errors. */
+    transaction_free(&out->tx);
     memset(out, 0, sizeof(*out));
     transaction_init(&out->tx);
     out->vout_slp_opreturn = -1;

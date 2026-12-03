@@ -10,6 +10,7 @@
 #include "test/test_core.h"
 
 #include "chain/chainparams.h"
+#include "core/amount.h"
 #include "crypto/ed25519.h"
 #include "keys/key.h"
 #include "keys/key_io.h"
@@ -770,6 +771,21 @@ static int zv_build_good(void)
              zv_partial_sig_shape_ok(&p));
     ZV_CHECK("build: the signature verifies over the assembled tx",
              zv_partial_sig_verifies(&p, &a, &pk));
+    bool verified = false;
+    uint8_t sighash[32];
+    ZV_CHECK("build: returned seller script verifies",
+             zswap_assembly_input_sighash(&a.tx, 0,
+                 g_w.seller.token_input.script_pub_key, 25, 10000,
+                 ZV_BRANCH, sighash) &&
+             zv_scriptsig_is(&a.tx.vin[0].script_sig, &g_w.seller_key,
+                             sighash, &verified) && verified);
+    ZV_CHECK("build: buyer inputs remain unsigned",
+             a.tx.vin[1].script_sig.size == 0 &&
+             a.tx.vin[2].script_sig.size == 0);
+    struct uint256 before = a.tx.hash;
+    transaction_compute_hash(&a.tx);
+    ZV_CHECK("build: returned hash includes the seller script",
+             memcmp(before.data, a.tx.hash.data, 32) == 0);
     zswap_assembly_free(&a);
     return failures;
 }
@@ -1112,6 +1128,112 @@ static int zv_buyer_nulls_and_low_s(void)
     return failures;
 }
 
+/* Exercise the monetary ceiling independently of int64 overflow. */
+static int zv_money_ceiling(void)
+{
+    static const struct {
+        const char *name;
+        uint64_t price;
+        int64_t first, second, seller;
+        enum zswap_assembly_error want;
+    } rows[] = {
+        { "price above MAX_MONEY", MAX_MONEY + 1, MAX_MONEY, 1,
+          ZSWAP_TOKEN_DUST_ZAT, ZSWAP_ASSEMBLY_ERR_OVERFLOW },
+        { "buyer total above MAX_MONEY", ZV_AMOUNT, MAX_MONEY, 1,
+          ZSWAP_TOKEN_DUST_ZAT, ZSWAP_ASSEMBLY_ERR_OVERFLOW },
+        { "seller input above MAX_MONEY", ZV_AMOUNT, ZV_EXACT, 1,
+          MAX_MONEY + 1, ZSWAP_ASSEMBLY_ERR_OVERFLOW },
+        { "combined outputs above MAX_MONEY", ZV_AMOUNT,
+          MAX_MONEY - 1, 1, ZV_FEE + 1, ZSWAP_ASSEMBLY_ERR_OVERFLOW },
+        { "combined outputs at MAX_MONEY", ZV_AMOUNT,
+          MAX_MONEY - 1, 1, ZV_FEE, ZSWAP_ASSEMBLY_OK },
+        { "int64 price cast overflow", UINT64_MAX, ZV_EXACT, 1,
+          ZSWAP_TOKEN_DUST_ZAT, ZSWAP_ASSEMBLY_ERR_OVERFLOW },
+        { "int64 fee cast overflow", ZV_AMOUNT, ZV_EXACT, 1,
+          ZSWAP_TOKEN_DUST_ZAT, ZSWAP_ASSEMBLY_ERR_OVERFLOW },
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        struct zswap_assembly a = {0};
+        if (!zv_init(&g_w)) return failures + 1;
+        g_w.ad.zcl_amount = rows[i].price;
+        g_w.buyer.inputs[0].value_sats = rows[i].first;
+        g_w.buyer.inputs[1].value_sats = rows[i].second;
+        g_w.seller.token_input.value_sats = rows[i].seller;
+        if (i == 6) g_w.buyer.fee_sats = UINT64_MAX;
+        enum zswap_assembly_error e = zswap_assemble(
+            &g_w.ad, &g_w.buyer, &g_w.seller, &a);
+        ZV_CHECK(rows[i].name, e == rows[i].want);
+        if (e != ZSWAP_ASSEMBLY_OK) {
+            ZV_CHECK("ceiling refusal leaves no transaction",
+                     a.tx.vin == NULL && a.tx.vout == NULL);
+        }
+        zswap_assembly_free(&a);
+    }
+    return failures;
+}
+
+/* Reusing an initialized assembly must release the previous allocations;
+ * this loop is also exercised under the leak checker. */
+static int zv_assembly_reuse(void)
+{
+    int failures = 0;
+    struct zswap_assembly a = {0};
+    if (!zv_init(&g_w)) return 1;
+    for (size_t i = 0; i < 32; i++) {
+        ZV_CHECK("reuse: populated assembly assembles again",
+                 zv_assemble(&g_w, &a));
+    }
+    g_w.buyer.fee_sats = 0;
+    ZV_CHECK("reuse: refusal releases the populated transaction",
+             zswap_assemble(&g_w.ad, &g_w.buyer, &g_w.seller, &a) ==
+                 ZSWAP_ASSEMBLY_ERR_FEE &&
+             a.tx.vin == NULL && a.tx.vout == NULL);
+    zswap_assembly_free(&a);
+    return failures;
+}
+
+static int zv_change_dust(void)
+{
+    static const int64_t changes[] = {0, 1, ZSWAP_TOKEN_DUST_ZAT - 1,
+                                     ZSWAP_TOKEN_DUST_ZAT};
+    int failures = 0;
+    for (size_t side = 0; side < 2; side++) {
+        for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+            struct zswap_assembly a = {0};
+            if (!zv_init(&g_w)) return failures + 1;
+            if (side == 0) {
+                g_w.seller.token_input.value_sats =
+                    ZSWAP_TOKEN_DUST_ZAT + changes[i];
+            } else {
+                g_w.buyer.num_inputs = 1;
+                g_w.buyer.inputs[0].value_sats = ZV_EXACT + changes[i];
+            }
+            if (!zv_assemble(&g_w, &a)) return failures + 1;
+            enum zswap_ceremony_error want = ZSWAP_CEREMONY_OK;
+            if (i == 1 || i == 2) want = ZV_TERMS;
+            ZV_CHECK("change: omitted or dust boundary accepted, dust refused",
+                     zv_verify(&g_w, &a) == want);
+            zswap_assembly_free(&a);
+        }
+    }
+    return failures;
+}
+
+static int zv_zero_fee(void)
+{
+    int failures = 0;
+    struct zswap_assembly a = {0};
+    if (!zv_init(&g_w) || !zv_assemble(&g_w, &a)) return 1;
+    g_w.buyer.fee_sats = 0;
+    a.fee_sats = 0;
+    a.tx.vout[a.vout_buyer_change].value += ZV_FEE;
+    ZV_CHECK("zero fee: self-consistent assembly refused",
+             zv_verify(&g_w, &a) == ZSWAP_CEREMONY_ERR_ACCEPT);
+    zswap_assembly_free(&a);
+    return failures;
+}
+
 int zswap_ceremony_verify_tests(void)
 {
     int failures = 0;
@@ -1129,5 +1251,9 @@ int zswap_ceremony_verify_tests(void)
     failures += zv_build_refusals();
     failures += zv_build_keys();
     failures += zv_build_nulls();
+    failures += zv_money_ceiling();
+    failures += zv_assembly_reuse();
+    failures += zv_change_dust();
+    failures += zv_zero_fee();
     return failures;
 }

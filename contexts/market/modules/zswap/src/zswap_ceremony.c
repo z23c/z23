@@ -575,6 +575,11 @@ static enum zswap_ceremony_error zswap_ceremony_check_input_prevouts(
     return ZSWAP_CEREMONY_OK;
 }
 
+static bool zswap_ceremony_change_is_standard(int64_t change)
+{
+    return change == 0 || change >= ZSWAP_TOKEN_DUST_ZAT;
+}
+
 /* Check the re-derived money terms, the fee and the output count and
  * indexes; returns the two change amounts. */
 static enum zswap_ceremony_error zswap_ceremony_check_money_shape(
@@ -590,7 +595,11 @@ static enum zswap_ceremony_error zswap_ceremony_check_money_shape(
     if (!zswap_ceremony_money_terms(ad, buyer, seller,
                                     &buyer_change, &seller_change))
         return ZSWAP_CEREMONY_ERR_TERMS;
-    if (assembly->fee_sats != (int64_t)buyer->fee_sats)
+    if (assembly->fee_sats <= 0 ||
+        assembly->fee_sats != (int64_t)buyer->fee_sats)
+        return ZSWAP_CEREMONY_ERR_TERMS;
+    if (!zswap_ceremony_change_is_standard(buyer_change) ||
+        !zswap_ceremony_change_is_standard(seller_change))
         return ZSWAP_CEREMONY_ERR_TERMS;
     size_t expected_vout = 3 + (seller_change > 0 ? 1 : 0) +
                            (buyer_change > 0 ? 1 : 0);
@@ -864,6 +873,47 @@ static enum zswap_ceremony_error zswap_ceremony_seller_check_request(
 
 /* ── seller msg2 builder ───────────────────────────────────────────── */
 
+/* Fill the wire and the matching half-signed assembly together. The caller
+ * retains ownership of assembly on both success and refusal. */
+static enum zswap_ceremony_error zswap_ceremony_seller_sign_partial(
+    const uint8_t quote_root[32],
+    const struct zswap_buyer_accept *buyer,
+    const struct zswap_seller_accept *seller_terms,
+    const struct privkey *seller_key,
+    uint32_t branch_id,
+    struct zswap_partial_v1 *partial,
+    struct zswap_assembly *assembly)
+{
+    uint8_t sig[ZSWAP_SIG_FIELD_BYTES] = {0};
+    uint8_t sig_len = 0;
+    struct pubkey pk;
+    enum zswap_ceremony_error e = sign_p2pkh_der(&assembly->tx, 0,
+        seller_terms->token_input.script_pub_key,
+        seller_terms->token_input.script_len,
+        seller_terms->token_input.value_sats, branch_id,
+        seller_key, sig, &sig_len, &pk);
+    if (e != ZSWAP_CEREMONY_OK) return e;
+    if (pk.size != COMPRESSED_PUBLIC_KEY_SIZE)
+        return ZSWAP_CEREMONY_ERR_KEY_MISMATCH;
+
+    uint8_t assembly_root[32];
+    if (zswap_assembly_root(quote_root, buyer, seller_terms,
+                            assembly_root) != ZSWAP_ASSEMBLY_OK)
+        return ZSWAP_CEREMONY_ERR_ASSEMBLY;
+
+    partial->schema_version = ZSWAP_PARTIAL_VERSION;
+    memcpy(partial->quote_root, quote_root, 32);
+    memcpy(partial->assembly_root, assembly_root, 32);
+    partial->seller = *seller_terms;
+    memcpy(partial->seller_pubkey, pk.vch, 33);
+    partial->sig_len = sig_len;
+    memcpy(partial->signature, sig, sig_len);
+    scriptsig_p2pkh(&assembly->tx.vin[0].script_sig, sig, sig_len, &pk);
+    transaction_compute_hash(&assembly->tx);
+    memory_cleanse(sig, sizeof(sig));
+    return ZSWAP_CEREMONY_OK;
+}
+
 enum zswap_ceremony_error zswap_ceremony_seller_build_partial(
     const struct zswap_quote_v1 *ad,
     const struct zswap_accept_v1 *accept,
@@ -898,39 +948,12 @@ enum zswap_ceremony_error zswap_ceremony_seller_build_partial(
         return e;
     }
 
-    /* Sign ONLY the seller's token input (vin[0]) over the full tx. */
-    uint8_t sig[ZSWAP_SIG_FIELD_BYTES] = {0};
-    uint8_t sig_len = 0;
-    struct pubkey pk;
-    e = sign_p2pkh_der(&assembly.tx, 0,
-                       seller_terms->token_input.script_pub_key,
-                       seller_terms->token_input.script_len,
-                       seller_terms->token_input.value_sats, branch_id,
-                       seller_key, sig, &sig_len, &pk);
+    e = zswap_ceremony_seller_sign_partial(quote_root, &accept->buyer,
+        seller_terms, seller_key, branch_id, partial, &assembly);
     if (e != ZSWAP_CEREMONY_OK) {
         zswap_assembly_free(&assembly);
         return e;
     }
-    if (pk.size != COMPRESSED_PUBLIC_KEY_SIZE) {
-        zswap_assembly_free(&assembly);
-        return ZSWAP_CEREMONY_ERR_KEY_MISMATCH;
-    }
-
-    uint8_t assembly_root[32];
-    if (zswap_assembly_root(quote_root, &accept->buyer, seller_terms,
-                            assembly_root) != ZSWAP_ASSEMBLY_OK) {
-        zswap_assembly_free(&assembly);
-        return ZSWAP_CEREMONY_ERR_ASSEMBLY;
-    }
-
-    partial->schema_version = ZSWAP_PARTIAL_VERSION;
-    memcpy(partial->quote_root, quote_root, 32);
-    memcpy(partial->assembly_root, assembly_root, 32);
-    partial->seller = *seller_terms;
-    memcpy(partial->seller_pubkey, pk.vch, 33);
-    partial->sig_len = sig_len;
-    memcpy(partial->signature, sig, sig_len);
-    memory_cleanse(sig, sizeof(sig));
 
     if (out_assembly) {
         *out_assembly = assembly; /* ownership moves to the caller */
