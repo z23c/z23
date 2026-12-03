@@ -60,4 +60,45 @@ vcs_zcode_reproduction_qualify_cas(
     uint64_t epoch, int64_t now_unix,
     struct vcs_zcode_reproduction_qualification_report *out);
 
+struct zcode_repro_pq_claim {
+    uint8_t builder_pk[48];
+    char target_triple[64];
+    uint8_t source_root[32];
+    uint8_t recipe_lock_root[32];
+    uint8_t artifact_sha3[32];
+    int64_t built_at_unix;
+};
+
+struct zcode_repro_pq_policy {
+    uint8_t expected_source_root[32];
+    uint8_t expected_recipe_root[32];
+    size_t min_distinct_builders;
+    size_t min_distinct_targets;
+    bool allow_divergent_artifacts;
+};
+
+struct zcode_repro_pq_verdict {
+    bool qualified;
+    size_t distinct_builders;
+    size_t distinct_targets;
+    size_t equivocating_builders;
+    size_t divergent_targets;
+};
+
+/* Read-only, allocation-free evaluation of already authenticated claims.
+ * Key uniqueness does not prove independent operators. No signature or time
+ * validation is performed here. Invalid claims are ignored. Targets must be
+ * NUL-terminated lowercase ASCII components (letters, digits, _ or .), with
+ * at least three nonempty hyphen-separated components, in at most 63 bytes.
+ * Zero-initialized policy disallows divergence; both quorum minima must be
+ * positive. Counts are unique keys/targets. Cross-target artifact differences
+ * are permitted. Divergence is counted once per target. On the first detected
+ * equivocating key, evaluation stops with equivocating_builders = 1 and
+ * partial distinct/divergence counts. Returns false for invalid arguments and
+ * clears a non-NULL verdict. Buffers must not overlap. O(n²) time, O(1) space. */
+[[nodiscard]] bool zcode_repro_pq_evaluate(
+    const struct zcode_repro_pq_claim *claims, size_t count,
+    const struct zcode_repro_pq_policy *policy,
+    struct zcode_repro_pq_verdict *out);
+
 #endif /* ZCL_VCS_ZCODE_REPRODUCTION_QUALIFICATION_H */

@@ -646,3 +646,91 @@ vcs_zcode_reproduction_qualify_cas(
     out->remote_transport_used = false;
     return qualification_finish(out, VCS_ZCODE_QUALIFICATION_READY);
 }
+
+static bool repro_pq_nonzero(const uint8_t *bytes, size_t len)
+{
+    uint8_t bits = 0;
+    for (size_t i = 0; i < len; i++) bits |= bytes[i];
+    return bits != 0;
+}
+
+static bool repro_pq_target_valid(const char target[64])
+{
+    size_t separators = 0, component = 0;
+    for (size_t i = 0; i < 64; i++) {
+        unsigned char c = (unsigned char)target[i];
+        if (c == 0) return component > 0 && separators >= 2;
+        if (c == '-') {
+            if (component == 0) return false;
+            separators++;
+            component = 0;
+        } else {
+            bool letter = c >= 'a' && c <= 'z';
+            bool digit = c >= '0' && c <= '9';
+            if (!(letter || digit || c == '_' || c == '.')) return false;
+            component++;
+        }
+    }
+    return false;
+}
+
+static bool repro_pq_valid(const struct zcode_repro_pq_claim *claim,
+                           const struct zcode_repro_pq_policy *policy)
+{
+    return qualification_equal(claim->source_root,
+                               policy->expected_source_root) &&
+        qualification_equal(claim->recipe_lock_root,
+                            policy->expected_recipe_root) &&
+        repro_pq_nonzero(claim->builder_pk, sizeof(claim->builder_pk)) &&
+        repro_pq_nonzero(claim->artifact_sha3, sizeof(claim->artifact_sha3)) &&
+        repro_pq_target_valid(claim->target_triple);
+}
+
+/* For each claim, find earlier identities and all conflicts. Scanning all
+ * claims makes conflict counts independent of input order and repetition. */
+static void repro_pq_observe(const struct zcode_repro_pq_claim *claims,
+    size_t count, size_t index, const struct zcode_repro_pq_policy *policy,
+    struct zcode_repro_pq_verdict *out)
+{
+    const struct zcode_repro_pq_claim *claim = &claims[index];
+    bool prior_builder = false, prior_target = false;
+    bool equivocation = false, divergence = false;
+    for (size_t j = 0; j < count; j++) {
+        const struct zcode_repro_pq_claim *other = &claims[j];
+        if (!repro_pq_valid(other, policy)) continue;
+        bool builder = memcmp(claim->builder_pk, other->builder_pk, 48) == 0;
+        bool target = strcmp(claim->target_triple, other->target_triple) == 0;
+        prior_builder |= j < index && builder;
+        prior_target |= j < index && target;
+        bool different = !qualification_equal(claim->artifact_sha3,
+                                              other->artifact_sha3);
+        equivocation |= builder && target && different;
+        divergence |= target && different;
+    }
+    out->distinct_builders += !prior_builder;
+    out->distinct_targets += !prior_target;
+    /* Equivocation may occur on a later target of the same builder. */
+    if (equivocation) out->equivocating_builders = 1;
+    out->divergent_targets += !prior_target && divergence;
+}
+
+bool zcode_repro_pq_evaluate(const struct zcode_repro_pq_claim *claims,
+    size_t count, const struct zcode_repro_pq_policy *policy,
+    struct zcode_repro_pq_verdict *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!policy || (!claims && count != 0)) return false;
+    if (policy->min_distinct_builders == 0 ||
+        policy->min_distinct_targets == 0) return false;
+    for (size_t i = 0; i < count; i++) {
+        if (!repro_pq_valid(&claims[i], policy)) continue;
+        repro_pq_observe(claims, count, i, policy, out);
+        if (out->equivocating_builders != 0) return true;
+    }
+    out->qualified = (out->divergent_targets == 0 ||
+                     policy->allow_divergent_artifacts) &&
+        out->distinct_builders >= policy->min_distinct_builders &&
+        out->distinct_targets >= policy->min_distinct_targets;
+    return true;
+}

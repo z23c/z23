@@ -2728,6 +2728,132 @@ static void score_observer_child(
     _exit(ok ? 0 : 32);
 }
 
+static struct zcode_repro_pq_claim repro_pq_fixture(uint8_t key,
+                                                   const char *target)
+{
+    struct zcode_repro_pq_claim claim = {
+        .builder_pk = {key}, .source_root = {1},
+        .recipe_lock_root = {2}, .artifact_sha3 = {3}, .built_at_unix = 1,
+    };
+    memcpy(claim.target_triple, target, strlen(target) + 1);
+    return claim;
+}
+
+static int test_repro_pq_quorum(void)
+{
+    int failures = 0;
+    TEST("PQ reproduction: cross architecture quorum and duplicate resistance") {
+        struct zcode_repro_pq_policy policy = {
+            .expected_source_root = {1}, .expected_recipe_root = {2},
+            .min_distinct_builders = 2, .min_distinct_targets = 2,
+        };
+        struct zcode_repro_pq_claim claims[5];
+        for (size_t i = 0; i < 5; i++)
+            claims[i] = repro_pq_fixture(1, "x86_64-linux-gnu");
+        struct zcode_repro_pq_verdict out;
+        ASSERT(zcode_repro_pq_evaluate(claims, 5, &policy, &out));
+        ASSERT(!out.qualified);
+        ASSERT_EQ(out.distinct_builders, 1);
+        ASSERT_EQ(out.distinct_targets, 1);
+        claims[1] = repro_pq_fixture(2, "aarch64-apple-darwin");
+        claims[1].artifact_sha3[0] = 9;
+        ASSERT(zcode_repro_pq_evaluate(claims, 5, &policy, &out));
+        ASSERT(out.qualified);
+        ASSERT_EQ(out.distinct_builders, 2);
+        ASSERT_EQ(out.distinct_targets, 2);
+        ASSERT_EQ(out.equivocating_builders, 0);
+        ASSERT_EQ(out.divergent_targets, 0);
+        claims[1].builder_pk[0] = 1;
+        ASSERT(zcode_repro_pq_evaluate(claims, 5, &policy, &out));
+        ASSERT(!out.qualified);
+        ASSERT_EQ(out.distinct_builders, 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_repro_pq_conflicts(void)
+{
+    int failures = 0;
+    TEST("PQ reproduction: equivocation and per-target divergence fail closed") {
+        struct zcode_repro_pq_policy policy = {
+            .expected_source_root = {1}, .expected_recipe_root = {2},
+            .min_distinct_builders = 2, .min_distinct_targets = 1,
+        };
+        struct zcode_repro_pq_claim claims[3] = {
+            repro_pq_fixture(1, "x86_64-linux-gnu"),
+            repro_pq_fixture(2, "x86_64-linux-gnu"),
+            repro_pq_fixture(2, "x86_64-linux-gnu"),
+        };
+        struct zcode_repro_pq_verdict out;
+        ASSERT(zcode_repro_pq_evaluate(claims, 3, &policy, &out));
+        ASSERT(out.qualified);
+        claims[0].artifact_sha3[0] = 4;
+        ASSERT(zcode_repro_pq_evaluate(claims, 3, &policy, &out));
+        ASSERT(!out.qualified);
+        ASSERT_EQ(out.divergent_targets, 1);
+        ASSERT_EQ(out.equivocating_builders, 0);
+        policy.allow_divergent_artifacts = true;
+        ASSERT(zcode_repro_pq_evaluate(claims, 3, &policy, &out));
+        ASSERT(out.qualified);
+        claims[0].builder_pk[0] = 2;
+        ASSERT(zcode_repro_pq_evaluate(claims, 3, &policy, &out));
+        ASSERT(!out.qualified);
+        ASSERT_EQ(out.equivocating_builders, 1);
+        struct zcode_repro_pq_claim swap = claims[0];
+        claims[0] = claims[2]; claims[2] = swap;
+        ASSERT(zcode_repro_pq_evaluate(claims, 3, &policy, &out));
+        ASSERT(!out.qualified);
+        ASSERT_EQ(out.equivocating_builders, 1);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_repro_pq_invalid(void)
+{
+    int failures = 0;
+    TEST("PQ reproduction: malformed claims and invalid policy") {
+        struct zcode_repro_pq_policy policy = {
+            .expected_source_root = {1}, .expected_recipe_root = {2},
+            .min_distinct_builders = 1, .min_distinct_targets = 1,
+        };
+        struct zcode_repro_pq_claim valid =
+            repro_pq_fixture(1, "x86_64-linux-gnu");
+        struct zcode_repro_pq_claim claims[10];
+        for (size_t i = 0; i < 10; i++) claims[i] = valid;
+        claims[0].source_root[0] = 9;
+        claims[1].recipe_lock_root[0] = 9;
+        memset(claims[2].builder_pk, 0, 48);
+        memset(claims[3].artifact_sha3, 0, 32);
+        memset(claims[4].target_triple, 'x', 64);
+        claims[5].target_triple[0] = 0;
+        claims[6].target_triple[0] = '/';
+        claims[7].target_triple[0] = '-';
+        memcpy(claims[8].target_triple, "x--y", 5);
+        memcpy(claims[9].target_triple, "x-y-", 5);
+        struct zcode_repro_pq_verdict out;
+        ASSERT(zcode_repro_pq_evaluate(claims, 10, &policy, &out));
+        ASSERT(!out.qualified);
+        ASSERT_EQ(out.distinct_builders, 0);
+        ASSERT(zcode_repro_pq_evaluate(&valid, 1, &policy, &out));
+        ASSERT(out.qualified);
+        ASSERT(!zcode_repro_pq_evaluate(&valid, 1, NULL, &out));
+        ASSERT(!out.qualified);
+        ASSERT(!zcode_repro_pq_evaluate(&valid, 1, &policy, NULL));
+        ASSERT(!zcode_repro_pq_evaluate(NULL, 1, &policy, &out));
+        ASSERT(zcode_repro_pq_evaluate(NULL, 0, &policy, &out));
+        ASSERT(!out.qualified);
+        policy.min_distinct_builders = 0;
+        ASSERT(!zcode_repro_pq_evaluate(&valid, 1, &policy, &out));
+        policy.min_distinct_builders = 1;
+        policy.min_distinct_targets = 0;
+        ASSERT(!zcode_repro_pq_evaluate(&valid, 1, &policy, &out));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_reproduction_qualification(void)
 {
     int failures = 0;
@@ -4065,7 +4191,8 @@ int test_zcode_score_receipt_patronage(void)
 
 int test_zcode_score_receipt_reproduction(void)
 {
-    return test_reproduction_qualification();
+    return test_reproduction_qualification() + test_repro_pq_quorum() +
+        test_repro_pq_conflicts() + test_repro_pq_invalid();
 }
 
 int test_zcode_score_receipt_shadow(void)
