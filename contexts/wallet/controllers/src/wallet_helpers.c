@@ -603,7 +603,15 @@ int wallet_db_tx_confirmations(const struct db_wallet_tx *dbtx)
     return tip_height - dbtx->block_height + 1;
 }
 
-void append_one_entry(struct json_value *result,
+bool wallet_history_confirmations(struct json_value *entry, const struct transaction *tx,
+                                  int confirmations)
+{
+    return json_push_kv_int(entry, "confirmations", confirmations) &&
+           (!transaction_is_coinbase(tx) || json_push_kv_bool(entry, "generated", true)) &&
+           (confirmations <= 0 || json_push_kv_int(entry, "expiryheight", tx->expiry_height));
+}
+
+static bool append_one_entry(struct json_value *result, const struct transaction *tx,
                       const char *txid, int vout_n,
                       const char *category, const char *address,
                       int64_t amount, int64_t fee,
@@ -612,24 +620,24 @@ void append_one_entry(struct json_value *result,
     struct json_value entry = {0};
     json_init(&entry);
     json_set_object(&entry);
-    json_push_kv_str(&entry, "txid", txid);
-    json_push_kv_int(&entry, "vout", vout_n);
-    json_push_kv_str(&entry, "category", category);
-    if (address)
-        json_push_kv_str(&entry, "address", address);
     char a[32];
     format_amount(amount, a, sizeof(a));
-    json_push_kv_real(&entry, "amount", strtod(a, NULL));
+    bool ok = json_push_kv_str(&entry, "txid", txid) &&
+              json_push_kv_int(&entry, "vout", vout_n) &&
+              json_push_kv_str(&entry, "category", category) &&
+              (!address || json_push_kv_str(&entry, "address", address)) &&
+              json_push_kv_real(&entry, "amount", strtod(a, NULL));
     if (fee != 0) {
         char f[32];
         format_amount(fee, f, sizeof(f));
-        json_push_kv_real(&entry, "fee", strtod(f, NULL));
+        ok = ok && json_push_kv_real(&entry, "fee", strtod(f, NULL));
     }
-    json_push_kv_int(&entry, "confirmations", confirmations);
-    json_push_kv_int(&entry, "time", time_received);
-    json_push_kv_int(&entry, "timereceived", time_received);
-    json_push_back(result, &entry);
+    ok = ok && wallet_history_confirmations(&entry, tx, confirmations) &&
+         json_push_kv_int(&entry, "time", time_received) &&
+         json_push_kv_int(&entry, "timereceived", time_received) &&
+         json_push_back(result, &entry);
     json_free(&entry);
+    return ok;
 }
 
 static const char *received_category(bool coinbase, int confirmations)
@@ -650,49 +658,23 @@ bool wallet_append_tx_entry(const struct transaction *tx,
     uint256_get_hex(&tx->hash, txid);
 
     bool coinbase = transaction_is_coinbase(tx);
-    if (from_me && !coinbase) {
-        bool fee_emitted = false;
-        for (size_t j = 0; j < tx->num_vout; j++) {
-            struct tx_destination dest;
-            char addr[128];
-            addr[0] = '\0';
-            if (script_extract_destination(
-                    &tx->vout[j].script_pub_key, &dest))
-                wallet_encode_destination(&dest, addr, sizeof(addr));
-
-            int64_t per_fee = 0;
-            if (!fee_emitted) { per_fee = -fee; fee_emitted = true; }
-
-            append_one_entry(result, txid, (int)j, "send",
-                             addr[0] ? addr : NULL,
-                             -(int64_t)tx->vout[j].value, per_fee,
-                             confirmations, time_received);
-
-            if (wallet_is_mine(wallet, &tx->vout[j])) {
-                append_one_entry(result, txid, (int)j, "receive",
-                                 addr[0] ? addr : NULL,
-                                 (int64_t)tx->vout[j].value, 0,
-                                 confirmations, time_received);
-            }
-        }
-    } else {
-        for (size_t j = 0; j < tx->num_vout; j++) {
-            if (!wallet_is_mine(wallet, &tx->vout[j]))
-                continue;
-            struct tx_destination dest;
-            char addr[128];
-            addr[0] = '\0';
-            if (script_extract_destination(
-                    &tx->vout[j].script_pub_key, &dest))
-                wallet_encode_destination(&dest, addr, sizeof(addr));
-
-            append_one_entry(result, txid, (int)j,
-                             received_category(coinbase, confirmations),
-                             addr[0] ? addr : NULL,
-                             (int64_t)tx->vout[j].value, 0,
-                             confirmations, time_received);
-        }
+    bool sent = from_me && !coinbase;
+    for (size_t j = 0; j < tx->num_vout; j++) {
+        const struct tx_out *output = &tx->vout[j];
+        bool mine = wallet_is_mine(wallet, output);
+        if (!sent && !mine) continue;
+        struct tx_destination dest;
+        char addr[128] = "";
+        if (script_extract_destination(&output->script_pub_key, &dest))
+            wallet_encode_destination(&dest, addr, sizeof(addr));
+        const char *address = addr[0] ? addr : NULL;
+        if (sent && !append_one_entry(result, tx, txid, (int)j, "send", address,
+                                      -output->value, j == 0 ? -fee : 0,
+                                      confirmations, time_received)) return false;
+        if (mine && !append_one_entry(result, tx, txid, (int)j,
+                                      received_category(coinbase, confirmations),
+                                      address, output->value, 0,
+                                      confirmations, time_received)) return false;
     }
-
     return true;
 }

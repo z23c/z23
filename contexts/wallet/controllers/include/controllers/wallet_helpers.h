@@ -221,11 +221,8 @@ bool wallet_history_db_ready(void);
 bool wallet_db_tx_deserialize(const struct db_wallet_tx *dbtx,
                               struct transaction *tx);
 int wallet_db_tx_confirmations(const struct db_wallet_tx *dbtx);
-void append_one_entry(struct json_value *result,
-                      const char *txid, int vout_n,
-                      const char *category, const char *address,
-                      int64_t amount, int64_t fee,
-                      int confirmations, int64_t time_received);
+bool wallet_history_confirmations(struct json_value *entry, const struct transaction *tx,
+                                  int confirmations);
 bool wallet_append_tx_entry(const struct transaction *tx,
                             bool from_me, int64_t fee,
                             int confirmations, int64_t time_received,

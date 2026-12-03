@@ -58,22 +58,28 @@ static void listtransactions_parse_count_skip(const struct json_value *params,
     if (*skip < 0) *skip = 0;
 }
 
-static void listtransactions_append_db_rows(struct wallet_rpc_context *ctx,
+static bool listtransactions_append_db_rows(struct wallet_rpc_context *ctx,
                                             struct db_wallet_tx *rows, int count,
                                             int skip, struct json_value *result)
 {
     int n = db_wallet_tx_list(ctx->node_db, rows, (size_t)count, (size_t)skip);
+    bool ok = true;
     for (int i = 0; i < n; i++) {
         struct transaction tx;
-        if (wallet_db_tx_deserialize(&rows[i], &tx)) {
-            wallet_append_tx_entry(&tx, rows[i].from_me, rows[i].fee,
-                                   wallet_db_tx_confirmations(&rows[i]),
-                                   rows[i].time_received, result);
+        if (ok && wallet_db_tx_deserialize(&rows[i], &tx)) {
+            ok = wallet_append_tx_entry(&tx, rows[i].from_me, rows[i].fee,
+                                        wallet_db_tx_confirmations(&rows[i]),
+                                        rows[i].time_received, result);
             transaction_free(&tx);
         }
         db_wallet_tx_free(&rows[i]);
     }
     free(rows);
+    if (!ok) {
+        json_set_str(result, "Failed to encode wallet transaction history");
+        LOG_FAIL("wallet", "listtransactions: database history projection failed");
+    }
+    return true;
 }
 
 bool rpc_listtransactions(const struct json_value *params, bool help,
@@ -106,8 +112,7 @@ bool rpc_listtransactions(const struct json_value *params, bool help,
             LOG_FAIL("wallet", "listtransactions: alloc failed for %d rows", count);
         }
 
-        listtransactions_append_db_rows(ctx, rows, count, skip, result);
-        return true;
+        return listtransactions_append_db_rows(ctx, rows, count, skip, result);
     }
 
     int seen = 0;
@@ -118,12 +123,71 @@ bool rpc_listtransactions(const struct json_value *params, bool help,
         if (seen++ < skip)
             continue;
         const struct wallet_tx *wtx = &ctx->wallet->map_wallet[i];
-        wallet_append_tx_entry(&wtx->tx, wtx->from_me, 0, wtx->confirms,
-                               wtx->time_received, result);
+        if (!wallet_append_tx_entry(&wtx->tx, wtx->from_me, 0, wtx->confirms,
+                                    wtx->time_received, result)) {
+            json_set_str(result, "Failed to encode wallet transaction history");
+            LOG_FAIL("wallet", "listtransactions: in-memory history projection failed");
+        }
         added++;
     }
 
     return true;
+}
+
+static bool wallet_detail_db_row(struct wallet_rpc_context *ctx, const struct db_wallet_tx *dbtx,
+                                 struct json_value *result)
+{
+    struct transaction tx;
+    if (!wallet_db_tx_deserialize(dbtx, &tx)) {
+        json_set_str(result, "Failed to decode wallet transaction");
+        LOG_FAIL("wallet", "gettransaction: failed to deserialize tx");
+    }
+
+    json_set_object(result);
+
+    int64_t credit = 0;
+    for (size_t j = 0; j < tx.num_vout; j++) {
+        if (wallet_is_mine(ctx->wallet, &tx.vout[j]))
+            credit += tx.vout[j].value;
+    }
+    int64_t debit = dbtx->from_me
+        ? (transaction_get_value_out(&tx) + dbtx->fee)
+        : 0;
+    int64_t net = credit - debit;
+    char net_str[32];
+    format_amount(net, net_str, sizeof(net_str));
+    json_push_kv_real(result, "amount", strtod(net_str, NULL));
+    if (!wallet_history_confirmations(result, &tx, wallet_db_tx_confirmations(dbtx))) {
+        transaction_free(&tx);
+        json_set_str(result, "Failed to encode wallet confirmations");
+        LOG_FAIL("wallet", "gettransaction: confirmation fields unavailable");
+    }
+
+    char hex_txid[65];
+    uint256_get_hex(&tx.hash, hex_txid);
+    json_push_kv_str(result, "txid", hex_txid);
+
+    json_push_kv_int(result, "time", dbtx->time_received);
+    json_push_kv_int(result, "timereceived", dbtx->time_received);
+
+    if (dbtx->has_block) {
+        char bhash[65];
+        struct uint256 bh;
+        memcpy(bh.data, dbtx->block_hash, 32);
+        uint256_get_hex(&bh, bhash);
+        json_push_kv_str(result, "blockhash", bhash);
+    }
+
+    if (dbtx->from_me && dbtx->fee > 0) {
+        char fee_str[32];
+        format_amount(-dbtx->fee, fee_str, sizeof(fee_str));
+        json_push_kv_real(result, "fee", strtod(fee_str, NULL));
+    }
+
+    bool encoded = wallet_detail_append_hex(result, &tx);
+    transaction_free(&tx);
+
+    return encoded;
 }
 
 bool rpc_gettransaction(const struct json_value *params, bool help,
@@ -146,55 +210,9 @@ bool rpc_gettransaction(const struct json_value *params, bool help,
     if (wallet_ctx_db_ready(ctx)) {
         struct db_wallet_tx dbtx;
         if (db_wallet_tx_find(ctx->node_db, txid.data, &dbtx)) {
-            struct transaction tx;
-            if (!wallet_db_tx_deserialize(&dbtx, &tx)) {
-                db_wallet_tx_free(&dbtx);
-                json_set_str(result, "Failed to decode wallet transaction");
-                LOG_FAIL("wallet", "gettransaction: failed to deserialize tx");
-            }
-
-            json_set_object(result);
-
-            int64_t credit = 0;
-            for (size_t j = 0; j < tx.num_vout; j++) {
-                if (wallet_is_mine(ctx->wallet, &tx.vout[j]))
-                    credit += tx.vout[j].value;
-            }
-            int64_t debit = dbtx.from_me
-                ? (transaction_get_value_out(&tx) + dbtx.fee)
-                : 0;
-            int64_t net = credit - debit;
-            char net_str[32];
-            format_amount(net, net_str, sizeof(net_str));
-            json_push_kv_real(result, "amount", strtod(net_str, NULL));
-            json_push_kv_int(result, "confirmations",
-                             (int64_t)wallet_db_tx_confirmations(&dbtx));
-
-            char hex_txid[65];
-            uint256_get_hex(&tx.hash, hex_txid);
-            json_push_kv_str(result, "txid", hex_txid);
-
-            json_push_kv_int(result, "time", dbtx.time_received);
-            json_push_kv_int(result, "timereceived", dbtx.time_received);
-
-            if (dbtx.has_block) {
-                char bhash[65];
-                struct uint256 bh;
-                memcpy(bh.data, dbtx.block_hash, 32);
-                uint256_get_hex(&bh, bhash);
-                json_push_kv_str(result, "blockhash", bhash);
-            }
-
-            if (dbtx.from_me && dbtx.fee > 0) {
-                char fee_str[32];
-                format_amount(-dbtx.fee, fee_str, sizeof(fee_str));
-                json_push_kv_real(result, "fee", strtod(fee_str, NULL));
-            }
-
-            bool encoded = wallet_detail_append_hex(result, &tx);
-            transaction_free(&tx);
+            bool ok = wallet_detail_db_row(ctx, &dbtx, result);
             db_wallet_tx_free(&dbtx);
-            return encoded;
+            return ok;
         }
     }
 
@@ -217,7 +235,10 @@ bool rpc_gettransaction(const struct json_value *params, bool help,
     char net_str[32];
     format_amount(net, net_str, sizeof(net_str));
     json_push_kv_real(result, "amount", strtod(net_str, NULL));
-    json_push_kv_int(result, "confirmations", (int64_t)wtx->confirms);
+    if (!wallet_history_confirmations(result, &wtx->tx, wtx->confirms)) {
+        json_set_str(result, "Failed to encode wallet confirmations");
+        LOG_FAIL("wallet", "gettransaction: confirmation fields unavailable");
+    }
 
     char hex_txid[65];
     uint256_get_hex(&wtx->tx.hash, hex_txid);

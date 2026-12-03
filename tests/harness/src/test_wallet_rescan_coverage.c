@@ -62,7 +62,6 @@
 #include "controllers/wallet_helpers.h"
 #include "controllers/wallet_rescan_controller.h"
 #include "controllers/wallet_scan.h"
-#include "controllers/wallet_helpers.h"
 #include "core/core_io.h"
 #include "base/hex.h"
 #include "encoding/utilstrencodings.h"
@@ -485,6 +484,28 @@ static int wrc_accounting_overflow(struct wrc_f *f, struct wallet_tx *wtx)
     return failures;
 }
 
+static int wrc_history_self_payment(struct tx_out *owned)
+{
+    struct tx_out outputs[2] = {*owned, {.value = 1000}};
+    struct tx_in in = {0};
+    struct transaction tx = {.vin = &in, .num_vin = 1, .vout = outputs, .num_vout = 2};
+    struct json_value rows = {0};
+    json_set_array(&rows);
+    bool ok = wallet_append_tx_entry(&tx, true, 100, 1, 1, &rows);
+    const struct json_value *first = json_at(&rows, 0), *self = json_at(&rows, 1);
+    const struct json_value *second = json_at(&rows, 2);
+    int failures = 0;
+    WRC_CHECK("self-payment reports sent and received outputs in order", ok && json_size(&rows) == 3 &&
+              !strcmp(json_get_str(json_get(first, "category")), "send") &&
+              !strcmp(json_get_str(json_get(self, "category")), "receive") &&
+              !strcmp(json_get_str(json_get(second, "category")), "send") &&
+              json_get_int(json_get(second, "vout")) == 1);
+    WRC_CHECK("only the first send row carries the fee", json_get_real(json_get(first, "fee")) == -0.000001 &&
+              !json_get(self, "fee") && !json_get(second, "fee"));
+    json_free(&rows);
+    return failures;
+}
+
 static int wrc_history_categories(struct tx_out *owned)
 {
     static const struct { int depth; bool coinbase, from_me; const char *category; } cases[] = {
@@ -494,7 +515,8 @@ static int wrc_history_categories(struct tx_out *owned)
         {101, true, false, "generate"}, {101, true, true, "generate"}
     };
     struct tx_in in = {0};
-    struct transaction tx = {.vin = &in, .num_vin = 1, .vout = owned, .num_vout = 1};
+    struct transaction tx = {.vin = &in, .num_vin = 1, .vout = owned, .num_vout = 1,
+                             .expiry_height = 450000};
     int failures = 0;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         outpoint_set_null(&in.prevout);
@@ -504,6 +526,13 @@ static int wrc_history_categories(struct tx_out *owned)
         bool ok = wallet_append_tx_entry(&tx, cases[i].from_me, 0, cases[i].depth, 1, &rows);
         WRC_CHECK(cases[i].category, ok && json_size(&rows) == 1 &&
                   !strcmp(json_get_str(json_get(json_at(&rows, 0), "category")), cases[i].category));
+        const struct json_value *row = json_at(&rows, 0);
+        const struct json_value *generated = json_get(row, "generated");
+        const struct json_value *expiry = json_get(row, "expiryheight");
+        WRC_CHECK("generated appears only for mining rewards", cases[i].coinbase ?
+                  generated && generated->type == JSON_BOOL && json_get_bool(generated) : !generated);
+        WRC_CHECK("expiryheight appears only for positive depth", cases[i].depth > 0 ?
+                  expiry && expiry->type == JSON_INT && json_get_int(expiry) == tx.expiry_height : !expiry);
         json_free(&rows);
     }
     return failures;
@@ -533,6 +562,7 @@ static int wrc_accounting_boundary(struct wrc_f *f, struct wallet *original)
         }
         rpc_wallet_set_state(w, f->ms, f->datadir, f->ws, f->mempool, NULL);
         failures += wrc_history_categories(&wtx->tx.vout[0]);
+        failures += wrc_history_self_payment(&wtx->tx.vout[0]);
         wtx->tx.num_vout = 4095;
         WRC_CHECK("accounting RPC includes 4095 outputs", wrc_accounting_balance(f, 4095));
         wtx->tx.num_vout = 4096;
