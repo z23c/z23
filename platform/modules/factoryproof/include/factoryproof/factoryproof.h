@@ -98,4 +98,56 @@ enum fproof_result fproof_admit(const struct fproof_policy *policy,
                         struct fproof_wire candidate,
                         const struct fproof_wire *evidence, size_t count);
 
+enum { FACTORY_DAG_MAX_NODES = 64 };
+enum factory_dag_kind {
+    FACTORY_DAG_FETCH = 1, FACTORY_DAG_COMPILE, FACTORY_DAG_LINK,
+    FACTORY_DAG_TEST, FACTORY_DAG_ATTEST
+};
+
+struct factory_dag_node {
+    struct fproof_id id;
+    uint8_t kind;
+    /* Nonzero externally asserted content commitments. A multi-input root
+     * is opaque: this API does not invent an aggregation or execution rule. */
+    uint8_t input_root[FPROOF_HASH], recipe_hash[FPROOF_HASH];
+    uint8_t output_root[FPROOF_HASH];
+    size_t dep_count;
+    uint8_t deps[FACTORY_DAG_MAX_NODES]; /* Indices in the supplied nodes. */
+};
+
+struct factory_dag {
+    size_t count;
+    struct factory_dag_node nodes[FACTORY_DAG_MAX_NODES];
+};
+
+/* Accept nonempty, weakly connected DAGs with unique canonical IDs and
+ * edges. Kahn selection chooses the lexicographically smallest ready ID.
+ * order contains original indices; only count bytes are written.
+ * Root framing: "z23.factory.dag.v1" including NUL, u8(count), then nodes
+ * in canonical order: u8(id.len), id bytes, u8(kind), input_root,
+ * recipe_hash, output_root, u8(dep_count), ascending u8 canonical dependency
+ * positions. SHA3-256 hashes these bytes, never C structure representations.
+ * Outputs must be disjoint from inputs; invalid calls leave them unchanged. */
+bool factory_dag_order(const struct factory_dag *dag,
+                       uint8_t order[FACTORY_DAG_MAX_NODES]);
+bool factory_dag_root(const struct factory_dag *dag, uint8_t root[FPROOF_HASH]);
+
+/* Proofs additionally require one sink, completed_steps == count and a
+ * final_root equal to that sink's output_root. Target is a canonical ID.
+ * Payload: DAG root, u8(target.len), target bytes, u8(completed_steps),
+ * final_root. SHAKE_192S envelope domain: z23.factory.dag.proof.v1.
+ * Verification uses the caller's pinned pk. This authenticates assertions,
+ * not execution. Seal verifies its new signature against pk before success.
+ * Outputs must be disjoint from each other and all inputs. Alias rejection
+ * changes nothing. Other seal failures set *written=0; validation failures
+ * leave sig untouched, cryptographic failures clear FPROOF_SIG bytes.
+ * Caller owns storage and cleansing of sk; no allocation is performed. */
+bool factory_dag_seal(const struct factory_dag *dag, const struct fproof_id *target,
+    size_t completed_steps, const uint8_t final_root[FPROOF_HASH],
+    const uint8_t sk[FPROOF_SK], const uint8_t pk[FPROOF_PK],
+    uint8_t *sig, size_t sig_cap, size_t *written);
+bool factory_dag_verify(const struct factory_dag *dag, const struct fproof_id *target,
+    size_t completed_steps, const uint8_t final_root[FPROOF_HASH],
+    const uint8_t pk[FPROOF_PK], const uint8_t *sig, size_t sig_len);
+
 #endif

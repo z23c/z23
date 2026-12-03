@@ -494,6 +494,363 @@ static bool ft_independent_envelope(struct ft_fixture *f)
     return ok;
 }
 
+/* A diamond in logical ID order; permutation maps storage slots to IDs. */
+static void ft_dag(struct factory_dag *dag, const uint8_t permutation[4])
+{
+    static const uint8_t kinds[] = {
+        FACTORY_DAG_FETCH, FACTORY_DAG_COMPILE, FACTORY_DAG_TEST, FACTORY_DAG_ATTEST
+    };
+    uint8_t indices[4];
+    memset(dag, 0, sizeof *dag);
+    dag->count = 4;
+    for (unsigned i = 0; i < 4; ++i) indices[permutation[i]] = (uint8_t)i;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned logical = permutation[i];
+        struct factory_dag_node *n = &dag->nodes[i];
+        n->id = ft_id("a");
+        n->id.bytes[0] += (uint8_t)logical;
+        n->kind = kinds[logical];
+        memset(n->input_root, 0x10 + (int)logical, 32);
+        memset(n->recipe_hash, 0x20 + (int)logical, 32);
+        memset(n->output_root, 0x30 + (int)logical, 32);
+        if (logical) {
+            n->dep_count = 1;
+            n->deps[0] = indices[0];
+        }
+        if (logical == 3) {
+            n->dep_count = 2;
+            n->deps[0] = indices[2];
+            n->deps[1] = indices[1];
+        }
+    }
+}
+
+static bool ft_dag_same_order(const struct factory_dag *dag, const uint8_t root[32])
+{
+    uint8_t other[32], order[64];
+    if (!factory_dag_order(dag, order)) return false;
+    for (unsigned i = 0; i < 4; ++i)
+        if (dag->nodes[order[i]].id.bytes[0] != 'a' + i) return false;
+    return factory_dag_root(dag, other) && !memcmp(root, other, 32);
+}
+
+static bool ft_dag_permutations(void)
+{
+    struct factory_dag dag;
+    uint8_t root[32];
+    const uint8_t identity[] = {0, 1, 2, 3};
+    ft_dag(&dag, identity);
+    if (!factory_dag_root(&dag, root)) return false;
+    unsigned count = 0;
+    /* Enumerate all 24 bijections, including a sink inserted first. */
+    for (uint8_t a = 0; a < 4; ++a)
+        for (uint8_t b = 0; b < 4; ++b)
+            for (uint8_t c = 0; c < 4; ++c) {
+                if (a == b || a == c || b == c) continue;
+                uint8_t p[] = {a, b, c, (uint8_t)(6 - a - b - c)};
+                ft_dag(&dag, p);
+                if (!ft_dag_same_order(&dag, root)) return false;
+                ++count;
+            }
+    return count == 24;
+}
+
+static bool ft_dag_refused(const struct factory_dag *dag)
+{
+    uint8_t root[32], order[64], before[64];
+    memset(before, 0xa5, sizeof before);
+    memcpy(root, before, sizeof root);
+    memcpy(order, before, sizeof order);
+    if (factory_dag_order(dag, order)) return false;
+    if (factory_dag_root(dag, root)) return false;
+    return !memcmp(root, before, sizeof root) && !memcmp(order, before, sizeof order);
+}
+
+static bool ft_dag_cycles(void)
+{
+    struct factory_dag dag;
+    const uint8_t p[] = {0, 1, 2, 3};
+    ft_dag(&dag, p);
+    dag.nodes[0].dep_count = 1;
+    dag.nodes[0].deps[0] = 0;
+    if (!ft_dag_refused(&dag)) return false;
+    dag.nodes[0].deps[0] = 1; /* a <-> b */
+    if (!ft_dag_refused(&dag)) return false;
+    dag.nodes[0].deps[0] = 3; /* a -> b -> d -> a */
+    return ft_dag_refused(&dag);
+}
+
+static bool ft_dag_invalid(void)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag;
+    ft_dag(&dag, p);
+    dag.nodes[1].id = dag.nodes[0].id;
+    if (!ft_dag_refused(&dag)) return false;
+    ft_dag(&dag, p);
+    dag.nodes[1].deps[0] = 4;
+    if (!ft_dag_refused(&dag)) return false;
+    ft_dag(&dag, p);
+    dag.nodes[3].deps[1] = dag.nodes[3].deps[0];
+    if (!ft_dag_refused(&dag)) return false;
+    ft_dag(&dag, p);
+    dag.nodes[3].dep_count = 65;
+    if (!ft_dag_refused(&dag)) return false;
+    ft_dag(&dag, p);
+    dag.nodes[0].id = ft_id("UPPER");
+    if (!ft_dag_refused(&dag)) return false;
+    dag.nodes[0].id.len = 65;
+    if (!ft_dag_refused(&dag)) return false;
+    dag.count = 65;
+    return ft_dag_refused(&dag);
+}
+
+static bool ft_dag_invalid_hashes(void)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag;
+    ft_dag(&dag, p);
+    memset(dag.nodes[1].input_root, 0, 32);
+    if (!ft_dag_refused(&dag)) return false;
+    ft_dag(&dag, p);
+    memset(dag.nodes[2].recipe_hash, 0, 32);
+    if (!ft_dag_refused(&dag)) return false;
+    ft_dag(&dag, p);
+    memset(dag.nodes[3].output_root, 0, 32);
+    if (!ft_dag_refused(&dag)) return false;
+    ft_dag(&dag, p);
+    dag.nodes[0].kind = 0;
+    if (!ft_dag_refused(&dag)) return false;
+    dag.nodes[0].kind = FACTORY_DAG_ATTEST + 1;
+    return ft_dag_refused(&dag);
+}
+
+static bool ft_dag_disconnected(void)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag;
+    ft_dag(&dag, p);
+    dag.nodes[3].dep_count = 1;
+    dag.nodes[3].deps[0] = 1;
+    dag.nodes[2].dep_count = 0; /* c is isolated. */
+    if (!ft_dag_refused(&dag)) return false;
+    dag.count = 0;
+    if (!ft_dag_refused(&dag)) return false;
+    return ft_dag_refused(NULL);
+}
+
+static bool ft_dag_mutations(void)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag;
+    uint8_t root[32], changed[32];
+    ft_dag(&dag, p);
+    if (!factory_dag_root(&dag, root)) return false;
+    for (unsigned i = 0; i < 6; ++i) {
+        ft_dag(&dag, p);
+        switch (i) {
+        case 0: dag.nodes[1].input_root[31] ^= 1; break;
+        case 1: dag.nodes[2].recipe_hash[31] ^= 1; break;
+        case 2: dag.nodes[3].output_root[31] ^= 1; break;
+        case 3: dag.nodes[3].deps[1] = 0; break;
+        case 4: dag.nodes[2].kind = FACTORY_DAG_LINK; break;
+        default: dag.nodes[3].id = ft_id("e"); break;
+        }
+        if (!factory_dag_root(&dag, changed)) return false;
+        if (!memcmp(root, changed, 32)) return false;
+    }
+    ft_dag(&dag, p);
+    dag.nodes[3].deps[0] = 1;
+    dag.nodes[3].deps[1] = 2;
+    if (!factory_dag_root(&dag, changed)) return false;
+    return memcmp(root, changed, 32) == 0;
+}
+
+static bool ft_dag_bounds(void)
+{
+    struct factory_dag dag = {.count = 64};
+    uint8_t order[64], root[32];
+    for (unsigned i = 0; i < 64; ++i) {
+        struct factory_dag_node *n = &dag.nodes[i];
+        n->id = ft_id("step-00");
+        n->id.bytes[5] = (uint8_t)('0' + i / 10);
+        n->id.bytes[6] = (uint8_t)('0' + i % 10);
+        n->kind = FACTORY_DAG_COMPILE;
+        memset(n->input_root, 1, 32);
+        memset(n->recipe_hash, 2, 32);
+        memset(n->output_root, 3, 32);
+        n->dep_count = i;
+        for (unsigned j = 0; j < i; ++j) n->deps[j] = (uint8_t)j;
+    }
+    if (!factory_dag_order(&dag, order)) return false;
+    if (!factory_dag_root(&dag, root)) return false;
+    for (unsigned i = 0; i < 64; ++i) if (order[i] != i) return false;
+    for (unsigned i = 1; i < 64; ++i) {
+        dag.nodes[i].dep_count = 1;
+        dag.nodes[i].deps[0] = (uint8_t)(i - 1);
+    }
+    if (!factory_dag_order(&dag, order)) return false;
+    dag.nodes[0].dep_count = 1;
+    dag.nodes[0].deps[0] = 63;
+    if (!ft_dag_refused(&dag)) return false;
+    dag.count = 1;
+    dag.nodes[0].dep_count = 0;
+    return factory_dag_root(&dag, root);
+}
+
+static bool ft_dag_known_root(void)
+{
+    /* Independently framed bytes hashed with OpenSSL SHA3-256. */
+    static const uint8_t expected[32] = {
+        0xf1,0xd6,0x92,0x9d,0x72,0x8e,0x58,0x2f,0xe3,0x68,0x40,0xfc,0x96,0x48,0x0d,0xb7,
+        0xdb,0x74,0xd4,0x6a,0xe8,0x90,0x19,0xa0,0x70,0x3c,0x77,0xf8,0x1e,0xbd,0x18,0xc5
+    };
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag;
+    uint8_t root[32];
+    ft_dag(&dag, p);
+    return factory_dag_root(&dag, root) && !memcmp(root, expected, sizeof root);
+}
+
+static bool ft_dag_aliases(void)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag, before;
+    ft_dag(&dag, p);
+    memcpy(&before, &dag, sizeof before);
+    if (factory_dag_order(&dag, dag.nodes[0].deps)) return false;
+    if (factory_dag_root(&dag, dag.nodes[0].input_root)) return false;
+    if (factory_dag_order(&dag, NULL)) return false;
+    if (factory_dag_root(&dag, NULL)) return false;
+    return memcmp(&dag, &before, sizeof dag) == 0;
+}
+
+static bool ft_dag_lexical(void)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag;
+    uint8_t order[64];
+    ft_dag(&dag, p);
+    dag.nodes[1].id = ft_id("aa");
+    dag.nodes[2].id = ft_id("a");
+    dag.nodes[0].id = ft_id("z");
+    if (!factory_dag_order(&dag, order)) return false;
+    return order[0] == 0 && order[1] == 2 && order[2] == 1 && order[3] == 3;
+}
+
+static bool ft_dag_proof_tampering(struct ft_fixture *f, struct factory_dag *dag,
+                                  const uint8_t sig[FPROOF_SIG])
+{
+    struct fproof_id target = ft_id("x86_64-linux-gnu");
+    uint8_t final[32];
+    memcpy(final, dag->nodes[3].output_root, 32);
+    if (factory_dag_verify(dag, &target, 3, final, f->pins[0].pk, sig, FPROOF_SIG)) return false;
+    target = ft_id("aarch64-apple-darwin");
+    if (factory_dag_verify(dag, &target, 4, final, f->pins[0].pk, sig, FPROOF_SIG)) return false;
+    target = ft_id("x86_64-linux-gnu");
+    final[0] ^= 1;
+    if (factory_dag_verify(dag, &target, 4, final, f->pins[0].pk, sig, FPROOF_SIG)) return false;
+    final[0] ^= 1;
+    dag->nodes[1].recipe_hash[0] ^= 1;
+    if (factory_dag_verify(dag, &target, 4, final, f->pins[0].pk, sig, FPROOF_SIG)) return false;
+    dag->nodes[1].recipe_hash[0] ^= 1;
+    return !factory_dag_verify(dag, &target, 4, final, f->pins[1].pk, sig, FPROOF_SIG);
+}
+
+static bool ft_dag_proof_failures(struct ft_fixture *f, const struct factory_dag *dag)
+{
+    struct fproof_id target = ft_id("x86_64-linux-gnu");
+    uint8_t sig[FPROOF_SIG];
+    size_t n = 91;
+    const uint8_t *final = dag->nodes[3].output_root;
+    if (factory_dag_seal(dag, &target, 3, final, f->sk[0], f->pins[0].pk,
+                         sig, sizeof sig, &n)) return false;
+    if (n != 0) return false;
+    if (factory_dag_seal(dag, &target, 4, final, f->sk[0], f->pins[0].pk,
+                         sig, 1, &n)) return false;
+    if (factory_dag_seal(dag, &target, 4, final, f->sk[0], f->pins[1].pk,
+                         sig, sizeof sig, &n)) return false;
+    if (n != 0 || !ft_zero(sig, sizeof sig)) return false;
+    target.len = 0;
+    return !factory_dag_seal(dag, &target, 4, final, f->sk[0], f->pins[0].pk,
+                             sig, sizeof sig, &n);
+}
+
+static bool ft_dag_proof(struct ft_fixture *f)
+{
+    const uint8_t p[] = {0, 1, 2, 3}, reversed[] = {3, 2, 1, 0};
+    struct factory_dag dag, permuted;
+    struct fproof_id target = ft_id("x86_64-linux-gnu");
+    uint8_t sig[FPROOF_SIG];
+    size_t n = 0;
+    ft_dag(&dag, p);
+    ft_dag(&permuted, reversed);
+    const uint8_t *final = dag.nodes[3].output_root;
+    if (!factory_dag_seal(&dag, &target, 4, final, f->sk[0], f->pins[0].pk,
+                          sig, sizeof sig, &n)) return false;
+    if (n != sizeof sig) return false;
+    if (!factory_dag_verify(&dag, &target, 4, final, f->pins[0].pk, sig, n)) return false;
+    if (!factory_dag_verify(&permuted, &target, 4, final, f->pins[0].pk, sig, n)) return false;
+    if (!ft_dag_proof_tampering(f, &dag, sig)) return false;
+    sig[n - 1] ^= 1;
+    if (factory_dag_verify(&dag, &target, 4, final, f->pins[0].pk, sig, n)) return false;
+    return ft_dag_proof_failures(f, &dag);
+}
+
+static bool ft_dag_seal_aliases(struct ft_fixture *f)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    union { size_t written; uint8_t sig[FPROOF_SIG]; } out, saved;
+    struct factory_dag dag, before;
+    struct fproof_id target = ft_id("x86_64-linux-gnu");
+    size_t written = 91;
+    ft_dag(&dag, p);
+    memcpy(&before, &dag, sizeof dag);
+    const uint8_t *final = dag.nodes[3].output_root;
+    if (factory_dag_seal(&dag, &target, 4, final, f->sk[0], f->pins[0].pk,
+                         (uint8_t *)&dag, sizeof dag, &written)) return false;
+    if (written != 91 || memcmp(&dag, &before, sizeof dag)) return false;
+    memset(&out, 0xa5, sizeof out);
+    memcpy(&saved, &out, sizeof out);
+    if (factory_dag_seal(&dag, &target, 4, final, f->sk[0], f->pins[0].pk,
+                         out.sig, sizeof out.sig, &out.written)) return false;
+    if (memcmp(&out, &saved, sizeof out)) return false;
+    if (factory_dag_seal(&dag, &target, 4, final, f->sk[0], f->pins[0].pk,
+                         out.sig, sizeof out.sig, &dag.count)) return false;
+    return !memcmp(&out, &saved, sizeof out) && !memcmp(&dag, &before, sizeof dag);
+}
+
+static bool ft_dag_multisink(struct ft_fixture *f)
+{
+    const uint8_t p[] = {0, 1, 2, 3};
+    struct factory_dag dag;
+    struct fproof_id target = ft_id("x86_64-w64-mingw32");
+    uint8_t sig[FPROOF_SIG], root[32];
+    size_t written = 91;
+    ft_dag(&dag, p);
+    dag.count = 3; /* a -> b, a -> c: connected, two sinks. */
+    if (!factory_dag_root(&dag, root)) return false;
+    memset(sig, 0xa5, sizeof sig);
+    if (factory_dag_seal(&dag, &target, 3, dag.nodes[2].output_root,
+                         f->sk[0], f->pins[0].pk, sig, sizeof sig, &written)) return false;
+    if (written != 0 || sig[0] != 0xa5) return false;
+    return !factory_dag_verify(&dag, &target, 3, dag.nodes[2].output_root,
+                               f->pins[0].pk, sig, sizeof sig);
+}
+
+static bool ft_dag_proof_checks(struct ft_fixture *f)
+{
+    return ft_dag_proof(f) && ft_dag_seal_aliases(f) && ft_dag_multisink(f);
+}
+
+static bool ft_dag_checks(struct ft_fixture *f)
+{
+    return ft_dag_permutations() && ft_dag_cycles() && ft_dag_invalid() &&
+           ft_dag_invalid_hashes() && ft_dag_disconnected() && ft_dag_mutations() &&
+           ft_dag_bounds() && ft_dag_known_root() && ft_dag_aliases() &&
+           ft_dag_lexical() && ft_dag_proof_checks(f);
+}
+
 int test_factoryproof(void);
 int test_factoryproof(void)
 {
@@ -516,6 +873,7 @@ int test_factoryproof(void)
         ASSERT(ft_extra(f));
         ASSERT(ft_candidate_priority(f));
         ASSERT(ft_independent_envelope(f));
+        ASSERT(ft_dag_checks(f));
         PASS();
     } _test_next:;
     memory_cleanse(f->sk, sizeof f->sk);

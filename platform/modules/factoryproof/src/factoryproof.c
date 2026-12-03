@@ -6,6 +6,7 @@
 #include "codec/cursor.h"
 #include "sha3/sha3.h"
 #include "slhdsa/slhdsa.h"
+#include "slhdsa/slhdsa_envelope.h"
 
 #include <string.h>
 
@@ -410,4 +411,221 @@ enum fproof_result fproof_admit(const struct fproof_policy *p, struct fproof_wir
     if (a.status != FPROOF_OK)
         return a.status;
     return fproof_quorum(&a);
+}
+
+/* S349: fixed-bound graph validation and canonical, portable commitments. */
+static bool factory_nonzero(const uint8_t hash[FPROOF_HASH])
+{
+    uint8_t any = 0;
+    for (size_t i = 0; i < FPROOF_HASH; ++i) any |= hash[i];
+    return any != 0;
+}
+
+static bool factory_node_valid(const struct factory_dag_node *node)
+{
+    return fproof_valid_id(&node->id) && node->kind >= FACTORY_DAG_FETCH &&
+        node->kind <= FACTORY_DAG_ATTEST && factory_nonzero(node->input_root) &&
+        factory_nonzero(node->recipe_hash) && factory_nonzero(node->output_root) &&
+        node->dep_count <= FACTORY_DAG_MAX_NODES;
+}
+
+static bool factory_edges(const struct factory_dag *dag, size_t i, uint64_t *mask)
+{
+    const struct factory_dag_node *node = &dag->nodes[i];
+    *mask = 0;
+    for (size_t j = 0; j < node->dep_count; ++j) {
+        size_t d = node->deps[j];
+        if (d >= dag->count || d == i) return false;
+        uint64_t bit = UINT64_C(1) << d;
+        if (*mask & bit) return false;
+        *mask |= bit;
+    }
+    return true;
+}
+
+static bool factory_masks(const struct factory_dag *dag, uint64_t masks[64])
+{
+    if (!dag || !dag->count || dag->count > FACTORY_DAG_MAX_NODES) return false;
+    for (size_t i = 0; i < dag->count; ++i) {
+        if (!factory_node_valid(&dag->nodes[i]) || !factory_edges(dag, i, &masks[i]))
+            return false;
+        for (size_t j = 0; j < i; ++j)
+            if (fproof_same_id(&dag->nodes[i].id, &dag->nodes[j].id)) return false;
+    }
+    return true;
+}
+
+static bool factory_connected(const uint64_t masks[64], size_t count)
+{
+    uint64_t reached = 1;
+    for (size_t pass = 0; pass < count; ++pass) {
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t bit = UINT64_C(1) << i;
+            if (reached & bit) reached |= masks[i];
+            if (reached & masks[i]) reached |= bit;
+        }
+    }
+    uint64_t all = UINT64_MAX >> (64 - count);
+    return reached == all;
+}
+
+static bool factory_id_before(const struct fproof_id *a, const struct fproof_id *b)
+{
+    size_t common = a->len < b->len ? a->len : b->len;
+    int cmp = memcmp(a->bytes, b->bytes, common);
+    return cmp < 0 || (cmp == 0 && a->len < b->len);
+}
+
+static size_t factory_ready(const struct factory_dag *dag, const uint64_t masks[64],
+                            uint64_t done)
+{
+    size_t best = dag->count;
+    for (size_t i = 0; i < dag->count; ++i) {
+        if ((done & (UINT64_C(1) << i)) || (masks[i] & ~done)) continue;
+        if (best == dag->count || factory_id_before(&dag->nodes[i].id,
+                                                   &dag->nodes[best].id)) best = i;
+    }
+    return best;
+}
+
+static bool factory_sort(const struct factory_dag *dag, uint8_t order[64])
+{
+    uint64_t masks[64], done = 0;
+    if (!factory_masks(dag, masks) || !factory_connected(masks, dag->count)) return false;
+    for (size_t i = 0; i < dag->count; ++i) {
+        size_t best = factory_ready(dag, masks, done);
+        if (best == dag->count) return false;
+        order[i] = (uint8_t)best;
+        done |= UINT64_C(1) << best;
+    }
+    return true;
+}
+
+bool factory_dag_order(const struct factory_dag *dag, uint8_t order[64])
+{
+    uint8_t sorted[64];
+    if (!order || fproof_overlaps(order, 64, dag, sizeof *dag) ||
+        !factory_sort(dag, sorted)) return false;
+    memcpy(order, sorted, dag->count);
+    return true;
+}
+
+static void factory_hash_byte(struct sha3_256_ctx *ctx, size_t value)
+{
+    uint8_t byte = (uint8_t)value;
+    sha3_256_write(ctx, &byte, 1);
+}
+
+static void factory_hash_node(struct sha3_256_ctx *ctx,
+    const struct factory_dag_node *node, const uint8_t order[64], size_t count)
+{
+    factory_hash_byte(ctx, node->id.len);
+    sha3_256_write(ctx, node->id.bytes, node->id.len);
+    factory_hash_byte(ctx, node->kind);
+    sha3_256_write(ctx, node->input_root, FPROOF_HASH);
+    sha3_256_write(ctx, node->recipe_hash, FPROOF_HASH);
+    sha3_256_write(ctx, node->output_root, FPROOF_HASH);
+    factory_hash_byte(ctx, node->dep_count);
+    uint64_t edges = 0;
+    for (size_t i = 0; i < node->dep_count; ++i)
+        edges |= UINT64_C(1) << node->deps[i];
+    for (size_t i = 0; i < count; ++i)
+        if (edges & (UINT64_C(1) << order[i])) factory_hash_byte(ctx, i);
+}
+
+bool factory_dag_root(const struct factory_dag *dag, uint8_t root[FPROOF_HASH])
+{
+    uint8_t order[64];
+    if (!root || fproof_overlaps(root, FPROOF_HASH, dag, sizeof *dag) ||
+        !factory_sort(dag, order)) return false;
+    static const uint8_t domain[] = "z23.factory.dag.v1";
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, domain, sizeof domain);
+    factory_hash_byte(&ctx, dag->count);
+    for (size_t i = 0; i < dag->count; ++i)
+        factory_hash_node(&ctx, &dag->nodes[order[i]], order, dag->count);
+    sha3_256_finalize(&ctx, root);
+    return true;
+}
+
+static bool factory_final(const struct factory_dag *dag, const uint8_t *root)
+{
+    uint64_t used = 0;
+    for (size_t i = 0; i < dag->count; ++i)
+        for (size_t j = 0; j < dag->nodes[i].dep_count; ++j)
+            used |= UINT64_C(1) << dag->nodes[i].deps[j];
+    size_t sink = dag->count;
+    for (size_t i = 0; i < dag->count; ++i) {
+        if (used & (UINT64_C(1) << i)) continue;
+        if (sink != dag->count) return false;
+        sink = i;
+    }
+    return sink != dag->count && memcmp(root, dag->nodes[sink].output_root, FPROOF_HASH) == 0;
+}
+
+static bool factory_payload(const struct factory_dag *dag, const struct fproof_id *target,
+    size_t completed, const uint8_t *final_root, uint8_t payload[130], size_t *len)
+{
+    if (!target || !final_root || !fproof_valid_id(target) ||
+        !factory_dag_root(dag, payload)) return false;
+    if (completed != dag->count || !factory_final(dag, final_root)) return false;
+    payload[32] = (uint8_t)target->len;
+    memcpy(payload + 33, target->bytes, target->len);
+    payload[33 + target->len] = (uint8_t)completed;
+    memcpy(payload + 34 + target->len, final_root, FPROOF_HASH);
+    *len = 66 + target->len;
+    return true;
+}
+
+struct factory_span { const void *data; size_t len; };
+
+static bool factory_seal_alias(const struct factory_span inputs[5],
+    uint8_t *sig, size_t cap, size_t *written)
+{
+    if (fproof_overlaps(sig, cap, written, sizeof *written)) return true;
+    for (size_t i = 0; i < 5; ++i) {
+        if (fproof_overlaps(sig, cap, inputs[i].data, inputs[i].len)) return true;
+        if (fproof_overlaps(written, sizeof *written, inputs[i].data, inputs[i].len))
+            return true;
+    }
+    return false;
+}
+
+bool factory_dag_seal(const struct factory_dag *dag, const struct fproof_id *target,
+    size_t completed_steps, const uint8_t final_root[FPROOF_HASH],
+    const uint8_t sk[FPROOF_SK], const uint8_t pk[FPROOF_PK],
+    uint8_t *sig, size_t sig_cap, size_t *written)
+{
+    const struct factory_span inputs[5] = {
+        {dag, sizeof *dag}, {target, sizeof *target}, {final_root, FPROOF_HASH},
+        {sk, FPROOF_SK}, {pk, FPROOF_PK}
+    };
+    if (!written || factory_seal_alias(inputs, sig, sig_cap, written)) return false;
+    *written = 0;
+    uint8_t payload[130];
+    size_t len;
+    if (!sig || sig_cap < FPROOF_SIG || !sk || !pk ||
+        !factory_payload(dag, target, completed_steps, final_root, payload, &len)) return false;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.factory.dag.proof.v1", payload, len, sk, FPROOF_SK, sig, sig_cap, written);
+    ok = ok && zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.factory.dag.proof.v1", payload, len, pk, FPROOF_PK, sig, *written);
+    if (!ok) {
+        memory_cleanse(sig, FPROOF_SIG);
+        *written = 0;
+    }
+    return ok;
+}
+
+bool factory_dag_verify(const struct factory_dag *dag, const struct fproof_id *target,
+    size_t completed_steps, const uint8_t final_root[FPROOF_HASH],
+    const uint8_t pk[FPROOF_PK], const uint8_t *sig, size_t sig_len)
+{
+    uint8_t payload[130];
+    size_t len;
+    if (!pk || !sig || !factory_payload(dag, target, completed_steps,
+                                      final_root, payload, &len)) return false;
+    return zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+        "z23.factory.dag.proof.v1", payload, len, pk, FPROOF_PK, sig, sig_len);
 }
