@@ -2117,6 +2117,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     { extern int test_seal_rewind(void); *failures += test_seal_rewind(); }
     { extern int test_appb_bundle(void);
       *failures += test_appb_bundle(); }
+    { extern int test_package_release_pq(void); *failures += test_package_release_pq(); }
     { extern int test_vcs_core(void); *failures += test_vcs_core(); }
     { extern int test_vcs_release(void); *failures += test_vcs_release(); }
     { extern int test_vcs_accept(void); *failures += test_vcs_accept(); }
