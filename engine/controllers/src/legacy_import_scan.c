@@ -11,6 +11,7 @@
 #include "util/safe_alloc.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,26 +21,30 @@
 static const uint8_t ZCL_MAGIC[4] = {0x24, 0xe9, 0x27, 0x64};
 #define SAPLING_ACTIVATION_HEIGHT 476969
 
+/* Height pushed at the start of a coinbase scriptSig: a little-endian,
+ * sign-magnitude number of sig[0] bytes. Returns -1 when sig holds no such
+ * push. The arithmetic is unsigned: the top byte may set bit 63. */
+static int bip34_height(const uint8_t *sig, size_t len)
+{
+    if (len < 1) return -1; // raw-return-ok:bin-parser-bounds
+    uint8_t nbytes = sig[0];
+    if (nbytes == 0x00) return 0;
+    if (nbytes >= 0x51 && nbytes <= 0x60) return nbytes - 0x50;
+    if (nbytes > 8 || (size_t)nbytes + 1 > len) return -1; // raw-return-ok:bin-parser-bounds
+
+    uint64_t h = 0;
+    for (uint8_t i = 0; i < nbytes; i++)
+        h |= (uint64_t)sig[1 + i] << (8 * i);
+    if (sig[nbytes] & 0x80)
+        h = -(h & ~(UINT64_C(0x80) << (8 * (nbytes - 1))));
+    return (int)h;
+}
+
 static int extract_bip34_height(const struct transaction *coinbase)
 {
     if (coinbase->num_vin == 0) return -1; // raw-return-ok:bin-parser-empty-vin
-    const uint8_t *sig = coinbase->vin[0].script_sig.data;
-    size_t sig_len = coinbase->vin[0].script_sig.size;
-    if (sig_len < 1) return -1; // raw-return-ok:bin-parser-bounds
-
-    uint8_t nbytes = sig[0];
-
-    if (nbytes == 0x00) return 0;
-    if (nbytes >= 0x51 && nbytes <= 0x60)
-        return nbytes - 0x50;
-
-    if (nbytes > 8 || (size_t)nbytes + 1 > sig_len) return -1; // raw-return-ok:bin-parser-bounds
-    int64_t h = 0;
-    for (uint8_t i = 0; i < nbytes; i++)
-        h |= (int64_t)sig[1 + i] << (8 * i);
-    if (sig[nbytes] & 0x80)
-        h = -(h & ~((int64_t)0x80 << (8 * (nbytes - 1))));
-    return (int)h;
+    return bip34_height(coinbase->vin[0].script_sig.data,
+                        coinbase->vin[0].script_sig.size);
 }
 
 static bool scan_file_raw(const uint8_t *data, size_t size,
@@ -151,6 +156,44 @@ static int read_compact_size_raw(const uint8_t *d, size_t avail, uint64_t *out)
     return 0;
 }
 
+/* Advances *pos by n bytes while n fit before len; otherwise leaves *pos
+ * unchanged. Returns -1 on truncated input, 0 on success. */
+static int scan_advance(size_t *pos, size_t len, uint64_t n)
+{
+    if (*pos > len || n > len - *pos) return -1; // raw-return-ok:bin-parser-bounds
+    *pos += (size_t)n;
+    return 0;
+}
+
+/* Skips count elements of elem_size bytes: the count is divided into the
+ * bytes left before len, never multiplied into a size that wraps.
+ * Returns -1 on truncated input, 0 on success. */
+static int scan_skip_elements(size_t *pos, size_t len, uint64_t count,
+                              size_t elem_size)
+{
+    if (*pos > len || count > (len - *pos) / elem_size)
+        return -1; // raw-return-ok:bin-parser-bounds
+    *pos += (size_t)count * elem_size;
+    return 0;
+}
+
+/* Skips lead bytes, then one CompactSize-prefixed script and tail bytes after
+ * it. The caller keeps *pos within bsize, so the subtractions cannot wrap.
+ * Returns -1 on malformed data, 0 on success. */
+static int skip_script_raw(const uint8_t *bdata, size_t bsize, size_t *pos,
+                           size_t lead, size_t tail)
+{
+    size_t left = bsize - *pos;
+    if (left < lead + tail + 1) return -1; // raw-return-ok:bin-parser-bounds
+    left -= lead + tail;
+    uint64_t script_len;
+    int n = read_compact_size_raw(bdata + *pos + lead, left, &script_len);
+    if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
+    if (script_len > left - (size_t)n) return -1; // raw-return-ok:bin-parser-bounds
+    *pos += lead + (size_t)n + (size_t)script_len + tail;
+    return 0;
+}
+
 /* Skips the block solution and leaves *pos at the first transaction.
  * Returns -1 on malformed data, 0 on success. */
 static int locate_block_tx_list_raw(const uint8_t *bdata, size_t bsize,
@@ -191,7 +234,7 @@ static int locate_coinbase_scriptsig_raw(const uint8_t *bdata, size_t bsize,
     n = read_compact_size_raw(bdata + *pos, bsize - *pos, script_len);
     if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
     *pos += (size_t)n;
-    if (*pos + *script_len > bsize || *script_len == 0) return -1; // raw-return-ok:bin-parser-bounds
+    if (*script_len == 0 || *script_len > bsize - *pos) return -1; // raw-return-ok:bin-parser-bounds
     return 0;
 }
 
@@ -203,18 +246,7 @@ static int extract_height_raw(const uint8_t *bdata, size_t bsize)
     uint64_t script_len;
     if (locate_coinbase_scriptsig_raw(bdata, bsize, &pos, &script_len) != 0)
         return -1; // raw-return-ok:bin-parser-propagate-malformed
-
-    const uint8_t *sig = bdata + pos;
-    uint8_t nbytes = sig[0];
-    if (nbytes == 0x00) return 0;
-    if (nbytes >= 0x51 && nbytes <= 0x60) return nbytes - 0x50;
-    if (nbytes > 8 || (size_t)nbytes + 1 > script_len) return -1; // raw-return-ok:bin-parser-bounds
-    int64_t h = 0;
-    for (uint8_t i = 0; i < nbytes; i++)
-        h |= (int64_t)sig[1 + i] << (8 * i);
-    if (sig[nbytes] & 0x80)
-        h = -(h & ~((int64_t)0x80 << (8 * (nbytes - 1))));
-    return (int)h;
+    return bip34_height(bdata + pos, (size_t)script_len);
 }
 
 /* Reads a transaction version header, tracking the overwinter flag and
@@ -242,17 +274,14 @@ static int parse_tx_header_raw(const uint8_t *bdata, size_t bsize, size_t *pos,
  * Returns -1 on malformed data, 0 on success. */
 static int skip_tx_vin_vout_raw(const uint8_t *bdata, size_t bsize, size_t *pos)
 {
+    if (*pos > bsize) return -1; // raw-return-ok:bin-parser-bounds
     uint64_t vin_count;
     int n = read_compact_size_raw(bdata + *pos, bsize - *pos, &vin_count);
     if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
     *pos += (size_t)n;
     for (uint64_t vi = 0; vi < vin_count; vi++) {
-        *pos += 36;
-        if (*pos >= bsize) return -1; // raw-return-ok:bin-parser-bounds
-        uint64_t script_len;
-        n = read_compact_size_raw(bdata + *pos, bsize - *pos, &script_len);
-        if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
-        *pos += (size_t)n + (size_t)script_len + 4;
+        if (skip_script_raw(bdata, bsize, pos, 36, 4) != 0)
+            return -1; // raw-return-ok:bin-parser-propagate-malformed
     }
 
     if (*pos >= bsize) return -1; // raw-return-ok:bin-parser-bounds
@@ -261,12 +290,8 @@ static int skip_tx_vin_vout_raw(const uint8_t *bdata, size_t bsize, size_t *pos)
     if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
     *pos += (size_t)n;
     for (uint64_t vo = 0; vo < vout_count; vo++) {
-        *pos += 8;
-        if (*pos >= bsize) return -1; // raw-return-ok:bin-parser-bounds
-        uint64_t script_len;
-        n = read_compact_size_raw(bdata + *pos, bsize - *pos, &script_len);
-        if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
-        *pos += (size_t)n + (size_t)script_len;
+        if (skip_script_raw(bdata, bsize, pos, 8, 0) != 0)
+            return -1; // raw-return-ok:bin-parser-propagate-malformed
     }
     return 0;
 }
@@ -298,7 +323,8 @@ static int scan_sapling_bundle_raw(const uint8_t *bdata, size_t bsize,
     int n = read_compact_size_raw(bdata + *pos, bsize - *pos, &num_spend);
     if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
     *pos += (size_t)n;
-    *pos += (size_t)num_spend * 384;
+    if (scan_skip_elements(pos, bsize, num_spend, 384) != 0)
+        return -1; // raw-return-ok:bin-parser-bounds
 
     if (*pos >= bsize) return -1; // raw-return-ok:bin-parser-bounds
     uint64_t num_output;
@@ -306,7 +332,6 @@ static int scan_sapling_bundle_raw(const uint8_t *bdata, size_t bsize,
     if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
     *pos += (size_t)n;
     if (num_output > 0) return 1;
-    *pos += (size_t)num_output * 948;
     return 0;
 }
 
@@ -322,12 +347,12 @@ static int skip_joinsplit_section_raw(const uint8_t *bdata, size_t bsize,
     int n = read_compact_size_raw(bdata + *pos, bsize - *pos, &num_js);
     if (n == 0) return -1; // raw-return-ok:bin-parser-bounds
     *pos += (size_t)n;
-    if (num_js > 0) {
-        size_t js_size = (overwintered && vg_id == 0x892F2085) ?
-                          1698 : 1802;
-        *pos += (size_t)num_js * js_size;
-        *pos += 32 + 64;
-    }
+    if (num_js == 0) return 0;
+    size_t js_size = (overwintered && vg_id == 0x892F2085) ?
+                      1698 : 1802;
+    if (scan_skip_elements(pos, bsize, num_js, js_size) != 0 ||
+        scan_advance(pos, bsize, 32 + 64) != 0)
+        return -1; // raw-return-ok:bin-parser-bounds
     return 0;
 }
 
@@ -366,7 +391,8 @@ static bool block_has_shielded_raw(const uint8_t *bdata, size_t bsize)
     size_t pos = 140;
     uint64_t sol_size;
     int n = read_compact_size_raw(bdata + pos, bsize - pos, &sol_size);
-    if (n == 0) return false;
+    if (n == 0 || sol_size >= bsize - pos - (size_t)n)
+        return false; // raw-return-ok:bin-parser-bounds
     pos += (size_t)n + (size_t)sol_size;
 
     if (pos >= bsize) return false;
@@ -408,22 +434,31 @@ static int open_mapped_block_file(const char *datadir, int file_num,
     return fd;
 }
 
-/* Doubles the filter hit buffer. Returns -1 (cap restored) on OOM,
- * 0 on success. */
+/* Twice cap, or 0 when cap elements of elem_size bytes can no longer double
+ * inside an int and a size_t byte count. */
+static int doubled_cap(int cap, size_t elem_size)
+{
+    if (cap > INT_MAX / 2 || (size_t)cap > SIZE_MAX / 2 / elem_size)
+        return 0;
+    return cap * 2;
+}
+
+/* Doubles the filter hit buffer. Returns -1 with ctx untouched when the
+ * buffer cannot grow (capacity limit or OOM), 0 on success. */
 static int grow_filter_hits(struct legacy_import_filter_file_ctx *ctx)
 {
-    ctx->hit_cap *= 2;
+    int cap = doubled_cap(ctx->hit_cap, sizeof(*ctx->hits));
+    if (cap == 0)
+        LOG_ERR("legacy_import", "filter hit buffer cannot grow past cap %d; skipping hit",
+                ctx->hit_cap);
     struct legacy_import_block_pos *tmp = zcl_realloc(ctx->hits,
-        (size_t)ctx->hit_cap * sizeof(struct legacy_import_block_pos),
+        (size_t)cap * sizeof(struct legacy_import_block_pos),
         "legacy scan hits grow");
-    if (!tmp) {
-        /* OOM: keep the old buffer (zcl_realloc leaves it intact),
-         * restore the cap to match it, skip this hit and keep scanning. */
-        ctx->hit_cap /= 2;
+    if (!tmp)
         LOG_ERR("legacy_import", "filter hit buffer grow failed at cap %d; skipping hit",
                 ctx->hit_cap);
-    }
     ctx->hits = tmp;
+    ctx->hit_cap = cap;
     return 0;
 }
 
@@ -510,17 +545,21 @@ static void store_notes_matching_txid(struct legacy_import_decrypt_file_ctx *c,
         if (memcmp(note->txid.data, txid->data, 32) != 0)
             continue;
         if (c->result_count >= c->result_cap) {
-            c->result_cap *= 2;
+            int cap = doubled_cap(c->result_cap, sizeof(*c->results));
+            if (cap == 0) {
+                LOG_ERROR("legacy_import", "sapling decrypt results cannot grow past cap %d; skipping note",
+                          c->result_cap);
+                continue;
+            }
             /* Allocate, copy, cleanse the old buffer, free it: realloc
              * would leave the old copy of every memo unwiped. */
             struct db_sapling_note *tmp = zcl_malloc(
-                (size_t)c->result_cap * sizeof(struct db_sapling_note),
+                (size_t)cap * sizeof(struct db_sapling_note),
                 "sapling decrypt results grow");
             if (!tmp) {
                 /* OOM: keep the old buffer and skip appending this
                  * note rather than NULL-deref. Partial results
                  * are tolerated by the caller. */
-                c->result_cap /= 2;
                 continue;
             }
             memcpy(tmp, c->results,
@@ -528,6 +567,7 @@ static void store_notes_matching_txid(struct legacy_import_decrypt_file_ctx *c,
             memory_cleanse(c->results, (size_t)c->result_count * sizeof(*tmp));
             free(c->results);
             c->results = tmp;
+            c->result_cap = cap;
         }
         struct db_sapling_note *dn = &c->results[c->result_count++];
         memset(dn, 0, sizeof(*dn));
