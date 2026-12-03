@@ -204,6 +204,34 @@ static bool fj_remote_refused(struct zcl_command_reply *reply,
     return true;
 }
 
+/* Peer replies may contain a local-only placeholder; retain the caller routing. */
+static bool fj_peer_data(struct json_value *out, const struct json_value *data,
+                         const char *peer, const char *slot)
+{
+    json_set_object(out);
+    for (size_t i = 0; i < data->num_children; ++i) {
+        const char *key = data->keys[i];
+        if (!strcmp(key, "next") || !strcmp(key, "next_unavailable") || !strcmp(key, "peer") || !strcmp(key, "peer_binary")) continue;
+        if (!json_push_kv(out, key, &data->children[i])) return false;
+    }
+    return json_push_kv_str(out, "peer", peer) && json_push_kv_str(out, "peer_binary", slot);
+}
+
+static bool fj_peer_followup(struct zcl_command_reply *reply, const char *op,
+                             const char *peer, const char *slot)
+{
+    const char *state = fj_str(&reply->data, "state");
+    if (strcmp(op, "start") && strcmp(state, "running")) return true;
+    char input[512];
+    int n = snprintf(input, sizeof input,
+        "{\"operation\":\"wait\",\"peer\":\"%s\",\"peer_binary\":\"%s\",\"job_id\":\"%s\"}",
+        peer, slot, fj_str(&reply->data, "job_id"));
+    if (n > 0 && (size_t)n < sizeof input &&
+        zcl_command_reply_add_next(reply, "dev.fleet.job", input, "wait for this peer job")) return true;
+    return json_push_kv_str(&reply->data, "next_unavailable",
+                            "Use peer, peer_binary and job_id to wait; the typed follow-up exceeded its limit.");
+}
+
 static void fj_remote(struct zcl_command_reply *reply, const char *peer,
                       const char *slot, const char *op, const char *cwd,
                       const char *head, const char *task, const char *group,
@@ -243,7 +271,8 @@ static void fj_remote(struct zcl_command_reply *reply, const char *peer,
     bool ok = parsed && rc == 0 && fj_remote_valid(&root, op, head, id);
     if (ok) {
         json_free(&reply->data);
-        ok = json_copy_checked(&reply->data, json_get(&root, "data"));
+        ok = fj_peer_data(&reply->data, json_get(&root, "data"), peer, slot) &&
+             fj_peer_followup(reply, op, peer, slot);
     }
     if (!ok)
         zcl_command_reply_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_FAILED,
