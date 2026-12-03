@@ -8,6 +8,7 @@ ZCL_WINDOWS_ACCEPTANCE_PTHREAD_LIB := -l:libwinpthread.a
 
 ZCL_WINDOWS_ACCEPTANCE_TESTS := \
 	agent_lanes \
+	appb_bundle \
 	fleet_bundle \
 	block_swarm_scale \
 	boot_auto_install_bundle_refusal \
@@ -677,6 +678,35 @@ ZCL_WINDOWS_ACCEPTANCE_package_lifecycle_store_refusal_FLAGS := \
 	-fno-asynchronous-unwind-tables
 ZCL_WINDOWS_ACCEPTANCE_package_lifecycle_store_refusal_LIBS := \
 	-Wl,--gc-sections
+ZCL_WINDOWS_ACCEPTANCE_appb_bundle_SOURCES := \
+	tests/harness/src/test_appb_bundle.c \
+	contexts/commons/modules/vcs/src/app_bundle_pq.c \
+	contexts/commons/modules/vcs/src/package_manifest.c \
+	platform/modules/codec/src/cursor.c \
+	platform/modules/base/src/cleanse.c \
+	platform/modules/base/src/safe_alloc.c \
+	platform/modules/base/src/log_level.c \
+	platform/modules/sha3/src/sha3.c \
+	platform/modules/slhdsa/src/fors.c \
+	platform/modules/slhdsa/src/hash.c \
+	platform/modules/slhdsa/src/params.c \
+	platform/modules/slhdsa/src/slhdsa.c \
+	platform/modules/slhdsa/src/tree.c \
+	platform/modules/slhdsa/src/wots.c
+ZCL_WINDOWS_ACCEPTANCE_appb_bundle_FLAGS := \
+	-Dtest_appb_bundle=main -ffunction-sections -fdata-sections
+ZCL_WINDOWS_ACCEPTANCE_appb_bundle_LIBDEPS := \
+	contexts/commons/modules/vcs/include/vcs/app_bundle_pq.h \
+	contexts/commons/modules/vcs/include/vcs/package_manifest.h \
+	platform/modules/base/include/base/cleanse.h \
+	platform/modules/base/include/base/hex.h \
+	platform/modules/base/include/base/serialize_le.h \
+	platform/modules/codec/include/codec/cursor.h \
+	platform/modules/sha3/include/sha3/sha3.h \
+	platform/modules/slhdsa/include/slhdsa/slhdsa.h \
+	platform/modules/slhdsa/src/slhdsa_internal.h
+ZCL_WINDOWS_ACCEPTANCE_appb_bundle_LIBS := -Wl,--gc-sections
+
 ZCL_WINDOWS_ACCEPTANCE_package_prepare_SOURCES := \
 	platform/modules/platform/tests/package_prepare_windows_acceptance.c \
 	contexts/commons/modules/vcs/src/package_prepare.c \

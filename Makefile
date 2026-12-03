@@ -4108,10 +4108,13 @@ TEST_LINT_SELECTION_SRCS = $(if $(ZCL_HOST_WINDOWS),,$(LINTC_PREMISE_CORE_SRCS) 
 # an empty TU, but on a Windows host every one defines main and cannot join
 # the test_parallel_fast monolith — they build and run as individual
 # binaries via windows-acceptance.
+# appb_bundle also supplies a registered harness group. Its acceptance row
+# selects the same function as main with -Dtest_appb_bundle=main.
 ZCL_WINDOWS_ACCEPTANCE_MONOLITH_EXCLUDES = $(if $(ZCL_HOST_WINDOWS),\
+	$(filter-out tests/harness/src/test_appb_bundle.c,\
 	$(filter tests/harness/src/%,\
 	$(foreach t,$(ZCL_WINDOWS_ACCEPTANCE_TESTS),\
-	$(ZCL_WINDOWS_ACCEPTANCE_$(t)_SOURCES))),)
+	$(ZCL_WINDOWS_ACCEPTANCE_$(t)_SOURCES)))),)
 TEST_SRCS_NO_MAIN = $(filter-out tests/harness/src/test.c tests/harness/src/test_parallel.c \
 	$(ZCL_WINDOWS_ACCEPTANCE_MONOLITH_EXCLUDES), $(TEST_SRCS)) \
 	$(TEST_DEV_EXECUTOR_SRCS) $(TEST_LINT_SELECTION_SRCS)
