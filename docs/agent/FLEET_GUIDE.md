@@ -318,3 +318,19 @@ operations.
 
 <!-- claim: symbol-present zcl_native_handle_dev_fleet_job tools/command/native_dev_fleet_job.c -->
 <!-- claim: symbol-present dev.fleet.job engine/composition/commands/dev.def -->
+
+### Follow a landing on its queue host
+
+Use the sequence from `dev land submit` and the SSH alias for the host that
+owns the land queue. The command reads that peer's native status once.
+
+```sh
+z23-dev dev fleet landing --peer=builder --seq=42
+```
+
+Use `--json` for structured output. If the remote binary is outside the
+peer's command path, pass its absolute path with `--peer_binary`. A train
+member can have a published tip while its individual receipt is pending.
+The terminal outcome records what the queue published at that time.
+
+<!-- claim: symbol-present zcl_native_handle_dev_fleet_landing tools/command/native_dev_fleet_landing.c -->

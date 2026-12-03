@@ -3421,6 +3421,19 @@ ZCL_COMMAND_DEV_COMMAND(
     "agent mail probing is a development-lane measurement surface",
     "z23-dev dev agent mail probe")
 
+ZCL_COMMAND_DEV_READ(
+    "dev.fleet.landing", "dev.fleet", "", "Follow a landing on its queue host",
+    "Reads the selected native land sequence on an authorized SSH peer in one bounded call. "
+    "Returns the peer's observation and a human screen. A train head and a member can finish at "
+    "different times. A recorded pushed tip identifies the receiver's publication at that time.",
+    8192, "fleet,land,peer,sequence,status,receipt", "zcl.dev_fleet_landing_input.v1",
+    "zcl.dev_fleet_landing.v1", "peer,seq,peer_binary,json", "peer,seq",
+    "z23-dev dev fleet landing --peer=builder --seq=42",
+    ZCL_COMMAND_SCOPE_LOCAL, ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FOREGROUND,
+    ZCL_COMMAND_COST_LOW, ZCL_COMMAND_LANE_LOCAL,
+    ZCL_COMMAND_CAP_DEV_STATE_READ | ZCL_COMMAND_CAP_PROCESS_EXEC, ZCL_COMMAND_TRAIT_DEV_ONLY,
+    zcl_native_handle_dev_fleet_landing, "peer queue reads require the dev binary", "z23-dev dev fleet landing")
+
 /* Typed fleet jobs use SSH machine authorization and local job admission. */
 ZCL_COMMAND_DEV_COMMAND(
     "dev.fleet.job", "dev.fleet", "",

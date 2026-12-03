@@ -2427,6 +2427,24 @@ static void render_app_tx_types(struct buf *b,
         emit_more_footer(b, n - rows);
 }
 
+static void render_fleet_landing(struct buf *b, const struct zcl_cli_render_env *env,
+                                 const struct json_value *root)
+{
+    (void)env;
+    if (!json_get_bool(json_get(root, "ok")) ||
+        strcmp(json_get_str(json_get(root, "data_schema")), "zcl.dev_fleet_landing.v1"))
+        return;
+    const char *screen = json_get_str(json_get(json_get(root, "data"), "screen"));
+    if (!screen || !*screen) return;
+    for (const unsigned char *p = (const unsigned char *)screen; *p; ++p) {
+        if ((*p < 0x20 && *p != '\n') || *p == 0x7f ||
+            (*p == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f)) return;
+    }
+    size_t n = strlen(screen);
+    buf_putn(b, screen, n);
+    if (screen[n - 1] != '\n') buf_putc(b, '\n');
+}
+
 /* Recipe renderers for ok=true envelopes, keyed by command path. */
 typedef void (*recipe_fn)(struct buf *, const struct zcl_cli_render_env *,
                           const struct json_value *);
@@ -2434,6 +2452,7 @@ static const struct {
     const char *command_path;
     recipe_fn render;
 } recipe_table[] = {
+    { "dev.fleet.landing", render_fleet_landing },
     { "zcode.node.join", render_zcode_join },
     { "join", render_zcode_join },
     { "zcode.package.offered", render_zcode_offered },

@@ -627,6 +627,36 @@ static int test_result_dispatch_precedence(void)
     return failures;
 }
 
+static int test_fleet_landing_screen(void)
+{
+    int failures = 0;
+    TEST("landing renders its complete screen only for a human") {
+        const char *doc = "{\"schema\":\"zcl.result.v1\",\"ok\":true,"
+            "\"data_schema\":\"zcl.dev_fleet_landing.v1\","
+            "\"data\":{\"screen\":\"Landing #42 on r1\\nIn progress\"}}";
+        const char *path = "dev.fleet.landing";
+        const char *want = "Landing #42 on r1\nIn progress\n";
+        char out[128];
+        struct zcl_cli_render_env e = cr_env(80, true);
+        ASSERT_EQ(zcl_cli_render_doc(doc, strlen(doc), path, &e, out, sizeof(out)), strlen(want));
+        ASSERT(strcmp(out, want) == 0);
+        ASSERT_EQ(zcl_cli_render_doc(doc, strlen(doc), path, &e, out, strlen(want)), 0);
+        ASSERT_EQ(zcl_cli_render_doc(doc, strlen(doc), "dev.land.status", &e, out, sizeof(out)), 0);
+        const char *bad[] = {
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":\"other\",\"data\":{\"screen\":\"x\"}}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":\"zcl.dev_fleet_landing.v1\",\"data\":{}}",
+            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":\"zcl.dev_fleet_landing.v1\","
+            "\"data\":{\"screen\":\"before\\u001b[2Jafter\"}}"
+        };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
+            ASSERT_EQ(zcl_cli_render_doc(bad[i], strlen(bad[i]), path, &e, out, sizeof(out)), 0);
+        e.human = false;
+        ASSERT_EQ(zcl_cli_render_doc(doc, strlen(doc), path, &e, out, sizeof(out)), 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_dispatch_fallback_boundaries(void)
 {
     int failures = 0;
@@ -1936,6 +1966,7 @@ int test_cli_render(void)
     failures += test_error_unknown_command_uses_envelope_query();
     failures += test_error_ansi_and_unknown_schema_fallback();
     failures += test_result_dispatch_precedence();
+    failures += test_fleet_landing_screen();
     failures += test_dispatch_fallback_boundaries();
     failures += test_data_tree_render();
     failures += test_guide_tree_render();

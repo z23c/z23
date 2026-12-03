@@ -444,6 +444,7 @@ void zcl_native_handle_dev_agent_receive(const struct zcl_command_request *, str
 void zcl_native_handle_dev_agent_mail(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_agent_mail_wait(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_agent_mail_probe(const struct zcl_command_request *, struct zcl_command_reply *);
+void zcl_native_handle_dev_fleet_landing(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_fleet_job(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_android_plan(const struct zcl_command_request *, struct zcl_command_reply *);
 void zcl_native_handle_dev_android_prepare(const struct zcl_command_request *, struct zcl_command_reply *);
