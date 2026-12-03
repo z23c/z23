@@ -524,8 +524,16 @@ _test_next:;
 
 static int g_fsx_rpc_calls;
 static bool g_fsx_rpc_down;
+static bool g_fsx_offers_down;
+static bool g_fsx_open_down;
 static char g_fsx_rpc_params[4][160];
 static char g_fsx_ids[4][65];
+
+static bool fsx_query_down(bool open, bool offers)
+{
+    return (open && g_fsx_open_down) ||
+           (offers && g_fsx_offers_down);
+}
 
 static char *fsx_node_hook(const char *method, const char *params)
 {
@@ -538,6 +546,8 @@ static char *fsx_node_hook(const char *method, const char *params)
                        params ? params : "");
     g_fsx_rpc_calls++;
     if (g_fsx_rpc_down || !method || strcmp(method, "fleet_board") != 0)
+        return NULL;
+    if (fsx_query_down(open, offers))
         return NULL;
     if (offers)
         (void)snprintf(body, sizeof(body),
@@ -556,12 +566,13 @@ static char *fsx_node_hook(const char *method, const char *params)
             g_fsx_ids[1], now - 3600);
     else
         (void)snprintf(body, sizeof(body),
-            "{\"ok\":true,\"has_more\":true,\"posts\":["
+            "{\"ok\":true,\"has_more\":%s,\"posts\":["
             "{\"id\":\"%s\",\"created_at\":%lld,\"host\":\"hostB\","
             "\"agent\":\"w1\",\"kind\":\"note\",\"text\":\"fresh\"},"
             "{\"id\":\"%s\",\"created_at\":%lld,\"host\":\"hostA\","
             "\"agent\":\"a1\",\"kind\":\"need\",\"text\":\"need the lane\"}"
             "]}",
+            g_fsx_offers_down ? "false" : "true",
             g_fsx_ids[0], now - 60, g_fsx_ids[1], now - 3600);
     return strdup(body);
 }
@@ -660,9 +671,201 @@ _test_next:;
     return failures;
 }
 
+/* Always remove the hook and failure flags before an assertion can jump. */
+static bool fsx_partial_run(struct fsx_call *c, bool offers_down,
+                             const char *cwd)
+{
+    bool ran;
+
+    for (int i = 0; i < 4; i++)
+        (void)snprintf(g_fsx_ids[i], sizeof(g_fsx_ids[i]), "%064d", i + 1);
+    (void)json_push_kv_bool(&c->input, "include_units", false);
+    if (cwd)
+        (void)json_push_kv_str(&c->input, "cwd", cwd);
+    g_fsx_rpc_calls = 0;
+    g_fsx_rpc_down = false;
+    g_fsx_offers_down = offers_down;
+    g_fsx_open_down = !offers_down;
+    node_rpc_client_set_test_hook(fsx_node_hook);
+    ran = fsx_run(c);
+    node_rpc_client_set_test_hook(NULL);
+    g_fsx_offers_down = false;
+    g_fsx_open_down = false;
+    return ran;
+}
+
+/* One clean checkout, current with origin/main, with no linked worktrees.
+ * This makes the next-action fallback reachable without changing the
+ * existing dirty/ahead fixture or the process working directory. */
+static bool fsx_quiet_repo(char *dir, size_t cap)
+{
+    const char *init[] = {"-c", "init.defaultBranch=main",
+                          "init", "-q", NULL};
+    const char *origin[] = {"update-ref", "refs/remotes/origin/main",
+                            "HEAD", NULL};
+
+    test_make_tmpdir(dir, cap, "dev_fleet_start", "open_down");
+    return fsx_git(dir, init) &&
+           fsx_write(dir, "a.c", "int a(void){return 1;}\n") &&
+           fsx_commit(dir, "quiet base") &&
+           fsx_git(dir, origin);
+}
+
+static int fsx_case_native_partial(void)
+{
+    int failures = 0;
+    struct fsx_call c;
+    bool ran;
+
+    fsx_begin(&c);
+    ran = fsx_partial_run(&c, true, NULL);
+
+    TEST("start: failed offers preserve open work and report partial coverage") {
+        ASSERT(ran);
+        ASSERT(fsx_ok(&c));
+        ASSERT_EQ(g_fsx_rpc_calls, 3);
+        ASSERT(strstr(g_fsx_rpc_params[0], "\"limit\":20") != NULL);
+        ASSERT(strstr(g_fsx_rpc_params[1], "\"open\":true") != NULL);
+        ASSERT(strstr(g_fsx_rpc_params[2], "\"kind\":\"offer\"") != NULL);
+
+        ASSERT_STR_EQ(fsx_sec_str(&c, "board", "state"), "observed");
+        ASSERT_STR_EQ(fsx_sec_str(&c, "board", "coverage"), "partial");
+        ASSERT(fsx_sec_bool(&c, "board", "recent_ok"));
+        ASSERT(fsx_sec_bool(&c, "board", "open_ok"));
+
+        const struct json_value *board_sec = fsx_sec(&c, "board");
+        ASSERT(board_sec != NULL);
+        const struct json_value *offers_ok = json_get(board_sec, "offers_ok");
+        ASSERT(offers_ok != NULL);
+        ASSERT_EQ(offers_ok->type, JSON_BOOL);
+        ASSERT(!json_get_bool(offers_ok));
+
+        ASSERT(strstr(fsx_sec_str(&c, "board", "reason"),
+                      "source_unavailable") != NULL);
+        ASSERT_EQ(fsx_sec_int(&c, "board", "unanswered"), 1);
+        ASSERT_EQ(fsx_sec_int(&c, "board", "total"), 1);
+
+        const struct json_value *rows = fsx_rows(&c, "board");
+        ASSERT(rows != NULL);
+        ASSERT_EQ((long long)rows->num_children, 1);
+        ASSERT_STR_EQ(fsx_row_str(rows, 0, "id"), g_fsx_ids[1]);
+        ASSERT_STR_EQ(fsx_row_str(rows, 0, "text"), "need the lane");
+
+        ASSERT(fsx_sec_int(&c, "board", "newest_age_s") >= 55);
+        ASSERT(fsx_sec_int(&c, "board", "newest_age_s") < 600);
+        ASSERT_STR_EQ(fsx_sec_str(&c, "hosts", "state"), "observed");
+        ASSERT_STR_EQ(fsx_sec_str(&c, "hosts", "coverage"), "partial");
+        /* Recent has_more is false and both host rows fit. The failed
+         * offers read must therefore cause this truncation flag. */
+        ASSERT_EQ(fsx_sec_int(&c, "hosts", "count"), 2);
+        ASSERT_EQ(fsx_sec_int(&c, "hosts", "total"), 2);
+        ASSERT(fsx_sec_bool(&c, "hosts", "truncated"));
+
+        const struct json_value *hosts = fsx_rows(&c, "hosts");
+        ASSERT(hosts != NULL);
+        ASSERT_EQ((long long)hosts->num_children, 2);
+        bool saw_a = false, saw_b = false;
+        for (size_t i = 0; i < json_size(hosts); i++) {
+            if (!strcmp(fsx_row_str(hosts, i, "host"), "hostA"))
+                saw_a = true;
+            if (!strcmp(fsx_row_str(hosts, i, "host"), "hostB"))
+                saw_b = true;
+        }
+        ASSERT(saw_a);
+        ASSERT(saw_b);
+        PASS();
+    }
+_test_next:;
+    fsx_end(&c);
+    return failures;
+}
+
+static int fsx_case_native_open_down(void)
+{
+    int failures = 0;
+    struct fsx_call c;
+    char quiet[1024];
+
+    fsx_begin(&c);
+
+    TEST("start: failed open read preserves offers and never claims a quiet board") {
+        ASSERT(fsx_quiet_repo(quiet, sizeof(quiet)));
+        ASSERT(fsx_partial_run(&c, false, quiet));
+        ASSERT(fsx_ok(&c));
+        ASSERT_EQ(g_fsx_rpc_calls, 3);
+        ASSERT(strstr(g_fsx_rpc_params[1], "\"open\":true") != NULL);
+        ASSERT(strstr(g_fsx_rpc_params[2], "\"kind\":\"offer\"") != NULL);
+
+        ASSERT_STR_EQ(fsx_sec_str(&c, "board", "state"), "unavailable");
+        ASSERT_STR_EQ(fsx_sec_str(&c, "board", "coverage"), "partial");
+        ASSERT(fsx_sec_bool(&c, "board", "recent_ok"));
+        ASSERT(fsx_sec_bool(&c, "board", "offers_ok"));
+        const struct json_value *board_sec = fsx_sec(&c, "board");
+        ASSERT(board_sec != NULL);
+        const struct json_value *open_ok = json_get(board_sec, "open_ok");
+        ASSERT(open_ok != NULL);
+        ASSERT_EQ(open_ok->type, JSON_BOOL);
+        ASSERT(!json_get_bool(open_ok));
+        ASSERT(strstr(fsx_sec_str(&c, "board", "reason"),
+                      "source_unavailable") != NULL);
+        ASSERT(fsx_sec_bool(&c, "board", "truncated"));
+        const struct json_value *board_rows = fsx_rows(&c, "board");
+        ASSERT(board_rows != NULL);
+        ASSERT_EQ((long long)board_rows->num_children, 0);
+
+        ASSERT(fsx_sec_int(&c, "board", "newest_age_s") >= 55);
+        ASSERT(fsx_sec_int(&c, "board", "newest_age_s") < 600);
+        ASSERT_STR_EQ(fsx_sec_str(&c, "hosts", "state"), "observed");
+        ASSERT_EQ(fsx_sec_int(&c, "hosts", "count"), 3);
+        const struct json_value *hosts = fsx_rows(&c, "hosts");
+        ASSERT(hosts != NULL);
+        ASSERT_EQ((long long)hosts->num_children, 3);
+        size_t hosta = SIZE_MAX, hostc = SIZE_MAX;
+        for (size_t i = 0; i < json_size(hosts); i++) {
+            if (!strcmp(fsx_row_str(hosts, i, "host"), "hostA"))
+                hosta = i;
+            if (!strcmp(fsx_row_str(hosts, i, "host"), "hostC"))
+                hostc = i;
+        }
+        ASSERT(hosta != SIZE_MAX);
+        ASSERT(hostc != SIZE_MAX);
+        ASSERT_STR_EQ(fsx_row_str(hosts, hosta, "offer"), "hostA offers");
+        ASSERT_STR_EQ(fsx_row_str(hosts, hostc, "offer"), "hostC offers");
+
+        /* Prove this reached the fallback, rather than a higher-priority
+         * action masking the misleading quiet-board branch. */
+        ASSERT_EQ(fsx_sec_int(&c, "checkout", "behind"), 0);
+        ASSERT_EQ(fsx_sec_int(&c, "checkout", "ahead"), 0);
+        ASSERT_EQ(fsx_sec_int(&c, "worktrees", "total"), 1);
+        const struct json_value *worktrees = fsx_rows(&c, "worktrees");
+        ASSERT(worktrees != NULL);
+        ASSERT_EQ((long long)worktrees->num_children, 1);
+        ASSERT_EQ(fsx_row_int(worktrees, 0, "dirty"), 0);
+        ASSERT_EQ(fsx_row_int(worktrees, 0, "ahead"), 0);
+
+        const struct json_value *next = fsx_rows(&c, "next");
+        ASSERT(next != NULL);
+        ASSERT_EQ((long long)next->num_children, 1);
+        ASSERT_STR_EQ(fsx_row_str(next, 0, "action"), "retry the board read");
+        ASSERT_STR_EQ(fsx_row_str(next, 0, "reason"),
+                      "open board work is unavailable; unanswered work "
+                      "is unknown");
+        ASSERT_STR_EQ(fsx_row_str(next, 0, "command"), "z23 dev fleet start");
+        ASSERT(strstr(fsx_row_str(next, 0, "reason"), "main is quiet") == NULL);
+        ASSERT(strstr(fsx_row_str(next, 0, "reason"),
+                      "nothing is stale, unanswered") == NULL);
+        PASS();
+    }
+_test_next:;
+    fsx_end(&c);
+    return failures;
+}
+
 static int fsx_case_native_down(void)
 {
     int failures = 0;
+    failures += fsx_case_native_partial();
+    failures += fsx_case_native_open_down();
     TEST("start: with no node the board says source_unavailable, never empty") {
         struct fsx_call c;
         g_fsx_rpc_calls = 0;

@@ -983,6 +983,9 @@ struct fs_start {
     char newest_board_id[96];
     char board_why[128];
     bool board_ok;
+    bool recent_ok;
+    bool open_ok;
+    bool offers_ok;
     bool want_units;
     bool stale;
     long long checkout_behind;
@@ -1465,37 +1468,44 @@ static bool fs_native_load(struct fs_start *st,
     int64_t deadline = platform_time_monotonic_ms() +
                        ZCL_COMMAND_LATENCY_BUDGET_FAST_MS;
     bool more_recent = false, more_offers = false;
-    bool ok = fs_native_list(request, "{\"limit\":20}", deadline, st->board,
-                             &st->board_count, &more_recent, st->board_why,
-                             sizeof(st->board_why)) &&
-              fs_native_list(request, "{\"open\":true,\"limit\":20}", deadline,
-                             st->board + FS_NATIVE_LIMIT, &st->open_count,
-                             &st->open_more, st->board_why,
-                             sizeof(st->board_why)) &&
-              fs_native_list(request, "{\"kind\":\"offer\",\"limit\":20}",
-                             deadline, st->board + 2u * FS_NATIVE_LIMIT,
-                             &st->offer_count, &more_offers, st->board_why,
-                             sizeof(st->board_why));
-    st->hosts_more = more_recent || more_offers;
-    return ok;
+
+    /* Independent segments, one shared deadline. Each failed read clears
+     * only its own count and pagination flag in fs_native_list(). */
+    st->recent_ok =
+        fs_native_list(request, "{\"limit\":20}", deadline, st->board,
+                       &st->board_count, &more_recent, st->board_why,
+                       sizeof(st->board_why));
+    st->open_ok =
+        fs_native_list(request, "{\"open\":true,\"limit\":20}", deadline,
+                       st->board + FS_NATIVE_LIMIT, &st->open_count,
+                       &st->open_more, st->board_why,
+                       sizeof(st->board_why));
+    st->offers_ok =
+        fs_native_list(request, "{\"kind\":\"offer\",\"limit\":20}",
+                       deadline, st->board + 2u * FS_NATIVE_LIMIT,
+                       &st->offer_count, &more_offers, st->board_why,
+                       sizeof(st->board_why));
+
+    st->hosts_more = more_recent || more_offers ||
+                     !st->recent_ok || !st->offers_ok;
+    return st->recent_ok || st->open_ok || st->offers_ok;
 }
 
 static void fs_board_load(struct fs_start *st,
                           const struct zcl_command_request *request)
 {
-    if (st->native)
+    if (st->native) {
         st->board_ok = fs_native_load(st, request);
-    else
+    } else {
         st->board_ok = fs_board_read(st->board_dir, st->board, st->board_cap,
                                      &st->board_count, st->board_why,
                                      sizeof(st->board_why));
-    if (!st->board_ok) {
-        st->board_count = 0;
-        st->open_count = 0;
-        st->offer_count = 0;
-        st->hosts_more = false;
+        st->recent_ok = st->board_ok;
+        st->open_ok = st->board_ok;
+        st->offers_ok = st->board_ok;
+        if (!st->board_ok) st->board_count = 0;
     }
-    if (st->board_ok && st->board_count)
+    if (st->recent_ok && st->board_count)
         (void)snprintf(st->newest_board_id, sizeof(st->newest_board_id),
                        "%s", st->board[st->board_count - 1].id);
 }
@@ -1508,11 +1518,20 @@ static void fs_board_source_fields(const struct fs_start *st,
                                    struct json_value *sec)
 {
     const struct fs_board_row *newest =
-        st->board_ok && st->board_count ? &st->board[st->board_count - 1]
-                                        : NULL;
+        st->board_count ? &st->board[st->board_count - 1] : NULL;
     long long age = newest && newest->at > 0
                         ? (long long)st->ctx.now_wall - newest->at : -1;
+    bool complete = st->recent_ok && st->open_ok && st->offers_ok;
+    const char *coverage = "unavailable";
     char shown_dir[ZCL_FLEET_PATH_MAX];
+
+    if (st->board_ok) coverage = complete ? "complete" : "partial";
+    (void)json_push_kv_str(sec, "coverage", coverage);
+    (void)json_push_kv_bool(sec, "recent_ok", st->recent_ok);
+    (void)json_push_kv_bool(sec, "open_ok", st->open_ok);
+    (void)json_push_kv_bool(sec, "offers_ok", st->offers_ok);
+    if (!complete)
+        (void)json_push_kv_str(sec, "reason", st->board_why);
     (void)json_push_kv_str(sec, "source",
                            st->native ? "native_board" : "legacy_file");
     if (!st->native) {
@@ -1606,10 +1625,9 @@ static void fs_section_hosts(struct fs_start *st)
     host_count = fs_host_collect(st, hosts);
 
     json_init(&head_probe);
-    fs_head(&head_probe, "observed", (long long)host_count,
+    fs_head(&head_probe, "unavailable", (long long)host_count,
             (long long)host_count, false);
     fs_board_source_fields(st, &head_probe);
-    (void)json_push_kv_str(&head_probe, "reason", st->board_why);
     head_len = fs_len(&st->ctx, &head_probe);
     json_free(&head_probe);
 
@@ -1618,11 +1636,10 @@ static void fs_section_hosts(struct fs_start *st)
     emitted = fs_host_rows(st, hosts, host_count, &rows, head_len);
 
     json_init(&sec);
-    fs_head(&sec, st->board_ok ? "observed" : "unavailable",
+    fs_head(&sec, st->recent_ok || st->offers_ok ? "observed" : "unavailable",
             (long long)emitted, (long long)host_count,
             emitted < host_count || st->hosts_more);
     fs_board_source_fields(st, &sec);
-    if (!st->board_ok) (void)json_push_kv_str(&sec, "reason", st->board_why);
     (void)json_push_kv(&sec, "rows", &rows);
     (void)fs_commit(&st->ctx, st->data, "hosts", &sec,
                     (long long)host_count);
@@ -1745,13 +1762,12 @@ static void fs_section_board(struct fs_start *st)
     fs_board_tally_unanswered(st);
 
     json_init(&head_probe);
-    fs_head(&head_probe, "observed", (long long)st->unanswered_total,
+    fs_head(&head_probe, "unavailable", (long long)st->unanswered_total,
             fs_board_total(st), false);
     (void)json_push_kv_int(&head_probe, "unanswered",
                            (long long)st->unanswered_total);
     fs_board_source_fields(st, &head_probe);
     (void)json_push_kv_bool(&head_probe, "more_open", st->open_more);
-    (void)json_push_kv_str(&head_probe, "reason", st->board_why);
     head_len = fs_len(&st->ctx, &head_probe);
     json_free(&head_probe);
 
@@ -1760,14 +1776,13 @@ static void fs_section_board(struct fs_start *st)
     emitted = fs_board_rows(st, &rows, head_len);
 
     json_init(&sec);
-    fs_head(&sec, st->board_ok ? "observed" : "unavailable",
+    fs_head(&sec, st->open_ok ? "observed" : "unavailable",
             (long long)emitted, fs_board_total(st),
-            emitted < st->unanswered_total || st->open_more);
+            emitted < st->unanswered_total || st->open_more || !st->open_ok);
     (void)json_push_kv_int(&sec, "unanswered",
                            (long long)st->unanswered_total);
     fs_board_source_fields(st, &sec);
     (void)json_push_kv_bool(&sec, "more_open", st->open_more);
-    if (!st->board_ok) (void)json_push_kv_str(&sec, "reason", st->board_why);
     (void)json_push_kv(&sec, "rows", &rows);
     (void)fs_commit(&st->ctx, st->data, "board", &sec, fs_board_total(st));
     json_free(&rows);
@@ -1864,13 +1879,21 @@ static void fs_section_next(struct fs_start *st)
                     "no executor unit is running and work is unlanded",
                     command);
     }
-    if (json_size(&rows) == 0)
-        fs_next_row(&rows,
-                    "pick the first open lifecycle lane in "
-                    "docs/node/CANONICAL_LIFECYCLE.md section 7",
-                    "main is quiet: nothing is stale, unanswered, dirty, "
-                    "or ahead",
-                    "z23 dev agent start");
+    if (json_size(&rows) == 0) {
+        if (st->open_ok)
+            fs_next_row(&rows,
+                        "pick the first open lifecycle lane in "
+                        "docs/node/CANONICAL_LIFECYCLE.md section 7",
+                        "main is quiet: nothing is stale, unanswered, dirty, "
+                        "or ahead",
+                        "z23 dev agent start");
+        else
+            fs_next_row(&rows,
+                        "retry the board read",
+                        "open board work is unavailable; unanswered work "
+                        "is unknown",
+                        "z23 dev fleet start");
+    }
 
     json_init(&sec);
     fs_head(&sec, "observed", (long long)json_size(&rows),
