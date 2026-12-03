@@ -1929,6 +1929,45 @@ static bool ysa_webbuy_forms(struct ysa_webbuy *w, const char *root_hex)
     return made;
 }
 
+/* Exercise decoded numeric fields through the public form route. */
+static int ysa_webbuy_probe_numbers(struct ysa_webbuy *w)
+{
+    static const struct { const char *vout; const char *value; } cases[] = {
+        { "", "1000" }, { "-1", "1000" }, { "0", "-100" },
+        { "%2B0", "1000" }, { "%200", "1000" },
+        { "0", "%2B1000" }, { "0", "%201000" },
+        { "4294967296", "1000" }, { "0", "9223372036854775808" },
+        { "0%20", "1000" }, { "0", "1000%20" },
+        { "0x0", "1000" }, { "0", "1000x" }, { "0", "0" },
+        { "0", "" }, { "0", "18446744073709551616" }
+    };
+    int failures = 0;
+    const char *input = strstr(w->base_form, "&in1=") + 5;
+    const char *vout = strchr(input, ':') + 1;
+    const char *value = strchr(vout, ':') + 1;
+    const char *script = strchr(value, ':');
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char form[1400];
+        int len = snprintf(form, sizeof(form), "%.*s%s:%s%s",
+                           (int)(vout - w->base_form), w->base_form,
+                           cases[i].vout, cases[i].value, script);
+        memset(w->resp, 0, sizeof(w->resp));
+        size_t n = yardsale_site_handle_request(
+            "POST", "/yardsale/buy", (const uint8_t *)form,
+            strlen(form), w->resp, sizeof(w->resp) - 1);
+        printf("  webbuy numeric case vout='%s' value='%s'\n",
+               cases[i].vout, cases[i].value);
+        YSA_CHECK("webbuy: malformed input numbers refuse before planning",
+                  len > 0 && (size_t)len < sizeof(form) && n > 0 &&
+                  strstr((const char *)w->resp, "400") != NULL &&
+                  strstr((const char *)w->resp,
+                         "an input is not txid:vout:value:scripthex") != NULL &&
+                  strstr((const char *)w->resp, "Accept planned") == NULL &&
+                  w->flood.count == 0);
+    }
+    return failures;
+}
+
 /* Phase A — no confirm field: exact terms get a PLANNED row and
  * the reply is a plan page, not an armed accept. */
 static int ysa_webbuy_plan_page(struct ysa_webbuy *w)
@@ -2216,6 +2255,7 @@ static int t_webbuy_plan_gate(void)
     yardsale_ceremony_set_flood(ysa_flood_capture_fn, &w.flood);
 
     if (made) {
+        failures += ysa_webbuy_probe_numbers(&w);
         failures += ysa_webbuy_plan_page(&w);
         failures += ysa_webbuy_claim_rows(&w);
         failures += ysa_webbuy_probe_confirm_text(&w);

@@ -47,23 +47,31 @@ static bool parse_input_bounds(const char *text, const char **c1,
     return true;
 }
 
+/* Form numbers are ASCII digits only, bounded before multiplication. */
+static bool parse_strict_u64(const char *s, uint64_t max_val, uint64_t *out)
+{
+    if (!s || !*s)
+        return false; /* raw-return-ok:form-refusal-named-by-caller */
+    uint64_t value = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return false; /* raw-return-ok:form-refusal-named-by-caller */
+        uint64_t digit = (uint64_t)(*s - '0');
+        if (value > max_val / 10 ||
+            (value == max_val / 10 && digit > max_val % 10))
+            return false; /* raw-return-ok:form-refusal-named-by-caller */
+        value = value * 10 + digit;
+    }
+    *out = value;
+    return true;
+}
+
 /* Strict decimal parse of the vout and value fields and their ranges. */
 static bool parse_input_numbers(const char *vout_s, const char *value_s,
-                                unsigned long *vout,
-                                unsigned long long *value)
+                                uint64_t *vout, uint64_t *value)
 {
-    char *end = NULL;
-    errno = 0;
-    *vout = strtoul(vout_s, &end, 10);
-    if (errno != 0 || !end || *end != '\0')
-        return false; /* raw-return-ok:form-refusal-named-by-caller */
-    errno = 0;
-    *value = strtoull(value_s, &end, 10);
-    if (errno != 0 || !end || *end != '\0')
-        return false; /* raw-return-ok:form-refusal-named-by-caller */
-    if (*vout > UINT32_MAX || *value == 0 || *value > INT64_MAX)
-        return false; /* raw-return-ok:form-refusal-named-by-caller */
-    return true;
+    return parse_strict_u64(vout_s, UINT32_MAX, vout) &&
+           parse_strict_u64(value_s, INT64_MAX, value) && *value > 0;
 }
 
 /* Parse one "txid:vout:value:scripthex" form field. */
@@ -71,8 +79,7 @@ static bool parse_input_field(const char *text, struct zswap_swap_input *in)
 {
     memset(in, 0, sizeof(*in));
     char txid_hex[65], script_hex[2 * ZSWAP_MAX_INPUT_SCRIPT_BYTES + 1];
-    unsigned long vout;
-    unsigned long long value;
+    uint64_t vout, value;
     const char *c1 = NULL, *c2 = NULL, *c3 = NULL;
     if (!parse_input_bounds(text, &c1, &c2, &c3))
         return false; /* raw-return-ok:form-refusal-named-by-caller */
