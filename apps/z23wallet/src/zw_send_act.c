@@ -268,12 +268,6 @@ static void open_confirm(struct zw_send *s, const struct zw_send_env *env)
     s->pending = s->form;
     memset(s->memo_page, 0, sizeof(s->memo_page));
     s->review_recipient = 0;
-    s->paged_recipients = false;
-    for (size_t i = 0; i < s->pending.n; i++) {
-        const char *memo;
-        if (s->pending.n > 1 && zw_trimmed(s->pending.to[i].memo, &memo) > ZW_REVIEW_MEMO_BYTES)
-            s->paged_recipients = true;
-    }
     s->pending_cat = zw_send_category(&s->pending);
     pending_lookalike(s, env->m);
     close_dlg(s);
@@ -877,11 +871,11 @@ static size_t index_of(const char *name, const char *prefix, size_t limit)
 static bool review_memo_page(struct zw_send *s, const char *action)
 {
     if (s->dlg != ZW_DLG_CONFIRM) return false;
-    if (s->paged_recipients && !strcmp(action, "send.review.next")) {
+    if (!strcmp(action, "send.review.next")) {
         if ((size_t)s->review_recipient + 1 < s->pending.n) s->review_recipient++;
         return true;
     }
-    if (s->paged_recipients && !strcmp(action, "send.review.previous")) {
+    if (!strcmp(action, "send.review.previous")) {
         if (s->review_recipient) s->review_recipient--;
         return true;
     }
@@ -900,7 +894,7 @@ static bool review_memo_page(struct zw_send *s, const char *action)
 static void accept_confirm(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
 {
     if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return; }
-    if (s->paged_recipients && (size_t)s->review_recipient + 1 < s->pending.n) return;
+    if ((size_t)s->review_recipient + 1 < s->pending.n) return;
     if (s->pending_cat == ZW_CAT_DESHIELD) {
         s->dlg = ZW_DLG_DESHIELD;
         gui_ui_focus(env->ui, "sd_no");

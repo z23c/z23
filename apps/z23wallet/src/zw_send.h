@@ -227,7 +227,6 @@ struct zw_send {
     struct zw_send_plan pending; /* the plan the confirm dialog shows and commits */
     uint8_t memo_page[ZW_SEND_RCPT_MAX];
     uint8_t review_recipient;
-    bool paged_recipients;
     enum zw_send_cat pending_cat;
     char pending_look[400];
     bool review_bound;

@@ -319,7 +319,7 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
         int64_t z = 0;
         zw_amount_text(s->pending.to[i].amount, &z);
         total += z;
-        if (s->paged_recipients && i != s->review_recipient) continue;
+        if (i != s->review_recipient) continue;
         split_addr(trimmed, addr, sizeof(addr));
         zw_money(z, zw_test_coin_units(m), amt, sizeof(amt));
         snprintf(id, sizeof(id), "sc_to%zu", i + 1);
@@ -389,13 +389,13 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     zw_group_end(t, 12, 8);
     char to[64] = "To";
-    if (s->paged_recipients)
+    if (s->pending.n > 1)
         snprintf(to, sizeof(to), "To - recipient %u of %zu", (unsigned)s->review_recipient + 1, s->pending.n);
     zw_group_begin(t, "sc_tobox", to, 12, 12, false);
     confirm_rows(t, s, m);
     zw_group_end(t, 12, 8);
     confirm_warnings(t, s, m);
-    bool next = s->paged_recipients && (size_t)s->review_recipient + 1 < s->pending.n;
+    bool next = (size_t)s->review_recipient + 1 < s->pending.n;
     const struct gui_dialog_button b[3] = {
         { "sc_cancel", "Cancel", "send.close", GS_BUTTON_SECONDARY, true, false },
         { next ? "sc_next" : "sc_send", next ? "Next recipient" : send, next ? "send.review.next" : "send.confirm.go",
@@ -403,7 +403,7 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
           false, false },
         { "sc_prev", "Previous recipient", "send.review.previous", GS_BUTTON_SECONDARY, false, !s->review_recipient },
     };
-    gui_dialog_buttons(t, "sc_btns", b, s->paged_recipients ? 3 : 2);
+    gui_dialog_buttons(t, "sc_btns", b, s->pending.n > 1 ? 3 : 2);
     gui_dialog_close(t);
 }
 

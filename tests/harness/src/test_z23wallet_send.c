@@ -2259,12 +2259,12 @@ static bool review_node_fits(const struct page *p, const char *id)
     return r.w > 0 && r.h > 0 && r.y >= 0 && r.y + r.h <= p->ui->h && r.x >= 0 && r.x + r.w <= p->ui->w;
 }
 
-static void fill_long_memo(struct page *p, size_t row)
+static void fill_long_memo(struct page *p, size_t row, size_t length)
 {
     static const char *const addresses[] = { Z0, Z1, Z0 };
     char id[32], memo[ZW_MEMO_MAX + 1];
-    for (size_t i = 0; i < ZW_MEMO_MAX - 4; i += 2) memcpy(memo + i, "\xc3\xa9", 2);
-    snprintf(memo + ZW_MEMO_MAX - 4, 5, "\tEND");
+    for (size_t i = 0; i < length - 4; i += 2) memcpy(memo + i, "\xc3\xa9", 2);
+    snprintf(memo + length - 4, 5, "\tEND");
     if (row) act(p, "send.add", NULL);
     snprintf(id, sizeof(id), "s_addr%zu", row + 1);
     type(p, id, addresses[row]);
@@ -2294,7 +2294,7 @@ static bool read_memo_end(struct page *p, size_t row, int width, int height)
 static void review_long_memos(struct page *p)
 {
     zw_send_clear_form(p->s, p->ui);
-    for (size_t i = 0; i < 3; i++) fill_long_memo(p, i);
+    for (size_t i = 0; i < 3; i++) fill_long_memo(p, i, ZW_MEMO_MAX);
     act(p, "send.review", NULL);
     bool fit = true;
     for (size_t i = 0; i < 3; i++) {
@@ -2307,6 +2307,16 @@ static void review_long_memos(struct page *p)
     act(p, "send.review.previous", NULL);
     CHECK("prior recipient retains the reviewed memo byte range",
           !strcmp(node_label(p, "sc_memo_range2"), "Memo bytes 481-512 of 512"));
+    act(p, "send.close", NULL);
+    zw_send_clear_form(p->s, p->ui);
+    for (size_t i = 0; i < 3; i++) fill_long_memo(p, i, ZW_REVIEW_MEMO_BYTES);
+    act(p, "send.review", NULL);
+    fit = true;
+    for (size_t i = 0; i < 3; i++) {
+        fit &= read_memo_end(p, i, 800, 600);
+        act(p, "send.review.next", NULL);
+    }
+    CHECK("three escaped memos exactly one page long keep every recipient and footer reachable", fit);
     act(p, "send.close", NULL);
 }
 
