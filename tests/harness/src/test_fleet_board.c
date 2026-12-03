@@ -81,6 +81,104 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static int test_fleet_board_wire_arguments(void)
+{
+    int failures = 0;
+    TEST("fleet board: size queries and bounded names refuse missing storage") {
+        struct fleet_board_post post;
+        fb_test_compose(&post, FLEET_BOARD_KIND_NOTE, "s255", "wire", 1000, 60);
+        size_t need = 0, body_len = 0;
+        ASSERT_EQ(fleet_board_post_canonical(&post, NULL, 0, &body_len),
+                  FLEET_BOARD_ERR_CAPACITY);
+        ASSERT_EQ(fleet_board_post_encode(&post, NULL, SIZE_MAX, &need),
+                  FLEET_BOARD_ERR_CAPACITY);
+        ASSERT_EQ(need, body_len + FLEET_BOARD_SIG_BYTES);
+        uint8_t wire[FLEET_BOARD_FRAME_MAX], type = 0;
+        const uint8_t ids[1][32] = {{1}};
+        size_t len = 0, count = 0;
+        ASSERT_EQ(fleet_board_frame_encode_ids(FLEET_BOARD_FRAME_INV, ids, 1,
+                  wire, sizeof(wire), &len), FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_frame_decode_ids(wire, len, &type, NULL, 1,
+                  &count), FLEET_BOARD_ERR_ARGS);
+        ASSERT_EQ(fleet_board_frame_encode_ids(FLEET_BOARD_FRAME_GET, NULL, 0,
+                  wire, sizeof(wire), &len), FLEET_BOARD_OK);
+        ASSERT_EQ(fleet_board_frame_decode_ids(wire, len, &type, NULL, 0,
+                  &count), FLEET_BOARD_OK);
+        char room[FLEET_BOARD_ROOM_MAX + 1], slug[FLEET_BOARD_SLUG_MAX + 1];
+        memset(room, 'a', sizeof(room));
+        memset(slug, 'a', sizeof(slug));
+        ASSERT(!fleet_board_room_valid(room));
+        ASSERT(!fleet_board_slug_valid(slug));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fleet_board_wire_record_ids(void)
+{
+    int failures = 0;
+    TEST("fleet board: answer and push framing reject zero post ids") {
+        uint8_t answer[FLEET_BOARD_FLEET_ANSWER_HEAD +
+                       FLEET_BOARD_FLEET_RECORD_HEAD + 1] = {0};
+        uint8_t epoch[FLEET_BOARD_FLEET_EPOCH_BYTES] = {1};
+        board_answer_head_encode(epoch, 1, answer);
+        struct board_answer_head h;
+        ASSERT(!board_answer_head_decode(answer, sizeof(answer), NULL));
+        ASSERT(board_answer_head_decode(answer, sizeof(answer), &h));
+        ASSERT(!board_answer_valid(NULL, sizeof(answer), &h, 0, false));
+        uint8_t *record = answer + FLEET_BOARD_FLEET_ANSWER_HEAD;
+        zcl_write_u64_be(record, 1);
+        zcl_write_u32_be(record + 40, 1);
+        size_t off = FLEET_BOARD_FLEET_ANSWER_HEAD;
+        struct board_record rec;
+        ASSERT(!board_record_next(answer, sizeof(answer), &off, &rec));
+        ASSERT_EQ(off, (size_t)FLEET_BOARD_FLEET_ANSWER_HEAD);
+        ASSERT(!board_answer_valid(answer, sizeof(answer), &h, 0, false));
+        record[8 + 31] = 1;
+        ASSERT(board_answer_valid(answer, sizeof(answer), &h, 0, false));
+        uint8_t push[FLEET_BOARD_PUSH_HEAD + FLEET_BOARD_PUSH_RECORD_HEAD + 1] = {0};
+        board_push_begin(push);
+        push[2] = 1;
+        zcl_write_u32_be(push + FLEET_BOARD_PUSH_HEAD + 32, 1);
+        off = FLEET_BOARD_PUSH_HEAD;
+        struct board_push_record pushed;
+        ASSERT(!board_push_record_next(push, sizeof(push), &off, &pushed));
+        ASSERT_EQ(off, (size_t)FLEET_BOARD_PUSH_HEAD);
+        ASSERT(!board_push_valid(push, sizeof(push), NULL));
+        push[FLEET_BOARD_PUSH_HEAD + 31] = 1;
+        ASSERT(board_push_valid(push, sizeof(push), NULL));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fleet_board_wire_receipt_results(void)
+{
+    int failures = 0;
+    TEST("fleet board: receipt result range is exact and refusal is atomic") {
+        struct board_push_receipt receipt = {
+            .code = FLEET_BOARD_PUSH_CODE_COMMITTED, .n = 1,
+            .rec = {{.id = {1}, .verdict = FLEET_BOARD_PUSH_RECORD_STORED}}
+        }, decoded;
+        uint8_t wire[FLEET_BOARD_PUSH_RECEIPT_MAX];
+        size_t len = board_push_receipt_encode(&receipt, wire);
+        ASSERT(len > 0);
+        for (unsigned result = 0; result <= FLEET_BOARD_ERR_WIKI_FULL; result++) {
+            wire[FLEET_BOARD_PUSH_RECEIPT_HEAD + 33] = (uint8_t)result;
+            ASSERT(board_push_receipt_decode(wire, len, &decoded));
+            ASSERT_EQ(decoded.rec[0].result, result);
+        }
+        struct board_push_receipt before = decoded;
+        wire[FLEET_BOARD_PUSH_RECEIPT_HEAD + 33] = FLEET_BOARD_ERR_WIKI_FULL + 1;
+        ASSERT(!board_push_receipt_decode(wire, len, &decoded));
+        ASSERT(memcmp(&decoded, &before, sizeof(decoded)) == 0);
+        wire[FLEET_BOARD_PUSH_RECEIPT_HEAD + 33] = UINT8_MAX;
+        ASSERT(!board_push_receipt_decode(wire, len, &decoded));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_fleet_board_codec(void)
 {
     int failures = 0;
@@ -20263,6 +20361,9 @@ int test_fleet_board(void)
     failures += test_fleet_wiki_scope_hint_unknown();
     failures += test_fleet_wiki_scope_hint_fleet();
     failures += test_fleet_board_codec();
+    failures += test_fleet_board_wire_arguments();
+    failures += test_fleet_board_wire_record_ids();
+    failures += test_fleet_board_wire_receipt_results();
     failures += test_fleet_board_bounds();
     failures += test_fleet_board_frames();
     failures += test_fleet_board_store();

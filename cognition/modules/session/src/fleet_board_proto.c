@@ -15,6 +15,10 @@
 #include <stdatomic.h>
 #include <string.h>
 
+static_assert(sizeof(FLEET_BOARD_POST_V2_DOMAIN) ==
+                  sizeof(FLEET_BOARD_POST_V1_DOMAIN),
+              "post domain decoding requires equal v1 and v2 lengths");
+
 static _Atomic int g_board_crypto_policy = FLEET_BOARD_CRYPTO_COMPAT;
 
 void fleet_board_crypto_policy_set(enum fleet_board_crypto_policy policy)
@@ -169,7 +173,7 @@ static bool fb_name_valid(const char *name, size_t cap)
 {
     if (!name)
         return false;
-    size_t n = strlen(name);
+    size_t n = fb_strnlen(name, cap + 1u);
     if (n == 0 || n > cap)
         return false;
     if (name[0] == '-' || name[n - 1] == '-')
@@ -474,6 +478,22 @@ enum fleet_board_result fleet_board_post_sign(
     return FLEET_BOARD_OK;
 }
 
+/* Verify an already-computed identity without re-encoding the body. */
+static enum fleet_board_result fb_verify_signed_id(
+    const struct fleet_board_post *post, const uint8_t id[32])
+{
+    /* Identity before cryptography: a mismatched id is a cheap refusal and
+     * spends no curve arithmetic on a peer's chosen bytes. */
+    if (memcmp(id, post->id, FLEET_BOARD_ID_BYTES) != 0)
+        return FLEET_BOARD_ERR_ID;
+    uint8_t digest[32];
+    fb_signing_digest(id, digest);
+    if (!ed25519_verify(post->signature, digest, sizeof(digest),
+                        post->host_pubkey))
+        return FLEET_BOARD_ERR_SIGNATURE;
+    return FLEET_BOARD_OK;
+}
+
 enum fleet_board_result fleet_board_post_verify(
     const struct fleet_board_post *post)
 {
@@ -485,16 +505,7 @@ enum fleet_board_result fleet_board_post_verify(
     enum fleet_board_result r = fleet_board_post_compute_id(post, id);
     if (r != FLEET_BOARD_OK)
         return r;
-    /* Identity before cryptography: a mismatched id is a cheap refusal and
-     * spends no curve arithmetic on a peer's chosen bytes. */
-    if (memcmp(id, post->id, sizeof(id)) != 0)
-        return FLEET_BOARD_ERR_ID;
-    uint8_t digest[32];
-    fb_signing_digest(id, digest);
-    if (!ed25519_verify(post->signature, digest, sizeof(digest),
-                        post->host_pubkey))
-        return FLEET_BOARD_ERR_SIGNATURE;
-    return FLEET_BOARD_OK;
+    return fb_verify_signed_id(post, id);
 }
 
 enum fleet_board_result fleet_board_post_check_time(
@@ -521,7 +532,7 @@ enum fleet_board_result fleet_board_post_encode(
     const struct fleet_board_post *post, uint8_t *out, size_t out_capacity,
     size_t *out_len)
 {
-    if (!post || !out || !out_len)
+    if (!post || !out_len)
         return FLEET_BOARD_ERR_ARGS;
     size_t body_len = 0;
     enum fleet_board_result r =
@@ -674,7 +685,9 @@ static enum fleet_board_result fb_decode_post_self_check(
         memset(out, 0, sizeof(*out));
         return r_id;
     }
-    enum fleet_board_result r_sig = fleet_board_post_verify(out);
+    enum fleet_board_result r_sig = FLEET_BOARD_ERR_SIGNATURE;
+    if (fleet_board_crypto_policy_get() == FLEET_BOARD_CRYPTO_COMPAT)
+        r_sig = fb_verify_signed_id(out, out->id);
     if (r_sig != FLEET_BOARD_OK) {
         memset(out, 0, sizeof(*out));
         return r_sig;
@@ -745,11 +758,30 @@ enum fleet_board_result fleet_board_frame_encode_ids(
     return c.overflow ? FLEET_BOARD_ERR_CAPACITY : FLEET_BOARD_OK;
 }
 
+static enum fleet_board_result fb_decode_ids_payload(
+    struct fb_reader *r, uint8_t (*ids)[32], size_t ids_capacity,
+    size_t *count_out)
+{
+    uint16_t count = fb_take_u16(r);
+    if (r->bad)
+        return FLEET_BOARD_ERR_TRUNCATED;
+    if (count > FLEET_BOARD_FRAME_IDS_MAX || (size_t)count > ids_capacity)
+        return FLEET_BOARD_ERR_CAPACITY;
+    for (uint16_t i = 0; i < count; i++) {
+        if (!fb_take(r, ids[i], 32))
+            return FLEET_BOARD_ERR_TRUNCATED;
+    }
+    if (r->pos != r->len)
+        return FLEET_BOARD_ERR_TRAILING;
+    *count_out = count;
+    return FLEET_BOARD_OK;
+}
+
 enum fleet_board_result fleet_board_frame_decode_ids(
     const uint8_t *wire, size_t wire_len, uint8_t *type_out,
     uint8_t (*ids)[32], size_t ids_capacity, size_t *count_out)
 {
-    if (!wire || !type_out || !count_out)
+    if (!wire || !type_out || !count_out || (ids_capacity > 0 && !ids))
         return FLEET_BOARD_ERR_ARGS;
     *count_out = 0;
     if (!fleet_board_frame_is_board(wire, wire_len))
@@ -759,20 +791,11 @@ enum fleet_board_result fleet_board_frame_decode_ids(
     uint8_t type = fb_take_u8(&r);
     if (type != FLEET_BOARD_FRAME_INV && type != FLEET_BOARD_FRAME_GET)
         return FLEET_BOARD_ERR_KIND;
-    uint16_t count = fb_take_u16(&r);
-    if (r.bad)
-        return FLEET_BOARD_ERR_TRUNCATED;
-    if (count > FLEET_BOARD_FRAME_IDS_MAX || (size_t)count > ids_capacity)
-        return FLEET_BOARD_ERR_CAPACITY;
-    for (uint16_t i = 0; i < count; i++) {
-        if (!fb_take(&r, ids ? ids[i] : NULL, 32))
-            return FLEET_BOARD_ERR_TRUNCATED;
-    }
-    if (r.pos != r.len)
-        return FLEET_BOARD_ERR_TRAILING;
-    *type_out = type;
-    *count_out = count;
-    return FLEET_BOARD_OK;
+    enum fleet_board_result result =
+        fb_decode_ids_payload(&r, ids, ids_capacity, count_out);
+    if (result == FLEET_BOARD_OK)
+        *type_out = type;
+    return result;
 }
 
 enum fleet_board_result fleet_board_frame_encode_post(

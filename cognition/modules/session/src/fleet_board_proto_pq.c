@@ -13,6 +13,14 @@
 
 #include <string.h>
 
+static_assert(FLEET_BOARD_FRAME_PQ_HEADER_BYTES == 5,
+              "PQ frame header is four magic bytes and one type byte");
+static_assert(sizeof(FLEET_BOARD_FRAME_PQ_MAGIC) == 5,
+              "PQ frame magic is four bytes plus its NUL terminator");
+static_assert(sizeof(((struct fleet_board_post *)0)->text) >
+                  FLEET_BOARD_WIKI_TEXT_MAX,
+              "decoded wiki text needs room for its NUL terminator");
+
 static_assert((size_t)FLEET_BOARD_PQ_PUBKEY_BYTES ==
                   (size_t)FLEET_BOARD_PUBKEY_BYTES,
               "SLH-DSA-SHAKE-128s public key must fit fleet_board_post.host_pubkey");
@@ -137,6 +145,20 @@ enum fleet_board_result fleet_board_post_pq_sign(
     return FLEET_BOARD_OK;
 }
 
+/* The caller has validated the body and derived this domain-separated id. */
+static enum fleet_board_result fbpq_verify_id(
+    const struct fleet_board_post_pq *pq,
+    const uint8_t id[FLEET_BOARD_ID_BYTES])
+{
+    enum zcl_slhdsa_status st = zcl_slhdsa_verify(
+        ZCL_SLHDSA_SHAKE_128S, pq->post.host_pubkey,
+        FLEET_BOARD_PQ_PUBKEY_BYTES, id, FLEET_BOARD_ID_BYTES,
+        (const uint8_t *)FLEET_BOARD_POST_PQ_V1_SIG_CTX,
+        sizeof(FLEET_BOARD_POST_PQ_V1_SIG_CTX) - 1u,
+        pq->pq_signature, sizeof(pq->pq_signature));
+    return st == ZCL_SLHDSA_OK ? FLEET_BOARD_OK : FLEET_BOARD_ERR_SIGNATURE;
+}
+
 enum fleet_board_result fleet_board_post_pq_verify(
     const struct fleet_board_post_pq *pq)
 {
@@ -152,13 +174,7 @@ enum fleet_board_result fleet_board_post_pq_verify(
         return r;
     if (memcmp(id, pq->post.id, sizeof(id)) != 0)
         return FLEET_BOARD_ERR_ID;
-    enum zcl_slhdsa_status st = zcl_slhdsa_verify(
-        ZCL_SLHDSA_SHAKE_128S, pq->post.host_pubkey,
-        FLEET_BOARD_PQ_PUBKEY_BYTES, id, sizeof(id),
-        (const uint8_t *)FLEET_BOARD_POST_PQ_V1_SIG_CTX,
-        sizeof(FLEET_BOARD_POST_PQ_V1_SIG_CTX) - 1u,
-        pq->pq_signature, sizeof(pq->pq_signature));
-    return st == ZCL_SLHDSA_OK ? FLEET_BOARD_OK : FLEET_BOARD_ERR_SIGNATURE;
+    return fbpq_verify_id(pq, id);
 }
 
 enum fleet_board_result fleet_board_post_pq_encode(
@@ -318,7 +334,7 @@ enum fleet_board_result fleet_board_post_pq_decode(
     memory_cleanse(canon, canon_len);
     memcpy(out->pq_signature, body + body_len, FLEET_BOARD_PQ_SIG_BYTES);
     fbpq_hash_id(body, body_len, out->post.id);
-    r = fleet_board_post_pq_verify(out);
+    r = fbpq_verify_id(out, out->post.id);
     if (r != FLEET_BOARD_OK) {
         memset(out, 0, sizeof(*out));
         return r;

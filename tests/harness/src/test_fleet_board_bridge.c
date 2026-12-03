@@ -461,6 +461,10 @@ static int test_fleet_board_pq_roundtrip_and_wiki(void)
         /* Wiki post over ZFBQ gossip frame (distinct from legacy ZFB1). */
         memset(&pq_in, 0, sizeof(pq_in));
         fbpq_test_fill_wiki(&pq_in.post);
+        /* Exercise the largest body through the single-hash decode path. */
+        memset(pq_in.post.text, 'w', FLEET_BOARD_WIKI_TEXT_MAX);
+        pq_in.post.text[FLEET_BOARD_WIKI_TEXT_MAX] = '\0';
+        pq_in.post.text_len = FLEET_BOARD_WIKI_TEXT_MAX;
         ASSERT_EQ(fleet_board_post_pq_sign(&pq_in, sk, pk), FLEET_BOARD_OK);
         size_t fneed = 0, fused = 0;
         ASSERT_EQ(fleet_board_frame_encode_pq_post(&pq_in, NULL, 0, &fneed),
@@ -474,6 +478,9 @@ static int test_fleet_board_pq_roundtrip_and_wiki(void)
                   FLEET_BOARD_OK);
         ASSERT_STR_EQ(pq_out.post.slug, "pq-platform-doctrine");
         ASSERT_STR_EQ(pq_out.post.room, "general");
+        ASSERT_EQ(pq_out.post.text_len, FLEET_BOARD_WIKI_TEXT_MAX);
+        ASSERT_STR_EQ(pq_out.post.text, pq_in.post.text);
+        ASSERT(memcmp(pq_out.post.id, pq_in.post.id, FLEET_BOARD_ID_BYTES) == 0);
     } TEST_END
     memory_cleanse(sk, sizeof(sk));
     return failures;

@@ -9,6 +9,7 @@
 
 #include "boot_fleet_board_frame_internal.h"
 
+#include "base/bytes.h"
 #include "base/serialize_le.h"
 #include "models/fleet_board_post.h"
 
@@ -50,7 +51,7 @@ void board_answer_head_encode(
 bool board_answer_head_decode(const uint8_t *in, size_t len,
                               struct board_answer_head *out)
 {
-    if (!in || len < FLEET_BOARD_FLEET_ANSWER_HEAD ||
+    if (!in || !out || len < FLEET_BOARD_FLEET_ANSWER_HEAD ||
         in[0] != (uint8_t)FLEET_BOARD_FLEET_MSG_ANSWER ||
         in[1] != (uint8_t)FLEET_BOARD_FLEET_VERSION)
         return false;
@@ -92,7 +93,7 @@ bool board_record_next(const uint8_t *buf, size_t len, size_t *off,
     uint64_t arrival = zcl_read_u64_be(at);
     uint32_t wire_len = zcl_read_u32_be(at + 40);
     if (arrival > (uint64_t)INT64_MAX || wire_len == 0 ||
-        wire_len > len - *off - head)
+        wire_len > len - *off - head || !zcl_bytes_any_set(at + 8, 32))
         return false;
     rec->arrival = (int64_t)arrival;
     memcpy(rec->id, at + 8, 32);
@@ -106,7 +107,7 @@ bool board_answer_valid(const uint8_t *buf, size_t len,
                         const struct board_answer_head *h, int64_t asked_after,
                         bool roster)
 {
-    if (h->scanned < asked_after)
+    if (!buf || h->scanned < asked_after)
         return false;
     size_t off = FLEET_BOARD_FLEET_ANSWER_HEAD;
     int64_t prev = asked_after;
@@ -164,7 +165,8 @@ bool board_push_record_next(const uint8_t *buf, size_t len, size_t *off,
         return false;
     const uint8_t *at = buf + *off;
     uint32_t wire_len = zcl_read_u32_be(at + 32);
-    if (wire_len == 0 || wire_len > len - *off - head)
+    if (wire_len == 0 || wire_len > len - *off - head ||
+        !zcl_bytes_any_set(at, 32))
         return false;
     memcpy(rec->id, at, 32);
     rec->wire = at + head;
@@ -239,7 +241,8 @@ bool board_push_receipt_decode(const uint8_t *in, size_t len,
     r.commit_ms = (int64_t)ms;
     size_t off = FLEET_BOARD_PUSH_RECEIPT_HEAD;
     for (unsigned i = 0; i < r.n; i++) {
-        if (in[off + 32] >= FLEET_BOARD_PUSH_VERDICTS)
+        if (in[off + 32] >= FLEET_BOARD_PUSH_VERDICTS ||
+            in[off + 33] > FLEET_BOARD_ERR_WIKI_FULL)
             return false;
         memcpy(r.rec[i].id, in + off, 32);
         r.rec[i].verdict = in[off + 32];
