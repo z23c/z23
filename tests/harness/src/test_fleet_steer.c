@@ -624,7 +624,7 @@ static void fmx_evidence(struct fmx_call *c, const char *grant,
 
 /* Mail pull count through the real mail leaf (outbox line accounting
  * without touching paths directly). */
-static long long fmx_mail_count(void)
+static long long fmx_mail_count_from(const char *from)
 {
     struct fmx_call p;
     long long n = -1;
@@ -638,6 +638,8 @@ static long long fmx_mail_count(void)
     zcl_command_reply_init(&p.reply, "zcl.agent_mail.v1");
     (void)json_push_kv_str(&p.input, "action", "pull");
     (void)json_push_kv_int(&p.input, "since", 0);
+    if (from)
+        (void)json_push_kv_str(&p.input, "from", from);
     zcl_native_handle_dev_agent_mail(&p.request, &p.reply);
     if (p.reply.status == ZCL_COMMAND_STATUS_PASSED) {
         const struct json_value *v = json_get(&p.reply.data, "count");
@@ -647,6 +649,11 @@ static long long fmx_mail_count(void)
     zcl_command_reply_free(&p.reply);
     json_free(&p.input);
     return n;
+}
+
+static long long fmx_mail_count(void)
+{
+    return fmx_mail_count_from(NULL);
 }
 
 static bool fmx_public_mail_page(size_t *scan_count)
@@ -4293,9 +4300,14 @@ static int fmx_t_send_require_ready(void)
         ASSERT(fmx_plant_roster(signer));
         ASSERT(fmx_mint("send", gid, sizeof(gid)));
         fmx_now_ts(now, sizeof(now));
-        fmx_seed_inbox("live-worker", now, 1, "live-worker", "*", "note",
+        /* Incoming mail and a session heartbeat alone do not make the
+         * addressee ready. The live worker's own row is on the last page. */
+        for (int i = 1; i <= 150; i++)
+            fmx_seed_inbox("live-worker", now, i, "observer", "silent-worker",
+                           "note", "observed session", "presence-silent-worker");
+        fmx_seed_inbox("live-worker", now, 151, "live-worker", "*", "note",
                        "here", "live-note");
-        long long before = fmx_mail_count();
+        long long before = fmx_mail_count_from(FMX_SENDER);
         fmx_item(&item, "silent-worker", "do it", "not-ready-ref", "not-ready-key");
         ASSERT(json_push_back(&items, &item));
         json_free(&item);
@@ -4307,10 +4319,13 @@ static int fmx_t_send_require_ready(void)
         ASSERT(json_push_kv_str(&s.input, "from", FMX_SENDER));
         ASSERT(json_push_kv_bool(&s.input, "require_ready", true));
         ASSERT(json_push_kv(&s.input, "items", &items));
+        (void)zcl_devagent_mail_test_max_seq_scans(true);
         ASSERT(fmx_run(&s, zcl_native_handle_fleet_steer_send));
         ASSERT(fmx_ok(&s));
+        /* Both streams need a max-sequence scan only on the last page. */
+        ASSERT_EQ(zcl_devagent_mail_test_max_seq_scans(false), (size_t)2);
         ASSERT_EQ(fmx_int(&s, "accepted"), 1);
-        ASSERT_EQ(fmx_mail_count(), before + 1);
+        ASSERT_EQ(fmx_mail_count_from(FMX_SENDER), before + 1);
         const struct json_value *results = fmx_arr(&s, "items");
         ASSERT_STR_EQ(fmx_wstr(json_at(results, 0), "error"), "RECIPIENT_NOT_READY");
         ASSERT_STR_EQ(fmx_wstr(json_at(results, 0), "recipient_presence"), "none");
@@ -4323,7 +4338,7 @@ static int fmx_t_send_require_ready(void)
         ASSERT(json_push_kv_str(&s.input, "require_ready", "true"));
         ASSERT(json_push_kv(&s.input, "items", &items));
         ASSERT(!fmx_run(&s, zcl_native_handle_fleet_steer_send));
-        ASSERT_EQ(fmx_mail_count(), before + 1);
+        ASSERT_EQ(fmx_mail_count_from(FMX_SENDER), before + 1);
         fmx_end(&s);
         fmx_restore();
         PASS();
@@ -4360,6 +4375,11 @@ static int fmx_t_send_presence_records(void)
         fmx_item(&item, "local-ready", "do it", "local-ref", "local-key");
         ASSERT(json_push_back(&items, &item));
         json_free(&item);
+        (void)zcl_devagent_mail_test_max_seq_scans(true);
+        ASSERT(fmx_send(&s, gid, &items) && fmx_ok(&s));
+        ASSERT_EQ(fmx_int(&s, "accepted"), 1);
+        ASSERT_EQ(zcl_devagent_mail_test_max_seq_scans(false), (size_t)0);
+        fmx_end(&s);
         fmx_item(&item, "old-worker", "do it", "old-ref", "old-key");
         ASSERT(json_push_back(&items, &item));
         json_free(&item);

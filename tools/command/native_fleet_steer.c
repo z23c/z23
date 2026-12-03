@@ -4562,22 +4562,27 @@ static bool fmc_close_match(const struct fmc_row *d, const struct fmc_row *r)
            fmc_attempt_agrees(d->body, r->body);
 }
 
+static bool fmc_receiver_seen(const struct fmc_row *row, const char *name,
+                              const char *role, const char *receiver_role)
+{
+    return !strcmp(row->from, name) || (role && !strcmp(role, receiver_role));
+}
+
 /* Fold r into the recipient's newest presence note and newest own row. */
 static void fmc_recipient_seen(const struct fmc_row *d, const struct fmc_row *r,
                                struct fmc_close *c, const char *receiver_role)
 {
     const char *role = fmc_presence_role(r);
     bool presence = role && strcmp(role, d->to) == 0;
-    bool receiver = role && receiver_role[0] && !strcmp(role, receiver_role);
-    bool own = strcmp(r->from, d->to) == 0;
-    if (!presence && !receiver && !own)
+    bool receiver = fmc_receiver_seen(r, d->to, role, receiver_role);
+    if (!presence && !receiver)
         return;
     long long t = fmc_ts_unix(r->ts);
-    if ((receiver || own) && t > c->last_receiver)
+    if (receiver && t > c->last_receiver)
         c->last_receiver = t;
     if (t > c->last_seen)
         c->last_seen = t;
-    if ((presence || receiver) && t > c->last_presence)
+    if ((presence || (role && !strcmp(role, receiver_role))) && t > c->last_presence)
         c->last_presence = t;
 }
 
@@ -9475,30 +9480,81 @@ static bool fmc_send_ready_input(const struct zcl_command_request *req,
     return true;
 }
 
-/* Observe mail once for the whole batch; failures do not change the default
- * append path and never establish readiness. */
-static void fmc_send_presence_rows(const struct zcl_command_request *req,
-                                   struct json_value *rows)
+struct fmc_send_recipient {
+    const char *name;
+    char receiver_role[33];
+    long long last_receiver;
+    const char *presence;
+};
+
+static void fmc_send_presence_page(const struct json_value *rows,
+                                   struct fmc_send_recipient *recipients, size_t count)
 {
-    long long cursor = -1;
-    json_init(rows);
-    json_set_array(rows);
-    const char *why = fmc_mail_drain(req, rows, &cursor, NULL);
-    if (why) {
-        LOG_WARN(FMC_LOG, "recipient presence mail read unavailable: %s", why);
-        json_set_array(rows);
+    for (size_t i = 0; i < json_size(rows); i++) {
+        struct fmc_row row;
+        if (!fmc_rows_at(rows, i, &row))
+            continue;
+        const char *role = fmc_presence_role(&row);
+        for (size_t j = 0; j < count; j++) {
+            struct fmc_send_recipient *r = &recipients[j];
+            if (!r->name || !r->name[0] || !fmc_receiver_seen(&row, r->name, role, r->receiver_role))
+                continue;
+            long long stamp = fmc_ts_unix(row.ts);
+            if (stamp > r->last_receiver)
+                r->last_receiver = stamp;
+        }
     }
 }
 
-static const char *fmc_send_presence(const struct json_value *rows, const char *name,
-                                     long long now)
+/* Keep one page and one timestamp per recipient. Only the final page needs
+ * the public cursor scan. A partial walk cannot establish mail readiness. */
+static const char *fmc_send_presence_mail(const struct zcl_command_request *req,
+                                          struct fmc_send_recipient *recipients, size_t count)
 {
-    if (!name || !name[0])
-        return "none";
-    struct fmc_row d = {.to = name, .ref = ""};
-    struct fmc_close seen;
-    fmc_close_find(rows, &d, &seen);
-    return zcl_fmc_presence_value(name, seen.last_receiver, now);
+    char since[FMC_MAIL_SINCE_CAP] = "";
+    long long cursor = -1;
+    bool more = true;
+    for (int i = 0; more && i < FMC_MAIL_PAGES_MAX; i++) {
+        struct json_value page;
+        json_init(&page);
+        json_set_array(&page);
+        const char *why = fmc_mail_page(req, &page, &cursor, since, &more, NULL, 0,
+                                        true, NULL, NULL, NULL, NULL);
+        if (!why)
+            fmc_send_presence_page(&page, recipients, count);
+        json_free(&page);
+        if (why)
+            return why;
+    }
+    return more ? "page_limit" : NULL;
+}
+
+static void fmc_send_presence(const struct zcl_command_request *req,
+                              const struct json_value *items, struct fmc_send_recipient *recipients)
+{
+    size_t n = json_size(items);
+    long long now = (long long)platform_time_wall_unix();
+    bool need_mail = false;
+    for (size_t i = 0; i < n; i++) {
+        struct fmc_send_recipient *r = &recipients[i];
+        r->name = fmc_item_str(json_at(items, i), "to");
+        r->last_receiver = -1;
+        r->presence = zcl_fmc_presence_value(r->name, -1, now);
+        if (r->name && r->name[0]) {
+            (void)zcl_presence_receiver_role(r->name, r->receiver_role, sizeof(r->receiver_role));
+            need_mail |= strcmp(r->presence, "fresh") != 0;
+        }
+    }
+    if (!need_mail)
+        return;
+    const char *why = fmc_send_presence_mail(req, recipients, n);
+    if (why)
+        LOG_WARN(FMC_LOG, "recipient presence mail read unavailable: %s", why);
+    now = (long long)platform_time_wall_unix();
+    for (size_t i = 0; i < n; i++) {
+        struct fmc_send_recipient *r = &recipients[i];
+        r->presence = zcl_fmc_presence_value(r->name, why ? -1 : r->last_receiver, now);
+    }
 }
 
 static void fmc_do_send(const struct zcl_command_request *req,
@@ -9511,7 +9567,7 @@ static void fmc_do_send(const struct zcl_command_request *req,
     struct fmc_sender sender;
     char steerdir[4096], sent_path[4096 + 32];
     struct json_value items;
-    struct json_value presence_rows;
+    struct fmc_send_recipient recipients[FMC_SEND_MAX] = {0};
     bool require_ready;
     size_t n, i;
     int n2;
@@ -9556,14 +9612,11 @@ static void fmc_do_send(const struct zcl_command_request *req,
     }
     {
         long long accepted = 0;
-        fmc_send_presence_rows(req, &presence_rows);
-        long long now = (long long)platform_time_wall_unix();
+        fmc_send_presence(req, arr, recipients);
         json_init(&items);
         json_set_array(&items);
         for (i = 0; i < n; i++) {
-            const struct json_value *item = json_at(arr, i);
-            const char *presence = fmc_send_presence(&presence_rows,
-                                                      fmc_item_str(item, "to"), now);
+            const char *presence = recipients[i].presence;
             if (fmc_send_item_locked(req, json_at(arr, i), i, &sender, sent_path,
                               grant, &items, require_ready, presence))
                 accepted++;
@@ -9571,7 +9624,6 @@ static void fmc_do_send(const struct zcl_command_request *req,
             if (!out || !json_push_kv_str(out, "recipient_presence", presence))
                 LOG_ERROR(FMC_LOG, "cannot append recipient presence for send item %zu", i);
         }
-        json_free(&presence_rows);
         (void)json_push_kv_str(&reply->data, "leaf", FMC_LEAF);
         (void)json_push_kv(&reply->data, "items", &items);
         /* `accepted` counts only items whose result state is not
