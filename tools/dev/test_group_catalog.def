@@ -5,6 +5,7 @@
  * is transcript order and therefore stable evidence. */
 
 ZCL_TEST_GROUP(hex_codec)
+ZCL_TEST_GROUP(json_pointer)
 ZCL_TEST_GROUP(build_profile)
 ZCL_TEST_GROUP(native_tunnel_export)
 ZCL_TEST_GROUP(code_inventory)

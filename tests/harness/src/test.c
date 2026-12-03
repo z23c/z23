@@ -14,6 +14,7 @@
 extern int test_sha512_isa_parity(void);
 extern int test_make_lint_gates_heavy_03(void);
 extern int test_chain_reorg_adoption(void);
+extern int test_json_pointer(void);
 extern int test_chain_reorg_projection_unwind(void);
 
 /* Same default-datadir containment as test_parallel's child_run: this
@@ -1298,6 +1299,7 @@ static void run_full_suite_foundation(int *failures)
     { extern int test_wallet_summary_history(void);
       *failures += test_wallet_summary_history(); }
     *failures += test_json();
+    *failures += test_json_pointer();
     *failures += test_robustness();
     *failures += test_wallet();
     *failures += test_primitives();
