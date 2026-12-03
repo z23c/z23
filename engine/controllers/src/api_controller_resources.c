@@ -42,6 +42,7 @@
 #include "util/safe_alloc.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
@@ -74,23 +75,20 @@ struct node_db *api_node_db(void)
 
 bool api_parse_zslp_limit(const char *path, size_t *limit_out)
 {
-    const char *q;
-    const char *lp;
-    char *end = NULL;
-    long value;
+    return api_parse_collection_limit(path, "limit", 50, 64, limit_out);
+}
 
-    if (!limit_out)
-        LOG_FAIL("api", "parse_zslp_limit: NULL limit_out");
-    *limit_out = 50;
-    q = strchr(path, '?');
-    if (!q)
-        return true;
-    lp = strstr(q, "limit=");
-    if (!lp)
-        return true;
-    value = strtol(lp + 6, &end, 10);
-    if (!end || (*end != '\0' && *end != '&') || value <= 0 || value > 64)
-        LOG_FAIL("api", "parse_zslp_limit: invalid limit value");
+static bool api_parse_limit_value(const char *val, size_t max_limit,
+                                 size_t *limit_out)
+{
+    char *end = NULL;
+    if (val[0] < '0' || val[0] > '9')
+        LOG_FAIL("api", "parse_collection_limit: expected decimal digits");
+    errno = 0;
+    long value = strtol(val, &end, 10);
+    if (errno == ERANGE || !end || (*end != '\0' && *end != '&') ||
+        value <= 0 || (size_t)value > max_limit)
+        LOG_FAIL("api", "parse_collection_limit: invalid limit (max=%zu)", max_limit);
     *limit_out = (size_t)value;
     return true;
 }
@@ -102,10 +100,6 @@ bool api_parse_collection_limit(const char *path,
                                        size_t *limit_out)
 {
     const char *q;
-    const char *lp;
-    char *end = NULL;
-    long value;
-    char needle[64];
 
     if (!path || !query_key || !limit_out || default_limit == 0 ||
         max_limit == 0 || default_limit > max_limit)
@@ -114,15 +108,13 @@ bool api_parse_collection_limit(const char *path,
     q = strchr(path, '?');
     if (!q)
         return true;
-    snprintf(needle, sizeof(needle), "%s=", query_key);
-    lp = strstr(q, needle);
-    if (!lp)
-        return true;
-    value = strtol(lp + strlen(needle), &end, 10);
-    if (!end || (*end != '\0' && *end != '&') || value <= 0 ||
-        (size_t)value > max_limit)
-        LOG_FAIL("api", "parse_collection_limit: invalid %s value (max=%zu)", query_key, max_limit);
-    *limit_out = (size_t)value;
+    size_t key_len = strlen(query_key);
+    do {
+        ++q;
+        if (strncmp(q, query_key, key_len) == 0 && q[key_len] == '=')
+            return api_parse_limit_value(q + key_len + 1, max_limit, limit_out);
+        q = strchr(q, '&');
+    } while (q);
     return true;
 }
 

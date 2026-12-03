@@ -4,6 +4,7 @@
 
 
 #include "base/hex.h"
+#include <errno.h>
 #include "controllers/store_controller_internal.h"
 #include "controllers/web_form.h"
 #include "controllers/zslp_controller.h"
@@ -147,23 +148,29 @@ static size_t serve_create_order(sqlite3 *db, int64_t product_id,
 }
 
 
+static bool store_parse_positive_i64(const char *s, int64_t *out)
+{
+    char *end = NULL;
+    if (!s || s[0] < '0' || s[0] > '9')
+        return false;
+    errno = 0;
+    long long value = strtoll(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || value <= 0)
+        return false;
+    *out = (int64_t)value;
+    return true;
+}
+
 /* Parse resource id from the last path segment and reject malformed ids. */
 static bool parse_positive_path_id(const char *path, int64_t *id_out)
 {
     const char *last = strrchr(path, '/');
-    char *end = NULL;
-    long long value;
-
     if (!id_out)
         return false;
     *id_out = -1;
     if (!last || !last[1])
         return false;
-    value = strtoll(last + 1, &end, 10);
-    if (!end || *end != '\0' || value <= 0)
-        return false;
-    *id_out = (int64_t)value;
-    return true;
+    return store_parse_positive_i64(last + 1, id_out);
 }
 
 static bool path_eq(const char *path, const char *expected)
@@ -393,19 +400,13 @@ static bool parse_positive_form_id(const char *body, size_t body_len,
                                    const char *field, int64_t *id_out)
 {
     char raw[32];
-    char *end = NULL;
-    long long value;
 
     if (!id_out)
         return false;
     *id_out = -1;
     if (!web_form_field(body, body_len, field, raw, sizeof(raw)))
         return false; // raw-return-ok:form-field-absent-not-a-server-error
-    value = strtoll(raw, &end, 10);
-    if (!end || *end != '\0' || value <= 0)
-        return false;
-    *id_out = (int64_t)value;
-    return true;
+    return store_parse_positive_i64(raw, id_out);
 }
 
 /* POST /store/orders or /store/buy/:id — parse the order form, then gate

@@ -34,6 +34,11 @@
 void store_csrf_token(const char *context, char out[33]);
 void store_csrf_context(char *out, size_t outmax, int64_t product_id);
 void store_pow_reset_state(void);
+bool store_pow_verify_and_claim(int64_t product_id, const char *ts, const char *nonce);
+bool api_parse_zslp_limit(const char *path, size_t *limit_out);
+bool api_parse_collection_limit(const char *path, const char *key,
+                                size_t default_limit, size_t max_limit,
+                                size_t *limit_out);
 
 static char test_datadir[256];
 
@@ -1990,6 +1995,94 @@ static int test_store_json_products(void)
     return failures;
 }
 
+static int test_store_api_limit_hardening(void)
+{
+    static const struct { const char *query; bool ok; size_t limit; } cases[] = {
+        { "?not_limit=999", true, 50 },
+        { "?mylimit=1", true, 50 },
+        { "?foo=1&not_limit=999", true, 50 },
+        { "?foo=1&limit=10", true, 10 },
+        { "?not_limit=999&limit=64&foo=1", true, 64 },
+        { "?foo=limit=1", true, 50 },
+        { "?limit=+5", false, 50 },
+        { "?limit= 5", false, 50 },
+        { "?limit=999999999999999999999", false, 50 },
+        { "?limit=", false, 50 },
+        { "?limit=0", false, 50 },
+        { "?limit=65", false, 50 },
+        { "?limit=5x", false, 50 },
+        { "?limit=5&foo=1", true, 5 },
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        size_t limit = 0;
+        bool ok = api_parse_collection_limit(cases[i].query, "limit", 50, 64, &limit);
+        if (ok != cases[i].ok || limit != cases[i].limit)
+            ++failures;
+        limit = 0;
+        ok = api_parse_zslp_limit(cases[i].query, &limit);
+        if (ok != cases[i].ok || limit != cases[i].limit)
+            ++failures;
+    }
+    size_t limit = 0;
+    if (api_parse_zslp_limit(NULL, &limit) || api_parse_zslp_limit("/api", NULL))
+        ++failures;
+    printf("store: public API limit hardening: %d failures\n", failures);
+    return failures;
+}
+
+static int test_store_id_hardening(void)
+{
+    static const char *ids[] = {
+        "+1", "%2B1", "%201", " 1", "99999999999999999999999"
+    };
+    int failures = 0;
+    uint8_t response[4096];
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+        char path[128], body[128];
+        snprintf(path, sizeof(path), "/store/orders/%s", ids[i]);
+        size_t n = store_handle_request("GET", path, NULL, 0,
+                                        response, sizeof(response), test_datadir);
+        if (!n || !strstr((char *)response, "400 Bad Request"))
+            ++failures;
+        snprintf(body, sizeof(body), "product_id=%s", ids[i]);
+        n = store_handle_request("POST", "/store/orders", (const uint8_t *)body,
+                                 strlen(body), response, sizeof(response), test_datadir);
+        if (!n || !strstr((char *)response, "<h1>Invalid product</h1>"))
+            ++failures;
+    }
+    printf("store: path/form ID hardening: %d failures\n", failures);
+    return failures;
+}
+
+static int test_store_pow_numeric_hardening(void)
+{
+    static const char *nonces[] = { "-1", "+0", " 0", "99999999999999999999999" };
+    static const char *timestamps[] = {
+        "+1700000000", " 1700000000", "99999999999999999999999"
+    };
+    int failures = 0;
+    char ts[32], nonce[32], alias[64];
+    if (!solve_store_pow_fields(1, ts, sizeof(ts), nonce, sizeof(nonce)))
+        return 1;
+    for (size_t i = 0; i < sizeof(nonces) / sizeof(nonces[0]); ++i)
+        failures += store_pow_verify_and_claim(1, ts, nonces[i]);
+    for (size_t i = 0; i < sizeof(timestamps) / sizeof(timestamps[0]); ++i)
+        failures += store_pow_verify_and_claim(1, timestamps[i], nonce);
+    /* These aliases solve the live puzzle if the numeric parser accepts them. */
+    snprintf(alias, sizeof(alias), "+%s", nonce);
+    failures += store_pow_verify_and_claim(1, ts, alias);
+    snprintf(alias, sizeof(alias), " %s", nonce);
+    failures += store_pow_verify_and_claim(1, ts, alias);
+    snprintf(alias, sizeof(alias), "+%s", ts);
+    failures += store_pow_verify_and_claim(1, alias, nonce);
+    snprintf(alias, sizeof(alias), " %s", ts);
+    failures += store_pow_verify_and_claim(1, alias, nonce);
+    failures += !store_pow_verify_and_claim(1, ts, nonce);
+    printf("store: PoW numeric hardening: %d failures\n", failures);
+    return failures;
+}
+
 int test_store(void)
 {
     int failures = 0;
@@ -2020,6 +2113,9 @@ int test_store(void)
     failures += test_store_product_listing();
     failures += test_store_product_detail();
     failures += test_store_product_errors();
+    failures += test_store_api_limit_hardening();
+    failures += test_store_id_hardening();
+    failures += test_store_pow_numeric_hardening();
 
     /* ── Create order ─────────────────────────────────────── */
 

@@ -49,6 +49,7 @@
  * core/modules/net/src/onion_ratelimit.c, which classify /store/orders EXPENSIVE. */
 
 #include "base/hex.h"
+#include <errno.h>
 #include "controllers/store_controller_internal.h"
 #include "net/puzzle.h"
 
@@ -138,25 +139,43 @@ void store_pow_challenge(int64_t product_id, struct store_pow_challenge *out)
  * slot, so a flood of unsolved guesses cannot evict real buyers from the
  * ring. Declared in store_controller_internal.h; called from
  * store_handle_request() in store_controller.c. */
+static bool store_pow_parse_ts(const char *s, int64_t *out)
+{
+    char *end = NULL;
+    if (!s || s[0] < '0' || s[0] > '9')
+        return false; // raw-return-ok:malformed-client-field-not-a-server-error
+    errno = 0;
+    long long value = strtoll(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0')
+        return false; // raw-return-ok:malformed-client-field-not-a-server-error
+    *out = (int64_t)value;
+    return true;
+}
+
+static bool store_pow_parse_nonce(const char *s, uint64_t *out)
+{
+    char *end = NULL;
+    if (!s || s[0] < '0' || s[0] > '9')
+        return false; // raw-return-ok:malformed-client-field-not-a-server-error
+    errno = 0;
+    unsigned long long value = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0')
+        return false; // raw-return-ok:malformed-client-field-not-a-server-error
+    *out = (uint64_t)value;
+    return true;
+}
+
 bool store_pow_verify_and_claim(int64_t product_id,
                                 const char *pow_ts_str,
                                 const char *pow_nonce_str)
 {
     uint8_t token[32];
-    char *end = NULL;
-    long long ts;
-    unsigned long long nonce;
+    int64_t ts;
+    uint64_t nonce;
 
-    if (!pow_ts_str || !pow_ts_str[0] || !pow_nonce_str || !pow_nonce_str[0])
+    if (!store_pow_parse_ts(pow_ts_str, &ts) ||
+        !store_pow_parse_nonce(pow_nonce_str, &nonce))
         return false; // raw-return-ok:missing-puzzle-fields-refused-not-a-server-error
-
-    ts = strtoll(pow_ts_str, &end, 10);
-    if (!end || *end != '\0')
-        return false; // raw-return-ok:malformed-client-field-not-a-server-error
-    end = NULL;
-    nonce = strtoull(pow_nonce_str, &end, 10);
-    if (!end || *end != '\0')
-        return false; // raw-return-ok:malformed-client-field-not-a-server-error
 
     store_pow_gate_ready();
     store_pow_bind_product(product_id, token);
