@@ -907,26 +907,30 @@ static void addthread(vm *v, const zre_prog *p, thread **list, size_t *nl,
   }
 }
 
+static bool vm_consumes(const inst *in, unsigned char c) {
+  switch (in->op) {
+  case OP_CHAR: return c == in->c;
+  case OP_CLASS: return bm_get(in->cls, c);
+  case OP_ANY: return c != '\n';
+  default: return false;
+  }
+}
+
 static void vm_step(vm *v, const zre_prog *prog, const char *text,
                     size_t len, size_t sp, bool *matched, size_t *mslots) {
   bool cut = false;
-  v->gen++;
+  if (++v->gen == 0) {
+    memset(v->seen, 0, prog->ninst * sizeof(*v->seen));
+    v->gen = 1;
+  }
   for (size_t i = 0; i < v->ncur; i++) {
     thread *t = &v->cur[i];
     const inst *in = &prog->code[t->pc];
     switch (in->op) {
     case OP_CHAR:
-      if (sp < len && (uint8_t)text[sp] == in->c)
-        addthread(v, prog, &v->nxt, &v->nnxt, t->pc + 1, t->slots, sp + 1,
-                  len);
-      break;
     case OP_CLASS:
-      if (sp < len && bm_get(in->cls, (unsigned char)text[sp]))
-        addthread(v, prog, &v->nxt, &v->nnxt, t->pc + 1, t->slots, sp + 1,
-                  len);
-      break;
     case OP_ANY:
-      if (sp < len && text[sp] != '\n')
+      if (sp < len && vm_consumes(in, (unsigned char)text[sp]))
         addthread(v, prog, &v->nxt, &v->nnxt, t->pc + 1, t->slots, sp + 1,
                   len);
       break;
@@ -955,6 +959,21 @@ static bool vm_allocate(vm *v, size_t ninst) {
   return v->cur && v->nxt && v->stack && v->seen;
 }
 
+static void vm_release(vm *v) {
+  free(v->cur);
+  free(v->nxt);
+  free(v->stack);
+  free(v->seen);
+}
+
+static void vm_start(vm *v, const zre_prog *prog, size_t sp, size_t len) {
+  size_t init[ZRE_SLOTS];
+  for (size_t i = 0; i < ZRE_SLOTS; i++)
+    init[i] = ZRE_NOMATCH;
+  init[0] = sp;
+  addthread(v, prog, &v->cur, &v->ncur, 0, init, sp, len);
+}
+
 static void vm_capture(const zre_prog *prog, zre_span *caps, size_t max_caps,
                        const size_t *mslots) {
   size_t nspans = prog->ncap + 1;
@@ -969,20 +988,23 @@ static void vm_capture(const zre_prog *prog, zre_span *caps, size_t max_caps,
   }
 }
 
+static bool vm_args_valid(const zre_prog *prog, const char *text, size_t len,
+                           const zre_span *caps, size_t max_caps) {
+  return prog && (text || len == 0) && (caps || max_caps == 0);
+}
+
 bool zre_match(const zre_prog *prog, const char *text, size_t len,
                zre_span caps[], size_t max_caps) {
-  if (!prog || (!text && len > 0) || (!caps && max_caps > 0))
+  if (!vm_args_valid(prog, text, len, caps, max_caps))
     return false;
   size_t ninst = prog->ninst;
   vm v;
   memset(&v, 0, sizeof(v));
   if (!vm_allocate(&v, ninst)) {
-    free(v.cur);
-    free(v.nxt);
-    free(v.stack);
-    free(v.seen);
+    vm_release(&v);
     return false;
   }
+  v.gen = 1;
 
   bool matched = false;
   size_t mslots[ZRE_SLOTS];
@@ -992,12 +1014,7 @@ bool zre_match(const zre_prog *prog, const char *text, size_t len,
   for (size_t sp = 0; sp <= len; sp++) {
     if (!matched) {
       /* Lowest-priority thread: a match attempt starting here. */
-      size_t init[ZRE_SLOTS];
-      for (size_t i = 0; i < ZRE_SLOTS; i++)
-        init[i] = ZRE_NOMATCH;
-      init[0] = sp;
-      v.gen++;
-      addthread(&v, prog, &v.cur, &v.ncur, 0, init, sp, len);
+      vm_start(&v, prog, sp, len);
     }
     vm_step(&v, prog, text, len, sp, &matched, mslots);
     thread *tmp = v.cur;
@@ -1005,16 +1022,13 @@ bool zre_match(const zre_prog *prog, const char *text, size_t len,
     v.nxt = tmp;
     v.ncur = v.nnxt;
     v.nnxt = 0;
-    if (v.ncur == 0 && matched)
+    if ((v.ncur == 0 && matched) || sp == len)
       break;
   }
 
   if (matched && caps)
     vm_capture(prog, caps, max_caps, mslots);
-  free(v.cur);
-  free(v.nxt);
-  free(v.stack);
-  free(v.seen);
+  vm_release(&v);
   return matched;
 }
 

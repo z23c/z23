@@ -648,6 +648,20 @@ static void test_cli_read_error(void) {
   if (output) CHECK(fclose(output) == 0);
 }
 
+static void test_unanchored_thread_dedup(void) {
+  char text[4096];
+  memset(text, 'a', sizeof text);
+  zre_prog *p = compile("a*b");
+  CHECK(p != NULL);
+  if (!p) return;
+  CHECK(!zre_match(p, text, sizeof text, NULL, 0));
+  text[sizeof text - 1] = 'b';
+  zre_span cap = {ZRE_NOMATCH, ZRE_NOMATCH};
+  CHECK(zre_match(p, text, sizeof text, &cap, 1));
+  CHECK(cap.start == 0 && cap.end == sizeof text);
+  zre_free(p);
+}
+
 int main(void) {
   test_cli_usage_output();
   test_cli_bound();
@@ -670,6 +684,7 @@ int main(void) {
   test_adversarial();
   test_explicit_lengths();
   test_empty_fragment_alternatives();
+  test_unanchored_thread_dedup();
   if (failures) {
     fprintf(stderr, "zre: %d failure(s)\n", failures);
     return 1;

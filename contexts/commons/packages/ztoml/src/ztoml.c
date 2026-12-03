@@ -37,6 +37,15 @@ ztoml_err ztoml_init(ztoml *t, const char *doc, size_t len) {
 
 static int ztoml__ws(char c) { return c == ' ' || c == '\t'; }
 
+static int ztoml__newline(ztoml *t) {
+  if (t->doc[t->pos] == '\r' && t->pos + 1 < t->len &&
+      t->doc[t->pos + 1] == '\n') t->pos++;
+  if (t->doc[t->pos] != '\n') return 0;
+  t->pos++;
+  t->line++;
+  return 1;
+}
+
 /* Skip spaces/tabs and comments. Never crosses a newline. */
 static void ztoml__skip_inline(ztoml *t) {
   while (t->pos < t->len) {
@@ -44,7 +53,8 @@ static void ztoml__skip_inline(ztoml *t) {
     if (ztoml__ws(c)) {
       t->pos++;
     } else if (c == '#') {
-      while (t->pos < t->len && t->doc[t->pos] != '\n') t->pos++;
+      while (t->pos < t->len && t->doc[t->pos] != '\n' &&
+             t->doc[t->pos] != '\r') t->pos++;
     } else {
       break;
     }
@@ -117,7 +127,8 @@ static ztoml_err ztoml__basic_string(ztoml *t, ztoml_ev *ev) {
   (void)start;
   for (i = content; i < t->len; i++) {
     char c = t->doc[i];
-    if (c == '\n') return ztoml__fail(t, ZTOML_ERR_SYNTAX, i);
+    if (((unsigned char)c < 0x20 && c != '\t') || (unsigned char)c == 0x7f)
+      return ztoml__fail(t, ZTOML_ERR_SYNTAX, i);
     if (c == '\\') {
       i++;
       if (i >= t->len || t->doc[i] == '\n') break;
@@ -142,7 +153,8 @@ static ztoml_err ztoml__lit_string(ztoml *t, ztoml_ev *ev) {
   size_t content = start + 1, i;
   for (i = content; i < t->len; i++) {
     char c = t->doc[i];
-    if (c == '\n') return ztoml__fail(t, ZTOML_ERR_SYNTAX, i);
+    if (((unsigned char)c < 0x20 && c != '\t') || (unsigned char)c == 0x7f)
+      return ztoml__fail(t, ZTOML_ERR_SYNTAX, i);
     if (c == '\'') {
       ev->kind = ZTOML_EV_VALUE;
       ev->vtype = ZTOML_V_STR_LIT;
@@ -171,13 +183,26 @@ static size_t ztoml__strip_us(const char *p, size_t n, char *buf,
 
 /* Validate underscore placement: no leading/trailing/double, and a
  * digit on each side. */
+static int ztoml__digit(char c, int base) {
+  if (c >= '0' && c <= '9') return c - '0' < base;
+  return base == 16 && ((c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F'));
+}
+
+static int ztoml__number_base(const char *p, size_t n) {
+  if (n < 2 || p[0] != '0') return 10;
+  if (p[1] == 'x') return 16;
+  if (p[1] == 'o') return 8;
+  if (p[1] == 'b') return 2;
+  return 10;
+}
+
 static int ztoml__us_ok(const char *p, size_t n) {
-  size_t i;
-  for (i = 0; i < n; i++)
-    if (p[i] == '_') {
-      if (i == 0 || i + 1 == n) return 0;
-      if (p[i - 1] == '_' || p[i + 1] == '_') return 0;
-    }
+  int base = ztoml__number_base(p, n);
+  for (size_t i = 0; i < n; i++)
+    if (p[i] == '_' && (i == 0 || i + 1 == n ||
+        !ztoml__digit(p[i - 1], base) || !ztoml__digit(p[i + 1], base)))
+      return 0;
   return 1;
 }
 
@@ -186,7 +211,7 @@ static int ztoml__us_ok(const char *p, size_t n) {
 static ztoml_err ztoml__radix_shape(ztoml *t, char c, size_t n, size_t i,
                                     int neg, int *base) {
   *base = c == 'x' ? 16 : c == 'o' ? 8 : 2;
-  if (neg) return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->pos - n);
+  if (neg || i != 0) return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->pos - n);
   if (n - (i + 2) == 0)
     return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->pos - n);
   return ZTOML_OK;
@@ -223,6 +248,9 @@ static ztoml_err ztoml__number_shape(ztoml *t, const char *p, size_t n,
     if (err != ZTOML_OK) return err;
   }
   if (*base == 10) return ztoml__decimal_shape(t, p, n, i, is_float);
+  for (size_t j = 2; j < n; j++)
+    if (p[j] != '_' && !ztoml__digit(p[j], *base))
+      return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->pos - n + j);
   return ZTOML_OK;
 }
 
@@ -258,10 +286,10 @@ static ztoml_err ztoml__integer_neg(ztoml *t, ztoml_ev *ev, const char *buf,
                                     int base, size_t n) {
   char *end = NULL;
   long long v = strtoll(buf, &end, base);
-  if (errno == ERANGE || end == buf || *end != '\0')
-    return ztoml__fail(t, errno == ERANGE ? ZTOML_ERR_BADVALUE
-                                          : ZTOML_ERR_SYNTAX,
-                       t->pos - n);
+  if (errno == ERANGE || v < INT64_MIN)
+    return ztoml__fail(t, ZTOML_ERR_BADVALUE, t->pos - n);
+  if (end == buf || *end != '\0')
+    return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->pos - n);
   ev->i64 = (int64_t)v;
   return ZTOML_OK;
 }
@@ -399,6 +427,14 @@ static ztoml_err ztoml__pair(ztoml *t, ztoml_ev *ev) {
   return ZTOML_OK;
 }
 
+static ztoml_err ztoml__array_close(ztoml *t, ztoml_ev *ev) {
+  t->pos++;
+  t->arr_depth--;
+  if (t->arr_depth > 0) t->arr_after_value[t->arr_depth - 1] = 1;
+  ev->kind = ZTOML_EV_ARR_CLOSE;
+  return ZTOML_OK;
+}
+
 /* Inside an array: separators, elements, close. Newlines allowed. */
 static ztoml_err ztoml__array_next(ztoml *t, ztoml_ev *ev) {
   for (;;) {
@@ -406,11 +442,7 @@ static ztoml_err ztoml__array_next(ztoml *t, ztoml_ev *ev) {
     if (t->pos >= t->len)
       return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->len); /* unclosed [ */
     c = t->doc[t->pos];
-    if (c == '\n') {
-      t->pos++;
-      t->line++;
-      continue;
-    }
+    if (ztoml__newline(t)) continue;
     if (c == ',') {
       if (!t->arr_after_value[t->arr_depth - 1])
         return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->pos);
@@ -419,14 +451,7 @@ static ztoml_err ztoml__array_next(ztoml *t, ztoml_ev *ev) {
       t->arr_first[t->arr_depth - 1] = 0;
       continue;
     }
-    if (c == ']') {
-      t->pos++;
-      t->arr_depth--;
-      if (t->arr_depth > 0)
-        t->arr_after_value[t->arr_depth - 1] = 1; /* nested done */
-      ev->kind = ZTOML_EV_ARR_CLOSE;
-      return ZTOML_OK;
-    }
+    if (c == ']') return ztoml__array_close(t, ev);
     if (ztoml__ws(c) || c == '#') {
       ztoml__skip_inline(t);
       continue;
@@ -465,16 +490,16 @@ static ztoml_err ztoml__top_next(ztoml *t, ztoml_ev *ev) {
       return ZTOML_OK;
     }
     c = t->doc[t->pos];
-    if (c == '\n') {
-      t->pos++;
-      t->line++;
-      continue;
-    }
+    if (ztoml__newline(t)) continue;
     if (ztoml__ws(c) || c == '#') {
       ztoml__skip_inline(t);
       continue;
     }
-    if (c == '[') return ztoml__section(t, ev);
+    if (c == '[') {
+      if (!ztoml__line_start(t))
+        return ztoml__fail(t, ZTOML_ERR_SYNTAX, t->pos);
+      return ztoml__section(t, ev);
+    }
     /* After a pair value, the next token must start a new line. */
     if (ztoml__bare_key_char(c)) {
       /* Bare keys only at line start: TOML pair per line. We accept
@@ -555,7 +580,7 @@ static size_t ztoml__unicode(const char *ptr, size_t len, size_t *i,
                               int ndigits, char *dst, size_t cap, size_t out) {
   uint32_t cp = 0;
   int k;
-  if (*i + (size_t)ndigits > len) return SIZE_MAX;
+  if (*i > len || (size_t)ndigits > len - *i) return SIZE_MAX;
   for (k = 0; k < ndigits; k++) {
     int v = ztoml__hexval(ptr[*i + (size_t)k]);
     if (v < 0) return SIZE_MAX;

@@ -212,6 +212,7 @@ static void test_err(void) {
       {"k = _1", ZTOML_ERR_SYNTAX},
       {"k = 1__2", ZTOML_ERR_SYNTAX},
       {"k = 9223372036854775808", ZTOML_ERR_BADVALUE},
+      {"k = -9223372036854775809", ZTOML_ERR_BADVALUE},
       {"k = 1e999", ZTOML_ERR_BADVALUE},
       {"k = 5.", ZTOML_ERR_SYNTAX},
       {"k = .5", ZTOML_ERR_SYNTAX},
@@ -545,7 +546,65 @@ static void test_escaped_physical_newline(void) {
   evlog log;
   CHECK(parse_all("k=\"a\\\nb\"", &log) == ZTOML_ERR_SYNTAX);
 }
+
+static void test_crlf(void) {
+  evlog log;
+  ztoml t;
+  ztoml_ev ev;
+  ztoml_err e;
+  const char *doc = "# header\r\n[a]\r\nk=[1, # item\r\n2]\r\n";
+  CHECK(parse_all(doc, &log) == ZTOML_OK);
+  CHECK(log.n == 7 && log.ev[0].kind == ZTOML_EV_SECTION &&
+        log.ev[3].i64 == 1 && log.ev[4].i64 == 2);
+  CHECK(ztoml_init(&t, doc, strlen(doc)) == ZTOML_OK);
+  do { e = ztoml_next(&t, &ev); }
+  while (e == ZTOML_OK && ev.kind != ZTOML_EV_DONE);
+  CHECK(e == ZTOML_OK && ev.kind == ZTOML_EV_DONE);
+  CHECK(t.line == 5);
+  CHECK(parse_all("k=1\rnext=2", &log) == ZTOML_ERR_SYNTAX);
+  CHECK(parse_all("# comment\rnext=2", &log) == ZTOML_ERR_SYNTAX);
+  CHECK(parse_all("k=\"a\r\nb\"", &log) == ZTOML_ERR_SYNTAX);
+}
+
+static void test_depth_limit(void) {
+  _Static_assert((size_t)ZTOML_MAX_DEPTH <= (SIZE_MAX - 5) / 2,
+                 "depth fixture size overflows");
+  static char doc[2 * (size_t)ZTOML_MAX_DEPTH + 5];
+  size_t depth = ZTOML_MAX_DEPTH;
+  evlog log;
+  memcpy(doc, "k=", 2);
+  memset(doc + 2, '[', depth);
+  memset(doc + 2 + depth, ']', depth);
+  doc[2 + 2 * depth] = '\0';
+  CHECK(parse_all(doc, &log) == ZTOML_OK);
+  CHECK(log.n == 2 * depth + 2);
+}
+
+static void test_adversarial_tokens(void) {
+  static const char *bad[] = {
+    "k=1_e2", "k=1e_2", "k=1_.2", "k=0x_ff", "k=0x+1",
+    "k=+0x1", "k=0b1_2", "k=1 [section]", "[a] [b]",
+    "k=\"a\001b\"", "k='a\177b'", "k=\"a\rb\""
+  };
+  evlog log;
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+    CHECK(parse_all(bad[i], &log) == ZTOML_ERR_SYNTAX);
+  CHECK(parse_all("k=0xAB_CD", &log) == ZTOML_OK);
+  CHECK(log.ev[1].i64 == 0xABCD);
+  {
+    const char doc[] = {'k', '=', '"', 'a', 0, 'b', '"'};
+    ztoml t;
+    ztoml_ev ev;
+    CHECK(ztoml_init(&t, doc, sizeof doc) == ZTOML_OK);
+    CHECK(ztoml_next(&t, &ev) == ZTOML_OK);
+    CHECK(ztoml_next(&t, &ev) == ZTOML_ERR_SYNTAX);
+  }
+}
+
 int main(void) {
+  test_depth_limit();
+  test_crlf();
+  test_adversarial_tokens();
   test_basic_escape_validation();
   test_basic_escape_controls();
   test_escaped_physical_newline();
