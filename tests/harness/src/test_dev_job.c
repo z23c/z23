@@ -1127,6 +1127,46 @@ _test_next:;
     free(saved_root); return failures;
 }
 
+static bool dj_fixed_goal(const char *task, const char *goal, const char *head)
+{
+    struct dj_call c;
+    dj_begin(&c);
+    bool ok = json_push_kv_str(&c.input, "operation", "start") &&
+        json_push_kv_str(&c.input, "cwd", g_repo) &&
+        json_push_kv_str(&c.input, "expected_head", head) &&
+        json_push_kv_str(&c.input, "task", task);
+    if (ok) zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
+    struct json_value handle = {0};
+    ok = ok && dj_ok(&c) && zcl_dev_job_read_handle(dj_str(&c, "job_id"), &handle);
+    const struct json_value *argv = json_get(&handle, "argv");
+    ok = ok && json_size(argv) == 4 &&
+        !strcmp(json_get_str(json_at(argv, 0)), "devbuild") &&
+        !strcmp(json_get_str(json_at(argv, 1)), "--wait") &&
+        !strcmp(json_get_str(json_at(argv, 2)), "make") &&
+        !strcmp(json_get_str(json_at(argv, 3)), goal);
+    json_free(&handle); dj_end(&c);
+    return ok;
+}
+
+static int dj_fixed_goals(void)
+{
+    int failures = 0;
+    const char *rev[] = {"git", "rev-parse", "HEAD", NULL};
+    char head[128];
+    TEST("dev.fleet.job: fixed goals use admitted exact argv") {
+        ASSERT_EQ(zcl_spawn_capture_in_dir_observed(rev, g_repo, head, sizeof head, 15000, NULL), 0);
+        head[strcspn(head, "\r\n")] = 0;
+        g_no_child = true;
+        ASSERT(dj_fixed_goal("build", "z23", head));
+        ASSERT(dj_fixed_goal("lint", "lint", head));
+        ASSERT(dj_fixed_goal("dev-bin", "dev-bin", head));
+        ASSERT(dj_fixed_goal("lint-fast-preflight", "lint-fast-preflight", head));
+        PASS();
+    } _test_next:;
+    g_no_child = false;
+    return failures;
+}
+
 int test_dev_job(void);
 int test_dev_job(void)
 {
@@ -1150,6 +1190,7 @@ int test_dev_job(void)
     failures += dj_fleet_cache_peer_case();
     failures += dj_fleet_cache_registry_case();
     failures += dj_fleet_cache_cli_case();
+    failures += dj_fixed_goals();
     failures += dj_android_cases(&hooks);
 
     TEST("dev.fleet.job: unsafe peer is rejected before SSH") {

@@ -301,7 +301,8 @@ z23-dev dev fleet job --operation=start --peer=<peer> --peer_binary=<absolute-z2
 z23-dev dev fleet job --operation=wait --peer=<same-peer> --peer_binary=<same-binary> --job_id=<returned-id> --timeout_s=30
 ```
 
-Use `--task=build` or `--task=lint` without a group for the corresponding
+Use `--task=build`, `--task=dev-bin`, `--task=lint` or
+`--task=lint-fast-preflight` without a group for the corresponding
 fixed Make target. Omit peer and slot to use the same interface locally.
 The receiver requires a registered workspace with matching HEAD and clean
 tracked files before submission. Keep ownership of that workspace while the

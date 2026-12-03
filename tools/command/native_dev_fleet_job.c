@@ -110,6 +110,15 @@ static bool fj_test_args(struct json_value *args, const char *group, bool no_cac
     return ok && (!no_cache || fj_add_arg(args, "T_FAST_EXACT_ARGS=--no-cache"));
 }
 
+static const char *fj_make_goal(const char *task)
+{
+    if (!strcmp(task, "build")) return "z23";
+    if (!strcmp(task, "lint")) return "lint";
+    if (!strcmp(task, "dev-bin")) return "dev-bin";
+    if (!strcmp(task, "lint-fast-preflight")) return "lint-fast-preflight";
+    return NULL;
+}
+
 static void fj_local_start(const struct zcl_command_request *request,
                            struct zcl_command_reply *reply, const char *cwd,
                            const char *head, const char *task, const char *group, bool no_cache)
@@ -119,7 +128,10 @@ static void fj_local_start(const struct zcl_command_request *request,
     json_init(&args); json_set_array(&args);
     bool ok = fj_add_arg(&args, "devbuild") && fj_add_arg(&args, "--wait") && fj_add_arg(&args, "make");
     if (!strcmp(task, "test")) ok = ok && fj_test_args(&args, group, no_cache);
-    else ok = ok && fj_add_arg(&args, !strcmp(task, "build") ? "z23" : "lint");
+    else {
+        const char *goal = fj_make_goal(task);
+        ok = ok && goal && fj_add_arg(&args, goal);
+    }
     ok = ok && json_push_kv(&input, "argv", &args) && json_push_kv_str(&input, "cwd", cwd);
     json_free(&args);
     if (!ok) { json_free(&input); fj_fail(reply, "JOB_INPUT_FAILED", "could not construct job"); return; }
@@ -244,7 +256,7 @@ static bool fj_start_valid(const char *cwd, const char *head, const char *task,
                            const char *group)
 {
     if (!fj_path(cwd) || !fj_head(head)) return false;
-    if (strcmp(task, "build") && strcmp(task, "test") && strcmp(task, "lint")) return false;
+    if (strcmp(task, "test") && !fj_make_goal(task)) return false;
     if (strcmp(task, "test")) return !*group;
     char full[ZCL_TEST_GROUP_FULL_MAX];
     return fj_token(group, 95) && zcl_test_group_resolve_exact(group, full);

@@ -3438,7 +3438,7 @@ ZCL_COMMAND_DEV_READ(
 ZCL_COMMAND_DEV_COMMAND(
     "dev.fleet.job", "dev.fleet", "",
     "Start or observe a typed development job on an SSH peer",
-    "Accepts only build, lint or a registered test group. A remote peer is "
+    "Accepts build, dev-bin, lint, lint-fast-preflight or a registered test group. A remote peer is "
     "reached through authorized SSH; the receiver validates the workspace "
     "and observed HEAD and uses its local job and host admission rail. "
     "For a test start, no_cache:true requests uncached execution. "
