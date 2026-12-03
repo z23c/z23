@@ -91,6 +91,7 @@ struct db_store_order_view {
 
 struct db_store_pending_payment {
     int64_t id;
+    int64_t product_id;
     char payment_addr[STORE_ORDER_ADDR_MAX + 1];
     int64_t amount_zatoshi;
     char customer_addr[STORE_ORDER_ADDR_MAX + 1];
@@ -140,6 +141,15 @@ int db_store_order_list_pending_payments(struct node_db *ndb,
                                          int64_t min_created_at,
                                          int64_t after_id);
 bool db_store_order_mark_paid(struct node_db *ndb, int64_t id, int status);
+/* Same keyset payment page, filtered by status; includes deleted products. */
+int db_store_order_list_payments_by_status(struct node_db *ndb,
+    struct db_store_pending_payment *out, size_t max,
+    int64_t min_created_at, int64_t after_id, int status);
+/* Durable conditional fulfillment transition. False includes a lost claim.
+ * Requires autocommit. A false zslp_mint return releases PAID->PENDING;
+ * failed PAID->SENT persistence retains PAID, warned on subsequent passes. */
+bool db_store_order_transition(struct node_db *ndb, int64_t id,
+                                int expected, int status);
 
 /* Total STORE_ORDER_PENDING rows currently in the table. Used by the
  * order-create gate to refuse new orders once the pending pool is full

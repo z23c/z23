@@ -42,6 +42,7 @@
 #include "storage/progress_store.h"
 #include "support/cleanse.h"
 #include "util/safe_alloc.h"
+#include "util/thread_registry.h"
 #include "validation/main_constants.h"
 #include "validation/main_state.h"
 #include "validation/txmempool.h"
@@ -55,6 +56,77 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+
+void store_csrf_token(const char *context, char out[33]);
+
+struct tstp_csrf_gate {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int ready;
+    bool release;
+};
+
+struct tstp_csrf_worker {
+    struct tstp_csrf_gate *gate;
+    char token[33];
+};
+
+static void *tstp_csrf_run(void *arg)
+{
+    struct tstp_csrf_worker *worker = arg;
+    struct tstp_csrf_gate *gate = worker->gate;
+    pthread_mutex_lock(&gate->lock);
+    gate->ready++;
+    pthread_cond_broadcast(&gate->changed);
+    while (!gate->release)
+        pthread_cond_wait(&gate->changed, &gate->lock);
+    pthread_mutex_unlock(&gate->lock);
+    store_csrf_token("store:order:332", worker->token);
+    return NULL;
+}
+
+/* Run before catalog access so a fresh group process exercises first use.
+ * A condition-variable barrier, with no sleeps or timing assertions. */
+static int tstp_csrf_concurrent(void)
+{
+    struct tstp_csrf_gate gate = {
+        .lock = PTHREAD_MUTEX_INITIALIZER,
+        .changed = PTHREAD_COND_INITIALIZER
+    };
+    struct tstp_csrf_worker workers[8] = {0};
+    pthread_t threads[8];
+    int count = 0;
+    for (int i = 0; i < 8; i++) {
+        workers[i].gate = &gate;
+        if (thread_registry_spawn("store-csrf", tstp_csrf_run,
+                                   &workers[i], &threads[i]) != 0)
+            break;
+        count++;
+    }
+    pthread_mutex_lock(&gate.lock);
+    while (gate.ready < count)
+        pthread_cond_wait(&gate.changed, &gate.lock);
+    gate.release = true;
+    pthread_cond_broadcast(&gate.changed);
+    pthread_mutex_unlock(&gate.lock);
+    bool ok = count == 8;
+    for (int i = 0; i < count; i++) {
+        int rc = pthread_join(threads[i], NULL);
+        ok = rc == 0 && ok;
+    }
+    char expected[33], other[33];
+    store_csrf_token("store:order:332", expected);
+    store_csrf_token("store:order:333", other);
+    for (int i = 0; i < count; i++)
+        ok = strcmp(workers[i].token, expected) == 0 && ok;
+    ok = strlen(expected) == 32 && strcmp(expected, other) != 0 && ok;
+    pthread_cond_destroy(&gate.changed);
+    pthread_mutex_destroy(&gate.lock);
+    printf("store_transparent_pay: concurrent CSRF first use... %s\n",
+           ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
 
 /* The customer address tokens are minted to. Mainnet form, because the
  * runner selects CHAIN_MAIN and that is what the store's validator takes. */
@@ -255,6 +327,127 @@ static int tstp_order_status(const char *datadir, int64_t order_id)
         status = view.status;
     node_db_close(&ndb);
     return status;
+}
+
+struct tstp_claim_fixture {
+    char datadir[256];
+    struct node_db ndb;
+    struct store_buyer_offer offer;
+    int64_t order_id;
+    bool raced;
+};
+
+static bool tstp_claim_setup(struct tstp_claim_fixture *f)
+{
+    size_t count = 0;
+    char address[128];
+    uint8_t hash160[20];
+    test_make_tmpdir(f->datadir, sizeof(f->datadir), "store_s332", "claim");
+    if (!store_buyer_catalog(f->datadir, &f->offer, 1, &count).ok || count != 1)
+        return false;
+    if (!tstp_open(f->datadir, &f->ndb))
+        return false;
+    bool ok = tstp_seed_tip(&f->ndb, TSTP_TIP) &&
+        tstp_taddr_for(0x33, address, sizeof(address), hash160);
+    if (!ok)
+        return false;
+    f->order_id = tstp_place_order(&f->ndb, f->offer.product_id,
+                                   address, f->offer.price_zatoshi);
+    return f->order_id > 0 && tstp_seed_utxo(&f->ndb, hash160,
+        f->offer.price_zatoshi, TSTP_TIP - 4, false, 0x33);
+}
+
+static uint64_t tstp_claim_balance(const struct tstp_claim_fixture *f)
+{
+    return zslp_balance(f->datadir, f->offer.token_id, TSTP_CUSTOMER);
+}
+
+/* Pause worker A after it has read its pending page. Worker B completes on
+ * another connection, then A resumes with its stale page. This deterministically
+ * reproduces the concurrent double-mint interleaving without scheduling luck. */
+static int tstp_claim_interleave(unsigned event, void *arg, void *stmt,
+                                  void *elapsed)
+{
+    struct tstp_claim_fixture *f = arg;
+    (void)event;
+    (void)elapsed;
+    const char *sql = sqlite3_sql(stmt);
+    if (!f->raced && sql && strstr(sql, "SELECT o.id,o.payment_addr")) {
+        f->raced = true;
+        store_process_payments(f->datadir);
+    }
+    return 0;
+}
+
+static int tstp_claim_stale_page(void)
+{
+    int failures = 0;
+    struct tstp_claim_fixture f = {0};
+    bool setup = tstp_claim_setup(&f);
+    TSTP_CHECK("claim fixture", setup);
+    if (setup) {
+        uint64_t before = tstp_claim_balance(&f);
+        int rc = sqlite3_trace_v2(f.ndb.db, SQLITE_TRACE_PROFILE,
+                                   tstp_claim_interleave, &f);
+        store_process_payments_with_db(&f.ndb, f.datadir, TSTP_TIP);
+        int stopped = sqlite3_trace_v2(f.ndb.db, 0, NULL, NULL);
+        TSTP_CHECK("stale pending page cannot mint twice",
+            rc == SQLITE_OK && stopped == SQLITE_OK && f.raced &&
+            tstp_order_status(f.datadir, f.order_id) == STORE_ORDER_SENT &&
+            tstp_claim_balance(&f) == before + (uint64_t)f.offer.tokens_per_purchase);
+    }
+    if (f.ndb.open)
+        node_db_close(&f.ndb);
+    test_cleanup_tmpdir(f.datadir);
+    return failures;
+}
+
+static bool tstp_stranded_restart(struct tstp_claim_fixture *f, uint64_t before)
+{
+    struct db_store_pending_payment stranded[1];
+    int surfaced = db_store_order_list_payments_by_status(&f->ndb,
+        stranded, 1, INT64_MIN, 0, STORE_ORDER_PAID);
+    store_process_payments(f->datadir);
+    return surfaced == 1 && stranded[0].id == f->order_id &&
+        stranded[0].product_id == f->offer.product_id &&
+        stranded[0].amount_zatoshi == f->offer.price_zatoshi &&
+        tstp_order_status(f->datadir, f->order_id) == STORE_ORDER_PAID &&
+        tstp_claim_balance(f) == before + (uint64_t)f->offer.tokens_per_purchase;
+}
+
+static int tstp_claim_failures(void)
+{
+    int failures = 0;
+    struct tstp_claim_fixture f = {0};
+    bool setup = tstp_claim_setup(&f);
+    TSTP_CHECK("failure fixture", setup);
+    if (setup) {
+        uint64_t before = tstp_claim_balance(&f);
+        bool injected = sqlite3_exec(f.ndb.db,
+            "CREATE TRIGGER s332_no_mint BEFORE INSERT ON zslp_balances "
+            "BEGIN SELECT RAISE(ABORT,'s332 mint failure'); END",
+            NULL, NULL, NULL) == SQLITE_OK;
+        store_process_payments_with_db(&f.ndb, f.datadir, TSTP_TIP);
+        TSTP_CHECK("mint failure releases claim for retry", injected &&
+            tstp_order_status(f.datadir, f.order_id) == STORE_ORDER_PENDING &&
+            tstp_claim_balance(&f) == before);
+        bool changed = sqlite3_exec(f.ndb.db,
+            "DROP TRIGGER s332_no_mint;"
+            "CREATE TRIGGER s332_no_sent BEFORE UPDATE OF status ON orders "
+            "WHEN NEW.status=2 BEGIN SELECT RAISE(ABORT,'s332 sent failure'); END",
+            NULL, NULL, NULL) == SQLITE_OK;
+        store_process_payments_with_db(&f.ndb, f.datadir, TSTP_TIP);
+        store_process_payments_with_db(&f.ndb, f.datadir, TSTP_TIP);
+        TSTP_CHECK("successful retry retains claim when SENT write fails", changed &&
+            tstp_order_status(f.datadir, f.order_id) == STORE_ORDER_PAID &&
+            tstp_claim_balance(&f) == before + (uint64_t)f.offer.tokens_per_purchase);
+        TSTP_CHECK("stranded PAID is surfaced on restart without double mint",
+            tstp_stranded_restart(&f, before));
+    }
+    if (f.ndb.open)
+        node_db_close(&f.ndb);
+    test_cleanup_tmpdir(f.datadir);
+    return failures;
 }
 
 enum {
@@ -895,6 +1088,9 @@ int test_store_transparent_pay(void)
 
     printf("\n=== store transparent payment ===\n");
 
+    failures += tstp_csrf_concurrent();
+    failures += tstp_claim_stale_page();
+    failures += tstp_claim_failures();
     failures += tstp_exact_chain_payment();
 
     test_make_tmpdir(datadir, sizeof(datadir), "store_transparent_pay",

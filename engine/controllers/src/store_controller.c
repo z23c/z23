@@ -8,6 +8,7 @@
 #include "controllers/store_controller_internal.h"
 #include "controllers/web_form.h"
 #include "controllers/zslp_controller.h"
+#include "util/sync.h"
 /* store_confirmed_payment tells a shielded order address from a transparent
  * one (wallet_addr_is_sapling), and turns a t-address into the hash160 that
  * wallet_utxos keys on (wallet_decode_address). */
@@ -360,19 +361,21 @@ static bool store_parse_access_query(const char *path,
  * capability as direct submission — no amplification from the victim
  * browser. */
 static unsigned char s_csrf_key[32];
-static bool s_csrf_key_ready = false;
+static zcl_once_t s_csrf_once = ZCL_ONCE_INIT;
 
 static void store_csrf_init(void)
 {
-    if (s_csrf_key_ready) return;
     GetRandBytes(s_csrf_key, sizeof(s_csrf_key));
-    s_csrf_key_ready = true;
 }
 
 /* Write 32-char lowercase-hex token for `context` into out (33 bytes incl NUL). */
 void store_csrf_token(const char *context, char out[33])
 {
-    store_csrf_init();
+    if (!zcl_once_call(&s_csrf_once, store_csrf_init)) {
+        LOG_ERROR("store", "CSRF key initialization failed");
+        memset(out, 0, 33);
+        return;
+    }
     struct hmac_sha256_ctx ctx;
     unsigned char mac[HMAC_SHA256_OUTPUT_SIZE];
     hmac_sha256_init(&ctx, s_csrf_key, sizeof(s_csrf_key));
@@ -684,24 +687,29 @@ static bool store_reconcile_pending_order(
     if (received < order->amount_zatoshi)
         return true;
 
-    /* Payment confirmed — mint tokens FIRST, then update status.
-     * This ensures we never show "Tokens Sent" if mint failed.
-     * A mint failure is NOT terminal: the common cause is
-     * projection lag (the ZSLP ledger backfill has not folded the
-     * token's block yet, so the baton is not VALID — self-heals
-     * once the tip settles and the catchup projection advances),
-     * and a CONFIRMED payment must never strand an order as FAILED
-     * for a transient cause. Leave the order in the pending scan so
-     * the next cycle retries; a paid order is never pruned. */
+    /* A durable PAID claim excludes other workers, including workers with
+     * stale pending pages. Never hold a SQLite write transaction over mint:
+     * mint opens the same database. A crash or failed SENT write leaves PAID
+     * for a stranded-PAID warning next pass rather than a second mint. */
+    if (!db_store_order_transition(ndb, order_id,
+                                    STORE_ORDER_PENDING, STORE_ORDER_PAID))
+        return true;
     if (!zslp_mint(datadir, token_id, cust_addr,
                    (uint64_t)order->tokens_per_purchase)) {
+        /* A false zslp_mint return releases PAID->PENDING for retry.
+         * A failed PAID->SENT write below retains PAID and warns next pass. */
+        if (!db_store_order_transition(ndb, order_id,
+                                        STORE_ORDER_PAID, STORE_ORDER_PENDING))
+            LOG_ERROR("store", "order #%lld mint failed; claim release failed",
+                      (long long)order_id);
         printf("Store: order #%lld paid but mint not yet possible "
                "(projection lag?) — retrying next scan for %s\n",
                (long long)order_id, cust_addr);
         fflush(stdout);
         return true;
     }
-    if (!db_store_order_mark_paid(ndb, order_id, STORE_ORDER_SENT)) {
+    if (!db_store_order_transition(ndb, order_id,
+                                    STORE_ORDER_PAID, STORE_ORDER_SENT)) {
         printf("Store: order #%lld payment processed but status "
                "persist failed\n", (long long)order_id);
         fflush(stdout);
@@ -729,6 +737,27 @@ static int store_prune_unpaid(struct node_db *ndb, int64_t order_id, bool paid,
     return 1;
 }
 
+/* Warn every stranded claim, without retrying an ambiguous mint. No log
+ * budget: every PAID order must remain visible on every reconciliation pass. */
+static void store_warn_stranded_paid(struct node_db *ndb)
+{
+    struct db_store_pending_payment page[64];
+    const size_t max = sizeof(page) / sizeof(page[0]);
+    int64_t after_id = 0;
+    for (;;) {
+        int n = db_store_order_list_payments_by_status(ndb, page, max,
+            INT64_MIN, after_id, STORE_ORDER_PAID);
+        for (int i = 0; i < n; ++i)
+            LOG_WARN("store", "stranded PAID order id=%lld product_id=%lld "
+                     "amount=%lld zatoshi; mint outcome requires operator reconciliation",
+                     (long long)page[i].id, (long long)page[i].product_id,
+                     (long long)page[i].amount_zatoshi);
+        if (n <= 0 || (size_t)n < max)
+            break;
+        after_id = page[n - 1].id;
+    }
+}
+
 /* Background payment processor — called periodically from boot.c.
  * Checks pending orders for payments, mints tokens when paid.
  *
@@ -745,6 +774,8 @@ void store_process_payments_with_db(struct node_db *ndb,
                                     int64_t wallet_scanned_height)
 {
     if (!ndb || !ndb->open || !datadir) return;
+
+    store_warn_stranded_paid(ndb);
 
     /* Require minimum 3 confirmations to prevent reorg-based double-spend
      * (payment reversed but tokens already minted). */

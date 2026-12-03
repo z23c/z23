@@ -4,6 +4,7 @@
 #include "util/log_macros.h"
 #include "models/store.h"
 #include "models/model_text.h"
+#include "util/ar_step_readonly.h"
 #include <string.h>
 #include <time.h>
 
@@ -397,6 +398,14 @@ int db_store_order_list_pending_payments(struct node_db *ndb,
                                          int64_t min_created_at,
                                          int64_t after_id)
 {
+    return db_store_order_list_payments_by_status(ndb, out, max,
+        min_created_at, after_id, STORE_ORDER_PENDING);
+}
+
+int db_store_order_list_payments_by_status(struct node_db *ndb,
+    struct db_store_pending_payment *out, size_t max,
+    int64_t min_created_at, int64_t after_id, int status)
+{
     sqlite3_stmt *s = NULL;
     int count = 0;
 
@@ -408,13 +417,13 @@ int db_store_order_list_pending_payments(struct node_db *ndb,
      * newer unpaid ones was never scanned. */
     AR_PREPARE_RET(ndb, s,
             "SELECT o.id,o.payment_addr,o.amount_zatoshi,o.customer_addr,"
-            "p.token_id,p.tokens_per_purchase,o.created_at "
+            "p.token_id,p.tokens_per_purchase,o.created_at,o.product_id "
             "FROM orders o LEFT JOIN products p ON o.product_id = p.id "
             "WHERE o.status = ? AND o.created_at > ? AND o.id > ? "
             "ORDER BY o.id ASC LIMIT ?",
             0);
 
-    AR_BIND_INT(s, 1, STORE_ORDER_PENDING);
+    AR_BIND_INT(s, 1, status);
     AR_BIND_INT(s, 2, min_created_at);
     AR_BIND_INT(s, 3, after_id);
     AR_BIND_INT(s, 4, (int64_t)max);
@@ -425,9 +434,81 @@ int db_store_order_list_pending_payments(struct node_db *ndb,
         AR_READ_STR(s, 3, out[count].customer_addr, sizeof(out[count].customer_addr));
         AR_READ_STR(s, 4, out[count].token_id, sizeof(out[count].token_id));
         out[count].tokens_per_purchase = AR_COL_INT(s, 5);
-        out[count].created_at = AR_COL_INT(s, 6));
+        out[count].created_at = AR_COL_INT(s, 6);
+        out[count].product_id = AR_COL_INT(s, 7));
     AR_FINALIZE(s);
     return count;
+}
+
+static bool store_order_load_transition(struct node_db *ndb, int64_t id,
+                                         struct db_store_order *o)
+{
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_BOOL(ndb, s,
+        "SELECT product_id,customer_addr,payment_addr,amount_zatoshi,"
+        "payment_txid,mint_txid,status,created_at,paid_at FROM orders WHERE id=?");
+    AR_BIND_INT(s, 1, id);
+    if (ar_step_checked(s, "store order transition load", NULL) != ZCL_STEP_ROW) {
+        AR_FINALIZE(s);
+        return false; // raw-return-ok:order-absent-is-a-lost-claim
+    }
+    o->id = id;
+    o->product_id = AR_COL_INT(s, 0);
+    AR_READ_STR(s, 1, o->customer_addr, sizeof(o->customer_addr));
+    AR_READ_STR(s, 2, o->payment_addr, sizeof(o->payment_addr));
+    o->amount_zatoshi = AR_COL_INT(s, 3);
+    AR_READ_STR(s, 4, o->payment_txid, sizeof(o->payment_txid));
+    AR_READ_STR(s, 5, o->mint_txid, sizeof(o->mint_txid));
+    o->status = (int)AR_COL_INT(s, 6);
+    o->created_at = AR_COL_INT(s, 7);
+    o->has_paid_at = sqlite3_column_type(s, 8) != SQLITE_NULL;
+    o->paid_at = AR_COL_INT(s, 8);
+    AR_FINALIZE(s);
+    return true;
+}
+
+static bool store_order_transition_allowed(int expected, int status)
+{
+    return (expected == STORE_ORDER_PENDING && status == STORE_ORDER_PAID) ||
+        (expected == STORE_ORDER_PAID &&
+         (status == STORE_ORDER_PENDING || status == STORE_ORDER_SENT));
+}
+
+bool db_store_order_transition(struct node_db *ndb, int64_t id,
+                                int expected, int status)
+{
+    sqlite3_stmt *s = NULL;
+    struct db_store_order order = {0};
+    if (!ndb || !ndb->open || id <= 0 || !sqlite3_get_autocommit(ndb->db))
+        LOG_FAIL("store", "order transition requires an open autocommit database");
+    if (!store_order_transition_allowed(expected, status))
+        LOG_FAIL("store", "invalid order fulfillment transition %d -> %d", expected, status);
+    if (!store_order_load_transition(ndb, id, &order))
+        return false; // raw-return-ok:order-absent-is-a-lost-claim
+    order.status = status;
+    order.has_paid_at = status != STORE_ORDER_PENDING;
+    order.paid_at = order.has_paid_at ? (int64_t)platform_time_wall_time_t() : 0;
+    struct ar_callbacks *cbs = store_order_callbacks_ready();
+    AR_BEGIN_SAVE(cbs, "store_order", &order, db_store_order_validate);
+    AR_PREPARE_BOOL(ndb, s,
+        "UPDATE orders SET status=?,paid_at=? WHERE id=? AND status=? RETURNING id");
+    AR_BIND_INT(s, 1, status);
+    if (order.has_paid_at)
+        AR_BIND_INT(s, 2, order.paid_at);
+    else
+        AR_BIND_NULL(s, 2);
+    AR_BIND_INT(s, 3, id);
+    AR_BIND_INT(s, 4, expected);
+    /* RETURNING belongs to this statement, unlike connection-wide changes().
+     * Step through DONE so commit errors also refuse the mint. */
+    enum zcl_step step = ar_step_checked(s, "store order transition", NULL);
+    bool claimed = step == ZCL_STEP_ROW;
+    bool done = claimed ? AR_STEP_DONE(s) : step == ZCL_STEP_DONE;
+    AR_FINALIZE(s);
+    if (!done)
+        LOG_FAIL("store", "order #%lld transition failed: %s",
+                 (long long)id, sqlite3_errmsg(ndb->db));
+    AR_FINISH_SAVE(cbs, &order, claimed);
 }
 
 bool db_store_order_mark_paid(struct node_db *ndb, int64_t id, int status)
