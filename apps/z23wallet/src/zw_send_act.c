@@ -266,6 +266,14 @@ static void open_confirm(struct zw_send *s, const struct zw_send_env *env)
 {
     if (!s->review_bound) bind_review(s, env->m);
     s->pending = s->form;
+    memset(s->memo_page, 0, sizeof(s->memo_page));
+    s->review_recipient = 0;
+    s->paged_recipients = false;
+    for (size_t i = 0; i < s->pending.n; i++) {
+        const char *memo;
+        if (s->pending.n > 1 && zw_trimmed(s->pending.to[i].memo, &memo) > ZW_REVIEW_MEMO_BYTES)
+            s->paged_recipients = true;
+    }
     s->pending_cat = zw_send_category(&s->pending);
     pending_lookalike(s, env->m);
     close_dlg(s);
@@ -866,10 +874,34 @@ static size_t index_of(const char *name, const char *prefix, size_t limit)
 }
 
 /* The steps that lead to a send; each acts only from its own dialog. */
+static bool review_memo_page(struct zw_send *s, const char *action)
+{
+    if (s->dlg != ZW_DLG_CONFIRM) return false;
+    if (s->paged_recipients && !strcmp(action, "send.review.next")) {
+        if ((size_t)s->review_recipient + 1 < s->pending.n) s->review_recipient++;
+        return true;
+    }
+    if (s->paged_recipients && !strcmp(action, "send.review.previous")) {
+        if (s->review_recipient) s->review_recipient--;
+        return true;
+    }
+    size_t row = index_of(action, "send.review.next.", s->pending.n);
+    bool next = row < s->pending.n;
+    if (!next) row = index_of(action, "send.review.prev.", s->pending.n);
+    if (row >= s->pending.n) return false;
+    const char *text;
+    size_t n = zw_trimmed(s->pending.to[row].memo, &text);
+    uint8_t *page = &s->memo_page[row];
+    if (next && ((size_t)*page + 1) * ZW_REVIEW_MEMO_BYTES < n) (*page)++;
+    if (!next && *page) (*page)--;
+    return true;
+}
+
 static bool act_steps(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
 {
     if (!strcmp(a, "send.confirm.go") && s->dlg == ZW_DLG_CONFIRM) {
         if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return true; }
+        if (s->paged_recipients && (size_t)s->review_recipient + 1 < s->pending.n) return true;
         if (s->pending_cat != ZW_CAT_DESHIELD) { commit(s, env, out); return true; }
         s->dlg = ZW_DLG_DESHIELD;
         gui_ui_focus(env->ui, "sd_no");
@@ -1090,7 +1122,7 @@ void zw_send_action(struct zw_send *s, const struct zw_send_env *env, const char
     bool read_only = env->m->requested == ZW_PROFILE_RELEASE2;
     if (read_only) zw_send_cancel_review(s, env->ui);
     if (s->dlg == ZW_DLG_URI && !strcmp(name, "send.uri.apply")) { apply_uri(s, env, out); return; }
-    if (act_steps(s, env, name, out) || act_unknown(s, env, name, out) || act_memo(s, env, name, out) ||
+    if (review_memo_page(s, name) || act_steps(s, env, name, out) || act_unknown(s, env, name, out) || act_memo(s, env, name, out) ||
         act_close(s, env, name) || act_card(s, env, name, out))
         return;
     if (s->dlg != ZW_DLG_NONE || read_only) return;

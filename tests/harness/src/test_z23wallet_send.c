@@ -2236,19 +2236,78 @@ static void payment_uri_boundaries(struct page *p)
 
 static void payment_uri_review_memo(struct page *p)
 {
-    static const char hex[] = "3f205c78633320c3a909f09f9982";
+    static const char hex[] = "3f205c78633320c3a9f09f9982";
     struct zw_send_out out;
     zw_send_clear_form(p->s, p->ui);
-    uri_enter(p, "zclassic:" Z0 "?amt=0.125&memo=3f205c78633320c3a909f09f9982");
+    uri_enter(p, "zclassic:" Z0 "?amt=0.125&memo=3f205c78633320c3a9f09f9982");
     page_frame(p, NULL);
     const struct zw_rcpt *recipient = &p->s->pending.to[0];
     char wire[2 * ZW_MEMO_MAX + 1];
-    CHECK("confirmation distinguishes literal question mark and escape from accented, control and emoji bytes",
+    CHECK("confirmation distinguishes literal question mark and escape from accented and emoji bytes",
           p->s->dlg == ZW_DLG_CONFIRM && gui_tree_find(p->t, "sc_memo_key1") >= 0 &&
-          !strcmp(node_label(p, "sc_memo1"), "? \\\\xc3 \\xc3\\xa9\\x09\\xf0\\x9f\\x99\\x82"));
+          !strcmp(node_label(p, "sc_memo1"), "? \\\\xc3 \\xc3\\xa9\\xf0\\x9f\\x99\\x82"));
     CHECK("review leaves the exact outgoing memo bytes intact",
           zw_memo_hex(recipient, wire, sizeof(wire)) && !strcmp(wire, hex));
     zw_send_action(p->s, &p->env, "send.close", &out);
+}
+
+static bool review_node_fits(const struct page *p, const char *id)
+{
+    int at = gui_tree_find(p->t, id);
+    if (at < 0) return false;
+    struct gui_rect r = p->t->nodes[at].frame;
+    return r.w > 0 && r.h > 0 && r.y >= 0 && r.y + r.h <= p->ui->h && r.x >= 0 && r.x + r.w <= p->ui->w;
+}
+
+static void fill_long_memo(struct page *p, size_t row)
+{
+    static const char *const addresses[] = { Z0, Z1, Z0 };
+    char id[32], memo[ZW_MEMO_MAX + 1];
+    for (size_t i = 0; i < ZW_MEMO_MAX - 4; i += 2) memcpy(memo + i, "\xc3\xa9", 2);
+    snprintf(memo + ZW_MEMO_MAX - 4, 5, "\tEND");
+    if (row) act(p, "send.add", NULL);
+    snprintf(id, sizeof(id), "s_addr%zu", row + 1);
+    type(p, id, addresses[row]);
+    snprintf(id, sizeof(id), "s_amt%zu", row + 1);
+    type(p, id, "0.01");
+    snprintf(id, sizeof(id), "send.memo.%zu", row + 1);
+    act(p, id, NULL);
+    type(p, "s_memo_edit", memo);
+    act(p, "send.memo.ok", NULL);
+}
+
+static bool read_memo_end(struct page *p, size_t row, int width, int height)
+{
+    char action[32], id[32];
+    snprintf(action, sizeof(action), "send.review.next.%zu", row + 1);
+    struct zw_send_out out;
+    for (size_t i = ZW_REVIEW_MEMO_BYTES; i < ZW_MEMO_MAX; i += ZW_REVIEW_MEMO_BYTES)
+        zw_send_action(p->s, &p->env, action, &out);
+    page_frame(p, NULL);
+    gui_ui_layout(p->ui, width, height);
+    snprintf(id, sizeof(id), "sc_memo%zu", row + 1);
+    const char *shown = node_label(p, id);
+    return strstr(shown, "\\x09END") && review_node_fits(p, id) && review_node_fits(p, "sc_fee_v") &&
+           review_node_fits(p, "sc_cancel") && review_node_fits(p, row == 2 ? "sc_send" : "sc_next");
+}
+
+static void review_long_memos(struct page *p)
+{
+    zw_send_clear_form(p->s, p->ui);
+    for (size_t i = 0; i < 3; i++) fill_long_memo(p, i);
+    act(p, "send.review", NULL);
+    bool fit = true;
+    for (size_t i = 0; i < 3; i++) {
+        fit &= read_memo_end(p, i, 1100, 720);
+        fit &= read_memo_end(p, i, 800, 600);
+        act(p, "send.review.next", NULL);
+    }
+    CHECK("three full memos expose each final byte, fee and review actions at normal and compact size", fit);
+    CHECK("stale Next recipient on the final page cannot submit", p->s->dlg == ZW_DLG_CONFIRM && !p->s->runner);
+    act(p, "send.review.previous", NULL);
+    CHECK("prior recipient retains the reviewed memo byte range",
+          !strcmp(node_label(p, "sc_memo_range2"), "Memo bytes 481-512 of 512"));
+    act(p, "send.close", NULL);
 }
 
 static void payment_uri_replace_without_extras(struct page *p)
@@ -2299,6 +2358,7 @@ static void page_payment_uri(void)
     payment_uri_boundaries(&p);
     payment_uri_replace_without_extras(&p);
     payment_uri_review_memo(&p);
+    review_long_memos(&p);
     CHECK("opening links and replacing drafts never submits", zw_mock_calls(p.n.mock,"z_sendmany") == 0 &&
           zw_mock_calls(p.n.mock,"core.wallet.transaction.send") == 0);
     page_down(&p);

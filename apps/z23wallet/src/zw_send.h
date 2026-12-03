@@ -16,6 +16,7 @@
 
 #define ZW_SEND_RCPT_MAX 3     /* recipient boxes the page shows (the page scrolls) */
 #define ZW_MEMO_MAX 512        /* memo bytes (UTF-8), beta13's memo dialog limit */
+#define ZW_REVIEW_MEMO_BYTES 32 /* bound escaped lines in the confirmation viewport */
 #define ZW_MEMO_EDIT_MAX 1024  /* the memo editor holds more, so the counter can go red (beta13) */
 #define ZW_ADDR_MAX 128        /* address field bytes; a valid address is at most 95 */
 #define ZW_PAY_TO_MAX ZW_ADDR_MAX
@@ -224,6 +225,9 @@ struct zw_send {
     size_t memo_for;
     char dlg_title[96], dlg_body[1200], dlg_detail[700];
     struct zw_send_plan pending; /* the plan the confirm dialog shows and commits */
+    uint8_t memo_page[ZW_SEND_RCPT_MAX];
+    uint8_t review_recipient;
+    bool paged_recipients;
     enum zw_send_cat pending_cat;
     char pending_look[400];
     bool review_bound;

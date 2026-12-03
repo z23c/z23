@@ -252,15 +252,37 @@ static void amount_row(struct gui_tree *t, const char *id, const char *left, con
 
 /* Match the submitted memo's whitespace trimming. The renderer has an ASCII
  * fallback, so quote other bytes and literal backslashes reversibly. */
-static void confirm_memo(struct gui_tree *t, size_t row, const char *memo)
+static void memo_pager(struct gui_tree *t, size_t row, size_t start, size_t end, size_t total)
+{
+    char id[GUI_ID_MAX], action[32], label[64];
+    snprintf(id, sizeof(id), "sc_memo_nav%zu", row);
+    gui_box(t, id, GUI_ROW, GS_BODY);
+    gui_attr(t, GUI_A_GAP, 8);
+    snprintf(id, sizeof(id), "sc_memo_prev%zu", row);
+    snprintf(action, sizeof(action), "send.review.prev.%zu", row);
+    gui_button(t, id, GS_BUTTON_SECONDARY, "Previous", action);
+    if (!start) gui_flag(t, GUI_F_DISABLED);
+    snprintf(id, sizeof(id), "sc_memo_range%zu", row);
+    snprintf(label, sizeof(label), "Memo bytes %zu-%zu of %zu", start + 1, end, total);
+    gui_text(t, id, GS_BODY, label);
+    snprintf(id, sizeof(id), "sc_memo_next%zu", row);
+    snprintf(action, sizeof(action), "send.review.next.%zu", row);
+    gui_button(t, id, GS_BUTTON_SECONDARY, "Next", action);
+    if (end == total) gui_flag(t, GUI_F_DISABLED);
+    gui_end(t);
+}
+
+static void confirm_memo(struct gui_tree *t, size_t row, const char *memo, uint8_t page)
 {
     static const char digits[] = "0123456789abcdef";
     const char *text;
     size_t n = zw_trimmed(memo, &text);
     if (!n) return;
-    char shown[4 * ZW_MEMO_MAX + 1], id[GUI_ID_MAX];
+    size_t start = page * ZW_REVIEW_MEMO_BYTES;
+    size_t end = start + ZW_REVIEW_MEMO_BYTES < n ? start + ZW_REVIEW_MEMO_BYTES : n;
+    char shown[4 * ZW_REVIEW_MEMO_BYTES + 1], id[GUI_ID_MAX];
     size_t used = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = start; i < end; i++) {
         unsigned char c = (unsigned char)text[i];
         if (c < 0x20 || c > 0x7e) {
             shown[used++] = '\\';
@@ -273,7 +295,7 @@ static void confirm_memo(struct gui_tree *t, size_t row, const char *memo)
         }
     }
     shown[used] = 0;
-    if (used != n) {
+    if (used != end - start) {
         snprintf(id, sizeof(id), "sc_memo_key%zu", row);
         gui_text(t, id, GS_MUTED, "Memo uses \\xHH for UTF-8 bytes and \\\\ for a backslash.");
         gui_flag(t, GUI_F_WRAP);
@@ -281,6 +303,7 @@ static void confirm_memo(struct gui_tree *t, size_t row, const char *memo)
     snprintf(id, sizeof(id), "sc_memo%zu", row);
     gui_text(t, id, GS_MUTED, shown);
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
+    if (n > ZW_REVIEW_MEMO_BYTES) memo_pager(t, row, start, end, n);
 }
 
 /* The recipients a payment pays, without the auto-shielded change output. */
@@ -296,11 +319,12 @@ static void confirm_rows(struct gui_tree *t, const struct zw_send *s, const stru
         int64_t z = 0;
         zw_amount_text(s->pending.to[i].amount, &z);
         total += z;
+        if (s->paged_recipients && i != s->review_recipient) continue;
         split_addr(trimmed, addr, sizeof(addr));
         zw_money(z, zw_test_coin_units(m), amt, sizeof(amt));
         snprintf(id, sizeof(id), "sc_to%zu", i + 1);
         amount_row(t, id, addr, amt, GS_BODY);
-        if (trimmed[0] == 'z') confirm_memo(t, i + 1, s->pending.to[i].memo);
+        if (trimmed[0] == 'z') confirm_memo(t, i + 1, s->pending.to[i].memo, s->memo_page[i]);
     }
     zw_money(s->pending.fee, zw_test_coin_units(m), amt, sizeof(amt));
     amount_row(t, "sc_fee", "Miner Fee", amt, GS_BODY);
@@ -364,16 +388,22 @@ static void confirm_dialog(struct gui_tree *t, const struct zw_send *s, const st
     gui_text(t, "sc_from_addr", GS_BODY, from);
     gui_flag(t, GUI_F_WRAP | GUI_F_SELECTABLE | GUI_F_FOCUSABLE);
     zw_group_end(t, 12, 8);
-    zw_group_begin(t, "sc_tobox", "To", 12, 12, false);
+    char to[64] = "To";
+    if (s->paged_recipients)
+        snprintf(to, sizeof(to), "To - recipient %u of %zu", (unsigned)s->review_recipient + 1, s->pending.n);
+    zw_group_begin(t, "sc_tobox", to, 12, 12, false);
     confirm_rows(t, s, m);
     zw_group_end(t, 12, 8);
     confirm_warnings(t, s, m);
-    const struct gui_dialog_button b[2] = {
+    bool next = s->paged_recipients && (size_t)s->review_recipient + 1 < s->pending.n;
+    const struct gui_dialog_button b[3] = {
         { "sc_cancel", "Cancel", "send.close", GS_BUTTON_SECONDARY, true, false },
-        { "sc_send", send, "send.confirm.go", s->pending_cat == ZW_CAT_DESHIELD ? GS_BUTTON_DANGER : GS_BUTTON_PRIMARY,
+        { next ? "sc_next" : "sc_send", next ? "Next recipient" : send, next ? "send.review.next" : "send.confirm.go",
+          s->pending_cat == ZW_CAT_DESHIELD ? GS_BUTTON_DANGER : GS_BUTTON_PRIMARY,
           false, false },
+        { "sc_prev", "Previous recipient", "send.review.previous", GS_BUTTON_SECONDARY, false, !s->review_recipient },
     };
-    gui_dialog_buttons(t, "sc_btns", b, 2);
+    gui_dialog_buttons(t, "sc_btns", b, s->paged_recipients ? 3 : 2);
     gui_dialog_close(t);
 }
 

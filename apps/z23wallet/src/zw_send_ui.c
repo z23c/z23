@@ -300,6 +300,8 @@ static uint32_t compute_key(const struct zw_send *s)
     uint32_t h = fnv(2166136261u, &s->view, sizeof(s->view));
     uint8_t flags[4] = { (uint8_t)s->dlg, s->reveal_open, s->details_open, (uint8_t)s->memo_for };
     h = fnv(h, flags, sizeof(flags));
+    h = fnv(h, s->memo_page, sizeof(s->memo_page));
+    h = fnv(h, &s->review_recipient, sizeof(s->review_recipient));
     h = fnv(h, s->dlg_title, strlen(s->dlg_title));
     h = fnv(h, s->dlg_body, strlen(s->dlg_body));
     h = fnv(h, s->card_txid, strlen(s->card_txid));
