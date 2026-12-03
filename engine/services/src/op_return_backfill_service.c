@@ -757,12 +757,12 @@ static bool zepoch_find_anchor(struct node_db *ndb, int32_t min_height,
         const char *hstr = rows[i].label + 7;
         if (!hstr[0])
             continue;
-        char *end = NULL;
-        long h = strtol(hstr, &end, 10);
-        if (!end || *end != '\0' || h < min_height)
+        int32_t h;
+        if (hstr[strspn(hstr, "0123456789")] != '\0' ||
+            !ParseInt32(hstr, &h) || h < min_height)
             continue;
         if (!found || h > best) {
-            best = (int32_t)h;
+            best = h;
             *out = rows[i];
             found = true;
         }

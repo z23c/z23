@@ -250,6 +250,25 @@ extract_done:
 /* Section 3 on a fresh fixture log: BLOCKER_HISTORY_CAP+5 distinct ids
  * must cap the table at BLOCKER_HISTORY_CAP rows and report
  * overflow_dropped == 5. Returns the number of BH_CHECK failures. */
+static int bh_check_dump_limits(void)
+{
+    int failures = 0;
+    const char *keys[] = {NULL, "", "5abc", "+5", " 5",
+                          "999999999999999999999999999999", "0", "-5",
+                          "5", "2147483647"};
+    const size_t expected[] = {10, 10, 10, 10, 10, 10, 10, 10,
+                               5, BLOCKER_HISTORY_CAP};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        struct json_value value = {0};
+        bool ok = blocker_history_dump_state_json(&value, keys[i]);
+        const struct json_value *top = json_get(&value, "top");
+        BH_CHECK("dump key uses strict positive decimal or default 10",
+                 ok && top && json_size(top) == expected[i]);
+        json_free(&value);
+    }
+    return failures;
+}
+
 static int bh_check_overflow_cap(void)
 {
     int failures = 0;
@@ -276,6 +295,7 @@ static int bh_check_overflow_cap(void)
     int visited = blocker_history_catch_up_ex(log, &ndb);
     BH_CHECK("overflow: visits every distinct-id event once",
              visited == total_ids);
+    failures += bh_check_dump_limits();
 
     struct json_value v = {0};
     json_set_object(&v);

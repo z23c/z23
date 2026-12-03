@@ -819,6 +819,39 @@ static bool conf_rpcport_last_exact_wins(void)
            slo_conf_rpcport("/definitely/not/here") == 0;
 }
 
+static bool conf_rpcport_strict_decimal(void)
+{
+    const char *bad[] = {"+8023", "8023abc", "99999999999999999999999",
+                         "65536", "0", "-8023", ""};
+    char path[512];
+    if (!fresh_dir()) return false;
+    path_of("strict.conf", path, sizeof(path));
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        FILE *f = fopen(path, "w");
+        if (!f) return false;
+        fprintf(f, "rpcport = 8023 \t\r\nrpcport=%s\n", bad[i]);
+        ok = fclose(f) == 0 && ok;
+        ok = slo_conf_rpcport(path) == 8023 && ok;
+    }
+    return ok;
+}
+
+static bool conf_rpcport_overlong(void)
+{
+    char path[512];
+    if (!fresh_dir()) return false;
+    path_of("long.conf", path, sizeof(path));
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
+    fputs("rpcport = 8023\nrpcport=9000", f);
+    for (int i = 0; i < 300; i++) fputc(' ', f);
+    fputs("rpcport=9999\nrpcport=8024\nrpcport=9001", f);
+    for (int i = 0; i < 300; i++) fputc(' ', f);
+    bool ok = fclose(f) == 0;
+    return slo_conf_rpcport(path) == 8024 && ok;
+}
+
 static bool chain_parsers(void)
 {
     struct slo_chain_answer a;
@@ -938,6 +971,10 @@ int test_slo_monitor(void)
               exec_arg_parsing());
     MON_CHECK("conf rpcport takes the last exact assignment",
               conf_rpcport_last_exact_wins());
+    MON_CHECK("conf rpcport rejects malformed decimal ports",
+              conf_rpcport_strict_decimal());
+    MON_CHECK("conf rpcport skips whole overlong lines including EOF",
+              conf_rpcport_overlong());
     MON_CHECK("chain, peer, epoch and rss parsers", observer_parsers());
     MON_CHECK("one instance memory JSON preserves zero and unknown", memory_report());
     MON_CHECK("RSS refuses replaced process, restarted unit and missing identity",

@@ -1027,6 +1027,35 @@ static bool ep_dump_anchored(const struct json_value *dump)
            strcmp(json_get_str(actual_digest), digest) == 0;
 }
 
+static int test_epoch_dump_bad_anchor(void)
+{
+    const char *labels[] = {"zepoch@4294967296", "zepoch@+100", "zepoch@ 100"};
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); i++) {
+        struct ep_fixture f;
+        char tag[32];
+        snprintf(tag, sizeof(tag), "bad-anchor-%zu", i);
+        printf("epoch dump: rejects %s... ", labels[i]);
+        if (!ep_fixture_init(&f, tag)) {
+            failures += ep_report(false);
+            continue;
+        }
+        g_op_return_backfill_test_ndb = &f.ndb;
+        struct json_value dump = {0};
+        bool ok = ep_set_cursor(&f, 0, 0, 100, 0x33) &&
+                  ep_put_anchor(&f, 124, 105, 0x33, labels[i]) &&
+                  zepoch_status_dump_state_json(&dump, NULL) &&
+                  json_get(&dump, "anchored") &&
+                  !json_get_bool(json_get(&dump, "anchored")) &&
+                  !json_get(&dump, "anchor_label");
+        json_free(&dump);
+        g_op_return_backfill_test_ndb = NULL;
+        ep_fixture_free(&f);
+        failures += ep_report(ok);
+    }
+    return failures;
+}
+
 static int test_epoch_dump_anchor(void)
 {
     struct ep_fixture f;
@@ -1139,6 +1168,7 @@ int test_epoch(void)
     failures += test_epoch_agreement();
     failures += test_epoch_offline_anchor();
     failures += test_epoch_dump_anchor();
+    failures += test_epoch_dump_bad_anchor();
     failures += test_epoch_arithmetic();
 
     node_rpc_client_set_test_hook(NULL);

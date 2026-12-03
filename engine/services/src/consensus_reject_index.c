@@ -403,11 +403,10 @@ bool consensus_reject_index_dump_state_json(struct json_value *out,
                      (int64_t)consensus_reject_index_capacity());
 
     size_t want = 20;
-    if (key && *key) {
-        long v = strtol(key, NULL, 10);
-        if (v > 0)
-            want = (size_t)v;
-    }
+    int32_t parsed = 0;
+    if (key && *key && key[strspn(key, "0123456789")] == '\0' &&
+        ParseInt32(key, &parsed) && parsed > 0)
+        want = (size_t)parsed;
     if (want > CRI_DUMP_MAX_RECENT)
         want = CRI_DUMP_MAX_RECENT;
 

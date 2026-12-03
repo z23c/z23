@@ -7,6 +7,7 @@
 // one-result-type-ok:typed-report-struct — each entry point fills a report struct that names the failing condition; the bool only says whether the ledger I/O completed.
 
 #include "services/slo_monitor.h"
+#include "encoding/utilstrencodings.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -345,14 +346,16 @@ static int conf_line_port(const char *line)
     if (*line++ != '=')
         return 0;
     line = skip_blanks(line);
-    char *end = NULL;
-    long v = strtol(line, &end, 10);
-    if (end == line)
+    size_t n = strspn(line, "0123456789");
+    char token[256];
+    if (!n || n >= sizeof(token))
         return 0;
-    end = (char *)skip_blanks(end);
-    while (*end == '\r' || *end == '\n')
-        end++;
-    return (*end == '\0' && v >= 1 && v <= 65535) ? (int)v : 0;
+    memcpy(token, line, n);
+    token[n] = '\0';
+    const char *end = line + n;
+    int32_t v;
+    return end[strspn(end, " \t\r\n")] == '\0' &&
+           ParseInt32(token, &v) && v >= 1 && v <= 65535 ? (int)v : 0;
 }
 
 int slo_conf_rpcport(const char *conf_path)
@@ -363,11 +366,17 @@ int slo_conf_rpcport(const char *conf_path)
     char line[256];
     int port = 0;
     while (fgets(line, sizeof(line), f)) {
+        if (!strchr(line, '\n') && !feof(f)) {
+            int ch = fgetc(f);
+            if (ch != EOF) {
+                while (ch != '\n' && ch != EOF)
+                    ch = fgetc(f);
+                continue;
+            }
+        }
         int p = conf_line_port(line);
         if (p)
             port = p;
-        while (!strchr(line, '\n') && fgets(line, sizeof(line), f)) {
-        }
     }
     fclose(f);
     return port;

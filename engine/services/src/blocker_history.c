@@ -25,6 +25,7 @@
 
 #include "config/runtime.h"
 #include "core/utiltime.h"
+#include "encoding/utilstrencodings.h"
 #include "event/event.h"
 #include "json/json.h"
 #include "models/database.h"
@@ -396,11 +397,10 @@ bool blocker_history_dump_state_json(struct json_value *out, const char *key)
     json_push_kv_int(out, "capacity", (int64_t)BLOCKER_HISTORY_CAP);
 
     size_t want = 10;
-    if (key && *key) {
-        long v = strtol(key, NULL, 10);
-        if (v > 0)
-            want = (size_t)v;
-    }
+    int32_t parsed = 0;
+    if (key && *key && key[strspn(key, "0123456789")] == '\0' &&
+        ParseInt32(key, &parsed) && parsed > 0)
+        want = (size_t)parsed;
     if (want > BLOCKER_HISTORY_CAP)
         want = BLOCKER_HISTORY_CAP;
     if (want > n)

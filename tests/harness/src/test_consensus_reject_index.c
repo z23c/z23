@@ -186,6 +186,29 @@ static int cri_recent_newest_first_checks(void)
     return failures;
 }
 
+static int cri_dump_limit_checks(void)
+{
+    int failures = 0;
+    for (int i = 0; i < 22; i++) {
+        struct cri_entry entry = {0};
+        entry.hash = make_hash((uint8_t)i);
+        consensus_reject_index_record(&entry);
+    }
+    const char *keys[] = {NULL, "", "5abc", "+5", " 5",
+                          "999999999999999999999999999999", "0", "-5",
+                          "5", "2147483647"};
+    const size_t expected[] = {20, 20, 20, 20, 20, 20, 20, 20, 5, 23};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        struct json_value value = {0};
+        bool ok = consensus_reject_index_dump_state_json(&value, keys[i]);
+        const struct json_value *recent = json_get(&value, "recent");
+        CRI_CHECK("cri: dump key uses strict positive decimal or default 20",
+                  ok && recent && json_size(recent) == expected[i]);
+        json_free(&value);
+    }
+    return failures;
+}
+
 static int cri_dump_state_shape_checks(void)
 {
     int failures = 0;
@@ -214,6 +237,7 @@ static int cri_dump_state_shape_checks(void)
     json_free(&v);
     CRI_CHECK("cri: dump_state_json reports running/count/recent[0]",
               shape_ok);
+    failures += cri_dump_limit_checks();
     return failures;
 }
 
@@ -454,7 +478,7 @@ int test_consensus_reject_index(void)
      * running/total/count/capacity plus a `recent` array with the newest
      * entry's fields intact. ─────────────────────────────────────────── */
     {
-        ZCL_TEST_SETUP(consensus_reject_index_start(16));
+        ZCL_TEST_SETUP(consensus_reject_index_start(32));
         failures += cri_dump_state_shape_checks();
         consensus_reject_index_stop();
     }
