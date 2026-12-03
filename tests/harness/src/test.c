@@ -1589,6 +1589,7 @@ static void run_full_suite_consensus_edges(int *failures)
     *failures += test_oracle_policy();
     *failures += test_quorum_oracle();
     *failures += test_db_txn();
+    { extern int test_model_capability(void); *failures += test_model_capability(); }
     *failures += test_model_fields();
     *failures += test_sync_service();
     *failures += test_node_db_catchup_service();

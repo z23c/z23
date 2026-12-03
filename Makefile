@@ -1111,6 +1111,8 @@ $(error reusable-module tree does not match $(LIB_MODULE_ORDER_DEF); \
 declared='$(LIB_MODULES)' tree='$(LIB_TREE_MODULES)')
 endif
 LIB_INCLUDES = $(foreach d,$(LIB_MODULE_DIRS),-I$(d)/include)
+# Session sources, including model_capability.c, are registered alphabetically
+# by this module glob; do not add a second explicit source list.
 LIB_SRCS = $(call zcl_filter_ephemeral_sources,\
 	$(foreach d,$(LIB_MODULE_DIRS),$(sort $(wildcard $(d)/src/*.c))))
 ifneq ($(filter Linux,$(ZCL_HOST_OS)),)

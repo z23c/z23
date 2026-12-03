@@ -52,6 +52,7 @@ AGENT_IMPACT_RULE("tests/harness/src/test_rng.c", "boot_shutdown_marker c23_comm
 AGENT_IMPACT_RULE("tests/harness/src/test_sapling_address_hash.c", "boot_shutdown_marker make_lint_gates test_group_selector test_sapling_address_hash_fields test_sapling_sprout_hash_idempotence_and_distinct test_sprout_address_hash_fields test_test_group_selector")
 AGENT_IMPACT_RULE("tests/harness/src/test_scratch_reap.c", "binary_ab_fallback boot_shutdown_marker devtesthistory hotswap_loader hotswap_module hotswap_module_v2 hotswap_simnet make_lint_gates self_backtrace test_group_selector test_test_group_selector")
 AGENT_IMPACT_RULE("tests/harness/src/test_scratch_reap_cases.c", "boot_shutdown_marker make_lint_gates test_group_selector test_test_group_selector")
+AGENT_IMPACT_RULE("cognition/modules/session/include/session/model_capability.h|cognition/modules/session/src/model_capability.c|tests/harness/src/test_model_capability.c", "model_capability")
 AGENT_IMPACT_RULE("tests/harness/src/test_semantic_manifest.c", "test_semantic_manifest test_semantic_sensor")
 AGENT_IMPACT_RULE("tests/harness/src/test_simnet_trace.c", "test_simnet_trace")
 AGENT_IMPACT_RULE("tests/harness/src/test_slhdsa.c", "boot_shutdown_marker make_lint_gates test_group_selector test_slhdsa test_test_group_selector")
