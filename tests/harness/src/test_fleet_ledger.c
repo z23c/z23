@@ -2067,8 +2067,11 @@ static int fl_row_hash_pq_192s(void)
         /* Hash links seq 1 -> seq 2 and is alias-safe. */
         uint8_t h1[ZCL_FLEET_HASH_BYTES], h1_alias[ZCL_FLEET_HASH_BYTES];
         zcl_fleet_row_pq_hash(wire, wire_len, h1);
+        uint8_t prefix_digest[ZCL_FLEET_HASH_BYTES];
+        zcl_fleet_row_pq_hash(wire, sizeof h1_alias, prefix_digest);
         memcpy(h1_alias, wire, sizeof h1_alias);
         zcl_fleet_row_pq_hash(h1_alias, sizeof h1_alias, h1_alias);
+        ASSERT(memcmp(h1_alias, prefix_digest, sizeof h1_alias) == 0);
         ASSERT(!fl_bytes_all_zero(h1, sizeof h1));
 
         fl_pq_init_row(r2, box_id, pk, 2);

@@ -19,12 +19,13 @@
  *    16  ts_unix   i64  writer timestamp
  *    24  box_id    [32] SHA3-256 domain-separated master PQ key fingerprint
  *    56  signer_pk [48] SLH-DSA-SHAKE-192s online public key
- *   104  prev_hash [32] SHA3-256(PQ_DOMAIN || previous encoded PQ row)
+ *   104  prev_hash [32] SHA3-256(PQ_DOMAIN including NUL || previous encoded PQ row)
  *   136  pairs     each { key u8, value i64 }, ascending by key, no repeats
  *   ...  note      note_len bytes, no NUL, no control bytes (0x00..0x1f, 0x7f refused)
  *   ...  story     story_len bytes, no NUL, no control bytes (0x00..0x1f, 0x7f refused)
  *   ...  sig       [16224] pure FIPS 205 SLH-DSA-SHAKE-192s signature over
  *                          the canonical body with ctx = ZCL_FLEET_ROW_PQ_DOMAIN
+ *                          excluding its terminating NUL
  */
 #ifndef ZCL_FLEET_LEDGER_ROW_PQ_H
 #define ZCL_FLEET_LEDGER_ROW_PQ_H
@@ -72,7 +73,9 @@ struct zcl_fleet_row_pq {
 };
 
 /* Derive the 32-byte box_id fingerprint from a master SLH-DSA-SHAKE-192s
- * public key using domain-separated SHA3-256. Safe if master_pk and out alias.
+ * public key by hashing ZCL_FLEET_PQ_BOX_ID_DOMAIN including its terminating
+ * NUL, the one-byte algorithm tag, then master_pk with SHA3-256.
+ * Safe if master_pk and out alias.
  * Zeroes out if master_pk is NULL. */
 void zcl_fleet_pq_box_id(const uint8_t master_pk[ZCL_FLEET_PQ_PK_BYTES],
                          uint8_t out[ZCL_FLEET_ID_BYTES]);
@@ -103,7 +106,8 @@ zcl_fleet_row_pq_encode(const struct zcl_fleet_row_pq *row, uint8_t *out,
 zcl_fleet_row_pq_decode(const uint8_t *in, size_t len,
                         struct zcl_fleet_row_pq *out, size_t *consumed);
 
-/* SHA3-256(ZCL_FLEET_ROW_PQ_DOMAIN || encoded PQ row including signature).
+/* Hash ZCL_FLEET_ROW_PQ_DOMAIN including its terminating NUL, followed by
+ * the encoded PQ row including its signature, with SHA3-256.
  * Safe if encoded and out overlap. */
 void zcl_fleet_row_pq_hash(const uint8_t *encoded, size_t len,
                            uint8_t out[ZCL_FLEET_HASH_BYTES]);
