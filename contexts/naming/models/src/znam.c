@@ -49,6 +49,29 @@ DEFINE_MODEL_CALLBACKS(znam_entry)
 DEFINE_MODEL_CALLBACKS(znam_text)
 DEFINE_MODEL_CALLBACKS(znam_addr)
 
+static bool znam_copy_text(sqlite3_stmt *s, int col, char *dest, size_t cap)
+{
+    const unsigned char *p = sqlite3_column_text(s, col);
+    int n = sqlite3_column_bytes(s, col);
+    if (!p || n < 0 || (size_t)n >= cap ||
+        memchr(p, '\0', (size_t)n) != NULL ||
+        !zutf8_validate_n((const char *)p, (size_t)n))
+        LOG_FAIL("znam", "invalid stored text or insufficient capacity (column %d)", col);
+    memcpy(dest, p, (size_t)n);
+    dest[n] = '\0';
+    return true;
+}
+
+static bool znam_read_integer(sqlite3_stmt *s, int col, int64_t min,
+                              int64_t max, int64_t *out)
+{
+    int64_t n = sqlite3_column_int64(s, col);
+    if (sqlite3_column_type(s, col) != SQLITE_INTEGER || n < min || n > max)
+        LOG_FAIL("znam", "invalid stored integer (column %d)", col);
+    *out = n;
+    return true;
+}
+
 static bool read_znam_blob(sqlite3_stmt *s, int col, void *dest,
                            int expected_len, const char *table,
                            const char *column)
@@ -166,18 +189,25 @@ bool db_znam_entry_validate(const struct znam_entry *entry,
     validates_custom(errors,
         znam_validate_name(entry->name),
         "name", "is not a valid ZNAM name");
-    validates_presence_of(errors, entry, owner_address);
+    validates_custom(errors,
+        entry->owner_address[0] != '\0' &&
+        strnlen(entry->owner_address, sizeof(entry->owner_address)) <
+            sizeof(entry->owner_address),
+        "owner_address", "is empty or exceeds owner capacity");
     validates_range(errors, entry, target_type,
                     ZNAM_TYPE_ONION, ZNAM_TYPE_CONTENT);
-    validates_presence_of(errors, entry, target_value);
     validates_custom(errors,
+        entry->target_value[0] != '\0' &&
         strnlen(entry->target_value, ZNAM_VALUE_MAX + 1) <= ZNAM_VALUE_MAX,
-        "target_value", "exceeds ZNAM_VALUE_MAX");
+        "target_value", "is empty or exceeds ZNAM_VALUE_MAX");
     validates_custom(errors,
         memcmp(entry->reg_txid, zero32, 32) != 0,
         "reg_txid", "can't be all zero");
     validates_non_negative(errors, entry, reg_height);
     validates_non_negative(errors, entry, expiry_height);
+    validates_custom(errors,
+        entry->expiry_height == 0 || entry->expiry_height >= entry->reg_height,
+        "expiry_height", "precedes registration");
 
     return !ar_errors_any(errors);
 }
@@ -255,33 +285,35 @@ bool db_znam_save(struct node_db *ndb, const struct znam_entry *entry)
     AR_FINISH_SAVE(cbs, entry, ok);
 }
 
-static bool row_to_znam(sqlite3_stmt *s, struct znam_entry *out)
+static bool znam_entry_numbers(sqlite3_stmt *s, struct znam_entry *out)
 {
-    memset(out, 0, sizeof(*out));
-    const char *name = (const char *)sqlite3_column_text(s, 0);
-    if (name) snprintf(out->name, sizeof(out->name), "%s", name);
-
-    const char *owner = (const char *)sqlite3_column_text(s, 1);
-    if (owner) snprintf(out->owner_address, sizeof(out->owner_address),
-                        "%s", owner);
-
-    out->target_type = (uint8_t)sqlite3_column_int(s, 2);
-
-    const char *val = (const char *)sqlite3_column_text(s, 3);
-    if (val) snprintf(out->target_value, sizeof(out->target_value),
-                      "%s", val);
-
-    if (!read_znam_blob(s, 4, out->reg_txid, 32, "znam_names", "reg_txid"))
-        LOG_FAIL("znam", "znam_names.reg_txid rejected");
-
-    out->reg_height = (int32_t)sqlite3_column_int(s, 5);
-
-    if (!read_znam_blob(s, 6, out->last_update_txid, 32, "znam_names",
-                        "last_update_txid"))
-        LOG_FAIL("znam", "znam_names.last_update_txid rejected");
-
-    out->expiry_height = (int32_t)sqlite3_column_int(s, 7);
+    int64_t type, reg, expiry;
+    if (!znam_read_integer(s, 2, ZNAM_TYPE_ONION, ZNAM_TYPE_CONTENT, &type) ||
+        !znam_read_integer(s, 5, 0, INT32_MAX, &reg) ||
+        !znam_read_integer(s, 7, 0, INT32_MAX, &expiry))
+        return false;
+    if (expiry != 0 && expiry < reg)
+        LOG_FAIL("znam", "stored expiry precedes registration");
+    out->target_type = (uint8_t)type;
+    out->reg_height = (int32_t)reg;
+    out->expiry_height = (int32_t)expiry;
     return true;
+}
+
+static bool row_to_znam(sqlite3_stmt *s, void *record)
+{
+    struct znam_entry *out = record;
+    memset(out, 0, sizeof(*out));
+    if (!znam_copy_text(s, 0, out->name, sizeof(out->name)) ||
+        !znam_copy_text(s, 1, out->owner_address, sizeof(out->owner_address)) ||
+        !znam_copy_text(s, 3, out->target_value, sizeof(out->target_value)))
+        return false;
+    if (!znam_validate_name(out->name) || !out->owner_address[0] ||
+        !out->target_value[0])
+        LOG_FAIL("znam", "invalid stored name, owner or target");
+    return znam_entry_numbers(s, out) &&
+        read_znam_blob(s, 4, out->reg_txid, 32, "znam_names", "reg_txid") &&
+        read_znam_blob(s, 6, out->last_update_txid, 32, "znam_names", "last_update_txid");
 }
 
 bool db_znam_find(struct node_db *ndb, const char *name,
@@ -353,39 +385,64 @@ bool db_znam_count(struct node_db *ndb, size_t *count_out)
     return true;
 }
 
+static bool znam_list_bind(sqlite3_stmt *s, const char *name, size_t max)
+{
+    if ((name && AR_BIND_TEXT(s, 1, name) != SQLITE_OK) ||
+        AR_BIND_INT(s, sqlite3_bind_parameter_count(s), (int)max) != SQLITE_OK)
+        LOG_FAIL("znam", "list: parameter binding failed");
+    return true;
+}
+
+/* Every query passed here has a LIMIT, bound after its optional owner/name.
+ * Malformed rows are skipped. A failed step invalidates the entire answer,
+ * including any prefix already written; consume only nonnegative counts. */
+static int znam_query_list(struct node_db *ndb, const char *sql,
+                           const char *name, void *out, size_t max,
+                           size_t stride, bool (*read_row)(sqlite3_stmt *, void *))
+{
+    if (!ndb || !ndb->open || max > (size_t)INT_MAX || (!out && max > 0))
+        LOG_RETURN(-1, "znam", "list: invalid database, output or capacity");
+    if (max == 0) return 0;
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_RET(ndb, s, sql, -1);
+    if (!znam_list_bind(s, name, max)) {
+        AR_FINALIZE(s);
+        return -1;
+    }
+    int count = 0, rc;
+    while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW) {
+        if ((size_t)count >= max) {
+            AR_FINALIZE(s);
+            LOG_RETURN(-1, "znam", "list: invalid stored row");
+        }
+        if (!read_row(s, (unsigned char *)out + (size_t)count * stride))
+            continue;
+        count++;
+    }
+    AR_FINALIZE(s);
+    if (rc != SQLITE_DONE)
+        LOG_RETURN(-1, "znam", "list: step failed rc=%d: %s", rc, sqlite3_errmsg(ndb->db));
+    return count;
+}
+
 int db_znam_list(struct node_db *ndb, struct znam_entry *out, size_t max)
 {
-    if (!ndb || !ndb->open) return 0;
-    if (!out && max > 0)
-        LOG_RETURN(0, "znam", "db_znam_list: out is NULL");
-
-    sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    return znam_query_list(ndb,
         "SELECT name,owner_address,target_type,target_value,"
         "reg_txid,reg_height,last_update_txid,expiry_height"
         " FROM znam_names ORDER BY reg_height DESC LIMIT ?",
-        out, max,
-        AR_BIND_INT(s, 1, (int)max),
-        if (!row_to_znam(s, &out[count])) continue);
+        NULL, out, max, sizeof(*out), row_to_znam);
 }
 
 int db_znam_list_by_owner(struct node_db *ndb, const char *owner,
                           struct znam_entry *out, size_t max)
 {
-    if (!ndb || !ndb->open) return 0;
-    if (!owner) return 0;
-    if (!out && max > 0)
-        LOG_RETURN(0, "znam", "db_znam_list_by_owner: out is NULL");
-
-    sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    if (!owner) LOG_RETURN(-1, "znam", "list by owner: owner is NULL");
+    return znam_query_list(ndb,
         "SELECT name,owner_address,target_type,target_value,"
         "reg_txid,reg_height,last_update_txid,expiry_height"
         " FROM znam_names WHERE owner_address=? ORDER BY name LIMIT ?",
-        out, max,
-        AR_BIND_TEXT(s, 1, owner);
-        AR_BIND_INT(s, 2, (int)max),
-        if (!row_to_znam(s, &out[count])) continue);
+        owner, out, max, sizeof(*out), row_to_znam);
 }
 
 /* ── Wallet-wide sweep ─────────────────────────────────────────────────
@@ -408,8 +465,7 @@ typedef char znam_address_text[64]; /* matches znam_entry.owner_address */
 
 /* Base58Check-encode a wallet pubkey hash as this chain's P2PKH address.
  * False when chain params are not selected yet (a pre-boot caller) or the
- * encoding does not fit — either way the address contributes nothing and
- * the sweep simply folds one fewer address. */
+ * encoding does not fit — either way the sweep fails closed. */
 static bool znam_encode_wallet_p2pkh(const uint8_t hash160[20],
                                      znam_address_text out)
 {
@@ -441,13 +497,16 @@ static bool znam_encode_wallet_p2pkh(const uint8_t hash160[20],
 static bool znam_addr_append_unique(znam_address_text *list, int *count,
                                     int cap, const char *addr)
 {
-    if (!addr || !addr[0] || *count >= cap)
-        return false;
+    if (!addr || !addr[0]) LOG_FAIL("znam", "wallet sweep: empty address");
+    size_t len = strnlen(addr, sizeof(znam_address_text));
+    if (len >= sizeof(znam_address_text))
+        LOG_FAIL("znam", "wallet sweep: address exceeds capacity");
     for (int i = 0; i < *count; i++) {
         if (strcmp(list[i], addr) == 0)
-            return false;
+            return true;
     }
-    snprintf(list[*count], sizeof(znam_address_text), "%s", addr);
+    if (*count >= cap) LOG_FAIL("znam", "wallet sweep: address limit exceeded");
+    memcpy(list[*count], addr, len + 1);
     (*count)++;
     return true;
 }
@@ -457,75 +516,73 @@ static bool znam_addr_append_unique(znam_address_text *list, int *count,
  * verbatim (a watch-only entry may be a P2SH whose hash is a script hash,
  * so re-encoding it as P2PKH would invent an address the wallet does not
  * have). Returns how many were written. */
+static bool znam_wallet_address_row(sqlite3_stmt *s, bool keys,
+                                    znam_address_text addr)
+{
+    if (!keys) return znam_copy_text(s, 0, addr, sizeof(znam_address_text));
+    uint8_t hash160[20];
+    return read_znam_blob(s, 0, hash160, 20, "wallet_keys", "pubkey_hash") &&
+        znam_encode_wallet_p2pkh(hash160, addr);
+}
+
+static bool znam_wallet_address_rows(struct node_db *ndb, const char *sql,
+                                     bool keys, znam_address_text *out,
+                                     int *count, int max)
+{
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_BOOL(ndb, s, sql);
+    int rc, rows = 0;
+    while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW) {
+        znam_address_text addr;
+        if (++rows > max || !znam_wallet_address_row(s, keys, addr) ||
+            !znam_addr_append_unique(out, count, max, addr)) {
+            AR_FINALIZE(s);
+            LOG_FAIL("znam", "wallet sweep: invalid row or address limit exceeded");
+        }
+    }
+    AR_FINALIZE(s);
+    if (rc != SQLITE_DONE)
+        LOG_FAIL("znam", "wallet sweep: step failed rc=%d: %s", rc, sqlite3_errmsg(ndb->db));
+    return true;
+}
+
 static int znam_wallet_addresses(struct node_db *ndb, znam_address_text *out,
                                  int max)
 {
     int count = 0;
-    sqlite3_stmt *s = NULL;
-
-    AR_PREPARE_RET(ndb, s, "SELECT pubkey_hash FROM wallet_keys", count);
-    while (count < max && AR_STEP_ROW(s)) {
-        if (AR_COL_BYTES(s, 0) != 20)
-            continue;
-        uint8_t hash160[20];
-        AR_READ_BLOB(s, 0, hash160, 20);
-        znam_address_text addr;
-        if (znam_encode_wallet_p2pkh(hash160, addr))
-            (void)znam_addr_append_unique(out, &count, max, addr);
-    }
-    AR_FINALIZE(s);
-
-    AR_PREPARE_RET(ndb, s, "SELECT address FROM wallet_watch_only", count);
-    while (count < max && AR_STEP_ROW(s))
-        (void)znam_addr_append_unique(out, &count, max, AR_COL_TEXT(s, 0));
-    AR_FINALIZE(s);
-
+    if (!znam_wallet_address_rows(ndb, "SELECT pubkey_hash FROM wallet_keys",
+                                  true, out, &count, max) ||
+        !znam_wallet_address_rows(ndb, "SELECT address FROM wallet_watch_only",
+                                  false, out, &count, max))
+        return -1;
     return count;
 }
 
 int db_znam_list_wallet_owned(struct node_db *ndb, struct znam_entry *out,
                               size_t max)
 {
-    if (!ndb || !ndb->open) return 0;
-    if (!out && max > 0)
-        LOG_RETURN(0, "znam", "db_znam_list_wallet_owned: out is NULL");
+    if (!ndb || !ndb->open || max > (size_t)INT_MAX || (!out && max > 0))
+        LOG_RETURN(-1, "znam", "db_znam_list_wallet_owned: invalid input");
     if (max == 0) return 0;
 
     znam_address_text *addrs =
         zcl_malloc(sizeof(znam_address_text) * ZNAM_WALLET_ADDRESS_MAX,
                    "znam_wallet_addresses");
     if (!addrs)
-        LOG_RETURN(0, "znam",
+        LOG_RETURN(-1, "znam",
                    "db_znam_list_wallet_owned: address buffer alloc failed "
                    "(%d entries)", ZNAM_WALLET_ADDRESS_MAX);
 
     int num_addrs = znam_wallet_addresses(ndb, addrs, ZNAM_WALLET_ADDRESS_MAX);
 
-    int count = 0;
-    if (num_addrs > 0) {
-        sqlite3_stmt *s = NULL;
-        if (sqlite3_prepare_v2(ndb->db,
-                "SELECT name,owner_address,target_type,target_value,"
-                "reg_txid,reg_height,last_update_txid,expiry_height"
-                " FROM znam_names WHERE owner_address=? ORDER BY name",
-                -1, &s, NULL) != SQLITE_OK || !s) {
-            free(addrs);
-            LOG_RETURN(0, "znam",
-                       "db_znam_list_wallet_owned: prepare failed: %s",
-                       sqlite3_errmsg(ndb->db));
+    int count = num_addrs < 0 ? -1 : 0;
+    for (int i = 0; i < num_addrs && (size_t)count < max; i++) {
+        int got = db_znam_list_by_owner(ndb, addrs[i], &out[count], max - (size_t)count);
+        if (got < 0) {
+            count = -1;
+            break;
         }
-        for (int i = 0; i < num_addrs && (size_t)count < max; i++) {
-            sqlite3_reset(s);
-            sqlite3_clear_bindings(s);
-            AR_BIND_TEXT(s, 1, addrs[i]);
-            while ((size_t)count < max && AR_STEP_ROW(s)) {
-                memset(&out[count], 0, sizeof(out[count]));
-                if (!row_to_znam(s, &out[count]))
-                    continue;
-                count++;
-            }
-        }
-        AR_FINALIZE(s);
+        count += got;
     }
 
     free(addrs);
@@ -534,13 +591,13 @@ int db_znam_list_wallet_owned(struct node_db *ndb, struct znam_entry *out,
 
 int db_znam_wallet_address_count(struct node_db *ndb)
 {
-    if (!ndb || !ndb->open) return 0;
+    if (!ndb || !ndb->open) LOG_RETURN(-1, "znam", "wallet address count: db not open");
 
     znam_address_text *addrs =
         zcl_malloc(sizeof(znam_address_text) * ZNAM_WALLET_ADDRESS_MAX,
                    "znam_wallet_addresses");
     if (!addrs)
-        LOG_RETURN(0, "znam",
+        LOG_RETURN(-1, "znam",
                    "db_znam_wallet_address_count: alloc failed (%d entries)",
                    ZNAM_WALLET_ADDRESS_MAX);
     int n = znam_wallet_addresses(ndb, addrs, ZNAM_WALLET_ADDRESS_MAX);
@@ -592,37 +649,33 @@ bool db_znam_text_get(struct node_db *ndb, const char *name,
         "SELECT value FROM znam_text_records WHERE name=? AND key=?",
         AR_BIND_TEXT(s, 1, name);
         AR_BIND_TEXT(s, 2, key),
-        const char *v = (const char *)sqlite3_column_text(s, 0);
-        if (v) snprintf(value_out, max, "%s", v));
+        if (!znam_copy_text(s, 0, value_out, max)) {
+            AR_FINALIZE(s);
+            return false;
+        });
 }
 
-static void row_to_znam_text(sqlite3_stmt *s, struct znam_text_record *out)
+static bool row_to_znam_text(sqlite3_stmt *s, void *record)
 {
+    struct znam_text_record *out = record;
     memset(out, 0, sizeof(*out));
-    const char *n = (const char *)sqlite3_column_text(s, 0);
-    if (n) snprintf(out->name, sizeof(out->name), "%s", n);
-    const char *k = (const char *)sqlite3_column_text(s, 1);
-    if (k) snprintf(out->key, sizeof(out->key), "%s", k);
-    const char *v = (const char *)sqlite3_column_text(s, 2);
-    if (v) snprintf(out->value, sizeof(out->value), "%s", v);
+    if (!znam_copy_text(s, 0, out->name, sizeof(out->name)) ||
+        !znam_copy_text(s, 1, out->key, sizeof(out->key)) ||
+        !znam_copy_text(s, 2, out->value, sizeof(out->value)))
+        return false;
+    if (!znam_validate_name(out->name) || !out->key[0])
+        LOG_FAIL("znam", "invalid stored text record name or key");
+    return true;
 }
 
 int db_znam_text_list(struct node_db *ndb, const char *name,
                       struct znam_text_record *out, size_t max)
 {
-    if (!ndb || !ndb->open) return 0;
-    if (!name) return 0;
-    if (!out && max > 0)
-        LOG_RETURN(0, "znam", "db_znam_text_list: out is NULL");
-
-    sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    if (!name) LOG_RETURN(-1, "znam", "text list: name is NULL");
+    return znam_query_list(ndb,
         "SELECT name,key,value FROM znam_text_records"
         " WHERE name=? ORDER BY key LIMIT ?",
-        out, max,
-        AR_BIND_TEXT(s, 1, name);
-        AR_BIND_INT(s, 2, (int)max),
-        row_to_znam_text(s, &out[count]));
+        name, out, max, sizeof(*out), row_to_znam_text);
 }
 
 int db_znam_text_count(struct node_db *ndb, const char *name)
@@ -690,44 +743,35 @@ bool db_znam_addr_get(struct node_db *ndb, const char *name,
         "SELECT address FROM znam_addr_records WHERE name=? AND coin_type=?",
         AR_BIND_TEXT(s, 1, name);
         AR_BIND_INT(s, 2, coin_type),
-        const char *a = (const char *)sqlite3_column_text(s, 0);
-        int bytes = sqlite3_column_bytes(s, 0);
-        if (!a || bytes < 0 || (size_t)bytes >= max ||
-            memchr(a, '\0', (size_t)bytes) != NULL ||
-            !zutf8_validate_n(a, (size_t)bytes)) {
+        if (!znam_copy_text(s, 0, addr_out, max)) {
             AR_FINALIZE(s);
-            LOG_RETURN(false, "znam", "db_znam_addr_get: invalid value or insufficient capacity");
-        }
-        memcpy(addr_out, a, (size_t)bytes);
-        addr_out[(size_t)bytes] = '\0');
+            return false;
+        });
 }
 
-static void row_to_znam_addr(sqlite3_stmt *s, struct znam_addr_record *out)
+static bool row_to_znam_addr(sqlite3_stmt *s, void *record)
 {
+    struct znam_addr_record *out = record;
     memset(out, 0, sizeof(*out));
-    const char *n = (const char *)sqlite3_column_text(s, 0);
-    if (n) snprintf(out->name, sizeof(out->name), "%s", n);
-    out->coin_type = (uint8_t)sqlite3_column_int(s, 1);
-    const char *a = (const char *)sqlite3_column_text(s, 2);
-    if (a) snprintf(out->address, sizeof(out->address), "%s", a);
+    int64_t type;
+    if (!znam_copy_text(s, 0, out->name, sizeof(out->name)) ||
+        !znam_copy_text(s, 2, out->address, sizeof(out->address)) ||
+        !znam_read_integer(s, 1, ZNAM_TYPE_ONION, ZNAM_TYPE_CONTENT, &type))
+        return false;
+    if (!znam_validate_name(out->name) || !out->address[0])
+        LOG_FAIL("znam", "invalid stored address record name or address");
+    out->coin_type = (uint8_t)type;
+    return true;
 }
 
 int db_znam_addr_list(struct node_db *ndb, const char *name,
                       struct znam_addr_record *out, size_t max)
 {
-    if (!ndb || !ndb->open) return 0;
-    if (!name) return 0;
-    if (!out && max > 0)
-        LOG_RETURN(0, "znam", "db_znam_addr_list: out is NULL");
-
-    sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s,
+    if (!name) LOG_RETURN(-1, "znam", "addr list: name is NULL");
+    return znam_query_list(ndb,
         "SELECT name,coin_type,address FROM znam_addr_records"
         " WHERE name=? ORDER BY coin_type LIMIT ?",
-        out, max,
-        AR_BIND_TEXT(s, 1, name);
-        AR_BIND_INT(s, 2, (int)max),
-        row_to_znam_addr(s, &out[count]));
+        name, out, max, sizeof(*out), row_to_znam_addr);
 }
 
 int db_znam_addr_count(struct node_db *ndb, const char *name)

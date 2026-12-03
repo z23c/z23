@@ -19,6 +19,7 @@
 #include "validation/main_state.h"
 #include "coins/coins_view.h"
 #include <inttypes.h>
+#include <limits.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -2266,6 +2267,276 @@ static int znam_empty_builders(void)
     return failures;
 }
 
+/* Stored corruption must not be silently shortened into a valid record. */
+static bool znam_read_fixture(struct node_db *ndb)
+{
+    return sqlite3_exec(ndb->db,
+        "DELETE FROM znam_names; DELETE FROM znam_text_records;"
+        "DELETE FROM znam_addr_records;"
+        "INSERT INTO znam_names VALUES('readcase','owner',1,'target',"
+        "zeroblob(32),10,zeroblob(32),20);"
+        "INSERT INTO znam_text_records VALUES('readcase','key','value');"
+        "INSERT INTO znam_addr_records VALUES('readcase',1,'address');",
+        NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static int znam_text_read_corruption(struct node_db *ndb)
+{
+    static const char *sql[] = {
+        "UPDATE znam_text_records SET value=NULL",
+        "UPDATE znam_text_records SET value='12345678'",
+        "UPDATE znam_text_records SET value=CAST(X'610062' AS TEXT)",
+        "UPDATE znam_text_records SET value=CAST(X'c0af' AS TEXT)"
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(sql) / sizeof(sql[0]); ++i) {
+        char out[8], untouched[8];
+        memset(out, '!', sizeof(out));
+        memset(untouched, '!', sizeof(untouched));
+        bool seeded = znam_read_fixture(ndb) &&
+            sqlite3_exec(ndb->db, sql[i], NULL, NULL, NULL) == SQLITE_OK;
+        bool rejected = !db_znam_text_get(ndb, "readcase", "key", out,
+                                          sizeof(out));
+        bool ok = seeded && rejected &&
+            memcmp(out, untouched, sizeof(out)) == 0;
+        printf("znam text corrupt read %zu preserves output... %s\n",
+               i, ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+static int znam_name_read_corruption(struct node_db *ndb)
+{
+    static const char *sql[] = {
+        "UPDATE znam_names SET owner_address=printf('%080d',1)",
+        "UPDATE znam_names SET target_value=printf('%0300d',1)",
+        "UPDATE znam_names SET owner_address=CAST(X'610062' AS TEXT)",
+        "UPDATE znam_names SET target_value=CAST(X'c0af' AS TEXT)",
+        "UPDATE znam_names SET target_type=256",
+        "UPDATE znam_names SET reg_height=4294967296",
+        "UPDATE znam_names SET expiry_height=4294967296",
+        "UPDATE znam_names SET name=printf('%080d',1)",
+        "UPDATE znam_names SET name=CAST(X'72656164636173650078' AS TEXT)"
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(sql) / sizeof(sql[0]); ++i) {
+        struct znam_entry rows[2];
+        bool seeded = znam_read_fixture(ndb) &&
+            sqlite3_exec(ndb->db, sql[i], NULL, NULL, NULL) == SQLITE_OK;
+        bool found = db_znam_find(ndb, "readcase", rows);
+        int count = db_znam_list(ndb, rows, 2);
+        int owned = db_znam_list_by_owner(ndb, "owner", rows, 2);
+        bool ok = seeded && !found && count == 0 && owned == 0;
+        printf("znam corrupt name read %zu omitted... %s\n",
+               i, ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+static int znam_record_list_corruption(struct node_db *ndb)
+{
+    static const char *sql[] = {
+        "UPDATE znam_text_records SET key=printf('%0100d',1)",
+        "UPDATE znam_text_records SET value=CAST(X'610062' AS TEXT)",
+        "UPDATE znam_addr_records SET address=CAST(X'c0af' AS TEXT)",
+        "UPDATE znam_addr_records SET coin_type=256"
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(sql) / sizeof(sql[0]); ++i) {
+        struct znam_text_record texts[2];
+        struct znam_addr_record addrs[2];
+        bool seeded = znam_read_fixture(ndb) &&
+            sqlite3_exec(ndb->db, sql[i], NULL, NULL, NULL) == SQLITE_OK;
+        int count = i < 2 ? db_znam_text_list(ndb, "readcase", texts, 2) :
+                            db_znam_addr_list(ndb, "readcase", addrs, 2);
+        bool ok = seeded && count == 0;
+        printf("znam corrupt record list %zu omitted... %s\n",
+               i, ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+static int znam_list_capacity_overflow(struct node_db *ndb)
+{
+    struct znam_entry rows[1];
+    struct znam_text_record texts[1];
+    struct znam_addr_record addrs[1];
+    size_t max = (size_t)INT_MAX + 1;
+    bool ok = znam_read_fixture(ndb);
+    ok &= db_znam_list(ndb, rows, max) == -1;
+    ok &= db_znam_list_by_owner(ndb, "owner", rows, max) == -1;
+    ok &= db_znam_list_wallet_owned(ndb, rows, max) == -1;
+    ok &= db_znam_text_list(ndb, "readcase", texts, max) == -1;
+    ok &= db_znam_addr_list(ndb, "readcase", addrs, max) == -1;
+    printf("znam list capacity overflow fails closed... %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static int znam_read_interrupt(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static int znam_list_interruption(struct node_db *ndb)
+{
+    struct znam_entry rows[2];
+    struct znam_text_record texts[2];
+    struct znam_addr_record addrs[2];
+    bool seeded = znam_read_fixture(ndb);
+    sqlite3_progress_handler(ndb->db, 1, znam_read_interrupt, NULL);
+    int names = db_znam_list(ndb, rows, 2);
+    int owners = db_znam_list_by_owner(ndb, "owner", rows, 2);
+    int text = db_znam_text_list(ndb, "readcase", texts, 2);
+    int addr = db_znam_addr_list(ndb, "readcase", addrs, 2);
+    sqlite3_progress_handler(ndb->db, 0, NULL, NULL);
+    bool ok = seeded && names == -1 && owners == -1 &&
+              text == -1 && addr == -1;
+    printf("znam interrupted lists fail closed... %s\n", ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static bool znam_wallet_read_fixture(struct node_db *ndb)
+{
+    return znam_read_fixture(ndb) && sqlite3_exec(ndb->db,
+        "CREATE TABLE IF NOT EXISTS wallet_keys(pubkey_hash BLOB);"
+        "CREATE TABLE IF NOT EXISTS wallet_watch_only(address TEXT);"
+        "DELETE FROM wallet_keys; DELETE FROM wallet_watch_only;",
+        NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static int znam_wallet_corrupt_reads(struct node_db *ndb)
+{
+    static const char *sql[] = {
+        "INSERT INTO wallet_watch_only VALUES(printf('%064d',1))",
+        "INSERT INTO wallet_watch_only VALUES(CAST(X'610062' AS TEXT))",
+        "INSERT INTO wallet_keys VALUES(X'aa')",
+        ("INSERT INTO wallet_watch_only VALUES('owner');"
+         "UPDATE znam_names SET target_type=256")
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(sql) / sizeof(sql[0]); ++i) {
+        struct znam_entry row;
+        bool seeded = znam_wallet_read_fixture(ndb) &&
+            sqlite3_exec(ndb->db, sql[i], NULL, NULL, NULL) == SQLITE_OK;
+        int count = db_znam_list_wallet_owned(ndb, &row, 1);
+        bool ok = seeded && count == (i == 3 ? 0 : -1);
+        printf("znam wallet malformed row %zu fails closed... %s\n",
+               i, ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+static bool znam_wallet_cross_duplicate(struct node_db *ndb, bool keys)
+{
+    static const uint8_t hash[] = "00000000000000000001";
+    char address[64], sql[384];
+    znam_test_p2pkh(hash, address);
+    if (!address[0]) return false;
+    if (keys) {
+        snprintf(sql, sizeof(sql),
+            "INSERT INTO wallet_watch_only VALUES('%s')", address);
+    } else {
+        snprintf(sql, sizeof(sql),
+            "UPDATE wallet_watch_only SET address='%s' WHERE address='watch-0001';"
+            "INSERT INTO wallet_keys VALUES(CAST('00000000000000000001' AS BLOB))",
+            address);
+    }
+    return sqlite3_exec(ndb->db, sql, NULL, NULL, NULL) == SQLITE_OK;
+}
+
+static int znam_wallet_capacity_case(struct node_db *ndb, bool keys)
+{
+    const char *seed = keys ?
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n"
+        " WHERE x<4096) INSERT INTO wallet_keys"
+        " SELECT CAST(printf('%020d',x) AS BLOB) FROM n" :
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n"
+        " WHERE x<4096) INSERT INTO wallet_watch_only"
+        " SELECT printf('watch-%04d',x) FROM n";
+    const char *overflow = keys ?
+        "INSERT INTO wallet_keys VALUES(CAST(printf('%020d',4097) AS BLOB))" :
+        "INSERT INTO wallet_watch_only VALUES('watch-4097')";
+    bool ok = znam_wallet_read_fixture(ndb);
+    struct znam_entry row;
+    ok &= sqlite3_exec(ndb->db, seed, NULL, NULL, NULL) == SQLITE_OK;
+    ok &= db_znam_wallet_address_count(ndb) == 4096;
+    ok &= db_znam_list_wallet_owned(ndb, &row, 1) == 0;
+    ok &= znam_wallet_cross_duplicate(ndb, keys);
+    ok &= db_znam_wallet_address_count(ndb) == 4096;
+    ok &= db_znam_list_wallet_owned(ndb, &row, 1) == 0;
+    ok &= sqlite3_exec(ndb->db, overflow, NULL, NULL, NULL) == SQLITE_OK;
+    ok &= db_znam_wallet_address_count(ndb) == -1;
+    ok &= db_znam_list_wallet_owned(ndb, &row, 1) == -1;
+    printf("znam wallet %s exact capacity and overflow... %s\n",
+           keys ? "keys" : "watch", ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static int znam_wallet_interrupted_read(struct node_db *ndb)
+{
+    bool seeded = znam_wallet_read_fixture(ndb);
+    struct znam_entry row;
+    sqlite3_progress_handler(ndb->db, 1, znam_read_interrupt, NULL);
+    int count = db_znam_wallet_address_count(ndb);
+    int listed = db_znam_list_wallet_owned(ndb, &row, 1);
+    sqlite3_progress_handler(ndb->db, 0, NULL, NULL);
+    bool ok = seeded && count == -1 && listed == -1;
+    printf("znam wallet interrupted reads fail closed... %s\n",
+           ok ? "OK" : "FAIL");
+    return !ok;
+}
+
+static int znam_entry_validation_bounds(struct node_db *ndb)
+{
+    int failures = 0;
+    for (int i = 0; i < 6; ++i) {
+        struct znam_entry entry;
+        bool seeded = znam_read_fixture(ndb) &&
+            db_znam_find(ndb, "readcase", &entry);
+        if (!seeded) { failures++; continue; }
+        entry.reg_txid[0] = 1;
+        switch (i) {
+        case 0: memset(entry.owner_address, 'x', sizeof(entry.owner_address)); break;
+        case 1: entry.target_value[0] = '\0'; break;
+        case 2: memset(entry.target_value, 'x', sizeof(entry.target_value)); break;
+        case 3: entry.expiry_height = entry.reg_height - 1; break;
+        case 4: entry.owner_address[0] = '\0'; break;
+        default: entry.expiry_height = 0; break;
+        }
+        bool saved = db_znam_save(ndb, &entry);
+        bool ok = saved == (i == 5);
+        printf("znam entry validator boundary %d... %s\n",
+               i, ok ? "OK" : "FAIL");
+        failures += !ok;
+    }
+    return failures;
+}
+
+static int znam_read_fail_closed(void)
+{
+    sqlite3 *db = NULL;
+    struct node_db ndb = {0};
+    if (!open_test_names_db(&db, &ndb)) return 1;
+    int failures = znam_text_read_corruption(&ndb);
+    failures += znam_name_read_corruption(&ndb);
+    failures += znam_record_list_corruption(&ndb);
+    failures += znam_list_capacity_overflow(&ndb);
+    failures += znam_list_interruption(&ndb);
+    failures += znam_wallet_corrupt_reads(&ndb);
+    failures += znam_wallet_capacity_case(&ndb, false);
+    failures += znam_wallet_capacity_case(&ndb, true);
+    failures += znam_wallet_interrupted_read(&ndb);
+    failures += znam_entry_validation_bounds(&ndb);
+    sqlite3_close(db);
+    return failures;
+}
+
 int test_znam(void)
 {
     int failures = 0;
@@ -2273,6 +2544,7 @@ int test_znam(void)
     failures += zf_trailing_commands() + zf_embedded_nul() + zf_partial_fields() + zf_bounds_and_type();
     failures += zf_seeded_partial() + zf_seeded_name_and_text() + zf_text_owner_limits();
     failures += znam_addr_save_bounds();
+    failures += znam_read_fail_closed();
 
     /* ── Name validation ──────────────────────────────────────── */
 

@@ -84,7 +84,8 @@ int db_znam_list_by_owner(struct node_db *ndb, const char *owner,
  * this chain's P2PKH addresses) plus wallet_watch_only's stored address
  * text — de-duplicated, so a name is never listed twice.
  *
- * Returns the number of entries written (never negative). A wallet that
+ * Returns the number of entries written, or -1 on a query/integrity error.
+ * On error, discard any prefix already written. A wallet that
  * owns no names returns 0 with `out` untouched: owning nothing is an
  * answer, not an error. Bounded by `max`. */
 int db_znam_list_wallet_owned(struct node_db *ndb, struct znam_entry *out,
