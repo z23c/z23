@@ -101,12 +101,25 @@ void consensus_export_output_init(struct consensus_export_output_binding *output
 }
 
 static bool output_name_absent(const struct consensus_export_output_binding *output,
-                               const char *name)
+                               const char *name, int *error)
 {
     struct stat st;
     errno = 0;
-    return fstatat(output->dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 &&
-           errno == ENOENT;
+    int rc = fstatat(output->dirfd, name, &st, AT_SYMLINK_NOFOLLOW);
+    *error = rc == 0 ? 0 : errno;
+    return rc != 0 && *error == ENOENT;
+}
+
+static bool output_name_refused(struct consensus_state_export_result *result,
+                                enum consensus_state_export_status status,
+                                int error)
+{
+    if (error)
+        return consensus_export_fail(result, status,
+            "output name is uninspectable: errno=%d (%s)",
+            error, strerror(error));
+    return consensus_export_fail(result, status,
+                                 "output name already exists");
 }
 
 static bool output_final_identity_matches(
@@ -127,7 +140,8 @@ static bool output_final_identity_matches(
 }
 
 static bool output_sidecars_absent(
-    const struct consensus_export_output_binding *output)
+    const struct consensus_export_output_binding *output,
+    struct consensus_state_export_result *result)
 {
     static const char *const suffixes[] = {"-journal", "-wal", "-shm"};
     char sidecar[CONSENSUS_EXPORT_NAME_MAX + 16];
@@ -135,24 +149,39 @@ static bool output_sidecars_absent(
         int n = snprintf(sidecar, sizeof(sidecar), "%s%s", output->final_name,
                          suffixes[i]);
         if (n <= 0 || (size_t)n >= sizeof(sidecar))
-            return false;
+            return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
+                                         "output sidecar name is too long");
         struct stat st;
         errno = 0;
-        if (fstatat(output->dirfd, sidecar, &st, AT_SYMLINK_NOFOLLOW) == 0 ||
-            errno != ENOENT)
-            return false;
+        int rc = fstatat(output->dirfd, sidecar, &st, AT_SYMLINK_NOFOLLOW);
+        int error = rc == 0 ? 0 : errno;
+        if (rc == 0 || error != ENOENT) {
+            if (error)
+                return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
+                    "output sidecar %s is uninspectable: errno=%d (%s)",
+                    suffixes[i], error, strerror(error));
+            return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
+                                         "output sidecar %s already exists", suffixes[i]);
+        }
     }
     return true;
 }
 
 static bool output_link_fd(int source_fd, int destination_dirfd,
-                           const char *destination_name)
+                           const char *destination_name,
+                           struct consensus_state_export_result *result)
 {
     char source[PATH_MAX];
     if (!platform_fd_path(source, sizeof(source), source_fd, NULL))
-        return false;
-    return linkat(AT_FDCWD, source, destination_dirfd, destination_name,
-                  AT_SYMLINK_FOLLOW) == 0;
+        return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
+                                     "bundle link descriptor path construction failed");
+    if (linkat(AT_FDCWD, source, destination_dirfd, destination_name,
+               AT_SYMLINK_FOLLOW) == 0)
+        return true;
+    int error = errno;
+    return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
+        "atomic no-replace bundle link failed: errno=%d (%s)",
+        error, strerror(error));
 }
 
 void consensus_export_output_close(struct consensus_export_output_binding *output)
@@ -218,10 +247,10 @@ bool consensus_export_output_open(
     output->dirfd = fd;
     snprintf(output->final_name, sizeof(output->final_name), "%s",
              request->output_name);
-    if (!output_name_absent(output, output->final_name)) {
+    int error;
+    if (!output_name_absent(output, output->final_name, &error)) {
         consensus_export_output_close(output);
-        return consensus_export_fail(result, CONSENSUS_EXPORT_REFUSED,
-                                     "output name already exists or is uninspectable");
+        return output_name_refused(result, CONSENSUS_EXPORT_REFUSED, error);
     }
     return true;
 }
@@ -314,9 +343,10 @@ bool consensus_export_open_temp(struct consensus_export_output_binding *output,
         result, CONSENSUS_EXPORT_OUTPUT_ERROR,
         "anonymous no-replace output staging is unavailable on this platform");
 #else
-    if (!output_name_absent(output, output->final_name))
-        return consensus_export_fail(result, CONSENSUS_EXPORT_REFUSED,
-                                     "output name appeared after descriptor bind");
+    int name_error;
+    if (!output_name_absent(output, output->final_name, &name_error))
+        return output_name_refused(result, CONSENSUS_EXPORT_REFUSED,
+                                   name_error);
 
     output->temp_fd = openat(output->dirfd, ".",
         O_TMPFILE | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR);
@@ -480,9 +510,11 @@ static bool finalize_seal_validate(
     const _Atomic bool *cancel,
     struct consensus_state_export_result *result, struct stat *after)
 {
-    if (!output || output->temp_fd < 0 || !output_sidecars_absent(output))
+    if (!output || output->temp_fd < 0)
         return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
                                      "bundle staging identity/sidecar invalid");
+    if (!output_sidecars_absent(output, result))
+        return false;
     if (fsync(output->temp_fd) != 0 ||
         fchmod(output->temp_fd, S_IRUSR) != 0 ||
         fsync(output->temp_fd) != 0)
@@ -563,12 +595,14 @@ static bool finalize_publish(
     if (!output_unchanged_after_hook(output, after, sealed_digest))
         return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
                                      "bundle changed after immutable validation");
-    if (!output_name_absent(output, output->final_name) ||
-        !output_sidecars_absent(output) ||
-        !output_link_fd(output->temp_fd, output->dirfd,
-                        output->final_name))
-        return consensus_export_fail(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
-                                     "atomic no-replace bundle publish failed");
+    int error;
+    if (!output_name_absent(output, output->final_name, &error))
+        return output_name_refused(result, CONSENSUS_EXPORT_OUTPUT_ERROR,
+                                   error);
+    if (!output_sidecars_absent(output, result))
+        return false;
+    if (!output_link_fd(output->temp_fd, output->dirfd, output->final_name, result))
+        return false;
     if (!output_published_matches(output, after, sealed_digest) ||
         fsync(output->dirfd) != 0) {
         /* Never unlink after a separate identity check: a concurrent name

@@ -1550,7 +1550,8 @@ static int cse_check_repeat_and_fd(struct cse_pf *pf)
     struct consensus_state_export_result repeat_result;
     CSE_CHECK("existing final is never replaced",
               !consensus_state_snapshot_export(db, request, &repeat_result) &&
-              repeat_result.status == CONSENSUS_EXPORT_REFUSED);
+              repeat_result.status == CONSENSUS_EXPORT_REFUSED &&
+              strstr(repeat_result.reason, "output name already exists") != NULL);
 
     struct consensus_state_export_result bad_target_result;
     request->output_dir_fd = -1;
@@ -1658,6 +1659,7 @@ static int cse_check_final_name_races(struct cse_pf *pf)
               !consensus_state_snapshot_export(db, request,
                                                &final_race_result) &&
               final_race_result.status == CONSENSUS_EXPORT_OUTPUT_ERROR &&
+              strstr(final_race_result.reason, "output name already exists") != NULL &&
               final_race.ran && final_race.ok &&
               access(final_race.final, F_OK) == 0);
     (void)unlink(final_race.final);
