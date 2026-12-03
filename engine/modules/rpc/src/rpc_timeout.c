@@ -17,6 +17,7 @@
 #include "util/thread_registry.h"
 
 #include <pthread.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,9 +62,11 @@ static void parse_env_int(const char *name, int *dst, int min_v, int max_v)
 {
     const char *v = getenv(name);
     if (!v || !*v) return;
+    if (*v != '-' && (*v < '0' || *v > '9')) return;
     char *endp = NULL;
+    errno = 0;
     long n = strtol(v, &endp, 10);
-    if (endp == v || *endp != '\0') return;
+    if (errno == ERANGE || endp == v || *endp != '\0') return;
     if (n < (long)min_v) n = min_v;
     if (n > (long)max_v) n = max_v;
     *dst = (int)n;
@@ -128,13 +131,14 @@ int rpc_timeout_register(struct rpc_timeout_mgr *mgr,
                           platform_socket_t client_fd, uint32_t ip_be)
 {
     if (!mgr || !mgr->initialized) return -1;
+    pthread_mutex_lock(&mgr->lock);
     if (mgr->timeout_ms <= 0) {
         /* Disabled — no tracking, caller can ignore slot id. */
+        pthread_mutex_unlock(&mgr->lock);
         return -1;
     }
 
     int slot = -1;
-    pthread_mutex_lock(&mgr->lock);
     for (int i = 0; i < RPC_TIMEOUT_MAX_SLOTS; i++) {
         if (!mgr->slots[i].in_use) {
             mgr->slots[i].in_use    = true;
@@ -258,10 +262,28 @@ bool rpc_timeout_was_killed(struct rpc_timeout_mgr *mgr, int slot)
 
 /* ── Sweep ─────────────────────────────────────────────────── */
 
+/* Called under mgr->lock. Saturate elapsed time when two ordered signed
+ * timestamps span more than INT64_MAX microseconds. */
+static bool rpc_timeout_slot_expired(const struct rpc_timeout_mgr *mgr,
+                                     int i, int64_t current_us, int64_t *elapsed)
+{
+    if (!mgr->slots[i].in_use || mgr->slots[i].killed) return false;
+    if (mgr->slots[i].timeout_ms <= 0) return false;
+    if (current_us <= mgr->slots[i].start_us) return false;
+    uint64_t delta = (uint64_t)current_us - (uint64_t)mgr->slots[i].start_us;
+    *elapsed = delta > INT64_MAX ? INT64_MAX : (int64_t)delta;
+    int64_t deadline_us = (int64_t)mgr->slots[i].timeout_ms * INT64_C(1000);
+    return *elapsed >= deadline_us;
+}
+
 int rpc_timeout_sweep(struct rpc_timeout_mgr *mgr, int64_t current_us)
 {
     if (!mgr || !mgr->initialized) return 0;
-    if (mgr->timeout_ms <= 0) return 0;
+    pthread_mutex_lock(&mgr->lock);
+    if (mgr->timeout_ms <= 0) {
+        pthread_mutex_unlock(&mgr->lock);
+        return 0;
+    }
 
     /* We can hold the lock while collecting hits, then release it
      * and run shutdown()+event_emit() outside so we don't stall new
@@ -276,14 +298,10 @@ int rpc_timeout_sweep(struct rpc_timeout_mgr *mgr, int64_t current_us)
     struct kill_info kills[RPC_TIMEOUT_MAX_SLOTS];
     int nkills = 0;
 
-    pthread_mutex_lock(&mgr->lock);
     mgr->stat_sweeps++;
     for (int i = 0; i < RPC_TIMEOUT_MAX_SLOTS; i++) {
-        if (!mgr->slots[i].in_use) continue;
-        if (mgr->slots[i].killed)  continue;
-        int64_t elapsed = current_us - mgr->slots[i].start_us;
-        int64_t deadline_us = (int64_t)mgr->slots[i].timeout_ms * 1000;
-        if (elapsed < deadline_us) continue;
+        int64_t elapsed;
+        if (!rpc_timeout_slot_expired(mgr, i, current_us, &elapsed)) continue;
 
         mgr->slots[i].killed = true;
         mgr->stat_killed++;

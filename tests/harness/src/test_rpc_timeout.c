@@ -375,7 +375,9 @@ static int test_disabled_module_skips_registration(void)
     int failures = 0;
     TEST("rpc_timeout: timeout_ms=0 disables registration entirely") {
         fresh_mgr();
+        pthread_mutex_lock(&mgr.lock);
         mgr.timeout_ms = 0;
+        pthread_mutex_unlock(&mgr.lock);
         int s = rpc_timeout_register(&mgr, 77, 0);
         ASSERT(s == -1);
         ASSERT(mgr.stat_registered == 0);
@@ -384,6 +386,7 @@ static int test_disabled_module_skips_registration(void)
         int killed = rpc_timeout_sweep(&mgr, now_us_local() + 1000000000LL);
         ASSERT(killed == 0);
         ASSERT(mgr.stat_killed == 0);
+        ASSERT(mgr.stat_sweeps == 0);
         PASS();
     } _test_next:;
     return failures;
@@ -580,6 +583,65 @@ static int test_env_overrides(void)
 
 /* ── Snapshot ──────────────────────────────────────────────── */
 
+static int test_env_rejects_malformed(void)
+{
+    int failures = 0;
+    TEST("rpc_timeout: malformed env integers preserve all defaults") {
+        static const char *const values[] = {
+            " 0", "+0", "100ms", "-99999999999999999999999999",
+            "99999999999999999999999999"
+        };
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+            fresh_mgr();
+            int rc = setenv("ZCL_RPC_TIMEOUT_MS", values[i], 1);
+            rc |= setenv("ZCL_RPC_PROOF_TIMEOUT_MS", values[i], 1);
+            rc |= setenv("ZCL_RPC_TIMEOUT_SWEEP_MS", values[i], 1);
+            rpc_timeout_load_from_env(&mgr);
+            unsetenv("ZCL_RPC_TIMEOUT_MS");
+            unsetenv("ZCL_RPC_PROOF_TIMEOUT_MS");
+            unsetenv("ZCL_RPC_TIMEOUT_SWEEP_MS");
+            ASSERT(rc == 0);
+            ASSERT(mgr.timeout_ms == 10000);
+            ASSERT(mgr.proof_timeout_ms == RPC_PROOF_BUILD_TIMEOUT_MS);
+            ASSERT(mgr.watchdog_period_ms == 250);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_sweep_timestamp_boundaries(void)
+{
+    int failures = 0;
+    TEST("rpc_timeout: backward and extreme timestamps are safe") {
+        fresh_mgr();
+        int s = rpc_timeout_register(&mgr, PLATFORM_SOCKET_INVALID, 0);
+        ASSERT(s >= 0);
+        mgr.slots[s].start_us = INT64_MAX;
+        ASSERT(rpc_timeout_sweep(&mgr, INT64_MIN) == 0);
+        ASSERT(rpc_timeout_sweep(&mgr, 0) == 0);
+        ASSERT(rpc_timeout_sweep(&mgr, INT64_MAX) == 0);
+        ASSERT(!rpc_timeout_was_killed(&mgr, s));
+        mgr.slots[s].start_us = 0;
+        ASSERT(rpc_timeout_sweep(&mgr, INT64_MIN) == 0);
+        ASSERT(rpc_timeout_sweep(&mgr, 0) == 0);
+        ASSERT(!rpc_timeout_was_killed(&mgr, s));
+        mgr.slots[s].start_us = INT64_MIN;
+        mgr.slots[s].timeout_ms = 0;
+        ASSERT(rpc_timeout_sweep(&mgr, INT64_MAX) == 0);
+        mgr.slots[s].timeout_ms = -1;
+        ASSERT(rpc_timeout_sweep(&mgr, INT64_MAX) == 0);
+        mgr.slots[s].timeout_ms = INT32_MAX;
+        ASSERT(rpc_timeout_sweep(&mgr, INT64_MIN + 1) == 0);
+        ASSERT(rpc_timeout_sweep(&mgr, 0) == 1);
+        ASSERT(rpc_timeout_was_killed(&mgr, s));
+        ASSERT(mgr.stat_killed == 1);
+        rpc_timeout_unregister(&mgr, s);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int test_snapshot_mirrors_live(void)
 {
     int failures = 0;
@@ -722,6 +784,8 @@ int test_rpc_timeout(void)
     failures += test_sweep_kills_before_method_set();
     failures += test_sweep_second_pass_no_reemit();
     failures += test_env_overrides();
+    failures += test_env_rejects_malformed();
+    failures += test_sweep_timestamp_boundaries();
     failures += test_snapshot_mirrors_live();
     failures += test_global_handle_set_get();
     failures += test_watchdog_thread_kills();
