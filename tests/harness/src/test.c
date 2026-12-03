@@ -1394,6 +1394,8 @@ static void run_full_suite_foundation(int *failures)
       *failures += test_sha3_windows(); }
     { extern int test_sha3_stream(void);
       *failures += test_sha3_stream(); }
+    { extern int test_blobmerkle(void);
+      *failures += test_blobmerkle(); }
     { extern int test_utxo_root_ladder(void);
       *failures += test_utxo_root_ladder(); }
     { extern int test_utxo_root_ladder_tripwire(void);

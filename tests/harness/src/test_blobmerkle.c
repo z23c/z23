@@ -1,0 +1,349 @@
+/* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0
+ * Purpose: canonical manifest hash vectors, independent tree shapes and refusals. */
+#include "test/test_core.h"
+#include "blobmerkle/blobmerkle.h"
+#include "sha3/sha3.h"
+#include <stdio.h>
+#include <string.h>
+
+static struct bmerk_item bmt_items[BMERK_MAX_LEAVES];
+static uint8_t bmt_names[BMERK_MAX_LEAVES][6];
+static uint8_t bmt_work[BMERK_MAX_LEAVES][32];
+static uint8_t bmt_long_path[BMERK_MAX_PATH];
+
+static void bmt_fixture(void)
+{
+    memset(bmt_items, 0, sizeof(bmt_items));
+    for (size_t i = 0; i < BMERK_MAX_LEAVES; ++i) {
+        (void)snprintf((char *)bmt_names[i], 6, "%05u", (unsigned)i);
+        bmt_items[i].path = bmt_names[i];
+        bmt_items[i].path_len = 5;
+    }
+}
+
+/* Separate recursive RFC-split oracle, with explicit byte preimages. No
+ * production codec, domains, reduction or proof helpers are reused. */
+static void bmt_oracle_leaf(const struct bmerk_item *item, uint8_t out[32])
+{
+    static const uint8_t tag[] = {0,'Z','2','3','B','M','/','l','e','a','f','/','v','1'};
+    uint8_t len[2] = {(uint8_t)item->path_len, (uint8_t)(item->path_len >> 8)};
+    struct sha3_256_ctx ctx;
+    sha3_256_init(&ctx);
+    sha3_256_write(&ctx, tag, sizeof(tag));
+    sha3_256_write(&ctx, len, 2);
+    sha3_256_write(&ctx, item->path, item->path_len);
+    sha3_256_write(&ctx, item->blob_sha3, 32);
+    sha3_256_finalize(&ctx, out);
+}
+
+static void bmt_oracle_node(const uint8_t left[32], const uint8_t right[32],
+                            uint8_t out[32])
+{
+    uint8_t bytes[78] = {1,'Z','2','3','B','M','/','n','o','d','e','/','v','1'};
+    memcpy(bytes + 14, left, 32);
+    memcpy(bytes + 46, right, 32);
+    sha3_256(bytes, sizeof(bytes), out);
+}
+
+static void bmt_oracle(const struct bmerk_item *items, size_t count,
+                       uint8_t out[32])
+{
+    if (count == 1) {
+        bmt_oracle_leaf(items, out);
+        return;
+    }
+    size_t split = 1;
+    while (split <= (count - 1) / 2) split *= 2;
+    uint8_t left[32], right[32];
+    bmt_oracle(items, split, left);
+    bmt_oracle(items + split, count - split, right);
+    bmt_oracle_node(left, right, out);
+}
+
+static bool bmt_hex_equal(const uint8_t bytes[32], const char *hex)
+{
+    static const char digits[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; ++i) {
+        if (hex[2*i] != digits[bytes[i] >> 4]) return false;
+        if (hex[2*i+1] != digits[bytes[i] & 15]) return false;
+    }
+    return true;
+}
+
+static int bmt_vectors(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: independent OpenSSL SHA3-256 fixed preimages") {
+        /* Generated using openssl dgst -sha3-256, independently of this
+         * implementation; domain strings have no trailing NUL. */
+        static const size_t lengths[] = {1,255,256,65535};
+        static const char *const expected[] = {
+            "5eb2846305d5f5a5f65f95cb664d2085dc55cf725f15ebd9e0fdb5134ca47b49",
+            "b0f0e91f3fcb1cce54d3b5496a63afa05338173f30aba7d96d2d5ac224f16854",
+            "02c8f83d15f0b6e279816c073292a285c22251994e010a06429e3b79ceef6351",
+            "325d19569c22c4f938562d6761d42caaf65ee86cfe2b931cb1e69047b9f292f5"
+        };
+        struct bmerk_result out;
+        ASSERT(bmerk_root(NULL, 0, NULL, 0, &out));
+        ASSERT(bmt_hex_equal(out.root, "c43b018175e05120d06e7be88e9eb622e84043e595a85a05b52da091a0a022ea"));
+        memset(bmt_long_path, 'a', sizeof(bmt_long_path));
+        struct bmerk_item item = {.path = bmt_long_path};
+        for (size_t i = 0; i < 4; ++i) {
+            item.path_len = lengths[i];
+            ASSERT(bmerk_root(&item, 1, bmt_work, 1, &out));
+            ASSERT(bmt_hex_equal(out.root, expected[i]));
+        }
+        struct bmerk_item pair[2] = {
+            {.path = (const uint8_t *)"a", .path_len = 1},
+            {.path = (const uint8_t *)"b", .path_len = 1}
+        };
+        ASSERT(bmerk_root(pair, 2, bmt_work, 2, &out));
+        ASSERT(bmt_hex_equal(out.root, "7e638f0a1e28e3823fb35b9e15f77b1ef2e836a12dadb9fff401a09320474427"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool bmt_one_proof(size_t count, size_t index, const uint8_t root[32])
+{
+    struct bmerk_result proof;
+    if (!bmerk_prove(bmt_items, count, index, bmt_work, count, &proof)) return false;
+    if (!bmerk_verify_proof(&bmt_items[index], &proof, root, count, index)) return false;
+    for (size_t j = 0; j < proof.used; ++j) {
+        proof.siblings[j][0] ^= 1;
+        bool accepted = bmerk_verify_proof(&bmt_items[index], &proof, root, count, index);
+        proof.siblings[j][0] ^= 1;
+        if (accepted) return false;
+    }
+    return true;
+}
+
+static int bmt_shapes(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: RFC split shapes and inclusion across size boundaries") {
+        static const size_t counts[] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,
+                                        31,32,33,255,256,257,65535,65536};
+        for (size_t k = 0; k < sizeof(counts)/sizeof(counts[0]); ++k) {
+            size_t n = counts[k];
+            struct bmerk_result out;
+            uint8_t oracle[32];
+            ASSERT(bmerk_root(bmt_items, n, bmt_work, n, &out));
+            bmt_oracle(bmt_items, n, oracle);
+            ASSERT(memcmp(out.root, oracle, 32) == 0);
+            ASSERT_EQ(out.count, n);
+            ASSERT_EQ(out.index, n);
+            ASSERT_EQ(out.used, 0u);
+            if (n <= 33) {
+                for (size_t i = 0; i < n; ++i) ASSERT(bmt_one_proof(n, i, oracle));
+            } else {
+                ASSERT(bmt_one_proof(n, 0, oracle));
+                ASSERT(bmt_one_proof(n, n/2, oracle));
+                ASSERT(bmt_one_proof(n, n-1, oracle));
+            }
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int bmt_tampering(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: reject proof mutations and duplicate-last tree") {
+        struct bmerk_result proof, changed;
+        ASSERT(bmerk_prove(bmt_items, 5, 0, bmt_work, 5, &proof));
+        changed = proof; changed.used--;
+        ASSERT(!bmerk_verify_proof(bmt_items, &changed, proof.root, 5, 0));
+        changed = proof; changed.used++;
+        ASSERT(!bmerk_verify_proof(bmt_items, &changed, proof.root, 5, 0));
+        changed.used = BMERK_MAX_DEPTH + 1;
+        ASSERT(!bmerk_verify_proof(bmt_items, &changed, proof.root, 5, 0));
+        changed = proof; changed.root[0] ^= 1;
+        ASSERT(!bmerk_verify_proof(bmt_items, &changed, proof.root, 5, 0));
+        changed = proof;
+        memcpy(changed.siblings[0], proof.siblings[1], 32);
+        memcpy(changed.siblings[1], proof.siblings[0], 32);
+        ASSERT(!bmerk_verify_proof(bmt_items, &changed, proof.root, 5, 0));
+        struct bmerk_item item = bmt_items[0];
+        item.blob_sha3[0] = 1;
+        ASSERT(!bmerk_verify_proof(&item, &proof, proof.root, 5, 0));
+        ASSERT(!bmerk_verify_proof(bmt_items + 1, &proof, proof.root, 5, 0));
+        ASSERT(!bmerk_verify_proof(bmt_items, &proof, proof.root, 4, 0));
+        ASSERT(!bmerk_verify_proof(bmt_items, &proof, proof.root, 5, 1));
+        uint8_t left[32], last[32], padded[32];
+        bmt_oracle(bmt_items, 2, left);
+        bmt_oracle_leaf(bmt_items + 2, last);
+        bmt_oracle_node(last, last, last);
+        bmt_oracle_node(left, last, padded);
+        ASSERT(bmerk_prove(bmt_items, 3, 2, bmt_work, 3, &proof));
+        ASSERT(memcmp(proof.root, padded, 32) != 0);
+        ASSERT(!bmerk_verify_proof(bmt_items + 2, &proof, padded, 3, 2));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool bmt_refused(const struct bmerk_item *items, size_t count,
+                        uint8_t (*work)[32], size_t rows)
+{
+    struct bmerk_result out, before;
+    memset(&out, 0xa5, sizeof(out));
+    memcpy(&before, &out, sizeof(out));
+    if (bmerk_root(items, count, work, rows, &out)) return false;
+    return memcmp(&before, &out, sizeof(out)) == 0;
+}
+
+static int bmt_paths(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: strict relative paths and unsigned lexical ordering") {
+        static const char *const bad[] = {"", "/a", "a/", "a//b", ".", "..", "a/./b",
+            "a/../b", "a\\b", "a:b", "a b", "a\tb", "\177", "\200"};
+        struct bmerk_item item = {0};
+        for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); ++i) {
+            item.path = (const uint8_t *)bad[i]; item.path_len = strlen(bad[i]);
+            ASSERT(bmt_refused(&item, 1, bmt_work, 1));
+        }
+        item.path = (const uint8_t *)"a\0b"; item.path_len = 3;
+        ASSERT(bmt_refused(&item, 1, bmt_work, 1));
+        ASSERT(!bmerk_root(bmt_items, 1, bmt_work, 1,
+                          (struct bmerk_result *)(uintptr_t)(UINTPTR_MAX - 1)));
+        item.path = bmt_long_path; item.path_len = (size_t)BMERK_MAX_PATH + 1;
+        ASSERT(bmt_refused(&item, 1, bmt_work, 1));
+        struct bmerk_item pair[2] = {bmt_items[0], bmt_items[0]};
+        ASSERT(bmt_refused(pair, 2, bmt_work, 2));
+        pair[1].blob_sha3[0] = 1;
+        ASSERT(bmt_refused(pair, 2, bmt_work, 2));
+        pair[0] = bmt_items[1]; pair[1] = bmt_items[0];
+        ASSERT(bmt_refused(pair, 2, bmt_work, 2));
+        pair[0].path = (const uint8_t *)"a"; pair[0].path_len = 1;
+        pair[1].path = (const uint8_t *)"a/b"; pair[1].path_len = 3;
+        struct bmerk_result out;
+        ASSERT(bmerk_root(pair, 2, bmt_work, 2, &out));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int bmt_bounds(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: bounds fail before unsafe arithmetic or dereference") {
+        struct bmerk_result out;
+        ASSERT(bmt_refused(NULL, 1, bmt_work, 1));
+        ASSERT(bmt_refused(bmt_items, 1, NULL, 1));
+        ASSERT(bmt_refused(bmt_items, 2, bmt_work, 1));
+        ASSERT(bmt_refused(bmt_items, SIZE_MAX, bmt_work, SIZE_MAX));
+        ASSERT(!bmerk_root(bmt_items, 1, bmt_work, 1, NULL));
+        const struct bmerk_item *wrap = (const struct bmerk_item *)(uintptr_t)(UINTPTR_MAX - 1);
+        ASSERT(bmt_refused(wrap, 1, bmt_work, 1));
+        struct bmerk_item item = bmt_items[0];
+        item.path = (const uint8_t *)(uintptr_t)UINTPTR_MAX; item.path_len = 2;
+        ASSERT(bmt_refused(&item, 1, bmt_work, 1));
+        ASSERT(bmt_refused(bmt_items, 1, (uint8_t (*)[32])(uintptr_t)(UINTPTR_MAX - 1), 1));
+        ASSERT(bmerk_prove(bmt_items, 1, 0, bmt_work, 1, &out));
+        ASSERT_EQ(out.used, 0u);
+        ASSERT(!bmerk_verify_proof(bmt_items, &out, out.root, 0, 0));
+        ASSERT(!bmerk_verify_proof(bmt_items, &out, out.root, BMERK_MAX_LEAVES + 1u, 0));
+        ASSERT(!bmerk_verify_proof(bmt_items, &out, out.root, 1, 1));
+        ASSERT(!bmerk_verify_proof(NULL, &out, out.root, 1, 0));
+        ASSERT(!bmerk_verify_proof(bmt_items, NULL, out.root, 1, 0));
+        ASSERT(!bmerk_verify_proof(bmt_items, &out, NULL, 1, 0));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int bmt_aliases(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: reject overlapping descriptors paths scratch and output") {
+        union {
+            struct bmerk_result result;
+            struct bmerk_item item;
+            uint8_t rows[32][32];
+        } storage;
+        memset(&storage, 0xa5, sizeof(storage));
+        struct bmerk_result before;
+        memcpy(&before, &storage.result, sizeof(before));
+        ASSERT(!bmerk_root(bmt_items, 1, storage.rows, 1, &storage.result));
+        ASSERT(memcmp(&before, &storage.result, sizeof(before)) == 0);
+        storage.item = bmt_items[0];
+        memcpy(&before, &storage.result, sizeof(before));
+        ASSERT(!bmerk_root(&storage.item, 1, bmt_work, 1, &storage.result));
+        ASSERT(memcmp(&before, &storage.result, sizeof(before)) == 0);
+        ASSERT(bmt_refused(&storage.item, 1, storage.rows, 1));
+        struct bmerk_item item = bmt_items[0];
+        item.path = storage.rows[0]; item.path_len = 1;
+        storage.rows[0][0] = 'a';
+        ASSERT(bmt_refused(&item, 1, storage.rows, 1));
+        memcpy(&before, &storage.result, sizeof(before));
+        ASSERT(!bmerk_root(&item, 1, bmt_work, 1, &storage.result));
+        ASSERT(memcmp(&before, &storage.result, sizeof(before)) == 0);
+        /* Audit regression: reject a long overlapping path before examining
+         * disposable bytes; the declared span is accessible in this fixture. */
+        item.path = bmt_work[0]; item.path_len = BMERK_MAX_PATH;
+        memset(bmt_work, 'a', BMERK_MAX_PATH);
+        ASSERT(bmt_refused(&item, 1, bmt_work, 1));
+        struct bmerk_item pair[2] = {
+            {.path = (const uint8_t *)"a", .path_len = 1},
+            {.path = storage.rows[0], .path_len = 1}
+        };
+        storage.rows[0][0] = 'b';
+        ASSERT(bmt_refused(pair, 2, storage.rows, 2));
+        memcpy(&before, &storage.result, sizeof(before));
+        ASSERT(!bmerk_root(pair, 2, bmt_work, 2, &storage.result));
+        ASSERT(memcmp(&before, &storage.result, sizeof(before)) == 0);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int bmt_storage(void)
+{
+    int failures = 0;
+    TEST("blobmerkle: exact adjacency canaries and failed proof output") {
+        struct {
+            uint8_t before[32];
+            uint8_t work[2][32];
+            uint8_t after[32];
+            struct bmerk_result out;
+        } arena;
+        memset(&arena, 0x5a, sizeof(arena));
+        struct bmerk_item item = {.path = arena.after, .path_len = 1};
+        arena.after[0] = 'a';
+        ASSERT(bmerk_root(&item, 1, arena.work, 1, &arena.out));
+        for (size_t i = 0; i < 32; ++i) {
+            ASSERT_EQ(arena.before[i], 0x5a);
+            ASSERT_EQ(arena.work[1][i], 0x5a);
+        }
+        ASSERT_EQ(arena.after[0], 'a');
+        for (size_t i = 1; i < 32; ++i) ASSERT_EQ(arena.after[i], 0x5a);
+        struct bmerk_result before;
+        memcpy(&before, &arena.out, sizeof(before));
+        ASSERT(!bmerk_prove(NULL, 0, 0, NULL, 0, &arena.out));
+        ASSERT(memcmp(&before, &arena.out, sizeof(before)) == 0);
+        ASSERT(!bmerk_prove(bmt_items, 1, 1, arena.work, 1, &arena.out));
+        ASSERT(memcmp(&before, &arena.out, sizeof(before)) == 0);
+        /* Only used scratch rows participate in the overlap contract. */
+        item.path = arena.work[1]; item.path_len = 1;
+        arena.work[1][0] = 'b';
+        ASSERT(bmerk_root(&item, 1, arena.work, 2, &arena.out));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+int test_blobmerkle(void)
+{
+    bmt_fixture();
+    int failures = bmt_vectors();
+    failures += bmt_shapes();
+    failures += bmt_tampering();
+    failures += bmt_paths();
+    failures += bmt_bounds();
+    failures += bmt_aliases();
+    failures += bmt_storage();
+    return failures;
+}

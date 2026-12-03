@@ -24,6 +24,7 @@ static const char *const k_contexts[] = {
 static const struct ci_module_context k_modules[] = {
     {"appsync", "engine"},
     {"astro", "platform"}, {"base", "platform"}, {"bloom", "core"},
+    {"blobmerkle", "platform"},
     {"chain", "core"}, {"chainlog", "engine"}, {"codec", "platform"},
     {"clips_codec", "clips"}, {"clips_rating", "clips"},
     {"codeindex", "cognition"}, {"coins", "core"},

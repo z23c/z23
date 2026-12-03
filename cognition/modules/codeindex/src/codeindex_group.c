@@ -342,6 +342,7 @@ static const char *ci_purpose_modules_e(const char *group)
 
 static const char *ci_purpose_modules_g(const char *group)
 {
+    if (module_group_is(group, "blobmerkle")) return "Canonical SHA3-256 manifest roots and inclusion proofs over sorted unique relative paths";
     if (module_group_is(group, "clips_codec")) return "Clips record, body and manifest codecs: signed record ids, chain checks and strict refusals over the codec cursor; no I/O";
     if (module_group_is(group, "clips_rating")) return "Clips content-rating decision over plain evidence structs; no I/O and no codec dependency";
     if (module_group_is(group, "factoryproof")) return "canonical hash-PQ factory evidence and deterministic pinned-policy quorum admission";
