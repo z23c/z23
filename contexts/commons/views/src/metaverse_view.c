@@ -14,13 +14,16 @@ static size_t metaverse_wrap_response(const char *body, size_t body_len,
                                       const char *status, uint8_t *resp,
                                       size_t max)
 {
-    return (size_t)snprintf((char *)resp, max,
+    if (!resp || max == 0) return 0;
+    int n = snprintf((char *)resp, max,
         "HTTP/1.1 %s\r\n"
         "Content-Type: text/html; charset=utf-8\r\n"
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n"
         "%.*s",
         status, body_len, (int)body_len, body);
+    if (n <= 0) return 0;
+    return (size_t)n >= max ? max - 1 : (size_t)n;
 }
 
 size_t metaverse_html_response(const char *body, size_t body_len,

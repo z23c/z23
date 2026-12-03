@@ -2834,6 +2834,48 @@ static int case_state_extract_absent(void)
     return failures;
 }
 
+static int case_state_tiny_formatter(size_t cap, const char *label,
+                                     bool compact)
+{
+    int failures = 0;
+    unsigned char guarded[34], expected[34];
+    memset(guarded, 0xa5, sizeof(guarded));
+    memset(expected, 0xa5, sizeof(expected));
+    char *buf = (char *)guarded + 1;
+    size_t n;
+    if (compact)
+        n = engine_state_compaction_prompt(buf, cap, "carried state", "tail");
+    else
+        n = engine_state_format_preamble(buf, cap, "carried state", label);
+    EN_CHECK("tiny state formatter reports only available bytes",
+             cap ? n < cap : n == 0);
+    EN_CHECK("tiny state formatter terminates within capacity",
+             cap == 0 || memchr(buf, 0, cap) != NULL);
+    EN_CHECK("tiny state formatter preserves both canaries",
+             guarded[0] == 0xa5 &&
+             memcmp(guarded + 1 + cap, expected + 1 + cap,
+                    sizeof(guarded) - 1 - cap) == 0);
+    return failures;
+}
+
+static int case_state_tiny_formatters(void)
+{
+    static const size_t caps[] = {0, 1, 16, 32};
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) {
+        failures += case_state_tiny_formatter(caps[i], NULL, false);
+        failures += case_state_tiny_formatter(caps[i], "3", false);
+        failures += case_state_tiny_formatter(caps[i], NULL, true);
+        EN_CHECK("NULL state preamble output returns zero",
+                 engine_state_format_preamble(NULL, caps[i], "state", "3")
+                     == 0);
+        EN_CHECK("NULL state compaction output returns zero",
+                 engine_state_compaction_prompt(NULL, caps[i], "state", "tail")
+                     == 0);
+    }
+    return failures;
+}
+
 static int case_state_carried_preamble(void)
 {
     int failures = 0;
@@ -2925,6 +2967,7 @@ static int case_state(void)
     failures += case_state_extract_absent();
 
     failures += case_state_carried_preamble();
+    failures += case_state_tiny_formatters();
 
     failures += case_state_next_handoff();
     EN_CHECK("an empty state is never an operator ask",

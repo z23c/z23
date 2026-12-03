@@ -15,6 +15,14 @@
 
 #include "net/https_server.h"
 #include "views/install_sh_view.h"
+#include "controllers/api_controller.h"
+#include "controllers/observation_site_controller.h"
+#include "services/mesh_observation.h"
+#include "views/explorer_address_view.h"
+#include "views/explorer_tx_view.h"
+#include "views/metaverse_view.h"
+#include "views/name_view.h"
+#include "views/store_internal.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -34,6 +42,143 @@
     if (expr) { printf("OK\n"); }                                   \
     else { printf("FAIL\n"); failures++; }                          \
 } while (0)
+
+typedef size_t (*ish_response_fn)(uint8_t *, size_t);
+
+static size_t ish_post(uint8_t *buf, size_t max)
+{
+    return install_sh_handle_request("POST", "/install.sh", NULL, 0, buf, max);
+}
+
+static size_t ish_metaverse_html(uint8_t *buf, size_t max)
+{
+    return metaverse_html_response("body", 4, buf, max);
+}
+
+static size_t ish_metaverse_error(uint8_t *buf, size_t max)
+{
+    return metaverse_error_response("400 Bad Request", "body", 4, buf, max);
+}
+
+static size_t ish_address_invalid(uint8_t *buf, size_t max)
+{
+    return explorer_view_address_invalid("invalid", buf, max);
+}
+
+static size_t ish_search_invalid(uint8_t *buf, size_t max)
+{
+    return explorer_view_search_invalid("invalid", buf, max);
+}
+
+static size_t ish_tx_not_found(uint8_t *buf, size_t max)
+{
+    return explorer_view_tx_not_found("missing", buf, max);
+}
+
+static size_t ish_name_html(uint8_t *buf, size_t max)
+{
+    return name_html_response("body", 4, buf, max);
+}
+
+static size_t ish_store_html(uint8_t *buf, size_t max)
+{
+    return store_html_response("body", 4, buf, max);
+}
+
+static size_t ish_store_error(uint8_t *buf, size_t max)
+{
+    return store_error_response("400 Bad Request", "body", 4, buf, max);
+}
+
+static size_t ish_observation_get(uint8_t *buf, size_t max)
+{
+    return observation_site_handle_request("GET", "/observation.json",
+                                            NULL, 0, buf, max);
+}
+
+static size_t ish_observation_post(uint8_t *buf, size_t max)
+{
+    return observation_site_handle_request("POST", "/observation.json",
+                                            NULL, 0, buf, max);
+}
+
+static size_t ish_api_options(uint8_t *buf, size_t max)
+{
+    return api_handle_request("OPTIONS", "/api/status", NULL, 0, buf, max);
+}
+
+/* The whole backing store starts non-NUL so refusal paths must initialize
+ * their own output. Both sides of the caller's exact capacity are guarded. */
+static int ish_tiny_response(const char *name, ish_response_fn response)
+{
+    static const size_t caps[] = {0, 1, 16, 32};
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i) {
+        uint8_t guarded[34], expected[34];
+        size_t cap = caps[i];
+        memset(guarded, 0xa5, sizeof(guarded));
+        memset(expected, 0xa5, sizeof(expected));
+        size_t n = response(guarded + 1, cap);
+        printf("install_sh_site: %s capacity %zu\n", name, cap);
+        ISH_CHECK("tiny response reports only available bytes",
+                  cap ? n < cap : n == 0);
+        ISH_CHECK("tiny response terminates within capacity",
+                  cap == 0 || memchr(guarded + 1, 0, cap) != NULL);
+        ISH_CHECK("tiny response preserves both canaries",
+                  guarded[0] == 0xa5 &&
+                  memcmp(guarded + 1 + cap, expected + 1 + cap,
+                         sizeof(guarded) - 1 - cap) == 0);
+        ISH_CHECK("NULL response buffer returns zero",
+                  response(NULL, cap) == 0);
+    }
+    return failures;
+}
+
+static int ish_tiny_http_formatters(void)
+{
+    static const struct {
+        const char *name;
+        ish_response_fn response;
+    } cases[] = {
+        {"install POST", ish_post},
+        {"metaverse HTML", ish_metaverse_html},
+        {"metaverse error", ish_metaverse_error},
+        {"address invalid", ish_address_invalid},
+        {"search invalid", ish_search_invalid},
+        {"transaction invalid", explorer_view_tx_invalid},
+        {"transaction missing", ish_tx_not_found},
+        {"name HTML", ish_name_html},
+        {"store HTML", ish_store_html},
+        {"store error", ish_store_error},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        failures += ish_tiny_response(cases[i].name, cases[i].response);
+    return failures;
+}
+
+static int ish_tiny_http_controllers(void)
+{
+    int failures = 0;
+    bool disabled = mesh_observation_public_disabled();
+    mesh_observation_set_public_disabled(true);
+    failures += ish_tiny_response("observation disabled", ish_observation_get);
+    static const size_t caps[] = {0, 1, 16, 32};
+    uint8_t buf[32];
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); ++i)
+        ISH_CHECK("disabled observation refuses an incomplete 404",
+                  ish_observation_get(buf, caps[i]) == 0);
+    mesh_observation_set_public_disabled(false);
+    failures += ish_tiny_response("observation POST", ish_observation_post);
+    mesh_observation_set_public_disabled(disabled);
+    bool stopped = api_test_stop_background_workers();
+    ISH_CHECK("API workers stop before tiny OPTIONS requests", stopped);
+    if (stopped)
+        failures += ish_tiny_response("API OPTIONS", ish_api_options);
+    ISH_CHECK("API workers stop after tiny OPTIONS requests",
+              api_test_stop_background_workers());
+    return failures;
+}
 
 static int ish_front_paths(void)
 {
@@ -436,6 +581,8 @@ int test_install_sh_site(void)
               !https_root_wants_install_script_for_testing(NULL, NULL));
 
     failures += ish_front_paths();
+    failures += ish_tiny_http_formatters();
+    failures += ish_tiny_http_controllers();
 
     return failures;
 }

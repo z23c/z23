@@ -12,19 +12,30 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Both invalid-input pages share the response shell and bounded length. */
+static size_t explorer_invalid_response(const char *detail, bool address,
+                                        uint8_t *r, size_t max)
+{
+    if (!r || max == 0) return 0;
+    int n = snprintf((char *)r, max,
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<link rel='stylesheet' href='/explorer/style.css'></head><body>"
+        EXPLORER_NAV "<h2>%s</h2><p>%s%s%s</p>" EXPLORER_FOOTER,
+        address ? "Invalid Address" : "Invalid Search Query",
+        address ? "<code>" : "", detail ? detail : "",
+        address ? "</code> is not a valid ZClassic address." : "");
+    if (n <= 0) return 0;
+    return (size_t)n >= max ? max - 1 : (size_t)n;
+}
+
 /* ── Invalid Address (400) ────────────────────────────────── */
 
 size_t explorer_view_address_invalid(const char *safe_addr,
                                      uint8_t *r, size_t max)
 {
-    return (size_t)snprintf((char *)r, max,
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<link rel='stylesheet' href='/explorer/style.css'></head><body>"
-        EXPLORER_NAV "<h2>Invalid Address</h2>"
-        "<p><code>%s</code> is not a valid ZClassic address.</p>"
-        EXPLORER_FOOTER, safe_addr ? safe_addr : "");
+    return explorer_invalid_response(safe_addr, true, r, max);
 }
 
 /* ── Address Detail ───────────────────────────────────────── */
@@ -92,13 +103,7 @@ size_t explorer_view_address(const struct explorer_address_view_data *d,
 
 size_t explorer_view_search_invalid(const char *detail, uint8_t *r, size_t max)
 {
-    return (size_t)snprintf((char *)r, max,
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<link rel='stylesheet' href='/explorer/style.css'></head><body>"
-        EXPLORER_NAV "<h2>Invalid Search Query</h2>"
-        "<p>%s</p>" EXPLORER_FOOTER, detail ? detail : "");
+    return explorer_invalid_response(detail, false, r, max);
 }
 
 /* ── Search: no results ───────────────────────────────────── */

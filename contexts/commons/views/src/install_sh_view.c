@@ -62,28 +62,9 @@ static size_t install_sh_render(const char *src, const char *pin,
     return out;
 }
 
-size_t install_sh_handle_request(const char *method, const char *path,
-                                 const uint8_t *body, size_t body_len,
-                                 uint8_t *response, size_t response_max)
+static size_t install_sh_success_response(bool head_only, uint8_t *response,
+                                          size_t response_max)
 {
-    (void)path;
-    (void)body;
-    (void)body_len;
-    if (!method || !response || response_max < 4096)
-        return 0;
-
-    const bool head_only = strcmp(method, "HEAD") == 0;
-    if (strcmp(method, "GET") != 0 && !head_only) {
-        static const char denied[] = "Only GET/HEAD is supported.\n";
-        return (size_t)snprintf((char *)response, response_max,
-            "HTTP/1.1 405 Method Not Allowed\r\n"
-            "Content-Type: text/plain\r\n"
-            "Content-Length: %zu\r\n"
-            "Cache-Control: no-store\r\n"
-            "Connection: close\r\n\r\n%s",
-            sizeof(denied) - 1, denied);
-    }
-
     const char *pin = install_sh_pin_is_real(zcl_build_commit())
                           ? zcl_build_commit()
                           : "";
@@ -115,4 +96,33 @@ size_t install_sh_handle_request(const char *method, const char *path,
         total += script_len;
     }
     return total;
+}
+
+size_t install_sh_handle_request(const char *method, const char *path,
+                                 const uint8_t *body, size_t body_len,
+                                 uint8_t *response, size_t response_max)
+{
+    (void)path;
+    (void)body;
+    (void)body_len;
+    if (!response || response_max == 0) return 0;
+    response[0] = '\0';
+    if (!method || response_max < 4096)
+        return 0;
+
+    const bool head_only = strcmp(method, "HEAD") == 0;
+    if (strcmp(method, "GET") != 0 && !head_only) {
+        static const char denied[] = "Only GET/HEAD is supported.\n";
+        int n = snprintf((char *)response, response_max,
+            "HTTP/1.1 405 Method Not Allowed\r\n"
+            "Content-Type: text/plain\r\n"
+            "Content-Length: %zu\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n%s",
+            sizeof(denied) - 1, denied);
+        if (n <= 0) return 0;
+        return (size_t)n >= response_max ? response_max - 1 : (size_t)n;
+    }
+
+    return install_sh_success_response(head_only, response, response_max);
 }

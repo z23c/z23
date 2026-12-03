@@ -257,13 +257,16 @@ bool api_is_json_safe_param(const char *s, size_t maxlen)
 
 static size_t cors_preflight(uint8_t *r, size_t max)
 {
-    return (size_t)snprintf((char *)r, max,
+    if (!r || max == 0) return 0;
+    int n = snprintf((char *)r, max,
         "HTTP/1.1 204 No Content\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
         "Access-Control-Allow-Headers: Content-Type\r\n"
         "Access-Control-Max-Age: 86400\r\n"
         "Connection: close\r\n\r\n");
+    if (n <= 0) return 0;
+    return (size_t)n >= max ? max - 1 : (size_t)n;
 }
 
 size_t api_json_error(uint8_t *r, size_t max, const char *headers,

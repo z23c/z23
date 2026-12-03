@@ -105,24 +105,30 @@ bool engine_state_extract(const char *text, size_t len, char *out,
 size_t engine_state_format_preamble(char *buf, size_t cap, const char *state,
                                     const char *attempt_label)
 {
+    if (!buf || cap == 0) return 0;
     if (!state || !state[0])
         return 0;
+    int n;
     if (attempt_label && attempt_label[0])
-        return (size_t)snprintf(buf, cap,
+        n = snprintf(buf, cap,
             "# State from attempt %s\n\n"
             "A previous attempt at this same unit ended and this is the\n"
             "state it left behind. It was written by that attempt, not\n"
             "measured, and may be wrong or stale — treat it as a lead, not a\n"
             "fact.\n\n%s\n\n", attempt_label, state);
-    return (size_t)snprintf(buf, cap,
+    else
+        n = snprintf(buf, cap,
         "# Your carried state from the previous turn\n\n%s\n\n", state);
+    if (n <= 0) return 0;
+    return (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
 
 size_t engine_state_compaction_prompt(char *buf, size_t cap,
                                       const char *carried_state,
                                       const char *gate_tail)
 {
-    return (size_t)snprintf(buf, cap,
+    if (!buf || cap == 0) return 0;
+    int n = snprintf(buf, cap,
         "# Compact your state\n\n"
         "Your prompt has grown past what fits in one turn. Nothing you wrote "
         "is being thrown away by the harness, but it will not all fit going "
@@ -135,6 +141,8 @@ size_t engine_state_compaction_prompt(char *buf, size_t cap,
         "and do not write anything outside the block.\n",
         carried_state && carried_state[0] ? carried_state : "(none yet)",
         gate_tail && gate_tail[0] ? gate_tail : "(none yet)");
+    if (n <= 0) return 0;
+    return (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
 
 bool engine_state_needs_compaction(size_t carried_len, size_t gate_tail_len,

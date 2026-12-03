@@ -77,10 +77,10 @@ bool engine_state_extract(const char *text, size_t len, char *out,
  * cross-attempt wording ("State from attempt 1:"), used when this run's
  * --state-dir is `.../aN` and `.../a<N-1>/state.txt` exists.
  *
- * snprintf semantics: writes at most cap-1 bytes plus a NUL and returns the
- * number of bytes the full text would need, so a caller can detect
- * truncation the usual way. A NULL or empty `state` writes nothing and
- * returns 0 — there is no carried state to announce. */
+ * Writes at most cap-1 bytes plus a NUL and returns the number of bytes
+ * actually written, excluding the NUL. A NULL buffer or zero capacity
+ * returns 0. A NULL or empty `state` writes nothing and returns 0
+ * — there is no carried state to announce. */
 size_t engine_state_format_preamble(char *buf, size_t cap, const char *state,
                                     const char *attempt_label);
 
@@ -88,8 +88,8 @@ size_t engine_state_format_preamble(char *buf, size_t cap, const char *state,
  * state plus the most recent gate log tail, asking for nothing but a fresh
  * <state> block. Used when the next real turn's prompt would exceed the
  * model's input budget — see engine_state_needs_compaction() below — so the
- * harness can shrink what it is carrying without dropping it. Same snprintf
- * semantics as engine_state_format_preamble(). */
+ * harness can shrink what it is carrying without dropping it. Same written
+ * length semantics as engine_state_format_preamble(). */
 size_t engine_state_compaction_prompt(char *buf, size_t cap,
                                       const char *carried_state,
                                       const char *gate_tail);

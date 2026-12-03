@@ -21,39 +21,25 @@
 
 /* -observation=0: a short 404, nothing about the node. */
 static size_t observation_disabled_response(bool head_only, uint8_t *response,
-                                            size_t response_max)
+                                            size_t response_max, bool *truncated)
 {
     static const char off[] = "disabled by operator (-observation=0)\n";
-    return (size_t)snprintf((char *)response, response_max,
+    if (!response || response_max == 0) return 0;
+    int n = snprintf((char *)response, response_max,
         "HTTP/1.1 404 Not Found\r\n"
         "Content-Type: text/plain\r\n"
         "Content-Length: %zu\r\n"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n\r\n%s",
         sizeof(off) - 1, head_only ? "" : off);
+    if (n <= 0) return 0;
+    *truncated = (size_t)n >= response_max;
+    return (size_t)n >= response_max ? response_max - 1 : (size_t)n;
 }
 
-static size_t observation_site_serve(const char *method, const char *path,
-                                     const uint8_t *body, size_t body_len,
-                                     uint8_t *response, size_t response_max)
+static size_t observation_sample_response(bool head_only, uint8_t *response,
+                                           size_t response_max)
 {
-    (void)body;
-    (void)body_len;
-    if (!method || !path || !response || response_max < 1024)
-        return 0;
-
-    bool head_only = strcmp(method, "HEAD") == 0;
-    if (strcmp(method, "GET") != 0 && !head_only) {
-        static const char denied[] = "{\"error\":\"method_not_allowed\"}\n";
-        return (size_t)snprintf((char *)response, response_max,
-            "HTTP/1.1 405 Method Not Allowed\r\n"
-            "Content-Type: application/json\r\n"
-            "Content-Length: %zu\r\n"
-            "Cache-Control: no-store\r\n"
-            "Connection: close\r\n\r\n%s",
-            sizeof(denied) - 1, denied);
-    }
-
     struct mesh_observation rec;
     /* No sample yet is a REFUSAL to answer, not an empty document. The
      * route's FAILCLOSED contract turns this 0 into a named 503. */
@@ -100,6 +86,34 @@ static size_t observation_site_serve(const char *method, const char *path,
     return (size_t)hdr + wrote;
 }
 
+static size_t observation_site_serve(const char *method, const char *path,
+                                     const uint8_t *body, size_t body_len,
+                                     uint8_t *response, size_t response_max)
+{
+    (void)body;
+    (void)body_len;
+    if (!response || response_max == 0) return 0;
+    response[0] = '\0';
+    if (!method || !path || response_max < 1024)
+        return 0;
+
+    bool head_only = strcmp(method, "HEAD") == 0;
+    if (strcmp(method, "GET") != 0 && !head_only) {
+        static const char denied[] = "{\"error\":\"method_not_allowed\"}\n";
+        int n = snprintf((char *)response, response_max,
+            "HTTP/1.1 405 Method Not Allowed\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: %zu\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n%s",
+            sizeof(denied) - 1, denied);
+        if (n <= 0) return 0;
+        return (size_t)n >= response_max ? response_max - 1 : (size_t)n;
+    }
+
+    return observation_sample_response(head_only, response, response_max);
+}
+
 size_t observation_site_handle_request(const char *method, const char *path,
                                        const uint8_t *body, size_t body_len,
                                        uint8_t *response, size_t response_max)
@@ -110,9 +124,11 @@ size_t observation_site_handle_request(const char *method, const char *path,
     if (mesh_observation_public_disabled()) {
         if (!method || !response || response_max < 1)
             return 0;
+        bool truncated = false;
         size_t n = observation_disabled_response(strcmp(method, "HEAD") == 0,
-                                                 response, response_max);
-        return n < response_max ? n : 0;
+                                                 response, response_max,
+                                                 &truncated);
+        return truncated ? 0 : n;
     }
     return observation_site_serve(method, path, body, body_len, response,
                                   response_max);

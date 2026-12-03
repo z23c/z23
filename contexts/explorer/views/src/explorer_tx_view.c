@@ -152,19 +152,23 @@ size_t explorer_view_tx_rpc(const struct explorer_tx_rpc_view_data *d,
 
 size_t explorer_view_tx_invalid(uint8_t *r, size_t max)
 {
-    return (size_t)snprintf((char *)r, max,
+    if (!r || max == 0) return 0;
+    int n = snprintf((char *)r, max,
         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<link rel='stylesheet' href='/explorer/style.css'></head><body>"
         EXPLORER_NAV "<h2>Invalid Transaction ID</h2>"
         "<p>Expected 64 hex characters.</p>" EXPLORER_FOOTER);
+    if (n <= 0) return 0;
+    return (size_t)n >= max ? max - 1 : (size_t)n;
 }
 
 size_t explorer_view_tx_not_found(const char *safe_param,
                                   uint8_t *r, size_t max)
 {
-    return (size_t)snprintf((char *)r, max,
+    if (!r || max == 0) return 0;
+    int n = snprintf((char *)r, max,
         "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -173,6 +177,8 @@ size_t explorer_view_tx_not_found(const char *safe_param,
         "<p>TxID: <code>%s</code></p>"
         "<p style='color:#666'>Not in mempool or tx index.</p>" EXPLORER_FOOTER,
         safe_param ? safe_param : "");
+    if (n <= 0) return 0;
+    return (size_t)n >= max ? max - 1 : (size_t)n;
 }
 
 /* ── Native: Transaction Detail ────────────────────────────── */

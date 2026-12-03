@@ -251,7 +251,8 @@ static size_t store_wrap_response(const char *body, size_t body_len,
                                    const char *content_type,
                                    uint8_t *resp, size_t max)
 {
-    return (size_t)snprintf((char *)resp, max,
+    if (!resp || max == 0) return 0;
+    int n = snprintf((char *)resp, max,
         "HTTP/1.1 %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
@@ -259,6 +260,8 @@ static size_t store_wrap_response(const char *body, size_t body_len,
         "%.*s",
         status, content_type, body_len,
         (int)body_len, body);
+    if (n <= 0) return 0;
+    return (size_t)n >= max ? max - 1 : (size_t)n;
 }
 
 /* Copy a download filename into `out`, dropping any quote, CR or LF so the
