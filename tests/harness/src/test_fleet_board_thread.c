@@ -33,6 +33,29 @@ static int64_t thread_last_rpc_offset;
 static const char *thread_wire_override;
 static char thread_bad_wire[FLEET_BOARD_THREAD_RPC_BODY_BUDGET + 1];
 
+void fb_test_thread_visit_refusal(bool duplicate_root, struct json_value *result);
+
+static int thread_visitor_refusal(bool duplicate_root)
+{
+    int failures = 0;
+    struct json_value out;
+    json_init(&out);
+    TEST("thread visitor: capacity and duplicate-root integrity are distinct") {
+        fb_test_thread_visit_refusal(duplicate_root, &out);
+        ASSERT(!json_get_bool(json_get(&out, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "code")),
+                      duplicate_root ? "BOARD_READ_FAILED" : "THREAD_TOO_LARGE");
+        ASSERT(!json_get(&out, "root"));
+        ASSERT(!json_get(&out, "posts"));
+        ASSERT(!json_get(&out, "total_replies"));
+        ASSERT(!json_get(&out, "next_offset"));
+        PASS();
+    }
+_test_next:;
+    json_free(&out);
+    return failures;
+}
+
 static bool thread_seed_post(
     struct fleet_board_post *post, uint8_t kind, const char *agent,
     const uint8_t *ref, uint64_t created, uint32_t ttl)
@@ -937,6 +960,10 @@ static int thread_node_rpc_ceiling(void)
         ASSERT(json_get_bool(json_get(&out, "has_more")));
         ASSERT(json_write(&out, NULL, 0) <=
                FLEET_BOARD_THREAD_RPC_BODY_BUDGET);
+        size_t measured = json_write(&out, NULL, 0);
+        ASSERT_EQ(json_write(&out, thread_bad_wire, sizeof(thread_bad_wire)),
+                  measured);
+        ASSERT_EQ(strlen(thread_bad_wire), measured);
         PASS();
     }
 _test_next:;
@@ -949,6 +976,8 @@ int test_fleet_board_thread(void)
 {
     int failures = 0;
     failures += thread_chronology();
+    failures += thread_visitor_refusal(false);
+    failures += thread_visitor_refusal(true);
     failures += thread_ties(FLEET_BOARD_KIND_CLAIM);
     failures += thread_ties(FLEET_BOARD_KIND_OFFER);
     failures += thread_states();

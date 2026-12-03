@@ -18,6 +18,8 @@ struct thread_view {
     unsigned offers;
     unsigned results;
     unsigned notes;
+    bool root_seen;
+    bool thread_full;
     char latest_claim_agent[FLEET_BOARD_AGENT_MAX + 1];
     char latest_offer_id[65];
     struct json_value root;
@@ -118,13 +120,18 @@ static bool thread_visit(const struct db_fleet_board_post *row, void *ctx)
     struct thread_view *view = ctx;
 
     if (memcmp(row->post.id, view->id, 32) == 0) {
+        if (view->root_seen)
+            return false;
+        view->root_seen = true;
         json_set_object(&view->root);
         return fb_render_post_fields(&view->root, row, true) &&
                json_push_kv_int(&view->root, "arrival", row->arrival);
     }
 
-    if (view->total >= FLEET_BOARD_STORE_MAX_POSTS)
+    if (view->total >= FLEET_BOARD_STORE_MAX_POSTS) {
+        view->thread_full = true;
         return false;
+    }
     thread_count(view, &row->post);
     unsigned index = view->total++;
 
@@ -189,6 +196,38 @@ static bool thread_render(
                "ownership nor gate acceptance.");
 }
 
+static void thread_read_error(struct json_value *result,
+                              const struct thread_view *view)
+{
+    if (view->thread_full)
+        fb_error(result, "THREAD_TOO_LARGE",
+                 "the thread exceeds the local reply capacity; "
+                 "no summary or page is available");
+    else
+        fb_error(result, "BOARD_READ_FAILED",
+                 "the complete thread failed integrity/read/projection; "
+                 "no summary or page is available");
+}
+
+#ifdef ZCL_TESTING
+/* The model currently enforces its row ceiling before invoking the visitor.
+ * Exercise the visitor's independent ceiling without fabricating model status. */
+void fb_test_thread_visit_refusal(bool duplicate_root, struct json_value *result)
+{
+    struct thread_view view = {.total = FLEET_BOARD_STORE_MAX_POSTS};
+    struct db_fleet_board_post row = {0};
+    view.id[0] = 1;
+    view.root_seen = duplicate_root;
+    row.post.id[0] = duplicate_root ? 1 : 2;
+    json_init(&view.root);
+    json_init(&view.posts);
+    if (!thread_visit(&row, &view))
+        thread_read_error(result, &view);
+    json_free(&view.posts);
+    json_free(&view.root);
+}
+#endif
+
 void fb_op_thread(
     struct node_db *ndb, const struct json_value *in,
     struct json_value *result, int64_t now)
@@ -208,9 +247,7 @@ void fb_op_thread(
         db_fleet_board_thread_scan(ndb, view.id, now, thread_visit, &view);
 
     if (status == FLEET_BOARD_LOOKUP_ERROR)
-        fb_error(result, "BOARD_READ_FAILED",
-                 "the complete thread failed integrity/read/projection; "
-                 "no summary or page is available");
+        thread_read_error(result, &view);
     else if (status == FLEET_BOARD_LOOKUP_ABSENT)
         fb_error(result, "NOT_FOUND",
                  "no unexpired root with that id is held here");

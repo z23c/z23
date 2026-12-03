@@ -113,19 +113,32 @@ void boot_fleet_board_ops_help(struct json_value *result)
     json_set_str(result, ok ? buf : "fleet_board ops list unavailable");
 }
 
-static bool retry_rows_valid(struct node_db *ndb, const uint8_t id[32],
+enum retry_rows_status { RETRY_ROWS_OK, RETRY_ROWS_REFUSED, RETRY_ROWS_READ_ERROR };
+
+static bool retry_own_result_valid(const struct db_fleet_board_post *row,
+                                    const uint8_t own[32], int64_t now)
+{
+    return row->post.kind == FLEET_BOARD_KIND_RESULT &&
+        row->post.scope == FLEET_BOARD_SCOPE_FLEET && row->expires_at > now &&
+        !memcmp(row->post.host_pubkey, own, 32) &&
+        fleet_board_post_verify(&row->post) == FLEET_BOARD_OK;
+}
+
+static enum retry_rows_status retry_rows_valid(struct node_db *ndb, const uint8_t id[32],
                              const uint8_t own[32], int64_t now,
                              struct db_fleet_board_post *rows)
 {
-    return db_fleet_board_post_lookup_checked(ndb, id, &rows[0]) == FLEET_BOARD_LOOKUP_FOUND &&
-        rows[0].post.kind == FLEET_BOARD_KIND_RESULT &&
-        rows[0].post.scope == FLEET_BOARD_SCOPE_FLEET && rows[0].expires_at > now &&
-        !memcmp(rows[0].post.host_pubkey, own, 32) &&
-        fleet_board_post_verify(&rows[0].post) == FLEET_BOARD_OK &&
-        db_fleet_board_post_lookup_checked(ndb, rows[0].post.ref, &rows[1]) == FLEET_BOARD_LOOKUP_FOUND &&
+    enum fleet_board_lookup_status lookup = db_fleet_board_post_lookup_checked(ndb, id, &rows[0]);
+    if (lookup == FLEET_BOARD_LOOKUP_ERROR) return RETRY_ROWS_READ_ERROR;
+    if (lookup != FLEET_BOARD_LOOKUP_FOUND || !retry_own_result_valid(&rows[0], own, now))
+        return RETRY_ROWS_REFUSED;
+    lookup = db_fleet_board_post_lookup_checked(ndb, rows[0].post.ref, &rows[1]);
+    if (lookup == FLEET_BOARD_LOOKUP_ERROR) return RETRY_ROWS_READ_ERROR;
+    bool valid = lookup == FLEET_BOARD_LOOKUP_FOUND &&
         rows[1].post.scope == FLEET_BOARD_SCOPE_FLEET &&
         fleet_board_post_verify(&rows[1].post) == FLEET_BOARD_OK &&
         memcmp(rows[1].post.host_pubkey, own, 32) != 0;
+    return valid ? RETRY_ROWS_OK : RETRY_ROWS_REFUSED;
 }
 
 /* Reoffer one immutable locally signed result to the author it answers. */
@@ -138,13 +151,19 @@ void fb_op_retry_result(struct node_db *ndb, const struct json_value *in,
         fb_error(result, "BAD_ID", "id must be a 64-character result id");
         return;
     }
+    if (!boot_fleet_board_public_identity(own)) {
+        fb_error(result, "BOARD_IDENTITY_UNAVAILABLE", "the local board identity is not available");
+        return;
+    }
     struct db_fleet_board_post *rows = zcl_calloc(2, sizeof(*rows), "board.retry.rows");
     if (!rows) { fb_error(result, "BOARD_ALLOC_FAILED", "retry lookup allocation failed"); return; }
-    bool ok = boot_fleet_board_public_identity(own) &&
-        retry_rows_valid(ndb, id, own, now, rows);
-    if (!ok) {
+    enum retry_rows_status status = retry_rows_valid(ndb, id, own, now, rows);
+    if (status != RETRY_ROWS_OK) {
         free(rows);
-        fb_error(result, "BOARD_RETRY_REFUSED", "requires an unexpired own fleet result referencing another verified fleet author");
+        if (status == RETRY_ROWS_READ_ERROR)
+            fb_error(result, "BOARD_READ_FAILED", "the local board retry rows could not be read; inspect node storage logs");
+        else
+            fb_error(result, "BOARD_RETRY_REFUSED", "requires an unexpired own fleet result referencing another verified fleet author");
         return;
     }
     json_set_object(result);

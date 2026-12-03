@@ -205,9 +205,10 @@ static bool fb_list_kind_name(const struct json_value *in, const char *key,
 static bool fb_list_agent(const struct json_value *in, const char *key,
                           struct json_value *result, char *out)
 {
+    const struct json_value *v = json_get(in, key);
     const char *agent = fb_str(in, key, "");
-    if (strlen(agent) > FLEET_BOARD_AGENT_MAX) {
-        fb_error(result, "BAD_AGENT", "agent names are at most 32 bytes");
+    if ((v && v->type != JSON_STR) || strlen(agent) > FLEET_BOARD_AGENT_MAX) {
+        fb_error(result, "BAD_AGENT", "agent names must be strings of at most 32 bytes");
         return false;
     }
     (void)snprintf(out, FLEET_BOARD_AGENT_MAX + 1, "%s", agent);
@@ -238,6 +239,11 @@ static bool fb_list_filter_selectors(const struct json_value *in,
                                      struct json_value *result,
                                      struct fleet_board_filter *filter)
 {
+    const struct json_value *v = json_get(in, "host");
+    if (v && v->type != JSON_STR) {
+        fb_error(result, "BAD_HOST", "host must be a 64-character public key hex string");
+        return false;
+    }
     const char *host = fb_str(in, "host", NULL);
     if (host && host[0]) {
         if (!fleet_board_id_from_hex(host, filter->host_pubkey)) {
@@ -273,6 +279,26 @@ static bool fb_list_open(const struct json_value *in, struct json_value *result,
     return true;
 }
 
+static bool fb_list_slug_since(const struct json_value *in,
+                               struct json_value *result,
+                               struct fleet_board_filter *filter)
+{
+    const struct json_value *since = json_get(in, "since");
+    if (since && since->type != JSON_INT) {
+        fb_error(result, "BAD_SINCE", "since must be an integer timestamp");
+        return false;
+    }
+    const struct json_value *v = json_get(in, "slug");
+    const char *slug = fb_str(in, "slug", "");
+    if ((v && v->type != JSON_STR) || strlen(slug) >= sizeof(filter->slug)) {
+        fb_error(result, "BAD_SLUG", "slug must be a string within the board slug byte limit");
+        return false;
+    }
+    filter->since = fb_int(in, "since", 0);
+    (void)snprintf(filter->slug, sizeof(filter->slug), "%s", slug);
+    return true;
+}
+
 static bool fb_list_filter(struct node_db *ndb, const struct json_value *in,
                            struct json_value *result, int64_t now,
                            struct fleet_board_filter *out)
@@ -284,10 +310,8 @@ static bool fb_list_filter(struct node_db *ndb, const struct json_value *in,
         !fb_list_filter_selectors(in, result, &filter) ||
         !fb_list_open(in, result, &filter))
         return false;
-    filter.since = fb_int(in, "since", 0);
-    (void)snprintf(filter.slug, sizeof(filter.slug), "%s",
-                   fb_str(in, "slug", ""));
-    if (!fb_list_scope(in, result, &filter) ||
+    if (!fb_list_slug_since(in, result, &filter) ||
+        !fb_list_scope(in, result, &filter) ||
         !fb_list_room(in, result, &filter) ||
         !fb_list_exclude_room(in, result, &filter))
         return false;

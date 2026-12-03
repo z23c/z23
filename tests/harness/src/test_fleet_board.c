@@ -38,6 +38,7 @@
 #include "models/database.h"
 #include "models/fleet_board_post.h"
 #include "models/fleet_board_delivery.h"
+#include "models/fleet_board_inbox.h"
 #include "models/fleet_board_post_internal.h"
 #include "models/query_builder.h"
 #include "command/native_command.h"
@@ -4145,6 +4146,152 @@ static void *fb_page_wait_test_run(void *opaque)
     return NULL;
 }
 
+/* Inject arrivals at the wait boundary, without sleeping or clock assertions. */
+extern void fb_test_page_wait_at(struct node_db *, const struct json_value *,
+                                 struct json_value *, int64_t,
+                                 bool (*)(uint64_t, int64_t));
+
+static struct {
+    struct node_db *db;
+    struct fleet_board_post *posts;
+    unsigned calls;
+    bool matching;
+    bool valid;
+    int64_t deadline;
+} fb_slice_wait;
+
+static bool fb_slice_arrival(uint64_t seen, int64_t deadline)
+{
+    fb_slice_wait.valid &= seen == db_fleet_board_arrival_generation();
+    fb_slice_wait.valid &= deadline == fb_slice_wait.deadline;
+    unsigned n = fb_slice_wait.calls++;
+    if (n >= (fb_slice_wait.matching ? 2u : 1u))
+        return false;
+    fb_slice_wait.valid &= db_fleet_board_post_ingest(fb_slice_wait.db,
+        &fb_slice_wait.posts[n], 1700000000, NULL) == FLEET_BOARD_OK;
+    return true;
+}
+
+static bool fb_slice_wait_posts(struct fleet_board_post posts[2])
+{
+    uint8_t seed[32], pk[32];
+    fb_test_identity(61, seed, pk);
+    bool ok = true;
+    for (unsigned i = 0; ok && i < 2; i++) {
+        fb_test_compose(&posts[i], FLEET_BOARD_KIND_NOTE, "slice-wait",
+                        "arrival", 1700000000, 3600);
+        fb_test_scope(&posts[i], i ? FLEET_BOARD_SCOPE_FLEET : FLEET_BOARD_SCOPE_PUBLIC,
+                       i ? "" : "vitals");
+        ok = fleet_board_post_sign(&posts[i], seed, pk) == FLEET_BOARD_OK;
+    }
+    return ok;
+}
+
+static bool fb_slice_wait_reply(const struct json_value *out, bool matching)
+{
+    if (!fb_slice_wait.valid || fb_slice_wait.calls != 2 ||
+        !json_get_bool(json_get(out, "ok")))
+        return false;
+    if (matching)
+        return json_get_int(json_get(out, "returned")) == 1 &&
+               !json_get_bool(json_get(out, "timed_out"));
+    return json_get_int(json_get(out, "returned")) == 0 &&
+           json_get_bool(json_get(out, "timed_out"));
+}
+
+static bool fb_slice_wait_case(bool matching)
+{
+    struct node_db db = {0};
+    struct fleet_board_post posts[2];
+    bool ok = node_db_open(&db, ":memory:") && fb_slice_wait_posts(posts);
+    struct json_value in = {0}, out = {0};
+    json_set_object(&in);
+    ok = ok && json_push_kv_int(&in, "wait_ms", 5000) &&
+         json_push_kv_str(&in, "waiter", "slice-wait");
+    fb_slice_wait.db = &db;
+    fb_slice_wait.posts = posts;
+    fb_slice_wait.calls = 0;
+    fb_slice_wait.matching = matching;
+    fb_slice_wait.valid = true;
+    fb_slice_wait.deadline = 6000;
+    if (ok) fb_test_page_wait_at(&db, &in, &out, 1700000000, fb_slice_arrival);
+    ok = ok && fb_slice_wait_reply(&out, matching);
+    json_free(&out); json_free(&in);
+    node_db_close(&db);
+    return ok;
+}
+
+static int64_t fb_slice_wall_ms(void *self)
+{
+    (void)self;
+    return INT64_C(1800000000000);
+}
+
+static int test_fleet_board_page_wait_spurious(void)
+{
+    int failures = 0;
+    /* The posts are live at the injected read timestamp but expired at this
+     * wall timestamp. A reread must keep the original timestamp. */
+    static const clock_iface_t clock = {
+        .now_monotonic_ns = fb_room_boundary_mono_ns,
+        .now_wall_ms = fb_slice_wall_ms,
+    };
+    const clock_iface_t *saved = clock_default();
+    clock_set_default(&clock);
+    TEST("fleet page: unrelated arrivals keep waiting until a match or timeout") {
+        ASSERT(fb_slice_wait_case(false));
+        ASSERT(fb_slice_wait_case(true));
+        PASS();
+    } _test_next:;
+    clock_set_default(saved);
+    return failures;
+}
+
+static bool fb_slice_filter_error(const char *wire, const char *code)
+{
+    struct json_value in = {0}, out = {0};
+    bool ok = json_read(&in, wire, strlen(wire));
+    if (ok) fb_op_list(NULL, &in, &out, 1700000000);
+    ok = ok && !strcmp(json_get_str(json_get(&out, "code")), code) &&
+         !json_get(&out, "posts");
+    json_free(&out); json_free(&in);
+    return ok;
+}
+
+static int test_fleet_board_list_selector_types(void)
+{
+    int failures = 0;
+    TEST("fleet board list: invalid selector types never broaden a query") {
+        ASSERT(fb_slice_filter_error("{\"agent\":123}", "BAD_AGENT"));
+        ASSERT(fb_slice_filter_error("{\"exclude_agent\":false}", "BAD_AGENT"));
+        ASSERT(fb_slice_filter_error("{\"host\":true}", "BAD_HOST"));
+        ASSERT(fb_slice_filter_error("{\"since\":\"abc\"}", "BAD_SINCE"));
+        ASSERT(fb_slice_filter_error("{\"slug\":123}", "BAD_SLUG"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_fleet_board_slug_bound(void)
+{
+    int failures = 0;
+    struct json_value in = {0}, out = {0};
+    struct fleet_board_filter filter = {0};
+    char slug[sizeof(filter.slug) + 1];
+    memset(slug, 'a', sizeof(slug) - 1);
+    slug[sizeof(slug) - 1] = 0;
+    TEST("fleet board list: overlong slug is rejected without prefix lookup") {
+        json_set_object(&in);
+        ASSERT(json_push_kv_str(&in, "slug", slug));
+        fb_op_list(NULL, &in, &out, 1700000000);
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "code")), "BAD_SLUG");
+        ASSERT(!json_get(&out, "posts"));
+        PASS();
+    } _test_next:;
+    json_free(&out); json_free(&in);
+    return failures;
+}
+
 static int test_fleet_board_page_wait(void)
 {
     int failures = 0;
@@ -4174,6 +4321,10 @@ static int test_fleet_board_page_wait(void)
         json_free(&out); json_init(&out);
         ASSERT(fb_rpc_page_wait(&f, 100, NULL, &out));
         ASSERT_STR_EQ(json_get_str(json_get(&out, "code")), "BAD_WAITER");
+        char waiter_message[96];
+        (void)snprintf(waiter_message, sizeof(waiter_message),
+            "waiter must be a string of 1..%d bytes", FLEET_BOARD_AGENT_MAX);
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "message")), waiter_message);
         json_free(&out);
 
         struct fb_page_wait_test wa = {.f = &f, .waiter = "page-a"};
@@ -20406,6 +20557,9 @@ int test_fleet_board(void)
     failures += test_fleet_board_rpc_created_at();
     failures += test_fleet_board_rpc_fleet_page();
     failures += test_fleet_board_page_wait();
+    failures += test_fleet_board_page_wait_spurious();
+    failures += test_fleet_board_list_selector_types();
+    failures += test_fleet_board_slug_bound();
     failures += test_fleet_board_peer_lacks_ready_op();
     failures += test_fleet_board_post_input_atomic();
     failures += test_fleet_board_native_busy();

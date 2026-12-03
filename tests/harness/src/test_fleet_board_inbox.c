@@ -1908,6 +1908,7 @@ static int test_fbi_retry_result(void)
         fleet_board_id_to_hex(foreign.id, other);
         ASSERT(fbi_retry_rpc(&f, other, &out));
         ASSERT(!json_get_bool(json_get(&out, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "code")), "BOARD_RETRY_REFUSED");
         json_free(&out);
         struct json_value expired;
         json_init(&expired); json_set_object(&expired);
@@ -1916,7 +1917,69 @@ static int test_fbi_retry_result(void)
         fb_test_retry_result_at(&f.db, &expired, &out, f.now + 2592001);
         json_free(&expired);
         ASSERT(!json_get_bool(json_get(&out, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "code")), "BOARD_RETRY_REFUSED");
         json_free(&out);
+        PASS();
+    } _test_next:;
+    if (opened) fbi_close(&f);
+    return failures;
+}
+
+/* Each checked lookup prepares one SELECT. Denying its preparation keeps
+ * the two storage failures independent of row order and wall-clock timing. */
+static int fbi_retry_deny_select(void *ctx, int action, const char *a,
+                                 const char *b, const char *c, const char *d)
+{
+    (void)a; (void)b; (void)c; (void)d;
+    unsigned *remaining = ctx;
+    if (action == SQLITE_SELECT && --*remaining == 0) return SQLITE_DENY;
+    return SQLITE_OK;
+}
+
+static bool fbi_retry_read_error(struct fbi_fixture *f, const char *id, unsigned nth)
+{
+    unsigned remaining = nth;
+    if (sqlite3_set_authorizer(f->db.db, fbi_retry_deny_select, &remaining) != SQLITE_OK)
+        return false;
+    struct json_value out;
+    bool called = fbi_retry_rpc(f, id, &out);
+    int restored = sqlite3_set_authorizer(f->db.db, NULL, NULL);
+    const char *code = json_get_str(json_get(&out, "code"));
+    bool ok = called && restored == SQLITE_OK && remaining == 0 &&
+        !json_get_bool(json_get(&out, "ok")) && code && !strcmp(code, "BOARD_READ_FAILED") &&
+        !json_get(&out, "state");
+    json_free(&out);
+    return ok;
+}
+
+static int test_fbi_retry_failures(void)
+{
+    int failures = 0;
+    struct fbi_fixture f = {0};
+    bool opened = false;
+    TEST("board retry: both lookup failures and missing identity have distinct errors") {
+        struct fleet_board_post question;
+        char id[65];
+        opened = fbi_open(&f, "retry-errors");
+        ASSERT(opened);
+        ASSERT(fbi_post(&f, 43, FLEET_BOARD_KIND_NOTE, FLEET_BOARD_SCOPE_FLEET,
+                        "remote", "question", NULL, NULL, f.now, f.now, &question));
+        ASSERT(fbi_own_result(&f, question.id, id));
+        ASSERT(fbi_retry_read_error(&f, id, 1));
+        ASSERT(fbi_retry_read_error(&f, id, 2));
+        struct json_value in, out;
+        ASSERT(fbi_retry_rpc(&f, id, &out));
+        ASSERT(json_get_bool(json_get(&out, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "state")), "pending");
+        json_free(&out);
+        json_init(&in); json_set_object(&in); json_init(&out);
+        ASSERT(json_push_kv_str(&in, "id", id));
+        boot_fleet_board_shutdown();
+        fb_test_retry_result_at(&f.db, &in, &out, f.now);
+        ASSERT(!json_get_bool(json_get(&out, "ok")));
+        ASSERT_STR_EQ(json_get_str(json_get(&out, "code")), "BOARD_IDENTITY_UNAVAILABLE");
+        ASSERT(!json_get(&out, "state"));
+        json_free(&in); json_free(&out);
         PASS();
     } _test_next:;
     if (opened) fbi_close(&f);
@@ -2108,6 +2171,7 @@ int test_fleet_board_inbox(void)
     failures += test_fbi_wait_slots();
     failures += test_fbi_wait_latency_and_bytes();
     failures += test_fbi_retry_result();
+    failures += test_fbi_retry_failures();
     failures += test_fbi_delivery_model();
     failures += test_fbi_delivery_record();
     failures += test_fbi_local_ring_priority();

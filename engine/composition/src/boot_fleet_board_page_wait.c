@@ -7,6 +7,7 @@
 #include "platform/time_compat.h"
 
 #include <string.h>
+#include <stdio.h>
 
 static void fb_page_wait_busy(struct json_value *result, bool same)
 {
@@ -30,8 +31,11 @@ static bool fb_page_wait_parse(const struct json_value *in,
     if (v && v->type != JSON_NULL) {
         if (v->type != JSON_INT || json_get_int(v) < 0 ||
             json_get_int(v) > FLEET_BOARD_WAIT_SLICE_MS) {
-            fb_error(result, "BAD_TIMEOUT", "one node-side wait is 0..5000 ms; "
-                     "the CLI's fleet board wait chains them up to 60 s");
+            char message[160];
+            (void)snprintf(message, sizeof(message),
+                "one node-side wait is 0..%d ms; the CLI's fleet board wait chains them up to 60 s",
+                FLEET_BOARD_WAIT_SLICE_MS);
+            fb_error(result, "BAD_TIMEOUT", message);
             return false;
         }
         *wait = json_get_int(v);
@@ -42,14 +46,41 @@ static bool fb_page_wait_parse(const struct json_value *in,
     *waiter = wv && wv->type == JSON_STR ? json_get_str(wv) : NULL;
     if (!*waiter || !(*waiter)[0] || strnlen(*waiter, FLEET_BOARD_AGENT_MAX + 1) >
                                    FLEET_BOARD_AGENT_MAX) {
-        fb_error(result, "BAD_WAITER", "waiter must be a string of 1..64 bytes");
+        char message[96];
+        (void)snprintf(message, sizeof(message),
+            "waiter must be a string of 1..%d bytes", FLEET_BOARD_AGENT_MAX);
+        fb_error(result, "BAD_WAITER", message);
         return false;
     }
     return true;
 }
 
-void fb_op_fleet_page(struct node_db *ndb, const struct json_value *in,
-                      struct json_value *result, int64_t now)
+static void fb_page_wait_loop(struct node_db *ndb, const struct json_value *in,
+                              struct json_value *result, int64_t now,
+                              uint64_t seen, int64_t deadline,
+                              bool (*arrival)(uint64_t, int64_t))
+{
+    for (;;) {
+        bool arrived = arrival(seen, deadline);
+        /* Capture before reading, so a matching arrival during the read is
+         * still visible to the next wait rather than lost between them. */
+        seen = db_fleet_board_arrival_generation();
+        json_free(result);
+        json_init(result);
+        fb_read_fleet_page(ndb, in, result, now);
+        if (!json_get_bool(json_get(result, "ok")) ||
+            json_get_int(json_get(result, "returned")) > 0)
+            return;
+        if (!arrived || platform_time_monotonic_ms() >= deadline) {
+            (void)json_push_kv_bool(result, "timed_out", true);
+            return;
+        }
+    }
+}
+
+static void fb_page_wait_run(struct node_db *ndb, const struct json_value *in,
+                             struct json_value *result, int64_t now,
+                             bool (*arrival)(uint64_t, int64_t))
 {
     int64_t wait;
     const char *waiter;
@@ -74,14 +105,24 @@ void fb_op_fleet_page(struct node_db *ndb, const struct json_value *in,
         fb_page_wait_busy(result, same);
         return;
     }
-    bool arrived = fb_wait_arrival(seen, start + wait);
+    fb_page_wait_loop(ndb, in, result, now, seen, start + wait, arrival);
     fb_wait_release(slot);
-    json_free(result);
-    json_init(result);
-    fb_read_fleet_page(ndb, in, result, (int64_t)platform_time_wall_time_t());
     if (!json_get_bool(json_get(result, "ok")))
         return;
-    if (!arrived && json_get_int(json_get(result, "returned")) == 0)
-        (void)json_push_kv_bool(result, "timed_out", true);
     (void)json_push_kv_int(result, "waited_ms", platform_time_monotonic_ms() - start);
 }
+
+void fb_op_fleet_page(struct node_db *ndb, const struct json_value *in,
+                      struct json_value *result, int64_t now)
+{
+    fb_page_wait_run(ndb, in, result, now, fb_wait_arrival);
+}
+
+#ifdef ZCL_TESTING
+void fb_test_page_wait_at(struct node_db *ndb, const struct json_value *in,
+                          struct json_value *result, int64_t now,
+                          bool (*arrival)(uint64_t, int64_t))
+{
+    fb_page_wait_run(ndb, in, result, now, arrival);
+}
+#endif
