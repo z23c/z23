@@ -231,6 +231,8 @@ int progress_store_apply_memory_profile(bool steady, int64_t *mmap_bytes_out,
     if (db) {
         rc = sqlite3_exec(db, cp, NULL, NULL, NULL);
         if (rc == SQLITE_OK) rc = sqlite3_exec(db, mp, NULL, NULL, NULL);
+        /* The smaller budget alone does not evict folding pages. */
+        if (steady) (void)sqlite3_db_release_memory(db);
     }
     progress_store_tx_unlock();
     if (!db) return 0;

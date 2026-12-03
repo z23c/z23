@@ -99,6 +99,45 @@ static int mp_check_cache(sqlite3 *pdb, sqlite3 *jdb)
     return failures;
 }
 
+/* Keep the fixture below the steady cap: lowering cache_size must not be
+ * enough to satisfy this test. Writes populate pages even with mmap enabled. */
+static int mp_warm_cache(sqlite3 *db)
+{
+    const char *sql = "CREATE TABLE mp_pages(payload BLOB);"
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<256) "
+        "INSERT INTO mp_pages SELECT zeroblob(4096) FROM n;";
+    if (sqlite3_exec(db, sql, NULL, NULL, NULL) != SQLITE_OK) return -1;
+    int used = -1, high = 0;
+    if (sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_USED, &used, &high, 0) != SQLITE_OK)
+        return -1;
+    return used;
+}
+
+static int mp_check_release(sqlite3 *pdb, sqlite3 *jdb)
+{
+    int failures = 0;
+    progress_store_tx_lock();
+    int p_before = mp_warm_cache(pdb);
+    progress_store_tx_unlock();
+    projection_store_tx_lock();
+    int j_before = mp_warm_cache(jdb);
+    projection_store_tx_unlock();
+    MP_CHECK("progress folding cache populated", p_before > 1024 * 1024);
+    MP_CHECK("projection folding cache populated", j_before > 1024 * 1024);
+    MP_CHECK("switch to steady", storage_memory_profile_set(true));
+    struct storage_cache_usage usage;
+    MP_CHECK("post-transition cache snapshot", storage_memory_profile_read_cache(&usage));
+    MP_CHECK("steady releases progress cached pages", usage.progress.state == STORAGE_CACHE_READY &&
+        usage.progress.bytes < p_before);
+    MP_CHECK("steady releases projection cached pages", usage.projection.state == STORAGE_CACHE_READY &&
+        usage.projection.bytes < j_before);
+    MP_CHECK("progress fixture survives release", mp_pragma(pdb,
+        "SELECT count(*) FROM mp_pages WHERE length(payload)=4096") == 256);
+    MP_CHECK("projection fixture survives release", mp_pragma(jdb,
+        "SELECT count(*) FROM mp_pages WHERE length(payload)=4096") == 256);
+    return failures;
+}
+
 struct mp_lock_sync { pthread_mutex_t mutex; pthread_cond_t cond; bool held, release; };
 static void *mp_hold_db_locks(void *context)
 {
@@ -291,7 +330,7 @@ int test_storage_memory_profile(void)
 
     failures += mp_check_cache(pdb, jdb);
 
-    MP_CHECK("switch to steady", storage_memory_profile_set(true));
+    failures += mp_check_release(pdb, jdb);
     MP_CHECK("is steady", storage_memory_profile_is_steady());
     MP_CHECK("kernel steady mmap == 64 MiB",
              mp_pragma(pdb, "PRAGMA mmap_size") == STORAGE_STEADY_MMAP_BYTES);
