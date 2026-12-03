@@ -154,6 +154,44 @@ static void sha3_stream_check_shake_known_answers(int *failure_count)
 
 }
 
+/* The NIST SHAKE256_Msg1600 example absorbs 200 bytes of 0xa3.
+ * Compare the published output on both sides of each 136-byte squeeze boundary. */
+static int sha3_stream_shake256_rate_kat(void)
+{
+    static const char expected_hex[] =
+        "cd8a920ed141aa0407a22d59288652e9d9f1a7ee0c1e7c1ca699424da84a904d"
+        "2d700caae7396ece96604440577da4f3aa22aeb8857f961c4cd8e06f0ae6610b"
+        "1048a7f64e1074cd629e85ad7566048efc4fb500b486a3309a8f26724c0ed628"
+        "001a1099422468de726f1061d99eb9e93604d5aa7467d4b1bd6484582a384317"
+        "d7f47d750b8f5499512bb85a226c4243556e696f6bd072c5aa2d9b69730244b5"
+        "6853d16970ad817e213e470618178001c9fb56c54fefa5fee67d2da524bb3b0b"
+        "61ef0e9114a92cdbb6cccb98615cfe76e3510dd88d1cc28ff99287512f24bfaf"
+        "a1a76877b6f37198e3a641c68a7c42d45fa7acc10dae5f3cefb7b735f12d4e58"
+        "9f7a456e78c0f5e4c4471fffa5e4fa0514ae974d8c2648513b5db494cea84715"
+        "6d277ad0e141c24c7839064cd08851bc2e7ca109fd4e251c35bb0a04fb05b364"
+        "ff8c4d8b59bc303e25328c09a882e952518e1a8ae0ff265d61c465896973d749"
+        "0499dc639fb8502b39456791b1b6ec5bcc5d9ac36a6df622a070d43fed781f5f"
+        "149f7b62675e7d1a4d6dec48c1c7164586eae06a51208c0b791244d307726505"
+        "c3ad4b26b6822377257aa152037560a739714a3ca79bd605547c9b78dd1f596f"
+        "2d4f1791bc689a0e9b799a37339c04275733740143ef5d2b58b96a363d4e0807"
+        "6a1a9d7846436e4dca5728b6f760eef0ca92bf0be5615e96959d767197a0beeb";    static const size_t lengths[] = {135, 136, 137, 271, 272, 273, 407, 408, 409, 512};
+    uint8_t input[200], expected[512], guarded[514];
+    static_assert(sizeof(expected_hex) == 2 * sizeof(expected) + 1);
+    memset(input, 0xa3, sizeof(input));
+    if (hex2bin(expected_hex, expected, sizeof(expected)) != 0) return 1;
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        size_t n = lengths[i];
+        memset(guarded, 0xa5, sizeof(guarded));
+        if (!zcl_shake256(input, sizeof(input), guarded + 1, n) ||
+            memcmp(expected, guarded + 1, n) || guarded[0] != 0xa5 ||
+            guarded[n + 1] != 0xa5) {
+            fprintf(stderr, "sha3_stream: SHAKE256 NIST sample failed at %zu output bytes\n", n);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void sha3_stream_check_shake_output_contract(int *failure_count)
 {
     printf("sha3_stream: SHAKE multi-block prefix/canary/NULL contract... ");
@@ -215,6 +253,7 @@ int test_sha3_stream(void)
     sha3_stream_check_random_chunk_absorption(&failures);
 
     sha3_stream_check_shake_known_answers(&failures);
+    failures += sha3_stream_shake256_rate_kat();
 
     sha3_stream_check_shake_output_contract(&failures);
 
