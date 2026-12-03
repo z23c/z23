@@ -267,6 +267,26 @@ static bool msg_send_onchain(const char *to_addr, const char *body,
 
 /* ── msg_send ───────────────────────────────────────────────────── */
 
+static bool msg_p2p_transmit(struct p2p_node *target,
+                              const struct zmsg_message *msg)
+{
+    struct byte_stream os;
+    stream_init(&os, 512);
+    bool ok = zmsg_serialize(msg, &os);
+    if (ok) {
+        ok = p2p_node_begin_message(target, MSG_ZMSG,
+                                    g_msg_connman->params->pchMessageStart);
+        if (ok) {
+            /* The write API is void; end checks its sticky stream error
+             * and releases cs_send on both success and refusal. */
+            p2p_node_write_message_data(target, os.data, os.size);
+            ok = p2p_node_end_message(target);
+        }
+    }
+    stream_free(&os);
+    return ok;
+}
+
 static bool msg_send_p2p(const struct json_value *params,
                          struct json_value *result)
 {
@@ -281,7 +301,7 @@ static bool msg_send_p2p(const struct json_value *params,
         LOG_FAIL("zmsg", "msg_send: oversized message body refused");
     }
 
-    if (!g_msg_connman) {
+    if (!g_msg_connman || !g_msg_connman->params) {
         json_set_str(result, "Network not available");
         return false;
     }
@@ -318,17 +338,12 @@ static bool msg_send_p2p(const struct json_value *params,
     zmsg_compute_id(&msg, msg.msg_id);
 
     /* Serialize and send */
-    struct byte_stream os;
-    stream_init(&os, 512);
-    zmsg_serialize(&msg, &os);
-
-    p2p_node_begin_message(target, MSG_ZMSG,
-                           g_msg_connman->params->pchMessageStart);
-    p2p_node_write_message_data(target, os.data, os.size);
-    p2p_node_end_message(target);
-    stream_free(&os);
-
+    bool sent = msg_p2p_transmit(target, &msg);
     zcl_mutex_unlock(&g_msg_connman->manager.cs_nodes);
+    if (!sent) {
+        json_set_str(result, "Message serialization or P2P send failed");
+        LOG_FAIL("zmsg", "msg_send: P2P transmission failed");
+    }
 
     /* Store locally */
     zmsg_store_add(&msg);
@@ -493,6 +508,10 @@ static bool rpc_msg_inbox_index(const struct json_value *params, bool help,
 
 /* ── msg_read ───────────────────────────────────────────────────── */
 
+/* Model-owned tri-state operation: -1 store failure, 0 absent, 1 marked.
+ * Kept local to this controller/model slice; the bool model API remains. */
+int db_zmsg_mark_read_status(struct node_db *ndb, const uint8_t msg_id[32]);
+
 static bool rpc_msg_read(const struct json_value *params, bool help,
                          struct json_value *result)
 {
@@ -514,14 +533,19 @@ static bool rpc_msg_read(const struct json_value *params, bool help,
     uint8_t msg_id[32];
     (void)ParseHex(hex, msg_id, 32);  /* hex already validated by zcl_is_hex_string */
 
-    zmsg_store_mark_read(msg_id);
-    if (g_msg_ndb && !db_zmsg_mark_read(g_msg_ndb, msg_id)) {
+    int persistent = g_msg_ndb ? db_zmsg_mark_read_status(g_msg_ndb, msg_id) : 0;
+    if (persistent < 0) {
         char error[256];
         snprintf(error, sizeof(error),
                  "msg_read: persistent read mark failed for msg_id=%s; "
                  "restore a writable message store before retrying.", hex);
         json_set_str(result, error);
         LOG_FAIL("zmsg", "%s", error);
+    }
+    bool cached = zmsg_store_mark_read(msg_id);
+    if (!cached && persistent == 0) {
+        json_set_str(result, "Message not found");
+        return false;
     }
 
     json_set_object(result);

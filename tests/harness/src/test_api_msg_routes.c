@@ -21,6 +21,7 @@
 #include "models/zmsg.h"
 #include "net/zmsg.h"
 #include "chain/chainparams.h"
+#include <limits.h>
 
 static int64_t msg_size_clock(void *self)
 {
@@ -318,6 +319,11 @@ static int message_read_report(bool query_only)
     const struct rpc_command *cmd = rpc_table_find(&table, "msg_read");
     /* Index 65 seeds an unread row whose 32 ID bytes are all 0x42. */
     bool ready = node_db_open(&ndb, ":memory:") && seed_inbox_row(&ndb, 65, false);
+    struct zmsg_message cached = {0};
+    ready = ready && db_zmsg_list(&ndb, &cached, 1, false) == 1;
+    /* The failed durable mark must leave the delivery cache unread too. */
+    (void)zmsg_store_add(&cached);
+    int unread_before = zmsg_store_count_unread();
     json_set_array(&params);
     json_set_str(&arg, hex);
     ready = ready && json_push_back(&params, &arg);
@@ -331,6 +337,7 @@ static int message_read_report(bool query_only)
     struct zmsg_message row = {0};
     ok &= db_zmsg_list(&ndb, &row, 1, false) == 1;
     ok &= row.read == !query_only;
+    ok &= zmsg_store_count_unread() == unread_before - (int)!query_only;
     uint8_t expected_id[32];
     memset(expected_id, 0x42, sizeof(expected_id));
     ok &= memcmp(row.msg_id, expected_id, sizeof(expected_id)) == 0;
@@ -342,6 +349,171 @@ static int message_read_report(bool query_only)
     printf("api: message read %s... %s\n", query_only ?
            "refuses failed persistent mark" : "marks durable row read",
            ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static bool message_unterminated_fields(struct node_db *ndb,
+                                         const struct zmsg_message *original)
+{
+    struct zmsg_message row;
+    struct ar_errors errors;
+    bool ok = true;
+    for (int field = 0; field < 3; field++) {
+        row = *original;
+        if (field == 0) memset(row.sender, 's', sizeof(row.sender));
+        if (field == 1) memset(row.recipient, 'r', sizeof(row.recipient));
+        if (field == 2) memset(row.body, 'b', sizeof(row.body));
+        ok &= !db_zmsg_validate(&row, &errors) && !db_zmsg_save(ndb, &row);
+    }
+    return ok;
+}
+
+static bool message_duplicate_preserved(struct node_db *ndb,
+                                         const struct zmsg_message *original)
+{
+    struct zmsg_message row = *original;
+    /* A replay must preserve the first durable row, including its read mark. */
+    bool ok = db_zmsg_mark_read(ndb, original->msg_id);
+    snprintf(row.body, sizeof(row.body), "replacement must not win");
+    ok &= db_zmsg_save(ndb, &row) && db_zmsg_count(ndb, false) == 1;
+    ok &= db_zmsg_list(ndb, &row, 1, false) == 1 && row.read &&
+          strcmp(row.body, original->body) == 0;
+    return ok;
+}
+
+static bool message_missing_read(struct node_db *ndb,
+                                  const struct zmsg_message *original,
+                                  bool cache_only)
+{
+    uint8_t absent[32];
+    memset(absent, cache_only ? 0xe3 : 0xe4, sizeof(absent));
+    bool ok = !db_zmsg_mark_read(ndb, absent);
+    struct zmsg_message row = *original;
+    memcpy(row.msg_id, absent, sizeof(absent));
+    if (cache_only) ok &= zmsg_store_add(&row);
+    int unread = zmsg_store_count_unread();
+    struct rpc_table table;
+    struct json_value params = {0}, arg = {0}, result = {0};
+    rpc_table_init(&table);
+    register_msg_rpc_commands(&table);
+    const struct rpc_command *read = rpc_table_find(&table, "msg_read");
+    json_set_array(&params);
+    json_set_str(&arg, cache_only ?
+        "e3e3e3e3e3e3e3e3" "e3e3e3e3e3e3e3e3"
+        "e3e3e3e3e3e3e3e3" "e3e3e3e3e3e3e3e3" :
+        "e4e4e4e4e4e4e4e4" "e4e4e4e4e4e4e4e4"
+        "e4e4e4e4e4e4e4e4" "e4e4e4e4e4e4e4e4");
+    ok &= json_push_back(&params, &arg);
+    rpc_msg_set_state(ndb, NULL);
+    bool called = read && read->actor(&params, false, &result);
+    ok &= read && called == cache_only;
+    ok &= result.type == (cache_only ? JSON_OBJ : JSON_STR);
+    ok &= zmsg_store_count_unread() == unread - (cache_only ? 1 : 0);
+    rpc_msg_set_state(NULL, NULL);
+    json_free(&params);
+    json_free(&arg);
+    json_free(&result);
+    return ok;
+}
+
+static bool message_malformed_rows(struct node_db *ndb,
+                                    const struct zmsg_message *original)
+{
+    struct zmsg_message rows[2];
+    bool ok = true;
+    /* SQLite TEXT containing embedded NUL or excess bytes is not a valid row. */
+    const char *bad[] = {
+        "UPDATE zmsg_messages SET sender=CAST(x'610062' AS TEXT) WHERE timestamp=1700000019",
+        "UPDATE zmsg_messages SET recipient=CAST(x'610062' AS TEXT) WHERE timestamp=1700000019",
+        "UPDATE zmsg_messages SET body=CAST(x'610062' AS TEXT) WHERE timestamp=1700000019",
+        "UPDATE zmsg_messages SET sender=printf('%05000d',0) WHERE timestamp=1700000019",
+        "UPDATE zmsg_messages SET recipient=printf('%05000d',0) WHERE timestamp=1700000019",
+        "UPDATE zmsg_messages SET body=printf('%05000d',0) WHERE timestamp=1700000019"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        ok &= seed_inbox_row(ndb, 18, false);
+        ok &= sqlite3_exec(ndb->db, bad[i], NULL, NULL, NULL) == SQLITE_OK;
+        ok &= db_zmsg_list(ndb, rows, 2, false) == 1;
+        ok &= strcmp(rows[0].sender, "peer018") == 0;
+        ok &= sqlite3_exec(ndb->db, "DELETE FROM zmsg_messages", NULL, NULL, NULL) == SQLITE_OK;
+        ok &= db_zmsg_save(ndb, original);
+    }
+    return ok;
+}
+
+static int message_sql_interrupt(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
+
+static bool message_list_sql_errors(struct node_db *ndb)
+{
+    struct zmsg_message row;
+    sqlite3_progress_handler(ndb->db, 1, message_sql_interrupt, NULL);
+    bool ok = db_zmsg_list(ndb, &row, 1, false) == -1;
+    sqlite3_progress_handler(ndb->db, 0, NULL, NULL);
+    ok &= sqlite3_exec(ndb->db, "DROP TABLE zmsg_messages", NULL, NULL, NULL) == SQLITE_OK;
+    ok &= db_zmsg_list(ndb, &row, 1, false) == -1;
+    return ok;
+}
+
+static int message_model_boundaries_report(void)
+{
+    struct node_db ndb = {0};
+    struct zmsg_message original = {0}, row;
+    bool ok = node_db_open(&ndb, ":memory:") && seed_inbox_row(&ndb, 19, false);
+    ok &= db_zmsg_list(&ndb, &original, 1, false) == 1;
+    ok &= db_zmsg_list(&ndb, &row, (size_t)INT_MAX + 1, false) == -1;
+    ok &= message_unterminated_fields(&ndb, &original);
+    ok &= message_duplicate_preserved(&ndb, &original);
+    ok &= message_missing_read(&ndb, &original, false);
+    ok &= message_missing_read(&ndb, &original, true);
+    ok &= message_malformed_rows(&ndb, &original);
+    ok &= message_list_sql_errors(&ndb);
+    node_db_close(&ndb);
+    printf("api: message model bounds and durable replay... %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+static int message_p2p_refusal_report(void)
+{
+    struct node_db ndb = {0};
+    struct connman cm = {0};
+    struct net_address addr;
+    struct p2p_node *peer = NULL;
+    struct rpc_table table;
+    struct json_value params = {0}, arg = {0}, result = {0};
+    rpc_table_init(&table);
+    register_msg_rpc_commands(&table);
+    const struct rpc_command *cmd = rpc_table_find(&table, "msg_send");
+    bool ready = node_db_open(&ndb, ":memory:");
+    ready &= api_test_init_connman_peer(&cm, &addr, &peer, 0);
+    cm.params = chain_params_get();
+    ready &= cmd && peer && cm.params;
+    json_set_array(&params);
+    json_set_int(&arg, 7);
+    ready &= json_push_back(&params, &arg);
+    json_set_str(&arg, "queue refusal fixture");
+    ready &= json_push_back(&params, &arg);
+    int before = zmsg_store_count();
+    rpc_msg_set_state(&ndb, &cm);
+    if (ready) {
+        peer->id = 7;
+        peer->send_size = net_send_peer_bytes_hard_cap();
+    }
+    bool called = ready && cmd->actor(&params, false, &result);
+    bool ok = ready && !called && result.type == JSON_STR &&
+              zmsg_store_count() == before && db_zmsg_count(&ndb, false) == 0;
+    if (peer) peer->send_size = 0;
+    rpc_msg_set_state(NULL, NULL);
+    rpc_net_set_connman(NULL);
+    net_manager_free(&cm.manager);
+    node_db_close(&ndb);
+    json_free(&params);
+    json_free(&arg);
+    json_free(&result);
+    printf("api: refused p2p queue leaves no local message... %s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }
 
@@ -571,6 +743,9 @@ static bool unreadable_snapshot_fault(struct node_db *seeded)
 int api_msg_routes_focused_tests(void)
 {
     int failures = 0;
+
+    failures += message_model_boundaries_report();
+    failures += message_p2p_refusal_report();
 
     failures += named_message_save_report(true);
     failures += named_message_save_report(false);

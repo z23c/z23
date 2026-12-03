@@ -97,8 +97,14 @@ bool db_zmsg_validate(const struct zmsg_message *msg,
         ((int[]){ZMSG_CHANNEL_ONCHAIN, ZMSG_CHANNEL_P2P}), 2);
     validates_non_negative(errors, msg, timestamp);
     validates_custom(errors,
-        strnlen(msg->body, ZMSG_MAX_BODY + 1) <= ZMSG_MAX_BODY,
-        "body", "exceeds ZMSG_MAX_BODY");
+        strnlen(msg->body, sizeof(msg->body)) < sizeof(msg->body),
+        "body", "must be NUL terminated");
+    validates_custom(errors,
+        strnlen(msg->sender, sizeof(msg->sender)) < sizeof(msg->sender),
+        "sender", "must be NUL terminated");
+    validates_custom(errors,
+        strnlen(msg->recipient, sizeof(msg->recipient)) < sizeof(msg->recipient),
+        "recipient", "must be NUL terminated");
 
     return !ar_errors_any(errors);
 }
@@ -131,6 +137,19 @@ bool db_zmsg_save(struct node_db *ndb, const struct zmsg_message *msg)
         AR_BIND_INT(s, 9, msg->read ? 1 : 0));
 }
 
+static bool read_zmsg_text(sqlite3_stmt *s, int col, char *dest, size_t cap)
+{
+    const unsigned char *text = sqlite3_column_text(s, col);
+    int n = sqlite3_column_bytes(s, col);
+    if (!text || n < 0 || (size_t)n >= cap)
+        LOG_FAIL("zmsg", "zmsg_messages text column %d has invalid length", col);
+    if (memchr(text, '\0', (size_t)n))
+        LOG_FAIL("zmsg", "zmsg_messages text column %d contains NUL", col);
+    memcpy(dest, text, (size_t)n);
+    dest[n] = '\0';
+    return true;
+}
+
 static bool row_to_zmsg(sqlite3_stmt *s, struct zmsg_message *out)
 {
     memset(out, 0, sizeof(*out));
@@ -140,14 +159,10 @@ static bool row_to_zmsg(sqlite3_stmt *s, struct zmsg_message *out)
     out->direction = sqlite3_column_int(s, 1);
     out->channel = sqlite3_column_int(s, 2);
 
-    const char *str = (const char *)sqlite3_column_text(s, 3);
-    if (str) snprintf(out->sender, sizeof(out->sender), "%s", str);
-
-    str = (const char *)sqlite3_column_text(s, 4);
-    if (str) snprintf(out->recipient, sizeof(out->recipient), "%s", str);
-
-    str = (const char *)sqlite3_column_text(s, 5);
-    if (str) snprintf(out->body, sizeof(out->body), "%s", str);
+    if (!read_zmsg_text(s, 3, out->sender, sizeof(out->sender)) ||
+        !read_zmsg_text(s, 4, out->recipient, sizeof(out->recipient)) ||
+        !read_zmsg_text(s, 5, out->body, sizeof(out->body)))
+        LOG_FAIL("zmsg", "zmsg_messages text rejected");
 
     out->timestamp = sqlite3_column_int64(s, 6);
 
@@ -161,9 +176,11 @@ static bool row_to_zmsg(sqlite3_stmt *s, struct zmsg_message *out)
 int db_zmsg_list(struct node_db *ndb, struct zmsg_message *out,
                  size_t max, bool unread_only)
 {
-    if (!ndb || !ndb->open) return 0;
+    if (!ndb || !ndb->open || !ndb->db) return -1;
+    if (max > (size_t)INT_MAX)
+        LOG_RETURN(-1, "zmsg", "db_zmsg_list: max exceeds INT_MAX");
     if (!out && max > 0)
-        LOG_RETURN(0, "zmsg", "db_zmsg_list: out is NULL");
+        LOG_RETURN(-1, "zmsg", "db_zmsg_list: out is NULL");
 
     const char *sql = unread_only
         ? "SELECT msg_id,direction,channel,sender,recipient,body,"
@@ -174,9 +191,19 @@ int db_zmsg_list(struct node_db *ndb, struct zmsg_message *out,
           "ORDER BY timestamp DESC LIMIT ?";
 
     sqlite3_stmt *s = NULL;
-    AR_QUERY_LIST(ndb, s, sql, out, max,
-        AR_BIND_INT(s, 1, (int)max),
-        if (!row_to_zmsg(s, &out[count])) continue);
+    AR_PREPARE_RET(ndb, s, sql, -1);
+    int rc = sqlite3_bind_int(s, 1, (int)max);
+    int count = 0;
+    if (rc == SQLITE_OK) {
+        while ((rc = AR_STEP_ROW_READONLY(s)) == SQLITE_ROW) {
+            if (!row_to_zmsg(s, &out[count])) continue;
+            count++;
+        }
+    }
+    AR_FINALIZE(s);
+    if (rc != SQLITE_DONE)
+        LOG_RETURN(-1, "zmsg", "db_zmsg_list: SQLite read failed rc=%d", rc);
+    return count;
 }
 
 int db_zmsg_count(struct node_db *ndb, bool unread_only)
@@ -336,15 +363,26 @@ row_failure: {
     }
 }
 
+/* Tri-state model operation: -1 store failure, 0 absent, 1 marked. */
+int db_zmsg_mark_read_status(struct node_db *ndb, const uint8_t msg_id[32]);
+int db_zmsg_mark_read_status(struct node_db *ndb, const uint8_t msg_id[32])
+{
+    if (!ndb || !ndb->open || !ndb->db || !msg_id)
+        LOG_RETURN(-1, "zmsg", "db_zmsg_mark_read: invalid database or id");
+    sqlite3_stmt *s = NULL;
+    AR_PREPARE_RET(ndb, s,
+        "UPDATE zmsg_messages SET read=1 WHERE msg_id=?", -1);
+    int rc = sqlite3_bind_blob(s, 1, msg_id, 32, SQLITE_TRANSIENT);
+    bool ok = false;
+    if (rc == SQLITE_OK) AR_FINALIZE_STEP_DONE(s, ok);
+    else AR_FINALIZE(s);
+    if (!ok) LOG_RETURN(-1, "zmsg", "db_zmsg_mark_read: update failed");
+    return sqlite3_changes(ndb->db) > 0 ? 1 : 0;
+}
+
 bool db_zmsg_mark_read(struct node_db *ndb, const uint8_t msg_id[32])
 {
-    if (!ndb || !ndb->open) LOG_FAIL("zmsg", "db_zmsg_mark_read: db not open");
-    if (!msg_id) LOG_FAIL("zmsg", "db_zmsg_mark_read: msg_id is NULL");
-
-    sqlite3_stmt *s = NULL;
-    AR_EXEC_BOOL(ndb, s,
-        "UPDATE zmsg_messages SET read=1 WHERE msg_id=?",
-        AR_BIND_BLOB(s, 1, msg_id, 32));
+    return db_zmsg_mark_read_status(ndb, msg_id) > 0;
 }
 
 bool zmsg_ingest_onchain_note(struct node_db *ndb,
