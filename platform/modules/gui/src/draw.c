@@ -179,11 +179,16 @@ void gui_blit_mask(struct gui_surface *s, struct gui_rect dst,
                    const uint8_t *mask, int32_t mw, int32_t mh, uint32_t color)
 {
     if (!mask || mw <= 0 || mh <= 0 || dst.w <= 0 || dst.h <= 0) return;
-    for (int32_t y = 0; y < dst.h; y++)
-        for (int32_t x = 0; x < dst.w; x++) {
-            int32_t mx = (int32_t)((int64_t)x * mw / dst.w);
-            int32_t my = (int32_t)((int64_t)y * mh / dst.h);
+    struct gui_rect visible, bounds = {0, 0, s->w, s->h};
+    if (!gui_rect_intersect(s->clip, bounds, &visible) ||
+        !gui_rect_intersect(dst, visible, &visible)) return;
+    /* Clip before walking pixels, but sample relative to the original dst.
+     * Widen before subtraction: a visible pixel can be INT32_MAX from dst. */
+    for (int32_t y = visible.y; y < visible.y + visible.h; y++)
+        for (int32_t x = visible.x; x < visible.x + visible.w; x++) {
+            int32_t mx = (int32_t)(((int64_t)x - dst.x) * mw / dst.w);
+            int32_t my = (int32_t)(((int64_t)y - dst.y) * mh / dst.h);
             if (mask[(size_t)my * (size_t)mw + (size_t)mx])
-                put_cov(s, dst.x + x, dst.y + y, color, 255u);
+                s->px[(size_t)y * (size_t)s->stride + (size_t)x] = color;
         }
 }

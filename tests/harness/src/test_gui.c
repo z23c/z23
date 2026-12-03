@@ -78,6 +78,63 @@ static void test_draw(void)
     CHECK("round rect leaves the corner empty and the centre full", big[0] == 0 && big[20 * 40 + 20] == 0xFFFFFF);
 }
 
+/* Compare clipped nearest-neighbour masks with a small scalar reference. */
+static bool mask_reference(int32_t ox, int32_t oy, int32_t span)
+{
+    const uint8_t mask[6] = {1, 0, 1, 0, 1, 0};
+    uint32_t pixels[6 * 5] = {0};
+    struct gui_surface s = {.px = pixels, .w = 4, .h = 5, .stride = 6,
+                            .clip = {1, 1, 2, 3}};
+    struct gui_rect dst = {ox, oy, span, span + 1};
+    gui_blit_mask(&s, dst, mask, 3, 2, 0xabcdef);
+    for (int32_t y = 0; y < 5; ++y)
+        for (int32_t x = 0; x < 6; ++x) {
+            uint32_t want = 0;
+            if (gui_rect_contains(s.clip, x, y) && gui_rect_contains(dst, x, y)) {
+                int32_t mx = (x - ox) * 3 / span;
+                int32_t my = (y - oy) * 2 / (span + 1);
+                if (mask[my * 3 + mx]) want = 0xabcdef;
+            }
+            if (pixels[y * 6 + x] != want) return false;
+        }
+    return true;
+}
+
+static bool mask_pixels(const uint32_t *pixels, uint32_t background, uint32_t corner)
+{
+    return pixels[0] == background && pixels[1] == background &&
+           pixels[2] == background && pixels[3] == corner;
+}
+
+static void test_mask_clipping(void)
+{
+    bool matches = true;
+    for (int32_t y = -5; y <= 5; ++y)
+        for (int32_t x = -5; x <= 5; ++x)
+            for (int32_t span = 1; span <= 8; ++span)
+                matches = mask_reference(x, y, span) && matches;
+    CHECK("clipped masks preserve sampling, transparency and stride", matches);
+    const uint8_t mask[4] = {0, 0, 0, 1};
+    uint32_t pixels[4] = {0};
+    struct gui_surface s = {.px = pixels, .w = 2, .h = 2, .stride = 2,
+                            .clip = {-10, -10, 30, 30}};
+    gui_blit_mask(&s, (struct gui_rect){-2147483644, -2147483644,
+                                      INT32_MAX, INT32_MAX}, mask, 2, 2, 7);
+    CHECK("huge masks visit only visible pixels and clip to the framebuffer",
+          mask_pixels(pixels, 7, 7));
+    gui_blit_mask(&s, (struct gui_rect){INT32_MAX, INT32_MAX, 2, 2}, mask, 2, 2, 9);
+    gui_blit_mask(&s, (struct gui_rect){INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX},
+                  mask, 2, 2, 9);
+    gui_blit_mask(&s, (struct gui_rect){0, 0, -1, 2}, mask, 2, 2, 9);
+    gui_blit_mask(&s, (struct gui_rect){0, 0, 2, 2}, NULL, 2, 2, 9);
+    CHECK("offscreen extreme and invalid masks draw nothing",
+          mask_pixels(pixels, 7, 7));
+    s.clip = (struct gui_rect){1, 1, INT32_MAX, INT32_MAX};
+    gui_blit_mask(&s, (struct gui_rect){0, 0, 2, 2}, mask, 2, 2, 9);
+    CHECK("intersecting clip endpoints can exceed INT32_MAX",
+          mask_pixels(pixels, 7, 9));
+}
+
 static void test_text(void)
 {
     int32_t w16 = gui_text_width(GUI_FONT_TEXT, 16, "Hello", 5);
@@ -1370,6 +1427,7 @@ int test_gui(void)
     test_cocoa_image_reuse();
     test_utf8();
     test_draw();
+    test_mask_clipping();
     test_text();
     test_tree();
     test_layout();
