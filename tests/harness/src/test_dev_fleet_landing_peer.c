@@ -162,6 +162,26 @@ static int flpt_refusal(void)
     json_free(&out); return fail;
 }
 
+static int flpt_handler_refusal(void)
+{
+    static const char refusal[] = "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.land.status\",\"ok\":false,\"status\":\"failed\",\"error\":{\"code\":\"UNKNOWN_COMMAND\",\"message\":\"no such command\",\"mutated\":false}}";
+    const struct zcl_command_spec *spec = zcl_command_registry_find(zcl_command_catalog(), "dev.fleet.landing", NULL);
+    if (!spec || (!spec->handler && spec->availability != ZCL_COMMAND_COMPAT)) return 1;
+    struct json_value input = {0}; json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "peer", "r1") && json_push_kv_int(&input, "seq", 5276);
+    struct zcl_command_request request = {.spec = spec, .input = &input};
+    struct zcl_command_reply reply; zcl_command_reply_init(&reply, spec->output_schema);
+    flpt_wire = refusal; flpt_exit = 1; flpt_timeout = flpt_overflow = false;
+    unsigned before = flpt_calls;
+    if (ok && spec->handler) spec->handler(&request, &reply);
+    else if (ok) zcl_native_handle_dev_fleet_landing(&request, &reply);
+    ok = ok && reply.status == ZCL_COMMAND_STATUS_FAILED && flpt_calls == before + 1 &&
+         !strcmp(reply.error.code, "LANDING_PEER_REFUSED") &&
+         !strcmp(reply.error.evidence, "Peer UNKNOWN_COMMAND: no such command") &&
+         strstr(reply.error.next_action, "--peer_binary") && strstr(reply.error.next_action, "queue");
+    zcl_command_reply_free(&reply); json_free(&input); return !ok;
+}
+
 int test_dev_fleet_landing_peer(void)
 {
     zcl_fleet_landing_peer_set_test_transport(flpt_transport);
@@ -171,6 +191,7 @@ int test_dev_fleet_landing_peer(void)
     failures += flpt_outcome_action();
     failures += flpt_bad();
     failures += flpt_refusal();
+    failures += flpt_handler_refusal();
     struct json_value out = {0}; unsigned before = flpt_calls;
     if (zcl_fleet_landing_peer_read("-bad", "", 5276, &out) != ZCL_FLEET_LANDING_PEER_BAD_INPUT || flpt_calls != before) ++failures;
     if (zcl_fleet_landing_peer_read("r1", "/tmp/../z23-dev", 5276, &out) != ZCL_FLEET_LANDING_PEER_BAD_INPUT || flpt_calls != before) ++failures;

@@ -645,8 +645,8 @@ static int test_fleet_landing_screen(void)
         const char *bad[] = {
             "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":\"other\",\"data\":{\"screen\":\"x\"}}",
             "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":\"zcl.dev_fleet_landing.v1\",\"data\":{}}",
-            "{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":\"zcl.dev_fleet_landing.v1\","
-            "\"data\":{\"screen\":\"before\\u001b[2Jafter\"}}"
+            ("{\"schema\":\"zcl.result.v1\",\"ok\":true,\"data_schema\":\"zcl.dev_fleet_landing.v1\","
+             "\"data\":{\"screen\":\"before\\u001b[2Jafter\"}}")
         };
         for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i)
             ASSERT_EQ(zcl_cli_render_doc(bad[i], strlen(bad[i]), path, &e, out, sizeof(out)), 0);
