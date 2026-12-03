@@ -62,6 +62,9 @@
 #include "controllers/wallet_helpers.h"
 #include "controllers/wallet_rescan_controller.h"
 #include "controllers/wallet_scan.h"
+#include "controllers/wallet_helpers.h"
+#include "core/core_io.h"
+#include "encoding/utilstrencodings.h"
 #include "config/boot_cursor_state.h"
 #include "config/boot_internal.h"
 #include "coins/coins_view.h"
@@ -692,6 +695,63 @@ static int wrc_accounting_bad_fee(struct wrc_f *f, const char *label)
               total_in && total_in->type == JSON_REAL && json_get_real(total_in) == 10.0 &&
               known && known->type == JSON_REAL && json_get_real(known) == 0.0);
     json_free(&params); json_free(&result);
+    return failures;
+}
+
+static bool wrc_detail_hex_matches(struct rpc_table *tbl, const char *expected)
+{
+    struct json_value params = {0}, id = {0}, result = {0};
+    json_set_array(&params);
+    json_set_str(&id, "dc709d8120537253fd42d9f95fca2f9597b3cb6b9a4a48e7027d3254bd532e68");
+    bool ok = json_push_back(&params, &id) && rpc_table_execute(tbl, "gettransaction", &params, &result);
+    const char *hex = json_get_str(json_get(&result, "hex"));
+    ok = ok && hex && strcmp(hex, expected) == 0;
+    json_free(&result);
+    json_free(&id);
+    json_free(&params);
+    return ok;
+}
+
+static int wrc_detail_hex(struct wrc_f *f, struct wallet *original)
+{
+    /* Wire bytes and ID independently returned by beta15 on regtest. */
+    static const char wire[] =
+        "01000000010000000000000000000000000000000000000000000000000000000000000000"
+        "ffffffff03510101ffffffff01807c814a000000001976a9146f4e18a8e511f6e461afac6e"
+        "a7fe3b4f23ccd7a888ac00000000";
+    int failures = 0;
+    struct wallet *w = zcl_calloc(1, sizeof(*w), "gettransaction.fixture");
+    if (!w) return 1;
+    wallet_init(w);
+    struct node_db *saved = wallet_rpc_node_db();
+    rpc_wallet_set_state(w, f->ms, f->datadir, f->ws, f->mempool, NULL);
+    rpc_wallet_set_node_db(NULL);
+    struct wallet_tx entry = {0};
+    transaction_init(&entry.tx);
+    bool decoded = decode_hex_tx(&entry.tx, wire);
+    if (decoded) transaction_compute_hash(&entry.tx);
+    WRC_CHECK("in-memory gettransaction preserves beta15 wire",
+              decoded && wallet_add_to_wallet(w, &entry) && wrc_detail_hex_matches(f->tbl, wire));
+    struct node_db db;
+    bool opened = node_db_open(&db, ":memory:");
+    WRC_CHECK("gettransaction fixture database opened", opened);
+    if (opened) {
+        uint8_t raw[(sizeof(wire) - 1) / 2];
+        struct db_wallet_tx row = {.raw_tx = raw, .raw_tx_len = sizeof(raw), .time_received = 1};
+        memcpy(row.txid, entry.tx.hash.data, sizeof(row.txid));
+        rpc_wallet_set_state(original, f->ms, f->datadir, f->ws, f->mempool, NULL);
+        rpc_wallet_set_node_db(&db);
+        WRC_CHECK("database gettransaction preserves beta15 wire",
+                  decoded && ParseHex(wire, raw, sizeof(raw)) == sizeof(raw) &&
+                  db_wallet_tx_save(&db, &row) && wrc_detail_hex_matches(f->tbl, wire));
+        rpc_wallet_set_node_db(NULL);
+        node_db_close(&db);
+    }
+    rpc_wallet_set_state(original, f->ms, f->datadir, f->ws, f->mempool, NULL);
+    rpc_wallet_set_node_db(saved);
+    transaction_free(&entry.tx);
+    wallet_free(w);
+    free(w);
     return failures;
 }
 
@@ -4008,6 +4068,7 @@ int test_wallet_rescan_coverage(void)
         failures += wrc_boot_catch_up_fail_closed(&f);
         failures += wrc_accounting_boundary(&f, w1);
         failures += wrc_accounting_history(&f, w1);
+        failures += wrc_detail_hex(&f, w1);
         failures += wrc_accounting_shielded_funded(&f, w1);
     }
     rpc_wallet_set_state(w1, &ms, datadir, &ws, &mempool, NULL);

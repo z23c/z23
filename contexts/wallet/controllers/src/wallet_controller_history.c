@@ -7,6 +7,30 @@
  * gettransaction. */
 
 #include "controllers/wallet_controller_internal.h"
+#include "base/hex.h"
+
+static bool wallet_detail_append_hex(struct json_value *result, const struct transaction *tx)
+{
+    struct byte_stream wire;
+    stream_init(&wire, 256);
+    bool ok = transaction_serialize(tx, &wire) && !wire.error &&
+              wire.size > 0 && wire.size <= (SIZE_MAX - 1) / 2;
+    if (ok) {
+        char *hex = zcl_malloc(2 * wire.size + 1, "gettransaction.hex");
+        ok = hex != NULL;
+        if (hex) {
+            zcl_hex_encode(wire.data, wire.size, hex);
+            ok = json_push_kv_str(result, "hex", hex);
+            free(hex);
+        }
+    }
+    stream_free(&wire);
+    if (!ok) {
+        json_set_str(result, "Failed to encode wallet transaction");
+        LOG_FAIL("wallet", "gettransaction: failed to encode transaction hex");
+    }
+    return true;
+}
 
 static void listtransactions_parse_count_skip(const struct json_value *params,
                                               int *count, int *skip)
@@ -166,9 +190,10 @@ bool rpc_gettransaction(const struct json_value *params, bool help,
                 json_push_kv_real(result, "fee", strtod(fee_str, NULL));
             }
 
+            bool encoded = wallet_detail_append_hex(result, &tx);
             transaction_free(&tx);
             db_wallet_tx_free(&dbtx);
-            return true;
+            return encoded;
         }
     }
 
@@ -206,5 +231,5 @@ bool rpc_gettransaction(const struct json_value *params, bool help,
         json_push_kv_str(result, "blockhash", bhash);
     }
 
-    return true;
+    return wallet_detail_append_hex(result, &wtx->tx);
 }
