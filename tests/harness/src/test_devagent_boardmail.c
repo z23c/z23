@@ -2628,6 +2628,9 @@ static int bmx_t_delivery(void)
                               sizeof(hint)));
         ASSERT_STR_EQ(label, "local");
         ASSERT(strstr(hint, "no roster box named someagent") != NULL);
+        ASSERT(strstr(hint, "Local mailbox selected on this broker") != NULL);
+        ASSERT(strstr(hint, "fleet.steer.mailbox for a reply using your sender label (to)") != NULL);
+        ASSERT(strstr(hint, "mail ref prefix (ref)") != NULL);
         ASSERT(strstr(hint, "node-b") != NULL);
         ASSERT(bmx_post_where("node-d", NULL, label, sizeof(label), hint,
                               sizeof(hint)));
@@ -2653,6 +2656,7 @@ static int bmx_t_delivery(void)
         ASSERT(strstr(g_bmx_route_hint, "fleet join") != NULL);
         ASSERT(bmx_send(grant, "someagent", "route-test", g_bmx_body, error, sizeof(error)));
         ASSERT_STR_EQ(g_bmx_route, "local");
+        ASSERT(strstr(g_bmx_route_hint, "Local mailbox selected on this broker") != NULL);
         ASSERT(strstr(g_bmx_route_hint, "node-b") && !g_bmx_duplicate);
         ASSERT(bmx_send(grant, "someagent", "route-test", g_bmx_body, error, sizeof(error)));
         ASSERT_STR_EQ(g_bmx_route, "local");
@@ -2677,6 +2681,7 @@ static int bmx_t_delivery(void)
         ASSERT(bmx_write(BMX_A, "receive/boardmail.refs", "broken", "wb"));
         zcl_devagent_boardmail_observe("someagent", "job-9", &route);
         ASSERT_STR_EQ(route.label, "unknown");
+        ASSERT_STR_EQ(route.hint, "");
         ASSERT(bmx_oversize_refs());
         zcl_devagent_boardmail_observe("someagent", "job-9", &route);
         ASSERT_STR_EQ(route.label, "unknown");

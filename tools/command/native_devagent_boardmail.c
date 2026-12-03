@@ -938,8 +938,11 @@ static void bm_no_route_hint(const struct bm_roster *r, const char *self,
     char known[BM_KNOWN_CAP];
     bm_known_names(r, self, known, sizeof(known));
     (void)snprintf(out, cap,
-                   "no roster box named %s; cross-host mail is addressed "
-                   "by roster box name (known: %s)", to, known);
+                   "Local mailbox selected on this broker (no roster box named %s). "
+                   "Check fleet.steer.mailbox for a reply using your sender label (to) "
+                   "and the mail ref prefix (ref). "
+                   "For a new cross-host directive, address a roster box (known: %s).",
+                   to, known);
 }
 
 /* Where a row posted to `to` under `ref` will go. The same predicates as
