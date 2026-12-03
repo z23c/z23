@@ -66,30 +66,30 @@ static bool entry_updated_ok(const struct json_value *v)
            hour <= 23 && minute <= 59 && second <= 59;
 }
 
-static bool entry_lesson_ok(const struct json_value *lesson)
+static const char *entry_lesson_violation(const struct json_value *lesson)
 {
     static const char *const keys[] = {"rule", "why", "evidence"};
-    return lesson && lesson->type == JSON_OBJ &&
-           entry_keys_in(lesson, keys, 3) &&
-           entry_text_ok(json_get(lesson, "rule"), 1,
-                         FLEET_WIKI_ENTRY_RULE_MAX) &&
-           entry_text_ok(json_get(lesson, "why"), 0,
-                         FLEET_WIKI_ENTRY_WHY_MAX) &&
-           entry_text_ok(json_get(lesson, "evidence"), 0,
-                         FLEET_WIKI_ENTRY_EVIDENCE_MAX);
+    if (!lesson || lesson->type != JSON_OBJ || !entry_keys_in(lesson, keys, 3))
+        return "each lesson must be an object with only rule, why and evidence";
+    if (!entry_text_ok(json_get(lesson, "rule"), 1, FLEET_WIKI_ENTRY_RULE_MAX))
+        return "lesson rule must be 1..200 printable bytes";
+    if (!entry_text_ok(json_get(lesson, "why"), 0, FLEET_WIKI_ENTRY_WHY_MAX))
+        return "lesson why must be 0..400 printable bytes";
+    if (!entry_text_ok(json_get(lesson, "evidence"), 0, FLEET_WIKI_ENTRY_EVIDENCE_MAX))
+        return "lesson evidence must be 0..400 printable bytes";
+    return NULL;
 }
 
-static bool entry_lessons_ok(const struct json_value *lessons)
+static const char *entry_lessons_violation(const struct json_value *lessons)
 {
-    if (!lessons || lessons->type != JSON_ARR)
-        return false;
     size_t n = json_size(lessons);
-    if (n < 1 || n > FLEET_WIKI_ENTRY_LESSONS_MAX)
-        return false;
-    for (size_t i = 0; i < n; i++)
-        if (!entry_lesson_ok(json_at(lessons, i)))
-            return false;
-    return true;
+    if (!lessons || lessons->type != JSON_ARR || n < 1 || n > FLEET_WIKI_ENTRY_LESSONS_MAX)
+        return "lessons must be an array of 1..16 objects";
+    for (size_t i = 0; i < n; i++) {
+        const char *why = entry_lesson_violation(json_at(lessons, i));
+        if (why) return why;
+    }
+    return NULL;
 }
 
 static bool entry_applies_ok(const struct json_value *applies)
@@ -125,9 +125,8 @@ static const char *entry_violation(const struct json_value *root)
     if (!entry_text_ok(json_get(root, "summary"), 1,
                        FLEET_WIKI_ENTRY_SUMMARY_MAX))
         return "summary must be 1..200 printable bytes";
-    if (!entry_lessons_ok(json_get(root, "lessons")))
-        return "lessons must be 1..16 objects of rule, why, evidence "
-               "within their byte limits";
+    const char *lesson_error = entry_lessons_violation(json_get(root, "lessons"));
+    if (lesson_error) return lesson_error;
     if (!entry_applies_ok(json_get(root, "applies_to")))
         return "applies_to must be at most 16 strings of 1..64 bytes";
     if (!entry_updated_ok(json_get(root, "updated")))

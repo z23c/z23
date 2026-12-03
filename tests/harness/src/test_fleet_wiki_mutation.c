@@ -876,8 +876,8 @@ static char *fwm_plan_rpc(const char *method, const char *params)
     return out;
 }
 
-static bool fwm_plan_call(const struct zcl_command_context *ctx, const char *slug,
-    const char *text, const char *plan_id, bool confirm,
+static bool fwm_plan_call_format(const struct zcl_command_context *ctx, const char *slug,
+    const char *text, const char *format, const char *plan_id, bool confirm,
     struct zcl_command_reply *reply)
 {
     struct json_value in;
@@ -885,6 +885,7 @@ static bool fwm_plan_call(const struct zcl_command_context *ctx, const char *slu
     bool ok = json_push_kv_str(&in, "slug", slug) &&
         json_push_kv_str(&in, "title", "Plan write") &&
         json_push_kv_str(&in, "text", text) &&
+        (!format || json_push_kv_str(&in, "format", format)) &&
         (!plan_id || json_push_kv_str(&in, "plan_id", plan_id)) &&
         (!confirm || json_push_kv_bool(&in, "confirm", true));
     struct zcl_command_request request = {.context = ctx, .input = &in,
@@ -893,6 +894,12 @@ static bool fwm_plan_call(const struct zcl_command_context *ctx, const char *slu
     if (ok) zcl_native_handle_fleet_wiki_write(&request, reply);
     json_free(&in);
     return ok;
+}
+
+static bool fwm_plan_call(const struct zcl_command_context *ctx, const char *slug,
+    const char *text, const char *plan_id, bool confirm, struct zcl_command_reply *reply)
+{
+    return fwm_plan_call_format(ctx, slug, text, NULL, plan_id, confirm, reply);
 }
 
 static bool fwm_plan_find(const char *slug)
@@ -916,6 +923,38 @@ static bool fwm_plan_find(const char *slug)
     return found;
 }
 
+static int fwm_plan_entry_bounds(const struct zcl_command_context *ctx)
+{
+    int failures = 0;
+    TEST("wiki entry plan: reject a 201-byte rule before issuing a plan, accept 200") {
+        char rule[FLEET_WIKI_ENTRY_RULE_MAX + 2];
+        memset(rule, 'x', sizeof(rule) - 1);
+        rule[sizeof(rule) - 1] = '\0';
+        const char *entry = "{\"schema\":\"zcl.fleet_wiki_entry.v1\",\"topic\":\"plan-entry\","
+            "\"summary\":\"Rule boundary\",\"lessons\":[{\"rule\":\"%s\",\"why\":\"\","
+            "\"evidence\":\"\"}],\"applies_to\":[],\"updated\":\"2026-12-03T00:00:00Z\"}";
+        char body[512];
+        struct zcl_command_reply reply;
+        snprintf(body, sizeof(body), entry, rule);
+        ASSERT(fwm_plan_call_format(ctx, "plan-entry", body, "entry", NULL, false, &reply));
+        ASSERT_STR_EQ(reply.error.code, "BAD_ENTRY");
+        ASSERT(strstr(reply.error.message, "rule must be 1..200") != NULL);
+        ASSERT(json_get(&reply.data, "plan_id") == NULL);
+        ASSERT_EQ(fwm_plan_calls, 0);
+        ASSERT(!fwm_plan_find("plan-entry"));
+        zcl_command_reply_free(&reply);
+        rule[FLEET_WIKI_ENTRY_RULE_MAX] = '\0';
+        snprintf(body, sizeof(body), entry, rule);
+        ASSERT(fwm_plan_call_format(ctx, "plan-entry", body, "entry", NULL, false, &reply));
+        ASSERT_EQ(reply.status, ZCL_COMMAND_STATUS_PASSED);
+        ASSERT_EQ(strlen(json_get_str(json_get(&reply.data, "plan_id"))), 64);
+        ASSERT_EQ(fwm_plan_calls, 0);
+        zcl_command_reply_free(&reply);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int fwm_plan_confirm(void)
 {
     int failures = 0;
@@ -936,6 +975,7 @@ static int fwm_plan_confirm(void)
         fwm_plan_table = &table; fwm_plan_calls = 0;
         node_rpc_client_set_test_hook(fwm_plan_rpc);
         struct zcl_command_context mcp = {.plan_first = true};
+        ASSERT_EQ(fwm_plan_entry_bounds(&mcp), 0);
         struct zcl_command_reply plan, bad, done, cli;
         char id[65];
         ASSERT(fwm_plan_call(&mcp, "plan-write", "first body", NULL, false, &plan));

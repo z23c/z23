@@ -27,6 +27,7 @@
 #include "platform/time_compat.h"
 #include "rpc/protocol.h"
 #include "session/fleet_board_proto.h"
+#include "session/fleet_wiki_entry.h"
 #include "sha3/sha3.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -1439,6 +1440,29 @@ static void fb_wiki_plan_id(const struct json_value *in, char out[65])
         (void)snprintf(out + 2 * i, 3, "%02x", d[i]);
 }
 
+static bool fb_wiki_plan_entry(const struct json_value *in,
+                               struct zcl_command_reply *reply)
+{
+    if (strcmp(json_get_str(json_get(in, "format")), "entry"))
+        return true;
+    const char *text = json_get_str(json_get(in, "text"));
+    size_t len = strlen(text);
+    if (len > fleet_board_text_max(FLEET_BOARD_KIND_WIKI)) {
+        fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+                "TEXT_TOO_LONG", "plan", false, "text is over this kind's signed byte limit", "text");
+        return false;
+    }
+    const char *why = NULL;
+    struct json_value entry;
+    if (!fleet_wiki_entry_parse(text, len, &entry, &why)) {
+        fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_INVALID,
+                "BAD_ENTRY", "plan", false, why, "text");
+        return false;
+    }
+    json_free(&entry);
+    return true;
+}
+
 /* MCP only: plan without writing, then write on a matching plan_id and
  * confirm:true. Returns true when the write may proceed. */
 static bool fb_wiki_write_authorised(const struct zcl_command_request *request,
@@ -1457,6 +1481,8 @@ static bool fb_wiki_write_authorised(const struct zcl_command_request *request,
                     "a plan_id commits only with confirm:true", "confirm");
             return false;
         }
+        if (!fb_wiki_plan_entry(in, reply))
+            return false;
         (void)json_push_kv_str(&reply->data, "plan_id", want);
         (void)json_push_kv_str(&reply->data, "slug",
                                json_get_str(json_get(in, "slug")));
