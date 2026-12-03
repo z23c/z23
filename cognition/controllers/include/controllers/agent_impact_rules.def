@@ -1,4 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
+AGENT_IMPACT_RULE("platform/modules/util/include/util/sponge_aead.h|platform/modules/util/src/sponge_aead.c|tests/harness/src/test_sponge_aead.c", "sponge_aead")
 
 /* Shared changed-file -> focused-test rules for native agentimpact and
  * tools/agent_fast_ci.sh.
