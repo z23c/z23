@@ -280,9 +280,19 @@ static bool plain_line(const char *text)
     return n < WALLET_VIEW_LINE;
 }
 /* The body is: tag, wallet, time, balance, pending, public, each ended by a newline, and nothing after. */
+static bool cache_time(const char *text, int64_t now_s, int64_t *at)
+{
+    if (*text < '0' || *text > '9') return false;
+    errno = 0;
+    char *end;
+    long long parsed = strtoll(text, &end, 10);
+    if (errno == ERANGE || *end || parsed <= 0 || parsed > now_s + CACHE_FUTURE_S) return false;
+    *at = parsed;
+    return true;
+}
 static bool cache_parse(char *body, const char *wallet, int64_t now_s, struct cache *out)
 {
-    char *line[6], *end = NULL;
+    char *line[6];
     for (int i = 0; i < 6; ++i) {
         char *nl = strchr(body, '\n');
         if (!nl) return false;
@@ -290,8 +300,8 @@ static bool cache_parse(char *body, const char *wallet, int64_t now_s, struct ca
         line[i] = body;
         body = nl + 1;
     }
-    long long at = line[2][0] ? strtoll(line[2], &end, 10) : 0;
-    if (*body || strcmp(line[0], CACHE_TAG) || strcmp(line[1], wallet) || !end || *end || at <= 0 || at > now_s + CACHE_FUTURE_S) return false;
+    int64_t at;
+    if (*body || strcmp(line[0], CACHE_TAG) || strcmp(line[1], wallet) || !cache_time(line[2], now_s, &at)) return false;
     for (int i = 3; i < 6; ++i) if (!plain_line(line[i])) return false;
     if (!ends_in_zcl(line[3])) return false;
     out->valid = true;

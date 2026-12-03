@@ -154,14 +154,22 @@ static void replay_store(struct zapp_nodelog *l, const struct zapp_replay_progre
     atomic_store(&l->replay_reference, p->reference);
     atomic_fetch_add(&l->replay_seq, 1);
 }
-static bool replay_number(const char **s, int64_t *value)
+/* Leave punctuation to the record grammar, but never accept a partial token. */
+static bool parse_u64_prefix(const char **s, const char *delimiters, uint64_t *value)
 {
-    if (**s < 48 || **s > 57) return false;
+    if (**s < '0' || **s > '9') return false;
     errno = 0;
     char *end = NULL;
     unsigned long long n = strtoull(*s, &end, 10);
-    if (errno || end == *s || n > (unsigned long long)INT32_MAX + 1) return false;
+    if (errno == ERANGE || n > UINT64_MAX || !strchr(delimiters, *end)) return false;
     *s = end;
+    *value = (uint64_t)n;
+    return true;
+}
+static bool replay_number(const char **s, int64_t *value)
+{
+    uint64_t n;
+    if (!parse_u64_prefix(s, " \r\n", &n) || n > (uint64_t)INT32_MAX + 1) return false;
     *value = (int64_t)n;
     return true;
 }
@@ -203,14 +211,7 @@ static bool replay_parse(const char *line, struct zapp_replay_progress *p)
 /* Parse the exact block-index byte progress record without narrowing counters. */
 static bool index_number(const char **s, uint64_t *n)
 {
-    if (**s < 48 || **s > 57) return false;
-    errno = 0;
-    char *end = NULL;
-    unsigned long long v = strtoull(*s, &end, 10);
-    if (errno || end == *s || v > UINT64_MAX) return false;
-    *s = end;
-    *n = (uint64_t)v;
-    return true;
+    return parse_u64_prefix(s, "/ %.s", n);
 }
 static bool index_decimal_digit(const char **s)
 {
@@ -410,43 +411,42 @@ static bool shutdown_timing(const char *line, const struct header *h, char *out,
     return wrote >= 0 && (size_t)wrote < cap;
 }
 /* Parse only unsigned decimal fields the shutdown producer actually emits. */
-static bool shutdown_number(const char **p, size_t limit)
+static bool shutdown_number(const char **p, size_t limit, const char *delimiters, uint64_t *value)
 {
     size_t n = strspn(*p, "0123456789");
     if (!n || n > limit) return false;
-    errno = 0; char *end;
-    (void)strtoull(*p, &end, 10);
-    if (errno || end != *p + n) return false;
-    *p = end;
-    return true;
+    return parse_u64_prefix(p, delimiters, value);
 }
 static bool shutdown_field(const char **p, const char *label, unsigned long long *value)
 {
     size_t n = strlen(label);
     if (strncmp(*p, label, n)) return false;
     *p += n;
-    const char *start = *p;
-    if (!shutdown_number(p, 20)) return false;
-    *value = strtoull(start, NULL, 10);
+    uint64_t parsed;
+    if (!shutdown_number(p, 20, " ", &parsed)) return false;
+    *value = parsed;
     return true;
 }
 struct shutdown_bind_stats { unsigned long long rows, checked, rate, threads; bool present; };
+static bool shutdown_save_suffix(const char *p, const char **mode, unsigned long long *bytes)
+{
+    if (!*p) return true;
+    if (!strncmp(p, " path=incremental", 17)) { p += 17; *mode = "incremental"; }
+    else if (!strncmp(p, " path=full", 10)) { p += 10; *mode = "full"; }
+    else if (!strncmp(p, " path=none", 10)) { p += 10; *mode = "none"; }
+    else return false;
+    const char label[] = " rewritten_bytes=";
+    if (strncmp(p, label, sizeof(label) - 1)) return false;
+    p += sizeof(label) - 1;
+    uint64_t parsed;
+    if (!shutdown_number(&p, 20, "", &parsed)) return false;
+    *bytes = parsed;
+    return true;
+}
 static bool shutdown_substep_suffix(const char *name, const char *p, const char **mode, unsigned long long *bytes,
                                     struct shutdown_bind_stats *bind)
 {
-    if (!strcmp(name, "flat_save")) {
-        if (!*p) return true;
-        if (!strncmp(p, " path=incremental", 17)) { p += 17; *mode = "incremental"; }
-        else if (!strncmp(p, " path=full", 10)) { p += 10; *mode = "full"; }
-        else if (!strncmp(p, " path=none", 10)) { p += 10; *mode = "none"; }
-        else return false;
-        const char label[] = " rewritten_bytes=";
-        if (strncmp(p, label, sizeof(label) - 1)) return false;
-        p += sizeof(label) - 1; const char *start = p;
-        if (!shutdown_number(&p, 20) || *p) return false;
-        *bytes = strtoull(start, NULL, 10);
-        return true;
-    }
+    if (!strcmp(name, "flat_save")) return shutdown_save_suffix(p, mode, bytes);
     if (!strcmp(name, "flat_bind")) {
         bind->present = shutdown_field(&p, " rows=", &bind->rows) && shutdown_field(&p, " checked=", &bind->checked) &&
                         shutdown_field(&p, " rows/s=", &bind->rate) && shutdown_field(&p, " threads=", &bind->threads) && !*p;
@@ -454,20 +454,26 @@ static bool shutdown_substep_suffix(const char *name, const char *p, const char 
     }
     return !*p;
 }
-static bool shutdown_substep(const char *line, char *out, size_t cap)
+static const char *shutdown_substep_name(const char **p)
 {
     static const char *const names[] = {"projection_catch_up", "flat_save", "flat_bind", "wal_passive"};
-    const char prefix[] = "[shutdown]   shutdown.";
-    if (strncmp(line, prefix, sizeof(prefix) - 1)) return false;
-    const char *p = line + sizeof(prefix) - 1, *name = NULL;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         size_t n = strlen(names[i]);
-        if (!strncmp(p, names[i], n) && p[n] == ' ') { name = names[i]; p += n; break; }
+        if (!strncmp(*p, names[i], n) && (*p)[n] == ' ') { *p += n; return names[i]; }
     }
+    return NULL;
+}
+static bool shutdown_substep(const char *line, char *out, size_t cap)
+{
+    const char prefix[] = "[shutdown]   shutdown.";
+    if (strncmp(line, prefix, sizeof(prefix) - 1)) return false;
+    const char *p = line + sizeof(prefix) - 1;
+    const char *name = shutdown_substep_name(&p);
     if (!name) return false;
     while (*p == ' ') ++p;
     const char *digits = p;
-    if (!shutdown_number(&p, 9) || strncmp(p, "ms", 2)) return false;
+    uint64_t elapsed;
+    if (!shutdown_number(&p, 9, "m", &elapsed) || strncmp(p, "ms", 2)) return false;
     size_t nd = (size_t)(p - digits); p += 2;
     const char *mode = NULL; unsigned long long bytes = 0;
     struct shutdown_bind_stats bind = {0};

@@ -43,6 +43,32 @@ static void check_row(void)
     assert(strstr(text, "\"reachable\":false") && strstr(text, "\"load1\":-1"));
     json_free(&row);
 }
+static void check_numeric_rows(void)
+{
+    const char *bad[] = {"", "x", "-1", "+1", "1x", "9223372036854775808", "999999999999999999999999"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char output[256];
+        snprintf(output, sizeof(output), "height=%s\nreference=%s\ndisk_kb=%s\n", bad[i], bad[i], bad[i]);
+        struct json_value row = {0};
+        assert(zapp_fleet_row("r1", output, 0, &row));
+        assert(json_get(&row, "height")->type == JSON_NULL);
+        assert(json_get(&row, "reference_height")->type == JSON_NULL);
+        assert(json_get(&row, "disk_free_gb")->type == JSON_NULL);
+        json_free(&row);
+    }
+}
+static void check_numeric_load(void)
+{
+    const char *bad[] = {"", "junk", "nan", "inf", "-1", "1e999", "1e-999", "1.5junk"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char output[256];
+        snprintf(output, sizeof(output), "uptime=load average: %s\n", bad[i]);
+        struct json_value row = {0};
+        assert(zapp_fleet_row("r1", output, 0, &row));
+        assert(json_get_real(json_get(&row, "load1")) == -1.0);
+        json_free(&row);
+    }
+}
 static const char onion_address[] = "kfs4ogq3dtwseahgzz2grizug2wiwey2jhxmmnjeuqh64rs7fkl666qd";
 /* Row JSON for a probe whose onion status reply has the given readiness, address, route and port. */
 static void onion_row(bool ok, bool service, bool publish, const char *address, const char *route,
@@ -219,6 +245,8 @@ int main(void)
 {
     check_parse();
     check_row();
+    check_numeric_rows();
+    check_numeric_load();
     check_onion();
     check_onion_pages();
     check_blockers();

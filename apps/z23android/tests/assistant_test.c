@@ -257,7 +257,11 @@ static void type_cases(const struct zapp_assistant *a)
     const struct { const char *type; bool bad; int rate; } types[] = {
         {"audio/pcm;rate=24000;encoding=float;bits=32", false, 24000}, {"audio/pcm;rate=16000", false, 16000},
         {"audio/pcm", false, PCM_RATE}, {"audio/wav", true, 0}, {"audio/pcm;rate=99999", true, 0},
-        {"audio/pcm;rate=7999", true, 0}, {"audio/pcm;rate=24000;encoding=s16", true, 0}};
+        {"audio/pcm;rate=7999", true, 0}, {"audio/pcm;rate=24000;encoding=s16", true, 0},
+        {"audio/pcm;rate=", true, 0}, {"audio/pcm;rate=24000junk", true, 0},
+        {"audio/pcm;rate=999999999999999999999999", true, 0},
+        {"audio/pcm;rate=-24000", true, 0}, {"audio/pcm;rate=+24000", true, 0},
+        {"audio/pcm;rate=8000", false, 8000}, {"audio/pcm;rate=48000", false, 48000}};
     unsigned char one[4] = {0, 0, 0, 0};
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         struct respond *r = new_respond(a, true);

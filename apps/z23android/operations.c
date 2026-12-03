@@ -106,6 +106,15 @@ static bool running_locked(struct zapp_runtime *r)
 
 /* A node started by an earlier app process can outlive it. Its pid file names it, and its first
  * argument, this -datadir, confirms it: the app's own commands pass -datadir last. */
+static long earlier_pid(const char *args)
+{
+    if (*args < '0' || *args > '9') return 0;
+    errno = 0;
+    char *end;
+    long pid = strtol(args, &end, 10);
+    if (errno == ERANGE || pid <= 0 || pid > INT32_MAX || !strchr(" \t\n", *end)) return 0;
+    return pid;
+}
 static pid_t earlier_node(const struct zapp_runtime *r)
 {
     char file[1100], want[1100], args[4096] = "";
@@ -113,7 +122,7 @@ static pid_t earlier_node(const struct zapp_runtime *r)
     int fd = open(file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     ssize_t n = fd >= 0 ? read(fd, args, 31) : -1;
     if (fd >= 0) close(fd);
-    long pid = n > 0 ? strtol(args, NULL, 10) : 0;
+    long pid = n > 0 ? earlier_pid(args) : 0;
     if (pid <= 1 || pid > INT32_MAX) return 0;
     snprintf(file, sizeof(file), "/proc/%ld/cmdline", pid);
     fd = open(file, O_RDONLY | O_CLOEXEC);
@@ -796,6 +805,18 @@ static bool handoff_process_image(struct zapp_runtime *r, pid_t pid)
         !stat(p, &image) && !stat(r->executable, &expected) &&
         image.st_dev == expected.st_dev && image.st_ino == expected.st_ino;
 }
+static bool handoff_start_token(char *s, uint64_t *token)
+{
+    if (!s || s[1] != ' ') return false;
+    s += 2;
+    for (int field = 3; field < 22; ++field) {
+        s = strchr(s, ' '); if (!s) return false; ++s;
+    }
+    if (*s < '0' || *s > '9') return false;
+    char *end = NULL; errno = 0; unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !v || (*end != ' ' && *end != '\n')) return false;
+    *token = (uint64_t)v; return true;
+}
 static bool handoff_process_start(pid_t pid, uint64_t *token)
 {
     char p[96], row[4096];
@@ -803,15 +824,7 @@ static bool handoff_process_start(pid_t pid, uint64_t *token)
     FILE *f = fopen(p, "r"); if (!f) return false;
     bool ok = fgets(row, sizeof(row), f) != NULL;
     if (fclose(f)) ok = false;
-    char *s = ok ? strrchr(row, ')') : NULL;
-    if (!s || s[1] != ' ') return false;
-    s += 2;
-    for (int field = 3; field < 22; ++field) {
-        s = strchr(s, ' '); if (!s) return false; ++s;
-    }
-    char *end = NULL; errno = 0; unsigned long long v = strtoull(s, &end, 10);
-    if (errno || end == s || !v || (*end != ' ' && *end != '\n')) return false;
-    *token = (uint64_t)v; return true;
+    return ok && handoff_start_token(strrchr(row, ')'), token);
 }
 #endif
 static bool handoff_proc(struct zapp_runtime *r, pid_t pid, uint64_t *token)

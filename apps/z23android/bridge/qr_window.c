@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include "qrcodegen.h"
+#include <errno.h>
 #include <getopt.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -187,15 +188,20 @@ static bool show_code(const struct qr *code, const char *title, long timeout)
     return true;
 }
 #endif
+static bool timeout_option(struct options *o)
+{
+    if (*optarg < '0' || *optarg > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    o->timeout = strtol(optarg, &end, 10);
+    return errno != ERANGE && end != optarg && !*end && o->timeout >= 0 && o->timeout <= TIMEOUT_MAX;
+}
 static bool set_option(int c, struct options *o)
 {
-    char *end = NULL;
     switch (c) {
     case 't': o->title = optarg; return strlen(optarg) < TITLE_MAX;
     case 'd': o->dump = optarg; return optarg[0] != 0;
-    case 's':
-        o->timeout = strtol(optarg, &end, 10);
-        return end != optarg && !*end && o->timeout >= 0 && o->timeout <= TIMEOUT_MAX;
+    case 's': return timeout_option(o);
     default: return false;
     }
 }

@@ -342,6 +342,10 @@ static void shutdown_substep_cases(void)
     };
     static const char *const bad[] = {
         "[shutdown]   shutdown.secret 1ms", "[shutdown]   shutdown.wal_passive -1ms",
+        "[shutdown]   shutdown.flat_save 1ms path=full rewritten_bytes=+1",
+        "[shutdown]   shutdown.flat_save 1ms path=full rewritten_bytes=1junk",
+        "[shutdown]   shutdown.flat_bind 1ms rows=1junk checked=2 rows/s=3 threads=4",
+        "[shutdown]   shutdown.flat_bind 1ms rows=+1 checked=2 rows/s=3 threads=4",
         "[shutdown]   shutdown.wal_passive 1234567890ms", "[shutdown]   shutdown.wal_passive 1ms address=secret",
         "[shutdown]   shutdown.flat_save 1ms path=other rewritten_bytes=1",
         "[shutdown]   shutdown.flat_save 1ms path=full rewritten_bytes=18446744073709551616",
@@ -404,6 +408,8 @@ static void bad_wallet_cases(struct zapp_nodelog *l, struct zapp_replay_progress
         "[wallet-replay] phase=discover floor=5 next=22 reference=20",
         "[wallet-replay] phase=discover floor=21 next=21 reference=20",
         "[wallet-replay] phase=discover floor=-1 next=1 reference=20",
+        "[wallet-replay] phase=discover floor=+5 next=10 reference=20",
+        "[wallet-replay] phase=discover floor=5x next=10 reference=20",
         "[wallet-replay] phase=discover floor=0 next=1 reference=2147483648",
         "[wallet-replay] phase=discover floor=0 next=1 reference=20 extra=1",
         "[wallet-replay] phase=discover floor=0 next=18446744073709551616 reference=20"

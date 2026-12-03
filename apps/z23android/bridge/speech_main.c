@@ -8,6 +8,7 @@
 #include "hosts.h"
 #include "relay.h"
 #include "json/json.h"
+#include <errno.h>
 #include <getopt.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -282,26 +283,27 @@ static bool flag_option(int c, struct options *o)
     else return false;
     return true;
 }
+static bool port_option(struct options *o)
+{
+    if (*optarg < '0' || *optarg > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(optarg, &end, 10);
+    if (errno == ERANGE || end == optarg || *end || v < 1024 || v > 65530) return false;
+    o->port = (uint16_t)v;
+    return true;
+}
 static bool set_option(int c, struct options *o)
 {
-    switch (c) {
-    case 'd': o->dir = optarg; return true;
-    case 'l': o->llama = optarg; return true;
-    case 'm': o->models = optarg; return true;
-    case 's': o->speaker = optarg; return true;
-    case 'f': o->fleet = optarg; return true;
-    case 'a': o->adb = optarg; return true;
-    case 'S': o->serial = optarg; return true;
-    case 'A': o->app = optarg; return true;
-    case 'q': o->qr_window = optarg; return true;
-    case 'g': o->game = optarg; return true;
-    case 'p': {
-        long v = strtol(optarg, NULL, 10);
-        if (v < 1024 || v > 65530) return false;
-        o->port = (uint16_t)v; return true;
+    const char *keys = "dlmsfaSAqg";
+    const char **values[] = {&o->dir, &o->llama, &o->models, &o->speaker, &o->fleet,
+        &o->adb, &o->serial, &o->app, &o->qr_window, &o->game};
+    const char *key = c ? strchr(keys, c) : NULL;
+    if (key) {
+        *values[key - keys] = optarg;
+        return true;
     }
-    default: return flag_option(c, o);
-    }
+    return c == 'p' ? port_option(o) : flag_option(c, o);
 }
 static bool adb_options_valid(const struct options *o)
 {

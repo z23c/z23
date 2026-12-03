@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -86,11 +87,19 @@ static void status_token(const char *status, const char *key, char *out, size_t 
             return;
         }
 }
+static bool probe_count(const char *digits, long long *value)
+{
+    if (digits[0] < '0' || digits[0] > '9') return false;
+    char *end = NULL;
+    errno = 0;
+    *value = strtoll(digits, &end, 10);
+    return errno != ERANGE && end != digits && !*end && *value >= 0;
+}
 static bool push_count(struct json_value *row, const char *key, const char *digits)
 {
-    if (!digits[0] || strspn(digits, "0123456789") != strlen(digits) || strlen(digits) > 12)
-        return json_push_kv(row, key, &json_null);
-    return json_push_kv_int(row, key, strtoll(digits, NULL, 10));
+    long long value = 0;
+    return strlen(digits) <= 12 && probe_count(digits, &value) ? json_push_kv_int(row, key, value) :
+        json_push_kv(row, key, &json_null);
 }
 static void output_value(const char *output, const char *key, char *out, size_t cap)
 {
@@ -106,16 +115,27 @@ static bool push_status(struct json_value *row, const char *status)
     }
     return true;
 }
+static double probe_load(const char *load)
+{
+    load += strspn(load, " \t");
+    char *end = NULL;
+    errno = 0;
+    double parsed = strtod(load, &end);
+    if (errno == ERANGE || end == load || !isfinite(parsed) || parsed < 0 || !strchr(", \t", *end))
+        return -1.0;
+    return parsed;
+}
 static bool push_load(struct json_value *row, const char *uptime)
 {
     const char *load = strstr(uptime, "load average");
     load = load ? strchr(load, ':') : NULL;
-    return json_push_kv_real(row, "load1", load ? strtod(load + 1, NULL) : -1.0);
+    return json_push_kv_real(row, "load1", load ? probe_load(load + 1) : -1.0);
 }
 static bool push_disk(struct json_value *row, const char *disk)
 {
-    return strspn(disk, "0123456789") == strlen(disk) && disk[0] ?
-        json_push_kv_int(row, "disk_free_gb", strtoll(disk, NULL, 10) / 1048576) :
+    long long value = 0;
+    return probe_count(disk, &value) ?
+        json_push_kv_int(row, "disk_free_gb", value / 1048576) :
         json_push_kv(row, "disk_free_gb", &json_null);
 }
 /* The virtual port of the installed p2p_tcp route in a port_mapping route list; 0 for none. */

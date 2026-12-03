@@ -9,6 +9,7 @@
 #include "base/cleanse.h"
 #include "encoding/utilstrencodings.h"
 #include "zutf8/zutf8.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -351,11 +352,22 @@ static bool tts_sink(const unsigned char *data, size_t size, void *ctx)
     struct respond *r = ctx;
     return !r->pcm_bad && !r->dead && pcm_push(r, data, size);
 }
+static long pcm_rate(const char *type)
+{
+    const char *rate = strstr(type, "rate=");
+    if (!rate) return PCM_RATE;
+    rate += 5;
+    if (*rate < '0' || *rate > '9') return 0;
+    char *end = NULL;
+    errno = 0;
+    long hz = strtol(rate, &end, 10);
+    if (errno == ERANGE || end == rate || (*end && *end != ';' && *end != ' ' && *end != '\t')) return 0;
+    return hz >= 8000 && hz <= 48000 ? hz : 0;
+}
 static void tts_type(const char *type, void *ctx)
 {
     struct respond *r = ctx;
-    const char *rate = strstr(type, "rate=");
-    long hz = rate ? strtol(rate + 5, NULL, 10) : PCM_RATE;
+    long hz = pcm_rate(type);
     r->pcm_bad = strncmp(type, "audio/pcm", 9) || hz < 8000 || hz > 48000 ||
         (strstr(type, "encoding=") && !strstr(type, "encoding=float"));
     if (!r->pcm_bad) r->rate = (int)hz;

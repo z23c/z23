@@ -23,7 +23,7 @@ static bool write_all(int fd, const char *data, size_t n)
     return true;
 }
 /* Runs the dump program with text on its standard input; true when it exits 0. */
-static bool dump(const char *program, const char *text, size_t n, const char *file)
+static bool dump(const char *program, const char *text, size_t n, const char *file, const char *timeout)
 {
     char flag[PATH_CAP + 16];
     int in[2];
@@ -32,7 +32,7 @@ static bool dump(const char *program, const char *text, size_t n, const char *fi
     if (pid == 0) {
         close(in[1]);
         if (dup2(in[0], 0) < 0) _exit(127);
-        char *argv[] = {(char *)program, flag, NULL};
+        char *argv[] = {(char *)program, "--timeout", (char *)timeout, flag, NULL};
         execv(program, argv);
         _exit(127);
     }
@@ -116,9 +116,15 @@ static void round_trip(const char *program, const char *dir, const char *name, c
     char file[PATH_CAP], got[QUIRC_MAX_PAYLOAD];
     size_t length = 0, n = strlen(payload);
     assert(snprintf(file, sizeof(file), "%s/%s.pbm", dir, name) > 0);
-    assert(dump(program, payload, n, file));
+    assert(dump(program, payload, n, file, "86400"));
     assert(decode_pbm(file, got, sizeof(got), &length));
     assert(length == n && memcmp(got, payload, n) == 0);
+}
+static void timeout_cases(const char *program, const char *file)
+{
+    const char *bad[] = {"", "junk", "-1", "+1", " 1", "86401", "1junk", "999999999999999999999999"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        assert(!dump(program, "x", 1, file, bad[i]));
 }
 int main(int argc, char **argv)
 {
@@ -137,9 +143,10 @@ int main(int argc, char **argv)
     pattern(invite + 15, 2332 - 15, words);
     round_trip(program, dir, "invitation-max", invite);
     assert(snprintf(file, sizeof(file), "%s/refused.pbm", dir) > 0);
-    assert(!dump(program, "", 0, file));
+    timeout_cases(program, file);
+    assert(!dump(program, "", 0, file, "0"));
     memset(big, 'a', 2333); big[2333] = 0;
-    assert(!dump(program, big, 2333, file));
+    assert(!dump(program, big, 2333, file, "0"));
     puts("qr window dump tests passed");
     return 0;
 }

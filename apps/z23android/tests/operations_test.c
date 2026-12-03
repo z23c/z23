@@ -759,6 +759,17 @@ static void setup_stop_cases(struct zapp_runtime *r, const char *self, const cha
     assert(waitpid(other, &status, 0) == other && WIFSIGNALED(status) && WTERMSIG(status) == SIGINT);
 }
 /* A node left by an earlier app process is found through its pid file and its first argument. */
+static void malformed_pid_cases(struct zapp_runtime *r, const char *pidfile, pid_t other)
+{
+    const char *const formats[] = {"%djunk", "+%d", " %d", "-%d", "999999999999999999999999999999", "2147483648", "0"};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        FILE *f = fopen(pidfile, "w");
+        assert(f && fprintf(f, formats[i], (int)other) > 0 && fclose(f) == 0);
+        assert(!zapp_node_running(r));
+    }
+    FILE *f = fopen(pidfile, "w");
+    assert(f && fprintf(f, "%d\n", (int)other) > 0 && fclose(f) == 0);
+}
 static void earlier_cases(struct zapp_runtime *r, const char *self, const char *directory)
 {
     char data[300], pidfile[300], out[128];
@@ -766,6 +777,8 @@ static void earlier_cases(struct zapp_runtime *r, const char *self, const char *
     assert(snprintf(pidfile, sizeof(pidfile), "%s/zclassic23.pid", directory) > 0);
     setup_stop_cases(r, self, data, pidfile);
     pid_t other = spawn_orphan(self, data, "orphan", pidfile);
+    await_exec(other, data);
+    malformed_pid_cases(r, pidfile, other);
     await_running(r);
     assert(!zapp_node_start(r, out, sizeof(out)) && !strcmp(out, "The local node is already running."));
     assert(zapp_node_stop(r, out, sizeof(out)) && !strcmp(out, "Node stopping. It saves its data first."));

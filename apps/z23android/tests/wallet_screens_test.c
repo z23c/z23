@@ -958,6 +958,21 @@ static void put_sealed(const char *text)
 }
 
 /* Every file that is not the sealed balance of this wallet, exactly, is deleted and shows nothing. */
+static void test_cache_numeric_time(void)
+{
+    const char *const bad[] = {"+1700000000", " 1700000000", "-1", "", "1700000000junk", "9223372036854775808", "18446744073709551616"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        wallet_with_balance();
+        char wallet[17], body[512];
+        identity_of("key file one", wallet);
+        snprintf(body, sizeof(body), "z23-balance-cache-v1\n%s\n%s\n42 ZCL\n\n\n", wallet, bad[i]);
+        put_sealed(body);
+        struct wallet_screen *s = open_waiting();
+        CHECK(find_text(s, "Last known") < 0 && !file_exists(CACHE));
+        finish_waiting();
+        remove_dir();
+    }
+}
 static void test_cache_not_trusted(void)
 {
     static const char *const bad[] = {"garbage\n", "", SEALED_TAG, "z23-balance-sealed-v2\n" "0123456789ab" "z23-balance-cache-v1\n"};
@@ -3110,6 +3125,7 @@ int main(int argc, char **argv)
     test_cache_roundtrip();
     test_cache_other_wallet();
     test_cache_not_trusted();
+    test_cache_numeric_time();
     test_cache_from_the_future();
     test_cache_only_real_summaries();
     test_cache_silent_node();
