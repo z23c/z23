@@ -788,7 +788,7 @@ static bool node_db_sync_connect_block_async_write(struct node_db *ndb,
      * worker thread — the same reads RPC threads already perform; a key
      * created between enqueue and write is simply absent from this block's
      * projection, which the repairable-projection doctrine tolerates. */
-    if (async->wallet) {
+    if (ok && async->wallet) {
         for (size_t i = 0; i < async->blk.num_vtx; i++) {
             if (!node_db_sync_wallet_tx_local(ndb, &async->blk.vtx[i],
                                               async->wallet,

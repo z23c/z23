@@ -39,6 +39,13 @@
 #include "models/database.h"
 #include "models/explorer_index.h"
 #include "models/zid_identity.h"
+#include "controllers/identity_controller.h"
+#include "rpc/server.h"
+#include "wallet/wallet.h"
+#include "script/standard.h"
+#include "validation/txmempool.h"
+#include "validation/main_state.h"
+#include "coins/coins_view.h"
 #include "zid/zid.h"
 #include "zid/zid_anchor.h"
 
@@ -1197,6 +1204,97 @@ static int t_keygen(void)
     return failures;
 }
 
+/* A real spendable owner coin lets all three RPCs pass base composition.
+ * The deliberately empty consensus coin view then refuses admission. */
+static bool idc_fund_wallet(struct wallet *w, char owner[128])
+{
+    uint8_t seed[32];
+    memset(seed, 0x73, sizeof(seed));
+    wallet_init(w);
+    if (!wallet_init_hd(w, seed, sizeof(seed))) return false;
+    struct key_id kid;
+    if (!wallet_get_new_address_with_key_id(w, owner, 128, &kid)) return false;
+    struct wallet_tx coin = {0};
+    transaction_init(&coin.tx);
+    if (!transaction_alloc(&coin.tx, 0, 1)) return false;
+    struct tx_destination dest = { .type = DEST_KEY_ID };
+    dest.id.key = kid;
+    script_for_destination(&coin.tx.vout[0].script_pub_key, &dest);
+    coin.tx.vout[0].value = 20000;
+    transaction_compute_hash(&coin.tx);
+    coin.confirms = 10;
+    bool ok = wallet_add_to_wallet(w, &coin);
+    transaction_free(&coin.tx);
+    return ok;
+}
+
+static bool idc_refused_commit(struct rpc_table *table, const char *method,
+                               const char *old_key, const char *new_key)
+{
+    struct json_value params, obj, result;
+    json_init(&params); json_set_array(&params);
+    json_init(&obj); json_set_object(&obj);
+    json_init(&result);
+    json_push_kv_str(&obj, "pubkey", old_key);
+    if (new_key) json_push_kv_str(&obj, "new_pubkey", new_key);
+    json_push_back(&params, &obj);
+    const struct rpc_command *command = rpc_table_find(table, method);
+    bool refused = command && !command->actor(&params, false, &result);
+    const char *error = json_get_str(&result);
+    bool ok = refused && result.type == JSON_STR && error &&
+        strstr(error, "commit_with_op_return") != NULL;
+    if (!ok)
+        printf("identity RPC %s: refused=%d type=%d error=%s\n",
+               method, refused, result.type, error ? error : "(not a string)");
+    json_free(&result); json_free(&obj); json_free(&params);
+    return ok;
+}
+
+static int t_wallet_commit_refusal(void)
+{
+    int failures = 0;
+    static struct wallet w;
+    struct node_db ndb = {0};
+    struct tx_mempool mp;
+    struct main_state ms;
+    struct coins_view null_view = {0};
+    struct coins_view_cache cv;
+    char owner[128] = {0};
+    bool funded = idc_fund_wallet(&w, owner);
+    bool opened = node_db_open(&ndb, ":memory:");
+    bool ready = funded && wallet_top_up_key_pool(&w, 8) &&
+        wallet_readiness_initialize(&w, WALLET_READINESS_READY, false, 0);
+    wallet_key_pool_mark_persisted_through(
+        &w, wallet_key_pool_generation_ceiling(&w));
+    uint8_t key[32]; char old_key[65], new_key[65];
+    idc_mk_key(key, 0x35); idc_hex32(key, old_key);
+    struct zid_identity row;
+    idc_fill(&row, key, 20, ZID_IDENTITY_STATUS_ACTIVE,
+             ZID_IDENTITY_SOURCE_ZID_OVERLAY, NULL, owner);
+    bool seeded = opened && db_zid_identity_save(&ndb, &row);
+    idc_mk_key(key, 0x68); idc_hex32(key, new_key);
+    tx_mempool_init(&mp, 0); main_state_init(&ms);
+    coins_view_cache_init(&cv, &null_view);
+    rpc_identity_set_state(&ndb);
+    rpc_identity_set_wallet(&w, &mp, &ms, &cv);
+    struct rpc_table table;
+    rpc_table_init(&table); register_identity_rpc_commands(&table);
+    IDC_CHECK("wallet commit refusal fixture", ready && seeded);
+    const char *methods[] = { "identity_anchor", "identity_rotate", "identity_revoke" };
+    for (size_t i = 0; ready && seeded && i < 3; i++) {
+        IDC_CHECK(methods[i], idc_refused_commit(&table, methods[i], old_key,
+                                               i == 1 ? new_key : NULL));
+        IDC_CHECK("failed identity commit never enters wallet or mempool",
+                  w.num_wallet_tx == 1 && tx_mempool_size(&mp) == 0);
+    }
+    rpc_identity_set_wallet(NULL, NULL, NULL, NULL);
+    rpc_identity_set_state(NULL);
+    coins_view_cache_free(&cv); main_state_free(&ms); tx_mempool_free(&mp);
+    wallet_free(&w);
+    if (opened) node_db_close(&ndb);
+    return failures;
+}
+
 int test_identity_command(void)
 {
     printf("\n=== core identity command tests ===\n");
@@ -1211,6 +1309,7 @@ int test_identity_command(void)
     failures += t_write_refusals();
     failures += t_verify_anchored();
     failures += t_keygen();
+    failures += t_wallet_commit_refusal();
 
     node_rpc_client_set_test_hook(NULL);
     return failures;

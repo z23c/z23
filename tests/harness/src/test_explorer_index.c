@@ -24,6 +24,8 @@
 #include "core/serialize.h"
 #include "zslp/slp.h"
 #include "script/standard.h"
+#include "wallet/wallet.h"
+#include "models/wallet_tx.h"
 
 static int count_rows(struct node_db *ndb, const char *sql)
 {
@@ -346,6 +348,93 @@ static int test_async_fold_contiguity(void)
     db_service_stop(&svc);
     if (ndb.open)
         node_db_close(&ndb);
+    return failures;
+}
+
+/* A block-row fault ends the connect transaction before wallet folding.
+ * ROLLBACK exposes accidental later writes as durable wallet rows. */
+static bool async_fold_seed_wallet(struct node_db *ndb, struct wallet *wallet,
+                                    struct async_fold_block *block)
+{
+    uint8_t seed[32];
+    memset(seed, 0x63, sizeof(seed));
+    wallet_init(wallet);
+    if (!wallet_init_hd(wallet, seed, sizeof(seed))) return false;
+    char address[128];
+    struct key_id kid;
+    if (!wallet_get_new_address_with_key_id(wallet, address, sizeof(address), &kid))
+        return false;
+    struct tx_destination dest = { .type = DEST_KEY_ID };
+    dest.id.key = kid;
+    script_for_destination(&block->tx.vout[0].script_pub_key, &dest);
+    transaction_compute_hash(&block->tx);
+    struct db_wallet_utxo coin = {0};
+    memcpy(coin.txid, block->tx.vin[0].prevout.hash.data, 32);
+    coin.vout = block->tx.vin[0].prevout.n;
+    coin.value = 2 * COIN;
+    memcpy(coin.address_hash, kid.id.data, 20);
+    coin.script = block->tx.vout[0].script_pub_key.data;
+    coin.script_len = block->tx.vout[0].script_pub_key.size;
+    coin.height = 1;
+    return db_wallet_utxo_save(ndb, &coin);
+}
+
+static bool async_fold_wallet_rows(struct node_db *ndb, int txs,
+                                    int outputs, int spends)
+{
+    return count_rows(ndb, "SELECT COUNT(*) FROM wallet_transactions") == txs &&
+        count_rows(ndb, "SELECT COUNT(*) FROM wallet_utxos") == outputs &&
+        count_rows(ndb, "SELECT COUNT(*) FROM wallet_utxos WHERE spent_txid IS NOT NULL") == spends;
+}
+
+static int async_fold_wallet_failure_run(struct node_db *ndb,
+                                          struct db_service *svc,
+                                          struct async_fold_block *block,
+                                          struct wallet *wallet)
+{
+    int failures = 0;
+    bool injected = sqlite3_exec(ndb->db,
+        "CREATE TEMP TRIGGER s315_block_failure BEFORE INSERT ON blocks "
+        "BEGIN SELECT RAISE(ROLLBACK,'s315 block write failure'); END",
+        NULL, NULL, NULL) == SQLITE_OK;
+    bool queued = injected && node_db_sync_connect_block_async_with_wallet(
+        ndb, &block->blk, &block->pindex, wallet);
+    bool drained = queued && db_service_flush_write(svc);
+    failures += async_fold_check("failed block job drains", drained);
+    failures += async_fold_check("failed block leaves no row or wallet effects",
+        drained && !async_fold_has_block(ndb, block->pindex.nHeight, block) &&
+        async_fold_wallet_rows(ndb, 0, 1, 0));
+    bool repaired = sqlite3_exec(ndb->db, "DROP TRIGGER s315_block_failure",
+                                  NULL, NULL, NULL) == SQLITE_OK;
+    bool accepted = repaired && node_db_sync_connect_block_async_with_wallet(
+        ndb, &block->blk, &block->pindex, wallet) && db_service_flush_write(svc);
+    failures += async_fold_check("accepted block persists wallet tx, output and spend",
+        accepted && async_fold_has_block(ndb, block->pindex.nHeight, block) &&
+        async_fold_wallet_rows(ndb, 1, 2, 1));
+    return failures;
+}
+
+static int test_async_fold_wallet_failure(void)
+{
+    struct node_db ndb = {0};
+    struct db_service svc;
+    struct app_runtime_context runtime = {0};
+    struct async_fold_block block;
+    static struct wallet wallet;
+    db_service_init(&svc);
+    async_fold_block_build(&block, 2, 0x64, false);
+    bool opened = node_db_open(&ndb, ":memory:");
+    bool seeded = opened && async_fold_seed_wallet(&ndb, &wallet, &block);
+    bool up = seeded && db_service_attach(&svc, &ndb) && db_service_start(&svc);
+    runtime.db_service = &svc;
+    app_runtime_set_current(&runtime);
+    int failures = async_fold_check("wallet rollback fixture", up);
+    if (up) failures += async_fold_wallet_failure_run(&ndb, &svc, &block, &wallet);
+    app_runtime_set_current(NULL);
+    db_service_stop(&svc);
+    if (opened) node_db_close(&ndb);
+    if (opened) wallet_free(&wallet);
+    async_fold_block_free(&block);
     return failures;
 }
 
@@ -1011,6 +1100,7 @@ int test_explorer_index(void)
 
     /* Late-join async fold contiguity (own node.db + db service). */
     failures += test_async_fold_contiguity();
+    failures += test_async_fold_wallet_failure();
     failures += test_token_name_rules_vectors();
 
     failures += check_closed_db_read_untouched(&ndb);

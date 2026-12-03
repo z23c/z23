@@ -327,7 +327,7 @@ bool sd_bans_loopback_add_scenario(void)
 
 /* Points the manager's datadir at a regular file, so banlist.dat cannot be
  * created under it (ENOTDIR, which holds even for a privileged runner).
- * Returns false when a write still lands, so the caller skips. */
+ * Returns false when the fixture fails to prevent a write. */
 static bool sd_bans_block_datadir(struct sd_bans_ctx *ctx)
 {
     snprintf(ctx->blocker, sizeof(ctx->blocker), "%s/not-a-dir", ctx->dir);
@@ -347,21 +347,34 @@ static bool sd_bans_unsaved_remove_check(struct sd_bans_ctx *ctx,
            !is_banned(&ctx->cm.manager, addr);
 }
 
+/* A failed clear is still visible in memory, but must retain the RPC error
+ * instead of claiming its banlist.dat write succeeded. */
+static bool sd_bans_unsaved_clear_check(struct sd_bans_ctx *ctx,
+                                        const struct net_addr *addr)
+{
+    ban_addr(&ctx->cm.manager, addr, 0, false);
+    if (!is_banned(&ctx->cm.manager, addr))
+        return false;
+    bool refused = !sd_bans_call(ctx, "clearbanned", NULL, NULL, NULL);
+    return refused && sd_bans_error_has(&ctx->result, "not saved") &&
+           !is_banned(&ctx->cm.manager, addr);
+}
+
 /* case: setban add when banlist.dat cannot be written must not answer plain
  * success. The ban is live in memory, so the error says it is not saved; a
- * remove that cannot be saved is reported the same way. Skips cleanly when
- * the write unexpectedly succeeds. */
+ * remove or clear that cannot be saved is reported the same way. The
+ * deterministic ENOTDIR fixture must fail a write, including under root. */
 bool sd_bans_unsaved_write_scenario(void)
 {
     struct sd_bans_ctx ctx;
     bool ok = sd_bans_setup(&ctx);
     struct net_addr addr;
     ok = ok && sd_bans_addr(&ctx, BANS_PEER_B, &addr);
-    if (ok && !sd_bans_block_datadir(&ctx))
-        return sd_bans_teardown(&ctx, true);
+    ok = ok && sd_bans_block_datadir(&ctx);
     ok = ok && !sd_bans_call(&ctx, "setban", BANS_PEER_B, "add", NULL);
     ok = ok && sd_bans_error_has(&ctx.result, "not saved");
     ok = ok && is_banned(&ctx.cm.manager, &addr);
     ok = ok && sd_bans_unsaved_remove_check(&ctx, &addr);
+    ok = ok && sd_bans_unsaved_clear_check(&ctx, &addr);
     return sd_bans_teardown(&ctx, ok);
 }

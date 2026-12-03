@@ -150,6 +150,7 @@ static bool identity_commit(const uint8_t *script, size_t script_len,
     if (!built) {
         json_set_str(result, tx_error ? tx_error
                                       : "Failed to build transaction");
+        transaction_free(&wtx.tx);
         return false;
     }
 
@@ -164,8 +165,9 @@ static bool identity_commit(const uint8_t *script, size_t script_len,
     if (!commit.ok) {
         json_set_str(result, commit.message);
         transaction_free(&wtx.tx);
-        LOG_FAIL("zid", "identity commit failed (code=%d): %s",
+        LOG_ERROR("zid", "identity commit failed (code=%d): %s",
                  commit.code, commit.message);
+        return false;
     }
 
     json_set_object(result);
@@ -174,6 +176,7 @@ static bool identity_commit(const uint8_t *script, size_t script_len,
     json_push_kv_str(result, "txid", txid_hex);
     json_push_kv_int(result, "fee", fee_paid);
     json_push_kv_str(result, "status", "broadcast");
+    transaction_free(&wtx.tx);
     return true;
 }
 

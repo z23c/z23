@@ -1118,7 +1118,7 @@ static bool network_ban_saved(struct net_manager *nm, const char *what,
 {
     if (!nm->datadir || ban_db_write(nm, nm->datadir))
         return true;
-    LOG_WARN("net", "setban: %s applied in memory but banlist.dat was not saved",
+    LOG_WARN("net", "banlist: %s applied in memory but banlist.dat was not saved",
              what);
     json_set_str(result, reply);
     return false;
@@ -1270,6 +1270,11 @@ static bool rpc_clearbanned(const struct json_value *params, bool help,
         return false;
     }
     clear_banned(nm);
+    if (!network_ban_saved(nm, "clear",
+            "clearbanned: bans cleared in memory but not saved (banlist.dat "
+            "could not be written), so they will return after a restart",
+            result))
+        return false;
     json_set_null(result);
     return true;
 }
