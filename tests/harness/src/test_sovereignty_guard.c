@@ -40,6 +40,7 @@
 #include "storage/progress_store.h"
 
 #include <sqlite3.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -47,6 +48,23 @@
     if (expr) { printf("  sovereignty_guard: %s... OK\n", (name)); }         \
     else { printf("  sovereignty_guard: %s... FAIL\n", (name)); failures++; }\
 } while (0)
+
+int sovereignty_test_progress_wait_ms(void);
+
+static int sg_progress_wait_bounds(void)
+{
+    int failures = 0;
+    static const int supplied[] = {INT_MAX, 600001, 600000, 1, 0, -1, INT_MIN,
+                                   SOV_PROGRESS_WAIT_MS_DEFAULT};
+    static const int expected[] = {600000, 600000, 600000, 1, 0, 0, 0,
+                                   SOV_PROGRESS_WAIT_MS_DEFAULT};
+    for (size_t i = 0; i < sizeof(supplied) / sizeof(supplied[0]); i++) {
+        sovereignty_progress_wait_ms_set(supplied[i]);
+        SG_CHECK("progress wait stays within its nonnegative safe bound",
+                 sovereignty_test_progress_wait_ms() == expected[i]);
+    }
+    return failures;
+}
 
 /* Mirrors what the borrowed-seed path stamps (coins_kv_seed_from_node_db) —
  * see test_coins_kv_sovereign_gate.c's identical helper. */
@@ -612,6 +630,7 @@ int test_sovereignty_guard(void)
     }
 
     /* ── NULL-input hardening. */
+    failures += sg_progress_wait_bounds();
     SG_CHECK("dump_state_json(NULL) -> false",
              !sovereignty_dump_state_json(NULL, NULL));
 

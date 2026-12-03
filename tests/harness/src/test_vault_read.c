@@ -30,6 +30,12 @@
 #include "models/znam.h"
 #include "models/zslp.h"
 #include "controllers/swap_controller.h"
+#include "coins/coins_view.h"
+#include "core/hash.h"
+#include "crypto/sha256.h"
+#include "validation/main_state.h"
+#include "validation/txmempool.h"
+#include "util/safe_alloc.h"
 #include "script/htlc.h"
 #include "services/vault_read.h"
 #include "wallet/wallet.h"
@@ -636,6 +642,188 @@ static int vr_check_empty_balance(void)
     return failures;
 }
 
+static struct rpc_table vr_swap_rpc;
+
+static bool vr_swap_error(const char *method, const char *body,
+                           const char *error)
+{
+    struct json_value params = {0}, result = {0};
+    bool parsed = json_read(&params, body, strlen(body));
+    bool ok = parsed && !rpc_table_execute(&vr_swap_rpc, method, &params,
+                                            &result);
+    const char *message = json_get_str(&result);
+    ok = ok && message && strcmp(message, error) == 0;
+    json_free(&params);
+    json_free(&result);
+    return ok;
+}
+
+#define VR_SWAP_ADDR "t1YRBXKYLhrb4X8sTkBeRysAzBTMMHpUXrn"
+#define VR_SWAP_HASH "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"
+#define VR_SWAP_ARGS "[\"" VR_SWAP_ADDR "\",\"" VR_SWAP_ADDR "\",1,10"
+
+static int vr_swap_creation_refusals(struct node_db *db, struct main_state *ms)
+{
+    int failures = 0;
+    struct swap_contract rows[2];
+    rpc_swap_set_context(db, NULL, NULL, ms, NULL, NULL);
+    VR_CHECK("initiate rejects an unknown explicit chain",
+             vr_swap_error("swap_initiate", VR_SWAP_ARGS ",\"zcl-typo\"]",
+                           "Invalid chain"));
+    VR_CHECK("participate rejects an unknown explicit chain",
+             vr_swap_error("swap_participate", VR_SWAP_ARGS ",\"" VR_SWAP_HASH
+                           "\",\"zcl-typo\"]", "Invalid chain"));
+    VR_CHECK("initiate rejects a non-string explicit chain",
+             vr_swap_error("swap_initiate", VR_SWAP_ARGS ",null]",
+                           "Invalid chain"));
+    VR_CHECK("participate rejects a non-string explicit chain",
+             vr_swap_error("swap_participate", VR_SWAP_ARGS ",\"" VR_SWAP_HASH
+                           "\",42]", "Invalid chain"));
+    VR_CHECK("read-only swap fixture enabled",
+             sqlite3_exec(db->db, "PRAGMA query_only=ON", NULL, NULL, NULL) == SQLITE_OK);
+    VR_CHECK("initiate refuses a failed database save without exposing secret",
+             vr_swap_error("swap_initiate", VR_SWAP_ARGS "]",
+                           "Failed to persist swap contract"));
+    VR_CHECK("participate refuses a failed database save",
+             vr_swap_error("swap_participate", VR_SWAP_ARGS ",\"" VR_SWAP_HASH
+                           "\"]", "Failed to persist swap contract"));
+    VR_CHECK("refused creation persists no contracts",
+             db_swap_list(db, rows, 2, -1) == 0);
+    VR_CHECK("read-only swap fixture disabled",
+             sqlite3_exec(db->db, "PRAGMA query_only=OFF", NULL, NULL, NULL) == SQLITE_OK);
+    rpc_swap_set_context(NULL, NULL, NULL, ms, NULL, NULL);
+    VR_CHECK("initiate refuses a missing database",
+             vr_swap_error("swap_initiate", VR_SWAP_ARGS "]",
+                           "Failed to persist swap contract"));
+    VR_CHECK("participate refuses a missing database",
+             vr_swap_error("swap_participate", VR_SWAP_ARGS ",\"" VR_SWAP_HASH
+                           "\"]", "Failed to persist swap contract"));
+    return failures;
+}
+
+/* A real matching P2SH coin, with a known preimage, and no wallet key needed:
+ * underfunding must stop redemption before signing or mempool acceptance. */
+static bool vr_swap_funding_fixture(struct coins_view_cache *coins,
+                                     struct swap_contract *swap)
+{
+    struct htlc_params hp = { .locktime = 90 };
+    uint8_t secret[32] = {1};
+    struct sha256_ctx hash;
+    vr_fill_swap(swap, SWAP_PENDING);
+    swap->locktime = hp.locktime;
+    swap->amount = 100000000;
+    sha256_init(&hash);
+    sha256_write(&hash, secret, sizeof(secret));
+    sha256_finalize(&hash, swap->secret_hash);
+    memcpy(hp.secret_hash, swap->secret_hash, 32);
+    memset(hp.recipient_pkh, 0x31, 20);
+    memset(hp.refunder_pkh, 0x32, 20);
+    swap->redeem_script_len = htlc_build_script(&hp, swap->redeem_script,
+                                               sizeof(swap->redeem_script));
+    memset(swap->funding_txid, 0x51, 32);
+    struct uint256 txid;
+    memcpy(txid.data, swap->funding_txid, 32);
+    struct coins_cache_entry *entry = coins_view_cache_modify_new(coins, &txid);
+    if (!entry || !coins_alloc(&entry->coins, 1))
+        return false;
+    struct script *spk = &entry->coins.vout[0].script_pub_key;
+    script_init(spk);
+    spk->data[0] = 0xa9;
+    spk->data[1] = 0x14;
+    hash160(swap->redeem_script, swap->redeem_script_len, spk->data + 2);
+    spk->data[22] = 0x87;
+    spk->size = 23;
+    entry->coins.vout[0].value = 1;
+    return swap->redeem_script_len != 0;
+}
+
+static int vr_swap_funding_case(struct node_db *db, struct coins_view_cache *coins,
+                                struct swap_contract *swap, int64_t value)
+{
+    int failures = 0;
+    struct uint256 txid;
+    memcpy(txid.data, swap->funding_txid, 32);
+    struct coins_cache_entry *entry = coins_view_cache_modify(coins, &txid);
+    if (!entry) return 1;
+    entry->coins.vout[0].value = value;
+    swap->state = SWAP_PENDING;
+    VR_CHECK("pending funding fixture saved", db_swap_save(db, swap));
+    char body[256];
+    snprintf(body, sizeof(body), "[\"%s\"]", swap->swap_id);
+    struct json_value params = {0}, result = {0};
+    bool funded = value >= swap->amount;
+    bool parsed = json_read(&params, body, strlen(body));
+    VR_CHECK("status reports the funding threshold",
+             parsed && rpc_table_execute(&vr_swap_rpc, "swap_status", &params,
+                                          &result) &&
+             json_get_bool(json_get(&result, "funding_confirmed")) == funded);
+    struct swap_contract stored;
+    bool found = db_swap_find(db, swap->swap_id, &stored);
+    VR_CHECK("only sufficient funding promotes durable state",
+             found && stored.state == (funded ? SWAP_FUNDED : SWAP_PENDING));
+    json_free(&params);
+    json_free(&result);
+    if (funded) return failures;
+    snprintf(body, sizeof(body), "[\"%s\",\"01%062d\"]", swap->swap_id, 0);
+    VR_CHECK("underfunded redemption refuses before revealing the preimage",
+             vr_swap_error("swap_redeem", body,
+                           "Funding value is below the contract amount"));
+    VR_CHECK("refused redemption leaves secret and state unchanged",
+             db_swap_find(db, swap->swap_id, &stored) &&
+             !stored.has_secret && stored.state == SWAP_PENDING);
+    snprintf(body, sizeof(body), "[\"%s\"]", swap->swap_id);
+    VR_CHECK("expired underfunded refund reaches the wallet key check",
+             vr_swap_error("swap_refund", body,
+                           "Wallet does not hold the private key required to settle this "
+                           "swap (the pubkey-hash in the contract is not ours)"));
+    return failures;
+}
+
+static int vr_swap_security_regressions(void)
+{
+    int failures = 0;
+    struct node_db db = {0};
+    struct main_state ms;
+    struct block_index tip;
+    struct coins_view_cache coins;
+    struct tx_mempool pool;
+    struct swap_contract swap;
+    struct wallet *wallet = zcl_calloc(1, sizeof(*wallet), "swap_security_wallet");
+    if (!wallet) return 1;
+    if (!node_db_open(&db, ":memory:")) { free(wallet); return 1; }
+    main_state_init(&ms);
+    block_index_init(&tip);
+    tip.nHeight = 100;
+    VR_CHECK("swap fixture chain tip installed",
+             active_chain_install_tip_slot(&ms.chain_active, &tip));
+    rpc_table_init(&vr_swap_rpc);
+    register_swap_rpc_commands(&vr_swap_rpc);
+    set_rpc_warmup_finished();
+    failures += vr_swap_creation_refusals(&db, &ms);
+    wallet_init(wallet);
+    tx_mempool_init(&pool, 0);
+    struct coins_view backing = {0};
+    coins_view_cache_init(&coins, &backing);
+    rpc_swap_set_context(&db, wallet, &pool, &ms, &coins, NULL);
+    bool ready = vr_swap_funding_fixture(&coins, &swap);
+    VR_CHECK("matching P2SH funding fixture built", ready);
+    if (ready) {
+        failures += vr_swap_funding_case(&db, &coins, &swap, 1);
+        failures += vr_swap_funding_case(&db, &coins, &swap, swap.amount - 1);
+        failures += vr_swap_funding_case(&db, &coins, &swap, swap.amount);
+        failures += vr_swap_funding_case(&db, &coins, &swap, swap.amount + 1);
+    }
+    VR_CHECK("underfunded attempts never enter the mempool", tx_mempool_size(&pool) == 0);
+    rpc_swap_set_context(NULL, NULL, NULL, NULL, NULL, NULL);
+    coins_view_cache_free(&coins);
+    tx_mempool_free(&pool);
+    wallet_free(wallet);
+    free(wallet);
+    main_state_free(&ms);
+    node_db_close(&db);
+    return failures;
+}
+
 int test_vault_read(void)
 {
     int failures = 0;
@@ -698,6 +886,7 @@ int test_vault_read(void)
      * infinities, and magnitudes that overflow int64_t once scaled. */
     failures += vr_check_swap_amount_refusal_shapes();
     failures += vr_check_swap_amount_conversions();
+    failures += vr_swap_security_regressions();
 
     /* ── Mutation-closing cases: refusals, caps, field values ─────── */
     failures += vault_read_bounds_tests();

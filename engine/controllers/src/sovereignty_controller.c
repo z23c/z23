@@ -377,8 +377,19 @@ void sovereignty_spend_rule_last_verdict(char *out, size_t cap)
  * so the spend gate must wait instead of failing on a busy read. */
 static _Atomic int g_progress_wait_ms = SOV_PROGRESS_WAIT_MS_DEFAULT;
 
+#ifdef ZCL_TESTING
+/* Observe the configured bound without a ten-minute timing assertion. */
+int sovereignty_test_progress_wait_ms(void);
+int sovereignty_test_progress_wait_ms(void)
+{
+    return atomic_load(&g_progress_wait_ms);
+}
+#endif
+
 void sovereignty_progress_wait_ms_set(int ms)
 {
+    if (ms > 600000)
+        ms = 600000;
     atomic_store(&g_progress_wait_ms, ms < 0 ? 0 : ms);
 }
 
@@ -386,15 +397,16 @@ static bool sov_progress_lock_bounded(void)
 {
     const int budget = atomic_load(&g_progress_wait_ms);
     const struct timespec nap = { 0, 2 * 1000 * 1000 };
-    for (int waited = 0;; waited += 2) {
+    for (int waited = 0;;) {
         if (progress_store_tx_trylock())
             return true;
-        if (waited >= budget) {
+        if (waited > budget - 2) {
             LOG_WARN("sovereignty", "progress lock not obtained in %d ms",
                      budget);
             return false; // raw-return-ok:logged above
         }
         nanosleep(&nap, NULL);
+        waited += 2;
     }
 }
 

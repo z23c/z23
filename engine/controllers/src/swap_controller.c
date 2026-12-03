@@ -130,6 +130,22 @@ static double swap_parse_amount(const struct json_value *params)
     return amount;
 }
 
+/* Omission keeps the caller's default; an explicit chain must be recognized. */
+static bool swap_parse_rpc_chain(const struct json_value *params, size_t index,
+                                 enum swap_chain *chain,
+                                 struct json_value *result)
+{
+    if (json_size(params) <= index)
+        return true;
+    int parsed = swap_parse_chain(json_get_str(json_at(params, index)));
+    if (parsed < 0) {
+        json_set_str(result, "Invalid chain");
+        return false;
+    }
+    *chain = (enum swap_chain)parsed;
+    return true;
+}
+
 /* See the contract in swap_controller.h. The overflow ceiling is the exact
  * whole-coin value whose zatoshis still fit int64_t; anything larger, or
  * anything that is not a finite positive number, would persist a money
@@ -148,16 +164,14 @@ bool swap_amount_to_zat(double amount_coins, int64_t *zat_out)
 /* Shared build pipeline for swap_initiate / swap_participate: decode both
  * addresses, build the HTLC redeem script + P2SH address, assemble the
  * swap_contract, persist it, and emit it as JSON. secret_or_null is non-NULL
- * for the initiator (has_secret=true). strict_build_fail makes a build-script
- * failure return false (initiate); when false (participate) the legacy
- * fall-through is preserved. Returns false (with result set to an error
+ * for the initiator (has_secret=true). Returns false (with result set to an error
  * string) on a hard failure, true on success. */
 static bool swap_build_and_persist(const char *my_addr, const char *counter_addr,
                                    double amount, int64_t locktime,
                                    enum swap_chain chain,
                                    const uint8_t secret_hash[32],
                                    const uint8_t *secret_or_null,
-                                   enum swap_role role, bool strict_build_fail,
+                                   enum swap_role role,
                                    struct json_value *result)
 {
     struct htlc_params hp;
@@ -187,14 +201,13 @@ static bool swap_build_and_persist(const char *my_addr, const char *counter_addr
     size_t script_len = htlc_build_script(&hp, script, sizeof(script));
     if (script_len == 0) {
         json_set_str(result, "Failed to build HTLC script");
-        if (strict_build_fail) return false;
-        LOG_FAIL("swap", "swap_participate: htlc_build_script failed");
+        return false;
     }
 
     /* Init: the snprintf below must never read indeterminate bytes. */
     char p2sh_addr[64] = "";
     if (!htlc_p2sh_address(script, script_len, chain, p2sh_addr,
-                           sizeof(p2sh_addr)) && strict_build_fail) {
+                           sizeof(p2sh_addr))) {
         json_set_str(result, "Failed to compute P2SH address");
         return false;
     }
@@ -219,8 +232,10 @@ static bool swap_build_and_persist(const char *my_addr, const char *counter_addr
     snprintf(swap.p2sh_address, sizeof(swap.p2sh_address), "%s", p2sh_addr);
     swap.created_at = (int64_t)platform_time_wall_time_t();
 
-    if (g_swap_ndb)
-        db_swap_save(g_swap_ndb, &swap);
+    if (!g_swap_ndb || !db_swap_save(g_swap_ndb, &swap)) {
+        json_set_str(result, "Failed to persist swap contract");
+        return false;
+    }
 
     swap_to_json(&swap, result);
     return true;
@@ -314,11 +329,8 @@ static bool rpc_swap_initiate(const struct json_value *params, bool help,
     int64_t locktime = json_get_int(json_at(params, 3));
 
     enum swap_chain chain = SWAP_CHAIN_ZCL;
-    if (json_size(params) >= 5) {
-        const char *cstr = json_get_str(json_at(params, 4));
-        int c = swap_parse_chain(cstr);
-        if (c >= 0) chain = (enum swap_chain)c;
-    }
+    if (!swap_parse_rpc_chain(params, 4, &chain, result))
+        return false; /* raw-return-ok:callee set the JSON error body */
 
     if (!my_addr || !counter_addr || amount <= 0 || locktime <= 0) {
         json_set_str(result, "Invalid arguments");
@@ -335,7 +347,7 @@ static bool rpc_swap_initiate(const struct json_value *params, bool help,
 
     if (!swap_build_and_persist(my_addr, counter_addr, amount, locktime_abs,
                                 chain, secret_hash, secret, SWAP_INITIATOR,
-                                /*strict_build_fail=*/true, result))
+                                result))
         return false;
 
     const struct swap_chain_params *cp = swap_get_chain_params(chain);
@@ -377,11 +389,8 @@ static bool rpc_swap_participate(const struct json_value *params, bool help,
     const char *hash_hex = json_get_str(json_at(params, 4));
 
     enum swap_chain chain = SWAP_CHAIN_ZCL;
-    if (json_size(params) >= 6) {
-        const char *cstr = json_get_str(json_at(params, 5));
-        int c = swap_parse_chain(cstr);
-        if (c >= 0) chain = (enum swap_chain)c;
-    }
+    if (!swap_parse_rpc_chain(params, 5, &chain, result))
+        return false; /* raw-return-ok:callee set the JSON error body */
 
     if (!my_addr || !counter_addr || amount <= 0 || locktime <= 0 ||
         !zcl_is_hex_string(hash_hex, 64)) {
@@ -402,7 +411,7 @@ static bool rpc_swap_participate(const struct json_value *params, bool help,
 
     return swap_build_and_persist(my_addr, counter_addr, amount, locktime_abs,
                                   chain, secret_hash, /*secret_or_null=*/NULL,
-                                  SWAP_PARTICIPANT, /*strict_build_fail=*/false,
+                                  SWAP_PARTICIPANT,
                                   result);
 }
 
@@ -463,9 +472,11 @@ static bool swap_resolve_funding(const struct json_value *params,
 }
 
 /* Look up the funding outpoint in the coins tip, verify it pays the contract
- * P2SH, and return its value. Returns false with an error body otherwise. */
+ * P2SH, and return its positive value. Redeem/status require full funding;
+ * refunds may recover a partial payment. Returns an error body on failure. */
 static bool swap_load_funding_value(const struct outpoint *funding,
                                     const struct swap_contract *swap,
+                                    bool require_full_amount,
                                     int64_t *value_out,
                                     struct json_value *result)
 {
@@ -501,6 +512,13 @@ static bool swap_load_funding_value(const struct outpoint *funding,
         coins_free(&entry);
         json_set_str(result,
             "Funding outpoint does not pay this contract's P2SH address");
+        return false;
+    }
+
+    int64_t min_value = require_full_amount ? swap->amount : 1;
+    if (o->value < min_value) {
+        coins_free(&entry);
+        json_set_str(result, "Funding value is below the contract amount");
         return false;
     }
 
@@ -701,7 +719,7 @@ static bool rpc_swap_redeem(const struct json_value *params, bool help,
         return false; /* raw-return-ok: callee set the JSON error body */
 
     int64_t funding_value = 0;
-    if (!swap_load_funding_value(&funding, &swap, &funding_value, result))
+    if (!swap_load_funding_value(&funding, &swap, true, &funding_value, result))
         return false; /* raw-return-ok: callee set the JSON error body */
 
     struct privkey key;
@@ -808,7 +826,7 @@ static bool rpc_swap_refund(const struct json_value *params, bool help,
         return false; /* raw-return-ok: callee set the JSON error body */
 
     int64_t funding_value = 0;
-    if (!swap_load_funding_value(&funding, &swap, &funding_value, result))
+    if (!swap_load_funding_value(&funding, &swap, false, &funding_value, result))
         return false; /* raw-return-ok: callee set the JSON error body */
 
     struct privkey key;
@@ -928,8 +946,7 @@ static bool rpc_swap_extractsecret(const struct json_value *params, bool help,
 static bool rpc_swap_status(const struct json_value *params, bool help,
                             struct json_value *result)
 {
-    if (help || !params || json_size(params) < 1) {
-        json_set_str(result,
+    if (swap_settle_usage(params, help, 1,
             "swap_status \"swap_id\" [\"funding_txid\" vout]\n"
             "\nReport a swap's state, enriched with an on-demand funding check.\n"
             "If a funding outpoint is known (passed or stored) and confirmed in\n"
@@ -940,9 +957,9 @@ static bool rpc_swap_status(const struct json_value *params, bool help,
             "\nArguments:\n"
             "1. swap_id      (string) The swap contract id\n"
             "2. funding_txid (string, optional) The tx that funded the P2SH\n"
-            "3. vout         (number, optional) Output index of the funding\n");
+            "3. vout         (number, optional) Output index of the funding\n",
+            result))
         return true;
-    }
 
     const char *swap_id = json_get_str(json_at(params, 0));
     if (!swap_id || !swap_id[0]) {
@@ -969,7 +986,7 @@ static bool rpc_swap_status(const struct json_value *params, bool help,
     if (swap.chain == SWAP_CHAIN_ZCL && g_swap_coins_tip &&
         swap_resolve_funding(params, 1, 2, &swap, &funding, &err)) {
         int64_t val = 0;
-        if (swap_load_funding_value(&funding, &swap, &val, &err)) {
+        if (swap_load_funding_value(&funding, &swap, true, &val, &err)) {
             funded_now = true;
             if (swap.state == SWAP_PENDING) {
                 swap.state = SWAP_FUNDED;
