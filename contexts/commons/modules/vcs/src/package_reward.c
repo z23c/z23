@@ -1,23 +1,5 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0
- *
- * package_reward — implementation of the simulated ZCODE reward ledger
- * and daily settlement queue declared in vcs/package_reward.h.
- *
- * SIMULATION ONLY: settlement writes durable score facts under the
- * configured PLACEHOLDER token id; no real ZCODE ZSLP token is ever
- * created, minted, or sent, and there is no wallet/ZSLP sending here at
- * all (the real transfer is the owner-reviewed slice-14 flow).
- *
- * Persistence convention (the file-based store discipline, NOT SQLite/AR):
- * four directories of bounded canonical wires under
- * <datadir>/zcode/rewards/{queue,plans,ledger,commits}; every write is
- * temp + fsync + atomic rename; every load replays the wires into memory.
- * The SETTLED facts under rewards/ledger are the reward-history ledger —
- * the authority the slice-7 period caps read; rewards/commits is the
- * idempotence authority (written LAST in a commit); queue and plans are
- * workflow state. A crash between commit and ledger write is replay-safe:
- * re-committing the same plan id resumes by content id, never
- * double-paying. */
+ * Simulated reward ledger: durable facts are cap authority; commit writes last. */
 
 #include "vcs/package_reward.h"
 
@@ -63,7 +45,6 @@ static const uint8_t k_domain_claim[] = "zcl.zcode_reward_claim_facts.v1";
 #define REWARD_PLAN_HEADER_BYTES 16u
 #define REWARD_COMMIT_ROW_BYTES 103u
 #define REWARD_COMMIT_HEADER_BYTES 48u
-
 /* ── little-endian wire helpers ─────────────────────────────────────── */
 
 static void reward_put_u32le(uint8_t *p, uint32_t v)
@@ -94,7 +75,6 @@ static int64_t reward_get_i64le(const uint8_t *p)
         u |= (uint64_t)p[i] << (8u * i);
     return (int64_t)u;
 }
-
 /* ── filesystem helpers (the package_store_io discipline) ───────────── */
 
 static bool reward_mkdir_p(const char *path)
@@ -180,7 +160,6 @@ static uint8_t *reward_read_file(const char *path, size_t cap,
     *out_len = len;
     return buf;
 }
-
 /* ── ids (domain-separated SHA3-256 over canonical content) ─────────── */
 
 static void reward_entry_id(const struct vcs_reward_entry *e,
@@ -240,7 +219,6 @@ static void reward_plan_id(int64_t day, const struct vcs_reward_plan_row *rows,
     }
     sha3_256_finalize(&c, out);
 }
-
 /* ── wire encode/decode ─────────────────────────────────────────────── */
 
 static void reward_queue_wire_encode(const struct vcs_reward_entry *e,
@@ -421,6 +399,19 @@ static bool reward_plan_wire_encode(const struct vcs_reward_plan *plan,
     return true;
 }
 
+static void reward_plan_count_row(struct vcs_reward_plan *out,
+                                   const struct vcs_reward_plan_row *r)
+{
+    switch (r->disposition) {
+    case VCS_REWARD_DISP_PLANNED:
+        out->planned_count++;
+        out->points_total += r->points_settled;
+        break;
+    case VCS_REWARD_DISP_DEFERRED: out->deferred_count++; break;
+    case VCS_REWARD_DISP_BLOCKED: out->blocked_count++; break;
+    case VCS_REWARD_DISP_DUPLICATE: out->duplicate_count++; break;
+    }
+}
 static bool reward_plan_wire_decode(const uint8_t *wire, size_t len,
                                     struct vcs_reward_plan *out)
 {
@@ -433,7 +424,7 @@ static bool reward_plan_wire_decode(const uint8_t *wire, size_t len,
     p += 8;
     uint32_t row_count = reward_get_u32le(p);
     p += 4;
-    if (row_count > VCS_REWARD_MAX_EVAL_ROWS ||
+    if (out->day < 0 || row_count > VCS_REWARD_MAX_EVAL_ROWS ||
         len != reward_plan_wire_bytes(row_count))
         return false;
     if (row_count > 0) {
@@ -464,19 +455,10 @@ static bool reward_plan_wire_decode(const uint8_t *wire, size_t len,
         p += 4;
         r->weekly_cap_clamped = p[0] != 0;
         p++;
-        switch (r->disposition) {
-        case VCS_REWARD_DISP_PLANNED:
-            out->planned_count++;
-            out->points_total += r->points_settled;
-            break;
-        case VCS_REWARD_DISP_DEFERRED: out->deferred_count++; break;
-        case VCS_REWARD_DISP_BLOCKED: out->blocked_count++; break;
-        case VCS_REWARD_DISP_DUPLICATE: out->duplicate_count++; break;
-        }
+        reward_plan_count_row(out, r);
     }
     return true;
 }
-
 /* ── the ledger ─────────────────────────────────────────────────────── */
 
 void vcs_reward_plan_free(struct vcs_reward_plan *plan)
@@ -631,7 +613,6 @@ static struct vcs_reward_loaded_plan *reward_plan_slot(
     *inserted_out = true;
     return &l->plans[lo];
 }
-
 /* ── load / replay ──────────────────────────────────────────────────── */
 
 /* Fills a slot that reward_plan_slot just inserted: the day, the id and the
@@ -653,13 +634,39 @@ static bool reward_plan_fill_slot(struct vcs_reward_loaded_plan *lp,
     return true;
 }
 
+static void reward_plan_rollback(struct vcs_reward_ledger *l,
+                                  struct vcs_reward_loaded_plan *lp)
+{
+    size_t at = (size_t)(lp - l->plans);
+    free(lp->refs);
+    memmove(lp, lp + 1, (--l->plan_count - at) * sizeof(*lp));
+}
+static struct vcs_reward_loaded_plan *reward_plan_register(
+    struct vcs_reward_ledger *l, const struct vcs_reward_plan *plan, bool *inserted)
+{
+    struct vcs_reward_loaded_plan *lp = reward_plan_slot(l, plan->plan_id, inserted);
+    if (lp && *inserted && !reward_plan_fill_slot(lp, plan)) {
+        reward_plan_rollback(l, lp);
+        LOG_NULL(REWARD_LOG, "alloc plan refs");
+    }
+    return lp;
+}
+
+static bool reward_directory_open(struct vcs_reward_ledger *l,
+                                   struct vcs_package_directory *d, const char *dir)
+{
+    errno = 0; /* A refused non-directory need not set errno. */
+    if (vcs_package_directory_open(d, dir)) return true;
+    if (errno != ENOENT) l->truncated = true;
+    return false;
+}
 /* Scan one directory of hex64-named wires; parse with `decode` (queue or
  * fact). Verified: the file name must equal the content-derived id. */
 static void reward_load_queue_dir(struct vcs_reward_ledger *l,
                                   const char *dir)
 {
     struct vcs_package_directory d;
-    if (!vcs_package_directory_open(&d, dir))
+    if (!reward_directory_open(l, &d, dir))
         return;
     const char *name;
     while ((name = vcs_package_directory_next(&d)) != NULL) {
@@ -713,7 +720,7 @@ static void reward_load_queue_dir(struct vcs_reward_ledger *l,
 static void reward_load_fact_dir(struct vcs_reward_ledger *l, const char *dir)
 {
     struct vcs_package_directory d;
-    if (!vcs_package_directory_open(&d, dir))
+    if (!reward_directory_open(l, &d, dir))
         return;
     const char *name;
     while ((name = vcs_package_directory_next(&d)) != NULL) {
@@ -750,13 +757,7 @@ static void reward_load_fact_dir(struct vcs_reward_ledger *l, const char *dir)
             continue;
         }
         /* Dedup by entry id (a re-driven settle is a no-op). */
-        bool dup = false;
-        for (size_t i = 0; i < l->fact_count; i++)
-            if (reward_id_cmp(l->facts[i].entry_id, f.entry_id) == 0) {
-                dup = true;
-                break;
-            }
-        if (dup)
+        if (reward_fact_find(l, f.entry_id))
             continue;
         if (!reward_fact_slot(l)) {
             l->corrupt++;
@@ -770,7 +771,7 @@ static void reward_load_fact_dir(struct vcs_reward_ledger *l, const char *dir)
 static void reward_load_plan_dir(struct vcs_reward_ledger *l, const char *dir)
 {
     struct vcs_package_directory d;
-    if (!vcs_package_directory_open(&d, dir))
+    if (!reward_directory_open(l, &d, dir))
         return;
     const char *name;
     while ((name = vcs_package_directory_next(&d)) != NULL) {
@@ -810,14 +811,8 @@ static void reward_load_plan_dir(struct vcs_reward_ledger *l, const char *dir)
         }
         bool inserted = false;
         struct vcs_reward_loaded_plan *lp =
-            reward_plan_slot(l, plan.plan_id, &inserted);
+            reward_plan_register(l, &plan, &inserted);
         if (!lp) {
-            l->corrupt++;
-            vcs_reward_plan_free(&plan);
-            continue;
-        }
-        if (inserted && !reward_plan_fill_slot(lp, &plan)) {
-            LOG_ERROR(REWARD_LOG, "alloc %u plan refs", plan.planned_count);
             l->corrupt++;
             vcs_reward_plan_free(&plan);
             continue;
@@ -827,11 +822,21 @@ static void reward_load_plan_dir(struct vcs_reward_ledger *l, const char *dir)
     vcs_package_directory_close(&d);
 }
 
+static bool reward_commit_wire_valid(const uint8_t *wire, size_t len,
+                                      const uint8_t id[32])
+{
+    if (len < REWARD_COMMIT_HEADER_BYTES || memcmp(wire, REWARD_COMMIT_MAGIC, 4))
+        return false;
+    uint32_t rows = reward_get_u32le(wire + 44);
+    return rows <= VCS_REWARD_MAX_BATCH_ENTRIES &&
+           len == REWARD_COMMIT_HEADER_BYTES + (size_t)rows * REWARD_COMMIT_ROW_BYTES &&
+           reward_id_cmp(wire + 12, id) == 0;
+}
 static void reward_load_commit_dir(struct vcs_reward_ledger *l,
                                    const char *dir)
 {
     struct vcs_package_directory d;
-    if (!vcs_package_directory_open(&d, dir))
+    if (!reward_directory_open(l, &d, dir))
         return;
     const char *name;
     while ((name = vcs_package_directory_next(&d)) != NULL) {
@@ -856,15 +861,7 @@ static void reward_load_commit_dir(struct vcs_reward_ledger *l,
             l->corrupt++;
             continue;
         }
-        bool ok = wire_len >= REWARD_COMMIT_HEADER_BYTES &&
-                  memcmp(wire, REWARD_COMMIT_MAGIC, 4) == 0;
-        if (ok) {
-            uint32_t rows = reward_get_u32le(wire + 4 + 8 + 32);
-            ok = rows <= VCS_REWARD_MAX_BATCH_ENTRIES &&
-                 wire_len == REWARD_COMMIT_HEADER_BYTES +
-                                 (size_t)rows * REWARD_COMMIT_ROW_BYTES &&
-                 memcmp(wire + 4 + 8, id, 32) == 0;
-        }
+        bool ok = reward_commit_wire_valid(wire, wire_len, id);
         free(wire);
         if (!ok) {
             LOG_ERROR(REWARD_LOG, "commit record %s does not parse",
@@ -1015,7 +1012,6 @@ void vcs_reward_queue_tally(const struct vcs_reward_ledger *l,
         }
     }
 }
-
 /* ── enqueue ────────────────────────────────────────────────────────── */
 
 static bool reward_is_zero(const uint8_t *bytes, size_t len)
@@ -1147,7 +1143,6 @@ enum vcs_reward_enqueue_error vcs_reward_enqueue_claim(
     e.state = VCS_REWARD_STATE_QUEUED;
     return reward_enqueue_finish(l, &e, entry_id_out);
 }
-
 /* ── caps history ───────────────────────────────────────────────────── */
 
 /* Gather the contributor's settled-fact history (optionally excluding one
@@ -1199,7 +1194,6 @@ const struct vcs_reward_fact *reward_fact_find(
             return &l->facts[i];
     return NULL;
 }
-
 /* ── plan ───────────────────────────────────────────────────────────── */
 
 /* Evaluate one entry for a window: fills the row's disposition/rule/
@@ -1295,38 +1289,34 @@ static void reward_plan_tally_row(struct vcs_reward_plan *out,
                                   struct vcs_reward_plan_row *batch,
                                   size_t *batch_count)
 {
-    switch (row->disposition) {
-    case VCS_REWARD_DISP_PLANNED:
-        out->planned_count++;
-        out->points_total += row->points_settled;
+    reward_plan_count_row(out, row);
+    if (row->disposition == VCS_REWARD_DISP_PLANNED)
         batch[(*batch_count)++] = *row;
-        break;
-    case VCS_REWARD_DISP_DEFERRED: out->deferred_count++; break;
-    case VCS_REWARD_DISP_BLOCKED: out->blocked_count++; break;
-    case VCS_REWARD_DISP_DUPLICATE: out->duplicate_count++; break;
-    }
 }
 
+static size_t reward_plan_candidates(const struct vcs_reward_ledger *l)
+{
+    size_t n = 0;
+    for (size_t i = 0; i < l->entry_count; i++)
+        if (l->entries[i].state == VCS_REWARD_STATE_QUEUED ||
+            l->entries[i].state == VCS_REWARD_STATE_PLANNED) n++;
+    return n;
+}
+static bool reward_ledger_complete(const struct vcs_reward_ledger *l)
+{
+    return l && !l->truncated && !l->corrupt;
+}
 bool vcs_reward_plan_build(const struct vcs_reward_ledger *l, int64_t day,
                            struct vcs_reward_plan *out)
 {
     memset(out, 0, sizeof(*out));
-    if (!l) {
-        LOG_FAIL(REWARD_LOG, "null ledger in plan_build");
-        return false;
-    }
-    if (day < 0) {
+    if (!reward_ledger_complete(l))
+        LOG_FAIL(REWARD_LOG, "incomplete ledger in plan_build");
+    if (day < 0)
         LOG_FAIL(REWARD_LOG, "negative window day %lld", (long long)day);
-        return false;
-    }
     out->day = day;
 
-    size_t candidates = 0;
-    for (size_t i = 0; i < l->entry_count; i++) {
-        enum vcs_reward_state s = l->entries[i].state;
-        if (s == VCS_REWARD_STATE_QUEUED || s == VCS_REWARD_STATE_PLANNED)
-            candidates++;
-    }
+    size_t candidates = reward_plan_candidates(l);
     if (candidates == 0) {
         reward_plan_id(day, NULL, 0, out->plan_id);
         return true;
@@ -1335,10 +1325,8 @@ bool vcs_reward_plan_build(const struct vcs_reward_ledger *l, int64_t day,
         candidates = VCS_REWARD_MAX_EVAL_ROWS;
     out->rows = zcl_calloc(candidates, sizeof(*out->rows),
                            "reward_plan_build_rows");
-    if (!out->rows) {
+    if (!out->rows)
         LOG_FAIL(REWARD_LOG, "alloc %zu plan rows", candidates);
-        return false;
-    }
 
     /* Accepted PLANNED rows so far (a prefix of out->rows filtered by
      * disposition; tracked compactly for the batch-atomic caps). */
@@ -1406,11 +1394,8 @@ enum vcs_reward_plan_persist_error vcs_reward_plan_persist(
     char id_hex[65];
     zcl_hex_encode(plan->plan_id, 32, id_hex);
     char path[4400];
-    int n = snprintf(path, sizeof(path), "%s/%s", dir, id_hex);
-    if (n <= 0 || (size_t)n >= sizeof(path)) {
-        LOG_ERROR(REWARD_LOG, "plan path too long");
+    if (!vcs_package_child_path(path, sizeof(path), dir, id_hex))
         return VCS_REWARD_PLAN_PERSIST_IO;
-    }
     if (vcs_package_file_exists(path))
         return VCS_REWARD_PLAN_PERSIST_DUPLICATE;
     if (l->plan_count >= VCS_REWARD_MAX_PLANS)
@@ -1422,26 +1407,23 @@ enum vcs_reward_plan_persist_error vcs_reward_plan_persist(
         LOG_ERROR(REWARD_LOG, "alloc %zu plan wire", wire_len);
         return VCS_REWARD_PLAN_PERSIST_IO;
     }
-    bool wrote = reward_plan_wire_write(path, plan, wire, wire_len);
-    free(wire);
-    if (!wrote)
-        return VCS_REWARD_PLAN_PERSIST_IO;
-
     /* Register in memory and derive PLANNED states. */
     bool inserted = false;
     struct vcs_reward_loaded_plan *lp =
-        reward_plan_slot(l, plan->plan_id, &inserted);
-    if (!lp)
+        reward_plan_register(l, plan, &inserted);
+    if (!lp) {
+        free(wire);
         return VCS_REWARD_PLAN_PERSIST_IO;
-    if (inserted && !reward_plan_fill_slot(lp, plan)) {
-        LOG_ERROR(REWARD_LOG, "alloc %u plan refs",
-                  plan->planned_count);
+    }
+    bool wrote = reward_plan_wire_write(path, plan, wire, wire_len);
+    free(wire);
+    if (!wrote) {
+        if (inserted) reward_plan_rollback(l, lp);
         return VCS_REWARD_PLAN_PERSIST_IO;
     }
     reward_plan_mark_planned(l, lp);
     return VCS_REWARD_PLAN_PERSIST_OK;
 }
-
 /* ── commit ─────────────────────────────────────────────────────────── */
 
 /* Load a plan wire fresh from disk (the file is the plan truth). NULL
@@ -1524,6 +1506,12 @@ static bool reward_fact_write(const struct vcs_reward_ledger *l,
     return reward_atomic_write(path, wire, sizeof(wire));
 }
 
+static uint32_t reward_paid_points(const struct vcs_reward_ledger *l,
+                                    const uint8_t id[32], bool rejected)
+{
+    const struct vcs_reward_fact *paid = reward_fact_find(l, id);
+    return rejected || !paid ? 0 : paid->points;
+}
 static bool reward_commit_record_write(const struct vcs_reward_ledger *l,
                                        const struct vcs_reward_plan *plan,
                                        const bool *rejected)
@@ -1575,14 +1563,13 @@ static bool reward_commit_record_write(const struct vcs_reward_ledger *l,
             memcpy(p, rule, strlen(rule));
         }
         p += VCS_REWARD_RULE_MAX;
-        reward_put_u32le(p, rejected[i] ? 0 : r->points_settled);
+        reward_put_u32le(p, reward_paid_points(l, r->entry_id, rejected[i]));
         p += 4;
         written++;
     }
     if (written != rows) {
         free(wire);
         LOG_FAIL(REWARD_LOG, "commit record row mismatch");
-        return false;
     }
     char id_hex[65];
     zcl_hex_encode(plan->plan_id, 32, id_hex);
@@ -1591,7 +1578,6 @@ static bool reward_commit_record_write(const struct vcs_reward_ledger *l,
     if (n <= 0 || (size_t)n >= sizeof(path)) {
         free(wire);
         LOG_FAIL(REWARD_LOG, "commit path too long");
-        return false;
     }
     bool ok = reward_atomic_write(path, wire, wire_len);
     free(wire);
@@ -1599,6 +1585,15 @@ static bool reward_commit_record_write(const struct vcs_reward_ledger *l,
 }
 
 /* Pass 2 writes one PLANNED row: a rejection, or its fact and queue state. */
+static bool reward_settlement_valid(const struct vcs_reward_ledger *l,
+                                     const struct vcs_reward_entry *e,
+                                     const struct vcs_reward_plan_row *r)
+{
+    return l->fact_count < VCS_REWARD_MAX_FACTS &&
+           e->kind == VCS_REWARD_KIND_AUTO && e->points > 0 &&
+           r->points_settled > 0 && r->points_settled <= e->points;
+}
+
 static enum vcs_reward_commit_error reward_commit_settle_row(
     struct reward_commit_ctx *c, size_t i, const struct vcs_reward_plan_row *r)
 {
@@ -1617,6 +1612,8 @@ static enum vcs_reward_commit_error reward_commit_settle_row(
         return VCS_REWARD_COMMIT_OK;
     }
     if (!c->resumed[i]) {
+        if (!reward_settlement_valid(c->l, e, r))
+            return VCS_REWARD_COMMIT_IO;
         struct vcs_reward_fact f;
         memset(&f, 0, sizeof(f));
         memcpy(f.entry_id, e->entry_id, 32);
@@ -1643,7 +1640,7 @@ static enum vcs_reward_commit_error reward_commit_settle_row(
             return VCS_REWARD_COMMIT_IO;
     }
     c->out->settled_count++;
-    c->out->points_settled += r->points_settled;
+    c->out->points_settled += reward_paid_points(c->l, r->entry_id, false);
     if (c->resumed[i])
         c->out->resumed = true;
     return VCS_REWARD_COMMIT_OK;
@@ -1696,7 +1693,7 @@ enum vcs_reward_commit_error vcs_reward_commit(
     memset(out, 0, sizeof(*out));
     if (detail && detail_size > 0)
         detail[0] = '\0';
-    if (!l || !plan_id)
+    if (!reward_ledger_complete(l) || !plan_id)
         return VCS_REWARD_COMMIT_IO;
     if (reward_commit_known(l, plan_id))
         return VCS_REWARD_COMMIT_ALREADY_SETTLED;
@@ -1735,7 +1732,6 @@ done:
     free(plan);
     return err;
 }
-
 /* ── receipt ────────────────────────────────────────────────────────── */
 
 /* Maps a receipt whose commit wire could not be read to its error. */
@@ -1781,26 +1777,10 @@ static bool reward_receipt_row_decode(const uint8_t **pp,
     return true;
 }
 
-enum vcs_reward_receipt_error vcs_reward_receipt_load(
-    const struct vcs_reward_ledger *l, const uint8_t plan_id[32],
-    struct vcs_reward_receipt *out)
+static enum vcs_reward_receipt_error reward_receipt_decode(
+    uint8_t *wire, size_t wire_len, const uint8_t plan_id[32],
+    const char *id_hex, struct vcs_reward_receipt *out)
 {
-    memset(out, 0, sizeof(*out));
-    if (!l || !plan_id)
-        return VCS_REWARD_RECEIPT_IO;
-    char id_hex[65];
-    zcl_hex_encode(plan_id, 32, id_hex);
-    char path[4400];
-    int n = snprintf(path, sizeof(path), "%s/commits/%s", l->root, id_hex);
-    if (n <= 0 || (size_t)n >= sizeof(path)) {
-        LOG_ERROR(REWARD_LOG, "receipt path too long");
-        return VCS_REWARD_RECEIPT_IO;
-    }
-    size_t wire_len = 0;
-    uint8_t *wire = reward_read_file(path, VCS_REWARD_MAX_COMMIT_WIRE_BYTES,
-                                     &wire_len);
-    if (!wire)
-        return reward_receipt_missing(l, plan_id);
     if (wire_len < REWARD_COMMIT_HEADER_BYTES ||
         memcmp(wire, REWARD_COMMIT_MAGIC, 4) != 0) {
         free(wire);
@@ -1814,7 +1794,8 @@ enum vcs_reward_receipt_error vcs_reward_receipt_load(
     p += 32;
     uint32_t rows = reward_get_u32le(p);
     p += 4;
-    if (rows > VCS_REWARD_MAX_BATCH_ENTRIES ||
+    if (reward_id_cmp(out->plan_id, plan_id) != 0 ||
+        rows > VCS_REWARD_MAX_BATCH_ENTRIES ||
         wire_len != REWARD_COMMIT_HEADER_BYTES +
                         (size_t)rows * REWARD_COMMIT_ROW_BYTES) {
         free(wire);
@@ -1850,7 +1831,24 @@ enum vcs_reward_receipt_error vcs_reward_receipt_load(
     free(wire);
     return VCS_REWARD_RECEIPT_OK;
 }
-
+enum vcs_reward_receipt_error vcs_reward_receipt_load(
+    const struct vcs_reward_ledger *l, const uint8_t plan_id[32],
+    struct vcs_reward_receipt *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!l || !plan_id) return VCS_REWARD_RECEIPT_IO;
+    char id_hex[65], path[4400];
+    zcl_hex_encode(plan_id, 32, id_hex);
+    int n = snprintf(path, sizeof(path), "%s/commits/%s", l->root, id_hex);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        LOG_ERROR(REWARD_LOG, "receipt path too long");
+        return VCS_REWARD_RECEIPT_IO;
+    }
+    size_t wire_len = 0;
+    uint8_t *wire = reward_read_file(path, VCS_REWARD_MAX_COMMIT_WIRE_BYTES, &wire_len);
+    return wire ? reward_receipt_decode(wire, wire_len, plan_id, id_hex, out)
+                : reward_receipt_missing(l, plan_id);
+}
 /* ── contributor totals ─────────────────────────────────────────────── */
 
 void vcs_reward_contributor_totals(const struct vcs_reward_ledger *l,
