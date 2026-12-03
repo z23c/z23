@@ -498,22 +498,32 @@ static bool api_dyn_market_profile_parse(const char *path, char *profile,
                                          size_t profile_len)
 {
     const char *q = path ? strchr(path, '?') : NULL;
-    if (q) {
-        const char *pp = strstr(q, "profile=");
-        if (pp) {
-            pp += 8;
-            size_t n = 0;
-            while (pp[n] && pp[n] != '&' && n < profile_len - 1) {
-                profile[n] = pp[n];
-                n++;
-            }
-            if (pp[n] && pp[n] != '&')
+    if (!profile_len)
+        return false;
+    profile[0] = '\0';
+    bool seen = false;
+    for (const char *p = q ? q + 1 : NULL; p; ) {
+        const char *end = strchr(p, '&');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (strncmp(p, "profile=", 8) == 0) {
+            if (seen || len - 8 >= profile_len)
                 return false;
-            profile[n] = '\0';
+            seen = true;
+            memcpy(profile, p + 8, len - 8);
+            profile[len - 8] = '\0';
         }
+        p = end ? end + 1 : NULL;
     }
     return true;
 }
+
+#ifdef ZCL_TESTING
+bool api_test_market_profile_parse(const char *path, char *out, size_t cap);
+bool api_test_market_profile_parse(const char *path, char *out, size_t cap)
+{
+    return api_dyn_market_profile_parse(path, out, cap);
+}
+#endif
 
 static size_t api_dyn_json_lookup_finish(
     const struct api_dynamic_resource_route *route,

@@ -1033,10 +1033,39 @@ static int api_zero_length_response_case(uint8_t *resp)
     return 0;
 }
 
+extern bool api_test_market_profile_parse(const char *, char *, size_t);
+
+static int api_profile_query_case(void)
+{
+    static const struct { const char *query; bool ok; const char *value; } cases[] = {
+        {"?not_profile=open", true, ""},
+        {"?foo=profile=open", true, ""},
+        {"?profile=a&profile=open", false, NULL},
+        {"?profile=&profile=open", false, NULL},
+        {"?profile=open", true, "open"},
+        {"?limit=10&profile=open", true, "open"},
+        {"?profile=12345678", false, NULL},
+        {"?profile=1234567&x=1", true, "1234567"},
+        {"", true, ""},
+    };
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char out[8] = "stale";
+        bool ok = api_test_market_profile_parse(cases[i].query, out, sizeof(out));
+        if (ok != cases[i].ok || (ok && strcmp(out, cases[i].value))) {
+            printf("api: profile query %s... FAIL\n", cases[i].query);
+            failures++;
+        }
+    }
+    printf("api: exact bounded profile query... %s\n", failures ? "FAIL" : "OK");
+    return failures;
+}
+
 int api_route_table_focused_tests(void)
 {
     int failures = 0;
     uint8_t resp[8192];
+    failures += api_profile_query_case();
 
     failures += api_milestone_ascii_bars_case(resp, sizeof(resp));
 

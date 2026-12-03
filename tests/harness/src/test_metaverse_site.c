@@ -470,6 +470,67 @@ static int t_bounded(const char *dd)
 
 /* ══ group entry ═════════════════════════════════════════════════════ */
 
+extern size_t ms_test_simple_error(const char *, const char *, uint8_t *, size_t);
+extern void ms_test_query_kind(const char *, char *, size_t);
+
+static int t_query_keys(const char *dd)
+{
+    int failures = 0;
+    static const struct { const char *path; bool filtered; } cases[] = {
+        {"/metaverse/property?unkind=world", false},
+        {"/metaverse/property?x=kind=world", false},
+        {"/metaverse/property?kind=zcode_package", true},
+        {"/metaverse/property?a=1&kind=zcode_package", true},
+        {"/metaverse/property??kind=zcode_package", true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t len;
+        const char *r = ms_get(dd, cases[i].path, &len);
+        MS_CHECK(cases[i].path, len > 0 && strstr(r, "HTTP/1.1 200") == r &&
+                 (strstr(r, "filtered to kind") != NULL) == cases[i].filtered);
+    }
+    char path[256] = "/metaverse/property?kind=";
+    memset(path + strlen(path), 'a', 100);
+    path[sizeof("/metaverse/property?kind=") - 1 + 100] = '\0';
+    size_t len;
+    const char *r = ms_get(dd, path, &len);
+    MS_CHECK("overlong kind rejected", len > 0 && strstr(r, "HTTP/1.1 400") == r);
+    return failures;
+}
+
+static int t_world_query(void)
+{
+    int failures = 0;
+    static const struct { const char *query; const char *want; } cases[] = {
+        {"?unkind=world", ""}, {"?x=kind=world", ""},
+        {"?kind=world", "world"}, {"?a=1&kind=world", "world"},
+        {"kind=world", "world"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char out[64];
+        ms_test_query_kind(cases[i].query, out, sizeof(out));
+        MS_CHECK(cases[i].query, strcmp(out, cases[i].want) == 0);
+    }
+    return failures;
+}
+
+static int t_long_error(void)
+{
+    int failures = 0;
+    char text[8192];
+    memset(text, 'x', sizeof(text) - 1);
+    text[sizeof(text) - 1] = '\0';
+    memset(g_resp, 0xa5, MS_RESP_CAP);
+    size_t len = ms_test_simple_error(text, text, (uint8_t *)g_resp, MS_RESP_CAP);
+    bool bounded = len + 1 < MS_RESP_CAP && g_resp[len] == '\0' &&
+                   g_resp[len + 1] == 0xa5;
+    if (len < MS_RESP_CAP)
+        g_resp[len] = '\0';
+    MS_CHECK("long title and detail bounded", len > 0 && len < 2048 &&
+             bounded && strstr((const char *)g_resp, "</html>"));
+    return failures;
+}
+
 int test_metaverse_site(void)
 {
     int failures = 0;
@@ -489,6 +550,9 @@ int test_metaverse_site(void)
     failures += t_failures(dd);
     failures += t_route_boundaries(dd);
     failures += t_bounded(dd);
+    failures += t_query_keys(dd);
+    failures += t_world_query();
+    failures += t_long_error();
     test_rm_rf_recursive(dd);
 
     const char *dd2 = "./test-tmp/metaverse_site_empty";

@@ -51,16 +51,21 @@ static void ms_query_kind(const char *query, char *out, size_t outmax)
         out[0] = '\0';
     if (!query || !outmax)
         return;
-    const char *p = strstr(query, "kind=");
-    if (!p)
-        return;
-    p += 5;
-    size_t di = 0;
-    while (p[di] && p[di] != '&' && di < outmax - 1) {
-        out[di] = p[di];
-        di++;
+    const char *p = query + (query[0] == '?');
+    while (p) {
+        const char *end = strchr(p, '&');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (strncmp(p, "kind=", 5) == 0) {
+            if (len - 5 >= outmax) {
+                snprintf(out, outmax, "!"); /* unknown kind: named 400 */
+                return;
+            }
+            memcpy(out, p + 5, len - 5);
+            out[len - 5] = '\0';
+            return;
+        }
+        p = end ? end + 1 : NULL;
     }
-    out[di] = '\0';
 }
 
 /* A minimal styled error page for projection failures (the named honest
@@ -79,10 +84,25 @@ static size_t ms_simple_error(const char *status, const char *title,
         "<p><a href='/metaverse'>&larr; Metaverse</a></p>"
         "</main></body></html>",
         safe_title, safe_title, safe_detail);
-    if (n < 0)
-        n = 0;
-    return metaverse_error_response(status, body, (size_t)n, resp, max);
+    size_t len = n < 0 ? 0 : ((size_t)n >= sizeof(body)
+                               ? sizeof(body) - 1 : (size_t)n);
+    return metaverse_error_response(status, body, len, resp, max);
 }
+
+#ifdef ZCL_TESTING
+void ms_test_query_kind(const char *query, char *out, size_t cap);
+void ms_test_query_kind(const char *query, char *out, size_t cap)
+{
+    ms_query_kind(query, out, cap);
+}
+size_t ms_test_simple_error(const char *title, const char *detail,
+                            uint8_t *resp, size_t max);
+size_t ms_test_simple_error(const char *title, const char *detail,
+                            uint8_t *resp, size_t max)
+{
+    return ms_simple_error("400 Bad Request", title, detail, resp, max);
+}
+#endif
 
 /* Resolve the datadir: the explicit argument wins; NULL resolves through
  * GetDataDir(true) (the HTTPS listener carries no datadir context). */
