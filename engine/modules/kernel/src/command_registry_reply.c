@@ -331,6 +331,27 @@ static bool ordinary_self_link_valid(const struct zcl_command_spec *spec,
         supervisor_next_valid(spec, input, data) || android_job_next_valid(spec, input, data);
 }
 
+/* A peer job may only wait on the exact live handle just observed. */
+static bool fleet_job_next_valid(const struct json_value *input, const struct json_value *data)
+{
+    const struct json_value *state = json_get(data, "state");
+    const struct json_value *op = json_get(input, "operation");
+    if (!state || state->type != JSON_STR || !op || op->type != JSON_STR ||
+        strcmp(json_get_str(op), "wait") || input->num_children != 4) return false;
+    const char *s = json_get_str(state);
+    if (strcmp(s, "started") && strcmp(s, "attached") && strcmp(s, "running")) return false;
+    return source_next_text(input, "job_id", data, "job_id") &&
+           source_next_text(input, "peer", data, "peer") &&
+           source_next_text(input, "peer_binary", data, "peer_binary");
+}
+
+static bool self_link_valid(const struct zcl_command_spec *spec,
+                            const struct json_value *input, const struct json_value *data)
+{
+    if (!strcmp(spec->path, "dev.fleet.job")) return fleet_job_next_valid(input, data);
+    return ordinary_self_link_valid(spec, input, data);
+}
+
 /* Opt-in compact envelope: Z23_OUTPUT=compact leaves the envelope with its
  * identity (schema, command, ok, status, request_id), data_schema, data and a
  * `next` of {command, input} only when there is something to run next. The
@@ -364,7 +385,7 @@ static bool push_next_item_valid(const struct zcl_command_next *next,
             zcl_command_registry_input_validate(next_spec, input, why, sizeof(why));
     /* Generic self-links retain their established paging and source checks. */
     if (current_spec && !strcmp(next_spec->path, current_spec->path) &&
-        !ordinary_self_link_valid(current_spec, input, data)) return false;
+        !self_link_valid(current_spec, input, data)) return false;
     return zcl_command_registry_input_validate(next_spec, input, why,
                                                sizeof(why));
 }

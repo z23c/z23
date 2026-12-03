@@ -228,8 +228,9 @@ static bool fj_peer_followup(struct zcl_command_reply *reply, const char *op,
         peer, slot, fj_str(&reply->data, "job_id"));
     if (n > 0 && (size_t)n < sizeof input &&
         zcl_command_reply_add_next(reply, "dev.fleet.job", input, "wait for this peer job")) return true;
-    return json_push_kv_str(&reply->data, "next_unavailable",
-                            "Use peer, peer_binary and job_id to wait; the typed follow-up exceeded its limit.");
+    (void)json_push_kv_str(&reply->data, "next_unavailable",
+                           "Use peer, peer_binary and job_id to wait; the typed follow-up exceeded its limit.");
+    return true;
 }
 
 static void fj_remote(struct zcl_command_reply *reply, const char *peer,

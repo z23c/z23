@@ -273,6 +273,38 @@ static bool dj_fleet_one(const char *op, const char *response, bool want_ok)
     return ok;
 }
 
+static bool dj_fleet_followup_input(struct dj_call *c, const char *op, const char *slot)
+{
+    bool ok = json_push_kv_str(&c->input, "operation", op) &&
+        json_push_kv_str(&c->input, "peer", "r2") && json_push_kv_str(&c->input, "peer_binary", slot);
+    if (!strcmp(op, "start"))
+        return ok && json_push_kv_str(&c->input, "cwd", "/work/tree") &&
+            json_push_kv_str(&c->input, "expected_head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") &&
+            json_push_kv_str(&c->input, "task", "build");
+    return ok && json_push_kv_str(&c->input, "job_id", "job1") && json_push_kv_int(&c->input, "timeout_s", 1);
+}
+
+static bool dj_fleet_followup_next(const struct dj_call *c, const char *slot)
+{
+    struct json_value next = {0};
+    bool ok = !strcmp(c->reply.next[0].command, "dev.fleet.job") &&
+        json_read(&next, c->reply.next[0].input_json, strlen(c->reply.next[0].input_json)) &&
+        !strcmp(json_get_str(json_get(&next, "operation")), "wait") &&
+        !strcmp(json_get_str(json_get(&next, "peer")), "r2") &&
+        !strcmp(json_get_str(json_get(&next, "peer_binary")), slot) &&
+        !strcmp(json_get_str(json_get(&next, "job_id")), "job1");
+    json_free(&next); return ok;
+}
+
+static bool dj_fleet_followup_data(const struct dj_call *c, const char *slot,
+                                   bool expect_next, bool oversized)
+{
+    return dj_ok(c) && dj_fleet_calls == 1 && !json_get(&c->reply.data, "next") &&
+        !strcmp(dj_str(c, "peer"), "r2") && !strcmp(dj_str(c, "peer_binary"), slot) &&
+        !strcmp(dj_str(c, "job_id"), "job1") && c->reply.next_count == (expect_next ? 1u : 0u) &&
+        (json_get(&c->reply.data, "next_unavailable") != NULL) == oversized;
+}
+
 static bool dj_fleet_followup_case(const char *op, const char *state, const char *slot,
                                    bool expect_next, bool oversized)
 {
@@ -282,29 +314,11 @@ static bool dj_fleet_followup_case(const char *op, const char *state, const char
         "\"data\":{\"state\":\"%s\",\"job_id\":\"job1\",\"preflight_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
         "\"next\":\"z23-dev dev loop job wait --job_id=<job_id>\"}}", state);
     struct dj_call c; dj_begin(&c);
-    bool ok = json_push_kv_str(&c.input, "operation", op) &&
-        json_push_kv_str(&c.input, "peer", "r2") && json_push_kv_str(&c.input, "peer_binary", slot);
-    if (!strcmp(op, "start"))
-        ok = ok && json_push_kv_str(&c.input, "cwd", "/work/tree") &&
-             json_push_kv_str(&c.input, "expected_head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") &&
-             json_push_kv_str(&c.input, "task", "build");
-    else ok = ok && json_push_kv_str(&c.input, "job_id", "job1") && json_push_kv_int(&c.input, "timeout_s", 1);
+    bool ok = dj_fleet_followup_input(&c, op, slot);
     dj_fleet_response = response; dj_fleet_calls = 0;
     if (ok) zcl_native_handle_dev_fleet_job(&c.request, &c.reply);
-    ok = ok && dj_ok(&c) && dj_fleet_calls == 1 && !json_get(&c.reply.data, "next") &&
-         !strcmp(dj_str(&c, "peer"), "r2") && !strcmp(dj_str(&c, "peer_binary"), slot) &&
-         !strcmp(dj_str(&c, "job_id"), "job1") && c.reply.next_count == (expect_next ? 1u : 0u);
-    if (expect_next) {
-        struct json_value next = {0};
-        ok = ok && !strcmp(c.reply.next[0].command, "dev.fleet.job") &&
-             json_read(&next, c.reply.next[0].input_json, strlen(c.reply.next[0].input_json)) &&
-             !strcmp(json_get_str(json_get(&next, "operation")), "wait") &&
-             !strcmp(json_get_str(json_get(&next, "peer")), "r2") &&
-             !strcmp(json_get_str(json_get(&next, "peer_binary")), slot) &&
-             !strcmp(json_get_str(json_get(&next, "job_id")), "job1");
-        json_free(&next);
-    }
-    ok = ok && (json_get(&c.reply.data, "next_unavailable") != NULL) == oversized;
+    ok = ok && dj_fleet_followup_data(&c, slot, expect_next, oversized);
+    if (ok && expect_next) ok = dj_fleet_followup_next(&c, slot);
     dj_end(&c); return ok;
 }
 
@@ -326,6 +340,109 @@ static int dj_fleet_followup_cases(void)
     if (!dj_fleet_followup_case("start", "started", slot, false, true)) ++failures;
     zcl_fleet_job_set_test_transport(NULL);
     printf("dev.fleet.job: peer follow-up %s\n", failures ? "FAIL" : "PASS");
+    return failures;
+}
+
+static int dj_followup_mutation;
+static void dj_followup_handler(const struct zcl_command_request *request, struct zcl_command_reply *reply)
+{
+    zcl_native_handle_dev_fleet_job(request, reply);
+    if (!dj_followup_mutation || reply->status != ZCL_COMMAND_STATUS_PASSED) return;
+    static const char *const bad[] = {
+        "",
+        "{\"operation\":\"wait\",\"peer\":\"r2\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"other\"}",
+        "{\"operation\":\"wait\",\"peer\":\"other\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\"}",
+        "{\"operation\":\"wait\",\"peer\":\"r2\",\"peer_binary\":\"/other/z23-dev\",\"job_id\":\"job1\"}",
+        "{\"operation\":\"start\",\"peer\":\"r2\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\"}",
+        "{\"operation\":\"wait\",\"peer\":\"r2\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\",\"cursor\":\"1\"}",
+        "{\"operation\":\"wait\",\"peer\":\"r2\",\"peer_binary\":\"/opt/z23-dev\",\"job_id\":\"job1\"}"
+    };
+    reply->next_count = 0;
+    (void)zcl_command_reply_add_next(reply, "dev.fleet.job", bad[dj_followup_mutation], "test");
+}
+
+static bool dj_followup_wire_valid(const struct json_value *result, enum zcl_command_exit code,
+                                   int mutation, bool terminal)
+{
+    if (mutation) return code == ZCL_COMMAND_EXIT_INTERNAL &&
+        !strcmp(json_get_str(json_get(json_get(result, "error"), "code")), "RESPONSE_NEXT_UNVALIDATABLE");
+    return code == ZCL_COMMAND_EXIT_OK &&
+        !strcmp(json_get_str(json_get(json_get(result, "data"), "job_id")), "job1") &&
+        json_size(json_get(result, "next")) == (terminal ? 0u : 1u);
+}
+
+static bool dj_followup_start_wire_valid(const struct json_value *result, const char *slot, bool oversized)
+{
+    const struct json_value *data = json_get(result, "data");
+    return !strcmp(json_get_str(json_get(data, "job_id")), "job1") &&
+        !strcmp(json_get_str(json_get(data, "peer_binary")), slot) &&
+        json_size(json_get(result, "next")) == (oversized ? 0u : 1u) &&
+        (json_get(data, "next_unavailable") != NULL) == oversized;
+}
+
+static bool dj_followup_serialized(int mutation, bool terminal)
+{
+    const struct zcl_command_spec *base = zcl_command_registry_find(zcl_command_catalog(), "dev.fleet.job", NULL);
+    if (!base) return false;
+    struct zcl_command_spec spec = *base;
+    spec.availability = ZCL_COMMAND_READY; spec.handler = dj_followup_handler;
+    struct zcl_command_registry registry = {.commands = &spec, .count = 1};
+    struct zcl_command_context context = {.registry = &registry, .operator_lane = "dev",
+        .granted_capabilities = ~(uint64_t)0, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
+    struct json_value input = {0}, result = {0}; json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "operation", "wait") && json_push_kv_str(&input, "peer", "r2") &&
+        json_push_kv_str(&input, "peer_binary", "/opt/z23-dev") && json_push_kv_str(&input, "job_id", "job1") &&
+        json_push_kv_int(&input, "timeout_s", 1);
+    static const char running[] = "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\",\"ok\":true,\"data\":{\"state\":\"running\",\"job_id\":\"job1\"}}";
+    static const char done[] = "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\",\"ok\":true,\"data\":{\"state\":\"passed\",\"job_id\":\"job1\"}}";
+    dj_fleet_response = terminal ? done : running; dj_followup_mutation = mutation;
+    char wire[8192]; enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_OK;
+    size_t n = ok ? zcl_command_registry_execute_json(&registry, &spec, &context, &input, false,
+        spec.path, "normal", 0, 0, NULL, wire, sizeof wire, &exit_code) : 0;
+    ok = n && json_read(&result, wire, n);
+    ok = ok && dj_followup_wire_valid(&result, exit_code, mutation, terminal);
+    json_free(&result); json_free(&input); dj_followup_mutation = 0;
+    return ok;
+}
+
+static bool dj_followup_serialized_start(bool oversized)
+{
+    const struct zcl_command_spec *base = zcl_command_registry_find(zcl_command_catalog(), "dev.fleet.job", NULL);
+    if (!base) return false;
+    struct zcl_command_spec spec = *base;
+    spec.availability = ZCL_COMMAND_READY; spec.handler = dj_followup_handler;
+    struct zcl_command_registry registry = {.commands = &spec, .count = 1};
+    struct zcl_command_context context = {.registry = &registry, .operator_lane = "dev",
+        .granted_capabilities = ~(uint64_t)0, .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
+    char slot[1024] = "/opt/z23-dev";
+    if (oversized) {
+        size_t at = 0;
+        for (unsigned i = 0; i < 4; ++i) { slot[at++] = '/'; memset(slot + at, 'x', 240); at += 240; }
+        memcpy(slot + at, "/z23-dev", sizeof "/z23-dev");
+    }
+    struct json_value input = {0}, result = {0}; json_set_object(&input);
+    bool ok = json_push_kv_str(&input, "operation", "start") && json_push_kv_str(&input, "peer", "r2") &&
+        json_push_kv_str(&input, "peer_binary", slot) && json_push_kv_str(&input, "cwd", "/work/tree") &&
+        json_push_kv_str(&input, "expected_head", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") &&
+        json_push_kv_str(&input, "task", "lint");
+    dj_fleet_response = "{\"schema\":\"zcl.result.v1\",\"command\":\"dev.fleet.job\",\"ok\":true,\"data\":{\"state\":\"started\",\"job_id\":\"job1\",\"preflight_head\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}";
+    char wire[8192]; enum zcl_command_exit exit_code = ZCL_COMMAND_EXIT_OK;
+    size_t n = ok ? zcl_command_registry_execute_json(&registry, &spec, &context, &input, false,
+        spec.path, "normal", 0, 0, NULL, wire, sizeof wire, &exit_code) : 0;
+    ok = n && json_read(&result, wire, n) && exit_code == ZCL_COMMAND_EXIT_OK;
+    ok = ok && dj_followup_start_wire_valid(&result, slot, oversized);
+    json_free(&result); json_free(&input); return ok;
+}
+
+static int dj_followup_serialization_cases(void)
+{
+    int failures = 0; zcl_fleet_job_set_test_transport(dj_fleet_transport);
+    if (!dj_followup_serialized(0, false) || !dj_followup_serialized(0, true)) ++failures;
+    if (!dj_followup_serialized_start(false) || !dj_followup_serialized_start(true)) ++failures;
+    for (int i = 1; i <= 5; ++i) if (!dj_followup_serialized(i, false)) ++failures;
+    if (!dj_followup_serialized(6, true)) ++failures;
+    zcl_fleet_job_set_test_transport(NULL);
+    printf("dev.fleet.job: serialized next %s\n", failures ? "FAIL" : "PASS");
     return failures;
 }
 
@@ -1238,6 +1355,7 @@ int test_dev_job(void)
     failures += dj_test_unknown_liveness(&hooks);
     failures += dj_fleet_peer_cases();
     failures += dj_fleet_followup_cases();
+    failures += dj_followup_serialization_cases();
     failures += dj_fleet_registry_rejects_argv();
     failures += dj_fleet_refusal_cases();
     failures += dj_fleet_source_refusals();
