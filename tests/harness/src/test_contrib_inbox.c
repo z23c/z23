@@ -10,7 +10,8 @@
  * host, and any maintainer agent on any host, lead included); a contributor
  * post is answered; requests are classified and updates ignored; a
  * question is answered once; an answer with an IPv4, or an unknown 64-hex, is
- * refused; a known 64-hex passes; an ESCALATE reply is queued; a repeat pass
+ * refused; a known 64-hex passes; an ESCALATE reply is queued as printable
+ * ledger text; a repeat pass
  * posts nothing new; the daily cap stops model calls; four posts per pass at
  * most; a held run lock exits quietly; an unreadable or malformed fixture fails
  * closed. Repairs: a ledger that cannot be written posts nothing and fails the
@@ -684,6 +685,36 @@ static int case_escalate_reply(void)
     CI_CHECK("the escalation reason is queued",
              ci_file_has(ci_path(&e, esc, sizeof(esc), "escalate.tsv"),
                          "policy decision for the lead"));
+    CI_CHECK("nothing is publicly posted", !ci_has_events(&e, "ANSWERED") && !ci_has_events(&e, "DRY post"));
+    return failures;
+}
+
+/* A model-written reason is untrusted text in two local ledgers: its control
+ * bytes must add no column to the escalate row and no line to the log. */
+static int case_escalate_reason_printable(void)
+{
+    struct ci_env e;
+    char k[65], raw[900], line[200];
+    int failures = 0;
+    ci_hex64(k, '5');
+    CI_CHECK("a policy question is staged",
+             ci_setup_list_one(&e, "escctrl", k, CI_OUTSIDE, "outsider",
+                               "question", "should the fee change"));
+    CI_CHECK("the model's reason carries a tab and a carriage return",
+             ci_model_reply(&e, "ESCALATE: reason\\tFORGED-COLUMN\\rFORGED-LINE"));
+    CI_CHECK("the pass exits 0", ci_pass(&e) == 0);
+    (void)snprintf(raw, sizeof(raw), "%s/units/%s/eu/reply.txt", e.state, k);
+    CI_CHECK("the control bytes reached the tool", ci_file_has(raw, "reason\tFORGED-COLUMN\rFORGED-LINE"));
+    CI_CHECK("the escalate row keeps its three columns",
+             ci_count(ci_path(&e, raw, sizeof(raw), "escalate.tsv"), "\t") == 2);
+    CI_CHECK("no carriage return reaches the ledger", !ci_state_has(&e, "escalate.tsv", "\r"));
+    CI_CHECK("the reason is kept in plain bytes",
+             ci_state_has(&e, "escalate.tsv", "reason FORGED-COLUMN FORGED-LINE"));
+    (void)snprintf(line, sizeof(line), "ESCALATE %s: reason FORGED-COLUMN FORGED-LINE", k);
+    CI_CHECK("the log keeps the reason on its own escalate line", ci_has_events(&e, line));
+    CI_CHECK("the log gains no column and no carriage return",
+             ci_count(ci_path(&e, raw, sizeof(raw), "events.log"), "\t") == 0 &&
+             !ci_has_events(&e, "\r"));
     CI_CHECK("nothing is publicly posted", !ci_has_events(&e, "ANSWERED") && !ci_has_events(&e, "DRY post"));
     return failures;
 }
@@ -1831,6 +1862,7 @@ int test_contrib_inbox(void)
     failures += case_unknown_hex_refused();
     failures += case_known_hex_allowed();
     failures += case_escalate_reply();
+    failures += case_escalate_reason_printable();
     failures += case_repeat_quiet();
     failures += case_daily_cap();
     failures += case_daily_counter_numeric();

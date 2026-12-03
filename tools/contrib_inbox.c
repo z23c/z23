@@ -180,8 +180,7 @@ struct ci {
 
 static const char *O(const struct ci *t, enum ci_opt o) { return t->opt[o]; }
 
-__attribute__((format(printf, 3, 4))) static bool
-ci_fmt(char *out, size_t cap, const char *f, ...)
+__attribute__((format(printf, 3, 4))) static bool ci_fmt(char *out, size_t cap, const char *f, ...)
 {
     va_list ap;
     va_start(ap, f);
@@ -208,8 +207,7 @@ static bool ci_stamp(char *out, size_t cap)
     return strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tm) > 0;
 }
 
-static bool ci_write(const char *path, const char *data, size_t len,
-                     const char *mode)
+static bool ci_write(const char *path, const char *data, size_t len, const char *mode)
 {
     FILE *f = fopen(path, mode);
     if (!f)
@@ -248,8 +246,7 @@ static bool ci_mkdirs(const char *path)
     if (!ci_fmt(tmp, sizeof(tmp), "%s", path))
         return false;
     for (char *p = tmp + 1; *p; p++) {
-        if (*p != '/')
-            continue;
+        if (*p != '/') continue;
         *p = '\0';
         if (!ci_mkdir(tmp))
             return false;
@@ -416,8 +413,7 @@ static bool ci_ours(const char *host, const char *agent)
 {
     if (ci_in(host, k_maint_hosts, sizeof(k_maint_hosts) / sizeof(*k_maint_hosts)))
         return true;
-    if (agent && strncmp(agent, "maintainer-", 11) == 0)
-        return true;
+    if (agent && strncmp(agent, "maintainer-", 11) == 0) return true;
     return ci_in(agent, k_own_agents, sizeof(k_own_agents) / sizeof(*k_own_agents));
 }
 
@@ -537,8 +533,7 @@ static bool is_dir_path(const char *path)
 }
 
 /* One absolute git path (--git-dir, --git-common-dir) of the repo at dir. */
-static bool ci_git_path(struct ci *t, const char *dir, const char *what,
-                        char *out, size_t cap)
+static bool ci_git_path(struct ci *t, const char *dir, const char *what, char *out, size_t cap)
 {
     const char *const argv[] = { O(t, CI_O_GIT), "-C", dir, "rev-parse",
                                  "--path-format=absolute", what, NULL };
@@ -700,8 +695,7 @@ static bool ci_unsafe(const char *ans, size_t len, const char *ctx)
 
 /* The first line that begins with prefix: its text after the prefix, and the
  * end of that line. False when no line begins with prefix. */
-static bool ci_first_line(const char *s, const char *end, const char *prefix,
-                          const char **rest, const char **le)
+static bool ci_first_line(const char *s, const char *end, const char *prefix, const char **rest, const char **le)
 {
     const size_t pl = strlen(prefix);
     for (const char *p = s; p < end;) {
@@ -719,8 +713,7 @@ static bool ci_first_line(const char *s, const char *end, const char *prefix,
 
 /* The last non-empty line of s..end, trailing blanks trimmed. False when the
  * reply is blank. */
-static bool ci_last_line(const char *s, const char *end, const char **ls,
-                         const char **le)
+static bool ci_last_line(const char *s, const char *end, const char **ls, const char **le)
 {
     while (end > s && isspace((unsigned char)end[-1]))
         end--;
@@ -737,8 +730,7 @@ static bool ci_last_line(const char *s, const char *end, const char **ls,
 /* The text after prefix on the reply's LAST non-empty line, when that line
  * begins with prefix: the model must END with its decision, so nothing the
  * model wrote after the marker can be taken for the answer. */
-static bool ci_marker(const char *s, size_t len, const char *prefix,
-                      const char **rest, size_t *rlen)
+static bool ci_marker(const char *s, size_t len, const char *prefix, const char **rest, size_t *rlen)
 {
     const char *ls = NULL, *le = NULL;
     const size_t pl = strlen(prefix);
@@ -842,11 +834,19 @@ static void ci_escalate_row(struct ci *t, const char *id, const char *why)
 }
 
 /* Unanswered or unclassified posts go to the existing local lead ledger.
- * No public placeholder claims that the lead has seen or will answer it. */
+ * No public placeholder claims that the lead has seen or will answer it.
+ * A reason may be model-written: its control bytes become spaces, so it adds
+ * no column to the ledger row and overwrites no logged line. */
 static void ci_ack(struct ci *t, const char *id, const char *why)
 {
-    ci_escalate_row(t, id, why);
-    ci_say(t, "ESCALATE %s: %s", id, why);
+    char clean[256];
+    size_t n = strlen(why);
+    if (n >= sizeof clean) n = sizeof clean - 1;
+    for (size_t i = 0; i < n; i++)
+        clean[i] = (unsigned char)why[i] < 0x20 || why[i] == 0x7f ? ' ' : why[i];
+    clean[n] = '\0';
+    ci_escalate_row(t, id, clean);
+    ci_say(t, "ESCALATE %s: %s", id, clean);
 }
 
 static void ci_publish(struct ci *t, const char *id, const char *reply, size_t rlen)
@@ -897,8 +897,7 @@ static void ci_publish(struct ci *t, const char *id, const char *reply, size_t r
 /* ── the thread and the unit ─────────────────────────────────────────── */
 
 /* Every post in the list, one line each, into t->ctx (NUL-terminated). */
-static bool ci_thread(struct ci *t, const struct json_value *const posts[], size_t n,
-                      size_t *len)
+static bool ci_thread(struct ci *t, const struct json_value *const posts[], size_t n, size_t *len)
 {
     size_t used = 0;
     t->ctx[0] = '\0';
@@ -918,8 +917,7 @@ static bool ci_thread(struct ci *t, const struct json_value *const posts[], size
 }
 
 static bool ci_write_task(const struct ci *t, const char *unit, const char *id,
-                          const char *kind, const char *agent, const char *text,
-                          size_t ctx_len)
+                          const char *kind, const char *agent, const char *text, size_t ctx_len)
 {
     char task[CI_PATH], post[CI_PATH];
     if (!ci_fmt(task, sizeof(task), "%s/task.txt", unit) ||
@@ -945,8 +943,7 @@ static bool ci_write_task(const struct ci *t, const char *unit, const char *id,
 /* The one read-only dispatch: env drops the Claude Code markers, the Haiku
  * one-shot flock is held for the whole run, and the child's output goes to
  * unit/engine.log. Returns the engine's status, or -1 when it cannot start. */
-static int ci_dispatch(struct ci *t, const char *unit, const char *eu,
-                       const char *task)
+static int ci_dispatch(struct ci *t, const char *unit, const char *eu, const char *task)
 {
     char log[CI_PATH];
     const struct ci_process_engine engine = {
@@ -960,8 +957,7 @@ static int ci_dispatch(struct ci *t, const char *unit, const char *eu,
     return rc;
 }
 
-static bool ci_unit_dirs(const struct ci *t, const char *id, char *unit,
-                         size_t ucap, char *eu, size_t ecap)
+static bool ci_unit_dirs(const struct ci *t, const char *id, char *unit, size_t ucap, char *eu, size_t ecap)
 {
     return ci_fmt(unit, ucap, "%s/%s", t->units, id) &&
            ci_fmt(eu, ecap, "%s/eu", unit) && ci_mkdir(unit) && ci_mkdir(eu);
@@ -1175,8 +1171,7 @@ static bool ci_cursor_last(const struct json_value *posts,
 }
 
 /* A continuation must be the last returned post and move strictly backward. */
-static bool ci_page_cursor(const struct json_value *root, const struct ci_cursor *prior,
-                           struct ci_cursor *next, bool *more)
+static bool ci_page_cursor(const struct json_value *root, const struct ci_cursor *prior, struct ci_cursor *next, bool *more)
 {
     const struct json_value *data = json_get(root, "data");
     const struct json_value *posts = ci_posts_of(root);
@@ -1228,8 +1223,7 @@ static void ci_fetch_error(const char *raw, int rc)
     json_free(&root);
 }
 
-static bool ci_fetch_live(struct ci *t, const struct ci_cursor *cursor, size_t limit,
-                          size_t *len)
+static bool ci_fetch_live(struct ci *t, const struct ci_cursor *cursor, size_t limit, size_t *len)
 {
     char time[64], id[80], count[32];
     if (!ci_fmt(count, sizeof count, "--limit=%zu", limit)) return false;
@@ -1249,8 +1243,7 @@ static bool ci_fetch_live(struct ci *t, const struct ci_cursor *cursor, size_t l
     return true;
 }
 
-static int ci_fetch_page(struct ci *t, size_t page, const struct ci_cursor *cursor,
-                         size_t limit, struct json_value *root)
+static int ci_fetch_page(struct ci *t, size_t page, const struct ci_cursor *cursor, size_t limit, struct json_value *root)
 {
     size_t len = 0;
     bool fetched = O(t, CI_O_FIXTURE_LIST)[0]
@@ -1503,16 +1496,13 @@ int main(int argc, char **argv)
         return 1;
     }
     const int lock = ci_lock_file(t.run_lock);
-    if (lock == -2)
-        return 0;
+    if (lock == -2) return 0;
     if (lock < 0) {
         fprintf(stderr, "contrib-inbox: cannot take %s\n", O(&t, CI_O_STATE));
         return 1;
     }
     const int rc = O(&t, CI_O_TELEGRAM_GROUP)[0] ? ci_telegram_pass(&t) : ci_pass(&t);
     (void)close(lock);
-    free(t.buf);
-    free(t.list);
-    free(t.ctx);
+    free(t.buf); free(t.list); free(t.ctx);
     return rc;
 }

@@ -81,6 +81,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -192,8 +193,7 @@ static int compiler_log_read(const char *path, char log[COMPILER_LOG_MAX + 1])
 }
 
 static const char *compiler_results_reason(unsigned positive, unsigned negative,
-                                           const char *positive_log,
-                                           const char *negative_log)
+                                           const char *positive_log, const char *negative_log)
 {
     if (positive != 0) return "positive compile failed";
     if (negative == 0) return "missing-header compile unexpectedly succeeded";
@@ -218,10 +218,8 @@ static int compiler_status_parse(const char *text, unsigned *status)
     return 1;
 }
 
-static int cmd_check_compiler_results(const char *positive_text,
-                                      const char *negative_text,
-                                      const char *positive_log,
-                                      const char *negative_log)
+static int cmd_check_compiler_results(const char *positive_text, const char *negative_text,
+                                      const char *positive_log, const char *negative_log)
 {
     unsigned positive, negative;
     if (!compiler_status_parse(positive_text, &positive) ||
@@ -273,8 +271,7 @@ static int join_path(char out[PATH_BUF_MAX], const char *dir, const char *rel)
     return (n > 0 && (size_t)n < PATH_BUF_MAX) ? 0 : -1;
 }
 
-static int hash_all_archives(const char *tor_dir,
-                              char out[ARCHIVE_COUNT][ZSHA256_HEX_LEN],
+static int hash_all_archives(const char *tor_dir, char out[ARCHIVE_COUNT][ZSHA256_HEX_LEN],
                               int *failing_index)
 {
     for (int i = 0; i < ARCHIVE_COUNT; i++) {
@@ -293,8 +290,7 @@ static int hash_all_archives(const char *tor_dir,
 
 /* ---- write ---------------------------------------------------------- */
 
-static int validate_write_inputs(const char *tor_commit, const char *compiler_id,
-                                 const char *configure_args_sha256)
+static int validate_write_inputs(const char *tor_commit, const char *compiler_id, const char *configure_args_sha256)
 {
     if (!is_hex_string(tor_commit, TOR_COMMIT_HEX_LEN)) {
         fprintf(stderr, "tor-provenance: write: tor_commit must be exactly %d lowercase hex chars\n",
@@ -399,8 +395,7 @@ static int archive_carries_source_patch(const char *tor_dir)
 }
 
 static int validate_manifest_build(const char *tor_dir, const char *tor_commit,
-                                   const char *compiler_id,
-                                   const char *configure_args_sha256,
+                                   const char *compiler_id, const char *configure_args_sha256,
                                    int attest_configuration)
 {
     if (attest_configuration && !tor_build_path_configured(tor_dir)) {
@@ -428,8 +423,7 @@ static int validate_manifest_build(const char *tor_dir, const char *tor_commit,
 }
 
 static int write_manifest(const char *tor_dir, const char *tor_commit,
-                          const char *compiler_id, const char *configure_args_sha256,
-                          int attest_configuration)
+                          const char *compiler_id, const char *configure_args_sha256, int attest_configuration)
 {
     if (validate_manifest_build(tor_dir, tor_commit, compiler_id,
                                 configure_args_sha256, attest_configuration))
@@ -505,8 +499,7 @@ static int write_manifest(const char *tor_dir, const char *tor_commit,
     return 0;
 }
 
-static int cmd_write(const char *tor_dir, const char *tor_commit,
-                      const char *compiler_id, const char *configure_args_sha256)
+static int cmd_write(const char *tor_dir, const char *tor_commit, const char *compiler_id, const char *configure_args_sha256)
 {
     return write_manifest(tor_dir, tor_commit, compiler_id,
                           configure_args_sha256, 1);
@@ -544,8 +537,7 @@ static void parse_archive_hashes(provenance_t *pv, const char *val)
     }
 }
 
-static void parse_manifest_field(provenance_t *pv, const char *key,
-                                 const char *val)
+static void parse_manifest_field(provenance_t *pv, const char *key, const char *val)
 {
     if (strcmp(key, "fatal_handler_policy") == 0) {
         parse_fatal_policy(pv, val);
@@ -591,10 +583,9 @@ static int parse_manifest(const char *manifest_path, provenance_t *pv)
     return 0;
 }
 
-/* Each check_*_field helper prints its own "tor-provenance: <field> ok|
- * MISMATCH ..." line(s) and returns 1 when the field checked out, 0 on any
- * mismatch -- split out of cmd_check() so that function's own branch count
- * does not grow every time a field gains one more diagnostic case. */
+/* Each check_*_field helper prints its own "tor-provenance: <field> ok|MISMATCH ..." line(s)
+ * and returns 1 when the field checked out, 0 on mismatch -- split out of cmd_check() so that
+ * function's own branch count does not grow every time a field gains one more diagnostic case. */
 
 static int check_archive_sha256_field(const char *tor_dir, const provenance_t *pv)
 {
@@ -653,21 +644,17 @@ static int check_compiler_id_field(const provenance_t *pv, const char *want_comp
     }
     printf("tor-provenance: compiler_id MISMATCH recorded=%s actual=%s\n",
            pv->compiler_id, want_compiler_id);
-    /* "sha256:" prefixes every bytes-based identity this program writes
-     * today (build-epoch-key.sh's compiler-bytes-id mode). A manifest
-     * without it predates that scheme -- point the reader at the one-time
-     * in-place fix instead of leaving them to guess why an
-     * apparently-correct compiler still MISMATCHes. */
+    /* "sha256:" prefixes every bytes-based identity this program writes (build-epoch-key.sh's
+     * compiler-bytes-id mode); a manifest without it predates that scheme: name the in-place fix. */
     if (strncmp(pv->compiler_id, "sha256:", 7) != 0) {
         printf("tor-provenance: compiler_id MISMATCH manifest predates bytes-based compiler identity: run make tor-full (or `z23-tor-provenance rewrite-compiler-id <tor-dir> <new-compiler-id>` to update in place without rebuilding)\n");
     }
     return 0;
 }
 
-/* True when none of the four archives exist (a stub build: Tor was never
- * compiled here, so there is nothing to attest) -- as opposed to "the real
- * producer ran and left no manifest" (a MISMATCH some caller must rebuild).
- * Both look identical to parse_manifest(), so this must run first. */
+/* True when none of the four archives exist (a stub build: Tor was never compiled here, so
+ * there is nothing to attest) -- as opposed to "the real producer ran and left no manifest" (a
+ * MISMATCH some caller must rebuild). Both look identical to parse_manifest(), so this runs first. */
 static int no_archives_present(const char *tor_dir)
 {
     for (int i = 0; i < ARCHIVE_COUNT; i++) {
@@ -715,7 +702,6 @@ static int cmd_check(const char *tor_dir, const char *want_tor_commit, const cha
         printf("tor-provenance: source_patch MISMATCH missing or not " SOURCE_PATCH_POLICY "; rebuild with make tor-full\n");
         all_ok = 0;
     }
-
 
     /* archive_sha256 is always checked — it is the whole point. */
     if (!check_archive_sha256_field(tor_dir, &pv)) all_ok = 0;
@@ -826,13 +812,12 @@ static int cmd_check_legacy_rebuild(const char *dir, const char *pin,
 
 /* ---- rewrite-compiler-id -------------------------------------------
  * Migration for a manifest written under an older compiler-identity scheme
- * (or a manifest whose ambient recording drifted, e.g. the CPATH/PATH-bound
+ * (or one whose ambient recording drifted, e.g. the CPATH/PATH-bound
  * `compiler-id` this file used before compiler-bytes-id existed): update
- * ONLY the compiler_id field, in place, from the archives that are already
- * on disk. Refuses (leaves the manifest untouched) unless every recorded
- * archive_sha256 still matches the archive bytes on disk -- if it does not,
- * the archives themselves are suspect and no compiler-identity fix belongs
- * here; the caller needs a real rebuild (`make tor-full`), not a relabel.
+ * ONLY the compiler_id field, in place, from the archives already on disk.
+ * Refuses (manifest untouched) unless every recorded archive_sha256 still
+ * matches the bytes on disk: suspect archives need a real rebuild
+ * (`make tor-full`), not a relabel.
  */
 static int cmd_rewrite_compiler_id(const char *tor_dir, const char *new_compiler_id)
 {
@@ -859,7 +844,6 @@ static int cmd_rewrite_compiler_id(const char *tor_dir, const char *new_compiler
     }
     if (pv.build_path_policy_ok != 1) return 1; /* Never relabel unmapped archives. */
     if (!pv.has_tor_commit || !pv.has_configure_args_sha256 || !pv.has_archive_sha256) {
-
         fprintf(stderr, "tor-provenance: rewrite-compiler-id: manifest is incomplete; run 'make tor-full' to write a fresh one\n");
         return 1;
     }
@@ -880,9 +864,8 @@ static int cmd_rewrite_compiler_id(const char *tor_dir, const char *new_compiler
         }
     }
 
-    /* Existing policies and every archive byte were verified above.
-     * Preserve that attestation without requiring copied build headers.
-     * This path cannot mint the policy on an old or unsupported manifest. */
+    /* Policies and every archive byte were verified above: preserve that
+     * attestation without copied build headers; this path never mints it. */
     if (write_manifest(tor_dir, pv.tor_commit, new_compiler_id,
                         pv.configure_args_sha256, 0) != 0)
         return 1;
@@ -924,8 +907,7 @@ static int selftest_compiler_statuses(const char *positive, const char *negative
     return 0;
 }
 
-static int selftest_compiler_logs(const char *positive, const char *negative,
-                                 const char *directory)
+static int selftest_compiler_logs(const char *positive, const char *negative, const char *directory)
 {
     if (compiler_results_reason(0, 1, directory, negative) == NULL ||
         compiler_results_reason(0, 1, positive, directory) == NULL) return 1;
@@ -961,8 +943,7 @@ static int selftest_compiler_results(const char *base)
 
 static int mkdir_p_fixed(const char *path)
 {
-    /* Fixed, known-shape fixture directories only — no generic recursive
-     * mkdir -p needed. Caller passes exact paths one level at a time. */
+    /* Fixed, known-shape fixture directories only: the caller passes exact paths one level at a time, so no recursive mkdir -p. */
 #if defined(_WIN32)
     if (_mkdir(path) != 0 && errno != EEXIST) return -1;
 #else
@@ -973,8 +954,7 @@ static int mkdir_p_fixed(const char *path)
 
 static int selftest_rmdir_tree(const char *base)
 {
-    /* The fixture's shape is exactly known (we built it), so we can tear it
-     * down without a generic recursive-delete routine or malloc. */
+    /* The fixture's shape is exactly known (we built it), so teardown needs no generic recursive delete or malloc. */
     char path[PATH_BUF_MAX];
     for (int i = 0; i < ARCHIVE_COUNT; i++) {
         join_path(path, base, ARCHIVE_RELPATHS[i]);
@@ -983,6 +963,8 @@ static int selftest_rmdir_tree(const char *base)
     join_path(path, base, "orconfig.h");
     unlink(path);
     join_path(path, base, TOR_PROVENANCE_NAME);
+    unlink(path);
+    join_path(path, base, "Makefile"); /* written by tor_build_path_fixture */
     unlink(path);
     char sub[PATH_BUF_MAX];
     if (join_path(sub, base, "src/ext/ed25519/donna") == 0) rmdir(sub);
@@ -1015,10 +997,6 @@ static int quiet_check(const char *tor_dir, const char *want_commit, const char 
 
 static int selftest_create_directories(const char *base)
 {
-    if (mkdir_p_fixed(base) != 0) {
-        fprintf(stderr, "tor-provenance: selftest: could not create fixture dir %s: %s\n", base, strerror(errno));
-        return 1;
-    }
     static const char *const directories[] = {
         "src", "src/ext", "src/ext/ed25519", "src/ext/ed25519/donna",
         "src/ext/ed25519/ref10", "src/ext/keccak-tiny"
@@ -1093,8 +1071,7 @@ static int selftest_prepare(const char *base)
 
 /* Old and wrong policy manifests must fail both readiness and identity-only
  * migration, and migration must leave every manifest byte unchanged. */
-static int selftest_legacy_mutations(const char *base, const char *path,
-                                    const char *legacy, const provenance_t *pv)
+static int selftest_legacy_mutations(const char *base, const char *path, const char *legacy, const provenance_t *pv)
 {
     static const char *const additions[] = {
         "unknown=value\n", "tor_commit=duplicate\n",
@@ -1126,9 +1103,7 @@ static int selftest_legacy_integrity(const char *base, const provenance_t *pv)
     if (fd < 0) return 1;
     if (read(fd, &first, 1) != 1) { close(fd); return 1; }
     char altered = first ^ 1;
-    if (lseek(fd, 0, SEEK_SET) != 0 || write(fd, &altered, 1) != 1) {
-        close(fd); return 1;
-    }
+    if (lseek(fd, 0, SEEK_SET) != 0 || write(fd, &altered, 1) != 1) { close(fd); return 1; }
     int refused = cmd_check_legacy_rebuild(base, pv->tor_commit, pv->compiler_id);
     int restored = lseek(fd, 0, SEEK_SET) == 0 && write(fd, &first, 1) == 1;
     close(fd);
@@ -1146,8 +1121,7 @@ static int selftest_read_manifest(const char *path, char *text, size_t cap)
     return bad;
 }
 
-static int selftest_binary_legacy(const char *base, const char *path,
-                                 const char *legacy, const provenance_t *pv)
+static int selftest_binary_legacy(const char *base, const char *path, const char *legacy, const provenance_t *pv)
 {
     const char *end = strchr(legacy, '\n');
     if (!end) return 1;
@@ -1168,9 +1142,8 @@ static int selftest_binary_legacy(const char *base, const char *path,
     return write_fixture_archive(path, legacy) != 0;
 }
 
-static int selftest_legacy_case(const char *base, const char *path,
-                               const char *legacy, const provenance_t *pv,
-                               int wrong)
+static int selftest_legacy_case(const char *base, const char *path, const char *legacy,
+                               const provenance_t *pv, int wrong)
 {
     if ((cmd_check_legacy_rebuild(base, pv->tor_commit, pv->compiler_id) == 0) !=
         (wrong == 0)) return 1;
@@ -1200,8 +1173,7 @@ static int selftest_drop_line(char *text, const char *prefix)
  * producer), 1 corrupts the fatal-handler policy, 2 drops source_patch (a
  * pre-patch producer), 3 corrupts source_patch, 4 drops build_path_policy.
  * Intact older records 0, 2 and 4 allow rebuild only, never readiness/relabel. */
-static int selftest_policy_mutant(char *mutant, size_t cap,
-                                  const char *original, int kind)
+static int selftest_policy_mutant(char *mutant, size_t cap, const char *original, int kind)
 {
     static const char fatal[] = "fatal_handler_policy=";
     static const char patch[] = "source_patch=";
@@ -1225,8 +1197,7 @@ static int selftest_policies(const char *base)
         return 1;
     static const char head[] = "fatal_handler_policy=" FATAL_HANDLER_POLICY "\n"
                                "source_patch=" SOURCE_PATCH_POLICY "\n";
-    if (strncmp(original, head, sizeof(head) - 1) != 0)
-        return 1;
+    if (strncmp(original, head, sizeof(head) - 1) != 0) return 1;
     provenance_t pv;
     if (parse_manifest(path, &pv) != 0) return 1;
     for (int kind = 0; kind < 5; kind++) {
@@ -1248,8 +1219,7 @@ static int selftest_policies(const char *base)
 }
 
 static int selftest_replace_manifest(const char *base, const char *commit,
-                                      const char *first, const char *second,
-                                      const char *configure_sha)
+                                      const char *first, const char *second, const char *configure_sha)
 {
     if (cmd_write(base, commit, first, configure_sha) != 0) {
         fprintf(stderr, "tor-provenance: selftest FAILED — write did not succeed\n");
@@ -1271,8 +1241,7 @@ static int selftest_replace_manifest(const char *base, const char *commit,
 }
 
 static int selftest_copied_policy(const char *base, const char *commit,
-                                  const char *first, const char *second,
-                                  const char *configure_sha)
+                                  const char *first, const char *second, const char *configure_sha)
 {
     char config[PATH_BUF_MAX];
     if (join_path(config, base, "orconfig.h") != 0 || unlink(config) != 0 ||
@@ -1289,8 +1258,7 @@ static int selftest_copied_policy(const char *base, const char *commit,
 }
 
 static int selftest_enabled_backtrace(const char *base, const char *commit,
-                                      const char *compiler,
-                                      const char *configure_sha)
+                                      const char *compiler, const char *configure_sha)
 {
     char config[PATH_BUF_MAX];
     if (join_path(config, base, "orconfig.h") != 0 ||
@@ -1304,8 +1272,7 @@ static int selftest_enabled_backtrace(const char *base, const char *commit,
 }
 
 static int selftest_unpatched_archive(const char *base, const char *commit,
-                                      const char *compiler,
-                                      const char *configure_sha)
+                                      const char *compiler, const char *configure_sha)
 {
     static const char *const refused[] = {
         "extern void " SOURCE_PATCH_SYMBOL "(void);\n"
@@ -1337,8 +1304,7 @@ static const char *selftest_tmp_root(void)
 }
 
 /* Flips one byte of the second fixture archive. Returns 0 on success, 1
- * when the archive could not be reopened (path is filled for the caller's
- * diagnostic), 2 on any other I/O failure. */
+ * when the archive could not be reopened (path is filled for the caller's diagnostic), 2 on any other I/O failure. */
 static int selftest_flip_archive_byte(const char *base, char path[PATH_BUF_MAX])
 {
     join_path(path, base, ARCHIVE_RELPATHS[1]);
@@ -1353,8 +1319,7 @@ static int selftest_flip_archive_byte(const char *base, char path[PATH_BUF_MAX])
 }
 
 /* Rewrites the second fixture archive with its original bytes and deletes
- * the manifest. Returns 0 on success, 1 if the archive could not be
- * rewritten. */
+ * the manifest. Returns 0 on success, 1 if the archive could not be rewritten. */
 static int selftest_restore_archive_drop_manifest(const char *base)
 {
     char path[PATH_BUF_MAX];
@@ -1368,17 +1333,30 @@ static int selftest_restore_archive_drop_manifest(const char *base)
     return 0;
 }
 
-static int run_selftest(void)
+/* 0 only when base did not exist and this run created it. The fixture root
+ * name is predictable, so a root planted in a shared TMPDIR must be refused, never adopted for fixture writes and teardown. */
+static int selftest_own_root(const char *base)
 {
-    const char *tmpdir = selftest_tmp_root();
-
-    char base[PATH_BUF_MAX];
-    snprintf(base, sizeof base, "%s/z23-tor-provenance-selftest.%ld", tmpdir, (long)getpid());
-#ifdef _WIN32
-    for (char *p = base; *p; ++p)
-        if (*p == '\\') *p = '/';
+#if defined(_WIN32)
+    return _mkdir(base);
+#else
+    return mkdir(base, 0700);
 #endif
-    selftest_rmdir_tree(base); /* clean any stale run with the same pid, best effort */
+}
+
+/* A fixture root that already exists is refused, never adopted. */
+static int selftest_planted_root(const char *base)
+{
+    char path[PATH_BUF_MAX];
+    if (join_path(path, base, "planted") != 0 || mkdir_p_fixed(path) != 0) return 1;
+    int refused = selftest_own_root(path) != 0;
+    rmdir(path);
+    return !refused;
+}
+
+/* The selftest body: this run created base, so its teardown is ours. */
+static int selftest_run(const char *base)
+{
     if (selftest_prepare(base)) {
         selftest_rmdir_tree(base);
         return 1;
@@ -1393,8 +1371,7 @@ static int run_selftest(void)
 
     int rc = 1;
     /* Rebuilding Tor must atomically replace an existing manifest too. */
-    if (selftest_replace_manifest(base, fake_commit_ok, first_compiler_id,
-                                  fake_compiler_id, fake_configure_sha))
+    if (selftest_replace_manifest(base, fake_commit_ok, first_compiler_id, fake_compiler_id, fake_configure_sha))
         goto out;
 
     if (selftest_policies(base) != 0) {
@@ -1407,14 +1384,11 @@ static int run_selftest(void)
     if (selftest_copied_policy(base, fake_commit_ok, first_compiler_id,
                                fake_compiler_id, fake_configure_sha))
         goto out;
-    if (selftest_enabled_backtrace(base, fake_commit_ok, fake_compiler_id,
-                                   fake_configure_sha) ||
-        selftest_unpatched_archive(base, fake_commit_ok, fake_compiler_id,
-                                   fake_configure_sha))
+    if (selftest_enabled_backtrace(base, fake_commit_ok, fake_compiler_id, fake_configure_sha) ||
+        selftest_unpatched_archive(base, fake_commit_ok, fake_compiler_id, fake_configure_sha))
         goto out;
 
     /* Flip one byte in one archive: check must now MISMATCH. */
-
     {
         char path[PATH_BUF_MAX];
         int flip = selftest_flip_archive_byte(base, path);
@@ -1444,6 +1418,28 @@ out:
     return rc;
 }
 
+static int run_selftest(void)
+{
+    char base[PATH_BUF_MAX];
+    snprintf(base, sizeof base, "%s/z23-tor-provenance-selftest.%ld.%lld", selftest_tmp_root(),
+             (long)getpid(), (long long)time(NULL)); // platform-ok: standalone tool selftest unique dir suffix
+#ifdef _WIN32
+    for (char *p = base; *p; ++p)
+        if (*p == '\\') *p = '/';
+#endif
+    if (selftest_own_root(base) != 0) {
+        fprintf(stderr, "tor-provenance: selftest: could not create fixture dir %s: %s\n",
+                base, strerror(errno));
+        return 1;
+    }
+    if (selftest_planted_root(base)) {
+        fprintf(stderr, "tor-provenance: selftest FAILED — an existing fixture root was not refused\n");
+        selftest_rmdir_tree(base);
+        return 1;
+    }
+    return selftest_run(base);
+}
+
 /* Parses `check <tor-dir> [--tor-commit <hex>] [--compiler-id <id>]`'s
  * argv tail out of main() so main()'s own branch count stays under the
  * complexity cap regardless of how many flags `check` grows. */
@@ -1471,9 +1467,7 @@ int main(int argc, char **argv)
     int path_result = tor_build_path_dispatch(argc, argv);
     if (path_result >= 0) return path_result;
 
-    if (strcmp(argv[1], "--selftest") == 0) {
-        return run_selftest();
-    }
+    if (strcmp(argv[1], "--selftest") == 0) return run_selftest();
 
     if (strcmp(argv[1], "check-compiler-results") == 0) {
         if (argc != 6) die_usage(argv[0]);
