@@ -4,6 +4,19 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <stdint.h>
+
+static int parse_width(const char *text, size_t *width) {
+  if (*text < '0' || *text > '9') return 0;
+  char *end;
+  errno = 0;
+  unsigned long long value = strtoull(text, &end, 10);
+  if (errno != 0 || *end != '\0' || value == 0 || value > SIZE_MAX)
+    return 0;
+  *width = (size_t)value;
+  return 1;
+}
 
 int main(int argc, char **argv) {
   static char in[1 << 20];
@@ -11,9 +24,8 @@ int main(int argc, char **argv) {
   size_t n = 0;
   zwrap_opts o = zwrap_default_opts();
   if (argc > 1) {
-    o.width = (size_t)atoi(argv[1]);
-    if (o.width == 0) {
-      fprintf(stderr, "usage: zwrap [WIDTH] < text\n");
+    if (!parse_width(argv[1], &o.width)) {
+      fprintf(stderr, "zwrap: WIDTH must be a positive decimal integer fitting size_t\n");
       return 2;
     }
   }

@@ -476,9 +476,12 @@ static bool pi_write_new(const char *dir, const char *bytes, size_t len,
                          const char *digest)
 {
     char path[PLUGIN_PATH_MAX], tmp[PLUGIN_PATH_MAX], leaf[160];
-    if (snprintf(leaf, sizeof(leaf), "%s" PLUGIN_INDEX_SUFFIX, digest) <= 0 ||
-        !plugin_join(path, sizeof(path), dir, leaf, NULL, NULL) ||
-        snprintf(tmp, sizeof(tmp), "%s.tmp", path) <= 0)
+    int n = snprintf(leaf, sizeof(leaf), "%s" PLUGIN_INDEX_SUFFIX, digest);
+    if (n <= 0 || (size_t)n >= sizeof(leaf) ||
+        !plugin_join(path, sizeof(path), dir, leaf, NULL, NULL))
+        return false;
+    n = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp))
         return false;
     (void)unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);

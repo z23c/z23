@@ -40,18 +40,32 @@ static bool pp_manifest_build(const struct plugin_pack_request *r,
                      "\"sha3_512\":\"%s\",\"capabilities\":[",
                      r->name, r->version, r->interface_version ? r->interface_version : 1,
                      sha);
+    if (n < 0 || (size_t)n >= cap)
+        return false;
     bool first = true;
-    for (unsigned i = 0; n > 0 && (size_t)n < cap && plugin_capability_name(i); i++) {
+    for (unsigned i = 0; plugin_capability_name(i); i++) {
         if (!(r->capabilities & (1u << i)))
             continue;
-        n += snprintf(out + n, cap - (size_t)n, "%s\"%s\"", first ? "" : ",",
-                      plugin_capability_name(i));
+        int w = snprintf(out + n, cap - (size_t)n, "%s\"%s\"", first ? "" : ",",
+                         plugin_capability_name(i));
+        if (w < 0 || (size_t)w >= cap - (size_t)n)
+            return false;
+        n += w;
         first = false;
     }
-    if (n > 0 && (size_t)n < cap)
-        n += snprintf(out + n, cap - (size_t)n, "]}\n");
-    return n > 0 && (size_t)n < cap;
+    int w = snprintf(out + n, cap - (size_t)n, "]}\n");
+    return w >= 0 && (size_t)w < cap - (size_t)n;
 }
+
+#ifdef ZCL_TESTING
+bool plugin_pack_test_manifest(const struct plugin_pack_request *r,
+                               const char *sha, char *out, size_t cap);
+bool plugin_pack_test_manifest(const struct plugin_pack_request *r,
+                               const char *sha, char *out, size_t cap)
+{
+    return pp_manifest_build(r, sha, out, cap);
+}
+#endif
 
 /* See plugin_internal.h. */
 void plugin_domain_digest(const unsigned char *domain, size_t domain_len,

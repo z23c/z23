@@ -2853,6 +2853,69 @@ static int pst_case_run_status_text(void)
     return failures;
 }
 
+/* Test-only entry points exercise the production formatters at every boundary. */
+extern bool plugin_pack_test_manifest(const struct plugin_pack_request *r,
+                                      const char *sha, char *out, size_t cap);
+extern bool plugin_run_test_announce(bool data, char *out, size_t cap);
+
+static bool pst_untouched_tail(const unsigned char *bytes, size_t from, size_t cap)
+{
+    for (size_t i = from; i < cap; i++)
+        if (bytes[i] != 0xa5)
+            return false;
+    return true;
+}
+
+static int pst_case_manifest_buffers(unsigned capabilities)
+{
+    int failures = 0;
+    TEST("plugin pack: every short manifest buffer refuses without overwriting") {
+        struct plugin_pack_request r = {
+            .name = "demo", .version = "1.0.0", .capabilities = capabilities
+        };
+        char sha[129], full[1024];
+        memset(sha, 'a', sizeof(sha) - 1);
+        sha[sizeof(sha) - 1] = '\0';
+        ASSERT(plugin_pack_test_manifest(&r, sha, full, sizeof(full)));
+        struct plugin_manifest parsed;
+        ASSERT_EQ(plugin_manifest_parse(full, strlen(full), &parsed), PLUGIN_OK);
+        ASSERT_EQ(parsed.capabilities, capabilities);
+        size_t length = strlen(full);
+        for (size_t cap = 0; cap <= length + 1; cap++) {
+            unsigned char bytes[1024];
+            memset(bytes, 0xa5, sizeof(bytes));
+            ASSERT_EQ(plugin_pack_test_manifest(&r, sha, (char *)bytes, cap),
+                      cap == length + 1);
+            ASSERT(pst_untouched_tail(bytes, cap, sizeof(bytes)));
+            if (cap == length + 1)
+                ASSERT(strcmp((char *)bytes, full) == 0);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int pst_case_announce_buffers(bool data)
+{
+    int failures = 0;
+    TEST("plugin spawn: every short descriptor announcement refuses") {
+        const char *expected = data ? "Z23_PLUGIN_FDS=control=3,data.dir=4,log=5"
+                                    : "Z23_PLUGIN_FDS=control=3,log=4";
+        size_t length = strlen(expected);
+        for (size_t cap = 0; cap <= length + 1; cap++) {
+            unsigned char bytes[96];
+            memset(bytes, 0xa5, sizeof(bytes));
+            ASSERT_EQ(plugin_run_test_announce(data, (char *)bytes, cap),
+                      cap == length + 1);
+            ASSERT(pst_untouched_tail(bytes, cap, sizeof(bytes)));
+            if (cap == length + 1)
+                ASSERT(strcmp((char *)bytes, expected) == 0);
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_plugin_store(void)
 {
     int failures = 0;
@@ -2922,5 +2985,9 @@ int test_plugin_store(void)
     failures += pst_case_run_status_text();
     failures += pst_case_registered();
     failures += plugin_dev_cases();
+    failures += pst_case_manifest_buffers(0);
+    failures += pst_case_manifest_buffers((1u << 11) - 1u);
+    failures += pst_case_announce_buffers(false);
+    failures += pst_case_announce_buffers(true);
     return failures;
 }

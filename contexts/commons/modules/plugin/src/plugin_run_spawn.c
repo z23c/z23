@@ -11,6 +11,29 @@
 
 #include "platform/time_compat.h"
 
+#if defined(__linux__) || defined(ZCL_TESTING)
+#include <stdio.h>
+
+/* Format the entire grant announcement before publishing any descriptors. */
+static bool prs_announce_text(bool data, char *out, size_t cap)
+{
+    int slot = RESIDENT_LAUNCH_CHILD_FD;
+    int w = data
+        ? snprintf(out, cap, "Z23_PLUGIN_FDS=control=%d,data.dir=%d,log=%d",
+                   slot, slot + 1, slot + 2)
+        : snprintf(out, cap, "Z23_PLUGIN_FDS=control=%d,log=%d", slot, slot + 1);
+    return w >= 0 && (size_t)w < cap;
+}
+
+#ifdef ZCL_TESTING
+bool plugin_run_test_announce(bool data, char *out, size_t cap);
+bool plugin_run_test_announce(bool data, char *out, size_t cap)
+{
+    return prs_announce_text(data, out, cap);
+}
+#endif
+#endif
+
 uint64_t prs_now_ns(void)
 {
     return (uint64_t)platform_time_monotonic_us() * UINT64_C(1000);
@@ -354,13 +377,11 @@ static size_t prs_announce(const struct prs_start *s, char *out, size_t cap,
                            int extra[RESIDENT_LAUNCH_EXTRA_FD_MAX])
 {
     size_t n = 0;
-    int slot = RESIDENT_LAUNCH_CHILD_FD;
-    int len = snprintf(out, cap, "Z23_PLUGIN_FDS=control=%d", slot++);
+    if (!prs_announce_text(s->data_fd >= 0, out, cap))
+        return 0;
     if (s->data_fd >= 0) {
-        len += snprintf(out + len, cap - (size_t)len, ",data.dir=%d", slot++);
         extra[n++] = s->data_fd;
     }
-    snprintf(out + len, cap - (size_t)len, ",log=%d", slot);
     extra[n++] = s->log_write;
     return n;
 }
@@ -379,6 +400,11 @@ static bool prs_launch(struct plugin_run *run, struct prs_start *s)
     s->profile = os_sandbox_plugin_profile(s->rules, n_rules);
     run->launch.null_stdio = true;
     run->launch.n_extra_fds = prs_announce(s, s->fds_env, sizeof(s->fds_env), run->launch.extra_fds);
+    if (run->launch.n_extra_fds == 0) {
+        prs_detail(run, "spawn refused", "descriptor announcement truncated");
+        resident_launch_close(&run->launch);
+        return false;
+    }
     char *argv[] = {run->exe, "--resident", run->launch.nonce, NULL};
     char *envp[] = {s->fds_env, NULL};
     bool ok = resident_launch_spawn_confined(&run->launch, argv, envp, &s->profile,
