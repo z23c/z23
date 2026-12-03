@@ -1,6 +1,7 @@
 /* Copyright 2026 Rhett Creighton - Apache License 2.0 */
 
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 
 #include "config/boot_block_tree_cache.h"
 
@@ -28,9 +29,38 @@ static bool bbtc_boot_env_absent(const char *name)
     return getenv(name) == NULL;
 }
 
+static int bbtc_boot_strict_overrides(void)
+{
+    int failures = 0;
+    const struct { const char *text; bool valid; } cases[] = {
+        {"9999999999999999999999", false},
+        {"+1048576", false}, {" 1048576", false},
+        {"1048576B", false}, {"-1048576", false},
+        {"1048576", true}, {"0", true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        BBTC_BOOT_CHECK(cases[i].text, setenv(k_cap_env, cases[i].text, 1) == 0);
+        for (int cls = HW_PROFILE_RAM_LOW; cls <= HW_PROFILE_RAM_HIGH; cls++) {
+            size_t fallback = cls == HW_PROFILE_RAM_LOW ? (size_t)64 << 20
+                : cls == HW_PROFILE_RAM_MEDIUM ? (size_t)128 << 20
+                : (size_t)256 << 20;
+            size_t want = cases[i].valid ? (size_t)strtoull(cases[i].text, NULL, 10)
+                                         : fallback;
+            BBTC_BOOT_CHECK("strict override or class fallback",
+                boot_block_tree_cache_size_for_class(cls) == want);
+        }
+        BBTC_BOOT_CHECK("apply accepts valid or malformed override safely",
+            boot_block_tree_cache_limits_apply_class(HW_PROFILE_RAM_LOW));
+    }
+    return failures;
+}
+
 int test_boot_block_tree_cache(void)
 {
     int failures = 0;
+    struct fixture_env saved = {0};
+    if (!fixture_env_save(&saved, k_cap_env))
+        return 1;
     struct boot_block_tree_cache_limits limits;
 
     /* ── 1. pure per-class decision ─────────────────────────── */
@@ -123,5 +153,7 @@ int test_boot_block_tree_cache(void)
                                      hw_profile_ram_bytes())));
     unsetenv(k_cap_env);
 
+    failures += bbtc_boot_strict_overrides();
+    failures += !fixture_env_restore(&saved);
     return failures;
 }

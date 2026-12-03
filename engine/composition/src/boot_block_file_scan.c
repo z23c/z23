@@ -283,22 +283,30 @@ static void *scan_parse_worker(void *arg)
     }
     return NULL;
 }
-static int scan_worker_count(int nfiles, uint32_t cpus)
+static long scan_worker_override(void)
 {
     const char *override = getenv("ZCL_BLOCK_SCAN_WORKERS");
-    if (override && override[0]) {
+    if (override && override[0] >= '0' && override[0] <= '9') {
         char *end = NULL;
         errno = 0;
         long requested = strtol(override, &end, 10);
         if (errno != ERANGE && end != override && *end == '\0' &&
             requested > 0) {
-            if (requested > nfiles) requested = nfiles;
-            if (requested > 64) requested = 64;
-            if (requested < 1) requested = 1;
-            return (int)requested;
+            return requested;
         }
         fprintf(stderr, "scan: ignoring invalid ZCL_BLOCK_SCAN_WORKERS=%s\n",
                 override);
+    }
+    return 0;
+}
+static int scan_worker_count(int nfiles, uint32_t cpus)
+{
+    long requested = scan_worker_override();
+    if (requested > 0) {
+        if (requested > nfiles) requested = nfiles;
+        if (requested > 64) requested = 64;
+        if (requested < 1) requested = 1;
+        return (int)requested;
     }
     /* CPU count does not describe disk concurrency. Keep a single reader
      * on rotating or unclassified storage; only measured solid storage

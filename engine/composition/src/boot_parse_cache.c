@@ -25,6 +25,20 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+
+static bool boot_parse_cache_parse_bytes(const char *env, uint64_t *out)
+{
+    if (!env || env[0] < '0' || env[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(env, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0')
+        return false;
+    *out = (uint64_t)v;
+    return true;
+}
 
 #define BOOT_PARSE_CACHE_LOW_BYTES    (64LL * 1024 * 1024)   /* 64 MiB */
 #define BOOT_PARSE_CACHE_MEDIUM_BYTES (128LL * 1024 * 1024) /* 128 MiB */
@@ -90,11 +104,12 @@ static bool boot_parse_cache_start(void *ctx)
     struct boot_parse_cache_limits limits;
     if (boot_parse_cache_limits_for_class(cls, &limits)) {
         const char *env = getenv("ZCL_PARSE_CACHE_MAX_BYTES");
-        long long mib = env ? strtoll(env, NULL, 10) >> 20
-                            : (long long)(limits.max_bytes >> 20);
-        printf("Parse cache budget started (ram=%s parse_cache_max=%lldMiB"
+        uint64_t applied_bytes = (uint64_t)limits.max_bytes;
+        bool overridden = boot_parse_cache_parse_bytes(env, &applied_bytes);
+        printf("Parse cache budget started (ram=%s parse_cache_max=%lluMiB"
                "%s)\n",
-               cls_name, mib, env ? " (override)" : "");
+               cls_name, (unsigned long long)(applied_bytes >> 20),
+               overridden ? " (override)" : "");
     } else
         printf("Parse cache budget started (ram=%s defaults=engine)\n",
                cls_name);

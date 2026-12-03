@@ -206,7 +206,7 @@ static int test_scan_storage_concurrency(void)
     failures += boot_block_scan_test_worker_count(2, 32) != 2;
     setenv("ZCL_BLOCK_SCAN_WORKERS", "100", 1);
     failures += boot_block_scan_test_worker_count(100, 32) != 64;
-    const char *invalid[] = {"0", "-1", "4junk", "garbage",
+    const char *invalid[] = {"0", "-1", "+4", " 4", "", "4junk", "garbage",
                             "999999999999999999999999999999999"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         setenv("ZCL_BLOCK_SCAN_WORKERS", invalid[i], 1);

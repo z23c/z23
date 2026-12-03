@@ -23,6 +23,20 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+
+static bool boot_net_budgets_parse_bytes(const char *env, uint64_t *out)
+{
+    if (!env || env[0] < '0' || env[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(env, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0')
+        return false;
+    *out = (uint64_t)v;
+    return true;
+}
 
 #define BOOT_NET_SEND_LOW_BYTES (128LL * 1024 * 1024)    /* 128 MiB */
 #define BOOT_NET_RECV_LOW_BYTES (64LL * 1024 * 1024)     /* 64 MiB */
@@ -113,15 +127,17 @@ static bool boot_net_budgets_start(void *ctx)
          * ones: an operator override must be visible as such on this line. */
         const char *send_env = getenv("ZCL_MAX_SENDBUFFER_TOTAL_BYTES");
         const char *recv_env = getenv("ZCL_MAX_RECVBUFFER_TOTAL_BYTES");
-        long long send_mib = send_env ? strtoll(send_env, NULL, 10) >> 20
-                                      : (long long)(budgets.send_total_bytes >> 20);
-        long long recv_mib = recv_env ? strtoll(recv_env, NULL, 10) >> 20
-                                      : (long long)(budgets.recv_total_bytes >> 20);
-        printf("Net budgets started (ram=%s send_total=%lldMiB%s "
-               "recv_total=%lldMiB%s)\n",
+        uint64_t send_bytes = (uint64_t)budgets.send_total_bytes;
+        uint64_t recv_bytes = (uint64_t)budgets.recv_total_bytes;
+        bool send_override = boot_net_budgets_parse_bytes(send_env, &send_bytes);
+        bool recv_override = boot_net_budgets_parse_bytes(recv_env, &recv_bytes);
+        printf("Net budgets started (ram=%s send_total=%lluMiB%s "
+               "recv_total=%lluMiB%s)\n",
                boot_net_budgets_class_name(cls),
-               send_mib, send_env ? " (override)" : "",
-               recv_mib, recv_env ? " (override)" : "");
+               (unsigned long long)(send_bytes >> 20),
+               send_override ? " (override)" : "",
+               (unsigned long long)(recv_bytes >> 20),
+               recv_override ? " (override)" : "");
     } else
         printf("Net budgets started (ram=%s defaults=kernel)\n",
                boot_net_budgets_class_name(cls));

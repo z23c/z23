@@ -24,6 +24,21 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <stdint.h>
+
+static bool bbtc_parse_bytes_env(const char *env, uint64_t *out)
+{
+    if (!env || env[0] < '0' || env[0] > '9')
+        return false;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(env, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v > (uint64_t)SIZE_MAX)
+        return false;
+    *out = (uint64_t)v;
+    return true;
+}
 
 #define BOOT_BLOCK_TREE_CACHE_ENGINE_BYTES (256LL * 1024 * 1024) /* 256 MiB */
 #define BOOT_BLOCK_TREE_CACHE_LOW_BYTES    (64LL * 1024 * 1024)  /* 64 MiB */
@@ -79,10 +94,11 @@ bool boot_block_tree_cache_limits_apply_class(enum hw_profile_ram_class cls)
     /* Report the APPLIED cap (env readback in MiB), not the decided one:
      * an operator override must be visible as such on this line. */
     const char *env = getenv("ZCL_BLOCK_TREE_CACHE_BYTES");
-    long long mib = env ? strtoll(env, NULL, 10) >> 20
-                        : (long long)(limits.cache_bytes >> 20);
-    printf("Block tree cache budget set (ram=%s block_tree_cache=%lldMiB%s)\n",
-           cls_name, mib, env ? " (override)" : "");
+    uint64_t applied_bytes = (uint64_t)limits.cache_bytes;
+    bool overridden = bbtc_parse_bytes_env(env, &applied_bytes);
+    printf("Block tree cache budget set (ram=%s block_tree_cache=%lluMiB%s)\n",
+           cls_name, (unsigned long long)(applied_bytes >> 20),
+           overridden ? " (override)" : "");
     return true;
 }
 
@@ -90,9 +106,8 @@ size_t boot_block_tree_cache_size_for_class(enum hw_profile_ram_class cls)
 {
     const char *env = getenv("ZCL_BLOCK_TREE_CACHE_BYTES");
     if (env != NULL && env[0] != '\0') {
-        char *end = NULL;
-        long long bytes = strtoll(env, &end, 10);
-        if (end != env && *end == '\0' && bytes >= 0)
+        uint64_t bytes;
+        if (bbtc_parse_bytes_env(env, &bytes))
             return (size_t)bytes; /* explicit operator env always wins */
         fprintf(stderr,
                 "Warning: block tree cache: unparsable "
