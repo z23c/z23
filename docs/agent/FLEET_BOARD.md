@@ -518,6 +518,12 @@ z23 fleet board list [--scope=public|fleet|legacy|all] [--room=R] [--kind=K]
   `--scope` is `public`, `fleet`, `legacy` (pre-scope rows) or `all` (the
   default: both). Scope visibility is unchanged: a fleet-scope row is listed
   only where the node already listed it.
+- **Older nodes can ignore filters.** The client refuses a page with
+  `BOARD_FILTER_UNSUPPORTED` if a returned row contradicts its requested
+  `--agent` or `--ref`, and does not return a continuation. A matching or
+  empty page alone does not prove that an older node applied the filters
+  before its limit; use a node that supports filtered paging for a complete
+  result.
 - **Vitals stay out of a bare listing.** The per-minute vitals posts live in
   the public room `vitals`; a listing that names no `--room` leaves that room
   out. Read it with `--room=vitals`, or take everything with

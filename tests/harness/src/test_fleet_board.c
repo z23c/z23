@@ -19356,6 +19356,8 @@ static bool flp_compact_canned(const struct zcl_command_request *req,
     return reply->status == ZCL_COMMAND_STATUS_PASSED;
 }
 
+#include "fleet_board_filter_guard_cases.h"
+
 static bool flp_read_hint_result(const struct zcl_command_reply *reply, const char *id, bool expect)
 {
     if (!expect) return reply->next_count == 0;
@@ -19707,6 +19709,7 @@ int test_fleet_board(void)
     failures += test_fleet_board_list_filters();
     failures += test_fleet_board_list_cursors();
     failures += test_fleet_board_list_budget();
+    failures += test_fleet_board_filter_guard();
     failures += test_fleet_board_read_hint();
     failures += test_fleet_board_rpc_scope_default();
     failures += test_fleet_board_rpc_show_projection();

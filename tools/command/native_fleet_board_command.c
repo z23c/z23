@@ -1096,8 +1096,36 @@ static void fb_list_read_hint(struct zcl_command_reply *reply)
                                      "read one post whole, including its receipt");
 }
 
+static bool fb_list_filter_row(const char *agent, const uint8_t *ref, const struct json_value *row)
+{
+    if (agent && agent[0]) {
+        const char *actual = json_get_str(json_get(row, "agent"));
+        if (!actual || strcmp(agent, actual)) return false;
+    }
+    if (ref) {
+        const char *actual = json_get_str(json_get(row, "ref"));
+        uint8_t actual_id[32];
+        if (!actual || !fleet_board_id_from_hex(actual, actual_id) ||
+            memcmp(ref, actual_id, sizeof(actual_id))) return false;
+    }
+    return true;
+}
+
+static bool fb_list_filter_rows(const char *agent, const char *ref, const struct json_value *body)
+{
+    if (!agent[0] && !ref[0]) return true;
+    const struct json_value *posts = json_get(body, "posts");
+    if (!posts || posts->type != JSON_ARR) return true;
+    uint8_t expected_id[32];
+    if (ref[0] && !fleet_board_id_from_hex(ref, expected_id)) return false;
+    for (size_t i = 0; i < json_size(posts); i++)
+        if (!fb_list_filter_row(agent, ref[0] ? expected_id : NULL, json_at(posts, i))) return false;
+    return true;
+}
+
 static void fb_list(const struct zcl_command_request *request,
-                     struct zcl_command_reply *reply, int64_t deadline_ms, bool compact)
+                     struct zcl_command_reply *reply, int64_t deadline_ms, bool compact,
+                     const char *agent, const char *ref)
 {
     const struct json_value *in = request->input;
     if (!fb_list_cursor_valid(request)) {
@@ -1136,6 +1164,14 @@ static void fb_list(const struct zcl_command_request *request,
     json_free(&out);
     if (!ok)
         return;
+    if (!fb_list_filter_rows(agent, ref, &body)) {
+        json_free(&body);
+        fb_fail(reply, ZCL_COMMAND_STATUS_FAILED, ZCL_COMMAND_EXIT_TRANSIENT,
+                "BOARD_FILTER_UNSUPPORTED", "execute", false,
+                "The selected node returned a post outside the requested agent or ref filter. Check its version.",
+                "fleet.board.list");
+        return;
+    }
     fb_project_list(request, &body, reply, compact);
     json_free(&body);
     fb_list_read_hint(reply);
@@ -1145,7 +1181,9 @@ void zcl_native_handle_fleet_board_list(
     const struct zcl_command_request *request,
     struct zcl_command_reply *reply)
 {
-    fb_list(request, reply, 0, json_get_bool(json_get(request->input, "compact")));
+    fb_list(request, reply, 0, json_get_bool(json_get(request->input, "compact")),
+            json_get_str(json_get(request->input, "agent")),
+            json_get_str(json_get(request->input, "ref")));
 }
 
 void zcl_native_fleet_board_list_until(
@@ -1153,7 +1191,7 @@ void zcl_native_fleet_board_list_until(
     struct zcl_command_reply *reply, int64_t deadline_ms)
 {
     /* Unlike the direct leaf, this entry must never select generic defaults. */
-    fb_list(request, reply, deadline_ms > 0 ? deadline_ms : -1, false);
+    fb_list(request, reply, deadline_ms > 0 ? deadline_ms : -1, false, "", "");
 }
 
 /* ── fleet board show ───────────────────────────────────────────────── */
