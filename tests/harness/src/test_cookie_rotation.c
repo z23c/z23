@@ -11,6 +11,7 @@
 #include "rpc/server.h"
 #include "encoding/utilstrencodings.h"
 #include "platform/socket_compat.h"
+#include "../../../engine/modules/rpc/src/httpserver_auth.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -552,9 +553,81 @@ static bool cookie_startup_write_failure_check(const struct rpc_table *table)
     return ok;
 }
 
+static int cookie_auth_base64_strict(void)
+{
+    int failures = 0;
+    static const struct { const char *header; bool accepted; } cases[] = {
+        {"Basic dTpw", true},
+        {" \tBasic \t dTpw \t", true},
+        {"basic dTpw", false},
+        {"Basic dTpwGARBAGE", false},
+        {"Basic dTpw extra", false},
+        {"Basic dTpw===", false},
+        {"Basic dTpw====", false},
+        {"Basic dTp=", false},
+        {"Basic dTo", false},
+        {"Basic dTpwA", false},
+        {"Basic ", false},
+        {"Basic    ", false},
+        {"Basic \t", false},
+    };
+    rpc_http_auth_configure("u", "p", NULL, 0);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (rpc_http_auth_check(cases[i].header) != cases[i].accepted) {
+            printf("cookie_rotation: strict Base64 case %zu FAIL\n", i);
+            failures++;
+        }
+    }
+    rpc_http_auth_stop();
+    return failures;
+}
+
+static int cookie_auth_base64_bounds(void)
+{
+    int failures = 0;
+    unsigned char decoded[514];
+    char header[710];
+    memset(decoded, 'x', sizeof(decoded));
+    memcpy(decoded, "u:p", 3);
+    rpc_http_auth_configure("u", "p", NULL, 0);
+    /* 511, 512, 513 bytes all encode to 684 chars; 514 exceeds it. */
+    for (size_t len = 511; len <= sizeof(decoded); len++) {
+        memcpy(header, "Basic ", 6);
+        EncodeBase64(decoded, len, header + 6, sizeof(header) - 6);
+        if (rpc_http_auth_check(header)) {
+            printf("cookie_rotation: Base64 bound %zu FAIL\n", len);
+            failures++;
+        }
+    }
+    rpc_http_auth_stop();
+    return failures;
+}
+
+static int cookie_auth_base64_padding(void)
+{
+    int failures = 0;
+    static const char *bad[] = {
+        "Basic dTo", "Basic dTo===", "Basic dTo=GARBAGE",
+        "Basic dTo= extra", "Basic dTp=", "Basic dTo==",
+    };
+    rpc_http_auth_configure("u", "", NULL, 0);
+    if (!rpc_http_auth_check("Basic dTo=")) failures++;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        if (rpc_http_auth_check(bad[i])) {
+            printf("cookie_rotation: Base64 padding case %zu FAIL\n", i);
+            failures++;
+        }
+    }
+    rpc_http_auth_stop();
+    return failures;
+}
+
 int test_cookie_rotation(void)
 {
     int failures = 0;
+    failures += cookie_auth_base64_strict();
+    failures += cookie_auth_base64_bounds();
+    failures += cookie_auth_base64_padding();
 
     char tmpdir[PATH_MAX];
     if (!test_mkdtemp(tmpdir, sizeof(tmpdir), "zcl_cookie_test")) {

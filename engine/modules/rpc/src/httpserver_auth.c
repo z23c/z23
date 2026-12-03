@@ -39,8 +39,8 @@ static struct thread_liveness_child g_rpc_cookie_liveness = {
     .id = SUPERVISOR_INVALID_ID
 };
 
-/* Both credential buffers in rpc_http_auth_check() are 512 bytes and both
- * strings are NUL-terminated inside them, so no live length reaches this. */
+/* Decoded and expected credentials occupy 512-byte buffers; validated live
+ * lengths stay below this fixed comparison bound. */
 #define RPC_AUTH_CT_BYTES 512u
 
 static int constant_time_strcmp(const char *a, size_t alen,
@@ -55,40 +55,72 @@ static int constant_time_strcmp(const char *a, size_t alen,
     return diff == 0 ? 0 : 1;
 }
 
+static bool rpc_auth_ows(char c)
+{
+    return c == ' ' || c == '\t';
+}
+
+/* The decoder accepts some noncanonical padding and silently caps output.
+ * Round-trip the bounded token to reject both without changing shared decoding. */
+static bool rpc_auth_decode(const char *b64, unsigned char decoded[512],
+                            size_t *dlen)
+{
+    while (rpc_auth_ows(*b64)) b64++;
+    size_t len = strlen(b64);
+    while (len > 0 && rpc_auth_ows(b64[len - 1])) len--;
+    if (len == 0 || len > 684) return false;
+
+    char trimmed[685];
+    char canonical[685];
+    memcpy(trimmed, b64, len);
+    trimmed[len] = '\0';
+    bool invalid = false;
+    *dlen = DecodeBase64(trimmed, decoded, 511, &invalid);
+    EncodeBase64(decoded, *dlen, canonical, sizeof(canonical));
+    bool ok = !invalid && strcmp(trimmed, canonical) == 0;
+    memory_cleanse(canonical, sizeof(canonical));
+    memory_cleanse(trimmed, sizeof(trimmed));
+    return ok;
+}
+
+static bool rpc_auth_password_matches(const unsigned char *decoded, size_t dlen,
+                                      const char *password)
+{
+    char expected[512];
+    static_assert(sizeof expected >= RPC_AUTH_CT_BYTES, "expected too small");
+    int elen = snprintf(expected, sizeof(expected), "%s:%s", g_rpc_user,
+                        password);
+    bool ok = elen >= 0 && (size_t)elen < sizeof(expected) &&
+              constant_time_strcmp((const char *)decoded, dlen,
+                                   expected, (size_t)elen) == 0;
+    memory_cleanse(expected, sizeof(expected));
+    return ok;
+}
+
 bool rpc_http_auth_check(const char *auth_header)
 {
     if (!g_auth_required) return true;
     if (!auth_header) return false;
 
-    while (*auth_header == ' ') auth_header++;
+    while (rpc_auth_ows(*auth_header)) auth_header++;
     if (strncmp(auth_header, "Basic ", 6) != 0) return false;
     const char *b64 = auth_header + 6;
-    while (*b64 == ' ') b64++;
-
     unsigned char decoded[512];
-    size_t dlen = DecodeBase64(b64, decoded, sizeof(decoded) - 1, NULL);
-    decoded[dlen] = '\0';
-
-    char expected[512];
+    size_t dlen = 0;
+    bool valid = rpc_auth_decode(b64, decoded, &dlen);
     static_assert(sizeof decoded >= RPC_AUTH_CT_BYTES, "decoded too small");
-    static_assert(sizeof expected >= RPC_AUTH_CT_BYTES, "expected too small");
+    if (!valid) {
+        memory_cleanse(decoded, sizeof(decoded));
+        return false;
+    }
     pthread_mutex_lock(&g_cookie_mutex);
-    snprintf(expected, sizeof(expected), "%s:%s", g_rpc_user,
-             g_rpc_password);
-    size_t elen = strlen(expected);
-    bool ok = constant_time_strcmp((const char *)decoded, dlen,
-                                   expected, elen) == 0;
+    bool ok = rpc_auth_password_matches(decoded, dlen, g_rpc_password);
 
     if (!ok && g_cookie_mode && g_rpc_password_prev[0]) {
-        snprintf(expected, sizeof(expected), "%s:%s", g_rpc_user,
-                 g_rpc_password_prev);
-        elen = strlen(expected);
-        ok = constant_time_strcmp((const char *)decoded, dlen,
-                                  expected, elen) == 0;
+        ok = rpc_auth_password_matches(decoded, dlen, g_rpc_password_prev);
     }
     pthread_mutex_unlock(&g_cookie_mutex);
 
-    memory_cleanse(expected, sizeof(expected));
     memory_cleanse(decoded, sizeof(decoded));
     return ok;
 }
