@@ -398,6 +398,7 @@ bool dbquery_execute(sqlite3 *db, const char *sql_in, int64_t limit,
         const char *err = sqlite3_errmsg(db);
         sqlite3_finalize(stmt);
         db_progress_remove(db, dbq_progress_cb, &pctx);
+        json_free(&rows_arr);
         json_set_str(result, "dbquery: step failed");
         LOG_FAIL("diag", "dbquery: step failed (rc=%d): %s",
                  rc, err ? err : "(null)");

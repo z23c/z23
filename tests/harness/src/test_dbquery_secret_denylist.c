@@ -255,6 +255,27 @@ static int t_authorizing_material_denied(struct ddt_fixture *f)
     return failures;
 }
 
+/* 6. A statement that fails while stepping. abs() of INT64_MIN overflows at
+ *    run time only: prepare succeeds, the first row is built, and the next
+ *    step fails. The rows built so far are released with that failure. */
+static int t_step_failure_releases_rows(void)
+{
+    int failures = 0;
+
+    struct json_value result;
+    size_t live = json_test_live_blocks();
+    bool rc = ddt_query(
+        "SELECT abs(x) FROM (SELECT 1 AS x UNION ALL SELECT -9223372036854775808)",
+        &result);
+    bool failed_closed = !rc && result.type == JSON_STR;
+    json_free(&result);
+    DDT_RUN("dbquery: failure while stepping reports a plain error", failed_closed);
+    DDT_RUN("dbquery: failure while stepping releases the rows already built",
+            json_test_live_blocks() == live);
+
+    return failures;
+}
+
 int test_dbquery_secret_denylist(void)
 {
     printf("\n=== dbquery secret denylist tests ===\n");
@@ -271,6 +292,7 @@ int test_dbquery_secret_denylist(void)
     failures += t_normal_query_allowed();
     failures += t_obfuscation_denied();
     failures += t_authorizing_material_denied(&f);
+    failures += t_step_failure_releases_rows();
 
     ddt_fixture_tear_down(&f);
     return failures;

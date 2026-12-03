@@ -381,6 +381,14 @@ static bool file_manifest_read_chunk_record(FILE *f, struct file_chunk *chunk)
            fread(&chunk->file_index, 1, 1, f) == 1;
 }
 
+/* A manifest chunk holds 1..FILE_CHUNK_SIZE bytes. The cache file and a
+ * peer's manifest both supply the size, so no reader trusts it with an
+ * allocation. */
+static bool file_chunk_size_valid(uint32_t size)
+{
+    return size > 0 && size <= FILE_CHUNK_SIZE;
+}
+
 /* Verify block files still match — check first AND last chunk.
  * The last chunk is most likely to be stale (active block file). */
 /* Returns nonzero, printing the reason, when the cache must be rebuilt. */
@@ -464,6 +472,9 @@ static bool file_manifest_load(struct file_manifest *fm,
     for (uint32_t i = 0; i < fm->num_chunks; i++) {
         if (!file_manifest_read_chunk_record(f, &fm->chunks[i])) {
             fclose(f); LOG_FAIL("file", "manifest_load: short chunk read from %s (chunk %u of %u)", path, i, fm->num_chunks);
+        }
+        if (!file_chunk_size_valid(fm->chunks[i].size)) {
+            fclose(f); LOG_FAIL("file", "manifest_load: chunk %u of %u in %s has size %u outside 1..%d", i, fm->num_chunks, path, fm->chunks[i].size, FILE_CHUNK_SIZE);
         }
     }
     fclose(f);
@@ -646,19 +657,12 @@ const struct file_chunk *file_manifest_find(const struct file_manifest *fm,
     LOG_NULL("file", "manifest_find: chunk not found among %u chunks", fm->num_chunks);
 }
 
-bool file_chunk_read(const struct file_chunk *chunk, const char *datadir,
-                     uint8_t **out, uint32_t *out_size)
+/* Locate the chunk's artifact, open it and read exactly chunk->size bytes
+ * at the chunk's offset into a buffer the caller owns. */
+static bool file_chunk_fetch(const struct file_chunk *chunk,
+                             const char *datadir,
+                             uint8_t **out, uint32_t *out_size)
 {
-    if (out)
-        *out = NULL;
-    if (out_size)
-        *out_size = 0;
-    if (!chunk || !datadir || !out || !out_size)
-        LOG_FAIL("file", "chunk_read: invalid argument");
-    if (chunk->file_index == 254 &&
-        !file_snapshot_serving_allowed(datadir))
-        LOG_FAIL("file", "chunk_read: consensus snapshot withheld because "
-                          "full-state history is not sovereign");
     char path[576];
     if (!file_artifact_path(path, sizeof(path), datadir, chunk->file_index))
         LOG_FAIL("file", "chunk_read: cannot build path for file_index=%u", (unsigned)chunk->file_index);
@@ -679,9 +683,35 @@ bool file_chunk_read(const struct file_chunk *chunk, const char *datadir,
 
     if (got != chunk->size) { free(buf); LOG_FAIL("file", "chunk_read: short read in %s (got %zu, expected %u)", path, got, chunk->size); }
 
+    *out = buf;
+    *out_size = chunk->size;
+    return true;
+}
+
+bool file_chunk_read(const struct file_chunk *chunk, const char *datadir,
+                     uint8_t **out, uint32_t *out_size)
+{
+    if (out)
+        *out = NULL;
+    if (out_size)
+        *out_size = 0;
+    if (!chunk || !datadir || !out || !out_size)
+        LOG_FAIL("file", "chunk_read: invalid argument");
+    if (!file_chunk_size_valid(chunk->size))
+        LOG_FAIL("file", "chunk_read: chunk size %u outside 1..%d for file_index=%u", chunk->size, FILE_CHUNK_SIZE, (unsigned)chunk->file_index);
+    if (chunk->file_index == 254 &&
+        !file_snapshot_serving_allowed(datadir))
+        LOG_FAIL("file", "chunk_read: consensus snapshot withheld because "
+                          "full-state history is not sovereign");
+
+    uint8_t *buf = NULL;
+    uint32_t size = 0;
+    if (!file_chunk_fetch(chunk, datadir, &buf, &size))
+        return false; // raw-return-ok: file_chunk_fetch logs contextual error
+
     /* Verify SHA3 hash matches manifest */
     uint8_t hash[32];
-    sha3_256(buf, chunk->size, hash);
+    sha3_256(buf, size, hash);
     if (memcmp(hash, chunk->sha3, 32) != 0) {
         LOG_WARN("file", "chunk_read: SHA3 mismatch for chunk at "
                 "file=%d offset=%llu",
@@ -691,7 +721,7 @@ bool file_chunk_read(const struct file_chunk *chunk, const char *datadir,
     }
 
     *out = buf;
-    *out_size = chunk->size;
+    *out_size = size;
     return true;
 }
 
@@ -746,8 +776,10 @@ static bool rpc_getfilemanifest(const struct json_value *params, bool help,
                           (int64_t)manifest.chunks[i].offset);
 
         json_push_back(&chunks_arr, &chunk_obj);
+        json_free(&chunk_obj);
     }
     json_push_kv(result, "chunks", &chunks_arr);
+    json_free(&chunks_arr);
 
     return true;
 }

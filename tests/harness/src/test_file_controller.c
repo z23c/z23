@@ -2,10 +2,12 @@
  * File controller tests — manifest coverage and cache invalidation. */
 
 #include "crypto/sha3.h"
+#include "base/safe_alloc.h"
 #include "base/serialize_le.h"
 #include "platform/time_compat.h"
 #include "platform/file_sync.h"
 #include "test/test_core.h"
+#include "json/json.h"
 #include "config/boot_snapshot_offer.h"
 #include "controllers/file_controller.h"
 #include "net/file_service.h"
@@ -1539,6 +1541,164 @@ static int test_fs_history_inputs(void)
 }
 #endif
 
+/* A datadir holding one cold 4096-byte block file of 0x77 bytes. */
+static void bounds_block_dir(char *dir, size_t dir_sz, char *blk, size_t blk_sz)
+{
+    setup_manifest_test_dir(dir, dir_sz);
+    snprintf(blk, blk_sz, "%s/blocks/blk00000.dat", dir);
+    test_file_write_bytes(blk, 4096, 0x77);
+    test_file_touch_age(blk, 7200);
+}
+
+/* The block file's one chunk: its real size and SHA3. */
+static void bounds_block_chunk(struct file_chunk *chunk)
+{
+    uint8_t block[4096];
+    memset(block, 0x77, sizeof(block));
+    memset(chunk, 0, sizeof(*chunk));
+    chunk->size = sizeof(block);
+    sha3_256(block, sizeof(block), chunk->sha3);
+}
+
+static int test_chunk_read_rejects_bad_size(void)
+{
+    printf("file_controller: chunk read rejects an out-of-range size before allocating... ");
+    char dir[256], blk[320];
+    bounds_block_dir(dir, sizeof(dir), blk, sizeof(blk));
+    static const uint32_t bad[] = {0, FILE_CHUNK_SIZE + 1, UINT32_MAX};
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        struct file_chunk chunk = {.offset = 0, .size = bad[i], .file_index = 0};
+        /* Non-NULL sentinels: a refusal must clear both outputs. */
+        uint8_t *data = chunk.sha3;
+        uint32_t size = 1;
+        zcl_alloc_fault_fail_next("file chunk read buf");
+        ok = !file_chunk_read(&chunk, dir, &data, &size) && data == NULL && size == 0 && ok;
+        /* A size that can never be read is refused before any buffer is
+         * requested, so the armed fault is still waiting. */
+        ok = zcl_alloc_fault_armed_label() != NULL && ok;
+        zcl_alloc_fault_clear();
+    }
+    struct file_chunk good;
+    bounds_block_chunk(&good);
+    uint8_t *data = NULL;
+    uint32_t size = 0;
+    ok = file_chunk_read(&good, dir, &data, &size) && size == 4096 && data[4095] == 0x77 && ok;
+    free(data);
+    cleanup_file_controller_test_dir(dir);
+    if (ok) printf("OK\n");
+    else { printf("FAIL\n"); return 1; }
+    return 0;
+}
+
+/* Write a file_manifest.bin holding `records` in file_manifest_save()'s
+ * layout: magic, num_chunks, total_bytes, root hash, then sha3, offset,
+ * size and file_index per chunk. */
+static bool write_manifest_cache(const char *dir,
+                                 const struct file_chunk *records,
+                                 uint32_t count)
+{
+    char path[320];
+    snprintf(path, sizeof(path), "%s/file_manifest.bin", dir);
+    uint32_t magic = 0x464D414E;
+    uint8_t root[32] = {0};
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; i++) total += records[i].size;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(&magic, 4, 1, f) == 1 && fwrite(&count, 4, 1, f) == 1 &&
+              fwrite(&total, 8, 1, f) == 1 && fwrite(root, 32, 1, f) == 1;
+    for (uint32_t i = 0; i < count; i++) {
+        ok = ok && fwrite(records[i].sha3, 32, 1, f) == 1 &&
+             fwrite(&records[i].offset, 8, 1, f) == 1 &&
+             fwrite(&records[i].size, 4, 1, f) == 1 &&
+             fwrite(&records[i].file_index, 1, 1, f) == 1;
+    }
+    return fclose(f) == 0 && ok;
+}
+
+/* Cache three records against the block file and build the manifest from
+ * it, reporting how many chunks are served. The first and last records are
+ * real and are the only ones the loader re-reads, so nothing but the size
+ * check can reject the middle one. */
+static bool manifest_cache_serves(const char *dir, uint32_t middle_size,
+                                  uint32_t *served)
+{
+    struct file_chunk record;
+    bounds_block_chunk(&record);
+    struct file_chunk records[3] = {record, record, record};
+    records[1].size = middle_size;
+    struct file_manifest fm;
+    memset(&fm, 0, sizeof(fm));
+    bool ok = write_manifest_cache(dir, records, 3) && file_manifest_build(&fm, dir);
+    *served = fm.num_chunks;
+    return ok;
+}
+
+static int test_manifest_cache_rejects_bad_chunk_size(void)
+{
+    printf("file_controller: manifest cache rejects an out-of-range chunk size... ");
+    char dir[256], blk[320];
+    bounds_block_dir(dir, sizeof(dir), blk, sizeof(blk));
+    static const uint32_t bad[] = {0, FILE_CHUNK_SIZE + 1, UINT32_MAX};
+    uint32_t served = 0;
+    /* Control: with every size in range the same three records are served
+     * from the cache, so a rebuild below is the size check's doing. */
+    bool ok = manifest_cache_serves(dir, 4096, &served) && served == 3;
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        ok = manifest_cache_serves(dir, bad[i], &served) && served == 1 && ok;
+    cleanup_file_controller_test_dir(dir);
+    if (ok) printf("OK\n");
+    else { printf("FAIL\n"); return 1; }
+    return 0;
+}
+
+/* Run getfilemanifest through its registered handler, release the reply and
+ * report whether every JSON block it made was released with it. With
+ * fail_attach set, the allocation of the reply's "chunks" key fails: the
+ * one path on which the finished chunks array is not attached. */
+static bool getfilemanifest_reply_released(const struct rpc_table *table,
+                                           uint32_t chunks, bool fail_attach)
+{
+    const struct rpc_command *cmd = rpc_table_find(table, "getfilemanifest");
+    struct json_value params, result;
+    json_init(&params);
+    json_init(&result);
+    json_set_array(&params);
+    size_t live = json_test_live_blocks();
+    /* Keys are duplicated in push order: three on the reply, then sha3,
+     * size, file_index and offset per chunk, then "chunks" itself. */
+    if (fail_attach)
+        zcl_alloc_fault_fail_nth("json_push_kv_key", 3 + 4 * chunks + 1);
+    bool ok = cmd && cmd->actor(&params, false, &result);
+    bool attached = json_get(&result, "chunks") != NULL;
+    json_free(&result);
+    json_free(&params);
+    /* The fault must have fired inside the handler, not be left armed. */
+    bool fired = !fail_attach || zcl_alloc_fault_armed_label() == NULL;
+    zcl_alloc_fault_clear();
+    return ok && attached != fail_attach && fired && json_test_live_blocks() == live;
+}
+
+static int test_getfilemanifest_rpc_releases_json(void)
+{
+    printf("file_controller: getfilemanifest releases its chunk and array temporaries... ");
+    char dir[256], blk[320];
+    bounds_block_dir(dir, sizeof(dir), blk, sizeof(blk));
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_file_rpc_commands(&table);
+    file_controller_init(dir);
+    bool ok = file_controller_refresh_manifest();
+    ok = getfilemanifest_reply_released(&table, 1, false) && ok;
+    ok = getfilemanifest_reply_released(&table, 1, true) && ok;
+    file_controller_init(NULL);
+    cleanup_file_controller_test_dir(dir);
+    if (ok) printf("OK\n");
+    else { printf("FAIL\n"); return 1; }
+    return 0;
+}
+
 int test_file_controller(void)
 {
     int failures = 0;
@@ -1565,6 +1725,9 @@ int test_file_controller(void)
     failures += test_file_export_snapshot_fail_closes_partial();
     failures += test_file_export_snapshot_rejects_overlong_datadir();
     failures += test_file_export_snapshot_rejects_empty_datadir();
+    failures += test_chunk_read_rejects_bad_size();
+    failures += test_manifest_cache_rejects_bad_chunk_size();
+    failures += test_getfilemanifest_rpc_releases_json();
 
     return failures;
 }
