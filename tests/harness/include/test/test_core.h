@@ -815,6 +815,7 @@ int test_wallet_destruction_drill(void);
 int test_log_json(void);
 int test_http_middleware(void);
 int test_rpc_timeout(void);
+int test_rpc_metrics(void);
 int test_wallet_keystore(void);
 int test_wallet_sqlite_enc(void);
 int test_wallet_lock_shielded(void);

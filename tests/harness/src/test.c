@@ -1754,6 +1754,7 @@ static void run_full_suite_crypto_and_wallet(int *failures)
     *failures += test_log_json();
     *failures += test_http_middleware();
     *failures += test_rpc_timeout();
+    *failures += test_rpc_metrics();
     *failures += test_wallet_keystore();
     *failures += test_wallet_sqlite_enc();
     { extern int test_zcl_result(void); *failures += test_zcl_result(); }
