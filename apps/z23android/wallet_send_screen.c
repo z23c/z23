@@ -60,7 +60,17 @@ void wss_format_zat(uint64_t zat, char *out, size_t cap)
     if (n) snprintf(out, cap, "%llu.%s ZCL", (unsigned long long)whole, digits);
     else snprintf(out, cap, "%llu ZCL", (unsigned long long)whole);
 }
-/* The memo is shown as data in its own field. memo is valid UTF-8, so every lead byte has its tail. */
+/* Decode only after validation, so every lead byte has its tail. */
+static size_t memo_character(const uint8_t *m, char out[16])
+{
+    size_t n = m[0] < 0x80 ? 1 : m[0] < 0xe0 ? 2 : m[0] < 0xf0 ? 3 : 4;
+    uint32_t cp = n == 1 ? m[0] : m[0] & (0xffu >> (n + 1));
+    for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (m[k] & 0x3f);
+    if (zapp_pay_cp_hidden(cp)) snprintf(out, 16, "<U+%04X>", (unsigned)cp);
+    else { memcpy(out, m, n); out[n] = 0; }
+    return n;
+}
+/* The memo is shown as data in its own field, with only complete characters or control labels. */
 static void fill_memo(const struct zapp_payment *pay, struct wss_view *v)
 {
     v->memo_label[0] = v->memo[0] = 0;
@@ -74,11 +84,11 @@ static void fill_memo(const struct zapp_payment *pay, struct wss_view *v)
     }
     snprintf(v->memo_label, sizeof(v->memo_label), "Memo");
     for (size_t i = 0; i < len;) {
-        size_t n = m[i] < 0x80 ? 1 : m[i] < 0xe0 ? 2 : m[i] < 0xf0 ? 3 : 4;
-        uint32_t cp = n == 1 ? m[i] : m[i] & (0xffu >> (n + 1));
-        for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (m[i + k] & 0x3f);
-        if (zapp_pay_cp_hidden(cp)) o += (size_t)snprintf(v->memo + o, sizeof(v->memo) - o, "<U+%04X>", (unsigned)cp);
-        else { memcpy(v->memo + o, m + i, n); o += n; v->memo[o] = 0; }
+        char character[16];
+        size_t n = memo_character(m + i, character), written = strlen(character);
+        if (written >= sizeof(v->memo) - o) break;
+        memcpy(v->memo + o, character, written + 1);
+        o += written;
         i += n;
     }
 }

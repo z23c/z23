@@ -25,13 +25,24 @@ static const char *wanted(const struct zw_model *m)
 
 static void not_found_text(const struct zw_model *m, char *buf, size_t cap)
 {
-    size_t o = (size_t)snprintf(buf, cap, "Couldn't find %s on this computer.\n", wanted(m));
-    if (m->report.ntried == 0 && o < cap)
-        o += (size_t)snprintf(buf + o, cap - o, "No folder could be searched.\n");
-    for (size_t i = 0; i < m->report.ntried && o < cap; i++)
-        o += (size_t)snprintf(buf + o, cap - o, "%s " DASH " %s\n", m->report.tried[i].path,
-                              m->report.tried[i].reason);
-    if (o >= cap) return;
+    if (!cap) return;
+    int r = snprintf(buf, cap, "Couldn't find %s on this computer.\n", wanted(m));
+    if (r < 0) { buf[0] = 0; return; }
+    if ((size_t)r >= cap) return;
+    size_t o = (size_t)r;
+    if (m->report.ntried == 0) {
+        r = snprintf(buf + o, cap - o, "No folder could be searched.\n");
+        if (r < 0) { buf[o] = 0; return; }
+        if ((size_t)r >= cap - o) return;
+        o += (size_t)r;
+    }
+    for (size_t i = 0; i < m->report.ntried; i++) {
+        r = snprintf(buf + o, cap - o, "%s " DASH " %s\n", m->report.tried[i].path,
+                     m->report.tried[i].reason);
+        if (r < 0) { buf[o] = 0; return; }
+        if ((size_t)r >= cap - o) return;
+        o += (size_t)r;
+    }
     if (m->requested == ZW_PROFILE_RELEASE2)
         snprintf(buf + o, cap - o, "Start your private Ironwood node, then choose Try again. "
                  "For a custom node folder, run z23-wallet --node=ironwood-testnet --datadir=\"<Ironwood data folder>\".");

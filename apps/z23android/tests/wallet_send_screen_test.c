@@ -920,6 +920,26 @@ static void memo_cannot_spoof_a_line(void)
     wss_destroy(s);
 }
 
+static void packed_hidden_memo_preserves_fields(void)
+{
+    struct zapp_payment p = pay_of(priv, "?amount=0.5");
+    struct fake f; fake_init(&f);
+    struct wss *s = reviewed(&f, &p);
+    struct wss_view before = view_of(s), after;
+    char packed[ZAPP_PAY_MEMO_MAX];
+    memset(packed, '\x01', sizeof(packed));
+    wss_edit_memo(s, packed, sizeof(packed)); drain(&f);
+    after = view_of(s);
+    assert(strlen(after.memo) == 8 * sizeof(packed));
+    for (size_t i = 0; i < sizeof(packed); ++i) assert(!memcmp(after.memo + 8 * i, "<U+0001>", 8));
+    assert(!strcmp(after.memo_label, "Memo"));
+    assert(!memcmp(after.remains, before.remains, sizeof(after.remains)));
+    assert(!memcmp(after.warning, before.warning, sizeof(after.warning)));
+    assert(!memcmp(after.note, before.note, sizeof(after.note)));
+    assert(!strcmp(after.amount, before.amount) && !strcmp(after.address, before.address));
+    assert(wss_destroy(s));
+}
+
 /* The commit carries the fee the owner saw; a fee that moved since the plan makes a new review. */
 static void the_commit_carries_the_planned_fee(void)
 {
@@ -1722,6 +1742,7 @@ int main(void)
     an_adopted_flow_is_bound_to_the_new_window();
     an_unprotectable_new_window_keeps_the_flow_hidden();
     memo_cannot_spoof_a_line();
+    packed_hidden_memo_preserves_fields();
     the_commit_carries_the_planned_fee();
     the_node_replay_reads_as_sent();
     outcome_mapping_is_pinned();

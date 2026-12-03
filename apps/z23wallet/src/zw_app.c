@@ -526,14 +526,25 @@ static void set_menu(struct app *a, enum zw_menu m)
     a->model_dirty = true;
 }
 
+static size_t tried_details(const struct zw_model *m, char *buf, size_t cap)
+{
+    if (!cap) return 0;
+    size_t o = 0;
+    buf[0] = 0;
+    for (size_t i = 0; i < m->report.ntried && o < cap - 1; i++) {
+        int r = snprintf(buf + o, cap - o, "%s - %s\n", m->report.tried[i].path,
+                         m->report.tried[i].reason);
+        if (r < 0) { buf[o] = 0; break; }
+        if ((size_t)r >= cap - o) { o = cap - 1; break; }
+        o += (size_t)r;
+    }
+    return o;
+}
+
 static void copy_details(struct app *a)
 {
     char buf[ZW_TRIED_MAX * (ZW_PATH + 64) + 64];
-    size_t o = 0;
-    buf[0] = 0;
-    for (size_t i = 0; i < a->model.report.ntried && o < sizeof(buf); i++)
-        o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%s - %s\n", a->model.report.tried[i].path,
-                              a->model.report.tried[i].reason);
+    size_t o = tried_details(&a->model, buf, sizeof(buf));
     if (!o) zw_connect_text(&a->model, buf, sizeof(buf));
     copy_text(a, buf, "Copied to clipboard");
 }

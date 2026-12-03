@@ -1,4 +1,18 @@
 /* Copyright 2026 Rhett Creighton. SPDX-License-Identifier: Apache-2.0 */
+#include <stdbool.h>
+#include <stdio.h>
+
+/* One bounded write: snprintf's return value is never used as a buffer offset. */
+static void misuse_detail(char *detail, size_t cap, bool accepted, bool auth_required,
+                          int keystore_code, bool other_cipher, bool control_ok, const char *exception)
+{
+    char control[40] = "";
+    if (other_cipher) snprintf(control, sizeof(control), " authenticated_cipher_ok=%d", control_ok);
+    snprintf(detail, cap, "accepted=%d auth_required=%d keystore_code=%d%s exception=%s",
+             accepted, auth_required, keystore_code, control, exception);
+}
+
+#ifdef __ANDROID__
 #include "device_key_probe.h"
 #include "base/cleanse.h"
 #include "device_key.h"
@@ -128,9 +142,8 @@ static enum zapp_devkey_status misuse(const struct zapp_devkey_ops *ops, struct 
     enum zapp_devkey_status st = zapp_devkey_prepare(ops, NULL, &info);
     if (st == ZAPP_DEVKEY_OK) st = zapp_devkey_jni_misuse(state, other_cipher, &result);
     if (st != ZAPP_DEVKEY_OK) return st;
-    int len = snprintf(detail, cap, "accepted=%d auth_required=%d keystore_code=%d", result.accepted, result.auth_required, result.keystore_code);
-    if (other_cipher && len > 0 && (size_t)len < cap) len += snprintf(detail + len, cap - (size_t)len, " authenticated_cipher_ok=%d", result.control_ok);
-    if (len > 0 && (size_t)len < cap) (void)snprintf(detail + len, cap - (size_t)len, " exception=%s", result.exception);
+    misuse_detail(detail, cap, result.accepted, result.auth_required, result.keystore_code,
+                  other_cipher, result.control_ok, result.exception);
     return result.accepted || !result.auth_required || (other_cipher && !result.control_ok) ? ZAPP_DEVKEY_ERROR : ZAPP_DEVKEY_OK;
 }
 /* Plants a blob of the 30 second window design and unwraps it: expected old_format with no prompt. */
@@ -234,3 +247,4 @@ void zapp_devkey_probe(ANativeActivity *activity, enum zapp_devkey_probe_event e
         atomic_flag_clear(&busy);
     } else if (!start_job(activity, cmd)) atomic_flag_clear(&busy);
 }
+#endif
