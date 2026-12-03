@@ -246,32 +246,51 @@ bool db_tx_prepare_bulk_load(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
         return false;
-    sqlite3_exec(ndb->db, "PRAGMA synchronous=OFF", NULL, NULL, NULL);
-    sqlite3_exec(ndb->db, "PRAGMA cache_size=-524288", NULL, NULL, NULL);
-    sqlite3_exec(ndb->db, "PRAGMA wal_autocheckpoint=0", NULL, NULL, NULL);
-    sqlite3_busy_timeout(ndb->db, 30000);
-    sqlite3_exec(ndb->db, "DROP INDEX IF EXISTS idx_tx_block",
-                 NULL, NULL, NULL);
-    sqlite3_exec(ndb->db, "DROP INDEX IF EXISTS idx_tx_height",
-                 NULL, NULL, NULL);
-    return db_tx_delete_all(ndb);
+    bool ok = node_db_exec(ndb, "PRAGMA synchronous=OFF");
+    ok &= node_db_exec(ndb, "PRAGMA cache_size=-524288");
+    ok &= node_db_exec(ndb, "PRAGMA wal_autocheckpoint=0");
+    ok &= sqlite3_busy_timeout(ndb->db, 30000) == SQLITE_OK;
+    ok &= node_db_exec(ndb, "DROP INDEX IF EXISTS idx_tx_block");
+    ok &= node_db_exec(ndb, "DROP INDEX IF EXISTS idx_tx_height");
+    if (ok && db_tx_delete_all(ndb))
+        return true;
+    /* Log setup error before cleanup overwrites sqlite3_errmsg(ndb->db). */
+    LOG_ERROR("tx_index", "bulk load setup failed: %s", sqlite3_errmsg(ndb->db));
+    /* A failed setup must not strand the bulk cache on this connection. */
+    if (!db_tx_finalize_bulk_load(ndb))
+        LOG_ERROR("tx_index", "bulk load setup failure: cleanup failed");
+    return false;
 }
 
 bool db_tx_finalize_bulk_load(struct node_db *ndb)
 {
     if (!ndb || !ndb->open)
         return false;
-    sqlite3_exec(ndb->db,
-        "CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_hash)",
-        NULL, NULL, NULL);
-    sqlite3_exec(ndb->db,
-        "CREATE INDEX IF NOT EXISTS idx_tx_height ON transactions(block_height)",
-        NULL, NULL, NULL);
-    sqlite3_exec(ndb->db, "PRAGMA synchronous=NORMAL", NULL, NULL, NULL);
-    sqlite3_exec(ndb->db, "PRAGMA wal_autocheckpoint=1000", NULL, NULL, NULL);
-    sqlite3_wal_checkpoint_v2(ndb->db, NULL,
+    /* Attempt every restore even when an earlier index or PRAGMA fails. */
+    bool ok = node_db_exec(ndb,
+        "CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_hash)");
+    ok &= node_db_exec(ndb,
+        "CREATE INDEX IF NOT EXISTS idx_tx_height ON transactions(block_height)");
+    ok &= node_db_exec(ndb, "PRAGMA synchronous=NORMAL");
+    ok &= node_db_exec(ndb, "PRAGMA wal_autocheckpoint=1000");
+    int ckpt_rc = sqlite3_wal_checkpoint_v2(ndb->db, NULL,
         SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
-    return true;
+    if (ckpt_rc == SQLITE_BUSY) {
+        LOG_WARN("tx_index", "bulk load WAL truncate deferred (reader busy)");
+    } else if (ckpt_rc != SQLITE_OK) {
+        LOG_ERROR("tx_index", "bulk load WAL truncate failed (%d): %s",
+                  ckpt_rc, sqlite3_errmsg(ndb->db));
+        ok = false;
+    }
+    if (!node_db_restore_cache_size(ndb)) {
+        LOG_ERROR("tx_index", "bulk load cache_size restore failed: %s",
+                  sqlite3_errmsg(ndb->db));
+        ok = false;
+    }
+    ok &= node_db_exec(ndb, "PRAGMA shrink_memory");
+    if (!ok)
+        LOG_FAIL("tx_index", "bulk load finalization failed");
+    return ok;
 }
 
 bool db_tx_configure_additive_build(struct node_db *ndb)

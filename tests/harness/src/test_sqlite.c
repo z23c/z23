@@ -2655,6 +2655,49 @@ static bool sqlite_test_turbo_cache(struct node_db *ndb, int64_t kib)
            sqlite_test_cache_pages(ndb) == -kib;
 }
 
+static int sqlite_test_bulk_pragma(void *ctx, int action, const char *name,
+                                  const char *value, const char *db,
+                                  const char *trigger)
+{
+    (void)value;
+    (void)db;
+    (void)trigger;
+    if (action == SQLITE_PRAGMA && name && strcmp(name, "shrink_memory") == 0)
+        (*(int *)ctx)++;
+    return SQLITE_OK;
+}
+
+static bool sqlite_test_tx_bulk_failures(struct node_db *ndb, int64_t steady,
+                                          int *shrinks)
+{
+    /* Index recreation failure must still restore and shrink the cache. */
+    bool ok = db_tx_prepare_bulk_load(ndb) &&
+              node_db_exec(ndb, "DROP TABLE transactions");
+    ok &= !db_tx_finalize_bulk_load(ndb);
+    ok &= sqlite_test_cache_pages(ndb) == steady && *shrinks == 2;
+    /* Setup failure also cleans up the elevated cache. */
+    ok &= !db_tx_prepare_bulk_load(ndb);
+    ok &= sqlite_test_cache_pages(ndb) == steady && *shrinks == 3;
+    return ok;
+}
+
+static bool sqlite_test_tx_bulk_cache(struct node_db *ndb)
+{
+    int64_t steady = sqlite_test_cache_pages(ndb);
+    int shrinks = 0;
+    bool ok = steady < 0 && steady > -524288;
+    ok = ok && sqlite3_set_authorizer(ndb->db, sqlite_test_bulk_pragma,
+                                      &shrinks) == SQLITE_OK;
+    ok = ok && db_tx_prepare_bulk_load(ndb) &&
+         sqlite_test_cache_pages(ndb) == -524288;
+    ok = ok && db_tx_finalize_bulk_load(ndb) &&
+         sqlite_test_cache_pages(ndb) == steady && shrinks == 1;
+    if (ok)
+        ok = sqlite_test_tx_bulk_failures(ndb, steady, &shrinks);
+    int rc = sqlite3_set_authorizer(ndb->db, NULL, NULL);
+    return ok && rc == SQLITE_OK;
+}
+
 /* Bulk-mode exits (normal mode, turbo fallback, snapshot receive exit) all
  * restore through node_db_restore_cache_size; none may leave a larger cache. */
 static bool sqlite_test_restore_keeps_budget(struct node_db *ndb)
@@ -2772,6 +2815,7 @@ static void check_sqlite_47_sqlite_pragma_tuning_honors_constrained_(int *failur
     int64_t cache_pages = ok ? sqlite_test_cache_pages(&ndb) : 0;
     ok = ok && cache_pages == -(16 * 1024);
     ok = ok && sqlite_test_restore_keeps_budget(&ndb);
+    ok = ok && sqlite_test_tx_bulk_cache(&ndb);
     cache_pages = sqlite_test_cache_pages(&ndb);
     ok = ok && node_db_recommended_mmap_bytes() == 0;
     if (ndb.open) node_db_close(&ndb);
