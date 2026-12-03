@@ -1010,10 +1010,60 @@ static int check_zcl_malloc_zero_and_small_sizes(void)
     return failures;
 }
 
+static int check_event_dump_bounds(void)
+{
+    int failures = 0;
+    TEST("event JSON tiny buffers and truncated entries remain bounded") {
+        char payload[250];
+        memset(payload, 'x', sizeof(payload));
+        event_log_init();
+        event_emit(EV_NODE_STARTING, UINT32_MAX, "short", 5);
+        event_emit(EV_NODE_STARTING, UINT32_MAX, payload, sizeof(payload));
+        ASSERT_EQ(event_dump_json(NULL, 10, 1), 0);
+        ASSERT_EQ(event_dump_json_filtered(NULL, 10, 1, "sys."), 0);
+        for (size_t cap = 0; cap < 400; cap++) {
+            char buf[401];
+            memset(buf, 'Q', sizeof(buf));
+            size_t n = event_dump_json(buf, cap, 2);
+            ASSERT_EQ(buf[cap], 'Q');
+            if (cap == 0) { ASSERT_EQ(n, 0); continue; }
+            ASSERT(n < cap);
+            ASSERT_EQ(buf[n], '\0');
+            if (cap > 2) { ASSERT_EQ(buf[0], '['); ASSERT_EQ(buf[n - 1], ']'); }
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int check_filtered_event_dump_bounds(void)
+{
+    int failures = 0;
+    TEST("filtered event JSON rolls back entries and terminates empty arrays") {
+        for (size_t cap = 0; cap < 400; cap++) {
+            char buf[401];
+            memset(buf, 'Q', sizeof(buf));
+            size_t n = event_dump_json_filtered(buf, cap, 2, "sys.");
+            ASSERT_EQ(buf[cap], 'Q');
+            if (cap == 0) { ASSERT_EQ(n, 0); continue; }
+            ASSERT(n < cap);
+            ASSERT_EQ(buf[n], '\0');
+            if (cap > 2) { ASSERT_EQ(buf[0], '['); ASSERT_EQ(buf[n - 1], ']'); }
+            n = event_dump_json_filtered(buf, cap, 0, "sys.");
+            ASSERT(n < cap);
+            ASSERT_EQ(buf[n], '\0');
+        }
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_robustness(void)
 {
     int failures = 0;
     setup_robustness_datadir();
+    failures += check_event_dump_bounds();
+    failures += check_filtered_event_dump_bounds();
 
     failures += check_store_null_and_product_inputs();
     failures += check_store_order_and_unknown_paths();

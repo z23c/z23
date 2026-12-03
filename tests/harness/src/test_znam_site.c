@@ -99,6 +99,30 @@ static void solve_name_pow(const char *name, char ts_out[32], char nonce_out[32]
     snprintf(nonce_out, 32, "%llu", (unsigned long long)pow.nonce);
 }
 
+static int t_redirect_bounds(void)
+{
+    int failures = 0;
+    uint8_t tiny[9];
+    const size_t capacities[] = { 1, 2, 8 };
+    for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); i++) {
+        size_t cap = capacities[i];
+        memset(tiny, 0xA5, sizeof(tiny));
+        size_t n = name_site_handle_request("GET", "/n/onionpri", NULL, 0,
+                                             tiny, cap);
+        TS_CHECK("redirect reports stored bytes", n == cap - 1);
+        TS_CHECK("redirect terminates within capacity", tiny[cap - 1] == 0);
+        TS_CHECK("redirect preserves guard byte", tiny[cap] == 0xA5);
+        TS_CHECK("redirect preserves prefix", memcmp(tiny, "HTTP/1.", cap - 1) == 0);
+    }
+    tiny[0] = 0xA5;
+    TS_CHECK("zero capacity returns zero",
+        name_site_handle_request("GET", "/n/onionpri", NULL, 0, tiny, 0) == 0);
+    TS_CHECK("zero capacity writes nothing", tiny[0] == 0xA5);
+    TS_CHECK("null response returns zero",
+        name_site_handle_request("GET", "/n/onionpri", NULL, 0, NULL, 8) == 0);
+    return failures;
+}
+
 static int t_resolution_precedence(void)
 {
     int failures = 0;
@@ -111,6 +135,7 @@ static int t_resolution_precedence(void)
     TS_CHECK("seed onionpri", seed_name(&ndb, "onionpri", ZNAM_TYPE_ONION,
                                         "aaaa.onion"));
     db_znam_text_save(&ndb, "onionpri", "url", "http://example.com");
+    failures += t_redirect_bounds();
 
     /* onion via explicit text record (primary is a t-addr) → onion still wins */
     TS_CHECK("seed oniontxt", seed_name(&ndb, "oniontxt", ZNAM_TYPE_TADDR,

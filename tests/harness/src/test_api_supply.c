@@ -5,6 +5,40 @@
 
 #include "test/api_test_fixtures.h"
 
+size_t compute_supply_legacy(uint8_t *r, size_t max);
+
+static int supply_bounds_rpc(const char *method, const char *params,
+                             char *out, size_t max)
+{
+    (void)params;
+    if (strcmp(method, "getblockcount") != 0) return -1;
+    return snprintf(out, max, "{\"result\":9}");
+}
+
+static int check_legacy_supply_bounds(void)
+{
+    int failures = 0;
+    uint8_t tiny[9];
+    const size_t capacities[] = { 1, 2, 8 };
+    api_test_set_rpc_call(supply_bounds_rpc);
+    for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); i++) {
+        size_t cap = capacities[i];
+        memset(tiny, 0xA5, sizeof(tiny));
+        size_t n = compute_supply_legacy(tiny, cap);
+        if (n != cap - 1) failures++;
+        if (tiny[cap - 1] != 0) failures++;
+        if (tiny[cap] != 0xA5) failures++;
+        if (memcmp(tiny, "HTTP/1.", cap - 1) != 0) failures++;
+    }
+    tiny[0] = 0xA5;
+    if (compute_supply_legacy(tiny, 0) != 0) failures++;
+    if (tiny[0] != 0xA5) failures++;
+    if (compute_supply_legacy(NULL, sizeof(tiny)) != 0) failures++;
+    api_test_set_rpc_call(NULL);
+    printf("api: legacy supply output bounds... %s\n", failures ? "FAIL" : "OK");
+    return failures;
+}
+
 /* Exact supply values at fixed pre-Buttercup heights. */
 static int check_supply_at_fixed_heights(void)
 {
@@ -214,6 +248,7 @@ int api_supply_focused_tests(void)
     failures += check_supply_monotonicity_and_ceiling();
     failures += check_era_increment_and_zcl_conversion();
     failures += check_supply_route_responses();
+    failures += check_legacy_supply_bounds();
 
     return failures;
 }

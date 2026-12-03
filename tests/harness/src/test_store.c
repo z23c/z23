@@ -1074,6 +1074,39 @@ static int test_store_token_gated_access(void)
     return failures;
 }
 
+static int test_store_error_bounds(const char *csrf)
+{
+    int failures = 0;
+    const size_t capacities[] = { 1, 2, 8 };
+    uint8_t tiny[9];
+    for (size_t i = 0; i < sizeof(capacities) / sizeof(capacities[0]); i++) {
+        char ts[32], nonce[32], body[384];
+        if (!solve_store_pow_fields(1, ts, sizeof(ts), nonce, sizeof(nonce)))
+            return failures + 1;
+        snprintf(body, sizeof(body),
+            "customer_addr=t1YRBXKYLhrb4X8sTkBeRysAzBTMMHpUXrn"
+            "&csrf_token=%s&pow_ts=%s&pow_nonce=%s", csrf, ts, nonce);
+        memset(tiny, 0xA5, sizeof(tiny));
+        app_runtime_set_current(NULL);
+        size_t cap = capacities[i];
+        size_t n = store_handle_request("POST", "/store/buy/1",
+            (const uint8_t *)body, strlen(body), tiny, cap, test_datadir);
+        app_runtime_set_current(&g_store_test_rt);
+        if (n != cap - 1) failures++;
+        if (tiny[cap - 1] != 0) failures++;
+        if (tiny[cap] != 0xA5) failures++;
+        if (memcmp(tiny, "HTTP/1.", cap - 1) != 0) failures++;
+    }
+    tiny[0] = 0xA5;
+    if (store_handle_request("POST", "/store/buy/1", NULL, 0,
+                             tiny, 0, NULL) != 0) failures++;
+    if (tiny[0] != 0xA5) failures++;
+    if (store_handle_request("POST", "/store/buy/1", NULL, 0,
+                             NULL, sizeof(tiny), NULL) != 0) failures++;
+    printf("store: mint failure response bounds... %s\n", failures ? "FAIL" : "OK");
+    return failures;
+}
+
 static int test_store_null_path(void)
 {
     int failures = 0;
@@ -2134,6 +2167,7 @@ int test_store(void)
     failures += test_store_pow_refuses_no_pow(csrf1);
     failures += test_store_pow_refuses_garbage_and_replay(csrf1);
     failures += test_store_buy_unknown_product();
+    failures += test_store_error_bounds(csrf1);
     failures += test_store_buy_address_refusals(csrf1);
     failures += test_store_orders_without_csrf();
     failures += test_store_csrf_product_mismatch(csrf1);

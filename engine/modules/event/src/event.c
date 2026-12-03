@@ -593,21 +593,33 @@ void event_dump_recent(size_t count)
 
 /* ── JSON dump ───────────────────────────────────────────── */
 
+static size_t escape_json_byte(char *out, unsigned char c)
+{
+    switch (c) {
+    case '"': memcpy(out, "\\\"", 2); return 2;
+    case '\\': memcpy(out, "\\\\", 2); return 2;
+    case '\n': memcpy(out, "\\n", 2); return 2;
+    case '\r': memcpy(out, "\\r", 2); return 2;
+    case '\t': memcpy(out, "\\t", 2); return 2;
+    default: break;
+    }
+    if (c < 0x20) {
+        int n = snprintf(out, 7, "\\u%04x", c);
+        if (n < 0) return 0;
+        return (size_t)n < 7 ? (size_t)n : 6;
+    }
+    out[0] = (char)c;
+    return 1;
+}
+
 static size_t json_escape(char *out, size_t out_size,
                            const char *s, size_t len)
 {
     size_t w = 0;
-    for (size_t i = 0; i < len && w + 6 < out_size; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '"')       { out[w++] = '\\'; out[w++] = '"'; }
-        else if (c == '\\') { out[w++] = '\\'; out[w++] = '\\'; }
-        else if (c == '\n') { out[w++] = '\\'; out[w++] = 'n'; }
-        else if (c == '\r') { out[w++] = '\\'; out[w++] = 'r'; }
-        else if (c == '\t') { out[w++] = '\\'; out[w++] = 't'; }
-        else if (c < 0x20)  { w += (size_t)snprintf(out + w, out_size - w,
-                                                     "\\u%04x", c); }
-        else                { out[w++] = (char)c; }
-    }
+    if (out_size == 0) return 0;
+    for (size_t i = 0; i < len && out_size - w > 6; i++)
+        w += escape_json_byte(out + w, (unsigned char)s[i]);
+    out[w] = '\0';
     return w;
 }
 
@@ -618,20 +630,29 @@ static size_t format_payload_escaped(char *out, size_t out_size,
                                      const uint8_t *payload, uint32_t len)
 {
     size_t elen = 0;
-    if (len == 0)
+    if (out_size == 0)
         return 0;
+    out[0] = '\0';
     if (payload_is_text(payload, len)) {
         elen = json_escape(out, out_size, (const char *)payload, len);
     } else {
-        for (uint32_t j = 0; j < len && elen + 2 < out_size; j++)
-            elen += (size_t)snprintf(out + elen, out_size - elen,
-                                     "%02x", payload[j]);
+        for (uint32_t j = 0; j < len && out_size - elen > 2; j++) {
+            size_t avail = out_size - elen;
+            int n = snprintf(out + elen, avail, "%02x", payload[j]);
+            if (n < 0) break;
+            if ((size_t)n >= avail) { elen = out_size - 1; break; }
+            elen += (size_t)n;
+        }
+        out[elen] = '\0';
     }
     return elen;
 }
 
 size_t event_dump_json(char *buf, size_t buf_size, size_t count)
 {
+    if (!buf || buf_size == 0) return 0;
+    buf[0] = '\0';
+    if (buf_size < 3) return 0;
     if (!atomic_load(&g_log.initialized))
         return 0;
 
@@ -639,25 +660,25 @@ size_t event_dump_json(char *buf, size_t buf_size, size_t count)
     if (count > EVENT_LOG_SIZE) count = EVENT_LOG_SIZE;
     uint64_t start = end > count ? end - count : 0;
 
-    size_t w = 0;
-    if (w < buf_size) buf[w++] = '[';
+    size_t w = 1;
+    buf[0] = '[';
 
-    bool first = true;
-    for (uint64_t i = start; i < end && w + 256 < buf_size; i++) {
+    for (uint64_t i = start; i < end; i++) {
         const struct event *ev = &g_log.ring[i & EVENT_LOG_MASK];
         uint64_t seq = atomic_load_explicit(&ev->sequence,
                                              memory_order_acquire);
         if (seq != i + 1) continue;
 
-        if (!first && w < buf_size) buf[w++] = ',';
-        first = false;
+        size_t entry_start = w;
+        if (w > 1) buf[w++] = ',';
 
         /* Payload as escaped string */
         char escaped[256];
         size_t elen = format_payload_escaped(escaped, sizeof(escaped),
                                              ev->payload, ev->payload_len);
 
-        w += (size_t)snprintf(buf + w, buf_size - w,
+        size_t avail = buf_size - w - 1;
+        int n = snprintf(buf + w, avail,
             "{\"seq\":%llu,\"ts\":%lld,\"type\":\"%s\","
             "\"peer\":%u,\"data\":\"%.*s\"}",
             (unsigned long long)(i),
@@ -665,10 +686,15 @@ size_t event_dump_json(char *buf, size_t buf_size, size_t count)
             event_type_name(ev->type),
             ev->peer_id,
             (int)elen, escaped);
+        if (n < 0 || (size_t)n >= avail) {
+            w = entry_start;
+            break;
+        }
+        w += (size_t)n;
     }
 
-    if (w < buf_size) buf[w++] = ']';
-    if (w < buf_size) buf[w] = '\0';
+    buf[w++] = ']';
+    buf[w] = '\0';
     return w;
 }
 
@@ -677,9 +703,10 @@ size_t event_dump_json(char *buf, size_t buf_size, size_t count)
  * empty-array result. */
 static size_t write_empty_json_array(char *buf, size_t buf_size)
 {
-    if (buf_size > 0) buf[0] = '[';
-    if (buf_size > 1) buf[1] = ']';
-    if (buf_size > 2) buf[2] = '\0';
+    if (!buf || buf_size == 0) return 0;
+    buf[0] = '\0';
+    if (buf_size < 3) return 0;
+    memcpy(buf, "[]", 3);
     return 2;
 }
 
@@ -715,41 +742,49 @@ static size_t write_matched_events_json(char *buf, size_t buf_size,
                                         const uint64_t *matches,
                                         size_t matched)
 {
-    size_t w = 0;
-    if (w < buf_size) buf[w++] = '[';
+    size_t w = 1;
+    buf[0] = '[';
 
-    bool first = true;
-    for (size_t j = matched; j > 0 && w + 256 < buf_size; j--) {
+    for (size_t j = matched; j > 0; j--) {
         uint64_t seqno = matches[j - 1];
         const struct event *ev = &g_log.ring[seqno & EVENT_LOG_MASK];
         uint64_t seq = atomic_load_explicit(&ev->sequence,
                                              memory_order_acquire);
         if (seq != seqno + 1) continue;
 
-        if (!first && w < buf_size) buf[w++] = ',';
-        first = false;
+        size_t entry_start = w;
+        if (w > 1) buf[w++] = ',';
 
         char escaped[256];
         size_t elen = format_payload_escaped(escaped, sizeof(escaped),
                                              ev->payload, ev->payload_len);
 
-        w += (size_t)snprintf(buf + w, buf_size - w,
+        size_t avail = buf_size - w - 1;
+        int n = snprintf(buf + w, avail,
             "{\"seq\":%llu,\"ts\":%lld,\"type\":\"%s\","
             "\"peer\":%u,\"data\":\"%.*s\"}",
             (unsigned long long)(seqno),
             (long long)ev->timestamp_us,
             event_type_name(ev->type), ev->peer_id,
             (int)elen, escaped);
+        if (n < 0 || (size_t)n >= avail) {
+            w = entry_start;
+            break;
+        }
+        w += (size_t)n;
     }
 
-    if (w < buf_size) buf[w++] = ']';
-    if (w < buf_size) buf[w] = '\0';
+    buf[w++] = ']';
+    buf[w] = '\0';
     return w;
 }
 
 size_t event_dump_json_filtered(char *buf, size_t buf_size, size_t count,
                                  const char *type_prefix)
 {
+    if (!buf || buf_size == 0) return 0;
+    buf[0] = '\0';
+    if (buf_size < 3) return 0;
     if (!atomic_load(&g_log.initialized) || !type_prefix)
         return event_dump_json(buf, buf_size, count);
 

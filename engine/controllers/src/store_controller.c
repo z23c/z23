@@ -18,10 +18,45 @@
 #include "controllers/wallet_controller.h"
 
 /* Forward declarations (helpers that stay static to this file) */
+static size_t store_response_length(int n, size_t max)
+{
+    if (n < 0 || max == 0) return 0;
+    return (size_t)n < max ? (size_t)n : max - 1;
+}
+
 static bool store_csrf_verify(const char *context, const char *provided);
 static bool store_parse_access_query(const char *path,
                                      char *addr, size_t addr_max,
                                      char *token, size_t token_max);
+static bool store_mint_payment_address(const char *datadir, int64_t product_id,
+                                        bool transparent, char *payment_addr,
+                                        size_t payment_max)
+{
+    bool minted;
+    if (transparent) {
+        char mint_err[256] = "";
+        minted = wallet_direct_getnewaddress(payment_addr,
+                                             payment_max,
+                                             mint_err, sizeof(mint_err));
+        if (!minted) {
+            printf("store: CRITICAL — t-address generation failed for "
+                   "product %lld: %s\n",
+                   (long long)product_id,
+                   mint_err[0] ? mint_err : "(no reason given)");
+            fflush(stdout);
+        }
+    } else {
+        minted = zslp_generate_payment_address(datadir, payment_addr,
+                                               payment_max);
+        if (!minted) {
+            printf("store: CRITICAL — z-address generation failed for "
+                   "product %lld\n", (long long)product_id);
+            fflush(stdout);
+        }
+    }
+    return minted;
+}
+
 /* POST /store/buy/:id — create order. This is a request action (it mints a
  * one-time payment address and writes the order row), so it lives in the
  * controller; it calls the store view's render helpers to build the response
@@ -42,44 +77,24 @@ static size_t serve_create_order(sqlite3 *db, int64_t product_id,
     memset(&product, 0, sizeof(product));
 
     if (!db_store_product_find_active(&ndb, product_id, &product)) {
-        return (size_t)snprintf((char *)resp, max,
+        return store_response_length(snprintf((char *)resp, max,
             "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\n"
-            "Connection: close\r\n\r\n<h1>Product not found</h1>");
+            "Connection: close\r\n\r\n<h1>Product not found</h1>"), max);
     }
 
     /* Generate the unique payment address for this order.
      * NEVER fall back to a fake address — that loses user funds. */
     char payment_addr[128];
-    bool minted;
-    if (transparent) {
-        char mint_err[256] = "";
-        minted = wallet_direct_getnewaddress(payment_addr,
-                                             sizeof(payment_addr),
-                                             mint_err, sizeof(mint_err));
-        if (!minted) {
-            printf("store: CRITICAL — t-address generation failed for "
-                   "product %lld: %s\n",
-                   (long long)product_id,
-                   mint_err[0] ? mint_err : "(no reason given)");
-            fflush(stdout);
-        }
-    } else {
-        minted = zslp_generate_payment_address(datadir, payment_addr,
-                                               sizeof(payment_addr));
-        if (!minted) {
-            printf("store: CRITICAL — z-address generation failed for "
-                   "product %lld\n", (long long)product_id);
-            fflush(stdout);
-        }
-    }
+    bool minted = store_mint_payment_address(datadir, product_id, transparent,
+                                              payment_addr, sizeof(payment_addr));
     if (!minted) {
-        return (size_t)snprintf((char *)resp, max,
+        return store_response_length(snprintf((char *)resp, max,
             "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\n"
             "Connection: close\r\n\r\n"
             "<h1>Payment Temporarily Unavailable</h1>"
             "<p>The node is still loading cryptographic keys. "
             "Please try again in a few minutes.</p>"
-            "<p><a href='/store/products'>Back to Store</a></p>");
+            "<p><a href='/store/products'>Back to Store</a></p>"), max);
     }
 
     struct db_store_order order;
@@ -92,9 +107,9 @@ static size_t serve_create_order(sqlite3 *db, int64_t product_id,
     order.status = STORE_ORDER_PENDING;
     if (!db_store_order_save(&ndb, &order)) {
         printf("store: order INSERT failed: %s\n", sqlite3_errmsg(db));
-        return (size_t)snprintf((char *)resp, max,
+        return store_response_length(snprintf((char *)resp, max,
             "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/html\r\n"
-            "Connection: close\r\n\r\n<h1>Order creation failed</h1>");
+            "Connection: close\r\n\r\n<h1>Order creation failed</h1>"), max);
     }
     int64_t order_id = order.id;
 
@@ -566,7 +581,7 @@ size_t store_handle_request(const char *method, const char *path,
                              uint8_t *response, size_t response_max,
                              const char *datadir)
 {
-    if (!path || !response) return 0;
+    if (!path || !response || response_max == 0) return 0;
 
     char db_path[1024];
     snprintf(db_path, sizeof(db_path), "%s/node.db", datadir);

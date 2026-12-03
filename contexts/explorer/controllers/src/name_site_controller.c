@@ -255,10 +255,13 @@ static size_t name_redirect(uint8_t *resp, size_t max, const char *location)
         safe[j++] = c;
     }
     safe[j] = '\0';
-    return (size_t)snprintf((char *)resp, max,
+    if (!resp || max == 0) return 0;
+    int n = snprintf((char *)resp, max,
         "HTTP/1.1 302 Found\r\n"
         "Location: %s\r\n"
         "Connection: close\r\n\r\n", safe);
+    if (n < 0) return 0;
+    return (size_t)n < max ? (size_t)n : max - 1;
 }
 
 /* ── CSRF (mirrors store_controller.c) ──────────────────────────── */
@@ -656,7 +659,7 @@ size_t name_site_handle_request(const char *method, const char *path,
                                 const uint8_t *body, size_t body_len,
                                 uint8_t *response, size_t response_max)
 {
-    if (!path || !response) return 0;
+    if (!path || !response || response_max == 0) return 0;
     struct node_db *ndb = site_ndb();
 
     /* /n/<name>[?type=<t>] — resolve to the hosted site. The optional

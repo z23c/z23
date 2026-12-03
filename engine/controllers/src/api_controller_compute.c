@@ -318,6 +318,7 @@ size_t compute_supply(uint8_t *r, size_t max)
 
 size_t compute_supply_legacy(uint8_t *r, size_t max)
 {
+    if (!r || max == 0) return 0;
     char buf[8192];
 
     if (api_rpc_call("getblockcount", "[]", buf, sizeof(buf)) <= 0)
@@ -331,8 +332,10 @@ size_t compute_supply_legacy(uint8_t *r, size_t max)
                     (double)ZATOSHI_PER_ZCL;
 
     /* Plain number -- CoinGecko expects just a number */
-    return (size_t)snprintf((char *)r, max,
+    int n = snprintf((char *)r, max,
         "%s%.8f", JSON_HEADERS, supply);
+    if (n < 0) return 0;
+    return (size_t)n < max ? (size_t)n : max - 1;
 }
 static size_t compute_hodl_impl(uint8_t *r, size_t max, bool cancellable)
 {
