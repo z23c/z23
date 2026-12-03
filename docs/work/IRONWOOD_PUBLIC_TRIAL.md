@@ -138,6 +138,16 @@ Check the applied height after each generation request. In the private Windows r
   test "$faucet_dir" != "$receiver_dir"
   rpc_f() { z23 "-datadir=$faucet_profile" "-rpcport=$faucet_rpc" "$@"; }
   rpc_r() { z23 "-datadir=$receiver_profile" "-rpcport=$receiver_rpc" "$@"; }
+  generate_applied() {
+    rpc_f generatetoaddress 1 "$faucet_address" > "$trial_evidence/latest-generation.json" || return 1
+    i=0
+    while [ "$(rpc_f getblockcount)" != "$1" ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i+1)); done
+    if [ "$(rpc_f getblockcount)" != "$1" ]; then
+      rpc_f getblockchaininfo > "$trial_evidence/faucet-stalled.json"
+      echo "Faucet did not apply height $1. Inspect latest-generation.json and faucet-stalled.json." >&2
+      return 1
+    fi
+  }
   genesis=0eadaa0b42b377b8d05d1a9b313f1795b8ac4553217a5d06b0f66cddff8c78e7
   test "$(rpc_f getblockchaininfo | "$jsonq" get chain)" = ironwood-rel2
   test "$(rpc_r getblockchaininfo | "$jsonq" get chain)" = ironwood-rel2
@@ -147,15 +157,8 @@ Check the applied height after each generation request. In the private Windows r
   faucet_address=$(rpc_f getnewaddress | tr -d '\"\n\r')
   h=0
   while [ "$h" -lt 101 ]; do
-    rpc_f generatetoaddress 1 "$faucet_address" > "$trial_evidence/latest-generation.json"
     h=$((h+1))
-    i=0
-    while [ "$(rpc_f getblockcount)" != "$h" ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i+1)); done
-    if [ "$(rpc_f getblockcount)" != "$h" ]; then
-      rpc_f getblockchaininfo > "$trial_evidence/faucet-stalled.json"
-      echo "Faucet did not apply height $h. Inspect latest-generation.json and faucet-stalled.json." >&2
-      exit 1
-    fi
+    generate_applied "$h" || exit 1
   done
   test "$(rpc_f getblockcount)" = 101
   # Wait up to 120 seconds for the recipient to synchronize.
@@ -164,7 +167,7 @@ Check the applied height after each generation request. In the private Windows r
   receiver_address=$(rpc_r getnewaddress | tr -d '\"\n\r')
   txid=$(rpc_f sendtoaddress "$receiver_address" 1 | tr -d '\"\n\r')
   printf '%s\n' "$txid" | grep -Eq '^[0-9a-f]{64}$'
-  rpc_f generatetoaddress 1 "$faucet_address"
+  generate_applied 102 || exit 1
   block=$(rpc_f getblockhash 102 | tr -d '\"\n\r')
   printf "%s\n" "$block" > "$trial_evidence/blockhash"
   rpc_f getblock "$block" 1 > "$trial_evidence/block.json"
