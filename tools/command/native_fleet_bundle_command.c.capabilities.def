@@ -1,2 +1,2 @@
 /* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
-ZCL_MODULE_CAPABILITY("tools/command/native_fleet_bundle_command.c", CAP_CLOCK|CAP_FS_WRITE, "Bounds the fetch wait; checked allocation reports failures to stderr")
+ZCL_MODULE_CAPABILITY("tools/command/native_fleet_bundle_command.c", CAP_CLOCK|CAP_FS_WRITE|CAP_NETWORK, "Bounds the fetch wait, reports allocation failures to stderr, and validates numeric endpoint syntax with inet_pton")

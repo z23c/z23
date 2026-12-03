@@ -2076,8 +2076,26 @@ static bool bundle_offer_signed_text(const char *text, const char *peer)
     json_free(&row); return ok;
 }
 
+#define BUNDLE_DIRECT_ENDPOINT "[2001:db8::5]:65535"
+
 static const char *bundle_offer_onion, *bundle_offer_noise;
 static bool bundle_offer_pinned;
+static bool bundle_offer_has_aliases;
+
+/* S59 residents reported the requested endpoint even without a Noise identity. */
+static bool bundle_offer_add_resident_aliases(struct json_value *data)
+{
+    const struct json_value none = {0};
+    return json_push_kv_str(data, "package_root", BUNDLE_TIMEOUT_ROOT) &&
+        json_push_kv_str(data, "file_sha256", BUNDLE_OFFER_SHA) &&
+        json_push_kv_int(data, "file_size_bytes", 23) &&
+        json_push_kv_int(data, "announce_frames_queued", 0) &&
+        (bundle_offer_noise ? json_push_kv_str(data, "peer_identity", bundle_offer_noise)
+                            : json_push_kv(data, "peer_identity", &none)) &&
+        json_push_kv_str(data, "endpoint", BUNDLE_DIRECT_ENDPOINT) &&
+        json_push_kv_str(data, "transport", "direct_tcp");
+}
+
 static char *bundle_offer_rpc(const char *method, const char *params)
 {
     (void)params;
@@ -2091,6 +2109,7 @@ static char *bundle_offer_rpc(const char *method, const char *params)
         json_push_kv_bool(&data, "pinned", bundle_offer_pinned);
     if (bundle_offer_onion) ok = ok && json_push_kv_str(&data, "onion", bundle_offer_onion);
     if (bundle_offer_noise) ok = ok && json_push_kv_str(&data, "noise_peer", bundle_offer_noise);
+    if (bundle_offer_has_aliases) ok = ok && bundle_offer_add_resident_aliases(&data);
     ok = ok && json_push_kv(&body, "data", &data);
     char *wire = ok ? bundle_rpc_wire(&body) : NULL;
     json_free(&data); json_free(&body); return wire;
@@ -2103,6 +2122,12 @@ static bool bundle_offer_next_check(const char *wire, size_t used, const char *p
     if (!pinned) { ok = ok && json_size(next) == 0; json_free(&body); return ok; }
     const struct json_value *step = json_at(next, 0), *input = json_get(step, "input");
     const char *text = json_get_str(json_get(input, "text"));
+    if (!strcmp(peer, BUNDLE_ONION)) {
+        const struct json_value *data = json_get(&body, "data");
+        ok = ok && !strcmp(json_get_str(json_get(data, "transport")), "onion");
+        if (bundle_offer_noise)
+            ok = ok && !strcmp(json_get_str(json_get(data, "peer_identity")), bundle_offer_noise);
+    }
     ok = ok && json_get_bool(json_get(&body, "ok")) && json_size(next) == 1 &&
         bundle_timeout_next_step(step, "fleet.board.post", "scope", "fleet") &&
         !strcmp(json_get_str(json_get(input, "kind")), "offer") &&
@@ -2120,22 +2145,28 @@ static int bundle_case_offer_board_next(void)
         .authority_ceiling = ZCL_COMMAND_AUTH_OWNER};
     struct json_value input = {0}; json_set_object(&input);
     if (!spec || !json_push_kv_str(&input, "file", "/private-file")) return 1;
-    const char *const onions[] = {BUNDLE_ONION, NULL, "127.0.0.1", "bad\" peer=oops", NULL, BUNDLE_ONION};
-    const char *const noises[] = {BUNDLE_NOISE_PEER, BUNDLE_NOISE_PEER, NULL, NULL, "noise:bad", NULL};
-    const char *const peers[] = {BUNDLE_NOISE_PEER, BUNDLE_NOISE_PEER, "", "", "", ""};
+    const struct { const char *onion, *noise, *peer; bool pinned; } cases[] = {
+        {BUNDLE_ONION, BUNDLE_NOISE_PEER, BUNDLE_ONION, true},
+        {NULL, BUNDLE_NOISE_PEER, BUNDLE_NOISE_PEER, true},
+        {BUNDLE_ONION, NULL, BUNDLE_ONION, true},
+        {"127.0.0.1", NULL, "", true},
+        {"bad\" peer=oops", NULL, "", true},
+        {NULL, "noise:bad", "", true},
+        {BUNDLE_ONION, NULL, "", false}
+    };
     node_rpc_client_set_test_hook(bundle_offer_rpc);
-    for (size_t i = 0; i < sizeof(onions) / sizeof(onions[0]); ++i) {
-        bundle_offer_onion = onions[i]; bundle_offer_noise = noises[i]; bundle_offer_pinned = i != 5;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        bundle_offer_onion = cases[i].onion;
+        bundle_offer_noise = cases[i].noise;
+        bundle_offer_pinned = cases[i].pinned;
         char wire[8192]; enum zcl_command_exit code;
         size_t used = zcl_command_registry_execute_json(catalog, spec, &context, &input,
             false, spec->path, "normal", 0, 0, NULL, wire, sizeof(wire), &code);
         SW_CHECK("offer next: schema-valid private suggestion preserves only verified coordinates and safe peer",
-            code == ZCL_COMMAND_EXIT_OK && bundle_offer_next_check(wire, used, peers[i], bundle_offer_pinned));
+            code == ZCL_COMMAND_EXIT_OK && bundle_offer_next_check(wire, used, cases[i].peer, bundle_offer_pinned));
     }
     node_rpc_client_set_test_hook(NULL); json_free(&input); return failures;
 }
-
-#define BUNDLE_DIRECT_ENDPOINT "[2001:db8::5]:65535"
 
 static unsigned bundle_endpoint_calls, bundle_endpoint_dials, bundle_endpoint_steps;
 static bool bundle_endpoint_bad_request;
@@ -2210,7 +2241,9 @@ static int bundle_case_endpoint_validation(void)
         "1.2.3.4:-1", "1.2.3.4:+1", "1.2.3.4:", "host:443", "tcp://1.2.3.4:443",
         "1.2.3.4:443/path", " 1.2.3.4:443", "1.2.3.4:443\n", "1.2.3.4:\t1",
         "[fe80::1%eth0]:2", "1.2.3:1", "256.1.2.3:4", "1.2.3.4.5:1", "::1:2",
-        "[::1]2", "[gg::1]:1"
+        "[::1]2", "[gg::1]:1", "001.2.3.4:1", "1.+2.3.4:1", "1. 2.3.4:1",
+        "[::ffff:127.00.0.1]:2", "[0x1::]:2", "[1:2:3:4:5:6:7:8:]:2",
+        "[1:2:3:4:5:6:7:8::]:2"
     };
     node_rpc_client_set_test_hook(bundle_endpoint_rpc);
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
@@ -2308,6 +2341,23 @@ static int bundle_case_endpoint_offer(void)
     SW_CHECK("board hint gives paired identity and direct route without onion",
         parsed && strstr(text, " peer=" BUNDLE_NOISE_PEER " endpoint=" BUNDLE_DIRECT_ENDPOINT) &&
         !strstr(text, ".onion"));
+    json_free(&next);
+    zcl_command_reply_free(&reply);
+    bundle_offer_has_aliases = true;
+    bundle_offer_noise = NULL;
+    zcl_command_reply_init(&reply, "zcl.fleet_bundle_offer.v1");
+    node_rpc_client_set_test_hook(bundle_endpoint_offer_rpc);
+    zcl_native_handle_fleet_bundle_offer(&request, &reply);
+    node_rpc_client_set_test_hook(NULL);
+    bundle_offer_has_aliases = false;
+    parsed = reply.next_count == 1 &&
+        json_read(&next, reply.next[0].input_json, strlen(reply.next[0].input_json));
+    text = json_get_str(json_get(&next, "text"));
+    const struct json_value *endpoint = json_get(&reply.data, "endpoint");
+    SW_CHECK("endpoint without Noise uses the onion in both forwarded aliases and signed board hint",
+        reply.status == ZCL_COMMAND_STATUS_PASSED && endpoint && endpoint->type == JSON_NULL &&
+        !strcmp(json_get_str(json_get(&reply.data, "transport")), "onion") &&
+        parsed && bundle_offer_signed_text(text, BUNDLE_ONION) && !strstr(text, " endpoint="));
     json_free(&next);
     zcl_command_reply_free(&reply);
     json_free(&input);

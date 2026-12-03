@@ -278,22 +278,26 @@ static void fbc_offer_board_next(struct zcl_command_reply *reply, const char *pe
         LOG_WARN("fleet.bundle", "cannot attach pinned offer board suggestion");
 }
 
-static bool fbc_optional_string(struct json_value *data, const char *key, const char *value)
+static bool fbc_offer_string(struct json_value *data, const char *key, const char *value)
 {
+    /* A forwarding CLI can receive route aliases from an older resident. */
+    for (size_t i = 0; i < data->num_children; i++) {
+        if (strcmp(data->keys[i], key)) continue;
+        if (!value) json_set_null(&data->children[i]);
+        else json_set_str(&data->children[i], value);
+        return !value || data->children[i].type == JSON_STR;
+    }
     const struct json_value none = {0};
     return value ? json_push_kv_str(data, key, value) : json_push_kv(data, key, &none);
 }
 
-static bool fbc_offer_aliases(struct json_value *data, const char *noise,
-                              const char *endpoint, const char *transport)
+static bool fbc_offer_aliases(struct json_value *data, const char *noise)
 {
     return json_push_kv_str(data, "package_root", fbc_str(data, "root")) &&
         json_push_kv_str(data, "file_sha256", fbc_str(data, "sha256")) &&
         json_push_kv_int(data, "file_size_bytes", json_get_int(json_get(data, "size"))) &&
         json_push_kv_int(data, "announce_frames_queued", json_get_int(json_get(data, "announced"))) &&
-        fbc_optional_string(data, "peer_identity", noise) &&
-        fbc_optional_string(data, "endpoint", endpoint) &&
-        json_push_kv_str(data, "transport", transport);
+        fbc_offer_string(data, "peer_identity", noise);
 }
 
 static void fbc_offer_finish(struct zcl_command_reply *reply, const char *endpoint)
@@ -302,13 +306,16 @@ static void fbc_offer_finish(struct zcl_command_reply *reply, const char *endpoi
     const char *noise = fbc_str(data, "noise_peer"), *onion = fbc_str(data, "onion");
     if (!zcl_fleet_bundle_peer_is_noise(noise, NULL)) noise = NULL;
     if (!zcl_fleet_bundle_peer_is_onion(onion)) onion = NULL;
-    const char *transport = endpoint ? "direct_tcp" : (onion && !noise) ? "onion" : "unspecified";
-    /* Current residents supply aliases. Fill them locally for older residents. */
-    if (!json_get(data, "package_root") && !fbc_offer_aliases(data, noise, endpoint, transport)) {
+    /* A Noise fingerprint identifies a provider but cannot dial a cold peer. */
+    const char *direct = noise ? endpoint : NULL;
+    const char *peer = onion && !direct ? onion : noise;
+    const char *transport = direct ? "direct_tcp" : onion ? "onion" : "unspecified";
+    if ((!json_get(data, "package_root") && !fbc_offer_aliases(data, noise)) ||
+        !fbc_offer_string(data, "endpoint", direct) || !fbc_offer_string(data, "transport", transport)) {
         fbc_fail(reply, "RESULT_BUILD_FAILED", "could not encode the offer", false, true, FBC_OFFER_CMD);
         return;
     }
-    fbc_offer_board_next(reply, noise ? noise : onion, noise ? endpoint : NULL);
+    fbc_offer_board_next(reply, peer, direct);
 }
 
 static void fbc_offer_local_identity(struct json_value *data)
