@@ -68,8 +68,12 @@ static void service_unwind(struct zcl_service_kernel *kernel, size_t upto)
     for (size_t j = upto; j > 0; j--) {
         struct zcl_service_entry *started = &kernel->services[j - 1];
         if (started->state == ZCL_SERVICE_STARTED) {
-            started->spec.stop(started->spec.ctx);
             started->state = ZCL_SERVICE_STOPPED;
+            fprintf(stderr, "[service-kernel] stopping service=%s\n",
+                    started->spec.name);
+            started->spec.stop(started->spec.ctx);
+            fprintf(stderr, "[service-kernel] stopped service=%s\n",
+                    started->spec.name);
         }
     }
 }
@@ -79,10 +83,17 @@ void zcl_service_kernel_init(struct zcl_service_kernel *kernel)
     if (!kernel)
         return;
     memset(kernel, 0, sizeof(*kernel));
+    atomic_init(&kernel->started, false);
+    atomic_init(&kernel->stop_requested, false);
+    atomic_init(&kernel->lifecycle, 0u);
+    atomic_init(&kernel->starting_name, NULL);
+    atomic_init(&kernel->starting_since_us, 0);
 }
 
 void zcl_service_kernel_reset(struct zcl_service_kernel *kernel)
 {
+    if (kernel && kernel->started)
+        zcl_service_kernel_stop_all(kernel);
     zcl_service_kernel_init(kernel);
 }
 
@@ -98,10 +109,11 @@ bool zcl_service_kernel_register(struct zcl_service_kernel *kernel,
     if (zcl_service_kernel_find(kernel, spec->name))
         return false;
 
-    struct zcl_service_entry *entry = &kernel->services[kernel->count++];
+    struct zcl_service_entry *entry = &kernel->services[kernel->count];
     memset(entry, 0, sizeof(*entry));
     entry->spec = *spec;
     entry->state = ZCL_SERVICE_REGISTERED;
+    kernel->count++;
     return true;
 }
 
@@ -114,6 +126,8 @@ bool zcl_service_kernel_init_all(struct zcl_service_kernel *kernel)
 
     for (size_t i = 0; i < kernel->count; i++) {
         struct zcl_service_entry *entry = &kernel->services[i];
+        if (entry->state == ZCL_SERVICE_INITIALIZED)
+            continue;
         if (entry->spec.init && !entry->spec.init(kernel, entry->spec.ctx)) {
             service_mark_failed(entry, "init failed");
             if (!service_optional(entry))
@@ -138,17 +152,20 @@ static bool service_required_entries_healthy(const struct zcl_service_kernel *ke
     return true;
 }
 
-bool zcl_service_kernel_start_all(struct zcl_service_kernel *kernel)
+static bool service_cancelled(const struct zcl_service_kernel *kernel)
 {
-    if (!kernel)
-        return false;
-    if (kernel->started)
-        return service_required_entries_healthy(kernel);
-    if (!zcl_service_kernel_init_all(kernel))
-        return false;
+    return atomic_load(&kernel->stop_requested) ||
+           (atomic_load(&kernel->lifecycle) & 2u) != 0;
+}
 
+static bool service_start_all_owned(struct zcl_service_kernel *kernel)
+{
     bool degraded = false;
     for (size_t i = 0; i < kernel->count; i++) {
+        if (service_cancelled(kernel)) {
+            service_unwind(kernel, i);
+            return false;
+        }
         struct zcl_service_entry *entry = &kernel->services[i];
         if (entry->state == ZCL_SERVICE_FAILED && service_optional(entry))
             continue;
@@ -171,11 +188,46 @@ bool zcl_service_kernel_start_all(struct zcl_service_kernel *kernel)
     return !degraded;
 }
 
-bool zcl_service_kernel_retry_failed(struct zcl_service_kernel *kernel,
-                                     const char *name)
+/* Acquire from either idle (0) or stopped (2), atomically starting a new
+ * generation. A concurrent stop sets bit 1 even while we clear the flag. */
+static bool service_acquire(struct zcl_service_kernel *kernel)
 {
-    if (!kernel || !kernel->started || !name)
+    unsigned expected = atomic_load(&kernel->lifecycle);
+    if ((expected & 1u) != 0)
         return false;
+    if (!atomic_compare_exchange_strong(&kernel->lifecycle, &expected, 1u))
+        return false;
+    atomic_store(&kernel->stop_requested, false);
+    return true;
+}
+
+static bool service_release(struct zcl_service_kernel *kernel, bool ok)
+{
+    unsigned expected = 1u;
+    if (atomic_compare_exchange_strong(&kernel->lifecycle, &expected, 0u))
+        return ok;
+    service_unwind(kernel, kernel->count);
+    kernel->started = false;
+    atomic_store(&kernel->lifecycle, 2u);
+    return false;
+}
+
+bool zcl_service_kernel_start_all(struct zcl_service_kernel *kernel)
+{
+    if (!kernel || !service_acquire(kernel))
+        return false;
+    bool ok;
+    if (kernel->started)
+        ok = service_required_entries_healthy(kernel);
+    else
+        ok = zcl_service_kernel_init_all(kernel) &&
+             service_start_all_owned(kernel);
+    return service_release(kernel, ok);
+}
+
+static bool service_retry_owned(struct zcl_service_kernel *kernel,
+                                const char *name)
+{
     for (size_t i = 0; i < kernel->count; i++) {
         struct zcl_service_entry *entry = &kernel->services[i];
         if (strcmp(entry->spec.name, name) != 0)
@@ -188,30 +240,29 @@ bool zcl_service_kernel_retry_failed(struct zcl_service_kernel *kernel,
     return false;
 }
 
+bool zcl_service_kernel_retry_failed(struct zcl_service_kernel *kernel,
+                                     const char *name)
+{
+    if (!kernel || !name || !service_acquire(kernel))
+        return false;
+    bool ok = kernel->started && !service_cancelled(kernel) &&
+              service_retry_owned(kernel, name);
+    return service_release(kernel, ok);
+}
+
 void zcl_service_kernel_stop_all(struct zcl_service_kernel *kernel)
 {
     if (!kernel)
         return;
 
-    for (size_t i = kernel->count; i > 0; i--) {
-        struct zcl_service_entry *entry = &kernel->services[i - 1];
-        if (entry->state == ZCL_SERVICE_STARTED) {
-            /* Stop hooks may join threads or wait on a subsystem lock.  Name
-             * the hook before entering it and after it returns so a shutdown
-             * watchdog report identifies the exact service that held the
-             * stage, rather than only the kernel-wide stage name.  stderr is
-             * intentional: it remains visible when stdout is block-buffered
-             * by a Windows service or redirected sync lane. */
-            fprintf(stderr, "[service-kernel] stopping service=%s\n",
-                    entry->spec.name);
-            entry->spec.stop(entry->spec.ctx);
-            entry->state = ZCL_SERVICE_STOPPED;
-            fprintf(stderr, "[service-kernel] stopped service=%s\n",
-                    entry->spec.name);
-        }
-    }
-
+    atomic_store(&kernel->stop_requested, true);
+    atomic_fetch_or(&kernel->lifecycle, 2u);
+    unsigned expected = 2u;
+    if (!atomic_compare_exchange_strong(&kernel->lifecycle, &expected, 3u))
+        return;
+    service_unwind(kernel, kernel->count);
     kernel->started = false;
+    atomic_store(&kernel->lifecycle, 2u);
 }
 
 size_t zcl_service_kernel_count(const struct zcl_service_kernel *kernel)

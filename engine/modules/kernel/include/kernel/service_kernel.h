@@ -80,7 +80,12 @@ struct zcl_service_kernel {
     struct zcl_service_entry services[ZCL_SERVICE_KERNEL_MAX_SERVICES];
     size_t count;
     bool initialized;
-    bool started;
+    _Atomic bool started;
+    _Atomic bool stop_requested;
+    /* Bit 0 owns lifecycle hooks; bit 1 requests cancellation. Registration,
+     * init_all and reset require an externally quiescent caller. stop_all
+     * during a hook requests shutdown; the hook owner completes the unwind. */
+    _Atomic unsigned lifecycle;
     /* The start() hook running right now, for a watchdog on another
      * thread. Atomics only: the reader must never take a lock, and the
      * name is a string literal owned by the spec table, so publishing the

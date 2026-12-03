@@ -307,7 +307,8 @@ static size_t find_service(const struct zcl_service_manifest_v1 *manifests,
 }
 
 static bool visit_service(const struct zcl_service_manifest_v1 *manifests,
-                          size_t count, size_t index, uint8_t marks[64])
+                          size_t count, size_t index,
+                          uint8_t marks[ZCL_SERVICE_CATALOG_MAX])
 {
     if (marks[index] == 1)
         return false;
