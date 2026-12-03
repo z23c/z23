@@ -682,6 +682,7 @@ ZCL_WINDOWS_ACCEPTANCE_package_lifecycle_store_refusal_LIBS := \
 ZCL_WINDOWS_ACCEPTANCE_appb_bundle_SOURCES := \
 	tests/harness/src/test_appb_bundle.c \
 	contexts/commons/modules/vcs/src/app_bundle_pq.c \
+	platform/modules/slhdsa/src/slhdsa_envelope.c \
 	contexts/commons/modules/vcs/src/package_manifest.c \
 	platform/modules/codec/src/cursor.c \
 	platform/modules/base/src/cleanse.c \
@@ -705,6 +706,8 @@ ZCL_WINDOWS_ACCEPTANCE_appb_bundle_LIBDEPS := \
 	platform/modules/codec/include/codec/cursor.h \
 	platform/modules/sha3/include/sha3/sha3.h \
 	platform/modules/slhdsa/include/slhdsa/slhdsa.h \
+	platform/modules/slhdsa/include/slhdsa/slhdsa_envelope.h \
+	platform/modules/slhdsa/include/slhdsa/slhdsa_kat.h \
 	platform/modules/slhdsa/src/slhdsa_internal.h
 ZCL_WINDOWS_ACCEPTANCE_appb_bundle_LIBS := -Wl,--gc-sections
 

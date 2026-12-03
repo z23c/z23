@@ -35,7 +35,11 @@ enum appb_status {
     appb_algorithm = 10,
     appb_key = 11,
     appb_pin = 12,
-    appb_signature = 13
+    appb_signature = 13,
+    appb_repro_divergence = 14,
+    appb_repro_binding = 15,
+    appb_repro_time = 16,
+    appb_repro_duplicate = 17
 };
 
 struct appb_target {
@@ -102,4 +106,57 @@ struct appb_result {
     const uint8_t *, size_t, const uint8_t *pin, size_t pin_len,
     struct appb_manifest *);
 
+/* Reproduction claims authenticate assertions, never execution authority.
+ * Distinct keys do not prove independent operators. Pin operator-controlled
+ * keys through allowlist when independence matters; an empty list permits any
+ * signer. All supplied evidence is checked, even after the quorum is reached.
+ * Fixed wire: "Z23RA" || 1 || source || recipe || artifact || target-id (1..3)
+ * || signer || le64(issued) || le64(expires) || envelope signature.
+ * Times are inclusive Unix seconds; issued must not exceed expires.
+ * Outputs must be disjoint from all inputs; refusal leaves decoded outputs
+ * untouched and returns bytes=0. Caller cleanses secret storage. */
+enum {
+    app_repro_body_size = 167,
+    app_repro_wire_size = app_repro_body_size + appb_sig_size,
+    app_repro_max_items = 64,
+    app_repro_json_size = 2 * app_repro_wire_size + 48
+};
+struct app_repro_tuple {
+    uint8_t source_root[32], build_recipe_hash[32], artifact_sha3[32];
+    char target[16]; /* linux-x86_64, darwin-arm64, windows-x86_64 */
+};
+struct app_repro_attestation {
+    struct app_repro_tuple tuple;
+    uint8_t signer[appb_key_size];
+    uint64_t issued, expires;
+};
+struct app_repro_wire { const uint8_t *data; size_t size; };
+struct app_repro_policy {
+    struct app_repro_tuple expected;
+    size_t minimum;
+    const uint8_t (*allowlist)[appb_key_size];
+    size_t allowlist_count;
+};
+[[nodiscard]] struct appb_result app_repro_encode(
+    const struct app_repro_attestation *, uint8_t *, size_t);
+[[nodiscard]] struct appb_result app_repro_sign(
+    const struct app_repro_attestation *, const uint8_t *, size_t, uint8_t *, size_t);
+[[nodiscard]] enum appb_status app_repro_decode(
+    const uint8_t *, size_t, struct app_repro_attestation *);
+[[nodiscard]] enum appb_status app_repro_verify(
+    const uint8_t *, size_t, uint64_t now, struct app_repro_attestation *);
+[[nodiscard]] enum appb_status app_repro_quorum(
+    const struct app_repro_policy *, const struct app_repro_wire *, size_t,
+    uint64_t now);
+/* Explicit mapping chooses GNU Linux, Apple ARM64 and Windows MSVC triples.
+ * The caller authenticates the manifest before deriving this expected tuple. */
+[[nodiscard]] enum appb_status appb_repro_tuple(
+    const struct appb_manifest *, const char *target, struct app_repro_tuple *);
+/* Exact JSON schema {"schema":"zcl.app_repro.v1","wire":"<lower hex>"}.
+ * No whitespace, alternate spellings, duplicate/unknown fields or trailing data.
+ * Format accepts only a canonical complete wire; parse does not authenticate. */
+[[nodiscard]] struct appb_result app_repro_json_format(
+    const uint8_t *, size_t, char *, size_t);
+[[nodiscard]] struct appb_result app_repro_json_parse(
+    const char *, size_t, uint8_t *, size_t);
 #endif

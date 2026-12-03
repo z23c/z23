@@ -3,6 +3,7 @@
 #include "vcs/app_bundle_pq.h"
 #include "base/cleanse.h"
 #include "base/hex.h"
+#include "slhdsa/slhdsa_kat.h"
 #include "sha3/sha3.h"
 
 #include <stdio.h>
@@ -169,6 +170,8 @@ static int appb_sign_bounds(uint8_t *sk)
     return 0;
 }
 
+static int appb_repro_tests(uint8_t *sk);
+
 int test_appb_bundle(void)
 {
     /* Public test material from ACVP keyGen SHAKE-192s tcId 51. */
@@ -179,7 +182,149 @@ int test_appb_bundle(void)
         "53fc64d46d7e1653ebbb36ed5fbc12c6e7cef3cb756482c8"
         "c620452e864e8497e1b38a7b04449219acd9e4393f9c88ef",
         sk, sizeof sk));
-    int failed = appb_kat(sk) || appb_sign_bounds(sk);
+    int failed = appb_kat(sk) || appb_sign_bounds(sk) || appb_repro_tests(sk);
     memory_cleanse(sk, sizeof sk);
     return failed;
+}
+
+static int repro_wire_cases(uint8_t *w)
+{
+    struct app_repro_attestation out = {.issued = 999};
+    const size_t offsets[] = {0, 5, 6, 38, 70, 102, 103, 151, 159, 167,
+                              app_repro_wire_size - 1};
+    for (size_t i = 0; i < sizeof offsets / sizeof offsets[0]; ++i) {
+        w[offsets[i]] ^= 1;
+        APPB_EXPECT(app_repro_verify(w, app_repro_wire_size, 150, &out) != appb_ok);
+        APPB_EXPECT(out.issued == 999);
+        w[offsets[i]] ^= 1;
+    }
+    APPB_EXPECT(app_repro_verify(w, app_repro_wire_size, 99, &out) != appb_ok);
+    APPB_EXPECT(app_repro_verify(w, app_repro_wire_size, 201, &out) != appb_ok);
+    APPB_EXPECT(app_repro_verify(w, app_repro_wire_size, 100, &out) == appb_ok);
+    APPB_EXPECT(app_repro_verify(w, app_repro_wire_size, 200, &out) == appb_ok);
+    APPB_EXPECT(app_repro_decode(w, app_repro_wire_size - 1, &out) == appb_frame);
+    APPB_EXPECT(app_repro_decode(w, app_repro_wire_size + 1, &out) == appb_frame);
+    APPB_EXPECT(app_repro_decode(w, app_repro_wire_size,
+                                 (struct app_repro_attestation *)w) == appb_alias);
+    w[102] = 2;
+    APPB_EXPECT(app_repro_verify(w, app_repro_wire_size, 150, &out) == appb_signature);
+    w[102] = 0;
+    APPB_EXPECT(app_repro_decode(w, app_repro_wire_size, &out) == appb_targets);
+    w[102] = 1;
+    return 0;
+}
+
+static int repro_json_cases(const uint8_t *w)
+{
+    char json[app_repro_json_size];
+    uint8_t decoded[app_repro_wire_size];
+    struct appb_result r = app_repro_json_format(w, app_repro_wire_size,
+                                               json, sizeof json);
+    APPB_EXPECT(r.status == appb_ok);
+    size_t n = r.bytes;
+    APPB_EXPECT(app_repro_json_parse(json, n, decoded, sizeof decoded).status == appb_ok);
+    APPB_EXPECT(!memcmp(w, decoded, sizeof decoded));
+    APPB_EXPECT(app_repro_json_parse(json, n - 1, decoded, sizeof decoded).status != appb_ok);
+    APPB_EXPECT(app_repro_json_parse(json, n + 1, decoded, sizeof decoded).status != appb_ok);
+    json[1] = ' ';
+    APPB_EXPECT(app_repro_json_parse(json, n, decoded, sizeof decoded).status != appb_ok);
+    json[1] = '"';
+    json[38] = 'A';
+    APPB_EXPECT(app_repro_json_parse(json, n, decoded, sizeof decoded).status != appb_ok);
+    json[38] = 0;
+    APPB_EXPECT(app_repro_json_parse(json, n, decoded, sizeof decoded).status != appb_ok);
+    APPB_EXPECT(app_repro_json_format(w, app_repro_wire_size, json, 1).status == appb_capacity);
+    return 0;
+}
+
+static int repro_quorum_cases(struct app_repro_attestation *a, uint8_t *sk,
+                               uint8_t wires[3][app_repro_wire_size])
+{
+    uint8_t pins[2][appb_key_size];
+    memcpy(pins[0], wires[0] + 103, appb_key_size);
+    memcpy(pins[1], wires[1] + 103, appb_key_size);
+    struct app_repro_policy p = {.expected = a->tuple, .minimum = 2,
+                                  .allowlist = pins, .allowlist_count = 2};
+    struct app_repro_wire items[3] = {{wires[0], app_repro_wire_size},
+                                     {wires[1], app_repro_wire_size},
+                                     {wires[0], app_repro_wire_size}};
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_ok);
+    APPB_EXPECT(app_repro_quorum(&p, items, 1, 150) != appb_ok);
+    APPB_EXPECT(app_repro_quorum(&p, items, 3, 150) == appb_repro_duplicate);
+    items[1].data = wires[0];
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_repro_duplicate);
+    items[1].data = wires[1];
+    p.minimum = 1;
+    p.allowlist_count = 1;
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_pin);
+    p.allowlist_count = 0;
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_ok);
+    a->tuple.artifact_sha3[0] ^= 1;
+    APPB_EXPECT(app_repro_sign(a, sk, 96, wires[2], app_repro_wire_size).status == appb_ok);
+    items[2].data = wires[2];
+    APPB_EXPECT(app_repro_quorum(&p, items, 3, 150) == appb_repro_divergence);
+    p.minimum = 2;
+    items[1].data = wires[2];
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_repro_divergence);
+    items[1].data = wires[1];
+    a->tuple.artifact_sha3[0] ^= 1;
+    a->issued = 101;
+    APPB_EXPECT(app_repro_sign(a, sk, 96, wires[2], app_repro_wire_size).status == appb_ok);
+    APPB_EXPECT(app_repro_quorum(&p, items, 3, 150) == appb_repro_duplicate);
+    a->issued = 100;
+    p.expected.build_recipe_hash[0] ^= 1;
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_repro_binding);
+    p.expected = a->tuple;
+    memcpy(p.expected.target, "darwin-arm64", sizeof "darwin-arm64");
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_repro_binding);
+    p.expected = a->tuple;
+    APPB_EXPECT(app_repro_quorum(NULL, items, 2, 150) == appb_argument);
+    APPB_EXPECT(app_repro_quorum(&p, NULL, 2, 150) == appb_argument);
+    APPB_EXPECT(app_repro_quorum(&p, items, 65, 150) == appb_argument);
+    p.minimum = 0;
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_argument);
+    p.minimum = 1;
+    p.expected.source_root[0] ^= 1;
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_repro_binding);
+    p.expected = a->tuple;
+    wires[1][167] ^= 1;
+    APPB_EXPECT(app_repro_quorum(&p, items, 2, 150) == appb_signature);
+    wires[1][167] ^= 1;
+    return 0;
+}
+
+static int appb_repro_tests(uint8_t *sk)
+{
+    struct appb_manifest m;
+    appb_fixture(&m, sk + 48);
+    struct app_repro_attestation a = {.issued = 100, .expires = 200}, out;
+    APPB_EXPECT(appb_repro_tuple(&m, "linux-x86_64", &a.tuple) == appb_ok);
+    APPB_EXPECT(!memcmp(a.tuple.source_root, m.package_root, 32));
+    APPB_EXPECT(!memcmp(a.tuple.build_recipe_hash, m.recipelock, 32));
+    APPB_EXPECT(!memcmp(a.tuple.artifact_sha3, m.targets[2].artifact, 32));
+    struct app_repro_tuple t;
+    APPB_EXPECT(appb_repro_tuple(&m, "darwin-arm64", &t) == appb_ok);
+    APPB_EXPECT(!memcmp(t.artifact_sha3, m.targets[0].artifact, 32));
+    APPB_EXPECT(appb_repro_tuple(&m, "windows-x86_64", &t) == appb_ok);
+    APPB_EXPECT(!memcmp(t.artifact_sha3, m.targets[1].artifact, 32));
+    APPB_EXPECT(appb_repro_tuple(&m, "linux-arm64", &t) == appb_targets);
+    memcpy(a.signer, sk + 48, appb_key_size);
+    uint8_t wires[3][app_repro_wire_size], seed[72] = {1}, sk2[96], pk2[48];
+    APPB_EXPECT(app_repro_sign(&a, sk, 96, wires[0], sizeof wires[0]).status == appb_ok);
+    APPB_EXPECT(app_repro_verify(wires[0], sizeof wires[0], 150, &out) == appb_ok);
+    APPB_EXPECT(out.issued == 100 && out.expires == 200);
+    APPB_EXPECT(!repro_wire_cases(wires[0]));
+    APPB_EXPECT(!repro_json_cases(wires[0]));
+    APPB_EXPECT(zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_192S,
+        seed, sizeof seed, pk2, sizeof pk2, sk2, sizeof sk2) == ZCL_SLHDSA_OK);
+    memcpy(a.signer, pk2, sizeof pk2);
+    APPB_EXPECT(app_repro_sign(&a, sk2, 96, wires[1], sizeof wires[1]).status == appb_ok);
+    APPB_EXPECT(!repro_quorum_cases(&a, sk2, wires));
+    APPB_EXPECT(app_repro_sign(&a, sk, 96, wires[2], sizeof wires[2]).status == appb_key);
+    APPB_EXPECT(app_repro_sign(&a, sk2, 95, wires[2], sizeof wires[2]).status == appb_argument);
+    APPB_EXPECT(app_repro_sign(&a, sk2, 96, wires[2], sizeof wires[2] - 1).status == appb_capacity);
+    a.issued = 201;
+    APPB_EXPECT(app_repro_encode(&a, wires[2], sizeof wires[2]).status == appb_frame);
+    memory_cleanse(sk2, sizeof sk2);
+    return 0;
 }

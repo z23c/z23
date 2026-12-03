@@ -5,6 +5,8 @@
 #include "base/cleanse.h"
 #include "codec/cursor.h"
 #include "sha3/sha3.h"
+#include "slhdsa/slhdsa_envelope.h"
+#include "base/hex.h"
 
 #include <string.h>
 
@@ -313,4 +315,221 @@ enum appb_status appb_authenticate_manifest(const uint8_t *wire, size_t n,
         != ZCL_SLHDSA_OK) return appb_signature;
     *out = m;
     return appb_ok;
+}
+
+/* S344: bounded reproduction assertions, separate from manifest signatures. */
+
+static const char *const repro_targets[] = {
+    "linux-x86_64", "darwin-arm64", "windows-x86_64"
+};
+static const char repro_domain[] = "z23.app-repro.v1";
+static const char repro_json[] = "{\"schema\":\"zcl.app_repro.v1\",\"wire\":\"";
+
+static unsigned repro_target(const char target[16])
+{
+    if (!memchr(target, 0, 16)) return 0;
+    for (unsigned i = 0; i < 3; ++i)
+        if (!strcmp(target, repro_targets[i])) return i + 1;
+    return 0;
+}
+
+static bool repro_tuple_equal(const struct app_repro_tuple *a,
+                               const struct app_repro_tuple *b)
+{
+    return !memcmp(a->source_root, b->source_root, 32) &&
+        !memcmp(a->build_recipe_hash, b->build_recipe_hash, 32) &&
+        !memcmp(a->artifact_sha3, b->artifact_sha3, 32) &&
+        repro_target(a->target) == repro_target(b->target);
+}
+
+struct appb_result app_repro_encode(const struct app_repro_attestation *a,
+                                    uint8_t *out, size_t cap)
+{
+    if (!a || !out) return (struct appb_result){appb_argument, 0};
+    if (appb_overlap(a, sizeof *a, out, cap))
+        return (struct appb_result){appb_alias, 0};
+    unsigned target = repro_target(a->tuple.target);
+    if (!target || a->issued > a->expires)
+        return (struct appb_result){appb_frame, 0};
+    if (cap < app_repro_body_size)
+        return (struct appb_result){appb_capacity, 0};
+    struct zcl_codec_writer w;
+    zcl_codec_writer_init(&w, out, app_repro_body_size);
+    zcl_codec_write_bytes(&w, "Z23RA\1", 6);
+    zcl_codec_write_bytes(&w, a->tuple.source_root, 32);
+    zcl_codec_write_bytes(&w, a->tuple.build_recipe_hash, 32);
+    zcl_codec_write_bytes(&w, a->tuple.artifact_sha3, 32);
+    zcl_codec_write_u8(&w, (uint8_t)target);
+    zcl_codec_write_bytes(&w, a->signer, appb_key_size);
+    zcl_codec_write_u64le(&w, a->issued);
+    zcl_codec_write_u64le(&w, a->expires);
+    return (struct appb_result){appb_ok, app_repro_body_size};
+}
+
+struct appb_result app_repro_sign(const struct app_repro_attestation *a,
+    const uint8_t *sk, size_t k, uint8_t *out, size_t cap)
+{
+    if (!a || !sk || !out || k != appb_secret_size)
+        return (struct appb_result){appb_argument, 0};
+    if (appb_overlap(sk, k, out, cap) || appb_overlap(a, sizeof *a, out, cap))
+        return (struct appb_result){appb_alias, 0};
+    if (cap < app_repro_wire_size) return (struct appb_result){appb_capacity, 0};
+    if (memcmp(sk + k - appb_key_size, a->signer, appb_key_size))
+        return (struct appb_result){appb_key, 0};
+    struct appb_result r = app_repro_encode(a, out, cap);
+    if (r.status != appb_ok) return r;
+    size_t n = 0;
+    uint8_t *sig = out + app_repro_body_size;
+    bool ok = zcl_slhdsa_envelope_sign(ZCL_SLHDSA_ENV_SHAKE_192S,
+        repro_domain, out, r.bytes, sk, k, sig, appb_sig_size, &n);
+    if (!ok || !zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S,
+            repro_domain, out, r.bytes, a->signer, appb_key_size, sig, n)) {
+        memory_cleanse(out, app_repro_wire_size);
+        return (struct appb_result){appb_signature, 0};
+    }
+    return (struct appb_result){appb_ok, app_repro_wire_size};
+}
+
+enum appb_status app_repro_decode(const uint8_t *wire, size_t n,
+                                  struct app_repro_attestation *out)
+{
+    if (!wire || !out) return appb_argument;
+    if (appb_overlap(wire, n, out, sizeof *out)) return appb_alias;
+    if (n != app_repro_wire_size || memcmp(wire, "Z23RA\1", 6)) return appb_frame;
+    struct app_repro_attestation a = {0};
+    struct zcl_codec_reader r;
+    zcl_codec_reader_init(&r, wire + 6, app_repro_body_size - 6);
+    zcl_codec_read_bytes(&r, a.tuple.source_root, 32);
+    zcl_codec_read_bytes(&r, a.tuple.build_recipe_hash, 32);
+    zcl_codec_read_bytes(&r, a.tuple.artifact_sha3, 32);
+    uint8_t target = 0;
+    zcl_codec_read_u8(&r, &target);
+    if (target < 1 || target > 3) return appb_targets;
+    memcpy(a.tuple.target, repro_targets[target - 1],
+           strlen(repro_targets[target - 1]) + 1);
+    zcl_codec_read_bytes(&r, a.signer, appb_key_size);
+    zcl_codec_read_u64le(&r, &a.issued);
+    zcl_codec_read_u64le(&r, &a.expires);
+    if (!zcl_codec_reader_finish(&r) || a.issued > a.expires) return appb_frame;
+    *out = a;
+    return appb_ok;
+}
+
+enum appb_status app_repro_verify(const uint8_t *wire, size_t n,
+    uint64_t now, struct app_repro_attestation *out)
+{
+    if (!out) return appb_argument;
+    if (appb_overlap(wire, n, out, sizeof *out)) return appb_alias;
+    struct app_repro_attestation a;
+    enum appb_status st = app_repro_decode(wire, n, &a);
+    if (st != appb_ok) return st;
+    if (now < a.issued || now > a.expires) return appb_repro_time;
+    if (!zcl_slhdsa_envelope_verify(ZCL_SLHDSA_ENV_SHAKE_192S, repro_domain,
+            wire, app_repro_body_size, a.signer, appb_key_size,
+            wire + app_repro_body_size, appb_sig_size)) return appb_signature;
+    *out = a;
+    return appb_ok;
+}
+
+static bool repro_allowed(const struct app_repro_policy *p, const uint8_t *key)
+{
+    if (!p->allowlist_count) return true;
+    for (size_t i = 0; i < p->allowlist_count; ++i)
+        if (!memcmp(key, p->allowlist[i], appb_key_size)) return true;
+    return false;
+}
+
+static bool repro_policy_valid(const struct app_repro_policy *p, size_t count)
+{
+    if (!p || !count || count > app_repro_max_items) return false;
+    if (!p->minimum || p->minimum > count || !repro_target(p->expected.target))
+        return false;
+    return p->allowlist_count <= app_repro_max_items &&
+        (!p->allowlist_count || p->allowlist);
+}
+
+enum appb_status app_repro_quorum(const struct app_repro_policy *p,
+    const struct app_repro_wire *items, size_t count, uint64_t now)
+{
+    if (!items || !repro_policy_valid(p, count)) return appb_argument;
+    uint8_t seen[app_repro_max_items][appb_key_size];
+    for (size_t i = 0; i < count; ++i) {
+        struct app_repro_attestation a;
+        enum appb_status st = app_repro_verify(items[i].data, items[i].size, now, &a);
+        if (st != appb_ok) return st;
+        if (memcmp(a.tuple.artifact_sha3, p->expected.artifact_sha3, 32))
+            return appb_repro_divergence;
+        if (!repro_tuple_equal(&a.tuple, &p->expected)) return appb_repro_binding;
+        if (!repro_allowed(p, a.signer)) return appb_pin;
+        for (size_t j = 0; j < i; ++j)
+            if (!memcmp(seen[j], a.signer, appb_key_size)) return appb_repro_duplicate;
+        memcpy(seen[i], a.signer, appb_key_size);
+    }
+    return appb_ok;
+}
+
+enum appb_status appb_repro_tuple(const struct appb_manifest *m,
+    const char *target, struct app_repro_tuple *out)
+{
+    static const char *const triples[] = {"x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin", "x86_64-pc-windows-msvc"};
+    if (!m || !target || !out) return appb_argument;
+    if (appb_overlap(m, sizeof *m, out, sizeof *out) ||
+        appb_overlap(target, strlen(target) + 1, out, sizeof *out)) return appb_alias;
+    unsigned id = 0;
+    for (unsigned i = 0; i < 3; ++i)
+        if (!strcmp(target, repro_targets[i])) id = i + 1;
+    if (!id) return appb_targets;
+    enum appb_status st = appb_validate(m);
+    if (st != appb_ok) return st;
+    for (size_t i = 0; i < m->target_count; ++i) {
+        if (strcmp(m->targets[i].triple, triples[id - 1])) continue;
+        struct app_repro_tuple t = {0};
+        memcpy(t.source_root, m->package_root, 32);
+        memcpy(t.build_recipe_hash, m->recipelock, 32);
+        memcpy(t.artifact_sha3, m->targets[i].artifact, 32);
+        memcpy(t.target, repro_targets[id - 1], strlen(repro_targets[id - 1]) + 1);
+        *out = t;
+        return appb_ok;
+    }
+    return appb_targets;
+}
+
+struct appb_result app_repro_json_format(const uint8_t *wire, size_t n,
+    char *out, size_t cap)
+{
+    if (!wire || !out) return (struct appb_result){appb_argument, 0};
+    if (appb_overlap(wire, n, out, cap)) return (struct appb_result){appb_alias, 0};
+    size_t size = sizeof repro_json - 1 + 2 * app_repro_wire_size + 2;
+    if (cap <= size) return (struct appb_result){appb_capacity, 0};
+    struct app_repro_attestation a;
+    enum appb_status st = app_repro_decode(wire, n, &a);
+    if (st != appb_ok) return (struct appb_result){st, 0};
+    memcpy(out, repro_json, sizeof repro_json - 1);
+    zcl_hex_encode(wire, n, out + sizeof repro_json - 1);
+    memcpy(out + size - 2, "\"}", 3);
+    return (struct appb_result){appb_ok, size};
+}
+
+struct appb_result app_repro_json_parse(const char *json, size_t n,
+    uint8_t *out, size_t cap)
+{
+    if (!json || !out) return (struct appb_result){appb_argument, 0};
+    if (appb_overlap(json, n, out, cap)) return (struct appb_result){appb_alias, 0};
+    if (cap < app_repro_wire_size) return (struct appb_result){appb_capacity, 0};
+    size_t prefix = sizeof repro_json - 1;
+    if (n != prefix + 2 * app_repro_wire_size + 2 ||
+        memcmp(json, repro_json, prefix) || memcmp(json + n - 2, "\"}", 2))
+        return (struct appb_result){appb_frame, 0};
+    char hex[2 * app_repro_wire_size + 1];
+    memcpy(hex, json + prefix, sizeof hex - 1);
+    hex[sizeof hex - 1] = 0;
+    uint8_t wire[app_repro_wire_size];
+    if (!zcl_hex_decode_lower(hex, wire, sizeof wire))
+        return (struct appb_result){appb_frame, 0};
+    struct app_repro_attestation a;
+    enum appb_status st = app_repro_decode(wire, sizeof wire, &a);
+    if (st != appb_ok) return (struct appb_result){st, 0};
+    memcpy(out, wire, sizeof wire);
+    return (struct appb_result){appb_ok, sizeof wire};
 }
