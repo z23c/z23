@@ -751,9 +751,308 @@ static int dlr_case_mine_keys(void)
     return failures;
 }
 
+#if !defined(_WIN32)
+#include "command/native_dev_land_red_breaker.h"
+
+#define DLR_REPAIR_GROUP "test_red_fixture"
+
+static bool dlr_repair_branch(struct dlx_rig *rig, int seq, const char *path,
+                               const char *second)
+{
+    char branch[40], tip[64], note[40];
+    struct dlx_call c;
+    (void)snprintf(branch, sizeof(branch), "repair-%d", seq);
+    (void)snprintf(note, sizeof(note), "lane-%d", seq);
+    if (!dlx_qp_branch(rig, branch, path, "row\n", second,
+                       second ? "row\n" : NULL, tip)) return false;
+    dlx_submit(&c, rig, tip);
+    (void)json_push_kv_str(&c.input, "note", note);
+    bool ok = dlx_run(&c) && dlx_ok(&c) && dlx_int(&c, "seq") == seq;
+    dlx_end(&c);
+    return ok;
+}
+
+static bool dlr_repair_call(const char *verb, const char *state, int seq)
+{
+    struct dlx_call c;
+    dlx_begin(&c, verb);
+    bool ran = true;
+    if (strcmp(verb, "decision") == 0)
+        c.request.spec->handler(&c.request, &c.reply);
+    else
+        ran = dlx_run(&c);
+    bool ok = ran && dlx_ok(&c) &&
+        (!state || dlx_eq_str(dlx_str(&c, "state"), state)) &&
+        (!seq || dlx_int(&c, "seq") == seq);
+    if (!ok) printf("[repair %s want=%s/%d got=%s/%lld code=%s] ", verb,
+        state ? state : "*", seq, dlx_str(&c, "state"),
+        (long long)dlx_int(&c, "seq"), dlx_err_code(&c));
+    dlx_end(&c);
+    return ok;
+}
+
+static bool dlr_repair_setup(struct dlx_rig *rig, const char *tag)
+{
+    char rig_tag[96];
+    dlx_isolate(tag);
+    setenv("ZCL_LAND_PROOF_STUB", "red", 1);
+    setenv("ZCL_LAND_ALLOW_UNSIGNED", "1", 1);
+    setenv("ZCL_LAND_PROOF_STUB_RED_GROUP", DLR_REPAIR_GROUP, 1);
+    setenv("ZCL_LAND_TRAIN_WIDTH", "1", 1);
+    (void)snprintf(rig_tag, sizeof(rig_tag), "%s_rig", tag);
+    if (!dlx_rig_make(rig, rig_tag)) return false;
+    for (int i = 1; i <= 3; i++) {
+        char path[40];
+        (void)snprintf(path, sizeof(path), "innocent-%d.txt", i);
+        if (!dlr_repair_branch(rig, i, path, NULL) ||
+            !dlr_repair_call("step", "started", i) ||
+            !dlr_repair_call("step", i == 3 ? "parked" : "failed", i))
+            return false;
+    }
+    for (int i = 4; i <= 6; i++) {
+        char path[40];
+        (void)snprintf(path, sizeof(path), "innocent-%d.txt", i);
+        if (!dlr_repair_branch(rig, i, path, NULL)) return false;
+    }
+    return true;
+}
+
+static int dlr_case_repair_paths(void)
+{
+    int failures = 0;
+    TEST("land repair: exact group source variants match; headers and lookalikes do not") {
+        struct dlrb_files f;
+        static const char *yes[] = {
+            "tests/harness/src/test_rpc.c\n", "tests/harness/src/rpc.c\n"};
+        static const char *no[] = {
+            "tests/harness/src/test_rpc_extra.c\n", "tests/harness/src/my_test_rpc.c\n",
+            "tests/harness/src/test_rpc.h\n", "docs/test_rpc.c\n",
+            "tests/harness/src/nested/test_rpc.c\n", "red-fix\n"};
+        for (size_t i = 0; i < sizeof(yes) / sizeof(yes[0]); i++) {
+            dlrb_files_parse(&f, yes[i]);
+            ASSERT(dlrb_files_repair_group(&f, "test_rpc"));
+            ASSERT(dlrb_files_repair_group(&f, "rpc"));
+        }
+        for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++) {
+            dlrb_files_parse(&f, no[i]);
+            ASSERT(!dlrb_files_repair_group(&f, "test_rpc"));
+        }
+        dlrb_files_parse(&f, yes[0]); f.known = false;
+        ASSERT(!dlrb_files_repair_group(&f, "test_rpc"));
+        dlrb_files_parse(&f, "tests/fixtures/rpc/request.json\n");
+        dlrb_files_reference_group(&f, "test_rpc", "load(\"tests/fixtures/rpc\")");
+        ASSERT(dlrb_files_repair_group(&f, "test_rpc"));
+        ASSERT(!dlrb_files_repair_group(&f, "test_other"));
+        dlrb_files_parse(&f, "tests/fixtures/rpc/request.json\n");
+        dlrb_files_reference_group(&f, "test_rpc", "load(\"tests/fixtures\")");
+        ASSERT(!dlrb_files_repair_group(&f, "test_rpc"));
+        dlrb_files_reference_group(&f, "test_rpc", "load(\"tests/fixtures/rpc/request.json\")");
+        ASSERT(dlrb_files_repair_group(&f, "test_rpc"));
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool dlr_repair_picker_guards(const struct dlx_rig *rig, struct dl_row *rows)
+{
+    struct dl_row pick;
+    bool inflight = false;
+    rows[2].publication_hold = true;
+    bool ok = !dlrb_pick_repair_row(rig->clone, "origin/main", rows, 3) &&
+         dl_step_pick_row_in_wt(rig->clone, rows, 3, &pick, &inflight) && pick.seq == 4;
+    rows[2].publication_hold = false;
+    (void)snprintf(rows[1].state, sizeof(rows[1].state), "inflight");
+    ok = ok && dl_step_pick_row_in_wt(rig->clone, rows, 3, &pick, &inflight) &&
+         pick.seq == 4 && inflight;
+    setenv("ZCL_LAND_RED_MAIN", "0", 1);
+    bool disabled = !dlrb_pick_repair_row(rig->clone, "origin/main", rows, 3);
+    unsetenv("ZCL_LAND_RED_MAIN");
+    (void)snprintf(rows[0].red_main, sizeof(rows[0].red_main),
+                   "parked:" DLR_REPAIR_GROUP ":1:1:1");
+    bool expired = !dlrb_pick_repair_row(rig->clone, "origin/main", rows, 3);
+    return ok && disabled && expired;
+}
+
+static bool dlr_repair_picker(const struct dlx_rig *rig, const char *tip)
+{
+    struct dl_row *rows = calloc(3, sizeof(*rows)), pick;
+    bool inflight = false;
+    if (!rows) return false;
+    for (size_t i = 0; i < 3; i++) {
+        rows[i].seq = (long long)i + 3;
+        rows[i].priority_seq = rows[i].seq;
+        (void)snprintf(rows[i].state, sizeof(rows[i].state), "queued");
+    }
+    rows[2].seq = 7; rows[2].priority_seq = 7;
+    (void)snprintf(rows[2].tip, sizeof(rows[2].tip), "%s", tip);
+    bool ok = dlrb_pick_repair_row(rig->clone, "origin/main", rows, 3) == NULL;
+    (void)snprintf(rows[0].phase, sizeof(rows[0].phase), "parked");
+    (void)snprintf(rows[0].red_main, sizeof(rows[0].red_main),
+        "parked:" DLR_REPAIR_GROUP ":1:%lld:%lld", dlrb_now(), dlrb_now());
+    ok = ok && dlrb_pick_repair_row(rig->clone, "origin/main", rows, 3) == &rows[2] &&
+         dl_step_pick_row_in_wt(rig->clone, rows, 3, &pick, &inflight) &&
+         pick.seq == 7 && !inflight;
+    ok = dlr_repair_picker_guards(rig, rows) && ok;
+    free(rows);
+    return ok;
+}
+
+/* A picker pass reads the pinned baseline even when the lane's checkout
+ * moves, and a new baseline invalidates a cached verdict for the same tip. */
+static bool dlr_repair_picker_baseline(const struct dlx_rig *rig,
+                                       struct dl_row *rows, const char *base,
+                                       const char *fixture, const char *source)
+{
+    const char *checkout[] = {"checkout", "--quiet", "--detach", source, NULL};
+    rows[1].tip[0] = 0;
+    (void)snprintf(rows[2].tip, sizeof(rows[2].tip), "%s", fixture);
+    if (dlrb_pick_repair_row(rig->clone, base, rows, 3) != &rows[2] ||
+        dlx_git(rig->clone, checkout) != 0)
+        return false;
+    return dlrb_pick_repair_row(rig->clone, base, rows, 3) == &rows[2] &&
+           dlrb_pick_repair_row(rig->clone, base, rows, 3) == &rows[2] &&
+           dlrb_pick_repair_row(rig->clone, fixture, rows, 3) == NULL &&
+           dlrb_pick_repair_row(rig->clone, base, rows, 3) == &rows[2];
+}
+
+static int dlr_case_repair_git(void)
+{
+    int failures = 0;
+    struct dl_row *rows = calloc(3, sizeof(*rows));
+    TEST("land repair: real Git fixture and source diffs promote repairs and never park a broken fixture repair") {
+        struct dlx_rig rig;
+        struct dl_dirs d = {0};
+        struct zcl_command_reply reply = {0};
+        char base[64], fixture[64], source[64];
+        const char *push[] = {"push", "--quiet", "origin", "HEAD:main", NULL};
+        static const char src[] = "tests/harness/src/test_fixture_group.c";
+        dlx_isolate("repair_real_git");
+        setenv("ZCL_LAND_PROOF_STUB", "red", 1);
+        ASSERT(rows != NULL);
+        ASSERT(dlx_rig_make(&rig, "repair_real_git_rig"));
+        ASSERT(dlx_write_dep(rig.clone, src,
+            "const char *fixture = \"tests/fixtures/repair_group\";\n"));
+        ASSERT(dlx_write_dep(rig.clone, "tests/fixtures/repair_group/input", "before\n"));
+        ASSERT(dlx_commit_tree(rig.clone, "seed fixture reference", base));
+        ASSERT_EQ(dlx_git(rig.clone, push), 0);
+        ASSERT(dlx_qp_branch(&rig, "fixture-change", "tests/fixtures/repair_group/input",
+                              "after\n", NULL, NULL, fixture));
+        ASSERT(dlx_qp_branch(&rig, "source-change", src, "/* changed */\n",
+                              NULL, NULL, source));
+        const char *checkout[] = {"checkout", "--quiet", "--detach", base, NULL};
+        ASSERT_EQ(dlx_git(rig.clone, checkout), 0);
+        for (size_t i = 0; i < 3; i++) {
+            rows[i].seq = (long long)i + 1;
+            rows[i].priority_seq = rows[i].seq;
+            (void)snprintf(rows[i].state, sizeof(rows[i].state), "queued");
+        }
+        (void)snprintf(rows[0].phase, sizeof(rows[0].phase), "parked");
+        (void)snprintf(rows[0].red_main, sizeof(rows[0].red_main),
+            "parked:test_fixture_group:1:%lld:%lld", dlrb_now(), dlrb_now());
+        (void)snprintf(rows[1].tip, sizeof(rows[1].tip), "%s", base);
+        (void)snprintf(rows[2].tip, sizeof(rows[2].tip), "%s", fixture);
+        ASSERT(dlrb_pick_repair_row(rig.clone, base, rows, 3) == &rows[2]);
+        ASSERT(dlr_repair_picker_baseline(&rig, rows, base, fixture, source));
+        (void)snprintf(rows[2].tip, sizeof(rows[2].tip), "%s", source);
+        ASSERT(dlrb_pick_repair_row(rig.clone, base, rows, 3) == &rows[2]);
+        (void)snprintf(rows[2].base, sizeof(rows[2].base), "%s", base);
+        (void)snprintf(rows[2].local, sizeof(rows[2].local), "%s", fixture);
+        (void)snprintf(d.wt, sizeof(d.wt), "%s", rig.clone);
+        ASSERT(!dlrb_on_failure(&d, &rows[2], "test_fixture_group",
+                                "test test_fixture_group: FAIL", &reply));
+        ASSERT_STR_EQ(rows[2].state, "queued");
+        ASSERT_STR_EQ(rows[2].phase, "");
+        ASSERT_STR_EQ(rows[2].red_main, "");
+        PASS();
+    } _test_next:;
+    free(rows);
+    dlx_restore();
+    return failures;
+}
+
+static bool dlr_repair_drive(struct dlx_call *c, int seq)
+{
+    bool ok = dlx_drive_seq(c, seq) && dlx_ok(c);
+    if (!ok)
+        printf("[repair drive seq=%d code=%s state=%s detail=%s reason=%s] ",
+            seq, dlx_err_code(c), dlx_str(c, "state"),
+            dlx_str(c, "detail"), dlx_str(c, "reason"));
+    return ok;
+}
+
+static int dlr_case_repair_first(void)
+{
+    int failures = 0;
+    struct dlx_call c = {0};
+    TEST("land repair: decision, status and step choose repair ahead of three innocent rows; fresh proofs resume FIFO") {
+        struct dlx_rig rig;
+        ASSERT(dlr_repair_setup(&rig, "repair_first"));
+        ASSERT(dlr_repair_branch(&rig, 7, "red-fix", NULL));
+        ASSERT(dlr_repair_call("decision", NULL, 7));
+        ASSERT(dlx_status_json(&c));
+        ASSERT_EQ(json_get_int(json_get(json_get(&c.reply.data, "steer"), "seq")), 7);
+        const struct json_value *queued = dlx_arr(&c, "queued");
+        const char *tip = NULL;
+        for (size_t i = 0; queued && i < queued->num_children; i++)
+            if (json_get_int(json_get(&queued->children[i], "seq")) == 7)
+                tip = json_get_str(json_get(&queued->children[i], "tip"));
+        ASSERT(tip && dlr_repair_picker(&rig, tip));
+        dlx_end(&c);
+        ASSERT(dlr_repair_drive(&c, 7));
+        ASSERT_STR_EQ(dlx_str(&c, "state"), "landed"); dlx_end(&c);
+        ASSERT(dlx_status_json(&c));
+        const struct json_value *red = dlx_arr(&c, "main_red_breaker");
+        ASSERT(red && red->num_children == 0); dlx_end(&c);
+        for (int seq = 3; seq <= 6; seq++) {
+            ASSERT(dlr_repair_call("decision", NULL, seq));
+            ASSERT(dlr_repair_drive(&c, seq));
+            ASSERT_STR_EQ(dlx_str(&c, "state"), "landed"); dlx_end(&c);
+        }
+        ASSERT(dlr_repair_call("step", "empty", 0));
+        PASS();
+    } _test_next:;
+    dlx_end(&c);
+    unsetenv("ZCL_LAND_PROOF_STUB_RED_GROUP"); dlx_restore();
+    return failures;
+}
+
+static int dlr_case_repair_held_broken(void)
+{
+    int failures = 0;
+    struct dlx_call c = {0};
+    TEST("land repair: held repair stays behind unheld rows and broken repair fails instead of parking") {
+        struct dlx_rig rig;
+        ASSERT(dlr_repair_setup(&rig, "repair_held_broken"));
+        ASSERT(dlr_repair_branch(&rig, 7, "red-fix", "red-break"));
+        dlx_begin(&c, "hold"); (void)json_push_kv_int(&c.input, "seq", 7);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        ASSERT(dlr_repair_call("decision", NULL, 4));
+        dlx_begin(&c, "release"); (void)json_push_kv_int(&c.input, "seq", 7);
+        ASSERT(dlx_run(&c) && dlx_ok(&c)); dlx_end(&c);
+        ASSERT(dlr_repair_call("decision", NULL, 7));
+        ASSERT(dlr_repair_call("step", "started", 7));
+        ASSERT(dlr_repair_call("step", "failed", 7));
+        ASSERT(dlx_status_json(&c));
+        const struct json_value *red = dlx_arr(&c, "main_red_breaker");
+        ASSERT(red && red->num_children == 1);
+        ASSERT_EQ(json_get_int(json_get(&red->children[0], "parked")), 1);
+        dlx_end(&c);
+        PASS();
+    } _test_next:;
+    dlx_end(&c);
+    unsetenv("ZCL_LAND_PROOF_STUB_RED_GROUP"); dlx_restore();
+    return failures;
+}
+#endif
 int test_dev_land_main_red_advisory(void)
 {
-    return dlr_case_compact() + dlr_case_mine() + dlr_case_mine_keys() + dlr_case_0() + dlr_case_1() + dlr_case_2() + dlr_case_3() +
+#if !defined(_WIN32)
+    int repair = dlr_case_repair_paths() + dlr_case_repair_git() + dlr_case_repair_first() +
+                 dlr_case_repair_held_broken();
+#else
+    int repair = 0;
+#endif
+    return repair + dlr_case_compact() + dlr_case_mine() + dlr_case_mine_keys() + dlr_case_0() + dlr_case_1() + dlr_case_2() + dlr_case_3() +
            dlr_case_4() + dlr_case_5() + dlr_case_6() + dlr_case_6b() + dlr_case_7() +
            dlr_case_8();
 }

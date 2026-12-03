@@ -21,7 +21,10 @@
  * bound) or when the row itself was parked on G before and released by an
  * age-out within ZCL_LAND_RED_MAIN_MAX_S (default 43200 s) of the episode's
  * first evidence. A row whose own change touches tests/harness/src/G.c (a
- * likely fix) is never parked: it fails or bisects as before.
+ * likely fix), its test_-prefixed variant, or a fixture specifically
+ * referenced by that group's source is never parked: it fails or bisects.
+ * While an episode is live, the oldest unheld queued likely fix runs before
+ * unrelated queued rows. Inflight ownership and every gate remain unchanged.
  *
  * STATE. One authority each: the ledger holds the trip evidence and the
  * clearing landing ("red_main":"cleared:..." on a landed row); the queue
@@ -85,12 +88,18 @@ struct dlrb_mark {
     long long at;       /* unix time this row was parked or cleared */
 };
 
-/* A changed-file set as path hashes; known is false when it overflowed or
- * could not be read, and an unknown set is never disjoint from anything. */
+/* Changed paths plus bounded fixture-reference metadata, all as hashes.
+ * known is false when paths overflowed or could not be read; an unknown
+ * set is never disjoint from anything and never qualifies as a repair. */
 struct dlrb_files {
     uint64_t h[DLRB_FILES_MAX];
     size_t n;
     bool known;
+    uint64_t fixture_parents[DLRB_FILES_MAX];
+    size_t fixture_parent_n;
+    bool fixture_changed;
+    uint64_t repair_groups[DLRB_FILES_MAX];
+    size_t repair_group_n;
 };
 
 struct dlrb_fail {
@@ -121,6 +130,12 @@ void dlrb_files_add(struct dlrb_files *f, const char *path, size_t len);
 /* Newline-separated paths; an empty list is a known empty set. */
 void dlrb_files_parse(struct dlrb_files *f, const char *lines);
 bool dlrb_files_has(const struct dlrb_files *f, const char *path);
+bool dlrb_files_repair_group(const struct dlrb_files *f, const char *group);
+/* Annotate fixture references from a bounded group source packet, without IO. */
+void dlrb_files_reference_group(struct dlrb_files *f, const char *group,
+                                 const char *source);
+const struct dl_row *dlrb_pick_repair_row(const char *wt, const char *main_ref,
+                                         const struct dl_row *rows, size_t n);
 bool dlrb_files_disjoint(const struct dlrb_files *a,
                          const struct dlrb_files *b);
 /* Newest-first candidates on the same group; the qualifying ones chosen

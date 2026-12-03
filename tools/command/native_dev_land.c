@@ -4872,7 +4872,8 @@ bool dl_pick_precedes(const struct dl_row *row, const struct dl_row *best)
     return dl_queued_precedes(row, best);
 }
 
-static const struct dl_row *dl_pick_steer(const struct dl_row *rows, size_t n)
+static const struct dl_row *dl_pick_steer(const char *wt,
+                                         const struct dl_row *rows, size_t n)
 {
     size_t i;
     const struct dl_row *best = NULL;
@@ -4882,6 +4883,9 @@ static const struct dl_row *dl_pick_steer(const struct dl_row *rows, size_t n)
         if (strcmp(rows[i].state, "inflight") == 0)
             return &rows[i];
     }
+    best = dlrb_pick_repair_row(wt, "origin/main", rows, n);
+    if (best)
+        return best;
     for (i = 0; i < n; i++)
         if (strcmp(rows[i].state, "queued") == 0 && !dlrb_is_parked(&rows[i]) &&
             !dlhg_is_parked(&rows[i]) &&
@@ -5204,7 +5208,7 @@ static void dl_steer_compose(const struct dl_dirs *d, const struct dl_row *rows,
     timer = dl_timer_unit_state();
     beat = dl_lock_state(d ? d->land : NULL, "step.lock", &pid);
     dl_driver_idle(beat, timer, s->receiver_driver, sizeof(s->receiver_driver));
-    row = dl_pick_steer(rows, nrows);
+    row = dl_pick_steer(d ? d->wt : NULL, rows, nrows);
     if (!row)
         return;
     (void)snprintf(s->candidate, sizeof(s->candidate), "%s", row->tip);
@@ -12501,28 +12505,24 @@ static enum dl_dispatch_kind dl_dispatch_classify(const struct dl_dispatch_input
     return 1;
 }
 
-bool dl_step_pick_row(const struct dl_row *rows,
-                                             size_t nrows,
-                                             struct dl_row *pick,
-                                             bool *inflight)
+bool dl_step_pick_row_in_wt(const char *wt, const struct dl_row *rows,
+                            size_t nrows, struct dl_row *pick, bool *inflight)
 {
-    const struct dl_row *best = NULL;
-    for (size_t i = 0; i < nrows; i++) {
-        if (strcmp(rows[i].state, "inflight") == 0) {
-            *pick = rows[i];
-            *inflight = true;
-            return true;
-        }
-    }
-    for (size_t i = 0; i < nrows; i++)
-        if (strcmp(rows[i].state, "queued") == 0 && !dlrb_is_parked(&rows[i]) &&
-            !dlhg_is_parked(&rows[i]) &&
-            dl_pick_precedes(&rows[i], best))
-            best = &rows[i];
+    const struct dl_row *best = dl_pick_steer(wt, rows, nrows);
+    *inflight = false;
     if (!best)
         return false;
     *pick = *best;
+    *inflight = strcmp(best->state, "inflight") == 0;
     return true;
+}
+
+bool dl_step_pick_row(const struct dl_row *rows, size_t nrows,
+                      struct dl_row *pick, bool *inflight)
+{
+    struct dl_dirs d;
+    const char *wt = dl_dirs_resolve(&d, false) ? d.wt : NULL;
+    return dl_step_pick_row_in_wt(wt, rows, nrows, pick, inflight);
 }
 
 #if defined(ZCL_TESTING) && !defined(_WIN32)
@@ -13487,7 +13487,7 @@ static bool dl_decision_pick(const struct dl_dirs *d, struct dl_row *pick,
     size_t count = 0;
     if (snprintf(path, sizeof(path), "%s/queue.jsonl", d->land) >= (int)sizeof(path) ||
         !dl_load_rows(path, &rows, &count, NULL, 0)) return false;
-    *have = dl_step_pick_row(rows, count, pick, inflight);
+    *have = dl_step_pick_row_in_wt(d->wt, rows, count, pick, inflight);
     free(rows);
     return true;
 }
@@ -15818,7 +15818,7 @@ static bool dl_drive_next(long long *seq)
     bool loaded = dl_dirs_make(&d) &&
         snprintf(path, sizeof(path), "%s/queue.jsonl", d.land) < (int)sizeof(path) &&
         dl_load_rows(path, &rows, &count, NULL, 0);
-    const struct dl_row *pick = loaded ? dl_pick_steer(rows, count) : NULL;
+    const struct dl_row *pick = loaded ? dl_pick_steer(d.wt, rows, count) : NULL;
     *seq = pick ? pick->seq : 0;
     free(rows);
     return loaded;

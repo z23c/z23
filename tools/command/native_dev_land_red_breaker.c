@@ -9,6 +9,7 @@
 
 #include "base/safe_alloc.h"
 #include "command/native_dev_land_main_red.h"
+#include "command/native_dev_land_held_green.h"
 #include "platform/time_compat.h"
 
 #include <ctype.h>
@@ -18,6 +19,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
+
+/* Shared caches are serialized even when callers use different command threads.
+ * Immutable Git identities, never checkout paths, determine their contents. */
+static atomic_flag dlrb_cache_lock = ATOMIC_FLAG_INIT;
+static void dlrb_cache_enter(void)
+{
+    while (atomic_flag_test_and_set(&dlrb_cache_lock))
+        platform_sleep_ms(1);
+}
+static void dlrb_cache_leave(void)
+{
+    atomic_flag_clear(&dlrb_cache_lock);
+}
+
+#if defined(ZCL_TESTING)
+static bool dlrb_tree_has(const char *wt, const char *commit, const char *path);
+#endif
 
 /* ── pure policy ─────────────────────────────────────────────────────── */
 
@@ -186,6 +205,15 @@ void dlrb_files_add(struct dlrb_files *f, const char *path, size_t len)
         return;
     }
     f->h[f->n++] = h;
+    if (len > 15 && strncmp(path, "tests/fixtures/", 15) == 0) {
+        f->fixture_changed = true;
+        size_t parent = len;
+        while (parent && path[parent - 1] != '/')
+            parent--;
+        if (parent > 15)
+            f->fixture_parents[f->fixture_parent_n++] =
+                dlrb_path_hash(path, parent - 1);
+    }
 }
 
 void dlrb_files_parse(struct dlrb_files *f, const char *lines)
@@ -205,6 +233,28 @@ void dlrb_files_parse(struct dlrb_files *f, const char *lines)
 bool dlrb_files_has(const struct dlrb_files *f, const char *path)
 {
     return f->known && dlrb_hash_in(f, dlrb_path_hash(path, strlen(path)));
+}
+
+bool dlrb_files_repair_group(const struct dlrb_files *f, const char *group)
+{
+    char path[DLRB_GROUP_MAX + 40];
+    if (!f || !f->known || !dlrb_group_ok(group))
+        return false;
+    const char *plain = strncmp(group, "test_", 5) == 0 ? group + 5 : group;
+    (void)snprintf(path, sizeof(path), "tests/harness/src/%s.c", group);
+    if (dlrb_files_has(f, path))
+        return true;
+    (void)snprintf(path, sizeof(path), "tests/harness/src/test_%s.c", plain);
+    if (dlrb_files_has(f, path))
+        return true;
+    (void)snprintf(path, sizeof(path), "tests/harness/src/%s.c", plain);
+    if (dlrb_files_has(f, path))
+        return true;
+    uint64_t h = dlrb_path_hash(plain, strlen(plain));
+    for (size_t i = 0; i < f->repair_group_n; i++)
+        if (f->repair_groups[i] == h)
+            return true;
+    return false;
 }
 
 bool dlrb_files_disjoint(const struct dlrb_files *a,
@@ -351,20 +401,288 @@ static bool dlrb_load(const struct dl_dirs *d, struct dl_row **rows,
 }
 
 /* The paths base..local changes, through the land leaf's git seam. */
-static void dlrb_row_files(const char *wt, const char *base,
-                           const char *local, struct dlrb_files *f)
+static bool dlrb_fixture_literal(const struct dlrb_files *f, const char *s,
+                                  size_t n)
+{
+    if (n <= 15 || strncmp(s, "tests/fixtures/", 15) != 0)
+        return false;
+    while (n > 15 && s[n - 1] == '/')
+        n--;
+    uint64_t h = dlrb_path_hash(s, n);
+    if (dlrb_hash_in(f, h))
+        return true;
+    for (size_t i = 0; i < f->fixture_parent_n; i++)
+        if (f->fixture_parents[i] == h)
+            return true;
+    return false;
+}
+
+static bool dlrb_fixture_line(const struct dlrb_files *f, const char *line)
+{
+    const char *p = line;
+    while ((p = strchr(p, '"')) != NULL) {
+        const char *end = strchr(++p, '"');
+        if (!end)
+            return false;
+        if (dlrb_fixture_literal(f, p, (size_t)(end - p)))
+            return true;
+        p = end + 1;
+    }
+    return false;
+}
+
+void dlrb_files_reference_group(struct dlrb_files *f, const char *group,
+                                 const char *source)
+{
+    if (!f || !f->known || !dlrb_group_ok(group) || !source ||
+        f->repair_group_n == DLRB_FILES_MAX || !dlrb_fixture_line(f, source))
+        return;
+    const char *plain = strncmp(group, "test_", 5) == 0 ? group + 5 : group;
+    f->repair_groups[f->repair_group_n++] = dlrb_path_hash(plain, strlen(plain));
+}
+
+static bool dlrb_fixture_source(const char *path, const struct dlrb_files *f)
+{
+    char line[8192];
+    size_t bytes = 0;
+    bool found = false;
+    FILE *fp = fopen(path, "r");
+    if (!fp)
+        return false;
+    while (bytes < 262144 && fgets(line, sizeof(line), fp)) {
+        bytes += strlen(line);
+        if (dlrb_fixture_line(f, line)) {
+            found = true;
+            break;
+        }
+    }
+    (void)fclose(fp);
+    return found;
+}
+
+static bool dlrb_fixture_read(const char *wt, const char *main_sha,
+                              const char *name, char *out, size_t cap)
+{
+    char path[256], spec[320], listed[512];
+    (void)snprintf(path, sizeof(path), "tests/harness/src/%s.c", name);
+    const char *list[] = { "ls-tree", "--name-only", main_sha, "--", path, NULL };
+    if (dl_git(wt, list, listed, sizeof(listed), DL_GIT_TIMEOUT_MS) != 0)
+        return false;
+    out[0] = '\0';
+    if (!listed[0])
+        return true;
+    (void)snprintf(spec, sizeof(spec), "%s:%s", main_sha, path);
+    const char *args[] = { "show", spec, NULL };
+    return dl_git(wt, args, out, cap, DL_GIT_TIMEOUT_MS) == 0 && strlen(out) + 1 < cap;
+}
+
+static bool dlrb_fixture_pinned(const char *wt, const char *main_sha,
+                                 const char *name, struct dlrb_files *f)
+{
+    static struct {
+        char main[41], name[DLRB_GROUP_MAX + 6], source[262144];
+    } cache[8];
+    static unsigned next;
+    static thread_local char source[262144];
+    size_t slot;
+    dlrb_cache_enter();
+    for (slot = 0; slot < 8; slot++)
+        if (strcmp(cache[slot].main, main_sha) == 0 &&
+            strcmp(cache[slot].name, name) == 0)
+            break;
+    if (slot == 8) {
+        dlrb_cache_leave();
+        if (!dlrb_fixture_read(wt, main_sha, name, source, sizeof(source))) {
+            f->known = false;
+            return false;
+        }
+        dlrb_cache_enter();
+        slot = next++ % 8;
+        memcpy(cache[slot].source, source, strlen(source) + 1);
+        (void)snprintf(cache[slot].main, sizeof(cache[slot].main), "%s", main_sha);
+        (void)snprintf(cache[slot].name, sizeof(cache[slot].name), "%s", name);
+    }
+    bool found = dlrb_fixture_line(f, cache[slot].source);
+    dlrb_cache_leave();
+    return found;
+}
+
+static void dlrb_fixture_group(const char *wt, const char *main_sha, struct dlrb_files *f,
+                                const char *group)
+{
+    char path[4600];
+    if (!f->fixture_changed)
+        return;
+    const char *plain = strncmp(group, "test_", 5) == 0 ? group + 5 : group;
+    (void)snprintf(path, sizeof(path),
+                   "%.4096s/tests/harness/src/%.71s.c", wt, plain);
+    bool pinned = main_sha && *main_sha;
+    bool found = pinned ? dlrb_fixture_pinned(wt, main_sha, plain, f) :
+                          dlrb_fixture_source(path, f);
+    (void)snprintf(path, sizeof(path),
+                   "%.4096s/tests/harness/src/test_%.71s.c", wt, plain);
+    char name[DLRB_GROUP_MAX + 6];
+    (void)snprintf(name, sizeof(name), "test_%s", plain);
+    found = found || (pinned ? dlrb_fixture_pinned(wt, main_sha, name, f) :
+                              dlrb_fixture_source(path, f));
+    if (found && f->repair_group_n < DLRB_FILES_MAX)
+        f->repair_groups[f->repair_group_n++] =
+            dlrb_path_hash(plain, strlen(plain));
+}
+
+static void dlrb_read_files(const char *wt, const char *const *args,
+                             struct dlrb_files *f, unsigned timeout_ms)
 {
     enum { DLRB_DIFF_CAP = 65536 };
     memset(f, 0, sizeof(*f));
-    if (!dl_sha_ok(base) || !dl_sha_ok(local))
-        return;
     char *out = zcl_calloc(1, DLRB_DIFF_CAP, "dev.land.red.files");
-    const char *args[] = { "diff", "--no-renames", "--name-only", base,
-                           local, "--", NULL };
-    if (out && dl_git(wt, args, out, DLRB_DIFF_CAP, DL_GIT_TIMEOUT_MS) == 0 &&
+    if (out && dl_git(wt, args, out, DLRB_DIFF_CAP, timeout_ms) == 0 &&
         strlen(out) + 1 < DLRB_DIFF_CAP)
         dlrb_files_parse(f, out);
     free(out);
+}
+
+static void dlrb_row_files(const char *wt, const char *base,
+                           const char *local, struct dlrb_files *f)
+{
+    memset(f, 0, sizeof(*f));
+    if (!dl_sha_ok(base) || !dl_sha_ok(local))
+        return;
+    const char *args[] = { "diff", "--no-renames", "--name-only", base,
+                           local, "--", NULL };
+    dlrb_read_files(wt, args, f, DL_GIT_TIMEOUT_MS);
+}
+
+static bool dlrb_stub_fix(const char *wt, const char *tip)
+{
+#if defined(ZCL_TESTING)
+    return dl_stubbed() && dlrb_tree_has(wt, tip, "red-fix");
+#else
+    (void)wt;
+    (void)tip;
+    return false;
+#endif
+}
+
+static bool dlrb_repair_verdict(const char *wt, const char *main_sha,
+                                const char *tip, const char *group)
+{
+    static struct {
+        char main[41], tip[41], group[DLRB_GROUP_MAX];
+        bool repair;
+    } cache[256];
+    static unsigned next;
+    size_t slot;
+    dlrb_cache_enter();
+    for (slot = 0; slot < 256; slot++)
+        if (strcmp(cache[slot].main, main_sha) == 0 &&
+            strcmp(cache[slot].tip, tip) == 0 && strcmp(cache[slot].group, group) == 0)
+            break;
+    if (slot < 256) {
+        bool repair = cache[slot].repair;
+        dlrb_cache_leave();
+        return repair;
+    }
+    dlrb_cache_leave();
+    struct dlrb_files files;
+    char range[84];
+    (void)snprintf(range, sizeof(range), "%s...%s", main_sha, tip);
+    const char *args[] = { "diff", "--no-renames", "--name-only", range, "--", NULL };
+    dlrb_read_files(wt, args, &files, 5000);
+    dlrb_fixture_group(wt, main_sha, &files, group);
+    bool repair = dlrb_files_repair_group(&files, group);
+    if (!files.known)
+        return false; /* A transient Git failure is not a cached verdict. */
+    dlrb_cache_enter();
+    slot = next++ % 256;
+    (void)snprintf(cache[slot].main, sizeof(cache[slot].main), "%s", main_sha);
+    (void)snprintf(cache[slot].tip, sizeof(cache[slot].tip), "%s", tip);
+    (void)snprintf(cache[slot].group, sizeof(cache[slot].group), "%s", group);
+    cache[slot].repair = repair;
+    dlrb_cache_leave();
+    return repair;
+}
+
+static bool dlrb_row_repairs(const char *wt, const char *main_ref,
+                              const struct dl_row *row,
+                              const struct dlrb_episode *episodes, size_t count,
+                              const struct dlrb_policy *policy, long long now)
+{
+    if (!dl_sha_ok(row->tip) || !dl_sha_ok(main_ref))
+        return false;
+    if (dlrb_stub_fix(wt, row->tip))
+        return true;
+    for (size_t i = 0; i < count; i++) {
+        if (!dlrb_episode_live(&episodes[i], policy, now))
+            continue;
+        if (dlrb_repair_verdict(wt, main_ref, row->tip, episodes[i].group))
+            return true;
+    }
+    return false;
+}
+
+static size_t dlrb_live_episodes(const struct dl_row *rows, size_t n,
+                                 struct dlrb_episode *episodes,
+                                 const struct dlrb_policy *policy, long long now)
+{
+    size_t count = dlrb_episodes(rows, n, episodes, DLRB_EPISODES);
+    size_t live = 0;
+    for (size_t i = 0; i < count; i++)
+        if (dlrb_episode_live(&episodes[i], policy, now))
+            episodes[live++] = episodes[i];
+    return live;
+}
+
+static const struct dl_row *dlrb_next_repair_candidate(
+    const struct dl_row *rows, size_t n, const struct dl_row *after)
+{
+    const struct dl_row *best = NULL;
+    for (size_t i = 0; i < n; i++) {
+        const struct dl_row *row = &rows[i];
+        if (strcmp(row->state, "queued") != 0 || row->publication_hold ||
+            dlrb_is_parked(row) || dlhg_is_parked(row))
+            continue;
+        if (after && !dl_pick_precedes(after, row))
+            continue;
+        if (dl_pick_precedes(row, best))
+            best = row;
+    }
+    return best;
+}
+
+static bool dlrb_main_sha(const char *wt, const char *main_ref, char out[80])
+{
+    char spec[96];
+    if (!main_ref || !*main_ref || strlen(main_ref) > 80 || main_ref[0] == '-')
+        return false;
+    (void)snprintf(spec, sizeof(spec), "%s^{commit}", main_ref);
+    const char *args[] = { "rev-parse", "--verify", spec, NULL };
+    if (dl_git(wt, args, out, 80, DL_GIT_TIMEOUT_MS) != 0)
+        return false;
+    out[strcspn(out, "\r\n")] = '\0';
+    return dl_sha_ok(out);
+}
+
+const struct dl_row *dlrb_pick_repair_row(const char *wt, const char *main_ref,
+                                         const struct dl_row *rows, size_t n)
+{
+    struct dlrb_policy policy;
+    struct dlrb_episode episodes[DLRB_EPISODES];
+    dlrb_policy_read(&policy);
+    if (!policy.enabled || !rows || !wt)
+        return NULL;
+    long long now = dlrb_now();
+    size_t count = dlrb_live_episodes(rows, n, episodes, &policy, now);
+    if (!count)
+        return NULL;
+    char main_sha[80];
+    if (!dlrb_main_sha(wt, main_ref, main_sha))
+        return NULL;
+    const struct dl_row *row = NULL;
+    while ((row = dlrb_next_repair_candidate(rows, n, row)) != NULL)
+        if (dlrb_row_repairs(wt, main_sha, row, episodes, count, &policy, now))
+            return row;
+    return NULL;
 }
 
 struct dlrb_cand {
@@ -632,16 +950,16 @@ bool dlrb_on_failure(const struct dl_dirs *d, struct dl_row *row,
     struct dlrb_fail cur;
     struct dlrb_mark m;
     bool fresh = false;
-    char own[DLRB_GROUP_MAX + 32];
     dlrb_policy_read(&p);
     if (!p.enabled || !dlrb_group_ok(group) || !dlrb_only_group(row, group))
         return false;
     memset(&cur, 0, sizeof(cur));
     cur.lane = dlrb_lane(row->worktree, row->note);
     dlrb_row_files(d->wt, row->base, row->local, &cur.files);
-    (void)snprintf(own, sizeof(own), "tests/harness/src/%s.c", group);
+    dlrb_fixture_group(d->wt, row->base, &cur.files, group);
     /* A change to the group's own test is a likely fix: never parked. */
-    if (!cur.files.known || dlrb_files_has(&cur.files, own))
+    if (!cur.files.known || dlrb_files_repair_group(&cur.files, group) ||
+        dlrb_stub_fix(d->wt, row->local))
         return false;
     if (!dlrb_decide(d, row, group, &cur, &p, &m, &fresh))
         return false;

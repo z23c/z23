@@ -259,11 +259,15 @@ int dl_stack_origin(dl_stack_git_fn run, void *ctx, const char *land_dir,
 size_t dl_stack_append(const char *base, long long count, char *out,
                        size_t cap, size_t size);
 bool dl_stack_status(struct json_value *obj, const char *base, long long count);
-/* The row dl_step_pick_row's queue order starts next: the in-flight row, else
- * the first unparked queued row by hold (unheld first), priority, then seq.
- * False when there is none. */
+/* The next row: inflight first, else a live red-main repair, else the first
+ * unparked queued row by hold (unheld first), priority, then seq. The wrapper
+ * resolves the existing landing checkout. False when there is none. */
 bool dl_step_pick_row(const struct dl_row *rows, size_t nrows,
                       struct dl_row *pick, bool *inflight);
+/* Same selector with an explicit landing checkout for red-main repair
+ * promotion. Inflight ownership always precedes queued repairs. */
+bool dl_step_pick_row_in_wt(const char *wt, const struct dl_row *rows,
+                            size_t nrows, struct dl_row *pick, bool *inflight);
 /* A wall-clock deadline (monotonic ms, 0 none) for every dl_git spawn of the
  * calling thread, and a budget cut to it (0 once it has passed). Only the
  * advisory speculative prediction sets one. */
