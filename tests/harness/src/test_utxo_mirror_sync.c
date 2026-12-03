@@ -16,6 +16,7 @@
  */
 
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 #include "json/json.h"
 
 #include "chain/chain.h"
@@ -42,6 +43,7 @@
 #include "util/blocker.h"
 
 #include <sqlite3.h>
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -2750,11 +2752,43 @@ static int ums_test_header_tip_guard(struct node_db *ndb, sqlite3 *pdb,
     return failures;
 }
 
+static int ums_test_tick_env(void)
+{
+    int failures = 0;
+    struct fixture_env saved = {0};
+    if (!fixture_env_save(&saved, "ZCL_UTXO_MIRROR_TICK_SECONDS")) return 1;
+    char maximum[32];
+    snprintf(maximum, sizeof(maximum), "+%d", INT_MAX);
+    const struct { const char *text; int want; } cases[] = {
+        { "1", 1 }, { "+2", 2 }, { maximum, INT_MAX },
+        { "1junk", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+        { " 1", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+        { "1 ", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+        { "4294967297", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+        { "9223372036854775808", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+        { "0", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+        { "-1", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+        { "", UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        UMS_CHECK("set tick override", setenv("ZCL_UTXO_MIRROR_TICK_SECONDS", cases[i].text, 1) == 0);
+        struct utxo_mirror_sync_service svc;
+        utxo_mirror_sync_init(&svc, NULL);
+        UMS_CHECK(cases[i].text, svc.tick_seconds == cases[i].want);
+        pthread_mutex_destroy(&svc.ready_mutex);
+        pthread_cond_destroy(&svc.ready_cond);
+        pthread_mutex_destroy(&svc.job_mutex);
+    }
+    UMS_CHECK("restore tick environment", fixture_env_restore(&saved));
+    return failures;
+}
+
 int test_utxo_mirror_sync(void);
 int test_utxo_mirror_sync(void)
 {
     printf("\n=== utxo_mirror_sync tests ===\n");
     int failures = 0;
+    failures += ums_test_tick_env();
 
     char dir[256];
     test_make_tmpdir(dir, sizeof(dir), "utxo_mirror_sync", "main");

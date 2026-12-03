@@ -25,6 +25,7 @@
 #include "script/standard.h"
 #include "util/ar_step_readonly.h"
 #include "util/template.h"
+#include "util/parse_num.h"
 #include "validation/main_state.h"
 #include "views/explorer_address_view.h"
 #include "views/format_helpers.h"
@@ -186,8 +187,8 @@ static size_t search_trim_query_spaces(const char *decoded, char *q,
 static bool search_query_is_block_height(const char *q)
 {
     if (zcl_is_all_digits(q)) {
-        int h = atoi(q);
-        return h >= 0 && h < 100000000;
+        int64_t h;
+        return zcl_parse_i64(q, &h) && h >= 0 && h < 100000000;
     }
     return false;
 }

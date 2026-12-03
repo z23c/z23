@@ -12,6 +12,8 @@
  * single instant. */
 
 #include "conditions/parity_slo_breach.h"
+#include <string.h>
+#include "util/parse_num.h"
 
 #include "framework/condition.h"
 #include "services/legacy_mirror_sync_service.h"
@@ -63,9 +65,8 @@ static int pslo_env_secs(const char *name, int fallback)
 {
     const char *e = getenv(name);
     if (e && e[0]) {
-        int v = atoi(e);
-        if (v >= 1)
-            return v;
+        if (strspn(e, "+0123456789"))
+            return zcl_env_positive_int(name, fallback);
     }
     return fallback;
 }

@@ -5,6 +5,7 @@
  * ZSLP tokens, and address lookups. */
 
 #include "platform/time_compat.h"
+#include "util/parse_num.h"
 #include "platform/socket_compat.h"
 #include "platform/directory_compat.h"
 #include "util/path_util.h"
@@ -588,13 +589,24 @@ static bool explorer_prefix_dispatch(const char *path,uint8_t *out,size_t cap,si
     else return false;
     return true;
 }
+/* Query values end at '&' or NUL; preserve negative pages as page zero. */
+static int explorer_query_page(const char *s)
+{
+    if (!s || !strspn(s, "+-0123456789")) return 0;
+    char *end;
+    errno = 0;
+    long long page = strtoll(s, &end, 10);
+    if (errno || end == s || (*end != '&' && *end != '\0')) return 0;
+    if (page < 0 || page > INT_MAX) return 0;
+    return (int)page;
+}
+
 static bool explorer_dashboard_dispatch(const char *path,uint8_t *out,size_t cap,size_t *result)
 {
     if(strcmp(path,"/explorer") && strcmp(path,"/explorer/") &&
        strncmp(path,"/explorer?",10) && strncmp(path,"/explorer/?",11)) return false;
     const char *pp=strstr(path,"page=");
-    int page=pp?atoi(pp+5):0;
-    if(page<0) page=0;
+    int page=explorer_query_page(pp ? pp+5 : NULL);
     *result=serve_dashboard_with_page(out,cap,page);
     return true;
 }

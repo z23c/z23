@@ -16,6 +16,7 @@
 #include "controllers/diagnostics_controller.h"
 #include "controllers/diagnostics_internal.h"
 #include "controllers/rpc_client.h"
+#include "controllers/chain_native_handlers.h"
 #include "platform/clock.h"
 #include "rpc/client.h"
 #include "rpc/httpserver.h"
@@ -636,6 +637,77 @@ static bool check_rpc_dumpstate_block_index_state(bool ok,
         return ok;
 }
 
+static unsigned rpc_numeric_calls;
+
+static char *rpc_numeric_refuse_call(const char *method, const char *params)
+{
+    (void)method;
+    (void)params;
+    rpc_numeric_calls++;
+    return NULL;
+}
+
+static bool rpc_native_numeric_rejections(void)
+{
+    const char *ids[] = {"2147483648", "4294967296", "9223372036854775808"};
+    bool ok = true;
+    rpc_numeric_calls = 0;
+    node_rpc_client_set_test_hook(rpc_numeric_refuse_call);
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        struct json_value args = {0};
+        struct zcl_native_body_err err = {0};
+        json_set_object(&args);
+        bool rejected = json_push_kv_str(&args, "block_id", ids[i]);
+        rejected = rejected && zcl_native_getblock_body(&args, &err) == NULL;
+        rejected = rejected && err.status == ZCL_NATIVE_BODY_INVALID && err.message[0];
+        printf("native getblock rejects height %s... %s\n", ids[i], rejected ? "OK" : "FAIL");
+        if (!rejected) ok = false;
+        json_free(&args);
+    }
+    node_rpc_client_set_test_hook(NULL);
+    return rpc_numeric_calls == 0 && ok;
+}
+
+static bool rpc_numeric_missing_keys(void)
+{
+    const char *keys[] = {"4294967296", "18446744073709551616", "2147483648", "1tail"};
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        struct json_value out = {0};
+        bool missing = diag_block_index_dump_state_json(&out, keys[i]);
+        missing = missing && !json_get_bool(json_get(&out, "found"));
+        missing = missing && strcmp(json_get_str_or(&out, "lookup_source", ""), "missing") == 0;
+        printf("dumpstate rejects numeric alias %s... %s\n", keys[i], missing ? "OK" : "FAIL");
+        if (!missing) ok = false;
+        json_free(&out);
+    }
+    return ok;
+}
+
+static bool rpc_probe_rejects_numeric_input(const char *input)
+{
+    struct json_value params = {0}, result = {0};
+    bool ok = json_read(&params, input, strlen(input));
+    ok = ok && !diag_rpc_probezclassicd(&params, false, &result);
+    /* The oracle always fills an object, even on transport failure. */
+    ok = ok && result.type == JSON_NULL;
+    printf("probe rejects %s before oracle... %s\n", input, ok ? "OK" : "FAIL");
+    json_free(&params);
+    json_free(&result);
+    return ok;
+}
+
+static bool rpc_probe_numeric_rejections(void)
+{
+    const char *inputs[] = {"[\"\"]", "[\"junk\"]", "[\"1tail\"]", "[\" 0\"]",
+        "[\"-1\"]", "[\"4294967296\"]", "[\"18446744073709551616\"]",
+        "[4294967296]", "[2147483648]", "[-1]", "[]", "[true]"};
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++)
+        if (!rpc_probe_rejects_numeric_input(inputs[i])) ok = false;
+    return ok;
+}
+
 int check_rpc_dumpstate_block_index(void)
 {
     int failures = 0;
@@ -668,6 +740,9 @@ int check_rpc_dumpstate_block_index(void)
         json_init(&result);
         ok = ok && diag_rpc_dumpstate(&params, false, &result);
         ok = check_rpc_dumpstate_block_index_state(ok, &result);
+        ok = rpc_numeric_missing_keys() && ok;
+        ok = rpc_probe_numeric_rejections() && ok;
+        ok = rpc_native_numeric_rejections() && ok;
 
         json_free(&params);
         json_free(&result);

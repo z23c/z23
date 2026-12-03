@@ -38,6 +38,7 @@
 #include "test/test_core.h"
 #include "kernel/command_registry.h"
 #include "platform/socket_compat.h"
+#include "platform/directory_compat.h"
 #include "config/cli_lane_defaults.h"
 #include "util/spawn.h"
 
@@ -60,6 +61,7 @@
 
 #define CAS_BIN "build/bin/zclassic23"
 #define CAS_DEV_BIN "build/bin/z23-dev"
+#define CAS_STANDALONE_BIN "build/bin/zclassic-cli"
 
 static bool cas_file_exists(const char *path)
 {
@@ -81,6 +83,9 @@ static const char *const cas_stale_witnesses[] = {
     "engine/entry/main.c",
     "engine/entry/main_research.c",
     "engine/entry/main_cli_modes.c",
+    "engine/entry/main_cli_dispatch.c",
+    "engine/entry/main_cli_modes_repair_utxos.c",
+    "platform/modules/util/include/util/parse_num.h",
     "engine/composition/include/config/cli_lane_defaults.h",
     "engine/composition/src/args.c",
     "engine/composition/include/config/args.h",
@@ -2358,6 +2363,138 @@ static int cas_test_addnode_file_warning(void)
     return failures;
 }
 
+static int cas_test_numeric_client_ports(void)
+{
+    int failures = 0;
+    TEST("CLI: malformed client ports refuse before connecting") {
+        static const char *const prefixes[] = {
+            "-rpcport=", "-port=", "-httpsport=", "-fsport=",
+        };
+        static const char *const values[] = {
+            "", "garbage", "123junk", " 123", "123 ",
+            "2147483648", "18446744073709551616",
+        };
+        char home[PATH_MAX], flag[128], out[8192];
+        ASSERT(test_mkdtemp(home, sizeof(home), "cas_numeric_ports") != NULL);
+        for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+            for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+                ASSERT(snprintf(flag, sizeof(flag), "%s%s", prefixes[p], values[v]) > 0);
+                char *argv[] = {(char *)CAS_BIN, flag, (char *)"status", NULL};
+                memset(out, 0, sizeof(out));
+                ASSERT_EQ(cas_run(argv, home, out, sizeof(out)), ZCL_COMMAND_EXIT_INVALID);
+                ASSERT(strstr(out, "Invalid client port") != NULL);
+                ASSERT(strstr(out, "CONNECT_") == NULL);
+            }
+        }
+        static const char *const bounds[] = {
+            "-rpcport=0", "-rpcport=-1", "-rpcport=65536",
+            "-port=-1", "-port=65536", "-fsport=-1", "-fsport=65536",
+            "-httpsport=-2147483649",
+        };
+        for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+            char *argv[] = {(char *)CAS_BIN, (char *)bounds[i], (char *)"status", NULL};
+            memset(out, 0, sizeof(out));
+            ASSERT_EQ(cas_run(argv, home, out, sizeof(out)), ZCL_COMMAND_EXIT_INVALID);
+            ASSERT(strstr(out, "Invalid client port") != NULL);
+        }
+        test_cleanup_tmpdir(home);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int cas_test_standalone_numeric_ports(void)
+{
+    int failures = 0;
+    TEST("standalone CLI: invalid ports refuse and valid endpoints reach cookie lookup") {
+        static const char *const values[] = {
+            "", "garbage", "123junk", " 123", "123 ", "-1", "0",
+            "65536", "2147483648", "18446744073709551616", "+1", "65535",
+        };
+        char home[PATH_MAX], flag[128], out[8192];
+        ASSERT(cas_file_exists(CAS_STANDALONE_BIN));
+        ASSERT(cas_file_mtime(CAS_STANDALONE_BIN) >= cas_file_mtime("engine/entry/cli.c"));
+        ASSERT(cas_file_mtime(CAS_STANDALONE_BIN) >= cas_file_mtime("platform/modules/util/include/util/parse_num.h"));
+        ASSERT(test_mkdtemp(home, sizeof(home), "cas_standalone_ports") != NULL);
+        cas_exec_path = CAS_STANDALONE_BIN;
+        for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+            ASSERT(snprintf(flag, sizeof(flag), "-rpcport=%s", values[i]) > 0);
+            char *argv[] = {(char *)CAS_STANDALONE_BIN, flag, (char *)"getblockcount", NULL};
+            memset(out, 0, sizeof(out));
+            ASSERT_EQ(cas_run(argv, home, out, sizeof(out)), 1);
+            if (i < 10) ASSERT(strstr(out, "Invalid RPC port") != NULL);
+            else ASSERT(strstr(out, "Cannot read cookie") != NULL);
+            ASSERT(strstr(out, "Cannot connect") == NULL);
+        }
+        test_cleanup_tmpdir(home);
+        PASS();
+    } _test_next:;
+    cas_exec_path = NULL;
+    return failures;
+}
+
+static int cas_test_numeric_port_endpoints(void)
+{
+    int failures = 0;
+    TEST("CLI: numeric port endpoints reach native discovery without network") {
+        static const char *const flags[] = {
+            "-rpcport=+1", "-rpcport=65535", "-port=+1", "-port=65535",
+            "-httpsport=+1", "-httpsport=65535", "-fsport=+1", "-fsport=65535",
+            "-port=0", "-fsport=0", "-httpsport=-1", "-httpsport=65536",
+            "-httpsport=-2147483648", "-httpsport=2147483647",
+        };
+        char home[PATH_MAX], datadir[PATH_MAX + 16], out[32768];
+        ASSERT(test_mkdtemp(home, sizeof(home), "cas_port_endpoints") != NULL);
+        ASSERT(snprintf(datadir, sizeof(datadir), "-datadir=%s", home) > 0);
+        for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+            char *argv[] = {(char *)CAS_BIN, datadir, (char *)flags[i],
+                            (char *)"discover", (char *)"help", NULL};
+            memset(out, 0, sizeof(out));
+            ASSERT_EQ(cas_run(argv, home, out, sizeof(out)), 0);
+            ASSERT(strstr(out, "Invalid client port") == NULL);
+            ASSERT(strstr(out, "CONNECT_") == NULL);
+        }
+        test_cleanup_tmpdir(home);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static bool cas_fixture_empty(const char *home)
+{
+    struct platform_directory_list dirs = {0}, files = {0};
+    bool ok = platform_directory_list_children_sorted(home, &dirs, &files);
+    ok = ok && dirs.count == 0 && files.count == 0;
+    platform_directory_list_free(&dirs);
+    platform_directory_list_free(&files);
+    return ok;
+}
+
+static int cas_test_numeric_offline_modes(void)
+{
+    int failures = 0;
+    TEST("CLI: invalid mint height leaves its isolated HOME empty") {
+        static const char *const bad[] = {
+            "", "garbage", "12junk", " 12", "12 ", "-1",
+            "2147483648", "18446744073709551616",
+        };
+        char home[PATH_MAX], height[128], out[8192];
+        ASSERT(test_mkdtemp(home, sizeof(home), "cas_numeric_offline") != NULL);
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            ASSERT(snprintf(height, sizeof(height), "--height=%s", bad[i]) > 0);
+            char *mint[] = {(char *)CAS_BIN, (char *)"--mintutxocommitment",
+                            height, (char *)"--height=0", NULL};
+            memset(out, 0, sizeof(out));
+            ASSERT_EQ(cas_run(mint, home, out, sizeof(out)), 1);
+            ASSERT(strstr(out, "Invalid checkpoint height") != NULL);
+            ASSERT(cas_fixture_empty(home));
+        }
+        test_cleanup_tmpdir(home);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 int test_cli_argv_strict(void)
 {
     int failures = 0;
@@ -2393,6 +2530,10 @@ int test_cli_argv_strict(void)
     }
 
     failures += cas_test_unsupported_profile();
+    failures += cas_test_numeric_client_ports();
+    failures += cas_test_standalone_numeric_ports();
+    failures += cas_test_numeric_port_endpoints();
+    failures += cas_test_numeric_offline_modes();
     failures += cas_test_profile_config();
 #if !defined(_WIN32)
     failures += cas_test_filesync_endpoint();

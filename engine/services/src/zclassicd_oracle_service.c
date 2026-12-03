@@ -20,6 +20,7 @@
  */
 
 #include "services/zclassicd_oracle_service.h"
+#include "util/parse_num.h"
 #include "services/oracle_policy.h"
 
 #include "supervisors/domains.h"
@@ -297,6 +298,17 @@ static void zclassicd_oracle_on_stall(struct liveness_contract *c)
                 reason, (long long)probes, (long long)errors);
 }
 
+/* Tests may lower the safety margin to exercise a tiny synthetic chain. */
+static int oracle_tip_margin(void)
+{
+    const char *s = getenv("ZCL_ORACLE_TIP_MARGIN");
+    int64_t margin;
+    if (s && strspn(s, "+0123456789") && zcl_parse_i64(s, &margin) &&
+        margin >= 0 && margin <= INT_MAX)
+        return (int)margin;
+    return ORACLE_TIP_SAFETY_MARGIN;
+}
+
 static void zclassicd_oracle_on_tick(struct liveness_contract *c)
 {
     (void)c;
@@ -306,15 +318,7 @@ static void zclassicd_oracle_on_tick(struct liveness_contract *c)
 
     int64_t errors_before = atomic_load(&g_oracle.rpc_errors);
     int tip = our_tip_height();
-    int margin = ORACLE_TIP_SAFETY_MARGIN;
-    /* Tests can lower the margin so a tiny synthetic chain still
-     * exercises the periodic-tick path. Production code never sets
-     * this env var. */
-    const char *m = getenv("ZCL_ORACLE_TIP_MARGIN");
-    if (m && m[0]) {
-        int n = atoi(m);
-        if (n >= 0) margin = n;
-    }
+    int margin = oracle_tip_margin();
     int max_h = tip - margin;
     if (max_h <= 0) {
         if (id != SUPERVISOR_INVALID_ID)

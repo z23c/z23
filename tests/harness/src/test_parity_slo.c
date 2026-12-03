@@ -23,6 +23,7 @@
  */
 
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 
 #include "conditions/parity_slo_breach.h"
 #include "framework/condition.h"
@@ -356,11 +357,57 @@ static int test_off_tick_write_and_prune_cadence(void)
     return failures;
 }
 
+static int ps_check_env_window(int window, bool reachable)
+{
+    int failures = 0;
+    legacy_mirror_sync_reset_for_test();
+    parity_slo_breach_test_reset();
+    struct legacy_mirror_sync_stats bad =
+        ps_stats(true, reachable, reachable, false, 200, 200, 205);
+    legacy_mirror_sync_test_set_stats(&bad, NULL);
+    parity_slo_breach_test_set_now(1000);
+    PS_CHECK("override arms without firing", !parity_slo_breach_test_detect());
+    parity_slo_breach_test_set_now(INT64_C(1000) + window - 1);
+    PS_CHECK("override window not elapsed", !parity_slo_breach_test_detect());
+    parity_slo_breach_test_set_now(INT64_C(1000) + window);
+    PS_CHECK("override window elapsed", parity_slo_breach_test_detect());
+    parity_slo_breach_test_reset();
+    legacy_mirror_sync_reset_for_test();
+    return failures;
+}
+
+static int ps_test_env_windows(void)
+{
+    int failures = 0;
+    struct fixture_env disagree = {0}, unreachable = {0};
+    if (!fixture_env_save(&disagree, "ZCL_PARITY_SLO_DISAGREE_SECS") ||
+        !fixture_env_save(&unreachable, "ZCL_PARITY_SLO_UNREACHABLE_SECS")) {
+        (void)fixture_env_restore(&disagree);
+        return 1;
+    }
+    static const struct { const char *text; int window; } cases[] = {
+        { "1", 1 }, { "+2", 2 }, { "1800", 1800 },
+        { "1junk", 1800 }, { " 1", 1800 }, { "1 ", 1800 },
+        { "4294967297", 1800 }, { "9223372036854775808", 1800 },
+        { "0", 1800 }, { "-1", 1800 }, { "", 1800 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        PS_CHECK("set disagreement override", setenv(disagree.name, cases[i].text, 1) == 0);
+        PS_CHECK("set unreachable override", setenv(unreachable.name, cases[i].text, 1) == 0);
+        failures += ps_check_env_window(cases[i].window, true);
+        failures += ps_check_env_window(cases[i].window, false);
+    }
+    PS_CHECK("restore disagreement environment", fixture_env_restore(&disagree));
+    PS_CHECK("restore unreachable environment", fixture_env_restore(&unreachable));
+    return failures;
+}
+
 int test_parity_slo(void)
 {
     printf("\n=== parity_slo tests ===\n");
     int failures = 0;
     failures += test_detector();
+    failures += ps_test_env_windows();
     failures += test_remedy_witness_registration();
     failures += test_ring_buffer_cap();
     failures += test_off_tick_write_and_prune_cadence();

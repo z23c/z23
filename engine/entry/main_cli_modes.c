@@ -15,6 +15,7 @@
  */
 #if !defined(ZCL_TESTING) || !defined(ZCL_RPC_COMPOSER_TEST)
 #include "main_cli_modes.h"
+#include "util/parse_num.h"
 #include "cli_compare_runtime.h"
 #include "command/native_app_compose.h"
 #include "main_cli_dispatch.h"
@@ -1787,18 +1788,14 @@ enum cli_rpc_outcome {
  * cli_rpc_call_internal reports CLI_RPC_TIMEOUT ("node busy"). */
 #define CLI_RPC_TIMEOUT_SEC 10
 
-/* Test-only override so the RESPONSE_TIMEOUT path can be proven in well
- * under a second instead of hard-coding a multi-second test sleep
- * ("tests fast always"). Unset/invalid keeps the real 10s budget — no
- * production behavior change. */
+/* Test override; invalid values retain 10s. Bound the millisecond conversion. */
 static int cli_rpc_timeout_sec(void)
 {
     const char *env = getenv("ZCL_CLI_RPC_TIMEOUT_SEC");
-    if (env && env[0]) {
-        int v = atoi(env);
-        if (v > 0)
-            return v;
-    }
+    int64_t v;
+    if (env && strspn(env, "+0123456789") && zcl_parse_i64(env, &v) &&
+        v > 0 && v <= INT_MAX / 1000)
+        return (int)v;
     return CLI_RPC_TIMEOUT_SEC;
 }
 
@@ -2457,9 +2454,10 @@ static void cli_apply_service_port(struct cli_service_snapshot *service,
 {
     char value[32];
     if (cli_service_exec_arg(service, field, value, sizeof(value))) {
-        int parsed = atoi(value);
-        if (parsed > 0 && parsed < 65536)
-            *port = parsed;
+        int64_t parsed;
+        if (strspn(value, "+0123456789") && zcl_parse_i64(value, &parsed) &&
+            parsed > 0 && parsed < 65536)
+            *port = (int)parsed;
     }
 }
 
@@ -3578,9 +3576,16 @@ static int mintutxo_parse_args(int argc, char **argv, char *db_path,
      * EXACTLY there. The original mint had no such assert and committed
      * an off-by-one projection (see checkpoints.c re-bake note). */
     for (int i = 2; i < argc; i++) {
-        if (strncmp(argv[i], "--height=", 9) == 0)
-            *want_height = atoi(argv[i] + 9);
-        else if (argv[i][0] != '-' && db_path[0] == '\0')
+        if (strncmp(argv[i], "--height=", 9) == 0) {
+            int64_t height;
+            const char *s = argv[i] + 9;
+            if (!strspn(s, "+0123456789") || !zcl_parse_i64(s, &height) ||
+                height < 0 || height > INT32_MAX) {
+                fprintf(stderr, "Invalid checkpoint height: expected 0..INT32_MAX\n");
+                return 1;
+            }
+            *want_height = (int32_t)height;
+        } else if (argv[i][0] != '-' && db_path[0] == '\0')
             snprintf(db_path, db_path_cap, "%s", argv[i]);
     }
     if (db_path[0] == '\0')

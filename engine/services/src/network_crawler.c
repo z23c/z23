@@ -24,6 +24,7 @@
 // fallible operations.
 
 #include "network_crawler_internal.h"
+#include "util/parse_num.h"
 
 #include "services/network_monitor.h"
 
@@ -154,12 +155,12 @@ static bool ncrawl_env_falsy(const char *e)
  * and within [lo, hi]; return false and leave *out untouched otherwise. */
 static bool ncrawl_env_int_in_range(const char *e, int lo, int hi, int *out)
 {
-    if (!e || !e[0])
+    if (!e || !strspn(e, "+0123456789"))
         return false;
-    int v = atoi(e);
-    if (v < lo || v > hi)
-        return false;
-    *out = v;
+    int64_t v;
+    if (!zcl_parse_i64(e, &v) || v < lo || v > hi)
+        return false; // raw-return-ok:invalid-env-override-keeps-configured-default
+    *out = (int)v;
     return true;
 }
 

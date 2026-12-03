@@ -31,6 +31,7 @@
  * make t ONLY=psc_real_range
  */
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 
 #include "bloom/merkle.h"
 #include "chain/chain.h"
@@ -415,10 +416,37 @@ static bool prr_dumpstate_fields_show_mismatch(bool dumped,
     return dumped && jm && !json_get_bool(jm);
 }
 
+static int prr_test_worker_env(void)
+{
+    int failures = 0;
+    struct fixture_env saved = {0};
+    if (!fixture_env_save(&saved, "ZCL_PSC_WORKERS"))
+        return 1;
+    PRR_CHECK("unset worker override", unsetenv("ZCL_PSC_WORKERS") == 0);
+    int fallback = psc_audit_default_workers();
+    static const struct { const char *text; int want; } cases[] = {
+        { "", 0 }, { "1junk", 0 }, { " 1", 0 }, { "\t1", 0 },
+        { "1 ", 0 }, { "+", 0 }, { "-", 0 },
+        { "9223372036854775808", 0 }, { "-9223372036854775809", 0 },
+        { "0", 1 }, { "-1", 1 }, { "1", 1 }, { "+1", 1 },
+        { "16", PSC_AUDIT_MAX_WORKERS },
+        { "9223372036854775807", PSC_AUDIT_MAX_WORKERS },
+        { "-9223372036854775808", 1 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        PRR_CHECK("set worker override", setenv("ZCL_PSC_WORKERS", cases[i].text, 1) == 0);
+        int want = cases[i].want ? cases[i].want : fallback;
+        PRR_CHECK(cases[i].text, psc_audit_default_workers() == want);
+    }
+    PRR_CHECK("restore worker environment", fixture_env_restore(&saved));
+    return failures;
+}
+
 int test_psc_real_range(void);
 int test_psc_real_range(void)
 {
     int failures = 0;
+    failures += prr_test_worker_env();
     printf("\n=== test_psc_real_range: Parallel State Compiler P1 — real-datadir "
            "differential parity oracle + audit ===\n");
 

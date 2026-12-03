@@ -586,6 +586,7 @@ int check_rpc_node_client_sends_max_sized_request(void)
 #define ZCL_RPC_COMPOSER_TEST
 #include "../../../engine/entry/cli.c"
 #include "../../../engine/entry/main_cli_modes.c"
+#include "../../../engine/entry/main_cli_modes_repair_utxos.c"
 #undef ZCL_RPC_COMPOSER_TEST
 
 static bool rpc_test_prefix_equal(const struct json_value *actual,
@@ -687,6 +688,34 @@ static bool rpc_test_string_conversion(const char *arg, bool fault)
     return ok;
 }
 
+static bool rpc_test_repair_numbers(void)
+{
+    static const struct { const char *count, *port; } bad[] = {
+        {"", "1"}, {"junk", "1"}, {"1tail", "1"}, {" 1", "1"},
+        {"1 ", "1"}, {"-1", "1"}, {"2147483648", "1"},
+        {"9223372036854775808", "1"}, {"0", ""}, {"0", "junk"},
+        {"0", "1tail"}, {"0", " 1"}, {"0", "1 "}, {"0", "-1"},
+        {"0", "0"}, {"0", "65536"}, {"0", "9223372036854775808"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        char *args[] = {NULL, NULL, (char *)bad[i].count, (char *)bad[i].port};
+        int count = -1, port = -1;
+        if (repair_utxos_parse_numbers(args, &count, &port) || count != -1 || port != -1)
+            return false;
+    }
+    static const struct { const char *count, *port; int n, p; } good[] = {
+        {"0", "1", 0, 1}, {"+1", "+65535", 1, 65535},
+        {"2147483647", "65535", INT_MAX, 65535},
+    };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        char *args[] = {NULL, NULL, (char *)good[i].count, (char *)good[i].port};
+        int count = -1, port = -1;
+        if (!repair_utxos_parse_numbers(args, &count, &port) || count != good[i].n || port != good[i].p)
+            return false;
+    }
+    return true;
+}
+
 int check_rpc_string_conversion_cases(void)
 {
     printf("rpc_convert_values string allocation refusal and null policy... ");
@@ -696,6 +725,7 @@ int check_rpc_string_conversion_cases(void)
     ok = rpc_test_string_conversion(NULL, false) && ok;
     ok = rpc_test_allocation_sweep(false) && ok;
     ok = rpc_test_allocation_sweep(true) && ok;
+    ok = rpc_test_repair_numbers() && ok;
     printf("%s\n", ok ? "OK" : "FAIL");
     return ok ? 0 : 1;
 }

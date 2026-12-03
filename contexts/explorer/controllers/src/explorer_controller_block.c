@@ -21,6 +21,7 @@
 #include "primitives/transaction.h"
 #include "storage/disk_block_io.h"
 #include "util/template.h"
+#include "util/parse_num.h"
 #include "validation/main_state.h"
 #include "views/explorer_block_view.h"
 #include "views/format_helpers.h"
@@ -141,10 +142,11 @@ static const struct block_index *lookup_block_index_for_param(
     const struct block_index *bi = NULL;
 
     if (zcl_is_all_digits(param)) {
-        int h = atoi(param);
+        int64_t h;
+        if (!zcl_parse_i64(param, &h)) return NULL;
         int tip = active_chain_height(&ctx->main_state->chain_active);
         if (h >= 0 && h <= tip)
-            bi = active_chain_at(&ctx->main_state->chain_active, h);
+            bi = active_chain_at(&ctx->main_state->chain_active, (int)h);
     } else if (zcl_is_hex_string(param, 64)) {
         struct uint256 hash;
         uint256_set_hex(&hash, param);

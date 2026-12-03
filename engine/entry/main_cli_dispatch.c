@@ -6,6 +6,7 @@
  * a raw RPC reply. Behaviour is identical to the inline code they replace. */
 #if !defined(ZCL_TESTING) || !defined(ZCL_RPC_COMPOSER_TEST)
 #include "main_cli_dispatch.h"
+#include "util/parse_num.h"
 #include "command/native_command.h"
 #include "config/args.h"
 #include "util/util.h"
@@ -74,6 +75,7 @@ struct cli_port_slot {
     const char *prefix;
     int *value;
     bool *is_set;
+    int min, max;
 };
 
 static int cli_take_datadir_flag(const char *arg, struct cli_target_args *t)
@@ -89,23 +91,32 @@ static int cli_take_datadir_flag(const char *arg, struct cli_target_args *t)
     return CLI_ARGS_OK;
 }
 
-static bool cli_take_port_flag(const char *arg, struct cli_target_args *t)
+static int cli_take_port_flag(const char *arg, struct cli_target_args *t)
 {
     const struct cli_port_slot slots[] = {
-        {"-rpcport=", t->rpc_port, &t->rpcport_set},
-        {"-port=", t->p2p_port, &t->p2pport_set},
-        {"-httpsport=", t->https_port, &t->httpsport_set},
-        {"-fsport=", t->fs_port, &t->fsport_set},
+        {"-rpcport=", t->rpc_port, &t->rpcport_set, 1, 65535},
+        {"-port=", t->p2p_port, &t->p2pport_set, 0, 65535},
+        /* These describe configured boot ports; HTTPS permits signed sentinels. */
+        {"-httpsport=", t->https_port, &t->httpsport_set, INT_MIN, INT_MAX},
+        {"-fsport=", t->fs_port, &t->fsport_set, 0, 65535},
     };
     for (size_t i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
         size_t len = strlen(slots[i].prefix);
         if (strncmp(arg, slots[i].prefix, len) == 0) {
-            *slots[i].value = atoi(arg + len);
+            int64_t port;
+            const char *s = arg + len;
+            if (!strspn(s, "+-0123456789") || !zcl_parse_i64(s, &port) ||
+                port < slots[i].min || port > slots[i].max) {
+                fprintf(stderr, "Invalid client port: %s expects %d..%d\n",
+                        slots[i].prefix, slots[i].min, slots[i].max);
+                return ZCL_COMMAND_EXIT_INVALID;
+            }
+            *slots[i].value = (int)port;
             *slots[i].is_set = true;
-            return true;
+            return CLI_ARGS_OK;
         }
     }
-    return false;
+    return CLI_FLAG_NOT_MINE;
 }
 
 /* -operator-lane=NAME and -profile=NAME; 1 on a name neither knows. */
@@ -144,8 +155,9 @@ static int cli_take_flag(const char *arg, struct cli_target_args *t)
     int rc = cli_take_datadir_flag(arg, t);
     if (rc != CLI_FLAG_NOT_MINE)
         return rc;
-    if (cli_take_port_flag(arg, t))
-        return CLI_ARGS_OK;
+    rc = cli_take_port_flag(arg, t);
+    if (rc != CLI_FLAG_NOT_MINE)
+        return rc;
     rc = cli_take_named_flag(arg, t);
     if (rc != CLI_FLAG_NOT_MINE)
         return rc;
@@ -235,9 +247,10 @@ void cli_apply_env_rpcport(bool *rpcport_set, int *port)
     const char *env_rp = getenv("ZCL_RPCPORT");
     if (!env_rp || !env_rp[0])
         return;
-    int parsed = atoi(env_rp);
-    if (parsed > 0 && parsed < 65536) {
-        *port = parsed;
+    int64_t parsed;
+    if (strspn(env_rp, "+0123456789") && zcl_parse_i64(env_rp, &parsed) &&
+        parsed > 0 && parsed < 65536) {
+        *port = (int)parsed;
         *rpcport_set = true;
     } else {
         fprintf(stderr, "Ignoring invalid ZCL_RPCPORT=%s\n", env_rp);

@@ -3,15 +3,35 @@
  * The repair-utxos run-and-exit mode (repair_utxos_mode and its local helpers).
  * Moved out of engine/entry/main_cli_modes.c unchanged to fit the file-size cap;
  * behaviour is identical. */
+#include "util/parse_num.h"
+#include <stdio.h>
+#include <string.h>
+
+static bool repair_utxos_parse_numbers(char **argv, int *num_blocks, int *port)
+{
+    int64_t count, parsed_port;
+    if (!strspn(argv[2], "+0123456789") || !zcl_parse_i64(argv[2], &count) ||
+        count < 0 || count > INT_MAX) {
+        fprintf(stderr, "Invalid repair block count: expected 0..INT_MAX\n");
+        return false;
+    }
+    if (!strspn(argv[3], "+0123456789") || !zcl_parse_i64(argv[3], &parsed_port) ||
+        parsed_port < 1 || parsed_port > 65535) {
+        fprintf(stderr, "Invalid repair port: expected 1..65535\n");
+        return false;
+    }
+    *num_blocks = (int)count;
+    *port = (int)parsed_port;
+    return true;
+}
+
 #if !defined(ZCL_TESTING) || !defined(ZCL_RPC_COMPOSER_TEST)
 #include "main_cli_modes.h"
 #include "rpc/client.h"
 #include "base/safe_alloc.h"
 #include "util/ar_step_readonly.h"
 #include <sqlite3.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 static int repair_utxos_local_tip(sqlite3 *db)
 {
     int tip = 0;
@@ -219,6 +239,12 @@ static void repair_utxos_reset_best_block(sqlite3 *db)
     }
     if (tip_s) sqlite3_finalize(tip_s);
 }
+static int repair_utxos_scan_end(int tip, int num_blocks, int remote_tip)
+{
+    int64_t end = (int64_t)tip + num_blocks;
+    return end > remote_tip ? remote_tip : (int)end;
+}
+
 int repair_utxos_mode(int argc, char **argv)
 {
     if (argc <= 4) {
@@ -230,8 +256,8 @@ int repair_utxos_mode(int argc, char **argv)
             ".cookie file when conf credentials are not set.\n");
         return 1;
     }
-    int num_blocks = argc > 2 ? atoi(argv[2]) : 5000;
-    int port = argc > 3 ? atoi(argv[3]) : 8232;
+    int num_blocks, port;
+    if (!repair_utxos_parse_numbers(argv, &num_blocks, &port)) return 1;
     const char *creds = argv[4];
     const char *home = getenv("HOME");
     char db_path[512];
@@ -260,9 +286,9 @@ int repair_utxos_mode(int argc, char **argv)
         sqlite3_close(db);
         return 1;
     }
-    int scan_end = tip + num_blocks;
-    if (scan_end > ztip) scan_end = ztip;
-    printf("zclassicd tip: %d\nScan range: %d → %d\n\n", ztip, tip+1, scan_end);
+    int scan_end = repair_utxos_scan_end(tip, num_blocks, ztip);
+    printf("zclassicd tip: %d\nScan range: %lld → %d\n\n", ztip,
+           (long long)tip + 1, scan_end);
 
     sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
     sqlite3_stmt *ins = NULL;
@@ -273,7 +299,8 @@ int repair_utxos_mode(int argc, char **argv)
 
     int fixed = 0, checked = 0;
 
-    for (int h = tip + 1; h <= scan_end; h++) {
+    for (int64_t height = (int64_t)tip + 1; height <= scan_end; height++) {
+        int h = (int)height;
         if (!repair_utxos_scan_height(db, ins, port, creds, h, tip,
                                       &checked, &fixed)) break;
         if (h % 200 == 0) {

@@ -6,6 +6,7 @@
  */
 
 #include "controllers/diagnostics_internal.h"
+#include "util/parse_num.h"
 #include "controllers/explorer_internal.h"
 
 #include "chain/chain.h"
@@ -212,7 +213,10 @@ static struct block_index *find_block_index_by_height(struct main_state *ms,
                                                       const char *key,
                                                       const char **source_out)
 {
-    int height = atoi(key);
+    int64_t parsed;
+    if (!zcl_parse_i64(key, &parsed) || parsed < 0 || parsed > INT_MAX)
+        return NULL;
+    int height = (int)parsed;
     struct block_index *bi = active_chain_at(&ms->chain_active, height);
     if (bi) {
         if (source_out)

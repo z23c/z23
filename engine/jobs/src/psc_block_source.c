@@ -4,6 +4,8 @@
  * Parallel State Compiler. See jobs/psc_block_source.h.
  */
 #include "jobs/psc_block_source.h"
+#include <string.h>
+#include "util/parse_num.h"
 
 #include "chain/chain.h"                 /* block_index_status_load, BLOCK_HAVE_DATA */
 #include "primitives/block.h"
@@ -43,11 +45,11 @@ bool psc_prod_block_provider(uint32_t height, struct block *blk, void *user)
 int psc_audit_default_workers(void)
 {
     const char *env = getenv("ZCL_PSC_WORKERS");
-    if (env && env[0]) {
-        int w = atoi(env);
+    int64_t w;
+    if (env && strspn(env, "+-0123456789") && zcl_parse_i64(env, &w)) {
         if (w < 1) w = 1;
         if (w > PSC_AUDIT_MAX_WORKERS) w = PSC_AUDIT_MAX_WORKERS;
-        return w;
+        return (int)w;
     }
     int cores = cpu_topology_physical_cores();
     if (cores < 1) cores = 1;

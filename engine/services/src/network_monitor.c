@@ -16,6 +16,7 @@
 // predicates, not fallible operations.
 
 #include "base/hex.h"
+#include "util/parse_num.h"
 #include "platform/socket_compat.h"
 #include "services/network_monitor.h"
 #include "services/sync_monitor.h"
@@ -125,17 +126,14 @@ void network_monitor_config_defaults(struct network_monitor_config *cfg)
 static void nm_config_from_env(struct network_monitor_config *cfg)
 {
     const char *iv = getenv("ZCL_NETMON_INTERVAL_SECS");
-    if (iv && iv[0]) {
-        int v = atoi(iv);
-        if (v >= 1 && v <= 3600)
-            cfg->sample_interval_secs = v;
-    }
+    int64_t v;
+    if (iv && strspn(iv, "+0123456789") && zcl_parse_i64(iv, &v) &&
+        v >= 1 && v <= 3600)
+        cfg->sample_interval_secs = (int)v;
     const char *rr = getenv("ZCL_NETMON_RETAIN_ROWS");
-    if (rr && rr[0]) {
-        int v = atoi(rr);
-        if (v >= 100 && v <= 10000000)
-            cfg->retain_rows = v;
-    }
+    if (rr && strspn(rr, "+0123456789") && zcl_parse_i64(rr, &v) &&
+        v >= 100 && v <= 10000000)
+        cfg->retain_rows = (int)v;
 }
 
 /* ── header-vote map ─────────────────────────────────────────────────── */

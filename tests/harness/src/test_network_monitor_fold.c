@@ -7,6 +7,7 @@
  * and a temp sqlite file for the real sampler thread. */
 
 #include "test/test_core.h"
+#include "test/fixture_environment.h"
 
 #include "chain/chain.h"
 #include "json/json.h"
@@ -320,6 +321,36 @@ static int nmf_start_dump(const char *iv, const char *rr,
     return failures;
 }
 
+static int nmf_test_strict_env(void)
+{
+    int failures = 0;
+    struct fixture_env iv = {0}, rr = {0};
+    if (!fixture_env_save(&iv, "ZCL_NETMON_INTERVAL_SECS") ||
+        !fixture_env_save(&rr, "ZCL_NETMON_RETAIN_ROWS")) {
+        (void)fixture_env_restore(&iv);
+        return 1;
+    }
+    const struct network_monitor_config cfg = { 7, 200 };
+    static const struct { const char *iv, *rr; int interval, rows; } cases[] = {
+        { "1", "100", 1, 100 },
+        { "+3600", "+10000000", 3600, 10000000 },
+        { "1junk", "100junk", 7, 200 },
+        { " 1", "\t100", 7, 200 },
+        { "1 ", "100\n", 7, 200 },
+        { "4294967297", "4294967396", 7, 200 },
+        { "9223372036854775808", "9223372036854775808", 7, 200 },
+        { "0", "0", 7, 200 },
+        { "-1", "-100", 7, 200 },
+        { "+", "+", 7, 200 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        failures += nmf_start_dump(cases[i].iv, cases[i].rr, &cfg,
+                                   cases[i].interval, cases[i].rows);
+    NMF_CHECK(fixture_env_restore(&iv));
+    NMF_CHECK(fixture_env_restore(&rr));
+    return failures;
+}
+
 static int nmf_test_config_cycles(void)
 {
     int failures = 0;
@@ -436,6 +467,7 @@ int network_monitor_fold_tests(void)
     failures += nmf_test_fork();
     failures += nmf_test_config_defaults();
     failures += nmf_test_config_cycles();
+    failures += nmf_test_strict_env();
     failures += nmf_test_dump_view();
     failures += network_monitor_fold_sampler_tests();
     return failures;

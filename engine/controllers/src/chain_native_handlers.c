@@ -4,6 +4,8 @@
  * controllers/native_handler_body.h for the failure contract. */
 
 #include "controllers/chain_native_handlers.h"
+#include <string.h>
+#include "util/parse_num.h"
 
 #include "base/hex.h"
 #include "json/json.h"
@@ -251,7 +253,13 @@ static char *native_block_hash(const char *id_str, char clean[128],
 {
     struct rpc_arg_builder ph;
     rpc_arg_builder_init(&ph);
-    rpc_arg_builder_push_int(&ph, id_str ? atoll(id_str) : 0);
+    int64_t height;
+    if (!zcl_parse_i64(id_str, &height) || height < 0 || height > INT_MAX) {
+        err->status = ZCL_NATIVE_BODY_INVALID;
+        snprintf(err->message, sizeof(err->message), "block height must be in 0..INT_MAX");
+        return NULL;
+    }
+    rpc_arg_builder_push_int(&ph, height);
     char *php = rpc_arg_builder_to_json(&ph);
     char *hash = php ? node_rpc_call("getblockhash", php) : NULL;
     free(php);

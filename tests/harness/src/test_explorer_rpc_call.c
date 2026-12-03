@@ -5,6 +5,9 @@
  */
 
 #include "test/test_core.h"
+#include "test/api_test_fixtures.h"
+#include "jobs/reducer_frontier.h"
+#include "validation/main_state.h"
 #include "../../../contexts/explorer/controllers/src/explorer_controller_internal.h"
 #include "views/explorer_tx_view.h"
 #include "views/format_helpers.h"
@@ -151,6 +154,67 @@ static int ex_rpc_external_link_checks(void)
     return failures;
 }
 
+static bool ex_numeric_response(const char *path, const char *marker)
+{
+    uint8_t out[65536];
+    size_t n = explorer_handle_request("GET", path, NULL, 0, out, sizeof(out) - 1);
+    out[n < sizeof(out) ? n : sizeof(out) - 1] = '\0';
+    bool ok = n > 0 && strstr((char *)out, marker) != NULL;
+    printf("explorer numeric %s... %s\n", path, ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool ex_numeric_pages(void)
+{
+    const char *first[] = {"/explorer?page=-1", "/explorer?page=4294967297",
+        "/explorer?page=18446744073709551616", "/explorer?page=1tail"};
+    const char *last[] = {"/explorer?page=1&x=2", "/explorer?xpage=1", "/explorer?page=+1"};
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(first) / sizeof(first[0]); i++)
+        if (!ex_numeric_response(first[i], "<a href='/explorer/block/30'>30</a>")) ok = false;
+    for (size_t i = 0; i < sizeof(last) / sizeof(last[0]); i++)
+        if (!ex_numeric_response(last[i], "<a href='/explorer/block/5'>5</a>")) ok = false;
+    return ok;
+}
+
+static bool ex_numeric_heights(void)
+{
+    const char *paths[] = {"/explorer/block/4294967296", "/explorer/block/18446744073709551616"};
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+        if (!ex_numeric_response(paths[i], "404 Not Found")) ok = false;
+    return ex_numeric_response("/explorer/search?q=4294967296", "No results for:") && ok;
+}
+
+static bool ex_numeric_chain(struct main_state *ms)
+{
+    struct uint256 hashes[31];
+    struct block_index *prev = NULL;
+    for (int h = 0; h < 31; h++) {
+        prev = api_test_insert_block(ms, &hashes[h], h, prev);
+        if (!prev) return false;
+    }
+    return active_chain_move_window_tip(&ms->chain_active, prev);
+}
+
+static int ex_numeric_routes(void)
+{
+    struct main_state ms = {0};
+    struct explorer_context *ctx = explorer_ctx(), saved = *ctx;
+    bool published = reducer_frontier_provable_tip_is_published();
+    int32_t old_tip = reducer_frontier_provable_tip_cached();
+    main_state_init(&ms);
+    bool ok = ex_numeric_chain(&ms);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->main_state = &ms;
+    reducer_frontier_provable_tip_set(30);
+    ok = ok && !use_rpc_proxy() && ex_numeric_pages() && ex_numeric_heights();
+    *ctx = saved;
+    reducer_frontier_provable_tip_set(published ? old_tip : -1);
+    main_state_free(&ms);
+    return ok ? 0 : 1;
+}
+
 int test_explorer_rpc_call(void)
 {
     printf("\n=== explorer RPC call guards ===\n");
@@ -158,6 +222,7 @@ int test_explorer_rpc_call(void)
     failures += ex_rpc_block_hash_checks();
     failures += ex_rpc_utf8_checks();
     failures += ex_rpc_external_link_checks();
+    failures += ex_numeric_routes();
 
     explorer_set_state(NULL, NULL, NULL, NULL, NULL);
     explorer_set_rpc("user", "pass", 1);

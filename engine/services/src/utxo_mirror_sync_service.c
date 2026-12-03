@@ -11,6 +11,7 @@
  */
 
 #include "platform/time_compat.h"
+#include "util/parse_num.h"
 #include "services/utxo_mirror_sync_service.h"
 #include "services/utxo_mirror_delta.h"
 #include "support/log_throttle.h"
@@ -1348,8 +1349,8 @@ static void *utxo_mirror_sync_thread(void *arg)
         mirror_supervisor_heartbeat(svc);
 
         /* Interruptible sleep: 500 ms ticks so shutdown is prompt. */
-        int total_ms = svc->tick_seconds * 1000;
-        int slept = 0;
+        int64_t total_ms = (int64_t)svc->tick_seconds * 1000;
+        int64_t slept = 0;
         while (slept < total_ms) {
             if (atomic_load(&svc->stop_requested)) break;
             platform_sleep_ms(500);
@@ -1392,11 +1393,8 @@ void utxo_mirror_sync_init(struct utxo_mirror_sync_service *svc,
 
     int tick = UTXO_MIRROR_SYNC_DEFAULT_TICK_SECONDS;
     const char *env = getenv("ZCL_UTXO_MIRROR_TICK_SECONDS");
-    if (env) {
-        int v = atoi(env);
-        if (v >= 1)
-            tick = v;
-    }
+    if (env && strspn(env, "+0123456789"))
+        tick = zcl_env_positive_int("ZCL_UTXO_MIRROR_TICK_SECONDS", tick);
     svc->tick_seconds = tick;
 }
 

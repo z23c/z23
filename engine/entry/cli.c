@@ -5,6 +5,7 @@
  * Reads cookie auth automatically, sends JSON-RPC over HTTP. */
 
 #include "rpc/client.h"
+#include "util/parse_num.h"
 #include "json/json.h"
 #include "encoding/utilstrencodings.h"
 #include "platform/socket_compat.h"
@@ -214,6 +215,43 @@ static char *rpc_call(const char *body, size_t body_cap, int composed_len)
     return buf;
 }
 
+static bool cli_set_rpcport(const char *s)
+{
+    int64_t port;
+    if (!strspn(s, "+0123456789") || !zcl_parse_i64(s, &port) ||
+        port < 1 || port > 65535) {
+        fprintf(stderr, "Invalid RPC port: expected 1..65535\n");
+        return false;
+    }
+    g_port = (int)port;
+    return true;
+}
+
+/* Returns the first method argument, or -1 for an invalid option. */
+static int cli_parse_options(int argc, char **argv, char *datadir, size_t cap)
+{
+    int i = 1;
+    for (; i < argc; i++) {
+        if (strncmp(argv[i], "-datadir=", 9) == 0) {
+            int n = snprintf(datadir, cap, "%s", argv[i] + 9);
+            if (n < 0 || (size_t)n >= cap) {
+                fprintf(stderr, "error=DATADIR_TOO_LONG -datadir=DIR exceeds "
+                        "the %zu-byte path buffer — refusing (no silent "
+                        "truncation): a chopped cookie path can authenticate "
+                        "against the wrong node\n", cap);
+                return -1;
+            }
+        } else if (strncmp(argv[i], "-rpcport=", 9) == 0) {
+            if (!cli_set_rpcport(argv[i] + 9)) return -1;
+        } else if (strncmp(argv[i], "-rpcconnect=", 12) == 0) {
+            snprintf(g_host, sizeof(g_host), "%s", argv[i] + 12);
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
 int main(int argc, char **argv)
 {
     const char *home = getenv("HOME");
@@ -232,30 +270,8 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Parse options before method */
-    int arg_start = 1;
-    for (int i = 1; i < argc; i++) {
-        if (strncmp(argv[i], "-datadir=", 9) == 0) {
-            int n = snprintf(datadir, sizeof(datadir), "%s", argv[i] + 9);
-            if (n < 0 || (size_t)n >= sizeof(datadir)) {
-                fprintf(stderr, "error=DATADIR_TOO_LONG -datadir=DIR "
-                        "exceeds the %zu-byte path buffer — refusing (no "
-                        "silent truncation): a chopped cookie path can "
-                        "authenticate against the wrong node\n",
-                        sizeof(datadir));
-                return 1;
-            }
-            arg_start = i + 1;
-        } else if (strncmp(argv[i], "-rpcport=", 9) == 0) {
-            g_port = atoi(argv[i] + 9);
-            arg_start = i + 1;
-        } else if (strncmp(argv[i], "-rpcconnect=", 12) == 0) {
-            snprintf(g_host, sizeof(g_host), "%s", argv[i] + 12);
-            arg_start = i + 1;
-        } else {
-            break;
-        }
-    }
+    int arg_start = cli_parse_options(argc, argv, datadir, sizeof(datadir));
+    if (arg_start < 0) return 1;
 
     if (arg_start >= argc) {
         fprintf(stderr, "Usage: zclassic-cli [options] <method> [params...]\n");
