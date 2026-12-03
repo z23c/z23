@@ -140,6 +140,27 @@ static int run_keygen(char **t, int ntok)
     return 0;
 }
 
+/* NIST ACVP keyGen internalProjection, tgId 10, tcId 91 (source in slhdsa_vectors.h).
+ * The secret key contains the three input seeds followed by the root.
+ * Its final two fields are the complete public key. */
+static int check_keygen_256s(void)
+{
+    static const char sk_hex[] =
+        "E440E39644A11A6A58E850C09C8F03C273E465237F3BEF7C58DE62281E676CEA"
+        "99C199C00DB30F8499A61B5B9DC8A361725F6AE80E97037176F408C30B38844D"
+        "D7B5E755B4879FDE3288A21AF3E32FBB006FD9B8BC2B180EB9B0D82C9F3157AF"
+        "02ACD6B3198EE1C9FE9AFE61FD86D1E0877AD9061980B57B178CE27191D8EB1B";
+    uint8_t expected_sk[ZCL_SLHDSA_SHAKE_256S_SECRET_KEY_SIZE];
+    uint8_t sk[sizeof(expected_sk)], pk[ZCL_SLHDSA_SHAKE_256S_PUBLIC_KEY_SIZE];
+    CHECK(zcl_hex_decode(sk_hex, expected_sk, sizeof(expected_sk)));
+    CHECK(zcl_slhdsa_keygen_internal(ZCL_SLHDSA_SHAKE_256S, expected_sk,
+                                     ZCL_SLHDSA_SHAKE_256S_KEYGEN_SEED_SIZE,
+                                     pk, sizeof(pk), sk, sizeof(sk)) == ZCL_SLHDSA_OK);
+    CHECK(memcmp(sk, expected_sk, sizeof(sk)) == 0);
+    CHECK(memcmp(pk, expected_sk + sizeof(sk) - sizeof(pk), sizeof(pk)) == 0);
+    return 0;
+}
+
 static uint8_t v_sk[96], v_pk[48], v_rand[24], v_ctx[256], v_msg[SLHT_MAX_MSG],
     v_sig[SLHT_MAX_SIG], v_got[SLHT_MAX_SIG];
 
@@ -428,7 +449,8 @@ int main(void)
           ZCL_SLHDSA_SHAKE_256S_SECRET_KEY_SIZE);
     CHECK(zcl_slhdsa_signature_size(ZCL_SLHDSA_SHAKE_256S) ==
           ZCL_SLHDSA_SHAKE_256S_SIGNATURE_SIZE);
-    if (check_vectors() || check_param(ZCL_SLHDSA_SHAKE_128S) ||
+    if (check_vectors() || check_keygen_256s() ||
+        check_param(ZCL_SLHDSA_SHAKE_128S) ||
         check_param(ZCL_SLHDSA_SHAKE_192S) ||
         check_param(ZCL_SLHDSA_SHAKE_256S))
         return 1;
