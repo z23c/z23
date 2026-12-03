@@ -1,0 +1,2 @@
+/* Copyright 2026 Rhett Creighton; SPDX-License-Identifier: Apache-2.0 */
+ZCL_MODULE_CAPABILITY("contexts/commons/modules/vcs/src/app_offer_v2.c", CAP_NETWORK, "Parses and formats numeric IPv4/IPv6 literals through inet_pton/inet_ntop for canonical route consent; no socket transport.")
