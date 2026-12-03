@@ -121,6 +121,8 @@ This is a post-handshake qualification: a mismatch fails the check and the opera
 
 Start a fresh faucet and recipient on separate RPC ports. Set the four profile and port variables below and point `trial_evidence` to an empty private directory. Set `JSONQ` to the built `jsonq` executable if needed.
 
+Check the applied height after each generation request. In the private Windows rehearsal at `9d2e6c12`, `generatetoaddress` returned a candidate hash, but the wallet-facing chain stayed at genesis. After a clean restart, `getblockchaininfo` reported `ironwood_block_application=held`, and both `getblockheader` and `getblock` could not find that hash. A faucet on that build cannot proceed to the funding step.
+
 
 ```sh
 (
@@ -145,9 +147,15 @@ Start a fresh faucet and recipient on separate RPC ports. Set the four profile a
   faucet_address=$(rpc_f getnewaddress | tr -d '\"\n\r')
   h=0
   while [ "$h" -lt 101 ]; do
-    rpc_f generatetoaddress 1 "$faucet_address" || exit 1
+    rpc_f generatetoaddress 1 "$faucet_address" > "$trial_evidence/latest-generation.json"
     h=$((h+1))
-    test "$(rpc_f getblockcount)" = "$h" || exit 1
+    i=0
+    while [ "$(rpc_f getblockcount)" != "$h" ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i+1)); done
+    if [ "$(rpc_f getblockcount)" != "$h" ]; then
+      rpc_f getblockchaininfo > "$trial_evidence/faucet-stalled.json"
+      echo "Faucet did not apply height $h. Inspect latest-generation.json and faucet-stalled.json." >&2
+      exit 1
+    fi
   done
   test "$(rpc_f getblockcount)" = 101
   # Wait up to 120 seconds for the recipient to synchronize.
