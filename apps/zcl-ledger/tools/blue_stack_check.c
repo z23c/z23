@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "blue_stack_parse.h"
 
 #if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
 #error "The Blue stack check requires ISO C23"
@@ -59,8 +60,10 @@ static bool read_stack_reserve(const char *path, unsigned *reserve) {
     char line[512];
     bool found = false;
     while (fgets(line, sizeof line, file)) {
+        if (!stack_line_complete(line, file)) { fclose(file); return false; }
         unsigned value;
-        if (sscanf(line, " STACK_SIZE = %u", &value) == 1) {
+        if (stack_reserve_candidate(line)) {
+            if (!stack_reserve_line(line, &value)) { fclose(file); return false; }
             if (found) { fclose(file); return false; }
             *reserve = value;
             found = true;
@@ -78,13 +81,11 @@ static bool record_frame(char *line, stack_frames *frames) {
     char *name = strrchr(line, ':');
     if (!name) return false;
     ++name;
+    unsigned bytes;
+    if (!stack_usage_number(tab + 1, &bytes)) return false;
     for (unsigned i = 0; i < FRAME_COUNT; ++i) {
         if (strcmp(name, frame_names[i]) != 0) continue;
-        char *end;
-        errno = 0;
-        unsigned long bytes = strtoul(tab + 1, &end, 10);
-        if (errno || end == tab + 1 || *end != '\t' ||
-            bytes > UINT_MAX || frames->present[i]) return false;
+        if (frames->present[i]) return false;
         frames->bytes[i] = (unsigned)bytes;
         frames->present[i] = true;
     }

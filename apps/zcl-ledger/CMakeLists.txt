@@ -1702,3 +1702,23 @@ add_test(NAME zcl-tx-review-cli COMMAND test-zcl-tx-review-cli
     $<TARGET_FILE:zcl-tx-review>
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/zip243-transparent-vector3.hex
     $<TARGET_FILE:zcl-blue-screen-sim>)
+
+# Standalone CLI and build-gate parser regressions.
+foreach(stack_variant IN ITEMS regular shielded)
+    add_executable(test-blue-stack-${stack_variant}
+        tests/test_blue_stack_parsers.c)
+    target_compile_options(test-blue-stack-${stack_variant} PRIVATE
+        -Wall -Wextra -Werror -pedantic)
+    if(stack_variant STREQUAL "shielded")
+        target_compile_definitions(test-blue-stack-${stack_variant} PRIVATE
+            SHIELDED_STACK_TEST)
+    endif()
+    add_test(NAME blue-stack-${stack_variant}
+        COMMAND test-blue-stack-${stack_variant})
+endforeach()
+add_executable(test-blue-payment-sim-parser tests/test_blue_payment_sim_parser.c)
+target_link_libraries(test-blue-payment-sim-parser PRIVATE
+    blue_payment_simulate blue_payment_render)
+target_compile_options(test-blue-payment-sim-parser PRIVATE
+    -Wall -Wextra -Werror -pedantic)
+add_test(NAME blue-payment-sim-parser COMMAND test-blue-payment-sim-parser)

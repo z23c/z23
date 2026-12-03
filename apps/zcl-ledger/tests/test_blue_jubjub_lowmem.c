@@ -85,8 +85,12 @@ static void check_alias_and_null(const struct jub_point *point,
 
 static void decode_reversed(uint8_t out[32], const char hex[65]) {
     for (size_t i = 0; i < 32; ++i) {
-        unsigned int value;
-        assert(sscanf(hex + 2 * i, "%2x", &value) == 1);
+        const char *digits = "0123456789abcdef";
+        const char *high = strchr(digits, hex[2 * i]);
+        const char *low = strchr(digits, hex[2 * i + 1]);
+        assert(hex[2 * i] != 0 && high);
+        assert(hex[2 * i + 1] != 0 && low);
+        unsigned value = (unsigned)(16 * (high - digits) + (low - digits));
         out[31 - i] = (uint8_t)value;
     }
 }

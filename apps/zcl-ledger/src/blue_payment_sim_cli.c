@@ -46,10 +46,11 @@ static bool save_screens(const char *prefix,
 
 static bool parse_branch(const char *text, uint32_t *branch) {
     if (!text || !branch || strlen(text) != 8) return false;
+    if (strspn(text, "0123456789abcdefABCDEF") != 8) return false;
     errno = 0;
     char *end = NULL;
     unsigned long parsed = strtoul(text, &end, 16);
-    if (errno || !end || *end || parsed > UINT32_MAX) return false;
+    if (errno == ERANGE || end == text || *end || parsed > UINT32_MAX) return false;
     *branch = (uint32_t)parsed;
     return true;
 }

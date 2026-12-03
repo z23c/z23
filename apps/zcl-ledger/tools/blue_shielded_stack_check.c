@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "blue_stack_parse.h"
 
 #if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
 #error "The Blue shielded stack check requires ISO C23"
@@ -48,8 +49,10 @@ static bool stack_reserve(const char *path, unsigned *reserve) {
     char line[512];
     unsigned found = 0;
     while (fgets(line, sizeof line, file)) {
+        if (!stack_line_complete(line, file)) { fclose(file); return false; }
         unsigned value;
-        if (sscanf(line, " STACK_SIZE = %u", &value) == 1) {
+        if (stack_reserve_candidate(line)) {
+            if (!stack_reserve_line(line, &value)) { fclose(file); return false; }
             *reserve = value;
             ++found;
         }
@@ -66,13 +69,11 @@ static bool record(char *line, frames *usage) {
     char *name = strrchr(line, ':');
     if (!name) return false;
     ++name;
+    unsigned value;
+    if (!stack_usage_number(tab + 1, &value)) return false;
     for (unsigned i = 0; i < FRAME_COUNT; ++i) {
         if (strcmp(name, names[i])) continue;
-        char *end;
-        errno = 0;
-        unsigned long value = strtoul(tab + 1, &end, 10);
-        if (errno || end == tab + 1 || *end != '\t' ||
-            value > UINT_MAX || usage->present[i]) return false;
+        if (usage->present[i]) return false;
         usage->bytes[i] = (unsigned)value;
         usage->present[i] = true;
     }
@@ -152,6 +153,7 @@ static bool check_paths(const frames *usage, unsigned reserve) {
         {"USB reset", usb_reset,
             sizeof usb_reset / sizeof *usb_reset}
     };
+    if (reserve > UINT_MAX / FRAME_COUNT) return false;
     unsigned budget = reserve >= STACK_MARGIN ?
         reserve - STACK_MARGIN : 0;
     bool fits = reserve >= STACK_MARGIN;
