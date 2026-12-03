@@ -561,3 +561,186 @@ enum mesh_private_object_chunk_error mesh_private_object_chunk_open_hash_v1(
     *plaintext_len = expected_plain;
     return MESH_PRIVATE_OBJECT_CHUNK_OK;
 }
+
+/* V2 deliberately excludes ciphertext_root, request_id and signature: these
+ * are finalized after encryption. A fresh salt is mandatory for each offer;
+ * callers must never reseal different plaintext under the same offer/salt. */
+static const uint8_t v2_aad_domain[] = "zcl.mesh.private-object.chunk.aad.v2";
+static const uint8_t v2_kdf_domain[] = "zcl.mesh.private-object.chunk.kdf.v2";
+#define V2_AAD_BYTES (sizeof(v2_aad_domain) + 64u + 32u + 12u)
+
+struct v2_io {
+    const struct mesh_private_object_offer_v1 *offer;
+    const uint8_t *psk, *salt, *input;
+    size_t psk_len, input_len;
+    uint8_t *output;
+    size_t output_cap;
+    size_t *output_len;
+};
+
+enum mesh_private_object_chunk_error mesh_private_object_chunk_shape_v2(
+    const struct mesh_private_object_offer_v1 *offer, uint32_t chunk_index,
+    uint32_t *plaintext_bytes, uint32_t *sealed_bytes)
+{
+    return mesh_private_object_chunk_shape_hash_v1(
+        offer, chunk_index, plaintext_bytes, sealed_bytes);
+}
+
+static bool v2_output_overlap(const struct v2_io *io,
+                              const void *out, size_t len)
+{
+    return ranges_overlap(out, len, io->offer, sizeof(*io->offer)) ||
+        ranges_overlap(out, len, io->psk,
+                       io->psk_len > MESH_PRIVATE_OBJECT_HASH_PSK_BYTES
+                           ? MESH_PRIVATE_OBJECT_HASH_PSK_BYTES : io->psk_len) ||
+        ranges_overlap(out, len, io->salt, MESH_PRIVATE_OBJECT_HASH_SALT_BYTES) ||
+        ranges_overlap(out, len, io->input, io->input_len);
+}
+
+static bool v2_has_null(const struct v2_io *io)
+{
+    return !io->offer || !io->psk || !io->salt || !io->input ||
+        !io->output || !io->output_len;
+}
+
+static enum mesh_private_object_chunk_error v2_validate_keys(
+    const struct v2_io *io)
+{
+    if (v2_output_overlap(io, io->output, io->output_cap))
+        return MESH_PRIVATE_OBJECT_CHUNK_OVERLAP;
+    if (!zcl_bytes_any_set(io->psk, io->psk_len) ||
+        !zcl_bytes_any_set(io->salt, MESH_PRIVATE_OBJECT_HASH_SALT_BYTES))
+        return MESH_PRIVATE_OBJECT_CHUNK_KEY_MISMATCH;
+    return MESH_PRIVATE_OBJECT_CHUNK_OK;
+}
+
+static enum mesh_private_object_chunk_error v2_validate(
+    const struct v2_io *io, uint32_t index, bool seal,
+    uint32_t *plain, uint32_t *sealed)
+{
+    if (v2_has_null(io))
+        return MESH_PRIVATE_OBJECT_CHUNK_NULL;
+    if (io->output_cap > MESH_PRIVATE_OBJECT_CHUNK_BYTES)
+        return MESH_PRIVATE_OBJECT_CHUNK_SIZE;
+    if (v2_output_overlap(io, io->output_len, sizeof(*io->output_len)) ||
+        ranges_overlap(io->output_len, sizeof(*io->output_len),
+                       io->output, io->output_cap))
+        return MESH_PRIVATE_OBJECT_CHUNK_OVERLAP;
+    *io->output_len = 0;
+    if (io->psk_len < 32u || io->psk_len > MESH_PRIVATE_OBJECT_HASH_PSK_BYTES)
+        return MESH_PRIVATE_OBJECT_CHUNK_SIZE;
+    enum mesh_private_object_chunk_error error =
+        mesh_private_object_chunk_shape_v2(io->offer, index, plain, sealed);
+    if (error != MESH_PRIVATE_OBJECT_CHUNK_OK)
+        return error;
+    size_t want_in = seal ? *plain : *sealed;
+    size_t want_out = seal ? *sealed : *plain;
+    if (io->input_len != want_in || io->output_cap < want_out)
+        return MESH_PRIVATE_OBJECT_CHUNK_SIZE;
+    return v2_validate_keys(io);
+}
+
+static void v2_offer_context(const struct v2_io *io, uint8_t out[64])
+{
+    uint8_t stable[64], fields[32];
+    hash_offer_context(io->offer, io->salt, stable);
+    zcl_write_u64_le(fields, io->offer->connection_generation);
+    zcl_write_u64_le(fields + 8, io->offer->pairing_revocation_generation);
+    zcl_write_u64_le(fields + 16, io->offer->issued_unix);
+    zcl_write_u64_le(fields + 24, io->offer->expires_unix);
+    struct sha3_512_ctx sha;
+    sha3_512_init(&sha);
+    sha3_512_write(&sha, v2_aad_domain, sizeof(v2_aad_domain));
+    sha3_512_write(&sha, stable, sizeof(stable));
+    sha3_512_write(&sha, fields, sizeof(fields));
+    sha3_512_write(&sha, io->offer->grant_id, 32);
+    sha3_512_write(&sha, io->offer->source_online_pubkey, 32);
+    sha3_512_write(&sha, io->offer->transcript_hash, 32);
+    sha3_512_finalize(&sha, out);
+    memory_cleanse(&sha, sizeof(sha));
+    memory_cleanse(stable, sizeof(stable));
+    memory_cleanse(fields, sizeof(fields));
+}
+
+static void v2_aad(const struct v2_io *io, uint32_t index,
+                   uint32_t plain, uint8_t out[V2_AAD_BYTES])
+{
+    size_t pos = sizeof(v2_aad_domain);
+    memcpy(out, v2_aad_domain, pos);
+    v2_offer_context(io, out + pos);
+    pos += 64;
+    memcpy(out + pos, io->salt, MESH_PRIVATE_OBJECT_HASH_SALT_BYTES);
+    pos += MESH_PRIVATE_OBJECT_HASH_SALT_BYTES;
+    zcl_write_u32_le(out + pos, index);
+    zcl_write_u32_le(out + pos + 4, io->offer->chunk_count);
+    zcl_write_u32_le(out + pos + 8, plain);
+}
+
+static void v2_derive(const struct v2_io *io, const uint8_t aad[V2_AAD_BYTES],
+                      uint8_t label, uint8_t *out, size_t len)
+{
+    uint8_t digest[SHA3_512_OUTPUT_SIZE];
+    uint8_t psk_len = (uint8_t)io->psk_len;
+    struct sha3_512_ctx sha;
+    sha3_512_init(&sha);
+    sha3_512_write(&sha, v2_kdf_domain, sizeof(v2_kdf_domain));
+    sha3_512_write(&sha, &label, 1);
+    sha3_512_write(&sha, &psk_len, 1);
+    sha3_512_write(&sha, io->psk, io->psk_len);
+    sha3_512_write(&sha, aad, V2_AAD_BYTES);
+    sha3_512_finalize(&sha, digest);
+    memcpy(out, digest, len);
+    memory_cleanse(digest, sizeof(digest));
+    memory_cleanse(&sha, sizeof(sha));
+}
+
+static enum mesh_private_object_chunk_error v2_crypt(
+    const struct v2_io *io, uint32_t index, bool seal)
+{
+    uint32_t plain = 0, sealed = 0;
+    enum mesh_private_object_chunk_error error =
+        v2_validate(io, index, seal, &plain, &sealed);
+    if (error != MESH_PRIVATE_OBJECT_CHUNK_OK)
+        return error;
+    uint8_t aad[V2_AAD_BYTES], key[32], nonce[CHACHA20_NONCE_SIZE];
+    v2_aad(io, index, plain, aad);
+    v2_derive(io, aad, 1, key, sizeof(key));
+    v2_derive(io, aad, 2, nonce, sizeof(nonce));
+    bool ok = seal
+        ? chacha20poly1305_encrypt(io->input, io->input_len, aad, sizeof(aad),
+                                   nonce, key, io->output)
+        : chacha20poly1305_decrypt(io->input, io->input_len, aad, sizeof(aad),
+                                   nonce, key, io->output);
+    memory_cleanse(key, sizeof(key));
+    memory_cleanse(nonce, sizeof(nonce));
+    memory_cleanse(aad, sizeof(aad));
+    size_t len = seal ? sealed : plain;
+    if (!ok) {
+        memory_cleanse(io->output, len);
+        return MESH_PRIVATE_OBJECT_CHUNK_AUTH;
+    }
+    *io->output_len = len;
+    return MESH_PRIVATE_OBJECT_CHUNK_OK;
+}
+
+enum mesh_private_object_chunk_error mesh_private_object_chunk_seal_v2(
+    const struct mesh_private_object_offer_v1 *offer,
+    const uint8_t *psk, size_t psk_len, const uint8_t offer_salt[32],
+    uint32_t chunk_index, const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *sealed, size_t sealed_cap, size_t *sealed_len)
+{
+    const struct v2_io io = {offer, psk, offer_salt, plaintext, psk_len,
+                             plaintext_len, sealed, sealed_cap, sealed_len};
+    return v2_crypt(&io, chunk_index, true);
+}
+
+enum mesh_private_object_chunk_error mesh_private_object_chunk_open_v2(
+    const struct mesh_private_object_offer_v1 *offer,
+    const uint8_t *psk, size_t psk_len, const uint8_t offer_salt[32],
+    uint32_t chunk_index, const uint8_t *sealed, size_t sealed_len,
+    uint8_t *plaintext, size_t plaintext_cap, size_t *plaintext_len)
+{
+    const struct v2_io io = {offer, psk, offer_salt, sealed, psk_len,
+                             sealed_len, plaintext, plaintext_cap, plaintext_len};
+    return v2_crypt(&io, chunk_index, false);
+}

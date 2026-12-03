@@ -557,6 +557,285 @@ static int chunk_hash_validation_overlap_and_rng(void)
     return failures;
 }
 
+static int chunk_v2_roundtrip(void)
+{
+    int failures = 0;
+    TEST_CASE("v2 chunks accept 32 through 64 byte PSKs and canonical tails") {
+        struct mesh_private_object_offer_v1 offer;
+        hash_test_zero_ecc_offer(
+            &offer, 2u * MESH_PRIVATE_OBJECT_CHUNK_PLAINTEXT_BYTES + 23u, 3);
+        uint8_t psk[64], salt[32];
+        memset(psk, 0x71, sizeof(psk));
+        memset(salt, 0x39, sizeof(salt));
+        uint8_t plain[MESH_PRIVATE_OBJECT_CHUNK_PLAINTEXT_BYTES];
+        uint8_t sealed[MESH_PRIVATE_OBJECT_CHUNK_BYTES];
+        uint8_t opened[sizeof(plain)];
+        memset(plain, 0x6b, sizeof(plain));
+        mesh_private_object_crypto_policy_set(
+            MESH_PRIVATE_OBJECT_CRYPTO_HASH_PQ_ONLY);
+        for (size_t key_len = 32; key_len <= sizeof(psk); key_len++) {
+            for (uint32_t index = 0; index < 3; index++) {
+                uint32_t p = 0, s = 0;
+                size_t slen = 777, olen = 777;
+                ASSERT_EQ(mesh_private_object_chunk_shape_v2(
+                              &offer, index, &p, &s),
+                          MESH_PRIVATE_OBJECT_CHUNK_OK);
+                ASSERT_EQ(p, index == 2 ? 23u : sizeof(plain));
+                ASSERT_EQ(s, p + MESH_PRIVATE_OBJECT_TAG_BYTES);
+                ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                              &offer, psk, key_len, salt, index, plain, p,
+                              sealed, sizeof(sealed), &slen),
+                          MESH_PRIVATE_OBJECT_CHUNK_OK);
+                ASSERT_EQ(slen, s);
+                ASSERT(memcmp(sealed, plain, p) != 0);
+                memset(opened, 0xa5, sizeof(opened));
+                ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                              &offer, psk, key_len, salt, index, sealed, slen,
+                              opened, sizeof(opened), &olen),
+                          MESH_PRIVATE_OBJECT_CHUNK_OK);
+                ASSERT_EQ(olen, p);
+                ASSERT(memcmp(opened, plain, p) == 0);
+                ASSERT(hash_test_all_byte(opened + p, sizeof(opened) - p, 0xa5));
+            }
+        }
+    } TEST_END
+    mesh_private_object_crypto_policy_set(MESH_PRIVATE_OBJECT_CRYPTO_COMPAT);
+    return failures;
+}
+
+static int chunk_v2_tamper(void)
+{
+    int failures = 0;
+    TEST_CASE("v2 authenticates ciphertext, tag, PSK length, index and metadata") {
+        struct mesh_private_object_offer_v1 offer;
+        hash_test_zero_ecc_offer(
+            &offer, 2u * MESH_PRIVATE_OBJECT_CHUNK_PLAINTEXT_BYTES, 2);
+        uint8_t psk[64], salt[32];
+        memset(psk, 0x71, sizeof(psk));
+        memset(salt, 0x39, sizeof(salt));
+        uint8_t plain[MESH_PRIVATE_OBJECT_CHUNK_PLAINTEXT_BYTES] = {0x42};
+        uint8_t sealed[MESH_PRIVATE_OBJECT_CHUNK_BYTES];
+        uint8_t opened[sizeof(plain) + 8];
+        size_t slen = 0, olen = 0;
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, sizeof(psk), salt, 0, plain, sizeof(plain),
+                      sealed, sizeof(sealed), &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_OK);
+        /* Every mutation keeps valid geometry so refusal must authenticate. */
+        const size_t offsets[] = {
+            offsetof(struct mesh_private_object_offer_v1, network_genesis),
+            offsetof(struct mesh_private_object_offer_v1, pairing_id),
+            offsetof(struct mesh_private_object_offer_v1, source_master_pubkey),
+            offsetof(struct mesh_private_object_offer_v1, target_master_pubkey),
+            offsetof(struct mesh_private_object_offer_v1, plaintext_root),
+            offsetof(struct mesh_private_object_offer_v1, grant_id),
+            offsetof(struct mesh_private_object_offer_v1, connection_generation),
+            offsetof(struct mesh_private_object_offer_v1, pairing_revocation_generation),
+            offsetof(struct mesh_private_object_offer_v1, issued_unix),
+            offsetof(struct mesh_private_object_offer_v1, expires_unix),
+            offsetof(struct mesh_private_object_offer_v1, source_online_pubkey),
+            offsetof(struct mesh_private_object_offer_v1, transcript_hash),
+        };
+        for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+            struct mesh_private_object_offer_v1 changed = offer;
+            ((uint8_t *)(void *)&changed)[offsets[i]] ^= 1u;
+            memset(opened, 0xa5, sizeof(opened));
+            olen = 777;
+            ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                          &changed, psk, sizeof(psk), salt, 0, sealed, slen,
+                          opened, sizeof(opened), &olen),
+                      MESH_PRIVATE_OBJECT_CHUNK_AUTH);
+            ASSERT_EQ(olen, 0u);
+            ASSERT(hash_test_all_byte(opened, sizeof(plain), 0));
+            ASSERT(hash_test_all_byte(opened + sizeof(plain), 8, 0xa5));
+        }
+        for (unsigned mutation = 0; mutation < 6; mutation++) {
+            uint8_t changed_psk[64], changed_salt[32];
+            uint8_t changed_sealed[sizeof(sealed)];
+            memcpy(changed_psk, psk, sizeof(psk));
+            memcpy(changed_salt, salt, sizeof(salt));
+            memcpy(changed_sealed, sealed, sizeof(sealed));
+            changed_psk[63] ^= mutation == 0;
+            changed_salt[31] ^= mutation == 1;
+            changed_sealed[0] ^= mutation == 2;
+            changed_sealed[slen - 1] ^= mutation == 3;
+            memset(opened, 0xa5, sizeof(opened));
+            olen = 777;
+            ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                          &offer, changed_psk, mutation == 5 ? 32u : 64u,
+                          changed_salt, mutation == 4 ? 1u : 0u,
+                          changed_sealed, slen, opened, sizeof(opened), &olen),
+                      MESH_PRIVATE_OBJECT_CHUNK_AUTH);
+            ASSERT_EQ(olen, 0u);
+            ASSERT(hash_test_all_byte(opened, sizeof(plain), 0));
+            ASSERT(hash_test_all_byte(opened + sizeof(plain), 8, 0xa5));
+        }
+    } TEST_END
+    return failures;
+}
+
+static int chunk_v2_validation(void)
+{
+    int failures = 0;
+    TEST_CASE("v2 refuses zero secrets, invalid lengths, geometry and capacities") {
+        struct mesh_private_object_offer_v1 offer;
+        hash_test_zero_ecc_offer(&offer, 32, 1);
+        uint8_t psk[65], salt[32], zero[64] = {0};
+        uint8_t plain[32] = {0x42}, sealed[48], opened[32];
+        memset(psk, 0x71, sizeof(psk));
+        memset(salt, 0x39, sizeof(salt));
+        size_t slen = 777, olen = 777;
+        const size_t bad_lengths[] = {0, 1, 31, 65, SIZE_MAX};
+        for (size_t i = 0; i < sizeof(bad_lengths) / sizeof(bad_lengths[0]); i++) {
+            ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                          &offer, psk, bad_lengths[i], salt, 0, plain, 32,
+                          sealed, sizeof(sealed), &slen),
+                      MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+            ASSERT_EQ(slen, 0u);
+            ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                          &offer, psk, bad_lengths[i], salt, 0, sealed, 48,
+                          opened, sizeof(opened), &olen),
+                      MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+            ASSERT_EQ(olen, 0u);
+        }
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, zero, 32, salt, 0, plain, 32, sealed, 48, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_KEY_MISMATCH);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, zero, 0, plain, 32, sealed, 48, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_KEY_MISMATCH);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, zero, 64, salt, 0, sealed, 48, opened, 32, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_KEY_MISMATCH);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, zero, 0, sealed, 48, opened, 32, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_KEY_MISMATCH);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, salt, 0, plain, 31, sealed, 48, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, salt, 0, plain, 32, sealed, 47, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, salt, 0, sealed, 47, opened, 32, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, salt, 0, sealed, 48, opened, 31, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, salt, 0, plain, 32, sealed, SIZE_MAX, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, salt, 0, sealed, 48, opened, SIZE_MAX, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_SIZE);
+        uint32_t p = 777, s = 777;
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(&offer, 1, &p, &s),
+                  MESH_PRIVATE_OBJECT_CHUNK_INDEX);
+        ASSERT_EQ(p, 0u);
+        ASSERT_EQ(s, 0u);
+        offer.ciphertext_size_bytes--;
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(&offer, 0, &p, &s),
+                  MESH_PRIVATE_OBJECT_CHUNK_OFFER);
+        offer.ciphertext_size_bytes++;
+        offer.object_size_bytes = 0;
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(&offer, 0, &p, &s),
+                  MESH_PRIVATE_OBJECT_CHUNK_OFFER);
+    } TEST_END
+    return failures;
+}
+
+static int chunk_v2_null_and_overlap(void)
+{
+    int failures = 0;
+    TEST_CASE("v2 rejects NULL and overlapping input, secret and length buffers") {
+        struct mesh_private_object_offer_v1 offer;
+        hash_test_zero_ecc_offer(&offer, 32, 1);
+        uint8_t psk[64], salt[32];
+        memset(psk, 0x71, sizeof(psk));
+        memset(salt, 0x39, sizeof(salt));
+        alignas(size_t) uint8_t arena[80];
+        memset(arena, 0x5c, sizeof(arena));
+        size_t slen = 0, olen = 0;
+        uint32_t p = 0, s = 0;
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(NULL, 0, &p, &s),
+                  MESH_PRIVATE_OBJECT_CHUNK_NULL);
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(&offer, 0, NULL, &s),
+                  MESH_PRIVATE_OBJECT_CHUNK_NULL);
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(&offer, 0, &p, NULL),
+                  MESH_PRIVATE_OBJECT_CHUNK_NULL);
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(&offer, 0, &p, &p),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_shape_v2(
+                      &offer, 0, &offer.chunk_count, &s),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        const struct {
+            const struct mesh_private_object_offer_v1 *offer;
+            const uint8_t *psk;
+            const uint8_t *salt;
+            uint8_t *input;
+            uint8_t *output;
+            size_t *length;
+        } missing[] = {
+            {NULL, psk, salt, arena, arena + 32, &slen},
+            {&offer, NULL, salt, arena, arena + 32, &slen},
+            {&offer, psk, NULL, arena, arena + 32, &slen},
+            {&offer, psk, salt, NULL, arena + 32, &slen},
+            {&offer, psk, salt, arena, NULL, &slen},
+            {&offer, psk, salt, arena, arena + 32, NULL},
+        };
+        for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); i++) {
+            ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                          missing[i].offer, missing[i].psk, 32,
+                          missing[i].salt, 0, missing[i].input, 32,
+                          missing[i].output, 48, missing[i].length),
+                      MESH_PRIVATE_OBJECT_CHUNK_NULL);
+            ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                          missing[i].offer, missing[i].psk, 32,
+                          missing[i].salt, 0, missing[i].output, 48,
+                          missing[i].input, 32, missing[i].length),
+                      MESH_PRIVATE_OBJECT_CHUNK_NULL);
+        }
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, salt, 0, arena, 32,
+                      arena + 31, 48, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 64, salt, 0, arena, 32, psk, 48, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, salt, 0, arena, 32, arena + 32, 48,
+                      (size_t *)(void *)arena),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, salt, 0, arena, 32, arena + 32, 48,
+                      (size_t *)(void *)(arena + 32)),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_seal_v2(
+                      &offer, psk, 32, salt, 0, arena, 32,
+                      arena + 32, 48, &slen),
+                  MESH_PRIVATE_OBJECT_CHUNK_OK);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, salt, 0, arena + 32, slen,
+                      arena + 1, 32, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, salt, 0, arena + 32, slen,
+                      salt, 32, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, salt, 0, arena + 32, slen, arena, 32,
+                      (size_t *)(void *)(arena + 32)),
+                  MESH_PRIVATE_OBJECT_CHUNK_OVERLAP);
+        ASSERT_EQ(mesh_private_object_chunk_open_v2(
+                      &offer, psk, 32, salt, 0, arena + 32, slen,
+                      arena, 32, &olen),
+                  MESH_PRIVATE_OBJECT_CHUNK_OK);
+        ASSERT_EQ(olen, 32u);
+        ASSERT(hash_test_all_byte(arena, 32, 0x5c));
+    } TEST_END
+    return failures;
+}
+
 int test_mesh_private_object_crypto(void)
 {
     int failures = 0;
@@ -567,5 +846,9 @@ int test_mesh_private_object_crypto(void)
     failures += chunk_hash_policy_enforcement();
     failures += chunk_hash_tamper_and_zero_keys();
     failures += chunk_hash_validation_overlap_and_rng();
+    failures += chunk_v2_roundtrip();
+    failures += chunk_v2_tamper();
+    failures += chunk_v2_validation();
+    failures += chunk_v2_null_and_overlap();
     return failures;
 }

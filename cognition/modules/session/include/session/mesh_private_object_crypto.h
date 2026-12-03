@@ -100,4 +100,30 @@ enum mesh_private_object_chunk_error mesh_private_object_chunk_open_hash_v1(
     uint32_t chunk_index, const uint8_t *sealed, size_t sealed_len,
     uint8_t *plaintext, size_t plaintext_cap, size_t *plaintext_len);
 
+/* V2: allocation-free SHA3-512 domain-separated per-chunk key and nonce.
+ * PSKs contain 32..64 bytes; PSK and salt must be nonzero. Caller supplies a
+ * fresh random offer salt and never reseals different bytes with that salt.
+ * Binds pre-encryption metadata, root, index, count and length. Post-encryption
+ * ciphertext root, request id and signature are authenticated by the offer.
+ * The unused legacy ephemeral public-key slot is ignored.
+ * Output buffers (including length) must not overlap any input or each other.
+ * Authentication failure clears the expected plaintext; length is zero on
+ * failure except NULL/overlap or oversized-capacity refusals, which leave
+ * caller storage untouched.
+ * Output capacity may exceed the chunk's size up to CHUNK_BYTES; input
+ * lengths must be exact. Larger capacities are rejected. */
+enum mesh_private_object_chunk_error mesh_private_object_chunk_shape_v2(
+    const struct mesh_private_object_offer_v1 *offer, uint32_t chunk_index,
+    uint32_t *plaintext_bytes, uint32_t *sealed_bytes);
+enum mesh_private_object_chunk_error mesh_private_object_chunk_seal_v2(
+    const struct mesh_private_object_offer_v1 *offer,
+    const uint8_t *psk, size_t psk_len, const uint8_t offer_salt[32],
+    uint32_t chunk_index, const uint8_t *plaintext, size_t plaintext_len,
+    uint8_t *sealed, size_t sealed_cap, size_t *sealed_len);
+enum mesh_private_object_chunk_error mesh_private_object_chunk_open_v2(
+    const struct mesh_private_object_offer_v1 *offer,
+    const uint8_t *psk, size_t psk_len, const uint8_t offer_salt[32],
+    uint32_t chunk_index, const uint8_t *sealed, size_t sealed_len,
+    uint8_t *plaintext, size_t plaintext_cap, size_t *plaintext_len);
+
 #endif /* ZCL_SESSION_MESH_PRIVATE_OBJECT_CRYPTO_H */
