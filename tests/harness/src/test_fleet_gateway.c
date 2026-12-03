@@ -730,6 +730,37 @@ _test_next:;
     return failures;
 }
 
+static int gw_evidence_description_contract(const struct json_value *properties)
+{
+    int failures = 0;
+    const struct {
+        const char *prop;
+        const char *want_a;
+        const char *want_b;
+        const char *want_c;
+    } ev_checks[] = {
+        {"type", "stream+row_offset+seq+row_sha3", "queue (ref alone, or seq+attempt)",
+         "land (requires ref=commit tip plus seq and attempt)"},
+        {"type", "NO extra selectors", "board (ref=64-hex post id", NULL},
+        {"ref", "64-hex post id", "40-hex commit tip", NULL},
+        {"seq", "stream, row_offset, and row_sha3",
+         "For queue/land: must be paired with attempt", "Forbidden for board"},
+        {"attempt", "paired with seq", "Forbidden for mail and board", NULL},
+        {"stream", "type=mail only", "row_offset, seq, and row_sha3", NULL},
+        {"row_offset", "type=mail only", "stream, seq, and row_sha3", NULL},
+        {"row_sha3", "type=mail only", "stream, row_offset, and seq", NULL},
+    };
+    for (size_t i = 0; i < sizeof(ev_checks) / sizeof(ev_checks[0]); i++) {
+        const char *desc = json_get_str(json_get(
+            json_get(properties, ev_checks[i].prop), "description"));
+        ASSERT(desc && strstr(desc, ev_checks[i].want_a) != NULL);
+        ASSERT(strstr(desc, ev_checks[i].want_b) != NULL);
+        ASSERT(!ev_checks[i].want_c || strstr(desc, ev_checks[i].want_c) != NULL);
+    }
+_test_next:;
+    return failures;
+}
+
 static int gw_t_handshake(void)
 {
     int failures = 0;
@@ -758,7 +789,7 @@ static int gw_t_handshake(void)
             "cursor_token", "idempotency_key",
             "reconcile before retrying", "granted scope",
             "publication authority", "Omit grant", "Authorization", "caller.sender",
-            "closed by sender:", "directive_counts"
+            "kind=result", "same ref", "closed by sender: ", "directive_counts"
         };
         for (size_t i = 0; i < sizeof(obligations) / sizeof(obligations[0]); i++)
             ASSERT(strstr(instructions, obligations[i]) != NULL);
@@ -818,7 +849,17 @@ static int gw_t_handshake(void)
             json_get_str(json_get(json_at(tools, 1), "description"));
         ASSERT(send_description && strstr(send_description,
             "acceptance records delivery intent, not worker execution or completion"));
-        ASSERT(strstr(send_description, "closed by sender:") != NULL);
+        ASSERT(strstr(send_description, "send kind result under the same ref") != NULL);
+        ASSERT(strstr(send_description, "closed by sender: ") != NULL);
+        ASSERT(strstr(send_description, "from equal to caller.sender") != NULL);
+        const char *send_from_desc = json_get_str(json_get(
+            json_get(json_get(send_schema, "properties"), "from"), "description"));
+        ASSERT(send_from_desc && strstr(send_from_desc, "must equal caller.sender") != NULL);
+        ASSERT(strstr(send_from_desc, "never a recipient or grant token") != NULL);
+        const char *deliver_from_desc = json_get_str(json_get(
+            json_get(json_get(json_get(json_at(tools, 3), "inputSchema"), "properties"), "from"),
+            "description"));
+        ASSERT(deliver_from_desc && strstr(deliver_from_desc, "must equal caller.sender") != NULL);
         const struct json_value *brief = json_at(tools, 0);
         const char *brief_description =
             json_get_str(json_get(brief, "description"));
@@ -885,6 +926,7 @@ static int gw_t_handshake(void)
         ASSERT_STR_EQ(json_get_str(json_at(required, 0)), "type");
         ASSERT_STR_EQ(json_get_str(json_at(required, 1)), "ref");
         ASSERT_STR_EQ(json_get_str(json_get(json_get(properties, "ref"), "type")), "string");
+        ASSERT(gw_evidence_description_contract(properties) == 0);
         const struct json_value *read = json_get(json_at(tools, 5), "inputSchema");
         const struct json_value *read_properties = json_get(read, "properties");
         ASSERT_STR_EQ(json_get_str(json_at(json_get(read, "required"), 0)), "id");

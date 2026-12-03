@@ -26,6 +26,8 @@ Description=z23 fleet gateway (loopback Streamable HTTP on 127.0.0.1:%i)
 Documentation=file:%h/development/z23/main/platform/deploy/fleet-gateway/README.md
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 # Loopback only; the port is the instance name so parallel isolated
@@ -42,8 +44,6 @@ ExecStart=%h/development/z23/main/build/bin/z23-fleet-gateway
 # Bounded supervision to match: a crash loop is a symptom, not a workload.
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=300
-StartLimitBurst=5
 NoNewPrivileges=true
 PrivateTmp=true
 # The gateway owns its owner-private steer dir under the state root; keep
