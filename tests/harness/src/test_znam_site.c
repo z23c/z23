@@ -32,6 +32,11 @@
 #include "json/json.h"
 #include "crypto/sha3.h"
 #include "net/fast_sync.h"
+#include "wallet/wallet.h"
+#include "script/standard.h"
+#include "validation/main_state.h"
+#include "validation/txmempool.h"
+#include "coins/coins_view.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1096,6 +1101,110 @@ static int t_index_total_honesty(void)
     return failures;
 }
 
+/* A funded owner can build all six mutations, but its coin is deliberately
+ * absent from the admission view. Refusal must retain the error and leave
+ * both wallet and mempool unchanged, including on repeated calls. */
+static bool site_commit_wallet(struct wallet *w, char address[128])
+{
+    uint8_t seed[32];
+    memset(seed, 0x73, sizeof(seed));
+    wallet_init(w);
+    if (!wallet_init_hd(w, seed, sizeof(seed)))
+        return false;
+    struct key_id kid;
+    if (!wallet_get_new_address_with_key_id(w, address, 128, &kid))
+        return false;
+    struct wallet_tx funding = {0};
+    if (!transaction_alloc(&funding.tx, 0, 1))
+        return false;
+    struct tx_destination dest = {.type = DEST_KEY_ID, .id.key = kid};
+    script_for_destination(&funding.tx.vout[0].script_pub_key, &dest);
+    funding.tx.vout[0].value = 20000;
+    funding.confirms = 10;
+    transaction_compute_hash(&funding.tx);
+    bool ok = wallet_add_to_wallet(w, &funding);
+    transaction_free(&funding.tx);
+    ok = ok && wallet_top_up_key_pool(w, 8) &&
+         wallet_readiness_initialize(w, WALLET_READINESS_READY, false, 0);
+    wallet_key_pool_mark_persisted_through(w, wallet_key_pool_generation_ceiling(w));
+    return ok;
+}
+
+static bool site_commit_refusal(struct rpc_table *table, const char *method,
+                                const char *args)
+{
+    struct json_value params = {0}, result = {0};
+    const struct rpc_command *cmd = rpc_table_find(table, method);
+    bool parsed = json_read(&params, args, strlen(args));
+    bool accepted = cmd && parsed && cmd->actor(&params, false, &result);
+    const char *message = json_get_str(&result);
+    bool ok = cmd && parsed && !accepted && result.type == JSON_STR;
+    ok = ok && message && strstr(message, "commit_with_op_return") != NULL;
+    ok = ok && json_get(&result, "status") == NULL &&
+         json_get(&result, "txid") == NULL;
+    printf("znam: %s admission refusal preserves error... %s\n",
+           method, ok ? "OK" : "FAIL");
+    json_free(&result);
+    json_free(&params);
+    return ok;
+}
+
+static int t_commit_refusals(void)
+{
+    sqlite3 *db = NULL;
+    struct node_db ndb = {0};
+    if (!open_site_db(&db, &ndb))
+        return 1;
+    static struct wallet w;
+    char owner[128] = {0};
+    bool ok = site_commit_wallet(&w, owner);
+    struct znam_entry entry = {0};
+    snprintf(entry.name, sizeof(entry.name), "alice");
+    snprintf(entry.owner_address, sizeof(entry.owner_address), "%s", owner);
+    entry.target_type = ZNAM_TYPE_TADDR;
+    snprintf(entry.target_value, sizeof(entry.target_value), "t1original");
+    memset(entry.reg_txid, 0x73, sizeof(entry.reg_txid));
+    entry.reg_height = 700;
+    entry.expiry_height = 700 + ZNAM_REGISTRATION_TERM_BLOCKS;
+    ok = db_znam_save(&ndb, &entry) && ok;
+    static struct tx_mempool mp;
+    static struct main_state ms;
+    struct coins_view null_view = {0};
+    struct coins_view_cache cv;
+    tx_mempool_init(&mp, 0);
+    main_state_init(&ms);
+    coins_view_cache_init(&cv, &null_view);
+    struct name_controller_ctx saved;
+    name_controller_get_ctx(&saved);
+    rpc_name_set_state(&ndb);
+    rpc_name_set_wallet(&w, &mp, &ms, &cv);
+    struct rpc_table table;
+    rpc_table_init(&table);
+    register_name_rpc_commands(&table);
+    static const struct { const char *method; const char *args; } cases[] = {
+        {"name_register", "[\"bob\",\"taddr\",\"t1bob\"]"},
+        {"name_renew", "[\"alice\"]"},
+        {"name_update", "[\"alice\",\"btc\",\"1x\"]"},
+        {"name_transfer", "[\"alice\",\"t1next\"]"},
+        {"name_set_record", "[\"alice\",\"btc\",\"1x\"]"},
+        {"name_set_text", "[\"alice\",\"email\",\"a@b.com\"]"},
+    };
+    size_t before = w.num_wallet_tx;
+    for (size_t i = 0; ok && i < 2 * (sizeof(cases) / sizeof(cases[0])); i++) {
+        size_t c = i % (sizeof(cases) / sizeof(cases[0]));
+        ok = site_commit_refusal(&table, cases[c].method, cases[c].args);
+    }
+    ok = ok && w.num_wallet_tx == before && tx_mempool_size(&mp) == 0;
+    rpc_name_set_state(saved.ndb);
+    rpc_name_set_wallet(saved.wallet, saved.mempool, saved.main_state, saved.coins_tip);
+    coins_view_cache_free(&cv);
+    main_state_free(&ms);
+    tx_mempool_free(&mp);
+    wallet_free(&w);
+    sqlite3_close(db);
+    return !ok;
+}
+
 int test_znam_site(void)
 {
     int failures = 0;
@@ -1116,6 +1225,7 @@ int test_znam_site(void)
     failures += t_gateway_enabled_paths();
     failures += t_gateway_relay_is_inert();
     failures += t_gateway_caps();
+    failures += t_commit_refusals();
     printf("znam_site: %d failures\n", failures);
     return failures;
 }

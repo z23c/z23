@@ -4,6 +4,83 @@
  */
 
 #include "test/api_test_fixtures.h"
+#include <ctype.h>
+
+size_t api_serve_file_chunk(const char *, uint8_t *, size_t);
+
+static bool api_chunk_invalid_hashes(const char *hash)
+{
+    static const char *suffixes[] = {"\r\nX-Injected: yes", "\r", "\n", " ", "\t", "00", "junk"};
+    uint8_t response[1024];
+    char input[128];
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        snprintf(input, sizeof(input), "%s%s", hash, suffixes[i]);
+        memset(response, 0xa5, sizeof(response));
+        size_t n = api_serve_file_chunk(input, response, sizeof(response));
+        ok &= n > 0 && n < sizeof(response);
+        ok &= strncmp((char *)response, "HTTP/1.1 400 Bad Request", 24) == 0;
+        ok &= strstr((char *)response, "X-Injected:") == NULL;
+        ok &= strstr((char *)response, "X-SHA3-256:") == NULL;
+    }
+    static const char replacements[] = {'\r', '\n', ' ', '\t', 'g'};
+    for (size_t i = 0; i < sizeof(replacements); i++) {
+        memcpy(input, hash, 65);
+        input[30] = replacements[i];
+        size_t n = api_serve_file_chunk(input, response, sizeof(response));
+        ok &= n > 0 && n < sizeof(response);
+        ok &= strncmp((char *)response, "HTTP/1.1 400 Bad Request", 24) == 0;
+    }
+    return ok;
+}
+
+static bool api_chunk_buffer_bounds(const char *hash, size_t full_size)
+{
+    size_t caps[] = {0, 1, 32, full_size - 9, full_size - 1, full_size};
+    uint8_t response[1024];
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+        memset(response, 0xa5, sizeof(response));
+        size_t n = api_serve_file_chunk(hash, response, caps[i]);
+        ok &= response[caps[i]] == 0xa5 && n <= caps[i];
+        if (i == 5) {
+            ok &= n == full_size;
+            ok &= memcmp(response + n - 9, "ZCL23-api", 9) == 0;
+        } else if (caps[i] > 0) {
+            ok &= n < caps[i] && response[n] == '\0';
+            ok &= strncmp((char *)response, "HTTP/1.1 500", n < 12 ? n : 12) == 0;
+        } else {
+            ok &= n == 0;
+        }
+        for (size_t j = 0; j < n; j++)
+            ok &= response[j] != 0xa5;
+    }
+    return ok;
+}
+
+static bool api_chunk_security(const struct json_value *chunks)
+{
+    const char *hash = json_get_str(json_get(json_at(chunks, 0), "sha3"));
+    if (!hash || strlen(hash) != 64)
+        return false;
+    char upper[65], header[96];
+    for (size_t i = 0; i < sizeof(upper); i++)
+        upper[i] = (char)toupper((unsigned char)hash[i]);
+    uint8_t response[1024] = {0};
+    size_t n = api_serve_file_chunk(upper, response, sizeof(response));
+    snprintf(header, sizeof(header), "X-SHA3-256: %s\r\n", hash);
+    bool ok = n > 9 && n < sizeof(response);
+    ok &= strncmp((char *)response, "HTTP/1.1 200 OK", 15) == 0;
+    ok &= strstr((char *)response, header) != NULL;
+    if (!ok)
+        return false;
+    ok &= memcmp(response + n - 9, "ZCL23-api", 9) == 0;
+    bool invalid = api_chunk_invalid_hashes(hash);
+    bool bounds = api_chunk_buffer_bounds(hash, n);
+    printf("api: chunk strict hash, canonical header and buffer bounds... %s\n",
+           ok && invalid && bounds ? "OK" : "FAIL");
+    return ok && invalid && bounds;
+}
 
 /* Fixture cleanup without a shell: the path is absolute and may contain
  * spaces. A directory that is already gone counts as success, but only when
@@ -335,6 +412,7 @@ static bool api_file_manifest_read_ok(uint8_t *resp, size_t resp_cap)
                                          "size")) == 9;
         ok = ok && json_get_int(json_get(json_at(chunks, 0),
                                          "file")) == 0;
+        ok = api_chunk_security(chunks) && ok;
         json_free(&root);
     }
 

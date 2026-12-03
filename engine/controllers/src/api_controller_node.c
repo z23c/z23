@@ -901,9 +901,13 @@ size_t api_serve_file_chunk(const char *hex, uint8_t *response,
 {
     struct file_manifest manifest;
     uint8_t sha3[32];
-    if (ParseHex(hex, sha3, 32) != 32)
+    if (!hex || strlen(hex) != 64 || !IsHex(hex) ||
+        ParseHex(hex, sha3, sizeof(sha3)) != sizeof(sha3))
         return api_json_error(response, response_max,
-            JSON_404_HEADERS, "Invalid SHA3 hash");
+            "HTTP/1.1 400 Bad Request\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n", "Invalid SHA3 hash");
     if (!file_controller_get_manifest_copy(&manifest))
         return api_json_error(response, response_max,
             JSON_404_HEADERS, "No manifest");
@@ -917,16 +921,28 @@ size_t api_serve_file_chunk(const char *hex, uint8_t *response,
         return api_json_error(response, response_max,
             JSON_500_HEADERS, "Failed to read chunk");
 
-    size_t off = (size_t)snprintf((char *)response, response_max,
+    char canonical_hex[65];
+    HexStr(sha3, sizeof(sha3), false, canonical_hex, sizeof(canonical_hex));
+    int n = snprintf((char *)response, response_max,
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/octet-stream\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Cache-Control: public, max-age=31536000, immutable\r\n"
         "X-SHA3-256: %s\r\n"
         "Connection: close\r\n"
-        "Content-Length: %u\r\n\r\n", hex, data_size);
-    if (off + data_size <= response_max)
-        memcpy(response + off, data, data_size);
+        "Content-Length: %u\r\n\r\n", canonical_hex, data_size);
+    if (n < 0 || (size_t)n >= response_max) {
+        free(data);
+        return api_json_error(response, response_max,
+            JSON_500_HEADERS, "Chunk response headers exceed buffer");
+    }
+    size_t off = (size_t)n;
+    if (data_size > response_max - off) {
+        free(data);
+        return api_json_error(response, response_max,
+            JSON_500_HEADERS, "Chunk response body exceeds buffer");
+    }
+    memcpy(response + off, data, data_size);
     free(data);
-    return off + data_size < response_max ? off + data_size : response_max;
+    return off + data_size;
 }

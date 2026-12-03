@@ -332,8 +332,9 @@ static bool name_owner_tx_commit(struct wallet_tx *wtx, const uint8_t *script,
     if (!commit.ok) {
         json_set_str(result, commit.message);
         transaction_free(&wtx->tx);
-        LOG_FAIL("znam", "%s: validated commit failed "
+        LOG_ERROR("znam", "%s: validated commit failed "
                          "(code=%d): %s", op, commit.code, commit.message);
+        return false;
     }
     return true;
 }
@@ -414,9 +415,11 @@ static bool rpc_name_register(const struct json_value *params, bool help,
         if (!name_controller_compose_register(name, target_type, value,
                                               txid_hex, sizeof(txid_hex),
                                               &fee_paid, err, sizeof(err))) {
-            json_set_str(result, err[0] ? err : "Failed to register name");
-            LOG_FAIL("znam", "name_register: compose failed: %s",
-                     err[0] ? err : "(no detail)");
+            const char *detail = err[0] ? err : "Failed to register name";
+            json_set_str(result, detail);
+            LOG_ERROR("znam", "name_register: compose failed: %s",
+                      detail);
+            return false;
         }
 
         json_set_object(result);
@@ -643,9 +646,8 @@ static bool rpc_name_renew(const struct json_value *params, bool help,
     }
 
     struct znam_entry existing;
-    if (!g_name_ndb || !db_znam_find(g_name_ndb, name, &existing)) {
-        json_set_str(result, "Name not found");
-        return false;
+    if (!name_lookup_registered(name, &existing, result)) {
+        return false; // raw-return-ok: error already set in result
     }
 
     uint8_t script[512];
@@ -663,9 +665,10 @@ static bool rpc_name_renew(const struct json_value *params, bool help,
 
         /* RENEW is permissionless — any wallet funds may pay for it,
          * unlike the owner-restricted commands above. */
-        if (!zslp_command_build_genesis_base_tx(g_name_wallet, &wtx,
-                                                &fee_paid, &tx_error).ok) {
-            json_set_str(result, tx_error ? tx_error : "Failed to build transaction");
+        struct zcl_result built = zslp_command_build_genesis_base_tx(
+            g_name_wallet, &wtx, &fee_paid, &tx_error);
+        if (!built.ok) {
+            json_set_str(result, built.message);
             return false;
         }
 
@@ -680,8 +683,9 @@ static bool rpc_name_renew(const struct json_value *params, bool help,
         if (!commit.ok) {
             json_set_str(result, commit.message);
             transaction_free(&wtx.tx);
-            LOG_FAIL("znam", "name_renew: validated commit failed "
+            LOG_ERROR("znam", "name_renew: validated commit failed "
                              "(code=%d): %s", commit.code, commit.message);
+            return false;
         }
 
         json_set_object(result);
@@ -700,13 +704,7 @@ static bool rpc_name_renew(const struct json_value *params, bool help,
     json_set_object(result);
     json_push_kv_str(result, "name", name);
 
-    char hex[1025];
-    size_t hex_bytes = script_len < 512 ? script_len : 512;
-    HexStr(script, hex_bytes, false, hex, sizeof(hex));
-    json_push_kv_str(result, "op_return_hex", hex);
-    json_push_kv_int(result, "op_return_size", (int64_t)script_len);
-    json_push_kv_str(result, "status", "ready");
-    json_push_kv_str(result, "note",
+    name_op_return_tail_json(result, script, script_len,
         "Wallet not loaded. Include this OP_RETURN as vout[0] manually.");
 
     return true;
