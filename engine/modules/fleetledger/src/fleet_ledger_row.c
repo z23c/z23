@@ -16,12 +16,32 @@
  */
 
 #include "fleetledger/fleet_ledger.h"
+#include "fleet_ledger_row_priv.h"
 
+#include "base/cleanse.h"
 #include "base/serialize_le.h"
 #include "crypto/ed25519.h"
 #include "sha3/sha3.h"
 
+#include <stdatomic.h>
 #include <string.h>
+
+static _Atomic int g_fleet_crypto_policy = ZCL_FLEET_CRYPTO_COMPAT;
+
+void zcl_fleet_crypto_policy_set(enum zcl_fleet_crypto_policy policy)
+{
+    int stored = (policy == ZCL_FLEET_CRYPTO_COMPAT)
+                     ? ZCL_FLEET_CRYPTO_COMPAT
+                     : ZCL_FLEET_CRYPTO_HASH_PQ_ONLY;
+    atomic_store_explicit(&g_fleet_crypto_policy, stored, memory_order_release);
+}
+
+enum zcl_fleet_crypto_policy zcl_fleet_crypto_policy_get(void)
+{
+    int cur = atomic_load_explicit(&g_fleet_crypto_policy, memory_order_acquire);
+    return (cur == ZCL_FLEET_CRYPTO_COMPAT) ? ZCL_FLEET_CRYPTO_COMPAT
+                                            : ZCL_FLEET_CRYPTO_HASH_PQ_ONLY;
+}
 
 /* The domain tag is INSIDE every hash and every signature. A row's bytes
  * therefore mean something only in this protocol: they cannot be replayed
@@ -77,51 +97,48 @@ static void row_experiment_seen_mark(struct row_experiment_seen *seen,
 }
 
 /* The scalar fields and the two byte runs, in their fixed check order. */
-static enum zcl_fleet_status row_validate_head(const struct zcl_fleet_row *row)
+static enum zcl_fleet_status
+fields_validate_head(const struct zcl_fleet_row_fields *f)
 {
-    if (row->version != ZCL_FLEET_ROW_VERSION_V1 &&
-        row->version != ZCL_FLEET_ROW_VERSION)
-        return ZCL_FLEET_MALFORMED;
-    if (row->seq == 0)
+    if (f->seq == 0)
         return ZCL_FLEET_SEQUENCE;
-    if (!zcl_fleet_kind_name(row->kind))
+    if (!zcl_fleet_kind_name(f->kind))
         return ZCL_FLEET_KIND_UNKNOWN;
-    if (!zcl_fleet_subject_name(row->kind, row->subject))
-        return row->kind == ZCL_FLEET_KIND_VITALS ? ZCL_FLEET_VITAL_UNKNOWN
-                                                  : ZCL_FLEET_SUBJECT_UNKNOWN;
-    if (row->pair_count > ZCL_FLEET_PAIRS_MAX)
+    if (!zcl_fleet_subject_name(f->kind, f->subject))
+        return f->kind == ZCL_FLEET_KIND_VITALS ? ZCL_FLEET_VITAL_UNKNOWN
+                                                : ZCL_FLEET_SUBJECT_UNKNOWN;
+    if (f->pair_count > ZCL_FLEET_PAIRS_MAX)
         return ZCL_FLEET_MALFORMED;
-    if (row->note_len > ZCL_FLEET_NOTE_MAX)
+    if (f->note_len > ZCL_FLEET_NOTE_MAX)
         return ZCL_FLEET_MALFORMED;
-    if (!note_bytes_ok(row->note, row->note_len))
+    if (f->note_len > 0 && (!f->note || !note_bytes_ok(f->note, f->note_len)))
         return ZCL_FLEET_MALFORMED;
-    if (row->story_len > ZCL_FLEET_STORY_MAX)
+    if (f->story_len > ZCL_FLEET_STORY_MAX)
         return ZCL_FLEET_MALFORMED;
-    if (!note_bytes_ok(row->story, row->story_len))
-        return ZCL_FLEET_MALFORMED;
-    /* A version-1 row never carried the field: a nonzero story here can
-     * only be a decode bug or a forged struct, never a real v1 row. */
-    if (row->version == ZCL_FLEET_ROW_VERSION_V1 && row->story_len != 0)
+    if (f->story_len > 0 &&
+        (!f->story || !note_bytes_ok(f->story, f->story_len)))
         return ZCL_FLEET_MALFORMED;
     return ZCL_FLEET_OK;
 }
 
 static enum zcl_fleet_status
-row_validate_pairs(const struct zcl_fleet_row *row,
-                   struct row_experiment_seen *seen)
+fields_validate_pairs(const struct zcl_fleet_row_fields *f,
+                      struct row_experiment_seen *seen)
 {
+    if (f->pair_count > 0 && !f->pair)
+        return ZCL_FLEET_MALFORMED;
     /* Ascending with no repeats: one canonical order, and a key can never
      * appear twice so a sum can never double-count one row. */
-    for (size_t i = 0; i < row->pair_count; i++) {
-        uint8_t key = row->pair[i].key;
+    for (size_t i = 0; i < f->pair_count; i++) {
+        uint8_t key = f->pair[i].key;
         if (!zcl_fleet_pair_name(key))
             return ZCL_FLEET_PAIR_UNKNOWN;
-        if (i > 0 && key <= row->pair[i - 1].key)
+        if (i > 0 && key <= f->pair[i - 1].key)
             return ZCL_FLEET_MALFORMED;
         if (zcl_fleet_experiment_enum_key(key)) {
-            if (row->kind != ZCL_FLEET_KIND_EXPERIMENT)
+            if (f->kind != ZCL_FLEET_KIND_EXPERIMENT)
                 return ZCL_FLEET_PAIR_UNKNOWN;
-            if (!zcl_fleet_experiment_enum_pair_ok(key, row->pair[i].value))
+            if (!zcl_fleet_experiment_enum_pair_ok(key, f->pair[i].value))
                 return ZCL_FLEET_EXPERIMENT_ENUM;
             row_experiment_seen_mark(seen, key);
         }
@@ -130,19 +147,36 @@ row_validate_pairs(const struct zcl_fleet_row *row,
 }
 
 static enum zcl_fleet_status
-row_validate_experiment(const struct zcl_fleet_row *row,
-                        const struct row_experiment_seen *seen)
+fields_validate_experiment(const struct zcl_fleet_row_fields *f,
+                           const struct row_experiment_seen *seen)
 {
     /* The task_id is the note: two rows of one delegation link by it. */
-    if (row->note_len == 0)
+    if (f->note_len == 0)
         return ZCL_FLEET_ARGUMENT;
     if (!seen->task_class || !seen->model)
         return ZCL_FLEET_EXPERIMENT_ENUM;
-    if (row->subject == ZCL_FLEET_EXPERIMENT_PREDICT &&
+    if (f->subject == ZCL_FLEET_EXPERIMENT_PREDICT &&
         (!seen->harness || !seen->effort))
         return ZCL_FLEET_EXPERIMENT_ENUM;
-    if (row->subject == ZCL_FLEET_EXPERIMENT_RESULT && !seen->outcome)
+    if (f->subject == ZCL_FLEET_EXPERIMENT_RESULT && !seen->outcome)
         return ZCL_FLEET_EXPERIMENT_ENUM;
+    return ZCL_FLEET_OK;
+}
+
+enum zcl_fleet_status
+zcl_fleet_row_validate_fields(const struct zcl_fleet_row_fields *fields)
+{
+    if (!fields)
+        return ZCL_FLEET_ARGUMENT;
+    enum zcl_fleet_status st = fields_validate_head(fields);
+    if (st != ZCL_FLEET_OK)
+        return st;
+    struct row_experiment_seen seen = {0};
+    st = fields_validate_pairs(fields, &seen);
+    if (st != ZCL_FLEET_OK)
+        return st;
+    if (fields->kind == ZCL_FLEET_KIND_EXPERIMENT)
+        return fields_validate_experiment(fields, &seen);
     return ZCL_FLEET_OK;
 }
 
@@ -150,16 +184,25 @@ enum zcl_fleet_status zcl_fleet_row_validate(const struct zcl_fleet_row *row)
 {
     if (!row)
         return ZCL_FLEET_ARGUMENT;
-    enum zcl_fleet_status st = row_validate_head(row);
-    if (st != ZCL_FLEET_OK)
-        return st;
-    struct row_experiment_seen seen = {0};
-    st = row_validate_pairs(row, &seen);
-    if (st != ZCL_FLEET_OK)
-        return st;
-    if (row->kind == ZCL_FLEET_KIND_EXPERIMENT)
-        return row_validate_experiment(row, &seen);
-    return ZCL_FLEET_OK;
+    if (row->version != ZCL_FLEET_ROW_VERSION_V1 &&
+        row->version != ZCL_FLEET_ROW_VERSION)
+        return ZCL_FLEET_MALFORMED;
+    /* A version-1 row never carried the field: a nonzero story here can
+     * only be a decode bug or a forged struct, never a real v1 row. */
+    if (row->version == ZCL_FLEET_ROW_VERSION_V1 && row->story_len != 0)
+        return ZCL_FLEET_MALFORMED;
+    const struct zcl_fleet_row_fields fields = {
+        .seq = row->seq,
+        .kind = row->kind,
+        .subject = row->subject,
+        .pair_count = row->pair_count,
+        .note_len = row->note_len,
+        .story_len = row->story_len,
+        .pair = row->pair,
+        .note = row->note,
+        .story = row->story,
+    };
+    return zcl_fleet_row_validate_fields(&fields);
 }
 
 static bool row_is_v2(const struct zcl_fleet_row *row)
@@ -348,11 +391,21 @@ static size_t sign_message(const struct zcl_fleet_row *row,
 enum zcl_fleet_status zcl_fleet_row_sign(
     struct zcl_fleet_row *row, const uint8_t seed[ZCL_FLEET_SEED_BYTES])
 {
-    if (!row || !seed)
+    if (!row)
         return ZCL_FLEET_ARGUMENT;
+    if (zcl_fleet_crypto_policy_get() != ZCL_FLEET_CRYPTO_COMPAT) {
+        memory_cleanse(row->sig, sizeof(row->sig));
+        return ZCL_FLEET_CRYPTO_POLICY;
+    }
+    if (!seed) {
+        memory_cleanse(row->sig, sizeof(row->sig));
+        return ZCL_FLEET_ARGUMENT;
+    }
     enum zcl_fleet_status shape = zcl_fleet_row_validate(row);
-    if (shape != ZCL_FLEET_OK)
+    if (shape != ZCL_FLEET_OK) {
+        memory_cleanse(row->sig, sizeof(row->sig));
         return shape;
+    }
 
     /* The row names the key it was signed by; this proves the seed agrees.
      * A row signed by a key it does not name would verify nowhere and would
@@ -361,14 +414,15 @@ enum zcl_fleet_status zcl_fleet_row_sign(
     uint8_t sk[32];
     zcl_ed25519_keypair(pk, sk, seed);
     if (memcmp(pk, row->signer, ZCL_FLEET_ID_BYTES) != 0) {
-        memset(sk, 0, sizeof sk);
+        memory_cleanse(sk, sizeof sk);
+        memory_cleanse(row->sig, sizeof(row->sig));
         return ZCL_FLEET_SIG_INVALID;
     }
 
     uint8_t msg[sizeof(ZCL_FLEET_DOMAIN) + ZCL_FLEET_ROW_MAX_BYTES];
     size_t msg_len = sign_message(row, msg);
     zcl_ed25519_sign(row->sig, msg, msg_len, sk, pk);
-    memset(sk, 0, sizeof sk);
+    memory_cleanse(sk, sizeof sk);
     return ZCL_FLEET_OK;
 }
 
@@ -376,6 +430,8 @@ enum zcl_fleet_status zcl_fleet_row_verify(const struct zcl_fleet_row *row)
 {
     if (!row)
         return ZCL_FLEET_ARGUMENT;
+    if (zcl_fleet_crypto_policy_get() != ZCL_FLEET_CRYPTO_COMPAT)
+        return ZCL_FLEET_CRYPTO_POLICY;
     enum zcl_fleet_status shape = zcl_fleet_row_validate(row);
     if (shape != ZCL_FLEET_OK)
         return shape;

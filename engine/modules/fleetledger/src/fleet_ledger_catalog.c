@@ -45,9 +45,10 @@ static const char *const k_status_labels[] = {
     [ZCL_FLEET_FULL]               = "ledger_full",
     [ZCL_FLEET_EXPERIMENT_ENUM]    = "experiment_enum",
     [ZCL_FLEET_ROLE_REFUSED]       = "ledger_role_refused",
+    [ZCL_FLEET_CRYPTO_POLICY]      = "ledger_crypto_policy",
 };
 static_assert(sizeof k_status_labels / sizeof k_status_labels[0] ==
-                  (size_t)ZCL_FLEET_ROLE_REFUSED + 1u,
+                  (size_t)ZCL_FLEET_CRYPTO_POLICY + 1u,
               "every zcl_fleet_status value needs its own stable token");
 
 const char *zcl_fleet_status_label(enum zcl_fleet_status s)

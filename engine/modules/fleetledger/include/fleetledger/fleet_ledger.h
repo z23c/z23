@@ -244,7 +244,11 @@ enum zcl_fleet_status {
      * IS the one this link carries, and its signature IS good — this box
      * has simply never decided that this key may write here. The answer is
      * `z23 fleet roles grant`, never a reconnection. */
-    ZCL_FLEET_ROLE_REFUSED
+    ZCL_FLEET_ROLE_REFUSED,
+    /* Legacy ECC row signing or verification was refused because the
+     * process-wide crypto policy requires hash-based post-quantum signatures
+     * only (see `zcl_fleet_crypto_policy_set`). */
+    ZCL_FLEET_CRYPTO_POLICY
 };
 
 /* "ok", "ledger_chain_broken", "ledger_sig_invalid", "ledger_peer_unpaired",
@@ -450,6 +454,19 @@ enum zcl_fleet_status zcl_fleet_row_sign(
  * key `box_id` delegated is the caller's question, answered from the
  * delegation document; this module has no opinion on it. */
 enum zcl_fleet_status zcl_fleet_row_verify(const struct zcl_fleet_row *row);
+
+/* Process-wide crypto policy for fleet ledger rows. COMPAT permits both
+ * legacy Ed25519 rows and hash-based PQ rows; HASH_PQ_ONLY refuses legacy
+ * Ed25519 signing and verification fail-closed with ZCL_FLEET_CRYPTO_POLICY
+ * before touching any curve arithmetic. Unknown policy values fail closed to
+ * HASH_PQ_ONLY. */
+enum zcl_fleet_crypto_policy {
+    ZCL_FLEET_CRYPTO_COMPAT = 0,
+    ZCL_FLEET_CRYPTO_HASH_PQ_ONLY = 1
+};
+
+void zcl_fleet_crypto_policy_set(enum zcl_fleet_crypto_policy policy);
+enum zcl_fleet_crypto_policy zcl_fleet_crypto_policy_get(void);
 
 /* ── The ledger ──────────────────────────────────────────────────────── */
 

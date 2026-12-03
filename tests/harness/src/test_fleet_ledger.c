@@ -35,6 +35,8 @@
 #include "test/selection_build_needs.h"
 #include "test_group_host_need.h"
 #include "fleetledger/fleet_ledger.h"
+#include "fleetledger/fleet_ledger_row_pq.h"
+#include "base/cleanse.h"
 #include "platform/private_file.h"
 #include "json/json.h"
 #include "kernel/command_registry.h"
@@ -1721,9 +1723,379 @@ static void fl_free_peer_nodes(struct p2p_node *asker,
     free(answer_queue);
 }
 
-int test_fleet_ledger(void)
+/* ── strong hash-based PQ rows (SLH-DSA-SHAKE-192s, zero lattice/ECC) ─── */
+
+struct fl_pq_rng {
+    uint64_t ctr;
+    bool fail;
+};
+
+static bool fl_pq_rng_fill(void *ctx, uint8_t *out, size_t len)
+{
+    struct fl_pq_rng *r = (struct fl_pq_rng *)ctx;
+    if (!r || r->fail)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t in[16];
+        for (size_t j = 0; j < 8; j++)
+            in[j] = (uint8_t)(r->ctr >> (j * 8));
+        for (size_t j = 0; j < 8; j++)
+            in[8 + j] = (uint8_t)(i >> (j * 8));
+        uint8_t h[32];
+        struct sha3_256_ctx s;
+        sha3_256_init(&s);
+        sha3_256_write(&s, in, sizeof in);
+        sha3_256_finalize(&s, h);
+        out[i] = h[0];
+    }
+    r->ctr++;
+    return true;
+}
+
+static bool fl_bytes_all_zero(const uint8_t *p, size_t n)
+{
+    uint8_t acc = 0;
+    for (size_t i = 0; i < n; i++)
+        acc |= p[i];
+    return acc == 0;
+}
+
+static void fl_pq_init_row(struct zcl_fleet_row_pq *r,
+                           const uint8_t box_id[ZCL_FLEET_ID_BYTES],
+                           const uint8_t pk[ZCL_FLEET_PQ_PK_BYTES],
+                           uint64_t seq)
+{
+    memset(r, 0, sizeof(*r));
+    r->version = ZCL_FLEET_ROW_PQ_VERSION;
+    r->alg = ZCL_FLEET_PQ_ALG_SLHDSA_SHAKE_192S;
+    r->seq = seq;
+    r->ts_unix = 1796261200;
+    memcpy(r->box_id, box_id, ZCL_FLEET_ID_BYTES);
+    memcpy(r->signer_pk, pk, ZCL_FLEET_PQ_PK_BYTES);
+    r->kind = ZCL_FLEET_KIND_USAGE;
+    r->subject = ZCL_FLEET_PROVIDER_MUSE;
+    r->pair_count = 2;
+    r->pair[0].key = ZCL_FLEET_PAIR_TOKENS_IN;
+    r->pair[0].value = 1200;
+    r->pair[1].key = ZCL_FLEET_PAIR_TOKENS_OUT;
+    r->pair[1].value = 340;
+    memcpy(r->note, "pq-hash-192s", 12);
+    r->note_len = 12;
+    memcpy(r->story, "s55-ledger", 10);
+    r->story_len = 10;
+}
+
+static int fl_row_hash_pq_decode_negatives(const uint8_t *wire, size_t wire_len)
 {
     int failures = 0;
+    struct zcl_fleet_row_pq *out = calloc(1, sizeof(*out));
+    uint8_t *mut = malloc(wire_len);
+    TEST("fleet ledger PQ: decode refuses malformed, truncated and aliased inputs") {
+        ASSERT(out != NULL && mut != NULL);
+        size_t consumed = 99;
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(NULL, wire_len, out, &consumed),
+                  ZCL_FLEET_ARGUMENT);
+        ASSERT_EQ(consumed, (size_t)0);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        memset(out, 0xA5, sizeof(*out));
+        consumed = 77;
+        ASSERT_EQ(zcl_fleet_row_pq_decode((const uint8_t *)out + 8, wire_len,
+                                          out, &consumed),
+                  ZCL_FLEET_ARGUMENT);
+        ASSERT_EQ(consumed, (size_t)0);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        /* consumed aliasing out or in is refused without mutating in. */
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(wire, wire_len, out,
+                                          (size_t *)(void *)out),
+                  ZCL_FLEET_ARGUMENT);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        memcpy(mut, wire, wire_len);
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(mut, wire_len, out,
+                                          (size_t *)(void *)mut),
+                  ZCL_FLEET_ARGUMENT);
+        ASSERT(memcmp(mut, wire, wire_len) == 0);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(wire, wire_len - 1u, out, &consumed),
+                  ZCL_FLEET_MALFORMED);
+        ASSERT_EQ(consumed, (size_t)0);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        memcpy(mut, wire, wire_len);
+        mut[0] = 2u; /* legacy v2 refused by PQ decoder */
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(mut, wire_len, out, &consumed),
+                  ZCL_FLEET_MALFORMED);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        memcpy(mut, wire, wire_len);
+        mut[1] = 2u; /* unknown alg */
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(mut, wire_len, out, &consumed),
+                  ZCL_FLEET_MALFORMED);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        /* Unsorted pair keys refused and output zeroed. */
+        memcpy(mut, wire, wire_len);
+        mut[ZCL_FLEET_ROW_PQ_HEAD_BYTES + ZCL_FLEET_ROW_PAIR_BYTES] =
+            mut[ZCL_FLEET_ROW_PQ_HEAD_BYTES];
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(mut, wire_len, out, &consumed),
+                  ZCL_FLEET_MALFORMED);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+
+        /* Control byte in note refused and output zeroed. */
+        memcpy(mut, wire, wire_len);
+        mut[ZCL_FLEET_ROW_PQ_HEAD_BYTES + 2u * ZCL_FLEET_ROW_PAIR_BYTES] = 0x07;
+        memset(out, 0xA5, sizeof(*out));
+        ASSERT_EQ(zcl_fleet_row_pq_decode(mut, wire_len, out, &consumed),
+                  ZCL_FLEET_MALFORMED);
+        ASSERT(fl_bytes_all_zero((const uint8_t *)out, sizeof(*out)));
+        PASS();
+    } _test_next:;
+    free(mut);
+    free(out);
+    return failures;
+}
+
+static int fl_row_hash_pq_tamper_cases(const struct zcl_fleet_row_pq *signed_row)
+{
+    int failures = 0;
+    struct zcl_fleet_row_pq *tamper = calloc(1, sizeof(*tamper));
+    TEST("fleet ledger PQ: single-bit tamper in any authenticated field fails") {
+        ASSERT(tamper != NULL);
+        *tamper = *signed_row;
+        tamper->sig[0] ^= 0x01;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->signer_pk[ZCL_FLEET_PQ_PK_BYTES - 1u] ^= 0x80;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->box_id[0] ^= 0x04;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->prev_hash[31] ^= 0x02;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->pair[0].value += 1;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->note[0] ^= 0x01;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->story[0] ^= 0x01;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->seq += 1;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+
+        *tamper = *signed_row;
+        tamper->ts_unix += 1;
+        ASSERT_EQ(zcl_fleet_row_pq_verify(tamper), ZCL_FLEET_SIG_INVALID);
+        PASS();
+    } _test_next:;
+    free(tamper);
+    return failures;
+}
+
+static int fl_row_hash_pq_policy_cases(const struct zcl_fleet_row_pq *pq_row,
+                                       const uint8_t sk[ZCL_FLEET_PQ_SK_BYTES])
+{
+    int failures = 0;
+    struct zcl_fleet_row_pq *pq_copy = calloc(1, sizeof(*pq_copy));
+    TEST("fleet ledger PQ: atomic fail-closed HASH_PQ_ONLY blocks legacy Ed25519") {
+        ASSERT(pq_copy != NULL);
+        ASSERT_STR_EQ(zcl_fleet_status_label(ZCL_FLEET_CRYPTO_POLICY),
+                      "ledger_crypto_policy");
+        ASSERT_EQ(zcl_fleet_crypto_policy_get(), ZCL_FLEET_CRYPTO_COMPAT);
+
+        uint8_t seed[ZCL_FLEET_SEED_BYTES];
+        uint8_t pk[32], ed_sk[32];
+        memset(seed, 0x42, sizeof seed);
+        zcl_ed25519_keypair(pk, ed_sk, seed);
+        memory_cleanse(ed_sk, sizeof ed_sk);
+
+        struct zcl_fleet_row legacy;
+        memset(&legacy, 0, sizeof legacy);
+        legacy.version = ZCL_FLEET_ROW_VERSION;
+        legacy.seq = 1;
+        legacy.ts_unix = 1796261200;
+        memcpy(legacy.box_id, pk, ZCL_FLEET_ID_BYTES);
+        memcpy(legacy.signer, pk, ZCL_FLEET_ID_BYTES);
+        legacy.kind = ZCL_FLEET_KIND_USAGE;
+        legacy.subject = ZCL_FLEET_PROVIDER_MUSE;
+        ASSERT_EQ(zcl_fleet_row_sign(&legacy, seed), ZCL_FLEET_OK);
+        ASSERT_EQ(zcl_fleet_row_verify(&legacy), ZCL_FLEET_OK);
+
+        zcl_fleet_crypto_policy_set(ZCL_FLEET_CRYPTO_HASH_PQ_ONLY);
+        ASSERT_EQ(zcl_fleet_crypto_policy_get(), ZCL_FLEET_CRYPTO_HASH_PQ_ONLY);
+        ASSERT_EQ(zcl_fleet_row_verify(&legacy), ZCL_FLEET_CRYPTO_POLICY);
+        ASSERT_EQ(zcl_fleet_row_sign(&legacy, NULL), ZCL_FLEET_CRYPTO_POLICY);
+        ASSERT(fl_bytes_all_zero(legacy.sig, sizeof legacy.sig));
+        memset(legacy.sig, 0x55, sizeof legacy.sig);
+        ASSERT_EQ(zcl_fleet_row_sign(&legacy, seed), ZCL_FLEET_CRYPTO_POLICY);
+        ASSERT(fl_bytes_all_zero(legacy.sig, sizeof legacy.sig));
+
+        /* Hash-PQ verify and sign continue working under HASH_PQ_ONLY. */
+        ASSERT_EQ(zcl_fleet_row_pq_verify(pq_row), ZCL_FLEET_OK);
+        *pq_copy = *pq_row;
+        memset(pq_copy->sig, 0, sizeof pq_copy->sig);
+        ASSERT_EQ(zcl_fleet_row_pq_sign_deterministic(pq_copy, sk),
+                  ZCL_FLEET_OK);
+        ASSERT_EQ(zcl_fleet_row_pq_verify(pq_copy), ZCL_FLEET_OK);
+
+        /* Unknown policy enum fails closed to HASH_PQ_ONLY. */
+        zcl_fleet_crypto_policy_set(ZCL_FLEET_CRYPTO_COMPAT);
+        zcl_fleet_crypto_policy_set((enum zcl_fleet_crypto_policy)99);
+        ASSERT_EQ(zcl_fleet_crypto_policy_get(), ZCL_FLEET_CRYPTO_HASH_PQ_ONLY);
+        ASSERT_EQ(zcl_fleet_row_verify(&legacy), ZCL_FLEET_CRYPTO_POLICY);
+        PASS();
+    } _test_next:;
+    zcl_fleet_crypto_policy_set(ZCL_FLEET_CRYPTO_COMPAT);
+    free(pq_copy);
+    return failures;
+}
+
+static int fl_row_hash_pq_192s(void)
+{
+    int failures = 0;
+    uint8_t pk[ZCL_FLEET_PQ_PK_BYTES] = {0};
+    uint8_t sk[ZCL_FLEET_PQ_SK_BYTES] = {0};
+    uint8_t pk2[ZCL_FLEET_PQ_PK_BYTES] = {0};
+    uint8_t sk2[ZCL_FLEET_PQ_SK_BYTES] = {0};
+    struct zcl_fleet_row_pq *r1 = calloc(1, sizeof(*r1));
+    struct zcl_fleet_row_pq *r2 = calloc(1, sizeof(*r2));
+    struct zcl_fleet_row_pq *dec = calloc(1, sizeof(*dec));
+    uint8_t *wire = calloc(1, ZCL_FLEET_ROW_PQ_MAX_BYTES + 16u);
+    size_t wire_len = 0;
+    bool have_signed = false;
+
+    TEST("fleet ledger PQ: SLH-DSA-SHAKE-192s keygen, sign, verify, wire and hash") {
+        ASSERT(r1 && r2 && dec && wire);
+        struct fl_pq_rng rng = { .ctr = 100, .fail = true };
+        memset(pk, 0xCC, sizeof pk);
+        memset(sk, 0xDD, sizeof sk);
+        ASSERT_EQ(zcl_fleet_pq_keygen(pk, sk, fl_pq_rng_fill, &rng),
+                  ZCL_FLEET_IO);
+        ASSERT(fl_bytes_all_zero(pk, sizeof pk));
+        ASSERT(fl_bytes_all_zero(sk, sizeof sk));
+
+        uint8_t overlap[ZCL_FLEET_PQ_SK_BYTES + 16u];
+        memset(overlap, 0xEE, sizeof overlap);
+        rng.fail = false;
+        ASSERT_EQ(zcl_fleet_pq_keygen(overlap, overlap + 16u, fl_pq_rng_fill,
+                                      &rng),
+                  ZCL_FLEET_ARGUMENT);
+        ASSERT(fl_bytes_all_zero(overlap, ZCL_FLEET_PQ_SK_BYTES + 16u));
+
+        ASSERT_EQ(zcl_fleet_pq_keygen(pk, sk, fl_pq_rng_fill, &rng),
+                  ZCL_FLEET_OK);
+        ASSERT_EQ(zcl_fleet_pq_keygen(pk2, sk2, fl_pq_rng_fill, &rng),
+                  ZCL_FLEET_OK);
+
+        uint8_t box_id[ZCL_FLEET_ID_BYTES], box_id2[ZCL_FLEET_ID_BYTES];
+        uint8_t alias_buf[ZCL_FLEET_PQ_PK_BYTES];
+        memcpy(alias_buf, pk, sizeof alias_buf);
+        zcl_fleet_pq_box_id(pk, box_id);
+        zcl_fleet_pq_box_id(alias_buf, alias_buf);
+        ASSERT(memcmp(box_id, alias_buf, ZCL_FLEET_ID_BYTES) == 0);
+        zcl_fleet_pq_box_id(pk2, box_id2);
+        ASSERT(memcmp(box_id, box_id2, ZCL_FLEET_ID_BYTES) != 0);
+
+        fl_pq_init_row(r1, box_id, pk, 1);
+
+        /* Sign refusals cleanse row->sig. */
+        memset(r1->sig, 0xAB, sizeof r1->sig);
+        ASSERT_EQ(zcl_fleet_row_pq_sign(r1, sk, NULL, NULL),
+                  ZCL_FLEET_ARGUMENT);
+        ASSERT(fl_bytes_all_zero(r1->sig, sizeof r1->sig));
+
+        memset(r1->sig, 0xAB, sizeof r1->sig);
+        ASSERT_EQ(zcl_fleet_row_pq_sign(r1, sk2, fl_pq_rng_fill, &rng),
+                  ZCL_FLEET_SIG_INVALID);
+        ASSERT(fl_bytes_all_zero(r1->sig, sizeof r1->sig));
+
+        memset(r1->sig, 0xAB, sizeof r1->sig);
+        rng.fail = true;
+        ASSERT_EQ(zcl_fleet_row_pq_sign(r1, sk, fl_pq_rng_fill, &rng),
+                  ZCL_FLEET_IO);
+        ASSERT(fl_bytes_all_zero(r1->sig, sizeof r1->sig));
+
+        memset(r1->sig, 0xAB, sizeof r1->sig);
+        ASSERT_EQ(zcl_fleet_row_pq_sign(r1, (const uint8_t *)r1, fl_pq_rng_fill,
+                                        &rng),
+                  ZCL_FLEET_ARGUMENT);
+        ASSERT(fl_bytes_all_zero(r1->sig, sizeof r1->sig));
+
+        /* Hedged sign + verify + canonical encode/decode round-trip. */
+        rng.fail = false;
+        ASSERT_EQ(zcl_fleet_row_pq_sign(r1, sk, fl_pq_rng_fill, &rng),
+                  ZCL_FLEET_OK);
+        ASSERT_EQ(zcl_fleet_row_pq_verify(r1), ZCL_FLEET_OK);
+        have_signed = true;
+
+        ASSERT_EQ(zcl_fleet_row_pq_encode(r1, wire, 100u), (size_t)0);
+        ASSERT_EQ(zcl_fleet_row_pq_encode(r1, (uint8_t *)r1,
+                                          ZCL_FLEET_ROW_PQ_MAX_BYTES),
+                  (size_t)0);
+        wire_len = zcl_fleet_row_pq_encode(r1, wire,
+                                           ZCL_FLEET_ROW_PQ_MAX_BYTES);
+        ASSERT(wire_len > ZCL_FLEET_ROW_PQ_HEAD_BYTES + ZCL_FLEET_PQ_SIG_BYTES);
+        wire[wire_len] = 0x5A;
+
+        size_t consumed = 0;
+        ASSERT_EQ(zcl_fleet_row_pq_decode(wire, wire_len + 1u, dec, &consumed),
+                  ZCL_FLEET_OK);
+        ASSERT_EQ(consumed, wire_len);
+        ASSERT(memcmp(r1, dec, sizeof(*r1)) == 0);
+        ASSERT_EQ(zcl_fleet_row_pq_verify(dec), ZCL_FLEET_OK);
+
+        /* Hash links seq 1 -> seq 2 and is alias-safe. */
+        uint8_t h1[ZCL_FLEET_HASH_BYTES], h1_alias[ZCL_FLEET_HASH_BYTES];
+        zcl_fleet_row_pq_hash(wire, wire_len, h1);
+        memcpy(h1_alias, wire, sizeof h1_alias);
+        zcl_fleet_row_pq_hash(h1_alias, sizeof h1_alias, h1_alias);
+        ASSERT(!fl_bytes_all_zero(h1, sizeof h1));
+
+        fl_pq_init_row(r2, box_id, pk, 2);
+        memcpy(r2->prev_hash, h1, ZCL_FLEET_HASH_BYTES);
+        ASSERT_EQ(zcl_fleet_row_pq_sign_deterministic(r2, sk), ZCL_FLEET_OK);
+        ASSERT_EQ(zcl_fleet_row_pq_verify(r2), ZCL_FLEET_OK);
+        PASS();
+    } _test_next:;
+
+    if (have_signed) {
+        failures += fl_row_hash_pq_decode_negatives(wire, wire_len);
+        failures += fl_row_hash_pq_tamper_cases(r1);
+        failures += fl_row_hash_pq_policy_cases(r1, sk);
+    }
+
+    memory_cleanse(sk, sizeof sk);
+    memory_cleanse(sk2, sizeof sk2);
+    free(wire);
+    free(dec);
+    free(r2);
+    free(r1);
+    return failures;
+}
+
+int test_fleet_ledger(void)
+{
+    int failures = fl_row_hash_pq_192s();
 #if !defined(_WIN32)
     failures += test_fleet_ledger_observation();
 #endif
