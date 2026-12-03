@@ -10,6 +10,7 @@
 #include "services/txindex_projection_service.h"
 #include "services/research_rules_tip.h"
 #include <inttypes.h>
+#include <math.h>
 
 struct rawtx_context g_rawtx_ctx = {0};
 
@@ -456,8 +457,10 @@ static bool rpc_getrawtransaction(const struct json_value *params, bool help,
     /* 3. Fallback: use coins DB to find block, then scan block */
     if (!found && rpc_getrawtransaction_coins_ready(ctx)) {
         if (!rpc_require_chainstate_lookup_ready(ctx->main_state, result,
-                "getrawtransaction", "Chainstate lookup"))
+                "getrawtransaction", "Chainstate lookup")) {
+            transaction_free(&tx);
             return false;
+        }
         found = rpc_getrawtransaction_find_in_coin_block(ctx, &hash, &tx,
                                                          &hash_block);
     }
@@ -575,6 +578,10 @@ static bool rpc_sendrawtransaction(const struct json_value *params, bool help,
     if (rpc_params_invalid(&p)) { rpc_params_error(&p, result); return false; }
     if (wallet_private_broadcast_refuse_json("sendrawtransaction", result))
         return false;
+    if (ctx->connman && (!ctx->mempool || !ctx->coins_tip)) {
+        json_set_str(result, "Mempool or chainstate not ready for relay");
+        return false;
+    }
 
     struct transaction tx;
     transaction_init(&tx);
@@ -597,7 +604,7 @@ static bool rpc_sendrawtransaction(const struct json_value *params, bool help,
     transaction_compute_hash(&tx);
     struct uint256 hash = tx.hash;
 
-    if (ctx->mempool && tx_mempool_exists(ctx->mempool, &hash)) {
+    if (ctx->mempool && ctx->coins_tip && tx_mempool_exists(ctx->mempool, &hash)) {
         /* Already in mempool — re-relay to peers */
         if (ctx->connman)
             connman_relay_transaction(ctx->connman, &hash);
@@ -700,19 +707,21 @@ static bool rpc_createrawtransaction_parse_amount(
 {
     if (amt_v->type == JSON_REAL) {
         double d = json_get_real(amt_v);
-        if (d < 0 || d > 21000000.0)
-            return false;
-        *amount = (int64_t)(d * (double)ZATOSHI_PER_ZCL);
+        if (!isfinite(d) || d < 0 || d > 21000000.0)
+            return false; // raw-return-ok: caller reports Amount out of range
+        *amount = llround(d * (double)ZATOSHI_PER_ZCL);
     } else if (amt_v->type == JSON_INT) {
         int64_t v = json_get_int(amt_v);
         if (v < 0 || v > 21000000)
             return false;
         *amount = v * ZATOSHI_PER_ZCL;
+    } else {
+        return false;
     }
-    return true;
+    return MoneyRange(*amount);
 }
 
-static void rpc_createrawtransaction_set_output_script(const char *addr,
+static bool rpc_createrawtransaction_set_output_script(const char *addr,
                                                        struct tx_out *vout)
 {
     const struct chain_params *cp2 = chain_params_get();
@@ -722,9 +731,10 @@ static void rpc_createrawtransaction_set_output_script(const char *addr,
     const unsigned char *sc_pfx = chain_params_base58_prefix(
         cp2, B58_SCRIPT_ADDRESS, &sc_len);
     struct tx_destination dest;
-    if (decode_destination(addr, pk_pfx, pk_len, sc_pfx, sc_len, &dest)) {
-        script_for_destination(&vout->script_pub_key, &dest);
-    }
+    if (!decode_destination(addr, pk_pfx, pk_len, sc_pfx, sc_len, &dest))
+        return false; // raw-return-ok: caller reports Invalid destination address
+    script_for_destination(&vout->script_pub_key, &dest);
+    return vout->script_pub_key.size != 0;
 }
 
 static const char *rpc_createrawtransaction_parse_op_return(
@@ -744,34 +754,11 @@ static const char *rpc_createrawtransaction_parse_op_return(
     return NULL;
 }
 
-static bool rpc_createrawtransaction(const struct json_value *params, bool help,
-                                      struct json_value *result)
+/* The caller owns tx on every path, including partially built requests. */
+static bool rawtx_create_inputs(struct transaction *tx,
+                                const struct json_value *inputs,
+                                struct json_value *result)
 {
-    struct rawtx_context *ctx = rawtx_ctx();
-    RPC_HELP(help, result,
-        "createrawtransaction [{\"txid\":\"id\",\"vout\":n},...] "
-        "{\"address\":amount,...} ( \"op_return_hex\" )\n"
-        "Create a transaction spending the given inputs.\n"
-        "Arguments:\n"
-        "1. \"inputs\"  (array, required) JSON array of inputs\n"
-        "2. \"outputs\" (object, required) JSON object of outputs\n"
-        "3. \"op_return_hex\" (string, optional) exact standard-relay "
-        "OP_RETURN script");
-
-    const struct json_value *inputs = NULL;
-    const struct json_value *outputs = NULL;
-    const char *param_err = rpc_createrawtransaction_check_params(
-        params, &inputs, &outputs);
-    if (param_err) {
-        json_set_str(result, param_err);
-        return false;
-    }
-
-    struct transaction tx;
-    transaction_init(&tx);
-
-    rpc_createrawtransaction_set_tx_version(ctx, &tx);
-
     for (size_t i = 0; i < json_size(inputs); i++) {
         const struct json_value *inp = json_at(inputs, i);
         const struct json_value *txid_v = NULL;
@@ -782,22 +769,32 @@ static bool rpc_createrawtransaction(const struct json_value *params, bool help,
         struct tx_in vin;
         tx_in_init(&vin);
         if (!parse_hash_str(json_get_str(txid_v), &vin.prevout.hash)) {
-            transaction_free(&tx);
             json_set_str(result, "Invalid txid format in inputs");
-            LOG_FAIL("tx", "createrawtransaction: invalid txid at input %zu", i);
+            LOG_ERROR("tx", "createrawtransaction: invalid txid at input %zu", i);
+            return false;
         }
         vin.prevout.n = (uint32_t)json_get_int(vout_v);
 
         rpc_createrawtransaction_set_input_sequence(inp, &vin);
 
-        size_t new_count = tx.num_vin + 1;
-        struct tx_in *new_vin = zcl_realloc(tx.vin, new_count * sizeof(struct tx_in), "tx_vin");
-        if (!new_vin) { transaction_free(&tx); json_set_str(result, "Out of memory"); LOG_FAIL("tx", "createrawtransaction: realloc vin failed at input %zu", i); }
-        tx.vin = new_vin;
-        tx.vin[tx.num_vin] = vin;
-        tx.num_vin = new_count;
+        size_t new_count = tx->num_vin + 1;
+        struct tx_in *new_vin = zcl_realloc(tx->vin, new_count * sizeof(struct tx_in), "tx_vin");
+        if (!new_vin) {
+            json_set_str(result, "Out of memory");
+            LOG_ERROR("tx", "createrawtransaction: realloc vin failed at input %zu", i);
+            return false;
+        }
+        tx->vin = new_vin;
+        tx->vin[tx->num_vin] = vin;
+        tx->num_vin = new_count;
     }
+    return true;
+}
 
+static bool rawtx_create_outputs(struct transaction *tx,
+                                 const struct json_value *outputs,
+                                 struct json_value *result)
+{
     for (size_t i = 0; i < json_size(outputs); i++) {
         if (!outputs->keys || !outputs->keys[i]) continue;
         const char *addr = outputs->keys[i];
@@ -809,23 +806,34 @@ static bool rpc_createrawtransaction(const struct json_value *params, bool help,
         int64_t amount = 0;
         if (!rpc_createrawtransaction_parse_amount(amt_v, &amount)) {
             json_set_str(result, "Amount out of range");
-            transaction_free(&tx);
             return false;
         }
         vout.value = amount;
 
-        rpc_createrawtransaction_set_output_script(addr, &vout);
+        if (!rpc_createrawtransaction_set_output_script(addr, &vout)) {
+            json_set_str(result, "Invalid destination address");
+            return false;
+        }
 
-        size_t new_count = tx.num_vout + 1;
-        struct tx_out *new_vout = zcl_realloc(tx.vout,
+        size_t new_count = tx->num_vout + 1;
+        struct tx_out *new_vout = zcl_realloc(tx->vout,
                                           new_count * sizeof(struct tx_out), "tx_vout");
-        if (!new_vout) { transaction_free(&tx); json_set_str(result, "Out of memory"); LOG_FAIL("tx", "createrawtransaction: realloc vout failed at output %zu", i); }
-        tx.vout = new_vout;
-        tx.vout[tx.num_vout] = vout;
-        tx.num_vout = new_count;
+        if (!new_vout) {
+            json_set_str(result, "Out of memory");
+            LOG_ERROR("tx", "createrawtransaction: realloc vout failed at output %zu", i);
+            return false;
+        }
+        tx->vout = new_vout;
+        tx->vout[tx->num_vout] = vout;
+        tx->num_vout = new_count;
     }
+    return true;
+}
 
-    const struct json_value *op_return_v = json_at(params, 2);
+static bool rawtx_create_op_return(struct transaction *tx,
+                                   const struct json_value *op_return_v,
+                                   struct json_value *result)
+{
     if (op_return_v) {
         uint8_t script[MAX_OP_RETURN_RELAY];
         size_t script_len = 0;
@@ -833,34 +841,76 @@ static bool rpc_createrawtransaction(const struct json_value *params, bool help,
             op_return_v, script, &script_len);
         if (op_return_err) {
             json_set_str(result, op_return_err);
-            transaction_free(&tx);
             return false;
         }
         struct tx_out vout;
         tx_out_set_null(&vout);
         vout.value = 0;
         script_set(&vout.script_pub_key, script, script_len);
-        const size_t new_count = tx.num_vout + 1;
+        const size_t new_count = tx->num_vout + 1;
         struct tx_out *new_vout = zcl_realloc(
-            tx.vout, new_count * sizeof(struct tx_out), "tx_op_return_vout");
+            tx->vout, new_count * sizeof(struct tx_out), "tx_op_return_vout");
         if (!new_vout) {
-            transaction_free(&tx);
             json_set_str(result, "Out of memory");
-            LOG_FAIL("tx", "createrawtransaction: realloc OP_RETURN vout failed");
+            LOG_ERROR("tx", "createrawtransaction: realloc OP_RETURN vout failed");
+            return false;
         }
-        tx.vout = new_vout;
-        tx.vout[tx.num_vout] = vout;
-        tx.num_vout = new_count;
+        tx->vout = new_vout;
+        tx->vout[tx->num_vout] = vout;
+        tx->num_vout = new_count;
     }
+    return true;
+}
 
-    char *hex = zcl_malloc(2 * 1024 * 1024, "tx_hex_buf");
-    if (!hex) { transaction_free(&tx); json_set_str(result, "Out of memory"); LOG_FAIL("tx", "createrawtransaction: malloc failed for hex buffer"); }
-    size_t hex_len = encode_hex_tx(&tx, hex, 2 * 1024 * 1024);
+static bool rawtx_create_hex(const struct transaction *tx,
+                             struct json_value *result)
+{
+    const size_t cap = 2 * 1024 * 1024;
+    char *hex = zcl_malloc(cap, "tx_hex_buf");
+    if (!hex) {
+        json_set_str(result, "Out of memory");
+        LOG_ERROR("tx", "createrawtransaction: malloc failed for hex buffer");
+        return false;
+    }
+    size_t hex_len = encode_hex_tx(tx, hex, cap);
+    if (!hex_len || hex_len >= cap) {
+        free(hex);
+        json_set_str(result, "Transaction hex unavailable or over the response limit");
+        return false;
+    }
     hex[hex_len] = '\0';
     json_set_str(result, hex);
     free(hex);
-    transaction_free(&tx);
     return true;
+}
+
+static bool rpc_createrawtransaction(const struct json_value *params, bool help,
+                                      struct json_value *result)
+{
+    RPC_HELP(help, result,
+        "createrawtransaction [{\"txid\":\"id\",\"vout\":n},...] "
+        "{\"address\":amount,...} ( \"op_return_hex\" )\n"
+        "Create a transaction spending the given inputs.\n"
+        "Arguments:\n"
+        "1. \"inputs\"  (array, required) JSON array of inputs\n"
+        "2. \"outputs\" (object, required) JSON object of outputs\n"
+        "3. \"op_return_hex\" (string, optional) exact standard-relay "
+        "OP_RETURN script");
+    const struct json_value *inputs = NULL, *outputs = NULL;
+    const char *param_err = rpc_createrawtransaction_check_params(params, &inputs, &outputs);
+    if (param_err) {
+        json_set_str(result, param_err);
+        return false;
+    }
+    struct transaction tx;
+    transaction_init(&tx);
+    rpc_createrawtransaction_set_tx_version(rawtx_ctx(), &tx);
+    bool ok = rawtx_create_inputs(&tx, inputs, result) &&
+              rawtx_create_outputs(&tx, outputs, result) &&
+              rawtx_create_op_return(&tx, json_at(params, 2), result) &&
+              rawtx_create_hex(&tx, result);
+    transaction_free(&tx);
+    return ok;
 }
 
 

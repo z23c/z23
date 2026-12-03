@@ -7,6 +7,7 @@
 
 #include "controllers/transaction_controller_internal.h"
 #include "wallet/wallet.h"
+#include <math.h>
 
 struct rawtx_sign_overlay {
     struct privkey *keys;
@@ -75,6 +76,32 @@ struct rawtx_sign_prevout {
     bool valid;
 };
 
+static bool rawtx_sign_push(struct script *ss, const unsigned char *data,
+                            size_t size)
+{
+    if (ss->size > MAX_SCRIPT_SIZE || size > MAX_SCRIPT_SIZE) return false;
+    size_t prefix = size < OP_PUSHDATA1 ? 1 : (size <= 0xff ? 2 : 3);
+    size_t need = prefix + size;
+    if (need > MAX_SCRIPT_SIZE - ss->size) return false;
+    return script_push_data(ss, data, size);
+}
+
+static bool rawtx_sign_key_signature(
+    const struct basic_keystore *wallet_ks,
+    const struct rawtx_sign_overlay *overlay, const struct key_id *kid,
+    const struct uint256 *sighash, struct pubkey *pub,
+    unsigned char sig[SIGNATURE_SIZE + 1], size_t *siglen)
+{
+    struct privkey key = {0};
+    bool ok = rawtx_sign_get_key(wallet_ks, overlay, kid, &key);
+    if (ok) ok = privkey_get_pubkey(&key, pub);
+    if (ok) ok = privkey_sign(&key, sighash, sig, siglen);
+    memory_cleanse(&key, sizeof(key));
+    if (!ok || !*siglen || *siglen > SIGNATURE_SIZE) return false;
+    sig[(*siglen)++] = SIGHASH_ALL;
+    return true;
+}
+
 static int sign_one_input_add_multisig_sigs(
     struct script *ss, unsigned char solutions[20][65],
     const size_t *solution_sizes, int n_keys, int n_required,
@@ -86,43 +113,57 @@ static int sign_one_input_add_multisig_sigs(
         struct pubkey pk;
         pubkey_set(&pk, solutions[k + 1], solution_sizes[k + 1]);
         struct key_id kid = pubkey_get_id(&pk);
-        struct privkey skey;
-        if (!rawtx_sign_get_key(wallet_ks, overlay, &kid, &skey))
-            continue;
-
         unsigned char sig[SIGNATURE_SIZE + 1];
         size_t siglen = 0;
-        if (!privkey_sign(&skey, sighash, sig, &siglen)) {
-            memory_cleanse(skey.vch, 32);
-            continue;
+        if (!rawtx_sign_key_signature(wallet_ks, overlay, &kid, sighash,
+                                       &pk, sig, &siglen)) continue;
+        if (!rawtx_sign_push(ss, sig, siglen)) {
+            LOG_ERROR("tx", "sign_one_input: multisig signature exceeds script capacity");
+            return -1;
         }
-        memory_cleanse(skey.vch, 32);
-        sig[siglen++] = 0x01;
-
-        ss->data[ss->size++] = (unsigned char)siglen;
-        memcpy(&ss->data[ss->size], sig, siglen);
-        ss->size += siglen;
         sigs_added++;
     }
     return sigs_added;
 }
 
-static void sign_one_input_push_redeem_script(struct script *ss,
-                                              const struct script *redeem)
+static bool rawtx_sign_single_key(struct script *ss, enum txnouttype type,
+    const unsigned char *solution, size_t solution_size,
+    const struct uint256 *sighash, const struct basic_keystore *wallet_ks,
+    const struct rawtx_sign_overlay *overlay)
 {
-    size_t push_len = redeem->size;
-    if (push_len < 76) {
-        ss->data[ss->size++] = (unsigned char)push_len;
-    } else if (push_len <= 0xff) {
-        ss->data[ss->size++] = OP_PUSHDATA1;
-        ss->data[ss->size++] = (unsigned char)push_len;
+    struct key_id kid;
+    struct pubkey pk;
+    if (type == TX_PUBKEYHASH) {
+        memcpy(kid.id.data, solution, sizeof(kid.id.data));
     } else {
-        ss->data[ss->size++] = OP_PUSHDATA2;
-        ss->data[ss->size++] = (unsigned char)(push_len & 0xff);
-        ss->data[ss->size++] = (unsigned char)(push_len >> 8);
+        pubkey_set(&pk, solution, solution_size);
+        kid = pubkey_get_id(&pk);
     }
-    memcpy(&ss->data[ss->size], redeem->data, push_len);
-    ss->size += push_len;
+    unsigned char sig[SIGNATURE_SIZE + 1];
+    size_t siglen = 0;
+    if (!rawtx_sign_key_signature(wallet_ks, overlay, &kid, sighash,
+                                   &pk, sig, &siglen))
+        return false; // raw-return-ok: sign_one_input logs signing failure
+    if (!rawtx_sign_push(ss, sig, siglen)) return false;
+    return type != TX_PUBKEYHASH || rawtx_sign_push(ss, pk.vch, pk.size);
+}
+
+static bool rawtx_sign_script(struct script *ss, enum txnouttype type,
+    unsigned char solutions[20][65], const size_t *solution_sizes,
+    size_t num_solutions, const struct uint256 *sighash,
+    const struct basic_keystore *wallet_ks,
+    const struct rawtx_sign_overlay *overlay)
+{
+    if (type == TX_PUBKEYHASH || type == TX_PUBKEY)
+        return rawtx_sign_single_key(ss, type, solutions[0], solution_sizes[0],
+                                     sighash, wallet_ks, overlay);
+    if (type != TX_MULTISIG || num_solutions < 3) return false;
+    int n_required = solutions[0][0];
+    int n_keys = (int)num_solutions - 2;
+    if (n_required <= 0 || n_required > n_keys) return false;
+    if (!script_push_op(ss, OP_0)) return false;
+    return sign_one_input_add_multisig_sigs(ss, solutions, solution_sizes,
+        n_keys, n_required, sighash, wallet_ks, overlay) == n_required;
 }
 
 static bool sign_one_input(struct transaction *tx, unsigned int idx,
@@ -166,76 +207,19 @@ static bool sign_one_input(struct transaction *tx, unsigned int idx,
                         branch_id, &txdata, &sighash))
         LOG_FAIL("tx", "sign_one_input: signature_hash failed for input %u", idx);
 
-    struct script *ss = &tx->vin[idx].script_sig;
-    ss->size = 0;
-
-    if (type == TX_PUBKEYHASH) {
-        struct key_id kid;
-        memcpy(kid.id.data, solutions[0], 20);
-        struct privkey skey;
-        if (!rawtx_sign_get_key(wallet_ks, overlay, &kid, &skey))
-            LOG_FAIL("tx", "sign_one_input: private key not found for P2PKH input %u", idx);
-        struct pubkey spk;
-        privkey_get_pubkey(&skey, &spk);
-
-        unsigned char sig[SIGNATURE_SIZE + 1];
-        size_t siglen = 0;
-        if (!privkey_sign(&skey, &sighash, sig, &siglen)) {
-            memory_cleanse(skey.vch, 32);
-            LOG_FAIL("tx", "sign_one_input: privkey_sign failed for P2PKH input %u", idx);
-        }
-        memory_cleanse(skey.vch, 32);
-        sig[siglen++] = 0x01; /* SIGHASH_ALL */
-
-        ss->data[ss->size++] = (unsigned char)siglen;
-        memcpy(&ss->data[ss->size], sig, siglen);
-        ss->size += siglen;
-        ss->data[ss->size++] = (unsigned char)spk.size;
-        memcpy(&ss->data[ss->size], spk.vch, spk.size);
-        ss->size += spk.size;
-    } else if (type == TX_MULTISIG) {
-        /* script_solver returns the decoded small integer m, not OP_m.
-         * Subtracting the opcode base here made every threshold negative,
-         * emitted no signatures, and still reported the input complete. */
-        int n_required = solutions[0][0];
-        int n_keys = (int)num_solutions - 2;
-
-        ss->data[ss->size++] = OP_0; /* dummy for CHECKMULTISIG bug */
-
-        int sigs_added = sign_one_input_add_multisig_sigs(
-            ss, solutions, solution_sizes, n_keys, n_required, &sighash,
-            wallet_ks, overlay);
-
-        if (sigs_added < n_required)
-            LOG_FAIL("tx", "sign_one_input: multisig needs %d sigs but only got %d for input %u", n_required, sigs_added, idx);
-    } else if (type == TX_PUBKEY) {
-        struct pubkey pk;
-        pubkey_set(&pk, solutions[0], solution_sizes[0]);
-        struct key_id kid = pubkey_get_id(&pk);
-        struct privkey skey;
-        if (!rawtx_sign_get_key(wallet_ks, overlay, &kid, &skey))
-            LOG_FAIL("tx", "sign_one_input: private key not found for P2PK input %u", idx);
-
-        unsigned char sig[SIGNATURE_SIZE + 1];
-        size_t siglen = 0;
-        if (!privkey_sign(&skey, &sighash, sig, &siglen)) {
-            memory_cleanse(skey.vch, 32);
-            LOG_FAIL("tx", "sign_one_input: privkey_sign failed for P2PK input %u", idx);
-        }
-        memory_cleanse(skey.vch, 32);
-        sig[siglen++] = 0x01;
-
-        ss->data[ss->size++] = (unsigned char)siglen;
-        memcpy(&ss->data[ss->size], sig, siglen);
-        ss->size += siglen;
-    } else {
-        LOG_FAIL("tx", "sign_one_input: unsupported script type %d for input %u", (int)type, idx);
+    /* Keep the input's existing authorization until the whole replacement,
+     * including any P2SH redeem-script push, has succeeded. */
+    struct script signed_script = {0};
+    if (!rawtx_sign_script(&signed_script, type, solutions, solution_sizes,
+                           num_solutions, &sighash, wallet_ks, overlay)) {
+        LOG_ERROR("tx", "sign_one_input: signing failed for input %u", idx);
+        return false;
     }
-
-    if (is_p2sh) {
-        sign_one_input_push_redeem_script(ss, &redeem);
+    if (is_p2sh && !rawtx_sign_push(&signed_script, redeem.data, redeem.size)) {
+        LOG_ERROR("tx", "sign_one_input: redeem script exceeds input %u capacity", idx);
+        return false;
     }
-
+    tx->vin[idx].script_sig = signed_script;
     return true;
 }
 
@@ -257,29 +241,50 @@ static void rawtx_sign_decode_overlay_keys(struct rawtx_sign_overlay *overlay,
     }
 }
 
+static bool rawtx_sign_parse_script(const struct json_value *value,
+                                   struct script *script)
+{
+    if (!value || value->type != JSON_STR) return false;
+    const char *hex = json_get_str(value);
+    size_t len = strlen(hex);
+    if (len > 2 * MAX_SCRIPT_SIZE) return false;
+    if (len && !IsHex(hex)) return false;
+    script->size = len / 2;
+    return ParseHex(hex, script->data, script->size) == script->size;
+}
+
+static bool rawtx_sign_prevout_amount(const struct json_value *value,
+                                     int64_t *amount)
+{
+    *amount = 0;
+    if (!value) return true;
+    if (value->type == JSON_REAL && value->has_fixed8) {
+        *amount = value->fixed8;
+        return *amount >= 0 && *amount <= MAX_MONEY;
+    }
+    if (value->type != JSON_REAL && value->type != JSON_INT) return false;
+    double coins = json_get_real(value);
+    if (!isfinite(coins) || coins < 0 || coins > (double)MAX_MONEY / ZATOSHI_PER_ZCL)
+        return false; // raw-return-ok: RPC caller reports invalid prevtxs entry
+    double scaled = round(coins * ZATOSHI_PER_ZCL);
+    if (scaled > (double)MAX_MONEY) return false;
+    *amount = (int64_t)scaled;
+    return true;
+}
+
 static bool rawtx_sign_parse_prevout_entry(const struct json_value *po,
                                            struct rawtx_sign_prevout *slot)
 {
     const struct json_value *tid = json_get(po, "txid");
     const struct json_value *vn = json_get(po, "vout");
     const struct json_value *spk = json_get(po, "scriptPubKey");
-    if (!tid || !vn || !spk) return false;
-
-    parse_hash_str(json_get_str(tid), &slot->txid);
-    slot->vout = (uint32_t)json_get_int(vn);
-
-    const char *spk_hex = json_get_str(spk);
-    if (!spk_hex) return false;
-    size_t spk_len = strlen(spk_hex) / 2;
-    if (spk_len > MAX_SCRIPT_SIZE) spk_len = MAX_SCRIPT_SIZE;
-    unsigned char spk_bytes[MAX_SCRIPT_SIZE];
-    ParseHex(spk_hex, spk_bytes, spk_len);
-    slot->script_pub_key.size = spk_len;
-    memcpy(slot->script_pub_key.data, spk_bytes, spk_len);
-
-    const struct json_value *amt = json_get(po, "amount");
-    slot->amount = amt ?
-        (int64_t)(json_get_real(amt) * (double)ZATOSHI_PER_ZCL + 0.5) : 0;
+    if (!parse_hash_str(json_get_str(tid), &slot->txid)) return false;
+    if (!vn || vn->type != JSON_INT || vn->val.i < 0 || vn->val.i > UINT32_MAX)
+        return false;
+    slot->vout = (uint32_t)vn->val.i;
+    if (!rawtx_sign_parse_script(spk, &slot->script_pub_key)) return false;
+    if (!rawtx_sign_prevout_amount(json_get(po, "amount"), &slot->amount))
+        return false; // raw-return-ok: RPC caller reports invalid prevtxs entry
     slot->valid = true;
     return true;
 }
@@ -299,12 +304,7 @@ static bool rawtx_sign_add_redeem_script(struct rawtx_sign_overlay *overlay,
                                          const struct json_value *rs)
 {
     struct script redeem = {0};
-    const char *rs_hex = json_get_str(rs);
-    if (!rs_hex) return false;
-    size_t rs_len = strlen(rs_hex) / 2;
-    if (rs_len > MAX_SCRIPT_SIZE) rs_len = MAX_SCRIPT_SIZE;
-    ParseHex(rs_hex, redeem.data, rs_len);
-    redeem.size = rs_len;
+    if (!rawtx_sign_parse_script(rs, &redeem)) return false;
     overlay->scripts[overlay->num_scripts++] = redeem;
     return true;
 }
@@ -374,31 +374,18 @@ static bool rawtx_sign_collect_prevouts(const struct json_value *params,
                                         struct rawtx_sign_prevout *prevouts,
                                         size_t *num_prevouts)
 {
-    if (json_size(params) >= 2) {
-        const struct json_value *prev_arr = json_at(params, 1);
-        if (prev_arr && prev_arr->type == JSON_ARR) {
-            for (size_t i = 0; i < json_size(prev_arr) && *num_prevouts < 256; i++) {
-                const struct json_value *po = json_at(prev_arr, i);
-                if (!po || po->type != JSON_OBJ) continue;
-
-                if (!rawtx_sign_parse_prevout_entry(po,
-                                                    &prevouts[*num_prevouts]))
-                    continue;
-
-                /* Keep caller-supplied redeem scripts request-local too. */
-                const struct json_value *rs = json_get(po, "redeemScript");
-                if (rs && rs->type == JSON_STR) {
-                    if (!overlay->scripts) {
-                        if (!rawtx_sign_alloc_script_overlay(overlay,
-                                                             prev_arr))
-                            return false;
-                    }
-                    if (!rawtx_sign_add_redeem_script(overlay, rs)) continue;
-                }
-
-                (*num_prevouts)++;
-            }
-        }
+    const struct json_value *prev_arr = json_at(params, 1);
+    if (!prev_arr || prev_arr->type == JSON_NULL) return true;
+    if (prev_arr->type != JSON_ARR || json_size(prev_arr) > 256) return false;
+    if (!rawtx_sign_alloc_script_overlay(overlay, prev_arr)) return false;
+    for (size_t i = 0; i < json_size(prev_arr); i++) {
+        const struct json_value *po = json_at(prev_arr, i);
+        if (!po || po->type != JSON_OBJ) return false;
+        if (!rawtx_sign_parse_prevout_entry(po, &prevouts[*num_prevouts]))
+            return false; // raw-return-ok: RPC caller reports invalid prevtxs entry
+        const struct json_value *rs = json_get(po, "redeemScript");
+        if (rs && !rawtx_sign_add_redeem_script(overlay, rs)) return false;
+        (*num_prevouts)++;
     }
     return true;
 }
@@ -411,16 +398,79 @@ static uint32_t rawtx_sign_current_branch_id(const struct rawtx_context *ctx)
         tip_height + 1, &chain_params_get()->consensus);
 }
 
-static void rawtx_sign_push_hex_result(struct transaction *tx,
+static bool rawtx_sign_push_hex_result(struct transaction *tx,
                                        struct json_value *result)
 {
     char *hex = zcl_malloc(2 * 1024 * 1024, "tx_hex_buf");
-    if (hex) {
-        size_t hex_len = encode_hex_tx(tx, hex, 2 * 1024 * 1024);
-        hex[hex_len] = '\0';
-        json_push_kv_str(result, "hex", hex);
-        free(hex);
+    if (!hex) {
+        json_set_str(result, "Out of memory encoding signed transaction");
+        return false;
     }
+    size_t hex_len = encode_hex_tx(tx, hex, 2 * 1024 * 1024);
+    if (!hex_len || hex_len >= 2 * 1024 * 1024) {
+        free(hex);
+        json_set_str(result, "Signed transaction hex exceeds encoding capacity");
+        return false;
+    }
+    hex[hex_len] = '\0';
+    bool ok = json_push_kv_str(result, "hex", hex);
+    free(hex);
+    if (!ok) json_set_str(result, "Out of memory encoding signed transaction");
+    return ok;
+}
+
+static struct basic_keystore *rawtx_sign_wallet_keys(struct rawtx_context *ctx)
+{
+    struct wallet *wallet = wallet_rpc_wallet();
+    if (wallet && ctx->keystore == &wallet->keystore &&
+        wallet_readiness_get(wallet).state == WALLET_READINESS_READY)
+        return ctx->keystore;
+    return NULL;
+}
+
+static void rawtx_sign_note_error(struct json_value *errors, unsigned int i,
+                                  const char *message)
+{
+    struct json_value err = {0};
+    json_set_object(&err);
+    json_push_kv_int(&err, "vout", (int64_t)i);
+    json_push_kv_str(&err, "error", message);
+    json_push_back(errors, &err);
+    json_free(&err);
+}
+
+static bool rawtx_sign_inputs(struct transaction *tx, struct rawtx_context *ctx,
+    struct rawtx_sign_overlay *overlay, struct rawtx_sign_prevout *prevouts,
+    size_t num_prevouts, struct json_value *errors, struct json_value *result,
+    bool *all_complete)
+{
+    uint32_t branch_id = rawtx_sign_current_branch_id(ctx);
+    struct basic_keystore *wallet_keys = rawtx_sign_wallet_keys(ctx);
+    for (unsigned int i = 0; i < tx->num_vin; i++) {
+        int64_t prev_amount = 0;
+        const struct script *prev_script = rawtx_sign_find_known_prevout(
+            prevouts, num_prevouts, &tx->vin[i], &prev_amount);
+        /* The coins database is authoritative; the SQLite UTXO projection
+         * must never decide which script or amount is signed. */
+        if (!prev_script && ctx->coins_tip) {
+            if (!rpc_require_chainstate_lookup_ready(ctx->main_state, result,
+                    "signrawtransaction", "Chainstate lookup"))
+                return false; // raw-return-ok: guard writes the explanatory RPC error
+            rawtx_sign_load_coins_prevout(ctx->coins_tip, prevouts,
+                &num_prevouts, &tx->vin[i], &prev_script, &prev_amount);
+        }
+        const char *error = NULL;
+        if (!prev_script)
+            error = "Input not found or already spent";
+        else if (!sign_one_input(tx, i, prev_script, prev_amount,
+                                  branch_id, wallet_keys, overlay))
+            error = "Unable to sign input";
+        if (error) {
+            rawtx_sign_note_error(errors, i, error);
+            *all_complete = false;
+        }
+    }
+    return true;
 }
 
 bool rpc_signrawtransaction(const struct json_value *params, bool help,
@@ -458,9 +508,11 @@ bool rpc_signrawtransaction(const struct json_value *params, bool help,
     struct rawtx_sign_overlay overlay = {0};
 
     if (!rawtx_sign_load_key_overlay(&overlay, params)) {
+        rawtx_sign_overlay_free(&overlay);
         transaction_free(&tx);
         json_set_str(result, "Out of memory");
-        LOG_FAIL("tx", "signrawtransaction: key overlay allocation failed");
+        LOG_ERROR("tx", "signrawtransaction: key overlay allocation failed");
+        return false;
     }
 
     /* Collect prevout scriptPubKeys and amounts from param 2 */
@@ -471,80 +523,29 @@ bool rpc_signrawtransaction(const struct json_value *params, bool help,
                                      &num_prevouts)) {
         rawtx_sign_overlay_free(&overlay);
         transaction_free(&tx);
-        json_set_str(result, "Out of memory");
-        LOG_FAIL("tx", "signrawtransaction: script overlay allocation failed");
+        json_set_str(result, "Invalid prevtxs entry or script overlay allocation failed");
+        LOG_ERROR("tx", "signrawtransaction: previous output collection failed");
+        return false;
     }
-
-    uint32_t branch_id = rawtx_sign_current_branch_id(ctx);
 
     bool all_complete = true;
     struct json_value errors = {0};
     json_set_array(&errors);
 
-    struct basic_keystore *wallet_keys = NULL;
-    struct wallet *wallet = wallet_rpc_wallet();
-    if (wallet && ctx->keystore == &wallet->keystore &&
-        wallet_readiness_get(wallet).state == WALLET_READINESS_READY)
-        wallet_keys = ctx->keystore;
-    for (unsigned int i = 0; i < tx.num_vin; i++) {
-        const struct script *prev_script = NULL;
-        int64_t prev_amount = 0;
-
-        /* Find scriptPubKey for this input */
-        prev_script = rawtx_sign_find_known_prevout(prevouts, num_prevouts,
-                                                    &tx.vin[i], &prev_amount);
-
-        /* The coins database is the authority for the script and amount a
-         * signature commits to. The SQLite utxos table is a projection of it
-         * and is not consulted here: a row that disagrees with the coin, or
-         * outlives it, must not decide what is signed. */
-        if (!prev_script && ctx->coins_tip) {
-            if (!rpc_require_chainstate_lookup_ready(ctx->main_state, result,
-                    "signrawtransaction", "Chainstate lookup")) {
-                json_free(&errors);
-                rawtx_sign_overlay_free(&overlay);
-                transaction_free(&tx);
-                return false;
-            }
-            rawtx_sign_load_coins_prevout(ctx->coins_tip, prevouts,
-                                          &num_prevouts, &tx.vin[i],
-                                          &prev_script, &prev_amount);
-        }
-
-        if (!prev_script) {
-            struct json_value err = {0};
-            json_set_object(&err);
-            json_push_kv_int(&err, "vout", (int64_t)i);
-            json_push_kv_str(&err, "error", "Input not found or already spent");
-            json_push_back(&errors, &err);
-            json_free(&err);
-            all_complete = false;
-            continue;
-        }
-
-
-        if (!sign_one_input(&tx, i, prev_script, prev_amount,
-                            branch_id, wallet_keys, &overlay)) {
-            struct json_value err = {0};
-            json_set_object(&err);
-            json_push_kv_int(&err, "vout", (int64_t)i);
-            json_push_kv_str(&err, "error", "Unable to sign input");
-            json_push_back(&errors, &err);
-            json_free(&err);
-            all_complete = false;
-        }
+    bool ok = rawtx_sign_inputs(&tx, ctx, &overlay, prevouts, num_prevouts,
+                                &errors, result, &all_complete);
+    if (ok) {
+        transaction_compute_hash(&tx);
+        json_set_object(result);
+        ok = rawtx_sign_push_hex_result(&tx, result);
     }
-
-    transaction_compute_hash(&tx);
-
-    json_set_object(result);
-    rawtx_sign_push_hex_result(&tx, result);
-    json_push_kv_bool(result, "complete", all_complete);
-    if (!all_complete)
-        json_push_kv(result, "errors", &errors);
+    if (ok) {
+        json_push_kv_bool(result, "complete", all_complete);
+        if (!all_complete) json_push_kv(result, "errors", &errors);
+    }
 
     json_free(&errors);
     rawtx_sign_overlay_free(&overlay);
     transaction_free(&tx);
-    return true;
+    return ok;
 }
