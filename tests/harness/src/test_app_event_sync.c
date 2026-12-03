@@ -34,6 +34,7 @@
 
 #include "appsync/app_event_sync.h"
 #include "base/safe_alloc.h"
+#include "base/serialize_le.h"
 #include "chain/chainparams.h"
 #include "keys/key.h"
 #include "models/app_event.h"
@@ -868,6 +869,114 @@ static int test_app_sync_argument_report(void)
     return failures;
 }
 
+static int test_app_sync_bad_framing(void)
+{
+    int failures = 0;
+    TEST("app sync: corrupt framing latches and cannot be skipped") {
+        uint8_t bytes[8] = {0};
+        struct zcl_app_sync_reader r;
+        struct zcl_app_event_scope_v1 scope = sync_test_scope("social.events.v1");
+        struct zcl_app_signed_event_v1 out;
+        const size_t lengths[] = {4, 3, 8, 8};
+        const uint32_t frames[] = {0, 1, 5, UINT32_MAX};
+        for (size_t i = 0; i < 4; i++) {
+            enum zcl_app_sync_status expected = i == 3
+                ? ZCL_APP_SYNC_ROW_TOO_LARGE : ZCL_APP_SYNC_MALFORMED;
+            zcl_write_u32_be(bytes, frames[i]);
+            zcl_app_sync_reader_init(&r, bytes, lengths[i]);
+            ASSERT_EQ(r.failed, ZCL_APP_SYNC_OK);
+            ASSERT_EQ(zcl_app_sync_reader_next(&r, &scope, &out, NULL, 0), expected);
+            ASSERT(!zcl_app_sync_reader_more(&r));
+            ASSERT_EQ(zcl_app_sync_reader_skip(&r), expected);
+            ASSERT_EQ(r.failed, expected);
+            ASSERT_EQ(r.offset, 0u);
+            ASSERT_EQ(r.rows, 0u);
+        }
+        ASSERT_EQ(zcl_app_sync_reader_skip(NULL), ZCL_APP_SYNC_ARGUMENT);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
+static int test_app_sync_reader_recovery(void)
+{
+    int failures = 0;
+    struct sync_test_signer signer = {0};
+    TEST("app sync: scope, signature and buffer refusals latch until explicit skip") {
+        struct zcl_app_event_scope_v1 scope = sync_test_scope("social.events.v1");
+        ASSERT(sync_test_signer_open(&signer, &scope, 6));
+        const uint8_t data[] = "payload";
+        struct zcl_app_signed_event_v1 event, out, zero = {0};
+        ASSERT(sync_test_sign(&signer, 1, NULL, data, sizeof(data), &event));
+        uint8_t answer[1024], payload[32];
+        struct zcl_app_sync_writer w;
+        zcl_app_sync_writer_init(&w, answer, sizeof(answer));
+        ASSERT_EQ(zcl_app_sync_writer_append(&w, &event), ZCL_APP_SYNC_OK);
+        size_t first_end = w.len;
+        ASSERT_EQ(zcl_app_sync_writer_append(&w, &event), ZCL_APP_SYNC_OK);
+        const enum zcl_app_sync_status expected[] = {
+            ZCL_APP_SYNC_SCOPE, ZCL_APP_SYNC_SIG_INVALID, ZCL_APP_SYNC_ROW_TOO_LARGE
+        };
+        for (size_t i = 0; i < 3; i++) {
+            struct zcl_app_event_scope_v1 ask = scope;
+            if (i == 0) ask.topic[0] = 'x';
+            if (i == 1) answer[first_end - 1] ^= 1;
+            struct zcl_app_sync_reader r;
+            zcl_app_sync_reader_init(&r, answer, w.len);
+            ASSERT_EQ(zcl_app_sync_reader_skip(&r), ZCL_APP_SYNC_ARGUMENT);
+            ASSERT_EQ(zcl_app_sync_reader_next(&r, &ask, &out, payload,
+                                               i == 2 ? 1 : sizeof(payload)), expected[i]);
+            ASSERT(memcmp(&out, &zero, sizeof(out)) == 0);
+            ASSERT(!zcl_app_sync_reader_more(&r));
+            if (i == 1) answer[first_end - 1] ^= 1;
+            /* Even with repaired bytes, scope and capacity, the failure stays. */
+            ASSERT_EQ(zcl_app_sync_reader_next(&r, &scope, &out, payload,
+                                               sizeof(payload)), expected[i]);
+            ASSERT_EQ(r.offset, 0u);
+            ASSERT_EQ(r.rows, 0u);
+            ASSERT_EQ(zcl_app_sync_reader_skip(&r), ZCL_APP_SYNC_OK);
+            ASSERT_EQ(r.offset, first_end);
+            ASSERT_EQ(r.rows, 1u);
+            ASSERT(zcl_app_sync_reader_more(&r));
+            ASSERT_EQ(zcl_app_sync_reader_next(&r, &scope, &out, payload,
+                                               sizeof(payload)), ZCL_APP_SYNC_OK);
+            ASSERT(memcmp(out.event_id, event.event_id, 32) == 0);
+            ASSERT_EQ(r.rows, 2u);
+            ASSERT_EQ(r.offset, w.len);
+            ASSERT(!zcl_app_sync_reader_more(&r));
+        }
+        PASS();
+    } _test_next:;
+    sync_test_signer_close(&signer);
+    return failures;
+}
+
+static int test_app_sync_payload_framing(void)
+{
+    int failures = 0;
+    struct sync_test_signer signer = {0};
+    TEST("app sync: invalid payload length remains malformed") {
+        struct zcl_app_event_scope_v1 scope = sync_test_scope("social.events.v1");
+        ASSERT(sync_test_signer_open(&signer, &scope, 7));
+        struct zcl_app_signed_event_v1 event, out;
+        ASSERT(sync_test_sign(&signer, 1, NULL, NULL, 0, &event));
+        uint8_t answer[1024], payload[8];
+        struct zcl_app_sync_writer w;
+        zcl_app_sync_writer_init(&w, answer, sizeof(answer));
+        ASSERT_EQ(zcl_app_sync_writer_append(&w, &event), ZCL_APP_SYNC_OK);
+        /* Empty payload: its u32 length precedes u16 sig length and signature. */
+        zcl_write_u32_le(answer + w.len - event.signature_len - 6,
+                         ZCL_APP_EVENT_PAYLOAD_MAX + 1u);
+        struct zcl_app_sync_reader r;
+        zcl_app_sync_reader_init(&r, answer, w.len);
+        ASSERT_EQ(zcl_app_sync_reader_next(&r, &scope, &out, payload, sizeof(payload)),
+                  ZCL_APP_SYNC_MALFORMED);
+        PASS();
+    } _test_next:;
+    sync_test_signer_close(&signer);
+    return failures;
+}
+
 int test_app_event_sync(void)
 {
     int failures = 0;
@@ -881,5 +990,8 @@ int test_app_event_sync(void)
     failures += test_app_sync_store_availability();
     failures += test_app_sync_no_peer();
     failures += test_app_sync_argument_report();
+    failures += test_app_sync_bad_framing();
+    failures += test_app_sync_reader_recovery();
+    failures += test_app_sync_payload_framing();
     return failures;
 }

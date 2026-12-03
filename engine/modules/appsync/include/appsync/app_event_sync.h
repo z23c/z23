@@ -224,12 +224,13 @@ struct zcl_app_sync_reader {
     size_t len;
     size_t offset;
     size_t rows;
+    enum zcl_app_sync_status failed;
 };
 
 void zcl_app_sync_reader_init(struct zcl_app_sync_reader *r,
                               const uint8_t *in, size_t len);
 
-/* True when there is another row to read. False at exactly the end; a
+/* True when there is another row to read and no latched refusal. False at the end; a
  * partial row left over is reported by the next _next() call as
  * ZCL_APP_SYNC_MALFORMED rather than being mistaken for the end. */
 bool zcl_app_sync_reader_more(const struct zcl_app_sync_reader *r);
@@ -247,12 +248,16 @@ bool zcl_app_sync_reader_more(const struct zcl_app_sync_reader *r);
  * zcl_app_signed_event_v1_verify() then checks the identity, the event id,
  * the byte budget and the signature.
  *
- * A refusal leaves `*out` zeroed. The caller stops on it and stores
- * nothing further: rows after a bad row are not evidence of anything. */
+ * A refusal leaves `*out` zeroed and latches until reinitialization or an
+ * explicit skip. Repeated calls return that refusal without verifying again. */
 enum zcl_app_sync_status zcl_app_sync_reader_next(
     struct zcl_app_sync_reader *r,
     const struct zcl_app_event_scope_v1 *scope,
     struct zcl_app_signed_event_v1 *out, uint8_t *payload,
     size_t payload_capacity);
+
+/* Explicitly discard one refused row with complete, bounded framing. Never
+ * accepts its contents. Invalid framing leaves the refusal and position intact. */
+enum zcl_app_sync_status zcl_app_sync_reader_skip(struct zcl_app_sync_reader *r);
 
 #endif /* ZCL_APPSYNC_APP_EVENT_SYNC_H */

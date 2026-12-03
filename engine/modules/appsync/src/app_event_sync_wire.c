@@ -12,6 +12,13 @@
 
 #include <string.h>
 
+_Static_assert(sizeof(((struct zcl_app_sync_pull *)0)->app_id) == ZCL_APP_ID_MAX + 1,
+               "pull app_id must include its terminator");
+_Static_assert(sizeof(((struct zcl_app_sync_pull *)0)->topic) == ZCL_APP_TOPIC_MAX + 1,
+               "pull topic must include its terminator");
+_Static_assert(ZCL_APP_ID_MAX <= 255 && ZCL_APP_TOPIC_MAX <= 255,
+               "pull token lengths must fit one byte");
+
 /* ── a bounded cursor over the bytes somebody else sent ──────────────── */
 
 /* Every read goes through this. `bad` latches on the first read that would
@@ -237,11 +244,12 @@ void zcl_app_sync_reader_init(struct zcl_app_sync_reader *r,
     r->len = in ? len : 0;
     r->offset = 0;
     r->rows = 0;
+    r->failed = ZCL_APP_SYNC_OK;
 }
 
 bool zcl_app_sync_reader_more(const struct zcl_app_sync_reader *r)
 {
-    return r && r->in && r->offset < r->len;
+    return r && r->in && r->failed == ZCL_APP_SYNC_OK && r->offset < r->len;
 }
 
 /* The fields that come before the payload: everything of fixed width, plus
@@ -273,24 +281,25 @@ static bool sync_decode_head(struct sync_cursor *c,
 /* The payload and the signature that follow it. The payload is copied into
  * the caller's buffer and borrowed by `out`, which is the same ownership
  * rule the model's read path uses. */
-static bool sync_decode_tail(struct sync_cursor *c,
+static enum zcl_app_sync_status sync_decode_tail(struct sync_cursor *c,
                              struct zcl_app_signed_event_v1 *out,
                              uint8_t *payload, size_t payload_capacity)
 {
     uint32_t payload_len = sync_take_u32_le(c);
-    if (c->bad || payload_len > ZCL_APP_EVENT_PAYLOAD_MAX ||
-        payload_len > payload_capacity)
-        return false;
+    if (c->bad || payload_len > ZCL_APP_EVENT_PAYLOAD_MAX)
+        return ZCL_APP_SYNC_MALFORMED;
+    if (payload_len > payload_capacity)
+        return ZCL_APP_SYNC_ROW_TOO_LARGE;
     if (payload_len > 0)
         sync_take_bytes(c, payload, payload_len);
     out->payload.data = payload_len > 0 ? payload : NULL;
     out->payload.len = payload_len;
     uint16_t sig_len = sync_take_u16_le(c);
     if (c->bad || sig_len == 0 || sig_len > ZCL_APP_EVENT_SIGNATURE_MAX)
-        return false;
+        return ZCL_APP_SYNC_MALFORMED;
     sync_take_bytes(c, out->signature, sig_len);
     out->signature_len = sig_len;
-    return !c->bad;
+    return c->bad ? ZCL_APP_SYNC_MALFORMED : ZCL_APP_SYNC_OK;
 }
 
 /* One canonical signed frame back into its fields. Shape only: no signature
@@ -304,11 +313,12 @@ static enum zcl_app_sync_status sync_decode_frame(
     struct sync_cursor c = { .in = in, .len = len, .at = 0, .bad = false };
     memset(out, 0, sizeof(*out));
     out->struct_size = sizeof(*out);
-    if (!sync_decode_head(&c, out) ||
-        !sync_decode_tail(&c, out, payload, payload_capacity) ||
-        c.at != len)
+    if (!sync_decode_head(&c, out))
         return ZCL_APP_SYNC_MALFORMED;
-    return ZCL_APP_SYNC_OK;
+    enum zcl_app_sync_status st = sync_decode_tail(&c, out, payload, payload_capacity);
+    if (st != ZCL_APP_SYNC_OK)
+        return st;
+    return c.at == len ? ZCL_APP_SYNC_OK : ZCL_APP_SYNC_MALFORMED;
 }
 
 /* Is this row in the topic that was asked for? Asked BEFORE any crypto so a
@@ -328,15 +338,31 @@ static bool sync_row_in_scope(const struct zcl_app_signed_event_v1 *event,
 static enum zcl_app_sync_status sync_row_bounds(
     const struct zcl_app_sync_reader *r, uint32_t *frame_len)
 {
-    if (r->len - r->offset < ZCL_APP_SYNC_ROW_HEAD_BYTES)
+    if (r->offset > r->len || r->len - r->offset < ZCL_APP_SYNC_ROW_HEAD_BYTES)
         return ZCL_APP_SYNC_MALFORMED;
     *frame_len = zcl_read_u32_be(r->in + r->offset);
-    if (*frame_len == 0 || *frame_len > ZCL_APP_SYNC_EVENT_MAX_BYTES)
+    if (*frame_len == 0)
+        return ZCL_APP_SYNC_MALFORMED;
+    if (*frame_len > ZCL_APP_SYNC_EVENT_MAX_BYTES)
         return ZCL_APP_SYNC_ROW_TOO_LARGE;
     if ((size_t)*frame_len > r->len - r->offset - ZCL_APP_SYNC_ROW_HEAD_BYTES)
         return ZCL_APP_SYNC_MALFORMED;
     if (r->rows >= ZCL_APP_SYNC_BATCH_MAX)
         return ZCL_APP_SYNC_BATCH_FULL;
+    return ZCL_APP_SYNC_OK;
+}
+
+enum zcl_app_sync_status zcl_app_sync_reader_skip(struct zcl_app_sync_reader *r)
+{
+    if (!r || !r->in || r->failed == ZCL_APP_SYNC_OK)
+        return ZCL_APP_SYNC_ARGUMENT;
+    uint32_t frame_len = 0;
+    enum zcl_app_sync_status st = sync_row_bounds(r, &frame_len);
+    if (st != ZCL_APP_SYNC_OK)
+        return st;
+    r->offset += ZCL_APP_SYNC_ROW_HEAD_BYTES + frame_len;
+    r->rows++;
+    r->failed = ZCL_APP_SYNC_OK;
     return ZCL_APP_SYNC_OK;
 }
 
@@ -366,10 +392,14 @@ enum zcl_app_sync_status zcl_app_sync_reader_next(
     if (!r || !r->in || !scope || !out || (!payload && payload_capacity > 0))
         return ZCL_APP_SYNC_ARGUMENT;
     memset(out, 0, sizeof(*out));
+    if (r->failed != ZCL_APP_SYNC_OK)
+        return r->failed;
     uint32_t frame_len = 0;
     enum zcl_app_sync_status st = sync_row_bounds(r, &frame_len);
-    if (st != ZCL_APP_SYNC_OK)
+    if (st != ZCL_APP_SYNC_OK) {
+        r->failed = st;
         return st;
+    }
 
     const uint8_t *frame = r->in + r->offset + ZCL_APP_SYNC_ROW_HEAD_BYTES;
     st = sync_decode_frame(frame, frame_len, out, payload, payload_capacity);
@@ -377,6 +407,7 @@ enum zcl_app_sync_status zcl_app_sync_reader_next(
         st = sync_row_admit(out, scope);
     if (st != ZCL_APP_SYNC_OK) {
         memset(out, 0, sizeof(*out));
+        r->failed = st;
         return st;
     }
     r->offset += ZCL_APP_SYNC_ROW_HEAD_BYTES + frame_len;

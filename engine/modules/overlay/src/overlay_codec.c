@@ -142,9 +142,10 @@ bool overlay_try_read_fixed(struct overlay_reader *r, uint8_t *dst, size_t n)
     const uint8_t *save = r->p;
     const uint8_t *data = NULL;
     size_t len = 0;
-    if (!overlay_read_field(r, &data, &len) || len != n) {
+    if (!overlay_read_field(r, &data, &len))
+        return false;
+    if (len != n) {
         r->p = save;
-        r->ok = true;               /* not a parse error — see the header */
         return false;
     }
     if (n) {

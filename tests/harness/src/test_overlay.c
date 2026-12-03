@@ -375,18 +375,21 @@ static bool ingest_dispatches_matched_apply_skips_others(
 
     uint8_t dummy_db;                       /* non-NULL ndb for the seam */
     struct node_db *ndb = (struct node_db *)&dummy_db;
+    const struct transaction *tx = (const struct transaction *)&dummy_db;
 
     uint8_t buf[32];
     size_t n = zfix_build(buf, sizeof buf, 42, (const uint8_t *)"hi", 2);
-    bool applied = overlay_ingest(reg, ndb, NULL, buf, n, 100);
+    bool applied = overlay_ingest(reg, ndb, tx, buf, n, 100);
 
     /* An unregistered lokad ("ZNAM") does not dispatch. */
     uint8_t other[] = {0x6a, 0x04, 'Z','N','A','M', 0x01, 0x00};
-    bool skipped = !overlay_ingest(reg, ndb, NULL, other, sizeof other, 1);
+    bool skipped = !overlay_ingest(reg, ndb, tx, other, sizeof other, 1);
 
     /* A malformed (truncated) script does not dispatch. */
     uint8_t junk[] = {0x6a, 0x04, 'Z'};
-    bool junk_ok = !overlay_ingest(reg, ndb, NULL, junk, sizeof junk, 1);
+    bool junk_ok = !overlay_ingest(reg, ndb, tx, junk, sizeof junk, 1);
+
+    if (overlay_ingest(reg, ndb, NULL, buf, n, 100)) return false;
 
     return applied && sink->applied == 1 && sink->last.kind == 42 &&
            sink->last.payload_len == 2 &&
@@ -456,6 +459,38 @@ static int test_fixture_roundtrip(void)
     return f;
 }
 
+static int test_optional_push_failure(void)
+{
+    int failures = 0;
+    /* Direct push, PUSHDATA1/2/4, including truncated length prefixes. */
+    const uint8_t scripts[][7] = {
+        {0x6a, 5, 'a'}, {0x6a, 0x4c}, {0x6a, 0x4c, 5, 'a'},
+        {0x6a, 0x4d, 5}, {0x6a, 0x4d, 5, 0, 'a'},
+        {0x6a, 0x4e, 5, 0}, {0x6a, 0x4e, 5, 0, 0, 0, 'a'}
+    };
+    const size_t lengths[] = {3, 2, 4, 3, 5, 4, 7};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        struct overlay_reader r;
+        uint8_t dst[8] = {0};
+        overlay_reader_open(&r, scripts[i], lengths[i]);
+        if (overlay_try_read_fixed(&r, dst, sizeof(dst)) || r.ok ||
+            overlay_try_read_fixed(&r, dst, sizeof(dst)) ||
+            overlay_reader_finish(&r))
+            failures++;
+    }
+    struct overlay_reader r;
+    uint8_t script[] = {0x6a, 1, 42}, dst[8];
+    overlay_reader_open(&r, script, sizeof(script));
+    const uint8_t *save = r.p;
+    if (overlay_try_read_fixed(&r, dst, sizeof(dst)) || !r.ok || r.p != save)
+        failures++;
+    if (!overlay_expect_u8(&r, 42) || !overlay_reader_finish(&r))
+        failures++;
+    printf("overlay optional push: truncation latches, mismatch rewinds: %s\n",
+           failures ? "FAIL" : "OK");
+    return failures;
+}
+
 int test_overlay(void)
 {
     int failures = 0;
@@ -464,6 +499,7 @@ int test_overlay(void)
     failures += test_registry();
     failures += registry_lookup_identity();
     failures += test_fixture_roundtrip();
+    failures += test_optional_push_failure();
     printf("\n%d overlay SDK test(s) failed\n", failures);
     return failures;
 }

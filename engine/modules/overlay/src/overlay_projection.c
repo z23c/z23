@@ -96,7 +96,7 @@ bool overlay_ingest(const struct overlay_registry *reg, struct node_db *ndb,
                     const struct transaction *tx, const uint8_t *script,
                     size_t script_len, int height)
 {
-    if (!reg || !ndb || !script) return false;
+    if (!reg || !ndb || !tx || !script) return false;
 
     char tag[OVERLAY_LOKAD_LEN];
     if (!overlay_peek_lokad(script, script_len, tag))
