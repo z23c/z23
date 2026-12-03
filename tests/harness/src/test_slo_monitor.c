@@ -854,6 +854,30 @@ static bool scalar_parsers(void)
            v == 2048 && !slo_io_rss_parse("Name:\tz23\n", &v);
 }
 
+static bool memory_identity(void)
+{
+    const char *unit = "z23-node.service";
+    const char *show = "InvocationID=1234567890abcdef1234567890abcdef\n"
+                       "Id=z23-node.service\nMainPID=47\n";
+    struct slo_unit_process a = {0};
+    if (!slo_io_unit_parse(unit, show, &a) || a.pid != 47 ||
+        slo_io_unit_parse("other.service", show, &a) ||
+        slo_io_unit_parse(unit, "MainPID=47\n", &a)) return false;
+    a.birth = 11;
+    const struct os_proc_rss sample = { 4096, 2048, 1024, 1024 };
+    struct slo_unit_process b = a;
+    if (slo_io_bound_rss(&a, &b, sample).total != 4096) return false;
+    b.birth++;
+    if (slo_io_bound_rss(&a, &b, sample).total >= 0) return false;
+    b = a;
+    b.pid++;
+    if (slo_io_bound_rss(&a, &b, sample).total >= 0) return false;
+    b = a;
+    b.invocation[0] = 'f';
+    return slo_io_bound_rss(&a, &b, sample).total < 0 &&
+           slo_io_bound_rss(&a, NULL, sample).total < 0;
+}
+
 static bool memory_report(void)
 {
     struct json_value obj = {0};
@@ -916,6 +940,8 @@ int test_slo_monitor(void)
               conf_rpcport_last_exact_wins());
     MON_CHECK("chain, peer, epoch and rss parsers", observer_parsers());
     MON_CHECK("one instance memory JSON preserves zero and unknown", memory_report());
+    MON_CHECK("RSS refuses replaced process, restarted unit and missing identity",
+              memory_identity());
     MON_CHECK("node self-report parsing", self_report_parsing());
 
     MON_CHECK("pager: advancing canonical pages nothing",

@@ -323,16 +323,60 @@ static bool main_pid_text(const char *text)
            slo_parse_i64(text, 0) > 0;
 }
 
+bool slo_io_unit_parse(const char *unit, const char *show,
+                       struct slo_unit_process *out)
+{
+    size_t rows = 0;
+    for (const char *p = show; (p = strchr(p, '\n')) != NULL; p++) rows++;
+    if (rows != 3 || show[strlen(show)-1] != '\n') return false;
+    char id[256], inv[256], pid[256];
+    if (!prop_value(show, "Id", id, sizeof(id)) || strcmp(id, unit) ||
+        !prop_value(show, "InvocationID", inv, sizeof(inv)) ||
+        strlen(inv) != 32 || strspn(inv, "0123456789abcdef") != 32 ||
+        strspn(inv, "0") == 32 || !prop_value(show, "MainPID", pid, sizeof(pid)) ||
+        !main_pid_text(pid)) return false;
+    memcpy(out->invocation, inv, sizeof(out->invocation));
+    out->pid = (uint64_t)slo_parse_i64(pid, 0);
+    return true;
+}
+
+static bool unit_process(const char *unit, struct slo_unit_process *out)
+{
+    const char *argv[] = { "systemctl", "--user", "show", unit, "-p", "Id",
+                           "-p", "InvocationID", "-p", "MainPID", NULL };
+    struct zcl_spawn_binary_observation obs = {0};
+    char show[256];
+    struct zcl_result result = zcl_spawn_capture_binary(
+        argv, show, sizeof(show) - 1, (int)host_ms(), &obs);
+    if (!result.ok || obs.output_len == 0 || show[obs.output_len - 1] != '\n' ||
+        memchr(show, '\0', obs.output_len)) return false;
+    show[obs.output_len] = '\0';
+    return slo_io_unit_parse(unit, show, out) &&
+           os_proc_pid_start_token(out->pid, &out->birth) && out->birth != 0;
+}
+
+struct os_proc_rss slo_io_bound_rss(const struct slo_unit_process *before,
+                                    const struct slo_unit_process *after,
+                                    struct os_proc_rss sample)
+{
+    if (before && after && before->pid == after->pid &&
+        before->birth == after->birth &&
+        strcmp(before->invocation, after->invocation) == 0) return sample;
+    return (struct os_proc_rss){ -1, -1, -1, -1 };
+}
+
 bool slo_io_instance_rss(const char *name, struct os_proc_rss *rss)
 {
     for (size_t i = 0; i < sizeof monitored_units / sizeof monitored_units[0]; i++) {
         if (strcmp(name, monitored_units[i].name) != 0) continue;
-        char show[IO_SHOW_MAX], pid[64];
-        systemd_show(monitored_units[i].unit, show, sizeof(show));
-        uint64_t id = 0;
-        if (prop_value(show, "MainPID", pid, sizeof(pid)) && main_pid_text(pid))
-            id = (uint64_t)slo_parse_i64(pid, 0);
-        *rss = os_proc_pid_rss(id);
+        const char *unit = monitored_units[i].unit;
+        struct slo_unit_process before, after;
+        *rss = (struct os_proc_rss){ -1, -1, -1, -1 };
+        if (unit_process(unit, &before)) {
+            struct os_proc_rss sample = os_proc_pid_rss(before.pid);
+            if (unit_process(unit, &after))
+                *rss = slo_io_bound_rss(&before, &after, sample);
+        }
         return true;
     }
     return false;

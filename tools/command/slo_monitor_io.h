@@ -11,6 +11,15 @@
 #include "platform/os_proc.h"
 
 struct json_value;
+struct slo_unit_process {
+    uint64_t pid, birth;
+    char invocation[33];
+};
+bool slo_io_unit_parse(const char *unit, const char *show,
+                       struct slo_unit_process *out);
+struct os_proc_rss slo_io_bound_rss(const struct slo_unit_process *before,
+                                    const struct slo_unit_process *after,
+                                    struct os_proc_rss sample);
 /* Resolve only an instance from the probe's monitored unit table. */
 bool slo_io_instance_rss(const char *name, struct os_proc_rss *rss);
 void slo_rss_report(struct json_value *obj, const char *instance,
