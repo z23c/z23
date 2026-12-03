@@ -897,14 +897,22 @@ static bool review_memo_page(struct zw_send *s, const char *action)
     return true;
 }
 
+static void accept_confirm(struct zw_send *s, const struct zw_send_env *env, struct zw_send_out *out)
+{
+    if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return; }
+    if (s->paged_recipients && (size_t)s->review_recipient + 1 < s->pending.n) return;
+    if (s->pending_cat == ZW_CAT_DESHIELD) {
+        s->dlg = ZW_DLG_DESHIELD;
+        gui_ui_focus(env->ui, "sd_no");
+    } else {
+        commit(s, env, out);
+    }
+}
+
 static bool act_steps(struct zw_send *s, const struct zw_send_env *env, const char *a, struct zw_send_out *out)
 {
     if (!strcmp(a, "send.confirm.go") && s->dlg == ZW_DLG_CONFIRM) {
-        if (!zw_send_review_current(s, env->m)) { zw_send_cancel_review(s, env->ui); return true; }
-        if (s->paged_recipients && (size_t)s->review_recipient + 1 < s->pending.n) return true;
-        if (s->pending_cat != ZW_CAT_DESHIELD) { commit(s, env, out); return true; }
-        s->dlg = ZW_DLG_DESHIELD;
-        gui_ui_focus(env->ui, "sd_no");
+        accept_confirm(s, env, out);
     } else if (!strcmp(a, "send.deshield.yes") && s->dlg == ZW_DLG_DESHIELD) {
         commit(s, env, out);
     } else if (!strcmp(a, "send.gate.yes") && s->dlg == ZW_DLG_SYNC_GATE) {
