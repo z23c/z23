@@ -762,6 +762,95 @@ static int t_census_dumper_smoke(void)
     return failures;
 }
 
+static void count_reputation(const uint8_t ip[16], uint16_t port,
+                              const struct peer_reputation *rep, void *ctx)
+{
+    (void)ip; (void)port; (void)rep;
+    (*(size_t *)ctx)++;
+}
+
+/* Also called inside the closing reader, before its statement is finalized. */
+static int t_global_readers_closed(void)
+{
+    int failures = 0;
+    uint8_t ip[16] = {0};
+    struct peer_reputation rep, zero = {0};
+    memset(&rep, 0xAB, sizeof(rep));
+    PP_CHECK("closed global reputation false and zero",
+             !peers_projection_get_reputation_global(ip, 8033, &rep) &&
+             memcmp(&rep, &zero, sizeof(rep)) == 0);
+    size_t calls = 0;
+    PP_CHECK("closed global enumeration empty",
+             peers_projection_for_each_reputation_global(10,
+                 count_reputation, &calls) == 0 && calls == 0);
+    struct json_value out;
+    json_init(&out);
+    PP_CHECK("closed peer dump",
+             peers_projection_dump_state_json(&out, NULL) &&
+             !json_get_bool(json_get(&out, "open")) &&
+             json_get(&out, "peer_count") == NULL);
+    json_free(&out);
+    json_init(&out);
+    PP_CHECK("closed census dump",
+             census_dump_state_json(&out, NULL) &&
+             !json_get_bool(json_get(&out, "open")) &&
+             json_get(&out, "population") == NULL);
+    json_free(&out);
+    return failures;
+}
+
+struct closing_reader {
+    peers_projection_t *projection;
+    size_t calls;
+    int failures;
+};
+
+static void close_during_reputation(const uint8_t ip[16], uint16_t port,
+                                    const struct peer_reputation *rep,
+                                    void *ctx)
+{
+    (void)ip; (void)port;
+    struct closing_reader *reader = ctx;
+    if (rep->sessions_count != 1) reader->failures++;
+    reader->calls++;
+    if (reader->projection) {
+        peers_projection_close(reader->projection);
+        reader->projection = NULL;
+        reader->failures += t_global_readers_closed();
+    }
+}
+
+static int t_close_with_global_reader(void)
+{
+    int failures = t_global_readers_closed();
+    char dir[256], elog_path[300], proj_path[300];
+    uint8_t ip[16];
+    fill_ip(ip, 140);
+    test_make_tmpdir(dir, sizeof(dir), "peers_projection", "close_reader");
+    test_projection_paths(dir, "peers", elog_path, sizeof(elog_path),
+                          proj_path, sizeof(proj_path));
+    event_log_t *log = event_log_open(elog_path);
+    peers_projection_t *p = peers_projection_open(proj_path, log);
+    PP_CHECK("reader close fixture opens", log && p);
+    PP_CHECK("reader close first banked row",
+             append_session(log, ip, 8033, 1, 1, 1, 1, 1, 1, 1));
+    PP_CHECK("reader close second banked row",
+             append_session(log, ip, 8034, 1, 1, 1, 1, 1, 1, 2));
+    PP_CHECK("reader close fold", peers_projection_catch_up(p) != UINT64_MAX);
+    struct closing_reader reader = { .projection = p };
+    PP_CHECK("active reader survives reentrant close and visits both rows",
+             peers_projection_for_each_reputation_global(10,
+                 close_during_reputation, &reader) == 2);
+    PP_CHECK("closing readers refuse new pins",
+             reader.calls == 2 && reader.projection == NULL &&
+             reader.failures == 0);
+    peers_projection_close(reader.projection);
+    failures += t_global_readers_closed();
+    event_log_close(log);
+    test_cleanup_tmpdir(dir);
+    return failures;
+}
+
 int test_peers_projection(void)
 {
     int failures = 0;
@@ -778,6 +867,7 @@ int test_peers_projection(void)
     failures += t_census_pedantic_ua();
     failures += t_census_retention();
     failures += t_census_dumper_smoke();
+    failures += t_close_with_global_reader();
     printf("peers_projection: %d failures\n", failures);
     return failures;
 }

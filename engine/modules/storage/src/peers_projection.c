@@ -8,9 +8,14 @@
  * schema and per-event apply logic.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "storage/peers_projection.h"
 
 #include "json/json.h"
+#include "platform/thread_compat.h"
 #include "platform/time_compat.h"
 #include "storage/event_log_payloads.h"
 #include "storage/projection_consumer.h"
@@ -43,6 +48,8 @@
 #define PP_STR(x)  PP_STR_(x)
 
 struct peers_projection {
+    size_t readers;  /* protected by g_projection_lock */
+    bool closing;
     projection_consumer_t *pc;
     sqlite3 *db;  /* == projection_consumer_db(pc); cached for read accessors */
     uint64_t peer_observed_total;
@@ -54,7 +61,34 @@ struct peers_projection {
 };
 
 static _Atomic(event_log_t *) g_event_log = NULL;
-static _Atomic(peers_projection_t *) g_projection = NULL;
+static peers_projection_t *g_projection;
+static pthread_mutex_t g_projection_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Pin publication and lifetime together. Never hold this lock across SQLite
+ * work or callbacks: a callback may close this very projection. */
+static peers_projection_t *projection_pin(void)
+{
+    pthread_mutex_lock(&g_projection_lock);
+    peers_projection_t *p = g_projection;
+    if (p) p->readers++;
+    pthread_mutex_unlock(&g_projection_lock);
+    return p;
+}
+
+static void projection_destroy(peers_projection_t *p)
+{
+    projection_consumer_close(p->pc);
+    free(p);
+}
+
+static void projection_unpin(peers_projection_t *p)
+{
+    if (!p) return;
+    pthread_mutex_lock(&g_projection_lock);
+    bool destroy = --p->readers == 0 && p->closing;
+    pthread_mutex_unlock(&g_projection_lock);
+    if (destroy) projection_destroy(p);
+}
 static _Atomic uint64_t g_emit_observed_total = 0;
 static _Atomic uint64_t g_emit_dropped_total = 0;
 static _Atomic uint64_t g_emit_session_closed_total = 0;
@@ -260,19 +294,21 @@ peers_projection_t *peers_projection_open(const char *projection_path,
         return NULL;
     }
     p->db = projection_consumer_db(p->pc);
-    atomic_store_explicit(&g_projection, p, memory_order_release);
+    pthread_mutex_lock(&g_projection_lock);
+    g_projection = p;
+    pthread_mutex_unlock(&g_projection_lock);
     return p;
 }
 
 void peers_projection_close(peers_projection_t *p)
 {
     if (!p) return;
-    peers_projection_t *cur = atomic_load_explicit(&g_projection,
-                                                   memory_order_acquire);
-    if (cur == p)
-        atomic_store_explicit(&g_projection, NULL, memory_order_release);
-    projection_consumer_close(p->pc);
-    free(p);
+    pthread_mutex_lock(&g_projection_lock);
+    if (g_projection == p) g_projection = NULL;
+    p->closing = true;
+    bool destroy = p->readers == 0;
+    pthread_mutex_unlock(&g_projection_lock);
+    if (destroy) projection_destroy(p);
 }
 
 static bool peer_exists(sqlite3 *db, const uint8_t ip[16], uint16_t port)
@@ -983,9 +1019,10 @@ bool peers_projection_get_reputation_global(const uint8_t ip[16], uint16_t port,
                                             struct peer_reputation *out)
 {
     if (!out) return false;
-    peers_projection_t *p = atomic_load_explicit(&g_projection,
-                                                 memory_order_acquire);
-    return peers_projection_get_reputation(p, ip, port, out);
+    peers_projection_t *p = projection_pin();
+    bool found = peers_projection_get_reputation(p, ip, port, out);
+    projection_unpin(p);
+    return found;
 }
 
 size_t peers_projection_for_each_reputation_global(size_t max,
@@ -993,17 +1030,18 @@ size_t peers_projection_for_each_reputation_global(size_t max,
                                                    void *ctx)
 {
     if (!cb || max == 0) return 0;
-    peers_projection_t *p = atomic_load_explicit(&g_projection,
-                                                 memory_order_acquire);
-    if (!p || !p->db) return 0;
+    peers_projection_t *p = projection_pin();
+    if (!p) return 0;
     sqlite3_stmt *s = NULL;
     if (sqlite3_prepare_v2(p->db,
         "SELECT ip,port,bandwidth_score,avg_latency_us,sessions_count,"
         " last_useful_time,headers_delivered,blocks_delivered"
         " FROM addresses WHERE sessions_count>0"
         " ORDER BY last_useful_time DESC LIMIT ?",
-        -1, &s, NULL) != SQLITE_OK)
+        -1, &s, NULL) != SQLITE_OK) {
+        projection_unpin(p);
         return 0;
+    }
     sqlite3_bind_int64(s, 1, (sqlite3_int64)(max > INT64_MAX ? INT64_MAX
                                                              : (int64_t)max));
     size_t visited = 0;
@@ -1027,6 +1065,7 @@ size_t peers_projection_for_each_reputation_global(size_t max,
         visited++;
     }
     sqlite3_finalize(s);
+    projection_unpin(p);
     return visited;
 }
 
@@ -1050,8 +1089,7 @@ bool peers_projection_dump_state_json(struct json_value *out, const char *key)
 {
     (void)key;
     json_set_object(out);
-    peers_projection_t *p = atomic_load_explicit(&g_projection,
-                                                 memory_order_acquire);
+    peers_projection_t *p = projection_pin();
     json_push_kv_bool(out, "open", p != NULL);
     json_push_kv_int(out, "emit_observed_total",
                  (int64_t)atomic_load_explicit(&g_emit_observed_total,
@@ -1108,6 +1146,7 @@ bool peers_projection_dump_state_json(struct json_value *out, const char *key)
                  ledger_count(p->db, "census_observations"));
     json_push_kv_int(out, "replace_collisions_total",
                  (int64_t)p->replace_collisions_total);
+    projection_unpin(p);
     return true;
 }
 
@@ -1169,8 +1208,7 @@ bool census_dump_state_json(struct json_value *out, const char *key)
     (void)key;
     if (!out) return false;
     json_set_object(out);
-    peers_projection_t *p = atomic_load_explicit(&g_projection,
-                                                 memory_order_acquire);
+    peers_projection_t *p = projection_pin();
     json_push_kv_bool(out, "open", p != NULL);
     json_push_kv_int(out, "emit_census_observed_total",
                  (int64_t)atomic_load_explicit(&g_emit_census_observed_total,
@@ -1180,6 +1218,7 @@ bool census_dump_state_json(struct json_value *out, const char *key)
                                                memory_order_relaxed));
     if (!p || !p->db) {
         diag_push_health(out, true, "census projection not open");
+        projection_unpin(p);
         return true;
     }
     sqlite3 *db = p->db;
@@ -1248,6 +1287,7 @@ bool census_dump_state_json(struct json_value *out, const char *key)
              "population=%lld reachable_24h=%lld",
              (long long)population, (long long)reachable_24h);
     diag_push_health(out, true, reason);
+    projection_unpin(p);
     return true;
 }
 

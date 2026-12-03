@@ -25,6 +25,8 @@
 
 #define PR_CHUNK 4096u
 
+extern void projection_store_verdict_hook_for_test(void (*hook)(void));
+
 #define PR_CHECK(name, expr) do { \
     printf("projection_receipt: %s... ", (name)); \
     if ((expr)) printf("OK\n"); \
@@ -416,6 +418,83 @@ static int pr_test_stage_budget(const char *dir, const char *fpath,
     return failures;
 }
 
+static int pr_test_deferred_close(const char *dir, const char *receipt)
+{
+    int failures = 0;
+    PR_CHECK("busy-close fixture", pr_seed(dir) && projection_store_open(dir));
+    sqlite3 *db = projection_store_db();
+    sqlite3_stmt *stmt = NULL;
+    PR_CHECK("borrowed statement prepared", db && sqlite3_prepare_v2(db,
+             "SELECT v FROM pr_rows", -1, &stmt, NULL) == SQLITE_OK);
+    projection_store_close();
+    PR_CHECK("close with statement withholds handle and receipt",
+             projection_store_db() == NULL && access(receipt, F_OK) != 0);
+    PR_CHECK("borrower can finalize after deferred close",
+             sqlite3_finalize(stmt) == SQLITE_OK);
+    PR_CHECK("store reopens after last borrower releases",
+             projection_store_open(dir));
+    projection_store_close();
+    PR_CHECK("fully closed store earns receipt", access(receipt, F_OK) == 0);
+    return failures;
+}
+
+static const char *pr_verdict_dir;
+static bool pr_verdict_reopened;
+
+static void pr_reopen_before_verdict(void)
+{
+    projection_store_close();
+    pr_verdict_reopened = projection_store_open(pr_verdict_dir);
+}
+
+/* Force both verdicts across close+reopen after consuming the old pending
+ * flag, before publishing verification or writing the quarantine sidecar. */
+static int pr_test_verdict_generation(const char *dir, const char *receipt,
+                                       bool verdict)
+{
+    int failures = 0;
+    char pending[1024], armed[544];
+    snprintf(armed, sizeof(armed), "%s/progress.kv.quarantine", dir);
+    PR_CHECK("generation fixture seeded", pr_seed(dir));
+    (void)unlink(receipt);
+    projection_store_set_quick_check_defer_probe(pr_defer_probe_yes);
+    PR_CHECK("old open owes scan", projection_store_open(dir) &&
+             projection_store_integrity_pending(pending, sizeof(pending)));
+    pr_verdict_dir = dir;
+    pr_verdict_reopened = false;
+    projection_store_verdict_hook_for_test(pr_reopen_before_verdict);
+    projection_store_integrity_scan_result(verdict);
+    projection_store_verdict_hook_for_test(NULL);
+    PR_CHECK("new open still owes its own scan", pr_verdict_reopened &&
+             projection_store_integrity_pending(pending, sizeof(pending)));
+    PR_CHECK("old verdict cannot condemn new open",
+             projection_store_db() != NULL && access(armed, F_OK) != 0);
+    projection_store_close();
+    PR_CHECK("old verdict cannot verify new open", access(receipt, F_OK) != 0);
+    projection_store_set_quick_check_defer_probe(NULL);
+    pr_verdict_dir = NULL;
+    return failures;
+}
+
+static int pr_test_idle_open_cache(const char *dir, const char *receipt)
+{
+    int failures = 0;
+    PR_CHECK("idle-open fixture seeded", pr_seed(dir));
+    (void)unlink(receipt); /* exercise the synchronous integrity scan */
+    PR_CHECK("idle-open fixture opened", projection_store_open(dir));
+    sqlite3 *db = projection_store_db();
+    int before = -1, after = -1, high = 0;
+    PR_CHECK("idle-open cache measured", db && sqlite3_db_status(db,
+             SQLITE_DBSTATUS_CACHE_USED, &before, &high, 0) == SQLITE_OK);
+    PR_CHECK("second cache release succeeds",
+             db && sqlite3_db_release_memory(db) == SQLITE_OK);
+    PR_CHECK("open already released all reclaimable scan pages",
+             db && sqlite3_db_status(db, SQLITE_DBSTATUS_CACHE_USED,
+                 &after, &high, 0) == SQLITE_OK && before == after);
+    projection_store_close();
+    return failures;
+}
+
 int test_projection_receipt(void)
 {
     int failures = 0;
@@ -436,6 +515,10 @@ int test_projection_receipt(void)
     failures += pr_test_negative_timestamp(dir, fpath, receipt);
     failures += pr_test_trailing_bytes(dir, receipt);
     failures += pr_test_stage_budget(dir, fpath, receipt);
+    failures += pr_test_deferred_close(dir, receipt);
+    failures += pr_test_verdict_generation(dir, receipt, true);
+    failures += pr_test_verdict_generation(dir, receipt, false);
+    failures += pr_test_idle_open_cache(dir, receipt);
     test_cleanup_tmpdir(dir);
     return failures;
 }

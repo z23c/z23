@@ -60,6 +60,18 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_tx_lock;
 static pthread_once_t g_tx_lock_once = PTHREAD_ONCE_INIT;
 static _Atomic(sqlite3 *) g_db = NULL;
+/* Published before close waits for the transaction lock: a running VACUUM
+ * must yield that lock rather than hold shutdown behind a full-file rewrite. */
+static atomic_bool g_closing;
+static _Atomic uint64_t g_open_generation;
+#ifdef ZCL_TESTING
+static void (*g_verdict_before_apply)(void);
+void projection_store_verdict_hook_for_test(void (*hook)(void));
+void projection_store_verdict_hook_for_test(void (*hook)(void))
+{
+    g_verdict_before_apply = hook;
+}
+#endif
 static char g_path[PROJECTION_STORE_PATH_MAX];
 static char g_display_path[PROJECTION_STORE_PATH_MAX];
 #ifdef _WIN32
@@ -448,6 +460,7 @@ static void projection_integrity_announce(enum projection_integrity_plan plan,
 static void projection_integrity_publish(enum projection_integrity_plan plan,
                                          int64_t started_ms)
 {
+    atomic_fetch_add_explicit(&g_open_generation, 1, memory_order_release);
     g_integrity_started_ms = started_ms;
     atomic_store_explicit(&g_integrity_failed, false, memory_order_relaxed);
     atomic_store_explicit(&g_integrity_verified,
@@ -523,8 +536,16 @@ static bool projection_quarantine_arm_write(const char *armed)
  * split is meant to close: projection_store_close() can run, and clear
  * g_path, in the gap between the caller releasing g_lock and this call. */
 static void projection_integrity_condemn(const char *path,
-                                         const char *display)
+                                         const char *display,
+                                         uint64_t generation)
 {
+    pthread_mutex_lock(&g_lock);
+    if (generation != atomic_load_explicit(&g_open_generation,
+                                           memory_order_acquire) ||
+        !atomic_load_explicit(&g_db, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     /* Withhold the handle FIRST. The handle itself is NOT closed here: every
      * co-writer reads projection_store_db() BEFORE taking the tx lock
      * (engine/services/src/txindex_projection_service.c:207 and :232,
@@ -534,6 +555,7 @@ static void projection_integrity_condemn(const char *path,
     atomic_store_explicit(&g_integrity_failed, true, memory_order_release);
 
     if (path[0] == '\0') {
+        pthread_mutex_unlock(&g_lock);
         /* The store closed between the scan winning its exchange and this
          * call. There is no live path to quarantine beside, so refuse by
          * name instead of letting projection_sidecar_path fall back to a
@@ -552,6 +574,7 @@ static void projection_integrity_condemn(const char *path,
                         armed, sizeof(armed), path,
                         PROJECTION_QUARANTINE_ARM_SUFFIX) &&
                     projection_quarantine_arm_write(armed);
+    pthread_mutex_unlock(&g_lock);
 
     fprintf(stderr,  // obs-ok:projection-store-open-failure
             "[projection_store] %s FAILED the background integrity scan; "
@@ -584,6 +607,8 @@ bool projection_store_integrity_pending(char *out_path, size_t out_n)
 
 void projection_store_integrity_scan_result(bool ok)
 {
+    uint64_t generation = atomic_load_explicit(&g_open_generation,
+                                               memory_order_acquire);
     char display[PROJECTION_STORE_PATH_MAX];
     char path[PROJECTION_STORE_PATH_MAX];
     display[0] = '\0';
@@ -598,7 +623,9 @@ void projection_store_integrity_scan_result(bool ok)
      * it would clear g_path while this function still held a stale one, and
      * the eventual quarantine write would land beside an empty path. */
     pthread_mutex_lock(&g_lock);
-    if (!atomic_exchange_explicit(&g_integrity_pending, false,
+    if (generation != atomic_load_explicit(&g_open_generation,
+                                           memory_order_acquire) ||
+        !atomic_exchange_explicit(&g_integrity_pending, false,
                                   memory_order_acq_rel)) {
         pthread_mutex_unlock(&g_lock);
         return;
@@ -608,6 +635,10 @@ void projection_store_integrity_scan_result(bool ok)
     snprintf(path, sizeof(path), "%s", g_path);
     pthread_mutex_unlock(&g_lock);
 
+#ifdef ZCL_TESTING
+    if (g_verdict_before_apply) g_verdict_before_apply();
+#endif
+
     fprintf(stderr,  // obs-ok:projection-store-lifecycle
             "[projection_store] quick_check done path=%s elapsed_ms=%lld "
             "result=%s (paced background scan)\n",
@@ -615,11 +646,16 @@ void projection_store_integrity_scan_result(bool ok)
             ok ? "ok" : "FAILED");
 
     if (ok) {
-        atomic_store_explicit(&g_integrity_verified, true,
-                              memory_order_release);
+        pthread_mutex_lock(&g_lock);
+        if (generation == atomic_load_explicit(&g_open_generation,
+                                               memory_order_acquire) &&
+            atomic_load_explicit(&g_db, memory_order_acquire))
+            atomic_store_explicit(&g_integrity_verified, true,
+                                  memory_order_release);
+        pthread_mutex_unlock(&g_lock);
         return;
     }
-    projection_integrity_condemn(path, display);
+    projection_integrity_condemn(path, display, generation);
 }
 
 /* The projection handle is a SECONDARY connection: it shares the WAL the
@@ -727,7 +763,7 @@ static void projection_open_report_sqlite_failure(const char *path,
     fprintf(stderr,  // obs-ok:projection-store-open-failure
             "[projection_store] sqlite3_open_v2(%s) failed: %s\n",
             path, db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
-    if (db) sqlite3_close(db);
+    if (db) sqlite3_close_v2(db);
 }
 
 /* The integrity-gate announcement for the chosen plan. */
@@ -768,7 +804,7 @@ static bool projection_open_requarantine(const char *path, sqlite3 **dbp,
     fprintf(stderr,  // obs-ok:projection-store-open-failure
             "[projection_store] %s failed integrity quick_check; "
             "quarantining + re-deriving\n", path);
-    sqlite3_close(db);
+    sqlite3_close_v2(db);
     db = NULL;
     sqlite_integrity_quarantine_corrupt(path, "projection_store",
                                         "projection_store_quarantine");
@@ -782,7 +818,7 @@ static bool projection_open_requarantine(const char *path, sqlite3 **dbp,
                 "[projection_store] reopen after quarantine of %s failed: "
                 "%s — disk/fs fault\n",
                 path, db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
-        if (db) sqlite3_close(db);
+        if (db) sqlite3_close_v2(db);
         (void)close(opened_dir_fd);
         event_emitf(EV_RECOVERY_ACTION, 0,
                     "action=projection_store_reopen_failed "
@@ -795,7 +831,7 @@ static bool projection_open_requarantine(const char *path, sqlite3 **dbp,
         fprintf(stderr,  // obs-ok:projection-store-open-failure
                 "[projection_store] fresh %s quick_check %s; refusing to reopen again\n",
                 path, corrupt ? "found corruption" : "could not complete");
-        sqlite3_close(db);
+        sqlite3_close_v2(db);
         (void)close(opened_dir_fd);
         event_emitf(EV_RECOVERY_ACTION, 0, "action=%s reason=%s path=%s",
                     corrupt ? "projection_store_fresh_corrupt" : "projection_store_check_incomplete",
@@ -822,34 +858,47 @@ static bool projection_open_datadir_given(const char *datadir)
     return datadir && datadir[0];
 }
 
-bool projection_store_open(const char *datadir)
+static bool projection_open_paths(const char *datadir, char *display_path,
+                                  char *path, projection_dir_cap_t *opened)
 {
     if (!projection_open_datadir_given(datadir)) LOG_FAIL("projection_store",
         "open: empty datadir");
 
-    char display_path[PROJECTION_STORE_PATH_MAX];
-    if (!projection_open_display_path(display_path, sizeof(display_path),
+    if (!projection_open_display_path(display_path, PROJECTION_STORE_PATH_MAX,
                                       datadir))
         LOG_FAIL("projection_store", "open: datadir path too long");
 
 #ifdef _WIN32
-    uintptr_t opened_dir_handle = 0;
     if (!platform_private_directory_open_validated(datadir,
-                                                    &opened_dir_handle))
+                                                    opened))
         LOG_FAIL("projection_store", "open: private datadir capability failed");
-    char path[PROJECTION_STORE_PATH_MAX];
-    snprintf(path, sizeof(path), "%s", display_path);
+    snprintf(path, PROJECTION_STORE_PATH_MAX, "%s", display_path);
 #else
-    int opened_dir_fd = open(datadir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (opened_dir_fd < 0)
+    *opened = open(datadir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (*opened < 0)
         LOG_FAIL("projection_store", "open: datadir capability failed: %s",
                  strerror(errno));
-    char path[PROJECTION_STORE_PATH_MAX];
-    if (!platform_dirfd_child_path(path, sizeof(path), opened_dir_fd,
+    if (!platform_dirfd_child_path(path, PROJECTION_STORE_PATH_MAX, *opened,
                                    PROJECTION_STORE_FILENAME)) {
-        (void)close(opened_dir_fd);
+        (void)close(*opened);
         LOG_FAIL("projection_store", "open: capability path too long");
     }
+#endif
+    return true;
+}
+
+bool projection_store_open(const char *datadir)
+{
+    char display_path[PROJECTION_STORE_PATH_MAX];
+    char path[PROJECTION_STORE_PATH_MAX];
+#ifdef _WIN32
+    projection_dir_cap_t opened_dir_handle;
+    if (!projection_open_paths(datadir, display_path, path, &opened_dir_handle))
+        return false;
+#else
+    projection_dir_cap_t opened_dir_fd;
+    if (!projection_open_paths(datadir, display_path, path, &opened_dir_fd))
+        return false;
 #endif
 
     pthread_mutex_lock(&g_lock);
@@ -926,7 +975,7 @@ bool projection_store_open(const char *datadir)
         fprintf(stderr,  // obs-ok:projection-store-open-failure
                 "[projection_store] retained-directory main-file audit "
                 "failed for %s\n", display_path);
-        sqlite3_close(db);
+        sqlite3_close_v2(db);
         (void)sqlite_vfs_dir_unregister(opened_vfs_name);
         platform_private_directory_close(opened_dir_handle);
         pthread_mutex_unlock(&g_lock);
@@ -961,7 +1010,7 @@ bool projection_store_open(const char *datadir)
                 "[projection_store] %s failed integrity quick_check; native "
                 "Windows retained-directory quarantine is unavailable, "
                 "refusing without mutation\n", display_path);
-        sqlite3_close(db);
+        sqlite3_close_v2(db);
         (void)sqlite_vfs_dir_unregister(opened_vfs_name);
         platform_private_directory_close(opened_dir_handle);
         pthread_mutex_unlock(&g_lock);
@@ -974,7 +1023,7 @@ bool projection_store_open(const char *datadir)
 #endif
     }
     if (integrity == SQLITE_INTEGRITY_INCOMPLETE || !apply_pragmas(db)) {
-        sqlite3_close(db);
+        sqlite3_close_v2(db);
 #ifdef _WIN32
         (void)sqlite_vfs_dir_unregister(opened_vfs_name);
         platform_private_directory_close(opened_dir_handle);
@@ -995,6 +1044,10 @@ bool projection_store_open(const char *datadir)
 #endif
     g_opened_at = wall_now_s();
     projection_integrity_publish(plan, quick_check_started);
+    /* A synchronous integrity scan may have filled the page cache. Keep the
+     * explicit folding ceilings, but do not retain those pages at idle open. */
+    (void)sqlite3_db_release_memory(db);
+    atomic_store_explicit(&g_closing, false, memory_order_release);
     atomic_store_explicit(&g_db, db, memory_order_release);
 
     pthread_mutex_unlock(&g_lock);
@@ -1056,7 +1109,7 @@ void projection_store_force_checkpoint_busy_for_test(void)
  * about the bytes, and treating it as a dirty close cost the next boot a
  * full multi-GB scan for no reason at all. So fall back to PASSIVE, which
  * copies the frames back without the exclusive lock, and let the two things
- * that DO speak about the bytes decide: sqlite3_close() (which checkpoints
+ * that DO speak about the bytes decide: sqlite3_close_v2() (which checkpoints
  * and removes the WAL when it is the last connection) and the receipt
  * writer's own WAL-absent + full-content-digest checks. A receipt is still
  * never written after a failed close. */
@@ -1079,9 +1132,27 @@ static int projection_checkpoint_for_close(sqlite3 *db, int *log_frames,
                                      log_frames, checkpointed_frames);
 }
 
+static void projection_close_directory(void)
+{
+#ifdef _WIN32
+    if (g_vfs_name[0] != '\0') {
+        (void)sqlite_vfs_dir_unregister(g_vfs_name);
+        g_vfs_name[0] = '\0';
+    }
+    if (g_dir_handle != UINTPTR_MAX)
+        platform_private_directory_close(g_dir_handle);
+    g_dir_handle = UINTPTR_MAX;
+#else
+    if (g_dir_fd >= 0)
+        (void)close(g_dir_fd);
+    g_dir_fd = -1;
+#endif
+}
+
 void projection_store_close(void)
 {
     pthread_mutex_lock(&g_lock);
+    atomic_store_explicit(&g_closing, true, memory_order_release);
     projection_store_tx_lock();
     sqlite3 *db = atomic_exchange_explicit(&g_db, NULL,
                                             memory_order_acq_rel);
@@ -1095,10 +1166,13 @@ void projection_store_close(void)
     int checkpointed_frames = 0;
     int checkpoint_rc = projection_checkpoint_for_close(
         db, &log_frames, &checkpointed_frames);
-    int rc = sqlite3_close(db);
+    /* close_v2 may defer destruction until a borrowed statement finalizes.
+     * That is safe reclamation, but not evidence of a completed clean close. */
+    bool deferred_close = sqlite3_next_stmt(db, NULL) != NULL;
+    int rc = sqlite3_close_v2(db);
     if (rc != SQLITE_OK) {
         fprintf(stderr,  // obs-ok:projection-store-lifecycle
-                "[projection_store] sqlite3_close: rc=%d (%s)\n",
+                "[projection_store] sqlite3_close_v2: rc=%d (%s)\n",
                 rc, sqlite3_errstr(rc));
     } else {
         fprintf(stderr,  // obs-ok:projection-store-lifecycle
@@ -1113,7 +1187,7 @@ void projection_store_close(void)
     bool integrity_clean =
         atomic_load_explicit(&g_integrity_verified, memory_order_acquire) &&
         !atomic_load_explicit(&g_integrity_failed, memory_order_acquire);
-    if (rc == SQLITE_OK && integrity_clean) {
+    if (rc == SQLITE_OK && integrity_clean && !deferred_close) {
 #ifdef _WIN32
         /* No pathname receipt on Windows; see the open-side authority note. */
 #else
@@ -1136,19 +1210,7 @@ void projection_store_close(void)
                 integrity_clean ? 1 : 0);
     }
 
-#ifdef _WIN32
-    if (g_vfs_name[0] != '\0') {
-        (void)sqlite_vfs_dir_unregister(g_vfs_name);
-        g_vfs_name[0] = '\0';
-    }
-    if (g_dir_handle != UINTPTR_MAX)
-        platform_private_directory_close(g_dir_handle);
-    g_dir_handle = UINTPTR_MAX;
-#else
-    if (g_dir_fd >= 0)
-        (void)close(g_dir_fd);
-    g_dir_fd = -1;
-#endif
+    projection_close_directory();
     g_path[0] = '\0';
     g_display_path[0] = '\0';
     g_opened_at = 0;
@@ -1209,11 +1271,12 @@ bool projection_store_usage(struct projection_store_usage *out)
     out->live_bytes = -1;
     out->free_bytes = -1;
 
-    sqlite3 *db = projection_store_db();
-    if (!db)
-        return false;
-
     projection_store_tx_lock();
+    sqlite3 *db = projection_store_db();
+    if (!db) {
+        projection_store_tx_unlock();
+        return false;
+    }
     int64_t page_size = projection_pragma_i64(db, "PRAGMA page_size");
     int64_t page_count = projection_pragma_i64(db, "PRAGMA page_count");
     int64_t freelist = projection_pragma_i64(db, "PRAGMA freelist_count");
@@ -1254,9 +1317,33 @@ bool projection_store_over_bound(const struct projection_store_usage *usage,
     return usage->file_bytes * 100 > usage->live_bytes * (int64_t)ratio_pct;
 }
 
-bool projection_store_compact_if_needed(int64_t floor_bytes, int ratio_pct,
-                                        struct projection_store_usage *before,
-                                        struct projection_store_usage *after)
+static int projection_vacuum_progress(void *ctx)
+{
+    (void)ctx;
+    return atomic_load_explicit(&g_closing, memory_order_acquire) ? 1 : 0;
+}
+
+/* Caller holds the transaction lock through handler removal and cache trim. */
+static bool projection_vacuum(sqlite3 *db)
+{
+    if (projection_vacuum_progress(NULL)) return false;
+    char *err = NULL;
+    sqlite3_progress_handler(db, 1000, projection_vacuum_progress, NULL);
+    int rc = sqlite3_exec(db, "VACUUM", NULL, NULL, &err);  // raw-sql-ok:projection-store-primitive
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    (void)sqlite3_db_release_memory(db);
+    if (rc != SQLITE_OK)
+        fprintf(stderr,  // obs-ok:projection-store-lifecycle
+                "[projection_store] compaction failed rc=%d (%s)\n", rc,
+                err ? err : sqlite3_errstr(rc));
+    sqlite3_free(err);
+    return rc == SQLITE_OK;
+}
+
+static bool projection_compact_locked(sqlite3 *db, int64_t floor_bytes,
+                                      int ratio_pct,
+                                      struct projection_store_usage *before,
+                                      struct projection_store_usage *after)
 {
     struct projection_store_usage usage;
     if (!projection_store_usage(&usage))
@@ -1268,34 +1355,17 @@ bool projection_store_compact_if_needed(int64_t floor_bytes, int ratio_pct,
     if (!projection_store_over_bound(&usage, floor_bytes, ratio_pct))
         return false;
 
-    sqlite3 *db = projection_store_db();
-    if (!db)
-        return false;
-
     int64_t started = platform_time_monotonic_ms();
-    projection_store_tx_lock();
-    char *err = NULL;
     /* VACUUM, not incremental_vacuum: this store was created without
      * auto_vacuum, so it has no pointer-map pages and incremental_vacuum is
      * a documented no-op on it. VACUUM rebuilds the file, which is why it
      * only ever runs behind the floor+ratio gate above and behind the
      * storage-pacing maintenance token — never on every tick, and never
      * beside another maintenance writer on a spinning disk. */
-    int rc = sqlite3_exec(db, "VACUUM", NULL, NULL, &err);  // raw-sql-ok:projection-store-primitive
-    projection_store_tx_unlock();
-
-    if (rc != SQLITE_OK) {
-        fprintf(stderr,  // obs-ok:projection-store-lifecycle
-                "[projection_store] compaction failed rc=%d (%s)\n", rc,
-                err ? err : sqlite3_errstr(rc));
-        if (err)
-            sqlite3_free(err);
+    if (!projection_vacuum(db))
         return false;
-    }
-    if (err)
-        sqlite3_free(err);
 
-    struct projection_store_usage post;
+    struct projection_store_usage post = usage;
     if (projection_store_usage(&post) && after)
         *after = post;
 
@@ -1307,6 +1377,18 @@ bool projection_store_compact_if_needed(int64_t floor_bytes, int ratio_pct,
             (long long)usage.live_bytes, (long long)floor_bytes, ratio_pct,
             (long long)(platform_time_monotonic_ms() - started));
     return true;
+}
+
+bool projection_store_compact_if_needed(int64_t floor_bytes, int ratio_pct,
+                                        struct projection_store_usage *before,
+                                        struct projection_store_usage *after)
+{
+    projection_store_tx_lock();
+    sqlite3 *db = projection_store_db();
+    bool compacted = db && projection_compact_locked(db, floor_bytes,
+                                                     ratio_pct, before, after);
+    projection_store_tx_unlock();
+    return compacted;
 }
 
 bool projection_store_dump_state_json(struct json_value *out, const char *key)
