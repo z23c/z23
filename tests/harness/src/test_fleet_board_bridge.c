@@ -5,6 +5,7 @@
 
 #if !defined(_WIN32)
 #include "base/cleanse.h"
+#include "base/hex.h"
 #include "crypto/ed25519.h"
 #include "json/json.h"
 #include "platform/rng.h"
@@ -370,6 +371,52 @@ static void fbpq_test_fill_wiki(struct fleet_board_post *p)
     p->text_len = (uint32_t)strlen(p->text);
 }
 
+static int test_fleet_board_pq_id_oracle(void)
+{
+    /* Independently framed bytes and digests: OpenSSL 3.6.4 SHA3-256. */
+    static const char body_hex[] =
+        "7a636c2e666c6565745f626f6172645f706f73742e7632000601000000000000"
+        "002c010000000000000000000000000000000000000000000000000000000000"
+        "0000000000313131313131313131313131313131313131313131313131313131"
+        "3131313131020000010061000000000000000000000000000000000000000000"
+        "00000000000000000000000000000000000100000078";
+    static const char id_hex[] = "090962ee262ffefdce3056d0218ea801b52ee7a99c7ddfafc08e807071f03a67";
+    static const char missing_nul_hex[] = "f8a12b893dde1b95e93197f6f94ef2c6f161f49604adbf1159c99aeb10e53953";
+    int failures = 0;
+    TEST_CASE("PQ board ID matches independent SHA3 canonical-byte oracle") {
+        struct fleet_board_post p = {0};
+        p.kind = FLEET_BOARD_KIND_NOTE;
+        p.scope = FLEET_BOARD_SCOPE_FLEET;
+        p.created_at = 1;
+        p.ttl = 300;
+        memset(p.host_pubkey, '1', sizeof(p.host_pubkey));
+        strcpy(p.agent, "a");
+        strcpy(p.text, "x");
+        p.text_len = 1;
+        uint8_t expected[150], expected_id[32], no_nul[32], body[FLEET_BOARD_BODY_MAX], id[32], changed[32];
+        size_t body_len = 0;
+        ASSERT(zcl_hex_decode_lower(body_hex, expected, sizeof(expected)));
+        ASSERT(zcl_hex_decode_lower(id_hex, expected_id, sizeof(expected_id)));
+        ASSERT(zcl_hex_decode_lower(missing_nul_hex, no_nul, sizeof(no_nul)));
+        ASSERT_EQ(fleet_board_post_canonical(&p, body, sizeof(body), &body_len), FLEET_BOARD_OK);
+        ASSERT_EQ(body_len, sizeof(expected));
+        ASSERT(memcmp(body, expected, body_len) == 0);
+        ASSERT_EQ(fleet_board_post_pq_compute_id(&p, id), FLEET_BOARD_OK);
+        ASSERT(memcmp(id, expected_id, sizeof(id)) == 0);
+        ASSERT(memcmp(id, no_nul, sizeof(id)) != 0);
+        p.text[0] = 'y';
+        ASSERT_EQ(fleet_board_post_pq_compute_id(&p, changed), FLEET_BOARD_OK);
+        ASSERT(memcmp(id, changed, sizeof(id)) != 0);
+        p.text[0] = 'x';
+        p.host_pubkey[0] ^= 1;
+        ASSERT_EQ(fleet_board_post_pq_compute_id(&p, changed), FLEET_BOARD_OK);
+        ASSERT(memcmp(id, changed, sizeof(id)) != 0);
+        p.scope = FLEET_BOARD_SCOPE_LEGACY_PUBLIC;
+        ASSERT_EQ(fleet_board_post_pq_compute_id(&p, changed), FLEET_BOARD_ERR_SCOPE);
+    } TEST_END
+    return failures;
+}
+
 static int test_fleet_board_pq_roundtrip_and_wiki(void)
 {
     int failures = 0;
@@ -635,7 +682,7 @@ int test_fleet_board_bridge(void)
     return test_fleet_board_bridge_basics()+test_fleet_board_bridge_merge()+
            test_fleet_board_bridge_merge_bounds()+test_fleet_board_bridge_post_file_bound()+
            test_fleet_board_bridge_stdout()+
-           test_fleet_board_pq_roundtrip_and_wiki()+
+           test_fleet_board_pq_id_oracle()+test_fleet_board_pq_roundtrip_and_wiki()+
            test_fleet_board_pq_policy_and_tamper()+
            test_fleet_board_pq_overlap_and_rng_failure();
 #endif
