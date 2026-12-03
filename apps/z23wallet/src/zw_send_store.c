@@ -244,10 +244,11 @@ static bool charset_ok(const char *s, const char *extra)
 
 static bool num_field(const char *v, int64_t lo, int64_t hi, int64_t *out)
 {
+    if (v[0] < '0' || v[0] > '9') return false;
     char *end;
     errno = 0;
     long long x = strtoll(v, &end, 10);
-    if (!v[0] || *end || errno || x < lo || x > hi) return false;
+    if (end == v || *end || errno == ERANGE || x < lo || x > hi) return false;
     *out = x;
     return true;
 }

@@ -9,6 +9,7 @@
  * checked before they reach a request). The worker runs one job at a time: a
  * job stops early (partial or cut) before the UI watchdog could mistake it
  * for a stuck node, and the next job resumes from what this one learned. */
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -852,8 +853,10 @@ static int64_t cursor_height(const char *cursor)
     if (!strncmp(cursor, "p:", 2)) return INT32_MAX;
     if (*cursor < '1' || *cursor > '9') return 0;
     char *end;
+    errno = 0;
     int64_t height = strtoll(cursor, &end, 10);
-    return *end == ':' && height < INT32_MAX ? height : 0;
+    if (errno == ERANGE || height <= 0 || height >= INT32_MAX) return 0;
+    return *end == ':' ? height : 0;
 }
 
 static bool cursor_advances(const char *prior, const char *next)

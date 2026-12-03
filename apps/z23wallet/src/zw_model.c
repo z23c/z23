@@ -3,6 +3,8 @@
  * beta13 sync verdict (SyncState::classify) and the structure key that says
  * when the widget tree must be rebuilt. Display strings are published by the
  * shell and screen files. Amounts stay int64 zatoshi. */
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,13 +69,24 @@ uint32_t zw_backoff_s(int fail_count)
     return i >= sizeof(k) / sizeof(k[0]) ? 15u : k[i];
 }
 
+static int percent_value(const char *d, const char *delimiter)
+{
+    char *end;
+    errno = 0;
+    long v = strtol(d, &end, 10);
+    if (errno == ERANGE || end != delimiter || v < 0 || v > INT_MAX) return -1;
+    return (int)v;
+}
+
 static int percent_in(const char *msg)
 {
     const char *p = strchr(msg, '%');
     if (!p || p == msg) return -1;
     const char *d = p;
     while (d > msg && d[-1] >= '0' && d[-1] <= '9') d--;
-    return d == p ? -1 : (int)strtol(d, NULL, 10);
+    if (d == p) return -1;
+    if (d > msg && (d[-1] == '-' || d[-1] == '+')) return -1;
+    return percent_value(d, p);
 }
 
 /* An RPC error that only concerns one query; the node still answers. */

@@ -13,6 +13,7 @@
  * Exit: 0 within budget (or no budget for this toolchain), 1 over budget,
  * 2 usage, unreadable or malformed input. */
 #define _POSIX_C_SOURCE 200809L /* strnlen */
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,18 @@ static void add_section(struct image *im, const char *name, size_t name_len, uin
     s->bytes = bytes;
 }
 
+/* A whole decimal number, nothing else. Leave the output untouched on error. */
+static bool parse_u64(const char *v, uint64_t *out)
+{
+    if (!v || v[0] < '0' || v[0] > '9') return false;
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(v, &end, 10);
+    if (errno == ERANGE || end == v || *end || value > UINT64_MAX) return false;
+    *out = (uint64_t)value;
+    return true;
+}
+
 /* A section name longer than 8 bytes is "/<offset>" into the COFF string
  * table that follows the symbol table (.gnu_debuglink is one). A long name
  * that points outside the file makes the image malformed. */
@@ -53,7 +66,8 @@ static bool pe_add(const uint8_t *d, size_t len, uint64_t strtab, const uint8_t 
     if (name[0] == '/') {
         char digits[8] = { 0 };
         memcpy(digits, name + 1, 7);
-        uint64_t off = strtoull(digits, NULL, 10);
+        uint64_t off;
+        if (!parse_u64(digits, &off)) return false;
         if (!strtab || off >= len - strtab) return false; /* strtab < len is checked by the caller */
         name = (const char *)d + strtab + off;
         name_len = strnlen(name, len - (size_t)(strtab + off));
@@ -141,15 +155,6 @@ static bool load_image(const char *path, struct image *im)
     free(d);
     if (!ok) fprintf(stderr, "z23-wallet-size-check: %s is not a well-formed PE32+ or ELF64 image\n", path);
     return ok;
-}
-
-/* A whole decimal number, nothing else. */
-static bool parse_u64(const char *v, uint64_t *out)
-{
-    char *end = NULL;
-    if (!v || v[0] < '0' || v[0] > '9') return false;
-    *out = strtoull(v, &end, 10);
-    return end && !*end;
 }
 
 /* One budget row: key TAB name TAB bytes. "budget" is the file-size limit;

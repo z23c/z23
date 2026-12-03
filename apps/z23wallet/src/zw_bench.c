@@ -2,6 +2,7 @@
  * Purpose: the --bench line: first_frame_ms, first_data_ms, first_balance_ms, rss_kb,
  * private_kb, exe_bytes, idle_cpu_ms. Measured from the OS, not estimated.
  * Also the real monotonic clock the HTTP deadlines run on. */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -90,6 +91,20 @@ uint64_t zw_monotonic_ms(void)
     return (uint64_t)n.tv_sec * 1000u + (uint64_t)n.tv_nsec / 1000000u;
 }
 
+#if !defined(__APPLE__)
+static void parse_memory_kb(const char *start, long long *out)
+{
+    start += strspn(start, " \t");
+    if (*start < '0' || *start > '9') return;
+    char *end;
+    errno = 0;
+    long long v = strtoll(start, &end, 10);
+    if (errno == ERANGE || end == start || v < 0) return;
+    if (*end && !strchr(" \t\n\r", *end)) return;
+    *out = v;
+}
+#endif
+
 /* Linux reads /proc. macOS has no /proc, so the kernel reports the resident
  * size and the physical footprint of this task. */
 static void memory_kb(long long *rss, long long *priv)
@@ -110,8 +125,8 @@ static void memory_kb(long long *rss, long long *priv)
     FILE *f = fopen("/proc/self/status", "r");
     char line[128];
     while (f && fgets(line, sizeof(line), f)) {
-        if (!strncmp(line, "VmRSS:", 6)) *rss = strtoll(line + 6, NULL, 10);
-        if (!strncmp(line, "RssAnon:", 8)) *priv = strtoll(line + 8, NULL, 10);
+        if (!strncmp(line, "VmRSS:", 6)) parse_memory_kb(line + 6, rss);
+        if (!strncmp(line, "RssAnon:", 8)) parse_memory_kb(line + 8, priv);
     }
     if (f) fclose(f);
 #endif

@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #endif
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -862,9 +863,11 @@ static size_t index_of(const char *name, const char *prefix, size_t limit)
 {
     size_t n = strlen(prefix);
     if (strncmp(name, prefix, n)) return limit;
+    if (name[n] < '0' || name[n] > '9') return limit;
     char *end;
+    errno = 0;
     unsigned long v = strtoul(name + n, &end, 10);
-    return *end || v < 1 || v > limit ? limit : (size_t)v - 1;
+    return errno == ERANGE || *end || v < 1 || v > limit ? limit : (size_t)v - 1;
 }
 
 /* The steps that lead to a send; each acts only from its own dialog. */
