@@ -11398,7 +11398,7 @@ static bool fmx_signed_board_row(struct json_value *row, uint8_t seed_byte,
     json_set_object(row);
     bool ok = json_push_kv_str(row, "id", id) && json_push_kv_str(row, "ref", parent) &&
         json_push_kv_str(row, "host", host) && json_push_kv_str(row, "signature", sig) &&
-        json_push_kv_str(row, "kind", kind == FLEET_BOARD_KIND_NOTE ? "note" : "result");
+        json_push_kv_str(row, "kind", fleet_board_kind_name(kind));
     ok = json_push_kv_str(row, "scope", "fleet") && json_push_kv_str(row, "agent", p.agent) && ok;
     ok = json_push_kv_str(row, "receipt", p.receipt) && json_push_kv_str(row, "text", p.text) && ok;
     ok = json_push_kv_int(row, "text_len", p.text_len) && json_push_kv_int(row, "created_at", (int64_t)p.created_at) && ok;
@@ -14665,11 +14665,197 @@ _test_next:;
 #endif
 #endif
 
+static int fmx_offer_reads;
+static char fmx_offer_seen[4096], fmx_offer_wire[32768];
+
+static char *fmx_offer_rpc(const char *method, const char *params)
+{
+    if (strcmp(method, "fleet_board")) return NULL;
+    fmx_offer_reads++;
+    snprintf(fmx_offer_seen, sizeof(fmx_offer_seen), "%s", params);
+    return strdup(fmx_offer_wire);
+}
+
+static bool fmx_offer_body(const struct json_value *rows, bool more)
+{
+    struct json_value body = {0};
+    json_set_object(&body);
+    bool ok = json_push_kv_bool(&body, "ok", true) &&
+        json_push_kv_bool(&body, "has_more", more) && json_push_kv(&body, "posts", rows);
+    if (more && json_size(rows)) {
+        const struct json_value *last = json_at(rows, json_size(rows) - 1);
+        ok = ok && json_push_kv(&body, "next_created_at", json_get(last, "created_at")) &&
+            json_push_kv(&body, "next_id", json_get(last, "id"));
+    }
+    ok = ok && json_write(&body, fmx_offer_wire, sizeof(fmx_offer_wire)) < sizeof(fmx_offer_wire);
+    json_free(&body);
+    return ok;
+}
+
+static bool fmx_offer_begin(struct fmx_call *call, const char *grant, const char *host)
+{
+    fmx_begin(call, FMX_BRIEF_PATH, "zcl.fleet_steer_brief.v1");
+    fmx_offer_reads = 0;
+    node_rpc_client_set_test_hook(fmx_offer_rpc);
+    return (!grant || json_push_kv_str(&call->input, "grant", grant)) &&
+        json_push_kv_str(&call->input, "offer_host", host);
+}
+
+static bool fmx_offer_refused(struct fmx_call *call, const char *code, int reads)
+{
+    return fmx_run(call, zcl_native_handle_fleet_steer_brief) && !fmx_ok(call) &&
+        !strcmp(call->reply.error.code, code) && fmx_offer_reads == reads &&
+        !json_get(&call->reply.data, "continuation") && !json_get(&call->reply.data, "offers");
+}
+
+static int fmx_t_offer_authority(void)
+{
+    int failures = 0;
+    struct fmx_call call;
+    char host[65], grant[64];
+    TEST("steer offers: private fence, signer and mixed cursors refuse before node reads") {
+        fmx_isolate("offer_authority");
+        ASSERT(fmx_plant_roster(host));
+        ASSERT(fmx_mint("brief", grant, sizeof(grant)));
+        ASSERT(fmx_offer_begin(&call, grant, host));
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_PRIVATE", 0)); fmx_end(&call);
+        ASSERT(fmx_offer_begin(&call, NULL, FMX_ID_A));
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_SIGNER", 0)); fmx_end(&call);
+        ASSERT(fmx_offer_begin(&call, NULL, "not-a-signer"));
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_INPUT", 0)); fmx_end(&call);
+        ASSERT(fmx_offer_begin(&call, NULL, host));
+        ASSERT(json_push_kv_int(&call.input, "since", 0));
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_INPUT", 0)); fmx_end(&call);
+        ASSERT(fmx_offer_begin(&call, NULL, host));
+        ASSERT(json_push_kv_int(&call.input, "before_created_at", 1796240000));
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_INPUT", 0)); fmx_end(&call);
+        ASSERT(fmx_offer_begin(&call, NULL, host));
+        ASSERT(json_push_kv_int(&call.input, "limit", 21));
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_INPUT", 0)); fmx_end(&call);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(fmx_no_node); fmx_restore();
+    return failures;
+}
+
+static bool fmx_offer_signed(struct json_value *row, const char *text, uint8_t who)
+{
+    uint8_t ref[32] = {0};
+    return fmx_signed_board_row(row, who, FLEET_BOARD_KIND_OFFER, text, ref, NULL) &&
+        json_push_kv_str(row, "signed_room", "");
+}
+
+static bool fmx_offer_wire_page(const char *grant, const char *host,
+                                 const struct json_value *row, bool more,
+                                 const struct json_value *prior, struct json_value *out)
+{
+    struct fmx_call call = {0};
+    struct json_value rows = {0};
+    json_set_array(&rows);
+    bool ok = json_push_back(&rows, row) && fmx_offer_body(&rows, more) &&
+        fmx_offer_begin(&call, grant, host) && json_push_kv_int(&call.input, "limit", 1);
+    if (ok && prior)
+        ok = json_push_kv(&call.input, "before_created_at", json_get(prior, "before_created_at")) &&
+             json_push_kv(&call.input, "before_id", json_get(prior, "before_id"));
+    if (ok) ok = fmx_brief_mcp(&call.input, out) && fmx_offer_reads == 1;
+    fmx_end(&call); json_free(&rows);
+    return ok;
+}
+
+static int fmx_t_offer_pages(void)
+{
+    int failures = 0;
+    struct json_value a = {0}, b = {0}, first = {0}, second = {0}, query = {0};
+    TEST("steer offers: native wire pages preserve equal-timestamp IDs and exact continuation") {
+        char host[65], grant[64];
+        fmx_isolate("offer_pages");
+        ASSERT(fmx_plant_roster(host)); ASSERT(fmx_mint("brief,send", grant, sizeof(grant)));
+        ASSERT(fmx_offer_signed(&a, "READY first body must stay private", 0x62));
+        ASSERT(fmx_offer_signed(&b, "READY second body must stay private", 0x62));
+        const struct json_value *hi = &a, *lo = &b;
+        if (strcmp(json_get_str(json_get(&a, "id")), json_get_str(json_get(&b, "id"))) < 0) {
+            hi = &b; lo = &a;
+        }
+        ASSERT(fmx_offer_wire_page(grant, host, hi, true, NULL, &first));
+        const struct json_value *data = json_get(&first, "data");
+        const struct json_value *item = json_at(json_get(data, "offers"), 0);
+        ASSERT_STR_EQ(json_get_str(json_get(item, "id")), json_get_str(json_get(hi, "id")));
+        ASSERT_STR_EQ(json_get_str(json_get(item, "host")), host);
+        ASSERT_STR_EQ(json_get_str(json_get(item, "signer")), "node-b");
+        ASSERT(!json_get(item, "text") && !json_get(item, "body"));
+        ASSERT(json_get_bool(json_get(data, "has_more")));
+        const struct json_value *next = json_get(data, "continuation");
+        ASSERT_STR_EQ(json_get_str(json_get(next, "before_id")), json_get_str(json_get(hi, "id")));
+        ASSERT(fmx_offer_wire_page(grant, host, lo, false, next, &second));
+        ASSERT(json_read(&query, fmx_offer_seen, strlen(fmx_offer_seen)));
+        const struct json_value *sent = json_at(&query, 0);
+        ASSERT_STR_EQ(json_get_str(json_get(sent, "scope")), "fleet");
+        ASSERT_STR_EQ(json_get_str(json_get(sent, "kind")), "offer");
+        ASSERT_STR_EQ(json_get_str(json_get(sent, "host")), host);
+        ASSERT_STR_EQ(json_get_str(json_get(sent, "before_id")), json_get_str(json_get(hi, "id")));
+        data = json_get(&second, "data");
+        ASSERT(!json_get_bool(json_get(data, "has_more")) && !json_get(data, "continuation"));
+        ASSERT_STR_EQ(json_get_str(json_get(json_at(json_get(data, "offers"), 0), "id")),
+                      json_get_str(json_get(lo, "id")));
+        PASS();
+    } _test_next:;
+    json_free(&a); json_free(&b); json_free(&first); json_free(&second); json_free(&query);
+    node_rpc_client_set_test_hook(fmx_no_node); fmx_restore();
+    return failures;
+}
+
+static int fmx_t_offer_invalid_pages(void)
+{
+    int failures = 0;
+    TEST("steer offers: wrong signer, scope, signed room, tampering and no-fit pages never advance") {
+        char host[65]; struct fmx_call call;
+        fmx_isolate("offer_invalid"); ASSERT(fmx_plant_roster(host));
+        static const char *const fields[] = {"host", "scope", "signed_room", "text"};
+        static const char *const values[] = {FMX_ID_A, "public", "other-room", "tampered"};
+        for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+            struct json_value row = {0}, rows = {0};
+            ASSERT(fmx_offer_signed(&row, "READY valid fixture", 0x62));
+            json_set_str((struct json_value *)json_get(&row, fields[i]), values[i]);
+            json_set_array(&rows); ASSERT(json_push_back(&rows, &row) && fmx_offer_body(&rows, true));
+            ASSERT(fmx_offer_begin(&call, NULL, host));
+            ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_UNAVAILABLE", 1));
+            fmx_end(&call); json_free(&rows); json_free(&row);
+        }
+        struct json_value row = {0}, rows = {0};
+        ASSERT(fmx_offer_signed(&row, "READY valid fixture", 0x62));
+        json_set_array(&rows); ASSERT(json_push_back(&rows, &row) && fmx_offer_body(&rows, true));
+        ASSERT(fmx_offer_begin(&call, NULL, host)); call.request.budget_bytes = 1024;
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_BUDGET", 1)); fmx_end(&call);
+        ASSERT(fmx_offer_begin(&call, NULL, host));
+        ASSERT(fmx_run(&call, zcl_native_handle_fleet_steer_brief) && fmx_ok(&call));
+        size_t prefix_budget = json_write(&call.reply.data, NULL, 0) + 1024;
+        fmx_end(&call);
+        struct json_value other = {0};
+        ASSERT(fmx_offer_signed(&other, "READY another valid fixture", 0x62));
+        json_free(&rows); json_set_array(&rows);
+        const struct json_value *hi = &row, *lo = &other;
+        if (strcmp(json_get_str(json_get(hi, "id")), json_get_str(json_get(lo, "id"))) < 0) {
+            hi = &other; lo = &row;
+        }
+        ASSERT(json_push_back(&rows, hi) && json_push_back(&rows, lo) && fmx_offer_body(&rows, true));
+        ASSERT(fmx_offer_begin(&call, NULL, host)); call.request.budget_bytes = prefix_budget;
+        ASSERT(fmx_offer_refused(&call, "STEER_OFFERS_BUDGET", 1)); fmx_end(&call);
+        json_free(&other);
+        json_free(&row); json_free(&rows);
+        PASS();
+    } _test_next:;
+    node_rpc_client_set_test_hook(fmx_no_node); fmx_restore();
+    return failures;
+}
+
 int test_fleet_steer(void);
 int fmx_task_projection_checks(void);
 int test_fleet_steer(void)
 {
     int failures = 0;
+    failures += fmx_t_offer_authority();
+    failures += fmx_t_offer_pages();
+    failures += fmx_t_offer_invalid_pages();
     failures += fmx_t_encoding(0);
     failures += fmx_t_encoding(1);
     failures += fmx_t_encoding(2);

@@ -1344,7 +1344,8 @@ bool zcl_command_registry_input_descriptor(
     if (command_registry_confined_descriptor(spec, key, out)) return true;
     if (command_registry_leaf_special_descriptor(spec, key, out)) return true;
     if (command_registry_dev_control_descriptor(spec, key, out)) return true;
-    if (!strcmp(spec->path, "fleet.board.list") && !strcmp(key, "before_created_at")) {
+    if ((!strcmp(spec->path, "fleet.board.list") || !strcmp(spec->path, "fleet.steer.brief")) &&
+        !strcmp(key, "before_created_at")) {
         out->type = JSON_INT; out->minimum = 1; out->maximum = INT64_MAX; return true;
     }
     if (cr_exact64_field(spec, key)) {

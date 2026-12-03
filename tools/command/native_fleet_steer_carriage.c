@@ -332,6 +332,13 @@ static bool board_identity(const struct json_value *item, struct fleet_board_pos
         zcl_hex_decode_lower(sig, p->signature, sizeof(p->signature));
 }
 
+static bool board_signed_room(const struct json_value *item, struct fleet_board_post *p)
+{
+    const struct json_value *room = json_get(item, "signed_room");
+    return !room || (room->type == JSON_STR &&
+        board_copy(p->room, sizeof(p->room), json_get_str(room)));
+}
+
 bool zcl_fmc_board_post_verify(const struct json_value *item)
 {
     struct fleet_board_post p = {0};
@@ -344,6 +351,7 @@ bool zcl_fmc_board_post_verify(const struct json_value *item)
         board_copy(p.agent, sizeof(p.agent), agent) &&
         board_copy(p.receipt, sizeof(p.receipt), receipt ? receipt : "") &&
         board_copy(p.text, sizeof(p.text), text) && board_numbers(item, &p, text) &&
+        board_signed_room(item, &p) &&
         board_identity(item, &p) && fleet_board_post_verify(&p) == FLEET_BOARD_OK;
 }
 

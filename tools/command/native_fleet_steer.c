@@ -8514,6 +8514,196 @@ static void fmc_private_setup(const struct zcl_command_request *req,
     }
 }
 
+struct fmc_offer_query {
+    const char *host;
+    const char *before_id;
+    int64_t before;
+    int64_t limit;
+};
+
+static bool fmc_object_unique(const struct json_value *o);
+
+static bool fmc_offer_keys(const struct json_value *in)
+{
+    static const char *const keys[] = {"grant", "offer_host", "limit", "before_created_at", "before_id", "json"};
+    for (size_t i = 0; i < in->num_children; i++) {
+        bool found = false;
+        for (size_t j = 0; j < sizeof(keys) / sizeof(keys[0]); j++)
+            if (!strcmp(in->keys[i], keys[j])) found = true;
+        if (!found) return false;
+    }
+    const struct json_value *grant = json_get(in, "grant"), *plain = json_get(in, "json");
+    return (!grant || grant->type == JSON_STR) && (!plain || plain->type == JSON_BOOL);
+}
+
+static bool fmc_offer_cursor(const struct json_value *in, struct fmc_offer_query *q)
+{
+    const struct json_value *at = json_get(in, "before_created_at");
+    const struct json_value *id = json_get(in, "before_id");
+    uint8_t decoded[32];
+    if (!at && !id) return true;
+    if (!at || !id || at->type != JSON_INT || json_get_int(at) <= 0 ||
+        id->type != JSON_STR || !zcl_hex_decode_lower(json_get_str(id), decoded, 32))
+        return false;
+    q->before = json_get_int(at);
+    q->before_id = json_get_str(id);
+    return true;
+}
+
+static bool fmc_offer_input(const struct zcl_command_request *req, struct fmc_offer_query *q)
+{
+    const struct json_value *host = json_get(req->input, "offer_host");
+    const struct json_value *limit = json_get(req->input, "limit");
+    uint8_t decoded[32];
+    if (!fmc_object_unique(req->input) || !fmc_offer_keys(req->input) ||
+        (req->cursor && req->cursor[0])) return false;
+    if (!host || host->type != JSON_STR ||
+        !zcl_hex_decode_lower(json_get_str(host), decoded, sizeof(decoded))) return false;
+    q->host = json_get_str(host);
+    q->limit = limit ? json_get_int(limit) : 20;
+    if (limit && limit->type != JSON_INT) return false;
+    return q->limit >= 1 && q->limit <= 20 && fmc_offer_cursor(req->input, q);
+}
+
+static bool fmc_offer_query_write(struct json_value *in, const struct fmc_offer_query *q)
+{
+    return json_push_kv_str(in, "kind", "offer") &&
+        json_push_kv_str(in, "scope", "fleet") &&
+        json_push_kv_str(in, "host", q->host) && json_push_kv_int(in, "limit", q->limit) &&
+        (!q->before_id || (json_push_kv_int(in, "before_created_at", q->before) &&
+                          json_push_kv_str(in, "before_id", q->before_id)));
+}
+
+static bool fmc_offer_before(const struct json_value *row, int64_t at, const char *id)
+{
+    int64_t created = json_get_int(json_get(row, "created_at"));
+    return !id || created < at || (created == at &&
+        strcmp(fmc_row_field(row, "id"), id) < 0);
+}
+
+static bool fmc_offer_row(struct json_value *out, const struct json_value *row,
+                          const struct fmc_offer_query *q, const char *signer)
+{
+    if (!fmc_object_unique(row) || strcmp(fmc_row_field(row, "host"), q->host) ||
+        strcmp(fmc_row_field(row, "kind"), "offer") || !zcl_fmc_board_post_verify(row))
+        return false;
+    json_set_object(out);
+    return json_push_kv_str(out, "id", fmc_row_field(row, "id")) &&
+        json_push_kv_str(out, "host", q->host) && json_push_kv_str(out, "signer", signer) &&
+        json_push_kv(out, "created_at", json_get(row, "created_at"));
+}
+
+static bool fmc_offer_rows(struct json_value *out, const struct json_value *rows,
+                           const struct fmc_offer_query *q, const char *signer, int64_t deadline)
+{
+    int64_t at = q->before;
+    const char *id = q->before_id;
+    for (size_t i = 0; i < json_size(rows); i++) {
+        const struct json_value *row = json_at(rows, i);
+        struct json_value item = {0};
+        bool ok = platform_time_monotonic_ms() < deadline &&
+            fmc_offer_before(row, at, id) && fmc_offer_row(&item, row, q, signer) &&
+            json_push_back(out, &item);
+        json_free(&item);
+        if (!ok) return false;
+        at = json_get_int(json_get(row, "created_at"));
+        id = fmc_row_field(row, "id");
+    }
+    return true;
+}
+
+static bool fmc_offer_continuation(struct json_value *out, const struct json_value *data,
+                                   const struct json_value *rows, const struct fmc_offer_query *q)
+{
+    const struct json_value *more = json_get(data, "has_more");
+    if (!more || more->type != JSON_BOOL || !json_push_kv(out, "has_more", more)) return false;
+    if (!json_get_bool(more)) return true;
+    const struct json_value *last = json_at(rows, json_size(rows) - 1);
+    const struct json_value *at = json_get(data, "next_created_at");
+    const char *id = fmc_row_field(data, "next_id");
+    if (!last || !at || at->type != JSON_INT || json_get_int(at) <= 0 ||
+        json_get_int(at) != json_get_int(json_get(last, "created_at")) ||
+        strcmp(id, fmc_row_field(last, "id"))) return false;
+    struct json_value cursor = {0};
+    json_set_object(&cursor);
+    bool ok = json_push_kv_str(&cursor, "offer_host", q->host) &&
+        json_push_kv_int(&cursor, "limit", q->limit) &&
+        json_push_kv_int(&cursor, "before_created_at", json_get_int(at)) &&
+        json_push_kv_str(&cursor, "before_id", id) &&
+        json_push_kv(out, "continuation", &cursor);
+    json_free(&cursor);
+    return ok;
+}
+
+static bool fmc_offer_page(struct json_value *out, const struct json_value *data,
+                           const struct fmc_offer_query *q, const char *signer, int64_t deadline)
+{
+    const struct json_value *rows = json_get(data, "posts");
+    struct json_value selected = {0};
+    json_set_array(&selected);
+    bool ok = rows && rows->type == JSON_ARR && json_size(rows) <= (size_t)q->limit &&
+        fmc_offer_rows(&selected, rows, q, signer, deadline) &&
+        json_push_kv_str(out, "offer_host", q->host) &&
+        json_push_kv_str(out, "scope", "fleet") &&
+        json_push_kv(out, "offers", &selected) && fmc_offer_continuation(out, data, rows, q);
+    json_free(&selected);
+    return ok;
+}
+
+static void fmc_do_offers(const struct zcl_command_request *req,
+                          struct zcl_command_reply *reply, const struct fmc_caller *who)
+{
+    int64_t deadline = platform_time_monotonic_ms() + ZCL_COMMAND_LATENCY_BUDGET_FAST_MS - FMC_BRIEF_FINISH_RESERVE_MS;
+    struct fmc_offer_query q = {0};
+    char signer[64];
+    if (!fmc_routes_allowed(who)) {
+        fmc_fail(reply, "STEER_OFFERS_PRIVATE", "offer discovery requires brief and send scopes", "grant scopes");
+        return;
+    }
+    if (!fmc_offer_input(req, &q)) {
+        fmc_fail(reply, "STEER_OFFERS_INPUT", "use offer_host, limit 1..20 and a paired board cursor without mail modes", "offer_host/cursor");
+        return;
+    }
+    if (!zcl_devagent_boardmail_peer_name(q.host, signer, sizeof(signer))) {
+        fmc_fail(reply, "STEER_OFFERS_SIGNER", "offer_host is not a verified enrolled board signer", "offer_host");
+        return;
+    }
+    struct fmc_sub sub;
+    fmc_sub_begin(&sub, "zcl.fleet_board_list.v1", req, "fleet.board.list");
+    bool ok = sub.valid && platform_time_monotonic_ms() < deadline && fmc_offer_query_write(&sub.input, &q);
+    if (ok) {
+        zcl_native_fleet_board_list_until(&sub.request, &sub.reply, deadline);
+        sub.ran = true;
+        ok = fmc_sub_ok(&sub) && fmc_offer_page(&reply->data, &sub.reply.data, &q, signer, deadline);
+    }
+    fmc_sub_end(&sub);
+    if (!ok || json_write(&reply->data, NULL, 0) > fmc_brief_data_budget(req)) {
+        json_free(&reply->data); json_set_object(&reply->data);
+        fmc_fail(reply, ok ? "STEER_OFFERS_BUDGET" : "STEER_OFFERS_UNAVAILABLE",
+            ok ? "keep the cursor and lower limit or increase the response byte budget" :
+                 "the complete verified offer page did not answer; keep the cursor and retry or lower limit",
+            "fleet.board.list/budget");
+        return;
+    }
+    reply->status = ZCL_COMMAND_STATUS_PASSED;
+    reply->exit_code = 0;
+}
+
+static void fmc_do_brief(const struct zcl_command_request *req,
+                          struct zcl_command_reply *reply, const struct fmc_caller *who);
+
+static void fmc_do_brief_mode(const struct zcl_command_request *req,
+                         struct zcl_command_reply *reply,
+                         const struct fmc_caller *who)
+{
+    if (json_get(req->input, "offer_host") || json_get(req->input, "before_created_at") ||
+        json_get(req->input, "before_id")) {
+        fmc_do_offers(req, reply, who);
+        return;
+    }
+    fmc_do_brief(req, reply, who);
+}
+
 static void fmc_do_brief(const struct zcl_command_request *req,
                          struct zcl_command_reply *reply,
                          const struct fmc_caller *who)
@@ -11201,9 +11391,9 @@ void zcl_native_handle_fleet_steer_brief(
     const struct zcl_command_request *request, struct zcl_command_reply *reply)
 {
     fmc_enter_who(request, reply, "brief",
-                  "fleet.steer.brief takes grant,since,limit,json,changes_only,generation,all; "
+                  "fleet.steer.brief takes grant,since,limit,json,changes_only,generation,all or offer_host,before_created_at,before_id; "
                   "all=true shows stale observations, not remote state",
-                  fmc_do_brief);
+                  fmc_do_brief_mode);
 }
 
 void zcl_native_handle_fleet_steer_send(

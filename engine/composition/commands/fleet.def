@@ -722,40 +722,30 @@ ZCL_COMMAND_BRANCH("fleet.steer", "fleet",
 ZCL_COMMAND_READY_READ(
     "fleet.steer.brief", "fleet.steer", "",
     "One-call fleet brief: tasks, workers, blockers, capacity, candidates",
-    "missing[]/ages name unavailable sources. "
-    "agents: observed names, not liveness. mailbox_directory: "
-    "verified self_label and other_verified_boxes labels, not delivery or liveness; "
-    "local/broadcast/ref routes omitted. "
-    "workers: newest16 and total/exact/truncated; receiver=/worker= evidence "
-    "or local resident. working: running queue or claimed nonterminal ref; "
-    "blocked: refusal, unclaimable queue or failed intake; idle: evidence "
-    "within 900s and no open work. Bare names/processes prove no work. "
-    "Session freshness differs from activity; sessions_active_reported "
-    "are self-reports, not model turns. Unknown "
-    "numbers null; capacity known/reason; tokens require receipts. "
-    "Delivery/answer states; reply_to_origin is heuristic. "
-    "Own outbox proves no delivery; recipient reply/ACK under "
-    "ref required. Queued age>120s: no_receiver without later liveness, "
-    "carriage_blocked on a hard local fault, otherwise overdue with liveness "
-    "or unavailable carriage evidence. stale_worker_directives retains the "
-    "inclusive queued total; overdue_worker_directives counts overdue only. "
-    "Blockers newest8, rest counted. tasks: bounded local queue/landing attempts "
-    "with identity/owner/dependency/proof/detail, not canonical joins. "
-    "review/publication unknown; tasks_inventory_complete=false. "
-    "json=true omits screen. all=false: compact, stale rows counted "
-    "(stale_omitted), list heads, no prose. "
-    "changes_only=true needs token since; mail changes, "
-    "no snapshots. Token since: "
-    "start 0|seq.max:0, pass back cursor_token until changes_truncated=false. "
-    "Each change appears once; an empty tail poll is one small reply. "
-    "Omitted rows remain pending; zero-fit pages refuse without advance. "
-    "Token pages omit screen; integer since is lossy. "
-    "changes_truncated/changes_dropped and budget_truncated "
-    "report cuts. caller: grant mode/sender label or null+reason/scopes/"
-    "expiry, never grant id; local operator: mode only. Read-only.", 65536,
+    "offer_host opts into one offer page on this node for an exact enrolled "
+    "board signer. Requires brief+send or local operator; limit 1..20, paired "
+    "before_created_at/before_id, no mail modes. Returns IDs/signers and "
+    "has_more/continuation, no bodies; evidence reads exact posts. Invalid or "
+    "oversized pages refuse without advance. Default: missing[]/ages name "
+    "unavailable sources. Observed agents/sessions and verified mailbox_directory "
+    "labels prove no liveness or delivery. Workers: newest16, total/exact/truncated; "
+    "working means running/claimed work, blocked means refusal/intake failure, "
+    "idle means evidence within 900s and no open work. Unknown numbers null; "
+    "tokens need receipts. Own outbox proves no delivery; require same-ref "
+    "receiver reply/ACK. Queued>120s: no_receiver without later liveness, "
+    "carriage_blocked on hard local fault, otherwise overdue. "
+    "stale_worker_directives includes all stale queued; overdue counts overdue only. "
+    "Blockers newest8, rest counted. tasks are bounded local attempts, not canonical "
+    "joins; review/publication unknown, tasks_inventory_complete=false. "
+    "json=true omits screen; all=false is compact with stale_omitted counts. "
+    "changes_only=true needs token since and omits snapshots. Start 0|seq.max:0, "
+    "pass cursor_token until changes_truncated=false. Omitted rows stay pending; "
+    "zero-fit pages refuse without advance. Integer since is lossy; "
+    "changes_dropped/budget_truncated report cuts. caller reports mode, sender, "
+    "scopes/expiry or null+reason, never grant id. Read-only.", 65536,
     "fleet,steer,brief,steering,chatgpt,cursor,agents,blockers,capacity",
     "zcl.fleet_steer_brief.input.v1", "zcl.fleet_steer_brief.v1",
-    "grant,since,limit,json,changes_only,generation,all", "",
+    "grant,since,limit,json,changes_only,generation,all,offer_host,before_created_at,before_id", "",
     "z23 fleet steer brief",
     ZCL_COMMAND_LAYER_OPS, ZCL_COMMAND_SCOPE_LOCAL,
     ZCL_COMMAND_AUTH_OPERATOR, ZCL_COMMAND_LATENCY_FAST,

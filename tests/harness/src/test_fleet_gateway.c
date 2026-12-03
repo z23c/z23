@@ -3585,6 +3585,10 @@ static int gw_t_brief_schema(void)
         ASSERT(gw_body_has(b, "\"changes_only\":{\"type\":\"boolean\""));
         ASSERT(gw_body_has(b, "valid composite cursor_token or since"));
         ASSERT(gw_body_has(b, "mutually exclusive with since"));
+        ASSERT(gw_body_has(b, "\"offer_host\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{64}$\""));
+        ASSERT(gw_body_has(b, "\"before_created_at\":{\"type\":\"integer\",\"minimum\":1}"));
+        ASSERT(gw_body_has(b, "\"before_id\":{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{64}$\"}"));
+        ASSERT(gw_body_has(b, "Requires brief and send scopes"));
         ASSERT(gw_body_has(b, "\"name\":\"steer_mailbox\""));
         ASSERT(gw_body_has(b, "\"anyOf\":[{\"type\":\"string\",\"minLength\":1},{\"type\":\"integer\",\"minimum\":0}]"));
         ASSERT(gw_body_has(b, "cursor_token"));
@@ -3668,10 +3672,36 @@ _test_next:;
     return failures;
 }
 
+static int gw_t_offer_discovery(void)
+{
+    int failures = 0;
+    TEST("gateway: private offer selectors reach native authorization and reject mixed mail") {
+        const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
+        char gid[64], args[512]; int st = 0; char *b;
+        ASSERT(gw_mint(node, "brief", gid));
+        snprintf(args, sizeof(args), "{\"grant\":\"%s\",\"offer_host\":\""
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", gid);
+        b = gw_tool("steer_brief", args, 801, &st);
+        ASSERT(b != NULL && gw_body_has(b, "STEER_OFFERS_PRIVATE")); free(b);
+        ASSERT(gw_mint(node, "brief,send", gid));
+        snprintf(args, sizeof(args), "{\"grant\":\"%s\",\"offer_host\":\""
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"since\":0}", gid);
+        b = gw_tool("steer_brief", args, 802, &st);
+        ASSERT(b != NULL && gw_body_has(b, "STEER_OFFERS_INPUT")); free(b);
+        snprintf(args, sizeof(args), "{\"grant\":\"%s\",\"offer_host\":\""
+                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"limit\":1}", gid);
+        b = gw_tool("steer_brief", args, 803, &st);
+        ASSERT(b != NULL && gw_body_has(b, "STEER_OFFERS_SIGNER")); free(b);
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 static int gw_t_brief_token(void)
 {
     int failures = 0;
     failures += gw_t_brief_schema();
+    failures += gw_t_offer_discovery();
 
     TEST("gateway: a token since carries a lower-seq row exactly once") {
         const char *node = gw_bin("Z23_TEST_NODE_BIN", GW_TEST_NODE_DEFAULT);
