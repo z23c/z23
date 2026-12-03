@@ -56,6 +56,7 @@
 #include "util/storage_pacing.h"
 #include "util/boot_scan.h"
 #include "util/hw_profile.h"
+#include "util/mem_pressure.h"
 #include "storage/block_index_projection.h"
 #include "storage/progress_store.h"
 #include "storage/memory_profile.h"
@@ -1571,6 +1572,63 @@ static int run_cache_file(int *failures)
  * folding PRAGMA values the PROGRESS_STORE_{CACHE,MMAP}_CEIL_* clamps
  * (storage/memory_profile.h) produce for this host's measured RAM — so
  * widening or deleting those ceilings turns this case red. */
+static void bip_pressure_tick(int64_t used)
+{
+    struct os_proc_mem mem = {
+        .rss_bytes = used, .cgroup_current = used,
+        .cgroup_high = 1000, .cgroup_max = -1,
+        .sys_total_bytes = -1, .sys_avail_bytes = -1,
+    };
+    os_proc_mem_set_override(&mem);
+    mem_pressure_poll_tick();
+}
+
+static void bip_pressure_pages(block_index_projection_t *p, int64_t used,
+                               int *failures)
+{
+    BIP_CHECK("pressure: populate disposable page cache",
+        sqlite3_exec(p->db,
+            "PRAGMA cache_size=-65536;"
+            "CREATE TABLE IF NOT EXISTS pressure_fixture(v BLOB);"
+            "DELETE FROM pressure_fixture;"
+            "INSERT INTO pressure_fixture VALUES(zeroblob(1048576));"
+            "SELECT v FROM pressure_fixture;", NULL, NULL, NULL) == SQLITE_OK);
+    int before = 0, after = 0, high = 0;
+    BIP_CHECK("pressure: read populated cache bytes",
+        sqlite3_db_status(p->db, SQLITE_DBSTATUS_CACHE_USED,
+                          &before, &high, 0) == SQLITE_OK);
+    bip_pressure_tick(used);
+    BIP_CHECK("pressure: high/critical selects registered sink",
+        mem_pressure_current() == (used == 800 ? MEM_HIGH : MEM_CRITICAL));
+    BIP_CHECK("pressure: lowers ceiling to steady",
+        bip_pragma_cache_size(p) == -(int64_t)BIP_STEADY_PAGE_CACHE_KIB);
+    BIP_CHECK("pressure: releases resident SQLite pages",
+        sqlite3_db_status(p->db, SQLITE_DBSTATUS_CACHE_USED,
+                          &after, &high, 0) == SQLITE_OK && after < before);
+}
+
+static void bip_pressure_lifecycle(block_index_projection_t *p, int *failures)
+{
+    bip_pressure_tick(100);
+    BIP_CHECK("pressure: nominal keeps elevated cache",
+        mem_pressure_current() == MEM_NOMINAL &&
+        bip_pragma_cache_size(p) == -(int64_t)BIP_PAGE_CACHE_KIB);
+    bip_pressure_tick(600);
+    BIP_CHECK("pressure: elevated keeps elevated cache",
+        mem_pressure_current() == MEM_ELEVATED &&
+        bip_pragma_cache_size(p) == -(int64_t)BIP_PAGE_CACHE_KIB);
+    pthread_mutex_lock(&p->mu);
+    int64_t start = platform_time_monotonic_ms();
+    bip_pressure_tick(950);
+    int64_t elapsed = platform_time_monotonic_ms() - start;
+    pthread_mutex_unlock(&p->mu);
+    BIP_CHECK("pressure: busy projection skips immediately",
+        elapsed >= 0 && elapsed < 1000 &&
+        bip_pragma_cache_size(p) == -(int64_t)BIP_PAGE_CACHE_KIB);
+    bip_pressure_pages(p, 800, failures);
+    bip_pressure_pages(p, 950, failures);
+}
+
 static int run_release_steady_cache(int *failures)
 {
     int start_failures = *failures;
@@ -1585,6 +1643,7 @@ static int run_release_steady_cache(int *failures)
         }
     }
     unsetenv("ZCL_BIP_PAGE_CACHE_KIB");
+    mem_pressure_reset_for_testing();
 
     char dir[256]; test_make_tmpdir(dir, sizeof(dir), "bip", "steady");
     char el_path[320]; snprintf(el_path, sizeof(el_path), "%s/log.bin", dir);
@@ -1599,6 +1658,7 @@ static int run_release_steady_cache(int *failures)
     if (!p) { event_log_close(log); goto done; }
     BIP_CHECK("steady: open applies full ceiling",
               bip_pragma_cache_size(p) == -(int64_t)BIP_PAGE_CACHE_KIB);
+    bip_pressure_lifecycle(p, failures);
     BIP_CHECK("steady: release succeeds",
               block_index_projection_release_cache(p) >= 0);
     BIP_CHECK("steady: release resets to steady ceiling",
@@ -1606,6 +1666,9 @@ static int run_release_steady_cache(int *failures)
     BIP_CHECK("steady: mmap stays at BIP_MMAP_BYTES",
               bip_pragma_mmap_bytes(p) == (int64_t)BIP_MMAP_BYTES);
     block_index_projection_close(p);
+    bip_pressure_tick(950);
+    BIP_CHECK("pressure: closed handle safely detached",
+              mem_pressure_current() == MEM_CRITICAL);
 
     setenv("ZCL_BIP_PAGE_CACHE_KIB", "4096", 1);
     p = block_index_projection_open(db_path, log);
@@ -1620,6 +1683,8 @@ static int run_release_steady_cache(int *failures)
     event_log_close(log);
     bip_cleanup_dir(dir);
 done:
+    os_proc_mem_set_override(NULL);
+    mem_pressure_reset_for_testing();
     if (had)
         setenv("ZCL_BIP_PAGE_CACHE_KIB", saved, 1);
     else

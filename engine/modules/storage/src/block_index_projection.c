@@ -34,6 +34,7 @@
 #include "util/boot_status.h"
 #include "util/log_macros.h"
 #include "util/safe_alloc.h"
+#include "util/mem_pressure.h"
 #include "crypto/sha3.h"
 #include "platform/file_metadata.h"
 #if !defined(_WIN32)
@@ -60,6 +61,56 @@
 /* ── singleton glue (boot wires this; native diagnostics read it) ──── */
 
 static _Atomic(block_index_projection_t *) g_singleton = NULL;
+
+/* The registry retains the static sink forever. Slots pin live handles while
+ * shrinking; close detaches before touching db or mu. Lock order is slots ->
+ * mu, with both acquired only by trylock on the health sweeper path. */
+static pthread_mutex_t g_bip_pressure_mu = PTHREAD_MUTEX_INITIALIZER;
+static block_index_projection_t *g_bip_pressure_slots[4];
+
+static void bip_pressure_shrink(enum mem_pressure_level level, void *ctx)
+{
+    (void)ctx;
+    if (level < MEM_HIGH || pthread_mutex_trylock(&g_bip_pressure_mu) != 0)
+        return;
+    for (size_t i = 0; i < 4; i++) {
+        if (g_bip_pressure_slots[i])
+            (void)block_index_projection_release_cache(g_bip_pressure_slots[i]);
+    }
+    pthread_mutex_unlock(&g_bip_pressure_mu);
+}
+
+static struct mem_pressure_sink g_bip_pressure_sink = {
+    .name = "block_index_projection",
+    .shrink = bip_pressure_shrink,
+};
+
+static bool bip_pressure_attach(block_index_projection_t *p)
+{
+    bool attached = false;
+    pthread_mutex_lock(&g_bip_pressure_mu);
+    for (size_t i = 0; i < 4; i++) {
+        if (g_bip_pressure_slots[i]) continue;
+        if (mem_pressure_register_sink(&g_bip_pressure_sink)) {
+            g_bip_pressure_slots[i] = p;
+            attached = true;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_bip_pressure_mu);
+    if (!attached)
+        LOG_WARN("block_index_projection", "pressure sink registration or slots unavailable");
+    return attached;
+}
+
+static void bip_pressure_detach(block_index_projection_t *p)
+{
+    pthread_mutex_lock(&g_bip_pressure_mu);
+    for (size_t i = 0; i < 4; i++) {
+        if (g_bip_pressure_slots[i] == p) g_bip_pressure_slots[i] = NULL;
+    }
+    pthread_mutex_unlock(&g_bip_pressure_mu);
+}
 
 block_index_projection_t *block_index_projection_singleton(void)
 {
@@ -307,6 +358,11 @@ block_index_projection_t *block_index_projection_open(const char *path,
     p->replace_collisions_total= meta_get_u64(db, "replace_collisions_total", 0);
     p->last_catch_up_ms        = (int64_t)meta_get_u64(db, "last_catch_up_ms", 0);
 
+    if (!bip_pressure_attach(p)) {
+        block_index_projection_close(p);
+        return NULL;
+    }
+
     fprintf(stderr,  // obs-ok:block-index-projection-lifecycle
             "[block_index_projection] opened %s (WAL, "
             "last_consumed_offset=%" PRIu64 ", events_total=%" PRIu64 ")\n",
@@ -317,6 +373,7 @@ block_index_projection_t *block_index_projection_open(const char *path,
 void block_index_projection_close(block_index_projection_t *p)
 {
     if (!p) return;
+    bip_pressure_detach(p);
     pthread_mutex_lock(&p->mu);
     if (p->db) {
         checkpoint_wal(p->db, "on close");
