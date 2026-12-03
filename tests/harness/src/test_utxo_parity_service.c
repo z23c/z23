@@ -371,6 +371,33 @@ static int64_t parity_dump_int(const char *field)
     return out;
 }
 
+static int case_tip_height_syntax(void)
+{
+    int failures = 0;
+    TEST("utxo_parity: tip frontier requires an exact nonnegative int32 field") {
+        const char *invalid[] = {"+2147483647", "-1", " 2147483647", "2147483648",
+            "9999999999999999999999999999999999", "2147483647x", "2147483647.0",
+            "2147483647\treason=x", "", "\x80"};
+        utxo_parity_reset_for_test();
+        utxo_parity_observe_finalization();
+        event_emitf(EV_CHAIN_TIP_COMMIT, 0, "from=0 to=1 reason=test");
+        ASSERT(parity_dump_int("finalized_frontier") == 1);
+        for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+            event_emitf(EV_CHAIN_TIP_COMMIT, 0, "from=1 to=%s reason=test", invalid[i]);
+            ASSERT(parity_dump_int("finalized_frontier") == 1);
+        }
+        event_emitf(EV_CHAIN_TIP_COMMIT, 0, "from=1 upto=2147483647 reason=test");
+        ASSERT(parity_dump_int("finalized_frontier") == 1);
+        event_emitf(EV_CHAIN_TIP_COMMIT, 0, "from=1 to=0 reason=test");
+        ASSERT(parity_dump_int("finalized_frontier") == 1);
+        event_emitf(EV_CHAIN_TIP_COMMIT, 0, "from=1 to=2147483647 reason=test");
+        ASSERT(parity_dump_int("finalized_frontier") == INT32_MAX);
+        utxo_parity_reset_for_test();
+        PASS();
+    } _test_next:;
+    return failures;
+}
+
 /* Read one bool field out of the parity service state dump. */
 static bool parity_dump_bool(const char *field)
 {
@@ -880,6 +907,7 @@ int test_utxo_parity_service(void)
      * table) so the EV_OPERATOR_NEEDED page reaches our observer even under
      * ZCL_TEST_ONLY, which skips the full-harness event_log_init. */
     event_log_init();
+    failures += case_tip_height_syntax();
     failures += case_match_no_page();
     failures += case_mismatch_pages();
     failures += case_coarse_never_pages();

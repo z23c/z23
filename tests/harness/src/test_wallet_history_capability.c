@@ -351,10 +351,38 @@ static bool bound_case(void)
     return ok;
 }
 
+static bool malformed_bound_case(const char *name)
+{
+    struct history_fixture f = {0};
+    if (!fixture(&f)) { cleanup(&f); return false; }
+    char renamed_block[PATH_MAX];
+    bool ok = path(renamed_block, f.blocks, name) && !rename(f.block, renamed_block);
+    uint8_t snapshot[32] = {1}, history_root[32];
+    char root[PATH_MAX], lock[PATH_MAX], original_root[PATH_MAX], original_lock[PATH_MAX];
+    ok = ok && bound_name_fixture(&f, snapshot, history_root, root, lock, original_root, original_lock);
+    struct wallet_history_capability cap;
+    wallet_history_capability_init(&cap);
+    ok = ok && !wallet_history_capability_acquire_bound(&cap, f.root, snapshot, history_root).ok;
+    wallet_history_capability_release(&cap);
+    cleanup(&f);
+    return ok;
+}
+
+static bool malformed_bound_cases(void)
+{
+    const char *names[] = {"blk.dat", "blk0000.dat", "blk000000.dat", "blk+0000.dat",
+        "blk-0000.dat", "blk 0000.dat", "blk00000.datx", "blk00000xdat", "blk00253.dat",
+        "blk99999.dat", "blk0000\x80.dat"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!malformed_bound_case(names[i])) return false;
+    return true;
+}
+
 int test_wallet_history_capability(void)
 {
     int failures = 0;
     if (!bound_case()) { printf("history capability bound recovery failed\n"); failures++; }
+    if (!malformed_bound_cases()) { printf("history capability malformed block name accepted\n"); failures++; }
     for (unsigned i = 0; i <= 10; i++) if (!run_case(i)) { printf("history capability case %u failed\n", i); failures++; }
     if (!cancel_cases()) { printf("history capability cancellation failed\n"); failures++; }
     struct history_fixture f = {0};

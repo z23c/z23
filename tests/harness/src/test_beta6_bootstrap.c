@@ -161,6 +161,115 @@ static bool fixture_anchor(const char *dir, const char *line)
     return fclose(f) == 0;
 }
 
+#define SIDECAR_TEST_HASH "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+static bool sidecar_record_accepts(const char *dir, const char *record, bool meta,
+                                  int32_t expected_height)
+{
+    char path[1100];
+    struct uint256 block, chainstate;
+    int32_t height = -1;
+    if (!fixture_anchor(dir, record))
+        return false;
+    snprintf(path, sizeof(path), "%s.anchor", dir);
+    struct zcl_result result = meta ?
+        beta6_bs_read_meta_sidecar(path, &height, &block, &chainstate) :
+        beta6_bs_read_height_hash_sidecar(path, &height, &block);
+    if (expected_height < 0)
+        return !result.ok;
+    return result.ok && height == expected_height;
+}
+
+static bool strict_sidecar_records(const char *dir)
+{
+    static const char *bad_heights[] = {
+        "-1", "+1", "2147483648", "4294967296", "4294967297",
+        "999999999999999999999999999999", "1x", "0x1", "1.0"
+    };
+    static const char *bad_hashes[] = {
+        "", "abcd", SIDECAR_TEST_HASH "0", SIDECAR_TEST_HASH "g",
+        "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    };
+    char line[256];
+    for (size_t i = 0; i < sizeof(bad_heights) / sizeof(bad_heights[0]); i++) {
+        snprintf(line, sizeof(line), "%s " SIDECAR_TEST_HASH, bad_heights[i]);
+        if (!sidecar_record_accepts(dir, line, false, -1))
+            return false;
+        snprintf(line, sizeof(line), "%s " SIDECAR_TEST_HASH " " SIDECAR_TEST_HASH,
+                 bad_heights[i]);
+        if (!sidecar_record_accepts(dir, line, true, -1))
+            return false;
+    }
+    for (size_t i = 0; i < sizeof(bad_hashes) / sizeof(bad_hashes[0]); i++) {
+        snprintf(line, sizeof(line), "1 %s", bad_hashes[i]);
+        if (!sidecar_record_accepts(dir, line, false, -1))
+            return false;
+        snprintf(line, sizeof(line), "1 " SIDECAR_TEST_HASH " %s", bad_hashes[i]);
+        if (!sidecar_record_accepts(dir, line, true, -1))
+            return false;
+        snprintf(line, sizeof(line), "1 %s " SIDECAR_TEST_HASH, bad_hashes[i]);
+        if (!sidecar_record_accepts(dir, line, true, -1))
+            return false;
+    }
+    return sidecar_record_accepts(dir, "0 " SIDECAR_TEST_HASH "\t", false, 0) &&
+        sidecar_record_accepts(dir, "2147483647 " SIDECAR_TEST_HASH " "
+                               SIDECAR_TEST_HASH, true, INT32_MAX) &&
+        sidecar_record_accepts(dir, "1 " SIDECAR_TEST_HASH " extra", false, -1) &&
+        sidecar_record_accepts(dir, "1 " SIDECAR_TEST_HASH " " SIDECAR_TEST_HASH
+                               " extra", true, -1);
+}
+
+static bool sidecar_bytes_refused(const char *record, const char *bytes, size_t size)
+{
+    char path[1100];
+    snprintf(path, sizeof(path), "%s.anchor", record);
+    FILE *file = fopen(path, "wb");
+    if (!file)
+        return false;
+    bool written = fwrite(bytes, 1, size, file) == size;
+    int closed = fclose(file);
+    if (!written || closed != 0)
+        return false;
+    int32_t height;
+    struct uint256 block, chainstate;
+    return !beta6_bs_read_height_hash_sidecar(path, &height, &block).ok &&
+           !beta6_bs_read_meta_sidecar(path, &height, &block, &chainstate).ok;
+}
+
+static bool strict_sidecar_regressions(void)
+{
+    char dir[512], record[1024], oversized[300];
+    test_make_tmpdir(dir, sizeof(dir), "beta6_bootstrap", "strict_sidecar");
+    snprintf(record, sizeof(record), "%s/record", dir);
+    memset(oversized, ' ', sizeof(oversized));
+    memcpy(oversized, "1 " SIDECAR_TEST_HASH, 66);
+    static const char embedded[] = "1 " SIDECAR_TEST_HASH "\0 extra";
+    bool ok = strict_sidecar_records(record) &&
+        sidecar_bytes_refused(record, oversized, sizeof(oversized)) &&
+        sidecar_bytes_refused(record, embedded, sizeof(embedded) - 1);
+    test_rm_rf(dir);
+    return ok;
+}
+
+static bool strict_quota_regressions(void)
+{
+    static const char *invalid[] = {
+        "+1.2.3.4", "-1.2.3.4", "-1.0.0.0", " 1.2.3.4", "1.2.3.4 ",
+        "01.2.3.4", "1.02.3.4", "1.2.003.4", "1.2.3.04",
+        "256.2.3.4", "1.2.3.256", "1.2.3", "1.2.3.4.5",
+        "4294967297.2.3.4", "4294967296.0.0.0", "1.2.3.4x", "1..3.4", "1.2.3.0000"
+    };
+    char key[80];
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        if (!beta6_bs_quota_key(invalid[i], key, sizeof(key)).ok)
+            return false;
+        if (strcmp(key, invalid[i]) != 0)
+            return false;
+    }
+    return beta6_bs_quota_key("0.255.0.255", key, sizeof(key)).ok &&
+           strcmp(key, "v4/24:0.255.0") == 0;
+}
+
 /* A serve tree whose .anchor names the compiled beta6 anchor, so arming it
  * exercises the real anchor resolution rather than a stub. */
 static bool fixture_build(const char *dir)
@@ -514,6 +623,7 @@ int test_beta6_bootstrap(void)
     /* ───────────────────── compiled anchors + sidecars ───────────────── */
 
     TEST("the compiled beta6 anchor matches only its exact height and hash") {
+        ASSERT(strict_sidecar_regressions());
         size_t count = 0;
         const struct beta6_bs_anchor *anchors = beta6_bs_anchors(&count);
         ASSERT(anchors != NULL);
@@ -909,6 +1019,7 @@ int test_beta6_bootstrap(void)
     /* ──────────────────────── per-address quota ─────────────────────── */
 
     TEST("quota buckets collapse to the IPv4 /24 and the IPv6 /64") {
+        ASSERT(strict_quota_regressions());
         char key[80];
         ASSERT(beta6_bs_quota_key("203.0.113.7", key, sizeof(key)).ok);
         ASSERT_STR_EQ(key, "v4/24:203.0.113");

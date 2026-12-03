@@ -44,11 +44,22 @@ static bool same(const struct stat *a, const struct stat *b)
     return a->st_uid == b->st_uid && a->st_mode == b->st_mode && a->st_nlink == b->st_nlink &&
         platform_positioned_file_snapshot_equal(&left, &right);
 }
+static bool block_index(const char *text, unsigned count, unsigned *index)
+{
+    if (strncmp(text, "blk", 3)) return false;
+    unsigned n = 0;
+    for (unsigned i = 3; i < 8; i++) {
+        if (text[i] < '0' || text[i] > '9') return false;
+        n = n * 10 + (unsigned)(text[i] - '0');
+    }
+    if (strcmp(text + 8, ".dat") || n >= count) return false;
+    *index = n;
+    return true;
+}
 static bool block_name(const char *text, unsigned count)
 {
-    unsigned n; char extra, name[16];
-    return sscanf(text, "blk%5u.dat%c", &n, &extra) == 1 && n < count &&
-        snprintf(name, sizeof(name), "blk%05u.dat", n) == 12 && !strcmp(name, text);
+    unsigned index;
+    return block_index(text, count, &index);
 }
 static bool inventory_name(const char *text, bool root, unsigned count)
 {
@@ -325,8 +336,7 @@ static bool bound_names(const char *path, const uint8_t snapshot[32], const uint
 
 static bool bound_entry_index(const char *name, unsigned seen, unsigned *index)
 {
-    if (block_name(name, 253) && sscanf(name, "blk%5u.dat", index) == 1 &&
-        *index < 253 && seen < 253) return true;
+    if (seen < 253 && block_index(name, 253, index)) return true;
     LOG_WARN("wallet_history", "bound inventory entry refused: %s", name);
     return false;
 }

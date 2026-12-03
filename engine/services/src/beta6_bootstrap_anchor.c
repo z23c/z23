@@ -13,7 +13,9 @@
 #include "platform/directory_compat.h"
 #include "platform/positioned_file.h"
 
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* chainparams.cpp:205-219 — mainnet primary anchor. vFastSyncAnchors lists the
@@ -102,7 +104,9 @@ static bool sidecar_read_line(const char *sidecar_path, char *line, size_t line_
         return false;  // raw-return-ok:an absent sidecar is the normal case
     int64_t got = platform_positioned_file_read(&file, line, line_size - 1, 0);
     platform_positioned_file_close(&file);
-    if (got <= 0)
+    if (got <= 0 || (size_t)got == line_size - 1)
+        return false;
+    if (memchr(line, '\0', (size_t)got))
         return false;
     line[got] = '\0';
     return true;
@@ -127,6 +131,19 @@ static bool parse_block_hash(const char *hex, struct uint256 *out)
     return true;
 }
 
+static bool parse_sidecar_height(const char *text, int32_t *height)
+{
+    if (*text < '0' || *text > '9')
+        return false;
+    errno = 0;
+    char *end = NULL;
+    long value = strtol(text, &end, 10);
+    if (errno != 0 || *end != '\0' || value < 0 || value > INT32_MAX)
+        return false;
+    *height = (int32_t)value;
+    return true;
+}
+
 struct zcl_result beta6_bs_read_height_hash_sidecar(const char *sidecar_path,
                                                     int32_t *height,
                                                     struct uint256 *hash_block)
@@ -138,13 +155,13 @@ struct zcl_result beta6_bs_read_height_hash_sidecar(const char *sidecar_path,
     if (!sidecar_read_line(sidecar_path, line, sizeof(line)))
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
                        "beta6 sidecar is absent or unreadable: %s", sidecar_path);
-    int parsed_height = -1;
-    char hash_hex[160] = { 0 };
-    if (sscanf(line, "%d %159s", &parsed_height, hash_hex) != 2)
+    int32_t parsed_height = -1;
+    char height_text[32], hash_hex[66], trailing[2];
+    if (sscanf(line, "%31s %65s %1s", height_text, hash_hex, trailing) != 2)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
                        "beta6 sidecar is not '<height> <blockhash>': %s", sidecar_path);
-    if (parsed_height < 0)
-        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "beta6 sidecar height is negative: %s",
+    if (!parse_sidecar_height(height_text, &parsed_height))
+        return ZCL_ERR(BETA6_BS_ERR_REFUSED, "beta6 sidecar height is malformed: %s",
                        sidecar_path);
     if (!parse_block_hash(hash_hex, hash_block))
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
@@ -165,15 +182,16 @@ struct zcl_result beta6_bs_read_meta_sidecar(const char *sidecar_path, int32_t *
     if (!sidecar_read_line(sidecar_path, line, sizeof(line)))
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
                        "beta6 .meta sidecar is absent or unreadable: %s", sidecar_path);
-    int parsed_height = -1;
-    char hash_hex[128] = { 0 };
-    char commitment_hex[128] = { 0 };
-    if (sscanf(line, "%d %127s %127s", &parsed_height, hash_hex, commitment_hex) != 3)
+    int32_t parsed_height = -1;
+    char height_text[32], hash_hex[66], commitment_hex[66], trailing[2];
+    if (sscanf(line, "%31s %65s %65s %1s", height_text, hash_hex,
+               commitment_hex, trailing) != 3)
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
                        "beta6 .meta sidecar is not "
                        "'<height> <blockhash> <chainstate>': %s",
                        sidecar_path);
-    if (parsed_height < 0 || !parse_block_hash(hash_hex, hash_block) ||
+    if (!parse_sidecar_height(height_text, &parsed_height) ||
+        !parse_block_hash(hash_hex, hash_block) ||
         !parse_block_hash(commitment_hex, hash_chainstate))
         return ZCL_ERR(BETA6_BS_ERR_REFUSED,
                        "beta6 .meta sidecar height or hashes are malformed: %s",

@@ -858,6 +858,30 @@ static void main_wire_explicit_addnodes(int argc, char **argv)
     }
 }
 
+static const char *main_config_skip_space(const char *text)
+{
+    return text + strspn(text, " \t\r\n\v\f");
+}
+
+static bool main_config_p2p_port(const char *line, int *port)
+{
+    const char *key = main_config_skip_space(line);
+    if (strncmp(key, "port", 4) != 0) return false;
+    const char *value = main_config_skip_space(key + 4);
+    if (*value != '=') return false;
+    value += 1;
+    value += strspn(value, " \t");
+    if (*value < '0' || *value > '9') return false;
+    errno = 0;
+    char *end;
+    long parsed = strtol(value, &end, 10);
+    if (errno == ERANGE || parsed < 1 || parsed > 65535) return false;
+    end = (char *)main_config_skip_space(end);
+    if (*end != '\0' && *end != '#') return false;
+    *port = (int)parsed;
+    return true;
+}
+
 /* Reads the P2P port out of an open zclassic.conf (default 8034). Last
  * accepted `port=` line wins, exactly as the original in-line loop did. */
 static int main_read_zclassicd_p2p_port(FILE *cf)
@@ -865,11 +889,13 @@ static int main_read_zclassicd_p2p_port(FILE *cf)
     int p2p_port = 8034;
     char line[256];
     while (fgets(line, sizeof(line), cf)) {
-        int v;
-        if (sscanf(line, " port = %d", &v) == 1 ||
-            sscanf(line, "port=%d", &v) == 1) {
-            if (v > 0 && v < 65536) p2p_port = v;
+        if (!strchr(line, '\n') && !feof(cf)) {
+            int ch;
+            do { ch = fgetc(cf); } while (ch != '\n' && ch != EOF);
+            continue;
         }
+        int v;
+        if (main_config_p2p_port(line, &v)) p2p_port = v;
     }
     return p2p_port;
 }

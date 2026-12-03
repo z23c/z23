@@ -66,6 +66,7 @@
 #include "util/log_macros.h"
 
 #include <pthread.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,6 +151,20 @@ static void parity_frontier_raise(int32_t h)
  * "-1" on a tip-clear), so we (a) ignore non-positive values and (b) only
  * ever raise the marker — finality comes from monotonicity + finality_depth,
  * cross-checked against the durable finalized height in the tick. */
+static bool parity_tip_height(const char *payload, int32_t *height)
+{
+    const char *s = strstr(payload, " to=");
+    if (!s) return false;
+    s += 4;
+    if (*s < '0' || *s > '9') return false;
+    errno = 0;
+    char *end;
+    long value = strtol(s, &end, 10);
+    if (errno || value > INT32_MAX || strncmp(end, " reason=", 8)) return false;
+    *height = (int32_t)value;
+    return true;
+}
+
 static void parity_on_tip_commit(enum event_type type, uint32_t peer_id,
                                  const void *payload, uint32_t payload_len,
                                  void *ctx)
@@ -157,14 +172,9 @@ static void parity_on_tip_commit(enum event_type type, uint32_t peer_id,
     (void)type; (void)peer_id; (void)payload_len; (void)ctx;
     if (!payload)
         return;
-    const char *s = strstr((const char *)payload, "to=");
-    if (!s)
-        return;
-    int to = 0;
-    if (sscanf(s, "to=%d", &to) != 1)
-        return;
-    if (to > 0)
-        parity_frontier_raise((int32_t)to);
+    int32_t to;
+    if (parity_tip_height(payload, &to) && to > 0)
+        parity_frontier_raise(to);
 }
 
 void utxo_parity_observe_finalization(void)

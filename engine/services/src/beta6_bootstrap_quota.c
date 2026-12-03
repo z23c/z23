@@ -63,19 +63,33 @@ void beta6_bs_quota_clear(void)
 }
 
 /* An IPv4 dotted quad, strictly: four 0-255 decimal fields and nothing else. */
+static bool parse_ipv4_octet(const char **cursor, unsigned int *octet)
+{
+    const char *start = *cursor;
+    unsigned int value = 0;
+    size_t digits = 0;
+    while (**cursor >= '0' && **cursor <= '9') {
+        value = value * 10 + (unsigned int)(*(*cursor)++ - '0');
+        if (++digits > 3)
+            return false;
+    }
+    if (digits == 0 || value > 255 || (digits > 1 && *start == '0'))
+        return false;
+    *octet = value;
+    return true;
+}
+
 static bool parse_ipv4(const char *ip, unsigned int octets[4])
 {
-    unsigned int a = 0, b = 0, c = 0, d = 0;
-    char tail = '\0';
-    if (sscanf(ip, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4)
-        return false;
-    if (a > 255 || b > 255 || c > 255 || d > 255)
-        return false;
-    octets[0] = a;
-    octets[1] = b;
-    octets[2] = c;
-    octets[3] = d;
-    return true;
+    for (size_t i = 0; i < 4; i++) {
+        if (!parse_ipv4_octet(&ip, &octets[i]))
+            return false; // raw-return-ok:non-IPv4 identities normally use the fallback quota key
+        if (i == 3)
+            return *ip == '\0';
+        if (*ip++ != '.')
+            return false;
+    }
+    return false;
 }
 
 /* The IPv6 /64: everything up to and including the fourth ':'-separated
